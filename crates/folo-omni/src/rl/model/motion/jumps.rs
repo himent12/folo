@@ -4,29 +4,17 @@ use folo_data::world::ActionSpace;
 
 use super::{MAX_GEOSPATIAL_PAIRWISE_CLASSES, Motion, MotionTrace};
 
-#[derive(Clone, Copy, Default)]
-struct Axis {
-    total: f64,
-    peak: f64,
-    source: usize,
-    reliability: f64,
+crate::pub_structs! {
+    #[derive(Clone, Copy, Default)]
+    struct Axis { total: f64, peak: f64, source: usize, reliability: f64, }
 }
 
 // Previous displacement conditioned on a discrete action. The current
 // displacement's mean is already maintained in Motion::cross.
-#[derive(Clone, Default)]
-struct Lag {
-    mean: f64,
-    squares: f64,
-    cross: f64,
-}
-
-pub(super) struct Jumps {
-    hits: f64,
-    motion: [[f64; 2]; MAX_GEOSPATIAL_PAIRWISE_CLASSES],
-    separation: Vec<f64>,
-    axes: [Axis; 2],
-    lag: Vec<Lag>,
+crate::pub_structs! {
+    #[derive(Clone, Default)]
+    struct Lag { mean: f64, squares: f64, cross: f64, }
+    pub(super) struct Jumps { hits: f64, motion: [[f64; 2]; MAX_GEOSPATIAL_PAIRWISE_CLASSES], separation: Vec<f64>, axes: [Axis; 2], lag: Vec<Lag>, }
 }
 
 impl Jumps {
@@ -48,22 +36,9 @@ impl Jumps {
 
     // Welford co-moment within this command. Pair the old residual
     // of the previous displacement with the updated residual of the new one.
-    pub(super) fn carry(&mut self, index: usize, last: f64, count: f64, residual: f64) {
-        let lag = &mut self.lag[index];
-        let d = last - lag.mean;
-        lag.mean += d / count;
-        lag.squares += d * (last - lag.mean);
-        lag.cross += d * residual;
-    }
-
-    pub(super) fn control(&mut self, k: usize, coord: usize, power: f64, reliability: f64) {
-        let axis = &mut self.axes[coord / k];
-        axis.total += power;
-        if power > axis.peak {
-            axis.peak = power;
-            axis.source = coord % k;
-            axis.reliability = reliability;
-        }
+    crate::short_fns! {
+        pub(super) fn carry(&mut self, index: usize, last: f64, count: f64, residual: f64) => { let lag = &mut self.lag[index]; let d = last - lag.mean; lag.mean += d / count; lag.squares += d * (last - lag.mean); lag.cross += d * residual; };
+        pub(super) fn control(&mut self, k: usize, coord: usize, power: f64, reliability: f64) => { let axis = &mut self.axes[coord / k]; axis.total += power; if power > axis.peak { axis.peak = power; axis.source = coord % k; axis.reliability = reliability; } };
     }
 
     // Estimate momentum after removing each command's conditional mean

@@ -55,20 +55,9 @@ impl ActionForecastSampling {
 }
 
 impl ActionPriorOutput {
-    /// Batch size `B`.
-    pub fn batch_size(&self) -> usize {
-        match self {
-            Self::Discrete { logits } => logits.dims()[0],
-            Self::Continuous { mean, .. } => mean.dims()[0],
-        }
-    }
-
-    /// Device holding the output tensors.
-    pub fn device(&self) -> Device {
-        match self {
-            Self::Discrete { logits } => logits.device(),
-            Self::Continuous { mean, .. } => mean.device(),
-        }
+    crate::short_fns! {
+        pub fn batch_size(&self) -> usize => { match self { Self::Discrete { logits } => logits.dims()[0], Self::Continuous { mean, .. } => mean.dims()[0], } } => "Batch size `B`.";
+        pub fn device(&self) -> Device => { match self { Self::Discrete { logits } => logits.device(), Self::Continuous { mean, .. } => mean.device(), } } => "Device holding the output tensors.";
     }
 
     /// Convert this distribution into a device-resident single-step action tensor ready for
@@ -151,14 +140,7 @@ impl ActionPriorOutput {
         decode_action_step_tensor(&step_t, &action_cfg, C)
     }
 
-    /// Decode a single host [`Action`] from a `B == 1` distribution (guarded against synchronous
-    /// `wasm32` WebGPU readbacks).
-    pub fn to_action(&self, sampling: ActionForecastSampling, rng: Option<&mut Rng>) -> Result<Action> {
-        const C: &str = "ActionPriorOutput::to_action";
-        ensure_omni!(self.batch_size() == 1, "{C}: expected batch size 1, got {}", self.batch_size());
-        check_wasm_gpu_readback(self.device(), C)?;
-        Ok(self.to_actions(sampling, rng)?.pop().expect("single action"))
-    }
+    crate::short_fns!(pub fn to_action(&self, sampling: ActionForecastSampling, rng: Option<&mut Rng>) -> Result<Action> => { const C: &str = "ActionPriorOutput::to_action"; ensure_omni!(self.batch_size() == 1, "{C}: expected batch size 1, got {}", self.batch_size()); check_wasm_gpu_readback(self.device(), C)?; Ok(self.to_actions(sampling, rng)?.pop().expect("single action")) } => "Decode a single host [`Action`] from a `B == 1` distribution (guarded against synchronous\n`wasm32` WebGPU readbacks).";);
 }
 
 /// Decode a single-step action tensor (discrete `[B]` / `[B, 1]` `U32`, or continuous `[B, dim]` /
@@ -335,66 +317,27 @@ impl PastActionEncoder {
 }
 
 impl Module for PastActionEncoder {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match self {
-            Self::Discrete { emb, proj, .. } => {
-                f("emb", emb);
-                f("proj", proj);
-            }
-            Self::Continuous { fc1, fc2, .. } => {
-                f("fc1", fc1);
-                f("fc2", fc2);
-            }
-        }
+    crate::short_fns!(fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { match self { Self::Discrete { emb, proj, .. } => { f("emb", emb); f("proj", proj); } Self::Continuous { fc1, fc2, .. } => { f("fc1", fc1); f("fc2", fc2); } } };);
+}
+
+crate::pub_enums! {
+    enum ActionPriorOut { Discrete { logits_out: Linear, }, Continuous { mean_out: Linear, log_std_out: Linear, }, }
+}
+
+crate::short_fns!(fn small_out_linear(out_dim: usize, in_dim: usize, rng: &mut Rng) -> Result<Linear> => { let w = Tensor::randn([out_dim, in_dim], 0.0, ACTION_PRIOR_OUT_INIT_STD, rng).requires_grad_(); let b = Tensor::zeros([out_dim]).requires_grad_(); Ok(Linear::from_tensors(w, Some(b))?) };);
+
+crate::pub_structs! {
+    #[doc = "Optional causal action-prior head predicting the next action distribution from pooled\n[`OmniPerceptionContext`] (`GAP(n3)`, `GMP(n3)`, `GAP(s3)`, `GMP(s3)`, `GAP(|delta_n3|)`,\n`scene_vec`), optional `GAP(memory)`, and encoded *past-only* action history (`0..L-1`)."]
+    pub struct ActionPriorHead {
+        pub fc1: Linear => "First MLP projection (`in_dim -> cond_dim`).", pub norm1: LayerNorm => "First LayerNorm (`cond_dim`).",
+        pub fc2: Linear => "Second MLP projection (`cond_dim -> cond_dim`).", pub norm2: LayerNorm => "Second LayerNorm (`cond_dim`).",
+        past_enc: Option<PastActionEncoder>, out: ActionPriorOut, neck_c3: usize, num_classes: usize, scene_dim: usize, memory_channels: usize,
+        context_len: usize,
     }
-}
-
-enum ActionPriorOut {
-    Discrete { logits_out: Linear },
-    Continuous { mean_out: Linear, log_std_out: Linear },
-}
-
-fn small_out_linear(out_dim: usize, in_dim: usize, rng: &mut Rng) -> Result<Linear> {
-    let w = Tensor::randn([out_dim, in_dim], 0.0, ACTION_PRIOR_OUT_INIT_STD, rng).requires_grad_();
-    let b = Tensor::zeros([out_dim]).requires_grad_();
-    Ok(Linear::from_tensors(w, Some(b))?)
-}
-
-/// Optional causal action-prior head predicting the next action distribution from pooled
-/// [`OmniPerceptionContext`] (`GAP(n3)`, `GMP(n3)`, `GAP(s3)`, `GMP(s3)`, `GAP(|delta_n3|)`,
-/// `scene_vec`), optional `GAP(memory)`, and encoded *past-only* action history (`0..L-1`).
-pub struct ActionPriorHead {
-    /// First MLP projection (`in_dim -> cond_dim`).
-    pub fc1: Linear,
-    /// First LayerNorm (`cond_dim`).
-    pub norm1: LayerNorm,
-    /// Second MLP projection (`cond_dim -> cond_dim`).
-    pub fc2: Linear,
-    /// Second LayerNorm (`cond_dim`).
-    pub norm2: LayerNorm,
-    past_enc: Option<PastActionEncoder>,
-    out: ActionPriorOut,
-    neck_c3: usize,
-    num_classes: usize,
-    scene_dim: usize,
-    memory_channels: usize,
-    context_len: usize,
 }
 
 impl ActionPriorHead {
-    /// Exact input feature width of `fc1` for a given [`OmniModelConfig`].
-    pub const fn input_dim(config: &OmniModelConfig) -> usize {
-        let spec = config.scale.spec();
-        let perc_dim = 3 * spec.neck[0] + 2 * config.num_classes + 2 * spec.encoder[5];
-        let past_len = config.context_len.saturating_sub(1);
-        let past_out_dim = if past_len > 0 {
-            let half = spec.cond_dim / 2;
-            if half > 16 { half } else { 16 }
-        } else {
-            0
-        };
-        perc_dim + config.memory_channels + past_out_dim
-    }
+    crate::short_fns!(pub const fn input_dim(config: &OmniModelConfig) -> usize => { let spec = config.scale.spec(); let perc_dim = 3 * spec.neck[0] + 2 * config.num_classes + 2 * spec.encoder[5]; let past_len = config.context_len.saturating_sub(1); let past_out_dim = if past_len > 0 { let half = spec.cond_dim / 2; if half > 16 { half } else { 16 } } else { 0 }; perc_dim + config.memory_channels + past_out_dim } => "Exact input feature width of `fc1` for a given [`OmniModelConfig`].";);
 
     /// Construct a new [`ActionPriorHead`] matching `config`.
     pub fn new(config: &OmniModelConfig, rng: &mut Rng) -> Result<Self> {
@@ -444,10 +387,7 @@ impl ActionPriorHead {
         })
     }
 
-    /// Floating weight dtype of this head (`F32` or `F16`).
-    pub fn weight_dtype(&self) -> DType {
-        self.fc1.weight.dtype()
-    }
+    crate::short_fns!(pub fn weight_dtype(&self) -> DType => self.fc1.weight.dtype() => "Floating weight dtype of this head (`F32` or `F16`).";);
 
     /// Predict the causal next-action distribution from shared `ctx`, optional spatial `memory`,
     /// and optional *past-only* action history (`0..L-1`).
@@ -535,24 +475,7 @@ impl ActionPriorHead {
 }
 
 impl Module for ActionPriorHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("fc1", &self.fc1);
-        f("norm1", &self.norm1);
-        f("fc2", &self.fc2);
-        f("norm2", &self.norm2);
-        if let Some(ref enc) = self.past_enc {
-            f("past_enc", enc);
-        }
-        match &self.out {
-            ActionPriorOut::Discrete { logits_out } => {
-                f("logits_out", logits_out);
-            }
-            ActionPriorOut::Continuous { mean_out, log_std_out } => {
-                f("mean_out", mean_out);
-                f("log_std_out", log_std_out);
-            }
-        }
-    }
+    crate::short_fns!(fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("fc1", &self.fc1); f("norm1", &self.norm1); f("fc2", &self.fc2); f("norm2", &self.norm2); if let Some(ref enc) = self.past_enc { f("past_enc", enc); } match &self.out { ActionPriorOut::Discrete { logits_out } => { f("logits_out", logits_out); } ActionPriorOut::Continuous { mean_out, log_std_out } => { f("mean_out", mean_out); f("log_std_out", log_std_out); } } };);
 }
 
 #[cfg(test)]

@@ -46,41 +46,19 @@ folo_data::data_structs! {
 
 type EventCallback = Box<dyn FnMut(WorldEvent) + Send>;
 
-/// Deterministic Rectified Flow trainer for pixel-space and latent-space [`FlowWorldModel`]s.
-pub struct WorldTrainer {
-    cfg: WorldTrainConfig,
-    meta: WorldWeightsMeta,
-    model: FlowWorldModel,
-    ema: Option<ModelEma<FlowWorldModel>>,
-    vae: Option<WorldVae>,
-    optimizer: Box<dyn Optimizer>,
-    schedule: LrSchedule,
-    acc: GradAccumulator,
-    scaler: Option<GradScaler>,
-    objective: FlowObjective,
-    source: TrainBatchSource,
-    loader_prefix_offset: usize,
-    bptt_self_forcing: bool,
-    train_has_rewards: bool,
-    train_has_dones: bool,
-    val_ds: Option<Arc<dyn WorldDataset>>,
-    rng: RngState,
-    start_epoch: u32,
-    best: BestState,
-    best_from_val: bool,
-    stop: Option<Arc<AtomicBool>>,
-    on_event: Option<EventCallback>,
+crate::pub_structs! {
+    /// Deterministic Rectified Flow trainer for pixel-space and latent-space [`FlowWorldModel`]s.
+    pub struct WorldTrainer {
+        cfg: WorldTrainConfig, meta: WorldWeightsMeta, model: FlowWorldModel, ema: Option<ModelEma<FlowWorldModel>>, vae: Option<WorldVae>,
+        optimizer: Box<dyn Optimizer>, schedule: LrSchedule, acc: GradAccumulator, scaler: Option<GradScaler>, objective: FlowObjective,
+        source: TrainBatchSource, loader_prefix_offset: usize, bptt_self_forcing: bool, train_has_rewards: bool, train_has_dones: bool,
+        val_ds: Option<Arc<dyn WorldDataset>>, rng: RngState, start_epoch: u32, best: BestState, best_from_val: bool,
+        stop: Option<Arc<AtomicBool>>, on_event: Option<EventCallback>,
+    }
 }
 
 impl WorldTrainer {
-    /// Create a fresh pixel-space [`WorldTrainer`] over `train_ds` (and optional `val_ds`).
-    pub fn new(
-        cfg: WorldTrainConfig,
-        train_ds: Arc<dyn WorldDataset>,
-        val_ds: Option<Arc<dyn WorldDataset>>,
-    ) -> Result<Self> {
-        Self::new_with_spec(cfg, WORLD_FORMAT_SPEC, train_ds, val_ds)
-    }
+    crate::short_fns!(pub fn new( cfg: WorldTrainConfig, train_ds: Arc<dyn WorldDataset>, val_ds: Option<Arc<dyn WorldDataset>>, ) -> Result<Self> => Self::new_with_spec(cfg, WORLD_FORMAT_SPEC, train_ds, val_ds) => "Create a fresh pixel-space [`WorldTrainer`] over `train_ds` (and optional `val_ds`).";);
 
     /// Create a fresh latent-space [`WorldTrainer`] pairing a latent [`FlowWorldModel`]
     /// (`cfg.model.latent_space == true`) with a frozen [`WorldVae`].
@@ -98,25 +76,9 @@ impl WorldTrainer {
         Self::new_latent_with_spec(cfg, WORLD_FORMAT_SPEC, vae, train_ds, val_ds)
     }
 
-    /// Create a fresh latent-space [`WorldTrainer`] reusing an already-built [`LatentEpisodeCache`].
-    pub fn new_latent_from_cache(
-        cfg: WorldTrainConfig,
-        vae: WorldVae,
-        cache: Arc<LatentEpisodeCache>,
-        val_ds: Option<Arc<dyn WorldDataset>>,
-    ) -> Result<Self> {
-        Self::new_latent_from_cache_with_spec(cfg, WORLD_FORMAT_SPEC, vae, cache, val_ds)
-    }
-
-    fn validate_common_inputs(
-        cfg: &WorldTrainConfig,
-        action_space: &ActionSpace,
-        val_ds: Option<&dyn WorldDataset>,
-    ) -> Result<()> {
-        cfg.validate()?;
-        validate_dataset_action_compat(&cfg.model.action, action_space)?;
-        cfg.augment.validate(action_space)?;
-        validate_val_dataset(cfg, action_space, val_ds)
+    crate::short_fns! {
+        pub fn new_latent_from_cache( cfg: WorldTrainConfig, vae: WorldVae, cache: Arc<LatentEpisodeCache>, val_ds: Option<Arc<dyn WorldDataset>>, ) -> Result<Self> => Self::new_latent_from_cache_with_spec(cfg, WORLD_FORMAT_SPEC, vae, cache, val_ds) => "Create a fresh latent-space [`WorldTrainer`] reusing an already-built [`LatentEpisodeCache`].";
+        fn validate_common_inputs( cfg: &WorldTrainConfig, action_space: &ActionSpace, val_ds: Option<&dyn WorldDataset>, ) -> Result<()> => { cfg.validate()?; validate_dataset_action_compat(&cfg.model.action, action_space)?; cfg.augment.validate(action_space)?; validate_val_dataset(cfg, action_space, val_ds) };
     }
 
     fn new_with_spec(
@@ -149,20 +111,7 @@ impl WorldTrainer {
         )
     }
 
-    fn validate_latent_inputs(
-        cfg: &WorldTrainConfig,
-        vae: &WorldVae,
-        action_space: &ActionSpace,
-        val_ds: Option<&dyn WorldDataset>,
-    ) -> Result<()> {
-        Self::validate_common_inputs(cfg, action_space, val_ds)?;
-        validate_latent_vae_compat(&cfg.model, vae)?;
-        invalid_if!(
-            cfg.augment.has_pixel_augment(),
-            "latent pre-encoded training does not support pixel-space augmentation (disable hsv, photometric, noise, crop, and translate)"
-        );
-        Ok(())
-    }
+    crate::short_fns!(fn validate_latent_inputs( cfg: &WorldTrainConfig, vae: &WorldVae, action_space: &ActionSpace, val_ds: Option<&dyn WorldDataset>, ) -> Result<()> => { Self::validate_common_inputs(cfg, action_space, val_ds)?; validate_latent_vae_compat(&cfg.model, vae)?; invalid_if!( cfg.augment.has_pixel_augment(), "latent pre-encoded training does not support pixel-space augmentation (disable hsv, photometric, noise, crop, and translate)" ); Ok(()) };);
 
     fn new_latent_with_spec(
         cfg: WorldTrainConfig,
@@ -280,16 +229,9 @@ impl WorldTrainer {
         })
     }
 
-    /// Attach an event listener receiving [`WorldEvent::Step`] and [`WorldEvent::Epoch`].
-    pub fn with_event_callback(mut self, cb: impl FnMut(WorldEvent) + Send + 'static) -> Self {
-        self.on_event = Some(Box::new(cb));
-        self
-    }
-
-    /// Attach a cooperative cancellation flag checked before each batch and epoch.
-    pub fn with_stop_flag(mut self, stop: Arc<AtomicBool>) -> Self {
-        self.stop = Some(stop);
-        self
+    crate::short_fns! {
+        pub fn with_event_callback(mut self, cb: impl FnMut(WorldEvent) + Send + 'static) -> Self => { self.on_event = Some(Box::new(cb)); self } => "Attach an event listener receiving [`WorldEvent::Step`] and [`WorldEvent::Epoch`].";
+        pub fn with_stop_flag(mut self, stop: Arc<AtomicBool>) -> Self => { self.stop = Some(stop); self } => "Attach a cooperative cancellation flag checked before each batch and epoch.";
     }
 
     pub_accessors! {
@@ -301,44 +243,12 @@ impl WorldTrainer {
         ref weights_meta => meta: WorldWeightsMeta = "Current training metadata stored in saved `.folo` files.";
     }
 
-    /// Consume the trainer and return the live training model.
-    pub fn into_model(self) -> FlowWorldModel {
-        self.model
-    }
-
-    /// Consume the trainer and return the EMA model if enabled, otherwise the live model.
-    pub fn into_best_model(self) -> FlowWorldModel {
-        let model =
-            if self.ema.is_some() { self.clone_eval_model().expect("copy ema tensor") } else { self.model };
-        model.eval();
-        model
-    }
-
-    /// Consume a latent-space trainer and pair its best (EMA or live) [`FlowWorldModel`] with its
-    /// owned frozen [`WorldVae`] in a ready-to-rollout [`LatentFlowWorldModel`].
-    pub fn into_latent_model(mut self) -> Result<LatentFlowWorldModel> {
-        let vae = self.vae.take().ok_or_else(|| {
-            WorldError::Invalid("into_latent_model called on a pixel-space WorldTrainer".into())
-        })?;
-        let flow = self.into_best_model();
-        LatentFlowWorldModel::new(flow, vae)
-    }
-
-    fn clone_eval_model(&self) -> Result<FlowWorldModel> {
-        let src = self.ema_model().unwrap_or(&self.model);
-        let dst = src.clone_structure(self.cfg.seed)?;
-        copy_module_weights(&dst, src)?;
-        dst.eval();
-        Ok(dst)
-    }
-
-    fn is_stopped(&self) -> bool {
-        crate::train::is_stop_requested(&self.stop)
-    }
-
-    fn emit(&mut self, event: WorldEvent) {
-        if let Some(ref mut cb) = self.on_event {
-            cb(event);
-        }
+    crate::short_fns! {
+        pub fn into_model(self) -> FlowWorldModel => self.model => "Consume the trainer and return the live training model.";
+        pub fn into_best_model(self) -> FlowWorldModel => { let model = if self.ema.is_some() { self.clone_eval_model().expect("copy ema tensor") } else { self.model }; model.eval(); model } => "Consume the trainer and return the EMA model if enabled, otherwise the live model.";
+        pub fn into_latent_model(mut self) -> Result<LatentFlowWorldModel> => { let vae = self.vae.take().ok_or_else(|| { WorldError::Invalid("into_latent_model called on a pixel-space WorldTrainer".into()) })?; let flow = self.into_best_model(); LatentFlowWorldModel::new(flow, vae) } => "Consume a latent-space trainer and pair its best (EMA or live) [`FlowWorldModel`] with its\nowned frozen [`WorldVae`] in a ready-to-rollout [`LatentFlowWorldModel`].";
+        fn clone_eval_model(&self) -> Result<FlowWorldModel> => { let src = self.ema_model().unwrap_or(&self.model); let dst = src.clone_structure(self.cfg.seed)?; copy_module_weights(&dst, src)?; dst.eval(); Ok(dst) };
+        fn is_stopped(&self) -> bool => crate::train::is_stop_requested(&self.stop);
+        fn emit(&mut self, event: WorldEvent) => { if let Some(ref mut cb) = self.on_event { cb(event); } };
     }
 }

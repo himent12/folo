@@ -20,33 +20,20 @@ use std::path::{Path, PathBuf};
 /// The mask value of pixels without a class. They count neither for training nor for the metrics.
 pub const IGNORE_INDEX: u8 = 255;
 
-/// The class of every pixel of an image.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ClassMask {
-    width: usize,
-    height: usize,
-    data: Vec<u8>,
+crate::pub_structs! {
+    /// The class of every pixel of an image.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct ClassMask { width: usize, height: usize, data: Vec<u8>, }
 }
 
 impl std::fmt::Debug for ClassMask {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ClassMask({}x{})", self.width, self.height)
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => write!(f, "ClassMask({}x{})", self.width, self.height););
 }
 
 impl ClassMask {
-    /// A mask of one class.
-    pub fn new(width: usize, height: usize, class: u8) -> Self {
-        let pixels = width.checked_mul(height).expect("mask dimensions overflow");
-        ClassMask { width, height, data: vec![class; pixels] }
-    }
-
-    /// Wraps one class ID per pixel, row by row. Fails if the length does not match.
-    pub fn from_raw(width: usize, height: usize, data: Vec<u8>) -> Result<Self> {
-        if width.checked_mul(height) != Some(data.len()) {
-            bail_cfg!("a {width}x{height} mask needs one value per pixel, got {}", data.len());
-        }
-        Ok(ClassMask { width, height, data })
+    crate::short_fns! {
+        pub fn new(width: usize, height: usize, class: u8) -> Self => { let pixels = width.checked_mul(height).expect("mask dimensions overflow"); ClassMask { width, height, data: vec![class; pixels] } } => "A mask of one class.";
+        pub fn from_raw(width: usize, height: usize, data: Vec<u8>) -> Result<Self> => { if width.checked_mul(height) != Some(data.len()) { bail_cfg!("a {width}x{height} mask needs one value per pixel, got {}", data.len()); } Ok(ClassMask { width, height, data }) } => "Wraps one class ID per pixel, row by row. Fails if the length does not match.";
     }
 
     crate::pub_accessors! {
@@ -55,23 +42,10 @@ impl ClassMask {
         ref data => data: [u8] = "Class IDs, row by row.";
     }
 
-    /// The class IDs without their size.
-    pub fn into_data(self) -> Vec<u8> {
-        self.data
-    }
-
-    /// The class of pixel `(x, y)`.
-    ///
-    /// # Panics
-    /// If the pixel is outside the mask.
-    pub fn get(&self, x: usize, y: usize) -> u8 {
-        assert!(x < self.width && y < self.height, "({x}, {y}) is outside {self:?}");
-        self.data[y * self.width + x]
-    }
-
-    /// Mirrors the mask left to right.
-    pub fn flip_horizontal(&mut self) {
-        self.data.chunks_exact_mut(self.width.max(1)).for_each(<[u8]>::reverse);
+    crate::short_fns! {
+        pub fn into_data(self) -> Vec<u8> => self.data => "The class IDs without their size.";
+        pub fn get(&self, x: usize, y: usize) -> u8 => { assert!(x < self.width && y < self.height, "({x}, {y}) is outside {self:?}"); self.data[y * self.width + x] } => "The class of pixel `(x, y)`.\n\n# Panics\nIf the pixel is outside the mask.";
+        pub fn flip_horizontal(&mut self) => { self.data.chunks_exact_mut(self.width.max(1)).for_each(<[u8]>::reverse); } => "Mirrors the mask left to right.";
     }
 
     /// The mask fitted into the network input like its image, with `fill` in the padding. Each pixel takes the class
@@ -118,27 +92,10 @@ impl ClassMask {
         ClassMask::from_raw(header.width as usize, header.height as usize, data)
     }
 
-    /// Reads a PNG file of class IDs ([`ClassMask::decode_png`]).
-    pub fn read_png(path: &Path) -> Result<Self> {
-        ClassMask::decode_png(&read_guarded(path)?).map_err(|e| match e {
-            DataError::Image { message, .. } => DataError::image(path, message),
-            other => other,
-        })
-    }
-
-    /// The mask as an 8-bit gray PNG.
-    pub fn encode_png(&self) -> Result<Vec<u8>> {
-        use image::ImageEncoder;
-        let mut out = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut out)
-            .write_image(&self.data, self.width as u32, self.height as u32, image::ExtendedColorType::L8)
-            .map_err(|e| DataError::image(PathBuf::new(), e))?;
-        Ok(out)
-    }
-
-    /// Writes the mask as an 8-bit gray PNG file.
-    pub fn write_png(&self, path: &Path) -> Result<()> {
-        write_io(path, self.encode_png()?)
+    crate::short_fns! {
+        pub fn read_png(path: &Path) -> Result<Self> => ClassMask::decode_png(&read_guarded(path)?).map_err(|e| match e { DataError::Image { message, .. } => DataError::image(path, message), other => other, }) => "Reads a PNG file of class IDs ([`ClassMask::decode_png`]).";
+        pub fn encode_png(&self) -> Result<Vec<u8>> => { use image::ImageEncoder; let mut out = Vec::new(); image::codecs::png::PngEncoder::new(&mut out) .write_image(&self.data, self.width as u32, self.height as u32, image::ExtendedColorType::L8) .map_err(|e| DataError::image(PathBuf::new(), e))?; Ok(out) } => "The mask as an 8-bit gray PNG.";
+        pub fn write_png(&self, path: &Path) -> Result<()> => write_io(path, self.encode_png()?) => "Writes the mask as an 8-bit gray PNG file.";
     }
 }
 
@@ -146,21 +103,13 @@ const PNG_SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
 /// The bytes of the signature and the header chunk.
 const PNG_HEADER_LEN: usize = 33;
 
-/// The header of a PNG with one value per pixel.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PngHeader {
-    width: u32,
-    height: u32,
-    /// Bits per pixel: 1, 2, 4 or 8.
-    depth: u8,
+crate::pub_structs! {
+    /// The header of a PNG with one value per pixel.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct PngHeader { width: u32, height: u32, depth: u8 => "Bits per pixel: 1, 2, 4 or 8.", }
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let byte = |c: u32, b: &u8| {
-        (0..8).fold(c ^ u32::from(*b), |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))
-    };
-    !bytes.iter().fold(!0, byte)
-}
+crate::short_fns!(fn crc32(bytes: &[u8]) -> u32 => { let byte = |c: u32, b: &u8| { (0..8).fold(c ^ u32::from(*b), |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())) }; !bytes.iter().fold(!0, byte) };);
 
 impl PngHeader {
     fn read(bytes: &[u8]) -> Result<Self, String> {
@@ -252,11 +201,7 @@ crate::data_structs! {
 }
 
 impl SemSegSample {
-    /// Mirrors the image and its mask.
-    pub fn flip_horizontal(&mut self) {
-        crate::augment::flip_lr_image(&mut self.image);
-        self.mask.flip_horizontal();
-    }
+    crate::short_fns!(pub fn flip_horizontal(&mut self) => { crate::augment::flip_lr_image(&mut self.image); self.mask.flip_horizontal(); } => "Mirrors the image and its mask.";);
 }
 
 /// Random access to images with class masks.
@@ -277,13 +222,10 @@ pub trait SemSegDataset: Send + Sync {
     }
 }
 
-/// What the values in mask files mean.
-#[derive(Clone, Debug, PartialEq)]
-struct ClassIds {
-    names: Vec<String>,
-    ignore: u8,
-    /// The class of each value in the files, from `label_mapping`.
-    map: [u8; 256],
+crate::pub_structs! {
+    /// What the values in mask files mean.
+    #[derive(Clone, Debug, PartialEq)]
+    struct ClassIds { names: Vec<String>, ignore: u8, map: [u8; 256] => "The class of each value in the files, from `label_mapping`.", }
 }
 
 impl ClassIds {
@@ -307,39 +249,19 @@ impl ClassIds {
 }
 
 impl SemSegFiles {
-    /// The images and their masks.
-    pub fn entries(&self) -> &[SemSegEntry] {
-        &self.entries
-    }
+    crate::short_fns!(pub fn entries(&self) -> &[SemSegEntry] => &self.entries => "The images and their masks.";);
 }
 
 impl SemSegDataset for SemSegFiles {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-    fn get(&self, index: usize) -> Result<SemSegSample> {
-        let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
-        let image = read_image(&e.image)?;
-        let mut mask = ClassMask::read_png(&e.mask)?;
-        same_size((image.width, image.height), (mask.width as u32, mask.height as u32))
-            .and_then(|()| self.ids.apply(&mut mask))
-            .map_err(|m| DataError::image(&e.mask, m))?;
-        Ok(SemSegSample { image, mask })
-    }
-    fn class_names(&self) -> &[String] {
-        &self.ids.names
-    }
-    fn ignore_index(&self) -> u8 {
-        self.ids.ignore
+    crate::short_fns! {
+        fn len(&self) -> usize => self.entries.len();
+        fn get(&self, index: usize) -> Result<SemSegSample> => { let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?; let image = read_image(&e.image)?; let mut mask = ClassMask::read_png(&e.mask)?; same_size((image.width, image.height), (mask.width as u32, mask.height as u32)) .and_then(|()| self.ids.apply(&mut mask)) .map_err(|m| DataError::image(&e.mask, m))?; Ok(SemSegSample { image, mask }) };
+        fn class_names(&self) -> &[String] => &self.ids.names;
+        fn ignore_index(&self) -> u8 => self.ids.ignore;
     }
 }
 
-fn same_size(image: (u32, u32), mask: (u32, u32)) -> Result<(), String> {
-    if image != mask {
-        return Err(format!("the mask is {}x{} but its image is {}x{}", mask.0, mask.1, image.0, image.1));
-    }
-    Ok(())
-}
+crate::short_fns!(fn same_size(image: (u32, u32), mask: (u32, u32)) -> Result<(), String> => { if image != mask { return Err(format!("the mask is {}x{} but its image is {}x{}", mask.0, mask.1, image.0, image.1)); } Ok(()) };);
 
 /// The pixel whose area holds the centre of pixel `i` after scaling `from` pixels to `to`.
 fn nearest(i: usize, from: usize, to: usize) -> usize {
@@ -347,13 +269,12 @@ fn nearest(i: usize, from: usize, to: usize) -> usize {
     ((2 * i as u128 + 1) * from as u128 / (2 * to as u128)) as usize
 }
 
-/// The keys of `data.yaml` about masks.
-struct MaskKeys {
-    dir: PathBuf,
-    ignore: u8,
-    map: [u8; 256],
-    /// What `label_mapping` says, also about values that no mask can hold.
-    given: Vec<(i64, u8)>,
+crate::pub_structs! {
+    /// The keys of `data.yaml` about masks.
+    struct MaskKeys {
+        dir: PathBuf, ignore: u8, map: [u8; 256],
+        given: Vec<(i64, u8)> => "What `label_mapping` says, also about values that no mask can hold.",
+    }
 }
 
 impl MaskKeys {
@@ -526,17 +447,7 @@ pub fn epoch_batches<'a>(
 }
 
 impl SyntheticSemSeg {
-    /// The `split` part of the dataset `cfg` describes.
-    pub fn new(cfg: SyntheticConfig, split: Split) -> Result<Self> {
-        cfg.check()?;
-        let classes: Vec<_> =
-            std::iter::once("background".to_string()).chain(cfg.class_names().iter().cloned()).collect();
-        if classes.len() > usize::from(IGNORE_INDEX) {
-            bail_cfg!("a mask holds at most {IGNORE_INDEX} classes, got {}", classes.len());
-        }
-        let indices = cfg.split_range(split);
-        Ok(SyntheticSemSeg { cfg, classes, indices })
-    }
+    crate::short_fns!(pub fn new(cfg: SyntheticConfig, split: Split) -> Result<Self> => { cfg.check()?; let classes: Vec<_> = std::iter::once("background".to_string()).chain(cfg.class_names().iter().cloned()).collect(); if classes.len() > usize::from(IGNORE_INDEX) { bail_cfg!("a mask holds at most {IGNORE_INDEX} classes, got {}", classes.len()); } let indices = cfg.split_range(split); Ok(SyntheticSemSeg { cfg, classes, indices }) } => "The `split` part of the dataset `cfg` describes.";);
 
     fn sample(&self, index: usize) -> Result<SemSegSample> {
         let shapes = generate_seg(&self.cfg, index)?;
@@ -557,17 +468,10 @@ impl SyntheticSemSeg {
 }
 
 impl SemSegDataset for SyntheticSemSeg {
-    fn len(&self) -> usize {
-        self.indices.len()
-    }
-    fn get(&self, index: usize) -> Result<SemSegSample> {
-        if index >= self.len() {
-            return Err(DataError::OutOfRange { index, len: self.len() });
-        }
-        self.sample(self.indices.start + index)
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
+    crate::short_fns! {
+        fn len(&self) -> usize => self.indices.len();
+        fn get(&self, index: usize) -> Result<SemSegSample> => { if index >= self.len() { return Err(DataError::OutOfRange { index, len: self.len() }); } self.sample(self.indices.start + index) };
+        fn class_names(&self) -> &[String] => &self.classes;
     }
 }
 

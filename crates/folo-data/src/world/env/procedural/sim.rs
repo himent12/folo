@@ -25,80 +25,32 @@ pub(crate) struct SmRng {
 }
 
 impl SmRng {
-    pub(crate) fn new(seed: u64) -> Self {
-        Self { state: seed ^ 0x5052_4F43_454E_5631 }
-    }
-
-    #[inline]
-    pub(crate) fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-
-    #[inline]
-    pub(crate) fn f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 * (1.0 / (1u64 << 24) as f32)
-    }
-
-    #[inline]
-    pub(crate) fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.f32()
-    }
-
-    #[inline]
-    pub(crate) fn below(&mut self, n: usize) -> usize {
-        debug_assert!(n > 0);
-        ((self.next_u64() as u128 * n as u128) >> 64) as usize
+    crate::short_fns! {
+        pub(crate) fn new(seed: u64) -> Self => { Self { state: seed ^ 0x5052_4F43_454E_5631 } };
+        #[inline] pub(crate) fn next_u64(&mut self) -> u64 => splitmix64(&mut self.state);
+        #[inline] pub(crate) fn f32(&mut self) -> f32 => (self.next_u64() >> 40) as f32 * (1.0 / (1u64 << 24) as f32);
+        #[inline] pub(crate) fn uniform(&mut self, lo: f32, hi: f32) -> f32 => lo + (hi - lo) * self.f32();
+        #[inline] pub(crate) fn below(&mut self, n: usize) -> usize => { debug_assert!(n > 0); ((self.next_u64() as u128 * n as u128) >> 64) as usize };
     }
 }
 
-/// Live simulated entity instance in normalized `[0, 1]` world coordinates.
-#[derive(Clone, Debug)]
-pub(crate) struct SimEntity {
-    pub id: u32,
-    pub spec_idx: usize,
-    pub x: f32,
-    pub y: f32,
-    pub vx: f32,
-    pub vy: f32,
-    pub facing: [f32; 2],
-    pub home_x: f32,
-    pub home_y: f32,
-    pub orbit_radius: f32,
-    pub orbit_angle: f32,
-    pub phase: f32,
-    pub active: bool,
-}
-
-/// Live player-fired projectile in normalized `[0, 1]` world coordinates.
-#[derive(Clone, Debug)]
-pub(crate) struct Projectile {
-    pub id: u32,
-    pub x: f32,
-    pub y: f32,
-    pub vx: f32,
-    pub vy: f32,
-    pub r: f32,
-    pub ttl: u32,
-}
-
-/// Complete mutable simulation state for [`super::ProceduralEnv`].
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SimState {
-    pub rng: SmRng,
-    pub step_count: u32,
-    pub score: f32,
-    pub last_events: u32,
-    pub done: DoneFlag,
-    pub player_x: f32,
-    pub player_y: f32,
-    pub player_vx: f32,
-    pub player_vy: f32,
-    pub player_facing: [f32; 2],
-    pub player_hp: u32,
-    pub fire_cooldown: u32,
-    pub next_id: u32,
-    pub entities: Vec<SimEntity>,
-    pub projectiles: Vec<Projectile>,
+crate::pub_structs! {
+    /// Live simulated entity instance in normalized `[0, 1]` world coordinates.
+    #[derive(Clone, Debug)]
+    pub(crate) struct SimEntity {
+        pub id: u32, pub spec_idx: usize, pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub facing: [f32; 2], pub home_x: f32,
+        pub home_y: f32, pub orbit_radius: f32, pub orbit_angle: f32, pub phase: f32, pub active: bool,
+    }
+    /// Live player-fired projectile in normalized `[0, 1]` world coordinates.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Projectile { pub id: u32, pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub r: f32, pub ttl: u32, }
+    /// Complete mutable simulation state for [`super::ProceduralEnv`].
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct SimState {
+        pub rng: SmRng, pub step_count: u32, pub score: f32, pub last_events: u32, pub done: DoneFlag, pub player_x: f32, pub player_y: f32,
+        pub player_vx: f32, pub player_vy: f32, pub player_facing: [f32; 2], pub player_hp: u32, pub fire_cooldown: u32, pub next_id: u32,
+        pub entities: Vec<SimEntity>, pub projectiles: Vec<Projectile>,
+    }
 }
 
 impl SimState {
@@ -138,9 +90,7 @@ impl SimState {
         }
     }
 
-    fn alloc_id(&mut self) -> u32 {
-        crate::world::env::alloc_next_id(&mut self.next_id, 1)
-    }
+    crate::short_fns!(fn alloc_id(&mut self) -> u32 => crate::world::env::alloc_next_id(&mut self.next_id, 1););
 
     fn make_entity(
         &mut self,
@@ -172,12 +122,7 @@ impl SimState {
         }
     }
 
-    pub(crate) fn respawn_entity(&mut self, idx: usize, spec: &ProceduralEnvSpec) {
-        let (id, spec_idx, orbit_radius) =
-            (self.entities[idx].id, self.entities[idx].spec_idx, self.entities[idx].orbit_radius);
-        self.entities[idx] =
-            self.make_entity(id, spec_idx, Some(orbit_radius), &spec.entities[spec_idx], spec);
-    }
+    crate::short_fns!(pub(crate) fn respawn_entity(&mut self, idx: usize, spec: &ProceduralEnvSpec) => { let (id, spec_idx, orbit_radius) = (self.entities[idx].id, self.entities[idx].spec_idx, self.entities[idx].orbit_radius); self.entities[idx] = self.make_entity(id, spec_idx, Some(orbit_radius), &spec.entities[spec_idx], spec); };);
 
     fn initial_velocity(&mut self, ent_spec: &ProceduralEntitySpec) -> (f32, f32, [f32; 2]) {
         let spd = ent_spec.speed;
@@ -476,18 +421,10 @@ impl SimState {
         reward
     }
 
-    fn scale_vel(&mut self, k: f32) {
-        (self.player_vx, self.player_vy) = (self.player_vx * k, self.player_vy * k);
-    }
-
-    fn clamp_player(&mut self, x: f32, y: f32, pr: f32) {
-        (self.player_x, self.player_y) = (x.clamp(pr, 1.0 - pr), y.clamp(pr, 1.0 - pr));
-    }
-
-    fn apply_thrust(&mut self, accel: f32, spd: f32, damp: f32) {
-        self.player_vx = (self.player_vx + self.player_facing[0] * accel * spd * 0.5) * damp;
-        self.player_vy = (self.player_vy + self.player_facing[1] * accel * spd * 0.5) * damp;
-        clamp_speed(&mut self.player_vx, &mut self.player_vy, spd * 1.5);
+    crate::short_fns! {
+        fn scale_vel(&mut self, k: f32) => { (self.player_vx, self.player_vy) = (self.player_vx * k, self.player_vy * k); };
+        fn clamp_player(&mut self, x: f32, y: f32, pr: f32) => { (self.player_x, self.player_y) = (x.clamp(pr, 1.0 - pr), y.clamp(pr, 1.0 - pr)); };
+        fn apply_thrust(&mut self, accel: f32, spd: f32, damp: f32) => { self.player_vx = (self.player_vx + self.player_facing[0] * accel * spd * 0.5) * damp; self.player_vy = (self.player_vy + self.player_facing[1] * accel * spd * 0.5) * damp; clamp_speed(&mut self.player_vx, &mut self.player_vy, spd * 1.5); };
     }
 
     fn apply_action(
@@ -589,23 +526,7 @@ impl SimState {
         self.fire_cooldown = FIRE_COOLDOWN_STEPS;
     }
 
-    fn nearest_class(&self, spec: &ProceduralEnvSpec, cls: &str) -> Option<(f32, f32, f32)> {
-        self.entities
-            .iter()
-            .filter(|e| e.active && spec.entities[e.spec_idx].class_name == cls)
-            .map(|e| (e.x, e.y, dist2(self.player_x, self.player_y, e.x, e.y)))
-            .min_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(x, y, d2)| (x, y, d2.sqrt()))
-    }
+    crate::short_fns!(fn nearest_class(&self, spec: &ProceduralEnvSpec, cls: &str) -> Option<(f32, f32, f32)> => self.entities .iter() .filter(|e| e.active && spec.entities[e.spec_idx].class_name == cls) .map(|e| (e.x, e.y, dist2(self.player_x, self.player_y, e.x, e.y))) .min_by(|a, b| a.2.total_cmp(&b.2)) .map(|(x, y, d2)| (x, y, d2.sqrt())););
 }
 
-#[inline]
-fn clamp_axis(pos: &mut f32, vel: &mut f32, pr: f32) {
-    if *pos < pr {
-        *pos = pr;
-        *vel = vel.max(0.0);
-    } else if *pos > 1.0 - pr {
-        *pos = 1.0 - pr;
-        *vel = vel.min(0.0);
-    }
-}
+crate::short_fns!(#[inline] fn clamp_axis(pos: &mut f32, vel: &mut f32, pr: f32) => { if *pos < pr { *pos = pr; *vel = vel.max(0.0); } else if *pos > 1.0 - pr { *pos = 1.0 - pr; *vel = vel.min(0.0); } };);

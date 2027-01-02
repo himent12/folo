@@ -76,15 +76,7 @@ impl OmniScale {
     /// All supported [`OmniScale`] variants in ascending capacity order.
     pub const ALL: [Self; 4] = [Self::TinyTest, Self::Nano, Self::Small, Self::Medium];
 
-    /// Canonical architecture identifier (also written to `.folo` `folo.arch`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::TinyTest => "folo-omni-tiny",
-            Self::Nano => "folo-omni-n",
-            Self::Small => "folo-omni-s",
-            Self::Medium => "folo-omni-m",
-        }
-    }
+    crate::short_fns!(pub const fn as_str(self) -> &'static str => { match self { Self::TinyTest => "folo-omni-tiny", Self::Nano => "folo-omni-n", Self::Small => "folo-omni-s", Self::Medium => "folo-omni-m", } } => "Canonical architecture identifier (also written to `.folo` `folo.arch`).";);
 
     /// Parse a scale string (`"tiny"`, `"folo-omni-tiny"`, `"n"`, `"nano"`, `"folo-omni-n"`, etc.).
     pub fn parse(s: &str) -> Result<Self> {
@@ -99,37 +91,10 @@ impl OmniScale {
         }
     }
 
-    /// Convert from the wire [`folo_api::OmniScale`] enum.
-    pub fn from_api_scale(scale: ApiOmniScale) -> Result<Self> {
-        match scale {
-            ApiOmniScale::Tiny => Ok(Self::TinyTest),
-            ApiOmniScale::N => Ok(Self::Nano),
-            ApiOmniScale::S => Ok(Self::Small),
-            ApiOmniScale::M => Ok(Self::Medium),
-            ApiOmniScale::Unknown => {
-                Err(OmniError::Invalid("unsupported folo_api::OmniScale::Unknown".into()))
-            }
-        }
-    }
-
-    /// Convert to the wire [`folo_api::OmniScale`] enum.
-    pub const fn to_api_scale(self) -> ApiOmniScale {
-        match self {
-            Self::TinyTest => ApiOmniScale::Tiny,
-            Self::Nano => ApiOmniScale::N,
-            Self::Small => ApiOmniScale::S,
-            Self::Medium => ApiOmniScale::M,
-        }
-    }
-
-    /// Matching [`WorldScale`] preset for [`folo_world::WorldModelConfig`] interop.
-    pub const fn to_world_scale(self) -> WorldScale {
-        match self {
-            Self::TinyTest => WorldScale::TinyTest,
-            Self::Nano => WorldScale::Nano,
-            Self::Small => WorldScale::Small,
-            Self::Medium => WorldScale::Medium,
-        }
+    crate::short_fns! {
+        pub fn from_api_scale(scale: ApiOmniScale) -> Result<Self> => { match scale { ApiOmniScale::Tiny => Ok(Self::TinyTest), ApiOmniScale::N => Ok(Self::Nano), ApiOmniScale::S => Ok(Self::Small), ApiOmniScale::M => Ok(Self::Medium), ApiOmniScale::Unknown => { Err(OmniError::Invalid("unsupported folo_api::OmniScale::Unknown".into())) } } } => "Convert from the wire [`folo_api::OmniScale`] enum.";
+        pub const fn to_api_scale(self) -> ApiOmniScale => { match self { Self::TinyTest => ApiOmniScale::Tiny, Self::Nano => ApiOmniScale::N, Self::Small => ApiOmniScale::S, Self::Medium => ApiOmniScale::M, } } => "Convert to the wire [`folo_api::OmniScale`] enum.";
+        pub const fn to_world_scale(self) -> WorldScale => { match self { Self::TinyTest => WorldScale::TinyTest, Self::Nano => WorldScale::Nano, Self::Small => WorldScale::Small, Self::Medium => WorldScale::Medium, } } => "Matching [`WorldScale`] preset for [`folo_world::WorldModelConfig`] interop.";
     }
 
     /// Exact architectural hyperparameters for this scale.
@@ -192,39 +157,23 @@ impl OmniScale {
 }
 
 impl fmt::Display for OmniScale {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.write_str(self.as_str()););
 }
 
 impl FromStr for OmniScale {
     type Err = OmniError;
 
-    fn from_str(s: &str) -> Result<Self> {
-        Self::parse(s)
-    }
+    crate::short_fns!(fn from_str(s: &str) -> Result<Self> => Self::parse(s););
 }
 
-fn is_default_latent_channels(v: &usize) -> bool {
-    *v == 3
-}
-fn is_default_latent_downsample(v: &usize) -> bool {
-    *v == 1
-}
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-fn default_bridge_loops() -> usize {
-    1
-}
-fn is_default_bridge_loops(v: &usize) -> bool {
-    *v == 1
+crate::short_fns! {
+    fn is_default_latent_channels(v: &usize) -> bool => *v == 3;
+    fn is_default_latent_downsample(v: &usize) -> bool => *v == 1;
+    fn is_false(v: &bool) -> bool => !*v;
+    fn is_zero_usize(v: &usize) -> bool => *v == 0;
+    fn is_zero_u32(v: &u32) -> bool => *v == 0;
+    fn default_bridge_loops() -> usize => 1;
+    fn is_default_bridge_loops(v: &usize) -> bool => *v == 1;
 }
 
 folo_data::data_structs! {
@@ -266,25 +215,7 @@ folo_data::data_structs! {
 }
 
 impl OmniModelConfig {
-    /// Construct a pixel-space [`OmniModelConfig`] with sensible defaults.
-    pub fn new(
-        scale: OmniScale,
-        image_size: [usize; 2],
-        num_classes: usize,
-        context_len: usize,
-        action: WorldActionConfig,
-    ) -> Self {
-        let min_grid = (image_size[0].max(image_size[1]) / 8).max(8);
-        Self {
-            scale,
-            image_size,
-            num_classes,
-            context_len,
-            action,
-            max_grid_hw: min_grid.max(64),
-            ..Self::default()
-        }
-    }
+    crate::short_fns!(pub fn new( scale: OmniScale, image_size: [usize; 2], num_classes: usize, context_len: usize, action: WorldActionConfig, ) -> Self => { let min_grid = (image_size[0].max(image_size[1]) / 8).max(8); Self { scale, image_size, num_classes, context_len, action, max_grid_hw: min_grid.max(64), ..Self::default() } } => "Construct a pixel-space [`OmniModelConfig`] with sensible defaults.";);
 
     builder_setters! {
         with_class_names(class_names: Vec<String>) => "Set class names (must match `num_classes` when non-empty).";
@@ -312,13 +243,7 @@ impl OmniModelConfig {
         with_pixel_perception(pixel_perception: bool) => "Enable or disable decoupled full-resolution pixel perception with d4 latent dynamics.";
     }
 
-    /// Configure latent-space operation paired with a [`folo_world::SpatialCodec`] of
-    /// `(latent_channels, latent_downsample)`.
-    pub fn with_latent(mut self, latent_channels: usize, latent_downsample: usize) -> Self {
-        (self.latent_space, self.latent_channels, self.latent_downsample) =
-            (true, latent_channels, latent_downsample);
-        self
-    }
+    crate::short_fns!(pub fn with_latent(mut self, latent_channels: usize, latent_downsample: usize) -> Self => { (self.latent_space, self.latent_channels, self.latent_downsample) = (true, latent_channels, latent_downsample); self } => "Configure latent-space operation paired with a [`folo_world::SpatialCodec`] of\n`(latent_channels, latent_downsample)`.";);
 
     pub_accessors! {
         const effective_downsample(&self) -> usize => if self.latent_space { self.latent_downsample } else { 1 } => "Effective spatial downsampling factor of the dynamics core (`1` in pixel mode, `latent_downsample` in latent mode).";
@@ -329,39 +254,11 @@ impl OmniModelConfig {
         const context_channels(&self) -> usize => self.latent_channels * self.context_len => "Context tensor channel count (`latent_channels * context_len`).";
     }
 
-    /// Operating spatial resolution `[width, height]` fed into the dynamics core
-    /// (`image_size` in pixel mode; `[w / latent_downsample, h / latent_downsample]` in latent mode).
-    pub const fn operating_size(&self) -> [usize; 2] {
-        let ds = self.effective_downsample();
-        match (self.image_size[0].checked_div(ds), self.image_size[1].checked_div(ds)) {
-            (Some(w), Some(h)) => [w, h],
-            _ => [0, 0],
-        }
-    }
-
-    /// Effective P3–P5 detection head strides in input pixels (`[8, 16, 32]` in pixel or
-    /// `pixel_perception` mode, `[8 * ds, 16 * ds, 32 * ds]` in coupled latent mode).
-    ///
-    /// Matches [`crate::FuturePyramid`] strides even when `p2_head = true`.
-    pub const fn p3_to_p5_strides(&self) -> [u32; 3] {
-        let ds = self.perception_downsample() as u32;
-        [8 * ds, 16 * ds, 32 * ds]
-    }
-
-    /// All active detection head strides in input pixels (`[4 * ds, 8 * ds, 16 * ds, 32 * ds]`
-    /// when `p2_head = true`, else `[8 * ds, 16 * ds, 32 * ds]`).
-    pub fn all_detection_strides(&self) -> Vec<u32> {
-        let ds = self.perception_downsample() as u32;
-        if self.p2_head { vec![4 * ds, 8 * ds, 16 * ds, 32 * ds] } else { vec![8 * ds, 16 * ds, 32 * ds] }
-    }
-
-    /// True if `self` and `other` define identical model weights and architecture (ignoring the
-    /// runtime-only `grad_checkpoint` flag).
-    pub fn same_architecture(&self, other: &Self) -> bool {
-        let (mut a, mut b) = (self.clone(), other.clone());
-        (a.grad_checkpoint, b.grad_checkpoint) = (false, false);
-        (a.max_context_noise, b.max_context_noise) = (0.0, 0.0);
-        a == b && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
+    crate::short_fns! {
+        pub const fn operating_size(&self) -> [usize; 2] => { let ds = self.effective_downsample(); match (self.image_size[0].checked_div(ds), self.image_size[1].checked_div(ds)) { (Some(w), Some(h)) => [w, h], _ => [0, 0], } } => "Operating spatial resolution `[width, height]` fed into the dynamics core\n(`image_size` in pixel mode; `[w / latent_downsample, h / latent_downsample]` in latent mode).";
+        pub const fn p3_to_p5_strides(&self) -> [u32; 3] => { let ds = self.perception_downsample() as u32; [8 * ds, 16 * ds, 32 * ds] } => "Effective P3–P5 detection head strides in input pixels (`[8, 16, 32]` in pixel or\n`pixel_perception` mode, `[8 * ds, 16 * ds, 32 * ds]` in coupled latent mode).\n\nMatches [`crate::FuturePyramid`] strides even when `p2_head = true`.";
+        pub fn all_detection_strides(&self) -> Vec<u32> => { let ds = self.perception_downsample() as u32; if self.p2_head { vec![4 * ds, 8 * ds, 16 * ds, 32 * ds] } else { vec![8 * ds, 16 * ds, 32 * ds] } } => "All active detection head strides in input pixels (`[4 * ds, 8 * ds, 16 * ds, 32 * ds]`\nwhen `p2_head = true`, else `[8 * ds, 16 * ds, 32 * ds]`).";
+        pub fn same_architecture(&self, other: &Self) -> bool => { let (mut a, mut b) = (self.clone(), other.clone()); (a.grad_checkpoint, b.grad_checkpoint) = (false, false); (a.max_context_noise, b.max_context_noise) = (0.0, 0.0); a == b && self.max_context_noise.to_bits() == other.max_context_noise.to_bits() } => "True if `self` and `other` define identical model weights and architecture (ignoring the\nruntime-only `grad_checkpoint` flag).";
     }
 
     /// Validate every architectural and numeric invariant.

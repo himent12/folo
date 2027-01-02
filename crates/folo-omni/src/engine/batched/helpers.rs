@@ -18,10 +18,7 @@ use super::super::{OmniModel, cast_dtype, map_future_pyramid, validate_state_com
 use super::BatchedOmniRolloutEngine;
 use super::state::{BatchedOmniState, FuturePyramidTag, PrevFutureF3Tag};
 
-#[inline]
-pub(super) fn make_broadcast_root_tag(engine_id: u64, context: &Tensor) -> (u64, TensorId, u64) {
-    (engine_id, context.id(), context.storage_version())
-}
+crate::short_fns!(#[inline] pub(super) fn make_broadcast_root_tag(engine_id: u64, context: &Tensor) -> (u64, TensorId, u64) => (engine_id, context.id(), context.storage_version()););
 
 /// Validate a single-stream [`OmniRolloutState`] and broadcast it across `batch_size` lanes.
 #[allow(clippy::too_many_arguments)]
@@ -182,26 +179,9 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
     })
 }
 
-pub(super) fn pack_prior_outputs(prior: PreparedObjectPrior, next_n3: Option<Tensor>) -> Vec<Tensor> {
-    let mut out = Vec::with_capacity(4);
-    out.extend([prior.spatial, prior.cond]);
-    out.extend(prior.grounding);
-    out.extend(next_n3);
-    out
-}
-
-pub(super) fn unpack_prior_outputs(
-    mut outs: Vec<Tensor>,
-    want_grounding: bool,
-    has_next_n3: bool,
-    caller: &str,
-) -> Result<(PreparedObjectPrior, Option<Tensor>)> {
-    let next_n3 = if has_next_n3 { outs.pop() } else { None };
-    let grounding = if want_grounding { outs.pop() } else { None };
-    let (Some(cond), Some(spatial)) = (outs.pop(), outs.pop()) else {
-        bail_omni!("{caller}: missing prior outputs");
-    };
-    Ok((PreparedObjectPrior { spatial, cond, grounding }, next_n3))
+crate::short_fns! {
+    pub(super) fn pack_prior_outputs(prior: PreparedObjectPrior, next_n3: Option<Tensor>) -> Vec<Tensor> => { let mut out = Vec::with_capacity(4); out.extend([prior.spatial, prior.cond]); out.extend(prior.grounding); out.extend(next_n3); out };
+    pub(super) fn unpack_prior_outputs( mut outs: Vec<Tensor>, want_grounding: bool, has_next_n3: bool, caller: &str, ) -> Result<(PreparedObjectPrior, Option<Tensor>)> => { let next_n3 = if has_next_n3 { outs.pop() } else { None }; let grounding = if want_grounding { outs.pop() } else { None }; let (Some(cond), Some(spatial)) = (outs.pop(), outs.pop()) else { bail_omni!("{caller}: missing prior outputs"); }; Ok((PreparedObjectPrior { spatial, cond, grounding }, next_n3)) };
 }
 
 impl<M: OmniModel> BatchedOmniRolloutEngine<M> {

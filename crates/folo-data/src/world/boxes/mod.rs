@@ -33,12 +33,7 @@ const ENV_CLASSES: &[(&str, &[&str])] = &[
     ("racer3d", &["player", "checkpoint", "rival", "boost"]),
 ];
 
-/// Canonical deterministic ordered semantic entity class list for each of the 10 built-in world environments.
-///
-/// Returns `None` for unknown environment names.
-pub fn env_entity_classes(env_name: &str) -> Option<&'static [&'static str]> {
-    ENV_CLASSES.iter().find(|(n, _)| env_name.eq_ignore_ascii_case(n)).map(|(_, c)| *c)
-}
+crate::short_fns!(pub fn env_entity_classes(env_name: &str) -> Option<&'static [&'static str]> => ENV_CLASSES.iter().find(|(n, _)| env_name.eq_ignore_ascii_case(n)).map(|(_, c)| *c) => "Canonical deterministic ordered semantic entity class list for each of the 10 built-in world environments.\n\nReturns `None` for unknown environment names.";);
 
 crate::data_structs! {
     /// One entity bounding box in normalized `[0, 1]` YOLO centre coordinates `(cx, cy, w, h)`.
@@ -52,49 +47,13 @@ crate::data_structs! {
 }
 
 impl FrameBox {
-    /// Converts this box to `[class_id as f32, cx, cy, w, h]`.
-    #[inline]
-    pub fn to_array(&self) -> [f32; 5] {
-        [self.class_id as f32, self.cx, self.cy, self.w, self.h]
-    }
-
-    /// Reconstructs a [`FrameBox`] from `[class_id, cx, cy, w, h]`.
-    #[inline]
-    pub fn from_array(arr: [f32; 5]) -> Self {
-        let class_id =
-            if arr[0].is_finite() && arr[0] >= 0.0 { arr[0].round().min(u32::MAX as f32) as u32 } else { 0 };
-        FrameBox { class_id, cx: arr[1], cy: arr[2], w: arr[3], h: arr[4] }
-    }
-
-    /// Mirrors this box horizontally (`cx -> 1.0 - cx`).
-    #[inline]
-    pub fn flip_horizontal(&self) -> Self {
-        FrameBox {
-            class_id: self.class_id,
-            cx: (1.0 - self.cx).clamp(0.0, 1.0),
-            cy: self.cy,
-            w: self.w,
-            h: self.h,
-        }
-    }
-
-    /// Converts this [`FrameBox`] to a [`BBox`].
-    #[inline]
-    pub fn to_bbox(&self) -> BBox {
-        BBox::new(self.class_id, self.cx, self.cy, self.w, self.h)
-    }
-
-    /// Converts a [`BBox`] to a [`FrameBox`].
-    #[inline]
-    pub fn from_bbox(b: BBox) -> Self {
-        FrameBox { class_id: b.class, cx: b.cx, cy: b.cy, w: b.w, h: b.h }
-    }
-
-    /// Builds a [`FrameBox`] from normalized `[x0, y0, x1, y1]` if width and height are positive.
-    #[inline]
-    pub(crate) fn from_xyxy(class_id: u32, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<Self> {
-        let (w, h) = (x1 - x0, y1 - y0);
-        (w > 0.0 && h > 0.0).then_some(FrameBox { class_id, cx: (x0 + x1) * 0.5, cy: (y0 + y1) * 0.5, w, h })
+    crate::short_fns! {
+        #[inline] pub fn to_array(&self) -> [f32; 5] => [self.class_id as f32, self.cx, self.cy, self.w, self.h] => "Converts this box to `[class_id as f32, cx, cy, w, h]`.";
+        #[inline] pub fn from_array(arr: [f32; 5]) -> Self => { let class_id = if arr[0].is_finite() && arr[0] >= 0.0 { arr[0].round().min(u32::MAX as f32) as u32 } else { 0 }; FrameBox { class_id, cx: arr[1], cy: arr[2], w: arr[3], h: arr[4] } } => "Reconstructs a [`FrameBox`] from `[class_id, cx, cy, w, h]`.";
+        #[inline] pub fn flip_horizontal(&self) -> Self => { FrameBox { class_id: self.class_id, cx: (1.0 - self.cx).clamp(0.0, 1.0), cy: self.cy, w: self.w, h: self.h, } } => "Mirrors this box horizontally (`cx -> 1.0 - cx`).";
+        #[inline] pub fn to_bbox(&self) -> BBox => BBox::new(self.class_id, self.cx, self.cy, self.w, self.h) => "Converts this [`FrameBox`] to a [`BBox`].";
+        #[inline] pub fn from_bbox(b: BBox) -> Self => { FrameBox { class_id: b.class, cx: b.cx, cy: b.cy, w: b.w, h: b.h } } => "Converts a [`BBox`] to a [`FrameBox`].";
+        #[inline] pub(crate) fn from_xyxy(class_id: u32, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<Self> => { let (w, h) = (x1 - x0, y1 - y0); (w > 0.0 && h > 0.0).then_some(FrameBox { class_id, cx: (x0 + x1) * 0.5, cy: (y0 + y1) * 0.5, w, h }) } => "Builds a [`FrameBox`] from normalized `[x0, y0, x1, y1]` if width and height are positive.";
     }
 
     /// Maps normalized coordinates across [`ResizeMode`] when source and target frame dimensions differ.
@@ -381,31 +340,10 @@ impl WorldBoxSidecar {
     }
 }
 
-pub(crate) fn parse_split_name(split: &str) -> Result<Split> {
-    match split {
-        "train" => Ok(Split::Train),
-        "val" => Ok(Split::Val),
-        "test" => Ok(Split::Test),
-        _ => bail_cfg!("invalid world split {split:?}; expected \"train\", \"val\", or \"test\""),
-    }
-}
-
-/// Canonical path of the additive box sidecar file (`<root>/<split>_boxes.json`).
-pub fn world_boxes_path(root: &Path, split: &str) -> Result<PathBuf> {
-    let split = parse_split_name(split)?;
-    Ok(root.join(format!("{}_boxes.json", split.as_str())))
-}
-
-/// Atomically saves a validated [`WorldBoxSidecar`] as compact deterministic JSON at `<root>/<split>_boxes.json`.
-pub fn save_world_boxes(root: &Path, split: &str, sidecar: &WorldBoxSidecar) -> Result<()> {
-    let path = world_boxes_path(root, split)?;
-    sidecar.validate()?;
-    mkdir(root)?;
-    write_file_atomic(&path, |w| {
-        serde_json::to_writer(w, sidecar).map_err(|e| {
-            DataError::Format(format!("failed to serialize {}: {e}", crate::paths::shown(&path)))
-        })
-    })
+crate::short_fns! {
+    pub(crate) fn parse_split_name(split: &str) -> Result<Split> => { match split { "train" => Ok(Split::Train), "val" => Ok(Split::Val), "test" => Ok(Split::Test), _ => bail_cfg!("invalid world split {split:?}; expected \"train\", \"val\", or \"test\""), } };
+    pub fn world_boxes_path(root: &Path, split: &str) -> Result<PathBuf> => { let split = parse_split_name(split)?; Ok(root.join(format!("{}_boxes.json", split.as_str()))) } => "Canonical path of the additive box sidecar file (`<root>/<split>_boxes.json`).";
+    pub fn save_world_boxes(root: &Path, split: &str, sidecar: &WorldBoxSidecar) -> Result<()> => { let path = world_boxes_path(root, split)?; sidecar.validate()?; mkdir(root)?; write_file_atomic(&path, |w| { serde_json::to_writer(w, sidecar).map_err(|e| { DataError::Format(format!("failed to serialize {}: {e}", crate::paths::shown(&path))) }) }) } => "Atomically saves a validated [`WorldBoxSidecar`] as compact deterministic JSON at `<root>/<split>_boxes.json`.";
 }
 
 /// Verifies `sidecar_path` passes [`crate::guard::check`] and resolves strictly inside `root`
@@ -435,35 +373,10 @@ pub(crate) fn resolve_contained_sidecar(
     Ok(Some((canon_path, meta)))
 }
 
-/// Resolves a box sidecar inside `root` and verifies that it is a regular file.
-pub(crate) fn resolve_contained_sidecar_file(
-    root: &Path,
-    sidecar_path: &Path,
-) -> Result<Option<(PathBuf, std::fs::Metadata)>> {
-    let Some((canon_path, meta)) = resolve_contained_sidecar(root, sidecar_path)? else {
-        return Ok(None);
-    };
-    let shown = crate::paths::shown(sidecar_path);
-    ensure_cfg!(meta.is_file(), "expected box sidecar {shown} to be a regular file");
-    Ok(Some((canon_path, meta)))
-}
-
-pub(crate) fn load_world_boxes_from_path(path: &Path) -> Result<WorldBoxSidecar> {
-    let bytes = read_guarded(path)?;
-    let sidecar: WorldBoxSidecar = serde_json::from_slice(&bytes).map_err(|e| {
-        DataError::Format(format!("{}: invalid world box sidecar JSON: {e}", crate::paths::shown(path)))
-    })?;
-    sidecar.validate()?;
-    Ok(sidecar)
-}
-
-/// Loads and validates `<root>/<split>_boxes.json`, returning `Ok(None)` when no sidecar file is present.
-pub fn load_world_boxes(root: &Path, split: &str) -> Result<Option<WorldBoxSidecar>> {
-    let path = world_boxes_path(root, split)?;
-    let Some((canon_path, _)) = resolve_contained_sidecar(root, &path)? else {
-        return Ok(None);
-    };
-    load_world_boxes_from_path(&canon_path).map(Some)
+crate::short_fns! {
+    pub(crate) fn resolve_contained_sidecar_file( root: &Path, sidecar_path: &Path, ) -> Result<Option<(PathBuf, std::fs::Metadata)>> => { let Some((canon_path, meta)) = resolve_contained_sidecar(root, sidecar_path)? else { return Ok(None); }; let shown = crate::paths::shown(sidecar_path); ensure_cfg!(meta.is_file(), "expected box sidecar {shown} to be a regular file"); Ok(Some((canon_path, meta))) } => "Resolves a box sidecar inside `root` and verifies that it is a regular file.";
+    pub(crate) fn load_world_boxes_from_path(path: &Path) -> Result<WorldBoxSidecar> => { let bytes = read_guarded(path)?; let sidecar: WorldBoxSidecar = serde_json::from_slice(&bytes).map_err(|e| { DataError::Format(format!("{}: invalid world box sidecar JSON: {e}", crate::paths::shown(path))) })?; sidecar.validate()?; Ok(sidecar) };
+    pub fn load_world_boxes(root: &Path, split: &str) -> Result<Option<WorldBoxSidecar>> => { let path = world_boxes_path(root, split)?; let Some((canon_path, _)) = resolve_contained_sidecar(root, &path)? else { return Ok(None); }; load_world_boxes_from_path(&canon_path).map(Some) } => "Loads and validates `<root>/<split>_boxes.json`, returning `Ok(None)` when no sidecar file is present.";
 }
 
 #[cfg(test)]

@@ -2,19 +2,9 @@ use super::*;
 use crate::rng::Rng;
 use crate::test_util::noisy_bytes;
 
-fn reference(rgb: &[u8], width: u32, height: u32, quality: u8) -> Vec<u8> {
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-        .encode(rgb, width, height, image::ExtendedColorType::Rgb8)
-        .unwrap();
-    out
-}
-
-fn check(rgb: &[u8], width: u32, height: u32, quality: u8, what: &str) {
-    if supported() {
-        let got = encode(rgb, width, height, quality).unwrap();
-        assert!(got == reference(rgb, width, height, quality), "{what}, {width}x{height}, quality {quality}");
-    }
+crate::short_fns! {
+    fn reference(rgb: &[u8], width: u32, height: u32, quality: u8) -> Vec<u8> => { let mut out = Vec::new(); image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality) .encode(rgb, width, height, image::ExtendedColorType::Rgb8) .unwrap(); out };
+    fn check(rgb: &[u8], width: u32, height: u32, quality: u8, what: &str) => { if supported() { let got = encode(rgb, width, height, quality).unwrap(); assert!(got == reference(rgb, width, height, quality), "{what}, {width}x{height}, quality {quality}"); } };
 }
 
 #[test]

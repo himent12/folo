@@ -49,64 +49,14 @@ pub use value::{
 };
 pub(crate) use window::{accumulate_loss, finish_window};
 
-/// Validate shared optimizer, learning rate schedule and clipping parameters.
-pub(crate) fn validate_wsd_optim_params(
-    lr0: f64,
-    lrf: f64,
-    weight_decay: f64,
-    wsd_decay_fraction: f64,
-    grad_clip: f32,
-) -> Result<()> {
-    check_finite_pos_f64(lr0, "lr0")?;
-    check_half_open_01_f64(lrf, "lrf")?;
-    check_finite_nonneg_f64(weight_decay, "weight_decay")?;
-    check_half_open_01_f64(wsd_decay_fraction, "wsd_decay_fraction")?;
-    check_finite_nonneg_f32(grad_clip, "grad_clip")
-}
-
-/// Build AdamW with the standard parameter groups and configured weight decay.
-pub(crate) fn init_adamw(model: &dyn Module, lr: f64, weight_decay: f64) -> Result<AdamW> {
-    let groups = StandardGroups::from_module(model).into_groups(lr, 0.9, weight_decay);
-    Ok(AdamW::new(groups)?)
-}
-
-/// Move the model to the requested training device and enable training mode.
-pub(crate) fn prepare_train_model<M: Module>(model: &mut M, device: Device) -> Result<()> {
-    if !device.is_cpu() {
-        model.to_device(device)?;
-    }
-    model.train();
-    Ok(())
-}
-
-/// Build an optional power-law EMA shadow copy of `model`.
-pub(crate) fn init_model_ema<M: Module>(
-    use_ema: bool,
-    ema_power: EmaPowerConfig,
-    model: &M,
-    clone_shadow: impl FnOnce() -> Result<M>,
-) -> Result<Option<ModelEma<M>>> {
-    use_ema.then(|| Ok(ModelEma::with_power(clone_shadow()?, model, ema_power)?)).transpose()
-}
-
-/// Ensure `<save_dir>/weights` exists when checkpoint saving is enabled.
-pub(crate) fn ensure_weights_dir(save_dir: &Option<PathBuf>) -> Result<()> {
-    if let Some(dir) = save_dir {
-        std::fs::create_dir_all(dir.join("weights"))?;
-    }
-    Ok(())
-}
-
-/// Run enabled validation at the configured interval and after the last epoch.
-#[inline]
-pub(crate) fn should_run_eval(has_val: bool, eval_every: u32, epochs_done: u32, total_epochs: u32) -> bool {
-    has_val && eval_every > 0 && (epochs_done.is_multiple_of(eval_every) || epochs_done == total_epochs)
-}
-
-/// Check the optional cancellation flag before starting more training work.
-#[inline]
-pub(crate) fn is_stop_requested(stop: &Option<Arc<AtomicBool>>) -> bool {
-    stop.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+crate::short_fns! {
+    pub(crate) fn validate_wsd_optim_params( lr0: f64, lrf: f64, weight_decay: f64, wsd_decay_fraction: f64, grad_clip: f32, ) -> Result<()> => { check_finite_pos_f64(lr0, "lr0")?; check_half_open_01_f64(lrf, "lrf")?; check_finite_nonneg_f64(weight_decay, "weight_decay")?; check_half_open_01_f64(wsd_decay_fraction, "wsd_decay_fraction")?; check_finite_nonneg_f32(grad_clip, "grad_clip") } => "Validate shared optimizer, learning rate schedule and clipping parameters.";
+    pub(crate) fn init_adamw(model: &dyn Module, lr: f64, weight_decay: f64) -> Result<AdamW> => { let groups = StandardGroups::from_module(model).into_groups(lr, 0.9, weight_decay); Ok(AdamW::new(groups)?) } => "Build AdamW with the standard parameter groups and configured weight decay.";
+    pub(crate) fn prepare_train_model<M: Module>(model: &mut M, device: Device) -> Result<()> => { if !device.is_cpu() { model.to_device(device)?; } model.train(); Ok(()) } => "Move the model to the requested training device and enable training mode.";
+    pub(crate) fn init_model_ema<M: Module>( use_ema: bool, ema_power: EmaPowerConfig, model: &M, clone_shadow: impl FnOnce() -> Result<M>, ) -> Result<Option<ModelEma<M>>> => use_ema.then(|| Ok(ModelEma::with_power(clone_shadow()?, model, ema_power)?)).transpose() => "Build an optional power-law EMA shadow copy of `model`.";
+    pub(crate) fn ensure_weights_dir(save_dir: &Option<PathBuf>) -> Result<()> => { if let Some(dir) = save_dir { std::fs::create_dir_all(dir.join("weights"))?; } Ok(()) } => "Ensure `<save_dir>/weights` exists when checkpoint saving is enabled.";
+    #[inline] pub(crate) fn should_run_eval(has_val: bool, eval_every: u32, epochs_done: u32, total_epochs: u32) -> bool => has_val && eval_every > 0 && (epochs_done.is_multiple_of(eval_every) || epochs_done == total_epochs) => "Run enabled validation at the configured interval and after the last epoch.";
+    #[inline] pub(crate) fn is_stop_requested(stop: &Option<Arc<AtomicBool>>) -> bool => stop.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) => "Check the optional cancellation flag before starting more training work.";
 }
 
 /// Compute the effective Self-Forcing probability for the current optimizer `step`.
@@ -202,25 +152,9 @@ pub fn resolve_resume_amp_scaler(amp: bool, saved: Option<GradScaler>) -> Result
     }
 }
 
-pub(crate) fn shuffle_slice<T>(slice: &mut [T], rng: &mut Rng) {
-    for i in (1..slice.len()).rev() {
-        let j = (rng.next_u64() as usize) % (i + 1);
-        slice.swap(i, j);
-    }
-}
-
-pub(crate) fn is_better_fitness(
-    best_from_val: bool,
-    from_val: bool,
-    best_fitness: Option<f64>,
-    fitness: f64,
-) -> bool {
-    fitness.is_finite()
-        && match (best_from_val, from_val, best_fitness) {
-            (true, false, _) => false,
-            (false, true, _) | (_, _, None) => true,
-            (_, _, Some(prev)) => !prev.is_finite() || fitness > prev,
-        }
+crate::short_fns! {
+    pub(crate) fn shuffle_slice<T>(slice: &mut [T], rng: &mut Rng) => { for i in (1..slice.len()).rev() { let j = (rng.next_u64() as usize) % (i + 1); slice.swap(i, j); } };
+    pub(crate) fn is_better_fitness( best_from_val: bool, from_val: bool, best_fitness: Option<f64>, fitness: f64, ) -> bool => { fitness.is_finite() && match (best_from_val, from_val, best_fitness) { (true, false, _) => false, (false, true, _) | (_, _, None) => true, (_, _, Some(prev)) => !prev.is_finite() || fitness > prev, } };
 }
 
 /// Read the losses of a finished gradient window and take one optimizer step, or back off the loss

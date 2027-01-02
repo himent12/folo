@@ -5,21 +5,20 @@ use super::{FlowWorldModel, WorldModel, impl_latent_world_model, validate_latent
 use crate::error::Result;
 use crate::vae::WorldVae;
 
-/// Action-conditioned latent-space flow-matching world model pairing a [`FlowWorldModel`] operating
-/// on `[B, C_z, H / s, W / s]` latents with an owned [`WorldVae`] [`SpatialCodec`] decoding predicted
-/// latents back to `[B, 3, H, W]` RGB frames.
-///
-/// Owning the [`WorldVae`] directly (rather than sharing an `Arc`) guarantees that calling
-/// `Module::to_device` or `Module::to_dtype` on one wrapper never mutates another wrapper's VAE
-/// tensors in place. Callers who want multiple independent wrappers from one trained VAE can pass
-/// `vae.clone_weights()?`.
-///
-/// Registering both `flow` and `vae` as [`Module`] children ensures `to_device`, `to_dtype`, `eval`,
-/// and [`crate::RolloutEngine`]'s [`folo_gpu::ForwardPlans::run_many`] external-tensor tracking cover
-/// the full end-to-end latent ODE + VAE decode pipeline with zero host uploads.
-pub struct LatentFlowWorldModel {
-    flow: FlowWorldModel,
-    vae: WorldVae,
+crate::pub_structs! {
+    /// Action-conditioned latent-space flow-matching world model pairing a [`FlowWorldModel`] operating
+    /// on `[B, C_z, H / s, W / s]` latents with an owned [`WorldVae`] [`SpatialCodec`] decoding predicted
+    /// latents back to `[B, 3, H, W]` RGB frames.
+    ///
+    /// Owning the [`WorldVae`] directly (rather than sharing an `Arc`) guarantees that calling
+    /// `Module::to_device` or `Module::to_dtype` on one wrapper never mutates another wrapper's VAE
+    /// tensors in place. Callers who want multiple independent wrappers from one trained VAE can pass
+    /// `vae.clone_weights()?`.
+    ///
+    /// Registering both `flow` and `vae` as [`Module`] children ensures `to_device`, `to_dtype`, `eval`,
+    /// and [`crate::RolloutEngine`]'s [`folo_gpu::ForwardPlans::run_many`] external-tensor tracking cover
+    /// the full end-to-end latent ODE + VAE decode pipeline with zero host uploads.
+    pub struct LatentFlowWorldModel { flow: FlowWorldModel, vae: WorldVae, }
 }
 
 impl LatentFlowWorldModel {
@@ -45,10 +44,7 @@ impl LatentFlowWorldModel {
         Ok(Self { flow, vae })
     }
 
-    /// Borrow the underlying latent-space [`FlowWorldModel`].
-    pub fn flow(&self) -> &FlowWorldModel {
-        &self.flow
-    }
+    crate::short_fns!(pub fn flow(&self) -> &FlowWorldModel => &self.flow => "Borrow the underlying latent-space [`FlowWorldModel`].";);
 }
 
 impl_latent_world_model!(LatentFlowWorldModel, flow, "flow", FlowWorldModel);

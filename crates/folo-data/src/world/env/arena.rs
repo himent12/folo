@@ -23,45 +23,18 @@ const BOUNCER_RGBS: [[u8; 3]; 4] = [
     [155, 95, 245], // violet
 ];
 
-#[derive(Clone)]
-struct Body {
-    id: u32,
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    r: f32,
-    color: [u8; 3],
-    shape_sides: u8,
-}
-
-#[derive(Clone)]
-struct Star {
-    id: u32,
-    x: f32,
-    y: f32,
-    r: f32,
-}
-
-#[derive(Clone)]
-struct Obstacle {
-    id: u32,
-    x: f32,
-    y: f32,
-    r: f32,
-}
-
-#[derive(Clone, Default)]
-struct ArenaState {
-    player_x: f32,
-    player_y: f32,
-    player_vx: f32,
-    player_vy: f32,
-    player_r: f32,
-    thrust_dir: [f32; 2],
-    bouncers: Vec<Body>,
-    stars: Vec<Star>,
-    obstacles: Vec<Obstacle>,
+crate::pub_structs! {
+    #[derive(Clone)]
+    struct Body { id: u32, x: f32, y: f32, vx: f32, vy: f32, r: f32, color: [u8; 3], shape_sides: u8, }
+    #[derive(Clone)]
+    struct Star { id: u32, x: f32, y: f32, r: f32, }
+    #[derive(Clone)]
+    struct Obstacle { id: u32, x: f32, y: f32, r: f32, }
+    #[derive(Clone, Default)]
+    struct ArenaState {
+        player_x: f32, player_y: f32, player_vx: f32, player_vy: f32, player_r: f32, thrust_dir: [f32; 2], bouncers: Vec<Body>,
+        stars: Vec<Star>, obstacles: Vec<Obstacle>,
+    }
 }
 
 define_env!(
@@ -71,12 +44,7 @@ define_env!(
 );
 
 impl ArenaEnv {
-    fn play_bounds(&self) -> (f32, f32, f32, f32) {
-        let (w, h) = self.base.res_f32();
-        let margin = (w.min(h) * 0.04).max(3.0);
-        let top = (h * 0.09).max(margin + 4.0);
-        (margin, top, w - margin, h - margin)
-    }
+    crate::short_fns!(fn play_bounds(&self) -> (f32, f32, f32, f32) => { let (w, h) = self.base.res_f32(); let margin = (w.min(h) * 0.04).max(3.0); let top = (h * 0.09).max(margin + 4.0); (margin, top, w - margin, h - margin) };);
 
     fn build_bg_cache(&mut self) {
         let (w, h) = self.base.res_usize();
@@ -155,28 +123,9 @@ impl ArenaEnv {
     }
 }
 
-fn star_poly(cx: f32, cy: f32, r: f32) -> Prim {
-    Prim::Poly(
-        (0..10)
-            .map(|i| {
-                let (s, c) = math::sin_cos(-PI * 0.5 + PI * i as f32 / 5.0);
-                let rr = if i % 2 == 0 { r } else { r * 0.45 };
-                [cx + rr * c, cy + rr * s]
-            })
-            .collect(),
-    )
-}
-
-fn reg_poly(cx: f32, cy: f32, r: f32, sides: u8, phase: f32) -> Prim {
-    let n = sides as usize;
-    Prim::Poly(
-        (0..n)
-            .map(|i| {
-                let (s, c) = math::sin_cos(phase + 2.0 * PI * i as f32 / n as f32);
-                [cx + r * c, cy + r * s]
-            })
-            .collect(),
-    )
+crate::short_fns! {
+    fn star_poly(cx: f32, cy: f32, r: f32) -> Prim => Prim::Poly( (0..10) .map(|i| { let (s, c) = math::sin_cos(-PI * 0.5 + PI * i as f32 / 5.0); let rr = if i % 2 == 0 { r } else { r * 0.45 }; [cx + rr * c, cy + rr * s] }) .collect(), );
+    fn reg_poly(cx: f32, cy: f32, r: f32, sides: u8, phase: f32) -> Prim => { let n = sides as usize; Prim::Poly( (0..n) .map(|i| { let (s, c) = math::sin_cos(phase + 2.0 * PI * i as f32 / n as f32); [cx + r * c, cy + r * s] }) .collect(), ) };
 }
 
 type CircleMut<'a> = (&'a mut f32, &'a mut f32, &'a mut f32, &'a mut f32, f32);
@@ -200,21 +149,7 @@ fn bounce_circle_circle(
     true
 }
 
-fn bounce_static_obs(x: &mut f32, y: &mut f32, vx: &mut f32, vy: &mut f32, r: f32, obs: &Obstacle) -> bool {
-    let ((dx, dy), min_d) = ((*x - obs.x, *y - obs.y), r + obs.r);
-    let d2 = dx * dx + dy * dy;
-    if d2 >= min_d * min_d {
-        return false;
-    }
-    let d = d2.sqrt().max(1e-4);
-    let (nx, ny) = (dx / d, dy / d);
-    (*x, *y) = (obs.x + nx * (min_d + 0.05), obs.y + ny * (min_d + 0.05));
-    let vn = *vx * nx + *vy * ny;
-    if vn < 0.0 {
-        (*vx, *vy) = (*vx - 2.0 * vn * nx, *vy - 2.0 * vn * ny);
-    }
-    true
-}
+crate::short_fns!(fn bounce_static_obs(x: &mut f32, y: &mut f32, vx: &mut f32, vy: &mut f32, r: f32, obs: &Obstacle) -> bool => { let ((dx, dy), min_d) = ((*x - obs.x, *y - obs.y), r + obs.r); let d2 = dx * dx + dy * dy; if d2 >= min_d * min_d { return false; } let d = d2.sqrt().max(1e-4); let (nx, ny) = (dx / d, dy / d); (*x, *y) = (obs.x + nx * (min_d + 0.05), obs.y + ny * (min_d + 0.05)); let vn = *vx * nx + *vy * ny; if vn < 0.0 { (*vx, *vy) = (*vx - 2.0 * vn * nx, *vy - 2.0 * vn * ny); } true };);
 
 impl Environment for ArenaEnv {
     impl_env_common!("arena", disc: ["noop", "up", "down", "left", "right", "up_left", "up_right", "down_left", "down_right"], cont: ["ax", "ay"]);

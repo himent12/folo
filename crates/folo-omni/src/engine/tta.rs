@@ -52,14 +52,9 @@ folo_data::data_structs! {
 }
 
 impl OmniTtaConfig {
-    /// Fast 2-view horizontal-flip TTA on the full frame (`flip_lr = true`, `crop_scales = [1.0]`).
-    pub fn flip_only() -> Self {
-        Self { flip_lr: true, crop_scales: vec![1.0], ..Self::default() }
-    }
-
-    /// Canonical single-view configuration (`flip_lr = false`, `crop_scales = [1.0]`).
-    pub fn single_view() -> Self {
-        Self { flip_lr: false, crop_scales: vec![1.0], ..Self::default() }
+    crate::short_fns! {
+        pub fn flip_only() -> Self => { Self { flip_lr: true, crop_scales: vec![1.0], ..Self::default() } } => "Fast 2-view horizontal-flip TTA on the full frame (`flip_lr = true`, `crop_scales = [1.0]`).";
+        pub fn single_view() -> Self => { Self { flip_lr: false, crop_scales: vec![1.0], ..Self::default() } } => "Canonical single-view configuration (`flip_lr = false`, `crop_scales = [1.0]`).";
     }
 
     builder_setters! {
@@ -105,19 +100,7 @@ impl OmniTtaConfig {
         Ok(())
     }
 
-    /// Validate all fields including `flip_class_map` length against `num_classes`.
-    pub fn validate_for_classes(&self, num_classes: usize) -> Result<()> {
-        self.validate()?;
-        check_ge1("OmniTtaConfig", "num_classes", num_classes)?;
-        if let Some(ref map) = self.flip_class_map {
-            ensure_omni!(
-                map.len() == num_classes,
-                "OmniTtaConfig: flip_class_map len ({}) != model num_classes ({num_classes})",
-                map.len()
-            );
-        }
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate_for_classes(&self, num_classes: usize) -> Result<()> => { self.validate()?; check_ge1("OmniTtaConfig", "num_classes", num_classes)?; if let Some(ref map) = self.flip_class_map { ensure_omni!( map.len() == num_classes, "OmniTtaConfig: flip_class_map len ({}) != model num_classes ({num_classes})", map.len() ); } Ok(()) } => "Validate all fields including `flip_class_map` length against `num_classes`.";);
 }
 
 folo_data::data_structs! {
@@ -137,25 +120,10 @@ folo_data::data_structs! {
 }
 
 impl TtaCropRect {
-    /// Full-frame crop covering `[0, width) x [0, height)`.
-    #[inline]
-    pub const fn full(width: u32, height: u32) -> Self {
-        Self { x: 0, y: 0, width, height }
-    }
+    crate::short_fns!(#[inline] pub const fn full(width: u32, height: u32) -> Self => { Self { x: 0, y: 0, width, height } } => "Full-frame crop covering `[0, width) x [0, height)`.";);
 }
 
-/// Strict deterministic total ordering for detections:
-/// `score` descending, then `class` ascending, then `x1`, `y1`, `x2`, `y2` ascending.
-#[inline]
-pub fn cmp_detection_desc(a: &Detection, b: &Detection) -> Ordering {
-    b.score
-        .total_cmp(&a.score)
-        .then_with(|| a.class.cmp(&b.class))
-        .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-        .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-        .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2))
-        .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
-}
+crate::short_fns!(#[inline] pub fn cmp_detection_desc(a: &Detection, b: &Detection) -> Ordering => b.score .total_cmp(&a.score) .then_with(|| a.class.cmp(&b.class)) .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1)) .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1)) .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2)) .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2)) => "Strict deterministic total ordering for detections:\n`score` descending, then `class` ascending, then `x1`, `y1`, `x2`, `y2` ascending.";);
 
 /// Compute the centered crop rectangle of ratio `scale` in `(0.25, 1.0]` inside `img_w x img_h`.
 pub fn centered_crop_rect(img_w: u32, img_h: u32, scale: f32) -> Result<TtaCropRect> {
@@ -177,23 +145,9 @@ pub fn centered_crop_rect(img_w: u32, img_h: u32, scale: f32) -> Result<TtaCropR
     Ok(TtaCropRect { x, y, width: cw, height: ch })
 }
 
-fn validate_detection_finite(det: &Detection, caller: &str) -> Result<()> {
-    ensure_omni!(
-        det.bbox.to_array().into_iter().all(f32::is_finite),
-        "{caller}: non-finite detection ({det:?})"
-    );
-    check_prob_f32(caller, "detection score", det.score)
-}
-
-fn check_crop_in_bounds(crop: TtaCropRect, img_w: u32, img_h: u32, label: &str) -> Result<()> {
-    ensure_omni!(
-        crop.width > 0
-            && crop.height > 0
-            && crop.x.checked_add(crop.width).is_some_and(|e| e <= img_w)
-            && crop.y.checked_add(crop.height).is_some_and(|e| e <= img_h),
-        "{label}: crop {crop:?} out of bounds for {img_w}x{img_h}"
-    );
-    Ok(())
+crate::short_fns! {
+    fn validate_detection_finite(det: &Detection, caller: &str) -> Result<()> => { ensure_omni!( det.bbox.to_array().into_iter().all(f32::is_finite), "{caller}: non-finite detection ({det:?})" ); check_prob_f32(caller, "detection score", det.score) };
+    fn check_crop_in_bounds(crop: TtaCropRect, img_w: u32, img_h: u32, label: &str) -> Result<()> => { ensure_omni!( crop.width > 0 && crop.height > 0 && crop.x.checked_add(crop.width).is_some_and(|e| e <= img_w) && crop.y.checked_add(crop.height).is_some_and(|e| e <= img_h), "{label}: crop {crop:?} out of bounds for {img_w}x{img_h}" ); Ok(()) };
 }
 
 /// Map one detection from a resized `[view_w, view_h]` augmented view (optionally horizontally
@@ -256,49 +210,14 @@ pub fn unmap_view_detection(
     Ok((x2 > x1 && y2 > y1).then_some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score: det.score, class }))
 }
 
-#[inline]
-pub(crate) fn box_iou_f64(a: [f64; 4], b: [f64; 4]) -> f64 {
-    let iw = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
-    let ih = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
-    let inter = iw * ih;
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
-    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
-    let union = area_a + area_b - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
+crate::short_fns! {
+    #[inline] pub(crate) fn box_iou_f64(a: [f64; 4], b: [f64; 4]) -> f64 => { let iw = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0); let ih = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0); let inter = iw * ih; if inter <= 0.0 { return 0.0; } let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0); let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0); let union = area_a + area_b - inter; if union > 0.0 { inter / union } else { 0.0 } };
+    #[inline] fn crop_coverage_f64(b: [f64; 4], crop: TtaCropRect) -> f64 => { let area = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0); if area <= 0.0 { return 0.0; } let (cx1, cy1) = (f64::from(crop.x), f64::from(crop.y)); let (cx2, cy2) = (cx1 + f64::from(crop.width), cy1 + f64::from(crop.height)); let iw = (b[2].min(cx2) - b[0].max(cx1)).max(0.0); let ih = (b[3].min(cy2) - b[1].max(cy1)).max(0.0); ((iw * ih) / area).clamp(0.0, 1.0) };
+    #[inline] fn touches_interior_crop_edge(bbox: Xyxy, crop: TtaCropRect, [img_w, img_h]: [u32; 2]) -> bool => { const EPS: f32 = 1e-3; (crop.x > 0 && bbox.x1 <= crop.x as f32 + EPS) || (crop.x + crop.width < img_w && bbox.x2 >= (crop.x + crop.width) as f32 - EPS) || (crop.y > 0 && bbox.y1 <= crop.y as f32 + EPS) || (crop.y + crop.height < img_h && bbox.y2 >= (crop.y + crop.height) as f32 - EPS) };
 }
 
-#[inline]
-fn crop_coverage_f64(b: [f64; 4], crop: TtaCropRect) -> f64 {
-    let area = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
-    if area <= 0.0 {
-        return 0.0;
-    }
-    let (cx1, cy1) = (f64::from(crop.x), f64::from(crop.y));
-    let (cx2, cy2) = (cx1 + f64::from(crop.width), cy1 + f64::from(crop.height));
-    let iw = (b[2].min(cx2) - b[0].max(cx1)).max(0.0);
-    let ih = (b[3].min(cy2) - b[1].max(cy1)).max(0.0);
-    ((iw * ih) / area).clamp(0.0, 1.0)
-}
-
-#[inline]
-fn touches_interior_crop_edge(bbox: Xyxy, crop: TtaCropRect, [img_w, img_h]: [u32; 2]) -> bool {
-    const EPS: f32 = 1e-3;
-    (crop.x > 0 && bbox.x1 <= crop.x as f32 + EPS)
-        || (crop.x + crop.width < img_w && bbox.x2 >= (crop.x + crop.width) as f32 - EPS)
-        || (crop.y > 0 && bbox.y1 <= crop.y as f32 + EPS)
-        || (crop.y + crop.height < img_h && bbox.y2 >= (crop.y + crop.height) as f32 - EPS)
-}
-
-struct WbfCluster {
-    class: u32,
-    weighted_coords: [f64; 4],
-    weight_sum: f64,
-    fused_box: [f64; 4],
-    view_best_score: Vec<f64>,
-    distinct_views: usize,
+crate::pub_structs! {
+    struct WbfCluster { class: u32, weighted_coords: [f64; 4], weight_sum: f64, fused_box: [f64; 4], view_best_score: Vec<f64>, distinct_views: usize, }
 }
 
 /// Fuse per-view detections (already mapped into original `[img_w, img_h]` pixel coordinates)

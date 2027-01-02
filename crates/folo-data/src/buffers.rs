@@ -32,17 +32,10 @@ const TLS_SCRATCH_U8_MAX_BYTES: usize = 256 << 10;
 const TLS_SCRATCH_U32_SLOTS: usize = 8;
 const TLS_SCRATCH_U32_MAX_ELEMS: usize = 32 << 10;
 
-struct Pool {
-    free: Vec<Vec<u8>>,
-    bytes: usize,
-    /// Threads inside [`pooled`].
-    users: usize,
-}
-
-#[derive(Default)]
-struct TlsPool {
-    free: Vec<Vec<u8>>,
-    bytes: usize,
+crate::pub_structs! {
+    struct Pool { free: Vec<Vec<u8>>, bytes: usize, users: usize => "Threads inside [`pooled`].", }
+    #[derive(Default)]
+    struct TlsPool { free: Vec<Vec<u8>>, bytes: usize, }
 }
 
 /// Maximum capacity of the per-thread reusable file-read buffer (keeps typical JPEGs warm with zero allocs).
@@ -53,36 +46,18 @@ const TLS_FILE_BUFS: usize = 5;
 /// inference `Letterbox`), avoiding repeated OS virtual page faults on Windows while bounding per-thread memory.
 const TLS_BOX_BUF_MAX_BYTES: usize = 4 << 20;
 
-#[derive(Default)]
-pub(crate) struct TlsScratch {
-    u8s: Vec<Vec<u8>>,
-    u32s: Vec<Vec<u32>>,
-    /// Idle file-read buffers.
-    files: Vec<Vec<u8>>,
-    box_buf: Vec<u8>,
+crate::pub_structs! {
+    #[derive(Default)]
+    pub(crate) struct TlsScratch { u8s: Vec<Vec<u8>>, u32s: Vec<Vec<u32>>, files: Vec<Vec<u8>> => "Idle file-read buffers.", box_buf: Vec<u8>, }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool { free: Vec::new(), bytes: 0, users: 0 });
 /// Total bytes retained across the global pool and every thread's `TLS_POOL`, enforcing [`MAX_BYTES`] process-wide.
 static TOTAL_POOLED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-fn try_reserve_pooled(cap: usize) -> bool {
-    let mut cur = TOTAL_POOLED_BYTES.load(Ordering::Relaxed);
-    loop {
-        let Some(next) = cur.checked_add(cap).filter(|&n| n <= MAX_BYTES) else {
-            return false;
-        };
-        match TOTAL_POOLED_BYTES.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(now) => cur = now,
-        }
-    }
-}
-
-fn release_pooled(cap: usize) {
-    if cap > 0 {
-        TOTAL_POOLED_BYTES.fetch_sub(cap, Ordering::AcqRel);
-    }
+crate::short_fns! {
+    fn try_reserve_pooled(cap: usize) -> bool => { let mut cur = TOTAL_POOLED_BYTES.load(Ordering::Relaxed); loop { let Some(next) = cur.checked_add(cap).filter(|&n| n <= MAX_BYTES) else { return false; }; match TOTAL_POOLED_BYTES.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) { Ok(_) => return true, Err(now) => cur = now, } } };
+    fn release_pooled(cap: usize) => { if cap > 0 { TOTAL_POOLED_BYTES.fetch_sub(cap, Ordering::AcqRel); } };
 }
 
 thread_local! {
@@ -93,9 +68,7 @@ thread_local! {
     };
 }
 
-fn lock() -> std::sync::MutexGuard<'static, Pool> {
-    POOL.lock().unwrap_or_else(|p| p.into_inner())
-}
+crate::short_fns!(fn lock() -> std::sync::MutexGuard<'static, Pool> => POOL.lock().unwrap_or_else(|p| p.into_inner()););
 
 fn take_from(free: &mut Vec<Vec<u8>>, bytes: &mut usize, len: usize) -> Option<Vec<u8>> {
     // The smallest free buffer that holds `len` without wasting more than half of it, preferring buffers whose
@@ -144,20 +117,9 @@ pub(crate) fn pooled<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The capacity a new buffer of `len` bytes gets: `len` rounded up to `2^k · {1, 1.25, 1.5, 1.75}`, so images of
-/// nearby sizes can use each other's buffers.
-fn class(len: usize) -> usize {
-    let p = len.next_power_of_two();
-    let quarter = (p / 8).max(1);
-    len.div_ceil(quarter) * quarter
-}
-
-fn fit_len(mut b: Vec<u8>, len: usize) -> Vec<u8> {
-    b.truncate(len);
-    if b.len() < len {
-        b.resize(len, 0);
-    }
-    b
+crate::short_fns! {
+    fn class(len: usize) -> usize => { let p = len.next_power_of_two(); let quarter = (p / 8).max(1); len.div_ceil(quarter) * quarter } => "The capacity a new buffer of `len` bytes gets: `len` rounded up to `2^k · {1, 1.25, 1.5, 1.75}`, so images of\nnearby sizes can use each other's buffers.";
+    fn fit_len(mut b: Vec<u8>, len: usize) -> Vec<u8> => { b.truncate(len); if b.len() < len { b.resize(len, 0); } b };
 }
 
 /// A buffer of `len` bytes whose contents are unspecified (left over from an earlier use, or zeros): for a caller
@@ -178,12 +140,7 @@ pub(crate) fn scratch(len: usize) -> Vec<u8> {
     found.map_or_else(|| fit_len(Vec::with_capacity(class(len)), len), |b| fit_len(b, len))
 }
 
-/// A buffer of `len` zero bytes, as `vec![0; len]`.
-pub(crate) fn zeroed(len: usize) -> Vec<u8> {
-    let mut b = scratch(len);
-    b.fill(0);
-    b
-}
+crate::short_fns!(pub(crate) fn zeroed(len: usize) -> Vec<u8> => { let mut b = scratch(len); b.fill(0); b } => "A buffer of `len` zero bytes, as `vec![0; len]`.";);
 
 /// Checks out a reusable byte buffer for `box_downsample` inside [`crate::resize::RowResizer`]: uses the
 /// process pool inside [`pooled`], or a bounded per-thread TLS slot (up to 4 MiB) outside [`pooled`] so
@@ -209,23 +166,7 @@ pub(crate) fn scratch_box(len: usize) -> Vec<u8> {
     )
 }
 
-/// Returns a buffer checked out by [`scratch_box`].
-pub(crate) fn recycle_box(buf: Vec<u8>) {
-    if POOLED.with(|p| p.get()) {
-        recycle(buf);
-        return;
-    }
-    let cap = buf.capacity();
-    if cap == 0 || cap > TLS_BOX_BUF_MAX_BYTES {
-        return;
-    }
-    let _ = TLS_SCRATCH.try_with(|ts| {
-        let mut ts = ts.borrow_mut();
-        if ts.box_buf.capacity() < cap {
-            ts.box_buf = buf;
-        }
-    });
-}
+crate::short_fns!(pub(crate) fn recycle_box(buf: Vec<u8>) => { if POOLED.with(|p| p.get()) { recycle(buf); return; } let cap = buf.capacity(); if cap == 0 || cap > TLS_BOX_BUF_MAX_BYTES { return; } let _ = TLS_SCRATCH.try_with(|ts| { let mut ts = ts.borrow_mut(); if ts.box_buf.capacity() < cap { ts.box_buf = buf; } }); } => "Returns a buffer checked out by [`scratch_box`].";);
 
 /// Gives `buf` back for reuse (on a pooled thread; elsewhere it is dropped).
 pub(crate) fn recycle(buf: Vec<u8>) {
@@ -266,34 +207,22 @@ pub(crate) trait ScratchElem: Copy + Default + 'static {
 impl ScratchElem for u8 {
     const MAX_ELEMS: usize = TLS_SCRATCH_U8_MAX_BYTES;
     const SLOTS: usize = TLS_SCRATCH_U8_SLOTS;
-    #[inline]
-    fn pool(ts: &mut TlsScratch) -> &mut Vec<Vec<Self>> {
-        &mut ts.u8s
-    }
+    crate::short_fns!(#[inline] fn pool(ts: &mut TlsScratch) -> &mut Vec<Vec<Self>> => &mut ts.u8s;);
 }
 
 impl ScratchElem for u32 {
     const MAX_ELEMS: usize = TLS_SCRATCH_U32_MAX_ELEMS;
     const SLOTS: usize = TLS_SCRATCH_U32_SLOTS;
-    #[inline]
-    fn pool(ts: &mut TlsScratch) -> &mut Vec<Vec<Self>> {
-        &mut ts.u32s
-    }
+    crate::short_fns!(#[inline] fn pool(ts: &mut TlsScratch) -> &mut Vec<Vec<Self>> => &mut ts.u32s;);
 }
 
-/// Reusable per-thread scratch buffer checked out from TLS and returned on drop without truncating its
-/// initialised length, so steady-state row/band scratch incurs zero allocations and zero zeroing.
-pub(crate) struct ScratchBuf<T: ScratchElem> {
-    buf: Vec<T>,
-    len: usize,
+crate::pub_structs! {
+    #[doc = "Reusable per-thread scratch buffer checked out from TLS and returned on drop without truncating its\ninitialised length, so steady-state row/band scratch incurs zero allocations and zero zeroing."]
+    pub(crate) struct ScratchBuf<T: ScratchElem> { buf: Vec<T>, len: usize, }
 }
 
 impl<T: ScratchElem> ScratchBuf<T> {
-    /// Empty handle that performs no TLS checkout until grown via [`ScratchBuf::ensure`].
-    #[inline]
-    pub(crate) const fn empty() -> Self {
-        ScratchBuf { buf: Vec::new(), len: 0 }
-    }
+    crate::short_fns!(#[inline] pub(crate) const fn empty() -> Self => { ScratchBuf { buf: Vec::new(), len: 0 } } => "Empty handle that performs no TLS checkout until grown via [`ScratchBuf::ensure`].";);
 
     /// Checks out a buffer with at least `len` accessible elements (contents unspecified).
     #[inline]
@@ -324,70 +253,28 @@ impl<T: ScratchElem> ScratchBuf<T> {
         ScratchBuf { buf, len }
     }
 
-    /// Ensures at least `len` elements are accessible (contents unspecified) and returns `&mut [T]` of length `len`.
-    #[inline]
-    pub(crate) fn ensure(&mut self, len: usize) -> &mut [T] {
-        if self.buf.is_empty() && len > 0 {
-            *self = Self::new(len);
-        } else {
-            if self.buf.len() < len {
-                self.buf.resize(len, T::default());
-            }
-            self.len = len;
-        }
-        &mut self.buf[..len]
-    }
+    crate::short_fns!(#[inline] pub(crate) fn ensure(&mut self, len: usize) -> &mut [T] => { if self.buf.is_empty() && len > 0 { *self = Self::new(len); } else { if self.buf.len() < len { self.buf.resize(len, T::default()); } self.len = len; } &mut self.buf[..len] } => "Ensures at least `len` elements are accessible (contents unspecified) and returns `&mut [T]` of length `len`.";);
 }
 
 impl<T: ScratchElem> Deref for ScratchBuf<T> {
     type Target = [T];
-    #[inline]
-    fn deref(&self) -> &[T] {
-        &self.buf[..self.len]
-    }
+    crate::short_fns!(#[inline] fn deref(&self) -> &[T] => &self.buf[..self.len];);
 }
 
 impl<T: ScratchElem> DerefMut for ScratchBuf<T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        &mut self.buf[..self.len]
-    }
+    crate::short_fns!(#[inline] fn deref_mut(&mut self) -> &mut [T] => &mut self.buf[..self.len];);
 }
 
 impl<T: ScratchElem> Drop for ScratchBuf<T> {
-    fn drop(&mut self) {
-        let cap = self.buf.capacity();
-        if cap == 0 || cap > T::MAX_ELEMS {
-            return;
-        }
-        let buf = std::mem::take(&mut self.buf);
-        let _ = TLS_SCRATCH.try_with(|ts| {
-            let mut ts = ts.borrow_mut();
-            let pool = T::pool(&mut ts);
-            if pool.len() < T::SLOTS {
-                pool.push(buf);
-            } else if let Some((idx, smallest)) = pool.iter().enumerate().min_by_key(|(_, v)| v.capacity())
-                && smallest.capacity() < cap
-            {
-                pool[idx] = buf;
-            }
-        });
-    }
+    crate::short_fns!(fn drop(&mut self) => { let cap = self.buf.capacity(); if cap == 0 || cap > T::MAX_ELEMS { return; } let buf = std::mem::take(&mut self.buf); let _ = TLS_SCRATCH.try_with(|ts| { let mut ts = ts.borrow_mut(); let pool = T::pool(&mut ts); if pool.len() < T::SLOTS { pool.push(buf); } else if let Some((idx, smallest)) = pool.iter().enumerate().min_by_key(|(_, v)| v.capacity()) && smallest.capacity() < cap { pool[idx] = buf; } }); };);
 }
 
 pub(crate) type ScratchU8 = ScratchBuf<u8>;
 pub(crate) type ScratchU32 = ScratchBuf<u32>;
 
-/// Checks out a reusable per-thread `u8` scratch buffer of `len` bytes.
-#[inline]
-pub(crate) fn scratch_u8(len: usize) -> ScratchU8 {
-    ScratchU8::new(len)
-}
-
-/// Checks out a reusable per-thread `u32` scratch buffer of `len` elements.
-#[inline]
-pub(crate) fn scratch_u32(len: usize) -> ScratchU32 {
-    ScratchU32::new(len)
+crate::short_fns! {
+    #[inline] pub(crate) fn scratch_u8(len: usize) -> ScratchU8 => ScratchU8::new(len) => "Checks out a reusable per-thread `u8` scratch buffer of `len` bytes.";
+    #[inline] pub(crate) fn scratch_u32(len: usize) -> ScratchU32 => ScratchU32::new(len) => "Checks out a reusable per-thread `u32` scratch buffer of `len` elements.";
 }
 
 /// Reads `path` into a reusable per-thread buffer, avoiding a fresh heap allocation per image file on worker threads.
@@ -408,34 +295,9 @@ pub(crate) fn read_file(path: &std::path::Path) -> crate::error::Result<Vec<u8>>
     }
 }
 
-/// Gives a [`read_file`] buffer back to this thread.
-pub(crate) fn recycle_file(mut buf: Vec<u8>) {
-    let cap = buf.capacity();
-    if cap == 0 || cap > TLS_FILE_BUF_MAX_BYTES {
-        return;
-    }
-    buf.clear();
-    let _ = TLS_SCRATCH.try_with(|ts| {
-        let files = &mut ts.borrow_mut().files;
-        if files.len() < TLS_FILE_BUFS {
-            files.push(buf);
-        } else if let Some(smallest) = files.iter_mut().min_by_key(|f| f.capacity())
-            && smallest.capacity() < cap
-        {
-            *smallest = buf;
-        }
-    });
-}
-
-/// [`read_file`], with the buffer given back after `f` has used the bytes.
-pub(crate) fn read_file_bytes<R>(
-    path: &std::path::Path,
-    f: impl FnOnce(&[u8]) -> crate::error::Result<R>,
-) -> crate::error::Result<R> {
-    let buf = read_file(path)?;
-    let out = f(&buf);
-    recycle_file(buf);
-    out
+crate::short_fns! {
+    pub(crate) fn recycle_file(mut buf: Vec<u8>) => { let cap = buf.capacity(); if cap == 0 || cap > TLS_FILE_BUF_MAX_BYTES { return; } buf.clear(); let _ = TLS_SCRATCH.try_with(|ts| { let files = &mut ts.borrow_mut().files; if files.len() < TLS_FILE_BUFS { files.push(buf); } else if let Some(smallest) = files.iter_mut().min_by_key(|f| f.capacity()) && smallest.capacity() < cap { *smallest = buf; } }); } => "Gives a [`read_file`] buffer back to this thread.";
+    pub(crate) fn read_file_bytes<R>( path: &std::path::Path, f: impl FnOnce(&[u8]) -> crate::error::Result<R>, ) -> crate::error::Result<R> => { let buf = read_file(path)?; let out = f(&buf); recycle_file(buf); out } => "[`read_file`], with the buffer given back after `f` has used the bytes.";
 }
 
 #[cfg(test)]

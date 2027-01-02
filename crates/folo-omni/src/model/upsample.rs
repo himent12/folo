@@ -3,15 +3,7 @@
 use folo_core::{Result, Tensor};
 use folo_nn::Conv2d;
 
-pub(super) fn coarse_projection(x: &Tensor, conv: &Conv2d) -> Result<Option<Tensor>> {
-    let cfg = conv.config();
-    if (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) != (3, 1, 1, 1, 1)
-        || conv.weight.dims() != [cfg.out_channels, cfg.in_channels, 3, 3]
-    {
-        return Ok(None);
-    }
-    folo_core::cpu::try_project_up2x(x, &conv.weight, conv.bias.as_ref())
-}
+crate::short_fns!(pub(super) fn coarse_projection(x: &Tensor, conv: &Conv2d) -> Result<Option<Tensor>> => { let cfg = conv.config(); if (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) != (3, 1, 1, 1, 1) || conv.weight.dims() != [cfg.out_channels, cfg.in_channels, 3, 3] { return Ok(None); } folo_core::cpu::try_project_up2x(x, &conv.weight, conv.bias.as_ref()) };);
 
 #[cfg(test)]
 mod tests {

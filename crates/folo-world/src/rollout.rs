@@ -65,39 +65,13 @@ pub fn softmax_done_pair_f64(running: f32, done: f32) -> Result<(f64, f64)> {
     Ok((p_done.clamp(0.0, 1.0), p_alive.clamp(0.0, 1.0)))
 }
 
-/// Decode raw `[running, done]` logits into `Option<DoneFlag>` (`None` on indeterminate `NaN` or
-/// matching-sign infinities).
-#[inline]
-pub(crate) fn decode_done_flag_checked(running: f32, done: f32) -> Option<DoneFlag> {
-    if (f64::from(done) - f64::from(running)).is_nan() {
-        None
-    } else {
-        Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running })
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn decode_done_flag_checked(running: f32, done: f32) -> Option<DoneFlag> => { if (f64::from(done) - f64::from(running)).is_nan() { None } else { Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }) } } => "Decode raw `[running, done]` logits into `Option<DoneFlag>` (`None` on indeterminate `NaN` or\nmatching-sign infinities).";);
 
 impl RolloutStep {
-    /// Download and convert [`Self::frame`] into an RGB [`Image`].
-    pub fn frame_image(&self) -> Result<Image> {
-        neg_one_tensor_to_image(&self.frame)
-    }
-
-    /// Download and convert [`Self::frame`] into an RGB [`Image`], returning `Ok(None)` if either
-    /// [`Self::raw_latent`] (pre-clamp) or [`Self::frame`] contains any non-finite value (`NaN`/`±inf`).
-    pub fn frame_image_checked(&self) -> Result<Option<Image>> {
-        if !tensor_all_finite(&self.raw_latent)? {
-            return Ok(None);
-        }
-        neg_one_tensor_to_image_checked(&self.frame)
-    }
-
-    /// Download and invert the symlog reward scalar, if predicted.
-    pub fn reward(&self) -> Result<Option<f32>> {
-        let Some(ref t) = self.reward_tensor else {
-            return Ok(None);
-        };
-        let v = tensor_to_cpu_f32(t)?;
-        Ok(Some(symexp_f32(v.first().copied().unwrap_or(0.0))))
+    crate::short_fns! {
+        pub fn frame_image(&self) -> Result<Image> => neg_one_tensor_to_image(&self.frame) => "Download and convert [`Self::frame`] into an RGB [`Image`].";
+        pub fn frame_image_checked(&self) -> Result<Option<Image>> => { if !tensor_all_finite(&self.raw_latent)? { return Ok(None); } neg_one_tensor_to_image_checked(&self.frame) } => "Download and convert [`Self::frame`] into an RGB [`Image`], returning `Ok(None)` if either\n[`Self::raw_latent`] (pre-clamp) or [`Self::frame`] contains any non-finite value (`NaN`/`±inf`).";
+        pub fn reward(&self) -> Result<Option<f32>> => { let Some(ref t) = self.reward_tensor else { return Ok(None); }; let v = tensor_to_cpu_f32(t)?; Ok(Some(symexp_f32(v.first().copied().unwrap_or(0.0)))) } => "Download and invert the symlog reward scalar, if predicted.";
     }
 
     /// Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.
@@ -115,12 +89,7 @@ impl RolloutStep {
         Ok(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }))
     }
 
-    /// Download and decode [`Self::done_logits`] for evaluators that treat diverged/indeterminate
-    /// logits (`NaN` or matching-sign infinities) as an unavailable metric (`Ok(Some(None))`)
-    /// rather than aborting evaluation, while still failing on invalid tensor shapes.
-    pub(crate) fn done_checked(&self) -> Result<Option<Option<DoneFlag>>> {
-        Ok(self.done_logit_pair()?.map(|[running, done]| decode_done_flag_checked(running, done)))
-    }
+    crate::short_fns!(pub(crate) fn done_checked(&self) -> Result<Option<Option<DoneFlag>>> => Ok(self.done_logit_pair()?.map(|[running, done]| decode_done_flag_checked(running, done))) => "Download and decode [`Self::done_logits`] for evaluators that treat diverged/indeterminate\nlogits (`NaN` or matching-sign infinities) as an unavailable metric (`Ok(Some(None))`)\nrather than aborting evaluation, while still failing on invalid tensor shapes.";);
 
     /// Download and compute the numerically stable 2-class softmax termination probability
     /// `P(terminated)` in `[0.0, 1.0]` from [`Self::done_logits`], if predicted.
@@ -148,28 +117,15 @@ impl RolloutStep {
         Ok((softmax_done_pair_f64(running, done)?.0 as f32).clamp(0.0, 1.0))
     }
 
-    fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> {
-        let Some(ref t) = self.done_logits else {
-            return Ok(None);
-        };
-        let v = tensor_to_cpu_f32(t)?;
-        invalid_if!(v.len() != 2, "done_logits expected 2 values, got {}", v.len());
-        Ok(Some([v[0], v[1]]))
-    }
+    crate::short_fns!(fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> => { let Some(ref t) = self.done_logits else { return Ok(None); }; let v = tensor_to_cpu_f32(t)?; invalid_if!(v.len() != 2, "done_logits expected 2 values, got {}", v.len()); Ok(Some([v[0], v[1]])) };);
 }
 
-/// Interactive autoregressive rollout runtime over any [`WorldModel`].
-///
-/// On GPU, each [`RolloutEngine::step`] compiles the full multi-step ODE integration plus context shift
-/// into a single [`ForwardPlans::run_many`] command list and replays it with zero host-to-device uploads
-/// for discrete actions (pre-cached on device at construction time).
-pub struct RolloutEngine<W: WorldModel> {
-    model: W,
-    sample_cfg: SampleConfig,
-    state: RolloutState,
-    runner: RolloutPlanRunner,
-    plans_enabled: AtomicBool,
-    discrete_actions: Vec<Tensor>,
+crate::pub_structs! {
+    #[doc = "Interactive autoregressive rollout runtime over any [`WorldModel`].\n\nOn GPU, each [`RolloutEngine::step`] compiles the full multi-step ODE integration plus context shift\ninto a single [`ForwardPlans::run_many`] command list and replays it with zero host-to-device uploads\nfor discrete actions (pre-cached on device at construction time)."]
+    pub struct RolloutEngine<W: WorldModel> {
+        model: W, sample_cfg: SampleConfig, state: RolloutState, runner: RolloutPlanRunner, plans_enabled: AtomicBool,
+        discrete_actions: Vec<Tensor>,
+    }
 }
 
 impl<W: WorldModel> RolloutEngine<W> {
@@ -207,27 +163,11 @@ impl<W: WorldModel> RolloutEngine<W> {
         call plan_refusal => runner.plan_refusal() -> Option<String> = "Reason the last GPU plan recording was declined, if any.";
     }
 
-    /// Update the active sampling configuration.
-    pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        cfg.validate_for_codec(self.model.codec())?;
-        self.sample_cfg = cfg;
-        Ok(())
-    }
-
-    /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).
-    pub fn set_plans_enabled(&self, on: bool) {
-        self.plans_enabled.store(on, Ordering::Relaxed);
-        self.runner.set_plans_enabled(on);
-    }
-
-    pub(crate) fn plans_enabled(&self) -> bool {
-        self.plans_enabled.load(Ordering::Relaxed)
-    }
-
-    /// Reset the context window from RGB [`Image`]s (oldest to newest), encoding them through
-    /// [`WorldModel::codec`], clearing prior action history to null tokens, and optionally reseeding noise.
-    pub fn reset_frames(&mut self, frames: &[Image], seed: Option<u64>) -> Result<()> {
-        self.reset_frames_with_actions(frames, &[], seed)
+    crate::short_fns! {
+        pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> => { cfg.validate_for_codec(self.model.codec())?; self.sample_cfg = cfg; Ok(()) } => "Update the active sampling configuration.";
+        pub fn set_plans_enabled(&self, on: bool) => { self.plans_enabled.store(on, Ordering::Relaxed); self.runner.set_plans_enabled(on); } => "Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).";
+        pub(crate) fn plans_enabled(&self) -> bool => self.plans_enabled.load(Ordering::Relaxed);
+        pub fn reset_frames(&mut self, frames: &[Image], seed: Option<u64>) -> Result<()> => self.reset_frames_with_actions(frames, &[], seed) => "Reset the context window from RGB [`Image`]s (oldest to newest), encoding them through\n[`WorldModel::codec`], clearing prior action history to null tokens, and optionally reseeding noise.";
     }
 
     /// Reset the context window from RGB [`Image`]s (oldest to newest) and optional chronological
@@ -256,19 +196,7 @@ impl<W: WorldModel> RolloutEngine<W> {
         self.reset_tensor_with_history(ctx, action_history, seed)
     }
 
-    /// Reset the context window directly from a `[1, C_z * L, H_z, W_z]` latent tensor, clearing prior
-    /// action history to null tokens.
-    pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
-        let cfg = self.model.config();
-        let action_history = empty_batched_action_history(
-            &cfg.action,
-            1,
-            cfg.context_len,
-            self.runner.dtype,
-            self.runner.device,
-        )?;
-        self.reset_tensor_with_history(context, action_history, seed)
-    }
+    crate::short_fns!(pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> => { let cfg = self.model.config(); let action_history = empty_batched_action_history( &cfg.action, 1, cfg.context_len, self.runner.dtype, self.runner.device, )?; self.reset_tensor_with_history(context, action_history, seed) } => "Reset the context window directly from a `[1, C_z * L, H_z, W_z]` latent tensor, clearing prior\naction history to null tokens.";);
 
     fn reset_tensor_with_history(
         &mut self,
@@ -296,31 +224,10 @@ impl<W: WorldModel> RolloutEngine<W> {
         Ok(())
     }
 
-    /// Snapshot the current state for O(1) counterfactual branching.
-    pub fn fork_state(&self) -> RolloutState {
-        self.state.clone()
-    }
-
-    /// Restore a previously snapshotted [`RolloutState`].
-    pub fn restore_state(&mut self, state: RolloutState) -> Result<()> {
-        validate_full_state(
-            &self.model,
-            &state.context,
-            &state.action_history,
-            &state.memory,
-            1,
-            self.runner.device,
-            self.runner.dtype,
-            "RolloutEngine::restore_state",
-        )?;
-        self.state = state;
-        Ok(())
-    }
-
-    /// Advance the rollout by one step using `action` and the engine's active [`SampleConfig`].
-    pub fn step(&mut self, action: &Action) -> Result<RolloutStep> {
-        let cfg = self.sample_cfg;
-        self.step_with_config(action, &cfg)
+    crate::short_fns! {
+        pub fn fork_state(&self) -> RolloutState => self.state.clone() => "Snapshot the current state for O(1) counterfactual branching.";
+        pub fn restore_state(&mut self, state: RolloutState) -> Result<()> => { validate_full_state( &self.model, &state.context, &state.action_history, &state.memory, 1, self.runner.device, self.runner.dtype, "RolloutEngine::restore_state", )?; self.state = state; Ok(()) } => "Restore a previously snapshotted [`RolloutState`].";
+        pub fn step(&mut self, action: &Action) -> Result<RolloutStep> => { let cfg = self.sample_cfg; self.step_with_config(action, &cfg) } => "Advance the rollout by one step using `action` and the engine's active [`SampleConfig`].";
     }
 
     /// Advance the rollout by one step using `action` and an explicit per-step [`SampleConfig`].
@@ -389,29 +296,10 @@ impl<W: WorldModel> RolloutEngine<W> {
         })
     }
 
-    /// Roll out a sequence of actions autoregressively, returning one [`RolloutStep`] per action.
-    pub fn rollout(&mut self, actions: &[Action]) -> Result<Vec<RolloutStep>> {
-        actions.iter().map(|a| self.step(a)).collect()
-    }
-
-    fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> {
-        let cfg = &self.model.config().action;
-        if let (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) = (cfg, action) {
-            let i = *idx as usize;
-            invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}");
-            return Ok(self.discrete_actions[i].clone());
-        }
-        encode_single_action_tensor(cfg, action, use_history, self.runner.dtype, self.runner.device)
+    crate::short_fns! {
+        pub fn rollout(&mut self, actions: &[Action]) -> Result<Vec<RolloutStep>> => actions.iter().map(|a| self.step(a)).collect() => "Roll out a sequence of actions autoregressively, returning one [`RolloutStep`] per action.";
+        fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> => { let cfg = &self.model.config().action; if let (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) = (cfg, action) { let i = *idx as usize; invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}"); return Ok(self.discrete_actions[i].clone()); } encode_single_action_tensor(cfg, action, use_history, self.runner.dtype, self.runner.device) };
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn built_in_model<W: WorldModel>() -> bool {
-    use std::any::TypeId;
-
-    let model = TypeId::of::<W>();
-    model == TypeId::of::<crate::FlowWorldModel>()
-        || model == TypeId::of::<crate::DiTWorldModel>()
-        || model == TypeId::of::<crate::LatentFlowWorldModel>()
-        || model == TypeId::of::<crate::LatentDiTWorldModel>()
-}
+crate::short_fns!(#[cfg(not(target_arch = "wasm32"))] fn built_in_model<W: WorldModel>() -> bool => { use std::any::TypeId; let model = TypeId::of::<W>(); model == TypeId::of::<crate::FlowWorldModel>() || model == TypeId::of::<crate::DiTWorldModel>() || model == TypeId::of::<crate::LatentFlowWorldModel>() || model == TypeId::of::<crate::LatentDiTWorldModel>() };);

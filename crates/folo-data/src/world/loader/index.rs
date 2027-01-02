@@ -11,11 +11,10 @@ use crate::world::{bail_cfg, checked_rgb_bytes, ensure_cfg};
 /// Maximum supported rare-class window repeat factor (`1..=16`).
 const MAX_RARE_CLASS_OVERSAMPLE: usize = 16;
 
-/// Describes one valid window position `(ep, c_last)` within an episode.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct WindowSpec {
-    pub(super) ep: usize,
-    pub(super) c_last: usize,
+crate::pub_structs! {
+    /// Describes one valid window position `(ep, c_last)` within an episode.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct WindowSpec { pub(super) ep: usize, pub(super) c_last: usize, }
 }
 
 /// Valid `c_last` range for one episode under a given loader config.
@@ -26,14 +25,10 @@ pub(super) struct EpisodeWindowRange {
     pub(super) c_max: usize, // inclusive
 }
 
-/// Validated loader geometry and action-space metadata checked before reading sidecars or indexing.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ValidatedLayout {
-    stride: usize,
-    min_c_unpadded: usize,
-    rollout_span: usize,
-    continuous: bool,
-    action_dim: usize,
+crate::pub_structs! {
+    /// Validated loader geometry and action-space metadata checked before reading sidecars or indexing.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct ValidatedLayout { stride: usize, min_c_unpadded: usize, rollout_span: usize, continuous: bool, action_dim: usize, }
 }
 
 /// Validated window index and action-space metadata built once in [`super::SequenceLoader::new`].
@@ -44,14 +39,7 @@ pub(super) struct WindowIndex {
     pub(super) action_dim: usize,
 }
 
-fn check_batch_alloc(factors: &[usize], what: &str) -> Result<()> {
-    let bytes = factors
-        .iter()
-        .try_fold(1usize, |acc, &n| acc.checked_mul(n))
-        .ok_or_else(|| DataError::Config(format!("sequence batch {what} allocation size overflows usize")))?;
-    ensure_cfg!(bytes <= isize::MAX as usize, "sequence batch {what} allocation exceeds isize::MAX");
-    Ok(())
-}
+crate::short_fns!(fn check_batch_alloc(factors: &[usize], what: &str) -> Result<()> => { let bytes = factors .iter() .try_fold(1usize, |acc, &n| acc.checked_mul(n)) .ok_or_else(|| DataError::Config(format!("sequence batch {what} allocation size overflows usize")))?; ensure_cfg!(bytes <= isize::MAX as usize, "sequence batch {what} allocation exceeds isize::MAX"); Ok(()) };);
 
 /// Validates `cfg` against `ds` before loading sidecars or allocating buffers.
 pub(super) fn validate_config(ds: &dyn WorldDataset, cfg: &SequenceLoaderConfig) -> Result<ValidatedLayout> {
@@ -94,15 +82,7 @@ pub(super) fn validate_config(ds: &dyn WorldDataset, cfg: &SequenceLoaderConfig)
     Ok(ValidatedLayout { stride, min_c_unpadded, rollout_span, continuous, action_dim })
 }
 
-fn count_frame_boxes(frames: &[Vec<FrameBox>], counts: &mut [u64]) {
-    for frame in frames {
-        for b in frame {
-            if let Some(slot) = counts.get_mut(b.class_id as usize) {
-                *slot = slot.saturating_add(1);
-            }
-        }
-    }
-}
+crate::short_fns!(fn count_frame_boxes(frames: &[Vec<FrameBox>], counts: &mut [u64]) => { for frame in frames { for b in frame { if let Some(slot) = counts.get_mut(b.class_id as usize) { *slot = slot.saturating_add(1); } } } };);
 
 /// Compute per-class deterministic repeat factors in `1..=max_oversample` from per-class box counts
 /// across the union of actually supervised frames (`c_last + s * stride` for `c_last in c_min..=c_max`,

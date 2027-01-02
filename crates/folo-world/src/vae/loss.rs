@@ -15,9 +15,7 @@ const SSIM_C1: f32 = 0.01 * 0.01;
 /// SSIM contrast-structure stability constant `C2 = (0.03 * L)^2` for `L = 1.0`.
 const SSIM_C2: f32 = 0.03 * 0.03;
 
-fn default_legacy_zero() -> f32 {
-    0.0
-}
+crate::short_fns!(fn default_legacy_zero() -> f32 => 0.0;);
 
 folo_data::data_structs! {
     /// Hyperparameters for [`VaeLoss::compute`].
@@ -34,12 +32,7 @@ folo_data::data_structs! {
 }
 
 impl VaeLossConfig {
-    /// Legacy pre-SSIM/Laplacian default used when deserialising configs that omit `loss` or the
-    /// newer perceptual weights.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn legacy_default() -> Self {
-        Self { ssim_weight: 0.0, laplacian_weight: 0.0, ..Self::default() }
-    }
+    crate::short_fns!(#[cfg(not(target_arch = "wasm32"))] pub(crate) fn legacy_default() -> Self => { Self { ssim_weight: 0.0, laplacian_weight: 0.0, ..Self::default() } } => "Legacy pre-SSIM/Laplacian default used when deserialising configs that omit `loss` or the\nnewer perceptual weights.";);
 
     /// Validate every loss weight and smoothing epsilon.
     pub fn validate(&self) -> Result<()> {
@@ -209,11 +202,7 @@ impl VaeLoss {
     }
 }
 
-/// Clamp finite negative rounding noise to `0.0` while preserving `NaN` (since `maximum_scalar`
-/// uses IEEE `maxNum` semantics that map `NaN` to `0.0`).
-fn clamp_nonneg_preserve_nan(x: &Tensor) -> Result<Tensor> {
-    Ok(x.eq(x)?.where_cond(&x.maximum_scalar(0.0)?, x)?)
-}
+crate::short_fns!(fn clamp_nonneg_preserve_nan(x: &Tensor) -> Result<Tensor> => Ok(x.eq(x)?.where_cond(&x.maximum_scalar(0.0)?, x)?) => "Clamp finite negative rounding noise to `0.0` while preserving `NaN` (since `maximum_scalar`\nuses IEEE `maxNum` semantics that map `NaN` to `0.0`).";);
 
 /// Differentiable patch structural dissimilarity `1 - SSIM(recon, target)` computed in `F32` on-device
 /// via valid box-window `avg_pool2d` (`5×5` when `min(H, W) >= 5`, else `3×3`, `padding = 0` so there

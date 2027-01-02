@@ -9,16 +9,7 @@ use crate::buffers::scratch_u8;
 use crate::image::Image;
 use std::sync::OnceLock;
 
-/// Whether this CPU runs the decoder.
-pub(super) fn supported() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
-    })
-}
+crate::short_fns!(pub(super) fn supported() -> bool => { static SUPPORTED: OnceLock<bool> = OnceLock::new(); *SUPPORTED.get_or_init(|| { std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("lzcnt") }) } => "Whether this CPU runs the decoder.";);
 
 /// Rows kept from the MCU row above when chroma is halved vertically: a chroma row blends with both neighbours, so
 /// the last one of an MCU row, and its two luma rows, wait for the next.
@@ -109,15 +100,12 @@ fn decode_as<const N: usize, const H: usize, const V: usize>(
     Scan::<N, H, V>::new(frame, bytes, skipped).run(stream, &part, from, rows, data)
 }
 
-/// The MCUs that a region of the image needs.
-pub(super) struct Part {
-    /// Pixels wanted, `[x0, y0, x1, y1)`.
-    region: [usize; 4],
-    /// MCU columns and rows to reconstruct, `[from, to)`.
-    cols: [usize; 2],
-    pub rows: [usize; 2],
-    /// Row of the image that the output starts with.
-    pub top: usize,
+crate::pub_structs! {
+    /// The MCUs that a region of the image needs.
+    pub(super) struct Part {
+        region: [usize; 4] => "Pixels wanted, `[x0, y0, x1, y1)`.", cols: [usize; 2] => "MCU columns and rows to reconstruct, `[from, to)`.",
+        pub rows: [usize; 2], pub top: usize => "Row of the image that the output starts with.",
+    }
 }
 
 impl Part {
@@ -141,19 +129,14 @@ impl Part {
     }
 }
 
-/// MCUs of the image, `[across, down]`.
-fn mcus<const H: usize, const V: usize>(frame: &Frame) -> [usize; 2] {
-    [(frame.width as usize).div_ceil(8 * H), (frame.height as usize).div_ceil(8 * V)]
-}
+crate::short_fns!(fn mcus<const H: usize, const V: usize>(frame: &Frame) -> [usize; 2] => [(frame.width as usize).div_ceil(8 * H), (frame.height as usize).div_ceil(8 * V)] => "MCUs of the image, `[across, down]`.";);
 
-/// A scan of `N` components whose luma has `H x V` blocks in an MCU.
-pub(super) struct Scan<'a, const N: usize, const H: usize, const V: usize> {
-    pub frame: &'a Frame,
-    /// Tables of each `[DC, AC]` class and slot in use.
-    tables: [[Option<Box<Table>>; 4]; 2],
-    steps: [Block; N],
-    /// MCUs of the image, `[across, down]`.
-    pub mcus: [usize; 2],
+crate::pub_structs! {
+    /// A scan of `N` components whose luma has `H x V` blocks in an MCU.
+    pub(super) struct Scan<'a, const N: usize, const H: usize, const V: usize> {
+        pub frame: &'a Frame, tables: [[Option<Box<Table>>; 4]; 2] => "Tables of each `[DC, AC]` class and slot in use.", steps: [Block; N],
+        pub mcus: [usize; 2] => "MCUs of the image, `[across, down]`.",
+    }
 }
 
 impl<'a, const N: usize, const H: usize, const V: usize> Scan<'a, N, H, V> {
@@ -180,15 +163,7 @@ impl<'a, const N: usize, const H: usize, const V: usize> Scan<'a, N, H, V> {
         Scan { frame, tables, steps, mcus: mcus::<H, V>(frame) }
     }
 
-    /// The `(DC, AC)` tables of each component.
-    pub(super) fn tables(&self) -> [(&Table, &Table); N] {
-        std::array::from_fn(|k| {
-            let c = &self.frame.comps[k];
-            let get =
-                |class: usize, slot: usize| self.tables[class][slot].as_deref().expect("built in `new`");
-            (get(0, c.dc), get(1, c.ac))
-        })
-    }
+    crate::short_fns!(pub(super) fn tables(&self) -> [(&Table, &Table); N] => std::array::from_fn(|k| { let c = &self.frame.comps[k]; let get = |class: usize, slot: usize| self.tables[class][slot].as_deref().expect("built in `new`"); (get(0, c.dc), get(1, c.ac)) }) => "The `(DC, AC)` tables of each component.";);
 
     /// Writes the rows of `part` into the RGB rows `out`, or returns `None` when the data is corrupt. Begins at the MCU
     /// row `first`, which starts at `start`, and steps over the rows from there to the part. Uses the starts that `rows`

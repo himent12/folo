@@ -72,16 +72,12 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
     )
 }
 
-/// Depth-first search over action prefixes, visiting leaves in lexicographic order.
-struct PrefixTree<'a, W: WorldModel> {
-    engine: &'a mut BatchedRolloutEngine<W>,
-    num_actions: usize,
-    config: &'a PlannerConfig,
-    /// Whether a step may leave out spare lanes.
-    pack: bool,
-    /// Children in the last step.
-    used: usize,
-    out: BatchEvalOutput,
+crate::pub_structs! {
+    /// Depth-first search over action prefixes, visiting leaves in lexicographic order.
+    struct PrefixTree<'a, W: WorldModel> {
+        engine: &'a mut BatchedRolloutEngine<W>, num_actions: usize, config: &'a PlannerConfig,
+        pack: bool => "Whether a step may leave out spare lanes.", used: usize => "Children in the last step.", out: BatchEvalOutput,
+    }
 }
 
 impl<W: WorldModel> PrefixTree<'_, W> {
@@ -144,16 +140,7 @@ impl<W: WorldModel> PrefixTree<'_, W> {
     }
 }
 
-/// Parent lane and action of each engine lane for a range of children. Spare lanes repeat the first child.
-#[doc(hidden)]
-pub fn child_lanes(children: Range<usize>, num_actions: usize, batch: usize) -> (Vec<usize>, Vec<Action>) {
-    let first = children.start;
-    children
-        .chain(std::iter::repeat(first))
-        .take(batch)
-        .map(|c| (c / num_actions, Action::Discrete((c % num_actions) as u32)))
-        .unzip()
-}
+crate::short_fns!(#[doc(hidden)] pub fn child_lanes(children: Range<usize>, num_actions: usize, batch: usize) -> (Vec<usize>, Vec<Action>) => { let first = children.start; children .chain(std::iter::repeat(first)) .take(batch) .map(|c| (c / num_actions, Action::Discrete((c % num_actions) as u32))) .unzip() } => "Parent lane and action of each engine lane for a range of children. Spare lanes repeat the first child.";);
 
 /// Enumerate all discrete trajectories in lexicographic order, after checking the search budget.
 pub fn exhaustive_sequences(
@@ -182,7 +169,4 @@ pub fn exhaustive_sequences(
     Ok(sequences)
 }
 
-/// Index of the first maximum in a nonempty batch of trajectory returns.
-pub fn best_branch(returns: &[f64]) -> usize {
-    (1..returns.len()).fold(0, |best, i| if returns[i] > returns[best] { i } else { best })
-}
+crate::short_fns!(pub fn best_branch(returns: &[f64]) -> usize => (1..returns.len()).fold(0, |best, i| if returns[i] > returns[best] { i } else { best }) => "Index of the first maximum in a nonempty batch of trajectory returns.";);

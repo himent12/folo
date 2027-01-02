@@ -11,32 +11,17 @@ use super::trainer::validate_dataset_classes;
 use crate::config::OmniModelConfig;
 use crate::error::{Result, bail_omni, ensure_omni};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub(crate) struct AuxVisionResumeState {
-    pub used_aux_vision: bool,
-    pub epoch_cursor: u32,
-    pub batches_drawn_in_epoch: usize,
-    pub world_steps_since_aux: usize,
-    #[serde(default)]
-    pub augment: Option<AugmentConfig>,
-}
-
-pub(super) struct PendingAuxBatch {
-    pub(super) batch: Batch,
-    epoch_cursor: u32,
-    batches_drawn_in_epoch: usize,
-}
-
-pub(super) struct AuxVisionState {
-    loader: DataLoader,
-    augment: Option<AugmentConfig>,
-    committed_epoch_cursor: u32,
-    committed_batches_drawn: usize,
-    iter_epoch: u32,
-    iter_batches_drawn: usize,
-    iter: Option<EpochIter>,
-    pending: Option<PendingAuxBatch>,
-    world_steps_since_aux: usize,
+crate::pub_structs! {
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct AuxVisionResumeState {
+        pub used_aux_vision: bool, pub epoch_cursor: u32, pub batches_drawn_in_epoch: usize, pub world_steps_since_aux: usize,
+        @def pub augment: Option<AugmentConfig>,
+    }
+    pub(super) struct PendingAuxBatch { pub(super) batch: Batch, epoch_cursor: u32, batches_drawn_in_epoch: usize, }
+    pub(super) struct AuxVisionState {
+        loader: DataLoader, augment: Option<AugmentConfig>, committed_epoch_cursor: u32, committed_batches_drawn: usize, iter_epoch: u32,
+        iter_batches_drawn: usize, iter: Option<EpochIter>, pending: Option<PendingAuxBatch>, world_steps_since_aux: usize,
+    }
 }
 
 impl AuxVisionState {
@@ -105,9 +90,7 @@ impl AuxVisionState {
         })
     }
 
-    pub(super) fn is_due(&self, aux_vision_every: usize) -> bool {
-        aux_vision_every > 0 && self.world_steps_since_aux.saturating_add(1) >= aux_vision_every
-    }
+    crate::short_fns!(pub(super) fn is_due(&self, aux_vision_every: usize) -> bool => aux_vision_every > 0 && self.world_steps_since_aux.saturating_add(1) >= aux_vision_every;);
 
     pub(super) fn take_pending_batch(&mut self) -> Result<PendingAuxBatch> {
         if let Some(pending) = self.pending.take() {
@@ -136,30 +119,10 @@ impl AuxVisionState {
         bail_omni!("OmniTrainer auxiliary vision loader yielded zero non-empty batches");
     }
 
-    pub(super) fn put_back_pending(&mut self, pending: PendingAuxBatch) {
-        self.pending = Some(pending);
-    }
-
-    pub(super) fn commit_step(&mut self, aux_vision_every: usize, ran_aux: bool) {
-        if ran_aux {
-            if let Some(p) = self.pending.take() {
-                self.committed_epoch_cursor = p.epoch_cursor;
-                self.committed_batches_drawn = p.batches_drawn_in_epoch;
-            }
-            self.world_steps_since_aux = 0;
-        } else if aux_vision_every > 0 {
-            self.world_steps_since_aux = self.world_steps_since_aux.saturating_add(1);
-        }
-    }
-
-    pub(super) fn resume_state(&self) -> AuxVisionResumeState {
-        AuxVisionResumeState {
-            used_aux_vision: true,
-            epoch_cursor: self.committed_epoch_cursor,
-            batches_drawn_in_epoch: self.committed_batches_drawn,
-            world_steps_since_aux: self.world_steps_since_aux,
-            augment: self.augment,
-        }
+    crate::short_fns! {
+        pub(super) fn put_back_pending(&mut self, pending: PendingAuxBatch) => { self.pending = Some(pending); };
+        pub(super) fn commit_step(&mut self, aux_vision_every: usize, ran_aux: bool) => { if ran_aux { if let Some(p) = self.pending.take() { self.committed_epoch_cursor = p.epoch_cursor; self.committed_batches_drawn = p.batches_drawn_in_epoch; } self.world_steps_since_aux = 0; } else if aux_vision_every > 0 { self.world_steps_since_aux = self.world_steps_since_aux.saturating_add(1); } };
+        pub(super) fn resume_state(&self) -> AuxVisionResumeState => { AuxVisionResumeState { used_aux_vision: true, epoch_cursor: self.committed_epoch_cursor, batches_drawn_in_epoch: self.committed_batches_drawn, world_steps_since_aux: self.world_steps_since_aux, augment: self.augment, } };
     }
 
     pub(super) fn restore(&mut self, state: AuxVisionResumeState) -> Result<()> {

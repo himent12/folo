@@ -21,14 +21,7 @@ pub(crate) fn rgb_to_planar_u8(src: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [
     rgb_to_planar_u8_scalar(src, r, g, b, flip_lr);
 }
 
-#[inline]
-pub(crate) fn rgb_to_planar_u8_scalar(src: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8], flip_lr: bool) {
-    let w = r.len();
-    for (x, px) in src.as_chunks::<3>().0.iter().enumerate() {
-        let d = if flip_lr { w - 1 - x } else { x };
-        (r[d], g[d], b[d]) = (px[0], px[1], px[2]);
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn rgb_to_planar_u8_scalar(src: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8], flip_lr: bool) => { let w = r.len(); for (x, px) in src.as_chunks::<3>().0.iter().enumerate() { let d = if flip_lr { w - 1 - x } else { x }; (r[d], g[d], b[d]) = (px[0], px[1], px[2]); } };);
 
 /// Converts interleaved RGB `src` (`width * 3` bytes) into planar `f32` using `v as f32 * scale` (bit-exact IEEE-754).
 #[inline]
@@ -44,18 +37,7 @@ pub(crate) fn rgb_to_planar_f32_scale(src: &[u8], r: &mut [f32], g: &mut [f32], 
     rgb_to_planar_f32_scale_scalar(src, r, g, b, scale);
 }
 
-#[inline]
-pub(crate) fn rgb_to_planar_f32_scale_scalar(
-    src: &[u8],
-    r: &mut [f32],
-    g: &mut [f32],
-    b: &mut [f32],
-    scale: f32,
-) {
-    for (x, px) in src.as_chunks::<3>().0.iter().enumerate() {
-        (r[x], g[x], b[x]) = (px[0] as f32 * scale, px[1] as f32 * scale, px[2] as f32 * scale);
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn rgb_to_planar_f32_scale_scalar( src: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32], scale: f32, ) => { for (x, px) in src.as_chunks::<3>().0.iter().enumerate() { (r[x], g[x], b[x]) = (px[0] as f32 * scale, px[1] as f32 * scale, px[2] as f32 * scale); } };);
 
 /// Converts interleaved RGB `src` (`width * 3` bytes) into planar `f32` using `v as f32 / 255.0` (bit-exact IEEE-754),
 /// optionally mirrored left-to-right (`flip_lr`).
@@ -84,21 +66,7 @@ pub(crate) fn rgb_to_planar_f32_div255(
     rgb_to_planar_f32_div255_scalar(src, r, g, b, flip_lr);
 }
 
-#[inline]
-pub(crate) fn rgb_to_planar_f32_div255_scalar(
-    src: &[u8],
-    r: &mut [f32],
-    g: &mut [f32],
-    b: &mut [f32],
-    flip_lr: bool,
-) {
-    let w = r.len();
-    for (x, px) in src.as_chunks::<3>().0.iter().enumerate() {
-        let d = if flip_lr { w - 1 - x } else { x };
-        (r[d], g[d], b[d]) =
-            (DIV255_LUT[px[0] as usize], DIV255_LUT[px[1] as usize], DIV255_LUT[px[2] as usize]);
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn rgb_to_planar_f32_div255_scalar( src: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32], flip_lr: bool, ) => { let w = r.len(); for (x, px) in src.as_chunks::<3>().0.iter().enumerate() { let d = if flip_lr { w - 1 - x } else { x }; (r[d], g[d], b[d]) = (DIV255_LUT[px[0] as usize], DIV255_LUT[px[1] as usize], DIV255_LUT[px[2] as usize]); } };);
 
 /// Interleaves planar `r`, `g`, `b` into the RGB row `dst` (`width * 3` bytes).
 #[inline]
@@ -132,12 +100,7 @@ pub(crate) fn u8_to_f32_div255(src: &[u8], dst: &mut [f32]) {
     u8_to_f32_div255_scalar(src, dst);
 }
 
-#[inline]
-pub(crate) fn u8_to_f32_div255_scalar(src: &[u8], dst: &mut [f32]) {
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = DIV255_LUT[s as usize];
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn u8_to_f32_div255_scalar(src: &[u8], dst: &mut [f32]) => { for (d, &s) in dst.iter_mut().zip(src) { *d = DIV255_LUT[s as usize]; } };);
 
 /// Converts interleaved RGB `src` (`width * 3` bytes) into packed `[R, G, B, 0]` `u32` words.
 #[inline]
@@ -153,12 +116,7 @@ pub(crate) fn rgb_to_rgb0_u32(src: &[u8], dst: &mut [u32]) {
     rgb_to_rgb0_u32_scalar(src, dst);
 }
 
-#[inline]
-pub(crate) fn rgb_to_rgb0_u32_scalar(src: &[u8], dst: &mut [u32]) {
-    for (d, p) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
-        *d = u32::from_le_bytes([p[0], p[1], p[2], 0]);
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn rgb_to_rgb0_u32_scalar(src: &[u8], dst: &mut [u32]) => { for (d, p) in dst.iter_mut().zip(src.as_chunks::<3>().0) { *d = u32::from_le_bytes([p[0], p[1], p[2], 0]); } };);
 
 /// Mirrors one row of interleaved RGB pixels (`width * 3` bytes) in place.
 #[inline]
@@ -173,15 +131,7 @@ pub(crate) fn flip_lr_row(row: &mut [u8]) {
     flip_lr_row_scalar(row, w);
 }
 
-#[inline]
-pub(crate) fn flip_lr_row_scalar(row: &mut [u8], w: usize) {
-    for x in 0..w / 2 {
-        let (a, b) = (x * 3, (w - 1 - x) * 3);
-        row.swap(a, b);
-        row.swap(a + 1, b + 1);
-        row.swap(a + 2, b + 2);
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn flip_lr_row_scalar(row: &mut [u8], w: usize) => { for x in 0..w / 2 { let (a, b) = (x * 3, (w - 1 - x) * 3); row.swap(a, b); row.swap(a + 1, b + 1); row.swap(a + 2, b + 2); } };);
 
 /// Copies one interleaved RGB row `src` mirrored left-to-right into `dst`.
 #[inline]
@@ -197,12 +147,7 @@ pub(crate) fn copy_flip_lr_row(src: &[u8], dst: &mut [u8]) {
     copy_flip_lr_row_scalar(src, dst, w);
 }
 
-#[inline]
-pub(crate) fn copy_flip_lr_row_scalar(src: &[u8], dst: &mut [u8], w: usize) {
-    for (x, px) in src.as_chunks::<3>().0[..w].iter().enumerate() {
-        dst[(w - 1 - x) * 3..][..3].copy_from_slice(px);
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn copy_flip_lr_row_scalar(src: &[u8], dst: &mut [u8], w: usize) => { for (x, px) in src.as_chunks::<3>().0[..w].iter().enumerate() { dst[(w - 1 - x) * 3..][..3].copy_from_slice(px); } };);
 
 /// Blends `other` into `dst` in place: `dst[i] = ((dst[i] * wa + other[i] * (256 - wa) + 128) >> 8) as u8`.
 #[inline]
@@ -228,13 +173,7 @@ pub(crate) fn mixup_blend_u8(dst: &mut [u8], other: &[u8], wa: u32) {
     mixup_blend_u8_scalar(&mut dst[done..], &other[done..], wa);
 }
 
-#[inline]
-pub(crate) fn mixup_blend_u8_scalar(dst: &mut [u8], other: &[u8], wa: u32) {
-    let wb = 256 - wa;
-    for (a, &b) in dst.iter_mut().zip(other) {
-        *a = ((*a as u32 * wa + b as u32 * wb + 128) >> 8) as u8;
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn mixup_blend_u8_scalar(dst: &mut [u8], other: &[u8], wa: u32) => { let wb = 256 - wa; for (a, &b) in dst.iter_mut().zip(other) { *a = ((*a as u32 * wa + b as u32 * wb + 128) >> 8) as u8; } };);
 
 /// Blends `a` and `b` into `dst` out of place, bit-exact with [`mixup_blend_u8`].
 #[inline]
@@ -280,12 +219,7 @@ pub fn rgba_to_rgb(src: &[u8], dst: &mut [u8]) {
     rgba_to_rgb_scalar(src, dst);
 }
 
-#[inline]
-pub(crate) fn rgba_to_rgb_scalar(src: &[u8], dst: &mut [u8]) {
-    for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-        d.copy_from_slice(&s[..3]);
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn rgba_to_rgb_scalar(src: &[u8], dst: &mut [u8]) => { for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) { d.copy_from_slice(&s[..3]); } };);
 
 /// Expands 8-bit greyscale `src` (`n` bytes) into interleaved `RGB` `dst` (`n * 3` bytes, `[l, l, l]`).
 #[inline]
@@ -300,12 +234,7 @@ pub(crate) fn luma_to_rgb(src: &[u8], dst: &mut [u8]) {
     luma_to_rgb_scalar(src, dst);
 }
 
-#[inline]
-pub(crate) fn luma_to_rgb_scalar(src: &[u8], dst: &mut [u8]) {
-    for (px, &l) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
-        *px = [l; 3];
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn luma_to_rgb_scalar(src: &[u8], dst: &mut [u8]) => { for (px, &l) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) { *px = [l; 3]; } };);
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {

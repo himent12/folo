@@ -35,10 +35,9 @@ pub(crate) type Entry = Arc<(Sample, [u32; 2])>;
 /// risked.
 pub(crate) static RESERVED: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes reserved in a pool ([`RESERVED`]), given back on drop.
-pub(crate) struct Reservation {
-    pool: &'static AtomicU64,
-    bytes: u64,
+crate::pub_structs! {
+    /// Bytes reserved in a pool ([`RESERVED`]), given back on drop.
+    pub(crate) struct Reservation { pool: &'static AtomicU64, bytes: u64, }
 }
 
 impl Reservation {
@@ -83,33 +82,20 @@ impl Reservation {
 }
 
 impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.pool.fetch_sub(self.bytes, Ordering::SeqCst);
-    }
+    crate::short_fns!(fn drop(&mut self) => { self.pool.fetch_sub(self.bytes, Ordering::SeqCst); };);
 }
 
-#[derive(Clone, Copy, Debug)]
-enum CacheResize {
-    None,
-    LongSide(u32),
-    FitRect([u32; 2]),
+crate::pub_enums! {
+    #[derive(Clone, Copy, Debug)]
+    enum CacheResize { None, LongSide(u32), FitRect([u32; 2]), }
 }
 
-/// Images decoded once (optionally resized to `imgsz`), by dataset index.
-///
-/// Safe to share across multiple [`crate::DataLoader`] instances (for example, ranks of an
-/// in-process multi-GPU swarm) via `Arc<RamCache>` so the dataset is reserved and cached once.
-pub struct RamCache {
-    resize: CacheResize,
-    slots: Vec<OnceLock<Entry>>,
-    _reserved: Reservation,
+crate::pub_structs! {
+    #[doc = "Images decoded once (optionally resized to `imgsz`), by dataset index.\n\nSafe to share across multiple [`crate::DataLoader`] instances (for example, ranks of an\nin-process multi-GPU swarm) via `Arc<RamCache>` so the dataset is reserved and cached once."]
+    pub struct RamCache { resize: CacheResize, slots: Vec<OnceLock<Entry>>, _reserved: Reservation, }
 }
 
-/// The size of an image after [`resize_long_side`] to `long`.
-fn resized(w: u32, h: u32, long: u32) -> (u64, u64) {
-    let r = long as f64 / w.max(h) as f64;
-    (((w as f64 * r).round() as u64).max(1), ((h as f64 * r).round() as u64).max(1))
-}
+crate::short_fns!(fn resized(w: u32, h: u32, long: u32) -> (u64, u64) => { let r = long as f64 / w.max(h) as f64; (((w as f64 * r).round() as u64).max(1), ((h as f64 * r).round() as u64).max(1)) } => "The size of an image after [`resize_long_side`] to `long`.";);
 
 /// Bytes a cached image takes besides its pixels and boxes: its slot, the shared entry and the entry's
 /// reference counts.
@@ -117,11 +103,7 @@ const ENTRY_OVERHEAD: u64 = (size_of::<OnceLock<Entry>>()
     + size_of::<(Sample, [u32; 2])>()
     + 2 * size_of::<std::sync::atomic::AtomicUsize>()) as u64;
 
-/// Bytes a RAM cache of `ds` at `imgsz` holds: every image resized (its size from the dataset when known, else a
-/// full `imgsz x imgsz`), 3 bytes a pixel, plus its boxes and its entry.
-pub fn ram_cache_bytes(ds: &dyn Dataset, imgsz: u32) -> u64 {
-    ram_cache_bytes_inner(ds, CacheResize::LongSide(imgsz), [imgsz, imgsz])
-}
+crate::short_fns!(pub fn ram_cache_bytes(ds: &dyn Dataset, imgsz: u32) -> u64 => ram_cache_bytes_inner(ds, CacheResize::LongSide(imgsz), [imgsz, imgsz]) => "Bytes a RAM cache of `ds` at `imgsz` holds: every image resized (its size from the dataset when known, else a\nfull `imgsz x imgsz`), 3 bytes a pixel, plus its boxes and its entry.";);
 
 /// Bytes a RAM cache of `ds` fitted to rectangular `size = [width, height]` holds: every image fitted to `size`
 /// preserving aspect ratio (fallback `width x height` when unknown), 3 bytes a pixel, plus its boxes and entry.
@@ -158,28 +140,10 @@ fn ram_cache_bytes_inner(ds: &dyn Dataset, resize: CacheResize, fallback: [u32; 
         .fold(0u64, u64::saturating_add)
 }
 
-/// Memory this process can still take, in bytes: what the system has available, and on Linux no more than the
-/// tightest memory limit of its cgroups ([`tightest`]: a container, a systemd scope, any ancestor).
-pub(crate) fn available_memory() -> u64 {
-    let host = host_available();
-    of_own_cgroups(cgroup_free).map_or(host, |free| host.min(free))
-}
-
-/// The tightest memory limit that the cgroups of this process set (a container, a systemd scope, any ancestor), in
-/// bytes, whatever is in use. `None` without a limit, and on systems other than Linux. A container with cgroup v2
-/// may not see the groups above its own, so a limit set only there can be missing. `folo` and the C library size
-/// the CPU buffer cache by it (`folo_core::cpu::fit_buffer_cache`).
-pub fn memory_limit() -> Option<u64> {
-    of_own_cgroups(cgroup_limit_from_above)
-}
-
-/// [`tightest`] for this process.
-fn of_own_cgroups(at: fn(&std::path::Path, bool) -> Option<u64>) -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let read = |name: &str| std::fs::read_to_string(name).ok();
-    tightest(&read("/proc/self/cgroup")?, &read("/proc/self/mountinfo")?, at)
+crate::short_fns! {
+    pub(crate) fn available_memory() -> u64 => { let host = host_available(); of_own_cgroups(cgroup_free).map_or(host, |free| host.min(free)) } => "Memory this process can still take, in bytes: what the system has available, and on Linux no more than the\ntightest memory limit of its cgroups ([`tightest`]: a container, a systemd scope, any ancestor).";
+    pub fn memory_limit() -> Option<u64> => of_own_cgroups(cgroup_limit_from_above) => "The tightest memory limit that the cgroups of this process set (a container, a systemd scope, any ancestor), in\nbytes, whatever is in use. `None` without a limit, and on systems other than Linux. A container with cgroup v2\nmay not see the groups above its own, so a limit set only there can be missing. `folo` and the C library size\nthe CPU buffer cache by it (`folo_core::cpu::fit_buffer_cache`).";
+    fn of_own_cgroups(at: fn(&std::path::Path, bool) -> Option<u64>) -> Option<u64> => { if !cfg!(target_os = "linux") { return None; } let read = |name: &str| std::fs::read_to_string(name).ok(); tightest(&read("/proc/self/cgroup")?, &read("/proc/self/mountinfo")?, at) } => "[`tightest`] for this process.";
 }
 
 /// The memory the system has available, in bytes (0 when it can't say), as sysinfo's `available_memory` gives it.
@@ -198,17 +162,9 @@ fn host_available() -> u64 {
     status.ullAvailPhys
 }
 
-#[cfg(target_os = "linux")]
-fn host_available() -> u64 {
-    std::fs::read_to_string("/proc/meminfo").map_or(0, |text| meminfo_available(&text))
-}
-
-/// Elsewhere (macOS and the rest) sysinfo's figure.
-#[cfg(not(any(windows, target_os = "linux")))]
-fn host_available() -> u64 {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    sys.available_memory()
+crate::short_fns! {
+    #[cfg(target_os = "linux")] fn host_available() -> u64 => std::fs::read_to_string("/proc/meminfo").map_or(0, |text| meminfo_available(&text));
+    #[cfg(not(any(windows, target_os = "linux")))] fn host_available() -> u64 => { let mut sys = sysinfo::System::new(); sys.refresh_memory(); sys.available_memory() } => "Elsewhere (macOS and the rest) sysinfo's figure.";
 }
 
 /// Available bytes from `/proc/meminfo`'s text: `MemAvailable`, or on kernels before 3.14, which lack it,
@@ -232,13 +188,12 @@ fn meminfo_available(meminfo: &str) -> u64 {
         .saturating_sub(kib("Shmem"))
 }
 
-/// A mounted cgroup hierarchy that limits memory: cgroup v2, or v1 with the `memory` controller (alone or
-/// co-mounted with others).
-struct CgroupMount {
-    /// The cgroup path the mount shows at its mount point (`/` unless a subtree is mounted).
-    root: String,
-    point: std::path::PathBuf,
-    v2: bool,
+crate::pub_structs! {
+    #[doc = "A mounted cgroup hierarchy that limits memory: cgroup v2, or v1 with the `memory` controller (alone or\nco-mounted with others)."]
+    struct CgroupMount {
+        root: String => "The cgroup path the mount shows at its mount point (`/` unless a subtree is mounted).", point: std::path::PathBuf,
+        v2: bool,
+    }
 }
 
 /// `/proc/self/mountinfo`'s octal escapes (`\040` for a space) undone.
@@ -326,35 +281,11 @@ fn tightest(
     least
 }
 
-/// The number in the file `name` of the cgroup at `dir`; `None` for `max` and for a file that can't be read.
-fn cgroup_number(dir: &std::path::Path, name: &str) -> Option<u64> {
-    std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok()
-}
-
-/// The memory limit of the cgroup at `dir`: `memory.max` in v2, `memory.limit_in_bytes` in v1.
-fn cgroup_limit(dir: &std::path::Path, v2: bool) -> Option<u64> {
-    if v2 {
-        cgroup_number(dir, "memory.max")
-    } else {
-        cgroup_number(dir, "memory.limit_in_bytes").filter(is_v1_limit)
-    }
-}
-
-/// v1 reports "no limit" as a huge number (the largest page-aligned i64).
-fn is_v1_limit(bytes: &u64) -> bool {
-    *bytes < 1 << 62
-}
-
-/// [`cgroup_limit`], in v1 also the tightest limit of the groups above `dir` from its `memory.stat`: a mounted
-/// subtree hides their directories.
-fn cgroup_limit_from_above(dir: &std::path::Path, v2: bool) -> Option<u64> {
-    let own = cgroup_limit(dir, v2);
-    if v2 {
-        return own;
-    }
-    let stat = std::fs::read_to_string(dir.join("memory.stat")).ok();
-    let above = stat.and_then(|s| stat_value(&s, "hierarchical_memory_limit")).filter(is_v1_limit);
-    own.into_iter().chain(above).min()
+crate::short_fns! {
+    fn cgroup_number(dir: &std::path::Path, name: &str) -> Option<u64> => std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok() => "The number in the file `name` of the cgroup at `dir`; `None` for `max` and for a file that can't be read.";
+    fn cgroup_limit(dir: &std::path::Path, v2: bool) -> Option<u64> => { if v2 { cgroup_number(dir, "memory.max") } else { cgroup_number(dir, "memory.limit_in_bytes").filter(is_v1_limit) } } => "The memory limit of the cgroup at `dir`: `memory.max` in v2, `memory.limit_in_bytes` in v1.";
+    fn is_v1_limit(bytes: &u64) -> bool => *bytes < 1 << 62 => "v1 reports \"no limit\" as a huge number (the largest page-aligned i64).";
+    fn cgroup_limit_from_above(dir: &std::path::Path, v2: bool) -> Option<u64> => { let own = cgroup_limit(dir, v2); if v2 { return own; } let stat = std::fs::read_to_string(dir.join("memory.stat")).ok(); let above = stat.and_then(|s| stat_value(&s, "hierarchical_memory_limit")).filter(is_v1_limit); own.into_iter().chain(above).min() } => "[`cgroup_limit`], in v1 also the tightest limit of the groups above `dir` from its `memory.stat`: a mounted\nsubtree hides their directories.";
 }
 
 /// What the memory limit of the cgroup at `dir` still allows: the limit less the usage, the reclaimable inactive
@@ -373,30 +304,15 @@ fn cgroup_free(dir: &std::path::Path, v2: bool) -> Option<u64> {
     Some(limit.saturating_sub(usage.saturating_sub(reclaimable)))
 }
 
-/// The value of `key` in a cgroup `memory.stat` (`key value` lines).
-fn stat_value(stat: &str, key: &str) -> Option<u64> {
-    stat.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
-}
-
-pub(crate) fn gib(b: u64) -> String {
-    format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
+crate::short_fns! {
+    fn stat_value(stat: &str, key: &str) -> Option<u64> => stat.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok()) => "The value of `key` in a cgroup `memory.stat` (`key value` lines).";
+    pub(crate) fn gib(b: u64) -> String => format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
 }
 
 impl RamCache {
-    /// A cache for `ds` at `imgsz`, after checking that it fits, with what the other live caches of this process
-    /// reserved, in [`RAM_CACHE_SHARE`] of the memory available to this process (an error saying how much it
-    /// needs otherwise). Its size stays reserved until it is dropped.
-    pub fn new(ds: &dyn Dataset, imgsz: u32) -> Result<Self> {
-        Self::new_inner(ds, CacheResize::LongSide(imgsz), [imgsz, imgsz])
-    }
-
-    /// A cache for `ds` pre-resized to fit inside rectangular `size = [width, height]` (matching
-    /// `Letterbox::compute(..., default).resized` so batches stay bit-exact with [`CacheMode::None`]).
-    pub fn new_rect(ds: &dyn Dataset, size: [u32; 2]) -> Result<Self> {
-        if size[0] == size[1] {
-            return Self::new(ds, size[0]);
-        }
-        Self::new_inner(ds, CacheResize::FitRect(size), size)
+    crate::short_fns! {
+        pub fn new(ds: &dyn Dataset, imgsz: u32) -> Result<Self> => Self::new_inner(ds, CacheResize::LongSide(imgsz), [imgsz, imgsz]) => "A cache for `ds` at `imgsz`, after checking that it fits, with what the other live caches of this process\nreserved, in [`RAM_CACHE_SHARE`] of the memory available to this process (an error saying how much it\nneeds otherwise). Its size stays reserved until it is dropped.";
+        pub fn new_rect(ds: &dyn Dataset, size: [u32; 2]) -> Result<Self> => { if size[0] == size[1] { return Self::new(ds, size[0]); } Self::new_inner(ds, CacheResize::FitRect(size), size) } => "A cache for `ds` pre-resized to fit inside rectangular `size = [width, height]` (matching\n`Letterbox::compute(..., default).resized` so batches stay bit-exact with [`CacheMode::None`]).";
     }
 
     /// A cache for `ds` storing original decoded images without pre-resizing (used when `multi_scale > 0.0` or with
@@ -432,33 +348,11 @@ impl RamCache {
         Ok(RamCache { resize, slots: (0..ds.len()).map(|_| OnceLock::new()).collect(), _reserved: reserved })
     }
 
-    /// Creates a shared cache matching a square [`crate::DataLoader`] configured with `imgsz` and `multi_scale`.
-    pub fn for_square_loader(ds: &dyn Dataset, imgsz: u32, multi_scale: f32) -> Result<Arc<Self>> {
-        if multi_scale > 0.0 {
-            let max_w = crate::loader::multi_scale_bounds(imgsz, multi_scale).1.max(imgsz);
-            Self::new_raw(ds, max_w).map(Arc::new)
-        } else {
-            Self::new(ds, imgsz).map(Arc::new)
-        }
-    }
-
-    /// Number of dataset slots tracked by this cache.
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    /// Whether this cache tracks zero images.
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    /// Whether this cache holds what a square loader with `cfg` needs.
-    pub(crate) fn matches(&self, cfg: &crate::LoaderConfig) -> bool {
-        if cfg.multi_scale > 0.0 || cfg.rect {
-            matches!(self.resize, CacheResize::None)
-        } else {
-            matches!(self.resize, CacheResize::LongSide(sz) if sz == cfg.imgsz)
-        }
+    crate::short_fns! {
+        pub fn for_square_loader(ds: &dyn Dataset, imgsz: u32, multi_scale: f32) -> Result<Arc<Self>> => { if multi_scale > 0.0 { let max_w = crate::loader::multi_scale_bounds(imgsz, multi_scale).1.max(imgsz); Self::new_raw(ds, max_w).map(Arc::new) } else { Self::new(ds, imgsz).map(Arc::new) } } => "Creates a shared cache matching a square [`crate::DataLoader`] configured with `imgsz` and `multi_scale`.";
+        pub fn len(&self) -> usize => self.slots.len() => "Number of dataset slots tracked by this cache.";
+        pub fn is_empty(&self) -> bool => self.slots.is_empty() => "Whether this cache tracks zero images.";
+        pub(crate) fn matches(&self, cfg: &crate::LoaderConfig) -> bool => { if cfg.multi_scale > 0.0 || cfg.rect { matches!(self.resize, CacheResize::None) } else { matches!(self.resize, CacheResize::LongSide(sz) if sz == cfg.imgsz) } } => "Whether this cache holds what a square loader with `cfg` needs.";
     }
 
     /// Sample `i` resized, and its decoded size, shared from the cache (loaded with `load` and kept on first
@@ -500,13 +394,7 @@ mod tests {
     use crate::dataset::{InMemoryDataset, Split};
     use crate::image::Image;
 
-    fn sample(w: u32, h: u32) -> Sample {
-        Sample {
-            image: Image { width: w, height: h, data: (0..w * h * 3).map(|k| (k * 7 % 251) as u8).collect() },
-            boxes: vec![BBox::new(0, 0.5, 0.5, 0.2, 0.3)],
-            weights: None,
-        }
-    }
+    crate::short_fns!(fn sample(w: u32, h: u32) -> Sample => { Sample { image: Image { width: w, height: h, data: (0..w * h * 3).map(|k| (k * 7 % 251) as u8).collect() }, boxes: vec![BBox::new(0, 0.5, 0.5, 0.2, 0.3)], weights: None, } };);
 
     #[test]
     fn cache_reservations_meminfo_and_cgroups() {

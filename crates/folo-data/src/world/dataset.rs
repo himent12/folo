@@ -23,18 +23,7 @@ crate::data_structs! {
 }
 
 impl EpisodeTransitions {
-    pub(crate) fn with_capacity(space: &ActionSpace, cap: usize, has_rewards: bool, has_dones: bool) -> Self {
-        Self {
-            actions_discrete: if space.is_discrete() { Vec::with_capacity(cap) } else { Vec::new() },
-            actions_continuous: if space.is_continuous() {
-                Vec::with_capacity(cap * space.size())
-            } else {
-                Vec::new()
-            },
-            rewards: has_rewards.then(|| Vec::with_capacity(cap)),
-            dones: has_dones.then(|| Vec::with_capacity(cap)),
-        }
-    }
+    crate::short_fns!(pub(crate) fn with_capacity(space: &ActionSpace, cap: usize, has_rewards: bool, has_dones: bool) -> Self => { Self { actions_discrete: if space.is_discrete() { Vec::with_capacity(cap) } else { Vec::new() }, actions_continuous: if space.is_continuous() { Vec::with_capacity(cap * space.size()) } else { Vec::new() }, rewards: has_rewards.then(|| Vec::with_capacity(cap)), dones: has_dones.then(|| Vec::with_capacity(cap)), } };);
 
     pub(crate) fn push_rd(&mut self, reward: Option<f32>, done: Option<DoneFlag>) {
         if let Some(r) = &mut self.rewards {
@@ -106,25 +95,16 @@ pub trait WorldDataset: Send + Sync {
     }
 }
 
-/// One episode entry backed by a `.fep` shard.
-#[derive(Clone, Debug)]
-struct PackedEpisodeEntry {
-    shard_idx: usize,
-    local_idx: usize,
-    id: String,
-    num_frames: usize,
-    resolution: [u32; 2],
-}
-
-/// One episode entry backed by a loose directory (`frames/` + `steps.jsonl` + optional `meta.json`).
-#[derive(Clone, Debug)]
-pub(crate) struct FramesEpisodeEntry {
-    pub(crate) id: String,
-    pub(crate) frame_paths: Vec<PathBuf>,
-    pub(crate) steps_path: PathBuf,
-    pub(crate) meta_path: Option<PathBuf>,
-    pub(crate) resolution: [u32; 2],
-    pub(crate) total_bytes: u64,
+crate::pub_structs! {
+    /// One episode entry backed by a `.fep` shard.
+    #[derive(Clone, Debug)]
+    struct PackedEpisodeEntry { shard_idx: usize, local_idx: usize, id: String, num_frames: usize, resolution: [u32; 2], }
+    /// One episode entry backed by a loose directory (`frames/` + `steps.jsonl` + optional `meta.json`).
+    #[derive(Clone, Debug)]
+    pub(crate) struct FramesEpisodeEntry {
+        pub(crate) id: String, pub(crate) frame_paths: Vec<PathBuf>, pub(crate) steps_path: PathBuf, pub(crate) meta_path: Option<PathBuf>,
+        pub(crate) resolution: [u32; 2], pub(crate) total_bytes: u64,
+    }
 }
 
 #[derive(Clone)]
@@ -133,77 +113,24 @@ enum SplitBacking {
     Frames { episodes: Vec<FramesEpisodeEntry> },
 }
 
-/// Concrete split of a [`LoadedWorldDataset`], backed by `.fep` shards or loose frame folders.
-#[derive(Clone)]
-pub struct WorldSplitDataset {
-    root: Option<PathBuf>,
-    split: Split,
-    action_space: ActionSpace,
-    fps: f32,
-    resolution: [u32; 2],
-    has_rewards: bool,
-    has_dones: bool,
-    codec: FrameCodec,
-    backing: SplitBacking,
+crate::pub_structs! {
+    /// Concrete split of a [`LoadedWorldDataset`], backed by `.fep` shards or loose frame folders.
+    #[derive(Clone)]
+    pub struct WorldSplitDataset {
+        root: Option<PathBuf>, split: Split, action_space: ActionSpace, fps: f32, resolution: [u32; 2], has_rewards: bool, has_dones: bool,
+        codec: FrameCodec, backing: SplitBacking,
+    }
 }
 
 impl WorldSplitDataset {
-    fn from_manifest(root: Option<PathBuf>, split: Split, m: &WorldManifest, backing: SplitBacking) -> Self {
-        Self {
-            root,
-            split,
-            action_space: m.action_space.clone(),
-            fps: m.fps,
-            resolution: m.resolution,
-            has_rewards: m.has_rewards,
-            has_dones: m.has_dones,
-            codec: m.codec,
-            backing,
-        }
-    }
-
-    pub(crate) fn empty(root: Option<PathBuf>, split: Split, manifest: &WorldManifest) -> Self {
-        let backing = match manifest.storage {
-            WorldStorage::Packed => {
-                SplitBacking::Packed { shards: Vec::new(), shard_paths: Vec::new(), episodes: Vec::new() }
-            }
-            WorldStorage::Frames => SplitBacking::Frames { episodes: Vec::new() },
-        };
-        Self::from_manifest(root, split, manifest, backing)
-    }
-
-    /// Loads the optional entity bounding-box sidecar (`<split>_boxes.json`) for this split.
-    pub fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
-        self.root.as_deref().map_or(Ok(None), |r| load_world_boxes(r, self.split.as_str()))
-    }
-
-    /// Frame codec configured for this split.
-    pub fn codec(&self) -> FrameCodec {
-        self.codec
-    }
-
-    /// Total on-disk byte size of the shards or files in this split.
-    pub fn storage_bytes(&self) -> u64 {
-        match &self.backing {
-            SplitBacking::Packed { shards, .. } => shards.iter().map(|s| s.file_len()).sum(),
-            SplitBacking::Frames { episodes } => episodes.iter().map(|e| e.total_bytes).sum(),
-        }
-    }
-
-    /// Backing `.fep` shard paths (empty for loose `frames` layout).
-    pub fn shard_paths(&self) -> &[PathBuf] {
-        match &self.backing {
-            SplitBacking::Packed { shard_paths, .. } => shard_paths,
-            SplitBacking::Frames { .. } => &[],
-        }
-    }
-
-    /// Backing loose episode descriptors (empty for `packed` layout).
-    pub(crate) fn frame_episodes(&self) -> &[FramesEpisodeEntry] {
-        match &self.backing {
-            SplitBacking::Frames { episodes } => episodes,
-            SplitBacking::Packed { .. } => &[],
-        }
+    crate::short_fns! {
+        fn from_manifest(root: Option<PathBuf>, split: Split, m: &WorldManifest, backing: SplitBacking) -> Self => { Self { root, split, action_space: m.action_space.clone(), fps: m.fps, resolution: m.resolution, has_rewards: m.has_rewards, has_dones: m.has_dones, codec: m.codec, backing, } };
+        pub(crate) fn empty(root: Option<PathBuf>, split: Split, manifest: &WorldManifest) -> Self => { let backing = match manifest.storage { WorldStorage::Packed => { SplitBacking::Packed { shards: Vec::new(), shard_paths: Vec::new(), episodes: Vec::new() } } WorldStorage::Frames => SplitBacking::Frames { episodes: Vec::new() }, }; Self::from_manifest(root, split, manifest, backing) };
+        pub fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> => self.root.as_deref().map_or(Ok(None), |r| load_world_boxes(r, self.split.as_str())) => "Loads the optional entity bounding-box sidecar (`<split>_boxes.json`) for this split.";
+        pub fn codec(&self) -> FrameCodec => self.codec => "Frame codec configured for this split.";
+        pub fn storage_bytes(&self) -> u64 => { match &self.backing { SplitBacking::Packed { shards, .. } => shards.iter().map(|s| s.file_len()).sum(), SplitBacking::Frames { episodes } => episodes.iter().map(|e| e.total_bytes).sum(), } } => "Total on-disk byte size of the shards or files in this split.";
+        pub fn shard_paths(&self) -> &[PathBuf] => { match &self.backing { SplitBacking::Packed { shard_paths, .. } => shard_paths, SplitBacking::Frames { .. } => &[], } } => "Backing `.fep` shard paths (empty for loose `frames` layout).";
+        pub(crate) fn frame_episodes(&self) -> &[FramesEpisodeEntry] => { match &self.backing { SplitBacking::Frames { episodes } => episodes, SplitBacking::Packed { .. } => &[], } } => "Backing loose episode descriptors (empty for `packed` layout).";
     }
 }
 
@@ -254,47 +181,13 @@ pub(crate) use impl_world_dataset_meta;
 
 impl WorldDataset for WorldSplitDataset {
     impl_world_dataset_meta!(fields);
-    fn len(&self) -> usize {
-        match &self.backing {
-            SplitBacking::Packed { episodes, .. } => episodes.len(),
-            SplitBacking::Frames { episodes } => episodes.len(),
-        }
-    }
-    fn episode_len(&self, ep: usize) -> usize {
-        match &self.backing {
-            SplitBacking::Packed { episodes, .. } => episodes[ep].num_frames,
-            SplitBacking::Frames { episodes } => episodes[ep].frame_paths.len(),
-        }
-    }
-    fn episode_id(&self, ep: usize) -> &str {
-        match &self.backing {
-            SplitBacking::Packed { episodes, .. } => &episodes[ep].id,
-            SplitBacking::Frames { episodes } => &episodes[ep].id,
-        }
-    }
-    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-        match &self.backing {
-            SplitBacking::Packed { episodes, .. } => episodes[ep].resolution,
-            SplitBacking::Frames { episodes } => episodes[ep].resolution,
-        }
-    }
-    fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
-        match &self.backing {
-            SplitBacking::Packed { shards, episodes, .. } => {
-                let e = get_checked(episodes, ep)?;
-                shards[e.shard_idx].decode_frame(e.local_idx, frame)
-            }
-            SplitBacking::Frames { episodes } => {
-                let p = get_checked(&get_checked(episodes, ep)?.frame_paths, frame)?;
-                guard_io(p)?;
-                read_image(p)
-            }
-        }
-    }
-    fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
-        let SplitBacking::Packed { shards, episodes, .. } = &self.backing else { return None };
-        let e = (self.codec == FrameCodec::RawRgb24).then(|| episodes.get(ep)).flatten()?;
-        shards[e.shard_idx].frame_bytes(e.local_idx, frame).ok()
+    crate::short_fns! {
+        fn len(&self) -> usize => { match &self.backing { SplitBacking::Packed { episodes, .. } => episodes.len(), SplitBacking::Frames { episodes } => episodes.len(), } };
+        fn episode_len(&self, ep: usize) -> usize => { match &self.backing { SplitBacking::Packed { episodes, .. } => episodes[ep].num_frames, SplitBacking::Frames { episodes } => episodes[ep].frame_paths.len(), } };
+        fn episode_id(&self, ep: usize) -> &str => { match &self.backing { SplitBacking::Packed { episodes, .. } => &episodes[ep].id, SplitBacking::Frames { episodes } => &episodes[ep].id, } };
+        fn episode_resolution(&self, ep: usize) -> [u32; 2] => { match &self.backing { SplitBacking::Packed { episodes, .. } => episodes[ep].resolution, SplitBacking::Frames { episodes } => episodes[ep].resolution, } };
+        fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> => { match &self.backing { SplitBacking::Packed { shards, episodes, .. } => { let e = get_checked(episodes, ep)?; shards[e.shard_idx].decode_frame(e.local_idx, frame) } SplitBacking::Frames { episodes } => { let p = get_checked(&get_checked(episodes, ep)?.frame_paths, frame)?; guard_io(p)?; read_image(p) } } };
+        fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> => { let SplitBacking::Packed { shards, episodes, .. } = &self.backing else { return None }; let e = (self.codec == FrameCodec::RawRgb24).then(|| episodes.get(ep)).flatten()?; shards[e.shard_idx].frame_bytes(e.local_idx, frame).ok() };
     }
     fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
         match &self.backing {
@@ -320,21 +213,9 @@ impl WorldDataset for WorldSplitDataset {
             }
         }
     }
-    fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
-        match &self.backing {
-            SplitBacking::Packed { shards, episodes, .. } => {
-                let e = get_checked(episodes, ep)?;
-                let b = shards[e.shard_idx].episode(e.local_idx)?;
-                Ok((!b.meta_json.is_empty()).then(|| b.meta_json.to_string()))
-            }
-            SplitBacking::Frames { episodes } => {
-                let Some(p) = &get_checked(episodes, ep)?.meta_path else { return Ok(None) };
-                Ok(Some(read_string_guarded(p)?))
-            }
-        }
-    }
-    fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
-        WorldSplitDataset::load_boxes(self)
+    crate::short_fns! {
+        fn get_meta_json(&self, ep: usize) -> Result<Option<String>> => { match &self.backing { SplitBacking::Packed { shards, episodes, .. } => { let e = get_checked(episodes, ep)?; let b = shards[e.shard_idx].episode(e.local_idx)?; Ok((!b.meta_json.is_empty()).then(|| b.meta_json.to_string())) } SplitBacking::Frames { episodes } => { let Some(p) = &get_checked(episodes, ep)?.meta_path else { return Ok(None) }; Ok(Some(read_string_guarded(p)?)) } } };
+        fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> => WorldSplitDataset::load_boxes(self);
     }
 }
 
@@ -351,41 +232,12 @@ crate::data_structs! {
 }
 
 impl LoadedWorldDataset {
-    /// Returns the split dataset for `split`.
-    pub fn split(&self, split: Split) -> &WorldSplitDataset {
-        match split {
-            Split::Train => &self.train,
-            Split::Val => &self.val,
-            Split::Test => &self.test,
-        }
-    }
-
-    /// Episode counts `[train, val, test]`.
-    pub fn split_sizes(&self) -> [usize; 3] {
-        [self.train.len(), self.val.len(), self.test.len()]
-    }
-
-    /// Returns `true` when all three splits (`train`, `val`, `test`) are empty.
-    pub(crate) fn has_no_episodes(&self) -> bool {
-        self.train.is_empty() && self.val.is_empty() && self.test.is_empty()
-    }
-
-    /// Frame, step and optional metadata files in all loose splits. For packed
-    /// data this is empty. The manifest, split folders and shards are in [`Self::sources`].
-    pub fn loose_episode_files(&self) -> impl Iterator<Item = &Path> {
-        Split::ALL.into_iter().flat_map(|split| {
-            self.split(split).frame_episodes().iter().flat_map(|ep| {
-                std::iter::once(&ep.steps_path)
-                    .chain(&ep.meta_path)
-                    .chain(&ep.frame_paths)
-                    .map(PathBuf::as_path)
-            })
-        })
-    }
-
-    /// Computes summary statistics across all splits.
-    pub fn stats(&self) -> Result<crate::world::stats::WorldDatasetStats> {
-        crate::world::stats::compute_world_stats(self)
+    crate::short_fns! {
+        pub fn split(&self, split: Split) -> &WorldSplitDataset => { match split { Split::Train => &self.train, Split::Val => &self.val, Split::Test => &self.test, } } => "Returns the split dataset for `split`.";
+        pub fn split_sizes(&self) -> [usize; 3] => [self.train.len(), self.val.len(), self.test.len()] => "Episode counts `[train, val, test]`.";
+        pub(crate) fn has_no_episodes(&self) -> bool => self.train.is_empty() && self.val.is_empty() && self.test.is_empty() => "Returns `true` when all three splits (`train`, `val`, `test`) are empty.";
+        pub fn loose_episode_files(&self) -> impl Iterator<Item = &Path> => Split::ALL.into_iter().flat_map(|split| { self.split(split).frame_episodes().iter().flat_map(|ep| { std::iter::once(&ep.steps_path) .chain(&ep.meta_path) .chain(&ep.frame_paths) .map(PathBuf::as_path) }) }) => "Frame, step and optional metadata files in all loose splits. For packed\ndata this is empty. The manifest, split folders and shards are in [`Self::sources`].";
+        pub fn stats(&self) -> Result<crate::world::stats::WorldDatasetStats> => crate::world::stats::compute_world_stats(self) => "Computes summary statistics across all splits.";
     }
 }
 
@@ -476,17 +328,9 @@ fn load_packed_split(
     ))
 }
 
-fn frame_candidates(frames_dir: &Path) -> Result<impl Iterator<Item = PathBuf>> {
-    let entries = std::fs::read_dir(frames_dir).map_err(|e| DataError::io(frames_dir, e))?;
-    Ok(entries.flatten().map(|entry| entry.path()).filter(|path| is_image_path(path)))
-}
-
-/// The checker only needs paths. Match the loader even when a file is listed
-/// but metadata cannot be read through its full path.
-pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths: Vec<_> = frame_candidates(frames_dir)?.filter(|path| path.is_file()).collect();
-    paths.sort();
-    Ok(paths)
+crate::short_fns! {
+    fn frame_candidates(frames_dir: &Path) -> Result<impl Iterator<Item = PathBuf>> => { let entries = std::fs::read_dir(frames_dir).map_err(|e| DataError::io(frames_dir, e))?; Ok(entries.flatten().map(|entry| entry.path()).filter(|path| is_image_path(path))) };
+    pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<Vec<PathBuf>> => { let mut paths: Vec<_> = frame_candidates(frames_dir)?.filter(|path| path.is_file()).collect(); paths.sort(); Ok(paths) } => "The checker only needs paths. Match the loader even when a file is listed\nbut metadata cannot be read through its full path.";
 }
 
 /// Sorted frame paths and their combined size, with one lookup per image candidate.
@@ -515,18 +359,7 @@ fn frame_images_with_sizes(frames_dir: &Path) -> Result<(Vec<PathBuf>, u128)> {
     Ok((paths, bytes))
 }
 
-fn discover_episode_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
-    if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() {
-        return Ok(vec![dir.to_path_buf()]);
-    }
-    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| DataError::io(dir, e))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    subdirs.sort();
-    Ok(subdirs)
-}
+crate::short_fns!(fn discover_episode_dirs(dir: &Path) -> Result<Vec<PathBuf>> => { if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() { return Ok(vec![dir.to_path_buf()]); } let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir) .map_err(|e| DataError::io(dir, e))? .filter_map(|e| e.ok().map(|e| e.path())) .filter(|p| p.is_dir()) .collect(); subdirs.sort(); Ok(subdirs) };);
 
 fn load_frames_split(
     root: &Path,
@@ -605,13 +438,9 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
     Ok(FramesEpisodeEntry { id, frame_paths, steps_path, meta_path, resolution: [w, h], total_bytes })
 }
 
-#[derive(Deserialize)]
-struct StepJsonLine {
-    action: Action,
-    #[serde(default)]
-    reward: Option<f32>,
-    #[serde(default)]
-    done: Option<DoneFlag>,
+crate::pub_structs! {
+    #[derive(Deserialize)]
+    struct StepJsonLine { action: Action, @def reward: Option<f32>, @def done: Option<DoneFlag>, }
 }
 
 /// Parses a `steps.jsonl` file and validates line count (`expected_transitions == N - 1`) and action types.
@@ -677,34 +506,16 @@ crate::data_structs! {
 
 impl WorldDataset for InMemoryWorldDataset {
     impl_world_dataset_meta!(fields);
-    fn len(&self) -> usize {
-        self.episodes.len()
-    }
-    fn episode_len(&self, ep: usize) -> usize {
-        self.episodes[ep].frames.len()
-    }
-    fn episode_id(&self, ep: usize) -> &str {
-        &self.episodes[ep].id
-    }
-    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-        let f = &self.episodes[ep].frames[0];
-        [f.width, f.height]
-    }
-    fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
-        get_checked(&get_checked(&self.episodes, ep)?.frames, frame).cloned()
-    }
-    fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
-        let img = self.episodes.get(ep)?.frames.get(frame)?;
-        ([img.width, img.height] == self.episode_resolution(ep)).then_some(img.data.as_slice())
-    }
-    fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
-        Ok(get_checked(&self.episodes, ep)?.transitions.clone())
-    }
-    fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
-        Ok(get_checked(&self.episodes, ep)?.meta_json.clone())
+    crate::short_fns! {
+        fn len(&self) -> usize => self.episodes.len();
+        fn episode_len(&self, ep: usize) -> usize => self.episodes[ep].frames.len();
+        fn episode_id(&self, ep: usize) -> &str => &self.episodes[ep].id;
+        fn episode_resolution(&self, ep: usize) -> [u32; 2] => { let f = &self.episodes[ep].frames[0]; [f.width, f.height] };
+        fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> => get_checked(&get_checked(&self.episodes, ep)?.frames, frame).cloned();
+        fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> => { let img = self.episodes.get(ep)?.frames.get(frame)?; ([img.width, img.height] == self.episode_resolution(ep)).then_some(img.data.as_slice()) };
+        fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> => Ok(get_checked(&self.episodes, ep)?.transitions.clone());
+        fn get_meta_json(&self, ep: usize) -> Result<Option<String>> => Ok(get_checked(&self.episodes, ep)?.meta_json.clone());
     }
 }
 
-fn get_checked<T>(slice: &[T], index: usize) -> Result<&T> {
-    slice.get(index).ok_or(DataError::OutOfRange { index, len: slice.len() })
-}
+crate::short_fns!(fn get_checked<T>(slice: &[T], index: usize) -> Result<&T> => slice.get(index).ok_or(DataError::OutOfRange { index, len: slice.len() }););

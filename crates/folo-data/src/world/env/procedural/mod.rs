@@ -35,33 +35,17 @@ use domain_rand::EpisodeDomainRand;
 use sim::SimState;
 use std::sync::Arc;
 
-/// Deterministic, data-driven 2D procedural RL environment implementing [`Environment`].
-#[derive(Clone)]
-pub struct ProceduralEnv {
-    spec: ProceduralEnvSpec,
-    bindings: Vec<ProceduralActionBinding>,
-    class_names: Vec<String>,
-    state: SimState,
-    bg_cache: Arc<Backdrop>,
-    episode_rand: Option<EpisodeDomainRand>,
+crate::pub_structs! {
+    /// Deterministic, data-driven 2D procedural RL environment implementing [`Environment`].
+    #[derive(Clone)]
+    pub struct ProceduralEnv {
+        spec: ProceduralEnvSpec, bindings: Vec<ProceduralActionBinding>, class_names: Vec<String>, state: SimState, bg_cache: Arc<Backdrop>,
+        episode_rand: Option<EpisodeDomainRand>,
+    }
 }
 
 impl ProceduralEnv {
-    /// Validates `spec` and constructs a deterministic [`ProceduralEnv`] initialized at seed `0`.
-    pub fn new(spec: ProceduralEnvSpec) -> Result<Self> {
-        spec.validate()?;
-        let (bindings, class_names) = (spec.effective_bindings(), spec.class_names());
-        let mut env = Self {
-            spec,
-            bindings,
-            class_names,
-            state: SimState::default(),
-            bg_cache: crate::world::env::empty_bg(),
-            episode_rand: None,
-        };
-        env.apply_reset(0, true);
-        Ok(env)
-    }
+    crate::short_fns!(pub fn new(spec: ProceduralEnvSpec) -> Result<Self> => { spec.validate()?; let (bindings, class_names) = (spec.effective_bindings(), spec.class_names()); let mut env = Self { spec, bindings, class_names, state: SimState::default(), bg_cache: crate::world::env::empty_bg(), episode_rand: None, }; env.apply_reset(0, true); Ok(env) } => "Validates `spec` and constructs a deterministic [`ProceduralEnv`] initialized at seed `0`.";);
 
     fn apply_reset(&mut self, seed: u64, build_static_bg: bool) {
         if let Some(ref dr_cfg) = self.spec.domain_rand {
@@ -79,19 +63,10 @@ impl ProceduralEnv {
         }
     }
 
-    /// Returns the validated base [`ProceduralEnvSpec`] backing this environment.
-    pub fn spec(&self) -> &ProceduralEnvSpec {
-        &self.spec
-    }
-
-    /// Returns the active per-episode [`ProceduralEnvSpec`] (reflecting domain randomization when enabled).
-    pub fn active_spec(&self) -> &ProceduralEnvSpec {
-        self.episode_rand.as_ref().map_or(&self.spec, |ep| &ep.spec)
-    }
-
-    /// Returns the deterministic deduplicated semantic class list (`FrameBox::class_id` indexes into this slice).
-    pub fn class_names(&self) -> &[String] {
-        &self.class_names
+    crate::short_fns! {
+        pub fn spec(&self) -> &ProceduralEnvSpec => &self.spec => "Returns the validated base [`ProceduralEnvSpec`] backing this environment.";
+        pub fn active_spec(&self) -> &ProceduralEnvSpec => self.episode_rand.as_ref().map_or(&self.spec, |ep| &ep.spec) => "Returns the active per-episode [`ProceduralEnvSpec`] (reflecting domain randomization when enabled).";
+        pub fn class_names(&self) -> &[String] => &self.class_names => "Returns the deterministic deduplicated semantic class list (`FrameBox::class_id` indexes into this slice).";
     }
 
     /// Runs a deterministic end-to-end smoke check: resets at `seed`, steps `steps` times cycling valid actions,
@@ -159,49 +134,17 @@ impl ProceduralEnv {
     }
 }
 
-fn sample_valid_actions(space: &ActionSpace) -> Vec<Action> {
-    match space {
-        ActionSpace::Discrete { names } => (0..names.len() as u32).map(Action::Discrete).collect(),
-        ActionSpace::Continuous { dim, low, high, .. } => vec![
-            space.default_action(),
-            Action::Continuous(low.clone()),
-            Action::Continuous(high.clone()),
-            Action::Continuous((0..*dim).map(|i| if i % 2 == 0 { high[i] } else { low[i] }).collect()),
-            Action::Continuous((0..*dim).map(|i| 0.5 * (low[i] + high[i])).collect()),
-        ],
-    }
-}
+crate::short_fns!(fn sample_valid_actions(space: &ActionSpace) -> Vec<Action> => { match space { ActionSpace::Discrete { names } => (0..names.len() as u32).map(Action::Discrete).collect(), ActionSpace::Continuous { dim, low, high, .. } => vec![ space.default_action(), Action::Continuous(low.clone()), Action::Continuous(high.clone()), Action::Continuous((0..*dim).map(|i| if i % 2 == 0 { high[i] } else { low[i] }).collect()), Action::Continuous((0..*dim).map(|i| 0.5 * (low[i] + high[i])).collect()), ], } };);
 
 impl Environment for ProceduralEnv {
-    fn name(&self) -> &'static str {
-        "procedural"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.spec.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.spec.fps
-    }
-
-    fn action_space(&self) -> ActionSpace {
-        self.spec.action_space.clone()
-    }
-
-    fn reset(&mut self, seed: u64) -> StepOut {
-        self.apply_reset(seed, false);
-        step_out(self, 0.0, DoneFlag::Running)
-    }
-
-    fn step(&mut self, action: &Action) -> StepOut {
-        let active = self.episode_rand.as_ref().map_or(&self.spec, |ep| &ep.spec);
-        let reward = self.state.step(active, &self.bindings, action);
-        step_out(self, reward, self.state.done)
-    }
-
-    fn render(&self) -> Image {
-        render::render_frame(self.active_spec(), &self.state, &self.bg_cache)
+    crate::short_fns! {
+        fn name(&self) -> &'static str => "procedural";
+        fn resolution(&self) -> [u32; 2] => self.spec.resolution;
+        fn fps(&self) -> f32 => self.spec.fps;
+        fn action_space(&self) -> ActionSpace => self.spec.action_space.clone();
+        fn reset(&mut self, seed: u64) -> StepOut => { self.apply_reset(seed, false); step_out(self, 0.0, DoneFlag::Running) };
+        fn step(&mut self, action: &Action) -> StepOut => { let active = self.episode_rand.as_ref().map_or(&self.spec, |ep| &ep.spec); let reward = self.state.step(active, &self.bindings, action); step_out(self, reward, self.state.done) };
+        fn render(&self) -> Image => render::render_frame(self.active_spec(), &self.state, &self.bg_cache);
     }
 
     fn state_info(&self) -> StepInfo {
@@ -312,7 +255,5 @@ impl Environment for ProceduralEnv {
         boxes
     }
 
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
-    }
+    crate::short_fns!(fn clone_box(&self) -> Box<dyn Environment> => Box::new(self.clone()););
 }

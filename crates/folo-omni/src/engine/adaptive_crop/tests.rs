@@ -12,22 +12,11 @@ use super::{
 };
 use crate::FoloOmniModel;
 
-fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-    Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-}
-
-fn paint_rect(img: &mut Image, x0: u32, y0: u32, w: u32, h: u32, rgb: [u8; 3]) {
-    img.fill_rect(x0 as i64, y0 as i64, x0.saturating_add(w) as i64, y0.saturating_add(h) as i64, rgb);
-}
-
-fn frame_with_rect(base: &Image, x0: u32, y0: u32, w: u32, h: u32, rgb: [u8; 3]) -> Image {
-    let mut img = base.clone();
-    paint_rect(&mut img, x0, y0, w, h, rgb);
-    img
-}
-
-fn rect_contains_point(r: TileRect, px: u32, py: u32) -> bool {
-    px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height
+crate::short_fns! {
+    fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection => { Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class } };
+    fn paint_rect(img: &mut Image, x0: u32, y0: u32, w: u32, h: u32, rgb: [u8; 3]) => { img.fill_rect(x0 as i64, y0 as i64, x0.saturating_add(w) as i64, y0.saturating_add(h) as i64, rgb); };
+    fn frame_with_rect(base: &Image, x0: u32, y0: u32, w: u32, h: u32, rgb: [u8; 3]) -> Image => { let mut img = base.clone(); paint_rect(&mut img, x0, y0, w, h, rgb); img };
+    fn rect_contains_point(r: TileRect, px: u32, py: u32) -> bool => px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height;
 }
 
 #[test]

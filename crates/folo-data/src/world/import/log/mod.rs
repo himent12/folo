@@ -22,13 +22,9 @@ pub(crate) const DEFAULT_TS_COLS: &[&str] =
 pub(crate) const DEFAULT_EP_COLS: &[&str] = &["episode_id", "episode", "episode_index", "ep_id", "ep"];
 pub(crate) const DEFAULT_FRAME_COLS: &[&str] = &["frame", "frame_path", "image", "image_path", "frame_file"];
 
-#[inline]
-pub(crate) fn lbl_err(path: &Path, line: usize, message: impl Into<String>) -> DataError {
-    DataError::Label { path: path.to_path_buf(), line, message: message.into() }
-}
-
-fn default_true() -> bool {
-    true
+crate::short_fns! {
+    #[inline] pub(crate) fn lbl_err(path: &Path, line: usize, message: impl Into<String>) -> DataError => { DataError::Label { path: path.to_path_buf(), line, message: message.into() } };
+    fn default_true() -> bool => true;
 }
 
 crate::data_enums! {
@@ -49,23 +45,7 @@ crate::data_enums! {
 }
 
 impl TimestampUnit {
-    pub(crate) fn scale_for(self, col_name: Option<&str>) -> f64 {
-        match self {
-            TimestampUnit::Seconds => 1.0,
-            TimestampUnit::Milliseconds => 1e-3,
-            TimestampUnit::Microseconds => 1e-6,
-            TimestampUnit::Auto => {
-                let lower = col_name.map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-                if lower == "ms" || lower.ends_with("_ms") || lower.ends_with("-ms") {
-                    1e-3
-                } else if lower == "us" || lower.ends_with("_us") || lower.ends_with("-us") {
-                    1e-6
-                } else {
-                    1.0
-                }
-            }
-        }
-    }
+    crate::short_fns!(pub(crate) fn scale_for(self, col_name: Option<&str>) -> f64 => { match self { TimestampUnit::Seconds => 1.0, TimestampUnit::Milliseconds => 1e-3, TimestampUnit::Microseconds => 1e-6, TimestampUnit::Auto => { let lower = col_name.map(|s| s.to_ascii_lowercase()).unwrap_or_default(); if lower == "ms" || lower.ends_with("_ms") || lower.ends_with("-ms") { 1e-3 } else if lower == "us" || lower.ends_with("_us") || lower.ends_with("-us") { 1e-6 } else { 1.0 } } } };);
 }
 
 crate::data_structs! {
@@ -86,55 +66,35 @@ crate::data_structs! {
     }
 }
 
-/// Untyped action parsed from a single CSV row or JSONL object before dataset-wide space resolution.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RawAction {
-    /// Non-negative integer (discrete action index, or promotable to 1D continuous).
-    Int(u32),
-    /// String label (discrete action name).
-    Name(String),
-    /// Single scalar float (1D continuous action).
-    Float(f32),
-    /// Multi-dimensional continuous vector.
-    Vec(Vec<f32>),
+crate::pub_enums! {
+    /// Untyped action parsed from a single CSV row or JSONL object before dataset-wide space resolution.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum RawAction {
+        Int(u32) => "Non-negative integer (discrete action index, or promotable to 1D continuous).",
+        Name(String) => "String label (discrete action name).", Float(f32) => "Single scalar float (1D continuous action).",
+        Vec(Vec<f32>) => "Multi-dimensional continuous vector.",
+    }
 }
 
-/// One parsed transition/step record from a CSV or JSONL action log.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LogRecord {
-    pub(crate) action: RawAction,
-    pub(crate) reward: Option<f32>,
-    pub(crate) done: Option<DoneFlag>,
-    pub(crate) timestamp_s: Option<f64>,
-    pub(crate) episode_id: Option<String>,
-    pub(crate) frame_path: Option<String>,
-}
-
-/// Complete parsed action log for one file.
-#[derive(Clone, Debug)]
-pub(crate) struct ParsedLog {
-    pub(crate) records: Vec<LogRecord>,
-    pub(crate) dim_names: Option<Vec<String>>,
-    pub(crate) has_rewards: bool,
-    pub(crate) has_dones: bool,
+crate::pub_structs! {
+    /// One parsed transition/step record from a CSV or JSONL action log.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct LogRecord {
+        pub(crate) action: RawAction, pub(crate) reward: Option<f32>, pub(crate) done: Option<DoneFlag>, pub(crate) timestamp_s: Option<f64>,
+        pub(crate) episode_id: Option<String>, pub(crate) frame_path: Option<String>,
+    }
+    /// Complete parsed action log for one file.
+    #[derive(Clone, Debug)]
+    pub(crate) struct ParsedLog {
+        pub(crate) records: Vec<LogRecord>, pub(crate) dim_names: Option<Vec<String>>, pub(crate) has_rewards: bool, pub(crate) has_dones: bool,
+    }
 }
 
 impl ParsedLog {
-    pub(crate) fn with_records(&self, records: Vec<LogRecord>) -> Self {
-        Self { records, dim_names: self.dim_names.clone(), ..*self }
-    }
+    crate::short_fns!(pub(crate) fn with_records(&self, records: Vec<LogRecord>) -> Self => { Self { records, dim_names: self.dim_names.clone(), ..*self } };);
 }
 
-#[inline]
-pub(crate) fn combine_done_flags(base: DoneFlag, terminated: bool, truncated: bool) -> DoneFlag {
-    if terminated {
-        DoneFlag::Terminated
-    } else if truncated && base == DoneFlag::Running {
-        DoneFlag::Truncated
-    } else {
-        base
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn combine_done_flags(base: DoneFlag, terminated: bool, truncated: bool) -> DoneFlag => { if terminated { DoneFlag::Terminated } else if truncated && base == DoneFlag::Running { DoneFlag::Truncated } else { base } };);
 
 /// Parses an action log file (CSV or JSONL), honouring [`crate::guard::check`].
 pub(crate) fn parse_action_log(path: &Path, mapping: &ActionLogMapping) -> Result<ParsedLog> {

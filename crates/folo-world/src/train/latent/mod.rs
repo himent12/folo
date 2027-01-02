@@ -79,14 +79,7 @@ pub(super) fn auto_latent_encode_batch_for_budget(
     (max_buffer_bytes / per_frame_bytes).clamp(1, DEFAULT_LATENT_ENCODE_BATCH)
 }
 
-/// Choose a safe automatic VAE pre-encoding batch size for `vae` and `image_size`.
-pub fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize {
-    auto_latent_encode_batch_for_budget(
-        vae.config().base_channels,
-        image_size,
-        GPU_ENCODE_BINDING_BUDGET_BYTES,
-    )
-}
+crate::short_fns!(pub fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize => auto_latent_encode_batch_for_budget( vae.config().base_channels, image_size, GPU_ENCODE_BINDING_BUDGET_BYTES, ) => "Choose a safe automatic VAE pre-encoding batch size for `vae` and `image_size`.";);
 
 /// Validate that a latent-space [`WorldModelConfig`] and [`WorldVae`] are shape-compatible.
 pub(super) fn validate_latent_vae_compat(model_cfg: &WorldModelConfig, vae: &WorldVae) -> Result<()> {
@@ -188,15 +181,5 @@ mod tests {
         }
     }
 
-    #[test]
-    fn auto_encode_batch_fits_128_mib_binding_limit_at_256px() {
-        let batch = auto_latent_encode_batch_for_budget(32, [256, 256], GPU_ENCODE_BINDING_BUDGET_BYTES);
-        assert!((1..=DEFAULT_LATENT_ENCODE_BATCH).contains(&batch));
-        let stem_bytes = batch * 32 * 256 * 256 * size_of::<f32>();
-        assert!(
-            stem_bytes <= 128 * 1024 * 1024,
-            "256px stem buffer {stem_bytes} bytes exceeded 128 MiB binding limit (batch={batch})"
-        );
-        assert_eq!(batch, 8);
-    }
+    crate::short_fns!(#[test] fn auto_encode_batch_fits_128_mib_binding_limit_at_256px() => { let batch = auto_latent_encode_batch_for_budget(32, [256, 256], GPU_ENCODE_BINDING_BUDGET_BYTES); assert!((1..=DEFAULT_LATENT_ENCODE_BATCH).contains(&batch)); let stem_bytes = batch * 32 * 256 * 256 * size_of::<f32>(); assert!( stem_bytes <= 128 * 1024 * 1024, "256px stem buffer {stem_bytes} bytes exceeded 128 MiB binding limit (batch={batch})" ); assert_eq!(batch, 8); };);
 }

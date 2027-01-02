@@ -40,19 +40,9 @@ const MAP_GRID: [[u8; MAP_W]; MAP_H] = [
     [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
 ];
 
-/// Returns `true` if cell `(gx, gy)` is inside the `fps3d` arena and walkable.
-#[inline]
-pub fn is_map_open(gx: i32, gy: i32) -> bool {
-    gx >= 0 && gy >= 0 && gx < MAP_W as i32 && gy < MAP_H as i32 && MAP_GRID[gy as usize][gx as usize] == 0
-}
-
-#[inline]
-fn wall_at(gx: i32, gy: i32) -> u8 {
-    if gx < 0 || gy < 0 || gx >= MAP_W as i32 || gy >= MAP_H as i32 {
-        1
-    } else {
-        MAP_GRID[gy as usize][gx as usize]
-    }
+crate::short_fns! {
+    #[inline] pub fn is_map_open(gx: i32, gy: i32) -> bool => gx >= 0 && gy >= 0 && gx < MAP_W as i32 && gy < MAP_H as i32 && MAP_GRID[gy as usize][gx as usize] == 0 => "Returns `true` if cell `(gx, gy)` is inside the `fps3d` arena and walkable.";
+    #[inline] fn wall_at(gx: i32, gy: i32) -> u8 => { if gx < 0 || gy < 0 || gx >= MAP_W as i32 || gy >= MAP_H as i32 { 1 } else { MAP_GRID[gy as usize][gx as usize] } };
 }
 
 pub(super) const FOV_PLANE: f32 = 0.66;
@@ -70,88 +60,49 @@ pub(super) const HEALTH_RGB: [u8; 3] = [55, 235, 110];
 pub(super) const AMMO_RGB: [u8; 3] = [60, 210, 250];
 pub(super) const FOG_RGB: [u8; 3] = [14, 18, 28];
 
-#[derive(Clone)]
-pub(super) struct Enemy {
-    pub(super) id: u32,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) vx: f32,
-    pub(super) vy: f32,
-    pub(super) hp: i32,
-    pub(super) fire_cd: u32,
-    pub(super) contact_cd: u32,
-    pub(super) flash: u8,
-    pub(super) strafe_sign: f32,
+crate::pub_structs! {
+    #[derive(Clone)]
+    pub(super) struct Enemy {
+        pub(super) id: u32, pub(super) x: f32, pub(super) y: f32, pub(super) vx: f32, pub(super) vy: f32, pub(super) hp: i32,
+        pub(super) fire_cd: u32, pub(super) contact_cd: u32, pub(super) flash: u8, pub(super) strafe_sign: f32,
+    }
 }
 
 impl Enemy {
-    fn new(id: u32, (x, y): (f32, f32), fire_cd: u32, strafe_sign: f32) -> Self {
-        Enemy { id, x, y, vx: 0.0, vy: 0.0, hp: 2, fire_cd, contact_cd: 0, flash: 0, strafe_sign }
-    }
+    crate::short_fns!(fn new(id: u32, (x, y): (f32, f32), fire_cd: u32, strafe_sign: f32) -> Self => { Enemy { id, x, y, vx: 0.0, vy: 0.0, hp: 2, fire_cd, contact_cd: 0, flash: 0, strafe_sign } };);
 }
 
-#[derive(Clone)]
-pub(super) struct Projectile {
-    pub(super) id: u32,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) vx: f32,
-    pub(super) vy: f32,
+crate::pub_structs! {
+    #[derive(Clone)]
+    pub(super) struct Projectile { pub(super) id: u32, pub(super) x: f32, pub(super) y: f32, pub(super) vx: f32, pub(super) vy: f32, }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PickupKind {
-    Health,
-    Ammo,
+crate::pub_enums! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PickupKind { Health, Ammo, }
 }
 
-#[derive(Clone)]
-pub(super) struct Pickup {
-    pub(super) id: u32,
-    pub(super) kind: PickupKind,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) active: bool,
+crate::pub_structs! {
+    #[derive(Clone)]
+    pub(super) struct Pickup { pub(super) id: u32, pub(super) kind: PickupKind, pub(super) x: f32, pub(super) y: f32, pub(super) active: bool, }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SpriteKind {
-    Enemy { hp: i32, flash: bool },
-    Projectile,
-    Health,
-    Ammo,
+crate::pub_enums! {
+    #[derive(Clone, Copy)]
+    pub(super) enum SpriteKind { Enemy { hp: i32, flash: bool, }, Projectile, Health, Ammo, }
 }
 
 impl SpriteKind {
-    pub(super) fn class_name(self) -> &'static str {
-        match self {
-            SpriteKind::Enemy { .. } => "enemy",
-            SpriteKind::Projectile => "enemy_projectile",
-            SpriteKind::Health => "health_pickup",
-            SpriteKind::Ammo => "ammo_pickup",
-        }
-    }
+    crate::short_fns!(pub(super) fn class_name(self) -> &'static str => { match self { SpriteKind::Enemy { .. } => "enemy", SpriteKind::Projectile => "enemy_projectile", SpriteKind::Health => "health_pickup", SpriteKind::Ammo => "ammo_pickup", } };);
 }
 
-#[derive(Clone, Default)]
-pub(super) struct FpsState {
-    pub(super) px: f32,
-    pub(super) py: f32,
-    pvx: f32,
-    pvy: f32,
-    pub(super) yaw: f32,
-    prev_aim_x: f32,
-    prev_aim_y: f32,
-    pub(super) hp: i32,
-    pub(super) ammo: u32,
-    ammo_regen_tick: u32,
-    fire_cd: u32,
-    pub(super) muzzle_timer: u8,
-    pub(super) damage_flash: u8,
-    next_entity_id: u32,
-    pub(super) enemies: Vec<Enemy>,
-    pub(super) projectiles: Vec<Projectile>,
-    pub(super) pickups: Vec<Pickup>,
+crate::pub_structs! {
+    #[derive(Clone, Default)]
+    pub(super) struct FpsState {
+        pub(super) px: f32, pub(super) py: f32, pvx: f32, pvy: f32, pub(super) yaw: f32, prev_aim_x: f32, prev_aim_y: f32, pub(super) hp: i32,
+        pub(super) ammo: u32, ammo_regen_tick: u32, fire_cd: u32, pub(super) muzzle_timer: u8, pub(super) damage_flash: u8, next_entity_id: u32,
+        pub(super) enemies: Vec<Enemy>, pub(super) projectiles: Vec<Projectile>, pub(super) pickups: Vec<Pickup>,
+    }
 }
 
 define_env!(
@@ -161,19 +112,9 @@ define_env!(
 );
 
 impl Fps3dEnv {
-    fn alloc_id(&mut self) -> u32 {
-        alloc_next_id(&mut self.s.next_entity_id, 30)
-    }
-
-    fn collides_wall(x: f32, y: f32, r: f32) -> bool {
-        for gy in (y - r).floor() as i32..=(y + r).floor() as i32 {
-            for gx in (x - r).floor() as i32..=(x + r).floor() as i32 {
-                if !is_map_open(gx, gy) {
-                    return true;
-                }
-            }
-        }
-        false
+    crate::short_fns! {
+        fn alloc_id(&mut self) -> u32 => alloc_next_id(&mut self.s.next_entity_id, 30);
+        fn collides_wall(x: f32, y: f32, r: f32) -> bool => { for gy in (y - r).floor() as i32..=(y + r).floor() as i32 { for gx in (x - r).floor() as i32..=(x + r).floor() as i32 { if !is_map_open(gx, gy) { return true; } } } false };
     }
 
     fn try_move(x: f32, y: f32, dx: f32, dy: f32, r: f32) -> (f32, f32, bool) {
@@ -228,14 +169,9 @@ impl Fps3dEnv {
         (dist, wall, side, hit_pos - hit_pos.floor())
     }
 
-    pub(crate) fn cast_ray_dist(ox: f32, oy: f32, rdx: f32, rdy: f32) -> f32 {
-        Self::cast_ray(ox, oy, rdx, rdy).0
-    }
-
-    pub(crate) fn has_line_of_sight(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
-        let (dx, dy) = (bx - ax, by - ay);
-        let dist = (dx * dx + dy * dy).sqrt();
-        dist < 1e-4 || Self::cast_ray(ax, ay, dx / dist, dy / dist).0 + 0.02 >= dist
+    crate::short_fns! {
+        pub(crate) fn cast_ray_dist(ox: f32, oy: f32, rdx: f32, rdy: f32) -> f32 => Self::cast_ray(ox, oy, rdx, rdy).0;
+        pub(crate) fn has_line_of_sight(ax: f32, ay: f32, bx: f32, by: f32) -> bool => { let (dx, dy) = (bx - ax, by - ay); let dist = (dx * dx + dy * dy).sqrt(); dist < 1e-4 || Self::cast_ray(ax, ay, dx / dist, dy / dist).0 + 0.02 >= dist };
     }
 
     fn parse_action(&self, action: &Action) -> (f32, f32, f32, bool) {

@@ -25,37 +25,17 @@ use crate::train::{
 /// Losses of one microbatch: `[total, velocity, reward, done, shortcut, meanflow]`.
 type StepScalars = PackedScalars<6>;
 
-fn world_loss([total, flow, reward, done, ..]: [f32; 6]) -> WorldLoss {
-    WorldLoss { flow, reward, done, total }
-}
+crate::short_fns!(fn world_loss([total, flow, reward, done, ..]: [f32; 6]) -> WorldLoss => { WorldLoss { flow, reward, done, total } };);
 
-#[derive(Default)]
-struct LossAccum {
-    flow: f64,
-    reward: f64,
-    done: f64,
-    total: f64,
-    samples: u64,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct LossAccum { flow: f64, reward: f64, done: f64, total: f64, samples: u64, }
 }
 
 impl LossAccum {
-    fn add(&mut self, loss: WorldLoss, n: usize) {
-        let w = n as f64;
-        self.flow += loss.flow as f64 * w;
-        self.reward += loss.reward as f64 * w;
-        self.done += loss.done as f64 * w;
-        self.total += loss.total as f64 * w;
-        self.samples += n as u64;
-    }
-
-    fn mean(&self) -> WorldLoss {
-        let d = self.samples.max(1) as f64;
-        WorldLoss {
-            flow: (self.flow / d) as f32,
-            reward: (self.reward / d) as f32,
-            done: (self.done / d) as f32,
-            total: (self.total / d) as f32,
-        }
+    crate::short_fns! {
+        fn add(&mut self, loss: WorldLoss, n: usize) => { let w = n as f64; self.flow += loss.flow as f64 * w; self.reward += loss.reward as f64 * w; self.done += loss.done as f64 * w; self.total += loss.total as f64 * w; self.samples += n as u64; };
+        fn mean(&self) -> WorldLoss => { let d = self.samples.max(1) as f64; WorldLoss { flow: (self.flow / d) as f32, reward: (self.reward / d) as f32, done: (self.done / d) as f32, total: (self.total / d) as f32, } };
     }
 }
 
@@ -332,30 +312,7 @@ impl WorldTrainer {
         Ok(scalars)
     }
 
-    fn apply_optimizer_step(
-        &mut self,
-        window: Vec<StepScalars>,
-        window_samples: usize,
-    ) -> Result<(Vec<[f32; 6]>, bool)> {
-        let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
-        let model = &self.model;
-        let ema = &mut self.ema;
-        unscale_and_step(
-            &mut self.acc,
-            self.scaler.as_mut(),
-            self.optimizer.as_mut(),
-            &mut self.schedule,
-            window,
-            inv_samples,
-            self.cfg.grad_clip as f64,
-            |lf| {
-                if let Some(ema) = ema {
-                    ema.update_with_lf(model, lf)?;
-                }
-                Ok(())
-            },
-        )
-    }
+    crate::short_fns!(fn apply_optimizer_step( &mut self, window: Vec<StepScalars>, window_samples: usize, ) -> Result<(Vec<[f32; 6]>, bool)> => { let inv_samples = 1.0f32 / (window_samples.max(1) as f32); let model = &self.model; let ema = &mut self.ema; unscale_and_step( &mut self.acc, self.scaler.as_mut(), self.optimizer.as_mut(), &mut self.schedule, window, inv_samples, self.cfg.grad_clip as f64, |lf| { if let Some(ema) = ema { ema.update_with_lf(model, lf)?; } Ok(()) }, ) };);
 
     fn run_validation(&self) -> Result<crate::eval::WorldEvalResult> {
         let eval_model = self.clone_eval_model()?;
@@ -378,18 +335,7 @@ impl WorldTrainer {
         }
     }
 
-    fn eval_val_model<W: crate::model::WorldModel>(
-        &self,
-        model: W,
-        eval_cfg: &WorldEvalConfig,
-    ) -> Result<crate::eval::WorldEvalResult> {
-        let mut engine = RolloutEngine::new(model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
-        WorldEvaluator::evaluate_dataset(
-            &mut engine,
-            self.val_ds.as_ref().expect("checked").as_ref(),
-            eval_cfg,
-        )
-    }
+    crate::short_fns!(fn eval_val_model<W: crate::model::WorldModel>( &self, model: W, eval_cfg: &WorldEvalConfig, ) -> Result<crate::eval::WorldEvalResult> => { let mut engine = RolloutEngine::new(model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?; WorldEvaluator::evaluate_dataset( &mut engine, self.val_ds.as_ref().expect("checked").as_ref(), eval_cfg, ) };);
 }
 
 #[cfg(test)]

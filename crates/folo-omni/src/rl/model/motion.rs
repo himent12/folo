@@ -21,35 +21,21 @@ mod response;
 pub use detector::DetectorMotionPolicy;
 pub(super) use response::{BASIS, Reversal};
 
-/// The common part of an Omni replay and a stream of detector outputs.
-/// Positions lead each row, and pairwise offsets and distances end it.
-#[derive(Clone, Copy)]
-struct MotionTrace<'a> {
-    features: &'a [f32],
-    feature_dim: usize,
-    discrete: &'a [u32],
-    continuous: &'a [f32],
-    rewards: &'a [f32],
-    dones: &'a [folo_data::world::DoneFlag],
+crate::pub_structs! {
+    #[doc = "The common part of an Omni replay and a stream of detector outputs.\nPositions lead each row, and pairwise offsets and distances end it."]
+    #[derive(Clone, Copy)]
+    struct MotionTrace<'a> {
+        features: &'a [f32], feature_dim: usize, discrete: &'a [u32], continuous: &'a [f32], rewards: &'a [f32],
+        dones: &'a [folo_data::world::DoneFlag],
+    }
 }
 
 impl<'a> From<&'a CachedRlEpisode> for MotionTrace<'a> {
-    fn from(ep: &'a CachedRlEpisode) -> Self {
-        Self {
-            features: &ep.features,
-            feature_dim: ep.feature_dim,
-            discrete: &ep.episode.actions_discrete,
-            continuous: &ep.episode.actions_continuous,
-            rewards: ep.episode.rewards.as_deref().expect("validated rewards"),
-            dones: &ep.episode.dones,
-        }
-    }
+    crate::short_fns!(fn from(ep: &'a CachedRlEpisode) -> Self => { Self { features: &ep.features, feature_dim: ep.feature_dim, discrete: &ep.episode.actions_discrete, continuous: &ep.episode.actions_continuous, rewards: ep.episode.rewards.as_deref().expect("validated rewards"), dones: &ep.episode.dones, } };);
 }
 
 impl MotionTrace<'_> {
-    fn row(&self, t: usize) -> &[f32] {
-        &self.features[t * self.feature_dim..(t + 1) * self.feature_dim]
-    }
+    crate::short_fns!(fn row(&self, t: usize) -> &[f32] => &self.features[t * self.feature_dim..(t + 1) * self.feature_dim];);
 }
 
 impl OmniActorCritic {
@@ -157,10 +143,7 @@ impl EpisodeMoments {
     }
 
     // Subtract a common origin before averaging to preserve constant inputs.
-    fn mean(episodes: &[Self], n: f64, value: impl Fn(&Self) -> f64) -> f64 {
-        let first = value(&episodes[0]);
-        first + episodes.iter().map(|ep| (value(ep) - first) * ep.n).sum::<f64>() / n
-    }
+    crate::short_fns!(fn mean(episodes: &[Self], n: f64, value: impl Fn(&Self) -> f64) -> f64 => { let first = value(&episodes[0]); first + episodes.iter().map(|ep| (value(ep) - first) * ep.n).sum::<f64>() / n };);
 
     fn slopes(episodes: &[Self]) -> (Vec<f64>, Vec<bool>) {
         let n: f64 = episodes.iter().map(|e| e.n).sum();
@@ -201,12 +184,7 @@ impl EpisodeMoments {
 
 // Return the deviation from the old mean. Pair it with a deviation from the
 // new mean of a second signal to update their centered product.
-fn observe_sample([mean, squares]: &mut [f64; 2], x: f64, inv: f64) -> f64 {
-    let dx = x - *mean;
-    *mean += dx * inv;
-    *squares += dx * (x - *mean);
-    dx
-}
+crate::short_fns!(fn observe_sample([mean, squares]: &mut [f64; 2], x: f64, inv: f64) -> f64 => { let dx = x - *mean; *mean += dx * inv; *squares += dx * (x - *mean); dx };);
 
 struct Motion {
     n: f64,
@@ -221,17 +199,7 @@ struct Motion {
 }
 
 impl Motion {
-    fn new(k: usize, actions: &ActionSpace) -> Self {
-        Self {
-            n: 0.,
-            actions: vec![[0.; 2]; actions.size()],
-            shifts: vec![[0.; 2]; 2 * k],
-            cross: vec![0.; 2 * k * actions.size()],
-            responses: response::Responses::new(),
-            progress: progress::Progress::new(k, actions),
-            jumps: jumps::Jumps::new(k, actions),
-        }
-    }
+    crate::short_fns!(fn new(k: usize, actions: &ActionSpace) -> Self => { Self { n: 0., actions: vec![[0.; 2]; actions.size()], shifts: vec![[0.; 2]; 2 * k], cross: vec![0.; 2 * k * actions.size()], responses: response::Responses::new(), progress: progress::Progress::new(k, actions), jumps: jumps::Jumps::new(k, actions), } };);
 
     fn observe(&mut self, ep: MotionTrace<'_>, nc: usize, actions: &ActionSpace) {
         let dim = self.actions.len();
@@ -472,38 +440,10 @@ mod tests {
         }
     }
 
-    fn dummy_cached_ep(
-        actions_discrete: Vec<u32>,
-        actions_continuous: Vec<f32>,
-        reward: f32,
-        features: Vec<f32>,
-        fdim: usize,
-    ) -> CachedRlEpisode {
-        let ep = OmniRlEpisode {
-            num_frames: 2,
-            frame_shape: [1, 1, 1],
-            frames: vec![0., 0.],
-            actions_discrete,
-            actions_continuous,
-            rewards: Some(vec![reward]),
-            dones: vec![DoneFlag::Running],
-        };
-        CachedRlEpisode::new(ep, features, fdim, OmniRlFeatureMode::ObjectRelations, None, 1.)
-    }
-
-    fn lr_space() -> ActionSpace {
-        ActionSpace::Discrete { names: vec!["left".into(), "right".into()] }
-    }
-
-    fn lr_cfg(hidden_dim: usize) -> OmniActorCriticConfig {
-        OmniActorCriticConfig {
-            action: WorldActionConfig::Discrete { num_actions: 2 },
-            feature_dim: 19,
-            feature_mode: OmniRlFeatureMode::ObjectRelations,
-            hidden_dim,
-            num_layers: 1,
-            ..Default::default()
-        }
+    crate::short_fns! {
+        fn dummy_cached_ep( actions_discrete: Vec<u32>, actions_continuous: Vec<f32>, reward: f32, features: Vec<f32>, fdim: usize, ) -> CachedRlEpisode => { let ep = OmniRlEpisode { num_frames: 2, frame_shape: [1, 1, 1], frames: vec![0., 0.], actions_discrete, actions_continuous, rewards: Some(vec![reward]), dones: vec![DoneFlag::Running], }; CachedRlEpisode::new(ep, features, fdim, OmniRlFeatureMode::ObjectRelations, None, 1.) };
+        fn lr_space() -> ActionSpace => { ActionSpace::Discrete { names: vec!["left".into(), "right".into()] } };
+        fn lr_cfg(hidden_dim: usize) -> OmniActorCriticConfig => { OmniActorCriticConfig { action: WorldActionConfig::Discrete { num_actions: 2 }, feature_dim: 19, feature_mode: OmniRlFeatureMode::ObjectRelations, hidden_dim, num_layers: 1, ..Default::default() } };
     }
 
     #[test]

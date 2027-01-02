@@ -11,38 +11,18 @@ const CAP: usize = 4096;
 pub(in crate::rl::model) const BASIS: usize = 5;
 
 // Signed axes are ±1 for horizontal and ±2 for vertical. A zero denotes no clear direction.
-fn direction(x: f64, y: f64) -> i8 {
-    if x.abs() >= y.abs() {
-        if x < 0. { -1 } else { 1 }
-    } else if y < 0. {
-        -2
-    } else {
-        2
-    }
-}
+crate::short_fns!(fn direction(x: f64, y: f64) -> i8 => { if x.abs() >= y.abs() { if x < 0. { -1 } else { 1 } } else if y < 0. { -2 } else { 2 } };);
 
-struct Sample {
-    action: usize,
-    change: [[f32; 2]; K],
-    bearings: [i8; PAIRS],
-}
-
-/// The pair index and the projection of each action onto that pair's axes.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(in crate::rl::model) struct Reversal {
-    pub pair: usize,
-    pub factors: Vec<[f32; BASIS]>,
-}
-
-pub(super) struct Responses {
-    rng: Rng,
-    sample: Vec<Sample>,
+crate::pub_structs! {
+    struct Sample { action: usize, change: [[f32; 2]; K], bearings: [i8; PAIRS], }
+    /// The pair index and the projection of each action onto that pair's axes.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    pub(in crate::rl::model) struct Reversal { pub pair: usize, pub factors: Vec<[f32; BASIS]>, }
+    pub(super) struct Responses { rng: Rng, sample: Vec<Sample>, }
 }
 
 impl Responses {
-    pub(super) fn new() -> Self {
-        Self { rng: Rng::seed(0), sample: Vec::new() }
-    }
+    crate::short_fns!(pub(super) fn new() -> Self => { Self { rng: Rng::seed(0), sample: Vec::new() } };);
 
     pub(super) fn observe(&mut self, seen: u64, action: usize, change: [[f32; 2]; K], relations: &[f32]) {
         let slot = if seen <= CAP as u64 { seen - 1 } else { self.rng.below(seen) };
@@ -67,28 +47,18 @@ impl Responses {
 
 // Mean-centering can label a slower rightward action as leftward. Check
 // raw motion under the same command when the neighbor is elsewhere.
-#[derive(Default, Clone, Copy)]
-struct Evidence {
-    n: usize,
-    sum: f64,
-    squares: f64,
-    other: f64,
-    other_squares: f64,
-    opposed: bool,
+crate::pub_structs! {
+    #[derive(Default, Clone, Copy)]
+    struct Evidence { n: usize, sum: f64, squares: f64, other: f64, other_squares: f64, opposed: bool, }
 }
 
 impl Evidence {
-    fn supported(&self) -> bool {
-        self.other > 3. * self.other_squares.sqrt()
-    }
+    crate::short_fns!(fn supported(&self) -> bool => self.other > 3. * self.other_squares.sqrt(););
 
     // Four ordinary responses (one per learned direction) need more than
     // four effective moves each. Require net opposition in three directions
     // before borrowing strength. The pooled reversal test still applies.
-    fn share(evidence: &[Self]) -> bool {
-        evidence.iter().filter(|e| e.other > 2. * e.other_squares.sqrt()).count() == 4
-            && evidence.iter().filter(|e| e.sum < 0.).count() >= 3
-    }
+    crate::short_fns!(fn share(evidence: &[Self]) -> bool => evidence.iter().filter(|e| e.other > 2. * e.other_squares.sqrt()).count() == 4 && evidence.iter().filter(|e| e.sum < 0.).count() >= 3;);
 
     fn reverses(&self, shared: bool, n: usize, sum: f64) -> bool {
         if !shared {

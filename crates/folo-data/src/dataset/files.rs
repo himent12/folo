@@ -5,19 +5,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub(crate) fn guarded_is_file(p: &Path) -> bool {
-    crate::guard::check(p).is_ok() && p.is_file()
-}
-pub(crate) fn guarded_is_dir(p: &Path) -> bool {
-    crate::guard::check(p).is_ok() && p.is_dir()
-}
-
-/// [`Path::is_file`] of a listed entry, which asks the file system only about links.
-fn entry_is_file(entry: &std::fs::DirEntry, path: &Path) -> bool {
-    match entry.file_type() {
-        Ok(t) if !t.is_symlink() => t.is_file(),
-        _ => path.is_file(),
-    }
+crate::short_fns! {
+    pub(crate) fn guarded_is_file(p: &Path) -> bool => crate::guard::check(p).is_ok() && p.is_file();
+    pub(crate) fn guarded_is_dir(p: &Path) -> bool => crate::guard::check(p).is_ok() && p.is_dir();
+    fn entry_is_file(entry: &std::fs::DirEntry, path: &Path) -> bool => { match entry.file_type() { Ok(t) if !t.is_symlink() => t.is_file(), _ => path.is_file(), } } => "[`Path::is_file`] of a listed entry, which asks the file system only about links.";
 }
 
 /// The files in `dir` with one of the extensions `exts` (any case), sorted.
@@ -39,57 +30,27 @@ pub(crate) fn files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// `paths.sort()` for paths made by joining names to `dir`. `Path`'s own comparison parses both paths every time.
-pub(crate) fn sort_below(dir: &Path, paths: &mut [PathBuf]) {
-    fn bytes(p: &Path) -> &[u8] {
-        p.as_os_str().as_encoded_bytes()
-    }
-    let dir = bytes(dir);
-    if paths.iter().all(|p| bytes(p).starts_with(dir)) {
-        paths.sort_by(|a, b| cmp_names(&bytes(a)[dir.len()..], &bytes(b)[dir.len()..]));
-    } else {
-        paths.sort();
-    }
+crate::short_fns! {
+    pub(crate) fn sort_below(dir: &Path, paths: &mut [PathBuf]) => { fn bytes(p: &Path) -> &[u8] { p.as_os_str().as_encoded_bytes() } let dir = bytes(dir); if paths.iter().all(|p| bytes(p).starts_with(dir)) { paths.sort_by(|a, b| cmp_names(&bytes(a)[dir.len()..], &bytes(b)[dir.len()..])); } else { paths.sort(); } } => "`paths.sort()` for paths made by joining names to `dir`. `Path`'s own comparison parses both paths every time.";
+    fn cmp_names(a: &[u8], b: &[u8]) -> Ordering => { let rank = |c: u8| if std::path::is_separator(c as char) { 0 } else { c }; match a.iter().zip(b).position(|(&x, &y)| rank(x) != rank(y)) { Some(i) => rank(a[i]).cmp(&rank(b[i])), None => a.len().cmp(&b.len()), } } => "Compares component by component: a separator ends a name, so it sorts before every other byte.";
 }
 
-/// Compares component by component: a separator ends a name, so it sorts before every other byte.
-fn cmp_names(a: &[u8], b: &[u8]) -> Ordering {
-    let rank = |c: u8| if std::path::is_separator(c as char) { 0 } else { c };
-    match a.iter().zip(b).position(|(&x, &y)| rank(x) != rank(y)) {
-        Some(i) => rank(a[i]).cmp(&rank(b[i])),
-        None => a.len().cmp(&b.len()),
-    }
-}
-
-/// A folder in which names are looked up, from its listing when there is one.
-#[derive(Clone, Debug)]
-pub(crate) struct Folder {
-    pub path: PathBuf,
-    names: Option<Arc<Names>>,
+crate::pub_structs! {
+    /// A folder in which names are looked up, from its listing when there is one.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Folder { pub path: PathBuf, names: Option<Arc<Names>>, }
 }
 
 impl Folder {
-    /// The path of the file `name` in this folder, if it exists and may be read.
-    pub fn file(&self, name: &Path) -> Option<PathBuf> {
-        if let Some(known) = self.names.as_ref().and_then(|n| n.has_file(name)) {
-            return known.then(|| self.path.join(name));
-        }
-        Some(self.path.join(name)).filter(|p| guarded_is_file(p))
-    }
+    crate::short_fns!(pub fn file(&self, name: &Path) -> Option<PathBuf> => { if let Some(known) = self.names.as_ref().and_then(|n| n.has_file(name)) { return known.then(|| self.path.join(name)); } Some(self.path.join(name)).filter(|p| guarded_is_file(p)) } => "The path of the file `name` in this folder, if it exists and may be read.";);
 }
 
-/// The entries of a folder by ASCII lower-case name.
-#[derive(Debug, Default)]
-struct Names {
-    entries: HashMap<Vec<u8>, Named>,
-    /// Whether a name that is not listed is certainly not there.
-    complete: bool,
-}
-
-#[derive(Debug)]
-struct Named {
-    exact: Vec<u8>,
-    regular_file: bool,
+crate::pub_structs! {
+    /// The entries of a folder by ASCII lower-case name.
+    #[derive(Debug, Default)]
+    struct Names { entries: HashMap<Vec<u8>, Named>, complete: bool => "Whether a name that is not listed is certainly not there.", }
+    #[derive(Debug)]
+    struct Named { exact: Vec<u8>, regular_file: bool, }
 }
 
 impl Names {
@@ -120,17 +81,7 @@ impl Names {
         Some(out)
     }
 
-    /// Whether `name` is a file, or `None` when only the file system can tell (links, other spellings).
-    fn has_file(&self, name: &Path) -> Option<bool> {
-        let name = name.as_os_str().as_encoded_bytes();
-        if !is_plain_name(name) {
-            return None;
-        }
-        match self.entries.get(&name.to_ascii_lowercase()) {
-            Some(n) => (n.regular_file && n.exact == name).then_some(true),
-            None => self.complete.then_some(false),
-        }
-    }
+    crate::short_fns!(fn has_file(&self, name: &Path) -> Option<bool> => { let name = name.as_os_str().as_encoded_bytes(); if !is_plain_name(name) { return None; } match self.entries.get(&name.to_ascii_lowercase()) { Some(n) => (n.regular_file && n.exact == name).then_some(true), None => self.complete.then_some(false), } } => "Whether `name` is a file, or `None` when only the file system can tell (links, other spellings).";);
 }
 
 /// Whether the file system can only find `name` under this spelling or another case: one ASCII component, without the
@@ -142,18 +93,13 @@ pub(crate) fn is_plain_name(name: &[u8]) -> bool {
         && (stem > 4 || (stem > 0 && name[0].is_ascii_digit()))
 }
 
-/// The [`Folder`]s of one open. Each is checked once, and listed once when many files are looked up.
-pub(crate) struct Folders {
-    list: bool,
-    known: Mutex<HashMap<PathBuf, Option<Folder>>>,
+crate::pub_structs! {
+    /// The [`Folder`]s of one open. Each is checked once, and listed once when many files are looked up.
+    pub(crate) struct Folders { list: bool, known: Mutex<HashMap<PathBuf, Option<Folder>>>, }
 }
 
 impl Folders {
-    /// Folders for about `lookups` files. A read guard judges every path, so then nothing is listed.
-    pub fn new(lookups: usize) -> Self {
-        let s = super::cache::Settings::current();
-        Folders { list: s.list && lookups >= s.min_files.max(1), known: Mutex::default() }
-    }
+    crate::short_fns!(pub fn new(lookups: usize) -> Self => { let s = super::cache::Settings::current(); Folders { list: s.list && lookups >= s.min_files.max(1), known: Mutex::default() } } => "Folders for about `lookups` files. A read guard judges every path, so then nothing is listed.";);
 
     /// The folder at `path`, if it exists and may be read.
     pub fn get(&self, path: &Path) -> Option<Folder> {

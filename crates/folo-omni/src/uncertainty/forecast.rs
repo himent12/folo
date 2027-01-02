@@ -7,31 +7,24 @@ use crate::error::{Result, ensure_omni};
 
 const LIMIT: usize = 64;
 
-/// Post-NMS readout for a single sequence of anticipated detections.
-///
-/// Feed steps in order, including empty steps. Use a separate instance for
-/// each trajectory or batch lane, and [reset](Self::reset) after a real
-/// observation or before starting another forecast. The first step seeds
-/// the history. Later steps smooth the inferred size and make a bounded
-/// allowance for localization error. Scores can only decrease.
-///
-/// This is a heuristic ranking and geometry adjustment. It supplies no
-/// statistical coverage guarantee. Use it on raw future detections, before
-/// any other horizon adjustment. It does not alter the rollout engine.
-#[derive(Clone, Debug, Default)]
-pub struct ForecastBoxFilter {
-    age: usize,
-    previous: Vec<Estimate>,
-    next: Vec<Estimate>,
+crate::pub_structs! {
+    /// Post-NMS readout for a single sequence of anticipated detections.
+    ///
+    /// Feed steps in order, including empty steps. Use a separate instance for
+    /// each trajectory or batch lane, and [reset](Self::reset) after a real
+    /// observation or before starting another forecast. The first step seeds
+    /// the history. Later steps smooth the inferred size and make a bounded
+    /// allowance for localization error. Scores can only decrease.
+    ///
+    /// This is a heuristic ranking and geometry adjustment. It supplies no
+    /// statistical coverage guarantee. Use it on raw future detections, before
+    /// any other horizon adjustment. It does not alter the rollout engine.
+    #[derive(Clone, Debug, Default)]
+    pub struct ForecastBoxFilter { age: usize, previous: Vec<Estimate>, next: Vec<Estimate>, }
 }
 
 impl ForecastBoxFilter {
-    /// Forget the trajectory and reuse the allocated buffers.
-    pub fn reset(&mut self) {
-        self.previous.clear();
-        self.next.clear();
-        self.age = 0;
-    }
+    crate::short_fns!(pub fn reset(&mut self) => { self.previous.clear(); self.next.clear(); self.age = 0; } => "Forget the trajectory and reuse the allocated buffers.";);
 
     /// Refine one frame in place. Return all input boxes, ordered by
     /// descending score. Apply the desired confidence cutoff again after
@@ -80,31 +73,20 @@ impl ForecastBoxFilter {
     }
 }
 
-fn valid(b: Xyxy) -> bool {
-    b.x1 < b.x2 && b.y1 < b.y2 && b.to_array().into_iter().all(f32::is_finite)
-}
+crate::short_fns!(fn valid(b: Xyxy) -> bool => b.x1 < b.x2 && b.y1 < b.y2 && b.to_array().into_iter().all(f32::is_finite););
 
 // Use f64 so extreme but finite f32 coordinates can be subtracted,
 // normalized by very small box widths and squared without overflow.
-#[derive(Clone, Copy, Debug)]
-struct Axis {
-    center: f64,
-    width: f64,
+crate::pub_structs! {
+    #[derive(Clone, Copy, Debug)]
+    struct Axis { center: f64, width: f64, }
 }
 
 impl Axis {
-    fn new(lo: f32, hi: f32) -> Self {
-        let (lo, hi) = (f64::from(lo), f64::from(hi));
-        Self { center: (lo + hi) * 0.5, width: hi - lo }
-    }
+    crate::short_fns!(fn new(lo: f32, hi: f32) -> Self => { let (lo, hi) = (f64::from(lo), f64::from(hi)); Self { center: (lo + hi) * 0.5, width: hi - lo } };);
 
     // Mean squared displacement of the two edges, normalized by mean width.
-    fn error(self, prev: Self) -> f64 {
-        let dc = self.center - prev.center;
-        let dr = 0.5 * (self.width - prev.width);
-        let mean = 0.5 * (self.width + prev.width);
-        (dc * dc + dr * dr) / (mean * mean)
-    }
+    crate::short_fns!(fn error(self, prev: Self) -> f64 => { let dc = self.center - prev.center; let dr = 0.5 * (self.width - prev.width); let mean = 0.5 * (self.width + prev.width); (dc * dc + dr * dr) / (mean * mean) };);
 
     fn adjust(&mut self, prev: Self, support: f64, scale: f64) -> (f32, f32) {
         let w = self.width;
@@ -118,23 +100,13 @@ impl Axis {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Estimate {
-    x: Axis,
-    y: Axis,
-    class: u32,
-    root_score: f64,
+crate::pub_structs! {
+    #[derive(Clone, Copy, Debug)]
+    struct Estimate { x: Axis, y: Axis, class: u32, root_score: f64, }
 }
 
 impl Estimate {
-    fn from_detection(d: Detection) -> Self {
-        Self {
-            x: Axis::new(d.bbox.x1, d.bbox.x2),
-            y: Axis::new(d.bbox.y1, d.bbox.y2),
-            class: d.class,
-            root_score: f64::from(d.score).sqrt(),
-        }
-    }
+    crate::short_fns!(fn from_detection(d: Detection) -> Self => { Self { x: Axis::new(d.bbox.x1, d.bbox.x2), y: Axis::new(d.bbox.y1, d.bbox.y2), class: d.class, root_score: f64::from(d.score).sqrt(), } };);
 
     fn correct(&mut self, d: &mut Detection, previous: &[Self], factor: f64) {
         let (mut best, mut q) = (*self, 0.0);
@@ -168,12 +140,9 @@ impl Estimate {
 mod tests {
     use super::*;
 
-    fn det(cx: f32, score: f32, class: u32) -> Detection {
-        Detection { bbox: Xyxy::new(cx - 4., 0., cx + 4., 12.), score, class }
-    }
-
-    fn close(a: f32, b: f32) {
-        assert!((a - b).abs() < 2e-6, "got {a} expected {b}");
+    crate::short_fns! {
+        fn det(cx: f32, score: f32, class: u32) -> Detection => { Detection { bbox: Xyxy::new(cx - 4., 0., cx + 4., 12.), score, class } };
+        fn close(a: f32, b: f32) => { assert!((a - b).abs() < 2e-6, "got {a} expected {b}"); };
     }
 
     #[test]

@@ -44,17 +44,14 @@ pub fn random_projective_matrix(
         .then(&Affine::translate(cx, cy).then(&affine).into())
 }
 
-/// A convex polygon of at most eight vertices.
-#[derive(Clone, Copy)]
-struct Polygon {
-    vertices: [[f64; 2]; 8],
-    len: usize,
+crate::pub_structs! {
+    /// A convex polygon of at most eight vertices.
+    #[derive(Clone, Copy)]
+    struct Polygon { vertices: [[f64; 2]; 8], len: usize, }
 }
 
 impl Polygon {
-    fn iter(&self) -> impl Iterator<Item = [f64; 2]> {
-        self.vertices[..self.len].iter().copied()
-    }
+    crate::short_fns!(fn iter(&self) -> impl Iterator<Item = [f64; 2]> => self.vertices[..self.len].iter().copied(););
 
     /// The part where `a x + b y + c >= 0`.
     fn clip(&self, [a, b, c]: [f64; 3]) -> Polygon {
@@ -81,22 +78,15 @@ impl Polygon {
         out
     }
 
-    fn area(&self) -> f64 {
-        let [ox, oy] = self.vertices[0];
-        let cross = |[p, q]: [[f64; 2]; 2]| (p[0] - ox) * (q[1] - oy) - (p[1] - oy) * (q[0] - ox);
-        let edges = (1..self.len.max(1) - 1).map(|i| [self.vertices[i], self.vertices[i + 1]]);
-        0.5 * edges.map(cross).sum::<f64>().abs()
-    }
+    crate::short_fns!(fn area(&self) -> f64 => { let [ox, oy] = self.vertices[0]; let cross = |[p, q]: [[f64; 2]; 2]| (p[0] - ox) * (q[1] - oy) - (p[1] - oy) * (q[0] - ox); let edges = (1..self.len.max(1) - 1).map(|i| [self.vertices[i], self.vertices[i + 1]]); 0.5 * edges.map(cross).sum::<f64>().abs() };);
 }
 
-/// Maps boxes of a `src` image to an `out` image, both `[width, height]`, by a transform with perspective.
-pub(super) struct BoxProjection<'a> {
-    src: [u32; 2],
-    out: [u32; 2],
-    m: Projective,
-    /// Where each of these is not negative, a source point `(x, y, 1)` is visible.
-    sides: [[f64; 3]; 4],
-    filter: &'a BoxFilter,
+crate::pub_structs! {
+    /// Maps boxes of a `src` image to an `out` image, both `[width, height]`, by a transform with perspective.
+    pub(super) struct BoxProjection<'a> {
+        src: [u32; 2], out: [u32; 2], m: Projective,
+        sides: [[f64; 3]; 4] => "Where each of these is not negative, a source point `(x, y, 1)` is visible.", filter: &'a BoxFilter,
+    }
 }
 
 impl<'a> BoxProjection<'a> {

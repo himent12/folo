@@ -11,39 +11,11 @@ use crate::rng::Rng;
 pub(crate) use crate::simd::hsv::HsvTables;
 use crate::simd::hsv::hsv_row_inplace;
 
-/// Random HSV jitter as in YOLO: hue shifts by `U(-1, 1) * gains[0]` of a full turn, saturation and value scale by
-/// `1 + U(-1, 1) * gains[1|2]`. Draws exactly three numbers from `rng`.
-pub fn random_hsv(img: &mut Image, gains: [f32; 3], rng: &mut Rng) {
-    if let Some(t) = random_hsv_tables(gains, rng) {
-        apply_hsv_tables(img, &t);
-    }
-}
-
-#[inline]
-pub(crate) fn apply_hsv_tables(img: &mut Image, t: &HsvTables) {
-    let (stride, h) = (img.stride(), img.height as usize);
-    if stride == 0 || h == 0 {
-        return;
-    }
-    crate::simd::assert_image_data(img);
-    for_bands(&mut img.data[..h * stride], stride, |_, band| hsv_row_inplace(band, t));
-}
-
-/// Draws the three RNG numbers of [`random_hsv`] and builds the precomputed [`HsvTables`] (`None` if no-op).
-#[inline]
-pub(crate) fn random_hsv_tables(gains: [f32; 3], rng: &mut Rng) -> Option<HsvTables> {
-    let r = [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)];
-    if gains.iter().all(|&g| g == 0.0) {
-        return None;
-    }
-    HsvTables::new(r[0] * gains[0], 1.0 + r[1] * gains[1], 1.0 + r[2] * gains[2])
-}
-
-/// Shifts hue by `hue_turns` of a full circle and scales saturation and value, clamping to the valid range.
-pub fn apply_hsv(img: &mut Image, hue_turns: f32, sat_gain: f32, val_gain: f32) {
-    if let Some(t) = HsvTables::new(hue_turns, sat_gain, val_gain) {
-        apply_hsv_tables(img, &t);
-    }
+crate::short_fns! {
+    pub fn random_hsv(img: &mut Image, gains: [f32; 3], rng: &mut Rng) => { if let Some(t) = random_hsv_tables(gains, rng) { apply_hsv_tables(img, &t); } } => "Random HSV jitter as in YOLO: hue shifts by `U(-1, 1) * gains[0]` of a full turn, saturation and value scale by\n`1 + U(-1, 1) * gains[1|2]`. Draws exactly three numbers from `rng`.";
+    #[inline] pub(crate) fn apply_hsv_tables(img: &mut Image, t: &HsvTables) => { let (stride, h) = (img.stride(), img.height as usize); if stride == 0 || h == 0 { return; } crate::simd::assert_image_data(img); for_bands(&mut img.data[..h * stride], stride, |_, band| hsv_row_inplace(band, t)); };
+    #[inline] pub(crate) fn random_hsv_tables(gains: [f32; 3], rng: &mut Rng) -> Option<HsvTables> => { let r = [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)]; if gains.iter().all(|&g| g == 0.0) { return None; } HsvTables::new(r[0] * gains[0], 1.0 + r[1] * gains[1], 1.0 + r[2] * gains[2]) } => "Draws the three RNG numbers of [`random_hsv`] and builds the precomputed [`HsvTables`] (`None` if no-op).";
+    pub fn apply_hsv(img: &mut Image, hue_turns: f32, sat_gain: f32, val_gain: f32) => { if let Some(t) = HsvTables::new(hue_turns, sat_gain, val_gain) { apply_hsv_tables(img, &t); } } => "Shifts hue by `hue_turns` of a full circle and scales saturation and value, clamping to the valid range.";
 }
 
 #[cfg(test)]
@@ -54,10 +26,7 @@ mod tests {
     use crate::simd::planar::{rgb_to_planar_f32_div255_scalar, rgb_to_planar_u8_scalar};
     use crate::test_util::{assert_planes_f32, planes};
 
-    fn tables(rng: &mut Rng) -> HsvTables {
-        let r = [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)];
-        HsvTables::new(r[0] * 0.5, 1.0 + r[1] * 0.9, 1.0 + r[2] * 0.6).unwrap()
-    }
+    crate::short_fns!(fn tables(rng: &mut Rng) -> HsvTables => { let r = [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)]; HsvTables::new(r[0] * 0.5, 1.0 + r[1] * 0.9, 1.0 + r[2] * 0.6).unwrap() };);
 
     fn check_fused_row(row: &[u8], t: &HsvTables, check_f32: bool, ctx: &str) {
         let len = row.len() / 3;

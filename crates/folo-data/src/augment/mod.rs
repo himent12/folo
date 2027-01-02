@@ -52,12 +52,9 @@ pub(crate) use source::{FetchedSample, ProducedMeta};
 
 use serde::{Deserialize, Serialize};
 
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
+crate::short_fns! {
+    fn is_zero_f32(v: &f32) -> bool => *v == 0.0;
+    fn is_zero_u32(v: &u32) -> bool => *v == 0;
 }
 
 /// The largest [`AugmentConfig::perspective`]: ten times what YOLO documents for 640 pixels, for images a tenth as wide.
@@ -99,56 +96,23 @@ crate::data_structs! {
 // Serde's remote derive keeps the field defaults and omissions in one place while
 // allowing us to normalize a copy of the recipe before writing it.
 impl Serialize for AugmentConfig {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(&self.canonical_scale(), serializer)
-    }
+    crate::short_fns!(fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> => Self::serialize(&self.canonical_scale(), serializer););
 }
 
 impl<'de> Deserialize<'de> for AugmentConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::deserialize(deserializer)
-    }
+    crate::short_fns!(fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> => Self::deserialize(deserializer););
 }
 
 impl AugmentConfig {
-    /// No augmentation at all (images are only letterboxed).
-    pub fn none() -> Self {
-        AugmentConfig {
-            mosaic: 0.0,
-            hsv: [0.0; 3],
-            fliplr: 0.0,
-            scale: 0.0,
-            translate: 0.0,
-            close_mosaic: 0,
-            ..AugmentConfig::default()
-        }
-    }
-
-    /// The epochs at the end of a run of `epochs` with mosaic off: `min(close_mosaic, floor(epochs / 2))`, so at
-    /// least half of a short run keeps mosaic (docs/MODEL.md §8.6). Runs of `2 · close_mosaic` epochs or more
-    /// close it for exactly `close_mosaic` epochs.
-    pub fn close_mosaic_epochs(&self, epochs: u32) -> u32 {
-        self.close_mosaic_fixed.unwrap_or(self.close_mosaic.min(epochs / 2)).min(epochs)
-    }
-
-    /// Whether mosaic is still on in `epoch` (0-based) of a run of `epochs` epochs
-    /// ([`AugmentConfig::close_mosaic_epochs`]). With `epochs == 0` (unknown length) it is always on.
-    pub fn mosaic_active(&self, epoch: u32, epochs: u32) -> bool {
-        epochs == 0 || epoch.saturating_add(self.close_mosaic_epochs(epochs)) < epochs
+    crate::short_fns! {
+        pub fn none() -> Self => { AugmentConfig { mosaic: 0.0, hsv: [0.0; 3], fliplr: 0.0, scale: 0.0, translate: 0.0, close_mosaic: 0, ..AugmentConfig::default() } } => "No augmentation at all (images are only letterboxed).";
+        pub fn close_mosaic_epochs(&self, epochs: u32) -> u32 => self.close_mosaic_fixed.unwrap_or(self.close_mosaic.min(epochs / 2)).min(epochs) => "The epochs at the end of a run of `epochs` with mosaic off: `min(close_mosaic, floor(epochs / 2))`, so at\nleast half of a short run keeps mosaic (docs/MODEL.md §8.6). Runs of `2 · close_mosaic` epochs or more\nclose it for exactly `close_mosaic` epochs.";
+        pub fn mosaic_active(&self, epoch: u32, epochs: u32) -> bool => epochs == 0 || epoch.saturating_add(self.close_mosaic_epochs(epochs)) < epochs => "Whether mosaic is still on in `epoch` (0-based) of a run of `epochs` epochs\n([`AugmentConfig::close_mosaic_epochs`]). With `epochs == 0` (unknown length) it is always on.";
     }
 
     // Interpolating rounded endpoints can differ by one ULP from scaling the radius.
     // Keep an invalid low bound visible to validation even when it matches 1 - scale.
-    fn canonical_scale(mut self) -> Self {
-        if self.scale_min == Some(1.0 - self.scale)
-            && self.scale_max == Some(1.0 + self.scale)
-            && 1.0 - self.scale >= 0.05
-        {
-            self.scale_min = None;
-            self.scale_max = None;
-        }
-        self
-    }
+    crate::short_fns!(fn canonical_scale(mut self) -> Self => { if self.scale_min == Some(1.0 - self.scale) && self.scale_max == Some(1.0 + self.scale) && 1.0 - self.scale >= 0.05 { self.scale_min = None; self.scale_max = None; } self };);
 
     /// Derive the transform from the original recipe each epoch, including after a resume.
     /// For close start C and window D = min(decay_epochs, C), strength is (C - epoch) / D
@@ -177,14 +141,7 @@ impl AugmentConfig {
         self
     }
 
-    /// The box filter these parameters describe.
-    pub fn box_filter(&self) -> BoxFilter {
-        BoxFilter {
-            min_px: self.min_box_px,
-            min_area_ratio: self.min_area_ratio,
-            max_aspect: self.max_aspect,
-        }
-    }
+    crate::short_fns!(pub fn box_filter(&self) -> BoxFilter => { BoxFilter { min_px: self.min_box_px, min_area_ratio: self.min_area_ratio, max_aspect: self.max_aspect, } } => "The box filter these parameters describe.";);
 
     /// Checks ranges; returns a message for the first bad value.
     pub fn validate(&self) -> Result<(), String> {

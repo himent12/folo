@@ -80,21 +80,15 @@ folo_data::data_structs! {
     }
 }
 
-#[derive(Default)]
-struct OmniCheckpointExtra<'a> {
-    best_step: Option<u64>,
-    best_hash: Option<&'a str>,
-    vae_fingerprint: Option<u64>,
-    vae_latent_scale: Option<f32>,
-    aux_vision_state: Option<AuxVisionResumeState>,
-    task_balance_state: Option<TaskBalanceState>,
-    teacher_fingerprint: Option<u64>,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct OmniCheckpointExtra<'a> {
+        best_step: Option<u64>, best_hash: Option<&'a str>, vae_fingerprint: Option<u64>, vae_latent_scale: Option<f32>,
+        aux_vision_state: Option<AuxVisionResumeState>, task_balance_state: Option<TaskBalanceState>, teacher_fingerprint: Option<u64>,
+    }
 }
 
-/// Write a full resumable `folo.task = "omni"` checkpoint (`folo.kind = "checkpoint"`) atomically.
-pub fn save_omni_checkpoint(path: impl AsRef<Path>, parts: &OmniCheckpointParts<'_>) -> Result<()> {
-    save_omni_checkpoint_with_extra(path, parts, OmniCheckpointExtra::default())
-}
+crate::short_fns!(pub fn save_omni_checkpoint(path: impl AsRef<Path>, parts: &OmniCheckpointParts<'_>) -> Result<()> => save_omni_checkpoint_with_extra(path, parts, OmniCheckpointExtra::default()) => "Write a full resumable `folo.task = \"omni\"` checkpoint (`folo.kind = \"checkpoint\"`) atomically.";);
 
 fn save_omni_checkpoint_with_extra(
     path: impl AsRef<Path>,
@@ -153,12 +147,7 @@ fn save_omni_checkpoint_with_extra(
     Ok(())
 }
 
-fn open_omni_ckpt_header(path: impl AsRef<Path>) -> Result<(FoloFile, OmniWeightsMeta)> {
-    let file = FoloFile::open(path)?;
-    let meta: OmniWeightsMeta = parse_folo_meta(&file, OMNI_TASK, "omni checkpoint")?;
-    meta.validate()?;
-    Ok((file, meta))
-}
+crate::short_fns!(fn open_omni_ckpt_header(path: impl AsRef<Path>) -> Result<(FoloFile, OmniWeightsMeta)> => { let file = FoloFile::open(path)?; let meta: OmniWeightsMeta = parse_folo_meta(&file, OMNI_TASK, "omni checkpoint")?; meta.validate()?; Ok((file, meta)) };);
 
 pub(super) fn validate_resume_vae_meta(
     vae: &folo_world::WorldVae,
@@ -199,47 +188,11 @@ pub(super) fn inspect_omni_checkpoint_vae_meta(
     Ok((meta, train_cfg, vae_fp, vae_scale))
 }
 
-fn parse_opt_str<T: std::str::FromStr>(
-    extra: &std::collections::BTreeMap<String, String>,
-    key: &str,
-) -> Result<Option<T>> {
-    extra
-        .get(key)
-        .map(|raw| {
-            raw.parse::<T>().map_err(|_| OmniError::Invalid(format!("invalid {key} metadata value {raw:?}")))
-        })
-        .transpose()
-}
-
-fn parse_opt_finite_f32(
-    extra: &std::collections::BTreeMap<String, String>,
-    key: &str,
-) -> Result<Option<f32>> {
-    let val = parse_opt_str::<f32>(extra, key)?;
-    if let Some(v) = val {
-        ensure_omni!(v.is_finite(), "non-finite {key} metadata value {:?}", extra.get(key));
-    }
-    Ok(val)
-}
-
-fn parse_opt_json<T: serde::de::DeserializeOwned>(
-    extra: &std::collections::BTreeMap<String, String>,
-    key: &str,
-) -> Result<Option<T>> {
-    extra
-        .get(key)
-        .map(|raw| {
-            serde_json::from_str::<T>(raw)
-                .map_err(|e| OmniError::Invalid(format!("invalid {key} metadata value: {e}")))
-        })
-        .transpose()
-}
-
-/// Inspect both [`OmniWeightsMeta`] and the embedded [`OmniTrainConfig`] from a saved omni checkpoint
-/// without allocating model or optimizer tensors.
-pub fn inspect_omni_checkpoint(path: impl AsRef<Path>) -> Result<(OmniWeightsMeta, OmniTrainConfig)> {
-    let (meta, train_cfg, _, _) = inspect_omni_checkpoint_vae_meta(path)?;
-    Ok((meta, train_cfg))
+crate::short_fns! {
+    fn parse_opt_str<T: std::str::FromStr>( extra: &std::collections::BTreeMap<String, String>, key: &str, ) -> Result<Option<T>> => extra .get(key) .map(|raw| { raw.parse::<T>().map_err(|_| OmniError::Invalid(format!("invalid {key} metadata value {raw:?}"))) }) .transpose();
+    fn parse_opt_finite_f32( extra: &std::collections::BTreeMap<String, String>, key: &str, ) -> Result<Option<f32>> => { let val = parse_opt_str::<f32>(extra, key)?; if let Some(v) = val { ensure_omni!(v.is_finite(), "non-finite {key} metadata value {:?}", extra.get(key)); } Ok(val) };
+    fn parse_opt_json<T: serde::de::DeserializeOwned>( extra: &std::collections::BTreeMap<String, String>, key: &str, ) -> Result<Option<T>> => extra .get(key) .map(|raw| { serde_json::from_str::<T>(raw) .map_err(|e| OmniError::Invalid(format!("invalid {key} metadata value: {e}"))) }) .transpose();
+    pub fn inspect_omni_checkpoint(path: impl AsRef<Path>) -> Result<(OmniWeightsMeta, OmniTrainConfig)> => { let (meta, train_cfg, _, _) = inspect_omni_checkpoint_vae_meta(path)?; Ok((meta, train_cfg)) } => "Inspect both [`OmniWeightsMeta`] and the embedded [`OmniTrainConfig`] from a saved omni checkpoint\nwithout allocating model or optimizer tensors.";
 }
 
 /// Open an omni checkpoint and restore `model`, `optimizer`, optional `ema`, `schedule`, `rng`, and
@@ -304,11 +257,7 @@ folo_data::data_structs! {
 }
 
 impl TransferReport {
-    /// Fraction of destination tensors populated from the source checkpoint in `[0.0, 1.0]`.
-    pub fn coverage(&self) -> f64 {
-        let total = self.loaded + self.skipped_names.len();
-        if total == 0 { 0.0 } else { self.loaded as f64 / total as f64 }
-    }
+    crate::short_fns!(pub fn coverage(&self) -> f64 => { let total = self.loaded + self.skipped_names.len(); if total == 0 { 0.0 } else { self.loaded as f64 / total as f64 } } => "Fraction of destination tensors populated from the source checkpoint in `[0.0, 1.0]`.";);
 }
 
 /// Verified top-level child module prefixes shared identically between standalone
@@ -342,20 +291,7 @@ fn transfer_source_candidates(dst_name: &str) -> Vec<String> {
     candidates
 }
 
-fn is_omni_box_margin_head_tensor(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("detect_head.box.") else {
-        return false;
-    };
-    let mut parts = rest.split('.');
-    let (Some(level), Some(slot), Some(param), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    matches!(level, "p2" | "p3" | "p4" | "p5")
-        && matches!(slot, "out" | "iou_out")
-        && matches!(param, "weight" | "bias")
-}
+crate::short_fns!(fn is_omni_box_margin_head_tensor(name: &str) -> bool => { let Some(rest) = name.strip_prefix("detect_head.box.") else { return false; }; let mut parts = rest.split('.'); let (Some(level), Some(slot), Some(param), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false; }; matches!(level, "p2" | "p3" | "p4" | "p5") && matches!(slot, "out" | "iou_out") && matches!(param, "weight" | "bias") };);
 
 /// Atomically transfer shape-compatible weights from a standalone `folo-world` (`FlowWorldModel` /
 /// `LatentFlowWorldModel`), standalone `folo-vision` detector (`FoloModel` / `FoloV2Model`, unfused
@@ -426,27 +362,10 @@ pub fn transfer_from_world_or_vision(
     Ok(super::vision_transfer::build_transfer_report(source_task, loaded_names, skipped_names))
 }
 
-fn build_non_latent_resume_model(checkpoint_path: &Path) -> Result<FoloOmniModel> {
-    let (ckpt_meta, _) = inspect_omni_checkpoint(checkpoint_path)?;
-    ensure_omni!(
-        !ckpt_meta.model.latent_space,
-        "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae"
-    );
-    FoloOmniModel::new(ckpt_meta.model, &mut Rng::seed(0))
-}
+crate::short_fns!(fn build_non_latent_resume_model(checkpoint_path: &Path) -> Result<FoloOmniModel> => { let (ckpt_meta, _) = inspect_omni_checkpoint(checkpoint_path)?; ensure_omni!( !ckpt_meta.model.latent_space, "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae" ); FoloOmniModel::new(ckpt_meta.model, &mut Rng::seed(0)) };);
 
 impl OmniTrainer {
-    /// Resume a saved `Joint` or `WorldSelfSupervised` checkpoint bit-exactly on CPU using the
-    /// [`OmniTrainConfig`] embedded inside the checkpoint.
-    pub fn resume(
-        checkpoint_path: impl AsRef<Path>,
-        train_ds: Arc<dyn WorldDataset>,
-        val_ds: Option<Arc<dyn WorldDataset>>,
-        run_dir: Option<PathBuf>,
-    ) -> Result<Self> {
-        let (_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
-        Self::resume_with_config(checkpoint_path, saved_cfg, train_ds, val_ds, run_dir)
-    }
+    crate::short_fns!(pub fn resume( checkpoint_path: impl AsRef<Path>, train_ds: Arc<dyn WorldDataset>, val_ds: Option<Arc<dyn WorldDataset>>, run_dir: Option<PathBuf>, ) -> Result<Self> => { let (_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?; Self::resume_with_config(checkpoint_path, saved_cfg, train_ds, val_ds, run_dir) } => "Resume a saved `Joint` or `WorldSelfSupervised` checkpoint bit-exactly on CPU using the\n[`OmniTrainConfig`] embedded inside the checkpoint.";);
 
     /// Resume a saved `Joint` or `WorldSelfSupervised` checkpoint with an explicit [`OmniTrainConfig`]
     /// (allowing runtime overrides such as extending `epochs`, switching `device`, `val_every`,
@@ -465,16 +384,7 @@ impl OmniTrainer {
         Ok(trainer)
     }
 
-    /// Resume a saved `VisionOnly` checkpoint bit-exactly on CPU using the embedded [`OmniTrainConfig`].
-    pub fn resume_vision(
-        checkpoint_path: impl AsRef<Path>,
-        train_ds: Arc<dyn Dataset>,
-        val_ds: Option<Arc<dyn Dataset>>,
-        run_dir: Option<PathBuf>,
-    ) -> Result<Self> {
-        let (_ckpt_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
-        Self::resume_vision_with_config(checkpoint_path, saved_cfg, train_ds, val_ds, run_dir)
-    }
+    crate::short_fns!(pub fn resume_vision( checkpoint_path: impl AsRef<Path>, train_ds: Arc<dyn Dataset>, val_ds: Option<Arc<dyn Dataset>>, run_dir: Option<PathBuf>, ) -> Result<Self> => { let (_ckpt_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?; Self::resume_vision_with_config(checkpoint_path, saved_cfg, train_ds, val_ds, run_dir) } => "Resume a saved `VisionOnly` checkpoint bit-exactly on CPU using the embedded [`OmniTrainConfig`].";);
 
     /// Resume a saved `VisionOnly` checkpoint with an explicit [`OmniTrainConfig`] (allowing runtime
     /// overrides such as extending `epochs`, switching `device`, `val_every`, `loader_workers`, or
@@ -688,13 +598,7 @@ impl OmniTrainer {
         }
     }
 
-    /// Save inference weights (`folo.kind = "weights"`, `folo.task = "omni"`) from EMA (if enabled
-    /// and requested) or the live model.
-    pub fn save_weights(&self, path: impl AsRef<Path>, use_ema: bool) -> Result<()> {
-        let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
-        let extra = self.latent_vae_extra_meta()?;
-        save_omni_weights_with_extra(path, m, &self.meta, None, &extra)
-    }
+    crate::short_fns!(pub fn save_weights(&self, path: impl AsRef<Path>, use_ema: bool) -> Result<()> => { let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model }; let extra = self.latent_vae_extra_meta()?; save_omni_weights_with_extra(path, m, &self.meta, None, &extra) } => "Save inference weights (`folo.kind = \"weights\"`, `folo.task = \"omni\"`) from EMA (if enabled\nand requested) or the live model.";);
 }
 
 /// True if `cfg`'s active training objective had its loss scale changed by rev-2 high-`t` (`t > 0.5`)

@@ -43,41 +43,18 @@ crate::data_structs! {
 }
 
 impl WorldSynthConfig {
-    /// Validates generator configuration.
-    pub fn validate(&self) -> Result<()> {
-        ensure_cfg!(self.episodes > 0, "world synth needs at least 1 episode");
-        crate::synthetic::check_unit_fractions(&[("val_fraction", self.val_fraction)])?;
-        self.env_config().validate()?;
-        ensure_cfg!(self.max_shard_bytes > 0, "max_shard_bytes must be > 0");
-        Ok(())
-    }
-
-    fn env_config(&self) -> EnvConfig {
-        EnvConfig {
-            resolution: self.resolution,
-            fps: self.fps,
-            max_steps: self.max_steps,
-            continuous: self.continuous,
-        }
-    }
-
-    /// Number of training episodes (remaining episodes go to `val`).
-    pub fn train_count(&self) -> usize {
-        crate::synthetic::train_count(self.episodes, self.val_fraction)
+    crate::short_fns! {
+        pub fn validate(&self) -> Result<()> => { ensure_cfg!(self.episodes > 0, "world synth needs at least 1 episode"); crate::synthetic::check_unit_fractions(&[("val_fraction", self.val_fraction)])?; self.env_config().validate()?; ensure_cfg!(self.max_shard_bytes > 0, "max_shard_bytes must be > 0"); Ok(()) } => "Validates generator configuration.";
+        fn env_config(&self) -> EnvConfig => { EnvConfig { resolution: self.resolution, fps: self.fps, max_steps: self.max_steps, continuous: self.continuous, } };
+        pub fn train_count(&self) -> usize => crate::synthetic::train_count(self.episodes, self.val_fraction) => "Number of training episodes (remaining episodes go to `val`).";
     }
 }
 
-struct GeneratedEpisode {
-    id: String,
-    width: u32,
-    height: u32,
-    frames: Vec<Vec<u8>>,
-    actions_discrete: Vec<u32>,
-    actions_continuous: Vec<f32>,
-    rewards: Vec<f32>,
-    dones: Vec<DoneFlag>,
-    meta_json: String,
-    frame_boxes: Vec<Vec<FrameBox>>,
+crate::pub_structs! {
+    struct GeneratedEpisode {
+        id: String, width: u32, height: u32, frames: Vec<Vec<u8>>, actions_discrete: Vec<u32>, actions_continuous: Vec<f32>, rewards: Vec<f32>,
+        dones: Vec<DoneFlag>, meta_json: String, frame_boxes: Vec<Vec<FrameBox>>,
+    }
 }
 
 fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpisode> {
@@ -149,13 +126,7 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
     })
 }
 
-/// Generates a deterministic synthetic world dataset in parallel using `rayon`, writes `.fep` train/val shards
-/// and `world.yaml` into `dir`, and protects the output folder with [`crate::unfinished::claim`].
-pub fn write_world_synth(cfg: &WorldSynthConfig, dir: &Path) -> Result<WrittenWorldDataset> {
-    cfg.validate()?;
-    let claim = crate::unfinished::claim(dir)?;
-    write_world_synth_claimed(cfg, claim)
-}
+crate::short_fns!(pub fn write_world_synth(cfg: &WorldSynthConfig, dir: &Path) -> Result<WrittenWorldDataset> => { cfg.validate()?; let claim = crate::unfinished::claim(dir)?; write_world_synth_claimed(cfg, claim) } => "Generates a deterministic synthetic world dataset in parallel using `rayon`, writes `.fep` train/val shards\nand `world.yaml` into `dir`, and protects the output folder with [`crate::unfinished::claim`].";);
 
 /// Same as [`write_world_synth`], writing into a folder already owned via [`crate::unfinished::claim`].
 pub fn write_world_synth_claimed(

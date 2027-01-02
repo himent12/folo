@@ -74,10 +74,7 @@ fn fill_chrono_gate_biases(alpha_dst: &mut [f32], beta_dst: &mut [f32]) {
     }
 }
 
-fn l2_normalize_dim2(x: &Tensor) -> Result<Tensor> {
-    let norm = x.square()?.sum(2, true)?.add_scalar(L2_NORM_EPS)?.sqrt()?;
-    Ok(x.div(&norm)?)
-}
+crate::short_fns!(fn l2_normalize_dim2(x: &Tensor) -> Result<Tensor> => { let norm = x.square()?.sum(2, true)?.add_scalar(L2_NORM_EPS)?.sqrt()?; Ok(x.div(&norm)?) };);
 
 folo_data::data_structs! {
     /// Matrix-valued Gated DeltaNet + Titans/MIRAS associative spatial bottleneck memory cell.
@@ -117,12 +114,7 @@ folo_data::data_structs! {
 }
 
 impl DeltaMemoryCell {
-    /// Construct a [`DeltaMemoryCell`] with [`default_delta_heads`] heads bridging bottleneck
-    /// width `in_channels` and associative memory width `mem_channels`.
-    pub fn new(in_channels: usize, mem_channels: usize, rng: &mut Rng) -> Result<Self> {
-        let num_heads = default_delta_heads(mem_channels);
-        Self::new_with_heads(in_channels, mem_channels, num_heads, rng)
-    }
+    crate::short_fns!(pub fn new(in_channels: usize, mem_channels: usize, rng: &mut Rng) -> Result<Self> => { let num_heads = default_delta_heads(mem_channels); Self::new_with_heads(in_channels, mem_channels, num_heads, rng) } => "Construct a [`DeltaMemoryCell`] with [`default_delta_heads`] heads bridging bottleneck\nwidth `in_channels` and associative memory width `mem_channels`.";);
 
     /// Construct a [`DeltaMemoryCell`] with an explicit head count `num_heads` dividing
     /// `mem_channels` (`head_dim = mem_channels / num_heads >= 2`).
@@ -204,18 +196,9 @@ impl DeltaMemoryCell {
         const head_dim(&self) -> usize => self.head_dim => "Per-head key and value dimension (`d_k = d_v = mem_channels / num_heads`).";
     }
 
-    /// Packed 4-D tensor shape `[batch, C_mem, head_dim, 1]` for [`crate::WorldModel::memory_shape`].
-    pub const fn state_shape(&self, batch: usize) -> [usize; 4] {
-        [batch, self.mem_channels, self.head_dim, 1]
-    }
-
-    /// Update the associative matrix memory `s_prev` (`[B, C_mem, head_dim, 1]`) and inject the
-    /// retrieved spatial readout residually into `feat` (`[B, C_mid, H_b, W_b]`).
-    ///
-    /// Returns `(feat_out [B, C_mid, H_b, W_b], s_next [B, C_mem, head_dim, 1])` where `s_next`
-    /// is always computed and carried in strict `F32`.
-    pub fn forward(&self, feat: &Tensor, s_prev: &Tensor) -> Result<(Tensor, Tensor)> {
-        self.forward_opt(feat, Some(s_prev))
+    crate::short_fns! {
+        pub const fn state_shape(&self, batch: usize) -> [usize; 4] => [batch, self.mem_channels, self.head_dim, 1] => "Packed 4-D tensor shape `[batch, C_mem, head_dim, 1]` for [`crate::WorldModel::memory_shape`].";
+        pub fn forward(&self, feat: &Tensor, s_prev: &Tensor) -> Result<(Tensor, Tensor)> => self.forward_opt(feat, Some(s_prev)) => "Update the associative matrix memory `s_prev` (`[B, C_mem, head_dim, 1]`) and inject the\nretrieved spatial readout residually into `feat` (`[B, C_mid, H_b, W_b]`).\n\nReturns `(feat_out [B, C_mid, H_b, W_b], s_next [B, C_mem, head_dim, 1])` where `s_next`\nis always computed and carried in strict `F32`.";
     }
 
     /// Update the associative matrix memory with an optional incoming state `s_prev` (zero-filled

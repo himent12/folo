@@ -2,9 +2,7 @@ use super::*;
 use crate::rng::Rng;
 use crate::test_util::{pattern_img, planar_from_rgb};
 
-fn pattern(w: u32, h: u32) -> Image {
-    pattern_img(w, h, |i| (i * 13 % 251) as u8)
-}
+crate::short_fns!(fn pattern(w: u32, h: u32) -> Image => pattern_img(w, h, |i| (i * 13 % 251) as u8););
 
 /// Scale (mirrored sometimes, each axis its own) and translate, no rotation or shear: no vertical step.
 fn random_upright(rng: &mut Rng, sw: u32, sh: u32) -> Affine {
@@ -86,14 +84,9 @@ fn projective_reference(plane: &Plane, m: &Projective, w: u32, h: u32) -> Image 
     })
 }
 
-/// The general path for any affine transform, given its inverse.
-fn general(plane: &Plane, inv: &Affine, w: usize, out: &mut [u8]) {
-    warp_general(&LineWarp::new(plane, inv, w), plane.fill, w, out);
-}
-
-/// Every output of a warp against [`reference`]: interleaved, planar bytes and floats, flipped, with and without HSV.
-fn check_warp(plane: &Plane, m: &Affine, w: u32, h: u32, hsv: Option<&HsvTables>, ctx: &str) {
-    check_outputs(plane, &m.into(), &reference(plane, m, w, h), hsv, ctx);
+crate::short_fns! {
+    fn general(plane: &Plane, inv: &Affine, w: usize, out: &mut [u8]) => { warp_general(&LineWarp::new(plane, inv, w), plane.fill, w, out); } => "The general path for any affine transform, given its inverse.";
+    fn check_warp(plane: &Plane, m: &Affine, w: u32, h: u32, hsv: Option<&HsvTables>, ctx: &str) => { check_outputs(plane, &m.into(), &reference(plane, m, w, h), hsv, ctx); } => "Every output of a warp against [`reference`]: interleaved, planar bytes and floats, flipped, with and without HSV.";
 }
 
 fn check_outputs(plane: &Plane, m: &Projective, want: &Image, hsv: Option<&HsvTables>, ctx: &str) {
@@ -115,12 +108,7 @@ fn check_outputs(plane: &Plane, m: &Projective, want: &Image, hsv: Option<&HsvTa
     }
 }
 
-fn random_test_images() -> Vec<Image> {
-    [(1, 1), (2, 9), (5, 3), (7, 70), (64, 48), (90, 90), (150, 31)]
-        .into_iter()
-        .map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h))
-        .collect()
-}
+crate::short_fns!(fn random_test_images() -> Vec<Image> => [(1, 1), (2, 9), (5, 3), (7, 70), (64, 48), (90, 90), (150, 31)] .into_iter() .map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h)) .collect(););
 
 /// Every sampling path against the definition: each number of pixels per load, both directions, blocks and tails of
 /// every length, tile seams, gaps and image ends, for scales from 1/32 up and any angle.

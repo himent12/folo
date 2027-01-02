@@ -15,17 +15,14 @@ use std::collections::HashMap;
 /// tag (`u64::MAX`), sample position streams (`0..epoch_len`), and multi-scale resolution draws.
 const RFS_TAG: u64 = 0x5246_535F_5341_4D50;
 
-/// Precomputed per-image repeat schedule for a dataset at threshold `t in (0.0, 1.0]`.
-pub(super) struct RepeatFactorSampler {
-    /// Deterministic base copy count `floor(r_i) >= 1` for each dataset index `i in 0..N`.
-    base: Box<[usize]>,
-    /// Scaled fractional weights `(index, w_i)` with `0.0 < w_i < 1.0` in strictly ascending `index`
-    /// order, summing to `extra_count` (empty when `extra_count == 0`).
-    frac_weights: Box<[(usize, f64)]>,
-    /// Exact number of extra fractional copies drawn every epoch (`floor(sum_i frac_i)`).
-    extra_count: usize,
-    /// Constant epoch sample count `sum_i base_i + extra_count`.
-    epoch_len: usize,
+crate::pub_structs! {
+    /// Precomputed per-image repeat schedule for a dataset at threshold `t in (0.0, 1.0]`.
+    pub(super) struct RepeatFactorSampler {
+        base: Box<[usize]> => "Deterministic base copy count `floor(r_i) >= 1` for each dataset index `i in 0..N`.",
+        frac_weights: Box<[(usize, f64)]> => "Scaled fractional weights `(index, w_i)` with `0.0 < w_i < 1.0` in strictly ascending `index`\norder, summing to `extra_count` (empty when `extra_count == 0`).",
+        extra_count: usize => "Exact number of extra fractional copies drawn every epoch (`floor(sum_i frac_i)`).",
+        epoch_len: usize => "Constant epoch sample count `sum_i base_i + extra_count`.",
+    }
 }
 
 /// Computes exact Gupta et al. (2019) per-image repeat factors `r_i = max_{c in i} max(1.0, sqrt(t / f_c))`
@@ -99,12 +96,7 @@ fn factors_from_classes<I: Iterator<Item = u32>>(
 }
 
 impl RepeatFactorSampler {
-    /// Builds the constant-length RFS schedule for `ds` at threshold `t` (`0.0 < t <= 1.0`).
-    pub(super) fn new(ds: &dyn Dataset, t: f32, ignore_below: f32) -> Result<Self> {
-        debug_assert!(t.is_finite() && t > 0.0 && t <= 1.0);
-        let factors = compute_repeat_factors(ds, f64::from(t), ignore_below)?;
-        Self::from_factors(&factors)
-    }
+    crate::short_fns!(pub(super) fn new(ds: &dyn Dataset, t: f32, ignore_below: f32) -> Result<Self> => { debug_assert!(t.is_finite() && t > 0.0 && t <= 1.0); let factors = compute_repeat_factors(ds, f64::from(t), ignore_below)?; Self::from_factors(&factors) } => "Builds the constant-length RFS schedule for `ds` at threshold `t` (`0.0 < t <= 1.0`).";);
 
     fn from_factors(factors: &[f64]) -> Result<Self> {
         let mut base = Vec::with_capacity(factors.len());
@@ -165,10 +157,7 @@ impl RepeatFactorSampler {
         Ok(Self { base: base.into_boxed_slice(), frac_weights, extra_count, epoch_len })
     }
 
-    /// Constant sample count delivered per epoch (before any `drop_last` truncation).
-    pub(super) fn epoch_len(&self) -> usize {
-        self.epoch_len
-    }
+    crate::short_fns!(pub(super) fn epoch_len(&self) -> usize => self.epoch_len => "Constant sample count delivered per epoch (before any `drop_last` truncation).";);
 
     /// Deterministically builds the unshuffled dataset index list of exact length [`Self::epoch_len`]
     /// for `(seed, epoch)`.
@@ -223,29 +212,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn counting_ds(samples: Vec<Sample>, classes: &[&str]) -> (Arc<dyn Dataset>, Arc<AtomicUsize>) {
-        let gets = Arc::new(AtomicUsize::new(0));
-        let inner: Arc<dyn Dataset> =
-            Arc::new(InMemoryDataset { samples, classes: strings(classes), split: Split::Train });
-        let (ds, g) = (inner.clone(), gets.clone());
-        (
-            Arc::new(HookDataset {
-                inner,
-                on_get: move |i| {
-                    g.fetch_add(1, Ordering::Relaxed);
-                    ds.get(i)
-                },
-            }),
-            gets,
-        )
-    }
-
-    fn mk_sample(classes: &[u32]) -> Sample {
-        Sample {
-            image: Image::new(8, 8, [10, 20, 30]),
-            boxes: classes.iter().map(|&c| BBox::new(c, 0.5, 0.5, 0.2, 0.2)).collect(),
-            weights: None,
-        }
+    crate::short_fns! {
+        fn counting_ds(samples: Vec<Sample>, classes: &[&str]) -> (Arc<dyn Dataset>, Arc<AtomicUsize>) => { let gets = Arc::new(AtomicUsize::new(0)); let inner: Arc<dyn Dataset> = Arc::new(InMemoryDataset { samples, classes: strings(classes), split: Split::Train }); let (ds, g) = (inner.clone(), gets.clone()); ( Arc::new(HookDataset { inner, on_get: move |i| { g.fetch_add(1, Ordering::Relaxed); ds.get(i) }, }), gets, ) };
+        fn mk_sample(classes: &[u32]) -> Sample => { Sample { image: Image::new(8, 8, [10, 20, 30]), boxes: classes.iter().map(|&c| BBox::new(c, 0.5, 0.5, 0.2, 0.2)).collect(), weights: None, } };
     }
 
     #[test]

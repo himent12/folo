@@ -15,35 +15,10 @@ const LOG_TEMP_MIN: f64 = -4.0;
 const LOG_TEMP_MAX: f64 = 4.0;
 const PROB_CLAMP_EPS: f64 = 1e-7;
 
-/// Binary Shannon entropy `H(p) = -(p ln p + (1 - p) ln(1 - p))` in nats (`>= 0.0`).
-#[inline]
-pub(crate) fn binary_entropy_f64(p: f64) -> f64 {
-    let pc = p.clamp(0.0, 1.0);
-    let mut h = 0.0;
-    if pc > 0.0 {
-        h -= pc * pc.ln();
-    }
-    let q = 1.0 - pc;
-    if q > 0.0 {
-        h -= q * q.ln();
-    }
-    h.max(0.0)
-}
-
-/// Binary Shannon entropy `H(p)` in nats (`>= 0.0`) for an `f32` probability.
-#[inline]
-pub(crate) fn binary_entropy_f32(p: f32) -> f32 {
-    binary_entropy_f64(f64::from(p)) as f32
-}
-
-#[inline]
-pub(crate) fn sigmoid_f64(u: f64) -> f64 {
-    if u >= 0.0 {
-        1.0 / (1.0 + (-u).exp())
-    } else {
-        let e = u.exp();
-        e / (1.0 + e)
-    }
+crate::short_fns! {
+    #[inline] pub(crate) fn binary_entropy_f64(p: f64) -> f64 => { let pc = p.clamp(0.0, 1.0); let mut h = 0.0; if pc > 0.0 { h -= pc * pc.ln(); } let q = 1.0 - pc; if q > 0.0 { h -= q * q.ln(); } h.max(0.0) } => "Binary Shannon entropy `H(p) = -(p ln p + (1 - p) ln(1 - p))` in nats (`>= 0.0`).";
+    #[inline] pub(crate) fn binary_entropy_f32(p: f32) -> f32 => binary_entropy_f64(f64::from(p)) as f32 => "Binary Shannon entropy `H(p)` in nats (`>= 0.0`) for an `f32` probability.";
+    #[inline] pub(crate) fn sigmoid_f64(u: f64) -> f64 => { if u >= 0.0 { 1.0 / (1.0 + (-u).exp()) } else { let e = u.exp(); e / (1.0 + e) } };
 }
 
 /// Coarse 64-point bracket + 56-step golden-section 1-D minimization on `[lo, hi]`.
@@ -76,13 +51,7 @@ fn minimize_1d_grid_golden(lo: f64, hi: f64, f: impl Fn(f64) -> f64) -> f64 {
     0.5 * (a + b)
 }
 
-/// Apply scalar temperature scaling `sigmoid(logit(p) / temperature)` to a probability `p`.
-#[inline]
-pub(crate) fn scale_prob_temperature(prob: f32, temperature: f32) -> f32 {
-    let p = f64::from(prob).clamp(PROB_CLAMP_EPS, 1.0 - PROB_CLAMP_EPS);
-    let scaled = (p / (1.0 - p)).ln() / f64::from(temperature);
-    (sigmoid_f64(scaled) as f32).clamp(0.0, 1.0)
-}
+crate::short_fns!(#[inline] pub(crate) fn scale_prob_temperature(prob: f32, temperature: f32) -> f32 => { let p = f64::from(prob).clamp(PROB_CLAMP_EPS, 1.0 - PROB_CLAMP_EPS); let scaled = (p / (1.0 - p)).ln() / f64::from(temperature); (sigmoid_f64(scaled) as f32).clamp(0.0, 1.0) } => "Apply scalar temperature scaling `sigmoid(logit(p) / temperature)` to a probability `p`.";);
 
 /// Mean binary negative log-likelihood (cross-entropy) of `logits / temperature` against binary `labels`.
 pub fn binary_nll_at_temperature(logits: &[f32], labels: &[bool], temperature: f32) -> Result<f64> {
@@ -104,20 +73,7 @@ pub fn binary_nll_at_temperature(logits: &[f32], labels: &[bool], temperature: f
     Ok(sum / logits.len() as f64)
 }
 
-fn binary_nll_and_derivs_beta(logits: &[f32], labels: &[bool], beta: f64) -> (f64, f64, f64) {
-    let n = logits.len() as f64;
-    let (mut loss, mut grad, mut hess) = (0.0f64, 0.0f64, 0.0f64);
-    for (&z, &y) in logits.iter().zip(labels) {
-        let zf = f64::from(z);
-        let u = zf * beta;
-        let y_f = if y { 1.0 } else { 0.0 };
-        loss += u.max(0.0) - u * y_f + (-u.abs()).exp().ln_1p();
-        let p = sigmoid_f64(u);
-        grad += (p - y_f) * zf;
-        hess += p * (1.0 - p) * zf * zf;
-    }
-    (loss / n, grad / n, hess / n)
-}
+crate::short_fns!(fn binary_nll_and_derivs_beta(logits: &[f32], labels: &[bool], beta: f64) -> (f64, f64, f64) => { let n = logits.len() as f64; let (mut loss, mut grad, mut hess) = (0.0f64, 0.0f64, 0.0f64); for (&z, &y) in logits.iter().zip(labels) { let zf = f64::from(z); let u = zf * beta; let y_f = if y { 1.0 } else { 0.0 }; loss += u.max(0.0) - u * y_f + (-u.abs()).exp().ln_1p(); let p = sigmoid_f64(u); grad += (p - y_f) * zf; hess += p * (1.0 - p) * zf * zf; } (loss / n, grad / n, hess / n) };);
 
 /// Fit scalar temperature `T > 0` minimizing binary cross-entropy NLL on calibration `(logits, labels)`
 /// via bracketed golden-section search + safeguarded Newton refinement in inverse temperature `beta = 1/T`.

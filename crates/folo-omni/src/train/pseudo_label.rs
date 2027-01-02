@@ -41,19 +41,7 @@ folo_data::data_structs! {
 }
 
 impl PseudoLabelConfig {
-    /// Validate every threshold and window bound.
-    pub fn validate(&self) -> Result<()> {
-        const C: &str = "PseudoLabelConfig";
-        check_fields!(
-            self, C,
-            prob: [conf_threshold, iou_threshold, min_box_area_frac, temporal_iou_confirm],
-            ge1: [max_boxes_per_frame],
-        );
-        if self.temporal_iou_confirm > 0.0 {
-            check_ge1(C, "temporal_window", self.temporal_window)?;
-        }
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { const C: &str = "PseudoLabelConfig"; check_fields!( self, C, prob: [conf_threshold, iou_threshold, min_box_area_frac, temporal_iou_confirm], ge1: [max_boxes_per_frame], ); if self.temporal_iou_confirm > 0.0 { check_ge1(C, "temporal_window", self.temporal_window)?; } Ok(()) } => "Validate every threshold and window bound.";);
 }
 
 /// Teacher model used by [`pseudo_label_world_dataset`] to generate `<split>_boxes.json`.
@@ -270,16 +258,7 @@ impl PreparedTeacher {
     }
 }
 
-fn max_split_side(splits: &[(&str, &WorldSplitDataset)], fallback: [u32; 2]) -> u32 {
-    let mut best = fallback[0].max(fallback[1]);
-    for &(_, ds) in splits {
-        for ep in 0..ds.len() {
-            let [w, h] = ds.episode_resolution(ep);
-            best = best.max(w).max(h);
-        }
-    }
-    best
-}
+crate::short_fns!(fn max_split_side(splits: &[(&str, &WorldSplitDataset)], fallback: [u32; 2]) -> u32 => { let mut best = fallback[0].max(fallback[1]); for &(_, ds) in splits { for ep in 0..ds.len() { let [w, h] = ds.episode_resolution(ep); best = best.max(w).max(h); } } best };);
 
 /// Runs a pretrained vision or omni detector over every non-empty split of a world dataset and
 /// atomically writes `<split>_boxes.json` sidecars ready for [`super::OmniTrainer::new_world`] in
@@ -366,9 +345,7 @@ pub fn pseudo_label_world_dataset(
 mod tests {
     use super::*;
 
-    fn fb(class_id: u32, cx: f32, cy: f32, w: f32, h: f32) -> FrameBox {
-        FrameBox { class_id, cx, cy, w, h }
-    }
+    crate::short_fns!(fn fb(class_id: u32, cx: f32, cy: f32, w: f32, h: f32) -> FrameBox => { FrameBox { class_id, cx, cy, w, h } };);
 
     #[test]
     fn frame_box_iou_and_temporal_filter_handle_nan_inf_negative_and_huge_window() {

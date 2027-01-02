@@ -112,57 +112,36 @@ fn run_dit_blocks_pipelined(
     unreachable!()
 }
 
-/// Rearrange token patches `[B, h_p * w_p, c_z * p * p]` back to `[B, c_z, h_p * p, w_p * p]`.
-fn unpatchify(patches: &Tensor, b: usize, c_z: usize, h_p: usize, w_p: usize, p: usize) -> Result<Tensor> {
-    if p == 1 {
-        return Ok(patches.transpose(1, 2)?.contiguous()?.reshape([b, c_z, h_p, w_p])?);
-    }
-    let h = h_p * p;
-    let w = w_p * p;
-    Ok(patches.reshape([b, h_p, w_p, c_z, p, p])?.permute([0, 3, 1, 4, 2, 5])?.reshape([b, c_z, h, w])?)
+crate::short_fns! {
+    fn unpatchify(patches: &Tensor, b: usize, c_z: usize, h_p: usize, w_p: usize, p: usize) -> Result<Tensor> => { if p == 1 { return Ok(patches.transpose(1, 2)?.contiguous()?.reshape([b, c_z, h_p, w_p])?); } let h = h_p * p; let w = w_p * p; Ok(patches.reshape([b, h_p, w_p, c_z, p, p])?.permute([0, 3, 1, 4, 2, 5])?.reshape([b, c_z, h, w])?) } => "Rearrange token patches `[B, h_p * w_p, c_z * p * p]` back to `[B, c_z, h_p * p, w_p * p]`.";
+    fn validate_scalar_cond(name: &str, t: &Tensor, batch: usize) -> Result<()> => { match t.dims() { [bt] if *bt == batch => Ok(()), [bt, 1] if *bt == batch => Ok(()), dims => Err(WorldError::Invalid(format!( "DiTWorldModel: {name} must have shape [{batch}] or [{batch}, 1], got {dims:?}" ))), } };
 }
 
-fn validate_scalar_cond(name: &str, t: &Tensor, batch: usize) -> Result<()> {
-    match t.dims() {
-        [bt] if *bt == batch => Ok(()),
-        [bt, 1] if *bt == batch => Ok(()),
-        dims => Err(WorldError::Invalid(format!(
-            "DiTWorldModel: {name} must have shape [{batch}] or [{batch}, 1], got {dims:?}"
-        ))),
+crate::pub_structs! {
+    /// Native Diffusion Transformer (DiT) world model implementing [`WorldModel`] and [`folo_nn::Module`].
+    ///
+    /// Architecture:
+    /// - **Patchify stem**: `Conv2d(C_z * (1 + L) -> D, kernel = p, stride = p)` mapping
+    ///   `[B, C_z * (1 + L), H, W] -> [B, N, D]` where `N = (H / p) * (W / p)`.
+    /// - **Joint conditioning**: [`CondEmbed`] encoding `(t, tau, action_history) -> [B, D]`.
+    /// - **Transformer stack**: `depth` [`DiTBlock`] layers (zero-init [`folo_nn::AdaLNZero`],
+    ///   non-affine [`LayerNorm`], QK-RMSNorm [`folo_nn::MultiHeadAttention`] with precomputed
+    ///   [`RoPE2d`], and [`SwiGluFfn`]), with optional activation checkpointing via
+    ///   [`checkpoint_module`].
+    /// - **Optional recurrent spatial memory**: when `config.base.memory_channels > 0`, a
+    ///   [`crate::SpatialMemoryCell`] (ConvGRU) or [`crate::DeltaMemoryCell`] (DeltaNet) operates on
+    ///   the `[B, D, H_p, W_p]` patch grid at the midpoint (`depth / 2`) of the transformer stack.
+    /// - **Final AdaLN + zero-init unpatchify head**: `LayerNorm(affine = false)` -> `FiLM::modulate_3d`
+    ///   -> zero-initialised `Linear(D -> C_z * p * p)` -> unpatchify to `delta [B, C_z, H, W]`.
+    /// - **Rectified-Flow `x1`-residual parameterization**:
+    ///   `x1_hat = (1 - tau) * c_last + delta`, `velocity = (x1_hat - x_t) / max(1 - t, 0.05)`.
+    /// - **Optional auxiliary head**: [`DiTRewardDoneHead`] pooling mean + max tokens + `cond` into
+    ///   separate contiguous `reward [B, 1]` and `done_logits [B, 2]` tensors.
+    pub struct DiTWorldModel {
+        config: DiTWorldConfig, patch_embed: Conv2d, pub(super) cond_embed: CondEmbed, rope2d: Arc<RoPE2d>,
+        loop_mod: Option<LoopedStepModulator>, blocks: Vec<Arc<DiTBlock>>, spatial_memory: Option<BottleneckMemory>, final_norm: LayerNorm,
+        final_film: FiLM, final_proj: Linear, reward_done_head: Option<DiTRewardDoneHead>,
     }
-}
-
-/// Native Diffusion Transformer (DiT) world model implementing [`WorldModel`] and [`folo_nn::Module`].
-///
-/// Architecture:
-/// - **Patchify stem**: `Conv2d(C_z * (1 + L) -> D, kernel = p, stride = p)` mapping
-///   `[B, C_z * (1 + L), H, W] -> [B, N, D]` where `N = (H / p) * (W / p)`.
-/// - **Joint conditioning**: [`CondEmbed`] encoding `(t, tau, action_history) -> [B, D]`.
-/// - **Transformer stack**: `depth` [`DiTBlock`] layers (zero-init [`folo_nn::AdaLNZero`],
-///   non-affine [`LayerNorm`], QK-RMSNorm [`folo_nn::MultiHeadAttention`] with precomputed
-///   [`RoPE2d`], and [`SwiGluFfn`]), with optional activation checkpointing via
-///   [`checkpoint_module`].
-/// - **Optional recurrent spatial memory**: when `config.base.memory_channels > 0`, a
-///   [`crate::SpatialMemoryCell`] (ConvGRU) or [`crate::DeltaMemoryCell`] (DeltaNet) operates on
-///   the `[B, D, H_p, W_p]` patch grid at the midpoint (`depth / 2`) of the transformer stack.
-/// - **Final AdaLN + zero-init unpatchify head**: `LayerNorm(affine = false)` -> `FiLM::modulate_3d`
-///   -> zero-initialised `Linear(D -> C_z * p * p)` -> unpatchify to `delta [B, C_z, H, W]`.
-/// - **Rectified-Flow `x1`-residual parameterization**:
-///   `x1_hat = (1 - tau) * c_last + delta`, `velocity = (x1_hat - x_t) / max(1 - t, 0.05)`.
-/// - **Optional auxiliary head**: [`DiTRewardDoneHead`] pooling mean + max tokens + `cond` into
-///   separate contiguous `reward [B, 1]` and `done_logits [B, 2]` tensors.
-pub struct DiTWorldModel {
-    config: DiTWorldConfig,
-    patch_embed: Conv2d,
-    pub(super) cond_embed: CondEmbed,
-    rope2d: Arc<RoPE2d>,
-    loop_mod: Option<LoopedStepModulator>,
-    blocks: Vec<Arc<DiTBlock>>,
-    spatial_memory: Option<BottleneckMemory>,
-    final_norm: LayerNorm,
-    final_film: FiLM,
-    final_proj: Linear,
-    reward_done_head: Option<DiTRewardDoneHead>,
 }
 
 impl DiTWorldModel {
@@ -225,24 +204,10 @@ impl DiTWorldModel {
         })
     }
 
-    /// Borrow the full [`DiTWorldConfig`].
-    pub fn dit_config(&self) -> &DiTWorldConfig {
-        &self.config
-    }
-
-    /// Enable or disable activation checkpointing across [`DiTBlock`] layers during training.
-    pub fn set_grad_checkpoint(&mut self, on: bool) {
-        self.config.base.grad_checkpoint = on;
-    }
-
-    /// Create a new independent [`DiTWorldModel`] with the same config, device, and dtype as `self`,
-    /// freshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).
-    pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        clone_module_structure(
-            || Self::new(self.config.clone(), &mut Rng::seed(seed)),
-            self.weight_dtype(),
-            self.device(),
-        )
+    crate::short_fns! {
+        pub fn dit_config(&self) -> &DiTWorldConfig => &self.config => "Borrow the full [`DiTWorldConfig`].";
+        pub fn set_grad_checkpoint(&mut self, on: bool) => { self.config.base.grad_checkpoint = on; } => "Enable or disable activation checkpointing across [`DiTBlock`] layers during training.";
+        pub fn clone_structure(&self, seed: u64) -> Result<Self> => clone_module_structure( || Self::new(self.config.clone(), &mut Rng::seed(seed)), self.weight_dtype(), self.device(), ) => "Create a new independent [`DiTWorldModel`] with the same config, device, and dtype as `self`,\nfreshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).";
     }
 }
 
@@ -442,12 +407,9 @@ impl DiTWorldModel {
     }
 }
 
-/// Latent-space Diffusion Transformer world model pairing a [`DiTWorldModel`] operating on
-/// `[B, C_z, H / s, W / s]` latents with an owned [`WorldVae`] [`SpatialCodec`] decoding predicted
-/// latents back to `[B, 3, H, W]` RGB frames.
-pub struct LatentDiTWorldModel {
-    dit: DiTWorldModel,
-    vae: WorldVae,
+crate::pub_structs! {
+    #[doc = "Latent-space Diffusion Transformer world model pairing a [`DiTWorldModel`] operating on\n`[B, C_z, H / s, W / s]` latents with an owned [`WorldVae`] [`SpatialCodec`] decoding predicted\nlatents back to `[B, 3, H, W]` RGB frames."]
+    pub struct LatentDiTWorldModel { dit: DiTWorldModel, vae: WorldVae, }
 }
 
 impl LatentDiTWorldModel {
@@ -484,10 +446,7 @@ impl LatentDiTWorldModel {
         Ok(Self { dit, vae })
     }
 
-    /// Borrow the underlying latent-space [`DiTWorldModel`].
-    pub fn dit(&self) -> &DiTWorldModel {
-        &self.dit
-    }
+    crate::short_fns!(pub fn dit(&self) -> &DiTWorldModel => &self.dit => "Borrow the underlying latent-space [`DiTWorldModel`].";);
 }
 
 impl_latent_world_model!(LatentDiTWorldModel, dit, "dit", DiTWorldModel);

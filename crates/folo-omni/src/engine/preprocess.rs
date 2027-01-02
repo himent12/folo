@@ -79,12 +79,4 @@ pub(crate) fn prepare_frame_for_policy<'a>(
     }
 }
 
-/// Unmap detections in place from resized/letterboxed model pixels back to original source pixels
-/// via [`folo_data::Letterbox::unmap_xyxy`].
-#[inline]
-pub(crate) fn unmap_detections(dets: &mut [Detection], lb: Option<&Letterbox>) {
-    let Some(lb) = lb else { return };
-    for det in dets {
-        det.bbox = Xyxy::from_array(lb.unmap_xyxy(det.bbox.to_array()));
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn unmap_detections(dets: &mut [Detection], lb: Option<&Letterbox>) => { let Some(lb) = lb else { return }; for det in dets { det.bbox = Xyxy::from_array(lb.unmap_xyxy(det.bbox.to_array())); } } => "Unmap detections in place from resized/letterboxed model pixels back to original source pixels\nvia [`folo_data::Letterbox::unmap_xyxy`].";);

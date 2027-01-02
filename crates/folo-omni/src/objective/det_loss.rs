@@ -22,28 +22,18 @@ use folo_vision::model::v2::{HeadOutputV2, iou_quality_loss};
 use super::loss_helpers::match_dtype;
 use crate::error::{Result, ensure_omni};
 
-/// Result of one head's detection + optional IoU quality loss computation.
-pub(super) struct HeadDetLoss {
-    /// Per-sample mean scalar `F32` loss tensor on the head's device.
-    pub(super) tensor: Tensor,
-    /// `false` when the assigner or fused GPU kernel already detected non-finite inputs/stats and
-    /// returned a detached `NaN` scalar (so trainers skip `backward()` cleanly).
-    pub(super) known_finite: bool,
+crate::pub_structs! {
+    /// Result of one head's detection + optional IoU quality loss computation.
+    pub(super) struct HeadDetLoss {
+        pub(super) tensor: Tensor => "Per-sample mean scalar `F32` loss tensor on the head's device.",
+        pub(super) known_finite: bool => "`false` when the assigner or fused GPU kernel already detected non-finite inputs/stats and\nreturned a detached `NaN` scalar (so trainers skip `backward()` cleanly).",
+    }
 }
 
-fn primary_loss_cfg(head: &HeadOutputV2, loss_cfg: &LossConfig) -> (LossConfig, LossConfig) {
-    let eff = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
-    let primary = if head.mode == HeadMode::O2o && head.o2o.is_none() { eff.o2o_branch(true) } else { eff };
-    (eff, primary)
-}
-
-fn nan_det_loss(dev: Device) -> Result<HeadDetLoss> {
-    Ok(HeadDetLoss { tensor: Tensor::scalar(f32::NAN).to_device(dev)?, known_finite: false })
-}
-
-fn scale_det_loss(total: Tensor, b: usize) -> Result<HeadDetLoss> {
-    let tensor = if b > 1 { total.mul_scalar(1.0 / (b as f32))? } else { total };
-    Ok(HeadDetLoss { tensor, known_finite: true })
+crate::short_fns! {
+    fn primary_loss_cfg(head: &HeadOutputV2, loss_cfg: &LossConfig) -> (LossConfig, LossConfig) => { let eff = LossConfig { reg_max: head.reg_max, ..*loss_cfg }; let primary = if head.mode == HeadMode::O2o && head.o2o.is_none() { eff.o2o_branch(true) } else { eff }; (eff, primary) };
+    fn nan_det_loss(dev: Device) -> Result<HeadDetLoss> => Ok(HeadDetLoss { tensor: Tensor::scalar(f32::NAN).to_device(dev)?, known_finite: false });
+    fn scale_det_loss(total: Tensor, b: usize) -> Result<HeadDetLoss> => { let tensor = if b > 1 { total.mul_scalar(1.0 / (b as f32))? } else { total }; Ok(HeadDetLoss { tensor, known_finite: true }) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,16 +176,12 @@ fn expand_targets_for_dfl_margin<'a>(
     Cow::Owned(expanded)
 }
 
-/// One pending GPU fused detection head encoded without host syncs.
-struct PendingGpuHead<'a> {
-    slot: usize,
-    head: &'a HeadOutputV2,
-    targets: Cow<'a, [ImageTargets]>,
-    box_f32: Tensor,
-    iou_raw_f32: Option<Tensor>,
-    o2m_loss: folo_gpu::detect::DeviceLoss,
-    o2m_asg: Option<folo_gpu::detect::Assignment>,
-    o2o_loss: Option<folo_gpu::detect::DeviceLoss>,
+crate::pub_structs! {
+    /// One pending GPU fused detection head encoded without host syncs.
+    struct PendingGpuHead<'a> {
+        slot: usize, head: &'a HeadOutputV2, targets: Cow<'a, [ImageTargets]>, box_f32: Tensor, iou_raw_f32: Option<Tensor>,
+        o2m_loss: folo_gpu::detect::DeviceLoss, o2m_asg: Option<folo_gpu::detect::Assignment>, o2o_loss: Option<folo_gpu::detect::DeviceLoss>,
+    }
 }
 
 /// Compute per-sample mean F32 detection loss (`(o2m_or_dual + iou_quality) / B`) for a batch of

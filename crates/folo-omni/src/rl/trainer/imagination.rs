@@ -43,24 +43,16 @@ fn record_scores(
     Ok(())
 }
 
-/// RAII guard restoring [`OmniRlTrainer::rollout_engine`] (noise mode + state) on every exit path,
-/// including errors or panics while lending the engine to [`OmniPlanner`].
-struct PlannerEngineGuard<'a, M: OmniModel> {
-    slot: &'a mut Option<BatchedOmniRolloutEngine<M>>,
-    planner: Option<OmniPlanner<M>>,
-    prev_noise: BatchedNoiseMode,
-    prev_state: BatchedOmniState,
+crate::pub_structs! {
+    #[doc = "RAII guard restoring [`OmniRlTrainer::rollout_engine`] (noise mode + state) on every exit path,\nincluding errors or panics while lending the engine to [`OmniPlanner`]."]
+    struct PlannerEngineGuard<'a, M: OmniModel> {
+        slot: &'a mut Option<BatchedOmniRolloutEngine<M>>, planner: Option<OmniPlanner<M>>, prev_noise: BatchedNoiseMode,
+        prev_state: BatchedOmniState,
+    }
 }
 
 impl<M: OmniModel> Drop for PlannerEngineGuard<'_, M> {
-    fn drop(&mut self) {
-        if let Some(planner) = self.planner.take() {
-            let mut engine = planner.into_engine();
-            engine.set_noise_mode(self.prev_noise);
-            let _ = engine.restore_state(&self.prev_state);
-            *self.slot = Some(engine);
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if let Some(planner) = self.planner.take() { let mut engine = planner.into_engine(); engine.set_noise_mode(self.prev_noise); let _ = engine.restore_state(&self.prev_state); *self.slot = Some(engine); } };);
 }
 
 impl<M: OmniModel> OmniRlTrainer<M> {
@@ -574,15 +566,7 @@ mod tests {
         OmniRlTrainer::from_episodes(model, ac, space, tcfg, vec![ep]).unwrap()
     }
 
-    fn run_hits(object_prior: bool, use_future_feats: bool, horizon: usize, iters: usize) -> u64 {
-        let tcfg = OmniRlTrainConfig::default()
-            .with_iterations(iters)
-            .with_imagination_horizon(horizon)
-            .with_use_future_pyramid_features(use_future_feats);
-        let mut trainer = trainer(object_prior, tcfg);
-        trainer.train().unwrap();
-        trainer.engine().shared_perception_hits
-    }
+    crate::short_fns!(fn run_hits(object_prior: bool, use_future_feats: bool, horizon: usize, iters: usize) -> u64 => { let tcfg = OmniRlTrainConfig::default() .with_iterations(iters) .with_imagination_horizon(horizon) .with_use_future_pyramid_features(use_future_feats); let mut trainer = trainer(object_prior, tcfg); trainer.train().unwrap(); trainer.engine().shared_perception_hits };);
 
     #[test]
     fn trainer_consumes_shared_perception_exact_intermediate_step_count() {

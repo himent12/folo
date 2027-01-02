@@ -34,10 +34,7 @@ pub const WORLD_VALUE_FAMILY: &str = "folo-world-value";
 /// Current `folo.config.spec` schema revision for standalone [`WorldValueHead`] `.folo` files.
 pub const WORLD_VALUE_FORMAT_SPEC: u32 = 1;
 
-/// Canonical [`TaskKind`] for `folo.task = "world-value"`.
-pub fn world_value_task_kind() -> TaskKind {
-    TaskKind::Other(WORLD_VALUE_TASK.to_string())
-}
+crate::short_fns!(pub fn world_value_task_kind() -> TaskKind => TaskKind::Other(WORLD_VALUE_TASK.to_string()) => "Canonical [`TaskKind`] for `folo.task = \"world-value\"`.";);
 
 folo_data::data_structs! {
     /// DreamerV3 symlog two-hot distributional codec (Hafner et al., 2023).
@@ -53,12 +50,7 @@ folo_data::data_structs! {
 }
 
 impl SymlogTwoHot {
-    /// Construct and validate a [`SymlogTwoHot`] distributional codec.
-    pub fn new(num_bins: usize, max_symlog: f32) -> Result<Self> {
-        let codec = Self { num_bins, max_symlog };
-        codec.validate()?;
-        Ok(codec)
-    }
+    crate::short_fns!(pub fn new(num_bins: usize, max_symlog: f32) -> Result<Self> => { let codec = Self { num_bins, max_symlog }; codec.validate()?; Ok(codec) } => "Construct and validate a [`SymlogTwoHot`] distributional codec.";);
 
     /// Validate `num_bins` (`>= 3` and odd) and `max_symlog` (finite, `> 0.0`, safe under `symexp`,
     /// and producing finite non-zero bin spacing and reciprocal scale).
@@ -92,16 +84,7 @@ impl SymlogTwoHot {
         Ok(())
     }
 
-    /// Uniform spacing between adjacent bin centers in symlog space (`2 * max_symlog / (num_bins - 1)`).
-    ///
-    /// Returns `0.0` if called on an unvalidated struct with `num_bins < 2`.
-    #[inline]
-    pub fn bin_step(&self) -> f32 {
-        if self.num_bins < 2 {
-            return 0.0;
-        }
-        (2.0 * f64::from(self.max_symlog) / ((self.num_bins - 1) as f64)) as f32
-    }
+    crate::short_fns!(#[inline] pub fn bin_step(&self) -> f32 => { if self.num_bins < 2 { return 0.0; } (2.0 * f64::from(self.max_symlog) / ((self.num_bins - 1) as f64)) as f32 } => "Uniform spacing between adjacent bin centers in symlog space (`2 * max_symlog / (num_bins - 1)`).\n\nReturns `0.0` if called on an unvalidated struct with `num_bins < 2`.";);
 
     /// Uniformly spaced, bit-for-bit antisymmetric bin centers in `[-max_symlog, +max_symlog]` with
     /// exact `0.0` at the middle bin.
@@ -241,19 +224,13 @@ impl SymlogTwoHot {
         })
     }
 
-    fn bin_centers_tensor(&self, device: Device) -> Result<Tensor> {
-        row_tensor(self.bin_centers(), device)
-    }
-
-    fn bin_index_tensor(&self, device: Device) -> Result<Tensor> {
-        row_tensor((0..self.num_bins).map(|i| i as f32).collect(), device)
+    crate::short_fns! {
+        fn bin_centers_tensor(&self, device: Device) -> Result<Tensor> => row_tensor(self.bin_centers(), device);
+        fn bin_index_tensor(&self, device: Device) -> Result<Tensor> => row_tensor((0..self.num_bins).map(|i| i as f32).collect(), device);
     }
 }
 
-fn row_tensor(vals: Vec<f32>, device: Device) -> Result<Tensor> {
-    let n = vals.len();
-    to_device_if_needed(Tensor::from_vec(vals, [1, n])?, device)
-}
+crate::short_fns!(fn row_tensor(vals: Vec<f32>, device: Device) -> Result<Tensor> => { let n = vals.len(); to_device_if_needed(Tensor::from_vec(vals, [1, n])?, device) };);
 
 fn validate_target_batch(targets: &Tensor, expected_b: Option<usize>, op: &str) -> Result<usize> {
     invalid_if!(!targets.dtype().is_float(), "{op}: targets must be floating-point, got {}", targets.dtype());
@@ -273,13 +250,7 @@ fn validate_target_batch(targets: &Tensor, expected_b: Option<usize>, op: &str) 
     Ok(b)
 }
 
-fn validate_logits(logits: &Tensor, num_bins: usize, op: &str) -> Result<(usize, usize)> {
-    invalid_if!(!logits.dtype().is_float(), "{op}: logits must be floating-point, got {}", logits.dtype());
-    let (b, k) = expect_dims!(logits, dims2, "{op}: expected logits shape [B, {num_bins}]")?;
-    invalid_if!(b == 0, "{op}: batch size must be >= 1");
-    invalid_if!(k != num_bins, "{op}: logits last dim ({k}) != configured num_bins ({num_bins})");
-    Ok((b, k))
-}
+crate::short_fns!(fn validate_logits(logits: &Tensor, num_bins: usize, op: &str) -> Result<(usize, usize)> => { invalid_if!(!logits.dtype().is_float(), "{op}: logits must be floating-point, got {}", logits.dtype()); let (b, k) = expect_dims!(logits, dims2, "{op}: expected logits shape [B, {num_bins}]")?; invalid_if!(b == 0, "{op}: batch size must be >= 1"); invalid_if!(k != num_bins, "{op}: logits last dim ({k}) != configured num_bins ({num_bins})"); Ok((b, k)) };);
 
 folo_data::data_structs! {
     /// Configuration for [`WorldValueHead`].
@@ -294,14 +265,9 @@ folo_data::data_structs! {
 }
 
 impl WorldValueHeadConfig {
-    /// Construct a default [`WorldValueHeadConfig`] for inputs with `in_channels` channels.
-    pub fn new(in_channels: usize) -> Self {
-        Self { in_channels, ..Self::default() }
-    }
-
-    /// Short canonical architecture label written to `folo.arch` in `.folo` files.
-    pub fn arch_name(&self) -> String {
-        format!("folo-world-value-c{}b{}", self.in_channels, self.dist.num_bins)
+    crate::short_fns! {
+        pub fn new(in_channels: usize) -> Self => { Self { in_channels, ..Self::default() } } => "Construct a default [`WorldValueHeadConfig`] for inputs with `in_channels` channels.";
+        pub fn arch_name(&self) -> String => format!("folo-world-value-c{}b{}", self.in_channels, self.dist.num_bins) => "Short canonical architecture label written to `folo.arch` in `.folo` files.";
     }
 
     /// Validate all architecture and distributional hyperparameters (including overflow checks on
@@ -343,46 +309,27 @@ impl_with_setters!(WorldValueHeadConfig {
     with_max_symlog(max_symlog: f32) => dist.max_symlog: "Override `dist.max_symlog`.",
 });
 
-#[inline]
-fn effective_groups(max_groups: usize, channels: usize) -> usize {
-    (1..=max_groups.min(channels)).rev().find(|&g| channels.is_multiple_of(g)).unwrap_or(1)
-}
+crate::short_fns!(#[inline] fn effective_groups(max_groups: usize, channels: usize) -> usize => (1..=max_groups.min(channels)).rev().find(|&g| channels.is_multiple_of(g)).unwrap_or(1););
 
-/// Strided convolutional downsampling stage: `Conv3x3(stride=2, pad=1, bias=false) -> GroupNorm -> SiLU`.
-struct ValueConvStage {
-    conv: Conv2d,
-    norm: GroupNorm,
+crate::pub_structs! {
+    /// Strided convolutional downsampling stage: `Conv3x3(stride=2, pad=1, bias=false) -> GroupNorm -> SiLU`.
+    struct ValueConvStage { conv: Conv2d, norm: GroupNorm, }
 }
 
 impl ValueConvStage {
-    fn new(in_ch: usize, out_ch: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
-        let conv =
-            Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).stride(2).padding(1).bias(false), rng)?;
-        let g = effective_groups(groups, out_ch);
-        let norm = GroupNorm::new(g, out_ch)?;
-        Ok(Self { conv, norm })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.conv.forward(x)?;
-        Ok(self.norm.forward_act(&h, NormAct::Silu)?)
+    crate::short_fns! {
+        fn new(in_ch: usize, out_ch: usize, groups: usize, rng: &mut Rng) -> Result<Self> => { let conv = Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).stride(2).padding(1).bias(false), rng)?; let g = effective_groups(groups, out_ch); let norm = GroupNorm::new(g, out_ch)?; Ok(Self { conv, norm }) };
+        fn forward(&self, x: &Tensor) -> Result<Tensor> => { let h = self.conv.forward(x)?; Ok(self.norm.forward_act(&h, NormAct::Silu)?) };
     }
 }
 
 folo_nn::impl_module_children!(ValueConvStage => conv, norm);
 
-/// Compact distributional state-value estimator predicting DreamerV3 symlog two-hot logits over
-/// `[B, in_channels, H, W]` latent or pixel frames.
-///
-/// The final projection layer (`out`) is zero-initialised so initial logits are identically `0.0`
-/// and initial predicted values are cleanly `0.0` for stable early TD(λ) bootstrapping.
-pub struct WorldValueHead {
-    config: WorldValueHeadConfig,
-    stages: Vec<ValueConvStage>,
-    fc1: Linear,
-    out: Linear,
-    bins_f32: Tensor,
-    idx_grid_f32: Tensor,
+crate::pub_structs! {
+    #[doc = "Compact distributional state-value estimator predicting DreamerV3 symlog two-hot logits over\n`[B, in_channels, H, W]` latent or pixel frames.\n\nThe final projection layer (`out`) is zero-initialised so initial logits are identically `0.0`\nand initial predicted values are cleanly `0.0` for stable early TD(λ) bootstrapping."]
+    pub struct WorldValueHead {
+        config: WorldValueHeadConfig, stages: Vec<ValueConvStage>, fc1: Linear, out: Linear, bins_f32: Tensor, idx_grid_f32: Tensor,
+    }
 }
 
 impl WorldValueHead {
@@ -403,10 +350,7 @@ impl WorldValueHead {
         Ok(Self { config, stages, fc1, out, bins_f32, idx_grid_f32 })
     }
 
-    /// Distributional symlog two-hot codec used by this value head.
-    pub fn dist(&self) -> SymlogTwoHot {
-        self.config.dist
-    }
+    crate::short_fns!(pub fn dist(&self) -> SymlogTwoHot => self.config.dist => "Distributional symlog two-hot codec used by this value head.";);
 
     /// Run the forward pass on `x` (`[B, in_channels, H, W]`), returning raw two-hot logits
     /// `[B, num_bins]`.
@@ -450,67 +394,21 @@ impl WorldValueHead {
         Ok(self.out.forward(&hidden)?)
     }
 
-    /// Decode pre-computed two-hot logits `[B, num_bins]` into scalar values `[B]` in `F32` using
-    /// the cached device-resident bin centers (zero host-to-device uploads).
-    pub fn decode_logits(&self, logits: &Tensor) -> Result<Tensor> {
-        let bins = to_device_if_needed(self.bins_f32.clone(), logits.device())?;
-        self.config.dist.decode_expectation_with_bins(logits, &bins)
-    }
-
-    /// Compute the two-hot cross-entropy loss from pre-computed `logits` (`[B, num_bins]`) and
-    /// `targets` (`[B]` or `[B, 1]`) using the cached device-resident bin index grid (zero
-    /// host-to-device uploads).
-    pub fn loss_from_logits(&self, logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
-        let idx_grid = to_device_if_needed(self.idx_grid_f32.clone(), logits.device())?;
-        self.config.dist.loss_with_indices(logits, targets, &idx_grid)
-    }
-
-    /// Predict scalar state values `[B]` in `F32` via `symexp(E[bins | x])`.
-    pub fn predict_value(&self, x: &Tensor) -> Result<Tensor> {
-        let logits = self.forward_logits(x)?;
-        self.decode_logits(&logits)
-    }
-
-    fn file_metadata(&self, metrics: Option<serde_json::Value>) -> Result<FileMetadata> {
-        let meta = WorldValueHeadMeta::from_model(self)?;
-        Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?))
-    }
-
-    /// Serialise this [`WorldValueHead`] into an in-memory `.folo` (`folo.task = "world-value"`)
-    /// buffer (`wasm32`-safe).
-    pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        self.to_bytes_with_metrics(None)
-    }
-
-    /// Serialise this [`WorldValueHead`] with optional JSON metrics into an in-memory `.folo` buffer
-    /// (`wasm32`-safe).
-    pub fn to_bytes_with_metrics(&self, metrics: Option<serde_json::Value>) -> Result<Vec<u8>> {
-        write_module_to_bytes(&self.file_metadata(metrics)?, self)
-    }
-
-    /// Load an eval-mode [`WorldValueHead`] from an in-memory `.folo` (`folo.task = "world-value"`)
-    /// buffer onto `device` (`wasm32`-safe).
-    pub fn from_bytes(bytes: Vec<u8>, device: Device) -> Result<Self> {
-        Ok(load_value_head_from_file(&FoloFile::from_bytes(bytes)?, device)?.0)
+    crate::short_fns! {
+        pub fn decode_logits(&self, logits: &Tensor) -> Result<Tensor> => { let bins = to_device_if_needed(self.bins_f32.clone(), logits.device())?; self.config.dist.decode_expectation_with_bins(logits, &bins) } => "Decode pre-computed two-hot logits `[B, num_bins]` into scalar values `[B]` in `F32` using\nthe cached device-resident bin centers (zero host-to-device uploads).";
+        pub fn loss_from_logits(&self, logits: &Tensor, targets: &Tensor) -> Result<Tensor> => { let idx_grid = to_device_if_needed(self.idx_grid_f32.clone(), logits.device())?; self.config.dist.loss_with_indices(logits, targets, &idx_grid) } => "Compute the two-hot cross-entropy loss from pre-computed `logits` (`[B, num_bins]`) and\n`targets` (`[B]` or `[B, 1]`) using the cached device-resident bin index grid (zero\nhost-to-device uploads).";
+        pub fn predict_value(&self, x: &Tensor) -> Result<Tensor> => { let logits = self.forward_logits(x)?; self.decode_logits(&logits) } => "Predict scalar state values `[B]` in `F32` via `symexp(E[bins | x])`.";
+        fn file_metadata(&self, metrics: Option<serde_json::Value>) -> Result<FileMetadata> => { let meta = WorldValueHeadMeta::from_model(self)?; Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?)) };
+        pub fn to_bytes(&self) -> Result<Vec<u8>> => self.to_bytes_with_metrics(None) => "Serialise this [`WorldValueHead`] into an in-memory `.folo` (`folo.task = \"world-value\"`)\nbuffer (`wasm32`-safe).";
+        pub fn to_bytes_with_metrics(&self, metrics: Option<serde_json::Value>) -> Result<Vec<u8>> => write_module_to_bytes(&self.file_metadata(metrics)?, self) => "Serialise this [`WorldValueHead`] with optional JSON metrics into an in-memory `.folo` buffer\n(`wasm32`-safe).";
+        pub fn from_bytes(bytes: Vec<u8>, device: Device) -> Result<Self> => Ok(load_value_head_from_file(&FoloFile::from_bytes(bytes)?, device)?.0) => "Load an eval-mode [`WorldValueHead`] from an in-memory `.folo` (`folo.task = \"world-value\"`)\nbuffer onto `device` (`wasm32`-safe).";
     }
 }
 
 impl Module for WorldValueHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, stage) in self.stages.iter().enumerate() {
-            f(&format!("stages.{i}"), stage);
-        }
-        f("fc1", &self.fc1);
-        f("out", &self.out);
-    }
-
-    fn to_device(&mut self, device: Device) -> folo_nn::Result<()> {
-        for t in self.named_tensors() {
-            t.tensor.to_device_(device)?;
-        }
-        self.bins_f32.to_device_(device)?;
-        self.idx_grid_f32.to_device_(device)?;
-        Ok(())
+    crate::short_fns! {
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { for (i, stage) in self.stages.iter().enumerate() { f(&format!("stages.{i}"), stage); } f("fc1", &self.fc1); f("out", &self.out); };
+        fn to_device(&mut self, device: Device) -> folo_nn::Result<()> => { for t in self.named_tensors() { t.tensor.to_device_(device)?; } self.bins_f32.to_device_(device)?; self.idx_grid_f32.to_device_(device)?; Ok(()) };
     }
 }
 
@@ -570,22 +468,9 @@ fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig
     Ok(())
 }
 
-fn parse_value_head_meta(file: &FoloFile) -> Result<WorldValueHeadMeta> {
-    Ok(parse_folo_meta(file, world_value_task_kind(), WORLD_VALUE_TASK, WorldValueHeadMeta::validate)?.1)
-}
-
-fn load_value_head_from_file(
-    file: &FoloFile,
-    device: Device,
-) -> Result<(WorldValueHead, WorldValueHeadMeta)> {
-    let (mut model, meta) = load_folo_module(file, parse_value_head_meta, |f, meta| {
-        validate_value_head_header_shapes(f, &meta.value_head)?;
-        WorldValueHead::new(meta.value_head.clone(), &mut Rng::seed(0))
-    })?;
-    if !device.is_cpu() {
-        model.to_device(device)?;
-    }
-    Ok((model, meta))
+crate::short_fns! {
+    fn parse_value_head_meta(file: &FoloFile) -> Result<WorldValueHeadMeta> => Ok(parse_folo_meta(file, world_value_task_kind(), WORLD_VALUE_TASK, WorldValueHeadMeta::validate)?.1);
+    fn load_value_head_from_file( file: &FoloFile, device: Device, ) -> Result<(WorldValueHead, WorldValueHeadMeta)> => { let (mut model, meta) = load_folo_module(file, parse_value_head_meta, |f, meta| { validate_value_head_header_shapes(f, &meta.value_head)?; WorldValueHead::new(meta.value_head.clone(), &mut Rng::seed(0)) })?; if !device.is_cpu() { model.to_device(device)?; } Ok((model, meta)) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -599,40 +484,15 @@ mod native {
     use crate::error::Result;
 
     impl WorldValueHead {
-        /// Save this [`WorldValueHead`] atomically to a standalone `.folo`
-        /// (`folo.task = "world-value"`) weights file.
-        pub fn save_folo(&self, path: impl AsRef<Path>) -> Result<()> {
-            self.save_folo_with_metrics(path, None)
-        }
-
-        /// Save this [`WorldValueHead`] with optional JSON metrics to a `.folo` weights file.
-        pub fn save_folo_with_metrics(
-            &self,
-            path: impl AsRef<Path>,
-            metrics: Option<serde_json::Value>,
-        ) -> Result<()> {
-            save_weights_any(path, &self.file_metadata(metrics)?, self)?;
-            Ok(())
-        }
-
-        /// Export unfused `F16` [`WorldValueHead`] weights atomically to `path`.
-        pub fn export_f16(&self, path: impl AsRef<Path>) -> Result<()> {
-            export_module_any(path, &self.file_metadata(None)?, self, FloatDType::F16, false)?;
-            Ok(())
-        }
-
-        /// Load an eval-mode [`WorldValueHead`] from a `.folo` (`folo.task = "world-value"`) file
-        /// onto `device`.
-        pub fn load_folo(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-            let file = FoloFile::open(path)?;
-            Ok(load_value_head_from_file(&file, device)?.0)
+        crate::short_fns! {
+            pub fn save_folo(&self, path: impl AsRef<Path>) -> Result<()> => self.save_folo_with_metrics(path, None) => "Save this [`WorldValueHead`] atomically to a standalone `.folo`\n(`folo.task = \"world-value\"`) weights file.";
+            pub fn save_folo_with_metrics( &self, path: impl AsRef<Path>, metrics: Option<serde_json::Value>, ) -> Result<()> => { save_weights_any(path, &self.file_metadata(metrics)?, self)?; Ok(()) } => "Save this [`WorldValueHead`] with optional JSON metrics to a `.folo` weights file.";
+            pub fn export_f16(&self, path: impl AsRef<Path>) -> Result<()> => { export_module_any(path, &self.file_metadata(None)?, self, FloatDType::F16, false)?; Ok(()) } => "Export unfused `F16` [`WorldValueHead`] weights atomically to `path`.";
+            pub fn load_folo(path: impl AsRef<Path>, device: Device) -> Result<Self> => { let file = FoloFile::open(path)?; Ok(load_value_head_from_file(&file, device)?.0) } => "Load an eval-mode [`WorldValueHead`] from a `.folo` (`folo.task = \"world-value\"`) file\nonto `device`.";
         }
     }
 
-    /// Inspect only the [`WorldValueHeadMeta`] of a `world-value` `.folo` file without allocating weights.
-    pub fn inspect_world_value_head_meta(path: impl AsRef<Path>) -> Result<WorldValueHeadMeta> {
-        parse_value_head_meta(&FoloFile::open(path)?)
-    }
+    crate::short_fns!(pub fn inspect_world_value_head_meta(path: impl AsRef<Path>) -> Result<WorldValueHeadMeta> => parse_value_head_meta(&FoloFile::open(path)?) => "Inspect only the [`WorldValueHeadMeta`] of a `world-value` `.folo` file without allocating weights.";);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -17,28 +17,9 @@ use crate::model::FoloOmniModel;
 use crate::test_util::{gpu_ctx, tensor_bits, tiny_disc_cfg};
 use crate::train::{OmniTrainConfig, OmniTrainer};
 
-fn empty_batch(images: Vec<f32>, shape: [usize; 4], targets: Vec<[f32; 6]>) -> Batch {
-    Batch {
-        images,
-        images_u8: Vec::new(),
-        shape,
-        targets,
-        target_weights: None,
-        meta: Vec::new(),
-        vfm_target: None,
-        vfm_mask: None,
-        vfm_shape: None,
-        vfm_p4_target: None,
-        vfm_p4_mask: None,
-        vfm_p4_shape: None,
-        vfm_p3_target: None,
-        vfm_p3_mask: None,
-        vfm_p3_shape: None,
-    }
-}
-
-fn make_vision_batch(fill: f32) -> Batch {
-    empty_batch(vec![fill; 3 * 32 * 32], [1, 3, 32, 32], vec![[0.0, 0.0, 0.5, 0.5, 0.25, 0.25]])
+crate::short_fns! {
+    fn empty_batch(images: Vec<f32>, shape: [usize; 4], targets: Vec<[f32; 6]>) -> Batch => { Batch { images, images_u8: Vec::new(), shape, targets, target_weights: None, meta: Vec::new(), vfm_target: None, vfm_mask: None, vfm_shape: None, vfm_p4_target: None, vfm_p4_mask: None, vfm_p4_shape: None, vfm_p3_target: None, vfm_p3_mask: None, vfm_p3_shape: None, } };
+    fn make_vision_batch(fill: f32) -> Batch => empty_batch(vec![fill; 3 * 32 * 32], [1, 3, 32, 32], vec![[0.0, 0.0, 0.5, 0.5, 0.25, 0.25]]);
 }
 
 fn make_vis_trainer(
@@ -81,11 +62,7 @@ fn make_vis_trainer(
     (dir, tr)
 }
 
-fn assert_snap_eq(a: &[(String, folo_core::Tensor)], b: &[(String, folo_core::Tensor)]) {
-    for ((na, ta), (nb, tb)) in a.iter().zip(b) {
-        assert_eq!((na, tensor_bits(ta)), (nb, tensor_bits(tb)), "param `{na}` mutated on skipped step");
-    }
-}
+crate::short_fns!(fn assert_snap_eq(a: &[(String, folo_core::Tensor)], b: &[(String, folo_core::Tensor)]) => { for ((na, ta), (nb, tb)) in a.iter().zip(b) { assert_eq!((na, tensor_bits(ta)), (nb, tensor_bits(tb)), "param `{na}` mutated on skipped step"); } };);
 
 #[test]
 fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {

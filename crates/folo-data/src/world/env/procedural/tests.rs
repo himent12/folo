@@ -4,52 +4,19 @@ use super::*;
 use crate::world::env::{Environment, discrete_space as discrete, unit_continuous_space as cont_space};
 use crate::world::types::{Action, DoneFlag, event};
 
-fn step_d(env: &mut ProceduralEnv, act: u32) -> StepOut {
-    env.step(&Action::Discrete(act))
-}
-fn step_c(env: &mut ProceduralEnv, vals: &[f32]) -> StepOut {
-    env.step(&Action::Continuous(vals.to_vec()))
-}
-fn cont2(names: [&str; 2]) -> crate::world::types::ActionSpace {
-    cont_space(&names)
-}
-fn wall(x: f32, y: f32, w: f32, h: f32, solid: bool, deadly: bool) -> ProceduralWall {
-    ProceduralWall { x, y, w, h, solid, deadly }
-}
-fn no_rules() -> ProceduralRules {
-    ProceduralRules { approach_class: None, contacts: Vec::new(), ..Default::default() }
-}
-fn single_spec(ent: ProceduralEntitySpec, rules: ProceduralRules) -> ProceduralEnvSpec {
-    ProceduralEnvSpec { entities: vec![ent], rules, ..Default::default() }
-}
-fn run_env(spec: ProceduralEnvSpec, seed: u64) -> ProceduralEnv {
-    let mut env = ProceduralEnv::new(spec).unwrap();
-    env.reset(seed);
-    env
-}
-fn ent(cls: &str, spawn_region: ProceduralSpawnRegion) -> ProceduralEntitySpec {
-    ProceduralEntitySpec { class_name: cls.into(), count: 1, spawn_region, ..Default::default() }
-}
-fn black_theme() -> ProceduralTheme {
-    ProceduralTheme {
-        style: ProceduralBackdrop::Plain,
-        background: [0; 3],
-        accent: [0; 3],
-        wall_color: [0; 3],
-    }
-}
-fn has_ev(out: &StepOut, mask: u32) -> bool {
-    (out.info.events & mask) == mask
-}
-fn wall_spec(start_pos: [f32; 2], radius: f32, speed: f32, hp: u32) -> ProceduralEnvSpec {
-    let mut spec = single_spec(ent("marker", ProceduralSpawnRegion::Bottom), no_rules());
-    (spec.player.start_pos, spec.player.radius, spec.player.speed, spec.player.hp) =
-        (start_pos, radius, speed, hp);
-    spec
-}
-fn box_px_bounds(b: crate::world::boxes::FrameBox, w: u32, h: u32) -> [f32; 4] {
-    let (wf, hf) = (w as f32, h as f32);
-    [(b.cx - b.w * 0.5) * wf, (b.cy - b.h * 0.5) * hf, (b.cx + b.w * 0.5) * wf, (b.cy + b.h * 0.5) * hf]
+crate::short_fns! {
+    fn step_d(env: &mut ProceduralEnv, act: u32) -> StepOut => env.step(&Action::Discrete(act));
+    fn step_c(env: &mut ProceduralEnv, vals: &[f32]) -> StepOut => env.step(&Action::Continuous(vals.to_vec()));
+    fn cont2(names: [&str; 2]) -> crate::world::types::ActionSpace => cont_space(&names);
+    fn wall(x: f32, y: f32, w: f32, h: f32, solid: bool, deadly: bool) -> ProceduralWall => { ProceduralWall { x, y, w, h, solid, deadly } };
+    fn no_rules() -> ProceduralRules => { ProceduralRules { approach_class: None, contacts: Vec::new(), ..Default::default() } };
+    fn single_spec(ent: ProceduralEntitySpec, rules: ProceduralRules) -> ProceduralEnvSpec => { ProceduralEnvSpec { entities: vec![ent], rules, ..Default::default() } };
+    fn run_env(spec: ProceduralEnvSpec, seed: u64) -> ProceduralEnv => { let mut env = ProceduralEnv::new(spec).unwrap(); env.reset(seed); env };
+    fn ent(cls: &str, spawn_region: ProceduralSpawnRegion) -> ProceduralEntitySpec => { ProceduralEntitySpec { class_name: cls.into(), count: 1, spawn_region, ..Default::default() } };
+    fn black_theme() -> ProceduralTheme => { ProceduralTheme { style: ProceduralBackdrop::Plain, background: [0; 3], accent: [0; 3], wall_color: [0; 3], } };
+    fn has_ev(out: &StepOut, mask: u32) -> bool => (out.info.events & mask) == mask;
+    fn wall_spec(start_pos: [f32; 2], radius: f32, speed: f32, hp: u32) -> ProceduralEnvSpec => { let mut spec = single_spec(ent("marker", ProceduralSpawnRegion::Bottom), no_rules()); (spec.player.start_pos, spec.player.radius, spec.player.speed, spec.player.hp) = (start_pos, radius, speed, hp); spec };
+    fn box_px_bounds(b: crate::world::boxes::FrameBox, w: u32, h: u32) -> [f32; 4] => { let (wf, hf) = (w as f32, h as f32); [(b.cx - b.w * 0.5) * wf, (b.cy - b.h * 0.5) * hf, (b.cx + b.w * 0.5) * wf, (b.cy + b.h * 0.5) * hf] };
 }
 
 #[track_caller]

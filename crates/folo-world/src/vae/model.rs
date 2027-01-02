@@ -16,22 +16,12 @@ const LOGVAR_MIN: f32 = -20.0;
 /// Maximum log-variance clamp for numerical stability in `exp(0.5 * logvar)` and KL divergence.
 const LOGVAR_MAX: f32 = 10.0;
 
-/// Pre-activation GroupNorm + GELU residual block supporting optional stride-2 spatial downsampling.
-struct VaeResBlock {
-    norm1: GroupNorm,
-    conv1: Conv2d,
-    norm2: GroupNorm,
-    conv2: Conv2d,
-    skip: Option<Conv2d>,
+crate::pub_structs! {
+    /// Pre-activation GroupNorm + GELU residual block supporting optional stride-2 spatial downsampling.
+    struct VaeResBlock { norm1: GroupNorm, conv1: Conv2d, norm2: GroupNorm, conv2: Conv2d, skip: Option<Conv2d>, }
 }
 
-fn up2x_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(y) = folo_core::cpu::try_project_up2x(x, &conv.weight, conv.bias.as_ref())? {
-        return Ok(y);
-    }
-    Ok(x.conv2d_up2x(&conv.weight, conv.bias.as_ref())?)
-}
+crate::short_fns!(fn up2x_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> => { #[cfg(not(target_arch = "wasm32"))] if let Some(y) = folo_core::cpu::try_project_up2x(x, &conv.weight, conv.bias.as_ref())? { return Ok(y); } Ok(x.conv2d_up2x(&conv.weight, conv.bias.as_ref())?) };);
 
 impl VaeResBlock {
     fn new(in_ch: usize, out_ch: usize, stride: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
@@ -50,30 +40,19 @@ impl VaeResBlock {
         Ok(Self { norm1, conv1, norm2, conv2, skip })
     }
 
-    fn forward_owned(&self, x: Tensor) -> Result<Tensor> {
-        let res = self.skip.as_ref().map(|proj| proj.forward(&x)).transpose()?;
-        let mut h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
-        let res = res.unwrap_or(x);
-        h = residual_conv(&self.conv1, &h, None)?;
-        h = fused_ops::group_norm_film_act(&self.norm2, &h, None, None, NormAct::Gelu)?;
-        let res = match_dtype_into(res, h.dtype())?;
-        residual_conv(&self.conv2, &h, Some(&res))
-    }
+    crate::short_fns!(fn forward_owned(&self, x: Tensor) -> Result<Tensor> => { let res = self.skip.as_ref().map(|proj| proj.forward(&x)).transpose()?; let mut h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?; let res = res.unwrap_or(x); h = residual_conv(&self.conv1, &h, None)?; h = fused_ops::group_norm_film_act(&self.norm2, &h, None, None, NormAct::Gelu)?; let res = match_dtype_into(res, h.dtype())?; residual_conv(&self.conv2, &h, Some(&res)) };);
 }
 
 folo_nn::impl_module_children!(VaeResBlock => norm1, conv1, norm2, conv2, (opt skip));
 
-/// Internal 2× spatial upsampling operator inside [`VaeUpBlock`].
-enum VaeUpOp {
-    Nearest(Upsample),
-    PixelShuffle(Conv2d),
+crate::pub_enums! {
+    /// Internal 2× spatial upsampling operator inside [`VaeUpBlock`].
+    enum VaeUpOp { Nearest(Upsample), PixelShuffle(Conv2d), }
 }
 
-/// 2× spatial upsampling (nearest-neighbour or learned sub-pixel `PixelShuffle`) followed by a
-/// [`VaeResBlock`].
-struct VaeUpBlock {
-    up: VaeUpOp,
-    res: VaeResBlock,
+crate::pub_structs! {
+    #[doc = "2× spatial upsampling (nearest-neighbour or learned sub-pixel `PixelShuffle`) followed by a\n[`VaeResBlock`]."]
+    struct VaeUpBlock { up: VaeUpOp, res: VaeResBlock, }
 }
 
 impl VaeUpBlock {
@@ -126,34 +105,22 @@ impl VaeUpBlock {
 }
 
 impl Module for VaeUpBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        if let VaeUpOp::PixelShuffle(conv) = &self.up {
-            f("up_conv", conv);
-        }
-        f("res", &self.res);
-    }
+    crate::short_fns!(fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { if let VaeUpOp::PixelShuffle(conv) = &self.up { f("up_conv", conv); } f("res", &self.res); };);
 }
 
-/// Native compact ResNet-style convolutional VAE implementing [`Module`] and [`SpatialCodec`].
-///
-/// - **Encoder:** `Conv3x3(3 -> base) -> N stride-2 VaeResBlocks -> mid VaeResBlock -> GroupNorm -> GELU -> Conv3x3(mid -> 2 * C_z)`.
-/// - **Decoder:** `Conv3x3(C_z -> mid) -> mid VaeResBlock -> N (Nearest or PixelShuffle 2×)+VaeResBlocks -> GroupNorm -> GELU -> Conv3x3(base -> 3) -> (tanh(x) + 1) / 2`.
-///
-/// Both [`SpatialCodec::encode`] and [`SpatialCodec::decode`] are deterministic, perform zero host
-/// uploads, compile cleanly to `wasm32-unknown-unknown`, and record cleanly inside
-/// [`folo_gpu::ForwardPlans::run_many`].
-pub struct WorldVae {
-    config: WorldVaeConfig,
-    enc_stem: Conv2d,
-    enc_down: Vec<VaeResBlock>,
-    enc_mid: VaeResBlock,
-    enc_norm: GroupNorm,
-    enc_out: Conv2d,
-    dec_stem: Conv2d,
-    dec_mid: VaeResBlock,
-    dec_up: Vec<VaeUpBlock>,
-    dec_norm: GroupNorm,
-    dec_out: Conv2d,
+crate::pub_structs! {
+    /// Native compact ResNet-style convolutional VAE implementing [`Module`] and [`SpatialCodec`].
+    ///
+    /// - **Encoder:** `Conv3x3(3 -> base) -> N stride-2 VaeResBlocks -> mid VaeResBlock -> GroupNorm -> GELU -> Conv3x3(mid -> 2 * C_z)`.
+    /// - **Decoder:** `Conv3x3(C_z -> mid) -> mid VaeResBlock -> N (Nearest or PixelShuffle 2×)+VaeResBlocks -> GroupNorm -> GELU -> Conv3x3(base -> 3) -> (tanh(x) + 1) / 2`.
+    ///
+    /// Both [`SpatialCodec::encode`] and [`SpatialCodec::decode`] are deterministic, perform zero host
+    /// uploads, compile cleanly to `wasm32-unknown-unknown`, and record cleanly inside
+    /// [`folo_gpu::ForwardPlans::run_many`].
+    pub struct WorldVae {
+        config: WorldVaeConfig, enc_stem: Conv2d, enc_down: Vec<VaeResBlock>, enc_mid: VaeResBlock, enc_norm: GroupNorm, enc_out: Conv2d,
+        dec_stem: Conv2d, dec_mid: VaeResBlock, dec_up: Vec<VaeUpBlock>, dec_norm: GroupNorm, dec_out: Conv2d,
+    }
 }
 
 impl WorldVae {
@@ -198,30 +165,10 @@ impl WorldVae {
         })
     }
 
-    /// Update the runtime latent normalization scale factor (`> 0.0`, invertible).
-    pub fn set_latent_scale(&mut self, latent_scale: f32) -> Result<()> {
-        validate_latent_scale(latent_scale, "WorldVae::set_latent_scale")?;
-        self.config.latent_scale = latent_scale;
-        Ok(())
-    }
-
-    fn validate_rgb_input(&self, rgb: &Tensor, op: &str) -> Result<()> {
-        invalid_if!(!rgb.dtype().is_float(), "{op}: expected float tensor, got {:?}", rgb.dtype());
-        let (_b, c, h, w) = expect_dims!(rgb, dims4, "{op}: expected [B, 3, H, W]")?;
-        invalid_if!(c != 3, "{op}: expected 3 channels, got {c}");
-        check_vae_spatial_divisible(h, w, self.config.downsample, op)
-    }
-
-    fn encode_trunk_checked(&self, x_neg_one: &Tensor) -> Result<Tensor> {
-        let mut h = {
-            let x = match_dtype(x_neg_one, self.enc_stem.weight.dtype())?;
-            self.enc_stem.forward(&x)?
-        };
-        for blk in &self.enc_down {
-            h = blk.forward_owned(h)?;
-        }
-        h = self.enc_mid.forward_owned(h)?;
-        fused_ops::group_norm_film_act(&self.enc_norm, &h, None, None, NormAct::Gelu)
+    crate::short_fns! {
+        pub fn set_latent_scale(&mut self, latent_scale: f32) -> Result<()> => { validate_latent_scale(latent_scale, "WorldVae::set_latent_scale")?; self.config.latent_scale = latent_scale; Ok(()) } => "Update the runtime latent normalization scale factor (`> 0.0`, invertible).";
+        fn validate_rgb_input(&self, rgb: &Tensor, op: &str) -> Result<()> => { invalid_if!(!rgb.dtype().is_float(), "{op}: expected float tensor, got {:?}", rgb.dtype()); let (_b, c, h, w) = expect_dims!(rgb, dims4, "{op}: expected [B, 3, H, W]")?; invalid_if!(c != 3, "{op}: expected 3 channels, got {c}"); check_vae_spatial_divisible(h, w, self.config.downsample, op) };
+        fn encode_trunk_checked(&self, x_neg_one: &Tensor) -> Result<Tensor> => { let mut h = { let x = match_dtype(x_neg_one, self.enc_stem.weight.dtype())?; self.enc_stem.forward(&x)? }; for blk in &self.enc_down { h = blk.forward_owned(h)?; } h = self.enc_mid.forward_owned(h)?; fused_ops::group_norm_film_act(&self.enc_norm, &h, None, None, NormAct::Gelu) };
     }
 
     fn encode_mu_neg_one_checked(&self, x_neg_one: &Tensor) -> Result<Tensor> {
@@ -245,13 +192,7 @@ impl WorldVae {
         }
     }
 
-    fn unscale_latents(&self, latents: &Tensor) -> Result<Tensor> {
-        if (self.config.latent_scale - 1.0).abs() > 1e-7 {
-            Ok(latents.mul_scalar(1.0 / self.config.latent_scale)?)
-        } else {
-            Ok(latents.clone())
-        }
-    }
+    crate::short_fns!(fn unscale_latents(&self, latents: &Tensor) -> Result<Tensor> => { if (self.config.latent_scale - 1.0).abs() > 1e-7 { Ok(latents.mul_scalar(1.0 / self.config.latent_scale)?) } else { Ok(latents.clone()) } };);
 
     /// Encode RGB frames `[B, 3, H, W]` in `[0, 1]` into posterior `(mu, logvar)`, each of shape
     /// `[B, latent_channels, H / downsample, W / downsample]`.
@@ -320,13 +261,7 @@ impl WorldVae {
         }
     }
 
-    /// Decode an unscaled latent tensor `[B, latent_channels, H_z, W_z]` directly to RGB `[B, 3, H, W]`
-    /// in `[0, 1]` via smooth differentiable `(tanh(x) + 1) * 0.5`.
-    pub fn decode_unscaled(&self, z: &Tensor) -> Result<Tensor> {
-        let mut rgb = self.decode_neg_one_unscaled(z)?;
-        rgb = rgb.add_scalar(1.0)?;
-        Ok(rgb.mul_scalar(0.5)?)
-    }
+    crate::short_fns!(pub fn decode_unscaled(&self, z: &Tensor) -> Result<Tensor> => { let mut rgb = self.decode_neg_one_unscaled(z)?; rgb = rgb.add_scalar(1.0)?; Ok(rgb.mul_scalar(0.5)?) } => "Decode an unscaled latent tensor `[B, latent_channels, H_z, W_z]` directly to RGB `[B, 3, H, W]`\nin `[0, 1]` via smooth differentiable `(tanh(x) + 1) * 0.5`.";);
 }
 
 folo_nn::impl_module_children!(WorldVae =>
@@ -339,37 +274,14 @@ folo_nn::impl_module_children!(WorldVae =>
 );
 
 impl SpatialCodec for WorldVae {
-    fn latent_channels(&self) -> usize {
-        self.config.latent_channels
-    }
-
-    fn spatial_downsample(&self) -> usize {
-        self.config.downsample
-    }
-
-    fn is_pixel_identity(&self) -> bool {
-        false
-    }
-
-    fn encode(&self, pixels: &Tensor) -> Result<Tensor> {
-        self.validate_rgb_input(pixels, "WorldVae::encode")?;
-        let x = pixels.mul_scalar(2.0)?.sub_scalar(1.0)?;
-        self.encode_mu_neg_one_checked(&x)
-    }
-
-    fn encode_neg_one(&self, pixels_neg_one: &Tensor) -> Result<Tensor> {
-        self.validate_rgb_input(pixels_neg_one, "WorldVae::encode_neg_one")?;
-        self.encode_mu_neg_one_checked(pixels_neg_one)
-    }
-
-    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
-        let z = self.unscale_latents(latents)?;
-        self.decode_unscaled(&z)
-    }
-
-    fn decode_neg_one(&self, latents: &Tensor) -> Result<Tensor> {
-        let z = self.unscale_latents(latents)?;
-        self.decode_neg_one_unscaled(&z)
+    crate::short_fns! {
+        fn latent_channels(&self) -> usize => self.config.latent_channels;
+        fn spatial_downsample(&self) -> usize => self.config.downsample;
+        fn is_pixel_identity(&self) -> bool => false;
+        fn encode(&self, pixels: &Tensor) -> Result<Tensor> => { self.validate_rgb_input(pixels, "WorldVae::encode")?; let x = pixels.mul_scalar(2.0)?.sub_scalar(1.0)?; self.encode_mu_neg_one_checked(&x) };
+        fn encode_neg_one(&self, pixels_neg_one: &Tensor) -> Result<Tensor> => { self.validate_rgb_input(pixels_neg_one, "WorldVae::encode_neg_one")?; self.encode_mu_neg_one_checked(pixels_neg_one) };
+        fn decode(&self, latents: &Tensor) -> Result<Tensor> => { let z = self.unscale_latents(latents)?; self.decode_unscaled(&z) };
+        fn decode_neg_one(&self, latents: &Tensor) -> Result<Tensor> => { let z = self.unscale_latents(latents)?; self.decode_neg_one_unscaled(&z) };
     }
 }
 

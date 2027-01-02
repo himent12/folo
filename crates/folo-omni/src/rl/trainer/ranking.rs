@@ -61,13 +61,7 @@ pub(super) fn targets(rewards: &[Vec<f32>], survival: &[Vec<f32>], k: usize) -> 
     labels
 }
 
-/// Use log probabilities for uniform discrete proposals, or log likelihood
-/// ratios relative to the sampling policy for continuous pairs.
-pub(super) fn loss(scores: &Tensor, targets: &Tensor, k: usize) -> Result<Tensor> {
-    let b = targets.numel();
-    let logp = scores.narrow(0, 0, b)?.reshape([b / k, k])?.log_softmax(1)?;
-    Ok(logp.mul(&targets.reshape([b / k, k])?)?.sum(1, false)?.mean_all()?.neg()?)
-}
+crate::short_fns!(pub(super) fn loss(scores: &Tensor, targets: &Tensor, k: usize) -> Result<Tensor> => { let b = targets.numel(); let logp = scores.narrow(0, 0, b)?.reshape([b / k, k])?.log_softmax(1)?; Ok(logp.mul(&targets.reshape([b / k, k])?)?.sum(1, false)?.mean_all()?.neg()?) } => "Use log probabilities for uniform discrete proposals, or log likelihood\nratios relative to the sampling policy for continuous pairs.";);
 
 #[cfg(test)]
 mod tests {

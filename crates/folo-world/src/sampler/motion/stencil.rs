@@ -3,61 +3,22 @@
 
 pub(super) type Rgb = [f32; 3];
 
-#[inline]
-fn read(frame: &[f32], area: usize, i: usize) -> Rgb {
-    [frame[i], frame[i + area], frame[i + 2 * area]]
+crate::short_fns! {
+    #[inline] fn read(frame: &[f32], area: usize, i: usize) -> Rgb => [frame[i], frame[i + area], frame[i + 2 * area]];
+    #[inline] fn sub(a: Rgb, b: Rgb) -> Rgb => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    #[inline] fn shift(a: Rgb, b: Rgb, t: f32) -> Rgb => [a[0] + t * b[0], a[1] + t * b[1], a[2] + t * b[2]];
+    #[inline] fn scale(a: Rgb, t: f32) -> Rgb => a.map(|v| v * t);
+    #[inline] fn dot(a: Rgb, b: Rgb) -> f32 => (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / 3.;
+    #[inline] fn energy(a: Rgb) -> f32 => dot(a, a);
+    fn agreement(a: Rgb, b: Rgb) -> f32 => 2. * dot(a, b) / (0.0004 + energy(a) + energy(b));
+    fn log_rms(e: f32) -> f32 => (1. + 64. * e.sqrt()).ln();
+    fn limit(a: Rgb, radius: f32) -> Rgb => scale(a, radius / (radius * radius + energy(a)).sqrt());
+    fn mean(c: Rgb) -> f32 => (c[0] + c[1] + c[2]) / 3.;
+    fn chroma(c: Rgb) -> f32 => log_rms(energy(sub(c, [mean(c); 3])));
 }
 
-#[inline]
-fn sub(a: Rgb, b: Rgb) -> Rgb {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn shift(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    [a[0] + t * b[0], a[1] + t * b[1], a[2] + t * b[2]]
-}
-
-#[inline]
-fn scale(a: Rgb, t: f32) -> Rgb {
-    a.map(|v| v * t)
-}
-
-#[inline]
-fn dot(a: Rgb, b: Rgb) -> f32 {
-    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / 3.
-}
-
-#[inline]
-fn energy(a: Rgb) -> f32 {
-    dot(a, a)
-}
-
-fn agreement(a: Rgb, b: Rgb) -> f32 {
-    2. * dot(a, b) / (0.0004 + energy(a) + energy(b))
-}
-
-fn log_rms(e: f32) -> f32 {
-    (1. + 64. * e.sqrt()).ln()
-}
-
-fn limit(a: Rgb, radius: f32) -> Rgb {
-    scale(a, radius / (radius * radius + energy(a)).sqrt())
-}
-
-fn mean(c: Rgb) -> f32 {
-    (c[0] + c[1] + c[2]) / 3.
-}
-
-fn chroma(c: Rgb) -> f32 {
-    log_rms(energy(sub(c, [mean(c); 3])))
-}
-
-pub(super) struct Patch {
-    pub(super) features: [f32; 32],
-    pub(super) directions: [Rgb; 8],
-    pub(super) proposal: Rgb,
-    pub(super) prior: Rgb,
+crate::pub_structs! {
+    pub(super) struct Patch { pub(super) features: [f32; 32], pub(super) directions: [Rgb; 8], pub(super) proposal: Rgb, pub(super) prior: Rgb, }
 }
 
 /// The current image is a clipped prediction. Neither history frame is mutated.

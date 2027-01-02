@@ -36,12 +36,9 @@ const MAX_DIT_MHC_STREAMS: usize = 8;
 /// Maximum `loop_steps` permitted for [`folo_nn::LoopedStepModulator`] in [`DiTWorldConfig`].
 const MAX_DIT_LOOP_STEPS: usize = 8;
 
-fn default_loop_steps() -> usize {
-    1
-}
-
-fn is_one_usize(v: &usize) -> bool {
-    *v == 1
+crate::short_fns! {
+    fn default_loop_steps() -> usize => 1;
+    fn is_one_usize(v: &usize) -> bool => *v == 1;
 }
 
 /// Maximum total parameter elements permitted for a single [`super::DiTWorldModel`] instance so
@@ -90,18 +87,9 @@ folo_data::data_enums! {
 }
 
 impl DiTScale {
-    const fn spec_tuple(self) -> (&'static str, WorldScale, usize, usize, usize) {
-        match self {
-            Self::TinyTest => ("folo-dit-tiny", WorldScale::TinyTest, 128, 2, 4),
-            Self::Nano => ("folo-dit-n", WorldScale::Nano, 256, 6, 4),
-            Self::Small => ("folo-dit-s", WorldScale::Small, 384, 8, 6),
-            Self::Medium => ("folo-dit-m", WorldScale::Medium, 512, 12, 8),
-        }
-    }
-
-    /// Canonical architecture identifier.
-    pub const fn as_str(self) -> &'static str {
-        self.spec_tuple().0
+    crate::short_fns! {
+        const fn spec_tuple(self) -> (&'static str, WorldScale, usize, usize, usize) => { match self { Self::TinyTest => ("folo-dit-tiny", WorldScale::TinyTest, 128, 2, 4), Self::Nano => ("folo-dit-n", WorldScale::Nano, 256, 6, 4), Self::Small => ("folo-dit-s", WorldScale::Small, 384, 8, 6), Self::Medium => ("folo-dit-m", WorldScale::Medium, 512, 12, 8), } };
+        pub const fn as_str(self) -> &'static str => self.spec_tuple().0 => "Canonical architecture identifier.";
     }
 
     /// Parse a scale name (`"tiny"`, `"folo-dit-tiny"`, `"n"`, `"folo-dit-n"`, etc.).
@@ -117,29 +105,12 @@ impl DiTScale {
         }
     }
 
-    /// Corresponding [`WorldScale`] stored inside [`DiTWorldConfig::base`].
-    pub const fn to_world_scale(self) -> WorldScale {
-        self.spec_tuple().1
-    }
-
-    /// Token embedding width `D` for this preset.
-    pub const fn embed_dim(self) -> usize {
-        self.spec_tuple().2
-    }
-
-    /// Number of [`super::DiTBlock`] layers for this preset.
-    pub const fn depth(self) -> usize {
-        self.spec_tuple().3
-    }
-
-    /// Number of attention heads for this preset (`embed_dim / num_heads` is divisible by 4).
-    pub const fn num_heads(self) -> usize {
-        self.spec_tuple().4
-    }
-
-    /// Default spatial patch size (`2` for all presets).
-    pub const fn default_patch_size(self) -> usize {
-        2
+    crate::short_fns! {
+        pub const fn to_world_scale(self) -> WorldScale => self.spec_tuple().1 => "Corresponding [`WorldScale`] stored inside [`DiTWorldConfig::base`].";
+        pub const fn embed_dim(self) -> usize => self.spec_tuple().2 => "Token embedding width `D` for this preset.";
+        pub const fn depth(self) -> usize => self.spec_tuple().3 => "Number of [`super::DiTBlock`] layers for this preset.";
+        pub const fn num_heads(self) -> usize => self.spec_tuple().4 => "Number of attention heads for this preset (`embed_dim / num_heads` is divisible by 4).";
+        pub const fn default_patch_size(self) -> usize => 2 => "Default spatial patch size (`2` for all presets).";
     }
 }
 
@@ -167,11 +138,7 @@ folo_data::data_structs! {
     }
 }
 
-impl Default for DiTWorldConfig {
-    fn default() -> Self {
-        Self::from_scale(DiTScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 })
-    }
-}
+crate::impl_default!(DiTWorldConfig => Self::from_scale(DiTScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 }););
 
 impl DiTWorldConfig {
     /// Construct a [`DiTWorldConfig`] from a named [`DiTScale`] preset, nominal RGB `image_size`,
@@ -199,52 +166,12 @@ impl DiTWorldConfig {
         .with_patch_size(patch_size)
     }
 
-    /// Set the spatial patch size `patch_size >= 1` and grow `base.max_grid_hw` if needed so the
-    /// nominal `image_size` patch grid fits inside the precomputed `RoPE2d` table.
-    pub fn with_patch_size(mut self, patch_size: usize) -> Self {
-        self.patch_size = patch_size;
-        if patch_size > 0 {
-            let need_patch_grid =
-                (self.base.image_size[0].max(self.base.image_size[1]) as usize).div_ceil(patch_size);
-            self.base.max_grid_hw = self.base.max_grid_hw.max(need_patch_grid);
-        }
-        self
-    }
-
-    /// Configure this model to operate in a [`crate::SpatialCodec`] latent space with
-    /// `latent_channels` channels per frame (sets `base.latent_space = true`).
-    pub fn with_latent_channels(mut self, latent_channels: usize) -> Self {
-        self.base = self.base.with_latent_channels(latent_channels);
-        self
-    }
-
-    /// Override transformer dimensions (`embed_dim`, `depth`, `num_heads`).
-    pub fn with_dims(mut self, embed_dim: usize, depth: usize, num_heads: usize) -> Self {
-        self.embed_dim = embed_dim;
-        self.depth = depth;
-        self.num_heads = num_heads;
-        self
-    }
-
-    /// Computed SwiGLU inner hidden width (`round_multiple_of_8(embed_dim * mlp_ratio)`, min `8`).
-    pub fn ffn_hidden_dim(&self) -> usize {
-        let raw = ((self.embed_dim as f64) * (self.mlp_ratio as f64)).round();
-        let rounded = (((raw.max(8.0) as usize).saturating_add(4)) / 8) * 8;
-        rounded.max(8)
-    }
-
-    /// Sinusoidal embedding width fed into [`crate::CondEmbed`] (always even and `>= 2`).
-    pub const fn time_dim(&self) -> usize {
-        let half = self.embed_dim / 2;
-        let clamped = if half < 16 {
-            if self.embed_dim < 16 { self.embed_dim } else { 16 }
-        } else if half > 128 {
-            128
-        } else {
-            half
-        };
-        let even = clamped & !1;
-        if even < 2 { 2 } else { even }
+    crate::short_fns! {
+        pub fn with_patch_size(mut self, patch_size: usize) -> Self => { self.patch_size = patch_size; if patch_size > 0 { let need_patch_grid = (self.base.image_size[0].max(self.base.image_size[1]) as usize).div_ceil(patch_size); self.base.max_grid_hw = self.base.max_grid_hw.max(need_patch_grid); } self } => "Set the spatial patch size `patch_size >= 1` and grow `base.max_grid_hw` if needed so the\nnominal `image_size` patch grid fits inside the precomputed `RoPE2d` table.";
+        pub fn with_latent_channels(mut self, latent_channels: usize) -> Self => { self.base = self.base.with_latent_channels(latent_channels); self } => "Configure this model to operate in a [`crate::SpatialCodec`] latent space with\n`latent_channels` channels per frame (sets `base.latent_space = true`).";
+        pub fn with_dims(mut self, embed_dim: usize, depth: usize, num_heads: usize) -> Self => { self.embed_dim = embed_dim; self.depth = depth; self.num_heads = num_heads; self } => "Override transformer dimensions (`embed_dim`, `depth`, `num_heads`).";
+        pub fn ffn_hidden_dim(&self) -> usize => { let raw = ((self.embed_dim as f64) * (self.mlp_ratio as f64)).round(); let rounded = (((raw.max(8.0) as usize).saturating_add(4)) / 8) * 8; rounded.max(8) } => "Computed SwiGLU inner hidden width (`round_multiple_of_8(embed_dim * mlp_ratio)`, min `8`).";
+        pub const fn time_dim(&self) -> usize => { let half = self.embed_dim / 2; let clamped = if half < 16 { if self.embed_dim < 16 { self.embed_dim } else { 16 } } else if half > 128 { 128 } else { half }; let even = clamped & !1; if even < 2 { 2 } else { even } } => "Sinusoidal embedding width fed into [`crate::CondEmbed`] (always even and `>= 2`).";
     }
 
     /// True if `self` and `other` define identical architecture, tensors, and conditioning

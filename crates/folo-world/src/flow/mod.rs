@@ -35,55 +35,30 @@ folo_data::data_structs! {
     }
 }
 
-/// On-device scalar loss tensors produced by
-/// [`FlowObjective::compute_loss_tensors_with_memory_and_teacher`], allowing multi-step BPTT
-/// unrolls to defer host readback until after the full unroll completes.
-#[derive(Debug, Clone)]
-pub(crate) struct FlowLossTensors {
-    pub(crate) total: Tensor,
-    pub(crate) velocity: Tensor,
-    pub(crate) reward: Option<Tensor>,
-    pub(crate) done: Option<Tensor>,
-    pub(crate) shortcut: Option<Tensor>,
-    pub(crate) meanflow: Option<Tensor>,
-}
-
-impl FlowLossTensors {
-    /// Pack `[total, velocity, reward, done, shortcut, meanflow]` for one readback.
-    pub(crate) fn pack_scalars(&self) -> Result<PackedScalars<6>> {
-        PackedScalars::new([
-            Some(&self.total),
-            Some(&self.velocity),
-            self.reward.as_ref(),
-            self.done.as_ref(),
-            self.shortcut.as_ref(),
-            self.meanflow.as_ref(),
-        ])
+crate::pub_structs! {
+    #[doc = "On-device scalar loss tensors produced by\n[`FlowObjective::compute_loss_tensors_with_memory_and_teacher`], allowing multi-step BPTT\nunrolls to defer host readback until after the full unroll completes."]
+    #[derive(Debug, Clone)]
+    pub(crate) struct FlowLossTensors {
+        pub(crate) total: Tensor, pub(crate) velocity: Tensor, pub(crate) reward: Option<Tensor>, pub(crate) done: Option<Tensor>,
+        pub(crate) shortcut: Option<Tensor>, pub(crate) meanflow: Option<Tensor>,
     }
 }
 
-/// Borrow the noisy context, target and conditioning inputs for consistency training.
-pub(super) struct ConsistencyInputs<'a> {
-    pub x1_f32: &'a Tensor,
-    pub z0: &'a Tensor,
-    pub ctx_noisy: &'a Tensor,
-    pub tau_dev: &'a Tensor,
-    pub action_in: &'a Tensor,
-    pub memory: Option<&'a Tensor>,
-    pub batch: usize,
-    pub device: Device,
+impl FlowLossTensors {
+    crate::short_fns!(pub(crate) fn pack_scalars(&self) -> Result<PackedScalars<6>> => PackedScalars::new([ Some(&self.total), Some(&self.velocity), self.reward.as_ref(), self.done.as_ref(), self.shortcut.as_ref(), self.meanflow.as_ref(), ]) => "Pack `[total, velocity, reward, done, shortcut, meanflow]` for one readback.";);
 }
 
-/// Inputs for the selected batch prefix, with detached memory for the teacher.
-pub(super) struct ConsistencySlice {
-    pub k: usize,
-    pub x1: Tensor,
-    pub z0: Tensor,
-    pub ctx: Tensor,
-    pub tau: Tensor,
-    pub act: Tensor,
-    pub mem_det: Option<Tensor>,
-    pub mem: Option<Tensor>,
+crate::pub_structs! {
+    /// Borrow the noisy context, target and conditioning inputs for consistency training.
+    pub(super) struct ConsistencyInputs<'a> {
+        pub x1_f32: &'a Tensor, pub z0: &'a Tensor, pub ctx_noisy: &'a Tensor, pub tau_dev: &'a Tensor, pub action_in: &'a Tensor,
+        pub memory: Option<&'a Tensor>, pub batch: usize, pub device: Device,
+    }
+    /// Inputs for the selected batch prefix, with detached memory for the teacher.
+    pub(super) struct ConsistencySlice {
+        pub k: usize, pub x1: Tensor, pub z0: Tensor, pub ctx: Tensor, pub tau: Tensor, pub act: Tensor, pub mem_det: Option<Tensor>,
+        pub mem: Option<Tensor>,
+    }
 }
 
 impl ConsistencySlice {
@@ -168,44 +143,10 @@ pub fn sample_flow_times(batch: usize, mean: f32, std: f32, zero_prob: f32, rng:
     times
 }
 
-/// Sample per-example noise levels. A selected row consumes noise even if its draw rounds to zero.
-#[doc(hidden)]
-pub fn sample_context_levels(batch: usize, probability: f32, cap: f32, rng: &mut Rng) -> (Vec<f32>, bool) {
-    let mut levels = vec![0.0; batch];
-    let mut selected = false;
-    if probability > 0.0 && cap > 0.0 {
-        for level in &mut levels {
-            if rng.next_f32() < probability {
-                *level = rng.uniform(0.0, cap);
-                selected = true;
-            }
-        }
-    }
-    (levels, selected)
-}
-
-/// Mix an F32 context with Gaussian noise using one level per batch row.
-#[doc(hidden)]
-pub fn mix_context_noise(
-    context: Tensor,
-    levels: &Tensor,
-    selected: bool,
-    rng: &mut Rng,
-) -> folo_core::Result<Tensor> {
-    if !selected {
-        return Ok(context);
-    }
-    let noise = Tensor::randn_on(context.dims(), 0.0, 1.0, DType::F32, levels.device(), rng)?;
-    let tau = levels.reshape([levels.numel(), 1, 1, 1])?;
-    tau.rsub_scalar(1.0)?.mul(&context)?.add(&tau.mul(&noise)?)
-}
-
-/// Interpolate initial noise and clean targets at the sampled per-example times.
-pub(super) fn lerp_x_t(z0: &Tensor, x1: &Tensor, t: &Tensor, batch: usize) -> Result<(Tensor, Tensor)> {
-    let t_4d = t.reshape([batch, 1, 1, 1])?;
-    let one_minus_t = t_4d.rsub_scalar(1.0)?;
-    let x_t = one_minus_t.mul(z0)?.add(&t_4d.mul(x1)?)?;
-    Ok((x_t, one_minus_t))
+crate::short_fns! {
+    #[doc(hidden)] pub fn sample_context_levels(batch: usize, probability: f32, cap: f32, rng: &mut Rng) -> (Vec<f32>, bool) => { let mut levels = vec![0.0; batch]; let mut selected = false; if probability > 0.0 && cap > 0.0 { for level in &mut levels { if rng.next_f32() < probability { *level = rng.uniform(0.0, cap); selected = true; } } } (levels, selected) } => "Sample per-example noise levels. A selected row consumes noise even if its draw rounds to zero.";
+    #[doc(hidden)] pub fn mix_context_noise( context: Tensor, levels: &Tensor, selected: bool, rng: &mut Rng, ) -> folo_core::Result<Tensor> => { if !selected { return Ok(context); } let noise = Tensor::randn_on(context.dims(), 0.0, 1.0, DType::F32, levels.device(), rng)?; let tau = levels.reshape([levels.numel(), 1, 1, 1])?; tau.rsub_scalar(1.0)?.mul(&context)?.add(&tau.mul(&noise)?) } => "Mix an F32 context with Gaussian noise using one level per batch row.";
+    pub(super) fn lerp_x_t(z0: &Tensor, x1: &Tensor, t: &Tensor, batch: usize) -> Result<(Tensor, Tensor)> => { let t_4d = t.reshape([batch, 1, 1, 1])?; let one_minus_t = t_4d.rsub_scalar(1.0)?; let x_t = one_minus_t.mul(z0)?.add(&t_4d.mul(x1)?)?; Ok((x_t, one_minus_t)) } => "Interpolate initial noise and clean targets at the sampled per-example times.";
 }
 
 /// Linear Rectified Flow training objective.
@@ -215,15 +156,9 @@ pub struct FlowObjective {
 }
 
 impl FlowObjective {
-    /// Validate `config` and construct a [`FlowObjective`].
-    pub fn new(config: FlowObjectiveConfig) -> Result<Self> {
-        config.validate()?;
-        Ok(Self { config })
-    }
-
-    /// Objective configuration.
-    pub fn config(&self) -> &FlowObjectiveConfig {
-        &self.config
+    crate::short_fns! {
+        pub fn new(config: FlowObjectiveConfig) -> Result<Self> => { config.validate()?; Ok(Self { config }) } => "Validate `config` and construct a [`FlowObjective`].";
+        pub fn config(&self) -> &FlowObjectiveConfig => &self.config => "Objective configuration.";
     }
 
     /// Compute one Rectified Flow training loss batch:
@@ -503,29 +438,11 @@ impl FlowObjective {
     }
 }
 
-fn add_consistency_mse(
-    total: &mut Tensor,
-    pair: Option<(Tensor, Tensor)>,
-    weight: f32,
-) -> Result<Option<Tensor>> {
-    let Some((pred, target)) = pair else { return Ok(None) };
-    let loss = match_dtype(&pred, DType::F32)?.sub(&target)?.square()?.mean_all()?;
-    *total = total.add(&loss.mul_scalar(weight)?)?;
-    Ok(Some(loss))
-}
-
-fn reduce_aux_loss(per_sample: Tensor, low_t_weighting: bool, weight: &Tensor) -> Result<Tensor> {
-    Ok(if low_t_weighting { per_sample.mul(weight)?.mean_all()? } else { per_sample.mean_all()? })
-}
-
-/// Zero-anchored smooth Charbonnier / Pseudo-Huber L1 loss `mean(sqrt(sq + eps^2) - eps)`.
-pub(crate) fn charbonnier_mean_from_sq(sq: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> {
-    Ok(sq.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?)
-}
-
-/// Zero-anchored smooth Charbonnier L1 loss over raw error `err`.
-pub(crate) fn charbonnier_mean(err: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> {
-    charbonnier_mean_from_sq(&err.square()?, eps, eps_sq)
+crate::short_fns! {
+    fn add_consistency_mse( total: &mut Tensor, pair: Option<(Tensor, Tensor)>, weight: f32, ) -> Result<Option<Tensor>> => { let Some((pred, target)) = pair else { return Ok(None) }; let loss = match_dtype(&pred, DType::F32)?.sub(&target)?.square()?.mean_all()?; *total = total.add(&loss.mul_scalar(weight)?)?; Ok(Some(loss)) };
+    fn reduce_aux_loss(per_sample: Tensor, low_t_weighting: bool, weight: &Tensor) -> Result<Tensor> => Ok(if low_t_weighting { per_sample.mul(weight)?.mean_all()? } else { per_sample.mean_all()? });
+    pub(crate) fn charbonnier_mean_from_sq(sq: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> => Ok(sq.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?) => "Zero-anchored smooth Charbonnier / Pseudo-Huber L1 loss `mean(sqrt(sq + eps^2) - eps)`.";
+    pub(crate) fn charbonnier_mean(err: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> => charbonnier_mean_from_sq(&err.square()?, eps, eps_sq) => "Zero-anchored smooth Charbonnier L1 loss over raw error `err`.";
 }
 
 /// Edge-preserving spatial-gradient MSE loss on linear finite differences
@@ -542,24 +459,7 @@ fn spatial_gradient_mse(x1_err: &Tensor, h: usize, w: usize) -> Result<Tensor> {
     }
 }
 
-fn apply_cfg_dropout(
-    action: &Tensor,
-    cfg: &WorldActionConfig,
-    batch: usize,
-    context_len: usize,
-    drop_prob: f32,
-    device: Device,
-    rng: &mut Rng,
-) -> Result<Tensor> {
-    if drop_prob <= 0.0 {
-        return Ok(action.clone());
-    }
-    let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
-    if !dropped.iter().any(|&d| d) {
-        return Ok(action.clone());
-    }
-    mask_cfg_actions(action, cfg, context_len, &dropped, device)
-}
+crate::short_fns!(fn apply_cfg_dropout( action: &Tensor, cfg: &WorldActionConfig, batch: usize, context_len: usize, drop_prob: f32, device: Device, rng: &mut Rng, ) -> Result<Tensor> => { if drop_prob <= 0.0 { return Ok(action.clone()); } let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect(); if !dropped.iter().any(|&d| d) { return Ok(action.clone()); } mask_cfg_actions(action, cfg, context_len, &dropped, device) };);
 
 /// Apply a per-example classifier-free guidance mask to an action or its complete history.
 #[doc(hidden)]

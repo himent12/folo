@@ -45,16 +45,7 @@ use super::{
     can_use_one_step_prior_shortcut, encode_neck_and_scene,
 };
 
-pub(super) fn make_t0_tau(
-    context_noise_level: f32,
-    dtype: DType,
-    device: Device,
-) -> Result<(Tensor, Tensor)> {
-    let t0 = Tensor::zeros_with([1], dtype, device)?;
-    let tau_v = if context_noise_level == 0.0 { 0.0 } else { context_noise_level };
-    let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
-    Ok((t0, tau))
-}
+crate::short_fns!(pub(super) fn make_t0_tau( context_noise_level: f32, dtype: DType, device: Device, ) -> Result<(Tensor, Tensor)> => { let t0 = Tensor::zeros_with([1], dtype, device)?; let tau_v = if context_noise_level == 0.0 { 0.0 } else { context_noise_level }; let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?; Ok((t0, tau)) };);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_prior_step<M: OmniModel>(

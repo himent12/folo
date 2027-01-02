@@ -37,13 +37,4 @@ unsafe fn load_two(lo: *const u8, hi: *const u8) -> std::arch::x86_64::__m128i {
     _mm_castpd_si128(_mm_set_pd(hi, lo))
 }
 
-/// Blends one pixel from its neighbours: top left, top right, bottom left, bottom right.
-#[inline(always)]
-pub(crate) fn bilerp_px(c: [[u8; 3]; 4], wx: u32, wy: u32) -> [u8; 3] {
-    let (iwx, iwy) = (WONE - wx, WONE - wy);
-    std::array::from_fn(|ch| {
-        let t = c[0][ch] as u32 * iwx + c[1][ch] as u32 * wx;
-        let u = c[2][ch] as u32 * iwx + c[3][ch] as u32 * wx;
-        ((t * iwy + u * wy + ROUND) >> SHIFT) as u8
-    })
-}
+crate::short_fns!(#[inline(always)] pub(crate) fn bilerp_px(c: [[u8; 3]; 4], wx: u32, wy: u32) -> [u8; 3] => { let (iwx, iwy) = (WONE - wx, WONE - wy); std::array::from_fn(|ch| { let t = c[0][ch] as u32 * iwx + c[1][ch] as u32 * wx; let u = c[2][ch] as u32 * iwx + c[3][ch] as u32 * wx; ((t * iwy + u * wy + ROUND) >> SHIFT) as u8 }) } => "Blends one pixel from its neighbours: top left, top right, bottom left, bottom right.";);

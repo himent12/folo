@@ -22,9 +22,8 @@ use crate::engine::{cast_dtype_device, to_cpu_f32_vec};
 use crate::error::{Result, bail_omni, check_mul_usize, ensure_omni};
 use crate::model::FoloOmniModel;
 
-struct QualifiedValEpisode {
-    ep: usize,
-    trans: EpisodeTransitions,
+crate::pub_structs! {
+    struct QualifiedValEpisode { ep: usize, trans: EpisodeTransitions, }
 }
 
 impl OmniTrainer {

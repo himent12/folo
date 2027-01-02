@@ -38,22 +38,11 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     (stat.f_bavail as u64).checked_mul(block)
 }
 
-/// Bytes this user can still write to the drive that holds the folder `dir`, or `None` if the system does not say.
-#[cfg(not(any(windows, unix)))]
-pub fn free_space(_dir: &Path) -> Option<u64> {
-    None
-}
+crate::short_fns!(#[cfg(not(any(windows, unix)))] pub fn free_space(_dir: &Path) -> Option<u64> => None => "Bytes this user can still write to the drive that holds the folder `dir`, or `None` if the system does not say.";);
 
 #[cfg(all(test, any(windows, unix)))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn free_space_is_known_for_short_and_long_paths() {
-        let dir = folo_test_support::TestDir::new("free-space");
-        let long = dir.join("a".repeat(150)).join("b".repeat(150));
-        assert_eq!(free_space(&long), None);
-        std::fs::create_dir_all(&long).unwrap();
-        assert!(free_space(&dir).unwrap() > 0 && free_space(&long).unwrap() > 0);
-    }
+    crate::short_fns!(#[test] fn free_space_is_known_for_short_and_long_paths() => { let dir = folo_test_support::TestDir::new("free-space"); let long = dir.join("a".repeat(150)).join("b".repeat(150)); assert_eq!(free_space(&long), None); std::fs::create_dir_all(&long).unwrap(); assert!(free_space(&dir).unwrap() > 0 && free_space(&long).unwrap() > 0); };);
 }

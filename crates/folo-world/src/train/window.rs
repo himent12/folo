@@ -87,35 +87,20 @@ mod tests {
     use folo_core::{DType, Device};
     use folo_nn::optim::GradSource;
 
-    fn on(values: &[f32], dev: Device) -> Tensor {
-        Tensor::from_slice(values, [values.len()]).unwrap().to_device(dev).unwrap()
-    }
-
-    fn host(t: &Tensor) -> Vec<f32> {
-        t.detach().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
+    crate::short_fns! {
+        fn on(values: &[f32], dev: Device) -> Tensor => Tensor::from_slice(values, [values.len()]).unwrap().to_device(dev).unwrap();
+        fn host(t: &Tensor) -> Vec<f32> => t.detach().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
     }
 
     /// Two parameters and the loss `mean((a * x)^2) + sum(sqrt(b)) * y`.
     struct Problem([Tensor; 2]);
 
     impl Problem {
-        fn new(dev: Device, b: f32) -> Self {
-            Self([on(&[0.5, -1.25, 2.0], dev).requires_grad_(), on(&[b, 4.0], dev).requires_grad_()])
-        }
-
-        fn loss(&self, x: f32, y: f32) -> (Tensor, Tensor) {
-            let [a, b] = &self.0;
-            let square = a.mul_scalar(x).unwrap().square().unwrap().mean_all().unwrap();
-            let root = b.sqrt().unwrap().sum_all().unwrap().mul_scalar(y).unwrap();
-            (square.add(&root).unwrap(), square)
-        }
-
-        fn acc(&self) -> GradAccumulator {
-            GradAccumulator::new(&self.0)
-        }
-
-        fn grads(&self, acc: &GradAccumulator) -> Vec<Vec<f32>> {
-            self.0.iter().map(|p| acc.grad(p).map(host).unwrap_or_default()).collect()
+        crate::short_fns! {
+            fn new(dev: Device, b: f32) -> Self => Self([on(&[0.5, -1.25, 2.0], dev).requires_grad_(), on(&[b, 4.0], dev).requires_grad_()]);
+            fn loss(&self, x: f32, y: f32) -> (Tensor, Tensor) => { let [a, b] = &self.0; let square = a.mul_scalar(x).unwrap().square().unwrap().mean_all().unwrap(); let root = b.sqrt().unwrap().sum_all().unwrap().mul_scalar(y).unwrap(); (square.add(&root).unwrap(), square) };
+            fn acc(&self) -> GradAccumulator => GradAccumulator::new(&self.0);
+            fn grads(&self, acc: &GradAccumulator) -> Vec<Vec<f32>> => self.0.iter().map(|p| acc.grad(p).map(host).unwrap_or_default()).collect();
         }
     }
 

@@ -22,55 +22,24 @@ const HAZARD_RGB: [u8; 3] = [245, 215, 35];
 const TRACK_SAMPLES: usize = 72;
 const NUM_GATES: usize = 6;
 
-#[derive(Clone, Copy, Default)]
-struct TrackParams {
-    cx: f32,
-    cy: f32,
-    rx: f32,
-    ry: f32,
-    wobble2: f32,
-    wobble3: f32,
-    phase: f32,
-    half_width: f32,
+crate::pub_structs! {
+    #[derive(Clone, Copy, Default)]
+    struct TrackParams { cx: f32, cy: f32, rx: f32, ry: f32, wobble2: f32, wobble3: f32, phase: f32, half_width: f32, }
 }
 
 impl TrackParams {
-    fn eval(&self, theta: f32) -> [f32; 2] {
-        let (s1, c1) = math::sin_cos(theta);
-        let (s2, c2) = math::sin_cos(2.0 * theta + self.phase);
-        let (s3, _) = math::sin_cos(3.0 * theta - self.phase * 0.5);
-        let rx = self.rx * (1.0 + self.wobble2 * c2 + self.wobble3 * s3);
-        let ry = self.ry * (1.0 + self.wobble2 * s2);
-        [self.cx + rx * c1, self.cy + ry * s1]
-    }
-
-    fn tangent(&self, theta: f32) -> [f32; 2] {
-        let eps = 0.02;
-        let a = self.eval(theta - eps);
-        let b = self.eval(theta + eps);
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = (dx * dx + dy * dy).sqrt().max(1e-4);
-        [dx / len, dy / len]
+    crate::short_fns! {
+        fn eval(&self, theta: f32) -> [f32; 2] => { let (s1, c1) = math::sin_cos(theta); let (s2, c2) = math::sin_cos(2.0 * theta + self.phase); let (s3, _) = math::sin_cos(3.0 * theta - self.phase * 0.5); let rx = self.rx * (1.0 + self.wobble2 * c2 + self.wobble3 * s3); let ry = self.ry * (1.0 + self.wobble2 * s2); [self.cx + rx * c1, self.cy + ry * s1] };
+        fn tangent(&self, theta: f32) -> [f32; 2] => { let eps = 0.02; let a = self.eval(theta - eps); let b = self.eval(theta + eps); let (dx, dy) = (b[0] - a[0], b[1] - a[1]); let len = (dx * dx + dy * dy).sqrt().max(1e-4); [dx / len, dy / len] };
     }
 }
 
-#[derive(Clone, Default)]
-struct DriveState {
-    track: TrackParams,
-    centerline: Vec<[f32; 2]>,
-    car_x: f32,
-    car_y: f32,
-    car_heading: f32,
-    car_speed: f32,
-    car_r: f32,
-    gates: Vec<[f32; 2]>,
-    next_gate: usize,
-    hazard_theta: f32,
-    hazard_x: f32,
-    hazard_y: f32,
-    hazard_vx: f32,
-    hazard_vy: f32,
-    hazard_r: f32,
+crate::pub_structs! {
+    #[derive(Clone, Default)]
+    struct DriveState {
+        track: TrackParams, centerline: Vec<[f32; 2]>, car_x: f32, car_y: f32, car_heading: f32, car_speed: f32, car_r: f32,
+        gates: Vec<[f32; 2]>, next_gate: usize, hazard_theta: f32, hazard_x: f32, hazard_y: f32, hazard_vx: f32, hazard_vy: f32, hazard_r: f32,
+    }
 }
 
 define_env!(
@@ -80,19 +49,7 @@ define_env!(
 );
 
 impl DriveEnv {
-    fn dist_to_centerline(&self, x: f32, y: f32) -> f32 {
-        let mut best_d2 = f32::MAX;
-        let cl = &self.s.centerline;
-        let n = cl.len();
-        for i in 0..n {
-            let (a, b) = (cl[i], cl[(i + 1) % n]);
-            let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
-            let t = (((x - a[0]) * ex + (y - a[1]) * ey) / (ex * ex + ey * ey).max(1e-6)).clamp(0.0, 1.0);
-            let (px, py) = (a[0] + ex * t, a[1] + ey * t);
-            best_d2 = best_d2.min((x - px) * (x - px) + (y - py) * (y - py));
-        }
-        best_d2.sqrt()
-    }
+    crate::short_fns!(fn dist_to_centerline(&self, x: f32, y: f32) -> f32 => { let mut best_d2 = f32::MAX; let cl = &self.s.centerline; let n = cl.len(); for i in 0..n { let (a, b) = (cl[i], cl[(i + 1) % n]); let (ex, ey) = (b[0] - a[0], b[1] - a[1]); let t = (((x - a[0]) * ex + (y - a[1]) * ey) / (ex * ex + ey * ey).max(1e-6)).clamp(0.0, 1.0); let (px, py) = (a[0] + ex * t, a[1] + ey * t); best_d2 = best_d2.min((x - px) * (x - px) + (y - py) * (y - py)); } best_d2.sqrt() };);
 
     fn build_bg_cache(&mut self) {
         let (w, h) = self.base.res_usize();
@@ -121,12 +78,7 @@ impl DriveEnv {
     }
 }
 
-fn rotated_rect(cx: f32, cy: f32, half_len: f32, half_wid: f32, heading: f32) -> Prim {
-    let (s, c) = math::sin_cos(heading);
-    let corners =
-        [[half_len, -half_wid], [half_len, half_wid], [-half_len, half_wid], [-half_len, -half_wid]];
-    Prim::Poly(corners.iter().map(|p| [cx + p[0] * c - p[1] * s, cy + p[0] * s + p[1] * c]).collect())
-}
+crate::short_fns!(fn rotated_rect(cx: f32, cy: f32, half_len: f32, half_wid: f32, heading: f32) -> Prim => { let (s, c) = math::sin_cos(heading); let corners = [[half_len, -half_wid], [half_len, half_wid], [-half_len, half_wid], [-half_len, -half_wid]]; Prim::Poly(corners.iter().map(|p| [cx + p[0] * c - p[1] * s, cy + p[0] * s + p[1] * c]).collect()) };);
 
 impl Environment for DriveEnv {
     impl_env_common!("drive", disc: ["coast", "accel", "brake", "left", "right"], cont: ["steer", "throttle"]);

@@ -2,33 +2,19 @@
 
 use thiserror::Error;
 
-/// Unified error type returned by `folo-omni` constructors, forward passes, and `.folo` IO.
-#[derive(Debug, Error)]
-pub enum OmniError {
-    /// Core tensor / kernel / autograd error.
-    #[error("core: {0}")]
-    Core(#[from] folo_core::Error),
-    /// Neural network layer / `.folo` container error.
-    #[error("nn: {0}")]
-    Nn(#[from] folo_nn::Error),
-    /// Dataset / image error.
-    #[error("data: {0}")]
-    Data(#[from] folo_data::DataError),
-    /// Vision detection / decoding / NMS error.
-    #[error("vision: {0}")]
-    Vision(#[from] folo_vision::Error),
-    /// World model / codec / rollout error.
-    #[error("world: {0}")]
-    World(#[from] folo_world::WorldError),
-    /// Invalid configuration, tensor shape, or metadata invariant.
-    #[error("invalid: {0}")]
-    Invalid(String),
-    /// Host I/O error.
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    /// Operation stopped early by caller cancellation.
-    #[error("stopped")]
-    Stopped,
+crate::pub_enums! {
+    /// Unified error type returned by `folo-omni` constructors, forward passes, and `.folo` IO.
+    #[derive(Debug, Error)]
+    pub enum OmniError {
+        #[error("core: {0}")] Core(#[from] folo_core::Error) => "Core tensor / kernel / autograd error.",
+        #[error("nn: {0}")] Nn(#[from] folo_nn::Error) => "Neural network layer / `.folo` container error.",
+        #[error("data: {0}")] Data(#[from] folo_data::DataError) => "Dataset / image error.",
+        #[error("vision: {0}")] Vision(#[from] folo_vision::Error) => "Vision detection / decoding / NMS error.",
+        #[error("world: {0}")] World(#[from] folo_world::WorldError) => "World model / codec / rollout error.",
+        #[error("invalid: {0}")] Invalid(String) => "Invalid configuration, tensor shape, or metadata invariant.",
+        #[error("io: {0}")] Io(#[from] std::io::Error) => "Host I/O error.",
+        #[error("stopped")] Stopped => "Operation stopped early by caller cancellation.",
+    }
 }
 
 /// Convenience result alias for `folo-omni`.
@@ -112,13 +98,7 @@ macro_rules! check_fields {
 
 pub(crate) use {bail_omni, check_fields, ensure_omni};
 
-/// Convert a [`folo_world::WorldError`] into [`OmniError`], preserving [`OmniError::Invalid`].
-pub(crate) fn world_to_omni_err(err: folo_world::WorldError) -> OmniError {
-    match err {
-        folo_world::WorldError::Invalid(msg) => OmniError::Invalid(msg),
-        other => other.into(),
-    }
-}
+crate::short_fns!(pub(crate) fn world_to_omni_err(err: folo_world::WorldError) -> OmniError => { match err { folo_world::WorldError::Invalid(msg) => OmniError::Invalid(msg), other => other.into(), } } => "Convert a [`folo_world::WorldError`] into [`OmniError`], preserving [`OmniError::Invalid`].";);
 
 /// Convert an [`OmniError`] into a [`folo_world::WorldError`] for [`folo_world::WorldModel`] impls.
 pub(crate) fn omni_to_world_err(err: OmniError) -> folo_world::WorldError {
@@ -134,36 +114,12 @@ pub(crate) fn omni_to_world_err(err: OmniError) -> folo_world::WorldError {
     }
 }
 
-/// Convert an [`OmniError`] into a [`folo_nn::Error`] for `folo_nn::checkpoint_module` closures.
-pub(crate) fn omni_to_nn_err(err: OmniError) -> folo_nn::Error {
-    match err {
-        OmniError::Core(e) => folo_nn::Error::Core(e),
-        OmniError::Nn(e) => e,
-        other => folo_nn::Error::Invalid(other.to_string()),
-    }
-}
-
-pub(crate) fn check_ge1(ctx: &str, name: &str, v: usize) -> Result<()> {
-    ensure_omni!(v >= 1, "{ctx}: {name} must be >= 1");
-    Ok(())
-}
-
-pub(crate) fn check_range_usize(ctx: &str, name: &str, v: usize, min: usize, max: usize) -> Result<()> {
-    ensure_omni!((min..=max).contains(&v), "{ctx}: {name} must be in {min}..={max}, got {v}");
-    Ok(())
-}
-
-pub(crate) fn check_range_f32(ctx: &str, name: &str, v: f32, min: f32, max: f32) -> Result<()> {
-    ensure_omni!(
-        v.is_finite() && (min..=max).contains(&v),
-        "{ctx}: {name} must be finite in [{min}, {max}], got {v}"
-    );
-    Ok(())
-}
-
-pub(crate) fn check_ge_f32(ctx: &str, name: &str, v: f32, min: f32) -> Result<()> {
-    ensure_omni!(v.is_finite() && v >= min, "{ctx}: {name} must be finite and >= {min}, got {v}");
-    Ok(())
+crate::short_fns! {
+    pub(crate) fn omni_to_nn_err(err: OmniError) -> folo_nn::Error => { match err { OmniError::Core(e) => folo_nn::Error::Core(e), OmniError::Nn(e) => e, other => folo_nn::Error::Invalid(other.to_string()), } } => "Convert an [`OmniError`] into a [`folo_nn::Error`] for `folo_nn::checkpoint_module` closures.";
+    pub(crate) fn check_ge1(ctx: &str, name: &str, v: usize) -> Result<()> => { ensure_omni!(v >= 1, "{ctx}: {name} must be >= 1"); Ok(()) };
+    pub(crate) fn check_range_usize(ctx: &str, name: &str, v: usize, min: usize, max: usize) -> Result<()> => { ensure_omni!((min..=max).contains(&v), "{ctx}: {name} must be in {min}..={max}, got {v}"); Ok(()) };
+    pub(crate) fn check_range_f32(ctx: &str, name: &str, v: f32, min: f32, max: f32) -> Result<()> => { ensure_omni!( v.is_finite() && (min..=max).contains(&v), "{ctx}: {name} must be finite in [{min}, {max}], got {v}" ); Ok(()) };
+    pub(crate) fn check_ge_f32(ctx: &str, name: &str, v: f32, min: f32) -> Result<()> => { ensure_omni!(v.is_finite() && v >= min, "{ctx}: {name} must be finite and >= {min}, got {v}"); Ok(()) };
 }
 
 macro_rules! def_check_float {
@@ -189,6 +145,4 @@ def_check_float! {
     #[cfg(not(target_arch = "wasm32"))] check_unit_open_lo_f64(f64, "in (0.0, 1.0]", |v| v > 0.0 && v <= 1.0);
 }
 
-pub(crate) fn check_mul_usize(ctx: &str, label: &str, a: usize, b: usize) -> Result<usize> {
-    a.checked_mul(b).ok_or_else(|| OmniError::Invalid(format!("{ctx}: {label} [{a}, {b}] overflows usize")))
-}
+crate::short_fns!(pub(crate) fn check_mul_usize(ctx: &str, label: &str, a: usize, b: usize) -> Result<usize> => a.checked_mul(b).ok_or_else(|| OmniError::Invalid(format!("{ctx}: {label} [{a}, {b}] overflows usize"))););

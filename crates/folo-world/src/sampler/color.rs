@@ -8,36 +8,11 @@ use super::SampleConfig;
 use crate::error::Result;
 
 impl SampleConfig {
-    pub(super) fn validate_feedback(&self) -> Result<()> {
-        invalid_if!(
-            self.color_feedback && self.motion_feedback,
-            "color_feedback and motion_feedback are mutually exclusive"
-        );
-        invalid_if!(self.uses_rgb_feedback() && !self.clamp_output, "RGB feedback requires clamp_output");
-        Ok(())
-    }
-
-    /// Validate the solver and ensure any RGB feedback is compatible with this codec.
-    pub fn validate_for_codec(&self, codec: &dyn crate::SpatialCodec) -> Result<()> {
-        self.validate()?;
-        if self.uses_rgb_feedback() {
-            Self::check_rgb(codec.is_pixel_identity(), codec.latent_channels())?;
-        }
-        Ok(())
-    }
-
-    /// Check sampling compatibility before constructing a trainer or loading a codec.
-    pub fn validate_for_model(&self, model: &crate::WorldModelConfig) -> Result<()> {
-        self.validate()?;
-        if self.uses_rgb_feedback() {
-            Self::check_rgb(!model.latent_space, model.latent_channels)?;
-        }
-        Ok(())
-    }
-
-    fn check_rgb(pixel_identity: bool, channels: usize) -> Result<()> {
-        invalid_if!(!pixel_identity || channels != 3, "RGB feedback requires an RGB pixel model");
-        Ok(())
+    crate::short_fns! {
+        pub(super) fn validate_feedback(&self) -> Result<()> => { invalid_if!( self.color_feedback && self.motion_feedback, "color_feedback and motion_feedback are mutually exclusive" ); invalid_if!(self.uses_rgb_feedback() && !self.clamp_output, "RGB feedback requires clamp_output"); Ok(()) };
+        pub fn validate_for_codec(&self, codec: &dyn crate::SpatialCodec) -> Result<()> => { self.validate()?; if self.uses_rgb_feedback() { Self::check_rgb(codec.is_pixel_identity(), codec.latent_channels())?; } Ok(()) } => "Validate the solver and ensure any RGB feedback is compatible with this codec.";
+        pub fn validate_for_model(&self, model: &crate::WorldModelConfig) -> Result<()> => { self.validate()?; if self.uses_rgb_feedback() { Self::check_rgb(!model.latent_space, model.latent_channels)?; } Ok(()) } => "Check sampling compatibility before constructing a trainer or loading a codec.";
+        fn check_rgb(pixel_identity: bool, channels: usize) -> Result<()> => { invalid_if!(!pixel_identity || channels != 3, "RGB feedback requires an RGB pixel model"); Ok(()) };
     }
 
     /// Finish a sampled frame, returning `(frame, raw_frame)`. The raw endpoint is
@@ -111,10 +86,7 @@ fn feedback(motion: bool, raw: &Tensor, context: &Tensor) -> Result<Tensor> {
 
 type Rgb = [f32; 3];
 
-#[inline]
-fn dist(a: Rgb, b: Rgb) -> f32 {
-    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
-}
+crate::short_fns!(#[inline] fn dist(a: Rgb, b: Rgb) -> f32 => (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2););
 
 fn project(out: &mut [f32], cur: &[f32], prev: &[f32], h: usize, w: usize) {
     let n = h * w;
@@ -170,9 +142,7 @@ mod tests {
     use super::*;
     use folo_core::{no_grad, rng::Rng};
 
-    fn gray(v: &[f32]) -> Tensor {
-        Tensor::from_vec(v.repeat(3), [1, 3, 1, v.len()]).unwrap()
-    }
+    crate::short_fns!(fn gray(v: &[f32]) -> Tensor => Tensor::from_vec(v.repeat(3), [1, 3, 1, v.len()]).unwrap(););
 
     #[test]
     fn spatial_update_and_color_choice_preserve_edges_and_ties() -> Result<()> {

@@ -50,12 +50,9 @@ fn policy_dist_to_cpu(dist: &OmniPolicyDist) -> Result<OmniPolicyDist> {
     }
 }
 
-/// Root-state (`h = 0`, `B = 1`) Actor policy distribution cached on CPU once per `plan_cem` /
-/// `plan_mppi` call so all chunks and all CEM/MPPI iterations reuse the exact same root features
-/// and Actor forward pass with zero redundant perception or GPU syncs.
-pub(crate) struct RootPolicyCache {
-    dist_cpu: OmniPolicyDist,
-    greedy_action: Action,
+crate::pub_structs! {
+    #[doc = "Root-state (`h = 0`, `B = 1`) Actor policy distribution cached on CPU once per `plan_cem` /\n`plan_mppi` call so all chunks and all CEM/MPPI iterations reuse the exact same root features\nand Actor forward pass with zero redundant perception or GPU syncs."]
+    pub(crate) struct RootPolicyCache { dist_cpu: OmniPolicyDist, greedy_action: Action, }
 }
 
 impl RootPolicyCache {
@@ -128,18 +125,7 @@ fn sample_policy_chunk(
     }
 }
 
-fn validated_batched_future<'a>(
-    omni: &FoloOmniModel,
-    state: &'a BatchedOmniState,
-    step_future: Option<&'a FuturePyramid>,
-) -> Option<&'a FuturePyramid> {
-    let fp = step_future.or(state.last_future.as_ref())?;
-    let tag = state.last_future_tag?;
-    if !tag.matches_tensors_and_weights(&state.context, fp, omni) {
-        return None;
-    }
-    Some(fp)
-}
+crate::short_fns!(fn validated_batched_future<'a>( omni: &FoloOmniModel, state: &'a BatchedOmniState, step_future: Option<&'a FuturePyramid>, ) -> Option<&'a FuturePyramid> => { let fp = step_future.or(state.last_future.as_ref())?; let tag = state.last_future_tag?; if !tag.matches_tensors_and_weights(&state.context, fp, omni) { return None; } Some(fp) };);
 
 fn validated_batched_prev_n3<'a>(
     omni: &FoloOmniModel,
@@ -185,19 +171,7 @@ fn validated_batched_future_and_prev<'a>(
     Some((fp, valid_prev, b))
 }
 
-fn extract_mapped_future(
-    omni: &FoloOmniModel,
-    fp: &FuturePyramid,
-    valid_prev: Option<&Tensor>,
-    memory: Option<&Tensor>,
-    mode: OmniRlFeatureMode,
-    map: impl Fn(&Tensor) -> Result<Tensor>,
-) -> Result<OmniRlFeatures> {
-    let fp_sel = map_future_pyramid(fp, &map)?;
-    let mem_sel = memory.map(&map).transpose()?;
-    let prev_sel = valid_prev.map(&map).transpose()?;
-    extract_rl_features_from_future_mode(omni, &fp_sel, prev_sel.as_ref(), mem_sel.as_ref(), mode)
-}
+crate::short_fns!(fn extract_mapped_future( omni: &FoloOmniModel, fp: &FuturePyramid, valid_prev: Option<&Tensor>, memory: Option<&Tensor>, mode: OmniRlFeatureMode, map: impl Fn(&Tensor) -> Result<Tensor>, ) -> Result<OmniRlFeatures> => { let fp_sel = map_future_pyramid(fp, &map)?; let mem_sel = memory.map(&map).transpose()?; let prev_sel = valid_prev.map(&map).transpose()?; extract_rl_features_from_future_mode(omni, &fp_sel, prev_sel.as_ref(), mem_sel.as_ref(), mode) };);
 
 /// Extract `[active, feature_dim]` RL features for the leading `active` slots of `state`,
 /// using [`extract_rl_features_from_future_mode`] directly from authenticated `step_future` /
@@ -345,20 +319,7 @@ fn choose_policy_step_actions<M: OmniModel>(
     Ok((sample_policy_chunk(&dist, include_greedy, action_space, rng)?, prior))
 }
 
-fn policy_rollout_from_eval(
-    sequences: Vec<Vec<Action>>,
-    eval: BatchEvalOutput,
-    extra_imagined: usize,
-) -> PolicyRolloutOutput {
-    PolicyRolloutOutput {
-        sequences,
-        returns: eval.returns,
-        survivals: eval.survivals,
-        critic_stds: eval.critic_stds,
-        flow_return_stds: eval.flow_return_stds,
-        imagined_steps: eval.imagined_steps.saturating_add(extra_imagined),
-    }
-}
+crate::short_fns!(fn policy_rollout_from_eval( sequences: Vec<Vec<Action>>, eval: BatchEvalOutput, extra_imagined: usize, ) -> PolicyRolloutOutput => { PolicyRolloutOutput { sequences, returns: eval.returns, survivals: eval.survivals, critic_stds: eval.critic_stds, flow_return_stds: eval.flow_return_stds, imagined_steps: eval.imagined_steps.saturating_add(extra_imagined), } };);
 
 /// Unified single-batch mixed rollout evaluator packing `n_policy` closed-loop Actor policy
 /// branches AND `exp_sequences` exploratory action sequences into the SAME `engine.batch_size()`
@@ -558,15 +519,7 @@ mod tests {
     };
     use crate::test_util::{make_img, max_diff, perturb_zero_inits, tiny_disc_cfg};
 
-    fn make_model(object_prior: bool, seed: u64) -> FoloOmniModel {
-        let mut rng = Rng::seed(seed);
-        let cfg =
-            tiny_disc_cfg(3).with_memory_channels(8).with_reward_done(true).with_object_prior(object_prior);
-        let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
-        perturb_zero_inits(&m, 0.15, false, &mut rng);
-        m.eval();
-        m
-    }
+    crate::short_fns!(fn make_model(object_prior: bool, seed: u64) -> FoloOmniModel => { let mut rng = Rng::seed(seed); let cfg = tiny_disc_cfg(3).with_memory_channels(8).with_reward_done(true).with_object_prior(object_prior); let m = FoloOmniModel::new(cfg, &mut rng).unwrap(); perturb_zero_inits(&m, 0.15, false, &mut rng); m.eval(); m };);
 
     #[test]
     fn policy_guided_search_shares_perception_with_the_dynamics() {

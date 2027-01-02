@@ -20,38 +20,23 @@ const MIN_REUSED: usize = 1 << 20;
 /// Smaller images are decoded by one thread: starting others costs what they save.
 const MIN_PARALLEL: usize = 2 << 20;
 
-/// Decodes images one after another, keeping the memory of the last ones for the next.
-pub struct ImageDecoder {
-    /// Buffers for reuse, the longest unused first.
-    free: Mutex<Vec<Vec<u8>>>,
-    /// The most bytes `free` holds.
-    keep: usize,
-    /// Decodes running now.
-    running: AtomicUsize,
+crate::pub_structs! {
+    /// Decodes images one after another, keeping the memory of the last ones for the next.
+    pub struct ImageDecoder {
+        free: Mutex<Vec<Vec<u8>>> => "Buffers for reuse, the longest unused first.", keep: usize => "The most bytes `free` holds.",
+        running: AtomicUsize => "Decodes running now.",
+    }
 }
 
 /// How much is kept, never what: the bytes are pixels of earlier images.
 impl std::fmt::Debug for ImageDecoder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ImageDecoder").field("kept", &self.kept()).field("keep", &self.keep).finish()
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => f.debug_struct("ImageDecoder").field("kept", &self.kept()).field("keep", &self.keep).finish(););
 }
 
 impl ImageDecoder {
-    /// A decoder that keeps at most `keep` bytes for reuse.
-    pub const fn new(keep: usize) -> Self {
-        ImageDecoder { free: Mutex::new(Vec::new()), keep, running: AtomicUsize::new(0) }
-    }
-
-    /// Decodes an encoded image as [`decode`](crate::decode) does. The stream of a JPEG is decoded on up to `threads`
-    /// threads of rayon's pool. With 1, the calling thread does everything; otherwise turning a photo upright may use
-    /// the whole pool.
-    pub fn decode(&self, bytes: &[u8], threads: usize) -> Result<Decoded<'_>> {
-        if threads <= 1 {
-            crate::par::serial(|| self.decode_on(bytes, 1))
-        } else {
-            self.decode_on(bytes, threads)
-        }
+    crate::short_fns! {
+        pub const fn new(keep: usize) -> Self => { ImageDecoder { free: Mutex::new(Vec::new()), keep, running: AtomicUsize::new(0) } } => "A decoder that keeps at most `keep` bytes for reuse.";
+        pub fn decode(&self, bytes: &[u8], threads: usize) -> Result<Decoded<'_>> => { if threads <= 1 { crate::par::serial(|| self.decode_on(bytes, 1)) } else { self.decode_on(bytes, threads) } } => "Decodes an encoded image as [`decode`](crate::decode) does. The stream of a JPEG is decoded on up to `threads`\nthreads of rayon's pool. With 1, the calling thread does everything; otherwise turning a photo upright may use\nthe whole pool.";
     }
 
     fn decode_on(&self, bytes: &[u8], threads: usize) -> Result<Decoded<'_>> {
@@ -87,33 +72,11 @@ impl ImageDecoder {
         Ok(Decoded { image, keeper })
     }
 
-    /// Frees the memory kept for reuse.
-    pub fn clear(&self) {
-        let freed = std::mem::take(&mut *self.free());
-        drop(freed);
-    }
-
-    /// Bytes kept for reuse now.
-    pub fn kept(&self) -> usize {
-        self.free().iter().map(Vec::capacity).sum()
-    }
-
-    fn free(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> {
-        self.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// A buffer of `len` bytes that hold anything: the smallest kept one that is large enough, or a new one.
-    fn take(&self, len: usize) -> Vec<u8> {
-        let mut free = self.free();
-        let fits = free.iter().enumerate().filter(|(_, buf)| buf.capacity() >= len);
-        let Some((at, _)) = fits.min_by_key(|(_, buf)| buf.capacity()) else {
-            drop(free);
-            return vec![0; len];
-        };
-        let mut buf = free.remove(at);
-        drop(free);
-        buf.resize(len, 0);
-        buf
+    crate::short_fns! {
+        pub fn clear(&self) => { let freed = std::mem::take(&mut *self.free()); drop(freed); } => "Frees the memory kept for reuse.";
+        pub fn kept(&self) -> usize => self.free().iter().map(Vec::capacity).sum() => "Bytes kept for reuse now.";
+        fn free(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> => self.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fn take(&self, len: usize) -> Vec<u8> => { let mut free = self.free(); let fits = free.iter().enumerate().filter(|(_, buf)| buf.capacity() >= len); let Some((at, _)) = fits.min_by_key(|(_, buf)| buf.capacity()) else { drop(free); return vec![0; len]; }; let mut buf = free.remove(at); drop(free); buf.resize(len, 0); buf } => "A buffer of `len` bytes that hold anything: the smallest kept one that is large enough, or a new one.";
     }
 
     /// Keeps `buf` for reuse, instead of older ones when there is too much.
@@ -136,39 +99,27 @@ impl ImageDecoder {
     }
 }
 
-/// An image whose memory goes back to its [`ImageDecoder`] when it is dropped, if that can use it again. The memory of
-/// other images is freed, so that the allocator has it for the next one.
-pub struct Decoded<'a> {
-    image: Image,
-    keeper: Option<&'a ImageDecoder>,
+crate::pub_structs! {
+    #[doc = "An image whose memory goes back to its [`ImageDecoder`] when it is dropped, if that can use it again. The memory of\nother images is freed, so that the allocator has it for the next one."]
+    pub struct Decoded<'a> { image: Image, keeper: Option<&'a ImageDecoder>, }
 }
 
 impl std::fmt::Debug for Decoded<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.image, f)
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => std::fmt::Debug::fmt(&self.image, f););
 }
 
 impl From<Image> for Decoded<'_> {
-    fn from(image: Image) -> Self {
-        Decoded { image, keeper: None }
-    }
+    crate::short_fns!(fn from(image: Image) -> Self => { Decoded { image, keeper: None } };);
 }
 
 impl std::ops::Deref for Decoded<'_> {
     type Target = Image;
 
-    fn deref(&self) -> &Image {
-        &self.image
-    }
+    crate::short_fns!(fn deref(&self) -> &Image => &self.image;);
 }
 
 impl Drop for Decoded<'_> {
-    fn drop(&mut self) {
-        if let Some(keeper) = self.keeper {
-            keeper.give(std::mem::take(&mut self.image.data));
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if let Some(keeper) = self.keeper { keeper.give(std::mem::take(&mut self.image.data)); } };);
 }
 
 #[cfg(test)]
@@ -192,15 +143,9 @@ mod tests {
         img
     }
 
-    fn jpeg(width: u32, height: u32, seed: u64) -> Vec<u8> {
-        encode(&photo(width, height, seed), ImageFormat::Jpeg(92)).unwrap()
-    }
-
-    /// `file` as a phone stores a photo taken upright: to be turned by 90 degrees.
-    fn turned(file: &[u8]) -> Vec<u8> {
-        let exif =
-            b"\xFF\xE1\0\x22Exif\0\0MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
-        [&file[..2], exif, &file[2..]].concat()
+    crate::short_fns! {
+        fn jpeg(width: u32, height: u32, seed: u64) -> Vec<u8> => encode(&photo(width, height, seed), ImageFormat::Jpeg(92)).unwrap();
+        fn turned(file: &[u8]) -> Vec<u8> => { let exif = b"\xFF\xE1\0\x22Exif\0\0MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"; [&file[..2], exif, &file[2..]].concat() } => "`file` as a phone stores a photo taken upright: to be turned by 90 degrees.";
     }
 
     /// Checks that `decoder` answers as [`decode`] does, with the same pixels or the same error.

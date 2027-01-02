@@ -135,11 +135,7 @@ pub(crate) fn ln(x: f64) -> f64 {
 mod tests {
     use super::*;
 
-    /// The correctly rounded `f32` of an `f64` reference, and the distance in ulps of `got` from it.
-    fn ulps(got: f32, want: f64) -> u32 {
-        let want = want as f32;
-        if got == want { 0 } else { (got.to_bits() as i64 - want.to_bits() as i64).unsigned_abs() as u32 }
-    }
+    crate::short_fns!(fn ulps(got: f32, want: f64) -> u32 => { let want = want as f32; if got == want { 0 } else { (got.to_bits() as i64 - want.to_bits() as i64).unsigned_abs() as u32 } } => "The correctly rounded `f32` of an `f64` reference, and the distance in ulps of `got` from it.";);
 
     #[test]
     fn round_sin_cos_exp2_and_ln_accuracy() {

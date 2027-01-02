@@ -16,31 +16,11 @@ use crate::model::{FoloOmniModel, OmniNeckFeatures};
 
 const HALF_LN_TWO_PI: f32 = 0.918_938_5;
 
-/// Cast `t` to `target` dtype if it differs (zero-cost clone when matching).
-#[inline]
-pub(super) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
-    if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
-}
-
-/// Detach `t` and promote to `DType::F32` if needed.
-#[inline]
-pub(super) fn detach_f32(t: &Tensor) -> Result<Tensor> {
-    let d = t.detach();
-    if d.dtype() == DType::F32 { Ok(d) } else { Ok(d.to_dtype(DType::F32)?) }
-}
-
-#[inline]
-pub(super) fn to_device_if_needed(t: &Tensor, device: Device) -> Result<Tensor> {
-    Ok(if t.device() == device { t.clone() } else { t.to_device(device)? })
-}
-
-/// Upload an `f32` host slice to `device` as a tensor of shape `shape`.
-pub(super) fn to_device_f32(
-    vals: &[f32],
-    shape: impl Into<folo_core::Shape>,
-    device: Device,
-) -> Result<Tensor> {
-    to_device_if_needed(&Tensor::from_slice(vals, shape)?, device)
+crate::short_fns! {
+    #[inline] pub(super) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> => { if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) } } => "Cast `t` to `target` dtype if it differs (zero-cost clone when matching).";
+    #[inline] pub(super) fn detach_f32(t: &Tensor) -> Result<Tensor> => { let d = t.detach(); if d.dtype() == DType::F32 { Ok(d) } else { Ok(d.to_dtype(DType::F32)?) } } => "Detach `t` and promote to `DType::F32` if needed.";
+    #[inline] pub(super) fn to_device_if_needed(t: &Tensor, device: Device) -> Result<Tensor> => Ok(if t.device() == device { t.clone() } else { t.to_device(device)? });
+    pub(super) fn to_device_f32( vals: &[f32], shape: impl Into<folo_core::Shape>, device: Device, ) -> Result<Tensor> => to_device_if_needed(&Tensor::from_slice(vals, shape)?, device) => "Upload an `f32` host slice to `device` as a tensor of shape `shape`.";
 }
 
 /// Convert per-sample normalized [`FrameBox`]es to pixel-space [`ImageTargets`].
@@ -116,20 +96,7 @@ pub(super) fn apply_cfg_dropout(
         .map_err(objective_error)
 }
 
-fn gather_drop_mask(
-    cur: Tensor,
-    null_t: Tensor,
-    drop_u32: Vec<u32>,
-    idx_shape: &[usize],
-    bcast_shape: Option<&[usize]>,
-    device: Device,
-) -> Result<Tensor> {
-    let mut drop_idx = to_device_if_needed(&Tensor::from_vec(drop_u32, idx_shape)?, device)?;
-    if let Some(bs) = bcast_shape {
-        drop_idx = drop_idx.broadcast_to(bs)?;
-    }
-    Ok(Tensor::stack(&[cur, null_t], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
-}
+crate::short_fns!(fn gather_drop_mask( cur: Tensor, null_t: Tensor, drop_u32: Vec<u32>, idx_shape: &[usize], bcast_shape: Option<&[usize]>, device: Device, ) -> Result<Tensor> => { let mut drop_idx = to_device_if_needed(&Tensor::from_vec(drop_u32, idx_shape)?, device)?; if let Some(bs) = bcast_shape { drop_idx = drop_idx.broadcast_to(bs)?; } Ok(Tensor::stack(&[cur, null_t], 0)?.gather(0, &drop_idx)?.squeeze(0)?) };);
 
 /// Apply suffix-only action dropout to discrete or continuous action tensors: drops ONLY the
 /// current/future action slot `L - 1` to the CFG null token while keeping past slots `0..L-1`
@@ -337,25 +304,10 @@ pub(super) fn compute_action_prior_loss(
     }
 }
 
-/// Build `[B, 2]` weighted one-hot targets for 2-class termination (`done`) cross-entropy.
-pub(super) fn build_binary_one_hot_weighted(
-    done_target: &Tensor,
-    batch: usize,
-    pos_weight: f32,
-    device: Device,
-) -> Result<Tensor> {
-    folo_world::flow::build_binary_one_hot_weighted(done_target, batch, pos_weight, device)
-        .map_err(objective_error)
-}
+crate::short_fns!(pub(super) fn build_binary_one_hot_weighted( done_target: &Tensor, batch: usize, pos_weight: f32, device: Device, ) -> Result<Tensor> => folo_world::flow::build_binary_one_hot_weighted(done_target, batch, pos_weight, device) .map_err(objective_error) => "Build `[B, 2]` weighted one-hot targets for 2-class termination (`done`) cross-entropy.";);
 
 // Keep the objective's existing error variants and messages at the shared boundary.
-fn objective_error(e: folo_world::WorldError) -> OmniError {
-    match e {
-        folo_world::WorldError::Invalid(msg) => OmniError::Invalid(msg),
-        folo_world::WorldError::Core(err) => OmniError::Core(err),
-        other => OmniError::World(other),
-    }
-}
+crate::short_fns!(fn objective_error(e: folo_world::WorldError) -> OmniError => { match e { folo_world::WorldError::Invalid(msg) => OmniError::Invalid(msg), folo_world::WorldError::Core(err) => OmniError::Core(err), other => OmniError::World(other), } };);
 
 pub(super) fn slice_head_output_v2(
     head: &HeadOutputV2,
@@ -386,44 +338,10 @@ pub(super) fn slice_head_output_v2(
     })
 }
 
-pub(super) fn parse_vision_targets(
-    model: &FoloOmniModel,
-    images_neg1_to_1: &Tensor,
-    targets: &[[f32; 6]],
-    target_weights: Option<&[f32]>,
-) -> Result<Vec<ImageTargets>> {
-    let (b, _, h, w) = expect_dims!(
-        images_neg1_to_1,
-        dims4,
-        "OmniObjective::compute_vision_only_step: expected 4-D [B, C, H, W]"
-    )?;
-    let ds = model.config().perception_downsample();
-    Ok(targets_from_normalized_with_weights(targets, target_weights, b, (h * ds) as u32, (w * ds) as u32)?)
-}
-
-pub(super) fn validate_teacher_arch(
-    teacher: &FoloOmniModel,
-    student: &FoloOmniModel,
-    device: Device,
-    label: &str,
-) -> Result<()> {
-    ensure_omni!(
-        teacher.device() == device,
-        "OmniObjective: {label} teacher device ({:?}) != input device ({device:?})",
-        teacher.device()
-    );
-    ensure_omni!(
-        teacher.config().same_architecture(student.config()),
-        "OmniObjective: {label} teacher architecture does not match student model"
-    );
-    Ok(())
-}
-
-pub(super) fn encode_clean_neck(model: &FoloOmniModel, x1_f32: &Tensor) -> Result<OmniNeckFeatures> {
-    let _ng = no_grad();
-    let x1_cast = match_dtype(x1_f32, model.weight_dtype())?;
-    let pyr_next = model.encoder.forward_neck_inputs_opt(&x1_cast, false)?;
-    model.neck.forward_from_inputs_opt(&pyr_next, false)
+crate::short_fns! {
+    pub(super) fn parse_vision_targets( model: &FoloOmniModel, images_neg1_to_1: &Tensor, targets: &[[f32; 6]], target_weights: Option<&[f32]>, ) -> Result<Vec<ImageTargets>> => { let (b, _, h, w) = expect_dims!( images_neg1_to_1, dims4, "OmniObjective::compute_vision_only_step: expected 4-D [B, C, H, W]" )?; let ds = model.config().perception_downsample(); Ok(targets_from_normalized_with_weights(targets, target_weights, b, (h * ds) as u32, (w * ds) as u32)?) };
+    pub(super) fn validate_teacher_arch( teacher: &FoloOmniModel, student: &FoloOmniModel, device: Device, label: &str, ) -> Result<()> => { ensure_omni!( teacher.device() == device, "OmniObjective: {label} teacher device ({:?}) != input device ({device:?})", teacher.device() ); ensure_omni!( teacher.config().same_architecture(student.config()), "OmniObjective: {label} teacher architecture does not match student model" ); Ok(()) };
+    pub(super) fn encode_clean_neck(model: &FoloOmniModel, x1_f32: &Tensor) -> Result<OmniNeckFeatures> => { let _ng = no_grad(); let x1_cast = match_dtype(x1_f32, model.weight_dtype())?; let pyr_next = model.encoder.forward_neck_inputs_opt(&x1_cast, false)?; model.neck.forward_from_inputs_opt(&pyr_next, false) };
 }
 
 #[cfg(test)]
@@ -501,13 +419,5 @@ mod tests {
         assert_eq!(zero_loss.to_vec::<f32>().unwrap()[0], 0.0);
     }
 
-    #[test]
-    fn current_action_dropout_rejects_zero_context_len() {
-        let cfg = WorldActionConfig::Discrete { num_actions: 4 };
-        let act = Tensor::from_vec(vec![0u32, 1], [2]).unwrap();
-        assert!(
-            apply_current_action_dropout(&act, &cfg, 2, 0, 0.0, Device::Cpu, &mut Rng::seed(1)).is_err(),
-            "context_len == 0 must fail even when drop_prob == 0.0"
-        );
-    }
+    crate::short_fns!(#[test] fn current_action_dropout_rejects_zero_context_len() => { let cfg = WorldActionConfig::Discrete { num_actions: 4 }; let act = Tensor::from_vec(vec![0u32, 1], [2]).unwrap(); assert!( apply_current_action_dropout(&act, &cfg, 2, 0, 0.0, Device::Cpu, &mut Rng::seed(1)).is_err(), "context_len == 0 must fail even when drop_prob == 0.0" ); };);
 }

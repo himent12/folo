@@ -56,31 +56,10 @@ folo_data::data_structs! {
     }
 }
 
-pub(super) fn safe_gn_groups(channels: usize) -> usize {
-    [8, 4, 2, 1].into_iter().find(|&g| channels.is_multiple_of(g) && channels / g >= 4).unwrap_or(1)
-}
-
-pub(super) fn check_memory_channels(cell: &str, in_channels: usize, mem_channels: usize) -> Result<()> {
-    invalid_if!(
-        in_channels == 0 || mem_channels == 0,
-        "{cell}: in_channels ({in_channels}) and mem_channels ({mem_channels}) must be > 0"
-    );
-    invalid_if!(
-        mem_channels > MAX_MEMORY_CHANNELS,
-        "{cell}: mem_channels ({mem_channels}) exceeds maximum {MAX_MEMORY_CHANNELS}"
-    );
-    Ok(())
-}
-
-#[inline]
-pub(super) fn check_memory_features(
-    cell: &str,
-    feat: &Tensor,
-    expected: usize,
-) -> Result<(usize, usize, usize)> {
-    let (b, c, h, w) = expect_dims!(feat, dims4, "{cell}: feat must be [B, {expected}, H_b, W_b]")?;
-    invalid_if!(c != expected, "{cell}: feat channels {c} != expected {expected}");
-    Ok((b, h, w))
+crate::short_fns! {
+    pub(super) fn safe_gn_groups(channels: usize) -> usize => [8, 4, 2, 1].into_iter().find(|&g| channels.is_multiple_of(g) && channels / g >= 4).unwrap_or(1);
+    pub(super) fn check_memory_channels(cell: &str, in_channels: usize, mem_channels: usize) -> Result<()> => { invalid_if!( in_channels == 0 || mem_channels == 0, "{cell}: in_channels ({in_channels}) and mem_channels ({mem_channels}) must be > 0" ); invalid_if!( mem_channels > MAX_MEMORY_CHANNELS, "{cell}: mem_channels ({mem_channels}) exceeds maximum {MAX_MEMORY_CHANNELS}" ); Ok(()) };
+    #[inline] pub(super) fn check_memory_features( cell: &str, feat: &Tensor, expected: usize, ) -> Result<(usize, usize, usize)> => { let (b, c, h, w) = expect_dims!(feat, dims4, "{cell}: feat must be [B, {expected}, H_b, W_b]")?; invalid_if!(c != expected, "{cell}: feat channels {c} != expected {expected}"); Ok((b, h, w)) };
 }
 
 fn fill_chrono_update_biases(dst: &mut [f32], max_horizon_steps: usize) {
@@ -98,11 +77,7 @@ fn fill_chrono_update_biases(dst: &mut [f32], max_horizon_steps: usize) {
 }
 
 impl SpatialMemoryCell {
-    /// Construct a legacy [`SpatialMemoryCell`] (`max_horizon_steps = 0`, uniform `-1.5` update bias)
-    /// bridging bottleneck width `in_channels` and recurrent memory width `mem_channels`.
-    pub fn new(in_channels: usize, mem_channels: usize, rng: &mut Rng) -> Result<Self> {
-        Self::new_with_horizon(in_channels, mem_channels, 0, rng)
-    }
+    crate::short_fns!(pub fn new(in_channels: usize, mem_channels: usize, rng: &mut Rng) -> Result<Self> => Self::new_with_horizon(in_channels, mem_channels, 0, rng) => "Construct a legacy [`SpatialMemoryCell`] (`max_horizon_steps = 0`, uniform `-1.5` update bias)\nbridging bottleneck width `in_channels` and recurrent memory width `mem_channels`.";);
 
     /// Construct a [`SpatialMemoryCell`] with optional multi-timescale chrono-initialization and
     /// strict `F32` recurrent state carry (`max_horizon_steps > 0`).
@@ -181,12 +156,7 @@ impl SpatialMemoryCell {
         const max_horizon_steps(&self) -> usize => self.max_horizon_steps => "Configured multi-timescale chrono horizon in steps (`0` = legacy single-timescale cell).";
     }
 
-    /// Update the recurrent spatial memory state and inject it residually into `feat`.
-    ///
-    /// Returns `(feat_out [B, C_mid, H_b, W_b], h_next [B, C_mem, H_b, W_b])`.
-    pub fn forward(&self, feat: &Tensor, h_prev: &Tensor) -> Result<(Tensor, Tensor)> {
-        self.forward_gated(feat, Some(h_prev), None)
-    }
+    crate::short_fns!(pub fn forward(&self, feat: &Tensor, h_prev: &Tensor) -> Result<(Tensor, Tensor)> => self.forward_gated(feat, Some(h_prev), None) => "Update the recurrent spatial memory state and inject it residually into `feat`.\n\nReturns `(feat_out [B, C_mid, H_b, W_b], h_next [B, C_mem, H_b, W_b])`.";);
 
     /// Update the recurrent spatial memory state with optional initial state `h_prev` (zero-filled
     /// when `None`) and optional external per-cell/per-channel `write_gate` (`[B, 1, H_b, W_b]` or
@@ -329,25 +299,9 @@ mod tests {
     use crate::codec::{copy_module_weights, move_module_to, tensor_to_cpu_f32 as to_f32};
     use crate::test_util::{assert_close, bits, test_gpu_device};
 
-    fn randomize_fuse_out(cell: &SpatialMemoryCell, std: f32, rng: &mut Rng) {
-        let _ng = no_grad();
-        cell.fuse_out.weight.copy_from(&Tensor::randn(cell.fuse_out.weight.dims(), 0.0, std, rng)).unwrap();
-        if let Some(ref b) = cell.fuse_out.bias {
-            b.copy_from(&Tensor::randn(b.dims(), 0.0, 0.2, rng)).unwrap();
-        }
-    }
-
-    fn clone_cell_to(src: &SpatialMemoryCell, dev: Device, dt: DType) -> SpatialMemoryCell {
-        let mut dst = SpatialMemoryCell::new_with_horizon(
-            src.in_channels(),
-            src.mem_channels(),
-            src.max_horizon_steps(),
-            &mut Rng::seed(0),
-        )
-        .unwrap();
-        copy_module_weights(&dst, src).unwrap();
-        move_module_to(&mut dst, dt, dev).unwrap();
-        dst
+    crate::short_fns! {
+        fn randomize_fuse_out(cell: &SpatialMemoryCell, std: f32, rng: &mut Rng) => { let _ng = no_grad(); cell.fuse_out.weight.copy_from(&Tensor::randn(cell.fuse_out.weight.dims(), 0.0, std, rng)).unwrap(); if let Some(ref b) = cell.fuse_out.bias { b.copy_from(&Tensor::randn(b.dims(), 0.0, 0.2, rng)).unwrap(); } };
+        fn clone_cell_to(src: &SpatialMemoryCell, dev: Device, dt: DType) -> SpatialMemoryCell => { let mut dst = SpatialMemoryCell::new_with_horizon( src.in_channels(), src.mem_channels(), src.max_horizon_steps(), &mut Rng::seed(0), ) .unwrap(); copy_module_weights(&dst, src).unwrap(); move_module_to(&mut dst, dt, dev).unwrap(); dst };
     }
 
     #[track_caller]

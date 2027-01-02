@@ -12,41 +12,18 @@ use crate::world::types::DoneFlag;
 use serde_json::{Map, Value};
 use std::path::Path;
 
-pub(crate) fn find_key<'a>(
-    obj: &'a Map<String, Value>,
-    explicit: Option<&str>,
-    defaults: &[&str],
-) -> Option<(&'a str, &'a Value)> {
-    if let Some(k) = explicit {
-        return obj.get_key_value(k).map(|(key, val)| (key.as_str(), val));
-    }
-    defaults.iter().find_map(|&cand| obj.get_key_value(cand).map(|(k, v)| (k.as_str(), v)))
-}
+crate::short_fns!(pub(crate) fn find_key<'a>( obj: &'a Map<String, Value>, explicit: Option<&str>, defaults: &[&str], ) -> Option<(&'a str, &'a Value)> => { if let Some(k) = explicit { return obj.get_key_value(k).map(|(key, val)| (key.as_str(), val)); } defaults.iter().find_map(|&cand| obj.get_key_value(cand).map(|(k, v)| (k.as_str(), v))) };);
 
-/// Accumulates parsed JSON step objects while tracking continuous dim names, rewards/dones presence,
-/// and whether explicitly configured columns were seen.
-pub(crate) struct JsonlStepAccum<'a> {
-    mapping: &'a ActionLogMapping,
-    parse_episode: bool,
-    pub(crate) records: Vec<LogRecord>,
-    pub(crate) dim_names: Option<Vec<String>>,
-    pub(crate) has_rewards: bool,
-    pub(crate) has_dones: bool,
-    seen: [bool; 7],
+crate::pub_structs! {
+    #[doc = "Accumulates parsed JSON step objects while tracking continuous dim names, rewards/dones presence,\nand whether explicitly configured columns were seen."]
+    pub(crate) struct JsonlStepAccum<'a> {
+        mapping: &'a ActionLogMapping, parse_episode: bool, pub(crate) records: Vec<LogRecord>, pub(crate) dim_names: Option<Vec<String>>,
+        pub(crate) has_rewards: bool, pub(crate) has_dones: bool, seen: [bool; 7],
+    }
 }
 
 impl<'a> JsonlStepAccum<'a> {
-    pub(crate) fn new(mapping: &'a ActionLogMapping, parse_episode: bool, capacity: usize) -> Self {
-        Self {
-            mapping,
-            parse_episode,
-            records: Vec::with_capacity(capacity),
-            dim_names: None,
-            has_rewards: false,
-            has_dones: false,
-            seen: [false; 7],
-        }
-    }
+    crate::short_fns!(pub(crate) fn new(mapping: &'a ActionLogMapping, parse_episode: bool, capacity: usize) -> Self => { Self { mapping, parse_episode, records: Vec::with_capacity(capacity), dim_names: None, has_rewards: false, has_dones: false, seen: [false; 7], } };);
 
     pub(crate) fn push_object(
         &mut self,
@@ -145,14 +122,7 @@ impl<'a> JsonlStepAccum<'a> {
         Ok(())
     }
 
-    pub(crate) fn into_parsed(self) -> ParsedLog {
-        ParsedLog {
-            records: self.records,
-            dim_names: self.dim_names,
-            has_rewards: self.has_rewards,
-            has_dones: self.has_dones,
-        }
-    }
+    crate::short_fns!(pub(crate) fn into_parsed(self) -> ParsedLog => { ParsedLog { records: self.records, dim_names: self.dim_names, has_rewards: self.has_rewards, has_dones: self.has_dones, } };);
 }
 
 pub(super) fn parse_jsonl_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Result<ParsedLog> {

@@ -43,27 +43,13 @@ folo_data::data_enums! {
     }
 }
 
-/// Parallel batched autoregressive rollout engine over any [`WorldModel`].
-///
-/// Evaluates `B` counterfactual action trajectories simultaneously in one batched ODE/UNet forward
-/// pass, keeping the context ring, action-history ring, and optional recurrent memory on device and
-/// compiling each `(SampleConfig, decode_frames, noise_mode)` mode into a cached
-/// [`folo_gpu::ForwardPlans::run_many`] GPU command list.
-pub struct BatchedRolloutEngine<W: WorldModel> {
-    model: W,
-    core: BatchedRolloutCore,
+crate::pub_structs! {
+    #[doc = "Parallel batched autoregressive rollout engine over any [`WorldModel`].\n\nEvaluates `B` counterfactual action trajectories simultaneously in one batched ODE/UNet forward\npass, keeping the context ring, action-history ring, and optional recurrent memory on device and\ncompiling each `(SampleConfig, decode_frames, noise_mode)` mode into a cached\n[`folo_gpu::ForwardPlans::run_many`] GPU command list."]
+    pub struct BatchedRolloutEngine<W: WorldModel> { model: W, core: BatchedRolloutCore, }
 }
 
 impl<W: WorldModel> BatchedRolloutEngine<W> {
-    /// Create a [`BatchedRolloutEngine`] in eval mode with a zero-initialised `[batch_size, ...]`
-    /// context buffer and [`BatchedNoiseMode::Shared`] (Common Random Numbers).
-    ///
-    /// Call [`Self::reset_broadcast`], [`Self::reset_from_rollout_state`], or [`Self::reset_tensor`]
-    /// before stepping.
-    pub fn new(model: W, sample_cfg: SampleConfig, batch_size: usize, seed: u64) -> Result<Self> {
-        let core = BatchedRolloutCore::new(&model, sample_cfg, batch_size, seed)?;
-        Ok(Self { model, core })
-    }
+    crate::short_fns!(pub fn new(model: W, sample_cfg: SampleConfig, batch_size: usize, seed: u64) -> Result<Self> => { let core = BatchedRolloutCore::new(&model, sample_cfg, batch_size, seed)?; Ok(Self { model, core }) } => "Create a [`BatchedRolloutEngine`] in eval mode with a zero-initialised `[batch_size, ...]`\ncontext buffer and [`BatchedNoiseMode::Shared`] (Common Random Numbers).\n\nCall [`Self::reset_broadcast`], [`Self::reset_from_rollout_state`], or [`Self::reset_tensor`]\nbefore stepping.";);
 
     crate::error::pub_accessors! {
         ref model => model: W = "Borrow the underlying world model.";
@@ -75,20 +61,10 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         call plan_refusal => core.plan_refusal() -> Option<String> = "Reason the last GPU plan recording was declined, if any.";
     }
 
-    /// Update the active sampling configuration.
-    pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        self.core.set_sample_config(cfg, self.model.codec())
-    }
-
-    /// Switch between [`BatchedNoiseMode::Shared`] (Common Random Numbers) and
-    /// [`BatchedNoiseMode::Independent`] (per-branch independent Gaussian draws).
-    pub fn set_noise_mode(&mut self, mode: BatchedNoiseMode) {
-        self.core.set_noise_mode(mode);
-    }
-
-    /// Enable or disable [`folo_gpu::ForwardPlans::run_many`] command-list caching (enabled by default).
-    pub fn set_plans_enabled(&self, on: bool) {
-        self.core.set_plans_enabled(on);
+    crate::short_fns! {
+        pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> => self.core.set_sample_config(cfg, self.model.codec()) => "Update the active sampling configuration.";
+        pub fn set_noise_mode(&mut self, mode: BatchedNoiseMode) => { self.core.set_noise_mode(mode); } => "Switch between [`BatchedNoiseMode::Shared`] (Common Random Numbers) and\n[`BatchedNoiseMode::Independent`] (per-branch independent Gaussian draws).";
+        pub fn set_plans_enabled(&self, on: bool) => { self.core.set_plans_enabled(on); } => "Enable or disable [`folo_gpu::ForwardPlans::run_many`] command-list caching (enabled by default).";
     }
 
     /// Encode the shared visual context (`frames`, oldest to newest) and chronological
@@ -106,33 +82,12 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         self.core.reset_broadcast(&self.model, frames, context_actions, seed)
     }
 
-    /// Broadcast an existing single-stream [`RolloutState`] across all `B` parallel branches on
-    /// device with zero pixel re-encoding, inheriting its `context`, `action_history`, optional
-    /// `memory`, `step`, `seed`, and `rng_counter`.
-    pub fn reset_from_rollout_state(&mut self, state: &RolloutState) -> Result<()> {
-        self.core.reset_from_rollout_state(&self.model, state)
-    }
-
-    /// Reset directly from a pre-batched `[B, C_z * L, H_z, W_z]` latent tensor, clearing action
-    /// history to null tokens and zeroing optional recurrent memory.
-    pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
-        self.core.reset_tensor(&self.model, context, seed)
-    }
-
-    /// Reset from a single `[1, C_z * L, H_z, W_z]` latent tensor by broadcasting it across all `B`
-    /// branches on device, clearing action history to null tokens and zeroing recurrent memory.
-    pub fn reset_tensor_broadcast(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
-        self.core.reset_tensor_broadcast(&self.model, context, seed)
-    }
-
-    /// Snapshot the current batched state for O(1) counterfactual tree branching.
-    pub fn fork_state(&self) -> BatchedRolloutState {
-        self.core.fork_state()
-    }
-
-    /// Restore a previously snapshotted [`BatchedRolloutState`].
-    pub fn restore_state(&mut self, state: BatchedRolloutState) -> Result<()> {
-        self.core.restore_state(&self.model, state)
+    crate::short_fns! {
+        pub fn reset_from_rollout_state(&mut self, state: &RolloutState) -> Result<()> => self.core.reset_from_rollout_state(&self.model, state) => "Broadcast an existing single-stream [`RolloutState`] across all `B` parallel branches on\ndevice with zero pixel re-encoding, inheriting its `context`, `action_history`, optional\n`memory`, `step`, `seed`, and `rng_counter`.";
+        pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> => self.core.reset_tensor(&self.model, context, seed) => "Reset directly from a pre-batched `[B, C_z * L, H_z, W_z]` latent tensor, clearing action\nhistory to null tokens and zeroing optional recurrent memory.";
+        pub fn reset_tensor_broadcast(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> => self.core.reset_tensor_broadcast(&self.model, context, seed) => "Reset from a single `[1, C_z * L, H_z, W_z]` latent tensor by broadcasting it across all `B`\nbranches on device, clearing action history to null tokens and zeroing recurrent memory.";
+        pub fn fork_state(&self) -> BatchedRolloutState => self.core.fork_state() => "Snapshot the current batched state for O(1) counterfactual tree branching.";
+        pub fn restore_state(&mut self, state: BatchedRolloutState) -> Result<()> => self.core.restore_state(&self.model, state) => "Restore a previously snapshotted [`BatchedRolloutState`].";
     }
 
     /// Resample / prune active branches on device by gathering `branch_indices[i]` into slot `i`
@@ -145,19 +100,10 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         self.core.select_branches(branch_indices)
     }
 
-    /// See [`BatchedRolloutCore::gather_lanes`].
-    pub(crate) fn gather_lanes(&mut self, lanes: &[usize]) -> Result<()> {
-        self.core.gather_lanes(lanes)
-    }
-
-    /// See [`BatchedRolloutCore::restore_lanes`].
-    pub(crate) fn restore_lanes(&mut self, state: BatchedRolloutState) -> Result<()> {
-        self.core.restore_lanes(&self.model, state)
-    }
-
-    /// See [`BatchedRolloutCore::roll_back`].
-    pub(crate) fn roll_back(&mut self, state: BatchedRolloutState) {
-        self.core.roll_back(state);
+    crate::short_fns! {
+        pub(crate) fn gather_lanes(&mut self, lanes: &[usize]) -> Result<()> => self.core.gather_lanes(lanes) => "See [`BatchedRolloutCore::gather_lanes`].";
+        pub(crate) fn restore_lanes(&mut self, state: BatchedRolloutState) -> Result<()> => self.core.restore_lanes(&self.model, state) => "See [`BatchedRolloutCore::restore_lanes`].";
+        pub(crate) fn roll_back(&mut self, state: BatchedRolloutState) => { self.core.roll_back(state); } => "See [`BatchedRolloutCore::roll_back`].";
     }
 
     /// Decode a latent tensor `[N, C_z, H_z, W_z]` (e.g. `step.raw_latents` or a single winning
@@ -181,21 +127,9 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         self.core.decode_latents_with_config(&self.model, latents, cfg)
     }
 
-    /// Advance all `B` parallel trajectories by one step using `actions` (`actions.len() == B`)
-    /// and the engine's active [`SampleConfig`], decoding RGB frames (`frames: Some(...)`).
-    pub fn step_batch(&mut self, actions: &[Action]) -> Result<BatchedRolloutStep> {
-        let cfg = *self.core.sample_config();
-        self.step_batch_with_config(actions, &cfg)
-    }
-
-    /// Advance all `B` parallel trajectories by one step using `actions` and an explicit per-step
-    /// [`SampleConfig`], decoding RGB frames (`frames: Some(...)`).
-    pub fn step_batch_with_config(
-        &mut self,
-        actions: &[Action],
-        cfg: &SampleConfig,
-    ) -> Result<BatchedRolloutStep> {
-        self.core.step_batch_inner(&self.model, actions, None, cfg, true)
+    crate::short_fns! {
+        pub fn step_batch(&mut self, actions: &[Action]) -> Result<BatchedRolloutStep> => { let cfg = *self.core.sample_config(); self.step_batch_with_config(actions, &cfg) } => "Advance all `B` parallel trajectories by one step using `actions` (`actions.len() == B`)\nand the engine's active [`SampleConfig`], decoding RGB frames (`frames: Some(...)`).";
+        pub fn step_batch_with_config( &mut self, actions: &[Action], cfg: &SampleConfig, ) -> Result<BatchedRolloutStep> => self.core.step_batch_inner(&self.model, actions, None, cfg, true) => "Advance all `B` parallel trajectories by one step using `actions` and an explicit per-step\n[`SampleConfig`], decoding RGB frames (`frames: Some(...)`).";
     }
 
     /// Advance all `B` parallel trajectories by one step in latent space **without** calling
@@ -211,43 +145,10 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         self.step_batch_latents_with_config(actions, &cfg)
     }
 
-    /// Advance all `B` parallel trajectories by one step in latent space using an explicit
-    /// [`SampleConfig`], skipping [`crate::SpatialCodec::decode`].
-    pub fn step_batch_latents_with_config(
-        &mut self,
-        actions: &[Action],
-        cfg: &SampleConfig,
-    ) -> Result<BatchedRolloutStep> {
-        self.core.step_batch_inner(&self.model, actions, None, cfg, false)
-    }
-
-    /// Roll out a horizon of batched action slices (`actions_per_step[t].as_ref().len() == B`),
-    /// decoding RGB frames at every step.
-    pub fn rollout_batch(
-        &mut self,
-        actions_per_step: &[impl AsRef<[Action]>],
-    ) -> Result<Vec<BatchedRolloutStep>> {
-        self.rollout_batch_impl(actions_per_step, true)
-    }
-
-    /// Roll out a horizon of batched action slices in latent space without pixel decoding
-    /// (`frames: None` on every returned step).
-    pub fn rollout_batch_latents(
-        &mut self,
-        actions_per_step: &[impl AsRef<[Action]>],
-    ) -> Result<Vec<BatchedRolloutStep>> {
-        self.rollout_batch_impl(actions_per_step, false)
-    }
-
-    fn rollout_batch_impl(
-        &mut self,
-        actions_per_step: &[impl AsRef<[Action]>],
-        decode_frames: bool,
-    ) -> Result<Vec<BatchedRolloutStep>> {
-        let cfg = *self.core.sample_config();
-        actions_per_step
-            .iter()
-            .map(|a| self.core.step_batch_inner(&self.model, a.as_ref(), None, &cfg, decode_frames))
-            .collect()
+    crate::short_fns! {
+        pub fn step_batch_latents_with_config( &mut self, actions: &[Action], cfg: &SampleConfig, ) -> Result<BatchedRolloutStep> => self.core.step_batch_inner(&self.model, actions, None, cfg, false) => "Advance all `B` parallel trajectories by one step in latent space using an explicit\n[`SampleConfig`], skipping [`crate::SpatialCodec::decode`].";
+        pub fn rollout_batch( &mut self, actions_per_step: &[impl AsRef<[Action]>], ) -> Result<Vec<BatchedRolloutStep>> => self.rollout_batch_impl(actions_per_step, true) => "Roll out a horizon of batched action slices (`actions_per_step[t].as_ref().len() == B`),\ndecoding RGB frames at every step.";
+        pub fn rollout_batch_latents( &mut self, actions_per_step: &[impl AsRef<[Action]>], ) -> Result<Vec<BatchedRolloutStep>> => self.rollout_batch_impl(actions_per_step, false) => "Roll out a horizon of batched action slices in latent space without pixel decoding\n(`frames: None` on every returned step).";
+        fn rollout_batch_impl( &mut self, actions_per_step: &[impl AsRef<[Action]>], decode_frames: bool, ) -> Result<Vec<BatchedRolloutStep>> => { let cfg = *self.core.sample_config(); actions_per_step .iter() .map(|a| self.core.step_batch_inner(&self.model, a.as_ref(), None, &cfg, decode_frames)) .collect() };
     }
 }

@@ -33,69 +33,27 @@ folo_data::data_structs! {
 }
 
 impl OmniPerceptionContext {
-    pub(crate) fn try_map(&self, mut f: impl FnMut(&Tensor) -> Result<Tensor>) -> Result<Self> {
-        Ok(Self {
-            n3: f(&self.n3)?,
-            n4: f(&self.n4)?,
-            n5: f(&self.n5)?,
-            s3: f(&self.s3)?,
-            s4: f(&self.s4)?,
-            s5: f(&self.s5)?,
-            delta_n3: f(&self.delta_n3)?,
-            scene_vec: f(&self.scene_vec)?,
-        })
-    }
-
-    pub(crate) fn try_zip_map(
-        &self,
-        other: &Self,
-        mut f: impl FnMut(&Tensor, &Tensor) -> Result<Tensor>,
-    ) -> Result<Self> {
-        Ok(Self {
-            n3: f(&self.n3, &other.n3)?,
-            n4: f(&self.n4, &other.n4)?,
-            n5: f(&self.n5, &other.n5)?,
-            s3: f(&self.s3, &other.s3)?,
-            s4: f(&self.s4, &other.s4)?,
-            s5: f(&self.s5, &other.s5)?,
-            delta_n3: f(&self.delta_n3, &other.delta_n3)?,
-            scene_vec: f(&self.scene_vec, &other.scene_vec)?,
-        })
+    crate::short_fns! {
+        pub(crate) fn try_map(&self, mut f: impl FnMut(&Tensor) -> Result<Tensor>) -> Result<Self> => Ok(Self { n3: f(&self.n3)?, n4: f(&self.n4)?, n5: f(&self.n5)?, s3: f(&self.s3)?, s4: f(&self.s4)?, s5: f(&self.s5)?, delta_n3: f(&self.delta_n3)?, scene_vec: f(&self.scene_vec)?, });
+        pub(crate) fn try_zip_map( &self, other: &Self, mut f: impl FnMut(&Tensor, &Tensor) -> Result<Tensor>, ) -> Result<Self> => Ok(Self { n3: f(&self.n3, &other.n3)?, n4: f(&self.n4, &other.n4)?, n5: f(&self.n5, &other.n5)?, s3: f(&self.s3, &other.s3)?, s4: f(&self.s4, &other.s4)?, s5: f(&self.s5, &other.s5)?, delta_n3: f(&self.delta_n3, &other.delta_n3)?, scene_vec: f(&self.scene_vec, &other.scene_vec)?, });
     }
 }
 
-/// Precomputed Vision → World conditioning tensors extracted ONCE per environment step outside
-/// the multi-step ODE loop (and optionally cached across consecutive `TemporalDetectEngine` frames).
-#[derive(Debug, Clone)]
-pub(crate) struct PreparedObjectPrior {
-    /// Bottleneck spatial residual `[B, c_mid, H/8, W/8]`.
-    pub spatial: Tensor,
-    /// AdaGN conditioning vector residual `[B, cond_dim]`.
-    pub cond: Tensor,
-    /// Optional pre-pooled object grounding `[B, 2 * nc + neck_c3]` =
-    /// `cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]` for [`super::dynamics::OmniRewardDoneHead`].
-    pub grounding: Option<Tensor>,
+crate::pub_structs! {
+    #[doc = "Precomputed Vision → World conditioning tensors extracted ONCE per environment step outside\nthe multi-step ODE loop (and optionally cached across consecutive `TemporalDetectEngine` frames)."]
+    #[derive(Debug, Clone)]
+    pub(crate) struct PreparedObjectPrior {
+        pub spatial: Tensor => "Bottleneck spatial residual `[B, c_mid, H/8, W/8]`.",
+        pub cond: Tensor => "AdaGN conditioning vector residual `[B, cond_dim]`.",
+        pub grounding: Option<Tensor> => "Optional pre-pooled object grounding `[B, 2 * nc + neck_c3]` =\n`cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]` for [`super::dynamics::OmniRewardDoneHead`].",
+    }
 }
 
 impl PreparedObjectPrior {
-    pub(crate) fn tile_batch(&self, batch: usize) -> Result<Self> {
-        use crate::engine::helpers::tile_batch;
-        Ok(Self {
-            spatial: tile_batch(&self.spatial, batch)?,
-            cond: tile_batch(&self.cond, batch)?,
-            grounding: self.grounding.as_ref().map(|g| tile_batch(g, batch)).transpose()?,
-        })
-    }
+    crate::short_fns!(pub(crate) fn tile_batch(&self, batch: usize) -> Result<Self> => { use crate::engine::helpers::tile_batch; Ok(Self { spatial: tile_batch(&self.spatial, batch)?, cond: tile_batch(&self.cond, batch)?, grounding: self.grounding.as_ref().map(|g| tile_batch(g, batch)).transpose()?, }) };);
 }
 
-/// Pre-pool object-grounding descriptor `cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]` once per step.
-pub(crate) fn pool_object_grounding(s3: &Tensor, delta_n3: &Tensor) -> Result<Tensor> {
-    let s3_mean = s3.mean([2, 3], false)?;
-    let dt = s3_mean.dtype();
-    let s3_max = spatial_max_safe(s3, dt)?;
-    let dn3_abs_mean = match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?;
-    Ok(Tensor::cat(&[s3_mean, s3_max, dn3_abs_mean], 1)?)
-}
+crate::short_fns!(pub(crate) fn pool_object_grounding(s3: &Tensor, delta_n3: &Tensor) -> Result<Tensor> => { let s3_mean = s3.mean([2, 3], false)?; let dt = s3_mean.dtype(); let s3_max = spatial_max_safe(s3, dt)?; let dn3_abs_mean = match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?; Ok(Tensor::cat(&[s3_mean, s3_max, dn3_abs_mean], 1)?) } => "Pre-pool object-grounding descriptor `cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]` once per step.";);
 
 /// Parameter-free RMS normalization along the last dimension of a 2-D `[B, D]` vector:
 /// `x / sqrt(mean(x^2, dim=-1) + 1e-6)`, computed in `F32` with autocast disabled so `F16` AMP
@@ -178,10 +136,7 @@ impl ObjectPriorInjector {
         })
     }
 
-    /// Whether global `GAP(n4)`, `GAP(n5)`, and `scene_vec` inputs are RMS-normalized before `cond_fc1`.
-    pub const fn normalize_scene_prior(&self) -> bool {
-        self.normalize_scene_prior
-    }
+    crate::short_fns!(pub const fn normalize_scene_prior(&self) -> bool => self.normalize_scene_prior => "Whether global `GAP(n4)`, `GAP(n5)`, and `scene_vec` inputs are RMS-normalized before `cond_fc1`.";);
 
     /// Compute `(spatial_delta [B, c_mid, H/8, W/8], cond_delta [B, cond_dim])` from `ctx`.
     pub fn forward(&self, ctx: &OmniPerceptionContext) -> Result<(Tensor, Tensor)> {
@@ -287,16 +242,7 @@ impl ObjectPriorInjector {
 }
 
 impl Module for ObjectPriorInjector {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("spatial_norm", &self.spatial_norm);
-        if let Some((d1, d2)) = &self.spatial_down {
-            f("spatial_down1", d1);
-            f("spatial_down2", d2);
-        }
-        f("spatial_proj", &self.spatial_proj);
-        f("cond_fc1", &self.cond_fc1);
-        f("cond_fc2", &self.cond_fc2);
-    }
+    crate::short_fns!(fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("spatial_norm", &self.spatial_norm); if let Some((d1, d2)) = &self.spatial_down { f("spatial_down1", d1); f("spatial_down2", d2); } f("spatial_proj", &self.spatial_proj); f("cond_fc1", &self.cond_fc1); f("cond_fc2", &self.cond_fc2); };);
 }
 
 folo_data::data_structs! {
@@ -329,10 +275,7 @@ folo_data::data_structs! {
 }
 
 impl FuturePyramid {
-    /// View this [`FuturePyramid`] as [`OmniNeckFeatures`] for direct decoding via [`super::detect_head::OmniDetectHead`].
-    pub fn as_neck_features(&self) -> OmniNeckFeatures {
-        OmniNeckFeatures { n2: None, n3: self.f3.clone(), n4: self.f4.clone(), n5: self.f5.clone() }
-    }
+    crate::short_fns!(pub fn as_neck_features(&self) -> OmniNeckFeatures => { OmniNeckFeatures { n2: None, n3: self.f3.clone(), n4: self.f4.clone(), n5: self.f5.clone() } } => "View this [`FuturePyramid`] as [`OmniNeckFeatures`] for direct decoding via [`super::detect_head::OmniDetectHead`].";);
 }
 
 impl FuturePyramidAdapter {
@@ -392,13 +335,7 @@ impl FuturePyramidAdapter {
     }
 }
 
-fn refine_up(layer: &ConvGnSilu, x: &Tensor) -> Result<Tensor> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(y) = super::upsample::coarse_projection(x, &layer.conv)? {
-        return group_norm_film_act_infer(&layer.norm, &y, None, None, NormAct::Silu);
-    }
-    layer.forward(&x.upsample_nearest2d(2)?)
-}
+crate::short_fns!(fn refine_up(layer: &ConvGnSilu, x: &Tensor) -> Result<Tensor> => { #[cfg(not(target_arch = "wasm32"))] if let Some(y) = super::upsample::coarse_projection(x, &layer.conv)? { return group_norm_film_act_infer(&layer.norm, &y, None, None, NormAct::Silu); } layer.forward(&x.upsample_nearest2d(2)?) };);
 
 folo_nn::impl_module_children!(FuturePyramidAdapter =>
     norm, film, (opt proj3), (opt down4), (opt down5), (opt proj5), (opt up4), (opt up3),
@@ -418,15 +355,7 @@ folo_data::data_structs! {
     }
 }
 
-/// Krasnoselskii-Mann harmonic damping step `omega_k = 1 / (k + 1)` for 0-based loop index `k`.
-///
-/// Satisfies `omega_0 = 1.0` (so a single iteration equals standard [`super::PredictiveFusionGate`]),
-/// `sum_k omega_k = inf`, and `sum_k omega_k^2 < inf` for damped fixed-point convergence with zero
-/// extra parameters.
-#[inline]
-pub fn bridge_damping_omega(step_idx: usize) -> f32 {
-    1.0 / ((step_idx.saturating_add(1)) as f32)
-}
+crate::short_fns!(#[inline] pub fn bridge_damping_omega(step_idx: usize) -> f32 => 1.0 / ((step_idx.saturating_add(1)) as f32) => "Krasnoselskii-Mann harmonic damping step `omega_k = 1 / (k + 1)` for 0-based loop index `k`.\n\nSatisfies `omega_0 = 1.0` (so a single iteration equals standard [`super::PredictiveFusionGate`]),\n`sum_k omega_k = inf`, and `sum_k omega_k^2 < inf` for damped fixed-point convergence with zero\nextra parameters.";);
 
 /// Apply damped fixed-point relaxation between previous neck features `n^{(k)}` and gate-fused
 /// features `g^{(k)} = PredictiveFusionGate(n^{(k)}, f^{(k)})`:
@@ -640,11 +569,7 @@ impl super::FoloOmniModel {
     }
 }
 
-fn zero_causal_inputs(context: &Tensor, c_z: usize) -> Result<(Tensor, Tensor)> {
-    let (b, _, h, w) = context.dims4()?;
-    let (dev, dt) = (context.device(), context.dtype());
-    Ok((Tensor::zeros_with([b, c_z, h, w], dt, dev)?, Tensor::zeros_with([b], dt, dev)?))
-}
+crate::short_fns!(fn zero_causal_inputs(context: &Tensor, c_z: usize) -> Result<(Tensor, Tensor)> => { let (b, _, h, w) = context.dims4()?; let (dev, dt) = (context.device(), context.dtype()); Ok((Tensor::zeros_with([b, c_z, h, w], dt, dev)?, Tensor::zeros_with([b], dt, dev)?)) };);
 
 /// Refine `initial_ctx` through `model.config().bridge_loops - 1` strictly causal (`z0 = 0, t = 0`)
 /// equilibrium iterations when `bridge_loops > 1`, returning `Ok(None)` with zero extra ops when
@@ -699,11 +624,7 @@ mod tests {
         }
     }
 
-    #[track_caller]
-    fn sq_loss_backward(sp: &Tensor, cd: &Tensor, scale: f32) -> folo_core::Grads {
-        let l = crate::test_util::sq_mean_sum(&[sp, cd]);
-        (if scale != 1.0 { l.mul_scalar(scale).unwrap() } else { l }).backward().unwrap()
-    }
+    crate::short_fns!(#[track_caller] fn sq_loss_backward(sp: &Tensor, cd: &Tensor, scale: f32) -> folo_core::Grads => { let l = crate::test_util::sq_mean_sum(&[sp, cd]); (if scale != 1.0 { l.mul_scalar(scale).unwrap() } else { l }).backward().unwrap() };);
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -730,24 +651,9 @@ mod tests {
         Ok(())
     }
 
-    #[track_caller]
-    fn perturb_prior(inj: &ObjectPriorInjector, std: f32, rng: &mut Rng) {
-        folo_core::with_no_grad(|| {
-            for (n, p) in inj.named_parameters() {
-                if n.contains("spatial_proj.") || n.contains("cond_fc2.") {
-                    p.copy_from(&Tensor::randn(p.dims(), 0.0, std, rng)).unwrap();
-                }
-            }
-        });
-    }
-
-    #[track_caller]
-    fn copy_params(src: &dyn Module, dst: &dyn Module) {
-        folo_core::with_no_grad(|| {
-            for ((_, a), (_, b)) in src.named_parameters().into_iter().zip(dst.named_parameters()) {
-                b.copy_from(&a).unwrap();
-            }
-        });
+    crate::short_fns! {
+        #[track_caller] fn perturb_prior(inj: &ObjectPriorInjector, std: f32, rng: &mut Rng) => { folo_core::with_no_grad(|| { for (n, p) in inj.named_parameters() { if n.contains("spatial_proj.") || n.contains("cond_fc2.") { p.copy_from(&Tensor::randn(p.dims(), 0.0, std, rng)).unwrap(); } } }); };
+        #[track_caller] fn copy_params(src: &dyn Module, dst: &dyn Module) => { folo_core::with_no_grad(|| { for ((_, a), (_, b)) in src.named_parameters().into_iter().zip(dst.named_parameters()) { b.copy_from(&a).unwrap(); } }); };
     }
 
     #[test]

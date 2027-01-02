@@ -16,21 +16,15 @@ const ORDER_STREAM: u64 = 0x7265_6374_0000_0001;
 /// Augmentation mixes at least this many different images into an image, if the dataset has them.
 const MIN_PARTNERS: usize = 16;
 
-/// The images of a dataset by their shape.
-pub(super) struct Rect {
-    sizes: Box<[[u32; 2]]>,
-    long: u32,
-    /// All images from wide to tall.
-    by_shape: Box<[u32]>,
-    /// Each canvas, and which part of `by_shape` is mixed into the images that need it.
-    partners: Vec<([u32; 2], Range<usize>)>,
+crate::pub_structs! {
+    /// The images of a dataset by their shape.
+    pub(super) struct Rect {
+        sizes: Box<[[u32; 2]]>, long: u32, by_shape: Box<[u32]> => "All images from wide to tall.",
+        partners: Vec<([u32; 2], Range<usize>)> => "Each canvas, and which part of `by_shape` is mixed into the images that need it.",
+    }
 }
 
-/// Where a canvas is in the order from wide to tall.
-fn wide_first(a: [u32; 2], b: [u32; 2]) -> std::cmp::Ordering {
-    let [a, b] = [a, b].map(|wh| wh.map(u64::from));
-    (b[0] * a[1]).cmp(&(a[0] * b[1]))
-}
+crate::short_fns!(fn wide_first(a: [u32; 2], b: [u32; 2]) -> std::cmp::Ordering => { let [a, b] = [a, b].map(|wh| wh.map(u64::from)); (b[0] * a[1]).cmp(&(a[0] * b[1])) } => "Where a canvas is in the order from wide to tall.";);
 
 /// Which of `len` partners of image `index` stands for image `drawn` of `n`.
 fn place(drawn: u32, index: u32, len: u32, n: u32) -> u32 {
@@ -91,11 +85,7 @@ impl Rect {
         }
     }
 
-    /// The size of a batch of `images` for a long side of `long`.
-    pub(super) fn batch_wh(&self, images: &[usize], long: u32) -> [u32; 2] {
-        let sides = images.iter().map(|&i| canvas(self.sizes[i], long));
-        sides.reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])]).unwrap_or([long; 2])
-    }
+    crate::short_fns!(pub(super) fn batch_wh(&self, images: &[usize], long: u32) -> [u32; 2] => { let sides = images.iter().map(|&i| canvas(self.sizes[i], long)); sides.reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])]).unwrap_or([long; 2]) } => "The size of a batch of `images` for a long side of `long`.";);
 
     /// Reorders a shuffled epoch, or one worker's part of it, so that each batch has images of a similar shape, and
     /// shuffles the batches. The images left over for a smaller last batch are the last ones of the shuffle, so no
@@ -117,10 +107,7 @@ impl Rect {
     }
 }
 
-/// `None` unless `cfg.rect` is set.
-pub(super) fn of(ds: &dyn Dataset, cfg: &LoaderConfig, output_size: [u32; 2]) -> Result<Option<Rect>> {
-    cfg.rect.then(|| Rect::new(ds, cfg, output_size)).transpose()
-}
+crate::short_fns!(pub(super) fn of(ds: &dyn Dataset, cfg: &LoaderConfig, output_size: [u32; 2]) -> Result<Option<Rect>> => cfg.rect.then(|| Rect::new(ds, cfg, output_size)).transpose() => "`None` unless `cfg.rect` is set.";);
 
 #[cfg(test)]
 mod tests {
@@ -133,37 +120,10 @@ mod tests {
 
     const SHAPES: [[u32; 2]; 5] = [[64, 36], [48, 48], [36, 64], [96, 24], [50, 40]];
 
-    fn dataset(images: usize) -> Arc<InMemoryDataset> {
-        let sample = |i: usize| {
-            let [w, h] = SHAPES[i % 5];
-            Sample {
-                image: noisy_image(i as u64, w, h),
-                boxes: vec![BBox::new((i % 2) as u32, 0.5, 0.5, 0.5, 0.25)],
-                weights: None,
-            }
-        };
-        Arc::new(InMemoryDataset {
-            samples: (0..images).map(sample).collect(),
-            classes: vec!["a".into(), "b".into()],
-            split: Split::Train,
-        })
-    }
-
-    fn cfg(workers: usize) -> LoaderConfig {
-        LoaderConfig {
-            batch_size: 4,
-            imgsz: 128,
-            workers,
-            seed: 9,
-            augment: None,
-            rect: true,
-            ..Default::default()
-        }
-    }
-
-    fn sorted(mut v: Vec<usize>) -> Vec<usize> {
-        v.sort_unstable();
-        v
+    crate::short_fns! {
+        fn dataset(images: usize) -> Arc<InMemoryDataset> => { let sample = |i: usize| { let [w, h] = SHAPES[i % 5]; Sample { image: noisy_image(i as u64, w, h), boxes: vec![BBox::new((i % 2) as u32, 0.5, 0.5, 0.5, 0.25)], weights: None, } }; Arc::new(InMemoryDataset { samples: (0..images).map(sample).collect(), classes: vec!["a".into(), "b".into()], split: Split::Train, }) };
+        fn cfg(workers: usize) -> LoaderConfig => { LoaderConfig { batch_size: 4, imgsz: 128, workers, seed: 9, augment: None, rect: true, ..Default::default() } };
+        fn sorted(mut v: Vec<usize>) -> Vec<usize> => { v.sort_unstable(); v };
     }
 
     #[test]

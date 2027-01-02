@@ -9,59 +9,12 @@ mod game3d;
 use crate::rng::Rng;
 use crate::world::types::{Action, ActionSpace, EntityState, StepInfo};
 
-pub(super) fn find_active<'a>(info: &'a StepInfo, kind: &str) -> Option<&'a EntityState> {
-    info.entities.iter().find(|e| e.kind == kind && e.active)
-}
-
-pub(super) fn paddle_1d_action(space: &ActionSpace, diff: f32, scale: f32, deadband: f32) -> Action {
-    match space {
-        ActionSpace::Continuous { .. } => Action::Continuous(vec![(diff / scale).clamp(-1.0, 1.0)]),
-        ActionSpace::Discrete { .. } => Action::Discrete(if diff < -deadband {
-            1
-        } else if diff > deadband {
-            2
-        } else {
-            0
-        }),
-    }
-}
-
-pub(super) fn radial_avoid(
-    agent: &EntityState,
-    obs: &EntityState,
-    mult: f32,
-    weight: f32,
-    dir: &mut (f32, f32),
-) -> bool {
-    let (rx, ry) = (agent.x - obs.x, agent.y - obs.y);
-    let d2 = rx * rx + ry * ry;
-    let avoid = (agent.radius + obs.radius) * mult;
-    if d2 > 1e-4 && d2 < avoid * avoid {
-        let d = d2.sqrt();
-        let w = (avoid - d) / avoid;
-        dir.0 += (rx / d) * w * weight;
-        dir.1 += (ry / d) * w * weight;
-        true
-    } else {
-        false
-    }
-}
-
-#[inline]
-pub(super) fn sign_dir(v: f32, thresh: f32) -> i32 {
-    if v > thresh {
-        1
-    } else if v < -thresh {
-        -1
-    } else {
-        0
-    }
-}
-
-#[inline]
-pub(super) fn dist2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (dx, dy) = (ax - bx, ay - by);
-    dx * dx + dy * dy
+crate::short_fns! {
+    pub(super) fn find_active<'a>(info: &'a StepInfo, kind: &str) -> Option<&'a EntityState> => info.entities.iter().find(|e| e.kind == kind && e.active);
+    pub(super) fn paddle_1d_action(space: &ActionSpace, diff: f32, scale: f32, deadband: f32) -> Action => { match space { ActionSpace::Continuous { .. } => Action::Continuous(vec![(diff / scale).clamp(-1.0, 1.0)]), ActionSpace::Discrete { .. } => Action::Discrete(if diff < -deadband { 1 } else if diff > deadband { 2 } else { 0 }), } };
+    pub(super) fn radial_avoid( agent: &EntityState, obs: &EntityState, mult: f32, weight: f32, dir: &mut (f32, f32), ) -> bool => { let (rx, ry) = (agent.x - obs.x, agent.y - obs.y); let d2 = rx * rx + ry * ry; let avoid = (agent.radius + obs.radius) * mult; if d2 > 1e-4 && d2 < avoid * avoid { let d = d2.sqrt(); let w = (avoid - d) / avoid; dir.0 += (rx / d) * w * weight; dir.1 += (ry / d) * w * weight; true } else { false } };
+    #[inline] pub(super) fn sign_dir(v: f32, thresh: f32) -> i32 => { if v > thresh { 1 } else if v < -thresh { -1 } else { 0 } };
+    #[inline] pub(super) fn dist2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 => { let (dx, dy) = (ax - bx, ay - by); dx * dx + dy * dy };
 }
 
 pub(super) fn grid_bfs<const N: usize>(
@@ -120,11 +73,7 @@ crate::data_enums! {
     }
 }
 
-impl Default for PolicyKind {
-    fn default() -> Self {
-        PolicyKind::Mixed { expert_prob: 0.55, sticky_prob: 0.65, edge_probe_prob: 0.12 }
-    }
-}
+crate::impl_default!(PolicyKind => { PolicyKind::Mixed { expert_prob: 0.55, sticky_prob: 0.65, edge_probe_prob: 0.12 } };);
 
 /// Trait implemented by policies that pick an [`Action`] given the current [`StepInfo`] and [`Rng`].
 pub trait Policy: Send {
@@ -135,27 +84,19 @@ pub trait Policy: Send {
     fn act(&mut self, env_name: &str, space: &ActionSpace, info: &StepInfo, rng: &mut Rng) -> Action;
 }
 
-#[derive(Clone, Debug, Default)]
-struct PolicyState {
-    last_action: Option<Action>,
-    paired_center: Vec<f32>,
-    probe_remaining: u8,
-    probe_action: Option<Action>,
-    snake_step_hint: [Option<f32>; 2],
-}
-
-/// Stateful deterministic scripted policy driven by [`PolicyKind`].
-#[derive(Clone, Debug)]
-pub struct ScriptedPolicy {
-    kind: PolicyKind,
-    s: PolicyState,
+crate::pub_structs! {
+    #[derive(Clone, Debug, Default)]
+    struct PolicyState {
+        last_action: Option<Action>, paired_center: Vec<f32>, probe_remaining: u8, probe_action: Option<Action>,
+        snake_step_hint: [Option<f32>; 2],
+    }
+    /// Stateful deterministic scripted policy driven by [`PolicyKind`].
+    #[derive(Clone, Debug)]
+    pub struct ScriptedPolicy { kind: PolicyKind, s: PolicyState, }
 }
 
 impl ScriptedPolicy {
-    /// Creates a new scripted policy of `kind`.
-    pub fn new(kind: PolicyKind) -> Self {
-        ScriptedPolicy { kind, s: PolicyState::default() }
-    }
+    crate::short_fns!(pub fn new(kind: PolicyKind) -> Self => { ScriptedPolicy { kind, s: PolicyState::default() } } => "Creates a new scripted policy of `kind`.";);
 
     // Return one action now and keep its partner until the next step. Each
     // complete pair has the same mean for the episode, even near a bound.
@@ -189,10 +130,7 @@ impl ScriptedPolicy {
         Action::Continuous(first)
     }
 
-    /// The policy's configuration.
-    pub fn kind(&self) -> &PolicyKind {
-        &self.kind
-    }
+    crate::short_fns!(pub fn kind(&self) -> &PolicyKind => &self.kind => "The policy's configuration.";);
 
     fn update_snake_step_hint(&mut self, info: &StepInfo) {
         if let Some(head) = find_active(info, "head") {
@@ -218,9 +156,7 @@ impl ScriptedPolicy {
 }
 
 impl Policy for ScriptedPolicy {
-    fn reset(&mut self) {
-        self.s = PolicyState::default();
-    }
+    crate::short_fns!(fn reset(&mut self) => { self.s = PolicyState::default(); };);
 
     fn act(&mut self, env_name: &str, space: &ActionSpace, info: &StepInfo, rng: &mut Rng) -> Action {
         if env_name == "snake" {

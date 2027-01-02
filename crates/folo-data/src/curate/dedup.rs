@@ -14,9 +14,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-fn default_dhash_threshold() -> u32 {
-    DEFAULT_DHASH_THRESHOLD
-}
+crate::short_fns!(fn default_dhash_threshold() -> u32 => DEFAULT_DHASH_THRESHOLD;);
 
 crate::data_enums! {
     /// Which image to keep inside each duplicate / near-duplicate group.
@@ -44,14 +42,7 @@ crate::data_enums! {
 }
 
 impl CrossSplitPolicy {
-    fn split_priority_order(self) -> Option<[Split; 3]> {
-        match self {
-            CrossSplitPolicy::PreferTrain => Some([Split::Train, Split::Val, Split::Test]),
-            CrossSplitPolicy::PreferVal => Some([Split::Val, Split::Test, Split::Train]),
-            CrossSplitPolicy::PreferTest => Some([Split::Test, Split::Val, Split::Train]),
-            CrossSplitPolicy::IgnoreSplit | CrossSplitPolicy::WithinSplitOnly => None,
-        }
-    }
+    crate::short_fns!(fn split_priority_order(self) -> Option<[Split; 3]> => { match self { CrossSplitPolicy::PreferTrain => Some([Split::Train, Split::Val, Split::Test]), CrossSplitPolicy::PreferVal => Some([Split::Val, Split::Test, Split::Train]), CrossSplitPolicy::PreferTest => Some([Split::Test, Split::Val, Split::Train]), CrossSplitPolicy::IgnoreSplit | CrossSplitPolicy::WithinSplitOnly => None, } };);
 }
 
 crate::data_structs! {
@@ -106,14 +97,10 @@ impl DedupReport {
     }
 }
 
-struct ReadableNode {
-    split: Split,
-    index: usize,
-    path: PathBuf,
-    byte_key: (u128, u64),
-    dhash: Option<u64>,
-    resolution: Option<(u32, u32)>,
-    boxes: usize,
+crate::pub_structs! {
+    struct ReadableNode {
+        split: Split, index: usize, path: PathBuf, byte_key: (u128, u64), dhash: Option<u64>, resolution: Option<(u32, u32)>, boxes: usize,
+    }
 }
 
 fn cluster_nodes(
@@ -382,10 +369,7 @@ pub fn write_deduplicated(dataset: &LoadedDataset, out: &Path, opts: &DedupOptio
     Ok(report)
 }
 
-/// Opens `input`, deduplicates it according to `opts`, and (unless `opts.dry_run`) writes a clean YOLO dataset.
-pub fn deduplicate_path(input: impl AsRef<Path>, out: &Path, opts: &DedupOptions) -> Result<DedupReport> {
-    write_deduplicated(&open(input)?, out, opts)
-}
+crate::short_fns!(pub fn deduplicate_path(input: impl AsRef<Path>, out: &Path, opts: &DedupOptions) -> Result<DedupReport> => write_deduplicated(&open(input)?, out, opts) => "Opens `input`, deduplicates it according to `opts`, and (unless `opts.dry_run`) writes a clean YOLO dataset.";);
 
 #[cfg(test)]
 mod tests {

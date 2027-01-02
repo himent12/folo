@@ -24,17 +24,9 @@ const MIN_BYTES: usize = 1 << 20;
 /// no other limit on how many units they have and on the memory those need.
 const BATCH: usize = 16 << 10;
 
-#[inline]
-pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash = (hash ^ u64::from(b)).wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
-/// [`fnv1a_update`] with all of `parts` in order.
-pub(crate) fn fnv1a_parts<'a>(hash: u64, parts: impl Iterator<Item = &'a [u8]> + Clone) -> u64 {
-    if worth_splitting(parts.clone()) { in_units(hash, parts) } else { parts.fold(hash, fnv1a_update) }
+crate::short_fns! {
+    #[inline] pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 => { for &b in bytes { hash = (hash ^ u64::from(b)).wrapping_mul(FNV_PRIME); } hash };
+    pub(crate) fn fnv1a_parts<'a>(hash: u64, parts: impl Iterator<Item = &'a [u8]> + Clone) -> u64 => { if worth_splitting(parts.clone()) { in_units(hash, parts) } else { parts.fold(hash, fnv1a_update) } } => "[`fnv1a_update`] with all of `parts` in order.";
 }
 
 /// Writes `parts` to `out` and returns [`fnv1a_parts`]. Large data is hashed while it is written.
@@ -52,21 +44,9 @@ pub(crate) fn write_hashed(out: &mut impl Write, hash: u64, parts: &[&[u8]]) -> 
     Ok(digest)
 }
 
-fn worth_splitting<'a>(parts: impl Iterator<Item = &'a [u8]>) -> bool {
-    !crate::par::is_serial()
-        && rayon::current_num_threads() > 2
-        && parts.fold(0usize, |sum, p| sum.saturating_add(p.len())) >= MIN_BYTES
-}
-
-fn in_units<'a>(mut hash: u64, parts: impl Iterator<Item = &'a [u8]>) -> u64 {
-    let mut units = parts.flat_map(|p| p.chunks(UNIT));
-    loop {
-        let batch = Units::new(units.by_ref().take(BATCH).collect());
-        if batch.all.is_empty() {
-            return hash;
-        }
-        hash = hash_batch(hash, &batch);
-    }
+crate::short_fns! {
+    fn worth_splitting<'a>(parts: impl Iterator<Item = &'a [u8]>) -> bool => !crate::par::is_serial() && rayon::current_num_threads() > 2 && parts.fold(0usize, |sum, p| sum.saturating_add(p.len())) >= MIN_BYTES;
+    fn in_units<'a>(mut hash: u64, parts: impl Iterator<Item = &'a [u8]>) -> u64 => { let mut units = parts.flat_map(|p| p.chunks(UNIT)); loop { let batch = Units::new(units.by_ref().take(BATCH).collect()); if batch.all.is_empty() { return hash; } hash = hash_batch(hash, &batch); } };
 }
 
 fn hash_batch(mut hash: u64, units: &Units<'_>) -> u64 {
@@ -86,31 +66,17 @@ fn hash_batch(mut hash: u64, units: &Units<'_>) -> u64 {
     hash
 }
 
-/// The state before each unit, given what each one turns its 16 possible states into.
-fn chain(mut state: u8, after: &[[u16; 16]], next: impl Fn(u8, &[u16; 16]) -> u8) -> Vec<u8> {
-    let step = |after| {
-        let before = state;
-        state = next(before, after);
-        before
-    };
-    after.iter().map(step).collect()
-}
+crate::short_fns!(fn chain(mut state: u8, after: &[[u16; 16]], next: impl Fn(u8, &[u16; 16]) -> u8) -> Vec<u8> => { let step = |after| { let before = state; state = next(before, after); before }; after.iter().map(step).collect() } => "The state before each unit, given what each one turns its 16 possible states into.";);
 
-struct Units<'a> {
-    all: Vec<&'a [u8]>,
-    /// Groups of units of [`UNIT`] bytes, as indices into `all`.
-    whole: Vec<[usize; LANES]>,
-    /// The other units: shorter ones, and too few whole ones for a group.
-    rest: Vec<usize>,
+crate::pub_structs! {
+    struct Units<'a> {
+        all: Vec<&'a [u8]>, whole: Vec<[usize; LANES]> => "Groups of units of [`UNIT`] bytes, as indices into `all`.",
+        rest: Vec<usize> => "The other units: shorter ones, and too few whole ones for a group.",
+    }
 }
 
 impl<'a> Units<'a> {
-    fn new(all: Vec<&'a [u8]>) -> Self {
-        let (whole, mut rest): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| all[i].len() == UNIT);
-        let (whole, left) = whole.as_chunks::<LANES>();
-        rest.extend(left);
-        Units { all, whole: whole.to_vec(), rest }
-    }
+    crate::short_fns!(fn new(all: Vec<&'a [u8]>) -> Self => { let (whole, mut rest): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| all[i].len() == UNIT); let (whole, left) = whole.as_chunks::<LANES>(); rest.extend(left); Units { all, whole: whole.to_vec(), rest } };);
 
     /// The state after each unit, from `start(unit)` before it, with functions that take the states through a group
     /// of whole units and through one unit.
@@ -160,35 +126,11 @@ with_avx2! {
     fn low_bytes_one(unit: &[u8], lows: &mut [u16; 16]) = low_bytes_one_body;
 }
 
-#[inline(always)]
-fn low_bytes_whole_body(units: &[&[u8]; LANES], lows: &mut [[u16; 16]; LANES]) {
-    let units = units.map(|u| &u[..UNIT]);
-    for i in 0..UNIT {
-        for (unit, lows) in units.iter().zip(&mut *lows) {
-            low_step(unit[i], lows);
-        }
-    }
-}
-
-#[inline(always)]
-fn low_bytes_one_body(unit: &[u8], lows: &mut [u16; 16]) {
-    unit.iter().for_each(|&b| low_step(b, lows));
-}
-
-#[inline(always)]
-fn low_step(byte: u8, lows: &mut [u16; 16]) {
-    for l in lows {
-        *l = (*l ^ u16::from(byte)).wrapping_mul(FNV_PRIME as u16);
-    }
-}
-
-fn hash_whole(units: &[&[u8]; LANES], hashes: &mut [u64; LANES]) {
-    let units = units.map(|u| &u[..UNIT]);
-    for i in 0..UNIT {
-        for (unit, h) in units.iter().zip(&mut *hashes) {
-            *h = (*h ^ u64::from(unit[i])).wrapping_mul(FNV_PRIME);
-        }
-    }
+crate::short_fns! {
+    #[inline(always)] fn low_bytes_whole_body(units: &[&[u8]; LANES], lows: &mut [[u16; 16]; LANES]) => { let units = units.map(|u| &u[..UNIT]); for i in 0..UNIT { for (unit, lows) in units.iter().zip(&mut *lows) { low_step(unit[i], lows); } } };
+    #[inline(always)] fn low_bytes_one_body(unit: &[u8], lows: &mut [u16; 16]) => { unit.iter().for_each(|&b| low_step(b, lows)); };
+    #[inline(always)] fn low_step(byte: u8, lows: &mut [u16; 16]) => { for l in lows { *l = (*l ^ u16::from(byte)).wrapping_mul(FNV_PRIME as u16); } };
+    fn hash_whole(units: &[&[u8]; LANES], hashes: &mut [u64; LANES]) => { let units = units.map(|u| &u[..UNIT]); for i in 0..UNIT { for (unit, h) in units.iter().zip(&mut *hashes) { *h = (*h ^ u64::from(unit[i])).wrapping_mul(FNV_PRIME); } } };
 }
 
 #[cfg(test)]

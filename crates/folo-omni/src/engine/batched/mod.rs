@@ -42,26 +42,16 @@ pub(crate) use self::policy::ImaginationPrior;
 pub use self::state::{BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
 use self::state::{FuturePyramidTag, PrevFutureF3Tag};
 
-/// Parallel batched autoregressive rollout runtime over any [`OmniModel`].
-pub struct BatchedOmniRolloutEngine<M: OmniModel> {
-    pub(super) engine_id: u64,
-    pub(super) model: M,
-    pub(super) sample_cfg: SampleConfig,
-    pub(super) noise_mode: BatchedNoiseMode,
-    pub(super) prior_mode: BatchedPriorMode,
-    pub(super) state: BatchedOmniState,
-    pub(super) plans: ForwardPlans,
-    pub(super) perception_plans: ForwardPlans,
-    pub(super) future_head_plans: ForwardPlans,
-    pub(super) plans_enabled: AtomicBool,
-    pub(super) slot_masks: RolloutMasks,
-    pub(super) externals: Vec<Tensor>,
-    pub(super) future_weight_tensors: Vec<Tensor>,
-    pub(super) future_weights_sig_cache: (u64, u64),
-    #[cfg(test)]
-    pub(crate) shared_perception_hits: u64,
-    pub(super) device: Device,
-    pub(super) dtype: DType,
+crate::pub_structs! {
+    /// Parallel batched autoregressive rollout runtime over any [`OmniModel`].
+    pub struct BatchedOmniRolloutEngine<M: OmniModel> {
+        pub(super) engine_id: u64, pub(super) model: M, pub(super) sample_cfg: SampleConfig, pub(super) noise_mode: BatchedNoiseMode,
+        pub(super) prior_mode: BatchedPriorMode, pub(super) state: BatchedOmniState, pub(super) plans: ForwardPlans,
+        pub(super) perception_plans: ForwardPlans, pub(super) future_head_plans: ForwardPlans, pub(super) plans_enabled: AtomicBool,
+        pub(super) slot_masks: RolloutMasks, pub(super) externals: Vec<Tensor>, pub(super) future_weight_tensors: Vec<Tensor>,
+        pub(super) future_weights_sig_cache: (u64, u64), #[cfg(test)] pub(crate) shared_perception_hits: u64, pub(super) device: Device,
+        pub(super) dtype: DType,
+    }
 }
 
 impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
@@ -141,21 +131,13 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         self.future_weights_sig_cache.1
     }
 
-    fn optional_future_weights_sig(&mut self, state: &BatchedOmniState) -> Option<u64> {
-        (state.last_future_tag.is_some() || state.prev_future_f3_tag.is_some())
-            .then(|| self.cached_future_weights_sig())
-    }
+    crate::short_fns!(fn optional_future_weights_sig(&mut self, state: &BatchedOmniState) -> Option<u64> => (state.last_future_tag.is_some() || state.prev_future_f3_tag.is_some()) .then(|| self.cached_future_weights_sig()););
 
     super::rollout_engine_common_methods!(BatchedOmniState);
 
-    /// Consume the engine and return the underlying [`OmniModel`].
-    pub fn into_model(self) -> M {
-        self.model
-    }
-
-    /// Update the base Philox seed on the current batched state.
-    pub(crate) fn set_seed(&mut self, seed: u64) {
-        self.state.seed = seed;
+    crate::short_fns! {
+        pub fn into_model(self) -> M => self.model => "Consume the engine and return the underlying [`OmniModel`].";
+        pub(crate) fn set_seed(&mut self, seed: u64) => { self.state.seed = seed; } => "Update the base Philox seed on the current batched state.";
     }
 
     pub_accessors! {
@@ -173,13 +155,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         with_prior_mode(prior_mode: BatchedPriorMode) => "Builder-style setter for [`BatchedPriorMode`].";
     }
 
-    /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).
-    pub fn set_plans_enabled(&self, on: bool) {
-        self.plans_enabled.store(on, Ordering::Relaxed);
-        self.plans.set_enabled(on);
-        self.perception_plans.set_enabled(on);
-        self.future_head_plans.set_enabled(on);
-    }
+    crate::short_fns!(pub fn set_plans_enabled(&self, on: bool) => { self.plans_enabled.store(on, Ordering::Relaxed); self.plans.set_enabled(on); self.perception_plans.set_enabled(on); self.future_head_plans.set_enabled(on); } => "Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).";);
 
     fn finish_broadcast_reset(
         &mut self,
@@ -243,33 +219,9 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         )
     }
 
-    /// Broadcast a single-stream [`OmniRolloutState`] across all `B` branches on device with zero
-    /// pixel re-encoding, inheriting `context`, `action_history`, `memory`, `last_future`, `step`,
-    /// `seed`, and `philox_counter`.
-    pub fn reset_from_rollout_state(&mut self, state: &OmniRolloutState) -> Result<()> {
-        self.state = broadcast_rollout_state(
-            &self.model,
-            self.engine_id,
-            state,
-            self.state.batch_size,
-            self.device,
-            self.dtype,
-            "BatchedOmniRolloutEngine::reset_from_rollout_state",
-        )?;
-        Ok(())
-    }
-
-    /// Reset directly from a pre-batched `[B, C_z * L, H_op, W_op]` context tensor.
-    pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
-        let cfg = self.model.config();
-        let ah = empty_action_history(
-            &cfg.action,
-            self.state.batch_size,
-            cfg.context_len,
-            self.dtype,
-            self.device,
-        )?;
-        self.reset_tensor_with_history(context, ah, seed)
+    crate::short_fns! {
+        pub fn reset_from_rollout_state(&mut self, state: &OmniRolloutState) -> Result<()> => { self.state = broadcast_rollout_state( &self.model, self.engine_id, state, self.state.batch_size, self.device, self.dtype, "BatchedOmniRolloutEngine::reset_from_rollout_state", )?; Ok(()) } => "Broadcast a single-stream [`OmniRolloutState`] across all `B` branches on device with zero\npixel re-encoding, inheriting `context`, `action_history`, `memory`, `last_future`, `step`,\n`seed`, and `philox_counter`.";
+        pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> => { let cfg = self.model.config(); let ah = empty_action_history( &cfg.action, self.state.batch_size, cfg.context_len, self.dtype, self.device, )?; self.reset_tensor_with_history(context, ah, seed) } => "Reset directly from a pre-batched `[B, C_z * L, H_op, W_op]` context tensor.";
     }
 
     fn prepare_reset_context(
@@ -331,21 +283,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         self.finish_broadcast_reset(&ctx, action_history, seed, caller)
     }
 
-    /// Restore a previously snapshotted [`BatchedOmniState`] with strict validation.
-    pub fn restore_state(&mut self, state: &BatchedOmniState) -> Result<()> {
-        let future_weights_sig = self.optional_future_weights_sig(state);
-        self.state = validate_and_clone_batched_state(
-            &self.model,
-            self.engine_id,
-            state,
-            self.state.batch_size,
-            self.device,
-            self.dtype,
-            future_weights_sig,
-            "BatchedOmniRolloutEngine::restore_state",
-        )?;
-        Ok(())
-    }
+    crate::short_fns!(pub fn restore_state(&mut self, state: &BatchedOmniState) -> Result<()> => { let future_weights_sig = self.optional_future_weights_sig(state); self.state = validate_and_clone_batched_state( &self.model, self.engine_id, state, self.state.batch_size, self.device, self.dtype, future_weights_sig, "BatchedOmniRolloutEngine::restore_state", )?; Ok(()) } => "Restore a previously snapshotted [`BatchedOmniState`] with strict validation.";);
 
     /// Resample / prune active branches on device by gathering `branch_indices[i]` into slot `i`
     /// (`branch_indices.len() == self.batch_size()`, every index in `0..self.batch_size()`).
@@ -435,154 +373,23 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         Ok(())
     }
 
-    /// Decode a latent tensor `[N, C_z, H_op, W_op]` into RGB frames `[N, 3, H, W]` in `[-1, 1]`.
-    /// This operation has no frame history. Decoding raw endpoints applies clamping only
-    /// for RGB codecs. Use the sampled frames or the newest context slice for corrected RGB.
-    pub fn decode_latents(&self, latents: &Tensor) -> Result<Tensor> {
-        let cfg = self.sample_cfg;
-        self.decode_latents_with_config(latents, &cfg)
-    }
-
-    /// Decode a latent tensor `[N, C_z, H_op, W_op]` using explicit `cfg.clamp_output`.
-    /// This operation has no frame history. Decoding raw endpoints applies clamping only
-    /// for RGB codecs. Use the sampled frames or the newest context slice for corrected RGB.
-    pub fn decode_latents_with_config(&self, latents: &Tensor, cfg: &SampleConfig) -> Result<Tensor> {
-        decode_batched_latents(&self.model, self.device, self.dtype, latents, cfg)
-    }
-
-    /// Run ONE batched `decode_future_head_eval` pass over `step_future` (`[B, ...]`) and decode
-    /// every branch's detections cleanly (ZERO pixel decode, ZERO backbone re-encode).
-    pub fn decode_branch_detections(
-        &self,
-        step_future: &FuturePyramid,
-        nms: &NmsConfig,
-        iou_alpha: f32,
-    ) -> Result<Vec<Vec<Detection>>> {
-        let b = step_future.f3.dims().first().copied().unwrap_or(0);
-        self.decode_active_branch_detections(step_future, b, nms, iou_alpha)
-    }
-
-    /// Decode only the leading `active_branches` (`<= B`) branches of `step_future` in ONE batched
-    /// `decode_future_head_eval` pass so padded MPC slots skip head and NMS work.
-    pub fn decode_active_branch_detections(
-        &self,
-        step_future: &FuturePyramid,
-        active_branches: usize,
-        nms: &NmsConfig,
-        iou_alpha: f32,
-    ) -> Result<Vec<Vec<Detection>>> {
-        self.defer_active_branch_detections(step_future, active_branches, nms, iou_alpha)?.finish(None, nms)
-    }
-
-    /// As [`Self::decode_active_branch_detections`], but GPU candidates stay on the device until the caller
-    /// downloads them together with other tensors.
-    pub(crate) fn defer_active_branch_detections(
-        &self,
-        step_future: &FuturePyramid,
-        active_branches: usize,
-        nms: &NmsConfig,
-        iou_alpha: f32,
-    ) -> Result<PendingDetections> {
-        defer_active_branch_detections_inner(
-            self.model.omni_model(),
-            self.device,
-            &self.future_head_plans,
-            step_future,
-            active_branches,
-            nms,
-            iou_alpha,
-        )
-    }
-
-    /// Advance all `B` parallel trajectories by one step, decoding RGB frames (`frames: Some(...)`).
-    pub fn step_batch(&mut self, actions: &[Action]) -> Result<BatchedOmniStep> {
-        let cfg = self.sample_cfg;
-        self.step_batch_with_config(actions, &cfg)
-    }
-
-    /// Advance all `B` trajectories with an explicit [`SampleConfig`], decoding RGB frames.
-    pub fn step_batch_with_config(
-        &mut self,
-        actions: &[Action],
-        cfg: &SampleConfig,
-    ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, true, true, None)
-    }
-
-    /// Advance all `B` trajectories in latent space **without** calling `SpatialCodec::decode`
-    /// (`frames: None`, `future_pyramid: Some(...)`).
-    pub fn step_batch_latents(&mut self, actions: &[Action]) -> Result<BatchedOmniStep> {
-        let cfg = self.sample_cfg;
-        self.step_batch_latents_with_config(actions, &cfg)
-    }
-
-    /// Advance all `B` trajectories in latent space with an explicit [`SampleConfig`].
-    pub fn step_batch_latents_with_config(
-        &mut self,
-        actions: &[Action],
-        cfg: &SampleConfig,
-    ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, false, true, None)
-    }
-
-    /// Advance all `B` trajectories in latent space with explicit `emit_future` control (skipping
-    /// `FuturePyramidAdapter` when `emit_future == false` for pure `NeuralReward` MPC lookahead).
-    pub fn step_batch_latents_with_options(
-        &mut self,
-        actions: &[Action],
-        cfg: &SampleConfig,
-        emit_future: bool,
-    ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, false, emit_future, None)
-    }
-
-    /// Roll out a horizon of batched action slices, decoding RGB frames at every step.
-    pub fn rollout_batch(
-        &mut self,
-        actions_per_step: &[impl AsRef<[Action]>],
-    ) -> Result<Vec<BatchedOmniStep>> {
-        actions_per_step.iter().map(|a| self.step_batch(a.as_ref())).collect()
-    }
-
-    /// Roll out a horizon of batched action slices in latent space without pixel decoding.
-    pub fn rollout_batch_latents(
-        &mut self,
-        actions_per_step: &[impl AsRef<[Action]>],
-    ) -> Result<Vec<BatchedOmniStep>> {
-        actions_per_step.iter().map(|a| self.step_batch_latents(a.as_ref())).collect()
-    }
-
-    /// Advance all `B` parallel trajectories by one unconditioned step using the CFG null action
-    /// token, automatically skipping 2× CFG batching even when `sample_config().cfg_scale != 1.0`.
-    pub fn step_batch_unconditioned(&mut self) -> Result<BatchedOmniStep> {
-        let cfg = self.sample_cfg;
-        self.step_batch_unconditioned_with_config(&cfg)
-    }
-
-    /// Advance all `B` parallel trajectories by one unconditioned step with an explicit [`SampleConfig`]
-    /// (skipping 2× CFG batching even when `cfg.cfg_scale != 1.0`).
-    pub fn step_batch_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<BatchedOmniStep> {
-        self.step_null(cfg, true)
-    }
-
-    /// Advance all `B` parallel trajectories by one unconditioned step in latent space without
-    /// pixel decoding (skipping 2× CFG batching).
-    pub fn step_batch_unconditioned_latents(&mut self) -> Result<BatchedOmniStep> {
-        let cfg = self.sample_cfg;
-        self.step_null(&cfg, false)
-    }
-
-    fn step_null(&mut self, cfg: &SampleConfig, decode: bool) -> Result<BatchedOmniStep> {
-        let model_cfg = self.model.config();
-        let use_history = self.model.supports_action_history() && model_cfg.context_len > 1;
-        let null = null_action_batch_tensor(
-            &model_cfg.action,
-            self.state.batch_size,
-            use_history,
-            self.dtype,
-            self.device,
-        )?;
-        self.step_batch_tensor_inner(null, cfg, decode, true, false, None)
+    crate::short_fns! {
+        pub fn decode_latents(&self, latents: &Tensor) -> Result<Tensor> => { let cfg = self.sample_cfg; self.decode_latents_with_config(latents, &cfg) } => "Decode a latent tensor `[N, C_z, H_op, W_op]` into RGB frames `[N, 3, H, W]` in `[-1, 1]`.\nThis operation has no frame history. Decoding raw endpoints applies clamping only\nfor RGB codecs. Use the sampled frames or the newest context slice for corrected RGB.";
+        pub fn decode_latents_with_config(&self, latents: &Tensor, cfg: &SampleConfig) -> Result<Tensor> => decode_batched_latents(&self.model, self.device, self.dtype, latents, cfg) => "Decode a latent tensor `[N, C_z, H_op, W_op]` using explicit `cfg.clamp_output`.\nThis operation has no frame history. Decoding raw endpoints applies clamping only\nfor RGB codecs. Use the sampled frames or the newest context slice for corrected RGB.";
+        pub fn decode_branch_detections( &self, step_future: &FuturePyramid, nms: &NmsConfig, iou_alpha: f32, ) -> Result<Vec<Vec<Detection>>> => { let b = step_future.f3.dims().first().copied().unwrap_or(0); self.decode_active_branch_detections(step_future, b, nms, iou_alpha) } => "Run ONE batched `decode_future_head_eval` pass over `step_future` (`[B, ...]`) and decode\nevery branch's detections cleanly (ZERO pixel decode, ZERO backbone re-encode).";
+        pub fn decode_active_branch_detections( &self, step_future: &FuturePyramid, active_branches: usize, nms: &NmsConfig, iou_alpha: f32, ) -> Result<Vec<Vec<Detection>>> => self.defer_active_branch_detections(step_future, active_branches, nms, iou_alpha)?.finish(None, nms) => "Decode only the leading `active_branches` (`<= B`) branches of `step_future` in ONE batched\n`decode_future_head_eval` pass so padded MPC slots skip head and NMS work.";
+        pub(crate) fn defer_active_branch_detections( &self, step_future: &FuturePyramid, active_branches: usize, nms: &NmsConfig, iou_alpha: f32, ) -> Result<PendingDetections> => defer_active_branch_detections_inner( self.model.omni_model(), self.device, &self.future_head_plans, step_future, active_branches, nms, iou_alpha, ) => "As [`Self::decode_active_branch_detections`], but GPU candidates stay on the device until the caller\ndownloads them together with other tensors.";
+        pub fn step_batch(&mut self, actions: &[Action]) -> Result<BatchedOmniStep> => { let cfg = self.sample_cfg; self.step_batch_with_config(actions, &cfg) } => "Advance all `B` parallel trajectories by one step, decoding RGB frames (`frames: Some(...)`).";
+        pub fn step_batch_with_config( &mut self, actions: &[Action], cfg: &SampleConfig, ) -> Result<BatchedOmniStep> => self.step_batch_inner(actions, cfg, true, true, None) => "Advance all `B` trajectories with an explicit [`SampleConfig`], decoding RGB frames.";
+        pub fn step_batch_latents(&mut self, actions: &[Action]) -> Result<BatchedOmniStep> => { let cfg = self.sample_cfg; self.step_batch_latents_with_config(actions, &cfg) } => "Advance all `B` trajectories in latent space **without** calling `SpatialCodec::decode`\n(`frames: None`, `future_pyramid: Some(...)`).";
+        pub fn step_batch_latents_with_config( &mut self, actions: &[Action], cfg: &SampleConfig, ) -> Result<BatchedOmniStep> => self.step_batch_inner(actions, cfg, false, true, None) => "Advance all `B` trajectories in latent space with an explicit [`SampleConfig`].";
+        pub fn step_batch_latents_with_options( &mut self, actions: &[Action], cfg: &SampleConfig, emit_future: bool, ) -> Result<BatchedOmniStep> => self.step_batch_inner(actions, cfg, false, emit_future, None) => "Advance all `B` trajectories in latent space with explicit `emit_future` control (skipping\n`FuturePyramidAdapter` when `emit_future == false` for pure `NeuralReward` MPC lookahead).";
+        pub fn rollout_batch( &mut self, actions_per_step: &[impl AsRef<[Action]>], ) -> Result<Vec<BatchedOmniStep>> => actions_per_step.iter().map(|a| self.step_batch(a.as_ref())).collect() => "Roll out a horizon of batched action slices, decoding RGB frames at every step.";
+        pub fn rollout_batch_latents( &mut self, actions_per_step: &[impl AsRef<[Action]>], ) -> Result<Vec<BatchedOmniStep>> => actions_per_step.iter().map(|a| self.step_batch_latents(a.as_ref())).collect() => "Roll out a horizon of batched action slices in latent space without pixel decoding.";
+        pub fn step_batch_unconditioned(&mut self) -> Result<BatchedOmniStep> => { let cfg = self.sample_cfg; self.step_batch_unconditioned_with_config(&cfg) } => "Advance all `B` parallel trajectories by one unconditioned step using the CFG null action\ntoken, automatically skipping 2× CFG batching even when `sample_config().cfg_scale != 1.0`.";
+        pub fn step_batch_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<BatchedOmniStep> => self.step_null(cfg, true) => "Advance all `B` parallel trajectories by one unconditioned step with an explicit [`SampleConfig`]\n(skipping 2× CFG batching even when `cfg.cfg_scale != 1.0`).";
+        pub fn step_batch_unconditioned_latents(&mut self) -> Result<BatchedOmniStep> => { let cfg = self.sample_cfg; self.step_null(&cfg, false) } => "Advance all `B` parallel trajectories by one unconditioned step in latent space without\npixel decoding (skipping 2× CFG batching).";
+        fn step_null(&mut self, cfg: &SampleConfig, decode: bool) -> Result<BatchedOmniStep> => { let model_cfg = self.model.config(); let use_history = self.model.supports_action_history() && model_cfg.context_len > 1; let null = null_action_batch_tensor( &model_cfg.action, self.state.batch_size, use_history, self.dtype, self.device, )?; self.step_batch_tensor_inner(null, cfg, decode, true, false, None) };
     }
 
     /// Advance all `B` parallel trajectories by one autonomous action-free step under `mode`
@@ -609,16 +416,5 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         self.step_batch_tensor_inner(action_tensor, &cfg, true, true, true, None)
     }
 
-    /// Roll out `horizon` autonomous action-free batched steps under `mode`.
-    pub fn rollout_batch_autonomous(
-        &mut self,
-        horizon: usize,
-        mode: AutonomousForecastMode,
-    ) -> Result<Vec<BatchedOmniStep>> {
-        let _ = mode.resolve(
-            self.model.omni_model().action_prior.is_some(),
-            "BatchedOmniRolloutEngine::rollout_batch_autonomous",
-        )?;
-        (0..horizon).map(|_| self.step_batch_autonomous(mode)).collect()
-    }
+    crate::short_fns!(pub fn rollout_batch_autonomous( &mut self, horizon: usize, mode: AutonomousForecastMode, ) -> Result<Vec<BatchedOmniStep>> => { let _ = mode.resolve( self.model.omni_model().action_prior.is_some(), "BatchedOmniRolloutEngine::rollout_batch_autonomous", )?; (0..horizon).map(|_| self.step_batch_autonomous(mode)).collect() } => "Roll out `horizon` autonomous action-free batched steps under `mode`.";);
 }

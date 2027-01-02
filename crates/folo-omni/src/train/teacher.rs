@@ -85,21 +85,14 @@ impl VisionTeacherConfig {
     }
 }
 
-/// Boxes for a single frame slot, including which rows came from the teacher
-/// even when the teacher found no objects.
-pub(super) struct SlotLabels {
-    pub boxes: Option<BatchFrameBoxes>,
-    pub pseudo: Option<Vec<bool>>,
-}
-
-/// Strictly frozen [`FoloV2Model`] teacher producing deterministic normalized [`FrameBox`]
-/// pseudo-labels from `[-1, 1]` Omni pixel frames.
-pub struct FrozenVisionTeacher {
-    model: FoloV2Model,
-    teacher_classes: Vec<String>,
-    student_classes: Vec<String>,
-    resolved_class_map: Vec<Option<u32>>,
-    config: VisionTeacherConfig,
+crate::pub_structs! {
+    #[doc = "Boxes for a single frame slot, including which rows came from the teacher\neven when the teacher found no objects."]
+    pub(super) struct SlotLabels { pub boxes: Option<BatchFrameBoxes>, pub pseudo: Option<Vec<bool>>, }
+    #[doc = "Strictly frozen [`FoloV2Model`] teacher producing deterministic normalized [`FrameBox`]\npseudo-labels from `[-1, 1]` Omni pixel frames."]
+    pub struct FrozenVisionTeacher {
+        model: FoloV2Model, teacher_classes: Vec<String>, student_classes: Vec<String>, resolved_class_map: Vec<Option<u32>>,
+        config: VisionTeacherConfig,
+    }
 }
 
 impl FrozenVisionTeacher {
@@ -226,10 +219,7 @@ impl FrozenVisionTeacher {
         call dtype => model.dtype() -> DType = "Floating dtype of the frozen teacher weights.";
     }
 
-    /// Whether any internal teacher parameter has `requires_grad == true` (always `false`).
-    pub fn any_requires_grad(&self) -> bool {
-        self.model.parameters().iter().any(Tensor::requires_grad)
-    }
+    crate::short_fns!(pub fn any_requires_grad(&self) -> bool => self.model.parameters().iter().any(Tensor::requires_grad) => "Whether any internal teacher parameter has `requires_grad == true` (always `false`).";);
 
     /// Deterministic 64-bit FNV-1a fingerprint covering the teacher's architecture config,
     /// active head mode, fused state, dtype, class order/mapping, and every parameter & buffer
@@ -291,10 +281,7 @@ impl FrozenVisionTeacher {
         Ok(h.finish())
     }
 
-    /// Validate that this teacher's class mapping and class names are compatible with `student_cfg`.
-    pub fn validate_for_student(&self, student_cfg: &OmniModelConfig) -> Result<()> {
-        self.validate_for_student_classes(student_cfg, None)
-    }
+    crate::short_fns!(pub fn validate_for_student(&self, student_cfg: &OmniModelConfig) -> Result<()> => self.validate_for_student_classes(student_cfg, None) => "Validate that this teacher's class mapping and class names are compatible with `student_cfg`.";);
 
     /// Validate that this teacher's class mapping and class names match both `student_cfg` and any
     /// available dataset sidecar class order (`dataset_classes`, used even when
@@ -550,9 +537,7 @@ fn clone_isolated_frozen_v2(src: &FoloV2Model, dev: Device, dt: DType) -> Result
 }
 
 impl SlotLabels {
-    pub(super) fn ground_truth(boxes: Option<BatchFrameBoxes>) -> Self {
-        Self { boxes, pseudo: None }
-    }
+    crate::short_fns!(pub(super) fn ground_truth(boxes: Option<BatchFrameBoxes>) -> Self => { Self { boxes, pseudo: None } };);
 
     fn plan(&mut self, batch: usize, override_gt: bool) -> Result<Vec<u32>> {
         if let Some(existing) = self.boxes.as_ref() {

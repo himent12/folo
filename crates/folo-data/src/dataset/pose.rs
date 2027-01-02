@@ -64,16 +64,9 @@ crate::data_structs! {
 }
 
 impl KeypointLayout {
-    /// A checked layout.
-    pub fn new(kpt_shape: [usize; 2], flip_idx: Option<Vec<usize>>) -> Result<Self> {
-        let layout = KeypointLayout { kpt_shape, flip_idx };
-        layout.check()?;
-        Ok(layout)
-    }
-
-    /// The 17 COCO person keypoints with visibility flags.
-    pub fn coco() -> Self {
-        KeypointLayout { kpt_shape: [17, 3], flip_idx: Some(COCO_FLIP_IDX.to_vec()) }
+    crate::short_fns! {
+        pub fn new(kpt_shape: [usize; 2], flip_idx: Option<Vec<usize>>) -> Result<Self> => { let layout = KeypointLayout { kpt_shape, flip_idx }; layout.check()?; Ok(layout) } => "A checked layout.";
+        pub fn coco() -> Self => { KeypointLayout { kpt_shape: [17, 3], flip_idx: Some(COCO_FLIP_IDX.to_vec()) } } => "The 17 COCO person keypoints with visibility flags.";
     }
 
     /// Fails with [`DataError::Config`] unless the shape is supported and `flip_idx` pairs up all keypoints.
@@ -92,51 +85,30 @@ impl KeypointLayout {
         Ok(())
     }
 
-    /// Keypoints per object.
-    pub fn num_keypoints(&self) -> usize {
-        self.kpt_shape[0]
-    }
-
-    /// Whether labels have a visibility flag.
-    pub fn has_visibility(&self) -> bool {
-        self.kpt_shape[1] == 3
+    crate::short_fns! {
+        pub fn num_keypoints(&self) -> usize => self.kpt_shape[0] => "Keypoints per object.";
+        pub fn has_visibility(&self) -> bool => self.kpt_shape[1] == 3 => "Whether labels have a visibility flag.";
     }
 }
 
 impl KeypointLabel {
-    /// A labelled keypoint.
-    pub fn new(x: f32, y: f32, visibility: Visibility) -> Self {
-        if visibility == Visibility::Unlabeled { Self::default() } else { KeypointLabel { x, y, visibility } }
-    }
-
-    /// Whether the position means something (visibility above 0).
-    pub fn is_labeled(&self) -> bool {
-        self.visibility != Visibility::Unlabeled
+    crate::short_fns! {
+        pub fn new(x: f32, y: f32, visibility: Visibility) -> Self => { if visibility == Visibility::Unlabeled { Self::default() } else { KeypointLabel { x, y, visibility } } } => "A labelled keypoint.";
+        pub fn is_labeled(&self) -> bool => self.visibility != Visibility::Unlabeled => "Whether the position means something (visibility above 0).";
     }
 }
 
 impl PoseLabel {
-    /// A label for a dataset with this layout.
-    ///
-    /// # Panics
-    /// If the number of keypoints is not the layout's.
-    pub fn new(bbox: BBox, keypoints: Vec<KeypointLabel>, layout: &KeypointLayout) -> Self {
-        assert_eq!(keypoints.len(), layout.num_keypoints(), "keypoints of another layout");
-        PoseLabel { bbox, keypoints, has_visibility: layout.has_visibility() }
-    }
+    crate::short_fns!(pub fn new(bbox: BBox, keypoints: Vec<KeypointLabel>, layout: &KeypointLayout) -> Self => { assert_eq!(keypoints.len(), layout.num_keypoints(), "keypoints of another layout"); PoseLabel { bbox, keypoints, has_visibility: layout.has_visibility() } } => "A label for a dataset with this layout.\n\n# Panics\nIf the number of keypoints is not the layout's.";);
 }
 
 impl TaskLabel for PoseLabel {
     type Layout = KeypointLayout;
 
-    fn class(&self) -> u32 {
-        self.bbox.class
-    }
-    fn bbox(&self) -> BBox {
-        self.bbox
-    }
-    fn can_flip(layout: &KeypointLayout) -> bool {
-        layout.flip_idx.is_some()
+    crate::short_fns! {
+        fn class(&self) -> u32 => self.bbox.class;
+        fn bbox(&self) -> BBox => self.bbox;
+        fn can_flip(layout: &KeypointLayout) -> bool => layout.flip_idx.is_some();
     }
     fn flip_horizontal(&mut self, layout: &KeypointLayout) -> Result<()> {
         // The fields are public, so a layout may not have been checked yet.
@@ -152,21 +124,9 @@ impl TaskLabel for PoseLabel {
         self.bbox.cx = 1.0 - self.bbox.cx;
         Ok(())
     }
-    fn letterbox(&mut self, lb: &Letterbox) {
-        self.bbox = lb.map_box(&self.bbox);
-        for k in self.keypoints.iter_mut().filter(|k| k.is_labeled()) {
-            [k.x, k.y] = task::map_norm_point(lb, [k.x, k.y]);
-        }
-    }
-    fn write_line(&self, out: &mut String) {
-        let b = &self.bbox;
-        let _ = write!(out, "{} {} {} {} {}", b.class, b.cx, b.cy, b.w, b.h);
-        for k in &self.keypoints {
-            let _ = write!(out, " {} {}", k.x, k.y);
-            if self.has_visibility {
-                let _ = write!(out, " {}", k.visibility as u8);
-            }
-        }
+    crate::short_fns! {
+        fn letterbox(&mut self, lb: &Letterbox) => { self.bbox = lb.map_box(&self.bbox); for k in self.keypoints.iter_mut().filter(|k| k.is_labeled()) { [k.x, k.y] = task::map_norm_point(lb, [k.x, k.y]); } };
+        fn write_line(&self, out: &mut String) => { let b = &self.bbox; let _ = write!(out, "{} {} {} {} {}", b.class, b.cx, b.cy, b.w, b.h); for k in &self.keypoints { let _ = write!(out, " {} {}", k.x, k.y); if self.has_visibility { let _ = write!(out, " {}", k.visibility as u8); } } };
     }
 }
 
@@ -233,16 +193,7 @@ fn parse_line(
     Ok(TaskLine::Label { label: PoseLabel::new(bbox, keypoints, layout), clipped })
 }
 
-/// Parses the text of a YOLO pose label file into its labels and warnings. A malformed line fails with its 1-based
-/// number and what is wrong with it, and a layout that is not supported as line 0.
-pub fn parse_pose_labels(
-    text: &str,
-    num_classes: Option<usize>,
-    layout: &KeypointLayout,
-) -> Result<(Vec<PoseLabel>, Vec<String>), (usize, String)> {
-    layout.check().map_err(|e| (0, e.to_string()))?;
-    task::parse_text(text, |line| parse_line(line, num_classes, layout))
-}
+crate::short_fns!(pub fn parse_pose_labels( text: &str, num_classes: Option<usize>, layout: &KeypointLayout, ) -> Result<(Vec<PoseLabel>, Vec<String>), (usize, String)> => { layout.check().map_err(|e| (0, e.to_string()))?; task::parse_text(text, |line| parse_line(line, num_classes, layout)) } => "Parses the text of a YOLO pose label file into its labels and warnings. A malformed line fails with its 1-based\nnumber and what is wrong with it, and a layout that is not supported as line 0.";);
 
 fn layout_from_yaml(yaml: &serde_yaml::Value, shown: &str) -> Result<KeypointLayout> {
     let list = |key: &str| -> Result<Option<Vec<usize>>> {
@@ -265,10 +216,7 @@ fn layout_from_yaml(yaml: &serde_yaml::Value, shown: &str) -> Result<KeypointLay
         .map_err(|e| DataError::Format(format!("{shown}: {e}")))
 }
 
-/// Opens a YOLO pose dataset: a `data.yaml` with `kpt_shape`, or the folder that holds it.
-pub fn open_pose(path: impl AsRef<Path>) -> Result<LoadedPose> {
-    task::open_task(path.as_ref(), layout_from_yaml, parse_line)
-}
+crate::short_fns!(pub fn open_pose(path: impl AsRef<Path>) -> Result<LoadedPose> => task::open_task(path.as_ref(), layout_from_yaml, parse_line) => "Opens a YOLO pose dataset: a `data.yaml` with `kpt_shape`, or the folder that holds it.";);
 
 #[cfg(test)]
 mod tests {
@@ -278,9 +226,7 @@ mod tests {
     use crate::test_util::{assert_err_contains, write_file, write_png};
     use folo_test_support::TestDir;
 
-    fn layout(dims: usize) -> KeypointLayout {
-        KeypointLayout::new([3, dims], Some(vec![0, 2, 1])).unwrap()
-    }
+    crate::short_fns!(fn layout(dims: usize) -> KeypointLayout => KeypointLayout::new([3, dims], Some(vec![0, 2, 1])).unwrap(););
 
     #[test]
     fn layout_parsing_mirroring_and_letterbox() {

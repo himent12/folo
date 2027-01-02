@@ -25,22 +25,14 @@ const MAX_AGE: Duration = Duration::from_secs(60 * 86_400);
 pub const MAX_TOTAL: u64 = 2 << 30;
 const SETTLE: Duration = Duration::from_secs(2);
 
-/// Caches dataset scans in `dir` from now on (`None`, the default, turns the cache off).
-pub fn set_scan_cache_dir(dir: Option<PathBuf>) {
-    *DIR.lock().unwrap_or_else(|p| p.into_inner()) = dir;
+crate::short_fns! {
+    pub fn set_scan_cache_dir(dir: Option<PathBuf>) => { *DIR.lock().unwrap_or_else(|p| p.into_inner()) = dir; } => "Caches dataset scans in `dir` from now on (`None`, the default, turns the cache off).";
+    pub fn scan_cache_dir() -> Option<PathBuf> => DIR.lock().unwrap_or_else(|p| p.into_inner()).clone() => "The folder set by [`set_scan_cache_dir`].";
 }
 
-/// The folder set by [`set_scan_cache_dir`].
-pub fn scan_cache_dir() -> Option<PathBuf> {
-    DIR.lock().unwrap_or_else(|p| p.into_inner()).clone()
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Settings {
-    pub dir: Option<PathBuf>,
-    pub min_files: usize,
-    pub list: bool,
-    pub now: Option<SystemTime>,
+crate::pub_structs! {
+    #[derive(Clone, Debug)]
+    pub(crate) struct Settings { pub dir: Option<PathBuf>, pub min_files: usize, pub list: bool, pub now: Option<SystemTime>, }
 }
 
 thread_local! {
@@ -59,54 +51,25 @@ impl Settings {
         s
     }
 
-    fn new(dir: Option<PathBuf>, guarded: bool) -> Self {
-        Settings { dir: (!guarded).then_some(dir).flatten(), min_files: MIN_FILES, list: !guarded, now: None }
-    }
+    crate::short_fns!(fn new(dir: Option<PathBuf>, guarded: bool) -> Self => { Settings { dir: (!guarded).then_some(dir).flatten(), min_files: MIN_FILES, list: !guarded, now: None } };);
 }
 
-#[cfg(test)]
-pub(crate) fn with_settings<T>(settings: Settings, f: impl FnOnce() -> T) -> T {
-    let prev = OVERRIDE.with(|o| o.replace(Some(settings)));
-    let out = f();
-    OVERRIDE.with(|o| *o.borrow_mut() = prev);
-    out
-}
+crate::short_fns!(#[cfg(test)] pub(crate) fn with_settings<T>(settings: Settings, f: impl FnOnce() -> T) -> T => { let prev = OVERRIDE.with(|o| o.replace(Some(settings))); let out = f(); OVERRIDE.with(|o| *o.borrow_mut() = prev); out };);
 
-/// A file's length and modification time (nanoseconds since Unix epoch).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Stamp {
-    pub len: u64,
-    pub mtime: i64,
+crate::pub_structs! {
+    /// A file's length and modification time (nanoseconds since Unix epoch).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Stamp { pub len: u64, pub mtime: i64, }
 }
 
 impl Stamp {
-    pub fn of(m: &std::fs::Metadata) -> Option<Self> {
-        let mtime = match m.modified().ok()?.duration_since(UNIX_EPOCH) {
-            Ok(d) => i64::try_from(d.as_nanos()).ok()?,
-            Err(e) => -i64::try_from(e.duration().as_nanos()).ok()?,
-        };
-        Some(Stamp { len: m.len(), mtime })
-    }
-
-    pub fn settled(&self, now: SystemTime) -> bool {
-        let Ok(now) = now.duration_since(UNIX_EPOCH) else { return false };
-        let now = i64::try_from(now.as_nanos()).unwrap_or(i64::MAX);
-        self.mtime <= now.saturating_sub(SETTLE.as_nanos() as i64)
+    crate::short_fns! {
+        pub fn of(m: &std::fs::Metadata) -> Option<Self> => { let mtime = match m.modified().ok()?.duration_since(UNIX_EPOCH) { Ok(d) => i64::try_from(d.as_nanos()).ok()?, Err(e) => -i64::try_from(e.duration().as_nanos()).ok()?, }; Some(Stamp { len: m.len(), mtime }) };
+        pub fn settled(&self, now: SystemTime) -> bool => { let Ok(now) = now.duration_since(UNIX_EPOCH) else { return false }; let now = i64::try_from(now.as_nanos()).unwrap_or(i64::MAX); self.mtime <= now.saturating_sub(SETTLE.as_nanos() as i64) };
     }
 }
 
-/// 64-bit FNV-1a: cache file names and checksums.
-pub(crate) fn fnv(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let (chunks, rest) = data.as_chunks::<8>();
-    for c in chunks {
-        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for &b in rest {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
+crate::short_fns!(pub(crate) fn fnv(data: &[u8]) -> u64 => { let mut h: u64 = 0xcbf2_9ce4_8422_2325; let (chunks, rest) = data.as_chunks::<8>(); for c in chunks { h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(0x0000_0100_0000_01b3); } for &b in rest { h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3); } h } => "64-bit FNV-1a: cache file names and checksums.";);
 
 macro_rules! enc_le {
     ($($t:ident),*) => { $(pub fn $t(&mut self, v: $t) { self.0.extend_from_slice(&v.to_le_bytes()); })* };
@@ -122,63 +85,19 @@ macro_rules! dec_le {
 pub(crate) struct Enc(pub Vec<u8>);
 impl Enc {
     enc_le!(u32, u64, i64);
-    pub fn u8(&mut self, v: u8) {
-        self.0.push(v);
-    }
-    pub fn f32s<const N: usize>(&mut self, arr: [f32; N]) {
-        for v in arr {
-            self.u32(v.to_bits());
-        }
-    }
-    pub fn str(&mut self, s: &str) {
-        self.u64(s.len() as u64);
-        self.0.extend_from_slice(s.as_bytes());
-    }
-    pub fn opt<T>(&mut self, v: Option<&T>, f: impl FnOnce(&mut Self, &T)) {
-        match v {
-            Some(x) => {
-                self.u8(1);
-                f(self, x);
-            }
-            None => self.u8(0),
-        }
-    }
-    pub fn opt_str(&mut self, s: Option<&str>) {
-        self.opt(s.as_ref(), |e, s| e.str(s));
-    }
-    pub fn path(&mut self, p: &Path) -> Option<()> {
-        self.str(p.to_str()?);
-        Some(())
-    }
-    pub fn str_slice(&mut self, items: &[String]) {
-        self.slice(items, |e, s| e.str(s));
-    }
-    pub fn u32_slice(&mut self, items: &[u32]) {
-        self.slice(items, |e, &v| e.u32(v));
-    }
-    pub fn stamp(&mut self, s: Stamp) {
-        self.u64(s.len);
-        self.i64(s.mtime);
-    }
-    pub fn len(&mut self, n: usize) {
-        self.u64(n as u64);
-    }
-    pub fn slice<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
-        self.len(items.len());
-        for item in items {
-            f(self, item);
-        }
-    }
-    pub fn try_slice<T>(
-        &mut self,
-        items: &[T],
-        mut f: impl FnMut(&mut Self, &T) -> Option<()>,
-    ) -> Option<()> {
-        self.len(items.len());
-        for item in items {
-            f(self, item)?;
-        }
-        Some(())
+    crate::short_fns! {
+        pub fn u8(&mut self, v: u8) => { self.0.push(v); };
+        pub fn f32s<const N: usize>(&mut self, arr: [f32; N]) => { for v in arr { self.u32(v.to_bits()); } };
+        pub fn str(&mut self, s: &str) => { self.u64(s.len() as u64); self.0.extend_from_slice(s.as_bytes()); };
+        pub fn opt<T>(&mut self, v: Option<&T>, f: impl FnOnce(&mut Self, &T)) => { match v { Some(x) => { self.u8(1); f(self, x); } None => self.u8(0), } };
+        pub fn opt_str(&mut self, s: Option<&str>) => { self.opt(s.as_ref(), |e, s| e.str(s)); };
+        pub fn path(&mut self, p: &Path) -> Option<()> => { self.str(p.to_str()?); Some(()) };
+        pub fn str_slice(&mut self, items: &[String]) => { self.slice(items, |e, s| e.str(s)); };
+        pub fn u32_slice(&mut self, items: &[u32]) => { self.slice(items, |e, &v| e.u32(v)); };
+        pub fn stamp(&mut self, s: Stamp) => { self.u64(s.len); self.i64(s.mtime); };
+        pub fn len(&mut self, n: usize) => { self.u64(n as u64); };
+        pub fn slice<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) => { self.len(items.len()); for item in items { f(self, item); } };
+        pub fn try_slice<T>( &mut self, items: &[T], mut f: impl FnMut(&mut Self, &T) -> Option<()>, ) -> Option<()> => { self.len(items.len()); for item in items { f(self, item)?; } Some(()) };
     }
 }
 
@@ -186,70 +105,25 @@ impl Enc {
 pub(crate) struct Dec<'a>(pub &'a [u8]);
 impl<'a> Dec<'a> {
     dec_le!(u32, u64, i64);
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (a, b) = self.0.split_at_checked(n)?;
-        self.0 = b;
-        Some(a)
-    }
-    pub fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-    pub fn f32s<const N: usize>(&mut self) -> Option<[f32; N]> {
-        let mut out = [0.0; N];
-        for slot in &mut out {
-            *slot = f32::from_bits(self.u32()?);
-        }
-        Some(out)
-    }
-    pub fn str(&mut self) -> Option<&'a str> {
-        let n = usize::try_from(self.u64()?).ok()?;
-        std::str::from_utf8(self.take(n)?).ok()
-    }
-    pub fn string(&mut self) -> Option<String> {
-        Some(self.str()?.to_string())
-    }
-    pub fn path(&mut self) -> Option<PathBuf> {
-        Some(PathBuf::from(self.str()?))
-    }
-    pub fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
-        match self.u8()? {
-            0 => Some(None),
-            1 => Some(Some(f(self)?)),
-            _ => None,
-        }
-    }
-    pub fn opt_str(&mut self) -> Option<Option<&'a str>> {
-        self.opt(Self::str)
-    }
-    pub fn str_vec(&mut self) -> Option<Vec<String>> {
-        self.vec(8, Self::string)
-    }
-    pub fn u32_vec(&mut self) -> Option<Vec<u32>> {
-        self.vec(4, Self::u32)
-    }
-    pub fn stamp(&mut self) -> Option<Stamp> {
-        Some(Stamp { len: self.u64()?, mtime: self.i64()? })
-    }
-    pub fn len(&mut self, min_item: usize) -> Option<usize> {
-        let n = usize::try_from(self.u64()?).ok()?;
-        (n.checked_mul(min_item.max(1))? <= self.0.len()).then_some(n)
-    }
-    pub fn vec<T>(&mut self, min_item: usize, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
-        let n = self.len(min_item)?;
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(f(self)?);
-        }
-        Some(out)
-    }
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    crate::short_fns! {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> => { let (a, b) = self.0.split_at_checked(n)?; self.0 = b; Some(a) };
+        pub fn u8(&mut self) -> Option<u8> => Some(self.take(1)?[0]);
+        pub fn f32s<const N: usize>(&mut self) -> Option<[f32; N]> => { let mut out = [0.0; N]; for slot in &mut out { *slot = f32::from_bits(self.u32()?); } Some(out) };
+        pub fn str(&mut self) -> Option<&'a str> => { let n = usize::try_from(self.u64()?).ok()?; std::str::from_utf8(self.take(n)?).ok() };
+        pub fn string(&mut self) -> Option<String> => Some(self.str()?.to_string());
+        pub fn path(&mut self) -> Option<PathBuf> => Some(PathBuf::from(self.str()?));
+        pub fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> => { match self.u8()? { 0 => Some(None), 1 => Some(Some(f(self)?)), _ => None, } };
+        pub fn opt_str(&mut self) -> Option<Option<&'a str>> => self.opt(Self::str);
+        pub fn str_vec(&mut self) -> Option<Vec<String>> => self.vec(8, Self::string);
+        pub fn u32_vec(&mut self) -> Option<Vec<u32>> => self.vec(4, Self::u32);
+        pub fn stamp(&mut self) -> Option<Stamp> => Some(Stamp { len: self.u64()?, mtime: self.i64()? });
+        pub fn len(&mut self, min_item: usize) -> Option<usize> => { let n = usize::try_from(self.u64()?).ok()?; (n.checked_mul(min_item.max(1))? <= self.0.len()).then_some(n) };
+        pub fn vec<T>(&mut self, min_item: usize, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> => { let n = self.len(min_item)?; let mut out = Vec::with_capacity(n); for _ in 0..n { out.push(f(self)?); } Some(out) };
+        pub fn is_empty(&self) -> bool => self.0.is_empty();
     }
 }
 
-fn file_for(dir: &Path, kind: &str, key: &str) -> PathBuf {
-    dir.join(format!("{kind}-{:016x}.bin", fnv(key.as_bytes())))
-}
+crate::short_fns!(fn file_for(dir: &Path, kind: &str, key: &str) -> PathBuf => dir.join(format!("{kind}-{:016x}.bin", fnv(key.as_bytes()))););
 
 pub(crate) fn read(dir: &Path, kind: &str, key: &str) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(file_for(dir, kind, key)).ok()?;

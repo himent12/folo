@@ -62,27 +62,9 @@ folo_data::data_structs! {
 }
 
 impl VaeAugmentConfig {
-    /// Recommended preset for unseen-venue photometric, white-balance, flip, and denoising
-    /// generalization (`flip_lr_prob = 0.5`, `brightness_jitter = 0.15`,
-    /// `contrast_jitter = 0.20`, `color_temp_jitter = 0.12`, `noise_std = 0.02`).
-    pub fn domain_generalization() -> Self {
-        Self {
-            flip_lr_prob: 0.5,
-            brightness_jitter: 0.15,
-            contrast_jitter: 0.20,
-            color_temp_jitter: 0.12,
-            noise_std: 0.02,
-        }
-    }
-
-    /// Returns `true` if any augmentation parameter is strictly positive.
-    #[inline]
-    pub fn is_active(&self) -> bool {
-        self.flip_lr_prob > 0.0
-            || self.brightness_jitter > 0.0
-            || self.contrast_jitter > 0.0
-            || self.color_temp_jitter > 0.0
-            || self.noise_std > 0.0
+    crate::short_fns! {
+        pub fn domain_generalization() -> Self => { Self { flip_lr_prob: 0.5, brightness_jitter: 0.15, contrast_jitter: 0.20, color_temp_jitter: 0.12, noise_std: 0.02, } } => "Recommended preset for unseen-venue photometric, white-balance, flip, and denoising\ngeneralization (`flip_lr_prob = 0.5`, `brightness_jitter = 0.15`,\n`contrast_jitter = 0.20`, `color_temp_jitter = 0.12`, `noise_std = 0.02`).";
+        #[inline] pub fn is_active(&self) -> bool => self.flip_lr_prob > 0.0 || self.brightness_jitter > 0.0 || self.contrast_jitter > 0.0 || self.color_temp_jitter > 0.0 || self.noise_std > 0.0 => "Returns `true` if any augmentation parameter is strictly positive.";
     }
 
     /// Validate that every augmentation parameter is finite and within its documented bounds.
@@ -259,14 +241,7 @@ pub async fn evaluate_vae_domain_shift_async(
     finish_domain_shift_metrics(&vals)
 }
 
-/// Require positive spatial dimensions divisible by the VAE downsampling factor.
-pub(super) fn check_vae_spatial_divisible(h: usize, w: usize, ds: usize, op: &str) -> Result<()> {
-    invalid_if!(
-        h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds),
-        "{op}: spatial size {h}x{w} must be >= {ds} and divisible by {ds}"
-    );
-    Ok(())
-}
+crate::short_fns!(pub(super) fn check_vae_spatial_divisible(h: usize, w: usize, ds: usize, op: &str) -> Result<()> => { invalid_if!( h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds), "{op}: spatial size {h}x{w} must be >= {ds} and divisible by {ds}" ); Ok(()) } => "Require positive spatial dimensions divisible by the VAE downsampling factor.";);
 
 fn build_domain_shift_stats_tensor(vae: &WorldVae, clean_frames: &Tensor) -> Result<Tensor> {
     let (_b, h, w) = validate_rgb_batch(clean_frames, "evaluate_vae_domain_shift")?;
@@ -307,14 +282,7 @@ fn build_domain_shift_stats_tensor(vae: &WorldVae, clean_frames: &Tensor) -> Res
     })
 }
 
-fn recon_mse_mae_tensors(vae: &WorldVae, frames_f32: &Tensor) -> Result<(Tensor, Tensor)> {
-    let z = vae.encode(frames_f32)?;
-    let recon = match_dtype(&vae.decode(&z)?, DType::F32)?;
-    let diff = recon.sub(frames_f32)?;
-    let mse_t = diff.square()?.mean_all()?.reshape([1])?;
-    let mae_t = diff.abs()?.mean_all()?.reshape([1])?;
-    Ok((mse_t, mae_t))
-}
+crate::short_fns!(fn recon_mse_mae_tensors(vae: &WorldVae, frames_f32: &Tensor) -> Result<(Tensor, Tensor)> => { let z = vae.encode(frames_f32)?; let recon = match_dtype(&vae.decode(&z)?, DType::F32)?; let diff = recon.sub(frames_f32)?; let mse_t = diff.square()?.mean_all()?.reshape([1])?; let mae_t = diff.abs()?.mean_all()?.reshape([1])?; Ok((mse_t, mae_t)) };);
 
 fn finish_domain_shift_metrics(vals: &[f32]) -> Result<VaeDomainShiftMetrics> {
     let expected = 3 + 2 * (1 + DOMAIN_SHIFT_PRESETS.len());
@@ -363,65 +331,13 @@ fn finish_domain_shift_metrics(vals: &[f32]) -> Result<VaeDomainShiftMetrics> {
     Ok(metrics)
 }
 
-#[inline]
-fn psnr_retention_ratio(clean_psnr: f64, shifted_psnr: f64) -> f64 {
-    if clean_psnr > 1e-6 {
-        shifted_psnr / clean_psnr
-    } else if shifted_psnr >= clean_psnr {
-        1.0
-    } else {
-        0.0
-    }
-}
-
-fn parse_psnr_mae(mse: f64, mae: f64, label: &str) -> Result<(f64, f64)> {
-    invalid_if!(
-        !mse.is_finite() || !mae.is_finite() || mse < 0.0 || mae < 0.0,
-        "evaluate_vae_domain_shift ({label}): non-finite or negative reconstruction error (mse={mse}, mae={mae})"
-    );
-    Ok((mse_to_psnr_ieee(mse), mae))
-}
-
-#[inline]
-fn push_affine_rgb_01(c_gain: f32, b_shift: f32, dt: f32, scales: &mut Vec<f32>, biases: &mut Vec<f32>) {
-    let wb = [1.0 + dt, 1.0, 1.0 - dt];
-    let pre_bias = 0.5 * (1.0 - c_gain) + b_shift;
-    for g in wb {
-        scales.push(c_gain * g);
-        biases.push(pre_bias * g);
-    }
-}
-
-fn apply_affine_rgb_01(
-    x_f32: &Tensor,
-    scales: Vec<f32>,
-    biases: Vec<f32>,
-    b: usize,
-    device: Device,
-) -> Result<Tensor> {
-    let scale_t = to_device_if_needed(Tensor::from_vec(scales, [b, 3, 1, 1])?, device)?;
-    let bias_t = to_device_if_needed(Tensor::from_vec(biases, [b, 3, 1, 1])?, device)?;
-    Ok(x_f32.mul(&scale_t)?.add(&bias_t)?.clamp(0.0, 1.0)?)
-}
-
-fn validate_rgb_batch(x: &Tensor, op: &str) -> Result<(usize, usize, usize)> {
-    let (b, c, h, w) = expect_dims!(x, dims4, "{op}: expected [B, 3, H, W]")?;
-    invalid_if!(
-        b == 0 || c != 3 || h == 0 || w == 0,
-        "{op}: expected [B>=1, 3, H>=1, W>=1], got [{b}, {c}, {h}, {w}]"
-    );
-    invalid_if!(
-        !x.dtype().is_float(),
-        "{op}: expected floating-point tensor (F32 or F16), got {:?}",
-        x.dtype()
-    );
-    Ok((b, h, w))
-}
-
-/// Convert pixel MSE in `[0.0, 1.0]` to PSNR in dB capped at `100.0` using zero-`libm` IEEE `ln`.
-#[inline]
-fn mse_to_psnr_ieee(mse: f64) -> f64 {
-    if mse <= 1e-10 { MAX_PSNR_DB } else { capped_psnr(mse) }
+crate::short_fns! {
+    #[inline] fn psnr_retention_ratio(clean_psnr: f64, shifted_psnr: f64) -> f64 => { if clean_psnr > 1e-6 { shifted_psnr / clean_psnr } else if shifted_psnr >= clean_psnr { 1.0 } else { 0.0 } };
+    fn parse_psnr_mae(mse: f64, mae: f64, label: &str) -> Result<(f64, f64)> => { invalid_if!( !mse.is_finite() || !mae.is_finite() || mse < 0.0 || mae < 0.0, "evaluate_vae_domain_shift ({label}): non-finite or negative reconstruction error (mse={mse}, mae={mae})" ); Ok((mse_to_psnr_ieee(mse), mae)) };
+    #[inline] fn push_affine_rgb_01(c_gain: f32, b_shift: f32, dt: f32, scales: &mut Vec<f32>, biases: &mut Vec<f32>) => { let wb = [1.0 + dt, 1.0, 1.0 - dt]; let pre_bias = 0.5 * (1.0 - c_gain) + b_shift; for g in wb { scales.push(c_gain * g); biases.push(pre_bias * g); } };
+    fn apply_affine_rgb_01( x_f32: &Tensor, scales: Vec<f32>, biases: Vec<f32>, b: usize, device: Device, ) -> Result<Tensor> => { let scale_t = to_device_if_needed(Tensor::from_vec(scales, [b, 3, 1, 1])?, device)?; let bias_t = to_device_if_needed(Tensor::from_vec(biases, [b, 3, 1, 1])?, device)?; Ok(x_f32.mul(&scale_t)?.add(&bias_t)?.clamp(0.0, 1.0)?) };
+    fn validate_rgb_batch(x: &Tensor, op: &str) -> Result<(usize, usize, usize)> => { let (b, c, h, w) = expect_dims!(x, dims4, "{op}: expected [B, 3, H, W]")?; invalid_if!( b == 0 || c != 3 || h == 0 || w == 0, "{op}: expected [B>=1, 3, H>=1, W>=1], got [{b}, {c}, {h}, {w}]" ); invalid_if!( !x.dtype().is_float(), "{op}: expected floating-point tensor (F32 or F16), got {:?}", x.dtype() ); Ok((b, h, w)) };
+    #[inline] fn mse_to_psnr_ieee(mse: f64) -> f64 => { if mse <= 1e-10 { MAX_PSNR_DB } else { capped_psnr(mse) } } => "Convert pixel MSE in `[0.0, 1.0]` to PSNR in dB capped at `100.0` using zero-`libm` IEEE `ln`.";
 }
 
 #[cfg(test)]

@@ -6,20 +6,9 @@ use crate::rng::Rng;
 use crate::test_util::{assert_err_contains, noisy_bytes, write_file, write_png};
 use folo_test_support::TestDir;
 
-fn config() -> SyntheticConfig {
-    SyntheticConfig {
-        images: 6,
-        imgsz: 64,
-        seed: 3,
-        val_fraction: 0.34,
-        max_objects: 4,
-        ..Default::default()
-    }
-}
-
-fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let body = [&kind[..], data].concat();
-    [&(data.len() as u32).to_be_bytes()[..], &body, &crc32(&body).to_be_bytes()].concat()
+crate::short_fns! {
+    fn config() -> SyntheticConfig => { SyntheticConfig { images: 6, imgsz: 64, seed: 3, val_fraction: 0.34, max_objects: 4, ..Default::default() } };
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> => { let body = [&kind[..], data].concat(); [&(data.len() as u32).to_be_bytes()[..], &body, &crc32(&body).to_be_bytes()].concat() };
 }
 
 fn png(size: [u32; 2], depth: u8, color: u8, extra: &[u8], rows: &[u8]) -> Vec<u8> {
@@ -40,17 +29,7 @@ fn png(size: [u32; 2], depth: u8, color: u8, extra: &[u8], rows: &[u8]) -> Vec<u
     [&PNG_SIGNATURE[..], &chunk(b"IHDR", &hdr), extra, &chunk(b"IDAT", &zlib), &chunk(b"IEND", b"")].concat()
 }
 
-fn small(dir: &Path, masks_dir: &str, values: &[u8], keys: &str) -> PathBuf {
-    let masks = dir.join(masks_dir).join("train");
-    std::fs::create_dir_all(&masks).unwrap();
-    for (i, &v) in values.iter().enumerate() {
-        write_png(&dir.join(format!("images/train/{i}.png")), 4, 2, [v; 3]);
-        ClassMask::new(4, 2, v).write_png(&masks.join(format!("{i}.png"))).unwrap();
-    }
-    let yaml = dir.join("data.yaml");
-    write_file(&yaml, format!("train: images/train\nval: images/train\n{keys}"));
-    yaml
-}
+crate::short_fns!(fn small(dir: &Path, masks_dir: &str, values: &[u8], keys: &str) -> PathBuf => { let masks = dir.join(masks_dir).join("train"); std::fs::create_dir_all(&masks).unwrap(); for (i, &v) in values.iter().enumerate() { write_png(&dir.join(format!("images/train/{i}.png")), 4, 2, [v; 3]); ClassMask::new(4, 2, v).write_png(&masks.join(format!("{i}.png"))).unwrap(); } let yaml = dir.join("data.yaml"); write_file(&yaml, format!("train: images/train\nval: images/train\n{keys}")); yaml };);
 
 #[test]
 fn mask_codec_bit_depths_letterbox_and_nearest() {

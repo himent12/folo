@@ -24,9 +24,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub(super) fn default_true() -> bool {
-    true
-}
+crate::short_fns!(pub(super) fn default_true() -> bool => true;);
 
 crate::data_enums! {
     /// How class names are matched and normalised during class remapping, subset filtering, or dataset merging.
@@ -38,26 +36,13 @@ crate::data_enums! {
 }
 
 impl ClassNormalize {
-    /// Canonical comparison key for a class name under this normalisation mode.
-    pub fn key(self, name: &str) -> String {
-        match self {
-            ClassNormalize::Exact => name.to_string(),
-            ClassNormalize::CaseAndWhitespace => collapse_ws(name).to_lowercase(),
-        }
-    }
-
-    /// Cleaned display form of a class name (trimmed + single-space collapsed when `CaseAndWhitespace`).
-    pub fn display(self, name: &str) -> String {
-        match self {
-            ClassNormalize::Exact => name.to_string(),
-            ClassNormalize::CaseAndWhitespace => collapse_ws(name),
-        }
+    crate::short_fns! {
+        pub fn key(self, name: &str) -> String => { match self { ClassNormalize::Exact => name.to_string(), ClassNormalize::CaseAndWhitespace => collapse_ws(name).to_lowercase(), } } => "Canonical comparison key for a class name under this normalisation mode.";
+        pub fn display(self, name: &str) -> String => { match self { ClassNormalize::Exact => name.to_string(), ClassNormalize::CaseAndWhitespace => collapse_ws(name), } } => "Cleaned display form of a class name (trimmed + single-space collapsed when `CaseAndWhitespace`).";
     }
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+crate::short_fns!(fn collapse_ws(s: &str) -> String => s.split_whitespace().collect::<Vec<_>>().join(" "););
 
 crate::data_structs! {
     /// Configuration for [`remap_classes`] / [`LoadedDataset::remap_classes`].
@@ -110,16 +95,9 @@ impl FilterConfig {
         Ok(())
     }
 
-    fn has_image_dim_bounds(&self) -> bool {
-        [self.min_image_width, self.min_image_height, self.max_image_width, self.max_image_height]
-            .iter()
-            .any(Option::is_some)
-    }
-
-    fn has_box_px_bounds(&self) -> bool {
-        [self.min_box_width_px, self.min_box_height_px, self.max_box_width_px, self.max_box_height_px]
-            .iter()
-            .any(Option::is_some)
+    crate::short_fns! {
+        fn has_image_dim_bounds(&self) -> bool => [self.min_image_width, self.min_image_height, self.max_image_width, self.max_image_height] .iter() .any(Option::is_some);
+        fn has_box_px_bounds(&self) -> bool => [self.min_box_width_px, self.min_box_height_px, self.max_box_width_px, self.max_box_height_px] .iter() .any(Option::is_some);
     }
 }
 
@@ -224,13 +202,7 @@ pub(super) fn unify_classes(
     Ok((unified, luts))
 }
 
-fn lookup_class(lut: &[Option<u32>], class: u32, image: &Path, prefix: Option<&str>) -> Result<Option<u32>> {
-    lut.get(class as usize).copied().ok_or_else(|| {
-        let (p, n) = (crate::paths::shown(image), lut.len());
-        let head = prefix.map_or(String::new(), |lbl| format!("{lbl}: "));
-        DataError::Config(format!("{head}box class id {class} is out of range for {n} classes ({p})"))
-    })
-}
+crate::short_fns!(fn lookup_class(lut: &[Option<u32>], class: u32, image: &Path, prefix: Option<&str>) -> Result<Option<u32>> => lut.get(class as usize).copied().ok_or_else(|| { let (p, n) = (crate::paths::shown(image), lut.len()); let head = prefix.map_or(String::new(), |lbl| format!("{lbl}: ")); DataError::Config(format!("{head}box class id {class} is out of range for {n} classes ({p})")) }););
 
 /// Remaps an entry's boxes (and optional aligned weights) using `lut` and deduplicates exact duplicate boxes.
 pub(super) fn remap_entry_boxes(
@@ -257,28 +229,9 @@ pub(super) fn remap_entry_boxes(
     Ok((out, out_w.filter(|w| !w.is_empty())))
 }
 
-pub(super) fn clone_with_splits(
-    dataset: &LoadedDataset,
-    classes: Vec<String>,
-    splits: [Vec<ImageEntry>; 3],
-) -> LoadedDataset {
-    LoadedDataset::from_split_vecs(
-        dataset.format,
-        dataset.root.clone(),
-        classes,
-        splits,
-        LoadReport::default(),
-        dataset.sources.clone(),
-    )
-}
-
-fn clone_entry_with(
-    e: &ImageEntry,
-    size: Option<(u32, u32)>,
-    boxes: Vec<BBox>,
-    weights: Option<Vec<f32>>,
-) -> ImageEntry {
-    ImageEntry { image: e.image.clone(), label: e.label.clone(), size, boxes, weights }
+crate::short_fns! {
+    pub(super) fn clone_with_splits( dataset: &LoadedDataset, classes: Vec<String>, splits: [Vec<ImageEntry>; 3], ) -> LoadedDataset => LoadedDataset::from_split_vecs( dataset.format, dataset.root.clone(), classes, splits, LoadReport::default(), dataset.sources.clone(), );
+    fn clone_entry_with( e: &ImageEntry, size: Option<(u32, u32)>, boxes: Vec<BBox>, weights: Option<Vec<f32>>, ) -> ImageEntry => { ImageEntry { image: e.image.clone(), label: e.label.clone(), size, boxes, weights } };
 }
 
 /// Remaps, unifies, or drops classes on an opened [`LoadedDataset`], compacting surviving class IDs to `0..n`.
@@ -434,15 +387,7 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
     Ok(clone_with_splits(dataset, out_classes, splits))
 }
 
-/// Filters `dataset` via [`filter_dataset`] and materialises the subset on disk in format `to` via [`convert`].
-pub fn write_filtered(
-    dataset: &LoadedDataset,
-    out: &Path,
-    to: Format,
-    config: &FilterConfig,
-) -> Result<Converted> {
-    convert(&filter_dataset(dataset, config)?, out, to)
-}
+crate::short_fns!(pub fn write_filtered( dataset: &LoadedDataset, out: &Path, to: Format, config: &FilterConfig, ) -> Result<Converted> => convert(&filter_dataset(dataset, config)?, out, to) => "Filters `dataset` via [`filter_dataset`] and materialises the subset on disk in format `to` via [`convert`].";);
 
 #[cfg(test)]
 mod tests {

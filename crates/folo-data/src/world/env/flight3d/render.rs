@@ -62,31 +62,12 @@ fn for_each_pillar_row(
     }
 }
 
-#[inline]
-fn ring_outer_radius(r: f32, focal: f32, dz: f32, wf: f32, hf: f32) -> f32 {
-    (r * focal / dz).clamp(2.0, wf.max(hf))
-}
-
-#[inline]
-fn pillar_half_width(r: f32, focal: f32, dz: f32) -> f32 {
-    (r * focal / dz).max(1.5)
-}
-
-#[inline]
-fn asteroid_radius(r: f32, focal: f32, dz: f32, wf: f32, hf: f32) -> f32 {
-    (r * focal / dz).clamp(2.0, wf.max(hf) * 0.6)
-}
-
-#[inline]
-fn bolt_radius(focal: f32, dz: f32) -> f32 {
-    (0.18 * focal / dz).clamp(1.0, 5.0)
-}
-
-#[inline]
-fn reticle_bounds(w: usize, h: usize) -> [usize; 4] {
-    let (cxi, cyi) = (w / 2, h / 2);
-    let ret_r = (w.min(h) / 14).max(3);
-    [cxi.saturating_sub(ret_r), cyi.saturating_sub(ret_r), (cxi + ret_r + 1).min(w), (cyi + ret_r + 1).min(h)]
+crate::short_fns! {
+    #[inline] fn ring_outer_radius(r: f32, focal: f32, dz: f32, wf: f32, hf: f32) -> f32 => (r * focal / dz).clamp(2.0, wf.max(hf));
+    #[inline] fn pillar_half_width(r: f32, focal: f32, dz: f32) -> f32 => (r * focal / dz).max(1.5);
+    #[inline] fn asteroid_radius(r: f32, focal: f32, dz: f32, wf: f32, hf: f32) -> f32 => (r * focal / dz).clamp(2.0, wf.max(hf) * 0.6);
+    #[inline] fn bolt_radius(focal: f32, dz: f32) -> f32 => (0.18 * focal / dz).clamp(1.0, 5.0);
+    #[inline] fn reticle_bounds(w: usize, h: usize) -> [usize; 4] => { let (cxi, cyi) = (w / 2, h / 2); let ret_r = (w.min(h) / 14).max(3); [cxi.saturating_sub(ret_r), cyi.saturating_sub(ret_r), (cxi + ret_r + 1).min(w), (cyi + ret_r + 1).min(h)] };
 }
 
 const FOG_RGB: [u8; 3] = [26, 22, 44];
@@ -107,13 +88,7 @@ with_avx2! {
     ) = canyon_row_body;
 }
 
-#[inline(always)]
-fn canyon_row_body(ship: [f32; 3], roll: [f32; 2], cx: f32, inv_focal: f32, ny: f32, row: &mut [[u8; 3]]) {
-    for (i, px) in row.chunks_mut(BLOCK).enumerate() {
-        let nx = std::array::from_fn(|k| ((i * BLOCK + k) as i32 as f32 + 0.5 - cx) * inv_focal);
-        canyon_block(ship, roll, nx, ny, px);
-    }
-}
+crate::short_fns!(#[inline(always)] fn canyon_row_body(ship: [f32; 3], roll: [f32; 2], cx: f32, inv_focal: f32, ny: f32, row: &mut [[u8; 3]]) => { for (i, px) in row.chunks_mut(BLOCK).enumerate() { let nx = std::array::from_fn(|k| ((i * BLOCK + k) as i32 as f32 + 0.5 - cx) * inv_focal); canyon_block(ship, roll, nx, ny, px); } };);
 
 #[inline(always)]
 fn canyon_block(
@@ -201,37 +176,10 @@ const SURFACES: [[[f32; 3]; 2]; 8] = {
 };
 
 impl Flight3dEnv {
-    pub(super) fn focal(&self) -> f32 {
-        (self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32) * 0.78
-    }
-
-    pub(super) fn project_point(
-        res: [u32; 2],
-        focal: f32,
-        cam: [f32; 5],
-        pt: [f32; 3],
-    ) -> Option<(f32, f32, f32)> {
-        let [sx_c, sy_c, sz_c, roll, pitch] = cam;
-        let dz = pt[2] - sz_c;
-        if dz <= NEAR_Z {
-            return None;
-        }
-        let (w, h) = (res[0] as f32, res[1] as f32);
-        let (dx, dy) = (pt[0] - sx_c, pt[1] - sy_c);
-        let (sr, cr) = math::sin_cos(roll);
-        let (rx, ry) = (dx * cr - dy * sr, dx * sr + dy * cr);
-        Some((w * 0.5 + (rx / dz) * focal, h * 0.5 - ((ry / dz) - pitch) * focal, dz))
-    }
-
-    /// Projects a 3D world point `(wx, wy, wz)` into unclamped screen pixels `(sx, sy, dz)`.
-    pub(super) fn project(&self, wx: f32, wy: f32, wz: f32) -> Option<(f32, f32, f32)> {
-        let s = &self.s;
-        Self::project_point(
-            self.base.cfg.resolution,
-            self.focal(),
-            [s.ship_x, s.ship_y, s.ship_z, s.roll, s.pitch],
-            [wx, wy, wz],
-        )
+    crate::short_fns! {
+        pub(super) fn focal(&self) -> f32 => (self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32) * 0.78;
+        pub(super) fn project_point( res: [u32; 2], focal: f32, cam: [f32; 5], pt: [f32; 3], ) -> Option<(f32, f32, f32)> => { let [sx_c, sy_c, sz_c, roll, pitch] = cam; let dz = pt[2] - sz_c; if dz <= NEAR_Z { return None; } let (w, h) = (res[0] as f32, res[1] as f32); let (dx, dy) = (pt[0] - sx_c, pt[1] - sy_c); let (sr, cr) = math::sin_cos(roll); let (rx, ry) = (dx * cr - dy * sr, dx * sr + dy * cr); Some((w * 0.5 + (rx / dz) * focal, h * 0.5 - ((ry / dz) - pitch) * focal, dz)) };
+        pub(super) fn project(&self, wx: f32, wy: f32, wz: f32) -> Option<(f32, f32, f32)> => { let s = &self.s; Self::project_point( self.base.cfg.resolution, self.focal(), [s.ship_x, s.ship_y, s.ship_z, s.roll, s.pitch], [wx, wy, wz], ) } => "Projects a 3D world point `(wx, wy, wz)` into unclamped screen pixels `(sx, sy, dz)`.";
     }
 
     pub(super) fn render_frame(&self) -> Image {
@@ -519,21 +467,10 @@ mod tests {
     use crate::world::boxes::env_entity_classes;
     use crate::world::env::{EnvConfig, Environment, class_id_of};
 
-    fn test_env() -> Flight3dEnv {
-        let mut env = Flight3dEnv::new(EnvConfig { resolution: [128, 128], ..Default::default() });
-        (env.s.ship_x, env.s.ship_y, env.s.ship_z, env.s.roll, env.s.pitch) = (0.0, 2.6, 0.0, 0.0, 0.0);
-        env.s.rings.clear();
-        env.s.hazards.clear();
-        env.s.bolts.clear();
-        env
-    }
-
-    fn mk_ring(id: u32, x: f32, y: f32, z: f32, r: f32) -> Ring {
-        Ring { id, x, y, z, r, passed: false, prev_screen: None }
-    }
-
-    fn mk_hazard(id: u32, kind: HazardKind, x: f32, y: f32, z: f32, r: f32) -> Hazard {
-        Hazard { id, kind, x, y, z, r, active: true, passed: false, prev_screen: None }
+    crate::short_fns! {
+        fn test_env() -> Flight3dEnv => { let mut env = Flight3dEnv::new(EnvConfig { resolution: [128, 128], ..Default::default() }); (env.s.ship_x, env.s.ship_y, env.s.ship_z, env.s.roll, env.s.pitch) = (0.0, 2.6, 0.0, 0.0, 0.0); env.s.rings.clear(); env.s.hazards.clear(); env.s.bolts.clear(); env };
+        fn mk_ring(id: u32, x: f32, y: f32, z: f32, r: f32) -> Ring => { Ring { id, x, y, z, r, passed: false, prev_screen: None } };
+        fn mk_hazard(id: u32, kind: HazardKind, x: f32, y: f32, z: f32, r: f32) -> Hazard => { Hazard { id, kind, x, y, z, r, active: true, passed: false, prev_screen: None } };
     }
 
     #[test]

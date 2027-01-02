@@ -48,10 +48,9 @@ fn can_use_paired_antithetic(
         && hw[0].saturating_mul(hw[1]) <= max_pixels
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EvalStage {
-    First,
-    Second,
+crate::pub_enums! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EvalStage { First, Second, }
 }
 
 fn select_future_pyramid_eval(cfg: &SampleConfig) -> (usize, EvalStage) {
@@ -84,12 +83,9 @@ folo_data::data_structs! {
     }
 }
 
-#[derive(Clone, Copy)]
-struct SampleFlags {
-    emit_future: bool,
-    broadcast_root: bool,
-    compute_reward_done: bool,
-    allow_cfg: bool,
+crate::pub_structs! {
+    #[derive(Clone, Copy)]
+    struct SampleFlags { emit_future: bool, broadcast_root: bool, compute_reward_done: bool, allow_cfg: bool, }
 }
 
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from device-resident `z0`
@@ -115,15 +111,7 @@ pub fn sample_next_frame_omni<M: OmniModel + ?Sized>(
         .0)
 }
 
-fn validate_sampler_inputs<M: OmniModel + ?Sized>(
-    model: &M,
-    context: &Tensor,
-    z0: &Tensor,
-    cfg: &SampleConfig,
-) -> Result<usize> {
-    folo_world::sampler::validate_sampler_inputs(model, context, z0, cfg, "sample_next_frame_omni")
-        .map_err(world_to_omni_err)
-}
+crate::short_fns!(fn validate_sampler_inputs<M: OmniModel + ?Sized>( model: &M, context: &Tensor, z0: &Tensor, cfg: &SampleConfig, ) -> Result<usize> => folo_world::sampler::validate_sampler_inputs(model, context, z0, cfg, "sample_next_frame_omni") .map_err(world_to_omni_err););
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_next_frame_omni_cached_cfg<M: OmniModel + ?Sized>(
@@ -238,27 +226,16 @@ fn sample_next_frame_omni_cached_inner<M: OmniModel + ?Sized>(
     Ok((sampled, next_prev_n3))
 }
 
-struct CfgPreparedInputs {
-    context_2b: Tensor,
-    tau_2b: Tensor,
-    action_2b: Tensor,
-    memory_2b: Option<Tensor>,
-    prior_spatial_2b: Option<Tensor>,
-    prior_cond_2b: Option<Tensor>,
-}
-
-struct CfgRescaleConsts {
-    eps: Tensor,
-    one: Tensor,
+crate::pub_structs! {
+    struct CfgPreparedInputs {
+        context_2b: Tensor, tau_2b: Tensor, action_2b: Tensor, memory_2b: Option<Tensor>, prior_spatial_2b: Option<Tensor>,
+        prior_cond_2b: Option<Tensor>,
+    }
+    struct CfgRescaleConsts { eps: Tensor, one: Tensor, }
 }
 
 impl CfgRescaleConsts {
-    fn new(device: Device) -> Result<Self> {
-        Ok(Self {
-            eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, device)?,
-            one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, device)?,
-        })
-    }
+    crate::short_fns!(fn new(device: Device) -> Result<Self> => Ok(Self { eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, device)?, one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, device)?, }););
 }
 
 enum OdeEvalState<'a> {
@@ -281,13 +258,7 @@ enum OdeEvalState<'a> {
     },
 }
 
-fn ode_eval_count(cfg: &SampleConfig) -> usize {
-    match cfg.solver {
-        OdeSolver::Euler | OdeSolver::UniPc2 => cfg.num_steps,
-        OdeSolver::Midpoint => cfg.num_steps.saturating_mul(2),
-        OdeSolver::Heun => cfg.num_steps.saturating_mul(2).saturating_sub(1).max(1),
-    }
-}
+crate::short_fns!(fn ode_eval_count(cfg: &SampleConfig) -> usize => { match cfg.solver { OdeSolver::Euler | OdeSolver::UniPc2 => cfg.num_steps, OdeSolver::Midpoint => cfg.num_steps.saturating_mul(2), OdeSolver::Heun => cfg.num_steps.saturating_mul(2).saturating_sub(1).max(1), } };);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(

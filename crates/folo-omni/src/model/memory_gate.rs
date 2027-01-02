@@ -23,21 +23,14 @@ use crate::error::{OmniError, Result, ensure_omni};
 /// against `usize` overflow on `wasm32` and runaway single-layer weight allocations.
 const MAX_GATE_PROJ_ELEMS: usize = 64 * 1024 * 1024;
 
-/// Object-grounded pre-memory semantic injector and per-cell occlusion write gate.
-///
-/// Both `prior_proj` and `gate_conv` are zero-initialised so at step 0:
-/// - `mid1_in == mid1` numerically for all finite inputs (`mid1 + 0.0 == mid1`), and
-/// - `write_gate == 0.5` uniformly (maximum sigmoid gradient for immediate learning).
-pub struct MemoryWriteGate {
-    /// Pre-activation GroupNorm on incoming `prior_spatial` (`c_mid`).
-    pub prior_norm: GroupNorm,
-    /// Zero-initialised `Conv1x1(c_mid -> c_mid)` additive semantic residual into `mid1`.
-    pub prior_proj: Conv2d,
-    /// GroupNorm over `cat[mid1, prior_spatial]` (`2 * c_mid`).
-    pub gate_norm: GroupNorm,
-    /// Zero-initialised `Conv1x1(2 * c_mid -> 1)` producing pre-sigmoid write-gate logits.
-    pub gate_conv: Conv2d,
-    c_mid: usize,
+crate::pub_structs! {
+    #[doc = "Object-grounded pre-memory semantic injector and per-cell occlusion write gate.\n\nBoth `prior_proj` and `gate_conv` are zero-initialised so at step 0:\n- `mid1_in == mid1` numerically for all finite inputs (`mid1 + 0.0 == mid1`), and\n- `write_gate == 0.5` uniformly (maximum sigmoid gradient for immediate learning)."]
+    pub struct MemoryWriteGate {
+        pub prior_norm: GroupNorm => "Pre-activation GroupNorm on incoming `prior_spatial` (`c_mid`).",
+        pub prior_proj: Conv2d => "Zero-initialised `Conv1x1(c_mid -> c_mid)` additive semantic residual into `mid1`.",
+        pub gate_norm: GroupNorm => "GroupNorm over `cat[mid1, prior_spatial]` (`2 * c_mid`).",
+        pub gate_conv: Conv2d => "Zero-initialised `Conv1x1(2 * c_mid -> 1)` producing pre-sigmoid write-gate logits.", c_mid: usize,
+    }
 }
 
 impl MemoryWriteGate {
@@ -73,10 +66,7 @@ impl MemoryWriteGate {
         Ok(Self { prior_norm, prior_proj, gate_norm, gate_conv, c_mid })
     }
 
-    /// Bottleneck channel width (`c_mid`).
-    pub const fn channels(&self) -> usize {
-        self.c_mid
-    }
+    crate::short_fns!(pub const fn channels(&self) -> usize => self.c_mid => "Bottleneck channel width (`c_mid`).";);
 
     /// Compute `(mid1_with_prior [B, c_mid, H/8, W/8], write_gate [B, 1, H/8, W/8])`.
     pub fn forward(&self, mid1: &Tensor, prior_spatial: &Tensor) -> Result<(Tensor, Tensor)> {

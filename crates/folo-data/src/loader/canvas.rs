@@ -9,31 +9,13 @@ use std::sync::Arc;
 
 type Select = dyn Fn(&Image) -> [u32; 2] + Send + Sync;
 
-pub(super) enum Canvases {
-    ByIndex(Box<[[u32; 2]]>),
-    ByImage(Box<Select>),
+crate::pub_enums! {
+    pub(super) enum Canvases { ByIndex(Box<[[u32; 2]]>), ByImage(Box<Select>), }
 }
 
-pub(super) fn check_config(cfg: &LoaderConfig) -> Result<()> {
-    if cfg.shuffle
-        || cfg.augment.is_some()
-        || cfg.cache != CacheMode::None
-        || cfg.multi_scale != 0.0
-        || cfg.rect
-        || cfg.repeat_factor_t != 0.0
-        || cfg.vfm.is_some()
-        || cfg.vfm_p4
-        || cfg.vfm_p3
-    {
-        bail_cfg!(
-            "validation canvases require unshuffled data without augmentation, image cache, multi-scale, rectangular batches, repeat-factor sampling or VFM"
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn fits([w, h]: [u32; 2], side: u32) -> bool {
-    w.min(h) >= 8 && w.max(h) <= u32::MAX / 2 && u64::from(w) * u64::from(h) <= u64::from(side).pow(2)
+crate::short_fns! {
+    pub(super) fn check_config(cfg: &LoaderConfig) -> Result<()> => { if cfg.shuffle || cfg.augment.is_some() || cfg.cache != CacheMode::None || cfg.multi_scale != 0.0 || cfg.rect || cfg.repeat_factor_t != 0.0 || cfg.vfm.is_some() || cfg.vfm_p4 || cfg.vfm_p3 { bail_cfg!( "validation canvases require unshuffled data without augmentation, image cache, multi-scale, rectangular batches, repeat-factor sampling or VFM" ); } Ok(()) };
+    pub(super) fn fits([w, h]: [u32; 2], side: u32) -> bool => w.min(h) >= 8 && w.max(h) <= u32::MAX / 2 && u64::from(w) * u64::from(h) <= u64::from(side).pow(2);
 }
 
 impl DataLoader {

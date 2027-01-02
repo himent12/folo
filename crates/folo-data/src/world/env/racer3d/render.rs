@@ -17,30 +17,9 @@ use crate::world::env::{
 };
 use std::f32::consts::TAU;
 
-fn compute_clip_y(proj: &[ProjSeg; DRAW_DIST + 1], hf: f32) -> [f32; DRAW_DIST + 1] {
-    let mut clip_y = [hf; DRAW_DIST + 1];
-    let mut max_y = hf;
-    for n in 0..DRAW_DIST {
-        let p0 = proj[n];
-        let p1 = proj[n + 1];
-        clip_y[n] = max_y;
-        if p1.sy >= max_y || p0.sy <= p1.sy + 0.01 {
-            continue;
-        }
-        max_y = max_y.min(p1.sy);
-    }
-    clip_y[DRAW_DIST] = max_y;
-    clip_y
-}
-
-#[inline]
-fn seg_y_span(p0: ProjSeg, p1: ProjSeg, max_y: f32, h: usize) -> Option<(usize, usize, f32)> {
-    if p1.sy >= max_y || p0.sy <= p1.sy + 0.01 {
-        return None;
-    }
-    let y_top = (p1.sy.ceil() as isize).max(0) as usize;
-    let y_bot = (p0.sy.min(max_y).ceil() as isize).min(h as isize).max(0) as usize;
-    (y_top < y_bot).then_some((y_top, y_bot, (p0.sy - p1.sy).max(0.01)))
+crate::short_fns! {
+    fn compute_clip_y(proj: &[ProjSeg; DRAW_DIST + 1], hf: f32) -> [f32; DRAW_DIST + 1] => { let mut clip_y = [hf; DRAW_DIST + 1]; let mut max_y = hf; for n in 0..DRAW_DIST { let p0 = proj[n]; let p1 = proj[n + 1]; clip_y[n] = max_y; if p1.sy >= max_y || p0.sy <= p1.sy + 0.01 { continue; } max_y = max_y.min(p1.sy); } clip_y[DRAW_DIST] = max_y; clip_y };
+    #[inline] fn seg_y_span(p0: ProjSeg, p1: ProjSeg, max_y: f32, h: usize) -> Option<(usize, usize, f32)> => { if p1.sy >= max_y || p0.sy <= p1.sy + 0.01 { return None; } let y_top = (p1.sy.ceil() as isize).max(0) as usize; let y_bot = (p0.sy.min(max_y).ceil() as isize).min(h as isize).max(0) as usize; (y_top < y_bot).then_some((y_top, y_bot, (p0.sy - p1.sy).max(0.01))) };
 }
 
 /// Colours the pixels of `row` from `first` on whose centres pass `test`. All of those lie within `reach` of `centre`,
@@ -77,12 +56,7 @@ fn pixels_until(w: usize, edge: f32, past: impl Fn(f32) -> bool) -> usize {
     x
 }
 
-#[inline]
-fn rival_car_size(rw: f32, wf: f32, hf: f32) -> (f32, f32) {
-    let car_w = (rw * 0.34).clamp(4.0, wf * 0.45);
-    let car_h = (car_w * 0.68).clamp(3.0, hf * 0.35);
-    (car_w, car_h)
-}
+crate::short_fns!(#[inline] fn rival_car_size(rw: f32, wf: f32, hf: f32) -> (f32, f32) => { let car_w = (rw * 0.34).clamp(4.0, wf * 0.45); let car_h = (car_w * 0.68).clamp(3.0, hf * 0.35); (car_w, car_h) };);
 
 fn draw_car_sprite(
     data: &mut [u8],
@@ -209,34 +183,10 @@ impl Racer3dEnv {
         Some((cx + lane_x * rw, sy, rw, dz, i0))
     }
 
-    pub(super) fn project_on_road(
-        &self,
-        proj: &[ProjSeg; DRAW_DIST + 1],
-        obj_z: f32,
-        lane_x: f32,
-    ) -> Option<(f32, f32, f32, f32, usize)> {
-        Self::project_on_road_at(self.s.player_z, proj, obj_z, lane_x)
-    }
-
-    #[inline]
-    fn player_car_rect(&self) -> [f32; 4] {
-        let (wf, hf) = self.base.res_f32();
-        [self.player_screen_x(), hf * 0.94, (wf * 0.24).max(10.0), (hf * 0.17).max(7.0)]
-    }
-
-    #[inline]
-    fn visible_rival_rect(
-        &self,
-        proj: &[ProjSeg; DRAW_DIST + 1],
-        clip_y: &[f32; DRAW_DIST + 1],
-        rv: &super::Rival,
-        wf: f32,
-        hf: f32,
-    ) -> Option<([f32; 4], f32)> {
-        let (sx, sy, rw, _, seg_n) = self.project_on_road(proj, rv.z, rv.lane_x)?;
-        let cy_clip = clip_y[seg_n];
-        let (car_w, car_h) = rival_car_size(rw, wf, hf);
-        (sy - car_h < cy_clip).then_some(([sx, sy, car_w, car_h], cy_clip))
+    crate::short_fns! {
+        pub(super) fn project_on_road( &self, proj: &[ProjSeg; DRAW_DIST + 1], obj_z: f32, lane_x: f32, ) -> Option<(f32, f32, f32, f32, usize)> => Self::project_on_road_at(self.s.player_z, proj, obj_z, lane_x);
+        #[inline] fn player_car_rect(&self) -> [f32; 4] => { let (wf, hf) = self.base.res_f32(); [self.player_screen_x(), hf * 0.94, (wf * 0.24).max(10.0), (hf * 0.17).max(7.0)] };
+        #[inline] fn visible_rival_rect( &self, proj: &[ProjSeg; DRAW_DIST + 1], clip_y: &[f32; DRAW_DIST + 1], rv: &super::Rival, wf: f32, hf: f32, ) -> Option<([f32; 4], f32)> => { let (sx, sy, rw, _, seg_n) = self.project_on_road(proj, rv.z, rv.lane_x)?; let cy_clip = clip_y[seg_n]; let (car_w, car_h) = rival_car_size(rw, wf, hf); (sy - car_h < cy_clip).then_some(([sx, sy, car_w, car_h], cy_clip)) };
     }
 
     pub(super) fn render_frame(&self) -> Image {

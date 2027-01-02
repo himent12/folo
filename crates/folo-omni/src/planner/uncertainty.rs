@@ -7,65 +7,23 @@ use crate::error::{Result, ensure_omni};
 
 use super::OmniPlannerConfig;
 
-/// Per-step horizon reliability factor `exp(-decay * (rollout_step + 1))` in `(0.0, 1.0]`
-/// (`1.0` when `decay == 0.0`).
-#[inline]
-pub(crate) fn step_reliability(decay: f32, rollout_step: usize) -> f64 {
-    if decay == 0.0 { 1.0 } else { (-f64::from(decay) * ((rollout_step + 1) as f64)).exp() }
+crate::short_fns! {
+    #[inline] pub(crate) fn step_reliability(decay: f32, rollout_step: usize) -> f64 => { if decay == 0.0 { 1.0 } else { (-f64::from(decay) * ((rollout_step + 1) as f64)).exp() } } => "Per-step horizon reliability factor `exp(-decay * (rollout_step + 1))` in `(0.0, 1.0]`\n(`1.0` when `decay == 0.0`).";
+    pub(crate) fn compute_mean_horizon_reliability(config: &OmniPlannerConfig) -> f32 => { let total_steps = config.planner.horizon.saturating_mul(config.planner.action_repeat); if total_steps == 0 || config.horizon_reliability_decay == 0.0 { return 1.0; } let sum: f64 = (0..total_steps).map(|s| step_reliability(config.horizon_reliability_decay, s)).sum(); (sum / total_steps as f64) as f32 } => "Mean horizon reliability across all `horizon * action_repeat` imagined steps.";
+    pub(crate) fn compute_plan_reliable( config: &OmniPlannerConfig, critic_std: Option<f32>, flow_return_std: Option<f32>, ) -> bool => { let Some(limit) = config.max_plan_uncertainty else { return true; }; critic_std.is_none_or(|s| s <= limit) && flow_return_std.is_none_or(|s| s <= limit) } => "Check whether observed plan uncertainties stay within `config.max_plan_uncertainty`.";
+    #[inline] pub(crate) fn replica_seed(base_seed: u64, replica: usize) -> u64 => { if replica == 0 { base_seed } else { mix_seed(&[base_seed, replica as u64, 0x464C_4F57]) } } => "Deterministic flow-replica seed (`replica == 0` preserves `base_seed` for exact `replicas = 1`\nparity; independent of `iter_tag` so `BatchedNoiseMode::Shared` preserves cross-iteration CRN).";
+    #[inline] pub(crate) fn checked_f64_to_f32(val: f64, label: &str) -> Result<f32> => { let f = val as f32; ensure_omni!(f.is_finite(), "{label} ({val}) is non-finite in f32"); Ok(f) } => "Narrow a finite `f64` to `f32`, failing if non-finite.";
 }
 
-/// Mean horizon reliability across all `horizon * action_repeat` imagined steps.
-pub(crate) fn compute_mean_horizon_reliability(config: &OmniPlannerConfig) -> f32 {
-    let total_steps = config.planner.horizon.saturating_mul(config.planner.action_repeat);
-    if total_steps == 0 || config.horizon_reliability_decay == 0.0 {
-        return 1.0;
+crate::pub_structs! {
+    pub(crate) struct BatchEvalOutput {
+        pub returns: Vec<f64>, pub survivals: Vec<f64>, pub critic_stds: Option<Vec<f64>>, pub flow_return_stds: Option<Vec<f64>>,
+        pub imagined_steps: usize,
     }
-    let sum: f64 = (0..total_steps).map(|s| step_reliability(config.horizon_reliability_decay, s)).sum();
-    (sum / total_steps as f64) as f32
-}
-
-/// Check whether observed plan uncertainties stay within `config.max_plan_uncertainty`.
-pub(crate) fn compute_plan_reliable(
-    config: &OmniPlannerConfig,
-    critic_std: Option<f32>,
-    flow_return_std: Option<f32>,
-) -> bool {
-    let Some(limit) = config.max_plan_uncertainty else {
-        return true;
-    };
-    critic_std.is_none_or(|s| s <= limit) && flow_return_std.is_none_or(|s| s <= limit)
-}
-
-/// Deterministic flow-replica seed (`replica == 0` preserves `base_seed` for exact `replicas = 1`
-/// parity; independent of `iter_tag` so `BatchedNoiseMode::Shared` preserves cross-iteration CRN).
-#[inline]
-pub(crate) fn replica_seed(base_seed: u64, replica: usize) -> u64 {
-    if replica == 0 { base_seed } else { mix_seed(&[base_seed, replica as u64, 0x464C_4F57]) }
-}
-
-/// Narrow a finite `f64` to `f32`, failing if non-finite.
-#[inline]
-pub(crate) fn checked_f64_to_f32(val: f64, label: &str) -> Result<f32> {
-    let f = val as f32;
-    ensure_omni!(f.is_finite(), "{label} ({val}) is non-finite in f32");
-    Ok(f)
-}
-
-pub(crate) struct BatchEvalOutput {
-    pub returns: Vec<f64>,
-    pub survivals: Vec<f64>,
-    pub critic_stds: Option<Vec<f64>>,
-    pub flow_return_stds: Option<Vec<f64>>,
-    pub imagined_steps: usize,
-}
-
-pub(crate) struct PolicyRolloutOutput {
-    pub sequences: Vec<Vec<Action>>,
-    pub returns: Vec<f64>,
-    pub survivals: Vec<f64>,
-    pub critic_stds: Option<Vec<f64>>,
-    pub flow_return_stds: Option<Vec<f64>>,
-    pub imagined_steps: usize,
+    pub(crate) struct PolicyRolloutOutput {
+        pub sequences: Vec<Vec<Action>>, pub returns: Vec<f64>, pub survivals: Vec<f64>, pub critic_stds: Option<Vec<f64>>,
+        pub flow_return_stds: Option<Vec<f64>>, pub imagined_steps: usize,
+    }
 }
 
 /// Combine `R >= 2` independent flow-noise replica evaluations into LCB returns

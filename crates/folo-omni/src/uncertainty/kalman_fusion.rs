@@ -39,30 +39,11 @@ pub const CHI2_4DOF_999: f32 = 18.466_827;
 
 const CONF_EPS: f64 = 1e-4;
 
-fn valid_box(b: Xyxy) -> bool {
-    b.x1 < b.x2 && b.y1 < b.y2 && b.to_array().into_iter().all(f32::is_finite)
-}
-
-fn validate_detection(det: &Detection, caller: &str) -> Result<()> {
-    ensure_omni!(
-        valid_box(det.bbox),
-        "{caller}: detection box {:?} must have finite coordinates with x1 < x2 and y1 < y2",
-        det.bbox
-    );
-    check_prob_f32(caller, "detection score", det.score)
-}
-
-fn validate_gbox(g: &GaussianBox, det_caller: &str, var_caller: &str, var_field: &str) -> Result<()> {
-    validate_detection(&g.det, det_caller)?;
-    for v in g.var_px2 {
-        check_pos_f32(var_caller, var_field, v)?;
-    }
-    Ok(())
-}
-
-#[inline]
-fn xyxy_iou_f64(a: Xyxy, b: Xyxy) -> f64 {
-    box_iou_f64(a.to_array().map(f64::from), b.to_array().map(f64::from))
+crate::short_fns! {
+    fn valid_box(b: Xyxy) -> bool => b.x1 < b.x2 && b.y1 < b.y2 && b.to_array().into_iter().all(f32::is_finite);
+    fn validate_detection(det: &Detection, caller: &str) -> Result<()> => { ensure_omni!( valid_box(det.bbox), "{caller}: detection box {:?} must have finite coordinates with x1 < x2 and y1 < y2", det.bbox ); check_prob_f32(caller, "detection score", det.score) };
+    fn validate_gbox(g: &GaussianBox, det_caller: &str, var_caller: &str, var_field: &str) -> Result<()> => { validate_detection(&g.det, det_caller)?; for v in g.var_px2 { check_pos_f32(var_caller, var_field, v)?; } Ok(()) };
+    #[inline] fn xyxy_iou_f64(a: Xyxy, b: Xyxy) -> f64 => box_iou_f64(a.to_array().map(f64::from), b.to_array().map(f64::from));
 }
 
 folo_data::data_structs! {
@@ -75,12 +56,7 @@ folo_data::data_structs! {
 }
 
 impl GaussianBox {
-    /// Construct and validate a [`GaussianBox`] from a [`Detection`] and positive per-side variances.
-    pub fn new(det: Detection, var_px2: [f32; 4]) -> Result<Self> {
-        let g = Self { det, var_px2 };
-        validate_gbox(&g, "GaussianBox::new", "GaussianBox::new", "var_px2")?;
-        Ok(g)
-    }
+    crate::short_fns!(pub fn new(det: Detection, var_px2: [f32; 4]) -> Result<Self> => { let g = Self { det, var_px2 }; validate_gbox(&g, "GaussianBox::new", "GaussianBox::new", "var_px2")?; Ok(g) } => "Construct and validate a [`GaussianBox`] from a [`Detection`] and positive per-side variances.";);
 
     /// Construct a [`GaussianBox`] from per-side standard deviations `std_px` (floored by `min_std_px`).
     pub fn from_std(det: Detection, std_px: [f32; 4], min_std_px: f32) -> Result<Self> {
@@ -156,11 +132,7 @@ impl GaussianBox {
         Ok(g)
     }
 
-    /// Per-side standard deviations `[sigma_x1, sigma_y1, sigma_x2, sigma_y2]` in pixels.
-    #[inline]
-    pub fn std_px(&self) -> [f32; 4] {
-        self.var_px2.map(f32::sqrt)
-    }
+    crate::short_fns!(#[inline] pub fn std_px(&self) -> [f32; 4] => self.var_px2.map(f32::sqrt) => "Per-side standard deviations `[sigma_x1, sigma_y1, sigma_x2, sigma_y2]` in pixels.";);
 }
 
 folo_data::data_structs! {
@@ -190,42 +162,12 @@ impl KalmanBoxFusionConfig {
         with_min_coast_score(min_coast_score: f32) => "Set the minimum decayed score `[0.0, 1.0]` to emit a coasted prior.";
     }
 
-    /// Validate all fusion thresholds and scale parameters.
-    pub fn validate(&self) -> Result<()> {
-        check_fields!(
-            self,
-            "KalmanBoxFusionConfig",
-            pos: [tau_gate, min_std_px, obs_base_rel_std, pred_base_rel_std],
-            prob: [min_iou, min_coast_score],
-            unit_open_lo: [occlusion_coast_score_decay],
-        );
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { check_fields!( self, "KalmanBoxFusionConfig", pos: [tau_gate, min_std_px, obs_base_rel_std, pred_base_rel_std], prob: [min_iou, min_coast_score], unit_open_lo: [occlusion_coast_score_decay], ); Ok(()) } => "Validate all fusion thresholds and scale parameters.";);
 }
 
-/// Exact 4-DOF squared Mahalanobis innovation distance between two diagonal Gaussian boxes:
-/// `d_M^2 = sum_{i=0..4} (b_a[i] - b_b[i])^2 / (var_a[i] + var_b[i])`.
-pub fn gaussian_box_mahalanobis_sq(a: &GaussianBox, b: &GaussianBox) -> f64 {
-    let (ba, bb) = (a.det.bbox.to_array(), b.det.bbox.to_array());
-    (0..4)
-        .map(|i| {
-            (f64::from(ba[i]) - f64::from(bb[i])).powi(2)
-                / (f64::from(a.var_px2[i]) + f64::from(b.var_px2[i]))
-        })
-        .sum()
-}
-
-/// Exact squared 2-Wasserstein distance between two axis-aligned Gaussian boxes
-/// `N(b_a, diag(var_a))` and `N(b_b, diag(var_b))`:
-/// `W_2^2 = ||b_a - b_b||_2^2 + sum_{i=0..4} (sqrt(var_a[i]) - sqrt(var_b[i]))^2`.
-pub fn gaussian_box_w2_sq(a: &GaussianBox, b: &GaussianBox) -> f64 {
-    let (ba, bb) = (a.det.bbox.to_array(), b.det.bbox.to_array());
-    (0..4)
-        .map(|i| {
-            (f64::from(ba[i]) - f64::from(bb[i])).powi(2)
-                + (f64::from(a.var_px2[i]).sqrt() - f64::from(b.var_px2[i]).sqrt()).powi(2)
-        })
-        .sum()
+crate::short_fns! {
+    pub fn gaussian_box_mahalanobis_sq(a: &GaussianBox, b: &GaussianBox) -> f64 => { let (ba, bb) = (a.det.bbox.to_array(), b.det.bbox.to_array()); (0..4) .map(|i| { (f64::from(ba[i]) - f64::from(bb[i])).powi(2) / (f64::from(a.var_px2[i]) + f64::from(b.var_px2[i])) }) .sum() } => "Exact 4-DOF squared Mahalanobis innovation distance between two diagonal Gaussian boxes:\n`d_M^2 = sum_{i=0..4} (b_a[i] - b_b[i])^2 / (var_a[i] + var_b[i])`.";
+    pub fn gaussian_box_w2_sq(a: &GaussianBox, b: &GaussianBox) -> f64 => { let (ba, bb) = (a.det.bbox.to_array(), b.det.bbox.to_array()); (0..4) .map(|i| { (f64::from(ba[i]) - f64::from(bb[i])).powi(2) + (f64::from(a.var_px2[i]).sqrt() - f64::from(b.var_px2[i]).sqrt()).powi(2) }) .sum() } => "Exact squared 2-Wasserstein distance between two axis-aligned Gaussian boxes\n`N(b_a, diag(var_a))` and `N(b_b, diag(var_b))`:\n`W_2^2 = ||b_a - b_b||_2^2 + sum_{i=0..4} (sqrt(var_a[i]) - sqrt(var_b[i]))^2`.";
 }
 
 folo_data::data_structs! {
@@ -346,10 +288,7 @@ folo_data::data_structs! {
 }
 
 impl KalmanBoxFusionOutput {
-    /// Extract the fused/coasted [`Detection`]s in descending score order.
-    pub fn detections(&self) -> Vec<Detection> {
-        self.boxes.iter().map(|b| b.gaussian.det).collect()
-    }
+    crate::short_fns!(pub fn detections(&self) -> Vec<Detection> => self.boxes.iter().map(|b| b.gaussian.det).collect() => "Extract the fused/coasted [`Detection`]s in descending score order.";);
 }
 
 /// Fuse a frame of observed [`GaussianBox`]es with anticipated [`crate::FuturePyramid`]
@@ -500,9 +439,7 @@ mod tests {
 
     use super::*;
 
-    fn make_det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-        Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-    }
+    crate::short_fns!(fn make_det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection => { Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class } };);
 
     #[test]
     fn exact_fusion_gating_asymmetry_and_calibrated_dispersion() -> Result<()> {

@@ -2,36 +2,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
-/// `p` with `.` and `..` components resolved lexically (no file system access, links are not followed).
-pub fn lexical(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// `p` made absolute against the working directory and [`lexical`]ly normalised.
-pub fn normalize(p: &Path) -> PathBuf {
-    let p = if p.as_os_str().is_empty() { Path::new(".") } else { p };
-    lexical(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()))
-}
-
-/// The folder holding `p`: [`Path::parent`], turning `None` and an empty `""` (the parent of a bare file name
-/// such as `data.yaml`) into `.`.
-pub(crate) fn parent_dir(p: &Path) -> &Path {
-    match p.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    }
+crate::short_fns! {
+    pub fn lexical(p: &Path) -> PathBuf => { let mut out = PathBuf::new(); for c in p.components() { match c { Component::CurDir => {} Component::ParentDir => { if !out.pop() { out.push(".."); } } c => out.push(c), } } out } => "`p` with `.` and `..` components resolved lexically (no file system access, links are not followed).";
+    pub fn normalize(p: &Path) -> PathBuf => { let p = if p.as_os_str().is_empty() { Path::new(".") } else { p }; lexical(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())) } => "`p` made absolute against the working directory and [`lexical`]ly normalised.";
+    pub(crate) fn parent_dir(p: &Path) -> &Path => { match p.parent() { Some(d) if !d.as_os_str().is_empty() => d, _ => Path::new("."), } } => "The folder holding `p`: [`Path::parent`], turning `None` and an empty `\"\"` (the parent of a bare file name\nsuch as `data.yaml`) into `.`.";
 }
 
 /// A path as FOLO shows it to people and agents (messages, hints, logs): `/` separators on Windows (which accepts

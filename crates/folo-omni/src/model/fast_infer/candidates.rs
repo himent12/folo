@@ -14,16 +14,7 @@ use crate::error::{OmniError, Result, ensure_omni};
 /// Max candidate records downloaded per image in the first readback (matches `folo-vision`).
 pub(crate) const OMNI_CANDIDATE_READBACK: usize = 1024;
 
-#[inline]
-pub(crate) fn can_use_gpu_candidate_decode(
-    device: Device,
-    nms: &NmsConfig,
-    iou_alpha: f32,
-    head: &crate::model::OmniDetectHead,
-) -> bool {
-    !device.is_cpu()
-        && supports_candidate_config(nms, iou_alpha, head.has_iou_head.then_some(head.head_mode()))
-}
+crate::short_fns!(#[inline] pub(crate) fn can_use_gpu_candidate_decode( device: Device, nms: &NmsConfig, iou_alpha: f32, head: &crate::model::OmniDetectHead, ) -> bool => !device.is_cpu() && supports_candidate_config(nms, iou_alpha, head.has_iou_head.then_some(head.head_mode())););
 
 fn supports_candidate_config(nms: &NmsConfig, iou_alpha: f32, quality_head: Option<HeadMode>) -> bool {
     if !(0.0..=1.0).contains(&iou_alpha) {
@@ -78,41 +69,11 @@ pub(crate) fn gpu_detect_candidates_in_plan(
     )?)
 }
 
-#[inline]
-pub(crate) fn host_tensor_to_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
-    Ok(match_dtype(t, DType::F32)?.to_vec::<f32>()?)
-}
-
-#[inline]
-pub(crate) fn slice_candidate_prefix(
-    cands_u32: &Tensor,
-    num_anchors: usize,
-) -> Result<(Tensor, usize, usize)> {
-    let cap = OMNI_CANDIDATE_READBACK.min(num_anchors);
-    let row_words = 1 + DETECT_RECORD_WORDS * cap;
-    let slice = if cands_u32.dims()[1] == row_words {
-        cands_u32.clone()
-    } else {
-        cands_u32.narrow(1, 0, row_words)?
-    };
-    Ok((slice, cap, row_words))
-}
-
-#[inline]
-pub(crate) fn checked_candidate_count(host: &[u32], num_anchors: usize, label: &str) -> Result<usize> {
-    let n = host[0] as usize;
-    ensure_omni!(n <= num_anchors, "{label}: {n} candidates for {num_anchors} anchors");
-    Ok(n)
-}
-
-#[inline]
-pub(crate) fn candidate_tail_slice(
-    cands_u32: &Tensor,
-    n: usize,
-    cap: usize,
-    row_words: usize,
-) -> Result<Option<Tensor>> {
-    (n > cap).then(|| Ok(cands_u32.narrow(1, row_words, DETECT_RECORD_WORDS * (n - cap))?)).transpose()
+crate::short_fns! {
+    #[inline] pub(crate) fn host_tensor_to_f32_vec(t: &Tensor) -> Result<Vec<f32>> => Ok(match_dtype(t, DType::F32)?.to_vec::<f32>()?);
+    #[inline] pub(crate) fn slice_candidate_prefix( cands_u32: &Tensor, num_anchors: usize, ) -> Result<(Tensor, usize, usize)> => { let cap = OMNI_CANDIDATE_READBACK.min(num_anchors); let row_words = 1 + DETECT_RECORD_WORDS * cap; let slice = if cands_u32.dims()[1] == row_words { cands_u32.clone() } else { cands_u32.narrow(1, 0, row_words)? }; Ok((slice, cap, row_words)) };
+    #[inline] pub(crate) fn checked_candidate_count(host: &[u32], num_anchors: usize, label: &str) -> Result<usize> => { let n = host[0] as usize; ensure_omni!(n <= num_anchors, "{label}: {n} candidates for {num_anchors} anchors"); Ok(n) };
+    #[inline] pub(crate) fn candidate_tail_slice( cands_u32: &Tensor, n: usize, cap: usize, row_words: usize, ) -> Result<Option<Tensor>> => (n > cap).then(|| Ok(cands_u32.narrow(1, row_words, DETECT_RECORD_WORDS * (n - cap))?)).transpose();
 }
 
 #[inline]
@@ -213,36 +174,21 @@ pub(crate) fn decode_one_image_records(
     }
 }
 
-fn download_u32_batch(ctx_opt: Option<&folo_gpu::GpuContext>, tensors: &[&Tensor]) -> Result<Vec<Vec<u32>>> {
-    if let Some(ctx) = ctx_opt {
-        folo_gpu::download_many(ctx, tensors)?.into_iter().map(|t| Ok(t.to_vec::<u32>()?)).collect()
-    } else {
-        tensors.iter().map(|t| Ok(t.to_device(Device::Cpu)?.to_vec::<u32>()?)).collect()
-    }
-}
+crate::short_fns!(fn download_u32_batch(ctx_opt: Option<&folo_gpu::GpuContext>, tensors: &[&Tensor]) -> Result<Vec<Vec<u32>>> => { if let Some(ctx) = ctx_opt { folo_gpu::download_many(ctx, tensors)?.into_iter().map(|t| Ok(t.to_vec::<u32>()?)).collect() } else { tensors.iter().map(|t| Ok(t.to_device(Device::Cpu)?.to_vec::<u32>()?)).collect() } };);
 
-/// Candidate boxes of one batch, still on the device.
-pub(crate) struct GpuCandidates {
-    /// One row per image: a count, then up to `num_anchors` records.
-    table: Tensor,
-    /// The leading records of every row. Rows with more candidates need a second download.
-    prefix: Tensor,
-    cap: usize,
-    row_words: usize,
-    num_anchors: usize,
-    mode: HeadMode,
-    dfl_margin: u32,
+crate::pub_structs! {
+    /// Candidate boxes of one batch, still on the device.
+    pub(crate) struct GpuCandidates {
+        table: Tensor => "One row per image: a count, then up to `num_anchors` records.",
+        prefix: Tensor => "The leading records of every row. Rows with more candidates need a second download.", cap: usize, row_words: usize,
+        num_anchors: usize, mode: HeadMode, dfl_margin: u32,
+    }
 }
 
 impl GpuCandidates {
-    pub(crate) fn new(table: Tensor, num_anchors: usize, mode: HeadMode, dfl_margin: u32) -> Result<Self> {
-        let (prefix, cap, row_words) = slice_candidate_prefix(&table, num_anchors)?;
-        Ok(Self { table, prefix, cap, row_words, num_anchors, mode, dfl_margin })
-    }
-
-    /// Download the candidates now and suppress duplicates on the host.
-    pub(crate) fn download(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
-        self.decode(&self.prefix.to_vec::<u32>()?, nms)
+    crate::short_fns! {
+        pub(crate) fn new(table: Tensor, num_anchors: usize, mode: HeadMode, dfl_margin: u32) -> Result<Self> => { let (prefix, cap, row_words) = slice_candidate_prefix(&table, num_anchors)?; Ok(Self { table, prefix, cap, row_words, num_anchors, mode, dfl_margin }) };
+        pub(crate) fn download(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> => self.decode(&self.prefix.to_vec::<u32>()?, nms) => "Download the candidates now and suppress duplicates on the host.";
     }
 
     /// `host` holds the downloaded `prefix`.
@@ -274,38 +220,16 @@ impl GpuCandidates {
     }
 }
 
-/// Detections of one batch: decoded, or a candidate table that can share a later download.
-pub(crate) enum PendingDetections {
-    Ready(Vec<Vec<Detection>>),
-    Device(GpuCandidates),
+crate::pub_enums! {
+    /// Detections of one batch: decoded, or a candidate table that can share a later download.
+    pub(crate) enum PendingDetections { Ready(Vec<Vec<Detection>>), Device(GpuCandidates), }
 }
 
 impl PendingDetections {
-    /// Tensor to download before [`Self::finish`], unless the detections are ready.
-    pub(crate) fn device_prefix(&self) -> Option<&Tensor> {
-        match self {
-            Self::Ready(_) => None,
-            Self::Device(c) => Some(&c.prefix),
-        }
-    }
-
-    /// Device memory held until [`Self::finish`].
-    pub(crate) fn device_bytes(&self) -> usize {
-        match self {
-            Self::Ready(_) => 0,
-            Self::Device(c) => c.table.numel() * size_of::<u32>(),
-        }
-    }
-
-    /// `prefix` is the host copy of [`Self::device_prefix`]. Without one, download it here.
-    pub(crate) fn finish(self, prefix: Option<&Tensor>, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
-        match self {
-            Self::Ready(dets) => Ok(dets),
-            Self::Device(c) => match prefix {
-                Some(host) => c.decode(&host.to_vec::<u32>()?, nms),
-                None => c.download(nms),
-            },
-        }
+    crate::short_fns! {
+        pub(crate) fn device_prefix(&self) -> Option<&Tensor> => { match self { Self::Ready(_) => None, Self::Device(c) => Some(&c.prefix), } } => "Tensor to download before [`Self::finish`], unless the detections are ready.";
+        pub(crate) fn device_bytes(&self) -> usize => { match self { Self::Ready(_) => 0, Self::Device(c) => c.table.numel() * size_of::<u32>(), } } => "Device memory held until [`Self::finish`].";
+        pub(crate) fn finish(self, prefix: Option<&Tensor>, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> => { match self { Self::Ready(dets) => Ok(dets), Self::Device(c) => match prefix { Some(host) => c.decode(&host.to_vec::<u32>()?, nms), None => c.download(nms), }, } } => "`prefix` is the host copy of [`Self::device_prefix`]. Without one, download it here.";
     }
 }
 
@@ -317,9 +241,7 @@ mod tests {
 
     use super::decode_candidate_records_host;
 
-    fn make_record(anchor: u32, class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> [u32; 7] {
-        [anchor, class, score.to_bits(), x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()]
-    }
+    crate::short_fns!(fn make_record(anchor: u32, class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> [u32; 7] => [anchor, class, score.to_bits(), x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()];);
 
     #[test]
     fn candidate_decode_eligibility_dfl_margin_and_errors() {

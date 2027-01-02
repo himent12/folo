@@ -25,20 +25,16 @@ pub const WORLD_VAE_FAMILY: &str = "folo-world-vae";
 /// Current `folo.config.spec` schema revision for [`WorldVae`] `.folo` files.
 pub const WORLD_VAE_FORMAT_SPEC: u32 = 1;
 
-/// Canonical [`TaskKind`] for `folo.task = "world-vae"`.
-pub fn world_vae_task_kind() -> TaskKind {
-    TaskKind::Other(WORLD_VAE_TASK.to_string())
-}
+crate::short_fns!(pub fn world_vae_task_kind() -> TaskKind => TaskKind::Other(WORLD_VAE_TASK.to_string()) => "Canonical [`TaskKind`] for `folo.task = \"world-vae\"`.";);
 
-/// Metadata stored inside `folo.config` of a `folo.task = "world-vae"` `.folo` file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorldVaeMeta {
-    /// Always [`WORLD_VAE_FAMILY`] (`"folo-world-vae"`).
-    pub family: String,
-    /// Schema revision (always [`WORLD_VAE_FORMAT_SPEC`] = `1`).
-    pub spec: u32,
-    /// Complete [`WorldVae`] architecture & latent-scale configuration.
-    pub vae: WorldVaeConfig,
+crate::pub_structs! {
+    /// Metadata stored inside `folo.config` of a `folo.task = "world-vae"` `.folo` file.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct WorldVaeMeta {
+        pub family: String => "Always [`WORLD_VAE_FAMILY`] (`\"folo-world-vae\"`).",
+        pub spec: u32 => "Schema revision (always [`WORLD_VAE_FORMAT_SPEC`] = `1`).",
+        pub vae: WorldVaeConfig => "Complete [`WorldVae`] architecture & latent-scale configuration.",
+    }
 }
 
 impl_simple_folo_meta!(
@@ -52,17 +48,7 @@ impl_simple_folo_meta!(
     "world VAE"
 );
 
-fn check_meta_matches_vae(model: &WorldVae, meta: &WorldVaeMeta) -> Result<()> {
-    meta.validate()?;
-    invalid_if!(
-        !meta.vae.same_architecture(model.config())
-            || meta.vae.latent_scale.to_bits() != model.config().latent_scale.to_bits(),
-        "WorldVaeMeta config {:?} does not match actual WorldVae config {:?} (check latent_scale as well as architecture)",
-        meta.vae,
-        model.config()
-    );
-    Ok(())
-}
+crate::short_fns!(fn check_meta_matches_vae(model: &WorldVae, meta: &WorldVaeMeta) -> Result<()> => { meta.validate()?; invalid_if!( !meta.vae.same_architecture(model.config()) || meta.vae.latent_scale.to_bits() != model.config().latent_scale.to_bits(), "WorldVaeMeta config {:?} does not match actual WorldVae config {:?} (check latent_scale as well as architecture)", meta.vae, model.config() ); Ok(()) };);
 
 fn validate_vae_header_shapes(file: &FoloFile, cfg: &WorldVaeConfig) -> Result<()> {
     let stages = cfg.stage_channels();
@@ -111,39 +97,12 @@ fn validate_vae_header_shapes(file: &FoloFile, cfg: &WorldVaeConfig) -> Result<(
     Ok(())
 }
 
-fn checked_vae_metadata(
-    model: &WorldVae,
-    meta: &WorldVaeMeta,
-    metrics: Option<serde_json::Value>,
-) -> Result<FileMetadata> {
-    check_meta_matches_vae(model, meta)?;
-    Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?))
-}
-
-/// Serialise `model` and `meta` into an in-memory `.folo` (`folo.task = "world-vae"`) buffer (`wasm32`-safe).
-pub fn write_world_vae_to_bytes(
-    model: &WorldVae,
-    meta: &WorldVaeMeta,
-    metrics: Option<serde_json::Value>,
-) -> Result<Vec<u8>> {
-    write_module_to_bytes(&checked_vae_metadata(model, meta, metrics)?, model)
-}
-
-/// Parse an in-memory `.folo` (`folo.task = "world-vae"`) buffer into an eval-mode [`WorldVae`]
-/// (`wasm32`-safe).
-pub fn load_world_vae_from_bytes(bytes: Vec<u8>) -> Result<(WorldVae, WorldVaeMeta)> {
-    load_vae_from_opened_file(&FoloFile::from_bytes(bytes)?)
-}
-
-fn parse_vae_meta(file: &FoloFile) -> Result<WorldVaeMeta> {
-    Ok(parse_folo_meta(file, world_vae_task_kind(), WORLD_VAE_TASK, WorldVaeMeta::validate)?.1)
-}
-
-fn load_vae_from_opened_file(file: &FoloFile) -> Result<(WorldVae, WorldVaeMeta)> {
-    load_folo_module(file, parse_vae_meta, |f, meta| {
-        validate_vae_header_shapes(f, &meta.vae)?;
-        WorldVae::new(meta.vae.clone(), &mut Rng::seed(0))
-    })
+crate::short_fns! {
+    fn checked_vae_metadata( model: &WorldVae, meta: &WorldVaeMeta, metrics: Option<serde_json::Value>, ) -> Result<FileMetadata> => { check_meta_matches_vae(model, meta)?; Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?)) };
+    pub fn write_world_vae_to_bytes( model: &WorldVae, meta: &WorldVaeMeta, metrics: Option<serde_json::Value>, ) -> Result<Vec<u8>> => write_module_to_bytes(&checked_vae_metadata(model, meta, metrics)?, model) => "Serialise `model` and `meta` into an in-memory `.folo` (`folo.task = \"world-vae\"`) buffer (`wasm32`-safe).";
+    pub fn load_world_vae_from_bytes(bytes: Vec<u8>) -> Result<(WorldVae, WorldVaeMeta)> => load_vae_from_opened_file(&FoloFile::from_bytes(bytes)?) => "Parse an in-memory `.folo` (`folo.task = \"world-vae\"`) buffer into an eval-mode [`WorldVae`]\n(`wasm32`-safe).";
+    fn parse_vae_meta(file: &FoloFile) -> Result<WorldVaeMeta> => Ok(parse_folo_meta(file, world_vae_task_kind(), WORLD_VAE_TASK, WorldVaeMeta::validate)?.1);
+    fn load_vae_from_opened_file(file: &FoloFile) -> Result<(WorldVae, WorldVaeMeta)> => load_folo_module(file, parse_vae_meta, |f, meta| { validate_vae_header_shapes(f, &meta.vae)?; WorldVae::new(meta.vae.clone(), &mut Rng::seed(0)) });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -156,38 +115,11 @@ mod native {
     use crate::error::Result;
     use crate::vae::WorldVae;
 
-    /// Save [`WorldVae`] inference weights (`folo.kind = "weights"`, `folo.task = "world-vae"`) atomically
-    /// to `path`.
-    pub fn save_world_vae(
-        path: impl AsRef<Path>,
-        model: &WorldVae,
-        meta: &WorldVaeMeta,
-        metrics: Option<serde_json::Value>,
-    ) -> Result<()> {
-        save_weights_any(path, &checked_vae_metadata(model, meta, metrics)?, model)?;
-        Ok(())
-    }
-
-    /// Open a `.folo` (`folo.task = "world-vae"`) weights file from disk into an eval-mode [`WorldVae`].
-    pub fn load_world_vae(path: impl AsRef<Path>) -> Result<(WorldVae, WorldVaeMeta)> {
-        load_vae_from_opened_file(&FoloFile::open(path)?)
-    }
-
-    /// Export unfused `F16` [`WorldVae`] inference weights (`folo.dtype = "F16"`, `folo.task = "world-vae"`)
-    /// atomically to `path`.
-    pub fn export_world_vae_f16(
-        path: impl AsRef<Path>,
-        model: &WorldVae,
-        meta: &WorldVaeMeta,
-        metrics: Option<serde_json::Value>,
-    ) -> Result<()> {
-        export_module_any(path, &checked_vae_metadata(model, meta, metrics)?, model, FloatDType::F16, false)?;
-        Ok(())
-    }
-
-    /// Inspect only the [`WorldVaeMeta`] of a `world-vae` `.folo` file without allocating weights.
-    pub fn inspect_world_vae_meta(path: impl AsRef<Path>) -> Result<WorldVaeMeta> {
-        parse_vae_meta(&FoloFile::open(path)?)
+    crate::short_fns! {
+        pub fn save_world_vae( path: impl AsRef<Path>, model: &WorldVae, meta: &WorldVaeMeta, metrics: Option<serde_json::Value>, ) -> Result<()> => { save_weights_any(path, &checked_vae_metadata(model, meta, metrics)?, model)?; Ok(()) } => "Save [`WorldVae`] inference weights (`folo.kind = \"weights\"`, `folo.task = \"world-vae\"`) atomically\nto `path`.";
+        pub fn load_world_vae(path: impl AsRef<Path>) -> Result<(WorldVae, WorldVaeMeta)> => load_vae_from_opened_file(&FoloFile::open(path)?) => "Open a `.folo` (`folo.task = \"world-vae\"`) weights file from disk into an eval-mode [`WorldVae`].";
+        pub fn export_world_vae_f16( path: impl AsRef<Path>, model: &WorldVae, meta: &WorldVaeMeta, metrics: Option<serde_json::Value>, ) -> Result<()> => { export_module_any(path, &checked_vae_metadata(model, meta, metrics)?, model, FloatDType::F16, false)?; Ok(()) } => "Export unfused `F16` [`WorldVae`] inference weights (`folo.dtype = \"F16\"`, `folo.task = \"world-vae\"`)\natomically to `path`.";
+        pub fn inspect_world_vae_meta(path: impl AsRef<Path>) -> Result<WorldVaeMeta> => parse_vae_meta(&FoloFile::open(path)?) => "Inspect only the [`WorldVaeMeta`] of a `world-vae` `.folo` file without allocating weights.";
     }
 }
 

@@ -50,16 +50,11 @@ pub(super) fn can_use_one_step_prior_shortcut(cfg: &SampleConfig) -> bool {
 
 pub(super) type PriorEvalTuple = (Option<FuturePyramid>, Option<Tensor>, Option<Tensor>, Option<Tensor>);
 
-pub(super) struct TransitionFlags {
-    pub want_fusion: bool,
-    pub has_memory: bool,
-    pub has_prev_action: bool,
-    pub need_null_mem: bool,
-    pub run_null_transition: bool,
-    pub run_transition: bool,
-    pub transition_emit_future: bool,
-    pub use_pending_prior_in: bool,
-    pub used_prior: bool,
+crate::pub_structs! {
+    pub(super) struct TransitionFlags {
+        pub want_fusion: bool, pub has_memory: bool, pub has_prev_action: bool, pub need_null_mem: bool, pub run_null_transition: bool,
+        pub run_transition: bool, pub transition_emit_future: bool, pub use_pending_prior_in: bool, pub used_prior: bool,
+    }
 }
 
 folo_data::data_structs! {
@@ -86,32 +81,19 @@ folo_data::data_structs! {
     }
 }
 
-#[derive(Default)]
-pub(super) struct PriorStepOut {
-    pub future_pyramid: Option<FuturePyramid>,
-    pub next_memory: Option<Tensor>,
-    pub anticipated_detections: Vec<Detection>,
-    pub reward: Option<f32>,
-    pub done_prob: Option<f32>,
-}
-
-/// O(1) internal snapshot of [`TemporalDetectEngine`]'s live streaming state used by
-/// [`crate::train::evaluate_occlusion_persistence`] to probe reappearance frames without mutating
-/// the ongoing occlusion stream.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone)]
-pub(crate) struct TemporalDetectSnapshot {
-    rollout_state: OmniRolloutState,
-    pending_prior: Option<FuturePyramid>,
-    pending_null_memory: Option<Tensor>,
-    prev_n3: Option<Tensor>,
-    prev_n3_tag: Option<PrevN3Tag>,
-    prev_prepared_prior: Option<PreparedObjectPrior>,
-    prev_prepared_prior_tag: Option<PreparedPriorTag>,
-    temporal_confidence: Option<TemporalConfidenceFilter>,
-    last_source_size: Option<[u32; 2]>,
-    initialized: bool,
-    frame_index: u64,
+crate::pub_structs! {
+    #[derive(Default)]
+    pub(super) struct PriorStepOut {
+        pub future_pyramid: Option<FuturePyramid>, pub next_memory: Option<Tensor>, pub anticipated_detections: Vec<Detection>,
+        pub reward: Option<f32>, pub done_prob: Option<f32>,
+    }
+    #[doc = "O(1) internal snapshot of [`TemporalDetectEngine`]'s live streaming state used by\n[`crate::train::evaluate_occlusion_persistence`] to probe reappearance frames without mutating\nthe ongoing occlusion stream."]
+    #[cfg(not(target_arch = "wasm32"))] #[derive(Clone)]
+    pub(crate) struct TemporalDetectSnapshot {
+        rollout_state: OmniRolloutState, pending_prior: Option<FuturePyramid>, pending_null_memory: Option<Tensor>, prev_n3: Option<Tensor>,
+        prev_n3_tag: Option<PrevN3Tag>, prev_prepared_prior: Option<PreparedObjectPrior>, prev_prepared_prior_tag: Option<PreparedPriorTag>,
+        temporal_confidence: Option<TemporalConfidenceFilter>, last_source_size: Option<[u32; 2]>, initialized: bool, frame_index: u64,
+    }
 }
 
 /// Real-time streaming object detector augmented by world-model physics priors and multi-step
@@ -152,14 +134,9 @@ pub struct TemporalDetectEngine<M: OmniModel> {
 }
 
 impl<M: OmniModel> TemporalDetectEngine<M> {
-    /// Default fast deterministic prior sampling config (1-step Euler, `deterministic_init = true`).
-    pub fn default_sample_config() -> SampleConfig {
-        SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true)
-    }
-
-    /// Create a [`TemporalDetectEngine`] with the default fast 1-step deterministic [`SampleConfig`].
-    pub fn new(model: M, nms: NmsConfig, iou_alpha: f32) -> Result<Self> {
-        Self::with_sample_config(model, Self::default_sample_config(), nms, iou_alpha)
+    crate::short_fns! {
+        pub fn default_sample_config() -> SampleConfig => SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true) => "Default fast deterministic prior sampling config (1-step Euler, `deterministic_init = true`).";
+        pub fn new(model: M, nms: NmsConfig, iou_alpha: f32) -> Result<Self> => Self::with_sample_config(model, Self::default_sample_config(), nms, iou_alpha) => "Create a [`TemporalDetectEngine`] with the default fast 1-step deterministic [`SampleConfig`].";
     }
 
     /// Create a [`TemporalDetectEngine`] with an explicit [`SampleConfig`].
@@ -233,16 +210,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
     super::stream_runner_common_methods!();
 
-    /// Update the active IoU score fusion exponent in `[0.0, 1.0]`.
-    pub fn set_iou_alpha(&mut self, iou_alpha: f32) -> Result<()> {
-        check_prob_f32("TemporalDetectEngine::set_iou_alpha", "iou_alpha", iou_alpha)?;
-        self.iou_alpha = iou_alpha;
-        Ok(())
-    }
-
-    /// Update the active ODE sampling configuration.
-    pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        self.rollout.set_sample_config(cfg)
+    crate::short_fns! {
+        pub fn set_iou_alpha(&mut self, iou_alpha: f32) -> Result<()> => { check_prob_f32("TemporalDetectEngine::set_iou_alpha", "iou_alpha", iou_alpha)?; self.iou_alpha = iou_alpha; Ok(()) } => "Update the active IoU score fusion exponent in `[0.0, 1.0]`.";
+        pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> => self.rollout.set_sample_config(cfg) => "Update the active ODE sampling configuration.";
     }
 
     builder_setters! {
@@ -252,17 +222,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         with_calibration(calibration: OmniCalibration) => "Builder-style setter for post-hoc confidence and horizon calibration.";
     }
 
-    /// Update and validate the active post-hoc calibration parameters.
-    pub fn set_calibration(&mut self, calibration: OmniCalibration) -> Result<()> {
-        calibration.validate()?;
-        self.calibration = calibration;
-        Ok(())
-    }
-
-    /// Enable opt-in fused neck feedback and persistent object slot tracking across occlusions.
-    pub fn with_persistence(mut self, cfg: TemporalPersistenceConfig) -> Result<Self> {
-        self.persistence = Some(persistence::PersistentSlotBank::new(cfg)?);
-        Ok(self)
+    crate::short_fns! {
+        pub fn set_calibration(&mut self, calibration: OmniCalibration) -> Result<()> => { calibration.validate()?; self.calibration = calibration; Ok(()) } => "Update and validate the active post-hoc calibration parameters.";
+        pub fn with_persistence(mut self, cfg: TemporalPersistenceConfig) -> Result<Self> => { self.persistence = Some(persistence::PersistentSlotBank::new(cfg)?); Ok(self) } => "Enable opt-in fused neck feedback and persistent object slot tracking across occlusions.";
     }
 
     /// Enable, update, or disable temporal persistence (`None` disables).
@@ -282,10 +244,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         Ok(())
     }
 
-    #[inline]
-    pub(super) fn feedback_fused_neck(&self) -> bool {
-        self.persistence.as_ref().is_some_and(|b| b.config().feedback_fused_neck)
-    }
+    crate::short_fns!(#[inline] pub(super) fn feedback_fused_neck(&self) -> bool => self.persistence.as_ref().is_some_and(|b| b.config().feedback_fused_neck););
 
     pub(super) fn transition_flags(&self, has_prev_action: bool) -> TransitionFlags {
         let want_fusion = self.use_predictive_fusion && self.rollout.omni_model().predictive_gate.is_some();
@@ -309,25 +268,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         }
     }
 
-    /// Enable strictly causal host-side temporal confidence accumulation
-    /// ([`TemporalConfidenceFilter`]) on decoded detections.
-    pub fn with_temporal_confidence(mut self, cfg: TemporalConfidenceConfig) -> Result<Self> {
-        self.temporal_confidence = Some(TemporalConfidenceFilter::new(cfg)?);
-        Ok(self)
-    }
-
-    /// Enable, reconfigure, or disable (`None`) the attached [`TemporalConfidenceFilter`].
-    pub fn set_temporal_confidence(&mut self, cfg: Option<TemporalConfidenceConfig>) -> Result<()> {
-        self.temporal_confidence = cfg.map(TemporalConfidenceFilter::new).transpose()?;
-        Ok(())
-    }
-
-    /// Reset only the attached [`TemporalConfidenceFilter`] state (if any), leaving world-model
-    /// rollout, tracker, and persistence state intact.
-    pub fn reset_temporal_confidence(&mut self) {
-        if let Some(ref mut filter) = self.temporal_confidence {
-            filter.reset();
-        }
+    crate::short_fns! {
+        pub fn with_temporal_confidence(mut self, cfg: TemporalConfidenceConfig) -> Result<Self> => { self.temporal_confidence = Some(TemporalConfidenceFilter::new(cfg)?); Ok(self) } => "Enable strictly causal host-side temporal confidence accumulation\n([`TemporalConfidenceFilter`]) on decoded detections.";
+        pub fn set_temporal_confidence(&mut self, cfg: Option<TemporalConfidenceConfig>) -> Result<()> => { self.temporal_confidence = cfg.map(TemporalConfidenceFilter::new).transpose()?; Ok(()) } => "Enable, reconfigure, or disable (`None`) the attached [`TemporalConfidenceFilter`].";
+        pub fn reset_temporal_confidence(&mut self) => { if let Some(ref mut filter) = self.temporal_confidence { filter.reset(); } } => "Reset only the attached [`TemporalConfidenceFilter`] state (if any), leaving world-model\nrollout, tracker, and persistence state intact.";
     }
 
     pub(super) fn step_tracker(
@@ -351,14 +295,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         trk.update(detections, anticipated, frame_wh)
     }
 
-    /// Enable or disable GPU [`ForwardPlans`] caching for `detect_next` (perception + dynamics)
-    /// and `anticipate`.
-    pub fn set_plans_enabled(&self, on: bool) {
-        self.plans_enabled.store(on, Ordering::Relaxed);
-        self.detect_plans.set_enabled(on);
-        self.dynamics_plans.set_enabled(on);
-        self.rollout.set_plans_enabled(on);
-    }
+    crate::short_fns!(pub fn set_plans_enabled(&self, on: bool) => { self.plans_enabled.store(on, Ordering::Relaxed); self.detect_plans.set_enabled(on); self.dynamics_plans.set_enabled(on); self.rollout.set_plans_enabled(on); } => "Enable or disable GPU [`ForwardPlans`] caching for `detect_next` (perception + dynamics)\nand `anticipate`.";);
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn snapshot_state(&self) -> TemporalDetectSnapshot {

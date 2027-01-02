@@ -42,67 +42,28 @@ thread_local! {
     static CURRENT: RefCell<Option<Arc<FileLog>>> = const { RefCell::new(None) };
 }
 
-/// The files of a dataset opened with [`open_recorded`]. The first read of a file fixes its content: every later read,
-/// while opening or training, has to give the same bytes and fails with [`DataError::Changed`] otherwise. The digest is
-/// always of the bytes that are parsed or decoded, so nothing can change between a check and its use.
-#[derive(Default)]
-pub struct FileLog {
-    /// By [normalized](crate::paths::normalize) path, since a list can spell one file in several ways.
-    files: RwLock<HashMap<PathBuf, (FileRole, [u8; 32])>>,
-    left_out: Mutex<Vec<LeftOut>>,
-    changed: OnceLock<PathBuf>,
-    /// The dataset folder. From then on, no new files are accepted.
-    root: OnceLock<PathBuf>,
+crate::pub_structs! {
+    #[doc = "The files of a dataset opened with [`open_recorded`]. The first read of a file fixes its content: every later read,\nwhile opening or training, has to give the same bytes and fails with [`DataError::Changed`] otherwise. The digest is\nalways of the bytes that are parsed or decoded, so nothing can change between a check and its use."]
+    #[derive(Default)]
+    pub struct FileLog {
+        files: RwLock<HashMap<PathBuf, (FileRole, [u8; 32])>> => "By [normalized](crate::paths::normalize) path, since a list can spell one file in several ways.",
+        left_out: Mutex<Vec<LeftOut>>, changed: OnceLock<PathBuf>,
+        root: OnceLock<PathBuf> => "The dataset folder. From then on, no new files are accepted.",
+    }
 }
 
 impl std::fmt::Debug for FileLog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FileLog({} files)", self.files.read().unwrap_or_else(|p| p.into_inner()).len())
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => write!(f, "FileLog({} files)", self.files.read().unwrap_or_else(|p| p.into_inner()).len()););
 }
 
 impl FileLog {
-    /// Every file, sorted by path.
-    pub fn files(&self) -> Vec<LoggedFile> {
-        let files = self.files.read().unwrap_or_else(|p| p.into_inner());
-        let mut out: Vec<LoggedFile> = files
-            .iter()
-            .map(|(path, &(role, sha256))| LoggedFile { path: path.clone(), role, sha256 })
-            .collect();
-        drop(files);
-        out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        out
-    }
-
-    /// The SHA-256 of `path`, if it was read.
-    pub fn sha256(&self, path: &Path) -> Option<[u8; 32]> {
-        self.sha256_of(&crate::paths::normalize(path))
-    }
-
-    fn sha256_of(&self, normalized: &Path) -> Option<[u8; 32]> {
-        self.files.read().unwrap_or_else(|p| p.into_inner()).get(normalized).map(|f| f.1)
-    }
-
-    /// The pictures that are not part of the dataset, sorted by path.
-    pub fn left_out(&self) -> Vec<LeftOut> {
-        let mut out = self.left_out.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        out.sort_by(|a, b| (&a.image, &a.file).cmp(&(&b.image, &b.file)));
-        out.dedup();
-        out
-    }
-
-    /// `path` below the dataset folder, with `/` between its parts. `None` when it is outside of the folder or its name
-    /// is not Unicode.
-    pub fn relative(&self, path: &Path) -> Option<String> {
-        let (root, path) = (crate::paths::normalize(self.root.get()?), crate::paths::normalize(path));
-        let parts = path.strip_prefix(&root).ok()?.components();
-        let parts: Option<Vec<&str>> = parts.map(|c| c.as_os_str().to_str()).collect();
-        parts.filter(|p| !p.is_empty()).map(|p| p.join("/"))
-    }
-
-    fn refuse(&self, path: &Path, message: impl Into<String>) -> DataError {
-        let _ = self.changed.set(path.to_path_buf());
-        DataError::Changed { path: path.to_path_buf(), message: message.into() }
+    crate::short_fns! {
+        pub fn files(&self) -> Vec<LoggedFile> => { let files = self.files.read().unwrap_or_else(|p| p.into_inner()); let mut out: Vec<LoggedFile> = files .iter() .map(|(path, &(role, sha256))| LoggedFile { path: path.clone(), role, sha256 }) .collect(); drop(files); out.sort_unstable_by(|a, b| a.path.cmp(&b.path)); out } => "Every file, sorted by path.";
+        pub fn sha256(&self, path: &Path) -> Option<[u8; 32]> => self.sha256_of(&crate::paths::normalize(path)) => "The SHA-256 of `path`, if it was read.";
+        fn sha256_of(&self, normalized: &Path) -> Option<[u8; 32]> => self.files.read().unwrap_or_else(|p| p.into_inner()).get(normalized).map(|f| f.1);
+        pub fn left_out(&self) -> Vec<LeftOut> => { let mut out = self.left_out.lock().unwrap_or_else(|p| p.into_inner()).clone(); out.sort_by(|a, b| (&a.image, &a.file).cmp(&(&b.image, &b.file))); out.dedup(); out } => "The pictures that are not part of the dataset, sorted by path.";
+        pub fn relative(&self, path: &Path) -> Option<String> => { let (root, path) = (crate::paths::normalize(self.root.get()?), crate::paths::normalize(path)); let parts = path.strip_prefix(&root).ok()?.components(); let parts: Option<Vec<&str>> = parts.map(|c| c.as_os_str().to_str()).collect(); parts.filter(|p| !p.is_empty()).map(|p| p.join("/")) } => "`path` below the dataset folder, with `/` between its parts. `None` when it is outside of the folder or its name\nis not Unicode.";
+        fn refuse(&self, path: &Path, message: impl Into<String>) -> DataError => { let _ = self.changed.set(path.to_path_buf()); DataError::Changed { path: path.to_path_buf(), message: message.into() } };
     }
 
     /// Records `bytes` as the content of `path`, or compares them with what was recorded.
@@ -121,50 +82,18 @@ impl FileLog {
         }
     }
 
-    /// Notes that the picture `image`, an absolute path or a name from a list, is left out because of `file`.
-    pub(crate) fn leave_out(&self, image: impl Into<PathBuf>, file: impl Into<PathBuf>, kind: IssueKind) {
-        let left = LeftOut { image: image.into(), file: crate::paths::normalize(&file.into()), kind };
-        self.left_out.lock().unwrap_or_else(|p| p.into_inner()).push(left);
-    }
-
-    /// [`crate::probe_size`] of a picture that is read completely for the log.
-    pub(crate) fn probe_size(&self, image: &Path) -> Result<(u32, u32)> {
-        let bytes = buffers::read_file(image)?;
-        let size = self
-            .see(image, FileRole::Image, &bytes)
-            .and_then(|()| crate::image::probe_size_of(image, &bytes));
-        buffers::recycle_file(bytes);
-        size
+    crate::short_fns! {
+        pub(crate) fn leave_out(&self, image: impl Into<PathBuf>, file: impl Into<PathBuf>, kind: IssueKind) => { let left = LeftOut { image: image.into(), file: crate::paths::normalize(&file.into()), kind }; self.left_out.lock().unwrap_or_else(|p| p.into_inner()).push(left); } => "Notes that the picture `image`, an absolute path or a name from a list, is left out because of `file`.";
+        pub(crate) fn probe_size(&self, image: &Path) -> Result<(u32, u32)> => { let bytes = buffers::read_file(image)?; let size = self .see(image, FileRole::Image, &bytes) .and_then(|()| crate::image::probe_size_of(image, &bytes)); buffers::recycle_file(bytes); size } => "[`crate::probe_size`] of a picture that is read completely for the log.";
     }
 }
 
-/// The log of this thread's [`open_recorded`].
-pub(crate) fn current() -> Option<Arc<FileLog>> {
-    CURRENT.with(|c| c.borrow().clone())
-}
-
-/// Sends the reads of this thread to `log` from now on.
-pub(crate) fn log_this_thread(log: Arc<FileLog>) {
-    CURRENT.with(|c| *c.borrow_mut() = Some(log));
-}
-
-/// Tells [`current`] the content of a file that is about to be used.
-pub(crate) fn note(path: &Path, role: FileRole, bytes: &[u8]) -> Result<()> {
-    current().map_or(Ok(()), |log| log.see(path, role, bytes))
-}
-
-/// The guarded [`std::fs::read`] of a label file, for [`current`] too.
-pub(crate) fn read_label(path: &Path) -> std::io::Result<Vec<u8>> {
-    let bytes = crate::guard::check(path).and_then(|()| std::fs::read(path))?;
-    note(path, FileRole::Label, &bytes).map_err(std::io::Error::other)?;
-    Ok(bytes)
-}
-
-/// The guarded [`std::fs::read_to_string`] of a list or of class names, for [`current`] too.
-pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
-    let text = crate::guard::check(path).and_then(|()| std::fs::read_to_string(path))?;
-    note(path, FileRole::Description, text.as_bytes()).map_err(std::io::Error::other)?;
-    Ok(text)
+crate::short_fns! {
+    pub(crate) fn current() -> Option<Arc<FileLog>> => CURRENT.with(|c| c.borrow().clone()) => "The log of this thread's [`open_recorded`].";
+    pub(crate) fn log_this_thread(log: Arc<FileLog>) => { CURRENT.with(|c| *c.borrow_mut() = Some(log)); } => "Sends the reads of this thread to `log` from now on.";
+    pub(crate) fn note(path: &Path, role: FileRole, bytes: &[u8]) -> Result<()> => current().map_or(Ok(()), |log| log.see(path, role, bytes)) => "Tells [`current`] the content of a file that is about to be used.";
+    pub(crate) fn read_label(path: &Path) -> std::io::Result<Vec<u8>> => { let bytes = crate::guard::check(path).and_then(|()| std::fs::read(path))?; note(path, FileRole::Label, &bytes).map_err(std::io::Error::other)?; Ok(bytes) } => "The guarded [`std::fs::read`] of a label file, for [`current`] too.";
+    pub(crate) fn read_text(path: &Path) -> std::io::Result<String> => { let text = crate::guard::check(path).and_then(|()| std::fs::read_to_string(path))?; note(path, FileRole::Description, text.as_bytes()).map_err(std::io::Error::other)?; Ok(text) } => "The guarded [`std::fs::read_to_string`] of a list or of class names, for [`current`] too.";
 }
 
 /// [`buffers::read_file`] of a picture of `ds`, whose bytes have to be those of its [`FileLog`] if it has one.

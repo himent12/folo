@@ -25,24 +25,9 @@ pub(super) enum StepOverride<'a> {
 }
 
 impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
-    pub(super) fn active_prev_n3(&self) -> Option<&Tensor> {
-        self.state.prev_n3.as_ref().filter(|_| {
-            self.state.prev_n3_tag
-                == Some(make_prev_n3_tag(self.engine_id, &self.state.context, self.model.omni_model()))
-        })
-    }
-
-    /// Advance all `B` trajectories in latent space using a caller-supplied initial noise tensor
-    /// `z0_override` (`[B, C_z, H_op, W_op]`), reusing `self.plans` (`z0_input` is `ins[1]`) with
-    /// 100% GPU plan replays.
-    pub(crate) fn step_batch_latents_with_z0(
-        &mut self,
-        actions: &[Action],
-        cfg: &SampleConfig,
-        z0_override: &Tensor,
-        emit_future: bool,
-    ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, false, emit_future, Some(StepOverride::Noise(z0_override)))
+    crate::short_fns! {
+        pub(super) fn active_prev_n3(&self) -> Option<&Tensor> => self.state.prev_n3.as_ref().filter(|_| { self.state.prev_n3_tag == Some(make_prev_n3_tag(self.engine_id, &self.state.context, self.model.omni_model())) });
+        pub(crate) fn step_batch_latents_with_z0( &mut self, actions: &[Action], cfg: &SampleConfig, z0_override: &Tensor, emit_future: bool, ) -> Result<BatchedOmniStep> => self.step_batch_inner(actions, cfg, false, emit_future, Some(StepOverride::Noise(z0_override))) => "Advance all `B` trajectories in latent space using a caller-supplied initial noise tensor\n`z0_override` (`[B, C_z, H_op, W_op]`), reusing `self.plans` (`z0_input` is `ins[1]`) with\n100% GPU plan replays.";
     }
 
     pub(super) fn step_batch_inner(
@@ -269,16 +254,7 @@ mod tests {
     use crate::model::FoloOmniModel;
     use crate::test_util::{make_img, perturb_zero_inits, tiny_disc_cfg};
 
-    fn make_perturbed_model(mem_ch: usize, ctx_len: usize, seed: u64) -> FoloOmniModel {
-        let mut rng = Rng::seed(seed);
-        let mut cfg =
-            tiny_disc_cfg(3).with_memory_channels(mem_ch).with_reward_done(true).with_object_prior(true);
-        cfg.context_len = ctx_len;
-        let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
-        perturb_zero_inits(&m, 0.15, false, &mut rng);
-        m.eval();
-        m
-    }
+    crate::short_fns!(fn make_perturbed_model(mem_ch: usize, ctx_len: usize, seed: u64) -> FoloOmniModel => { let mut rng = Rng::seed(seed); let mut cfg = tiny_disc_cfg(3).with_memory_channels(mem_ch).with_reward_done(true).with_object_prior(true); cfg.context_len = ctx_len; let m = FoloOmniModel::new(cfg, &mut rng).unwrap(); perturb_zero_inits(&m, 0.15, false, &mut rng); m.eval(); m };);
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

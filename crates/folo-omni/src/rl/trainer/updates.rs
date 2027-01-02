@@ -24,20 +24,12 @@ pub(super) struct ActorSignal {
 }
 
 impl ActorSignal {
-    /// Keep a weak long-horizon objective when comparing the sampled actions.
-    fn with_ranking(&self, base: Tensor, scores: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> {
-        let Some((targets, group)) = &self.ranking else { return Ok(base) };
-        let rank = ranking::loss(&scores()?, targets, *group)?;
-        Ok(rank.add(&base.mul_scalar(0.05)?)?)
-    }
+    crate::short_fns!(fn with_ranking(&self, base: Tensor, scores: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> => { let Some((targets, group)) = &self.ranking else { return Ok(base) }; let rank = ranking::loss(&scores()?, targets, *group)?; Ok(rank.add(&base.mul_scalar(0.05)?)?) } => "Keep a weak long-horizon objective when comparing the sampled actions.";);
 }
 
-/// Loss and metric of one optimizer step, and whether the parameters changed.
-struct StepOutcome {
-    loss: f32,
-    /// `0.0` when the step reports no metric.
-    metric: f32,
-    applied: bool,
+crate::pub_structs! {
+    /// Loss and metric of one optimizer step, and whether the parameters changed.
+    struct StepOutcome { loss: f32, metric: f32 => "`0.0` when the step reports no metric.", applied: bool, }
 }
 
 /// Backpropagate `loss`, freeing its graph, and update the parameters if the loss and every gradient are
@@ -95,29 +87,10 @@ fn step_accum_opt(
     result
 }
 
-fn mean_tensors(list: Vec<Tensor>) -> Result<Tensor> {
-    let n = list.len() as f32;
-    let mut it = list.into_iter();
-    let first = it.next().expect("num_critics >= 1");
-    let acc = it.try_fold(first, |a, t| a.add(&t))?;
-    Ok(acc.div_scalar(n)?)
-}
+crate::short_fns!(fn mean_tensors(list: Vec<Tensor>) -> Result<Tensor> => { let n = list.len() as f32; let mut it = list.into_iter(); let first = it.next().expect("num_critics >= 1"); let acc = it.try_fold(first, |a, t| a.add(&t))?; Ok(acc.div_scalar(n)?) };);
 
 impl<M: OmniModel> OmniRlTrainer<M> {
-    fn sampled_log_probs(
-        &self,
-        dist: &super::super::model::OmniPolicyDist,
-        flat_disc_idx: Option<&Tensor>,
-        flat_raw_u: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        match (flat_disc_idx, flat_raw_u) {
-            (Some(idx), None) => dist.log_prob_discrete(idx),
-            (None, Some(raw_u)) => dist.log_prob_continuous_raw(raw_u, &self.action_space),
-            _ => Err(OmniError::Invalid(
-                "OmniRlTrainer::step_actor: inconsistent sampled action representation".into(),
-            )),
-        }
-    }
+    crate::short_fns!(fn sampled_log_probs( &self, dist: &super::super::model::OmniPolicyDist, flat_disc_idx: Option<&Tensor>, flat_raw_u: Option<&Tensor>, ) -> Result<Tensor> => { match (flat_disc_idx, flat_raw_u) { (Some(idx), None) => dist.log_prob_discrete(idx), (None, Some(raw_u)) => dist.log_prob_continuous_raw(raw_u, &self.action_space), _ => Err(OmniError::Invalid( "OmniRlTrainer::step_actor: inconsistent sampled action representation".into(), )), } };);
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn step_critic(
@@ -392,42 +365,18 @@ mod tests {
     use super::{StepOutcome, step_accum_opt};
     use crate::test_util::{private_gpu_with, tensor_bits};
 
-    fn on(values: &[f32], dev: Device) -> Tensor {
-        Tensor::from_slice(values, [values.len()]).unwrap().to_device(dev).unwrap()
-    }
+    crate::short_fns!(fn on(values: &[f32], dev: Device) -> Tensor => Tensor::from_slice(values, [values.len()]).unwrap().to_device(dev).unwrap(););
 
-    /// Two parameters with the loss `mean((a * x)^2) + sum(sqrt(b))` and the metric `mean(a^2)`.
-    struct Problem {
-        params: [Tensor; 2],
-        acc: GradAccumulator,
-        opt: AdamW,
-        scaler: Option<GradScaler>,
+    crate::pub_structs! {
+        /// Two parameters with the loss `mean((a * x)^2) + sum(sqrt(b))` and the metric `mean(a^2)`.
+        struct Problem { params: [Tensor; 2], acc: GradAccumulator, opt: AdamW, scaler: Option<GradScaler>, }
     }
 
     impl Problem {
-        fn new(dev: Device, b: f32, amp: bool) -> Self {
-            let params = [on(&[0.5, -1.25, 2.0], dev), on(&[b, 4.0], dev)].map(Tensor::requires_grad_);
-            let named = params.iter().enumerate().map(|(i, p)| (format!("p{i}"), p.clone())).collect();
-            let group = ParamGroup::new("all", named);
-            Self {
-                acc: GradAccumulator::new(&params),
-                opt: AdamW::new(vec![group]).unwrap(),
-                scaler: amp.then(GradScaler::new),
-                params,
-            }
-        }
-
-        fn loss(&self, x: f32) -> (Tensor, Tensor) {
-            let [a, b] = &self.params;
-            let square = a.mul_scalar(x).unwrap().square().unwrap().mean_all().unwrap();
-            let loss = square.add(&b.sqrt().unwrap().sum_all().unwrap()).unwrap();
-            (loss, a.detach().square().unwrap().mean_all().unwrap())
-        }
-
-        fn step(&mut self, x: f32, clip: f32) -> StepOutcome {
-            let (loss, metric) = self.loss(x);
-            let scaler = self.scaler.as_mut();
-            step_accum_opt(loss, Some(metric), scaler, &mut self.acc, &mut self.opt, clip).unwrap()
+        crate::short_fns! {
+            fn new(dev: Device, b: f32, amp: bool) -> Self => { let params = [on(&[0.5, -1.25, 2.0], dev), on(&[b, 4.0], dev)].map(Tensor::requires_grad_); let named = params.iter().enumerate().map(|(i, p)| (format!("p{i}"), p.clone())).collect(); let group = ParamGroup::new("all", named); Self { acc: GradAccumulator::new(&params), opt: AdamW::new(vec![group]).unwrap(), scaler: amp.then(GradScaler::new), params, } };
+            fn loss(&self, x: f32) -> (Tensor, Tensor) => { let [a, b] = &self.params; let square = a.mul_scalar(x).unwrap().square().unwrap().mean_all().unwrap(); let loss = square.add(&b.sqrt().unwrap().sum_all().unwrap()).unwrap(); (loss, a.detach().square().unwrap().mean_all().unwrap()) };
+            fn step(&mut self, x: f32, clip: f32) -> StepOutcome => { let (loss, metric) = self.loss(x); let scaler = self.scaler.as_mut(); step_accum_opt(loss, Some(metric), scaler, &mut self.acc, &mut self.opt, clip).unwrap() };
         }
 
         /// The same step with a kept graph, copied gradients and one readback per value.
@@ -453,10 +402,7 @@ mod tests {
             StepOutcome { loss: value, metric, applied }
         }
 
-        fn state(&self) -> (Vec<Vec<u32>>, Option<(f64, u64)>) {
-            let scaler = self.scaler.as_ref().map(|s| (s.scale(), s.skipped_steps()));
-            (self.params.iter().map(tensor_bits).collect(), scaler)
-        }
+        crate::short_fns!(fn state(&self) -> (Vec<Vec<u32>>, Option<(f64, u64)>) => { let scaler = self.scaler.as_ref().map(|s| (s.scale(), s.skipped_steps())); (self.params.iter().map(tensor_bits).collect(), scaler) };);
     }
 
     #[test]

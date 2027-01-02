@@ -21,29 +21,21 @@ pub type SegEntry = TaskEntry<SegLabel>;
 /// An opened segmentation dataset.
 pub type LoadedSeg = LoadedTask<SegLabel>;
 
-/// A binary mask, one bit per pixel.
-#[derive(Clone, PartialEq, Eq)]
-pub struct BitMask {
-    width: usize,
-    height: usize,
-    /// Words per row. The bits past `width` in the last word of a row are zero.
-    stride: usize,
-    words: Vec<u64>,
+crate::pub_structs! {
+    /// A binary mask, one bit per pixel.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct BitMask {
+        width: usize, height: usize, stride: usize => "Words per row. The bits past `width` in the last word of a row are zero.",
+        words: Vec<u64>,
+    }
 }
 
 impl std::fmt::Debug for BitMask {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "BitMask({}x{}, {} set)", self.width, self.height, self.count())
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => write!(f, "BitMask({}x{}, {} set)", self.width, self.height, self.count()););
 }
 
 impl BitMask {
-    /// An empty mask of `width x height`.
-    pub fn new(width: usize, height: usize) -> Self {
-        let stride = width.div_ceil(64);
-        let words = vec![0; stride.checked_mul(height).expect("mask dimensions overflow")];
-        BitMask { width, height, stride, words }
-    }
+    crate::short_fns!(pub fn new(width: usize, height: usize) -> Self => { let stride = width.div_ceil(64); let words = vec![0; stride.checked_mul(height).expect("mask dimensions overflow")]; BitMask { width, height, stride, words } } => "An empty mask of `width x height`.";);
 
     /// The pixels of a row-major `width x height` map that are above `threshold`.
     ///
@@ -65,19 +57,10 @@ impl BitMask {
         mask
     }
 
-    /// Width in pixels.
-    pub fn width(&self) -> usize {
-        self.width
-    }
-
-    /// Height in pixels.
-    pub fn height(&self) -> usize {
-        self.height
-    }
-
-    /// Whether pixel `(x, y)` is set. False outside the mask.
-    pub fn get(&self, x: usize, y: usize) -> bool {
-        x < self.width && y < self.height && self.words[y * self.stride + x / 64] >> (x % 64) & 1 == 1
+    crate::short_fns! {
+        pub fn width(&self) -> usize => self.width => "Width in pixels.";
+        pub fn height(&self) -> usize => self.height => "Height in pixels.";
+        pub fn get(&self, x: usize, y: usize) -> bool => x < self.width && y < self.height && self.words[y * self.stride + x / 64] >> (x % 64) & 1 == 1 => "Whether pixel `(x, y)` is set. False outside the mask.";
     }
 
     /// Sets the pixels `x0..x1` of row `y`, as far as they are inside the mask.
@@ -98,28 +81,10 @@ impl BitMask {
         }
     }
 
-    /// Number of set pixels.
-    pub fn count(&self) -> u64 {
-        self.words.iter().map(|w| u64::from(w.count_ones())).sum()
-    }
-
-    /// Number of pixels set in both masks.
-    ///
-    /// # Panics
-    /// If the sizes differ.
-    pub fn intersection(&self, other: &BitMask) -> u64 {
-        assert_eq!((self.width, self.height), (other.width, other.height), "masks of different sizes");
-        self.words.iter().zip(&other.words).map(|(a, b)| u64::from((a & b).count_ones())).sum()
-    }
-
-    /// Intersection over union in pixels, 0 when both masks are empty.
-    ///
-    /// # Panics
-    /// If the sizes differ.
-    pub fn iou(&self, other: &BitMask) -> f32 {
-        let inter = self.intersection(other);
-        let union = self.count() + other.count() - inter;
-        if union == 0 { 0.0 } else { (inter as f64 / union as f64) as f32 }
+    crate::short_fns! {
+        pub fn count(&self) -> u64 => self.words.iter().map(|w| u64::from(w.count_ones())).sum() => "Number of set pixels.";
+        pub fn intersection(&self, other: &BitMask) -> u64 => { assert_eq!((self.width, self.height), (other.width, other.height), "masks of different sizes"); self.words.iter().zip(&other.words).map(|(a, b)| u64::from((a & b).count_ones())).sum() } => "Number of pixels set in both masks.\n\n# Panics\nIf the sizes differ.";
+        pub fn iou(&self, other: &BitMask) -> f32 => { let inter = self.intersection(other); let union = self.count() + other.count() - inter; if union == 0 { 0.0 } else { (inter as f64 / union as f64) as f32 } } => "Intersection over union in pixels, 0 when both masks are empty.\n\n# Panics\nIf the sizes differ.";
     }
 
     /// The smallest `[x0, y0, x1, y1]` that holds every set pixel, with exclusive ends. `None` for an empty mask.
@@ -135,24 +100,10 @@ impl BitMask {
         b
     }
 
-    /// The mask as row-major `0.0` and `1.0`, appended to `out`.
-    pub fn extend_f32(&self, out: &mut Vec<f32>) {
-        out.reserve(self.width * self.height);
-        for y in 0..self.height {
-            let row = &self.words[y * self.stride..][..self.stride];
-            out.extend((0..self.width).map(|x| (row[x / 64] >> (x % 64) & 1) as f32));
-        }
-    }
+    crate::short_fns!(pub fn extend_f32(&self, out: &mut Vec<f32>) => { out.reserve(self.width * self.height); for y in 0..self.height { let row = &self.words[y * self.stride..][..self.stride]; out.extend((0..self.width).map(|x| (row[x / 64] >> (x % 64) & 1) as f32)); } } => "The mask as row-major `0.0` and `1.0`, appended to `out`.";);
 }
 
-/// The edges `[x0, y0, x1, y1]` of a closed polygon from top to bottom, so that two polygons with a common edge compute
-/// the same crossings.
-fn edges(points: &[[f32; 2]]) -> impl Iterator<Item = [f64; 4]> + '_ {
-    points.iter().zip(points.iter().cycle().skip(1)).map(|(&a, &b)| {
-        let (a, b) = if (a[1], a[0]) <= (b[1], b[0]) { (a, b) } else { (b, a) };
-        [a[0], a[1], b[0], b[1]].map(f64::from)
-    })
-}
+crate::short_fns!(fn edges(points: &[[f32; 2]]) -> impl Iterator<Item = [f64; 4]> + '_ => points.iter().zip(points.iter().cycle().skip(1)).map(|(&a, &b)| { let (a, b) = if (a[1], a[0]) <= (b[1], b[0]) { (a, b) } else { (b, a) }; [a[0], a[1], b[0], b[1]].map(f64::from) }) => "The edges `[x0, y0, x1, y1]` of a closed polygon from top to bottom, so that two polygons with a common edge compute\nthe same crossings.";);
 
 /// The mask of a polygon given in pixels, by the even-odd rule.
 ///
@@ -275,23 +226,9 @@ pub fn clip_polygon(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     poly
 }
 
-/// Area enclosed by a simple polygon.
-pub fn polygon_area(points: &[[f32; 2]]) -> f32 {
-    let twice: f64 = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .map(|(a, b)| f64::from(a[0]) * f64::from(b[1]) - f64::from(b[0]) * f64::from(a[1]))
-        .sum();
-    (twice.abs() * 0.5) as f32
-}
-
-/// The smallest box around a normalised polygon. Empty for one without vertices.
-pub fn polygon_bbox(class: u32, points: &[[f32; 2]]) -> BBox {
-    let Some(&first) = points.first() else { return BBox::new(class, 0.0, 0.0, 0.0, 0.0) };
-    let b = points.iter().fold([first[0], first[1], first[0], first[1]], |b, p| {
-        [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
-    });
-    BBox::from_xyxy(class, b)
+crate::short_fns! {
+    pub fn polygon_area(points: &[[f32; 2]]) -> f32 => { let twice: f64 = points .iter() .zip(points.iter().cycle().skip(1)) .map(|(a, b)| f64::from(a[0]) * f64::from(b[1]) - f64::from(b[0]) * f64::from(a[1])) .sum(); (twice.abs() * 0.5) as f32 } => "Area enclosed by a simple polygon.";
+    pub fn polygon_bbox(class: u32, points: &[[f32; 2]]) -> BBox => { let Some(&first) = points.first() else { return BBox::new(class, 0.0, 0.0, 0.0, 0.0) }; let b = points.iter().fold([first[0], first[1], first[0], first[1]], |b, p| { [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])] }); BBox::from_xyxy(class, b) } => "The smallest box around a normalised polygon. Empty for one without vertices.";
 }
 
 crate::data_structs! {
@@ -303,40 +240,19 @@ crate::data_structs! {
 }
 
 impl SegLabel {
-    /// The object's mask on a `width x height` grid that covers the whole image. An object without a pixel centre
-    /// inside gets the pixels that its outline passes through ([`trace_polygon`]).
-    pub fn mask(&self, width: usize, height: usize) -> BitMask {
-        let scaled: Vec<_> =
-            self.polygon.iter().map(|p| [p[0] * width as f32, p[1] * height as f32]).collect();
-        let mask = rasterize_polygon(&scaled, width, height);
-        if mask.count() == 0 { trace_polygon(&scaled, width, height) } else { mask }
-    }
+    crate::short_fns!(pub fn mask(&self, width: usize, height: usize) -> BitMask => { let scaled: Vec<_> = self.polygon.iter().map(|p| [p[0] * width as f32, p[1] * height as f32]).collect(); let mask = rasterize_polygon(&scaled, width, height); if mask.count() == 0 { trace_polygon(&scaled, width, height) } else { mask } } => "The object's mask on a `width x height` grid that covers the whole image. An object without a pixel centre\ninside gets the pixels that its outline passes through ([`trace_polygon`]).";);
 }
 
 impl TaskLabel for SegLabel {
     type Layout = ();
 
-    fn class(&self) -> u32 {
-        self.class
-    }
-    fn bbox(&self) -> BBox {
-        polygon_bbox(self.class, &self.polygon)
-    }
-    fn can_flip((): &()) -> bool {
-        true
-    }
-    fn flip_horizontal(&mut self, (): &()) -> Result<()> {
-        self.polygon.iter_mut().for_each(|p| p[0] = 1.0 - p[0]);
-        Ok(())
-    }
-    fn letterbox(&mut self, lb: &Letterbox) {
-        self.polygon.iter_mut().for_each(|p| *p = task::map_norm_point(lb, *p));
-    }
-    fn write_line(&self, out: &mut String) {
-        let _ = write!(out, "{}", self.class);
-        for [x, y] in &self.polygon {
-            let _ = write!(out, " {x} {y}");
-        }
+    crate::short_fns! {
+        fn class(&self) -> u32 => self.class;
+        fn bbox(&self) -> BBox => polygon_bbox(self.class, &self.polygon);
+        fn can_flip((): &()) -> bool => true;
+        fn flip_horizontal(&mut self, (): &()) -> Result<()> => { self.polygon.iter_mut().for_each(|p| p[0] = 1.0 - p[0]); Ok(()) };
+        fn letterbox(&mut self, lb: &Letterbox) => { self.polygon.iter_mut().for_each(|p| *p = task::map_norm_point(lb, *p)); };
+        fn write_line(&self, out: &mut String) => { let _ = write!(out, "{}", self.class); for [x, y] in &self.polygon { let _ = write!(out, " {x} {y}"); } };
     }
 }
 
@@ -361,18 +277,9 @@ fn parse_line(line: &str, num_classes: Option<usize>) -> Result<TaskLine<SegLabe
     Ok(if has_area(&label.polygon) { TaskLine::Label { label, clipped } } else { TaskLine::Empty })
 }
 
-/// Parses the text of a YOLO segmentation label file into its labels and warnings. A malformed line fails with its
-/// 1-based number and what is wrong with it.
-pub fn parse_seg_labels(
-    text: &str,
-    num_classes: Option<usize>,
-) -> Result<(Vec<SegLabel>, Vec<String>), (usize, String)> {
-    task::parse_text(text, |line| parse_line(line, num_classes))
-}
-
-/// Opens a YOLO segmentation dataset: a `data.yaml` or the folder that holds it.
-pub fn open_seg(path: impl AsRef<Path>) -> Result<LoadedSeg> {
-    task::open_task(path.as_ref(), |_, _| Ok(()), |line, nc, ()| parse_line(line, nc))
+crate::short_fns! {
+    pub fn parse_seg_labels( text: &str, num_classes: Option<usize>, ) -> Result<(Vec<SegLabel>, Vec<String>), (usize, String)> => task::parse_text(text, |line| parse_line(line, num_classes)) => "Parses the text of a YOLO segmentation label file into its labels and warnings. A malformed line fails with its\n1-based number and what is wrong with it.";
+    pub fn open_seg(path: impl AsRef<Path>) -> Result<LoadedSeg> => task::open_task(path.as_ref(), |_, _| Ok(()), |line, nc, ()| parse_line(line, nc)) => "Opens a YOLO segmentation dataset: a `data.yaml` or the folder that holds it.";
 }
 
 #[cfg(test)]
@@ -384,16 +291,7 @@ mod tests {
     use crate::test_util::{write_file, write_png};
     use folo_test_support::TestDir;
 
-    fn inside(points: &[[f32; 2]], x: f64, y: f64) -> bool {
-        let mut odd = false;
-        for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
-            let [ax, ay, bx, by] = [a[0], a[1], b[0], b[1]].map(f64::from);
-            if (ay <= y) != (by <= y) && x >= ax + (y - ay) * (bx - ax) / (by - ay) {
-                odd = !odd;
-            }
-        }
-        odd
-    }
+    crate::short_fns!(fn inside(points: &[[f32; 2]], x: f64, y: f64) -> bool => { let mut odd = false; for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) { let [ax, ay, bx, by] = [a[0], a[1], b[0], b[1]].map(f64::from); if (ay <= y) != (by <= y) && x >= ax + (y - ay) * (bx - ax) / (by - ay) { odd = !odd; } } odd };);
 
     #[test]
     fn rasterizer_bitmask_clip_and_trace_geometry() {

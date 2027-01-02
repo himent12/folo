@@ -65,46 +65,24 @@ use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::error::{Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniVelocityOpts};
 
-/// Per-step fixed-rect `x1` occlusion overlay supplied by BPTT sustained-occlusion spans so
-/// `TemporalOcclusionTraining` masks the exact target entity in `x1_corrupt` while leaving clean
-/// `x1` untouched for Rectified Flow, Self-Perceptual, and JEPA targets.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) struct SpanOcclusionOverride<'a> {
-    pub(crate) x1_rects: &'a [Option<[usize; 4]>],
-    pub(crate) pixel_fill: f32,
-    /// Compute the returned carried `memory_out` strictly causally from `(z0 = 0, ctx_noisy, t = 0)`
-    /// with ZERO dependence on `x1` so clean target pixels never leak into subsequent occluded steps.
-    pub(crate) causal_memory_carry: bool,
-    /// Optional per-lane mask indicating which lanes have an unmasked `c_last` eligible for
-    /// stateless `cur_det` supervision (`false` excludes span-occluded lanes).
-    pub(crate) cur_det_valid_lanes: Option<&'a [bool]>,
-}
-
-/// Per-step supervision weights, teacher provenance and optional temporal reuse.
-pub(crate) struct JointStepOptions<'a> {
-    pub o2m_w: f32,
-    pub det_loss_scale: f32,
-    pub cur_is_pseudo: Option<&'a [bool]>,
-    pub next_is_pseudo: Option<&'a [bool]>,
-    pub pseudo_label_weight: f32,
-    pub prev_n3_reuse: Option<(&'a Tensor, &'a [bool])>,
-    pub want_perception_reuse: bool,
-    pub span_override: Option<&'a SpanOcclusionOverride<'a>>,
+crate::pub_structs! {
+    #[doc = "Per-step fixed-rect `x1` occlusion overlay supplied by BPTT sustained-occlusion spans so\n`TemporalOcclusionTraining` masks the exact target entity in `x1_corrupt` while leaving clean\n`x1` untouched for Rectified Flow, Self-Perceptual, and JEPA targets."]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) struct SpanOcclusionOverride<'a> {
+        pub(crate) x1_rects: &'a [Option<[usize; 4]>], pub(crate) pixel_fill: f32,
+        pub(crate) causal_memory_carry: bool => "Compute the returned carried `memory_out` strictly causally from `(z0 = 0, ctx_noisy, t = 0)`\nwith ZERO dependence on `x1` so clean target pixels never leak into subsequent occluded steps.",
+        pub(crate) cur_det_valid_lanes: Option<&'a [bool]> => "Optional per-lane mask indicating which lanes have an unmasked `c_last` eligible for\nstateless `cur_det` supervision (`false` excludes span-occluded lanes).",
+    }
+    /// Per-step supervision weights, teacher provenance and optional temporal reuse.
+    pub(crate) struct JointStepOptions<'a> {
+        pub o2m_w: f32, pub det_loss_scale: f32, pub cur_is_pseudo: Option<&'a [bool]>, pub next_is_pseudo: Option<&'a [bool]>,
+        pub pseudo_label_weight: f32, pub prev_n3_reuse: Option<(&'a Tensor, &'a [bool])>, pub want_perception_reuse: bool,
+        pub span_override: Option<&'a SpanOcclusionOverride<'a>>,
+    }
 }
 
 impl Default for JointStepOptions<'_> {
-    fn default() -> Self {
-        Self {
-            o2m_w: 0.5,
-            det_loss_scale: 1.0,
-            cur_is_pseudo: None,
-            next_is_pseudo: None,
-            pseudo_label_weight: 1.0,
-            prev_n3_reuse: None,
-            want_perception_reuse: false,
-            span_override: None,
-        }
-    }
+    crate::short_fns!(fn default() -> Self => { Self { o2m_w: 0.5, det_loss_scale: 1.0, cur_is_pseudo: None, next_is_pseudo: None, pseudo_label_weight: 1.0, prev_n3_reuse: None, want_perception_reuse: false, span_override: None, } };);
 }
 
 /// Multi-task Vision-World training objective for [`FoloOmniModel`].
@@ -114,15 +92,9 @@ pub struct OmniObjective {
 }
 
 impl OmniObjective {
-    /// Validate `config` and construct an [`OmniObjective`].
-    pub fn new(config: OmniObjectiveConfig) -> Result<Self> {
-        config.validate()?;
-        Ok(Self { config })
-    }
-
-    /// Objective configuration.
-    pub fn config(&self) -> &OmniObjectiveConfig {
-        &self.config
+    crate::short_fns! {
+        pub fn new(config: OmniObjectiveConfig) -> Result<Self> => { config.validate()?; Ok(Self { config }) } => "Validate `config` and construct an [`OmniObjective`].";
+        pub fn config(&self) -> &OmniObjectiveConfig => &self.config => "Objective configuration.";
     }
 
     /// Compute one **Joint Vision-World** training step.
@@ -160,25 +132,9 @@ impl OmniObjective {
         Ok((tensors.into_omni_loss(device)?, mem_out))
     }
 
-    /// Compute one **Vision-Only** training step on static image batches.
-    pub fn compute_vision_only_step(
-        &self,
-        model: &FoloOmniModel,
-        images_neg1_to_1: &Tensor,
-        targets: &[[f32; 6]],
-    ) -> Result<OmniLoss> {
-        self.compute_vision_only_step_with_o2m(model, images_neg1_to_1, targets, 0.5)
-    }
-
-    /// Compute one **Vision-Only** training step with an explicit `o2m` / `o2o` mixing weight `o2m_w`.
-    pub fn compute_vision_only_step_with_o2m(
-        &self,
-        model: &FoloOmniModel,
-        images_neg1_to_1: &Tensor,
-        targets: &[[f32; 6]],
-        o2m_w: f32,
-    ) -> Result<OmniLoss> {
-        self.compute_vision_only_step_with_rng(model, images_neg1_to_1, targets, o2m_w, None)
+    crate::short_fns! {
+        pub fn compute_vision_only_step( &self, model: &FoloOmniModel, images_neg1_to_1: &Tensor, targets: &[[f32; 6]], ) -> Result<OmniLoss> => self.compute_vision_only_step_with_o2m(model, images_neg1_to_1, targets, 0.5) => "Compute one **Vision-Only** training step on static image batches.";
+        pub fn compute_vision_only_step_with_o2m( &self, model: &FoloOmniModel, images_neg1_to_1: &Tensor, targets: &[[f32; 6]], o2m_w: f32, ) -> Result<OmniLoss> => self.compute_vision_only_step_with_rng(model, images_neg1_to_1, targets, o2m_w, None) => "Compute one **Vision-Only** training step with an explicit `o2m` / `o2o` mixing weight `o2m_w`.";
     }
 
     /// Compute one **Vision-Only** training step with an explicit `o2m` / `o2o` mixing weight and
@@ -231,16 +187,7 @@ impl OmniObjective {
         Ok((det.tensor, det.known_finite))
     }
 
-    /// Compute one **Vision-Only** training step from pre-parsed [`ImageTargets`].
-    pub fn compute_vision_only_targets(
-        &self,
-        model: &FoloOmniModel,
-        images_neg1_to_1: &Tensor,
-        targets: &[ImageTargets],
-        o2m_w: f32,
-    ) -> Result<OmniLoss> {
-        Ok(self.compute_vision_only_targets_with_head(model, images_neg1_to_1, targets, o2m_w)?.0)
-    }
+    crate::short_fns!(pub fn compute_vision_only_targets( &self, model: &FoloOmniModel, images_neg1_to_1: &Tensor, targets: &[ImageTargets], o2m_w: f32, ) -> Result<OmniLoss> => Ok(self.compute_vision_only_targets_with_head(model, images_neg1_to_1, targets, o2m_w)?.0) => "Compute one **Vision-Only** training step from pre-parsed [`ImageTargets`].";);
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn compute_vision_only_targets_with_head(

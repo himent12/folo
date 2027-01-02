@@ -24,41 +24,24 @@ folo_data::data_structs! {
 }
 
 impl OmniTrackConfig {
-    /// Validate both the underlying [`TrackConfig`] and world-prior linking hyperparameters.
-    pub fn validate(&self) -> Result<()> {
-        self.track.validate()?;
-        check_fields!(
-            self,
-            "OmniTrackConfig",
-            prob: [world_prior_trust],
-            range_f32: [(prior_match_radius_norm, 0.0, 2.0)],
-        );
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { self.track.validate()?; check_fields!( self, "OmniTrackConfig", prob: [world_prior_trust], range_f32: [(prior_match_radius_norm, 0.0, 2.0)], ); Ok(()) } => "Validate both the underlying [`TrackConfig`] and world-prior linking hyperparameters.";);
 }
 
-/// World-prior-guided multi-object tracker wrapping [`ByteTracker`] with previous-step
-/// [`crate::FuturePyramid`] anticipated detections.
-///
-/// On frame `t`, links each active or coasting track from `t - 1` to its world-model predicted
-/// box `b_world(t)` using class consistency and motion-feasible distance to either the `t - 1`
-/// box or the 1-step linear Kalman forecast (so sharp wall bounces, collisions, and sudden turns
-/// still link cleanly), then calls [`ByteTracker::update_with_priors`]. When no anticipated boxes
-/// are available (or `world_prior_trust == 0.0`), association is bit-identical to [`ByteTracker`].
-#[derive(Clone, Debug)]
-pub struct OmniTracker {
-    cfg: OmniTrackConfig,
-    inner: ByteTracker,
-    last_anticipated: Vec<Detection>,
+crate::pub_structs! {
+    /// World-prior-guided multi-object tracker wrapping [`ByteTracker`] with previous-step
+    /// [`crate::FuturePyramid`] anticipated detections.
+    ///
+    /// On frame `t`, links each active or coasting track from `t - 1` to its world-model predicted
+    /// box `b_world(t)` using class consistency and motion-feasible distance to either the `t - 1`
+    /// box or the 1-step linear Kalman forecast (so sharp wall bounces, collisions, and sudden turns
+    /// still link cleanly), then calls [`ByteTracker::update_with_priors`]. When no anticipated boxes
+    /// are available (or `world_prior_trust == 0.0`), association is bit-identical to [`ByteTracker`].
+    #[derive(Clone, Debug)]
+    pub struct OmniTracker { cfg: OmniTrackConfig, inner: ByteTracker, last_anticipated: Vec<Detection>, }
 }
 
 impl OmniTracker {
-    /// Create a validated [`OmniTracker`].
-    pub fn new(cfg: OmniTrackConfig) -> Result<Self> {
-        cfg.validate()?;
-        let inner = ByteTracker::new(cfg.track.clone())?;
-        Ok(Self { cfg, inner, last_anticipated: Vec::new() })
-    }
+    crate::short_fns!(pub fn new(cfg: OmniTrackConfig) -> Result<Self> => { cfg.validate()?; let inner = ByteTracker::new(cfg.track.clone())?; Ok(Self { cfg, inner, last_anticipated: Vec::new() }) } => "Create a validated [`OmniTracker`].";);
 
     pub_accessors! {
         ref config => cfg : OmniTrackConfig = "Borrow this tracker's configuration.";
@@ -67,28 +50,11 @@ impl OmniTracker {
         call coasting_tracks => inner.coasting_tracks() -> Vec<CoastingTrack> = "Currently coasting (unmatched/occluded) confirmed tracks sorted by ascending `track_id`.";
     }
 
-    /// Non-mutating `steps`-ahead linear Kalman forecast from the underlying tracker state.
-    pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
-        self.inner.forecast(steps, include_lost)
-    }
-
-    /// Clear all tracks and cached anticipated world priors.
-    pub fn reset(&mut self) {
-        self.inner.reset();
-        self.last_anticipated.clear();
-    }
-
-    /// Replace the cached anticipated detections that will serve as world priors on the next
-    /// [`Self::update`] call (e.g., pushed from a slower System-2 world-model pass into
-    /// [`super::OmniReflexRunner`]).
-    pub fn set_anticipated_prior(&mut self, anticipated: Vec<Detection>) {
-        self.last_anticipated = anticipated;
-    }
-
-    /// Discard any cached anticipated detections (for example when an action-conditioned step
-    /// supersedes a previously predicted null-action prior).
-    pub fn clear_anticipated_prior(&mut self) {
-        self.last_anticipated.clear();
+    crate::short_fns! {
+        pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> => self.inner.forecast(steps, include_lost) => "Non-mutating `steps`-ahead linear Kalman forecast from the underlying tracker state.";
+        pub fn reset(&mut self) => { self.inner.reset(); self.last_anticipated.clear(); } => "Clear all tracks and cached anticipated world priors.";
+        pub fn set_anticipated_prior(&mut self, anticipated: Vec<Detection>) => { self.last_anticipated = anticipated; } => "Replace the cached anticipated detections that will serve as world priors on the next\n[`Self::update`] call (e.g., pushed from a slower System-2 world-model pass into\n[`super::OmniReflexRunner`]).";
+        pub fn clear_anticipated_prior(&mut self) => { self.last_anticipated.clear(); } => "Discard any cached anticipated detections (for example when an action-conditioned step\nsupersedes a previously predicted null-action prior).";
     }
 
     /// Advance the tracker on frame `t` using current observed `detections`, storing
@@ -218,9 +184,4 @@ impl OmniTracker {
     }
 }
 
-#[inline]
-fn center_distance(a: Xyxy, b: Xyxy) -> f32 {
-    let dx = 0.5 * ((a.x1 + a.x2) - (b.x1 + b.x2));
-    let dy = 0.5 * ((a.y1 + a.y2) - (b.y1 + b.y2));
-    (dx * dx + dy * dy).sqrt()
-}
+crate::short_fns!(#[inline] fn center_distance(a: Xyxy, b: Xyxy) -> f32 => { let dx = 0.5 * ((a.x1 + a.x2) - (b.x1 + b.x2)); let dy = 0.5 * ((a.y1 + a.y2) - (b.y1 + b.y2)); (dx * dx + dy * dy).sqrt() };);

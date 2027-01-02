@@ -22,34 +22,16 @@ use crate::error::{OmniError, Result, world_to_omni_err};
 
 static DEFAULT_FUSED_OMNI_OPS: OnceLock<bool> = OnceLock::new();
 
-fn default_fused_omni_ops() -> bool {
-    *DEFAULT_FUSED_OMNI_OPS.get_or_init(|| {
-        #[cfg(not(target_arch = "wasm32"))]
-        let disabled = std::env::var_os("FOLO_NO_FUSED_OMNI_OPS")
-            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-        #[cfg(target_arch = "wasm32")]
-        let disabled = false;
-        !disabled
-    })
-}
+crate::short_fns!(fn default_fused_omni_ops() -> bool => *DEFAULT_FUSED_OMNI_OPS.get_or_init(|| { #[cfg(not(target_arch = "wasm32"))] let disabled = std::env::var_os("FOLO_NO_FUSED_OMNI_OPS") .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")); #[cfg(target_arch = "wasm32")] let disabled = false; !disabled }););
 
 thread_local! {
     /// Thread-local runtime override for fused omni WGSL ops, initialised from `FOLO_NO_FUSED_OMNI_OPS`.
     static FUSED_OMNI_OPS: Cell<bool> = Cell::new(default_fused_omni_ops());
 }
 
-/// Whether `folo-omni` dispatches fused WGSL GPU inference kernels (`group_norm_film_act` and
-/// `qk_rmsnorm_rope2d`) on the current thread. Enabled by default unless `FOLO_NO_FUSED_OMNI_OPS=1`
-/// is set.
-#[inline]
-pub fn fused_omni_ops_enabled() -> bool {
-    FUSED_OMNI_OPS.with(Cell::get)
-}
-
-/// Override [`fused_omni_ops_enabled`] on the current thread (primarily for paired A/B benchmarks
-/// and parity tests on a single binary without recompiling). Returns the previous state.
-pub fn set_fused_omni_ops_enabled(on: bool) -> bool {
-    FUSED_OMNI_OPS.with(|c| c.replace(on))
+crate::short_fns! {
+    #[inline] pub fn fused_omni_ops_enabled() -> bool => FUSED_OMNI_OPS.with(Cell::get) => "Whether `folo-omni` dispatches fused WGSL GPU inference kernels (`group_norm_film_act` and\n`qk_rmsnorm_rope2d`) on the current thread. Enabled by default unless `FOLO_NO_FUSED_OMNI_OPS=1`\nis set.";
+    pub fn set_fused_omni_ops_enabled(on: bool) -> bool => FUSED_OMNI_OPS.with(|c| c.replace(on)) => "Override [`fused_omni_ops_enabled`] on the current thread (primarily for paired A/B benchmarks\nand parity tests on a single binary without recompiling). Returns the previous state.";
 }
 
 /// Maximum per-group units (`(C / G) * H * W / 4` when `VEC4`, else `(C / G) * H * W`) for which
@@ -65,21 +47,7 @@ pub fn set_fused_omni_ops_enabled(on: bool) -> bool {
 /// constrained 6/7-buffer adapters where 8-buffer split FiLM cannot run.
 const ADAGN_SINGLE_WG_MAX_UNITS_SMALL_NG: usize = 1024;
 
-/// Returns `true` when `try_fused_group_norm_film_act` should defer a large low-occupancy group
-/// to the backend's 2-pass spatial-split GroupNorm instead of single-workgroup `adagn_act`.
-const fn should_defer_to_backend_split(
-    subgroups: bool,
-    max_storage_buffers: u32,
-    has_film: bool,
-    ng: usize,
-    units: usize,
-) -> bool {
-    let need_backend_slots = if has_film { 8 } else { 6 };
-    subgroups
-        && max_storage_buffers >= need_backend_slots
-        && ng < 256
-        && units > ADAGN_SINGLE_WG_MAX_UNITS_SMALL_NG
-}
+crate::short_fns!(const fn should_defer_to_backend_split( subgroups: bool, max_storage_buffers: u32, has_film: bool, ng: usize, units: usize, ) -> bool => { let need_backend_slots = if has_film { 8 } else { 6 }; subgroups && max_storage_buffers >= need_backend_slots && ng < 256 && units > ADAGN_SINGLE_WG_MAX_UNITS_SMALL_NG } => "Returns `true` when `try_fused_group_norm_film_act` should defer a large low-occupancy group\nto the backend's 2-pass spatial-split GroupNorm instead of single-workgroup `adagn_act`.";);
 
 /// Execute `GroupNorm + optional FiLM + optional GELU/SiLU`, dispatching PR #1215's single-dispatch
 /// [`folo_gpu::group_norm_film_act`] (`adagn_act`) on eligible GPU inference tensors and falling
@@ -104,15 +72,7 @@ pub(crate) fn group_norm_film_act_infer(
     }
 }
 
-fn try_fused_group_norm_film_act(
-    norm: &GroupNorm,
-    x: &Tensor,
-    film_scale: Option<&Tensor>,
-    film_shift: Option<&Tensor>,
-    act: NormAct,
-) -> Result<Option<Tensor>> {
-    try_fused_group_norm_film_act_with_subgroups(norm, x, film_scale, film_shift, act, None)
-}
+crate::short_fns!(fn try_fused_group_norm_film_act( norm: &GroupNorm, x: &Tensor, film_scale: Option<&Tensor>, film_shift: Option<&Tensor>, act: NormAct, ) -> Result<Option<Tensor>> => try_fused_group_norm_film_act_with_subgroups(norm, x, film_scale, film_shift, act, None););
 
 fn try_fused_group_norm_film_act_with_subgroups(
     norm: &GroupNorm,
@@ -146,13 +106,7 @@ fn try_fused_group_norm_film_act_with_subgroups(
     })
 }
 
-/// Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference
-/// (preserving zero-copy strided `[B, 2 * C]` `FiLM::project` slices), falling back to
-/// `block.forward(x, cond)` on CPU, training/autograd, or when `FOLO_NO_FUSED_OMNI_OPS=1`.
-#[cfg(test)]
-pub(crate) fn adagn_res_block_infer(block: &AdaGnResBlock, x: &Tensor, cond: &Tensor) -> Result<Tensor> {
-    adagn_res_block_infer_owned(block, x.clone(), cond)
-}
+crate::short_fns!(#[cfg(test)] pub(crate) fn adagn_res_block_infer(block: &AdaGnResBlock, x: &Tensor, cond: &Tensor) -> Result<Tensor> => adagn_res_block_infer_owned(block, x.clone(), cond) => "Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference\n(preserving zero-copy strided `[B, 2 * C]` `FiLM::project` slices), falling back to\n`block.forward(x, cond)` on CPU, training/autograd, or when `FOLO_NO_FUSED_OMNI_OPS=1`.";);
 
 /// Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference
 /// (preserving zero-copy strided `[B, 2 * C]` `FiLM::project` slices), releasing `x` before `conv1`
@@ -353,17 +307,10 @@ mod tests {
 
     struct FusedOpsGuard(bool);
     impl Drop for FusedOpsGuard {
-        fn drop(&mut self) {
-            set_fused_omni_ops_enabled(self.0);
-        }
+        crate::short_fns!(fn drop(&mut self) => { set_fused_omni_ops_enabled(self.0); };);
     }
 
-    fn trace_names<R>(ctx: &folo_gpu::GpuContext, f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
-        ctx.trace_begin();
-        let out = f();
-        let ops = ctx.trace_end().into_iter().map(|op| op.name).collect();
-        (out, ops)
-    }
+    crate::short_fns!(fn trace_names<R>(ctx: &folo_gpu::GpuContext, f: impl FnOnce() -> R) -> (R, Vec<&'static str>) => { ctx.trace_begin(); let out = f(); let ops = ctx.trace_end().into_iter().map(|op| op.name).collect(); (out, ops) };);
 
     #[test]
     fn subgroup_gate_defers_large_groups_only_with_subgroups_and_slots() {

@@ -13,46 +13,25 @@ use std::cell::Cell;
 
 type RgbLut = [[u8; 256]; 3];
 
-/// A static background, ready to draw frames on.
-pub(crate) struct Backdrop {
-    canvas: Canvas,
-    /// `canvas` quantised, with `lut` applied.
-    rgb: Vec<u8>,
-    lut: Option<RgbLut>,
+crate::pub_structs! {
+    /// A static background, ready to draw frames on.
+    pub(crate) struct Backdrop { canvas: Canvas, rgb: Vec<u8> => "`canvas` quantised, with `lut` applied.", lut: Option<RgbLut>, }
 }
 
 impl Backdrop {
-    pub(crate) fn new(canvas: Canvas) -> Self {
-        Self::with_lut(canvas, None)
-    }
-
-    /// This backdrop with more drawn on it.
-    pub(crate) fn draw_over(&self, paint: impl FnOnce(&mut Canvas)) -> Self {
-        let mut canvas = self.canvas.clone();
-        paint(&mut canvas);
-        Self::with_lut(canvas, self.lut)
-    }
-
-    /// A backdrop whose frames get `lut` applied to every quantised pixel.
-    pub(crate) fn with_lut(canvas: Canvas, lut: Option<RgbLut>) -> Self {
-        let mut rgb = vec![0; canvas.px.len() * 3];
-        quantize_rgb(&canvas.px, &mut rgb, lut.as_ref());
-        Backdrop { canvas, rgb, lut }
+    crate::short_fns! {
+        pub(crate) fn new(canvas: Canvas) -> Self => Self::with_lut(canvas, None);
+        pub(crate) fn draw_over(&self, paint: impl FnOnce(&mut Canvas)) -> Self => { let mut canvas = self.canvas.clone(); paint(&mut canvas); Self::with_lut(canvas, self.lut) } => "This backdrop with more drawn on it.";
+        pub(crate) fn with_lut(canvas: Canvas, lut: Option<RgbLut>) -> Self => { let mut rgb = vec![0; canvas.px.len() * 3]; quantize_rgb(&canvas.px, &mut rgb, lut.as_ref()); Backdrop { canvas, rgb, lut } } => "A backdrop whose frames get `lut` applied to every quantised pixel.";
     }
 }
 
-fn quantize_rgb(px: &[[f32; 3]], out: &mut [u8], lut: Option<&RgbLut>) {
-    quantize(px.as_flattened(), out);
-    if let Some(lut) = lut {
-        apply_rgb_lut(out, lut);
-    }
-}
+crate::short_fns!(fn quantize_rgb(px: &[[f32; 3]], out: &mut [u8], lut: Option<&RgbLut>) => { quantize(px.as_flattened(), out); if let Some(lut) = lut { apply_rgb_lut(out, lut); } };);
 
-/// `f32` pixels (stale outside this frame's spans) and the touched `[lo, hi)` span of each row.
-#[derive(Default)]
-struct Scratch {
-    px: Vec<[f32; 3]>,
-    spans: Vec<[usize; 2]>,
+crate::pub_structs! {
+    /// `f32` pixels (stale outside this frame's spans) and the touched `[lo, hi)` span of each row.
+    #[derive(Default)]
+    struct Scratch { px: Vec<[f32; 3]>, spans: Vec<[usize; 2]>, }
 }
 
 /// Pixels up to which a thread keeps its scratch canvas between frames (`512x512`, 3 MiB).
@@ -62,10 +41,9 @@ thread_local! {
     static SCRATCH: Cell<Option<Scratch>> = const { Cell::new(None) };
 }
 
-/// One frame being drawn over a [`Backdrop`].
-pub(crate) struct FrameCanvas<'a> {
-    bg: &'a Backdrop,
-    scratch: Scratch,
+crate::pub_structs! {
+    /// One frame being drawn over a [`Backdrop`].
+    pub(crate) struct FrameCanvas<'a> { bg: &'a Backdrop, scratch: Scratch, }
 }
 
 impl<'a> FrameCanvas<'a> {
@@ -81,24 +59,14 @@ impl<'a> FrameCanvas<'a> {
         FrameCanvas { bg, scratch }
     }
 
-    pub(crate) fn draw(&mut self, prims: &[Prim], paint: &Paint) {
-        draw(self, prims, paint);
-    }
-
-    pub(crate) fn to_image_clean(&self) -> Image {
-        let (w, mut data) = (self.bg.canvas.w, self.bg.rgb.clone());
-        for (y, &[lo, hi]) in self.scratch.spans.iter().enumerate().filter(|(_, [lo, hi])| lo < hi) {
-            let (a, b) = (y * w + lo, y * w + hi);
-            quantize_rgb(&self.scratch.px[a..b], &mut data[a * 3..b * 3], self.bg.lut.as_ref());
-        }
-        Image { width: w as u32, height: self.bg.canvas.h as u32, data }
+    crate::short_fns! {
+        pub(crate) fn draw(&mut self, prims: &[Prim], paint: &Paint) => { draw(self, prims, paint); };
+        pub(crate) fn to_image_clean(&self) -> Image => { let (w, mut data) = (self.bg.canvas.w, self.bg.rgb.clone()); for (y, &[lo, hi]) in self.scratch.spans.iter().enumerate().filter(|(_, [lo, hi])| lo < hi) { let (a, b) = (y * w + lo, y * w + hi); quantize_rgb(&self.scratch.px[a..b], &mut data[a * 3..b * 3], self.bg.lut.as_ref()); } Image { width: w as u32, height: self.bg.canvas.h as u32, data } };
     }
 }
 
 impl Surface for FrameCanvas<'_> {
-    fn size(&self) -> (usize, usize) {
-        (self.bg.canvas.w, self.bg.canvas.h)
-    }
+    crate::short_fns!(fn size(&self) -> (usize, usize) => (self.bg.canvas.w, self.bg.canvas.h););
 
     fn span(&mut self, y: usize, x0: usize, x1: usize) -> &mut [[f32; 3]] {
         let row = y * self.bg.canvas.w;
@@ -127,12 +95,7 @@ impl Surface for FrameCanvas<'_> {
 }
 
 impl Drop for FrameCanvas<'_> {
-    fn drop(&mut self) {
-        if self.scratch.px.len() <= KEEP_PIXELS {
-            let scratch = std::mem::take(&mut self.scratch);
-            let _ = SCRATCH.try_with(|s| s.set(Some(scratch)));
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if self.scratch.px.len() <= KEEP_PIXELS { let scratch = std::mem::take(&mut self.scratch); let _ = SCRATCH.try_with(|s| s.set(Some(scratch))); } };);
 }
 
 #[cfg(test)]

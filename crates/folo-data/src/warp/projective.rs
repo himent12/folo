@@ -16,33 +16,18 @@ use std::ops::Range;
 pub struct Projective(pub [f64; 9]);
 
 impl From<Affine> for Projective {
-    fn from(Affine([a, b, c, d, e, f]): Affine) -> Self {
-        Projective([a, b, c, d, e, f, 0.0, 0.0, 1.0])
-    }
+    crate::short_fns!(fn from(Affine([a, b, c, d, e, f]): Affine) -> Self => Projective([a, b, c, d, e, f, 0.0, 0.0, 1.0]););
 }
 
 impl From<&Affine> for Projective {
-    fn from(m: &Affine) -> Self {
-        (*m).into()
-    }
+    crate::short_fns!(fn from(m: &Affine) -> Self => (*m).into(););
 }
 
 impl Projective {
-    /// The transform that tilts the plane about the origin: `w = px * x + py * y + 1`.
-    pub fn tilt(px: f64, py: f64) -> Self {
-        Projective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, px, py, 1.0])
-    }
-
-    /// `other ∘ self`: apply `self` first, then `other`.
-    pub fn then(&self, other: &Projective) -> Projective {
-        let (m, o) = (self.0, other.0);
-        Projective(std::array::from_fn(|i| (0..3).map(|k| o[i / 3 * 3 + k] * m[k * 3 + i % 3]).sum()))
-    }
-
-    /// The same transform as an affine one, or `None` if it has perspective.
-    pub fn as_affine(&self) -> Option<Affine> {
-        let [a, b, c, d, e, f, g, h, i] = self.0;
-        ([g, h, i] == [0.0, 0.0, 1.0]).then_some(Affine([a, b, c, d, e, f]))
+    crate::short_fns! {
+        pub fn tilt(px: f64, py: f64) -> Self => Projective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, px, py, 1.0]) => "The transform that tilts the plane about the origin: `w = px * x + py * y + 1`.";
+        pub fn then(&self, other: &Projective) -> Projective => { let (m, o) = (self.0, other.0); Projective(std::array::from_fn(|i| (0..3).map(|k| o[i / 3 * 3 + k] * m[k * 3 + i % 3]).sum())) } => "`other ∘ self`: apply `self` first, then `other`.";
+        pub fn as_affine(&self) -> Option<Affine> => { let [a, b, c, d, e, f, g, h, i] = self.0; ([g, h, i] == [0.0, 0.0, 1.0]).then_some(Affine([a, b, c, d, e, f])) } => "The same transform as an affine one, or `None` if it has perspective.";
     }
 
     /// The inverse transform, or `None` when the matrix is singular. A point behind the viewer of one is behind that
@@ -68,41 +53,23 @@ impl Projective {
         (det.abs() >= 1e-12 && inverse.iter().all(|v| v.is_finite())).then_some(Projective(inverse))
     }
 
-    /// The point's image before the division: `[x w, y w, w]`.
-    #[inline]
-    pub(crate) fn homogeneous(&self, x: f64, y: f64) -> [f64; 3] {
-        let [a, b, c, d, e, f, g, h, i] = self.0;
-        [a * x + b * y + c, d * x + e * y + f, g * x + h * y + i]
-    }
-
-    /// Applies the transform to a point. `None` if it lies behind the viewer.
-    #[inline]
-    pub fn apply(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-        let [u, v, w] = self.homogeneous(x, y);
-        (w > 0.0).then_some((u / w, v / w))
-    }
-
-    /// Whether this is (numerically) the identity.
-    pub fn is_identity(&self) -> bool {
-        self.as_affine().is_some_and(|m| m.is_identity())
+    crate::short_fns! {
+        #[inline] pub(crate) fn homogeneous(&self, x: f64, y: f64) -> [f64; 3] => { let [a, b, c, d, e, f, g, h, i] = self.0; [a * x + b * y + c, d * x + e * y + f, g * x + h * y + i] } => "The point's image before the division: `[x w, y w, w]`.";
+        #[inline] pub fn apply(&self, x: f64, y: f64) -> Option<(f64, f64)> => { let [u, v, w] = self.homogeneous(x, y); (w > 0.0).then_some((u / w, v / w)) } => "Applies the transform to a point. `None` if it lies behind the viewer.";
+        pub fn is_identity(&self) -> bool => self.as_affine().is_some_and(|m| m.is_identity()) => "Whether this is (numerically) the identity.";
     }
 }
 
-/// A warp with perspective, with all that its rows share worked out.
-pub(super) struct ProjectiveWarp<'p, 'a> {
-    plane: &'p Plane<'a>,
-    inv: Projective,
-    width: usize,
-    /// Smallest rectangle `[x0, y0, x1, y1]` around the tiles.
-    bounds: [i64; 4],
-    /// Whether no tile covers another, so that each can be read on its own.
-    disjoint: bool,
+crate::pub_structs! {
+    /// A warp with perspective, with all that its rows share worked out.
+    pub(super) struct ProjectiveWarp<'p, 'a> {
+        plane: &'p Plane<'a>, inv: Projective, width: usize, bounds: [i64; 4] => "Smallest rectangle `[x0, y0, x1, y1]` around the tiles.",
+        disjoint: bool => "Whether no tile covers another, so that each can be read on its own.",
+    }
 }
 
 impl<'p, 'a> ProjectiveWarp<'p, 'a> {
-    pub(super) fn new(plane: &'p Plane<'a>, inv: &Projective, width: usize) -> Self {
-        ProjectiveWarp { plane, inv: *inv, width, bounds: plane.bounds(), disjoint: plane.disjoint() }
-    }
+    crate::short_fns!(pub(super) fn new(plane: &'p Plane<'a>, inv: &Projective, width: usize) -> Self => { ProjectiveWarp { plane, inv: *inv, width, bounds: plane.bounds(), disjoint: plane.disjoint() } };);
 
     /// The columns of `curve`, as a closed interval of real numbers, whose positions lie in `[x0, y0, x1, y1]`.
     fn within(&self, curve: &Curve, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 2] {

@@ -28,61 +28,36 @@ use super::ops::{match_dtype, match_dtype_into, run_adagn_res_block_owned, safe_
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 
-/// Borrowed inputs to one dynamics evaluation, before any optional object prior.
-#[derive(Clone, Copy)]
-pub(crate) struct DynamicsInput<'a> {
-    pub x_t: &'a Tensor,
-    pub context: &'a Tensor,
-    pub t: &'a Tensor,
-    pub tau: &'a Tensor,
-    pub action: &'a Tensor,
-    pub memory: Option<&'a Tensor>,
+crate::pub_structs! {
+    /// Borrowed inputs to one dynamics evaluation, before any optional object prior.
+    #[derive(Clone, Copy)]
+    pub(crate) struct DynamicsInput<'a> {
+        pub x_t: &'a Tensor, pub context: &'a Tensor, pub t: &'a Tensor, pub tau: &'a Tensor, pub action: &'a Tensor,
+        pub memory: Option<&'a Tensor>,
+    }
 }
 
-/// Memory-only transitions stop before attention. Future features use the bottleneck
-/// without retaining skips unless the decoder will also run.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TrunkPath {
-    Memory,
-    Bottleneck,
-    Decoder,
+crate::pub_enums! {
+    #[doc = "Memory-only transitions stop before attention. Future features use the bottleneck\nwithout retaining skips unless the decoder will also run."]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum TrunkPath { Memory, Bottleneck, Decoder, }
 }
 
-pub(crate) struct EncoderMidOutput {
-    pub(crate) d3: Tensor,
-    pub(crate) cond_eff: Tensor,
-    pub(crate) mid1: Option<Tensor>,
-    pub(crate) memory_out: Option<Tensor>,
-    pub(crate) skips: Vec<Tensor>,
+crate::pub_structs! {
+    pub(crate) struct EncoderMidOutput {
+        pub(crate) d3: Tensor, pub(crate) cond_eff: Tensor, pub(crate) mid1: Option<Tensor>, pub(crate) memory_out: Option<Tensor>,
+        pub(crate) skips: Vec<Tensor>,
+    }
+    pub(crate) struct DynamicsOutput {
+        pub velocity: Tensor, pub reward: Option<Tensor>, pub done_logits: Option<Tensor>, pub memory_out: Option<Tensor>, pub d3: Tensor,
+        pub cond_eff: Tensor,
+    }
+    pub(crate) struct PriorAndRewardOutput {
+        pub d3: Tensor, pub cond_eff: Tensor, pub memory_out: Option<Tensor>, pub reward: Option<Tensor>, pub done_logits: Option<Tensor>,
+    }
 }
 
-pub(crate) struct DynamicsOutput {
-    pub velocity: Tensor,
-    pub reward: Option<Tensor>,
-    pub done_logits: Option<Tensor>,
-    pub memory_out: Option<Tensor>,
-    pub d3: Tensor,
-    pub cond_eff: Tensor,
-}
-
-pub(crate) struct PriorAndRewardOutput {
-    pub d3: Tensor,
-    pub cond_eff: Tensor,
-    pub memory_out: Option<Tensor>,
-    pub reward: Option<Tensor>,
-    pub done_logits: Option<Tensor>,
-}
-
-fn checked_spatial_prior(prior: &Tensor, features: &Tensor, batch: usize) -> Result<Tensor> {
-    let d = features.dims();
-    let expected = [batch, d[1], d[2], d[3]];
-    ensure_omni!(
-        prior.dims() == expected,
-        "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected:?}",
-        prior.dims()
-    );
-    match_dtype(prior, features.dtype())
-}
+crate::short_fns!(fn checked_spatial_prior(prior: &Tensor, features: &Tensor, batch: usize) -> Result<Tensor> => { let d = features.dims(); let expected = [batch, d[1], d[2], d[3]]; ensure_omni!( prior.dims() == expected, "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected:?}", prior.dims() ); match_dtype(prior, features.dtype()) };);
 
 /// Rectified-Flow `x1`-residual velocity conversion:
 /// `x1_hat = (1 - tau) * c_last + delta`, `v = (x1_hat - x_t) / max(1 - t, 0.05)`.
@@ -107,27 +82,14 @@ fn residual_velocity(
     Ok(diff.div(&denom)?)
 }
 
-/// 4-level AdaGN Rectified Flow dynamics UNet (`H, H/2, H/4, H/8`).
-pub struct OmniDynamicsCore {
-    latent_channels: usize,
-    context_len: usize,
-    memory_channels: usize,
-    attn_window: usize,
-    grad_checkpoint: bool,
-    in_conv: Conv2d,
-    cond_embed: CondEmbed,
-    down_levels: Vec<DownLevel>,
-    mid_res1: Arc<AdaGnResBlock>,
-    memory_gate: Option<MemoryWriteGate>,
-    spatial_memory: Option<SpatialMemoryCell>,
-    rope2d: Arc<RoPE2d>,
-    mid_attn: Vec<MidAttnBlock>,
-    mid_res2: Arc<AdaGnResBlock>,
-    up_levels: Vec<UpLevel>,
-    out_norm: GroupNorm,
-    out_film: FiLM,
-    out_conv: Conv2d,
-    reward_done_head: Option<OmniRewardDoneHead>,
+crate::pub_structs! {
+    /// 4-level AdaGN Rectified Flow dynamics UNet (`H, H/2, H/4, H/8`).
+    pub struct OmniDynamicsCore {
+        latent_channels: usize, context_len: usize, memory_channels: usize, attn_window: usize, grad_checkpoint: bool, in_conv: Conv2d,
+        cond_embed: CondEmbed, down_levels: Vec<DownLevel>, mid_res1: Arc<AdaGnResBlock>, memory_gate: Option<MemoryWriteGate>,
+        spatial_memory: Option<SpatialMemoryCell>, rope2d: Arc<RoPE2d>, mid_attn: Vec<MidAttnBlock>, mid_res2: Arc<AdaGnResBlock>,
+        up_levels: Vec<UpLevel>, out_norm: GroupNorm, out_film: FiLM, out_conv: Conv2d, reward_done_head: Option<OmniRewardDoneHead>,
+    }
 }
 
 impl OmniDynamicsCore {
@@ -234,35 +196,11 @@ impl OmniDynamicsCore {
         })
     }
 
-    /// Enable or disable activation checkpointing across residual & attention blocks.
-    pub fn set_grad_checkpoint(&mut self, on: bool) {
-        self.grad_checkpoint = on;
-    }
-
-    #[inline]
-    pub(crate) fn has_reward_done(&self) -> bool {
-        self.reward_done_head.is_some()
-    }
-
-    #[inline]
-    pub(crate) fn has_memory_gate(&self) -> bool {
-        self.memory_gate.is_some()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_memory_only(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-        prior_spatial: Option<&Tensor>,
-        prior_cond: Option<&Tensor>,
-    ) -> Result<Option<Tensor>> {
-        let input = DynamicsInput { x_t, context, t, tau, action, memory };
-        Ok(self.forward_encoder_mid(input, prior_spatial, prior_cond, TrunkPath::Memory)?.memory_out)
+    crate::short_fns! {
+        pub fn set_grad_checkpoint(&mut self, on: bool) => { self.grad_checkpoint = on; } => "Enable or disable activation checkpointing across residual & attention blocks.";
+        #[inline] pub(crate) fn has_reward_done(&self) -> bool => self.reward_done_head.is_some();
+        #[inline] pub(crate) fn has_memory_gate(&self) -> bool => self.memory_gate.is_some();
+        #[allow(clippy::too_many_arguments)] pub(crate) fn forward_memory_only( &self, x_t: &Tensor, context: &Tensor, t: &Tensor, tau: &Tensor, action: &Tensor, memory: Option<&Tensor>, prior_spatial: Option<&Tensor>, prior_cond: Option<&Tensor>, ) -> Result<Option<Tensor>> => { let input = DynamicsInput { x_t, context, t, tau, action, memory }; Ok(self.forward_encoder_mid(input, prior_spatial, prior_cond, TrunkPath::Memory)?.memory_out) };
     }
 
     fn validate_x_and_context(
@@ -388,15 +326,7 @@ impl OmniDynamicsCore {
         Ok(h_cur)
     }
 
-    pub(super) fn forward_encoder_mid(
-        &self,
-        input: DynamicsInput<'_>,
-        prior_spatial: Option<&Tensor>,
-        prior_cond: Option<&Tensor>,
-        path: TrunkPath,
-    ) -> Result<EncoderMidOutput> {
-        self.forward_encoder_mid_opts(input, prior_spatial, prior_cond, path, true, true)
-    }
+    crate::short_fns!(pub(super) fn forward_encoder_mid( &self, input: DynamicsInput<'_>, prior_spatial: Option<&Tensor>, prior_cond: Option<&Tensor>, path: TrunkPath, ) -> Result<EncoderMidOutput> => self.forward_encoder_mid_opts(input, prior_spatial, prior_cond, path, true, true););
 
     pub(super) fn forward_encoder_mid_opts(
         &self,
@@ -780,15 +710,7 @@ mod tests {
     use super::*;
     use folo_nn::Module;
 
-    #[test]
-    fn training_checks_the_original_decoder_weight_before_backward() -> Result<()> {
-        let stage = UpStage::new(2, 3, &mut Rng::seed(2316))?;
-        let x = Tensor::ones([1, 2, 8, 8]).requires_grad_();
-        let loss = stage.forward(&x)?.sum_all()?;
-        folo_core::with_no_grad(|| stage.conv.weight.fill_assign(0.0))?;
-        assert!(matches!(loss.backward(), Err(folo_core::Error::ModifiedInPlace { .. })));
-        Ok(())
-    }
+    crate::short_fns!(#[test] fn training_checks_the_original_decoder_weight_before_backward() -> Result<()> => { let stage = UpStage::new(2, 3, &mut Rng::seed(2316))?; let x = Tensor::ones([1, 2, 8, 8]).requires_grad_(); let loss = stage.forward(&x)?.sum_all()?; folo_core::with_no_grad(|| stage.conv.weight.fill_assign(0.0))?; assert!(matches!(loss.backward(), Err(folo_core::Error::ModifiedInPlace { .. }))); Ok(()) };);
 
     #[test]
     fn omni_consuming_neck_and_dynamics_preserve_bit_exact_parity_and_backward() -> Result<()> {

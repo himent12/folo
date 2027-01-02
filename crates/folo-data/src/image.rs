@@ -15,54 +15,16 @@ crate::data_structs! {
 }
 
 impl std::fmt::Debug for Image {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Image({}x{})", self.width, self.height)
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => write!(f, "Image({}x{})", self.width, self.height););
 }
 
 impl Image {
-    /// A `width x height` image filled with one colour.
-    pub fn new(width: u32, height: u32, fill: [u8; 3]) -> Self {
-        let total = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(3))
-            .expect("image dimensions overflow");
-        let data = if fill[0] == fill[1] && fill[1] == fill[2] {
-            vec![fill[0]; total]
-        } else {
-            let mut buf = vec![0u8; total];
-            fill_rgb_pattern(&mut buf, fill);
-            buf
-        };
-        Image { width, height, data }
-    }
-
-    /// Wraps raw `HWC` RGB bytes; fails if the length does not match.
-    pub fn from_raw(width: u32, height: u32, data: Vec<u8>) -> Result<Self> {
-        if data.len() != width as usize * height as usize * 3 {
-            crate::error::bail_cfg!("image buffer has {} bytes, expected {}x{}x3", data.len(), width, height);
-        }
-        Ok(Image { width, height, data })
-    }
-
-    /// Bytes per row.
-    #[inline]
-    pub fn stride(&self) -> usize {
-        self.width as usize * 3
-    }
-
-    /// The pixel at `(x, y)`.
-    #[inline]
-    pub fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
-        let i = (y as usize * self.width as usize + x as usize) * 3;
-        [self.data[i], self.data[i + 1], self.data[i + 2]]
-    }
-
-    /// Sets the pixel at `(x, y)`.
-    #[inline]
-    pub fn set_pixel(&mut self, x: u32, y: u32, p: [u8; 3]) {
-        let i = (y as usize * self.width as usize + x as usize) * 3;
-        self.data[i..i + 3].copy_from_slice(&p);
+    crate::short_fns! {
+        pub fn new(width: u32, height: u32, fill: [u8; 3]) -> Self => { let total = (width as usize) .checked_mul(height as usize) .and_then(|n| n.checked_mul(3)) .expect("image dimensions overflow"); let data = if fill[0] == fill[1] && fill[1] == fill[2] { vec![fill[0]; total] } else { let mut buf = vec![0u8; total]; fill_rgb_pattern(&mut buf, fill); buf }; Image { width, height, data } } => "A `width x height` image filled with one colour.";
+        pub fn from_raw(width: u32, height: u32, data: Vec<u8>) -> Result<Self> => { if data.len() != width as usize * height as usize * 3 { crate::error::bail_cfg!("image buffer has {} bytes, expected {}x{}x3", data.len(), width, height); } Ok(Image { width, height, data }) } => "Wraps raw `HWC` RGB bytes; fails if the length does not match.";
+        #[inline] pub fn stride(&self) -> usize => self.width as usize * 3 => "Bytes per row.";
+        #[inline] pub fn pixel(&self, x: u32, y: u32) -> [u8; 3] => { let i = (y as usize * self.width as usize + x as usize) * 3; [self.data[i], self.data[i + 1], self.data[i + 2]] } => "The pixel at `(x, y)`.";
+        #[inline] pub fn set_pixel(&mut self, x: u32, y: u32, p: [u8; 3]) => { let i = (y as usize * self.width as usize + x as usize) * 3; self.data[i..i + 3].copy_from_slice(&p); } => "Sets the pixel at `(x, y)`.";
     }
 
     /// Fills the pixel rectangle `[x0, x1) x [y0, y1)` (clipped to the image).
@@ -174,20 +136,10 @@ crate::data_structs! {
 /// Image file extensions folo-data reads (lower case).
 pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "bmp", "webp"];
 
-/// Whether `path` has a supported image extension.
-pub fn is_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
-}
-
-/// Decodes an encoded image (JPEG, PNG, BMP, WebP) to upright RGB, honouring the JPEG EXIF orientation.
-pub fn decode(bytes: &[u8]) -> Result<Image> {
-    decode_with_path(bytes, Path::new(""))
-}
-
-pub(crate) fn decode_with_path(bytes: &[u8], path: &Path) -> Result<Image> {
-    decode_using(bytes, path, |frame| frame.decode(bytes))
+crate::short_fns! {
+    pub fn is_image_path(path: &Path) -> bool => path.extension() .and_then(|e| e.to_str()) .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e))) => "Whether `path` has a supported image extension.";
+    pub fn decode(bytes: &[u8]) -> Result<Image> => decode_with_path(bytes, Path::new("")) => "Decodes an encoded image (JPEG, PNG, BMP, WebP) to upright RGB, honouring the JPEG EXIF orientation.";
+    pub(crate) fn decode_with_path(bytes: &[u8], path: &Path) -> Result<Image> => decode_using(bytes, path, |frame| frame.decode(bytes));
 }
 
 /// [`decode_with_path`] with `jpeg` for the JPEGs that the crate's own decoder takes; `image` decodes the file when it
@@ -219,18 +171,9 @@ pub(crate) fn decode_using(
     }
 }
 
-/// Fallback conversion through `DynamicImage::from_decoder` for less-common color types.
-fn decode_dynamic(dec: impl image::ImageDecoder) -> image::ImageResult<Image> {
-    image::DynamicImage::from_decoder(dec).map(|d| {
-        let rgb = d.into_rgb8();
-        let (width, height) = rgb.dimensions();
-        Image { width, height, data: rgb.into_raw() }
-    })
-}
-
-fn reserve_limits(dec: &mut impl image::ImageDecoder, mut limits: image::Limits) -> image::ImageResult<()> {
-    limits.reserve(dec.total_bytes())?;
-    dec.set_limits(limits)
+crate::short_fns! {
+    fn decode_dynamic(dec: impl image::ImageDecoder) -> image::ImageResult<Image> => image::DynamicImage::from_decoder(dec).map(|d| { let rgb = d.into_rgb8(); let (width, height) = rgb.dimensions(); Image { width, height, data: rgb.into_raw() } }) => "Fallback conversion through `DynamicImage::from_decoder` for less-common color types.";
+    fn reserve_limits(dec: &mut impl image::ImageDecoder, mut limits: image::Limits) -> image::ImageResult<()> => { limits.reserve(dec.total_bytes())?; dec.set_limits(limits) };
 }
 
 fn decode_pooled(dec: impl image::ImageDecoder, zeroed: bool, fast_rgba: bool) -> image::ImageResult<Image> {
@@ -288,40 +231,12 @@ fn decode_jpeg(
     Some(dec.and_then(|d| decode_pooled(d, true, false)))
 }
 
-fn decode_png(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
-    if image::guess_format(bytes).ok()? != image::ImageFormat::Png {
-        return None;
-    }
-    let limits = image::Limits::default();
-    let dec = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), limits.clone())
-        .and_then(|mut d| {
-            reserve_limits(&mut d, limits)?;
-            Ok(d)
-        });
-    Some(dec.and_then(|d| decode_pooled(d, false, true)))
-}
-
-/// Reads and decodes an image file.
-pub fn read_image(path: &Path) -> Result<Image> {
-    crate::buffers::read_file_bytes(path, |bytes| decode_with_path(bytes, path))
-}
-
-/// [`read_image`], and whether the file is a JPEG that was cut off ([`jpeg_truncated`]). The file is read once.
-pub fn read_image_checked(path: &Path) -> Result<(Image, bool)> {
-    crate::buffers::read_file_bytes(path, |bytes| Ok((decode_with_path(bytes, path)?, jpeg_truncated(bytes))))
-}
-
-/// Size `(width, height)` after EXIF orientation, without decoding pixels. Most JPEGs need one buffer fill.
-pub fn probe_size(path: &Path) -> Result<(u32, u32)> {
-    let file = crate::guard::check(path)
-        .and_then(|_| std::fs::File::open(path))
-        .map_err(|e| DataError::io(path, e))?;
-    probe_reader(path, BufReader::new(file))
-}
-
-/// [`probe_size`] of a file whose content `bytes` is in memory.
-pub(crate) fn probe_size_of(path: &Path, bytes: &[u8]) -> Result<(u32, u32)> {
-    probe_reader(path, BufReader::new(Cursor::new(bytes)))
+crate::short_fns! {
+    fn decode_png(bytes: &[u8]) -> Option<image::ImageResult<Image>> => { if image::guess_format(bytes).ok()? != image::ImageFormat::Png { return None; } let limits = image::Limits::default(); let dec = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), limits.clone()) .and_then(|mut d| { reserve_limits(&mut d, limits)?; Ok(d) }); Some(dec.and_then(|d| decode_pooled(d, false, true))) };
+    pub fn read_image(path: &Path) -> Result<Image> => crate::buffers::read_file_bytes(path, |bytes| decode_with_path(bytes, path)) => "Reads and decodes an image file.";
+    pub fn read_image_checked(path: &Path) -> Result<(Image, bool)> => crate::buffers::read_file_bytes(path, |bytes| Ok((decode_with_path(bytes, path)?, jpeg_truncated(bytes)))) => "[`read_image`], and whether the file is a JPEG that was cut off ([`jpeg_truncated`]). The file is read once.";
+    pub fn probe_size(path: &Path) -> Result<(u32, u32)> => { let file = crate::guard::check(path) .and_then(|_| std::fs::File::open(path)) .map_err(|e| DataError::io(path, e))?; probe_reader(path, BufReader::new(file)) } => "Size `(width, height)` after EXIF orientation, without decoding pixels. Most JPEGs need one buffer fill.";
+    pub(crate) fn probe_size_of(path: &Path, bytes: &[u8]) -> Result<(u32, u32)> => probe_reader(path, BufReader::new(Cursor::new(bytes))) => "[`probe_size`] of a file whose content `bytes` is in memory.";
 }
 
 fn probe_reader(path: &Path, mut reader: BufReader<impl Read + Seek>) -> Result<(u32, u32)> {
@@ -338,39 +253,16 @@ fn probe_reader(path: &Path, mut reader: BufReader<impl Read + Seek>) -> Result<
     oriented_size(path, reader, orientation)
 }
 
-fn oriented_size(path: &Path, src: impl HeaderSource, orientation: u8) -> Result<(u32, u32)> {
-    let (w, h) = header_reader(src)
-        .with_guessed_format()
-        .map_err(|e| DataError::io(path, e))?
-        .into_dimensions()
-        .map_err(|e| DataError::image(path, e))?;
-    if w == 0 || h == 0 {
-        return Err(DataError::image(path, "image has zero size"));
-    }
-    Ok(if orientation >= 5 { (h, w) } else { (w, h) })
-}
+crate::short_fns!(fn oriented_size(path: &Path, src: impl HeaderSource, orientation: u8) -> Result<(u32, u32)> => { let (w, h) = header_reader(src) .with_guessed_format() .map_err(|e| DataError::io(path, e))? .into_dimensions() .map_err(|e| DataError::image(path, e))?; if w == 0 || h == 0 { return Err(DataError::image(path, "image has zero size")); } Ok(if orientation >= 5 { (h, w) } else { (w, h) }) };);
 
 /// A buffered, seekable byte source `image` can read a header from.
 pub(crate) trait HeaderSource: std::io::BufRead + std::io::Seek {}
 impl<T: std::io::BufRead + std::io::Seek> HeaderSource for T {}
 
-/// `image`'s reader over `src`, behind one reader type for files and memory alike. `image` compiles its decoders
-/// once for every reader type it is handed (a second one was a tenth of this crate's code to optimise); a header
-/// is a handful of reads, so the indirection costs nothing measurable.
-pub(crate) fn header_reader<'a>(
-    src: impl HeaderSource + 'a,
-) -> image::ImageReader<Box<dyn HeaderSource + 'a>> {
-    image::ImageReader::new(Box::new(src))
-}
-
-#[inline]
-fn is_standalone_marker(m: u8) -> bool {
-    m == 0xD8 || (0xD0..=0xD7).contains(&m) || m == 0x01
-}
-
-#[inline]
-pub(crate) fn exif_from_app1(seg: &[u8]) -> Option<u8> {
-    (seg.len() > 6 && &seg[..6] == b"Exif\0\0").then(|| tiff_orientation(&seg[6..]))?
+crate::short_fns! {
+    pub(crate) fn header_reader<'a>( src: impl HeaderSource + 'a, ) -> image::ImageReader<Box<dyn HeaderSource + 'a>> => image::ImageReader::new(Box::new(src)) => "`image`'s reader over `src`, behind one reader type for files and memory alike. `image` compiles its decoders\nonce for every reader type it is handed (a second one was a tenth of this crate's code to optimise); a header\nis a handful of reads, so the indirection costs nothing measurable.";
+    #[inline] fn is_standalone_marker(m: u8) -> bool => m == 0xD8 || (0xD0..=0xD7).contains(&m) || m == 0x01;
+    #[inline] pub(crate) fn exif_from_app1(seg: &[u8]) -> Option<u8> => (seg.len() > 6 && &seg[..6] == b"Exif\0\0").then(|| tiff_orientation(&seg[6..]))?;
 }
 
 /// Streams the JPEG markers before the first scan (seeking over payloads) and returns the EXIF orientation, if any.
@@ -526,19 +418,7 @@ pub fn jpeg_truncated(bytes: &[u8]) -> bool {
     }
 }
 
-/// Where the scan data from `i` on ends: at the next marker, or at the end of the bytes. In scan data, `FF` is
-/// followed by `00` (a data byte `FF`), by `D0`..`D7` (a restart) or by another `FF` (fill).
-fn scan_end(bytes: &[u8], mut i: usize) -> usize {
-    while let Some(n) = bytes.get(i..).and_then(|rest| rest.iter().position(|&b| b == 0xFF)) {
-        i += n;
-        match bytes.get(i + 1) {
-            Some(0x00 | 0xD0..=0xD7) => i += 2,
-            Some(0xFF) => i += 1,
-            _ => return i,
-        }
-    }
-    bytes.len()
-}
+crate::short_fns!(fn scan_end(bytes: &[u8], mut i: usize) -> usize => { while let Some(n) = bytes.get(i..).and_then(|rest| rest.iter().position(|&b| b == 0xFF)) { i += n; match bytes.get(i + 1) { Some(0x00 | 0xD0..=0xD7) => i += 2, Some(0xFF) => i += 1, _ => return i, } } bytes.len() } => "Where the scan data from `i` on ends: at the next marker, or at the end of the bytes. In scan data, `FF` is\nfollowed by `00` (a data byte `FF`), by `D0`..`D7` (a restart) or by another `FF` (fill).";);
 
 fn tiff_orientation(t: &[u8]) -> Option<u8> {
     let le = match t.get(..2)? {
@@ -583,13 +463,7 @@ crate::data_enums! {
 }
 
 impl ImageFormat {
-    /// File extension without the dot.
-    pub fn extension(self) -> &'static str {
-        match self {
-            ImageFormat::Jpeg(_) => "jpg",
-            ImageFormat::Png => "png",
-        }
-    }
+    crate::short_fns!(pub fn extension(self) -> &'static str => { match self { ImageFormat::Jpeg(_) => "jpg", ImageFormat::Png => "png", } } => "File extension without the dot.";);
 }
 
 /// Encodes an image to JPEG or PNG bytes.
@@ -614,51 +488,19 @@ pub fn encode(img: &Image, format: ImageFormat) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Encodes and writes an image file.
-pub fn write_image(img: &Image, path: &Path, format: ImageFormat) -> Result<()> {
-    let bytes = encode(img, format)?;
-    std::fs::write(path, bytes).map_err(|e| DataError::io(path, e))
-}
+crate::short_fns!(pub fn write_image(img: &Image, path: &Path, format: ImageFormat) -> Result<()> => { let bytes = encode(img, format)?; std::fs::write(path, bytes).map_err(|e| DataError::io(path, e)) } => "Encodes and writes an image file.";);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::pattern_img;
 
-    fn grid() -> Image {
-        crate::test_util::xy_img(3, 2, |x, y| [x as u8 * 10, y as u8 * 10, 1])
-    }
-
-    fn generic_decode(bytes: &[u8]) -> image::ImageResult<(u32, u32, Vec<u8>)> {
-        image::load_from_memory(bytes).map(|d| {
-            let rgb = d.into_rgb8();
-            (rgb.width(), rgb.height(), rgb.into_raw())
-        })
-    }
-
-    fn assert_matches_generic(got: image::ImageResult<Image>, bytes: &[u8], full_len: usize) {
-        match (got, generic_decode(bytes)) {
-            (Ok(a), Ok((w, h, data))) => assert_eq!((a.width, a.height, a.data), (w, h, data)),
-            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
-            (a, b) => panic!("{} of {full_len} bytes: {:?} against {:?}", bytes.len(), a.err(), b.err()),
-        }
-    }
-
-    fn encode_ct(buf: &[u8], w: u32, h: u32, ct: image::ExtendedColorType, png: bool) -> Vec<u8> {
-        use image::ImageEncoder;
-        let mut out = Vec::new();
-        if png {
-            image::codecs::png::PngEncoder::new(&mut out).write_image(buf, w, h, ct).unwrap();
-        } else {
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
-                .write_image(buf, w, h, ct)
-                .unwrap();
-        }
-        out
-    }
-
-    fn pat_img(w: u32, h: u32) -> Image {
-        pattern_img(w, h, |i| (i.wrapping_mul(37) % 251) as u8)
+    crate::short_fns! {
+        fn grid() -> Image => crate::test_util::xy_img(3, 2, |x, y| [x as u8 * 10, y as u8 * 10, 1]);
+        fn generic_decode(bytes: &[u8]) -> image::ImageResult<(u32, u32, Vec<u8>)> => image::load_from_memory(bytes).map(|d| { let rgb = d.into_rgb8(); (rgb.width(), rgb.height(), rgb.into_raw()) });
+        fn assert_matches_generic(got: image::ImageResult<Image>, bytes: &[u8], full_len: usize) => { match (got, generic_decode(bytes)) { (Ok(a), Ok((w, h, data))) => assert_eq!((a.width, a.height, a.data), (w, h, data)), (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()), (a, b) => panic!("{} of {full_len} bytes: {:?} against {:?}", bytes.len(), a.err(), b.err()), } };
+        fn encode_ct(buf: &[u8], w: u32, h: u32, ct: image::ExtendedColorType, png: bool) -> Vec<u8> => { use image::ImageEncoder; let mut out = Vec::new(); if png { image::codecs::png::PngEncoder::new(&mut out).write_image(buf, w, h, ct).unwrap(); } else { image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85) .write_image(buf, w, h, ct) .unwrap(); } out };
+        fn pat_img(w: u32, h: u32) -> Image => pattern_img(w, h, |i| (i.wrapping_mul(37) % 251) as u8);
     }
 
     #[test]

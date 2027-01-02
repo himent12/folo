@@ -5,17 +5,14 @@ use folo_core::{DType, Tensor};
 use super::{SampleConfig, SampleOutput};
 use crate::error::{Result, WorldError};
 
-/// Raw result of one trajectory. Its memory belongs to the next environment
-/// step. The other trajectory in an antithetic pair reads the same old memory.
-pub struct OdeEndpoint {
-    /// State at flow time one, before clamping, color feedback or decoding.
-    pub raw_frame: Tensor,
-    /// Final conditioned symlog reward, if present.
-    pub reward: Option<Tensor>,
-    /// Final conditioned done logits, if present.
-    pub done_logits: Option<Tensor>,
-    /// Next spatial memory, if the dynamics are recurrent.
-    pub memory: Option<Tensor>,
+crate::pub_structs! {
+    #[doc = "Raw result of one trajectory. Its memory belongs to the next environment\nstep. The other trajectory in an antithetic pair reads the same old memory."]
+    pub struct OdeEndpoint {
+        pub raw_frame: Tensor => "State at flow time one, before clamping, color feedback or decoding.",
+        pub reward: Option<Tensor> => "Final conditioned symlog reward, if present.",
+        pub done_logits: Option<Tensor> => "Final conditioned done logits, if present.",
+        pub memory: Option<Tensor> => "Next spatial memory, if the dynamics are recurrent.",
+    }
 }
 
 /// Average matching outputs of two trajectories on their original device.
@@ -68,17 +65,7 @@ impl OdeEndpoint {
         })
     }
 
-    /// Apply the output constraints once to the selected endpoint.
-    pub fn finish(self, cfg: &SampleConfig, context: &Tensor, pixel_identity: bool) -> Result<SampleOutput> {
-        let (frame, raw_frame) = cfg.finish_frame(self.raw_frame, context, pixel_identity)?;
-        Ok(SampleOutput {
-            frame,
-            raw_frame,
-            reward: self.reward,
-            done_logits: self.done_logits,
-            memory: self.memory,
-        })
-    }
+    crate::short_fns!(pub fn finish(self, cfg: &SampleConfig, context: &Tensor, pixel_identity: bool) -> Result<SampleOutput> => { let (frame, raw_frame) = cfg.finish_frame(self.raw_frame, context, pixel_identity)?; Ok(SampleOutput { frame, raw_frame, reward: self.reward, done_logits: self.done_logits, memory: self.memory, }) } => "Apply the output constraints once to the selected endpoint.";);
 }
 
 #[cfg(test)]

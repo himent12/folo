@@ -17,61 +17,16 @@ crate::data_structs! {
 }
 
 impl BoxFilter {
-    /// Whether a box of `w x h` pixels survives, given the area it would have had unclipped.
-    pub fn keep(&self, w: f32, h: f32, unclipped_area: f32) -> bool {
-        self.keep_with_area(w, h, w * h, unclipped_area)
-    }
-
-    /// Whether a box with enclosing dimensions `w x h` and visible area `visible_area` survives, given the area it
-    /// would have had unclipped.
-    pub fn keep_with_area(&self, w: f32, h: f32, visible_area: f32, unclipped_area: f32) -> bool {
-        w > 0.0
-            && h > 0.0
-            && w > self.min_px
-            && h > self.min_px
-            && visible_area.is_finite()
-            && visible_area > 0.0
-            && unclipped_area.is_finite()
-            && unclipped_area > 0.0
-            && visible_area >= self.min_area_ratio * unclipped_area
-            && (w / h).max(h / w) < self.max_aspect
+    crate::short_fns! {
+        pub fn keep(&self, w: f32, h: f32, unclipped_area: f32) -> bool => self.keep_with_area(w, h, w * h, unclipped_area) => "Whether a box of `w x h` pixels survives, given the area it would have had unclipped.";
+        pub fn keep_with_area(&self, w: f32, h: f32, visible_area: f32, unclipped_area: f32) -> bool => w > 0.0 && h > 0.0 && w > self.min_px && h > self.min_px && visible_area.is_finite() && visible_area > 0.0 && unclipped_area.is_finite() && unclipped_area > 0.0 && visible_area >= self.min_area_ratio * unclipped_area && (w / h).max(h / w) < self.max_aspect => "Whether a box with enclosing dimensions `w x h` and visible area `visible_area` survives, given the area it\nwould have had unclipped.";
     }
 }
 
-/// Warps a sample by `m` (source pixels → output pixels) into `width x height`, transforming every box by its four
-/// corners, clipping to the output and dropping boxes that fail `filter`.
-/// The identity at the same size returns the sample unchanged (no filtering: nothing was transformed).
-pub fn affine_sample(s: &Sample, m: &Affine, width: u32, height: u32, filter: &BoxFilter) -> Sample {
-    projective_sample(s, &m.into(), width, height, filter)
-}
-
-/// Transforms normalised boxes of a `src_w x src_h` image through `m` into normalised boxes of `width x height`.
-pub fn transform_boxes(
-    boxes: &[BBox],
-    src_w: u32,
-    src_h: u32,
-    m: &Affine,
-    width: u32,
-    height: u32,
-    filter: &BoxFilter,
-) -> Vec<BBox> {
-    transform_boxes_with_areas(boxes, None, src_w, src_h, m, width, height, filter)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn transform_boxes_with_areas(
-    boxes: &[BBox],
-    orig_areas: Option<&[f32]>,
-    src_w: u32,
-    src_h: u32,
-    m: &Affine,
-    width: u32,
-    height: u32,
-    filter: &BoxFilter,
-) -> Vec<BBox> {
-    let mut out = boxes.to_vec();
-    transform_boxes_in_place(&mut out, None, orig_areas, src_w, src_h, &m.into(), width, height, filter);
-    out
+crate::short_fns! {
+    pub fn affine_sample(s: &Sample, m: &Affine, width: u32, height: u32, filter: &BoxFilter) -> Sample => projective_sample(s, &m.into(), width, height, filter) => "Warps a sample by `m` (source pixels → output pixels) into `width x height`, transforming every box by its four\ncorners, clipping to the output and dropping boxes that fail `filter`.\nThe identity at the same size returns the sample unchanged (no filtering: nothing was transformed).";
+    pub fn transform_boxes( boxes: &[BBox], src_w: u32, src_h: u32, m: &Affine, width: u32, height: u32, filter: &BoxFilter, ) -> Vec<BBox> => transform_boxes_with_areas(boxes, None, src_w, src_h, m, width, height, filter) => "Transforms normalised boxes of a `src_w x src_h` image through `m` into normalised boxes of `width x height`.";
+    #[allow(clippy::too_many_arguments)] fn transform_boxes_with_areas( boxes: &[BBox], orig_areas: Option<&[f32]>, src_w: u32, src_h: u32, m: &Affine, width: u32, height: u32, filter: &BoxFilter, ) -> Vec<BBox> => { let mut out = boxes.to_vec(); transform_boxes_in_place(&mut out, None, orig_areas, src_w, src_h, &m.into(), width, height, filter); out };
 }
 
 /// Clips a convex polygon (at most 8 vertices) against one axis-aligned half-plane.
@@ -119,44 +74,14 @@ fn clip_half_plane(
     out
 }
 
-struct BoxTransform<'a> {
-    src_w: u32,
-    src_h: u32,
-    m: [f64; 6],
-    area_scale: f32,
-    width: u32,
-    height: u32,
-    fw: f32,
-    fh: f32,
-    filter: &'a BoxFilter,
-    axis: bool,
+crate::pub_structs! {
+    struct BoxTransform<'a> {
+        src_w: u32, src_h: u32, m: [f64; 6], area_scale: f32, width: u32, height: u32, fw: f32, fh: f32, filter: &'a BoxFilter, axis: bool,
+    }
 }
 
 impl<'a> BoxTransform<'a> {
-    fn new(
-        src_w: u32,
-        src_h: u32,
-        m: &Affine,
-        width: u32,
-        height: u32,
-        filter: &'a BoxFilter,
-    ) -> Option<Self> {
-        if width == 0 || height == 0 || m.inverse().is_none() {
-            return None;
-        }
-        Some(BoxTransform {
-            src_w,
-            src_h,
-            m: m.0,
-            area_scale: m.det().abs() as f32,
-            width,
-            height,
-            fw: width as f32,
-            fh: height as f32,
-            filter,
-            axis: m.0[1] == 0.0 && m.0[3] == 0.0,
-        })
-    }
+    crate::short_fns!(fn new( src_w: u32, src_h: u32, m: &Affine, width: u32, height: u32, filter: &'a BoxFilter, ) -> Option<Self> => { if width == 0 || height == 0 || m.inverse().is_none() { return None; } Some(BoxTransform { src_w, src_h, m: m.0, area_scale: m.det().abs() as f32, width, height, fw: width as f32, fh: height as f32, filter, axis: m.0[1] == 0.0 && m.0[3] == 0.0, }) };);
 
     #[inline]
     fn map(&self, bx: &BBox, orig_area: Option<f32>) -> Option<BBox> {
@@ -323,11 +248,7 @@ pub fn random_affine_matrix(
         .then(&Affine::translate(tx * out_w as f64, ty * out_h as f64))
 }
 
-/// Random affine (scale, translate, shear, rotation), and perspective if it is on, of a sample into `out_w x out_h`.
-pub fn random_affine(s: &Sample, out_w: u32, out_h: u32, cfg: &AugmentConfig, rng: &mut Rng) -> Sample {
-    let m = random_projective_matrix(s.image.width, s.image.height, out_w, out_h, cfg, rng);
-    projective_sample(s, &m, out_w, out_h, &cfg.box_filter())
-}
+crate::short_fns!(pub fn random_affine(s: &Sample, out_w: u32, out_h: u32, cfg: &AugmentConfig, rng: &mut Rng) -> Sample => { let m = random_projective_matrix(s.image.width, s.image.height, out_w, out_h, cfg, rng); projective_sample(s, &m, out_w, out_h, &cfg.box_filter()) } => "Random affine (scale, translate, shear, rotation), and perspective if it is on, of a sample into `out_w x out_h`.";);
 
 /// [`random_affine`] of the sample whose image is `plane`'s source image ([`Plane::render`]) and whose boxes are
 /// `boxes`, without rendering it (mosaic tiles are warped where they lie). When `orig_areas` is provided, each box's
@@ -368,50 +289,12 @@ pub(crate) fn random_affine_plane(
     Sample { image: warp_plane(plane, &m, out_w, out_h), boxes: out_boxes, weights: out_weights }
 }
 
-/// Mirrors an image left to right in place.
-pub(crate) fn flip_lr_image(img: &mut crate::image::Image) {
-    let (stride, h) = (img.stride(), img.height as usize);
-    if stride > 0 && h > 0 {
-        crate::simd::assert_image_data(img);
-        crate::par::for_rows(&mut img.data[..h * stride], stride, |_, row| {
-            crate::simd::planar::flip_lr_row(row);
-        });
-    }
-}
-
-/// Mirrors a sample left to right in place.
-pub fn flip_lr(s: &mut Sample) {
-    flip_lr_image(&mut s.image);
-    for b in &mut s.boxes {
-        b.cx = 1.0 - b.cx;
-    }
-}
-
-/// Mirrors an image top to bottom in place.
-pub(crate) fn flip_ud_image(img: &mut crate::image::Image) {
-    let (stride, h) = (img.stride(), img.height as usize);
-    let half = h / 2;
-    if stride > 0 && half > 0 {
-        let total = h.checked_mul(stride).expect("flip_ud image size overflow");
-        let (top, bot) = img.data[..total].split_at_mut((h - half) * stride);
-        for (t, b) in top[..half * stride].chunks_exact_mut(stride).zip(bot.chunks_exact_mut(stride).rev()) {
-            t.swap_with_slice(b);
-        }
-    }
-}
-
-/// Mirrors a sample top to bottom in place.
-pub fn flip_ud(s: &mut Sample) {
-    flip_ud_image(&mut s.image);
-    for b in &mut s.boxes {
-        b.cy = 1.0 - b.cy;
-    }
-}
-
-/// Target `(width, height)` after scaling `(w, h)` so its long side is `long` pixels.
-pub(crate) fn long_side_dims(w: u32, h: u32, long: u32) -> (u32, u32) {
-    let r = long as f64 / w.max(h) as f64;
-    (((w as f64 * r).round() as u32).max(1), ((h as f64 * r).round() as u32).max(1))
+crate::short_fns! {
+    pub(crate) fn flip_lr_image(img: &mut crate::image::Image) => { let (stride, h) = (img.stride(), img.height as usize); if stride > 0 && h > 0 { crate::simd::assert_image_data(img); crate::par::for_rows(&mut img.data[..h * stride], stride, |_, row| { crate::simd::planar::flip_lr_row(row); }); } } => "Mirrors an image left to right in place.";
+    pub fn flip_lr(s: &mut Sample) => { flip_lr_image(&mut s.image); for b in &mut s.boxes { b.cx = 1.0 - b.cx; } } => "Mirrors a sample left to right in place.";
+    pub(crate) fn flip_ud_image(img: &mut crate::image::Image) => { let (stride, h) = (img.stride(), img.height as usize); let half = h / 2; if stride > 0 && half > 0 { let total = h.checked_mul(stride).expect("flip_ud image size overflow"); let (top, bot) = img.data[..total].split_at_mut((h - half) * stride); for (t, b) in top[..half * stride].chunks_exact_mut(stride).zip(bot.chunks_exact_mut(stride).rev()) { t.swap_with_slice(b); } } } => "Mirrors an image top to bottom in place.";
+    pub fn flip_ud(s: &mut Sample) => { flip_ud_image(&mut s.image); for b in &mut s.boxes { b.cy = 1.0 - b.cy; } } => "Mirrors a sample top to bottom in place.";
+    pub(crate) fn long_side_dims(w: u32, h: u32, long: u32) -> (u32, u32) => { let r = long as f64 / w.max(h) as f64; (((w as f64 * r).round() as u32).max(1), ((h as f64 * r).round() as u32).max(1)) } => "Target `(width, height)` after scaling `(w, h)` so its long side is `long` pixels.";
 }
 
 /// Target `(width, height)` after scaling `(w, h)` to fit inside `out_w x out_h` while keeping its aspect ratio.
@@ -425,23 +308,9 @@ pub(crate) fn fit_rect_dims(w: u32, h: u32, out_w: u32, out_h: u32) -> (u32, u32
     (((w as f64 * r).round() as u32).clamp(1, out_w), ((h as f64 * r).round() as u32).clamp(1, out_h))
 }
 
-/// Resizes a sample so its long side is `long` pixels (keeping the aspect ratio). Boxes are normalised, so they do
-/// not change.
-pub fn resize_long_side(s: Sample, long: u32) -> Sample {
-    resize_fit_rect(s, long, long)
-}
-
-/// Resizes a sample to fit inside `out_w x out_h` (keeping the aspect ratio). Boxes are normalised, so they do not
-/// change.
-pub(crate) fn resize_fit_rect(s: Sample, out_w: u32, out_h: u32) -> Sample {
-    let (w, h) = (s.image.width, s.image.height);
-    let (nw, nh) = fit_rect_dims(w, h, out_w, out_h);
-    if (nw, nh) == (w, h) {
-        return s;
-    }
-    let image = crate::resize::resize(&s.image, nw, nh);
-    crate::buffers::recycle(s.image.data);
-    Sample { image, boxes: s.boxes, weights: s.weights }
+crate::short_fns! {
+    pub fn resize_long_side(s: Sample, long: u32) -> Sample => resize_fit_rect(s, long, long) => "Resizes a sample so its long side is `long` pixels (keeping the aspect ratio). Boxes are normalised, so they do\nnot change.";
+    pub(crate) fn resize_fit_rect(s: Sample, out_w: u32, out_h: u32) -> Sample => { let (w, h) = (s.image.width, s.image.height); let (nw, nh) = fit_rect_dims(w, h, out_w, out_h); if (nw, nh) == (w, h) { return s; } let image = crate::resize::resize(&s.image, nw, nh); crate::buffers::recycle(s.image.data); Sample { image, boxes: s.boxes, weights: s.weights } } => "Resizes a sample to fit inside `out_w x out_h` (keeping the aspect ratio). Boxes are normalised, so they do not\nchange.";
 }
 
 #[cfg(test)]
@@ -451,9 +320,7 @@ mod tests {
     use crate::letterbox::PAD_VALUE;
     use crate::test_util::{assert_boxes_bit_exact, assert_panics};
 
-    fn mk_sample(image: Image, boxes: Vec<BBox>) -> Sample {
-        Sample { image, boxes, weights: None }
-    }
+    crate::short_fns!(fn mk_sample(image: Image, boxes: Vec<BBox>) -> Sample => { Sample { image, boxes, weights: None } };);
 
     fn transform_boxes_ref(
         boxes: &[BBox],
@@ -515,20 +382,7 @@ mod tests {
 
     const PERM: BoxFilter = BoxFilter { min_px: 0.0, min_area_ratio: 0.0, max_aspect: 1e9 };
 
-    fn both(
-        b: &[BBox],
-        areas: Option<&[f32]>,
-        src: [u32; 2],
-        m: &Affine,
-        out_sz: [u32; 2],
-        f: &BoxFilter,
-    ) -> Vec<BBox> {
-        let out = transform_boxes_with_areas(b, areas, src[0], src[1], m, out_sz[0], out_sz[1], f);
-        let mut ip = b.to_vec();
-        transform_boxes_in_place(&mut ip, None, areas, src[0], src[1], &m.into(), out_sz[0], out_sz[1], f);
-        assert_eq!(out, ip);
-        out
-    }
+    crate::short_fns!(fn both( b: &[BBox], areas: Option<&[f32]>, src: [u32; 2], m: &Affine, out_sz: [u32; 2], f: &BoxFilter, ) -> Vec<BBox> => { let out = transform_boxes_with_areas(b, areas, src[0], src[1], m, out_sz[0], out_sz[1], f); let mut ip = b.to_vec(); transform_boxes_in_place(&mut ip, None, areas, src[0], src[1], &m.into(), out_sz[0], out_sz[1], f); assert_eq!(out, ip); out };);
 
     #[test]
     fn transform_box_general_sutherland_hodgman_clipping() {

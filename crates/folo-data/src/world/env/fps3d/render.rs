@@ -15,35 +15,12 @@ use crate::world::env::{
     fog_factor, lerp_rgb_u8 as lerp_rgb, put_px_u8, px_range,
 };
 
-struct Camera {
-    w: usize,
-    h: usize,
-    horizon: usize,
-    dir_x: f32,
-    dir_y: f32,
-    plane_x: f32,
-    plane_y: f32,
-    inv_det: f32,
+crate::pub_structs! {
+    struct Camera { w: usize, h: usize, horizon: usize, dir_x: f32, dir_y: f32, plane_x: f32, plane_y: f32, inv_det: f32, }
+    struct ProjectedSprite { kind: SpriteKind, ty: f32, screen_x: f32, cy_s: f32, sp_w: f32, sp_h: f32, x0: usize, x1: usize, y0: usize, y1: usize, }
 }
 
-struct ProjectedSprite {
-    kind: SpriteKind,
-    ty: f32,
-    screen_x: f32,
-    cy_s: f32,
-    sp_w: f32,
-    sp_h: f32,
-    x0: usize,
-    x1: usize,
-    y0: usize,
-    y1: usize,
-}
-
-#[inline]
-fn shade_rgb(base: [u8; 3], factor: f32) -> [u8; 3] {
-    let k = factor.clamp(0.0, 1.35);
-    base.map(|c| round_u8(c as f32 * k))
-}
+crate::short_fns!(#[inline] fn shade_rgb(base: [u8; 3], factor: f32) -> [u8; 3] => { let k = factor.clamp(0.0, 1.35); base.map(|c| round_u8(c as f32 * k)) };);
 
 #[inline]
 fn sprite_pixel(kind: SpriteKind, ax: f32, v: f32) -> Option<[u8; 3]> {
@@ -148,13 +125,10 @@ fn floor_row_body(row: &mut [[u8; 3]], [mut fx, mut fy]: [f32; 2], step: [f32; 2
     }
 }
 
-/// Where a wall column shows its second shade.
-#[derive(Clone, Copy)]
-enum WallDetail {
-    /// Less than this far from half height.
-    Band(f32),
-    /// In the first and third quarter.
-    Stripes,
+crate::pub_enums! {
+    /// Where a wall column shows its second shade.
+    #[derive(Clone, Copy)]
+    enum WallDetail { Band(f32) => "Less than this far from half height.", Stripes => "In the first and third quarter.", }
 }
 
 with_avx2! {
@@ -199,19 +173,9 @@ fn wall_column_body(
 }
 
 impl Fps3dEnv {
-    fn camera(&self) -> Camera {
-        let (w, h) = self.base.res_usize();
-        let (sy, cy) = math::sin_cos(self.s.yaw);
-        let (dir_x, dir_y) = (cy, sy);
-        let (plane_x, plane_y) = (-dir_y * FOV_PLANE, dir_x * FOV_PLANE);
-        let inv_det = 1.0 / (plane_x * dir_y - dir_x * plane_y);
-        Camera { w, h, horizon: h / 2, dir_x, dir_y, plane_x, plane_y, inv_det }
-    }
-
-    #[inline]
-    fn cast_wall_column(&self, cam: &Camera, x: usize) -> (f32, u8, u8, f32) {
-        let cam_x = 2.0 * (x as f32 + 0.5) / cam.w as f32 - 1.0;
-        Self::cast_ray(self.s.px, self.s.py, cam.dir_x + cam.plane_x * cam_x, cam.dir_y + cam.plane_y * cam_x)
+    crate::short_fns! {
+        fn camera(&self) -> Camera => { let (w, h) = self.base.res_usize(); let (sy, cy) = math::sin_cos(self.s.yaw); let (dir_x, dir_y) = (cy, sy); let (plane_x, plane_y) = (-dir_y * FOV_PLANE, dir_x * FOV_PLANE); let inv_det = 1.0 / (plane_x * dir_y - dir_x * plane_y); Camera { w, h, horizon: h / 2, dir_x, dir_y, plane_x, plane_y, inv_det } };
+        #[inline] fn cast_wall_column(&self, cam: &Camera, x: usize) -> (f32, u8, u8, f32) => { let cam_x = 2.0 * (x as f32 + 0.5) / cam.w as f32 - 1.0; Self::cast_ray(self.s.px, self.s.py, cam.dir_x + cam.plane_x * cam_x, cam.dir_y + cam.plane_y * cam_x) };
     }
 
     fn collect_projected_sprites(&self, cam: &Camera) -> Vec<ProjectedSprite> {
@@ -471,17 +435,9 @@ mod tests {
     use crate::world::boxes::env_entity_classes;
     use crate::world::env::{EnvConfig, Environment, class_id_of};
 
-    fn test_env(res: u32, px: f32, py: f32) -> Fps3dEnv {
-        let mut env = Fps3dEnv::new(EnvConfig { resolution: [res, res], ..Default::default() });
-        (env.s.px, env.s.py, env.s.yaw) = (px, py, 0.0);
-        env.s.pickups.clear();
-        env.s.projectiles.clear();
-        env.s.enemies.clear();
-        env
-    }
-
-    fn enemy_at(id: u32, x: f32, y: f32) -> Enemy {
-        Enemy { id, x, y, vx: 0.0, vy: 0.0, hp: 2, fire_cd: 99, contact_cd: 0, flash: 0, strafe_sign: 1.0 }
+    crate::short_fns! {
+        fn test_env(res: u32, px: f32, py: f32) -> Fps3dEnv => { let mut env = Fps3dEnv::new(EnvConfig { resolution: [res, res], ..Default::default() }); (env.s.px, env.s.py, env.s.yaw) = (px, py, 0.0); env.s.pickups.clear(); env.s.projectiles.clear(); env.s.enemies.clear(); env };
+        fn enemy_at(id: u32, x: f32, y: f32) -> Enemy => { Enemy { id, x, y, vx: 0.0, vy: 0.0, hp: 2, fire_cd: 99, contact_cd: 0, flash: 0, strafe_sign: 1.0 } };
     }
 
     #[test]

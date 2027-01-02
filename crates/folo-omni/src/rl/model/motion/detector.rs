@@ -13,20 +13,12 @@ use serde::{Deserialize, Serialize};
 use super::{EpisodeMoments, MAX_GEOSPATIAL_PAIRWISE_CLASSES, Motion, MotionTrace, Reversal};
 use crate::error::{Result, ensure_omni};
 
-/// Greedy policy for a frozen FOLO or FOLO2 detector, fitted from logged actions and rewards.
-///
-/// This keeps the detector's class and box heads. There is no world model, critic or
-/// optimization loop. Save the policy with serde and reuse the **same detector weights**.
-/// The stored names and geometry check compatibility but do not fingerprint the weights.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DetectorMotionPolicy {
-    classes: Vec<(usize, String)>,
-    space: ActionSpace,
-    imgsz: u32,
-    dfl_margin: u32,
-    weights: Vec<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reversal: Option<Reversal>,
+crate::pub_structs! {
+    #[doc = "Greedy policy for a frozen FOLO or FOLO2 detector, fitted from logged actions and rewards.\n\nThis keeps the detector's class and box heads. There is no world model, critic or\noptimization loop. Save the policy with serde and reuse the **same detector weights**.\nThe stored names and geometry check compatibility but do not fingerprint the weights."]
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct DetectorMotionPolicy {
+        classes: Vec<(usize, String)>, space: ActionSpace, imgsz: u32, dfl_margin: u32, weights: Vec<f64>, @opt reversal: Option<Reversal>,
+    }
 }
 
 impl DetectorMotionPolicy {
@@ -100,10 +92,7 @@ impl DetectorMotionPolicy {
         Ok(policy)
     }
 
-    /// The action order and bounds used for fitting and prediction.
-    pub fn action_space(&self) -> &ActionSpace {
-        &self.space
-    }
+    crate::short_fns!(pub fn action_space(&self) -> &ActionSpace => &self.space => "The action order and bounds used for fitting and prediction.";);
 
     /// One greedy action per RGB image, in input order. No episode state is required.
     pub fn actions(&self, model: &Detector, images: &[impl Borrow<Image>]) -> Result<Vec<Action>> {
@@ -172,9 +161,7 @@ impl DetectorMotionPolicy {
     }
 
     // Limit the size of the image and dense prediction batches on larger detectors.
-    fn batch_size(&self) -> usize {
-        (1_048_576 / (self.imgsz as usize).pow(2)).clamp(1, 32)
-    }
+    crate::short_fns!(fn batch_size(&self) -> usize => (1_048_576 / (self.imgsz as usize).pow(2)).clamp(1, 32););
 
     fn rows(&self, model: &Detector, images: &[impl Borrow<Image>], rows: &mut Vec<f32>) -> Result<()> {
         let _guard = no_grad();

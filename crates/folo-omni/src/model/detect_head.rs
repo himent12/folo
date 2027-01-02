@@ -27,32 +27,9 @@ folo_data::data_structs! {
 }
 
 impl OmniBoxBranch {
-    fn new(
-        in_ch: usize,
-        c_box: usize,
-        reg_max: usize,
-        iou_head: bool,
-        groups: usize,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        Ok(Self {
-            conv0: ConvGnSilu::new(in_ch, c_box, 3, 1, 1, groups, rng)?,
-            conv1: ConvGnSilu::new(c_box, c_box, 3, 1, 1, groups, rng)?,
-            out: Conv2d::try_new(Conv2dConfig::new(c_box, 4 * reg_max, 1).padding(0), rng)?,
-            iou_out: iou_head
-                .then(|| Conv2d::try_new(Conv2dConfig::new(c_box, 1, 1).padding(0), rng))
-                .transpose()?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, with_iou: bool) -> Result<(Tensor, Option<Tensor>)> {
-        let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
-        let box_out = self.out.forward(&feat)?;
-        let iou = with_iou
-            .then(|| self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose())
-            .transpose()?
-            .flatten();
-        Ok((box_out, iou))
+    crate::short_fns! {
+        fn new( in_ch: usize, c_box: usize, reg_max: usize, iou_head: bool, groups: usize, rng: &mut Rng, ) -> Result<Self> => Ok(Self { conv0: ConvGnSilu::new(in_ch, c_box, 3, 1, 1, groups, rng)?, conv1: ConvGnSilu::new(c_box, c_box, 3, 1, 1, groups, rng)?, out: Conv2d::try_new(Conv2dConfig::new(c_box, 4 * reg_max, 1).padding(0), rng)?, iou_out: iou_head .then(|| Conv2d::try_new(Conv2dConfig::new(c_box, 1, 1).padding(0), rng)) .transpose()?, });
+        fn forward(&self, x: &Tensor, with_iou: bool) -> Result<(Tensor, Option<Tensor>)> => { let feat = self.conv1.forward(&self.conv0.forward(x)?)?; let box_out = self.out.forward(&feat)?; let iou = with_iou .then(|| self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()) .transpose()? .flatten(); Ok((box_out, iou)) };
     }
 }
 
@@ -68,17 +45,9 @@ folo_data::data_structs! {
 }
 
 impl OmniClsBranch {
-    fn new(in_ch: usize, c_cls: usize, num_classes: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
-        Ok(Self {
-            conv0: ConvGnSilu::new(in_ch, c_cls, 3, 1, 1, groups, rng)?,
-            conv1: ConvGnSilu::new(c_cls, c_cls, 3, 1, 1, groups, rng)?,
-            out: Conv2d::try_new(Conv2dConfig::new(c_cls, num_classes, 1).padding(0), rng)?,
-        })
-    }
-
-    pub(crate) fn forward_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
-        Ok((self.out.forward(&feat)?, feat))
+    crate::short_fns! {
+        fn new(in_ch: usize, c_cls: usize, num_classes: usize, groups: usize, rng: &mut Rng) -> Result<Self> => Ok(Self { conv0: ConvGnSilu::new(in_ch, c_cls, 3, 1, 1, groups, rng)?, conv1: ConvGnSilu::new(c_cls, c_cls, 3, 1, 1, groups, rng)?, out: Conv2d::try_new(Conv2dConfig::new(c_cls, num_classes, 1).padding(0), rng)?, });
+        pub(crate) fn forward_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> => { let feat = self.conv1.forward(&self.conv0.forward(x)?)?; Ok((self.out.forward(&feat)?, feat)) };
     }
 }
 
@@ -93,15 +62,9 @@ folo_data::data_structs! {
 }
 
 impl OmniO2oLevel {
-    fn new(in_ch: usize, c_cls: usize, num_classes: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
-        let cls = OmniClsBranch::new(in_ch, c_cls, num_classes, groups, rng)?;
-        let suppress = PeakSuppress::new(c_cls, num_classes, &mut Init::new(rng));
-        Ok(Self { cls, suppress })
-    }
-
-    fn forward_logits(&self, x: &Tensor) -> Result<Tensor> {
-        let (logits, feat) = self.cls.forward_with_feat(x)?;
-        Ok(self.suppress.apply(&logits, &feat)?)
+    crate::short_fns! {
+        fn new(in_ch: usize, c_cls: usize, num_classes: usize, groups: usize, rng: &mut Rng) -> Result<Self> => { let cls = OmniClsBranch::new(in_ch, c_cls, num_classes, groups, rng)?; let suppress = PeakSuppress::new(c_cls, num_classes, &mut Init::new(rng)); Ok(Self { cls, suppress }) };
+        fn forward_logits(&self, x: &Tensor) -> Result<Tensor> => { let (logits, feat) = self.cls.forward_with_feat(x)?; Ok(self.suppress.apply(&logits, &feat)?) };
     }
 }
 
@@ -217,80 +180,15 @@ impl OmniDetectHead {
         Ok(())
     }
 
-    /// Active detection strides for a forward pass (`[p2, p3, p4, p5]` when
-    /// `has_n2 && self.p2_level.is_some()`, else `[p3, p4, p5]`).
-    pub fn active_strides(&self, has_n2: bool) -> Vec<u32> {
-        if has_n2
-            && self.p2_level.is_some()
-            && let Some(p2_s) = self.p2_stride
-        {
-            vec![p2_s, self.strides[0], self.strides[1], self.strides[2]]
-        } else {
-            self.strides.to_vec()
-        }
-    }
-
-    /// Active evaluation head mode. If the optional one-to-one classifiers have been removed, both
-    /// eager and planned evaluation use one-to-many.
-    pub fn head_mode(&self) -> HeadMode {
-        if self.o2o_cls.is_some() { self.head_mode } else { HeadMode::O2m }
-    }
-
-    /// Select evaluation head mode (`O2o` requires `o2o_head = true`).
-    pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> {
-        ensure_omni!(
-            mode != HeadMode::O2o || self.o2o_cls.is_some(),
-            "OmniDetectHead: cannot enable HeadMode::O2o when o2o_head = false"
-        );
-        self.head_mode = mode;
-        Ok(())
-    }
-
-    /// Run only the classification branches on `(n3, n4, n5)` returning spatial `[B, nc, H_l, W_l]`
-    /// class-logit maps.
-    pub fn forward_cls_maps_only(&self, feats: &OmniNeckFeatures) -> Result<[Tensor; 3]> {
-        let arr = feats.as_array();
-        Ok([
-            self.levels[0].cls_branch.forward_with_feat(arr[0])?.0,
-            self.levels[1].cls_branch.forward_with_feat(arr[1])?.0,
-            self.levels[2].cls_branch.forward_with_feat(arr[2])?.0,
-        ])
-    }
-
-    /// Run only the P3 classification branch on `n3` (`[B, neck_c3, H/8, W/8]`).
-    pub(crate) fn forward_p3_cls_map(&self, n3: &Tensor) -> Result<Tensor> {
-        Ok(self.levels[0].cls_branch.forward_with_feat(n3)?.0)
-    }
-
-    /// Run detection head on `(n3, n4, n5)` (plus optional stride-4 `n2` when `p2_head = true`)
-    /// for `input_hw = [height_px, width_px]`.
-    pub fn forward_with_cls_maps(
-        &self,
-        feats: &OmniNeckFeatures,
-        input_hw: [usize; 2],
-    ) -> Result<(HeadOutputV2, [Tensor; 3])> {
-        self.forward_with_cls_maps_mode(feats, input_hw, false)
-    }
-
-    pub(crate) fn forward_with_cls_maps_mode(
-        &self,
-        feats: &OmniNeckFeatures,
-        input_hw: [usize; 2],
-        eval_mode: bool,
-    ) -> Result<(HeadOutputV2, [Tensor; 3])> {
-        self.forward_with_cls_maps_inner(feats, input_hw, eval_mode, false)
-    }
-
-    /// Run detection head emitting primary `O2m` tensors together with optional `o2o` tensors
-    /// (`head.o2o`) without mutating `self.mode` (used by diagnostics to evaluate O2M, O2O, and
-    /// active inference detections in a single forward pass).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn forward_both_heads(
-        &self,
-        feats: &OmniNeckFeatures,
-        input_hw: [usize; 2],
-    ) -> Result<HeadOutputV2> {
-        Ok(self.forward_with_cls_maps_inner(feats, input_hw, false, true)?.0)
+    crate::short_fns! {
+        pub fn active_strides(&self, has_n2: bool) -> Vec<u32> => { if has_n2 && self.p2_level.is_some() && let Some(p2_s) = self.p2_stride { vec![p2_s, self.strides[0], self.strides[1], self.strides[2]] } else { self.strides.to_vec() } } => "Active detection strides for a forward pass (`[p2, p3, p4, p5]` when\n`has_n2 && self.p2_level.is_some()`, else `[p3, p4, p5]`).";
+        pub fn head_mode(&self) -> HeadMode => { if self.o2o_cls.is_some() { self.head_mode } else { HeadMode::O2m } } => "Active evaluation head mode. If the optional one-to-one classifiers have been removed, both\neager and planned evaluation use one-to-many.";
+        pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> => { ensure_omni!( mode != HeadMode::O2o || self.o2o_cls.is_some(), "OmniDetectHead: cannot enable HeadMode::O2o when o2o_head = false" ); self.head_mode = mode; Ok(()) } => "Select evaluation head mode (`O2o` requires `o2o_head = true`).";
+        pub fn forward_cls_maps_only(&self, feats: &OmniNeckFeatures) -> Result<[Tensor; 3]> => { let arr = feats.as_array(); Ok([ self.levels[0].cls_branch.forward_with_feat(arr[0])?.0, self.levels[1].cls_branch.forward_with_feat(arr[1])?.0, self.levels[2].cls_branch.forward_with_feat(arr[2])?.0, ]) } => "Run only the classification branches on `(n3, n4, n5)` returning spatial `[B, nc, H_l, W_l]`\nclass-logit maps.";
+        pub(crate) fn forward_p3_cls_map(&self, n3: &Tensor) -> Result<Tensor> => Ok(self.levels[0].cls_branch.forward_with_feat(n3)?.0) => "Run only the P3 classification branch on `n3` (`[B, neck_c3, H/8, W/8]`).";
+        pub fn forward_with_cls_maps( &self, feats: &OmniNeckFeatures, input_hw: [usize; 2], ) -> Result<(HeadOutputV2, [Tensor; 3])> => self.forward_with_cls_maps_mode(feats, input_hw, false) => "Run detection head on `(n3, n4, n5)` (plus optional stride-4 `n2` when `p2_head = true`)\nfor `input_hw = [height_px, width_px]`.";
+        pub(crate) fn forward_with_cls_maps_mode( &self, feats: &OmniNeckFeatures, input_hw: [usize; 2], eval_mode: bool, ) -> Result<(HeadOutputV2, [Tensor; 3])> => self.forward_with_cls_maps_inner(feats, input_hw, eval_mode, false);
+        #[cfg(not(target_arch = "wasm32"))] pub(crate) fn forward_both_heads( &self, feats: &OmniNeckFeatures, input_hw: [usize; 2], ) -> Result<HeadOutputV2> => Ok(self.forward_with_cls_maps_inner(feats, input_hw, false, true)?.0) => "Run detection head emitting primary `O2m` tensors together with optional `o2o` tensors\n(`head.o2o`) without mutating `self.mode` (used by diagnostics to evaluate O2M, O2O, and\nactive inference detections in a single forward pass).";
     }
 
     fn forward_with_cls_maps_inner(
@@ -454,17 +352,11 @@ impl OmniDetectHead {
         ))
     }
 
-    /// Run detection head on `(n3, n4, n5)` (plus optional stride-4 `n2` when `p2_head = true`)
-    /// returning [`HeadOutputV2`].
-    pub fn forward(&self, feats: &OmniNeckFeatures, input_hw: [usize; 2]) -> Result<HeadOutputV2> {
-        Ok(self.forward_with_cls_maps(feats, input_hw)?.0)
-    }
+    crate::short_fns!(pub fn forward(&self, feats: &OmniNeckFeatures, input_hw: [usize; 2]) -> Result<HeadOutputV2> => Ok(self.forward_with_cls_maps(feats, input_hw)?.0) => "Run detection head on `(n3, n4, n5)` (plus optional stride-4 `n2` when `p2_head = true`)\nreturning [`HeadOutputV2`].";);
 }
 
 impl Module for OmniDetectHead {
-    fn mode(&self) -> Option<&Mode> {
-        Some(&self.mode)
-    }
+    crate::short_fns!(fn mode(&self) -> Option<&Mode> => Some(&self.mode););
 
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         for (lvl, name) in self.levels.iter().zip(LEVEL_NAMES) {

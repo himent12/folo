@@ -24,35 +24,17 @@ const NEG_ONE_TO_ONE_LUT: [f32; 256] = {
     t
 };
 
-#[inline]
-fn rgb_row_to_neg_one_to_one(row: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32], flip_lr: bool) {
-    let w = r.len();
-    for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
-        let d = if flip_lr { w - 1 - x } else { x };
-        r[d] = NEG_ONE_TO_ONE_LUT[px[0] as usize];
-        g[d] = NEG_ONE_TO_ONE_LUT[px[1] as usize];
-        b[d] = NEG_ONE_TO_ONE_LUT[px[2] as usize];
+crate::short_fns! {
+    #[inline] fn rgb_row_to_neg_one_to_one(row: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32], flip_lr: bool) => { let w = r.len(); for (x, px) in row.as_chunks::<3>().0.iter().enumerate() { let d = if flip_lr { w - 1 - x } else { x }; r[d] = NEG_ONE_TO_ONE_LUT[px[0] as usize]; g[d] = NEG_ONE_TO_ONE_LUT[px[1] as usize]; b[d] = NEG_ONE_TO_ONE_LUT[px[2] as usize]; } };
+    #[inline] fn split_planes_mut<T>(dst: &mut [T], plane: usize) -> (&mut [T], &mut [T], &mut [T]) => { let (r, rest) = dst.split_at_mut(plane); let (g, b) = rest.split_at_mut(plane); (r, g, b) };
+}
+
+crate::pub_structs! {
+    pub(super) struct BuiltWindow {
+        pub(super) frames_f32: Vec<f32>, pub(super) frames_u8: Vec<u8>, pub(super) actions_discrete: Vec<u32>,
+        pub(super) actions_continuous: Vec<f32>, pub(super) rewards: Vec<f32>, pub(super) dones: Vec<u8>, pub(super) frame_mask: Vec<u8>,
+        pub(super) step_mask: Vec<u8>, pub(super) meta: WindowMeta, pub(super) frame_boxes: Option<Vec<Vec<FrameBox>>>,
     }
-}
-
-#[inline]
-fn split_planes_mut<T>(dst: &mut [T], plane: usize) -> (&mut [T], &mut [T], &mut [T]) {
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    (r, g, b)
-}
-
-pub(super) struct BuiltWindow {
-    pub(super) frames_f32: Vec<f32>,
-    pub(super) frames_u8: Vec<u8>,
-    pub(super) actions_discrete: Vec<u32>,
-    pub(super) actions_continuous: Vec<f32>,
-    pub(super) rewards: Vec<f32>,
-    pub(super) dones: Vec<u8>,
-    pub(super) frame_mask: Vec<u8>,
-    pub(super) step_mask: Vec<u8>,
-    pub(super) meta: WindowMeta,
-    pub(super) frame_boxes: Option<Vec<Vec<FrameBox>>>,
 }
 
 impl Shared {

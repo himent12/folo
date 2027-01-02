@@ -31,18 +31,12 @@ const FIRST: usize = 4096;
 /// After those, the place of every `MARK`th MCU is kept.
 const MARK: usize = 64;
 
-/// MCU rows that one thread decodes.
-pub(super) struct Band<const N: usize> {
-    part: Part,
-    start: Start<N>,
+crate::pub_structs! {
+    /// MCU rows that one thread decodes.
+    pub(super) struct Band<const N: usize> { part: Part, start: Start<N>, }
 }
 
-/// How many of `threads` threads a whole image is worth: 1 when it is small or has restart markers.
-pub(super) fn threads(frame: &Frame, stream: &Stream, threads: usize) -> usize {
-    let bytes = stream.ends.last().map_or(0, |&end| end);
-    let n = threads.min(MAX_THREADS).min(bytes / MIN_BYTES).min(frame.height as usize / MIN_ROWS);
-    if n < MIN_THREADS || frame.restart > 0 { 1 } else { n }
-}
+crate::short_fns!(pub(super) fn threads(frame: &Frame, stream: &Stream, threads: usize) -> usize => { let bytes = stream.ends.last().map_or(0, |&end| end); let n = threads.min(MAX_THREADS).min(bytes / MIN_BYTES).min(frame.height as usize / MIN_ROWS); if n < MIN_THREADS || frame.restart > 0 { 1 } else { n } } => "How many of `threads` threads a whole image is worth: 1 when it is small or has restart markers.";);
 
 /// Splits the image into bands for `n` threads. `None` when one thread has to decode it.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
@@ -92,32 +86,16 @@ pub(super) fn run<const N: usize, const H: usize, const V: usize>(
         .try_for_each(|(out, band)| scan.run(stream, &band.part, (band.part.rows[0], band.start), None, out))
 }
 
-/// The MCUs a reader sees that starts anywhere, and which are right once it is in step.
-struct Walk<const N: usize> {
-    /// Its first MCUs. The DC values count from the walk's start.
-    first: Vec<Start<N>>,
-    /// Its MCUs 0, `MARK`, `2 * MARK`, ...
-    marks: Vec<Start<N>>,
-    /// MCUs that start before the piece's end, and the one after them.
-    count: usize,
-    end: Start<N>,
+crate::pub_structs! {
+    /// The MCUs a reader sees that starts anywhere, and which are right once it is in step.
+    struct Walk<const N: usize> {
+        first: Vec<Start<N>> => "Its first MCUs. The DC values count from the walk's start.",
+        marks: Vec<Start<N>> => "Its MCUs 0, `MARK`, `2 * MARK`, ...",
+        count: usize => "MCUs that start before the piece's end, and the one after them.", end: Start<N>,
+    }
 }
 
-/// Steps over the MCU at `bits`, or returns `None` when there cannot be one.
-#[inline]
-#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-fn step<const N: usize, const H: usize, const V: usize>(
-    tables: &[(&Table, &Table); N],
-    bits: &mut Bits,
-    pred: &mut [i32; N],
-) -> Option<()> {
-    for (k, ((dc, ac), pred)) in tables.iter().zip(pred).enumerate() {
-        for _ in 0..if k == 0 { H * V } else { 1 } {
-            bits.skip(dc, ac, pred)?;
-        }
-    }
-    Some(())
-}
+crate::short_fns!(#[inline] #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")] fn step<const N: usize, const H: usize, const V: usize>( tables: &[(&Table, &Table); N], bits: &mut Bits, pred: &mut [i32; N], ) -> Option<()> => { for (k, ((dc, ac), pred)) in tables.iter().zip(pred).enumerate() { for _ in 0..if k == 0 { H * V } else { 1 } { bits.skip(dc, ac, pred)?; } } Some(()) } => "Steps over the MCU at `bits`, or returns `None` when there cannot be one.";);
 
 /// Walks from bit `from` until an MCU starts at bit `to` or later. `None` when nothing there looks like MCUs, or like
 /// more of them than the image has.

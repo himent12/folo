@@ -33,31 +33,17 @@ impl Gate {
         }
     }
 
-    fn advance(&self, done: usize) {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).1 = done;
-        self.cv.notify_all();
-    }
-
-    pub(super) fn shutdown(&self) {
-        let _st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        self.stop.store(true, Ordering::Release);
-        self.cv.notify_all();
+    crate::short_fns! {
+        fn advance(&self, done: usize) => { self.state.lock().unwrap_or_else(|p| p.into_inner()).1 = done; self.cv.notify_all(); };
+        pub(super) fn shutdown(&self) => { let _st = self.state.lock().unwrap_or_else(|p| p.into_inner()); self.stop.store(true, Ordering::Release); self.cv.notify_all(); };
     }
 }
 
-pub(super) enum SeqInner {
-    Sync {
-        shared: Arc<Shared>,
-        specs: Arc<Vec<WindowSpec>>,
-        epoch: u32,
-        next_batch: usize,
-        num_batches: usize,
-    },
-    Threads {
-        rx: Option<Receiver<Result<SequenceBatch>>>,
-        gate: Arc<Gate>,
-        threads: Vec<JoinHandle<()>>,
-    },
+crate::pub_enums! {
+    pub(super) enum SeqInner {
+        Sync { shared: Arc<Shared>, specs: Arc<Vec<WindowSpec>>, epoch: u32, next_batch: usize, num_batches: usize, },
+        Threads { rx: Option<Receiver<Result<SequenceBatch>>>, gate: Arc<Gate>, threads: Vec<JoinHandle<()>>, },
+    }
 }
 
 pub(super) fn spawn_seq(

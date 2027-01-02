@@ -22,11 +22,10 @@ const FRACTION_STREAM: u64 = 0x6672_6163_7469_6f6e;
 /// Longer class tables are cut short in messages.
 const SHOWN_CLASSES: usize = 20;
 
-/// Which classes of a dataset stay, and what they become.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClassMap {
-    to: Vec<Option<u32>>,
-    names: Vec<String>,
+crate::pub_structs! {
+    /// Which classes of a dataset stay, and what they become.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ClassMap { to: Vec<Option<u32>>, names: Vec<String>, }
 }
 
 impl ClassMap {
@@ -52,20 +51,10 @@ impl ClassMap {
         Ok(ClassMap { to, names })
     }
 
-    /// The names of the new classes.
-    pub fn names(&self) -> &[String] {
-        &self.names
-    }
-
-    /// The new id of class `old`; `None` when it is left out or unknown.
-    pub fn get(&self, old: u32) -> Option<u32> {
-        self.to.get(old as usize).copied().flatten()
-    }
-
-    /// This map and then `next`.
-    fn then(self, next: &ClassMap) -> ClassMap {
-        let to = self.to.into_iter().map(|new| new.and_then(|class| next.get(class))).collect();
-        ClassMap { to, names: next.names.clone() }
+    crate::short_fns! {
+        pub fn names(&self) -> &[String] => &self.names => "The names of the new classes.";
+        pub fn get(&self, old: u32) -> Option<u32> => self.to.get(old as usize).copied().flatten() => "The new id of class `old`; `None` when it is left out or unknown.";
+        fn then(self, next: &ClassMap) -> ClassMap => { let to = self.to.into_iter().map(|new| new.and_then(|class| next.get(class))).collect(); ClassMap { to, names: next.names.clone() } } => "This map and then `next`.";
     }
 
     /// The boxes of `image` that stay, with their new classes and their weights.
@@ -85,9 +74,7 @@ impl ClassMap {
         })
     }
 
-    fn is_identity(&self) -> bool {
-        self.to.iter().enumerate().all(|(old, new)| *new == Some(old as u32))
-    }
+    crate::short_fns!(fn is_identity(&self) -> bool => self.to.iter().enumerate().all(|(old, new)| *new == Some(old as u32)););
 }
 
 fn find_class(entry: &str, names: &[String]) -> Result<usize> {
@@ -117,29 +104,18 @@ fn find_class(entry: &str, names: &[String]) -> Result<usize> {
     }
 }
 
-struct Labels {
-    boxes: Vec<BBox>,
-    weights: Option<Vec<f32>>,
-}
-
-/// A part of a [`Dataset`]. See the module docs.
-pub struct DatasetView {
-    base: Arc<dyn Dataset>,
-    /// Images of `base` in the view; `None` for all of them.
-    images: Option<Vec<u32>>,
-    classes: Vec<String>,
-    /// From the classes of `base`, when they change.
-    map: Option<ClassMap>,
-    /// The labels of each image in the view, when they differ from those of `base`.
-    labels: Option<Vec<Labels>>,
+crate::pub_structs! {
+    struct Labels { boxes: Vec<BBox>, weights: Option<Vec<f32>>, }
+    /// A part of a [`Dataset`]. See the module docs.
+    pub struct DatasetView {
+        base: Arc<dyn Dataset>, images: Option<Vec<u32>> => "Images of `base` in the view; `None` for all of them.", classes: Vec<String>,
+        map: Option<ClassMap> => "From the classes of `base`, when they change.",
+        labels: Option<Vec<Labels>> => "The labels of each image in the view, when they differ from those of `base`.",
+    }
 }
 
 impl DatasetView {
-    /// All of `base`.
-    pub fn new(base: Arc<dyn Dataset>) -> Self {
-        let classes = base.class_names().to_vec();
-        DatasetView { base, images: None, classes, map: None, labels: None }
-    }
+    crate::short_fns!(pub fn new(base: Arc<dyn Dataset>) -> Self => { let classes = base.class_names().to_vec(); DatasetView { base, images: None, classes, map: None, labels: None } } => "All of `base`.";);
 
     /// Keeps `fraction` of the images (rounded, at least one), in their order. `seed` alone chooses them, and a smaller
     /// fraction keeps a subset of what a larger one keeps.
@@ -185,19 +161,14 @@ impl DatasetView {
         Ok(self)
     }
 
-    fn base_index(&self, index: usize) -> usize {
-        self.images.as_ref().map_or(index, |images| images[index] as usize)
-    }
-
-    fn known(&self, index: usize) -> Option<usize> {
-        (index < self.len()).then(|| self.base_index(index))
+    crate::short_fns! {
+        fn base_index(&self, index: usize) -> usize => self.images.as_ref().map_or(index, |images| images[index] as usize);
+        fn known(&self, index: usize) -> Option<usize> => (index < self.len()).then(|| self.base_index(index));
     }
 }
 
 impl Dataset for DatasetView {
-    fn len(&self) -> usize {
-        self.images.as_ref().map_or_else(|| self.base.len(), Vec::len)
-    }
+    crate::short_fns!(fn len(&self) -> usize => self.images.as_ref().map_or_else(|| self.base.len(), Vec::len););
     fn get(&self, index: usize) -> Result<Sample> {
         let base = self.known(index).ok_or(DataError::OutOfRange { index, len: self.len() })?;
         let mut sample = self.base.get(base)?;
@@ -208,35 +179,15 @@ impl Dataset for DatasetView {
         }
         Ok(sample)
     }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        match &self.labels {
-            Some(labels) => &labels[index].boxes,
-            None => self.base.boxes(self.base_index(index)),
-        }
-    }
-    fn weights(&self, index: usize) -> Option<&[f32]> {
-        match &self.labels {
-            Some(labels) => labels[index].weights.as_deref(),
-            None => self.base.weights(self.base_index(index)),
-        }
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
-    fn split(&self) -> Split {
-        self.base.split()
-    }
-    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
-        self.base.image_size(self.known(index)?)
-    }
-    fn image_path(&self, index: usize) -> Option<&Path> {
-        self.base.image_path(self.known(index)?)
-    }
-    fn encoded_image(&self, index: usize) -> Option<&Path> {
-        self.base.encoded_image(self.known(index)?)
-    }
-    fn file_log(&self) -> Option<&Arc<FileLog>> {
-        self.base.file_log()
+    crate::short_fns! {
+        fn boxes(&self, index: usize) -> &[BBox] => { match &self.labels { Some(labels) => &labels[index].boxes, None => self.base.boxes(self.base_index(index)), } };
+        fn weights(&self, index: usize) -> Option<&[f32]> => { match &self.labels { Some(labels) => labels[index].weights.as_deref(), None => self.base.weights(self.base_index(index)), } };
+        fn class_names(&self) -> &[String] => &self.classes;
+        fn split(&self) -> Split => self.base.split();
+        fn image_size(&self, index: usize) -> Option<(u32, u32)> => self.base.image_size(self.known(index)?);
+        fn image_path(&self, index: usize) -> Option<&Path> => self.base.image_path(self.known(index)?);
+        fn encoded_image(&self, index: usize) -> Option<&Path> => self.base.encoded_image(self.known(index)?);
+        fn file_log(&self) -> Option<&Arc<FileLog>> => self.base.file_log();
     }
 }
 
@@ -263,9 +214,7 @@ mod tests {
         })
     }
 
-    fn widths(ds: &dyn Dataset) -> Vec<u32> {
-        (0..ds.len()).map(|i| ds.image_size(i).unwrap().0 - 16).collect()
-    }
+    crate::short_fns!(fn widths(ds: &dyn Dataset) -> Vec<u32> => (0..ds.len()).map(|i| ds.image_size(i).unwrap().0 - 16).collect(););
 
     #[test]
     fn class_map_relabel_single_cls_and_errors() {

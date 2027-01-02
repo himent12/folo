@@ -10,10 +10,7 @@ use crate::world::env::{bounce_in_bounds, dist2, nearest_aabb_face_f32, nearest_
 use crate::world::types::{DoneFlag, event};
 use std::f32::consts::{PI, TAU};
 
-#[inline]
-fn find_contact_rule<'a>(spec: &'a ProceduralEnvSpec, cls: &str) -> Option<&'a ProceduralContactRule> {
-    spec.rules.contacts.iter().find(|c| c.with_class == cls)
-}
+crate::short_fns!(#[inline] fn find_contact_rule<'a>(spec: &'a ProceduralEnvSpec, cls: &str) -> Option<&'a ProceduralContactRule> => spec.rules.contacts.iter().find(|c| c.with_class == cls););
 
 pub(crate) fn step_entities(state: &mut SimState, spec: &ProceduralEnvSpec) {
     let (px, py) = (state.player_x, state.player_y);
@@ -246,66 +243,24 @@ fn bounce_player_entity(state: &mut SimState, ei: usize, pr: f32, er: f32, entit
     }
 }
 
-pub(crate) fn rotate_unit(v: &mut [f32; 2], radians: f32) {
-    if radians.abs() <= 1e-7 {
-        return;
-    }
-    let (s, c) = math::sin_cos(radians);
-    let (nx, ny) = (v[0] * c - v[1] * s, v[0] * s + v[1] * c);
-    let len = (nx * nx + ny * ny).sqrt().max(1e-6);
-    *v = [nx / len, ny / len];
+crate::short_fns! {
+    pub(crate) fn rotate_unit(v: &mut [f32; 2], radians: f32) => { if radians.abs() <= 1e-7 { return; } let (s, c) = math::sin_cos(radians); let (nx, ny) = (v[0] * c - v[1] * s, v[0] * s + v[1] * c); let len = (nx * nx + ny * ny).sqrt().max(1e-6); *v = [nx / len, ny / len]; };
+    pub(crate) fn clamp_speed(vx: &mut f32, vy: &mut f32, max_spd: f32) => { let mag = (*vx * *vx + *vy * *vy).sqrt(); if mag > max_spd && mag > 1e-6 { let s = max_spd / mag; (*vx, *vy) = (*vx * s, *vy * s); } };
+    fn update_facing(facing: &mut [f32; 2], vx: f32, vy: f32) => { let mag = (vx * vx + vy * vy).sqrt(); if mag > 1e-5 { *facing = [vx / mag, vy / mag]; } };
+    pub(crate) fn resolve_solid_walls( x: &mut f32, y: &mut f32, vx: &mut f32, vy: &mut f32, r: f32, walls: &[ProceduralWall], ) => { for w in walls.iter().filter(|w| w.solid) { resolve_circle_wall(x, y, vx, vy, r, w); } };
+    fn advance_bounce_entity(e: &mut super::sim::SimEntity, r: f32, walls: &[ProceduralWall]) => { (e.x, e.y) = (e.x + e.vx, e.y + e.vy); bounce_in_bounds(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, [0.0, 0.0, 1.0, 1.0], 1.0); for w in walls.iter().filter(|w| w.solid) { bounce_circle_wall(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, w); } update_facing(&mut e.facing, e.vx, e.vy); };
 }
 
-pub(crate) fn clamp_speed(vx: &mut f32, vy: &mut f32, max_spd: f32) {
-    let mag = (*vx * *vx + *vy * *vy).sqrt();
-    if mag > max_spd && mag > 1e-6 {
-        let s = max_spd / mag;
-        (*vx, *vy) = (*vx * s, *vy * s);
-    }
-}
-
-fn update_facing(facing: &mut [f32; 2], vx: f32, vy: f32) {
-    let mag = (vx * vx + vy * vy).sqrt();
-    if mag > 1e-5 {
-        *facing = [vx / mag, vy / mag];
+crate::pub_structs! {
+    /// Result of a continuous swept circle-vs-AABB intersection over `t in [0.0, 1.0]`.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct SweptWallHit {
+        pub t: f64 => "Earliest entry fraction along the displacement segment in `[0.0, 1.0]`.",
+        pub nx: f32 => "Outward unit normal at the contact point (pointing from wall toward circle center).", pub ny: f32,
     }
 }
 
-pub(crate) fn resolve_solid_walls(
-    x: &mut f32,
-    y: &mut f32,
-    vx: &mut f32,
-    vy: &mut f32,
-    r: f32,
-    walls: &[ProceduralWall],
-) {
-    for w in walls.iter().filter(|w| w.solid) {
-        resolve_circle_wall(x, y, vx, vy, r, w);
-    }
-}
-
-fn advance_bounce_entity(e: &mut super::sim::SimEntity, r: f32, walls: &[ProceduralWall]) {
-    (e.x, e.y) = (e.x + e.vx, e.y + e.vy);
-    bounce_in_bounds(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, [0.0, 0.0, 1.0, 1.0], 1.0);
-    for w in walls.iter().filter(|w| w.solid) {
-        bounce_circle_wall(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, w);
-    }
-    update_facing(&mut e.facing, e.vx, e.vy);
-}
-
-/// Result of a continuous swept circle-vs-AABB intersection over `t in [0.0, 1.0]`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SweptWallHit {
-    /// Earliest entry fraction along the displacement segment in `[0.0, 1.0]`.
-    pub t: f64,
-    /// Outward unit normal at the contact point (pointing from wall toward circle center).
-    pub nx: f32,
-    pub ny: f32,
-}
-
-pub(crate) fn circle_hits_wall(cx: f32, cy: f32, r: f32, w: &ProceduralWall) -> bool {
-    dist2(cx, cy, cx.clamp(w.x, w.x + w.w), cy.clamp(w.y, w.y + w.h)) < r * r
-}
+crate::short_fns!(pub(crate) fn circle_hits_wall(cx: f32, cy: f32, r: f32, w: &ProceduralWall) -> bool => dist2(cx, cy, cx.clamp(w.x, w.x + w.w), cy.clamp(w.y, w.y + w.h)) < r * r;);
 
 /// Exact, deterministic, zero-`libm` swept circle-vs-AABB intersection over `t in [0.0, 1.0]`.
 ///
@@ -350,35 +305,9 @@ pub(crate) fn swept_circle_wall(
     Some(SweptWallHit { t, nx, ny })
 }
 
-#[inline]
-fn axis_slab(p0: f64, dp: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
-    if dp == 0.0 {
-        (p0 > a0 && p0 < a1).then_some((f64::NEG_INFINITY, f64::INFINITY))
-    } else {
-        let (t0, t1) = ((a0 - p0) / dp, (a1 - p0) / dp);
-        Some(if t0 <= t1 { (t0, t1) } else { (t1, t0) })
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn segment_open_aabb(
-    x0: f64,
-    y0: f64,
-    dx: f64,
-    dy: f64,
-    ax0: f64,
-    ay0: f64,
-    ax1: f64,
-    ay1: f64,
-) -> Option<f64> {
-    let (tx0, tx1) = axis_slab(x0, dx, ax0, ax1)?;
-    let (ty0, ty1) = axis_slab(y0, dy, ay0, ay1)?;
-    let (t_enter, t_exit) = (tx0.max(ty0), tx1.min(ty1));
-    (t_enter < t_exit
-        && t_exit > 0.0
-        && t_enter < 1.0
-        && !(t_enter.is_finite() && t_exit.is_finite() && (t_exit - t_enter) <= 1e-13))
-        .then(|| t_enter.max(0.0))
+crate::short_fns! {
+    #[inline] fn axis_slab(p0: f64, dp: f64, a0: f64, a1: f64) -> Option<(f64, f64)> => { if dp == 0.0 { (p0 > a0 && p0 < a1).then_some((f64::NEG_INFINITY, f64::INFINITY)) } else { let (t0, t1) = ((a0 - p0) / dp, (a1 - p0) / dp); Some(if t0 <= t1 { (t0, t1) } else { (t1, t0) }) } };
+    #[allow(clippy::too_many_arguments)] fn segment_open_aabb( x0: f64, y0: f64, dx: f64, dy: f64, ax0: f64, ay0: f64, ax1: f64, ay1: f64, ) -> Option<f64> => { let (tx0, tx1) = axis_slab(x0, dx, ax0, ax1)?; let (ty0, ty1) = axis_slab(y0, dy, ay0, ay1)?; let (t_enter, t_exit) = (tx0.max(ty0), tx1.min(ty1)); (t_enter < t_exit && t_exit > 0.0 && t_enter < 1.0 && !(t_enter.is_finite() && t_exit.is_finite() && (t_exit - t_enter) <= 1e-13)) .then(|| t_enter.max(0.0)) };
 }
 
 fn segment_open_disc(x0: f64, y0: f64, dx: f64, dy: f64, cx: f64, cy: f64, r: f64) -> Option<f64> {
@@ -447,25 +376,7 @@ pub(crate) fn push_circle_outside_wall(
     }
 }
 
-pub(crate) fn resolve_circle_wall(
-    cx: &mut f32,
-    cy: &mut f32,
-    vx: &mut f32,
-    vy: &mut f32,
-    r: f32,
-    w: &ProceduralWall,
-) -> bool {
-    if !circle_hits_wall(*cx, *cy, r, w) {
-        return false;
-    }
-    let (nx, ny) = push_circle_outside_wall(cx, cy, r, w, 1e-4, (0.0, 1.0));
-    (*cx, *cy) = (cx.clamp(r, 1.0 - r), cy.clamp(r, 1.0 - r));
-    let vn = *vx * nx + *vy * ny;
-    if vn < 0.0 {
-        (*vx, *vy) = (*vx - vn * nx, *vy - vn * ny);
-    }
-    true
-}
+crate::short_fns!(pub(crate) fn resolve_circle_wall( cx: &mut f32, cy: &mut f32, vx: &mut f32, vy: &mut f32, r: f32, w: &ProceduralWall, ) -> bool => { if !circle_hits_wall(*cx, *cy, r, w) { return false; } let (nx, ny) = push_circle_outside_wall(cx, cy, r, w, 1e-4, (0.0, 1.0)); (*cx, *cy) = (cx.clamp(r, 1.0 - r), cy.clamp(r, 1.0 - r)); let vn = *vx * nx + *vy * ny; if vn < 0.0 { (*vx, *vy) = (*vx - vn * nx, *vy - vn * ny); } true };);
 
 fn bounce_circle_wall(cx: &mut f32, cy: &mut f32, vx: &mut f32, vy: &mut f32, r: f32, w: &ProceduralWall) {
     let (old_vx, old_vy) = (*vx, *vy);

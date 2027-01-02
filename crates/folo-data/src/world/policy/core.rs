@@ -35,12 +35,7 @@ pub(super) fn arena_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     }
 }
 
-pub(super) fn breakout_expert(space: &ActionSpace, info: &StepInfo) -> Action {
-    let (Some(paddle), Some(ball)) = (find_active(info, "paddle"), find_active(info, "ball")) else {
-        return space.default_action();
-    };
-    paddle_1d_action(space, (ball.x + ball.vx * 1.5) - paddle.x, paddle.radius.max(4.0), paddle.radius * 0.25)
-}
+crate::short_fns!(pub(super) fn breakout_expert(space: &ActionSpace, info: &StepInfo) -> Action => { let (Some(paddle), Some(ball)) = (find_active(info, "paddle"), find_active(info, "ball")) else { return space.default_action(); }; paddle_1d_action(space, (ball.x + ball.vx * 1.5) - paddle.x, paddle.radius.max(4.0), paddle.radius * 0.25) };);
 
 pub(super) fn drive_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     let (Some(car), Some(gate)) = (find_active(info, "car"), find_active(info, "checkpoint")) else {

@@ -119,41 +119,12 @@ impl RandAugmentConfig {
 pub struct RandAugment(RandAugmentConfig);
 
 impl RandAugment {
-    /// Checks `config` ([`RandAugmentConfig::validate`]).
-    pub fn new(config: RandAugmentConfig) -> Result<Self> {
-        config.validate()?;
-        Ok(RandAugment(config))
-    }
-
-    /// The settings.
-    pub fn config(&self) -> &RandAugmentConfig {
-        &self.0
-    }
-
-    /// Picks one operation. This takes four numbers from `rng` whatever it picks, so what follows for an image depends
-    /// neither on its size nor on the operations before.
-    pub fn draw(&self, rng: &mut Rng) -> RandAugmentStep {
-        RandAugmentStep {
-            op: self.0.ops[rng.below(self.0.ops.len())],
-            magnitude: self.0.magnitude,
-            negative: rng.below(2) == 1,
-            center: [rng.f32(), rng.f32()],
-        }
-    }
-
-    /// Applies `num_ops` random operations to `image`, whose size stays the same.
-    pub fn apply(&self, image: &mut Image, rng: &mut Rng) {
-        for _ in 0..self.0.num_ops {
-            self.draw(rng).apply(image, self.0.fill);
-        }
-    }
-
-    /// [`RandAugment::apply`] to an image with boxes: the same pixels, and boxes that follow their objects
-    /// ([`RandAugmentStep::apply_sample`]).
-    pub fn apply_sample(&self, sample: &mut Sample, filter: &BoxFilter, rng: &mut Rng) {
-        for _ in 0..self.0.num_ops {
-            self.draw(rng).apply_sample(sample, self.0.fill, filter);
-        }
+    crate::short_fns! {
+        pub fn new(config: RandAugmentConfig) -> Result<Self> => { config.validate()?; Ok(RandAugment(config)) } => "Checks `config` ([`RandAugmentConfig::validate`]).";
+        pub fn config(&self) -> &RandAugmentConfig => &self.0 => "The settings.";
+        pub fn draw(&self, rng: &mut Rng) -> RandAugmentStep => { RandAugmentStep { op: self.0.ops[rng.below(self.0.ops.len())], magnitude: self.0.magnitude, negative: rng.below(2) == 1, center: [rng.f32(), rng.f32()], } } => "Picks one operation. This takes four numbers from `rng` whatever it picks, so what follows for an image depends\nneither on its size nor on the operations before.";
+        pub fn apply(&self, image: &mut Image, rng: &mut Rng) => { for _ in 0..self.0.num_ops { self.draw(rng).apply(image, self.0.fill); } } => "Applies `num_ops` random operations to `image`, whose size stays the same.";
+        pub fn apply_sample(&self, sample: &mut Sample, filter: &BoxFilter, rng: &mut Rng) => { for _ in 0..self.0.num_ops { self.draw(rng).apply_sample(sample, self.0.fill, filter); } } => "[`RandAugment::apply`] to an image with boxes: the same pixels, and boxes that follow their objects\n([`RandAugmentStep::apply_sample`]).";
     }
 }
 
@@ -212,11 +183,7 @@ impl RandAugmentStep {
         }
     }
 
-    /// The strength of an operation that reaches `most`, with its direction.
-    fn signed(&self, most: f64) -> f64 {
-        let strength = most * f64::from(self.magnitude.min(MAX_MAGNITUDE)) / f64::from(MAX_MAGNITUDE);
-        if self.negative { -strength } else { strength }
-    }
+    crate::short_fns!(fn signed(&self, most: f64) -> f64 => { let strength = most * f64::from(self.magnitude.min(MAX_MAGNITUDE)) / f64::from(MAX_MAGNITUDE); if self.negative { -strength } else { strength } } => "The strength of an operation that reaches `most`, with its direction.";);
 
     /// Where the operation moves the pixels of a `w x h` image, unless it leaves them in place.
     fn motion(&self, w: u32, h: u32) -> Option<Affine> {

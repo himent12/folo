@@ -6,42 +6,26 @@ use std::ops::Range;
 /// Largest decoded size taken here, the allocation limit `image` applies by default.
 const MAX_RGB_BYTES: u64 = 512 << 20;
 
-/// Chroma layout of a [`Frame`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Sampling {
-    Grey,
-    S444,
-    S422,
-    S420,
+crate::pub_enums! {
+    /// Chroma layout of a [`Frame`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Sampling { Grey, S444, S422, S420, }
 }
 
-/// One colour component's tables.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Component {
-    pub quant: usize,
-    pub dc: usize,
-    pub ac: usize,
-}
-
-/// The headers of a baseline JPEG that `image` decodes without an error, whatever its entropy-coded data holds.
-#[derive(Clone, Debug)]
-pub(crate) struct Frame {
-    /// Width as stored, before EXIF orientation.
-    pub width: u32,
-    /// Height as stored, before EXIF orientation.
-    pub height: u32,
-    /// EXIF orientation, 1 when absent.
-    pub orientation: u8,
-    pub(super) sampling: Sampling,
-    pub(super) comps: [Component; 3],
-    /// Offsets of the 64 zigzag bytes of each quantisation table.
-    pub(super) quant: [Option<usize>; 4],
-    /// Offsets of the 16 code counts (the symbols follow) of the `[DC, AC]` Huffman tables.
-    pub(super) huffman: [[Option<usize>; 4]; 2],
-    /// MCUs between restart markers, 0 for none.
-    pub(super) restart: usize,
-    /// The entropy-coded bytes, up to the end-of-image marker.
-    pub(super) scan: Range<usize>,
+crate::pub_structs! {
+    /// One colour component's tables.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Component { pub quant: usize, pub dc: usize, pub ac: usize, }
+    /// The headers of a baseline JPEG that `image` decodes without an error, whatever its entropy-coded data holds.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Frame {
+        pub width: u32 => "Width as stored, before EXIF orientation.", pub height: u32 => "Height as stored, before EXIF orientation.",
+        pub orientation: u8 => "EXIF orientation, 1 when absent.", pub(super) sampling: Sampling, pub(super) comps: [Component; 3],
+        pub(super) quant: [Option<usize>; 4] => "Offsets of the 64 zigzag bytes of each quantisation table.",
+        pub(super) huffman: [[Option<usize>; 4]; 2] => "Offsets of the 16 code counts (the symbols follow) of the `[DC, AC]` Huffman tables.",
+        pub(super) restart: usize => "MCUs between restart markers, 0 for none.",
+        pub(super) scan: Range<usize> => "The entropy-coded bytes, up to the end-of-image marker.",
+    }
 }
 
 impl Frame {
@@ -113,28 +97,10 @@ impl Frame {
         Some(frame)
     }
 
-    /// Size `[width, height]` after EXIF orientation.
-    pub(crate) fn upright_size(&self) -> [u32; 2] {
-        if (5..=8).contains(&self.orientation) {
-            [self.height, self.width]
-        } else {
-            [self.width, self.height]
-        }
-    }
-
-    pub(super) fn components(&self) -> usize {
-        if self.sampling == Sampling::Grey { 1 } else { 3 }
-    }
-
-    /// Restart markers of a complete scan: one between every two intervals.
-    fn restart_markers(&self) -> usize {
-        let (h, v) = match self.sampling {
-            Sampling::Grey | Sampling::S444 => (8, 8),
-            Sampling::S422 => (16, 8),
-            Sampling::S420 => (16, 16),
-        };
-        let mcus = self.width.div_ceil(h) as usize * self.height.div_ceil(v) as usize;
-        (mcus - 1).checked_div(self.restart).unwrap_or(0)
+    crate::short_fns! {
+        pub(crate) fn upright_size(&self) -> [u32; 2] => { if (5..=8).contains(&self.orientation) { [self.height, self.width] } else { [self.width, self.height] } } => "Size `[width, height]` after EXIF orientation.";
+        pub(super) fn components(&self) -> usize => { if self.sampling == Sampling::Grey { 1 } else { 3 } };
+        fn restart_markers(&self) -> usize => { let (h, v) = match self.sampling { Sampling::Grey | Sampling::S444 => (8, 8), Sampling::S422 => (16, 8), Sampling::S420 => (16, 16), }; let mcus = self.width.div_ceil(h) as usize * self.height.div_ceil(v) as usize; (mcus - 1).checked_div(self.restart).unwrap_or(0) } => "Restart markers of a complete scan: one between every two intervals.";
     }
 
     /// Reads the frame header and returns its component table (`id, sampling, quantisation table` each).

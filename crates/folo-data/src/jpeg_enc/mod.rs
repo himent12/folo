@@ -31,23 +31,16 @@ const BLOCK_BYTES: usize = 208;
 /// above the length of both in the low 5 bits.
 type Codes = [u32; 256];
 
-/// All that depends on the quality alone: the header up to the scan, and the tables it declares for luma and chroma.
-struct Format {
-    header: Vec<u8>,
-    /// Where the header holds the height and the width.
-    size_at: usize,
-    quantizers: [Quantizer; 2],
-    dc: [Codes; 2],
-    ac: [Codes; 2],
+crate::pub_structs! {
+    /// All that depends on the quality alone: the header up to the scan, and the tables it declares for luma and chroma.
+    struct Format {
+        header: Vec<u8>, size_at: usize => "Where the header holds the height and the width.", quantizers: [Quantizer; 2], dc: [Codes; 2],
+        ac: [Codes; 2],
+    }
 }
 
 impl Format {
-    /// The format of a `quality` from 1 to 100, made once.
-    fn get(quality: u8) -> Option<&'static Format> {
-        static FORMATS: [OnceLock<Option<Box<Format>>>; 100] = [const { OnceLock::new() }; 100];
-        let slot = FORMATS.get(usize::from(quality).checked_sub(1)?)?;
-        slot.get_or_init(|| Self::new(quality).map(Box::new)).as_deref()
-    }
+    crate::short_fns!(fn get(quality: u8) -> Option<&'static Format> => { static FORMATS: [OnceLock<Option<Box<Format>>>; 100] = [const { OnceLock::new() }; 100]; let slot = FORMATS.get(usize::from(quality).checked_sub(1)?)?; slot.get_or_init(|| Self::new(quality).map(Box::new)).as_deref() } => "The format of a `quality` from 1 to 100, made once.";);
 
     /// Reads the tables of a small file that `image` writes.
     fn new(quality: u8) -> Option<Self> {
@@ -121,20 +114,11 @@ fn read_codes(table: &[u8], codes: &mut Codes) -> Option<()> {
     symbols.next().is_none().then_some(())
 }
 
-/// Packed RGB rows, `stride` bytes each.
-struct Pixels<'a> {
-    rgb: &'a [u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-}
-
-/// The coded blocks of some rows: whole bytes, without the zero that follows each `0xFF` in a file, and the last
-/// `spare` (fewer than 8) bits at the top of `pending`.
-struct Band {
-    bytes: Vec<u8>,
-    pending: u64,
-    spare: u32,
+crate::pub_structs! {
+    /// Packed RGB rows, `stride` bytes each.
+    struct Pixels<'a> { rgb: &'a [u8], width: usize, height: usize, stride: usize, }
+    #[doc = "The coded blocks of some rows: whole bytes, without the zero that follows each `0xFF` in a file, and the last\n`spare` (fewer than 8) bits at the top of `pending`."]
+    struct Band { bytes: Vec<u8>, pending: u64, spare: u32, }
 }
 
 impl Pixels<'_> {
@@ -197,14 +181,12 @@ impl Pixels<'_> {
     }
 }
 
-/// A bit string being written to memory.
-struct Bits {
-    /// Where the next byte goes.
-    at: *mut u8,
-    /// Bits not written yet, from the top. Zeros follow them.
-    pending: u64,
-    /// How many those are, fewer than 8.
-    len: u32,
+crate::pub_structs! {
+    /// A bit string being written to memory.
+    struct Bits {
+        at: *mut u8 => "Where the next byte goes.", pending: u64 => "Bits not written yet, from the top. Zeros follow them.",
+        len: u32 => "How many those are, fewer than 8.",
+    }
 }
 
 impl Bits {
@@ -259,21 +241,13 @@ impl Bits {
     }
 }
 
-/// The scan of a file: bits in reading order, with a zero after each byte that is `0xFF`.
-struct Scan {
-    file: Vec<u8>,
-    /// The last `len` (fewer than 8) bits, at the bottom.
-    pending: u64,
-    len: u32,
+crate::pub_structs! {
+    /// The scan of a file: bits in reading order, with a zero after each byte that is `0xFF`.
+    struct Scan { file: Vec<u8>, pending: u64 => "The last `len` (fewer than 8) bits, at the bottom.", len: u32, }
 }
 
 impl Scan {
-    fn byte(&mut self, b: u8) {
-        self.file.push(b);
-        if b == 0xFF {
-            self.file.push(0);
-        }
-    }
+    crate::short_fns!(fn byte(&mut self, b: u8) => { self.file.push(b); if b == 0xFF { self.file.push(0); } };);
 
     /// Appends the top `n` bits of `bits`, a multiple of 8 for a full run of bytes. The others are zero.
     #[inline]
@@ -296,35 +270,13 @@ impl Scan {
         self.pending = if self.len == 0 { 0 } else { word << (total - self.len) >> (64 - self.len) };
     }
 
-    fn band(&mut self, band: &Band) {
-        let (words, rest) = band.bytes.as_chunks();
-        for &word in words {
-            self.bits(u64::from_be_bytes(word), 64);
-        }
-        rest.iter().for_each(|&b| self.bits(u64::from(b) << 56, 8));
-        self.bits(band.pending, band.spare);
-    }
-
-    /// Fills the last byte with ones and ends the file.
-    fn finish(mut self) -> Vec<u8> {
-        if self.len > 0 {
-            self.byte(((self.pending as u32) << (8 - self.len)) as u8 | 0xFF >> self.len);
-        }
-        self.file.extend_from_slice(&[0xFF, 0xD9]);
-        self.file
+    crate::short_fns! {
+        fn band(&mut self, band: &Band) => { let (words, rest) = band.bytes.as_chunks(); for &word in words { self.bits(u64::from_be_bytes(word), 64); } rest.iter().for_each(|&b| self.bits(u64::from(b) << 56, 8)); self.bits(band.pending, band.spare); };
+        fn finish(mut self) -> Vec<u8> => { if self.len > 0 { self.byte(((self.pending as u32) << (8 - self.len)) as u8 | 0xFF >> self.len); } self.file.extend_from_slice(&[0xFF, 0xD9]); self.file } => "Fills the last byte with ones and ends the file.";
     }
 }
 
-/// Whether this CPU has the instructions [`encode`] needs.
-fn supported() -> bool {
-    static CPU: OnceLock<bool> = OnceLock::new();
-    *CPU.get_or_init(|| {
-        std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
-    })
-}
+crate::short_fns!(fn supported() -> bool => { static CPU: OnceLock<bool> = OnceLock::new(); *CPU.get_or_init(|| { std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("lzcnt") }) } => "Whether this CPU has the instructions [`encode`] needs.";);
 
 /// A baseline 4:4:4 JPEG of packed `rgb` rows, or `None` when `image` has to write it, or to say what is wrong.
 pub(crate) fn encode(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {

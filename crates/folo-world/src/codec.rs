@@ -59,48 +59,17 @@ pub struct PixelIdentityCodec;
 /// Shared static instance of [`PixelIdentityCodec`].
 pub static PIXEL_IDENTITY_CODEC: PixelIdentityCodec = PixelIdentityCodec;
 
-fn check_rgb_4d(t: &Tensor, op: &str) -> Result<()> {
-    invalid_if!(
-        !t.dtype().is_float(),
-        "PixelIdentityCodec::{op}: expected float tensor, got {:?}",
-        t.dtype()
-    );
-    let (_, c, _, _) = expect_dims!(t, dims4, "PixelIdentityCodec::{op}: expected [B, 3, H, W]")?;
-    invalid_if!(c != 3, "PixelIdentityCodec::{op}: expected 3 channels, got {c}");
-    Ok(())
-}
+crate::short_fns!(fn check_rgb_4d(t: &Tensor, op: &str) -> Result<()> => { invalid_if!( !t.dtype().is_float(), "PixelIdentityCodec::{op}: expected float tensor, got {:?}", t.dtype() ); let (_, c, _, _) = expect_dims!(t, dims4, "PixelIdentityCodec::{op}: expected [B, 3, H, W]")?; invalid_if!(c != 3, "PixelIdentityCodec::{op}: expected 3 channels, got {c}"); Ok(()) };);
 
 impl SpatialCodec for PixelIdentityCodec {
-    fn latent_channels(&self) -> usize {
-        3
-    }
-
-    fn spatial_downsample(&self) -> usize {
-        1
-    }
-
-    fn is_pixel_identity(&self) -> bool {
-        true
-    }
-
-    fn encode(&self, pixels: &Tensor) -> Result<Tensor> {
-        check_rgb_4d(pixels, "encode")?;
-        Ok(pixels.mul_scalar(2.0)?.sub_scalar(1.0)?)
-    }
-
-    fn encode_neg_one(&self, pixels_neg_one: &Tensor) -> Result<Tensor> {
-        check_rgb_4d(pixels_neg_one, "encode_neg_one")?;
-        Ok(pixels_neg_one.clone())
-    }
-
-    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
-        check_rgb_4d(latents, "decode")?;
-        Ok(latents.clamp(-1.0, 1.0)?.add_scalar(1.0)?.mul_scalar(0.5)?)
-    }
-
-    fn decode_neg_one(&self, latents: &Tensor) -> Result<Tensor> {
-        check_rgb_4d(latents, "decode_neg_one")?;
-        Ok(latents.clamp(-1.0, 1.0)?)
+    crate::short_fns! {
+        fn latent_channels(&self) -> usize => 3;
+        fn spatial_downsample(&self) -> usize => 1;
+        fn is_pixel_identity(&self) -> bool => true;
+        fn encode(&self, pixels: &Tensor) -> Result<Tensor> => { check_rgb_4d(pixels, "encode")?; Ok(pixels.mul_scalar(2.0)?.sub_scalar(1.0)?) };
+        fn encode_neg_one(&self, pixels_neg_one: &Tensor) -> Result<Tensor> => { check_rgb_4d(pixels_neg_one, "encode_neg_one")?; Ok(pixels_neg_one.clone()) };
+        fn decode(&self, latents: &Tensor) -> Result<Tensor> => { check_rgb_4d(latents, "decode")?; Ok(latents.clamp(-1.0, 1.0)?.add_scalar(1.0)?.mul_scalar(0.5)?) };
+        fn decode_neg_one(&self, latents: &Tensor) -> Result<Tensor> => { check_rgb_4d(latents, "decode_neg_one")?; Ok(latents.clamp(-1.0, 1.0)?) };
     }
 }
 
@@ -117,23 +86,10 @@ pub const U8_TO_NEG_ONE_ONE: [f32; 256] = {
     t
 };
 
-#[inline]
-pub(crate) fn to_device_if_needed(t: Tensor, device: Device) -> Result<Tensor> {
-    Ok(if t.device() == device { t } else { t.to_device(device)? })
-}
-
-#[inline]
-pub(crate) fn to_device_dtype(mut t: Tensor, device: Device, dtype: DType) -> Result<Tensor> {
-    if t.dtype() != dtype {
-        t = t.to_dtype(dtype)?;
-    }
-    to_device_if_needed(t, device)
-}
-
-#[inline]
-pub(crate) fn tensor_to_cpu_f32(t: &Tensor) -> Result<Vec<f32>> {
-    let f32_t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
-    Ok(f32_t.to_vec::<f32>()?)
+crate::short_fns! {
+    #[inline] pub(crate) fn to_device_if_needed(t: Tensor, device: Device) -> Result<Tensor> => Ok(if t.device() == device { t } else { t.to_device(device)? });
+    #[inline] pub(crate) fn to_device_dtype(mut t: Tensor, device: Device, dtype: DType) -> Result<Tensor> => { if t.dtype() != dtype { t = t.to_dtype(dtype)?; } to_device_if_needed(t, device) };
+    #[inline] pub(crate) fn tensor_to_cpu_f32(t: &Tensor) -> Result<Vec<f32>> => { let f32_t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? }; Ok(f32_t.to_vec::<f32>()?) };
 }
 
 /// [`tensor_to_cpu_f32`] for tensors that share a device, with one wait for all of them.
@@ -159,35 +115,10 @@ pub(crate) fn move_module_to(m: &mut dyn Module, dt: DType, dev: Device) -> Resu
     Ok(())
 }
 
-/// Construct a module via `build` and move it to `(dtype, device)`.
-pub(crate) fn clone_module_structure<M: Module>(
-    build: impl FnOnce() -> Result<M>,
-    dtype: DType,
-    device: Device,
-) -> Result<M> {
-    let mut copy = build()?;
-    move_module_to(&mut copy, dtype, device)?;
-    Ok(copy)
-}
-
-/// Deep-copy all named parameter/buffer tensors from `src` into `dst` under `no_grad()`.
-pub(crate) fn copy_module_weights(dst: &dyn Module, src: &dyn Module) -> Result<()> {
-    let _g = no_grad();
-    for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
-        d.tensor.copy_from(&s.tensor)?;
-    }
-    Ok(())
-}
-
-#[inline]
-fn pack_rgb_neg_one(rgb: &[u8], dst: &mut [f32], plane: usize) {
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = U8_TO_NEG_ONE_ONE[px[0] as usize];
-        g[idx] = U8_TO_NEG_ONE_ONE[px[1] as usize];
-        b[idx] = U8_TO_NEG_ONE_ONE[px[2] as usize];
-    }
+crate::short_fns! {
+    pub(crate) fn clone_module_structure<M: Module>( build: impl FnOnce() -> Result<M>, dtype: DType, device: Device, ) -> Result<M> => { let mut copy = build()?; move_module_to(&mut copy, dtype, device)?; Ok(copy) } => "Construct a module via `build` and move it to `(dtype, device)`.";
+    pub(crate) fn copy_module_weights(dst: &dyn Module, src: &dyn Module) -> Result<()> => { let _g = no_grad(); for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) { d.tensor.copy_from(&s.tensor)?; } Ok(()) } => "Deep-copy all named parameter/buffer tensors from `src` into `dst` under `no_grad()`.";
+    #[inline] fn pack_rgb_neg_one(rgb: &[u8], dst: &mut [f32], plane: usize) => { let (r, rest) = dst.split_at_mut(plane); let (g, b) = rest.split_at_mut(plane); for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() { r[idx] = U8_TO_NEG_ONE_ONE[px[0] as usize]; g[idx] = U8_TO_NEG_ONE_ONE[px[1] as usize]; b[idx] = U8_TO_NEG_ONE_ONE[px[2] as usize]; } };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -218,23 +149,10 @@ pub(crate) fn unpack_rgb24_to_chw_01(rgb: &[u8], w: usize, h: usize, flip_lr: bo
     }
 }
 
-#[inline]
-fn checked_dims_prod(dims: &[usize], op: &str, kind: &str) -> Result<usize> {
-    dims.iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| WorldError::Invalid(format!("{op}: {kind} overflow")))
-}
-
-/// Compute the number of RGB components in one frame, rejecting dimension overflow.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn checked_rgb_frame_elems(size: [u32; 2], op: &str) -> Result<usize> {
-    checked_dims_prod(&[size[0] as usize, size[1] as usize, 3], op, "RGB frame size")
-}
-
-/// Compute the number of latent components in one frame, rejecting dimension overflow.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn checked_latent_frame_elems(c: usize, h: usize, w: usize, op: &str) -> Result<usize> {
-    checked_dims_prod(&[c, h, w], op, "latent frame size")
+crate::short_fns! {
+    #[inline] fn checked_dims_prod(dims: &[usize], op: &str, kind: &str) -> Result<usize> => dims.iter() .try_fold(1usize, |acc, &d| acc.checked_mul(d)) .ok_or_else(|| WorldError::Invalid(format!("{op}: {kind} overflow")));
+    #[cfg(not(target_arch = "wasm32"))] pub(crate) fn checked_rgb_frame_elems(size: [u32; 2], op: &str) -> Result<usize> => checked_dims_prod(&[size[0] as usize, size[1] as usize, 3], op, "RGB frame size") => "Compute the number of RGB components in one frame, rejecting dimension overflow.";
+    #[cfg(not(target_arch = "wasm32"))] pub(crate) fn checked_latent_frame_elems(c: usize, h: usize, w: usize, op: &str) -> Result<usize> => checked_dims_prod(&[c, h, w], op, "latent frame size") => "Compute the number of latent components in one frame, rejecting dimension overflow.";
 }
 
 /// Up to `N` scalar tensors read back together. CPU scalars are read immediately. Device scalars stay
@@ -261,52 +179,15 @@ impl<const N: usize> PackedScalars<N> {
         if on_host { Ok(Self::Host(pending.finish()?)) } else { Ok(pending) }
     }
 
-    /// The values, when they are already on the host.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn host(&self) -> Option<&[f32; N]> {
-        match self {
-            Self::Host(values) => Some(values),
-            Self::Device { .. } => None,
-        }
-    }
-
-    /// The packed device tensor that still has to be read back.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn device_tensor(&self) -> Option<&Tensor> {
-        match self {
-            Self::Host(_) => None,
-            Self::Device { packed, .. } => Some(packed),
-        }
-    }
-
-    /// Spread the contents of [`Self::device_tensor`] over the slots.
-    pub(crate) fn unpack(&self, packed: &[f32]) -> [f32; N] {
-        match self {
-            Self::Host(values) => *values,
-            Self::Device { present, .. } => {
-                let mut rest = packed.iter();
-                present.map(|p| if p { *rest.next().expect("one value per present scalar") } else { 0.0 })
-            }
-        }
-    }
-
-    /// Wait for the values.
-    pub(crate) fn finish(self) -> Result<[f32; N]> {
-        match &self {
-            Self::Host(values) => Ok(*values),
-            Self::Device { packed, .. } => Ok(self.unpack(&packed.to_device(Device::Cpu)?.to_vec::<f32>()?)),
-        }
+    crate::short_fns! {
+        #[cfg(not(target_arch = "wasm32"))] pub(crate) fn host(&self) -> Option<&[f32; N]> => { match self { Self::Host(values) => Some(values), Self::Device { .. } => None, } } => "The values, when they are already on the host.";
+        #[cfg(not(target_arch = "wasm32"))] pub(crate) fn device_tensor(&self) -> Option<&Tensor> => { match self { Self::Host(_) => None, Self::Device { packed, .. } => Some(packed), } } => "The packed device tensor that still has to be read back.";
+        pub(crate) fn unpack(&self, packed: &[f32]) -> [f32; N] => { match self { Self::Host(values) => *values, Self::Device { present, .. } => { let mut rest = packed.iter(); present.map(|p| if p { *rest.next().expect("one value per present scalar") } else { 0.0 }) } } } => "Spread the contents of [`Self::device_tensor`] over the slots.";
+        pub(crate) fn finish(self) -> Result<[f32; N]> => { match &self { Self::Host(values) => Ok(*values), Self::Device { packed, .. } => Ok(self.unpack(&packed.to_device(Device::Cpu)?.to_vec::<f32>()?)), } } => "Wait for the values.";
     }
 }
 
-/// Check both element-count overflow and the byte limit of a contiguous f32 vector.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn frame_capacity(count: usize, elems: usize, what: impl std::fmt::Display) -> Result<usize> {
-    count
-        .checked_mul(elems)
-        .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
-        .ok_or_else(|| WorldError::Invalid(format!("{what} overflow")))
-}
+crate::short_fns!(#[cfg(not(target_arch = "wasm32"))] pub(crate) fn frame_capacity(count: usize, elems: usize, what: impl std::fmt::Display) -> Result<usize> => count .checked_mul(elems) .filter(|&n| n <= isize::MAX as usize / size_of::<f32>()) .ok_or_else(|| WorldError::Invalid(format!("{what} overflow"))) => "Check both element-count overflow and the byte limit of a contiguous f32 vector.";);
 
 /// Load and resize a frame range, optionally packing a horizontally flipped copy.
 #[cfg(not(target_arch = "wasm32"))]
@@ -336,21 +217,7 @@ pub(crate) fn unpack_dataset_rgb_chunk(
     Ok((rgb_buf, flip_buf))
 }
 
-/// Run one decoding job per frame on the CPU pool. Returns the error of the first failing frame.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn decode_in_parallel<J: Send>(
-    jobs: Vec<J>,
-    decode: impl Fn(J) -> Result<()> + Sync,
-) -> Result<()> {
-    use rayon::prelude::*;
-
-    if jobs.len() < 2 {
-        return jobs.into_iter().try_for_each(decode);
-    }
-    let done: Vec<Result<()>> =
-        folo_core::cpu::in_pool(|| jobs.into_par_iter().with_max_len(1).map(&decode).collect());
-    done.into_iter().collect()
-}
+crate::short_fns!(#[cfg(not(target_arch = "wasm32"))] pub(crate) fn decode_in_parallel<J: Send>( jobs: Vec<J>, decode: impl Fn(J) -> Result<()> + Sync, ) -> Result<()> => { use rayon::prelude::*; if jobs.len() < 2 { return jobs.into_iter().try_for_each(decode); } let done: Vec<Result<()>> = folo_core::cpu::in_pool(|| jobs.into_par_iter().with_max_len(1).map(&decode).collect()); done.into_iter().collect() } => "Run one decoding job per frame on the CPU pool. Returns the error of the first failing frame.";);
 
 /// Reads tensors back in order as `f32`, each with a tag, while the GPU already computes the next ones.
 /// Only a few are in flight, which bounds the memory of the queued work. CPU tensors skip the queue once it is empty.
@@ -364,39 +231,12 @@ pub(crate) struct ReadbackQueue<T, F: FnMut(T, Vec<f32>) -> Result<()>> {
 impl<T, F: FnMut(T, Vec<f32>) -> Result<()>> ReadbackQueue<T, F> {
     const MAX_IN_FLIGHT: usize = 3;
 
-    /// `sink` receives every tag with its values, in the order they were pushed.
-    pub(crate) fn new(sink: F) -> Self {
-        Self { pending: Default::default(), sink }
-    }
-
-    pub(crate) fn push(&mut self, tag: T, t: &Tensor) -> Result<()> {
-        let Some(ctx) = folo_gpu::context_for(t.device()) else {
-            self.drain()?;
-            return (self.sink)(tag, tensor_to_cpu_f32(t)?);
-        };
-        if self.pending.len() == Self::MAX_IN_FLIGHT {
-            self.receive()?;
-        }
-        let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
-        self.pending.push_back((tag, folo_gpu::download_deferred(&ctx, &t)?));
-        Ok(())
-    }
-
-    /// Deliver everything still in flight.
-    pub(crate) fn finish(mut self) -> Result<()> {
-        self.drain()
-    }
-
-    fn drain(&mut self) -> Result<()> {
-        while !self.pending.is_empty() {
-            self.receive()?;
-        }
-        Ok(())
-    }
-
-    fn receive(&mut self) -> Result<()> {
-        let (tag, download) = self.pending.pop_front().expect("a pending download");
-        (self.sink)(tag, download.finish()?.to_vec::<f32>()?)
+    crate::short_fns! {
+        pub(crate) fn new(sink: F) -> Self => { Self { pending: Default::default(), sink } } => "`sink` receives every tag with its values, in the order they were pushed.";
+        pub(crate) fn push(&mut self, tag: T, t: &Tensor) -> Result<()> => { let Some(ctx) = folo_gpu::context_for(t.device()) else { self.drain()?; return (self.sink)(tag, tensor_to_cpu_f32(t)?); }; if self.pending.len() == Self::MAX_IN_FLIGHT { self.receive()?; } let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? }; self.pending.push_back((tag, folo_gpu::download_deferred(&ctx, &t)?)); Ok(()) };
+        pub(crate) fn finish(mut self) -> Result<()> => self.drain() => "Deliver everything still in flight.";
+        fn drain(&mut self) -> Result<()> => { while !self.pending.is_empty() { self.receive()?; } Ok(()) };
+        fn receive(&mut self) -> Result<()> => { let (tag, download) = self.pending.pop_front().expect("a pending download"); (self.sink)(tag, download.finish()?.to_vec::<f32>()?) };
     }
 }
 
@@ -522,30 +362,9 @@ fn pack_context_episodes(
     to_device_dtype(Tensor::from_vec(buf, [b, 3 * context_len, h as usize, w as usize])?, device, dtype)
 }
 
-/// Stack `context_len` RGB [`Image`]s into a `[1, 3 * context_len, H, W]` tensor in `[-1.0, 1.0]`.
-///
-/// If fewer than `context_len` frames are supplied, the earliest frame is repeated at the front; if more
-/// are supplied, the last `context_len` frames are taken.
-pub fn images_to_context_tensor(
-    frames: &[Image],
-    context_len: usize,
-    expected_size: [u32; 2],
-    device: Device,
-    dtype: DType,
-) -> Result<Tensor> {
-    pack_context_episodes(&[frames], context_len, expected_size, device, dtype, false)
-}
-
-/// Stack `B` episodes' `context_len` RGB [`Image`]s into a `[B, 3 * context_len, H, W]` tensor in
-/// `[-1.0, 1.0]` with a single host-to-device upload.
-pub(crate) fn images_batch_to_context_tensor(
-    episodes: &[&[Image]],
-    context_len: usize,
-    expected_size: [u32; 2],
-    device: Device,
-    dtype: DType,
-) -> Result<Tensor> {
-    pack_context_episodes(episodes, context_len, expected_size, device, dtype, true)
+crate::short_fns! {
+    pub fn images_to_context_tensor( frames: &[Image], context_len: usize, expected_size: [u32; 2], device: Device, dtype: DType, ) -> Result<Tensor> => pack_context_episodes(&[frames], context_len, expected_size, device, dtype, false) => "Stack `context_len` RGB [`Image`]s into a `[1, 3 * context_len, H, W]` tensor in `[-1.0, 1.0]`.\n\nIf fewer than `context_len` frames are supplied, the earliest frame is repeated at the front; if more\nare supplied, the last `context_len` frames are taken.";
+    pub(crate) fn images_batch_to_context_tensor( episodes: &[&[Image]], context_len: usize, expected_size: [u32; 2], device: Device, dtype: DType, ) -> Result<Tensor> => pack_context_episodes(episodes, context_len, expected_size, device, dtype, true) => "Stack `B` episodes' `context_len` RGB [`Image`]s into a `[B, 3 * context_len, H, W]` tensor in\n`[-1.0, 1.0]` with a single host-to-device upload.";
 }
 
 /// Convert one planar `[3, H, W]` `[-1.0, 1.0]` `f32` frame into an RGB [`Image`], optionally
@@ -569,36 +388,11 @@ pub fn decode_neg_one_plane(vals: &[f32], h: usize, w: usize, check_finite: bool
     (finite, Image { width: w as u32, height: h as u32, data: rgb })
 }
 
-fn decode_neg_one_frame(frame: &Tensor, op: &str, require_finite: bool) -> Result<Option<Image>> {
-    let (h, w) = match frame.dims() {
-        [1, 3, h, w] | [3, h, w] => (*h, *w),
-        dims => {
-            return Err(WorldError::Invalid(format!(
-                "{op}: expected [1, 3, H, W] or [3, H, W], got {dims:?}"
-            )));
-        }
-    };
-    let vals = tensor_to_cpu_f32(frame)?;
-    if require_finite && !vals.iter().all(|v| v.is_finite()) {
-        return Ok(None);
-    }
-    Ok(Some(decode_neg_one_plane(&vals, h, w, false).1))
-}
-
-/// Convert a `[1, 3, H, W]` (or `[3, H, W]`) tensor in `[-1.0, 1.0]` back to an RGB [`Image`].
-pub fn neg_one_tensor_to_image(frame: &Tensor) -> Result<Image> {
-    Ok(decode_neg_one_frame(frame, "neg_one_tensor_to_image", false)?.expect("unchecked"))
-}
-
-/// Convert a `[1, 3, H, W]` or `[3, H, W]` tensor in `[-1.0, 1.0]` to an RGB [`Image`], returning
-/// `Ok(None)` if any value in `frame` is non-finite (`NaN` or `±inf`).
-pub fn neg_one_tensor_to_image_checked(frame: &Tensor) -> Result<Option<Image>> {
-    decode_neg_one_frame(frame, "neg_one_tensor_to_image_checked", true)
-}
-
-/// Return `true` iff every element in `tensor` is finite (`!NaN && !Inf`).
-pub fn tensor_all_finite(tensor: &Tensor) -> Result<bool> {
-    Ok(tensor_to_cpu_f32(tensor)?.iter().all(|v| v.is_finite()))
+crate::short_fns! {
+    fn decode_neg_one_frame(frame: &Tensor, op: &str, require_finite: bool) -> Result<Option<Image>> => { let (h, w) = match frame.dims() { [1, 3, h, w] | [3, h, w] => (*h, *w), dims => { return Err(WorldError::Invalid(format!( "{op}: expected [1, 3, H, W] or [3, H, W], got {dims:?}" ))); } }; let vals = tensor_to_cpu_f32(frame)?; if require_finite && !vals.iter().all(|v| v.is_finite()) { return Ok(None); } Ok(Some(decode_neg_one_plane(&vals, h, w, false).1)) };
+    pub fn neg_one_tensor_to_image(frame: &Tensor) -> Result<Image> => Ok(decode_neg_one_frame(frame, "neg_one_tensor_to_image", false)?.expect("unchecked")) => "Convert a `[1, 3, H, W]` (or `[3, H, W]`) tensor in `[-1.0, 1.0]` back to an RGB [`Image`].";
+    pub fn neg_one_tensor_to_image_checked(frame: &Tensor) -> Result<Option<Image>> => decode_neg_one_frame(frame, "neg_one_tensor_to_image_checked", true) => "Convert a `[1, 3, H, W]` or `[3, H, W]` tensor in `[-1.0, 1.0]` to an RGB [`Image`], returning\n`Ok(None)` if any value in `frame` is non-finite (`NaN` or `±inf`).";
+    pub fn tensor_all_finite(tensor: &Tensor) -> Result<bool> => Ok(tensor_to_cpu_f32(tensor)?.iter().all(|v| v.is_finite())) => "Return `true` iff every element in `tensor` is finite (`!NaN && !Inf`).";
 }
 
 /// Convert planar `[3, H, W]` `f32` pixels in `[-1.0, 1.0]` to tight RGBA `[R, G, B, 255]` bytes,
@@ -627,15 +421,7 @@ pub fn neg_one_planar_to_rgba(planar: &[f32], width: u32, height: u32) -> Result
     Ok(rgba)
 }
 
-/// Quantize a `[-1.0, 1.0]` `f32` pixel value to `u8` (`0` for non-finite values).
-#[doc(hidden)]
-#[inline]
-pub fn neg_one_to_u8(v: f32) -> u8 {
-    if !v.is_finite() {
-        return 0;
-    }
-    ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
-}
+crate::short_fns!(#[doc(hidden)] #[inline] pub fn neg_one_to_u8(v: f32) -> u8 => { if !v.is_finite() { return 0; } ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8 } => "Quantize a `[-1.0, 1.0]` `f32` pixel value to `u8` (`0` for non-finite values).";);
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {

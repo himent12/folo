@@ -8,17 +8,13 @@ use folo_nn::{Forward, Linear};
 use super::super::ops::{match_dtype, spatial_max_safe};
 use crate::error::{OmniError, Result, ensure_omni};
 
-/// Multi-scale symlog reward and 2-class termination (`done`) head tapping `mid.res1`,
-/// full-resolution decoder output `out_feat`, `cond`, and optional object-grounded
-/// `[GAP(s3), GMP(s3), GAP(|delta_n3|)]` features.
-pub struct OmniRewardDoneHead {
-    /// Hidden fusion projection -> `cond_dim`.
-    pub fc1: Linear,
-    /// Scalar symlog reward projection `Linear(cond_dim -> 1)`.
-    pub reward_out: Linear,
-    /// 2-class termination logits `Linear(cond_dim -> 2)` (`[running, done]`).
-    pub done_out: Linear,
-    object_grounded: bool,
+crate::pub_structs! {
+    #[doc = "Multi-scale symlog reward and 2-class termination (`done`) head tapping `mid.res1`,\nfull-resolution decoder output `out_feat`, `cond`, and optional object-grounded\n`[GAP(s3), GMP(s3), GAP(|delta_n3|)]` features."]
+    pub struct OmniRewardDoneHead {
+        pub fc1: Linear => "Hidden fusion projection -> `cond_dim`.",
+        pub reward_out: Linear => "Scalar symlog reward projection `Linear(cond_dim -> 1)`.",
+        pub done_out: Linear => "2-class termination logits `Linear(cond_dim -> 2)` (`[running, done]`).", object_grounded: bool,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -52,21 +48,7 @@ impl OmniRewardDoneHead {
         })
     }
 
-    /// Predict `(reward_symlog [B, 1], done_logits [B, 2])`.
-    pub fn forward(
-        &self,
-        mid_feat: &Tensor,
-        out_feat: &Tensor,
-        cond: &Tensor,
-        obj_grounding: Option<(&Tensor, &Tensor)>,
-    ) -> Result<(Tensor, Tensor)> {
-        self.forward_with_grounding(
-            mid_feat,
-            out_feat,
-            cond,
-            obj_grounding.map(|(s3, dn3)| ObjGrounding::Raw(s3, dn3)),
-        )
-    }
+    crate::short_fns!(pub fn forward( &self, mid_feat: &Tensor, out_feat: &Tensor, cond: &Tensor, obj_grounding: Option<(&Tensor, &Tensor)>, ) -> Result<(Tensor, Tensor)> => self.forward_with_grounding( mid_feat, out_feat, cond, obj_grounding.map(|(s3, dn3)| ObjGrounding::Raw(s3, dn3)), ) => "Predict `(reward_symlog [B, 1], done_logits [B, 2])`.";);
 
     pub(crate) fn forward_with_grounding(
         &self,

@@ -16,69 +16,18 @@ use crate::error::{Result, WorldError, check_pos_usize};
 /// Scale factor mapping unit flow/noise scalars `[0, 1]` to `[0, 1000]` before sinusoidal encoding.
 const TIME_SCALE: f32 = 1000.0;
 
-/// Action encoder branch inside [`CondEmbed`], supporting full `context_len`-step action history
-/// (`[B, L]` discrete or `[B, L, dim]` / `[B, L, dim + 1]` continuous) as well as single-action
-/// inputs (`[B]` or `[B, dim]` / `[B, dim + 1]`, left-padded with null tokens on-device).
-pub enum ActionEncoder {
-    /// Discrete action lookup table `[num_actions + 1, slot_dim]` + projection `Linear(L * slot_dim, cond_dim)`
-    /// (index `num_actions` is the CFG / missing-history null token).
-    Discrete {
-        /// Per-step token embedding table.
-        emb: Embedding,
-        /// Temporal concatenation projection (`context_len * slot_dim -> cond_dim`).
-        proj: Linear,
-        /// Number of valid discrete actions (null token index).
-        num_actions: usize,
-        /// Number of action history slots `L == context_len`.
-        context_len: usize,
-        /// Embedding width per action slot.
-        slot_dim: usize,
-    },
-    /// Legacy `spec = 1` discrete action lookup table `[num_actions + 1, cond_dim]` (single current action).
-    DiscreteV1 {
-        /// Token embedding table directly in `cond_dim`.
-        emb: Embedding,
-        /// Number of valid discrete actions (null token index).
-        num_actions: usize,
-        /// Model context length `L` (for validating optional `[B, L]` inputs).
-        context_len: usize,
-    },
-    /// Continuous action encoder `Linear(dim + 1, slot_dim) -> GELU -> flatten(L * slot_dim) -> Linear(L * slot_dim, cond_dim)`.
-    ///
-    /// The extra trailing feature per step is a conditioning-present flag (`1.0` for real actions, `0.0` for
-    /// CFG dropout or absent pre-reset history), keeping genuine zero actions distinct from dropped conditioning.
-    Continuous {
-        /// Per-step projection (`dim + 1 -> slot_dim`).
-        fc1: Linear,
-        /// Temporal fusion projection (`context_len * slot_dim -> cond_dim`).
-        fc2: Linear,
-        /// Expected continuous action dimension (without the trailing conditioning flag).
-        dim: usize,
-        /// Number of action history slots `L == context_len`.
-        context_len: usize,
-        /// Per-step hidden width.
-        slot_dim: usize,
-    },
-    /// Legacy `spec = 1` continuous action MLP `Linear(dim + 1, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`
-    /// (single current action).
-    ContinuousV1 {
-        /// First projection (`dim + 1 -> cond_dim`).
-        fc1: Linear,
-        /// Second projection (`cond_dim -> cond_dim`).
-        fc2: Linear,
-        /// Expected continuous action dimension (without the trailing conditioning flag).
-        dim: usize,
-        /// Model context length `L` (for validating optional `[B, L, dim(+1)]` inputs).
-        context_len: usize,
-    },
+crate::pub_enums! {
+    #[doc = "Action encoder branch inside [`CondEmbed`], supporting full `context_len`-step action history\n(`[B, L]` discrete or `[B, L, dim]` / `[B, L, dim + 1]` continuous) as well as single-action\ninputs (`[B]` or `[B, dim]` / `[B, dim + 1]`, left-padded with null tokens on-device)."]
+    pub enum ActionEncoder {
+        Discrete { emb: Embedding => "Per-step token embedding table.", proj: Linear => "Temporal concatenation projection (`context_len * slot_dim -> cond_dim`).", num_actions: usize => "Number of valid discrete actions (null token index).", context_len: usize => "Number of action history slots `L == context_len`.", slot_dim: usize => "Embedding width per action slot.", } => "Discrete action lookup table `[num_actions + 1, slot_dim]` + projection `Linear(L * slot_dim, cond_dim)`\n(index `num_actions` is the CFG / missing-history null token).",
+        DiscreteV1 { emb: Embedding => "Token embedding table directly in `cond_dim`.", num_actions: usize => "Number of valid discrete actions (null token index).", context_len: usize => "Model context length `L` (for validating optional `[B, L]` inputs).", } => "Legacy `spec = 1` discrete action lookup table `[num_actions + 1, cond_dim]` (single current action).",
+        Continuous { fc1: Linear => "Per-step projection (`dim + 1 -> slot_dim`).", fc2: Linear => "Temporal fusion projection (`context_len * slot_dim -> cond_dim`).", dim: usize => "Expected continuous action dimension (without the trailing conditioning flag).", context_len: usize => "Number of action history slots `L == context_len`.", slot_dim: usize => "Per-step hidden width.", } => "Continuous action encoder `Linear(dim + 1, slot_dim) -> GELU -> flatten(L * slot_dim) -> Linear(L * slot_dim, cond_dim)`.\n\nThe extra trailing feature per step is a conditioning-present flag (`1.0` for real actions, `0.0` for\nCFG dropout or absent pre-reset history), keeping genuine zero actions distinct from dropped conditioning.",
+        ContinuousV1 { fc1: Linear => "First projection (`dim + 1 -> cond_dim`).", fc2: Linear => "Second projection (`cond_dim -> cond_dim`).", dim: usize => "Expected continuous action dimension (without the trailing conditioning flag).", context_len: usize => "Model context length `L` (for validating optional `[B, L, dim(+1)]` inputs).", } => "Legacy `spec = 1` continuous action MLP `Linear(dim + 1, cond_dim) -> GELU -> Linear(cond_dim, cond_dim)`\n(single current action).",
+    }
 }
 
 impl ActionEncoder {
-    /// Construct an action encoder matching `cfg` across `context_len` temporal action slots
-    /// (current [`crate::WORLD_FORMAT_SPEC`]).
-    pub fn new(cfg: &WorldActionConfig, cond_dim: usize, context_len: usize, rng: &mut Rng) -> Result<Self> {
-        Self::new_with_spec(cfg, cond_dim, context_len, crate::io::WORLD_FORMAT_SPEC, rng)
-    }
+    crate::short_fns!(pub fn new(cfg: &WorldActionConfig, cond_dim: usize, context_len: usize, rng: &mut Rng) -> Result<Self> => Self::new_with_spec(cfg, cond_dim, context_len, crate::io::WORLD_FORMAT_SPEC, rng) => "Construct an action encoder matching `cfg` across `context_len` temporal action slots\n(current [`crate::WORLD_FORMAT_SPEC`]).";);
 
     /// Construct an action encoder for a specific `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub(crate) fn new_with_spec(
@@ -252,21 +201,7 @@ fn prepare_cont_action(
 }
 
 impl Module for ActionEncoder {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match self {
-            Self::Discrete { emb, proj, .. } => {
-                f("emb", emb);
-                f("proj", proj);
-            }
-            Self::DiscreteV1 { emb, .. } => {
-                f("emb", emb);
-            }
-            Self::Continuous { fc1, fc2, .. } | Self::ContinuousV1 { fc1, fc2, .. } => {
-                f("fc1", fc1);
-                f("fc2", fc2);
-            }
-        }
-    }
+    crate::short_fns!(fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { match self { Self::Discrete { emb, proj, .. } => { f("emb", emb); f("proj", proj); } Self::DiscreteV1 { emb, .. } => { f("emb", emb); } Self::Continuous { fc1, fc2, .. } | Self::ContinuousV1 { fc1, fc2, .. } => { f("fc1", fc1); f("fc2", fc2); } } };);
 }
 
 folo_data::data_structs! {
@@ -285,17 +220,7 @@ folo_data::data_structs! {
 }
 
 impl CondEmbed {
-    /// Create a [`CondEmbed`] module with sinusoidal width `time_dim`, output width `cond_dim`, and
-    /// `context_len` temporal action history slots (current [`crate::WORLD_FORMAT_SPEC`]).
-    pub fn new(
-        time_dim: usize,
-        cond_dim: usize,
-        context_len: usize,
-        action_cfg: &WorldActionConfig,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        Self::new_with_spec(time_dim, cond_dim, context_len, action_cfg, crate::io::WORLD_FORMAT_SPEC, rng)
-    }
+    crate::short_fns!(pub fn new( time_dim: usize, cond_dim: usize, context_len: usize, action_cfg: &WorldActionConfig, rng: &mut Rng, ) -> Result<Self> => Self::new_with_spec(time_dim, cond_dim, context_len, action_cfg, crate::io::WORLD_FORMAT_SPEC, rng) => "Create a [`CondEmbed`] module with sinusoidal width `time_dim`, output width `cond_dim`, and\n`context_len` temporal action history slots (current [`crate::WORLD_FORMAT_SPEC`]).";);
 
     /// Create a [`CondEmbed`] module matching `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub(crate) fn new_with_spec(
@@ -316,26 +241,11 @@ impl CondEmbed {
         Ok(Self { time_emb, time_fc1, time_fc2, tau_emb, tau_fc1, tau_fc2, action, out_fc1, out_fc2 })
     }
 
-    /// Encode `(t, tau, action)` into a `[B, cond_dim]` conditioning vector.
-    pub fn forward(&self, t: &Tensor, tau: &Tensor, action: &Tensor, batch: usize) -> Result<Tensor> {
-        let ht = self.encode_time(t)?;
-        let hu = self.encode_tau(tau)?;
-        let ha = self.action.forward(action, batch)?;
-        self.fuse(&ht.add(&match_dtype(&hu, ht.dtype())?)?, &ha)
-    }
-
-    pub(super) fn encode_time(&self, t: &Tensor) -> Result<Tensor> {
-        encode_scalar_cond(t, &self.time_emb, &self.time_fc1, &self.time_fc2)
-    }
-
-    pub(super) fn encode_tau(&self, tau: &Tensor) -> Result<Tensor> {
-        encode_scalar_cond(tau, &self.tau_emb, &self.tau_fc1, &self.tau_fc2)
-    }
-
-    pub(super) fn fuse(&self, time_noise: &Tensor, action: &Tensor) -> Result<Tensor> {
-        let sum = time_noise.add(&match_dtype(action, time_noise.dtype())?)?;
-        let h = self.out_fc1.forward(&sum)?.gelu()?;
-        Ok(self.out_fc2.forward(&h)?)
+    crate::short_fns! {
+        pub fn forward(&self, t: &Tensor, tau: &Tensor, action: &Tensor, batch: usize) -> Result<Tensor> => { let ht = self.encode_time(t)?; let hu = self.encode_tau(tau)?; let ha = self.action.forward(action, batch)?; self.fuse(&ht.add(&match_dtype(&hu, ht.dtype())?)?, &ha) } => "Encode `(t, tau, action)` into a `[B, cond_dim]` conditioning vector.";
+        pub(super) fn encode_time(&self, t: &Tensor) -> Result<Tensor> => encode_scalar_cond(t, &self.time_emb, &self.time_fc1, &self.time_fc2);
+        pub(super) fn encode_tau(&self, tau: &Tensor) -> Result<Tensor> => encode_scalar_cond(tau, &self.tau_emb, &self.tau_fc1, &self.tau_fc2);
+        pub(super) fn fuse(&self, time_noise: &Tensor, action: &Tensor) -> Result<Tensor> => { let sum = time_noise.add(&match_dtype(action, time_noise.dtype())?)?; let h = self.out_fc1.forward(&sum)?.gelu()?; Ok(self.out_fc2.forward(&h)?) };
     }
 }
 
@@ -415,24 +325,10 @@ impl AdaGnResBlock {
         Ok(Self { norm1, conv1, norm2, film, conv2, skip })
     }
 
-    /// Run forward pass on `x` (`[B, in_ch, H, W]`) conditioned on `cond` (`[B, cond_dim]`).
-    pub fn forward(&self, x: &Tensor, cond: &Tensor) -> Result<Tensor> {
-        self.forward_with_film(x, || Ok(self.film.project(cond)?))
-    }
-
-    /// Run forward pass consuming `x` (`[B, in_ch, H, W]`) conditioned on `cond` (`[B, cond_dim]`),
-    /// releasing `x` before `conv1` when a `skip` projection is present so the CPU/GPU buffer
-    /// pool can reuse `x` immediately during inference.
-    pub fn forward_owned(&self, x: Tensor, cond: &Tensor) -> Result<Tensor> {
-        self.forward_with_film_owned(x, || Ok(self.film.project(cond)?))
-    }
-
-    pub(super) fn forward_with_film(
-        &self,
-        x: &Tensor,
-        project: impl FnOnce() -> Result<(Tensor, Tensor)>,
-    ) -> Result<Tensor> {
-        self.forward_with_film_owned(x.clone(), project)
+    crate::short_fns! {
+        pub fn forward(&self, x: &Tensor, cond: &Tensor) -> Result<Tensor> => self.forward_with_film(x, || Ok(self.film.project(cond)?)) => "Run forward pass on `x` (`[B, in_ch, H, W]`) conditioned on `cond` (`[B, cond_dim]`).";
+        pub fn forward_owned(&self, x: Tensor, cond: &Tensor) -> Result<Tensor> => self.forward_with_film_owned(x, || Ok(self.film.project(cond)?)) => "Run forward pass consuming `x` (`[B, in_ch, H, W]`) conditioned on `cond` (`[B, cond_dim]`),\nreleasing `x` before `conv1` when a `skip` projection is present so the CPU/GPU buffer\npool can reuse `x` immediately during inference.";
+        pub(super) fn forward_with_film( &self, x: &Tensor, project: impl FnOnce() -> Result<(Tensor, Tensor)>, ) -> Result<Tensor> => self.forward_with_film_owned(x.clone(), project);
     }
 
     pub(super) fn forward_with_film_owned(
@@ -466,15 +362,7 @@ folo_data::data_structs! {
 }
 
 impl BottleneckAttnBlock {
-    /// Construct a bottleneck attention block for `channels`, `num_heads`, and `groups`.
-    pub fn new(channels: usize, num_heads: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
-        let norm = GroupNorm::new(groups.min(channels), channels)?;
-        let attn = MultiHeadAttention::try_new(
-            MultiHeadAttentionConfig::new(channels, num_heads).qk_norm(true),
-            rng,
-        )?;
-        Ok(Self { norm, attn })
-    }
+    crate::short_fns!(pub fn new(channels: usize, num_heads: usize, groups: usize, rng: &mut Rng) -> Result<Self> => { let norm = GroupNorm::new(groups.min(channels), channels)?; let attn = MultiHeadAttention::try_new( MultiHeadAttentionConfig::new(channels, num_heads).qk_norm(true), rng, )?; Ok(Self { norm, attn }) } => "Construct a bottleneck attention block for `channels`, `num_heads`, and `groups`.";);
 
     /// Run `x + attn(norm(x), rope2d)` on `[B, C, H, W]`.
     pub fn forward(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> {
@@ -494,16 +382,14 @@ impl BottleneckAttnBlock {
 
 folo_nn::impl_module_children!(BottleneckAttnBlock => norm, attn);
 
-/// Pooling & feature-tap layout for [`RewardDoneHead`] across `.folo` world format specs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RewardDoneMode {
-    /// Legacy spec 1: GAP over `mid.res1` + `cond` (`c3 + cond_dim`).
-    MidMeanV1,
-    /// Legacy spec 2: GAP + GMP over `mid.res1` + `cond` (`2 * c3 + cond_dim`).
-    MidMeanMaxV2,
-    /// Current spec 3: GAP + GMP over `mid.res1` (`H/8`) AND GAP + GMP over full-res decoder output
-    /// (`H×W`) + `cond` (`2 * c3 + 2 * c0 + cond_dim`).
-    MultiScaleV3,
+crate::pub_enums! {
+    /// Pooling & feature-tap layout for [`RewardDoneHead`] across `.folo` world format specs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RewardDoneMode {
+        MidMeanV1 => "Legacy spec 1: GAP over `mid.res1` + `cond` (`c3 + cond_dim`).",
+        MidMeanMaxV2 => "Legacy spec 2: GAP + GMP over `mid.res1` + `cond` (`2 * c3 + cond_dim`).",
+        MultiScaleV3 => "Current spec 3: GAP + GMP over `mid.res1` (`H/8`) AND GAP + GMP over full-res decoder output\n(`H×W`) + `cond` (`2 * c3 + 2 * c0 + cond_dim`).",
+    }
 }
 
 folo_data::data_structs! {
@@ -518,11 +404,7 @@ folo_data::data_structs! {
 }
 
 impl RewardDoneHead {
-    /// Construct a multi-scale spec-3 [`RewardDoneHead`] consuming bottleneck (`mid_dim`), full-res
-    /// decoder (`out_dim`), and conditioning (`cond_dim`) features.
-    pub fn new(mid_dim: usize, out_dim: usize, cond_dim: usize, rng: &mut Rng) -> Result<Self> {
-        Self::new_for_spec(mid_dim, out_dim, cond_dim, crate::io::WORLD_FORMAT_SPEC, rng)
-    }
+    crate::short_fns!(pub fn new(mid_dim: usize, out_dim: usize, cond_dim: usize, rng: &mut Rng) -> Result<Self> => Self::new_for_spec(mid_dim, out_dim, cond_dim, crate::io::WORLD_FORMAT_SPEC, rng) => "Construct a multi-scale spec-3 [`RewardDoneHead`] consuming bottleneck (`mid_dim`), full-res\ndecoder (`out_dim`), and conditioning (`cond_dim`) features.";);
 
     /// Construct a [`RewardDoneHead`] matching `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub(crate) fn new_for_spec(
@@ -589,45 +471,10 @@ impl RewardDoneHead {
     }
 }
 
-fn append_cond_flag<const N: usize>(
-    a: Tensor,
-    needs_flag: bool,
-    axis: usize,
-    flag_shape: [usize; N],
-    dt: DType,
-) -> Result<Tensor> {
-    if !needs_flag {
-        return Ok(a);
-    }
-    let flag = Tensor::full_with(flag_shape, 1.0, dt, a.device())?;
-    Ok(Tensor::cat(&[a, flag], axis)?)
-}
-
-fn encode_scalar_cond(
-    x: &Tensor,
-    emb: &SinusoidalTimeEmbedding,
-    fc1: &Linear,
-    fc2: &Linear,
-) -> Result<Tensor> {
-    let e = match_dtype_into(emb.forward(&x.mul_scalar(TIME_SCALE)?)?, fc1.weight.dtype())?;
-    let h = fc1.forward(&e)?.gelu()?;
-    drop(e);
-    Ok(fc2.forward(&h)?)
-}
-
-/// Max-reduction over `axes`, promoting F16 training activations to F32 so tied maxima across large
-/// spatial/token regions never overflow the tie-count denominator in `max` backward under AMP.
-pub(crate) fn max_reduce_safe<const N: usize>(
-    x: &Tensor,
-    axes: [usize; N],
-    target_dt: DType,
-) -> Result<Tensor> {
-    let raw = if x.dtype() == DType::F16 && x.requires_grad() {
-        x.to_dtype(DType::F32)?.max(axes, false)?
-    } else {
-        x.max(axes, false)?
-    };
-    match_dtype(&raw, target_dt)
+crate::short_fns! {
+    fn append_cond_flag<const N: usize>( a: Tensor, needs_flag: bool, axis: usize, flag_shape: [usize; N], dt: DType, ) -> Result<Tensor> => { if !needs_flag { return Ok(a); } let flag = Tensor::full_with(flag_shape, 1.0, dt, a.device())?; Ok(Tensor::cat(&[a, flag], axis)?) };
+    fn encode_scalar_cond( x: &Tensor, emb: &SinusoidalTimeEmbedding, fc1: &Linear, fc2: &Linear, ) -> Result<Tensor> => { let e = match_dtype_into(emb.forward(&x.mul_scalar(TIME_SCALE)?)?, fc1.weight.dtype())?; let h = fc1.forward(&e)?.gelu()?; drop(e); Ok(fc2.forward(&h)?) };
+    pub(crate) fn max_reduce_safe<const N: usize>( x: &Tensor, axes: [usize; N], target_dt: DType, ) -> Result<Tensor> => { let raw = if x.dtype() == DType::F16 && x.requires_grad() { x.to_dtype(DType::F32)?.max(axes, false)? } else { x.max(axes, false)? }; match_dtype(&raw, target_dt) } => "Max-reduction over `axes`, promoting F16 training activations to F32 so tied maxima across large\nspatial/token regions never overflow the tie-count denominator in `max` backward under AMP.";
 }
 
 folo_nn::impl_module_children!(RewardDoneHead => fc1, reward_out, done_out);

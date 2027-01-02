@@ -68,41 +68,13 @@ fn planar_fused_inner<const BLEND: bool>(
     });
 }
 
-fn mixup_to_planar_fused(
-    a: &Image,
-    b: &Image,
-    wa: u32,
-    hsv: Option<&HsvTables>,
-    flip_ud: bool,
-    flip_lr: bool,
-    dst: &mut PlanarDst<'_>,
-) {
-    assert_eq!((a.width, a.height), (b.width, b.height), "mixup needs images of the same size");
-    match wa {
-        256 => planar_fused_inner::<false>(a, a, 256, hsv, flip_ud, flip_lr, dst),
-        0 => planar_fused_inner::<false>(b, b, 256, hsv, flip_ud, flip_lr, dst),
-        _ => planar_fused_inner::<true>(a, b, wa, hsv, flip_ud, flip_lr, dst),
-    }
+crate::short_fns! {
+    fn mixup_to_planar_fused( a: &Image, b: &Image, wa: u32, hsv: Option<&HsvTables>, flip_ud: bool, flip_lr: bool, dst: &mut PlanarDst<'_>, ) => { assert_eq!((a.width, a.height), (b.width, b.height), "mixup needs images of the same size"); match wa { 256 => planar_fused_inner::<false>(a, a, 256, hsv, flip_ud, flip_lr, dst), 0 => planar_fused_inner::<false>(b, b, 256, hsv, flip_ud, flip_lr, dst), _ => planar_fused_inner::<true>(a, b, wa, hsv, flip_ud, flip_lr, dst), } };
+    fn image_to_planar_fused( img: &Image, hsv: Option<&HsvTables>, flip_ud: bool, flip_lr: bool, dst: &mut PlanarDst<'_>, ) => { planar_fused_inner::<false>(img, img, 256, hsv, flip_ud, flip_lr, dst); };
 }
 
-fn image_to_planar_fused(
-    img: &Image,
-    hsv: Option<&HsvTables>,
-    flip_ud: bool,
-    flip_lr: bool,
-    dst: &mut PlanarDst<'_>,
-) {
-    planar_fused_inner::<false>(img, img, 256, hsv, flip_ud, flip_lr, dst);
-}
-
-struct PostOps {
-    hsv: Option<HsvTables>,
-    ud: bool,
-    lr: bool,
-    blur: bool,
-    gray: bool,
-    erase: bool,
-    bgr: bool,
+crate::pub_structs! {
+    struct PostOps { hsv: Option<HsvTables>, ud: bool, lr: bool, blur: bool, gray: bool, erase: bool, bgr: bool, }
 }
 
 impl PostOps {
@@ -123,25 +95,9 @@ impl PostOps {
         PostOps { hsv, ud, lr, blur, gray, erase, bgr }
     }
 
-    /// The planes to write red, green and blue to, so that the channel swap costs nothing.
-    fn planes<'d>(&self, dst: &'d mut PlanarDst<'_>) -> PlanarDst<'d> {
-        if self.bgr { dst.swapped() } else { dst.reborrow() }
-    }
-
-    fn erase_planar(
-        &self,
-        dst: &mut PlanarDst<'_>,
-        boxes: &mut Vec<BBox>,
-        weights: Option<&mut Vec<f32>>,
-        w: u32,
-        h: u32,
-        rng: &mut Rng,
-    ) {
-        if self.erase {
-            let plan = plan_erasing(w, h, rng);
-            apply_erasing_planar(dst, w, &plan);
-            filter_erased_boxes(boxes, weights, w, h, &plan);
-        }
+    crate::short_fns! {
+        fn planes<'d>(&self, dst: &'d mut PlanarDst<'_>) -> PlanarDst<'d> => { if self.bgr { dst.swapped() } else { dst.reborrow() } } => "The planes to write red, green and blue to, so that the channel swap costs nothing.";
+        fn erase_planar( &self, dst: &mut PlanarDst<'_>, boxes: &mut Vec<BBox>, weights: Option<&mut Vec<f32>>, w: u32, h: u32, rng: &mut Rng, ) => { if self.erase { let plan = plan_erasing(w, h, rng); apply_erasing_planar(dst, w, &plan); filter_erased_boxes(boxes, weights, w, h, &plan); } };
     }
 
     fn apply_to_image(
@@ -176,49 +132,21 @@ impl PostOps {
         }
     }
 
-    fn finish_image(
-        &self,
-        img: &mut Image,
-        boxes: &mut Vec<BBox>,
-        weights: Option<&mut Vec<f32>>,
-        rng: &mut Rng,
-        dst: &mut PlanarDst<'_>,
-    ) {
-        if !self.blur && !self.gray {
-            let (w, h) = (img.width, img.height);
-            let dst = &mut self.planes(dst);
-            image_to_planar_fused(img, self.hsv.as_ref(), self.ud, self.lr, dst);
-            self.erase_planar(dst, boxes, weights, w, h, rng);
-            return;
-        }
-        self.apply_to_image(img, boxes, weights, rng);
-        image_to_planar_fused(img, None, false, false, dst);
+    crate::short_fns!(fn finish_image( &self, img: &mut Image, boxes: &mut Vec<BBox>, weights: Option<&mut Vec<f32>>, rng: &mut Rng, dst: &mut PlanarDst<'_>, ) => { if !self.blur && !self.gray { let (w, h) = (img.width, img.height); let dst = &mut self.planes(dst); image_to_planar_fused(img, self.hsv.as_ref(), self.ud, self.lr, dst); self.erase_planar(dst, boxes, weights, w, h, rng); return; } self.apply_to_image(img, boxes, weights, rng); image_to_planar_fused(img, None, false, false, dst); };);
+}
+
+crate::pub_structs! {
+    struct PrimaryPlaneResult<T> { meta: PrimaryMeta, boxes: Vec<BBox>, weights: Option<Vec<f32>>, value: T, }
+}
+
+crate::pub_enums! {
+    /// The steps that mix in another sample, in order.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Step { CopyPaste, Mixup, Cutmix, }
+    enum PlaneOutcome {
+        Fused(Option<VfmSamples>),
+        Deferred { img: Image, vfm: Option<VfmSamples>, first: Step, } => "The warped image, which other samples join from step `first` on.",
     }
-}
-
-struct PrimaryPlaneResult<T> {
-    meta: PrimaryMeta,
-    boxes: Vec<BBox>,
-    weights: Option<Vec<f32>>,
-    value: T,
-}
-
-/// The steps that mix in another sample, in order.
-#[derive(Clone, Copy, PartialEq)]
-enum Step {
-    CopyPaste,
-    Mixup,
-    Cutmix,
-}
-
-enum PlaneOutcome {
-    Fused(Option<VfmSamples>),
-    /// The warped image, which other samples join from step `first` on.
-    Deferred {
-        img: Image,
-        vfm: Option<VfmSamples>,
-        first: Step,
-    },
 }
 
 crate::data_structs! {
@@ -238,42 +166,12 @@ crate::data_structs! {
 }
 
 impl TrainTransform {
-    /// A training transform for zero-based `epoch`, applying decay and closure when `epochs` is known (nonzero).
-    pub fn train(imgsz: u32, augment: AugmentConfig, epoch: u32, epochs: u32) -> Self {
-        let augment = augment.for_epoch(epoch, epochs);
-        TrainTransform { imgsz, augment: Some(augment), mosaic: augment.mosaic_active(epoch, epochs) }
-    }
-
-    /// A validation transform: letterbox to `imgsz`, nothing random.
-    pub fn val(imgsz: u32) -> Self {
-        TrainTransform { imgsz, augment: None, mosaic: false }
-    }
-
-    /// Produces the transformed sample for `index` of `ds`.
-    pub fn apply_dataset(&self, ds: &dyn Dataset, index: usize, rng: &mut Rng) -> Result<Transformed> {
-        self.apply(index, ds.len(), &|i| ds.get(i).map(|s| Fetched::decoded(i, s)), rng)
-    }
-
-    /// Produces the transformed sample for `index` of `ds` at rectangular output `size = [width, height]`.
-    pub fn apply_dataset_rect(
-        &self,
-        size: [u32; 2],
-        ds: &dyn Dataset,
-        index: usize,
-        rng: &mut Rng,
-    ) -> Result<Transformed> {
-        self.apply_rect(size, index, ds.len(), &|i| ds.get(i).map(|s| Fetched::decoded(i, s)), rng)
-    }
-
-    /// Produces the transformed sample for dataset `index`.
-    pub fn apply<F: Fn(usize) -> Result<Fetched>>(
-        &self,
-        index: usize,
-        len: usize,
-        fetch: &F,
-        rng: &mut Rng,
-    ) -> Result<Transformed> {
-        self.apply_rect([self.imgsz, self.imgsz], index, len, fetch, rng)
+    crate::short_fns! {
+        pub fn train(imgsz: u32, augment: AugmentConfig, epoch: u32, epochs: u32) -> Self => { let augment = augment.for_epoch(epoch, epochs); TrainTransform { imgsz, augment: Some(augment), mosaic: augment.mosaic_active(epoch, epochs) } } => "A training transform for zero-based `epoch`, applying decay and closure when `epochs` is known (nonzero).";
+        pub fn val(imgsz: u32) -> Self => { TrainTransform { imgsz, augment: None, mosaic: false } } => "A validation transform: letterbox to `imgsz`, nothing random.";
+        pub fn apply_dataset(&self, ds: &dyn Dataset, index: usize, rng: &mut Rng) -> Result<Transformed> => self.apply(index, ds.len(), &|i| ds.get(i).map(|s| Fetched::decoded(i, s)), rng) => "Produces the transformed sample for `index` of `ds`.";
+        pub fn apply_dataset_rect( &self, size: [u32; 2], ds: &dyn Dataset, index: usize, rng: &mut Rng, ) -> Result<Transformed> => self.apply_rect(size, index, ds.len(), &|i| ds.get(i).map(|s| Fetched::decoded(i, s)), rng) => "Produces the transformed sample for `index` of `ds` at rectangular output `size = [width, height]`.";
+        pub fn apply<F: Fn(usize) -> Result<Fetched>>( &self, index: usize, len: usize, fetch: &F, rng: &mut Rng, ) -> Result<Transformed> => self.apply_rect([self.imgsz, self.imgsz], index, len, fetch, rng) => "Produces the transformed sample for dataset `index`.";
     }
 
     fn apply_dataset_vfm_inner(
@@ -298,18 +196,7 @@ impl TrainTransform {
         Ok((tr, vfm.expect("vfm context always produces VfmSamples")))
     }
 
-    /// Produces the transformed sample for `index` of `ds` together with its augmentation-aligned P5 VFM target.
-    pub fn apply_dataset_with_vfm(
-        &self,
-        size: [u32; 2],
-        ds: &dyn Dataset,
-        index: usize,
-        store: &VfmStore,
-        rng: &mut Rng,
-    ) -> Result<(Transformed, VfmSample)> {
-        let (tr, vfm) = self.apply_dataset_vfm_inner(size, ds, index, store, rng, false)?;
-        Ok((tr, vfm.p5))
-    }
+    crate::short_fns!(pub fn apply_dataset_with_vfm( &self, size: [u32; 2], ds: &dyn Dataset, index: usize, store: &VfmStore, rng: &mut Rng, ) -> Result<(Transformed, VfmSample)> => { let (tr, vfm) = self.apply_dataset_vfm_inner(size, ds, index, store, rng, false)?; Ok((tr, vfm.p5)) } => "Produces the transformed sample for `index` of `ds` together with its augmentation-aligned P5 VFM target.";);
 
     /// Produces the transformed sample for `index` of `ds` together with its augmentation-aligned
     /// P5 (`stride 32`) and P4 (`stride 16`) VFM targets, sharing each donor `.fvfm` record read.
@@ -326,17 +213,7 @@ impl TrainTransform {
         Ok((tr, p5, p4.expect("want_p4 always produces P4 VfmSample")))
     }
 
-    /// Produces the transformed sample for dataset `index` at rectangular output `size = [width, height]`.
-    pub fn apply_rect<F: Fn(usize) -> Result<Fetched>>(
-        &self,
-        size: [u32; 2],
-        index: usize,
-        len: usize,
-        fetch: &F,
-        rng: &mut Rng,
-    ) -> Result<Transformed> {
-        self.apply_rect_inner(size, index, len, fetch, rng, None).map(|(t, _)| t)
-    }
+    crate::short_fns!(pub fn apply_rect<F: Fn(usize) -> Result<Fetched>>( &self, size: [u32; 2], index: usize, len: usize, fetch: &F, rng: &mut Rng, ) -> Result<Transformed> => self.apply_rect_inner(size, index, len, fetch, rng, None).map(|(t, _)| t) => "Produces the transformed sample for dataset `index` at rectangular output `size = [width, height]`.";);
 
     fn apply_rect_inner<F: Fn(usize) -> Result<Fetched>>(
         &self,
@@ -721,14 +598,7 @@ impl TrainTransform {
     }
 }
 
-/// Blends the other image of a mixup, if there is one, into `image`.
-fn blend_mixed(image: &mut Image, mixed: Option<(Image, u32)>) {
-    if let Some((other, wa)) = mixed {
-        let n = image.data.len().min(other.data.len());
-        mixup_blend_u8(&mut image.data[..n], &other.data[..n], wa);
-        buffers::recycle(other.data);
-    }
-}
+crate::short_fns!(fn blend_mixed(image: &mut Image, mixed: Option<(Image, u32)>) => { if let Some((other, wa)) = mixed { let n = image.data.len().min(other.data.len()); mixup_blend_u8(&mut image.data[..n], &other.data[..n], wa); buffers::recycle(other.data); } } => "Blends the other image of a mixup, if there is one, into `image`.";);
 
 #[allow(clippy::too_many_arguments)]
 fn copy_paste_step<F: Fn(usize) -> Result<FetchedSample>>(

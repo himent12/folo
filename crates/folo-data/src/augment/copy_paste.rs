@@ -19,10 +19,7 @@ const SCALE_MAX: f32 = 1.25;
 const BILINEAR_BITS: u32 = 11;
 const BILINEAR_ONE: u32 = 1 << BILINEAR_BITS;
 
-#[inline]
-fn box_valid(b: &BBox) -> bool {
-    [b.cx, b.cy, b.w, b.h].iter().all(|v| v.is_finite()) && b.w > 0.0 && b.h > 0.0
-}
+crate::short_fns!(#[inline] fn box_valid(b: &BBox) -> bool => [b.cx, b.cy, b.w, b.h].iter().all(|v| v.is_finite()) && b.w > 0.0 && b.h > 0.0;);
 
 /// Intersection area of `pasted` and `existing` divided by the area of `existing` (class is ignored).
 /// Returns `0.0` when either box has non-finite or non-positive dimensions.
@@ -56,12 +53,7 @@ fn donor_crop_rect(b: &BBox, w: u32, h: u32) -> Option<[u32; 4]> {
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
 }
 
-#[inline]
-fn bilinear_axis(d: usize, src: u32, dst: u32) -> (u32, u32, u32) {
-    let f = (((d as f64 + 0.5) * src as f64 / dst as f64) - 0.5).clamp(0.0, (src - 1) as f64);
-    let i0 = f.floor() as u32;
-    (i0, (i0 + 1).min(src - 1), ((f - i0 as f64) * BILINEAR_ONE as f64).round() as u32)
-}
+crate::short_fns!(#[inline] fn bilinear_axis(d: usize, src: u32, dst: u32) -> (u32, u32, u32) => { let f = (((d as f64 + 0.5) * src as f64 / dst as f64) - 0.5).clamp(0.0, (src - 1) as f64); let i0 = f.floor() as u32; (i0, (i0 + 1).min(src - 1), ((f - i0 as f64) * BILINEAR_ONE as f64).round() as u32) };);
 
 /// Blits crop `[sx0..sx1, sy0..sy1]` from `src` into `dst` at `[dx0..dx0+tw, dy0..dy0+th]`.
 /// Uses direct row copies when unscaled and fixed-point 11-bit bilinear sampling when scaled (no per-pixel allocs).
@@ -112,24 +104,9 @@ fn blit_crop(
     }
 }
 
-/// Pastes up to half of `donor`'s valid ground-truth box crops into `dst` (at least one candidate when `donor` has
-/// any valid box), applying mild random scaling, enforcing `filter`, and skipping any candidate whose [`box_ioa`]
-/// with an existing box in `dst` exceeds [`MAX_IOA`] (`0.5`).
-pub fn copy_paste(dst: &mut Sample, donor: &Sample, filter: &BoxFilter, rng: &mut Rng) {
-    copy_paste_recording(dst, donor, filter, 0.0, rng, None);
-}
-
-/// [`copy_paste`], restricting donor candidates to boxes whose soft confidence weight is at least `min_weight`
-/// (in `[0, 1]`). Boxes from unweighted donors (`donor.weights.is_none()`) have implicit weight `1.0` and always
-/// qualify; `min_weight == 0.0` is bit-identical to [`copy_paste`].
-pub fn copy_paste_with_min_weight(
-    dst: &mut Sample,
-    donor: &Sample,
-    filter: &BoxFilter,
-    min_weight: f32,
-    rng: &mut Rng,
-) {
-    copy_paste_recording(dst, donor, filter, min_weight, rng, None);
+crate::short_fns! {
+    pub fn copy_paste(dst: &mut Sample, donor: &Sample, filter: &BoxFilter, rng: &mut Rng) => { copy_paste_recording(dst, donor, filter, 0.0, rng, None); } => "Pastes up to half of `donor`'s valid ground-truth box crops into `dst` (at least one candidate when `donor` has\nany valid box), applying mild random scaling, enforcing `filter`, and skipping any candidate whose [`box_ioa`]\nwith an existing box in `dst` exceeds [`MAX_IOA`] (`0.5`).";
+    pub fn copy_paste_with_min_weight( dst: &mut Sample, donor: &Sample, filter: &BoxFilter, min_weight: f32, rng: &mut Rng, ) => { copy_paste_recording(dst, donor, filter, min_weight, rng, None); } => "[`copy_paste`], restricting donor candidates to boxes whose soft confidence weight is at least `min_weight`\n(in `[0, 1]`). Boxes from unweighted donors (`donor.weights.is_none()`) have implicit weight `1.0` and always\nqualify; `min_weight == 0.0` is bit-identical to [`copy_paste`].";
 }
 
 /// [`copy_paste_with_min_weight`], optionally recording each accepted paste rectangle for VFM feature alignment.

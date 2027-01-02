@@ -19,13 +19,11 @@ use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
 
-pub(crate) struct BatchedRolloutCore {
-    /// Lanes of every state outside a planning call. Within one, `state.batch_size` can be smaller.
-    batch_size: usize,
-    sample_cfg: SampleConfig,
-    noise_mode: BatchedNoiseMode,
-    state: BatchedRolloutState,
-    runner: RolloutPlanRunner,
+crate::pub_structs! {
+    pub(crate) struct BatchedRolloutCore {
+        batch_size: usize => "Lanes of every state outside a planning call. Within one, `state.batch_size` can be smaller.",
+        sample_cfg: SampleConfig, noise_mode: BatchedNoiseMode, state: BatchedRolloutState, runner: RolloutPlanRunner,
+    }
 }
 
 impl BatchedRolloutCore {
@@ -76,54 +74,18 @@ impl BatchedRolloutCore {
         })
     }
 
-    pub(crate) fn batch_size(&self) -> usize {
-        self.batch_size
-    }
-
-    pub(crate) fn device(&self) -> Device {
-        self.runner.device
-    }
-
-    pub(crate) fn dtype(&self) -> DType {
-        self.runner.dtype
-    }
-
-    pub(crate) fn sample_config(&self) -> &SampleConfig {
-        &self.sample_cfg
-    }
-
-    pub(crate) fn set_sample_config(
-        &mut self,
-        cfg: SampleConfig,
-        codec: &dyn crate::SpatialCodec,
-    ) -> Result<()> {
-        cfg.validate_for_codec(codec)?;
-        self.sample_cfg = cfg;
-        Ok(())
-    }
-
-    pub(crate) fn noise_mode(&self) -> BatchedNoiseMode {
-        self.noise_mode
-    }
-
-    pub(crate) fn set_noise_mode(&mut self, mode: BatchedNoiseMode) {
-        self.noise_mode = mode;
-    }
-
-    pub(crate) fn state(&self) -> &BatchedRolloutState {
-        &self.state
-    }
-
-    pub(crate) fn set_plans_enabled(&self, on: bool) {
-        self.runner.set_plans_enabled(on);
-    }
-
-    pub(crate) fn plan_replays(&self) -> u64 {
-        self.runner.plan_replays()
-    }
-
-    pub(crate) fn plan_refusal(&self) -> Option<String> {
-        self.runner.plan_refusal()
+    crate::short_fns! {
+        pub(crate) fn batch_size(&self) -> usize => self.batch_size;
+        pub(crate) fn device(&self) -> Device => self.runner.device;
+        pub(crate) fn dtype(&self) -> DType => self.runner.dtype;
+        pub(crate) fn sample_config(&self) -> &SampleConfig => &self.sample_cfg;
+        pub(crate) fn set_sample_config( &mut self, cfg: SampleConfig, codec: &dyn crate::SpatialCodec, ) -> Result<()> => { cfg.validate_for_codec(codec)?; self.sample_cfg = cfg; Ok(()) };
+        pub(crate) fn noise_mode(&self) -> BatchedNoiseMode => self.noise_mode;
+        pub(crate) fn set_noise_mode(&mut self, mode: BatchedNoiseMode) => { self.noise_mode = mode; };
+        pub(crate) fn state(&self) -> &BatchedRolloutState => &self.state;
+        pub(crate) fn set_plans_enabled(&self, on: bool) => { self.runner.set_plans_enabled(on); };
+        pub(crate) fn plan_replays(&self) -> u64 => self.runner.plan_replays();
+        pub(crate) fn plan_refusal(&self) -> Option<String> => self.runner.plan_refusal();
     }
 
     pub(crate) fn reset_broadcast<W: WorldModel>(
@@ -202,27 +164,7 @@ impl BatchedRolloutCore {
         self.set_fresh_state(model, context, action_history, seed)
     }
 
-    fn set_fresh_state<W: WorldModel>(
-        &mut self,
-        model: &W,
-        context: Tensor,
-        action_history: Tensor,
-        seed: Option<u64>,
-    ) -> Result<()> {
-        let b = self.batch_size;
-        let (_, _, h, w) = context.dims4()?;
-        let memory = init_batched_memory(model, b, [h, w], self.dtype(), self.device())?;
-        self.state = BatchedRolloutState {
-            context,
-            action_history,
-            memory,
-            batch_size: b,
-            step: 0,
-            seed: seed.unwrap_or(self.state.seed),
-            rng_counter: 0,
-        };
-        Ok(())
-    }
+    crate::short_fns!(fn set_fresh_state<W: WorldModel>( &mut self, model: &W, context: Tensor, action_history: Tensor, seed: Option<u64>, ) -> Result<()> => { let b = self.batch_size; let (_, _, h, w) = context.dims4()?; let memory = init_batched_memory(model, b, [h, w], self.dtype(), self.device())?; self.state = BatchedRolloutState { context, action_history, memory, batch_size: b, step: 0, seed: seed.unwrap_or(self.state.seed), rng_counter: 0, }; Ok(()) };);
 
     pub(crate) fn reset_from_rollout_state<W: WorldModel>(
         &mut self,
@@ -302,41 +244,11 @@ impl BatchedRolloutCore {
         self.set_fresh_state(model, ctx, action_history, seed)
     }
 
-    /// Reset a rollout from an encoded context, optionally replacing the noise seed.
-    pub(crate) fn reset_tensor<W: WorldModel>(
-        &mut self,
-        model: &W,
-        context: Tensor,
-        seed: Option<u64>,
-    ) -> Result<()> {
-        self.reset_tensor_impl(model, context, self.batch_size, seed, "BatchedRolloutEngine::reset_tensor")
-    }
-
-    pub(crate) fn reset_tensor_broadcast<W: WorldModel>(
-        &mut self,
-        model: &W,
-        context: Tensor,
-        seed: Option<u64>,
-    ) -> Result<()> {
-        self.reset_tensor_impl(model, context, 1, seed, "BatchedRolloutEngine::reset_tensor_broadcast")
-    }
-
-    pub(crate) fn fork_state(&self) -> BatchedRolloutState {
-        self.state.clone()
-    }
-
-    pub(crate) fn restore_state<W: WorldModel>(
-        &mut self,
-        model: &W,
-        state: BatchedRolloutState,
-    ) -> Result<()> {
-        let b = self.batch_size;
-        invalid_if!(
-            state.batch_size != b,
-            "BatchedRolloutEngine::restore_state: state batch_size {} != engine batch_size {b}",
-            state.batch_size
-        );
-        self.restore_lanes(model, state)
+    crate::short_fns! {
+        pub(crate) fn reset_tensor<W: WorldModel>( &mut self, model: &W, context: Tensor, seed: Option<u64>, ) -> Result<()> => self.reset_tensor_impl(model, context, self.batch_size, seed, "BatchedRolloutEngine::reset_tensor") => "Reset a rollout from an encoded context, optionally replacing the noise seed.";
+        pub(crate) fn reset_tensor_broadcast<W: WorldModel>( &mut self, model: &W, context: Tensor, seed: Option<u64>, ) -> Result<()> => self.reset_tensor_impl(model, context, 1, seed, "BatchedRolloutEngine::reset_tensor_broadcast");
+        pub(crate) fn fork_state(&self) -> BatchedRolloutState => self.state.clone();
+        pub(crate) fn restore_state<W: WorldModel>( &mut self, model: &W, state: BatchedRolloutState, ) -> Result<()> => { let b = self.batch_size; invalid_if!( state.batch_size != b, "BatchedRolloutEngine::restore_state: state batch_size {} != engine batch_size {b}", state.batch_size ); self.restore_lanes(model, state) };
     }
 
     /// Restore a state of any width. Planners return to the full width before they finish.
@@ -366,20 +278,9 @@ impl BatchedRolloutCore {
         Ok(())
     }
 
-    /// Undo everything since `state` was forked from this engine. Unlike [`Self::restore_state`] this cannot
-    /// fail, so an engine never stays at the width of a failed search.
-    pub(crate) fn roll_back(&mut self, state: BatchedRolloutState) {
-        self.state = state;
-    }
-
-    pub(crate) fn select_branches(&mut self, branch_indices: &[usize]) -> Result<()> {
-        let b = self.batch_size;
-        invalid_if!(
-            branch_indices.len() != b,
-            "BatchedRolloutEngine::select_branches: expected {b} indices, got {}",
-            branch_indices.len()
-        );
-        self.gather_lanes(branch_indices)
+    crate::short_fns! {
+        pub(crate) fn roll_back(&mut self, state: BatchedRolloutState) => { self.state = state; } => "Undo everything since `state` was forked from this engine. Unlike [`Self::restore_state`] this cannot\nfail, so an engine never stays at the width of a failed search.";
+        pub(crate) fn select_branches(&mut self, branch_indices: &[usize]) -> Result<()> => { let b = self.batch_size; invalid_if!( branch_indices.len() != b, "BatchedRolloutEngine::select_branches: expected {b} indices, got {}", branch_indices.len() ); self.gather_lanes(branch_indices) };
     }
 
     /// Move the state in lane `lanes[i]` to lane `i`, leaving `lanes.len()` lanes.

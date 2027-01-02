@@ -10,40 +10,22 @@ use crate::world::{bail_cfg, bail_fmt, checked_rgb_bytes};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
-/// One episode cached as a single contiguous RGB24 buffer (either resized to `target_w * target_h`, or at each
-/// frame's native source resolution when crop-before-resize caching is enabled).
-pub(crate) struct CachedEpisode {
-    /// Contiguous RGB24 pixels across all `N` frames.
-    pub(crate) rgb24: Vec<u8>,
-    /// Bytes per frame when uniform resized (`target_w * target_h * 3`), or `0` when variable source-res (`source_frames.is_some()`).
-    pub(crate) frame_bytes: usize,
-    /// Per-frame `(byte_offset, byte_len)` when cached at native source resolution for pre-resize cropping.
-    pub(crate) source_frames: Option<Vec<(usize, usize)>>,
-    /// Original episode `[width, height]` before resizing.
-    pub(crate) orig_size: [u32; 2],
-    /// Exact original `[width, height]` of each frame before resizing (for loose episodes with varying sizes).
-    pub(crate) frame_orig_sizes: Vec<[u32; 2]>,
-    /// Episode transitions (`N - 1` steps), populated when transition caching is enabled.
-    pub(crate) transitions: Option<EpisodeTransitions>,
+crate::pub_structs! {
+    #[doc = "One episode cached as a single contiguous RGB24 buffer (either resized to `target_w * target_h`, or at each\nframe's native source resolution when crop-before-resize caching is enabled)."]
+    pub(crate) struct CachedEpisode {
+        pub(crate) rgb24: Vec<u8> => "Contiguous RGB24 pixels across all `N` frames.",
+        pub(crate) frame_bytes: usize => "Bytes per frame when uniform resized (`target_w * target_h * 3`), or `0` when variable source-res (`source_frames.is_some()`).",
+        pub(crate) source_frames: Option<Vec<(usize, usize)>> => "Per-frame `(byte_offset, byte_len)` when cached at native source resolution for pre-resize cropping.",
+        pub(crate) orig_size: [u32; 2] => "Original episode `[width, height]` before resizing.",
+        pub(crate) frame_orig_sizes: Vec<[u32; 2]> => "Exact original `[width, height]` of each frame before resizing (for loose episodes with varying sizes).",
+        pub(crate) transitions: Option<EpisodeTransitions> => "Episode transitions (`N - 1` steps), populated when transition caching is enabled.",
+    }
 }
 
 impl CachedEpisode {
-    /// Contiguous RGB24 slice for frame `frame_idx` when cached at uniform target resolution.
-    #[inline]
-    pub(crate) fn frame_slice(&self, frame_idx: usize) -> &[u8] {
-        let off = frame_idx * self.frame_bytes;
-        &self.rgb24[off..off + self.frame_bytes]
-    }
-
-    /// Native source-resolution RGB24 slice and `[width, height]` when cached for pre-resize cropping.
-    #[inline]
-    pub(crate) fn source_frame(&self, frame_idx: usize) -> Option<(&[u8], [u32; 2])> {
-        if let Some(ref spans) = self.source_frames {
-            let (off, len) = spans[frame_idx];
-            Some((&self.rgb24[off..off + len], self.frame_orig_sizes[frame_idx]))
-        } else {
-            None
-        }
+    crate::short_fns! {
+        #[inline] pub(crate) fn frame_slice(&self, frame_idx: usize) -> &[u8] => { let off = frame_idx * self.frame_bytes; &self.rgb24[off..off + self.frame_bytes] } => "Contiguous RGB24 slice for frame `frame_idx` when cached at uniform target resolution.";
+        #[inline] pub(crate) fn source_frame(&self, frame_idx: usize) -> Option<(&[u8], [u32; 2])> => { if let Some(ref spans) = self.source_frames { let (off, len) = spans[frame_idx]; Some((&self.rgb24[off..off + len], self.frame_orig_sizes[frame_idx])) } else { None } } => "Native source-resolution RGB24 slice and `[width, height]` when cached for pre-resize cropping.";
     }
 }
 
@@ -95,49 +77,24 @@ fn cache_bytes_with_mode(
         .fold(0u64, u64::saturating_add)
 }
 
-/// Computes the exact RAM reservation needed to cache every episode (frames + transitions) at `size`.
-pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
-    cache_bytes_with_mode(ds, size, true, false)
+crate::short_fns! {
+    pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 => cache_bytes_with_mode(ds, size, true, false) => "Computes the exact RAM reservation needed to cache every episode (frames + transitions) at `size`.";
+    pub fn world_ram_cache_frame_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 => cache_bytes_with_mode(ds, size, false, false) => "Computes the exact RAM reservation needed to cache only resized RGB24 frames of `ds` at `size`.";
 }
 
-/// Computes the exact RAM reservation needed to cache only resized RGB24 frames of `ds` at `size`.
-pub fn world_ram_cache_frame_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
-    cache_bytes_with_mode(ds, size, false, false)
-}
-
-/// Resized per-episode contiguous RGB24 cache bound to one [`WorldDataset`] and sharing the crate's
-/// global 80% memory reservation.
-pub struct WorldRamCache {
-    ds: Arc<dyn WorldDataset>,
-    size: [u32; 2],
-    resize_mode: ResizeMode,
-    cache_transitions: bool,
-    preserve_source_res: bool,
-    slots: Vec<Mutex<Option<Arc<CachedEpisode>>>>,
-    _reserved: Reservation,
+crate::pub_structs! {
+    #[doc = "Resized per-episode contiguous RGB24 cache bound to one [`WorldDataset`] and sharing the crate's\nglobal 80% memory reservation."]
+    pub struct WorldRamCache {
+        ds: Arc<dyn WorldDataset>, size: [u32; 2], resize_mode: ResizeMode, cache_transitions: bool, preserve_source_res: bool,
+        slots: Vec<Mutex<Option<Arc<CachedEpisode>>>>, _reserved: Reservation,
+    }
 }
 
 impl WorldRamCache {
-    /// Creates a cache for `ds` at `size` (frames + transitions), reserving its bytes against the
-    /// shared process-wide RAM budget.
-    pub fn new(ds: Arc<dyn WorldDataset>, size: [u32; 2], resize_mode: ResizeMode) -> Result<Self> {
-        Self::build(ds, size, resize_mode, true, false)
-    }
-
-    /// Creates a cache for `ds` preserving native source-resolution RGB24 frames (for pre-resize crop
-    /// augmentation), charged against the shared process-wide RAM budget.
-    pub(crate) fn new_source_res(
-        ds: Arc<dyn WorldDataset>,
-        size: [u32; 2],
-        resize_mode: ResizeMode,
-    ) -> Result<Self> {
-        Self::build(ds, size, resize_mode, true, true)
-    }
-
-    /// Creates a frame-only cache for `ds` at `size` that never reads episode transitions, reserving
-    /// its bytes against the shared process-wide RAM budget.
-    pub fn new_frames(ds: Arc<dyn WorldDataset>, size: [u32; 2], resize_mode: ResizeMode) -> Result<Self> {
-        Self::build(ds, size, resize_mode, false, false)
+    crate::short_fns! {
+        pub fn new(ds: Arc<dyn WorldDataset>, size: [u32; 2], resize_mode: ResizeMode) -> Result<Self> => Self::build(ds, size, resize_mode, true, false) => "Creates a cache for `ds` at `size` (frames + transitions), reserving its bytes against the\nshared process-wide RAM budget.";
+        pub(crate) fn new_source_res( ds: Arc<dyn WorldDataset>, size: [u32; 2], resize_mode: ResizeMode, ) -> Result<Self> => Self::build(ds, size, resize_mode, true, true) => "Creates a cache for `ds` preserving native source-resolution RGB24 frames (for pre-resize crop\naugmentation), charged against the shared process-wide RAM budget.";
+        pub fn new_frames(ds: Arc<dyn WorldDataset>, size: [u32; 2], resize_mode: ResizeMode) -> Result<Self> => Self::build(ds, size, resize_mode, false, false) => "Creates a frame-only cache for `ds` at `size` that never reads episode transitions, reserving\nits bytes against the shared process-wide RAM budget.";
     }
 
     fn build(
@@ -175,10 +132,7 @@ impl WorldRamCache {
         })
     }
 
-    /// Target `[width, height]` of cached frames.
-    pub fn size(&self) -> [u32; 2] {
-        self.size
-    }
+    crate::short_fns!(pub fn size(&self) -> [u32; 2] => self.size => "Target `[width, height]` of cached frames.";);
 
     /// Runs `f` on the cached, resized RGB24 bytes (`width * height * 3`) of `(ep, frame_idx)` from
     /// the bound dataset, decoding and resizing episode `ep` once on first access.
@@ -337,34 +291,20 @@ mod tests {
     use crate::world::types::ActionSpace;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct MockWorldDataset {
-        inner: crate::world::dataset::InMemoryWorldDataset,
-        reads: AtomicUsize,
+    crate::pub_structs! {
+        struct MockWorldDataset { inner: crate::world::dataset::InMemoryWorldDataset, reads: AtomicUsize, }
     }
 
     impl WorldDataset for MockWorldDataset {
         crate::world::dataset::impl_world_dataset_meta!(delegate | self | &self.inner);
-        fn len(&self) -> usize {
-            self.inner.len()
-        }
-        fn episode_len(&self, ep: usize) -> usize {
-            self.inner.episode_len(ep)
-        }
-        fn episode_id(&self, ep: usize) -> &str {
-            self.inner.episode_id(ep)
-        }
-        fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-            self.inner.episode_resolution(ep)
-        }
-        fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            self.inner.get_frame(ep, frame)
-        }
-        fn get_transitions(&self, _ep: usize) -> Result<EpisodeTransitions> {
-            Err(DataError::Format("transitions unreadable".into()))
-        }
-        fn get_meta_json(&self, _ep: usize) -> Result<Option<String>> {
-            Ok(None)
+        crate::short_fns! {
+            fn len(&self) -> usize => self.inner.len();
+            fn episode_len(&self, ep: usize) -> usize => self.inner.episode_len(ep);
+            fn episode_id(&self, ep: usize) -> &str => self.inner.episode_id(ep);
+            fn episode_resolution(&self, ep: usize) -> [u32; 2] => self.inner.episode_resolution(ep);
+            fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> => { self.reads.fetch_add(1, Ordering::Relaxed); self.inner.get_frame(ep, frame) };
+            fn get_transitions(&self, _ep: usize) -> Result<EpisodeTransitions> => Err(DataError::Format("transitions unreadable".into()));
+            fn get_meta_json(&self, _ep: usize) -> Result<Option<String>> => Ok(None);
         }
     }
 
@@ -394,19 +334,9 @@ mod tests {
         }
     }
 
-    fn mock_ds(episodes: Vec<Vec<Image>>) -> Arc<MockWorldDataset> {
-        Arc::new(MockWorldDataset { inner: in_mem_ds(episodes), reads: AtomicUsize::new(0) })
-    }
-
-    fn sample_episodes() -> Vec<Vec<Image>> {
-        vec![
-            vec![
-                Image::new(4, 4, [10, 20, 30]),
-                Image::new(4, 4, [40, 50, 60]),
-                Image::new(4, 4, [70, 80, 90]),
-            ],
-            vec![Image::new(4, 4, [100, 150, 200]), Image::new(4, 4, [255, 0, 128])],
-        ]
+    crate::short_fns! {
+        fn mock_ds(episodes: Vec<Vec<Image>>) -> Arc<MockWorldDataset> => Arc::new(MockWorldDataset { inner: in_mem_ds(episodes), reads: AtomicUsize::new(0) });
+        fn sample_episodes() -> Vec<Vec<Image>> => vec![ vec![ Image::new(4, 4, [10, 20, 30]), Image::new(4, 4, [40, 50, 60]), Image::new(4, 4, [70, 80, 90]), ], vec![Image::new(4, 4, [100, 150, 200]), Image::new(4, 4, [255, 0, 128])], ];
     }
 
     #[test]

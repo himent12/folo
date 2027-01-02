@@ -90,11 +90,9 @@ pub struct DiskImageCache {
     space: fn(&Path) -> Option<u64>,
 }
 
-/// What the cache has of an image.
-enum Found {
-    Hit(CachedImage),
-    /// With the tag of the entry to write, if the image may be stored.
-    Miss(Option<Tag>),
+crate::pub_enums! {
+    /// What the cache has of an image.
+    enum Found { Hit(CachedImage), Miss(Option<Tag>) => "With the tag of the entry to write, if the image may be stored.", }
 }
 
 impl DiskImageCache {
@@ -121,20 +119,10 @@ impl DiskImageCache {
         Ok(DiskImageCache { dir, options, index: Mutex::new(index), space: free_space })
     }
 
-    fn make_folder(dir: &Path) -> Result<()> {
-        crate::guard::check(dir)
-            .and_then(|()| std::fs::create_dir_all(dir))
-            .map_err(|e| DataError::io(dir, e))
-    }
-
-    /// The folder that holds the entries.
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// The settings the cache was opened with.
-    pub fn options(&self) -> DiskCacheOptions {
-        self.options
+    crate::short_fns! {
+        fn make_folder(dir: &Path) -> Result<()> => crate::guard::check(dir) .and_then(|()| std::fs::create_dir_all(dir)) .map_err(|e| DataError::io(dir, e));
+        pub fn dir(&self) -> &Path => &self.dir => "The folder that holds the entries.";
+        pub fn options(&self) -> DiskCacheOptions => self.options => "The settings the cache was opened with.";
     }
 
     /// The image file at `path`: from the cache, or decoded by [`read_image`] and stored for the next time.
@@ -180,55 +168,13 @@ impl DiskImageCache {
         Ok(Found::Miss(tag.filter(|_| stamp.is_some_and(|s| s.settled(SystemTime::now())))))
     }
 
-    fn decode(&self, path: &Path) -> Result<CachedImage> {
-        let image = read_image(path)?;
-        let orig_size = [image.width, image.height];
-        let [w, h] = self.stored_size(orig_size);
-        if [w, h] == orig_size {
-            return Ok(CachedImage { image, orig_size });
-        }
-        let small = crate::resize::resize(&image, w, h);
-        crate::buffers::recycle(image.data);
-        Ok(CachedImage { image: small, orig_size })
-    }
-
-    /// The size at which an image of `[w, h]` pixels is stored.
-    fn stored_size(&self, [w, h]: [u32; 2]) -> [u32; 2] {
-        match self.options.max_side {
-            Some(max) if w.max(h) > max => fit_rect_dims(w, h, max, max).into(),
-            _ => [w, h],
-        }
-    }
-
-    /// The most the folder may hold, when its entries take `on_disk` bytes of the drive and leave `free`.
-    fn limit(&self, on_disk: u64, free: Option<u64>) -> Option<u64> {
-        let by_space = self
-            .options
-            .min_free
-            .zip(free)
-            .map(|(min, free)| on_disk.saturating_add(free).saturating_sub(min));
-        self.options.max_bytes.into_iter().chain(by_space).min()
-    }
-
-    /// Makes room for the entry of `decoded`, for [`Self::write`]. `None` if there is none, or if the entry is there or
-    /// being written.
-    fn reserve(&self, tag: &Tag, decoded: &CachedImage) -> Option<u64> {
-        let mut index = self.index();
-        let max = self.limit(index.on_disk(), self.free());
-        index.reserve(&self.dir, tag.key, entry::file_len(&decoded.image), max)
-    }
-
-    /// Whether the entry of `tag`, of `len` bytes, is still to be made and would find room now.
-    fn wants(&self, tag: &Tag, len: u64) -> bool {
-        let mut index = self.index();
-        let max = self.limit(index.on_disk(), self.free());
-        index.wants(tag.key, len, max)
-    }
-
-    /// Free bytes of the drive, if `min_free` needs them. Asked each time, because other programs write to the drive too.
-    /// It takes microseconds, and decoding an image milliseconds.
-    fn free(&self) -> Option<u64> {
-        self.options.min_free.and_then(|_| (self.space)(&self.dir))
+    crate::short_fns! {
+        fn decode(&self, path: &Path) -> Result<CachedImage> => { let image = read_image(path)?; let orig_size = [image.width, image.height]; let [w, h] = self.stored_size(orig_size); if [w, h] == orig_size { return Ok(CachedImage { image, orig_size }); } let small = crate::resize::resize(&image, w, h); crate::buffers::recycle(image.data); Ok(CachedImage { image: small, orig_size }) };
+        fn stored_size(&self, [w, h]: [u32; 2]) -> [u32; 2] => { match self.options.max_side { Some(max) if w.max(h) > max => fit_rect_dims(w, h, max, max).into(), _ => [w, h], } } => "The size at which an image of `[w, h]` pixels is stored.";
+        fn limit(&self, on_disk: u64, free: Option<u64>) -> Option<u64> => { let by_space = self .options .min_free .zip(free) .map(|(min, free)| on_disk.saturating_add(free).saturating_sub(min)); self.options.max_bytes.into_iter().chain(by_space).min() } => "The most the folder may hold, when its entries take `on_disk` bytes of the drive and leave `free`.";
+        fn reserve(&self, tag: &Tag, decoded: &CachedImage) -> Option<u64> => { let mut index = self.index(); let max = self.limit(index.on_disk(), self.free()); index.reserve(&self.dir, tag.key, entry::file_len(&decoded.image), max) } => "Makes room for the entry of `decoded`, for [`Self::write`]. `None` if there is none, or if the entry is there or\nbeing written.";
+        fn wants(&self, tag: &Tag, len: u64) -> bool => { let mut index = self.index(); let max = self.limit(index.on_disk(), self.free()); index.wants(tag.key, len, max) } => "Whether the entry of `tag`, of `len` bytes, is still to be made and would find room now.";
+        fn free(&self) -> Option<u64> => self.options.min_free.and_then(|_| (self.space)(&self.dir)) => "Free bytes of the drive, if `min_free` needs them. Asked each time, because other programs write to the drive too.\nIt takes microseconds, and decoding an image milliseconds.";
     }
 
     /// Writes an entry. Not under the lock: other threads go on reading and writing.
@@ -246,18 +192,9 @@ impl DiskImageCache {
         self.index().finish(&self.dir, tag.key, reserved, end);
     }
 
-    /// What the cache did since it was opened, and what it holds. Entries that another process adds are counted once
-    /// this one reads them.
-    pub fn stats(&self) -> DiskCacheStats {
-        self.index().stats()
-    }
-
-    /// Removes every entry, and what interrupted writes left behind. The folder and other files in it stay.
-    pub fn clear(&self) -> Result<()> {
-        self.index().clear(&self.dir).map_err(|e| DataError::io(&self.dir, e))
-    }
-
-    fn index(&self) -> MutexGuard<'_, Index> {
-        self.index.lock().unwrap_or_else(|p| p.into_inner())
+    crate::short_fns! {
+        pub fn stats(&self) -> DiskCacheStats => self.index().stats() => "What the cache did since it was opened, and what it holds. Entries that another process adds are counted once\nthis one reads them.";
+        pub fn clear(&self) -> Result<()> => self.index().clear(&self.dir).map_err(|e| DataError::io(&self.dir, e)) => "Removes every entry, and what interrupted writes left behind. The folder and other files in it stay.";
+        fn index(&self) -> MutexGuard<'_, Index> => self.index.lock().unwrap_or_else(|p| p.into_inner());
     }
 }

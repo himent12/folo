@@ -33,28 +33,12 @@ crate::data_structs! {
 }
 
 impl LoaderConfig {
-    /// A validation loader config: no shuffle, no augmentation, keep the last batch.
-    pub fn val(batch_size: usize, imgsz: u32) -> Self {
-        LoaderConfig { batch_size, imgsz, shuffle: false, augment: None, ..LoaderConfig::default() }
-    }
+    crate::short_fns!(pub fn val(batch_size: usize, imgsz: u32) -> Self => { LoaderConfig { batch_size, imgsz, shuffle: false, augment: None, ..LoaderConfig::default() } } => "A validation loader config: no shuffle, no augmentation, keep the last batch.";);
 }
 
-#[inline]
-fn round_to_32(v: f64) -> u32 {
-    let steps = (v / 32.0).round().clamp(2.0, (u32::MAX / 32) as f64) as u32;
-    steps * 32
-}
-
-/// Inclusive `[lo, hi]` multiple-of-32 resolution bounds (each `>= 64`) for `imgsz` and `multi_scale`.
-/// Returns `(imgsz, imgsz)` when `multi_scale <= 0.0`.
-pub fn multi_scale_bounds(imgsz: u32, multi_scale: f32) -> (u32, u32) {
-    if multi_scale <= 0.0 {
-        return (imgsz, imgsz);
-    }
-    let (s, ms) = (imgsz as f64, multi_scale as f64);
-    let lo = round_to_32(s * (1.0 - ms));
-    let hi = round_to_32(s * (1.0 + ms)).max(lo);
-    (lo, hi)
+crate::short_fns! {
+    #[inline] fn round_to_32(v: f64) -> u32 => { let steps = (v / 32.0).round().clamp(2.0, (u32::MAX / 32) as f64) as u32; steps * 32 };
+    pub fn multi_scale_bounds(imgsz: u32, multi_scale: f32) -> (u32, u32) => { if multi_scale <= 0.0 { return (imgsz, imgsz); } let (s, ms) = (imgsz as f64, multi_scale as f64); let lo = round_to_32(s * (1.0 - ms)); let hi = round_to_32(s * (1.0 + ms)).max(lo); (lo, hi) } => "Inclusive `[lo, hi]` multiple-of-32 resolution bounds (each `>= 64`) for `imgsz` and `multi_scale`.\nReturns `(imgsz, imgsz)` when `multi_scale <= 0.0`.";
 }
 
 /// Deterministic square multiple-of-32 resolution sampled for `(seed, epoch, batch_idx)` when `multi_scale > 0.0`.
@@ -73,18 +57,7 @@ pub fn multi_scale_imgsz(imgsz: u32, multi_scale: f32, seed: u64, epoch: u32, ba
     lo + (rng.below(steps) as u32) * 32
 }
 
-/// Deterministic square multiple-of-32 resolution held constant for `interval` consecutive batches (`>= 1`).
-/// Equal to [`multi_scale_imgsz`] when `interval == 1`.
-pub fn multi_scale_imgsz_at(
-    imgsz: u32,
-    multi_scale: f32,
-    interval: usize,
-    seed: u64,
-    epoch: u32,
-    batch_idx: usize,
-) -> u32 {
-    multi_scale_imgsz(imgsz, multi_scale, seed, epoch, batch_idx / interval.max(1))
-}
+crate::short_fns!(pub fn multi_scale_imgsz_at( imgsz: u32, multi_scale: f32, interval: usize, seed: u64, epoch: u32, batch_idx: usize, ) -> u32 => multi_scale_imgsz(imgsz, multi_scale, seed, epoch, batch_idx / interval.max(1)) => "Deterministic square multiple-of-32 resolution held constant for `interval` consecutive batches (`>= 1`).\nEqual to [`multi_scale_imgsz`] when `interval == 1`.";);
 
 crate::data_structs! {
     /// Where an image in a batch came from and how it was letterboxed.
@@ -122,20 +95,12 @@ crate::data_structs! {
 }
 
 impl ImageMeta {
-    /// Maps network-pixel corners `[x1, y1, x2, y2]` back to original pixels (clipped).
-    pub fn unmap_xyxy(&self, xyxy: [f32; 4]) -> [f32; 4] {
-        crate::letterbox::unmap_xyxy(self.orig_size, self.ratio, self.pad, xyxy)
-    }
+    crate::short_fns!(pub fn unmap_xyxy(&self, xyxy: [f32; 4]) -> [f32; 4] => crate::letterbox::unmap_xyxy(self.orig_size, self.ratio, self.pad, xyxy) => "Maps network-pixel corners `[x1, y1, x2, y2]` back to original pixels (clipped).";);
 }
 
 impl Batch {
-    /// Number of images.
-    pub fn len(&self) -> usize {
-        self.shape[0]
-    }
-
-    /// Whether the batch has no images.
-    pub fn is_empty(&self) -> bool {
-        self.shape[0] == 0
+    crate::short_fns! {
+        pub fn len(&self) -> usize => self.shape[0] => "Number of images.";
+        pub fn is_empty(&self) -> bool => self.shape[0] == 0 => "Whether the batch has no images.";
     }
 }

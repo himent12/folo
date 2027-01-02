@@ -45,14 +45,7 @@ fn symmetric_bounds_keep_legacy_pixels_boxes_and_rng() {
     compare(legacy, explicit, 14);
 }
 
-fn check_planar(
-    tf: TrainTransform,
-    size: [u32; 2],
-    ds: &dyn Dataset,
-    ctx: Option<&VfmContext<'_>>,
-) -> (Transformed, Option<VfmSamples>) {
-    check_planar_seed(tf, size, ds, ctx, 42)
-}
+crate::short_fns!(fn check_planar( tf: TrainTransform, size: [u32; 2], ds: &dyn Dataset, ctx: Option<&VfmContext<'_>>, ) -> (Transformed, Option<VfmSamples>) => check_planar_seed(tf, size, ds, ctx, 42););
 
 fn check_planar_seed(
     tf: TrainTransform,

@@ -45,51 +45,10 @@ fn parse_csv_line(line: &str, delim: char) -> std::result::Result<Vec<String>, S
     Ok(fields)
 }
 
-fn find_csv_col(headers: &[String], explicit: Option<&str>, defaults: &[&str]) -> Option<usize> {
-    if let Some(target) = explicit {
-        return headers
-            .iter()
-            .position(|h| h == target)
-            .or_else(|| headers.iter().position(|h| h.eq_ignore_ascii_case(target)));
-    }
-    defaults.iter().find_map(|&cand| headers.iter().position(|h| h.eq_ignore_ascii_case(cand)))
-}
-
-fn is_known_meta_column(name: &str) -> bool {
-    const EXTRA_META: &[&str] = &[
-        "step",
-        "step_idx",
-        "frame_idx",
-        "frame_index",
-        "index",
-        "idx",
-        "terminated",
-        "truncated",
-        "meta",
-        "info",
-        "split",
-    ];
-    [DEFAULT_REWARD_COLS, DEFAULT_DONE_COLS, DEFAULT_TS_COLS, DEFAULT_EP_COLS, DEFAULT_FRAME_COLS, EXTRA_META]
-        .iter()
-        .any(|list| list.iter().any(|&c| name.eq_ignore_ascii_case(c)))
-}
-
-fn resolve_csv_col(
-    path: &Path,
-    headers: &[String],
-    kind: &str,
-    explicit: Option<&str>,
-    defaults: &[&str],
-) -> Result<Option<usize>> {
-    if let Some(target) = explicit {
-        return find_csv_col(headers, Some(target), &[]).map(Some).ok_or_else(|| {
-            DataError::Format(format!(
-                "{}: configured {kind} column {target:?} not found in CSV header {headers:?}",
-                crate::paths::shown(path)
-            ))
-        });
-    }
-    Ok(find_csv_col(headers, None, defaults))
+crate::short_fns! {
+    fn find_csv_col(headers: &[String], explicit: Option<&str>, defaults: &[&str]) -> Option<usize> => { if let Some(target) = explicit { return headers .iter() .position(|h| h == target) .or_else(|| headers.iter().position(|h| h.eq_ignore_ascii_case(target))); } defaults.iter().find_map(|&cand| headers.iter().position(|h| h.eq_ignore_ascii_case(cand))) };
+    fn is_known_meta_column(name: &str) -> bool => { const EXTRA_META: &[&str] = &[ "step", "step_idx", "frame_idx", "frame_index", "index", "idx", "terminated", "truncated", "meta", "info", "split", ]; [DEFAULT_REWARD_COLS, DEFAULT_DONE_COLS, DEFAULT_TS_COLS, DEFAULT_EP_COLS, DEFAULT_FRAME_COLS, EXTRA_META] .iter() .any(|list| list.iter().any(|&c| name.eq_ignore_ascii_case(c))) };
+    fn resolve_csv_col( path: &Path, headers: &[String], kind: &str, explicit: Option<&str>, defaults: &[&str], ) -> Result<Option<usize>> => { if let Some(target) = explicit { return find_csv_col(headers, Some(target), &[]).map(Some).ok_or_else(|| { DataError::Format(format!( "{}: configured {kind} column {target:?} not found in CSV header {headers:?}", crate::paths::shown(path) )) }); } Ok(find_csv_col(headers, None, defaults)) };
 }
 
 fn parse_single_csv_action(raw: &str) -> std::result::Result<RawAction, String> {
@@ -124,18 +83,7 @@ fn parse_single_csv_action(raw: &str) -> std::result::Result<RawAction, String> 
     Ok(RawAction::Name(s.to_string()))
 }
 
-fn parse_finite<T: std::str::FromStr>(
-    raw: &str,
-    label: &str,
-    is_finite: impl Fn(&T) -> bool,
-) -> std::result::Result<T, String> {
-    let s = raw.trim();
-    let v: T = s.parse().map_err(|_| format!("invalid {label} {s:?}"))?;
-    if !is_finite(&v) {
-        return Err(format!("non-finite {label} {s:?}"));
-    }
-    Ok(v)
-}
+crate::short_fns!(fn parse_finite<T: std::str::FromStr>( raw: &str, label: &str, is_finite: impl Fn(&T) -> bool, ) -> std::result::Result<T, String> => { let s = raw.trim(); let v: T = s.parse().map_err(|_| format!("invalid {label} {s:?}"))?; if !is_finite(&v) { return Err(format!("non-finite {label} {s:?}")); } Ok(v) };);
 
 pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Result<ParsedLog> {
     let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());

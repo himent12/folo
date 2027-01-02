@@ -19,9 +19,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    fn of(m: &std::fs::Metadata) -> Self {
-        Entry { is_file: m.is_file(), stamp: Stamp::of(m) }
-    }
+    crate::short_fns!(fn of(m: &std::fs::Metadata) -> Self => { Entry { is_file: m.is_file(), stamp: Stamp::of(m) } };);
 }
 
 /// The listed folders of one open (one directory read instead of a stat per file).
@@ -51,65 +49,34 @@ impl Listing {
         Listing { dirs }
     }
 
-    fn stat(&self, path: &Path) -> Option<Entry> {
-        if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
-            && let Some(e) = self.dirs.get(dir).and_then(|m| m.get(name))
-        {
-            return Some(*e);
-        }
-        std::fs::metadata(path).ok().map(|m| Entry::of(&m))
-    }
+    crate::short_fns!(fn stat(&self, path: &Path) -> Option<Entry> => { if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) && let Some(e) = self.dirs.get(dir).and_then(|m| m.get(name)) { return Some(*e); } std::fs::metadata(path).ok().map(|m| Entry::of(&m)) };);
 }
 
-/// Lists `dir`, which has about `n` files.
-fn list_dir(dir: &Path, n: usize) -> Option<HashMap<OsString, Entry>> {
-    let mut out = HashMap::with_capacity(n);
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let Ok(ty) = e.file_type() else { continue };
-        if !ty.is_symlink()
-            && let Ok(m) = e.metadata()
-        {
-            out.insert(e.file_name(), Entry::of(&m));
-        }
-    }
-    Some(out)
+crate::short_fns!(fn list_dir(dir: &Path, n: usize) -> Option<HashMap<OsString, Entry>> => { let mut out = HashMap::with_capacity(n); for e in std::fs::read_dir(dir).ok()?.flatten() { let Ok(ty) = e.file_type() else { continue }; if !ty.is_symlink() && let Ok(m) = e.metadata() { out.insert(e.file_name(), Entry::of(&m)); } } Some(out) } => "Lists `dir`, which has about `n` files.";);
+
+crate::pub_enums! {
+    /// What reading an image's header gave.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum ImageProbe { Size(u32, u32), Corrupt(String), }
+    /// What parsing a YOLO label file gave (independent of any `soft_scores.jsonl` sidecar).
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum LabelParse { Parsed { boxes: Vec<BBox>, warnings: Vec<String>, raw_lines: u32, dropped_indices: Vec<u32>, }, Broken(String), }
+    /// A result learnt during this open, for the cache.
+    pub(crate) enum Fresh { Image(PathBuf, Stamp, ImageProbe), Label(PathBuf, Stamp, Option<usize>, LabelParse), }
 }
 
-/// What reading an image's header gave.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ImageProbe {
-    Size(u32, u32),
-    Corrupt(String),
-}
-
-/// What parsing a YOLO label file gave (independent of any `soft_scores.jsonl` sidecar).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum LabelParse {
-    Parsed { boxes: Vec<BBox>, warnings: Vec<String>, raw_lines: u32, dropped_indices: Vec<u32> },
-    Broken(String),
-}
-
-/// A result learnt during this open, for the cache.
-pub(crate) enum Fresh {
-    Image(PathBuf, Stamp, ImageProbe),
-    Label(PathBuf, Stamp, Option<usize>, LabelParse),
-}
-
-#[derive(Default)]
-struct DirCache {
-    images: HashMap<String, (Stamp, ImageProbe)>,
-    labels: HashMap<String, (Stamp, Option<u64>, LabelParse)>,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct DirCache { images: HashMap<String, (Stamp, ImageProbe)>, labels: HashMap<String, (Stamp, Option<u64>, LabelParse)>, }
 }
 
 pub(super) const KIND: &str = "dir";
 
-/// The listings and cached results of one [`super::super::build_entries`] call.
-pub(crate) struct Probes {
-    settings: Settings,
-    listing: Listing,
-    dirs: HashMap<PathBuf, DirCache>,
-    keys: HashMap<PathBuf, String>,
-    now: SystemTime,
+crate::pub_structs! {
+    /// The listings and cached results of one [`super::super::build_entries`] call.
+    pub(crate) struct Probes {
+        settings: Settings, listing: Listing, dirs: HashMap<PathBuf, DirCache>, keys: HashMap<PathBuf, String>, now: SystemTime,
+    }
 }
 
 impl Probes {
@@ -134,24 +101,11 @@ impl Probes {
         Probes { settings, listing, dirs, keys, now }
     }
 
-    pub fn stat(&self, path: &Path) -> Option<Entry> {
-        self.listing.stat(path)
-    }
-
-    pub fn cacheable(&self, path: &Path, stamp: Option<Stamp>) -> Option<Stamp> {
-        let dir = path.parent()?;
-        let _name = path.file_name()?.to_str()?;
-        stamp.filter(|s| self.dirs.contains_key(dir) && s.settled(self.now))
-    }
-
-    pub fn image(&self, path: &Path, stamp: Stamp) -> Option<&ImageProbe> {
-        let (s, p) = self.dirs.get(path.parent()?)?.images.get(path.file_name()?.to_str()?)?;
-        (*s == stamp).then_some(p)
-    }
-
-    pub fn label(&self, path: &Path, stamp: Stamp, num_classes: Option<usize>) -> Option<&LabelParse> {
-        let (s, nc, p) = self.dirs.get(path.parent()?)?.labels.get(path.file_name()?.to_str()?)?;
-        (*s == stamp && *nc == num_classes.map(|n| n as u64)).then_some(p)
+    crate::short_fns! {
+        pub fn stat(&self, path: &Path) -> Option<Entry> => self.listing.stat(path);
+        pub fn cacheable(&self, path: &Path, stamp: Option<Stamp>) -> Option<Stamp> => { let dir = path.parent()?; let _name = path.file_name()?.to_str()?; stamp.filter(|s| self.dirs.contains_key(dir) && s.settled(self.now)) };
+        pub fn image(&self, path: &Path, stamp: Stamp) -> Option<&ImageProbe> => { let (s, p) = self.dirs.get(path.parent()?)?.images.get(path.file_name()?.to_str()?)?; (*s == stamp).then_some(p) };
+        pub fn label(&self, path: &Path, stamp: Stamp, num_classes: Option<usize>) -> Option<&LabelParse> => { let (s, nc, p) = self.dirs.get(path.parent()?)?.labels.get(path.file_name()?.to_str()?)?; (*s == stamp && *nc == num_classes.map(|n| n as u64)).then_some(p) };
     }
 
     pub fn save(mut self, fresh: Vec<Fresh>) {
@@ -188,17 +142,10 @@ impl Probes {
         }
     }
 
-    fn still_valid(&self, dir: &Path, mut old: DirCache) -> DirCache {
-        let same = |name: &str, s: &Stamp| self.stat(&dir.join(name)).and_then(|e| e.stamp) == Some(*s);
-        old.images.retain(|n, (s, _)| same(n, s));
-        old.labels.retain(|n, (s, _, _)| same(n, s));
-        old
-    }
+    crate::short_fns!(fn still_valid(&self, dir: &Path, mut old: DirCache) -> DirCache => { let same = |name: &str, s: &Stamp| self.stat(&dir.join(name)).and_then(|e| e.stamp) == Some(*s); old.images.retain(|n, (s, _)| same(n, s)); old.labels.retain(|n, (s, _, _)| same(n, s)); old };);
 }
 
-fn key(dir: &Path) -> Option<String> {
-    std::fs::canonicalize(dir).ok()?.into_os_string().into_string().ok()
-}
+crate::short_fns!(fn key(dir: &Path) -> Option<String> => std::fs::canonicalize(dir).ok()?.into_os_string().into_string().ok(););
 
 fn encode(d: &DirCache) -> Vec<u8> {
     let mut e = Enc::default();

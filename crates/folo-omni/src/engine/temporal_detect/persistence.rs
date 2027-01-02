@@ -83,87 +83,28 @@ folo_data::data_structs! {
     }
 }
 
-/// Deterministic host-side bank of [`PersistentObjectSlot`] tracks.
-#[derive(Debug, Clone)]
-pub(super) struct PersistentSlotBank {
-    cfg: TemporalPersistenceConfig,
-    slots: Vec<PersistentObjectSlot>,
-    next_slot_id: u64,
+crate::pub_structs! {
+    /// Deterministic host-side bank of [`PersistentObjectSlot`] tracks.
+    #[derive(Debug, Clone)]
+    pub(super) struct PersistentSlotBank { cfg: TemporalPersistenceConfig, slots: Vec<PersistentObjectSlot>, next_slot_id: u64, }
 }
 
-#[inline]
-fn box_is_finite(b: Xyxy) -> bool {
-    b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
-}
-
-#[inline]
-fn box_center(b: Xyxy) -> [f32; 2] {
-    [0.5 * (b.x1 + b.x2), 0.5 * (b.y1 + b.y2)]
-}
-
-#[inline]
-fn box_diag(b: Xyxy) -> f32 {
-    let w = (b.x2 - b.x1).max(0.0);
-    let h = (b.y2 - b.y1).max(0.0);
-    w.hypot(h)
-}
-
-#[inline]
-fn box_iou(a: Xyxy, b: Xyxy) -> f32 {
-    super::super::tta::box_iou_f64(
-        [a.x1 as f64, a.y1 as f64, a.x2 as f64, a.y2 as f64],
-        [b.x1 as f64, b.y1 as f64, b.x2 as f64, b.y2 as f64],
-    ) as f32
-}
-
-#[inline]
-fn clip_box_to_frame(b: Xyxy, frame_hw: [usize; 2]) -> Option<Xyxy> {
-    if !box_is_finite(b) {
-        return None;
-    }
-    let (fh, fw) = (frame_hw[0] as f32, frame_hw[1] as f32);
-    let x1 = b.x1.clamp(0.0, fw);
-    let y1 = b.y1.clamp(0.0, fh);
-    let x2 = b.x2.clamp(0.0, fw);
-    let y2 = b.y2.clamp(0.0, fh);
-    (x2 > x1 && y2 > y1).then_some(Xyxy { x1, y1, x2, y2 })
-}
-
-#[inline]
-fn predict_box(b: Xyxy, vel: [f32; 2], frame_hw: [usize; 2]) -> Xyxy {
-    let (fh, fw) = (frame_hw[0] as f32, frame_hw[1] as f32);
-    let w = (b.x2 - b.x1).max(0.0).min(fw);
-    let h = (b.y2 - b.y1).max(0.0).min(fh);
-    let max_x1 = (fw - w).max(0.0);
-    let max_y1 = (fh - h).max(0.0);
-    let x1 = (b.x1 + vel[0]).clamp(0.0, max_x1);
-    let y1 = (b.y1 + vel[1]).clamp(0.0, max_y1);
-    Xyxy { x1, y1, x2: (x1 + w).min(fw), y2: (y1 + h).min(fh) }
+crate::short_fns! {
+    #[inline] fn box_is_finite(b: Xyxy) -> bool => b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite();
+    #[inline] fn box_center(b: Xyxy) -> [f32; 2] => [0.5 * (b.x1 + b.x2), 0.5 * (b.y1 + b.y2)];
+    #[inline] fn box_diag(b: Xyxy) -> f32 => { let w = (b.x2 - b.x1).max(0.0); let h = (b.y2 - b.y1).max(0.0); w.hypot(h) };
+    #[inline] fn box_iou(a: Xyxy, b: Xyxy) -> f32 => super::super::tta::box_iou_f64( [a.x1 as f64, a.y1 as f64, a.x2 as f64, a.y2 as f64], [b.x1 as f64, b.y1 as f64, b.x2 as f64, b.y2 as f64], ) as f32;
+    #[inline] fn clip_box_to_frame(b: Xyxy, frame_hw: [usize; 2]) -> Option<Xyxy> => { if !box_is_finite(b) { return None; } let (fh, fw) = (frame_hw[0] as f32, frame_hw[1] as f32); let x1 = b.x1.clamp(0.0, fw); let y1 = b.y1.clamp(0.0, fh); let x2 = b.x2.clamp(0.0, fw); let y2 = b.y2.clamp(0.0, fh); (x2 > x1 && y2 > y1).then_some(Xyxy { x1, y1, x2, y2 }) };
+    #[inline] fn predict_box(b: Xyxy, vel: [f32; 2], frame_hw: [usize; 2]) -> Xyxy => { let (fh, fw) = (frame_hw[0] as f32, frame_hw[1] as f32); let w = (b.x2 - b.x1).max(0.0).min(fw); let h = (b.y2 - b.y1).max(0.0).min(fh); let max_x1 = (fw - w).max(0.0); let max_y1 = (fh - h).max(0.0); let x1 = (b.x1 + vel[0]).clamp(0.0, max_x1); let y1 = (b.y1 + vel[1]).clamp(0.0, max_y1); Xyxy { x1, y1, x2: (x1 + w).min(fw), y2: (y1 + h).min(fh) } };
 }
 
 impl PersistentSlotBank {
-    pub(super) fn new(cfg: TemporalPersistenceConfig) -> Result<Self> {
-        cfg.validate()?;
-        Ok(Self { cfg, slots: Vec::new(), next_slot_id: 1 })
-    }
-
-    pub(super) fn set_config(&mut self, cfg: TemporalPersistenceConfig) -> Result<()> {
-        cfg.validate()?;
-        self.cfg = cfg;
-        Ok(())
-    }
-
-    pub(super) fn config(&self) -> &TemporalPersistenceConfig {
-        &self.cfg
-    }
-
-    pub(super) fn slots(&self) -> &[PersistentObjectSlot] {
-        &self.slots
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.slots.clear();
-        self.next_slot_id = 1;
+    crate::short_fns! {
+        pub(super) fn new(cfg: TemporalPersistenceConfig) -> Result<Self> => { cfg.validate()?; Ok(Self { cfg, slots: Vec::new(), next_slot_id: 1 }) };
+        pub(super) fn set_config(&mut self, cfg: TemporalPersistenceConfig) -> Result<()> => { cfg.validate()?; self.cfg = cfg; Ok(()) };
+        pub(super) fn config(&self) -> &TemporalPersistenceConfig => &self.cfg;
+        pub(super) fn slots(&self) -> &[PersistentObjectSlot] => &self.slots;
+        pub(super) fn reset(&mut self) => { self.slots.clear(); self.next_slot_id = 1; };
     }
 
     /// Update the bank with current-frame `detections` at `frame_index` and pixel bounds `frame_hw`.
@@ -349,9 +290,7 @@ mod tests {
 
     use super::{PersistentSlotBank, TemporalPersistenceConfig};
 
-    fn det(x1: f32, y1: f32, x2: f32, y2: f32, class: u32, score: f32) -> Detection {
-        Detection { bbox: Xyxy { x1, y1, x2, y2 }, score, class }
-    }
+    crate::short_fns!(fn det(x1: f32, y1: f32, x2: f32, y2: f32, class: u32, score: f32) -> Detection => { Detection { bbox: Xyxy { x1, y1, x2, y2 }, score, class } };);
 
     #[test]
     fn persistent_slot_bank_velocity_coasting_reid_900_frames_and_eviction() {

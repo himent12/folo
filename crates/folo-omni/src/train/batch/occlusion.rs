@@ -13,26 +13,14 @@ use crate::model::FoloOmniModel;
 use crate::model::ops::match_dtype;
 use crate::objective::{OmniObjectiveConfig, corrupt_span_with_fixed_rects, frame_box_to_occlusion_rect};
 
-#[derive(Debug, Clone)]
-struct LaneOcclusionSpan {
-    rect: [usize; 4],
-    occ_start_t: usize,
-    occ_end_t: usize,
-    gap_steps: usize,
-    active: bool,
-}
-
-/// Per-microbatch state tracking consistent multi-frame entity occlusion spans and optional
-/// detached O(1)-VRAM `SpatialMemoryCell` gap-carry roll-forwards across BPTT steps.
-pub(super) struct SustainedOcclusionState {
-    lanes: Vec<Option<LaneOcclusionSpan>>,
-    gap_lanes: Vec<u32>,
-    gap_rects: Vec<[usize; 4]>,
-    gap_steps: usize,
-    pixel_fill: f32,
-    pixel_space: bool,
-    c_z: usize,
-    context_len: usize,
+crate::pub_structs! {
+    #[derive(Debug, Clone)]
+    struct LaneOcclusionSpan { rect: [usize; 4], occ_start_t: usize, occ_end_t: usize, gap_steps: usize, active: bool, }
+    #[doc = "Per-microbatch state tracking consistent multi-frame entity occlusion spans and optional\ndetached O(1)-VRAM `SpatialMemoryCell` gap-carry roll-forwards across BPTT steps."]
+    pub(super) struct SustainedOcclusionState {
+        lanes: Vec<Option<LaneOcclusionSpan>>, gap_lanes: Vec<u32>, gap_rects: Vec<[usize; 4]>, gap_steps: usize, pixel_fill: f32,
+        pixel_space: bool, c_z: usize, context_len: usize,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,14 +157,7 @@ impl SustainedOcclusionState {
         })
     }
 
-    /// Deactivate sustained occlusion spans on any lane that crossed an episode boundary.
-    pub(super) fn on_boundaries(&mut self, boundary_lanes: &[u32]) {
-        for &lane in boundary_lanes {
-            if let Some(Some(span)) = self.lanes.get_mut(lane as usize) {
-                span.active = false;
-            }
-        }
-    }
+    crate::short_fns!(pub(super) fn on_boundaries(&mut self, boundary_lanes: &[u32]) => { for &lane in boundary_lanes { if let Some(Some(span)) = self.lanes.get_mut(lane as usize) { span.active = false; } } } => "Deactivate sustained occlusion spans on any lane that crossed an episode boundary.";);
 
     /// Mask every rolling context slot `s in 0..context_len` whose virtual timeline frame
     /// `k + s + post_gap_shift` falls within a lane's active occlusion span
@@ -256,10 +237,7 @@ impl SustainedOcclusionState {
         (rects, any)
     }
 
-    /// Pixel-space fill value (`-1.0` or `0.0`) sampled for this microbatch's occlusion spans.
-    pub(super) fn pixel_fill(&self) -> f32 {
-        self.pixel_fill
-    }
+    crate::short_fns!(pub(super) fn pixel_fill(&self) -> f32 => self.pixel_fill => "Pixel-space fill value (`-1.0` or `0.0`) sampled for this microbatch's occlusion spans.";);
 
     /// After encoding the visible cue step (`k == 0`), roll `SpatialMemoryCell` forward for
     /// `self.gap_steps` occluded/background steps under `no_grad()` (strictly O(1) autograd VRAM)

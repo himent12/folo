@@ -21,28 +21,10 @@ pub(super) use bptt::{OmniBpttOptions, compute_omni_bptt_microbatch};
 
 pub(in crate::train) use crate::engine::helpers::U8_TO_NEG_ONE_LUT;
 
-#[inline]
-pub(super) fn move_to(t: Tensor, device: Device) -> Result<Tensor> {
-    Ok(if t.device() == device { t } else { t.to_device(device)? })
-}
-
-#[inline]
-pub(super) fn u32_idx_on(vals: &[u32], device: Device) -> Result<Tensor> {
-    move_to(Tensor::from_slice(vals, [vals.len()])?, device)
-}
-
-pub(super) fn merge_rows_at_lanes(
-    base: Tensor,
-    updates: Tensor,
-    lanes: &[u32],
-    batch: usize,
-    device: Device,
-) -> Result<Tensor> {
-    let mut merge: Vec<u32> = (0..batch as u32).collect();
-    for (pos, &lane) in lanes.iter().enumerate() {
-        merge[lane as usize] = (batch + pos) as u32;
-    }
-    Ok(Tensor::cat(&[base, updates], 0)?.index_select(0, &u32_idx_on(&merge, device)?)?)
+crate::short_fns! {
+    #[inline] pub(super) fn move_to(t: Tensor, device: Device) -> Result<Tensor> => Ok(if t.device() == device { t } else { t.to_device(device)? });
+    #[inline] pub(super) fn u32_idx_on(vals: &[u32], device: Device) -> Result<Tensor> => move_to(Tensor::from_slice(vals, [vals.len()])?, device);
+    pub(super) fn merge_rows_at_lanes( base: Tensor, updates: Tensor, lanes: &[u32], batch: usize, device: Device, ) -> Result<Tensor> => { let mut merge: Vec<u32> = (0..batch as u32).collect(); for (pos, &lane) in lanes.iter().enumerate() { merge[lane as usize] = (batch + pos) as u32; } Ok(Tensor::cat(&[base, updates], 0)?.index_select(0, &u32_idx_on(&merge, device)?)?) };
 }
 
 /// Integrate `ode_steps >= 1` stochastic Euler steps from `z0 ~ N(0, I)` at `t = 0` to `t = 1`.
@@ -116,19 +98,12 @@ pub(super) fn bptt_frames<'a>(
     Ok(std::borrow::Cow::Owned(batch.frames_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect()))
 }
 
-pub(super) struct UnpackedOmniStep {
-    pub x1: Tensor,
-    pub ctx: Tensor,
-    pub act: Tensor,
-    pub rew: Option<Tensor>,
-    pub done: Option<Tensor>,
-    pub current: SlotLabels,
-    pub next: SlotLabels,
-}
-
-pub(super) struct PrevN3Cache {
-    pub(super) buf: Tensor,
-    pub(super) lane_to_row: Vec<Option<u32>>,
+crate::pub_structs! {
+    pub(super) struct UnpackedOmniStep {
+        pub x1: Tensor, pub ctx: Tensor, pub act: Tensor, pub rew: Option<Tensor>, pub done: Option<Tensor>, pub current: SlotLabels,
+        pub next: SlotLabels,
+    }
+    pub(super) struct PrevN3Cache { pub(super) buf: Tensor, pub(super) lane_to_row: Vec<Option<u32>>, }
 }
 
 impl PrevN3Cache {
@@ -151,23 +126,7 @@ impl PrevN3Cache {
         Ok(Some(self.buf.index_select(0, &idx_dev)?))
     }
 
-    pub(super) fn from_selected(
-        n3: Tensor,
-        selected_lanes: &[u32],
-        invalidated_lanes: &[u32],
-        batch: usize,
-    ) -> Self {
-        let mut lane_to_row = vec![None; batch];
-        for (pos, &lane) in selected_lanes.iter().enumerate() {
-            lane_to_row[lane as usize] = Some(pos as u32);
-        }
-        for &lane in invalidated_lanes {
-            if let Some(slot) = lane_to_row.get_mut(lane as usize) {
-                *slot = None;
-            }
-        }
-        Self { buf: n3, lane_to_row }
-    }
+    crate::short_fns!(pub(super) fn from_selected( n3: Tensor, selected_lanes: &[u32], invalidated_lanes: &[u32], batch: usize, ) -> Self => { let mut lane_to_row = vec![None; batch]; for (pos, &lane) in selected_lanes.iter().enumerate() { lane_to_row[lane as usize] = Some(pos as u32); } for &lane in invalidated_lanes { if let Some(slot) = lane_to_row.get_mut(lane as usize) { *slot = None; } } Self { buf: n3, lane_to_row } };);
 }
 
 pub(super) use folo_world::train::effective_self_forcing_prob;
@@ -500,22 +459,7 @@ pub(super) fn merge_selected_actions(
     }
 }
 
-pub(super) fn align_action_flag_width(
-    tensor: &Tensor,
-    reference: &Tensor,
-    action_cfg: &WorldActionConfig,
-    device: Device,
-) -> Result<Tensor> {
-    if let WorldActionConfig::Continuous { dim } = *action_cfg
-        && let (&[b, l, d], &[_, _, ref_d]) = (tensor.dims(), reference.dims())
-        && d == dim
-        && ref_d == dim + 1
-    {
-        let ones = Tensor::full_with([b, l, 1], 1.0, tensor.dtype(), device)?;
-        return Ok(Tensor::cat(&[tensor.clone(), ones], 2)?);
-    }
-    Ok(tensor.clone())
-}
+crate::short_fns!(pub(super) fn align_action_flag_width( tensor: &Tensor, reference: &Tensor, action_cfg: &WorldActionConfig, device: Device, ) -> Result<Tensor> => { if let WorldActionConfig::Continuous { dim } = *action_cfg && let (&[b, l, d], &[_, _, ref_d]) = (tensor.dims(), reference.dims()) && d == dim && ref_d == dim + 1 { let ones = Tensor::full_with([b, l, 1], 1.0, tensor.dtype(), device)?; return Ok(Tensor::cat(&[tensor.clone(), ones], 2)?); } Ok(tensor.clone()) };);
 
 /// Shift the carried action window forward by one step per lane, carrying the actual (possibly
 /// dropped) actions supplied to the previous generated step into slots `0..L-1`, preserving

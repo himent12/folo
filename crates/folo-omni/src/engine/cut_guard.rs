@@ -40,10 +40,7 @@ folo_data::data_structs! {
 }
 
 impl SceneCutGuardConfig {
-    /// Recommended opt-in configuration (`enabled: true` with tuned real-world stream defaults).
-    pub fn recommended() -> Self {
-        Self { enabled: true, ..Self::default() }
-    }
+    crate::short_fns!(pub fn recommended() -> Self => { Self { enabled: true, ..Self::default() } } => "Recommended opt-in configuration (`enabled: true` with tuned real-world stream defaults).";);
 
     builder_setters! {
         with_enabled(enabled: bool) => "Enable or disable the scene-cut guard.";
@@ -54,17 +51,7 @@ impl SceneCutGuardConfig {
         with_reset_on_resolution_change(reset_on_resolution_change: bool) => "Toggle automatic reset when consecutive frame `(width, height)` changes.";
     }
 
-    /// Validate all threshold, ratio, and cooldown invariants (even when `enabled == false`).
-    pub fn validate(&self) -> Result<()> {
-        check_fields!(
-            self,
-            "SceneCutGuardConfig",
-            unit_open_lo: [l1_threshold, hist_threshold],
-            ge_f32: [(adaptive_ratio, 1.0)],
-            ge1: [min_shot_len],
-        );
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { check_fields!( self, "SceneCutGuardConfig", unit_open_lo: [l1_threshold, hist_threshold], ge_f32: [(adaptive_ratio, 1.0)], ge1: [min_shot_len], ); Ok(()) } => "Validate all threshold, ratio, and cooldown invariants (even when `enabled == false`).";);
 }
 
 folo_data::data_structs! {
@@ -77,40 +64,17 @@ folo_data::data_structs! {
     }
 }
 
-/// Non-mutating evaluation token returned by [`StreamCutGuard::evaluate`] and finalized via
-/// [`StreamCutGuard::commit`] once the frame's forward pass succeeds.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CutEvaluation {
-    active: bool,
-    generation: u64,
-    dims: (u32, u32),
-    frame_hash: u64,
-    curr_hist: [u64; HIST_TOTAL],
-    l1_delta: Option<f32>,
-    hist_delta: Option<f32>,
-    resolution_changed: bool,
-    event: Option<SceneCutEvent>,
-    record_delta: Option<f32>,
-    clear_history: bool,
+crate::pub_structs! {
+    #[doc = "Non-mutating evaluation token returned by [`StreamCutGuard::evaluate`] and finalized via\n[`StreamCutGuard::commit`] once the frame's forward pass succeeds."]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct CutEvaluation {
+        active: bool, generation: u64, dims: (u32, u32), frame_hash: u64, curr_hist: [u64; HIST_TOTAL], l1_delta: Option<f32>,
+        hist_delta: Option<f32>, resolution_changed: bool, event: Option<SceneCutEvent>, record_delta: Option<f32>, clear_history: bool,
+    }
 }
 
 impl CutEvaluation {
-    #[inline]
-    const fn disabled() -> Self {
-        Self {
-            active: false,
-            generation: 0,
-            dims: (0, 0),
-            frame_hash: 0,
-            curr_hist: [0; HIST_TOTAL],
-            l1_delta: None,
-            hist_delta: None,
-            resolution_changed: false,
-            event: None,
-            record_delta: None,
-            clear_history: false,
-        }
-    }
+    crate::short_fns!(#[inline] const fn disabled() -> Self => { Self { active: false, generation: 0, dims: (0, 0), frame_hash: 0, curr_hist: [0; HIST_TOTAL], l1_delta: None, hist_delta: None, resolution_changed: false, event: None, record_delta: None, clear_history: false, } };);
 
     pub_accessors! {
         /// `true` iff this frame triggered an automatic scene-cut reset.
@@ -127,55 +91,23 @@ impl CutEvaluation {
     }
 }
 
-/// Prepared initial-frame snapshot for transactional [`StreamCutGuard::commit_reset`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PreparedGuardReset {
-    active: bool,
-    dims: (u32, u32),
-    hist: [u64; HIST_TOTAL],
-}
-
-/// Stateful CPU RGB24 scene-cut detector with deterministic rolling-median baseline and
-/// transactional `evaluate` / `commit` updates.
-#[derive(Debug, Clone)]
-pub struct StreamCutGuard {
-    config: SceneCutGuardConfig,
-    generation: u64,
-    prev_dims: Option<(u32, u32)>,
-    prev_rgb: Vec<u8>,
-    prev_hist: [u64; HIST_TOTAL],
-    delta_ring: [f32; MEDIAN_WINDOW],
-    delta_len: usize,
-    delta_head: usize,
-    frames_observed: usize,
-    frames_since_cut: usize,
-    cut_count: usize,
-    last_cut: Option<SceneCutEvent>,
+crate::pub_structs! {
+    /// Prepared initial-frame snapshot for transactional [`StreamCutGuard::commit_reset`].
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct PreparedGuardReset { active: bool, dims: (u32, u32), hist: [u64; HIST_TOTAL], }
+    #[doc = "Stateful CPU RGB24 scene-cut detector with deterministic rolling-median baseline and\ntransactional `evaluate` / `commit` updates."]
+    #[derive(Debug, Clone)]
+    pub struct StreamCutGuard {
+        config: SceneCutGuardConfig, generation: u64, prev_dims: Option<(u32, u32)>, prev_rgb: Vec<u8>, prev_hist: [u64; HIST_TOTAL],
+        delta_ring: [f32; MEDIAN_WINDOW], delta_len: usize, delta_head: usize, frames_observed: usize, frames_since_cut: usize,
+        cut_count: usize, last_cut: Option<SceneCutEvent>,
+    }
 }
 
 impl StreamCutGuard {
-    /// Construct a disabled guard with default thresholds and zero heap allocations.
-    pub fn disabled() -> Self {
-        Self {
-            config: SceneCutGuardConfig::default(),
-            generation: 0,
-            prev_dims: None,
-            prev_rgb: Vec::new(),
-            prev_hist: [0; HIST_TOTAL],
-            delta_ring: [0.0; MEDIAN_WINDOW],
-            delta_len: 0,
-            delta_head: 0,
-            frames_observed: 0,
-            frames_since_cut: 0,
-            cut_count: 0,
-            last_cut: None,
-        }
-    }
-
-    /// Construct a guard from a validated [`SceneCutGuardConfig`].
-    pub fn new(config: SceneCutGuardConfig) -> Result<Self> {
-        config.validate()?;
-        Ok(Self { config, ..Self::disabled() })
+    crate::short_fns! {
+        pub fn disabled() -> Self => { Self { config: SceneCutGuardConfig::default(), generation: 0, prev_dims: None, prev_rgb: Vec::new(), prev_hist: [0; HIST_TOTAL], delta_ring: [0.0; MEDIAN_WINDOW], delta_len: 0, delta_head: 0, frames_observed: 0, frames_since_cut: 0, cut_count: 0, last_cut: None, } } => "Construct a disabled guard with default thresholds and zero heap allocations.";
+        pub fn new(config: SceneCutGuardConfig) -> Result<Self> => { config.validate()?; Ok(Self { config, ..Self::disabled() }) } => "Construct a guard from a validated [`SceneCutGuardConfig`].";
     }
 
     pub_accessors! {
@@ -192,20 +124,7 @@ impl StreamCutGuard {
         #[inline] copy frames_since_cut => frames_since_cut: usize;
     }
 
-    fn clear_shot_state(&mut self, drop_buf: bool) {
-        self.prev_dims = None;
-        if drop_buf {
-            self.prev_rgb = Vec::new();
-        } else {
-            self.prev_rgb.clear();
-        }
-        self.prev_hist = [0; HIST_TOTAL];
-        self.delta_ring = [0.0; MEDIAN_WINDOW];
-        self.delta_len = 0;
-        self.delta_head = 0;
-        self.frames_since_cut = 0;
-        self.last_cut = None;
-    }
+    crate::short_fns!(fn clear_shot_state(&mut self, drop_buf: bool) => { self.prev_dims = None; if drop_buf { self.prev_rgb = Vec::new(); } else { self.prev_rgb.clear(); } self.prev_hist = [0; HIST_TOTAL]; self.delta_ring = [0.0; MEDIAN_WINDOW]; self.delta_len = 0; self.delta_head = 0; self.frames_since_cut = 0; self.last_cut = None; };);
 
     /// Validate and replace the active [`SceneCutGuardConfig`].
     ///
@@ -222,35 +141,10 @@ impl StreamCutGuard {
         Ok(())
     }
 
-    /// Clear all observed frame history, rolling median deltas, `last_cut`, and `cut_count`
-    /// while preserving [`Self::config`].
-    pub fn reset(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.clear_shot_state(false);
-        self.frames_observed = 0;
-        self.cut_count = 0;
-    }
-
-    /// Current deterministic rolling median of up to the last 8 intra-shot L1 frame deltas
-    /// (`0.0` before any intra-shot pair has been committed).
-    pub fn rolling_median_delta(&self) -> f32 {
-        let n = self.delta_len;
-        if n == 0 {
-            return 0.0;
-        }
-        let mut buf = [0.0f32; MEDIAN_WINDOW];
-        buf[..n].copy_from_slice(&self.delta_ring[..n]);
-        buf[..n].sort_by(f32::total_cmp);
-        if n % 2 == 1 { buf[n / 2] } else { 0.5 * (buf[n / 2 - 1] + buf[n / 2]) }
-    }
-
-    /// Evaluate `frame` without mutating internal state, returning a [`CutEvaluation`] token that
-    /// can later be finalized with [`Self::commit`].
-    ///
-    /// When `self.config.enabled == false`, returns immediately with zero pixel reads and zero
-    /// allocations.
-    pub fn evaluate(&self, frame: &Image) -> Result<CutEvaluation> {
-        self.evaluate_at(frame, self.frames_observed as u64)
+    crate::short_fns! {
+        pub fn reset(&mut self) => { self.generation = self.generation.wrapping_add(1); self.clear_shot_state(false); self.frames_observed = 0; self.cut_count = 0; } => "Clear all observed frame history, rolling median deltas, `last_cut`, and `cut_count`\nwhile preserving [`Self::config`].";
+        pub fn rolling_median_delta(&self) -> f32 => { let n = self.delta_len; if n == 0 { return 0.0; } let mut buf = [0.0f32; MEDIAN_WINDOW]; buf[..n].copy_from_slice(&self.delta_ring[..n]); buf[..n].sort_by(f32::total_cmp); if n % 2 == 1 { buf[n / 2] } else { 0.5 * (buf[n / 2 - 1] + buf[n / 2]) } } => "Current deterministic rolling median of up to the last 8 intra-shot L1 frame deltas\n(`0.0` before any intra-shot pair has been committed).";
+        pub fn evaluate(&self, frame: &Image) -> Result<CutEvaluation> => self.evaluate_at(frame, self.frames_observed as u64) => "Evaluate `frame` without mutating internal state, returning a [`CutEvaluation`] token that\ncan later be finalized with [`Self::commit`].\n\nWhen `self.config.enabled == false`, returns immediately with zero pixel reads and zero\nallocations.";
     }
 
     /// Evaluate `frame` using an explicit 0-based `frame_index` for any emitted [`SceneCutEvent`].
@@ -370,13 +264,7 @@ impl StreamCutGuard {
         }
     }
 
-    /// Convenience one-shot [`Self::evaluate`] + [`Self::commit`] for standalone callers.
-    pub fn observe(&mut self, frame: &Image) -> Result<Option<SceneCutEvent>> {
-        let eval = self.evaluate(frame)?;
-        let ev = eval.event();
-        self.commit(frame, eval);
-        Ok(ev)
-    }
+    crate::short_fns!(pub fn observe(&mut self, frame: &Image) -> Result<Option<SceneCutEvent>> => { let eval = self.evaluate(frame)?; let ev = eval.event(); self.commit(frame, eval); Ok(ev) } => "Convenience one-shot [`Self::evaluate`] + [`Self::commit`] for standalone callers.";);
 
     /// Validate and precompute the initial-frame histogram before committing a manual engine reset.
     pub(crate) fn prepare_reset(&self, initial_frame: &Image) -> Result<PreparedGuardReset> {
@@ -391,41 +279,12 @@ impl StreamCutGuard {
         })
     }
 
-    /// Atomically reset guard state and seed it with `initial_frame` as frame 0.
-    pub(crate) fn commit_reset(&mut self, initial_frame: &Image, prepared: PreparedGuardReset) {
-        self.reset();
-        if !prepared.active {
-            return;
-        }
-        self.prev_dims = Some(prepared.dims);
-        self.prev_rgb.extend_from_slice(&initial_frame.data);
-        self.prev_hist = prepared.hist;
-        self.frames_observed = 1;
-        self.frames_since_cut = 1;
-    }
+    crate::short_fns!(pub(crate) fn commit_reset(&mut self, initial_frame: &Image, prepared: PreparedGuardReset) => { self.reset(); if !prepared.active { return; } self.prev_dims = Some(prepared.dims); self.prev_rgb.extend_from_slice(&initial_frame.data); self.prev_hist = prepared.hist; self.frames_observed = 1; self.frames_since_cut = 1; } => "Atomically reset guard state and seed it with `initial_frame` as frame 0.";);
 }
 
-#[inline]
-fn compute_rgb_hist_and_hash(rgb: &[u8]) -> ([u64; HIST_TOTAL], u64) {
-    let mut hist = [0u64; HIST_TOTAL];
-    let mut h = Fnv1a64::new();
-    for px in rgb.as_chunks::<3>().0 {
-        hist[(px[0] >> 4) as usize] += 1;
-        hist[HIST_BINS + (px[1] >> 4) as usize] += 1;
-        hist[2 * HIST_BINS + (px[2] >> 4) as usize] += 1;
-        h.write(px);
-    }
-    (hist, h.finish())
-}
-
-#[inline]
-fn rgb_l1_delta(prev: &[u8], curr: &[u8]) -> f32 {
-    debug_assert_eq!(prev.len(), curr.len());
-    if curr.is_empty() {
-        return 0.0;
-    }
-    let sum_abs: u128 = prev.iter().zip(curr).map(|(&a, &b)| u128::from(a.abs_diff(b))).sum();
-    (((sum_abs as f64) / ((curr.len() as f64) * 255.0)) as f32).clamp(0.0, 1.0)
+crate::short_fns! {
+    #[inline] fn compute_rgb_hist_and_hash(rgb: &[u8]) -> ([u64; HIST_TOTAL], u64) => { let mut hist = [0u64; HIST_TOTAL]; let mut h = Fnv1a64::new(); for px in rgb.as_chunks::<3>().0 { hist[(px[0] >> 4) as usize] += 1; hist[HIST_BINS + (px[1] >> 4) as usize] += 1; hist[2 * HIST_BINS + (px[2] >> 4) as usize] += 1; h.write(px); } (hist, h.finish()) };
+    #[inline] fn rgb_l1_delta(prev: &[u8], curr: &[u8]) -> f32 => { debug_assert_eq!(prev.len(), curr.len()); if curr.is_empty() { return 0.0; } let sum_abs: u128 = prev.iter().zip(curr).map(|(&a, &b)| u128::from(a.abs_diff(b))).sum(); (((sum_abs as f64) / ((curr.len() as f64) * 255.0)) as f32).clamp(0.0, 1.0) };
 }
 
 #[inline]
@@ -460,9 +319,7 @@ fn hist_tv_distance(
 mod tests {
     use super::*;
 
-    fn solid(w: u32, h: u32, rgb: [u8; 3]) -> Image {
-        Image::new(w, h, rgb)
-    }
+    crate::short_fns!(fn solid(w: u32, h: u32, rgb: [u8; 3]) -> Image => Image::new(w, h, rgb););
 
     #[test]
     fn config_defaults_validation_and_serde() {

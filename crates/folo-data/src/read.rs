@@ -7,11 +7,7 @@ use std::path::Path;
 /// A large file is read in pieces of this many bytes when it is read by several threads.
 const PIECE: usize = 4 << 20;
 
-/// [`std::fs::read`]. A large file that comes from the file cache (or from a drive about as fast) is read by several
-/// threads, because then copying is what takes the time.
-pub(crate) fn read_whole(path: &Path) -> Result<Vec<u8>> {
-    read_open(&mut File::open(path)?)
-}
+crate::short_fns!(pub(crate) fn read_whole(path: &Path) -> Result<Vec<u8>> => read_open(&mut File::open(path)?) => "[`std::fs::read`]. A large file that comes from the file cache (or from a drive about as fast) is read by several\nthreads, because then copying is what takes the time.";);
 
 /// [`read_whole`] for a file that was just opened.
 pub(crate) fn read_open(file: &mut File) -> Result<Vec<u8>> {
@@ -74,23 +70,11 @@ fn read_in_pieces(file: &File, len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buf, at)
-}
-#[cfg(windows)]
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buf, at)
-}
-#[cfg(not(any(unix, windows)))]
-fn read_at(_: &File, _: &mut [u8], _: u64) -> Result<usize> {
-    Err(ErrorKind::Unsupported.into())
-}
-
-/// What one of several threads reads `file` through. Its path is not opened again: that may be a newer file by now.
-#[cfg(not(windows))]
-fn for_thread(file: &File) -> Result<&File> {
-    Ok(file)
+crate::short_fns! {
+    #[cfg(unix)] fn read_at(file: &File, buf: &mut [u8], at: u64) -> Result<usize> => std::os::unix::fs::FileExt::read_at(file, buf, at);
+    #[cfg(windows)] fn read_at(file: &File, buf: &mut [u8], at: u64) -> Result<usize> => std::os::windows::fs::FileExt::seek_read(file, buf, at);
+    #[cfg(not(any(unix, windows)))] fn read_at(_: &File, _: &mut [u8], _: u64) -> Result<usize> => Err(ErrorKind::Unsupported.into());
+    #[cfg(not(windows))] fn for_thread(file: &File) -> Result<&File> => Ok(file) => "What one of several threads reads `file` through. Its path is not opened again: that may be a newer file by now.";
 }
 /// What one of several threads reads `file` through: a handle of its own, because Windows lets only one read at a time
 /// use a handle. It is made from `file`, not from its path, which may be a newer file by now.

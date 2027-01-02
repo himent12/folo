@@ -38,59 +38,28 @@ const RIVAL_PALETTE: [[u8; 3]; 4] = [
     [60, 145, 245], // cobalt blue
 ];
 
-#[derive(Clone, Copy)]
-pub(super) struct RoadSeg {
-    pub(super) curve: f32,
-    pub(super) elev: f32,
-}
-
-#[derive(Clone)]
-pub(super) struct Rival {
-    pub(super) id: u32,
-    pub(super) z: f32,
-    pub(super) lane_x: f32,
-    pub(super) target_lane: f32,
-    pub(super) speed: f32,
-    pub(super) color: [u8; 3],
-    pub(super) prev_screen: Option<(f32, f32)>,
-}
-
-#[derive(Clone)]
-pub(super) struct BoostPad {
-    pub(super) id: u32,
-    pub(super) seg: usize,
-    pub(super) lane_x: f32,
-    pub(super) cooldown: u32,
-    pub(super) occupied: bool,
-    pub(super) prev_screen: Option<(f32, f32)>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ProjSeg {
-    pub(super) sx: f32,
-    pub(super) sy: f32,
-    pub(super) rw: f32,
-    pub(super) seg_idx: usize,
-}
-
-#[derive(Clone, Default)]
-pub(super) struct RacerState {
-    pub(super) hp: u32,
-    laps: u32,
-    pub(super) player_x: f32,
-    pub(super) player_z: f32,
-    prev_player_sx: f32,
-    prev_cp_screen: Option<(f32, f32)>,
-    pub(super) speed: f32,
-    pub(super) last_steer: f32,
-    pub(super) last_throttle: f32,
-    pub(super) sky_offset: f32,
-    pub(super) boost_timer: u32,
-    invuln_cd: u32,
-    pub(super) hit_flash: u8,
-    pub(super) segments: Vec<RoadSeg>,
-    pub(super) rivals: Vec<Rival>,
-    pub(super) boost_pads: Vec<BoostPad>,
+crate::pub_structs! {
+    #[derive(Clone, Copy)]
+    pub(super) struct RoadSeg { pub(super) curve: f32, pub(super) elev: f32, }
+    #[derive(Clone)]
+    pub(super) struct Rival {
+        pub(super) id: u32, pub(super) z: f32, pub(super) lane_x: f32, pub(super) target_lane: f32, pub(super) speed: f32,
+        pub(super) color: [u8; 3], pub(super) prev_screen: Option<(f32, f32)>,
+    }
+    #[derive(Clone)]
+    pub(super) struct BoostPad {
+        pub(super) id: u32, pub(super) seg: usize, pub(super) lane_x: f32, pub(super) cooldown: u32, pub(super) occupied: bool,
+        pub(super) prev_screen: Option<(f32, f32)>,
+    }
+    #[derive(Clone, Copy)]
+    pub(super) struct ProjSeg { pub(super) sx: f32, pub(super) sy: f32, pub(super) rw: f32, pub(super) seg_idx: usize, }
+    #[derive(Clone, Default)]
+    pub(super) struct RacerState {
+        pub(super) hp: u32, laps: u32, pub(super) player_x: f32, pub(super) player_z: f32, prev_player_sx: f32,
+        prev_cp_screen: Option<(f32, f32)>, pub(super) speed: f32, pub(super) last_steer: f32, pub(super) last_throttle: f32,
+        pub(super) sky_offset: f32, pub(super) boost_timer: u32, invuln_cd: u32, pub(super) hit_flash: u8, pub(super) segments: Vec<RoadSeg>,
+        pub(super) rivals: Vec<Rival>, pub(super) boost_pads: Vec<BoostPad>,
+    }
 }
 
 define_env!(
@@ -125,27 +94,10 @@ impl Racer3dEnv {
         }
     }
 
-    /// Computes forward track distance from `from_z` to `to_z` modulo `ROAD_SEGS` in `[0, ROAD_SEGS)`.
-    #[inline]
-    pub(super) fn forward_dz(from_z: f32, to_z: f32) -> f32 {
-        (to_z - from_z).rem_euclid(ROAD_SEGS as f32)
-    }
-
-    /// Shortest signed circular track delta `to_z - from_z` in `[-ROAD_SEGS/2, ROAD_SEGS/2]`.
-    #[inline]
-    fn signed_dz(from_z: f32, to_z: f32) -> f32 {
-        let len = ROAD_SEGS as f32;
-        let mut d = (to_z - from_z).rem_euclid(len);
-        if d > len * 0.5 {
-            d -= len;
-        }
-        d
-    }
-
-    #[inline]
-    pub(super) fn player_screen_x(&self) -> f32 {
-        let wf = self.base.cfg.resolution[0] as f32;
-        wf * 0.5 + self.s.last_steer * wf * 0.035
+    crate::short_fns! {
+        #[inline] pub(super) fn forward_dz(from_z: f32, to_z: f32) -> f32 => (to_z - from_z).rem_euclid(ROAD_SEGS as f32) => "Computes forward track distance from `from_z` to `to_z` modulo `ROAD_SEGS` in `[0, ROAD_SEGS)`.";
+        #[inline] fn signed_dz(from_z: f32, to_z: f32) -> f32 => { let len = ROAD_SEGS as f32; let mut d = (to_z - from_z).rem_euclid(len); if d > len * 0.5 { d -= len; } d } => "Shortest signed circular track delta `to_z - from_z` in `[-ROAD_SEGS/2, ROAD_SEGS/2]`.";
+        #[inline] pub(super) fn player_screen_x(&self) -> f32 => { let wf = self.base.cfg.resolution[0] as f32; wf * 0.5 + self.s.last_steer * wf * 0.035 };
     }
 }
 

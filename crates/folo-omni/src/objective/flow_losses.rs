@@ -28,27 +28,14 @@ use crate::engine::helpers::object_prior_weights_sig;
 use crate::error::{Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct TeacherCtxKey {
-    teacher_ptr: usize,
-    weights_sig: u64,
-    head_mode: HeadMode,
-    is_training: bool,
-    autocast: Option<DType>,
-    ctx_id: TensorId,
-    ctx_version: u64,
-    ctx_shape: [usize; 4],
-}
-
-struct CachedTeacherCtx {
-    key: TeacherCtxKey,
-    rows: usize,
-    ctx: OmniPerceptionContext,
-}
-
-struct TeacherCtxCacheState {
-    active_depth: usize,
-    entry: Option<CachedTeacherCtx>,
+crate::pub_structs! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct TeacherCtxKey {
+        teacher_ptr: usize, weights_sig: u64, head_mode: HeadMode, is_training: bool, autocast: Option<DType>, ctx_id: TensorId,
+        ctx_version: u64, ctx_shape: [usize; 4],
+    }
+    struct CachedTeacherCtx { key: TeacherCtxKey, rows: usize, ctx: OmniPerceptionContext, }
+    struct TeacherCtxCacheState { active_depth: usize, entry: Option<CachedTeacherCtx>, }
 }
 
 thread_local! {
@@ -69,66 +56,17 @@ pub(crate) struct TeacherPerceptionCacheGuard;
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl TeacherPerceptionCacheGuard {
-    pub(crate) fn enter() -> Self {
-        TEACHER_CTX_CACHE.with(|cell| {
-            cell.borrow_mut().active_depth += 1;
-        });
-        Self
-    }
+    crate::short_fns!(pub(crate) fn enter() -> Self => { TEACHER_CTX_CACHE.with(|cell| { cell.borrow_mut().active_depth += 1; }); Self };);
 }
 
 impl Drop for TeacherPerceptionCacheGuard {
-    fn drop(&mut self) {
-        let _ = TEACHER_CTX_CACHE.try_with(|cell| {
-            let mut st = cell.borrow_mut();
-            st.active_depth = st.active_depth.saturating_sub(1);
-            if st.active_depth == 0 {
-                st.entry = None;
-            }
-        });
-    }
+    crate::short_fns!(fn drop(&mut self) => { let _ = TEACHER_CTX_CACHE.try_with(|cell| { let mut st = cell.borrow_mut(); st.active_depth = st.active_depth.saturating_sub(1); if st.active_depth == 0 { st.entry = None; } }); };);
 }
 
-#[cfg(test)]
-pub(super) fn teacher_ctx_cache_debug_state() -> (usize, bool) {
-    TEACHER_CTX_CACHE.with(|cell| {
-        let st = cell.borrow();
-        (st.active_depth, st.entry.is_some())
-    })
-}
-
-fn teacher_ctx_key(teacher: &FoloOmniModel, ctx_noisy: &Tensor) -> Option<TeacherCtxKey> {
-    let (b, c, h, w) = ctx_noisy.dims4().ok()?;
-    Some(TeacherCtxKey {
-        teacher_ptr: std::ptr::from_ref(teacher) as usize,
-        weights_sig: object_prior_weights_sig(teacher),
-        head_mode: teacher.detect_head.head_mode(),
-        is_training: teacher.is_training(),
-        autocast: autocast_dtype(),
-        ctx_id: ctx_noisy.id(),
-        ctx_version: ctx_noisy.storage_version(),
-        ctx_shape: [b, c, h, w],
-    })
-}
-
-fn store_cached_teacher_ctx(
-    teacher: &FoloOmniModel,
-    ctx_noisy: &Tensor,
-    rows: usize,
-    ctx: &OmniPerceptionContext,
-) {
-    if !TEACHER_CTX_CACHE.with(|cell| cell.borrow().active_depth > 0) {
-        return;
-    }
-    let Some(key) = teacher_ctx_key(teacher, ctx_noisy) else {
-        return;
-    };
-    TEACHER_CTX_CACHE.with(|cell| {
-        let mut st = cell.borrow_mut();
-        if st.active_depth > 0 {
-            st.entry = Some(CachedTeacherCtx { key, rows, ctx: detach_perception_ctx(ctx) });
-        }
-    });
+crate::short_fns! {
+    #[cfg(test)] pub(super) fn teacher_ctx_cache_debug_state() -> (usize, bool) => TEACHER_CTX_CACHE.with(|cell| { let st = cell.borrow(); (st.active_depth, st.entry.is_some()) });
+    fn teacher_ctx_key(teacher: &FoloOmniModel, ctx_noisy: &Tensor) -> Option<TeacherCtxKey> => { let (b, c, h, w) = ctx_noisy.dims4().ok()?; Some(TeacherCtxKey { teacher_ptr: std::ptr::from_ref(teacher) as usize, weights_sig: object_prior_weights_sig(teacher), head_mode: teacher.detect_head.head_mode(), is_training: teacher.is_training(), autocast: autocast_dtype(), ctx_id: ctx_noisy.id(), ctx_version: ctx_noisy.storage_version(), ctx_shape: [b, c, h, w], }) };
+    fn store_cached_teacher_ctx( teacher: &FoloOmniModel, ctx_noisy: &Tensor, rows: usize, ctx: &OmniPerceptionContext, ) => { if !TEACHER_CTX_CACHE.with(|cell| cell.borrow().active_depth > 0) { return; } let Some(key) = teacher_ctx_key(teacher, ctx_noisy) else { return; }; TEACHER_CTX_CACHE.with(|cell| { let mut st = cell.borrow_mut(); if st.active_depth > 0 { st.entry = Some(CachedTeacherCtx { key, rows, ctx: detach_perception_ctx(ctx) }); } }); };
 }
 
 fn take_cached_teacher_ctx(
@@ -167,11 +105,7 @@ fn take_cached_teacher_ctx(
     ))
 }
 
-/// Object-weighted zero-anchored smooth Charbonnier L1 loss:
-/// `mean(W * (sqrt(err^2 + 1e-4) - 1e-2))`.
-pub(super) fn weighted_charbonnier_mean(err: &Tensor, weight_map: &Tensor) -> Result<Tensor> {
-    Ok(err.square()?.add_scalar(1e-4)?.sqrt()?.sub_scalar(1e-2)?.mul(weight_map)?.mean_all()?)
-}
+crate::short_fns!(pub(super) fn weighted_charbonnier_mean(err: &Tensor, weight_map: &Tensor) -> Result<Tensor> => Ok(err.square()?.add_scalar(1e-4)?.sqrt()?.sub_scalar(1e-2)?.mul(weight_map)?.mean_all()?) => "Object-weighted zero-anchored smooth Charbonnier L1 loss:\n`mean(W * (sqrt(err^2 + 1e-4) - 1e-2))`.";);
 
 /// Object-weighted edge-preserving spatial-gradient MSE loss on horizontal & vertical finite diffs.
 pub(super) fn weighted_spatial_gradient_mse(
@@ -311,17 +245,7 @@ pub fn scale_perception_ctx_grad(ctx: &OmniPerceptionContext, alpha: f32) -> Res
     ctx.try_map(|t| scale_grad(t, alpha))
 }
 
-/// Slice the leading `k` rows of an [`OmniPerceptionContext`] (zero-copy when `k == batch`).
-fn slice_perception_ctx(
-    ctx: &OmniPerceptionContext,
-    k: usize,
-    batch: usize,
-) -> Result<OmniPerceptionContext> {
-    if k == batch {
-        return Ok(ctx.clone());
-    }
-    ctx.try_map(|t| Ok(t.narrow(0, 0, k)?.contiguous()?))
-}
+crate::short_fns!(fn slice_perception_ctx( ctx: &OmniPerceptionContext, k: usize, batch: usize, ) -> Result<OmniPerceptionContext> => { if k == batch { return Ok(ctx.clone()); } ctx.try_map(|t| Ok(t.narrow(0, 0, k)?.contiguous()?)) } => "Slice the leading `k` rows of an [`OmniPerceptionContext`] (zero-copy when `k == batch`).";);
 
 /// Compute the strictly higher Straight-Flow reference time `t_hi` along the `(z0, x1)` ray:
 /// `t_hi = clamp(min(t + 0.25, 0.5 + 0.5 * t), 0.25, 0.99)`.
@@ -407,22 +331,9 @@ pub(super) fn compute_straight_flow_reference(
     })
 }
 
-/// Weighted two-point Straight-Flow trajectory rectification loss strictly in `F32`:
-/// `mean(W * (x1_pred - x1_ref.detach())^2)`.
-pub fn straight_flow_loss(x1_pred: &Tensor, x1_ref: &Tensor, weight_map: &Tensor) -> Result<Tensor> {
-    with_autocast(false, || -> Result<Tensor> {
-        let p = match_dtype(x1_pred, DType::F32)?;
-        let r = match_dtype(&x1_ref.detach(), DType::F32)?;
-        let w = match_dtype(&weight_map.detach(), DType::F32)?;
-        Ok(p.sub(&r)?.square()?.mul(&w)?.mean_all()?)
-    })
-}
-
-fn weighted_cosine_dist_f32(p_f32: &Tensor, q_f32: &Tensor, weight: &Tensor) -> Result<Tensor> {
-    const COS_EPS: f32 = 1e-6;
-    let p_hat = p_f32.div(&p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?)?;
-    let q_hat = q_f32.div(&q_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?)?;
-    Ok(p_hat.sub(&q_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?.mul(weight)?.mean_all()?)
+crate::short_fns! {
+    pub fn straight_flow_loss(x1_pred: &Tensor, x1_ref: &Tensor, weight_map: &Tensor) -> Result<Tensor> => with_autocast(false, || -> Result<Tensor> { let p = match_dtype(x1_pred, DType::F32)?; let r = match_dtype(&x1_ref.detach(), DType::F32)?; let w = match_dtype(&weight_map.detach(), DType::F32)?; Ok(p.sub(&r)?.square()?.mul(&w)?.mean_all()?) }) => "Weighted two-point Straight-Flow trajectory rectification loss strictly in `F32`:\n`mean(W * (x1_pred - x1_ref.detach())^2)`.";
+    fn weighted_cosine_dist_f32(p_f32: &Tensor, q_f32: &Tensor, weight: &Tensor) -> Result<Tensor> => { const COS_EPS: f32 = 1e-6; let p_hat = p_f32.div(&p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?)?; let q_hat = q_f32.div(&q_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?)?; Ok(p_hat.sub(&q_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?.mul(weight)?.mean_all()?) };
 }
 
 /// Multi-scale (`P3 + P4 + P5`) self-perceptual feature matching loss combining zero-anchored

@@ -21,25 +21,15 @@ type BatchRingEntry = Mutex<Option<(usize, BatchCell)>>;
 struct CachePaddedAtomic(AtomicUsize);
 
 impl CachePaddedAtomic {
-    const fn new(v: usize) -> Self {
-        Self(AtomicUsize::new(v))
-    }
+    crate::short_fns!(const fn new(v: usize) -> Self => Self(AtomicUsize::new(v)););
 }
 
-pub(super) struct Gate {
-    next: CachePaddedAtomic,
-    done: CachePaddedAtomic,
-    waiters: CachePaddedAtomic,
-    stop: AtomicBool,
-    wait_mu: Mutex<()>,
-    wait_cv: Condvar,
-    batch_ring: Box<[BatchRingEntry]>,
-    batch_mask: usize,
-    shared: Arc<Shared>,
-    order: Arc<Vec<usize>>,
-    total: usize,
-    window: usize,
-    epoch: u32,
+crate::pub_structs! {
+    pub(super) struct Gate {
+        next: CachePaddedAtomic, done: CachePaddedAtomic, waiters: CachePaddedAtomic, stop: AtomicBool, wait_mu: Mutex<()>, wait_cv: Condvar,
+        batch_ring: Box<[BatchRingEntry]>, batch_mask: usize, shared: Arc<Shared>, order: Arc<Vec<usize>>, total: usize, window: usize,
+        epoch: u32,
+    }
 }
 
 impl Gate {
@@ -157,38 +147,10 @@ impl Gate {
         }
     }
 
-    /// Drops the ring's reference to batch `b`'s allocation cell once all its samples have arrived at
-    /// the collator, so `finish_batch` can reclaim sole ownership via `Arc::into_inner`.
-    pub(super) fn clear_batch(&self, b: usize) {
-        if self.batch_ring.is_empty() {
-            return;
-        }
-        let mut entry = self.batch_ring[b & self.batch_mask].lock().unwrap_or_else(|p| p.into_inner());
-        if matches!(*entry, Some((old_b, _)) if old_b == b) {
-            *entry = None;
-        }
-    }
-
-    /// Drops all remaining batch cells after every worker and the collator have exited the epoch.
-    pub(super) fn clear_all(&self) {
-        for slot in &self.batch_ring {
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        }
-    }
-
-    /// Advances the collator's completed-sample watermark, waking parked workers only if any are sleeping.
-    pub(super) fn advance(&self, done: usize) {
-        self.done.0.store(done, Ordering::SeqCst);
-        if self.waiters.0.load(Ordering::SeqCst) > 0 {
-            let _guard = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
-            self.wait_cv.notify_all();
-        }
-    }
-
-    /// Signals all workers to stop claiming new positions and wakes any parked waiters.
-    pub(super) fn shutdown(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _guard = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
-        self.wait_cv.notify_all();
+    crate::short_fns! {
+        pub(super) fn clear_batch(&self, b: usize) => { if self.batch_ring.is_empty() { return; } let mut entry = self.batch_ring[b & self.batch_mask].lock().unwrap_or_else(|p| p.into_inner()); if matches!(*entry, Some((old_b, _)) if old_b == b) { *entry = None; } } => "Drops the ring's reference to batch `b`'s allocation cell once all its samples have arrived at\nthe collator, so `finish_batch` can reclaim sole ownership via `Arc::into_inner`.";
+        pub(super) fn clear_all(&self) => { for slot in &self.batch_ring { *slot.lock().unwrap_or_else(|p| p.into_inner()) = None; } } => "Drops all remaining batch cells after every worker and the collator have exited the epoch.";
+        pub(super) fn advance(&self, done: usize) => { self.done.0.store(done, Ordering::SeqCst); if self.waiters.0.load(Ordering::SeqCst) > 0 { let _guard = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner()); self.wait_cv.notify_all(); } } => "Advances the collator's completed-sample watermark, waking parked workers only if any are sleeping.";
+        pub(super) fn shutdown(&self) => { self.stop.store(true, Ordering::SeqCst); let _guard = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner()); self.wait_cv.notify_all(); } => "Signals all workers to stop claiming new positions and wakes any parked waiters.";
     }
 }

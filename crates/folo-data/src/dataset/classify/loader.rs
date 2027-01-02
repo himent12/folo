@@ -103,46 +103,23 @@ impl ClassifyAugment {
     }
 }
 
-fn central_square(width: u32, height: u32) -> [u32; 4] {
-    let side = width.min(height);
-    [(width - side) / 2, (height - side) / 2, side, side]
+crate::short_fns! {
+    fn central_square(width: u32, height: u32) -> [u32; 4] => { let side = width.min(height); [(width - side) / 2, (height - side) / 2, side, side] };
+    fn crop(src: &Image, x: u32, y: u32, w: u32, h: u32) -> Image => { if (x, y, w, h) == (0, 0, src.width, src.height) { return src.clone(); } let (stride, x0, bytes) = (src.stride(), 3 * x as usize, 3 * w as usize); let rows = src.data.chunks_exact(stride).skip(y as usize).take(h as usize); Image { width: w, height: h, data: rows.flat_map(|r| &r[x0..x0 + bytes]).copied().collect() } };
+    pub fn center_crop(src: &Image, size: u32) -> Image => { let [x, y, w, h] = central_square(src.width, src.height); resize(&crop(src, x, y, w, h), size, size) } => "The central square of `src`, resized to `size x size`: the view a classifier validates and predicts on.";
 }
 
-fn crop(src: &Image, x: u32, y: u32, w: u32, h: u32) -> Image {
-    if (x, y, w, h) == (0, 0, src.width, src.height) {
-        return src.clone();
-    }
-    let (stride, x0, bytes) = (src.stride(), 3 * x as usize, 3 * w as usize);
-    let rows = src.data.chunks_exact(stride).skip(y as usize).take(h as usize);
-    Image { width: w, height: h, data: rows.flat_map(|r| &r[x0..x0 + bytes]).copied().collect() }
-}
-
-/// The central square of `src`, resized to `size x size`: the view a classifier validates and predicts on.
-pub fn center_crop(src: &Image, size: u32) -> Image {
-    let [x, y, w, h] = central_square(src.width, src.height);
-    resize(&crop(src, x, y, w, h), size, size)
-}
-
-/// Batches of a [`ClassifySource`]. A batch depends only on the config, the epoch and its number, not on threads.
-pub struct ClassifyLoader {
-    source: Arc<dyn ClassifySource>,
-    cfg: ClassifyLoaderConfig,
+crate::pub_structs! {
+    /// Batches of a [`ClassifySource`]. A batch depends only on the config, the epoch and its number, not on threads.
+    pub struct ClassifyLoader { source: Arc<dyn ClassifySource>, cfg: ClassifyLoaderConfig, }
 }
 
 impl ClassifyLoaderConfig {
-    /// A validation config: in order, centre crop only, every image.
-    pub fn val(batch_size: usize, imgsz: u32) -> Self {
-        ClassifyLoaderConfig { batch_size, imgsz, shuffle: false, augment: None, ..Self::default() }
-    }
+    crate::short_fns!(pub fn val(batch_size: usize, imgsz: u32) -> Self => { ClassifyLoaderConfig { batch_size, imgsz, shuffle: false, augment: None, ..Self::default() } } => "A validation config: in order, centre crop only, every image.";);
 }
 
 impl ClassifyLoader {
-    /// Checks `cfg` and builds the loader.
-    pub fn new(source: Arc<dyn ClassifySource>, cfg: ClassifyLoaderConfig) -> Result<Self> {
-        check_batching(cfg.batch_size, cfg.imgsz)?;
-        cfg.augment.as_ref().map_or(Ok(()), ClassifyAugment::check)?;
-        Ok(ClassifyLoader { source, cfg })
-    }
+    crate::short_fns!(pub fn new(source: Arc<dyn ClassifySource>, cfg: ClassifyLoaderConfig) -> Result<Self> => { check_batching(cfg.batch_size, cfg.imgsz)?; cfg.augment.as_ref().map_or(Ok(()), ClassifyAugment::check)?; Ok(ClassifyLoader { source, cfg }) } => "Checks `cfg` and builds the loader.";);
 
     fn batch(&self, epoch: u32, indices: &[usize]) -> Result<ClassifyBatch> {
         let ClassifyLoaderConfig { imgsz, augment, seed, .. } = self.cfg;

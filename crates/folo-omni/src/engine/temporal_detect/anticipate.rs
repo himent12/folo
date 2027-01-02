@@ -22,46 +22,12 @@ use super::super::{
 };
 use super::{AnticipatedStep, PriorStepOut, TemporalDetectEngine, eval_prior_step};
 
-pub(super) fn sample_prior_z0(
-    seed: u64,
-    philox_counter: u64,
-    c_z: usize,
-    hw: [usize; 2],
-    dtype: folo_core::DType,
-    device: folo_core::Device,
-    deterministic: bool,
-) -> Result<Tensor> {
-    if deterministic {
-        Ok(Tensor::zeros_with([1, c_z, hw[0], hw[1]], dtype, device)?)
-    } else {
-        let mut rng = Rng::seed(folo_data::mix_seed(&[seed, philox_counter, 0x5445_4D50]));
-        Ok(Tensor::randn_on([1, c_z, hw[0], hw[1]], 0.0, 1.0, dtype, device, &mut rng)?)
-    }
-}
+crate::short_fns!(pub(super) fn sample_prior_z0( seed: u64, philox_counter: u64, c_z: usize, hw: [usize; 2], dtype: folo_core::DType, device: folo_core::Device, deterministic: bool, ) -> Result<Tensor> => { if deterministic { Ok(Tensor::zeros_with([1, c_z, hw[0], hw[1]], dtype, device)?) } else { let mut rng = Rng::seed(folo_data::mix_seed(&[seed, philox_counter, 0x5445_4D50])); Ok(Tensor::randn_on([1, c_z, hw[0], hw[1]], 0.0, 1.0, dtype, device, &mut rng)?) } };);
 
 impl<M: OmniModel> TemporalDetectEngine<M> {
-    fn run_anticipated_fork<T>(&mut self, caller: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        ensure_omni!(self.initialized, "{caller}: call reset(initial_frame, seed) first");
-        check_wasm_gpu_readback(self.rollout.device(), caller)?;
-        let saved = self.rollout.fork_state();
-        let res = f(self);
-        let _ = self.rollout.restore_state(&saved);
-        res
-    }
-
-    fn build_anticipated_step(
-        &self,
-        step: &super::super::rollout::OmniRolloutStep,
-        horizon: usize,
-        lb: Option<&Letterbox>,
-    ) -> Result<AnticipatedStep> {
-        let mut detections =
-            step.anticipated_detections(self.rollout.omni_model(), &self.nms, self.iou_alpha)?;
-        if lb.is_some() {
-            unmap_detections(&mut detections, lb);
-        }
-        let (reward, done_prob) = step.reward_and_done_prob()?;
-        Ok(AnticipatedStep { horizon, detections, reward, done_prob, uncertainty: None })
+    crate::short_fns! {
+        fn run_anticipated_fork<T>(&mut self, caller: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> => { ensure_omni!(self.initialized, "{caller}: call reset(initial_frame, seed) first"); check_wasm_gpu_readback(self.rollout.device(), caller)?; let saved = self.rollout.fork_state(); let res = f(self); let _ = self.rollout.restore_state(&saved); res };
+        fn build_anticipated_step( &self, step: &super::super::rollout::OmniRolloutStep, horizon: usize, lb: Option<&Letterbox>, ) -> Result<AnticipatedStep> => { let mut detections = step.anticipated_detections(self.rollout.omni_model(), &self.nms, self.iou_alpha)?; if lb.is_some() { unmap_detections(&mut detections, lb); } let (reward, done_prob) = step.reward_and_done_prob()?; Ok(AnticipatedStep { horizon, detections, reward, done_prob, uncertainty: None }) };
     }
 
     /// Fork live state O(1), roll out `actions.len()` imagined future steps, decode
@@ -128,12 +94,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         forecaster.forecast_from_rollout_state(self.rollout.state(), actions)
     }
 
-    /// Fork live state O(1), roll out `horizon` unconditioned future steps (using the CFG null
-    /// action token), decode [`FuturePyramid`] detections at every horizon `h = 1..=horizon`, and
-    /// restore the live state completely untouched (even on error).
-    pub fn anticipate_unconditioned(&mut self, horizon: usize) -> Result<Vec<AnticipatedStep>> {
-        self.anticipate_autonomous(horizon, AutonomousForecastMode::Unconditioned)
-    }
+    crate::short_fns!(pub fn anticipate_unconditioned(&mut self, horizon: usize) -> Result<Vec<AnticipatedStep>> => self.anticipate_autonomous(horizon, AutonomousForecastMode::Unconditioned) => "Fork live state O(1), roll out `horizon` unconditioned future steps (using the CFG null\naction token), decode [`FuturePyramid`] detections at every horizon `h = 1..=horizon`, and\nrestore the live state completely untouched (even on error).";);
 
     /// Fork live state O(1), roll out `horizon` autonomous action-free future steps under `mode`,
     /// decode [`FuturePyramid`] detections at every horizon `h = 1..=horizon`, and restore the

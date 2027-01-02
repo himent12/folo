@@ -3,9 +3,7 @@
 use folo_data::world::ActionSpace;
 
 // The sign of a zero distance or a zero reward should contribute nothing.
-fn sign(x: f32) -> f64 {
-    if x == 0. { 0. } else { f64::from(x.signum()) }
-}
+crate::short_fns!(fn sign(x: f32) -> f64 => { if x == 0. { 0. } else { f64::from(x.signum()) } };);
 
 #[derive(Clone, Default)]
 struct DirectionCounts {
@@ -17,37 +15,13 @@ struct DirectionCounts {
 }
 
 impl DirectionCounts {
-    fn observe(&mut self, previous: &mut Option<usize>, x: f32, y: f32) {
-        let (axis, d) = if x.abs() >= y.abs() { (0, x) } else { (1, y) };
-        if let Some(last) = *previous {
-            self.opportunities[1 - last] += 1;
-        }
-        *previous = if d.abs() > 0.01 {
-            let direction = 2 * axis + usize::from(d > 0.);
-            self.moves[direction] += 1;
-            if previous.is_some_and(|last| last != axis) {
-                self.turns[direction] += 1;
-            }
-            Some(axis)
-        } else {
-            None
-        };
-    }
+    crate::short_fns!(fn observe(&mut self, previous: &mut Option<usize>, x: f32, y: f32) => { let (axis, d) = if x.abs() >= y.abs() { (0, x) } else { (1, y) }; if let Some(last) = *previous { self.opportunities[1 - last] += 1; } *previous = if d.abs() > 0.01 { let direction = 2 * axis + usize::from(d > 0.); self.moves[direction] += 1; if previous.is_some_and(|last| last != axis) { self.turns[direction] += 1; } Some(axis) } else { None }; };);
 
     // Carrying on straight can look like obedience. Give more weight to
     // commands that also choose the right axis and turn onto it. Smooth the
     // four directions with half a move each and the turn rate with one
     // success and one failure. Only observed directions can win.
-    fn score(&self, d: usize, count: f64) -> f64 {
-        let hits = self.moves[d];
-        if hits == 0 {
-            return 0.;
-        }
-        let direction = (hits as f64 + 0.5) / (count + 2.);
-        let axis = ((hits + self.moves[d ^ 1]) as f64 + 1.) / (count + 2.);
-        let turn = (self.turns[d] as f64 + 1.) / (self.opportunities[d / 2] as f64 + 2.);
-        direction * axis * turn
-    }
+    crate::short_fns!(fn score(&self, d: usize, count: f64) -> f64 => { let hits = self.moves[d]; if hits == 0 { return 0.; } let direction = (hits as f64 + 0.5) / (count + 2.); let axis = ((hits + self.moves[d ^ 1]) as f64 + 1.) / (count + 2.); let turn = (self.turns[d] as f64 + 1.) / (self.opportunities[d / 2] as f64 + 2.); direction * axis * turn };);
 }
 
 pub(super) struct Progress {
@@ -60,15 +34,7 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    pub(super) fn new(k: usize, actions: &ActionSpace) -> Option<Self> {
-        let ActionSpace::Discrete { names } = actions else { return None };
-        (names.len() >= 4).then(|| Self {
-            k,
-            directions: vec![DirectionCounts::default(); k * names.len()],
-            moments: vec![[0.; 3]; k * (k - 1) / 2],
-            rewards: [0.; 2],
-        })
-    }
+    crate::short_fns!(pub(super) fn new(k: usize, actions: &ActionSpace) -> Option<Self> => { let ActionSpace::Discrete { names } = actions else { return None }; (names.len() >= 4).then(|| Self { k, directions: vec![DirectionCounts::default(); k * names.len()], moments: vec![[0.; 3]; k * (k - 1) / 2], rewards: [0.; 2], }) };);
 
     pub(super) fn observe(
         &mut self,
@@ -183,23 +149,7 @@ impl Progress {
 mod tests {
     use super::*;
 
-    #[test]
-    fn turning_into_a_direction_outweighs_a_short_run_of_passive_motion() {
-        let mut carry = DirectionCounts::default();
-        let mut steer = DirectionCounts::default();
-        let mut previous = Some(1);
-        for _ in 0..6 {
-            carry.observe(&mut previous, 0., -0.1);
-        }
-        for i in 0..22 {
-            if i < 3 {
-                previous = Some(0);
-            }
-            steer.observe(&mut previous, 0., if i < 14 { -0.1 } else { 0.1 });
-        }
-        assert!(steer.score(2, 22.) > carry.score(2, 6.));
-        assert_eq!(steer.score(1, 22.), 0.);
-    }
+    crate::short_fns!(#[test] fn turning_into_a_direction_outweighs_a_short_run_of_passive_motion() => { let mut carry = DirectionCounts::default(); let mut steer = DirectionCounts::default(); let mut previous = Some(1); for _ in 0..6 { carry.observe(&mut previous, 0., -0.1); } for i in 0..22 { if i < 3 { previous = Some(0); } steer.observe(&mut previous, 0., if i < 14 { -0.1 } else { 0.1 }); } assert!(steer.score(2, 22.) > carry.score(2, 6.)); assert_eq!(steer.score(1, 22.), 0.); };);
 
     #[test]
     fn direction_follows_reward_sign_even_when_the_second_object_moves() {

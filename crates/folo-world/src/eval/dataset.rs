@@ -13,36 +13,11 @@ use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 use crate::rollout::RolloutEngine;
 
-pub(super) struct QualifiedEpisode {
-    pub ep: usize,
-    pub expected_trans: usize,
-    pub trans: EpisodeTransitions,
+crate::pub_structs! {
+    pub(super) struct QualifiedEpisode { pub ep: usize, pub expected_trans: usize, pub trans: EpisodeTransitions, }
 }
 
-fn qualify_episode(
-    ds: &dyn WorldDataset,
-    ep: usize,
-    ctx_len: usize,
-    h_steps: usize,
-    space: &ActionSpace,
-) -> Result<Option<QualifiedEpisode>> {
-    let n = ds.episode_len(ep);
-    if n < ctx_len + h_steps {
-        return Ok(None);
-    }
-    let trans = ds.get_transitions(ep)?;
-    let expected_trans = n - 1;
-    validate_episode_transitions(
-        ep,
-        ds.episode_id(ep),
-        expected_trans,
-        space,
-        &trans,
-        ds.has_rewards(),
-        ds.has_dones(),
-    )?;
-    Ok(Some(QualifiedEpisode { ep, expected_trans, trans }))
-}
+crate::short_fns!(fn qualify_episode( ds: &dyn WorldDataset, ep: usize, ctx_len: usize, h_steps: usize, space: &ActionSpace, ) -> Result<Option<QualifiedEpisode>> => { let n = ds.episode_len(ep); if n < ctx_len + h_steps { return Ok(None); } let trans = ds.get_transitions(ep)?; let expected_trans = n - 1; validate_episode_transitions( ep, ds.episode_id(ep), expected_trans, space, &trans, ds.has_rewards(), ds.has_dones(), )?; Ok(Some(QualifiedEpisode { ep, expected_trans, trans })) };);
 
 pub(super) fn evaluate_dataset<W: WorldModel>(
     engine: &mut RolloutEngine<W>,
@@ -104,13 +79,7 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
     })
 }
 
-pub(super) fn prefix_already_terminated(trans: &EpisodeTransitions, ctx_len: usize, has_done: bool) -> bool {
-    has_done
-        && trans
-            .dones
-            .as_ref()
-            .is_some_and(|d| d[..ctx_len.saturating_sub(1)].iter().any(|f| matches!(f, DoneFlag::Terminated)))
-}
+crate::short_fns!(pub(super) fn prefix_already_terminated(trans: &EpisodeTransitions, ctx_len: usize, has_done: bool) -> bool => has_done && trans .dones .as_ref() .is_some_and(|d| d[..ctx_len.saturating_sub(1)].iter().any(|f| matches!(f, DoneFlag::Terminated))););
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_dataset_rd(
@@ -200,19 +169,7 @@ fn validate_episode_transitions(
     Ok(())
 }
 
-pub(super) fn extract_action(trans: &EpisodeTransitions, space: &ActionSpace, idx: usize) -> Action {
-    match space {
-        ActionSpace::Discrete { .. } => Action::Discrete(trans.actions_discrete[idx]),
-        ActionSpace::Continuous { dim, .. } => {
-            Action::Continuous(trans.actions_continuous[idx * dim..(idx + 1) * dim].to_vec())
-        }
-    }
-}
-
-pub(super) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
-    if [img.width, img.height] == target_size {
-        img
-    } else {
-        resize_frame(&img, target_size, ResizeMode::default())
-    }
+crate::short_fns! {
+    pub(super) fn extract_action(trans: &EpisodeTransitions, space: &ActionSpace, idx: usize) -> Action => { match space { ActionSpace::Discrete { .. } => Action::Discrete(trans.actions_discrete[idx]), ActionSpace::Continuous { dim, .. } => { Action::Continuous(trans.actions_continuous[idx * dim..(idx + 1) * dim].to_vec()) } } };
+    pub(super) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image => { if [img.width, img.height] == target_size { img } else { resize_frame(&img, target_size, ResizeMode::default()) } };
 }

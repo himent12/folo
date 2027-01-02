@@ -18,31 +18,14 @@ use crate::model::WorldValueHead;
 use crate::train::latent::LatentEpisodeCache;
 use crate::train::{backward_and_step, init_adamw, prepare_train_model, shuffle_slice};
 
-fn check_in_channels(cfg: &ValueHeadTrainConfig, frame_ch: usize, label: &str) -> Result<()> {
-    let expected = frame_ch.checked_mul(cfg.context_len).ok_or_else(|| {
-        WorldError::Invalid(format!("ValueHeadTrainer: {label} ({frame_ch}) * context_len overflow"))
-    })?;
-    invalid_if!(
-        cfg.model.in_channels != expected,
-        "ValueHeadTrainer: model.in_channels ({}) != {label} ({frame_ch}) * context_len ({})",
-        cfg.model.in_channels,
-        cfg.context_len
-    );
-    Ok(())
-}
+crate::short_fns!(fn check_in_channels(cfg: &ValueHeadTrainConfig, frame_ch: usize, label: &str) -> Result<()> => { let expected = frame_ch.checked_mul(cfg.context_len).ok_or_else(|| { WorldError::Invalid(format!("ValueHeadTrainer: {label} ({frame_ch}) * context_len overflow")) })?; invalid_if!( cfg.model.in_channels != expected, "ValueHeadTrainer: model.in_channels ({}) != {label} ({frame_ch}) * context_len ({})", cfg.model.in_channels, cfg.context_len ); Ok(()) };);
 
-/// Native TD(λ) + slow EMA target network trainer for [`WorldValueHead`].
-pub struct ValueHeadTrainer {
-    cfg: ValueHeadTrainConfig,
-    model: WorldValueHead,
-    target_model: WorldValueHead,
-    optimizer: AdamW,
-    schedule: LrSchedule,
-    acc: GradAccumulator,
-    scaler: Option<GradScaler>,
-    episodes: Vec<ValueEpisode>,
-    frame_shape: [usize; 3],
-    rng: Rng,
+crate::pub_structs! {
+    /// Native TD(λ) + slow EMA target network trainer for [`WorldValueHead`].
+    pub struct ValueHeadTrainer {
+        cfg: ValueHeadTrainConfig, model: WorldValueHead, target_model: WorldValueHead, optimizer: AdamW, schedule: LrSchedule,
+        acc: GradAccumulator, scaler: Option<GradScaler>, episodes: Vec<ValueEpisode>, frame_shape: [usize; 3], rng: Rng,
+    }
 }
 
 impl ValueHeadTrainer {
@@ -147,24 +130,10 @@ impl ValueHeadTrainer {
         ref target_model => target_model: WorldValueHead = "Borrow the slow EMA target [`WorldValueHead`].";
     }
 
-    /// Consume the trainer and return the trained live [`WorldValueHead`] in eval mode.
-    pub fn into_model(self) -> WorldValueHead {
-        self.model.eval();
-        self.model
-    }
-
-    /// Consume the trainer and return the slow EMA target [`WorldValueHead`] in eval mode.
-    pub fn into_target_model(self) -> WorldValueHead {
-        self.target_model.eval();
-        self.target_model
-    }
-
-    fn transition_coords(&self) -> Vec<(usize, usize)> {
-        self.episodes
-            .iter()
-            .enumerate()
-            .flat_map(|(ep_idx, ep)| (0..(ep.num_frames - 1)).map(move |t| (ep_idx, t)))
-            .collect()
+    crate::short_fns! {
+        pub fn into_model(self) -> WorldValueHead => { self.model.eval(); self.model } => "Consume the trainer and return the trained live [`WorldValueHead`] in eval mode.";
+        pub fn into_target_model(self) -> WorldValueHead => { self.target_model.eval(); self.target_model } => "Consume the trainer and return the slow EMA target [`WorldValueHead`] in eval mode.";
+        fn transition_coords(&self) -> Vec<(usize, usize)> => self.episodes .iter() .enumerate() .flat_map(|(ep_idx, ep)| (0..(ep.num_frames - 1)).map(move |t| (ep_idx, t))) .collect();
     }
 
     /// Run `cfg.epochs` epochs of episode-aware TD(λ) distributional value training and return

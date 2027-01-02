@@ -34,14 +34,9 @@ const OMNI_RL_FORMAT_SPEC_V1: u32 = 1;
 /// non-legacy features, `SimNorm`, and `Q(s, a)` critics while retaining v1 compatibility).
 pub const OMNI_RL_FORMAT_SPEC: u32 = 2;
 
-/// Returns `true` when `cfg` activates any v2 schema feature that older v1 binaries would ignore.
-fn requires_v2_spec(cfg: &OmniActorCriticConfig) -> bool {
-    cfg.feature_mode != OmniRlFeatureMode::LegacyPool || cfg.simnorm_groups > 0 || cfg.use_q_critic
-}
-
-/// Canonical [`TaskKind`] for `folo.task = "omni-rl"`.
-pub fn omni_rl_task_kind() -> TaskKind {
-    TaskKind::Other(OMNI_RL_TASK.to_string())
+crate::short_fns! {
+    fn requires_v2_spec(cfg: &OmniActorCriticConfig) -> bool => cfg.feature_mode != OmniRlFeatureMode::LegacyPool || cfg.simnorm_groups > 0 || cfg.use_q_critic => "Returns `true` when `cfg` activates any v2 schema feature that older v1 binaries would ignore.";
+    pub fn omni_rl_task_kind() -> TaskKind => TaskKind::Other(OMNI_RL_TASK.to_string()) => "Canonical [`TaskKind`] for `folo.task = \"omni-rl\"`.";
 }
 
 folo_data::data_structs! {
@@ -98,53 +93,14 @@ impl OmniActorCriticMeta {
         Ok(())
     }
 
-    /// Build a validated `folo-nn` [`CustomMetadata`] header.
-    pub fn to_custom_metadata(
-        &self,
-        kind: FileKind,
-        metrics: Option<serde_json::Value>,
-    ) -> Result<CustomMetadata> {
-        self.validate()?;
-        Ok(build_custom_metadata(omni_rl_task_kind(), kind, self.config.arch_name(), self, metrics)?)
-    }
+    crate::short_fns!(pub fn to_custom_metadata( &self, kind: FileKind, metrics: Option<serde_json::Value>, ) -> Result<CustomMetadata> => { self.validate()?; Ok(build_custom_metadata(omni_rl_task_kind(), kind, self.config.arch_name(), self, metrics)?) } => "Build a validated `folo-nn` [`CustomMetadata`] header.";);
 }
 
-fn build_file_metadata(
-    model: &OmniActorCritic,
-    action_space: &ActionSpace,
-    metrics: Option<serde_json::Value>,
-    caller: &str,
-) -> Result<FileMetadata> {
-    validate_action_space_compat(&model.config().action, action_space, caller)?;
-    let meta = OmniActorCriticMeta::from_model(model, action_space)?;
-    Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?))
-}
-
-/// Serialise `model` (live actor, live critics, target critics, config, action space, and
-/// [`ReturnNormalizer`] state) into an in-memory `.folo` (`folo.task = "omni-rl"`) buffer (`wasm32`-safe).
-pub fn write_omni_actor_critic_to_bytes(
-    model: &OmniActorCritic,
-    action_space: &ActionSpace,
-    metrics: Option<serde_json::Value>,
-) -> Result<Vec<u8>> {
-    let fm = build_file_metadata(model, action_space, metrics, "write_omni_actor_critic_to_bytes")?;
-    Ok(write_module_to_bytes(&fm, model)?)
-}
-
-/// Load an eval-mode [`OmniActorCritic`] and [`OmniActorCriticMeta`] from an in-memory `.folo`
-/// (`folo.task = "omni-rl"`) buffer onto `device` (`wasm32`-safe).
-pub fn load_omni_actor_critic_from_bytes(
-    bytes: Vec<u8>,
-    device: Device,
-) -> Result<(OmniActorCritic, OmniActorCriticMeta)> {
-    let file = FoloFile::from_bytes(bytes)?;
-    load_from_opened_file(&file, device)
-}
-
-fn parse_meta_from_file(file: &FoloFile) -> Result<OmniActorCriticMeta> {
-    let meta: OmniActorCriticMeta = crate::io::parse_folo_meta(file, OMNI_RL_TASK, "omni-rl .folo file")?;
-    meta.validate()?;
-    Ok(meta)
+crate::short_fns! {
+    fn build_file_metadata( model: &OmniActorCritic, action_space: &ActionSpace, metrics: Option<serde_json::Value>, caller: &str, ) -> Result<FileMetadata> => { validate_action_space_compat(&model.config().action, action_space, caller)?; let meta = OmniActorCriticMeta::from_model(model, action_space)?; Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?)) };
+    pub fn write_omni_actor_critic_to_bytes( model: &OmniActorCritic, action_space: &ActionSpace, metrics: Option<serde_json::Value>, ) -> Result<Vec<u8>> => { let fm = build_file_metadata(model, action_space, metrics, "write_omni_actor_critic_to_bytes")?; Ok(write_module_to_bytes(&fm, model)?) } => "Serialise `model` (live actor, live critics, target critics, config, action space, and\n[`ReturnNormalizer`] state) into an in-memory `.folo` (`folo.task = \"omni-rl\"`) buffer (`wasm32`-safe).";
+    pub fn load_omni_actor_critic_from_bytes( bytes: Vec<u8>, device: Device, ) -> Result<(OmniActorCritic, OmniActorCriticMeta)> => { let file = FoloFile::from_bytes(bytes)?; load_from_opened_file(&file, device) } => "Load an eval-mode [`OmniActorCritic`] and [`OmniActorCriticMeta`] from an in-memory `.folo`\n(`folo.task = \"omni-rl\"`) buffer onto `device` (`wasm32`-safe).";
+    fn parse_meta_from_file(file: &FoloFile) -> Result<OmniActorCriticMeta> => { let meta: OmniActorCriticMeta = crate::io::parse_folo_meta(file, OMNI_RL_TASK, "omni-rl .folo file")?; meta.validate()?; Ok(meta) };
 }
 
 fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Result<()> {
@@ -205,18 +161,7 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
     Ok(())
 }
 
-fn validate_model_tensors_finite(model: &OmniActorCritic) -> Result<()> {
-    for nt in model.named_tensors() {
-        if nt.tensor.dtype().is_float() {
-            ensure_omni!(
-                to_cpu_f32_vec(&nt.tensor)?.iter().all(|v| v.is_finite()),
-                "omni-rl tensor `{}` contains non-finite value (NaN or Inf)",
-                nt.name
-            );
-        }
-    }
-    Ok(())
-}
+crate::short_fns!(fn validate_model_tensors_finite(model: &OmniActorCritic) -> Result<()> => { for nt in model.named_tensors() { if nt.tensor.dtype().is_float() { ensure_omni!( to_cpu_f32_vec(&nt.tensor)?.iter().all(|v| v.is_finite()), "omni-rl tensor `{}` contains non-finite value (NaN or Inf)", nt.name ); } } Ok(()) };);
 
 fn load_from_opened_file(file: &FoloFile, device: Device) -> Result<(OmniActorCritic, OmniActorCriticMeta)> {
     let meta = parse_meta_from_file(file)?;
@@ -246,31 +191,10 @@ mod native {
     use crate::error::Result;
     use crate::rl::model::OmniActorCritic;
 
-    /// Save an [`OmniActorCritic`] atomically to a `.folo` (`folo.task = "omni-rl"`) file.
-    pub fn save_omni_actor_critic(
-        path: impl AsRef<Path>,
-        model: &OmniActorCritic,
-        action_space: &ActionSpace,
-        metrics: Option<serde_json::Value>,
-    ) -> Result<()> {
-        let fm = build_file_metadata(model, action_space, metrics, "save_omni_actor_critic")?;
-        save_weights_any(path, &fm, model)?;
-        Ok(())
-    }
-
-    /// Load an eval-mode [`OmniActorCritic`] and [`OmniActorCriticMeta`] from disk onto `device`.
-    pub fn load_omni_actor_critic(
-        path: impl AsRef<Path>,
-        device: Device,
-    ) -> Result<(OmniActorCritic, OmniActorCriticMeta)> {
-        let file = FoloFile::open(path)?;
-        load_from_opened_file(&file, device)
-    }
-
-    /// Inspect only the [`OmniActorCriticMeta`] of an `omni-rl` `.folo` file without allocating weights.
-    pub fn inspect_omni_actor_critic_meta(path: impl AsRef<Path>) -> Result<OmniActorCriticMeta> {
-        let file = FoloFile::open(path)?;
-        parse_meta_from_file(&file)
+    crate::short_fns! {
+        pub fn save_omni_actor_critic( path: impl AsRef<Path>, model: &OmniActorCritic, action_space: &ActionSpace, metrics: Option<serde_json::Value>, ) -> Result<()> => { let fm = build_file_metadata(model, action_space, metrics, "save_omni_actor_critic")?; save_weights_any(path, &fm, model)?; Ok(()) } => "Save an [`OmniActorCritic`] atomically to a `.folo` (`folo.task = \"omni-rl\"`) file.";
+        pub fn load_omni_actor_critic( path: impl AsRef<Path>, device: Device, ) -> Result<(OmniActorCritic, OmniActorCriticMeta)> => { let file = FoloFile::open(path)?; load_from_opened_file(&file, device) } => "Load an eval-mode [`OmniActorCritic`] and [`OmniActorCriticMeta`] from disk onto `device`.";
+        pub fn inspect_omni_actor_critic_meta(path: impl AsRef<Path>) -> Result<OmniActorCriticMeta> => { let file = FoloFile::open(path)?; parse_meta_from_file(&file) } => "Inspect only the [`OmniActorCriticMeta`] of an `omni-rl` `.folo` file without allocating weights.";
     }
 }
 

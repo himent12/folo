@@ -60,16 +60,9 @@ impl SceneCutConfig {
 }
 
 impl ShotSpan {
-    /// Number of frames in this shot span.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.end_frame_exclusive.saturating_sub(self.start_frame)
-    }
-
-    /// True if the shot span contains zero frames.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    crate::short_fns! {
+        #[inline] pub fn len(&self) -> usize => self.end_frame_exclusive.saturating_sub(self.start_frame) => "Number of frames in this shot span.";
+        #[inline] pub fn is_empty(&self) -> bool => self.len() == 0 => "True if the shot span contains zero frames.";
     }
 }
 
@@ -89,38 +82,15 @@ fn validate_rgb24(width: u32, height: u32, data: &[u8]) -> Result<usize> {
     Ok(need / 3)
 }
 
-fn validate_pair(a: &Image, b: &Image) -> Result<usize> {
-    let pixels = validate_rgb24(a.width, a.height, &a.data)?;
-    validate_rgb24(b.width, b.height, &b.data)?;
-    if a.width != b.width || a.height != b.height {
-        crate::world::bail_cfg!(
-            "scene cut image size mismatch: {}x{} vs {}x{}",
-            a.width,
-            a.height,
-            b.width,
-            b.height
-        );
-    }
-    Ok(pixels)
-}
-
-fn rgb_l1_delta(a: &[u8], b: &[u8]) -> f32 {
-    let sum_abs: u64 = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum();
-    (sum_abs as f64 / (a.len() as f64 * 255.0)) as f32
+crate::short_fns! {
+    fn validate_pair(a: &Image, b: &Image) -> Result<usize> => { let pixels = validate_rgb24(a.width, a.height, &a.data)?; validate_rgb24(b.width, b.height, &b.data)?; if a.width != b.width || a.height != b.height { crate::world::bail_cfg!( "scene cut image size mismatch: {}x{} vs {}x{}", a.width, a.height, b.width, b.height ); } Ok(pixels) };
+    fn rgb_l1_delta(a: &[u8], b: &[u8]) -> f32 => { let sum_abs: u64 = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum(); (sum_abs as f64 / (a.len() as f64 * 255.0)) as f32 };
 }
 
 /// 3×16-bin RGB colour histogram (`[R, G, B][bin]`).
 type RgbHist = [[u64; HIST_BINS_PER_CHANNEL]; 3];
 
-fn rgb_histogram(data: &[u8]) -> RgbHist {
-    let mut hist = [[0u64; HIST_BINS_PER_CHANNEL]; 3];
-    for px in data.as_chunks::<3>().0 {
-        for c in 0..3 {
-            hist[c][(px[c] >> 4) as usize] += 1;
-        }
-    }
-    hist
-}
+crate::short_fns!(fn rgb_histogram(data: &[u8]) -> RgbHist => { let mut hist = [[0u64; HIST_BINS_PER_CHANNEL]; 3]; for px in data.as_chunks::<3>().0 { for c in 0..3 { hist[c][(px[c] >> 4) as usize] += 1; } } hist };);
 
 fn hist_tv_distance(a: &RgbHist, b: &RgbHist, num_pixels: usize) -> f32 {
     let sum_abs: u64 = a.as_flattened().iter().zip(b.as_flattened()).map(|(&x, &y)| x.abs_diff(y)).sum();
@@ -129,74 +99,29 @@ fn hist_tv_distance(a: &RgbHist, b: &RgbHist, num_pixels: usize) -> f32 {
     (sum_abs as f64 / (6.0 * num_pixels as f64)) as f32
 }
 
-/// Normalised RGB L1 difference in `[0.0, 1.0]` between two same-sized non-empty frames.
-pub fn frame_l1_delta(a: &Image, b: &Image) -> Result<f32> {
-    validate_pair(a, b)?;
-    Ok(rgb_l1_delta(&a.data, &b.data))
+crate::short_fns! {
+    pub fn frame_l1_delta(a: &Image, b: &Image) -> Result<f32> => { validate_pair(a, b)?; Ok(rgb_l1_delta(&a.data, &b.data)) } => "Normalised RGB L1 difference in `[0.0, 1.0]` between two same-sized non-empty frames.";
+    pub fn frame_hist_delta(a: &Image, b: &Image) -> Result<f32> => { let pixels = validate_pair(a, b)?; let ha = rgb_histogram(&a.data); let hb = rgb_histogram(&b.data); Ok(hist_tv_distance(&ha, &hb, pixels)) } => "3×16-bin per-channel RGB colour-histogram total-variation distance in `[0.0, 1.0]`.\n\nEach channel (`R`, `G`, `B`) is binned into 16 uniform buckets (`val >> 4`), normalised so all\n48 bins sum to `1.0`, and compared via `0.5 * sum |p_i - q_i|`.";
 }
 
-/// 3×16-bin per-channel RGB colour-histogram total-variation distance in `[0.0, 1.0]`.
-///
-/// Each channel (`R`, `G`, `B`) is binned into 16 uniform buckets (`val >> 4`), normalised so all
-/// 48 bins sum to `1.0`, and compared via `0.5 * sum |p_i - q_i|`.
-pub fn frame_hist_delta(a: &Image, b: &Image) -> Result<f32> {
-    let pixels = validate_pair(a, b)?;
-    let ha = rgb_histogram(&a.data);
-    let hb = rgb_histogram(&b.data);
-    Ok(hist_tv_distance(&ha, &hb, pixels))
-}
-
-#[derive(Clone, Debug, Default)]
-struct DetectorState {
-    dims: Option<(u32, u32)>,
-    prev_hist: RgbHist,
-    frame_index: usize,
-    last_cut_frame: Option<usize>,
-    history: [f32; ADAPTIVE_WINDOW],
-    history_len: usize,
-    history_pos: usize,
-}
-
-/// Streaming O(1)-frame-memory scene-cut detector.
-///
-/// Feed frames sequentially with [`Self::push`] (or [`Self::push_rgb24`] for zero-copy raw RGB24
-/// slices) and reuse across episodes via [`Self::reset`] without reallocating the frame buffer.
-/// Produces bit-identical results to [`detect_scene_cuts`].
-#[derive(Clone, Debug)]
-pub struct SceneCutDetector {
-    cfg: SceneCutConfig,
-    prev_data: Vec<u8>,
-    s: DetectorState,
+crate::pub_structs! {
+    #[derive(Clone, Debug, Default)]
+    struct DetectorState {
+        dims: Option<(u32, u32)>, prev_hist: RgbHist, frame_index: usize, last_cut_frame: Option<usize>, history: [f32; ADAPTIVE_WINDOW],
+        history_len: usize, history_pos: usize,
+    }
+    #[doc = "Streaming O(1)-frame-memory scene-cut detector.\n\nFeed frames sequentially with [`Self::push`] (or [`Self::push_rgb24`] for zero-copy raw RGB24\nslices) and reuse across episodes via [`Self::reset`] without reallocating the frame buffer.\nProduces bit-identical results to [`detect_scene_cuts`]."]
+    #[derive(Clone, Debug)]
+    pub struct SceneCutDetector { cfg: SceneCutConfig, prev_data: Vec<u8>, s: DetectorState, }
 }
 
 impl SceneCutDetector {
-    /// Creates a new streaming detector after validating `cfg`.
-    pub fn new(cfg: SceneCutConfig) -> Result<Self> {
-        cfg.validate()?;
-        Ok(SceneCutDetector { cfg, prev_data: Vec::new(), s: DetectorState::default() })
-    }
-
-    /// Returns the validated configuration used by this detector.
-    #[inline]
-    pub fn config(&self) -> SceneCutConfig {
-        self.cfg
-    }
-
-    /// Number of frames pushed since creation or the last [`Self::reset`].
-    #[inline]
-    pub fn frames_seen(&self) -> usize {
-        self.s.frame_index
-    }
-
-    /// Resets per-episode state while retaining internal buffer capacity for reuse.
-    pub fn reset(&mut self) {
-        self.prev_data.clear();
-        self.s = DetectorState::default();
-    }
-
-    /// Consumes the next [`Image`] frame and returns `Ok(Some(cut))` if it starts a new shot.
-    pub fn push(&mut self, frame: &Image) -> Result<Option<SceneCut>> {
-        self.push_rgb24(frame.width, frame.height, &frame.data)
+    crate::short_fns! {
+        pub fn new(cfg: SceneCutConfig) -> Result<Self> => { cfg.validate()?; Ok(SceneCutDetector { cfg, prev_data: Vec::new(), s: DetectorState::default() }) } => "Creates a new streaming detector after validating `cfg`.";
+        #[inline] pub fn config(&self) -> SceneCutConfig => self.cfg => "Returns the validated configuration used by this detector.";
+        #[inline] pub fn frames_seen(&self) -> usize => self.s.frame_index => "Number of frames pushed since creation or the last [`Self::reset`].";
+        pub fn reset(&mut self) => { self.prev_data.clear(); self.s = DetectorState::default(); } => "Resets per-episode state while retaining internal buffer capacity for reuse.";
+        pub fn push(&mut self, frame: &Image) -> Result<Option<SceneCut>> => self.push_rgb24(frame.width, frame.height, &frame.data) => "Consumes the next [`Image`] frame and returns `Ok(Some(cut))` if it starts a new shot.";
     }
 
     /// Consumes the next raw interleaved `HWC` RGB24 frame slice without allocating an [`Image`].
@@ -245,31 +170,13 @@ impl SceneCutDetector {
         }
     }
 
-    fn push_history(&mut self, score: f32) {
-        self.s.history[self.s.history_pos] = score;
-        self.s.history_pos = (self.s.history_pos + 1) % ADAPTIVE_WINDOW;
-        self.s.history_len = (self.s.history_len + 1).min(ADAPTIVE_WINDOW);
-    }
-
-    fn median_history(&self) -> f32 {
-        let n = self.s.history_len;
-        if n == 0 {
-            return 0.0;
-        }
-        let mut sorted = [0.0f32; ADAPTIVE_WINDOW];
-        sorted[..n].copy_from_slice(&self.s.history[..n]);
-        sorted[..n].sort_by(f32::total_cmp);
-        if n % 2 == 1 { sorted[n / 2] } else { 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]) }
+    crate::short_fns! {
+        fn push_history(&mut self, score: f32) => { self.s.history[self.s.history_pos] = score; self.s.history_pos = (self.s.history_pos + 1) % ADAPTIVE_WINDOW; self.s.history_len = (self.s.history_len + 1).min(ADAPTIVE_WINDOW); };
+        fn median_history(&self) -> f32 => { let n = self.s.history_len; if n == 0 { return 0.0; } let mut sorted = [0.0f32; ADAPTIVE_WINDOW]; sorted[..n].copy_from_slice(&self.s.history[..n]); sorted[..n].sort_by(f32::total_cmp); if n % 2 == 1 { sorted[n / 2] } else { 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]) } };
     }
 }
 
-/// Detects hard scene cuts in an in-memory sequence of frames.
-///
-/// Produces bit-identical results to streaming frames through [`SceneCutDetector`].
-pub fn detect_scene_cuts(frames: &[Image], cfg: &SceneCutConfig) -> Result<Vec<SceneCut>> {
-    let mut detector = SceneCutDetector::new(*cfg)?;
-    frames.iter().filter_map(|f| detector.push(f).transpose()).collect()
-}
+crate::short_fns!(pub fn detect_scene_cuts(frames: &[Image], cfg: &SceneCutConfig) -> Result<Vec<SceneCut>> => { let mut detector = SceneCutDetector::new(*cfg)?; frames.iter().filter_map(|f| detector.push(f).transpose()).collect() } => "Detects hard scene cuts in an in-memory sequence of frames.\n\nProduces bit-identical results to streaming frames through [`SceneCutDetector`].";);
 
 /// Splits an episode of `num_frames` frames at `cuts` into non-overlapping [`ShotSpan`]s,
 /// discarding any span shorter than `min_frames` (and any empty span).

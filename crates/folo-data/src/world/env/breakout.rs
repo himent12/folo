@@ -25,33 +25,15 @@ const ROW_RGBS: [[u8; 3]; 4] = [
 const BRICK_ROWS: usize = 4;
 const BRICK_COLS: usize = 6;
 
-#[derive(Clone)]
-struct Brick {
-    id: u32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    color: [u8; 3],
-    active: bool,
-}
-
-#[derive(Clone, Default)]
-struct BreakoutState {
-    paddle_x: f32,
-    paddle_y: f32,
-    paddle_hw: f32,
-    paddle_hh: f32,
-    paddle_vx: f32,
-    ball_x: f32,
-    ball_y: f32,
-    ball_vx: f32,
-    ball_vy: f32,
-    ball_r: f32,
-    ball_speed: f32,
-    bricks: Vec<Brick>,
-    /// The background with the active bricks drawn on it: they only change when the ball breaks one.
-    wall: Option<std::sync::Arc<Backdrop>>,
+crate::pub_structs! {
+    #[derive(Clone)]
+    struct Brick { id: u32, x0: f32, y0: f32, x1: f32, y1: f32, color: [u8; 3], active: bool, }
+    #[derive(Clone, Default)]
+    struct BreakoutState {
+        paddle_x: f32, paddle_y: f32, paddle_hw: f32, paddle_hh: f32, paddle_vx: f32, ball_x: f32, ball_y: f32, ball_vx: f32, ball_vy: f32,
+        ball_r: f32, ball_speed: f32, bricks: Vec<Brick>,
+        wall: Option<std::sync::Arc<Backdrop>> => "The background with the active bricks drawn on it: they only change when the ball breaks one.",
+    }
 }
 
 define_env!(
@@ -61,31 +43,10 @@ define_env!(
 );
 
 impl BreakoutEnv {
-    fn wall_margin(&self) -> f32 {
-        (self.base.min_dim() * 0.035).max(2.0)
-    }
-
-    fn build_bg_cache(&mut self) {
-        let (w, h) = self.base.res_usize();
-        let mut c = gradient_canvas(w, h, [0.06, 0.07, 0.12], [0.02, 0.03, 0.04]);
-        let m = self.wall_margin().round() as usize;
-        let rail = [0.24, 0.29, 0.38];
-        for [x0, y0, x1, y1] in [[0, 0, w, m], [0, 0, m, h], [w.saturating_sub(m), 0, w, h]] {
-            fill_canvas_rect(&mut c, x0, y0, x1, y1, rail);
-        }
-        self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
-    }
-
-    fn draw_wall(&mut self) {
-        let bricks = self.s.bricks.iter().filter(|b| b.active);
-        self.s.wall = Some(std::sync::Arc::new(self.bg_cache.draw_over(|canvas| {
-            for b in bricks {
-                canvas.draw(
-                    &[rect_prim(b.x0, b.y0, b.x1, b.y1)],
-                    &shaded_paint(b.color, 0.06, ([0.8, 0.8], 0.15), 0.06),
-                );
-            }
-        })));
+    crate::short_fns! {
+        fn wall_margin(&self) -> f32 => (self.base.min_dim() * 0.035).max(2.0);
+        fn build_bg_cache(&mut self) => { let (w, h) = self.base.res_usize(); let mut c = gradient_canvas(w, h, [0.06, 0.07, 0.12], [0.02, 0.03, 0.04]); let m = self.wall_margin().round() as usize; let rail = [0.24, 0.29, 0.38]; for [x0, y0, x1, y1] in [[0, 0, w, m], [0, 0, m, h], [w.saturating_sub(m), 0, w, h]] { fill_canvas_rect(&mut c, x0, y0, x1, y1, rail); } self.bg_cache = std::sync::Arc::new(Backdrop::new(c)); };
+        fn draw_wall(&mut self) => { let bricks = self.s.bricks.iter().filter(|b| b.active); self.s.wall = Some(std::sync::Arc::new(self.bg_cache.draw_over(|canvas| { for b in bricks { canvas.draw( &[rect_prim(b.x0, b.y0, b.x1, b.y1)], &shaded_paint(b.color, 0.06, ([0.8, 0.8], 0.15), 0.06), ); } }))); };
     }
 }
 
@@ -233,24 +194,7 @@ impl Environment for BreakoutEnv {
         super::finish_step!(self, reward, events, done)
     }
 
-    fn render(&self) -> Image {
-        let s = &self.s;
-        let mut canvas = FrameCanvas::new(s.wall.as_deref().unwrap_or(&self.bg_cache));
-        canvas.draw(
-            &[rect_prim(
-                s.paddle_x - s.paddle_hw,
-                s.paddle_y - s.paddle_hh,
-                s.paddle_x + s.paddle_hw,
-                s.paddle_y + s.paddle_hh,
-            )],
-            &shaded_paint(PADDLE_RGB, 0.06, ([0.8, 1.0], 0.18), 0.06),
-        );
-        canvas.draw(
-            &[Prim::Disc { c: [s.ball_x, s.ball_y], r: s.ball_r }],
-            &shaded_paint(BALL_RGB, 0.04, ([0.8, 0.8], 0.18), 0.04),
-        );
-        canvas.to_image_clean()
-    }
+    crate::short_fns!(fn render(&self) -> Image => { let s = &self.s; let mut canvas = FrameCanvas::new(s.wall.as_deref().unwrap_or(&self.bg_cache)); canvas.draw( &[rect_prim( s.paddle_x - s.paddle_hw, s.paddle_y - s.paddle_hh, s.paddle_x + s.paddle_hw, s.paddle_y + s.paddle_hh, )], &shaded_paint(PADDLE_RGB, 0.06, ([0.8, 1.0], 0.18), 0.06), ); canvas.draw( &[Prim::Disc { c: [s.ball_x, s.ball_y], r: s.ball_r }], &shaded_paint(BALL_RGB, 0.04, ([0.8, 0.8], 0.18), 0.04), ); canvas.to_image_clean() };);
 
     fn state_info(&self) -> StepInfo {
         let s = &self.s;

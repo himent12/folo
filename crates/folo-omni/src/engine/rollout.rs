@@ -60,62 +60,17 @@ folo_data::data_structs! {
 }
 
 impl OmniRolloutState {
-    fn active_prev_n3(&self, id: u64, model: &FoloOmniModel) -> Option<&Tensor> {
-        self.prev_n3.as_ref().filter(|_| self.prev_n3_tag == Some(make_prev_n3_tag(id, &self.context, model)))
-    }
+    crate::short_fns!(fn active_prev_n3(&self, id: u64, model: &FoloOmniModel) -> Option<&Tensor> => self.prev_n3.as_ref().filter(|_| self.prev_n3_tag == Some(make_prev_n3_tag(id, &self.context, model))););
 }
 
 impl OmniRolloutStep {
-    /// Download and convert [`Self::frame`] into an RGB [`Image`].
-    pub fn frame_image(&self) -> Result<Image> {
-        check_wasm_gpu_readback(self.frame.device(), "OmniRolloutStep::frame_image")?;
-        Ok(neg_one_tensor_to_image(&self.frame)?)
-    }
-
-    /// Download and convert [`Self::frame`] into an RGB [`Image`], returning `Ok(None)` if either
-    /// [`Self::raw_latent`] (pre-clamp) or [`Self::frame`] contains any non-finite value.
-    pub fn frame_image_checked(&self) -> Result<Option<Image>> {
-        check_wasm_gpu_readback(self.raw_latent.device(), "OmniRolloutStep::frame_image_checked")?;
-        if !tensor_all_finite(&self.raw_latent)? {
-            return Ok(None);
-        }
-        Ok(neg_one_tensor_to_image_checked(&self.frame)?)
-    }
-
-    /// Download and invert the symlog reward scalar, if predicted.
-    pub fn reward(&self) -> Result<Option<f32>> {
-        let Some(ref t) = self.reward_tensor else {
-            return Ok(None);
-        };
-        check_wasm_gpu_readback(t.device(), "OmniRolloutStep::reward")?;
-        Ok(Some(symexp_f32(to_cpu_f32_vec(t)?.first().copied().unwrap_or(0.0))))
-    }
-
-    /// Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.
-    pub fn done(&self) -> Result<Option<DoneFlag>> {
-        let Some([running, done]) = self.done_logit_pair()? else {
-            return Ok(None);
-        };
-        ensure_omni!(
-            running.is_finite() && done.is_finite(),
-            "OmniRolloutStep::done: non-finite done_logits ({running}, {done})"
-        );
-        Ok(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }))
-    }
-
-    /// Download and compute the numerically stable `f64` 2-class softmax termination probability
-    /// `P(terminated)` in `[0.0, 1.0]` from [`Self::done_logits`], if predicted.
-    pub fn done_prob(&self) -> Result<Option<f32>> {
-        let Some([running, done]) = self.done_logit_pair()? else {
-            return Ok(None);
-        };
-        Ok(Some(Self::done_prob_from_logits(running, done)?))
-    }
-
-    /// Numerically stable `f64` 2-class softmax termination probability `P(terminated)` in
-    /// `[0.0, 1.0]` from raw `[running, done]` logits without device readback.
-    pub fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
-        done_prob_from_logits(running, done)
+    crate::short_fns! {
+        pub fn frame_image(&self) -> Result<Image> => { check_wasm_gpu_readback(self.frame.device(), "OmniRolloutStep::frame_image")?; Ok(neg_one_tensor_to_image(&self.frame)?) } => "Download and convert [`Self::frame`] into an RGB [`Image`].";
+        pub fn frame_image_checked(&self) -> Result<Option<Image>> => { check_wasm_gpu_readback(self.raw_latent.device(), "OmniRolloutStep::frame_image_checked")?; if !tensor_all_finite(&self.raw_latent)? { return Ok(None); } Ok(neg_one_tensor_to_image_checked(&self.frame)?) } => "Download and convert [`Self::frame`] into an RGB [`Image`], returning `Ok(None)` if either\n[`Self::raw_latent`] (pre-clamp) or [`Self::frame`] contains any non-finite value.";
+        pub fn reward(&self) -> Result<Option<f32>> => { let Some(ref t) = self.reward_tensor else { return Ok(None); }; check_wasm_gpu_readback(t.device(), "OmniRolloutStep::reward")?; Ok(Some(symexp_f32(to_cpu_f32_vec(t)?.first().copied().unwrap_or(0.0)))) } => "Download and invert the symlog reward scalar, if predicted.";
+        pub fn done(&self) -> Result<Option<DoneFlag>> => { let Some([running, done]) = self.done_logit_pair()? else { return Ok(None); }; ensure_omni!( running.is_finite() && done.is_finite(), "OmniRolloutStep::done: non-finite done_logits ({running}, {done})" ); Ok(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running })) } => "Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.";
+        pub fn done_prob(&self) -> Result<Option<f32>> => { let Some([running, done]) = self.done_logit_pair()? else { return Ok(None); }; Ok(Some(Self::done_prob_from_logits(running, done)?)) } => "Download and compute the numerically stable `f64` 2-class softmax termination probability\n`P(terminated)` in `[0.0, 1.0]` from [`Self::done_logits`], if predicted.";
+        pub fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> => done_prob_from_logits(running, done) => "Numerically stable `f64` 2-class softmax termination probability `P(terminated)` in\n`[0.0, 1.0]` from raw `[running, done]` logits without device readback.";
     }
 
     /// Decode [`Self::future_pyramid`] through `model.decode_future_head_eval` with **ZERO** pixel
@@ -141,40 +96,18 @@ impl OmniRolloutStep {
         })
     }
 
-    /// Download both `reward` and `done_prob` in ONE single GPU→CPU transfer when both are present.
-    pub(crate) fn reward_and_done_prob(&self) -> Result<(Option<f32>, Option<f32>)> {
-        download_reward_and_done_scalar(
-            self.reward_tensor.as_ref(),
-            self.done_logits.as_ref(),
-            "OmniRolloutStep::reward_and_done_prob",
-        )
-    }
-
-    fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> {
-        let Some(ref t) = self.done_logits else {
-            return Ok(None);
-        };
-        check_wasm_gpu_readback(t.device(), "OmniRolloutStep::done_logits")?;
-        let v = to_cpu_f32_vec(t)?;
-        ensure_omni!(v.len() == 2, "done_logits expected 2 values, got {}", v.len());
-        Ok(Some([v[0], v[1]]))
+    crate::short_fns! {
+        pub(crate) fn reward_and_done_prob(&self) -> Result<(Option<f32>, Option<f32>)> => download_reward_and_done_scalar( self.reward_tensor.as_ref(), self.done_logits.as_ref(), "OmniRolloutStep::reward_and_done_prob", ) => "Download both `reward` and `done_prob` in ONE single GPU→CPU transfer when both are present.";
+        fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> => { let Some(ref t) = self.done_logits else { return Ok(None); }; check_wasm_gpu_readback(t.device(), "OmniRolloutStep::done_logits")?; let v = to_cpu_f32_vec(t)?; ensure_omni!(v.len() == 2, "done_logits expected 2 values, got {}", v.len()); Ok(Some([v[0], v[1]])) };
     }
 }
 
-/// Unified autoregressive rollout runtime over any [`OmniModel`] ([`FoloOmniModel`] or
-/// [`crate::LatentOmniModel`]).
-pub struct OmniRolloutEngine<M: OmniModel> {
-    engine_id: u64,
-    model: M,
-    sample_cfg: SampleConfig,
-    state: OmniRolloutState,
-    plans: ForwardPlans,
-    plans_enabled: AtomicBool,
-    slot_masks: RolloutMasks,
-    externals: Vec<Tensor>,
-    discrete_actions: Vec<Tensor>,
-    device: Device,
-    dtype: DType,
+crate::pub_structs! {
+    #[doc = "Unified autoregressive rollout runtime over any [`OmniModel`] ([`FoloOmniModel`] or\n[`crate::LatentOmniModel`])."]
+    pub struct OmniRolloutEngine<M: OmniModel> {
+        engine_id: u64, model: M, sample_cfg: SampleConfig, state: OmniRolloutState, plans: ForwardPlans, plans_enabled: AtomicBool,
+        slot_masks: RolloutMasks, externals: Vec<Tensor>, discrete_actions: Vec<Tensor>, device: Device, dtype: DType,
+    }
 }
 
 impl<M: OmniModel> OmniRolloutEngine<M> {
@@ -220,28 +153,12 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
 
     super::rollout_engine_common_methods!(OmniRolloutState);
 
-    pub(crate) fn state_mut(&mut self) -> &mut OmniRolloutState {
-        &mut self.state
-    }
-
-    pub(crate) fn externals(&self) -> &[Tensor] {
-        &self.externals
-    }
-
-    pub(crate) fn make_prev_n3_tag(&self, context: &Tensor) -> PrevN3Tag {
-        make_prev_n3_tag(self.engine_id, context, self.model.omni_model())
-    }
-
-    /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).
-    pub fn set_plans_enabled(&self, on: bool) {
-        self.plans_enabled.store(on, Ordering::Relaxed);
-        self.plans.set_enabled(on);
-    }
-
-    /// Reset the context window from RGB [`Image`]s (oldest to newest), clearing action history to
-    /// null tokens and zeroing recurrent memory.
-    pub fn reset_frames(&mut self, frames: &[Image], seed: Option<u64>) -> Result<()> {
-        self.reset_frames_with_actions(frames, &[], seed)
+    crate::short_fns! {
+        pub(crate) fn state_mut(&mut self) -> &mut OmniRolloutState => &mut self.state;
+        pub(crate) fn externals(&self) -> &[Tensor] => &self.externals;
+        pub(crate) fn make_prev_n3_tag(&self, context: &Tensor) -> PrevN3Tag => make_prev_n3_tag(self.engine_id, context, self.model.omni_model());
+        pub fn set_plans_enabled(&self, on: bool) => { self.plans_enabled.store(on, Ordering::Relaxed); self.plans.set_enabled(on); } => "Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).";
+        pub fn reset_frames(&mut self, frames: &[Image], seed: Option<u64>) -> Result<()> => self.reset_frames_with_actions(frames, &[], seed) => "Reset the context window from RGB [`Image`]s (oldest to newest), clearing action history to\nnull tokens and zeroing recurrent memory.";
     }
 
     /// Reset the context window from RGB [`Image`]s (oldest to newest) and chronological
@@ -267,22 +184,9 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         Ok(())
     }
 
-    /// Reset directly from a `[1, C_z * L, H_op, W_op]` context tensor, clearing action history and
-    /// zeroing optional recurrent memory.
-    pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
-        self.state = self.build_reset_state_with_prev_n3(context, seed, None)?;
-        Ok(())
-    }
-
-    pub(crate) fn build_reset_state_with_prev_n3(
-        &self,
-        context: Tensor,
-        seed: Option<u64>,
-        precomputed_prev_n3: Option<Tensor>,
-    ) -> Result<OmniRolloutState> {
-        let cfg = self.model.config();
-        let action_history = empty_action_history(&cfg.action, 1, cfg.context_len, self.dtype, self.device)?;
-        self.build_reset_state_with_history(context, action_history, seed, precomputed_prev_n3)
+    crate::short_fns! {
+        pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> => { self.state = self.build_reset_state_with_prev_n3(context, seed, None)?; Ok(()) } => "Reset directly from a `[1, C_z * L, H_op, W_op]` context tensor, clearing action history and\nzeroing optional recurrent memory.";
+        pub(crate) fn build_reset_state_with_prev_n3( &self, context: Tensor, seed: Option<u64>, precomputed_prev_n3: Option<Tensor>, ) -> Result<OmniRolloutState> => { let cfg = self.model.config(); let action_history = empty_action_history(&cfg.action, 1, cfg.context_len, self.dtype, self.device)?; self.build_reset_state_with_history(context, action_history, seed, precomputed_prev_n3) };
     }
 
     fn build_reset_state_with_history(
@@ -370,50 +274,14 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         Ok(())
     }
 
-    fn use_action_history(&self) -> bool {
-        self.model.supports_action_history() && self.model.config().context_len > 1
-    }
-
-    fn resolve_autonomous(
-        &self,
-        mode: AutonomousForecastMode,
-        caller: &str,
-    ) -> Result<Option<super::ActionForecastSampling>> {
-        mode.resolve(self.model.omni_model().action_prior.is_some(), caller)
-    }
-
-    /// Advance the rollout by one step using `action` and the engine's active [`SampleConfig`].
-    pub fn step(&mut self, action: &Action) -> Result<OmniRolloutStep> {
-        let cfg = self.sample_cfg;
-        self.step_with_config(action, &cfg)
-    }
-
-    /// Advance the rollout by one step using `action` and an explicit per-step [`SampleConfig`].
-    pub fn step_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> Result<OmniRolloutStep> {
-        let action_tensor = self.prepare_action_tensor(action, self.use_action_history())?;
-        self.step_tensor_with_config(action_tensor, cfg, true)
-    }
-
-    /// Advance the rollout by one unconditioned step using the CFG null action token, automatically
-    /// skipping 2× CFG batching even when `sample_config().cfg_scale != 1.0`.
-    ///
-    /// Shifts a null token into the current action slot of `action_history` (retaining earlier
-    /// action tokens from prior steps unless [`Self::reset_frames`] was used to clear history).
-    pub fn step_unconditioned(&mut self) -> Result<OmniRolloutStep> {
-        let cfg = self.sample_cfg;
-        self.step_unconditioned_with_config(&cfg)
-    }
-
-    /// Advance the rollout by one unconditioned step using an explicit [`SampleConfig`] (skipping
-    /// 2× CFG batching and CFG rescale even when `cfg.cfg_scale != 1.0`).
-    pub fn step_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<OmniRolloutStep> {
-        let null_tensor = self.null_action_step_tensor(self.use_action_history())?;
-        self.step_tensor_with_config(null_tensor, cfg, false)
-    }
-
-    /// Roll out `horizon` unconditioned steps using the CFG null action token at every step.
-    pub fn rollout_unconditioned(&mut self, horizon: usize) -> Result<Vec<OmniRolloutStep>> {
-        (0..horizon).map(|_| self.step_unconditioned()).collect()
+    crate::short_fns! {
+        fn use_action_history(&self) -> bool => self.model.supports_action_history() && self.model.config().context_len > 1;
+        fn resolve_autonomous( &self, mode: AutonomousForecastMode, caller: &str, ) -> Result<Option<super::ActionForecastSampling>> => mode.resolve(self.model.omni_model().action_prior.is_some(), caller);
+        pub fn step(&mut self, action: &Action) -> Result<OmniRolloutStep> => { let cfg = self.sample_cfg; self.step_with_config(action, &cfg) } => "Advance the rollout by one step using `action` and the engine's active [`SampleConfig`].";
+        pub fn step_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> Result<OmniRolloutStep> => { let action_tensor = self.prepare_action_tensor(action, self.use_action_history())?; self.step_tensor_with_config(action_tensor, cfg, true) } => "Advance the rollout by one step using `action` and an explicit per-step [`SampleConfig`].";
+        pub fn step_unconditioned(&mut self) -> Result<OmniRolloutStep> => { let cfg = self.sample_cfg; self.step_unconditioned_with_config(&cfg) } => "Advance the rollout by one unconditioned step using the CFG null action token, automatically\nskipping 2× CFG batching even when `sample_config().cfg_scale != 1.0`.\n\nShifts a null token into the current action slot of `action_history` (retaining earlier\naction tokens from prior steps unless [`Self::reset_frames`] was used to clear history).";
+        pub fn step_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<OmniRolloutStep> => { let null_tensor = self.null_action_step_tensor(self.use_action_history())?; self.step_tensor_with_config(null_tensor, cfg, false) } => "Advance the rollout by one unconditioned step using an explicit [`SampleConfig`] (skipping\n2× CFG batching and CFG rescale even when `cfg.cfg_scale != 1.0`).";
+        pub fn rollout_unconditioned(&mut self, horizon: usize) -> Result<Vec<OmniRolloutStep>> => (0..horizon).map(|_| self.step_unconditioned()).collect() => "Roll out `horizon` unconditioned steps using the CFG null action token at every step.";
     }
 
     /// Advance the rollout by one autonomous action-free step under `mode`:
@@ -469,24 +337,9 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         Ok((step, Some(action_tensor)))
     }
 
-    /// Roll out `horizon` autonomous action-free steps strictly on-device (zero GPU→CPU readbacks).
-    pub fn rollout_autonomous_on_device(
-        &mut self,
-        horizon: usize,
-        mode: AutonomousForecastMode,
-    ) -> Result<Vec<(OmniRolloutStep, Option<Tensor>)>> {
-        let _ = self.resolve_autonomous(mode, "OmniRolloutEngine::rollout_autonomous_on_device")?;
-        (0..horizon).map(|_| self.step_autonomous_on_device(mode)).collect()
-    }
-
-    /// Roll out `horizon` autonomous action-free steps under `mode`.
-    pub fn rollout_autonomous(
-        &mut self,
-        horizon: usize,
-        mode: AutonomousForecastMode,
-    ) -> Result<Vec<(OmniRolloutStep, Option<Action>)>> {
-        let _ = self.resolve_autonomous(mode, "OmniRolloutEngine::rollout_autonomous")?;
-        (0..horizon).map(|_| self.step_autonomous(mode)).collect()
+    crate::short_fns! {
+        pub fn rollout_autonomous_on_device( &mut self, horizon: usize, mode: AutonomousForecastMode, ) -> Result<Vec<(OmniRolloutStep, Option<Tensor>)>> => { let _ = self.resolve_autonomous(mode, "OmniRolloutEngine::rollout_autonomous_on_device")?; (0..horizon).map(|_| self.step_autonomous_on_device(mode)).collect() } => "Roll out `horizon` autonomous action-free steps strictly on-device (zero GPU→CPU readbacks).";
+        pub fn rollout_autonomous( &mut self, horizon: usize, mode: AutonomousForecastMode, ) -> Result<Vec<(OmniRolloutStep, Option<Action>)>> => { let _ = self.resolve_autonomous(mode, "OmniRolloutEngine::rollout_autonomous")?; (0..horizon).map(|_| self.step_autonomous(mode)).collect() } => "Roll out `horizon` autonomous action-free steps under `mode`.";
     }
 
     fn step_tensor_with_config(
@@ -563,10 +416,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         })
     }
 
-    /// Roll out a sequence of actions autoregressively, returning one [`OmniRolloutStep`] per action.
-    pub fn rollout(&mut self, actions: &[Action]) -> Result<Vec<OmniRolloutStep>> {
-        actions.iter().map(|a| self.step(a)).collect()
-    }
+    crate::short_fns!(pub fn rollout(&mut self, actions: &[Action]) -> Result<Vec<OmniRolloutStep>> => actions.iter().map(|a| self.step(a)).collect() => "Roll out a sequence of actions autoregressively, returning one [`OmniRolloutStep`] per action.";);
 
     pub(crate) fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> {
         if let (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) =

@@ -101,22 +101,15 @@ pub use venue_adapt::{
     adapt_group_norm_affine,
 };
 
-/// Forecasting mode for autonomous action-free rollouts and multi-step box anticipation.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub enum AutonomousForecastMode {
-    /// Automatically select [`Self::ActionPriorGreedy`] when the model has an enabled
-    /// [`crate::ActionPriorHead`], otherwise fall back to [`Self::Unconditioned`].
-    #[default]
-    Auto,
-    /// Predict the next action greedily via [`crate::ActionPriorHead`] at every horizon step.
-    ActionPriorGreedy,
-    /// Sample the next action stochastically from [`crate::ActionPriorHead`] with `temperature > 0.0`.
-    ActionPriorSample {
-        /// Positive sampling temperature (`> 0.0`, finite).
-        temperature: f32,
-    },
-    /// Step with the CFG null action token at every horizon step (automatically bypassing 2× CFG batching).
-    Unconditioned,
+crate::pub_enums! {
+    /// Forecasting mode for autonomous action-free rollouts and multi-step box anticipation.
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    pub enum AutonomousForecastMode {
+        #[default] Auto => "Automatically select [`Self::ActionPriorGreedy`] when the model has an enabled\n[`crate::ActionPriorHead`], otherwise fall back to [`Self::Unconditioned`].",
+        ActionPriorGreedy => "Predict the next action greedily via [`crate::ActionPriorHead`] at every horizon step.",
+        ActionPriorSample { temperature: f32 => "Positive sampling temperature (`> 0.0`, finite).", } => "Sample the next action stochastically from [`crate::ActionPriorHead`] with `temperature > 0.0`.",
+        Unconditioned => "Step with the CFG null action token at every horizon step (automatically bypassing 2× CFG batching).",
+    }
 }
 
 impl AutonomousForecastMode {
@@ -188,36 +181,20 @@ pub trait OmniModel: WorldModel {
 }
 
 impl OmniModel for FoloOmniModel {
-    #[inline]
-    fn omni_model(&self) -> &FoloOmniModel {
-        self
-    }
-
-    #[inline]
-    fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
-        FoloOmniModel::detect_image(self, image, nms, iou_alpha)
+    crate::short_fns! {
+        #[inline] fn omni_model(&self) -> &FoloOmniModel => self;
+        #[inline] fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> => FoloOmniModel::detect_image(self, image, nms, iou_alpha);
     }
 }
 
 impl OmniModel for LatentOmniModel {
-    #[inline]
-    fn omni_model(&self) -> &FoloOmniModel {
-        self.omni()
-    }
-
-    #[inline]
-    fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
-        LatentOmniModel::detect_image(self, image, nms, iou_alpha)
+    crate::short_fns! {
+        #[inline] fn omni_model(&self) -> &FoloOmniModel => self.omni();
+        #[inline] fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> => LatentOmniModel::detect_image(self, image, nms, iou_alpha);
     }
 }
 
-#[inline]
-pub(crate) fn delta_n3_or_zeros(n3: &Tensor, prev_n3: Option<&Tensor>) -> Result<Tensor> {
-    match prev_n3 {
-        Some(prev) => Ok(n3.sub(prev)?),
-        None => Ok(Tensor::zeros_with(n3.dims(), n3.dtype(), n3.device())?),
-    }
-}
+crate::short_fns!(#[inline] pub(crate) fn delta_n3_or_zeros(n3: &Tensor, prev_n3: Option<&Tensor>) -> Result<Tensor> => { match prev_n3 { Some(prev) => Ok(n3.sub(prev)?), None => Ok(Tensor::zeros_with(n3.dims(), n3.dtype(), n3.device())?), } };);
 
 /// Decode a batch of host symlog rewards (`len == k`) and 2-class done logits (`len == 2 * k`).
 pub(super) fn decode_batch_rewards_and_dones(
@@ -250,112 +227,19 @@ pub(super) fn decode_batch_rewards_and_dones(
     Ok((rewards, done_probs))
 }
 
-#[inline]
-pub(super) fn cast_dtype(t: Tensor, dtype: DType) -> Result<Tensor> {
-    if t.dtype() == dtype { Ok(t) } else { Ok(t.to_dtype(dtype)?) }
-}
-
-#[inline]
-pub(super) fn cast_dtype_device(t: Tensor, dtype: DType, device: Device) -> Result<Tensor> {
-    let t = cast_dtype(t, dtype)?;
-    if t.device() == device { Ok(t) } else { Ok(t.to_device(device)?) }
-}
-
-#[inline]
-pub(crate) fn map_future_pyramid(
-    fp: &FuturePyramid,
-    mut f: impl FnMut(&Tensor) -> Result<Tensor>,
-) -> Result<FuturePyramid> {
-    Ok(FuturePyramid { f3: f(&fp.f3)?, f4: f(&fp.f4)?, f5: f(&fp.f5)? })
-}
-
-#[inline]
-pub(super) fn pack_flags(bits: &[bool]) -> u64 {
-    bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i))
-}
-
-#[inline]
-pub(crate) fn push_opt_input<'a>(inputs: &mut Vec<&'a Tensor>, t: Option<&'a Tensor>) -> Option<usize> {
-    let tensor = t?;
-    let idx = inputs.len();
-    inputs.push(tensor);
-    Some(idx)
-}
-
-#[inline]
-pub(super) fn push_future_pyramid_inputs<'a>(
-    inputs: &mut Vec<&'a Tensor>,
-    fp: Option<&'a FuturePyramid>,
-) -> Option<[usize; 3]> {
-    let p = fp?;
-    let base = inputs.len();
-    inputs.extend([&p.f3, &p.f4, &p.f5]);
-    Some([base, base + 1, base + 2])
-}
-
-#[inline]
-pub(super) fn read_future_pyramid_inputs(ins: &[&Tensor], idxs: Option<[usize; 3]>) -> Option<FuturePyramid> {
-    idxs.map(|[i3, i4, i5]| FuturePyramid { f3: ins[i3].clone(), f4: ins[i4].clone(), f5: ins[i5].clone() })
-}
-
-#[inline]
-pub(super) fn push_slot(out: &mut Vec<Tensor>, mask: &mut u16, bit: u16, val: Option<Tensor>) {
-    if let Some(t) = val {
-        out.push(t);
-        *mask |= bit;
-    }
-}
-
-pub(super) fn resolve_slot_mask<K: Eq + Hash>(
-    recorded: Option<u16>,
-    cache: &mut HashMap<K, u16>,
-    key: K,
-    caller: &str,
-) -> Result<u16> {
-    match recorded {
-        Some(m) => {
-            cache.insert(key, m);
-            Ok(m)
-        }
-        None => cache.get(&key).copied().ok_or_else(|| {
-            OmniError::Invalid(format!("{caller}: missing cached output slot mask for replayed plan"))
-        }),
-    }
-}
-
-#[inline]
-pub(super) fn take_slot(mask: u16, bit: u16, it: &mut std::vec::IntoIter<Tensor>) -> Option<Tensor> {
-    ((mask & bit) != 0).then(|| it.next().expect("slot"))
-}
-
-#[inline]
-pub(super) fn take_future_pyramid(
-    mask: u16,
-    bit: u16,
-    it: &mut std::vec::IntoIter<Tensor>,
-) -> Option<FuturePyramid> {
-    ((mask & bit) != 0).then(|| FuturePyramid {
-        f3: it.next().expect("future f3"),
-        f4: it.next().expect("future f4"),
-        f5: it.next().expect("future f5"),
-    })
-}
-
-pub(super) fn check_tensor_spec(
-    t: &Tensor,
-    exp_dims: &[usize],
-    device: Device,
-    dtype: DType,
-    label: impl std::fmt::Display,
-) -> Result<()> {
-    ensure_omni!(
-        t.dims() == exp_dims && t.device() == device && t.dtype() == dtype,
-        "{label} ({:?}, {:?}, {}), expected ({exp_dims:?}, {device:?}, {dtype})",
-        t.dims(),
-        t.device(),
-        t.dtype()
-    );
-    Ok(())
+crate::short_fns! {
+    #[inline] pub(super) fn cast_dtype(t: Tensor, dtype: DType) -> Result<Tensor> => { if t.dtype() == dtype { Ok(t) } else { Ok(t.to_dtype(dtype)?) } };
+    #[inline] pub(super) fn cast_dtype_device(t: Tensor, dtype: DType, device: Device) -> Result<Tensor> => { let t = cast_dtype(t, dtype)?; if t.device() == device { Ok(t) } else { Ok(t.to_device(device)?) } };
+    #[inline] pub(crate) fn map_future_pyramid( fp: &FuturePyramid, mut f: impl FnMut(&Tensor) -> Result<Tensor>, ) -> Result<FuturePyramid> => Ok(FuturePyramid { f3: f(&fp.f3)?, f4: f(&fp.f4)?, f5: f(&fp.f5)? });
+    #[inline] pub(super) fn pack_flags(bits: &[bool]) -> u64 => bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i));
+    #[inline] pub(crate) fn push_opt_input<'a>(inputs: &mut Vec<&'a Tensor>, t: Option<&'a Tensor>) -> Option<usize> => { let tensor = t?; let idx = inputs.len(); inputs.push(tensor); Some(idx) };
+    #[inline] pub(super) fn push_future_pyramid_inputs<'a>( inputs: &mut Vec<&'a Tensor>, fp: Option<&'a FuturePyramid>, ) -> Option<[usize; 3]> => { let p = fp?; let base = inputs.len(); inputs.extend([&p.f3, &p.f4, &p.f5]); Some([base, base + 1, base + 2]) };
+    #[inline] pub(super) fn read_future_pyramid_inputs(ins: &[&Tensor], idxs: Option<[usize; 3]>) -> Option<FuturePyramid> => idxs.map(|[i3, i4, i5]| FuturePyramid { f3: ins[i3].clone(), f4: ins[i4].clone(), f5: ins[i5].clone() });
+    #[inline] pub(super) fn push_slot(out: &mut Vec<Tensor>, mask: &mut u16, bit: u16, val: Option<Tensor>) => { if let Some(t) = val { out.push(t); *mask |= bit; } };
+    pub(super) fn resolve_slot_mask<K: Eq + Hash>( recorded: Option<u16>, cache: &mut HashMap<K, u16>, key: K, caller: &str, ) -> Result<u16> => { match recorded { Some(m) => { cache.insert(key, m); Ok(m) } None => cache.get(&key).copied().ok_or_else(|| { OmniError::Invalid(format!("{caller}: missing cached output slot mask for replayed plan")) }), } };
+    #[inline] pub(super) fn take_slot(mask: u16, bit: u16, it: &mut std::vec::IntoIter<Tensor>) -> Option<Tensor> => ((mask & bit) != 0).then(|| it.next().expect("slot"));
+    #[inline] pub(super) fn take_future_pyramid( mask: u16, bit: u16, it: &mut std::vec::IntoIter<Tensor>, ) -> Option<FuturePyramid> => ((mask & bit) != 0).then(|| FuturePyramid { f3: it.next().expect("future f3"), f4: it.next().expect("future f4"), f5: it.next().expect("future f5"), });
+    pub(super) fn check_tensor_spec( t: &Tensor, exp_dims: &[usize], device: Device, dtype: DType, label: impl std::fmt::Display, ) -> Result<()> => { ensure_omni!( t.dims() == exp_dims && t.device() == device && t.dtype() == dtype, "{label} ({:?}, {:?}, {}), expected ({exp_dims:?}, {device:?}, {dtype})", t.dims(), t.device(), t.dtype() ); Ok(()) };
 }
 
 /// Validate that `context` has 4-D NCHW shape `[expected_b, expected_c, H, W]` with `H, W >= min_div`
@@ -472,20 +356,9 @@ pub(super) fn download_reward_and_done_scalar(
     Ok((reward, done_prob))
 }
 
-fn decode_symlog_reward(raw: f32, caller: &str, branch: usize) -> Result<f32> {
-    ensure_omni!(raw.is_finite(), "{caller}: branch {branch} contains non-finite symlog reward ({raw})");
-    let decoded = symexp_f32(raw);
-    ensure_omni!(decoded.is_finite(), "{caller}: branch {branch} symexp({raw}) overflowed");
-    Ok(decoded)
-}
-
-/// Decode a batch of symlog rewards with finiteness + overflow checks.
-pub(crate) fn decode_symlog_rewards(vals: &[f32], caller: &str) -> Result<Vec<f32>> {
-    let mut out = Vec::with_capacity(vals.len());
-    for (branch, &raw) in vals.iter().enumerate() {
-        out.push(decode_symlog_reward(raw, caller, branch)?);
-    }
-    Ok(out)
+crate::short_fns! {
+    fn decode_symlog_reward(raw: f32, caller: &str, branch: usize) -> Result<f32> => { ensure_omni!(raw.is_finite(), "{caller}: branch {branch} contains non-finite symlog reward ({raw})"); let decoded = symexp_f32(raw); ensure_omni!(decoded.is_finite(), "{caller}: branch {branch} symexp({raw}) overflowed"); Ok(decoded) };
+    pub(crate) fn decode_symlog_rewards(vals: &[f32], caller: &str) -> Result<Vec<f32>> => { let mut out = Vec::with_capacity(vals.len()); for (branch, &raw) in vals.iter().enumerate() { out.push(decode_symlog_reward(raw, caller, branch)?); } Ok(out) } => "Decode a batch of symlog rewards with finiteness + overflow checks.";
 }
 
 /// Check optional recurrent memory output against `has_memory`, cast to `dtype`, and optionally
@@ -517,29 +390,15 @@ enum RolloutSource<'a> {
 
 type RolloutMasks = HashMap<([u64; 17], usize, usize, usize), u16>;
 
-struct RolloutPlan<'a, M> {
-    model: &'a M,
-    cfg: &'a SampleConfig,
-    allow_cfg: bool,
-    source: RolloutSource<'a>,
-    context: &'a Tensor,
-    history: Option<&'a Tensor>,
-    memory: Option<&'a Tensor>,
-    expected_memory: Option<[usize; 4]>,
-    device: Device,
-    dtype: DType,
-}
-
-struct RolloutOutputs {
-    frames: Option<Tensor>,
-    context: Tensor,
-    raw_latents: Tensor,
-    reward: Option<Tensor>,
-    done_logits: Option<Tensor>,
-    history: Option<Tensor>,
-    memory: Option<Tensor>,
-    future: Option<FuturePyramid>,
-    prev_n3: Option<Tensor>,
+crate::pub_structs! {
+    struct RolloutPlan<'a, M> {
+        model: &'a M, cfg: &'a SampleConfig, allow_cfg: bool, source: RolloutSource<'a>, context: &'a Tensor, history: Option<&'a Tensor>,
+        memory: Option<&'a Tensor>, expected_memory: Option<[usize; 4]>, device: Device, dtype: DType,
+    }
+    struct RolloutOutputs {
+        frames: Option<Tensor>, context: Tensor, raw_latents: Tensor, reward: Option<Tensor>, done_logits: Option<Tensor>,
+        history: Option<Tensor>, memory: Option<Tensor>, future: Option<FuturePyramid>, prev_n3: Option<Tensor>,
+    }
 }
 
 impl<M: OmniModel> RolloutPlan<'_, M> {
@@ -785,24 +644,9 @@ impl<M: OmniModel> RolloutPlan<'_, M> {
     }
 }
 
-pub(crate) fn to_cpu_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
-    let cpu = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? };
-    host_tensor_to_f32_vec(&cpu)
-}
-
-pub(crate) fn upload_or_encode_frame_gpu<M: OmniModel>(
-    model: &M,
-    frame: &Image,
-    use_rgb: bool,
-    device: Device,
-    dtype: DType,
-    caller: &str,
-) -> Result<Option<Tensor>> {
-    if use_rgb {
-        crate::model::fast_infer::upload_rgb8_image_gpu(frame, device)
-    } else {
-        helpers::encode_single_frame(model, frame, device, dtype, caller).map(Some)
-    }
+crate::short_fns! {
+    pub(crate) fn to_cpu_f32_vec(t: &Tensor) -> Result<Vec<f32>> => { let cpu = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? }; host_tensor_to_f32_vec(&cpu) };
+    pub(crate) fn upload_or_encode_frame_gpu<M: OmniModel>( model: &M, frame: &Image, use_rgb: bool, device: Device, dtype: DType, caller: &str, ) -> Result<Option<Tensor>> => { if use_rgb { crate::model::fast_infer::upload_rgb8_image_gpu(frame, device) } else { helpers::encode_single_frame(model, frame, device, dtype, caller).map(Some) } };
 }
 
 /// Generate shared NMS, resize-policy, reliability-policy, tracker, and scene-cut-guard accessors

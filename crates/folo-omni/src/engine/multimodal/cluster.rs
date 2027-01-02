@@ -6,11 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use folo_data::Image;
 use folo_vision::nms::Detection;
 
-/// Clean `-0.0` to `+0.0` for canonical deterministic outputs.
-#[inline]
-fn clean_f64(v: f64) -> f64 {
-    if v == 0.0 { 0.0 } else { v }
-}
+crate::short_fns!(#[inline] fn clean_f64(v: f64) -> f64 => { if v == 0.0 { 0.0 } else { v } } => "Clean `-0.0` to `+0.0` for canonical deterministic outputs.";);
 
 folo_data::data_structs! {
     /// One predicted step along a single sampled future trajectory.
@@ -55,23 +51,10 @@ folo_data::data_structs! {
     }
 }
 
-#[inline]
-fn normalized_centroid(det: &Detection, inv_w: f64, inv_h: f64) -> [f64; 2] {
-    let cx = 0.5 * (det.bbox.x1 as f64 + det.bbox.x2 as f64) * inv_w;
-    let cy = 0.5 * (det.bbox.y1 as f64 + det.bbox.y2 as f64) * inv_h;
-    [cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)]
-}
-
-#[inline]
-fn cmp_point(a: [f64; 2], b: [f64; 2]) -> std::cmp::Ordering {
-    a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1]))
-}
-
-#[inline]
-fn euclid_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    (dx * dx + dy * dy).sqrt()
+crate::short_fns! {
+    #[inline] fn normalized_centroid(det: &Detection, inv_w: f64, inv_h: f64) -> [f64; 2] => { let cx = 0.5 * (det.bbox.x1 as f64 + det.bbox.x2 as f64) * inv_w; let cy = 0.5 * (det.bbox.y1 as f64 + det.bbox.y2 as f64) * inv_h; [cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)] };
+    #[inline] fn cmp_point(a: [f64; 2], b: [f64; 2]) -> std::cmp::Ordering => a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1]));
+    #[inline] fn euclid_2d(a: [f64; 2], b: [f64; 2]) -> f64 => { let dx = a[0] - b[0]; let dy = a[1] - b[1]; (dx * dx + dy * dy).sqrt() };
 }
 
 /// Deterministic, symmetric greedy nearest-neighbor distance between two sets of normalized
@@ -113,32 +96,9 @@ fn greedy_nn_class_distance(pts_a: &[[f64; 2]], pts_b: &[[f64; 2]]) -> f64 {
     clean_f64((total_dist + (denom - matched) as f64) / (denom as f64))
 }
 
-fn group_step_centroids(dets: &[Detection], inv_w: f64, inv_h: f64) -> BTreeMap<u32, Vec<[f64; 2]>> {
-    let mut map: BTreeMap<u32, Vec<[f64; 2]>> = BTreeMap::new();
-    for det in dets {
-        map.entry(det.class).or_default().push(normalized_centroid(det, inv_w, inv_h));
-    }
-    for pts in map.values_mut() {
-        pts.sort_by(|&a, &b| cmp_point(a, b));
-    }
-    map
-}
-
-fn step_detection_distance(a: &BTreeMap<u32, Vec<[f64; 2]>>, b: &BTreeMap<u32, Vec<[f64; 2]>>) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return 0.0;
-    }
-    let classes: BTreeSet<u32> = a.keys().chain(b.keys()).copied().collect();
-    let sum: f64 = classes
-        .iter()
-        .map(|cls| {
-            greedy_nn_class_distance(
-                a.get(cls).map_or(&[], Vec::as_slice),
-                b.get(cls).map_or(&[], Vec::as_slice),
-            )
-        })
-        .sum();
-    clean_f64(sum / (classes.len() as f64))
+crate::short_fns! {
+    fn group_step_centroids(dets: &[Detection], inv_w: f64, inv_h: f64) -> BTreeMap<u32, Vec<[f64; 2]>> => { let mut map: BTreeMap<u32, Vec<[f64; 2]>> = BTreeMap::new(); for det in dets { map.entry(det.class).or_default().push(normalized_centroid(det, inv_w, inv_h)); } for pts in map.values_mut() { pts.sort_by(|&a, &b| cmp_point(a, b)); } map };
+    fn step_detection_distance(a: &BTreeMap<u32, Vec<[f64; 2]>>, b: &BTreeMap<u32, Vec<[f64; 2]>>) -> f64 => { if a.is_empty() && b.is_empty() { return 0.0; } let classes: BTreeSet<u32> = a.keys().chain(b.keys()).copied().collect(); let sum: f64 = classes .iter() .map(|cls| { greedy_nn_class_distance( a.get(cls).map_or(&[], Vec::as_slice), b.get(cls).map_or(&[], Vec::as_slice), ) }) .sum(); clean_f64(sum / (classes.len() as f64)) };
 }
 
 /// Compute the deterministic, symmetric, class-wise greedy nearest-neighbor normalized trajectory
@@ -298,21 +258,9 @@ pub fn cluster_trajectories(
     modes
 }
 
-fn mean_and_var(vals: &[f64]) -> Option<(f64, f64)> {
-    if vals.is_empty() {
-        return None;
-    }
-    let inv_n = 1.0 / (vals.len() as f64);
-    let mean = vals.iter().sum::<f64>() * inv_n;
-    let var = vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() * inv_n;
-    Some((mean, var.max(0.0)))
-}
-
-fn mean_and_pop_std(vals: &[f64]) -> (Option<f64>, Option<f64>) {
-    match mean_and_var(vals) {
-        Some((m, v)) => (Some(clean_f64(m)), Some(clean_f64(v.sqrt()))),
-        None => (None, None),
-    }
+crate::short_fns! {
+    fn mean_and_var(vals: &[f64]) -> Option<(f64, f64)> => { if vals.is_empty() { return None; } let inv_n = 1.0 / (vals.len() as f64); let mean = vals.iter().sum::<f64>() * inv_n; let var = vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() * inv_n; Some((mean, var.max(0.0))) };
+    fn mean_and_pop_std(vals: &[f64]) -> (Option<f64>, Option<f64>) => { match mean_and_var(vals) { Some((m, v)) => (Some(clean_f64(m)), Some(clean_f64(v.sqrt()))), None => (None, None), } };
 }
 
 /// Compute RMS per-element latent spread across `num_futures` flattened equal-length branch

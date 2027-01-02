@@ -17,48 +17,26 @@ use super::latent::{LatentEpisodeCache, LatentEpochIter, LatentLoaderConfig, Lat
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
-pub(super) enum TrainBatchSource {
-    Pixel(SequenceLoader),
-    Latent(LatentSequenceLoader),
+crate::pub_enums! {
+    pub(super) enum TrainBatchSource { Pixel(SequenceLoader), Latent(LatentSequenceLoader), }
 }
 
 impl TrainBatchSource {
-    pub(super) fn batches_per_epoch(&self) -> usize {
-        match self {
-            Self::Pixel(l) => l.batches_per_epoch(),
-            Self::Latent(l) => l.batches_per_epoch(),
-        }
-    }
-
-    pub(super) fn epoch(&self, epoch: u32) -> TrainEpochIter {
-        match self {
-            Self::Pixel(l) => TrainEpochIter::Pixel(l.epoch(epoch)),
-            Self::Latent(l) => TrainEpochIter::Latent(l.epoch(epoch)),
-        }
-    }
-
-    pub(super) fn latent_cache(&self) -> Option<&Arc<LatentEpisodeCache>> {
-        match self {
-            Self::Pixel(_) => None,
-            Self::Latent(l) => Some(l.cache()),
-        }
+    crate::short_fns! {
+        pub(super) fn batches_per_epoch(&self) -> usize => { match self { Self::Pixel(l) => l.batches_per_epoch(), Self::Latent(l) => l.batches_per_epoch(), } };
+        pub(super) fn epoch(&self, epoch: u32) -> TrainEpochIter => { match self { Self::Pixel(l) => TrainEpochIter::Pixel(l.epoch(epoch)), Self::Latent(l) => TrainEpochIter::Latent(l.epoch(epoch)), } };
+        pub(super) fn latent_cache(&self) -> Option<&Arc<LatentEpisodeCache>> => { match self { Self::Pixel(_) => None, Self::Latent(l) => Some(l.cache()), } };
     }
 }
 
-pub(super) enum TrainEpochIter {
-    Pixel(SequenceEpochIter),
-    Latent(LatentEpochIter),
+crate::pub_enums! {
+    pub(super) enum TrainEpochIter { Pixel(SequenceEpochIter), Latent(LatentEpochIter), }
 }
 
 impl Iterator for TrainEpochIter {
     type Item = Result<SequenceBatch>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Pixel(it) => it.next().map(|r| r.map_err(WorldError::from)),
-            Self::Latent(it) => it.next(),
-        }
-    }
+    crate::short_fns!(fn next(&mut self) -> Option<Self::Item> => { match self { Self::Pixel(it) => it.next().map(|r| r.map_err(WorldError::from)), Self::Latent(it) => it.next(), } };);
 }
 
 /// Set a frozen [`WorldVae`] to the requested evaluation precision and device, in that order.
@@ -73,22 +51,7 @@ pub fn prepare_frozen_vae(mut vae: WorldVae, dtype: DType, device: Device) -> fo
     Ok(vae)
 }
 
-pub(super) fn validate_val_dataset(
-    cfg: &WorldTrainConfig,
-    train_space: &ActionSpace,
-    val_ds: Option<&dyn WorldDataset>,
-) -> Result<()> {
-    if let Some(vds) = val_ds {
-        validate_dataset_action_compat(&cfg.model.action, vds.action_space())?;
-        invalid_if!(
-            vds.action_space() != train_space,
-            "validation dataset action space {:?} does not match training dataset action space {:?}",
-            vds.action_space(),
-            train_space
-        );
-    }
-    Ok(())
-}
+crate::short_fns!(pub(super) fn validate_val_dataset( cfg: &WorldTrainConfig, train_space: &ActionSpace, val_ds: Option<&dyn WorldDataset>, ) -> Result<()> => { if let Some(vds) = val_ds { validate_dataset_action_compat(&cfg.model.action, vds.action_space())?; invalid_if!( vds.action_space() != train_space, "validation dataset action space {:?} does not match training dataset action space {:?}", vds.action_space(), train_space ); } Ok(()) };);
 
 fn loader_window_params(cfg: &WorldTrainConfig, has_dones: bool) -> Result<(usize, usize, usize)> {
     let effective_oversample =

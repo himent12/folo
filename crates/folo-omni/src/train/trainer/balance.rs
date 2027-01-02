@@ -43,24 +43,10 @@ pub(crate) struct TaskBalanceState {
     pub det_scale: f32,
 }
 
-impl Default for TaskBalanceState {
-    fn default() -> Self {
-        Self { flow_ema: 0.0, det_ema: 0.0, init_ratio: 1.0, updates: 0, det_scale: 1.0 }
-    }
-}
+crate::impl_default!(TaskBalanceState => { Self { flow_ema: 0.0, det_ema: 0.0, init_ratio: 1.0, updates: 0, det_scale: 1.0 } };);
 
 impl TaskBalanceState {
-    /// Validate checkpoint-loaded fields for finiteness and valid bounds.
-    pub(crate) fn is_valid(&self) -> bool {
-        self.flow_ema.is_finite()
-            && self.flow_ema >= 0.0
-            && self.det_ema.is_finite()
-            && self.det_ema >= 0.0
-            && self.init_ratio.is_finite()
-            && self.init_ratio > 0.0
-            && self.det_scale.is_finite()
-            && (TASK_BALANCE_MIN_SCALE..=TASK_BALANCE_MAX_SCALE).contains(&self.det_scale)
-    }
+    crate::short_fns!(pub(crate) fn is_valid(&self) -> bool => self.flow_ema.is_finite() && self.flow_ema >= 0.0 && self.det_ema.is_finite() && self.det_ema >= 0.0 && self.init_ratio.is_finite() && self.init_ratio > 0.0 && self.det_scale.is_finite() && (TASK_BALANCE_MIN_SCALE..=TASK_BALANCE_MAX_SCALE).contains(&self.det_scale) => "Validate checkpoint-loaded fields for finiteness and valid bounds.";);
 
     /// Update EMA running scales from one committed finite joint step's unscaled `(flow, det)`
     /// losses and recompute `det_scale` clamped strictly to `[0.5, 2.5]`.

@@ -5,37 +5,19 @@ use crate::buffers;
 use crate::image::Image;
 use crate::rng::{Rng, mix_seed};
 
-/// A drawing primitive in pixel space. A shape is the union of its primitives.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Prim {
-    Poly(Vec<[f32; 2]>),
-    Disc { c: [f32; 2], r: f32 },
-    Annulus { c: [f32; 2], mid: f32, half: f32 },
+crate::pub_enums! {
+    /// A drawing primitive in pixel space. A shape is the union of its primitives.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Prim { Poly(Vec<[f32; 2]>), Disc { c: [f32; 2], r: f32, }, Annulus { c: [f32; 2], mid: f32, half: f32, }, }
 }
 
 impl Prim {
-    pub(crate) fn bounds(&self) -> [f32; 4] {
-        match self {
-            Prim::Disc { c, r } => [c[0] - r, c[1] - r, c[0] + r, c[1] + r],
-            Prim::Annulus { c, mid, half } => {
-                let r = mid + half;
-                [c[0] - r, c[1] - r, c[0] + r, c[1] + r]
-            }
-            Prim::Poly(v) => v.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
-                [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
-            }),
-        }
-    }
+    crate::short_fns!(pub(crate) fn bounds(&self) -> [f32; 4] => { match self { Prim::Disc { c, r } => [c[0] - r, c[1] - r, c[0] + r, c[1] + r], Prim::Annulus { c, mid, half } => { let r = mid + half; [c[0] - r, c[1] - r, c[0] + r, c[1] + r] } Prim::Poly(v) => v.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| { [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])] }), } };);
 }
 
-#[derive(Clone, Copy)]
-struct PolyEdge {
-    vx: f32,
-    vy: f32,
-    vj_y: f32,
-    ex: f32,
-    ey: f32,
-    ee: f32,
+crate::pub_structs! {
+    #[derive(Clone, Copy)]
+    struct PolyEdge { vx: f32, vy: f32, vj_y: f32, ex: f32, ey: f32, ee: f32, }
 }
 
 enum PreparedPrim {
@@ -107,56 +89,25 @@ impl PreparedPrim {
     }
 }
 
-#[inline(always)]
-fn dist(dx: f32, dy: f32) -> f32 {
-    (dx * dx + dy * dy).sqrt()
-}
-
-pub(crate) fn bounds_of(prims: &[Prim]) -> [f32; 4] {
-    prims.iter().map(Prim::bounds).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |a, b| {
-        [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-    })
+crate::short_fns! {
+    #[inline(always)] fn dist(dx: f32, dy: f32) -> f32 => (dx * dx + dy * dy).sqrt();
+    pub(crate) fn bounds_of(prims: &[Prim]) -> [f32; 4] => prims.iter().map(Prim::bounds).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |a, b| { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] });
 }
 
 /// Pixels evaluated at once: the last block of a row may run past the window, and its extra values go unused.
 const BLOCK: usize = 16;
 type Block = [f32; BLOCK];
 
-#[inline(always)]
-fn sdf_union_prepared(prims: &[PreparedPrim], xs: &Block, y: f32) -> Block {
-    if let [p] = prims {
-        return p.sdf(xs, y);
-    }
-    prims.iter().fold([f32::MAX; BLOCK], |mut d, p| {
-        d.iter_mut().zip(p.sdf(xs, y)).for_each(|(d, v)| *d = d.min(v));
-        d
-    })
+crate::short_fns! {
+    #[inline(always)] fn sdf_union_prepared(prims: &[PreparedPrim], xs: &Block, y: f32) -> Block => { if let [p] = prims { return p.sdf(xs, y); } prims.iter().fold([f32::MAX; BLOCK], |mut d, p| { d.iter_mut().zip(p.sdf(xs, y)).for_each(|(d, v)| *d = d.min(v)); d }) };
+    #[inline(always)] fn centres(x: usize) -> Block => std::array::from_fn(|i| (x as i32 + i as i32) as f32 + 0.5) => "Pixel-centre x coordinates of the block starting at pixel `x`.";
+    #[inline(always)] fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 => { let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
 }
 
-/// Pixel-centre x coordinates of the block starting at pixel `x`.
-#[inline(always)]
-fn centres(x: usize) -> Block {
-    std::array::from_fn(|i| (x as i32 + i as i32) as f32 + 0.5)
-}
-
-#[inline(always)]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-#[derive(Clone)]
-pub(crate) struct Canvas {
-    pub w: usize,
-    pub h: usize,
-    pub px: Vec<[f32; 3]>,
-}
-
-pub(crate) struct Paint {
-    pub color: [f32; 3],
-    pub shade: f32,
-    pub shadow: ([f32; 2], f32),
-    pub rim: f32,
+crate::pub_structs! {
+    #[derive(Clone)]
+    pub(crate) struct Canvas { pub w: usize, pub h: usize, pub px: Vec<[f32; 3]>, }
+    pub(crate) struct Paint { pub color: [f32; 3], pub shade: f32, pub shadow: ([f32; 2], f32), pub rim: f32, }
 }
 
 /// Something primitives can be drawn on.
@@ -169,23 +120,13 @@ pub(crate) trait Surface {
 }
 
 impl Surface for Canvas {
-    fn size(&self) -> (usize, usize) {
-        (self.w, self.h)
-    }
-
-    fn span(&mut self, y: usize, x0: usize, x1: usize) -> &mut [[f32; 3]] {
-        &mut self.px[y * self.w + x0..y * self.w + x1]
+    crate::short_fns! {
+        fn size(&self) -> (usize, usize) => (self.w, self.h);
+        fn span(&mut self, y: usize, x0: usize, x1: usize) -> &mut [[f32; 3]] => &mut self.px[y * self.w + x0..y * self.w + x1];
     }
 }
 
-/// The pixels `[x0, y0, x1, y1)` within `margin` of the box `b`, clipped to the surface.
-fn window((w, h): (usize, usize), b: [f32; 4], margin: f32) -> (usize, usize, usize, usize) {
-    let x0 = (b[0] - margin).floor().max(0.0) as usize;
-    let y0 = (b[1] - margin).floor().max(0.0) as usize;
-    let x1 = ((b[2] + margin).ceil().max(0.0) as usize).min(w);
-    let y1 = ((b[3] + margin).ceil().max(0.0) as usize).min(h);
-    (x0, y0, x1.max(x0), y1.max(y0))
-}
+crate::short_fns!(fn window((w, h): (usize, usize), b: [f32; 4], margin: f32) -> (usize, usize, usize, usize) => { let x0 = (b[0] - margin).floor().max(0.0) as usize; let y0 = (b[1] - margin).floor().max(0.0) as usize; let x1 = ((b[2] + margin).ceil().max(0.0) as usize).min(w); let y1 = ((b[3] + margin).ceil().max(0.0) as usize).min(h); (x0, y0, x1.max(x0), y1.max(y0)) } => "The pixels `[x0, y0, x1, y1)` within `margin` of the box `b`, clipped to the surface.";);
 
 /// Defines `fn $name`, whose body `$body` (an `#[inline(always)]` function) is also compiled for AVX2 and runs that way
 /// on CPUs that have it. The compiler never fuses a multiplication and an addition on its own, so both give the
@@ -285,22 +226,12 @@ with_avx2! {
     pub(crate) fn quantize(src: &[f32], dst: &mut [u8]) = quantize_body;
 }
 
-#[inline(always)]
-fn quantize_body(src: &[f32], dst: &mut [u8]) {
-    for (o, &v) in dst.iter_mut().zip(src) {
-        *o = round_u8(v * 255.0);
-    }
-}
+crate::short_fns!(#[inline(always)] fn quantize_body(src: &[f32], dst: &mut [u8]) => { for (o, &v) in dst.iter_mut().zip(src) { *o = round_u8(v * 255.0); } };);
 
 impl Canvas {
-    pub(crate) fn new(w: usize, h: usize) -> Self {
-        Canvas { w, h, px: vec![[0.0; 3]; w * h] }
-    }
-
-    pub(crate) fn resize_for_paint(&mut self, w: usize, h: usize) {
-        self.w = w;
-        self.h = h;
-        self.px.resize(w * h, [0.0; 3]);
+    crate::short_fns! {
+        pub(crate) fn new(w: usize, h: usize) -> Self => { Canvas { w, h, px: vec![[0.0; 3]; w * h] } };
+        pub(crate) fn resize_for_paint(&mut self, w: usize, h: usize) => { self.w = w; self.h = h; self.px.resize(w * h, [0.0; 3]); };
     }
 
     pub(crate) fn mean_under(&self, b: [f32; 4]) -> [f32; 3] {
@@ -319,71 +250,25 @@ impl Canvas {
         if n == 0.0 { [0.5; 3] } else { acc.map(|v| v / n) }
     }
 
-    pub(crate) fn draw(&mut self, prims: &[Prim], paint: &Paint) {
-        draw(self, prims, paint);
-    }
-
-    fn alloc_rgb(&self) -> Vec<u8> {
-        buffers::scratch(
-            self.w.checked_mul(self.h).and_then(|n| n.checked_mul(3)).expect("synthetic image size overflow"),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn to_image_clean(&self) -> Image {
-        let mut data = self.alloc_rgb();
-        quantize(self.px.as_flattened(), &mut data);
-        Image { width: self.w as u32, height: self.h as u32, data }
-    }
-
-    pub(crate) fn to_image(&self, grain: f32, seed: u64) -> Image {
-        let mut data = self.alloc_rgb();
-        let mut rng = Rng::new(seed);
-        for (o, p) in data.as_chunks_mut::<3>().0.iter_mut().zip(&self.px) {
-            let n = (rng.f32() + rng.f32() - 1.0) * grain;
-            for i in 0..3 {
-                let c = (rng.f32() - 0.5) * grain * 0.3;
-                o[i] = round_u8(p[i] * 255.0 + n + c);
-            }
-        }
-        Image { width: self.w as u32, height: self.h as u32, data }
+    crate::short_fns! {
+        pub(crate) fn draw(&mut self, prims: &[Prim], paint: &Paint) => { draw(self, prims, paint); };
+        fn alloc_rgb(&self) -> Vec<u8> => buffers::scratch( self.w.checked_mul(self.h).and_then(|n| n.checked_mul(3)).expect("synthetic image size overflow"), );
+        #[cfg(test)] pub(crate) fn to_image_clean(&self) -> Image => { let mut data = self.alloc_rgb(); quantize(self.px.as_flattened(), &mut data); Image { width: self.w as u32, height: self.h as u32, data } };
+        pub(crate) fn to_image(&self, grain: f32, seed: u64) -> Image => { let mut data = self.alloc_rgb(); let mut rng = Rng::new(seed); for (o, p) in data.as_chunks_mut::<3>().0.iter_mut().zip(&self.px) { let n = (rng.f32() + rng.f32() - 1.0) * grain; for i in 0..3 { let c = (rng.f32() - 0.5) * grain * 0.3; o[i] = round_u8(p[i] * 255.0 + n + c); } } Image { width: self.w as u32, height: self.h as u32, data } };
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct Background {
-    pub kind: u8,
-    pub colors: [[f32; 3]; 3],
-    pub angle: f32,
-    pub scale: f32,
-    pub strength: f32,
-    pub stripe_freq: f32,
-    pub vignette: f32,
-    pub seed: u64,
-}
-
-struct Lattice {
-    gw: usize,
-    vals: Vec<f32>,
-    cell: f32,
-    x_taps: Vec<(usize, f32)>,
+crate::pub_structs! {
+    #[derive(Clone, Debug)]
+    pub(crate) struct Background {
+        pub kind: u8, pub colors: [[f32; 3]; 3], pub angle: f32, pub scale: f32, pub strength: f32, pub stripe_freq: f32, pub vignette: f32,
+        pub seed: u64,
+    }
+    struct Lattice { gw: usize, vals: Vec<f32>, cell: f32, x_taps: Vec<(usize, f32)>, }
 }
 
 impl Lattice {
-    fn new(w: usize, h: usize, cell: f32, seed: u64) -> Self {
-        let (gw, gh) = ((w as f32 / cell).ceil() as usize + 2, (h as f32 / cell).ceil() as usize + 2);
-        let mut rng = Rng::new(seed);
-        let vals = (0..gw * gh).map(|_| rng.f32()).collect();
-        let x_taps = (0..w)
-            .map(|x| {
-                let gx = x as f32 / cell;
-                let ix = gx as usize;
-                let fx = gx - ix as f32;
-                (ix, fx * fx * (3.0 - 2.0 * fx))
-            })
-            .collect();
-        Lattice { gw, vals, cell, x_taps }
-    }
+    crate::short_fns!(fn new(w: usize, h: usize, cell: f32, seed: u64) -> Self => { let (gw, gh) = ((w as f32 / cell).ceil() as usize + 2, (h as f32 / cell).ceil() as usize + 2); let mut rng = Rng::new(seed); let vals = (0..gw * gh).map(|_| rng.f32()).collect(); let x_taps = (0..w) .map(|x| { let gx = x as f32 / cell; let ix = gx as usize; let fx = gx - ix as f32; (ix, fx * fx * (3.0 - 2.0 * fx)) }) .collect(); Lattice { gw, vals, cell, x_taps } };);
 
     #[inline]
     fn add_row(&self, y: usize, amp: f32, row_out: &mut [f32]) {
@@ -402,10 +287,7 @@ impl Lattice {
     }
 }
 
-#[inline(always)]
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
-}
+crate::short_fns!(#[inline(always)] fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];);
 
 impl Background {
     pub(crate) fn paint(&self, canvas: &mut Canvas) {
@@ -469,23 +351,9 @@ impl Background {
     }
 }
 
-pub(crate) fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let i = h.floor() as i32;
-    let f = h - i as f32;
-    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
-    match i {
-        0 => [v, t, p],
-        1 => [q, v, p],
-        2 => [p, v, t],
-        3 => [p, q, v],
-        4 => [t, p, v],
-        _ => [v, p, q],
-    }
-}
-
-pub(crate) fn luma(c: [f32; 3]) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+crate::short_fns! {
+    pub(crate) fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] => { let h = h.rem_euclid(1.0) * 6.0; let i = h.floor() as i32; let f = h - i as f32; let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f))); match i { 0 => [v, t, p], 1 => [q, v, p], 2 => [p, v, t], 3 => [p, q, v], 4 => [t, p, v], _ => [v, p, q], } };
+    pub(crate) fn luma(c: [f32; 3]) -> f32 => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 }
 
 #[cfg(test)]
@@ -510,9 +378,7 @@ mod tests {
         s * d.sqrt()
     }
 
-    fn at(p: &PreparedPrim, x: f32, y: f32) -> f32 {
-        p.sdf(&[x; BLOCK], y)[0]
-    }
+    crate::short_fns!(fn at(p: &PreparedPrim, x: f32, y: f32) -> f32 => p.sdf(&[x; BLOCK], y)[0];);
 
     #[test]
     fn sdf_quantize_coverage_and_lattice_parity() {

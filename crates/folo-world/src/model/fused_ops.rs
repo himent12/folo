@@ -30,29 +30,10 @@ thread_local! {
 /// Maximum per-subspace head dimension supported natively by `Tensor::flash_attn`.
 const FLASH_ATTN_MAX_HEAD_DIM: usize = 1024;
 
-#[cfg(not(target_arch = "wasm32"))]
-fn env_fused_world_ops_disabled() -> bool {
-    use std::sync::OnceLock;
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    *DISABLED.get_or_init(|| {
-        std::env::var_os("FOLO_NO_FUSED_WORLD_OPS").is_some_and(|v| !v.is_empty() && v != "0")
-    })
-}
-
-#[cfg(target_arch = "wasm32")]
-fn env_fused_world_ops_disabled() -> bool {
-    false
-}
-
-/// Whether WebGPU-portable fused GPU world ops (`adagn_act`, `qk_rmsnorm_rope2d`, `norm_res_fwd`,
-/// `gated_res_add`) are enabled.
-#[inline]
-pub(crate) fn fused_world_ops_enabled() -> bool {
-    match FUSED_WORLD_OPS_OVERRIDE.with(Cell::get) {
-        1 => false,
-        2 => true,
-        _ => !env_fused_world_ops_disabled(),
-    }
+crate::short_fns! {
+    #[cfg(not(target_arch = "wasm32"))] fn env_fused_world_ops_disabled() -> bool => { use std::sync::OnceLock; static DISABLED: OnceLock<bool> = OnceLock::new(); *DISABLED.get_or_init(|| { std::env::var_os("FOLO_NO_FUSED_WORLD_OPS").is_some_and(|v| !v.is_empty() && v != "0") }) };
+    #[cfg(target_arch = "wasm32")] fn env_fused_world_ops_disabled() -> bool => false;
+    #[inline] pub(crate) fn fused_world_ops_enabled() -> bool => { match FUSED_WORLD_OPS_OVERRIDE.with(Cell::get) { 1 => false, 2 => true, _ => !env_fused_world_ops_disabled(), } } => "Whether WebGPU-portable fused GPU world ops (`adagn_act`, `qk_rmsnorm_rope2d`, `norm_res_fwd`,\n`gated_res_add`) are enabled.";
 }
 
 /// Run `f` with fused inference-only world ops disabled on the current thread (restoring the previous
@@ -70,16 +51,9 @@ pub(crate) fn with_fused_world_ops_disabled<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-#[inline]
-fn force_mha_qk_rope() -> bool {
-    FORCE_MHA_QK_ROPE_OVERRIDE.with(Cell::get) != 0
-}
-
-/// Compact 2-bit routing state folded into `ForwardPlans` keys so toggling fused-op overrides never
-/// replays a stale plan captured under a different routing mode.
-#[inline]
-pub(crate) fn plan_key_bits() -> u64 {
-    u64::from(fused_world_ops_enabled()) | (u64::from(force_mha_qk_rope()) << 1)
+crate::short_fns! {
+    #[inline] fn force_mha_qk_rope() -> bool => FORCE_MHA_QK_ROPE_OVERRIDE.with(Cell::get) != 0;
+    #[inline] pub(crate) fn plan_key_bits() -> u64 => u64::from(fused_world_ops_enabled()) | (u64::from(force_mha_qk_rope()) << 1) => "Compact 2-bit routing state folded into `ForwardPlans` keys so toggling fused-op overrides never\nreplays a stale plan captured under a different routing mode.";
 }
 
 // The rollout runner reads the routing bits even on CPU. Core carries the forward modes,
@@ -103,26 +77,9 @@ pub(crate) fn in_cpu_pool<R: Send>(run: impl FnOnce() -> R + Send) -> R {
     })
 }
 
-/// Override fused world ops on the current thread (`Some(true)` force-enable, `Some(false)` force-disable,
-/// `None` restore env).
-///
-/// Intended for paired in-process A/B benchmarks and parity tests without mutating process env vars.
-#[doc(hidden)]
-pub fn set_fused_world_ops_override(enabled: Option<bool>) {
-    let v = match enabled {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    FUSED_WORLD_OPS_OVERRIDE.with(|c| c.set(v));
-}
-
-/// Force standard `MultiHeadAttention` on the current thread to route through
-/// `folo_gpu::qk_rmsnorm_rope2d` even on adapters with `>= 10` storage slots (used by GPU parity and
-/// `ForwardPlans` replay tests).
-#[doc(hidden)]
-pub fn set_force_mha_qk_rope_override(force: bool) {
-    FORCE_MHA_QK_ROPE_OVERRIDE.with(|c| c.set(u8::from(force)));
+crate::short_fns! {
+    #[doc(hidden)] pub fn set_fused_world_ops_override(enabled: Option<bool>) => { let v = match enabled { None => 0, Some(false) => 1, Some(true) => 2, }; FUSED_WORLD_OPS_OVERRIDE.with(|c| c.set(v)); } => "Override fused world ops on the current thread (`Some(true)` force-enable, `Some(false)` force-disable,\n`None` restore env).\n\nIntended for paired in-process A/B benchmarks and parity tests without mutating process env vars.";
+    #[doc(hidden)] pub fn set_force_mha_qk_rope_override(force: bool) => { FORCE_MHA_QK_ROPE_OVERRIDE.with(|c| c.set(u8::from(force))); } => "Force standard `MultiHeadAttention` on the current thread to route through\n`folo_gpu::qk_rmsnorm_rope2d` even on adapters with `>= 10` storage slots (used by GPU parity and\n`ForwardPlans` replay tests).";
 }
 
 /// Run `GroupNorm` + optional AdaGN/FiLM + optional activation (`None`, `Gelu`, `Silu`).
@@ -151,31 +108,9 @@ pub(crate) fn group_norm_film_act(
     }
 }
 
-fn gpu_float_ok(dt: DType, has_f16: bool) -> bool {
-    dt == DType::F32 || (dt == DType::F16 && has_f16)
-}
-
-fn try_gpu_adagn_act(
-    norm: &GroupNorm,
-    x: &Tensor,
-    film_scale: Option<&Tensor>,
-    film_shift: Option<&Tensor>,
-    act: NormAct,
-) -> Result<Option<Tensor>> {
-    try_gpu_adagn_act_with_policy(
-        norm,
-        x,
-        film_scale,
-        film_shift,
-        act,
-        false,
-        true,
-        |caps, _, batch, ng, units| {
-            let need_portable = caps.max_storage_buffers < 7 || !caps.subgroups;
-            let fast_on_gpu = units <= 1024 || batch.saturating_mul(ng) >= 64;
-            !need_portable && !fast_on_gpu
-        },
-    )
+crate::short_fns! {
+    fn gpu_float_ok(dt: DType, has_f16: bool) -> bool => dt == DType::F32 || (dt == DType::F16 && has_f16);
+    fn try_gpu_adagn_act( norm: &GroupNorm, x: &Tensor, film_scale: Option<&Tensor>, film_shift: Option<&Tensor>, act: NormAct, ) -> Result<Option<Tensor>> => try_gpu_adagn_act_with_policy( norm, x, film_scale, film_shift, act, false, true, |caps, _, batch, ng, units| { let need_portable = caps.max_storage_buffers < 7 || !caps.subgroups; let fast_on_gpu = units <= 1024 || batch.saturating_mul(ng) >= 64; !need_portable && !fast_on_gpu }, );
 }
 
 /// Shared WebGPU-portable `GroupNorm + optional FiLM + optional activation` GPU inference fast path
@@ -295,37 +230,10 @@ pub(crate) fn mha_rope2d_tokens(
     Ok(attn.forward_with(x, None, Some((rope2d, grid_h, grid_w)), None, None)?)
 }
 
-fn apply_qk_rope2d(
-    raw: &Tensor,
-    norm: &RmsNorm,
-    rope2d: &RoPE2d,
-    grid_h: usize,
-    grid_w: usize,
-) -> Result<Option<Tensor>> {
-    match folo_gpu::qk_rmsnorm_rope2d(
-        raw,
-        norm.weight.as_ref(),
-        &rope2d.cos_h,
-        &rope2d.sin_h,
-        &rope2d.cos_w,
-        &rope2d.sin_w,
-        grid_h,
-        grid_w,
-        norm.epsilon() as f32,
-    ) {
-        Ok(t) => Ok(Some(t)),
-        Err(folo_core::Error::NotSupported { .. }) => Ok(None),
-        Err(e) => Err(WorldError::Core(e)),
-    }
-}
+crate::short_fns!(fn apply_qk_rope2d( raw: &Tensor, norm: &RmsNorm, rope2d: &RoPE2d, grid_h: usize, grid_w: usize, ) -> Result<Option<Tensor>> => { match folo_gpu::qk_rmsnorm_rope2d( raw, norm.weight.as_ref(), &rope2d.cos_h, &rope2d.sin_h, &rope2d.cos_w, &rope2d.sin_w, grid_h, grid_w, norm.epsilon() as f32, ) { Ok(t) => Ok(Some(t)), Err(folo_core::Error::NotSupported { .. }) => Ok(None), Err(e) => Err(WorldError::Core(e)), } };);
 
-struct GpuQkvRope {
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    b: usize,
-    n: usize,
-    d: usize,
+crate::pub_structs! {
+    struct GpuQkvRope { q: Tensor, k: Tensor, v: Tensor, b: usize, n: usize, d: usize, }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -615,26 +523,9 @@ fn try_gpu_diff_attn_qk_rope2d_merged(
     Ok(Some(merged))
 }
 
-fn can_fuse_dit_residual(x: &Tensor, delta: &Tensor) -> bool {
-    fused_world_ops_enabled()
-        && !is_grad_enabled()
-        && folo_core::autocast_dtype().is_none()
-        && x.device().is_gpu()
-        && x.dtype() == delta.dtype()
-}
-
-fn dit_gated_residual_fallback(
-    x: &Tensor,
-    delta: &Tensor,
-    delta_bias: Option<&Tensor>,
-    gate: &Tensor,
-) -> Result<Tensor> {
-    let d = match delta_bias {
-        Some(b) => delta.add(b)?,
-        None => delta.clone(),
-    };
-    let gated = AdaLNZero::gate(&d, gate)?;
-    Ok(match_dtype(x, gated.dtype())?.add(&gated)?)
+crate::short_fns! {
+    fn can_fuse_dit_residual(x: &Tensor, delta: &Tensor) -> bool => fused_world_ops_enabled() && !is_grad_enabled() && folo_core::autocast_dtype().is_none() && x.device().is_gpu() && x.dtype() == delta.dtype();
+    fn dit_gated_residual_fallback( x: &Tensor, delta: &Tensor, delta_bias: Option<&Tensor>, gate: &Tensor, ) -> Result<Tensor> => { let d = match delta_bias { Some(b) => delta.add(b)?, None => delta.clone(), }; let gated = AdaLNZero::gate(&d, gate)?; Ok(match_dtype(x, gated.dtype())?.add(&gated)?) };
 }
 
 /// Fused GPU inference `x_out = x + gate * (delta + delta_bias)` + non-affine LayerNorm + AdaLN
@@ -724,16 +615,9 @@ pub fn qk_rope2d_gpu_eligible(
         && rope2d_tables_gpu_ok(rope2d, dev, has_f16)
 }
 
-fn opt_weight_gpu_ok(w: Option<&Tensor>, dev: folo_core::Device, has_f16: bool) -> bool {
-    w.is_none_or(|t| t.device() == dev && gpu_float_ok(t.dtype(), has_f16))
-}
-
-fn rope2d_tables_gpu_ok(rope2d: &RoPE2d, dev: folo_core::Device, has_f16: bool) -> bool {
-    let dt = rope2d.cos_h.dtype();
-    gpu_float_ok(dt, has_f16)
-        && [&rope2d.cos_h, &rope2d.sin_h, &rope2d.cos_w, &rope2d.sin_w]
-            .into_iter()
-            .all(|t| t.device() == dev && t.dtype() == dt)
+crate::short_fns! {
+    fn opt_weight_gpu_ok(w: Option<&Tensor>, dev: folo_core::Device, has_f16: bool) -> bool => w.is_none_or(|t| t.device() == dev && gpu_float_ok(t.dtype(), has_f16));
+    fn rope2d_tables_gpu_ok(rope2d: &RoPE2d, dev: folo_core::Device, has_f16: bool) -> bool => { let dt = rope2d.cos_h.dtype(); gpu_float_ok(dt, has_f16) && [&rope2d.cos_h, &rope2d.sin_h, &rope2d.cos_w, &rope2d.sin_w] .into_iter() .all(|t| t.device() == dev && t.dtype() == dt) };
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -129,25 +129,17 @@ pub(crate) fn validate_actor_critic<M: OmniModel>(
     Ok(())
 }
 
-/// Discounted, optionally survival-weighted `f64` trajectory accumulator with optional terminal
-/// [`WorldValueHead`] or [`OmniActorCritic`] critic bootstrapping and risk-averse LCB uncertainty
-/// penalties.
-#[derive(Debug, Clone)]
-pub(crate) struct OmniTrajectoryAccumulator {
-    returns: Vec<f64>,
-    survivals: Vec<f64>,
-    critic_stds: Option<Vec<f64>>,
-    discount: f64,
-    terminal_penalty: f64,
-    survival_weighting: bool,
-    value_weight: f64,
-    critic_uncertainty_beta: f64,
+crate::pub_structs! {
+    #[doc = "Discounted, optionally survival-weighted `f64` trajectory accumulator with optional terminal\n[`WorldValueHead`] or [`OmniActorCritic`] critic bootstrapping and risk-averse LCB uncertainty\npenalties."]
+    #[derive(Debug, Clone)]
+    pub(crate) struct OmniTrajectoryAccumulator {
+        returns: Vec<f64>, survivals: Vec<f64>, critic_stds: Option<Vec<f64>>, discount: f64, terminal_penalty: f64, survival_weighting: bool,
+        value_weight: f64, critic_uncertainty_beta: f64,
+    }
 }
 
 impl OmniTrajectoryAccumulator {
-    pub(crate) fn new(count: usize, config: &OmniPlannerConfig) -> Result<Self> {
-        Self::from_initial(vec![0.0; count], vec![1.0; count], config)
-    }
+    crate::short_fns!(pub(crate) fn new(count: usize, config: &OmniPlannerConfig) -> Result<Self> => Self::from_initial(vec![0.0; count], vec![1.0; count], config););
 
     pub(crate) fn from_initial(
         returns: Vec<f64>,
@@ -265,16 +257,10 @@ impl OmniTrajectoryAccumulator {
         Ok(())
     }
 
-    pub(crate) fn returns_f64(&self) -> &[f64] {
-        &self.returns
-    }
-
-    pub(crate) fn survivals_f64(&self) -> &[f64] {
-        &self.survivals
-    }
-
-    pub(crate) fn critic_stds_f64(&self) -> Option<&[f64]> {
-        self.critic_stds.as_deref()
+    crate::short_fns! {
+        pub(crate) fn returns_f64(&self) -> &[f64] => &self.returns;
+        pub(crate) fn survivals_f64(&self) -> &[f64] => &self.survivals;
+        pub(crate) fn critic_stds_f64(&self) -> Option<&[f64]> => self.critic_stds.as_deref();
     }
 
     /// Concatenate the results of consecutive candidate chunks.
@@ -312,42 +298,20 @@ impl OmniTrajectoryAccumulator {
     }
 }
 
-/// Rolls out candidate chunks and adds up their scores. Steps and terminal critics stay on the device until
-/// the queue is full or the search needs the returns.
-pub(super) struct RolloutScores<'a> {
-    config: &'a OmniPlannerConfig,
-    scorer: &'a ObjectAwareBranchScorer,
-    value_head: Option<&'a WorldValueHead>,
-    actor_critic: Option<&'a OmniActorCritic>,
-    queue: ScoreQueue<'a>,
-    /// One entry per queued step.
-    pending: Vec<PendingStep>,
-    chunks: Vec<OmniTrajectoryAccumulator>,
-}
-
-struct PendingStep {
-    chunk: usize,
-    rollout_step: usize,
-    terminal: Option<TerminalEvalTensors>,
+crate::pub_structs! {
+    #[doc = "Rolls out candidate chunks and adds up their scores. Steps and terminal critics stay on the device until\nthe queue is full or the search needs the returns."]
+    pub(super) struct RolloutScores<'a> {
+        config: &'a OmniPlannerConfig, scorer: &'a ObjectAwareBranchScorer, value_head: Option<&'a WorldValueHead>,
+        actor_critic: Option<&'a OmniActorCritic>, queue: ScoreQueue<'a>, pending: Vec<PendingStep> => "One entry per queued step.",
+        chunks: Vec<OmniTrajectoryAccumulator>,
+    }
+    struct PendingStep { chunk: usize, rollout_step: usize, terminal: Option<TerminalEvalTensors>, }
 }
 
 impl<'a> RolloutScores<'a> {
-    pub(super) fn new<M: OmniModel>(ctx: &super::PlanCtx<'a, M>) -> Self {
-        let spec = ScoreSpec::new(ctx.scorer, &ctx.config.nms, ctx.config.iou_alpha);
-        Self {
-            config: ctx.config,
-            scorer: ctx.scorer,
-            value_head: ctx.value_head,
-            actor_critic: ctx.actor_critic,
-            queue: ScoreQueue::new(spec),
-            pending: Vec::new(),
-            chunks: Vec::new(),
-        }
-    }
-
-    /// Add the scores of the following steps to `acc`. Its branches occupy the leading engine lanes.
-    pub(super) fn begin_chunk(&mut self, acc: OmniTrajectoryAccumulator) {
-        self.chunks.push(acc);
+    crate::short_fns! {
+        pub(super) fn new<M: OmniModel>(ctx: &super::PlanCtx<'a, M>) -> Self => { let spec = ScoreSpec::new(ctx.scorer, &ctx.config.nms, ctx.config.iou_alpha); Self { config: ctx.config, scorer: ctx.scorer, value_head: ctx.value_head, actor_critic: ctx.actor_critic, queue: ScoreQueue::new(spec), pending: Vec::new(), chunks: Vec::new(), } };
+        pub(super) fn begin_chunk(&mut self, acc: OmniTrajectoryAccumulator) => { self.chunks.push(acc); } => "Add the scores of the following steps to `acc`. Its branches occupy the leading engine lanes.";
     }
 
     /// Imagine one step of the current chunk and queue its scores.
@@ -401,13 +365,7 @@ impl<'a> RolloutScores<'a> {
         Ok(())
     }
 
-    /// Pass `result` on, but report a bad score of an earlier step before a failure that followed it.
-    pub(super) fn settle<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
-            self.flush()?;
-        }
-        result
-    }
+    crate::short_fns!(pub(super) fn settle<T>(&mut self, result: Result<T>) -> Result<T> => { if result.is_err() { self.flush()?; } result } => "Pass `result` on, but report a bad score of an earlier step before a failure that followed it.";);
 
     /// Wait for the queued steps and add them up in order.
     fn flush(&mut self) -> Result<()> {
@@ -428,27 +386,16 @@ impl<'a> RolloutScores<'a> {
         Ok(())
     }
 
-    /// Accumulators of every chunk in the order they began.
-    pub(super) fn finish(mut self) -> Result<Vec<OmniTrajectoryAccumulator>> {
-        self.flush()?;
-        Ok(self.chunks)
-    }
+    crate::short_fns!(pub(super) fn finish(mut self) -> Result<Vec<OmniTrajectoryAccumulator>> => { self.flush()?; Ok(self.chunks) } => "Accumulators of every chunk in the order they began.";);
 }
 
-struct TerminalEvalTensors {
-    value: Option<(Tensor, &'static str)>,
-    critic_members: Option<(Tensor, usize)>,
-}
-
-struct TerminalHostValues {
-    values: Option<Vec<f64>>,
-    critic_stds: Option<Vec<f64>>,
+crate::pub_structs! {
+    struct TerminalEvalTensors { value: Option<(Tensor, &'static str)>, critic_members: Option<(Tensor, usize)>, }
+    struct TerminalHostValues { values: Option<Vec<f64>>, critic_stds: Option<Vec<f64>>, }
 }
 
 impl TerminalEvalTensors {
-    fn tensors(&self) -> impl Iterator<Item = &Tensor> {
-        self.value.iter().map(|(t, _)| t).chain(self.critic_members.iter().map(|(t, _)| t))
-    }
+    crate::short_fns!(fn tensors(&self) -> impl Iterator<Item = &Tensor> => self.value.iter().map(|(t, _)| t).chain(self.critic_members.iter().map(|(t, _)| t)););
 
     /// `host` yields the downloads of [`Self::tensors`] in order.
     fn decode(&self, host: &mut impl Iterator<Item = Tensor>, branches: usize) -> Result<TerminalHostValues> {
@@ -530,14 +477,7 @@ fn evaluate_terminal_eval_opt<M: OmniModel>(
     })
 }
 
-fn fill_step_actions(step_actions: &mut Vec<Action>, chunk: &[Vec<Action>], h: usize, batch_size: usize) {
-    step_actions.clear();
-    for seq in chunk {
-        step_actions.push(seq[h].clone());
-    }
-    let pad = step_actions[0].clone();
-    step_actions.resize(batch_size, pad);
-}
+crate::short_fns!(fn fill_step_actions(step_actions: &mut Vec<Action>, chunk: &[Vec<Action>], h: usize, batch_size: usize) => { step_actions.clear(); for seq in chunk { step_actions.push(seq[h].clone()); } let pad = step_actions[0].clone(); step_actions.resize(batch_size, pad); };);
 
 fn evaluate_terminal_values_tensor(
     value_head: &WorldValueHead,
@@ -565,24 +505,7 @@ fn evaluate_terminal_values_tensor(
     Ok(with_autocast(false, || value_head.predict_value(&input))?.detach())
 }
 
-fn decode_f64_values(v_cpu: &Tensor, active_branches: usize, label: &str) -> Result<Vec<f64>> {
-    let vals = host_tensor_to_f32_vec(v_cpu)?;
-    ensure_omni!(
-        vals.len() == active_branches,
-        "OmniPlanner: {label} returned {} values, expected {active_branches}",
-        vals.len()
-    );
-    vals.into_iter()
-        .enumerate()
-        .map(|(b, val)| {
-            ensure_omni!(
-                val.is_finite(),
-                "OmniPlanner: branch {b} produced non-finite terminal value from {label} ({val})"
-            );
-            Ok(f64::from(val))
-        })
-        .collect()
-}
+crate::short_fns!(fn decode_f64_values(v_cpu: &Tensor, active_branches: usize, label: &str) -> Result<Vec<f64>> => { let vals = host_tensor_to_f32_vec(v_cpu)?; ensure_omni!( vals.len() == active_branches, "OmniPlanner: {label} returned {} values, expected {active_branches}", vals.len() ); vals.into_iter() .enumerate() .map(|(b, val)| { ensure_omni!( val.is_finite(), "OmniPlanner: branch {b} produced non-finite terminal value from {label} ({val})" ); Ok(f64::from(val)) }) .collect() };);
 
 fn decode_critic_member_stds(members_cpu: &Tensor, k: usize, active_branches: usize) -> Result<Vec<f64>> {
     let flat = host_tensor_to_f32_vec(members_cpu)?;

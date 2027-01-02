@@ -151,13 +151,7 @@ pub fn export_voc(ds: &LoadedDataset, out: &Path, opts: &VocExportOptions) -> Re
     })
 }
 
-fn is_valid_voc_text(s: &str, reject_bom: bool) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && !(reject_bom && s.starts_with('\u{feff}'))
-        && !s.contains(['\n', '\r'])
-        && s.chars().all(|ch| valid_xml_char(ch as u32).is_some())
-}
+crate::short_fns!(fn is_valid_voc_text(s: &str, reject_bom: bool) -> bool => !s.trim().is_empty() && s.trim() == s && !(reject_bom && s.starts_with('\u{feff}')) && !s.contains(['\n', '\r']) && s.chars().all(|ch| valid_xml_char(ch as u32).is_some()););
 
 fn validate_voc_inputs(ds: &LoadedDataset, splits: &[Split], opts: &VocExportOptions) -> Result<()> {
     use crate::error::bail_cfg;

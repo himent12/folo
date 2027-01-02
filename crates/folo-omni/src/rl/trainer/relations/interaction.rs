@@ -15,28 +15,9 @@ struct Fit {
 
 impl Fit {
     // y is already centered within this action. Centering x later leaves xy unchanged.
-    fn add(&mut self, x: XY, y: XY) {
-        self.xx[0] += x[0] * x[0];
-        self.xx[1] += x[0] * x[1];
-        self.xx[2] += x[1] * x[1];
-        for (j, value) in x.into_iter().enumerate() {
-            self.mean[j] += value;
-            for (sum, outcome) in self.xy[j].iter_mut().zip(y) {
-                *sum += value * outcome;
-            }
-        }
-    }
-
-    fn center_into(&mut self, count: f64, total: &mut Self) {
-        self.mean = self.mean.map(|v| v / count);
-        let [x, y] = self.mean;
-        for ((v, t), c) in self.xx.iter_mut().zip(&mut total.xx).zip([x * x, x * y, y * y]) {
-            *v -= count * c;
-            *t += *v;
-        }
-        for (t, v) in total.xy.as_flattened_mut().iter_mut().zip(self.xy.as_flattened()) {
-            *t += v;
-        }
+    crate::short_fns! {
+        fn add(&mut self, x: XY, y: XY) => { self.xx[0] += x[0] * x[0]; self.xx[1] += x[0] * x[1]; self.xx[2] += x[1] * x[1]; for (j, value) in x.into_iter().enumerate() { self.mean[j] += value; for (sum, outcome) in self.xy[j].iter_mut().zip(y) { *sum += value * outcome; } } };
+        fn center_into(&mut self, count: f64, total: &mut Self) => { self.mean = self.mean.map(|v| v / count); let [x, y] = self.mean; for ((v, t), c) in self.xx.iter_mut().zip(&mut total.xx).zip([x * x, x * y, y * y]) { *v -= count * c; *t += *v; } for (t, v) in total.xy.as_flattened_mut().iter_mut().zip(self.xy.as_flattened()) { *t += v; } };
     }
 
     // A zero-variance axis has no slope. For two varying axes, check
@@ -65,36 +46,20 @@ impl Fit {
 
     // Xᵀ(Y - X B) = XᵀY - XᵀX B. Reuse the centered statistics so both
     // candidate selection and the final target use the same residuals.
-    fn remove_drift(&mut self, common: Slopes) {
-        let ([xx, xy, yy], [c0, c1], [xy0_row, xy1_row]) = (self.xx, common, &mut self.xy);
-        for ((xy0, xy1), (&b0, &b1)) in xy0_row.iter_mut().zip(xy1_row).zip(c0.iter().zip(&c1)) {
-            *xy0 -= xx * b0 + xy * b1;
-            *xy1 -= xy * b0 + yy * b1;
-        }
+    crate::short_fns!(fn remove_drift(&mut self, common: Slopes) => { let ([xx, xy, yy], [c0, c1], [xy0_row, xy1_row]) = (self.xx, common, &mut self.xy); for ((xy0, xy1), (&b0, &b1)) in xy0_row.iter_mut().zip(xy1_row).zip(c0.iter().zip(&c1)) { *xy0 -= xx * b0 + xy * b1; *xy1 -= xy * b0 + yy * b1; } };);
+}
+
+crate::pub_structs! {
+    pub(super) struct ConditionalMotion { pub(super) goal: usize, pub(super) cue: usize, pub(super) coeff: Tensor, }
+    /// Sufficient statistics from the unconditional motion fit.
+    pub(super) struct Evidence<'a> {
+        pub episodes: &'a [CachedRlEpisode], pub coords: &'a [(usize, usize)], pub classes: usize, pub counts: &'a [usize],
+        pub supported: &'a [usize], pub sums: &'a [f64], pub gain: &'a [f64],
     }
-}
-
-pub(super) struct ConditionalMotion {
-    pub(super) goal: usize,
-    pub(super) cue: usize,
-    pub(super) coeff: Tensor,
-}
-
-/// Sufficient statistics from the unconditional motion fit.
-pub(super) struct Evidence<'a> {
-    pub episodes: &'a [CachedRlEpisode],
-    pub coords: &'a [(usize, usize)],
-    pub classes: usize,
-    pub counts: &'a [usize],
-    pub supported: &'a [usize],
-    pub sums: &'a [f64],
-    pub gain: &'a [f64],
 }
 
 impl Evidence<'_> {
-    fn count(&self, row: usize) -> f64 {
-        self.counts[self.supported[row]] as f64
-    }
+    crate::short_fns!(fn count(&self, row: usize) -> f64 => self.counts[self.supported[row]] as f64;);
 
     // One pass through real transitions. Fit only the strongest reward-weighted
     // pair as an outcome, so the cost is linear in the number of candidate cues.
@@ -227,12 +192,5 @@ impl ConditionalMotion {
     }
 
     // The four products are ordered xx, xy, yx, yy (goal axis first).
-    pub(super) fn scores(&self, local: &Tensor) -> Result<Tensor> {
-        let (batch, width) = local.dims2()?;
-        let pair = |p: usize| Tensor::cat(&[local.narrow(1, p, 1)?, local.narrow(1, p + width / 2, 1)?], 1);
-        let x = pair(self.goal)?.unsqueeze(2)?;
-        let y = pair(self.cue)?.unsqueeze(1)?;
-        let terms = x.mul(&y)?.reshape([batch, 4])?;
-        Ok(terms.matmul(&self.coeff.transpose(0, 1)?)?)
-    }
+    crate::short_fns!(pub(super) fn scores(&self, local: &Tensor) -> Result<Tensor> => { let (batch, width) = local.dims2()?; let pair = |p: usize| Tensor::cat(&[local.narrow(1, p, 1)?, local.narrow(1, p + width / 2, 1)?], 1); let x = pair(self.goal)?.unsqueeze(2)?; let y = pair(self.cue)?.unsqueeze(1)?; let terms = x.mul(&y)?.reshape([batch, 4])?; Ok(terms.matmul(&self.coeff.transpose(0, 1)?)?) };);
 }

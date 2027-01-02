@@ -20,9 +20,7 @@ pub const MAX_EVAL_PSNR_DB: f64 = folo_data::world::metrics::MAX_PSNR_DB;
 /// Default number of episodes/windows evaluated in parallel via [`crate::BatchedRolloutEngine`].
 pub const DEFAULT_EVAL_BATCH_SIZE: usize = 4;
 
-fn default_eval_batch_size() -> usize {
-    DEFAULT_EVAL_BATCH_SIZE
-}
+crate::short_fns!(fn default_eval_batch_size() -> usize => DEFAULT_EVAL_BATCH_SIZE;);
 
 folo_data::data_structs! {
     /// Configuration for [`WorldEvaluator`].
@@ -40,22 +38,9 @@ folo_data::data_structs! {
 }
 
 impl WorldEvalConfig {
-    /// Set [`Self::eval_batch_size`] (`>= 1`) for batched GPU rollout evaluation.
-    pub fn with_eval_batch_size(mut self, eval_batch_size: usize) -> Self {
-        self.eval_batch_size = eval_batch_size;
-        self
-    }
-
-    /// Validate evaluation settings.
-    pub fn validate(&self) -> Result<()> {
-        self.sample.validate()?;
-        check_pos_usize(self.horizon, "WorldEvalConfig::horizon")?;
-        check_pos_usize(self.max_episodes, "WorldEvalConfig::max_episodes")?;
-        if self.counterfactual_pairs > 0 {
-            check_pos_usize(self.counterfactual_horizon, "WorldEvalConfig::counterfactual_horizon")?;
-        }
-        check_pos_usize(self.eval_batch_size, "WorldEvalConfig::eval_batch_size")?;
-        Ok(())
+    crate::short_fns! {
+        pub fn with_eval_batch_size(mut self, eval_batch_size: usize) -> Self => { self.eval_batch_size = eval_batch_size; self } => "Set [`Self::eval_batch_size`] (`>= 1`) for batched GPU rollout evaluation.";
+        pub fn validate(&self) -> Result<()> => { self.sample.validate()?; check_pos_usize(self.horizon, "WorldEvalConfig::horizon")?; check_pos_usize(self.max_episodes, "WorldEvalConfig::max_episodes")?; if self.counterfactual_pairs > 0 { check_pos_usize(self.counterfactual_horizon, "WorldEvalConfig::counterfactual_horizon")?; } check_pos_usize(self.eval_batch_size, "WorldEvalConfig::eval_batch_size")?; Ok(()) } => "Validate evaluation settings.";
     }
 }
 

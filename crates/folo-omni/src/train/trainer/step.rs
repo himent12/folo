@@ -55,63 +55,41 @@ impl RestoreGrad {
 }
 
 impl Drop for RestoreGrad {
-    fn drop(&mut self) {
-        for (p, prev) in &self.0 {
-            p.set_requires_grad(*prev);
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { for (p, prev) in &self.0 { p.set_requires_grad(*prev); } };);
 }
 
-/// Result of one microbatch forward + backward pass:
-/// - On CPU, scalar loss values are read immediately (zero sync overhead) and backward is skipped
-///   early on non-finite losses.
-/// - On GPU, `backward_and_accumulate` executes immediately without a mid-step host sync barrier
-///   and the packed `[12]` on-device loss tensor is deferred to the end of the accumulation window
-///   for a single batched GPU→CPU readback (fused with `unscale_clip_device_prepare` when no
-///   auxiliary vision batch is due).
-pub(super) enum PendingMicrobatchLoss {
-    Immediate(OmniLossValues, bool),
-    Deferred { packed: Tensor, known_finite: bool },
+crate::pub_enums! {
+    /// Result of one microbatch forward + backward pass:
+    /// - On CPU, scalar loss values are read immediately (zero sync overhead) and backward is skipped
+    ///   early on non-finite losses.
+    /// - On GPU, `backward_and_accumulate` executes immediately without a mid-step host sync barrier
+    ///   and the packed `[12]` on-device loss tensor is deferred to the end of the accumulation window
+    ///   for a single batched GPU→CPU readback (fused with `unscale_clip_device_prepare` when no
+    ///   auxiliary vision batch is due).
+    pub(super) enum PendingMicrobatchLoss { Immediate(OmniLossValues, bool), Deferred { packed: Tensor, known_finite: bool, }, }
 }
 
-/// Finite samples contribute to both the current step and the epoch in arrival order.
-#[derive(Default)]
-pub(super) struct LossSums {
-    sums: [f64; NUM_LOSS_SLOTS],
-    pub(super) finite_samples: u64,
+crate::pub_structs! {
+    /// Finite samples contribute to both the current step and the epoch in arrival order.
+    #[derive(Default)]
+    pub(super) struct LossSums { sums: [f64; NUM_LOSS_SLOTS], pub(super) finite_samples: u64, }
 }
 
 impl LossSums {
-    fn add(&mut self, values: &OmniLossValues, samples: usize) {
-        for (sum, value) in self.sums.iter_mut().zip(values.as_array()) {
-            *sum += value as f64 * samples as f64;
-        }
-    }
-
-    pub(super) fn average(&self, samples: u64) -> OmniLossValues {
-        if self.finite_samples > 0 {
-            let denom = self.finite_samples as f64;
-            OmniLossTensors::values_from_array(&self.sums.map(|s| (s / denom) as f32))
-        } else if samples > 0 {
-            OmniLossTensors::values_from_array(&[f32::NAN; NUM_LOSS_SLOTS])
-        } else {
-            OmniLossValues::default()
-        }
+    crate::short_fns! {
+        fn add(&mut self, values: &OmniLossValues, samples: usize) => { for (sum, value) in self.sums.iter_mut().zip(values.as_array()) { *sum += value as f64 * samples as f64; } };
+        pub(super) fn average(&self, samples: u64) -> OmniLossValues => { if self.finite_samples > 0 { let denom = self.finite_samples as f64; OmniLossTensors::values_from_array(&self.sums.map(|s| (s / denom) as f32)) } else if samples > 0 { OmniLossTensors::values_from_array(&[f32::NAN; NUM_LOSS_SLOTS]) } else { OmniLossValues::default() } };
     }
 }
 
-#[derive(Default)]
-pub(super) struct TrainingLosses {
-    pub(super) epoch: LossSums,
-    pub(super) window: LossSums,
+crate::pub_structs! {
+    #[derive(Default)]
+    pub(super) struct TrainingLosses { pub(super) epoch: LossSums, pub(super) window: LossSums, }
 }
 
 impl TrainingLosses {
     // Auxiliary batches add loss, but do not count the same samples twice.
-    pub(super) fn add(&mut self, loss: &OmniLossValues, n: usize) {
-        self.epoch.add(loss, n);
-        self.window.add(loss, n);
-    }
+    crate::short_fns!(pub(super) fn add(&mut self, loss: &OmniLossValues, n: usize) => { self.epoch.add(loss, n); self.window.add(loss, n); };);
 
     /// Both readback paths must count every finite microbatch in the original order.
     fn resolve_window(
@@ -137,11 +115,7 @@ impl TrainingLosses {
         window_finite
     }
 
-    fn record(&mut self, loss: &OmniLossValues, n: usize) {
-        self.add(loss, n);
-        self.epoch.finite_samples += n as u64;
-        self.window.finite_samples += n as u64;
-    }
+    crate::short_fns!(fn record(&mut self, loss: &OmniLossValues, n: usize) => { self.add(loss, n); self.epoch.finite_samples += n as u64; self.window.finite_samples += n as u64; };);
 }
 
 impl OmniTrainer {
@@ -204,23 +178,9 @@ impl OmniTrainer {
         self.commit_single(pending, n, false)
     }
 
-    fn commit_single(
-        &mut self,
-        pending: PendingMicrobatchLoss,
-        n: usize,
-        world: bool,
-    ) -> Result<OmniLossValues> {
-        let mut losses = TrainingLosses::default();
-        let applied = self.flush_and_apply_window_no_aux(&mut vec![(pending, n)], n, &mut losses)?;
-        let values = losses.window.average(n as u64);
-        if applied && world {
-            self.commit_world_step(&values, false);
-        }
-        Ok(values)
-    }
-
-    pub(super) fn aux_due(&self) -> bool {
-        self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every))
+    crate::short_fns! {
+        fn commit_single( &mut self, pending: PendingMicrobatchLoss, n: usize, world: bool, ) -> Result<OmniLossValues> => { let mut losses = TrainingLosses::default(); let applied = self.flush_and_apply_window_no_aux(&mut vec![(pending, n)], n, &mut losses)?; let values = losses.window.average(n as u64); if applied && world { self.commit_world_step(&values, false); } Ok(values) };
+        pub(super) fn aux_due(&self) -> bool => self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every));
     }
 
     pub(super) fn commit_world_step(&mut self, world_loss: &OmniLossValues, aux_ran: bool) {
@@ -454,16 +414,7 @@ impl OmniTrainer {
         self.finalize_microbatch(det_t, det_known_finite, loss_scale_factor, cpu_vals, gpu_packed)
     }
 
-    fn backward_and_accumulate(&mut self, total: Tensor, loss_scale_factor: f32) -> Result<()> {
-        let mut scaled =
-            if (loss_scale_factor - 1.0).abs() > 1e-7 { total.mul_scalar(loss_scale_factor)? } else { total };
-        if let Some(ref sc) = self.scaler {
-            scaled = scaled.mul_scalar(sc.scale() as f32)?;
-        }
-        let grads = scaled.backward_consuming()?;
-        self.acc.add_owned(grads)?;
-        Ok(())
-    }
+    crate::short_fns!(fn backward_and_accumulate(&mut self, total: Tensor, loss_scale_factor: f32) -> Result<()> => { let mut scaled = if (loss_scale_factor - 1.0).abs() > 1e-7 { total.mul_scalar(loss_scale_factor)? } else { total }; if let Some(ref sc) = self.scaler { scaled = scaled.mul_scalar(sc.scale() as f32)?; } let grads = scaled.backward_consuming()?; self.acc.add_owned(grads)?; Ok(()) };);
 
     fn commit_scaled_optimizer_step(&mut self) -> Result<()> {
         self.schedule.apply(self.optimizer.as_mut());
@@ -486,10 +437,7 @@ impl OmniTrainer {
         Ok(())
     }
 
-    fn inv_scale(&self, window_samples: usize) -> f32 {
-        let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
-        self.scaler.as_ref().map_or(inv_samples, |sc| sc.inv_scale() * inv_samples)
-    }
+    crate::short_fns!(fn inv_scale(&self, window_samples: usize) -> f32 => { let inv_samples = 1.0f32 / (window_samples.max(1) as f32); self.scaler.as_ref().map_or(inv_samples, |sc| sc.inv_scale() * inv_samples) };);
 
     /// Resolve `pending` microbatch losses AND run `unscale_clip` + optimizer update in ONE
     /// single GPU→CPU sync ([`unscale_and_read`]) whenever running on GPU without
@@ -547,36 +495,10 @@ impl OmniTrainer {
         Ok(finite)
     }
 
-    pub(super) fn apply_optimizer_step(
-        &mut self,
-        window_samples: usize,
-        window_finite: bool,
-    ) -> Result<bool> {
-        let (clip, inv_scale) = (self.cfg.grad_clip as f64, self.inv_scale(window_samples));
-
-        let grads_finite = if !window_finite {
-            false
-        } else {
-            match unscale_and_read(&mut self.acc, self.cfg.device, inv_scale, clip, &[])? {
-                Some((_, finite)) => finite,
-                None => self.acc.unscale_clip(inv_scale, clip)?,
-            }
-        };
-
-        self.finish_optimizer_step(window_finite && grads_finite)
-    }
+    crate::short_fns!(pub(super) fn apply_optimizer_step( &mut self, window_samples: usize, window_finite: bool, ) -> Result<bool> => { let (clip, inv_scale) = (self.cfg.grad_clip as f64, self.inv_scale(window_samples)); let grads_finite = if !window_finite { false } else { match unscale_and_read(&mut self.acc, self.cfg.device, inv_scale, clip, &[])? { Some((_, finite)) => finite, None => self.acc.unscale_clip(inv_scale, clip)?, } }; self.finish_optimizer_step(window_finite && grads_finite) };);
 }
 
-pub(super) fn resolve_single_pending(pending: PendingMicrobatchLoss) -> Result<(OmniLossValues, bool)> {
-    match pending {
-        PendingMicrobatchLoss::Immediate(vals, finite) => Ok((vals, finite)),
-        PendingMicrobatchLoss::Deferred { packed, known_finite } => {
-            let vals = OmniLossTensors::download_packed_many(&[packed])?.pop().expect("single packed loss");
-            let finite = known_finite && vals.is_finite();
-            Ok((vals, finite))
-        }
-    }
-}
+crate::short_fns!(pub(super) fn resolve_single_pending(pending: PendingMicrobatchLoss) -> Result<(OmniLossValues, bool)> => { match pending { PendingMicrobatchLoss::Immediate(vals, finite) => Ok((vals, finite)), PendingMicrobatchLoss::Deferred { packed, known_finite } => { let vals = OmniLossTensors::download_packed_many(&[packed])?.pop().expect("single packed loss"); let finite = known_finite && vals.is_finite(); Ok((vals, finite)) } } };);
 
 /// Resolve all pending microbatch losses in an accumulation window with at most ONE packed
 /// GPU→CPU transfer, accumulating finite microbatches into epoch and window sums and returning
@@ -692,10 +614,7 @@ fn upload_vision_slice(
     })
 }
 
-pub(crate) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
-    let (use_u8, frame_elems) = validate_vision_batch(batch, "OmniTrainer VisionOnly")?;
-    upload_vision_slice(batch, use_u8, 0..batch.shape[0] * frame_elems, batch.shape, true, device)
-}
+crate::short_fns!(pub(crate) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> => { let (use_u8, frame_elems) = validate_vision_batch(batch, "OmniTrainer VisionOnly")?; upload_vision_slice(batch, use_u8, 0..batch.shape[0] * frame_elems, batch.shape, true, device) };);
 
 /// Slice a host RGB `[B, C, H, W]` (`[0, 1]` float or `0..=255` `u8`) [`Batch`] into chunks of at
 /// most `max_enc` images on the host before uploading each chunk to `device` and encoding through
@@ -720,21 +639,4 @@ pub(super) fn encode_vision_batch_chunked(
     if chunks.len() == 1 { Ok(chunks.pop().expect("non-empty")) } else { Ok(Tensor::cat(&chunks, 0)?) }
 }
 
-pub(crate) fn validate_dataset_classes(
-    label: &str,
-    ds_classes: &[String],
-    mcfg: &OmniModelConfig,
-) -> Result<()> {
-    ensure_omni!(
-        ds_classes.len() == mcfg.num_classes,
-        "{label} has {} classes ({ds_classes:?}), but model expects num_classes={}",
-        ds_classes.len(),
-        mcfg.num_classes
-    );
-    ensure_omni!(
-        mcfg.class_names.is_empty() || ds_classes == mcfg.class_names.as_slice(),
-        "{label} class order {ds_classes:?} does not match model class_names {:?}",
-        mcfg.class_names
-    );
-    Ok(())
-}
+crate::short_fns!(pub(crate) fn validate_dataset_classes( label: &str, ds_classes: &[String], mcfg: &OmniModelConfig, ) -> Result<()> => { ensure_omni!( ds_classes.len() == mcfg.num_classes, "{label} has {} classes ({ds_classes:?}), but model expects num_classes={}", ds_classes.len(), mcfg.num_classes ); ensure_omni!( mcfg.class_names.is_empty() || ds_classes == mcfg.class_names.as_slice(), "{label} class order {ds_classes:?} does not match model class_names {:?}", mcfg.class_names ); Ok(()) };);

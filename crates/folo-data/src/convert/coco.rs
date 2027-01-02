@@ -53,12 +53,11 @@ crate::data_structs! {
     }
 }
 
-#[derive(Serialize)]
-struct CocoDocument<'a> {
-    info: CocoInfo<'a>,
-    images: &'a [CocoImageEntry],
-    annotations: &'a [CocoAnnotationEntry],
-    categories: &'a [CocoCategoryEntry<'a>],
+crate::pub_structs! {
+    #[derive(Serialize)]
+    struct CocoDocument<'a> {
+        info: CocoInfo<'a>, images: &'a [CocoImageEntry], annotations: &'a [CocoAnnotationEntry], categories: &'a [CocoCategoryEntry<'a>],
+    }
 }
 
 #[derive(Serialize)]
@@ -66,31 +65,16 @@ struct CocoInfo<'a> {
     description: &'a str,
 }
 
-#[derive(Serialize)]
-struct CocoImageEntry {
-    id: u64,
-    file_name: String,
-    width: u32,
-    height: u32,
-}
-
-#[derive(Serialize)]
-struct CocoAnnotationEntry {
-    id: u64,
-    image_id: u64,
-    category_id: u32,
-    bbox: [f64; 4],
-    area: f64,
-    iscrowd: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    score: Option<f32>,
-}
-
-#[derive(Serialize)]
-struct CocoCategoryEntry<'a> {
-    id: u32,
-    name: &'a str,
-    supercategory: &'static str,
+crate::pub_structs! {
+    #[derive(Serialize)]
+    struct CocoImageEntry { id: u64, file_name: String, width: u32, height: u32, }
+    #[derive(Serialize)]
+    struct CocoAnnotationEntry {
+        id: u64, image_id: u64, category_id: u32, bbox: [f64; 4], area: f64, iscrowd: u8,
+        #[serde(skip_serializing_if = "Option::is_none")] score: Option<f32>,
+    }
+    #[derive(Serialize)]
+    struct CocoCategoryEntry<'a> { id: u32, name: &'a str, supercategory: &'static str, }
 }
 
 /// Exports `ds` to `out` as spec-compliant COCO instances JSON (`annotations/instances_<split>.json`).
@@ -216,33 +200,9 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
     })
 }
 
-fn validate_entries(ds: &LoadedDataset, splits: &[Split], image_mode: CocoImageMode) -> Result<()> {
-    validate_common_entries(ds, splits)?;
-    if image_mode == CocoImageMode::Reference {
-        for &split in splits {
-            for e in ds.split(split).entries() {
-                if e.image.to_str().is_none() {
-                    crate::error::bail_cfg!(
-                        "image path is not valid UTF-8 for COCO JSON: {}",
-                        e.image.display()
-                    );
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn sanitize_stem_and_ext(p: &Path) -> (String, String) {
-    let raw = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut stem: String = raw
-        .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() { '_' } else { c })
-        .collect();
-    if stem.is_empty() || stem.chars().all(|c| c == '.') {
-        stem = "image".into();
-    }
-    (stem, clean_ext(p))
+crate::short_fns! {
+    fn validate_entries(ds: &LoadedDataset, splits: &[Split], image_mode: CocoImageMode) -> Result<()> => { validate_common_entries(ds, splits)?; if image_mode == CocoImageMode::Reference { for &split in splits { for e in ds.split(split).entries() { if e.image.to_str().is_none() { crate::error::bail_cfg!( "image path is not valid UTF-8 for COCO JSON: {}", e.image.display() ); } } } } Ok(()) };
+    fn sanitize_stem_and_ext(p: &Path) -> (String, String) => { let raw = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); let mut stem: String = raw .chars() .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() { '_' } else { c }) .collect(); if stem.is_empty() || stem.chars().all(|c| c == '.') { stem = "image".into(); } (stem, clean_ext(p)) };
 }
 
 fn reference_file_name(base: &Path, target: &Path) -> Result<String> {

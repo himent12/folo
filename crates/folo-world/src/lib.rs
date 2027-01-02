@@ -39,10 +39,7 @@
 //!   trainer streaming `folo_api::WorldEvent`.
 //! - [`WorldEvaluator`]: horizon, counterfactual ACS, entity-tracking, and reward/done evaluation.
 
-#[cold]
-fn invalid_message(message: std::fmt::Arguments<'_>) -> WorldError {
-    WorldError::Invalid(std::fmt::format(message))
-}
+crate::short_fns!(#[cold] fn invalid_message(message: std::fmt::Arguments<'_>) -> WorldError => WorldError::Invalid(std::fmt::format(message)););
 
 // Attach the actual dimensions only on failure, borrowing the input once.
 macro_rules! expect_dims {
@@ -102,6 +99,148 @@ macro_rules! impl_display_from_str {
         )+
     };
 }
+
+/// Compact `Default` implementations preserving attributes and exact initializer expressions.
+macro_rules! impl_default {
+    () => {};
+    ($(#[$m:meta])* $ty:ty => { $($body:tt)* }; $($rest:tt)*) => {
+        $(#[$m])*
+        impl Default for $ty {
+            fn default() -> Self { $($body)* }
+        }
+        $crate::impl_default!($($rest)*);
+    };
+    ($(#[$m:meta])* $ty:ty => $body:expr; $($rest:tt)*) => {
+        $(#[$m])*
+        impl Default for $ty {
+            fn default() -> Self { $body }
+        }
+        $crate::impl_default!($($rest)*);
+    };
+}
+
+/// Compact struct definitions preserving every struct and field doc comment, derive list, and attribute.
+macro_rules! pub_structs {
+    () => {};
+    ($(#[$meta:meta])* $svis:vis struct $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_structs!(@fields [$(#[$meta])*] $svis $name [] [] $($body)*);
+        $crate::pub_structs!($($rest)*);
+    };
+    ($(#[$meta:meta])* $svis:vis struct $name:ident < $($rest:tt)*) => {
+        $crate::pub_structs!(@sgen [$(#[$meta])*] [$svis] [$name] [] $($rest)*);
+    };
+    (@sgen $m:tt [$sv:vis] [$n:ident] [$($g:tt)*] > { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_structs!(@fields $m $sv $n [<$($g)*>] [] $($body)*);
+        $crate::pub_structs!($($rest)*);
+    };
+    (@sgen $m:tt $sv:tt $n:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::pub_structs!(@sgen $m $sv $n [$($g)* $t] $($rest)*);
+    };
+    (@fields [$($meta:tt)*] $svis:vis $name:ident [$($g:tt)*] [$($out:tt)*]) => {
+        $($meta)*
+        $svis struct $name $($g)* { $($out)* }
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @opt $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @skip($s:literal) $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default, skip_serializing_if = $s)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @def $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+}
+
+/// Compact enum definitions preserving every enum and variant doc comment, derive list, and attribute.
+macro_rules! pub_enums {
+    () => {};
+    ($(#[$meta:meta])* $svis:vis enum $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_enums!(@v [$(#[$meta])*] $svis $name [] $($body)*);
+        $crate::pub_enums!($($rest)*);
+    };
+    (@v [$($meta:tt)*] $svis:vis $name:ident [$($out:tt)*]) => {
+        $($meta)*
+        $svis enum $name { $($out)* }
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident { $($(#[$fm:meta])* $f:ident: $ft:ty $(=> $fd:literal)?),* $(,)? } $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v { $($(#[doc = $fd])? $(#[$fm])* $f: $ft,)* },] $($($r)*)?);
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident ( $($(#[$fm:meta])* $t:ty),* $(,)? ) $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v($($(#[$fm])* $t),*), ] $($($r)*)?);
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident $(= $disc:expr)? $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v $(= $disc)?,] $($($r)*)?);
+    };
+}
+
+/// Compact one-line function/method definitions preserving doc comments, attributes, generics, and `const`.
+macro_rules! short_fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident < $($rest:tt)*) => {
+        $crate::short_fns!(@cgen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => {
+        $crate::short_fns!(@gen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)*>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)* >>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::short_fns!(@cgen $m $vis $name [$($g)* $t] $($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::short_fns!(@gen $m $vis $name [$($g)* $t] $($rest)*);
+    };
+}
+pub(crate) use {impl_default, pub_enums, pub_structs, short_fns};
 
 pub mod batched_rollout;
 pub mod codec;
@@ -180,60 +319,13 @@ pub(crate) mod test_util {
     use crate::codec::tensor_to_cpu_f32;
     use crate::config::{WorldActionConfig, WorldModelConfig, WorldScale};
 
-    pub(crate) fn tiny_cfg(size: u32, l: usize, num_actions: usize) -> WorldModelConfig {
-        WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [size, size],
-            l,
-            WorldActionConfig::Discrete { num_actions },
-        )
-    }
-
-    pub(crate) fn bits(t: &Tensor) -> Vec<u32> {
-        t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
-    }
-
-    #[track_caller]
-    pub(crate) fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
-        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-        for (i, (a, b)) in
-            tensor_to_cpu_f32(got).unwrap().into_iter().zip(tensor_to_cpu_f32(want).unwrap()).enumerate()
-        {
-            assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() <= atol + rtol * b.abs(),
-                "{label}[{i}]: {a} vs {b} (atol={atol}, rtol={rtol})"
-            );
-        }
-    }
-
-    #[track_caller]
-    pub(crate) fn assert_close_abs_lt(got: &Tensor, want: &Tensor, atol: f32, label: &str) {
-        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-        for (i, (a, b)) in
-            tensor_to_cpu_f32(got).unwrap().into_iter().zip(tensor_to_cpu_f32(want).unwrap()).enumerate()
-        {
-            assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() < atol,
-                "{label}[{i}]: {a} vs {b} (atol={atol})"
-            );
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn test_gpu_device() -> Option<folo_core::Device> {
-        folo_gpu::GpuContext::shared()
-            .ok()
-            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            .and_then(|_| folo_gpu::init().ok())
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn test_gpu_device() -> Option<folo_core::Device> {
-        None
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn test_devices() -> Vec<folo_core::Device> {
-        std::iter::once(folo_core::Device::Cpu).chain(test_gpu_device()).collect()
+    crate::short_fns! {
+        pub(crate) fn tiny_cfg(size: u32, l: usize, num_actions: usize) -> WorldModelConfig => WorldModelConfig::new( WorldScale::TinyTest, [size, size], l, WorldActionConfig::Discrete { num_actions }, );
+        pub(crate) fn bits(t: &Tensor) -> Vec<u32> => t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        #[track_caller] pub(crate) fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) => { assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch"); for (i, (a, b)) in tensor_to_cpu_f32(got).unwrap().into_iter().zip(tensor_to_cpu_f32(want).unwrap()).enumerate() { assert!( a.is_finite() && b.is_finite() && (a - b).abs() <= atol + rtol * b.abs(), "{label}[{i}]: {a} vs {b} (atol={atol}, rtol={rtol})" ); } };
+        #[track_caller] pub(crate) fn assert_close_abs_lt(got: &Tensor, want: &Tensor, atol: f32, label: &str) => { assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch"); for (i, (a, b)) in tensor_to_cpu_f32(got).unwrap().into_iter().zip(tensor_to_cpu_f32(want).unwrap()).enumerate() { assert!( a.is_finite() && b.is_finite() && (a - b).abs() < atol, "{label}[{i}]: {a} vs {b} (atol={atol})" ); } };
+        #[cfg(not(target_arch = "wasm32"))] pub(crate) fn test_gpu_device() -> Option<folo_core::Device> => folo_gpu::GpuContext::shared() .ok() .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok()) .and_then(|_| folo_gpu::init().ok());
+        #[cfg(target_arch = "wasm32")] pub(crate) fn test_gpu_device() -> Option<folo_core::Device> => None;
+        #[cfg(not(target_arch = "wasm32"))] pub(crate) fn test_devices() -> Vec<folo_core::Device> => std::iter::once(folo_core::Device::Cpu).chain(test_gpu_device()).collect();
     }
 }

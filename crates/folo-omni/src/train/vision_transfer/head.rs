@@ -20,14 +20,7 @@ use super::{
 };
 use crate::error::Result;
 
-fn level_stage(level: &str) -> PyramidStage {
-    match level {
-        "p3" => PyramidStage::S8,
-        "p4" => PyramidStage::S16,
-        "p5" => PyramidStage::S32,
-        _ => PyramidStage::Unknown,
-    }
-}
+crate::short_fns!(fn level_stage(level: &str) -> PyramidStage => { match level { "p3" => PyramidStage::S8, "p4" => PyramidStage::S16, "p5" => PyramidStage::S32, _ => PyramidStage::Unknown, } };);
 
 /// Parse a `<root><branch>.<level>.<slot>` prefix supported for `LazyAlignHead` / `OmniDetectHead`.
 fn parse_head_slot<'a>(prefix: &'a str, root: &str) -> Option<(&'a str, &'a str, &'a str)> {

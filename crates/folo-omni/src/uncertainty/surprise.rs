@@ -24,61 +24,13 @@ pub const TELEMETRY_LEN: usize = 9;
 /// `[ema_p3, ema_p4, ema_p5, has_ema, frame_energy_ratio, max_surprise_rel, min_obs_energy_ratio, soft_attenuate]`.
 pub(crate) const RELIABILITY_PARAM_LEN: usize = 8;
 
-/// Fast single-pass mean pixel luminance energy in `[0.0, 1.0]` for an RGB `Image`.
-///
-/// Drops sharply toward `0.0` under camera blackouts and severe low-light degradation while
-/// remaining healthy on clean frames (including scene cuts).
-pub fn image_frame_energy(frame: &Image) -> f32 {
-    if frame.data.is_empty() {
-        return 0.0;
-    }
-    let sum: u64 = frame.data.iter().map(|&b| u64::from(b)).sum();
-    (sum as f64 / (frame.data.len() as f64 * 255.0)) as f32
-}
-
-fn clean_nonneg(v: f32) -> f32 {
-    if v.is_finite() { v.max(0.0) } else { 0.0 }
-}
-
-fn mean_ratio3(num: [f32; 3], den: [f32; 3]) -> f32 {
-    (0..3).map(|i| num[i] / (den[i] + SURPRISE_EPS)).sum::<f32>() / 3.0
-}
-
-pub(super) fn base_uncertainty(
-    obs_energy_ratio: f32,
-    gate_mean: [f32; 3],
-    reliability: f32,
-    abstained_prior: bool,
-    ood_flagged: bool,
-) -> PredictiveUncertainty {
-    PredictiveUncertainty {
-        surprise_l1: 0.0,
-        surprise_rel: 0.0,
-        level_surprise: [0.0; 3],
-        obs_energy_ratio,
-        gate_mean,
-        flow_dispersion: None,
-        future_feat_dispersion: None,
-        reward_std: None,
-        done_entropy: None,
-        done_bald_mi: None,
-        reliability,
-        abstained_prior,
-        ood_flagged,
-    }
-}
-
-/// Construct a [`PredictiveUncertainty`] snapshot for a frame where no prior was active
-/// (for example frame 0 after `reset()` or reflex steps before the first `set_world_prior`).
-pub fn no_prior_uncertainty(obs_energy_ratio: f32) -> PredictiveUncertainty {
-    let ratio = clean_nonneg(obs_energy_ratio);
-    base_uncertainty(ratio, [0.0; 3], ratio.clamp(0.0, 1.0), false, false)
-}
-
-/// Construct a [`PredictiveUncertainty`] snapshot for a reflex step whose cached prior was
-/// auto-abstained because `prior_age_frames > policy.max_prior_age`.
-pub fn stale_prior_uncertainty(obs_energy_ratio: f32) -> PredictiveUncertainty {
-    base_uncertainty(clean_nonneg(obs_energy_ratio), [0.0; 3], 0.0, true, false)
+crate::short_fns! {
+    pub fn image_frame_energy(frame: &Image) -> f32 => { if frame.data.is_empty() { return 0.0; } let sum: u64 = frame.data.iter().map(|&b| u64::from(b)).sum(); (sum as f64 / (frame.data.len() as f64 * 255.0)) as f32 } => "Fast single-pass mean pixel luminance energy in `[0.0, 1.0]` for an RGB `Image`.\n\nDrops sharply toward `0.0` under camera blackouts and severe low-light degradation while\nremaining healthy on clean frames (including scene cuts).";
+    fn clean_nonneg(v: f32) -> f32 => { if v.is_finite() { v.max(0.0) } else { 0.0 } };
+    fn mean_ratio3(num: [f32; 3], den: [f32; 3]) -> f32 => (0..3).map(|i| num[i] / (den[i] + SURPRISE_EPS)).sum::<f32>() / 3.0;
+    pub(super) fn base_uncertainty( obs_energy_ratio: f32, gate_mean: [f32; 3], reliability: f32, abstained_prior: bool, ood_flagged: bool, ) -> PredictiveUncertainty => { PredictiveUncertainty { surprise_l1: 0.0, surprise_rel: 0.0, level_surprise: [0.0; 3], obs_energy_ratio, gate_mean, flow_dispersion: None, future_feat_dispersion: None, reward_std: None, done_entropy: None, done_bald_mi: None, reliability, abstained_prior, ood_flagged, } };
+    pub fn no_prior_uncertainty(obs_energy_ratio: f32) -> PredictiveUncertainty => { let ratio = clean_nonneg(obs_energy_ratio); base_uncertainty(ratio, [0.0; 3], ratio.clamp(0.0, 1.0), false, false) } => "Construct a [`PredictiveUncertainty`] snapshot for a frame where no prior was active\n(for example frame 0 after `reset()` or reflex steps before the first `set_world_prior`).";
+    pub fn stale_prior_uncertainty(obs_energy_ratio: f32) -> PredictiveUncertainty => base_uncertainty(clean_nonneg(obs_energy_ratio), [0.0; 3], 0.0, true, false) => "Construct a [`PredictiveUncertainty`] snapshot for a reflex step whose cached prior was\nauto-abstained because `prior_age_frames > policy.max_prior_age`.";
 }
 
 /// Pure evaluation of surprise, observation energy ratio, OOD/blackout classification, and
@@ -153,37 +105,19 @@ pub fn compute_surprise_and_gating(
     (uncertainty, scale)
 }
 
-/// Running EMA baseline tracker separating sensor blackouts from prior mismatches across
-/// streaming frames in [`crate::TemporalDetectEngine`] and [`crate::OmniReflexRunner`].
-#[derive(Debug, Clone)]
-pub struct SurpriseTracker {
-    ema_obs_norm: Option<[f32; 3]>,
-    ema_frame_energy: Option<f32>,
-    ema_alpha: f32,
+crate::pub_structs! {
+    #[doc = "Running EMA baseline tracker separating sensor blackouts from prior mismatches across\nstreaming frames in [`crate::TemporalDetectEngine`] and [`crate::OmniReflexRunner`]."]
+    #[derive(Debug, Clone)]
+    pub struct SurpriseTracker { ema_obs_norm: Option<[f32; 3]>, ema_frame_energy: Option<f32>, ema_alpha: f32, }
 }
 
-impl Default for SurpriseTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+crate::impl_default!(SurpriseTracker => Self::new(););
 
 impl SurpriseTracker {
-    /// Create a fresh tracker with [`DEFAULT_EMA_ALPHA`].
-    pub fn new() -> Self {
-        Self { ema_obs_norm: None, ema_frame_energy: None, ema_alpha: DEFAULT_EMA_ALPHA }
-    }
-
-    /// Override the EMA smoothing factor `alpha` (clamped into `(0.0, 1.0]`).
-    pub fn with_ema_alpha(mut self, alpha: f32) -> Self {
-        self.ema_alpha = if alpha.is_finite() { alpha.clamp(1e-4, 1.0) } else { DEFAULT_EMA_ALPHA };
-        self
-    }
-
-    /// Clear all running EMA baselines.
-    pub fn reset(&mut self) {
-        self.ema_obs_norm = None;
-        self.ema_frame_energy = None;
+    crate::short_fns! {
+        pub fn new() -> Self => { Self { ema_obs_norm: None, ema_frame_energy: None, ema_alpha: DEFAULT_EMA_ALPHA } } => "Create a fresh tracker with [`DEFAULT_EMA_ALPHA`].";
+        pub fn with_ema_alpha(mut self, alpha: f32) -> Self => { self.ema_alpha = if alpha.is_finite() { alpha.clamp(1e-4, 1.0) } else { DEFAULT_EMA_ALPHA }; self } => "Override the EMA smoothing factor `alpha` (clamped into `(0.0, 1.0]`).";
+        pub fn reset(&mut self) => { self.ema_obs_norm = None; self.ema_frame_energy = None; } => "Clear all running EMA baselines.";
     }
 
     pub_accessors! {
@@ -204,17 +138,7 @@ impl SurpriseTracker {
         }
     }
 
-    /// Seed EMA baselines from frame 0's raw [`OmniNeckFeatures`] and RGB [`Image`].
-    pub fn seed_from_neck_and_image(&mut self, neck: &OmniNeckFeatures, frame: &Image) -> Result<()> {
-        crate::engine::helpers::check_wasm_gpu_readback(
-            neck.n3.device(),
-            "SurpriseTracker::seed_from_neck_and_image",
-        )?;
-        let obs_l1 = neck_obs_l1_host(neck)?;
-        let fe = image_frame_energy(frame);
-        self.seed_from_obs_and_frame(obs_l1, Some(fe));
-        Ok(())
-    }
+    crate::short_fns!(pub fn seed_from_neck_and_image(&mut self, neck: &OmniNeckFeatures, frame: &Image) -> Result<()> => { crate::engine::helpers::check_wasm_gpu_readback( neck.n3.device(), "SurpriseTracker::seed_from_neck_and_image", )?; let obs_l1 = neck_obs_l1_host(neck)?; let fe = image_frame_energy(frame); self.seed_from_obs_and_frame(obs_l1, Some(fe)); Ok(()) } => "Seed EMA baselines from frame 0's raw [`OmniNeckFeatures`] and RGB [`Image`].";);
 
     /// Compute the current frame luminance energy ratio relative to `ema_frame_energy`.
     pub fn frame_energy_ratio(&self, frame_energy: f32) -> f32 {
@@ -296,10 +220,7 @@ impl SurpriseTracker {
         ratio
     }
 
-    /// Update EMA baselines from a healthy no-prior frame using the default `0.25` energy threshold.
-    pub fn observe_no_prior_frame(&mut self, obs_l1: Option<[f32; 3]>, frame_energy: Option<f32>) -> f32 {
-        self.observe_no_prior_frame_with_min_ratio(obs_l1, frame_energy, 0.25)
-    }
+    crate::short_fns!(pub fn observe_no_prior_frame(&mut self, obs_l1: Option<[f32; 3]>, frame_energy: Option<f32>) -> f32 => self.observe_no_prior_frame_with_min_ratio(obs_l1, frame_energy, 0.25) => "Update EMA baselines from a healthy no-prior frame using the default `0.25` energy threshold.";);
 
     /// Decode a 9-float (or 10-float with device-applied scale) telemetry array
     /// `[diff_l1_p3..5, obs_l1_p3..5, gate_p3..5, (optional applied_scale)]`, compute
@@ -350,39 +271,15 @@ impl SurpriseTracker {
         Ok((unc, scale))
     }
 
-    fn update_obs_ema(&mut self, obs_l1: [f32; 3]) {
-        let a = self.ema_alpha;
-        self.ema_obs_norm = Some(match self.ema_obs_norm {
-            Some(prev) => [
-                (1.0 - a) * prev[0] + a * obs_l1[0],
-                (1.0 - a) * prev[1] + a * obs_l1[1],
-                (1.0 - a) * prev[2] + a * obs_l1[2],
-            ],
-            None => obs_l1,
-        });
-    }
-
-    fn update_frame_ema(&mut self, frame_energy: f32) {
-        let a = self.ema_alpha;
-        self.ema_frame_energy = Some(match self.ema_frame_energy {
-            Some(prev) => (1.0 - a) * prev + a * frame_energy,
-            None => frame_energy,
-        });
+    crate::short_fns! {
+        fn update_obs_ema(&mut self, obs_l1: [f32; 3]) => { let a = self.ema_alpha; self.ema_obs_norm = Some(match self.ema_obs_norm { Some(prev) => [ (1.0 - a) * prev[0] + a * obs_l1[0], (1.0 - a) * prev[1] + a * obs_l1[1], (1.0 - a) * prev[2] + a * obs_l1[2], ], None => obs_l1, }); };
+        fn update_frame_ema(&mut self, frame_energy: f32) => { let a = self.ema_alpha; self.ema_frame_energy = Some(match self.ema_frame_energy { Some(prev) => (1.0 - a) * prev + a * frame_energy, None => frame_energy, }); };
     }
 }
 
-/// Compute device-resident `[1, 3]` `F32` neck observation norms `[mean(|n3|), mean(|n4|), mean(|n5|)]`.
-pub(crate) fn neck_obs_l1_device(neck: &OmniNeckFeatures) -> Result<Tensor> {
-    let m3 = neck.n3.to_dtype(DType::F32)?.abs()?.mean_all()?.reshape([1, 1])?;
-    let m4 = neck.n4.to_dtype(DType::F32)?.abs()?.mean_all()?.reshape([1, 1])?;
-    let m5 = neck.n5.to_dtype(DType::F32)?.abs()?.mean_all()?.reshape([1, 1])?;
-    Ok(Tensor::cat(&[m3, m4, m5], 1)?)
-}
-
-/// Compute per-level `mean(|n_l|)` on host (`F32`) in ONE transfer for seeding or no-prior baseline updates.
-pub(crate) fn neck_obs_l1_host(neck: &OmniNeckFeatures) -> Result<[f32; 3]> {
-    let packed = neck_obs_l1_device(neck)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-    Ok([packed[0], packed[1], packed[2]])
+crate::short_fns! {
+    pub(crate) fn neck_obs_l1_device(neck: &OmniNeckFeatures) -> Result<Tensor> => { let m3 = neck.n3.to_dtype(DType::F32)?.abs()?.mean_all()?.reshape([1, 1])?; let m4 = neck.n4.to_dtype(DType::F32)?.abs()?.mean_all()?.reshape([1, 1])?; let m5 = neck.n5.to_dtype(DType::F32)?.abs()?.mean_all()?.reshape([1, 1])?; Ok(Tensor::cat(&[m3, m4, m5], 1)?) } => "Compute device-resident `[1, 3]` `F32` neck observation norms `[mean(|n3|), mean(|n4|), mean(|n5|)]`.";
+    pub(crate) fn neck_obs_l1_host(neck: &OmniNeckFeatures) -> Result<[f32; 3]> => { let packed = neck_obs_l1_device(neck)?.to_device(Device::Cpu)?.to_vec::<f32>()?; Ok([packed[0], packed[1], packed[2]]) } => "Compute per-level `mean(|n_l|)` on host (`F32`) in ONE transfer for seeding or no-prior baseline updates.";
 }
 
 /// Compute the device-resident `[1, 1, 1, 1]` `F32` reliability scale tensor inside a single

@@ -6,58 +6,18 @@ use crate::test_util::{age_file, set_mtime, write_file, write_png};
 use folo_test_support::TestDir;
 use std::time::Duration;
 
-fn settings(cache: &Path) -> Settings {
-    Settings { dir: Some(cache.to_path_buf()), min_files: 1, list: true, now: None }
-}
-fn uncached() -> Settings {
-    Settings { dir: None, min_files: usize::MAX, list: false, now: None }
-}
-fn mtime(path: &Path) -> SystemTime {
-    std::fs::metadata(path).unwrap().modified().unwrap()
-}
-fn age(path: &Path) {
-    age_file(path, 3600);
-}
-fn rewrite_same_mtime(path: &Path, body: &str) {
-    let mt = mtime(path);
-    std::fs::write(path, body).unwrap();
-    set_mtime(path, mt);
-}
-fn png(path: &Path, w: u32, h: u32) {
-    write_png(path, w, h, [90, 120, 30]);
-    age(path);
-}
-fn write(path: &Path, text: &str) {
-    write_file(path, text);
-    age(path);
-}
-#[track_caller]
-fn padded_png(path: &Path, w: u32, h: u32, len: usize) {
-    let mut bytes = Vec::new();
-    image::RgbImage::from_pixel(w, h, image::Rgb([90, 120, 30]))
-        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-        .unwrap();
-    assert!(bytes.len() <= len);
-    bytes.resize(len, 0);
-    std::fs::write(path, bytes).unwrap();
-}
-fn view(d: &LoadedDataset) -> String {
-    format!(
-        "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-        d.format,
-        d.classes,
-        d.train.entries(),
-        d.val.entries(),
-        d.test.entries(),
-        d.report,
-        d.sources
-    )
-}
-fn open_ds(path: &Path, s: Settings) -> LoadedDataset {
-    with_settings(s, || open_with(path, &OpenOptions::default()).unwrap())
-}
-fn open(path: &Path, s: Settings) -> String {
-    view(&open_ds(path, s))
+crate::short_fns! {
+    fn settings(cache: &Path) -> Settings => { Settings { dir: Some(cache.to_path_buf()), min_files: 1, list: true, now: None } };
+    fn uncached() -> Settings => { Settings { dir: None, min_files: usize::MAX, list: false, now: None } };
+    fn mtime(path: &Path) -> SystemTime => std::fs::metadata(path).unwrap().modified().unwrap();
+    fn age(path: &Path) => { age_file(path, 3600); };
+    fn rewrite_same_mtime(path: &Path, body: &str) => { let mt = mtime(path); std::fs::write(path, body).unwrap(); set_mtime(path, mt); };
+    fn png(path: &Path, w: u32, h: u32) => { write_png(path, w, h, [90, 120, 30]); age(path); };
+    fn write(path: &Path, text: &str) => { write_file(path, text); age(path); };
+    #[track_caller] fn padded_png(path: &Path, w: u32, h: u32, len: usize) => { let mut bytes = Vec::new(); image::RgbImage::from_pixel(w, h, image::Rgb([90, 120, 30])) .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png) .unwrap(); assert!(bytes.len() <= len); bytes.resize(len, 0); std::fs::write(path, bytes).unwrap(); };
+    fn view(d: &LoadedDataset) -> String => format!( "{:?} {:?} {:?} {:?} {:?} {:?} {:?}", d.format, d.classes, d.train.entries(), d.val.entries(), d.test.entries(), d.report, d.sources );
+    fn open_ds(path: &Path, s: Settings) -> LoadedDataset => with_settings(s, || open_with(path, &OpenOptions::default()).unwrap());
+    fn open(path: &Path, s: Settings) -> String => view(&open_ds(path, s));
 }
 fn soft_jsonl(score0: &str) -> String {
     format!(
@@ -66,38 +26,19 @@ fn soft_jsonl(score0: &str) -> String {
          {{\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}}\n"
     )
 }
-fn weights_of(ds: &LoadedDataset, name: &str) -> Option<Vec<f32>> {
-    ds.train.entries().iter().find(|en| en.image.file_name().unwrap() == name).unwrap().weights.clone()
-}
+crate::short_fns!(fn weights_of(ds: &LoadedDataset, name: &str) -> Option<Vec<f32>> => ds.train.entries().iter().find(|en| en.image.file_name().unwrap() == name).unwrap().weights.clone(););
 
-struct Env {
-    data: TestDir,
-    cache: TestDir,
+crate::pub_structs! {
+    struct Env { data: TestDir, cache: TestDir, }
 }
 impl Env {
-    fn new(name: &str, make: fn(&Path)) -> Self {
-        let (data, cache) =
-            (TestDir::new(&format!("scan-{name}")), TestDir::new(&format!("scan-{name}-cache")));
-        make(&data);
-        Env { data, cache }
-    }
-    fn plain(&self) -> String {
-        open(&self.data, uncached())
-    }
-    fn cached(&self) -> String {
-        open(&self.data, settings(&self.cache))
-    }
-    fn settings(&self) -> Settings {
-        settings(&self.cache)
-    }
-    fn load_cached(&self) -> LoadedDataset {
-        open_ds(&self.data, self.settings())
-    }
-    #[track_caller]
-    fn assert_changed(&self, prev: &str) -> String {
-        let cur = self.plain();
-        assert!(cur != prev && self.cached() == cur);
-        cur
+    crate::short_fns! {
+        fn new(name: &str, make: fn(&Path)) -> Self => { let (data, cache) = (TestDir::new(&format!("scan-{name}")), TestDir::new(&format!("scan-{name}-cache"))); make(&data); Env { data, cache } };
+        fn plain(&self) -> String => open(&self.data, uncached());
+        fn cached(&self) -> String => open(&self.data, settings(&self.cache));
+        fn settings(&self) -> Settings => settings(&self.cache);
+        fn load_cached(&self) -> LoadedDataset => open_ds(&self.data, self.settings());
+        #[track_caller] fn assert_changed(&self, prev: &str) -> String => { let cur = self.plain(); assert!(cur != prev && self.cached() == cur); cur };
     }
 }
 

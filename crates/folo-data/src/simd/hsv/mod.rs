@@ -23,16 +23,13 @@ const RECIP: [u32; 256] = {
     t
 };
 
-/// Precomputed integer HSV tables, built once per image.
-pub(crate) struct HsvTables {
-    pub shift: i32,
-    pub slut: [u8; 256],
-    pub vlut: [u8; 256],
-    /// True when every saturation entry maps to `0`: every pixel becomes `[vlut[max(r, g, b)]; 3]`.
-    pub zero_sat: bool,
-    /// Saturation and value gains as single multiplies, when both fit.
-    #[cfg(target_arch = "x86_64")]
-    gains: Option<(avx2::Gain, avx2::Gain)>,
+crate::pub_structs! {
+    /// Precomputed integer HSV tables, built once per image.
+    pub(crate) struct HsvTables {
+        pub shift: i32, pub slut: [u8; 256], pub vlut: [u8; 256],
+        pub zero_sat: bool => "True when every saturation entry maps to `0`: every pixel becomes `[vlut[max(r, g, b)]; 3]`.",
+        #[cfg(target_arch = "x86_64")] gains: Option<(avx2::Gain, avx2::Gain)> => "Saturation and value gains as single multiplies, when both fit.",
+    }
 }
 
 impl HsvTables {
@@ -57,11 +54,7 @@ impl HsvTables {
         })
     }
 
-    /// Whether both gains are single multiplies, so that the kernel looks nothing up.
-    #[cfg(all(test, target_arch = "x86_64"))]
-    pub(crate) fn is_fitted(&self) -> bool {
-        self.gains.is_some()
-    }
+    crate::short_fns!(#[cfg(all(test, target_arch = "x86_64"))] pub(crate) fn is_fitted(&self) -> bool => self.gains.is_some() => "Whether both gains are single multiplies, so that the kernel looks nothing up.";);
 
     /// Applies this HSV transform to one pixel (division-free scalar kernel, bit-exact over all 2^24 RGB triples).
     #[inline]
@@ -130,43 +123,10 @@ pub(crate) fn hsv_planar_inplace(r: &mut [u8], g: &mut [u8], b: &mut [u8], t: &H
 /// Pixels that a row passes through the stack at a time.
 const CHUNK: usize = 512;
 
-/// Deinterleaves up to [`CHUNK`] pixels of `src` (mirrored if `flip_lr`) and applies HSV to them.
-#[inline]
-fn hsv_chunk<'b>(
-    src: &[u8],
-    t: &HsvTables,
-    flip_lr: bool,
-    buf: &'b mut [[u8; CHUNK]; 3],
-) -> [&'b mut [u8]; 3] {
-    let n = src.len() / 3;
-    let [r, g, b] = buf.each_mut().map(|p| &mut p[..n]);
-    rgb_to_planar_u8(src, r, g, b, flip_lr);
-    hsv_planar_inplace(r, g, b, t);
-    [r, g, b]
-}
-
-/// Applies HSV in place on one contiguous slice of interleaved RGB pixels (`pixels * 3` bytes).
-#[inline]
-pub(crate) fn hsv_row_inplace(row: &mut [u8], t: &HsvTables) {
-    #[cfg(target_arch = "x86_64")]
-    if super::has_avx2_fma() {
-        let whole = row.len() / 3 * 3;
-        let mut buf = [[0u8; CHUNK]; 3];
-        for px in row[..whole].chunks_mut(CHUNK * 3) {
-            let [r, g, b] = hsv_chunk(px, t, false, &mut buf);
-            super::planar::planar_to_rgb(r, g, b, px);
-        }
-        return;
-    }
-    hsv_row_inplace_scalar(row, t);
-}
-
-/// [`hsv_row_inplace`] pixel by pixel: its reference, and what CPUs without AVX2 and FMA run.
-#[inline]
-pub(crate) fn hsv_row_inplace_scalar(row: &mut [u8], t: &HsvTables) {
-    for px in row.as_chunks_mut::<3>().0.iter_mut() {
-        *px = t.apply_pixel(*px);
-    }
+crate::short_fns! {
+    #[inline] fn hsv_chunk<'b>( src: &[u8], t: &HsvTables, flip_lr: bool, buf: &'b mut [[u8; CHUNK]; 3], ) -> [&'b mut [u8]; 3] => { let n = src.len() / 3; let [r, g, b] = buf.each_mut().map(|p| &mut p[..n]); rgb_to_planar_u8(src, r, g, b, flip_lr); hsv_planar_inplace(r, g, b, t); [r, g, b] } => "Deinterleaves up to [`CHUNK`] pixels of `src` (mirrored if `flip_lr`) and applies HSV to them.";
+    #[inline] pub(crate) fn hsv_row_inplace(row: &mut [u8], t: &HsvTables) => { #[cfg(target_arch = "x86_64")] if super::has_avx2_fma() { let whole = row.len() / 3 * 3; let mut buf = [[0u8; CHUNK]; 3]; for px in row[..whole].chunks_mut(CHUNK * 3) { let [r, g, b] = hsv_chunk(px, t, false, &mut buf); super::planar::planar_to_rgb(r, g, b, px); } return; } hsv_row_inplace_scalar(row, t); } => "Applies HSV in place on one contiguous slice of interleaved RGB pixels (`pixels * 3` bytes).";
+    #[inline] pub(crate) fn hsv_row_inplace_scalar(row: &mut [u8], t: &HsvTables) => { for px in row.as_chunks_mut::<3>().0.iter_mut() { *px = t.apply_pixel(*px); } } => "[`hsv_row_inplace`] pixel by pixel: its reference, and what CPUs without AVX2 and FMA run.";
 }
 
 /// One interleaved RGB row to planar `u8` or `f32 / 255`, with optional HSV and mirroring.

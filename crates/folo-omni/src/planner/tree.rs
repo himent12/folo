@@ -84,12 +84,11 @@ fn evaluate_prefix_tree<M: OmniModel>(
     Ok(out)
 }
 
-/// Depth-first search over action prefixes, visiting leaves in lexicographic order.
-struct PrefixTree<'a, 'b, M: OmniModel> {
-    ctx: &'a mut PlanCtx<'b, M>,
-    num_actions: usize,
-    emit_future: bool,
-    leaves: Vec<OmniTrajectoryAccumulator>,
+crate::pub_structs! {
+    /// Depth-first search over action prefixes, visiting leaves in lexicographic order.
+    struct PrefixTree<'a, 'b, M: OmniModel> {
+        ctx: &'a mut PlanCtx<'b, M>, num_actions: usize, emit_future: bool, leaves: Vec<OmniTrajectoryAccumulator>,
+    }
 }
 
 impl<M: OmniModel> PrefixTree<'_, '_, M> {
@@ -150,15 +149,11 @@ impl<M: OmniModel> PrefixTree<'_, '_, M> {
     }
 }
 
-struct BeamSetup {
-    batch_size: usize,
-    horizon: usize,
-    repeat: usize,
-    prior_weight: f64,
-    discount: f64,
-    need_policy_hints: bool,
-    need_policy_prior: bool,
-    emit_future: bool,
+crate::pub_structs! {
+    struct BeamSetup {
+        batch_size: usize, horizon: usize, repeat: usize, prior_weight: f64, discount: f64, need_policy_hints: bool, need_policy_prior: bool,
+        emit_future: bool,
+    }
 }
 
 impl BeamSetup {
@@ -189,12 +184,10 @@ impl BeamSetup {
     }
 }
 
-struct BeamCtx<'a, 'b, M: OmniModel> {
-    plan: &'a mut PlanCtx<'b, M>,
-    k: usize,
-    setup: BeamSetup,
-    rng: &'a mut Rng,
-    warm_start: Option<&'a [Action]>,
+crate::pub_structs! {
+    struct BeamCtx<'a, 'b, M: OmniModel> {
+        plan: &'a mut PlanCtx<'b, M>, k: usize, setup: BeamSetup, rng: &'a mut Rng, warm_start: Option<&'a [Action]>,
+    }
 }
 
 impl<M: OmniModel> BeamCtx<'_, '_, M> {
@@ -285,55 +278,11 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
         Ok(agg)
     }
 
-    fn finish_beam<T>(
-        &self,
-        best: &BeamEntry<T>,
-        branches_evaluated: usize,
-        imagined_steps: usize,
-    ) -> Result<(OmniPlanReport, OmniWarmStart)> {
-        let res = finalize_plan_report(
-            "BeamSearch",
-            best.actions.clone(),
-            best.ret,
-            best.surv,
-            best.critic_std,
-            best.flow_std,
-            branches_evaluated,
-            imagined_steps,
-            self.plan.config,
-        )?;
-        Ok((res, OmniWarmStart::Beam { nominal: best.actions.clone() }))
-    }
-
-    fn expand_beam_actions<T>(
-        &mut self,
-        is_first_parent: bool,
-        beam: &BeamEntry<T>,
-        h: usize,
-        policy_hint: Option<&Action>,
-    ) -> Vec<Action> {
-        let nominal_hint = is_first_parent.then(|| self.warm_start.and_then(|ws| ws.get(h))).flatten();
-        let std = f64::from(self.plan.config.planner.init_std);
-        expand_beam_actions(
-            self.plan.action_space,
-            self.k,
-            nominal_hint.or(policy_hint),
-            beam.actions.last(),
-            self.rng,
-            |center, noise| (f64::from(center) + std * f64::from(noise)) as f32,
-        )
-    }
-
-    fn prior_bonus(&self, gamma_h: f64, surv: f64, lp: f64) -> f64 {
-        let surv_w = if self.plan.config.planner.survival_weighting { surv } else { 1.0 };
-        gamma_h * surv_w * self.setup.prior_weight * lp
-    }
-
-    fn rank_top_indices(&self, count: usize, score: impl Fn(usize) -> f64) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..count).collect();
-        order.sort_by(|&a, &b| cmp_desc_f64(score(a), score(b)).then_with(|| a.cmp(&b)));
-        order.truncate(self.plan.config.planner.beam_width);
-        order
+    crate::short_fns! {
+        fn finish_beam<T>( &self, best: &BeamEntry<T>, branches_evaluated: usize, imagined_steps: usize, ) -> Result<(OmniPlanReport, OmniWarmStart)> => { let res = finalize_plan_report( "BeamSearch", best.actions.clone(), best.ret, best.surv, best.critic_std, best.flow_std, branches_evaluated, imagined_steps, self.plan.config, )?; Ok((res, OmniWarmStart::Beam { nominal: best.actions.clone() })) };
+        fn expand_beam_actions<T>( &mut self, is_first_parent: bool, beam: &BeamEntry<T>, h: usize, policy_hint: Option<&Action>, ) -> Vec<Action> => { let nominal_hint = is_first_parent.then(|| self.warm_start.and_then(|ws| ws.get(h))).flatten(); let std = f64::from(self.plan.config.planner.init_std); expand_beam_actions( self.plan.action_space, self.k, nominal_hint.or(policy_hint), beam.actions.last(), self.rng, |center, noise| (f64::from(center) + std * f64::from(noise)) as f32, ) };
+        fn prior_bonus(&self, gamma_h: f64, surv: f64, lp: f64) -> f64 => { let surv_w = if self.plan.config.planner.survival_weighting { surv } else { 1.0 }; gamma_h * surv_w * self.setup.prior_weight * lp };
+        fn rank_top_indices(&self, count: usize, score: impl Fn(usize) -> f64) -> Vec<usize> => { let mut order: Vec<usize> = (0..count).collect(); order.sort_by(|&a, &b| cmp_desc_f64(score(a), score(b)).then_with(|| a.cmp(&b))); order.truncate(self.plan.config.planner.beam_width); order };
     }
 
     fn plan_in_place(&mut self) -> Result<(OmniPlanReport, OmniWarmStart)> {
@@ -616,33 +565,16 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
     }
 }
 
-#[derive(Clone)]
-struct BeamEntry<T> {
-    handle: T,
-    actions: Vec<Action>,
-    rep0_ret: f64,
-    rep0_surv: f64,
-    ret: f64,
-    prior_score: f64,
-    surv: f64,
-    critic_std: Option<f64>,
-    flow_std: Option<f64>,
+crate::pub_structs! {
+    #[derive(Clone)]
+    struct BeamEntry<T> {
+        handle: T, actions: Vec<Action>, rep0_ret: f64, rep0_surv: f64, ret: f64, prior_score: f64, surv: f64, critic_std: Option<f64>,
+        flow_std: Option<f64>,
+    }
 }
 
 impl<T> BeamEntry<T> {
-    fn root(handle: T, horizon: usize) -> Self {
-        Self {
-            handle,
-            actions: Vec::with_capacity(horizon),
-            rep0_ret: 0.0,
-            rep0_surv: 1.0,
-            ret: 0.0,
-            prior_score: 0.0,
-            surv: 1.0,
-            critic_std: None,
-            flow_std: None,
-        }
-    }
+    crate::short_fns!(fn root(handle: T, horizon: usize) -> Self => { Self { handle, actions: Vec::with_capacity(horizon), rep0_ret: 0.0, rep0_surv: 1.0, ret: 0.0, prior_score: 0.0, surv: 1.0, critic_std: None, flow_std: None, } };);
 }
 
 /// Batched Beam Search using on-device [`BatchedOmniRolloutEngine::select_branches`] pruning
@@ -659,20 +591,7 @@ pub(super) fn plan_beam<M: OmniModel>(
     if in_place { ctx.plan_in_place() } else { ctx.plan_chunked() }
 }
 
-fn push_action(prefix: &[Action], act: &Action) -> Vec<Action> {
-    let mut seq = Vec::with_capacity(prefix.len() + 1);
-    seq.extend_from_slice(prefix);
-    seq.push(act.clone());
-    seq
-}
-
-fn evaluate_parent_child_log_probs(
-    parent_dist: &OmniPolicyDist,
-    k: usize,
-    actions: &[Action],
-    action_space: &ActionSpace,
-) -> Result<Vec<f64>> {
-    let _ng = no_grad();
-    let lp = parent_dist.repeat_interleave(k)?.log_prob_actions(actions, action_space)?;
-    Ok(crate::engine::to_cpu_f32_vec(&lp)?.into_iter().map(f64::from).collect())
+crate::short_fns! {
+    fn push_action(prefix: &[Action], act: &Action) -> Vec<Action> => { let mut seq = Vec::with_capacity(prefix.len() + 1); seq.extend_from_slice(prefix); seq.push(act.clone()); seq };
+    fn evaluate_parent_child_log_probs( parent_dist: &OmniPolicyDist, k: usize, actions: &[Action], action_space: &ActionSpace, ) -> Result<Vec<f64>> => { let _ng = no_grad(); let lp = parent_dist.repeat_interleave(k)?.log_prob_actions(actions, action_space)?; Ok(crate::engine::to_cpu_f32_vec(&lp)?.into_iter().map(f64::from).collect()) };
 }

@@ -9,21 +9,9 @@ use std::path::{Path, PathBuf};
 /// Sidecar filename at `<dataset_root>/soft_scores.jsonl` written by `make_pseudo_dataset.py --soft-scores`.
 pub(crate) const SOFT_SCORES_FILE: &str = "soft_scores.jsonl";
 
-#[inline]
-pub(crate) fn is_valid_score(v: f32) -> bool {
-    v.is_finite() && v > 0.0 && v <= 1.0
-}
-
-/// Validates one soft confidence score: must be finite in `(0.0, 1.0]` (both before and after `f32` conversion).
-pub(crate) fn validate_score(score: f64, ctx: impl FnOnce() -> String) -> Result<f32> {
-    if !(score.is_finite() && score > 0.0 && score <= 1.0) {
-        bail_fmt!("{}: soft score must be finite in (0.0, 1.0], got {score}", ctx());
-    }
-    let f = score as f32;
-    if !is_valid_score(f) {
-        bail_fmt!("{}: soft score must be finite in (0.0, 1.0] as f32, got {score}", ctx());
-    }
-    Ok(f)
+crate::short_fns! {
+    #[inline] pub(crate) fn is_valid_score(v: f32) -> bool => v.is_finite() && v > 0.0 && v <= 1.0;
+    pub(crate) fn validate_score(score: f64, ctx: impl FnOnce() -> String) -> Result<f32> => { if !(score.is_finite() && score > 0.0 && score <= 1.0) { bail_fmt!("{}: soft score must be finite in (0.0, 1.0], got {score}", ctx()); } let f = score as f32; if !is_valid_score(f) { bail_fmt!("{}: soft score must be finite in (0.0, 1.0] as f32, got {score}", ctx()); } Ok(f) } => "Validates one soft confidence score: must be finite in `(0.0, 1.0]` (both before and after `f32` conversion).";
 }
 
 /// Validates optional per-box weights on an [`super::ImageEntry`] before exporting or packing.
@@ -41,44 +29,28 @@ pub(crate) fn validate_entry_weights(entry: &super::ImageEntry) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize)]
-struct SidecarRow<'a> {
-    file: &'a str,
-    is_pseudo: bool,
-    scores: &'a [f32],
+crate::pub_structs! {
+    #[derive(Serialize)]
+    struct SidecarRow<'a> { file: &'a str, is_pseudo: bool, scores: &'a [f32], }
 }
 
-/// Formats one JSONL row for `<root>/soft_scores.jsonl`.
-pub(crate) fn format_sidecar_row(rel_file: &str, scores: &[f32]) -> Result<String> {
-    let row = SidecarRow { file: rel_file, is_pseudo: scores.iter().any(|&s| s < 1.0), scores };
-    serde_json::to_string(&row).map_err(|e| {
-        DataError::Format(format!("failed to serialize {SOFT_SCORES_FILE} row for {rel_file:?}: {e}"))
-    })
+crate::short_fns!(pub(crate) fn format_sidecar_row(rel_file: &str, scores: &[f32]) -> Result<String> => { let row = SidecarRow { file: rel_file, is_pseudo: scores.iter().any(|&s| s < 1.0), scores }; serde_json::to_string(&row).map_err(|e| { DataError::Format(format!("failed to serialize {SOFT_SCORES_FILE} row for {rel_file:?}: {e}")) }) } => "Formats one JSONL row for `<root>/soft_scores.jsonl`.";);
+
+crate::pub_structs! {
+    #[derive(Deserialize)]
+    struct RawRow { file: String, @def #[allow(dead_code)] is_pseudo: bool, scores: Vec<f64>, }
 }
 
-#[derive(Deserialize)]
-struct RawRow {
-    file: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    is_pseudo: bool,
-    scores: Vec<f64>,
-}
-
-fn normalize_key(raw: &str) -> String {
-    let s = raw.replace('\\', "/");
+crate::short_fns!(fn normalize_key(raw: &str) -> String => { let s = raw.replace('\\', "/");
     let lex = crate::paths::lexical(Path::new(&s));
-    let out = lex.to_string_lossy().replace('\\', "/");
-    out.strip_prefix("./").unwrap_or(&out).to_string()
-}
+    let out = lex.to_string_lossy().replace('\\', "/"); out.strip_prefix("./").unwrap_or(&out).to_string() };);
 
-/// Parsed `<dataset_root>/soft_scores.jsonl` sidecar mapping image paths or basenames to per-box scores.
-#[derive(Clone, Debug)]
-pub(crate) struct SoftScoresSidecar {
-    path: PathBuf,
-    by_rel: HashMap<String, Vec<f32>>,
-    by_name: HashMap<String, Vec<f32>>,
-    ambiguous_names: HashSet<String>,
+crate::pub_structs! {
+    /// Parsed `<dataset_root>/soft_scores.jsonl` sidecar mapping image paths or basenames to per-box scores.
+    #[derive(Clone, Debug)]
+    pub(crate) struct SoftScoresSidecar {
+        path: PathBuf, by_rel: HashMap<String, Vec<f32>>, by_name: HashMap<String, Vec<f32>>, ambiguous_names: HashSet<String>,
+    }
 }
 
 impl SoftScoresSidecar {
@@ -122,13 +94,9 @@ impl SoftScoresSidecar {
         Ok(Some(Self { path, by_rel, by_name, ambiguous_names: HashSet::new() }))
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Registers basenames that appear more than once across the dataset's scanned splits/subdirectories.
-    pub(crate) fn set_ambiguous_names(&mut self, names: HashSet<String>) {
-        self.ambiguous_names = names;
+    crate::short_fns! {
+        pub(crate) fn path(&self) -> &Path => &self.path;
+        pub(crate) fn set_ambiguous_names(&mut self, names: HashSet<String>) => { self.ambiguous_names = names; } => "Registers basenames that appear more than once across the dataset's scanned splits/subdirectories.";
     }
 
     /// Looks up the raw score slice for `image` under `root`.

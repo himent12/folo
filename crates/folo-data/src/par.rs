@@ -14,21 +14,9 @@ thread_local! {
 /// Work (in output bytes) below which kernels never bother with rayon.
 const PAR_THRESHOLD_BYTES: usize = 64 * 1024;
 
-/// Runs `f` with row parallelism disabled on the current thread.
-pub fn serial<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            SERIAL.with(|s| s.set(self.0));
-        }
-    }
-    let _restore = Restore(SERIAL.with(|s| s.replace(true)));
-    f()
-}
-
-/// Whether the current thread is in [`serial`] mode.
-pub fn is_serial() -> bool {
-    SERIAL.with(|s| s.get())
+crate::short_fns! {
+    pub fn serial<R>(f: impl FnOnce() -> R) -> R => { struct Restore(bool); impl Drop for Restore { fn drop(&mut self) { SERIAL.with(|s| s.set(self.0)); } } let _restore = Restore(SERIAL.with(|s| s.replace(true))); f() } => "Runs `f` with row parallelism disabled on the current thread.";
+    pub fn is_serial() -> bool => SERIAL.with(|s| s.get()) => "Whether the current thread is in [`serial`] mode.";
 }
 
 /// Calls `f(y, row)` for each `row_len`-sized chunk of `buf`, in parallel when it is worth it.

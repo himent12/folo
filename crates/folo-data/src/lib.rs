@@ -320,3 +320,145 @@ macro_rules! pub_accessors {
         $crate::pub_accessors!($($rest)*);
     };
 }
+
+/// Compact `Default` implementations preserving attributes and exact initializer expressions.
+macro_rules! impl_default {
+    () => {};
+    ($(#[$m:meta])* $ty:ty => { $($body:tt)* }; $($rest:tt)*) => {
+        $(#[$m])*
+        impl Default for $ty {
+            fn default() -> Self { $($body)* }
+        }
+        $crate::impl_default!($($rest)*);
+    };
+    ($(#[$m:meta])* $ty:ty => $body:expr; $($rest:tt)*) => {
+        $(#[$m])*
+        impl Default for $ty {
+            fn default() -> Self { $body }
+        }
+        $crate::impl_default!($($rest)*);
+    };
+}
+
+/// Compact struct definitions preserving every struct and field doc comment, derive list, and attribute.
+macro_rules! pub_structs {
+    () => {};
+    ($(#[$meta:meta])* $svis:vis struct $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_structs!(@fields [$(#[$meta])*] $svis $name [] [] $($body)*);
+        $crate::pub_structs!($($rest)*);
+    };
+    ($(#[$meta:meta])* $svis:vis struct $name:ident < $($rest:tt)*) => {
+        $crate::pub_structs!(@sgen [$(#[$meta])*] [$svis] [$name] [] $($rest)*);
+    };
+    (@sgen $m:tt [$sv:vis] [$n:ident] [$($g:tt)*] > { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_structs!(@fields $m $sv $n [<$($g)*>] [] $($body)*);
+        $crate::pub_structs!($($rest)*);
+    };
+    (@sgen $m:tt $sv:tt $n:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::pub_structs!(@sgen $m $sv $n [$($g)* $t] $($rest)*);
+    };
+    (@fields [$($meta:tt)*] $svis:vis $name:ident [$($g:tt)*] [$($out:tt)*]) => {
+        $($meta)*
+        $svis struct $name $($g)* { $($out)* }
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @opt $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @skip($s:literal) $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default, skip_serializing_if = $s)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @def $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+}
+
+/// Compact enum definitions preserving every enum and variant doc comment, derive list, and attribute.
+macro_rules! pub_enums {
+    () => {};
+    ($(#[$meta:meta])* $svis:vis enum $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_enums!(@v [$(#[$meta])*] $svis $name [] $($body)*);
+        $crate::pub_enums!($($rest)*);
+    };
+    (@v [$($meta:tt)*] $svis:vis $name:ident [$($out:tt)*]) => {
+        $($meta)*
+        $svis enum $name { $($out)* }
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident { $($(#[$fm:meta])* $f:ident: $ft:ty $(=> $fd:literal)?),* $(,)? } $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v { $($(#[doc = $fd])? $(#[$fm])* $f: $ft,)* },] $($($r)*)?);
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident ( $($(#[$fm:meta])* $t:ty),* $(,)? ) $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v($($(#[$fm])* $t),*), ] $($($r)*)?);
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident $(= $disc:expr)? $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v $(= $disc)?,] $($($r)*)?);
+    };
+}
+
+/// Compact one-line function/method definitions preserving doc comments, attributes, generics, and `const`.
+macro_rules! short_fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident < $($rest:tt)*) => {
+        $crate::short_fns!(@cgen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => {
+        $crate::short_fns!(@gen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)*>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)* >>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::short_fns!(@cgen $m $vis $name [$($g)* $t] $($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::short_fns!(@gen $m $vis $name [$($g)* $t] $($rest)*);
+    };
+}
+pub(crate) use {impl_default, pub_enums, pub_structs, short_fns};

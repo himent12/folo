@@ -8,15 +8,7 @@ use folo_nn::io::FoloFile;
 use super::SrcConvKind;
 use crate::error::{Result, ensure_omni};
 
-fn load_f32(file: &FoloFile, key: &str) -> Result<Tensor> {
-    let t = file.tensor(key)?;
-    ensure_omni!(
-        t.dtype().is_float(),
-        "transfer_from_world_or_vision: expected floating-point tensor for `{key}`, got {}",
-        t.dtype()
-    );
-    Ok(if t.dtype() == DType::F32 { t } else { t.to_dtype(DType::F32)? })
-}
+crate::short_fns!(fn load_f32(file: &FoloFile, key: &str) -> Result<Tensor> => { let t = file.tensor(key)?; ensure_omni!( t.dtype().is_float(), "transfer_from_world_or_vision: expected floating-point tensor for `{key}`, got {}", t.dtype() ); Ok(if t.dtype() == DType::F32 { t } else { t.to_dtype(DType::F32)? }) };);
 
 pub(super) fn materialize_source_conv(
     file: &FoloFile,
@@ -72,13 +64,7 @@ fn fold_with_bn(
     Ok((wf, Some(bf)))
 }
 
-pub(super) fn check_tensor_finite(t_f32: &Tensor, src_label: &str, what: &str) -> Result<()> {
-    ensure_omni!(
-        t_f32.to_vec::<f32>()?.iter().all(|v| v.is_finite()),
-        "transfer_from_world_or_vision: non-finite {what} when folding `{src_label}`"
-    );
-    Ok(())
-}
+crate::short_fns!(pub(super) fn check_tensor_finite(t_f32: &Tensor, src_label: &str, what: &str) -> Result<()> => { ensure_omni!( t_f32.to_vec::<f32>()?.iter().all(|v| v.is_finite()), "transfer_from_world_or_vision: non-finite {what} when folding `{src_label}`" ); Ok(()) };);
 
 pub(super) fn prepare_staged_tensor(
     t_f32: Tensor,
@@ -101,11 +87,7 @@ pub(super) fn prepare_staged_tensor(
     Ok(if cast.device() == dst_device { cast } else { cast.to_device(dst_device)? })
 }
 
-/// Preflight every destination tensor for writability, snapshot originals, and transactionally
-/// copy all staged tensors into their destinations (rolling back every earlier write on error).
-pub(in crate::train) fn commit_staged_tensors(plan: Vec<(String, Tensor, Tensor)>) -> Result<Vec<String>> {
-    commit_staged_tensors_with(plan, |dst, src| dst.copy_from(src))
-}
+crate::short_fns!(pub(in crate::train) fn commit_staged_tensors(plan: Vec<(String, Tensor, Tensor)>) -> Result<Vec<String>> => commit_staged_tensors_with(plan, |dst, src| dst.copy_from(src)) => "Preflight every destination tensor for writability, snapshot originals, and transactionally\ncopy all staged tensors into their destinations (rolling back every earlier write on error).";);
 
 fn commit_staged_tensors_with<F>(plan: Vec<(String, Tensor, Tensor)>, mut write_fn: F) -> Result<Vec<String>>
 where

@@ -27,13 +27,7 @@ crate::data_enums! {
     }
 }
 
-/// Converts raw VOC `<bndbox>` corners `[xmin, ymin, xmax, ymax]` to 0-based continuous pixel edges.
-pub(crate) fn voc_box_to_xyxy([xmin, ymin, xmax, ymax]: [f32; 4], mode: VocCoordMode) -> [f32; 4] {
-    match mode {
-        VocCoordMode::OneBased => [(xmin - 1.0).max(0.0), (ymin - 1.0).max(0.0), xmax, ymax],
-        VocCoordMode::ZeroBased => [xmin, ymin, xmax, ymax],
-    }
-}
+crate::short_fns!(pub(crate) fn voc_box_to_xyxy([xmin, ymin, xmax, ymax]: [f32; 4], mode: VocCoordMode) -> [f32; 4] => { match mode { VocCoordMode::OneBased => [(xmin - 1.0).max(0.0), (ymin - 1.0).max(0.0), xmax, ymax], VocCoordMode::ZeroBased => [xmin, ymin, xmax, ymax], } } => "Converts raw VOC `<bndbox>` corners `[xmin, ymin, xmax, ymax]` to 0-based continuous pixel edges.";);
 
 crate::data_structs! {
     /// Options for [`open_voc_with`].
@@ -104,20 +98,7 @@ pub fn parse_voc_xml(text: &str) -> std::result::Result<VocAnnotation, String> {
     Ok(VocAnnotation { filename, folder, size, objects })
 }
 
-fn parse_size(root: &xml::Element) -> std::result::Result<Option<(u32, u32)>, String> {
-    let Some(size) = root.child("size") else { return Ok(None) };
-    match (
-        size.child_text("width").filter(|s| !s.is_empty()),
-        size.child_text("height").filter(|s| !s.is_empty()),
-    ) {
-        (None, None) => Ok(None),
-        (Some(w), Some(h)) => {
-            let (w, h) = (parse_dim(w, "width")?, parse_dim(h, "height")?);
-            Ok((w > 0 && h > 0).then_some((w, h)))
-        }
-        _ => Err("<size> must provide both <width> and <height>".into()),
-    }
-}
+crate::short_fns!(fn parse_size(root: &xml::Element) -> std::result::Result<Option<(u32, u32)>, String> => { let Some(size) = root.child("size") else { return Ok(None) }; match ( size.child_text("width").filter(|s| !s.is_empty()), size.child_text("height").filter(|s| !s.is_empty()), ) { (None, None) => Ok(None), (Some(w), Some(h)) => { let (w, h) = (parse_dim(w, "width")?, parse_dim(h, "height")?); Ok((w > 0 && h > 0).then_some((w, h))) } _ => Err("<size> must provide both <width> and <height>".into()), } };);
 
 fn parse_dim(s: &str, field: &str) -> std::result::Result<u32, String> {
     if let Ok(v) = s.parse::<u32>() {
@@ -170,14 +151,7 @@ pub fn open_voc_with(path: impl AsRef<Path>, opts: &VocOptions) -> Result<Loaded
     )
 }
 
-pub(crate) fn open_voc(
-    root: &Path,
-    single_xml: Option<&Path>,
-    opts: &OpenOptions,
-    wanted: &[Split],
-) -> Result<LoadedDataset> {
-    open_voc_inner(root, single_xml, opts, wanted, true, VocCoordMode::default())
-}
+crate::short_fns!(pub(crate) fn open_voc( root: &Path, single_xml: Option<&Path>, opts: &OpenOptions, wanted: &[Split], ) -> Result<LoadedDataset> => open_voc_inner(root, single_xml, opts, wanted, true, VocCoordMode::default()););
 
 enum ParsedItem {
     Valid { xml_path: PathBuf, ann: VocAnnotation },
@@ -185,42 +159,14 @@ enum ParsedItem {
     StemOnly { exact_stem: PathBuf, stripped_stem: Option<PathBuf>, raw: String, split_file: PathBuf },
 }
 
-enum Resolved {
-    Cand(Candidate, Vec<PathBuf>),
-    /// `name`: what is left out, see [`super::LeftOut::image`].
-    Issue {
-        name: PathBuf,
-        kind: IssueKind,
-        path: PathBuf,
-        msg: String,
-        skipped_label: bool,
-        sources: Vec<PathBuf>,
-    },
+crate::pub_enums! {
+    enum Resolved {
+        Cand(Candidate, Vec<PathBuf>),
+        Issue { name: PathBuf, kind: IssueKind, path: PathBuf, msg: String, skipped_label: bool, sources: Vec<PathBuf>, } => "`name`: what is left out, see [`super::LeftOut::image`].",
+    }
 }
 
-fn voc_cand(
-    image: PathBuf,
-    boxes: Vec<(u32, [f32; 4])>,
-    declared: Option<(u32, u32)>,
-    broken: Option<(PathBuf, String)>,
-    label: Option<PathBuf>,
-    sources: Vec<PathBuf>,
-) -> Resolved {
-    Resolved::Cand(
-        Candidate {
-            image,
-            labels: LabelSource::PixelBoxes {
-                boxes,
-                weights: None,
-                declared,
-                broken,
-                label,
-                source_kind: "XML",
-            },
-        },
-        sources,
-    )
-}
+crate::short_fns!(fn voc_cand( image: PathBuf, boxes: Vec<(u32, [f32; 4])>, declared: Option<(u32, u32)>, broken: Option<(PathBuf, String)>, label: Option<PathBuf>, sources: Vec<PathBuf>, ) -> Resolved => Resolved::Cand( Candidate { image, labels: LabelSource::PixelBoxes { boxes, weights: None, declared, broken, label, source_kind: "XML", }, }, sources, ););
 
 fn open_voc_inner(
     root: &Path,
@@ -382,16 +328,9 @@ fn open_voc_inner(
     ))
 }
 
-pub(crate) fn read_and_parse_xml(path: &Path) -> std::result::Result<VocAnnotation, String> {
-    let bytes = super::file_log::read_label(path).map_err(|e| format!("cannot read XML: {e}"))?;
-    parse_voc_xml(std::str::from_utf8(&bytes).map_err(|_| "XML file is not valid UTF-8 text".to_string())?)
-}
-
-fn write_bndbox<T: Display>(out: &mut String, xmin: T, ymin: T, xmax: T, ymax: T) {
-    let _ = write!(
-        out,
-        "      <xmin>{xmin}</xmin>\n      <ymin>{ymin}</ymin>\n      <xmax>{xmax}</xmax>\n      <ymax>{ymax}</ymax>\n"
-    );
+crate::short_fns! {
+    pub(crate) fn read_and_parse_xml(path: &Path) -> std::result::Result<VocAnnotation, String> => { let bytes = super::file_log::read_label(path).map_err(|e| format!("cannot read XML: {e}"))?; parse_voc_xml(std::str::from_utf8(&bytes).map_err(|_| "XML file is not valid UTF-8 text".to_string())?) };
+    fn write_bndbox<T: Display>(out: &mut String, xmin: T, ymin: T, xmax: T, ymax: T) => { let _ = write!( out, "      <xmin>{xmin}</xmin>\n      <ymin>{ymin}</ymin>\n      <xmax>{xmax}</xmax>\n      <ymax>{ymax}</ymax>\n" ); };
 }
 
 pub(crate) fn format_voc_xml_with(
@@ -444,13 +383,4 @@ pub(crate) fn format_voc_xml_with(
     out
 }
 
-fn to_one_based_int_span(lo: f32, hi: f32, max_dim: i64) -> (i64, i64) {
-    let (lo64, hi64) = (f64::from(lo), f64::from(hi));
-    if hi64 - lo64 >= 1.0 {
-        let min_i = (lo64.round() as i64).saturating_add(1).clamp(1, max_dim);
-        (min_i, (hi64.round() as i64).clamp(min_i, max_dim))
-    } else {
-        let p = ((lo64 + 0.5 * (hi64 - lo64)).floor() as i64).saturating_add(1).clamp(1, max_dim);
-        (p, p)
-    }
-}
+crate::short_fns!(fn to_one_based_int_span(lo: f32, hi: f32, max_dim: i64) -> (i64, i64) => { let (lo64, hi64) = (f64::from(lo), f64::from(hi)); if hi64 - lo64 >= 1.0 { let min_i = (lo64.round() as i64).saturating_add(1).clamp(1, max_dim); (min_i, (hi64.round() as i64).clamp(min_i, max_dim)) } else { let p = ((lo64 + 0.5 * (hi64 - lo64)).floor() as i64).saturating_add(1).clamp(1, max_dim); (p, p) } };);

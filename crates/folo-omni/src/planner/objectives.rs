@@ -17,26 +17,25 @@ enum CompiledObjective {
     KeepVisible { class_id: u32, bonus: f64 },
 }
 
-/// Validated, pre-compiled scorer for a list of [`OmniPlanObjective`]s.
-///
-/// Resolves all class names to integer class IDs upfront and scores each imagined branch
-/// deterministically in `f64` (zero `libm` calls beyond standard `f64::sqrt`):
-///
-/// - [`OmniPlanObjective::NeuralReward`]: `weight * reward`
-/// - [`OmniPlanObjective::Approach`]: highest-score actor box & nearest target box in normalized
-///   `[0, 1]` centers; rewards `weight * (1.0 - dist / SQRT_2)` in `[0, weight]` (`0.0` if absent)
-/// - [`OmniPlanObjective::Avoid`]: for every detected hazard within `min_dist_norm` of the actor,
-///   adds `-|penalty| * ((min_dist_norm - dist) / min_dist_norm)`
-/// - [`OmniPlanObjective::AlignAxis`]: rewards `weight * (1.0 - |actor_coord - target_coord|)`
-///   along `X` or `Y` (`0.0` if absent)
-/// - [`OmniPlanObjective::KeepVisible`]: adds `bonus` if at least one instance of `class_name` is
-///   detected
-#[derive(Debug, Clone)]
-pub struct ObjectAwareBranchScorer {
-    objectives: Vec<OmniPlanObjective>,
-    compiled: Vec<CompiledObjective>,
-    needs_detections: bool,
-    uses_neural_reward: bool,
+crate::pub_structs! {
+    /// Validated, pre-compiled scorer for a list of [`OmniPlanObjective`]s.
+    ///
+    /// Resolves all class names to integer class IDs upfront and scores each imagined branch
+    /// deterministically in `f64` (zero `libm` calls beyond standard `f64::sqrt`):
+    ///
+    /// - [`OmniPlanObjective::NeuralReward`]: `weight * reward`
+    /// - [`OmniPlanObjective::Approach`]: highest-score actor box & nearest target box in normalized
+    ///   `[0, 1]` centers; rewards `weight * (1.0 - dist / SQRT_2)` in `[0, weight]` (`0.0` if absent)
+    /// - [`OmniPlanObjective::Avoid`]: for every detected hazard within `min_dist_norm` of the actor,
+    ///   adds `-|penalty| * ((min_dist_norm - dist) / min_dist_norm)`
+    /// - [`OmniPlanObjective::AlignAxis`]: rewards `weight * (1.0 - |actor_coord - target_coord|)`
+    ///   along `X` or `Y` (`0.0` if absent)
+    /// - [`OmniPlanObjective::KeepVisible`]: adds `bonus` if at least one instance of `class_name` is
+    ///   detected
+    #[derive(Debug, Clone)]
+    pub struct ObjectAwareBranchScorer {
+        objectives: Vec<OmniPlanObjective>, compiled: Vec<CompiledObjective>, needs_detections: bool, uses_neural_reward: bool,
+    }
 }
 
 impl ObjectAwareBranchScorer {
@@ -122,11 +121,7 @@ impl ObjectAwareBranchScorer {
         Ok(Self { objectives, compiled, needs_detections, uses_neural_reward })
     }
 
-    /// Construct and validate a scorer using `model.config().class_names` and `num_classes`.
-    pub fn for_model(objectives: Vec<OmniPlanObjective>, model: &FoloOmniModel) -> Result<Self> {
-        let cfg = model.config();
-        Self::new(objectives, &cfg.class_names, cfg.num_classes)
-    }
+    crate::short_fns!(pub fn for_model(objectives: Vec<OmniPlanObjective>, model: &FoloOmniModel) -> Result<Self> => { let cfg = model.config(); Self::new(objectives, &cfg.class_names, cfg.num_classes) } => "Construct and validate a scorer using `model.config().class_names` and `num_classes`.";);
 
     pub_accessors! {
         ref objectives => objectives : [OmniPlanObjective] = "Active list of [`OmniPlanObjective`]s.";
@@ -141,10 +136,7 @@ impl ObjectAwareBranchScorer {
         copy uses_neural_reward => uses_neural_reward : bool;
     }
 
-    /// Score a single branch's `(detections, image_hw = [height_px, width_px], reward)` in `f64`.
-    pub fn score_branch(&self, detections: &[Detection], image_hw: [usize; 2], reward: f32) -> Result<f64> {
-        self.score_branch_with_reliability(detections, image_hw, reward, 1.0, false)
-    }
+    crate::short_fns!(pub fn score_branch(&self, detections: &[Detection], image_hw: [usize; 2], reward: f32) -> Result<f64> => self.score_branch_with_reliability(detections, image_hw, reward, 1.0, false) => "Score a single branch's `(detections, image_hw = [height_px, width_px], reward)` in `f64`.";);
 
     /// Score a single branch with risk-averse horizon reliability attenuation (`reliability` in
     /// `[0.0, 1.0]`) and optional detection-confidence weighting (`confidence_weighted`).
@@ -241,15 +233,7 @@ impl ObjectAwareBranchScorer {
         Ok(total)
     }
 
-    /// Score all `B` branches in a batch in `f64`.
-    pub fn score_batch(
-        &self,
-        branch_detections: Option<&[Vec<Detection>]>,
-        image_hw: [usize; 2],
-        rewards: &[f32],
-    ) -> Result<Vec<f64>> {
-        self.score_batch_with_reliability(branch_detections, image_hw, rewards, 1.0, false)
-    }
+    crate::short_fns!(pub fn score_batch( &self, branch_detections: Option<&[Vec<Detection>]>, image_hw: [usize; 2], rewards: &[f32], ) -> Result<Vec<f64>> => self.score_batch_with_reliability(branch_detections, image_hw, rewards, 1.0, false) => "Score all `B` branches in a batch in `f64`.";);
 
     /// Score all `B` branches in a batch in `f64` with explicit horizon `reliability` attenuation
     /// and optional detection-confidence weighting (`confidence_weighted`).
@@ -318,36 +302,10 @@ fn resolve_class_id(
     );
 }
 
-#[inline]
-fn bbox_is_finite(b: &folo_vision::boxes::Xyxy) -> bool {
-    b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
-}
-
-#[inline]
-fn normalized_center(det: &Detection, inv_w: f64, inv_h: f64) -> Option<(f64, f64)> {
-    if !det.score.is_finite() || !bbox_is_finite(&det.bbox) {
-        return None;
-    }
-    let cx = (0.5 * (f64::from(det.bbox.x1) + f64::from(det.bbox.x2)) * inv_w).clamp(0.0, 1.0);
-    let cy = (0.5 * (f64::from(det.bbox.y1) + f64::from(det.bbox.y2)) * inv_h).clamp(0.0, 1.0);
-    Some((cx, cy))
-}
-
-fn matching_centers(
-    detections: &[Detection],
-    class_id: u32,
-    skip_same_class: Option<(u32, usize)>,
-    inv_w: f64,
-    inv_h: f64,
-) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
-    detections.iter().enumerate().filter_map(move |(idx, det)| {
-        if det.class != class_id || skip_same_class.is_some_and(|(aid, aidx)| class_id == aid && idx == aidx)
-        {
-            return None;
-        }
-        let (cx, cy) = normalized_center(det, inv_w, inv_h)?;
-        Some((cx, cy, f64::from(det.score).clamp(0.0, 1.0)))
-    })
+crate::short_fns! {
+    #[inline] fn bbox_is_finite(b: &folo_vision::boxes::Xyxy) -> bool => b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite();
+    #[inline] fn normalized_center(det: &Detection, inv_w: f64, inv_h: f64) -> Option<(f64, f64)> => { if !det.score.is_finite() || !bbox_is_finite(&det.bbox) { return None; } let cx = (0.5 * (f64::from(det.bbox.x1) + f64::from(det.bbox.x2)) * inv_w).clamp(0.0, 1.0); let cy = (0.5 * (f64::from(det.bbox.y1) + f64::from(det.bbox.y2)) * inv_h).clamp(0.0, 1.0); Some((cx, cy)) };
+    fn matching_centers( detections: &[Detection], class_id: u32, skip_same_class: Option<(u32, usize)>, inv_w: f64, inv_h: f64, ) -> impl Iterator<Item = (f64, f64, f64)> + '_ => detections.iter().enumerate().filter_map(move |(idx, det)| { if det.class != class_id || skip_same_class.is_some_and(|(aid, aidx)| class_id == aid && idx == aidx) { return None; } let (cx, cy) = normalized_center(det, inv_w, inv_h)?; Some((cx, cy, f64::from(det.score).clamp(0.0, 1.0))) });
 }
 
 fn best_actor_center(
@@ -371,11 +329,7 @@ fn best_actor_center(
     best.map(|(idx, score, cx, cy)| (idx, cx, cy, f64::from(score).clamp(0.0, 1.0)))
 }
 
-#[inline]
-fn dist_2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    let (dx, dy) = (ax - bx, ay - by);
-    (dx * dx + dy * dy).sqrt()
-}
+crate::short_fns!(#[inline] fn dist_2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 => { let (dx, dy) = (ax - bx, ay - by); (dx * dx + dy * dy).sqrt() };);
 
 /// Find the best actor and nearest target detection in normalized `[0, 1]` coordinates.
 fn actor_and_nearest(

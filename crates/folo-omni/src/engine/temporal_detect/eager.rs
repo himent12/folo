@@ -18,16 +18,7 @@ use super::super::rollout::OmniRolloutState;
 use super::super::{OmniModel, delta_n3_or_zeros};
 use super::{PriorStepOut, TemporalDetectEngine, TemporalDetectOutput};
 
-pub(super) fn encode_neck_and_scene(
-    omni: &FoloOmniModel,
-    frame_latent: &Tensor,
-) -> Result<(OmniNeckFeatures, Tensor)> {
-    let pyr = omni.encoder.forward_neck_inputs(frame_latent)?;
-    let neck_raw = omni.neck.forward_from_inputs(&pyr)?;
-    let scene_vec = pyr.scene_vec;
-    drop((pyr.s2, pyr.p3, pyr.p4, pyr.p5));
-    Ok((neck_raw, scene_vec))
-}
+crate::short_fns!(pub(super) fn encode_neck_and_scene( omni: &FoloOmniModel, frame_latent: &Tensor, ) -> Result<(OmniNeckFeatures, Tensor)> => { let pyr = omni.encoder.forward_neck_inputs(frame_latent)?; let neck_raw = omni.neck.forward_from_inputs(&pyr)?; let scene_vec = pyr.scene_vec; drop((pyr.s2, pyr.p3, pyr.p4, pyr.p5)); Ok((neck_raw, scene_vec)) };);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_prepared_prior_from_neck(

@@ -42,18 +42,7 @@ folo_data::data_structs! {
 }
 
 impl OcclusionPersistenceConfig {
-    /// Validate horizon list, episode count, and NMS settings.
-    pub fn validate(&self) -> Result<()> {
-        const C: &str = "OcclusionPersistenceConfig";
-        ensure_omni!(!self.horizons.is_empty(), "{C}: horizons must be non-empty");
-        for (i, &h) in self.horizons.iter().enumerate() {
-            ensure_omni!(h >= 1, "{C}: horizons[{i}] must be >= 1, got {h}");
-        }
-        check_ge1(C, "episodes", self.episodes)?;
-        check_prob_f32(C, "nms.conf", self.nms.conf)?;
-        check_prob_f32(C, "nms.iou", self.nms.iou)?;
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { const C: &str = "OcclusionPersistenceConfig"; ensure_omni!(!self.horizons.is_empty(), "{C}: horizons must be non-empty"); for (i, &h) in self.horizons.iter().enumerate() { ensure_omni!(h >= 1, "{C}: horizons[{i}] must be >= 1, got {h}"); } check_ge1(C, "episodes", self.episodes)?; check_prob_f32(C, "nms.conf", self.nms.conf)?; check_prob_f32(C, "nms.iou", self.nms.iou)?; Ok(()) } => "Validate horizon list, episode count, and NMS settings.";);
 }
 
 folo_data::data_structs! {
@@ -71,81 +60,16 @@ folo_data::data_structs! {
     }
 }
 
-fn mask_image_rect(img: &Image, rect: [usize; 4]) -> Image {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let (x0, y0, x1, y1) = (rect[0].min(w), rect[1].min(h), rect[2].min(w), rect[3].min(h));
-    let mut data = img.data.clone();
-    for py in y0..y1 {
-        let row_start = (py * w + x0) * 3;
-        let row_end = (py * w + x1) * 3;
-        data[row_start..row_end].fill(0u8);
-    }
-    Image { width: img.width, height: img.height, data }
-}
-
-fn box_to_xyxy(fb: &FrameBox, w: u32, h: u32) -> Xyxy {
-    let (fw, fh) = (w as f32, h as f32);
-    Xyxy::new(
-        ((fb.cx - fb.w * 0.5) * fw).clamp(0.0, fw),
-        ((fb.cy - fb.h * 0.5) * fh).clamp(0.0, fh),
-        ((fb.cx + fb.w * 0.5) * fw).clamp(0.0, fw),
-        ((fb.cy + fb.h * 0.5) * fh).clamp(0.0, fh),
-    )
-}
-
-fn is_valid_target_box(fb: &FrameBox, h: usize, w: usize, num_classes: usize) -> bool {
-    (fb.class_id as usize) < num_classes && frame_box_to_occlusion_rect(fb, h, w, 2.0).is_some()
-}
-
-fn track_box_on_frame(
-    prev: &FrameBox,
-    frame_boxes: &[FrameBox],
-    h: usize,
-    w: usize,
-    num_classes: usize,
-) -> Option<FrameBox> {
-    frame_boxes
-        .iter()
-        .filter(|fb| fb.class_id == prev.class_id && is_valid_target_box(fb, h, w, num_classes))
-        .min_by(|a, b| {
-            let da = (a.cx - prev.cx).powi(2) + (a.cy - prev.cy).powi(2);
-            let db = (b.cx - prev.cx).powi(2) + (b.cy - prev.cy).powi(2);
-            da.total_cmp(&db)
-        })
-        .copied()
-}
-
-fn extract_action(space: &ActionSpace, trans: &EpisodeTransitions, step: usize) -> Option<Action> {
-    match space {
-        ActionSpace::Discrete { .. } => trans.actions_discrete.get(step).copied().map(Action::Discrete),
-        ActionSpace::Continuous { dim, .. } => {
-            let start = step.checked_mul(*dim)?;
-            let end = start.checked_add(*dim)?;
-            if end <= trans.actions_continuous.len() {
-                Some(Action::Continuous(trans.actions_continuous[start..end].to_vec()))
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn matched_target(dets: &[Detection], gt_class: u32, gt_xyxy: &Xyxy) -> bool {
-    dets.iter().any(|d| d.class == gt_class && iou(&d.bbox, gt_xyxy, IouKind::Iou) >= 0.5)
-}
-
-fn l2_norm_f64(vals: &[f32]) -> f64 {
-    vals.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt()
-}
-
-fn diff_l2_norm_f64(a: &[f32], b: &[f32]) -> f64 {
-    a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum::<f64>().sqrt()
-}
-
-fn box_fully_inside(b: &Xyxy, rect: [usize; 4]) -> bool {
-    let (rx0, ry0, rx1, ry1) = (rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32);
-    b.x2 > b.x1 && b.y2 > b.y1 && b.x1 >= rx0 && b.y1 >= ry0 && b.x2 <= rx1 && b.y2 <= ry1
+crate::short_fns! {
+    fn mask_image_rect(img: &Image, rect: [usize; 4]) -> Image => { let w = img.width as usize; let h = img.height as usize; let (x0, y0, x1, y1) = (rect[0].min(w), rect[1].min(h), rect[2].min(w), rect[3].min(h)); let mut data = img.data.clone(); for py in y0..y1 { let row_start = (py * w + x0) * 3; let row_end = (py * w + x1) * 3; data[row_start..row_end].fill(0u8); } Image { width: img.width, height: img.height, data } };
+    fn box_to_xyxy(fb: &FrameBox, w: u32, h: u32) -> Xyxy => { let (fw, fh) = (w as f32, h as f32); Xyxy::new( ((fb.cx - fb.w * 0.5) * fw).clamp(0.0, fw), ((fb.cy - fb.h * 0.5) * fh).clamp(0.0, fh), ((fb.cx + fb.w * 0.5) * fw).clamp(0.0, fw), ((fb.cy + fb.h * 0.5) * fh).clamp(0.0, fh), ) };
+    fn is_valid_target_box(fb: &FrameBox, h: usize, w: usize, num_classes: usize) -> bool => (fb.class_id as usize) < num_classes && frame_box_to_occlusion_rect(fb, h, w, 2.0).is_some();
+    fn track_box_on_frame( prev: &FrameBox, frame_boxes: &[FrameBox], h: usize, w: usize, num_classes: usize, ) -> Option<FrameBox> => frame_boxes .iter() .filter(|fb| fb.class_id == prev.class_id && is_valid_target_box(fb, h, w, num_classes)) .min_by(|a, b| { let da = (a.cx - prev.cx).powi(2) + (a.cy - prev.cy).powi(2); let db = (b.cx - prev.cx).powi(2) + (b.cy - prev.cy).powi(2); da.total_cmp(&db) }) .copied();
+    fn extract_action(space: &ActionSpace, trans: &EpisodeTransitions, step: usize) -> Option<Action> => { match space { ActionSpace::Discrete { .. } => trans.actions_discrete.get(step).copied().map(Action::Discrete), ActionSpace::Continuous { dim, .. } => { let start = step.checked_mul(*dim)?; let end = start.checked_add(*dim)?; if end <= trans.actions_continuous.len() { Some(Action::Continuous(trans.actions_continuous[start..end].to_vec())) } else { None } } } };
+    fn matched_target(dets: &[Detection], gt_class: u32, gt_xyxy: &Xyxy) -> bool => dets.iter().any(|d| d.class == gt_class && iou(&d.bbox, gt_xyxy, IouKind::Iou) >= 0.5);
+    fn l2_norm_f64(vals: &[f32]) -> f64 => vals.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
+    fn diff_l2_norm_f64(a: &[f32], b: &[f32]) -> f64 => a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum::<f64>().sqrt();
+    fn box_fully_inside(b: &Xyxy, rect: [usize; 4]) -> bool => { let (rx0, ry0, rx1, ry1) = (rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32); b.x2 > b.x1 && b.y2 > b.y1 && b.x1 >= rx0 && b.y1 >= ry0 && b.x2 <= rx1 && b.y2 <= ry1 };
 }
 
 /// Choose a fixed full-height static occluder rectangle independent of per-frame target shape/motion
@@ -167,28 +91,16 @@ fn choose_static_occluder_rect(cue_xyxy: &Xyxy, w: usize, h: usize) -> [usize; 4
     [0, 0, w, h]
 }
 
-struct ReappearProbe {
-    img: Image,
-    action: Option<Action>,
-    gt_xyxy: Xyxy,
-    gt_class: u32,
-}
-
-struct GapFrameStep {
-    occ_img: Image,
-    clean_img: Image,
-    action: Option<Action>,
-    gt_xyxy: Xyxy,
-    gt_class: u32,
-    fully_covered: bool,
-    reappear: Option<ReappearProbe>,
-    next_action: Option<Action>,
+crate::pub_structs! {
+    struct ReappearProbe { img: Image, action: Option<Action>, gt_xyxy: Xyxy, gt_class: u32, }
+    struct GapFrameStep {
+        occ_img: Image, clean_img: Image, action: Option<Action>, gt_xyxy: Xyxy, gt_class: u32, fully_covered: bool,
+        reappear: Option<ReappearProbe>, next_action: Option<Action>,
+    }
 }
 
 impl GapFrameStep {
-    fn probe_action(&self) -> Option<&Action> {
-        self.reappear.as_ref().map_or(self.next_action.as_ref(), |r| r.action.as_ref())
-    }
+    crate::short_fns!(fn probe_action(&self) -> Option<&Action> => self.reappear.as_ref().map_or(self.next_action.as_ref(), |r| r.action.as_ref()););
 }
 
 /// Evaluate multi-horizon object persistence under sustained occlusion on pixel-space

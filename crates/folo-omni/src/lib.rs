@@ -32,6 +32,148 @@ macro_rules! expect_dims {
     }};
 }
 
+/// Compact `Default` implementations preserving attributes and exact initializer expressions.
+macro_rules! impl_default {
+    () => {};
+    ($(#[$m:meta])* $ty:ty => { $($body:tt)* }; $($rest:tt)*) => {
+        $(#[$m])*
+        impl Default for $ty {
+            fn default() -> Self { $($body)* }
+        }
+        $crate::impl_default!($($rest)*);
+    };
+    ($(#[$m:meta])* $ty:ty => $body:expr; $($rest:tt)*) => {
+        $(#[$m])*
+        impl Default for $ty {
+            fn default() -> Self { $body }
+        }
+        $crate::impl_default!($($rest)*);
+    };
+}
+
+/// Compact struct definitions preserving every struct and field doc comment, derive list, and attribute.
+macro_rules! pub_structs {
+    () => {};
+    ($(#[$meta:meta])* $svis:vis struct $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_structs!(@fields [$(#[$meta])*] $svis $name [] [] $($body)*);
+        $crate::pub_structs!($($rest)*);
+    };
+    ($(#[$meta:meta])* $svis:vis struct $name:ident < $($rest:tt)*) => {
+        $crate::pub_structs!(@sgen [$(#[$meta])*] [$svis] [$name] [] $($rest)*);
+    };
+    (@sgen $m:tt [$sv:vis] [$n:ident] [$($g:tt)*] > { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_structs!(@fields $m $sv $n [<$($g)*>] [] $($body)*);
+        $crate::pub_structs!($($rest)*);
+    };
+    (@sgen $m:tt $sv:tt $n:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::pub_structs!(@sgen $m $sv $n [$($g)* $t] $($rest)*);
+    };
+    (@fields [$($meta:tt)*] $svis:vis $name:ident [$($g:tt)*] [$($out:tt)*]) => {
+        $($meta)*
+        $svis struct $name $($g)* { $($out)* }
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @opt $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @skip($s:literal) $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default, skip_serializing_if = $s)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @def $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? #[serde(default)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[doc = $d])? $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+}
+
+/// Compact enum definitions preserving every enum and variant doc comment, derive list, and attribute.
+macro_rules! pub_enums {
+    () => {};
+    ($(#[$meta:meta])* $svis:vis enum $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_enums!(@v [$(#[$meta])*] $svis $name [] $($body)*);
+        $crate::pub_enums!($($rest)*);
+    };
+    (@v [$($meta:tt)*] $svis:vis $name:ident [$($out:tt)*]) => {
+        $($meta)*
+        $svis enum $name { $($out)* }
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident { $($(#[$fm:meta])* $f:ident: $ft:ty $(=> $fd:literal)?),* $(,)? } $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v { $($(#[doc = $fd])? $(#[$fm])* $f: $ft,)* },] $($($r)*)?);
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident ( $($(#[$fm:meta])* $t:ty),* $(,)? ) $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v($($(#[$fm])* $t),*), ] $($($r)*)?);
+    };
+    (@v $m:tt $sv:vis $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident $(= $disc:expr)? $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        $crate::pub_enums!(@v $m $sv $n [$($o)* $(#[doc = $d])? $(#[$vm])* $v $(= $disc)?,] $($($r)*)?);
+    };
+}
+
+/// Compact one-line function/method definitions preserving doc comments, attributes, generics, and `const`.
+macro_rules! short_fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident < $($rest:tt)*) => {
+        $crate::short_fns!(@cgen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => {
+        $crate::short_fns!(@gen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)*>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)* >>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis const fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@cgen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::short_fns!(@cgen $m $vis $name [$($g)* $t] $($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => { $($body:tt)* } $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $($body)* }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::short_fns!(@gen $m $vis $name [$($g)* $t] $($rest)*);
+    };
+}
+pub(crate) use {impl_default, pub_enums, pub_structs, short_fns};
+
 pub mod config;
 pub mod engine;
 pub mod error;
@@ -139,16 +281,9 @@ pub(crate) mod test_util {
 
     use crate::{FoloOmniModel, OmniModelConfig, OmniScale};
 
-    pub fn gpu_ctx() -> Option<(Device, folo_gpu::GpuContext)> {
-        let ctx = folo_gpu::GpuContext::shared().ok()?;
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return None;
-        }
-        Some((folo_gpu::init().ok()?, ctx))
-    }
-
-    pub fn gpu() -> Option<Device> {
-        gpu_ctx().map(|(d, _)| d)
+    crate::short_fns! {
+        pub fn gpu_ctx() -> Option<(Device, folo_gpu::GpuContext)> => { let ctx = folo_gpu::GpuContext::shared().ok()?; if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() { return None; } Some((folo_gpu::init().ok()?, ctx)) };
+        pub fn gpu() -> Option<Device> => gpu_ctx().map(|(d, _)| d);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -173,75 +308,14 @@ pub(crate) mod test_util {
         Some((dev, ctx))
     }
 
-    pub fn to_cpu_f32(t: &Tensor) -> Vec<f32> {
-        t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
-    }
-
-    pub fn tensor_bits(t: &Tensor) -> Vec<u32> {
-        to_cpu_f32(t).into_iter().map(f32::to_bits).collect()
-    }
-
-    pub fn sq_mean_sum(ts: &[&Tensor]) -> Tensor {
-        ts.iter()
-            .map(|t| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
-            .reduce(|acc, x| acc.add(&x).unwrap())
-            .expect("non-empty tensor slice")
-    }
-
-    pub fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
-        let (av, bv) = (to_cpu_f32(a), to_cpu_f32(b));
-        assert_eq!(av.len(), bv.len(), "max_diff len mismatch");
-        av.iter().zip(bv).fold(0.0f32, |acc, (&x, y)| {
-            let d = (x - y).abs();
-            if acc.is_nan() || !x.is_finite() || !y.is_finite() || d.is_nan() { f32::NAN } else { acc.max(d) }
-        })
-    }
-
-    pub fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
-        let (g, w) = (to_cpu_f32(got), to_cpu_f32(want));
-        assert_eq!(g.len(), w.len(), "{label} len");
-        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
-            assert!(a.is_finite() && (a - b).abs() <= atol + rtol * b.abs(), "{label}[{i}]: {a} vs {b}");
-        }
-    }
-
-    pub fn tiny_disc_cfg(num_classes: usize) -> OmniModelConfig {
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            num_classes,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-    }
-
-    pub fn perturb_zero_inits(m: &FoloOmniModel, std: f32, include_o2o: bool, rng: &mut Rng) {
-        let _ng = no_grad();
-        for (n, p) in m.named_parameters() {
-            if n.contains("spatial_proj.")
-                || n.contains("cond_fc2.")
-                || n.contains("out_conv.")
-                || n.contains("film.proj.")
-                || n.contains("fuse_out.")
-                || n.ends_with(".gamma")
-                || (include_o2o && n.contains("detect_head.o2o."))
-            {
-                p.copy_from(&Tensor::randn(p.dims(), 0.0, std, rng)).unwrap();
-            }
-        }
-    }
-
-    pub fn make_img(phase: u8) -> Image {
-        let mut data = Vec::with_capacity(32 * 32 * 3);
-        for y in 0..32u32 {
-            for x in 0..32u32 {
-                data.extend_from_slice(&[
-                    ((x * 7 + phase as u32 * 19) & 0xFF) as u8,
-                    ((y * 11 + phase as u32 * 31) & 0xFF) as u8,
-                    (((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8,
-                ]);
-            }
-        }
-        Image { width: 32, height: 32, data }
+    crate::short_fns! {
+        pub fn to_cpu_f32(t: &Tensor) -> Vec<f32> => t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+        pub fn tensor_bits(t: &Tensor) -> Vec<u32> => to_cpu_f32(t).into_iter().map(f32::to_bits).collect();
+        pub fn sq_mean_sum(ts: &[&Tensor]) -> Tensor => ts.iter() .map(|t| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap()) .reduce(|acc, x| acc.add(&x).unwrap()) .expect("non-empty tensor slice");
+        pub fn max_diff(a: &Tensor, b: &Tensor) -> f32 => { let (av, bv) = (to_cpu_f32(a), to_cpu_f32(b)); assert_eq!(av.len(), bv.len(), "max_diff len mismatch"); av.iter().zip(bv).fold(0.0f32, |acc, (&x, y)| { let d = (x - y).abs(); if acc.is_nan() || !x.is_finite() || !y.is_finite() || d.is_nan() { f32::NAN } else { acc.max(d) } }) };
+        pub fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) => { let (g, w) = (to_cpu_f32(got), to_cpu_f32(want)); assert_eq!(g.len(), w.len(), "{label} len"); for (i, (&a, &b)) in g.iter().zip(&w).enumerate() { assert!(a.is_finite() && (a - b).abs() <= atol + rtol * b.abs(), "{label}[{i}]: {a} vs {b}"); } };
+        pub fn tiny_disc_cfg(num_classes: usize) -> OmniModelConfig => OmniModelConfig::new( OmniScale::TinyTest, [32, 32], num_classes, 2, WorldActionConfig::Discrete { num_actions: 4 }, );
+        pub fn perturb_zero_inits(m: &FoloOmniModel, std: f32, include_o2o: bool, rng: &mut Rng) => { let _ng = no_grad(); for (n, p) in m.named_parameters() { if n.contains("spatial_proj.") || n.contains("cond_fc2.") || n.contains("out_conv.") || n.contains("film.proj.") || n.contains("fuse_out.") || n.ends_with(".gamma") || (include_o2o && n.contains("detect_head.o2o.")) { p.copy_from(&Tensor::randn(p.dims(), 0.0, std, rng)).unwrap(); } } };
+        pub fn make_img(phase: u8) -> Image => { let mut data = Vec::with_capacity(32 * 32 * 3); for y in 0..32u32 { for x in 0..32u32 { data.extend_from_slice(&[ ((x * 7 + phase as u32 * 19) & 0xFF) as u8, ((y * 11 + phase as u32 * 31) & 0xFF) as u8, (((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8, ]); } } Image { width: 32, height: 32, data } };
     }
 }

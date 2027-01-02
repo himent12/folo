@@ -28,43 +28,17 @@ const INITIAL_LIVES: u32 = 2;
 const WAVE_ROWS: usize = 2;
 const WAVE_COLS: usize = 4;
 
-#[derive(Clone)]
-struct Alien {
-    id: u32,
-    x: f32,
-    y: f32,
-    r: f32,
-    color: [u8; 3],
-    active: bool,
-}
-
-#[derive(Clone)]
-struct Bullet {
-    id: u32,
-    x: f32,
-    y: f32,
-    vy: f32,
-    r: f32,
-}
-
-#[derive(Clone, Default)]
-struct ShooterState {
-    lives: u32,
-    wave: u32,
-    player_x: f32,
-    player_y: f32,
-    player_vx: f32,
-    player_r: f32,
-    fire_cooldown: u32,
-    enemy_dir: f32,
-    enemy_speed: f32,
-    last_enemy_vx: f32,
-    last_enemy_vy: f32,
-    enemy_fire_timer: u32,
-    next_entity_id: u32,
-    aliens: Vec<Alien>,
-    player_bullets: Vec<Bullet>,
-    enemy_bullets: Vec<Bullet>,
+crate::pub_structs! {
+    #[derive(Clone)]
+    struct Alien { id: u32, x: f32, y: f32, r: f32, color: [u8; 3], active: bool, }
+    #[derive(Clone)]
+    struct Bullet { id: u32, x: f32, y: f32, vy: f32, r: f32, }
+    #[derive(Clone, Default)]
+    struct ShooterState {
+        lives: u32, wave: u32, player_x: f32, player_y: f32, player_vx: f32, player_r: f32, fire_cooldown: u32, enemy_dir: f32,
+        enemy_speed: f32, last_enemy_vx: f32, last_enemy_vy: f32, enemy_fire_timer: u32, next_entity_id: u32, aliens: Vec<Alien>,
+        player_bullets: Vec<Bullet>, enemy_bullets: Vec<Bullet>,
+    }
 }
 
 define_env!(
@@ -74,9 +48,7 @@ define_env!(
 );
 
 impl ShooterEnv {
-    fn hud_height(&self) -> f32 {
-        (self.base.cfg.resolution[1] as f32 * 0.11).max(6.0)
-    }
+    crate::short_fns!(fn hud_height(&self) -> f32 => (self.base.cfg.resolution[1] as f32 * 0.11).max(6.0););
 
     fn build_bg_cache(&mut self) {
         let (w, h) = self.base.res_usize();
@@ -123,30 +95,12 @@ impl ShooterEnv {
         (s.last_enemy_vx, s.last_enemy_vy) = (0.0, 0.0);
     }
 
-    fn parse_action(&self, action: &Action) -> (f32, bool) {
-        const DISC: [(f32, bool); 6] =
-            [(0.0, false), (-1.0, false), (1.0, false), (0.0, true), (-1.0, true), (1.0, true)];
-        match action {
-            Action::Discrete(a) => DISC.get(*a as usize).copied().unwrap_or(DISC[0]),
-            Action::Continuous(v) => {
-                (clamp_axis(v, 0), v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0) > 0.25)
-            }
-        }
-    }
+    crate::short_fns!(fn parse_action(&self, action: &Action) -> (f32, bool) => { const DISC: [(f32, bool); 6] = [(0.0, false), (-1.0, false), (1.0, false), (0.0, true), (-1.0, true), (1.0, true)]; match action { Action::Discrete(a) => DISC.get(*a as usize).copied().unwrap_or(DISC[0]), Action::Continuous(v) => { (clamp_axis(v, 0), v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0) > 0.25) } } };);
 }
 
-fn player_bolt_half_extents(r: f32) -> (f32, f32) {
-    ((r * 0.65).max(1.0), (r * 1.65).max(2.0))
-}
-
-fn diamond_poly(cx: f32, cy: f32, rx: f32, ry: f32) -> Prim {
-    Prim::Poly(vec![
-        [cx, cy - ry],
-        [cx + rx, cy - ry * 0.1],
-        [cx + rx * 0.65, cy + ry],
-        [cx - rx * 0.65, cy + ry],
-        [cx - rx, cy - ry * 0.1],
-    ])
+crate::short_fns! {
+    fn player_bolt_half_extents(r: f32) -> (f32, f32) => ((r * 0.65).max(1.0), (r * 1.65).max(2.0));
+    fn diamond_poly(cx: f32, cy: f32, rx: f32, ry: f32) -> Prim => Prim::Poly(vec![ [cx, cy - ry], [cx + rx, cy - ry * 0.1], [cx + rx * 0.65, cy + ry], [cx - rx * 0.65, cy + ry], [cx - rx, cy - ry * 0.1], ]);
 }
 
 impl Environment for ShooterEnv {
