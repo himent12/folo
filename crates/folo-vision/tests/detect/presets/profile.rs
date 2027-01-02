@@ -6,17 +6,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use folo_api::{InferencePreset, InferenceTask};
 use folo_data::Image;
-use folo_vision::model::v2::FoloV2Config;
-use folo_vision::model::{Detector, HeadMode};
+use folo_vision::Precision;
+use folo_vision::model::Detector;
 use folo_vision::preset::{
     MAX_PROFILE_WARMUP, MultiViewMode, PresetOverrides, PresetTimingSamples, ProfileConfig, ProfileMeta,
     VAL_CONF, percentile, profile_detector, profile_predictor, profile_predictor_while, recommend_profile,
     resolve_all_presets, resolve_inference, synthetic_probe_image,
 };
-use folo_vision::{Precision, PredictConfig, Predictor};
 
 use super::coco_profile;
-use crate::common::{det_bits, fused_v1, fused_v2};
+use crate::*;
 
 #[test]
 fn recommend_profile_and_profiler_state_restoration() {
@@ -60,11 +59,10 @@ fn recommend_profile_and_profiler_state_restoration() {
         );
     }
     assert!(
-        (percentile(&[10., 20., 30., 40.], 0.5) - 25.0).abs() < 1e-9
-            && percentile(&[10., 20.], f64::NAN) == 0.0
+        (percentile(&[10., 20., 30., 40.], 0.5) - 25.).abs() < 1e-9
+            && percentile(&[10., 20.], f64::NAN) == 0.
     );
 
-    // Identical tiers, non-monotonic timings, tie-breaking, and invalid inputs
     let mut iou = coco_profile("folo2-n", "folo2", "n");
     iou.has_iou_head = true;
     let iou_res = resolve_all_presets(&iou, Predict, &Default::default()).unwrap();
@@ -73,9 +71,9 @@ fn recommend_profile_and_profiler_state_restoration() {
         Balanced
     );
     for (tiers, vals, exp) in [
-        (&resolved, [22.0, 18.8, 19.9], Balanced),
-        (&resolved, [18.0, 18.0, 20.0], Fast),
-        (&iou_res, [20.0, 18.0, 17.0], Balanced),
+        (&resolved, [22., 18.8, 19.9], Balanced),
+        (&resolved, [18., 18., 20.], Fast),
+        (&iou_res, [20., 18., 17.], Balanced),
     ] {
         assert_eq!(
             recommend_profile(meta(), tiers, &timings(vals, 2), Some(5.0), None).unwrap().recommended,
@@ -91,26 +89,17 @@ fn recommend_profile_and_profiler_state_restoration() {
             recommend_profile(meta(), &resolved, &timings([10., 15., bad], 1), Some(25.0), None).is_err()
         );
     }
-    assert!(
-        recommend_profile(
-            meta(),
-            &resolved,
-            &[samples[1].clone(), samples[0].clone(), samples[2].clone()],
-            Some(25.0),
-            None
-        )
-        .is_err()
-    );
+    let sw = [samples[1].clone(), samples[0].clone(), samples[2].clone()];
+    assert!(recommend_profile(meta(), &resolved, &sw, Some(25.0), None).is_err());
     assert!(
         recommend_profile(ProfileMeta { task: Val, ..meta() }, &resolved, &samples, Some(25.0), None)
             .is_err()
     );
 
-    // End-to-end profile_predictor + state restoration on error / interrupt / panic + from_resolved / apply_resolved
     let mut m = fused_v1("n", 3, HeadMode::O2m, 11, false);
     m.set_imgsz(64);
-    let init_cfg = PredictConfig { imgsz: 64, conf: 0.42, iou: 0.55, ..Default::default() };
-    let mut pred = Predictor::new(m, init_cfg.clone()).unwrap();
+    let mut pred =
+        Predictor::new(m, PredictConfig { imgsz: 64, conf: 0.42, iou: 0.55, ..Default::default() }).unwrap();
     let probe = synthetic_probe_image(64, 48);
     let imgs = Some(std::slice::from_ref(&probe));
     let small_cfg = |task, budget_ms, head| ProfileConfig {
@@ -130,11 +119,8 @@ fn recommend_profile_and_profiler_state_restoration() {
             && (e.effective.conf - VAL_CONF).abs() < 1e-6)
     );
 
-    let mut pred_v2 = Predictor::new_v2(
-        fused_v2(FoloV2Config::new("n", 2).unwrap().with_head(HeadMode::O2o), 13, None),
-        PredictConfig { imgsz: 64, ..Default::default() },
-    )
-    .unwrap();
+    let v2m = fused_v2(FoloV2Config::new("n", 2).unwrap().with_head(HeadMode::O2o), 13, None);
+    let mut pred_v2 = Predictor::new_v2(v2m, PredictConfig { imgsz: 64, ..Default::default() }).unwrap();
     let v2_rep = profile_predictor(&mut pred_v2, None, &small_cfg(Predict, None, None)).unwrap();
     assert_eq!(v2_rep.presets[0].median_ms.to_bits(), v2_rep.presets[2].median_ms.to_bits());
 
@@ -153,14 +139,8 @@ fn recommend_profile_and_profiler_state_restoration() {
         assert!(p.conf_inclusive() && p.multi_label() && p.refine_edges());
     };
     let ov_cfg = small_cfg(Predict, None, Some(HeadMode::O2m));
-    assert!(
-        profile_predictor(
-            &mut pred_v2,
-            Some(&[Image { width: 64, height: 48, data: vec![] }]),
-            &Default::default()
-        )
-        .is_err()
-    );
+    let bad_img = [Image { width: 64, height: 48, data: vec![] }];
+    assert!(profile_predictor(&mut pred_v2, Some(&bad_img), &Default::default()).is_err());
     check_restored(&pred_v2);
     assert!(
         profile_predictor(&mut pred_v2, imgs, &ov_cfg)
@@ -191,34 +171,25 @@ fn recommend_profile_and_profiler_state_restoration() {
     bad_det.set_imgsz(650);
     assert!(profile_detector(bad_det, Precision::F32, imgs, &small_cfg(Predict, None, None)).is_ok());
 
-    // from_resolved / apply_resolved toggle multi_label + refine_edges
     let mut det_ml = Detector::from(fused_v1("n", 2, HeadMode::O2m, 19, false));
     det_ml.set_imgsz(32);
     let probe32 = synthetic_probe_image(32, 32);
     let res = |d: &Detector, pr, on| {
-        resolve_inference(
-            &d.checkpoint_profile(),
-            Some(pr),
-            Predict,
-            &PresetOverrides {
-                imgsz: Some(32),
-                conf: Some(0.0),
-                iou: Some(1.0),
-                max_det: Some(100),
-                multi_label: Some(on),
-                refine_edges: Some(on),
-                ..Default::default()
-            },
-        )
-        .unwrap()
+        let ov = PresetOverrides {
+            imgsz: Some(32),
+            conf: Some(0.0),
+            iou: Some(1.0),
+            max_det: Some(100),
+            multi_label: Some(on),
+            refine_edges: Some(on),
+            ..Default::default()
+        };
+        resolve_inference(&d.checkpoint_profile(), Some(pr), Predict, &ov).unwrap()
     };
     let ml_r = res(&det_ml, Fast, true);
     let mut pred_ml = Predictor::from_resolved(det_ml, &ml_r).unwrap();
     let pr_r = pred_ml.predict(&probe32).unwrap();
-    assert_eq!(
-        det_bits(&pr_r.detections),
-        det_bits(&pred_ml.predict_refined_edges(&probe32).unwrap().detections)
-    );
+    assert_eq!(pred_bits(&pr_r), pred_bits(&pred_ml.predict_refined_edges(&probe32).unwrap()));
     let sl_r = res(pred_ml.detector(), Balanced, false);
     pred_ml.apply_resolved(&sl_r).unwrap();
     let sl = pred_ml.predict(&probe32).unwrap();
@@ -231,15 +202,13 @@ fn recommend_profile_and_profiler_state_restoration() {
             .unwrap();
     assert!(pred_rgbd.set_refine_edges(true).is_err());
 
+    let tta_ov = PresetOverrides { multi_view: MultiViewMode::Tta, ..Default::default() };
     for bad in [
         ProfileConfig { budget_ms: Some(0.0), ..Default::default() },
         ProfileConfig { budget_ms: Some(f64::NAN), ..Default::default() },
         ProfileConfig { warmup: Some(MAX_PROFILE_WARMUP + 1), ..Default::default() },
         ProfileConfig { repeats: Some(0), ..Default::default() },
-        ProfileConfig {
-            overrides: PresetOverrides { multi_view: MultiViewMode::Tta, ..Default::default() },
-            ..Default::default()
-        },
+        ProfileConfig { overrides: tta_ov, ..Default::default() },
     ] {
         assert!(profile_predictor(&mut pred_v2, None, &bad).is_err());
     }

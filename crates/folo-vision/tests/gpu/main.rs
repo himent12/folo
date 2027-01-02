@@ -15,17 +15,18 @@ mod stal;
 mod train_amp;
 mod v2_residual;
 
-use common::assert_bits_eq;
-use common::gpu::{
-    assert_decode_gap, assert_f16_predictor_matches_f32, close_tensor, folo_model, noisy_image, on_dev,
-    with_locked_gpu,
+pub(crate) use common::gpu::*;
+pub(crate) use common::{
+    assert_batch_det_bits_eq, assert_bits_eq, assert_dets_close, assert_frontier_v2_gauge_norm_and_fuse,
+    frontier_v2_gauge_fixture, fused_v1, lazy_dets_v2, patch_safetensors_meta, randomize_bn_params,
+    save_v2_iou_seed_checkpoint, shapes_cfg, write_soft_yolo_dataset, write_vfm_bank, yolo_data,
 };
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
+pub(crate) use folo_core::rng::Rng;
+pub(crate) use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::{Letterbox, LetterboxOptions};
-use folo_nn::Module;
+pub(crate) use folo_nn::Module;
 use folo_nn::io::{FloatDType, ModelFile};
-use folo_test_support::TestFile;
+pub(crate) use folo_test_support::{TestDir, TestFile};
 use folo_vision::Precision;
 use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{ImageTargets, LossConfig, detection_loss};
@@ -33,6 +34,7 @@ use folo_vision::model::{FoloModel, HeadMode, HeadOutput, ModelConfig};
 use folo_vision::nms::NmsConfig;
 use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_device, letterbox_on_host};
 
+/// Returns `(dev, lock)` for the default GPU or returns early if no GPU is available.
 macro_rules! gpu {
     () => {{
         let g = crate::common::gpu::gpu_lock();
@@ -51,6 +53,7 @@ macro_rules! gpu16 {
         }
     }};
 }
+/// Returns `(dev, ctx, lock)` for a tensor-core GPU or returns early if unavailable.
 macro_rules! gpu_tc {
     () => {
         match crate::common::gpu::gpu_tc_only() {
@@ -84,8 +87,7 @@ fn gpu_eval_train_open_letterbox_borrowed_and_in_place_concat_match_cpu() {
     let x = Tensor::rand_uniform([2, 3, 96, 64], 0.0, 1.0, &mut Rng::seed(1));
     let mut m = folo_model(4, "o2m", None);
     m.eval();
-    {
-        let _g = no_grad();
+    folo_core::with_no_grad(|| {
         let want = m.forward(&x).unwrap();
         let ids: Vec<_> = m.parameters().iter().map(Tensor::id).collect();
         m.to_device(dev).unwrap();
@@ -99,13 +101,15 @@ fn gpu_eval_train_open_letterbox_borrowed_and_in_place_concat_match_cpu() {
             close_tensor(&got.box_raw, &want.box_raw, 2e-3, 2e-3, tag);
             close_tensor(&got.cls_raw, &want.cls_raw, 2e-3, 2e-3, tag);
         }
-    }
+    });
 
     let path = TestFile::new("gpu-open", "m.folo");
     folo_model(2, "o2m", None).save(&path).unwrap();
     let (cpu, gm) = (FoloModel::open(&path).unwrap(), FoloModel::open_on(&path, dev).unwrap());
-    let x2 = Tensor::rand_uniform([1, 3, 64, 96], 0.0, 1.0, &mut Rng::seed(5));
-    let nms = NmsConfig { conf: 0.0, ..Default::default() };
+    let (x2, nms) = (
+        Tensor::rand_uniform([1, 3, 64, 96], 0., 1., &mut Rng::seed(5)),
+        NmsConfig { conf: 0.0, ..Default::default() },
+    );
     let (w, g) = (
         &cpu.predict_raw(&x2, &nms).unwrap().images[0],
         &gm.predict_raw(&on_dev(&x2, dev), &nms).unwrap().images[0],
@@ -139,22 +143,23 @@ fn gpu_eval_train_open_letterbox_borrowed_and_in_place_concat_match_cpu() {
         let scale = c.abs().unwrap().max_all().unwrap().item::<f32>().unwrap().max(1e-3);
         close_tensor(g, c, 5e-3 * scale, 5e-3, &n);
     }
-    for ((n, c), (_, g)) in cpu_t.named_buffers().iter().zip(gpu_t.named_buffers()) {
-        close_tensor(&g, c, 1e-4, 1e-4, n);
-    }
+    cpu_t
+        .named_buffers()
+        .iter()
+        .zip(gpu_t.named_buffers())
+        .for_each(|((n, c), (_, g))| close_tensor(&g, c, 1e-4, 1e-4, n));
 
     // 3. Exact GPU letterbox & rect batch parity
+    type LbCase<'a> = (&'a [(u32, u32)], &'a LetterboxOptions, u32);
     let (square, rect) =
         (LetterboxOptions::default(), LetterboxOptions { stride: Some(32), ..Default::default() });
-    for (k, (sizes, opts, s)) in [
-        (&[(640u32, 640u32)][..], &square, 640u32),
+    let lb_cases: &[LbCase<'_>] = &[
+        (&[(640, 640)], &square, 640),
         (&[(301, 211)], &rect, 640),
         (&[(1920, 1080)], &rect, 640),
         (&[(640, 480), (333, 777), (17, 9)], &square, 256),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    for (k, &(sizes, opts, s)) in lb_cases.iter().enumerate() {
         let imgs: Vec<_> =
             sizes.iter().enumerate().map(|(i, &(w, h))| noisy_image(w, h, (i + k) as u32)).collect();
         let boxes: Vec<_> = imgs.iter().map(|i| Letterbox::compute(i.width, i.height, s, s, opts)).collect();
@@ -282,16 +287,13 @@ fn device_candidates_and_detections_match_cpu() {
             .chain(cpu.anchors.points.iter().map(|p| p[1]))
             .chain(cpu.anchors.strides.iter().copied())
             .collect();
-        let words = Tensor::detect_candidates(
-            &gpu.box_raw,
-            &gpu.cls_raw,
-            &on_dev(&Tensor::from_vec(at_v, [3, a]).unwrap(), dev),
-            &DetectDecode { reg_max: 16, num_classes: nc, conf },
-        )
-        .unwrap()
-        .unwrap()
-        .to_vec::<u32>()
-        .unwrap();
+        let at_t = on_dev(&Tensor::from_vec(at_v, [3, a]).unwrap(), dev);
+        let dec = DetectDecode { reg_max: 16, num_classes: nc, conf };
+        let words = Tensor::detect_candidates(&gpu.box_raw, &gpu.cls_raw, &at_t, &dec)
+            .unwrap()
+            .unwrap()
+            .to_vec::<u32>()
+            .unwrap();
         for (img, (boxes, scores)) in decoded.iter().enumerate() {
             let row = &words[img * (1 + 7 * a)..(img + 1) * (1 + 7 * a)];
             let mut got: Vec<&[u32; 7]> = row[1..1 + 7 * row[0] as usize].as_chunks::<7>().0.iter().collect();
@@ -309,28 +311,28 @@ fn device_candidates_and_detections_match_cpu() {
             assert_eq!(got.len(), want.len());
             for (r, &(i, c, s)) in got.iter().zip(&want) {
                 assert!((r[0] as usize, r[1] as usize) == (i, c) && (f32::from_bits(r[2]) - s).abs() <= 1e-6);
-                assert!(
-                    r[3..]
-                        .iter()
-                        .map(|&v| f32::from_bits(v))
-                        .zip(boxes[i].to_array())
-                        .all(|(g, w)| (g - w).abs() <= 1e-3 * (1.0 + w.abs()))
-                );
+                let ok = r[3..]
+                    .iter()
+                    .map(|&v| f32::from_bits(v))
+                    .zip(boxes[i].to_array())
+                    .all(|(g, w)| (g - w).abs() <= 1e-3 * (1. + w.abs()));
+                assert!(ok);
             }
         }
         for fusion in [BoxFusion::None, BoxFusion::Dfl] {
             let nms = NmsConfig { conf, iou: 0.6, fusion, fusion_iou: 0.5, ..Default::default() };
             for (g, w) in gpu.detections(&nms).unwrap().iter().zip(cpu.detections(&nms).unwrap()) {
-                assert!(
-                    g.len() == w.len()
-                        && g.iter().zip(&w).all(|(x, y)| x.class == y.class
+                let ok = g.len() == w.len()
+                    && g.iter().zip(&w).all(|(x, y)| {
+                        x.class == y.class
                             && (x.score - y.score).abs() <= 1e-6
                             && x.bbox
                                 .to_array()
                                 .iter()
                                 .zip(y.bbox.to_array())
-                                .all(|(a, b)| (a - b).abs() <= 1e-2))
-                );
+                                .all(|(a, b)| (a - b).abs() <= 1e-2)
+                    });
+                assert!(ok);
             }
         }
     }
@@ -346,7 +348,7 @@ fn f16_export_predictor_cpu_fallback_and_tensor_core_parity() {
     );
     assert!("int8".parse::<Precision>().is_err());
 
-    let load_pair = |path: &std::path::Path, dev: folo_core::Device| {
+    let load_pair = |path: &std::path::Path, dev: Device| {
         let mf = ModelFile::open(path).unwrap();
         (
             FoloModel::from_file_for_inference(&mf, dev, DType::F32).unwrap(),
@@ -363,11 +365,10 @@ fn f16_export_predictor_cpu_fallback_and_tensor_core_parity() {
         );
         m.save(&src).unwrap();
         m.export(&exp, FloatDType::F16).unwrap();
-        let ((m32, m16), m16_e) = (
-            load_pair(&src, dev),
-            FoloModel::from_file_for_inference(&ModelFile::open(&exp).unwrap(), dev, DType::F16).unwrap(),
-        );
-        let x = Tensor::rand_uniform([2, 3, 64, 96], 0.0, 1.0, &mut Rng::seed(5)).to_device(dev).unwrap();
+        let (m32, m16) = load_pair(&src, dev);
+        let m16_e =
+            FoloModel::from_file_for_inference(&ModelFile::open(&exp).unwrap(), dev, DType::F16).unwrap();
+        let x = on_dev(&Tensor::rand_uniform([2, 3, 64, 96], 0., 1., &mut Rng::seed(5)), dev);
         assert_decode_gap(&m32, &m16, &f16_rt(&x), None, "f16 vs f32");
         let x16 = x.to_dtype(DType::F16).unwrap();
         assert_eq!(
@@ -389,8 +390,7 @@ fn f16_export_predictor_cpu_fallback_and_tensor_core_parity() {
     let path = TestFile::new("tc-decode", "m.folo");
     folo_model(4, "o2m", Some(0.0)).save(&path).unwrap();
     let (m32, m16) = load_pair(&path, dev);
-    let x =
-        f16_rt(&Tensor::rand_uniform([2, 3, 160, 224], 0.0, 1.0, &mut Rng::seed(5)).to_device(dev).unwrap());
+    let x = f16_rt(&on_dev(&Tensor::rand_uniform([2, 3, 160, 224], 0., 1., &mut Rng::seed(5)), dev));
     assert_decode_gap(&m32, &m16, &x, Some((&ctx, false, true)), "tc vs f32");
     assert_decode_gap(&m16, &m16, &x, Some((&ctx, false, true)), "tc vs f16");
     assert_f16_predictor_matches_f32(dev, Some(&ctx), "tc-predict");

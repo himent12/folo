@@ -20,6 +20,7 @@ fn coco_names() -> Vec<String> {
     COCO_CLASSES.iter().map(|&s| s.to_string()).collect()
 }
 
+/// Builds a standard 80-class COCO `CheckpointProfile` for preset tests.
 pub(super) fn coco_profile(arch: &str, family: &str, scale: &str) -> CheckpointProfile {
     CheckpointProfile {
         arch: arch.into(),
@@ -44,6 +45,8 @@ fn preset_resolution_tiers_overrides_and_errors() {
     use InferenceTask::{Predict, Val};
 
     let ov = PresetOverrides::default();
+    let res = |p: &CheckpointProfile, pr, t, o: &PresetOverrides| resolve_inference(p, pr, t, o);
+    let pred = |p: &CheckpointProfile, pr| res(p, Some(pr), Predict, &ov).unwrap();
     let coco = coco_profile("folo-n", "folo", "n");
     for profile in [&coco, &coco_profile("folo2-s", "folo2", "s")] {
         for (pr, fusion, score, iou, edges) in [
@@ -54,7 +57,7 @@ fn preset_resolution_tiers_overrides_and_errors() {
             for (task, conf, rect, multi) in
                 [(Predict, PREDICT_CONF, true, false), (Val, VAL_CONF, false, true)]
             {
-                let r = resolve_inference(profile, Some(pr), task, &ov).unwrap();
+                let r = res(profile, Some(pr), task, &ov).unwrap();
                 assert_eq!(
                     (r.fusion, r.score, r.iou, r.refine_edges, r.conf, r.rect, r.multi_label),
                     (fusion, score, iou, edges, conf, rect, multi)
@@ -67,18 +70,11 @@ fn preset_resolution_tiers_overrides_and_errors() {
             }
         }
     }
-    let legacy = resolve_inference(&coco, None, Val, &ov).unwrap();
-    assert!(
-        legacy.preset.is_none()
-            && legacy.same_execution_as(&resolve_inference(&coco, Some(Fast), Val, &ov).unwrap())
-    );
+    let legacy = res(&coco, None, Val, &ov).unwrap();
+    assert!(legacy.preset.is_none() && legacy.same_execution_as(&res(&coco, Some(Fast), Val, &ov).unwrap()));
 
-    // Custom/unmarked/mismatched/iou_head/o2o/rgbd/non-standard tiers
-    let pred = |p: &CheckpointProfile, pr| resolve_inference(p, Some(pr), Predict, &ov).unwrap();
-    let mut custom = coco.clone();
-    custom.is_coco_classes = false;
-    let mut unmarked = coco.clone();
-    unmarked.coco_fit = false;
+    let (mut custom, mut unmarked) = (coco.clone(), coco.clone());
+    (custom.is_coco_classes, unmarked.coco_fit) = (false, false);
     for p in [&custom, &unmarked] {
         for (pr, fusion, score, iou) in [
             (Fast, BoxFusion::None, ScoreRule::None, FAST_IOU),
@@ -121,18 +117,12 @@ fn preset_resolution_tiers_overrides_and_errors() {
 
     let mut o2o = coco.clone();
     (o2o.default_head, o2o.has_o2o) = (HeadMode::O2o, true);
-    assert_eq!(
-        (pred(&o2o, Balanced).tier, pred(&o2o, Balanced).fusion),
-        (CheckpointTier::O2o, BoxFusion::None)
-    );
-    assert!(pred(&o2o, Accurate).same_execution_as(&pred(&o2o, Balanced)));
-    let o_as_o2m = resolve_inference(
-        &o2o,
-        Some(Accurate),
-        Predict,
-        &PresetOverrides { head: Some(HeadMode::O2m), ..ov.clone() },
-    )
-    .unwrap();
+    let ob = pred(&o2o, Balanced);
+    assert_eq!((ob.tier, ob.fusion), (CheckpointTier::O2o, BoxFusion::None));
+    assert!(pred(&o2o, Accurate).same_execution_as(&ob));
+    let o_as_o2m =
+        res(&o2o, Some(Accurate), Predict, &PresetOverrides { head: Some(HeadMode::O2m), ..ov.clone() })
+            .unwrap();
     assert_eq!(
         (o_as_o2m.tier, o_as_o2m.score, o_as_o2m.refine_edges),
         (CheckpointTier::CocoO2m, ScoreRule::DflRank, true)
@@ -140,70 +130,39 @@ fn preset_resolution_tiers_overrides_and_errors() {
 
     let mut rgbd = coco_profile("folo2-n", "folo2", "n");
     rgbd.in_channels = 4;
-    assert_eq!(
-        (pred(&rgbd, Accurate).score, pred(&rgbd, Accurate).refine_edges),
-        (ScoreRule::DflLoop, false)
-    );
-    assert!(
-        resolve_inference(
-            &rgbd,
-            Some(Fast),
-            Predict,
-            &PresetOverrides { refine_edges: Some(true), ..ov.clone() }
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("3-channel RGB")
-    );
+    let ra = pred(&rgbd, Accurate);
+    assert_eq!((ra.score, ra.refine_edges), (ScoreRule::DflLoop, false));
+    let r_err = res(&rgbd, Some(Fast), Predict, &PresetOverrides { refine_edges: Some(true), ..ov.clone() })
+        .unwrap_err();
+    assert!(r_err.to_string().contains("3-channel RGB"));
 
     let mut non_std = iou_h;
     non_std.reg_max = 1;
-    assert!(
-        pred(&non_std, Balanced).tier == CheckpointTier::NonStandard
-            && pred(&non_std, Accurate).same_execution_as(&pred(&non_std, Balanced))
-    );
+    let nb = pred(&non_std, Balanced);
+    assert!(nb.tier == CheckpointTier::NonStandard && pred(&non_std, Accurate).same_execution_as(&nb));
 
-    // Overrides & unsupported combinations
     let tta = PresetOverrides { multi_view: MultiViewMode::Tta, ..ov.clone() };
-    let acc_tta = resolve_inference(&coco, Some(Accurate), Predict, &tta).unwrap();
+    let acc_tta = res(&coco, Some(Accurate), Predict, &tta).unwrap();
     assert!(!acc_tta.refine_edges && acc_tta.notes.iter().any(|n| n.contains("TTA")));
-    assert!(
-        resolve_inference(&coco, Some(Fast), Predict, &PresetOverrides { refine_edges: Some(true), ..tta })
-            .is_err()
-    );
+    assert!(res(&coco, Some(Fast), Predict, &PresetOverrides { refine_edges: Some(true), ..tta }).is_err());
 
     let linear = PresetOverrides { nms_kind: Some(NmsKind::SoftLinear), ..ov.clone() };
-    let soft = resolve_inference(&coco, Some(Balanced), Predict, &linear).unwrap();
+    let soft = res(&coco, Some(Balanced), Predict, &linear).unwrap();
     assert_eq!(
         (soft.nms_kind, soft.fusion, soft.score, soft.iou),
         (NmsKind::SoftLinear, BoxFusion::None, ScoreRule::None, FAST_IOU)
     );
     assert!(
-        resolve_inference(
-            &coco,
-            Some(Balanced),
-            Predict,
-            &PresetOverrides { fusion: Some(BoxFusion::Sebf), ..linear }
-        )
-        .is_err()
+        res(&coco, Some(Balanced), Predict, &PresetOverrides { fusion: Some(BoxFusion::Sebf), ..linear })
+            .is_err()
     );
 
-    let mg = resolve_inference(
-        &coco,
-        Some(Fast),
-        Predict,
-        &PresetOverrides { nms_kind: Some(NmsKind::MatrixGaussian { sigma: 0.6 }), ..ov.clone() },
-    )
-    .unwrap()
-    .to_api();
+    let mg_ov = PresetOverrides { nms_kind: Some(NmsKind::MatrixGaussian { sigma: 0.6 }), ..ov.clone() };
+    let mg = res(&coco, Some(Fast), Predict, &mg_ov).unwrap().to_api();
     assert_eq!((mg.nms_kind.as_str(), mg.nms_sigma), ("matrix_gaussian", Some(0.6)));
-    let no_sc = resolve_inference(
-        &coco,
-        Some(Balanced),
-        Val,
-        &PresetOverrides { score: Some(ScoreRule::None), ..ov.clone() },
-    )
-    .unwrap();
+    let no_sc =
+        res(&coco, Some(Balanced), Val, &PresetOverrides { score: Some(ScoreRule::None), ..ov.clone() })
+            .unwrap();
     assert_eq!((no_sc.iou, no_sc.overrides.contains(&"score".into())), (FAST_IOU, true));
 
     for bad in [
@@ -215,10 +174,10 @@ fn preset_resolution_tiers_overrides_and_errors() {
         PresetOverrides { max_det: Some(0), ..ov.clone() },
         PresetOverrides { imgsz: Some(650), ..ov },
     ] {
-        assert!(resolve_inference(&coco, Some(Balanced), Predict, &bad).is_err());
+        assert!(res(&coco, Some(Balanced), Predict, &bad).is_err());
     }
-    assert!(resolve_inference(&coco, Some(InferencePreset::Unknown), Predict, &Default::default()).is_err());
-    assert!(resolve_inference(&coco, Some(Balanced), InferenceTask::Unknown, &Default::default()).is_err());
+    assert!(res(&coco, Some(InferencePreset::Unknown), Predict, &Default::default()).is_err());
+    assert!(res(&coco, Some(Balanced), InferenceTask::Unknown, &Default::default()).is_err());
 }
 
 #[test]

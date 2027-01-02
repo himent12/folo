@@ -66,10 +66,9 @@ fn export_and_pack(
 ) -> (ModelFile, usize, Lut1Summary, ModelFile) {
     model.eval();
     model.export(f16_path, FloatDType::F16).unwrap();
-    let f16_file = ModelFile::open(f16_path).unwrap();
-    let f16_bytes = std::fs::metadata(f16_path).unwrap().len() as usize;
+    let (f16_file, f16_bytes) = (mf(f16_path), std::fs::metadata(f16_path).unwrap().len() as usize);
     let summary = pack_lut1_file(&f16_file, lut1_path).unwrap();
-    let packed_file = ModelFile::open(lut1_path).unwrap();
+    let packed_file = mf(lut1_path);
     assert!(!f16_file.is_packed() && packed_file.is_packed());
     (f16_file, f16_bytes, summary, packed_file)
 }

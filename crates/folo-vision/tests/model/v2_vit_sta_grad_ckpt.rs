@@ -97,14 +97,9 @@ fn vit_sta_grad_checkpoint_cpu_frozen_trainer_and_gpu_parity() {
 
     // Footprint reduction at 800, CNN invariance, transfer partial-override deferral
     let l4 = mem_budget(Some(22 * GIB + 512 * MIB), 4 * GIB, 2 * GIB);
-    let req_l4 = AutoBatchRequest {
-        imgsz: 800,
-        amp: true,
-        requested_batch: 32,
-        nominal_batch: 64,
-        model_config: Some(vit_cfg("l", 80, "dinov2_s_reg4").to_model_config().unwrap()),
-        ..base_auto_batch_req("folo2-l")
-    };
+    let mut req_l4 = base_auto_batch_req("folo2-l");
+    (req_l4.imgsz, req_l4.amp, req_l4.requested_batch, req_l4.nominal_batch) = (800, true, 32, 64);
+    req_l4.model_config = Some(vit_cfg("l", 80, "dinov2_s_reg4").to_model_config().unwrap());
     assert!(
         auto_batch_plan(&req_l4.clone().with_grad_checkpoint(true), &l4).unwrap().chosen_batch
             > auto_batch_plan(&req_l4, &l4).unwrap().chosen_batch
@@ -116,31 +111,16 @@ fn vit_sta_grad_checkpoint_cpu_frozen_trainer_and_gpu_parity() {
     );
     let partial =
         TrainConfig { transfer: true, v2_sparse_refine_layers: Some(1), ..TrainConfig::for_arch("folo2-l") };
-    assert!(
-        auto_batch_req(&partial, 80, 1000).model_config.is_none()
-            && AutoBatchRequest::from_train_config(
-                &TrainConfig { transfer: false, ..partial },
-                80,
-                1000,
-                None,
-                None,
-                None
-            )
-            .is_err()
-    );
+    assert!(auto_batch_req(&partial, 80, 1000).model_config.is_none());
+    let no_xfer = TrainConfig { transfer: false, ..partial };
+    assert!(AutoBatchRequest::from_train_config(&no_xfer, 80, 1000, None, None, None).is_err());
 
     // Trainer resume & inherit
     let dir = TestDir::new("vit-sta-grad-ckpt-train");
     let ds = shapes_cfg(2, 1, 64, 15, &["circle", "square"]);
-    let cfg = TrainConfig {
-        epochs: 2,
-        v2_vit_backbone: Some("vit_t".into()),
-        backbone_lr_scale: 0.1,
-        aux_head_gain: 0.25,
-        grad_checkpoint: true,
-        freeze_backbone_epochs: 1,
-        ..tiny_v2(2, 2)
-    };
+    let mut cfg = tiny_v2(2, 2);
+    (cfg.v2_vit_backbone, cfg.backbone_lr_scale, cfg.aux_head_gain) = (Some("vit_t".into()), 0.1, 0.25);
+    (cfg.grad_checkpoint, cfg.freeze_backbone_epochs) = (true, 1);
     let (mut opts1, _) = train_opts(Some(&dir));
     opts1.after_epoch = Some(Box::new(StopAfter(1)));
     let mut trainer = Trainer::new(cfg, synth_train_data(&ds), opts1).unwrap();

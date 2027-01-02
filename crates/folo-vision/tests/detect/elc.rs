@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::common::{det_bits, lazy_dets_v1, rand_img_tensor, shapes_cfg};
-use folo_core::no_grad;
 use folo_core::rng::Rng;
 use folo_data::Split;
 use folo_data::synthetic::SyntheticDataset;
@@ -21,6 +19,8 @@ use folo_vision::nms::{
     non_max_suppression_with_inputs,
 };
 use folo_vision::val::{ValConfig, validate};
+
+use crate::*;
 
 fn b(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy {
     Xyxy::new(x1, y1, x2, y2)
@@ -46,8 +46,8 @@ fn assert_safe_quartet(out: &[f32]) {
             && out[0] > 0.99
             && out[0] <= 1.0
             && out[1].is_finite()
-            && (0.0..1.0).contains(&out[1])
             && out[1] > 0.0
+            && out[1] < 1.0
             && out[2].is_finite()
             && out[2] > 0.0
             && out[3] == 0.0
@@ -96,26 +96,22 @@ fn elc_dfl_consensus_and_repulse_math_safety_and_cpu_parity() {
     );
 
     let bad_b = [b(0., 0., 10., 10.), b(f32::NAN, 0., 5., 10.), b(5., 5., 5., 9.), b(50., 50., 60., 60.)];
+    let bad_s = [1.0, 0.8, 1e-8, 0.0];
+    let bad_p = |j| if j == 1 { [f32::NAN; 4] } else { [5.0; 4] };
     assert_safe_quartet(&dfl_consensus_scores(
         &[0, 1, 2, 3],
         &bad_b,
-        &[1.0, 0.8, 1e-8, 0.0],
+        &bad_s,
         &[0; 4],
         None,
         0.70,
-        Some(&|j| if j == 1 { [f32::NAN; 4] } else { [5.0; 4] }),
+        Some(&bad_p),
     ));
     let (mn, vn) = softmax_moments(&[f32::NAN; 16]);
     assert_eq!((bin_precision(mn, vn), side_precision(mn, vn, 8.0)), (0.0, 0.0));
     let cap1 = NmsConfig { conf: 0.0, max_candidates: 1, ..nms_cfg(ScoreRule::DflConsensus, 0.70) };
-    let d1 = non_max_suppression_with_dfl(
-        &[b(f32::NAN, 0., 10., 10.), b(0., 0., 20., 20.)],
-        &[0.95, 0.50],
-        None,
-        Some(&[[0.; 4], [2.; 4]]),
-        1,
-        &cap1,
-    );
+    let b1 = [b(f32::NAN, 0., 10., 10.), b(0., 0., 20., 20.)];
+    let d1 = non_max_suppression_with_dfl(&b1, &[0.95, 0.50], None, Some(&[[0.; 4], [2.; 4]]), 1, &cap1);
     assert!(d1.len() == 1 && d1[0].bbox == b(0., 0., 20., 20.));
     let (m, v) = softmax_moments(&[
         -10., -2., 1.5, 2., -1., -5., -10., -10., -10., -10., -10., -10., -10., -10., -10., -10.,
@@ -152,34 +148,30 @@ fn elc_dfl_consensus_and_repulse_math_safety_and_cpu_parity() {
     );
 
     let chain = [b(0., 0., 100., 100.), b(20., 0., 120., 100.), b(40., 0., 140., 100.)];
-    let chain_out =
+    let ch =
         dfl_repulse_scores(&[0, 1, 2], &chain, &chain, &[0.90, 0.80, 0.78], &[0; 3], None, 0.75, None, None);
     let ac = [chain[0], chain[2]];
     let ac_out = dfl_repulse_scores(&[0, 1], &ac, &ac, &[0.90, 0.78], &[0, 0], None, 0.75, None, None);
-    assert!(chain_out[2].to_bits() == ac_out[1].to_bits() && chain_out[2] > chain_out[1]);
+    assert!(ch[2].to_bits() == ac_out[1].to_bits() && ch[2] > ch[1]);
 
     let cfg_rep = nms_cfg(ScoreRule::DflRepulse, 0.75);
     let run_rep = |ent| {
-        non_max_suppression_with_inputs(
-            &rboxes,
-            &rscores,
-            DflInputs { entropy: Some(&[ent; 3]), strides: Some(&rstrides), ..Default::default() },
-            1,
-            &cfg_rep,
-        )
+        let inp = DflInputs { entropy: Some(&[ent; 3]), strides: Some(&rstrides), ..Default::default() };
+        non_max_suppression_with_inputs(&rboxes, &rscores, inp, 1, &cfg_rep)
     };
     assert!(run_rep(0.2)[0].score > run_rep(2.7)[0].score);
-    assert_safe_quartet(&dfl_repulse_scores(
+    let bad_rep = dfl_repulse_scores(
         &[0, 1, 2, 3],
         &bad_b,
         &bad_b,
-        &[1.0, 0.8, 1e-8, 0.0],
+        &bad_s,
         &[0; 4],
         None,
         0.75,
         Some(&|_| f32::NAN),
-        Some(&|_| -1.0),
-    ));
+        Some(&|_| -1.),
+    );
+    assert_safe_quartet(&bad_rep);
     let mut row = vec![-100.0f32; 64];
     (0..4).for_each(|s| row[s * 16 + 3] = 50.0);
     assert!(
@@ -189,14 +181,13 @@ fn elc_dfl_consensus_and_repulse_math_safety_and_cpu_parity() {
 
     // 3. Bit-exact dense vs candidate-first CPU parity + validation determinism
     let mut model = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut Rng::seed(31)).unwrap();
-    {
-        let _g = no_grad();
+    ng(|| {
         for t in model.named_tensors() {
             if t.name.contains("cls.") && t.name.ends_with(".out.bias") {
                 t.tensor.copy_from(&t.tensor.zeros_like().unwrap()).unwrap();
             }
         }
-    }
+    });
     model.fuse().unwrap();
     let x = rand_img_tensor(2, 128, 128, 32);
     for (fusion, score) in [

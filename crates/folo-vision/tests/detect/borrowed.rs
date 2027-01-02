@@ -2,15 +2,14 @@
 
 use folo_data::Image;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
-use folo_vision::model::HeadMode;
 use folo_vision::predict::ImageView;
-use folo_vision::{Error, PredictConfig, Prediction, Predictor};
+use folo_vision::{Error, Prediction};
 
-use crate::common::{fused_v1, gpu::noisy_image};
-use crate::{batch_det_bits, build_v2_biased, q8_v1_pred};
+use crate::common::gpu::noisy_image;
+use crate::*;
 
 fn cfg() -> PredictConfig {
-    PredictConfig { imgsz: 64, conf: 0.0, max_det: 40, ..Default::default() }
+    pcfg(64, 0.0, 40)
 }
 
 fn rgba(img: &Image) -> Vec<u8> {
@@ -18,7 +17,7 @@ fn rgba(img: &Image) -> Vec<u8> {
 }
 
 fn bits(preds: Vec<Prediction>) -> Vec<Vec<[u32; 6]>> {
-    batch_det_bits(&preds.into_iter().map(|p| p.detections).collect::<Vec<_>>())
+    preds.iter().map(pred_bits).collect()
 }
 
 #[track_caller]
@@ -53,7 +52,7 @@ fn assert_same(p: &Predictor, sizes: &[(u32, u32)], tag: &str) {
 #[test]
 fn borrowed_pixels_parity_and_error_contracts() {
     let sizes = [(64, 48), (200, 131), (1, 1), (300, 7)];
-    let v1 = |head| Predictor::new(fused_v1("n", 2, head, 3, true), cfg()).unwrap();
+    let v1 = |head| v1_pred(2, head, 3, true, cfg());
     for (tag, p) in [
         ("v1 o2m", v1(HeadMode::O2m)),
         ("v1 o2o", v1(HeadMode::O2o)),
@@ -69,10 +68,9 @@ fn borrowed_pixels_parity_and_error_contracts() {
         rect: false,
         ..cfg()
     };
-    for (tag, mut p) in [
-        ("f32", Predictor::new(fused_v1("n", 2, HeadMode::O2m, 3, true), edges.clone()).unwrap()),
-        ("int8", q8_v1_pred(3, 4, true, edges)),
-    ] {
+    for (tag, mut p) in
+        [("f32", v1_pred(2, HeadMode::O2m, 3, true, edges.clone())), ("int8", q8_v1_pred(3, 4, true, edges))]
+    {
         p.set_refine_edges(true).unwrap();
         assert_same(&p, &sizes[..2], &format!("{tag} edges+hflip"));
     }

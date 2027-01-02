@@ -3,24 +3,20 @@
 
 use std::sync::Arc;
 
-use crate::common::{
-    assert_in_bounds, calibrate_v1, cpu_tiny_train_cfg, epochs_of, fused_v1, module_bits, pcfg,
-    rand_img_tensor, run_and_assert_resume_bit_exact, shapes_cfg, synth_train_data,
-};
+use crate::*;
 use folo_core::Tensor;
 use folo_data::{BBox, Image, InMemoryDataset, Sample, Split};
 use folo_nn::io::{FloatDType, ModelFile, Purpose};
 use folo_nn::{EmaMode, GradScaler};
-use folo_test_support::TestDir;
+use folo_vision::PredictConfig;
 use folo_vision::cocoeval::CocoEval;
 use folo_vision::export::onnx::{OnnxOptions, export_file};
 use folo_vision::fusion::{BoxFusion, ScoreRule};
-use folo_vision::loss::{BoxLossKind, LossConfig};
+use folo_vision::loss::BoxLossKind;
 use folo_vision::model::quant::{self, Calibration, META_KEY, Method};
 use folo_vision::model::{FoloModel, HeadMode};
 use folo_vision::train::OptimizerChoice;
 use folo_vision::val::{ValConfig, val_metrics, validate};
-use folo_vision::{PredictConfig, Predictor, TrainConfig, TrainData, TrainOptions, Trainer};
 
 fn tiny_data(train: usize, val: usize, nc: usize) -> TrainData {
     let mut cfg = shapes_cfg(train, val, 64, 17, &["circle", "square", "triangle", "star"][..nc]);
@@ -31,16 +27,10 @@ fn tiny_data(train: usize, val: usize, nc: usize) -> TrainData {
 #[test]
 fn train_resume_m4_zero_gt_and_single_class_e2e() {
     let data = tiny_data(4, 2, 2);
-    let cfg = TrainConfig {
-        optimizer: OptimizerChoice::Musgd,
-        lr0: 0.005,
-        warmup_epochs: 0.5,
-        ema_mode: EmaMode::Power,
-        backbone_lr_scale: 0.25,
-        freeze_backbone_epochs: 1,
-        loss: LossConfig { box_loss: BoxLossKind::WiouV3, ..Default::default() },
-        ..cpu_tiny_train_cfg(2)
-    };
+    let mut cfg = cpu_tiny_train_cfg(2);
+    (cfg.optimizer, cfg.lr0, cfg.warmup_epochs, cfg.ema_mode) =
+        (OptimizerChoice::Musgd, 0.005, 0.5, EmaMode::Power);
+    (cfg.backbone_lr_scale, cfg.freeze_backbone_epochs, cfg.loss.box_loss) = (0.25, 1, BoxLossKind::WiouV3);
     let (dir_full, dir_split) = (TestDir::new("harden-m4-full"), TestDir::new("harden-m4-split"));
     let (log_full, log_split) = run_and_assert_resume_bit_exact(cfg, &data, &dir_full, &dir_split, "m4");
     let (la, lb) = (&epochs_of(&log_full)[1].train_loss, &epochs_of(&log_split)[0].train_loss);
@@ -48,10 +38,7 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
         (la.total.to_bits(), la.box_.to_bits(), la.cls.to_bits()),
         (lb.total.to_bits(), lb.box_.to_bits(), lb.cls.to_bits())
     );
-    let (mf_f, mf_s) = (
-        ModelFile::open(dir_full.join("weights/last.folo")).unwrap(),
-        ModelFile::open(dir_split.join("weights/last.folo")).unwrap(),
-    );
+    let (mf_f, mf_s) = (mf(dir_full.join("weights/last.folo")), mf(dir_split.join("weights/last.folo")));
     for purpose in [Purpose::Inference, Purpose::Training] {
         assert_eq!(
             module_bits(&FoloModel::from_file(&mf_f, purpose).unwrap().0),
@@ -62,69 +49,41 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
     // Zero-GT val, COCOeval, and train
     let classes = vec!["obj".into(), "other".into()];
     let sample = |w, h, rgb, boxes| Sample { image: Image::new(w, h, rgb), boxes, weights: None };
-    let empty_val = Arc::new(InMemoryDataset {
-        samples: vec![sample(64, 64, [32, 64, 96], vec![]), sample(64, 48, [120, 80, 40], vec![])],
-        classes: classes.clone(),
-        split: Split::Val,
-    });
+    let mk_ds = |samples, split| Arc::new(InMemoryDataset { samples, classes: classes.clone(), split });
+    let empty_val =
+        mk_ds(vec![sample(64, 64, [32, 64, 96], vec![]), sample(64, 48, [120, 80, 40], vec![])], Split::Val);
     let m = fused_v1("n", 2, HeadMode::O2m, 55, true);
-    let res = validate(
-        &m,
-        empty_val.clone(),
-        &ValConfig { workers: 0, keep_detections: true, ..ValConfig::new(64, 2) },
-    )
-    .unwrap();
+    let vcfg = ValConfig { workers: 0, keep_detections: true, ..ValConfig::new(64, 2) };
+    let res = validate(&m, empty_val.clone(), &vcfg).unwrap();
     let vm = val_metrics(&res.report);
     assert!(vm.map50 == 0.0 && vm.precision.is_finite() && vm.best_f1_conf.is_none());
     let mut ce = CocoEval::new(2);
-    for (idx, dets) in &res.detections {
-        ce.add_image(*idx as u64, dets, &[]);
-    }
+    res.detections.iter().for_each(|(i, d)| ce.add_image(*i as u64, d, &[]));
     assert!(ce.compute().ap.is_finite());
-    let train_ds = Arc::new(InMemoryDataset {
-        samples: vec![
+    let train_ds = mk_ds(
+        vec![
             sample(64, 64, [10, 20, 30], vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)]),
             sample(64, 64, [40, 50, 60], vec![BBox::new(1, 0.4, 0.6, 0.25, 0.25)]),
         ],
-        classes: classes.clone(),
-        split: Split::Train,
-    });
+        Split::Train,
+    );
     let zdir = TestDir::new("harden-zero-gt");
-    let zsum = Trainer::new(
+    let zsum = run_tr(
         cpu_tiny_train_cfg(1),
         TrainData { train: train_ds, val: empty_val, classes },
-        TrainOptions { run_dir: Some(zdir.to_path_buf()), ..Default::default() },
-    )
-    .unwrap()
-    .run()
-    .unwrap();
+        dir_opts(&zdir),
+    );
     assert!(zsum.epochs[0].val.map50_95.is_finite() && zdir.join("weights/best.folo").is_file());
 
     // Single-class (nc=1) O2O train -> ONNX -> int8 -> predict
     let nc1_dir = TestDir::new("harden-nc1");
-    assert_eq!(
-        Trainer::new(
-            TrainConfig { head: HeadMode::O2o, ..cpu_tiny_train_cfg(1) },
-            tiny_data(4, 2, 1),
-            TrainOptions { run_dir: Some(nc1_dir.to_path_buf()), ..Default::default() }
-        )
-        .unwrap()
-        .run()
-        .unwrap()
-        .epochs_completed,
-        1
-    );
-    let mf1 = ModelFile::open(nc1_dir.join("weights/last.folo")).unwrap();
+    let c1 = TrainConfig { head: HeadMode::O2o, ..cpu_tiny_train_cfg(1) };
+    assert_eq!(run_tr(c1, tiny_data(4, 2, 1), dir_opts(&nc1_dir)).epochs_completed, 1);
+    let mf1 = mf(nc1_dir.join("weights/last.folo"));
     let (mut m1, _) = FoloModel::from_file(&mf1, Purpose::Inference).unwrap();
     m1.fuse().unwrap();
-    assert_eq!(
-        format!(
-            "{:?}",
-            export_file(&mf1, &OnnxOptions { decode: true, ..OnnxOptions::new(64) }).unwrap().outputs[0]
-                .shape[2]
-        ),
-        "Value(6)"
-    );
+    let o1 = export_file(&mf1, &OnnxOptions { decode: true, ..OnnxOptions::new(64) }).unwrap();
+    assert_eq!(format!("{:?}", o1.outputs[0].shape[2]), "Value(6)");
     m1.set_int8(Some(calibrate_v1(&m1, &rand_img_tensor(1, 64, 64, 77), Method::Percentile { p: 1e-3 })))
         .unwrap();
     let out1 = Predictor::new(m1, pcfg(64, 0.01, 300))
@@ -143,15 +102,10 @@ fn onnx_extreme_images_corrupted_files_and_grad_scaler_hardening() {
         m.export(&p32, FloatDType::F32).unwrap();
         m.export(&p16, FloatDType::F16).unwrap();
         for (p, half, dynamic) in [(&p32, false, false), (&p16, true, true)] {
-            let exp = export_file(
-                &ModelFile::open(p).unwrap(),
-                &OnnxOptions { half, dynamic, decode: true, max_det: 100, ..OnnxOptions::new(64) },
-            )
-            .unwrap();
-            assert_eq!(
-                exp.metadata.get("folo.onnx.outputs").map(String::as_str),
-                Some(if head == HeadMode::O2o { "end2end" } else { "decoded" })
-            );
+            let opt = OnnxOptions { half, dynamic, decode: true, max_det: 100, ..OnnxOptions::new(64) };
+            let exp = export_file(&mf(p), &opt).unwrap();
+            let want = if head == HeadMode::O2o { "end2end" } else { "decoded" };
+            assert_eq!(exp.metadata.get("folo.onnx.outputs").map(String::as_str), Some(want));
         }
     }
     let mq = fused_v1("n", 2, HeadMode::O2m, 99, true);
@@ -159,13 +113,8 @@ fn onnx_extreme_images_corrupted_files_and_grad_scaler_hardening() {
     calibrate_v1(&mq, &rand_img_tensor(1, 64, 64, 100), Method::Mse).store(&mut meta).unwrap();
     let pq = dir.join("q.folo");
     folo_nn::io::save_weights(&pq, &meta, &mq).unwrap();
-    assert_eq!(
-        export_file(&ModelFile::open(&pq).unwrap(), &OnnxOptions { decode: true, ..OnnxOptions::new(64) })
-            .unwrap()
-            .outputs[0]
-            .name,
-        "detections"
-    );
+    let qopt = OnnxOptions { decode: true, ..OnnxOptions::new(64) };
+    assert_eq!(export_file(&mf(&pq), &qopt).unwrap().outputs[0].name, "detections");
 
     let imgs = [
         Image::new(1, 1, [200, 100, 50]),

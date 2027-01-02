@@ -1,28 +1,24 @@
 //! Analytic/mock and hardware-guarded live GPU tests for GPU auto-batch probing.
 
-use crate::common::{
-    base_auto_batch_req, cpu_tiny_train_cfg, gpu_dev, gpu_lock, mem_budget, shapes_cfg, synth_train_data,
-};
-use crate::resume;
+use crate::*;
 use folo_core::Device;
 use folo_gpu::{MemoryBudget, MemoryLimits, MemoryUsage, PoolStats};
 use folo_nn::Module;
 use folo_nn::optim::OptimKind;
-use folo_test_support::TestDir;
 use folo_vision::FoloV2Config;
 use folo_vision::loss::{DistillAdapters, DistillConfig};
 use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 use folo_vision::train::{
     AutoBatchRequest, BatchLimitFactor, DEFAULT_AUTO_BATCH_UTILIZATION, MAX_AUTO_BATCH_CLASSES,
-    MAX_AUTO_BATCH_UTILIZATION, MIN_AUTO_BATCH_UTILIZATION, TrainConfig, TrainData, TrainOptions, Trainer,
-    auto_batch_plan, estimate_training_footprint, probe_batch_size,
+    MAX_AUTO_BATCH_UTILIZATION, MIN_AUTO_BATCH_UTILIZATION, auto_batch_plan, estimate_training_footprint,
+    probe_batch_size,
 };
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
 fn tiny_data() -> TrainData {
-    synth_train_data(&shapes_cfg(2, 2, 64, 7, &["circle", "square"]))
+    shapes_data(2, 2, 7)
 }
 fn req_with(arch: &str, f: impl FnOnce(&mut AutoBatchRequest)) -> AutoBatchRequest {
     let mut r = base_auto_batch_req(arch);
@@ -393,21 +389,15 @@ fn cross_kd_and_fdr_edge_footprint_accounting() {
 
 #[test]
 fn cpu_and_gpu_auto_batch_probe_and_trainer_resume_e2e() {
-    let auto_cfg = |device: &str| TrainConfig {
-        nbs: 4,
-        device: device.into(),
-        auto_batch: true,
-        auto_batch_target: 0.80,
-        ..cpu_tiny_train_cfg(1)
+    let auto_cfg = |device: &str| {
+        let mut c = cpu_tiny_train_cfg(1);
+        (c.nbs, c.device, c.auto_batch, c.auto_batch_target) = (4, device.into(), true, 0.80);
+        c
     };
     assert!(probe_batch_size(Device::Cpu, &base_auto_batch_req("folo-n")).unwrap().is_none());
     let dir = TestDir::new("auto-batch-cpu");
-    let mut tr = Trainer::new(
-        auto_cfg("cpu"),
-        tiny_data(),
-        TrainOptions { run_dir: Some(dir.to_path_buf()), ..Default::default() },
-    )
-    .unwrap();
+    let dir_opts = |d: &TestDir| TrainOptions { run_dir: Some(d.to_path_buf()), ..Default::default() };
+    let mut tr = Trainer::new(auto_cfg("cpu"), tiny_data(), dir_opts(&dir)).unwrap();
     assert!(tr.config().batch == 2 && tr.auto_batch_plan().is_none());
     assert_eq!(
         resume(tr.run().unwrap().last.unwrap(), tiny_data(), TrainOptions::default()).config().batch,
@@ -416,32 +406,23 @@ fn cpu_and_gpu_auto_batch_probe_and_trainer_resume_e2e() {
 
     let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
-    let plan = probe_batch_size(
-        dev,
-        &req_with("folo-n", |r| {
-            (r.imgsz, r.num_classes, r.requested_batch, r.nominal_batch) = (128, 2, 4, 8)
-        }),
-    )
-    .unwrap()
-    .unwrap();
+    let r_gpu =
+        req_with("folo-n", |r| (r.imgsz, r.num_classes, r.requested_batch, r.nominal_batch) = (128, 2, 4, 8));
+    let plan = probe_batch_size(dev, &r_gpu).unwrap().unwrap();
     assert!(plan.fits && plan.chosen_batch >= 1 && plan.per_sample_bytes > 0);
 
     let gpu_cfg = auto_cfg(&dev.to_string());
-    let err = Trainer::new(
-        TrainConfig { distill: Some(DistillConfig::new("nonexistent-teacher.folo")), ..gpu_cfg.clone() },
-        tiny_data(),
-        TrainOptions::default(),
-    )
-    .err()
-    .unwrap();
-    assert!(err.to_string().contains("distill.teacher"), "{err}");
+    let bad =
+        TrainConfig { distill: Some(DistillConfig::new("nonexistent-teacher.folo")), ..gpu_cfg.clone() };
+    assert!(
+        Trainer::new(bad, tiny_data(), TrainOptions::default())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("distill.teacher")
+    );
     let gdir = TestDir::new("auto-batch-gpu");
-    let mut gtr = Trainer::new(
-        gpu_cfg,
-        tiny_data(),
-        TrainOptions { run_dir: Some(gdir.to_path_buf()), ..Default::default() },
-    )
-    .unwrap();
+    let mut gtr = Trainer::new(gpu_cfg, tiny_data(), dir_opts(&gdir)).unwrap();
     let tp = gtr.auto_batch_plan().cloned().unwrap();
     assert!(
         tp.fits

@@ -1,7 +1,5 @@
 //! GPU parity and edge-case tests for Small-Target-Aware Label Assignment (`loss.tal.stal_min_px`).
 
-use folo_core::rng::Rng;
-use folo_core::{Device, Tensor};
 use folo_vision::assign::TalConfig;
 use folo_vision::boxes::Xyxy;
 use folo_vision::decode::{Anchors, make_anchors};
@@ -11,12 +9,11 @@ use folo_vision::loss::{
 };
 use folo_vision::model::v2::iou_quality_loss as iou_quality_loss_host;
 
-use crate::common::gpu::{close_slice, f32s, on_dev};
-use crate::gpu;
 use crate::loss::{
     MATH_OPTS, assert_same_assignment, check_parity, gpu_gts_boxes, gpu_loss_settings, single_anchor,
     single_gt, to_gpu_gts,
 };
+use crate::*;
 
 #[track_caller]
 fn check_assignment(
@@ -41,40 +38,32 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
         Tensor::randn([b, 4 * r, a], 0.0, 1.4, &mut rng),
         Tensor::rand_uniform([b, nc, a], -5.5, 2.0, &mut rng),
     );
+    let bx_t = |bs: &[[f32; 4]], labels: &[u32]| ImageTargets {
+        boxes: bs.iter().map(|&[x1, y1, x2, y2]| Xyxy::new(x1, y1, x2, y2)).collect(),
+        labels: labels.to_vec(),
+        weights: None,
+    };
     let tgts = vec![
-        ImageTargets {
-            boxes: vec![
-                Xyxy::new(30., 30., 34., 34.),
-                Xyxy::new(10., 40., 18., 60.),
-                Xyxy::new(50., 12., 70., 20.),
-                Xyxy::new(84., 84., 96., 96.),
-                Xyxy::new(0., 0., 4., 4.),
-                Xyxy::new(40., 40., 104., 104.),
+        bx_t(
+            &[
+                [30., 30., 34., 34.],
+                [10., 40., 18., 60.],
+                [50., 12., 70., 20.],
+                [84., 84., 96., 96.],
+                [0., 0., 4., 4.],
+                [40., 40., 104., 104.],
             ],
-            labels: vec![0, 1, 2, 3, 4, 1],
-            weights: None,
-        },
+            &[0, 1, 2, 3, 4, 1],
+        ),
         ImageTargets::default(),
-        ImageTargets {
-            boxes: vec![
-                Xyxy::new(10., 10., 110., 110.),
-                Xyxy::new(50., 50., 54., 54.),
-                Xyxy::new(2., 90., 18., 106.),
-                Xyxy::new(112., 4., 116., 104.),
-            ],
-            labels: vec![0, 2, 3, 4],
-            weights: None,
-        },
-        ImageTargets {
-            boxes: vec![
-                Xyxy::new(-2., -2., 2., 2.),
-                Xyxy::new(60., 60., 64., 64.),
-                Xyxy::new(61., 61., 65., 65.),
-                Xyxy::new(62., 62., 66., 66.),
-            ],
-            labels: vec![1, 0, 2, 3],
-            weights: None,
-        },
+        bx_t(
+            &[[10., 10., 110., 110.], [50., 50., 54., 54.], [2., 90., 18., 106.], [112., 4., 116., 104.]],
+            &[0, 2, 3, 4],
+        ),
+        bx_t(
+            &[[-2., -2., 2., 2.], [60., 60., 64., 64.], [61., 61., 65., 65.], [62., 62., 66., 66.]],
+            &[1, 0, 2, 3],
+        ),
     ];
 
     let (bd, cd) = (on_dev(&bx, dev), on_dev(&cx, dev));
@@ -132,12 +121,11 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
         "stal16_soft",
     );
 
-    // Zero-sync GPU iou_quality_loss & go_lsd_loss on STAL device assignment
     let aux_cfg = LossConfig {
         box_loss: BoxLossKind::Rpiou,
         nwd_weight: 0.25,
         golsd_weight: 0.5,
-        golsd_temp: 2.0,
+        golsd_temp: 2.,
         ..loss(eps_free(no_min))
     };
     let (iou_h, early_h) = (
@@ -177,7 +165,6 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
     }
     assert!(folo_gpu::GpuContext::shared().unwrap().kernels_without_registry().is_empty());
 
-    // Edge cases: wide fallback, donor steal, last-resort steal, zero-score lift, degenerate GTs, topk=2 tie-break, validation, subnormals
     let r4 = 4usize;
     let row = |n| Anchors {
         points: (0..n).map(|i| [0.5 + i as f32, 0.5]).collect(),
@@ -188,17 +175,10 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
     let mut cls10 = vec![-4.6f32; 50];
     (0..4).for_each(|g| (cls10[g * 10 + 2 * g], cls10[g * 10 + 2 * g + 1]) = (4.6, 4.6));
     let cx10 = Tensor::from_vec(cls10, [1, 5, 10]).unwrap();
-    let tgts10 = [ImageTargets {
-        boxes: vec![
-            Xyxy::new(2., 2., 14., 6.),
-            Xyxy::new(18., 2., 30., 6.),
-            Xyxy::new(34., 2., 46., 6.),
-            Xyxy::new(50., 2., 62., 6.),
-            Xyxy::new(3., 2.5, 5., 5.5),
-        ],
-        labels: vec![0, 1, 2, 3, 4],
-        weights: None,
-    }];
+    let tgts10 = [bx_t(
+        &[[2., 2., 14., 6.], [18., 2., 30., 6.], [34., 2., 46., 6.], [50., 2., 62., 6.], [3., 2.5, 5., 5.5]],
+        &[0, 1, 2, 3, 4],
+    )];
     let cfg10 = LossConfig {
         reg_max: r4,
         tal: TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..Default::default() },
@@ -213,11 +193,7 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
         Tensor::full([1, 4 * r4, 3], 0.25),
         Tensor::from_slice(&[3.0f32, 3., 3., -3., -3., -3.], [1, 2, 3]).unwrap(),
     );
-    let tgts3 = [ImageTargets {
-        boxes: vec![Xyxy::new(0., 0., 24., 24.), Xyxy::new(2., 2., 6., 6.)],
-        labels: vec![0, 1],
-        weights: None,
-    }];
+    let tgts3 = [bx_t(&[[0., 0., 24., 24.], [2., 2., 6., 6.]], &[0, 1])];
     check_parity(dev, &anc3, (&bx3, &cx3), &tgts3, &cfg10, MATH_OPTS, "steal_donor");
 
     let (anc2, bx2, cx2) = (
@@ -225,27 +201,17 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
         Tensor::zeros([1, 4 * r4, 2]),
         Tensor::from_slice(&[4.0f32, 4., -4., -4.], [1, 2, 2]).unwrap(),
     );
-    let tgts2 = [ImageTargets {
-        boxes: vec![Xyxy::new(1., 2., 15., 6.), Xyxy::new(2., 2.5, 5., 5.5)],
-        labels: vec![0, 1],
-        weights: None,
-    }];
+    let tgts2 = [bx_t(&[[1., 2., 15., 6.], [2., 2.5, 5., 5.5]], &[0, 1])];
     assert_eq!(check_assignment(dev, &bx2, &cx2, &anc2, &tgts2, &cfg10).label, vec![1, 0]);
 
     let (cx_neg, tgts_lift) = (Tensor::full([1, 2, 3], -100.0), single_gt(2., 2., 6., 6.));
     let got_lift = check_assignment(dev, &bx3, &cx_neg, &anc3, &tgts_lift, &cfg10);
     assert!(got_lift.num_fg() >= 2 && got_lift.score.iter().all(|s| (0.1..=1.0).contains(s)));
-    let (lg_l, lh_l) = (
-        detection_loss(&on_dev(&bx3, dev), &on_dev(&cx_neg, dev), &anc3, &tgts_lift, &cfg10).unwrap(),
-        detection_loss_host(&bx3, &cx_neg, &anc3, &tgts_lift, &cfg10).unwrap(),
-    );
+    let lg_l = detection_loss(&on_dev(&bx3, dev), &on_dev(&cx_neg, dev), &anc3, &tgts_lift, &cfg10).unwrap();
+    let lh_l = detection_loss_host(&bx3, &cx_neg, &anc3, &tgts_lift, &cfg10).unwrap();
     assert!((lg_l.total_value - lh_l.total_value).abs() <= 2e-4 * lh_l.total_value.abs().max(1.0));
 
-    let tgts_bad = [ImageTargets {
-        boxes: vec![Xyxy::new(f32::NAN, 0., 4., 4.), Xyxy::new(4., 4., 4., 8.), Xyxy::new(8., 8., 4., 4.)],
-        labels: vec![0, 0, 1],
-        weights: None,
-    }];
+    let tgts_bad = [bx_t(&[[f32::NAN, 0., 4., 4.], [4., 4., 4., 8.], [8., 8., 4., 4.]], &[0, 0, 1])];
     assert_eq!(
         (
             assign_batch_device(&on_dev(&bx3, dev), &on_dev(&cx3, dev), &anc3, &tgts_bad, &cfg10)
@@ -258,6 +224,7 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
 
     let anc_thin =
         Anchors { points: vec![[8., 1.], [9., 8.], [7., 8.]], strides: vec![1.; 3], ..Default::default() };
+    let cfg_k2 = LossConfig { tal: TalConfig { topk: 2, ..cfg10.tal }, ..cfg10 };
     assert_eq!(
         check_assignment(
             dev,
@@ -265,7 +232,7 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
             &Tensor::zeros([1, 2, 3]),
             &anc_thin,
             &single_gt(7.5, 0., 8.5, 16.),
-            &LossConfig { tal: TalConfig { topk: 2, ..cfg10.tal }, ..cfg10 }
+            &cfg_k2
         )
         .num_fg(),
         2
@@ -280,7 +247,6 @@ fn gpu_stal_assign_loss_aux_and_edge_cases_match_host() {
         assert!(folo_gpu::detect::assign(&bd3, &cd3, &at3, &gts3, r4, &tal).is_err());
     }
 
-    // Subnormal rounding, subnormal divisor, and extreme exponents
     let (bx_s, logit) = (Tensor::zeros([1, 4 * r4, 1]), (16.0f32 / 9.0).ln());
     let base = TalConfig {
         topk: 1,

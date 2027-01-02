@@ -1,13 +1,13 @@
 //! Integration tests for flagship ViT backbones (`dinov2_b`, `dinov2_b_reg4`, `dinov2_l_reg4`):
 //! specs, exact parameter counts, footprint/auto-batch growth, and 24-block parity.
 
-use folo_nn::io::{FileKind, LoadOptions, Metadata, ModelFile, Purpose, save_weights};
+use folo_nn::io::{FileKind, LoadOptions, Metadata, Purpose, save_weights};
 use folo_nn::optim::StandardGroups;
 use folo_test_support::TestDir;
 use folo_vision::TrainConfig;
 use folo_vision::model::blocks::{Fuse, Init};
 use folo_vision::model::v2::{ScalingV2, VitBackboneSpec, VitStaBackbone};
-use folo_vision::train::{AutoBatchRequest, auto_batch_plan, estimate_training_footprint};
+use folo_vision::train::{auto_batch_plan, estimate_training_footprint};
 
 use crate::*;
 
@@ -95,8 +95,7 @@ fn dinov2_flagship_specs_params_footprint_and_24_block_parity() {
         80,
         1000,
     );
-    let l_neck_head =
-        estimate_training_footprint(&req_ls).unwrap().model_params - expected_vit_sta_params(spec_s, 3, l_ch);
+    let l_neck_head = fp_params(&req_ls) - expected_vit_sta_params(spec_s, 3, l_ch);
     let gpu_24g = mem_budget(Some(24 * GIB), 4 * GIB, 2 * GIB);
     for (scale, vit, spec, exact_total, min_ratio) in [
         ("l", "dinov2_b", spec_b, 96_536_176usize, 2.5f64),
@@ -114,31 +113,21 @@ fn dinov2_flagship_specs_params_footprint_and_24_block_parity() {
         if scale == "l" {
             assert_eq!(expected_vit_sta_params(spec, 3, l_ch) + l_neck_head, exact_total);
         }
-        let tcfg = TrainConfig {
-            imgsz: 640,
-            amp: true,
-            v2_vit_backbone: Some(vit.into()),
-            ..TrainConfig::for_arch(format!("folo2-{scale}"))
-        };
+        let mut tcfg = TrainConfig::for_arch(format!("folo2-{scale}"));
+        (tcfg.imgsz, tcfg.amp, tcfg.v2_vit_backbone) = (640, true, Some(vit.into()));
         let fp_off = estimate_training_footprint(&auto_batch_req(&tcfg, 80, 1000)).unwrap();
-        let fp_on = estimate_training_footprint(&auto_batch_req(
-            &TrainConfig { grad_checkpoint: true, ..tcfg },
-            80,
-            1000,
-        ))
-        .unwrap();
-        assert!(
-            (fp_off.model_params, fp_on.model_params) == (exact_total, exact_total)
-                && fp_off.per_sample_bytes as f64 / fp_on.per_sample_bytes as f64 >= min_ratio
-        );
-        let req_plan = AutoBatchRequest {
-            imgsz: 640,
-            amp: true,
-            requested_batch: 16,
-            nominal_batch: 64,
-            model_config: Some(mc),
-            ..base_auto_batch_req(&format!("folo2-{scale}"))
-        };
+        tcfg.grad_checkpoint = true;
+        let fp_on = estimate_training_footprint(&auto_batch_req(&tcfg, 80, 1000)).unwrap();
+        assert_eq!((fp_off.model_params, fp_on.model_params), (exact_total, exact_total));
+        assert!(fp_off.per_sample_bytes as f64 / fp_on.per_sample_bytes as f64 >= min_ratio);
+        let mut req_plan = base_auto_batch_req(&format!("folo2-{scale}"));
+        (
+            req_plan.imgsz,
+            req_plan.amp,
+            req_plan.requested_batch,
+            req_plan.nominal_batch,
+            req_plan.model_config,
+        ) = (640, true, 16, 64, Some(mc));
         let (p_off, p_on) = (
             auto_batch_plan(&req_plan, &gpu_24g).unwrap(),
             auto_batch_plan(&req_plan.with_grad_checkpoint(true), &gpu_24g).unwrap(),
@@ -153,10 +142,7 @@ fn dinov2_flagship_specs_params_footprint_and_24_block_parity() {
     fn as_arr(p: &(Tensor, Tensor, Tensor, Tensor, Tensor)) -> [&Tensor; 5] {
         [&p.0, &p.1, &p.2, &p.3, &p.4]
     }
-    let unfused = {
-        let _g = no_grad();
-        bb.forward_pyramid(&x_rect).unwrap()
-    };
+    let unfused = ng(|| bb.forward_pyramid(&x_rect).unwrap());
     let path = dir.path().join("vit24_backbone.folo");
     let meta = Metadata::new(
         FileKind::Weights,
@@ -167,24 +153,17 @@ fn dinov2_flagship_specs_params_footprint_and_24_block_parity() {
     .unwrap();
     save_weights(&path, &meta, &bb).unwrap();
     let loaded = VitStaBackbone::new(spec24, 3, out_ch, &mut Init::new(&mut CoreRng::seed(99))).unwrap();
-    let rep = ModelFile::open(&path).unwrap().load(&loaded, &LoadOptions::strict(Purpose::Training)).unwrap();
+    let rep = mf(&path).load(&loaded, &LoadOptions::strict(Purpose::Training)).unwrap();
     assert!(rep.skipped.is_empty() && rep.missing.is_empty());
     loaded.eval();
-    let rt = {
-        let _g = no_grad();
-        loaded.forward_pyramid(&x_rect).unwrap()
-    };
-    for (a, b) in as_arr(&unfused).into_iter().zip(as_arr(&rt)) {
-        assert_eq!(f32s(a), f32s(b));
-    }
+    let rt = ng(|| loaded.forward_pyramid(&x_rect).unwrap());
+    as_arr(&unfused).into_iter().zip(as_arr(&rt)).for_each(|(a, b)| assert_eq!(f32s(a), f32s(b)));
     bb.fuse_().unwrap();
-    let fused = {
-        let _g = no_grad();
-        bb.forward_pyramid(&x_rect).unwrap()
-    };
-    for (a, b) in as_arr(&unfused).into_iter().zip(as_arr(&fused)) {
-        assert_rel_close(&f32s(a), &f32s(b), 1e-4, "24-block fuse");
-    }
+    let fused = ng(|| bb.forward_pyramid(&x_rect).unwrap());
+    as_arr(&unfused)
+        .into_iter()
+        .zip(as_arr(&fused))
+        .for_each(|(a, b)| assert_rel_close(&f32s(a), &f32s(b), 1e-4, "24-block fuse"));
 
     let spec_ck = VitBackboneSpec { dim: 16, heads: 2, sta_channels: [4, 8, 8], ..spec24 };
     let bb_ref = VitStaBackbone::new(spec_ck, 3, out_ch, &mut Init::new(&mut CoreRng::seed(41))).unwrap();

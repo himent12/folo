@@ -1,17 +1,10 @@
 //! FlashAttention GPU parity (F32, F16 non-TC, F16 TC), `GradScaler(65536)` safety, finite-difference
 //! grad check, `ForwardPlans` replay, VRAM materialisation check, and peaked / large-equal-logit backward parity.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
 use folo_gpu::GpuOptions;
 use folo_nn::{Module, RoPE2d};
 
-use super::{
-    TEST_LOCK, TcDevs, assert_bwd_coop_ops, assert_close, assert_plan_replays, assert_registered,
-    call_flash_bwd, check_grad, check_grads, check_unscaled_grads, close, dev_randn, flash_params,
-    from_storage_t, full_on, gpu_finite_diff_check, gpu_vec, leaf, maybe_leaf, peaked_qkv_vecs,
-    private_dev_opts, to_dev, trace_ops,
-};
+use crate::*;
 
 fn unfused_attn_ref(
     q: &Tensor,
@@ -158,9 +151,8 @@ fn flash_attn_gpu_parity_f32_f16_tc_nontc_and_grad_check() {
                 rand_qkv_ref((b, h, n, n, hd), (false, 0, false), (0.8, 0.05), &mut rng);
             let [q16, k16, v16] = [&q_c, &k_c, &v_c].map(|t| leaf(t, dev, DType::F16));
             let o16 = Tensor::flash_attn(&q16, &k16, &v16, (hd as f32).powf(-0.5), false).unwrap();
-            let (gs, bops) = trace_ops(ctx, || {
-                o16.backward_with(&to_dev(&go_c.mul_scalar(65536.0).unwrap(), dev, DType::F16)).unwrap()
-            });
+            let g65 = to_dev(&go_c.mul_scalar(65536.0).unwrap(), dev, DType::F16);
+            let (gs, bops) = trace_ops(ctx, || o16.backward_with(&g65).unwrap());
             if use_tc {
                 assert_bwd_coop_ops(&bops, "GradScaler");
             } else {

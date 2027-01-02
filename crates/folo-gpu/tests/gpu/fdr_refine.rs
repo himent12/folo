@@ -1,18 +1,12 @@
 //! Parity of fused `LoopedFdrHead` edge kernels with separate summary + edge-sampling ops,
 //! and of the differentiable channel gate with separate casts and products.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::{
     fdr_dwfilm, fdr_dwfilm_table, fdr_edge_feat_backward, fdr_edge_summary, fdr_edge_summary_backward,
     fdr_refine_supported, try_channel_scale_f32_gate, try_fdr_edge_sample, try_fdr_summary,
 };
 
-use super::{
-    PoisonGuard, TEST_LOCK, assert_close_scaled, assert_modified_in_place, assert_ops, assert_registered,
-    check_replay, close, dev_unif, f32s, float_dtypes, gpu_finite_diff_check, gpu_vec, leaf, leaf_vec,
-    private_dev_with_buffers, private_no_f16_dev, rand_u, zeros_on,
-};
+use crate::*;
 
 fn check_edges(
     dev: Device,

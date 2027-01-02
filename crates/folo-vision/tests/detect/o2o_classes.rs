@@ -1,18 +1,12 @@
 //! The class filter of the one-to-one head runs before its `max_det` cut (`docs/MODEL.md` §6.6).
 
 use folo_core::rng::Rng as CoreRng;
-use folo_core::{Tensor, no_grad};
 use folo_nn::Conv2d;
-use folo_vision::model::HeadMode;
-use folo_vision::model::v2::FoloV2Config;
-use folo_vision::nms::{Candidate, Detection, NmsConfig, topk_candidates, topk_detections};
-use folo_vision::{Anchors, PredictConfig, Predictor, Xyxy};
+use folo_vision::nms::{Candidate, NmsConfig, topk_candidates, topk_detections};
+use folo_vision::{Anchors, Xyxy};
 
-use crate::common::{
-    Rng, assert_dense_eq_lazy_v2, bbox, det_bits, fused_v1, fused_v2, gpu::f32s, lazy_dets_v1, pcfg,
-    rand_image, rand_img_tensor,
-};
-use crate::{batch_det_bits, set_biases};
+use crate::common::gpu::f32s;
+use crate::*;
 
 const NC: usize = 5;
 
@@ -123,10 +117,8 @@ fn o2o_class_filter_before_max_det_reference_v1_v2_and_predictor() {
         let mut want1 = v1.forward(&x).unwrap().detections(&all).unwrap();
         want1.iter_mut().for_each(|d| d.truncate(5));
         let got1 = v1.forward(&x).unwrap().detections(&cfg).unwrap();
-        assert_eq!(
-            (batch_det_bits(&got1), batch_det_bits(&lazy_dets_v1(&v1, &x, &cfg))),
-            (batch_det_bits(&want1), batch_det_bits(&want1))
-        );
+        let w1b = batch_det_bits(&want1);
+        assert_eq!((batch_det_bits(&got1), batch_det_bits(&lazy_dets_v1(&v1, &x, &cfg))), (w1b.clone(), w1b));
         let mut want2 = assert_dense_eq_lazy_v2(&v2, &x, &all, "v2 o2o all");
         want2.iter_mut().for_each(|d| d.truncate(5));
         assert_eq!(batch_det_bits(&assert_dense_eq_lazy_v2(&v2, &x, &cfg, "v2 o2o")), batch_det_bits(&want2));

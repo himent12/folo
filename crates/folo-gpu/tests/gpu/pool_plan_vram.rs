@@ -1,15 +1,11 @@
 //! GPU integration tests for cross-size `ForwardPlans` aliasing under `poison_uninit(true)`,
 //! `BufferPool` 1-bucket-up reuse accounting, and training-wave VRAM soft-limit enforcement.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
 use folo_gpu::ForwardPlans;
 use folo_nn::optim::{AdamW, Optimizer, StandardGroups};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, Result};
 
-use super::{
-    PoisonGuard, TEST_LOCK, dev_randn, f16_bits, f32_bits, float_dtypes, full_on, private_dev, to_dev,
-};
+use crate::*;
 
 const MIB: u64 = 1 << 20;
 
@@ -193,7 +189,7 @@ fn forward_plan_cross_size_aliasing_poisoned_bit_exact_and_saves_vram() {
 
 #[test]
 fn pool_one_bucket_up_reuse_and_training_waves_soft_limit() {
-    let _no_poison = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _no_poison = read_lock();
     let Some((dev, ctx)) = private_dev() else { return };
     ctx.release_memory().unwrap();
     ctx.reset_peak_memory();

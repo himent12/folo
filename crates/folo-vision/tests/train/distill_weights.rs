@@ -1,11 +1,9 @@
 //! Weighted multi-teacher ensemble distillation (`teacher_weights` normalization, bit-exact resume, and override validation).
 
-use crate::common::{log_messages, run_and_assert_resume_bit_exact};
 use crate::distill::{assert_has_log, data, fused_teacher, micro_v2, resume_with, stop_at_one, train};
-use folo_nn::io::ModelFile;
-use folo_test_support::TestDir;
+use crate::*;
+use folo_vision::DistillConfig;
 use folo_vision::train::ResumeOverrides;
-use folo_vision::{DistillConfig, TrainConfig, TrainOptions, Trainer};
 
 #[test]
 fn multi_teacher_weights_normalization_resume_and_override_validation() {
@@ -33,33 +31,24 @@ fn multi_teacher_weights_normalization_resume_and_override_validation() {
         "weighted resume",
     );
     assert_has_log(&log_messages(&log_wb), &["w=0.750", "w=0.250"]);
-    assert_eq!(
-        ModelFile::open(dir.join("w-b/weights/last.folo")).unwrap().checkpoint().unwrap().train["distill"]["teacher_weights"],
-        serde_json::json!([0.75, 0.25])
-    );
+    let ck = mf(dir.join("w-b/weights/last.folo"));
+    assert_eq!(ck.checkpoint().unwrap().train["distill"]["teacher_weights"], serde_json::json!([0.75, 0.25]));
 
     let ov_dir = dir.join("w-override");
     stop_at_one(&ov_dir, w_cfg(2, None), data());
     let bad_ov = DistillConfig { teacher_weights: Some(vec![0.5, 0.3, 0.2]), ..DistillConfig::new(&spec) };
+    let r_ov = ResumeOverrides { distill: Some(bad_ov), ..Default::default() };
     for err in [
-        Trainer::resume(
-            ov_dir.join("weights/last.folo"),
-            data(),
-            TrainOptions::default(),
-            ResumeOverrides { distill: Some(bad_ov), ..Default::default() },
-        )
-        .err()
-        .unwrap(),
+        Trainer::resume(ov_dir.join("weights/last.folo"), data(), TrainOptions::default(), r_ov)
+            .err()
+            .unwrap(),
         Trainer::new(w_cfg(1, Some(vec![1.0])), data(), TrainOptions::default()).err().unwrap(),
     ] {
         assert!(err.code() == "invalid_config" && err.to_string().contains("expected 2"));
     }
-    let (mut rw, log_rw) = resume_with(
-        &ov_dir,
-        data(),
-        DistillConfig { iou_gain: 0.5, teacher_weights: Some(vec![0.9, 0.1]), ..DistillConfig::new(&spec) },
-        None,
-    );
+    let d_rw =
+        DistillConfig { iou_gain: 0.5, teacher_weights: Some(vec![0.9, 0.1]), ..DistillConfig::new(&spec) };
+    let (mut rw, log_rw) = resume_with(&ov_dir, data(), d_rw, None);
     assert_eq!(rw.run().unwrap().epochs_completed, 2);
     assert_has_log(&log_messages(&log_rw), &["w=0.900", "w=0.100"]);
 }

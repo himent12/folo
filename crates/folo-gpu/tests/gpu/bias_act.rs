@@ -1,16 +1,8 @@
 //! Integration tests for differentiable fused GPU `try_bias_act` (`GELU`/`SiLU`) and `try_bias_mask_softmax`.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
 use folo_gpu::{BiasAct, try_bias_act, try_bias_mask_softmax};
 
-use crate::{
-    PoisonGuard, TEST_LOCK, assert_all_finite, assert_all_zero, assert_close, assert_deterministic,
-    assert_modified_in_place, assert_nan_pattern_matches, assert_ops, assert_plan_replays, assert_registered,
-    assert_vram_less, check_grad, check_named_grads, check_unscaled_grads, cpu_leaf, f32_bits, f32s,
-    gpu_finite_diff_sampled, leaf, maybe_leaf, maybe_leaf_cpu, op_names, private_dev, private_no_f16_dev,
-    randn, randn_s, rounded, rounded_leaf, to_dev, to_f32_t, trace_ops, zeros_on,
-};
+use crate::*;
 
 fn ba(x: &Tensor, b: Option<&Tensor>, act: BiasAct, dt: DType) -> Tensor {
     try_bias_act(x, b, act, dt).unwrap().unwrap()
@@ -34,7 +26,7 @@ fn unf_sbm(s: &Tensor, b: &Tensor, m: Option<&Tensor>) -> Tensor {
 
 #[test]
 fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
-    let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _read = read_lock();
     let Some((dev, ctx)) = private_dev() else { return };
     let Some((dev_nf, ctx_nf)) = private_no_f16_dev() else { return };
     let has_f16 = folo_core::backend::computes_f16(dev);
@@ -198,16 +190,8 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
     );
     let y32 = ba(&x32, Some(&b32), BiasAct::Gelu, DType::F32);
     assert_all_finite(y32.sum_all().unwrap().backward().unwrap().get(&x32).unwrap(), "!f16");
-    assert!(
-        try_bias_act(
-            &to_dev(&randn(&[2, 8, 16], 16710), dev_nf, DType::F16),
-            Some(&b32),
-            BiasAct::Gelu,
-            DType::F32
-        )
-        .unwrap()
-        .is_none()
-    );
+    let x16_nf = to_dev(&randn(&[2, 8, 16], 16710), dev_nf, DType::F16);
+    assert!(try_bias_act(&x16_nf, Some(&b32), BiasAct::Gelu, DType::F32).unwrap().is_none());
     assert!(try_bias_act(&x32, Some(&b32), BiasAct::Gelu, DType::F16).unwrap().is_none());
 
     let mut srng = Rng::seed(16720);

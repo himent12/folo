@@ -1,18 +1,11 @@
 //! Integration tests for differentiable ViT QKV/windowed FlashAttention GPU kernels:
 //! `try_qkv_split_heads`, `try_vit_window_qkv_split`, `try_vit_window_unpartition`, `try_vit_qkv_flash_attn`.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, with_no_grad};
 use folo_gpu::{
     try_qkv_split_heads, try_vit_qkv_flash_attn, try_vit_window_qkv_split, try_vit_window_unpartition,
 };
 
-use crate::{
-    PoisonGuard, TEST_LOCK, TcDevs, assert_all_finite, assert_close, assert_deterministic,
-    assert_modified_in_place, assert_nan_pattern_matches, assert_plan_replays, assert_registered, check_grad,
-    check_unscaled_grads, f32_bits, f32s, gpu_finite_diff_sampled, leaf, measure_vram_delta, op_names,
-    private_dev, private_no_f16_dev, randn, randn_s, rounded, rounded_leaf, to_dev, trace_ops, zeros_on,
-};
+use crate::*;
 
 type WinSpec = Option<(usize, usize, usize, usize, usize)>;
 
@@ -110,7 +103,7 @@ fn unf_attn(qkv: &Tensor, h: usize, sc: f32, win: WinSpec) -> Tensor {
 
 #[test]
 fn vit_qkv_split_window_and_flash_attn_parity_and_edges() {
-    let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _read = read_lock();
     let Some(tc) = TcDevs::new() else { return };
     if tc.ctx_tc.caps().max_storage_buffers < 8 {
         return;
@@ -338,13 +331,8 @@ fn vit_qkv_poison_zero_dim_and_f32_register_division() {
     for (b, n, win) in [(0usize, 16usize, None), (2, 0, None), (0, 20, Some((4, 4, 2, 2, 4)))] {
         let qkv = zeros_on([b, n, 96], DType::F32, dev).requires_grad_();
         let y = vit_attn(&qkv, 4, 8.0f32.powf(-0.5), win);
-        assert_eq!(
-            (
-                y.dims(),
-                y.backward_with(&zeros_on([b, n, 32], DType::F32, dev)).unwrap().get(&qkv).unwrap().dims()
-            ),
-            (&[b, n, 32][..], &[b, n, 96][..])
-        );
+        let dq = y.backward_with(&zeros_on([b, n, 32], DType::F32, dev)).unwrap();
+        assert_eq!((y.dims(), dq.get(&qkv).unwrap().dims()), (&[b, n, 32][..], &[b, n, 96][..]));
     }
 
     // `vit_win_unpart_bwd` divides register gradients in F32 before casting to F16 (`65536 / 4 = 16384`).

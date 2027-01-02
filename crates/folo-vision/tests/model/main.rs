@@ -24,9 +24,31 @@ pub(crate) use common::*;
 pub(crate) use folo_core::rng::Rng as CoreRng;
 pub(crate) use folo_core::{DType, Tensor, no_grad};
 pub(crate) use folo_nn::Module;
+pub(crate) use folo_test_support::TestDir;
 pub(crate) use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 pub(crate) use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 pub(crate) use folo_vision::nms::NmsConfig;
+
+/// Open a `.folo` [`folo_nn::io::ModelFile`].
+pub(crate) fn mf(p: impl AsRef<std::path::Path>) -> folo_nn::io::ModelFile {
+    folo_nn::io::ModelFile::open(p).unwrap()
+}
+
+/// Run `f` inside a `no_grad()` guard.
+pub(crate) fn ng<R>(f: impl FnOnce() -> R) -> R {
+    let _g = no_grad();
+    f()
+}
+
+/// Return `estimate_training_footprint(req).unwrap().model_params`.
+pub(crate) fn fp_params(req: &folo_vision::train::AutoBatchRequest) -> usize {
+    folo_vision::train::estimate_training_footprint(req).unwrap().model_params
+}
+
+/// Build a `Tensor` from a `Vec<f32>` and shape.
+pub(crate) fn t_vec(v: Vec<f32>, s: &[usize]) -> Tensor {
+    Tensor::from_vec(v, s).unwrap()
+}
 
 /// Build a default FOLO v1 detector for `scale` and `nc` classes.
 pub(crate) fn v1_model(scale: &str, nc: usize) -> FoloModel {
@@ -420,15 +442,9 @@ pub(crate) fn check_v2_int8_fake_quant_parity(
 ) -> folo_vision::model::quant::Calibration {
     use folo_vision::model::quant::{FakeQuant, Method, calibrate_v2};
     let cal = calibrate_v2(m, || imgs.iter().cloned().map(Ok), Method::MinMax).unwrap();
-    let fq = {
-        let _g = no_grad();
-        FakeQuant::new(&cal).features_v2(m, x).unwrap()
-    };
+    let fq = ng(|| FakeQuant::new(&cal).features_v2(m, x).unwrap());
     m.set_int8(Some(cal.clone())).unwrap();
-    let q = {
-        let _g = no_grad();
-        m.forward_features(x).unwrap()
-    };
+    let q = ng(|| m.forward_features(x).unwrap());
     for (lvl, (a, b)) in fq.iter().zip(&q).enumerate() {
         assert!(max_abs_diff(&f32s(a), &f32s(b)) < tol, "{tag} level {lvl}");
     }
@@ -443,7 +459,7 @@ pub(crate) fn nn_err<T>(r: folo_nn::Result<T>) -> folo_core::Result<T> {
 /// Save unfused, verify reload, fuse, verify fuse parity + fused export/reload; returns `(unfused_path, fused_path, fused_model, fused_heads)`.
 #[track_caller]
 pub(crate) fn check_v2_io_and_fuse(
-    dir: &folo_test_support::TestDir,
+    dir: &TestDir,
     tag: &str,
     m: &FoloV2Model,
     x: &Tensor,
@@ -453,13 +469,12 @@ pub(crate) fn check_v2_io_and_fuse(
     FoloV2Model,
     (folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2),
 ) {
-    use folo_nn::io::{FloatDType, ModelFile, Purpose};
+    use folo_nn::io::{FloatDType, Purpose};
     let h0 = run_v2_both_heads(m, x);
     assert!(h0.0.aux_box_raw.is_empty() && h0.1.aux_box_raw.is_empty(), "{tag}");
     let unfused_path = dir.path().join(format!("{tag}_unfused.folo"));
     m.save(&unfused_path).unwrap();
-    let (reloaded, rep) =
-        FoloV2Model::from_file(&ModelFile::open(&unfused_path).unwrap(), Purpose::Training).unwrap();
+    let (reloaded, rep) = FoloV2Model::from_file(&mf(&unfused_path), Purpose::Training).unwrap();
     assert!(rep.skipped.is_empty() && rep.missing.is_empty() && reloaded.config() == m.config(), "{tag}");
     reloaded.eval();
     assert_v2_heads_close(&h0, &run_v2_both_heads(&reloaded, x), 0.0, &format!("{tag} reload"));
@@ -472,12 +487,8 @@ pub(crate) fn check_v2_io_and_fuse(
     assert_v2_heads_close(&h0, &h1, 1e-4, &format!("{tag} fuse"));
     let fused_path = dir.path().join(format!("{tag}_fused.folo"));
     fused.export(&fused_path, FloatDType::F32).unwrap();
-    let inf = FoloV2Model::from_file_for_inference(
-        &ModelFile::open(&fused_path).unwrap(),
-        folo_core::Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let inf =
+        FoloV2Model::from_file_for_inference(&mf(&fused_path), folo_core::Device::Cpu, DType::F32).unwrap();
     assert!(inf.is_fused() && inf.config() == m.config(), "{tag}");
     assert_v2_heads_close(&h1, &run_v2_both_heads(&inf, x), 0.0, &format!("{tag} fused reload"));
     (unfused_path, fused_path, fused, h1)
@@ -486,18 +497,17 @@ pub(crate) fn check_v2_io_and_fuse(
 /// Run a 1-epoch v2 `Trainer`, verify `FoloV2Model::open` round-trip, then verify `--weights` transfer inherits the v2 config.
 #[track_caller]
 pub(crate) fn run_v2_train_and_inherit(
-    dir: &folo_test_support::TestDir,
+    dir: &TestDir,
     tcfg: folo_vision::TrainConfig,
     inherit_from: Option<std::path::PathBuf>,
     ds: &folo_data::synthetic::SyntheticConfig,
 ) -> (ModelConfig, folo_vision::Trainer) {
     use folo_api::RunStatus;
-    use folo_nn::io::ModelFile;
     use folo_vision::{TrainOptions, Trainer};
     let mut trainer = Trainer::new(tcfg, synth_train_data(ds), train_opts(Some(dir)).0).unwrap();
     assert_eq!((trainer.run().unwrap().status, trainer.epochs_completed()), (RunStatus::Completed, 1));
     let last = dir.path().join("weights/last.folo");
-    let saved_mc = ModelFile::open(&last).unwrap().metadata().config.clone();
+    let saved_mc = mf(&last).metadata().config.clone();
     assert_eq!(
         FoloV2Model::open(&last).unwrap().config(),
         &FoloV2Config::from_model_config(&saved_mc).unwrap()
@@ -509,7 +519,7 @@ pub(crate) fn run_v2_train_and_inherit(
 /// Save `legacy`, transfer weights into a fresh `target_cfg` model, and assert step-0 eval outputs match.
 #[track_caller]
 pub(crate) fn check_v2_step0_transfer(
-    dir: &folo_test_support::TestDir,
+    dir: &TestDir,
     file_name: &str,
     legacy: &FoloV2Model,
     target_cfg: FoloV2Config,
@@ -520,12 +530,9 @@ pub(crate) fn check_v2_step0_transfer(
     let path = dir.path().join(file_name);
     legacy.save(&path).unwrap();
     let tr = v2_model(target_cfg, Some(seed));
-    assert!(!tr.transfer_from(&folo_nn::io::ModelFile::open(&path).unwrap()).unwrap().loaded.is_empty());
+    assert!(!tr.transfer_from(&mf(&path)).unwrap().loaded.is_empty());
     tr.eval();
-    let (o_leg, o_tr) = {
-        let _g = no_grad();
-        (legacy.forward(x).unwrap(), tr.forward(x).unwrap())
-    };
+    let (o_leg, o_tr) = ng(|| (legacy.forward(x).unwrap(), tr.forward(x).unwrap()));
     assert_rel_close(&f32s(&o_leg.box_raw), &f32s(&o_tr.box_raw), 1e-5, &format!("{tag} step-0 box"));
     assert_rel_close(&f32s(&o_leg.cls_raw), &f32s(&o_tr.cls_raw), 1e-5, &format!("{tag} step-0 cls"));
 }

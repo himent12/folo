@@ -2,11 +2,12 @@
 
 use std::path::Path;
 
-use crate::common::{Rng, bbox, det, jitter, json_bbox, json_preds, sorted_json_paths, truth as gt};
-use folo_vision::Detection;
 use folo_vision::cocoeval::{CocoEval, CocoTruth};
 use folo_vision::metrics::{EvalConfig, EvalReport, Evaluator, Truth};
 use serde_json::Value;
+
+use crate::common::truth as gt;
+use crate::*;
 
 const AP_TP_FP_TP: f64 = (51.0 + 50.0 * 2.0 / 3.0) / 101.0;
 
@@ -18,6 +19,17 @@ fn eval_one(nc: usize, preds: &[Detection], truths: &[Truth]) -> EvalReport {
     let mut ev = Evaluator::new(nc);
     ev.add_image(preds, truths);
     ev.compute()
+}
+
+fn eval_merge(nc: usize, cfg: EvalConfig, imgs: &[(Vec<Detection>, Vec<Truth>)]) -> EvalReport {
+    let mut parts: Vec<_> = (0..3).map(|_| Evaluator::with_config(nc, cfg.clone())).collect();
+    let chunk = imgs.len().div_ceil(3);
+    for (i, (ps, ts)) in imgs.iter().enumerate() {
+        parts[i / chunk].add_image(ps, ts);
+    }
+    let mut merged = parts.remove(0);
+    parts.into_iter().for_each(|p| merged.merge(p));
+    merged.compute()
 }
 
 #[test]
@@ -33,19 +45,14 @@ fn evaluator_hand_computed_math_edge_cases_and_invariants() {
     let c = &r.curves.per_class[0];
     assert!(
         c.pr.len() == 101
-            && close(c.pr[50], 1.0)
-            && close(c.pr[51], 2.0 / 3.0)
+            && close(c.pr[50], 1.)
+            && close(c.pr[51], 2. / 3.)
             && close(c.precision[80], 0.5)
             && close(c.recall[80], 0.5)
     );
-
     let r_inc = eval_one(1, &[det(0., 0., 6., 10., 0.5, 0)], &[gt(0., 0., 10., 10., 0)]);
-    assert!(
-        close(r_inc.map50, 1.0)
-            && close(r_inc.map50_95, 0.3)
-            && close(r_inc.per_class[0].ap[2], 1.0)
-            && close(r_inc.per_class[0].ap[3], 0.0)
-    );
+    let ap_i = &r_inc.per_class[0].ap;
+    assert!(close(r_inc.map50, 1.) && close(r_inc.map50_95, 0.3) && close(ap_i[2], 1.) && close(ap_i[3], 0.));
     let r_dup = eval_one(
         1,
         &[det(0., 0., 52., 100., 0.9, 0), det(0., 0., 100., 100., 0.8, 0)],
@@ -108,7 +115,7 @@ fn evaluator_hand_computed_math_edge_cases_and_invariants() {
     cev.add_image(&area_p, &area_t);
     let cr = cev.compute();
     assert!(
-        close(cr.map50_95, 1.0)
+        close(cr.map50_95, 1.)
             && cr.per_class[0].truths == 1
             && close(eval_one(1, &area_p, &area_t).map50_95, AP_TP_FP_TP)
     );
@@ -167,14 +174,8 @@ fn evaluator_hand_computed_math_edge_cases_and_invariants() {
         .collect();
     for cfg in [EvalConfig::default(), EvalConfig::coco()] {
         let mut whole = Evaluator::with_config(3, cfg.clone());
-        let mut parts: Vec<_> = (0..3).map(|_| Evaluator::with_config(3, cfg.clone())).collect();
-        for (i, (ps, ts)) in stress.iter().enumerate() {
-            whole.add_image(ps, ts);
-            parts[i / 4].add_image(ps, ts);
-        }
-        let mut merged = parts.remove(0);
-        parts.into_iter().for_each(|p| merged.merge(p));
-        assert_eq!(merged.compute(), whole.compute());
+        stress.iter().for_each(|(ps, ts)| whole.add_image(ps, ts));
+        assert_eq!(eval_merge(3, cfg, &stress), whole.compute());
     }
 }
 
@@ -262,14 +263,7 @@ fn pycocotools_evaluator_and_twelve_stats_parity() {
             (true, Ok(d)) if d <= 1e-7 => failures.push(format!("{name}: expected default to differ")),
             (true, _) => {}
         }
-        let mut parts: Vec<_> = (0..3).map(|_| Evaluator::with_config(nc, EvalConfig::coco())).collect();
-        let chunk = images.len().div_ceil(3);
-        for (i, (ps, ts)) in images.iter().enumerate() {
-            parts[i / chunk].add_image(ps, ts);
-        }
-        let mut merged = parts.remove(0);
-        parts.into_iter().for_each(|p| merged.merge(p));
-        assert_eq!(merged.compute(), coco, "{name}");
+        assert_eq!(eval_merge(nc, EvalConfig::coco(), &images), coco, "{name}");
     }
     assert!(failures.is_empty(), "{failures:#?}");
 

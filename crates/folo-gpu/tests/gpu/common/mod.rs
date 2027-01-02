@@ -4,14 +4,16 @@ mod fixtures;
 pub(crate) use fixtures::*;
 
 use std::ops::Deref;
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use folo_core::Storage;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Grads, Shape, Tensor, with_no_grad};
+pub(crate) use folo_core::rng::Rng;
+pub(crate) use folo_core::{
+    DType, Device, Error as CoreError, Grads, Shape, Tensor, no_grad, with_autocast, with_no_grad,
+};
 use folo_gpu::kernels::coop;
 use folo_gpu::{
-    ForwardPlans, GpuContext, GpuOptions, TracedOp, poison_uninit, set_storage_preflight_cap,
+    ForwardPlans, GpuBuffer, GpuContext, GpuOptions, TracedOp, poison_uninit, set_storage_preflight_cap,
     set_storage_slots_cap,
 };
 use folo_nn::Module;
@@ -23,6 +25,11 @@ use half::f16;
 /// [`private_coop_ctx`]. The reverse order deadlocks against every test that follows this one.
 pub(crate) static TEST_LOCK: RwLock<()> = RwLock::new(());
 static SHARED_GPU_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquire a shared read guard on [`TEST_LOCK`] (poison-tolerant).
+pub(crate) fn read_lock() -> RwLockReadGuard<'static, ()> {
+    TEST_LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Panics when no thread holds `TEST_LOCK`, so a device helper called before it fails instead of hanging.
 /// Another test's guard can hide the mistake in a parallel run; running the test alone always shows it.
@@ -216,6 +223,33 @@ pub(crate) fn float_dtypes(has_f16: bool) -> &'static [DType] {
     if has_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] }
 }
 
+/// Return all `(F32/F16, F32/F16)` dtype pairs when `f16` is enabled, else `[(F32, F32)]`.
+pub(crate) fn dt_pairs(f16: bool) -> &'static [(DType, DType)] {
+    if f16 {
+        &[
+            (DType::F32, DType::F32),
+            (DType::F16, DType::F32),
+            (DType::F32, DType::F16),
+            (DType::F16, DType::F16),
+        ]
+    } else {
+        &[(DType::F32, DType::F32)]
+    }
+}
+
+/// Upload a slice of POD values to a GPU buffer (allocates 4 bytes when empty).
+pub(crate) fn up_pod<T: bytemuck::Pod>(ctx: &GpuContext, v: &[T]) -> GpuBuffer {
+    if v.is_empty() { ctx.alloc(4).unwrap() } else { ctx.upload(bytemuck::cast_slice(v)).unwrap() }
+}
+
+/// Read `n` POD elements back from a raw GPU buffer.
+pub(crate) fn rd_pod<T: bytemuck::Pod>(ctx: &GpuContext, b: &wgpu::Buffer, n: usize) -> Vec<T> {
+    if n == 0 {
+        return Vec::new();
+    }
+    bytemuck::cast_slice(&ctx.read(b, 0, (n * std::mem::size_of::<T>()) as u64).unwrap()).to_vec()
+}
+
 pub(crate) type GpuMode<'a> = (&'static str, Device, &'a GpuContext, bool);
 
 pub(crate) struct TcDevs {
@@ -340,6 +374,10 @@ pub(crate) fn zeros_on(shape: impl Into<Shape>, dt: DType, dev: Device) -> Tenso
 }
 pub(crate) fn full_on(shape: impl Into<Shape>, val: f32, dt: DType, dev: Device) -> Tensor {
     Tensor::full_with(shape, val as f64, dt, dev).unwrap()
+}
+/// Create a 0-D scalar tensor of value `val` and dtype `dt` on `dev`.
+pub(crate) fn scalar_on(val: f32, dev: Device, dt: DType) -> Tensor {
+    to_dev(&Tensor::scalar(val), dev, dt)
 }
 pub(crate) fn to_dev(t: &Tensor, dev: Device, dt: DType) -> Tensor {
     let g = t.to_device(dev).unwrap();

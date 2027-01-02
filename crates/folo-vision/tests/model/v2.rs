@@ -85,18 +85,10 @@ fn v2_scaling_budgets_priors_groups_buffers_and_invariants() {
 
     // 3. MAL bias prior, validation, StandardGroups, PeakSuppress, FullPad isolation, HyperContext
     let b0 = |m: &FoloV2Model| f32s(m.head.levels[0].cls_branch.out.bias.as_ref().unwrap())[0];
-    assert!(
-        (b0(&v2_model(v2_cfg("n", 80).with_iou_head(true).with_spd_stem(false), None))
-            - init::cls_bias_prior(80, 8))
-        .abs()
-            < 1e-5
-    );
-    assert!(
-        (b0(&v2_model(v2_cfg("n", 80).with_mal_bias_prior(true).with_iou_head(true), None))
-            - MAL_CLS_BIAS_PRIOR)
-            .abs()
-            < 1e-5
-    );
+    let m_std = v2_model(v2_cfg("n", 80).with_iou_head(true).with_spd_stem(false), None);
+    let m_mal = v2_model(v2_cfg("n", 80).with_mal_bias_prior(true).with_iou_head(true), None);
+    assert!((b0(&m_std) - init::cls_bias_prior(80, 8)).abs() < 1e-5);
+    assert!((b0(&m_mal) - MAL_CLS_BIAS_PRIOR).abs() < 1e-5);
     for bad in [
         FoloV2Config { reg_max: 1, ..v2_cfg("n", 4) },
         FoloV2Config { bn_eps: f64::NAN, ..v2_cfg("n", 4) },
@@ -132,11 +124,10 @@ fn v2_scaling_budgets_priors_groups_buffers_and_invariants() {
     let hc = HyperContext::new(16, 4, &mut Init::new(&mut CoreRng::seed(71)));
     hc.eval();
     let mk = |h, w| {
-        Tensor::from_vec(
+        t_vec(
             (0..16).flat_map(|c| std::iter::repeat_n(0.1 * (c as f32 + 1.0), h * w)).collect(),
-            [1, 16, h, w],
+            &[1, 16, h, w],
         )
-        .unwrap()
     };
     let (y4, y8) = (f32s(&hc.forward(&mk(4, 4)).unwrap()), f32s(&hc.forward(&mk(8, 8)).unwrap()));
     assert!((0..16).all(|c| (y4[c * 16] - y8[c * 64]).abs() < 1e-5));
@@ -344,10 +335,7 @@ fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
 
     if folo_core::backend::computes_f16(gpu) {
         m_gpu.to_dtype(DType::F16).unwrap();
-        let o16 = {
-            let _g = no_grad();
-            m_gpu.forward(&x_gpu.to_dtype(DType::F16).unwrap()).unwrap()
-        };
+        let o16 = ng(|| m_gpu.forward(&x_gpu.to_dtype(DType::F16).unwrap()).unwrap());
         assert_eq!((o16.box_raw.dtype(), o16.cls_raw.dtype()), (DType::F16, DType::F16));
 
         let mut m_amp = v2_model(v2_cfg("n", 5).with_head(HeadMode::O2o), Some(33));
@@ -355,17 +343,12 @@ fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
         let out_amp = folo_core::with_autocast(true, || m_amp.forward(&x_gpu).unwrap());
         let (ob, oc) = out_amp.o2o.expect("o2o under autocast");
         let g = pyr_mean_sq(&[&out_amp.box_raw, &ob, &oc], true).backward().unwrap();
-        assert!(
-            f32s(g.get(&m_amp.head.o2o_cls.as_ref().unwrap()[0].suppress.alpha_raw).unwrap())
-                .iter()
-                .all(|v| v.is_finite())
-        );
+        let a_raw = &m_amp.head.o2o_cls.as_ref().unwrap()[0].suppress.alpha_raw;
+        assert!(f32s(g.get(a_raw).unwrap()).iter().all(|v| v.is_finite()));
 
         let mut rng = CoreRng::seed(2027);
-        let (mut hc, mut pad) = (
-            HyperContext::new(16, 8, &mut Init::new(&mut rng)),
-            FullPadGate::new(8, 16, &mut Init::new(&mut rng)).unwrap(),
-        );
+        let mut hc = HyperContext::new(16, 8, &mut Init::new(&mut rng));
+        let mut pad = FullPadGate::new(8, 16, &mut Init::new(&mut rng)).unwrap();
         init::copy_(&pad.proj.weight, &unif(&mut rng, [16, 8], 0.05)).unwrap();
         hc.to_device(gpu).unwrap();
         pad.to_device(gpu).unwrap();
@@ -375,10 +358,8 @@ fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
             let p = pad.forward(&y, &g).unwrap();
             (y, g, p)
         });
-        assert!(
-            (ga.dtype(), ya.dtype()) == (DType::F32, DType::F32)
-                && f32s(mean_sq_f32(&pa).backward().unwrap().get(&xl).unwrap()).iter().all(|v| v.is_finite())
-        );
+        assert!((ga.dtype(), ya.dtype()) == (DType::F32, DType::F32));
+        assert!(f32s(mean_sq_f32(&pa).backward().unwrap().get(&xl).unwrap()).iter().all(|v| v.is_finite()));
     }
 }
 
@@ -456,24 +437,16 @@ fn lazyalign_iou_quality_loss_grad_check_and_score_fusion() {
         assert_rel_close(&s, &want, 1e-6, &format!("alpha={alpha}"));
     }
     model.eval();
-    let mut dout = {
-        let _ng = no_grad();
-        model.forward(&rand_img_tensor(1, 64, 64, 456)).unwrap()
-    };
+    let mut dout = ng(|| model.forward(&rand_img_tensor(1, 64, 64, 456)).unwrap());
     let a = dout.num_anchors();
     let (mut cls_data, mut iou_data) = (vec![-20.0f32; 3 * a], vec![0.0f32; a]);
     (cls_data[0], cls_data[1], iou_data[0], iou_data[1]) = (2.0, 1.0, -4.0, 4.0);
-    dout.cls_raw = Tensor::from_vec(cls_data, [1, 3, a]).unwrap();
-    dout.iou_raw = Some(Tensor::from_vec(iou_data, [1, 1, a]).unwrap());
+    dout.cls_raw = t_vec(cls_data, &[1, 3, a]);
+    dout.iou_raw = Some(t_vec(iou_data, &[1, 1, a]));
     let nms = NmsConfig { conf: 0.05, iou: 0.99, max_det: 10, ..Default::default() };
     let (dr, df) = (dout.detections(&nms, 0.0).unwrap(), dout.detections(&nms, 0.5).unwrap());
-    assert!(
-        dr[0].len() == 2
-            && df[0].len() == 2
-            && dr[0][0].bbox != df[0][0].bbox
-            && dout.decode_images(-0.1).is_err()
-            && dout.detections(&nms, f32::NAN).is_err()
-    );
+    assert!(dr[0].len() == 2 && df[0].len() == 2 && dr[0][0].bbox != df[0][0].bbox);
+    assert!(dout.decode_images(-0.1).is_err() && dout.detections(&nms, f32::NAN).is_err());
     let empty = HeadOutputV2 {
         box_raw: Tensor::zeros([2, 64, 0]),
         cls_raw: Tensor::zeros([2, 3, 0]),

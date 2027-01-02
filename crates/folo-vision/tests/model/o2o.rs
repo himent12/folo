@@ -2,7 +2,7 @@
 //! detached/attached routing, tensor names, `.folo` round trips, transfer, and top-k post-processing.
 
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_nn::io::{FloatDType, ModelFile};
+use folo_nn::io::FloatDType;
 use folo_test_support::TestFile;
 use folo_vision::Xyxy;
 use folo_vision::assign::{Assignment, TalConfig, assign};
@@ -182,7 +182,7 @@ fn o2o_grad_routing_names_io_transfer_and_topk_postproc() {
 
     m2m.save(&o2m_p).unwrap();
     let dst = FoloModel::new(v1_head_cfg("n", 3, "o2o")).unwrap();
-    assert!(dst.transfer_from(&ModelFile::open(&o2m_p).unwrap()).unwrap().missing.is_empty());
+    assert!(dst.transfer_from(&mf(&o2m_p)).unwrap().missing.is_empty());
     let dmap: std::collections::HashMap<_, _> = dst.state().into_iter().collect();
     for (name, t) in m2m.state() {
         if let Some(rest) = name.strip_prefix("head.") {
@@ -202,20 +202,14 @@ fn o2o_grad_routing_names_io_transfer_and_topk_postproc() {
     let boxes = [same, same, Xyxy::new(20., 20., 30., 30.), Xyxy::new(40., 0., 50., 10.)];
     let scores = [0.9, 0.8, 0.3, 0.95, 0.5, 0.1, 0.05, 0.02];
     let sel = |ml| {
-        topk_detections(
-            &boxes,
-            &scores,
-            2,
-            &NmsConfig { max_det: 3, conf: 0.1, multi_label: ml, ..Default::default() },
-        )
-        .iter()
-        .map(|d| (d.class, d.score, d.bbox.x1))
-        .collect::<Vec<_>>()
+        let nc = NmsConfig { max_det: 3, conf: 0.1, multi_label: ml, ..Default::default() };
+        topk_detections(&boxes, &scores, 2, &nc)
+            .iter()
+            .map(|d| (d.class, d.score, d.bbox.x1))
+            .collect::<Vec<_>>()
     };
-    assert_eq!(
-        (sel(true), sel(false)),
-        (vec![(1, 0.95, 0.), (0, 0.9, 0.), (1, 0.8, 0.)], vec![(1, 0.95, 0.), (0, 0.9, 0.), (0, 0.5, 20.)])
-    );
+    assert_eq!(sel(true), vec![(1, 0.95, 0.), (0, 0.9, 0.), (1, 0.8, 0.)]);
+    assert_eq!(sel(false), vec![(1, 0.95, 0.), (0, 0.9, 0.), (0, 0.5, 20.)]);
     let (anchors, mut rng) = (v1_model("n", 5).anchors(96, 96), CoreRng::seed(19));
     let out = HeadOutput {
         box_raw: Tensor::randn([2, 64, anchors.len()], 0., 2., &mut rng),
@@ -227,14 +221,9 @@ fn o2o_grad_routing_names_io_transfer_and_topk_postproc() {
         num_classes: 5,
     };
     let kcfg = NmsConfig { conf: 0.25, max_det: 7, ..Default::default() };
-    assert_eq!(
-        out.detections(&kcfg).unwrap(),
-        out.decode_images()
-            .unwrap()
-            .iter()
-            .map(|(bx, sc)| topk_detections(bx, sc, 5, &kcfg))
-            .collect::<Vec<_>>()
-    );
+    let want: Vec<_> =
+        out.decode_images().unwrap().iter().map(|(bx, sc)| topk_detections(bx, sc, 5, &kcfg)).collect();
+    assert_eq!(out.detections(&kcfg).unwrap(), want);
     let img =
         folo_data::Image::from_raw(80, 64, (0..80 * 64 * 3).map(|i| (i * 7 % 251) as u8).collect()).unwrap();
     let p_cfg = pcfg(64, 1e-6, 50);

@@ -1,16 +1,11 @@
 //! Parity, edge-case, and finite-difference gradient tests for `det_box` specialization, register-footprint
 //! optimization, and OT-DFL / CRPS / R-PIoU / S-AEIoU fast-path and exponent-split safety.
 
-use folo_core::rng::Rng;
-use folo_core::{DType as CoreDType, Tensor};
 use folo_gpu::detect::{AnchorTable, BoxLossKind, ImageGt, LossSettings, TalSettings};
 use folo_gpu::kernels::detect::{self as det_k, DetectDesc};
-use folo_gpu::{DType, GpuBuffer, GpuContext, GpuTensor};
+use folo_gpu::{DType as GpuDType, GpuBuffer, GpuContext, GpuTensor};
 
-use super::{
-    TEST_LOCK, assert_slice_close, leaf_vec, loss_settings, make_grid_anchors, rand_u, shared_gpu_locked,
-    zeros_on,
-};
+use crate::*;
 
 fn w_cmp(a: f64, b: f64, less: bool) -> f64 {
     if (less && a < b) || (!less && a > b) {
@@ -358,8 +353,8 @@ fn slot_desc(bk: u32, (nwd, ot, crps): (f32, f32, f32), (bg, dg): (f32, f32)) ->
         box_gain: bg,
         dfl_gain: dg,
         has_gt_weights: false,
-        box_dtype: DType::F32,
-        cls_dtype: DType::F32,
+        box_dtype: GpuDType::F32,
+        cls_dtype: GpuDType::F32,
     }
 }
 
@@ -495,8 +490,8 @@ fn det_box_extreme_logits_fd_and_ot_split_regressions() {
     ] {
         let r = pat.len();
         let bxd: Vec<f32> = (0..4).flat_map(|_| pat.iter().copied()).collect();
-        let bx = leaf_vec(bxd.clone(), [1, 4 * r, 1], dev, CoreDType::F32);
-        let cx = zeros_on([1, 1, 1], CoreDType::F32, dev).requires_grad_();
+        let bx = leaf_vec(bxd.clone(), [1, 4 * r, 1], dev, DType::F32);
+        let cx = zeros_on([1, 1, 1], DType::F32, dev).requires_grad_();
         let (loss, asg) =
             folo_gpu::detect::detection_loss_with_assignment(&bx, &cx, &anc, &gts, &cfg).unwrap();
         let st = loss.stats.to_vec::<f32>().unwrap();
@@ -516,36 +511,29 @@ fn det_box_extreme_logits_fd_and_ot_split_regressions() {
         }
     }
 
-    let (mut rng, pkb, g1) = (
-        Rng::seed(7777),
-        ctx.upload(bytemuck::cast_slice(&pku)).unwrap(),
-        GpuTensor::from_slice(&ctx, &[1.0f32], &[1]).unwrap(),
-    );
+    let (mut rng, pkb, g1) =
+        (Rng::seed(7777), up_pod(&ctx, &pku), GpuTensor::from_slice(&ctx, &[1.0f32], &[1]).unwrap());
+    let gt_sl = |v: &[f32]| GpuTensor::from_slice(&ctx, v, &[v.len()]).unwrap();
+    let gt_z = |n: usize| GpuTensor::zeros(&ctx, &[n], GpuDType::F32).unwrap();
     let bx0: Vec<f32> = (0..16).map(|_| rng.uniform(-1.0, 1.0)).collect();
-    let mfd =
-        ctx.upload(bytemuck::cast_slice(&slot_meta(pts[0], strs[0], [18.0, 15.0, 42.0, 39.0]))).unwrap();
-    let sfd = ctx.upload(bytemuck::cast_slice(&[0.75f32.to_bits(), 1u32])).unwrap();
+    let (mfd, sfd) = (
+        up_pod(&ctx, &slot_meta(pts[0], strs[0], [18.0, 15.0, 42.0, 39.0])),
+        up_pod(&ctx, &[0.75f32.to_bits(), 1u32]),
+    );
     for (tag, bk, nwd, ot, crps) in
         [("ciou", 0u32, 0.5f32, 0.0f32, 0.0f32), ("rpiou", 1, 0.5, 0.25, 0.0), ("saeiou", 2, 0.0, 0.0, 0.4)]
     {
         let d = slot_desc(bk, (nwd, ot, crps), (7.5, 1.5));
         let mut st = [0.0f32; 12];
         (st[7], st[8], st[10], st[11]) = (1.0, d.box_gain, d.dfl_gain, 1.0);
-        let (stb, bxb, db) = (
-            GpuTensor::from_slice(&ctx, &st, &[12]).unwrap(),
-            GpuTensor::from_slice(&ctx, &bx0, &[16]).unwrap(),
-            GpuTensor::zeros(&ctx, &[16], DType::F32).unwrap(),
-        );
+        let (stb, bxb, db) = (gt_sl(&st), gt_sl(&bx0), gt_z(16));
         run_terms(&ctx, &d, true, &bxb, [&mfd, &pkb, &sfd], [&db, &stb, &g1]);
         let (got, eps) = (db.to_vec().unwrap(), 2e-3f32);
         for i in 0..16 {
             let ev = |dl: f32| {
                 let mut v = bx0.clone();
                 v[i] += dl;
-                let (tb, ob) = (
-                    GpuTensor::from_slice(&ctx, &v, &[16]).unwrap(),
-                    GpuTensor::zeros(&ctx, &[5], DType::F32).unwrap(),
-                );
+                let (tb, ob) = (gt_sl(&v), gt_z(5));
                 run_terms(&ctx, &d, false, &tb, [&mfd, &pkb, &sfd], [&ob, &stb, &g1]);
                 let o = ob.to_vec().unwrap();
                 d.box_gain * o[0]
@@ -562,18 +550,12 @@ fn det_box_extreme_logits_fd_and_ot_split_regressions() {
     let run_bwd =
         |gt: [f32; 4], pat: [f32; 4], (t, gn, ot): (f32, f32, f32), (nb, tss, g): (f32, f32, f32)| {
             let bxd: Vec<f32> = (0..4).flat_map(|_| pat).collect();
-            let mb = ctx.upload(bytemuck::cast_slice(&slot_meta(pts[0], strs[0], gt))).unwrap();
-            let slu = [t.to_bits(), 1u32];
-            let sb = ctx.upload(bytemuck::cast_slice(&slu)).unwrap();
+            let (slu, mb) = ([t.to_bits(), 1u32], up_pod(&ctx, &slot_meta(pts[0], strs[0], gt)));
+            let sb = up_pod(&ctx, &slu);
             let d = slot_desc(0, (0.0, ot, 0.0), (0.0, gn));
             let mut st = [0.0f32; 12];
             (st[7], st[8], st[10], st[11]) = (tss, 0.0, (nb / tss) * gn, nb);
-            let (stb, gb, bxb, db) = (
-                GpuTensor::from_slice(&ctx, &st, &[12]).unwrap(),
-                GpuTensor::from_slice(&ctx, &[g], &[1]).unwrap(),
-                GpuTensor::from_slice(&ctx, &bxd, &[16]).unwrap(),
-                GpuTensor::zeros(&ctx, &[16], DType::F32).unwrap(),
-            );
+            let (stb, gb, bxb, db) = (gt_sl(&st), gt_sl(&[g]), gt_sl(&bxd), gt_z(16));
             run_terms(&ctx, &d, true, &bxb, [&mb, &pkb, &sb], [&db, &stb, &gb]);
             let cfg = topk1(4, BoxLossKind::Ciou, [0.0, 0.0, gn], (0.0, ot, 0.0));
             let (ga, gl) = ([gt], [0u32]);
@@ -619,18 +601,17 @@ fn det_box_extreme_logits_fd_and_ot_split_regressions() {
         (0..4).flat_map(|_| sh34).collect::<Vec<_>>(),
         [1e-30f32.to_bits(), 1u32],
     );
-    let mb = ctx.upload(bytemuck::cast_slice(&slot_meta(pts[0], strs[0], gt0))).unwrap();
-    let sb = ctx.upload(bytemuck::cast_slice(&slu)).unwrap();
-    let (d, z) =
-        (slot_desc(0, (0.0, 1e38, 0.0), (0.0, 1.0)), |n| GpuTensor::zeros(&ctx, &[n], DType::F32).unwrap());
-    let (bxb, tb, stb, tot, pb, msc) =
-        (GpuTensor::from_slice(&ctx, &bxf, &[16]).unwrap(), z(5), z(12), z(1), z(1), z(1));
+    let (mb, sb, d) = (
+        up_pod(&ctx, &slot_meta(pts[0], strs[0], gt0)),
+        up_pod(&ctx, &slu),
+        slot_desc(0, (0.0, 1e38, 0.0), (0.0, 1.0)),
+    );
+    let (bxb, tb, stb, tot, pb, msc) = (gt_sl(&bxf), gt_z(5), gt_z(12), gt_z(1), gt_z(1), gt_z(1));
     run_terms(&ctx, &d, false, &bxb, [&mb, &pkb, &sb], [&tb, &stb, &g1]);
     assert!(tb.to_vec().unwrap()[2] > 0.0);
     det_k::combine(&ctx, &d, [0.0, 0.0, 1.0], pb.raw(), tb.raw(), sb.raw(), msc.raw(), stb.raw(), tot.raw())
         .unwrap();
-    let st = stb.to_vec().unwrap();
-    let (ga, gl) = ([gt0], [0u32]);
+    let (st, ga, gl) = (stb.to_vec().unwrap(), [gt0], [0u32]);
     let (_, wdfl, _) = cpu_det_box_ref(
         &bxf,
         (&pts, &strs),

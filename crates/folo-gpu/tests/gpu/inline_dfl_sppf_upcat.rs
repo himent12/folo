@@ -1,21 +1,15 @@
 //! GPU integration tests for inline DFL moments+entropy (`STATS_MASK`), fused `sppf_maxpool3`,
 //! and batched/generalized `project_upcat2x`.
 
+use folo_core::DetectDecode;
 use folo_core::backend::{DETECT_RECORD_WORDS, UnaryOp};
-use folo_core::rng::Rng;
-use folo_core::{DType, DetectDecode, Device, Tensor, with_no_grad};
 use folo_gpu::{
     DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_candidates_with_stats,
     detect_decode_sites_with_iou_stats, detect_decode_sites_with_stats, detect_record_words,
     try_project_upcat2x, try_sppf_maxpool3,
 };
 
-use super::{
-    PoisonGuard, TEST_LOCK, TcDevs, assert_plan_replays, assert_registered, check_replay_eq, close,
-    conv_params, cpu_dfl_side, dev_unif, expected_detect_winners, f16_bits, f32_bits, f32s, float_dtypes,
-    gather_site_levels, make_anchors, op_names, private_dev_with_buffers, private_no_f16_dev, rand_u,
-    rounded, site_parts, to_dev, trace_ops,
-};
+use crate::*;
 
 #[derive(Clone)]
 struct Rec {
@@ -299,28 +293,17 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
     let run_s = |bx: &Tensor, cl: &Tensor, an: &Tensor, m| {
         detect_candidates_with_stats(bx, cl, None, an, &dec, 0.0, m)
     };
-    let n1 =
-        unpack_inline(&run_s(&bv, &cv, &anc_g, 3).unwrap().unwrap().to_vec::<u32>().unwrap(), 1, a, 1, 3)[0]
-            .len();
-    let n2 = unpack_inline(
-        &run_s(&bv.contiguous().unwrap(), &cv.contiguous().unwrap(), &anc_g, 3)
-            .unwrap()
-            .unwrap()
-            .to_vec::<u32>()
-            .unwrap(),
-        1,
-        a,
-        1,
-        3,
-    )[0]
-    .len();
-    assert_eq!(n1, n2);
-    assert!(run_s(&to_dev(&Tensor::zeros([1, 64, a]), dev, DType::F32), &cl_e, &anc_g, 4).is_err());
+    let cnt = |bx: &Tensor, cl: &Tensor| {
+        unpack_inline(&run_s(bx, cl, &anc_g, 3).unwrap().unwrap().to_vec::<u32>().unwrap(), 1, a, 1, 3)[0]
+            .len()
+    };
+    assert_eq!(cnt(&bv, &cv), cnt(&bv.contiguous().unwrap(), &cv.contiguous().unwrap()));
+    assert!(run_s(&zeros_on([1, 64, a], DType::F32, dev), &cl_e, &anc_g, 4).is_err());
     assert!(
         run_s(
             &Tensor::zeros([1, 64, a]),
             &Tensor::zeros([1, 4, a]),
-            &Tensor::zeros_with([3, a], DType::U32, Device::Cpu).unwrap(),
+            &zeros_on([3, a], DType::U32, Device::Cpu),
             3
         )
         .unwrap()
@@ -330,14 +313,9 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
         let an32 = anc_c.to_device(nd).unwrap();
         for (dt, w) in [(DType::F32, true), (DType::F16, false)] {
             assert_eq!(
-                run_s(
-                    &to_dev(&Tensor::zeros([1, 64, a]), nd, dt),
-                    &to_dev(&Tensor::zeros([1, 4, a]), nd, dt),
-                    &an32,
-                    3
-                )
-                .unwrap()
-                .is_some(),
+                run_s(&zeros_on([1, 64, a], dt, nd), &zeros_on([1, 4, a], dt, nd), &an32, 3)
+                    .unwrap()
+                    .is_some(),
                 w
             );
         }

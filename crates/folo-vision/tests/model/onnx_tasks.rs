@@ -30,25 +30,15 @@ fn obb_cfg(v2: bool, o2o: bool) -> ModelConfig {
 
 fn make_obb(v2: bool, o2o: bool) -> FoloObbModel {
     let mut m = FoloObbModel::with_rng(&obb_cfg(v2, o2o), &mut CoreRng::seed(5)).unwrap();
-    {
-        let _g = no_grad();
-        m.forward(&images(4, 96, 96)).unwrap();
-    }
+    ng(|| m.forward(&images(4, 96, 96)).unwrap());
     m.fuse().unwrap();
     m
 }
 
 fn make_cls(v2: bool) -> FoloClassifier {
-    let mut m = FoloClassifier::with_rng(
-        &obb_cfg(v2, false),
-        ClassifyHeadConfig { embed: 96, dropout: 0.5 },
-        &mut CoreRng::seed(6),
-    )
-    .unwrap();
-    {
-        let _g = no_grad();
-        m.forward(&images(4, 96, 96)).unwrap();
-    }
+    let c = ClassifyHeadConfig { embed: 96, dropout: 0.5 };
+    let mut m = FoloClassifier::with_rng(&obb_cfg(v2, false), c, &mut CoreRng::seed(6)).unwrap();
+    ng(|| m.forward(&images(4, 96, 96)).unwrap());
     m.fuse().unwrap();
     m
 }
@@ -139,19 +129,16 @@ fn obb_and_classify_onnx_graphs_and_onnxruntime_parity() {
 
         let cm = make_cls(v2);
         let logits = cm.to_onnx(&OnnxOptions { batch: 2, ..OnnxOptions::new(64) }).unwrap();
+        let lo = &logits.outputs[0];
         assert_eq!(
-            (
-                logits.outputs[0].name.as_str(),
-                logits.outputs[0].shape.as_slice(),
-                logits.metadata["folo.task"].as_str()
-            ),
+            (lo.name.as_str(), lo.shape.as_slice(), logits.metadata["folo.task"].as_str()),
             ("logits", [v(2), v(3)].as_slice(), "classify")
         );
-        let probs = cm
-            .to_onnx(&OnnxOptions { decode: true, dynamic: true, half: true, ..OnnxOptions::new(64) })
-            .unwrap();
+        let p_o = OnnxOptions { decode: true, dynamic: true, half: true, ..OnnxOptions::new(64) };
+        let probs = cm.to_onnx(&p_o).unwrap();
+        let po = &probs.outputs[0];
         assert_eq!(
-            (probs.outputs[0].name.as_str(), probs.outputs[0].shape.as_slice(), probs.outputs[0].dtype),
+            (po.name.as_str(), po.shape.as_slice(), po.dtype),
             ("probs", [p("batch"), v(3)].as_slice(), "float")
         );
     }
@@ -159,19 +146,16 @@ fn obb_and_classify_onnx_graphs_and_onnxruntime_parity() {
     let Some(py) = python_or_skip() else { return };
     let (dir, mut cases, _g) = (TestDir::new("vision-onnx-obb-cls"), Vec::new(), no_grad());
     let raw = OnnxOptions::new(64);
-    let (dec, half, dyn_dec) = (
-        OnnxOptions { decode: true, ..raw.clone() },
-        OnnxOptions { half: true, decode: true, ..raw.clone() },
-        OnnxOptions { dynamic: true, decode: true, ..raw.clone() },
-    );
+    let dec = OnnxOptions { decode: true, ..raw.clone() };
+    let half = OnnxOptions { half: true, decode: true, ..raw.clone() };
+    let dyn_dec = OnnxOptions { dynamic: true, decode: true, ..raw.clone() };
     let few = OnnxOptions { max_det: 10, ..dec.clone() };
-    let one = [images(1, 64, 64)];
-    let sizes = [images(1, 64, 64), images(2, 96, 64)];
+    let (one, sizes) = ([images(1, 64, 64)], [images(1, 64, 64), images(2, 96, 64)]);
 
     for (v2, r) in [
         (
             false,
-            vec![
+            [
                 (HeadMode::O2m, &half, &one[..]),
                 (HeadMode::O2m, &dyn_dec, &sizes[..]),
                 (HeadMode::O2o, &dyn_dec, &sizes[..]),
@@ -179,7 +163,7 @@ fn obb_and_classify_onnx_graphs_and_onnxruntime_parity() {
         ),
         (
             true,
-            vec![
+            [
                 (HeadMode::O2o, &raw, &one[..]),
                 (HeadMode::O2o, &few, &one[..]),
                 (HeadMode::O2m, &dec, &one[..]),

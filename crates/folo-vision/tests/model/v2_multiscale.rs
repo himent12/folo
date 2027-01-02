@@ -1,6 +1,6 @@
 //! Integration tests for FOLO v2 ConvNeXt (`convnext_backbone`) and Rich-STA (`sta_rich`).
 
-use folo_nn::io::{ModelFile, safetensors};
+use folo_nn::io::safetensors;
 use folo_nn::optim::StandardGroups;
 use folo_nn::{GradScaler, init};
 use folo_test_support::TestDir;
@@ -101,24 +101,18 @@ fn configs_golden_names_fuse_transfer_and_trainer() {
     safetensors::write_file(&path, Some(&src.metadata().unwrap().to_map()), &pretrained).unwrap();
     let dst = v2_model(convnext_cfg("n", 5, "convnext_t"), Some(42));
     let lateral = f32s(&dst.backbone.as_convnext().unwrap().laterals[0].conv.weight);
-    let rep = dst.transfer_from(&ModelFile::open(&path).unwrap()).unwrap();
-    assert_eq!(
-        (
-            rep.loaded.len(),
-            rep.skipped.len(),
-            f32s(&dst.backbone.as_convnext().unwrap().laterals[0].conv.weight)
-        ),
-        (180, 0, lateral)
-    );
+    let rep = dst.transfer_from(&mf(&path)).unwrap();
+    assert_eq!((rep.loaded.len(), rep.skipped.len()), (180, 0));
+    assert_eq!(f32s(&dst.backbone.as_convnext().unwrap().laterals[0].conv.weight), lateral);
 
     let (plain, rich) =
         (v2_model(vit_cfg("n", 4, "vit_t"), Some(43)), v2_model(rich_cfg("n", 4, "vit_t"), Some(43)));
     let p_plain = dir.path().join("plain.folo");
     plain.save(&p_plain).unwrap();
     let moved = v2_model(rich_cfg("n", 4, "vit_t"), Some(44));
-    assert!(moved.transfer_from(&ModelFile::open(&p_plain).unwrap()).unwrap().skipped.is_empty());
-    {
-        let (x, _g) = (rand_img_tensor(1, 32, 64, 45), no_grad());
+    assert!(moved.transfer_from(&mf(&p_plain)).unwrap().skipped.is_empty());
+    ng(|| {
+        let x = rand_img_tensor(1, 32, 64, 45);
         let run = |m: &FoloV2Model| {
             m.eval();
             m.forward(&x).unwrap()
@@ -129,23 +123,16 @@ fn configs_golden_names_fuse_transfer_and_trainer() {
             assert_bits_eq(&got.box_raw, &want.box_raw, "Rich-STA box");
             assert_bits_eq(&got.cls_raw, &want.cls_raw, "Rich-STA cls");
         }
-    }
+    });
 
     let ds = shapes_cfg(2, 1, 64, 12, &["circle", "square"]);
-    for (tag, cfg) in [
-        ("cnx", TrainConfig { v2_convnext_backbone: Some("convnext_t".into()), ..tiny_v2(1, 2) }),
-        (
-            "rich",
-            TrainConfig { v2_vit_backbone: Some("vit_t".into()), v2_sta_rich: Some(true), ..tiny_v2(1, 2) },
-        ),
-    ] {
+    let cnx_c = TrainConfig { v2_convnext_backbone: Some("convnext_t".into()), ..tiny_v2(1, 2) };
+    let rich_c =
+        TrainConfig { v2_vit_backbone: Some("vit_t".into()), v2_sta_rich: Some(true), ..tiny_v2(1, 2) };
+    for (tag, mut cfg) in [("cnx", cnx_c), ("rich", rich_c)] {
         let run_d = TestDir::new(&format!("multiscale-train-{tag}"));
-        let (mc, t_inh) = run_v2_train_and_inherit(
-            &run_d,
-            TrainConfig { backbone_lr_scale: 0.1, backbone_layer_decay: 0.8, grad_checkpoint: true, ..cfg },
-            None,
-            &ds,
-        );
+        (cfg.backbone_lr_scale, cfg.backbone_layer_decay, cfg.grad_checkpoint) = (0.1, 0.8, true);
+        let (mc, t_inh) = run_v2_train_and_inherit(&run_d, cfg, None, &ds);
         let inh = t_inh.model_v2().unwrap().config();
         assert_eq!(
             (&inh.convnext_backbone, &inh.vit_backbone, inh.sta_rich),

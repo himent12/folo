@@ -53,14 +53,9 @@ fn predict_sequence_matches_manual_tracking_and_preserves_per_class_floors() {
     let frames = seq_frames(6, 96, 64);
     let pred = Predictor::new(fused_v1("n", 2, HeadMode::O2m, 61, true), pred_cfg(0.25, 20)).unwrap();
     let pred_low = Predictor::new(fused_v1("n", 2, HeadMode::O2m, 61, true), pred_cfg(0.0, 20)).unwrap();
-    let tc = TrackConfig {
-        low_thresh: 0.0,
-        high_thresh: 0.005,
-        new_track_thresh: 0.005,
-        match_iou: 0.2,
-        second_match_iou: 0.3,
-        ..Default::default()
-    };
+    let mut tc = TrackConfig::default();
+    (tc.low_thresh, tc.high_thresh, tc.new_track_thresh) = (0.0, 0.005, 0.005);
+    (tc.match_iou, tc.second_match_iou) = (0.2, 0.3);
 
     let seq = pred.predict_sequence(&frames, &tc).unwrap();
     assert_eq!((pred.config().conf, seq.len()), (0.25, 6));
@@ -75,33 +70,15 @@ fn predict_sequence_matches_manual_tracking_and_preserves_per_class_floors() {
     assert!(total > 0);
 
     // Int8 + O2O + independent per-class candidate floor + error contracts
-    assert!(
-        q8_v1_pred(61, 62, true, pred_cfg(0.25, 20))
-            .predict_sequence(&frames[..2], &tc)
-            .unwrap()
-            .iter()
-            .any(|f| !f.tracks.is_empty())
-    );
+    let pq = q8_v1_pred(61, 62, true, pred_cfg(0.25, 20));
+    assert!(pq.predict_sequence(&frames[..2], &tc).unwrap().iter().any(|f| !f.tracks.is_empty()));
     let o2o_tc = TrackConfig { low_thresh: 0.0, high_thresh: 0.0, new_track_thresh: 0.0, ..tc.clone() };
-    assert!(
-        Predictor::new(fused_v1("n", 3, HeadMode::O2o, 71, true), pred_cfg(0.25, 15))
-            .unwrap()
-            .predict_sequence(&frames[..2], &o2o_tc)
-            .unwrap()
-            .iter()
-            .any(|f| !f.tracks.is_empty())
-    );
+    let po = Predictor::new(fused_v1("n", 3, HeadMode::O2o, 71, true), pred_cfg(0.25, 15)).unwrap();
+    assert!(po.predict_sequence(&frames[..2], &o2o_tc).unwrap().iter().any(|f| !f.tracks.is_empty()));
 
     let v2 = build_v2_biased(909, 3, HeadMode::O2m, false);
     let v2_fr = [hash_pattern_image(64, 64, 1), hash_pattern_image(64, 64, 2)];
-    let v2_cfg = PredictConfig {
-        imgsz: 64,
-        conf: 0.40,
-        iou: 0.65,
-        max_det: 50,
-        fusion: BoxFusion::Vote,
-        ..Default::default()
-    };
+    let v2_cfg = PredictConfig { iou: 0.65, fusion: BoxFusion::Vote, ..pred_cfg(0.40, 50) };
     let v2_trk =
         TrackConfig { high_thresh: 0.45, low_thresh: 0.15, new_track_thresh: 0.45, ..Default::default() };
     let p_base = Predictor::new_v2(v2.fused_eval_clone().unwrap(), v2_cfg.clone()).unwrap();
@@ -110,23 +87,13 @@ fn predict_sequence_matches_manual_tracking_and_preserves_per_class_floors() {
     let non0 = |f: &folo_vision::SequenceFrame| {
         f.tracks.iter().filter(|t| t.class_id != 0).cloned().collect::<Vec<_>>()
     };
-    assert!(
-        p_base
-            .predict_sequence(&v2_fr, &v2_trk)
-            .unwrap()
-            .iter()
-            .zip(p_low.predict_sequence(&v2_fr, &v2_trk).unwrap())
-            .all(|(a, b)| non0(a) == non0(&b))
-    );
+    let (sb, sl) =
+        (p_base.predict_sequence(&v2_fr, &v2_trk).unwrap(), p_low.predict_sequence(&v2_fr, &v2_trk).unwrap());
+    assert!(sb.iter().zip(&sl).all(|(a, b)| non0(a) == non0(b)));
 
     assert!(pred.predict_sequence(&[], &tc).unwrap().is_empty());
-    assert!(
-        pred.predict_sequence(
-            &frames[..1],
-            &TrackConfig { low_thresh: 0.8, high_thresh: 0.5, ..Default::default() }
-        )
-        .is_err()
-    );
+    let bad_tc = TrackConfig { low_thresh: 0.8, high_thresh: 0.5, ..Default::default() };
+    assert!(pred.predict_sequence(&frames[..1], &bad_tc).is_err());
     assert!(pred.predict_sequence(&[Image { width: 0, height: 64, data: vec![] }], &tc).is_err());
 }
 
@@ -277,15 +244,10 @@ fn per_class_conf_nms_topk_lazy_and_folo2_inference_parity() {
         .to_vec();
     let raw_d: Vec<_> =
         cands.iter().map(|c| Detection { bbox: c.bbox, score: c.score, class: c.class }).collect();
-    assert_eq!(
-        (
-            nms_candidates(&cands, &cfg),
-            nms_detections(&raw_d, &cfg),
-            topk_detections(&boxes, &scores, 3, &cfg),
-            topk_candidates(&cands, &cfg)
-        ),
-        (out.clone(), out.clone(), out.clone(), out)
-    );
+    assert_eq!(nms_candidates(&cands, &cfg), out);
+    assert_eq!(nms_detections(&raw_d, &cfg), out);
+    assert_eq!(topk_detections(&boxes, &scores, 3, &cfg), out);
+    assert_eq!(topk_candidates(&cands, &cfg), out);
 
     let cfg_ml = NmsConfig { multi_label: true, ..cfg.clone() };
     let conf_ml = cfg_ml.candidate_conf();
@@ -297,10 +259,8 @@ fn per_class_conf_nms_topk_lazy_and_folo2_inference_parity() {
             })
         })
         .collect();
-    assert_eq!(
-        (non_max_suppression_pairs(pairs, |a| boxes[a as usize], &cfg_ml), cls_scores(&out_ml)),
-        (out_ml.clone(), vec![(0, 0.75), (2, 0.50), (1, 0.25), (1, 0.22)])
-    );
+    assert_eq!(non_max_suppression_pairs(pairs, |a| boxes[a as usize], &cfg_ml), out_ml);
+    assert_eq!(cls_scores(&out_ml), vec![(0, 0.75), (2, 0.50), (1, 0.25), (1, 0.22)]);
 
     // Soft/Matrix NMS + inclusive calibration handoff + ELC candidate floor + O2O class threshold
     let (b0, b1) = (Xyxy::new(0., 0., 10., 10.), Xyxy::new(1., 0., 11., 10.));
@@ -310,6 +270,7 @@ fn per_class_conf_nms_topk_lazy_and_folo2_inference_parity() {
         Detection { bbox: b0, score: 0.90, class: 1 },
         Detection { bbox: b1, score: 0.80, class: 1 },
     ];
+    let pcc_s = Some(BTreeMap::from([(0, 0.50), (1, 0.10)]));
     for kind in [
         NmsKind::SoftLinear,
         NmsKind::SoftGaussian { sigma: 0.5 },
@@ -320,7 +281,7 @@ fn per_class_conf_nms_topk_lazy_and_folo2_inference_parity() {
             conf: 0.25,
             iou: 0.5,
             nms_kind: kind,
-            per_class_conf: Some(BTreeMap::from([(0, 0.50), (1, 0.10)])),
+            per_class_conf: pcc_s.clone(),
             ..Default::default()
         };
         let k = nms_detections(&soft_d, &sc);
@@ -329,34 +290,21 @@ fn per_class_conf_nms_topk_lazy_and_folo2_inference_parity() {
             (1, 2)
         );
     }
-    let elc_inc = NmsConfig {
-        conf: 0.25,
-        score: ScoreRule::Elc,
-        per_class_conf: Some(BTreeMap::from([(0, 0.05), (1, 0.50)])),
-        conf_inclusive: true,
+    let mut elc_inc =
+        NmsConfig { conf: 0.25, score: ScoreRule::Elc, conf_inclusive: true, ..Default::default() };
+    elc_inc.per_class_conf = Some(BTreeMap::from([(0, 0.05), (1, 0.50)]));
+    assert_eq!((elc_inc.candidate_conf_for_class(0), elc_inc.candidate_conf_for_class(1)), (0.05, 0.10));
+    let nan_c =
+        NmsConfig { conf: f32::NAN, per_class_conf: Some(BTreeMap::from([(1, 0.20)])), ..Default::default() };
+    assert_eq!(nan_c.candidate_conf(), 0.20);
+    let b2 = [Xyxy::new(0., 0., 20., 20.), Xyxy::new(30., 0., 50., 20.)];
+    let o2o_c = NmsConfig {
+        conf: 0.50,
+        max_det: 1,
+        per_class_conf: Some(BTreeMap::from([(0, 0.98), (1, 0.20)])),
         ..Default::default()
     };
-    assert_eq!((elc_inc.candidate_conf_for_class(0), elc_inc.candidate_conf_for_class(1)), (0.05, 0.10));
-    assert_eq!(
-        NmsConfig { conf: f32::NAN, per_class_conf: Some(BTreeMap::from([(1, 0.20)])), ..Default::default() }
-            .candidate_conf(),
-        0.20
-    );
-    let b2 = [Xyxy::new(0., 0., 20., 20.), Xyxy::new(30., 0., 50., 20.)];
-    assert!(
-        topk_detections(
-            &b2,
-            &[0.95, 0.05, 0.05, 0.85],
-            2,
-            &NmsConfig {
-                conf: 0.50,
-                max_det: 1,
-                per_class_conf: Some(BTreeMap::from([(0, 0.98), (1, 0.20)])),
-                ..Default::default()
-            }
-        )
-        .is_empty()
-    );
+    assert!(topk_detections(&b2, &[0.95, 0.05, 0.05, 0.85], 2, &o2o_c).is_empty());
 
     // Dense vs candidate-first bit-exact parity for v1 & v2 (O2M + O2O)
     let nms = NmsConfig {
@@ -416,17 +364,10 @@ fn per_class_conf_nms_topk_lazy_and_folo2_inference_parity() {
 
     let (img_s, img_l) = (hash_pattern_image(64, 64, 1), hash_pattern_image(96, 80, 2));
     let pcc = BTreeMap::from([(0, 0.72), (1, 0.20), (2, 0.35)]);
-    let tiled = TileConfig {
-        tile_width: 64,
-        tile_height: 64,
-        overlap_x: 0.25,
-        overlap_y: 0.25,
-        tile_batch: 4,
-        full_image: true,
-        merge_metric: TileMergeMetric::Ios,
-        max_det: 50,
-        ..Default::default()
-    };
+    let mut tiled = TileConfig::default();
+    (tiled.tile_width, tiled.tile_height, tiled.overlap_x, tiled.overlap_y) = (64, 64, 0.25, 0.25);
+    (tiled.tile_batch, tiled.full_image, tiled.merge_metric, tiled.max_det) =
+        (4, true, TileMergeMetric::Ios, 50);
     let tta = TtaConfig { scales: vec![0.5, 1.0], hflip: true, ..Default::default() };
     for (lbl, hm, iou_h, q8) in [
         ("f32_o2m", HeadMode::O2m, false, false),
@@ -438,30 +379,19 @@ fn per_class_conf_nms_topk_lazy_and_folo2_inference_parity() {
         if q8 {
             m.set_int8(Some(calibrate_v2(&m, &rand_img_tensor(1, 64, 64, 606), Method::MinMax))).unwrap();
         }
-        let pcfg =
-            PredictConfig { imgsz: 64, conf: 0.40, iou: 0.65, max_det: 50, rect: true, ..Default::default() };
-        let p = Predictor::new_v2(m, pcfg.clone()).unwrap().with_per_class_conf(pcc.clone()).unwrap();
+        let pc = PredictConfig { iou: 0.65, rect: true, ..pred_cfg(0.40, 50) };
+        let p = Predictor::new_v2(m, pc.clone()).unwrap().with_per_class_conf(pcc.clone()).unwrap();
         assert_eq!((p.device(), p.detector().int8().is_some()), (Device::Cpu, q8), "{lbl}");
         let single = p.predict(&img_s).unwrap();
-        assert!(single.detections.iter().all(|d| d.score > pcc.get(&d.class).copied().unwrap_or(pcfg.conf)));
+        assert!(single.detections.iter().all(|d| d.score > pcc.get(&d.class).copied().unwrap_or(pc.conf)));
         if !q8 {
             let b = p.prepare(std::slice::from_ref(&img_s), true).unwrap();
-            assert_eq!(
-                p.finish(
-                    &b,
-                    p.forward_detector(&b).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap(),
-                    3
-                )[0],
-                single.detections
-            );
+            let dec = p.forward_detector(&b).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap();
+            assert_eq!(p.finish(&b, dec, 3)[0], single.detections);
         }
-        assert_eq!(
-            p.predict_with_options(&img_l, &PredictOptions::with_tile(tiled.clone())).unwrap().detections,
-            p.predict_tiled(&img_l, &tiled).unwrap().detections
-        );
-        assert_eq!(
-            p.predict_with_options(&img_s, &PredictOptions::with_tta(tta.clone())).unwrap().detections,
-            p.predict_tta(&img_s, &tta).unwrap().detections
-        );
+        let pt = p.predict_with_options(&img_l, &PredictOptions::with_tile(tiled.clone())).unwrap();
+        assert_eq!(pt.detections, p.predict_tiled(&img_l, &tiled).unwrap().detections);
+        let pa = p.predict_with_options(&img_s, &PredictOptions::with_tta(tta.clone())).unwrap();
+        assert_eq!(pa.detections, p.predict_tta(&img_s, &tta).unwrap().detections);
     }
 }

@@ -72,17 +72,8 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
     let no_enlarge = TalConfig { min_box_size: 0.0, ..Default::default() };
     assert_eq!(pos(&assign(&[0.5; 6], 1, &[gt_sm; 6], &pts_sm, &[gt_sm], &[0], &no_enlarge)), vec![0]);
     let gt_thin = xy(0., 17., 40., 23.);
-    assert_eq!(
-        pos(&asg(
-            &[0.5; 6],
-            1,
-            &[gt_thin; 6],
-            &[[20., 13.], [20., 27.], [20., 11.], [-1., 20.], [41., 20.], [39., 20.]],
-            &[gt_thin],
-            &[0]
-        )),
-        vec![0, 1, 5]
-    );
+    let pts_th = [[20., 13.], [20., 27.], [20., 11.], [-1., 20.], [41., 20.], [39., 20.]];
+    assert_eq!(pos(&asg(&[0.5; 6], 1, &[gt_thin; 6], &pts_th, &[gt_thin], &[0])), vec![0, 1, 5]);
 
     let (a64, gt_p3) = (anchors3(64), xy(28.5, 28.5, 34.5, 34.5));
     let ap3 = asg(&vec![0.5; a64.len()], 1, &vec![gt_p3; a64.len()], &a64.points_px(), &[gt_p3], &[0]);
@@ -98,24 +89,15 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
     let preds256: Vec<_> = (0..a256.len()).map(|i| gt100.translate((i % 7) as f32, (i % 5) as f32)).collect();
     let inside: Vec<_> =
         (0..pts256.len()).filter(|&i| pts256[i].iter().all(|&v| v > 50. && v < 150.)).collect();
-    assert_eq!(
-        (
-            inside.len(),
-            pos(&assign(&vec![0.5; a256.len()], 1, &preds256, &pts256, &[gt100], &[0], &with_topk(1000)))
-        ),
-        (214, inside)
-    );
-    assert_eq!(asg(&vec![0.5; a256.len()], 1, &preds256, &pts256, &[gt100], &[0]).num_fg, 10);
+    let s256 = vec![0.5; a256.len()];
+    let p_all = pos(&assign(&s256, 1, &preds256, &pts256, &[gt100], &[0], &with_topk(1000)));
+    assert_eq!((inside.len(), p_all), (214, inside));
+    assert_eq!(asg(&s256, 1, &preds256, &pts256, &[gt100], &[0]).num_fg, 10);
 
     let gt20 = xy(0., 0., 20., 10.);
-    let a2 = asg(
-        &[0., 0.25, 0., 0.81, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
-        2,
-        &[gt20, xy(5., 0., 25., 10.), gt20, gt20, gt20],
-        &[[5., 5.], [15., 5.], [25., 5.], [35., 5.], [20., 5.]],
-        &[gt20],
-        &[1],
-    );
+    let p20 = [gt20, xy(5., 0., 25., 10.), gt20, gt20, gt20];
+    let pt20 = [[5., 5.], [15., 5.], [25., 5.], [35., 5.], [20., 5.]];
+    let a2 = asg(&[0., 0.25, 0., 0.81, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9], 2, &p20, &pt20, &[gt20], &[1]);
     assert!(
         a2.num_fg == 2
             && close(a2.target_scores[0], 1.0, 1e-6)
@@ -130,17 +112,8 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
 
     let gt60 = xy(0., 0., 60., 20.);
     let pts6: Vec<_> = (0..6).map(|i| [5. + 10. * i as f32, 10.]).collect();
-    let pick = |k| {
-        pos(&assign(
-            &[0.25, 0.81, 0.25, 0.81, 0.64, 0.25],
-            1,
-            &[gt60; 6],
-            &pts6,
-            &[gt60],
-            &[0],
-            &with_topk(k),
-        ))
-    };
+    let sc6 = [0.25, 0.81, 0.25, 0.81, 0.64, 0.25];
+    let pick = |k| pos(&assign(&sc6, 1, &[gt60; 6], &pts6, &[gt60], &[0], &with_topk(k)));
     assert_eq!(
         (pick(0), pick(1), pick(3), pick(4), pick(100)),
         (vec![], vec![1], vec![1, 3, 4], vec![0, 1, 3, 4], vec![0, 1, 2, 3, 4, 5])
@@ -165,14 +138,8 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
     assert_eq!(asg(&[0.5, 0.5], 2, &[gc], &[[25., 20.]], &[ga, gb2], &[0, 1]).target_labels[0], 0);
     assert_eq!(asg(&[0.5, 0.5], 2, &[gc], &[[25., 20.]], &[gb2, ga], &[1, 0]).target_labels[0], 1);
     let g2 = xy(20., 0., 60., 40.);
-    let af = asg(
-        &[0.5; 3],
-        1,
-        &[xy(11., 0., 51., 40.), xy(16., 0., 56., 40.), g2],
-        &[[30., 20.], [10., 20.], [50., 20.]],
-        &[ga, g2],
-        &[0, 0],
-    );
+    let p_f = [xy(11., 0., 51., 40.), xy(16., 0., 56., 40.), g2];
+    let af = asg(&[0.5; 3], 1, &p_f, &[[30., 20.], [10., 20.], [50., 20.]], &[ga, g2], &[0, 0]);
     assert!(
         af.target_gt == [1, 0, 1]
             && close(af.target_scores[1], 0.374517, 1e-5)
@@ -291,20 +258,17 @@ fn ciou_values_and_gradients_with_alpha_constant() {
         let (a, b) = (p[i].to_array().map(f64::from), q[i].to_array().map(f64::from));
         let alpha = ciou_parts(a, b, None).1;
         let kink = |x: f64, y: f64| (x - y).abs() < 1e-3;
-        if (0..4).any(|k| kink(a[k], b[k]))
-            || [
-                (a[0], a[2]),
-                (a[1], a[3]),
-                (b[0], b[2]),
-                (b[1], b[3]),
-                (a[2], b[0]),
-                (a[0], b[2]),
-                (a[3], b[1]),
-                (a[1], b[3]),
-            ]
-            .iter()
-            .any(|&(u, v)| kink(u, v))
-        {
+        let pairs = [
+            (a[0], a[2]),
+            (a[1], a[3]),
+            (b[0], b[2]),
+            (b[1], b[3]),
+            (a[2], b[0]),
+            (a[0], b[2]),
+            (a[3], b[1]),
+            (a[1], b[3]),
+        ];
+        if (0..4).any(|k| kink(a[k], b[k])) || pairs.iter().any(|&(u, v)| kink(u, v)) {
             continue;
         }
         for k in 0..8 {
@@ -407,15 +371,14 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
     let po = detection_loss(&pb, &pc, &a128_8, &pt, &LossConfig::default()).unwrap();
     assert!(po.num_fg >= 10 && po.items.box_ < 1e-5 && po.items.dfl < 1e-5);
     let (sb, sc, st) = mk_perf(2.0);
-    let one = detection_loss(&sb, &sc, &a128_8, &st, &LossConfig::default()).unwrap();
-    let two = detection_loss(
-        &Tensor::cat(&[&sb, &sb], 0).unwrap(),
-        &Tensor::cat(&[&sc, &sc], 0).unwrap(),
-        &a128_8,
-        &[st.clone(), st].concat(),
-        &LossConfig::default(),
-    )
-    .unwrap();
+    let ldef = LossConfig::default();
+    let one = detection_loss(&sb, &sc, &a128_8, &st, &ldef).unwrap();
+    let (sb2, sc2, st2) = (
+        Tensor::cat(&[&sb, &sb], 0).unwrap(),
+        Tensor::cat(&[&sc, &sc], 0).unwrap(),
+        [st.clone(), st].concat(),
+    );
+    let two = detection_loss(&sb2, &sc2, &a128_8, &st2, &ldef).unwrap();
     assert!(rel_close(
         2.0 * one.total.item::<f32>().unwrap() as f64,
         two.total.item::<f32>().unwrap() as f64,
@@ -438,14 +401,9 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
     };
     let mut dreg = vec![0f32; 4 * R * a32.len()];
     (0..4 * R).for_each(|c| dreg[c * a32.len() + 5] = (c % R) as f32 / 4.0);
-    let dout = loss_with_assignment(
-        &tensor(dreg, &[1, 4 * R, a32.len()]),
-        &tensor(vec![-5.0; a32.len()], &[1, 1, a32.len()]),
-        &a32,
-        &dfl_asg,
-        &LossConfig::default(),
-    )
-    .unwrap();
+    let (dreg_t, dcls_t) =
+        (tensor(dreg, &[1, 4 * R, a32.len()]), tensor(vec![-5.0; a32.len()], &[1, 1, a32.len()]));
+    let dout = loss_with_assignment(&dreg_t, &dcls_t, &a32, &dfl_asg, &ldef).unwrap();
     let lse = (0..R).map(|j| (j as f64 / 4.0).exp()).sum::<f64>().ln();
     let ce = |wl: f64, j: usize| -(wl * (j as f64 / 4.0 - lse) + (1.0 - wl) * ((j + 1) as f64 / 4.0 - lse));
     assert!(rel_close(

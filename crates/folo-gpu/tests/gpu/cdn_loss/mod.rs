@@ -2,27 +2,41 @@
 //! `folo_gpu::{try_sparse_cdn_decode, try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss}`.
 
 mod edges;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Tensor, no_grad, with_no_grad};
 use folo_gpu::detect::ClsLossKind;
 use folo_gpu::{
-    CdnBoxLossConfig, CdnClsLossConfig, try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss,
+    CdnBoxLossConfig, CdnBoxLossOutput, CdnClsLossConfig, try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss,
     try_sparse_cdn_decode,
 };
 
-use super::{
-    PoisonGuard, PreflightCapGuard, TEST_LOCK, assert_deterministic, assert_modified_in_place,
-    assert_nan_pattern_matches, assert_ops, assert_registered, assert_slice_close, assert_vram_less,
-    check_grad, check_nan_grads, check_replay, check_unscaled_grads, cpu_leaf, dev_unif, f32_bits, f32s,
-    gpu_finite_diff_sampled, gpu_vec, leaf, maybe_leaf, nc_leaf_t, nc_view_t, op_names,
-    private_dev_with_buffers, rand_u, to_dev, trace_ops, zeros_on,
-};
+use crate::*;
 
 const EPS: f32 = 1e-7;
 
-fn box_cfg(rm: usize, dfl_margin: u32, img: f32, box_scale: f32, iou_scale: f32) -> CdnBoxLossConfig {
+fn box_l(
+    bb: &Tensor,
+    db: &Tensor,
+    di: Option<&Tensor>,
+    anc: &Tensor,
+    gt: &Tensor,
+    c: CdnBoxLossConfig,
+) -> CdnBoxLossOutput {
+    try_sparse_cdn_box_loss(bb, db, di, anc, gt, c).unwrap().unwrap()
+}
+fn cls_l(
+    cb: &Tensor,
+    dc: &Tensor,
+    oh: &Tensor,
+    pw: &Tensor,
+    am: &Tensor,
+    iou: &Tensor,
+    c: CdnClsLossConfig,
+) -> Tensor {
+    try_sparse_cdn_cls_loss(cb, dc, oh, pw, am, iou, c).unwrap().unwrap()
+}
+
+fn box_cfg(reg_max: usize, dfl_margin: u32, img: f32, box_scale: f32, iou_scale: f32) -> CdnBoxLossConfig {
     CdnBoxLossConfig {
-        reg_max: rm,
+        reg_max,
         dfl_margin,
         img_h: img,
         img_w: img,
@@ -312,9 +326,7 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
         let gr = obj_r.backward().unwrap();
 
         let (db_g, di_g) = (leaf(&s.d_box, dev, DType::F32), leaf(&s.d_iou, dev, DType::F32));
-        let og = try_sparse_cdn_box_loss(&bb_g, &db_g, has_iou.then_some(&di_g), &anc_g, &gt_g, cfg)
-            .unwrap()
-            .unwrap();
+        let og = box_l(&bb_g, &db_g, has_iou.then_some(&di_g), &anc_g, &gt_g, cfg);
         let bw_g = to_dev(&bw, dev, DType::F32);
         let obj_g = if need_bg {
             og.loss.add(&og.pd_boxes.mul(&bw_g).unwrap().sum_all().unwrap()).unwrap()
@@ -354,8 +366,7 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
         for &(mt, cfg) in &modes {
             let (dc_r, dc_g) = (cpu_leaf(&s.d_cls), leaf(&s.d_cls, dev, DType::F32));
             let lr = cls_loss_ref(&s.cls_base, &dc_r, &s.onehot, &s.pos_w, &s.active, &s.iou_det, cfg);
-            let lg =
-                try_sparse_cdn_cls_loss(&cb_g, &dc_g, &oh_g, &pw_g, &am_g, &iou_g, cfg).unwrap().unwrap();
+            let lg = cls_l(&cb_g, &dc_g, &oh_g, &pw_g, &am_g, &iou_g, cfg);
             let (gr, gg) = (lr.backward().unwrap(), lg.backward().unwrap());
             assert_slice_close(&f32s(&lg), &f32s(&lr), 2e-3, 1e-4, mt);
             check_grad(&gg, &gr, &dc_g, &dc_r, 2e-4, 2e-4, mt);
@@ -372,17 +383,15 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
     let gr = lb_r.add(&lc_r).unwrap().backward().unwrap();
     let ((dbs, dbv), (dis, div), (dcs, dcv)) =
         (nc_leaf_t(&s.d_box, 1, 2, dev), nc_leaf_t(&s.d_iou, 0, 1, dev), nc_leaf_t(&s.d_cls, 1, 2, dev));
-    let ob = try_sparse_cdn_box_loss(
+    let ob = box_l(
         &nc_view_t(&s.box_base, 1, 2, dev),
         &dbv,
         Some(&div),
         &nc_view_t(&s.anc, 0, 1, dev),
         &nc_view_t(&s.gt, 0, 1, dev),
         cb,
-    )
-    .unwrap()
-    .unwrap();
-    let lcg = try_sparse_cdn_cls_loss(
+    );
+    let lcg = cls_l(
         &nc_view_t(&s.cls_base, 1, 2, dev),
         &dcv,
         &nc_view_t(&s.onehot, 0, 1, dev),
@@ -390,9 +399,7 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
         &to_dev(&s.active, dev, DType::F32),
         &ob.iou_det,
         cc,
-    )
-    .unwrap()
-    .unwrap();
+    );
     let gg = ob.loss.add(&lcg).unwrap().backward().unwrap();
     let chk_nc = |g: &Tensor, r: &Tensor, a, b, tol, lbl| {
         assert_slice_close(

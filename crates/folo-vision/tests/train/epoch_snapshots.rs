@@ -2,33 +2,18 @@
 
 use std::path::Path;
 
+use crate::*;
 use folo_data::AugmentConfig;
 use folo_nn::io::safetensors::Container;
 use folo_nn::io::{FileKind, FoloFile, ModelFile, Namespace, Purpose, SoupOptions, Source, soup_to_bytes};
-use folo_test_support::TestDir;
 use folo_vision::model::Detector;
 use folo_vision::train::{OptimizerChoice, ResumeOverrides, recalibrate_bn_stats};
-use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
-
-use super::common::{ckpt_tensors, epochs_of, gpu_dev, gpu_lock, shapes_cfg, synth_train_data, train_opts};
-use super::{opts_stop, resume};
-
-fn tiny_data() -> TrainData {
-    synth_train_data(&shapes_cfg(1, 1, 64, 7, &["circle", "square"]))
-}
 
 fn tiny_v2_cfg(epochs: u32, keep_last_epochs: u32) -> TrainConfig {
-    TrainConfig {
-        optimizer: OptimizerChoice::Musgd,
-        lr0: 0.01,
-        aux_head_gain: 0.3,
-        backbone_lr_scale: 0.1,
-        backbone_layer_decay: 0.75,
-        ema: true,
-        keep_last_epochs,
-        seed: 17,
-        ..crate::common::tiny_v2(epochs, 1)
-    }
+    let mut c = tiny_v2(epochs, 1);
+    (c.optimizer, c.lr0, c.aux_head_gain, c.backbone_lr_scale) = (OptimizerChoice::Musgd, 0.01, 0.3, 0.1);
+    (c.backbone_layer_decay, c.ema, c.keep_last_epochs, c.seed) = (0.75, true, keep_last_epochs, 17);
+    c
 }
 
 fn epoch_snapshot_files(weights_dir: &Path) -> Vec<String> {
@@ -69,7 +54,7 @@ fn assert_clean_weights_snapshot(path: &Path, want_ema: bool) -> FoloFile {
 
 #[test]
 fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_variants() {
-    let (dir, data) = (TestDir::new("train-keep-last-epochs"), tiny_data());
+    let (dir, data) = (TestDir::new("train-keep-last-epochs"), shapes_data(1, 1, 7));
     let (dir_on, dir_off, dir_res) = (dir.join("on"), dir.join("off"), dir.join("resumed"));
 
     let (opts_on, log_on) = train_opts(Some(&dir_on));
@@ -142,10 +127,7 @@ fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_variants() {
 
     // keep_last_epochs=0 writes no snapshots and stays bit-identical
     let (opts_off, log_off) = train_opts(Some(&dir_off));
-    assert_eq!(
-        Trainer::new(tiny_v2_cfg(4, 0), data.clone(), opts_off).unwrap().run().unwrap().epochs_completed,
-        4
-    );
+    assert_eq!(run_tr(tiny_v2_cfg(4, 0), data.clone(), opts_off).epochs_completed, 4);
     assert!(epoch_snapshot_files(&dir_off.join("weights")).is_empty());
     assert_eq!(ckpt_tensors(&weights_on.join("last.folo")), ckpt_tensors(&dir_off.join("weights/last.folo")));
     let (ep_on, ep_off) = (epochs_of(&log_on), epochs_of(&log_off));
@@ -158,14 +140,7 @@ fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_variants() {
     );
 
     // Resume preserves keep_last_epochs, backbone_layer_decay, param groups, and continues pruning
-    assert_eq!(
-        Trainer::new(tiny_v2_cfg(4, 2), data.clone(), opts_stop(&dir_res, 2))
-            .unwrap()
-            .run()
-            .unwrap()
-            .epochs_completed,
-        2
-    );
+    assert_eq!(run_tr(tiny_v2_cfg(4, 2), data.clone(), opts_stop(&dir_res, 2)).epochs_completed, 2);
     let weights_res = dir_res.join("weights");
     assert_eq!(epoch_snapshot_files(&weights_res), ["epoch_001.folo", "epoch_002.folo"]);
     let mut resumed = resume(weights_res.join("last.folo"), data.clone(), train_opts(Some(&dir_res)).0);
@@ -189,26 +164,20 @@ fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_variants() {
     // No-EMA, v1 fused soup, no run_dir, and GPU variant
     let run = |cfg: TrainConfig, sub: Option<&str>| {
         let out = sub.map(|s| dir.join(s));
-        let sum = Trainer::new(cfg, data.clone(), train_opts(out.as_deref()).0).unwrap().run().unwrap();
-        (sum.epochs_completed, out.map(|p| p.join("weights")))
+        (
+            run_tr(cfg, data.clone(), train_opts(out.as_deref()).0).epochs_completed,
+            out.map(|p| p.join("weights")),
+        )
     };
-    let cfg_no_ema = TrainConfig {
-        ema: false,
-        augment: AugmentConfig::none(),
-        keep_last_epochs: 1,
-        ..super::micro_config(2)
-    };
+    let mut cfg_no_ema = micro_config(2);
+    (cfg_no_ema.ema, cfg_no_ema.augment, cfg_no_ema.keep_last_epochs) = (false, AugmentConfig::none(), 1);
     let w_no_ema = run(cfg_no_ema.clone(), Some("no-ema")).1.unwrap();
     assert_eq!(epoch_snapshot_files(&w_no_ema), ["epoch_002.folo"]);
     assert_clean_weights_snapshot(&w_no_ema.join("epoch_002.folo"), false);
     Detector::open(w_no_ema.join("epoch_002.folo")).unwrap();
 
-    let w_v1 = run(
-        TrainConfig { augment: AugmentConfig::none(), keep_last_epochs: 2, ..super::micro_config(2) },
-        Some("v1"),
-    )
-    .1
-    .unwrap();
+    let v1_cfg = TrainConfig { augment: AugmentConfig::none(), keep_last_epochs: 2, ..micro_config(2) };
+    let w_v1 = run(v1_cfg, Some("v1")).1.unwrap();
     assert_eq!(epoch_snapshot_files(&w_v1), ["epoch_001.folo", "epoch_002.folo"]);
     let (fused_bytes, fused_sum) = soup_to_bytes(
         &[(w_v1.join("epoch_001.folo"), 0.5), (w_v1.join("epoch_002.folo"), 0.5)],

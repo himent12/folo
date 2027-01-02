@@ -1,10 +1,9 @@
 //! GPU parity, dispatch-trace, and `ForwardPlans` tests for fused `norm_res_fwd` / `gated_res_add`
 //! in FOLO v2 attention blocks (`AreaAttentionBlock`, `AifiBlock`, `VitBlock`, `SparseRefineLayer`, `FoloV2Model`).
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Grads, Tensor, no_grad, with_autocast};
+use folo_core::{Grads, with_autocast};
 use folo_gpu::GpuContext;
-use folo_nn::{Forward, Module};
+use folo_nn::Forward;
 use folo_vision::model::blocks::Init;
 use folo_vision::model::v2::vit_backbone::VitBlock;
 use folo_vision::model::v2::{
@@ -12,7 +11,7 @@ use folo_vision::model::v2::{
     VitBackboneSpec, VitStaBackbone,
 };
 
-use crate::common::gpu::{close_scale, close_tensor, f32s, trace_ops, with_locked_gpu};
+use crate::*;
 
 mod padded_window;
 mod qkv_bias;
@@ -50,35 +49,12 @@ fn fill_non_zero_bias(m: &dyn Module, seed: u64) {
     let mut rng = Rng::seed(seed);
     folo_core::with_no_grad(|| {
         for (name, p) in m.named_parameters() {
-            if name.ends_with(".bias")
-                || name.ends_with("gamma1")
-                || name.ends_with("gamma2")
-                || name.ends_with("ls1")
-                || name.ends_with("ls2")
-            {
+            if [".bias", "gamma1", "gamma2", "ls1", "ls2"].iter().any(|s| name.ends_with(s)) {
                 let v: Vec<f32> = (0..p.numel()).map(|_| (rng.next_f32() - 0.5) * 0.4).collect();
                 p.copy_from(&Tensor::from_vec(v, p.dims()).unwrap()).unwrap();
             }
         }
     });
-}
-
-fn copy_module_state(dst: &dyn Module, src: &dyn Module) {
-    folo_core::with_no_grad(|| {
-        for ((_, d), (_, s)) in dst.named_parameters().into_iter().zip(src.named_parameters()) {
-            d.copy_from(&s).unwrap();
-        }
-        for ((_, d), (_, s)) in dst.named_buffers().into_iter().zip(src.named_buffers()) {
-            d.copy_from(&s).unwrap();
-        }
-    });
-}
-
-#[track_caller]
-fn assert_has_ops(ops: &[&str], required: &[&str], tag: &str) {
-    for &op in required {
-        assert!(ops.contains(&op), "{tag}: missing {op} in {ops:?}");
-    }
 }
 
 fn pyr_mean_sq_f32((p2, p3, p4, p5, gs): (Tensor, Tensor, Tensor, Tensor, Tensor)) -> Tensor {
@@ -138,18 +114,10 @@ fn check_param_grads(
 
 #[track_caller]
 fn assert_v2_plan_replays(model: &FoloV2Model, x: &Tensor, ref_cls: &Tensor, tag: &str) {
-    let ref_bits: Vec<u32> = ref_cls.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+    let ref_bits: Vec<u32> = f32s(ref_cls).into_iter().map(f32::to_bits).collect();
     model.set_forward_plans(true);
     for _ in 0..4 {
-        let bits: Vec<u32> = model
-            .forward(x)
-            .unwrap()
-            .cls_raw
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
+        let bits: Vec<u32> = f32s(&model.forward(x).unwrap().cls_raw).into_iter().map(f32::to_bits).collect();
         assert_eq!(bits, ref_bits, "{tag} plan replay");
     }
     assert!(model.plan_replays() >= 2 && model.plan_refusal().is_none(), "{tag}");
@@ -179,8 +147,7 @@ fn check_vit_sta_ckpt(
     let bwd = |l: &Tensor| {
         if scale == 1.0 { l.backward().unwrap() } else { l.mul_scalar(scale).unwrap().backward().unwrap() }
     };
-    let g_ref = bwd(&loss_r);
-    let (g_ck, bwd_ops) = trace_ops(ctx, || bwd(&loss_c));
+    let (g_ref, (g_ck, bwd_ops)) = (bwd(&loss_r), trace_ops(ctx, || bwd(&loss_c)));
     let inv = 1.0 / scale;
     let unscale = |t: &Tensor| {
         if scale == 1.0 { t.clone() } else { t.to_dtype(DType::F32).unwrap().mul_scalar(inv).unwrap() }
@@ -215,7 +182,7 @@ fn check_v2_vit_plan_replays(
     m.eval();
     m.fuse().unwrap();
     m.to_device(dev).unwrap();
-    let x = Tensor::rand_uniform([1, 3, h, w], 0.0, 1.0, &mut Rng::seed(seed + 1)).to_device(dev).unwrap();
+    let x = on_dev(&Tensor::rand_uniform([1, 3, h, w], 0., 1., &mut Rng::seed(seed + 1)), dev);
     let (ref_out, ops) = trace_ops(ctx, || m.forward(&x).unwrap());
     assert_v2_plan_replays(&m, &x, &ref_out.cls_raw, tag);
     assert!(ctx.kernels_without_registry().is_empty());
@@ -230,13 +197,6 @@ const SPARSE_FWD_OPS: &[&str] = &["vit_qkv_split", "softmax_bias_mask_fwd", "bia
 
 fn amp_modes(has_f16: bool) -> &'static [(bool, &'static str)] {
     if has_f16 { &[(false, "F32"), (true, "AMP")] } else { &[(false, "F32")] }
-}
-
-struct StorageCapGuard(Option<u32>);
-impl Drop for StorageCapGuard {
-    fn drop(&mut self) {
-        folo_gpu::set_storage_slots_cap(self.0);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,8 +221,8 @@ fn check_eval_block_parity<M: Module + Forward>(
         if dt == DType::F16 {
             blk.to_dtype(DType::F16).unwrap();
         }
-        let (got, ops) =
-            trace_ops(ctx, || blk.forward(&x.to_device(dev).unwrap().to_dtype(dt).unwrap()).unwrap());
+        let xd = on_dev(x, dev).to_dtype(dt).unwrap();
+        let (got, ops) = trace_ops(ctx, || blk.forward(&xd).unwrap());
         assert_eq!(got.dtype(), dt);
         assert_has_ops(&ops, req, &format!("{tag} {dt}"));
         let tol = if dt == DType::F16 { 2e-2 } else { 1e-3 };
@@ -529,10 +489,10 @@ fn v2_area_attn_aifi_vit_fused_residuals_train_amp_ckpt_and_8buf_regressions() {
             );
         }
 
-        let _cap = StorageCapGuard(folo_gpu::set_storage_slots_cap(Some(8)));
+        let _cap = SlotsCapGuard::set(Some(8));
         assert_eq!(folo_gpu::effective_storage_slots(dev), Some(8));
         let spec8 = test_vit_spec("test_8buf", 64, 2, 4, 4, 4, [1, 1, 1, 1], 1, [0, 1, 1]);
-        let x8 = Tensor::rand_uniform([1, 3, 128, 128], 0., 1., &mut Rng::seed(9412)).to_device(dev).unwrap();
+        let x8 = on_dev(&Tensor::rand_uniform([1, 3, 128, 128], 0., 1., &mut Rng::seed(9412)), dev);
         for &(use_amp, mlbl) in amp_modes(has_f16) {
             let tol = if use_amp { 2e-2 } else { 5e-4 };
             let (fops, bops) =
@@ -567,13 +527,10 @@ fn v2_sparse_refine_layer_fused_ops_amp_and_8buf_fallback() {
             Tensor::randn([b, n, n, 5], 0., 0.4, &mut rng),
             Tensor::randn([b, n, d_q], 0., 0.3, &mut rng),
         );
-        let mask_c = Tensor::from_vec(
-            (0..b * n * n)
-                .map(|k| if ((k / n) % n) / 6 == (k % n) / 6 { 0.0 } else { CDN_ATTN_MASK_VALUE })
-                .collect(),
-            [b, 1, n, n],
-        )
-        .unwrap();
+        let mask_v: Vec<f32> = (0..b * n * n)
+            .map(|k| if ((k / n) % n) / 6 == (k % n) / 6 { 0. } else { CDN_ATTN_MASK_VALUE })
+            .collect();
+        let mask_c = Tensor::from_vec(mask_v, [b, 1, n, n]).unwrap();
         let run_cpu = |with_mask: bool| {
             let (xc, gc_in) = (x_c.detach().requires_grad_(), geo_c.detach().requires_grad_());
             let yc = blk_cpu.forward_with_geo_and_mask(&xc, &gc_in, with_mask.then_some(&mask_c)).unwrap();
@@ -581,15 +538,15 @@ fn v2_sparse_refine_layer_fused_ops_amp_and_8buf_fallback() {
             (xc, gc_in, yc, g)
         };
 
+        let go_g = on_dev(&go_c, dev);
         for with_mask in [false, true] {
             let (xc, gc_in, yc, gc) = run_cpu(with_mask);
-            let (mask_g, go_g) =
-                (with_mask.then(|| mask_c.to_device(dev).unwrap()), go_c.to_device(dev).unwrap());
+            let mask_g = with_mask.then(|| on_dev(&mask_c, dev));
             for &(use_amp, mlbl) in amp_modes(has_f16) {
                 let blk_gpu = clone_to_gpu();
                 let (xg, gg_in) = (
-                    x_c.to_device(dev).unwrap().detach().requires_grad_(),
-                    geo_c.to_device(dev).unwrap().detach().requires_grad_(),
+                    on_dev(&x_c, dev).detach().requires_grad_(),
+                    on_dev(&geo_c, dev).detach().requires_grad_(),
                 );
                 let (yg, fops) = trace_ops(&ctx, || {
                     with_autocast(use_amp, || {
@@ -613,25 +570,20 @@ fn v2_sparse_refine_layer_fused_ops_amp_and_8buf_fallback() {
             }
         }
 
-        let _cap = StorageCapGuard(folo_gpu::set_storage_slots_cap(Some(8)));
-        let (xc, _, yc, gc) = run_cpu(false);
-        let blk_8 = clone_to_gpu();
-        let (x8, geo8) = (
-            x_c.to_device(dev).unwrap().detach().requires_grad_(),
-            geo_c.to_device(dev).unwrap().detach().requires_grad_(),
-        );
+        let _cap = SlotsCapGuard::set(Some(8));
+        let ((xc, _, yc, gc), blk_8) = (run_cpu(false), clone_to_gpu());
+        let (x8, geo8) =
+            (on_dev(&x_c, dev).detach().requires_grad_(), on_dev(&geo_c, dev).detach().requires_grad_());
         let (y8, fwd8) = trace_ops(&ctx, || blk_8.forward_with_geo_and_mask(&x8, &geo8, None).unwrap());
-        let (g8, bwd8) = trace_ops(&ctx, || y8.backward_with(&go_c.to_device(dev).unwrap()).unwrap());
+        let (g8, bwd8) = trace_ops(&ctx, || y8.backward_with(&go_g).unwrap());
         assert!(!fwd8.contains(&"norm_res_train_fwd"));
         assert_has_ops(&fwd8, SPARSE_FWD_OPS, "8-buf fwd");
         assert_has_ops(&bwd8, &["bias_act_bwd", "gated_res_bwd"], "8-buf bwd");
         close_tensor(&y8, &yc, 1e-3, 1e-3, "8-buf fwd");
         close_tensor(g8.get(&x8).unwrap(), gc.get(&xc).unwrap(), 3e-3, 3e-3, "8-buf dx");
 
-        let _ng = no_grad();
-        let (y_inf_g, inf_ops) = trace_ops(&ctx, || {
-            blk_8.forward_with_geo(&x_c.to_device(dev).unwrap(), &geo_c.to_device(dev).unwrap()).unwrap()
-        });
+        let (_ng, x_g, geo_g) = (no_grad(), on_dev(&x_c, dev), on_dev(&geo_c, dev));
+        let (y_inf_g, inf_ops) = trace_ops(&ctx, || blk_8.forward_with_geo(&x_g, &geo_g).unwrap());
         assert_has_ops(&inf_ops, &["norm_res_fwd", "bias_act_fwd", "softmax_bias_mask_fwd"], "8-buf eval");
         close_tensor(&y_inf_g, &blk_cpu.forward_with_geo(&x_c, &geo_c).unwrap(), 1e-3, 1e-3, "8-buf eval");
         assert!(ctx.kernels_without_registry().is_empty());

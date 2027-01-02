@@ -99,8 +99,7 @@ fn v1_compact_cls_channels_pyramid_kernels_and_decode_edges() {
         dst_cfg.compact_box = true;
         let mut dst = FoloModel::with_rng(dst_cfg, &mut CoreRng::seed(2320)).unwrap();
         dst.set_classes((0..80).map(|i| format!("c{i}")).collect()).unwrap();
-        let (load, cm) =
-            dst.transfer_from_with_options(&ModelFile::open(&sp365).unwrap(), false, true).unwrap();
+        let (load, cm) = dst.transfer_from_with_options(&mf(&sp365), false, true).unwrap();
         let cm = cm.expect("class match");
         assert!(
             load.skipped.iter().all(|s| s.name.ends_with(".out.weight") || s.name.ends_with(".out.bias"))
@@ -127,12 +126,8 @@ fn v1_compact_cls_channels_pyramid_kernels_and_decode_edges() {
         {
             assert_bits_eq(&out, &v, "stride-2");
         }
-        assert!(
-            f32s(&out)
-                .iter()
-                .zip(f32s(&mn.backbone.down2.forward(&inp).unwrap()))
-                .all(|(a, b)| (a - b).abs() < 2e-4 + 1e-4 * b.abs())
-        );
+        let d_ref = f32s(&mn.backbone.down2.forward(&inp).unwrap());
+        assert!(f32s(&out).iter().zip(d_ref).all(|(a, b)| (a - b).abs() < 2e-4 + 1e-4 * b.abs()));
         let fast = mn.forward(&xn).unwrap();
         assert_bits_eq(&fast.box_raw, &traced.box_raw, "down2 box");
         assert_bits_eq(&fast.cls_raw, &traced.cls_raw, "down2 cls");
@@ -151,22 +146,8 @@ fn v1_compact_cls_channels_pyramid_kernels_and_decode_edges() {
     );
 
     let mut anchors = folo_vision::decode::make_anchors(8, 8, &[8], 0.5);
-    assert!(
-        folo_vision::model::HeadOutput {
-            box_raw: Tensor::zeros([]),
-            cls_raw: Tensor::zeros([1, 1, 1]),
-            anchors: anchors.clone(),
-            reg_max: 2,
-            num_classes: 1,
-            mode: HeadMode::O2m,
-            o2o: None
-        }
-        .decode_images()
-        .is_err()
-    );
-    anchors.dfl_margin = 4;
-    let head = folo_vision::model::HeadOutput {
-        box_raw: Tensor::from_slice(&[5., 3., 2., 6., 1., 7., 2., 6.].map(f32::ln), [1, 8, 1]).unwrap(),
+    let mk_ho = |box_raw, anchors| folo_vision::model::HeadOutput {
+        box_raw,
         cls_raw: Tensor::zeros([1, 1, 1]),
         anchors,
         reg_max: 2,
@@ -174,6 +155,12 @@ fn v1_compact_cls_channels_pyramid_kernels_and_decode_edges() {
         mode: HeadMode::O2m,
         o2o: None,
     };
+    assert!(mk_ho(Tensor::zeros([]), anchors.clone()).decode_images().is_err());
+    anchors.dfl_margin = 4;
+    let head = mk_ho(
+        Tensor::from_slice(&[5., 3., 2., 6., 1., 7., 2., 6.].map(f32::ln), [1, 8, 1]).unwrap(),
+        anchors,
+    );
     for bbox in [
         head.decode_images().unwrap()[0].0[0],
         head.decode_on_device().unwrap()[0].0[0],
@@ -354,7 +341,7 @@ fn v1_backward_fuse_io_transfer_and_decode_parity() {
     randomize_bn_params(&m, 6, (0.8, 1.2), (-0.1, 0.1));
     let path = scratch("roundtrip");
     m.save(&path).unwrap();
-    let file = ModelFile::open(&path).unwrap();
+    let file = mf(&path);
     let (back, rep) = FoloModel::from_file(&file, Purpose::Training).unwrap();
     assert!(
         rep.skipped.is_empty()
@@ -385,24 +372,18 @@ fn v1_backward_fuse_io_transfer_and_decode_parity() {
     m.save(&fused_p).unwrap();
     assert!(
         FoloModel::open(&fused_p).unwrap().is_fused()
-            && FoloModel::from_file(&ModelFile::open(&fused_p).unwrap(), Purpose::Training).is_err()
+            && FoloModel::from_file(&mf(&fused_p), Purpose::Training).is_err()
     );
     opened.export(&half_p, FloatDType::F16).unwrap();
-    assert_rel_close(
-        &f32s(&FoloModel::open(&half_p).unwrap().forward(&x).unwrap().decode().unwrap()),
-        &f32s(&want_dec),
-        2e-2,
-        "f16 export",
-    );
+    let h_dec = FoloModel::open(&half_p).unwrap().forward(&x).unwrap().decode().unwrap();
+    assert_rel_close(&f32s(&h_dec), &f32s(&want_dec), 2e-2, "f16 export");
 
     let (src, tpath) = (v1_model("n", 80), scratch("transfer"));
     src.save(&tpath).unwrap();
     let dst4 = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut CoreRng::seed(9)).unwrap();
-    let trep = dst4.transfer_from(&ModelFile::open(&tpath).unwrap()).unwrap();
-    assert!(
-        trep.skipped.iter().filter(|s| s.reason == SkipReason::ClassMismatch).count() == 6
-            && same_values(&src.backbone.stage4.cv1.conv.weight, &dst4.backbone.stage4.cv1.conv.weight)
-    );
+    let trep = dst4.transfer_from(&mf(&tpath)).unwrap();
+    assert!(trep.skipped.iter().filter(|s| s.reason == SkipReason::ClassMismatch).count() == 6);
+    assert!(same_values(&src.backbone.stage4.cv1.conv.weight, &dst4.backbone.stage4.cv1.conv.weight));
 
     // Shared-storage decode & Vote/DFL fusion parity + letterbox_on_host validation
     let (rng, m7) = (&mut CoreRng::seed(11), v1_model("n", 7));

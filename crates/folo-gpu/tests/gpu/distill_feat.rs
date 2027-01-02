@@ -1,15 +1,8 @@
 //! GPU integration tests for fused `cwd_loss` and `vfm_cosine_loss`.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, with_no_grad};
 use folo_gpu::distill::{cwd_loss, supports_cwd, supports_vfm, vfm_cosine_loss};
 
-use super::{
-    TEST_LOCK, assert_all_finite, assert_all_zero, assert_close, assert_modified_in_place, assert_ops,
-    assert_registered, check_grad, check_replay, close, dev_randn, f32s, float_dtypes, full_on,
-    gpu_finite_diff_check, gpu_vec, leaf, leaf_vec, measure_vram_delta, private_dev_with_buffers,
-    private_no_f16_dev, rounded, rounded_leaf, to_dev, zeros_on,
-};
+use crate::*;
 
 fn ref_cwd(s: &[Tensor; 3], t: &[Tensor; 3], temp: f32, gain: f32) -> Tensor {
     let (b, t2) = (s[0].dims()[0], temp * temp);
@@ -80,13 +73,11 @@ fn mod_mask(b: usize, h: usize, w: usize, m: usize) -> Tensor {
     Tensor::from_vec((0..b * h * w).map(|i| if i % m == 0 { 0.0 } else { 1.0 }).collect(), [b, 1, h, w])
         .unwrap()
 }
-fn bwd_opt(l: &Tensor, up: Option<f32>, dev: Option<Device>) -> folo_core::Grads {
+fn bwd_opt(l: &Tensor, up: Option<f32>, dev: Option<Device>) -> Grads {
     match up {
-        Some(v) => l
-            .backward_with(
-                &dev.map_or_else(|| Tensor::scalar(v), |d| Tensor::scalar(v).to_device(d).unwrap()),
-            )
-            .unwrap(),
+        Some(v) => {
+            l.backward_with(&dev.map_or_else(|| Tensor::scalar(v), |d| scalar_on(v, d, DType::F32))).unwrap()
+        }
         None => l.backward().unwrap(),
     }
 }

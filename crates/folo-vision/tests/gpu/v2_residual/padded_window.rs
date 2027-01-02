@@ -18,16 +18,16 @@ fn v2_vit_padded_window_key_mask_flash_attn_parity_amp_ckpt_and_plans() {
             );
             let xc = x_c.detach().requires_grad_();
             let yc = blk_cpu.forward_tokens(&xc, gh, gw, 4, DType::F32).unwrap();
-            let gc = yc.backward_with(&go_c).unwrap();
+            let (gc, go_g) = (yc.backward_with(&go_c).unwrap(), on_dev(&go_c, dev));
 
             for &attn_dt in dtypes {
                 let mut blk_gpu =
                     VitBlock::new(192, 3, 2, 10, &mut Init::new(&mut Rng::seed(9501 + gh as u64))).unwrap();
                 copy_module_state(&blk_gpu, &blk_cpu);
                 blk_gpu.to_device(dev).unwrap();
-                let xg = x_c.to_device(dev).unwrap().detach().requires_grad_();
+                let xg = on_dev(&x_c, dev).detach().requires_grad_();
                 let (yg, fops) = trace_ops(&ctx, || blk_gpu.forward_tokens(&xg, gh, gw, 4, attn_dt).unwrap());
-                let (gg, bops) = trace_ops(&ctx, || yg.backward_with(&go_c.to_device(dev).unwrap()).unwrap());
+                let (gg, bops) = trace_ops(&ctx, || yg.backward_with(&go_g).unwrap());
 
                 let (tol, ptol) = if attn_dt == DType::F16 { (2.5e-2, 6e-2) } else { (2e-3, 4e-3) };
                 let lbl = format!("padded {tag} {attn_dt}");
@@ -61,15 +61,14 @@ fn v2_vit_padded_window_key_mask_flash_attn_parity_amp_ckpt_and_plans() {
         }
 
         let spec = test_vit_spec("test_pad_reg4", 128, 2, 2, 8, 10, [1, 1, 1, 1], 1, [0, 1, 1]);
-        let x_img =
-            Tensor::rand_uniform([2, 3, 192, 224], 0., 1., &mut Rng::seed(9512)).to_device(dev).unwrap();
+        let x_img = on_dev(&Tensor::rand_uniform([2, 3, 192, 224], 0., 1., &mut Rng::seed(9512)), dev);
         let modes: &[(bool, Option<u32>, &str)] = if has_f16 {
             &[(false, None, "F32"), (true, None, "AMP"), (true, Some(8), "AMP 8-buf")]
         } else {
             &[(false, None, "F32"), (false, Some(8), "F32 8-buf")]
         };
         for &(use_amp, cap, mlbl) in modes {
-            let _cap_guard = cap.map(|n| StorageCapGuard(folo_gpu::set_storage_slots_cap(Some(n))));
+            let _cap_guard = cap.map(|n| SlotsCapGuard::set(Some(n)));
             let (scale, tol) = if use_amp { (1024.0, 2e-2) } else { (1.0, 5e-4) };
             let (fops, bops) =
                 check_vit_sta_ckpt(&ctx, dev, spec, (9510, 9511), &x_img, use_amp, scale, (tol, tol), mlbl);

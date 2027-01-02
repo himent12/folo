@@ -20,25 +20,21 @@ fn area_attn_double_transpose_ref(blk: &AreaAttentionBlock, x: &Tensor) -> Tenso
     let qkv = blk.qkv.forward(x).unwrap();
     let v_sp = qkv.narrow(1, 2 * c, c).unwrap();
     let prep = |sp: Tensor| {
-        sp.to_dtype(DType::F32)
+        let s = sp
+            .to_dtype(DType::F32)
             .unwrap()
             .reshape([b, c, a, l])
             .unwrap()
             .transpose(1, 2)
             .unwrap()
             .contiguous()
-            .unwrap()
-            .reshape([b * a, blk.heads, hd, l])
-            .unwrap()
-            .transpose(2, 3)
-            .unwrap()
-            .contiguous()
-            .unwrap()
+            .unwrap();
+        s.reshape([b * a, blk.heads, hd, l]).unwrap().transpose(2, 3).unwrap().contiguous().unwrap()
     };
     let (q, k, v) =
         (prep(qkv.narrow(1, 0, c).unwrap()), prep(qkv.narrow(1, c, c).unwrap()), prep(v_sp.clone()));
-    let attn = Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true)
-        .unwrap()
+    let a0 = Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true).unwrap();
+    let attn = a0
         .reshape([b, a, l, c])
         .unwrap()
         .transpose(2, 3)
@@ -66,26 +62,13 @@ fn area_attn_and_aifi_cpu_f32_exact_parity_and_grad_check() {
     aa.eval();
     for (b, h, w) in [(2, 4, 6), (1, 5, 5)] {
         let x = unif(&mut rng, [b, 16, h, w], 0.5);
-        let (got, want) = {
-            let _g = no_grad();
-            (aa.forward(&x).unwrap(), area_attn_double_transpose_ref(&aa, &x))
-        };
+        let (got, want) = ng(|| (aa.forward(&x).unwrap(), area_attn_double_transpose_ref(&aa, &x)));
         assert!(max_abs_diff(&f32s(&got), &f32s(&want)) < 1e-6);
     }
     aa.fuse_().unwrap();
     let xf = unif(&mut rng, [2, 16, 4, 6], 0.5);
-    assert!(
-        max_abs_diff(
-            &{
-                let _g = no_grad();
-                f32s(&aa.forward(&xf).unwrap())
-            },
-            &{
-                let _g = no_grad();
-                f32s(&area_attn_double_transpose_ref(&aa, &xf))
-            }
-        ) < 1e-6
-    );
+    let (gf, wf) = ng(|| (f32s(&aa.forward(&xf).unwrap()), f32s(&area_attn_double_transpose_ref(&aa, &xf))));
+    assert!(max_abs_diff(&gf, &wf) < 1e-6);
 
     let cfg = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 902 };
     let (x_g, w_g) = (unif(&mut rng, [2, 16, 4, 4], 0.3), unif(&mut rng, [2, 16, 4, 4], 0.4));
@@ -149,10 +132,7 @@ fn check_attention<B: Forward + Module>(
         let mut f = cpu;
         f.eval();
         fuse(&mut f);
-        let y = {
-            let _g = no_grad();
-            f.forward(&x_cpu).unwrap()
-        };
+        let y = ng(|| f.forward(&x_cpu).unwrap());
         f.to_device(dev).unwrap();
         (f, y)
     } else {
@@ -161,10 +141,7 @@ fn check_attention<B: Forward + Module>(
     };
     inf.to_dtype(DType::F16).unwrap();
     ctx.trace_begin();
-    let y_f16 = {
-        let _g = no_grad();
-        inf.forward(&x_gpu_f16).unwrap()
-    };
+    let y_f16 = ng(|| inf.forward(&x_gpu_f16).unwrap());
     assert!(ctx.trace_end().iter().any(|op| op.name == "flash_attn_fwd_coop"), "{label} inf coop");
     assert!(max_abs_diff(&f32_host(&y_f16), &f32s(&reference)) < 3e-2, "{label} F16 inf");
 }

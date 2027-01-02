@@ -3,15 +3,7 @@
 //! tape VRAM reduction, `ModifiedInPlace`, NaN, and zero-dim (`poison_uninit(true)`) tests
 //! for algebraically exact 4-quadrant `Tensor::conv2d_up2x`.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, with_no_grad};
-
-use super::{
-    ConvFixture, ConvInput, ConvPass, PoisonGuard, TEST_LOCK, TcDevs, assert_all_zero,
-    assert_modified_in_place, assert_plan_replays, check_conv, check_conv_amp_scaler, check_conv_nan,
-    check_conv_nof16, check_dx, check_grad, dev_randn, f32s, float_dtypes, gpu_finite_diff_check, leaf,
-    measure_vram_delta, op_names, private_no_f16_dev, trace_ops, zeros_on,
-};
+use crate::*;
 
 fn ref_up2x(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Tensor {
     x.upsample_nearest2d(2).unwrap().conv2d(w, b, 1, 1, 1, 1).unwrap()

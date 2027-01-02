@@ -1,8 +1,6 @@
 //! Integration tests for fused AMP unscale+norm, heterogeneous LLRD multi-tensor AdamW/SGD,
 //! high-packing EMA updates, 8-buffer / 4-buffer WebGPU fallback, and `!shader_f16` compatibility.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Grads, Tensor, with_no_grad};
 use folo_gpu::GpuContext;
 use folo_gpu::kernels::optim::{
     EMA_MAX_PAIRS, HETERO_ADAMW_MAX_J, HETERO_ADAMW_PER_BC2_MAX_J, HETERO_SGD_MAX_J, ManyHeteroItem,
@@ -21,15 +19,6 @@ impl Module for FlatVecModel {
     }
 }
 
-fn up_pod<T: bytemuck::Pod>(ctx: &GpuContext, v: &[T]) -> folo_gpu::GpuBuffer {
-    if v.is_empty() { ctx.alloc(4).unwrap() } else { ctx.upload(bytemuck::cast_slice(v)).unwrap() }
-}
-fn rd_pod<T: bytemuck::Pod>(ctx: &GpuContext, b: &wgpu::Buffer, n: usize) -> Vec<T> {
-    if n == 0 {
-        return Vec::new();
-    }
-    bytemuck::cast_slice(&ctx.read(b, 0, (n * std::mem::size_of::<T>()) as u64).unwrap()).to_vec()
-}
 fn spec_u32(spec: &str, key: &str) -> u32 {
     spec.split_whitespace().find_map(|t| t.strip_prefix(&format!("{key}="))?.parse().ok()).unwrap_or(0)
 }

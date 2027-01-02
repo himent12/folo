@@ -4,17 +4,10 @@
 //! `ModifiedInPlace`, NaN, and zero-dim (`poison_uninit(true)`) tests for `Tensor::conv2d_act_cat`.
 
 use folo_core::backend::UnaryOp;
-use folo_core::rng::Rng;
-use folo_core::{DType, Error as CoreError, Tensor, with_autocast, with_no_grad};
 use folo_gpu::TracedOp;
 use folo_gpu::kernels::gemm_cat::CAT_STORAGE_BUFFERS;
 
-use super::{
-    ConvFixture, ConvInput, ConvPass, PoisonGuard, TEST_LOCK, TcDevs, assert_all_zero,
-    assert_modified_in_place, check_conv, check_conv_amp_scaler, check_conv_nan, check_dx, check_grad,
-    check_replay, close, conv_params, cpu_leaf, dev_randn, float_dtypes, gpu_finite_diff_check, leaf,
-    op_names, private_no_f16_dev, quant_f16, rounded_leaf, to_dev, trace_ops, zeros_on,
-};
+use crate::*;
 
 fn ref_cat(
     xs: &[&Tensor],

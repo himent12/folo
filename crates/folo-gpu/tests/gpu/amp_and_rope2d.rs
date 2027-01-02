@@ -1,19 +1,13 @@
 //! GPU vs CPU parity, dispatch-trace, and `ForwardPlans` tests for `rope2d`, `MultiHeadAttention` +
 //! `qk_norm` + `RoPE2d`, AMP `Conv2d`/`Linear`, `matmul_scaled_as`, `reduce_sum_as`, and `!shader_f16`.
 
+use folo_core::autocast;
 use folo_core::backend::ReduceOp;
-use folo_core::rng::Rng;
-use folo_core::{DType, Error as CoreError, Tensor, autocast, no_grad};
 use folo_nn::{
     Conv2d, Conv2dConfig, Forward, Linear, Module, MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d,
 };
 
-use super::{
-    TEST_LOCK, assert_bwd_coop_ops, assert_close, assert_close_scaled, assert_ops, assert_plan_replays,
-    assert_registered, check_grad, check_grads, close, copy_module_tensors, dev_randn, f16_bits, f32s,
-    from_storage_t, full_on, leaf, private_dev, private_no_f16_dev, quant_f16, shared_gpu_locked, to_dev,
-    trace_ops,
-};
+use crate::*;
 
 #[test]
 fn rope2d_and_mha_qk_norm_f16_parity_tc_dispatch_and_plans() {

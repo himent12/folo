@@ -7,7 +7,7 @@ use folo_api::RunStatus;
 use folo_core::Device;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{AugmentConfig, Dataset, Image, Split};
-use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY, FileKind, FloatDType, ModelFile, Purpose};
+use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY, FileKind, FloatDType, Purpose};
 use folo_nn::optim::OptimKind;
 use folo_test_support::TestDir;
 use folo_vision::export::onnx::{OnnxOptions, export_v2};
@@ -17,7 +17,6 @@ use folo_vision::tile::TileConfig;
 use folo_vision::track::TrackConfig;
 use folo_vision::train::{
     AutoBatchRequest, OptimizerChoice, ResumeOverrides, TrainConfig, Trainer, auto_batch_plan,
-    estimate_training_footprint,
 };
 use folo_vision::tta::TtaConfig;
 use folo_vision::val::{ValConfig, validate_detector, validate_v2};
@@ -33,17 +32,11 @@ fn shapes(train: usize, val: usize) -> SyntheticConfig {
 }
 
 fn f2_cfg(epochs: u32, head: HeadMode) -> TrainConfig {
-    TrainConfig {
-        arch: "folo2-n".into(),
-        head,
-        device: "cpu".into(),
-        batch: 2,
-        nbs: 4,
-        warmup_epochs: 1.0,
-        workers: 1,
-        augment: AugmentConfig { close_mosaic: 1, ..Default::default() },
-        ..micro_train_cfg(epochs)
-    }
+    let mut c = micro_train_cfg(epochs);
+    (c.arch, c.head, c.device, c.batch, c.nbs) = ("folo2-n".into(), head, "cpu".into(), 2, 4);
+    (c.warmup_epochs, c.workers, c.augment) =
+        (1.0, 1, AugmentConfig { close_mosaic: 1, ..Default::default() });
+    c
 }
 
 fn iou_w0(m: &FoloV2Model) -> Vec<f32> {
@@ -54,14 +47,10 @@ fn iou_w0(m: &FoloV2Model) -> Vec<f32> {
 fn folo2_trainer_resume_o2o_export_transfer_and_predictor_e2e() {
     let (ds, data) = (shapes(5, 2), synth_train_data(&shapes(5, 2)));
     let (dir_a, dir_b) = (TestDir::new("folo2-e2e-cont"), TestDir::new("folo2-e2e-res"));
-    let cfg = TrainConfig {
-        batch: 2,
-        nbs: 4,
-        warmup_epochs: 1.0,
-        workers: 1,
-        augment: AugmentConfig { close_mosaic: 1, ..Default::default() },
-        ..TrainConfig { device: "cpu".into(), epochs: 2, imgsz: 64, ..TrainConfig::for_arch("folo2-n") }
-    };
+    let mut cfg = TrainConfig::for_arch("folo2-n");
+    (cfg.device, cfg.epochs, cfg.imgsz, cfg.batch, cfg.nbs) = ("cpu".into(), 2, 64, 2, 4);
+    (cfg.warmup_epochs, cfg.workers, cfg.augment) =
+        (1.0, 1, AugmentConfig { close_mosaic: 1, ..Default::default() });
     let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
         cfg.clone(),
         &data,
@@ -69,12 +58,11 @@ fn folo2_trainer_resume_o2o_export_transfer_and_predictor_e2e() {
         &dir_b,
         "folo2 resume",
         |a| {
-            assert!(
-                a.detector().is_v2()
-                    && a.ema_model_v2().is_some()
-                    && (a.optimizer().kind, a.optimizer().lr0)
-                        == (OptimKind::MuSgd, folo_nn::optim::AUTO_V2_SCRATCH_LR0)
-            )
+            assert!(a.detector().is_v2() && a.ema_model_v2().is_some());
+            assert_eq!(
+                (a.optimizer().kind, a.optimizer().lr0),
+                (OptimKind::MuSgd, folo_nn::optim::AUTO_V2_SCRATCH_LR0)
+            );
         },
         |b2| assert!(b2.detector().is_v2() && b2.optimizer().lr0 == folo_nn::optim::AUTO_V2_SCRATCH_LR0),
     );
@@ -83,11 +71,9 @@ fn folo2_trainer_resume_o2o_export_transfer_and_predictor_e2e() {
         (ep_a[1].train_loss.total.to_bits(), ep_a[1].val.map50_95.to_bits()),
         (ep_b2[0].train_loss.total.to_bits(), ep_b2[0].val.map50_95.to_bits())
     );
-    let mf = ModelFile::open(dir_a.join("weights/last.folo")).unwrap();
-    assert!(
-        (mf.metadata().kind, mf.metadata().arch.as_str()) == (FileKind::Checkpoint, "folo2-n")
-            && mf.tensor_infos().iter().any(|i| i.name.starts_with("ema."))
-    );
+    let f_last = mf(dir_a.join("weights/last.folo"));
+    assert!((f_last.metadata().kind, f_last.metadata().arch.as_str()) == (FileKind::Checkpoint, "folo2-n"));
+    assert!(f_last.tensor_infos().iter().any(|i| i.name.starts_with("ema.")));
 
     let r3 = Trainer::new(TrainConfig { auto_rule: 3, epochs: 1, ..cfg }, data.clone(), train_opts(None).0)
         .unwrap();
@@ -95,43 +81,22 @@ fn folo2_trainer_resume_o2o_export_transfer_and_predictor_e2e() {
         r3.optimizer().kind == OptimKind::AdamW
             && (r3.run_config()["optimizer"]["weight_decay"].as_f64().unwrap() - 0.0005).abs() < 1e-12
     );
-    assert!(
-        Trainer::new(
-            TrainConfig {
-                cautious_wd: true,
-                epochs: 1,
-                batch: 2,
-                nbs: 4,
-                imgsz: 64,
-                workers: 1,
-                device: "cpu".into(),
-                ..TrainConfig::for_arch_and_optimizer("folo2-n", OptimizerChoice::Adamw)
-            },
-            data,
-            train_opts(None).0
-        )
-        .is_err()
-    );
+    let mut bad_c = TrainConfig::for_arch_and_optimizer("folo2-n", OptimizerChoice::Adamw);
+    (bad_c.cautious_wd, bad_c.epochs, bad_c.batch, bad_c.nbs, bad_c.imgsz, bad_c.workers, bad_c.device) =
+        (true, 1, 2, 4, 64, 1, "cpu".into());
+    assert!(Trainer::new(bad_c, data, train_opts(None).0).is_err());
 
     // O2O training, export, transfer, v1 rejection, and Predictor single/batch/SAHI/TTA/ByteTrack
     let (ds4, dir) = (shapes(4, 2), TestDir::new("folo2-o2o-e2e"));
-    let mut tr = Trainer::new(
-        TrainConfig {
-            optimizer: OptimizerChoice::Musgd,
-            lr0: 0.005,
-            warmup_epochs: 0.0,
-            augment: AugmentConfig::none(),
-            ..f2_cfg(2, HeadMode::O2o)
-        },
-        synth_train_data(&ds4),
-        train_opts(Some(&dir)).0,
-    )
-    .unwrap();
+    let mut o2o_c = f2_cfg(2, HeadMode::O2o);
+    (o2o_c.optimizer, o2o_c.lr0, o2o_c.warmup_epochs, o2o_c.augment) =
+        (OptimizerChoice::Musgd, 0.005, 0.0, AugmentConfig::none());
+    let mut tr = Trainer::new(o2o_c, synth_train_data(&ds4), train_opts(Some(&dir)).0).unwrap();
     assert_eq!((tr.run().unwrap().status, tr.epochs_completed()), (RunStatus::Completed, 2));
     let (exp32, exp16) = (dir.join("export_f32.folo"), dir.join("export_f16.folo"));
     tr.model_v2().unwrap().export(&exp32, FloatDType::F32).unwrap();
     tr.model_v2().unwrap().export(&exp16, FloatDType::F16).unwrap();
-    let (mf32, mf16) = (ModelFile::open(&exp32).unwrap(), ModelFile::open(&exp16).unwrap());
+    let (mf32, mf16) = (mf(&exp32), mf(&exp16));
     assert!(
         mf32.metadata().fused
             && mf16.metadata().dtype == FloatDType::F16
@@ -139,7 +104,7 @@ fn folo2_trainer_resume_o2o_export_transfer_and_predictor_e2e() {
     );
 
     let rep = v2_model(v2_cfg("n", 5).with_head(HeadMode::O2o), None)
-        .transfer_from(&ModelFile::open(dir.join("weights/last.folo")).unwrap())
+        .transfer_from(&mf(dir.join("weights/last.folo")))
         .unwrap();
     assert!(!rep.loaded.is_empty() && rep.missing.contains(&"head.o2o.p3.suppress.alpha_raw".into()));
     let (o2m_p, mut o2m_src, mut o2o_dst) = (
@@ -151,12 +116,7 @@ fn folo2_trainer_resume_o2o_export_transfer_and_predictor_e2e() {
     o2o_dst.set_classes(ds.classes).unwrap();
     o2m_src.save(&o2m_p).unwrap();
     assert!(
-        o2o_dst
-            .transfer_from(&ModelFile::open(&o2m_p).unwrap())
-            .unwrap()
-            .loaded
-            .iter()
-            .any(|n| n == "head.o2o.p3.cls.out.weight")
+        o2o_dst.transfer_from(&mf(&o2m_p)).unwrap().loaded.iter().any(|n| n == "head.o2o.p3.cls.out.weight")
     );
 
     let p = Predictor::open(&exp32, PredictConfig { imgsz: 64, ..Default::default() }).unwrap();
@@ -190,21 +150,15 @@ fn folo2_iou_head_legacy_spec2_auto_batch_and_gpu_amp_smoke() {
     let (iou_p, ckpt_p, td) =
         (dir.join("folo2_iou.folo"), dir.join("iou_ckpt.folo"), synth_train_data(&ds_cfg));
     v2.save(&iou_p).unwrap();
-    let tcfg = TrainConfig {
-        batch: 2,
-        nbs: 2,
-        warmup_epochs: 0.0,
-        augment: AugmentConfig::none(),
-        ..f2_cfg(1, HeadMode::O2m)
-    };
+    let mut tcfg = f2_cfg(1, HeadMode::O2m);
+    (tcfg.batch, tcfg.nbs, tcfg.warmup_epochs, tcfg.augment) = (2, 2, 0.0, AugmentConfig::none());
     save_v2_iou_seed_checkpoint(&ckpt_p, &tcfg, &td);
     let mut res_tr =
         Trainer::resume(&ckpt_p, td, train_opts(Some(&dir)).0, ResumeOverrides::default()).unwrap();
     assert!(
-        res_tr.model_v2().unwrap().config().iou_head
-            && res_tr.run().unwrap().status == RunStatus::Completed
-            && iou_w_before != iou_w0(res_tr.model_v2().unwrap())
+        res_tr.model_v2().unwrap().config().iou_head && res_tr.run().unwrap().status == RunStatus::Completed
     );
+    assert_ne!(iou_w_before, iou_w0(res_tr.model_v2().unwrap()));
     let mut ft_opts = train_opts(None).0;
     ft_opts.weights = Some(iou_p);
     let mut ft = Trainer::new(tcfg, synth_train_data(&ds_cfg), ft_opts).unwrap();
@@ -217,7 +171,7 @@ fn folo2_iou_head_legacy_spec2_auto_batch_and_gpu_amp_smoke() {
     leg.set_classes(["a", "b", "c"].map(String::from).to_vec()).unwrap();
     let (up, fp) = (dir.join("leg-n-u.folo"), dir.join("leg-n-f.folo"));
     leg.save(&up).unwrap();
-    let (rel, rep) = FoloV2Model::from_file(&ModelFile::open(&up).unwrap(), Purpose::Training).unwrap();
+    let (rel, rep) = FoloV2Model::from_file(&mf(&up), Purpose::Training).unwrap();
     assert!(rep.missing.is_empty() && rel.config().spec == FOLO2_SPEC_LEGACY);
     leg.export(&fp, FloatDType::F32).unwrap();
     let mut opened = FoloV2Model::open(&fp).unwrap();
@@ -234,13 +188,9 @@ fn folo2_iou_head_legacy_spec2_auto_batch_and_gpu_amp_smoke() {
         (t1.model_v2().unwrap().config().spec, t1.run().unwrap().epochs_completed),
         (FOLO2_SPEC_LEGACY, 1)
     );
-    let mut t2 = Trainer::resume(
-        run_dir.join("weights/last.folo"),
-        data,
-        train_opts(Some(&run_dir)).0,
-        ResumeOverrides::default(),
-    )
-    .unwrap();
+    let last_leg = run_dir.join("weights/last.folo");
+    let mut t2 =
+        Trainer::resume(last_leg, data, train_opts(Some(&run_dir)).0, ResumeOverrides::default()).unwrap();
     assert_eq!(
         (t2.model_v2().unwrap().config().spec, t2.run().unwrap().epochs_completed),
         (FOLO2_SPEC_LEGACY, 2)
@@ -254,11 +204,7 @@ fn folo2_iou_head_legacy_spec2_auto_batch_and_gpu_amp_smoke() {
         mc.plus = Some(plus);
         let m = v2_model(FoloV2Config::from_model_config(&mc).unwrap(), None);
         assert_eq!(
-            estimate_training_footprint(
-                &base_auto_batch_req(&format!("folo2-{scale}")).with_model_config(mc)
-            )
-            .unwrap()
-            .model_params,
+            fp_params(&base_auto_batch_req(&format!("folo2-{scale}")).with_model_config(mc)),
             m.num_parameters()
         );
     }
@@ -272,31 +218,15 @@ fn folo2_iou_head_legacy_spec2_auto_batch_and_gpu_amp_smoke() {
     let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
     let (ds_g, dir_g) = (shapes(4, 2), TestDir::new("folo2-gpu-smoke"));
-    let gcfg = TrainConfig {
-        device: "gpu".into(),
-        amp: folo_vision::train::amp_support(dev).is_ok(),
-        batch: 2,
-        nbs: 2,
-        warmup_epochs: 0.0,
-        augment: AugmentConfig::none(),
-        ..f2_cfg(1, HeadMode::O2m)
-    };
-    assert_eq!(
-        Trainer::new(gcfg, synth_train_data(&ds_g), train_opts(Some(&dir_g)).0)
-            .unwrap()
-            .run()
-            .unwrap()
-            .status,
-        RunStatus::Completed
-    );
+    let mut gcfg = f2_cfg(1, HeadMode::O2m);
+    (gcfg.device, gcfg.amp, gcfg.batch, gcfg.nbs) =
+        ("gpu".into(), folo_vision::train::amp_support(dev).is_ok(), 2, 2);
+    (gcfg.warmup_epochs, gcfg.augment) = (0.0, AugmentConfig::none());
+    let gsum =
+        Trainer::new(gcfg, synth_train_data(&ds_g), train_opts(Some(&dir_g)).0).unwrap().run().unwrap();
+    assert_eq!(gsum.status, RunStatus::Completed);
     let prec = if folo_core::backend::computes_f16(dev) { Precision::F16 } else { Precision::F32 };
-    let pred = Predictor::open_on(
-        dir_g.join("weights/last.folo"),
-        PredictConfig { imgsz: 64, ..Default::default() },
-        dev,
-        prec,
-    )
-    .unwrap();
+    let pred = Predictor::open_on(dir_g.join("weights/last.folo"), pcfg(64, 0.25, 300), dev, prec).unwrap();
     assert!(pred.detector().is_v2() && pred.detector().device() == dev && Device::Gpu(0) == dev);
     let _ = pred.predict(&SyntheticDataset::new(ds_g, Split::Val).unwrap().get(0).unwrap().image).unwrap();
 }

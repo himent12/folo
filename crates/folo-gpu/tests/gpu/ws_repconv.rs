@@ -1,15 +1,8 @@
 //! GPU integration tests for fused `WsQARepConv3x3::effective_weight` folding (`try_ws_repconv_fold` / `ws_repconv_fold`).
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::{try_ws_repconv_fold, ws_repconv_fold};
 
-use super::{
-    PoisonGuard, TEST_LOCK, assert_nan_pattern_matches, assert_ops, assert_registered, check_grad,
-    check_replay, f16_bits, f32_bits, f32s, float_dtypes, full_on, gpu_finite_diff_check, gpu_vec, leaf,
-    measure_vram_delta, nc_leaf_t, nc_pad_leaf, nc_view_t, private_dev_with_buffers, private_no_f16_dev,
-    rounded, rounded_leaf, to_dev, zeros_on,
-};
+use crate::*;
 
 fn ref_fold(w33: &Tensor, w13: &Tensor, w31: &Tensor, w11: &Tensor, gid: Option<&Tensor>) -> Tensor {
     let mut w = w33
@@ -284,13 +277,8 @@ fn ws_repconv_edges_plans_dispatch_and_zero_tape_vram() {
     let [z33, z13, z31, z11] = [[0, 4, 3, 3], [0, 4, 1, 3], [0, 4, 3, 1], [0, 4, 1, 1]]
         .map(|s| zeros_on(s, DType::F32, dev).requires_grad_());
     let zo = ws_repconv_fold(&z33, &z13, &z31, &z11, None).unwrap();
-    assert_eq!(
-        (
-            zo.dims(),
-            zo.backward_with(&zeros_on([0, 4, 3, 3], DType::F32, dev)).unwrap().get(&z13).unwrap().dims()
-        ),
-        (&[0, 4, 3, 3][..], &[0, 4, 1, 3][..])
-    );
+    let zg = zo.backward_with(&zeros_on([0, 4, 3, 3], DType::F32, dev)).unwrap();
+    assert_eq!((zo.dims(), zg.get(&z13).unwrap().dims()), (&[0, 4, 3, 3][..], &[0, 4, 1, 3][..]));
 
     let br = Branches::rand(5030, 4, 8, false);
     let a = br.on_dev(dev, DType::F32);

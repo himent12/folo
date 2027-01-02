@@ -1,18 +1,14 @@
 //! Integration tests for `cast_many_f32_to_f16`, `Tensor::prewarm_f16_caches`, optimizer F16 shadow
 //! auto-refresh (`AdamW`/`Sgd`/`MuSgd`), and VRAM stats/limits/soft-trim + `ForwardPlans` safety.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, autocast, no_grad};
+use folo_core::autocast;
 use folo_gpu::kernels::cast_many::{CastPair, MAX_PAIRS, cast_many_f32_to_f16, cast_many_f32_to_f16_capped};
 use folo_gpu::{ForwardPlans, GpuError, is_out_of_memory};
 use folo_nn::optim::{AdamW, MuSgd, Optimizer, Sgd, StandardGroups};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, Linear, Module, TensorKind};
 use half::f16;
 
-use super::{
-    TEST_LOCK, assert_registered, dev_randn, f16_bits, f32s, full_on, gpu_vec, private_dev,
-    private_no_f16_dev, to_dev, trace_ops,
-};
+use crate::*;
 
 fn edge_f32s(len: usize, rng: &mut Rng) -> Vec<f32> {
     let sp = [

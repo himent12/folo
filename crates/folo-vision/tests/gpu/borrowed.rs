@@ -1,8 +1,6 @@
 //! Borrowed RGB/RGBA frame GPU upload and prediction parity against owned `Image`s.
 
-use crate::common::gpu::noisy_image;
-use crate::common::{assert_bits_eq, det_bits, fused_v1};
-use crate::gpu;
+use crate::*;
 use folo_vision::model::HeadMode;
 use folo_vision::predict::{ImageView, PredictConfig, Predictor};
 

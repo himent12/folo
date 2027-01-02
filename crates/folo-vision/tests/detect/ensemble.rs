@@ -4,19 +4,12 @@ use std::path::Path;
 
 use folo_data::Image;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
-use folo_vision::model::HeadMode;
-use folo_vision::model::v2::FoloV2Config;
 use folo_vision::predict::{ImageView, merge_ensemble_detections};
-use folo_vision::{
-    Detection, EnsembleConfig, EnsembleFusion, EnsemblePredictor, NmsConfig, NmsKind, PredictConfig,
-    Prediction, Predictor,
-};
+use folo_vision::{EnsembleConfig, EnsembleFusion, EnsemblePredictor, NmsConfig, NmsKind};
 use serde_json::Value;
 
-use crate::common::{
-    det, det_bits, fused_v1, fused_v2, gpu::with_locked_gpu, json_f32s, pcfg, rand_image, v1_pred,
-};
-use crate::{assert_timing_sum, build_v2_biased};
+use crate::common::gpu::with_locked_gpu;
+use crate::*;
 
 const NMS: EnsembleFusion = nms(NmsKind::Standard, BoxFusion::None);
 const NAMES: [&str; 3] = ["cls0", "cls1", "cls2"];
@@ -41,10 +34,6 @@ fn v2(names: [&str; 3], cfg: PredictConfig) -> Predictor {
     let mut model = build_v2_biased(5, 3, HeadMode::O2m, false);
     model.set_classes(names.map(String::from).to_vec()).unwrap();
     Predictor::new_v2(model, cfg).unwrap()
-}
-
-fn bits(p: &Prediction) -> Vec<[u32; 6]> {
-    det_bits(&p.detections)
 }
 
 #[track_caller]
@@ -82,32 +71,29 @@ fn wbf_and_nms_fusion_math_filters_and_validation() {
         assert_close(&merge(&models, &ecfg), &parse(&c["want"]));
     }
 
-    // 2. WBF / NMS / Vote / SoftLinear / DIoU / SEBF / W2 math, weights, missed-model share
     let dets = [vec![det(0., 0., 100., 100., 0.8, 1)], vec![det(10., 0., 110., 100., 0.4, 1)]];
-    let shift = |x: f32, score: f32| [det(x, 0., 100. + x, 100., score, 1)];
-    assert_close(&merge(&dets, &cfg(EnsembleFusion::Wbf, None)), &shift(10.0 / 3.0, 0.6));
-    assert_close(&merge(&dets, &cfg(NMS, None)), &shift(0.0, 0.8));
-    assert_close(&merge(&dets, &cfg(nms(NmsKind::Standard, BoxFusion::Vote), None)), &shift(10.0 / 3.0, 0.8));
-    assert_close(
-        &merge(&dets, &cfg(nms(NmsKind::SoftLinear, BoxFusion::None), None)),
-        &[shift(0.0, 0.8)[0], shift(10.0, 0.4 * (1.0 - 90.0 / 110.0))[0]],
-    );
-    assert_close(&merge(&dets, &cfg(EnsembleFusion::Wbf, Some(vec![1.0, 3.0]))), &shift(6.0, 0.5));
-    assert_close(&merge(&dets, &cfg(NMS, Some(vec![1.0, 4.0]))), &shift(10.0, 0.4));
-    assert!(
-        (merge(&[dets[0].clone(), vec![]], &cfg(EnsembleFusion::Wbf, Some(vec![3.0, 1.0])))[0].score - 0.6)
-            .abs()
-            < 1e-6
-    );
+    let sh = |x: f32, score: f32| det(x, 0., 100. + x, 100., score, 1);
+    let wbf = EnsembleFusion::Wbf;
+    for (c, want) in [
+        (cfg(wbf, None), vec![sh(10. / 3., 0.6)]),
+        (cfg(NMS, None), vec![sh(0., 0.8)]),
+        (cfg(nms(NmsKind::Standard, BoxFusion::Vote), None), vec![sh(10. / 3., 0.8)]),
+        (
+            cfg(nms(NmsKind::SoftLinear, BoxFusion::None), None),
+            vec![sh(0., 0.8), sh(10., 0.4 * (1. - 90. / 110.))],
+        ),
+        (cfg(wbf, Some(vec![1., 3.])), vec![sh(6., 0.5)]),
+        (cfg(NMS, Some(vec![1., 4.])), vec![sh(10., 0.4)]),
+    ] {
+        assert_close(&merge(&dets, &c), &want);
+    }
+    assert!((merge(&[dets[0].clone(), vec![]], &cfg(wbf, Some(vec![3., 1.])))[0].score - 0.6).abs() < 1e-6);
 
     let (left, right) = (det(0., 0., 100., 100., 0.8, 0), det(17., 0., 117., 100., 0.8, 0));
-    let low = 0.8 * (1.0 - 83.0 / 117.0);
-    let pair = [vec![left], vec![right]];
+    let (low, pair) = (0.8 * (1.0 - 83.0 / 117.0), [vec![left], vec![right]]);
     for boxes in [BoxFusion::None, BoxFusion::Vote, BoxFusion::Sebf, BoxFusion::W2] {
-        assert_close(
-            &merge(&pair, &EnsembleConfig { conf: 0.1, ..cfg(nms(NmsKind::Diou, boxes), None) }),
-            &[left, right],
-        );
+        let diou = EnsembleConfig { conf: 0.1, ..cfg(nms(NmsKind::Diou, boxes), None) };
+        assert_close(&merge(&pair, &diou), &[left, right]);
         let soft = EnsembleConfig { conf: 0.1, ..cfg(nms(NmsKind::SoftLinear, boxes), None) };
         if matches!(boxes, BoxFusion::Sebf | BoxFusion::W2) {
             assert!(merge_ensemble_detections(&pair, &soft).is_err());
@@ -122,63 +108,55 @@ fn wbf_and_nms_fusion_math_filters_and_validation() {
         vec![det(0., 0., 100., 100., 0.6, 1), det(200., 0., 260., 60., 0.7, 2)],
     ];
     let cls = |d: &[Detection]| d.iter().map(|d| d.class).collect::<Vec<_>>();
-    for f in [EnsembleFusion::Wbf, NMS] {
+    for f in [wbf, NMS] {
         let base = cfg(f, None);
-        assert_eq!(cls(&merge(&f_dets, &base)), [2, 0, 1]);
-        assert_eq!(cls(&merge(&f_dets, &EnsembleConfig { agnostic: true, ..base.clone() })), [2, 0]);
+        let ag = EnsembleConfig { agnostic: true, ..base.clone() };
+        let c1 = EnsembleConfig { classes: Some(vec![1]), ..ag.clone() };
+        let m1 = EnsembleConfig { max_det: 1, ..base.clone() };
         assert_eq!(
-            cls(&merge(&f_dets, &EnsembleConfig { classes: Some(vec![1]), agnostic: true, ..base.clone() })),
-            [1]
+            (
+                cls(&merge(&f_dets, &base)),
+                cls(&merge(&f_dets, &ag)),
+                cls(&merge(&f_dets, &c1)),
+                cls(&merge(&f_dets, &m1))
+            ),
+            (vec![2, 0, 1], vec![2, 0], vec![1], vec![2])
         );
-        assert_eq!(cls(&merge(&f_dets, &EnsembleConfig { max_det: 1, ..base })), [2]);
     }
     let limit = NmsConfig::default().max_candidates;
     let d_lim = [vec![det(0., 0., 10., 10., 0.9, 0); limit], vec![det(50., 0., 60., 10., 0.8, 1)]];
-    assert_eq!(
-        cls(&merge(
-            &d_lim,
-            &EnsembleConfig { max_det: 2, ..cfg(nms(NmsKind::Standard, BoxFusion::Vote), None) }
-        )),
-        [0]
-    );
+    let v_cfg = EnsembleConfig { max_det: 2, ..cfg(nms(NmsKind::Standard, BoxFusion::Vote), None) };
+    assert_eq!(cls(&merge(&d_lim, &v_cfg)), [0]);
 
     let mut models: Vec<Vec<Detection>> = (0..3u32)
         .map(|m| {
             (0..10)
                 .map(|i| {
-                    det(
-                        i as f32 * 37. + m as f32 * 3.,
-                        10.,
-                        i as f32 * 37. + m as f32 * 3. + 60.,
-                        70.,
-                        0.05 + ((i * 7 + m * 5) % 18) as f32 * 0.05,
-                        i % 2,
-                    )
+                    let x = i as f32 * 37. + m as f32 * 3.;
+                    det(x, 10., x + 60., 70., 0.05 + ((i * 7 + m * 5) % 18) as f32 * 0.05, i % 2)
                 })
                 .collect()
         })
         .collect();
-    for f in [EnsembleFusion::Wbf, NMS] {
+    for f in [wbf, NMS] {
         let want = merge(&models, &cfg(f, Some(vec![1.0, 2.0, 0.7])));
         let swapped = [models[2].clone(), models[0].clone(), models[1].clone()];
         assert_eq!(det_bits(&merge(&swapped, &cfg(f, Some(vec![0.7, 1.0, 2.0])))), det_bits(&want));
     }
-    let want_clean = det_bits(&merge(&models, &cfg(EnsembleFusion::Wbf, None)));
+    let want_clean = det_bits(&merge(&models, &cfg(wbf, None)));
     models[1].push(det(0., 0., 50., 50., f32::NAN, 0));
     models[2].extend([det(0., f32::INFINITY, 50., 50., 0.9, 0), det(0., 0., 50., 50., 0.0, 0)]);
-    assert_eq!(det_bits(&merge(&models, &cfg(EnsembleFusion::Wbf, None))), want_clean);
+    assert_eq!(det_bits(&merge(&models, &cfg(wbf, None))), want_clean);
 
     let two = [vec![], vec![]];
+    let bad_sg = nms(NmsKind::SoftGaussian { sigma: 0.0 }, BoxFusion::None);
     for bad in [
         EnsembleConfig { weights: Some(vec![1.0]), ..Default::default() },
         EnsembleConfig { weights: Some(vec![1.0, 0.0]), ..Default::default() },
         EnsembleConfig { conf: f32::NAN, ..Default::default() },
         EnsembleConfig { iou: 1.1, ..Default::default() },
         EnsembleConfig { max_det: 0, ..Default::default() },
-        EnsembleConfig {
-            fusion: nms(NmsKind::SoftGaussian { sigma: 0.0 }, BoxFusion::None),
-            ..Default::default()
-        },
+        EnsembleConfig { fusion: bad_sg, ..Default::default() },
     ] {
         assert!(merge_ensemble_detections(&two, &bad).is_err());
     }
@@ -187,9 +165,9 @@ fn wbf_and_nms_fusion_math_filters_and_validation() {
 
 #[test]
 fn ensemble_predictor_single_mixed_classes_partial_and_devices() {
-    // 1. Single-model identity (v1 rules, v1 o2o, v2)
     let img = rand_image(120, 80, 1);
     let rules = PredictConfig { score: ScoreRule::Elc, fusion: BoxFusion::Vote, ..pcfg(96, 0.05, 50) };
+    let wbf = EnsembleFusion::Wbf;
     for mk in [
         &(|| v1(3, rules.clone())) as &dyn Fn() -> Predictor,
         &|| v1_pred(3, HeadMode::O2o, 3, true, pcfg(64, 0.05, 30)),
@@ -197,11 +175,8 @@ fn ensemble_predictor_single_mixed_classes_partial_and_devices() {
     ] {
         let want = mk().predict(&img).unwrap();
         assert!(want.detections.len() > 3);
-        let got = EnsemblePredictor::new(vec![mk()], cfg(EnsembleFusion::Wbf, Some(vec![0.3])))
-            .unwrap()
-            .predict(&img)
-            .unwrap();
-        assert_eq!(bits(&got), bits(&want));
+        let ens = EnsemblePredictor::new(vec![mk()], cfg(wbf, Some(vec![0.3]))).unwrap();
+        assert_eq!(pred_bits(&ens.predict(&img).unwrap()), pred_bits(&want));
     }
 
     // 2. Mixed v1 + v2 with owned batch & strided RGBA borrowed views
@@ -222,17 +197,18 @@ fn ensemble_predictor_single_mixed_classes_partial_and_devices() {
         ImageView::rgb(imgs[0].width, imgs[0].height, &imgs[0].data).unwrap(),
         ImageView::rgba_with_stride(w, h, &rgba, stride).unwrap(),
     ];
-    for c in [cfg(EnsembleFusion::Wbf, Some(vec![1.0, 2.5])), cfg(NMS, Some(vec![2.0, 1.0]))] {
+    for c in [cfg(wbf, Some(vec![1.0, 2.5])), cfg(NMS, Some(vec![2.0, 1.0]))] {
         ens.set_config(c.clone()).unwrap();
         let batch = ens.predict_batch(&imgs).unwrap();
         for (im, ob) in imgs.iter().zip(&batch) {
             let parts = [&single, &other].map(|p| p.predict(im).unwrap().detections);
             let got = ens.predict(im).unwrap();
-            assert_eq!((bits(&got), bits(ob)), (det_bits(&merge(&parts, &c)), det_bits(&merge(&parts, &c))));
+            let exp = det_bits(&merge(&parts, &c));
+            assert_eq!((pred_bits(&got), pred_bits(ob)), (exp.clone(), exp));
             assert_timing_sum(&got.timing);
         }
         for (got, want) in ens.predict_batch_views(&views).unwrap().iter().zip(&batch) {
-            assert_eq!(bits(got), bits(want));
+            assert_eq!(pred_bits(got), pred_bits(want));
         }
     }
 
@@ -250,11 +226,11 @@ fn ensemble_predictor_single_mixed_classes_partial_and_devices() {
     let img5 = rand_image(90, 70, 5);
     let mut want: Vec<_> = straight.models().iter().map(|m| m.predict(&img5).unwrap().detections).collect();
     want[1].iter_mut().for_each(|d| d.class = [2, 0, 1][d.class as usize]);
-    assert_eq!(bits(&turned.predict(&img5).unwrap()), det_bits(&merge(&want, &cfg(NMS, None))));
-    let only1 = EnsembleConfig { classes: Some(vec![1]), ..cfg(EnsembleFusion::Wbf, None) };
+    assert_eq!(pred_bits(&turned.predict(&img5).unwrap()), det_bits(&merge(&want, &cfg(NMS, None))));
+    let only1 = EnsembleConfig { classes: Some(vec![1]), ..cfg(wbf, None) };
     turned.set_config(only1.clone()).unwrap();
     assert_eq!(
-        (turned.models()[1].config().classes.as_deref(), bits(&turned.predict(&img5).unwrap())),
+        (turned.models()[1].config().classes.as_deref(), pred_bits(&turned.predict(&img5).unwrap())),
         (Some(&[2][..]), det_bits(&merge(&want, &only1)))
     );
     assert!(
@@ -269,8 +245,7 @@ fn ensemble_predictor_single_mixed_classes_partial_and_devices() {
         .is_err()
     );
 
-    let b60 = pcfg(64, 0.01, 60);
-    let heavy = Some(vec![1.0, 2.0]);
+    let (b60, heavy) = (pcfg(64, 0.01, 60), Some(vec![1.0, 2.0]));
     let mut partial = EnsemblePredictor::new(
         vec![v1(3, b60.clone()), v2(NAMES, PredictConfig { classes: Some(vec![1]), ..b60.clone() })],
         cfg(NMS, heavy.clone()),
@@ -278,7 +253,7 @@ fn ensemble_predictor_single_mixed_classes_partial_and_devices() {
     .unwrap();
     let others = |d: Vec<Detection>| d.into_iter().filter(|d| d.class != 1).collect::<Vec<_>>();
     let general = others(v1(3, b60).predict(&img5).unwrap().detections);
-    for f in [EnsembleFusion::Wbf, NMS] {
+    for f in [wbf, NMS] {
         let c = cfg(f, heavy.clone());
         partial.set_config(c.clone()).unwrap();
         let mut w = merge(&[general.clone(), vec![]], &c);
@@ -296,9 +271,9 @@ fn ensemble_predictor_single_mixed_classes_partial_and_devices() {
             Predictor::new_v2(m, base.clone()).unwrap()
         };
         let on_cpu = || Predictor::new(fused_v1("n", 3, HeadMode::O2m, 3, true), base.clone()).unwrap();
-        let c = cfg(EnsembleFusion::Wbf, None);
+        let c = cfg(wbf, None);
         let ens = EnsemblePredictor::new(vec![on_cpu(), on_gpu()], c.clone()).unwrap();
         let parts = [on_cpu(), on_gpu()].map(|p| p.predict(&img).unwrap().detections);
-        assert_eq!(bits(&ens.predict(&img).unwrap()), det_bits(&merge(&parts, &c)));
+        assert_eq!(pred_bits(&ens.predict(&img).unwrap()), det_bits(&merge(&parts, &c)));
     });
 }

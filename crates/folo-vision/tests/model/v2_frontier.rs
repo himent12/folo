@@ -4,15 +4,14 @@
 use folo_core::Device;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_nn::Forward;
-use folo_nn::io::{FloatDType, ModelFile};
-use folo_test_support::TestDir;
+use folo_nn::io::FloatDType;
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::model::blocks::{Fuse, Init};
 use folo_vision::model::quant;
 use folo_vision::model::v2::{
     DEFAULT_AREA_ATTN_AREAS, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, HyperContext, ScalingV2, WsQARepConv3x3,
 };
-use folo_vision::train::{estimate_training_footprint, forward_gflops};
+use folo_vision::train::forward_gflops;
 use folo_vision::{Detector, TrainConfig};
 
 use crate::*;
@@ -21,17 +20,11 @@ const YOLO26N_FUSED_PARAMS: usize = 2_408_932;
 const YOLO26S_FUSED_PARAMS: usize = 9_500_000;
 const FOLO2L_FRONTIER_MAX_PARAMS: usize = 29_000_000;
 
-fn frontier_train_cfg(base: TrainConfig, aifi: usize) -> TrainConfig {
-    TrainConfig {
-        v2_wide_p5: Some(true),
-        v2_spatial_pe: Some(true),
-        v2_area_attn: Some(true),
-        v2_aifi_layers: Some(aifi),
-        v2_fdr_loops: Some(1),
-        v2_fdr_cls_ctx: Some(true),
-        v2_mhc_neck: Some(true),
-        ..base
-    }
+fn frontier_train_cfg(mut c: TrainConfig, aifi: usize) -> TrainConfig {
+    (c.v2_wide_p5, c.v2_spatial_pe, c.v2_area_attn, c.v2_aifi_layers) =
+        (Some(true), Some(true), Some(true), Some(aifi));
+    (c.v2_fdr_loops, c.v2_fdr_cls_ctx, c.v2_mhc_neck) = (Some(1), Some(true), Some(true));
+    c
 }
 
 fn active_fused_frontier(cfg: FoloV2Config, seed: u64, bn_hi: f32) -> FoloV2Model {
@@ -242,12 +235,7 @@ fn folo2_frontier_params_gflops_spatial_pe_io_int8_and_o2o_routing() {
         v2_iou_head: Some(true),
         ..frontier_train_cfg(TrainConfig::for_arch("folo2-n"), 2)
     };
-    assert_eq!(
-        estimate_training_footprint(&auto_batch_req(&tcfg, 80, 16).with_model_config(mc_full))
-            .unwrap()
-            .model_params,
-        m_full.num_parameters()
-    );
+    assert_eq!(fp_params(&auto_batch_req(&tcfg, 80, 16).with_model_config(mc_full)), m_full.num_parameters());
 
     // 2. HyperContext spatial_pe flip asymmetry, grad_check, and fuse parity
     let mut rng = CoreRng::seed(61);
@@ -259,21 +247,13 @@ fn folo2_frontier_params_gflops_spatial_pe_io_int8_and_o2o_routing() {
         v.as_chunks_mut::<4>().0.iter_mut().for_each(|c| c.reverse());
         v
     };
-    let (y0, y1) = {
-        let _g = no_grad();
-        (
-            hc.forward(&xh).unwrap(),
-            hc.forward(&Tensor::from_vec(rev_rows(&xh), [1, 16, 4, 4]).unwrap()).unwrap(),
-        )
-    };
+    let (y0, y1) =
+        ng(|| (hc.forward(&xh).unwrap(), hc.forward(&t_vec(rev_rows(&xh), &[1, 16, 4, 4])).unwrap()));
     assert!(max_abs_diff(&rev_rows(&y0), &f32s(&y1)) > 1e-4);
     let w = unif(&mut rng, [1, 16, 4, 4], 0.4);
-    grad_check_with(
-        |v| nn_err(hc.forward(&v[0]))?.mul(&w)?.mean_all(),
-        std::slice::from_ref(&xh),
-        &GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 67 },
-    )
-    .unwrap();
+    let gc = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 67 };
+    grad_check_with(|v| nn_err(hc.forward(&v[0]))?.mul(&w)?.mean_all(), std::slice::from_ref(&xh), &gc)
+        .unwrap();
     let hg = hc
         .forward(&xh.clone().requires_grad_())
         .unwrap()
@@ -285,12 +265,7 @@ fn folo2_frontier_params_gflops_spatial_pe_io_int8_and_o2o_routing() {
         .unwrap();
     assert!(f32s(hg.get(&hc.pe.as_ref().unwrap().conv.weight).unwrap()).iter().any(|v| v.abs() > 1e-7));
     hc.fuse_().unwrap();
-    assert!(
-        max_abs_diff(&f32s(&y0), &{
-            let _g = no_grad();
-            f32s(&hc.forward(&xh).unwrap())
-        }) < 1e-4
-    );
+    assert!(max_abs_diff(&f32s(&y0), &ng(|| f32s(&hc.forward(&xh).unwrap()))) < 1e-4);
 
     // 3. Step-0 transfer, IO/fuse/F16/Trainer wiring, int8 FakeQuant parity
     let dir = TestDir::new("v2-frontier-io");
@@ -298,20 +273,13 @@ fn folo2_frontier_params_gflops_spatial_pe_io_int8_and_o2o_routing() {
     randomize_bn_params(&legacy, 102, (0.8, 1.25), (-0.1, 0.1));
     legacy.eval();
     let x = rand_img_tensor(1, 64, 64, 105);
-    check_v2_step0_transfer(
-        &dir,
-        "legacy_v2.folo",
-        &legacy,
-        v2_cfg("n", 4)
-            .with_area_attn(true)
-            .with_aifi_layers(2)
-            .with_fdr_loops(1)
-            .with_fdr_cls_ctx(true)
-            .with_mhc_neck(true),
-        202,
-        &x,
-        "legacy",
-    );
+    let xfer_cfg = v2_cfg("n", 4)
+        .with_area_attn(true)
+        .with_aifi_layers(2)
+        .with_fdr_loops(1)
+        .with_fdr_cls_ctx(true)
+        .with_mhc_neck(true);
+    check_v2_step0_transfer(&dir, "legacy_v2.folo", &legacy, xfer_cfg, 202, &x, "legacy");
 
     let cfg = frontier_cfg("n", 2, 2).with_fdr_loops(2).with_head(HeadMode::O2o).with_iou_head(true);
     let mut m = v2_model(cfg, Some(303));
@@ -323,11 +291,7 @@ fn folo2_frontier_params_gflops_spatial_pe_io_int8_and_o2o_routing() {
     let (unfused_path, _, fused, _) = check_v2_io_and_fuse(&dir, "frontier", &m, &x);
     let f16_p = dir.path().join("frontier_f16.folo");
     fused.export(&f16_p, FloatDType::F16).unwrap();
-    assert!(
-        Detector::from_file_for_inference(&ModelFile::open(&f16_p).unwrap(), Device::Cpu, DType::F32)
-            .unwrap()
-            .is_v2()
-    );
+    assert!(Detector::from_file_for_inference(&mf(&f16_p), Device::Cpu, DType::F32).unwrap().is_v2());
     let (ckpt_mc, t_inh) = run_v2_train_and_inherit(
         &dir,
         frontier_train_cfg(tiny_v2(1, 2), 1),
@@ -414,32 +378,21 @@ fn folo2_frontier_params_gflops_spatial_pe_io_int8_and_o2o_routing() {
 fn frontier_and_fdr_edge_sample_onnx_train_lazy_and_gpu_parity() {
     let dir = TestDir::new("v2-frontier-onnx-edge");
     assert!(v2_cfg("n", 80).with_fdr_edge_sample(true).validate().is_err());
-    assert!(
-        TrainConfig {
-            v2_fdr_loops: Some(0),
-            v2_fdr_edge_sample: Some(true),
-            ..TrainConfig::for_arch("folo2-n")
-        }
-        .validate()
-        .is_err()
-    );
+    let bad_tc = TrainConfig {
+        v2_fdr_loops: Some(0),
+        v2_fdr_edge_sample: Some(true),
+        ..TrainConfig::for_arch("folo2-n")
+    };
+    assert!(bad_tc.validate().is_err());
     let ecfg = frontier_cfg("n", 80, 1).with_iou_head(true).with_fdr_edge_sample(true);
     let em = v2_model(ecfg.clone(), Some(82));
+    let etc = TrainConfig {
+        v2_fdr_loops: Some(1),
+        v2_fdr_edge_sample: Some(true),
+        ..TrainConfig::for_arch("folo2-n")
+    };
     assert_eq!(
-        estimate_training_footprint(
-            &auto_batch_req(
-                &TrainConfig {
-                    v2_fdr_loops: Some(1),
-                    v2_fdr_edge_sample: Some(true),
-                    ..TrainConfig::for_arch("folo2-n")
-                },
-                80,
-                16
-            )
-            .with_model_config(ecfg.to_model_config().unwrap())
-        )
-        .unwrap()
-        .model_params,
+        fp_params(&auto_batch_req(&etc, 80, 16).with_model_config(ecfg.to_model_config().unwrap())),
         em.num_parameters()
     );
     let sg = folo_nn::optim::StandardGroups::from_module(&em);
@@ -450,15 +403,8 @@ fn frontier_and_fdr_edge_sample_onnx_train_lazy_and_gpu_parity() {
     activate_frontier(&legacy, 85, false);
     legacy.eval();
     let x = rand_img_tensor(1, 64, 64, 87);
-    check_v2_step0_transfer(
-        &dir,
-        "legacy_fdr1.folo",
-        &legacy,
-        v2_cfg("n", 4).with_fdr_loops(1).with_fdr_cls_ctx(true).with_fdr_edge_sample(true),
-        86,
-        &x,
-        "edge transfer",
-    );
+    let tgt_e = v2_cfg("n", 4).with_fdr_loops(1).with_fdr_cls_ctx(true).with_fdr_edge_sample(true);
+    check_v2_step0_transfer(&dir, "legacy_fdr1.folo", &legacy, tgt_e, 86, &x, "edge transfer");
 
     // Frontier + edge_sample IO/fuse/train/inherit/lazy/ONNX
     let mut m_front = active_fused_frontier(
@@ -492,17 +438,10 @@ fn frontier_and_fdr_edge_sample_onnx_train_lazy_and_gpu_parity() {
     m_edge.set_imgsz(64);
     m_edge.eval();
     let (up, _, mut m_edge, _) = check_v2_io_and_fuse(&dir, "edge", &m_edge, &x);
-    let (saved_mc, t_inh) = run_v2_train_and_inherit(
-        &dir,
-        TrainConfig {
-            v2_fdr_loops: Some(1),
-            v2_fdr_cls_ctx: Some(true),
-            v2_fdr_edge_sample: Some(true),
-            ..tiny_v2(1, 2)
-        },
-        Some(up),
-        &shapes_cfg(4, 2, 64, 12, &["circle", "square"]),
-    );
+    let mut e_tc = tiny_v2(1, 2);
+    (e_tc.v2_fdr_loops, e_tc.v2_fdr_cls_ctx, e_tc.v2_fdr_edge_sample) = (Some(1), Some(true), Some(true));
+    let (saved_mc, t_inh) =
+        run_v2_train_and_inherit(&dir, e_tc, Some(up), &shapes_cfg(4, 2, 64, 12, &["circle", "square"]));
     assert!(saved_mc.fdr_edge_sample == Some(true) && t_inh.model_v2().unwrap().config().fdr_edge_sample);
 
     let nms = NmsConfig { conf: 0.25, iou: 0.7, max_det: 50, ..Default::default() };
