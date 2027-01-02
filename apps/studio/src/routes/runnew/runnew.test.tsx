@@ -51,7 +51,7 @@ const makeDraft = (o: Partial<Draft> = {}): Draft => ({
   cloud: { target: 'local', offerId: null, offerChosen: false, hours: null, hoursEdited: false }, ...o,
 });
 const makeCfg = (o: Partial<TrainConfig> = {}): TrainConfig => makeConfig({ name: 'run-alpha', dataset_id: 'ds_shapes', device: 'auto', ...o });
-const makeRun = (o: Partial<Run> = {}, cfg: Partial<TrainConfig> = {}): Run => baseRun({ ...o, config: cfg });
+const makeRun = (o: Partial<Omit<Run, 'config'>> & { config?: Partial<TrainConfig> } = {}, cfg: Partial<TrainConfig> = {}): Run => baseRun({ ...o, config: { ...o.config, ...cfg } });
 
 function memoryStorage() {
   const map = new Map<string, string>();

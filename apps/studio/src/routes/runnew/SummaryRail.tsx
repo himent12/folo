@@ -266,6 +266,7 @@ css`
   .est dd { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .est dd.cost-note, .est dd.sched-acc, .est dd.steps-why, .est dd.basis { grid-column: 1 / -1; margin-top: -2px; white-space: normal; }
   .est dd.cost-note, .est dd.sched-acc, .est dd.steps-why { text-align: left; }
+  .est dd.rough, .est dd.steps-why, .est-how summary:hover { color: var(--text-secondary); }
   .why-more, .dock-est .stale, .est dt, .how-list dt, .est dd.cost-note, .est dd.sched-acc, .est dd.stale, .est-how.stale .how-list dd { color: var(--text-tertiary); }
   .est dd.steps-why { text-wrap: pretty; }
   .est dd.basis, .est dd.sched { overflow: visible; }
@@ -273,7 +274,6 @@ css`
   .est-how summary { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; border-radius: var(--radius-xs); color: var(--text-tertiary); cursor: pointer; list-style: none; }
   .est-how summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .est-how summary :global(svg) { flex-shrink: 0; transition: transform var(--dur-fast) var(--ease-standard); }
-  .est dd.rough, .est dd.steps-why, .est-how summary:hover { color: var(--text-secondary); }
   .how-list { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px var(--space-3); margin-top: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); text-align: left; }
   .how-list > div { display: contents; }
   .how-list dd { align-self: start; color: var(--text-secondary); text-align: right; white-space: nowrap; }

@@ -289,23 +289,15 @@ export function useSyncedList<S extends object>(opts: {
 export function useFilterStatus(opts: {
   isFiltered: () => boolean; total: () => number | undefined; shown: () => number;
   one: string; many: string; skip?: () => boolean; requireNonEmpty?: boolean;
-  formatAll?: (all: number) => string; clearSeq?: () => number; clearPrefix?: string;
+  formatAll?: (all: number) => string;
 }) {
   const hasFiltered = signal(false);
-  let lastClear = untrack(() => opts.clearSeq?.() ?? 0);
-  const cleared = signal(false);
-  effect(() => {
-    const c = opts.clearSeq?.() ?? 0, didClear = c !== lastClear;
-    lastClear = c;
-    if (opts.isFiltered() || didClear) hasFiltered.set(true);
-    cleared.set(didClear);
-  });
+  effect(() => { if (opts.isFiltered()) hasFiltered.set(true); });
   return computed(() => {
     const all = opts.total();
     if (all === undefined || (opts.requireNonEmpty && !all) || !hasFiltered.get() || opts.skip?.()) return '';
     const n = opts.shown(), totalText = opts.formatAll ? opts.formatAll(all) : `${all} ${all === 1 ? opts.one : opts.many}`;
-    const summary = n < all ? `Showing ${n} of ${totalText}.` : `Showing all ${totalText}.`;
-    return cleared.get() && opts.clearPrefix ? `${opts.clearPrefix} ${summary}` : summary;
+    return n < all ? `Showing ${n} of ${totalText}.` : `Showing all ${totalText}.`;
   });
 }
 

@@ -254,7 +254,7 @@ css`
   .then { display: block; color: var(--text-tertiary); }
   .tabs { margin: 0 calc(var(--space-5) * -1); padding: 0 var(--space-5); border-bottom: 1px solid var(--line-subtle); }
   .tabs :global(.tabs) { border-bottom: 0; }
-  .form { padding-top: var(--space-4); }
+  .form { display: block; padding-top: var(--space-4); }
   .panel { display: grid; gap: var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
   .panel :global(.seg) { justify-self: start; }

@@ -3,7 +3,7 @@ import Film from '$icons/film';
 import Plus from '$icons/plus';
 import Search from '$icons/search';
 import Tags from '$icons/tags';
-import { computed, css, For, signal } from 'fw';
+import { computed, css, effect, For, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { LabelJob } from '$lib/api/types';
@@ -30,7 +30,7 @@ import TableState from '$lib/ui/TableState';
 import { JobDialog, Unsupported } from './label/Dialogs';
 import { emptyFilterSummary, leftForLabelJob, readState, returnQuery, writeState, type LabelFilter as Filter } from './label/listState';
 import { jobStatus, runAgent } from './label/words';
-import { focusInput, shallowEqual, useFilterStatus, useLabelJobs, useNewQuery, useSyncedList, usePhone, useSystem } from './routeUi';
+import { focusInput, shallowEqual, useLabelJobs, useNewQuery, useSyncedList, usePhone, useSystem } from './routeUi';
 
 const COLS = 7;
 const STATUS_FILTERS: readonly [Filter, string][] = [['all', 'All'], ['active', 'Labeling'], ['failed', 'Failed'], ['idle', 'Idle']];
@@ -67,11 +67,21 @@ export default function LabelJobs() {
   const hasData = computed(() => (jobs.data ? jobs.data.length > 0 : !jobs.error));
   const hasRows = computed(() => (jobs.data ? shown.get().length > 0 : !jobs.error));
   const phone = usePhone(), gateReason = () => (offline.get() ? OFFLINE_REASON : hub.mode === 'connecting' ? 'Connecting to server' : null);
-  const searchEl = signal<HTMLInputElement | undefined>(undefined), clearSeq = signal(0);
-  const filterStatus = useFilterStatus({
-    isFiltered: () => filter.get() !== 'all' || query.get().trim().length > 0,
-    total: () => jobs.data?.length, shown: () => shown.get().length, one: 'labeling job', many: 'labeling jobs',
-    clearSeq: () => clearSeq.get(), clearPrefix: 'Cleared labeling job filters.',
+  const searchEl = signal<HTMLInputElement | undefined>(undefined), clearSeq = signal(0), filterStatus = signal('');
+  const jobsReady = computed(() => jobs.data !== undefined);
+  let hasFiltered = false, lastClear = 0;
+  effect(() => {
+    const f = filter.get(), q = query.get().trim(), c = clearSeq.get(), ready = jobsReady.get(), cleared = c !== lastClear;
+    lastClear = c;
+    if (f !== 'all' || q.length > 0 || cleared) hasFiltered = true;
+    if (!hasFiltered || !ready) return;
+    filterStatus.set(untrack(() => {
+      const all = jobs.data?.length;
+      if (all === undefined) return '';
+      const n = shown.get().length, noun = all === 1 ? 'labeling job' : 'labeling jobs';
+      const summary = n < all ? `Showing ${n} of ${all} ${noun}.` : `Showing all ${all} ${noun}.`;
+      return cleared ? `Cleared labeling job filters. ${summary}` : summary;
+    }));
   });
 
   function clearFilters() { clearSeq.set(clearSeq.peek() + 1); query.set(''); filter.set('all'); focusInput(searchEl); }
