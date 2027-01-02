@@ -13,23 +13,11 @@ use folo_ui::{
 };
 use std::sync::Arc;
 
-fn text_system() -> CosmicTextSystem {
-    let ts = CosmicTextSystem::new();
-    add_bundled_fonts(&ts);
-    ts
-}
-
-#[track_caller]
-fn fid(ts: &CosmicTextSystem, f: &Font) -> FontId {
-    ts.font_id(f).unwrap()
-}
-
-fn layout(ts: &CosmicTextSystem, f: &Font, text: &str, size: f32) -> LineLayout {
-    layout_id(ts, fid(ts, f), text, size)
-}
-
-fn glyph_ids(line: &LineLayout) -> Vec<GlyphId> {
-    all_glyphs(line).into_iter().map(|g| g.id).collect()
+folo_ui::impl_fns! {
+    fn text_system() -> CosmicTextSystem => { let ts = CosmicTextSystem::new(); add_bundled_fonts(&ts); ts };
+    #[track_caller] fn fid(ts: &CosmicTextSystem, f: &Font) -> FontId => ts.font_id(f).unwrap();
+    fn layout(ts: &CosmicTextSystem, f: &Font, text: &str, size: f32) -> LineLayout => layout_id(ts, fid(ts, f), text, size);
+    fn glyph_ids(line: &LineLayout) -> Vec<GlyphId> => all_glyphs(line).into_iter().map(|g| g.id).collect();
 }
 
 #[test]

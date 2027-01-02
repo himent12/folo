@@ -98,9 +98,11 @@ pub(crate) fn warm_capture(hwnd: HWND) {
     }
 }
 
-pub(crate) fn on_a_display(rect: &RECT) -> bool {
-    // SAFETY: plain query.
-    !unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONULL) }.is_invalid()
+crate::impl_fns! {
+    pub(crate) fn on_a_display(rect: &RECT) -> bool => !unsafe {
+        // SAFETY: plain query.
+        MonitorFromRect(rect, MONITOR_DEFAULTTONULL)
+    }.is_invalid();
 }
 
 impl WindowInner {
@@ -154,13 +156,12 @@ impl WindowInner {
         set_pos_noactivate(self.hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
     }
 
-    pub(crate) fn offscreen_toggle_zoom(&self) {
-        if self.is_maximized() { self.offscreen_restore() } else { self.offscreen_maximize() }
-    }
-
-    pub(crate) fn offscreen_minimize(&self) {
-        // SAFETY: non-activating show of our own window.
-        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE) };
+    crate::impl_fns! {
+        pub(crate) fn offscreen_toggle_zoom(&self) => if self.is_maximized() { self.offscreen_restore() } else { self.offscreen_maximize() };
+        pub(crate) fn offscreen_minimize(&self) => {
+            // SAFETY: non-activating show of our own window.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE) };
+        };
     }
 
     pub(crate) fn offscreen_system_command(&self, command: u32) -> Option<isize> {

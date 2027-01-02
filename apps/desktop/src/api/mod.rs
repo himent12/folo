@@ -439,11 +439,14 @@ pub mod types {
 
     pub trait SplitsExt {
         fn total(&self) -> u64;
+        /// Number of images in `split`.
+        fn count(&self, split: Split) -> u64;
     }
 
     impl SplitsExt for Splits {
-        fn total(&self) -> u64 {
-            self.train + self.val + self.test
+        crate::impl_fns! {
+            fn total(&self) -> u64 => self.train + self.val + self.test;
+            fn count(&self, split: Split) -> u64 => match split { Split::Train => self.train, Split::Val => self.val, Split::Test => self.test };
         }
     }
 

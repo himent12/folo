@@ -16,12 +16,10 @@ use crate::screens::playground::{calibrated_classes, fmt_threshold};
 
 const PLOT_H: f32 = 300.;
 
-/// A curve without its zero tail: evaluators pad it with precision 0 up to recall 1, which no
-/// detector reached.
-pub(super) fn trim_tail(mut pts: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
-    let end = pts.iter().rposition(|p| p.1 > 0.).map_or(0, |i| i + 1);
-    pts.truncate(end);
-    pts
+crate::impl_fns! {
+    /// A curve without its zero tail: evaluators pad it with precision 0 up to recall 1, which no
+    /// detector reached.
+    pub(super) fn trim_tail(mut pts: Vec<(f32, f32)>) -> Vec<(f32, f32)> => { let end = pts.iter().rposition(|p| p.1 > 0.).map_or(0, |i| i + 1); pts.truncate(end); pts };
 }
 
 /// The mean precision-recall curve over every class: at each recall step of the shared grid, the
@@ -72,19 +70,11 @@ fn pr_readout(
 }
 
 impl FoloApp {
-    /// Class id of the currently focused per-class table row (`pc-row-<class>`), if any.
-    pub(super) fn focused_pc_class(&self, window: &Window, cx: &Cx<'_>) -> Option<u32> {
-        let active = window.focused(cx)?;
-        self.focus.borrow().iter().find_map(|(k, fh)| {
-            (fh == &active).then(|| k.as_ref().strip_prefix("pc-row-")?.parse::<u32>().ok()).flatten()
-        })
-    }
-
-    /// The class isolated on the PR chart: the hovered row, else the focused one, else the pin.
-    pub(super) fn pr_isolated(&self, ev: &ModelEval, focused_class: Option<u32>) -> Option<u32> {
-        let focused = focused_class.filter(|c| ev.pr.iter().any(|p| p.class == *c));
-        let lead = if self.kb { focused.or(self.pr_focus) } else { self.pr_focus.or(focused) };
-        lead.or(self.pr_pin).filter(|c| ev.pr.iter().any(|p| p.class == *c))
+    crate::impl_fns! {
+        /// Class id of the currently focused per-class table row (`pc-row-<class>`), if any.
+        pub(super) fn focused_pc_class(&self, window: &Window, cx: &Cx<'_>) -> Option<u32> => { let active = window.focused(cx)?; self.focus.borrow().iter().find_map(|(k, fh)| (fh == &active).then(|| k.as_ref().strip_prefix("pc-row-")?.parse::<u32>().ok()).flatten()) };
+        /// The class isolated on the PR chart: the hovered row, else the focused one, else the pin.
+        pub(super) fn pr_isolated(&self, ev: &ModelEval, focused_class: Option<u32>) -> Option<u32> => { let f = focused_class.filter(|c| ev.pr.iter().any(|p| p.class == *c)); let lead = if self.kb { f.or(self.pr_focus) } else { self.pr_focus.or(f) }; lead.or(self.pr_pin).filter(|c| ev.pr.iter().any(|p| p.class == *c)) };
     }
 
     pub(super) fn pr_panel(

@@ -237,10 +237,12 @@ impl WindowInner {
         }
     }
 
-    fn draw_into_dc(&self, dc: HDC) {
-        self.paint_dc.set(Some(dc));
-        self.draw(true, false);
-        self.paint_dc.set(None);
+    crate::impl_fns! {
+        fn draw_into_dc(&self, dc: HDC) => { self.paint_dc.set(Some(dc)); self.draw(true, false); self.paint_dc.set(None); };
+        fn handle_print_client(&self, wparam: WPARAM) -> Option<isize> => { self.draw_into_dc(HDC(wparam.0 as _)); self.state.borrow_mut().full_present = true; Some(0) };
+        fn handle_frame(&self) -> Option<isize> => { self.frame.in_flight.store(false, Ordering::Release); self.frame.requested.store(false, Ordering::Release); if !self.state.borrow().minimized { self.draw(false, false); } Some(0) };
+        fn dispatch_mouse_down(&self, button: MouseButton, position: Point<Pixels>, click_count: usize) -> Option<DispatchEventResult> => self.dispatch_input(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers: super::keyboard::current_modifiers(), click_count, first_mouse: false }));
+        fn dispatch_mouse_up(&self, button: MouseButton, position: Point<Pixels>, click_count: usize) -> Option<DispatchEventResult> => self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers: super::keyboard::current_modifiers(), click_count }));
     }
 
     fn handle_paint(&self, hwnd: HWND) -> Option<isize> {
@@ -253,21 +255,6 @@ impl WindowInner {
         if self.offscreen {
             // SAFETY: no arguments.
             let _ = unsafe { ::windows::Win32::Graphics::Dwm::DwmFlush() };
-        }
-        Some(0)
-    }
-
-    fn handle_print_client(&self, wparam: WPARAM) -> Option<isize> {
-        self.draw_into_dc(HDC(wparam.0 as _));
-        self.state.borrow_mut().full_present = true;
-        Some(0)
-    }
-
-    fn handle_frame(&self) -> Option<isize> {
-        self.frame.in_flight.store(false, Ordering::Release);
-        self.frame.requested.store(false, Ordering::Release);
-        if !self.state.borrow().minimized {
-            self.draw(false, false);
         }
         Some(0)
     }
@@ -405,20 +392,6 @@ impl WindowInner {
         self.dispatch_input(input).filter(|r| !r.propagate).map(|_| 0)
     }
 
-    fn dispatch_mouse_up(
-        &self,
-        button: MouseButton,
-        position: Point<Pixels>,
-        click_count: usize,
-    ) -> Option<DispatchEventResult> {
-        self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-            button,
-            position,
-            modifiers: super::keyboard::current_modifiers(),
-            click_count,
-        }))
-    }
-
     fn handle_nc_mouse_down(
         &self,
         hwnd: HWND,
@@ -435,14 +408,9 @@ impl WindowInner {
                 let mut s = self.state.borrow_mut();
                 (s.click_state.update(button, point(DevicePixels(p.x), DevicePixels(p.y))), s.scale_factor)
             };
-            let input = PlatformInput::MouseDown(MouseDownEvent {
-                button,
-                position: logical_point(p.x as f32, p.y as f32, scale),
-                modifiers: super::keyboard::current_modifiers(),
-                click_count,
-                first_mouse: false,
-            });
-            if self.dispatch_input(input).is_some_and(|r| !r.propagate || r.default_prevented) {
+            let pos = logical_point(p.x as f32, p.y as f32, scale);
+            let res = self.dispatch_mouse_down(button, pos, click_count);
+            if res.is_some_and(|r| !r.propagate || r.default_prevented) {
                 return Some(0);
             }
         }
@@ -533,13 +501,11 @@ impl WindowInner {
             }
             (s.click_state.update(button, point(DevicePixels(x), DevicePixels(y))), s.scale_factor)
         };
-        handled_result(self.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+        handled_result(self.dispatch_mouse_down(
             button,
-            position: logical_point(x as f32, y as f32, scale),
-            modifiers: super::keyboard::current_modifiers(),
+            logical_point(x as f32, y as f32, scale),
             click_count,
-            first_mouse: false,
-        })))
+        ))
     }
 
     fn handle_mouse_up(&self, button: MouseButton, lparam: LPARAM) -> Option<isize> {

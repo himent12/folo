@@ -121,9 +121,9 @@ pub struct ElementInputHandler<V> {
 }
 
 impl<V: 'static> ElementInputHandler<V> {
-    /// A handler for `view`, painted at `element_bounds`.
-    pub fn new(element_bounds: Bounds<Pixels>, view: Entity<V>) -> Self {
-        ElementInputHandler { view, element_bounds }
+    crate::impl_fns! {
+        /// A handler for `view`, painted at `element_bounds`.
+        pub fn new(element_bounds: Bounds<Pixels>, view: Entity<V>) -> Self => ElementInputHandler { view, element_bounds };
     }
 }
 
@@ -147,13 +147,7 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
         fn unmark_text(&mut self);
         fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize>;
     }
-
-    fn bounds_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Bounds<Pixels>> {
-        self.view.update(cx, |view, cx| view.bounds_for_range(range_utf16, self.element_bounds, window, cx))
+    crate::impl_fns! {
+        fn bounds_for_range(&mut self, range_utf16: Range<usize>, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> => self.view.update(cx, |view, cx| view.bounds_for_range(range_utf16, self.element_bounds, window, cx));
     }
 }

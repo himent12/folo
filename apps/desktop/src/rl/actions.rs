@@ -49,6 +49,10 @@ impl FoloApp {
         pub fn rl_set_tab(&mut self, tab: RlTab, cx: &mut Cx<'_>) => { self.rl.tab = tab; cx.notify(); };
         fn rl_refresh_base_models(&mut self, cx: &mut Cx<'_>) => self.rl_refresh_slot(|s| &mut s.base_models, Backend::rl_base_models, cx);
         fn rl_refresh_policies(&mut self, cx: &mut Cx<'_>) => self.rl_refresh_slot(|s| &mut s.policies, Backend::rl_policies, cx);
+        /// Drops cached RL state, closes any SSE stream, and releases preview textures.
+        pub fn clear_rl(&mut self, cx: &mut Cx<'_>) => { crate::app::drop_textures(self.rl.take_textures(), cx); self.rl = RlState { epoch: self.rl.epoch + 1, tab: self.rl.tab, ..Default::default() }; };
+        /// Picks the first available coding agent if the current selection is unavailable.
+        pub(crate) fn sync_default_rl_agent(&mut self, agents: &[LabelAgent]) => if let Some(first) = crate::screens::kit::pick_default_agent(agents, Some(self.rl.agent_id)) { (self.rl.agent_id, self.rl.model_idx, self.rl.effort, self.rl.fast) = (first.id, 0, first.default_effort, false); };
     }
 
     fn fetch_rl<T: Send + 'static>(
@@ -90,20 +94,6 @@ impl FoloApp {
                 Err(e) => this.toast_detail(Tone::Danger, err_title, e.message, cx),
             }
         });
-    }
-
-    /// Drops cached RL state, closes any SSE stream, and releases preview textures.
-    pub fn clear_rl(&mut self, cx: &mut Cx<'_>) {
-        crate::app::drop_textures(self.rl.take_textures(), cx);
-        self.rl = RlState { epoch: self.rl.epoch + 1, tab: self.rl.tab, ..Default::default() };
-    }
-
-    /// Picks the first available coding agent if the current selection is unavailable.
-    pub(crate) fn sync_default_rl_agent(&mut self, agents: &[LabelAgent]) {
-        if let Some(first) = crate::screens::kit::pick_default_agent(agents, Some(self.rl.agent_id)) {
-            (self.rl.agent_id, self.rl.model_idx, self.rl.effort, self.rl.fast) =
-                (first.id, 0, first.default_effort, false);
-        }
     }
 
     /// Loads RL agents, base models, environments, runs, and policies once `rl` is advertised.

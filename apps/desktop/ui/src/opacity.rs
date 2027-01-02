@@ -28,10 +28,13 @@ pub(crate) struct GroupSpan {
 }
 
 impl Scene {
-    /// Adds a group and returns its index.
-    pub(crate) fn push_opacity_group(&mut self, parent: Option<u32>, outer: f32, factor: f32) -> u32 {
-        self.opacity_groups.push(OpacityGroup { parent, outer, factor });
-        self.opacity_groups.len() as u32 - 1
+    crate::impl_fns! {
+        /// Adds a group and returns its index.
+        pub(crate) fn push_opacity_group(&mut self, parent: Option<u32>, outer: f32, factor: f32) -> u32 => { self.opacity_groups.push(OpacityGroup { parent, outer, factor }); self.opacity_groups.len() as u32 - 1 };
+        /// The effective opacity of `group`: its factor times its parents'.
+        pub fn group_opacity(&self, group: u32) -> f32 => { let g = self.opacity_groups[group as usize]; g.parent.map_or(1.0, |p| self.group_opacity(p)) * g.outer * g.factor };
+        /// Sets a group's factor (applied on the next `apply_opacity_groups`).
+        pub(crate) fn set_group_factor(&mut self, group: u32, factor: f32) => self.opacity_groups[group as usize].factor = factor;
     }
 
     /// Records that `start..self.primitives.len()` belongs to `group` (skipped if empty).
@@ -40,17 +43,6 @@ impl Scene {
         if end > start {
             self.group_spans.push(GroupSpan { start: start as u32, end: end as u32, group });
         }
-    }
-
-    /// The effective opacity of `group`: its factor times its parents'.
-    pub fn group_opacity(&self, group: u32) -> f32 {
-        let g = self.opacity_groups[group as usize];
-        g.parent.map_or(1.0, |p| self.group_opacity(p)) * g.outer * g.factor
-    }
-
-    /// Sets a group's factor (applied on the next `apply_opacity_groups`).
-    pub(crate) fn set_group_factor(&mut self, group: u32, factor: f32) {
-        self.opacity_groups[group as usize].factor = factor;
     }
 
     /// After paint: snapshots grouped primitives at their base colours and fades them.

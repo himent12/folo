@@ -124,7 +124,7 @@ impl SourcePick {
         /// Display name of the dataset or labeling job.
         pub fn name(&self) -> &str => match self { Self::Dataset { name, .. } | Self::Job { name, .. } => name };
         /// Number of images available for a benchmark from `split` (or labeled count for a job).
-        pub fn images(&self, split: Split) -> u64 => match self { Self::Dataset { splits, .. } => match split { Split::Train => splits.train, Split::Val => splits.val, Split::Test => splits.test }, Self::Job { labeled, .. } => *labeled };
+        pub fn images(&self, split: Split) -> u64 => match self { Self::Dataset { splits, .. } => splits.count(split), Self::Job { labeled, .. } => *labeled };
         /// Number of pool images available to an improvement loop.
         pub fn pool_images(&self) -> u64 => match self { Self::Dataset { splits, .. } => splits.train, Self::Job { images, .. } => *images };
         /// Keeps `split` if it has images, else picks the first non-empty split.

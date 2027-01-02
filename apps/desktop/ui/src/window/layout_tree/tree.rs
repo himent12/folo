@@ -185,8 +185,7 @@ impl LayoutTree {
         fn swap_reset<T>(cur: &mut Vec<T>, prev: &mut Vec<T>, reserve: bool) {
             std::mem::swap(cur, prev);
             cur.clear();
-            let r = prev.len() + prev.len() / 8 + 16;
-            if reserve { trim(cur, r) } else { trim_shrink_only(cur, r) }
+            trim(cur, prev.len() + prev.len() / 8 + 16, reserve);
         }
         swap_reset(&mut self.nodes, &mut self.previous, true);
         swap_reset(&mut self.styles, &mut self.previous_styles, true);
@@ -196,7 +195,7 @@ impl LayoutTree {
         swap_reset(&mut self.custom_measures, &mut self.previous_custom_measures, false);
         self.previous_caches_len = self.caches.len();
         self.caches.clear();
-        trim_shrink_only(&mut self.caches, room(self.previous_caches_len));
+        trim(&mut self.caches, room(self.previous_caches_len), false);
         self.previous_scale = self.scale;
         let node_room = room(self.previous.len());
 
@@ -205,7 +204,7 @@ impl LayoutTree {
             self.by_sig.shrink_to(node_room);
         }
         self.sig_next.clear();
-        trim(&mut self.sig_next, node_room);
+        trim(&mut self.sig_next, node_room, true);
         self.sig_next.resize(self.previous.len(), END_CHAIN);
         for ix in (0..self.previous.len()).rev() {
             let sig = self.previous[ix].sig;
@@ -392,23 +391,28 @@ impl LayoutTree {
             && let Some(mut tm) = self.previous_text_measures[old_slot as usize].take()
         {
             if runs.is_none() && tm.runs.is_none() {
-                let dec_changed = tm.text_style.color != text_style.color
-                    || tm.text_style.background_color != text_style.background_color
-                    || tm.text_style.underline != text_style.underline
-                    || tm.text_style.strikethrough != text_style.strikethrough;
-                if dec_changed {
-                    tm.text_style.color = text_style.color;
-                    tm.text_style.background_color = text_style.background_color;
-                    tm.text_style.underline = text_style.underline;
-                    tm.text_style.strikethrough = text_style.strikethrough;
+                let decs = (
+                    text_style.color,
+                    text_style.background_color,
+                    text_style.underline,
+                    text_style.strikethrough,
+                );
+                let cur = (
+                    tm.text_style.color,
+                    tm.text_style.background_color,
+                    tm.text_style.underline,
+                    tm.text_style.strikethrough,
+                );
+                if cur != decs {
+                    (
+                        tm.text_style.color,
+                        tm.text_style.background_color,
+                        tm.text_style.underline,
+                        tm.text_style.strikethrough,
+                    ) = decs;
                     if let Some(cached) = tm.cached.as_mut() {
-                        for line in &mut cached.lines {
-                            for dec in &mut line.decoration_runs {
-                                dec.color = text_style.color;
-                                dec.background_color = text_style.background_color;
-                                dec.underline = text_style.underline;
-                                dec.strikethrough = text_style.strikethrough;
-                            }
+                        for dec in cached.lines.iter_mut().flat_map(|l| &mut l.decoration_runs) {
+                            (dec.color, dec.background_color, dec.underline, dec.strikethrough) = decs;
                         }
                     }
                 }
@@ -578,15 +582,11 @@ impl LayoutTree {
     }
 }
 
-fn trim<T>(v: &mut Vec<T>, room: usize) {
+fn trim<T>(v: &mut Vec<T>, room: usize, reserve: bool) {
     if v.capacity() > room + room / 2 {
         v.shrink_to(room);
     }
-    v.reserve_exact(room.saturating_sub(v.len()));
-}
-
-fn trim_shrink_only<T>(v: &mut Vec<T>, room: usize) {
-    if v.capacity() > room + room / 2 {
-        v.shrink_to(room);
+    if reserve {
+        v.reserve_exact(room.saturating_sub(v.len()));
     }
 }

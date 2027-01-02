@@ -16,27 +16,32 @@ fn compact_picker_titles_distinguish_run_checkpoints_without_renaming_files() {
     let mut best = sample_model("m_44c0", &format!("{name}-best"), Arch::N, 0.5, 0.7);
     best.run_id = Some("run_44c0".into());
     let mut last = Model { id: "m_44c0-last".into(), name: format!("{name}-last"), ..best.clone() };
-    let demo_last = Model { id: "m_90d2".into(), name: "shapes-mini-n-last".into(), ..best.clone() };
-    let legacy_source = Model { source: None, ..best.clone() };
-    let empty_best = Model { name: "-best".into(), ..best.clone() };
-    let empty_last = Model { name: "-last".into(), ..best.clone() };
-    assert_eq!(picker_title(&best, false), format!("Best · {name}"));
-    assert_eq!(picker_title(&last, false), format!("Last · {name}"));
-    assert_eq!(picker_title(&demo_last, false), "Last · shapes-mini-n");
-    assert_eq!(picker_title(&legacy_source, false), format!("Best · {name}"));
-    assert_eq!(picker_title(&empty_best, false), "-best");
-    assert_eq!(picker_title(&empty_last, false), "-last");
-    assert_eq!(picker_title(&best, true), format!("Best · m_44c0 · {name}"));
-    assert_eq!(picker_title(&last, true), format!("Last · m_44c0-last · {name}"));
+    for (m, dup, want) in [
+        (&best, false, format!("Best · {name}")),
+        (&last, false, format!("Last · {name}")),
+        (
+            &Model { id: "m_90d2".into(), name: "shapes-mini-n-last".into(), ..best.clone() },
+            false,
+            "Last · shapes-mini-n".into(),
+        ),
+        (&Model { source: None, ..best.clone() }, false, format!("Best · {name}")),
+        (&Model { name: "-best".into(), ..best.clone() }, false, "-best".into()),
+        (&Model { name: "-last".into(), ..best.clone() }, false, "-last".into()),
+        (&best, true, format!("Best · m_44c0 · {name}")),
+        (&last, true, format!("Last · m_44c0-last · {name}")),
+    ] {
+        assert_eq!(picker_title(m, dup), want);
+    }
     last.source = Some(ModelSource::File);
-    assert_eq!(picker_title(&last, false), last.name);
-    assert_eq!(picker_title(&last, true), format!("{} · {}", last.id, last.name));
+    assert_eq!(
+        (picker_title(&last, false), picker_title(&last, true)),
+        (last.name.clone(), format!("{} · {}", last.id, last.name))
+    );
     last.source = Some(ModelSource::Published);
     assert_eq!(picker_title(&last, false), last.name);
     best.run_id = None;
     assert_eq!(picker_title(&best, false), best.name);
-    best.run_id = Some("run_44c0".into());
-    best.name = "user supplied name".into();
+    (best.run_id, best.name) = (Some("run_44c0".into()), "user supplied name".into());
     assert_eq!(picker_title(&best, false), best.name);
 
     // Distinct raw names that format to the same compact trigger title disambiguate with IDs.
@@ -46,8 +51,10 @@ fn compact_picker_titles_distinguish_run_checkpoints_without_renaming_files() {
     imported.source = Some(ModelSource::File);
     let models = [run_ckpt, imported];
     let triggers = compact_trigger_titles(&models);
-    assert_eq!(triggers["m_run"].as_ref(), "Best · m_run · shapes");
-    assert_eq!(triggers["m_file"].as_ref(), "m_file · Best · shapes");
+    assert_eq!(
+        (triggers["m_run"].as_ref(), triggers["m_file"].as_ref()),
+        ("Best · m_run · shapes", "m_file · Best · shapes")
+    );
 }
 
 fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> Model {
@@ -72,12 +79,8 @@ fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> 
     }
 }
 
-fn reported(mut report: ModelEval, id: &str, revision: &str) -> Evaluation {
-    report.dataset_id = Some(id.into());
-    report.dataset_name = Some("shapes".into());
-    report.split = Some(Split::Val);
-    report.split_fallback = None;
-    Evaluation { report, revision: Some(revision.into()) }
+crate::impl_fns! {
+    fn reported(mut report: ModelEval, id: &str, revision: &str) -> Evaluation => { (report.dataset_id, report.dataset_name, report.split, report.split_fallback) = (Some(id.into()), Some("shapes".into()), Some(Split::Val), None); Evaluation { report, revision: Some(revision.into()) } };
 }
 
 fn sample_eval(pairs: &[(u32, f32, f32)]) -> ModelEval {

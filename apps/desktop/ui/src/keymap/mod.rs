@@ -34,16 +34,12 @@ impl KeyContext {
 
 impl std::str::FromStr for KeyContext {
     type Err = anyhow::Error;
-    fn from_str(value: &str) -> anyhow::Result<Self> {
-        Self::parse(value)
-    }
+    crate::impl_fns! { fn from_str(value: &str) -> anyhow::Result<Self> => Self::parse(value); }
 }
 
 impl TryFrom<&str> for KeyContext {
     type Error = anyhow::Error;
-    fn try_from(value: &str) -> anyhow::Result<Self> {
-        value.parse()
-    }
+    crate::impl_fns! { fn try_from(value: &str) -> anyhow::Result<Self> => value.parse(); }
 }
 
 /// When a binding applies: a single identifier predicate.
@@ -64,18 +60,14 @@ impl KeyBindingContextPredicate {
         Ok(Self::Identifier(SharedString::from(source.to_string())))
     }
 
-    /// Deepest 1-based depth in `contexts` (root first) where the predicate matches, or `None`.
-    pub fn depth_of(&self, contexts: &[KeyContext]) -> Option<usize> {
-        match self {
-            Self::Identifier(name) => contexts.iter().rposition(|c| c.contains(name)).map(|ix| ix + 1),
-        }
+    crate::impl_fns! {
+        /// Deepest 1-based depth in `contexts` (root first) where the predicate matches, or `None`.
+        pub fn depth_of(&self, contexts: &[KeyContext]) -> Option<usize> => { let Self::Identifier(name) = self; contexts.iter().rposition(|c| c.contains(name)).map(|ix| ix + 1) };
     }
 }
 
-fn is_identifier(source: &str) -> bool {
-    let mut chars = source.chars();
-    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
-        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+crate::impl_fns! {
+    fn is_identifier(source: &str) -> bool => { let mut chars = source.chars(); chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-') };
 }
 
 /// One key binding: keystrokes, the action they dispatch, and the context it is active in.
@@ -116,9 +108,9 @@ pub struct Keymap {
 }
 
 impl Keymap {
-    /// Adds bindings (later ones take precedence at equal context depth).
-    pub fn add_bindings<T: IntoIterator<Item = KeyBinding>>(&mut self, bindings: T) {
-        self.bindings.extend(bindings);
+    crate::impl_fns! {
+        /// Adds bindings (later ones take precedence at equal context depth).
+        pub fn add_bindings[T: IntoIterator<Item = KeyBinding>](&mut self, bindings: T) => self.bindings.extend(bindings);
     }
 
     /// The actions bound to `input` under `context_stack` (root first), best match first.

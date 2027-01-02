@@ -13,17 +13,8 @@ pub(super) use crate::screens::overview::kit::*;
 use crate::theme::{Theme, ty};
 use crate::ui::{AnyExt, ChildExt, LayoutExt, rich, text};
 
-pub(super) fn help_rich(t: &Theme, s: &str) -> AnyElement {
-    rich(t, ty::SM, t.text_tertiary, s).text_left().any()
-}
-
-pub(super) fn settings_row(t: &Theme, title: &str, help: AnyElement, control: AnyElement) -> Div {
-    hstack(24.).w_full().justify_between().pad_xy(16., 8.).min_h(px(56.)).rule_b(t).pair(
-        vstack(2.).grow().pair(text(ty::BASE, t.text_primary).med().child(title.to_string()), help),
-        div().flex_none().flex().justify_end().child(control),
-    )
-}
-
-pub(super) fn retry_anchor(app: &FoloApp, k: &str, shown: bool, cx: &mut Context<FoloApp>) -> Option<Div> {
-    passing_anchor(app, k, shown, cx)
+crate::impl_fns! {
+    pub(super) fn help_rich(t: &Theme, s: &str) -> AnyElement => rich(t, ty::SM, t.text_tertiary, s).text_left().any();
+    pub(super) fn settings_row(t: &Theme, title: &str, help: AnyElement, control: AnyElement) -> Div => hstack(24.).w_full().justify_between().pad_xy(16., 8.).min_h(px(56.)).rule_b(t).pair(vstack(2.).grow().pair(text(ty::BASE, t.text_primary).med().child(title.to_string()), help), div().flex_none().flex().justify_end().child(control));
+    pub(super) fn retry_anchor(app: &FoloApp, k: &str, shown: bool, cx: &mut Context<FoloApp>) -> Option<Div> => passing_anchor(app, k, shown, cx);
 }

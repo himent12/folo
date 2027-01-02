@@ -347,17 +347,13 @@ mod tests {
     }
 
     #[test]
-    fn every_page_shortcut_is_listed() {
+    fn shortcuts_and_studio_url_validation() {
         for n in ["1", "2", "3", "4", "5", "6", "7", "8"] {
             assert!(super::GO_TO_KEYS.iter().any(|(_, k)| *k == ["Ctrl", n]), "Ctrl {n}");
         }
-        assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "Benchmarks" && *k == ["Ctrl", "5"]));
-        assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "Playground" && *k == ["Ctrl", "6"]));
-        assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "World Models" && *k == ["Ctrl", "8"]));
-    }
-
-    #[test]
-    fn studio_url_requires_valid_credential_free_local_server() {
+        for (name, key) in [("Benchmarks", "5"), ("Playground", "6"), ("World Models", "8")] {
+            assert!(super::GO_TO_KEYS.iter().any(|(n, k)| *n == name && *k == ["Ctrl", key]));
+        }
         for (m, c, u, want) in [
             (ServerMode::Mock, true, Some("http://127.0.0.1:7878"), None),
             (ServerMode::Local, false, Some("http://127.0.0.1:7878"), None),

@@ -124,9 +124,9 @@ pub struct Component<C: RenderOnce> {
 }
 
 impl<C: RenderOnce> Component<C> {
-    /// Wraps a component.
-    pub fn new(component: C) -> Self {
-        Self { component: Some(component) }
+    crate::impl_fns! {
+        /// Wraps a component.
+        pub fn new(component: C) -> Self => Self { component: Some(component) };
     }
 }
 
@@ -457,62 +457,18 @@ impl_simple_element!(
 
 impl<T: IntoElement> IntoElement for Option<T> {
     type Element = Option<T::Element>;
-    fn into_element(self) -> Self::Element {
-        self.map(IntoElement::into_element)
-    }
+    crate::impl_fns! { fn into_element(self) -> Self::Element => self.map(IntoElement::into_element); }
 }
 
 impl<E: Element> Element for Option<E> {
     type RequestLayoutState = Option<E::RequestLayoutState>;
     type PrepaintState = Option<E::PrepaintState>;
-    fn id(&self) -> Option<ElementId> {
-        self.as_ref().and_then(Element::id)
-    }
-    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        match self {
-            Some(el) => {
-                let (layout_id, state) = el.request_layout(id, inspector_id, window, cx);
-                (layout_id, Some(state))
-            }
-            None => (window.request_default_layout(), None),
-        }
-    }
-    fn prepaint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        match (self, request_layout) {
-            (Some(el), Some(state)) => Some(el.prepaint(id, inspector_id, bounds, state, window, cx)),
-            _ => None,
-        }
-    }
-    fn paint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let (Some(el), Some(state), Some(prepaint)) = (self, request_layout, prepaint) {
-            el.paint(id, inspector_id, bounds, state, prepaint, window, cx);
-        }
+    crate::impl_fns! {
+        fn id(&self) -> Option<ElementId> => self.as_ref().and_then(Element::id);
+        fn source_location(&self) -> Option<&'static panic::Location<'static>> => None;
+        fn request_layout(&mut self, id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, Self::RequestLayoutState) => match self { Some(el) => { let (lid, st) = el.request_layout(id, inspector_id, window, cx); (lid, Some(st)) } None => (window.request_default_layout(), None) };
+        fn prepaint(&mut self, id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>, bounds: Bounds<Pixels>, request_layout: &mut Self::RequestLayoutState, window: &mut Window, cx: &mut App) -> Self::PrepaintState => match (self, request_layout) { (Some(el), Some(st)) => Some(el.prepaint(id, inspector_id, bounds, st, window, cx)), _ => None };
+        fn paint(&mut self, id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>, bounds: Bounds<Pixels>, request_layout: &mut Self::RequestLayoutState, prepaint: &mut Self::PrepaintState, window: &mut Window, cx: &mut App) => if let (Some(el), Some(st), Some(pp)) = (self, request_layout, prepaint) { el.paint(id, inspector_id, bounds, st, pp, window, cx); };
     }
 }
 
@@ -578,15 +534,11 @@ impl GlobalElementId {
 }
 
 impl PartialEq for GlobalElementId {
-    fn eq(&self, other: &Self) -> bool {
-        self.1 == other.1 && (Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0)
-    }
+    crate::impl_fns! { fn eq(&self, other: &Self) -> bool => self.1 == other.1 && (Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0); }
 }
 impl Eq for GlobalElementId {}
 impl Hash for GlobalElementId {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.1);
-    }
+    crate::impl_fns! { fn hash[H: std::hash::Hasher](&self, state: &mut H) => state.write_u64(self.1); }
 }
 
 /// GPUI's inspector id (unit placeholder; always passed as `None`).
@@ -599,9 +551,7 @@ pub(crate) type ElementIdStack = SmallVec<[ElementId; 32]>;
 /// An `Entity<V: Render>` used as a child element renders the view in place.
 impl<V: Render> IntoElement for Entity<V> {
     type Element = crate::AnyView;
-    fn into_element(self) -> Self::Element {
-        self.into()
-    }
+    crate::impl_fns! { fn into_element(self) -> Self::Element => self.into(); }
 }
 
 /// Conditional builder steps (`.when(..)`, `.when_some(..)`) for every element.

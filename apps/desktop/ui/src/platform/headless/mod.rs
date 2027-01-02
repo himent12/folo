@@ -59,25 +59,22 @@ pub fn new(
 }
 
 impl HeadlessPlatform {
-    /// Changes the system's appearance and notifies every window through `on_appearance_changed`.
-    pub fn set_appearance(&self, appearance: WindowAppearance) {
-        if self.appearance.replace(appearance) != appearance {
-            let windows = self.windows.borrow().clone();
-            for w in windows {
-                with_slot(&w.callbacks, |c| &mut c.appearance_changed, |f| f());
-            }
-        }
-    }
-
-    /// Every window becomes active (or inactive) through `on_active_status_change`.
-    pub fn set_active(&self, active: bool) {
+    fn notify_windows<C: ?Sized>(
+        &self,
+        slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>,
+        f: impl Fn(&mut Box<C>),
+    ) {
         let windows = self.windows.borrow().clone();
         for w in windows {
-            with_slot(&w.callbacks, |c| &mut c.active_status_change, |f| f(active));
+            with_slot(&w.callbacks, slot, &f);
         }
     }
 
     crate::impl_fns! {
+        /// Changes the system's appearance and notifies every window through `on_appearance_changed`.
+        pub fn set_appearance(&self, appearance: WindowAppearance) => if self.appearance.replace(appearance) != appearance { self.notify_windows(|c| &mut c.appearance_changed, |f| f()); };
+        /// Every window becomes active (or inactive) through `on_active_status_change`.
+        pub fn set_active(&self, active: bool) => self.notify_windows(|c| &mut c.active_status_change, |f| f(active));
         /// What the next file prompts answer (`None`: cancelled).
         pub fn answer_prompts(&self, answer: Option<Vec<PathBuf>>) => *self.prompt_answer.borrow_mut() = answer;
         /// Each window's frame appearance as last set by `set_frame_appearance`.

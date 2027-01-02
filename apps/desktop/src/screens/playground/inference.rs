@@ -188,11 +188,7 @@ impl FoloApp {
         let summary = opts.active().map(Enhancement::label).unwrap_or_else(|| "Standard".into());
         let header = hover_bg(&t, row(4.).id("play-inference").h(px(28.)).mx(px(-4.)).px(px(4.)))
             .accessible("Inference options", AccessibleRole::Toggle { on: opts.expanded })
-            .child(icon(
-                if opts.expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
-                12.,
-                t.text_tertiary,
-            ))
+            .child(icon(chevron_icon(opts.expanded), 12., t.text_tertiary))
             .trio(
                 label_med(&t, "Inference"),
                 folo_ui::div().flex_1(),
@@ -215,12 +211,7 @@ impl FoloApp {
             opts.mode as usize,
             &[None, why.clone(), why],
             |app, i, cx| {
-                let mode = match i {
-                    1 => Mode::Sahi,
-                    2 => Mode::Tta,
-                    _ => Mode::Standard,
-                };
-                app.change_inference(|cfg| cfg.mode = mode, cx);
+                app.change_inference(|cfg| cfg.mode = [Mode::Standard, Mode::Sahi, Mode::Tta][i], cx);
             },
         ));
         let change = |set: fn(&mut PlayInference, usize)| {
@@ -305,31 +296,64 @@ mod tests {
     use crate::app::{Route, test_helpers::AppHarness};
 
     #[test]
-    fn presets_match_studio_and_send_one_method_at_a_time() {
+    fn presets_options_and_enhanced_candidate_filtering() {
+        use crate::app::test_helpers::mk_scored;
         let mut state = PlayInference::default();
         assert_eq!(state.options(Some(0.6), 200), PredictOptions::default());
         state.mode = Mode::Sahi;
         let options = state.options(Some(0.6), 200);
         assert!(options.tta.is_none());
         let tile = options.tile.unwrap();
-        assert_eq!((tile.tile_width, tile.tile_height, tile.max_det), (640, 640, 200));
-        assert_eq!((tile.overlap_x, tile.overlap_y, tile.full_image), (0.2, 0.2, true));
+        assert_eq!(
+            (
+                tile.tile_width,
+                tile.tile_height,
+                tile.max_det,
+                tile.overlap_x,
+                tile.overlap_y,
+                tile.full_image
+            ),
+            (640, 640, 200, 0.2, 0.2, true)
+        );
         state.mode = Mode::Tta;
         let options = state.options(Some(0.6), 200);
-        assert!(options.tile.is_none());
         let tta = options.tta.unwrap();
+        assert!(options.tile.is_none() && tta.scales == SCALES);
         assert_eq!((tta.hflip, tta.merge_iou, tta.max_det), (true, Some(0.6), Some(200)));
-        assert_eq!(tta.scales, SCALES);
-        state.multi = false;
-        state.flip = false;
+        (state.multi, state.flip) = (false, false);
         let single = state.options(None, 300).tta.unwrap();
         assert_eq!((single.scales, single.hflip, single.merge_iou), (vec![1.], false, None));
-        let summary = serde_json::to_value(state.active()).unwrap();
-        assert_eq!(summary, serde_json::json!({"mode": "tta", "scales": [1.], "hflip": false}));
+        assert_eq!(
+            serde_json::to_value(state.active()).unwrap(),
+            serde_json::json!({"mode": "tta", "scales": [1.], "hflip": false})
+        );
+        let det = |c, score| mk_scored(c, "object", score, 2., 2., 18., 18.);
+        let mut boxes = vec![det(0, 0.9), det(0, 0.85), det(1, 0.4), det(2, 0.03)];
+        let all = EnhancedFilter::new(0.7, 0.25, &BTreeMap::new());
+        assert_eq!(all.floor(), 0.01);
+        all.apply(&mut boxes);
+        assert_eq!(boxes, [det(0, 0.9), det(1, 0.4), det(2, 0.03)]);
+        let class = EnhancedFilter::new(0.7, 0.8, &BTreeMap::from([(2, 0.005)]));
+        assert!((class.floor() - 0.0049).abs() < 1e-6);
+        class.apply(&mut boxes);
+        assert_eq!(boxes, [det(0, 0.9), det(2, 0.03)]);
+        let mut dense = vec![det(0, 0.8); 400];
+        EnhancedFilter::new(1., 0.25, &BTreeMap::new()).apply(&mut dense);
+        assert_eq!(dense.len(), 300);
+        let mut raw = vec![det(0, 0.42); CANDIDATES as usize];
+        raw.last_mut().unwrap().score = 0.22;
+        let cutoff = all.apply(&mut raw);
+        assert_eq!(cutoff, Some(0.22));
+        assert!(
+            !possibly_truncated(cutoff, 0.25, &BTreeMap::new())
+                && possibly_truncated(cutoff, 0.25, &BTreeMap::from([(1, 0.22)]))
+        );
     }
 
     #[test]
-    fn enhanced_modes_clear_standard_reports_and_block_profiling() {
+    fn enhanced_modes_block_profiling_and_use_engine_iou() {
+        use crate::api::{InferencePreset, PredictInput};
+        use crate::app::test_helpers::mk_scored;
         use crate::store::Load;
 
         let mut h = AppHarness::on(Route::Playground);
@@ -349,70 +373,36 @@ mod tests {
                     assert!(app.play_profile_unavailable().unwrap().contains("Standard"));
                     app.run_play_profile(cx);
                     assert!(matches!(app.play_profile.report, Load::Idle));
+                    app.play_inference.preset = InferencePreset::Accurate;
+                    for manual in [true, false] {
+                        if manual {
+                            app.play_iou = 0.55;
+                            app.on_play_iou_changed(cx);
+                        } else {
+                            app.reset_play_iou_override(cx);
+                        }
+                        let input = PredictInput::Dataset { dataset_id: "ds".into(), image_id: "img".into() };
+                        let (req, _, filter) =
+                            app.build_predict_request("m_31aa".into(), input, &BTreeMap::new());
+                        assert_eq!(
+                            (req.preset, req.iou_override, req.iou),
+                            (Some(InferencePreset::Accurate), manual, if manual { 0.55 } else { 0.70 })
+                        );
+                        if let Some(tta) = req.options.tta {
+                            assert_eq!(tta.merge_iou, manual.then_some(0.55));
+                        }
+                        let mut boxes = vec![mk_scored(0, "box", 0.9, 2., 2., 18., 18.); 2];
+                        filter.unwrap().apply(&mut boxes);
+                        assert_eq!(boxes.len(), 2);
+                    }
                     app.change_inference(|state| state.mode = Mode::Standard, cx);
-                    assert!(app.play_profile_unavailable().is_none());
-                    assert!(matches!(app.play_profile.report, Load::Idle));
+                    assert!(
+                        app.play_profile_unavailable().is_none()
+                            && matches!(app.play_profile.report, Load::Idle)
+                    );
                 }
             });
         });
-    }
-
-    #[test]
-    fn enhanced_presets_use_engine_iou_without_a_second_suppression_pass() {
-        use crate::api::{InferencePreset, PredictInput};
-        use crate::app::test_helpers::mk_scored;
-        let mut h = AppHarness::settled();
-        h.upd_cx(|app, cx| {
-            app.play_target = Some(crate::local::Target::Cpu);
-            for mode in [Mode::Sahi, Mode::Tta] {
-                app.play_inference.mode = mode;
-                app.play_inference.preset = InferencePreset::Accurate;
-                for manual in [true, false] {
-                    if manual {
-                        app.play_iou = 0.55;
-                        app.on_play_iou_changed(cx);
-                    } else {
-                        app.reset_play_iou_override(cx);
-                    }
-                    let input = PredictInput::Dataset { dataset_id: "ds".into(), image_id: "img".into() };
-                    let (req, _, filter) =
-                        app.build_predict_request("m_31aa".into(), input, &BTreeMap::new());
-                    assert_eq!(req.preset, Some(InferencePreset::Accurate));
-                    assert_eq!(req.iou_override, manual);
-                    assert_eq!(req.iou, if manual { 0.55 } else { 0.70 });
-                    if let Some(tta) = req.options.tta {
-                        assert_eq!(tta.merge_iou, manual.then_some(0.55));
-                    }
-                    let mut boxes = vec![mk_scored(0, "box", 0.9, 2., 2., 18., 18.); 2];
-                    filter.unwrap().apply(&mut boxes);
-                    assert_eq!(boxes.len(), 2);
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn enhanced_candidates_use_studio_floors_and_class_aware_suppression_after_fusion() {
-        use crate::app::test_helpers::mk_scored;
-        let det = |c, score| mk_scored(c, "object", score, 2., 2., 18., 18.);
-        let mut boxes = vec![det(0, 0.9), det(0, 0.85), det(1, 0.4), det(2, 0.03)];
-        let all = EnhancedFilter::new(0.7, 0.25, &BTreeMap::new());
-        assert_eq!(all.floor(), 0.01);
-        all.apply(&mut boxes);
-        assert_eq!(boxes, [det(0, 0.9), det(1, 0.4), det(2, 0.03)]);
-        let class = EnhancedFilter::new(0.7, 0.8, &BTreeMap::from([(2, 0.005)]));
-        assert!((class.floor() - 0.0049).abs() < 1e-6);
-        class.apply(&mut boxes);
-        assert_eq!(boxes, [det(0, 0.9), det(2, 0.03)]);
-        let mut dense = vec![det(0, 0.8); 400];
-        EnhancedFilter::new(1., 0.25, &BTreeMap::new()).apply(&mut dense);
-        assert_eq!(dense.len(), 300);
-        let mut raw = vec![det(0, 0.42); CANDIDATES as usize];
-        raw.last_mut().unwrap().score = 0.22;
-        let cutoff = all.apply(&mut raw);
-        assert_eq!(cutoff, Some(0.22));
-        assert!(!possibly_truncated(cutoff, 0.25, &BTreeMap::new()));
-        assert!(possibly_truncated(cutoff, 0.25, &BTreeMap::from([(1, 0.22)])));
     }
 
     #[test]

@@ -244,22 +244,40 @@ mod tests {
     const ROW: f32 = CLASS_LIST.row_h;
     const SCROLL_PAD: f32 = CLASS_LIST.pad;
 
-    fn cm(class: u32, map50: f32, map50_95: f32, precision: f32, recall: f32) -> ClassMetrics {
-        ClassMetrics { class, map50, map50_95, precision, recall }
+    crate::impl_fns! {
+        fn cm(class: u32, map50: f32, map50_95: f32, precision: f32, recall: f32) -> ClassMetrics => ClassMetrics { class, map50, map50_95, precision, recall };
     }
 
     #[test]
-    fn visible_row_range_handles_empty_edges_and_overscan() {
+    fn visible_row_range_and_per_class_sorting() {
         assert_eq!(CLASS_LIST.visible_range(0, 0.0, 320.0), 0..0);
         assert_eq!(CLASS_LIST.visible_range(5, -20.0, 320.0), 0..5);
         assert_eq!(CLASS_LIST.visible_range(80, 0.0, 0.0), 0..3);
-        let top = CLASS_LIST.visible_range(80, 0.0, 320.0);
-        assert_eq!(top, 0..12);
-        let mid = CLASS_LIST.visible_range(80, 20.0 * ROW + SCROLL_PAD, 320.0);
-        assert_eq!(mid, 18..32);
+        assert_eq!(CLASS_LIST.visible_range(80, 0.0, 320.0), 0..12);
+        assert_eq!(CLASS_LIST.visible_range(80, 20.0 * ROW + SCROLL_PAD, 320.0), 18..32);
         let bot = CLASS_LIST.visible_range(80, 75.0 * ROW, 320.0);
-        assert_eq!(bot.end, 80);
-        assert!(bot.start <= 73);
+        assert!(bot.end == 80 && bot.start <= 73);
+        let classes = vec!["zebra".into(), "apple".into(), "mango".into(), "berry".into()];
+        let data = [
+            cm(0, 0.70, 0.50, 0.80, 0.60),
+            cm(1, f32::NAN, 0.40, 0.90, 0.50),
+            cm(2, 0.90, 0.50, 0.70, f32::INFINITY),
+            cm(3, 0.70, 0.80, 0.85, 0.75),
+        ];
+        for (sort, want) in [
+            (None, [0, 1, 2, 3]),
+            (Some(("map50", true)), [2, 0, 3, 1]),
+            (Some(("map50", false)), [0, 3, 2, 1]),
+            (Some(("recall", true)), [3, 0, 1, 2]),
+            (Some(("recall", false)), [1, 0, 3, 2]),
+            (Some(("map50_95", true)), [3, 0, 2, 1]),
+            (Some(("precision", true)), [1, 3, 0, 2]),
+            (Some(("class", false)), [1, 3, 2, 0]),
+            (Some(("class", true)), [0, 2, 3, 1]),
+        ] {
+            let order = sorted_class_indices(&data, &classes, sort);
+            assert_eq!(order.iter().map(|&i| data[i].class).collect::<Vec<_>>(), want, "{sort:?}");
+        }
     }
 
     #[test]
@@ -364,30 +382,5 @@ mod tests {
         h.assert_focused("pc-row-19");
         h.press_settle("enter");
         assert_eq!(h.read(|t| t.pr_pin), Some(19));
-    }
-
-    #[test]
-    fn sort_per_class_orders_metrics_and_keeps_non_finite_last() {
-        let classes = vec!["zebra".into(), "apple".into(), "mango".into(), "berry".into()];
-        let data = [
-            cm(0, 0.70, 0.50, 0.80, 0.60),
-            cm(1, f32::NAN, 0.40, 0.90, 0.50),
-            cm(2, 0.90, 0.50, 0.70, f32::INFINITY),
-            cm(3, 0.70, 0.80, 0.85, 0.75),
-        ];
-        for (sort, want) in [
-            (None, [0, 1, 2, 3]),
-            (Some(("map50", true)), [2, 0, 3, 1]),
-            (Some(("map50", false)), [0, 3, 2, 1]),
-            (Some(("recall", true)), [3, 0, 1, 2]),
-            (Some(("recall", false)), [1, 0, 3, 2]),
-            (Some(("map50_95", true)), [3, 0, 2, 1]),
-            (Some(("precision", true)), [1, 3, 0, 2]),
-            (Some(("class", false)), [1, 3, 2, 0]),
-            (Some(("class", true)), [0, 2, 3, 1]),
-        ] {
-            let order = sorted_class_indices(&data, &classes, sort);
-            assert_eq!(order.iter().map(|&i| data[i].class).collect::<Vec<_>>(), want, "{sort:?}");
-        }
     }
 }

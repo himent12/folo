@@ -14,15 +14,11 @@ struct State<T> {
     sender_gone: bool,
 }
 
-/// Creates a sender and receiver for one value.
-pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-    let state = Arc::new(Mutex::new(State { value: None, waker: None, sender_gone: false }));
-    (Sender { state: state.clone() }, Receiver { state })
-}
-
-/// Returns a receiver already holding `value`.
-pub(crate) fn resolved<T>(value: T) -> Receiver<T> {
-    Receiver { state: Arc::new(Mutex::new(State { value: Some(value), waker: None, sender_gone: true })) }
+crate::impl_fns! {
+    /// Creates a sender and receiver for one value.
+    pub fn channel<T>() -> (Sender<T>, Receiver<T>) => { let state = Arc::new(Mutex::new(State { value: None, waker: None, sender_gone: false })); (Sender { state: state.clone() }, Receiver { state }) };
+    /// Returns a receiver already holding `value`.
+    pub(crate) fn resolved<T>(value: T) -> Receiver<T> => Receiver { state: Arc::new(Mutex::new(State { value: Some(value), waker: None, sender_gone: true })) };
 }
 
 /// The sending half: send once, or drop to cancel.
@@ -53,9 +49,7 @@ impl<T> Sender<T> {
 }
 
 impl<T> Drop for Sender<T> {
-    fn drop(&mut self) {
-        self.update_and_wake(|s| s.sender_gone = true);
-    }
+    crate::impl_fns! { fn drop(&mut self) => self.update_and_wake(|s| s.sender_gone = true); }
 }
 
 /// The receiving half; awaiting it gives the value, or `Canceled` if the sender was dropped first.
@@ -96,9 +90,7 @@ impl<T> Future for Receiver<T> {
 pub struct Canceled;
 
 impl fmt::Display for Canceled {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("oneshot canceled")
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.write_str("oneshot canceled"); }
 }
 
 impl std::error::Error for Canceled {}

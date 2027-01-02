@@ -59,19 +59,11 @@ impl BoardCols {
     }
 }
 
-fn displayed_scaled(v: f32, decimals: usize) -> i64 {
-    if !v.is_finite() {
-        return 0;
-    }
-    let formatted = format!("{v:.decimals$}");
-    let mag = formatted.chars().filter(char::is_ascii_digit).collect::<String>().parse::<i64>().unwrap_or(0);
-    if formatted.starts_with('-') { -mag } else { mag }
-}
-
 /// Formats `displayed(val) - displayed(base)` with `decimals` places and a semantic tone, never
 /// emitting signed zeros and always staying consistent with the rounded values shown in each cell.
 pub(crate) fn delta_text(val: f32, base: f32, decimals: usize) -> (String, Tone) {
-    let diff = displayed_scaled(val, decimals) - displayed_scaled(base, decimals);
+    let diff = crate::bench::displayed_scaled(val, decimals).unwrap_or(0)
+        - crate::bench::displayed_scaled(base, decimals).unwrap_or(0);
     let (scale, abs) = (10_i64.pow(decimals as u32), diff.unsigned_abs() as i64);
     let mag =
         if decimals == 0 { format!("{abs}") } else { format!("{}.{:0decimals$}", abs / scale, abs % scale) };
@@ -455,7 +447,7 @@ impl FoloApp {
                     let (bid, eid) = (b.id.clone(), e.id.clone());
                     u.ico(
                         &format!("{key}-err-toggle"),
-                        if err_expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" },
+                        chevron_up_down(err_expanded),
                         if err_expanded { "Hide error details" } else { "Show full error" },
                         move |this, _, cx| this.toggle_expanded_error(&bid, &eid, cx),
                     )
@@ -553,8 +545,8 @@ mod tests {
     use super::*;
     use crate::api::{Backend, BenchProgress};
 
-    fn entry_ids(rows: &[(BenchEntry, Option<usize>)]) -> Vec<&str> {
-        rows.iter().map(|(e, _)| e.id.as_str()).collect()
+    crate::impl_fns! {
+        fn entry_ids(rows: &[(BenchEntry, Option<usize>)]) -> Vec<&str> => rows.iter().map(|(e, _)| e.id.as_str()).collect();
     }
 
     fn dummy_entry(

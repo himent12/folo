@@ -10,22 +10,10 @@ use super::{EpisodeRollout, action_space_to_api, action_to_api, err};
 const DEFAULT_ENV_RES: u32 = 64;
 const DEFAULT_ENV_STEPS: u32 = 64;
 
-pub(super) fn canonical_env(id: &str) -> ApiResult<&'static str> {
-    let lower = id.trim().to_ascii_lowercase();
-    ENV_NAMES
-        .iter()
-        .copied()
-        .find(|&n| n == lower)
-        .ok_or_else(|| err("world_env_not_found", format!("Unknown world environment '{id}'")))
-}
-
-pub(super) fn open_env(
-    name: &str,
-    resolution: [u32; 2],
-    max_steps: u32,
-) -> ApiResult<Box<dyn folo_data::world::Environment>> {
-    create_env(name, EnvConfig { resolution, max_steps, ..EnvConfig::default() })
-        .map_err(|e| err("internal", e.to_string()))
+crate::impl_fns! {
+    pub(super) fn canonical_env(id: &str) -> ApiResult<&'static str> => { let l = id.trim().to_ascii_lowercase(); ENV_NAMES.iter().copied().find(|&n| n == l).ok_or_else(|| err("world_env_not_found", format!("Unknown world environment '{id}'"))) };
+    pub(super) fn open_env(name: &str, resolution: [u32; 2], max_steps: u32) -> ApiResult<Box<dyn folo_data::world::Environment>> => create_env(name, EnvConfig { resolution, max_steps, ..EnvConfig::default() }).map_err(|e| err("internal", e.to_string()));
+    pub(super) fn make_synth_id(name: &str, seq: u64) -> String => format!("wds_{:04x}", (hash(name) ^ seq) & 0xFFFF);
 }
 
 pub(super) fn env_catalog() -> Vec<WorldEnvInfo> {
@@ -150,18 +138,10 @@ impl MockWorldDataset {
         Self { meta, stats, env_name: env_name.into(), steps_per_ep: steps, seed }
     }
 
-    pub(super) fn episode_id(&self, idx: u64) -> String {
-        format!("{}-ep{idx:04}", self.env_name)
-    }
-
-    pub(super) fn split_of(&self, idx: u64) -> Split {
-        if idx < self.meta.splits.train { Split::Train } else { Split::Val }
-    }
-
-    pub(super) fn parse_episode_idx(&self, episode_id: &str) -> Option<u64> {
-        let prefix = format!("{}-ep", self.env_name);
-        let idx: u64 = episode_id.strip_prefix(&prefix)?.parse().ok()?;
-        (idx < self.meta.episodes).then_some(idx)
+    crate::impl_fns! {
+        pub(super) fn episode_id(&self, idx: u64) -> String => format!("{}-ep{idx:04}", self.env_name);
+        pub(super) fn split_of(&self, idx: u64) -> Split => if idx < self.meta.splits.train { Split::Train } else { Split::Val };
+        pub(super) fn parse_episode_idx(&self, episode_id: &str) -> Option<u64> => { let idx: u64 = episode_id.strip_prefix(&format!("{}-ep", self.env_name))?.parse().ok()?; (idx < self.meta.episodes).then_some(idx) };
     }
 
     pub(super) fn rollout_episode(&self, ep_idx: u64) -> ApiResult<EpisodeRollout> {
@@ -194,8 +174,4 @@ impl MockWorldDataset {
         }
         Ok((frames, actions, rewards, dones))
     }
-}
-
-pub(super) fn make_synth_id(name: &str, seq: u64) -> String {
-    format!("wds_{:04x}", (hash(name) ^ seq) & 0xFFFF)
 }

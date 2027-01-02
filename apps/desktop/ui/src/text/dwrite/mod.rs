@@ -26,20 +26,12 @@ use std::sync::OnceLock;
 
 const DEFAULT_LOCALE_NAME: PCWSTR = w!("en-US");
 
-/// Gamma ratios for brightening / darkening edges (GPUI's `get_gamma_ratios`, rounded to a tenth in 1.0..=2.2).
-pub fn gamma_ratios(gamma: f32) -> [f32; 4] {
-    crate::text::gamma_ratios(gamma)
-}
-
-/// The shaders' `apply_contrast_and_gamma_correction`: a coverage `sample` (0..=1) of text in `color`
-/// (straight RGB) made darker or lighter by the enhanced contrast and gamma ratios.
-pub fn apply_contrast_and_gamma_correction(
-    sample: f32,
-    color: [f32; 3],
-    enhanced_contrast_factor: f32,
-    g: [f32; 4],
-) -> f32 {
-    crate::raster::sprite::apply_contrast_and_gamma_correction(sample, color, enhanced_contrast_factor, g)
+crate::impl_fns! {
+    /// Gamma ratios for brightening / darkening edges (GPUI's `get_gamma_ratios`, rounded to a tenth in 1.0..=2.2).
+    pub fn gamma_ratios(gamma: f32) -> [f32; 4] => crate::text::gamma_ratios(gamma);
+    /// The shaders' `apply_contrast_and_gamma_correction`: a coverage `sample` (0..=1) of text in `color`
+    /// (straight RGB) made darker or lighter by the enhanced contrast and gamma ratios.
+    pub fn apply_contrast_and_gamma_correction(sample: f32, color: [f32; 3], enhanced_contrast_factor: f32, g: [f32; 4]) -> f32 => crate::raster::sprite::apply_contrast_and_gamma_correction(sample, color, enhanced_contrast_factor, g);
 }
 
 /// The DirectWrite text backend.
@@ -111,9 +103,9 @@ impl DirectWriteTextSystem {
         Ok(Self { state: RwLock::new(state), blend: OnceLock::new() })
     }
 
-    /// How many times the system font collection has been loaded.
-    pub fn system_collection_loads(&self) -> usize {
-        self.state.read().system_collection_loads
+    crate::impl_fns! {
+        /// How many times the system font collection has been loaded.
+        pub fn system_collection_loads(&self) -> usize => self.state.read().system_collection_loads;
     }
 }
 
@@ -124,11 +116,11 @@ macro_rules! forward_read {
 }
 
 impl PlatformTextSystem for DirectWriteTextSystem {
-    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.state.write().add_fonts(fonts)
-    }
-    fn all_font_names(&self) -> Vec<String> {
-        self.state.write().all_font_names()
+    crate::impl_fns! {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> => self.state.write().add_fonts(fonts);
+        fn all_font_names(&self) -> Vec<String> => self.state.write().all_font_names();
+        fn rasterize_glyph(&self, params: &RenderGlyphParams, raster_bounds: Bounds<DevicePixels>) -> Result<(Size<DevicePixels>, Vec<u8>)> => { let blend = self.glyph_blend(); self.state.read().rasterize_glyph(params, raster_bounds, &blend) };
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout => self.state.write().layout_line(text, font_size, runs).unwrap_or(LineLayout { font_size, ..Default::default() });
     }
     fn font_id(&self, font: &Font) -> Result<FontId> {
         let lock = self.state.upgradable_read();
@@ -146,20 +138,6 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> => advance;
         fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> => glyph_for_char;
         fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> => raster_bounds;
-    }
-    fn rasterize_glyph(
-        &self,
-        params: &RenderGlyphParams,
-        raster_bounds: Bounds<DevicePixels>,
-    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        let blend = self.glyph_blend();
-        self.state.read().rasterize_glyph(params, raster_bounds, &blend)
-    }
-    fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.state
-            .write()
-            .layout_line(text, font_size, runs)
-            .unwrap_or(LineLayout { font_size, ..Default::default() })
     }
     fn glyph_blend(&self) -> GlyphBlend {
         *self.blend.get_or_init(|| {
@@ -200,11 +178,11 @@ impl DirectWriteState {
         Ok(())
     }
 
-    fn system_font_collection(&mut self) -> Result<IDWriteFontCollection1> {
-        if let Some(c) = &self.system_font_collection {
-            return Ok(c.clone());
-        }
-        self.load_system_font_collection()
+    crate::impl_fns! {
+        fn system_font_collection(&mut self) -> Result<IDWriteFontCollection1> => self.system_font_collection.clone().map_or_else(|| self.load_system_font_collection(), Ok);
+        fn collection_of(&self, font_info: &FontInfo) -> Option<&IDWriteFontCollection1> => if font_info.is_system_font { self.system_font_collection.as_ref() } else { self.custom_font_collection.as_ref() };
+        fn system_ui_font_name(&mut self) -> SharedString => self.system_ui_font_name.get_or_insert_with(get_system_ui_font_name).clone();
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> => Ok(Size { width: self.design_glyph_metrics(font_id, glyph_id)?.advanceWidth as f32, height: 0.0 });
     }
 
     fn load_system_font_collection(&mut self) -> Result<IDWriteFontCollection1> {
@@ -215,18 +193,6 @@ impl DirectWriteState {
         self.system_collection_loads += 1;
         self.system_font_collection = Some(collection.clone());
         Ok(collection)
-    }
-
-    fn collection_of(&self, font_info: &FontInfo) -> Option<&IDWriteFontCollection1> {
-        if font_info.is_system_font {
-            self.system_font_collection.as_ref()
-        } else {
-            self.custom_font_collection.as_ref()
-        }
-    }
-
-    fn system_ui_font_name(&mut self) -> SharedString {
-        self.system_ui_font_name.get_or_insert_with(get_system_ui_font_name).clone()
     }
 
     fn select_font(&mut self, target: &Font) -> Result<FontId> {
@@ -407,10 +373,6 @@ impl DirectWriteState {
                 height: (m.advanceHeight as i32 - (m.topSideBearing + m.bottomSideBearing)) as f32,
             },
         })
-    }
-
-    fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-        Ok(Size { width: self.design_glyph_metrics(font_id, glyph_id)?.advanceWidth as f32, height: 0.0 })
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {

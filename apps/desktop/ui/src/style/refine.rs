@@ -48,9 +48,7 @@ macro_rules! refineable {
         }
 
         impl Default for $name {
-            fn default() -> Self {
-                Self { $( $field: refine_field!(default $($def)?), )* }
-            }
+            fn default() -> Self { Self { $( $field: refine_field!(default $($def)?), )* } }
         }
 
         #[doc = concat!("A refinement of [`", stringify!($name), "`]: each field `Some` where it overrides.")]
@@ -61,18 +59,12 @@ macro_rules! refineable {
 
         impl $crate::style::Refineable for $name {
             type Refinement = $refinement;
-            fn refine(&mut self, refinement: &$refinement) {
-                $( refine_field!(full $kind, self.$field, refinement.$field); )*
-            }
+            fn refine(&mut self, r: &$refinement) { $( refine_field!(full $kind, self.$field, r.$field); )* }
         }
-
         impl $crate::style::Refineable for $refinement {
             type Refinement = $refinement;
-            fn refine(&mut self, refinement: &$refinement) {
-                $( refine_field!(part $kind, self.$field, refinement.$field); )*
-            }
+            fn refine(&mut self, r: &$refinement) { $( refine_field!(part $kind, self.$field, r.$field); )* }
         }
-
         impl $refinement {
             /// Whether any field is set.
             pub fn is_some(&self) -> bool { false $( || self.$field.is_some() )* }
@@ -91,26 +83,19 @@ macro_rules! geometry_refinement {
         pub struct $refinement<T: Clone + Debug + Default + PartialEq> {
             $( #[doc = concat!("The `", stringify!($field), "` override.")] pub $field: Option<T>, )+
         }
-
         impl<T: Clone + Debug + Default + PartialEq> $refinement<T> {
             /// Whether any component is set.
             pub fn is_some(&self) -> bool { false $( || self.$field.is_some() )+ }
             /// Whether no component is set.
             pub fn is_empty(&self) -> bool { !self.is_some() }
         }
-
         impl<T: Clone + Debug + Default + PartialEq> Refineable for $ty<T> {
             type Refinement = $refinement<T>;
-            fn refine(&mut self, refinement: &$refinement<T>) {
-                $( if let Some(v) = &refinement.$field { self.$field = v.clone(); } )+
-            }
+            fn refine(&mut self, r: &$refinement<T>) { $( if let Some(v) = &r.$field { self.$field = v.clone(); } )+ }
         }
-
         impl<T: Clone + Debug + Default + PartialEq> Refineable for $refinement<T> {
             type Refinement = $refinement<T>;
-            fn refine(&mut self, refinement: &$refinement<T>) {
-                $( if let Some(v) = &refinement.$field { self.$field = Some(v.clone()); } )+
-            }
+            fn refine(&mut self, r: &$refinement<T>) { $( if let Some(v) = &r.$field { self.$field = Some(v.clone()); } )+ }
         }
     )*};
 }

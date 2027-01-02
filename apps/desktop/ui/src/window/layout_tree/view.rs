@@ -253,14 +253,10 @@ impl taffy::TraversePartialTree for View<'_> {
         = std::iter::Copied<std::slice::Iter<'a, NodeId>>
     where
         Self: 'a;
-    fn child_ids(&self, parent: NodeId) -> Self::ChildIter<'_> {
-        self.tree.children(parent).iter().copied()
-    }
-    fn child_count(&self, parent: NodeId) -> usize {
-        self.tree.nodes[usize::from(parent)].count as usize
-    }
-    fn get_child_id(&self, parent: NodeId, index: usize) -> NodeId {
-        self.tree.children(parent)[index]
+    crate::impl_fns! {
+        fn child_ids(&self, parent: NodeId) -> Self::ChildIter<'_> => self.tree.children(parent).iter().copied();
+        fn child_count(&self, parent: NodeId) -> usize => self.tree.nodes[usize::from(parent)].count as usize;
+        fn get_child_id(&self, parent: NodeId, index: usize) -> NodeId => self.tree.children(parent)[index];
     }
 }
 impl taffy::TraverseTree for View<'_> {}
@@ -271,14 +267,10 @@ impl taffy::LayoutPartialTree for View<'_> {
     where
         Self: 'a;
     type CustomIdent = String;
-    fn get_core_container_style(&self, node: NodeId) -> Self::CoreContainerStyle<'_> {
-        self.tree.style_of(usize::from(node))
-    }
-    fn set_unrounded_layout(&mut self, node: NodeId, layout: &Layout) {
-        self.tree.nodes[usize::from(node)].unrounded = *layout;
-    }
-    fn resolve_calc_value(&self, _val: *const (), _basis: f32) -> f32 {
-        0.0
+    crate::impl_fns! {
+        fn get_core_container_style(&self, node: NodeId) -> Self::CoreContainerStyle<'_> => self.tree.style_of(usize::from(node));
+        fn set_unrounded_layout(&mut self, node: NodeId, layout: &Layout) => self.tree.nodes[usize::from(node)].unrounded = *layout;
+        fn resolve_calc_value(&self, _val: *const (), _basis: f32) -> f32 => 0.0;
     }
     fn compute_child_layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
         let ix = usize::from(node);
@@ -359,10 +351,8 @@ impl_taffy_container! {
 }
 
 impl taffy::RoundTree for View<'_> {
-    fn get_unrounded_layout(&self, node: NodeId) -> Layout {
-        self.tree.nodes[usize::from(node)].unrounded
-    }
-    fn set_final_layout(&mut self, node: NodeId, layout: &Layout) {
-        self.tree.nodes[usize::from(node)].final_layout = *layout;
+    crate::impl_fns! {
+        fn get_unrounded_layout(&self, node: NodeId) -> Layout => self.tree.nodes[usize::from(node)].unrounded;
+        fn set_final_layout(&mut self, node: NodeId, layout: &Layout) => self.tree.nodes[usize::from(node)].final_layout = *layout;
     }
 }

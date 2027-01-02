@@ -10,26 +10,13 @@ use crate::api::{Backend, Head, Model, ModelExportOptions, ModelSource, Split, m
 use crate::app::Route;
 use crate::app::test_helpers::AppHarness;
 
-fn sample_model() -> Model {
-    let mut m = MockBackend::new(4200, true).models().unwrap().remove(0);
-    (m.path, m.head, m.fused) =
-        (Some("D:/folo/runs/shapes-n/weights/best.folo".into()), Head::O2m, Some(false));
-    m
-}
-fn model_at(path: &str) -> Model {
-    Model { path: Some(path.into()), ..sample_model() }
-}
-fn pub_model() -> Model {
-    Model { path: None, source: Some(ModelSource::Published), id: "folo-n".into(), ..sample_model() }
-}
-fn onnx_opts(decode: bool, dynamic_batch: bool, dynamic_hw: bool, half: bool) -> ModelExportOptions {
-    ModelExportOptions { format: "onnx", decode, dynamic_batch, dynamic_hw, half }
-}
-fn derive_def(path: &str, method: QuantMethod) -> String {
-    derive_quant_output_path(path, method, QuantF32Policy::Auto, QuantF32MacBudget::Pct5)
-}
-fn cmd(m: &Model, data: Option<&str>, st: &ModelCliState) -> String {
-    build_model_cli(m, data, st).command
+crate::impl_fns! {
+    fn sample_model() -> Model => { let mut m = MockBackend::new(4200, true).models().unwrap().remove(0); (m.path, m.head, m.fused) = (Some("D:/folo/runs/shapes-n/weights/best.folo".into()), Head::O2m, Some(false)); m };
+    fn model_at(path: &str) -> Model => Model { path: Some(path.into()), ..sample_model() };
+    fn pub_model() -> Model => Model { path: None, source: Some(ModelSource::Published), id: "folo-n".into(), ..sample_model() };
+    fn onnx_opts(decode: bool, dynamic_batch: bool, dynamic_hw: bool, half: bool) -> ModelExportOptions => ModelExportOptions { format: "onnx", decode, dynamic_batch, dynamic_hw, half };
+    fn derive_def(path: &str, method: QuantMethod) -> String => derive_quant_output_path(path, method, QuantF32Policy::Auto, QuantF32MacBudget::Pct5);
+    fn cmd(m: &Model, data: Option<&str>, st: &ModelCliState) -> String => build_model_cli(m, data, st).command;
 }
 
 #[test]

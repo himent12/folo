@@ -64,6 +64,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
 crate::impl_fns! {
     fn live_bytes() -> Option<u64> => COUNTING.load(Ordering::Relaxed).then(|| LIVE_BYTES.load(Ordering::Relaxed));
     fn allocations() -> Option<u64> => COUNTING.load(Ordering::Relaxed).then(|| ALLOCATIONS.load(Ordering::Relaxed));
+    fn parse_number(args: &[String], name: &str, default: f32) -> Result<f32> => match flag_value(args, name)? { None => Ok(default), Some(v) => v.parse().with_context(|| format!("{name} {v}")) };
+    fn scroll_step(index: usize) -> f32 => if (index / 5).is_multiple_of(2) { -40.0 } else { 40.0 };
+    fn shaped_lines(harness: &HeadlessApp, window: crate::AnyWindowHandle) -> usize => match harness.app.borrow().windows.get(&window.id) { Some(Some(w)) => w.text_system.shaped_line_count(), _ => 0 };
 }
 
 /// Reads a flag's value from `args` (program name first), failing closed on missing/empty values.
@@ -84,13 +87,6 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>> {
         }
     }
     Ok(found)
-}
-
-fn parse_number(args: &[String], name: &str, default: f32) -> Result<f32> {
-    match flag_value(args, name)? {
-        None => Ok(default),
-        Some(v) => v.parse().with_context(|| format!("{name} {v}")),
-    }
 }
 
 /// Parses `--width`, `--height`, `--scale`, and `--text`, validating finite/renderable bounds up front.
@@ -251,23 +247,12 @@ struct Sample {
     allocations: Option<u64>,
 }
 
-fn scroll_step(index: usize) -> f32 {
-    if (index / 5).is_multiple_of(2) { -40.0 } else { 40.0 }
-}
-
 fn percentile(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
     let rank = (sorted.len() as u128 * pct.min(100) as u128).div_ceil(100) as usize;
     sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
-}
-
-fn shaped_lines(harness: &HeadlessApp, window: crate::AnyWindowHandle) -> usize {
-    match harness.app.borrow().windows.get(&window.id) {
-        Some(Some(window)) => window.text_system.shaped_line_count(),
-        _ => 0,
-    }
 }
 
 fn run_bench(

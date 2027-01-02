@@ -234,12 +234,9 @@ pub enum Axis {
 }
 
 impl Axis {
-    /// Swap this axis to the opposite axis.
-    pub fn invert(self) -> Self {
-        match self {
-            Axis::Vertical => Axis::Horizontal,
-            Axis::Horizontal => Axis::Vertical,
-        }
+    crate::impl_fns! {
+        /// Swap this axis to the opposite axis.
+        pub fn invert(self) -> Self => match self { Axis::Vertical => Axis::Horizontal, Axis::Horizontal => Axis::Vertical };
     }
 }
 

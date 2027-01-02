@@ -382,23 +382,15 @@ impl FoloApp {
     }
 }
 
-/// The dataset and split the headline (the model's stored metrics) was measured on: the evaluation's
-/// as it reports them, else the run's dataset. None for a model no run made (an imported or published
-/// file): its stored numbers do not say what they were measured on, and this server's evaluation
-/// (picked by class match, maybe on another dataset) is not theirs (Studio's KpiSummary `fromFile`).
-pub(super) fn headline_source(
-    m: &Model,
-    ev: Option<&ModelEval>,
-    run_ds: Option<(String, &'static str)>,
-) -> Option<(String, &'static str)> {
-    m.run_id.as_ref()?;
-    ev.and_then(eval_dataset_split).or(run_ds)
-}
-
-/// The stored metrics shown among this server's evaluation (the "All classes" row and legend): a
-/// run's own only. A file's stored numbers may be on another dataset than the curves beside them.
-pub(super) fn run_metrics(m: &Model) -> Option<&ModelMetrics> {
-    m.run_id.as_ref().and(m.metrics.as_ref())
+crate::impl_fns! {
+    /// The dataset and split the headline (the model's stored metrics) was measured on: the evaluation's
+    /// as it reports them, else the run's dataset. None for a model no run made (an imported or published
+    /// file): its stored numbers do not say what they were measured on, and this server's evaluation
+    /// (picked by class match, maybe on another dataset) is not theirs (Studio's KpiSummary `fromFile`).
+    pub(super) fn headline_source(m: &Model, ev: Option<&ModelEval>, run_ds: Option<(String, &'static str)>) -> Option<(String, &'static str)> => { m.run_id.as_ref()?; ev.and_then(eval_dataset_split).or(run_ds) };
+    /// The stored metrics shown among this server's evaluation (the "All classes" row and legend): a
+    /// run's own only. A file's stored numbers may be on another dataset than the curves beside them.
+    pub(super) fn run_metrics(m: &Model) -> Option<&ModelMetrics> => m.run_id.as_ref().and(m.metrics.as_ref());
 }
 
 #[cfg(test)]

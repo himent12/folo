@@ -20,10 +20,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const LOCALE: &str = "en-US";
 const IMAGE_CACHE_ENTRIES: usize = 256;
 
-/// The correction GPUI's blade renderer (Linux) applies to glyph masks: gamma 1.8 and grayscale
-/// enhanced contrast 1.0, fixed across machines.
-pub fn portable_glyph_blend() -> GlyphBlend {
-    GlyphBlend::new(gamma_ratios(1.8), 1.0)
+crate::impl_fns! {
+    /// The correction GPUI's blade renderer (Linux) applies to glyph masks: gamma 1.8 and grayscale
+    /// enhanced contrast 1.0, fixed across machines.
+    pub fn portable_glyph_blend() -> GlyphBlend => GlyphBlend::new(gamma_ratios(1.8), 1.0);
 }
 
 /// The cosmic-text text backend (see the module docs).
@@ -33,14 +33,11 @@ pub struct CosmicTextSystem {
 }
 
 impl CosmicTextSystem {
-    /// A text system that knows no fonts yet (add them with `add_fonts`); it does not scan the system.
-    pub fn new() -> Self {
-        Self { state: Mutex::new(State::new()), system_font_loads: AtomicUsize::new(0) }
-    }
-
-    /// How many times system fonts were loaded (0 or 1): 0 until a glyph or family the added fonts lack is needed.
-    pub fn system_font_loads(&self) -> usize {
-        self.system_font_loads.load(Ordering::Relaxed)
+    crate::impl_fns! {
+        /// A text system that knows no fonts yet (add them with `add_fonts`); it does not scan the system.
+        pub fn new() -> Self => Self { state: Mutex::new(State::new()), system_font_loads: AtomicUsize::new(0) };
+        /// How many times system fonts were loaded (0 or 1): 0 until a glyph or family the added fonts lack is needed.
+        pub fn system_font_loads(&self) -> usize => self.system_font_loads.load(Ordering::Relaxed);
     }
 
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
@@ -55,9 +52,7 @@ impl CosmicTextSystem {
 }
 
 impl Default for CosmicTextSystem {
-    fn default() -> Self {
-        Self::new()
-    }
+    crate::impl_fns! { fn default() -> Self => Self::new(); }
 }
 
 macro_rules! forward_state {
@@ -113,20 +108,19 @@ struct State => fn new() {
 }
 
 impl State {
-    fn load_system_fonts(&mut self) {
-        if !std::mem::replace(&mut self.system_fonts_loaded, true) {
-            self.font_system.db_mut().load_system_fonts();
-        }
+    crate::impl_fns! {
+        fn load_system_fonts(&mut self) => if !std::mem::replace(&mut self.system_fonts_loaded, true) { self.font_system.db_mut().load_system_fonts(); };
+        fn push_loaded(&mut self, font: Arc<cosmic_text::Font>, features: CosmicFontFeatures, ps: &str) -> FontId => { let id = FontId(self.loaded_fonts.len()); self.loaded_fonts.push(LoadedFont { font, features, is_known_emoji_font: is_known_emoji_font(ps) }); id };
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> => Ok(Bounds { origin: point(0., 0.), size: self.advance(font_id, glyph_id)? });
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> => { let m = self.loaded_fonts[font_id.0].font.as_swash().glyph_metrics(&[]); let g = glyph_id.0 as u16; Ok(size(m.advance_width(g), m.advance_height(g))) };
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> => { let g = self.loaded_fonts[font_id.0].font.as_swash().charmap().map(ch); (g != 0).then_some(GlyphId(g.into())) };
+        fn layout_one(&mut self, shaped: &ShapeLine, font_size: Pixels) -> Option<LayoutLine> => { let mut lines = Vec::with_capacity(1); shaped.layout_to_buffer(&mut self.scratch, font_size.0, None, Wrap::None, None, &mut lines, None); lines.into_iter().next() };
     }
 
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) {
         let db = self.font_system.db_mut();
         for bytes in fonts {
-            let source = match bytes {
-                Cow::Borrowed(data) => fontdb::Source::Binary(Arc::new(data)),
-                Cow::Owned(data) => fontdb::Source::Binary(Arc::new(data)),
-            };
-            db.load_font_source(source);
+            db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
         }
         self.font_ids_by_family.clear();
     }
@@ -169,17 +163,6 @@ impl State {
         let index = find_best_match(&properties, &query)
             .context("requested font family contains no font matching the other parameters")?;
         Ok(candidates[index])
-    }
-
-    fn push_loaded(
-        &mut self,
-        font: Arc<cosmic_text::Font>,
-        features: CosmicFontFeatures,
-        ps: &str,
-    ) -> FontId {
-        let id = FontId(self.loaded_fonts.len());
-        self.loaded_fonts.push(LoadedFont { font, features, is_known_emoji_font: is_known_emoji_font(ps) });
-        id
     }
 
     fn load_family(&mut self, name: &str, features: &FontFeatures) -> Result<SmallVec<[FontId; 4]>> {
@@ -233,21 +216,6 @@ impl State {
             x_height: m.x_height,
             bounding_box: Bounds { origin: point(0., 0.), size: size(m.max_width, m.ascent + m.descent) },
         }
-    }
-
-    fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
-        Ok(Bounds { origin: point(0., 0.), size: self.advance(font_id, glyph_id)? })
-    }
-
-    fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-        let m = self.loaded_fonts[font_id.0].font.as_swash().glyph_metrics(&[]);
-        let g = glyph_id.0 as u16;
-        Ok(size(m.advance_width(g), m.advance_height(g)))
-    }
-
-    fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        let g = self.loaded_fonts[font_id.0].font.as_swash().charmap().map(ch);
-        (g != 0).then_some(GlyphId(g.into()))
     }
 
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
@@ -320,12 +288,6 @@ impl State {
         });
         line.w = (line.w - dropped_w).max(0.0);
         Some(line)
-    }
-
-    fn layout_one(&mut self, shaped: &ShapeLine, font_size: Pixels) -> Option<LayoutLine> {
-        let mut lines = Vec::with_capacity(1);
-        shaped.layout_to_buffer(&mut self.scratch, font_size.0, None, Wrap::None, None, &mut lines, None);
-        lines.into_iter().next()
     }
 
     fn attrs_list(&self, font_runs: &[FontRun], leading_prefix_len: usize) -> AttrsList {
@@ -406,8 +368,9 @@ impl State {
     }
 }
 
-fn is_known_emoji_font(ps: &str) -> bool {
-    matches!(ps, "NotoColorEmoji" | "AppleColorEmoji" | "SegoeUIEmoji")
+crate::impl_fns! {
+    fn is_known_emoji_font(ps: &str) -> bool => matches!(ps, "NotoColorEmoji" | "AppleColorEmoji" | "SegoeUIEmoji");
+    fn has_missing_glyphs(text: &str, line: Option<&LayoutLine>) -> bool => line.is_some_and(|l| l.glyphs.iter().any(|g| g.glyph_id == 0 && text.get(g.start..g.end).is_some_and(|s| s.chars().any(|c| !c.is_whitespace() && !c.is_control()))));
 }
 
 fn cosmic_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
@@ -417,17 +380,6 @@ fn cosmic_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
         result.set(cosmic_text::FeatureTag::new(&tag), *value);
     }
     Ok(result)
-}
-
-fn has_missing_glyphs(text: &str, line: Option<&LayoutLine>) -> bool {
-    line.is_some_and(|line| {
-        line.glyphs.iter().any(|g| {
-            g.glyph_id == 0
-                && text
-                    .get(g.start..g.end)
-                    .is_some_and(|s| s.chars().any(|c| !c.is_whitespace() && !c.is_control()))
-        })
-    })
 }
 
 fn rgba_to_bgra_premultiplied(rgba: &[u8]) -> Vec<u8> {

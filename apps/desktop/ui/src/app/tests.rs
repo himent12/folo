@@ -20,45 +20,14 @@ crate::impl_fns! {
     fn new_counter(app: &mut HeadlessApp) -> Entity<Counter> => app.update(|cx| cx.new(|_| Counter::default()));
     fn notify(app: &mut HeadlessApp, entity: &Entity<Counter>) => app.update(|cx| entity.update(cx, |_, cx| cx.notify()));
     fn count_cell() -> Rc<Cell<usize>> => Rc::new(Cell::new(0));
-}
-fn spawn_timer(app: &mut HeadlessApp, ms: u64, f: impl FnOnce() + 'static) {
-    app.update(|cx| {
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(Duration::from_millis(ms)).await;
-            f();
-        })
-        .detach()
-    });
-}
-fn spawn_bg_gate(app: &mut HeadlessApp, f: impl FnOnce() + 'static) -> std::sync::mpsc::Sender<()> {
-    let (rel, gate) = std::sync::mpsc::channel::<()>();
-    app.update(|cx| {
-        cx.spawn(async move |cx| {
-            cx.background_executor().spawn(async move { gate.recv().ok() }).await;
-            f();
-        })
-        .detach()
-    });
-    rel
-}
-fn spawn_on_quit(cx: &App, f: impl FnOnce() + 'static) {
-    let mut f = Some(f);
-    cx.on_app_quit(move |_| {
-        let f = f.take();
-        async move {
-            if let Some(f) = f {
-                f();
-            }
-        }
-    })
-    .detach();
+    fn spawn_timer(app: &mut HeadlessApp, ms: u64, f: impl FnOnce() + 'static) => app.update(|cx| cx.spawn(async move |cx| { cx.background_executor().timer(Duration::from_millis(ms)).await; f(); }).detach());
+    fn spawn_bg_gate(app: &mut HeadlessApp, f: impl FnOnce() + 'static) -> std::sync::mpsc::Sender<()> => { let (rel, gate) = std::sync::mpsc::channel::<()>(); app.update(|cx| cx.spawn(async move |cx| { cx.background_executor().spawn(async move { gate.recv().ok() }).await; f(); }).detach()); rel };
+    fn spawn_on_quit(cx: &App, f: impl FnOnce() + 'static) => { let mut f = Some(f); cx.on_app_quit(move |_| { let f = f.take(); async move { if let Some(f) = f { f(); } } }).detach(); };
 }
 
 struct Tracked(Rc<Cell<usize>>);
 impl Drop for Tracked {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() + 1);
-    }
+    crate::impl_fns! { fn drop(&mut self) => self.0.set(self.0.get() + 1); }
 }
 
 #[derive(Default)]
@@ -76,9 +45,7 @@ struct QuitView {
     _sub: Option<Subscription>,
 }
 impl crate::Render for QuitView {
-    fn render(&mut self, _: &mut crate::Window, _: &mut Context<Self>) -> impl crate::IntoElement {
-        crate::div()
-    }
+    crate::impl_fns! { fn render(&mut self, _: &mut crate::Window, _: &mut Context<Self>) -> impl crate::IntoElement => crate::div(); }
 }
 
 #[test]

@@ -222,55 +222,47 @@ impl FoloApp {
     }
 
     pub(super) fn forget_unreachable_loads(&mut self, cx: &mut Cx<'_>) {
+        macro_rules! clear_unreach {
+            (maps: [$($m:expr),* $(,)?], loads: [$($l:expr),* $(,)?]) => {
+                $(forget_unreachable($m);)*
+                $(reset_if_unreachable($l);)*
+            };
+        }
         let s = &mut self.store;
-        forget_unreachable(&mut s.dataset);
-        forget_unreachable(&mut s.images);
-        forget_unreachable(&mut s.previews);
-        forget_unreachable(&mut s.issues);
-        forget_unreachable(&mut s.evals);
+        clear_unreach!(
+            maps: [
+                &mut s.dataset, &mut s.images, &mut s.previews, &mut s.issues, &mut s.evals,
+                &mut s.calibrations, &mut s.run_data, &mut s.samples, &mut s.logs,
+                &mut self.cloud.offers, &mut self.bench.entries, &mut self.bench.loops,
+                &mut self.bench.results, &mut self.bench.previews, &mut self.label.images,
+                &mut self.label.logs,
+            ],
+            loads: [
+                &mut self.throughput, &mut self.cloud.providers, &mut self.cloud.connections,
+                &mut self.cloud.instances, &mut self.bench.catalog, &mut self.bench.agents,
+                &mut self.bench.jobs, &mut self.label.jobs, &mut self.label.agents,
+            ]
+        );
         self.model_compare.forget_unreachable();
-        forget_unreachable(&mut s.calibrations);
-        forget_unreachable(&mut s.run_data);
-        forget_unreachable(&mut s.samples);
-        s.samples_refresh_error.retain(|id, e| {
+        self.store.samples_refresh_error.retain(|id, e| {
             if e.code != "server_unreachable" {
                 return true;
             }
-            if matches!(s.samples.get(id), Some(Load::Ready(_))) {
-                s.samples_stale.insert(id.clone());
+            if matches!(self.store.samples.get(id), Some(Load::Ready(_))) {
+                self.store.samples_stale.insert(id.clone());
             }
             false
         });
-        forget_unreachable(&mut s.logs);
-        reset_if_unreachable(&mut self.throughput);
-        reset_if_unreachable(&mut self.cloud.providers);
-        reset_if_unreachable(&mut self.cloud.connections);
-        reset_if_unreachable(&mut self.cloud.instances);
-        forget_unreachable(&mut self.cloud.offers);
         let refresh_cloud =
             std::mem::take(&mut self.cloud.instances_failed) && self.cloud.instances.ready().is_some();
         let b = &mut self.bench;
-        forget_unreachable(&mut b.entries);
-        forget_unreachable(&mut b.loops);
-        forget_unreachable(&mut b.results);
-        forget_unreachable(&mut b.previews);
         b.entry_images.retain(|_, x| !unreachable(&x.page));
-        for x in b.entry_images.values_mut() {
-            clear_if_unreachable(&mut x.more_error);
-        }
+        b.entry_images.values_mut().for_each(|x| clear_if_unreachable(&mut x.more_error));
         if unreachable(&b.list) {
             b.list = Load::Idle;
         } else if b.list.ready().is_some() {
             b.list_stale = true;
         }
-        reset_if_unreachable(&mut b.catalog);
-        reset_if_unreachable(&mut b.agents);
-        reset_if_unreachable(&mut b.jobs);
-        let l = &mut self.label;
-        forget_unreachable(&mut l.images);
-        forget_unreachable(&mut l.logs);
-        reset_if_unreachable(&mut l.jobs);
-        reset_if_unreachable(&mut l.agents);
         self.forget_unreachable_world(cx);
         self.forget_unreachable_rl();
         if refresh_cloud && self.cloud_on() {

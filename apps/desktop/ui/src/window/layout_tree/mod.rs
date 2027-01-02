@@ -89,21 +89,15 @@ impl TaffyLayoutEngine {
 }
 
 impl Window {
-    /// Adds a layout node for an element with `style` and child nodes `children`.
-    pub fn request_layout(
-        &mut self,
-        style: UiStyle,
-        children: impl IntoIterator<Item = LayoutId>,
-        _cx: &mut App,
-    ) -> LayoutId {
-        self.request_layout_ref(&style, children)
-    }
-
-    /// Adds a default-styled empty leaf layout node without constructing or hashing a `UiStyle`.
-    pub(crate) fn request_default_layout(&mut self) -> LayoutId {
-        let (scale, fgen) = (self.scale_factor(), self.text_system.font_generation());
-        let eng = self.layout_engine_mut();
-        LayoutId(eng.tree.add_plain(None, &[], scale, fgen))
+    crate::impl_fns! {
+        /// Adds a layout node for an element with `style` and child nodes `children`.
+        pub fn request_layout(&mut self, style: UiStyle, children: impl IntoIterator<Item = LayoutId>, _cx: &mut App) -> LayoutId => self.request_layout_ref(&style, children);
+        /// Adds a default-styled empty leaf layout node without constructing or hashing a `UiStyle`.
+        pub(crate) fn request_default_layout(&mut self) -> LayoutId => { let (scale, fgen) = (self.scale_factor(), self.text_system.font_generation()); LayoutId(self.layout_engine_mut().tree.add_plain(None, &[], scale, fgen)) };
+        /// Whether the text layout node `id` has a measured layout ready to prepaint/paint.
+        pub(crate) fn has_measured_text(&self, id: LayoutId) -> bool => self.layout_engine.as_ref().and_then(|eng| eng.tree.text_measure(id.0)).is_some_and(|tm| tm.cached.is_some());
+        /// Records prepaint bounds on a measured text layout node so inline text leaves carry only `LayoutId`.
+        pub(crate) fn prepaint_text_node(&mut self, id: LayoutId, bounds: Bounds<Pixels>) => { let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing"); tm.cached.as_mut().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text)).bounds = Some(bounds); };
     }
 
     pub(crate) fn request_layout_ref(
@@ -141,21 +135,6 @@ impl Window {
             scale,
             fgen,
         ))
-    }
-
-    /// Whether the text layout node `id` has a measured layout ready to prepaint/paint.
-    pub(crate) fn has_measured_text(&self, id: LayoutId) -> bool {
-        self.layout_engine
-            .as_ref()
-            .and_then(|eng| eng.tree.text_measure(id.0))
-            .is_some_and(|tm| tm.cached.is_some())
-    }
-
-    /// Records prepaint bounds on a measured text layout node so inline text leaves carry only `LayoutId`.
-    pub(crate) fn prepaint_text_node(&mut self, id: LayoutId, bounds: Bounds<Pixels>) {
-        let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing");
-        let cached = tm.cached.as_mut().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text));
-        cached.bounds = Some(bounds);
     }
 
     /// Paints an inline plain text node using the bounds recorded during [`Self::prepaint_text_node`].

@@ -6,17 +6,13 @@ use std::{cell::RefCell, collections::BTreeMap, fmt, mem, rc::Rc};
 pub(crate) struct SubscriberSet<EmitterKey, Callback>(Rc<RefCell<SubscriberSetState<EmitterKey, Callback>>>);
 
 impl<EmitterKey, Callback> Clone for SubscriberSet<EmitterKey, Callback> {
-    fn clone(&self) -> Self {
-        SubscriberSet(self.0.clone())
-    }
+    crate::impl_fns! { fn clone(&self) -> Self => SubscriberSet(self.0.clone()); }
 }
 
 impl<EmitterKey: 'static + Ord + Clone + fmt::Debug, Callback: 'static> Default
     for SubscriberSet<EmitterKey, Callback>
 {
-    fn default() -> Self {
-        Self::new()
-    }
+    crate::impl_fns! { fn default() -> Self => Self::new(); }
 }
 
 pub(crate) struct SubscriberSetState<EmitterKey, Callback> {
@@ -164,29 +160,20 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    /// A subscription that runs `unsubscribe` when dropped.
-    pub fn new(unsubscribe: impl 'static + FnOnce()) -> Self {
-        Subscription { unsubscribe: Some(Box::new(unsubscribe)) }
-    }
-
-    /// Keeps the callback for the life of its emitter.
-    pub fn detach(mut self) {
-        self.unsubscribe.take();
+    crate::impl_fns! {
+        /// A subscription that runs `unsubscribe` when dropped.
+        pub fn new(unsubscribe: impl 'static + FnOnce()) -> Self => Subscription { unsubscribe: Some(Box::new(unsubscribe)) };
+        /// Keeps the callback for the life of its emitter.
+        pub fn detach(mut self) => { self.unsubscribe.take(); };
     }
 }
 
 impl Drop for Subscription {
-    fn drop(&mut self) {
-        if let Some(unsubscribe) = self.unsubscribe.take() {
-            unsubscribe();
-        }
-    }
+    crate::impl_fns! { fn drop(&mut self) => if let Some(u) = self.unsubscribe.take() { u(); }; }
 }
 
 impl fmt::Debug for Subscription {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Subscription").finish_non_exhaustive()
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.debug_struct("Subscription").finish_non_exhaustive(); }
 }
 
 #[cfg(test)]

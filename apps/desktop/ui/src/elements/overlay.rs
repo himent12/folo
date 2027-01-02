@@ -38,32 +38,20 @@ pub struct Anchored {
 }
 
 impl Anchored {
-    /// Which corner sits at the position.
-    pub fn anchor(mut self, anchor: Corner) -> Self {
-        self.anchor_corner = anchor;
-        self
-    }
-    /// Where to put it (window px).
-    pub fn position(mut self, anchor: Point<Pixels>) -> Self {
-        self.anchor_position = Some(anchor);
-        self
-    }
-    /// An offset added to the position.
-    pub fn offset(mut self, offset: Point<Pixels>) -> Self {
-        self.offset = Some(offset);
-        self
-    }
-    /// Keeps it inside the window, `edges` from its sides.
-    pub fn snap_to_window_with_margin(mut self, edges: impl Into<Edges<Pixels>>) -> Self {
-        self.fit_mode = AnchoredFitMode::SnapToWindowWithMargin(edges.into());
-        self
+    crate::impl_fns! {
+        /// Which corner sits at the position.
+        pub fn anchor(mut self, anchor: Corner) -> Self => { self.anchor_corner = anchor; self };
+        /// Where to put it (window px).
+        pub fn position(mut self, anchor: Point<Pixels>) -> Self => { self.anchor_position = Some(anchor); self };
+        /// An offset added to the position.
+        pub fn offset(mut self, offset: Point<Pixels>) -> Self => { self.offset = Some(offset); self };
+        /// Keeps it inside the window, `edges` from its sides.
+        pub fn snap_to_window_with_margin(mut self, edges: impl Into<Edges<Pixels>>) -> Self => { self.fit_mode = AnchoredFitMode::SnapToWindowWithMargin(edges.into()); self };
     }
 }
 
 impl ParentElement for Anchored {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements)
-    }
+    crate::impl_fns! { fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) => self.children.extend(elements); }
 }
 
 /// What `Anchored::request_layout` keeps: the children's layout ids.
@@ -151,9 +139,9 @@ pub(crate) fn fit(
     desired
 }
 
-/// Defers `child`'s paint.
-pub fn deferred(child: impl IntoElement) -> Deferred {
-    Deferred { child: Some(child.into_any_element()), priority: 0 }
+crate::impl_fns! {
+    /// Defers `child`'s paint.
+    pub fn deferred(child: impl IntoElement) -> Deferred => Deferred { child: Some(child.into_any_element()), priority: 0 };
 }
 
 /// The deferred element.
@@ -163,10 +151,9 @@ pub struct Deferred {
 }
 
 impl Deferred {
-    /// Sets the priority (higher paints on top).
-    pub fn with_priority(mut self, priority: usize) -> Self {
-        self.priority = priority;
-        self
+    crate::impl_fns! {
+        /// Sets the priority (higher paints on top).
+        pub fn with_priority(mut self, priority: usize) -> Self => { self.priority = priority; self };
     }
 }
 

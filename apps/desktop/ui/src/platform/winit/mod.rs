@@ -165,47 +165,37 @@ fn reveal_path_command(path: &Path) -> Command {
     }
 }
 
+fn dialog_thread<T: Send + 'static>(
+    f: impl FnOnce() -> Option<T> + Send + 'static,
+) -> oneshot::Receiver<Result<Option<T>>> {
+    let (tx, rx) = oneshot::channel();
+    on_thread("folo-ui-dialog", move || _ = tx.send(Ok(f())));
+    rx
+}
+
 struct Launch;
 impl Launcher for Launch {
     crate::impl_fns! {
         fn open_url(&self, url: &str) => spawn_detached(open_url_command(url));
         fn reveal_path(&self, path: &Path) => spawn_detached(reveal_path_command(path));
-    }
-    fn prompt_for_paths(
-        &self,
-        options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        let (tx, rx) = oneshot::channel();
-        on_thread("folo-ui-dialog", move || {
+        fn prompt_for_paths(&self, options: PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> => dialog_thread(move || {
             let mut d = rfd::FileDialog::new();
-            if let Some(prompt) = &options.prompt {
-                d = d.set_title(prompt.as_ref());
-            }
-            let paths = match (options.directories && !options.files, options.multiple) {
+            if let Some(prompt) = &options.prompt { d = d.set_title(prompt.as_ref()); }
+            match (options.directories && !options.files, options.multiple) {
                 (true, true) => d.pick_folders(),
                 (true, false) => d.pick_folder().map(|p| vec![p]),
                 (false, true) => d.pick_files(),
                 (false, false) => d.pick_file().map(|p| vec![p]),
-            };
-            let _ = tx.send(Ok(paths));
-        });
-        rx
-    }
-    fn prompt_for_new_path(
-        &self,
-        directory: &Path,
-        suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        let (tx, rx) = oneshot::channel();
-        let (dir, name) = (directory.to_path_buf(), suggested_name.map(str::to_owned));
-        on_thread("folo-ui-dialog", move || {
-            let mut d = rfd::FileDialog::new().set_directory(&dir);
-            if let Some(name) = &name {
-                d = d.set_file_name(name);
             }
-            let _ = tx.send(Ok(d.save_file()));
         });
-        rx
+        fn prompt_for_new_path(&self, directory: &Path, suggested_name: Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>> => {
+            let (dir, name) = (directory.to_path_buf(), suggested_name.map(str::to_owned));
+            dialog_thread(move || {
+                let mut d = rfd::FileDialog::new().set_directory(&dir);
+                if let Some(name) = &name { d = d.set_file_name(name); }
+                d.save_file()
+            })
+        };
     }
 }
 
@@ -484,20 +474,17 @@ mod tests {
         let timer = d.core.timer_worker_probe().expect("timer thread started");
         d.shut_down();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while d.background_threads() > 0 && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        assert_eq!(d.background_threads(), 0);
+        let wait_for = |cond: &dyn Fn() -> bool| {
+            while !cond() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(cond());
+        };
+        wait_for(&|| d.background_threads() == 0);
         spawn_on(&d, false, || {});
         assert_eq!(d.background_threads(), 0);
         drop(d);
-        while timer.is_alive() && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        assert!(!timer.is_alive(), "timer thread exited");
-        while weak.upgrade().is_some() && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        assert!(weak.upgrade().is_none());
+        wait_for(&|| !timer.is_alive());
+        wait_for(&|| weak.upgrade().is_none());
     }
 }

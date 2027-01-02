@@ -76,17 +76,13 @@ pub enum WindowBounds {
 }
 
 impl Default for WindowBounds {
-    fn default() -> Self {
-        Self::Windowed(Bounds::default())
-    }
+    crate::impl_fns! { fn default() -> Self => Self::Windowed(Bounds::default()); }
 }
 
 impl WindowBounds {
-    /// Retrieve the inner bounds.
-    pub fn get_bounds(&self) -> Bounds<Pixels> {
-        match *self {
-            Self::Windowed(b) | Self::Maximized(b) | Self::Fullscreen(b) => b,
-        }
+    crate::impl_fns! {
+        /// Retrieve the inner bounds.
+        pub fn get_bounds(&self) -> Bounds<Pixels> => match *self { Self::Windowed(b) | Self::Maximized(b) | Self::Fullscreen(b) => b };
     }
 }
 

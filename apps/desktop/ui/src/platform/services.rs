@@ -162,26 +162,12 @@ impl ClickTracker {
     }
 }
 
-/// Clamps a cancelled press's release outside `[min_x..=max_x, min_y..=max_y]` (or empty viewport).
-pub(crate) fn clamp_cancelled_position(
-    x: f32,
-    y: f32,
-    min_x: f32,
-    min_y: f32,
-    max_x: f32,
-    max_y: f32,
-) -> (f32, f32) {
-    if max_x <= min_x || max_y <= min_y || (x >= min_x && x <= max_x && y >= min_y && y <= max_y) {
-        (min_x - 1.0, min_y - 1.0)
-    } else {
-        (x, y)
-    }
-}
-
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-pub(crate) fn mark_process_start() -> Instant {
-    *PROCESS_START.get_or_init(Instant::now)
+crate::impl_fns! {
+    /// Clamps a cancelled press's release outside `[min_x..=max_x, min_y..=max_y]` (or empty viewport).
+    pub(crate) fn clamp_cancelled_position(x: f32, y: f32, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> (f32, f32) => if max_x <= min_x || max_y <= min_y || (x >= min_x && x <= max_x && y >= min_y && y <= max_y) { (min_x - 1.0, min_y - 1.0) } else { (x, y) };
+    pub(crate) fn mark_process_start() -> Instant => *PROCESS_START.get_or_init(Instant::now);
 }
 
 #[cfg(windows)]
@@ -345,8 +331,9 @@ struct PoolState {
 }
 
 impl BackgroundPool {
-    pub(crate) fn new(max_threads: usize, idle_exit: Duration, thread_name: &'static str) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::default(), work: Condvar::new(), max_threads, idle_exit, thread_name })
+    crate::impl_fns! {
+        pub(crate) fn new(max_threads: usize, idle_exit: Duration, thread_name: &'static str) -> Arc<Self> => Arc::new(Self { state: Mutex::default(), work: Condvar::new(), max_threads, idle_exit, thread_name });
+        pub(crate) fn threads(&self) -> usize => self.state.lock().threads;
     }
 
     pub(crate) fn dispatch(self: &Arc<Self>, runnable: Runnable) {
@@ -394,10 +381,6 @@ impl BackgroundPool {
                 return;
             }
         }
-    }
-
-    pub(crate) fn threads(&self) -> usize {
-        self.state.lock().threads
     }
 
     pub(crate) fn shut_down(&self) {
@@ -590,10 +573,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
-    fn spawn(sched: impl Fn(Runnable) + Send + Sync + 'static, f: impl FnOnce() + Send + 'static) {
-        let (r, t) = async_task::spawn(async move { f() }, sched);
-        t.detach();
-        r.schedule();
+    crate::impl_fns! {
+        fn spawn(sched: impl Fn(Runnable) + Send + Sync + 'static, f: impl FnOnce() + Send + 'static) => { let (r, t) = async_task::spawn(async move { f() }, sched); t.detach(); r.schedule(); };
     }
 
     #[test]

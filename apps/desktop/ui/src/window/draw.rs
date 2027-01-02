@@ -41,27 +41,16 @@ pub struct FrameTimes {
 }
 
 impl FrameTimes {
-    /// The whole frame, in microseconds.
-    pub fn total_us(&self) -> u32 {
-        self.build_us
-            + self.layout_us
-            + self.prepaint_us
-            + self.paint_us
-            + self.finish_us
-            + self.raster_us
-            + self.present_us
+    crate::impl_fns! {
+        /// The whole frame, in microseconds.
+        pub fn total_us(&self) -> u32 => self.build_us + self.layout_us + self.prepaint_us + self.paint_us + self.finish_us + self.raster_us + self.present_us;
     }
 }
 
-fn trace_frames() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("FOLO_UI_TRACE").is_ok_and(|v| v.split(',').any(|part| part.trim() == "frames"))
-    })
-}
-
-fn micros_since(start: Instant) -> u32 {
-    start.elapsed().as_micros().min(u32::MAX as u128) as u32
+crate::impl_fns! {
+    fn trace_frames() -> bool => { static ON: OnceLock<bool> = OnceLock::new(); *ON.get_or_init(|| std::env::var("FOLO_UI_TRACE").is_ok_and(|v| v.split(',').any(|p| p.trim() == "frames"))) };
+    fn micros_since(start: Instant) -> u32 => start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    fn clamp_tooltip_axis(mouse: Pixels, size: Pixels, limit: Pixels) -> Pixels => { let pos = mouse + px(1.); if pos + size <= limit { pos } else { let f = mouse - size - px(1.); if f >= Pixels::ZERO { f } else { Pixels::ZERO.max(limit - size) } } };
 }
 
 fn print_frame(t: &FrameTimes) {
@@ -96,15 +85,6 @@ pub(crate) struct PaintAnimation {
     pub(crate) factor: f32,
 }
 
-fn clamp_tooltip_axis(mouse: Pixels, size: Pixels, limit: Pixels) -> Pixels {
-    let pos = mouse + px(1.);
-    if pos + size <= limit {
-        return pos;
-    }
-    let flipped = mouse - size - px(1.);
-    if flipped >= Pixels::ZERO { flipped } else { Pixels::ZERO.max(limit - size) }
-}
-
 impl Window {
     /// Paints `f` inside a new opacity group with `factor` (`opacity.rs`), returning `(result, group)`.
     pub(crate) fn with_opacity_group<R>(&mut self, factor: f32, f: impl FnOnce(&mut Self) -> R) -> (R, u32) {
@@ -128,14 +108,15 @@ impl Window {
         (result, group)
     }
 
-    /// Registers the paint animation of `group` for this frame.
-    pub(crate) fn register_paint_animation(&mut self, animation: PaintAnimation) {
-        self.next_frame.paint_animations.push(animation);
-    }
-
-    /// Whether a paint animation of the frame on screen is still running.
-    pub(crate) fn has_running_paint_animations(&self) -> bool {
-        self.rendered_frame.paint_animations.iter().any(|a| !a.done)
+    crate::impl_fns! {
+        /// Registers the paint animation of `group` for this frame.
+        pub(crate) fn register_paint_animation(&mut self, animation: PaintAnimation) => self.next_frame.paint_animations.push(animation);
+        /// Whether a paint animation of the frame on screen is still running.
+        pub(crate) fn has_running_paint_animations(&self) -> bool => self.rendered_frame.paint_animations.iter().any(|a| !a.done);
+        /// The hit test of the mouse against `frame`: nothing while the mouse is outside the window.
+        pub(crate) fn hit_test_mouse(&self, frame: &Frame) -> HitTest => if self.hovered.get() { frame.hit_test(self.mouse_position) } else { HitTest::default() };
+        /// Sets the platform cursor from the rendered frame, when the mouse is over the window.
+        pub(crate) fn reset_cursor_style(&self, cx: &App) => if self.hovered.get() { cx.platform.set_cursor_style(self.rendered_frame.cursor_style(self).unwrap_or_default()); };
     }
 
     /// Advances the paint animations of the frame on screen to now; returns whether the scene changed.
@@ -299,18 +280,6 @@ impl Window {
             self.refresh();
         } else if self.has_running_paint_animations() {
             self.platform_window.request_frame();
-        }
-    }
-
-    /// The hit test of the mouse against `frame`: nothing while the mouse is outside the window.
-    pub(crate) fn hit_test_mouse(&self, frame: &Frame) -> HitTest {
-        if self.hovered.get() { frame.hit_test(self.mouse_position) } else { HitTest::default() }
-    }
-
-    /// Sets the platform cursor from the rendered frame, when the mouse is over the window.
-    pub(crate) fn reset_cursor_style(&self, cx: &App) {
-        if self.hovered.get() {
-            cx.platform.set_cursor_style(self.rendered_frame.cursor_style(self).unwrap_or_default());
         }
     }
 

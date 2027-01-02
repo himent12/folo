@@ -107,21 +107,23 @@ fn uia_controls_focus_actions_and_stale_rejection() {
         (root.cast().unwrap(), root.cast().unwrap());
     // SAFETY: live local providers, valid generated COM parameters. No OS focus or input.
     unsafe {
+        let prop_str = |p: &IRawElementProviderSimple, id| p.GetPropertyValue(id).unwrap().to_string();
+        let prop_bool =
+            |p: &IRawElementProviderSimple, id| bool::try_from(&p.GetPropertyValue(id).unwrap()).unwrap();
+        let pat = |p: &IRawElementProviderSimple, id| p.GetPatternProvider(id).unwrap();
+
         check_absent(|out| (tree.vtable().GetFocus)(tree.as_raw(), out));
         check_absent(|out| (root.vtable().GetPatternProvider)(root.as_raw(), UIA_InvokePatternId, out));
         check_absent(|out| (fragment.vtable().Navigate)(fragment.as_raw(), NavigateDirection_Parent, out));
 
         let disabled = fragment.Navigate(NavigateDirection_FirstChild).unwrap();
         let button: IRawElementProviderSimple = disabled.cast().unwrap();
-        assert_eq!(button.GetPropertyValue(UIA_NamePropertyId).unwrap().to_string(), "Save");
-        let readout: IValueProvider = button.GetPatternProvider(UIA_ValuePatternId).unwrap().cast().unwrap();
+        let readout: IValueProvider = pat(&button, UIA_ValuePatternId).cast().unwrap();
+        let invoke: IInvokeProvider = pat(&button, UIA_InvokePatternId).cast().unwrap();
+        assert_eq!(prop_str(&button, UIA_NamePropertyId), "Save");
         assert!(readout.IsReadOnly().unwrap().as_bool() && readout.Value().unwrap() == "Waiting for data");
-        assert_eq!(
-            button.GetPropertyValue(UIA_ItemStatusPropertyId).unwrap().to_string(),
-            "Waiting for data"
-        );
-        assert!(!bool::try_from(&button.GetPropertyValue(UIA_IsEnabledPropertyId).unwrap()).unwrap());
-        let invoke: IInvokeProvider = button.GetPatternProvider(UIA_InvokePatternId).unwrap().cast().unwrap();
+        assert_eq!(prop_str(&button, UIA_ItemStatusPropertyId), "Waiting for data");
+        assert!(!prop_bool(&button, UIA_IsEnabledPropertyId));
         assert_eq!(invoke.Invoke().unwrap_err().code().0 as u32, UIA_E_ELEMENTNOTENABLED);
 
         let toggle = disabled.Navigate(NavigateDirection_NextSibling).unwrap();
@@ -133,22 +135,17 @@ fn uia_controls_focus_actions_and_stale_rejection() {
         check_absent(|out| {
             (numbered.vtable().GetPatternProvider)(numbered.as_raw(), UIA_TogglePatternId, out)
         });
-        assert_eq!(numbered.GetPropertyValue(UIA_NamePropertyId).unwrap().to_string(), "Annotation 3");
-        let status: IValueProvider = numbered.GetPatternProvider(UIA_ValuePatternId).unwrap().cast().unwrap();
+        assert_eq!(prop_str(&numbered, UIA_NamePropertyId), "Annotation 3");
+        let status: IValueProvider = pat(&numbered, UIA_ValuePatternId).cast().unwrap();
         assert!(status.IsReadOnly().unwrap().as_bool() && status.Value().unwrap() == "not selected");
-        let select: IInvokeProvider =
-            numbered.GetPatternProvider(UIA_InvokePatternId).unwrap().cast().unwrap();
+        let select: IInvokeProvider = pat(&numbered, UIA_InvokePatternId).cast().unwrap();
         select.Invoke().unwrap();
         pump();
         update(Window::draw);
-        assert!(
-            state.selected.get()
-                && numbered.GetPropertyValue(UIA_ItemStatusPropertyId).unwrap().to_string() == "selected"
-        );
+        assert!(state.selected.get() && prop_str(&numbered, UIA_ItemStatusPropertyId) == "selected");
 
         let control: IRawElementProviderSimple = toggle.cast().unwrap();
-        let pattern: IToggleProvider =
-            control.GetPatternProvider(UIA_TogglePatternId).unwrap().cast().unwrap();
+        let pattern: IToggleProvider = pat(&control, UIA_TogglePatternId).cast().unwrap();
         assert_eq!(pattern.ToggleState().unwrap(), ToggleState_Off);
         let r = toggle.BoundingRectangle().unwrap();
         assert!(r.width > 0. && r.height > 0.);
@@ -161,7 +158,7 @@ fn uia_controls_focus_actions_and_stale_rejection() {
             w.platform_window.accessibility().unwrap().window_focus(true);
             w.draw(cx);
         });
-        assert!(bool::try_from(&control.GetPropertyValue(UIA_HasKeyboardFocusPropertyId).unwrap()).unwrap());
+        assert!(prop_bool(&control, UIA_HasKeyboardFocusPropertyId));
         assert!(tree.GetFocus().unwrap().cast::<IToggleProvider>().is_ok() && !state.checked.get());
         pattern.Toggle().unwrap();
         assert!(!state.checked.get());

@@ -198,13 +198,9 @@ pub(crate) fn draw_mask(
     }
 }
 
-fn holds(len: usize, size: Size<DevicePixels>, bpp: usize) -> bool {
-    let (w, h) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize);
-    w.checked_mul(h).and_then(|n| n.checked_mul(bpp)).is_some_and(|n| n <= len)
-}
-
-fn mask_rect(origin: (i32, i32), w: i32, h: i32) -> IRect {
-    IRect::new(origin.0, origin.1, origin.0.saturating_add(w), origin.1.saturating_add(h))
+crate::impl_fns! {
+    fn holds(len: usize, size: Size<DevicePixels>, bpp: usize) -> bool => { let (w, h) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize); w.checked_mul(h).and_then(|n| n.checked_mul(bpp)).is_some_and(|n| n <= len) };
+    fn mask_rect(origin: (i32, i32), w: i32, h: i32) -> IRect => IRect::new(origin.0, origin.1, origin.0.saturating_add(w), origin.1.saturating_add(h));
 }
 
 /// A 1:1 device-pixel-aligned glyph.
@@ -242,22 +238,10 @@ impl Axis {
         }
     }
 
-    #[inline(always)]
-    pub fn raw(&self, i: i32) -> (i64, u32) {
-        self.raw_i64(i as i64)
-    }
-
-    #[inline(always)]
-    pub fn raw_i64(&self, i: i64) -> (i64, u32) {
-        let u = self.k0 + self.k * i;
-        (u >> 32, ((u >> 24) & 0xff) as u32)
-    }
-
-    #[inline(always)]
-    pub fn at(&self, i: i32) -> (usize, usize, u32) {
-        let (i0, f) = self.raw(i);
-        let last = (self.n - 1).max(0) as i64;
-        (i0.clamp(0, last) as usize, (i0 + 1).clamp(0, last) as usize, f)
+    crate::impl_fns! {
+        #[inline(always)] pub(crate) fn raw(&self, i: i32) -> (i64, u32) => self.raw_i64(i as i64);
+        #[inline(always)] pub(crate) fn raw_i64(&self, i: i64) -> (i64, u32) => { let u = self.k0 + self.k * i; (u >> 32, ((u >> 24) & 0xff) as u32) };
+        #[inline(always)] pub(crate) fn at(&self, i: i32) -> (usize, usize, u32) => { let (i0, f) = self.raw(i); let last = (self.n - 1).max(0) as i64; (i0.clamp(0, last) as usize, (i0 + 1).clamp(0, last) as usize, f) };
     }
 }
 
@@ -340,11 +324,10 @@ mod tests {
         size,
     };
 
-    fn on_target(pixels: &mut [u32], w: u32, h: u32, f: impl FnOnce(&mut Target)) {
-        let fm = FrameMut::new(pixels, w);
+    crate::impl_fns! { fn on_target(pixels: &mut [u32], w: u32, h: u32, f: impl FnOnce(&mut Target)) => { let fm = FrameMut::new(pixels, w); f(&mut unsafe {
         // SAFETY: sole target covering the frame.
-        f(&mut unsafe { fm.target(IRect::new(0, 0, w as i32, h as i32)) });
-    }
+        fm.target(IRect::new(0, 0, w as i32, h as i32))
+    }); }; }
 
     #[test]
     fn short_masks_and_axis_sampling() {

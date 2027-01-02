@@ -91,25 +91,11 @@ impl MockRl {
         let mut g = self.inner.lock().unwrap();
         let base = g.base_model(&req.base_model_id)?.clone();
         let spread = req.difficulty_spread.as_deref().unwrap_or("curriculum");
+        use RlEnvDifficulty::{Adversarial, Easy, Hard, Medium};
         let tiers = match spread {
-            "adversarial" => [
-                RlEnvDifficulty::Hard,
-                RlEnvDifficulty::Adversarial,
-                RlEnvDifficulty::Hard,
-                RlEnvDifficulty::Adversarial,
-            ],
-            "balanced" => [
-                RlEnvDifficulty::Medium,
-                RlEnvDifficulty::Medium,
-                RlEnvDifficulty::Hard,
-                RlEnvDifficulty::Easy,
-            ],
-            _ => [
-                RlEnvDifficulty::Easy,
-                RlEnvDifficulty::Medium,
-                RlEnvDifficulty::Hard,
-                RlEnvDifficulty::Adversarial,
-            ],
+            "adversarial" => [Hard, Adversarial, Hard, Adversarial],
+            "balanced" => [Medium, Medium, Hard, Easy],
+            _ => [Easy, Medium, Hard, Adversarial],
         };
         let templates = [
             ("Target Pursuit", "Smooth target tracking with clear sightlines and sparse obstacles."),
@@ -218,42 +204,32 @@ impl MockRl {
         let env = self.inner.lock().unwrap().env(id)?.clone();
         let (w, h) = (64i64, 64i64);
         let mut rng = Rng::new(hash(&env.id) ^ seed.wrapping_mul(0x9E37_79B9));
-        let bg = match env.difficulty {
-            RlEnvDifficulty::Easy => [20u8, 32, 44],
-            RlEnvDifficulty::Medium => [26, 28, 46],
-            RlEnvDifficulty::Hard => [38, 24, 40],
-            RlEnvDifficulty::Adversarial => [44, 20, 28],
+        let (bg, hazards) = match env.difficulty {
+            RlEnvDifficulty::Easy => ([20u8, 32, 44], 2),
+            RlEnvDifficulty::Medium => ([26, 28, 46], 3),
+            RlEnvDifficulty::Hard => ([38, 24, 40], 5),
+            RlEnvDifficulty::Adversarial => ([44, 20, 28], 7),
         };
         let mut img = folo_data::Image::new(w as u32, h as u32, bg);
         let grid = [bg[0].saturating_add(14), bg[1].saturating_add(14), bg[2].saturating_add(16)];
-        for x in (8..w).step_by(16) {
-            img.fill_rect(x, 0, x + 1, h, grid);
-        }
-        for y in (8..h).step_by(16) {
-            img.fill_rect(0, y, w, y + 1, grid);
+        for i in (8..w).step_by(16) {
+            img.fill_rect(i, 0, i + 1, h, grid);
+            img.fill_rect(0, i, w, i + 1, grid);
         }
         let border = [bg[0].saturating_add(36), bg[1].saturating_add(40), bg[2].saturating_add(48)];
-        img.fill_rect(0, 0, w, 2, border);
-        img.fill_rect(0, h - 2, w, h, border);
-        img.fill_rect(0, 0, 2, h, border);
-        img.fill_rect(w - 2, 0, w, h, border);
-        let hazards = match env.difficulty {
-            RlEnvDifficulty::Easy => 2,
-            RlEnvDifficulty::Medium => 3,
-            RlEnvDifficulty::Hard => 5,
-            RlEnvDifficulty::Adversarial => 7,
+        for (x0, y0, x1, y1) in [(0, 0, w, 2), (0, h - 2, w, h), (0, 0, 2, h), (w - 2, 0, w, h)] {
+            img.fill_rect(x0, y0, x1, y1, border);
+        }
+        let mut stamp = |margin: i64, pad: i64, sz: i64, col: [u8; 3]| {
+            let x = margin + i64::from(rng.below((w - pad) as u32));
+            let y = margin + i64::from(rng.below((h - pad) as u32));
+            img.fill_rect(x, y, x + sz, y + sz, col);
         };
         for _ in 0..hazards {
-            let hx = 6 + i64::from(rng.below((w - 18) as u32));
-            let hy = 6 + i64::from(rng.below((h - 18) as u32));
-            img.fill_rect(hx, hy, hx + 8, hy + 8, [224, 78, 86]);
+            stamp(6, 18, 8, [224, 78, 86]);
         }
-        let tx = 8 + i64::from(rng.below((w - 20) as u32));
-        let ty = 8 + i64::from(rng.below((h - 20) as u32));
-        img.fill_rect(tx, ty, tx + 9, ty + 9, [64, 214, 148]);
-        let ax = 6 + i64::from(rng.below((w - 18) as u32));
-        let ay = 6 + i64::from(rng.below((h - 18) as u32));
-        img.fill_rect(ax, ay, ax + 8, ay + 8, [74, 184, 255]);
+        stamp(8, 20, 9, [64, 214, 148]);
+        stamp(6, 18, 8, [74, 184, 255]);
         folo_data::encode(&img, folo_data::ImageFormat::Png)
             .map_err(|e| err("internal", format!("Could not encode RL preview PNG: {e}")))
     }
@@ -284,16 +260,14 @@ mod tests {
         assert!(api.system().unwrap().features.iter().any(|f| f == FEATURE_RL));
 
         let agents = api.rl_agents().unwrap();
-        assert_eq!(agents.len(), 3);
-        assert!(agents.iter().all(|a| a.available));
-        assert!(agents.iter().any(|a| a.id == LabelAgentId::Claude));
-        assert!(agents.iter().any(|a| a.id == LabelAgentId::Codex));
-        assert!(agents.iter().any(|a| a.id == LabelAgentId::Antigravity));
-
+        assert!(agents.len() == 3 && agents.iter().all(|a| a.available));
+        for id in [LabelAgentId::Claude, LabelAgentId::Codex, LabelAgentId::Antigravity] {
+            assert!(agents.iter().any(|a| a.id == id));
+        }
         let bases = api.rl_base_models().unwrap();
-        assert!(bases.iter().any(|m| m.kind == RlBaseModelKind::Detect));
-        assert!(bases.iter().any(|m| m.kind == RlBaseModelKind::World));
-        assert!(bases.iter().any(|m| m.kind == RlBaseModelKind::Omni));
+        for kind in [RlBaseModelKind::Detect, RlBaseModelKind::World, RlBaseModelKind::Omni] {
+            assert!(bases.iter().any(|m| m.kind == kind));
+        }
 
         let generated = api
             .generate_rl_envs(&GenerateRlEnvsRequest {
@@ -387,28 +361,6 @@ mod tests {
             objectives: Vec::new(),
         };
 
-        // Mixing 5-way discrete arena and 3-way discrete breakout must be rejected.
-        let mixed = api
-            .create_rl_run(&cfg("omni:om_arena_n", &["builtin_arena_chase", "builtin_breakout_rally"]))
-            .unwrap_err();
-        assert_eq!(mixed.code, "invalid_config");
-
-        // Duplicate env_ids must be rejected.
-        let dup = api
-            .create_rl_run(&cfg("omni:om_arena_n", &["builtin_arena_chase", "builtin_arena_chase"]))
-            .unwrap_err();
-        assert_eq!(dup.code, "invalid_config");
-
-        // Base model with explicit 3-way discrete action space rejects 5-way env.
-        let mismatch_base =
-            api.create_rl_run(&cfg("world:wm_breakout", &["builtin_arena_chase"])).unwrap_err();
-        assert_eq!(mismatch_base.code, "invalid_config");
-
-        // Base model with explicit continuous action space rejects discrete env.
-        let mismatch_cont = api.create_rl_run(&cfg("world:wm_drive", &["builtin_arena_chase"])).unwrap_err();
-        assert_eq!(mismatch_cont.code, "invalid_config");
-
-        // Same-arity discrete spaces with different/reordered names must be rejected (full equality).
         let up_down_env = api
             .generate_rl_envs(&GenerateRlEnvsRequest {
                 agent: LabelAgentId::Codex,
@@ -427,21 +379,26 @@ mod tests {
             .unwrap()
             .envs
             .remove(0);
-        // `world:wm_breakout` declares ["stay", "left", "right"] != ["stay", "up", "down"].
-        let mismatch_names =
-            api.create_rl_run(&cfg("world:wm_breakout", &[up_down_env.id.as_str()])).unwrap_err();
-        assert_eq!(mismatch_names.code, "invalid_config");
-        // Mixing `builtin_breakout_rally` (["stay", "left", "right"]) with ["stay", "up", "down"].
-        let mismatch_env_names = api
-            .create_rl_run(&cfg("detect:m_44c0", &["builtin_breakout_rally", up_down_env.id.as_str()]))
-            .unwrap_err();
-        assert_eq!(mismatch_env_names.code, "invalid_config");
-
-        // Compatible multi-env selection succeeds.
-        assert!(
-            api.create_rl_run(&cfg("omni:om_arena_n", &["builtin_arena_chase", "rlenv_evasion_01"])).is_ok()
-        );
-        // Base model with no explicit action space (detector) accepts any consistent env space.
-        assert!(api.create_rl_run(&cfg("detect:m_44c0", &["builtin_breakout_rally"])).is_ok());
+        // Mixing arities, duplicates, mismatched base spaces, or same-arity reordered names fail.
+        for (base, envs) in [
+            ("omni:om_arena_n", &["builtin_arena_chase", "builtin_breakout_rally"][..]),
+            ("omni:om_arena_n", &["builtin_arena_chase", "builtin_arena_chase"]),
+            ("world:wm_breakout", &["builtin_arena_chase"]),
+            ("world:wm_drive", &["builtin_arena_chase"]),
+            ("world:wm_breakout", &[up_down_env.id.as_str()]),
+            ("detect:m_44c0", &["builtin_breakout_rally", up_down_env.id.as_str()]),
+        ] {
+            assert_eq!(
+                api.create_rl_run(&cfg(base, envs)).unwrap_err().code,
+                "invalid_config",
+                "{base} {envs:?}"
+            );
+        }
+        for (base, envs) in [
+            ("omni:om_arena_n", &["builtin_arena_chase", "rlenv_evasion_01"][..]),
+            ("detect:m_44c0", &["builtin_breakout_rally"]),
+        ] {
+            assert!(api.create_rl_run(&cfg(base, envs)).is_ok(), "{base} {envs:?}");
+        }
     }
 }

@@ -50,11 +50,9 @@ struct EntrySkill {
 }
 
 impl EntrySkill {
-    const fn new(map: f32, fragility: f32, ece: f32, iou: f32, self_recall: f32) -> Self {
-        Self { map, fragility, ece, iou, self_recall }
-    }
-    const fn from_arr([map, fragility, ece, iou, self_recall]: [f32; 5]) -> Self {
-        Self { map, fragility, ece, iou, self_recall }
+    crate::impl_fns! {
+        fn new(map: f32, fragility: f32, ece: f32, iou: f32, self_recall: f32) -> Self => Self { map, fragility, ece, iou, self_recall };
+        fn from_arr([map, fragility, ece, iou, self_recall]: [f32; 5]) -> Self => Self { map, fragility, ece, iou, self_recall };
     }
 }
 
@@ -284,23 +282,9 @@ fn validate_bench_text<'a>(name: &'a str, desc: &str) -> ApiResult<&'a str> {
     Ok(name)
 }
 
-fn scale_boxes(boxes: &[BBox], k: f32, ox: f32, oy: f32) -> Vec<BBox> {
-    boxes
-        .iter()
-        .map(|b| BBox {
-            class: b.class,
-            x1: ox + b.x1 * k,
-            y1: oy + b.y1 * k,
-            x2: ox + b.x2 * k,
-            y2: oy + b.y2 * k,
-        })
-        .collect()
-}
-
-fn distance_boxes(boxes: &[BBox], w: u32, h: u32, severity: u8) -> Vec<BBox> {
-    const SCALES: [f32; 5] = [0.8, 0.65, 0.5, 0.375, 0.25];
-    let k = SCALES[(severity.saturating_sub(1) as usize).min(4)];
-    scale_boxes(boxes, k, w as f32 * (1.0 - k) * 0.5, h as f32 * (1.0 - k) * 0.5)
+crate::impl_fns! {
+    fn scale_boxes(boxes: &[BBox], k: f32, ox: f32, oy: f32) -> Vec<BBox> => boxes.iter().map(|b| BBox { class: b.class, x1: ox + b.x1 * k, y1: oy + b.y1 * k, x2: ox + b.x2 * k, y2: oy + b.y2 * k }).collect();
+    fn distance_boxes(boxes: &[BBox], w: u32, h: u32, severity: u8) -> Vec<BBox> => { const SCALES: [f32; 5] = [0.8, 0.65, 0.5, 0.375, 0.25]; let k = SCALES[(severity.saturating_sub(1) as usize).min(4)]; scale_boxes(boxes, k, w as f32 * (1.0 - k) * 0.5, h as f32 * (1.0 - k) * 0.5) };
 }
 
 fn parse_cond_query(q: Option<(&str, u8)>) -> ApiResult<Option<(Condition, u8)>> {

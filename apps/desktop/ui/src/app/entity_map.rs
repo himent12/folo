@@ -22,16 +22,14 @@ use crate::{App, AppContext, Context};
 pub struct EntityId(pub(crate) u64);
 
 impl EntityId {
-    /// The id as a number (stable for the process).
-    pub fn as_u64(self) -> u64 {
-        self.0
+    crate::impl_fns! {
+        /// The id as a number (stable for the process).
+        pub fn as_u64(self) -> u64 => self.0;
     }
 }
 
 impl fmt::Display for EntityId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => write!(f, "{}", self.0); }
 }
 
 #[derive(Default)]
@@ -132,9 +130,7 @@ fn double_lease_panic<T>(operation: &str) -> ! {
 }
 
 impl<T: 'static> Lease<T> {
-    pub(crate) fn state_mut(&mut self) -> &mut T {
-        self.entity.as_mut().and_then(|s| s.downcast_mut::<T>()).expect("entity state type")
-    }
+    crate::impl_fns! { pub(crate) fn state_mut(&mut self) -> &mut T => self.entity.as_mut().and_then(|s| s.downcast_mut::<T>()).expect("entity state type"); }
 }
 
 /// A strong, type-erased entity handle.
@@ -218,9 +214,7 @@ impl<T: 'static> Entity<T> {
 }
 
 impl<T> Clone for Entity<T> {
-    fn clone(&self) -> Self {
-        Entity { any_entity: self.any_entity.clone(), entity_type: PhantomData }
-    }
+    crate::impl_fns! { fn clone(&self) -> Self => Entity { any_entity: self.any_entity.clone(), entity_type: PhantomData }; }
 }
 
 macro_rules! impl_entity_id_traits {
@@ -328,9 +322,7 @@ impl<T: 'static> WeakEntity<T> {
 }
 
 impl<T> Clone for WeakEntity<T> {
-    fn clone(&self) -> Self {
-        WeakEntity { any_entity: self.any_entity.clone(), entity_type: PhantomData }
-    }
+    crate::impl_fns! { fn clone(&self) -> Self => WeakEntity { any_entity: self.any_entity.clone(), entity_type: PhantomData }; }
 }
 
 /// Flattens `Result<Result<T>>` and `Result<T>` to `Result<T>` (GPUI's `Flatten`).
@@ -340,13 +332,9 @@ pub trait Flatten<T> {
 }
 
 impl<T> Flatten<T> for anyhow::Result<anyhow::Result<T>> {
-    fn flatten(self) -> anyhow::Result<T> {
-        self?
-    }
+    crate::impl_fns! { fn flatten(self) -> anyhow::Result<T> => self?; }
 }
 
 impl<T> Flatten<T> for anyhow::Result<T> {
-    fn flatten(self) -> anyhow::Result<T> {
-        self
-    }
+    crate::impl_fns! { fn flatten(self) -> anyhow::Result<T> => self; }
 }

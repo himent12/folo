@@ -332,15 +332,11 @@ impl IDWritePixelSnapping_Impl for TextRenderer_Impl {
     crate::impl_fns! {
         fn IsPixelSnappingDisabled(&self, _: *const c_void) -> ::windows::core::Result<BOOL> => Ok(BOOL(0));
         fn GetPixelsPerDip(&self, _: *const c_void) -> ::windows::core::Result<f32> => Ok(1.0);
-    }
-    fn GetCurrentTransform(
-        &self,
-        _: *const c_void,
-        transform: *mut DWRITE_MATRIX,
-    ) -> ::windows::core::Result<()> {
-        // SAFETY: DirectWrite passes a valid out pointer.
-        unsafe { *transform = scale_transform(1.0) };
-        Ok(())
+        fn GetCurrentTransform(&self, _: *const c_void, transform: *mut DWRITE_MATRIX) -> ::windows::core::Result<()> => {
+            // SAFETY: DirectWrite passes a valid out pointer.
+            unsafe { *transform = scale_transform(1.0) };
+            Ok(())
+        };
     }
 }
 
@@ -554,31 +550,27 @@ mod tests {
 
     #[test]
     fn clusters_utf16_layers_and_unpremultiply() {
-        assert_eq!(visual_clusters(&[0], 1, false), [(0, 0, 1)]);
-        assert_eq!(visual_clusters(&[0, 1, 2], 3, false), [(0, 0, 1), (1, 1, 2), (2, 2, 3)]);
-        assert_eq!(
-            visual_clusters(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4], 5, false),
-            [(0, 0, 4), (11, 4, 5)]
-        );
-        assert_eq!(visual_clusters(&[0, 0, 0, 0, 0], 1, false), [(0, 0, 1)]);
+        type ClusterCase<'a> = (&'a [u16], usize, bool, &'a [(usize, usize, usize)]);
+        #[rustfmt::skip]
+        let cases: &[ClusterCase<'_>] = &[
+            (&[0], 1, false, &[(0, 0, 1)]),
+            (&[0, 1, 2], 3, false, &[(0, 0, 1), (1, 1, 2), (2, 2, 3)]),
+            (&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4], 5, false, &[(0, 0, 4), (11, 4, 5)]),
+            (&[0, 0, 0, 0, 0], 1, false, &[(0, 0, 1)]),
+            (&[0, 1, 2], 3, true, &[(2, 2, 3), (1, 1, 2), (0, 0, 1)]),
+            (&[0, 0, 2], 3, true, &[(2, 2, 3), (0, 0, 2)]),
+            (&[0, 0], 1, true, &[(0, 0, 1)]),
+        ];
+        for &(map, count, rtl, want) in cases {
+            assert_eq!(visual_clusters(map, count, rtl), want);
+        }
 
         let text = "a·é😀b";
         let mut conv = StringIndexConverter::new(text);
-        let seen: Vec<_> = [0, 1, 2, 3, 5]
-            .into_iter()
-            .map(|t| {
-                conv.advance_to_utf16_ix(t);
-                conv.utf8_ix
-            })
-            .collect();
-        assert_eq!(seen, [0, 1, 3, 5, 9]);
-        for (target, want) in [(6, text.len()), (2, 3), (0, 0)] {
+        for (target, want) in [(0, 0), (1, 1), (2, 3), (3, 5), (5, 9), (6, text.len()), (2, 3), (0, 0)] {
             conv.advance_to_utf16_ix(target);
             assert_eq!(conv.utf8_ix, want);
         }
-        assert_eq!(visual_clusters(&[0, 1, 2], 3, true), vec![(2, 2, 3), (1, 1, 2), (0, 0, 1)]);
-        assert_eq!(visual_clusters(&[0, 0, 2], 3, true), vec![(2, 2, 3), (0, 0, 2)]);
-        assert_eq!(visual_clusters(&[0, 0], 1, true), vec![(0, 0, 1)]);
 
         let blend = GlyphBlend::new([0.; 4], 0.);
         let mut target = vec![0u8; 8];

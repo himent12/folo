@@ -210,9 +210,8 @@ mod tests {
     use super::*;
     use crate::store::Load;
 
-    fn val_img(id: &str, file: &str, split: Split, n: usize) -> ImageInfo {
-        let b = crate::api::BBox { class: 0, x1: 10., y1: 10., x2: 50., y2: 50. };
-        ImageInfo { id: id.into(), file: file.into(), split, width: 640, height: 480, boxes: vec![b; n] }
+    crate::impl_fns! {
+        fn val_img(id: &str, file: &str, split: Split, n: usize) -> ImageInfo => ImageInfo { id: id.into(), file: file.into(), split, width: 640, height: 480, boxes: vec![crate::api::BBox { class: 0, x1: 10., y1: 10., x2: 50., y2: 50. }; n] };
     }
 
     #[test]

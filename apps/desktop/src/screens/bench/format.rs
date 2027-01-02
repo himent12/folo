@@ -5,17 +5,8 @@ use crate::app::FoloApp;
 use crate::ui::*;
 use folo_bench::score::CALIBRATION_FLOOR;
 
-fn axis_labels(a: BenchAxis) -> (&'static str, &'static str, &'static str) {
-    match a {
-        BenchAxis::Accuracy => ("Accuracy", "Acc.", "Accuracy"),
-        BenchAxis::Robustness => ("Robust.", "Rob.", "Robustness"),
-        BenchAxis::SelfLabeling => ("Self-label", "Self", "Self-labeling"),
-        BenchAxis::Calibration => ("Calib.", "Cal.", "Calibration"),
-        BenchAxis::Localization => ("Local.", "Loc.", "Localization"),
-    }
-}
-
 crate::impl_fns! {
+    fn axis_labels(a: BenchAxis) -> (&'static str, &'static str, &'static str) => match a { BenchAxis::Accuracy => ("Accuracy", "Acc.", "Accuracy"), BenchAxis::Robustness => ("Robust.", "Rob.", "Robustness"), BenchAxis::SelfLabeling => ("Self-label", "Self", "Self-labeling"), BenchAxis::Calibration => ("Calib.", "Cal.", "Calibration"), BenchAxis::Localization => ("Local.", "Loc.", "Localization") };
     /// An axis's short name, as the leaderboard heads its column.
     pub fn axis_short(a: BenchAxis) -> &'static str => axis_labels(a).0;
     /// An axis's compact label for narrow leaderboard widths so all five axes and actions stay visible.

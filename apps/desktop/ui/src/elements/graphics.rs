@@ -28,9 +28,7 @@ pub struct Canvas<T> {
 }
 
 impl<T> Styled for Canvas<T> {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
+    crate::impl_fns! { fn style(&mut self) -> &mut StyleRefinement => &mut self.style; }
 }
 
 impl_simple_element!(
@@ -48,9 +46,9 @@ impl_simple_element!(
     }
 );
 
-/// A new SVG element (give it `.path(..)` and a size).
-pub fn svg() -> Svg {
-    Svg { interactivity: Interactivity::default(), path: None }
+crate::impl_fns! {
+    /// A new SVG element (give it `.path(..)` and a size).
+    pub fn svg() -> Svg => Svg { interactivity: Interactivity::default(), path: None };
 }
 
 /// An SVG icon.
@@ -60,10 +58,9 @@ pub struct Svg {
 }
 
 impl Svg {
-    /// Sets the asset path (`"icons/logo-mark.svg"`).
-    pub fn path(mut self, path: impl Into<SharedString>) -> Self {
-        self.path = Some(path.into());
-        self
+    crate::impl_fns! {
+        /// Sets the asset path (`"icons/logo-mark.svg"`).
+        pub fn path(mut self, path: impl Into<SharedString>) -> Self => { self.path = Some(path.into()); self };
     }
 }
 

@@ -295,18 +295,11 @@ pub struct WinitWindow {
 }
 
 impl WinitWindow {
-    pub(crate) fn downgrade(&self) -> Weak<WindowInner> {
-        Rc::downgrade(&self.inner)
-    }
+    crate::impl_fns! { pub(crate) fn downgrade(&self) -> Weak<WindowInner> => Rc::downgrade(&self.inner); }
 }
 
 impl Drop for WinitWindow {
-    fn drop(&mut self) {
-        self.inner.state.borrow_mut().closed = true;
-        if let Some(cb) = self.inner.on_closed.take() {
-            cb();
-        }
-    }
+    crate::impl_fns! { fn drop(&mut self) => { self.inner.state.borrow_mut().closed = true; if let Some(cb) = self.inner.on_closed.take() { cb(); } }; }
 }
 
 #[rustfmt::skip]
@@ -358,9 +351,4 @@ impl PlatformWindow for WinitWindow {
     fn update_ime_position(&self, bounds: Bounds<Pixels>) { self.inner.set_ime_area(bounds); }
 }
 
-pub(crate) fn appearance(theme: Option<Theme>) -> WindowAppearance {
-    match theme {
-        Some(Theme::Dark) => WindowAppearance::Dark,
-        _ => WindowAppearance::Light,
-    }
-}
+crate::impl_fns! { pub(crate) fn appearance(theme: Option<Theme>) -> WindowAppearance => match theme { Some(Theme::Dark) => WindowAppearance::Dark, _ => WindowAppearance::Light }; }

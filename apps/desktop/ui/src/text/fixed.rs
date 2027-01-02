@@ -22,14 +22,14 @@ pub struct FixedTextSystem {
 }
 
 impl FixedTextSystem {
-    /// A fixed text system with no fonts resolved yet.
-    pub fn new() -> Self {
-        Self::default()
+    crate::impl_fns! {
+        /// A fixed text system with no fonts resolved yet.
+        pub fn new() -> Self => Self::default();
     }
 }
 
-fn is_blank(id: GlyphId) -> bool {
-    char::from_u32(id.0).is_none_or(|c| c.is_whitespace() || c.is_control())
+crate::impl_fns! {
+    fn is_blank(id: GlyphId) -> bool => char::from_u32(id.0).is_none_or(|c| c.is_whitespace() || c.is_control());
 }
 
 impl PlatformTextSystem for FixedTextSystem {

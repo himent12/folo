@@ -19,18 +19,13 @@ pub struct StyledText {
 }
 
 impl StyledText {
-    /// Text in the inherited style.
-    pub fn new(text: impl Into<SharedString>) -> Self {
-        StyledText { text: text.into(), runs: None, layout: TextLayout::default() }
-    }
-    /// Sets the runs (their lengths must sum to the text's byte length).
-    pub fn with_runs(mut self, runs: Vec<TextRun>) -> Self {
-        self.runs = Some(runs);
-        self
-    }
-    /// The layout of this element (its lines once measured).
-    pub fn layout(&self) -> &TextLayout {
-        &self.layout
+    crate::impl_fns! {
+        /// Text in the inherited style.
+        pub fn new(text: impl Into<SharedString>) -> Self => StyledText { text: text.into(), runs: None, layout: TextLayout::default() };
+        /// Sets the runs (their lengths must sum to the text's byte length).
+        pub fn with_runs(mut self, runs: Vec<TextRun>) -> Self => { self.runs = Some(runs); self };
+        /// The layout of this element (its lines once measured).
+        pub fn layout(&self) -> &TextLayout => &self.layout;
     }
 }
 
@@ -56,9 +51,14 @@ pub(crate) struct TextLayoutInner {
 }
 
 impl TextLayout {
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
-        self.0.borrow_mut().as_mut().unwrap_or_else(|| panic!("text {text:?} was not measured")).bounds =
-            Some(bounds);
+    crate::impl_fns! {
+        fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) => self.0.borrow_mut().as_mut().unwrap_or_else(|| panic!("text {text:?} was not measured")).bounds = Some(bounds);
+        /// The bounds the text was prepainted at, if it was.
+        pub fn bounds(&self) -> Option<Bounds<Pixels>> => self.0.borrow().as_ref().and_then(|s| s.bounds);
+        /// The line height the text was measured with, if it was.
+        pub fn line_height(&self) -> Option<Pixels> => self.0.borrow().as_ref().map(|s| s.line_height);
+        /// How many visual lines the text wrapped into (0 before it is measured).
+        pub fn line_count(&self) -> usize => self.0.borrow().as_ref().map_or(0, |s| s.lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum());
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -66,19 +66,6 @@ impl TextLayout {
         let state = state.as_ref().unwrap_or_else(|| panic!("text {text:?} was not measured"));
         let bounds = state.bounds.unwrap_or_else(|| panic!("text {text:?} was not prepainted"));
         paint_text_lines(state, bounds, window, cx);
-    }
-
-    /// The bounds the text was prepainted at, if it was.
-    pub fn bounds(&self) -> Option<Bounds<Pixels>> {
-        self.0.borrow().as_ref().and_then(|s| s.bounds)
-    }
-    /// The line height the text was measured with, if it was.
-    pub fn line_height(&self) -> Option<Pixels> {
-        self.0.borrow().as_ref().map(|s| s.line_height)
-    }
-    /// How many visual lines the text wrapped into (0 before it is measured).
-    pub fn line_count(&self) -> usize {
-        self.0.borrow().as_ref().map_or(0, |s| s.lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum())
     }
 }
 
@@ -269,7 +256,5 @@ impl_simple_element!(
 
 impl IntoElement for String {
     type Element = SharedString;
-    fn into_element(self) -> Self::Element {
-        self.into()
-    }
+    crate::impl_fns! { fn into_element(self) -> Self::Element => self.into(); }
 }

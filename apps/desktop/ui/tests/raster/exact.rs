@@ -8,54 +8,16 @@ use std::sync::Arc;
 const W: u32 = 128;
 const H: u32 = 96;
 
-fn full() -> Bounds<ScaledPixels> {
-    rect(0., 0., W as f32, H as f32)
-}
-fn quad(b: Bounds<ScaledPixels>, bg: impl Into<Background>) -> Quad {
-    plain_quad(b, full(), bg)
-}
-fn ch(p: u32) -> [i32; 3] {
-    [(p >> 16 & 0xff) as i32, (p >> 8 & 0xff) as i32, (p & 0xff) as i32]
-}
-
-fn render(prims: impl IntoIterator<Item = Primitive>, blend: GlyphBlend) -> Framebuffer {
-    let mut fb = Framebuffer::new(W, H);
-    Renderer::with_threads(1).render(&scene_of(prims), blend, &mut fb);
-    fb
-}
-fn render_id(prims: impl IntoIterator<Item = Primitive>) -> Framebuffer {
-    render(prims, GlyphBlend::IDENTITY)
-}
-fn render_quads(qs: impl IntoIterator<Item = Quad>) -> Framebuffer {
-    render_id(qs.into_iter().map(Primitive::Quad))
-}
-
-fn near(p: u32, want: [f32; 3], what: &str) {
-    let got = ch(p);
-    for i in 0..3 {
-        assert!((got[i] as f32 - want[i]).abs() <= 1.0, "{what}: got {got:?}, want {want:?}");
-    }
-}
-
-fn img_prim_clip(
-    bounds: Bounds<ScaledPixels>,
-    clip: Bounds<ScaledPixels>,
-    image: Arc<RenderImage>,
-    r: f32,
-    opacity: f32,
-) -> Primitive {
-    Primitive::Image(Image {
-        bounds,
-        clip,
-        corner_radii: Corners::all(sp(r)),
-        image,
-        frame: 0,
-        grayscale: false,
-        opacity,
-    })
-}
-fn img_prim(bounds: Bounds<ScaledPixels>, image: Arc<RenderImage>, r: f32, opacity: f32) -> Primitive {
-    img_prim_clip(bounds, full(), image, r, opacity)
+folo_ui::impl_fns! {
+    fn full() -> Bounds<ScaledPixels> => rect(0., 0., W as f32, H as f32);
+    fn quad(b: Bounds<ScaledPixels>, bg: impl Into<Background>) -> Quad => plain_quad(b, full(), bg);
+    fn ch(p: u32) -> [i32; 3] => [(p >> 16 & 0xff) as i32, (p >> 8 & 0xff) as i32, (p & 0xff) as i32];
+    fn render(prims: impl IntoIterator<Item = Primitive>, blend: GlyphBlend) -> Framebuffer => { let mut fb = Framebuffer::new(W, H); Renderer::with_threads(1).render(&scene_of(prims), blend, &mut fb); fb };
+    fn render_id(prims: impl IntoIterator<Item = Primitive>) -> Framebuffer => render(prims, GlyphBlend::IDENTITY);
+    fn render_quads(qs: impl IntoIterator<Item = Quad>) -> Framebuffer => render_id(qs.into_iter().map(Primitive::Quad));
+    fn near(p: u32, want: [f32; 3], what: &str) => { let got = ch(p); for i in 0..3 { assert!((got[i] as f32 - want[i]).abs() <= 1.0, "{what}: got {got:?}, want {want:?}"); } };
+    fn img_prim_clip(bounds: Bounds<ScaledPixels>, clip: Bounds<ScaledPixels>, image: Arc<RenderImage>, r: f32, opacity: f32) -> Primitive => Primitive::Image(Image { bounds, clip, corner_radii: Corners::all(sp(r)), image, frame: 0, grayscale: false, opacity });
+    fn img_prim(bounds: Bounds<ScaledPixels>, image: Arc<RenderImage>, r: f32, opacity: f32) -> Primitive => img_prim_clip(bounds, full(), image, r, opacity);
 }
 
 #[test]

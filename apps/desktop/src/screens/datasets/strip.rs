@@ -173,11 +173,10 @@ impl FoloApp {
     }
 }
 
-fn broken_tip() -> String {
-    format!(
-        "{} File checks count issues across all images and labels. Click to copy the check command.",
-        super::health::BROKEN_LABELS_DETAIL
-    )
+crate::impl_fns! {
+    fn broken_tip() -> String => format!("{} File checks count issues across all images and labels. Click to copy the check command.", super::health::BROKEN_LABELS_DETAIL);
+    fn severity_detail(t: &Theme, c: &crate::api::IssueCounts) -> Div => div().wrap_gaps(4., 2.).min_w_0().child_if(c.error > 0, || sm_tnum(t.danger_text, counted(c.error, "error", "errors")).nw()).child_if(c.error > 0 && c.warning > 0, || sm(t.text_tertiary, "·")).child_if(c.warning > 0, || sm_tnum(t.warning_text, counted(c.warning, "warning", "warnings")).nw());
+    fn copy_cmd(t: &Theme, label: &'static str) -> Div => hstack(4.).min_w_0().pair(sm(t.text_secondary, label).min_w_0().ellipsis(), unshrunk(icon("icons/copy.svg", 12., t.text_secondary)));
 }
 
 fn check_command(path: &str) -> (String, String) {
@@ -191,23 +190,6 @@ fn check_command(path: &str) -> (String, String) {
             format!("Replace <dataset> with this path, quoted for your shell, then run it: {path}"),
         ),
     }
-}
-
-fn severity_detail(t: &Theme, c: &crate::api::IssueCounts) -> Div {
-    let n = |k: u64, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
-    div()
-        .wrap_gaps(4., 2.)
-        .min_w_0()
-        .child_if(c.error > 0, || sm_tnum(t.danger_text, n(c.error, "error", "errors")).nw())
-        .child_if(c.error > 0 && c.warning > 0, || sm(t.text_tertiary, "·"))
-        .child_if(c.warning > 0, || sm_tnum(t.warning_text, n(c.warning, "warning", "warnings")).nw())
-}
-
-fn copy_cmd(t: &Theme, label: &'static str) -> Div {
-    hstack(4.).min_w_0().pair(
-        sm(t.text_secondary, label).min_w_0().ellipsis(),
-        unshrunk(icon("icons/copy.svg", 12., t.text_secondary)),
-    )
 }
 
 #[cfg(test)]

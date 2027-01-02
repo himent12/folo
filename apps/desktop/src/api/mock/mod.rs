@@ -105,6 +105,8 @@ crate::impl_fns! {
     fn find_run<'a>(runs: &'a [RunFixture], id: &str) -> ApiResult<&'a RunFixture> => runs.iter().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")));
     fn find_run_mut<'a>(runs: &'a mut [RunFixture], id: &str) -> ApiResult<&'a mut RunFixture> => runs.iter_mut().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")));
     fn unreachable_err() -> ApiError => err("server_unreachable", "Could not reach folo serve at 127.0.0.1:7878");
+    fn hist_bin(edges: &[f64], value: f64) -> usize => edges.windows(2).position(|w| value >= w[0] && value < w[1]).unwrap_or(edges.len() - 2);
+    fn model_hw(id: &str, arch: Arch, sz: u32) -> (u64, f64, u64) => match (id, arch, sz) { ("m_7c12", _, _) => (1_980_992, 3.5, 4_000_000), ("m_31ab", _, _) => (2_630_000, 6.6, 2_700_000), (_, Arch::S, _) => (9_420_000, 21.5, 18_900_000), (_, _, 320) => (2_630_000, 1.7, 5_400_000), _ => (2_630_000, 6.6, 5_400_000) };
 }
 
 /// Scales `(w, h)` down to fit within `thumb` on the longest edge; returns `(w, h, scale)`.
@@ -177,10 +179,6 @@ pub(in crate::api) struct DatasetFixture {
     pub(in crate::api) max_objects: u32,
     pub(in crate::api) small: bool,
     pub(in crate::api) images: Vec<ImageInfo>,
-}
-
-fn hist_bin(edges: &[f64], value: f64) -> usize {
-    edges.windows(2).position(|w| value >= w[0] && value < w[1]).unwrap_or(edges.len() - 2)
 }
 
 impl DatasetFixture {
@@ -257,13 +255,8 @@ impl DatasetFixture {
         Self { ds, seed, max_objects, small, images }
     }
 
-    pub(super) fn scene(&self, index: u32) -> Scene {
-        Scene::generate(
-            self.seed ^ (index as u64).wrapping_mul(0x9E37),
-            self.ds.classes.len() as u32,
-            self.max_objects,
-            self.small,
-        )
+    crate::impl_fns! {
+        pub(super) fn scene(&self, index: u32) -> Scene => Scene::generate(self.seed ^ (index as u64).wrapping_mul(0x9E37), self.ds.classes.len() as u32, self.max_objects, self.small);
     }
 }
 
@@ -364,16 +357,6 @@ impl RunSpec {
             swarm_size: 1,
         });
         self
-    }
-}
-
-fn model_hw(id: &str, arch: Arch, sz: u32) -> (u64, f64, u64) {
-    match (id, arch, sz) {
-        ("m_7c12", _, _) => (1_980_992, 3.5, 4_000_000),
-        ("m_31ab", _, _) => (2_630_000, 6.6, 2_700_000),
-        (_, Arch::S, _) => (9_420_000, 21.5, 18_900_000),
-        (_, _, 320) => (2_630_000, 1.7, 5_400_000),
-        _ => (2_630_000, 6.6, 5_400_000),
     }
 }
 
@@ -783,21 +766,17 @@ impl MockBackend {
     /// Override or clear the mock's canonical architecture for a model (and its linked run).
     pub fn with_model_arch(self, id: &str, arch: Option<&str>) -> Self {
         let run_id = self.models.iter().find(|m| m.id == id).and_then(|m| m.run_id.clone());
-        let mut models = self.model_archs.lock().unwrap();
-        let mut runs = self.run_archs.lock().unwrap();
-        match arch {
-            Some(a) => {
-                models.insert(id.into(), a.into());
-                if let Some(rid) = run_id {
-                    runs.insert(rid, a.into());
-                }
+        let (mut models, mut runs) = (self.model_archs.lock().unwrap(), self.run_archs.lock().unwrap());
+        let set = |map: &mut HashMap<String, String>, k: &str| {
+            if let Some(a) = arch {
+                map.insert(k.into(), a.into());
+            } else {
+                map.remove(k);
             }
-            None => {
-                models.remove(id);
-                if let Some(rid) = run_id {
-                    runs.remove(&rid);
-                }
-            }
+        };
+        set(&mut models, id);
+        if let Some(rid) = run_id {
+            set(&mut runs, &rid);
         }
         drop((models, runs));
         self

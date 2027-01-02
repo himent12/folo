@@ -26,22 +26,15 @@ macro_rules! with_stack {
 type ElementStateSlot = (ElementStateKey, Box<dyn Any>);
 
 impl Window {
-    /// Runs `f` with `mask` intersected into the content mask (`None` leaves it as is).
-    pub fn with_content_mask<R>(
-        &mut self,
-        mask: Option<ContentMask<Pixels>>,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        let Some(mask) = mask else { return f(self) };
-        let mask = mask.intersect(&self.content_mask());
-        with_stack!(self.content_mask_stack, mask, f)
-    }
-
     crate::impl_fns! {
+        /// Runs `f` with `mask` intersected into the content mask (`None` leaves it as is).
+        pub fn with_content_mask<R>(&mut self, mask: Option<ContentMask<Pixels>>, f: impl FnOnce(&mut Self) -> R) -> R => match mask { Some(mask) => { let mask = mask.intersect(&self.content_mask()); with_stack!(self.content_mask_stack, mask, f) } None => f(self) };
         /// The current content mask (the whole viewport at the root).
         pub fn content_mask(&self) -> ContentMask<Pixels> => self.content_mask_stack.last().cloned().unwrap_or_else(|| ContentMask { bounds: Bounds { origin: Point::default(), size: self.viewport_size } });
         /// Runs `f` with `style` refining the text style (`None` leaves it as is).
         pub fn with_text_style[F: FnOnce(&mut Self) -> R, R](&mut self, style: Option<TextStyleRefinement>, f: F) -> R => self.with_text_style_ref(style.as_ref(), f);
+        /// Runs `f` with a borrowed `TextStyleRefinement` refining the current resolved text style.
+        pub(crate) fn with_text_style_ref[F: FnOnce(&mut Self) -> R, R](&mut self, style: Option<&TextStyleRefinement>, f: F) -> R => match style { Some(style) => { let mut resolved = self.text_style(); resolved.refine(style); with_stack!(self.text_style_stack, resolved, f) } None => f(self) };
         /// The text style in effect (the default refined by every pushed refinement).
         pub fn text_style(&self) -> TextStyle => self.text_style_stack.last().cloned().unwrap_or_default();
         pub(crate) fn text_style_ref(&self) -> Option<&TextStyle> => self.text_style_stack.last();
@@ -53,18 +46,8 @@ impl Window {
         pub fn with_absolute_element_offset<R>(&mut self, offset: Point<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R => with_stack!(self.element_offset_stack, offset, f);
         /// Runs `f` with `id` pushed on the id path.
         pub fn with_id<R>(&mut self, id: impl Into<ElementId>, f: impl FnOnce(&mut Self) -> R) -> R => with_stack!(self.element_id_stack, id.into(), f);
-    }
-
-    /// Runs `f` with a borrowed `TextStyleRefinement` refining the current resolved text style.
-    pub(crate) fn with_text_style_ref<F: FnOnce(&mut Self) -> R, R>(
-        &mut self,
-        style: Option<&TextStyleRefinement>,
-        f: F,
-    ) -> R {
-        let Some(style) = style else { return f(self) };
-        let mut resolved = self.text_style();
-        resolved.refine(style);
-        with_stack!(self.text_style_stack, resolved, f)
+        /// Runs `f` with `element_id` pushed on the id path, giving it the element's global id.
+        pub fn with_global_id<R>(&mut self, element_id: ElementId, f: impl FnOnce(&GlobalElementId, &mut Self) -> R) -> R => with_stack!(self.element_id_stack, element_id, |w: &mut Self| { let global_id = w.intern_global_id(); f(&global_id, w) });
     }
 
     /// Runs `f` with colours painted at `opacity` times the current element opacity.
@@ -103,18 +86,6 @@ impl Window {
         let created = GlobalElementId::from_parts(path, hash);
         self.next_frame.element_ids.entry(hash).or_default().push(created.clone());
         created
-    }
-
-    /// Runs `f` with `element_id` pushed on the id path, giving it the element's global id.
-    pub fn with_global_id<R>(
-        &mut self,
-        element_id: ElementId,
-        f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
-    ) -> R {
-        with_stack!(self.element_id_stack, element_id, |w: &mut Self| {
-            let global_id = w.intern_global_id();
-            f(&global_id, w)
-        })
     }
 
     fn take_element_state<S: 'static>(
@@ -237,6 +208,11 @@ impl Window {
         pub fn prevent_default(&mut self) => self.default_prevented = true;
         /// Whether `prevent_default` was called for the event being dispatched.
         pub fn default_prevented(&self) -> bool => self.default_prevented;
+        /// Records `input_handler` for the focused element's `focus_handle`.
+        pub fn handle_input(&mut self, focus_handle: &FocusHandle, input_handler: impl InputHandler, _cx: &App) => if focus_handle.is_focused(self) { self.next_frame.input_handlers.push(Some(InputHandlerSlot { focus_id: focus_handle.id, handler: Box::new(input_handler) })); };
+        /// Makes the current dispatch node track `focus_handle` (prepaint: the focus path).
+        pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _cx: &App) => { if focus_handle.is_focused(self) { self.next_frame.focus = Some(focus_handle.id); } self.next_frame.dispatch_tree.set_focus_id(focus_handle.id); };
+        pub(crate) fn insert_tab_stop(&mut self, focus_handle: &FocusHandle) => { let (tab_index, tab_stop) = focus_handle.tab_stop_config(); self.next_frame.dispatch_tree.insert_tab_stop(focus_handle.id, tab_index, tab_stop); };
     }
 
     pub(crate) fn set_tooltip_for(
@@ -289,15 +265,6 @@ impl Window {
         ));
     }
 
-    /// Records `input_handler` for the focused element's `focus_handle`.
-    pub fn handle_input(&mut self, focus_handle: &FocusHandle, input_handler: impl InputHandler, _cx: &App) {
-        if focus_handle.is_focused(self) {
-            self.next_frame
-                .input_handlers
-                .push(Some(InputHandlerSlot { focus_id: focus_handle.id, handler: Box::new(input_handler) }));
-        }
-    }
-
     /// Draws `element` after the main tree, at `absolute_offset`, above lower priorities.
     pub fn defer_draw(&mut self, element: AnyElement, absolute_offset: Point<Pixels>, priority: usize) {
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap_or_default();
@@ -309,18 +276,5 @@ impl Window {
             element: Some(element),
             absolute_offset,
         });
-    }
-
-    /// Makes the current dispatch node track `focus_handle` (prepaint: the focus path).
-    pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _cx: &App) {
-        if focus_handle.is_focused(self) {
-            self.next_frame.focus = Some(focus_handle.id);
-        }
-        self.next_frame.dispatch_tree.set_focus_id(focus_handle.id);
-    }
-
-    pub(crate) fn insert_tab_stop(&mut self, focus_handle: &FocusHandle) {
-        let (tab_index, tab_stop) = focus_handle.tab_stop_config();
-        self.next_frame.dispatch_tree.insert_tab_stop(focus_handle.id, tab_index, tab_stop);
     }
 }

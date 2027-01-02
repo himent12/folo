@@ -11,15 +11,19 @@ use ::windows::Win32::UI::WindowsAndMessaging::*;
 
 struct Imc(HWND, HIMC);
 impl Imc {
-    fn get(hwnd: HWND) -> Self {
-        // SAFETY: acquires our window's input context; released in Drop.
-        Self(hwnd, unsafe { ImmGetContext(hwnd) })
+    crate::impl_fns! {
+        fn get(hwnd: HWND) -> Self => Self(hwnd, unsafe {
+            // SAFETY: acquires our window's input context; released in Drop.
+            ImmGetContext(hwnd)
+        });
     }
 }
 impl Drop for Imc {
-    fn drop(&mut self) {
-        // SAFETY: releases the context acquired by `Imc::get`.
-        let _ = unsafe { ImmReleaseContext(self.0, self.1) };
+    crate::impl_fns! {
+        fn drop(&mut self) => {
+            // SAFETY: releases the context acquired by `Imc::get`.
+            let _ = unsafe { ImmReleaseContext(self.0, self.1) };
+        };
     }
 }
 
@@ -85,24 +89,10 @@ impl WindowInner {
         if sys { res.map(|_| 0) } else { Some(if res.is_some_and(|r| !r.propagate) { 0 } else { 1 }) }
     }
 
-    pub(crate) fn handle_char(&self, wparam: WPARAM) -> Option<isize> {
-        let text = parse_char(&mut self.state.borrow_mut(), wparam)?;
-        self.with_input_handler(|h| h.replace_text_in_range(None, &text));
-        Some(0)
-    }
-
-    pub(crate) fn handle_dead_char(&self, wparam: WPARAM) -> Option<isize> {
-        let ch = char::from_u32(wparam.0 as u32)?.to_string();
-        self.with_input_handler(|h| h.replace_and_mark_text_in_range(None, &ch, None));
-        None
-    }
-
-    pub(crate) fn handle_system_command(&self, wparam: WPARAM) -> Option<isize> {
-        if let Some(handled) = self.offscreen_system_command(wparam.0 as u32) {
-            return Some(handled);
-        }
-        (wparam.0 == SC_KEYMENU as usize && std::mem::take(&mut self.state.borrow_mut().system_key_handled))
-            .then_some(0)
+    crate::impl_fns! {
+        pub(crate) fn handle_char(&self, wparam: WPARAM) -> Option<isize> => { let text = parse_char(&mut self.state.borrow_mut(), wparam)?; self.with_input_handler(|h| h.replace_text_in_range(None, &text)); Some(0) };
+        pub(crate) fn handle_dead_char(&self, wparam: WPARAM) -> Option<isize> => { let ch = char::from_u32(wparam.0 as u32)?.to_string(); self.with_input_handler(|h| h.replace_and_mark_text_in_range(None, &ch, None)); None };
+        pub(crate) fn handle_system_command(&self, wparam: WPARAM) -> Option<isize> => self.offscreen_system_command(wparam.0 as u32).or_else(|| (wparam.0 == SC_KEYMENU as usize && std::mem::take(&mut self.state.borrow_mut().system_key_handled)).then_some(0));
     }
 
     fn caret_position(&self) -> Option<POINT> {
@@ -171,6 +161,19 @@ crate::impl_fns! {
     fn composition_ended_drops_text(marked: Option<std::ops::Range<usize>>) -> bool => marked.is_some_and(|r| !r.is_empty());
     pub(crate) fn position_ime(window: &WindowInner) => { window.handle_ime_position(window.hwnd); };
     pub(crate) fn current_modifiers() -> Modifiers => current_modifiers_with_altgr().0;
+    fn translate_message(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) => {
+        let msg = MSG { hwnd, message: WM_KEYDOWN, wParam: wparam, lParam: lparam, time: 0, pt: POINT::default() };
+        // SAFETY: complete MSG for our window.
+        let _ = unsafe { TranslateMessage(&msg) };
+    };
+    fn key_pressed(vkey: VIRTUAL_KEY) -> bool => unsafe {
+        // SAFETY: plain query of this thread's key state.
+        GetKeyState(vkey.0 as i32) < 0
+    };
+    pub(crate) fn current_capslock() -> Capslock => Capslock {
+        // SAFETY: plain query of this thread's key state.
+        on: unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0
+    };
 }
 
 fn composition_string(ctx: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
@@ -184,13 +187,6 @@ fn composition_string(ctx: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String>
         ImmGetCompositionStringW(ctx, kind, Some(buffer.as_mut_ptr() as *mut _), len as u32);
         Some(String::from_utf16_lossy(&buffer[..len as usize / 2]))
     }
-}
-
-fn translate_message(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
-    let msg =
-        MSG { hwnd, message: WM_KEYDOWN, wParam: wparam, lParam: lparam, time: 0, pt: POINT::default() };
-    // SAFETY: complete MSG for our window.
-    let _ = unsafe { TranslateMessage(&msg) };
 }
 
 fn parse_char(state: &mut WindowState, wparam: WPARAM) -> Option<String> {
@@ -337,11 +333,6 @@ pub(crate) fn generate_key_char(
     }
 }
 
-fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
-    // SAFETY: plain query of this thread's key state.
-    unsafe { GetKeyState(vkey.0 as i32) < 0 }
-}
-
 fn keyboard_uses_altgr() -> bool {
     const ALTGR_LANGS: [&str; 16] = [
         "0407", "040C", "040A", "0415", "0413", "0816", "041D", "0414", "040B", "041F", "0419", "0405",
@@ -370,11 +361,6 @@ fn current_modifiers_with_altgr() -> (Modifiers, bool) {
         },
         altgr,
     )
-}
-
-pub(crate) fn current_capslock() -> Capslock {
-    // SAFETY: plain query of this thread's key state.
-    Capslock { on: unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0 }
 }
 
 #[cfg(test)]

@@ -175,14 +175,8 @@ pub(crate) struct FontKeyRef<'a> {
 }
 
 impl FontKeyRef<'_> {
-    pub(crate) fn to_owned_font(self) -> Font {
-        Font {
-            family: SharedString::new(self.family),
-            features: self.features.clone(),
-            fallbacks: self.fallbacks.cloned(),
-            weight: self.weight,
-            style: self.style,
-        }
+    crate::impl_fns! {
+        pub(crate) fn to_owned_font(self) -> Font => Font { family: SharedString::new(self.family), features: self.features.clone(), fallbacks: self.fallbacks.cloned(), weight: self.weight, style: self.style };
     }
 }
 
@@ -198,15 +192,9 @@ impl AsFontKeyRef for Font {
     crate::impl_fns! { fn as_font_key_ref(&self) -> FontKeyRef<'_> => self.as_key_ref(); }
 }
 
-/// Get a [`Font`] for a given name.
-pub fn font(family: impl Into<SharedString>) -> Font {
-    Font {
-        family: family.into(),
-        features: FontFeatures::default(),
-        weight: FontWeight::default(),
-        style: FontStyle::default(),
-        fallbacks: None,
-    }
+crate::impl_fns! {
+    /// Get a [`Font`] for a given name.
+    pub fn font(family: impl Into<SharedString>) -> Font => Font { family: family.into(), features: FontFeatures::default(), weight: FontWeight::default(), style: FontStyle::default(), fallbacks: None };
 }
 
 impl Font {
@@ -271,9 +259,9 @@ impl FontMetrics {
         /// Returns the height of a lowercase x.
         x_height,
     }
-    /// Returns the outer limits of the area that the font covers.
-    pub fn bounding_box(&self, font_size: Pixels) -> Bounds<Pixels> {
-        (self.bounding_box / self.units_per_em as f32 * font_size.0).map(px)
+    crate::impl_fns! {
+        /// Returns the outer limits of the area that the font covers.
+        pub fn bounding_box(&self, font_size: Pixels) -> Bounds<Pixels> => (self.bounding_box / self.units_per_em as f32 * font_size.0).map(px);
     }
 }
 
@@ -394,14 +382,7 @@ pub struct RenderGlyphParams {
 impl Eq for RenderGlyphParams {}
 
 impl Hash for RenderGlyphParams {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.font_id.0.hash(state);
-        self.glyph_id.0.hash(state);
-        self.font_size.0.to_bits().hash(state);
-        self.subpixel_variant.hash(state);
-        self.scale_factor.to_bits().hash(state);
-        self.is_emoji.hash(state);
-    }
+    crate::impl_fns! { fn hash[H: Hasher](&self, s: &mut H) => (self.font_id.0, self.glyph_id.0, self.font_size.0.to_bits(), self.subpixel_variant, self.scale_factor.to_bits(), self.is_emoji).hash(s); }
 }
 
 /// A text backend: fonts, metrics, shaping and glyph rasterization (DirectWrite, cosmic-text, or the

@@ -10,47 +10,15 @@ pub const TEST_BLEND: GlyphBlend = GlyphBlend::new(TEST_GAMMA_RATIOS, TEST_CONTR
 
 pub use folo_test_support::FixtureRng as Rng;
 
-pub fn sp(v: f32) -> ScaledPixels {
-    ScaledPixels::from(v)
-}
-pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
-    Bounds::new(point(sp(x), sp(y)), size(sp(w), sp(h)))
-}
-pub fn dsize(w: i32, h: i32) -> Size<DevicePixels> {
-    size(DevicePixels(w), DevicePixels(h))
-}
-
-pub fn plain_quad(
-    bounds: Bounds<ScaledPixels>,
-    clip: Bounds<ScaledPixels>,
-    bg: impl Into<Background>,
-) -> Quad {
-    Quad {
-        bounds,
-        clip,
-        background: bg.into(),
-        border_color: transparent_black(),
-        corner_radii: Corners::default(),
-        border_widths: Edges::default(),
-        border_style: BorderStyle::Solid,
-    }
-}
-
-pub fn scene_of(prims: impl IntoIterator<Item = Primitive>) -> Scene {
-    let mut s = Scene::new();
-    prims.into_iter().for_each(|p| s.push(p));
-    s
-}
-
-pub fn fresh_render(s: &Scene, w: u32, h: u32, threads: usize, blend: GlyphBlend) -> Framebuffer {
-    let mut fb = Framebuffer::new(w, h);
-    fb.fill(0x00de_adbe);
-    Renderer::with_threads(threads).render(s, blend, &mut fb);
-    fb
-}
-
-pub fn alpha_mask(w: i32, h: i32, fill: u8) -> Mask {
-    Mask::Alpha(Arc::new(AlphaMask::new(dsize(w, h), vec![fill; (w * h) as usize])))
+folo_ui::impl_fns! {
+    pub fn sp(v: f32) -> ScaledPixels => ScaledPixels::from(v);
+    pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> => Bounds::new(point(sp(x), sp(y)), size(sp(w), sp(h)));
+    pub fn dsize(w: i32, h: i32) -> Size<DevicePixels> => size(DevicePixels(w), DevicePixels(h));
+    pub fn plain_quad(bounds: Bounds<ScaledPixels>, clip: Bounds<ScaledPixels>, bg: impl Into<Background>) -> Quad => Quad { bounds, clip, background: bg.into(), border_color: transparent_black(), corner_radii: Corners::default(), border_widths: Edges::default(), border_style: BorderStyle::Solid };
+    pub fn scene_of(prims: impl IntoIterator<Item = Primitive>) -> Scene => { let mut s = Scene::new(); prims.into_iter().for_each(|p| s.push(p)); s };
+    pub fn fresh_render(s: &Scene, w: u32, h: u32, threads: usize, blend: GlyphBlend) -> Framebuffer => { let mut fb = Framebuffer::new(w, h); fb.fill(0x00de_adbe); Renderer::with_threads(threads).render(s, blend, &mut fb); fb };
+    pub fn alpha_mask(w: i32, h: i32, fill: u8) -> Mask => Mask::Alpha(Arc::new(AlphaMask::new(dsize(w, h), vec![fill; (w * h) as usize])));
+    fn color(rng: &mut Rng) -> Hsla => hsla(rng.range(0., 1.), rng.range(0., 1.), rng.range(0., 1.), rng.pick(&[1., 1., 0.6, 0.25, 0.05]));
 }
 
 pub fn image(rng: &mut Rng, w: u32, h: u32, alpha: bool) -> Arc<RenderImage> {
@@ -103,10 +71,6 @@ impl Assets {
         let images = vec![image(rng, 24, 18, false), image(rng, 40, 30, true), image(rng, 7, 9, true)];
         Self { glyphs, icons, emoji, images }
     }
-}
-
-fn color(rng: &mut Rng) -> Hsla {
-    hsla(rng.range(0., 1.), rng.range(0., 1.), rng.range(0., 1.), rng.pick(&[1., 1., 0.6, 0.25, 0.05]))
 }
 
 fn background(rng: &mut Rng) -> Background {

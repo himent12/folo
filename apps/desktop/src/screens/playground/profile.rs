@@ -10,7 +10,6 @@ use folo_ui::AccessibleRole;
 use super::{between, card_box, col, hover_bg, label_med, row, surface, text_box, tnum_xs, wrap_row};
 use crate::api::*;
 use crate::app::set_input;
-use crate::controls::tip;
 use crate::theme::{Theme, radius, size as tsize, theme, ty};
 
 const QUICK_BUDGETS: [(&str, &str); 3] = [("16.7 ms", "16.7"), ("33.3 ms", "33.3"), ("100 ms", "100")];
@@ -218,15 +217,12 @@ impl FoloApp {
             .row()
             .gap(px(6.)),
         )
-        .tooltip(tip(
-            format!(
-                "Pre {:.2} ms · Infer {:.2} ms · Post {:.2} ms (click to select {})",
-                entry.preprocess_ms,
-                entry.inference_ms,
-                entry.postprocess_ms,
-                preset.label()
-            ),
-            None,
+        .tip(format!(
+            "Pre {:.2} ms · Infer {:.2} ms · Post {:.2} ms (click to select {})",
+            entry.preprocess_ms,
+            entry.inference_ms,
+            entry.postprocess_ms,
+            preset.label()
         ))
         .trio(
             row(4.)
@@ -270,14 +266,7 @@ impl FoloApp {
         let toggle_el = hover_bg(&t, row(4.).id("play-profile-toggle").h(px(22.)).px(px(4.)))
             .accessible("Auto-profile latency budget", AccessibleRole::Toggle { on: expanded })
             .when_some(eff_tip, |d, summary| d.tip(summary))
-            .pair(
-                icon(
-                    if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
-                    11.,
-                    t.text_tertiary,
-                ),
-                xs(t.text_secondary, "Auto-profile"),
-            )
+            .pair(icon(chevron_icon(expanded), 11., t.text_tertiary), xs(t.text_secondary, "Auto-profile"))
             .children(rec_badge);
         let toggle = self.kit(window, cx).bind_sm(toggle_el, "play-profile-toggle", |app, _, _| {
             app.play_profile.expanded = !app.play_profile.expanded
@@ -410,11 +399,10 @@ mod tests {
 
     #[test]
     fn budget_parsing_and_effective_summary_formatting() {
-        assert_eq!(parse_budget_ms(""), Ok(None));
-        assert_eq!(parse_budget_ms("  33.3 "), Ok(Some(33.3)));
-        assert!(parse_budget_ms("0").is_err());
-        assert!(parse_budget_ms("-2").is_err());
-        assert!(parse_budget_ms("abc").is_err());
+        assert_eq!((parse_budget_ms(""), parse_budget_ms("  33.3 ")), (Ok(None), Ok(Some(33.3))));
+        for bad in ["0", "-2", "abc"] {
+            assert!(parse_budget_ms(bad).is_err(), "{bad}");
+        }
 
         let eff = EffectiveInference {
             preset: Some(InferencePreset::Balanced),

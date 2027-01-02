@@ -207,32 +207,29 @@ impl FoloApp {
         let vae_id = text_input("Optional registered WorldVae ID (leave blank for pixel space)", "", cx);
         let default_hours = folo_api::DEFAULT_MAX_HOURS;
         let hours_input = text_input("12", hours_value(default_hours), cx);
-        let sub_field = |input: &folo_ui::Entity<crate::input::TextInput>,
-                         apply: fn(&mut WorldNewRunForm, &str),
-                         cx: &mut Context<Self>| {
+        fn sub_field(
+            input: &folo_ui::Entity<crate::input::TextInput>,
+            apply: impl Fn(&mut WorldNewRunForm, &str) + 'static,
+            cx: &mut Context<FoloApp>,
+        ) -> folo_ui::Subscription {
             cx.subscribe(input, move |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
                 if let Some(f) = this.world.new_run_form.as_mut() {
                     apply(f, s);
                     cx.notify();
                 }
             })
+        }
+        let parse_dim = |set: fn(&mut WorldNewRunForm) -> (&mut u32, &mut bool)| {
+            move |f: &mut WorldNewRunForm, s: &str| {
+                let (val, bad) = set(f);
+                match parse_world_dim(s) {
+                    Some(v) => (*val, *bad) = (v, false),
+                    None => *bad = true,
+                }
+            }
         };
-        let sub_w = sub_field(
-            &width_input,
-            |f, s| match parse_world_dim(s) {
-                Some(v) => (f.width, f.width_invalid) = (v, false),
-                None => f.width_invalid = true,
-            },
-            cx,
-        );
-        let sub_h = sub_field(
-            &height_input,
-            |f, s| match parse_world_dim(s) {
-                Some(v) => (f.height, f.height_invalid) = (v, false),
-                None => f.height_invalid = true,
-            },
-            cx,
-        );
+        let sub_w = sub_field(&width_input, parse_dim(|f| (&mut f.width, &mut f.width_invalid)), cx);
+        let sub_h = sub_field(&height_input, parse_dim(|f| (&mut f.height, &mut f.height_invalid)), cx);
         let sub_hrs = sub_field(
             &hours_input,
             |f, s| match crate::cloud::parse_hours(s) {
@@ -253,16 +250,11 @@ impl FoloApp {
 
     /// Applies a `(width, height)` resolution preset to the open New World Run form.
     pub fn world_apply_size_preset(&mut self, w: u32, h: u32, cx: &mut Cx<'_>) {
-        let Some(f) = self.world.new_run_form.as_mut() else {
-            return;
-        };
-        f.width = w;
-        f.height = h;
-        f.width_invalid = false;
-        f.height_invalid = false;
-        let (wi, hi) = (f.width_input.clone(), f.height_input.clone());
-        wi.update(cx, |i, cx| i.set_text(w.to_string(), cx));
-        hi.update(cx, |i, cx| i.set_text(h.to_string(), cx));
+        let Some(f) = self.world.new_run_form.as_mut() else { return };
+        (f.width, f.height, f.width_invalid, f.height_invalid) = (w, h, false, false);
+        for (input, val) in [(f.width_input.clone(), w), (f.height_input.clone(), h)] {
+            input.update(cx, |i, cx| i.set_text(val.to_string(), cx));
+        }
         cx.notify();
     }
 

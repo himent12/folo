@@ -644,15 +644,7 @@ crate::impl_fns! {
     fn parse_hover_tile(value: &str) -> Option<(&str, usize, &str)> => { let (ds_id, rest) = value.split_once('\0')?; let (idx, img_id) = rest.split_once('\0')?; Some((ds_id, idx.parse().ok()?, img_id)) };
     fn is_hovered_tile(hover: Option<&str>, ds_id: &str, img_id: &str) -> bool => hover.and_then(parse_hover_tile).is_some_and(|(h_ds, _, h_id)| h_ds == ds_id && h_id == img_id);
     pub(crate) fn file_name(file: &str) -> &str => file.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(file);
-}
-
-fn row_in_viewport(grid_bounds: Bounds<Pixels>, scroll_y: Pixels, row: usize, item_h: Pixels) -> bool {
-    if grid_bounds.is_empty() || item_h <= px(0.) {
-        return false;
-    }
-    let first = (-scroll_y / item_h).floor().max(0.) as usize;
-    let last = ((-scroll_y + grid_bounds.size.height) / item_h).ceil().max(0.) as usize;
-    (first..last).contains(&row)
+    fn row_in_viewport(grid_bounds: Bounds<Pixels>, scroll_y: Pixels, row: usize, item_h: Pixels) -> bool => !grid_bounds.is_empty() && item_h > px(0.) && (((-scroll_y / item_h).floor().max(0.) as usize)..(((-scroll_y + grid_bounds.size.height) / item_h).ceil().max(0.) as usize)).contains(&row);
 }
 
 fn tile_contains_point(

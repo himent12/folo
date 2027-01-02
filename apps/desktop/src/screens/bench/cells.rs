@@ -42,31 +42,12 @@ pub(super) fn name_with_badges(
         }))
 }
 
-/// The "partial" badge with its reasons on hover (`partial_why`), as Studio's.
-pub(super) fn partial_badge(t: &Theme, why: String, id: String) -> El {
-    id_div(id).flex_none().tip(why).child(badge(t, "partial", Tone::Neutral)).any()
-}
-
-pub(super) fn tnum_right(w: f32, color: Hsla, value: impl Str) -> Div {
-    sm_tnum(color, value).w_fix(w).flex().justify_end()
-}
-
-/// Formatted `+/-` delta against a baseline, coloured semantically (`higher_is_better` flips polarity).
-pub(super) fn delta_el(t: &Theme, val: f32, base: f32, decimals: usize, higher_is_better: bool) -> Div {
-    let (label, raw) = delta_text(val, base, decimals);
-    let tone = match (higher_is_better, raw) {
-        (false, Tone::Success) => Tone::Danger,
-        (false, Tone::Danger) => Tone::Success,
-        (_, other) => other,
-    };
-    sm_tnum(if tone == Tone::Neutral { t.text_tertiary } else { tone.colors(t).1 }, label)
-}
-
-/// A labelled bar: a 0..=1 value as a filled track with its text on the right.
-pub(super) fn bar_row(t: &Theme, label: impl Str, frac: f32, value: String, color: Hsla) -> Div {
-    hstack(12.).h(px(28.)).trio(
-        sm(t.text_secondary, label).w_fix(140.).ellipsis(),
-        grow().child(progress(t, frac, color, 6.)),
-        tnum_right(56., t.text_primary, value),
-    )
+crate::impl_fns! {
+    /// The "partial" badge with its reasons on hover (`partial_why`), as Studio's.
+    pub(super) fn partial_badge(t: &Theme, why: String, id: String) -> El => id_div(id).flex_none().tip(why).child(badge(t, "partial", Tone::Neutral)).any();
+    pub(super) fn tnum_right(w: f32, color: Hsla, value: impl Str) -> Div => sm_tnum(color, value).w_fix(w).flex().justify_end();
+    /// Formatted `+/-` delta against a baseline, coloured semantically (`higher_is_better` flips polarity).
+    pub(super) fn delta_el(t: &Theme, val: f32, base: f32, decimals: usize, higher_is_better: bool) -> Div => { let (label, raw) = delta_text(val, base, decimals); let tone = match (higher_is_better, raw) { (false, Tone::Success) => Tone::Danger, (false, Tone::Danger) => Tone::Success, (_, other) => other }; sm_tnum(if tone == Tone::Neutral { t.text_tertiary } else { tone.colors(t).1 }, label) };
+    /// A labelled bar: a 0..=1 value as a filled track with its text on the right.
+    pub(super) fn bar_row(t: &Theme, label: impl Str, frac: f32, value: String, color: Hsla) -> Div => hstack(12.).h(px(28.)).trio(sm(t.text_secondary, label).w_fix(140.).ellipsis(), grow().child(progress(t, frac, color, 6.)), tnum_right(56., t.text_primary, value));
 }

@@ -86,33 +86,26 @@ impl FoloApp {
         {
             push("inspector", el);
         }
-        if self.new_run.is_some() {
-            push("new-run", self.new_run_dialog(window, cx));
+        macro_rules! push_if {
+            ($cond:expr, $name:literal, $build:expr) => {
+                if $cond {
+                    push($name, $build);
+                }
+            };
         }
-        if self.register.is_some() {
-            push("register", self.register_dialog(window, cx));
-        }
-        if self.synth.is_some() {
-            push("synth", self.synth_dialog(window, cx));
-        }
+        push_if!(self.new_run.is_some(), "new-run", self.new_run_dialog(window, cx));
+        push_if!(self.register.is_some(), "register", self.register_dialog(window, cx));
+        push_if!(self.synth.is_some(), "synth", self.synth_dialog(window, cx));
         if let Some(id) = self.confirm_stop.clone() {
             push("confirm-stop", self.stop_dialog(&id, window, cx));
         }
         if let Some(target) = self.confirm_delete.clone() {
             push("confirm-delete", self.delete_dialog(&target, window, cx));
         }
-        if self.cloud.connect.is_some() {
-            push("cloud-connect", self.connect_dialog(window, cx));
-        }
-        if self.cloud.disconnect.is_some() {
-            push("cloud-disconnect", self.disconnect_dialog(window, cx));
-        }
-        if self.cloud.terminate.is_some() {
-            push("cloud-terminate", self.terminate_dialog(window, cx));
-        }
-        if self.palette.is_some() {
-            push("palette", self.palette_view(window, cx));
-        }
+        push_if!(self.cloud.connect.is_some(), "cloud-connect", self.connect_dialog(window, cx));
+        push_if!(self.cloud.disconnect.is_some(), "cloud-disconnect", self.disconnect_dialog(window, cx));
+        push_if!(self.cloud.terminate.is_some(), "cloud-terminate", self.terminate_dialog(window, cx));
+        push_if!(self.palette.is_some(), "palette", self.palette_view(window, cx));
         if let Some(names) = self.confirm_close.clone() {
             push("confirm-close", self.close_dialog(&names, window, cx));
         }
@@ -216,11 +209,7 @@ impl FoloApp {
                     if !this.overlay_presses.admits(ev.click_count) {
                         return cx.stop_propagation();
                     }
-                    if this.menu_open.is_some() || this.export_open {
-                        this.menu_open = None;
-                        this.menu_trigger.set(None);
-                        this.menu_typeahead.clear();
-                        this.export_open = false;
+                    if this.close_menus() {
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -348,12 +337,10 @@ impl FoloApp {
                 this.bind(el, key, radius::SM, window, cx, a).any()
             };
         let mut stack_ctrls = (older > 0).then(|| {
-            let show_label: SharedString = if expanded {
-                "Show latest only".into()
-            } else if older == 1 {
-                "Show 1 earlier".into()
-            } else {
-                format!("Show {older} earlier").into()
+            let show_label: SharedString = match (expanded, older) {
+                (true, _) => "Show latest only".into(),
+                (false, 1) => "Show 1 earlier".into(),
+                (false, n) => format!("Show {n} earlier").into(),
             };
             (
                 text_btn(
@@ -361,8 +348,8 @@ impl FoloApp {
                     "toast-expand",
                     show_label,
                     cx,
-                    act(|this, _, cx| {
-                        this.toasts_expanded = !this.toasts_expanded;
+                    act(|t, _, cx| {
+                        t.toasts_expanded = !t.toasts_expanded;
                         cx.notify();
                     }),
                 ),
@@ -371,9 +358,9 @@ impl FoloApp {
                     "toast-dismiss-all",
                     "Dismiss all".into(),
                     cx,
-                    act(|this, _, cx| {
-                        this.toasts.clear();
-                        this.toasts_expanded = false;
+                    act(|t, _, cx| {
+                        t.toasts.clear();
+                        t.toasts_expanded = false;
                         cx.notify();
                     }),
                 ),

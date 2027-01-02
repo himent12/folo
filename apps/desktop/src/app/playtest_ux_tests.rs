@@ -546,48 +546,40 @@ fn responsive_layout_failed_run_map_card_broken_labels_playground_toolbar_and_ov
 }
 
 #[test]
-fn overview_live_range_resets_the_cursor_and_leaves_run_charts_independent() {
+fn overview_live_range_active_jobs_and_refresh_recovery() {
+    use crate::api::LabelJobStatus;
+
     let mut h = AppHarness::open_keys(1120., 800., Mode::Dark);
     h.settle();
     h.assert_keys(&["ov-x-fit", "ov-chart"]);
-    assert!(h.read(|t| t.run_x_fit.is_none()));
+    h.check(|t| t.run_x_fit.is_none());
     h.focus("ov-x-fit");
     h.mutate_settle(|t| t.chart_hover = Some(0.75));
     h.press("end");
-    assert_eq!(h.read(|t| (t.run_x_fit, t.chart_hover)), (Some(false), None));
+    h.check_eq(|t| (t.run_x_fit, t.chart_hover), (Some(false), None));
     h.press("home");
-    assert_eq!(h.read(|t| t.run_x_fit), Some(true));
+    h.check_eq(|t| t.run_x_fit, Some(true));
     h.activate_settle("ov-dash");
-    assert!(h.read(|t| matches!(t.route, Route::Run(_)) && t.run_x_fit.is_none()));
-}
-
-#[test]
-fn overview_links_to_active_jobs_and_stops_refreshing_when_the_screen_changes() {
-    use crate::api::LabelJobStatus;
-    use crate::bench::BenchTab;
+    h.check(|t| matches!(t.route, Route::Run(_)) && t.run_x_fit.is_none());
 
     let mut h = AppHarness::open_keys(1440., 940., Mode::Dark);
     h.settle();
     h.mutate_settle(|t| t.label_job_mut("lb_4f10").status = LabelJobStatus::Running);
     h.assert_keys(&["ov-work-Labeling-lb_4f10", "ov-work-Benchmark-bn_3c90", "ov-work-Loop-bl_3c10"]);
     h.mutate_settle(|t| {
-        t.store.datasets = Load::Ready(Vec::new());
-        t.store.runs = Load::Ready(Vec::new());
-        t.store.models = Load::Ready(Vec::new());
+        (t.store.datasets, t.store.runs, t.store.models) =
+            (Load::Ready(Vec::new()), Load::Ready(Vec::new()), Load::Ready(Vec::new()));
     });
     h.assert_keys(&["ov-work-Labeling-lb_4f10", "ov-work-Loop-bl_3c10"]);
     h.activate_settle("ov-work-Loop-bl_3c10");
     h.check(|t| t.route == Route::Bench("bn_3c90".into()) && t.bench.tab == BenchTab::Loops);
     let seq = h.read(|t| t.label.jobs_seq);
     h.act_settle(|t, cx| t.ensure_overview_work(true, cx));
-    assert_eq!(h.read(|t| t.label.jobs_seq), seq);
+    h.check_eq(|t| t.label.jobs_seq, seq);
     h.nav(Route::Overview);
     h.activate_settle("ov-work-Labeling-lb_4f10");
-    h.check(|t| t.route == Route::LabelJob("lb_4f10".into()));
-}
+    h.assert_route(Route::LabelJob("lb_4f10".into()));
 
-#[test]
-fn an_intervening_job_edit_does_not_permanently_pause_overview_refreshes() {
     let mut h = AppHarness::settled();
     h.act_settle(|t, cx| {
         t.refresh_label_jobs(cx);
@@ -603,44 +595,37 @@ fn an_intervening_job_edit_does_not_permanently_pause_overview_refreshes() {
 #[test]
 fn playground_text_inputs_block_stage_shortcuts_and_render_in_styled_boxes() {
     use folo_ui::Entity;
+    type InputFn = fn(&FoloApp) -> Entity<crate::input::TextInput>;
 
     let setup = |h: &mut AppHarness| {
         h.stage_play("m_31aa", "ds_3b91", "img_03417");
         h.load_demo_batch();
         h.mutate_settle(|t| {
-            // Give Model A > 8 classes so the per-class filter input is rendered too.
             if let Some(m) = t.model_list_mut().iter_mut().find(|m| m.id == "m_31aa") {
                 m.classes = (0..10).map(|i| format!("cls-{i}")).collect();
             }
-            t.play_profile.expanded = true;
-            t.play_thresholds.expanded = true;
-            t.play_thresholds.import_open = true;
+            (t.play_profile.expanded, t.play_thresholds.expanded, t.play_thresholds.import_open) =
+                (true, true, true);
         });
     };
 
-    // 1. Typing stage/batch shortcut keys into any Playground TextInput must edit text, not zoom/pan/step.
     let mut h = AppHarness::open_keys(1440., 900., Mode::Dark);
     setup(&mut h);
-    type InputFn = fn(&FoloApp) -> Entity<crate::input::TextInput>;
-    let inputs: [(&str, InputFn, &str); 3] = [
-        ("budget", |t| t.play_profile_budget.clone(), "50"),
-        ("thresh-json", |t| t.play_thresh_json.clone(), "[0]-+="),
-        ("thresh-filter", |t| t.play_thresh_filter.clone(), "cls-0"),
+    let inputs: [(&str, InputFn, &str, f32); 3] = [
+        ("budget", |t| t.play_profile_budget.clone(), "50", 0.),
+        ("thresh-json", |t| t.play_thresh_json.clone(), "[0]-+=", 260.),
+        ("thresh-filter", |t| t.play_thresh_filter.clone(), "cls-0", 320.),
     ];
-    for (label, which, sample) in inputs {
+    for (label, which, sample, _) in inputs {
         h.drive_frame(|t, w, cx| {
-            t.play_zoom = 2.0;
-            t.play_pan = (12.0, -8.0);
+            (t.play_zoom, t.play_pan) = (2.0, (12.0, -8.0));
             let input = which(t);
             input.update(cx, |i, cx| i.set_text("", cx));
             w.focus(&input.read(cx).focus_handle(cx));
             cx.notify();
         });
         let batch_before = h.read(|t| t.play_batch.active);
-        assert!(
-            h.drive(|t, w, cx| t.any_text_input_focused(w, cx)),
-            "{label}: any_text_input_focused must be true"
-        );
+        assert!(h.drive(|t, w, cx| t.any_text_input_focused(w, cx)), "{label}");
         for ch in sample.chars() {
             let s = ch.to_string();
             h.key_char(&s, Some(&s));
@@ -648,36 +633,28 @@ fn playground_text_inputs_block_stage_shortcuts_and_render_in_styled_boxes() {
         for nav in ["up", "down", "left", "right"] {
             h.key_down(nav);
         }
-        h.read(|t| {
-            assert_eq!(t.play_zoom, 2.0, "{label}: typing must not reset or alter play_zoom");
-            assert_eq!(t.play_pan, (12.0, -8.0), "{label}: typing/arrows must not pan stage");
-            assert_eq!(t.play_batch.active, batch_before, "{label}: brackets/arrows must not step batch");
-        });
-        assert_eq!(h.text_of(which), sample, "{label}: typed characters must land in TextInput");
+        h.check(|t| t.play_zoom == 2.0 && t.play_pan == (12.0, -8.0) && t.play_batch.active == batch_before);
+        assert_eq!(h.text_of(which), sample, "{label}");
     }
 
-    // 2. All three inputs must render inside styled text_box surfaces with focus border & keyboard ring
-    //    at 960x620 and 1440x900, 1x and 1.5x scale (and capture QA PNGs when FOLO_DESKTOP_QA_DIR is set).
-    for (w, ht, s) in
-        [(960.0_f32, 620.0_f32, 1.0_f32), (960., 620., 1.5), (1440., 900., 1.0), (1440., 900., 1.5)]
-    {
+    for (w, ht, s) in [(960., 620., 1.0_f32), (960., 620., 1.5), (1440., 900., 1.0), (1440., 900., 1.5)] {
         let mut h = AppHarness::open_scaled(mock(), w, ht, s);
         setup(&mut h);
         let (raised, accent_line, focus_col) = h.theme(|t| (t.bg_raised, t.accent_line, t.focus));
-        let rail_x = w - if w < 1100. { 280. } else { 320. } - if w < 1120. { 16. } else { 24. };
-
-        let visual_inputs: [(&str, InputFn, f32); 3] = [
-            ("budget", |t| t.play_profile_budget.clone(), 0.0),
-            ("thresh-json", |t| t.play_thresh_json.clone(), 260.0),
-            ("thresh-filter", |t| t.play_thresh_filter.clone(), 320.0),
-        ];
-        for (label, which, scroll_y) in visual_inputs {
+        let gutter = if w < 1120. { 16. } else { 24. };
+        let rail_x = w - if w < 1100. { 280. } else { 320. } - gutter;
+        let near = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), tol: f32| {
+            (a.0 - b.0).abs() <= tol
+                && (a.1 - b.1).abs() <= tol
+                && (a.2 - b.2).abs() <= tol
+                && (a.3 - b.3).abs() <= tol
+        };
+        for (label, which, _, scroll_y) in inputs {
             h.drive_frame(|t, win, cx| {
                 t.kb = true;
                 let max_h = f32::from(t.play_side_scroll.max_offset().height);
                 t.play_side_scroll.set_offset(point(px(0.), px(-(scroll_y.min(max_h)))));
-                let input = which(t);
-                win.focus(&input.read(cx).focus_handle(cx));
+                win.focus(&which(t).read(cx).focus_handle(cx));
                 cx.notify();
             });
             h.capture_live(&format!("play_{label}_{}x{}_{}x", w as u32, ht as u32, s));
@@ -687,59 +664,32 @@ fn playground_text_inputs_block_stage_shortcuts_and_render_in_styled_boxes() {
                     && sp(q.bounds.size.height) / s >= 34.
                     && sp(q.bounds.origin.x) / s >= rail_x - 8.
             });
-            let ring =
-                rings.first().unwrap_or_else(|| panic!("missing focus ring: {label} at {w}x{ht}@{s}x"));
+            let ring = rings.first().unwrap_or_else(|| panic!("missing ring: {label} {w}x{ht}@{s}x"));
             let ring_b = rect_of(ring.bounds);
             let clip_b = rect_of(
                 rings.iter().filter(|q| q.bounds == ring.bounds).fold(ring.clip, |u, q| u.union(&q.clip)),
             );
-            assert!(
-                (clip_b.0 - ring_b.0).abs() <= 0.5
-                    && (clip_b.1 - ring_b.1).abs() <= 0.5
-                    && (clip_b.2 - ring_b.2).abs() <= 0.5
-                    && (clip_b.3 - ring_b.3).abs() <= 0.5,
-                "{label} focus ring clipped at {w}x{ht}@{s}x: clip={clip_b:?} ring={ring_b:?}",
-            );
-            let near = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
-                (a.0 - b.0).abs() <= 2. * s
-                    && (a.1 - b.1).abs() <= 2. * s
-                    && (a.2 - b.2).abs() <= 2. * s
-                    && (a.3 - b.3).abs() <= 2. * s
-            };
+            assert!(near(clip_b, ring_b, 0.5), "{label} clipped {w}x{ht}@{s}x");
             let pad = 4.0 * s;
-            let expected = (ring_b.0 + pad, ring_b.1 + pad, ring_b.2 - pad, ring_b.3 - pad);
+            let exp = (ring_b.0 + pad, ring_b.1 + pad, ring_b.2 - pad, ring_b.3 - pad);
             let fills = quad_rects(h.scene(), |q, r| {
                 q.background == raised.into()
-                    && near(r, expected)
+                    && near(r, exp, 2. * s)
                     && (28. ..=36.).contains(&((r.3 - r.1) / s))
             });
-            let borders = quad_rects(h.scene(), |q, r| q.border_color == accent_line && near(r, expected));
+            let borders = quad_rects(h.scene(), |q, r| q.border_color == accent_line && near(r, exp, 2. * s));
             assert!(
-                !fills.is_empty() && !borders.is_empty(),
-                "{label} at {w}x{ht}@{s}x: missing styled focused text_box (fills={}, borders={})",
-                fills.len(),
-                borders.len(),
-            );
-            let gutter = if w < 1120. { 16. } else { 24. };
-            let bx = fills[0];
-            assert!(
-                bx.2 / s <= w - gutter + 1.0,
-                "{label} at {w}x{ht}@{s}x: text_box escaped rail right edge ({:.1} > {:.1})",
-                bx.2 / s,
-                w - gutter
+                !fills.is_empty() && !borders.is_empty() && fills[0].2 / s <= w - gutter + 1.0,
+                "{label} {w}x{ht}@{s}x"
             );
 
-            // Clicking inside the left padding of the text_box focuses the input.
             h.drive_frame(|t, win, cx| {
                 win.focus(&t.root_focus);
                 cx.notify();
             });
             assert!(!h.is_input_focused(which));
-            h.tap(bx.0 / s + 4., (bx.1 + bx.3) / (2. * s));
-            assert!(
-                h.is_input_focused(which),
-                "{label} at {w}x{ht}@{s}x: clicking text_box padding should focus input"
-            );
+            h.tap(fills[0].0 / s + 4., (fills[0].1 + fills[0].3) / (2. * s));
+            assert!(h.is_input_focused(which), "{label} click {w}x{ht}@{s}x");
         }
     }
 }

@@ -34,13 +34,7 @@ pub struct HeadlessOptions {
 }
 
 impl Default for HeadlessOptions {
-    fn default() -> Self {
-        Self {
-            size: crate::size(crate::px(1280.), crate::px(800.)),
-            scale_factor: 1.0,
-            text: TextBackend::default(),
-        }
-    }
+    crate::impl_fns! { fn default() -> Self => Self { size: crate::size(crate::px(1280.), crate::px(800.)), scale_factor: 1.0, text: TextBackend::default() }; }
 }
 
 /// An app on the headless platform, driven by the test.
@@ -52,24 +46,13 @@ pub struct HeadlessApp {
 }
 
 impl HeadlessApp {
-    /// A headless app.
-    pub fn new(options: HeadlessOptions) -> Self {
-        let platform = Rc::new(HeadlessPlatform::from_options(options));
-        let app = App::new_app(platform.clone(), Arc::new(()));
-        Self::from_parts(app, platform)
-    }
-
-    /// A harness around an app already built on `platform` (what `--shot` runs).
-    pub(crate) fn from_parts(app: Rc<AppCell>, platform: Rc<HeadlessPlatform>) -> Self {
-        Self { app, platform, framebuffer: Framebuffer::default(), scene: Scene::default() }
-    }
-
-    /// Sets the asset source.
-    pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
-        self.app.borrow_mut().asset_source = Arc::new(asset_source);
-        self
-    }
     crate::impl_fns! {
+        /// A headless app.
+        pub fn new(options: HeadlessOptions) -> Self => { let platform = Rc::new(HeadlessPlatform::from_options(options)); Self::from_parts(App::new_app(platform.clone(), Arc::new(())), platform) };
+        /// A harness around an app already built on `platform` (what `--shot` runs).
+        pub(crate) fn from_parts(app: Rc<AppCell>, platform: Rc<HeadlessPlatform>) -> Self => Self { app, platform, framebuffer: Framebuffer::default(), scene: Scene::default() };
+        /// Sets the asset source.
+        pub fn with_assets(self, asset_source: impl AssetSource) -> Self => { self.app.borrow_mut().asset_source = Arc::new(asset_source); self };
         /// The dispatcher (its clock, `set_idle_timeout`, `next_timer`).
         pub fn dispatcher(&self) -> &Arc<HeadlessDispatcher> => self.platform.headless_dispatcher();
         /// The headless platform (clipboard, cursor style, prompt answers, opened URLs).

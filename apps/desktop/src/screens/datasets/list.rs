@@ -121,18 +121,10 @@ impl FoloApp {
                 let effective: Vec<Dataset> = l.iter().map(|d| self.effective_dataset(d).clone()).collect();
                 let total = effective.len();
                 let formats =
-                    [(None, "All"), (Some(DatasetFormat::Yolo), "YOLO"), (Some(DatasetFormat::Coco), "COCO")];
-                let labels: Vec<String> = formats
-                    .iter()
-                    .map(|&(f, name)| {
-                        format!(
-                            "{name}\u{a0}{}",
-                            effective.iter().filter(|d| f.is_none_or(|w| d.format == w)).count()
-                        )
-                    })
-                    .collect();
-                let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                let sel = formats.iter().position(|(f, _)| *f == self.ds_format_filter).unwrap_or(0);
+                    [(None, "All"), (Some(DatasetFormat::Yolo), "YOLO"), (Some(DatasetFormat::Coco), "COCO")]
+                        .map(|(f, name)| {
+                            (f, name, effective.iter().filter(|d| f.is_none_or(|w| d.format == w)).count())
+                        });
                 let query = self.ds_search.read(cx).text().to_string();
                 let mut filtered: Vec<Dataset> =
                     filter_datasets(&effective, self.ds_format_filter, &query).into_iter().cloned().collect();
@@ -145,8 +137,8 @@ impl FoloApp {
                     let desc = self.ds_sort_desc;
                     let mut ui = self.kit(window, cx);
                     (
-                        ui.seg("ds-format-filter", &label_refs, sel, move |this, i, _| {
-                            this.ds_format_filter = formats[i].0
+                        ui.count_seg("ds-format-filter", formats, self.ds_format_filter, |this, f, _| {
+                            this.ds_format_filter = f
                         }),
                         ui.seg("ds-sort", &sort_labels, sort_sel, |this, i, _| {
                             let picked = DatasetSort::ALL[i];
@@ -159,7 +151,7 @@ impl FoloApp {
                         }),
                         ui.ico(
                             "ds-sort-dir",
-                            if desc { "icons/chevron-down.svg" } else { "icons/chevron-up.svg" },
+                            chevron_up_down(!desc),
                             if desc {
                                 "Descending · click for ascending"
                             } else {

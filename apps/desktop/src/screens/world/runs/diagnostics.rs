@@ -15,32 +15,15 @@ use super::super::{
     world_kpi_row,
 };
 
-fn horizon_tick(v: f32) -> String {
-    format!("+{}", v.round().max(0.) as u32)
-}
-
-fn pct_tick(v: f32) -> String {
-    format!("{:.0}%", v)
-}
-
-/// True when `e` ran validation / rollout evaluation (`eval_every > 1` skips non-eval epochs).
-pub(crate) fn is_eval_world_epoch(e: &WorldEpoch) -> bool {
-    e.val_psnr_1step.is_some() || !e.rollout.is_empty()
-}
-
-/// Latest epoch that ran validation / rollout evaluation, if any.
-pub(crate) fn latest_eval_world_epoch(metrics: &WorldRunMetrics) -> Option<&WorldEpoch> {
-    metrics.epochs.iter().rev().find(|e| is_eval_world_epoch(e))
-}
-
-/// Counterfactual ACS accuracy trend points `(epoch, pct)` filtered to evaluated epochs only.
-pub(crate) fn world_acs_eval_points(metrics: &WorldRunMetrics) -> Vec<(f32, f32)> {
-    metrics
-        .epochs
-        .iter()
-        .filter(|e| is_eval_world_epoch(e) && e.acs_acc.is_finite())
-        .map(|e| (e.epoch as f32, e.acs_acc * 100.0))
-        .collect()
+crate::impl_fns! {
+    fn horizon_tick(v: f32) -> String => format!("+{}", v.round().max(0.) as u32);
+    fn pct_tick(v: f32) -> String => format!("{:.0}%", v);
+    /// True when `e` ran validation / rollout evaluation (`eval_every > 1` skips non-eval epochs).
+    pub(crate) fn is_eval_world_epoch(e: &WorldEpoch) -> bool => e.val_psnr_1step.is_some() || !e.rollout.is_empty();
+    /// Latest epoch that ran validation / rollout evaluation, if any.
+    pub(crate) fn latest_eval_world_epoch(metrics: &WorldRunMetrics) -> Option<&WorldEpoch> => metrics.epochs.iter().rev().find(|e| is_eval_world_epoch(e));
+    /// Counterfactual ACS accuracy trend points `(epoch, pct)` filtered to evaluated epochs only.
+    pub(crate) fn world_acs_eval_points(metrics: &WorldRunMetrics) -> Vec<(f32, f32)> => metrics.epochs.iter().filter(|e| is_eval_world_epoch(e) && e.acs_acc.is_finite()).map(|e| (e.epoch as f32, e.acs_acc * 100.0)).collect();
 }
 
 impl FoloApp {

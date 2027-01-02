@@ -112,7 +112,7 @@ pub fn compare_caveats(shown: &[BenchEntry], bench: &Bench) -> Vec<String> {
     out
 }
 
-fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> {
+pub(crate) fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> {
     if !v.is_finite() {
         return None;
     }

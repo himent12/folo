@@ -72,22 +72,18 @@ pub struct UniformListScrollState {
 pub struct UniformListScrollHandle(pub Rc<RefCell<UniformListScrollState>>);
 
 impl UniformListScrollHandle {
-    /// A new handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-    /// Scrolls row `ix` into view with `strategy` at the next frame.
-    pub fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy) {
-        self.0.borrow_mut().deferred_scroll_to_item = Some((ix, strategy));
+    crate::impl_fns! {
+        /// A new handle.
+        pub fn new() -> Self => Self::default();
+        /// Scrolls row `ix` into view with `strategy` at the next frame.
+        pub fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy) => self.0.borrow_mut().deferred_scroll_to_item = Some((ix, strategy));
     }
 }
 
 impl UniformList {
-    /// Reports to (and takes scroll requests from) `handle`.
-    pub fn track_scroll(mut self, handle: UniformListScrollHandle) -> Self {
-        self.interactivity.extras_mut().tracked_scroll_handle = Some(handle.0.borrow().base_handle.clone());
-        self.scroll_handle = Some(handle);
-        self
+    crate::impl_fns! {
+        /// Reports to (and takes scroll requests from) `handle`.
+        pub fn track_scroll(mut self, handle: UniformListScrollHandle) -> Self => { self.interactivity.extras_mut().tracked_scroll_handle = Some(handle.0.borrow().base_handle.clone()); self.scroll_handle = Some(handle); self };
     }
 
     fn measure_item(&self, list_width: Option<Pixels>, window: &mut Window, cx: &mut App) -> Size<Pixels> {

@@ -546,30 +546,8 @@ impl FoloApp {
 mod tests {
     use super::*;
 
-    fn entry(id: &str, status: BenchEntryStatus) -> BenchEntry {
-        BenchEntry {
-            id: id.into(),
-            bench_id: "bn_1".into(),
-            name: id.into(),
-            contestant: BenchContestant::External,
-            status,
-            created: "2026-11-10T00:00:00.000Z".into(),
-            finished: None,
-            progress: BenchProgress::default(),
-            images: 10,
-            conditions: true,
-            scored: true,
-            fingerprint: "f".into(),
-            missing_classes: vec![],
-            score: None,
-            map50_95: None,
-            ci95: None,
-            conditions_run: 0,
-            speed: None,
-            usage: None,
-            error: None,
-            hint: None,
-        }
+    crate::impl_fns! {
+        fn entry(id: &str, status: BenchEntryStatus) -> BenchEntry => BenchEntry { id: id.into(), bench_id: "bn_1".into(), name: id.into(), contestant: BenchContestant::External, status, created: "2026-11-10T00:00:00.000Z".into(), finished: None, progress: BenchProgress::default(), images: 10, conditions: true, scored: true, fingerprint: "f".into(), missing_classes: vec![], score: None, map50_95: None, ci95: None, conditions_run: 0, speed: None, usage: None, error: None, hint: None };
     }
 
     #[test]

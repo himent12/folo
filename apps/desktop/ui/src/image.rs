@@ -21,9 +21,7 @@ pub struct RenderImage {
 }
 
 impl PartialEq for RenderImage {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
+    crate::impl_fns! { fn eq(&self, other: &Self) -> bool => self.id == other.id; }
 }
 impl Eq for RenderImage {}
 
@@ -33,31 +31,20 @@ impl RenderImage {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self { id: ImageId(NEXT_ID.fetch_add(1, Ordering::Relaxed)), scale_factor: 1.0, data: data.into() }
     }
-    /// The bytes of frame `frame_index` (BGRA), if it exists.
-    pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data.get(frame_index).map(|frame| frame.buffer().as_raw().as_slice())
-    }
-    /// The size of frame `frame_index`, in pixels.
-    pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        let (width, height) = self.data[frame_index].buffer().dimensions();
-        size(width.into(), height.into())
-    }
-    /// The display size of frame `frame_index`, adjusted for `scale_factor`.
-    pub fn render_size(&self, frame_index: usize) -> Size<Pixels> {
-        self.size(frame_index).map(|v| (v.0 as f32 / self.scale_factor).into())
-    }
-    /// The delay of frame `frame_index` from the previous one.
-    pub fn delay(&self, frame_index: usize) -> Delay {
-        self.data[frame_index].delay()
-    }
-    /// How many frames the image has.
-    pub fn frame_count(&self) -> usize {
-        self.data.len()
+    crate::impl_fns! {
+        /// The bytes of frame `frame_index` (BGRA), if it exists.
+        pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> => self.data.get(frame_index).map(|frame| frame.buffer().as_raw().as_slice());
+        /// The size of frame `frame_index`, in pixels.
+        pub fn size(&self, frame_index: usize) -> Size<DevicePixels> => { let (w, h) = self.data[frame_index].buffer().dimensions(); size(w.into(), h.into()) };
+        /// The display size of frame `frame_index`, adjusted for `scale_factor`.
+        pub fn render_size(&self, frame_index: usize) -> Size<Pixels> => self.size(frame_index).map(|v| (v.0 as f32 / self.scale_factor).into());
+        /// The delay of frame `frame_index` from the previous one.
+        pub fn delay(&self, frame_index: usize) -> Delay => self.data[frame_index].delay();
+        /// How many frames the image has.
+        pub fn frame_count(&self) -> usize => self.data.len();
     }
 }
 
 impl fmt::Debug for RenderImage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ImageData").field("id", &self.id).field("size", &self.size(0)).finish()
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.debug_struct("ImageData").field("id", &self.id).field("size", &self.size(0)).finish(); }
 }

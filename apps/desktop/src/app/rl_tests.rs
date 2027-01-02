@@ -1,5 +1,4 @@
-//! Unit & UI-driver tests for the Reinforcement Learning screen, state/actions, SSE live updates,
-//! and "RL this model" handoffs from Model detail and World Models.
+//! Reinforcement Learning screen, state/actions, SSE live updates, and "RL this model" handoffs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,211 +6,152 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use crate::api::*;
-use crate::app::test_helpers::{AppHarness, delegate_backend_core};
-use crate::app::{Route, Section};
+use crate::app::test_helpers::{AppHarness, CallGate, delegate_backend_core};
+use crate::app::{FoloApp, Route, Section};
 use crate::rl::RlTab;
 use crate::world::WorldTab;
 
-#[test]
-fn rl_route_parse_path_and_section() {
-    assert_eq!(Route::parse("/rl"), Some(Route::Rl));
-    assert_eq!(Route::parse("rl"), Some(Route::Rl));
-    assert_eq!(Route::Rl.path(), "/rl");
-    assert_eq!(Route::Rl.section(), Section::Rl);
+fn assert_envs(app: &FoloApp, want: &[&str]) {
+    let ids = &app.rl.selected_env_ids;
+    assert!(ids.len() == want.len() && want.iter().all(|w| ids.contains(*w)), "got {ids:?}, want {want:?}");
 }
 
 #[test]
-fn rl_studio_loads_generates_envs_and_runs_to_policy_completion() {
+fn rl_studio_routes_handoffs_feature_gate_and_action_space_compatibility() {
+    assert_eq!(
+        (Route::parse("/rl"), Route::parse("rl"), Route::Rl.path().as_str(), Route::Rl.section()),
+        (Some(Route::Rl), Some(Route::Rl), "/rl", Section::Rl)
+    );
+
     let api = Arc::new(crate::api::mock::MockBackend::new(4200, false));
     let mut h = AppHarness::open_with(api);
     h.nav(Route::Rl);
-    h.settle();
-
     h.read(|app| {
-        assert_eq!(app.route, Route::Rl);
-        assert!(app.rl_on());
+        assert!(app.route == Route::Rl && app.rl_on());
         let agents = app.rl.agents.ready().expect("rl agents loaded");
         assert_eq!(agents.len(), 3);
-        assert!(agents.iter().any(|a| a.id == LabelAgentId::Claude));
-        assert!(agents.iter().any(|a| a.id == LabelAgentId::Codex));
-        assert!(agents.iter().any(|a| a.id == LabelAgentId::Antigravity));
-        assert!(!app.rl.base_models.ready().unwrap().is_empty());
-        assert!(!app.rl.envs.ready().unwrap().is_empty());
-        // Default selection picks a single compatible env, never mixing incompatible action spaces.
-        assert_eq!(app.rl.selected_env_ids.len(), 1);
-        assert!(app.rl.selected_env_ids.contains("builtin_arena_chase"));
-        assert!(!app.rl.previews.is_empty(), "expected env preview PNG bytes");
+        for id in [LabelAgentId::Claude, LabelAgentId::Codex, LabelAgentId::Antigravity] {
+            assert!(agents.iter().any(|a| a.id == id));
+        }
+        assert!(!app.rl.base_models.ready().unwrap().is_empty() && !app.rl.envs.ready().unwrap().is_empty());
+        assert_envs(app, &["builtin_arena_chase"]);
+        assert!(!app.rl.previews.is_empty());
     });
 
-    // Exercise state selection helpers & preset budgets
     h.act(|app, _| {
-        app.rl.apply_preset(RlPreset::Fast);
-        assert_eq!((app.rl.iterations, app.rl.episodes_per_env, app.rl.dyna_rounds), (8, 2, 1));
-        app.rl.apply_preset(RlPreset::Sota);
-        assert_eq!((app.rl.iterations, app.rl.episodes_per_env, app.rl.dyna_rounds), (50, 8, 4));
+        for (preset, want) in [(RlPreset::Fast, (8, 2, 1)), (RlPreset::Sota, (50, 8, 4))] {
+            app.rl.apply_preset(preset);
+            assert_eq!((app.rl.iterations, app.rl.episodes_per_env, app.rl.dyna_rounds), want);
+        }
         app.rl.apply_preset(RlPreset::Fast);
         app.rl.clear_env_selection();
-        assert!(app.rl.selected_env_ids.is_empty());
+        assert_envs(app, &[]);
         app.rl.select_all_envs();
-        // Scoped to the selected base model's 5-way action space (excludes 3-way breakout).
-        assert_eq!(app.rl.selected_env_ids.len(), 3);
-        assert!(!app.rl.selected_env_ids.contains("builtin_breakout_rally"));
+        assert!(
+            app.rl.selected_env_ids.len() == 3 && !app.rl.selected_env_ids.contains("builtin_breakout_rally")
+        );
         let first = app.rl.envs.ready().unwrap()[0].id.clone();
         app.rl.toggle_env(&first);
         assert_eq!(app.rl.selected_env_ids.len(), 2);
     });
 
-    // Generate 2 new environments via Antigravity
     let before_envs = h.read(|app| app.rl.envs.ready().unwrap().len());
     h.act_settle(|app, cx| {
-        app.rl.agent_id = LabelAgentId::Antigravity;
-        app.rl.count = 2;
-        app.rl.goal = "stress-test moving obstacle evasion".into();
-        app.rl.difficulty_spread = "adversarial".into();
+        (app.rl.agent_id, app.rl.count) = (LabelAgentId::Antigravity, 2);
+        (app.rl.goal, app.rl.difficulty_spread) =
+            ("stress-test moving obstacle evasion".into(), "adversarial".into());
         app.rl_generate_envs(cx);
     });
     h.read(|app| {
-        assert!(!app.rl.generating);
-        assert!(app.rl.gen_error.is_none());
+        assert!(!app.rl.generating && app.rl.gen_error.is_none());
         assert_eq!(app.rl.envs.ready().unwrap().len(), before_envs + 2);
-        assert!(app.rl.last_rationale.is_some());
-        assert!(app.rl.last_usage.is_some());
+        assert!(app.rl.last_rationale.is_some() && app.rl.last_usage.is_some());
     });
 
-    // Launch a fast RL run and pump SSE events until completion
     let before_policies = h.read(|app| app.rl.policies.ready().unwrap().len());
     h.act_settle(|app, cx| {
-        app.frozen = false;
-        app.rl.iterations = 3;
+        (app.frozen, app.rl.iterations) = (false, 3);
         app.rl_start_run(cx);
     });
-    let run_id = h.read(|app| app.rl.active_run_id.clone().expect("active run created"));
+    let run_id = h.read(|app| app.rl.active_run_id.clone().expect("active run"));
     for tick in 1..=80 {
         std::thread::sleep(Duration::from_millis(15));
-        h.act_settle(|app, cx| {
-            app.rl_pump(tick, cx);
-        });
-        let done = h.read(|app| {
+        h.act_settle(|app, cx| _ = app.rl_pump(tick, cx));
+        if h.read(|app| {
             app.rl
                 .runs
                 .ready()
                 .and_then(|l| l.iter().find(|r| r.id == run_id))
                 .is_some_and(|r| r.status == RlRunStatus::Done)
-        });
-        if done {
+        }) {
             break;
         }
     }
     h.read(|app| {
         let run = app.rl.runs.ready().unwrap().iter().find(|r| r.id == run_id).unwrap();
-        assert_eq!(run.status, RlRunStatus::Done);
-        assert!(run.policy_id.is_some());
-        assert!(app.rl.policies.ready().unwrap().len() > before_policies);
+        assert!(
+            run.status == RlRunStatus::Done
+                && run.policy_id.is_some()
+                && app.rl.policies.ready().unwrap().len() > before_policies
+        );
     });
-
-    // Render Runs and Policies sub-tabs cleanly
     for tab in [RlTab::Runs, RlTab::Policies, RlTab::Studio] {
         h.act_frame(|app, cx| app.rl_set_tab(tab, cx));
         h.check_eq(|app| app.rl.tab, tab);
     }
-}
 
-#[test]
-fn rl_handoff_from_model_detail_and_world_models_selects_base_model() {
     let mut h = AppHarness::settled();
-
-    // Handoff from Model detail -> detect:<id>
     let model_id = h.first_model();
     h.nav(Route::Model(model_id.clone()));
-    h.settle();
     h.activate_settle("model-rl");
-    h.read(|app| {
-        assert_eq!(app.route, Route::Rl);
-        assert_eq!(app.rl.selected_base_id.as_deref(), Some(format!("detect:{model_id}").as_str()));
+    h.check(|app| {
+        app.route == Route::Rl
+            && app.rl.selected_base_id.as_deref() == Some(format!("detect:{model_id}").as_str())
     });
-
-    // Handoff from World Models -> world:<id>
     h.nav(Route::World);
-    h.settle();
     h.world_tab(WorldTab::Models);
-    h.frame();
     h.activate_settle("world-model-rl-wm_arena");
-    h.read(|app| {
-        assert_eq!(app.route, Route::Rl);
-        assert_eq!(app.rl.selected_base_id.as_deref(), Some("world:wm_arena"));
-    });
-}
-
-#[test]
-fn rl_screen_handles_unsupported_server_gracefully() {
-    let mut h = AppHarness::settled();
-    h.drive_frame(|app, w, cx| {
-        app.store.features.retain(|f| f != FEATURE_RL);
-        app.navigate(Route::Rl, w, cx);
-    });
-    h.assert_keys(&["rl-settings"]);
-}
-
-#[test]
-fn rl_default_and_select_all_respect_action_space_compatibility() {
-    let mut h = AppHarness::on(Route::Rl);
-    h.settle();
+    h.check(|app| app.route == Route::Rl && app.rl.selected_base_id.as_deref() == Some("world:wm_arena"));
 
     h.act(|app, _| {
-        // Explicit 3-way base model selects only the matching 3-way env.
         app.rl.selected_base_id = Some("world:wm_breakout".into());
         app.rl.select_default_env();
-        assert_eq!(app.rl.selected_env_ids.len(), 1);
-        assert!(app.rl.selected_env_ids.contains("builtin_breakout_rally"));
+        assert_envs(app, &["builtin_breakout_rally"]);
         app.rl.select_all_envs();
-        assert_eq!(app.rl.selected_env_ids.len(), 1);
-        assert!(app.rl.selected_env_ids.contains("builtin_breakout_rally"));
+        assert_envs(app, &["builtin_breakout_rally"]);
 
-        // Detector base model (action_space: None): default picks single first env;
-        // select_all_envs scopes to the first currently selected env's action space.
         app.rl.selected_base_id = Some("detect:m_44c0".into());
         app.rl.select_default_env();
-        assert_eq!(app.rl.selected_env_ids.len(), 1);
-        assert!(app.rl.selected_env_ids.contains("builtin_arena_chase"));
-
+        assert_envs(app, &["builtin_arena_chase"]);
         app.rl.clear_env_selection();
         app.rl.toggle_env("builtin_breakout_rally");
         app.rl.select_all_envs();
-        assert_eq!(app.rl.selected_env_ids.len(), 1);
-        assert!(app.rl.selected_env_ids.contains("builtin_breakout_rally"));
-
-        // With no env selected and detector base model, select_all_envs scopes to first available env's space.
+        assert_envs(app, &["builtin_breakout_rally"]);
         app.rl.clear_env_selection();
         app.rl.select_all_envs();
-        assert_eq!(app.rl.selected_env_ids.len(), 3);
-        assert!(!app.rl.selected_env_ids.contains("builtin_breakout_rally"));
+        assert!(
+            app.rl.selected_env_ids.len() == 3 && !app.rl.selected_env_ids.contains("builtin_breakout_rally")
+        );
 
-        // Explicit continuous base model with NO matching env leaves selection empty (never picks incompatible env).
-        app.rl.selected_base_id = Some("world:wm_drive".into());
-        app.rl.select_default_env();
-        assert!(app.rl.selected_env_ids.is_empty());
-        app.rl.select_all_envs();
-        assert!(app.rl.selected_env_ids.is_empty());
-
-        // Same-arity discrete space with different/reordered action names (["stay", "up", "down"] vs
-        // builtin_breakout_rally's ["stay", "left", "right"]) must be treated as incompatible.
-        let mut reordered_base = app.rl.base_models.ready().unwrap()[0].clone();
-        reordered_base.id = "world:wm_vertical3".into();
-        reordered_base.action_space =
+        let mut reordered = app.rl.base_models.ready().unwrap()[0].clone();
+        reordered.id = "world:wm_vertical3".into();
+        reordered.action_space =
             Some(WorldActionSpace::Discrete { names: vec!["stay".into(), "up".into(), "down".into()] });
-        app.rl.base_models.ready_mut().unwrap().push(reordered_base);
-        app.rl.selected_base_id = Some("world:wm_vertical3".into());
-        app.rl.select_default_env();
-        assert!(
-            app.rl.selected_env_ids.is_empty(),
-            "reordered/mismatched 3-way discrete base must not select incompatible breakout env"
-        );
-        app.rl.select_all_envs();
-        assert!(
-            app.rl.selected_env_ids.is_empty(),
-            "select_all_envs must stay empty when no env matches base discrete action names"
-        );
+        app.rl.base_models.ready_mut().unwrap().push(reordered);
+        for id in ["world:wm_drive", "world:wm_vertical3"] {
+            app.rl.selected_base_id = Some(id.into());
+            app.rl.select_default_env();
+            assert_envs(app, &[]);
+            app.rl.select_all_envs();
+            assert_envs(app, &[]);
+        }
     });
+
+    h.drive_frame(|app, _, cx| {
+        app.store.features.retain(|f| f != FEATURE_RL);
+        cx.notify();
+    });
+    h.assert_keys(&["rl-settings"]);
 }
 
 crate::struct_defaults! {
@@ -223,36 +163,17 @@ struct CountingRlBackend => fn init() {
     metrics_fetches: AtomicUsize,
     last_amp: std::sync::Mutex<Option<bool>>,
     metrics_override: std::sync::Mutex<Option<RlRunMetrics>>,
-    metrics_gate: std::sync::Mutex<Option<Arc<crate::app::test_helpers::CallGate>>>,
+    metrics_gate: std::sync::Mutex<Option<Arc<CallGate>>>,
     next_events: std::sync::Mutex<Option<RlSubscription>>,
 }
 }
 
 impl CountingRlBackend {
-    fn new() -> Arc<Self> {
-        Arc::new(Self::init())
-    }
-
-    fn reset_counts(&self) {
-        for c in
-            [&self.runs_fetches, &self.policies_fetches, &self.base_models_fetches, &self.metrics_fetches]
-        {
-            c.store(0, Ordering::SeqCst);
-        }
-    }
-
-    fn counts(&self) -> (usize, usize, usize, usize) {
-        (
-            self.runs_fetches.load(Ordering::SeqCst),
-            self.policies_fetches.load(Ordering::SeqCst),
-            self.base_models_fetches.load(Ordering::SeqCst),
-            self.metrics_fetches.load(Ordering::SeqCst),
-        )
-    }
-
-    fn set_metrics(&self, run_id: &str, iterations: Vec<RlRunIteration>) {
-        *self.metrics_override.lock().unwrap() =
-            Some(RlRunMetrics { run_id: run_id.into(), iterations, env_scores: Vec::new() });
+    crate::impl_fns! {
+        fn new() -> Arc<Self> => Arc::new(Self::init());
+        fn reset_counts(&self) => for c in [&self.runs_fetches, &self.policies_fetches, &self.base_models_fetches, &self.metrics_fetches] { c.store(0, Ordering::SeqCst); };
+        fn counts(&self) -> (usize, usize, usize, usize) => (self.runs_fetches.load(Ordering::SeqCst), self.policies_fetches.load(Ordering::SeqCst), self.base_models_fetches.load(Ordering::SeqCst), self.metrics_fetches.load(Ordering::SeqCst));
+        fn set_metrics(&self, run_id: &str, iterations: Vec<RlRunIteration>) => *self.metrics_override.lock().unwrap() = Some(RlRunMetrics { run_id: run_id.into(), iterations, env_scores: Vec::new() });
     }
 }
 
@@ -263,7 +184,6 @@ impl Backend for CountingRlBackend {
         self.base_models_fetches.fetch_add(1, Ordering::SeqCst);
         self.inner.rl_base_models()
     }
-
     fn rl_runs(&self) -> ApiResult<Vec<RlRun>> {
         self.runs_fetches.fetch_add(1, Ordering::SeqCst);
         self.inner.rl_runs()
@@ -272,10 +192,9 @@ impl Backend for CountingRlBackend {
         *self.last_amp.lock().unwrap() = Some(cfg.amp);
         self.inner.create_rl_run(cfg)
     }
-
     fn rl_run_metrics(&self, id: &str) -> ApiResult<RlRunMetrics> {
         self.metrics_fetches.fetch_add(1, Ordering::SeqCst);
-        crate::app::test_helpers::CallGate::pause_slot(&self.metrics_gate);
+        CallGate::pause_slot(&self.metrics_gate);
         if let Some(ov) = self.metrics_override.lock().unwrap().clone() {
             return Ok(ov);
         }
@@ -297,61 +216,42 @@ crate::impl_fns! {
     fn make_rl_iter(iteration: u32, total_iterations: u32, mean_return: f32) -> RlRunIteration => RlRunIteration {
         iteration, total_iterations, actor_loss: 0.2, critic_loss: 0.3, entropy: 0.8, mean_return, elapsed_s: f64::from(iteration),
     };
-    fn iter_nums(app: &crate::app::FoloApp) -> Vec<u32> => app.rl.active_metrics.as_ref().unwrap().iterations.iter().map(|i| i.iteration).collect();
+    fn iter_nums(app: &FoloApp) -> Vec<u32> => app.rl.active_metrics.as_ref().unwrap().iterations.iter().map(|i| i.iteration).collect();
 }
 
-fn open_counted_rl() -> (Arc<CountingRlBackend>, AppHarness) {
+fn open_counted_rl() -> (Arc<CountingRlBackend>, AppHarness, String) {
     let api = CountingRlBackend::new();
     let mut h = AppHarness::open_scaled(api.clone(), 1280., 800., 1.0);
     h.nav(Route::Rl);
-    h.settle();
-    (api, h)
-}
-
-fn start_frozen_run(h: &mut AppHarness) -> String {
-    h.act_settle(crate::app::FoloApp::rl_start_run);
-    h.read(|app| app.rl.active_run_id.clone().expect("active run"))
+    h.act_settle(FoloApp::rl_start_run);
+    let run_id = h.read(|app| app.rl.active_run_id.clone().expect("active run"));
+    (api, h, run_id)
 }
 
 #[test]
-fn rl_terminal_status_event_closes_stream_deduplicates_iterations_and_refreshes() {
-    let (api, mut h) = open_counted_rl();
-
-    // Create a frozen (running) RL run and attach a synthetic SSE channel.
-    let run_id = start_frozen_run(&mut h);
-
+fn rl_sse_lifecycle_dedup_reconnect_and_amp_capability_gating() {
+    let (api, mut h, run_id) = open_counted_rl();
     let (tx, rx) = channel();
     let (sub, _cancel) = EventStream::new(rx);
     for ev in [
         RlEvent::Iteration(make_rl_iter(1, 4, 5.0)),
         RlEvent::Iteration(make_rl_iter(2, 4, 8.0)),
-        // Reconnect/resync replay of iteration 1 (duplicate, out of order) must not duplicate or regress.
         RlEvent::Iteration(make_rl_iter(1, 4, 5.5)),
-        // Terminal Status event must transition run, close subscription, and trigger completion refreshes.
         RlEvent::Status(StatusEvent::new(RunStatus::Completed, None)),
     ] {
         tx.send(ev).unwrap();
     }
-
     api.reset_counts();
     h.act(|app, cx| {
         app.rl.events = Some((run_id.clone(), sub));
-        assert!(app.rl_pump(1, cx));
-        // Before the async refresh overwrites active_metrics, verify deduplication and stream closure.
-        assert!(app.rl.events.is_none(), "terminal Status must close subscription");
+        assert!(app.rl_pump(1, cx) && app.rl.events.is_none());
         let iters = &app.rl.active_metrics.as_ref().unwrap().iterations;
-        assert_eq!(iter_nums(app), vec![1, 2], "duplicate iteration on resync must be deduplicated");
-        assert!((iters[0].mean_return - 5.5).abs() < 1e-5);
+        assert!(iter_nums(app) == vec![1, 2] && (iters[0].mean_return - 5.5).abs() < 1e-5);
         let run = app.rl.runs.ready().unwrap().iter().find(|r| r.id == run_id).unwrap();
         assert_eq!((run.status, run.phase, run.iteration), (RlRunStatus::Done, RlRunPhase::Done, 2));
     });
     h.settle();
-    assert_eq!(api.counts(), (1, 1, 1, 1), "expected runs/policies/base_models/metrics refreshes");
-}
-
-#[test]
-fn rl_start_run_amp_requires_non_cpu_auto_device() {
-    let (api, mut h) = open_counted_rl();
+    assert_eq!(api.counts(), (1, 1, 1, 1));
 
     for (cap, expect_amp) in [
         (None, false),
@@ -369,16 +269,10 @@ fn rl_start_run_amp_requires_non_cpu_auto_device() {
             });
             app.rl_start_run(cx);
         });
-        assert_eq!(*api.last_amp.lock().unwrap(), Some(expect_amp), "unexpected amp for {cap:?}");
+        assert_eq!(*api.last_amp.lock().unwrap(), Some(expect_amp), "cap={cap:?}");
     }
-}
 
-#[test]
-fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_live_events() {
-    let (api, mut h) = open_counted_rl();
-    let run_id = start_frozen_run(&mut h);
-
-    // Initial live stream delivers iteration 1, then disconnects mid-run without a terminal event.
+    let (api, mut h, run_id) = open_counted_rl();
     let (tx1, rx1) = channel();
     let (sub1, _cancel1) = EventStream::new(rx1);
     tx1.send(RlEvent::Iteration(make_rl_iter(1, 6, 4.0))).unwrap();
@@ -387,18 +281,16 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
         assert!(app.rl_pump(1, cx) && iter_nums(app) == vec![1]);
     });
 
-    // Mid-run disconnect reconciles missed iteration 2 immediately.
     drop(tx1);
     api.set_metrics(&run_id, vec![make_rl_iter(1, 6, 4.0), make_rl_iter(2, 6, 7.5)]);
     api.reset_counts();
     h.act_settle(|app, cx| {
         app.rl_pump(2, cx);
-        assert!(app.rl.events.is_none(), "disconnected SSE stream must be cleared");
+        assert!(app.rl.events.is_none());
     });
-    assert_eq!((api.counts().0, api.counts().3), (1, 1), "disconnect must refresh runs + metrics");
+    assert_eq!((api.counts().0, api.counts().3), (1, 1));
     h.check_eq(iter_nums, vec![1, 2]);
 
-    // Reconnect fetches missed iteration 3 while a newer live SSE event (iteration 4) arrives in flight.
     api.reset_counts();
     let (tx2, rx2) = channel();
     let (sub2, _cancel2) = EventStream::new(rx2);
@@ -407,7 +299,7 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
         &run_id,
         vec![make_rl_iter(1, 6, 4.0), make_rl_iter(2, 6, 7.5), make_rl_iter(3, 6, 10.0)],
     );
-    let (entered_rx, gate_tx) = crate::app::test_helpers::CallGate::arm(&api.metrics_gate);
+    let (entered_rx, gate_tx) = CallGate::arm(&api.metrics_gate);
     h.upd_cx(|app, cx| {
         app.frozen = false;
         app.rl_pump(20, cx);
@@ -418,24 +310,16 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
         h.app.pump_progress(std::time::Duration::from_millis(5));
     }
     h.settle_held(1);
-    assert_eq!((api.counts().0, api.counts().3), (1, 1), "reconnect must refresh runs + metrics");
+    assert_eq!((api.counts().0, api.counts().3), (1, 1));
 
-    // While the reconnect metrics fetch is still in flight, deliver newer live iteration 4.
     tx2.send(RlEvent::Iteration(make_rl_iter(4, 6, 13.5))).unwrap();
     h.upd_cx(|app, cx| {
-        assert!(app.rl.events.is_some(), "reconnected SSE stream must be attached");
-        assert!(app.rl_pump(21, cx) && iter_nums(app) == vec![1, 2, 4]);
+        assert!(app.rl.events.is_some() && app.rl_pump(21, cx) && iter_nums(app) == vec![1, 2, 4])
     });
-
-    // Release the in-flight reconnect metrics fetch ([1, 2, 3]); merge must add 3 without dropping 4.
     h.release_tx(gate_tx);
     h.read(|app| {
         let iters = &app.rl.active_metrics.as_ref().unwrap().iterations;
-        assert_eq!(
-            iter_nums(app),
-            vec![1, 2, 3, 4],
-            "missed iteration 3 merged while live iteration 4 preserved"
-        );
+        assert_eq!(iter_nums(app), vec![1, 2, 3, 4]);
         assert!((iters[2].mean_return - 10.0).abs() < 1e-5 && (iters[3].mean_return - 13.5).abs() < 1e-5);
     });
 }

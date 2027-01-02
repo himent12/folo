@@ -501,7 +501,7 @@ fn layout_style_matches_style_to_taffy_on_every_getter() {
             (t.scrollbar_width().to_bits(), t.flex_grow().to_bits(), t.flex_shrink().to_bits()),
             "{label}"
         );
-        macro_rules! grid_counts {
+        macro_rules! grid_info {
             ($s:expr) => {
                 (
                     $s.grid_auto_rows().count(),
@@ -509,20 +509,12 @@ fn layout_style_matches_style_to_taffy_on_every_getter() {
                     $s.grid_template_areas().map(Iterator::count),
                     $s.grid_template_column_names().map(Iterator::count),
                     $s.grid_template_row_names().map(Iterator::count),
+                    collect_tracks($s.grid_template_rows()),
+                    collect_tracks($s.grid_template_columns()),
                 )
             };
         }
-        assert_eq!(grid_counts!(c), grid_counts!(t), "{label}");
-        assert_eq!(
-            collect_tracks(c.grid_template_rows()),
-            collect_tracks(t.grid_template_rows()),
-            "{label} grid_rows"
-        );
-        assert_eq!(
-            collect_tracks(c.grid_template_columns()),
-            collect_tracks(t.grid_template_columns()),
-            "{label} grid_cols"
-        );
+        assert_eq!(grid_info!(c), grid_info!(t), "{label}");
     };
 
     assert_eq!(LayoutStyle::from_ui(&Style::default(), px(16.), 1.5), LayoutStyle::DEFAULT);

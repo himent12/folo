@@ -182,24 +182,13 @@ fn is_printable_key(key: &str) -> bool {
             && n.bytes().all(|b| b.is_ascii_digit())
             && n.parse::<u8>().is_ok_and(|k| (1..=35).contains(&k))
     });
-    !is_fn_key
-        && !matches!(
-            key,
-            "backspace"
-                | "delete"
-                | "left"
-                | "right"
-                | "up"
-                | "down"
-                | "pageup"
-                | "pagedown"
-                | "insert"
-                | "home"
-                | "end"
-                | "back"
-                | "forward"
-                | "escape"
-        )
+    #[rustfmt::skip]
+    let non_printable = matches!(
+        key,
+        "backspace" | "delete" | "left" | "right" | "up" | "down" | "pageup" | "pagedown"
+            | "insert" | "home" | "end" | "back" | "forward" | "escape"
+    );
+    !is_fn_key && !non_printable
 }
 
 impl Display for Keystroke {

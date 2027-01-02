@@ -14,39 +14,39 @@ fn bad(msg: impl Into<String>) -> ApiError {
     err("invalid_body", msg)
 }
 
+fn check_opt<T: std::fmt::Display>(
+    val: Option<T>,
+    ok: impl FnOnce(&T) -> bool,
+    field: &str,
+    rule: &str,
+) -> ApiResult<()> {
+    match val {
+        Some(v) if !ok(&v) => Err(bad(format!("field `{field}`: {rule}, got {v}"))),
+        _ => Ok(()),
+    }
+}
+
 fn check_profile_request(req: &InferenceProfileRequest) -> ApiResult<()> {
-    ensure!(
-        req.budget_ms.is_none_or(|b| b.is_finite() && b > 0.0),
-        bad(format!("field `budget_ms`: must be finite and > 0, got {}", req.budget_ms.unwrap()))
-    );
+    check_opt(req.budget_ms, |&b| b.is_finite() && b > 0.0, "budget_ms", "must be finite and > 0")?;
     ensure!(
         req.override_preset != Some(InferencePreset::Unknown),
         bad("field `override_preset`: expected fast, balanced, or accurate")
     );
     ensure!(req.task != Some(InferenceTask::Unknown), bad("field `task`: expected predict or val"));
-    ensure!(
-        req.imgsz.is_none_or(|s| s.is_multiple_of(32) && (32..=MAX_PROFILE_IMGSZ).contains(&s)),
-        bad(format!(
-            "field `imgsz`: must be a multiple of 32 in 32..={MAX_PROFILE_IMGSZ}, got {}",
-            req.imgsz.unwrap()
-        ))
-    );
-    ensure!(
-        req.conf.is_none_or(|c| (0.0..=1.0).contains(&c)),
-        bad(format!("field `conf`: must be in 0..=1, got {}", req.conf.unwrap()))
-    );
-    ensure!(
-        req.max_det.is_none_or(|m| (1..=MAX_PROFILE_MAX_DET).contains(&m)),
-        bad(format!("field `max_det`: must be in 1..={MAX_PROFILE_MAX_DET}, got {}", req.max_det.unwrap()))
-    );
-    ensure!(
-        req.warmup.is_none_or(|w| w <= MAX_PROFILE_WARMUP),
-        bad(format!("field `warmup`: must be at most {MAX_PROFILE_WARMUP}, got {}", req.warmup.unwrap()))
-    );
-    ensure!(
-        req.repeats.is_none_or(|r| (1..=MAX_PROFILE_REPEATS).contains(&r)),
-        bad(format!("field `repeats`: must be in 1..={MAX_PROFILE_REPEATS}, got {}", req.repeats.unwrap()))
-    );
+    let imgsz_rule = format!("must be a multiple of 32 in 32..={MAX_PROFILE_IMGSZ}");
+    check_opt(
+        req.imgsz,
+        |&s| s.is_multiple_of(32) && (32..=MAX_PROFILE_IMGSZ).contains(&s),
+        "imgsz",
+        &imgsz_rule,
+    )?;
+    check_opt(req.conf, |&c| (0.0..=1.0).contains(&c), "conf", "must be in 0..=1")?;
+    let max_det_rule = format!("must be in 1..={MAX_PROFILE_MAX_DET}");
+    check_opt(req.max_det, |&m| (1..=MAX_PROFILE_MAX_DET).contains(&m), "max_det", &max_det_rule)?;
+    let warmup_rule = format!("must be at most {MAX_PROFILE_WARMUP}");
+    check_opt(req.warmup, |&w| w <= MAX_PROFILE_WARMUP, "warmup", &warmup_rule)?;
+    let rep_rule = format!("must be in 1..={MAX_PROFILE_REPEATS}");
+    check_opt(req.repeats, |&r| (1..=MAX_PROFILE_REPEATS).contains(&r), "repeats", &rep_rule)?;
     if let Some(s) = req.imgsz {
         check_profile_workload(s, req)?;
     }
@@ -139,33 +139,35 @@ pub(super) fn mock_effective(
         notes.push(format!("edge refinement skipped for {mv} inference"));
     }
     if !raw_legacy {
-        if tier == "iou_head" && eff_preset != Some(InferencePreset::Fast) {
-            notes.push("SEBF preserves native iou_head scoring".into());
-        } else if tier == "custom_o2m" && eff_preset == Some(InferencePreset::Balanced) {
-            notes.push("custom checkpoint uses model-free SEBF without COCO score calibration".into());
-        } else if tier == "custom_o2m" && eff_preset == Some(InferencePreset::Accurate) {
-            notes.push("custom checkpoint uses analytical DFL-Loop without COCO edge refinement".into());
-        } else if is_o2o && eff_preset != Some(InferencePreset::Fast) {
-            notes.push("end-to-end o2o head uses NMS-free top-k selection".into());
-        }
+        let note = match (tier, eff_preset) {
+            ("iou_head", p) if p != Some(InferencePreset::Fast) => {
+                Some("SEBF preserves native iou_head scoring")
+            }
+            ("custom_o2m", Some(InferencePreset::Balanced)) => {
+                Some("custom checkpoint uses model-free SEBF without COCO score calibration")
+            }
+            ("custom_o2m", Some(InferencePreset::Accurate)) => {
+                Some("custom checkpoint uses analytical DFL-Loop without COCO edge refinement")
+            }
+            _ if is_o2o && eff_preset != Some(InferencePreset::Fast) => {
+                Some("end-to-end o2o head uses NMS-free top-k selection")
+            }
+            _ => None,
+        };
+        notes.extend(note.map(Into::into));
     }
     let eff_iou = iou.unwrap_or(default_iou);
-    let mut overrides = Vec::new();
-    if imgsz.is_some() {
-        overrides.push("imgsz".into());
-    }
-    if rect.is_some() {
-        overrides.push("rect".into());
-    }
-    if (conf - if task == InferenceTask::Val { 0.001 } else { 0.25 }).abs() > 1e-6 {
-        overrides.push("conf".into());
-    }
-    if iou.is_some_and(|v| (v - default_iou).abs() > 1e-6) {
-        overrides.push("iou".into());
-    }
-    if max_det != 300 {
-        overrides.push("max_det".into());
-    }
+    let overrides: Vec<String> = [
+        (imgsz.is_some(), "imgsz"),
+        (rect.is_some(), "rect"),
+        ((conf - if task == InferenceTask::Val { 0.001 } else { 0.25 }).abs() > 1e-6, "conf"),
+        (iou.is_some_and(|v| (v - default_iou).abs() > 1e-6), "iou"),
+        (max_det != 300, "max_det"),
+    ]
+    .into_iter()
+    .filter(|&(on, _)| on)
+    .map(|(_, k)| k.into())
+    .collect();
     EffectiveInference {
         preset: eff_preset,
         task,
@@ -297,37 +299,21 @@ impl MockBackend {
         let (recommended, meets_budget, mut reason) = match req.budget_ms {
             Some(b) => {
                 let b_str = format_budget(b);
-                if acc_distinct && presets[2].median_ms <= b {
+                if let Some(p) = [(2, acc_distinct), (1, bal_distinct), (0, true)]
+                    .into_iter()
+                    .find_map(|(i, ok)| (ok && presets[i].median_ms <= b).then_some(&presets[i]))
+                {
                     (
-                        InferencePreset::Accurate,
+                        p.preset,
                         Some(true),
-                        format!(
-                            "accurate meets the {b_str} ms budget (median {:.2} ms)",
-                            presets[2].median_ms
-                        ),
-                    )
-                } else if bal_distinct && presets[1].median_ms <= b {
-                    (
-                        InferencePreset::Balanced,
-                        Some(true),
-                        format!(
-                            "balanced meets the {b_str} ms budget (median {:.2} ms)",
-                            presets[1].median_ms
-                        ),
-                    )
-                } else if presets[0].median_ms <= b {
-                    (
-                        InferencePreset::Fast,
-                        Some(true),
-                        format!("fast meets the {b_str} ms budget (median {:.2} ms)", presets[0].median_ms),
+                        format!("{} meets the {b_str} ms budget (median {:.2} ms)", p.preset, p.median_ms),
                     )
                 } else {
-                    let fastest_idx = distinct
+                    let fastest = &presets[distinct
                         .iter()
                         .copied()
                         .min_by(|&a, &c| presets[a].median_ms.total_cmp(&presets[c].median_ms))
-                        .unwrap_or(0);
-                    let fastest = &presets[fastest_idx];
+                        .unwrap_or(0)];
                     (
                         fastest.preset,
                         Some(false),

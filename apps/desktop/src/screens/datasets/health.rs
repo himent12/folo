@@ -158,16 +158,10 @@ pub fn health_checks(d: &Dataset, s: &DatasetStats, counts: Option<&IssueCounts>
     out
 }
 
-pub fn finding_count(items: &[Finding]) -> usize {
-    items.iter().filter(|f| f.severity != Severity::Ok).count()
-}
-
-fn words_w(s: &str) -> f32 {
-    let mut w = 0.;
-    while may_overflow(s, ty::SM.size, w) {
-        w += 4.;
-    }
-    w
+crate::impl_fns! {
+    pub fn finding_count(items: &[Finding]) -> usize => items.iter().filter(|f| f.severity != Severity::Ok).count();
+    fn words_w(s: &str) -> f32 => { let mut w = 0.; while may_overflow(s, ty::SM.size, w) { w += 4.; } w };
+    pub fn findings_text(items: &[Finding]) -> String => items.iter().map(|f| format!("{}: {}", f.short, f.detail)).collect::<Vec<_>>().join(" · ");
 }
 
 pub fn findings_that_fit(items: &[Finding], width: f32) -> usize {
@@ -223,23 +217,14 @@ pub fn health_line(t: &Theme, items: &[Finding], width: f32) -> folo_ui::Div {
         })
 }
 
-pub fn findings_text(items: &[Finding]) -> String {
-    items.iter().map(|f| format!("{}: {}", f.short, f.detail)).collect::<Vec<_>>().join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::{Backend, mock::MockBackend};
 
-    fn mock_ds() -> (Dataset, DatasetStats) {
-        let d = MockBackend::new(4200, true).dataset("ds_3b91").unwrap();
-        let s = d.stats.clone().unwrap();
-        (d, s)
-    }
-
-    fn hist(edges: &[f64], counts: &[u64]) -> Histogram {
-        Histogram { edges: edges.to_vec(), counts: counts.to_vec() }
+    crate::impl_fns! {
+        fn mock_ds() -> (Dataset, DatasetStats) => { let d = MockBackend::new(4200, true).dataset("ds_3b91").unwrap(); let s = d.stats.clone().unwrap(); (d, s) };
+        fn hist(edges: &[f64], counts: &[u64]) -> Histogram => Histogram { edges: edges.to_vec(), counts: counts.to_vec() };
     }
 
     #[test]

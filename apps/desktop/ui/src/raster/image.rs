@@ -127,17 +127,11 @@ impl ImageCopy {
         crop_y: i64,
         cols: &[(Option<usize>, Option<usize>, u32)],
     ) -> Self {
-        let mut px = Vec::with_capacity(w * h);
-        let mut opaque = true;
+        let (mut px, mut opaque) = (vec![0u32; w * h], true);
         let row = |y: Option<usize>| y.map(|y| &bytes[y * iw * 4..(y + 1) * iw * 4]);
-        for j in 0..h as i64 {
-            let (y0, y1, fy) = atlas_texels(ay, j + crop_y, ih);
-            let (r0, r1) = (row(y0), row(y1));
-            for &(x0, x1, fx) in cols {
-                let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, true);
-                opaque &= is_opaque;
-                px.push(pixel);
-            }
+        for (j, dst_row) in px.chunks_exact_mut(w).enumerate() {
+            let (y0, y1, fy) = atlas_texels(ay, j as i64 + crop_y, ih);
+            opaque &= sample_row_general(dst_row, cols, row(y0), row(y1), fy, true);
         }
         Self { w, px, opaque }
     }
@@ -409,41 +403,25 @@ fn resample_color_stripe(
         if let (Some(sy0), Some(sy1)) = (y0, y1) {
             if vx0 < vx1 {
                 let (h0, h1, both_opaque) = if sy0 == sy1 {
-                    if s1.sy == sy0 {
-                        (s1.buf.as_slice(), s1.buf.as_slice(), s1.opaque)
+                    let s = if s1.sy == sy0 {
+                        &mut s1
                     } else {
                         s0.load(sy0, bytes, iw, vcols);
-                        (s0.buf.as_slice(), s0.buf.as_slice(), s0.opaque)
-                    }
-                } else {
-                    let swapped = if s0.sy == sy0 {
-                        s1.load(sy1, bytes, iw, vcols);
-                        false
-                    } else if s1.sy == sy0 {
-                        s0.load(sy1, bytes, iw, vcols);
-                        true
-                    } else if s0.sy == sy1 {
-                        s1.load(sy0, bytes, iw, vcols);
-                        true
-                    } else if s1.sy == sy1 {
-                        s0.load(sy0, bytes, iw, vcols);
-                        false
-                    } else {
-                        s0.load(sy0, bytes, iw, vcols);
-                        s1.load(sy1, bytes, iw, vcols);
-                        false
+                        &mut s0
                     };
-                    if swapped {
-                        (s1.buf.as_slice(), s0.buf.as_slice(), s0.opaque && s1.opaque)
-                    } else {
-                        (s0.buf.as_slice(), s1.buf.as_slice(), s0.opaque && s1.opaque)
-                    }
+                    (s.buf.as_slice(), s.buf.as_slice(), s.opaque)
+                } else {
+                    let swapped = s1.sy == sy0 || s0.sy == sy1;
+                    let (a, b) = if swapped { (&mut s1, &mut s0) } else { (&mut s0, &mut s1) };
+                    a.load(sy0, bytes, iw, vcols);
+                    b.load(sy1, bytes, iw, vcols);
+                    (a.buf.as_slice(), b.buf.as_slice(), a.opaque && b.opaque)
                 };
                 if both_opaque {
                     let (r0, r1) = (row_of(y0), row_of(y1));
-                    opaque &= sample_row_general(&mut dst_row[..vx0], &cols[..vx0], r0, r1, fy);
+                    opaque &= sample_row_general(&mut dst_row[..vx0], &cols[..vx0], r0, r1, fy, false);
                     vert_blend_opaque_row(&mut dst_row[vx0..vx1], h0, h1, fy);
-                    opaque &= sample_row_general(&mut dst_row[vx1..], &cols[vx1..], r0, r1, fy);
+                    opaque &= sample_row_general(&mut dst_row[vx1..], &cols[vx1..], r0, r1, fy, false);
                     continue;
                 }
             }
@@ -475,7 +453,7 @@ fn resample_color_stripe(
             }
             continue;
         }
-        opaque &= sample_row_general(dst_row, cols, row_of(y0), row_of(y1), fy);
+        opaque &= sample_row_general(dst_row, cols, row_of(y0), row_of(y1), fy, false);
     }
     opaque
 }
@@ -487,10 +465,11 @@ fn sample_row_general(
     r0: Option<&[u8]>,
     r1: Option<&[u8]>,
     fy: u32,
+    grayscale: bool,
 ) -> bool {
     let mut opaque = true;
     for (dst_px, &(x0, x1, fx)) in dst.iter_mut().zip(cols) {
-        let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, false);
+        let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, grayscale);
         opaque &= is_opaque;
         *dst_px = pixel;
     }
@@ -679,15 +658,10 @@ mod tests {
             let (ax, ay) = (Axis::new(dst[0], dst[2], iw as i32), Axis::new(dst[1], dst[3], ih as i32));
             let cols: Vec<_> = (0..w as i64).map(|i| atlas_texels(&ax, i, iw)).collect();
             let row = |y: Option<usize>| y.map(|y| &bytes[y * iw * 4..(y + 1) * iw * 4]);
-            let (mut px, mut opaque) = (Vec::with_capacity((w * h) as usize), true);
-            for j in 0..h as i64 {
-                let (y0, y1, fy) = atlas_texels(&ay, j, ih);
-                let (r0, r1) = (row(y0), row(y1));
-                for &(x0, x1, fx) in &cols {
-                    let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, grayscale);
-                    opaque &= is_opaque;
-                    px.push(pixel);
-                }
+            let (mut px, mut opaque) = (vec![0u32; (w * h) as usize], true);
+            for (j, dst_row) in px.chunks_exact_mut(w as usize).enumerate() {
+                let (y0, y1, fy) = atlas_texels(&ay, j as i64, ih);
+                opaque &= sample_row_general(dst_row, &cols, row(y0), row(y1), fy, grayscale);
             }
             (px, opaque)
         };

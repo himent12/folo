@@ -610,17 +610,14 @@ mod tests {
     use crate::api::{Arch, Backend, BestEpoch, Run};
 
     #[test]
-    fn scale_counts_follow_the_family_but_family_counts_stay_global() {
+    fn run_list_sorting_and_arch_filter_labels() {
         use crate::arch::{ArchFamily, ModelArch};
 
         let items = [ModelArch::v1(Arch::N), ModelArch::v2(Arch::S), ModelArch::v2(Arch::X)];
         let (families, scales) = arch_filter_labels(items.into_iter(), Some(ArchFamily::Folo2));
         assert_eq!(families, ["All\u{a0}3", "v1\u{a0}1", "v2\u{a0}2"]);
         assert_eq!(scales, ["All\u{a0}2", "n\u{a0}0", "s\u{a0}1", "m\u{a0}0", "l\u{a0}0", "x\u{a0}1"]);
-    }
 
-    #[test]
-    fn run_list_sorting_and_arch_filter_labels() {
         let base = crate::api::mock::MockBackend::new(4200, true).runs().unwrap().remove(0);
         let mk = |id: &str, best: Option<f32>, st: Option<&str>, fin: Option<&str>, cr: &str| Run {
             id: id.into(),

@@ -78,32 +78,13 @@ impl Win {
         pub(crate) fn layout_stats(&self) -> (u32, u32) => self.tree(|t| (t.answered_last, t.computed_last));
         fn has_quad(&mut self, c: Hsla) -> bool => self.quads(c).len() == 1;
         fn no_quad(&mut self, c: Hsla) -> bool => self.quads(c).is_empty();
-    }
-    /// Reads the window's active layout tree.
-    pub(crate) fn tree<R>(&self, f: impl FnOnce(&crate::window::layout_tree::LayoutTree) -> R) -> R {
-        self.read(|w| f(&w.layout_engine.as_ref().expect("engine").tree))
-    }
-    /// Opens a 1x window whose render closure receives a shared event log.
-    fn open_logged<E: IntoElement>(w: f32, h: f32, f: impl Fn(Log) -> E + 'static) -> (Self, Log) {
-        let events = log();
-        let ev = events.clone();
-        (Self::open_1x(w, h, move || f(ev.clone())), events)
-    }
-    /// Asserts that no frame is pending and the window is clean.
-    #[track_caller]
-    fn assert_clean(&self) {
-        assert!(!self.is_dirty() && !self.frame_requested());
-    }
-    /// Focuses `handle` and draws a frame so the focus state is mounted.
-    fn focus_and_frame(&mut self, handle: &crate::FocusHandle) {
-        self.with(|w, _| w.focus(handle));
-        self.frame();
-    }
-    /// Asserts that running `f` on this window panics without unwinding out of `update_window`.
-    #[track_caller]
-    fn assert_panics(&mut self, msg: &str, f: impl FnOnce(&mut Window, &mut App)) {
-        let res = self.with(|w, cx| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(w, cx))));
-        assert!(res.is_err(), "{msg}");
+        pub(crate) fn tree<R>(&self, f: impl FnOnce(&crate::window::layout_tree::LayoutTree) -> R) -> R => self.read(|w| f(&w.layout_engine.as_ref().expect("engine").tree));
+        fn open_logged[E: IntoElement](w: f32, h: f32, f: impl Fn(Log) -> E + 'static) -> (Self, Log) => { let events = log(); let ev = events.clone(); (Self::open_1x(w, h, move || f(ev.clone())), events) };
+        #[track_caller] fn assert_clean(&self) => assert!(!self.is_dirty() && !self.frame_requested());
+        fn focus_and_frame(&mut self, handle: &crate::FocusHandle) => { self.with(|w, _| w.focus(handle)); self.frame(); };
+        #[track_caller] fn assert_panics(&mut self, msg: &str, f: impl FnOnce(&mut Window, &mut App)) => assert!(self.with(|w, cx| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(w, cx)))).is_err(), "{msg}");
+        fn quads(&mut self, c: Hsla) -> Vec<Bounds<ScaledPixels>> => self.scene().primitives.iter().filter_map(|p| match p { Primitive::Quad(q) if q.background.solid == c && !c.is_transparent() => Some(q.bounds), _ => None }).collect();
+        #[track_caller] fn quad(&mut self, c: Hsla) -> Bounds<ScaledPixels> => { let q = self.quads(c); assert_eq!(q.len(), 1, "expected 1 quad of {c:?}, found {q:?}"); q[0] };
     }
     fn open_with<S: Clone + 'static, E: IntoElement>(
         w: f32,
@@ -116,42 +97,18 @@ impl Win {
         let s = state.clone();
         (Self::open_on(app, move |_, _| render(&s)), state)
     }
-    fn quads(&mut self, c: Hsla) -> Vec<Bounds<ScaledPixels>> {
-        self.scene()
-            .primitives
-            .iter()
-            .filter_map(|p| match p {
-                Primitive::Quad(q) if q.background.solid == c && !c.is_transparent() => Some(q.bounds),
-                _ => None,
-            })
-            .collect()
-    }
-    #[track_caller]
-    fn quad(&mut self, c: Hsla) -> Bounds<ScaledPixels> {
-        let q = self.quads(c);
-        assert_eq!(q.len(), 1, "expected 1 quad of {c:?}, found {q:?}");
-        q[0]
-    }
 }
 
-pub(crate) fn box_div(w: f32, h: f32) -> Div {
-    div().w(px(w)).h(px(h))
-}
-
-fn paint_hook(f: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    canvas(|_, _, _| {}, move |_, (), win, cx| f(win, cx)).size_0().into_any_element()
-}
-
-pub(crate) fn fixed_app(size: Size<Pixels>, scale_factor: f32) -> HeadlessApp {
-    HeadlessApp::new(HeadlessOptions { size, scale_factor, text: TextBackend::Fixed })
-}
-
-fn color(ix: usize) -> Hsla {
-    hsla(ix as f32 * 0.07 % 1., 0.8, 0.5, 1.)
-}
-
-fn device(x: f32, y: f32, w: f32, h: f32, scale: f32) -> Bounds<ScaledPixels> {
-    Bounds::new(point(px(x), px(y)), size(px(w), px(h))).scale(scale)
+crate::impl_fns! {
+    pub(crate) fn box_div(w: f32, h: f32) -> Div => div().w(px(w)).h(px(h));
+    fn paint_hook(f: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement => canvas(|_, _, _| {}, move |_, (), win, cx| f(win, cx)).size_0().into_any_element();
+    pub(crate) fn fixed_app(size: Size<Pixels>, scale_factor: f32) -> HeadlessApp => HeadlessApp::new(HeadlessOptions { size, scale_factor, text: TextBackend::Fixed });
+    fn color(ix: usize) -> Hsla => hsla(ix as f32 * 0.07 % 1., 0.8, 0.5, 1.);
+    fn device(x: f32, y: f32, w: f32, h: f32, scale: f32) -> Bounds<ScaledPixels> => Bounds::new(point(px(x), px(y)), size(px(w), px(h))).scale(scale);
+    fn log() -> Log => Rc::default();
+    fn push_fn(events: &Log, label: &'static str) -> impl Fn() + 'static => { let events = events.clone(); move || events.borrow_mut().push(label.into()) };
+    fn record<E>(events: &Log, label: &'static str) -> impl Fn(&E, &mut Window, &mut App) + 'static => { let push = push_fn(events, label); move |_, _, _| push() };
+    fn take_log(events: &Log) -> Vec<String> => std::mem::take(&mut *events.borrow_mut());
 }
 
 #[track_caller]
@@ -167,31 +124,10 @@ fn assert_bounds(a: Bounds<ScaledPixels>, e: Bounds<ScaledPixels>) {
     assert!(ok, "bounds {a:?} != expected {e:?}");
 }
 
-fn log() -> Log {
-    Rc::default()
-}
-fn push_fn(events: &Log, label: &'static str) -> impl Fn() + 'static {
-    let events = events.clone();
-    move || events.borrow_mut().push(label.into())
-}
-fn record<E>(events: &Log, label: &'static str) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-    let push = push_fn(events, label);
-    move |_, _, _| push()
-}
-fn take_log(events: &Log) -> Vec<String> {
-    std::mem::take(&mut *events.borrow_mut())
-}
-
 struct Tip(f32, f32, Option<Rc<Cell<u32>>>);
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        box_div(self.0, self.1).bg(color(9))
-    }
+    crate::impl_fns! { fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement => box_div(self.0, self.1).bg(color(9)); }
 }
 impl Drop for Tip {
-    fn drop(&mut self) {
-        if let Some(d) = &self.2 {
-            d.set(d.get() + 1);
-        }
-    }
+    crate::impl_fns! { fn drop(&mut self) => if let Some(d) = &self.2 { d.set(d.get() + 1); }; }
 }

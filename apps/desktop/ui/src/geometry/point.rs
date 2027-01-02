@@ -23,22 +23,20 @@ pub const fn point<T: Clone + Debug + Default + PartialEq>(x: T, y: T) -> Point<
 impl_vec2_ops!(Point { x, y });
 
 impl<T: Clone + Debug + Default + PartialEq + Negate> Negate for Point<T> {
-    fn negate(self) -> Self {
-        self.map(Negate::negate)
-    }
+    crate::impl_fns! { fn negate(self) -> Self => self.map(Negate::negate); }
 }
 
 impl Point<Pixels> {
-    /// Calculates the Euclidean distance from the origin (0, 0) to this point.
-    pub fn magnitude(&self) -> f64 {
-        ((self.x.0.powi(2) + self.y.0.powi(2)) as f64).sqrt()
+    crate::impl_fns! {
+        /// Calculates the Euclidean distance from the origin (0, 0) to this point.
+        pub fn magnitude(&self) -> f64 => ((self.x.0.powi(2) + self.y.0.powi(2)) as f64).sqrt();
     }
 }
 
 impl<T: Sub<T, Output = T> + Clone + Debug + Default + PartialEq> Point<T> {
-    /// Get the position of this point, relative to the given origin.
-    pub fn relative_to(&self, origin: &Point<T>) -> Point<T> {
-        point(self.x.clone() - origin.x.clone(), self.y.clone() - origin.y.clone())
+    crate::impl_fns! {
+        /// Get the position of this point, relative to the given origin.
+        pub fn relative_to(&self, origin: &Point<T>) -> Point<T> => point(self.x.clone() - origin.x.clone(), self.y.clone() - origin.y.clone());
     }
 }
 
@@ -46,50 +44,28 @@ impl<T: Mul<Rhs, Output = T> + Clone + Debug + Default + PartialEq, Rhs: Clone +
     for Point<T>
 {
     type Output = Point<T>;
-    fn mul(self, rhs: Rhs) -> Self::Output {
-        Point { x: self.x * rhs.clone(), y: self.y * rhs }
-    }
+    crate::impl_fns! { fn mul(self, rhs: Rhs) -> Self::Output => Point { x: self.x * rhs.clone(), y: self.y * rhs }; }
 }
 
 impl<T: PartialOrd + Clone + Debug + Default + PartialEq> Point<T> {
-    /// Returns a new point with the maximum values of each dimension from `self` and `other`.
-    pub fn max(&self, other: &Self) -> Self {
-        Point {
-            x: if self.x > other.x { self.x.clone() } else { other.x.clone() },
-            y: if self.y > other.y { self.y.clone() } else { other.y.clone() },
-        }
-    }
-
-    /// Returns a new point with the minimum values of each dimension from `self` and `other`.
-    pub fn min(&self, other: &Self) -> Self {
-        Point {
-            x: if self.x <= other.x { self.x.clone() } else { other.x.clone() },
-            y: if self.y <= other.y { self.y.clone() } else { other.y.clone() },
-        }
-    }
-
-    /// Clamps the point to a specified range.
-    pub fn clamp(&self, min: &Self, max: &Self) -> Self {
-        self.max(min).min(max)
+    crate::impl_fns! {
+        /// Returns a new point with the maximum values of each dimension from `self` and `other`.
+        pub fn max(&self, other: &Self) -> Self => Point { x: if self.x > other.x { self.x.clone() } else { other.x.clone() }, y: if self.y > other.y { self.y.clone() } else { other.y.clone() } };
+        /// Returns a new point with the minimum values of each dimension from `self` and `other`.
+        pub fn min(&self, other: &Self) -> Self => Point { x: if self.x <= other.x { self.x.clone() } else { other.x.clone() }, y: if self.y <= other.y { self.y.clone() } else { other.y.clone() } };
+        /// Clamps the point to a specified range.
+        pub fn clamp(&self, min: &Self, max: &Self) -> Self => self.max(min).min(max);
     }
 }
 
 impl<T: Clone + Debug + Default + PartialEq + Display> Display for Point<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "({}, {})", self.x, self.y)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => write!(f, "({}, {})", self.x, self.y); }
 }
 
 impl<T: Clone + Debug + Default + PartialEq + AddAssign> AddAssign for Point<T> {
-    fn add_assign(&mut self, rhs: Self) {
-        self.x += rhs.x;
-        self.y += rhs.y;
-    }
+    crate::impl_fns! { fn add_assign(&mut self, rhs: Self) => { self.x += rhs.x; self.y += rhs.y; }; }
 }
 
 impl<T: Clone + Debug + Default + PartialEq + SubAssign> SubAssign for Point<T> {
-    fn sub_assign(&mut self, rhs: Self) {
-        self.x -= rhs.x;
-        self.y -= rhs.y;
-    }
+    crate::impl_fns! { fn sub_assign(&mut self, rhs: Self) => { self.x -= rhs.x; self.y -= rhs.y; }; }
 }

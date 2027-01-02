@@ -33,50 +33,25 @@ impl SharedString {
 
 impl Deref for SharedString {
     type Target = str;
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-impl Default for SharedString {
-    fn default() -> Self {
-        Self::new_static("")
-    }
-}
-impl AsRef<str> for SharedString {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-impl Borrow<str> for SharedString {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
+    crate::impl_fns! { fn deref(&self) -> &str => self.as_str(); }
 }
 impl Eq for SharedString {}
-impl PartialOrd for SharedString {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+macro_rules! impl_shared_traits {
+    ($( $trait:path => fn $name:ident $(< $g:ident : $gb:ident >)? ( $($args:tt)* ) -> $ret:ty { $body:expr } )*) => {$(
+        impl $trait for SharedString {
+            fn $name $(< $g : $gb >)? ( $($args)* ) -> $ret { $body }
+        }
+    )*};
 }
-impl Ord for SharedString {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
-    }
-}
-impl Hash for SharedString {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
-    }
-}
-impl Debug for SharedString {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        Debug::fmt(self.as_str(), f)
-    }
-}
-impl Display for SharedString {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+impl_shared_traits! {
+    Default => fn default() -> Self { Self::new_static("") }
+    AsRef<str> => fn as_ref(&self) -> &str { self.as_str() }
+    Borrow<str> => fn borrow(&self) -> &str { self.as_str() }
+    PartialOrd => fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+    Ord => fn cmp(&self, other: &Self) -> Ordering { self.as_str().cmp(other.as_str()) }
+    Hash => fn hash<H: Hasher>(&self, state: &mut H) -> () { self.as_str().hash(state) }
+    Debug => fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { Debug::fmt(self.as_str(), f) }
+    Display => fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 macro_rules! impl_str_eq {
@@ -115,17 +90,10 @@ impl_from_shared! {
 }
 
 impl From<SharedString> for Arc<str> {
-    fn from(val: SharedString) -> Self {
-        match val.0 {
-            Repr::Static(s) => Arc::from(s),
-            Repr::Owned(s) => s,
-        }
-    }
+    crate::impl_fns! { fn from(val: SharedString) -> Self => match val.0 { Repr::Static(s) => Arc::from(s), Repr::Owned(s) => s }; }
 }
 impl From<SharedString> for String {
-    fn from(val: SharedString) -> Self {
-        val.as_str().to_string()
-    }
+    crate::impl_fns! { fn from(val: SharedString) -> Self => val.as_str().to_string(); }
 }
 
 #[cfg(test)]

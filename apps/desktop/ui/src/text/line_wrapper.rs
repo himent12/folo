@@ -151,20 +151,11 @@ impl LineWrapper {
         })
     }
 
-    fn text_width(&mut self, s: &str) -> Pixels {
-        s.graphemes(true).map(|g| self.width_for_grapheme(g)).fold(px(0.), |a, x| a + x)
-    }
-
-    /// Truncates `line` to `truncate_width` with `truncation_suffix`, returning the text and fresh runs.
-    pub fn truncate_line(
-        &mut self,
-        line: SharedString,
-        truncate_width: Pixels,
-        truncation_suffix: &str,
-        runs: &[TextRun],
-    ) -> (SharedString, Vec<TextRun>) {
-        let (result, runs) = self.truncate_line_cow(line, truncate_width, truncation_suffix, runs);
-        (result, runs.into_owned())
+    crate::impl_fns! {
+        fn text_width(&mut self, s: &str) -> Pixels => s.graphemes(true).map(|g| self.width_for_grapheme(g)).fold(px(0.), |a, x| a + x);
+        /// Truncates `line` to `truncate_width` with `truncation_suffix`, returning the text and fresh runs.
+        pub fn truncate_line(&mut self, line: SharedString, truncate_width: Pixels, truncation_suffix: &str, runs: &[TextRun]) -> (SharedString, Vec<TextRun>) => { let (r, runs) = self.truncate_line_cow(line, truncate_width, truncation_suffix, runs); (r, runs.into_owned()) };
+        fn shape_width(&self, s: &str) -> Pixels => self.platform_text_system.layout_line(s, self.font_size, &[FontRun { len: s.len(), font_id: self.font_id }]).width;
     }
 
     /// Truncates `line` when it overflows `truncate_width`, borrowing `runs` when the line already fits.
@@ -306,19 +297,10 @@ impl LineWrapper {
             w
         }
     }
-
-    fn shape_width(&self, s: &str) -> Pixels {
-        self.platform_text_system
-            .layout_line(s, self.font_size, &[FontRun { len: s.len(), font_id: self.font_id }])
-            .width
-    }
 }
 
-fn with_suffix(text: &str, cut: usize, suffix: &str) -> SharedString {
-    let mut out = String::with_capacity(cut + suffix.len());
-    out.push_str(&text[..cut]);
-    out.push_str(suffix);
-    SharedString::from(out)
+crate::impl_fns! {
+    fn with_suffix(text: &str, cut: usize, suffix: &str) -> SharedString => { let mut out = String::with_capacity(cut + suffix.len()); out.push_str(&text[..cut]); out.push_str(suffix); SharedString::from(out) };
 }
 
 /// Fresh runs for the truncated `result` (`runs` cut where the suffix starts, the run there extended by
@@ -360,13 +342,11 @@ pub enum LineFragment<'a> {
 }
 
 impl<'a> LineFragment<'a> {
-    /// A text fragment.
-    pub fn text(text: &'a str) -> Self {
-        LineFragment::Text { text }
-    }
-    /// A non-text element with the given width and UTF-8 encoded length.
-    pub fn element(width: Pixels, len_utf8: usize) -> Self {
-        LineFragment::Element { width, len_utf8 }
+    crate::impl_fns! {
+        /// A text fragment.
+        pub fn text(text: &'a str) -> Self => LineFragment::Text { text };
+        /// A non-text element with the given width and UTF-8 encoded length.
+        pub fn element(width: Pixels, len_utf8: usize) -> Self => LineFragment::Element { width, len_utf8 };
     }
 }
 
@@ -380,8 +360,8 @@ pub struct Boundary {
 }
 
 impl Boundary {
-    /// A boundary at `ix` whose next line is indented by `next_indent`.
-    pub fn new(ix: usize, next_indent: u32) -> Self {
-        Self { ix, next_indent }
+    crate::impl_fns! {
+        /// A boundary at `ix` whose next line is indented by `next_indent`.
+        pub fn new(ix: usize, next_indent: u32) -> Self => Self { ix, next_indent };
     }
 }

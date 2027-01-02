@@ -575,20 +575,9 @@ mod tests {
     use crate::api::mock::MockBackend;
     use crate::api::*;
 
-    fn model_entry(model_id: &str) -> StartBenchEntry {
-        StartBenchEntry {
-            contestant: BenchContestantSpec::Model { model_id: model_id.into() },
-            name: None,
-            max_images: None,
-            conditions: None,
-        }
-    }
-
-    fn fresh_running_loop(generations: u32) -> BenchLoop {
-        let mut lp = MockBackend::new(0, true).bench_loops("bn_5e12").unwrap().remove(0);
-        (lp.status, lp.config.generations) = (BenchLoopStatus::Running, Some(generations));
-        lp.generations.truncate(1);
-        lp
+    crate::impl_fns! {
+        fn model_entry(model_id: &str) -> StartBenchEntry => StartBenchEntry { contestant: BenchContestantSpec::Model { model_id: model_id.into() }, name: None, max_images: None, conditions: None };
+        fn fresh_running_loop(generations: u32) -> BenchLoop => { let mut lp = MockBackend::new(0, true).bench_loops("bn_5e12").unwrap().remove(0); (lp.status, lp.config.generations) = (BenchLoopStatus::Running, Some(generations)); lp.generations.truncate(1); lp };
     }
 
     #[test]

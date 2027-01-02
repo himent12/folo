@@ -7,12 +7,12 @@ pub use ui::*;
 /// imported across screens and overlays.
 pub mod prelude {
     pub use super::{
-        ClickBgExt, El, S, SelOpts, Str, action_cell, class_name, col, compare_chip_frame,
-        danger_retry_panel, dense_table_panel, dense_table_row, dense_th_row, ell_sm, empty_panel,
-        error_note, fit_cols, fmt_pair, form_field, hbetween, hrow, hstack, hwrap, loading_panel, mono_sm,
-        muted_wrap, nbsp_count, panel_col, panel_sub, passing_anchor, right_tnum, row, selectable_row, sm,
-        sm_tnum, sm_wrap, table_head, th_cells, titled_loading_panel, tnum_cell, toned_empty_panel, vstack,
-        w_fix, xs, xs_tnum, xs_wrap,
+        ClickBgExt, El, S, SelOpts, Str, action_cell, chevron_icon, chevron_up_down, class_name, col,
+        compare_chip_frame, danger_retry_panel, dense_table_panel, dense_table_row, dense_th_row, ell_sm,
+        empty_panel, error_note, fit_cols, fmt_pair, form_field, hbetween, hrow, hstack, hwrap,
+        loading_panel, mono_sm, muted_wrap, named_slug, nbsp_count, panel_col, panel_sub, passing_anchor,
+        right_tnum, row, selectable_row, sm, sm_tnum, sm_wrap, table_head, th_cells, titled_loading_panel,
+        tnum_cell, toned_empty_panel, vstack, w_fix, xs, xs_tnum, xs_wrap,
     };
     pub(crate) use super::{RowKeys, elems};
     pub(crate) use crate::app::Cx;
@@ -226,6 +226,12 @@ crate::impl_fns! {
     pub fn class_name(classes: &[String], c: usize) -> String => classes.get(c).cloned().unwrap_or_else(|| format!("class {c}"));
     /// Joins a `(value, unit)` pair from `count_si` or `bytes` with a space.
     pub fn fmt_pair((v, u): (String, &str)) -> String => format!("{v} {u}");
+    /// Disclosure chevron icon path for expanded (`down`) vs collapsed (`right`) sections.
+    pub fn chevron_icon(expanded: bool) -> &'static str => if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" };
+    /// Vertical chevron icon path (`up` vs `down`) for sort direction and expandable details.
+    pub fn chevron_up_down(up: bool) -> &'static str => if up { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
+    /// Slugifies `name` when non-blank, otherwise falls back to `id`, then `fallback`.
+    pub fn named_slug(name: &str, id: &str, max_len: usize, fallback: &str) -> String => slugify(if name.trim().is_empty() { id } else { name }, max_len, fallback);
 }
 /// Rounded inline danger notice with icon, message, and optional secondary hint.
 pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div {

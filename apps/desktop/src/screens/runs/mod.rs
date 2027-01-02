@@ -62,17 +62,9 @@ crate::impl_fns! {
     pub(super) fn head_label(head: Head) -> &'static str => if head == Head::O2o { "end-to-end (no NMS)" } else { "one-to-many + NMS" };
     pub(super) fn precision_label(amp: bool) -> &'static str => if amp { "mixed (f16)" } else { "f32" };
     pub(super) fn mosaic_label(mosaic: f32) -> String => if mosaic <= 0. { "off".into() } else { fmt_aug(mosaic) };
-}
-pub(super) fn two_col(a: AnyElement, b: AnyElement, fa: f32, fb: f32, stack: bool, wrap_stack: bool) -> Div {
-    if stack {
-        if wrap_stack {
-            return vstack(16.).pair(div().flex().child(a), div().flex().child(b));
-        }
-        return vstack(16.).pair(a, b);
-    }
-    let cell =
-        |e: AnyElement, f: f32| div().flex().min_w_0().flex_grow().flex_basis(folo_ui::relative(f)).child(e);
-    div().flex().gap(px(16.)).pair(cell(a, fa), cell(b, fb))
+    /// Linear y-axis ceiling for non-negative values: a nice tick ≥5% above `hi`, or `1.0`.
+    pub(super) fn linear_top(hi: f32, ticks: usize) -> f32 => if !hi.is_finite() || hi <= 0. { 1.0 } else { let top = hi * 1.05; let step = crate::charts::nice_step(top, ticks); if !step.is_finite() || step <= 0. { top } else { (top / step).ceil() * step } };
+    pub(super) fn two_col(a: AnyElement, b: AnyElement, fa: f32, fb: f32, stack: bool, wrap_stack: bool) -> Div => if stack { if wrap_stack { vstack(16.).pair(div().flex().child(a), div().flex().child(b)) } else { vstack(16.).pair(a, b) } } else { let cell = |e: AnyElement, f: f32| div().flex().min_w_0().flex_grow().flex_basis(folo_ui::relative(f)).child(e); div().flex().gap(px(16.)).pair(cell(a, fa), cell(b, fb)) };
 }
 
 /// A log axis over positive values `lo..=hi` (5 % headroom, at least one doubling tall).
@@ -84,16 +76,6 @@ pub(super) fn log_range(lo: f32, hi: f32) -> (f32, f32) {
     let y0 = 2f32.powi(lo.log2().floor() as i32);
     let y1 = 2f32.powi((hi.max(lo) * 1.05).log2().ceil() as i32).max(y0 * 2.);
     (y0, y1)
-}
-
-/// Linear y-axis ceiling for non-negative values: a nice tick ≥5% above `hi`, or `1.0`.
-pub(super) fn linear_top(hi: f32, ticks: usize) -> f32 {
-    if !hi.is_finite() || hi <= 0. {
-        return 1.0;
-    }
-    let top = hi * 1.05;
-    let step = crate::charts::nice_step(top, ticks);
-    if !step.is_finite() || step <= 0. { top } else { (top / step).ceil() * step }
 }
 
 /// Builds a `HoverFn` that updates a chart hover slot `(Option<f32>, Option<&'static str>)` via `chart_hovered`.

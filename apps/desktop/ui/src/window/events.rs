@@ -10,21 +10,9 @@ use std::any::Any;
 use crate::window::{AnyMouseListener, DispatchNodeId, MouseDownEntry, MouseMoveEntry};
 use crate::*;
 
-fn walk_phases(path: &[DispatchNodeId], mut f: impl FnMut(DispatchNodeId, DispatchPhase) -> bool) -> bool {
-    [DispatchPhase::Capture, DispatchPhase::Bubble].into_iter().all(|phase| match phase {
-        DispatchPhase::Capture => path.iter().all(|&id| f(id, phase)),
-        DispatchPhase::Bubble => path.iter().rev().all(|&id| f(id, phase)),
-    })
-}
-
-fn pointer_position(event: &PlatformInput) -> Option<Point<Pixels>> {
-    match event {
-        PlatformInput::MouseMove(e) => Some(e.position),
-        PlatformInput::MouseDown(e) => Some(e.position),
-        PlatformInput::MouseUp(e) => Some(e.position),
-        PlatformInput::ScrollWheel(e) => Some(e.position),
-        _ => None,
-    }
+crate::impl_fns! {
+    fn walk_phases(path: &[DispatchNodeId], mut f: impl FnMut(DispatchNodeId, DispatchPhase) -> bool) -> bool => [DispatchPhase::Capture, DispatchPhase::Bubble].into_iter().all(|phase| match phase { DispatchPhase::Capture => path.iter().all(|&id| f(id, phase)), DispatchPhase::Bubble => path.iter().rev().all(|&id| f(id, phase)) });
+    fn pointer_position(event: &PlatformInput) -> Option<Point<Pixels>> => match event { PlatformInput::MouseMove(e) => Some(e.position), PlatformInput::MouseDown(e) => Some(e.position), PlatformInput::MouseUp(e) => Some(e.position), PlatformInput::ScrollWheel(e) => Some(e.position), _ => None };
 }
 
 impl Window {
@@ -212,13 +200,9 @@ impl Window {
         *slot(&mut self.rendered_frame) = list;
     }
 
-    fn focus_node_for(&self, focus: Option<FocusId>) -> Option<DispatchNodeId> {
-        let tree = &self.rendered_frame.dispatch_tree;
-        focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id())
-    }
-
-    fn focus_node(&self) -> Option<DispatchNodeId> {
-        self.focus_node_for(self.focus)
+    crate::impl_fns! {
+        fn focus_node_for(&self, focus: Option<FocusId>) -> Option<DispatchNodeId> => { let tree = &self.rendered_frame.dispatch_tree; focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id()) };
+        fn focus_node(&self) -> Option<DispatchNodeId> => self.focus_node_for(self.focus);
     }
 
     /// Dispatches a key event: bindings first, then key listeners (draws first if dirty).
@@ -344,7 +328,5 @@ impl Window {
 }
 
 impl AnyDrag {
-    pub(crate) fn new(paths: ExternalPaths) -> Self {
-        Self { value: std::sync::Arc::new(paths), value_type: std::any::TypeId::of::<ExternalPaths>() }
-    }
+    crate::impl_fns! { pub(crate) fn new(paths: ExternalPaths) -> Self => Self { value: std::sync::Arc::new(paths), value_type: std::any::TypeId::of::<ExternalPaths>() }; }
 }

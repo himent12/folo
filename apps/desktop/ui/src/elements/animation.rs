@@ -23,19 +23,13 @@ pub struct Animation {
 }
 
 impl Animation {
-    /// A one-shot linear animation of `duration`.
-    pub fn new(duration: Duration) -> Self {
-        Animation { duration, oneshot: true, easing: Rc::new(|t| t) }
-    }
-    /// Repeats forever.
-    pub fn repeat(mut self) -> Self {
-        self.oneshot = false;
-        self
-    }
-    /// Sets the easing function.
-    pub fn with_easing(mut self, easing: impl Fn(f32) -> f32 + 'static) -> Self {
-        self.easing = Rc::new(easing);
-        self
+    crate::impl_fns! {
+        /// A one-shot linear animation of `duration`.
+        pub fn new(duration: Duration) -> Self => Animation { duration, oneshot: true, easing: Rc::new(|t| t) };
+        /// Repeats forever.
+        pub fn repeat(mut self) -> Self => { self.oneshot = false; self };
+        /// Sets the easing function.
+        pub fn with_easing(mut self, easing: impl Fn(f32) -> f32 + 'static) -> Self => { self.easing = Rc::new(easing); self };
     }
 }
 

@@ -15,64 +15,32 @@ pub struct Framebuffer {
 }
 
 impl Framebuffer {
-    /// A black buffer of the given size.
-    pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, pixels: vec![0; width as usize * height as usize] }
-    }
-
-    /// Changes the size, keeping the allocation where it can. The content is undefined afterwards
-    /// (black where the buffer grew); the renderer repaints after `invalidate`.
-    pub fn resize(&mut self, width: u32, height: u32) {
-        self.width = width;
-        self.height = height;
-        self.pixels.resize(width as usize * height as usize, 0);
-    }
-
-    /// Fills every pixel with `color` (`0x00RRGGBB`).
-    pub fn fill(&mut self, color: u32) {
-        self.pixels.fill(color);
-    }
-
-    /// Row `y`. Panics if `y >= height`.
-    pub fn row(&self, y: u32) -> &[u32] {
-        assert!(y < self.height, "row {y} out of {}", self.height);
-        let w = self.width as usize;
-        &self.pixels[y as usize * w..(y as usize + 1) * w]
-    }
-
-    /// Row `y`, mutable. Panics if `y >= height`.
-    pub fn row_mut(&mut self, y: u32) -> &mut [u32] {
-        assert!(y < self.height, "row {y} out of {}", self.height);
-        let w = self.width as usize;
-        &mut self.pixels[y as usize * w..(y as usize + 1) * w]
-    }
-
-    /// The pixel at (`x`, `y`). Panics outside the buffer.
-    pub fn pixel(&self, x: u32, y: u32) -> u32 {
-        assert!(x < self.width, "column {x} out of {}", self.width);
-        self.row(y)[x as usize]
-    }
-
-    /// Sets the pixel at (`x`, `y`). Panics outside the buffer.
-    pub fn set_pixel(&mut self, x: u32, y: u32, color: u32) {
-        assert!(x < self.width, "column {x} out of {}", self.width);
-        self.row_mut(y)[x as usize] = color;
-    }
-
-    /// Whether the buffer has no pixels.
-    pub fn is_empty(&self) -> bool {
-        self.pixels.is_empty()
+    crate::impl_fns! {
+        /// A black buffer of the given size.
+        pub fn new(width: u32, height: u32) -> Self => Self { width, height, pixels: vec![0; width as usize * height as usize] };
+        /// Changes the size, keeping the allocation where it can. The content is undefined afterwards
+        /// (black where the buffer grew); the renderer repaints after `invalidate`.
+        pub fn resize(&mut self, width: u32, height: u32) => { self.width = width; self.height = height; self.pixels.resize(width as usize * height as usize, 0); };
+        /// Fills every pixel with `color` (`0x00RRGGBB`).
+        pub fn fill(&mut self, color: u32) => self.pixels.fill(color);
+        /// Row `y`. Panics if `y >= height`.
+        pub fn row(&self, y: u32) -> &[u32] => { assert!(y < self.height, "row {y} out of {}", self.height); let w = self.width as usize; &self.pixels[y as usize * w..(y as usize + 1) * w] };
+        /// Row `y`, mutable. Panics if `y >= height`.
+        pub fn row_mut(&mut self, y: u32) -> &mut [u32] => { assert!(y < self.height, "row {y} out of {}", self.height); let w = self.width as usize; &mut self.pixels[y as usize * w..(y as usize + 1) * w] };
+        /// The pixel at (`x`, `y`). Panics outside the buffer.
+        pub fn pixel(&self, x: u32, y: u32) -> u32 => { assert!(x < self.width, "column {x} out of {}", self.width); self.row(y)[x as usize] };
+        /// Sets the pixel at (`x`, `y`). Panics outside the buffer.
+        pub fn set_pixel(&mut self, x: u32, y: u32, color: u32) => { assert!(x < self.width, "column {x} out of {}", self.width); self.row_mut(y)[x as usize] = color; };
+        /// Whether the buffer has no pixels.
+        pub fn is_empty(&self) -> bool => self.pixels.is_empty();
     }
 }
 
-/// Packs 8-bit channels into a framebuffer pixel (`0x00RRGGBB`).
-pub fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) << 16 | (g as u32) << 8 | b as u32
-}
-
-/// Unpacks a framebuffer pixel into `[r, g, b]`.
-pub fn unpack_rgb(pixel: u32) -> [u8; 3] {
-    [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]
+crate::impl_fns! {
+    /// Packs 8-bit channels into a framebuffer pixel (`0x00RRGGBB`).
+    pub fn pack_rgb(r: u8, g: u8, b: u8) -> u32 => (r as u32) << 16 | (g as u32) << 8 | b as u32;
+    /// Unpacks a framebuffer pixel into `[r, g, b]`.
+    pub fn unpack_rgb(pixel: u32) -> [u8; 3] => [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8];
 }
 
 /// Clamps a device-pixel damage rectangle to `width` x `height`, returning `(x, y, w, h)` if non-empty.

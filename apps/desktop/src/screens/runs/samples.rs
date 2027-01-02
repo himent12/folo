@@ -450,20 +450,9 @@ impl FoloApp {
     }
 }
 
-fn sample_error_badges(t: &Theme, st: &SampleErrorStats) -> El {
-    if !st.has_errors() && st.tp == 0 {
-        return div().row().child(badge(t, "Clean", Tone::Neutral)).any();
-    }
-    crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count).any()
-}
-
-fn shown_of(shown: usize, total: usize, images: &str) -> String {
-    let noun = if total == 1 { "image" } else { "images" };
-    if shown < total {
-        format!("{shown} of {total} fixed {images} {noun}")
-    } else {
-        format!("{total} fixed {images} {noun}")
-    }
+crate::impl_fns! {
+    fn sample_error_badges(t: &Theme, st: &SampleErrorStats) -> El => if !st.has_errors() && st.tp == 0 { div().row().child(badge(t, "Clean", Tone::Neutral)).any() } else { crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count).any() };
+    fn shown_of(shown: usize, total: usize, images: &str) -> String => { let noun = if total == 1 { "image" } else { "images" }; if shown < total { format!("{shown} of {total} fixed {images} {noun}") } else { format!("{total} fixed {images} {noun}") } };
 }
 
 #[cfg(test)]
@@ -471,14 +460,10 @@ mod tests {
     use super::*;
     use crate::api::{BBox, ScoredBox};
 
-    fn gt(class: u32, r: [f32; 4]) -> BBox {
-        BBox { class, x1: r[0], y1: r[1], x2: r[2], y2: r[3] }
-    }
-    fn pred(class: u32, score: f32, r: [f32; 4]) -> ScoredBox {
-        ScoredBox { class, name: format!("c{class}"), score, x1: r[0], y1: r[1], x2: r[2], y2: r[3] }
-    }
-    fn sample(id: &str, truth: Vec<BBox>, pred: Vec<ScoredBox>) -> Sample {
-        Sample { image_id: id.into(), dataset_id: "ds_1".into(), width: 640, height: 480, truth, pred }
+    crate::impl_fns! {
+        fn gt(class: u32, r: [f32; 4]) -> BBox => BBox { class, x1: r[0], y1: r[1], x2: r[2], y2: r[3] };
+        fn pred(class: u32, score: f32, r: [f32; 4]) -> ScoredBox => ScoredBox { class, name: format!("c{class}"), score, x1: r[0], y1: r[1], x2: r[2], y2: r[3] };
+        fn sample(id: &str, truth: Vec<BBox>, pred: Vec<ScoredBox>) -> Sample => Sample { image_id: id.into(), dataset_id: "ds_1".into(), width: 640, height: 480, truth, pred };
     }
 
     #[test]

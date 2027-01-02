@@ -13,25 +13,10 @@ use folo_ui::{
 };
 use std::sync::Arc;
 
-fn f(p: Pixels) -> f32 {
-    p.into()
-}
-
-fn system() -> DirectWriteTextSystem {
-    let ts = DirectWriteTextSystem::new().expect("DirectWrite");
-    add_bundled_fonts(&ts);
-    ts
-}
-
-fn char_params(
-    ts: &DirectWriteTextSystem,
-    id: FontId,
-    ch: char,
-    sz: f32,
-    sc: f32,
-    x: u8,
-) -> RenderGlyphParams {
-    glyph_params(id, ts.glyph_for_char(id, ch).unwrap(), sz, sc, x)
+folo_ui::impl_fns! {
+    fn f(p: Pixels) -> f32 => p.into();
+    fn system() -> DirectWriteTextSystem => { let ts = DirectWriteTextSystem::new().expect("DirectWrite"); add_bundled_fonts(&ts); ts };
+    fn char_params(ts: &DirectWriteTextSystem, id: FontId, ch: char, sz: f32, sc: f32, x: u8) -> RenderGlyphParams => glyph_params(id, ts.glyph_for_char(id, ch).unwrap(), sz, sc, x);
 }
 
 #[test]

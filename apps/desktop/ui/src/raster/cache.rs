@@ -23,12 +23,14 @@ pub(crate) struct ByteCache<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
-    pub fn new(budget: usize, max_idle: u64) -> Self {
-        Self { map: FxHashMap::default(), bytes: 0, budget, max_idle, frame: 0 }
-    }
-
-    pub fn get(&mut self, key: &K) -> Option<V> {
-        self.get_by(key)
+    crate::impl_fns! {
+        pub(crate) fn new(budget: usize, max_idle: u64) -> Self => Self { map: FxHashMap::default(), bytes: 0, budget, max_idle, frame: 0 };
+        pub(crate) fn get(&mut self, key: &K) -> Option<V> => self.get_by(key);
+        pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) => { if let Some(old) = self.map.insert(key, Entry { value, bytes, used: self.frame }) { self.bytes -= old.bytes; } self.bytes += bytes; };
+        pub(crate) fn bytes(&self) -> usize => self.bytes;
+        pub(crate) fn len(&self) -> usize => self.map.len();
+        pub(crate) fn set_budget(&mut self, budget: usize) => self.budget = budget;
+        pub(crate) fn clear(&mut self) => { self.map.clear(); self.bytes = 0; };
     }
 
     pub fn get_by<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<V>
@@ -40,13 +42,6 @@ impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
             e.used = frame;
             e.value.clone()
         })
-    }
-
-    pub fn insert(&mut self, key: K, value: V, bytes: usize) {
-        if let Some(old) = self.map.insert(key, Entry { value, bytes, used: self.frame }) {
-            self.bytes -= old.bytes;
-        }
-        self.bytes += bytes;
     }
 
     pub fn get_or_insert_with(&mut self, key: &K, make: impl FnOnce() -> (V, usize)) -> V {
@@ -114,13 +109,6 @@ impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
         }
         self.frame += 1;
     }
-
-    crate::impl_fns! {
-        pub(crate) fn bytes(&self) -> usize => self.bytes;
-        pub(crate) fn len(&self) -> usize => self.map.len();
-        pub(crate) fn set_budget(&mut self, budget: usize) => self.budget = budget;
-        pub(crate) fn clear(&mut self) => { self.map.clear(); self.bytes = 0; };
-    }
 }
 
 /// A cached glyph or icon mask.
@@ -153,9 +141,7 @@ pub trait CachedMask: Clone {
 }
 
 impl CachedMask for Mask {
-    fn byte_size(&self) -> usize {
-        Mask::byte_size(self)
-    }
+    crate::impl_fns! { fn byte_size(&self) -> usize => Mask::byte_size(self); }
 }
 
 /// A cached glyph entry in `Window::glyph_masks` (raster bounds paired with its mask, or `Empty`).
@@ -173,24 +159,13 @@ pub enum GlyphMask {
 }
 
 impl CachedMask for GlyphMask {
-    fn byte_size(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::Present { mask, .. } => mask.byte_size(),
-        }
-    }
+    crate::impl_fns! { fn byte_size(&self) -> usize => match self { Self::Empty => 0, Self::Present { mask, .. } => mask.byte_size() }; }
 }
-
 impl From<Arc<AlphaMask>> for Mask {
-    fn from(m: Arc<AlphaMask>) -> Self {
-        Self::Alpha(m)
-    }
+    crate::impl_fns! { fn from(m: Arc<AlphaMask>) -> Self => Self::Alpha(m); }
 }
-
 impl From<Arc<ColorMask>> for Mask {
-    fn from(m: Arc<ColorMask>) -> Self {
-        Self::Color(m)
-    }
+    crate::impl_fns! { fn from(m: Arc<ColorMask>) -> Self => Self::Color(m); }
 }
 
 /// The window's byte-bounded cache of glyph and SVG icon masks.
@@ -266,7 +241,5 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: CachedMask> Default for MaskCache<K, V> {
-    fn default() -> Self {
-        Self::new()
-    }
+    crate::impl_fns! { fn default() -> Self => Self::new(); }
 }

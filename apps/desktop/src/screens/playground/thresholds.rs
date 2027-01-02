@@ -541,11 +541,7 @@ impl FoloApp {
         let el = hover_bg(t, row(4.).id("play-per-class-toggle").h(px(22.)).ml(px(-4.)).px(px(4.)))
             .tip("Adjust per-class confidence thresholds or import/export calibrated JSON")
             .pair(
-                icon(
-                    if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
-                    12.,
-                    t.text_tertiary,
-                ),
+                icon(chevron_icon(expanded), 12., t.text_tertiary),
                 sm(if ov > 0 || expanded { t.text_primary } else { t.text_secondary }, "Per-class").med(),
             )
             .children((ov > 0).then(|| badge(t, ov.to_string(), Tone::Accent)));
@@ -626,10 +622,9 @@ impl FoloApp {
                         a.focus_key("play-thr-import", w, cx);
                     }
                 });
-                let load =
-                    u.sec("play-thr-load-file", "Load .json", "icons/folder-open.svg", |app, w, cx| {
-                        app.pick_play_thresholds_file(w, cx)
-                    });
+                let load = u.sec("play-thr-load-file", "Load .json", "icons/folder-open.svg", |a, w, cx| {
+                    a.pick_play_thresholds_file(w, cx)
+                });
                 let cancel = u.plain("play-thr-cancel", "Cancel", |a, w, cx| {
                     a.play_thresh_import_seq += 1;
                     (a.play_thresholds.import_open, a.play_thresholds.import_error) = (false, None);
@@ -715,10 +710,7 @@ impl FoloApp {
                 let rst = overridden.then(|| {
                     let k = format!("play-cls-thr-rst-{cid}");
                     let el = hover_bg(t, center_box().id(k.clone()).size(px(20.)))
-                        .tooltip(crate::controls::tip(
-                            format!("Reset {name} to global ({})", fmt_threshold(global_conf)),
-                            None,
-                        ))
+                        .tip(format!("Reset {name} to global ({})", fmt_threshold(global_conf)))
                         .child(icon("icons/x.svg", 11., t.text_tertiary));
                     u.bind_sm(el, &k, move |a, w, cx| {
                         a.clear_play_class_conf(cid, cx);

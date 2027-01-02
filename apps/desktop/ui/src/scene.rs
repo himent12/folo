@@ -11,8 +11,8 @@ use std::sync::{Arc, OnceLock};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_id() -> u64 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+crate::impl_fns! {
+    fn next_id() -> u64 => NEXT_ID.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A frame's primitives, drawn in order (each over every earlier one).
@@ -27,28 +27,17 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// An empty scene.
-    pub fn new() -> Self {
-        Self::default()
-    }
-    /// Removes every primitive, keeping the capacity.
-    pub fn clear(&mut self) {
-        self.primitives.clear();
-        self.opacity_groups.clear();
-        self.group_spans.clear();
-        self.group_base.clear();
-    }
-    /// Appends any primitive.
-    pub fn push(&mut self, primitive: impl Into<Primitive>) {
-        self.primitives.push(primitive.into());
-    }
-    /// How many primitives the scene holds.
-    pub fn len(&self) -> usize {
-        self.primitives.len()
-    }
-    /// Whether the scene is empty.
-    pub fn is_empty(&self) -> bool {
-        self.primitives.is_empty()
+    crate::impl_fns! {
+        /// An empty scene.
+        pub fn new() -> Self => Self::default();
+        /// Removes every primitive, keeping the capacity.
+        pub fn clear(&mut self) => { self.primitives.clear(); self.opacity_groups.clear(); self.group_spans.clear(); self.group_base.clear(); };
+        /// Appends any primitive.
+        pub fn push(&mut self, primitive: impl Into<Primitive>) => self.primitives.push(primitive.into());
+        /// How many primitives the scene holds.
+        pub fn len(&self) -> usize => self.primitives.len();
+        /// Whether the scene is empty.
+        pub fn is_empty(&self) -> bool => self.primitives.is_empty();
     }
 }
 
@@ -247,47 +236,21 @@ pub(crate) struct Tessellation {
 }
 
 impl PathData {
-    /// Wraps contour geometry with a new id.
-    pub fn new(contours: Vec<Contour>, kind: PathKind) -> Self {
-        Self {
-            id: next_id(),
-            contours,
-            kind,
-            tessellation: OnceLock::new(),
-            outline: None,
-            geometry_hash: OnceLock::new(),
-        }
-    }
-    /// Wraps triangles (three points each) with a new id.
-    pub fn from_triangles(triangles: Vec<Point<ScaledPixels>>) -> Self {
-        debug_assert_eq!(triangles.len() % 3, 0);
-        let tessellation = Tessellation { triangles, bounds: None }.into();
-        Self { tessellation, ..Self::new(Vec::new(), PathKind::Triangles) }
-    }
-    /// The filled polygon through `outline`, with a new id. The first call of [`Self::triangles`] tessellates it.
-    pub(crate) fn from_outline(outline: Vec<Point<Pixels>>, scale_factor: f32) -> Self {
-        Self { outline: Some((outline, scale_factor)), ..Self::new(Vec::new(), PathKind::Triangles) }
-    }
-    /// The contours (empty for `PathKind::Triangles`).
-    pub fn contours(&self) -> &[Contour] {
-        &self.contours
-    }
-    /// How this path is filled, stroked, or tessellated.
-    pub fn kind(&self) -> &PathKind {
-        &self.kind
-    }
-    /// The triangles (three points per triangle) when `kind` is `PathKind::Triangles`.
-    pub fn triangles(&self) -> &[Point<ScaledPixels>] {
-        &self.tessellation().triangles
-    }
-    pub(crate) fn tessellation(&self) -> &Tessellation {
-        self.tessellation.get_or_init(|| {
-            let Some((outline, scale_factor)) = &self.outline else { return Tessellation::default() };
-            crate::path_builder::tessellate_outline(outline, *scale_factor)
-        })
-    }
-    pub(crate) fn geometry_hash(&self) -> u64 {
-        *self.geometry_hash.get_or_init(|| crate::raster::path::compute_geometry_hash(self))
+    crate::impl_fns! {
+        /// Wraps contour geometry with a new id.
+        pub fn new(contours: Vec<Contour>, kind: PathKind) -> Self => Self { id: next_id(), contours, kind, tessellation: OnceLock::new(), outline: None, geometry_hash: OnceLock::new() };
+        /// Wraps triangles (three points each) with a new id.
+        pub fn from_triangles(triangles: Vec<Point<ScaledPixels>>) -> Self => { debug_assert_eq!(triangles.len() % 3, 0); Self { tessellation: Tessellation { triangles, bounds: None }.into(), ..Self::new(Vec::new(), PathKind::Triangles) } };
+        /// The filled polygon through `outline`, with a new id. The first call of [`Self::triangles`] tessellates it.
+        pub(crate) fn from_outline(outline: Vec<Point<Pixels>>, scale_factor: f32) -> Self => Self { outline: Some((outline, scale_factor)), ..Self::new(Vec::new(), PathKind::Triangles) };
+        /// The contours (empty for `PathKind::Triangles`).
+        pub fn contours(&self) -> &[Contour] => &self.contours;
+        /// How this path is filled, stroked, or tessellated.
+        pub fn kind(&self) -> &PathKind => &self.kind;
+        /// The triangles (three points per triangle) when `kind` is `PathKind::Triangles`.
+        pub fn triangles(&self) -> &[Point<ScaledPixels>] => &self.tessellation().triangles;
+        pub(crate) fn tessellation(&self) -> &Tessellation => self.tessellation.get_or_init(|| self.outline.as_ref().map_or_else(Tessellation::default, |(o, s)| crate::path_builder::tessellate_outline(o, *s)));
+        pub(crate) fn geometry_hash(&self) -> u64 => *self.geometry_hash.get_or_init(|| crate::raster::path::compute_geometry_hash(self));
     }
 }
 
@@ -377,23 +340,17 @@ impl GlyphBlend {
     /// No correction (the fixed text backend).
     pub const IDENTITY: GlyphBlend =
         GlyphBlend { gamma_ratios: [0.; 4], grayscale_enhanced_contrast: 0., apply: false };
-    /// No correction.
-    pub const fn none() -> Self {
-        Self::IDENTITY
-    }
-    /// GPUI's correction with these parameters.
-    pub const fn new(gamma_ratios: [f32; 4], grayscale_enhanced_contrast: f32) -> Self {
-        Self { gamma_ratios, grayscale_enhanced_contrast, apply: true }
-    }
-    /// Whether this applies no correction.
-    pub fn is_identity(&self) -> bool {
-        !self.apply
+    crate::impl_fns! {
+        /// No correction.
+        pub const fn none() -> Self => Self::IDENTITY;
+        /// GPUI's correction with these parameters.
+        pub const fn new(gamma_ratios: [f32; 4], grayscale_enhanced_contrast: f32) -> Self => Self { gamma_ratios, grayscale_enhanced_contrast, apply: true };
+        /// Whether this applies no correction.
+        pub fn is_identity(&self) -> bool => !self.apply;
     }
 }
 impl Default for GlyphBlend {
-    fn default() -> Self {
-        Self::IDENTITY
-    }
+    crate::impl_fns! { fn default() -> Self => Self::IDENTITY; }
 }
 
 #[cfg(test)]

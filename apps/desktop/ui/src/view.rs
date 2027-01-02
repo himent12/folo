@@ -11,21 +11,16 @@ pub struct AnyView {
 }
 
 impl AnyView {
-    /// The view's entity id.
-    pub fn entity_id(&self) -> EntityId {
-        self.entity.entity_id()
-    }
-
-    /// The typed entity, if the view is a `T`.
-    pub fn downcast<T: 'static>(self) -> Result<Entity<T>, Self> {
-        self.entity.downcast::<T>().map_err(|entity| Self { entity, render: self.render })
+    crate::impl_fns! {
+        /// The view's entity id.
+        pub fn entity_id(&self) -> EntityId => self.entity.entity_id();
+        /// The typed entity, if the view is a `T`.
+        pub fn downcast[T: 'static](self) -> Result<Entity<T>, Self> => self.entity.downcast::<T>().map_err(|entity| Self { entity, render: self.render });
     }
 }
 
 impl<V: Render> From<Entity<V>> for AnyView {
-    fn from(value: Entity<V>) -> Self {
-        Self { entity: value.into_any(), render: render_view::<V> }
-    }
+    crate::impl_fns! { fn from(value: Entity<V>) -> Self => Self { entity: value.into_any(), render: render_view::<V> }; }
 }
 
 fn render_view<V: Render>(view: &AnyView, window: &mut Window, cx: &mut App) -> AnyElement {

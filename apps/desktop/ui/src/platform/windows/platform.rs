@@ -378,37 +378,28 @@ impl Platform for WindowsPlatform {
 
 struct Win32Launcher(Rc<Shared>);
 
-impl Launcher for Win32Launcher {
-    crate::impl_fns! { fn open_url(&self, url: &str) => { let url = url.to_string(); std::thread::spawn(move || { let _ = shell::open_target(&url); }); }; }
-    fn prompt_for_paths(
+impl Win32Launcher {
+    fn post_dialog<T: Send + 'static>(
         &self,
-        options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        f: impl FnOnce(Option<HWND>) -> Result<Option<T>> + 'static,
+    ) -> oneshot::Receiver<Result<Option<T>>> {
         let (tx, rx) = oneshot::channel();
         let owner = self.0.active_window();
         super::post_call(
             self.0.message_window(),
             Box::new(move || {
-                let _ = tx.send(shell::file_open_dialog(&options, owner));
+                let _ = tx.send(f(owner));
             }),
         );
         rx
     }
-    fn prompt_for_new_path(
-        &self,
-        directory: &Path,
-        suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        let (tx, rx) = oneshot::channel();
-        let (owner, dir, name) =
-            (self.0.active_window(), directory.to_path_buf(), suggested_name.map(str::to_string));
-        super::post_call(
-            self.0.message_window(),
-            Box::new(move || {
-                let _ = tx.send(shell::file_save_dialog(&dir, name.as_deref(), owner));
-            }),
-        );
-        rx
+}
+
+impl Launcher for Win32Launcher {
+    crate::impl_fns! {
+        fn open_url(&self, url: &str) => { let url = url.to_string(); std::thread::spawn(move || { let _ = shell::open_target(&url); }); };
+        fn prompt_for_paths(&self, options: PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> => self.post_dialog(move |owner| shell::file_open_dialog(&options, owner));
+        fn prompt_for_new_path(&self, directory: &Path, suggested_name: Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>> => { let (dir, name) = (directory.to_path_buf(), suggested_name.map(str::to_string)); self.post_dialog(move |owner| shell::file_save_dialog(&dir, name.as_deref(), owner)) };
     }
     fn reveal_path(&self, path: &Path) {
         let path = path.to_path_buf();

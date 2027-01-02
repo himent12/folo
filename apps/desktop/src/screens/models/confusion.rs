@@ -52,25 +52,10 @@ impl Page {
 }
 
 impl FoloApp {
-    // Leaving the grid or entering a gap only clears a pointer-owned reading.
-    fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Cx<'_>) {
-        if cell.is_some() || self.cm_hovered {
-            self.cm_hovered = cell.is_some();
-            if self.cm_cell != cell {
-                self.cm_cell = cell;
-                cx.notify();
-            }
-        }
-    }
-
-    fn reveal_cell(&mut self, (r, c): (usize, usize), classes: usize) {
-        if r < classes {
-            self.cm_anchor.0 = r;
-        }
-        if c < classes {
-            self.cm_anchor.1 = c;
-        }
-        (self.cm_cell, self.cm_hovered) = (Some((r, c)), false);
+    crate::impl_fns! {
+        // Leaving the grid or entering a gap only clears a pointer-owned reading.
+        fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Cx<'_>) => if cell.is_some() || self.cm_hovered { self.cm_hovered = cell.is_some(); if self.cm_cell != cell { self.cm_cell = cell; cx.notify(); } };
+        fn reveal_cell(&mut self, (r, c): (usize, usize), classes: usize) => { (self.cm_anchor, self.cm_cell, self.cm_hovered) = ((if r < classes { r } else { self.cm_anchor.0 }, if c < classes { c } else { self.cm_anchor.1 }), Some((r, c)), false); };
     }
 
     fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Cx<'_>) -> El {
@@ -532,9 +517,8 @@ fn cell_description(r: usize, c: usize, classes: usize, count: u32, share: f32) 
     }
 }
 
-fn short_name(name: &str) -> String {
-    let short: String = name.chars().take(3).collect();
-    if short.chars().count() < name.chars().count() { format!("{short}.") } else { short }
+crate::impl_fns! {
+    fn short_name(name: &str) -> String => { let short: String = name.chars().take(3).collect(); if short.chars().count() < name.chars().count() { format!("{short}.") } else { short } };
 }
 
 #[cfg(test)]
@@ -559,24 +543,21 @@ mod tests {
             (vec![78, 79, 80], 0, 78)
         );
         assert_eq!(Page::new(3, 12, 79).indices().collect::<Vec<_>>(), [0, 1, 2, 3]);
-        assert_eq!(
-            cell_description(0, 1, 3, 4, 0.25),
-            "Actual class 1, predicted class 2. 4, 25% of this class."
-        );
-        assert_eq!(cell_description(2, 3, 3, 0, 0.), "Actual class 3, missed. 0, 0% of this class.");
-        assert_eq!(
-            cell_description(3, 1, 3, 1, 0.001),
-            "No actual object, predicted class 2. 1, <1% of false positives."
-        );
-        assert_eq!(cell_description(3, 3, 3, 0, 0.), "No object and no prediction. No value.");
-        assert!(empty_rank_summary(&[vec![0, 0, 5], vec![0, 0, 4], vec![0, 0, 0]]).contains("20 objects"));
-        assert!(
-            empty_rank_summary(&[vec![25, 0, 0], vec![0, 0, 3], vec![0, 0, 0]]).contains("fewer than 20")
-        );
-        assert!(
-            empty_rank_summary(&[vec![10, 0, 0], vec![0, 12, 0], vec![0, 0, 0]])
-                .contains("No confusions and no misses")
-        );
+        for (r, c, count, share, want) in [
+            (0, 1, 4, 0.25, "Actual class 1, predicted class 2. 4, 25% of this class."),
+            (2, 3, 0, 0., "Actual class 3, missed. 0, 0% of this class."),
+            (3, 1, 1, 0.001, "No actual object, predicted class 2. 1, <1% of false positives."),
+            (3, 3, 0, 0., "No object and no prediction. No value."),
+        ] {
+            assert_eq!(cell_description(r, c, 3, count, share), want);
+        }
+        for (rows, needle) in [
+            ([vec![0, 0, 5], vec![0, 0, 4], vec![0, 0, 0]], "20 objects"),
+            ([vec![25, 0, 0], vec![0, 0, 3], vec![0, 0, 0]], "fewer than 20"),
+            ([vec![10, 0, 0], vec![0, 12, 0], vec![0, 0, 0]], "No confusions and no misses"),
+        ] {
+            assert!(empty_rank_summary(&rows).contains(needle));
+        }
     }
 
     #[test]

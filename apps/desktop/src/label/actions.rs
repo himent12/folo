@@ -14,10 +14,10 @@ use crate::input::TextInput;
 use crate::store::upsert_by_id;
 use crate::ui::Tone;
 
-// The native text field is single-line. Keep the original line breaks on
-// the server whenever the displayed instructions have not been edited.
-fn inline_instructions(text: &str) -> String {
-    text.lines().collect::<Vec<_>>().join(" ")
+crate::impl_fns! {
+    // The native text field is single-line. Keep the original line breaks on
+    // the server whenever the displayed instructions have not been edited.
+    fn inline_instructions(text: &str) -> String => text.lines().collect::<Vec<_>>().join(" ");
 }
 
 fn job_edits(
@@ -66,20 +66,15 @@ enum LabelFormKind {
 }
 
 impl FoloApp {
-    /// Returns the filtered images of `job_id` under the current status + class filters.
-    pub fn current_filtered_label_images(&self, job_id: &str) -> Vec<LabelImage> {
-        let Some(all) = self.label.images.get(job_id).and_then(|l| l.ready()) else { return Vec::new() };
-        filter_label_images(all, self.label.img_filter, self.label.class_filter)
-            .into_iter()
-            .cloned()
-            .collect()
-    }
-
-    pub(super) fn dirty_editor_image_id(&self, job_id: &str) -> Option<&str> {
-        let dirty_id = self.label.editor.image_id.as_deref().filter(|_| {
-            self.label.editor.is_dirty() && self.label.editor.job_id.as_deref() == Some(job_id)
-        })?;
-        self.label_image_by_id(job_id, dirty_id).map(|_| dirty_id)
+    crate::impl_fns! {
+        /// Returns the filtered images of `job_id` under the current status + class filters.
+        pub fn current_filtered_label_images(&self, job_id: &str) -> Vec<LabelImage> => self.label.images.get(job_id).and_then(|l| l.ready()).map_or_else(Vec::new, |all| filter_label_images(all, self.label.img_filter, self.label.class_filter).into_iter().cloned().collect());
+        pub(super) fn dirty_editor_image_id(&self, job_id: &str) -> Option<&str> => { let id = self.label.editor.image_id.as_deref().filter(|_| self.label.editor.is_dirty() && self.label.editor.job_id.as_deref() == Some(job_id))?; self.label_image_by_id(job_id, id).map(|_| id) };
+        pub(super) fn next_image_after(&self, job_id: &str, current_id: &str) -> Option<String> => { let shown = self.current_filtered_label_images(job_id); let pos = shown.iter().position(|im| im.id == current_id)?; shown.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|p| shown.get(p))).map(|im| im.id.clone()) };
+        /// Selects or toggles box `index` on `image_id` bound to its current box-array revision.
+        pub fn toggle_label_box(&mut self, image_id: String, index: usize, revision: String) => { let same = self.label.selected_box.as_ref().is_some_and(|s| s.image_id == image_id && s.index == index && s.revision == revision); self.label.selected_box = (!same).then_some(SelectedBox { image_id, index, revision }); };
+        fn capture_label_return_focus(&self, openers: &[&'static str], w: &Window, cx: &Cx<'_>) -> Option<FocusHandle> => { let fh = w.focused(cx)?; openers.iter().any(|k| self.focus.borrow().get(*k).is_some_and(|h| h.id == fh.id)).then_some(fh) };
+        fn restore_label_focus(&mut self, target: Option<FocusHandle>, fallback_key: &'static str, w: &mut Window, cx: &mut Cx<'_>) => { let fh = target.unwrap_or_else(|| self.fh(fallback_key, cx)); w.focus(&fh); self.verify_focus = Some(fh); cx.notify(); };
     }
 
     /// Ensures `label.selected_image` points to a valid image in the current filtered set (keeping
@@ -167,12 +162,6 @@ impl FoloApp {
             expect: Some(label_box_revision(&im.boxes)),
         };
         self.send_label_image_update(job_id, image_id, req, next_after, None, cx);
-    }
-
-    pub(super) fn next_image_after(&self, job_id: &str, current_id: &str) -> Option<String> {
-        let shown = self.current_filtered_label_images(job_id);
-        let pos = shown.iter().position(|im| im.id == current_id)?;
-        shown.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|p| shown.get(p))).map(|im| im.id.clone())
     }
 
     crate::impl_fns! {
@@ -338,16 +327,6 @@ impl FoloApp {
         );
     }
 
-    /// Selects or toggles box `index` on `image_id` bound to its current box-array revision.
-    pub fn toggle_label_box(&mut self, image_id: String, index: usize, revision: String) {
-        let same = self
-            .label
-            .selected_box
-            .as_ref()
-            .is_some_and(|s| s.image_id == image_id && s.index == index && s.revision == revision);
-        self.label.selected_box = (!same).then_some(SelectedBox { image_id, index, revision });
-    }
-
     /// Starts an agent labeling run on `job_id` for `scope`.
     pub fn start_label_run(&mut self, job_id: &str, scope: LabelScope, cx: &mut Cx<'_>) {
         if self.label.starting {
@@ -472,29 +451,6 @@ impl FoloApp {
             }
             Err(e) => this.toast_detail(Tone::Danger, format!("Couldn't delete {name}"), e.message, cx),
         });
-    }
-
-    fn capture_label_return_focus(
-        &self,
-        openers: &[&'static str],
-        w: &Window,
-        cx: &Cx<'_>,
-    ) -> Option<FocusHandle> {
-        let fh = w.focused(cx)?;
-        openers.iter().any(|k| self.focus.borrow().get(*k).is_some_and(|h| h.id == fh.id)).then_some(fh)
-    }
-
-    fn restore_label_focus(
-        &mut self,
-        target: Option<FocusHandle>,
-        fallback_key: &'static str,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) {
-        let fh = target.unwrap_or_else(|| self.fh(fallback_key, cx));
-        w.focus(&fh);
-        self.verify_focus = Some(fh);
-        cx.notify();
     }
 
     fn browse_label_folder(

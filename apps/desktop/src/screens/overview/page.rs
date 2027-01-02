@@ -138,46 +138,26 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    /// Whether the page has two columns: Recent runs beside Best models, and the live run's KPI
-    /// block beside its chart. From 1280 px.
-    pub(super) fn tables_beside(&self, window: &Window) -> bool {
-        two_columns(window)
-    }
-
-    /// The one-third column's width (Best models), in whole pixels.
-    pub(super) fn side_w(&self, window: &Window) -> f32 {
-        side_width(self.content_width(window))
-    }
-
-    /// Recent runs' width: the two thirds beside Best models, or the content when they stack.
-    pub(super) fn main_w(&self, window: &Window) -> f32 {
-        let content = self.content_width(window);
-        if self.tables_beside(window) { content - COLUMN_GAP - self.side_w(window) } else { content }
+    crate::impl_fns! {
+        /// Whether the page has two columns: Recent runs beside Best models, and the live run's KPI
+        /// block beside its chart. From 1280 px.
+        pub(super) fn tables_beside(&self, window: &Window) -> bool => two_columns(window);
+        /// The one-third column's width (Best models), in whole pixels.
+        pub(super) fn side_w(&self, window: &Window) -> f32 => side_width(self.content_width(window));
+        /// Recent runs' width: the two thirds beside Best models, or the content when they stack.
+        pub(super) fn main_w(&self, window: &Window) -> f32 => { let c = self.content_width(window); if self.tables_beside(window) { c - COLUMN_GAP - self.side_w(window) } else { c } };
     }
 }
 
 const COLUMN_GAP: f32 = 16.;
 const SIDE_MIN: f32 = 380.;
 
-/// Best models' column in a row `content` wide: a third of it, at least `SIDE_MIN`, in whole
-/// pixels. Recent runs takes the rest.
-pub(super) fn side_width(content: f32) -> f32 {
-    ((content - COLUMN_GAP) / 3.).floor().max(SIDE_MIN)
-}
-
-/// Whether the Overview has two columns (UNIFIED.md §4: from 1280 px).
-pub(super) fn two_columns(window: &Window) -> bool {
-    window.viewport_size().width >= px(1280.)
-}
-
-/// The Overview hero chart's plot height. The skeleton and the live card share it.
-pub(super) fn hero_height(window: &Window) -> f32 {
-    let v = window.viewport_size();
-    if v.height < px(700.) {
-        136.
-    } else if v.width >= px(1600.) && v.height >= px(960.) {
-        216.
-    } else {
-        180.
-    }
+crate::impl_fns! {
+    /// Best models' column in a row `content` wide: a third of it, at least `SIDE_MIN`, in whole
+    /// pixels. Recent runs takes the rest.
+    pub(super) fn side_width(content: f32) -> f32 => ((content - COLUMN_GAP) / 3.).floor().max(SIDE_MIN);
+    /// Whether the Overview has two columns (UNIFIED.md §4: from 1280 px).
+    pub(super) fn two_columns(window: &Window) -> bool => window.viewport_size().width >= px(1280.);
+    /// The Overview hero chart's plot height. The skeleton and the live card share it.
+    pub(super) fn hero_height(window: &Window) -> f32 => { let v = window.viewport_size(); if v.height < px(700.) { 136. } else if v.width >= px(1600.) && v.height >= px(960.) { 216. } else { 180. } };
 }

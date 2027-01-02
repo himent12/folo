@@ -341,9 +341,7 @@ mod tests {
     use crate::screens::runs::logs::{LOG_DISPLAY_CAP, LogFilterCache};
     use crate::theme::theme;
 
-    fn ln(level: LogLevel, message: &str) -> LogLine {
-        LogLine { t: String::new(), level, message: message.into() }
-    }
+    crate::impl_fns! { fn ln(level: LogLevel, message: &str) -> LogLine => LogLine { t: String::new(), level, message: message.into() }; }
 
     #[test]
     fn virtual_log_range_formatting_and_height_unrounding() {

@@ -58,18 +58,16 @@ struct Shared {
 }
 
 impl Shared {
-    fn hwnd(&self) -> HWND {
-        HWND(self.hwnd as _)
-    }
-
-    fn enabled(&self) -> bool {
-        // SAFETY: read-only query. A native modal dialog can disable its owner.
-        unsafe { IsWindowEnabled(self.hwnd()).as_bool() }
-    }
-
-    fn post(&self) -> Result<()> {
-        // SAFETY: asynchronous wake only, no pointers or actions in message parameters.
-        unsafe { PostMessageW(Some(self.hwnd()), WM_FOLO_ACCESSIBILITY, WPARAM(0), LPARAM(0)) }
+    crate::impl_fns! {
+        fn hwnd(&self) -> HWND => HWND(self.hwnd as _);
+        fn enabled(&self) -> bool => unsafe {
+            // SAFETY: read-only query. A native modal dialog can disable its owner.
+            IsWindowEnabled(self.hwnd()).as_bool()
+        };
+        fn post(&self) -> Result<()> => unsafe {
+            // SAFETY: asynchronous wake only, no pointers or actions in message parameters.
+            PostMessageW(Some(self.hwnd()), WM_FOLO_ACCESSIBILITY, WPARAM(0), LPARAM(0))
+        };
     }
 
     fn request(&self, id: u64, request: Request) -> Result<()> {
@@ -87,8 +85,8 @@ impl Shared {
     }
 }
 
-fn unavailable() -> Error {
-    Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
+crate::impl_fns! {
+    fn unavailable() -> Error => Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
 }
 
 /// Per-window bridge. The callback and event delivery stay on the owning window thread.

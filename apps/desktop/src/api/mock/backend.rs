@@ -407,11 +407,7 @@ impl Backend for MockBackend {
     ) -> ApiResult<Option<folo_vision::ThresholdCalibration>> {
         self.check()?;
         let ds = self.fixture(dataset_id)?;
-        let images = match split {
-            Split::Train => ds.ds.splits.train,
-            Split::Val => ds.ds.splits.val,
-            Split::Test => ds.ds.splits.test,
-        };
+        let images = ds.ds.splits.count(split);
         ensure!(
             images > 0,
             err("invalid_dataset", format!("Dataset '{}' has no {} images", ds.ds.name, split.as_str()))
@@ -707,13 +703,13 @@ impl Backend for MockBackend {
                     if req.conf_inclusive { b.score >= t } else { b.score > t }
                 })
                 .collect();
-            let final_max_det = if let Some(tile) = &req.options.tile {
-                req.max_det.min(tile.max_det as u32)
-            } else if let Some(tta) = &req.options.tta {
-                tta.max_det.map_or(req.max_det, |n| req.max_det.min(n as u32))
-            } else {
-                req.max_det
-            };
+            let final_max_det = req
+                .options
+                .tile
+                .as_ref()
+                .map(|t| t.max_det as u32)
+                .or_else(|| req.options.tta.as_ref().and_then(|t| t.max_det.map(|n| n as u32)))
+                .map_or(req.max_det, |n| req.max_det.min(n));
             boxes.sort_by(|a, b| b.score.total_cmp(&a.score));
             boxes.truncate(final_max_det as usize);
             let scale = match m.arch.as_str() {
@@ -722,13 +718,12 @@ impl Backend for MockBackend {
                 "folo-m" => 3.1,
                 _ => 5.4,
             } * (m.imgsz as f32 / 640.0).powi(2);
-            let multi_view = if req.options.tile.is_some() {
-                Some("tiled")
-            } else if req.options.tta.is_some() {
-                Some("tta")
-            } else {
-                None
-            };
+            let multi_view = req
+                .options
+                .tile
+                .is_some()
+                .then_some("tiled")
+                .or_else(|| req.options.tta.is_some().then_some("tta"));
             let effective = mock_effective(
                 m,
                 self.model_arch(&m.id)?.as_deref().unwrap_or(m.arch.as_str()),

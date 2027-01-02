@@ -4,7 +4,7 @@
 use crate::screens::kit::prelude::*;
 
 use crate::api::*;
-use crate::screens::kit::{class_name as kit_class_name, cli_code_box, slugify};
+use crate::screens::kit::{class_name as kit_class_name, cli_code_box};
 
 /// Active tab of the Run Detail Checkpoint CLI quick-copy block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -56,7 +56,7 @@ crate::impl_fns! {
     /// Computes the latest epoch's per-class AP table sorted by AP50-95 descending (ties by class id).
     pub fn build_latest_per_class(epochs: &[Epoch], classes: &[String]) -> Vec<RunPerClassExportRow> => latest_per_class_ranked(epochs, |c, delta_prev| RunPerClassExportRow { class: c.class, name: class_name(classes, c.class), map50_95: c.map50_95, map50: c.map50, precision: c.precision, recall: c.recall, delta_prev }, |r| (r.map50_95, r.class));
     /// Suggested filename for a run export (`<slug>-metrics.csv`, `<slug>-per-class.csv`, `<slug>-metrics.json`).
-    pub fn run_export_filename(r: &Run, suffix: &str, ext: &str) -> String => format!("{}-{suffix}.{ext}", slugify(if r.name.trim().is_empty() { r.id.as_str() } else { r.name.as_str() }, 64, "run"));
+    pub fn run_export_filename(r: &Run, suffix: &str, ext: &str) -> String => format!("{}-{suffix}.{ext}", named_slug(&r.name, &r.id, 64, "run"));
 }
 
 /// Maps and ranks the latest epoch's per-class metrics by AP50-95 descending (ties by class id),

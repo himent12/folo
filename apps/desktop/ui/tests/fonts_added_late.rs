@@ -27,15 +27,9 @@ impl Render for View {
     }
 }
 
-fn open(text: TextBackend) -> (HeadlessApp, AnyWindowHandle) {
-    let mut app =
-        HeadlessApp::new(HeadlessOptions { size: size(px(400.), px(160.)), scale_factor: 1., text });
-    let handle = app.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| View))).unwrap();
-    (app, handle.into())
-}
-
-fn add_geist(app: &mut HeadlessApp) {
-    app.update(|cx| cx.text_system().add_fonts(vec![Cow::Borrowed(GEIST_REGULAR)]).unwrap());
+folo_ui::impl_fns! {
+    fn open(text: TextBackend) -> (HeadlessApp, AnyWindowHandle) => { let mut app = HeadlessApp::new(HeadlessOptions { size: size(px(400.), px(160.)), scale_factor: 1., text }); let handle = app.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| View))).unwrap(); (app, handle.into()) };
+    fn add_geist(app: &mut HeadlessApp) => app.update(|cx| cx.text_system().add_fonts(vec![Cow::Borrowed(GEIST_REGULAR)]).unwrap());
 }
 
 fn check_late_font_frame(text: TextBackend) {

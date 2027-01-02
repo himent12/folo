@@ -16,14 +16,8 @@ crate::impl_fns! {
     pub(crate) fn mix_f2(h: u64, a: f32, b: f32) -> u64 => mix(h, (a.to_bits() as u64) << 32 | b.to_bits() as u64);
     #[inline(always)]
     pub(crate) fn mix_f4(h: u64, a: f32, b: f32, c: f32, d: f32) -> u64 => mix_f2(mix_f2(h, a, b), c, d);
-}
-
-#[inline(always)]
-pub(crate) fn finish(mut h: u64) -> u64 {
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    h ^= h >> 33;
-    h
+    #[inline(always)]
+    pub(crate) fn finish(mut h: u64) -> u64 => { h ^= h >> 33; h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD); h ^ (h >> 33) };
 }
 
 // ── Pixel geometry & coverage spans ─────────────────────────────────────────────────────────────────
@@ -50,44 +44,23 @@ impl IRect {
     }
 }
 
-/// `v.ceil() as i32` without a libm call; saturates like `as`.
-#[inline(always)]
-pub(crate) fn ceil_i32(v: f32) -> i32 {
-    let i = v as i32;
-    if (i as f32) < v { i.saturating_add(1) } else { i }
-}
-
-/// `v.floor() as i32`, likewise.
-#[inline(always)]
-pub(crate) fn floor_i32(v: f32) -> i32 {
-    let i = v as i32;
-    if (i as f32) > v { i.saturating_sub(1) } else { i }
-}
-
-#[inline(always)]
-fn first_centre_at_or_after(v: f32) -> i32 {
-    const LIMIT: f32 = (1 << 22) as f32;
-    let k = floor_i32(v.clamp(-LIMIT, LIMIT) * 256. + 0.5);
-    (k + 127) >> 8
-}
-
-/// Pixels whose centre `i + 0.5` lies in `[lo, hi)` (top-left fill rule, 1/256 px fixed-point snap).
-#[inline]
-pub(crate) fn raster_span(lo: f32, hi: f32) -> (i32, i32) {
-    (first_centre_at_or_after(lo), first_centre_at_or_after(hi))
-}
-
-/// Pixel rectangle of `b` under the GPU top-left fill rule.
-#[inline]
-pub(crate) fn bounds_rect(b: &Bounds<ScaledPixels>) -> IRect {
-    let (x0, x1) = raster_span(b.origin.x.0, b.origin.x.0 + b.size.width.0);
-    let (y0, y1) = raster_span(b.origin.y.0, b.origin.y.0 + b.size.height.0);
-    IRect::new(x0, y0, x1, y1)
-}
-
-#[cfg(test)]
-pub(crate) fn pixel_rect(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> IRect {
-    bounds_rect(bounds).intersect(&bounds_rect(clip))
+crate::impl_fns! {
+    /// `v.ceil() as i32` without a libm call; saturates like `as`.
+    #[inline(always)]
+    pub(crate) fn ceil_i32(v: f32) -> i32 => { let i = v as i32; if (i as f32) < v { i.saturating_add(1) } else { i } };
+    /// `v.floor() as i32`, likewise.
+    #[inline(always)]
+    pub(crate) fn floor_i32(v: f32) -> i32 => { let i = v as i32; if (i as f32) > v { i.saturating_sub(1) } else { i } };
+    #[inline(always)]
+    fn first_centre_at_or_after(v: f32) -> i32 => { const LIMIT: f32 = (1 << 22) as f32; (floor_i32(v.clamp(-LIMIT, LIMIT) * 256. + 0.5) + 127) >> 8 };
+    /// Pixels whose centre `i + 0.5` lies in `[lo, hi)` (top-left fill rule, 1/256 px fixed-point snap).
+    #[inline]
+    pub(crate) fn raster_span(lo: f32, hi: f32) -> (i32, i32) => (first_centre_at_or_after(lo), first_centre_at_or_after(hi));
+    /// Pixel rectangle of `b` under the GPU top-left fill rule.
+    #[inline]
+    pub(crate) fn bounds_rect(b: &Bounds<ScaledPixels>) -> IRect => { let (x0, x1) = raster_span(b.origin.x.0, b.origin.x.0 + b.size.width.0); let (y0, y1) = raster_span(b.origin.y.0, b.origin.y.0 + b.size.height.0); IRect::new(x0, y0, x1, y1) };
+    #[cfg(test)]
+    pub(crate) fn pixel_rect(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> IRect => bounds_rect(bounds).intersect(&bounds_rect(clip));
 }
 
 // ── Scene primitive resolution ──────────────────────────────────────────────────────────────────────
@@ -128,13 +101,7 @@ fn mix_background(mut h: u64, b: &Background) -> u64 {
 
 /// Shadow bounds expanded by three blur radii (the shader's margin).
 pub(crate) fn shadow_bounds(b: &Bounds<ScaledPixels>, blur: f32) -> Bounds<ScaledPixels> {
-    let m = 3.0 * blur;
-    let mut out = *b;
-    out.origin.x.0 -= m;
-    out.origin.y.0 -= m;
-    out.size.width.0 += 2.0 * m;
-    out.size.height.0 += 2.0 * m;
-    out
+    b.dilate(ScaledPixels(3.0 * blur))
 }
 
 struct Clips {
@@ -177,13 +144,13 @@ impl Clips {
 pub(crate) fn resolve(prims: &[Primitive], frame: IRect, out: &mut [Item]) {
     debug_assert_eq!(prims.len(), out.len());
     let mut clips = Clips { frame, last: None };
-    macro_rules! clip_or_skip {
-        ($bounds:expr, $clip:expr) => {{
-            let r = clips.rect($bounds, $clip);
+    macro_rules! clip_sig {
+        ($tag:expr, $draw_bounds:expr, $bounds:expr, $clip:expr) => {{
+            let r = clips.rect($draw_bounds, $clip);
             if r.is_empty() {
                 continue;
             }
-            r
+            (r, mix_bounds(mix_rect($tag, &r), $bounds))
         }};
     }
     let is_pos = |v: f32| v > 0.;
@@ -196,15 +163,10 @@ pub(crate) fn resolve(prims: &[Primitive], frame: IRect, out: &mut [Item]) {
                 {
                     continue;
                 }
-                let rect = clip_or_skip!(&q.bounds, &q.clip);
+                let (rect, h) = clip_sig!(1, &q.bounds, &q.bounds, &q.clip);
                 let w = &q.border_widths;
-                let h = mix_corners(
-                    mix_hsla(
-                        mix_background(mix_bounds(mix_rect(1, &rect), &q.bounds), &q.background),
-                        &q.border_color,
-                    ),
-                    &q.corner_radii,
-                );
+                let h =
+                    mix_corners(mix_hsla(mix_background(h, &q.background), &q.border_color), &q.corner_radii);
                 let h = mix(mix_f4(h, w.top.0, w.right.0, w.bottom.0, w.left.0), q.border_style as u64);
                 (rect, opaque_core(q, rect), h)
             }
@@ -212,33 +174,32 @@ pub(crate) fn resolve(prims: &[Primitive], frame: IRect, out: &mut [Item]) {
                 if s.color.a <= 0. || !is_pos(s.blur_radius.0) {
                     continue;
                 }
-                let rect = clip_or_skip!(&shadow_bounds(&s.bounds, s.blur_radius.0), &s.clip);
-                let h = mix_corners(mix_bounds(mix_rect(2, &rect), &s.bounds), &s.corner_radii);
-                (rect, IRect::EMPTY, mix(mix_hsla(h, &s.color), s.blur_radius.0.to_bits() as u64))
+                let (rect, h) = clip_sig!(2, &shadow_bounds(&s.bounds, s.blur_radius.0), &s.bounds, &s.clip);
+                let h = mix_hsla(mix_corners(h, &s.corner_radii), &s.color);
+                (rect, IRect::EMPTY, mix(h, s.blur_radius.0.to_bits() as u64))
             }
             Primitive::MonoSprite(s) => {
                 if s.color.a <= 0. {
                     continue;
                 }
-                let rect = clip_or_skip!(&s.bounds, &s.clip);
-                let h = mix_hsla(mix_bounds(mix_rect(3, &rect), &s.bounds), &s.color);
-                (rect, IRect::EMPTY, mix(h, s.mask.id << 1 | (s.kind == crate::SpriteKind::Svg) as u64))
+                let (rect, h) = clip_sig!(3, &s.bounds, &s.bounds, &s.clip);
+                let tag = s.mask.id << 1 | (s.kind == crate::SpriteKind::Svg) as u64;
+                (rect, IRect::EMPTY, mix(mix_hsla(h, &s.color), tag))
             }
             Primitive::ColorSprite(s) => {
                 if !is_pos(s.opacity) {
                     continue;
                 }
-                let rect = clip_or_skip!(&s.bounds, &s.clip);
-                let h = mix(mix_bounds(mix_rect(4, &rect), &s.bounds), s.mask.id);
-                (rect, IRect::EMPTY, mix(h, s.opacity.to_bits() as u64))
+                let (rect, h) = clip_sig!(4, &s.bounds, &s.bounds, &s.clip);
+                (rect, IRect::EMPTY, mix(mix(h, s.mask.id), s.opacity.to_bits() as u64))
             }
             Primitive::Image(m) => {
                 if !is_pos(m.opacity) {
                     continue;
                 }
-                let rect = clip_or_skip!(&m.bounds, &m.clip);
-                let h = mix_corners(mix_bounds(mix_rect(5, &rect), &m.bounds), &m.corner_radii);
-                let h = mix(mix(h, m.image.id.0), m.frame as u64 | (m.grayscale as u64) << 63);
+                let (rect, h) = clip_sig!(5, &m.bounds, &m.bounds, &m.clip);
+                let h = mix(mix_corners(h, &m.corner_radii), m.image.id.0);
+                let h = mix(h, m.frame as u64 | (m.grayscale as u64) << 63);
                 (rect, IRect::EMPTY, mix(h, m.opacity.to_bits() as u64))
             }
             Primitive::Path(p) => {
@@ -256,9 +217,9 @@ pub(crate) fn resolve(prims: &[Primitive], frame: IRect, out: &mut [Item]) {
                 if u.color.a <= 0. {
                     continue;
                 }
-                let rect = clip_or_skip!(&u.bounds, &u.clip);
-                let h = mix_hsla(mix_bounds(mix_rect(7, &rect), &u.bounds), &u.color);
-                (rect, IRect::EMPTY, mix(h, u.thickness.0.to_bits() as u64 | (u.wavy as u64) << 32))
+                let (rect, h) = clip_sig!(7, &u.bounds, &u.bounds, &u.clip);
+                let tag = u.thickness.0.to_bits() as u64 | (u.wavy as u64) << 32;
+                (rect, IRect::EMPTY, mix(mix_hsla(h, &u.color), tag))
             }
         };
         let t = TILE - 1;

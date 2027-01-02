@@ -319,9 +319,7 @@ mod tests {
     use crate::api::{Backend, Bench, BenchBest, mock::MockBackend};
     use crate::bench::BenchListFilter;
 
-    fn bench_ids<'a>(v: &[&'a Bench]) -> Vec<&'a str> {
-        v.iter().map(|x| x.id.as_str()).collect()
-    }
+    crate::impl_fns! { fn bench_ids<'a>(v: &[&'a Bench]) -> Vec<&'a str> => v.iter().map(|x| x.id.as_str()).collect(); }
 
     #[test]
     fn bench_list_filters_and_sorts_missing_leaders_last() {

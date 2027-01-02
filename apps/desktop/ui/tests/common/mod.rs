@@ -19,37 +19,14 @@ pub const FONTS: [&[u8]; 6] = [
     include_bytes!("../../../../../design/fonts/GeistMono-SemiBold.ttf"),
 ];
 
-pub fn add_bundled_fonts(ts: &dyn PlatformTextSystem) {
-    ts.add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()).expect("bundled fonts");
-}
-
-pub fn geist(weight: f32) -> Font {
-    Font { weight: FontWeight(weight), ..font("Geist") }
-}
-
-pub fn tnum(mut f: Font) -> Font {
-    f.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
-    f
-}
-
-pub fn layout_id(ts: &dyn PlatformTextSystem, font_id: FontId, text: &str, size: f32) -> LineLayout {
-    ts.layout_line(text, px(size), &[FontRun { len: text.len(), font_id }])
-}
-
-pub fn glyph_params(font_id: FontId, glyph_id: GlyphId, size: f32, scale: f32, x: u8) -> RenderGlyphParams {
-    RenderGlyphParams {
-        font_id,
-        glyph_id,
-        font_size: px(size),
-        subpixel_variant: Point { x, y: 0 },
-        scale_factor: scale,
-        is_emoji: false,
-    }
-}
-
-/// Returns every shaped glyph across all runs of `line` in run order.
-pub fn all_glyphs(line: &LineLayout) -> Vec<&folo_ui::ShapedGlyph> {
-    line.runs.iter().flat_map(|r| r.glyphs.iter()).collect()
+folo_ui::impl_fns! {
+    pub fn add_bundled_fonts(ts: &dyn PlatformTextSystem) => ts.add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()).expect("bundled fonts");
+    pub fn geist(weight: f32) -> Font => Font { weight: FontWeight(weight), ..font("Geist") };
+    pub fn tnum(mut f: Font) -> Font => { f.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)])); f };
+    pub fn layout_id(ts: &dyn PlatformTextSystem, font_id: FontId, text: &str, size: f32) -> LineLayout => ts.layout_line(text, px(size), &[FontRun { len: text.len(), font_id }]);
+    pub fn glyph_params(font_id: FontId, glyph_id: GlyphId, size: f32, scale: f32, x: u8) -> RenderGlyphParams => RenderGlyphParams { font_id, glyph_id, font_size: px(size), subpixel_variant: Point { x, y: 0 }, scale_factor: scale, is_emoji: false };
+    /// Returns every shaped glyph across all runs of `line` in run order.
+    pub fn all_glyphs(line: &LineLayout) -> Vec<&folo_ui::ShapedGlyph> => line.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
 }
 
 pub fn assert_covers(text: &str, line: &LineLayout) {
