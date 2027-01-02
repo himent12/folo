@@ -295,8 +295,17 @@ fn adapter_names(ckpt: &Path) -> Vec<String> {
     names
 }
 
+#[track_caller]
 fn assert_has_log(msgs: &[String], needles: &[&str]) {
     assert!(msgs.iter().any(|l| needles.iter().all(|n| l.contains(n))), "missing {needles:?} in {msgs:?}");
+}
+
+#[track_caller]
+fn assert_epoch_log(msgs: &[String], prefix: &str, needle: &str) {
+    assert!(
+        msgs.iter().any(|l| l.starts_with(prefix) && l.contains(needle)),
+        "missing `{prefix}` + `{needle}` in {msgs:?}"
+    );
 }
 
 fn tiny_shapes(seed: u64) -> TrainData {
@@ -319,8 +328,8 @@ fn check_cwd_cross_kd_resume(
         assert!(ad.has_cwd() && ad.has_cross_kd())
     });
     assert_has_log(&msgs_a, log_needles);
-    assert_has_log(&msgs_a, &["epoch 1: distillation cls", "cwd "]);
-    assert_has_log(&msgs_b, &["epoch 2: distillation cls", "cwd "]);
+    assert_epoch_log(&msgs_a, "epoch 1: distillation cls", "cwd ");
+    assert_epoch_log(&msgs_b, "epoch 2: distillation cls", "cwd ");
     let ckpt = dir_a.join("weights/last.folo");
     let names = adapter_names(&ckpt);
     for prefix in ["distill_adapter.cwd.", "distill_adapter.cross_box.", "distill_adapter.cross_cls."] {
@@ -685,8 +694,8 @@ fn dual_scale_vfm_p4_p5_v1_and_v2_resume_adapter_lifecycle_and_zero_export_cost(
             },
         );
         assert_has_log(&msgs_a, &["vfm_gain 1, vfm_p4_gain 0.5"]);
-        assert_has_log(&msgs_a, &["epoch 1: distillation vfm ", " vfm_p4 "]);
-        assert_has_log(&msgs_b, &["epoch 2: distillation vfm ", " vfm_p4 "]);
+        assert_epoch_log(&msgs_a, "epoch 1: distillation vfm ", " vfm_p4 ");
+        assert_epoch_log(&msgs_b, "epoch 2: distillation vfm ", " vfm_p4 ");
 
         // Verify checkpoint namespaces, `step.folo` weights, and fused/unfused exports from `best.folo`.
         let best = dir_a.join("weights/best.folo");

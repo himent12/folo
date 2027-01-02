@@ -446,22 +446,24 @@ fn local_exchange_abort_panic_stop_and_leader_drop_never_deadlock() {
     run_with_timeout(SYNC_TIMEOUT, "abort_panic_stop_leader_drop", || {
         let stop = Arc::new(AtomicBool::new(false));
 
-        let while_waiting = |s0: Arc<AtomicBool>,
-                             on_wait: Box<dyn FnOnce(Arc<LocalExchange>)>|
-         -> (Arc<LocalExchange>, crate::Result<()>) {
+        fn while_waiting(
+            s0: Arc<AtomicBool>,
+            on_wait: impl FnOnce(&Arc<LocalExchange>),
+        ) -> (Arc<LocalExchange>, crate::Result<()>) {
             let (ex0, ex1) = pop2();
             let res = std::thread::scope(|s| {
                 let e0 = Arc::clone(&ex0);
                 let h0 = s.spawn(move || avg_pair(&e0, &s0, &mut [1.0, 2.0]));
                 ex1.wait_for_average_arrivals(1);
-                on_wait(ex1);
+                on_wait(&ex1);
                 h0.join().unwrap()
             });
+            drop(ex1);
             (ex0, res)
-        };
+        }
 
         // Explicit abort wakes waiting peer immediately and sets `Exchange::is_aborted`.
-        let (ex0, res) = while_waiting(stop.clone(), Box::new(|ex1| ex1.abort("simulated rank 1 failure")));
+        let (ex0, res) = while_waiting(stop.clone(), |ex1| ex1.abort("simulated rank 1 failure"));
         let err = res.unwrap_err();
         assert!(
             err.to_string().contains("simulated rank 1 failure")
@@ -485,18 +487,15 @@ fn local_exchange_abort_panic_stop_and_leader_drop_never_deadlock() {
         // Shared stop flag cancels waiting rank cleanly without setting aborted.
         let shared_stop = Arc::new(AtomicBool::new(false));
         let ss = shared_stop.clone();
-        let (ex0, res) = while_waiting(shared_stop, Box::new(move |_| ss.store(true, Ordering::Relaxed)));
+        let (ex0, res) = while_waiting(shared_stop, move |_| ss.store(true, Ordering::Relaxed));
         assert!(res.is_ok() && !ex0.is_aborted());
 
         // Disjoint stop flag on one rank wakes the other rank cleanly instead of hanging.
         let (s0, s1) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (_, res) = while_waiting(
-            s0,
-            Box::new(move |ex1| {
-                s1.store(true, Ordering::Relaxed);
-                assert!(avg_pair(&ex1, &s1, &mut [3.0, 4.0]).is_ok());
-            }),
-        );
+        let (_, res) = while_waiting(s0, move |ex1| {
+            s1.store(true, Ordering::Relaxed);
+            assert!(avg_pair(ex1, &s1, &mut [3.0, 4.0]).is_ok());
+        });
         assert!(res.is_err());
 
         // Leader publishing `finish(1)` and dropping immediately still lets follower read `finish(1)`.

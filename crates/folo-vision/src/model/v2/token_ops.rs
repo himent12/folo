@@ -220,18 +220,26 @@ pub(super) fn lru_get_or_insert<K: PartialEq>(
     Ok(val)
 }
 
-/// Return a cached tensor migrated to `dev` under `no_grad()`, updating the lock only on device change.
-pub(super) fn cached_device_tensor(cache: &RwLock<Tensor>, dev: folo_core::Device) -> Result<Tensor> {
+/// Return a cached tensor on `dev`, regenerating via `build_cpu` under `no_grad()` on device switch so
+/// switching devices never reads back a GPU tensor or holds the write lock across transfer.
+pub(super) fn cached_device_tensor(
+    cache: &RwLock<Tensor>,
+    dev: folo_core::Device,
+    build_cpu: impl FnOnce() -> Result<Tensor>,
+) -> Result<Tensor> {
     {
         let guard = cache.read().expect("device tensor cache poisoned");
         if guard.device() == dev {
             return Ok(guard.clone());
         }
     }
+    let fresh = {
+        let _g = folo_core::no_grad();
+        build_cpu()?.to_device(dev)?
+    };
     let mut guard = cache.write().expect("device tensor cache poisoned");
     if guard.device() != dev {
-        let _g = folo_core::no_grad();
-        *guard = guard.to_device(dev)?;
+        *guard = fresh;
     }
     Ok(guard.clone())
 }

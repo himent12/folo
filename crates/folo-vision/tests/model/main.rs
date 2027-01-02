@@ -84,10 +84,12 @@ pub(crate) fn vit_bb_pair(
     (cpu, gpu)
 }
 
+/// Mean-squared surrogate loss over a v2 head's box and class logits.
 pub(crate) fn v2_loss(o: &folo_vision::model::v2::HeadOutputV2, cast_f32: bool) -> Tensor {
     pyr_mean_sq(&[&o.box_raw, &o.cls_raw], cast_f32)
 }
 
+/// Build an [`folo_vision::train::AutoBatchRequest`] from `cfg` with no optional teacher/VFM overrides.
 pub(crate) fn auto_batch_req(
     cfg: &folo_vision::TrainConfig,
     nc: usize,
@@ -96,6 +98,7 @@ pub(crate) fn auto_batch_req(
     folo_vision::train::AutoBatchRequest::from_train_config(cfg, nc, n, None, None, None).unwrap()
 }
 
+/// Run `bb.forward_pyramid(x)` (optionally under AMP) and return its 5 pyramid tensors plus backward grads.
 pub(crate) fn bb_pyr_grads(
     bb: &folo_vision::model::v2::VitStaBackbone,
     x: &Tensor,
@@ -110,6 +113,8 @@ pub(crate) fn bb_pyr_grads(
     ([p2, p3, p4, p5, gs], loss.backward().unwrap())
 }
 
+/// Check forward, optional input-gradient, and parameter-gradient parity between a reference and
+/// gradient-checkpointed [`FoloV2Model`].
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 pub(crate) fn check_v2_ckpt_parity(
@@ -123,14 +128,16 @@ pub(crate) fn check_v2_ckpt_parity(
     backbone_only: bool,
     tag: &str,
 ) {
+    let strict_cpu_f32 = !amp && x_base.device().is_cpu();
+    let to_f32 = |t: &Tensor| if strict_cpu_f32 { f32s(t) } else { f32_host(t) };
     let scale = if amp { folo_nn::GradScaler::new().scale() as f32 } else { 1.0 };
     let (xr, xc) = (x_base.detach().requires_grad_(), x_base.detach().requires_grad_());
     let fwd = |m: &FoloV2Model, x: &Tensor| {
         if amp { folo_core::with_autocast(true, || m.forward(x)) } else { m.forward(x) }.unwrap()
     };
     let (or, oc) = (fwd(m_ref, &xr), fwd(m_ckpt, &xc));
-    assert!(max_abs_diff(&f32_host(&or.box_raw), &f32_host(&oc.box_raw)) < fwd_tol, "{tag} box_raw diff");
-    assert!(max_abs_diff(&f32_host(&or.cls_raw), &f32_host(&oc.cls_raw)) < fwd_tol, "{tag} cls_raw diff");
+    assert!(max_abs_diff(&to_f32(&or.box_raw), &to_f32(&oc.box_raw)) < fwd_tol, "{tag} box_raw diff");
+    assert!(max_abs_diff(&to_f32(&or.cls_raw), &to_f32(&oc.cls_raw)) < fwd_tol, "{tag} cls_raw diff");
     let bwd = |o: &folo_vision::model::v2::HeadOutputV2| {
         let l = v2_loss(o, amp);
         if scale == 1.0 { l } else { l.mul_scalar(scale).unwrap() }.backward().unwrap()
@@ -138,7 +145,7 @@ pub(crate) fn check_v2_ckpt_parity(
     let (gr, gc) = (bwd(&or), bwd(&oc));
     if let Some(tol) = dx_tol {
         let read = |t: &Tensor| {
-            let v = f32_host(t);
+            let v = to_f32(t);
             if scale == 1.0 { v } else { v.into_iter().map(|x| x / scale).collect() }
         };
         let d = max_abs_diff(&read(gr.get(&xr).unwrap()), &read(gc.get(&xc).unwrap()));

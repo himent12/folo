@@ -302,38 +302,48 @@ fn fdr_edge_sample_impl(
         f_f32.with_f32_slice(|fs| {
             o_f32.with_f32_slice(|os| {
                 g_f32.with_f32_slice(|gs| {
-                    fn opt_chunks(
-                        buf: &mut [f32],
-                        need: bool,
-                        stride: usize,
-                        b: usize,
-                    ) -> Vec<Option<&mut [f32]>> {
-                        if need {
-                            buf.chunks_mut(stride).map(Some).collect()
-                        } else {
-                            (0..b).map(|_| None).collect()
-                        }
-                    }
-                    let (df_chunks, do_chunks) = (
-                        opt_chunks(&mut df_vec, need_feat, batch_feat, b),
-                        opt_chunks(&mut do_vec, need_off, batch_off, b),
-                    );
-                    type OptBuf<'a> = Option<&'a mut [f32]>;
-                    let run_bi = |(bi, (dfc, doc)): (usize, (OptBuf<'_>, OptBuf<'_>))| {
-                        cpu_bwd_batch(
-                            &fs[bi * batch_feat..(bi + 1) * batch_feat],
-                            &os[bi * batch_off..(bi + 1) * batch_off],
-                            &gs[bi * batch_grad..(bi + 1) * batch_grad],
-                            dfc,
-                            doc,
-                            [c_e, h, w],
-                            offset_scale,
-                        );
-                    };
                     if out_elems >= PAR_ELEMS_THRESHOLD && b > 1 {
-                        df_chunks.into_par_iter().zip(do_chunks).enumerate().for_each(run_bi);
+                        fn opt_chunks(
+                            buf: &mut [f32],
+                            need: bool,
+                            stride: usize,
+                            b: usize,
+                        ) -> Vec<Option<&mut [f32]>> {
+                            if need {
+                                buf.chunks_mut(stride).map(Some).collect()
+                            } else {
+                                (0..b).map(|_| None).collect()
+                            }
+                        }
+                        let (df_chunks, do_chunks) = (
+                            opt_chunks(&mut df_vec, need_feat, batch_feat, b),
+                            opt_chunks(&mut do_vec, need_off, batch_off, b),
+                        );
+                        df_chunks.into_par_iter().zip(do_chunks).enumerate().for_each(|(bi, (dfc, doc))| {
+                            cpu_bwd_batch(
+                                &fs[bi * batch_feat..(bi + 1) * batch_feat],
+                                &os[bi * batch_off..(bi + 1) * batch_off],
+                                &gs[bi * batch_grad..(bi + 1) * batch_grad],
+                                dfc,
+                                doc,
+                                [c_e, h, w],
+                                offset_scale,
+                            );
+                        });
                     } else {
-                        df_chunks.into_iter().zip(do_chunks).enumerate().for_each(run_bi);
+                        for bi in 0..b {
+                            let dfc = need_feat.then(|| &mut df_vec[bi * batch_feat..(bi + 1) * batch_feat]);
+                            let doc = need_off.then(|| &mut do_vec[bi * batch_off..(bi + 1) * batch_off]);
+                            cpu_bwd_batch(
+                                &fs[bi * batch_feat..(bi + 1) * batch_feat],
+                                &os[bi * batch_off..(bi + 1) * batch_off],
+                                &gs[bi * batch_grad..(bi + 1) * batch_grad],
+                                dfc,
+                                doc,
+                                [c_e, h, w],
+                                offset_scale,
+                            );
+                        }
                     }
                 })
             })

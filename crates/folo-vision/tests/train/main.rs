@@ -52,9 +52,11 @@ pub(crate) fn run_dir(name: &str) -> TestDir {
 pub(crate) fn resume(p: impl AsRef<Path>, td: TrainData, opts: TrainOptions) -> Trainer {
     Trainer::resume(p, td, opts, ResumeOverrides::default()).unwrap()
 }
+/// Build [`TrainOptions`] targeting `dir` and stopping cleanly after `after_epoch`.
 pub(crate) fn opts_stop(dir: &Path, after_epoch: u32) -> TrainOptions {
     TrainOptions { after_epoch: Some(Box::new(StopAfter(after_epoch))), ..train_opts(Some(dir)).0 }
 }
+/// Read and parse a JSON file at `p`.
 pub(crate) fn read_json(p: impl AsRef<Path>) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }

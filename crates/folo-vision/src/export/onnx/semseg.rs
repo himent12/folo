@@ -3,7 +3,7 @@
 use folo_nn::io::FileMetadata;
 
 use super::graph::Graph;
-use super::obb_classify::TaskGraph;
+use super::obb_classify::{MetaFilter, TaskGraph};
 use super::proto::{AttrValue, Dim};
 use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, onnx_val};
 use crate::error::Result;
@@ -35,8 +35,15 @@ impl FoloSemSegModel {
     /// [`FoloSemSegModel::to_onnx`] with independent [`DynamicAxes`].
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
         let max_stride = *self.detector.strides().iter().max().expect("three strides");
-        let mut task =
-            TaskGraph::new(self, self.is_fused(), max_stride, self.detector.in_channels(), opts, axes)?;
+        let mut task = TaskGraph::new(
+            self,
+            self.is_fused(),
+            max_stride,
+            self.detector.in_channels(),
+            opts,
+            axes,
+            Some("ONNX export needs a fused model (Conv+BN folded): call FoloSemSegModel::fuse first"),
+        )?;
         let g = &mut task.g;
         let feats = match &self.detector {
             Detector::V1(m) => g.body(m, INPUT, false)?,
@@ -65,21 +72,33 @@ impl FoloSemSegModel {
             stride = 1;
         }
 
-        let side = |input: &Dim, name: &str| match input {
-            Dim::Value(v) => Dim::Value(v / stride as usize),
-            Dim::Param(_) if stride > 1 => Dim::Param(name.into()),
-            Dim::Param(_) => input.clone(),
+        let side = |pixels: u32, in_name: &str, out_name: &str| {
+            if !axes.hw {
+                Dim::Value((pixels / stride) as usize)
+            } else if stride > 1 {
+                Dim::Param(out_name.into())
+            } else {
+                Dim::Param(in_name.into())
+            }
         };
         let shape = vec![
-            task.dims.0.clone(),
+            task.batch.clone(),
             Dim::Value(self.num_classes()),
-            side(&task.dims.1, "logits_height"),
-            side(&task.dims.2, "logits_width"),
+            side(opts.height, "height", "logits_height"),
+            side(opts.width, "width", "logits_width"),
         ];
         let outputs = vec![onnx_val(output, task.elem, shape)];
         let kind = if opts.decode { "decoded" } else { "raw" };
         let extra = vec![("folo.onnx.strides", serde_json::json!([self.stride()]).to_string())];
-        let meta = FileMetadata::Custom(self.metadata()?);
-        task.finish(self, meta, Some(self.detector.classes()), outputs, kind, |_| false, extra)
+        task.finish(
+            self,
+            || Ok(FileMetadata::Custom(self.metadata()?)),
+            MetaFilter::SemSeg,
+            Some(self.detector.classes()),
+            outputs,
+            kind,
+            |_| false,
+            extra,
+        )
     }
 }

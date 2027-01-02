@@ -865,6 +865,7 @@ impl_detector_common!(
     stem_name: "backbone.stem.conv",
     fwd_label: "FoloV2Model::forward",
     clone_ctx: "FoloV2Model::fused_eval_clone",
+    is_v2: true,
     candidate_requirements: ("eval-mode model (CPU F32 or GPU)", "CPU F32 eval-mode model"),
     weight: |s| s.backbone.first_weight(),
     features_fn: |s, x| s.forward_features(x),

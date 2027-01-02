@@ -3,7 +3,7 @@
 use folo_nn::io::FileMetadata;
 
 use super::graph::Graph;
-use super::obb_classify::TaskGraph;
+use super::obb_classify::{MetaFilter, TaskGraph};
 use super::proto::{DataType, Dim};
 use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, onnx_val};
 use crate::Result;
@@ -44,8 +44,15 @@ impl FoloDepthModel {
 
     /// [`FoloDepthModel::to_onnx`] with independent [`DynamicAxes`].
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        let mut task =
-            TaskGraph::new(self, self.is_fused(), self.stride(), self.detector().in_channels(), opts, axes)?;
+        let mut task = TaskGraph::new(
+            self,
+            self.is_fused(),
+            self.stride(),
+            self.detector().in_channels(),
+            opts,
+            axes,
+            Some("ONNX export needs a fused model (Conv+BN folded): call FoloDepthModel::fuse first"),
+        )?;
         let range = self.range();
         config_error_if!(
             opts.half && range.max_depth > f32::from(folo_core::f16::MAX),
@@ -79,13 +86,22 @@ impl FoloDepthModel {
             if axes.hw { Dim::Param(name.into()) } else { Dim::Value((pixels / DEPTH_STRIDE) as usize) }
         };
         let shape = vec![
-            task.dims.0.clone(),
+            task.batch.clone(),
             Dim::Value(1),
             side(opts.height, "depth_height"),
             side(opts.width, "depth_width"),
         ];
         let outputs = vec![onnx_val(OUTPUT, elem, shape)];
         let extra = vec![("folo.onnx.depth_stride", DEPTH_STRIDE.to_string())];
-        task.finish(self, FileMetadata::Custom(self.metadata()?), None, outputs, OUTPUT, |_| false, extra)
+        task.finish(
+            self,
+            || Ok(FileMetadata::Custom(self.metadata()?)),
+            MetaFilter::Depth,
+            None,
+            outputs,
+            OUTPUT,
+            |_| false,
+            extra,
+        )
     }
 }

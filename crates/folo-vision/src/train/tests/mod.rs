@@ -116,14 +116,17 @@ pub(super) fn micro_on(device: &str, epochs: u32, patience: u32, opts: TrainOpti
     Trainer::new(cfg, synthetic_data(10, &["circle", "square"], 3, 0.2), opts).unwrap()
 }
 
+/// Build [`TrainOptions`] targeting `dir` with default settings.
 pub(in crate::train) fn opts_dir(dir: &Path) -> TrainOptions {
     TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() }
 }
 
+/// Build [`TrainOptions`] targeting `dir` and stopping cleanly after `after_epoch`.
 pub(in crate::train) fn opts_stop(dir: &Path, after_epoch: u32) -> TrainOptions {
     TrainOptions { after_epoch: Some(Box::new(StopAfter(after_epoch))), ..opts_dir(dir) }
 }
 
+/// Resume a [`Trainer`] from `path` with default [`ResumeOverrides`].
 pub(in crate::train) fn resume_plain(
     path: impl AsRef<Path>,
     data: TrainData,
@@ -132,6 +135,7 @@ pub(in crate::train) fn resume_plain(
     Trainer::resume(path, data, opts, ResumeOverrides::default())
 }
 
+/// Resume a [`LocalSwarmTrainer`] from `path` with default [`ResumeOverrides`].
 pub(in crate::train) fn swarm_resume(
     path: impl AsRef<Path>,
     devices: Vec<Device>,
@@ -141,6 +145,7 @@ pub(in crate::train) fn swarm_resume(
     LocalSwarmTrainer::resume(path, devices, data, opts, ResumeOverrides::default())
 }
 
+/// Read and parse a JSON file at `path`.
 pub(in crate::train) fn read_json(path: impl AsRef<Path>) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }

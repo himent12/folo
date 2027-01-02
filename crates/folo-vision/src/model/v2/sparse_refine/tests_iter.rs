@@ -163,7 +163,7 @@ fn sparse_refine_iter_step0_bit_exact_identity_cpu_and_gpu() {
             }
             let (ob, on, oi) =
                 (base.forward(&x).unwrap(), non_iter.forward(&x).unwrap(), iter_m.forward(&x).unwrap());
-            assert_head_eq(&ob, &oi, "CPU step-0 vs base");
+            assert_head_eq(&ob, &oi, iou_head, train && mode == HeadMode::O2o, "CPU step-0 vs base");
             assert_eq!((f32v(&on.box_raw), f32v(&on.cls_raw)), (f32v(&oi.box_raw), f32v(&oi.cls_raw)));
         }
 

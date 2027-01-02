@@ -14,10 +14,8 @@ use std::sync::RwLock;
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
-use super::token_ops::{
-    gpu_proj_gated_res, gpu_proj_res_norm, layer_norm_f32, layerscale_add, lin_cast, lru_get_or_insert,
-};
-use super::{active_attn_dtype, cast_if_no_autocast, to_dtype_if_needed, to_f32};
+use super::token_ops::{layer_norm_f32, layerscale_add, lin_cast, lru_get_or_insert};
+use super::{active_attn_dtype, cast_if_no_autocast, linear_no_bias_gpu, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
 
@@ -185,7 +183,29 @@ impl Forward for AifiBlock {
         let gpu_infer =
             !folo_core::is_grad_enabled() && folo_core::autocast_dtype().is_none() && x.device().is_gpu();
         let (t1, f1_in) = if gpu_infer {
-            gpu_proj_res_norm(&t0, &self.proj, &attn, &self.gamma1, &self.norm2, self.ffn1.weight.dtype())?
+            let proj_in = cast_if_no_autocast(&attn, self.proj.weight.dtype())?;
+            let (proj_d, proj_b) = linear_no_bias_gpu(&self.proj, &proj_in)?;
+            if let Some((Some(t1_f), n2_f)) = folo_gpu::try_norm_residual_affine(
+                &t0,
+                &proj_d,
+                proj_b,
+                Some(&self.gamma1),
+                self.norm2.weight.as_ref(),
+                self.norm2.bias.as_ref(),
+                self.norm2.epsilon() as f32,
+                true,
+                self.ffn1.weight.dtype(),
+            )? {
+                (t1_f, n2_f)
+            } else {
+                let p_out = match proj_b {
+                    Some(b) => proj_d.add(b)?,
+                    None => proj_d,
+                };
+                let t1 = layerscale_add(&t0, &to_f32(p_out)?, &self.gamma1)?;
+                let n2 = cast_if_no_autocast(&layer_norm_f32(&self.norm2, &t1)?, self.ffn1.weight.dtype())?;
+                (t1, n2)
+            }
         } else {
             let t1 = layerscale_add(&t0, &to_f32(lin_cast(&self.proj, &attn)?)?, &self.gamma1)?;
             let n2 = cast_if_no_autocast(&layer_norm_f32(&self.norm2, &t1)?, self.ffn1.weight.dtype())?;
@@ -195,7 +215,19 @@ impl Forward for AifiBlock {
         // Pre-Norm 2 + 2× SiLU MLP (in native `attn_dt`) + F32 LayerScale residual.
         let f1 = to_dtype_if_needed(self.ffn1.forward(&f1_in)?, attn_dt)?.silu()?;
         let t2_out = if gpu_infer {
-            gpu_proj_gated_res(&t1, &self.ffn2, &f1, &self.gamma2, out_dtype)?
+            let ffn2_in = cast_if_no_autocast(&f1, self.ffn2.weight.dtype())?;
+            let (ffn2_d, ffn2_b) = linear_no_bias_gpu(&self.ffn2, &ffn2_in)?;
+            if let Some(y) =
+                folo_gpu::try_gated_residual_add(&t1, &ffn2_d, ffn2_b, Some(&self.gamma2), out_dtype)?
+            {
+                y
+            } else {
+                let f2_out = match ffn2_b {
+                    Some(b) => ffn2_d.add(b)?,
+                    None => ffn2_d,
+                };
+                to_dtype_if_needed(layerscale_add(&t1, &to_f32(f2_out)?, &self.gamma2)?, out_dtype)?
+            }
         } else {
             to_dtype_if_needed(
                 layerscale_add(&t1, &to_f32(lin_cast(&self.ffn2, &f1)?)?, &self.gamma2)?,

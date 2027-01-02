@@ -315,7 +315,7 @@ impl LoopedFdrHead {
     }
 
     pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> {
-        super::token_ops::cached_device_tensor(&self.bins_cache, dev)
+        super::token_ops::cached_device_tensor(&self.bins_cache, dev, || normalized_bins(self.reg_max))
     }
 
     /// Return cached `Some((w_eff, b_eff))` folding `steps[k]` (`1 + tanh(step_gamma)` scale + `bias` shift)

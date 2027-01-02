@@ -297,7 +297,11 @@ impl SparseQueryRefiner {
 
     /// Return the cached `[1, 1, reg_max, 1]` DFL bin ramp on `dev` in `F32`.
     pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> {
-        cached_device_tensor(&self.bins_cache, dev)
+        let reg_max = self.reg_max;
+        cached_device_tensor(&self.bins_cache, dev, || {
+            let bins_data: Vec<f32> = (0..reg_max).map(|r| r as f32).collect();
+            Ok(Tensor::from_vec(bins_data, [1, 1, reg_max, 1])?)
+        })
     }
 
     /// Return the cached `[3, A]` anchor table `(ax_px, ay_px, stride_px)` on `dev` in `F32`.

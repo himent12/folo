@@ -195,7 +195,10 @@ macro_rules! fitter_accessors {
         }
 
         #[doc = concat!(
-            "Runs `f` on the model that [`", $trainer, "::into_model`] would give now, in evaluation mode: the averaged weights, or the trained ones without averaging. To save or test it during a run."
+            "Runs `f` on the model that [`",
+            $trainer,
+            "::into_model`] would give now, in evaluation mode: the averaged weights, ",
+            "or the trained ones without averaging. To save or test it during a run."
         )]
         pub fn with_averaged<R>(&self, f: impl FnOnce(&$model) -> Result<R>) -> Result<R> {
             self.fitter.evaluate(f)

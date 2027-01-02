@@ -39,15 +39,23 @@ pub(super) fn save_v2(
 }
 
 #[track_caller]
-pub(super) fn assert_head_eq(a: &super::super::HeadOutputV2, b: &super::super::HeadOutputV2, tag: &str) {
+pub(super) fn assert_head_eq(
+    a: &super::super::HeadOutputV2,
+    b: &super::super::HeadOutputV2,
+    expect_iou: bool,
+    expect_o2o: bool,
+    tag: &str,
+) {
     assert_eq!(f32v(&a.box_raw), f32v(&b.box_raw), "{tag} box_raw");
     assert_eq!(f32v(&a.cls_raw), f32v(&b.cls_raw), "{tag} cls_raw");
-    assert_eq!(a.iou_raw.as_ref().map(f32v), b.iou_raw.as_ref().map(f32v), "{tag} iou_raw");
-    assert_eq!(
-        a.o2o.as_ref().map(|(bx, cx)| (f32v(bx), f32v(cx))),
-        b.o2o.as_ref().map(|(bx, cx)| (f32v(bx), f32v(cx))),
-        "{tag} o2o"
-    );
+    if expect_iou {
+        assert_eq!(f32v(a.iou_raw.as_ref().unwrap()), f32v(b.iou_raw.as_ref().unwrap()), "{tag} iou_raw");
+    }
+    if expect_o2o {
+        let (ab, ac) = a.o2o.as_ref().unwrap();
+        let (bb, bc) = b.o2o.as_ref().unwrap();
+        assert_eq!((f32v(ab), f32v(ac)), (f32v(bb), f32v(bc)), "{tag} o2o");
+    }
 }
 
 pub(super) fn param_count(m: &dyn Module) -> usize {
@@ -322,7 +330,7 @@ fn sparse_refine_step0_exact_identity_cpu_and_gpu() {
 
         // Training mode step-0 identity + aux_box_raw pre-refinement tap.
         let (out_b_tr, out_s_tr) = (base.forward(&x).unwrap(), sp.forward(&x).unwrap());
-        assert_head_eq(&out_b_tr, &out_s_tr, &format!("train {mode:?}"));
+        assert_head_eq(&out_b_tr, &out_s_tr, iou_head, mode == HeadMode::O2o, &format!("train {mode:?}"));
         assert_eq!(out_s_tr.aux_box_raw.len(), fdr_loops + 1);
         assert_eq!(f32v(out_s_tr.aux_box_raw.last().unwrap()), f32v(&out_b_tr.box_raw));
 
@@ -332,7 +340,7 @@ fn sparse_refine_step0_exact_identity_cpu_and_gpu() {
         let _g = no_grad();
         let (out_b_ev, out_s_ev) = (base.forward(&x).unwrap(), sp.forward(&x).unwrap());
         assert!(out_s_ev.aux_box_raw.is_empty());
-        assert_head_eq(&out_b_ev, &out_s_ev, &format!("eval {mode:?}"));
+        assert_head_eq(&out_b_ev, &out_s_ev, iou_head, false, &format!("eval {mode:?}"));
     }
 
     // GPU step-0 exact identity (F32 + F16 when supported).
@@ -354,7 +362,7 @@ fn sparse_refine_step0_exact_identity_cpu_and_gpu() {
         let _g = no_grad();
         let (ob, os) = (base.forward(&xi).unwrap(), sp.forward(&xi).unwrap());
         assert_eq!((os.box_raw.dtype(), os.cls_raw.dtype()), (dt, dt));
-        assert_head_eq(&ob, &os, &format!("gpu {dt:?} step-0"));
+        assert_head_eq(&ob, &os, true, false, &format!("gpu {dt:?} step-0"));
     }
 }
 
@@ -595,7 +603,7 @@ fn sparse_refine_save_load_and_serde_backward_compat() {
 
     let x = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut rng);
     let _g = no_grad();
-    assert_head_eq(&m.forward(&x).unwrap(), &loaded.forward(&x).unwrap(), "save/load");
+    assert_head_eq(&m.forward(&x).unwrap(), &loaded.forward(&x).unwrap(), true, false, "save/load");
 
     // Legacy ModelConfig JSON without sparse_refine_* fields deserializes cleanly to 0, 0.
     let legacy_mc = ModelConfig::new_v2("n", 4).unwrap();

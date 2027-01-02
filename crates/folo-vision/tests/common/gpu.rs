@@ -336,6 +336,7 @@ pub fn assert_ckpts_eq(a: &Path, b: &Path, msg: &str) {
     }
 }
 
+/// Run an uninterrupted 2-epoch GPU training run and a 1+1 resumed run, asserting bit-exact final checkpoints.
 #[track_caller]
 pub fn assert_gpu_resume_bit_exact(
     dev: Device,

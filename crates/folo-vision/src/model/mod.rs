@@ -467,6 +467,7 @@ impl FoloModel {
         run_in_pool_if_cpu(x.device(), run)
     }
 
+    /// Wrap raw head tensors into a [`HeadOutput`] with anchors for an `h × w` input.
     pub(super) fn make_head_output(
         &self,
         box_raw: Tensor,
@@ -633,6 +634,7 @@ impl_detector_common!(
     stem_name: "backbone.stem",
     fwd_label: "FoloModel::forward",
     clone_ctx: "fused_eval_clone",
+    is_v2: false,
     candidate_requirements: ("model in eval mode (F32 on the CPU)", "model in eval mode (F32 on the CPU)"),
     weight: |s| &s.backbone.stem.conv.weight,
     features_fn: |s, x| s.features(x, None),

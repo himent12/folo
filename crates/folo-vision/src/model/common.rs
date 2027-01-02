@@ -217,6 +217,7 @@ macro_rules! impl_detector_common {
         stem_name: $stem_name:literal,
         fwd_label: $fwd_label:literal,
         clone_ctx: $clone_ctx:literal,
+        is_v2: $is_v2:expr,
         candidate_requirements: ($predict:literal, $packed:literal),
         weight: |$s:ident| $weight:expr,
         features_fn: |$fs:ident, $fx:ident| $features:expr,
@@ -323,6 +324,7 @@ macro_rules! impl_detector_common {
             pub fn fused_eval_clone(&self) -> folo_nn::Result<Self> {
                 self.clone_fused_eval(false, $clone_ctx)
             }
+            /// Build a detached, eval-mode, fused clone, optionally normalized to CPU `F32`.
             pub(super) fn clone_fused_eval(&self, to_cpu_f32: bool, ctx: &str) -> folo_nn::Result<Self> {
                 let mut clone = Self::new(self.config.clone())?;
                 clone.classes = self.classes.clone();
@@ -330,7 +332,9 @@ macro_rules! impl_detector_common {
                 clone.set_coco_fit(self.coco_fit());
                 *clone.tables.get_mut().unwrap() = self.embedded_tables();
                 clone.head_mode = self.head_mode;
-                clone.head.o2o_detach = self.head.o2o_detach;
+                if $is_v2 {
+                    clone.head.o2o_detach = self.head.o2o_detach;
+                }
                 if self.fused {
                     clone.fuse()?;
                 }
@@ -338,10 +342,13 @@ macro_rules! impl_detector_common {
                 if to_cpu_f32 {
                     crate::model::copy_named_tensors(self, &clone, ctx, true)?;
                     clone.fuse()?;
-                } else if self.fused {
+                } else if self.fused || (!$is_v2 && dev.is_cpu()) {
                     clone.to_dtype(dtype)?;
                     clone.to_device(dev)?;
                     crate::model::copy_named_tensors(self, &clone, ctx, false)?;
+                    if !self.fused {
+                        clone.fuse()?;
+                    }
                 } else {
                     if dev.is_cpu() {
                         clone.to_dtype(dtype)?;

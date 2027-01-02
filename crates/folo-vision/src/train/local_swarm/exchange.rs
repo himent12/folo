@@ -299,10 +299,25 @@ impl LocalExchange {
         self.shared.fail(s, Some(self.rank), msg)
     }
 
-    fn check_no_avg(&self, s: &mut State, who: &str, action: &str, waiting: bool) -> Result<()> {
+    fn check_no_avg(&self, s: &mut State, op: &str, epoch: u32, waiting: bool) -> Result<()> {
         if let Some(cur) = &s.current {
-            let rel = if waiting { "while group entered" } else { "while group is awaiting" };
-            let msg = format!("swarm collective mismatch: {who} {action} {rel} average({:?})", cur.block);
+            let (verb, rel) = if waiting {
+                ("awaiting", "while group entered")
+            } else {
+                ("entered", "while group is awaiting")
+            };
+            let msg = if self.rank == 0 {
+                format!(
+                    "swarm collective mismatch: leader {verb} {op}(epoch {epoch}) {rel} average({:?})",
+                    cur.block
+                )
+            } else {
+                format!(
+                    "swarm collective mismatch: worker {} {verb} {op}(epoch {epoch}) {rel} average({:?})",
+                    self.rank + 1,
+                    cur.block
+                )
+            };
             return Err(self.fail(s, msg));
         }
         Ok(())
@@ -526,7 +541,7 @@ impl Exchange for LocalExchange {
         if self.shared.is_stopped(&mut s, stop)? {
             return Ok(Vec::new());
         }
-        self.check_no_avg(&mut s, "leader", &format!("entered peer_scalers(epoch {epoch})"), false)?;
+        self.check_no_avg(&mut s, "peer_scalers", epoch, false)?;
         s.phases[0] = RankPhase::PeerScalers(epoch);
         #[cfg(test)]
         self.shared.cv.notify_all();
@@ -535,7 +550,7 @@ impl Exchange for LocalExchange {
                 s.phases[0] = RankPhase::Idle;
                 return Ok(Vec::new());
             }
-            self.check_no_avg(&mut s, "leader", &format!("awaiting peer_scalers(epoch {epoch})"), true)?;
+            self.check_no_avg(&mut s, "peer_scalers", epoch, true)?;
             s.epochs.entry(epoch).or_insert_with(|| EpochBoundary::new(world_size));
             if s.epochs[&epoch].followers_arrived == world_size - 1 {
                 let raw: Vec<_> = (1..world_size)
@@ -580,7 +595,7 @@ impl Exchange for LocalExchange {
         }
         let world_size = s.world_size;
         if self.rank == 0 {
-            self.check_no_avg(&mut s, "leader", &format!("entered finish(epoch {epoch})"), false)?;
+            self.check_no_avg(&mut s, "finish", epoch, false)?;
             if let Some((other_epoch, r)) = s.mismatched_follower_epoch(epoch) {
                 let msg = format!(
                     "swarm epoch boundary mismatch: leader finished epoch {epoch}, worker {} is waiting at epoch {other_epoch}",
@@ -632,12 +647,7 @@ impl Exchange for LocalExchange {
         // even if the leader has already moved ahead to the next epoch's `average`.
         let published = s.epochs.get(&epoch).and_then(|e| e.leader_boundary.clone());
         if published.is_none() {
-            self.check_no_avg(
-                &mut s,
-                &format!("worker {w}"),
-                &format!("entered finish(epoch {epoch})"),
-                false,
-            )?;
+            self.check_no_avg(&mut s, "finish", epoch, false)?;
         }
         {
             let entry = s.epochs.entry(epoch).or_insert_with(|| EpochBoundary::new(world_size));
@@ -673,12 +683,7 @@ impl Exchange for LocalExchange {
                 s.phases[self.rank] = RankPhase::Idle;
                 return Ok(());
             }
-            self.check_no_avg(
-                &mut s,
-                &format!("worker {w}"),
-                &format!("awaiting finish(epoch {epoch})"),
-                true,
-            )?;
+            self.check_no_avg(&mut s, "finish", epoch, true)?;
             if let Some(other) = s.mismatched_leader_epoch(self.rank, epoch) {
                 return Err(self.fail(
                     &mut s,
