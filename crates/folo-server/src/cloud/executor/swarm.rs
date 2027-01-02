@@ -15,13 +15,13 @@ use crate::swarm::{Assignment, Peer};
 
 type Probe = mpsc::Receiver<folo_cloud::Result<Option<String>>>;
 
-// After the final reduction, the local trainer can finish validation and
-// publish its checkpoints while the watcher is stopping the rental.
+// After the final reduction, the local trainer can finish validation and publish its checkpoints while the watcher is stopping the rental.
 fn hybrid_outcome(result: Result<Outcome, Halt>, halt: Option<Halt>) -> Result<Outcome, Halt> {
-    if result.as_ref().is_ok_and(|outcome| outcome.status == folo_api::RunStatus::Completed) {
-        return result;
+    if result.as_ref().is_ok_and(|o| o.status == folo_api::RunStatus::Completed) {
+        result
+    } else {
+        halt.map_or(result, Err)
     }
-    halt.map_or(result, Err)
 }
 
 /// Periodic supervision is independent of the foreground worker and checkpoint polls.
@@ -33,8 +33,8 @@ struct Supervision {
 }
 
 impl Supervision {
-    fn new(interval: Duration) -> Self {
-        Self { next: Instant::now() + interval, pending: None, missed: 0, suspect: None }
+    crate::util::delegate_methods! {
+        fn new(interval: Duration) -> Self => Self { next: Instant::now() + interval, pending: None, missed: 0, suspect: None };
     }
 }
 
@@ -70,12 +70,9 @@ impl Release {
 }
 
 impl Exec {
-    pub(super) fn hybrid(&self) -> bool {
-        self.entry.run().config.device == "hybrid"
-    }
-
-    pub(super) fn swarm_size(&self) -> usize {
-        self.entry.run().config.compute.map_or(1, |c| c.swarm_size as usize)
+    crate::util::delegate_methods! {
+        pub(super) fn hybrid(&self) -> bool => self.entry.run().config.device == "hybrid";
+        pub(super) fn swarm_size(&self) -> usize => self.entry.run().config.compute.map_or(1, |c| c.swarm_size as usize);
     }
 
     pub(super) fn check_balance(&self) -> Result<(), Halt> {
@@ -83,6 +80,11 @@ impl Exec {
             .provider
             .check_swarm_balance(&self.c.connection.values())
             .map_err(|e| failed(e.code(), e.message))
+    }
+
+    fn swarm_budget(&mut self) -> Result<u64, Halt> {
+        Ok((self.ensure_deadline()?.as_secs_f64().ceil() as u64)
+            .clamp(1, folo_api::MAX_MAX_HOURS as u64 * 3600))
     }
 
     // At most one read-only probe per watcher. It owns only a provider connection and
@@ -285,19 +287,15 @@ impl Exec {
     pub(super) fn start_swarm(&mut self, release: &mut Release, ds: LoadedDataset) -> Result<Outcome, Halt> {
         let size = self.swarm_size();
         let images = ds.train.len();
-        if images < size {
-            return Err(failed(
-                "invalid_dataset",
-                format!("a {size}-worker swarm needs at least {size} training images"),
-            ));
-        }
+        bail_if!(
+            images < size,
+            failed("invalid_dataset", format!("a {size}-worker swarm needs at least {size} training images"),)
+        );
         self.interrupted()?;
         self.check_balance()?;
         self.ensure_deadline()?;
         let devices = if self.hybrid() {
-            if size != 2 {
-                return Err(failed("invalid_config", "hybrid training requires two workers"));
-            }
+            bail_if!(size != 2, failed("invalid_config", "hybrid training requires two workers"));
             if self.core.tuning.require_gpu {
                 let gpu =
                     crate::engine::resolve("gpu:0").map_err(|e| failed(&e.body.code, e.body.message))?;
@@ -413,11 +411,6 @@ impl Exec {
         Ok((client, digest))
     }
 
-    fn swarm_budget(&mut self) -> Result<u64, Halt> {
-        let remaining = self.ensure_deadline()?.as_secs_f64().ceil() as u64;
-        Ok(remaining.clamp(1, folo_api::MAX_MAX_HOURS as u64 * 3600))
-    }
-
     fn train_hybrid(&mut self, images: usize, digest: [u8; 32]) -> Result<Outcome, Halt> {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -514,12 +507,8 @@ impl Exec {
                     (t.poll * (1 << (attempt - 1))).min(until.saturating_duration_since(Instant::now())),
                 )?;
             }
-            if self.core.halt.is_on() {
-                return Err(Halt::LetGo);
-            }
-            if self.instance_ended() {
-                return Err(self.lost_by_hand());
-            }
+            bail_if!(self.core.halt.is_on(), Halt::LetGo);
+            bail_if!(self.instance_ended(), self.lost_by_hand());
             if self.is_stopping() || self.past_deadline() {
                 break;
             }

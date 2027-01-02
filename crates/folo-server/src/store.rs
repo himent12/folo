@@ -461,6 +461,19 @@ pub struct StatusSseSubscription {
     pub resync: Option<RunSseResync>,
 }
 
+impl StatusSseSubscription {
+    /// Subscribes to a run entry with an initial status frame and weak lag-recovery resync.
+    pub(crate) fn live<T: Send + Sync + 'static>(
+        entry: &Arc<T>,
+        frame: impl FnOnce(StatusEvent) -> SseFrame,
+        snap: impl Fn(&T) -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> + Send + Sync + 'static,
+        not_found: impl FnOnce() -> Error,
+    ) -> Result<Self> {
+        let (status, stream) = snap(entry).ok_or_else(not_found)?;
+        Ok(Self { initial: frame(status), stream, resync: Some(weak_status_resync(entry, snap)) })
+    }
+}
+
 /// Live SSE subscription to a run's events with optional lag-recovery resync callback.
 pub struct RunSseSubscription {
     /// Initial `status` frame.
@@ -616,9 +629,7 @@ pub trait Store: Send + Sync + 'static {
         if options.arch.is_none() && options.max_preempt_retries.is_none() {
             return self.create_run_with_auto_batch(config, options.auto_batch);
         }
-        if options.arch.is_some() {
-            return Err(Error::not_implemented("folo2 architectures"));
-        }
+        bail_if!(options.arch.is_some(), Error::not_implemented("folo2 architectures"));
         Err(Error::not_implemented("per-run cloud preemption retries"))
     }
     /// Like [`Store::continue_run`], forwarding per-run [`RunOptions`].

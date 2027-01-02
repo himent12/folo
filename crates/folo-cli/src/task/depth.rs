@@ -16,7 +16,7 @@ use folo_vision::depth::{
 use serde_json::{Value, json};
 
 use super::{Evaluation, MapTask, Measured, Task, Train, setup, task_model_methods};
-use crate::bench::{rt_err, usage_err};
+use crate::bench::rt_err;
 use crate::cli::{PredictArgs, bounds};
 use crate::engine::{engine_error, open_path};
 use crate::infer::{MapFiles, invalid_config};
@@ -48,9 +48,7 @@ impl Task for Depth {
             e.hint("if the 16-bit maps are not in millimetres, pass their steps per metre with --depth-scale")
         })?;
         // One such depth makes every metric NaN.
-        if !report.metrics.abs_rel.is_finite() {
-            return Err(not_finite(model));
-        }
+        bail_if!(!report.metrics.abs_rel.is_finite(), not_finite(model));
         let mut all = measured(&report, files, &cfg, scale);
         all.warnings.splice(..0, data.report.left_out_warning().into_iter().chain(normalized));
         all.metrics["skipped_images"] = json!(data.report.left_out() + report.unreadable.len());
@@ -67,17 +65,16 @@ impl MapTask for Depth {
     /// A depth above 65,535 steps does not fit into a 16-bit PNG. The model never predicts more than its `max_depth`.
     fn check_files(model: &FoloDepthModel, args: &PredictArgs) -> Result<(), CliError> {
         let (scale, max) = (units("predict", args.depth_scale)?.depth_scale, model.range().max_depth);
-        if (max * scale).round() <= f32::from(u16::MAX) {
-            return Ok(());
-        }
         let most = f32::from(u16::MAX) / max;
         let most = if most >= 1.0 { most.floor() } else { most };
-        Err(usage_err(format!(
-            "--save-maps cannot write depths up to {max}, the largest of this model, with {scale} steps per unit: a \
-             16-bit PNG has {} steps",
-            u16::MAX
-        ))
-        .hint(format!("pass --depth-scale {most} or less")))
+        usage_if!(
+            (max * scale).round() > f32::from(u16::MAX),
+            "--save-maps cannot write depths up to {max}, the largest of this model, with {scale} steps per \
+             unit: a 16-bit PNG has {} steps",
+            u16::MAX;
+            hint: format!("pass --depth-scale {most} or less")
+        );
+        Ok(())
     }
 
     fn predict(
@@ -138,13 +135,12 @@ fn normalized_maps(files: &DepthFiles, depth_scale: Option<f32>) -> Result<Optio
     let coarse = || files.entries().iter().filter(|e| e.normalized);
     let Some(first) = coarse().next() else { return Ok(None) };
     let first = json::path(&first.depth);
-    if depth_scale.is_some() {
-        return Err(usage_err(format!("a depth scale is for 16-bit depth maps, and {first} has 8 bits"))
-            .hint(
-                "leave out --depth-scale, or --set depth_scale in `folo train`, to read 8-bit maps as depths from \
-                 0 to 1, or save the distances with 16 bits",
-            ));
-    }
+    usage_if!(
+        depth_scale.is_some(),
+        "a depth scale is for 16-bit depth maps, and {first} has 8 bits";
+        hint: "leave out --depth-scale, or --set depth_scale in `folo train`, to read 8-bit maps as depths \
+               from 0 to 1, or save the distances with 16 bits"
+    );
     Ok(Some(format!(
         "{} of {} depth maps have 8 bits and are read as depths from 0 to 1; the first: {first}",
         coarse().count(),

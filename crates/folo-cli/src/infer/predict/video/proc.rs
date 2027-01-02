@@ -92,9 +92,7 @@ impl CancelSlot {
     /// Atomically checks cancellation, spawns `cmd`, and records `had_child` + `active_pid`.
     pub(super) fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
         let mut g = self.lock();
-        if g.cancelled {
-            return Err(cancelled_io_err());
-        }
+        bail_if!(g.cancelled, cancelled_io_err());
         let child = cmd.spawn()?;
         g.had_child = true;
         g.active_pid = Some(child.id());
@@ -167,9 +165,7 @@ impl CancelSlot {
             if status.is_none() {
                 kill_tree_and_wait(child, pid);
             }
-            if cancelled {
-                return Err(cancelled_io_err());
-            }
+            bail_if!(cancelled, cancelled_io_err());
             return status.ok_or_else(timeout_io_err);
         }
     }
@@ -267,13 +263,9 @@ fn recv_pipe_until(
     cancel_slot: Option<&CancelSlot>,
 ) -> std::io::Result<Vec<u8>> {
     loop {
-        if cancel_slot.is_some_and(CancelSlot::is_cancelled) {
-            return Err(cancelled_io_err());
-        }
+        bail_if!(cancel_slot.is_some_and(CancelSlot::is_cancelled), cancelled_io_err());
         let now = Instant::now();
-        if now >= deadline {
-            return Err(timeout_io_err());
-        }
+        bail_if!(now >= deadline, timeout_io_err());
         let step = (deadline - now).min(CANCEL_POLL_STEP);
         match rx.recv_timeout(step) {
             Ok(bytes) => return Ok(bytes),

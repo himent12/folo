@@ -118,6 +118,17 @@ impl Default for TrackerOptions {
     }
 }
 
+macro_rules! opt_or {
+    ($src:expr, $def:expr, $ty:ident { $($extra:tt)* }; $($f:ident),* $(,)?) => {
+        $ty { $($extra)* $($f: $src.$f.unwrap_or($def.$f),)* }
+    };
+}
+
+macro_rules! copy_fields {
+    ($src:expr, $ty:ident { $($extra:tt)* }; $($f:ident),* $(,)?) => {
+        $ty { $($extra)* $($f: $src.$f,)* }
+    };
+}
 impl TrackerOptions {
     /// Validate and resolve into the tracker's own configuration.
     pub fn to_tracker_config(&self) -> Result<VisionConfig, String> {
@@ -135,34 +146,23 @@ impl TrackerOptions {
             ("inertia", self.inertia.is_some(), oc_sort),
             ("useLowScores", self.use_low_scores.is_some(), oc_sort),
         ] {
-            if given && !known {
-                return Err(format!("{name} is not an option of the {} tracker", self.kind));
-            }
+            bail_if!(given && !known, format!("{name} is not an option of the {} tracker", self.kind));
         }
         let cfg = match self.kind {
             TrackerKind::ByteTrack => VisionConfig::ByteTrack(track),
             TrackerKind::BotSort => {
                 let def = BotSortConfig::default();
-                VisionConfig::BotSort(BotSortConfig {
-                    track,
-                    fuse_score: self.fuse_score.unwrap_or(def.fuse_score),
-                    gmc: self.gmc.unwrap_or(def.gmc),
-                    with_reid: self.with_reid.unwrap_or(def.with_reid),
-                    proximity_iou: self.proximity_iou.unwrap_or(def.proximity_iou),
-                    appearance_dist: self.appearance_dist.unwrap_or(def.appearance_dist),
-                    appearance_momentum: self.appearance_momentum.unwrap_or(def.appearance_momentum),
-                    duplicate_iou: self.duplicate_iou.unwrap_or(def.duplicate_iou),
-                })
+                VisionConfig::BotSort(opt_or!(
+                    self, def, BotSortConfig { track, };
+                    fuse_score, gmc, with_reid, proximity_iou, appearance_dist, appearance_momentum, duplicate_iou
+                ))
             }
             TrackerKind::OcSort => {
                 let def = OcSortConfig::default();
-                VisionConfig::OcSort(OcSortConfig {
-                    track,
-                    delta_t: self.delta_t.unwrap_or(def.delta_t),
-                    inertia: self.inertia.unwrap_or(def.inertia),
-                    use_low_scores: self.use_low_scores.unwrap_or(def.use_low_scores),
-                    gmc: self.gmc.unwrap_or(def.gmc),
-                })
+                VisionConfig::OcSort(opt_or!(
+                    self, def, OcSortConfig { track, };
+                    delta_t, inertia, use_low_scores, gmc
+                ))
             }
         };
         cfg.validate().map_err(err)?;
@@ -267,39 +267,20 @@ impl From<&VisionConfig> for TrackerConfig {
         match cfg {
             VisionConfig::ByteTrack(_) => {}
             VisionConfig::BotSort(b) => {
-                bot_sort = Some(BotSortSettings {
-                    gmc: b.gmc,
-                    fuse_score: b.fuse_score,
-                    with_reid: b.with_reid,
-                    proximity_iou: b.proximity_iou,
-                    appearance_dist: b.appearance_dist,
-                    appearance_momentum: b.appearance_momentum,
-                    duplicate_iou: b.duplicate_iou,
-                });
+                bot_sort = Some(copy_fields!(
+                    b, BotSortSettings {};
+                    gmc, fuse_score, with_reid, proximity_iou, appearance_dist, appearance_momentum, duplicate_iou
+                ));
             }
             VisionConfig::OcSort(o) => {
-                oc_sort = Some(OcSortSettings {
-                    gmc: o.gmc,
-                    delta_t: o.delta_t,
-                    inertia: o.inertia,
-                    use_low_scores: o.use_low_scores,
-                });
+                oc_sort = Some(copy_fields!(o, OcSortSettings {}; gmc, delta_t, inertia, use_low_scores));
             }
         }
-        TrackerConfig {
-            kind: cfg.kind(),
-            high_thresh: c.high_thresh,
-            low_thresh: c.low_thresh,
-            new_track_thresh: c.new_track_thresh,
-            match_iou: c.match_iou,
-            second_match_iou: c.second_match_iou,
-            tentative_match_iou: c.tentative_match_iou,
-            track_buffer: c.track_buffer,
-            min_hits: c.min_hits,
-            class_aware: c.class_aware,
-            bot_sort,
-            oc_sort,
-        }
+        copy_fields!(
+            c, TrackerConfig { kind: cfg.kind(), bot_sort, oc_sort, };
+            high_thresh, low_thresh, new_track_thresh, match_iou, second_match_iou,
+            tentative_match_iou, track_buffer, min_hits, class_aware
+        )
     }
 }
 

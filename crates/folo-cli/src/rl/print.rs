@@ -23,6 +23,10 @@ pub(super) fn agents(agents: &[LabelAgent], out: Out) {
     }
 }
 
+fn fmt_opt3(v: Option<f32>) -> String {
+    v.map_or_else(|| "-".into(), |x| format!("{x:.3}"))
+}
+
 pub(super) fn base_models(models: &[RlBaseModel], out: Out) {
     if models.is_empty() {
         out.human("no RL base models yet; register one with `folo rl register <model.folo>`");
@@ -33,33 +37,18 @@ pub(super) fn base_models(models: &[RlBaseModel], out: Out) {
         "id", "kind", "arch", "res", "direct", "size"
     ));
     for m in models {
-        let res = format!("{}x{}", m.resolution[0], m.resolution[1]);
+        let (res, kind, sz) =
+            (format!("{}x{}", m.resolution[0], m.resolution[1]), m.kind.as_str(), fmt_bytes(m.size_bytes));
         let direct = if m.ready_for_direct_rl { "yes" } else { "adapt" };
-        out.human(format!(
-            "{:<18} {:<8} {:<14} {:<9} {:<6} {:>8}  {}",
-            m.id,
-            m.kind.as_str(),
-            m.arch,
-            res,
-            direct,
-            fmt_bytes(m.size_bytes),
-            m.name
-        ));
+        out.human(format!("{:<18} {kind:<8} {:<14} {res:<9} {direct:<6} {sz:>8}  {}", m.id, m.arch, m.name));
     }
 }
 
 pub(super) fn registered(m: &RlBaseModel, out: Out) {
     let classes = if m.classes.is_empty() { "none".to_string() } else { m.classes.join(", ") };
     let direct = if m.ready_for_direct_rl { "direct RL" } else { "transfers into Omni-RL" };
-    out.human(format!(
-        "registered {} ({}, {}, {}x{}, {}; classes: {classes})",
-        m.id,
-        m.name,
-        m.kind.as_str(),
-        m.resolution[0],
-        m.resolution[1],
-        direct
-    ));
+    let (k, [w, h]) = (m.kind.as_str(), m.resolution);
+    out.human(format!("registered {} ({}, {k}, {w}x{h}, {direct}; classes: {classes})", m.id, m.name));
 }
 
 pub(super) fn envs(envs: &[RlEnv], out: Out) {
@@ -72,16 +61,12 @@ pub(super) fn envs(envs: &[RlEnv], out: Out) {
         "id", "source", "difficulty", "res", "steps", "actions"
     ));
     for e in envs {
-        let res = format!("{}x{}", e.resolution[0], e.resolution[1]);
+        let (src, diff) = (e.source.as_str(), e.difficulty.as_str());
+        let (res, act) =
+            (format!("{}x{}", e.resolution[0], e.resolution[1]), fmt_action_space(&e.action_space));
         out.human(format!(
-            "{:<22} {:<8} {:<11} {:<9} {:>5} {:<11}  {}",
-            e.id,
-            e.source.as_str(),
-            e.difficulty.as_str(),
-            res,
-            e.max_steps,
-            fmt_action_space(&e.action_space),
-            e.name
+            "{:<22} {src:<8} {diff:<11} {res:<9} {:>5} {act:<11}  {}",
+            e.id, e.max_steps, e.name
         ));
     }
 }
@@ -104,15 +89,11 @@ pub(super) fn generated(resp: &GenerateRlEnvsResponse, out: Out) {
 }
 
 pub(super) fn run_started(run: &RlRun, out: Out) {
+    let (st, n, it, pr) =
+        (run.status.as_str(), run.env_ids.len(), run.total_iterations, run.config.preset.as_str());
     out.human(format!(
-        "rl run {} '{}' ({}) — base {} on {} env(s), {} iterations ({})",
-        run.id,
-        run.name,
-        run.status.as_str(),
-        run.base_model_id,
-        run.env_ids.len(),
-        run.total_iterations,
-        run.config.preset.as_str()
+        "rl run {} '{}' ({st}) — base {} on {n} env(s), {it} iterations ({pr})",
+        run.id, run.name, run.base_model_id
     ));
 }
 
@@ -137,14 +118,10 @@ pub(super) fn run_progress(run: &RlRun, out: Out) {
 }
 
 pub(super) fn run_finished(run: &RlRun, out: Out) {
-    let ret = run.mean_return.map(|r| format!("{r:.3}")).unwrap_or_else(|| "-".into());
-    let best = run.best_return.map(|r| format!("{r:.3}")).unwrap_or_else(|| "-".into());
+    let (ret, best, st) = (fmt_opt3(run.mean_return), fmt_opt3(run.best_return), run.status.as_str());
     out.human(format!(
-        "rl run {} {}: iter {}/{}, mean return {ret}, best return {best}",
-        run.id,
-        run.status.as_str(),
-        run.iteration,
-        run.total_iterations
+        "rl run {} {st}: iter {}/{}, mean return {ret}, best return {best}",
+        run.id, run.iteration, run.total_iterations
     ));
     if let Some(t) = &run.transfer {
         transfer(t, out);
@@ -176,19 +153,10 @@ pub(super) fn runs(runs: &[RlRun], out: Out) {
         "id", "status", "phase", "iter", "return", "policy"
     ));
     for r in runs {
-        let iter = format!("{}/{}", r.iteration, r.total_iterations);
-        let ret = r.mean_return.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into());
-        let pol = r.policy_id.as_deref().unwrap_or("-");
-        out.human(format!(
-            "{:<12} {:<8} {:<19} {:>7} {:>8} {:<12}  {}",
-            r.id,
-            r.status.as_str(),
-            r.phase.as_str(),
-            iter,
-            ret,
-            pol,
-            r.name
-        ));
+        let (st, ph, iter) =
+            (r.status.as_str(), r.phase.as_str(), format!("{}/{}", r.iteration, r.total_iterations));
+        let (ret, pol) = (fmt_opt3(r.mean_return), r.policy_id.as_deref().unwrap_or("-"));
+        out.human(format!("{:<12} {st:<8} {ph:<19} {iter:>7} {ret:>8} {pol:<12}  {}", r.id, r.name));
     }
 }
 
@@ -199,16 +167,8 @@ pub(super) fn policies(policies: &[RlPolicy], out: Out) {
     }
     out.human(format!("{:<12} {:<18} {:>4} {:>8} {:>8}  name", "id", "base", "envs", "return", "size"));
     for p in policies {
-        let ret = p.mean_return.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into());
-        out.human(format!(
-            "{:<12} {:<18} {:>4} {:>8} {:>8}  {}",
-            p.id,
-            p.base_model_id,
-            p.env_ids.len(),
-            ret,
-            fmt_bytes(p.size_bytes),
-            p.name
-        ));
+        let (n, ret, sz) = (p.env_ids.len(), fmt_opt3(p.mean_return), fmt_bytes(p.size_bytes));
+        out.human(format!("{:<12} {:<18} {n:>4} {ret:>8} {sz:>8}  {}", p.id, p.base_model_id, p.name));
     }
 }
 

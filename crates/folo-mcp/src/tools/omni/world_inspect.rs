@@ -90,22 +90,18 @@ pub(super) fn map_world_data_err(path: &Path, err: DataError) -> Error {
 fn read_bounded_bytes(file: &mut std::fs::File, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
     let shown = || folo_api::json::path(path);
     let len = file.metadata().map_err(|e| io_error(format!("cannot stat {}: {e}", shown())))?.len();
-    if len > max_bytes {
-        return Err(invalid_dataset_err(
-            path,
-            format_args!("{} is too large ({len} bytes, limit {max_bytes})", shown()),
-        ));
-    }
+    bail_if!(
+        len > max_bytes,
+        invalid_dataset_err(path, format_args!("{} is too large ({len} bytes, limit {max_bytes})", shown()),)
+    );
     let mut buf = Vec::with_capacity(len as usize);
     file.take(max_bytes + 1)
         .read_to_end(&mut buf)
         .map_err(|e| io_error(format!("cannot read {}: {e}", shown())))?;
-    if buf.len() as u64 > max_bytes {
-        return Err(invalid_dataset_err(
-            path,
-            format_args!("{} exceeds {max_bytes}-byte inspection limit", shown()),
-        ));
-    }
+    bail_if!(
+        buf.len() as u64 > max_bytes,
+        invalid_dataset_err(path, format_args!("{} exceeds {max_bytes}-byte inspection limit", shown()),)
+    );
     Ok(buf)
 }
 
@@ -496,9 +492,7 @@ fn inspect_split(
     let mut action_errors = Vec::new();
     for raw in entries {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(invalid_dataset_err(root, "world.yaml split entry must not be empty"));
-        }
+        bail_if!(trimmed.is_empty(), invalid_dataset_err(root, "world.yaml split entry must not be empty"));
         for candidate_str in [raw.as_str(), trimmed] {
             let cand = resolve_under(root, candidate_str);
             policy.check_dir_inside(&cand)?;
@@ -521,9 +515,7 @@ fn inspect_split(
             }
             WorldStorage::Frames => {
                 let dir = policy.check_existing_inside(&full)?;
-                if !dir.is_dir() {
-                    return Err(path_not_found(&full));
-                }
+                bail_if!(!dir.is_dir(), path_not_found(&full));
                 if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() {
                     inspect_frames_episode(policy, &dir, manifest, &mut episodes, &mut action_errors)?;
                 } else {

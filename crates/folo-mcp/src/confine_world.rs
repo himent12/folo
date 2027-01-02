@@ -121,9 +121,7 @@ fn check_world_dir_confined(
     let mut visited = HashSet::new();
     for raw in manifest.splits.train.iter().chain(&manifest.splits.val).chain(&manifest.splits.test) {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(bad_entry("world.yaml split entry must not be empty".into()));
-        }
+        bail_if!(trimmed.is_empty(), bad_entry("world.yaml split entry must not be empty".into()));
         // Check both the exact entry passed to `open_world` (`raw`) and the trimmed form so
         // whitespace-padded split paths can never bypass confinement on Unix or Windows.
         for entry in [raw.as_str(), trimmed] {
@@ -135,11 +133,10 @@ fn check_world_dir_confined(
                 check_world_tree_inside(policy, &candidate, 0, &mut visited)?;
             }
         }
-        if raw != trimmed {
-            return Err(bad_entry(format!(
-                "world.yaml split entry `{raw}` must not have leading or trailing whitespace"
-            )));
-        }
+        bail_if!(
+            raw != trimmed,
+            bad_entry(format!("world.yaml split entry `{raw}` must not have leading or trailing whitespace"))
+        );
     }
     for split_name in ["train", "val", "test"] {
         policy.check_path_if_present(&loc.root.join(format!("{split_name}_boxes.json")))?;
@@ -153,12 +150,10 @@ fn check_world_tree_inside(
     depth: usize,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<(), Error> {
-    if depth > MAX_WORLD_TREE_DEPTH {
-        return Err(forbidden(format!(
-            "world dataset directory nesting exceeds limit at {}",
-            folo_api::json::path(dir)
-        )));
-    }
+    bail_if!(
+        depth > MAX_WORLD_TREE_DEPTH,
+        forbidden(format!("world dataset directory nesting exceeds limit at {}", folo_api::json::path(dir)))
+    );
     if !visited.insert(policy.check_existing_inside(dir)?) {
         return Ok(());
     }

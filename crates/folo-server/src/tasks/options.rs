@@ -37,20 +37,19 @@ pub struct OutputOptions {
 }
 
 impl OutputOptions {
-    /// Whether nothing is asked for that a server without [`FEATURE_TASK_PREDICT`](crate::store::FEATURE_TASK_PREDICT)
-    /// would ignore.
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
+    crate::util::delegate_methods! {
+        /// Whether nothing is asked for that a server without [`FEATURE_TASK_PREDICT`](crate::store::FEATURE_TASK_PREDICT)
+        /// would ignore.
+        pub fn is_default(&self) -> bool => *self == Self::default();
     }
 
     /// Checks everything that does not depend on the model.
     pub fn check(&self) -> Result<()> {
-        if self.classes.as_ref().is_some_and(Vec::is_empty) {
-            return Err(bad("classes", "must name at least one class (leave it out to keep every class)"));
-        }
-        if self.top_k == Some(0) {
-            return Err(bad("top_k", "must be at least 1"));
-        }
+        bail_if!(
+            self.classes.as_ref().is_some_and(Vec::is_empty),
+            bad("classes", "must name at least one class (leave it out to keep every class)")
+        );
+        bail_if!(self.top_k == Some(0), bad("top_k", "must be at least 1"));
         if let Some(size) = self.mask_size.filter(|s| !(MIN_MASK_SIZE..=MAX_MASK_SIZE).contains(s)) {
             return Err(bad(
                 "mask_size",
@@ -73,8 +72,8 @@ impl OutputOptions {
     }
 }
 
-fn bad(field: &str, why: impl std::fmt::Display) -> Error {
-    Error::invalid_body(format!("field `{field}`: {why}"))
+crate::util::delegate_methods! {
+    fn bad(field: &str, why: impl std::fmt::Display) -> Error => Error::invalid_body(format!("field `{field}`: {why}"));
 }
 
 /// Reads the `classes` of a form field: a JSON array, or names and ids separated by commas.
@@ -169,8 +168,8 @@ mod tests {
     use super::*;
     use crate::store::{PredictOptions, PredictSource, TtaConfig};
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|n| n.to_string()).collect()
+    crate::util::delegate_methods! {
+        fn names(list: &[&str]) -> Vec<String> => list.iter().map(|n| n.to_string()).collect();
     }
 
     fn ids(classes: Vec<ClassRef>, model: &[&str]) -> Result<Option<Vec<u32>>> {
@@ -275,46 +274,26 @@ mod tests {
     #[test]
     fn options_of_other_tasks_are_refused_by_name() {
         use PredictTask::{Classify, Obb, Pose, Segment};
-        let tasks = [None, Some(Segment), Some(Pose), Some(Obb), Some(Classify)];
-        for task in tasks {
-            let at = |change: fn(&mut PredictInput, &mut InferenceSpec)| refused(task, change);
+        type Case = (fn(&mut PredictInput, &mut InferenceSpec), Option<String>);
+        for task in [None, Some(Segment), Some(Pose), Some(Obb), Some(Classify)] {
             let (detect, boxes) = (task.is_none(), task != Some(Classify));
             let only = |allowed: bool, name: &str| (!allowed).then(|| name.to_string());
-            assert_eq!(at(|_, _| ()), None, "{task:?}");
-            assert_eq!(
-                at(|i, _| i.per_class_conf = Some(Default::default())),
-                None,
-                "an empty map says nothing"
-            );
-            assert_eq!(at(|i, _| i.output.top_k = Some(2)), only(!boxes, "top_k"), "{task:?}");
-            assert_eq!(
-                at(|i, _| i.output.mask_size = Some(64)),
-                only(task == Some(Segment), "mask_size"),
-                "{task:?}"
-            );
-            assert_eq!(at(|_, s| s.conf = Some(0.5)), only(boxes, "conf"), "{task:?}");
-            assert_eq!(
-                at(|i, _| i.output.agnostic_nms = Some(true)),
-                only(boxes, "agnostic_nms"),
-                "{task:?}"
-            );
-            assert_eq!(
-                at(|i, _| i.options.tta = Some(TtaConfig::default())),
-                only(detect, "tta"),
-                "{task:?}"
-            );
-            assert_eq!(at(|_, s| s.refine_edges = Some(false)), only(detect, "refine_edges"), "{task:?}");
-            assert_eq!(at(|_, s| s.nms_kind = Some(NmsKind::Standard)), only(boxes, "nms_kind"), "{task:?}");
-            assert_eq!(
-                at(|_, s| s.nms_kind = Some(NmsKind::Diou)),
-                only(boxes && task != Some(Obb), "nms_kind"),
-                "{task:?}"
-            );
-            assert_eq!(
-                at(|_, s| s.nms_kind = Some(NmsKind::SoftLinear)),
-                only(detect, "nms_kind"),
-                "{task:?}"
-            );
+            let cases: &[Case] = &[
+                (|_, _| (), None),
+                (|i, _| i.per_class_conf = Some(Default::default()), None),
+                (|i, _| i.output.top_k = Some(2), only(!boxes, "top_k")),
+                (|i, _| i.output.mask_size = Some(64), only(task == Some(Segment), "mask_size")),
+                (|_, s| s.conf = Some(0.5), only(boxes, "conf")),
+                (|i, _| i.output.agnostic_nms = Some(true), only(boxes, "agnostic_nms")),
+                (|i, _| i.options.tta = Some(TtaConfig::default()), only(detect, "tta")),
+                (|_, s| s.refine_edges = Some(false), only(detect, "refine_edges")),
+                (|_, s| s.nms_kind = Some(NmsKind::Standard), only(boxes, "nms_kind")),
+                (|_, s| s.nms_kind = Some(NmsKind::Diou), only(boxes && task != Some(Obb), "nms_kind")),
+                (|_, s| s.nms_kind = Some(NmsKind::SoftLinear), only(detect, "nms_kind")),
+            ];
+            for (change, want) in cases {
+                assert_eq!(refused(task, change), *want, "{task:?}");
+            }
         }
     }
 }

@@ -49,12 +49,8 @@ pub fn check_create(
     let name = check_name(name)?;
     let description = check_text("description", description, MAX_DESCRIPTION_CHARS)?;
     let max = max_images.unwrap_or(DEFAULT_IMAGES);
-    if !(1..=MAX_IMAGES).contains(&max) {
-        return Err(invalid(format!("max_images must be in 1..={MAX_IMAGES}")));
-    }
-    if seed > MAX_SEED {
-        return Err(invalid(format!("seed must be at most {MAX_SEED} (2^53 - 1), got {seed}")));
-    }
+    bail_if!(!(1..=MAX_IMAGES).contains(&max), invalid(format!("max_images must be in 1..={MAX_IMAGES}")));
+    bail_if!(seed > MAX_SEED, invalid(format!("seed must be at most {MAX_SEED} (2^53 - 1), got {seed}")));
     let plan = plan
         .map(folo_bench::check_plan)
         .transpose()
@@ -112,12 +108,10 @@ impl Benches {
             }
             BenchSource::LabelJob { .. } => format!("labeling job '{}'", src.name),
         };
-        if src.classes.is_empty() {
-            return Err(source::empty(
-                format!("{what} has no classes"),
-                "a benchmark scores boxes of classes",
-            ));
-        }
+        bail_if!(
+            src.classes.is_empty(),
+            source::empty(format!("{what} has no classes"), "a benchmark scores boxes of classes",)
+        );
         check_max_classes(&what, src.classes.len())?;
         if src.images.is_empty() {
             let hint = "a benchmark is made of labeled images: pick a split that has images, or label the job's images";

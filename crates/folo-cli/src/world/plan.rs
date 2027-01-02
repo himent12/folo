@@ -568,42 +568,25 @@ fn emit_summary(
     });
     if let (Some(rm), Some(gain), Some(r_eps)) =
         (random_mean_return, return_gain, s.random_episode_returns.as_ref())
-        && let Some(obj) = rec.as_object_mut()
     {
-        obj.insert("random_mean_return".into(), json!(rm));
-        obj.insert("return_gain".into(), json!(gain));
-        obj.insert("random_episode_returns".into(), json!(r_eps));
+        json_set!(rec, "random_mean_return": rm, "return_gain": gain, "random_episode_returns": r_eps);
     }
     out.record(&rec);
 
-    out.human_lines([
-        format!(
-            "folo world plan  planner={}  source={}  device={}  horizon={}  episodes={}  steps={}",
-            s.planner_name,
-            env_name.unwrap_or(source_kind),
-            device_label(device),
-            planner_cfg.horizon,
-            s.episode_returns.len(),
-            args.steps,
-        ),
-        format!(
-            "{:<18} {:>12} {:>12} {:>12} {:>12}",
-            "policy", "mean_return", "plan_ms", "dec/sec", "branches/dec"
-        ),
-        format!(
-            "{:<18} {:>12.3} {:>12.2} {:>12.1} {:>12.1}",
-            format!("mpc ({})", s.planner_name),
-            mean_return,
-            mean_planning_ms,
-            decisions_per_sec,
-            mean_branches,
-        ),
-    ]);
+    let (src, dev, policy) =
+        (env_name.unwrap_or(source_kind), device_label(device), format!("mpc ({})", s.planner_name));
+    out.human(format!(
+        "folo world plan  planner={}  source={src}  device={dev}  horizon={}  episodes={}  steps={}\n\
+         {:<18} {:>12} {:>12} {:>12} {:>12}\n\
+         {policy:<18} {mean_return:>12.3} {mean_planning_ms:>12.2} {decisions_per_sec:>12.1} {mean_branches:>12.1}",
+        s.planner_name, planner_cfg.horizon, s.episode_returns.len(), args.steps,
+        "policy", "mean_return", "plan_ms", "dec/sec", "branches/dec",
+    ));
     if let (Some(rm), Some(gain)) = (random_mean_return, return_gain) {
-        out.human_lines([
-            format!("{:<18} {:>12.3} {:>12} {:>12} {:>12}", "random", rm, "-", "-", "-"),
-            format!("{:<18} {:>+12.3}", "return_gain", gain),
-        ]);
+        out.human(format!(
+            "{:<18} {rm:>12.3} {:>12} {:>12} {:>12}\n{:<18} {gain:>+12.3}",
+            "random", "-", "-", "-", "return_gain"
+        ));
     }
 }
 

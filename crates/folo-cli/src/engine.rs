@@ -80,14 +80,11 @@ pub(crate) fn open_path<D>(
     accepted: &str,
     open: impl FnOnce() -> folo_data::Result<D>,
 ) -> Result<D, CliError> {
-    if !path.exists() {
-        return Err(CliError::new(
-            ExitCode::NotFound,
-            "dataset_not_found",
-            format!("{display} does not exist"),
-        )
-        .hint(format!("pass {accepted}")));
-    }
+    bail_if!(
+        !path.exists(),
+        CliError::new(ExitCode::NotFound, "dataset_not_found", format!("{display} does not exist"),)
+            .hint(format!("pass {accepted}"))
+    );
     open().map_err(|e| match e {
         e @ folo_data::DataError::Unfinished(_) => {
             CliError::new(ExitCode::Runtime, "dataset_unfinished", e.to_string())
@@ -120,8 +117,7 @@ pub fn engine_error(command: &str, e: folo_vision::Error) -> CliError {
     {
         message.push_str(" (pass --iou-alpha 0 or --no-embedded-tables)");
     }
-    let err = CliError::new(ExitCode::of(code), code, message);
-    hint.map_or(err.clone(), |h| err.hint(h))
+    CliError::new(ExitCode::of(code), code, message).opt_hint(hint)
 }
 
 /// A file that cannot be opened as a detector's: `invalid_weights` saying which task it is for, or that it is not a

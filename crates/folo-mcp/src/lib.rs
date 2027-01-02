@@ -12,6 +12,14 @@ macro_rules! map_fields {
 }
 pub(crate) use map_fields;
 
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+
 mod batch_cache;
 pub mod bench;
 mod confine;

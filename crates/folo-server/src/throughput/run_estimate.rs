@@ -19,8 +19,12 @@ pub struct EstimateInput {
     pub val_images: u64,
 }
 
-pub(super) fn compute(arch: Arch, imgsz: u32) -> f64 {
-    crate::models::gflops_640(arch) * (imgsz as f64 / 640.0).powi(2)
+crate::util::delegate_methods! {
+    pub(super) fn compute(arch: Arch, imgsz: u32) -> f64 => crate::models::gflops_640(arch) * (imgsz as f64 / 640.0).powi(2);
+    /// Batch-1 latency growth factor for a model of `q` times the compute.
+    pub fn latency_growth(q: f64) -> f64 => if q >= 1.0 { q.min(4.0).powf(0.35) * (q / 4.0).max(1.0).powf(0.8) } else { q.powf(0.1) };
+    /// Scales a rate measured at `from` `(arch, imgsz)` to `to` by [`slowdown`].
+    pub fn scale_rate(rate: f64, from: (Arch, u32), to: (Arch, u32)) -> f64 => rate / slowdown(compute(to.0, to.1) / compute(from.0, from.1));
 }
 
 /// Slowdown factor for a model of `q` times the compute (`q < 1`: faster).
@@ -33,14 +37,23 @@ pub fn slowdown(q: f64) -> f64 {
     }
 }
 
-/// Batch-1 latency growth factor for a model of `q` times the compute.
-pub fn latency_growth(q: f64) -> f64 {
-    if q >= 1.0 { q.min(4.0).powf(0.35) * (q / 4.0).max(1.0).powf(0.8) } else { q.powf(0.1) }
-}
-
-/// Scales a rate measured at `from` `(arch, imgsz)` to `to` by [`slowdown`].
-pub fn scale_rate(rate: f64, from: (Arch, u32), to: (Arch, u32)) -> f64 {
-    rate / slowdown(compute(to.0, to.1) / compute(from.0, from.1))
+fn peak_vram(records: &[TrainRecord], input: &EstimateInput) -> (Option<u64>, Option<ThroughputSource>) {
+    let ref_mem = |batch| reference::memory(input.arch, input.imgsz, batch, input.amp) as f64;
+    match records
+        .iter()
+        .filter(|r| {
+            r.key.device == input.device
+                && (r.key.arch, r.key.imgsz, r.key.amp) == (input.arch, input.imgsz, input.amp)
+        })
+        .filter_map(|r| Some((r.key.batch, r.peak_vram_bytes?)))
+        .min_by_key(|(b, _)| (*b as i64 - input.batch as i64).unsigned_abs())
+    {
+        Some((batch, bytes)) => (
+            Some((bytes as f64 * ref_mem(input.batch) / ref_mem(batch)) as u64),
+            Some(ThroughputSource::Measured),
+        ),
+        None => (Some(ref_mem(input.batch) as u64), Some(ThroughputSource::Reference)),
+    }
 }
 
 struct BasisRates {
@@ -223,24 +236,5 @@ pub fn estimate(records: &[TrainRecord], input: &EstimateInput) -> RunEstimate {
         close_mosaic: input.close_mosaic_epochs,
         cli: None,
         cost: None,
-    }
-}
-
-fn peak_vram(records: &[TrainRecord], input: &EstimateInput) -> (Option<u64>, Option<ThroughputSource>) {
-    let ref_mem = |batch| reference::memory(input.arch, input.imgsz, batch, input.amp) as f64;
-    let measured = records
-        .iter()
-        .filter(|r| {
-            r.key.device == input.device
-                && (r.key.arch, r.key.imgsz, r.key.amp) == (input.arch, input.imgsz, input.amp)
-        })
-        .filter_map(|r| Some((r.key.batch, r.peak_vram_bytes?)))
-        .min_by_key(|(b, _)| (*b as i64 - input.batch as i64).unsigned_abs());
-    match measured {
-        Some((batch, bytes)) => (
-            Some((bytes as f64 * ref_mem(input.batch) / ref_mem(batch)) as u64),
-            Some(ThroughputSource::Measured),
-        ),
-        None => (Some(ref_mem(input.batch) as u64), Some(ThroughputSource::Reference)),
     }
 }

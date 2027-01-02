@@ -144,14 +144,10 @@ fn detect_with_model<M: OmniModel>(
             "total_detections": total_dets, "anticipate_horizon": anticipated.len(),
             "mean_ms": mean_ms, "detections": dets, "anticipated": anticipated, "seconds": secs,
         });
-        if let Some(src) = source {
-            rec["source"] = json!(src);
-        }
+        json_set!(rec, if let Some(src) = source => "source": src);
         if let Some(ad) = adaptive {
             let mean_crops = if frames == 0 { 0.0 } else { ad.total_crops() as f64 / frames as f64 };
-            rec["adaptive_crops_budget"] = json!(ad.budget());
-            rec["total_crops"] = json!(ad.total_crops());
-            rec["mean_crops_per_frame"] = json!(mean_crops);
+            json_set!(rec, "adaptive_crops_budget": ad.budget(), "total_crops": ad.total_crops(), "mean_crops_per_frame": mean_crops);
         }
         rec
     };
@@ -215,9 +211,7 @@ fn detect_with_model<M: OmniModel>(
             let (split_ds, ep_idx) = open_world_episode(&loaded, data_path, split, args.episode)?;
             check_omni_action_space_compat(&meta, split_ds.action_space(), "dataset")?;
             let ep_len = split_ds.episode_len(ep_idx);
-            if ep_len == 0 {
-                return Err(rt_err("invalid_dataset", format!("episode {ep_idx} has zero frames")));
-            }
+            bail_if!(ep_len == 0, rt_err("invalid_dataset", format!("episode {ep_idx} has zero frames")));
             let limit = args.max_frames.unwrap_or(ep_len).min(ep_len);
             let trans = split_ds.get_transitions(ep_idx).map_err(|e| world_data_error(e, data_path))?;
             (ep_idx, ep_len, limit, trans, split_ds.action_space().clone())
@@ -391,8 +385,7 @@ fn detect_with_model<M: OmniModel>(
             "done_prob": step_out.done_prob, "step_ms": step_ms,
         });
         if let Some(ref trs) = tracks_json {
-            frame_rec["clip_index"] = json!(clip_index);
-            frame_rec["tracks"] = json!(trs);
+            json_set!(frame_rec, "clip_index": clip_index, "tracks": trs);
         }
         attach_adaptive_json(&mut frame_rec, crop_out.as_ref());
         emit(&frame_rec)?;
@@ -402,12 +395,8 @@ fn detect_with_model<M: OmniModel>(
             let crop_col = crop_out
                 .as_ref()
                 .map_or(String::new(), |co| format!("  crops={:<2}", co.stats.crops_executed));
-            out.human(format!(
-                "  frame {idx:>4}  dets={:<3}  next_dets={:<3}{track_col}{crop_col}  prior={}  {step_ms:.2} ms",
-                boxes.len(),
-                anticipated.len(),
-                if step_out.used_prior { "on" } else { "off" },
-            ));
+            let prior = if step_out.used_prior { "on" } else { "off" };
+            out.human(format!("  frame {idx:>4}  dets={:<3}  next_dets={:<3}{track_col}{crop_col}  prior={prior}  {step_ms:.2} ms", boxes.len(), anticipated.len()));
         }
         last_detections = boxes;
         if let Some(trs) = tracks_json {
@@ -450,9 +439,7 @@ fn detect_with_model<M: OmniModel>(
                 "event": "anticipate", "horizon": wire.horizon, "image": [last_w, last_h],
                 "detections": wire.detections, "reward": wire.reward, "done_prob": wire.done_prob,
             });
-            if let Some(ref unc) = wire.uncertainty {
-                rec["uncertainty"] = json!(unc);
-            }
+            json_set!(rec, if let Some(ref unc) = wire.uncertainty => "uncertainty": unc);
             emit(&rec)?;
             if !stream_json {
                 out.human(format!("  anticipate +{:<2}  dets={:<3}", wire.horizon, wire.detections.len()));
@@ -474,14 +461,13 @@ fn detect_with_model<M: OmniModel>(
         secs,
         adaptive.as_ref(),
     );
-    if args.track {
-        rec["tracked"] = json!(true);
-        rec["unique_tracks"] = json!(unique_tracks.len());
-        rec["tracks"] = json!(last_tracks);
-    }
-    if args.temporal_confidence {
-        rec["temporal_confidence"] = json!(true);
-    }
+    json_set!(
+        rec,
+        if args.track => "tracked": true,
+        if args.track => "unique_tracks": unique_tracks.len(),
+        if args.track => "tracks": last_tracks,
+        if args.temporal_confidence => "temporal_confidence": true,
+    );
     emit(&rec)?;
     if !stream_json {
         let track_note =

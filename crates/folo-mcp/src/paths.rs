@@ -46,9 +46,7 @@ pub struct PathPolicy {
 
 impl PathPolicy {
     fn join_input(&self, input: &str) -> Result<PathBuf, Error> {
-        if input.trim().is_empty() {
-            return Err(invalid_arguments("path must not be empty"));
-        }
+        bail_if!(input.trim().is_empty(), invalid_arguments("path must not be empty"));
         let p = Path::new(input);
         Ok(if p.is_absolute() { p.to_path_buf() } else { self.data_dir.join(p) })
     }
@@ -76,9 +74,7 @@ impl PathPolicy {
                     path_outside_error(eroot, path)
                 }
             })?;
-            if !canon.starts_with(eroot) || canon == *eroot {
-                return Err(path_outside_error(eroot, &canon));
-            }
+            bail_if!(!canon.starts_with(eroot) || canon == *eroot, path_outside_error(eroot, &canon));
         }
         if std::fs::metadata(&open_path).is_ok_and(|m| m.is_dir()) {
             return Ok(ConfinedFile::NotRegularFile(open_path));
@@ -178,9 +174,7 @@ impl PathPolicy {
     /// Expands a glob into at most [`MAX_BATCH`] sorted files, enforcing `--confine` boundaries before
     /// enumerating any directory.
     pub fn expand_glob(&self, pattern: &str) -> Result<Vec<PathBuf>, Error> {
-        if pattern.trim().is_empty() {
-            return Err(invalid_arguments("glob must not be empty"));
-        }
+        bail_if!(pattern.trim().is_empty(), invalid_arguments("glob must not be empty"));
         glob::Pattern::new(pattern)
             .map_err(|e| invalid_arguments(format!("glob `{pattern}` is invalid: {e}")))?;
         let parsed = parse_glob(&self.data_dir, pattern)?;
@@ -248,9 +242,7 @@ fn verify_opened_handle_inside(
         };
         #[cfg(not(unix))]
         let bad = lstat.file_type().is_symlink();
-        if bad {
-            return Err(path_outside_error(root, opened_path));
-        }
+        bail_if!(bad, path_outside_error(root, opened_path));
         Ok(())
     }
 }
@@ -499,9 +491,7 @@ fn resolve_static_prefix(
             }
             Seg::Parent => {
                 // Reject `..` from outside `root` so `/nonexistent/../data/*.png` cannot act as an oracle.
-                if !cur.starts_with(root) {
-                    return Err(path_outside_error(root, &cur));
-                }
+                bail_if!(!cur.starts_with(root), path_outside_error(root, &cur));
                 crossed_missing_dir |= missing || !cur.is_dir();
                 step_canon_parent(&mut cur, &mut missing);
                 outside_error(root, &cur)?;
@@ -634,12 +624,10 @@ impl GlobWalker<'_> {
         if !self.seen.insert(key) {
             return Ok(());
         }
-        if self.out.len() == MAX_BATCH {
-            return Err(too_many_inputs(format!(
-                "glob `{}` matches more than {MAX_BATCH} files",
-                self.pattern
-            )));
-        }
+        bail_if!(
+            self.out.len() == MAX_BATCH,
+            too_many_inputs(format!("glob `{}` matches more than {MAX_BATCH} files", self.pattern))
+        );
         self.out.push(value);
         Ok(())
     }

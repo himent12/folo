@@ -26,6 +26,28 @@ pub(crate) fn client(
     )
 }
 
+/// Orders polled steps and epochs in trainer emission order (each epoch's steps, then the epoch).
+pub(crate) fn in_order(m: RunMetrics) -> Vec<RunEvent> {
+    let mut events: Vec<(u32, u8, u64, RunEvent)> = m
+        .steps
+        .into_iter()
+        .map(|s| (s.epoch, 0, s.step, RunEvent::Step(s)))
+        .chain(m.epochs.into_iter().map(|e| (e.epoch, 1, 0, RunEvent::Epoch(e))))
+        .collect();
+    events.sort_by_key(|e| (e.0, e.1, e.2));
+    events.into_iter().map(|e| e.3).collect()
+}
+
+/// Converts worker `/samples` JSON into the local `samples/epoch_NNN.json` format.
+pub(crate) fn samples_file(s: &RunSamples, classes: &[String], val_offset: u64) -> Value {
+    let samples: Vec<Value> = s.samples.iter().map(|x| {
+            let index = x.image_id.parse::<u64>().unwrap_or(0).saturating_sub(val_offset);
+            let pred: Vec<Value> = x.pred.iter().map(|b| json!({ "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2, "class": b.class, "score": b.score })).collect();
+            json!({ "index": index, "file": null, "width": x.width, "height": x.height, "truth": x.truth, "pred": pred })
+        }).collect();
+    json!({ "epoch": s.epoch, "classes": classes, "samples": samples })
+}
+
 fn client_with_ca_var(
     url: &str,
     token: &str,
@@ -107,36 +129,6 @@ pub(crate) fn check(
         ));
     }
     Ok(())
-}
-
-/// Orders polled steps and epochs in trainer emission order (each epoch's steps, then the epoch).
-pub(crate) fn in_order(m: RunMetrics) -> Vec<RunEvent> {
-    let mut events: Vec<(u32, u8, u64, RunEvent)> = m
-        .steps
-        .into_iter()
-        .map(|s| (s.epoch, 0, s.step, RunEvent::Step(s)))
-        .chain(m.epochs.into_iter().map(|e| (e.epoch, 1, 0, RunEvent::Epoch(e))))
-        .collect();
-    events.sort_by_key(|e| (e.0, e.1, e.2));
-    events.into_iter().map(|e| e.3).collect()
-}
-
-/// Converts worker `/samples` JSON into the local `samples/epoch_NNN.json` format.
-pub(crate) fn samples_file(s: &RunSamples, classes: &[String], val_offset: u64) -> Value {
-    let samples: Vec<Value> = s
-        .samples
-        .iter()
-        .map(|x| {
-            let index = x.image_id.parse::<u64>().unwrap_or(0).saturating_sub(val_offset);
-            let pred: Vec<Value> = x
-                .pred
-                .iter()
-                .map(|b| json!({ "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2, "class": b.class, "score": b.score }))
-                .collect();
-            json!({ "index": index, "file": null, "width": x.width, "height": x.height, "truth": x.truth, "pred": pred })
-        })
-        .collect();
-    json!({ "epoch": s.epoch, "classes": classes, "samples": samples })
 }
 
 #[cfg(test)]

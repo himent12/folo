@@ -74,12 +74,10 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
         "dtype": dtype_str, "arch": meta.model.scale.as_str(), "scale": meta.model.scale.as_str(),
         "source": source, "params": params, "seconds": secs,
     }));
+    let (src, scale, dst, sz) =
+        (json::path(&args.model), meta.model.scale.as_str(), json::path(&published), format_bytes(bytes));
     out.human(format!(
-        "exported {source} omni weights of {} ({}, {dtype_str}) to {} ({}) in {secs:.2}s",
-        json::path(&args.model),
-        meta.model.scale.as_str(),
-        json::path(&published),
-        format_bytes(bytes),
+        "exported {source} omni weights of {src} ({scale}, {dtype_str}) to {dst} ({sz}) in {secs:.2}s"
     ));
     Ok(())
 }
@@ -105,31 +103,19 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         "precision": precision, "has_ema": has_ema, "bytes": bytes, "params": params,
         "version": cm.version, "created": cm.created, "metrics": cm.metrics,
     }));
-    out.human(format!("{}  ({kind}, {}, {precision})", json::path(&args.model), meta.model.scale.as_str()));
+    let (m, on) = (&meta.model, |b| if b { "on" } else { "off" });
+    let margin_desc =
+        if m.dfl_margin > 0 { format!("   dfl_margin {}", m.dfl_margin) } else { String::new() };
+    let ([w, h], acts) = (m.image_size, action_description(meta.action_space.as_ref(), &m.action));
     out.human(format!(
-        "  frame    {}x{}   classes {}   context {}   solver {} ({} steps)",
-        meta.model.image_size[0],
-        meta.model.image_size[1],
-        meta.model.num_classes,
-        meta.model.context_len,
-        solver_name(meta.default_solver),
-        meta.default_denoise_steps,
-    ));
-    out.human(format!("  actions  {}", action_description(meta.action_space.as_ref(), &meta.model.action)));
-    let margin_desc = if meta.model.dfl_margin > 0 {
-        format!("   dfl_margin {}", meta.model.dfl_margin)
-    } else {
-        String::new()
-    };
-    out.human(format!(
-        "  heads    reward/done {}   iou {}   o2o {}   p2 {}{margin_desc}   ema {}   params {}   size {}",
-        if meta.model.predict_reward_done { "on" } else { "off" },
-        if meta.model.iou_head { "on" } else { "off" },
-        if meta.model.o2o_head { "on" } else { "off" },
-        if meta.model.p2_head { "on" } else { "off" },
-        if has_ema { "yes" } else { "no" },
-        params,
-        format_bytes(bytes),
+        "{}  ({kind}, {}, {precision})\n\
+         \x20 frame    {w}x{h}   classes {}   context {}   solver {} ({} steps)\n\
+         \x20 actions  {acts}\n\
+         \x20 heads    reward/done {}   iou {}   o2o {}   p2 {}{margin_desc}   ema {}   params {params}   size {}",
+        json::path(&args.model), m.scale.as_str(), m.num_classes, m.context_len,
+        solver_name(meta.default_solver), meta.default_denoise_steps,
+        on(m.predict_reward_done), on(m.iou_head), on(m.o2o_head), on(m.p2_head),
+        if has_ema { "yes" } else { "no" }, format_bytes(bytes),
     ));
     Ok(())
 }

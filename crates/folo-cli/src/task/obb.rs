@@ -154,9 +154,7 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     let settings = settings(args)?;
     let start = Start::of::<Obb>(args)?;
     let data = open(setup::data_arg(args))?;
-    if data.train.is_empty() {
-        return Err(setup::no_training_images(setup::YOLO_HINT));
-    }
+    bail_if!(data.train.is_empty(), setup::no_training_images(setup::YOLO_HINT));
     let weights = start.path().map(json::path);
     let from_scratch = weights.is_none();
     let (mut model, log) = build(start, args, &settings, &data.classes)?;

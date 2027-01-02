@@ -169,9 +169,7 @@ fn push_checked_score_tensor(
     tensors: &mut Vec<Tensor>,
 ) -> Result<Option<usize>, String> {
     let Some(t) = t else { return Ok(None) };
-    if !valid_dims(t.dims()) {
-        return Err(err_msg(t.dims()));
-    }
+    bail_if!(!valid_dims(t.dims()), err_msg(t.dims()));
     let idx = tensors.len();
     tensors.push(ensure_f32_active(t, active, batch)?);
     Ok(Some(idx))
@@ -184,9 +182,7 @@ pub(super) fn prepare_step_score_tensors(
     tensors: &mut Vec<Tensor>,
 ) -> Result<StepScoreDownloadSpec, String> {
     let b = step.batch_size();
-    if active > b {
-        return Err(format!("plan: active_branches ({active}) exceeds step batch_size ({b})"));
-    }
+    bail_if!(active > b, format!("plan: active_branches ({active}) exceeds step batch_size ({b})"));
     let reward_idx = push_checked_score_tensor(
         step.reward_tensor.as_ref(),
         active,

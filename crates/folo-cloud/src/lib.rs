@@ -18,6 +18,14 @@ use std::sync::Arc;
 
 use folo_api::{CloudField, CloudOffer, CloudProvider};
 
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+
 pub mod bootstrap;
 pub mod colab;
 #[cfg(test)]

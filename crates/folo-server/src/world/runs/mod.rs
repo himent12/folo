@@ -85,7 +85,7 @@ impl WorldRunEntry {
     }
 
     delegate_methods! {
-        fn lock(&self) -> MutexGuard<'_, RunState> => lock_m(&self.state);
+        pub(super) fn lock(&self) -> MutexGuard<'_, RunState> => lock_m(&self.state);
         pub(crate) fn id(&self) -> &str => &self.id;
         pub(crate) fn dir(&self) -> &Path => &self.dir;
         pub(crate) fn stop_requested(&self) -> bool => self.stop.load(Ordering::Acquire);
@@ -97,6 +97,11 @@ impl WorldRunEntry {
         pub(super) fn persist(&self, st: &RunState) => write_pretty_warn(&self.dir.join("run.json"), &st.file);
         pub(super) fn broadcast(&self, ev: &WorldEvent) => if self.sse_tx.receiver_count() > 0 { let _ = self.sse_tx.send(SseFrame::world(ev)); };
         pub(super) fn status_event(r: &WorldRun) -> StatusEvent => StatusEvent::new(r.status, r.error.clone()).with_length(r.epochs, r.steps_per_epoch).with_error_code(r.error_code.clone());
+    }
+
+    pub(super) fn sse_snap(&self) -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> {
+        let st = self.lock();
+        (!st.deleted).then(|| (Self::status_event(&st.file.run), self.sse_tx.subscribe()))
     }
 
     fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> {
@@ -359,9 +364,7 @@ impl WorldRuns {
         let e = self.get_entry(id)?;
         {
             let mut st = e.lock_live()?;
-            if st.file.run.status.is_active() || st.claimed {
-                return Err(err_run_active(id));
-            }
+            bail_if!(st.file.run.status.is_active() || st.claimed, err_run_active(id));
             remove_dir_if_exists(&e.dir)?;
             st.deleted = true;
         }
@@ -408,19 +411,12 @@ impl WorldRuns {
 
     /// Subscribes to a world run's live SSE events with an initial snapshot and lag resync.
     pub fn subscribe_sse(&self, id: &str) -> Result<WorldRunSseSubscription> {
-        let e = self.get_entry(id)?;
-        let (initial, stream) = {
-            let st = e.lock_live()?;
-            (
-                SseFrame::world(&WorldEvent::Status(WorldRunEntry::status_event(&st.file.run))),
-                e.sse_tx.subscribe(),
-            )
-        };
-        let resync = crate::store::weak_status_resync(&e, |entry| {
-            let st = entry.lock();
-            (!st.deleted).then(|| (WorldRunEntry::status_event(&st.file.run), entry.sse_tx.subscribe()))
-        });
-        Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })
+        WorldRunSseSubscription::live(
+            &self.get_entry(id)?,
+            |s| SseFrame::world(&WorldEvent::Status(s)),
+            WorldRunEntry::sse_snap,
+            || err_run_not_found(id),
+        )
     }
 }
 

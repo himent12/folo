@@ -31,7 +31,7 @@ use image::ImageDecoder as _;
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::store::ImageData;
-use crate::util::{fnv1a, lock_m, rfc3339, unique_id, unix_now};
+use crate::util::{ensure, fnv1a, lock_m, rfc3339, unique_id, unix_now};
 
 use super::datasets::WorldDatasets;
 use super::envs::canonical_env;
@@ -177,9 +177,35 @@ impl SessionHeader {
     }
 }
 
-/// Treat termination and truncation as the end of an episode.
-pub(crate) fn is_terminal_done(d: DoneFlag) -> bool {
-    matches!(d, DoneFlag::Terminated | DoneFlag::Truncated)
+crate::util::delegate_methods! {
+    /// Treat termination and truncation as the end of an episode.
+    pub(crate) fn is_terminal_done(d: DoneFlag) -> bool => matches!(d, DoneFlag::Terminated | DoneFlag::Truncated);
+}
+
+pub(crate) fn validate_step_repeat(steps: u32) -> Result<()> {
+    ensure((1..=MAX_STEP_REPEAT).contains(&steps), || {
+        Error::invalid_body(format!("steps must be in 1..={MAX_STEP_REPEAT}"))
+    })
+}
+
+pub(crate) fn validate_rollout_actions(
+    space: &ActionSpace,
+    branches: &[Vec<WorldAction>],
+) -> Result<Vec<Vec<Action>>> {
+    branches.iter().map(|b| b.iter().map(|a| validate_action(space, a)).collect::<Result<Vec<_>>>()).collect()
+}
+
+/// Reuse the frame when its dimensions already match the target.
+pub(crate) fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image {
+    if [img.width, img.height] == target_size {
+        img
+    } else {
+        resize_frame(&img, target_size, ResizeMode::default())
+    }
+}
+
+fn evict_expired<S: SessionActivity>(sessions: &mut HashMap<String, Arc<Mutex<S>>>, ttl: Duration) {
+    sessions.retain(|_, s| s.try_lock().map_or(true, |g| g.last_used().elapsed() < ttl));
 }
 
 struct PoolInner<S> {
@@ -255,10 +281,6 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
     }
 }
 
-fn evict_expired<S: SessionActivity>(sessions: &mut HashMap<String, Arc<Mutex<S>>>, ttl: Duration) {
-    sessions.retain(|_, s| s.try_lock().map_or(true, |g| g.last_used().elapsed() < ttl));
-}
-
 pub(crate) struct SessionFrames {
     pub(crate) seq: u64,
     current_key: String,
@@ -299,6 +321,13 @@ impl SessionFrames {
         format_session_frame(session_id, size, step, &self.current_key, &self.current_png, format)
     }
 
+    pub(crate) fn commit_staged(&mut self, next_seq: u64, staged: Vec<(String, Vec<u8>)>) {
+        self.seq = next_seq;
+        for (k, png) in staged {
+            self.cache_frame(k, png);
+        }
+    }
+
     pub(crate) fn get(&self, session_id: &str, key: &str) -> Result<ImageData> {
         let bytes = if key == self.current_key {
             self.current_png.clone()
@@ -312,13 +341,6 @@ impl SessionFrames {
             })?
         };
         Ok(ImageData { content_type: "image/png", bytes, immutable: true })
-    }
-
-    pub(crate) fn commit_staged(&mut self, next_seq: u64, staged: Vec<(String, Vec<u8>)>) {
-        self.seq = next_seq;
-        for (k, png) in staged {
-            self.cache_frame(k, png);
-        }
     }
 }
 
@@ -340,29 +362,16 @@ pub(crate) fn parse_session_target(req: &CreateWorldSession) -> Result<SessionTa
         }
         _ => {}
     }
-    if let Some(ref ckpt) = req.checkpoint
-        && !matches!(ckpt.as_str(), "best" | "last")
-    {
-        return Err(err_invalid_config(format!("checkpoint must be `best` or `last`, got `{ckpt}`")));
-    }
+    ensure(req.checkpoint.as_deref().is_none_or(|c| matches!(c, "best" | "last")), || {
+        err_invalid_config(format!(
+            "checkpoint must be `best` or `last`, got `{}`",
+            req.checkpoint.as_deref().unwrap()
+        ))
+    })?;
     Ok(match run_id {
         Some(id) => SessionTarget::Run { id, checkpoint: req.checkpoint.as_deref() },
         None => SessionTarget::Model(model_id),
     })
-}
-
-pub(crate) fn validate_step_repeat(steps: u32) -> Result<()> {
-    if !(1..=MAX_STEP_REPEAT).contains(&steps) {
-        return Err(Error::invalid_body(format!("steps must be in 1..={MAX_STEP_REPEAT}")));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_rollout_actions(
-    space: &ActionSpace,
-    branches: &[Vec<WorldAction>],
-) -> Result<Vec<Vec<Action>>> {
-    branches.iter().map(|b| b.iter().map(|a| validate_action(space, a)).collect::<Result<Vec<_>>>()).collect()
 }
 
 pub(crate) struct RolloutSpec<'a> {
@@ -523,9 +532,7 @@ impl WorldSessions {
         let loaded = match parse_session_target(&req)? {
             SessionTarget::Run { id: run_id, checkpoint } => {
                 let entry = self.runs.get_entry(run_id)?;
-                if entry.is_deleted() {
-                    return Err(err_run_not_found(run_id));
-                }
+                bail_if!(entry.is_deleted(), err_run_not_found(run_id));
                 let (run, wdir) = (entry.run(), entry.dir().join("weights"));
                 let (ckpt_path, is_last, label) = match checkpoint {
                     Some("best") => (wdir.join("best.folo"), false, "best"),
@@ -768,25 +775,24 @@ struct LoadedSessionModel {
 
 /// Validates rollout branch counts and step budgets (`400 invalid_body`).
 pub fn validate_rollout_bounds(branches: &[Vec<WorldAction>]) -> Result<()> {
-    if branches.is_empty() || branches.len() > MAX_ROLLOUT_BRANCHES {
-        return Err(Error::invalid_body(format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}")));
-    }
+    ensure((1..=MAX_ROLLOUT_BRANCHES).contains(&branches.len()), || {
+        Error::invalid_body(format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}"))
+    })?;
     let mut total = 0usize;
     for (i, b) in branches.iter().enumerate() {
-        if b.len() > MAX_ROLLOUT_STEPS_PER_BRANCH {
-            return Err(Error::invalid_body(format!(
+        ensure(b.len() <= MAX_ROLLOUT_STEPS_PER_BRANCH, || {
+            Error::invalid_body(format!(
                 "branch {i} has {} steps (max {MAX_ROLLOUT_STEPS_PER_BRANCH})",
                 b.len()
-            )));
-        }
+            ))
+        })?;
         total += b.len();
     }
-    if total > MAX_ROLLOUT_TOTAL_STEPS {
-        return Err(Error::invalid_body(format!(
+    ensure(total <= MAX_ROLLOUT_TOTAL_STEPS, || {
+        Error::invalid_body(format!(
             "total rollout steps ({total}) exceeds limit ({MAX_ROLLOUT_TOTAL_STEPS})"
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 /// Validates optional `(denoise_steps, solver)` overrides without needing a [`SampleConfig`].
@@ -795,11 +801,9 @@ pub(crate) fn validate_sample_overrides(
     solver: Option<WorldOdeSolver>,
 ) -> Result<(Option<u32>, Option<folo_world::OdeSolver>)> {
     let parsed_solver = solver.map(parse_solver).transpose()?;
-    if let Some(n) = denoise_steps
-        && !(1..=128).contains(&n)
-    {
-        return Err(err_invalid_config("denoise_steps must be in 1..=128"));
-    }
+    ensure(denoise_steps.is_none_or(|n| (1..=128).contains(&n)), || {
+        err_invalid_config("denoise_steps must be in 1..=128")
+    })?;
     Ok((denoise_steps, parsed_solver))
 }
 
@@ -810,12 +814,8 @@ pub fn override_sample_config(
     solver: Option<WorldOdeSolver>,
 ) -> Result<SampleConfig> {
     let (steps, parsed_solver) = validate_sample_overrides(denoise_steps, solver)?;
-    if let Some(s) = parsed_solver {
-        cfg.solver = s;
-    }
-    if let Some(n) = steps {
-        cfg.num_steps = n as usize;
-    }
+    cfg.solver = parsed_solver.unwrap_or(cfg.solver);
+    cfg.num_steps = steps.map_or(cfg.num_steps, |n| n as usize);
     Ok(cfg)
 }
 
@@ -824,54 +824,36 @@ pub fn decode_init_base64(png_base64: &str, target_size: [u32; 2]) -> Result<Ima
     let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", m);
     let too_big = |m: String| Error::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", m);
     let trimmed = png_base64.trim();
-    if trimmed.is_empty() {
-        return Err(bad("png_base64 must not be empty".into()));
-    }
-    if trimmed.len() > MAX_FRAME_BASE64_BYTES.div_ceil(3) * 4 + 4 {
-        return Err(too_big(format!(
-            "frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes"
-        )));
-    }
+    ensure(!trimmed.is_empty(), || bad("png_base64 must not be empty".into()))?;
+    ensure(trimmed.len() <= MAX_FRAME_BASE64_BYTES.div_ceil(3) * 4 + 4, || {
+        too_big(format!("frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes"))
+    })?;
     let raw = BASE64.decode(trimmed).map_err(|e| bad(format!("invalid base64: {e}")))?;
-    if raw.len() > MAX_FRAME_BASE64_BYTES {
-        return Err(too_big(format!("decoded image exceeds maximum size of {MAX_FRAME_BASE64_BYTES} bytes")));
-    }
-
+    ensure(raw.len() <= MAX_FRAME_BASE64_BYTES, || {
+        too_big(format!("decoded image exceeds maximum size of {MAX_FRAME_BASE64_BYTES} bytes"))
+    })?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_INIT_PNG_DIM);
-    limits.max_image_height = Some(MAX_INIT_PNG_DIM);
-    limits.max_alloc = Some(MAX_INIT_PNG_ALLOC);
-
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) =
+        (Some(MAX_INIT_PNG_DIM), Some(MAX_INIT_PNG_DIM), Some(MAX_INIT_PNG_ALLOC));
     let bad_png = |e: image::ImageError| bad(format!("invalid PNG image: {e}"));
     let mut dec = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(&raw), limits.clone())
         .map_err(bad_png)?;
     let (w, h) = dec.dimensions();
-    if w == 0 || h == 0 || w > MAX_INIT_PNG_DIM || h > MAX_INIT_PNG_DIM {
-        return Err(bad(format!(
-            "PNG dimensions {w}x{h} exceed limit {MAX_INIT_PNG_DIM}x{MAX_INIT_PNG_DIM}"
-        )));
-    }
+    ensure((1..=MAX_INIT_PNG_DIM).contains(&w) && (1..=MAX_INIT_PNG_DIM).contains(&h), || {
+        bad(format!("PNG dimensions {w}x{h} exceed limit {MAX_INIT_PNG_DIM}x{MAX_INIT_PNG_DIM}"))
+    })?;
     limits.reserve(dec.total_bytes()).map_err(bad_png)?;
     let rgb_bytes = (w as u64)
         .checked_mul(h as u64)
         .and_then(|px| px.checked_mul(3))
         .ok_or_else(|| bad("PNG dimensions overflow".into()))?;
-    if rgb_bytes > MAX_INIT_PNG_ALLOC {
-        return Err(bad(format!("decoded PNG exceeds maximum allocation of {MAX_INIT_PNG_ALLOC} bytes")));
-    }
+    ensure(rgb_bytes <= MAX_INIT_PNG_ALLOC, || {
+        bad(format!("decoded PNG exceeds maximum allocation of {MAX_INIT_PNG_ALLOC} bytes"))
+    })?;
     dec.set_limits(limits).map_err(bad_png)?;
     let rgb = image::DynamicImage::from_decoder(dec).map_err(bad_png)?.into_rgb8();
     let (width, height) = rgb.dimensions();
     Ok(resize_if_needed(Image { width, height, data: rgb.into_raw() }, target_size))
-}
-
-/// Reuse the frame when its dimensions already match the target.
-pub(crate) fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image {
-    if [img.width, img.height] == target_size {
-        img
-    } else {
-        resize_frame(&img, target_size, ResizeMode::default())
-    }
 }
 
 fn resolve_init_frames(
@@ -893,9 +875,7 @@ fn resolve_init_frames(
             let (_, loaded) = datasets.open_dataset(dataset_id)?;
             let (sp, ep_idx) = super::datasets::find_episode(&loaded, dataset_id, episode_id)?;
             let f = *frame as usize;
-            if f >= sp.episode_len(ep_idx) {
-                return Err(err_episode_not_found(dataset_id, episode_id));
-            }
+            bail_if!(f >= sp.episode_len(ep_idx), err_episode_not_found(dataset_id, episode_id));
             let start = f.saturating_sub(ctx_len.saturating_sub(1));
             let mut frames = Vec::with_capacity(f - start + 1);
             for idx in start..=f {

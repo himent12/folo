@@ -58,6 +58,44 @@ impl RealStore {
         pub(super) fn claim_dataset_dir(&self, base: &str) -> Result<PathBuf> => { let p = self.data_dir.join("datasets"); claim_dir(&p, base).map_err(|e| Error::internal(format!("creating a folder in {}: {e}", p.display()))) };
     }
 
+    pub(super) fn meta(reg: &Registration, idx: Option<&Index>) -> Dataset {
+        Dataset {
+            id: reg.id.clone(),
+            name: reg.name.clone(),
+            path: folo_api::json::path(&reg.path),
+            format: idx.map_or(reg.format, |i| i.format),
+            classes: idx.map_or_else(|| reg.classes.clone(), |i| i.classes.clone()),
+            created: reg.created.clone(),
+            splits: idx.map_or(reg.splits, |i| i.splits),
+            stats: idx.map(|i| i.stats.clone()),
+            revision: idx.map(|i| i.fingerprint.hash.clone()),
+        }
+    }
+
+    pub(super) fn registry_loaded(&self) -> Result<()> {
+        if !self.registry_unread.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let n = read_registry(&self.data_dir)?.datasets.len();
+        if n == 0 {
+            self.registry_unread.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        let (path, s) = (registry_path(&self.data_dir), if n == 1 { "" } else { "s" });
+        Err(Error::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("{} lists {n} dataset{s} this server did not load when it started", path.display()),
+        )
+        .hint("restart folo serve to load them"))
+    }
+
+    pub(super) fn save_registry(&self, file: &mut RegistryFile, gains: Gains) -> Result<()> {
+        let used = self.run_dataset_ids();
+        file.prune(&|id| used.contains(id));
+        lock_m(&self.registry).write(&self.data_dir, file, gains)
+    }
+
     pub(super) fn fresh_index(&self, e: &Entry) -> Result<Arc<Index>> {
         let current = e.current();
         {
@@ -97,38 +135,6 @@ impl RealStore {
                 tracing::warn!("{err}");
             }
         }
-    }
-
-    pub(super) fn meta(reg: &Registration, idx: Option<&Index>) -> Dataset {
-        Dataset {
-            id: reg.id.clone(),
-            name: reg.name.clone(),
-            path: folo_api::json::path(&reg.path),
-            format: idx.map_or(reg.format, |i| i.format),
-            classes: idx.map_or_else(|| reg.classes.clone(), |i| i.classes.clone()),
-            created: reg.created.clone(),
-            splits: idx.map_or(reg.splits, |i| i.splits),
-            stats: idx.map(|i| i.stats.clone()),
-            revision: idx.map(|i| i.fingerprint.hash.clone()),
-        }
-    }
-
-    pub(super) fn registry_loaded(&self) -> Result<()> {
-        if !self.registry_unread.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let n = read_registry(&self.data_dir)?.datasets.len();
-        if n == 0 {
-            self.registry_unread.store(false, Ordering::SeqCst);
-            return Ok(());
-        }
-        let (path, s) = (registry_path(&self.data_dir), if n == 1 { "" } else { "s" });
-        Err(Error::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("{} lists {n} dataset{s} this server did not load when it started", path.display()),
-        )
-        .hint("restart folo serve to load them"))
     }
 
     pub(super) fn register_tracked(
@@ -207,12 +213,6 @@ impl RealStore {
         Ok((out, rollback))
     }
 
-    pub(super) fn save_registry(&self, file: &mut RegistryFile, gains: Gains) -> Result<()> {
-        let used = self.run_dataset_ids();
-        file.prune(&|id| used.contains(id));
-        lock_m(&self.registry).write(&self.data_dir, file, gains)
-    }
-
     pub(super) fn unregister_if_unused(&self, id: &str, token: &str) -> Result<()> {
         let _files = write_rw(&self.files);
         self.registry_loaded()?;
@@ -263,42 +263,38 @@ impl RealStore {
     }
 }
 
+delegate_methods! {
+    fn own_state(dir: &Path) -> Vec<PathBuf> => vec![dir.join("cache"), dir.join("label"), dir.join("bench"), registry_path(dir), tombstones_path(dir)];
+    pub(super) fn index_path(dir: &Path, id: &str) -> PathBuf => dir.join("cache").join("datasets").join(format!("{id}.json"));
+}
+
 fn folder_gone(err: Error, reg: &Registration) -> Error {
     if err.body.code != "path_not_found" || Path::new(&reg.path).exists() {
         return err;
     }
-    let (name, path) = (&reg.name, folo_data::paths::shown(&reg.path));
+    let path = folo_data::paths::shown(&reg.path);
     Error::new(
         StatusCode::NOT_FOUND,
         "path_not_found",
-        format!("the folder of dataset '{name}' is gone: '{path}' does not exist"),
+        format!("the folder of dataset '{}' is gone: '{path}' does not exist", reg.name),
     )
     .hint(format!(
-        "move the folder back (FOLO picks it up again within seconds), or unregister the dataset with \
-         DELETE /api/datasets/{} (its files are never deleted)",
+        "move the folder back (FOLO picks it up again within seconds), or unregister the dataset \
+         with DELETE /api/datasets/{} (its files are never deleted)",
         reg.id
     ))
 }
 
-fn own_state(dir: &Path) -> Vec<PathBuf> {
-    vec![dir.join("cache"), dir.join("label"), dir.join("bench"), registry_path(dir), tombstones_path(dir)]
-}
-
-pub(super) fn index_path(dir: &Path, id: &str) -> PathBuf {
-    dir.join("cache").join("datasets").join(format!("{id}.json"))
-}
-
 fn save_index(dir: &Path, e: &Entry, idx: &Index) {
-    if folo_data::guard::installed() {
-        return;
+    if !folo_data::guard::installed() {
+        let (id, path, bytes) =
+            (&e.id, index_path(dir, &e.id), serde_json::to_vec(idx).expect("indexes serialize"));
+        e.write_cache(|| {
+            if let Err(err) = write_atomic(&path, &bytes) {
+                tracing::warn!("caching the index of {id} in {}: {err}", path.display());
+            }
+        });
     }
-    let (id, path) = (&e.id, index_path(dir, &e.id));
-    let bytes = serde_json::to_vec(idx).expect("indexes serialize");
-    e.write_cache(|| {
-        if let Err(err) = write_atomic(&path, &bytes) {
-            tracing::warn!("caching the index of {id} in {}: {err}", path.display());
-        }
-    });
 }
 
 fn build_and_cache(
@@ -334,9 +330,12 @@ pub(super) fn load_or_build(dir: &Path, e: &Entry) {
         return;
     }
     let t0 = Instant::now();
-    if let Err(err) = build_and_cache(dir, e, &reg, |idx| {
-        tracing::info!(id = %reg.id, images = idx.images.len(), secs = t0.elapsed().as_secs_f32(), "indexed");
-    }) {
+    if let Err(err) = build_and_cache(
+        dir,
+        e,
+        &reg,
+        |idx| tracing::info!(id = %reg.id, images = idx.images.len(), secs = t0.elapsed().as_secs_f32(), "indexed"),
+    ) {
         tracing::warn!(id = %reg.id, path = %reg.path, "indexing failed: {err}");
     }
 }

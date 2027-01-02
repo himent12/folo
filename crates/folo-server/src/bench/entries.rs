@@ -111,9 +111,7 @@ fn stop_open_entry_in(slot: &Slot, id: &str, delete: bool) -> Result<BenchEntry>
     let e = state.entry(id)?;
     let Some(fill) = e.open.clone() else { return Err(external::not_open(id, &e.entry)) };
     let mut f = lock(&fill);
-    if f.closed {
-        return Err(external::not_open(id, &e.entry));
-    }
+    bail_if!(f.closed, external::not_open(id, &e.entry));
     let mut entry = e.entry.clone();
     (entry.status, entry.finished) = (BenchEntryStatus::Stopped, Some(rfc3339(unix_now())));
     if delete {

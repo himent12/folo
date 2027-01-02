@@ -65,27 +65,47 @@ impl<'m> Classified<'m> {
         let rate = RATE_LIMIT.iter().any(|w| lower.contains(w)) || statuses.contains(&429);
         Self { lower, statuses, wait, usage, rate }
     }
-    fn long_wait(&self) -> bool {
-        self.wait.as_ref().is_some_and(|w| w.wait > SHORT_RATE_LIMIT)
+    crate::util::delegate_methods! {
+        fn long_wait(&self) -> bool => self.wait.as_ref().is_some_and(|w| w.wait > SHORT_RATE_LIMIT);
     }
+}
+
+crate::util::delegate_methods! {
+    /// How long a `message` says to wait before trying again, when stated in numbers and units.
+    pub fn retry_after(message: &str) -> Option<Duration> => longest_wait(message).map(|w| w.wait);
+    /// When a limit that `message` reports passes, in the CLI's own words.
+    pub fn reset_time(message: &str) -> Option<String> => stated_reset(message, true);
 }
 
 /// Whether a CLI's failure is a passing fault on the provider's side that the same call can get past later.
 pub fn is_transient(message: &str, status: Option<u16>) -> bool {
     let c = Classified::new(message, status);
     if c.usage || c.statuses.iter().any(|&s| (400..500).contains(&s) && s != 429) || c.long_wait() {
-        return false;
+        false
+    } else if c.rate {
+        c.wait.is_some()
+    } else {
+        c.statuses.iter().any(|s| PASSING_STATUS.contains(s)) || PASSING.iter().any(|w| c.lower.contains(w))
     }
-    if c.rate {
-        return c.wait.is_some();
-    }
-    c.statuses.iter().any(|s| PASSING_STATUS.contains(s)) || PASSING.iter().any(|w| c.lower.contains(w))
 }
 
 /// Whether a failure reports a limit: the account's usage, the provider's rate limit, or a long wait.
 pub fn is_limit(message: &str, status: Option<u16>) -> bool {
     let c = Classified::new(message, status);
     c.usage || c.rate || c.long_wait()
+}
+
+fn has_word(lower: &str, words: &str) -> bool {
+    lower
+        .match_indices(words)
+        .any(|(at, _)| !lower[..at].chars().next_back().is_some_and(char::is_alphanumeric))
+}
+
+/// The hint every agent gives for a limit ([`limit_hint`]) or a passing fault ([`BUSY`]); `None` otherwise.
+pub fn fault_hint(message: &str, status: Option<u16>) -> Option<String> {
+    is_limit(message, status)
+        .then(|| limit_hint(message, status))
+        .or_else(|| is_transient(message, status).then(|| BUSY.into()))
 }
 
 fn is_usage_limit(lower: &str, wait: Option<Duration>) -> bool {
@@ -101,12 +121,6 @@ fn is_usage_limit(lower: &str, wait: Option<Duration>) -> bool {
         return false;
     }
     SOFT_USAGE_LIMIT.iter().any(|w| has_word(lower, w))
-}
-
-fn has_word(lower: &str, words: &str) -> bool {
-    lower
-        .match_indices(words)
-        .any(|(at, _)| !lower[..at].chars().next_back().is_some_and(char::is_alphanumeric))
 }
 
 fn statuses(lower: &str) -> Vec<u16> {
@@ -125,11 +139,6 @@ fn statuses(lower: &str) -> Vec<u16> {
     found
 }
 
-/// How long a `message` says to wait before trying again, when stated in numbers and units.
-pub fn retry_after(message: &str) -> Option<Duration> {
-    longest_wait(message).map(|w| w.wait)
-}
-
 struct Wait<'m> {
     at: usize,
     marker: &'static str,
@@ -137,8 +146,8 @@ struct Wait<'m> {
     words: &'m str,
 }
 impl Wait<'_> {
-    fn quoted(&self) -> String {
-        format!("{} {}", self.marker.trim_end(), self.words)
+    crate::util::delegate_methods! {
+        fn quoted(&self) -> String => format!("{} {}", self.marker.trim_end(), self.words);
     }
 }
 
@@ -216,11 +225,6 @@ fn read_wait(clause: &str, bare: bool) -> Option<(Duration, &str)> {
     (read && total.is_finite() && total < 1e12).then(|| (Duration::from_millis(total.round() as u64), rest))
 }
 
-/// When a limit that `message` reports passes, in the CLI's own words.
-pub fn reset_time(message: &str) -> Option<String> {
-    stated_reset(message, true)
-}
-
 fn stated_reset(message: &str, waits: bool) -> Option<String> {
     let lower = message.to_ascii_lowercase();
     for marker in ["resets ", "try again at "] {
@@ -259,17 +263,6 @@ pub fn limit_hint(message: &str, status: Option<u16>) -> String {
     match when {
         Some(when) => format!("{what} ({when}): start again then{fewer}, or use another agent"),
         None => format!("{what}: {then}{fewer}, or use another agent"),
-    }
-}
-
-/// The hint every agent gives for a limit ([`limit_hint`]) or a passing fault ([`BUSY`]); `None` otherwise.
-pub fn fault_hint(message: &str, status: Option<u16>) -> Option<String> {
-    if is_limit(message, status) {
-        Some(limit_hint(message, status))
-    } else if is_transient(message, status) {
-        Some(BUSY.into())
-    } else {
-        None
     }
 }
 

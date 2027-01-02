@@ -17,7 +17,7 @@ use folo_nn::io::{FORMAT_VERSION, FileKind};
 use crate::cloud::state::Outcome;
 use crate::cloud::worker;
 use crate::runs::{best_from_ckpt, run_model_id};
-use crate::util::{rfc3339, unix_now};
+use crate::util::{delegate_methods, rfc3339, unix_now};
 
 use super::{
     COPY_RETRY_EVERY, Copying, DAMAGED_COPY_RETRIES, Exec, Halt, LOG_PAGE, SLOW_STEP, failed, staged_copy,
@@ -43,9 +43,7 @@ impl Exec {
         if let Err(error) =
             self.mirror_history(bounded.as_ref().unwrap_or(client), run_id, &id, !terminal, step)
         {
-            if bounded.is_none() {
-                return Err(error);
-            }
+            bail_if!(bounded.is_none(), error);
             self.save();
             self.warn(format!("the worker finished but its final metrics or logs were unavailable ({error}); collecting weights"));
         }
@@ -70,9 +68,7 @@ impl Exec {
             if let RunEvent::Epoch(e) = &ev
                 && let Err(error) = self.copy_samples(client, id, e.epoch)
             {
-                if active || self.swarm_size() == 1 {
-                    return Err(error);
-                }
+                bail_if!(active || self.swarm_size() == 1, error);
                 // Preserve the metrics already received even if a final preview
                 // exceeds the remaining time for fetching worker history.
                 self.warn(format!("could not copy samples from epoch {} ({error})", e.epoch));
@@ -422,13 +418,10 @@ fn is_intact(path: &Path, last: bool) -> bool {
     intact().unwrap_or(false)
 }
 
-fn is_damaged(e: &TransferError) -> bool {
-    matches!(e, TransferError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData)
-}
-
-/// How long a failed checkpoint copy waits. One that stays damaged is soon fetched no more often than a good one.
-fn retry_after(damaged_copies: u32, every: Duration) -> Duration {
-    if damaged_copies > DAMAGED_COPY_RETRIES { every } else { COPY_RETRY_EVERY.min(every) }
+delegate_methods! {
+    fn is_damaged(e: &TransferError) -> bool => matches!(e, TransferError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData);
+    /// How long a failed checkpoint copy waits. One that stays damaged is soon fetched no more often than a good one.
+    fn retry_after(damaged_copies: u32, every: Duration) -> Duration => if damaged_copies > DAMAGED_COPY_RETRIES { every } else { COPY_RETRY_EVERY.min(every) };
 }
 
 /// Publish a staged mirror file and report retries to the caller.
@@ -468,23 +461,28 @@ mod tests {
     }
 
     #[test]
-    fn a_staged_copy_replaces_the_checkpoint_and_leaves_nothing_behind() {
+    fn staged_copy_replaces_checkpoint_or_cleans_up_on_failure() {
         let (dir, staged, dest) = staged_pair("cloud-publish");
         std::fs::write(&dest, b"old").unwrap();
         publish(&staged, &dest, &mut || {}).unwrap();
         assert_eq!((std::fs::read(&dest).unwrap(), names(&dir)), (b"new".to_vec(), vec!["last.folo".into()]));
+
+        let (dir2, staged2, dest2) = staged_pair("cloud-publish-fail");
+        std::fs::create_dir(&dest2).unwrap();
+        assert!(publish(&staged2, &dest2, &mut || {}).is_err());
+        assert!(dest2.is_dir() && names(&dir2) == ["last.folo"]);
     }
 
-    #[test]
-    fn a_staged_copy_that_cannot_be_put_in_place_is_removed() {
-        let (dir, staged, dest) = staged_pair("cloud-publish-fail");
-        std::fs::create_dir(&dest).unwrap();
-        assert!(publish(&staged, &dest, &mut || {}).is_err());
-        assert!(dest.is_dir() && names(&dir) == ["last.folo"]);
+    crate::util::delegate_methods! {
+        fn data_start(file: &[u8]) -> usize => 8 + u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
     }
 
-    fn data_start(file: &[u8]) -> usize {
-        8 + u64::from_le_bytes(file[..8].try_into().unwrap()) as usize
+    /// `file` with another value in a step counter, its first tensor.
+    fn with_another_step(file: &[u8]) -> Vec<u8> {
+        let mut f = file.to_vec();
+        let s = data_start(&f);
+        f[s] ^= 1;
+        f
     }
 
     /// `file` with other metadata and the same tensors.
@@ -493,14 +491,6 @@ mod tests {
         edit(header["__metadata__"].as_object_mut().unwrap());
         let header = header.to_string();
         [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &file[data_start(file)..]].concat()
-    }
-
-    /// `file` with another value in a step counter, its first tensor.
-    fn with_another_step(file: &[u8]) -> Vec<u8> {
-        let mut file = file.to_vec();
-        let start = data_start(&file);
-        file[start] ^= 1;
-        file
     }
 
     #[test]

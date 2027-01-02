@@ -30,7 +30,7 @@ use crate::cli::TrainArgs;
 use crate::draw::class_color;
 use crate::engine::{engine_error, open_path};
 use crate::infer::class_name;
-use crate::output::{CliError, Out, invalid_config};
+use crate::output::{CliError, Out};
 
 /// Image size without `--imgsz`, the usual one for classifiers.
 const IMGSZ: u32 = 224;
@@ -189,9 +189,7 @@ fn settings(args: &TrainArgs, dropout: f32) -> Result<Settings<Own>, CliError> {
     let own = Own { label_smoothing: 0.0, dropout, augment };
     let settings = Settings::of(args, Classify::NAME, imgsz, own, "label_smoothing=0.1")?;
     let Own { dropout, .. } = settings.task;
-    if !(0.0..1.0).contains(&dropout) {
-        return Err(invalid_config(format!("dropout must be in [0, 1), got {dropout}")));
-    }
+    invalid_if!(!(0.0..1.0).contains(&dropout), "dropout must be in [0, 1), got {dropout}");
     Ok(settings)
 }
 

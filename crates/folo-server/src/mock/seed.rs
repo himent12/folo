@@ -25,12 +25,10 @@ use super::{
     train_cli,
 };
 
-pub(super) fn gpu() -> DeviceId {
-    DeviceId { device: "gpu:0".into(), device_name: MOCK_GPU.into() }
-}
-
-pub(super) fn cpu() -> DeviceId {
-    DeviceId { device: "cpu".into(), device_name: tp_ref::CPU_NAME.into() }
+crate::util::delegate_methods! {
+    pub(super) fn gpu() -> DeviceId => DeviceId { device: "gpu:0".into(), device_name: MOCK_GPU.into() };
+    pub(super) fn cpu() -> DeviceId => DeviceId { device: "cpu".into(), device_name: tp_ref::CPU_NAME.into() };
+    fn default_cfg() -> TrainConfig => serde_json::from_str(r#"{"dataset_id":""}"#).expect("defaults");
 }
 
 fn series(seed: u64, base: f64, spread: f64, count: u64) -> Series {
@@ -84,14 +82,10 @@ enum End {
     Failed(u64, &'static str),
 }
 
-fn default_cfg() -> TrainConfig {
-    serde_json::from_str(r#"{"dataset_id":""}"#).expect("defaults")
-}
-
 impl MockStore {
-    /// Builds the mock catalogue. The live run starts at epoch ~12 so charts have data right away.
-    pub fn new() -> Self {
-        Self::with_cloud(MockCloud::from_env())
+    crate::util::delegate_methods! {
+        /// Builds the mock catalogue. The live run starts at epoch ~12 so charts have data right away.
+        pub fn new() -> Self => Self::with_cloud(MockCloud::from_env());
     }
 
     /// [`MockStore::new`] serving `cloud`.

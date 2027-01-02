@@ -390,9 +390,7 @@ impl<S> RuntimeState<S> {
         in_flight_msg: &str,
     ) -> Result<u64, String> {
         let g = self.check_gen(expected_gen, cancel_op)?;
-        if self.in_flight_gen.is_some() {
-            return Err(in_flight_msg.to_string());
-        }
+        bail_if!(self.in_flight_gen.is_some(), in_flight_msg.to_string());
         Ok(g)
     }
 
@@ -474,9 +472,7 @@ pub(crate) fn finish_planner_txn<P, S>(
     } else if planner_slot.is_none() && rt.in_flight_gen.is_none() {
         *planner_slot = Some(planner);
     }
-    if stale {
-        return Err("plan cancelled by concurrent reset or restore".into());
-    }
+    bail_if!(stale, "plan cancelled by concurrent reset or restore".into());
     Ok(())
 }
 

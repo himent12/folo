@@ -109,11 +109,10 @@ impl Worker {
             return Err(folo_vision::Error::Config("unassigned swarm worker".into()));
         };
         let a = &g.assignment;
-        if a.name != name || a.images != images || self.joined.swap(true, Ordering::SeqCst) {
-            return Err(folo_vision::Error::Config(
-                "swarm worker or dataset does not match assignment".into(),
-            ));
-        }
+        bail_if!(
+            a.name != name || a.images != images || self.joined.swap(true, Ordering::SeqCst),
+            folo_vision::Error::Config("swarm worker or dataset does not match assignment".into(),)
+        );
         Swarm::new(a.rank, a.size, self.clone())
     }
 }
@@ -124,8 +123,9 @@ impl Exchange for Worker {
         if g.assignment.rank == 0 {
             reduce::average(g, block, values, stop)
         } else {
-            let key = Key::Data(block);
-            if let Some(reply) = self.mailbox.exchange(key, reduce::encode(values), stop, g.deadline)? {
+            if let Some(reply) =
+                self.mailbox.exchange(Key::Data(block), reduce::encode(values), stop, g.deadline)?
+            {
                 for (dst, value) in values.iter_mut().zip(reduce::decode(&reply)) {
                     *dst = value;
                 }
@@ -153,8 +153,9 @@ impl Exchange for Worker {
     }
 }
 
-fn worker(s: &dyn Store) -> Result<&Worker> {
-    s.swarm_worker().ok_or_else(|| Error::not_implemented("dedicated Colab worker exchange"))
+crate::util::delegate_methods! {
+    fn worker(s: &dyn Store) -> Result<&Worker> => s.swarm_worker().ok_or_else(|| Error::not_implemented("dedicated Colab worker exchange"));
+    fn submit(st: &AppState, key: Key, bytes: axum::body::Bytes) -> Result<Json<bool>> => Ok(Json(worker(&*st.store)?.mailbox.submit(key, bytes)?));
 }
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -187,10 +188,6 @@ async fn read_pending(st: AppState, key: Key) -> Result<impl axum::response::Int
     let bytes = crate::routes::blocking(&st, move |s| worker(s)?.mailbox.read(key)).await?;
     let status = if bytes.is_empty() { StatusCode::NO_CONTENT } else { StatusCode::OK };
     Ok((status, [(header::CACHE_CONTROL, "private, no-store")], bytes))
-}
-
-fn submit(st: &AppState, key: Key, bytes: axum::body::Bytes) -> Result<Json<bool>> {
-    Ok(Json(worker(&*st.store)?.mailbox.submit(key, bytes)?))
 }
 
 #[cfg(test)]

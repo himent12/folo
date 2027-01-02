@@ -165,9 +165,7 @@ where
     E2: std::fmt::Display,
 {
     let (base, meta) = load_base(model_bytes.to_vec()).map_err(err)?;
-    if !is_latent(&base) {
-        return Err(pixel_err.into());
-    }
+    bail_if!(!is_latent(&base), pixel_err.into());
     let (vae, _) = folo_world::load_world_vae_from_bytes(vae_bytes.to_vec()).map_err(err)?;
     Ok((pair(base, vae).map_err(err)?, meta))
 }
@@ -311,9 +309,7 @@ where
     BuildCpu: FnOnce(M, Option<String>) -> Result<T, String>,
 {
     let probe = async || {
-        if !readable {
-            return Err("not a .folo file".into());
-        }
+        bail_if!(!readable, "not a .folo file".into());
         folo_gpu::init_async().await.map(drop).map_err(err)
     };
     load_with_probe(backend, probe, parse, load_gpu, build_cpu).await
@@ -362,15 +358,14 @@ pub(crate) fn validate_step_action(
             }
         }
         (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-            if vals.len() != *dim {
-                return Err(format!(
-                    "step: continuous action length {} does not match model dim {dim}",
-                    vals.len()
-                ));
-            }
-            if vals.iter().any(|x| !x.is_finite()) {
-                return Err("step: continuous action contains non-finite value".into());
-            }
+            bail_if!(
+                vals.len() != *dim,
+                format!("step: continuous action length {} does not match model dim {dim}", vals.len())
+            );
+            bail_if!(
+                vals.iter().any(|x| !x.is_finite()),
+                "step: continuous action contains non-finite value".into()
+            );
         }
         _ => return Err(format!("step: action {action:?} does not match model action config {model_act:?}")),
     }
@@ -447,9 +442,7 @@ pub(crate) fn decode_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, Stri
 /// Strict Omni reward decoder inverting symlog and rejecting non-finite raw or inverted values.
 pub(crate) fn decode_omni_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, String> {
     let Some(raw) = read_first_f32(t)? else { return Ok(None) };
-    if !raw.is_finite() {
-        return Err(format!("reward contains non-finite symlog value ({raw})"));
-    }
+    bail_if!(!raw.is_finite(), format!("reward contains non-finite symlog value ({raw})"));
     validate_finite_opt_f32(Some(symexp_f32(raw)), "reward")
 }
 
@@ -476,9 +469,7 @@ pub(crate) fn validate_finite_opt_prob(v: Option<f32>, field: &str) -> Result<Op
 fn decode_done_logits_host(t: Option<&Tensor>) -> Result<Option<(f32, f32)>, String> {
     let Some(t) = t else { return Ok(None) };
     let v = t.to_vec::<f32>().map_err(err)?;
-    if v.len() < 2 {
-        return Err(format!("done_logits expected 2 values, got {}", v.len()));
-    }
+    bail_if!(v.len() < 2, format!("done_logits expected 2 values, got {}", v.len()));
     Ok(Some((v[0], v[1])))
 }
 

@@ -111,9 +111,7 @@ impl Classifier {
         opts: ClassifyOptions,
     ) -> Result<ClassifyResult, String> {
         let top_k = opts.top_k.unwrap_or(TOP_K);
-        if top_k == 0 {
-            return Err("top_k must be at least 1".into());
-        }
+        bail_if!(top_k == 0, "top_k must be at least 1".into());
         let Outputs { net: logits, preprocess_ms, inference_ms, .. } =
             self.0.run(rgba, width, height, false).await?;
         let start = Instant::now();
@@ -126,9 +124,7 @@ impl Classifier {
 
 /// The `k` most likely classes, best first and equal ones in id order. A network that overflows has no answer.
 fn best_classes(probs: &[f32], names: &[String], k: usize) -> Result<Vec<ClassScore>, String> {
-    if probs.iter().any(|p| !p.is_finite()) {
-        return Err("the network's scores are not finite numbers".into());
-    }
+    bail_if!(probs.iter().any(|p| !p.is_finite()), "the network's scores are not finite numbers".into());
     let mut all: Vec<_> = (0u32..).zip(probs).zip(names).collect();
     all.sort_by(|a, b| b.0.1.total_cmp(a.0.1));
     all.truncate(k);

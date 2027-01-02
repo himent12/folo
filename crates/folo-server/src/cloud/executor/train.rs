@@ -45,9 +45,7 @@ impl Exec {
                 Err(Halt::Failed(primary))
             }
             Some(halt @ Halt::Preempted(_)) if !self.is_stopping() && !self.past_deadline() => {
-                if self.instance_ended() {
-                    return Err(self.lost_by_hand());
-                }
+                bail_if!(self.instance_ended(), self.lost_by_hand());
                 if let Err(Halt::Failed(other)) = result
                     && let Some(message) = other.error
                 {
@@ -72,12 +70,8 @@ impl Exec {
         let (mut answered, mut cost_at) = (false, Instant::now());
         let end = loop {
             self.reap_copy();
-            if self.core.halt.is_on() {
-                return Err(Halt::LetGo);
-            }
-            if self.instance_ended() {
-                return Err(self.lost_by_hand());
-            }
+            bail_if!(self.core.halt.is_on(), Halt::LetGo);
+            bail_if!(self.instance_ended(), self.lost_by_hand());
             let stopping = self.is_stopping();
             let swarm_halt = reason.get();
             if stop_requested_at.is_none() && (stopping || self.past_deadline() || swarm_halt.is_some()) {
@@ -185,8 +179,8 @@ impl Exec {
         self.collect(client, &run_id, end, time_up)
     }
 
-    pub(super) fn instance_state(&self) -> Option<InstanceState> {
-        super::lookup_instance_state(&self.core, &self.c, self.private.instance_id.as_deref())
+    crate::util::delegate_methods! {
+        pub(super) fn instance_state(&self) -> Option<InstanceState> => super::lookup_instance_state(&self.core, &self.c, self.private.instance_id.as_deref());
     }
 
     pub(super) fn instance_ended(&self) -> bool {
@@ -200,8 +194,7 @@ impl Exec {
     pub(super) fn lost_by_hand(&self) -> Halt {
         failed(
             "cloud_instance_lost",
-            "the instance was terminated by hand before the run ended; the weights copied so far stay (resume the \
-             run to continue from them)",
+            "the instance was terminated by hand before the run ended; the weights copied so far stay (resume the run to continue from them)",
         )
     }
 

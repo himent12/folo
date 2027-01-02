@@ -33,16 +33,18 @@ macro_rules! delegate_methods {
 }
 pub(crate) use delegate_methods;
 
+/// Returns `Ok(())` when `ok` is true, else calls `err`.
+pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> std::result::Result<(), E> {
+    if ok { Ok(()) } else { Err(err()) }
+}
 /// Acquires a mutex, recovering from poison.
 pub(crate) fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
 /// Acquires a read lock, recovering from poison.
 pub(crate) fn read_rw<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     rw.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
 /// Acquires a write lock, recovering from poison.
 pub(crate) fn write_rw<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     rw.write().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -246,22 +248,19 @@ pub(crate) fn dir_content_digest(root: &Path) -> Option<(usize, u64, u64)> {
     Some((entries.len(), total, hash))
 }
 
-/// Removes `path` (file), ignoring `NotFound`.
-pub(crate) fn remove_file_if_exists(path: &Path) -> crate::error::Result<()> {
-    match std::fs::remove_file(path) {
+fn remove_if_exists(path: &Path, res: std::io::Result<()>) -> crate::error::Result<()> {
+    match res {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(crate::error::Error::io(format!("removing {}: {e}", path.display()))),
     }
 }
 
-/// Removes `dir` recursively, ignoring `NotFound`.
-pub(crate) fn remove_dir_if_exists(dir: &Path) -> crate::error::Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(crate::error::Error::io(format!("removing {}: {e}", dir.display()))),
-    }
+delegate_methods! {
+    /// Removes `path` (file), ignoring `NotFound`.
+    pub(crate) fn remove_file_if_exists(path: &Path) -> crate::error::Result<()> => remove_if_exists(path, std::fs::remove_file(path));
+    /// Removes `dir` recursively, ignoring `NotFound`.
+    pub(crate) fn remove_dir_if_exists(dir: &Path) -> crate::error::Result<()> => remove_if_exists(dir, std::fs::remove_dir_all(dir));
 }
 
 /// Formats up to `max` items separated by `", "`, appending `" (+N more)"` if truncated.
@@ -410,51 +409,17 @@ pub(crate) fn assert_openai_strict_schema(v: &serde_json::Value) {
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
-
 /// Missing catalogs start empty. Keep malformed JSON visible in the startup log.
 pub(crate) fn read_catalog<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read(path)
         .ok()
-        .and_then(|bytes| {
-            serde_json::from_slice(&bytes)
+        .and_then(|b| {
+            serde_json::from_slice(&b)
                 .map_err(|e| tracing::warn!("ignoring unreadable {}: {e}", path.display()))
                 .ok()
         })
         .unwrap_or_default()
 }
-
-/// Store a pretty-printed JSON record, distinguishing serialization failures from disk errors.
-pub(crate) fn write_pretty(path: &Path, value: &impl serde::Serialize) -> crate::error::Result<()> {
-    use crate::error::Error;
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
-    crate::index::write_atomic(path, &bytes).map_err(|e| Error::io_at("writing", path, e))
-}
-
-delegate_methods! {
-    /// Best-effort pretty JSON write, logging a warning on failure.
-    pub(crate) fn write_pretty_warn(path: &Path, value: &impl serde::Serialize) => if let Err(e) = write_pretty(path, value) { tracing::warn!("{e}"); };
-    /// Trims an optional string and filters out blanks.
-    pub(crate) fn trimmed(s: Option<&str>) -> Option<&str> => s.map(str::trim).filter(|s| !s.is_empty());
-    /// File modification timestamp in Unix nanoseconds (0 when unavailable).
-    pub(crate) fn mtime_nanos(meta: &std::fs::Metadata) -> u128 => meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-    /// File modification timestamp in Unix seconds (0.0 when unavailable).
-    pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> f64 => meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
-    /// `(byte_len, mtime_nanos)` stamp for file cache validation.
-    pub(crate) fn file_stamp(meta: &std::fs::Metadata) -> (u64, u128) => (meta.len(), mtime_nanos(meta));
-    /// FNV-1a 64-bit hash of `bytes`.
-    pub fn fnv1a(bytes: &[u8]) -> u64 => bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
-    /// Deterministic noise in `[-1, 1)` for a tuple of keys.
-    pub fn noise(keys: &[u64]) -> f32 => ((keys.iter().fold(0x5eed_u64, |h, &k| mix64(h ^ k)) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
-    /// Seconds since the Unix epoch now.
-    pub fn unix_now() -> f64 => SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    /// Formats Unix milliseconds as RFC 3339 UTC with millisecond precision.
-    pub fn rfc3339_millis(unix_ms: i64) -> String => format!("{}.{:03}Z", &rfc3339(unix_ms.div_euclid(1000) as f64)[..19], unix_ms.rem_euclid(1000));
-    /// Short lowercase hex id with prefix (e.g. `ds_8f2c`).
-    pub fn short_id(prefix: &str, h: u64) -> String => format!("{prefix}_{:04x}", (mix64(h) >> 48) as u16);
-    fn copy_order(dir: &Path, id: &str) -> (bool, PathBuf) => (dir.file_name() != Some(std::ffi::OsStr::new(id)), dir.to_path_buf());
-}
-
 /// Sorts items newest first by `(created, id)` descending.
 pub(crate) fn sort_newest<T>(items: &mut [T], key: impl Fn(&T) -> (&str, &str)) {
     items.sort_by(|a, b| {
@@ -472,6 +437,49 @@ pub(crate) fn remove_file_warn(path: &Path, what: &str) {
     }
 }
 
+/// Best-effort pretty JSON write, logging a warning on failure.
+pub(crate) fn write_pretty_warn(path: &Path, value: &impl serde::Serialize) {
+    if let Err(e) = write_pretty(path, value) {
+        tracing::warn!("{e}");
+    }
+}
+
+/// File modification timestamp in Unix nanoseconds (0 when unavailable).
+pub(crate) fn mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
+}
+
+/// File modification timestamp in Unix seconds (0.0 when unavailable).
+pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> f64 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64())
+}
+
+delegate_methods! {
+    /// Trims an optional string and filters out blanks.
+    pub(crate) fn trimmed(s: Option<&str>) -> Option<&str> => s.map(str::trim).filter(|s| !s.is_empty());
+    /// `(byte_len, mtime_nanos)` stamp for file cache validation.
+    pub(crate) fn file_stamp(meta: &std::fs::Metadata) -> (u64, u128) => (meta.len(), mtime_nanos(meta));
+    /// FNV-1a 64-bit hash of `bytes`.
+    pub fn fnv1a(bytes: &[u8]) -> u64 => bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+    /// Deterministic noise in `[-1, 1)` for a tuple of keys.
+    pub fn noise(keys: &[u64]) -> f32 => ((keys.iter().fold(0x5eed_u64, |h, &k| mix64(h ^ k)) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+    /// Seconds since the Unix epoch now.
+    pub fn unix_now() -> f64 => SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    /// Formats Unix milliseconds as RFC 3339 UTC with millisecond precision.
+    pub fn rfc3339_millis(unix_ms: i64) -> String => format!("{}.{:03}Z", &rfc3339(unix_ms.div_euclid(1000) as f64)[..19], unix_ms.rem_euclid(1000));
+    /// Short lowercase hex id with prefix (e.g. `ds_8f2c`).
+    pub fn short_id(prefix: &str, h: u64) -> String => format!("{prefix}_{:04x}", (mix64(h) >> 48) as u16);
+    fn copy_order(dir: &Path, id: &str) -> (bool, PathBuf) => (dir.file_name() != Some(std::ffi::OsStr::new(id)), dir.to_path_buf());
+}
+
+/// Store a pretty-printed JSON record, distinguishing serialization failures from disk errors.
+pub(crate) fn write_pretty(path: &Path, value: &impl serde::Serialize) -> crate::error::Result<()> {
+    use crate::error::Error;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
+    crate::index::write_atomic(path, &bytes).map_err(|e| Error::io_at("writing", path, e))
+}
+
 /// SplitMix64 finaliser.
 pub fn mix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -485,11 +493,16 @@ pub fn mix64(mut x: u64) -> u64 {
 pub struct Rng(u64);
 
 impl Rng {
+    /// Next raw 64 bits.
+    pub fn next_u64(&mut self) -> u64 {
+        let out = mix64(self.0);
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        out
+    }
+
     delegate_methods! {
         /// Seeds a new generator.
         pub fn new(seed: u64) -> Rng => Rng(mix64(seed));
-        /// Next raw 64 bits.
-        pub fn next_u64(&mut self) -> u64 => { let out = mix64(self.0); self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15); out };
         /// Uniform in `[0, 1)`.
         pub fn f32(&mut self) -> f32 => (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
         /// Uniform in `[lo, hi)`.
@@ -695,8 +708,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn folders_are_picked_by_id_before_loading() {
-        let t = folo_test_support::TestDir::new("util-folders-by-id");
+    fn folders_slugs_times_and_rng_helpers() {
+        let t = folo_test_support::TestDir::new("util-helpers");
         let root = t.join("label");
         for (dir, body) in [
             ("lj_1", r#"{"id":"lj_1","version":1}"#),
@@ -734,38 +747,53 @@ mod tests {
             }
         });
         assert_eq!(loaded, ["lj_1 - Copy", "lj_2 - Copy"]);
-    }
 
-    #[test]
-    fn copies_of_a_folder_load_once() {
         let p = |s: &str| PathBuf::from("/data/label").join(s);
-        let loaded = vec![
+        let dup = vec![
             (p("lj_1 - Copy"), "lj_1".into(), 1),
             (p("lj_2"), "lj_2".into(), 2),
             (p("lj_1"), "lj_1".into(), 3),
             (p("backup-b"), "lj_9".into(), 4),
             (p("backup-a"), "lj_9".into(), 5),
         ];
-        assert_eq!(one_per_id("job", loaded).into_iter().map(|(_, r)| r).collect::<Vec<_>>(), [3, 2, 5]);
-    }
+        assert_eq!(one_per_id("job", dup).into_iter().map(|(_, r)| r).collect::<Vec<_>>(), [3, 2, 5]);
+        for name in ["set", "set-2", "set-3"] {
+            let dir = claim_dir(&t.join("datasets"), "set").unwrap();
+            assert!(dir.is_dir() && dir.file_name().unwrap() == name);
+        }
 
-    #[test]
-    fn millisecond_times_round_trip_and_sort_as_time() {
-        let t = 1_794_300_000_250;
-        let s = rfc3339_millis(t);
-        assert_eq!(s.len(), 24);
-        assert!(s.ends_with(".250Z") && s.starts_with(&rfc3339(t as f64 / 1000.0)[..19]), "{s}");
-        assert_eq!(parse_rfc3339_millis(&s), Some(t));
-        assert_eq!(parse_rfc3339_millis(&rfc3339(1_794_300_000.0)), Some(1_794_300_000_000));
-        assert!(
-            rfc3339_millis(t) < rfc3339_millis(t + 1) && rfc3339_millis(t + 1) < rfc3339_millis(t + 1000)
+        let ms = 1_794_300_000_250;
+        let s = rfc3339_millis(ms);
+        assert!(s.len() == 24 && s.ends_with(".250Z") && s.starts_with(&rfc3339(ms as f64 / 1000.0)[..19]));
+        assert_eq!(
+            (
+                parse_rfc3339_millis(&s),
+                parse_rfc3339_millis(&rfc3339(1_794_300_000.0)),
+                parse_rfc3339_millis("2026-11-10"),
+                parse_rfc3339_millis("2026-11-10T07:22:50,123Z"),
+            ),
+            (Some(ms), Some(1_794_300_000_000), None, None)
         );
-        assert_eq!(parse_rfc3339_millis("2026-11-10"), None);
-        assert_eq!(parse_rfc3339_millis("2026-11-10T07:22:50,123Z"), None);
-    }
+        assert!(
+            rfc3339_millis(ms) < rfc3339_millis(ms + 1) && rfc3339_millis(ms + 1) < rfc3339_millis(ms + 1000)
+        );
+        assert_eq!(
+            (
+                rfc3339(0.0).as_str(),
+                rfc3339(1_794_117_600.0).as_str(),
+                parse_rfc3339("2026-11-08T06:00:00Z"),
+                parse_rfc3339("2024-02-29T23:59:59Z").map(rfc3339).as_deref(),
+                parse_rfc3339("nope"),
+            ),
+            (
+                "1970-01-01T00:00:00Z",
+                "2026-11-08T06:00:00Z",
+                Some(1_794_117_600.0),
+                Some("2024-02-29T23:59:59Z"),
+                None
+            )
+        );
 
-    #[test]
-    fn slugs_and_windows_device_names() {
         for (inp, fb, exp) in [
             ("Shapes 1k!", "synthetic", "shapes-1k"),
             ("  --  ", "synthetic", "synthetic"),
@@ -781,39 +809,14 @@ mod tests {
             assert_eq!(slug(inp, fb), exp, "{inp}");
         }
         assert_eq!(slug(&format!("{} b", "a".repeat(47)), "x"), "a".repeat(47));
-    }
 
-    #[test]
-    fn claimed_folders_get_a_suffix_when_taken() {
-        let parent = folo_test_support::TestDir::new("util-claim-dir");
-        for name in ["set", "set-2", "set-3"] {
-            let dir = claim_dir(&parent.join("datasets"), "set").unwrap();
-            assert!(dir.is_dir() && dir.file_name().unwrap() == name);
-        }
-    }
-
-    #[test]
-    fn rfc3339_known_values() {
-        assert_eq!(rfc3339(0.0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(1_794_117_600.0), "2026-11-08T06:00:00Z");
-        assert_eq!(parse_rfc3339("2026-11-08T06:00:00Z"), Some(1_794_117_600.0));
-        assert_eq!(
-            parse_rfc3339("2024-02-29T23:59:59Z").map(rfc3339).as_deref(),
-            Some("2024-02-29T23:59:59Z")
-        );
-        assert_eq!(parse_rfc3339("nope"), None);
-    }
-
-    #[test]
-    fn unique_id_and_rng() {
         let first = unique_id("m", 42, |_| false);
         let second = unique_id("m", 42, |id| id == first);
         assert!(second != first && second.starts_with("m_") && second.len() == 6);
         let (mut a, mut b) = (Rng::new(7), Rng::new(7));
         for k in 0..1000u64 {
             let x = a.f32();
-            assert!(x == b.f32() && (0.0..1.0).contains(&x));
-            assert!((-1.0..1.0).contains(&noise(&[k, 3])));
+            assert!(x == b.f32() && (0.0..1.0).contains(&x) && (-1.0..1.0).contains(&noise(&[k, 3])));
         }
     }
 }

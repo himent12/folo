@@ -276,9 +276,7 @@ pub(super) fn link_key(path: &Path) -> io::Result<PathBuf> {
         let n = unsafe {
             GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), name.len() as u32, 0)
         };
-        if n == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        bail_if!(n == 0, io::Error::last_os_error());
         if (n as usize) < name.len() {
             return Ok(std::ffi::OsString::from_wide(&name[..n as usize]).into());
         }

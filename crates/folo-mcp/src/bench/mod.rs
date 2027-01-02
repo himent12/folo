@@ -200,13 +200,10 @@ pub(super) fn fresh_entry_id(bench_id: &str, name: &str) -> String {
 }
 
 fn bench_path(id: &str, rest: &str) -> Result<String, Error> {
-    if id.is_empty() || matches!(id, "." | "..") {
-        return Err(Error::new(
-            StatusCode::NOT_FOUND,
-            "bench_not_found",
-            format!("benchmark '{id}' does not exist"),
-        ));
-    }
+    bail_if!(
+        id.is_empty() || matches!(id, "." | ".."),
+        Error::new(StatusCode::NOT_FOUND, "bench_not_found", format!("benchmark '{id}' does not exist"),)
+    );
     Ok(format!("/bench/benchmarks/{}{rest}", encode(id)))
 }
 

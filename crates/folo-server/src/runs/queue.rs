@@ -237,9 +237,7 @@ impl Runs {
         let e = self.get(id)?;
         let mut st = e.lock_live()?;
         let cloud = st.file.run.config.compute.is_some();
-        if cloud && st.file.run.status.is_active() && !st.claimed {
-            return Err(followed_elsewhere(id));
-        }
+        bail_if!(cloud && st.file.run.status.is_active() && !st.claimed, followed_elsewhere(id));
         match st.file.run.status {
             RunStatus::Queued if !st.claimed => {
                 {

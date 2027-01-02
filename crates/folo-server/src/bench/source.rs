@@ -75,15 +75,14 @@ pub fn gather(
     }
 }
 
-/// `400 invalid_dataset`: a source with nothing usable.
-pub fn empty(message: impl Into<String>, hint: &str) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", message).hint(hint)
+crate::util::delegate_methods! {
+    /// `400 invalid_dataset`: a source with nothing usable.
+    pub fn empty(message: impl Into<String>, hint: &str) -> Error => Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", message).hint(hint);
 }
 
 /// Seeded Fisher-Yates shuffle of `0..n`, truncated to `max` (every prefix is a fair sample).
 pub fn sample_order(n: usize, max: usize, seed: u64) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..n).collect();
-    let mut rng = Rng::new(seed ^ 0xB3_4C_5A_3B);
+    let (mut order, mut rng) = ((0..n).collect::<Vec<_>>(), Rng::new(seed ^ 0xB3_4C_5A_3B));
     for i in (1..order.len()).rev() {
         order.swap(i, rng.below(i as u64 + 1) as usize);
     }

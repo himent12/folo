@@ -110,16 +110,10 @@ impl Api {
     }
 
     pub fn get(&self, url: &str, key: &str) -> Result<Reply> {
-        self.get_with_headers(url, key, &[], &[])
+        self.call(Method::GET, url, key, &[], None, &[])
     }
-    pub fn get_with_headers(
-        &self,
-        url: &str,
-        key: &str,
-        headers: &[(&str, &str)],
-        secrets: &[&str],
-    ) -> Result<Reply> {
-        self.call(Method::GET, url, key, headers, None, secrets)
+    pub fn get_with_headers(&self, url: &str, key: &str, h: &[(&str, &str)], s: &[&str]) -> Result<Reply> {
+        self.call(Method::GET, url, key, h, None, s)
     }
     pub fn post<B: Serialize + ?Sized>(&self, url: &str, key: &str, body: &B) -> Result<Reply> {
         self.json_call(Method::POST, url, key, &[], body, &[])
@@ -129,51 +123,45 @@ impl Api {
         url: &str,
         key: &str,
         body: &B,
-        secrets: &[&str],
+        s: &[&str],
     ) -> Result<Reply> {
-        self.json_call(Method::POST, url, key, &[], body, secrets)
+        self.json_call(Method::POST, url, key, &[], body, s)
     }
     pub fn post_with_headers<B: Serialize + ?Sized>(
         &self,
         url: &str,
         key: &str,
-        headers: &[(&str, &str)],
+        h: &[(&str, &str)],
         body: &B,
-        secrets: &[&str],
+        s: &[&str],
     ) -> Result<Reply> {
-        self.json_call(Method::POST, url, key, headers, body, secrets)
+        self.json_call(Method::POST, url, key, h, body, s)
     }
     pub fn put_with_headers<B: Serialize + ?Sized>(
         &self,
         url: &str,
         key: &str,
-        headers: &[(&str, &str)],
+        h: &[(&str, &str)],
         body: &B,
-        secrets: &[&str],
+        s: &[&str],
     ) -> Result<Reply> {
-        self.json_call(Method::PUT, url, key, headers, body, secrets)
+        self.json_call(Method::PUT, url, key, h, body, s)
     }
-    pub fn post_form(&self, url: &str, form_body: &str, secrets: &[&str]) -> Result<Reply> {
+    pub fn post_form(&self, url: &str, form_body: &str, s: &[&str]) -> Result<Reply> {
         self.call(
             Method::POST,
             url,
             "",
             &[],
             Some(("application/x-www-form-urlencoded", form_body.as_bytes())),
-            secrets,
+            s,
         )
     }
     pub fn delete(&self, url: &str, key: &str) -> Result<Reply> {
-        self.delete_with_headers(url, key, &[], &[])
+        self.call(Method::DELETE, url, key, &[], None, &[])
     }
-    pub fn delete_with_headers(
-        &self,
-        url: &str,
-        key: &str,
-        headers: &[(&str, &str)],
-        secrets: &[&str],
-    ) -> Result<Reply> {
-        self.call(Method::DELETE, url, key, headers, None, secrets)
+    pub fn delete_with_headers(&self, url: &str, key: &str, h: &[(&str, &str)], s: &[&str]) -> Result<Reply> {
+        self.call(Method::DELETE, url, key, h, None, s)
     }
 
     fn call(

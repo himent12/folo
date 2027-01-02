@@ -434,9 +434,7 @@ fn run_to_end(
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if cancel.load(Ordering::Relaxed) {
-        return Err(AgentError::Cancelled(LabelUsage::default()));
-    }
+    bail_if!(cancel.load(Ordering::Relaxed), AgentError::Cancelled(LabelUsage::default()));
     let (mut child, tree, program) = spawn_tree(&mut cmd, false)?;
     if let Some(bytes) = stdin {
         let mut pipe = child.stdin.take().expect("stdin is piped");

@@ -92,6 +92,49 @@ impl RunEntry {
         self.send(RunEvent::Log(line));
     }
 
+    fn alive(&self, st: &mut RunState, persist: bool) {
+        st.file.alive_at = Some(unix_now().floor());
+        if persist || st.alive_written.is_none_or(|t| t.elapsed() >= ALIVE_EVERY) {
+            self.persist(st);
+            st.alive_written = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn claim(&self, attempt: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.file.run.status != RunStatus::Queued || st.deleted || st.claimed || st.attempt != attempt {
+            return false;
+        }
+        st.claimed = true;
+        true
+    }
+
+    pub(crate) fn follow(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.claimed = !st.deleted;
+        st.claimed
+    }
+
+    pub(crate) fn update(&self, change: impl FnOnce(&mut Run)) {
+        let mut st = self.state.lock().unwrap();
+        change(&mut st.file.run);
+        self.persist(&st);
+    }
+
+    pub(crate) fn update_cloud(&self, change: impl FnOnce(&mut RunCloud)) {
+        let mut st = self.state.lock().unwrap();
+        let Some(cloud) = st.file.run.cloud.as_mut() else { return };
+        change(cloud);
+        let event = RunEvent::Cloud(Box::new(cloud.clone()));
+        self.persist(&st);
+        self.send(event);
+    }
+
+    pub(super) fn lock_live(&self) -> crate::error::Result<std::sync::MutexGuard<'_, RunState>> {
+        let st = self.state.lock().unwrap();
+        if st.deleted { Err(crate::error::Error::not_found("run", &self.id)) } else { Ok(st) }
+    }
+
     pub(super) fn finish_with_code(
         &self,
         st: &mut RunState,
@@ -185,29 +228,6 @@ impl RunEntry {
         }
     }
 
-    fn alive(&self, st: &mut RunState, persist: bool) {
-        st.file.alive_at = Some(unix_now().floor());
-        if persist || st.alive_written.is_none_or(|t| t.elapsed() >= ALIVE_EVERY) {
-            self.persist(st);
-            st.alive_written = Some(Instant::now());
-        }
-    }
-
-    pub(super) fn claim(&self, attempt: u64) -> bool {
-        let mut st = self.state.lock().unwrap();
-        if st.file.run.status != RunStatus::Queued || st.deleted || st.claimed || st.attempt != attempt {
-            return false;
-        }
-        st.claimed = true;
-        true
-    }
-
-    pub(crate) fn follow(&self) -> bool {
-        let mut st = self.state.lock().unwrap();
-        st.claimed = !st.deleted;
-        st.claimed
-    }
-
     pub(crate) fn execute(&self, execute: impl FnOnce() -> Ended) {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute));
         *self.measure.lock().unwrap() = None;
@@ -237,29 +257,6 @@ impl RunEntry {
             code
         };
         self.finish_with_code(&mut st, status, error, code);
-    }
-
-    pub(crate) fn update(&self, change: impl FnOnce(&mut Run)) {
-        let mut st = self.state.lock().unwrap();
-        change(&mut st.file.run);
-        self.persist(&st);
-    }
-
-    pub(crate) fn update_cloud(&self, change: impl FnOnce(&mut RunCloud)) {
-        let mut st = self.state.lock().unwrap();
-        let Some(cloud) = st.file.run.cloud.as_mut() else { return };
-        change(cloud);
-        let event = RunEvent::Cloud(Box::new(cloud.clone()));
-        self.persist(&st);
-        self.send(event);
-    }
-
-    pub(super) fn lock_live(&self) -> crate::error::Result<std::sync::MutexGuard<'_, RunState>> {
-        let st = self.state.lock().unwrap();
-        if st.deleted {
-            return Err(crate::error::Error::not_found("run", &self.id));
-        }
-        Ok(st)
     }
 }
 

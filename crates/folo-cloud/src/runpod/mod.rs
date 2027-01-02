@@ -84,9 +84,7 @@ impl RunPod {
 
     fn get_json<T: DeserializeOwned>(&self, url: &str, key: &str) -> Result<(T, Reply)> {
         let reply = self.api.get(url, key)?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply));
         Ok((reply.json()?, reply))
     }
 

@@ -6,9 +6,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use axum::http::StatusCode;
 use folo_api::{
-    RegisterWorldDataset, SyntheticWorldDataset, WorldAction, WorldActionSpace, WorldDataset,
-    WorldDatasetFormat, WorldDatasetStats, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodeSummary,
-    WorldSplits,
+    RegisterWorldDataset, SyntheticWorldDataset, WorldAction, WorldDataset, WorldDatasetFormat,
+    WorldDatasetStats, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodeSummary, WorldSplits,
 };
 use folo_data::world::{
     ActionSpace, ActionStats, DoneFlag, FrameCodec, LoadedWorldDataset, WorldDataset as DataWorldDataset,
@@ -33,91 +32,39 @@ use super::{
 const REGISTRY_FILE: &str = "datasets.json";
 const MAX_CONCURRENT_SYNTH: usize = 2;
 
-struct SynthGate {
-    active: Mutex<usize>,
-    ready: Condvar,
-    limit: usize,
-}
+struct SynthGate(Mutex<usize>, Condvar, usize);
+
+struct SynthGateGuard<'a>(&'a SynthGate);
 
 impl SynthGate {
-    fn new(limit: usize) -> Self {
-        Self { active: Mutex::new(0), ready: Condvar::new(), limit }
-    }
-
     fn acquire(&self) -> SynthGateGuard<'_> {
-        let mut active = lock_m(&self.active);
-        while *active >= self.limit {
-            active = self.ready.wait(active).unwrap_or_else(|p| p.into_inner());
+        let mut active = lock_m(&self.0);
+        while *active >= self.2 {
+            active = self.1.wait(active).unwrap_or_else(|p| p.into_inner());
         }
         *active += 1;
         SynthGateGuard(self)
     }
 }
 
-struct SynthGateGuard<'a>(&'a SynthGate);
-
 impl Drop for SynthGateGuard<'_> {
     fn drop(&mut self) {
-        let mut active = lock_m(&self.0.active);
+        let mut active = lock_m(&self.0.0);
         *active = active.saturating_sub(1);
-        self.0.ready.notify_one();
+        self.0.1.notify_one();
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RegistryFile {
     #[serde(default)]
-    datasets: Vec<DatasetRecord>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct DatasetRecord {
-    id: String,
-    name: String,
-    path: String,
-    format: WorldDatasetFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    env: Option<String>,
-    resolution: u32,
-    #[serde(default)]
-    fps: f32,
-    action_space: WorldActionSpace,
-    episodes: u64,
-    frames: u64,
-    splits: WorldSplits,
-    #[serde(default)]
-    has_rewards: bool,
-    #[serde(default)]
-    has_dones: bool,
-    created: String,
-}
-
-impl DatasetRecord {
-    fn to_api(&self, stats: Option<WorldDatasetStats>) -> WorldDataset {
-        WorldDataset {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            path: self.path.clone(),
-            format: self.format,
-            env: self.env.clone(),
-            resolution: self.resolution,
-            fps: self.fps,
-            action_space: self.action_space.clone(),
-            episodes: self.episodes,
-            frames: self.frames,
-            splits: self.splits,
-            has_rewards: self.has_rewards,
-            has_dones: self.has_dones,
-            created: self.created.clone(),
-            stats,
-        }
-    }
+    datasets: Vec<WorldDataset>,
 }
 
 /// Manages registered world datasets and caches opened handles (`records` -> `cache` lock order).
 pub struct WorldDatasets {
     root: PathBuf,
-    records: RwLock<Vec<DatasetRecord>>,
+    records: RwLock<Vec<WorldDataset>>,
     cache: Mutex<HashMap<String, Arc<LoadedWorldDataset>>>,
     synth_gate: SynthGate,
 }
@@ -125,32 +72,35 @@ pub struct WorldDatasets {
 impl WorldDatasets {
     /// Loads `<world_root>/datasets.json` if it exists.
     pub fn open(world_root: PathBuf) -> Self {
-        let reg_path = world_root.join(REGISTRY_FILE);
-        let records = crate::util::read_catalog::<RegistryFile>(&reg_path).datasets;
+        let mut records = crate::util::read_catalog::<RegistryFile>(&world_root.join(REGISTRY_FILE)).datasets;
+        records.iter_mut().for_each(|r| r.stats = None);
         Self {
             root: world_root,
             records: RwLock::new(records),
             cache: Mutex::default(),
-            synth_gate: SynthGate::new(MAX_CONCURRENT_SYNTH),
+            synth_gate: SynthGate(Mutex::new(0), Condvar::new(), MAX_CONCURRENT_SYNTH),
         }
     }
 
-    fn persist(&self, records: &[DatasetRecord]) -> Result<()> {
-        write_pretty(&self.root.join(REGISTRY_FILE), &RegistryFile { datasets: records.to_vec() })
+    crate::util::delegate_methods! {
+        fn persist(&self, records: &[WorldDataset]) -> Result<()> => write_pretty(&self.root.join(REGISTRY_FILE), &RegistryFile { datasets: records.to_vec() });
+        /// Lists all registered world datasets, oldest first, without `stats`.
+        pub fn list(&self) -> Result<Vec<WorldDataset>> => Ok(read_rw(&self.records).clone());
+        pub(crate) fn open_dataset(&self, id: &str) -> Result<(WorldDataset, Arc<LoadedWorldDataset>)> => self.open_loaded(id);
     }
 
-    /// Lists all registered world datasets, oldest first, without `stats`.
-    pub fn list(&self) -> Result<Vec<WorldDataset>> {
-        Ok(read_rw(&self.records).iter().map(|r| r.to_api(None)).collect())
+    /// Returns one world dataset with freshly computed stats.
+    pub fn get(&self, id: &str) -> Result<WorldDataset> {
+        let (rec, loaded) = self.open_loaded(id)?;
+        Ok(WorldDataset { stats: Some(build_api_stats(&loaded)?), ..rec })
     }
 
     /// Registers an existing world dataset directory (or `world.yaml` file) on disk.
     pub fn register(&self, req: RegisterWorldDataset) -> Result<WorldDataset> {
-        if req.format == WorldDatasetFormat::Unknown {
-            return Err(err_unknown_format(
-                "unknown world dataset format (expected `auto`, `packed`, or `frames`)",
-            ));
-        }
+        bail_if!(
+            req.format == WorldDatasetFormat::Unknown,
+            err_unknown_format("unknown world dataset format (expected `auto`, `packed`, or `frames`)",)
+        );
         let loaded = open_world_checked(Path::new(&requested_path(&req.path)?), req.format)?;
         let stats = build_api_stats(&loaded)?;
         let name = trimmed(req.name.as_deref())
@@ -204,7 +154,7 @@ impl WorldDatasets {
         let id = unique_id("wds", fnv1a(canon.as_bytes()) ^ unix_now().to_bits(), |cand| {
             recs.iter().any(|r| r.id == cand)
         });
-        let rec = DatasetRecord {
+        let rec = WorldDataset {
             id: id.clone(),
             name,
             path: canon,
@@ -219,6 +169,7 @@ impl WorldDatasets {
             has_rewards: loaded.manifest.has_rewards,
             has_dones: loaded.manifest.has_dones,
             created: rfc3339(unix_now()),
+            stats: None,
         };
         recs.push(rec.clone());
         if let Err(e) = self.persist(&recs) {
@@ -226,13 +177,7 @@ impl WorldDatasets {
             return Err(e);
         }
         lock_m(&self.cache).insert(id, Arc::new(loaded.clone()));
-        Ok(rec.to_api(Some(stats)))
-    }
-
-    /// Returns one world dataset with freshly computed stats.
-    pub fn get(&self, id: &str) -> Result<WorldDataset> {
-        let (rec, loaded) = self.open_loaded(id)?;
-        Ok(rec.to_api(Some(build_api_stats(&loaded)?)))
+        Ok(WorldDataset { stats: Some(stats), ..rec })
     }
 
     /// Unregisters a world dataset (does not delete external user folders).
@@ -296,16 +241,9 @@ impl WorldDatasets {
     pub fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> Result<ImageData> {
         let (_, loaded) = self.open_loaded(id)?;
         let (ds, ep_idx) = find_episode(&loaded, id, episode_id)?;
-        if (frame as usize) >= ds.episode_len(ep_idx) {
-            return Err(err_episode_not_found(id, episode_id));
-        }
+        bail_if!((frame as usize) >= ds.episode_len(ep_idx), err_episode_not_found(id, episode_id));
         let img = ds.get_frame(ep_idx, frame as usize).map_err(|e| data_error(e, id))?;
         Ok(ImageData { content_type: "image/png", bytes: encode_png(&img)?, immutable: true })
-    }
-
-    pub(crate) fn open_dataset(&self, id: &str) -> Result<(WorldDataset, Arc<LoadedWorldDataset>)> {
-        let (rec, loaded) = self.open_loaded(id)?;
-        Ok((rec.to_api(None), loaded))
     }
 
     pub(crate) fn find_matching_action_space(
@@ -324,7 +262,7 @@ impl WorldDatasets {
         Ok(None)
     }
 
-    fn open_loaded(&self, id: &str) -> Result<(DatasetRecord, Arc<LoadedWorldDataset>)> {
+    fn open_loaded(&self, id: &str) -> Result<(WorldDataset, Arc<LoadedWorldDataset>)> {
         let rec = {
             let recs = read_rw(&self.records);
             let rec = recs.iter().find(|r| r.id == id).cloned().ok_or_else(|| err_dataset_not_found(id))?;
@@ -373,14 +311,11 @@ pub(crate) fn open_world_checked(path: &Path, expected: WorldDatasetFormat) -> R
     for sp in [&loaded.train, &loaded.val, &loaded.test] {
         for i in 0..sp.len() {
             let ep_id = sp.episode_id(i);
-            if ep_id.is_empty() {
-                return Err(err_invalid_dataset("world dataset contains an empty episode id"));
-            }
-            if !seen_eps.insert(ep_id) {
-                return Err(err_invalid_dataset(format!(
-                    "world dataset contains duplicate episode id '{ep_id}'"
-                )));
-            }
+            bail_if!(ep_id.is_empty(), err_invalid_dataset("world dataset contains an empty episode id"));
+            bail_if!(
+                !seen_eps.insert(ep_id),
+                err_invalid_dataset(format!("world dataset contains duplicate episode id '{ep_id}'"))
+            );
         }
     }
     Ok(loaded)
@@ -393,9 +328,7 @@ fn canon_within(
     escape_msg: &str,
 ) -> Result<PathBuf> {
     let canon = std::fs::canonicalize(path).map_err(|e| err_invalid_dataset(resolve_err(e)))?;
-    if !canon.starts_with(canon_root) {
-        return Err(err_invalid_dataset(escape_msg));
-    }
+    bail_if!(!canon.starts_with(canon_root), err_invalid_dataset(escape_msg));
     Ok(canon)
 }
 
@@ -416,9 +349,7 @@ fn validate_manifest_containment(root: &Path, manifest_path: &Path, manifest: &W
 
 fn validate_split_path(canon_root: &Path, root: &Path, raw: &str) -> Result<()> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(err_invalid_dataset("world.yaml split entry must not be empty"));
-    }
+    bail_if!(trimmed.is_empty(), err_invalid_dataset("world.yaml split entry must not be empty"));
     let p = Path::new(trimmed);
     if p.is_absolute()
         || trimmed.starts_with(['/', '\\'])

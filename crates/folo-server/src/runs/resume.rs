@@ -11,13 +11,39 @@ use folo_vision::train::open_checkpoint;
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::store::AutoBatchOptions;
-use crate::util::{parse_rfc3339, unix_now};
+use crate::util::{delegate_methods, ensure, parse_rfc3339, unix_now};
 
 use super::entry::status_event;
 use super::{RunEntry, RunState, Runs, add_paused, best_from_ckpt, mark_resume, merge_best};
 
-fn invalid_body(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body", msg)
+delegate_methods! {
+    fn invalid_body(msg: impl Into<String>) -> Error => Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body", msg);
+}
+
+fn resumable(st: &RunState, id: &str) -> Result<()> {
+    ensure(!st.deleted, || Error::not_found("run", id))?;
+    ensure(!st.file.run.status.is_active() && !st.claimed, || {
+        Error::conflict("run_active", format!("run '{id}' is still active"))
+    })?;
+    ensure(st.file.run.status != RunStatus::Completed, || {
+        Error::conflict("run_not_resumable", format!("run '{id}' already completed"))
+            .hint("start a new run with `weights` set to its model to train further")
+    })
+}
+
+fn remove_samples_after(run_dir: &Path, resume_epoch: u32) {
+    if let Ok(entries) = std::fs::read_dir(run_dir.join("samples")) {
+        for path in entries.flatten().map(|e| e.path()) {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("epoch_")?.strip_suffix(".json")?.parse::<u32>().ok())
+                .is_some_and(|e| e > resume_epoch)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 /// Result of validating a full training checkpoint for continuation or cloud preemption auto-resume.
@@ -294,34 +320,6 @@ impl Runs {
             },
         );
         Ok((run, attempt))
-    }
-}
-
-fn resumable(st: &RunState, id: &str) -> Result<()> {
-    if st.deleted {
-        return Err(Error::not_found("run", id));
-    }
-    if st.file.run.status.is_active() || st.claimed {
-        return Err(Error::conflict("run_active", format!("run '{id}' is still active")));
-    }
-    if st.file.run.status == RunStatus::Completed {
-        return Err(Error::conflict("run_not_resumable", format!("run '{id}' already completed"))
-            .hint("start a new run with `weights` set to its model to train further"));
-    }
-    Ok(())
-}
-
-fn remove_samples_after(run_dir: &Path, resume_epoch: u32) {
-    let Ok(entries) = std::fs::read_dir(run_dir.join("samples")) else { return };
-    for path in entries.flatten().map(|e| e.path()) {
-        if let Some(epoch) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix("epoch_")?.strip_suffix(".json")?.parse::<u32>().ok())
-            && epoch > resume_epoch
-        {
-            let _ = std::fs::remove_file(&path);
-        }
     }
 }
 

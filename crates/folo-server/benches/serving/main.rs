@@ -22,37 +22,22 @@ use folo_test_support::TestDir;
 
 fn main() {
     let only: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
-    let run = |name: &str| only.is_empty() || only.iter().any(|o| o == name);
     println!("folo-server serving bench (release: {})", !cfg!(debug_assertions));
-    if run("sse") {
-        sse();
-    }
-    if run("predict") {
-        predict();
-    }
-    if run("json") {
-        json();
-    }
-    if run("images") {
-        images();
-    }
-    if run("recheck") {
-        recheck();
-    }
-    if run("logs") {
-        history::logs();
-    }
-    if run("metrics") {
-        history::metrics();
-    }
-    if run("thumbs") {
-        files::thumbs();
-    }
-    if run("label") {
-        files::label();
-    }
-    if run("upload") {
-        files::upload();
+    for (name, f) in [
+        ("sse", sse as fn()),
+        ("predict", predict),
+        ("json", json),
+        ("images", images),
+        ("recheck", recheck),
+        ("logs", history::logs),
+        ("metrics", history::metrics),
+        ("thumbs", files::thumbs),
+        ("label", files::label),
+        ("upload", files::upload),
+    ] {
+        if only.is_empty() || only.iter().any(|o| o == name) {
+            f();
+        }
     }
 }
 

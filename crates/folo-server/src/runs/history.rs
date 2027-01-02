@@ -11,7 +11,7 @@ use crate::error::Result;
 use crate::store::{
     LogsQuery, MetricsQuery, RunSseStream, RunSseSubscription, SseFrame, Subscription, weak_status_resync,
 };
-use crate::util::{lock_m, parse_rfc3339, rfc3339, unix_now};
+use crate::util::{delegate_methods, lock_m, parse_rfc3339, rfc3339, unix_now};
 
 use super::entry::{model_metrics, status_event};
 use super::follow::{Follow, trim_line};
@@ -193,6 +193,17 @@ impl Runs {
         Ok(Subscription { initial: status_event(&st.file.run), events: e.tx.subscribe() })
     }
 
+    /// Reads the log lines selected by `q` for run `id`.
+    pub fn logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs> {
+        let e = self.get(id)?;
+        drop(e.lock_live()?);
+        let logs = logs::read_logs(&e.log_index, &e.dir.join("log.jsonl"), q);
+        if logs.total == 0 {
+            drop(e.lock_live()?);
+        }
+        Ok(logs)
+    }
+
     /// Subscribes to pre-serialized SSE frames with weak resync recovery for run `id`.
     pub fn subscribe_sse(&self, id: &str) -> Result<RunSseSubscription> {
         let e = self.get(id)?;
@@ -225,17 +236,6 @@ impl Runs {
                 return Ok(m);
             }
         }
-    }
-
-    /// Reads the log lines selected by `q` for run `id`.
-    pub fn logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs> {
-        let e = self.get(id)?;
-        drop(e.lock_live()?);
-        let logs = logs::read_logs(&e.log_index, &e.dir.join("log.jsonl"), q);
-        if logs.total == 0 {
-            drop(e.lock_live()?);
-        }
-        Ok(logs)
     }
 }
 
@@ -275,9 +275,8 @@ fn last_trained(file: &RunFile, dir: &Path) -> Option<f64> {
     Some(at.clamp(started, unix_now().floor().max(started)))
 }
 
-pub(super) fn read_metrics(path: &Path) -> RunMetrics {
-    let mut cache = MetricsCache::default();
-    cache.read_select(path, 0, false, &[], &MetricsQuery::default())
+delegate_methods! {
+    pub(super) fn read_metrics(path: &Path) -> RunMetrics => MetricsCache::default().read_select(path, 0, false, &[], &MetricsQuery::default());
 }
 
 #[cfg(test)]

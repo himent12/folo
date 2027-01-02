@@ -336,9 +336,7 @@ mod tests {
             epoch: usize,
             go_on: &mut dyn FnMut(usize) -> bool,
         ) -> folo_vision::Result<Option<Epoch>> {
-            if epoch == self.fails {
-                return Err(folo_vision::Error::Failed("the loss is not finite".into()));
-            }
+            bail_if!(epoch == self.fails, folo_vision::Error::Failed("the loss is not finite".into()));
             if !(go_on(1) && go_on(2)) {
                 return Ok(None);
             }

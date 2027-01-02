@@ -33,22 +33,26 @@ const POLL_SERVER: Duration = Duration::from_millis(250);
 /// Dispatches `folo rl <subcommand>`.
 pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
     let conn = (args.server, args.data_dir, args.token, args.tls_ca);
+    macro_rules! list_cmd {
+        ($ty:ident, $field:ident, $path:literal, $local:expr, $printer:path) => {{
+            let $field = open(&conn, None)?.call(|c| Ok(c.get::<$ty>($path)?.$field), $local)?;
+            let res = $ty { $field };
+            out.record(&res);
+            $printer(&res.$field, out);
+        }};
+    }
     match args.command {
         RlCommand::Agents => {
-            let agents = open(&conn, None)?
-                .call(|c| Ok(c.get::<LabelAgentList>("/rl/agents")?.agents), |s, rl| rl.list_agents(s))?;
-            let res = LabelAgentList { agents };
-            out.record(&res);
-            print::agents(&res.agents, out);
+            list_cmd!(LabelAgentList, agents, "/rl/agents", |s, rl| rl.list_agents(s), print::agents)
         }
         RlCommand::BaseModels => {
-            let models = open(&conn, None)?.call(
-                |c| Ok(c.get::<RlBaseModelList>("/rl/base-models")?.models),
+            list_cmd!(
+                RlBaseModelList,
+                models,
+                "/rl/base-models",
                 |s, rl| rl.list_base_models(s),
-            )?;
-            let res = RlBaseModelList { models };
-            out.record(&res);
-            print::base_models(&res.models, out);
+                print::base_models
+            )
         }
         RlCommand::Register(a) => {
             let backend = open(&conn, None)?;
@@ -91,24 +95,14 @@ pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
         }
         RlCommand::Generate(a) => generate(&conn, a, out)?,
         RlCommand::Train(a) => train(&conn, a, out)?,
-        RlCommand::Runs => {
-            let runs = open(&conn, None)?
-                .call(|c| Ok(c.get::<RlRunList>("/rl/runs")?.runs), |_, rl| rl.list_runs())?;
-            let res = RlRunList { runs };
-            out.record(&res);
-            print::runs(&res.runs, out);
-        }
+        RlCommand::Runs => list_cmd!(RlRunList, runs, "/rl/runs", |_, rl| rl.list_runs(), print::runs),
         RlCommand::Stop(a) => {
             let run = open(&conn, None)?.stop_run(&a.id)?;
             out.record(&run);
             out.human(format!("{}: {} ({})", run.id, run.status.as_str(), run.name));
         }
         RlCommand::Policies => {
-            let policies = open(&conn, None)?
-                .call(|c| Ok(c.get::<RlPolicyList>("/rl/policies")?.policies), |_, rl| rl.list_policies())?;
-            let res = RlPolicyList { policies };
-            out.record(&res);
-            print::policies(&res.policies, out);
+            list_cmd!(RlPolicyList, policies, "/rl/policies", |_, rl| rl.list_policies(), print::policies)
         }
     }
     Ok(())
@@ -247,12 +241,11 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
     let backend = open(conn, Some(&a.device))?;
     let in_process = !backend.is_remote();
     let want_wait = if a.no_wait { false } else { a.wait.unwrap_or(true) };
-    if in_process && !want_wait {
-        return Err(usage(
-            "--no-wait / --wait=false requires a running `folo serve` (--server or owning --data-dir)",
-        )
-        .hint("omit --no-wait to run in this process, or start `folo serve` and pass --server <URL>"));
-    }
+    bail_if!(
+        in_process && !want_wait,
+        usage("--no-wait / --wait=false requires a running `folo serve` (--server or owning --data-dir)",)
+            .hint("omit --no-wait to run in this process, or start `folo serve` and pass --server <URL>")
+    );
 
     let base_model_id = resolve_base_model(&backend, &a.base)?;
     let mut env_ids: Vec<String> =
@@ -380,12 +373,10 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
 
     record_event(&final_run, "finished", out);
     print::run_finished(&final_run, out);
-    if final_run.status == RlRunStatus::Failed {
-        return Err(rt_err(
-            "training_failed",
-            final_run.error.unwrap_or_else(|| "RL training run failed".into()),
-        ));
-    }
+    bail_if!(
+        final_run.status == RlRunStatus::Failed,
+        rt_err("training_failed", final_run.error.unwrap_or_else(|| "RL training run failed".into()),)
+    );
     Ok(())
 }
 
@@ -418,9 +409,7 @@ fn validate_train_args(a: &RlTrainArgs) -> Result<(), CliError> {
 
 fn resolve_base_model(backend: &RlBackend, base: &str) -> Result<String, CliError> {
     let trimmed = base.trim();
-    if trimmed.is_empty() {
-        return Err(usage("--base must not be empty"));
-    }
+    bail_if!(trimmed.is_empty(), usage("--base must not be empty"));
     let p = Path::new(trimmed);
     if p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("folo")) {
         let path = normalize_path(p, backend.is_remote())?;
@@ -461,8 +450,7 @@ mod tests {
             argv.extend_from_slice(&["--server", "http://127.0.0.1:9"]);
             let Command::Rl(cmd) = Cli::try_parse_from(argv).unwrap().command else { panic!() };
             let err = run(cmd, Out { json: true }).unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{args:?}");
-            assert!(err.message.contains(needle), "{args:?}: {}", err.message);
+            crate::test_util::assert_err(&err, ExitCode::Usage, "usage", needle);
         };
         for bad in ["0", "13"] {
             check(&["generate", "--agent", "codex", "--base", "omni:om_1", "--count", bad], "--count");

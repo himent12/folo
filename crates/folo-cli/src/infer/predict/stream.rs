@@ -261,9 +261,7 @@ fn run_stream_with_sink(
                         break;
                     }
                     Err(e) => {
-                        if imgs.is_empty() {
-                            return Err(e);
-                        }
+                        bail_if!(imgs.is_empty(), e);
                         pending_fatal_err = Some(e);
                         break;
                     }
@@ -384,12 +382,11 @@ fn run_stream_with_sink(
                     }
                     files.record(&mut rec);
                     view.record(&mut rec);
-                    if tracks.is_some() {
-                        rec["frame_index"] = json!(frame_num);
-                        if args.reset_tags || multi_source {
-                            rec["clip_index"] = json!(clip_index);
-                        }
-                    }
+                    json_set!(
+                        rec,
+                        if tracks.is_some() => "frame_index": frame_num,
+                        if tracks.is_some() && (args.reset_tags || multi_source) => "clip_index": clip_index,
+                    );
                     emit(rec)?;
                 } else {
                     let summary = box_summary(&p, tracks.as_deref(), classes);
@@ -412,12 +409,7 @@ fn run_stream_with_sink(
                 return Err(err);
             }
 
-            if stopped_early {
-                break 'sources;
-            }
-            if let Some(limit) = max_frames
-                && frames_processed >= limit
-            {
+            if stopped_early || max_frames.is_some_and(|limit| frames_processed >= limit) {
                 break 'sources;
             }
             if source_eof && carry_over.is_none() {
@@ -449,15 +441,12 @@ fn run_stream_with_sink(
         "tracks": track_counter.total, "stopped_early": stopped_early,
         "stop_reason": stop_reason, "vid_stride": vid_stride,
     });
-    if multi_source {
-        extra["sources"] = json!(source_labels);
-    }
-    if notes.newest_only {
-        extra["dropped"] = json!(dropped);
-    }
-    if let Some(limit) = max_frames {
-        extra["max_frames"] = json!(limit);
-    }
+    json_set!(
+        extra,
+        if multi_source => "sources": source_labels,
+        if notes.newest_only => "dropped": dropped,
+        if let Some(limit) = max_frames => "max_frames": limit,
+    );
     let done_rec = session.build_done_record(
         args,
         mean,
@@ -552,7 +541,8 @@ mod tests {
         m.set_classes(vec!["a".into(), "b".into()]).unwrap();
         m.set_imgsz(32);
         m.save(&model_path).unwrap();
-        let Command::Predict(args) = Cli::try_parse_from([
+        let out_dir = dir.join("out");
+        let argv = [
             "folo",
             "predict",
             "--model",
@@ -562,13 +552,9 @@ mod tests {
             "--device",
             "cpu",
             "--save",
-            dir.join("out").to_str().unwrap(),
-        ])
-        .unwrap()
-        .command
-        else {
-            unreachable!()
-        };
+            out_dir.to_str().unwrap(),
+        ];
+        let Command::Predict(args) = Cli::try_parse_from(argv).unwrap().command else { unreachable!() };
         (dir, args)
     }
 

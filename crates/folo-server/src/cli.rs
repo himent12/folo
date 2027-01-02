@@ -34,6 +34,98 @@ crate::util::delegate_methods! {
     fn refresh_cli(cmd: CliCommand) -> CliCommand => CliCommand { cli: shell_join(&cmd.argv), ..cmd };
     /// `argv` as one command line, quoted for PowerShell (as Studio shows commands).
     pub fn shell_join(argv: &[String]) -> String => argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+    fn recorded_train(run_dir: &std::path::Path) -> Option<Value> => Some(recorded(run_dir)?.0);
+}
+
+/// Refuses (`invalid_config`) the command of a config whose optimizer this build does not know
+/// ([`Optimizer::Unknown`]: a run made by a newer FOLO).
+pub fn check_optimizer(config: &TrainConfig) -> crate::error::Result<()> {
+    crate::util::ensure(config.optimizer != Optimizer::Unknown, || {
+        crate::error::Error::invalid_config("this run's optimizer is unknown to this server (made by a newer FOLO): no folo train command here repeats it")
+            .hint("use the CLI of the FOLO version that made the run, or start a new run with --optimizer auto, sgd, adamw or musgd")
+    })
+}
+
+/// Refuses (`invalid_config`) the command of a LoRA run without `--weights`: LoRA adapts a pretrained model, and the
+/// server does not know which one a continued checkpoint started from.
+fn check_lora(cmd: &CliCommand) -> crate::error::Result<()> {
+    crate::util::ensure(
+        !cmd.argv.windows(2).any(|w| w[0] == "--set" && w[1].starts_with("lora_rank="))
+            || starts_from_weights(cmd),
+        || {
+            crate::error::Error::invalid_config("this run continued a LoRA checkpoint, and this server does not know its pretrained weights: no folo train command here repeats it")
+            .hint("run folo train with --weights <the original weights> and the run's lora_* settings, or continue the checkpoint again")
+        },
+    )
+}
+
+/// `cmd` with `--set warmup_floor=N` when the run trained with another floor than a new run takes.
+pub fn with_warmup_floor(cmd: CliCommand, floor: Option<u64>) -> CliCommand {
+    let mut cmd = cmd;
+    if let Some(f) = floor
+        && f != folo_vision::TrainConfig::default().warmup_floor
+    {
+        push_set(&mut cmd, "warmup_floor", f);
+        return refresh_cli(cmd);
+    }
+    cmd
+}
+
+/// `cmd` with `--set ema_run_fraction=F` when the command starts from weights (`--weights`) and differs from default.
+pub fn with_ema_run_fraction(cmd: CliCommand, fraction: Option<f64>) -> CliCommand {
+    let mut cmd = cmd;
+    if let Some(f) = fraction
+        && starts_from_weights(&cmd)
+        && f != folo_vision::TrainConfig::default().ema_run_fraction
+    {
+        push_set(&mut cmd, "ema_run_fraction", f);
+        return refresh_cli(cmd);
+    }
+    cmd
+}
+
+/// The MuSGD step weights a run's config records (`musgd.muon`, `musgd.sgd`).
+pub fn recorded_musgd_weights(run_dir: &std::path::Path) -> Option<folo_nn::optim::MuSgdWeights> {
+    let (train, d) = (recorded_train(run_dir)?, folo_nn::optim::MuSgdWeights::default());
+    let w = |k: &str, def: f64| {
+        train.get("musgd").and_then(|m| m.get(k)).and_then(serde_json::Value::as_f64).unwrap_or(def)
+    };
+    Some(folo_nn::optim::MuSgdWeights { muon: w("muon", d.muon), sgd: w("sgd", d.sgd) })
+}
+
+/// The recorded `classes` as the value of `--classes`. `None` when only the JSON list of `--set` can hold them, such as
+/// a name with a comma. A list that starts with `-` has to be attached with `=`.
+fn class_list(classes: &Value) -> Option<String> {
+    let names = classes.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+    let list = names.join(",");
+    (list.split(',').count() == names.len()).then_some(list)
+}
+
+/// Auto-batch sizing recorded in a run's `config.json` / checkpoint (`auto_batch`, `auto_batch_target`).
+pub fn recorded_auto_batch(run_dir: &std::path::Path) -> Option<crate::store::AutoBatchOptions> {
+    let train = recorded_train(run_dir)?;
+    train.get("auto_batch").and_then(serde_json::Value::as_bool).unwrap_or(false).then(|| {
+        crate::store::AutoBatchOptions {
+            enabled: true,
+            target_utilization: train.get("auto_batch_target").and_then(serde_json::Value::as_f64),
+        }
+    })
+}
+
+fn quote(a: &str) -> String {
+    if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=".contains(c)) {
+        return a.to_string();
+    }
+    let mut q = String::with_capacity(a.len() + 2);
+    q.push('\'');
+    for c in a.chars() {
+        q.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            q.push(c);
+        }
+    }
+    q.push('\'');
+    q
 }
 
 /// The command that repeats the run in `run_dir`, which was started with `config`: [`train_command`] with the settings
@@ -273,35 +365,6 @@ pub(crate) fn with_swarm_options(
     Ok(cmd)
 }
 
-/// Refuses (`invalid_config`) the command of a config whose optimizer this build does not know
-/// ([`Optimizer::Unknown`]: a run made by a newer FOLO).
-pub fn check_optimizer(config: &TrainConfig) -> crate::error::Result<()> {
-    if config.optimizer != Optimizer::Unknown {
-        return Ok(());
-    }
-    Err(crate::error::Error::invalid_config(
-        "this run's optimizer is unknown to this server (made by a newer FOLO): no folo train command here repeats it",
-    )
-    .hint("use the CLI of the FOLO version that made the run, or start a new run with --optimizer auto, sgd, adamw or musgd"))
-}
-
-/// Refuses (`invalid_config`) the command of a LoRA run without `--weights`: LoRA adapts a pretrained model, and the
-/// server does not know which one a continued checkpoint started from.
-fn check_lora(cmd: &CliCommand) -> crate::error::Result<()> {
-    let lora = cmd.argv.windows(2).any(|w| w[0] == "--set" && w[1].starts_with("lora_rank="));
-    if !lora || starts_from_weights(cmd) {
-        return Ok(());
-    }
-    Err(crate::error::Error::invalid_config(
-        "this run continued a LoRA checkpoint, and this server does not know its pretrained weights: no folo train command here repeats it",
-    )
-    .hint("run folo train with --weights <the original weights> and the run's lora_* settings, or continue the checkpoint again"))
-}
-
-fn recorded_train(run_dir: &std::path::Path) -> Option<Value> {
-    Some(recorded(run_dir)?.0)
-}
-
 /// The settings a run trained with, and the weights files it loaded if it recorded them.
 fn recorded(run_dir: &std::path::Path) -> Option<(Value, Option<SourceFiles>)> {
     let sources = |v: &Value| serde_json::from_value(v.get(SOURCES_KEY)?.clone()).ok();
@@ -338,39 +401,6 @@ pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u3
         return refresh_cli(cmd);
     }
     cmd
-}
-
-/// `cmd` with `--set warmup_floor=N` when the run trained with another floor than a new run takes.
-pub fn with_warmup_floor(mut cmd: CliCommand, floor: Option<u64>) -> CliCommand {
-    if let Some(f) = floor
-        && f != folo_vision::TrainConfig::default().warmup_floor
-    {
-        push_set(&mut cmd, "warmup_floor", f);
-        return refresh_cli(cmd);
-    }
-    cmd
-}
-
-/// `cmd` with `--set ema_run_fraction=F` when the command starts from weights (`--weights`) and differs from default.
-pub fn with_ema_run_fraction(mut cmd: CliCommand, fraction: Option<f64>) -> CliCommand {
-    if let Some(f) = fraction
-        && starts_from_weights(&cmd)
-        && f != folo_vision::TrainConfig::default().ema_run_fraction
-    {
-        push_set(&mut cmd, "ema_run_fraction", f);
-        return refresh_cli(cmd);
-    }
-    cmd
-}
-
-/// The MuSGD step weights a run's config records (`musgd.muon`, `musgd.sgd`).
-pub fn recorded_musgd_weights(run_dir: &std::path::Path) -> Option<folo_nn::optim::MuSgdWeights> {
-    let train = recorded_train(run_dir)?;
-    let d = folo_nn::optim::MuSgdWeights::default();
-    let w = |k: &str, def: f64| {
-        train.get("musgd").and_then(|m| m.get(k)).and_then(serde_json::Value::as_f64).unwrap_or(def)
-    };
-    Some(folo_nn::optim::MuSgdWeights { muon: w("muon", d.muon), sgd: w("sgd", d.sgd) })
 }
 
 /// `cmd` with `--set auto_rule=4` for an `auto` run under rule 5+ that trained as a transfer run
@@ -533,14 +563,6 @@ fn changed_settings(parent: &str, run: &Value, new: &Value, changed: &mut Vec<(S
     }
 }
 
-/// The recorded `classes` as the value of `--classes`. `None` when only the JSON list of `--set` can hold them, such as
-/// a name with a comma. A list that starts with `-` has to be attached with `=`.
-fn class_list(classes: &Value) -> Option<String> {
-    let names = classes.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
-    let list = names.join(",");
-    (list.split(',').count() == names.len()).then_some(list)
-}
-
 /// `cmd` with `--set` for each setting recorded in `run_dir` that a new run with `(config, arch)` would not take
 /// (`docs/MODEL.md` §11.5). It compares the whole configs, so it also covers settings added later.
 pub fn with_recorded_v2_recipe(
@@ -617,17 +639,6 @@ pub fn with_recorded_v2_recipe(
     refresh_cli(cmd)
 }
 
-/// Auto-batch sizing recorded in a run's `config.json` / checkpoint (`auto_batch`, `auto_batch_target`).
-pub fn recorded_auto_batch(run_dir: &std::path::Path) -> Option<crate::store::AutoBatchOptions> {
-    let train = recorded_train(run_dir)?;
-    train.get("auto_batch").and_then(serde_json::Value::as_bool).unwrap_or(false).then(|| {
-        crate::store::AutoBatchOptions {
-            enabled: true,
-            target_utilization: train.get("auto_batch_target").and_then(serde_json::Value::as_f64),
-        }
-    })
-}
-
 /// `cmd` with auto-batch flags (`--batch auto` or `--set auto_batch=true`, plus `--auto-batch-target`).
 pub fn with_auto_batch(
     mut cmd: CliCommand,
@@ -653,22 +664,6 @@ pub fn with_auto_batch(
     }
     cmd.cli = shell_join(&cmd.argv);
     cmd
-}
-
-fn quote(a: &str) -> String {
-    if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=".contains(c)) {
-        return a.to_string();
-    }
-    let mut q = String::with_capacity(a.len() + 2);
-    q.push('\'');
-    for c in a.chars() {
-        q.push(c);
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            q.push(c);
-        }
-    }
-    q.push('\'');
-    q
 }
 
 #[cfg(test)]

@@ -546,13 +546,10 @@ impl Confinement {
             let page =
                 store.list_issues(id, &IssueQuery { offset, limit: WALK_PAGE, ..Default::default() })?;
             for i in &page.issues {
-                if i.message.contains(folo_data::guard::DENIED) {
-                    return Err(wrap(Error::new(
-                        StatusCode::FORBIDDEN,
-                        "path_outside_data_dir",
-                        i.message.clone(),
-                    )));
-                }
+                bail_if!(
+                    i.message.contains(folo_data::guard::DENIED),
+                    wrap(Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", i.message.clone(),))
+                );
                 if !i.file.is_empty() {
                     self.policy.check_path_if_present(&resolve_under(&base, &i.file)).map_err(wrap)?;
                 }

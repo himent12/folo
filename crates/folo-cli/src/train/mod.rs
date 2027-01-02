@@ -215,9 +215,7 @@ pub(crate) fn check_run_name(raw: &str) -> Result<String, CliError> {
             format!("--name `{raw}` must be a single folder name without path separators, `.`, or `..`"),
         ),
     ] {
-        if bad_cond {
-            return Err(bad(msg));
-        }
+        bail_if!(bad_cond, bad(msg));
     }
     #[cfg(windows)]
     for (bad_cond, msg) in [
@@ -231,9 +229,7 @@ pub(crate) fn check_run_name(raw: &str) -> Result<String, CliError> {
             format!("--name `{raw}` uses the reserved Windows device name NUL"),
         ),
     ] {
-        if bad_cond {
-            return Err(bad(msg));
-        }
+        bail_if!(bad_cond, bad(msg));
     }
     Ok(raw.to_string())
 }
@@ -292,12 +288,11 @@ fn start(
     finalize_distill_after_sets(&mut cfg, prev_teacher.as_deref(), teacher_count, false)?;
     if let Some(target) = args.auto_batch_target {
         check_auto_batch_target(target)?;
-        if !cfg.auto_batch {
-            return Err(invalid_config(
-                "--auto-batch-target requires `--batch auto` (or `--set auto_batch=true`)",
-            )
-            .hint("pass `--batch auto` alongside `--auto-batch-target`"));
-        }
+        invalid_if!(
+            !cfg.auto_batch,
+            "--auto-batch-target requires `--batch auto` (or `--set auto_batch=true`)";
+            hint: "pass `--batch auto` alongside `--auto-batch-target`"
+        );
     }
     if let Some(devs) = init_all_gpus(&cfg.device, init_devices) {
         cfg.device = folo_vision::train::format_device_list(devs);
@@ -439,13 +434,11 @@ pub(super) fn resolve_vfm_dir_setting(spec: &str) -> Result<String, CliError> {
         folo_data::VfmStore::parse_spec(spec).map_err(|e| invalid_config(format!("--vfm-dir: {e}")))?;
     let mut out = Vec::with_capacity(dirs.len());
     for dir in dirs {
-        if !dir.is_dir() {
-            return Err(invalid_config(format!(
-                "--vfm-dir {} does not exist or is not a directory",
-                json::path(&dir)
-            ))
-            .hint("pass a .fvfm directory containing meta.json and features.bin (or a comma-separated list of directories)"));
-        }
+        invalid_if!(
+            !dir.is_dir(),
+            format!("--vfm-dir {} does not exist or is not a directory", json::path(&dir));
+            hint: "pass a .fvfm directory containing meta.json and features.bin (or a comma-separated list of directories)"
+        );
         out.push(absolute(&dir.to_string_lossy()));
     }
     Ok(folo_data::VfmStore::format_spec(&out))

@@ -14,8 +14,8 @@ use crate::throughput::{Throughput, TrainKey, TrainSample};
 use super::{DatasetRef, EpochHold, HoldHook, Measure, RunEntry, data_format};
 
 impl Measure {
-    fn mosaic_in(&self, e: u32) -> bool {
-        self.mosaic && e + self.close_mosaic_epochs <= self.epochs
+    crate::util::delegate_methods! {
+        fn mosaic_in(&self, e: u32) -> bool => self.mosaic && e + self.close_mosaic_epochs <= self.epochs;
     }
 
     pub(super) fn epoch(&mut self, e: &Epoch) {
@@ -138,9 +138,7 @@ pub(crate) fn pack_digest(
     }
     impl std::io::Write for Tee<'_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if (self.stopped)() {
-                return Err(std::io::Error::other("dataset verification stopped"));
-            }
+            bail_if!((self.stopped)(), std::io::Error::other("dataset verification stopped"));
             self.out.write_all(bytes)?;
             self.hash.update(bytes);
             Ok(bytes.len())
@@ -164,8 +162,7 @@ pub(crate) fn hybrid_trainer(
     digest: [u8; 32],
 ) -> std::result::Result<Trainer, (String, String)> {
     let mut config = e.run().config;
-    config.compute = None;
-    config.device = device.into();
+    (config.compute, config.device) = (None, device.into());
     build(
         e,
         &config,
@@ -204,9 +201,7 @@ fn build(
     let format = opts.format;
     let ds = folo_data::open_with(Path::new(&dataset.path), &opts)
         .map_err(|err| ("data_error".to_string(), format!("opening the dataset {}: {err}", dataset.path)))?;
-    if ds.train.is_empty() {
-        return Err(("invalid_dataset".into(), "the dataset has no training images".into()));
-    }
+    bail_if!(ds.train.is_empty(), ("invalid_dataset".into(), "the dataset has no training images".into()));
     if let Some(expected) = hybrid_digest {
         let actual =
             pack_digest(&ds, &mut std::io::sink(), || stop.load(std::sync::atomic::Ordering::Relaxed))

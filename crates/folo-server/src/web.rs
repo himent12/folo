@@ -31,14 +31,57 @@ pub fn embedded() -> Option<&'static [EmbeddedFile]> {
 /// Relative paths of the `folo-wasm` bundle inside a Studio dist folder.
 pub const FOLO_WASM_FILES: [&str; 2] = ["folo-wasm/folo_wasm.js", "folo-wasm/folo_wasm_bg.wasm"];
 
-/// Whether `files` (sorted by path) include `folo-wasm`.
-pub fn has_folo_wasm(files: &[EmbeddedFile]) -> bool {
-    FOLO_WASM_FILES.iter().all(|p| find(files, p).is_some())
+crate::util::delegate_methods! {
+    /// Whether `files` (sorted by path) include `folo-wasm`.
+    pub fn has_folo_wasm(files: &[EmbeddedFile]) -> bool => FOLO_WASM_FILES.iter().all(|p| find(files, p).is_some());
+    /// Whether `dir` includes `folo-wasm`.
+    pub fn dir_has_folo_wasm(dir: &Path) -> bool => FOLO_WASM_FILES.iter().all(|p| dir.join(p).is_file());
+    fn is_quoted_tag(t: &[u8]) -> bool => t.len() >= 2 && t.starts_with(b"\"") && t.ends_with(b"\"");
+    fn opaque_tag(t: &[u8]) -> &[u8] => t.strip_prefix(b"W/").unwrap_or(t);
 }
 
-/// Whether `dir` includes `folo-wasm`.
-pub fn dir_has_folo_wasm(dir: &Path) -> bool {
-    FOLO_WASM_FILES.iter().all(|p| dir.join(p).is_file())
+pub(crate) fn cache_control(path: &str) -> &'static str {
+    if path.starts_with("assets/")
+        && !path.get(path.len().saturating_sub(4)..).is_some_and(|e| e.eq_ignore_ascii_case(".map"))
+    {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
+fn is_vite_page(html: &str) -> bool {
+    html.split("<script").skip(1).any(|r| {
+        r.split_once('>').is_some_and(|(t, _)| {
+            t.contains(r#"type="module""#)
+                && t.split_once(r#"src=""#)
+                    .and_then(|(_, s)| s.split_once('"'))
+                    .is_some_and(|(s, _)| hashed_name(s.trim_start_matches("./").trim_start_matches('/')))
+        })
+    })
+}
+
+fn trim_http_ws(s: &[u8]) -> &[u8] {
+    let mut s = s;
+    while let Some((&b, r)) = s.split_first() {
+        if matches!(b, b' ' | b'\t') {
+            s = r;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, r)) = s.split_last() {
+        if matches!(b, b' ' | b'\t') {
+            s = r;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find<'a>(files: &'a [EmbeddedFile], path: &str) -> Option<&'a EmbeddedFile> {
+    files.binary_search_by(|f| f.path.cmp(path)).ok().map(|i| &files[i])
 }
 
 pub(crate) fn content_type(path: &str) -> &'static str {
@@ -66,11 +109,6 @@ pub(crate) fn content_type(path: &str) -> &'static str {
     }
 }
 
-pub(crate) fn cache_control(path: &str) -> &'static str {
-    let map = path.get(path.len().saturating_sub(4)..).is_some_and(|e| e.eq_ignore_ascii_case(".map"));
-    if path.starts_with("assets/") && !map { "public, max-age=31536000, immutable" } else { "no-cache" }
-}
-
 /// Prefix of `index.html` scanned to detect a Vite build.
 pub const VITE_HEAD_BYTES: usize = 64 * 1024;
 
@@ -84,38 +122,11 @@ pub(crate) fn hashed_name(path: &str) -> bool {
     name.ends_with('-') && hash.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn is_vite_page(html: &str) -> bool {
-    html.split("<script").skip(1).any(|rest| {
-        let Some((tag, _)) = rest.split_once('>') else { return false };
-        let src = tag.split_once(r#"src=""#).and_then(|(_, s)| s.split_once('"')).map(|(s, _)| s);
-        tag.contains(r#"type="module""#)
-            && src.is_some_and(|s| hashed_name(s.trim_start_matches("./").trim_start_matches('/')))
-    })
-}
-
 pub(crate) async fn dir_is_vite_build(dir: &Path) -> bool {
     let Ok(file) = tokio::fs::File::open(dir.join("index.html")).await else { return false };
     let mut head = Vec::new();
     file.take(VITE_HEAD_BYTES as u64).read_to_end(&mut head).await.is_ok()
         && is_vite_page(&String::from_utf8_lossy(&head))
-}
-
-fn trim_http_ws(mut s: &[u8]) -> &[u8] {
-    while let Some((&b, rest)) = s.split_first() {
-        if matches!(b, b' ' | b'\t') {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&b, rest)) = s.split_last() {
-        if matches!(b, b' ' | b'\t') {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 fn etag_list(raw: &[u8]) -> Vec<&[u8]> {
@@ -138,14 +149,6 @@ fn etag_list(raw: &[u8]) -> Vec<&[u8]> {
         out.push(tail);
     }
     out
-}
-
-fn is_quoted_tag(t: &[u8]) -> bool {
-    t.len() >= 2 && t.starts_with(b"\"") && t.ends_with(b"\"")
-}
-
-fn opaque_tag(t: &[u8]) -> &[u8] {
-    t.strip_prefix(b"W/").unwrap_or(t)
 }
 
 pub(crate) fn if_none_match(headers: &HeaderMap, etag: &str) -> Option<bool> {
@@ -173,10 +176,6 @@ pub(crate) fn if_match(headers: &HeaderMap, etag: &str) -> bool {
         let raw = trim_http_ws(v.as_bytes());
         raw == b"*" || (strong && etag_list(raw).into_iter().any(|t| is_quoted_tag(t) && t == target))
     })
-}
-
-fn find<'a>(files: &'a [EmbeddedFile], path: &str) -> Option<&'a EmbeddedFile> {
-    files.binary_search_by(|f| f.path.cmp(path)).ok().map(|i| &files[i])
 }
 
 pub(crate) fn respond(

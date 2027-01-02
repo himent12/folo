@@ -440,9 +440,7 @@ impl RlRuns {
         let e = self.get_entry(id)?;
         {
             let mut st = e.lock_live()?;
-            if !st.run.status.is_terminal() || st.claimed {
-                return Err(err_run_active(id));
-            }
+            bail_if!(!st.run.status.is_terminal() || st.claimed, err_run_active(id));
             remove_dir_if_exists(&e.dir)?;
             st.deleted = true;
         }
@@ -556,18 +554,15 @@ pub(crate) fn env_replay_bytes(
 
 /// Validates static numeric bounds of an [`RlRunConfig`].
 pub fn validate_rl_run_config(c: &RlRunConfig) -> Result<()> {
-    if c.base_model_id.trim().is_empty() {
-        return Err(err_invalid_config("base_model_id: must not be empty"));
-    }
-    if c.env_ids.is_empty() {
-        return Err(err_invalid_config("env_ids: must contain at least one environment id"));
-    }
-    if c.env_ids.len() > MAX_RL_RUN_ENVS {
-        return Err(err_invalid_config(format!(
+    bail_if!(c.base_model_id.trim().is_empty(), err_invalid_config("base_model_id: must not be empty"));
+    bail_if!(c.env_ids.is_empty(), err_invalid_config("env_ids: must contain at least one environment id"));
+    bail_if!(
+        c.env_ids.len() > MAX_RL_RUN_ENVS,
+        err_invalid_config(format!(
             "env_ids: at most {MAX_RL_RUN_ENVS} environments allowed per run, got {}",
             c.env_ids.len()
-        )));
-    }
+        ))
+    );
     let mut seen_envs = HashSet::with_capacity(c.env_ids.len());
     for env_id in &c.env_ids {
         if !seen_envs.insert(env_id.as_str()) {
@@ -583,9 +578,7 @@ pub fn validate_rl_run_config(c: &RlRunConfig) -> Result<()> {
         ((0..=100).contains(&c.adapt_epochs), "adapt_epochs", "must be in 0..=100"),
     ];
     for (ok, field, why) in checks {
-        if !ok {
-            return Err(err_invalid_config(format!("{field}: {why}")));
-        }
+        bail_if!(!ok, err_invalid_config(format!("{field}: {why}")));
     }
     let gpu_ord = c.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok());
     if !c.device.is_empty() && c.device != "auto" && c.device != "cpu" && gpu_ord.is_none() {

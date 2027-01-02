@@ -64,8 +64,8 @@ impl SweeperGate {
 
 struct DirGuard(Option<PathBuf>);
 impl DirGuard {
-    fn disarm(mut self) -> PathBuf {
-        self.0.take().expect("dir guard already disarmed")
+    crate::util::delegate_methods! {
+        fn disarm(mut self) -> PathBuf => self.0.take().expect("dir guard already disarmed");
     }
 }
 impl Drop for DirGuard {
@@ -130,14 +130,20 @@ crate::util::delegate_methods! {
 
 fn check_field(label: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
-        return Err(Error::invalid_body(format!("{label} must not be empty")));
+        Err(Error::invalid_body(format!("{label} must not be empty")))
+    } else if value.chars().any(char::is_control) {
+        Err(Error::invalid_body(format!("{label} must not contain line breaks or other control characters")))
+    } else {
+        Ok(())
     }
-    if value.chars().any(char::is_control) {
-        return Err(Error::invalid_body(format!(
-            "{label} must not contain line breaks or other control characters"
-        )));
+}
+
+fn remove_dir(dir: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("removing {}: {e}", dir.display());
     }
-    Ok(())
 }
 
 impl Uploads {
@@ -176,6 +182,11 @@ impl Uploads {
         pub fn remember(&self, kind: UploadKind, fingerprint: &str, id: &str, content: Option<String>) => self.known.write(Known { kind, fingerprint: fingerprint.to_string(), id: id.to_string(), content });
     }
 
+    fn drop_session(&self, session: &Arc<Session>, st: &mut Progress) {
+        session.close(st);
+        self.forget(session);
+    }
+
     /// Validates `name` and `kind`/`format` (`400 invalid_body`) before checking persisted fingerprints.
     pub fn check_target(req: &CreateUpload) -> Result<()> {
         check_field("name", req.name.trim())?;
@@ -190,13 +201,60 @@ impl Uploads {
         Self::check_target(req)?;
         if let Some(fp) = req.fingerprint.as_deref() {
             check_field("fingerprint", fp)?;
-            if fp.chars().count() > MAX_FINGERPRINT_CHARS {
-                return Err(Error::invalid_body(format!(
-                    "fingerprint is longer than {MAX_FINGERPRINT_CHARS} characters"
-                )));
-            }
+            bail_if!(
+                fp.chars().count() > MAX_FINGERPRINT_CHARS,
+                Error::invalid_body(format!("fingerprint is longer than {MAX_FINGERPRINT_CHARS} characters"))
+            );
         }
         Ok(())
+    }
+
+    /// Aborts session `id` and removes its staging folder.
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let session = lock_m(&self.sessions).remove(id).ok_or_else(|| not_found(id))?;
+        session.close(&mut lock_m(&session.state));
+        Ok(())
+    }
+
+    /// Stops the sweeper and closes every open session.
+    pub fn shutdown(&self) {
+        self.stop_sweeper();
+        let sessions: Vec<_> = lock_m(&self.sessions).drain().map(|(_, s)| s).collect();
+        for s in sessions {
+            s.close(&mut lock_m(&s.state));
+        }
+    }
+
+    fn stop_sweeper(&self) {
+        self.sweeper.bump(true);
+        let handle = lock_m(&self.sweeper_thread).take();
+        if let Some(handle) = handle
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    fn expire(&self) {
+        let idle = self.idle();
+        let sessions: Vec<_> = lock_m(&self.sessions).values().cloned().collect();
+        for s in sessions {
+            if let Ok(mut st) = s.state.try_lock()
+                && st.sink.is_some()
+                && st.touched.elapsed() >= idle
+            {
+                tracing::info!(upload = %s.id, "upload expired");
+                self.drop_session(&s, &mut st);
+            }
+        }
+    }
+
+    fn forget(&self, session: &Arc<Session>) -> Option<Arc<Session>> {
+        let mut sessions = lock_m(&self.sessions);
+        sessions
+            .get(&session.id)
+            .is_some_and(|s| Arc::ptr_eq(s, session))
+            .then(|| sessions.remove(&session.id))?
     }
 
     /// Starts a new upload session for `req`.
@@ -312,68 +370,15 @@ impl Uploads {
         })
     }
 
-    /// Aborts session `id` and removes its staging folder.
-    pub fn delete(&self, id: &str) -> Result<()> {
-        let session = lock_m(&self.sessions).remove(id).ok_or_else(|| not_found(id))?;
-        session.close(&mut lock_m(&session.state));
-        Ok(())
-    }
-
-    /// Stops the sweeper and closes every open session.
-    pub fn shutdown(&self) {
-        self.stop_sweeper();
-        let sessions: Vec<_> = lock_m(&self.sessions).drain().map(|(_, s)| s).collect();
-        for s in sessions {
-            s.close(&mut lock_m(&s.state));
-        }
-    }
-
-    fn stop_sweeper(&self) {
-        self.sweeper.bump(true);
-        let handle = lock_m(&self.sweeper_thread).take();
-        if let Some(handle) = handle
-            && handle.thread().id() != std::thread::current().id()
-        {
-            let _ = handle.join();
-        }
-    }
-
-    fn expire(&self) {
-        let idle = self.idle();
-        let sessions: Vec<_> = lock_m(&self.sessions).values().cloned().collect();
-        for s in sessions {
-            let Ok(mut st) = s.state.try_lock() else { continue };
-            if st.sink.is_some() && st.touched.elapsed() >= idle {
-                tracing::info!(upload = %s.id, "upload expired");
-                self.drop_session(&s, &mut st);
-            }
-        }
-    }
-
     fn live<T>(&self, id: &str, f: impl FnOnce(&Arc<Session>, &mut Progress) -> Result<T>) -> Result<T> {
         let session = lock_m(&self.sessions).get(id).cloned().ok_or_else(|| not_found(id))?;
         let mut st = lock_m(&session.state);
-        if st.sink.is_none() {
-            return Err(not_found(id));
-        }
+        bail_if!(st.sink.is_none(), not_found(id));
         if st.touched.elapsed() >= self.idle() {
             self.drop_session(&session, &mut st);
             return Err(not_found(id));
         }
         f(&session, &mut st)
-    }
-
-    fn drop_session(&self, session: &Arc<Session>, st: &mut Progress) {
-        session.close(st);
-        self.forget(session);
-    }
-
-    fn forget(&self, session: &Arc<Session>) -> Option<Arc<Session>> {
-        let mut sessions = lock_m(&self.sessions);
-        sessions
-            .get(&session.id)
-            .is_some_and(|s| Arc::ptr_eq(s, session))
-            .then(|| sessions.remove(&session.id))?
     }
 }
 
@@ -384,8 +389,12 @@ impl Drop for Uploads {
 }
 
 impl Session {
+    fn close(&self, st: &mut Progress) {
+        st.sink = None;
+        remove_dir(&self.dir);
+    }
+
     fn upload(&self, st: &Progress, idle: Duration) -> Upload {
-        let left = idle.saturating_sub(st.touched.elapsed());
         Upload {
             id: self.id.clone(),
             kind: self.kind,
@@ -393,13 +402,8 @@ impl Session {
             part: st.part,
             received_bytes: st.received,
             max_part_bytes: MAX_PART_BYTES as u64,
-            expires: rfc3339(unix_now() + left.as_secs_f64()),
+            expires: rfc3339(unix_now() + idle.saturating_sub(st.touched.elapsed()).as_secs_f64()),
         }
-    }
-
-    fn close(&self, st: &mut Progress) {
-        st.sink = None;
-        remove_dir(&self.dir);
     }
 }
 
@@ -407,14 +411,6 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.state.get_mut().unwrap_or_else(|p| p.into_inner()).sink = None;
         remove_dir(&self.dir);
-    }
-}
-
-fn remove_dir(dir: &Path) {
-    if let Err(e) = std::fs::remove_dir_all(dir)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("removing {}: {e}", dir.display());
     }
 }
 

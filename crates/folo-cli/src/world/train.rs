@@ -81,12 +81,11 @@ pub(crate) fn check_val_episode_lengths(
     let Some(val_ds) = val_ds.filter(|_| eval_every > 0) else { return Ok(()) };
     let needed = context_len.saturating_add(horizon);
     let longest = (0..val_ds.len()).map(|i| val_ds.episode_len(i)).max().unwrap_or(0);
-    if longest < needed {
-        return Err(invalid_config(format!(
-            "validation split longest episode has {longest} frames, but context ({context_len}) + {horizon_name} ({horizon}) requires at least {needed}"
-        ))
-        .hint(hint(longest)));
-    }
+    invalid_if!(
+        longest < needed,
+        "validation split longest episode has {longest} frames, but context ({context_len}) + {horizon_name} ({horizon}) requires at least {needed}";
+        hint: hint(longest)
+    );
     Ok(())
 }
 
@@ -126,12 +125,10 @@ pub(super) fn train(mut args: WorldTrainArgs, out: Out) -> Result<(), CliError> 
     } else if let Some(ref val_path) = args.val {
         let vl = open_world_dataset(val_path)?;
         let pick = if !vl.val.is_empty() { vl.val } else { vl.train };
-        if pick.is_empty() {
-            return Err(rt_err(
-                "invalid_dataset",
-                format!("validation dataset {} has no episodes", json::path(val_path)),
-            ));
-        }
+        bail_if!(
+            pick.is_empty(),
+            rt_err("invalid_dataset", format!("validation dataset {} has no episodes", json::path(val_path)),)
+        );
         Some(Arc::new(pick))
     } else {
         (!train_loaded.val.is_empty()).then(|| Arc::new(train_loaded.val) as Arc<dyn WorldDataset>)
@@ -190,14 +187,10 @@ pub(super) fn train(mut args: WorldTrainArgs, out: Out) -> Result<(), CliError> 
             let val_str = ep.val_psnr_1step.map_or_else(String::new, |p| {
                 format!("  val_psnr={p:.2}dB  ssim={:.3}  acs={:.2}", ep.val_ssim_1step, ep.acs_acc)
             });
+            let l = &ep.train_loss;
             out.human(format!(
                 "epoch {:>4}/{total_epochs}  loss={:.4} (flow={:.4} rew={:.4} done={:.4}){val_str}  {:.2}s",
-                ep.epoch,
-                ep.train_loss.total,
-                ep.train_loss.flow,
-                ep.train_loss.reward,
-                ep.train_loss.done,
-                ep.duration_s,
+                ep.epoch, l.total, l.flow, l.reward, l.done, ep.duration_s
             ));
         }
         WorldEvent::Log(l) => {

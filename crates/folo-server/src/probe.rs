@@ -27,23 +27,22 @@ const WARMUP_SHARE: f64 = 0.3;
 const IMAGES: usize = 8192;
 const MAX_PREDICTIONS: usize = 500;
 
+crate::util::delegate_methods! {
+    fn classes() -> Vec<String> => ["circle", "square", "triangle"].map(String::from).to_vec();
+}
+
 /// Validates benchmark probe settings (`400 invalid_body` on out-of-range fields).
 pub fn check(req: &BenchmarkRequest) -> Result<()> {
     let bad = |m: &str| Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", m));
     if !(64..=1280).contains(&req.imgsz) || !req.imgsz.is_multiple_of(32) {
-        return bad("imgsz: must be a multiple of 32 in 64..=1280");
+        bad("imgsz: must be a multiple of 32 in 64..=1280")
+    } else if !(1..=64).contains(&req.batch) {
+        bad("batch: must be in 1..=64")
+    } else if !BUDGET_S.contains(&req.budget_s) {
+        bad("budget_s: must be in 1..=10")
+    } else {
+        Ok(())
     }
-    if !(1..=64).contains(&req.batch) {
-        return bad("batch: must be in 1..=64");
-    }
-    if !BUDGET_S.contains(&req.budget_s) {
-        return bad("budget_s: must be in 1..=10");
-    }
-    Ok(())
-}
-
-fn classes() -> Vec<String> {
-    ["circle", "square", "triangle"].map(String::from).to_vec()
 }
 
 fn train(req: &BenchmarkRequest, device: Device, budget: Duration) -> Result<(f64, u64)> {

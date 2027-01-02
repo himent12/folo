@@ -99,9 +99,7 @@ impl SynthStage {
     fn publish(mut self, map_err: &dyn Fn(DataError, &Path) -> CliError) -> Result<PathBuf, CliError> {
         let exists_err =
             || output_exists(&self.target, self.target.join(folo_data::unfinished::MARKER).exists());
-        if std::fs::symlink_metadata(&self.target).is_ok() {
-            return Err(exists_err());
-        }
+        bail_if!(std::fs::symlink_metadata(&self.target).is_ok(), exists_err());
         let mut tries = 0;
         let res = loop {
             match rename_dir_noreplace(&self.stage, &self.target) {
@@ -148,9 +146,7 @@ impl Drop for SynthStage {
 
 #[cfg(not(windows))]
 fn rename_fallback(from: &Path, to: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(to).is_ok() {
-        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-    }
+    bail_if!(std::fs::symlink_metadata(to).is_ok(), std::io::Error::from(std::io::ErrorKind::AlreadyExists));
     std::fs::rename(from, to)
 }
 
@@ -333,10 +329,11 @@ fn run_synth_into(
 }
 
 pub(super) fn synth(args: SynthArgs, out: Out) -> Result<(), CliError> {
-    if args.out_dir.as_os_str().is_empty() {
-        return Err(usage_err("output directory path must not be empty")
-            .hint("pass a target folder path, e.g. `folo dataset synth ./shapes`"));
-    }
+    usage_if!(
+        args.out_dir.as_os_str().is_empty(),
+        "output directory path must not be empty";
+        hint: "pass a target folder path, e.g. `folo dataset synth ./shapes`"
+    );
     usage_if!(!crate::cli::bounds::SYNTH_IMAGES.contains_u64(args.images), "--images must be in 1..=1000000");
     usage_if!(
         !crate::cli::bounds::SYNTH_IMGSZ.contains_u64(u64::from(args.imgsz)),
@@ -382,17 +379,15 @@ pub(super) fn synth(args: SynthArgs, out: Out) -> Result<(), CliError> {
         .zip(&classes)
         .map(|(n, s)| if n.eq_ignore_ascii_case(s) { n.clone() } else { format!("{n} ({s})") })
         .collect();
-    out.human_lines([
-        format!(
-            "wrote {} images ({train} train / {val} val, {} boxes) to {} in {secs:.1}s",
-            cfg.images,
-            written.boxes,
-            json::path(&written.root)
-        ),
-        format!("  classes  {}", mapping.join(", ")),
-        format!("  yaml     {}", json::path(&written.yaml)),
+    let (root, yaml, next) = (
+        json::path(&written.root),
+        json::path(&written.yaml),
         json::cli_command("next: folo dataset stats {dataset}", &[("dataset", &args.out_dir)]),
-    ]);
+    );
+    out.human(format!(
+        "wrote {} images ({train} train / {val} val, {} boxes) to {root} in {secs:.1}s\n  classes  {}\n  yaml     {yaml}\n{next}",
+        cfg.images, written.boxes, mapping.join(", ")
+    ));
     Ok(())
 }
 

@@ -18,9 +18,44 @@ pub struct Canvas {
 pub type Rgb = [u8; 3];
 
 impl Canvas {
-    /// Allocates a black canvas of `w x h` pixels.
-    pub fn new(w: u32, h: u32, scale: f32) -> Canvas {
-        Canvas { w, h, scale, px: vec![0; w as usize * h as usize * 3] }
+    crate::util::delegate_methods! {
+        /// Allocates a black canvas of `w x h` pixels.
+        pub fn new(w: u32, h: u32, scale: f32) -> Canvas => Canvas { w, h, scale, px: vec![0; w as usize * h as usize * 3] };
+    }
+
+    #[inline]
+    fn blend(&mut self, x: usize, y: usize, color: Rgb, a: f32) {
+        let i = (y * self.w as usize + x) * 3;
+        for (p, &c) in self.px[i..i + 3].iter_mut().zip(&color) {
+            *p = (*p as f32 + (c as f32 - *p as f32) * a + 0.5) as u8;
+        }
+    }
+
+    fn bounds(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> (usize, usize, usize, usize) {
+        let s = self.scale;
+        let lo = |v: f32, m: u32| ((v * s).floor().max(0.0) as usize).min(m as usize);
+        let hi = |v: f32, m: u32| (((v * s).ceil() + 1.0).max(0.0) as usize).min(m as usize);
+        (lo(x1.min(x2), self.w), lo(y1.min(y2), self.h), hi(x1.max(x2), self.w), hi(y1.max(y2), self.h))
+    }
+
+    /// Draws a thick line segment.
+    pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: Rgb) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let (nx, ny) = (-dy / len * width * 0.5, dx / len * width * 0.5);
+        self.polygon(
+            &[(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)],
+            color,
+        );
+    }
+
+    /// Encodes the canvas as JPEG.
+    pub fn to_jpeg(&self, quality: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.px.len() / 8);
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+            .encode(&self.px, self.w, self.h, image::ExtendedColorType::Rgb8)
+            .expect("encoding an in-memory RGB buffer cannot fail");
+        out
     }
 
     /// Fills rows `y0..y1` with a vertical gradient and optional value noise.
@@ -55,21 +90,6 @@ impl Canvas {
                 }
             }
         }
-    }
-
-    #[inline]
-    fn blend(&mut self, x: usize, y: usize, color: Rgb, a: f32) {
-        let i = (y * self.w as usize + x) * 3;
-        for (p, &c) in self.px[i..i + 3].iter_mut().zip(&color) {
-            *p = (*p as f32 + (c as f32 - *p as f32) * a + 0.5) as u8;
-        }
-    }
-
-    fn bounds(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> (usize, usize, usize, usize) {
-        let s = self.scale;
-        let lo = |v: f32, m: u32| ((v * s).floor().max(0.0) as usize).min(m as usize);
-        let hi = |v: f32, m: u32| (((v * s).ceil() + 1.0).max(0.0) as usize).min(m as usize);
-        (lo(x1.min(x2), self.w), lo(y1.min(y2), self.h), hi(x1.max(x2), self.w), hi(y1.max(y2), self.h))
     }
 
     /// Fills an anti-aliased axis-aligned rectangle.
@@ -155,26 +175,6 @@ impl Canvas {
             }
         }
     }
-
-    /// Draws a thick line segment.
-    pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: Rgb) {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
-        let (nx, ny) = (-dy / len * width * 0.5, dx / len * width * 0.5);
-        self.polygon(
-            &[(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)],
-            color,
-        );
-    }
-
-    /// Encodes the canvas as JPEG.
-    pub fn to_jpeg(&self, quality: u8) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.px.len() / 8);
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-            .encode(&self.px, self.w, self.h, image::ExtendedColorType::Rgb8)
-            .expect("encoding an in-memory RGB buffer cannot fail");
-        out
-    }
 }
 
 fn value_noise(x: f32, y: f32, seed: u64) -> f32 {
@@ -190,10 +190,14 @@ fn value_noise(x: f32, y: f32, seed: u64) -> f32 {
     top + (bot - top) * sy
 }
 
+crate::util::delegate_methods! {
+    /// Scales a colour's brightness by `f`.
+    pub fn shade(c: Rgb, f: f32) -> Rgb => c.map(|u| (u as f32 * f).clamp(0.0, 255.0) as u8);
+}
+
 /// Converts HSV (`h` in degrees, `s`, `v` in `0..=1`) to RGB.
 pub fn hsv(h: f32, s: f32, v: f32) -> Rgb {
-    let h = h.rem_euclid(360.0) / 60.0;
-    let c = v * s;
+    let (h, c) = (h.rem_euclid(360.0) / 60.0, v * s);
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
     let (r, g, b) = match h as u32 {
         0 => (c, x, 0.0),
@@ -203,13 +207,7 @@ pub fn hsv(h: f32, s: f32, v: f32) -> Rgb {
         4 => (x, 0.0, c),
         _ => (c, 0.0, x),
     };
-    let m = v - c;
-    [r, g, b].map(|u| ((u + m) * 255.0).round().clamp(0.0, 255.0) as u8)
-}
-
-/// Scales a colour's brightness by `f`.
-pub fn shade(c: Rgb, f: f32) -> Rgb {
-    c.map(|u| (u as f32 * f).clamp(0.0, 255.0) as u8)
+    [r, g, b].map(|u| ((u + (v - c)) * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
 #[cfg(test)]

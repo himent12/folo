@@ -265,12 +265,10 @@ fn plan_with_model<M: OmniModel + 'static>(
         "mean_imagined_steps": metrics.imagined_steps as f64 / n, "mean_planning_ms": mean_plan_ms,
         "plan_hz": plan_hz, "seconds": secs,
     }));
+    let (st, pol) = (strategy_arg.as_str(), if policy_guided { "on" } else { "off" });
     out.human(format!(
-        "omni plan ({}, {source_kind}, horizon={}, policy={})  {} decision(s)  mean_plan={mean_plan_ms:.2} ms ({plan_hz:.1} Hz) in {secs:.2}s",
-        strategy_arg.as_str(),
-        planner_cfg.horizon,
-        if policy_guided { "on" } else { "off" },
-        decisions.len(),
+        "omni plan ({st}, {source_kind}, horizon={}, policy={pol})  {} decision(s)  mean_plan={mean_plan_ms:.2} ms ({plan_hz:.1} Hz) in {secs:.2}s",
+        planner_cfg.horizon, decisions.len()
     ));
     Ok(())
 }
@@ -389,9 +387,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                     let [_, a, t, ax, rest @ ..] = parts.as_slice() else {
                         return Err(bad_objective(raw, exp));
                     };
-                    if rest.len() > 1 {
-                        return Err(bad_objective(raw, exp));
-                    }
+                    bail_if!(rest.len() > 1, bad_objective(raw, exp));
                     (*a, *t, parse_axis(ax, raw)?, rest, exp)
                 } else {
                     let exp = "expected `align-x:<actor>:<target>[:weight]`";
@@ -409,9 +405,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
             }
             "survive" => {
                 let weight = opt_w(&parts[1..], "weight", "expected `survive[:weight]`")?;
-                if weight < 0.0 {
-                    return Err(bad_objective(raw, "survive weight must be >= 0"));
-                }
+                bail_if!(weight < 0.0, bad_objective(raw, "survive weight must be >= 0"));
                 has_survive = true;
                 extra_terminal_penalty += f64::from(weight);
                 wire_specs.push(json!({ "kind": "survive", "weight": weight }));

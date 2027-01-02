@@ -32,11 +32,10 @@ fn parse_class_map(
                 "--remap `{spec}` must have the form `SOURCE=TARGET` (use --drop-class NAME to drop a class)"
             )));
         };
-        if src.trim().is_empty() || dst.trim().is_empty() {
-            return Err(invalid_merge(format!(
-                "--remap `{spec}` must have non-empty SOURCE and TARGET class names"
-            )));
-        }
+        bail_if!(
+            src.trim().is_empty() || dst.trim().is_empty(),
+            invalid_merge(format!("--remap `{spec}` must have non-empty SOURCE and TARGET class names"))
+        );
         let (norm_src, norm_dst) = (normalize.key(src), Some(normalize.key(dst)));
         if let Some(prev) = seen.insert(norm_src, norm_dst.clone())
             && prev != norm_dst
@@ -46,9 +45,7 @@ fn parse_class_map(
         map.insert(src.to_string(), Some(dst.to_string()));
     }
     for name in drop_class {
-        if name.trim().is_empty() {
-            return Err(invalid_merge("--drop-class name must not be empty"));
-        }
+        bail_if!(name.trim().is_empty(), invalid_merge("--drop-class name must not be empty"));
         if let Some(Some(dst)) = seen.insert(normalize.key(name), None) {
             return Err(invalid_merge(format!(
                 "class `{name}` cannot be both remapped to `{dst}` and dropped with --drop-class"
@@ -60,16 +57,15 @@ fn parse_class_map(
 }
 
 fn build_merge_config(args: &MergeArgs) -> Result<MergeConfig, CliError> {
-    if args.inputs.is_empty() {
-        return Err(invalid_merge("merge requires at least one input dataset"));
-    }
-    if !args.prefix.is_empty() && args.prefix.len() != args.inputs.len() {
-        return Err(invalid_merge(format!(
+    bail_if!(args.inputs.is_empty(), invalid_merge("merge requires at least one input dataset"));
+    bail_if!(
+        !args.prefix.is_empty() && args.prefix.len() != args.inputs.len(),
+        invalid_merge(format!(
             "--prefix count ({}) must match the number of input datasets ({})",
             args.prefix.len(),
             args.inputs.len()
-        )));
-    }
+        ))
+    );
     let splits = match args.splits {
         MergeSplitArg::Preserve | MergeSplitArg::PoolToTrain => {
             if args.val.is_some() || args.test.is_some() {

@@ -102,12 +102,8 @@ impl Provider for Gcp {
                 ),
             )
         })?;
-        if spec.token.is_empty() {
-            return Err(Error::new(ErrorKind::Invalid, "a worker needs a token"));
-        }
-        if spec.disk_gb == 0 {
-            return Err(Error::new(ErrorKind::Invalid, "a GCE VM needs at least 1 GB of disk"));
-        }
+        bail_if!(spec.token.is_empty(), Error::new(ErrorKind::Invalid, "a worker needs a token"));
+        bail_if!(spec.disk_gb == 0, Error::new(ErrorKind::Invalid, "a GCE VM needs at least 1 GB of disk"));
         let startup = bootstrap_script(&spec.worker_base_url, WORKER_PORT, spec.lifetime_s)?;
         if let Some(problem) = download_problem(self.check_download, &spec.worker_base_url) {
             return Err(Error::new(ErrorKind::NoWorker, problem));
@@ -171,9 +167,7 @@ impl Provider for Gcp {
         let mut extra = creds.secrets();
         extra.push(&spec.token);
         let reply = self.api.post_with_secrets(&url, &token, &body, &extra)?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply, &creds));
         let op: GceOperation = reply.json()?;
         let op_prefix = self.zone_url(&project, &zone, "operations");
         self.wait_operation(&token, &creds, &op_prefix, op, false)?;
@@ -189,9 +183,7 @@ impl Provider for Gcp {
         if reply.status == 404 {
             return Ok(InstanceState::Gone);
         }
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply, &creds));
         let inst: Instance = reply.json()?;
         match inst.status.as_str() {
             "PROVISIONING" | "STAGING" => Ok(InstanceState::Starting),
@@ -246,9 +238,7 @@ impl Provider for Gcp {
         if reply.status == 404 {
             return Ok(());
         }
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply, &creds));
         if !reply.body.is_empty()
             && let Ok(op) = serde_json::from_slice::<GceOperation>(&reply.body)
             && !op.name.is_empty()

@@ -24,8 +24,8 @@ pub(super) struct UnpackGuard {
 }
 
 impl UnpackGuard {
-    pub(super) fn new(pipe: Arc<Pipe>) -> UnpackGuard {
-        UnpackGuard { pipe, completed: false }
+    crate::util::delegate_methods! {
+        pub(super) fn new(pipe: Arc<Pipe>) -> UnpackGuard => UnpackGuard { pipe, completed: false };
     }
 
     pub(super) fn complete(mut self, outcome: Result<()>) {
@@ -57,21 +57,18 @@ pub(super) struct Unpacker {
 }
 
 impl Unpacker {
+    crate::util::delegate_methods! {
+        pub(super) fn pipe(&self) -> &Arc<Pipe> => &self.pipe;
+    }
+
     pub(super) fn start(id: &str, root: &Path) -> Result<Unpacker> {
         let pipe = Arc::new(Pipe::default());
         let (p, root) = (pipe.clone(), root.to_path_buf());
         let thread = std::thread::Builder::new()
             .name(format!("folo-{id}"))
-            .spawn(move || {
-                let guard = UnpackGuard::new(p.clone());
-                guard.complete(unpack(&p, &root));
-            })
+            .spawn(move || UnpackGuard::new(p.clone()).complete(unpack(&p, &root)))
             .map_err(|e| Error::internal(format!("starting the unpacking thread: {e}")))?;
         Ok(Unpacker { pipe, thread: Some(thread) })
-    }
-
-    pub(super) fn pipe(&self) -> &Arc<Pipe> {
-        &self.pipe
     }
 }
 
@@ -167,9 +164,7 @@ impl Read for PipeReader {
         }
         let mut f = self.0.lock();
         loop {
-            if f.cancelled {
-                return Err(std::io::Error::other("the upload was dropped"));
-            }
+            bail_if!(f.cancelled, std::io::Error::other("the upload was dropped"));
             if let Some(chunk) = &f.chunk {
                 if f.pos < chunk.len() {
                     let n = buf.len().min(chunk.len() - f.pos);

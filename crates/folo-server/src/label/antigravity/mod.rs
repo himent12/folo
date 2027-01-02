@@ -145,8 +145,8 @@ impl Agent for Antigravity {
     }
 }
 
-fn fallback_models() -> Vec<LabelModel> {
-    FALLBACK_MODELS.map(|(id, label)| LabelModel { id: id.into(), label: label.into(), fast: false }).to_vec()
+crate::util::delegate_methods! {
+    fn fallback_models() -> Vec<LabelModel> => FALLBACK_MODELS.map(|(id, label)| LabelModel { id: id.into(), label: label.into(), fast: false }).to_vec();
 }
 
 pub(super) fn split_effort_suffix(slug: &str) -> Option<(&str, &'static str)> {
@@ -164,9 +164,10 @@ fn strip_effort_label(label: &str) -> &str {
         && let Some(inner) = t[open + 2..].strip_suffix(')')
         && EFFORT_SUFFIXES.iter().any(|e| inner.eq_ignore_ascii_case(e))
     {
-        return t[..open].trim_end();
+        t[..open].trim_end()
+    } else {
+        t
     }
-    t
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -191,6 +192,38 @@ fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+fn looks_like_model_slug(s: &str, tabular: bool, label: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty()
+        || b.len() > 100
+        || !b[0].is_ascii_alphabetic()
+        || !b[b.len() - 1].is_ascii_alphanumeric()
+        || !b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        return false;
+    }
+    const LOG_LEVELS: [&str; 8] = ["WARNING", "WARN", "ERROR", "ERR", "INFO", "DEBUG", "TRACE", "FATAL"];
+    const STOP_SLUGS: [&str; 10] = [
+        "sign-in",
+        "log-in",
+        "opt-in",
+        "re-run",
+        "rate-limit",
+        "not-found",
+        "non-zero",
+        "no-auth",
+        "pre-release",
+        "model-id",
+    ];
+    let has_digit = b.iter().any(u8::is_ascii_digit);
+    !((!has_digit && (!b.iter().any(|c| matches!(c, b'-' | b'_' | b'/')) || !tabular || label.is_empty()))
+        || label
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| LOG_LEVELS.contains(&w.to_ascii_uppercase().trim_end_matches(':')))
+        || STOP_SLUGS.contains(&s.to_ascii_lowercase().as_str()))
 }
 
 fn parse_models(stdout: &str) -> Vec<LabelModel> {
@@ -222,39 +255,4 @@ fn parse_models(stdout: &str) -> Vec<LabelModel> {
         }
     }
     out
-}
-
-fn looks_like_model_slug(s: &str, tabular: bool, label: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty()
-        || b.len() > 100
-        || !b[0].is_ascii_alphabetic()
-        || !b[b.len() - 1].is_ascii_alphanumeric()
-        || !b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':' | b'/'))
-    {
-        return false;
-    }
-    const LOG_LEVELS: [&str; 8] = ["WARNING", "WARN", "ERROR", "ERR", "INFO", "DEBUG", "TRACE", "FATAL"];
-    const STOP_SLUGS: [&str; 10] = [
-        "sign-in",
-        "log-in",
-        "opt-in",
-        "re-run",
-        "rate-limit",
-        "not-found",
-        "non-zero",
-        "no-auth",
-        "pre-release",
-        "model-id",
-    ];
-    let has_digit = b.iter().any(u8::is_ascii_digit);
-    if (!has_digit && (!b.iter().any(|c| matches!(c, b'-' | b'_' | b'/')) || !tabular || label.is_empty()))
-        || label
-            .split_whitespace()
-            .next()
-            .is_some_and(|w| LOG_LEVELS.contains(&w.to_ascii_uppercase().trim_end_matches(':')))
-    {
-        return false;
-    }
-    !STOP_SLUGS.contains(&s.to_ascii_lowercase().as_str())
 }

@@ -125,15 +125,12 @@ fn validate_model_dimensions<M: OmniModel>(model: &M) -> Result<(), String> {
     let [width, height] = cfg.image_size;
     let codec = model.codec();
     let ds = codec.spatial_downsample();
-    if ds == 0 {
-        return Err("load: invalid omni codec spatial_downsample=0".into());
-    }
+    bail_if!(ds == 0, "load: invalid omni codec spatial_downsample=0".into());
     let (w, h) = (width as usize, height as usize);
-    if !w.is_multiple_of(ds) || !h.is_multiple_of(ds) {
-        return Err(format!(
-            "load: omni image_size {width}x{height} is not divisible by spatial_downsample {ds}"
-        ));
-    }
+    bail_if!(
+        !w.is_multiple_of(ds) || !h.is_multiple_of(ds),
+        format!("load: omni image_size {width}x{height} is not divisible by spatial_downsample {ds}")
+    );
     let (lw, lh) = (w / ds, h / ds);
     validate_dimensions_budget(
         w,

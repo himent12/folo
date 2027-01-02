@@ -15,6 +15,28 @@ pub(super) fn cli_weights(m: &ModelRef) -> String {
     }
 }
 
+fn run_dataset_gone(d: &DatasetRef) -> Error {
+    Error::new(
+        StatusCode::NOT_FOUND, "path_not_found",
+        format!("the folder of dataset '{}' this model trained on is gone: '{}' does not exist", d.name, folo_data::paths::shown(&d.path)),
+    ).hint("move the folder back (the model page evaluates it again), or validate it on another registered dataset with POST /api/val")
+}
+
+pub(crate) fn no_matching_dataset(classes: &[String]) -> Error {
+    const SHOWN: usize = 4;
+    let mut names = classes.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if classes.len() > SHOWN {
+        names.push_str(", …");
+    }
+    let what = if classes.len() == 1 { "class".to_string() } else { format!("{} classes", classes.len()) };
+    Error::new(
+        StatusCode::NOT_FOUND,
+        "no_matching_dataset",
+        format!("no registered dataset has this model's {what} ({names})"),
+    )
+    .hint("register a dataset with exactly these classes, in this order, to evaluate it")
+}
+
 impl RealStore {
     fn run_models(&self) -> Vec<ModelRef> {
         self.runs
@@ -33,6 +55,13 @@ impl RealStore {
         all
     }
 
+    /// Like [`RealStore::model`], for operations that only detection models have.
+    pub(super) fn detector(&self, id: &str) -> Result<ModelRef> {
+        let m = self.model(id)?;
+        require_detector(&m.model)?;
+        Ok(m)
+    }
+
     pub(super) fn model(&self, id: &str) -> Result<ModelRef> {
         let run = id
             .strip_prefix("m_")
@@ -47,13 +76,6 @@ impl RealStore {
             return self.models.published_model(id).ok_or_else(|| self.published_not_found(p));
         }
         self.models.file_model(id).ok_or_else(|| Error::not_found("model", id))
-    }
-
-    /// Like [`RealStore::model`], for operations that only detection models have.
-    pub(super) fn detector(&self, id: &str) -> Result<ModelRef> {
-        let m = self.model(id)?;
-        require_detector(&m.model)?;
-        Ok(m)
     }
 
     fn published_not_found(&self, p: &folo_api::weights::Published) -> Error {
@@ -102,34 +124,6 @@ impl RealStore {
         }
         Err(no_matching_dataset(&m.model.classes))
     }
-}
-
-fn run_dataset_gone(d: &DatasetRef) -> Error {
-    let (name, path) = (&d.name, folo_data::paths::shown(&d.path));
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "path_not_found",
-        format!("the folder of dataset '{name}' this model trained on is gone: '{path}' does not exist"),
-    )
-    .hint(
-        "move the folder back (the model page evaluates it again), or validate it on another registered dataset \
-         with POST /api/val",
-    )
-}
-
-pub(crate) fn no_matching_dataset(classes: &[String]) -> Error {
-    const SHOWN: usize = 4;
-    let mut names = classes.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
-    if classes.len() > SHOWN {
-        names.push_str(", …");
-    }
-    let what = if classes.len() == 1 { "class".to_string() } else { format!("{} classes", classes.len()) };
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "no_matching_dataset",
-        format!("no registered dataset has this model's {what} ({names})"),
-    )
-    .hint("register a dataset with exactly these classes, in this order, to evaluate it")
 }
 
 fn run_model(models: &Models, e: &RunEntry, last: bool) -> Option<ModelRef> {

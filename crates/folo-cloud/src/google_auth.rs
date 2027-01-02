@@ -95,9 +95,7 @@ impl Credentials {
     pub fn parse(raw: &str, default_token_uri: &str) -> Result<Credentials> {
         let invalid = |msg: String| Error::new(ErrorKind::Invalid, msg);
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(invalid(format!("`{CREDENTIALS_FIELD}` is required")));
-        }
+        bail_if!(trimmed.is_empty(), invalid(format!("`{CREDENTIALS_FIELD}` is required")));
         if !trimmed.starts_with('{') {
             if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err(invalid(format!(
@@ -252,9 +250,7 @@ fn parse_pkcs8_pem(pem: &str) -> Result<Vec<u8>> {
     let rest = &pem[start..];
     let stop = rest.find(end).ok_or_else(|| invalid("is missing its PEM end marker"))?;
     let b64: String = rest[..stop].chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if b64.is_empty() {
-        return Err(invalid("has an empty PEM body"));
-    }
+    bail_if!(b64.is_empty(), invalid("has an empty PEM body"));
     STANDARD.decode(&b64).map_err(|_| invalid("has invalid base64"))
 }
 

@@ -30,12 +30,10 @@ pub(super) fn check_diag_args(args: &ValArgs) -> Result<Option<ValDiagConfig>, C
     for (flag, v) in [("--diag-conf", conf), ("--diag-tp-iou", tp_iou), ("--diag-bg-iou", bg_iou)] {
         check_unit("val", flag, v)?;
     }
-    if bg_iou > tp_iou {
-        return Err(invalid_config(
-            "val",
-            format!("--diag-bg-iou ({bg_iou}) must not exceed --diag-tp-iou ({tp_iou})"),
-        ));
-    }
+    bail_if!(
+        bg_iou > tp_iou,
+        invalid_config("val", format!("--diag-bg-iou ({bg_iou}) must not exceed --diag-tp-iou ({tp_iou})"),)
+    );
     Ok(Some(ValDiagConfig { worst, conf, tp_iou, bg_iou }))
 }
 

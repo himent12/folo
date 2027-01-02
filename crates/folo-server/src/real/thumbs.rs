@@ -31,6 +31,13 @@ impl Default for ThumbCache {
 }
 
 impl ThumbCache {
+    crate::util::delegate_methods! {
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize => self.map.len();
+        #[cfg(test)]
+        pub(super) fn total_bytes(&self) -> usize => self.bytes;
+    }
+
     pub(super) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self { max_entries, max_bytes, bytes: 0, map: HashMap::new(), order: VecDeque::new() }
     }
@@ -39,6 +46,14 @@ impl ThumbCache {
         let val = self.map.get(key)?.clone();
         self.touch(key);
         Some(val)
+    }
+
+    fn touch(&mut self, key: &ThumbKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key)
+            && let Some(k) = self.order.remove(pos)
+        {
+            self.order.push_back(k);
+        }
     }
 
     pub(super) fn insert(&mut self, key: ThumbKey, val: Vec<u8>) {
@@ -72,24 +87,6 @@ impl ThumbCache {
                 true
             }
         });
-    }
-
-    fn touch(&mut self, key: &ThumbKey) {
-        if let Some(pos) = self.order.iter().position(|k| k == key)
-            && let Some(k) = self.order.remove(pos)
-        {
-            self.order.push_back(k);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn total_bytes(&self) -> usize {
-        self.bytes
     }
 }
 

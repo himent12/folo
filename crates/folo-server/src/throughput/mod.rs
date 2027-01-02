@@ -33,21 +33,20 @@ pub struct Series {
 }
 
 impl Series {
-    /// Adds a finite positive value, retaining at most [`WINDOW`] recent samples.
-    pub fn push(&mut self, v: f64) {
-        if !(v.is_finite() && v > 0.0) {
-            return;
-        }
-        self.values.push(v);
-        if self.values.len() > WINDOW {
-            self.values.remove(0);
-        }
-        self.count += 1;
+    crate::util::delegate_methods! {
+        /// True when no values have been recorded.
+        pub fn is_empty(&self) -> bool => self.values.is_empty();
     }
 
-    /// True when no values have been recorded.
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+    /// Adds a finite positive value, retaining at most [`WINDOW`] recent samples.
+    pub fn push(&mut self, v: f64) {
+        if v.is_finite() && v > 0.0 {
+            self.values.push(v);
+            if self.values.len() > WINDOW {
+                self.values.remove(0);
+            }
+            self.count += 1;
+        }
     }
 
     fn sorted(&self) -> Vec<f64> {
@@ -84,12 +83,10 @@ impl Series {
     }
 }
 
-fn r1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
-}
-
-fn r2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
+crate::util::delegate_methods! {
+    fn r1(x: f64) -> f64 => (x * 10.0).round() / 10.0;
+    fn r2(x: f64) -> f64 => (x * 100.0).round() / 100.0;
+    fn version() -> u32 => 1;
 }
 
 /// A device as the table keys it (`gpu:<n>` or `cpu` plus adapter/CPU name).
@@ -100,9 +97,9 @@ pub struct DeviceId {
 }
 
 impl DeviceId {
-    /// True when this device is a GPU.
-    pub fn is_gpu(&self) -> bool {
-        self.device.starts_with("gpu")
+    crate::util::delegate_methods! {
+        /// True when this device is a GPU.
+        pub fn is_gpu(&self) -> bool => self.device.starts_with("gpu");
     }
 }
 
@@ -168,10 +165,6 @@ pub struct TableFile {
     pub training: Vec<TrainRecord>,
     #[serde(default)]
     pub inference: Vec<InferRecord>,
-}
-
-fn version() -> u32 {
-    1
 }
 
 /// One measured epoch (or probe) of training.

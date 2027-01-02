@@ -328,9 +328,7 @@ fn split_ct_params(raw: &str) -> Result<Vec<String>, String> {
             }
         }
     }
-    if in_quotes {
-        return Err("unterminated quoted parameter in Content-Type header".into());
-    }
+    bail_if!(in_quotes, "unterminated quoted parameter in Content-Type header".into());
     out.push(cur);
     Ok(out)
 }
@@ -402,9 +400,7 @@ fn read_image_body(reader: impl Read, safe_url: &str, max_bytes: usize) -> Resul
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| read_io_err("image", safe_url, "image", e))?;
-    if buf.len() > max_bytes {
-        return Err(image_too_large(safe_url, max_bytes));
-    }
+    bail_if!(buf.len() > max_bytes, image_too_large(safe_url, max_bytes));
     Ok(buf)
 }
 
@@ -435,9 +431,7 @@ pub(super) fn fetch_image(url: &str) -> Result<Vec<u8>, CliError> {
     }
     check_image_length(&res, &safe_url, max_bytes)?;
     let bytes = read_image_body(res.into_body().into_reader(), &safe_url, max_bytes)?;
-    if bytes.is_empty() {
-        return Err(rt_err("stream_error", format!("{safe_url} sent no data")));
-    }
+    bail_if!(bytes.is_empty(), rt_err("stream_error", format!("{safe_url} sent no data")));
     Ok(bytes)
 }
 

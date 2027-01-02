@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::label::{TimedAsk, ask_once_timed, check_text, resolve_agent};
 use crate::store::Store;
-use crate::util::{rfc3339, trimmed, unix_now};
+use crate::util::{delegate_methods, rfc3339, trimmed, unix_now};
 
 use super::base_models::{RlBaseModels, collect_sample_jpegs};
 use super::envs::{RlEnvs, derive_default_objectives};
@@ -64,40 +64,39 @@ pub fn user_prompt(
     target_space: &ActionSpace,
     images: usize,
 ) -> String {
-    let mut p = String::new();
-    p.push_str(&format!(
+    use std::fmt::Write as _;
+    let mut p = format!(
         "Design {count} diverse, executable 2D procedural RL environments for base model '{}' (kind: {}, arch: {}).\n",
         base.name,
         base.kind.as_str(),
         base.arch,
-    ));
-    if !base.classes.is_empty() {
-        p.push_str(&format!(
-            "Base model classes (reuse these exact class names for player/entity class_name fields whenever relevant): {}\n",
-            base.classes.join(", ")
-        ));
-    } else {
+    );
+    if base.classes.is_empty() {
         p.push_str("Base model has no fixed detection classes; choose clear semantic class names (e.g. player, target, hazard, gate).\n");
+    } else {
+        let _ = writeln!(
+            p,
+            "Base model classes (reuse these exact class names for player/entity class_name fields whenever relevant): {}",
+            base.classes.join(", ")
+        );
     }
     if !goal.trim().is_empty() {
-        p.push_str(&format!("Training goal: {}\n", goal.trim()));
+        let _ = writeln!(p, "Training goal: {}", goal.trim());
     }
     if let Some(spread) = trimmed(difficulty_spread) {
-        p.push_str(&format!("Difficulty spread: {spread}\n"));
+        let _ = writeln!(p, "Difficulty spread: {spread}");
     } else if count > 1 {
         p.push_str("Difficulty spread: progress across easy, medium, hard, and adversarial tiers.\n");
     }
     let space_json = serde_json::to_string(target_space).unwrap_or_default();
-    p.push_str(&format!(
-        "Required spec.resolution: [{}, {}]\nRequired spec.action_space: {space_json}\n",
-        target_res[0], target_res[1]
-    ));
-    p.push_str(
-        "Output fields per environment:\n\
+    let _ = write!(
+        p,
+        "Required spec.resolution: [{}, {}]\nRequired spec.action_space: {space_json}\n\
+         Output fields per environment:\n\
          - spec_json: JSON-encoded string of a ProceduralEnvSpec object (fields: name, description, resolution, \
          fps, max_steps, action_space, theme, player, walls, entities, rules).\n\
          - objectives_json: JSON-encoded string of an OmniPlanObjective[] array (e.g. \
-         \"[{\\\"kind\\\":\\\"neural_reward\\\",\\\"weight\\\":1.0}]\").\n\
+         \"[{{\\\"kind\\\":\\\"neural_reward\\\",\\\"weight\\\":1.0}}]\").\n\
          ProceduralEnvSpec rules (keep every value strictly in range):\n\
          - theme: background/accent/wall_color RGB [0..255, 0..255, 0..255]; style in grid|arena|road|corridor|space|plain.\n\
          - shapes: circle, rect, triangle, diamond, ring, ship, car.\n\
@@ -108,14 +107,17 @@ pub fn user_prompt(
          spawn_region in anywhere|edges|top|bottom|left|right|center|ring; radius in [0.015, 0.20], count in [1, 16], \
          respawn (bool), speed in [0.0, 0.20].\n\
          - rules: step_reward in [-10, 10], approach_class/avoid_class/align_class, approach_weight/avoid_penalty/align_weight \
-         in [-100, 100], avoid_min_dist in [0, 1], align_axis null|\"x\"|\"y\"; contacts [{with_class, reward, effect}] \
+         in [-100, 100], avoid_min_dist in [0, 1], align_axis null|\"x\"|\"y\"; contacts [{{with_class, reward, effect}}] \
          with effect in collect_respawn|collect_remove|bounce|damage|terminate_win|terminate_loss; goal_score null|number.\n\
          - Make each environment genuinely distinct in backdrop, wall geometry, entity motions, and reward shaping.\n",
+        target_res[0], target_res[1]
     );
     match images {
         0 => p.push_str("No reference images follow."),
         1 => p.push_str("One reference image from the base model's domain follows."),
-        n => p.push_str(&format!("{n} reference images from the base model's domain follow.")),
+        n => {
+            let _ = write!(p, "{n} reference images from the base model's domain follow.");
+        }
     }
     p
 }
@@ -284,31 +286,33 @@ pub fn parse_generated_envs(
     Ok((rationale, parsed))
 }
 
+delegate_methods! {
+    fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 => if v.is_finite() { v.clamp(lo, hi) } else { fallback };
+}
+
 fn parse_spec_value(val: Value) -> std::result::Result<ProceduralEnvSpec, String> {
     match val {
-        Value::String(s) => serde_json::from_str::<ProceduralEnvSpec>(&s).map_err(|e| e.to_string()),
-        other => serde_json::from_value::<ProceduralEnvSpec>(other).map_err(|e| e.to_string()),
+        Value::String(s) => serde_json::from_str(&s),
+        other => serde_json::from_value(other),
     }
+    .map_err(|e| e.to_string())
+}
+
+/// Validate the generation count and normalize the goal text.
+pub(crate) fn check_generate_request(count: u32, goal: &str) -> Result<String> {
+    crate::util::ensure((MIN_ENV_COUNT..=MAX_ENV_COUNT).contains(&count), || {
+        err_invalid_body(format!("count must be in {MIN_ENV_COUNT}..={MAX_ENV_COUNT}, got {count}"))
+    })?;
+    check_text("goal", goal, MAX_GOAL_CHARS)
 }
 
 fn parse_objectives_value(val: Value) -> Vec<OmniPlanObjective> {
     let items: Vec<Value> = match val {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str::<Vec<Value>>(trimmed).unwrap_or_default()
-            }
-        }
+        Value::String(s) if !s.trim().is_empty() => serde_json::from_str(s.trim()).unwrap_or_default(),
         Value::Array(arr) => arr,
         _ => Vec::new(),
     };
-    items.into_iter().filter_map(|v| serde_json::from_value::<OmniPlanObjective>(v).ok()).collect()
-}
-
-fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+    items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
 }
 
 fn normalize_spec(
@@ -345,22 +349,21 @@ fn normalize_spec(
 
     // Player
     spec.player.class_name = pick_class(&spec.player.class_name, base_classes.first(), "player");
-    spec.player.radius = clamp_finite(spec.player.radius, 0.02, 0.20, 0.055);
-    spec.player.speed = clamp_finite(spec.player.speed, 0.005, 0.25, 0.045);
-    spec.player.start_pos[0] = clamp_finite(spec.player.start_pos[0], 0.05, 0.95, 0.5);
-    spec.player.start_pos[1] = clamp_finite(spec.player.start_pos[1], 0.05, 0.95, 0.5);
-    spec.player.hp = spec.player.hp.clamp(1, 20);
+    (spec.player.radius, spec.player.speed, spec.player.hp) = (
+        clamp_finite(spec.player.radius, 0.02, 0.20, 0.055),
+        clamp_finite(spec.player.speed, 0.005, 0.25, 0.045),
+        spec.player.hp.clamp(1, 20),
+    );
+    spec.player.start_pos = spec.player.start_pos.map(|v| clamp_finite(v, 0.05, 0.95, 0.5));
 
     // Walls
     spec.walls.truncate(MAX_PROCEDURAL_WALLS);
     spec.walls.retain_mut(|w: &mut ProceduralWall| {
-        if !(w.x.is_finite() && w.y.is_finite() && w.w.is_finite() && w.h.is_finite()) {
+        if ![w.x, w.y, w.w, w.h].into_iter().all(f32::is_finite) {
             return false;
         }
-        w.x = w.x.clamp(0.0, 0.96);
-        w.y = w.y.clamp(0.0, 0.96);
-        w.w = w.w.clamp(0.01, (1.0 - w.x).max(0.01));
-        w.h = w.h.clamp(0.01, (1.0 - w.y).max(0.01));
+        (w.x, w.y) = (w.x.clamp(0.0, 0.96), w.y.clamp(0.0, 0.96));
+        (w.w, w.h) = (w.w.clamp(0.01, (1.0 - w.x).max(0.01)), w.h.clamp(0.01, (1.0 - w.y).max(0.01)));
         w.w > 0.0 && w.h > 0.0 && w.x + w.w <= 1.0 && w.y + w.h <= 1.0
     });
 
@@ -378,40 +381,36 @@ fn normalize_spec(
             _ => "target",
         };
         e.class_name = pick_class(&e.class_name, base_classes.get(i + 1), fallback);
-        e.radius = clamp_finite(e.radius, 0.015, 0.20, 0.05);
-        e.count = e.count.clamp(1, 16);
-        e.speed = clamp_finite(e.speed, 0.0, 0.20, 0.02);
+        (e.radius, e.count, e.speed) = (
+            clamp_finite(e.radius, 0.015, 0.20, 0.05),
+            e.count.clamp(1, 16),
+            clamp_finite(e.speed, 0.0, 0.20, 0.02),
+        );
     }
 
     // Rules
     let r = &mut spec.rules;
-    r.step_reward = clamp_finite(r.step_reward, -10.0, 10.0, 0.0);
     for opt in [&mut r.approach_class, &mut r.avoid_class, &mut r.align_class] {
         *opt = trimmed(opt.as_deref()).map(str::to_string);
     }
-    r.approach_weight = clamp_finite(r.approach_weight, -100.0, 100.0, 0.5);
-    r.avoid_min_dist = clamp_finite(r.avoid_min_dist, 0.0, 1.0, 0.18);
-    r.avoid_penalty = clamp_finite(r.avoid_penalty, -100.0, 100.0, 0.0);
+    (r.step_reward, r.approach_weight, r.avoid_min_dist, r.avoid_penalty, r.align_weight) = (
+        clamp_finite(r.step_reward, -10.0, 10.0, 0.0),
+        clamp_finite(r.approach_weight, -100.0, 100.0, 0.5),
+        clamp_finite(r.avoid_min_dist, 0.0, 1.0, 0.18),
+        clamp_finite(r.avoid_penalty, -100.0, 100.0, 0.0),
+        clamp_finite(r.align_weight, -100.0, 100.0, 0.0),
+    );
     r.align_axis = match r.align_axis.as_deref().map(str::trim) {
         Some("x" | "X") => Some("x".into()),
         Some("y" | "Y") => Some("y".into()),
         _ => None,
     };
-    r.align_weight = clamp_finite(r.align_weight, -100.0, 100.0, 0.0);
     r.contacts.retain_mut(|c: &mut ProceduralContactRule| {
-        let trimmed = c.with_class.trim().to_string();
-        if trimmed.is_empty() {
-            return false;
-        }
-        c.with_class = trimmed;
-        c.reward = clamp_finite(c.reward, -1000.0, 1000.0, 1.0);
+        let Some(cls) = trimmed(Some(&c.with_class)) else { return false };
+        (c.with_class, c.reward) = (cls.to_string(), clamp_finite(c.reward, -1000.0, 1000.0, 1.0));
         true
     });
-    if let Some(goal) = r.goal_score
-        && (!goal.is_finite() || goal <= 0.0)
-    {
-        r.goal_score = None;
-    }
+    r.goal_score = r.goal_score.filter(|&g| g.is_finite() && g > 0.0);
 }
 
 /// Resolves the target resolution for environment generation based on request override and base model.
@@ -455,16 +454,6 @@ pub(crate) fn resolve_target_action_space(
     Ok(ActionSpace::Discrete {
         names: vec!["stay".into(), "up".into(), "down".into(), "left".into(), "right".into()],
     })
-}
-
-/// Validate the generation count and normalize the goal text.
-pub(crate) fn check_generate_request(count: u32, goal: &str) -> Result<String> {
-    if !(MIN_ENV_COUNT..=MAX_ENV_COUNT).contains(&count) {
-        return Err(err_invalid_body(format!(
-            "count must be in {MIN_ENV_COUNT}..={MAX_ENV_COUNT}, got {count}"
-        )));
-    }
-    check_text("goal", goal, MAX_GOAL_CHARS)
 }
 
 /// Assemble a generated environment record from the tested procedural specification.

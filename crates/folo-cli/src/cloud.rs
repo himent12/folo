@@ -88,9 +88,7 @@ fn check_secret_size(key: &str, label: &str, len: usize, exceed_verb: &str) -> R
 fn finalize_secret(key: &str, label: &str, raw: String, exceed_verb: &str) -> Result<String, CliError> {
     check_secret_size(key, label, raw.len(), exceed_verb)?;
     let val = raw.trim_end_matches(['\r', '\n']).to_string();
-    if val.trim().is_empty() {
-        return Err(usage(format!("--secret {key}: {label} was empty")));
-    }
+    bail_if!(val.trim().is_empty(), usage(format!("--secret {key}: {label} was empty")));
     Ok(val)
 }
 
@@ -102,9 +100,7 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
         };
     }
     if let Some(path) = source.strip_prefix("file:") {
-        if path.trim().is_empty() {
-            return Err(usage(format!("--secret {key}: file:PATH requires a file path")));
-        }
+        bail_if!(path.trim().is_empty(), usage(format!("--secret {key}: file:PATH requires a file path")));
         let read_err = |e| io_err(format!("reading --secret {key} file '{path}': {e}"));
         let mut buf = Vec::new();
         std::fs::File::open(path)
@@ -119,9 +115,7 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
         return finalize_secret(key, &label, raw, "exceeds");
     }
     if source == "-" {
-        if std::mem::replace(stdin_used, true) {
-            return Err(usage("only one --secret can be read from stdin"));
-        }
+        bail_if!(std::mem::replace(stdin_used, true), usage("only one --secret can be read from stdin"));
         let mut line = String::new();
         std::io::stdin()
             .lock()
@@ -154,9 +148,7 @@ fn connect(args: CloudConnectArgs, out: Out) -> Result<(), CliError> {
     let mut stdin_used = false;
     for s in &args.secret {
         let (key, source) = pair("--secret", s)?;
-        if values.contains_key(key) {
-            return Err(usage(format!("`{key}` was given more than once")));
-        }
+        bail_if!(values.contains_key(key), usage(format!("`{key}` was given more than once")));
         values.insert(key.to_string(), secret(key, source, &mut stdin_used)?);
     }
     let c = cloud

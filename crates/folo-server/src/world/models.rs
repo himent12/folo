@@ -29,8 +29,8 @@ use crate::error::{Error, Result};
 use crate::index::{requested_path, write_atomic};
 use crate::store::{Weights, WeightsFormat, check_run_name, weights_file_name};
 use crate::util::{
-    file_stamp, fnv1a, lock_m, mtime_secs, read_json, remove_file_if_exists, rfc3339, slug, unique_id,
-    write_pretty, write_pretty_warn,
+    ensure, file_stamp, fnv1a, lock_m, mtime_secs, read_json, remove_file_if_exists, rfc3339, slug,
+    unique_id, write_pretty, write_pretty_warn,
 };
 
 use super::datasets::WorldDatasets;
@@ -94,6 +94,19 @@ impl WorldModels {
         pub(crate) fn resolve_model_vae_path(&self, mref: &WorldModelRef) -> Result<PathBuf> => self.resolve_vae_for(&mref.model.id, mref.vae_id.as_deref(), mref.vae_path.as_deref());
         fn vae_links_path(&self) -> PathBuf => self.models_dir.join(VAE_LINKS_FILE);
         fn read_vae_links(&self) -> BTreeMap<String, String> => read_json(&self.vae_links_path()).unwrap_or_default();
+    }
+
+    fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> {
+        read_json::<CachedEval>(&self.eval_dir.join(format!("{id}.json")))
+            .filter(|c| (c.bytes, c.mtime_ns) == stamp)
+            .map(|c| c.report)
+    }
+
+    fn write_cached_eval(&self, id: &str, stamp: (u64, u128), report: &WorldEvalReport) {
+        write_pretty_warn(
+            &self.eval_dir.join(format!("{id}.json")),
+            &CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() },
+        )
     }
 
     /// Lists all world models (from finished runs and `<data_dir>/world/models/`), newest first.
@@ -341,18 +354,14 @@ impl WorldModels {
     pub fn delete(&self, id: &str) -> Result<()> {
         for entry in self.runs.entries() {
             let run = entry.run();
-            if run_owns_model_id(&run, id) {
-                return Err(err_run_active(&run.id));
-            }
+            bail_if!(run_owns_model_id(&run, id), err_run_active(&run.id));
         }
         let mref = self.resolve(id)?;
         let mut owning_entry = None;
         if let Some(run_id) = &mref.model.run_id
             && let Ok(entry) = self.runs.get_entry(run_id)
         {
-            if entry.run().status.is_active() {
-                return Err(err_run_active(run_id));
-            }
+            bail_if!(entry.run().status.is_active(), err_run_active(run_id));
             owning_entry = Some((run_id.clone(), entry));
         }
 
@@ -519,18 +528,6 @@ impl WorldModels {
         })
     }
 
-    fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> {
-        let cached: CachedEval = read_json(&self.eval_dir.join(format!("{id}.json")))?;
-        ((cached.bytes, cached.mtime_ns) == stamp).then_some(cached.report)
-    }
-
-    fn write_cached_eval(&self, id: &str, stamp: (u64, u128), report: &WorldEvalReport) {
-        write_pretty_warn(
-            &self.eval_dir.join(format!("{id}.json")),
-            &CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() },
-        );
-    }
-
     fn set_vae_link(&self, fname: &str, vae_id: &str) -> Result<()> {
         let _guard = lock_m(&self.vae_links_lock);
         let mut links = self.read_vae_links();
@@ -574,8 +571,16 @@ impl WorldModels {
     }
 }
 
-pub(crate) fn is_regular_file(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+crate::util::delegate_methods! {
+    pub(crate) fn is_regular_file(p: &Path) -> bool => std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+}
+
+pub(crate) fn run_owns_model_id(run: &WorldRun, id: &str) -> bool {
+    run.status.is_active()
+        && (world_run_model_id(&run.id, false) == id
+            || world_run_model_id(&run.id, true) == id
+            || run.model_id.as_deref() == Some(id)
+            || run.config.vae_id.as_deref() == Some(id))
 }
 
 pub(crate) use super::{
@@ -616,18 +621,15 @@ pub(crate) fn validate_registered_world_header<V, L>(
     let (task, params, precision) = parse_header_meta(header);
     let validated = match task {
         Some(WORLD_VAE_TASK) => {
-            if req_vae_id.is_some() {
-                return Err(err_invalid_config(
-                    "vae_id is only valid when registering a latent `world` model",
-                ));
-            }
+            bail_if!(
+                req_vae_id.is_some(),
+                err_invalid_config("vae_id is only valid when registering a latent `world` model",)
+            );
             ValidatedWorldWeights::Vae(load_vae()?)
         }
         Some("world") => {
             let meta = load_world()?;
-            if params == 0 {
-                return Err(invalid_weights_err("world weights file contains no model tensors"));
-            }
+            bail_if!(params == 0, invalid_weights_err("world weights file contains no model tensors"));
             let link = match req_vae_id {
                 Some(vid) => {
                     if !meta.model.latent_space {
@@ -673,12 +675,12 @@ pub(crate) fn check_vae_compat(
     vid: &str,
     vcfg: &folo_world::WorldVaeConfig,
 ) -> Result<()> {
-    if world_meta.model.latent_channels != vcfg.latent_channels {
-        return Err(err_invalid_config(format!(
+    ensure(world_meta.model.latent_channels == vcfg.latent_channels, || {
+        err_invalid_config(format!(
             "latent world model latent_channels ({}) does not match VAE '{vid}' latent_channels ({})",
             world_meta.model.latent_channels, vcfg.latent_channels
-        )));
-    }
+        ))
+    })?;
     validate_latent_size(world_meta.model.image_size, vcfg)
 }
 
@@ -687,34 +689,17 @@ pub(crate) fn validate_eval_params(
     default_solver: folo_world::OdeSolver,
     default_denoise_steps: usize,
 ) -> Result<(folo_world::OdeSolver, usize)> {
-    let solver = match req.solver {
-        Some(s) => parse_solver(s)?,
-        None => default_solver,
-    };
-    let denoise_steps = match req.denoise_steps {
-        Some(n) if (1..=128).contains(&n) => n as usize,
-        Some(_) => return Err(err_invalid_config("denoise_steps must be in 1..=128")),
-        None => default_denoise_steps,
-    };
-    if let Some(h) = req.rollout_horizon
-        && !(1..=64).contains(&h)
-    {
-        return Err(err_invalid_config("rollout_horizon must be in 1..=64"));
-    }
-    if let Some(ep) = req.episodes
-        && !(1..=MAX_EVAL_EPISODES).contains(&ep)
-    {
-        return Err(err_invalid_config(format!("episodes must be in 1..={MAX_EVAL_EPISODES}")));
-    }
-    Ok((solver, denoise_steps))
-}
-
-pub(crate) fn run_owns_model_id(run: &WorldRun, id: &str) -> bool {
-    run.status.is_active()
-        && (world_run_model_id(&run.id, false) == id
-            || world_run_model_id(&run.id, true) == id
-            || run.model_id.as_deref() == Some(id)
-            || run.config.vae_id.as_deref() == Some(id))
+    let solver = req.solver.map(parse_solver).transpose()?.unwrap_or(default_solver);
+    ensure(req.denoise_steps.is_none_or(|n| (1..=128).contains(&n)), || {
+        err_invalid_config("denoise_steps must be in 1..=128")
+    })?;
+    ensure(req.rollout_horizon.is_none_or(|h| (1..=64).contains(&h)), || {
+        err_invalid_config("rollout_horizon must be in 1..=64")
+    })?;
+    ensure(req.episodes.is_none_or(|ep| (1..=MAX_EVAL_EPISODES).contains(&ep)), || {
+        err_invalid_config(format!("episodes must be in 1..={MAX_EVAL_EPISODES}"))
+    })?;
+    Ok((solver, req.denoise_steps.map_or(default_denoise_steps, |n| n as usize)))
 }
 
 pub(crate) fn build_vae_model(
@@ -773,8 +758,6 @@ pub(crate) fn build_flow_model(
         None => fallback_action_space(&meta.model.action),
     };
     WorldModel {
-        id,
-        name,
         arch: scale_to_arch(meta.model.scale),
         imgsz: meta.model.image_size[0].max(meta.model.image_size[1]),
         context_frames: meta.model.context_len as u32,
@@ -783,18 +766,14 @@ pub(crate) fn build_flow_model(
         action_space,
         predict_reward,
         predict_done,
-        params,
-        bytes,
-        created,
         run_id,
         dataset_id,
         eval,
-        precision,
-        path,
         width: Some(meta.model.image_size[0]),
         height: Some(meta.model.image_size[1]),
         memory_channels: meta.model.memory_channels as u32,
         latent_space: meta.model.latent_space,
+        ..build_vae_model(id, name, params, bytes, created, precision, path)
     }
 }
 
@@ -836,9 +815,7 @@ fn eval_with_engine<W: folo_world::WorldModel>(
     if let Some((_, loaded)) = ds_pair {
         let target_split = req.split.unwrap_or(Split::Val);
         let split_ds = loaded.split(to_data_split(target_split));
-        if split_ds.is_empty() {
-            return Err(empty_split_eval_err(target_split, !loaded.train.is_empty()));
-        }
+        bail_if!(split_ds.is_empty(), empty_split_eval_err(target_split, !loaded.train.is_empty()));
         let max_ep_len = (0..split_ds.len()).map(|i| split_ds.episode_len(i)).max().unwrap_or(0);
         let horizon = req
             .rollout_horizon

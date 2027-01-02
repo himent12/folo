@@ -236,15 +236,12 @@ impl Store for RealStore {
     }
 
     fn create_synthetic(&self, req: SyntheticDataset) -> Result<Dataset> {
-        if req.name.trim().is_empty() {
-            return Err(Error::invalid_body("name must not be empty"));
-        }
-        if !(1..=MAX_SYNTHETIC_IMAGES).contains(&req.images) {
-            return Err(Error::invalid_body(format!("images must be in 1..={MAX_SYNTHETIC_IMAGES}")));
-        }
-        if !(32..=4096).contains(&req.imgsz) {
-            return Err(Error::invalid_body("imgsz must be in 32..=4096"));
-        }
+        bail_if!(req.name.trim().is_empty(), Error::invalid_body("name must not be empty"));
+        bail_if!(
+            !(1..=MAX_SYNTHETIC_IMAGES).contains(&req.images),
+            Error::invalid_body(format!("images must be in 1..={MAX_SYNTHETIC_IMAGES}"))
+        );
+        bail_if!(!(32..=4096).contains(&req.imgsz), Error::invalid_body("imgsz must be in 32..=4096"));
         let names: Vec<String> = req.classes.iter().map(|c| c.trim().to_string()).collect();
         let shapes =
             folo_data::synthetic::shapes_for(&names).map_err(|e| Error::invalid_body(e.to_string()))?;

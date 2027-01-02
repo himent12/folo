@@ -71,9 +71,7 @@ impl PaintOptions {
         width: usize,
     ) -> Result<(), String> {
         let (colors, opacity) = self.resolve(names)?;
-        if mask.data().is_empty() {
-            return Err(format!("the mask is empty ({}x{})", mask.width(), mask.height()));
-        }
+        bail_if!(mask.data().is_empty(), format!("the mask is empty ({}x{})", mask.width(), mask.height()));
         let table = colors.map(|color| Blend::new(color, opacity));
         blend(mask.data(), mask.width(), rgba, width, |class| table[usize::from(class)])
     }

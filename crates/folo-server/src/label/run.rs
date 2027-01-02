@@ -13,7 +13,7 @@ use super::ask::{BatchState, ScratchDir};
 use super::dataset::read_verified_image;
 use super::job::{Job, State};
 use super::prompt::{self, ImageSize, Labels};
-use crate::util::{rfc3339, unix_now};
+use crate::util::{delegate_methods, rfc3339, unix_now};
 
 /// Default longest side, in pixels, of an image sent to an agent.
 pub const AGENT_IMAGE_SIDE: u32 = 1024;
@@ -100,9 +100,11 @@ pub fn run(job: &Job, plan: &Plan) {
 }
 
 impl Run<'_> {
-    fn agent_name(&self) -> &'static str {
-        self.plan.agent.id().display_name()
+    delegate_methods! {
+        fn agent_name(&self) -> &'static str => self.plan.agent.id().display_name();
+        fn save(&self, state: &State) -> bool => self.job.save(state).inspect_err(|e| tracing::warn!(job = %self.job.id, "{e}")).is_ok();
     }
+
     fn work(&self) {
         while !self.batch.cancelled() {
             let Some((n, ids)) = self.queue.lock().unwrap().pop_front() else { break };
@@ -284,10 +286,6 @@ impl Run<'_> {
         self.job.emit_job(&state);
     }
 
-    fn save(&self, state: &State) -> bool {
-        self.job.save(state).inspect_err(|e| tracing::warn!(job = %self.job.id, "{e}")).is_ok()
-    }
-
     fn finish(&self) {
         let fatal = self.batch.take_fatal();
         let _ = std::fs::remove_dir_all(self.job.dir.join("tmp"));
@@ -361,14 +359,6 @@ impl Drop for CloseOnPanic<'_> {
     }
 }
 
-pub(super) fn plural(n: u64, word: &'static str) -> String {
-    match (n, word) {
-        (1, _) => word.to_string(),
-        (_, "box") => "boxes".to_string(),
-        _ => format!("{word}s"),
-    }
-}
-
 /// An image as an agent gets it: the JPEG and its size, which the prompt states and the reply's pixels are of.
 pub struct AgentImage {
     /// JPEG-encoded image bytes.
@@ -380,15 +370,23 @@ pub struct AgentImage {
 }
 
 impl AgentImage {
-    /// `(width, height)` as sent to the agent.
-    pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+    delegate_methods! {
+        /// `(width, height)` as sent to the agent.
+        pub fn size(&self) -> (u32, u32) => (self.width, self.height);
     }
 }
 
-/// The image at `path` as an agent gets it: upright, at most `side` pixels on its long side, JPEG.
-pub fn agent_jpeg(path: &Path, side: u32) -> Result<AgentImage, String> {
-    agent_jpeg_of(folo_data::read_image(path).map_err(|e| e.to_string())?, side)
+delegate_methods! {
+    /// The image at `path` as an agent gets it: upright, at most `side` pixels on its long side, JPEG.
+    pub fn agent_jpeg(path: &Path, side: u32) -> Result<AgentImage, String> => agent_jpeg_of(folo_data::read_image(path).map_err(|e| e.to_string())?, side);
+}
+
+pub(super) fn plural(n: u64, word: &'static str) -> String {
+    match (n, word) {
+        (1, _) => word.to_string(),
+        (_, "box") => "boxes".to_string(),
+        _ => format!("{word}s"),
+    }
 }
 
 fn agent_jpeg_verified(

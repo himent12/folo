@@ -22,13 +22,10 @@ use super::{data_error, format_name, format_of, invalid_ds, rel, splits_json};
 pub(super) fn check(args: CheckArgs, out: Out) -> Result<(), CliError> {
     let perceptual_threshold = if args.perceptual || args.dhash_threshold.is_some() {
         let thr = args.dhash_threshold.unwrap_or(DEFAULT_DHASH_THRESHOLD);
-        if !bounds::DHASH_THRESHOLD.contains_u64(u64::from(thr)) {
-            return Err(invalid_ds(
-                "check",
-                format!("--dhash-threshold must be in 0..=64, got {thr}"),
-                false,
-            ));
-        }
+        bail_if!(
+            !bounds::DHASH_THRESHOLD.contains_u64(u64::from(thr)),
+            invalid_ds("check", format!("--dhash-threshold must be in 0..=64, got {thr}"), false,)
+        );
         Some(thr)
     } else {
         None
@@ -77,9 +74,7 @@ pub(super) fn check(args: CheckArgs, out: Out) -> Result<(), CliError> {
         },
         "filtered_out": report.issues.len().saturating_sub(issues.len()), "issues": issues, "seconds": secs,
     });
-    if let Some(p) = perceptual {
-        record["perceptual"] = p;
-    }
+    json_set!(record, if let Some(p) = perceptual => "perceptual": p);
     out.record(&record);
     out.human_lines(check_lines(&report, args.fix_dry_run, human_min, secs));
     if report.is_clean() {
@@ -147,8 +142,7 @@ fn append_perceptual_audit(path: &Path, report: &mut CheckReport, threshold: u32
         );
     }
     json!({
-        "threshold": threshold,
-        "near_duplicate_groups": audit.near_duplicate_groups.len(),
+        "threshold": threshold, "near_duplicate_groups": audit.near_duplicate_groups.len(),
         "near_duplicate_leakage": audit.near_duplicate_leakage.len(),
     })
 }

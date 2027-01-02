@@ -162,10 +162,11 @@ pub(super) fn best_from_ckpt(best: folo_nn::io::BestState, max_epoch: Option<u32
 }
 
 pub(super) fn merge_best(
-    mut best: Option<BestEpoch>,
+    best: Option<BestEpoch>,
     epochs: &[folo_api::Epoch],
     ckpt: Option<BestEpoch>,
 ) -> Option<BestEpoch> {
+    let mut best = best;
     for e in epochs {
         if best.is_none_or(|b| e.val.map50_95 > b.map50_95) {
             best = Some(BestEpoch { epoch: e.epoch, map50_95: e.val.map50_95 });
@@ -177,6 +178,18 @@ pub(super) fn merge_best(
         best = Some(cb);
     }
     best
+}
+
+/// Atomically appends `line\n` to `path`, logging any write failure.
+pub(crate) fn append_line(path: &Path, line: &str) {
+    if let Err(e) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+    {
+        tracing::warn!("writing {}: {e}", path.display());
+    }
 }
 
 struct RunState {
@@ -213,18 +226,6 @@ struct Measure {
     device: folo_core::Device,
     first: Option<(u32, f64)>,
     last_step: Option<Step>,
-}
-
-/// Atomically appends `line\n` to `path`, logging any write failure.
-pub(crate) fn append_line(path: &Path, line: &str) {
-    let r = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
-    if let Err(e) = r {
-        tracing::warn!("writing {}: {e}", path.display());
-    }
 }
 
 fn append_after_newline(path: &Path, what: &str, record: Option<&str>) {
@@ -270,15 +271,19 @@ pub(crate) struct Pending<Job> {
 }
 
 impl<Job> Pending<Job> {
-    pub(crate) fn check_open(&self) -> Result<()> {
-        if self.shutdown {
-            return Err(shutting_down());
-        }
-        Ok(())
+    crate::util::delegate_methods! {
+        pub(crate) fn check_open(&self) -> Result<()> => if self.shutdown { Err(shutting_down()) } else { Ok(()) };
     }
 }
 
 impl<Job, Entry> TrainingQueue<Job, Entry> {
+    crate::util::delegate_methods! {
+        pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Pending<Job>> => crate::util::lock_m(&self.pending);
+        pub(crate) fn notify(&self) => self.wake.notify_all();
+        pub(crate) fn finish(&self) => { *crate::util::lock_m(&self.active) = None; self.idle.notify_all(); };
+        pub(crate) fn stop_active(&self, stop: impl FnOnce(&Entry)) => if let Some(e) = crate::util::lock_m(&self.active).clone() { stop(&e); };
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             pending: Mutex::new(Pending { runs: VecDeque::new(), shutdown: false }),
@@ -289,10 +294,40 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
         }
     }
 
-    crate::util::delegate_methods! {
-        pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Pending<Job>> => crate::util::lock_m(&self.pending);
-        pub(crate) fn notify(&self) => self.wake.notify_all();
-        pub(crate) fn finish(&self) => { *crate::util::lock_m(&self.active) = None; self.idle.notify_all(); };
+    pub(crate) fn next(&self, entry: impl FnOnce(&Job) -> &Arc<Entry>) -> Option<Job> {
+        let mut q = self.lock();
+        while !q.shutdown {
+            if let Some(job) = q.runs.pop_front() {
+                *crate::util::lock_m(&self.active) = Some(entry(&job).clone());
+                return Some(job);
+            }
+            q = self.wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        None
+    }
+
+    pub(crate) fn close(&self) -> Vec<Job> {
+        let queued = {
+            let mut q = self.lock();
+            q.shutdown = true;
+            q.runs.drain(..).collect()
+        };
+        self.notify();
+        queued
+    }
+
+    pub(crate) fn wait_idle(&self, wait: Option<Duration>) {
+        if let Some(wait) = wait {
+            let t0 = Instant::now();
+            let mut active = crate::util::lock_m(&self.active);
+            while active.is_some() && t0.elapsed() < wait {
+                active = self
+                    .idle
+                    .wait_timeout(active, Duration::from_millis(50))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }
     }
 
     pub(crate) fn ensure_worker<S: Send + Sync + 'static>(
@@ -312,49 +347,6 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
             *started = true;
         }
         Ok(())
-    }
-
-    pub(crate) fn next(&self, entry: impl FnOnce(&Job) -> &Arc<Entry>) -> Option<Job> {
-        let mut q = self.lock();
-        while !q.shutdown {
-            if let Some(job) = q.runs.pop_front() {
-                // Publish the active entry before unlocking so shutdown cannot miss it.
-                *crate::util::lock_m(&self.active) = Some(entry(&job).clone());
-                return Some(job);
-            }
-            q = self.wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        None
-    }
-
-    pub(crate) fn close(&self) -> Vec<Job> {
-        let queued = {
-            let mut q = self.lock();
-            q.shutdown = true;
-            q.runs.drain(..).collect()
-        };
-        self.notify();
-        queued
-    }
-
-    pub(crate) fn stop_active(&self, stop: impl FnOnce(&Entry)) {
-        if let Some(e) = crate::util::lock_m(&self.active).clone() {
-            stop(&e);
-        }
-    }
-
-    pub(crate) fn wait_idle(&self, wait: Option<Duration>) {
-        if let Some(wait) = wait {
-            let t0 = Instant::now();
-            let mut active = crate::util::lock_m(&self.active);
-            while active.is_some() && t0.elapsed() < wait {
-                active = self
-                    .idle
-                    .wait_timeout(active, Duration::from_millis(50))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
-            }
-        }
     }
 }
 

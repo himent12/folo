@@ -1,5 +1,13 @@
 //! FOLO Studio HTTP + SSE server (`docs/API.md`), built on axum around [`Store`].
 
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+
 pub mod bench;
 pub mod cli;
 pub mod cloud;
@@ -101,10 +109,9 @@ impl Token {
 
     fn matches(&self, presented: &[u8]) -> bool {
         let token = self.0.as_bytes();
-        let diff = token.iter().enumerate().fold(token.len() ^ presented.len(), |d, (i, &t)| {
+        std::hint::black_box(token.iter().enumerate().fold(token.len() ^ presented.len(), |d, (i, &t)| {
             d | usize::from(t ^ presented.get(i).copied().unwrap_or(0))
-        });
-        std::hint::black_box(diff) == 0
+        })) == 0
     }
 }
 
@@ -170,6 +177,8 @@ crate::util::delegate_methods! {
     /// True when `dir` holds an `index.html`.
     pub fn web_dir_ready(dir: &Path) -> bool => dir.join("index.html").is_file();
     fn request_span(req: &Request) -> tracing::Span => tracing::info_span!("request", method = %req.method(), uri = req.uri().path(), version = ?req.version(), request_id = req.headers().get(request_id::HEADER).and_then(|id| id.to_str().ok()));
+    /// Sends small writes at once, as the HTTPS listener does.
+    fn no_delay(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> => listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); });
 }
 
 fn is_loopback_origin(origin: &HeaderValue) -> bool {
@@ -197,10 +206,8 @@ fn host_name(host: &str) -> Option<String> {
     } else {
         host.split_once(':').map_or((host, None), |(n, p)| (n, Some(p)))
     };
-    if name.is_empty() || port.is_some_and(|p| p.parse::<u16>().is_err()) {
-        return None;
-    }
-    Some(name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
+    (!name.is_empty() && !port.is_some_and(|p| p.parse::<u16>().is_err()))
+        .then(|| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
 }
 
 fn is_loopback_name(name: &str) -> bool {
@@ -338,6 +345,15 @@ impl Server {
         pub fn close_streams(&self) => { self.shutdown.send_replace(true); };
     }
 
+    fn warn_unprotected_listener(&self, listener: &TcpListener) {
+        if !self.token
+            && let Ok(addr) = listener.local_addr()
+            && !addr.ip().is_loopback()
+        {
+            tracing::warn!(%addr, "the API has no token and listens beyond loopback: anyone who can reach this port can use it (start the server with --token)");
+        }
+    }
+
     fn with_embedded(
         store: Arc<dyn Store>,
         opts: Options,
@@ -448,19 +464,6 @@ impl Server {
         let served = tls::serve_tls(listener, self.router, tls, self.shutdown, signal).await;
         finish_shutdown(self.store, served).await
     }
-
-    fn warn_unprotected_listener(&self, listener: &TcpListener) {
-        if !self.token
-            && let Ok(addr) = listener.local_addr()
-            && !addr.ip().is_loopback()
-        {
-            tracing::warn!(
-                %addr,
-                "the API has no token and listens beyond loopback: anyone who can reach this port can use it \
-                 (start the server with --token)"
-            );
-        }
-    }
 }
 
 async fn finish_shutdown(store: Arc<dyn Store>, served: std::io::Result<()>) -> std::io::Result<()> {
@@ -484,15 +487,6 @@ pub async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
-}
-
-/// Sends small writes at once, as the HTTPS listener does. Otherwise a live event that is written just after another one
-/// waits until the client has acknowledged that one, a full round trip, and an answer on another connection can
-/// overtake it.
-fn no_delay(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
-    listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    })
 }
 
 #[cfg(test)]

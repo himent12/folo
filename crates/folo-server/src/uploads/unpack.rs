@@ -10,12 +10,22 @@ use crate::error::{Error, Result};
 use super::pipe::{Pipe, PipeReader};
 use super::{invalid, io_error, truncated};
 
-fn unreadable(e: std::io::Error) -> Error {
-    invalid(format!("not a readable tar archive: {e}"))
+crate::util::delegate_methods! {
+    fn unreadable(e: std::io::Error) -> Error => invalid(format!("not a readable tar archive: {e}"));
+    fn bad_rel(p: &Path) -> Error => invalid(format!("{}: only relative paths inside the dataset folder are accepted", p.display()));
 }
 
-fn bad_rel(p: &Path) -> Error {
-    invalid(format!("{}: only relative paths inside the dataset folder are accepted", p.display()))
+fn check_clash(root: &Path, rel: &Path, dir: bool) -> Result<()> {
+    file_folder_clash(root, rel, dir).map_or(Ok(()), |clash| {
+        Err(invalid(format!("{clash} is both a file and a folder in the archive; rename one and pack again")))
+    })
+}
+
+fn folded(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().trim_end_matches(['.', ' ']).to_lowercase())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Most folders remembered at a time by [`Folders`].
@@ -27,8 +37,8 @@ const MAX_FOLDERS: usize = 1024;
 struct Folders(HashSet<PathBuf>);
 
 impl Folders {
-    fn has(&self, rel: &Path) -> bool {
-        rel.parent().is_some_and(|dir| self.0.contains(dir))
+    crate::util::delegate_methods! {
+        fn has(&self, rel: &Path) -> bool => rel.parent().is_some_and(|dir| self.0.contains(dir));
     }
 
     fn add(&mut self, rel: &Path) {
@@ -37,12 +47,6 @@ impl Folders {
         }
         self.0.extend(rel.parent().map(Path::to_path_buf));
     }
-}
-
-fn check_clash(root: &Path, rel: &Path, dir: bool) -> Result<()> {
-    file_folder_clash(root, rel, dir).map_or(Ok(()), |clash| {
-        Err(invalid(format!("{clash} is both a file and a folder in the archive; rename one and pack again")))
-    })
 }
 
 pub(super) fn unpack(pipe: &Arc<Pipe>, root: &Path) -> Result<()> {
@@ -58,9 +62,7 @@ pub(super) fn unpack(pipe: &Arc<Pipe>, root: &Path) -> Result<()> {
         }
         let rel = entry_path(&entry)?;
         let path = root.join(&rel);
-        if !path.starts_with(root) {
-            return Err(bad_rel(&rel));
-        }
+        bail_if!(!path.starts_with(root), bad_rel(&rel));
         let known_folder = (kind.is_file() || kind.is_contiguous()) && folders.has(&rel);
         if !known_folder {
             check_clash(root, &rel, kind.is_dir())?;
@@ -68,9 +70,7 @@ pub(super) fn unpack(pipe: &Arc<Pipe>, root: &Path) -> Result<()> {
         if kind.is_dir() {
             std::fs::create_dir_all(&path).map_err(|e| io_error("creating", &path, e))?;
         } else if kind.is_file() || kind.is_contiguous() {
-            if rel.as_os_str().is_empty() {
-                return Err(invalid("a file entry without a name"));
-            }
+            bail_if!(rel.as_os_str().is_empty(), invalid("a file entry without a name"));
             let name = folo_api::json::path(&rel);
             if let Some(other) = files.insert(folded(&rel), name.clone())
                 && other != name
@@ -167,22 +167,13 @@ fn file_folder_clash(root: &Path, rel: &Path, dir: bool) -> Option<String> {
     None
 }
 
-fn folded(rel: &Path) -> String {
-    rel.components()
-        .map(|c| c.as_os_str().to_string_lossy().trim_end_matches(['.', ' ']).to_lowercase())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 fn write_entry(entry: &mut tar::Entry<impl Read>, path: &Path, name: &str, buf: &mut [u8]) -> Result<()> {
     let res = (|| -> Result<()> {
         let mut file = std::fs::File::create(path).map_err(|e| io_error("creating", path, e))?;
         let mut left = entry.size();
         while left > 0 {
             let n = entry.read(buf).map_err(unreadable)?;
-            if n == 0 {
-                return Err(truncated(format!("the stream ends inside {name}")));
-            }
+            bail_if!(n == 0, truncated(format!("the stream ends inside {name}")));
             file.write_all(&buf[..n]).map_err(|e| io_error("writing", path, e))?;
             left = left.saturating_sub(n as u64);
         }

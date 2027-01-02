@@ -494,9 +494,7 @@ impl Inner {
                     for (name, value) in of_task.into_iter().filter(|(_, v)| *v != json!([])) {
                         image[name] = value;
                     }
-                    if !images.push(image) {
-                        return Err(too_large(i + 1));
-                    }
+                    bail_if!(!images.push(image), too_large(i + 1));
                 }
                 // `not_implemented` (older server without `predict_options`, `threshold_calibration`, or
                 // `inference_presets`) applies to the whole batch; per-image `invalid_config` (e.g. an
@@ -661,12 +659,8 @@ fn read_bounded_file(
 ) -> Result<(String, Vec<u8>), Error> {
     let shown = folo_api::json::path(path);
     let meta = std::fs::metadata(path).map_err(|e| on_meta_err(&shown, e))?;
-    if !meta.is_file() {
-        return Err(invalid_arguments(format!("{shown} is not a file")));
-    }
-    if meta.len() > max_bytes {
-        return Err(on_too_large(&shown, meta.len()));
-    }
+    bail_if!(!meta.is_file(), invalid_arguments(format!("{shown} is not a file")));
+    bail_if!(meta.len() > max_bytes, on_too_large(&shown, meta.len()));
     let bytes = std::fs::read(path).map_err(|e| Error::internal(format!("reading {shown}: {e}")))?;
     Ok((shown, bytes))
 }
@@ -776,13 +770,9 @@ pub(super) fn decode_bounded_base64(
     on_invalid: impl Fn(base64::DecodeError) -> Error,
 ) -> Result<Vec<u8>, Error> {
     let trimmed = raw.trim();
-    if trimmed.len() as u64 > max.div_ceil(3) * 4 {
-        return Err(on_too_large());
-    }
+    bail_if!(trimmed.len() as u64 > max.div_ceil(3) * 4, on_too_large());
     let bytes = base64::engine::general_purpose::STANDARD.decode(trimmed).map_err(on_invalid)?;
-    if bytes.len() as u64 > max {
-        return Err(on_too_large());
-    }
+    bail_if!(bytes.len() as u64 > max, on_too_large());
     Ok(bytes)
 }
 

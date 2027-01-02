@@ -161,9 +161,7 @@ pub(super) fn export<T: Task>(
     );
     let meta = file.meta();
     let fused = args.format != ExportFormatArg::Weights;
-    if !fused && meta.fused {
-        return Err(fused_source_error(&args.model));
-    }
+    bail_if!(!fused && meta.fused, fused_source_error(&args.model));
     let imgsz = args.imgsz.unwrap_or(file.imgsz());
     let onnx = args.format == ExportFormatArg::Onnx;
     if onnx {

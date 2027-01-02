@@ -142,9 +142,7 @@ pub fn parse_answer(text: &str, designer: BenchDesigner) -> Result<BenchPlan, St
             why: clean_text(c.get("why"), MAX_WHY_CHARS),
         });
     }
-    if conditions.is_empty() {
-        return Err("the answer names no condition of the catalog".into());
-    }
+    bail_if!(conditions.is_empty(), "the answer names no condition of the catalog".into());
     folo_bench::check_plan(&BenchPlan {
         conditions,
         rationale: clean_text(o.rationale.as_ref(), MAX_RATIONALE_CHARS),

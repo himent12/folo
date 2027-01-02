@@ -101,8 +101,11 @@ impl Labels {
             here(l) => l.query(id, q),
             http(h) => {
                 if q.path.is_some() && !h.has_feature(folo_api::FEATURE_LABEL_IMAGE_PATH)? {
-                    return Err(Error::new(http::StatusCode::NOT_IMPLEMENTED, "not_implemented",
-                        format!("the folo serve at {} is too old to find an image by its path", h.base())));
+                    return Err(Error::new(
+                        http::StatusCode::NOT_IMPLEMENTED,
+                        "not_implemented",
+                        format!("the folo serve at {} is too old to find an image by its path", h.base()),
+                    ));
                 }
                 if (q.reviewed.is_some() || q.ids.is_some()) && !h.has_feature(folo_api::FEATURE_LABEL_IMAGE_FILTERS)? {
                     return filter_here(h, id, q);

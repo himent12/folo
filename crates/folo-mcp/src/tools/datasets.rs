@@ -143,9 +143,7 @@ impl Inner {
             if proxy.is_mock() {
                 return Ok(());
             }
-            if !crate::confine::is_local_url(proxy.base()) {
-                return Err(confined_remote_err(tool, proxy.base()));
-            }
+            bail_if!(!crate::confine::is_local_url(proxy.base()), confined_remote_err(tool, proxy.base()));
             let Some(remote_dir) = proxy.system()?.data_dir else {
                 return Err(Error::new(
                     http::StatusCode::FORBIDDEN,

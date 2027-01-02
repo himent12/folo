@@ -66,22 +66,9 @@ pub struct RlEnvFilter {
 impl RlEnvFilter {
     /// Returns `true` when `env` satisfies every populated filter field.
     pub fn matches(&self, env: &RlEnv) -> bool {
-        if let Some(src) = self.source
-            && env.source != src
-        {
-            return false;
-        }
-        if let Some(ref base) = self.base_model_id
-            && env.base_model_id.as_deref() != Some(base.as_str())
-        {
-            return false;
-        }
-        if let Some(diff) = self.difficulty
-            && env.difficulty != diff
-        {
-            return false;
-        }
-        true
+        self.source.is_none_or(|s| env.source == s)
+            && self.base_model_id.as_deref().is_none_or(|b| env.base_model_id.as_deref() == Some(b))
+            && self.difficulty.is_none_or(|d| env.difficulty == d)
     }
 }
 
@@ -161,6 +148,22 @@ pub struct RlService {
 }
 
 impl RlService {
+    crate::util::delegate_methods! {
+        /// Root `<data_dir>/rl` path.
+        pub fn root(&self) -> &Path => &self.root;
+    }
+
+    /// Overrides the default compute device (`auto`, `cpu`, `gpu:<n>`).
+    pub fn set_device(&self, device: &str) {
+        *write_rw(&self.device) = device.to_string();
+        self.runs.set_default_device(device);
+    }
+    /// Signals cancellation for in-flight env generation and shuts down active RL runs cleanly.
+    pub fn shutdown(&self, wait: Option<Duration>) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.runs.shutdown(wait);
+    }
+
     /// Opens or initializes `<data_dir>/rl/{base_models.json,envs/,runs/,policies/}`.
     pub fn open(data_dir: &Path) -> Self {
         let root = data_dir.join("rl");
@@ -177,23 +180,6 @@ impl RlService {
             policies,
             runs,
         }
-    }
-
-    /// Overrides the default compute device (`auto`, `cpu`, `gpu:<n>`).
-    pub fn set_device(&self, device: &str) {
-        *write_rw(&self.device) = device.to_string();
-        self.runs.set_default_device(device);
-    }
-
-    /// Signals cancellation for in-flight env generation and shuts down active RL runs cleanly.
-    pub fn shutdown(&self, wait: Option<Duration>) {
-        self.closing.store(true, Ordering::SeqCst);
-        self.runs.shutdown(wait);
-    }
-
-    /// Root `<data_dir>/rl` path.
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 }
 
@@ -227,24 +213,22 @@ impl RlStore for RlService {
     }
 }
 
-// --- Shared conversions, encoding, and error helpers ---
+crate::util::delegate_methods! {
+    /// Converts a `folo-data` [`ActionSpace`] to a wire [`WorldActionSpace`].
+    pub fn from_data_action_space(space: &ActionSpace) -> WorldActionSpace => crate::world::action_space_to_api(space);
+    /// Encodes an RGB [`Image`] into PNG bytes wrapped in [`ImageData`].
+    pub fn encode_png(img: &Image) -> Result<ImageData> => Ok(ImageData { content_type: "image/png", bytes: crate::world::encode_png(img)?, immutable: false });
+    /// `400 invalid_body`.
+    pub fn err_invalid_body(msg: impl Into<String>) -> Error => Error::invalid_body(msg);
+    /// `400 invalid_config`.
+    pub fn err_invalid_config(msg: impl Into<String>) -> Error => Error::invalid_config(msg);
+}
 
 /// Converts a wire [`WorldActionSpace`] to a `folo-data` [`ActionSpace`].
 pub fn to_data_action_space(space: &WorldActionSpace) -> Result<ActionSpace> {
     let data = crate::world::action_space_to_data(space)?;
     data.validate().map_err(|e| err_invalid_config(format!("action_space: {e}")))?;
     Ok(data)
-}
-
-/// Converts a `folo-data` [`ActionSpace`] to a wire [`WorldActionSpace`].
-pub fn from_data_action_space(space: &ActionSpace) -> WorldActionSpace {
-    crate::world::action_space_to_api(space)
-}
-
-/// Encodes an RGB [`Image`] into PNG bytes wrapped in [`ImageData`].
-pub fn encode_png(img: &Image) -> Result<ImageData> {
-    let bytes = crate::world::encode_png(img)?;
-    Ok(ImageData { content_type: "image/png", bytes, immutable: false })
 }
 
 /// Maps an [`RlRunStatus`] onto the shared wire [`RunStatus`] carried by [`StatusEvent`].
@@ -271,15 +255,6 @@ pub fn omni_error(err: OmniError) -> Error {
         OmniError::Core(c) => crate::world::core_error_status(&c, msg),
         OmniError::Stopped => Error::conflict("run_not_active", msg),
     }
-}
-
-/// `400 invalid_body`.
-pub fn err_invalid_body(msg: impl Into<String>) -> Error {
-    Error::invalid_body(msg)
-}
-/// `400 invalid_config`.
-pub fn err_invalid_config(msg: impl Into<String>) -> Error {
-    Error::invalid_config(msg)
 }
 
 crate::error::define_err_fns! {

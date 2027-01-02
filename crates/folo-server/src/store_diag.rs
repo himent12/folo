@@ -8,6 +8,7 @@ use folo_api::{
 };
 
 use crate::error::{Error, Result};
+use crate::util::ensure;
 
 pub use crate::tasks::{
     DEFAULT_MASK_SIZE, DEFAULT_TOP_K, MAX_MASK_SIZE, MIN_MASK_SIZE, OutputOptions, check_predict_model,
@@ -122,32 +123,31 @@ impl Default for PredictPostproc {
 }
 
 impl PredictPostproc {
-    /// True when every setting matches the default.
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
+    crate::util::delegate_methods! {
+        /// True when every setting matches the default.
+        pub fn is_default(&self) -> bool => *self == Self::default();
     }
 }
 
 /// Validates [`PredictPostproc`].
 pub fn check_predict_postproc(p: &PredictPostproc) -> Result<()> {
-    if !(0.0..=1.0).contains(&p.fusion_iou) {
-        return Err(bad_field("fusion_iou", format!("must be in 0..=1, got {}", p.fusion_iou)));
+    ensure((0.0..=1.0).contains(&p.fusion_iou), || {
+        bad_field("fusion_iou", format!("must be in 0..=1, got {}", p.fusion_iou))
+    })?;
+    ensure((0.0..1.0).contains(&p.iou_alpha), || {
+        bad_field("iou_alpha", format!("must be in [0, 1), got {}", p.iou_alpha))
+    })?;
+    if let NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } = p.nms_kind {
+        ensure(sigma.is_finite() && sigma > 0.0, || {
+            bad_field("nms_kind", format!("Gaussian NMS sigma must be finite and > 0, got {sigma}"))
+        })?;
     }
-    if !(0.0..1.0).contains(&p.iou_alpha) {
-        return Err(bad_field("iou_alpha", format!("must be in [0, 1), got {}", p.iou_alpha)));
-    }
-    if let NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } = p.nms_kind
-        && (!sigma.is_finite() || sigma <= 0.0)
-    {
-        return Err(bad_field("nms_kind", format!("Gaussian NMS sigma must be finite and > 0, got {sigma}")));
-    }
-    if p.nms_kind.is_soft() && (p.score != ScoreRule::None || p.fusion.wants_owner()) {
-        return Err(bad_field(
+    ensure(!(p.nms_kind.is_soft() && (p.score != ScoreRule::None || p.fusion.wants_owner())), || {
+        bad_field(
             "nms_kind",
             "cannot combine Soft-NMS or Matrix-NMS with score rescoring or `sebf`/`w2` box fusion",
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Optional preset and explicit post-processing overrides shared by `POST /api/predict` and `POST /api/val`.
@@ -264,6 +264,15 @@ pub(crate) fn clamp_predict_max_det(options: &mut PredictOptions, resolved_max_d
     resolved_max_det
 }
 
+/// Parses an optional JSON value into [`Option<NmsKind>`] (`null` / absent returns `None`).
+pub fn parse_nms_kind_value(raw: Option<serde_json::Value>) -> Result<Option<NmsKind>> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => parse_nms_kind_str(&s).map(Some),
+        Some(v) => serde_json::from_value(v).map(Some).map_err(|e| bad_field("nms_kind", e)),
+    }
+}
+
 /// Runs model-independent validation shared by real and mock `predict_with_spec`.
 pub(crate) fn prevalidate_predict(input: &crate::store::PredictInput, spec: &InferenceSpec) -> Result<()> {
     check_predict_options(&input.options)?;
@@ -299,136 +308,116 @@ pub fn parse_nms_kind_str(s: &str) -> Result<NmsKind> {
     }
 }
 
-/// Parses an optional JSON value into [`Option<NmsKind>`] (`null` / absent returns `None`).
-pub fn parse_nms_kind_value(raw: Option<serde_json::Value>) -> Result<Option<NmsKind>> {
-    match raw {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => parse_nms_kind_str(&s).map(Some),
-        Some(v) => serde_json::from_value(v).map(Some).map_err(|e| bad_field("nms_kind", e)),
-    }
-}
-
 /// Validates [`InferenceSpec`] and its compatibility with `options` before touching models or proxies.
 pub fn check_inference_spec(spec: &InferenceSpec, options: &PredictOptions) -> Result<()> {
-    if spec.preset == Some(InferencePreset::Unknown) {
-        return Err(bad_field("preset", "expected fast, balanced, or accurate"));
-    }
+    ensure(spec.preset != Some(InferencePreset::Unknown), || {
+        bad_field("preset", "expected fast, balanced, or accurate")
+    })?;
     check_unit("conf", spec.conf)?;
     check_unit("iou", spec.iou)?;
-    if spec.max_det == Some(0) {
-        return Err(bad_field("max_det", "must be at least 1"));
-    }
+    ensure(spec.max_det != Some(0), || bad_field("max_det", "must be at least 1"))?;
     check_predict_postproc(&spec.to_legacy_postproc())?;
-    if spec.refine_edges == Some(true) && (options.tile.is_some() || options.tta.is_some()) {
-        return Err(bad_field(
+    ensure(!(spec.refine_edges == Some(true) && (options.tile.is_some() || options.tta.is_some())), || {
+        bad_field(
             "refine_edges",
             "cannot be combined with tile or tta; RGB edge refinement only applies to single-pass inference",
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Validates [`InferenceProfileRequest`] upfront (`400 invalid_body`) before acquiring the GPU or proxying.
 pub fn check_profile_request(req: &InferenceProfileRequest) -> Result<()> {
-    if let Some(b) = req.budget_ms
-        && (!b.is_finite() || b <= 0.0)
-    {
-        return Err(bad_field("budget_ms", format!("must be finite and > 0, got {b}")));
-    }
-    if req.override_preset == Some(InferencePreset::Unknown) {
-        return Err(bad_field("override_preset", "expected fast, balanced, or accurate"));
-    }
-    if req.task == Some(InferenceTask::Unknown) {
-        return Err(bad_field("task", "expected predict or val"));
-    }
-    if let Some(s) = req.imgsz
-        && (!s.is_multiple_of(32) || !(32..=MAX_API_PROFILE_IMGSZ).contains(&s))
-    {
-        return Err(bad_field(
-            "imgsz",
-            format!("must be a multiple of 32 in 32..={MAX_API_PROFILE_IMGSZ}, got {s}"),
-        ));
-    }
+    ensure(req.budget_ms.is_none_or(|b| b.is_finite() && b > 0.0), || {
+        bad_field("budget_ms", format!("must be finite and > 0, got {}", req.budget_ms.unwrap()))
+    })?;
+    ensure(req.override_preset != Some(InferencePreset::Unknown), || {
+        bad_field("override_preset", "expected fast, balanced, or accurate")
+    })?;
+    ensure(req.task != Some(InferenceTask::Unknown), || bad_field("task", "expected predict or val"))?;
+    ensure(
+        req.imgsz.is_none_or(|s| s.is_multiple_of(32) && (32..=MAX_API_PROFILE_IMGSZ).contains(&s)),
+        || {
+            bad_field(
+                "imgsz",
+                format!(
+                    "must be a multiple of 32 in 32..={MAX_API_PROFILE_IMGSZ}, got {}",
+                    req.imgsz.unwrap()
+                ),
+            )
+        },
+    )?;
     check_unit("conf", req.conf)?;
     check_u32_range("max_det", req.max_det, 1, MAX_VAL_MAX_DET)?;
-    if let Some(w) = req.warmup
-        && w > MAX_API_PROFILE_WARMUP
-    {
-        return Err(bad_field("warmup", format!("must be at most {MAX_API_PROFILE_WARMUP}, got {w}")));
-    }
+    check_u32_range("warmup", req.warmup, 0, MAX_API_PROFILE_WARMUP).map_err(|_| {
+        bad_field("warmup", format!("must be at most {MAX_API_PROFILE_WARMUP}, got {}", req.warmup.unwrap()))
+    })?;
     check_u32_range("repeats", req.repeats, 1, MAX_API_PROFILE_REPEATS)?;
     if let Some(s) = req.imgsz {
         check_profile_workload(s, false, req)?;
     }
-    match (&req.dataset_id, &req.image_id) {
-        (None, None) => {}
-        (Some(ds), Some(im)) if !ds.trim().is_empty() && !im.trim().is_empty() => {}
-        _ => {
-            return Err(bad_field(
-                "dataset_id",
-                "dataset_id and image_id must both be non-empty when profiling on a dataset image",
-            ));
-        }
-    }
-    Ok(())
+    let valid_ds = match (&req.dataset_id, &req.image_id) {
+        (None, None) => true,
+        (Some(ds), Some(im)) => !ds.trim().is_empty() && !im.trim().is_empty(),
+        _ => false,
+    };
+    ensure(valid_ds, || {
+        bad_field(
+            "dataset_id",
+            "dataset_id and image_id must both be non-empty when profiling on a dataset image",
+        )
+    })
 }
 
 /// Validates combined profiling resolution and pass budget (`imgsz² × (warmup + repeats)`) against
 /// server limits before acquiring the training gate or predictor lock.
 pub fn check_profile_workload(model_imgsz: u32, is_gpu: bool, req: &InferenceProfileRequest) -> Result<()> {
     let imgsz = req.imgsz.unwrap_or(model_imgsz);
-    if !imgsz.is_multiple_of(32) || !(32..=MAX_API_PROFILE_IMGSZ).contains(&imgsz) {
-        return Err(bad_field(
+    ensure(imgsz.is_multiple_of(32) && (32..=MAX_API_PROFILE_IMGSZ).contains(&imgsz), || {
+        bad_field(
             "imgsz",
             format!("effective imgsz must be a multiple of 32 in 32..={MAX_API_PROFILE_IMGSZ}, got {imgsz}"),
-        ));
-    }
-    let warmup = req.warmup.unwrap_or(if is_gpu {
-        folo_vision::preset::DEFAULT_GPU_WARMUP as u32
+        )
+    })?;
+    let (def_w, def_r) = if is_gpu {
+        (folo_vision::preset::DEFAULT_GPU_WARMUP, folo_vision::preset::DEFAULT_GPU_REPEATS)
     } else {
-        folo_vision::preset::DEFAULT_CPU_WARMUP as u32
-    });
-    let repeats = req.repeats.unwrap_or(if is_gpu {
-        folo_vision::preset::DEFAULT_GPU_REPEATS as u32
-    } else {
-        folo_vision::preset::DEFAULT_CPU_REPEATS as u32
-    });
-    let passes = warmup as u64 + repeats as u64;
+        (folo_vision::preset::DEFAULT_CPU_WARMUP, folo_vision::preset::DEFAULT_CPU_REPEATS)
+    };
+    let passes = req.warmup.unwrap_or(def_w as u32) as u64 + req.repeats.unwrap_or(def_r as u32) as u64;
     let pixel_passes = (imgsz as u64).saturating_mul(imgsz as u64).saturating_mul(passes);
-    if pixel_passes > MAX_API_PROFILE_PIXEL_PASSES {
-        return Err(bad_field(
+    ensure(pixel_passes <= MAX_API_PROFILE_PIXEL_PASSES, || {
+        bad_field(
             "repeats",
             format!(
                 "combined profiling workload ({imgsz}x{imgsz} x {passes} passes) exceeds the server limit \
                  ({MAX_API_PROFILE_PIXEL_PASSES} pixel-passes); reduce imgsz, warmup, or repeats"
             ),
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Validates `options` independent of model `imgsz` or image dimensions.
 pub fn check_predict_options(options: &PredictOptions) -> Result<()> {
-    if options.tile.is_some() && options.tta.is_some() {
-        return Err(bad_field("tile", "cannot be combined with tta"));
-    }
+    ensure(!(options.tile.is_some() && options.tta.is_some()), || {
+        bad_field("tile", "cannot be combined with tta")
+    })?;
     if let Some(tile) = &options.tile {
         tile.validate().map_err(|e| bad_field("tile", e))?;
-        if tile.tile_batch > MAX_PREDICT_TILE_BATCH {
-            return Err(bad_field(
+        ensure(tile.tile_batch <= MAX_PREDICT_TILE_BATCH, || {
+            bad_field(
                 "tile",
                 format!("tile_batch must be at most {MAX_PREDICT_TILE_BATCH}, got {}", tile.tile_batch),
-            ));
-        }
+            )
+        })?;
     }
     if let Some(tta) = &options.tta {
         tta.validate().map_err(|e| bad_field("tta", e))?;
-        if tta.scales.len() > MAX_PREDICT_TTA_VIEWS {
-            return Err(bad_field(
+        ensure(tta.scales.len() <= MAX_PREDICT_TTA_VIEWS, || {
+            bad_field(
                 "tta",
                 format!("at most {MAX_PREDICT_TTA_VIEWS} scales are allowed, got {}", tta.scales.len()),
-            ));
-        }
+            )
+        })?;
     }
     Ok(())
 }
@@ -533,9 +522,9 @@ pub struct RunOptions {
 }
 
 impl RunOptions {
-    /// True when no extra run options are set.
-    pub fn is_default(&self) -> bool {
-        self.auto_batch.is_default() && self.arch.is_none() && self.max_preempt_retries.is_none()
+    crate::util::delegate_methods! {
+        /// True when no extra run options are set.
+        pub fn is_default(&self) -> bool => self.auto_batch.is_default() && self.arch.is_none() && self.max_preempt_retries.is_none();
     }
 }
 
@@ -556,17 +545,14 @@ pub struct CloudPreemptionStatus {
 /// Validates `max_preempt_retries` (`0..=20`, cloud compute only).
 pub fn check_max_preempt_retries(retries: Option<u32>, has_compute: bool) -> Result<()> {
     let Some(n) = retries else { return Ok(()) };
-    if !has_compute {
-        return Err(bad_config(
-            "max_preempt_retries is only valid for cloud runs (set `compute` alongside it)",
-        )
-        .hint("omit `max_preempt_retries` for local training, or pass `compute` to train on cloud"));
-    }
-    if n > MAX_PREEMPT_RETRIES {
-        return Err(bad_config(format!("max_preempt_retries must be in 0..={MAX_PREEMPT_RETRIES}, got {n}"))
-            .hint("pick a value in 0..=20 (0 disables automatic preemption recovery)"));
-    }
-    Ok(())
+    ensure(has_compute, || {
+        bad_config("max_preempt_retries is only valid for cloud runs (set `compute` alongside it)")
+            .hint("omit `max_preempt_retries` for local training, or pass `compute` to train on cloud")
+    })?;
+    ensure(n <= MAX_PREEMPT_RETRIES, || {
+        bad_config(format!("max_preempt_retries must be in 0..={MAX_PREEMPT_RETRIES}, got {n}"))
+            .hint("pick a value in 0..=20 (0 disables automatic preemption recovery)")
+    })
 }
 
 /// Parses `folo-{n..x}` or `folo2-{n..x}` into `(Arch, Option<override>)`.
@@ -591,20 +577,21 @@ pub fn parse_arch_override(raw: &str) -> Result<(folo_api::Arch, Option<String>)
 
 /// Validates an optional architecture override and returns its scale [`folo_api::Arch`].
 pub fn check_arch_override(arch: Option<&str>) -> Result<Option<folo_api::Arch>> {
-    let Some(raw) = arch else { return Ok(None) };
-    parse_arch_override(raw).map(|(a, _)| Some(a)).map_err(|_| {
-        bad_config(format!(
-            "arch: unknown architecture {raw:?} (expected folo-n..folo-x or folo2-n..folo2-x)"
-        ))
-    })
+    match arch {
+        None => Ok(None),
+        Some(raw) => parse_arch_override(raw).map(|(a, _)| Some(a)).map_err(|_| {
+            bad_config(format!(
+                "arch: unknown architecture {raw:?} (expected folo-n..folo-x or folo2-n..folo2-x)"
+            ))
+        }),
+    }
 }
 
 /// Default run name for an explicit architecture string, truncated to [`crate::store::MAX_RUN_NAME_CHARS`].
 pub fn default_run_name_for_arch(dataset: &str, arch: &str) -> String {
     let size = arch.strip_prefix("folo-").unwrap_or(arch);
     let room = crate::store::MAX_RUN_NAME_CHARS.saturating_sub(size.chars().count() + 1);
-    let base: String = dataset.chars().take(room).collect();
-    format!("{}-{size}", base.trim_end())
+    format!("{}-{size}", dataset.chars().take(room).collect::<String>().trim_end())
 }
 
 /// Opt-in GPU VRAM-budget auto-batch settings.
@@ -619,29 +606,23 @@ pub struct AutoBatchOptions {
 }
 
 impl AutoBatchOptions {
-    /// True when auto-batch is disabled and no target utilization is set.
-    pub fn is_default(&self) -> bool {
-        !self.enabled && self.target_utilization.is_none()
+    crate::util::delegate_methods! {
+        /// True when auto-batch is disabled and no target utilization is set.
+        pub fn is_default(&self) -> bool => !self.enabled && self.target_utilization.is_none();
     }
 }
 
 /// Validates [`AutoBatchOptions`].
 pub fn check_auto_batch_options(opts: &AutoBatchOptions) -> Result<()> {
-    if let Some(target) = opts.target_utilization {
-        let (min, max) =
-            (folo_vision::train::MIN_AUTO_BATCH_UTILIZATION, folo_vision::train::MAX_AUTO_BATCH_UTILIZATION);
-        if !(target.is_finite() && (min..=max).contains(&target)) {
-            return Err(bad_config(format!(
-                "auto_batch_target must be finite in {min}..={max}, got {target}"
-            )));
-        }
-        if !opts.enabled {
-            return Err(bad_config(
-                "auto_batch_target requires auto-batch sizing (`batch: \"auto\"` or `auto_batch: true`)",
-            ));
-        }
-    }
-    Ok(())
+    let Some(target) = opts.target_utilization else { return Ok(()) };
+    let (min, max) =
+        (folo_vision::train::MIN_AUTO_BATCH_UTILIZATION, folo_vision::train::MAX_AUTO_BATCH_UTILIZATION);
+    ensure(target.is_finite() && (min..=max).contains(&target), || {
+        bad_config(format!("auto_batch_target must be finite in {min}..={max}, got {target}"))
+    })?;
+    ensure(opts.enabled, || {
+        bad_config("auto_batch_target requires auto-batch sizing (`batch: \"auto\"` or `auto_batch: true`)")
+    })
 }
 
 /// Default number of worst failing images returned for validation diagnostics.
@@ -727,21 +708,16 @@ pub struct ValDiagnostics {
 
 /// Validates [`ValDiagConfig`].
 pub fn check_val_diag_config(cfg: &ValDiagConfig) -> Result<()> {
-    if !(1..=MAX_VAL_DIAG_WORST).contains(&cfg.worst) {
-        return Err(bad_body(format!("worst must be in 1..={MAX_VAL_DIAG_WORST}, got {}", cfg.worst)));
-    }
-    let unit = |x: f32| (0.0..=1.0).contains(&x);
-    if !unit(cfg.conf) || !unit(cfg.tp_iou) || !unit(cfg.bg_iou) {
-        return Err(bad_body(format!(
+    ensure((1..=MAX_VAL_DIAG_WORST).contains(&cfg.worst), || {
+        bad_body(format!("worst must be in 1..={MAX_VAL_DIAG_WORST}, got {}", cfg.worst))
+    })?;
+    ensure([cfg.conf, cfg.tp_iou, cfg.bg_iou].iter().all(|x| (0.0..=1.0).contains(x)), || {
+        bad_body(format!(
             "diag_conf, diag_tp_iou and diag_bg_iou must be in 0..=1, got conf {} tp_iou {} bg_iou {}",
             cfg.conf, cfg.tp_iou, cfg.bg_iou
-        )));
-    }
-    if cfg.bg_iou > cfg.tp_iou {
-        return Err(bad_body(format!(
-            "diag_bg_iou ({}) must not exceed diag_tp_iou ({})",
-            cfg.bg_iou, cfg.tp_iou
-        )));
-    }
-    Ok(())
+        ))
+    })?;
+    ensure(cfg.bg_iou <= cfg.tp_iou, || {
+        bad_body(format!("diag_bg_iou ({}) must not exceed diag_tp_iou ({})", cfg.bg_iou, cfg.tp_iou))
+    })
 }

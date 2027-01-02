@@ -218,9 +218,7 @@ impl Benchmarks {
             Ok((part, lines))
         };
         let (first, first_lines) = read()?;
-        if first.is_empty() {
-            return Err(invalid_arguments(format!("{shown} holds no predictions")));
-        }
+        bail_if!(first.is_empty(), invalid_arguments(format!("{shown} holds no predictions")));
         let listed = name.trim().to_string();
         let chosen_id = self.supports_upload_safe().then(|| super::fresh_entry_id(id, &listed));
         let req = StartBenchEntry {
@@ -233,9 +231,7 @@ impl Benchmarks {
             Ok(e) => e,
             Err(e) => {
                 let e = rewrite_part_error(e, shown, &first_lines);
-                if start_definitely_refused(&e) {
-                    return Err(e);
-                }
+                bail_if!(start_definitely_refused(&e), e);
                 if let Some(eid) = chosen_id {
                     let who = format!("entry '{listed}' ({eid})");
                     return Err(with_hint(e, self.clean_up_by_id(id, &eid, &who, false).into_msg()));
@@ -576,14 +572,10 @@ fn parse_record(
     if text.first() != Some(&b'{') {
         return Err(not_a_record());
     }
-    if cut {
-        return Err(bad(format!("line {n} is longer than the {MAX_RECORD_BYTES} bytes a record may take")));
-    }
+    bail_if!(cut, bad(format!("line {n} is longer than the {MAX_RECORD_BYTES} bytes a record may take")));
     let v: Value = serde_json::from_slice(text)
         .map_err(|e| bad(format!("line {n} is not JSON (column {}): {e}", e.column())))?;
-    if v.get("predictions").is_some() {
-        return Err(not_a_record());
-    }
+    bail_if!(v.get("predictions").is_some(), not_a_record());
     let raw: PredictionInput = serde_json::from_value(v).map_err(|e| bad(format!("line {n}: {e}")))?;
     if raw.boxes.len() > MAX_BOXES {
         return Err(bad(format!(
@@ -593,15 +585,21 @@ fn parse_record(
     }
     for (i, b) in raw.boxes.iter().enumerate() {
         let loc = || format!("line {n} (image '{}'), box {}", raw.image, i + 1);
-        if ![b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
-            return Err(bad(format!("{}: a coordinate is not a finite number", loc())));
-        }
-        if scored && !b.score.is_finite() {
-            return Err(bad(format!("{}: score is not a finite number", loc())));
-        }
+        bail_if!(
+            ![b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()),
+            bad(format!("{}: a coordinate is not a finite number", loc()))
+        );
+        bail_if!(scored && !b.score.is_finite(), bad(format!("{}: score is not a finite number", loc())));
         if b.x2 < b.x1 || b.y2 < b.y1 {
-            return Err(bad(format!("{}: x2 {} or y2 {} is less than x1 {} or y1 {}", loc(), b.x2, b.y2, b.x1, b.y1))
-                .hint("a box is its corners in pixels: top-left (x1, y1), bottom-right (x2, y2), not x, y, width, height"));
+            return Err(bad(format!(
+                "{}: x2 {} or y2 {} is less than x1 {} or y1 {}",
+                loc(),
+                b.x2,
+                b.y2,
+                b.x1,
+                b.y1
+            ))
+            .hint("a box is its corners in pixels: top-left (x1, y1), bottom-right (x2, y2), not x, y, width, height"));
         }
     }
     Ok(BenchPrediction {

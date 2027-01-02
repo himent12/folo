@@ -21,16 +21,14 @@ use crate::runs::{CheckpointSnapshot, Ended, RunEntry};
 use super::{RealStore, read_rw};
 
 pub(super) fn check_trainable(idx: &Index, config: &TrainConfig) -> Result<()> {
-    if idx.classes.is_empty() {
-        return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_config", "the dataset has no classes"));
-    }
-    if idx.splits.train == 0 {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_config",
-            "the dataset has no training images",
-        ));
-    }
+    bail_if!(
+        idx.classes.is_empty(),
+        Error::new(StatusCode::BAD_REQUEST, "invalid_config", "the dataset has no classes")
+    );
+    bail_if!(
+        idx.splits.train == 0,
+        Error::new(StatusCode::BAD_REQUEST, "invalid_config", "the dataset has no training images",)
+    );
     if let Some(c) = &config.compute {
         cloud::check_limits(c)?;
         if idx.splits.train < u64::from(c.swarm_size) {
@@ -189,9 +187,7 @@ impl RealStore {
             )
             .hint("samples exist once an epoch is validated")
         };
-        if n == 0 || !available(n) {
-            return Err(not_available());
-        }
+        bail_if!(n == 0 || !available(n), not_available());
         let text =
             std::fs::read_to_string(dir.join(format!("epoch_{n:03}.json"))).map_err(|_| not_available())?;
         let file: SamplesFile = serde_json::from_str(&text)

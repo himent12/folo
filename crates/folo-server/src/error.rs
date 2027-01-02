@@ -49,6 +49,21 @@ impl Error {
         pub fn multipart(field: &str, e: MultipartError) -> Error => multipart_error(e.status(), &format!("field `{field}`"), e.body_text());
     }
 
+    /// `404 <what>_not_found` with a discovery hint.
+    pub fn not_found(what: &str, id: &str) -> Error {
+        let hint = match what {
+                "image" => "list_dataset_images (MCP) or GET /api/datasets/{id}/images lists a dataset's images".into(),
+                "label_job" => "list_label_jobs (MCP), `folo label jobs` or GET /api/label/jobs lists the labeling jobs that exist".into(),
+                _ => format!("list_{what}s (MCP) or GET /api/{what}s lists the {what}s that exist"),
+            };
+        Error::new(
+            StatusCode::NOT_FOUND,
+            &format!("{what}_not_found"),
+            format!("{} '{id}' does not exist", what.replace('_', " ")),
+        )
+        .hint(hint)
+    }
+
     error_ctors! {
         /// `400 bad_request`.
         pub fn bad_request => BAD_REQUEST, "bad_request";
@@ -66,24 +81,6 @@ impl Error {
         pub fn internal => INTERNAL_SERVER_ERROR, "internal";
         /// `500 io_error`.
         pub fn io => INTERNAL_SERVER_ERROR, "io_error";
-    }
-
-    /// `404 <what>_not_found` with a discovery hint.
-    pub fn not_found(what: &str, id: &str) -> Error {
-        let hint = match what {
-            "image" => "list_dataset_images (MCP) or GET /api/datasets/{id}/images lists a dataset's images".into(),
-            "label_job" => {
-                "list_label_jobs (MCP), `folo label jobs` or GET /api/label/jobs lists the labeling jobs that exist"
-                    .into()
-            }
-            _ => format!("list_{what}s (MCP) or GET /api/{what}s lists the {what}s that exist"),
-        };
-        Error::new(
-            StatusCode::NOT_FOUND,
-            &format!("{what}_not_found"),
-            format!("{} '{id}' does not exist", what.replace('_', " ")),
-        )
-        .hint(hint)
     }
 }
 

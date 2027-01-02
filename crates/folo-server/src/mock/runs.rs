@@ -12,8 +12,8 @@ use folo_api::{
 use tokio::sync::broadcast;
 
 use crate::store::{
-    AutoBatchOptions, QueueMove, RunOptions, RunSseResync, RunSseStream, RunSseSubscription, SseFrame,
-    Subscription,
+    AutoBatchOptions, QueueMove, RunOptions, RunSseStream, RunSseSubscription, SseFrame, Subscription,
+    weak_status_resync,
 };
 use crate::util::{delegate_methods, lock_m, noise, rfc3339, unix_now};
 
@@ -291,6 +291,39 @@ impl SimRun {
         }
     }
 
+    pub(super) fn instance(&self) -> Option<CloudInstance> {
+        let snap = self.snap();
+        let cloud = self.cloud_at(&snap)?;
+        self.cloud.as_ref().map(|c| c.instance(&self.id, &snap, &cloud))
+    }
+
+    pub(super) fn note(&self, level: LogLevel, message: String) {
+        let line = LogLine { t: rfc3339(unix_now()), level, message };
+        self.notes.lock().unwrap().push(line.clone());
+        self.hub.lock().unwrap().broadcast(RunEvent::Log(line));
+    }
+
+    fn error(&self, status: RunStatus) -> Option<String> {
+        match &self.timeline {
+            Timeline::Static { error, .. } if status == RunStatus::Failed => error.clone(),
+            Timeline::Live(_) if status == RunStatus::Failed => Some(LOST.into()),
+            _ => None,
+        }
+    }
+
+    fn error_code(&self, status: RunStatus) -> Option<String> {
+        self.error(status).map(|_| {
+            if matches!(self.timeline, Timeline::Live(_)) { "cloud_instance_lost" } else { "training_failed" }
+                .into()
+        })
+    }
+
+    pub(super) fn current_model(&self, snap: &Snap) -> Option<String> {
+        let saved = matches!(snap.status, RunStatus::Completed)
+            || (snap.status == RunStatus::Stopped && self.epochs_done(snap) >= 1);
+        if self.user && !saved { None } else { self.model_id.clone() }
+    }
+
     pub(super) fn cloud_at(&self, snap: &Snap) -> Option<RunCloud> {
         let c = self.cloud.as_ref()?;
         let epoch_s = self.epoch_s();
@@ -302,12 +335,6 @@ impl SimRun {
         ))
     }
 
-    pub(super) fn instance(&self) -> Option<CloudInstance> {
-        let snap = self.snap();
-        let cloud = self.cloud_at(&snap)?;
-        self.cloud.as_ref().map(|c| c.instance(&self.id, &snap, &cloud))
-    }
-
     pub(super) fn lose(&self) -> bool {
         let alive = self.instance().is_some_and(|i| i.status.is_alive());
         if alive && let Timeline::Live(c) = &self.timeline {
@@ -315,12 +342,6 @@ impl SimRun {
             c.lost_at = Some(Instant::now().saturating_duration_since(c.origin).as_secs_f64());
         }
         alive
-    }
-
-    pub(super) fn note(&self, level: LogLevel, message: String) {
-        let line = LogLine { t: rfc3339(unix_now()), level, message };
-        self.notes.lock().unwrap().push(line.clone());
-        self.hub.lock().unwrap().broadcast(RunEvent::Log(line));
     }
 
     pub(super) fn snap(&self) -> Snap {
@@ -343,27 +364,6 @@ impl SimRun {
             }
             Timeline::Live(clock) => clock.lock().unwrap().snap(&self.curve, Instant::now()),
         }
-    }
-
-    fn error(&self, status: RunStatus) -> Option<String> {
-        match &self.timeline {
-            Timeline::Static { error, .. } if status == RunStatus::Failed => error.clone(),
-            Timeline::Live(_) if status == RunStatus::Failed => Some(LOST.into()),
-            _ => None,
-        }
-    }
-
-    fn error_code(&self, status: RunStatus) -> Option<String> {
-        self.error(status).map(|_| {
-            if matches!(self.timeline, Timeline::Live(_)) { "cloud_instance_lost" } else { "training_failed" }
-                .into()
-        })
-    }
-
-    pub(super) fn current_model(&self, snap: &Snap) -> Option<String> {
-        let saved = matches!(snap.status, RunStatus::Completed)
-            || (snap.status == RunStatus::Stopped && self.epochs_done(snap) >= 1);
-        if self.user && !saved { None } else { self.model_id.clone() }
     }
 
     pub(super) fn build_model(
@@ -484,9 +484,7 @@ impl SimRun {
         let rx = hub.sse_tx.get_or_insert_with(|| broadcast::channel(256).0).subscribe();
         let snap = self.ensure_ticker(&mut hub);
         drop(hub);
-        let weak = Arc::downgrade(self);
-        let resync: RunSseResync = Arc::new(move || {
-            let run = weak.upgrade()?;
+        let resync = weak_status_resync(self, |run| {
             let hub = lock_m(&run.hub);
             (!run.deleted.load(Ordering::SeqCst))
                 .then(|| Some((run.status_event(run.snap().status), hub.sse_tx.as_ref()?.subscribe())))

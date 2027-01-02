@@ -2,7 +2,7 @@
 
 use crate::cli::McpArgs;
 use crate::output::{CliError, ExitCode};
-use crate::serve::{data_dir_in_use, data_dir_lock_failed, init_tracing};
+use crate::serve::{build_runtime, data_dir_in_use, data_dir_lock_failed, init_tracing};
 use crate::{data_dir, default_data_dir, serve_lock};
 
 pub(crate) fn mcp(args: McpArgs) -> Result<(), CliError> {
@@ -46,10 +46,7 @@ pub(crate) fn mcp(args: McpArgs) -> Result<(), CliError> {
         device: args.device.clone(),
         published_weights: Some(folo_api::weights::cache_dir()),
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::new(ExitCode::Runtime, "runtime", format!("could not start tokio: {e}")))?;
+    let runtime = build_runtime()?;
     let result = runtime.block_on(async move {
         let server = folo_mcp::build(backend.clone(), opts)
             .map_err(|e| CliError::new(ExitCode::Usage, "usage", e).hint("see `folo mcp --help`"))?;

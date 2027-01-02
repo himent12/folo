@@ -13,6 +13,13 @@ pub struct StatsBuilder {
 }
 
 impl StatsBuilder {
+    crate::util::delegate_methods! {
+        /// Counts broken label files.
+        pub fn add_broken(&mut self, n: u64) => self.stats.broken_labels += n;
+        /// Returns the accumulated statistics.
+        pub fn finish(self) -> DatasetStats => self.stats;
+    }
+
     /// Empty stats for `classes` classes.
     pub fn new(classes: usize) -> StatsBuilder {
         let hist = |edges: &[f64]| Histogram { edges: edges.to_vec(), counts: vec![0; edges.len() - 1] };
@@ -41,16 +48,6 @@ impl StatsBuilder {
         s.boxes += n;
         s.empty_images += u64::from(n == 0);
         s.boxes_per_image_hist.counts[bin(&BOXES_PER_IMAGE_EDGES, n as f64)] += 1;
-    }
-
-    /// Counts broken label files.
-    pub fn add_broken(&mut self, n: u64) {
-        self.stats.broken_labels += n;
-    }
-
-    /// Returns the accumulated statistics.
-    pub fn finish(self) -> DatasetStats {
-        self.stats
     }
 }
 

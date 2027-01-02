@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 
 use folo_api::{LogLevel, Optimizer, RunStatus, WorldEvent, WorldSample};
 use folo_data::world::{
-    Action, ActionSpace, LoadedWorldDataset, ResizeMode, SequenceAugmentConfig,
-    WorldDataset as DataWorldDataset, infer_flip_action_map, psnr, resize_frame, world_ram_cache_bytes,
+    Action, ActionSpace, LoadedWorldDataset, SequenceAugmentConfig, WorldDataset as DataWorldDataset,
+    infer_flip_action_map, psnr, world_ram_cache_bytes,
 };
 use folo_nn::Module;
 use folo_world::{
@@ -35,7 +35,7 @@ impl WorldRuns {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.train_inner(entry, loaded, vae_path)
         }));
-        let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = entry.lock();
         st.claimed = false;
         match ran {
             Ok(Ok(stopped)) => {
@@ -68,7 +68,7 @@ impl WorldRuns {
         vae_path: Option<PathBuf>,
     ) -> Result<bool> {
         let cfg = {
-            let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = entry.lock();
             if entry.stop.load(Ordering::Acquire) {
                 return Ok(true);
             }
@@ -190,20 +190,18 @@ impl WorldRuns {
             engine_cfg.terminal_oversample = ov as usize;
         }
 
-        let mut parts = Vec::new();
-        if let Some((_, ref vmeta)) = loaded_vae {
-            parts.push(format!("latent=d{}c{}", vmeta.vae.downsample, vmeta.vae.latent_channels));
-        }
-        if cfg.memory_channels > 0 {
-            parts.push(format!("mem={}", cfg.memory_channels));
-        }
-        if cfg.bptt_steps > 1 {
-            parts.push(format!("bptt={}", cfg.bptt_steps));
-        }
-        if cfg.flip_augment {
-            parts.push("flip_augment".to_string());
-        }
-        let extras = if parts.is_empty() { String::new() } else { format!(", {}", parts.join(", ")) };
+        let extras: Vec<String> = [
+            loaded_vae
+                .as_ref()
+                .map(|(_, v)| format!("latent=d{}c{}", v.vae.downsample, v.vae.latent_channels)),
+            (cfg.memory_channels > 0).then(|| format!("mem={}", cfg.memory_channels)),
+            (cfg.bptt_steps > 1).then(|| format!("bptt={}", cfg.bptt_steps)),
+            cfg.flip_augment.then(|| "flip_augment".to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let extras = if extras.is_empty() { String::new() } else { format!(", {}", extras.join(", ")) };
         entry.log(
             LogLevel::Info,
             format!(
@@ -332,13 +330,7 @@ fn write_epoch_sample<W: WorldModel>(
     let Some(ep_idx) = (0..val_ds.len()).find(|&i| val_ds.episode_len(i) >= ctx_len + horizon) else {
         return Ok(());
     };
-    let fit = |img: folo_data::Image| {
-        if [img.width, img.height] == target_size {
-            img
-        } else {
-            resize_frame(&img, target_size, ResizeMode::default())
-        }
-    };
+    let fit = |img: folo_data::Image| crate::world::sessions::resize_if_needed(img, target_size);
     let mut ctx_frames = Vec::with_capacity(ctx_len);
     for k in 0..ctx_len {
         ctx_frames.push(fit(val_ds.get_frame(ep_idx, k).map_err(|e| Error::internal(e.to_string()))?));

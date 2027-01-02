@@ -67,12 +67,8 @@ struct DeleteParams {
 }
 
 fn delete_dataset(s: &dyn Store, id: &str, p: DeleteParams) -> Result<()> {
-    if p.files && p.rollback.is_some() {
-        return Err(bad_query("files=true and rollback cannot be combined"));
-    }
-    if p.rollback.as_deref() == Some("") {
-        return Err(bad_query("rollback token must not be empty"));
-    }
+    bail_if!(p.files && p.rollback.is_some(), bad_query("files=true and rollback cannot be combined"));
+    bail_if!(p.rollback.as_deref() == Some(""), bad_query("rollback token must not be empty"));
     match (p.files, p.rollback) {
         (true, _) => s.delete_dataset_files(id),
         (false, Some(token)) => s.delete_dataset_if_unused(id, &token),
@@ -192,11 +188,10 @@ fn export_model(s: &dyn Store, id: &str, body: ExportModelBody) -> Result<folo_a
     {
         return Err(invalid_body("dynamic_batch and dynamic_hw only apply to format `onnx`"));
     }
-    if spec.onnx.dynamic && (body.dynamic_batch == Some(false) || body.dynamic_hw == Some(false)) {
-        return Err(invalid_body(
-            "`dynamic: true` cannot be combined with `dynamic_batch: false` or `dynamic_hw: false`",
-        ));
-    }
+    bail_if!(
+        spec.onnx.dynamic && (body.dynamic_batch == Some(false) || body.dynamic_hw == Some(false)),
+        invalid_body("`dynamic: true` cannot be combined with `dynamic_batch: false` or `dynamic_hw: false`",)
+    );
     let axes = DynamicAxes {
         batch: spec.onnx.dynamic || body.dynamic_batch.unwrap_or(false),
         hw: spec.onnx.dynamic || body.dynamic_hw.unwrap_or(false),

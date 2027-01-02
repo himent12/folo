@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use super::run::{Epoch, Epochs, LogLines, save_weights};
 use super::setup::{self, Start, scratch_config};
 use super::{Evaluation, FindTask, Measured, Task, check_flags, run};
-use crate::bench::usage_err;
 use crate::cli::{OptimizerArg, TrainArgs};
 use crate::engine::{engine_error, open_path};
 use crate::output::{CliError, Out};
@@ -55,9 +54,7 @@ pub(super) fn train<T: HeadTask>(args: &TrainArgs, out: Out) -> Result<(), CliEr
     let (cfg, loss) = settings::<T>(args)?;
     let start = Start::of::<T>(args)?;
     let data = open::<T>(setup::data_arg(args))?;
-    if data.train.is_empty() {
-        return Err(setup::no_training_images(setup::YOLO_HINT));
-    }
+    bail_if!(data.train.is_empty(), setup::no_training_images(setup::YOLO_HINT));
     let weights = start.path().map(json::path);
     let from_scratch = weights.is_none();
     let device = setup::device(args)?;
@@ -98,10 +95,11 @@ fn settings<T: HeadTask>(args: &TrainArgs) -> Result<(TaskTrainConfig, Loss<T>),
     let task = T::NAME;
     let batch = setup::batch_size(args, task)?;
     setup::yolo_only(args, task)?;
-    if args.optimizer == OptimizerArg::Musgd {
-        return Err(usage_err(format!("--optimizer musgd is not for {task} models: they use sgd or adamw"))
-            .hint("the default, auto, is sgd here"));
-    }
+    usage_if!(
+        args.optimizer == OptimizerArg::Musgd,
+        "--optimizer musgd is not for {task} models: they use sgd or adamw";
+        hint: "the default, auto, is sgd here"
+    );
     let cfg = TaskTrainConfig {
         epochs: args.epochs as usize,
         batch,
@@ -315,8 +313,7 @@ mod tests {
     use crate::task::pose::Pose;
 
     fn set(sets: &[&str]) -> Result<(TaskTrainConfig, SegLossConfig), CliError> {
-        let sets: Vec<_> = sets.iter().map(|s| (*s).to_string()).collect();
-        apply_sets(TaskTrainConfig::default(), SegLossConfig::default(), &sets)
+        apply_sets(TaskTrainConfig::default(), SegLossConfig::default(), &crate::test_util::strs(sets))
     }
 
     #[test]

@@ -113,15 +113,12 @@ pub(super) fn check_omni_vae_presence(
     vae: Option<&Path>,
 ) -> Result<(), CliError> {
     let is_latent = meta.model.latent_space || meta.model.latent_downsample > 1;
-    if is_latent && vae.is_none() {
-        return Err(invalid_config(format!(
-            "{} is a latent-space omni model (latent_channels={}, latent_downsample={}); pass `--vae <PATH>` with the matching WorldVae",
-            json::path(model_path),
-            meta.model.latent_channels,
-            meta.model.latent_downsample,
-        ))
-        .hint("pass `--vae <PATH>` pointing to the `.folo` WorldVae used to train this model"));
-    }
+    invalid_if!(
+        is_latent && vae.is_none(),
+        "{} is a latent-space omni model (latent_channels={}, latent_downsample={}); pass `--vae <PATH>` with the matching WorldVae",
+        json::path(model_path), meta.model.latent_channels, meta.model.latent_downsample;
+        hint: "pass `--vae <PATH>` pointing to the `.folo` WorldVae used to train this model"
+    );
     invalid_if!(
         !is_latent && vae.is_some(),
         "{} is a pixel-space omni model; omit `--vae`",
@@ -162,31 +159,23 @@ fn validate_latent_vae_structure(
     vae: &WorldVae,
     vae_path: &Path,
 ) -> Result<(), CliError> {
-    let vcfg = vae.config();
+    let (vcfg, vp, mp) = (vae.config(), json::path(vae_path), json::path(model_path));
     invalid_if!(
         mcfg.latent_channels != vcfg.latent_channels,
-        "--vae {} has latent_channels={} but {} expects latent_channels={}",
-        json::path(vae_path),
+        "--vae {vp} has latent_channels={} but {mp} expects latent_channels={}",
         vcfg.latent_channels,
-        json::path(model_path),
         mcfg.latent_channels,
     );
     invalid_if!(
         mcfg.latent_downsample != vcfg.downsample,
-        "--vae {} has downsample={} but {} expects latent_downsample={}",
-        json::path(vae_path),
+        "--vae {vp} has downsample={} but {mp} expects latent_downsample={}",
         vcfg.downsample,
-        json::path(model_path),
         mcfg.latent_downsample,
     );
-    let [w, h] = mcfg.image_size;
-    let ds = vcfg.downsample;
+    let ([w, h], ds) = (mcfg.image_size, vcfg.downsample);
     invalid_if!(
         ds == 0 || !w.is_multiple_of(ds) || !h.is_multiple_of(ds),
-        "{} image_size {}x{} is not divisible by --vae downsample={ds}",
-        json::path(model_path),
-        w,
-        h,
+        "{mp} image_size {w}x{h} is not divisible by --vae downsample={ds}"
     );
     Ok(())
 }

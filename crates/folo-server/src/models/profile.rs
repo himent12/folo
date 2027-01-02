@@ -34,24 +34,16 @@ struct PredictorStateGuard<'a> {
 
 impl<'a> PredictorStateGuard<'a> {
     fn new(predictor: &'a mut Predictor) -> Self {
-        let saved_cfg = predictor.config().clone();
-        let saved_pcc = predictor.per_class_conf().cloned();
-        let saved_inc = predictor.conf_inclusive();
-        let saved_multi_label = predictor.multi_label();
-        let saved_refine_edges = predictor.refine_edges();
-        let saved_max_nms = predictor.max_nms();
-        let saved_detailed_timing = predictor.detailed_timing();
-        let saved_head = predictor.detector().head_mode();
         Self {
+            saved_cfg: predictor.config().clone(),
+            saved_pcc: predictor.per_class_conf().cloned(),
+            saved_inc: predictor.conf_inclusive(),
+            saved_multi_label: predictor.multi_label(),
+            saved_refine_edges: predictor.refine_edges(),
+            saved_max_nms: predictor.max_nms(),
+            saved_detailed_timing: predictor.detailed_timing(),
+            saved_head: predictor.detector().head_mode(),
             predictor,
-            saved_cfg,
-            saved_pcc,
-            saved_inc,
-            saved_multi_label,
-            saved_refine_edges,
-            saved_max_nms,
-            saved_detailed_timing,
-            saved_head,
         }
     }
 }
@@ -72,15 +64,14 @@ impl Drop for PredictorStateGuard<'_> {
 }
 
 fn check_deadline(deadline: Instant, max_wall: Duration) -> Result<()> {
-    if Instant::now() >= deadline {
-        return Err(Error::new(
+    crate::util::ensure(Instant::now() < deadline, || {
+        Error::new(
             StatusCode::REQUEST_TIMEOUT,
             "profile_timeout",
             format!("profiling exceeded the {}s server time limit", max_wall.as_secs()),
         )
-        .hint("reduce imgsz, warmup, or repeats, or run profiling on a GPU"));
-    }
-    Ok(())
+        .hint("reduce imgsz, warmup, or repeats, or run profiling on a GPU")
+    })
 }
 
 /// Runs preset profiling for a store model with server-side workload bounds and a wall-clock deadline.
@@ -113,11 +104,8 @@ pub(crate) fn profile_overrides(req: &InferenceProfileRequest) -> PresetOverride
 
 /// Allocates the three `[Fast, Balanced, Accurate]` timing sample buckets.
 pub(crate) fn empty_profile_samples(repeats: usize) -> [PresetTimingSamples; 3] {
-    [
-        PresetTimingSamples::with_capacity(InferencePreset::Fast, repeats),
-        PresetTimingSamples::with_capacity(InferencePreset::Balanced, repeats),
-        PresetTimingSamples::with_capacity(InferencePreset::Accurate, repeats),
-    ]
+    [InferencePreset::Fast, InferencePreset::Balanced, InferencePreset::Accurate]
+        .map(|p| PresetTimingSamples::with_capacity(p, repeats))
 }
 
 /// Copies measured timing samples from canonical preset `src` into equivalent preset `dst`.

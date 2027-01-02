@@ -190,12 +190,8 @@ impl FrameView {
 fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
     const HINT: &str = "pass a folder path to --save; each annotated image is written inside it";
     let Some(save) = save else { return Ok(()) };
-    if save.as_os_str().is_empty() {
-        return Err(usage_err("--save folder path must not be empty").hint(HINT));
-    }
-    if std::fs::metadata(save).is_ok_and(|m| !m.is_dir()) {
-        return Err(usage_err(format!("--save {} is a file, not a folder", json::path(save))).hint(HINT));
-    }
+    usage_if!(save.as_os_str().is_empty(), "--save folder path must not be empty"; hint: HINT);
+    usage_if!(std::fs::metadata(save).is_ok_and(|m| !m.is_dir()), "--save {} is a file, not a folder", json::path(save); hint: HINT);
     Ok(())
 }
 
@@ -227,23 +223,19 @@ fn check_save_outside(save: Option<&Path>, sources: &[PathBuf]) -> Result<(), Cl
 /// Builds and validates SAHI tiled inference or TTA options upfront.
 fn build_predict_options(args: &PredictArgs) -> Result<PredictOptions, CliError> {
     let eng = |e| engine_error("predict", e);
-    if args.tile.is_some() && args.tta {
-        return Err(invalid_config(
-            "predict",
-            "--tile and --tta cannot be combined in the same prediction call",
-        ));
-    }
+    bail_if!(
+        args.tile.is_some() && args.tta,
+        invalid_config("predict", "--tile and --tta cannot be combined in the same prediction call",)
+    );
     let tile = args
         .tile
         .map(|sz| -> Result<TileConfig, CliError> {
             check_pos("predict", "--tile", u64::from(sz))?;
             let overlap = args.tile_overlap.unwrap_or(0.2);
-            if !bounds::TILE_OVERLAP.contains_f64(f64::from(overlap)) {
-                return Err(invalid_config(
-                    "predict",
-                    format!("--tile-overlap must be in [0, 1), got {overlap}"),
-                ));
-            }
+            bail_if!(
+                !bounds::TILE_OVERLAP.contains_f64(f64::from(overlap)),
+                invalid_config("predict", format!("--tile-overlap must be in [0, 1), got {overlap}"),)
+            );
             let tile_batch = args.tile_batch.unwrap_or(8);
             check_pos("predict", "--tile-batch", tile_batch as u64)?;
             let cfg = TileConfig {
@@ -470,18 +462,13 @@ fn finalize_done_record(
     unique_track_count: usize,
     batch: u32,
 ) {
-    if batch > 1 {
-        done_rec["batch"] = json!(batch);
-    }
-    if let Some(classes) = &session.predictor.config().classes {
-        done_rec["classes"] = json!(classes);
-    }
-    if args.agnostic_nms {
-        done_rec["agnostic_nms"] = json!(true);
-    }
-    if args.iou_rank_blend > 0.0 {
-        done_rec["iou_rank_blend"] = json!(args.iou_rank_blend);
-    }
+    json_set!(
+        done_rec,
+        if batch > 1 => "batch": batch,
+        if let Some(classes) = &session.predictor.config().classes => "classes": classes,
+        if args.agnostic_nms => "agnostic_nms": true,
+        if args.iou_rank_blend > 0.0 => "iou_rank_blend": args.iou_rank_blend,
+    );
     super::thresholds::report_tables(
         done_rec,
         &session.resolved,
@@ -489,17 +476,16 @@ fn finalize_done_record(
         args.edge_table.as_deref(),
     );
     session.views.report(human, done_rec, &session.counts, &session.resolved);
-    if session.tracker.is_some() {
-        done_rec["tracked"] = json!(true);
-        done_rec["unique_tracks"] = json!(unique_track_count);
-        if let Some(floor) = session.track_det_floor {
-            done_rec["track_det_conf"] = json!(floor);
-        }
-    }
-    if let Some((path, loaded)) = &session.cal {
-        done_rec["thresholds"] =
-            super::thresholds::predict_thresholds_json(path, loaded, session.threshold_mismatch.as_deref());
-    }
+    let cal_json = session.cal.as_ref().map(|(p, l)| {
+        super::thresholds::predict_thresholds_json(p, l, session.threshold_mismatch.as_deref())
+    });
+    json_set!(
+        done_rec,
+        if session.tracker.is_some() => "tracked": true,
+        if session.tracker.is_some() => "unique_tracks": unique_track_count,
+        if let Some(floor) = session.track_det_floor.filter(|_| session.tracker.is_some()) => "track_det_conf": floor,
+        if let Some(cal) = cal_json => "thresholds": cal,
+    );
 }
 
 /// Configuration validated before model loading or any input probe.
@@ -533,12 +519,11 @@ fn validate_upfront(args: &mut PredictArgs) -> Result<(PredictInput, Prepared), 
     )?;
     let options = build_predict_options(args)?;
     let tracking = build_track_config(args)?;
-    if let Some(ffmpeg) = args.ffmpeg.as_deref()
-        && (ffmpeg.as_os_str().is_empty() || ffmpeg.to_str().is_some_and(|s| s.trim().is_empty()))
-    {
-        return Err(usage_err("--ffmpeg path must not be empty")
-            .hint("pass a path to an ffmpeg executable or omit `--ffmpeg` to use PATH"));
-    }
+    usage_if!(
+        args.ffmpeg.as_deref().is_some_and(|f| f.as_os_str().is_empty() || f.to_str().is_some_and(|s| s.trim().is_empty())),
+        "--ffmpeg path must not be empty";
+        hint: "pass a path to an ffmpeg executable or omit `--ffmpeg` to use PATH"
+    );
     check_save_dir(args.save.as_deref())?;
     args.sources = expand_globs(std::mem::take(&mut args.sources))?;
     check_save_video_path(

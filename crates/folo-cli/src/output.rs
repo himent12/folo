@@ -122,6 +122,13 @@ impl CliError {
         self
     }
 
+    pub(crate) fn opt_hint(mut self, hint: Option<impl Into<String>>) -> CliError {
+        if let Some(h) = hint {
+            self.hint = Some(h.into());
+        }
+        self
+    }
+
     /// The JSON envelope.
     pub fn to_json(&self) -> Value {
         json!({ "error": { "code": self.code, "message": self.message, "hint": self.hint } })

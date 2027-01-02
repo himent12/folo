@@ -11,10 +11,11 @@ use crate::output::{CliError, ExitCode};
 /// Validates `--tls-ca` / `FOLO_TLS_CA` upfront (`usage` on empty/malformed PEM, `path_not_found` if missing).
 pub(crate) fn load_tls_ca(path: Option<&Path>) -> Result<Option<folo_client::TlsCa>, CliError> {
     let Some(ca) = path else { return Ok(None) };
-    if ca.as_os_str().is_empty() {
-        return Err(CliError::new(ExitCode::Usage, "usage", "--tls-ca must not be empty")
-            .hint("pass the path to a PEM CA certificate file to --tls-ca (or FOLO_TLS_CA)"));
-    }
+    usage_if!(
+        ca.as_os_str().is_empty(),
+        "--tls-ca must not be empty";
+        hint: "pass the path to a PEM CA certificate file to --tls-ca (or FOLO_TLS_CA)"
+    );
     folo_client::TlsCa::from_file(ca).map(Some).map_err(|e| {
         let (exit, code) = if e.is_not_found() {
             (ExitCode::NotFound, "path_not_found")
@@ -189,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_bind_addresses_publish_loopback_urls() {
+    fn wildcard_bind_addresses_publish_and_normalize_loopback_urls() {
         let scoped = SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1234".parse().unwrap(), 8080, 0, 7));
         for (addr, tls, want) in [
             ("0.0.0.0:8080".parse().unwrap(), false, "http://127.0.0.1:8080"),
@@ -205,10 +206,6 @@ mod tests {
         ] {
             assert_eq!(local_url(addr, tls), want);
         }
-    }
-
-    #[test]
-    fn acquire_normalizes_wildcard_urls_from_older_servers() {
         let dir = TestDir::new("serve-lock-wildcard-read");
         let Acquire::Held(_first) = acquire(dir.path()).unwrap() else { panic!("the first takes the lock") };
         for (stored, want) in [
@@ -220,14 +217,13 @@ mod tests {
             ("http://192.168.1.5:4242", "http://192.168.1.5:4242"),
             ("http://[fe80::1234%7]:4242", "http://[fe80::1234%7]:4242"),
         ] {
-            std::fs::write(
+            crate::test_util::wr(
                 dir.path().join("serve.json"),
-                serde_json::to_vec(&serde_json::json!({ "url": stored, "pid": 1 })).unwrap(),
-            )
-            .unwrap();
+                serde_json::json!({ "url": stored, "pid": 1 }).to_string(),
+            );
             assert!(
                 matches!(acquire(dir.path()).unwrap(), Acquire::InUse { url: Some(u) } if u == want),
-                "stored={stored}"
+                "{stored}"
             );
         }
     }

@@ -418,9 +418,7 @@ pub(super) fn finish(slot: &Slot, entry_id: &str) -> Result<BenchEntry> {
     );
     let mut state = slot.live()?;
     let e = state.entry(entry_id)?;
-    if e.open.as_ref().is_none_or(|o| !Arc::ptr_eq(o, &fill)) {
-        return Err(not_open(entry_id, &e.entry));
-    }
+    bail_if!(e.open.as_ref().is_none_or(|o| !Arc::ptr_eq(o, &fill)), not_open(entry_id, &e.entry));
     let mut entry = e.entry.clone();
     (entry.status, entry.finished) = (BenchEntryStatus::Done, Some(rfc3339(unix_now())));
     apply_done(&mut entry, &finished, &graded, received);

@@ -2,18 +2,59 @@
 
 // Keep error construction on the failing path, including formatting dynamic flag values.
 macro_rules! invalid_if {
-    ($condition:expr, $($message:tt)+) => {
-        if $condition {
-            return Err($crate::output::invalid_config(format!($($message)+)));
+    ($c:expr, $fmt:literal $(, $a:expr)* $(,)?; hint: $h:expr) => {
+        if $c {
+            return Err($crate::output::invalid_config(format!($fmt $(, $a)*)).hint($h));
+        }
+    };
+    ($c:expr, $msg:expr; hint: $h:expr) => {
+        if $c {
+            return Err($crate::output::invalid_config($msg).hint($h));
+        }
+    };
+    ($c:expr, $($m:tt)+) => {
+        if $c {
+            return Err($crate::output::invalid_config(format!($($m)+)));
         }
     };
 }
-
 macro_rules! usage_if {
-    ($condition:expr, $($message:tt)+) => {
-        if $condition {
-            return Err($crate::output::usage_err(format!($($message)+)));
+    ($c:expr, $fmt:literal $(, $a:expr)* $(,)?; hint: $h:expr) => {
+        if $c {
+            return Err($crate::output::usage_err(format!($fmt $(, $a)*)).hint($h));
         }
+    };
+    ($c:expr, $msg:expr; hint: $h:expr) => {
+        if $c {
+            return Err($crate::output::usage_err($msg).hint($h));
+        }
+    };
+    ($c:expr, $($m:tt)+) => {
+        if $c {
+            return Err($crate::output::usage_err(format!($($m)+)));
+        }
+    };
+}
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+macro_rules! json_set {
+    ($rec:expr $(,)?) => {};
+    ($rec:expr, $k:literal : $v:expr $(, $($rest:tt)*)?) => {
+        $rec[$k] = serde_json::json!($v);
+        json_set!($rec $(, $($rest)*)?);
+    };
+    ($rec:expr, if let $p:pat = $e:expr => $k:literal : $v:expr $(, $($rest:tt)*)?) => {
+        if let $p = $e { $rec[$k] = serde_json::json!($v); }
+        json_set!($rec $(, $($rest)*)?);
+    };
+    ($rec:expr, if $c:expr => $k:literal : $v:expr $(, $($rest:tt)*)?) => {
+        if $c { $rec[$k] = serde_json::json!($v); }
+        json_set!($rec $(, $($rest)*)?);
     };
 }
 
@@ -95,13 +136,13 @@ fn parse() -> Result<Cli, clap::Error> {
         (Command::Val(v), Some(("val", m))) => v.explicit = explicit_args(m),
         (Command::Predict(p), Some(("predict", m))) => p.explicit = explicit_args(m),
         (Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }), Some(("world", m))) => {
-            set_nested(&mut t.explicit, m, "train");
+            set_nested(&mut t.explicit, m, "train")
         }
         (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::Train(t) }), Some(("omni", m))) => {
-            set_nested(&mut t.explicit, m, "train");
+            set_nested(&mut t.explicit, m, "train")
         }
         (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::RlTrain(t) }), Some(("omni", m))) => {
-            set_nested(&mut t.explicit, m, "rl-train");
+            set_nested(&mut t.explicit, m, "rl-train")
         }
         _ => {}
     }
@@ -304,25 +345,42 @@ pub(crate) fn default_data_dir() -> PathBuf {
 /// `--data-dir` (else [`default_data_dir`]), refused when it exists and is not a folder.
 pub(crate) fn data_dir(given: Option<PathBuf>) -> Result<PathBuf, CliError> {
     let dir = given.unwrap_or_else(default_data_dir);
-    if dir.exists() && !dir.is_dir() {
-        return Err(CliError::new(
-            ExitCode::Usage,
-            "usage",
-            format!("--data-dir {} is not a folder", folo_api::json::path(&dir)),
-        )
-        .hint("pass a folder (it is created when it does not exist)"));
-    }
+    usage_if!(
+        dir.exists() && !dir.is_dir(),
+        format!("--data-dir {} is not a folder", folo_api::json::path(&dir));
+        hint: "pass a folder (it is created when it does not exist)"
+    );
     Ok(std::path::absolute(&dir).unwrap_or(dir))
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
+pub(crate) mod test_util {
+    use crate::output::{CliError, ExitCode};
+    use std::path::Path;
 
+    pub(crate) fn wr(p: impl AsRef<Path>, data: impl AsRef<[u8]>) {
+        std::fs::write(p, data).unwrap();
+    }
+
+    pub(crate) fn strs(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_err(err: &CliError, exit: ExitCode, code: &str, needle: &str) {
+        assert_eq!((err.exit, err.code.as_str()), (exit, code), "{}", err.message);
+        if !needle.is_empty() {
+            assert!(err.message.contains(needle), "want `{needle}` in `{}`", err.message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
     use clap::Parser;
     use serde_json::{Value, json};
-
-    use super::*;
+    use std::collections::BTreeSet;
 
     fn find_cmd<'a>(node: &'a Value, path: &str) -> Option<&'a Value> {
         if node["path"].as_str() == Some(path) {
@@ -345,8 +403,8 @@ mod tests {
     }
 
     fn describe_path(path: &[&str]) -> Value {
-        let p: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
-        describe::describe(&Cli::command(), &p, false).unwrap()
+        describe::describe(&Cli::command(), &path.iter().map(|s| (*s).into()).collect::<Vec<_>>(), false)
+            .unwrap()
     }
 
     fn described_pair(
@@ -355,26 +413,113 @@ mod tests {
         cmd_path: &str,
         arg_id: &str,
     ) -> (Value, Value, Value) {
-        let sub_path: Vec<String> = cmd_path.split_whitespace().skip(1).map(ToString::to_string).collect();
+        let sub_path: Vec<String> = cmd_path.split_whitespace().skip(1).map(Into::into).collect();
         let scoped = describe::describe(root, &sub_path, false)
-            .unwrap_or_else(|e| panic!("{cmd_path} missing from clap tree: {e:?}"));
+            .unwrap_or_else(|e| panic!("{cmd_path} missing: {e:?}"));
         let from_all =
             find_cmd(all, cmd_path).unwrap_or_else(|| panic!("{cmd_path} missing from describe_all"));
-        let a_scoped = find_arg(&scoped, arg_id).clone();
-        let a_all = find_arg(from_all, arg_id).clone();
+        let (a_scoped, a_all) = (find_arg(&scoped, arg_id).clone(), find_arg(from_all, arg_id).clone());
         (scoped, a_scoped, a_all)
     }
 
     #[test]
-    fn clap_tree_is_valid() {
+    fn clap_tree_and_defaults_and_help() {
         Cli::command().debug_assert();
+        let Command::Train(t) = Cli::try_parse_from(["folo", "train", "--data", "d"]).unwrap().command else {
+            panic!()
+        };
+        let c: folo_server::api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"d"}"#).unwrap();
+        let a = c.augment;
+        assert!(!t.batch.is_auto());
+        assert_eq!(
+            (
+                t.model.as_str(),
+                t.recipe,
+                t.epochs,
+                t.batch.fixed_or_default(),
+                t.imgsz,
+                t.seed,
+                t.device.as_str(),
+                t.lr0
+            ),
+            (
+                c.arch.as_str(),
+                crate::cli::RecipeArg::Standard,
+                c.epochs,
+                c.batch,
+                c.imgsz,
+                c.seed,
+                c.device.as_str(),
+                c.lr0
+            )
+        );
+        assert_eq!(
+            (t.mosaic, t.mixup, t.fliplr, t.scale, t.translate, t.hsv.as_slice(), t.close_mosaic),
+            (a.mosaic, a.mixup, a.fliplr, a.scale, a.translate, a.hsv.as_slice(), a.close_mosaic)
+        );
+
+        let d = describe::describe(&Cli::command(), &[], true).unwrap();
+        for cmd in ["folo train", "folo val"] {
+            assert!(
+                find_arg(find_cmd(&d, cmd).unwrap(), "workers")["help"]
+                    .as_str()
+                    .unwrap()
+                    .contains("min(cores, 16)"),
+                "{cmd}"
+            );
+        }
+        let output = find_arg(find_cmd(&d, "folo export").unwrap(), "output")["help"].as_str().unwrap();
+        for name in
+            ["-f16.folo", "-fused.folo", "-weights.folo", ".onnx", "-decoded.onnx", "-decoded-f16.onnx"]
+        {
+            assert!(output.contains(name), "{name}: {output}");
+        }
+        let names: Vec<&str> =
+            d["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        for want in [
+            "serve", "describe", "doctor", "train", "stop", "val", "predict", "profile", "export",
+            "quantize", "bench", "dataset", "world", "omni", "rl", "mcp",
+        ] {
+            assert!(names.contains(&want), "{want} missing from {names:?}");
+        }
+        assert!(names.iter().all(|n| weights::find(n).is_none()), "`folo describe` could mean a model");
+        assert_eq!(d["global_args"][0]["long"], "--json");
+        let serve = find_cmd(&d, "folo serve").unwrap();
+        assert_eq!(
+            (
+                &find_arg(serve, "port")["type"],
+                &find_arg(serve, "port")["default"],
+                &find_arg(serve, "mock")["type"]
+            ),
+            (&json!("integer"), &json!("7878"), &json!("boolean"))
+        );
+        assert_eq!(
+            find_arg(find_cmd(&d, "folo dataset synth").unwrap(), "classes")["default"],
+            json!(["circle", "square", "triangle"])
+        );
+        let opt = find_arg(find_cmd(&d, "folo train").unwrap(), "optimizer");
+        assert!(
+            opt["type"] == "enum"
+                && opt["possible_values"].as_array().unwrap().len() == 4
+                && opt["possible_values"].to_string().contains("musgd")
+        );
+        let recipe = find_arg(find_cmd(&d, "folo train").unwrap(), "recipe");
+        assert_eq!(
+            (
+                &recipe["type"],
+                &recipe["default"],
+                recipe["possible_values"].as_array().unwrap().len(),
+                &recipe["conflicts_with"]
+            ),
+            (&json!("enum"), &json!("standard"), 4, &json!(["--cloud", "--resume"]))
+        );
     }
 
     #[test]
     fn names_mcp_reads_the_first_subcommand_token() {
         let names = |root: &clap::Command, line: &str| {
-            let args: Vec<OsString> = line.split(' ').map(OsString::from).collect();
-            subcommand_token(root, &args).is_some_and(|t| t == "mcp")
+            subcommand_token(root, &line.split(' ').map(OsString::from).collect::<Vec<_>>())
+                .is_some_and(|t| t == "mcp")
         };
         for (line, want) in [
             ("folo mcp --json --extra", true),
@@ -425,74 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn train_defaults_match_the_api() {
-        let Command::Train(t) = Cli::try_parse_from(["folo", "train", "--data", "d"]).unwrap().command else {
-            panic!()
-        };
-        let c: folo_server::api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"d"}"#).unwrap();
-        assert_eq!(t.model, c.arch.as_str());
-        assert_eq!(t.recipe, crate::cli::RecipeArg::Standard);
-        assert_eq!(
-            (t.epochs, t.batch.fixed_or_default(), t.imgsz, t.seed),
-            (c.epochs, c.batch, c.imgsz, c.seed)
-        );
-        assert!(!t.batch.is_auto());
-        assert_eq!((t.device.as_str(), t.lr0), (c.device.as_str(), c.lr0));
-        let a = c.augment;
-        assert_eq!(
-            (t.mosaic, t.mixup, t.fliplr, t.scale, t.translate),
-            (a.mosaic, a.mixup, a.fliplr, a.scale, a.translate)
-        );
-        assert_eq!((t.hsv.as_slice(), t.close_mosaic), (a.hsv.as_slice(), a.close_mosaic));
-    }
-
-    #[test]
-    fn help_states_the_computed_defaults() {
-        let d = describe_path(&[]);
-        for cmd in ["folo train", "folo val"] {
-            let h = find_arg(find_cmd(&d, cmd).unwrap(), "workers")["help"].as_str().unwrap();
-            assert!(h.contains("min(cores, 16)"), "{cmd}: {h}");
-        }
-        let output = find_arg(find_cmd(&d, "folo export").unwrap(), "output")["help"].as_str().unwrap();
-        for name in
-            ["-f16.folo", "-fused.folo", "-weights.folo", ".onnx", "-decoded.onnx", "-decoded-f16.onnx"]
-        {
-            assert!(output.contains(name), "{name}: {output}");
-        }
-    }
-
-    #[test]
-    fn describe_covers_every_command() {
-        let d = describe::describe(&Cli::command(), &[], true).unwrap();
-        let names: Vec<&str> =
-            d["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
-        for want in [
-            "serve", "describe", "doctor", "train", "stop", "val", "predict", "profile", "export",
-            "quantize", "bench", "dataset", "world", "omni", "rl", "mcp",
-        ] {
-            assert!(names.contains(&want), "{want} missing from {names:?}");
-        }
-        assert!(names.iter().all(|n| weights::find(n).is_none()), "`folo describe` could mean a model");
-        assert_eq!(d["global_args"][0]["long"], "--json");
-        let serve = find_cmd(&d, "folo serve").unwrap();
-        assert_eq!(
-            (&find_arg(serve, "port")["type"], &find_arg(serve, "port")["default"]),
-            (&json!("integer"), &json!("7878"))
-        );
-        assert_eq!(find_arg(serve, "mock")["type"], "boolean");
-        let synth = find_cmd(&d, "folo dataset synth").unwrap();
-        assert_eq!(find_arg(synth, "classes")["default"], json!(["circle", "square", "triangle"]));
-        let opt = find_arg(find_cmd(&d, "folo train").unwrap(), "optimizer");
-        assert_eq!(opt["type"], "enum");
-        assert_eq!(opt["possible_values"].as_array().unwrap().len(), 4);
-        assert!(opt["possible_values"].to_string().contains("musgd"), "{}", opt["possible_values"]);
-        let recipe = find_arg(find_cmd(&d, "folo train").unwrap(), "recipe");
-        assert_eq!((&recipe["type"], &recipe["default"]), (&json!("enum"), &json!("standard")));
-        assert_eq!(recipe["possible_values"].as_array().unwrap().len(), 4);
-        assert_eq!(recipe["conflicts_with"], json!(["--cloud", "--resume"]));
-    }
-
-    #[test]
     fn usage_cli_error_preserves_suggestions_and_scopes_help() {
         let hint_of = |line: &str| {
             let args: Vec<OsString> = line.split_whitespace().map(OsString::from).collect();
@@ -536,18 +613,19 @@ mod tests {
     fn server_flag_advertises_folo_server_env_everywhere() {
         fn check_cmd(cmd: &clap::Command, found: &mut Vec<String>, prefix: &str) {
             let path = if prefix.is_empty() {
-                cmd.get_name().to_string()
+                cmd.get_name().into()
             } else {
                 format!("{prefix} {}", cmd.get_name())
             };
             let (mut has_server, mut has_tls_ca) = (false, false);
             for arg in cmd.get_arguments() {
+                let env = arg.get_env().and_then(|e| e.to_str());
                 if arg.get_long() == Some("server") {
-                    assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some("FOLO_SERVER"), "{path}");
+                    assert_eq!(env, Some("FOLO_SERVER"), "{path}");
                     has_server = true;
                 }
                 if arg.get_long() == Some("tls-ca") {
-                    assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some("FOLO_TLS_CA"), "{path}");
+                    assert_eq!(env, Some("FOLO_TLS_CA"), "{path}");
                     has_tls_ca = true;
                 }
             }
@@ -569,7 +647,7 @@ mod tests {
             "folo label jobs",
             "folo rl",
         ] {
-            assert!(found.contains(&want.to_string()), "{found:?}");
+            assert!(found.iter().any(|s| s == want), "{found:?}");
         }
         assert_eq!(found.len(), 24, "{found:?}");
         for argv in [
@@ -585,17 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn describe_surfaces_aliases_env_conflicts_and_groups() {
-        macro_rules! check {
-            ($cmd:expr => $( $arg:literal . $field:literal == $want:tt ),* $(,)?) => {{
-                let cmd = $cmd;
-                $(
-                    assert_eq!(
-                        find_arg(cmd, $arg)[$field], json!($want), "{} {}.{}", cmd["path"], $arg, $field
-                    );
-                )*
-            }};
-        }
+    fn describe_surfaces_aliases_env_conflicts_groups_and_bounds() {
         let find_pv = |cmd: &Value, arg: &str, val: &str| {
             find_arg(cmd, arg)["possible_values"]
                 .as_array()
@@ -605,116 +673,143 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let train = describe_path(&["train"]);
-        check!(&train =>
-            "model"."aliases" == ["--arch"],
-            "model"."conflicts_with" == ["--weights"],
-            "weights"."conflicts_with" == ["--model"],
-        );
-        assert_eq!(find_pv(&train, "head", "o2o")["aliases"], json!(["end2end"]));
-        assert_eq!(
-            train["groups"],
-            json!([{ "name": "input", "required": true, "exclusive": false, "args": ["--data", "--resume"] }])
-        );
-
-        let val = describe_path(&["val"]);
-        check!(&val =>
-            "half"."conflicts_with" == ["--precision"],
-            "precision"."conflicts_with" == ["--half"],
-        );
-        assert_eq!(val["groups"], json!([]));
-
-        let serve = describe_path(&["serve"]);
-        check!(&serve =>
-            "tls_cert"."type" == "path",
-            "tls_cert"."env" == "FOLO_TLS_CERT",
-            "tls_cert"."requires" == ["--tls-key"],
-            "tls_key"."type" == "path",
-            "tls_key"."env" == "FOLO_TLS_KEY",
-            "tls_key"."requires" == ["--tls-cert"],
-            "host"."requires" == [], "port"."bounds" == { "minimum": 0, "maximum": 65535 },
-        );
-        assert!(find_arg(&serve, "port")["help"].as_str().unwrap().contains("[0..=65535]"));
-
-        let mcp = describe_path(&["mcp"]);
-        check!(&mcp =>
-            "server"."env" == "FOLO_SERVER", "server"."conflicts_with" == ["--mock"],
-            "tls_ca"."type" == "path",
-            "tls_ca"."env" == "FOLO_TLS_CA",
-            "tls_ca"."conflicts_with" == ["--mock"],
-            "mock"."conflicts_with" == ["--server", "--tls-ca"],
-        );
-
-        let bcreate = describe_path(&["bench", "create"]);
-        assert_eq!(
-            bcreate["groups"],
-            json!([{ "name": "source", "required": true, "exclusive": true, "args": ["--dataset", "--data", "--label-job", "--generated"] }])
-        );
-        check!(&bcreate =>
-            "dataset"."conflicts_with" == ["--data", "--generated", "--label-job"],
-            "data"."conflicts_with" == ["--dataset", "--generated", "--label-job"],
-            "label_job"."conflicts_with" == ["--data", "--dataset", "--generated", "--split"],
-            "generated"."conflicts_with" == ["--data", "--dataset", "--label-job", "--split"],
-            "split"."conflicts_with" == ["--generated", "--label-job"],
-            "generated"."aliases" == ["--synthetic"],
-        );
-
+        type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str, Value)]);
+        let cases: &[Case<'_>] = &[
+            (
+                &["train"],
+                &[
+                    ("model", "aliases", json!(["--arch"])),
+                    ("model", "conflicts_with", json!(["--weights"])),
+                    ("weights", "conflicts_with", json!(["--model"])),
+                    ("batch", "default", json!("16")),
+                    ("epochs", "bounds", json!({ "minimum": 1, "maximum": 10_000 })),
+                    ("lr0", "bounds", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 })),
+                ],
+            ),
+            (
+                &["val"],
+                &[
+                    ("half", "conflicts_with", json!(["--precision"])),
+                    ("precision", "conflicts_with", json!(["--half"])),
+                ],
+            ),
+            (
+                &["serve"],
+                &[
+                    ("tls_cert", "type", json!("path")),
+                    ("tls_cert", "env", json!("FOLO_TLS_CERT")),
+                    ("tls_cert", "requires", json!(["--tls-key"])),
+                    ("tls_key", "type", json!("path")),
+                    ("tls_key", "env", json!("FOLO_TLS_KEY")),
+                    ("tls_key", "requires", json!(["--tls-cert"])),
+                    ("host", "requires", json!([])),
+                    ("port", "bounds", json!({ "minimum": 0, "maximum": 65535 })),
+                ],
+            ),
+            (
+                &["mcp"],
+                &[
+                    ("server", "env", json!("FOLO_SERVER")),
+                    ("server", "conflicts_with", json!(["--mock"])),
+                    ("tls_ca", "type", json!("path")),
+                    ("tls_ca", "env", json!("FOLO_TLS_CA")),
+                    ("tls_ca", "conflicts_with", json!(["--mock"])),
+                    ("mock", "conflicts_with", json!(["--server", "--tls-ca"])),
+                ],
+            ),
+            (
+                &["bench", "create"],
+                &[
+                    ("dataset", "conflicts_with", json!(["--data", "--generated", "--label-job"])),
+                    ("data", "conflicts_with", json!(["--dataset", "--generated", "--label-job"])),
+                    ("label_job", "conflicts_with", json!(["--data", "--dataset", "--generated", "--split"])),
+                    ("generated", "conflicts_with", json!(["--data", "--dataset", "--label-job", "--split"])),
+                    ("split", "conflicts_with", json!(["--generated", "--label-job"])),
+                    ("generated", "aliases", json!(["--synthetic"])),
+                    ("seed", "bounds", json!({ "minimum": 0, "maximum": 9_007_199_254_740_991u64 })),
+                ],
+            ),
+            (
+                &["bench", "compare"],
+                &[
+                    ("min_delta", "default", json!("0.0")),
+                    ("min_delta", "requires", json!(["--fail-on-regression"])),
+                ],
+            ),
+            (&["label", "set"], &[("expect", "required", json!(true))]),
+            (
+                &["export"],
+                &[
+                    ("batch", "conflicts_with", json!(["--dynamic", "--dynamic-batch"])),
+                    ("dynamic", "conflicts_with", json!(["--batch", "--frame"])),
+                    ("dynamic_batch", "conflicts_with", json!(["--batch"])),
+                    ("dynamic_hw", "conflicts_with", json!(["--frame"])),
+                    ("frame", "conflicts_with", json!(["--dynamic", "--dynamic-hw"])),
+                ],
+            ),
+            (
+                &["predict"],
+                &[
+                    ("model", "bounds", Value::Null),
+                    ("half", "bounds", Value::Null),
+                    ("conf", "bounds", json!({ "minimum": 0.0, "maximum": 1.0 })),
+                    ("imgsz", "bounds", json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 })),
+                ],
+            ),
+            (
+                &["quantize"],
+                &[("tail", "bounds", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 0.5 }))],
+            ),
+        ];
+        for &(path, checks) in cases {
+            let cmd = describe_path(path);
+            for (arg, field, want) in checks {
+                assert_eq!(find_arg(&cmd, arg)[*field], *want, "{path:?} {arg}.{field}");
+            }
+        }
+        assert_eq!(find_pv(&describe_path(&["train"]), "head", "o2o")["aliases"], json!(["end2end"]));
         assert_eq!(
             find_pv(&describe_path(&["dataset", "check"]), "min_severity", "warning")["aliases"],
             json!(["warn"])
         );
-        assert_eq!(find_arg(&describe_path(&["label", "set"]), "expect")["required"], json!(true));
-        check!(&describe_path(&["export"]) =>
-            "batch"."conflicts_with" == ["--dynamic", "--dynamic-batch"],
-            "dynamic"."conflicts_with" == ["--batch", "--frame"], "dynamic_batch"."conflicts_with" == ["--batch"],
-            "dynamic_hw"."conflicts_with" == ["--frame"], "frame"."conflicts_with" == ["--dynamic", "--dynamic-hw"],
-        );
-
+        for (path, groups) in [
+            (
+                &["train"][..],
+                json!([{ "name": "input", "required": true, "exclusive": false, "args": ["--data", "--resume"] }]),
+            ),
+            (&["val"], json!([])),
+            (
+                &["bench", "create"],
+                json!([{
+                    "name": "source", "required": true, "exclusive": true,
+                    "args": ["--dataset", "--data", "--label-job", "--generated"],
+                }]),
+            ),
+        ] {
+            assert_eq!(describe_path(path)["groups"], groups, "{path:?}");
+        }
         let synthetic =
             clap::Command::new("root").subcommand(clap::Command::new("check").visible_alias("verify").arg(
                 clap::Arg::new("fast").long("fast").visible_short_alias('f').action(clap::ArgAction::SetTrue),
             ));
         let via_alias = describe::describe(&synthetic, &["verify".into()], false).unwrap();
         assert_eq!((&via_alias["name"], &via_alias["aliases"]), (&json!("check"), &json!(["verify"])));
-        check!(&via_alias =>
-            "fast"."aliases" == ["-f"],
-            "fast"."bounds" == null,
-        );
-    }
-
-    #[test]
-    fn describe_exposes_numeric_bounds_for_validated_args() {
-        let predict = describe_path(&["predict"]);
         assert_eq!(
-            (&find_arg(&predict, "model")["bounds"], &find_arg(&predict, "half")["bounds"]),
-            (&Value::Null, &Value::Null)
-        );
-        for (path, arg, want) in [
-            (&["predict"][..], "conf", json!({ "minimum": 0.0, "maximum": 1.0 })),
-            (&["predict"], "imgsz", json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 })),
-            (&["train"], "epochs", json!({ "minimum": 1, "maximum": 10_000 })),
-            (&["train"], "lr0", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 })),
-            (&["quantize"], "tail", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 0.5 })),
-            (&["bench", "create"], "seed", json!({ "minimum": 0, "maximum": 9_007_199_254_740_991u64 })),
-        ] {
-            assert_eq!(find_arg(&describe_path(path), arg)["bounds"], want, "{path:?} {arg}");
-        }
-        let compare = describe_path(&["bench", "compare"]);
-        let min_delta = find_arg(&compare, "min_delta");
-        assert_eq!(
-            (&min_delta["default"], &min_delta["requires"]),
-            (&json!("0.0"), &json!(["--fail-on-regression"]))
+            (&find_arg(&via_alias, "fast")["aliases"], &find_arg(&via_alias, "fast")["bounds"]),
+            (&json!(["-f"]), &Value::Null)
         );
         for (path, arg_name, needle) in [
-            (&["predict"][..], "conf", "[0..=1]"),
+            (&["serve"][..], "port", "[0..=65535]"),
+            (&["predict"], "conf", "[0..=1]"),
             (&["predict"], "imgsz", "[32..=8192, multiple of 32]"),
             (&["val"], "imgsz", "[>= 32, multiple of 32]"),
             (&["bench", "create"], "seed", "[0..=9007199254740991]"),
         ] {
-            let h = find_arg(&describe_path(path), arg_name)["help"].as_str().unwrap().to_string();
-            assert!(h.contains(needle), "{path:?} {arg_name}: {h}");
+            assert!(
+                find_arg(&describe_path(path), arg_name)["help"].as_str().unwrap().contains(needle),
+                "{path:?} {arg_name}"
+            );
         }
-        assert_eq!(find_arg(&describe_path(&["train"]), "batch")["default"], json!("16"));
     }
 
     #[test]
@@ -723,7 +818,7 @@ mod tests {
         let all = describe::describe(&root, &[], false).unwrap();
         let mut seen = BTreeSet::new();
         for &(cmd_path, arg_id, b) in cli::bounds::ARG_BOUNDS {
-            assert!(seen.insert((cmd_path, arg_id)), "duplicate ARG_BOUNDS entry for {cmd_path} {arg_id}");
+            assert!(seen.insert((cmd_path, arg_id)), "duplicate ARG_BOUNDS {cmd_path} {arg_id}");
             let (_, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
             assert_eq!(
                 (&a_scoped["bounds"], &a_scoped["bounds"]),
@@ -732,7 +827,7 @@ mod tests {
             );
             assert!(!a_scoped["bounds"].as_object().unwrap().is_empty(), "{cmd_path} {arg_id}");
             let ty = a_scoped["type"].as_str().unwrap();
-            assert!(matches!(ty, "integer" | "number"), "{cmd_path} {arg_id}: unexpected type {ty}");
+            assert!(matches!(ty, "integer" | "number"), "{cmd_path} {arg_id}: {ty}");
             for bound in [b.min, b.max].into_iter().flatten() {
                 assert!(
                     matches!(
@@ -740,10 +835,10 @@ mod tests {
                         ("integer", cli::bounds::BoundValue::Int(_))
                             | ("number", cli::bounds::BoundValue::Float(_))
                     ),
-                    "{cmd_path} {arg_id}: bound {bound:?} does not match clap type {ty}"
+                    "{cmd_path} {arg_id}: {bound:?} vs {ty}"
                 );
             }
-            assert!(ty != "number" || b.multiple_of.is_none(), "{cmd_path} {arg_id}: float arg multiple_of");
+            assert!(ty != "number" || b.multiple_of.is_none(), "{cmd_path} {arg_id}: float multiple_of");
             let defaults: Vec<&str> = match &a_scoped["default"] {
                 Value::String(s) => vec![s.as_str()],
                 Value::Array(arr) => arr.iter().map(|v| v.as_str().unwrap()).collect(),
@@ -759,7 +854,6 @@ mod tests {
                 assert!(ok, "{cmd_path} {arg_id} default {d} outside {b:?}");
             }
         }
-
         fn clear_envs(cmd: clap::Command) -> clap::Command {
             cmd.mut_args(|a| a.env(None::<&str>)).mut_subcommands(clear_envs)
         }
@@ -777,7 +871,7 @@ mod tests {
                     let expected: BTreeSet<&str> = req_ids
                         .iter()
                         .map(|&req| {
-                            assert_ne!(req, arg_id, "{cmd_path} {arg_id} must not require itself");
+                            assert_ne!(req, arg_id);
                             find_arg(&scoped, req)["long"].as_str().unwrap()
                         })
                         .collect();
@@ -786,7 +880,7 @@ mod tests {
                     assert_eq!(actual, expected, "{cmd_path} {arg_id}");
                     if is_clap_enforced {
                         let mut argv: Vec<String> = cmd_path.split_whitespace().map(str::to_string).collect();
-                        argv.push(a_scoped["long"].as_str().unwrap().to_string());
+                        argv.push(a_scoped["long"].as_str().unwrap().into());
                         match a_scoped["type"].as_str().unwrap_or("") {
                             "boolean" => {}
                             "integer" => argv.push("1".into()),
@@ -814,7 +908,6 @@ mod tests {
             &[(true, cli::bounds::ARG_REQUIRES), (false, cli::bounds::ARG_CLI_REQUIRES)],
         );
         check_reqs("requires_any", 2, &[(true, cli::bounds::ARG_REQUIRES_ANY)]);
-
         let mut eff_seen = BTreeSet::new();
         for &(cmd_path, arg_id, val) in cli::bounds::ARG_EFFECTIVE_DEFAULTS {
             assert!(

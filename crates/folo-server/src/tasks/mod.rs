@@ -59,8 +59,7 @@ impl PredictTask {
     /// The task of `m`, or `None` for a detector. Fails for a task that the server cannot predict with.
     pub(crate) fn of(m: &Model) -> Result<Option<Self>> {
         let Some(name) = m.task.as_deref() else { return Ok(None) };
-        let known = Self::ALL.into_iter().find(|t| t.as_str() == name);
-        known.map(Some).ok_or_else(|| {
+        Self::ALL.into_iter().find(|t| t.as_str() == name).map(Some).ok_or_else(|| {
             other_task(m, name, "the server can predict with detect, segment, pose, obb and classify models")
         })
     }
@@ -70,10 +69,7 @@ impl PredictTask {
 pub fn check_predict_model(model: &Model, input: &PredictInput, spec: &InferenceSpec) -> Result<()> {
     options::check_for_task(PredictTask::of(model)?, input, spec)?;
     input.output.class_ids(&model.classes)?;
-    match &input.per_class_conf {
-        Some(map) => check_per_class_conf(map, Some(model.classes.len())),
-        None => Ok(()),
-    }
+    input.per_class_conf.as_ref().map_or(Ok(()), |m| check_per_class_conf(m, Some(model.classes.len())))
 }
 
 // Each is in a box of its own already (`LoadedModel::Task`).
@@ -123,6 +119,11 @@ impl TaskModel {
             PredictTask::Classify => Net::Classify(load!(FoloClassifier)),
         };
         Ok(Self { net, device, dtype })
+    }
+
+    crate::util::delegate_methods! {
+        fn on_device(&self, input: &Tensor) -> folo_vision::Result<Tensor> =>
+            Ok(input.to_device(self.device)?.to_dtype(self.dtype)?);
     }
 
     /// Class names by id.
@@ -243,10 +244,6 @@ impl TaskModel {
         Ok(Outputs { net, letterbox, preprocess_ms, inference_ms: ms(start) })
     }
 
-    fn on_device(&self, input: &Tensor) -> folo_vision::Result<Tensor> {
-        Ok(input.to_device(self.device)?.to_dtype(self.dtype)?)
-    }
-
     /// `done` with the objects that were `found`. Post-processing began at `start`.
     fn found<O>(
         &self,
@@ -268,8 +265,15 @@ impl TaskModel {
     }
 }
 
-fn ms(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1e3
+crate::util::delegate_methods! {
+    fn ms(start: Instant) -> f64 => start.elapsed().as_secs_f64() * 1e3;
+}
+
+/// [`to_host`] for what post-processing reads of a detector's output. Drops what only training reads.
+fn detector_to_host(out: &mut DetectorOutput) -> folo_vision::Result<()> {
+    out.head.o2o = None;
+    out.aux_box_raw.clear();
+    to_host([&mut out.head.box_raw, &mut out.head.cls_raw].into_iter().chain(&mut out.iou_raw))
 }
 
 fn engine_err(e: impl Into<folo_vision::Error>) -> Error {
@@ -282,13 +286,6 @@ fn to_host<'a>(tensors: impl IntoIterator<Item = &'a mut Tensor>) -> folo_vision
         *t = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?;
     }
     Ok(())
-}
-
-/// [`to_host`] for what post-processing reads of a detector's output. Drops what only training reads.
-fn detector_to_host(out: &mut DetectorOutput) -> folo_vision::Result<()> {
-    out.head.o2o = None;
-    out.aux_box_raw.clear();
-    to_host([&mut out.head.box_raw, &mut out.head.cls_raw].into_iter().chain(&mut out.iou_raw))
 }
 
 /// The `k` most likely classes, best first and equal ones in id order. A network that overflows has no answer.

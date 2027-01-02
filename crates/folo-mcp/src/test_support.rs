@@ -33,9 +33,7 @@ impl Request {
         let mut length = 0;
         loop {
             let start = head.len();
-            if reader.read_line(&mut head)? == 0 {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
+            bail_if!(reader.read_line(&mut head)? == 0, std::io::ErrorKind::UnexpectedEof.into());
             let line = &head[start..];
             if matches!(line, "\r\n" | "\n") {
                 break;

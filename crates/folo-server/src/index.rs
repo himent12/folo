@@ -43,9 +43,9 @@ pub struct Fingerprint {
 }
 
 impl Fingerprint {
-    /// Walks `dirs` recursively (skipping `exclude` and atomic temp files) to compute a [`Fingerprint`].
-    pub fn of(dirs: &[PathBuf], exclude: &[PathBuf]) -> Fingerprint {
-        Fingerprint::on(dirs, exclude, None, PROBE_BATCH)
+    delegate_methods! {
+        /// Walks `dirs` recursively (skipping `exclude` and atomic temp files) to compute a [`Fingerprint`].
+        pub fn of(dirs: &[PathBuf], exclude: &[PathBuf]) -> Fingerprint => Fingerprint::on(dirs, exclude, None, PROBE_BATCH);
     }
 
     /// [`Fingerprint::of`] on the threads of `pool` (`None` for [`probe_pool`]'s), `batch` entries at a time. Neither
@@ -112,13 +112,14 @@ enum Probe {
 impl Probe {
     fn of(p: &Path, exclude: &[PathBuf]) -> Probe {
         if excluded(p, exclude) || !links::guard_allows_probe(p) {
-            return Probe::Skipped;
-        }
-        match std::fs::metadata(p) {
-            Ok(md) if md.is_dir() => Probe::Dir,
-            Ok(md) if md.is_file() => Probe::File { len: md.len(), mtime: mtime_nanos(&md) },
-            Ok(_) => Probe::Other,
-            Err(_) => Probe::Unreadable,
+            Probe::Skipped
+        } else {
+            match std::fs::metadata(p) {
+                Ok(md) if md.is_dir() => Probe::Dir,
+                Ok(md) if md.is_file() => Probe::File { len: md.len(), mtime: mtime_nanos(&md) },
+                Ok(_) => Probe::Other,
+                Err(_) => Probe::Unreadable,
+            }
         }
     }
 }
@@ -199,15 +200,14 @@ impl Walk<'_> {
 fn excluded(p: &Path, exclude: &[PathBuf]) -> bool {
     let p = lexical(p);
     exclude.iter().any(|x| {
-        if p.starts_with(x) {
-            return true;
-        }
-        let (Some(dir), Some(name)) = (x.parent(), x.file_name()) else { return false };
-        let prefix = format!(".{}.", name.to_string_lossy());
-        p.parent() == Some(dir)
-            && p.file_name()
-                .map(|n| n.to_string_lossy())
-                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp"))
+        p.starts_with(x)
+            || x.parent().zip(x.file_name()).is_some_and(|(dir, name)| {
+                let prefix = format!(".{}.", name.to_string_lossy());
+                p.parent() == Some(dir)
+                    && p.file_name()
+                        .map(|n| n.to_string_lossy())
+                        .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp"))
+            })
     })
 }
 
@@ -442,16 +442,21 @@ const O_NONBLOCK: Option<i32> = if cfg!(any(
     None
 };
 
+delegate_methods! {
+    pub(crate) fn resolve_abs(p: &Path) -> PathBuf => resolve_dotdot(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    pub(crate) fn resolve_input_path(path: &str) -> PathBuf => resolve_abs(Path::new(path));
+    fn add_watch_dir(dirs: &mut Vec<PathBuf>, d: PathBuf) => if !dirs.iter().any(|w| d.starts_with(w)) { dirs.retain(|w| !w.starts_with(&d)); dirs.push(d); };
+}
+
 fn open_without_waiting(p: &Path) -> std::io::Result<std::fs::File> {
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let flag = O_NONBLOCK.ok_or_else(|| {
+        open.custom_flags(O_NONBLOCK.ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::Unsupported, "O_NONBLOCK is not known here")
-        })?;
-        open.custom_flags(flag);
+        })?);
     }
     open.open(p)
 }
@@ -469,12 +474,10 @@ fn images_under(dir: &Path, budget: usize) -> usize {
 /// Checks that `path` exists and looks like a dataset without walking it.
 pub fn preflight(path: &str, format: DatasetFormat) -> Result<()> {
     let p = resolve_input_path(path);
-    if !p.exists() {
-        return Err(data_error(
-            folo_data::DataError::Io { path: p, source: std::io::ErrorKind::NotFound.into() },
-            path,
-        ));
-    }
+    bail_if!(
+        !p.exists(),
+        data_error(folo_data::DataError::Io { path: p, source: std::io::ErrorKind::NotFound.into() }, path,)
+    );
     folo_data::detect_format(&p, data_format(format)).map(|_| ()).map_err(|e| data_error(e, path))
 }
 
@@ -482,9 +485,7 @@ pub fn preflight(path: &str, format: DatasetFormat) -> Result<()> {
 pub fn requested_path(raw: &str) -> Result<String> {
     let t = raw.trim();
     let t = ['"', '\''].iter().find_map(|&q| t.strip_prefix(q)?.strip_suffix(q)).unwrap_or(t).trim();
-    if t.is_empty() {
-        return Err(Error::invalid_body("path must not be empty"));
-    }
+    bail_if!(t.is_empty(), Error::invalid_body("path must not be empty"));
     if !Path::new(t).is_absolute() {
         let example = if cfg!(windows) { "C:/data/my-dataset" } else { "/data/my-dataset" };
         return Err(Error::invalid_body(format!("'{t}' is not a full path")).hint(format!(
@@ -515,9 +516,10 @@ pub fn default_name(path: &Path, taken: impl Fn(&str) -> bool) -> String {
 /// Returns `base`, or the first `base-2`, `base-3`, ... not claimed by `taken`.
 pub fn free_name(base: String, taken: impl Fn(&str) -> bool) -> String {
     if !taken(&base) {
-        return base;
+        base
+    } else {
+        (2..).map(|n| format!("{base}-{n}")).find(|n| !taken(n)).expect("some number is free")
     }
-    (2..).map(|n| format!("{base}-{n}")).find(|n| !taken(n)).expect("some number is free")
 }
 
 fn push_parent(out: &mut PathBuf) {
@@ -542,35 +544,20 @@ fn resolve_dotdot(p: &Path) -> PathBuf {
         .components()
         .any(|c| matches!(c, Component::ParentDir) || matches!(c, Component::Normal(s) if s == ".."))
     {
-        return lexical(p);
-    }
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::Normal(s) if s == "." => {}
-            Component::ParentDir => push_parent(&mut out),
-            Component::Normal(s) if s == ".." => push_parent(&mut out),
-            other => out.push(other),
+        lexical(p)
+    } else {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::Normal(s) if s == "." => {}
+                Component::ParentDir => push_parent(&mut out),
+                Component::Normal(s) if s == ".." => push_parent(&mut out),
+                other => out.push(other),
+            }
         }
+        out
     }
-    out
-}
-
-pub(crate) fn resolve_abs(p: &Path) -> PathBuf {
-    resolve_dotdot(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()))
-}
-
-pub(crate) fn resolve_input_path(path: &str) -> PathBuf {
-    resolve_abs(Path::new(path))
-}
-
-fn add_watch_dir(dirs: &mut Vec<PathBuf>, d: PathBuf) {
-    if dirs.iter().any(|w| d.starts_with(w)) {
-        return;
-    }
-    dirs.retain(|w| !w.starts_with(&d));
-    dirs.push(d);
 }
 
 fn watch_dirs(input_path: &Path, base: &Path, ds: &folo_data::LoadedDataset) -> Vec<PathBuf> {
@@ -792,6 +779,11 @@ impl Index {
     }
 }
 
+delegate_methods! {
+    /// Atomically writes `bytes` to `path` via a sibling temporary file and brief rename retry.
+    pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> => crate::util::write_atomic_file(path, bytes, false);
+}
+
 fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -865,11 +857,6 @@ pub fn read_image_with(
         save(c, &bytes);
     }
     Ok(ImageData { content_type: "image/jpeg", bytes, immutable: false })
-}
-
-/// Atomically writes `bytes` to `path` via a sibling temporary file and brief rename retry.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    crate::util::write_atomic_file(path, bytes, false)
 }
 
 #[cfg(test)]

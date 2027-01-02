@@ -14,7 +14,7 @@ pub const DEFAULT_ENV_STEPS: u32 = 64;
 
 /// Returns metadata for all built-in simulation environments in canonical display order.
 pub fn catalog() -> Vec<WorldEnvInfo> {
-    let entries: &[(&str, &str, &str)] = &[
+    let entries = [
         (
             "arena",
             "Arena",
@@ -32,8 +32,8 @@ pub fn catalog() -> Vec<WorldEnvInfo> {
         ),
     ];
     entries
-        .iter()
-        .map(|&(id, name, description)| {
+        .into_iter()
+        .map(|(id, name, description)| {
             let cfg = EnvConfig {
                 resolution: [DEFAULT_ENV_RESOLUTION, DEFAULT_ENV_RESOLUTION],
                 max_steps: DEFAULT_ENV_STEPS,
@@ -53,8 +53,7 @@ pub fn catalog() -> Vec<WorldEnvInfo> {
         .collect()
 }
 
-/// Validates that `env_id` names a built-in environment (`404 world_env_not_found` otherwise) and returns its
-/// canonical lowercase id.
+/// Validates that `env_id` names a built-in environment (`404 world_env_not_found` otherwise) and returns its canonical lowercase id.
 pub fn canonical_env(env_id: &str) -> Result<&'static str> {
     let lower = env_id.trim().to_ascii_lowercase();
     ENV_NAMES.iter().copied().find(|&n| n == lower).ok_or_else(|| err_env_not_found(env_id))

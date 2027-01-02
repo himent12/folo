@@ -93,9 +93,7 @@ impl RlPolicies {
     /// Pins saved policy `id` against deletion until the returned [`PolicyPin`] is dropped.
     pub(crate) fn pin(self: &Arc<Self>, id: &str) -> Result<PolicyPin> {
         let records = read_rw(&self.records);
-        if !records.iter().any(|r| r.policy.id == id) {
-            return Err(err_policy_not_found(id));
-        }
+        bail_if!(!records.iter().any(|r| r.policy.id == id), err_policy_not_found(id));
         let mut pins = lock_m(&self.pins);
         *pins.entry(id.to_string()).or_insert(0) += 1;
         drop(pins);
@@ -144,9 +142,7 @@ impl RlPolicies {
         let mut guard = write_rw(&self.records);
         let pos = guard.iter().position(|r| r.policy.id == id).ok_or_else(|| err_policy_not_found(id))?;
         {
-            if lock_m(&self.pins).get(id).copied().unwrap_or(0) > 0 {
-                return Err(err_policy_in_use(id));
-            }
+            bail_if!(lock_m(&self.pins).get(id).copied().unwrap_or(0) > 0, err_policy_in_use(id));
         }
         let rec = guard.remove(pos);
         if let Err(e) = self.persist_locked(&guard) {

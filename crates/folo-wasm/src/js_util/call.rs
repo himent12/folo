@@ -37,15 +37,11 @@ impl ImageCall {
         let len_err = |got: usize| {
             js_err(format!("{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {got}"))
         };
-        if byte_len != expected {
-            return Err(len_err(byte_len));
-        }
+        bail_if!(byte_len != expected, len_err(byte_len));
         let opts: O = parse_options(self.options.as_ref())?;
         let mut pooled = pool.take(expected).map_err(|e| js_err(format!("{op}: {e}")))?;
         if let Some(view) = view {
-            if view.length() as usize != expected {
-                return Err(len_err(view.length() as usize));
-            }
+            bail_if!(view.length() as usize != expected, len_err(view.length() as usize));
             view.copy_to(&mut pooled.buf);
         }
         Ok((pooled, w, h, opts))
@@ -91,9 +87,7 @@ impl ImageCall {
 /// whose picture could not exist, before anything is copied.
 fn map_of(map: &JsValue, op: &str, what: &str) -> Result<(JsValue, u32, u32), JsValue> {
     let bad = || js_err(format!("{op}: expected a {what} {{ data, width, height }}"));
-    if !map.is_object() {
-        return Err(bad());
-    }
+    bail_if!(!map.is_object(), bad());
     let side = |key| object_dim(map, op, key)?.ok_or_else(bad);
     let (w, h) = (side("width")?, side("height")?);
     checked_rgba_len(w, h, op).map_err(|_| js_err(format!("{op}: {what} is too large ({w}x{h})")))?;
@@ -105,9 +99,7 @@ pub(crate) fn class_mask_of(mask: &JsValue, op: &str) -> Result<ClassMask, JsVal
     let (data, w, h) = map_of(mask, op, "mask")?;
     let len_err = |got: usize| format!("{op}: expected one byte per pixel of a {w}x{h} mask, got {got}");
     let (_, len) = byte_view(&data, op)?;
-    if u64::from(w) * u64::from(h) != len as u64 {
-        return Err(js_err(len_err(len)));
-    }
+    bail_if!(u64::from(w) * u64::from(h) != len as u64, js_err(len_err(len)));
     let data = copy_detached_safe_bytes(&data, len, op, zeroed, || len_err(0), len_err)?;
     ClassMask::from_raw(w as usize, h as usize, data).map_err(js_err)
 }
@@ -121,23 +113,18 @@ pub(crate) fn depth_map_of(map: &JsValue, op: &str) -> Result<DepthMap, JsValue>
         .dyn_into::<Float32Array>()
         .map_err(|_| js_err(format!("{op}: expected the depths in a Float32Array")))?;
     let buffer = data.buffer();
-    if !buffer.is_instance_of::<ArrayBuffer>() {
-        return Err(js_err(format!(
-            "{op}: the depths are in shared memory: pass a copy, such as data.slice()"
-        )));
-    }
+    bail_if!(
+        !buffer.is_instance_of::<ArrayBuffer>(),
+        js_err(format!("{op}: the depths are in shared memory: pass a copy, such as data.slice()"))
+    );
     check_attached(&buffer, op)?;
     let len = data.length() as usize;
-    if u64::from(w) * u64::from(h) != len as u64 {
-        return Err(js_err(len_err(len)));
-    }
+    bail_if!(u64::from(w) * u64::from(h) != len as u64, js_err(len_err(len)));
     let mut depths = Vec::new();
     depths.try_reserve_exact(len).map_err(|_| js_err(format!("{op}: cannot allocate {len} depths")))?;
     depths.resize(len, 0.0f32);
     // Growing the wasm memory detaches an array that lies in it.
-    if data.length() as usize != len {
-        return Err(js_err(len_err(data.length() as usize)));
-    }
+    bail_if!(data.length() as usize != len, js_err(len_err(data.length() as usize)));
     data.copy_to(&mut depths);
     DepthMap::new(w, h, depths).map_err(js_err)
 }

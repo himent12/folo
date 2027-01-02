@@ -106,24 +106,16 @@ fn print_human_table(
     out_path: Option<&Path>,
 ) {
     out.human(format!(
-        "omni readiness  {}  env={env_name}  episodes={episodes}  seed={seed}  v{}  in {secs:.2}s",
-        sc.entry_name, sc.engine_version
-    ));
-    out.human(format!(
-        "  {:<22}  {:<13}  {:>7}  {:>8}  {:>8}  {}",
-        "capability", "grade", "metric", "baseline", "delta", "notes"
+        "omni readiness  {}  env={env_name}  episodes={episodes}  seed={seed}  v{}  in {secs:.2}s\n  {:<22}  {:<13}  {:>7}  {:>8}  {:>8}  {}",
+        sc.entry_name, sc.engine_version, "capability", "grade", "metric", "baseline", "delta", "notes"
     ));
     for cap in &sc.capabilities {
         let base = cap.baseline_metric.map_or_else(|| "-".to_string(), |v| format!("{v:.3}"));
         let delta = cap.delta.map_or_else(|| "-".to_string(), |v| format!("{v:+.3}"));
+        let grade = cap.grade.as_str();
         out.human(format!(
-            "  {:<22}  {:<13}  {:>7.3}  {:>8}  {:>8}  {}",
-            cap.capability,
-            cap.grade.as_str(),
-            cap.primary_metric,
-            base,
-            delta,
-            cap.notes
+            "  {:<22}  {grade:<13}  {:>7.3}  {base:>8}  {delta:>8}  {}",
+            cap.capability, cap.primary_metric, cap.notes
         ));
     }
     let gaps = sc
@@ -139,15 +131,9 @@ fn print_human_table(
         .collect::<Vec<_>>()
         .join("  ");
     out.human(format!(
-        "  summary  lighting_ret={:.3}  passive={:.3}  cut_drop={:.3}  vs_tracker={:+.3}",
-        sc.unseen_lighting_retention,
-        sc.passive_action_free_map50,
-        sc.scene_cut_drop_map50,
-        sc.vs_tracker_delta_map50,
+        "  summary  lighting_ret={:.3}  passive={:.3}  cut_drop={:.3}  vs_tracker={:+.3}\n  occlusion  {gaps}\n  scaling    {res}\n  fingerprint  {}",
+        sc.unseen_lighting_retention, sc.passive_action_free_map50, sc.scene_cut_drop_map50, sc.vs_tracker_delta_map50, sc.fingerprint
     ));
-    out.human(format!("  occlusion  {gaps}"));
-    out.human(format!("  scaling    {res}"));
-    out.human(format!("  fingerprint  {}", sc.fingerprint));
     if let Some(p) = out_path {
         out.human(format!("  saved        {}", json::path(p)));
     }

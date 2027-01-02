@@ -109,9 +109,7 @@ impl Inner {
         let explicit_out = a
             .out
             .map(|raw| {
-                if raw.trim().is_empty() {
-                    return Err(invalid_arguments("out must not be empty"));
-                }
+                bail_if!(raw.trim().is_empty(), invalid_arguments("out must not be empty"));
                 let p = Path::new(&raw);
                 Ok(if p.is_absolute() { p.to_path_buf() } else { self.paths.data_dir.join(p) })
             })

@@ -57,9 +57,7 @@ impl Agent for Scripted {
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         let agy = self.kind == LabelAgentId::Antigravity;
-        if agy && req.prompt.contains("auth-fail") {
-            return Err(AgentError::failed("Authentication required"));
-        }
+        bail_if!(agy && req.prompt.contains("auth-fail"), AgentError::failed("Authentication required"));
         let b = if !agy && req.prompt.contains("wide") {
             json!(["car", 0, 0, 64, 48])
         } else {

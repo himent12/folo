@@ -60,10 +60,11 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
         }
         return Ok(());
     }
-    if args.crop_vae.is_some() && args.crop_model.is_none() {
-        return Err(invalid_config("--crop-vae requires --crop-model")
-            .hint("pass `--crop-model <PATH>` alongside `--crop-vae <PATH>`"));
-    }
+    invalid_if!(
+        args.crop_vae.is_some() && args.crop_model.is_none(),
+        "--crop-vae requires --crop-model";
+        hint: "pass `--crop-model <PATH>` alongside `--crop-vae <PATH>`"
+    );
     if let Some(tc) = args.crop_track_crops {
         check_bound_u64("--crop-track-crops", tc as u64, bounds::OMNI_ADAPTIVE_CROPS, "in 0..=16")?;
         invalid_if!(
@@ -165,13 +166,11 @@ pub(super) fn parse_crop_classes(spec: &str, primary: &OmniWeightsMeta) -> Resul
         if let Some(pos) = names.iter().position(|n| n == tok) {
             ids.insert(pos as u32);
         } else if let Ok(id) = tok.parse::<u32>() {
-            if (id as usize) < nc {
-                ids.insert(id);
-            } else {
-                return Err(invalid_config(format!(
-                    "--crop-classes id {id} is out of range for primary model with {nc} class(es) (0..{nc})"
-                )));
-            }
+            invalid_if!(
+                (id as usize) >= nc,
+                "--crop-classes id {id} is out of range for primary model with {nc} class(es) (0..{nc})"
+            );
+            ids.insert(id);
         } else {
             let valid = if names.is_empty() {
                 format!("numeric IDs in 0..{nc}")
@@ -670,13 +669,7 @@ fn downsample_cut_thumb<'a>(frame: &'a Image, scratch: &mut Vec<u8>) -> Cow<'a, 
 pub(super) fn proposals_to_json(proposals: &[AdaptiveCropProposal]) -> Vec<Value> {
     proposals
         .iter()
-        .map(|p| {
-            json!({
-                "rect": [p.rect.x, p.rect.y, p.rect.width, p.rect.height],
-                "origin": p.origin,
-                "salience": p.salience,
-            })
-        })
+        .map(|p| json!({ "rect": [p.rect.x, p.rect.y, p.rect.width, p.rect.height], "origin": p.origin, "salience": p.salience }))
         .collect()
 }
 

@@ -42,9 +42,7 @@ impl InputFile<'_> {
             Self::Edge(_) => ("--edge-table", EDGE_TABLE_HINT, MAX_EDGE_TABLE_BYTES),
             Self::Thresholds => ("--thresholds", LOAD_HINT, MAX_THRESHOLDS_BYTES),
         };
-        if path.as_os_str().is_empty() {
-            return Err(usage_err(format!("{flag} file path must not be empty")).hint(hint));
-        }
+        usage_if!(path.as_os_str().is_empty(), "{flag} file path must not be empty"; hint: hint);
         let shown = json::path(path);
         let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
@@ -56,9 +54,7 @@ impl InputFile<'_> {
             }
             _ => io_err(format!("cannot read {shown}: {e}")),
         })?;
-        if !meta.is_file() {
-            return Err(usage_err(format!("{flag} {shown} is not a file")).hint(hint));
-        }
+        usage_if!(!meta.is_file(), "{flag} {shown} is not a file"; hint: hint);
         if meta.len() > limit {
             let msg = format!("{flag} {shown} is too large ({} bytes, max {limit})", meta.len());
             return Err(match self {
@@ -139,22 +135,23 @@ pub(super) fn check_save_thresholds_path(
     save_json: Option<&Path>,
 ) -> Result<(), CliError> {
     let Some(path) = path else { return Ok(()) };
-    if path.as_os_str().is_empty() {
-        return Err(usage_err("--save-thresholds file path must not be empty").hint(SAVE_HINT));
-    }
-    if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-        return Err(usage_err(format!("--save-thresholds {} is a folder, not a file", json::path(path)))
-            .hint(SAVE_HINT));
-    }
-    if path_identity(path) == path_identity(model) {
-        return Err(usage_err("--save-thresholds must differ from --model")
-            .hint("pass a separate JSON path, e.g. --save-thresholds thresholds.json"));
-    }
-    if save_json.is_some_and(|j| !j.as_os_str().is_empty() && path_identity(path) == path_identity(j)) {
-        return Err(usage_err("--save-thresholds and --save-json must point to different files").hint(
-            "pass distinct paths, e.g. --save-json detections.json --save-thresholds thresholds.json",
-        ));
-    }
+    usage_if!(path.as_os_str().is_empty(), "--save-thresholds file path must not be empty"; hint: SAVE_HINT);
+    usage_if!(
+        std::fs::metadata(path).is_ok_and(|m| m.is_dir()),
+        "--save-thresholds {} is a folder, not a file",
+        json::path(path);
+        hint: SAVE_HINT
+    );
+    usage_if!(
+        path_identity(path) == path_identity(model),
+        "--save-thresholds must differ from --model";
+        hint: "pass a separate JSON path, e.g. --save-thresholds thresholds.json"
+    );
+    usage_if!(
+        save_json.is_some_and(|j| !j.as_os_str().is_empty() && path_identity(path) == path_identity(j)),
+        "--save-thresholds and --save-json must point to different files";
+        hint: "pass distinct paths, e.g. --save-json detections.json --save-thresholds thresholds.json"
+    );
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
         && std::fs::metadata(parent).is_ok_and(|m| !m.is_dir())
     {
@@ -365,12 +362,11 @@ pub(super) fn predict_thresholds_json(
         "path": crate::output::record_path(path), "active": !cal.is_empty(),
         "global_conf": cal.global.best_conf, "macro_f1": cal.macro_f1, "per_class_count": cal.per_class.len(),
     });
-    if let Some(settings) = &loaded.settings {
-        rec["calibration_settings"] = json!(settings);
-    }
-    if let Some(msg) = mismatch {
-        rec["mismatch"] = json!(msg);
-    }
+    json_set!(
+        rec,
+        if let Some(settings) = &loaded.settings => "calibration_settings": settings,
+        if let Some(msg) = mismatch => "mismatch": msg,
+    );
     rec
 }
 

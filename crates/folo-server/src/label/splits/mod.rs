@@ -97,21 +97,6 @@ pub(super) fn validate_dataset_request(req: &LabelDatasetRequest) -> Result<Vali
     Ok(ValidatedClips { val, test })
 }
 
-fn normalize_clips(field: &str, raw: &[String]) -> Result<Vec<String>> {
-    if raw.len() > MAX_VAL_CLIPS {
-        return Err(invalid(format!("{field} accepts at most {MAX_VAL_CLIPS} clip names")));
-    }
-    let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(raw.len());
-    for entry in raw {
-        let clip = check_clip_name(field, entry)?;
-        if seen.insert(clip.clone()) {
-            out.push(clip);
-        }
-    }
-    Ok(out)
-}
-
 /// Computes a deterministic train/val/test split and leakage-audit summary from `input`.
 ///
 /// When `strict` is true (dataset export), file verification failures during hash hydration fail
@@ -317,6 +302,20 @@ crate::util::delegate_methods! {
     fn distinct_clips(items: &[SplitCandidate]) -> Vec<String> => items.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect::<BTreeSet<_>>().into_iter().collect();
 }
 
+fn normalize_clips(field: &str, raw: &[String]) -> Result<Vec<String>> {
+    crate::util::ensure(raw.len() <= MAX_VAL_CLIPS, || {
+        invalid(format!("{field} accepts at most {MAX_VAL_CLIPS} clip names"))
+    })?;
+    let (mut seen, mut out) = (HashSet::new(), Vec::with_capacity(raw.len()));
+    for entry in raw {
+        let clip = check_clip_name(field, entry)?;
+        if seen.insert(clip.clone()) {
+            out.push(clip);
+        }
+    }
+    Ok(out)
+}
+
 fn warn_unmatched(clips: &[String], kind: &str, warnings: &mut Vec<String>) {
     for clip in clips {
         warnings.push(format!("Requested {kind} clip '{clip}' has no eligible images."));
@@ -334,15 +333,7 @@ fn collect_unmatched(
     unmatched
 }
 
-#[derive(Clone, Copy)]
-enum TemporalOrder {
-    Timestamp,
-    FrameIndex,
-    Filename,
-}
-
 fn temporal_sort_key(order: TemporalOrder, i: usize, c: &SplitCandidate) -> (&str, u64, u64, &str, usize) {
-    let clip = clip_of(c).unwrap_or("");
     let (primary, secondary) = match order {
         TemporalOrder::Timestamp => {
             (timestamp_of(c).unwrap_or(u64::MAX), frame_index_of(c).unwrap_or(u64::MAX))
@@ -352,7 +343,69 @@ fn temporal_sort_key(order: TemporalOrder, i: usize, c: &SplitCandidate) -> (&st
         }
         TemporalOrder::Filename => (0, 0),
     };
-    (clip, primary, secondary, c.item.file.as_str(), i)
+    (clip_of(c).unwrap_or(""), primary, secondary, c.item.file.as_str(), i)
+}
+
+fn drop_clip_matches(
+    split: &mut Vec<SplitCandidate>,
+    clips: &HashSet<String>,
+    untimed_only: bool,
+    counts: &mut BTreeMap<String, u64>,
+) {
+    if !clips.is_empty() {
+        split.retain(|c| {
+            if (!untimed_only || timestamp_of(c).is_none())
+                && let Some(clip) = clip_of(c)
+                && clips.contains(clip)
+            {
+                *counts.entry(clip.to_string()).or_insert(0) += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn clip_timestamps(side: &[SplitCandidate]) -> BTreeMap<&str, Vec<u64>> {
+    let mut map: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for item in side {
+        if let (Some(clip), Some(ts)) = (clip_of(item), timestamp_of(item)) {
+            map.entry(clip).or_default().push(ts);
+        }
+    }
+    map
+}
+
+fn collides_times(c: &SplitCandidate, times: &BTreeMap<&str, Vec<u64>>, guard_gap_s: f64) -> bool {
+    let (Some(clip), Some(ts)) = (clip_of(c), timestamp_of(c)) else { return false };
+    times.get(clip).is_some_and(|pts| pts.iter().any(|&p_ms| within_guard_gap(ts, p_ms, guard_gap_s)))
+}
+
+fn compute_min_cross_split_gap_s(
+    train: &[SplitCandidate],
+    val: &[SplitCandidate],
+    test: &[SplitCandidate],
+) -> Option<f64> {
+    [(train, val), (train, test), (val, test)]
+        .into_iter()
+        .flat_map(|(l, r)| {
+            l.iter().filter_map(|a| clip_of(a).zip(timestamp_of(a))).flat_map(move |(ac, ats)| {
+                r.iter()
+                    .filter(move |b| clip_of(b) == Some(ac))
+                    .filter_map(timestamp_of)
+                    .map(move |bts| ats.abs_diff(bts))
+            })
+        })
+        .min()
+        .map(|ms| ms as f64 / 1000.0)
+}
+
+#[derive(Clone, Copy)]
+enum TemporalOrder {
+    Timestamp,
+    FrameIndex,
+    Filename,
 }
 
 #[derive(Default)]
@@ -512,27 +565,6 @@ fn pick_val_clips(clip_counts: &BTreeMap<String, usize>, total: usize, target_va
     chosen
 }
 
-fn drop_clip_matches(
-    split: &mut Vec<SplitCandidate>,
-    clips: &HashSet<String>,
-    untimed_only: bool,
-    counts: &mut BTreeMap<String, u64>,
-) {
-    if clips.is_empty() {
-        return;
-    }
-    split.retain(|c| {
-        if (!untimed_only || timestamp_of(c).is_none())
-            && let Some(clip) = clip_of(c)
-            && clips.contains(clip)
-        {
-            *counts.entry(clip.to_string()).or_insert(0) += 1;
-            return false;
-        }
-        true
-    });
-}
-
 fn exclude_untimed_shared_clips(
     train: &mut Vec<SplitCandidate>,
     val: &mut Vec<SplitCandidate>,
@@ -631,21 +663,6 @@ fn enforce_guard_gaps(
     dropped
 }
 
-fn clip_timestamps(side: &[SplitCandidate]) -> BTreeMap<&str, Vec<u64>> {
-    let mut map: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-    for item in side {
-        if let (Some(clip), Some(ts)) = (clip_of(item), timestamp_of(item)) {
-            map.entry(clip).or_default().push(ts);
-        }
-    }
-    map
-}
-
-fn collides_times(c: &SplitCandidate, times: &BTreeMap<&str, Vec<u64>>, guard_gap_s: f64) -> bool {
-    let (Some(clip), Some(ts)) = (clip_of(c), timestamp_of(c)) else { return false };
-    times.get(clip).is_some_and(|pts| pts.iter().any(|&p_ms| within_guard_gap(ts, p_ms, guard_gap_s)))
-}
-
 fn enforce_pair_gap(
     trim_side: &mut Vec<SplitCandidate>,
     protect_side: &mut Vec<SplitCandidate>,
@@ -676,26 +693,4 @@ fn enforce_pair_gap(
         ));
     }
     dropped
-}
-
-fn compute_min_cross_split_gap_s(
-    train: &[SplitCandidate],
-    val: &[SplitCandidate],
-    test: &[SplitCandidate],
-) -> Option<f64> {
-    let mut min_ms: Option<u64> = None;
-    for (left, right) in [(train, val), (train, test), (val, test)] {
-        for a in left {
-            let (Some(ac), Some(ats)) = (clip_of(a), timestamp_of(a)) else { continue };
-            for b in right {
-                if clip_of(b) == Some(ac)
-                    && let Some(bts) = timestamp_of(b)
-                {
-                    let diff = ats.abs_diff(bts);
-                    min_ms = Some(min_ms.map_or(diff, |m| m.min(diff)));
-                }
-            }
-        }
-    }
-    min_ms.map(|ms| ms as f64 / 1000.0)
 }

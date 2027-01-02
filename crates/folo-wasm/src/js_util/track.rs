@@ -43,14 +43,10 @@ extern "C" {
 /// Parse the argument of `FoloTracker.update`.
 pub(crate) fn parse_track_boxes(v: &JsValue) -> Result<Vec<TrackInputBox>, JsValue> {
     let not_boxes = || js_err("update: expected an array of detection boxes");
-    if !v.is_object() || !is_js_array(v)? {
-        return Err(not_boxes());
-    }
+    bail_if!(!v.is_object() || !is_js_array(v)?, not_boxes());
     let replaced = maybe_to_json(v)?;
     let v = replaced.as_ref().unwrap_or(v);
-    if !is_js_array(v)? {
-        return Err(not_boxes());
-    }
+    bail_if!(!is_js_array(v)?, not_boxes());
     let len =
         read_js_array_len(v, "invalid options", "boxes", 0.0, 10_000.0, "invalid array length for boxes")?;
     let mut reader = BoxReader { plain: prototype_of(&Object::new())?, layout: None };
@@ -136,46 +132,42 @@ impl BoxReader {
     }
 }
 
-/// A property of a plain box.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Field {
-    Class,
-    Name,
-    Score,
-    X1,
-    Y1,
-    X2,
-    Y2,
+macro_rules! box_fields {
+    ($($var:ident => $key:literal, $field:ident),* $(,)?) => {
+        /// A property of a plain box.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Field { $($var,)* }
+
+        impl Field {
+            const ALL: [Field; 7] = [$(Field::$var,)*];
+
+            fn key(self) -> &'static str {
+                match self { $(Field::$var => $key,)* }
+            }
+
+            fn get(self, b: &JsBox) -> Result<JsValue, JsValue> {
+                match self { $(Field::$var => b.$field(),)* }
+            }
+
+            /// This field of `b` in JSON form.
+            fn load(self, b: &TrackInputBox) -> Value {
+                match self { $(Field::$var => b.$field.clone().into(),)* }
+            }
+        }
+    };
 }
 
+box_fields!(
+    Class => "class", class,
+    Name => "name", name,
+    Score => "score", score,
+    X1 => "x1", x1,
+    Y1 => "y1", y1,
+    X2 => "x2", x2,
+    Y2 => "y2", y2,
+);
+
 impl Field {
-    const ALL: [Field; 7] =
-        [Field::Class, Field::Name, Field::Score, Field::X1, Field::Y1, Field::X2, Field::Y2];
-
-    fn key(self) -> &'static str {
-        match self {
-            Field::Class => "class",
-            Field::Name => "name",
-            Field::Score => "score",
-            Field::X1 => "x1",
-            Field::Y1 => "y1",
-            Field::X2 => "x2",
-            Field::Y2 => "y2",
-        }
-    }
-
-    fn get(self, b: &JsBox) -> Result<JsValue, JsValue> {
-        match self {
-            Field::Class => b.class(),
-            Field::Name => b.name(),
-            Field::Score => b.score(),
-            Field::X1 => b.x1(),
-            Field::Y1 => b.y1(),
-            Field::X2 => b.x2(),
-            Field::Y2 => b.y2(),
-        }
-    }
-
     fn number(self, b: &mut TrackInputBox) -> Option<&mut f32> {
         match self {
             Field::Class | Field::Name => None,
@@ -203,19 +195,6 @@ impl Field {
                 out.class = f as u32;
                 is_int_in_range(f, 0.0, f64::from(u32::MAX), true)
             }
-        }
-    }
-
-    /// This field of `b` in JSON form.
-    fn load(self, b: &TrackInputBox) -> Value {
-        match self {
-            Field::Class => b.class.into(),
-            Field::Name => b.name.clone().into(),
-            Field::Score => b.score.into(),
-            Field::X1 => b.x1.into(),
-            Field::Y1 => b.y1.into(),
-            Field::X2 => b.x2.into(),
-            Field::Y2 => b.y2.into(),
         }
     }
 }

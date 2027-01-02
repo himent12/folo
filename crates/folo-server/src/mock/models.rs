@@ -35,7 +35,7 @@ use crate::store::{
     check_val_diag_config, check_val_inference_spec, clamp_predict_max_det, multi_view_mode,
     prevalidate_predict, weights_file_name,
 };
-use crate::util::{Rng, fnv1a, noise};
+use crate::util::{Rng, delegate_methods, fnv1a, noise};
 
 use super::curve::{arch_spec_name, r3, r4};
 use super::datasets::DatasetEntry;
@@ -111,14 +111,25 @@ pub(super) fn fake_detections(
 
 /// Drops each box that overlaps a better one of any class by more than `iou`. `boxes` are sorted, best first.
 fn suppress_across_classes(boxes: Vec<ScoredBox>, iou: f32) -> Vec<ScoredBox> {
-    let corners = |b: &ScoredBox| Xyxy::new(b.x1, b.y1, b.x2, b.y2);
+    let c = |b: &ScoredBox| Xyxy::new(b.x1, b.y1, b.x2, b.y2);
     let mut kept: Vec<ScoredBox> = Vec::new();
     for b in boxes {
-        if kept.iter().all(|k| box_iou(&corners(k), &corners(&b)) <= iou) {
+        if kept.iter().all(|k| box_iou(&c(k), &c(&b)) <= iou) {
             kept.push(b);
         }
     }
     kept
+}
+
+fn mean_r4(vals: impl ExactSizeIterator<Item = f32>) -> f32 {
+    let n = vals.len();
+    if n == 0 { 0.0 } else { r4(vals.sum::<f32>() / n as f32) }
+}
+
+fn mock_postproc_overhead_ms(r: &folo_vision::preset::ResolvedInference) -> f64 {
+    f64::from(r.fusion != folo_vision::fusion::BoxFusion::None) * 0.14
+        + f64::from(r.score != folo_vision::fusion::ScoreRule::None) * 0.18
+        + f64::from(r.refine_edges) * 0.42
 }
 
 pub(super) struct StaticModel {
@@ -263,11 +274,6 @@ impl EvalBasis {
 
 // --- Validation (`POST /api/val`) ---
 
-fn mean_r4(vals: impl ExactSizeIterator<Item = f32>) -> f32 {
-    let n = vals.len();
-    if n == 0 { 0.0 } else { r4(vals.sum::<f32>() / n as f32) }
-}
-
 pub(super) fn val_with_spec(
     store: &MockStore,
     req: ValRequest,
@@ -345,20 +351,6 @@ pub(super) fn val_with_spec(
     let diagnostics = diag.map(|cfg| mock_diagnostics(&report, seed, cfg));
     let thresholds = Some(mock_thresholds(&report, seed, resolved.conf));
     Ok(ValExtended { report, diagnostics, thresholds })
-}
-
-fn mock_postproc_overhead_ms(r: &folo_vision::preset::ResolvedInference) -> f64 {
-    let mut delta = 0.0;
-    if r.fusion != folo_vision::fusion::BoxFusion::None {
-        delta += 0.14;
-    }
-    if r.score != folo_vision::fusion::ScoreRule::None {
-        delta += 0.18;
-    }
-    if r.refine_edges {
-        delta += 0.42;
-    }
-    delta
 }
 
 fn mock_thresholds(report: &ValReport, seed: u64, min_conf: f32) -> ThresholdCalibration {
@@ -442,8 +434,8 @@ pub(super) struct MockWeights {
 }
 
 impl MockWeights {
-    pub(super) fn new() -> MockWeights {
-        MockWeights { born: SystemTime::now(), files: Mutex::default() }
+    delegate_methods! {
+        pub(super) fn new() -> MockWeights => MockWeights { born: SystemTime::now(), files: Mutex::default() };
     }
 
     pub(super) fn get(&self, model: &Model, arch_name: &str, format: WeightsFormat) -> Result<Weights> {
@@ -559,20 +551,6 @@ impl MockStore {
             .ok_or_else(|| Error::not_found("model", id))
     }
 
-    pub(super) fn model_eval_impl(&self, id: &str) -> Result<ModelEval> {
-        let static_basis =
-            self.models.read().unwrap().iter().find(|m| m.model.id == id).map(|m| m.basis.clone());
-        if let Some(basis) = static_basis {
-            return Ok(basis.eval());
-        }
-        let user_runs = self.user_runs();
-        let (run, ds) = user_runs
-            .iter()
-            .find(|(r, _)| r.current_model(&r.snap()).as_deref() == Some(id))
-            .ok_or_else(|| Error::not_found("model", id))?;
-        Ok(EvalBasis::new(run, ds).eval())
-    }
-
     pub(super) fn export_model_impl(
         &self,
         id: &str,
@@ -587,6 +565,20 @@ impl MockStore {
             ExportFormat::Onnx => ("onnx", m.params * 4 + 61_440),
         };
         Ok(ExportResult { path: format!("mock://exports/{}.{ext}", m.name), bytes })
+    }
+
+    pub(super) fn model_eval_impl(&self, id: &str) -> Result<ModelEval> {
+        let static_basis =
+            self.models.read().unwrap().iter().find(|m| m.model.id == id).map(|m| m.basis.clone());
+        if let Some(basis) = static_basis {
+            return Ok(basis.eval());
+        }
+        let user_runs = self.user_runs();
+        let (run, ds) = user_runs
+            .iter()
+            .find(|(r, _)| r.current_model(&r.snap()).as_deref() == Some(id))
+            .ok_or_else(|| Error::not_found("model", id))?;
+        Ok(EvalBasis::new(run, ds).eval())
     }
 
     /// Apply inference settings and return deterministic predictions for the mock store.

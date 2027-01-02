@@ -14,13 +14,15 @@ use crate::util::Rng;
 /// The provenance line of a dataset made from a labeling job.
 pub const PROVENANCE: &str = "# made with FOLO agent labeling";
 
-pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
-    hex_digest(&Sha256::digest(bytes))
+crate::util::delegate_methods! {
+    pub(crate) fn sha256_bytes(bytes: &[u8]) -> String => hex_digest(&Sha256::digest(bytes));
+    /// How many of `n` images go to `val`: `round(n * val_fraction)`, keeping at least one image in `train`.
+    pub fn val_count(n: usize, val_fraction: f32) -> usize =>
+        ((n as f64 * f64::from(val_fraction)).round() as usize).min(n.saturating_sub(1));
 }
 
 pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let (mut hasher, mut buf) = (Sha256::new(), [0u8; 8192]);
+    let (mut file, mut hasher, mut buf) = (std::fs::File::open(path)?, Sha256::new(), [0u8; 8192]);
     while let n @ 1.. = file.read(&mut buf)? {
         hasher.update(&buf[..n]);
     }
@@ -33,6 +35,23 @@ pub(crate) fn hex_digest(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
     }
     s
+}
+
+fn label_text(item: &Item) -> String {
+    let ((w, h), mut text) = ((f64::from(item.width), f64::from(item.height)), String::new());
+    for b in &item.boxes {
+        let (x1, y1, x2, y2) = (f64::from(b.x1), f64::from(b.y1), f64::from(b.x2), f64::from(b.y2));
+        let _ = writeln!(
+            text,
+            "{} {:.6} {:.6} {:.6} {:.6}",
+            b.class,
+            (x1 + x2) / 2.0 / w,
+            (y1 + y2) / 2.0 / h,
+            (x2 - x1) / w,
+            (y2 - y1) / h
+        );
+    }
+    text
 }
 
 /// Why writing a labeling job's dataset failed.
@@ -167,11 +186,6 @@ pub struct Item {
     pub boxes: Vec<BBox>,
 }
 
-/// How many of `n` images go to `val`: `round(n * val_fraction)`, keeping at least one image in `train`.
-pub fn val_count(n: usize, val_fraction: f32) -> usize {
-    ((n as f64 * f64::from(val_fraction)).round() as usize).min(n.saturating_sub(1))
-}
-
 /// Writes `items` into `dir` as a YOLO dataset with a seeded train/val split. Returns `[train, val]`.
 pub fn write(
     dir: &Path,
@@ -243,31 +257,13 @@ pub fn write_split(
     Ok([train.len(), val.len(), test.len()])
 }
 
-fn label_text(item: &Item) -> String {
-    let (w, h) = (f64::from(item.width), f64::from(item.height));
-    let mut text = String::new();
-    for b in &item.boxes {
-        let (x1, y1, x2, y2) = (f64::from(b.x1), f64::from(b.y1), f64::from(b.x2), f64::from(b.y2));
-        let _ = writeln!(
-            text,
-            "{} {:.6} {:.6} {:.6} {:.6}",
-            b.class,
-            (x1 + x2) / 2.0 / w,
-            (y1 + y2) / 2.0 / h,
-            (x2 - x1) / w,
-            (y2 - y1) / h
-        );
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use folo_test_support::TestDir;
 
     fn write_png(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
-        folo_data::write_image(&folo_data::Image::new(w, h, rgb), path, folo_data::ImageFormat::Png).unwrap();
+        folo_data::write_image(&folo_data::Image::new(w, h, rgb), path, folo_data::ImageFormat::Png).unwrap()
     }
 
     #[test]

@@ -37,9 +37,7 @@ impl Remote {
         let health: Health = client.get("/health").map_err(|e| {
             if e.is_unreachable() { server.unreachable(e, custom_ca) } else { server.not_folo(e) }
         })?;
-        if health.status != "ok" {
-            return Err(server.not_folo(format!("its health is `{}`", health.status)));
-        }
+        bail_if!(health.status != "ok", server.not_folo(format!("its health is `{}`", health.status)));
         let system = server.system(&client, custom_ca)?;
         let missing: Vec<&str> =
             REQUIRED_FEATURES.into_iter().filter(|f| !system.features.iter().any(|g| g == f)).collect();

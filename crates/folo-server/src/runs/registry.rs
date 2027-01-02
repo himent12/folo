@@ -110,14 +110,30 @@ impl Runs {
         })
     }
 
-    /// Monotonic counter bumped whenever the worker starts or finishes a run.
-    pub fn activity(&self) -> u64 {
-        self.activity.load(Ordering::SeqCst)
+    crate::util::delegate_methods! {
+        /// Monotonic counter bumped whenever the worker starts or finishes a run.
+        pub fn activity(&self) -> u64 => self.activity.load(Ordering::SeqCst);
+        /// True while any run is queued, training, or stopping.
+        pub fn busy(&self) -> bool => !self.queue.lock().unwrap().runs.is_empty() || self.active.lock().unwrap().is_some();
+        /// Returns run `id` with its current queue position.
+        pub fn snapshot(&self, id: &str) -> Result<Run> => self.record(&*self.get(id)?);
+        pub(super) fn position(&self, id: &str) -> Option<u32> => self.queue.lock().unwrap().position(id);
     }
 
-    /// True while any run is queued, training, or stopping.
-    pub fn busy(&self) -> bool {
-        !self.queue.lock().unwrap().runs.is_empty() || self.active.lock().unwrap().is_some()
+    /// Looks up a run entry by `id`.
+    pub fn get(&self, id: &str) -> Result<Arc<RunEntry>> {
+        self.list
+            .read()
+            .unwrap()
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| Error::not_found("run", id))
+    }
+
+    pub(super) fn record(&self, e: &RunEntry) -> Result<Run> {
+        let st = e.lock_live()?;
+        Ok(Run { queue_position: self.queue.lock().unwrap().position(&e.id), ..st.file.shown() })
     }
 
     /// Acquires exclusive device access for a benchmark probe (`409 run_active` if busy).
@@ -141,21 +157,8 @@ impl Runs {
             }
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
         };
-        if self.busy() {
-            return Err(busy());
-        }
+        bail_if!(self.busy(), busy());
         Ok(guard)
-    }
-
-    /// Looks up a run entry by `id`.
-    pub fn get(&self, id: &str) -> Result<Arc<RunEntry>> {
-        self.list
-            .read()
-            .unwrap()
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-            .ok_or_else(|| Error::not_found("run", id))
     }
 
     /// Lists all run entries, newest first.
@@ -183,22 +186,6 @@ impl Runs {
             .collect()
     }
 
-    /// Returns run `id` with its current queue position.
-    pub fn snapshot(&self, id: &str) -> Result<Run> {
-        let e = self.get(id)?;
-        self.record(&e)
-    }
-
-    pub(super) fn record(&self, e: &RunEntry) -> Result<Run> {
-        let st = e.lock_live()?;
-        let q = self.queue.lock().unwrap();
-        Ok(Run { queue_position: q.position(&e.id), ..st.file.shown() })
-    }
-
-    pub(super) fn position(&self, id: &str) -> Option<u32> {
-        self.queue.lock().unwrap().position(id)
-    }
-
     /// Deletes a finished run or never-started queued local run and removes its folder.
     pub fn delete(&self, id: &str) -> Result<PathBuf> {
         let mut list = self.list.write().unwrap();
@@ -206,18 +193,12 @@ impl Runs {
         let mut st = e.state.lock().unwrap();
         let r = &st.file.run;
         let cloud = r.config.compute.is_some();
-        if cloud && r.status.is_active() && !st.claimed {
-            return Err(followed_elsewhere(id));
-        }
+        bail_if!(cloud && r.status.is_active() && !st.claimed, followed_elsewhere(id));
         let never_started = !cloud && r.status == RunStatus::Queued && r.started.is_none() && !st.claimed;
-        if (r.status.is_active() && !never_started) || st.claimed {
-            return Err(run_active(id));
-        }
+        bail_if!((r.status.is_active() && !never_started) || st.claimed, run_active(id));
         if never_started {
             let mut q = self.queue.lock().unwrap();
-            if self.active.lock().unwrap().as_ref().is_some_and(|a| a.id == id) {
-                return Err(run_active(id));
-            }
+            bail_if!(self.active.lock().unwrap().as_ref().is_some_and(|a| a.id == id), run_active(id));
             if q.remove_id(id) {
                 Self::notify_queue(&q);
             }
@@ -262,12 +243,16 @@ mod tests {
         let id = e.id().to_string();
         e.state.lock().unwrap().deleted = true;
 
-        assert_eq!(runs.record(&e).unwrap_err().status, StatusCode::NOT_FOUND);
-        assert_eq!(runs.snapshot(&id).unwrap_err().status, StatusCode::NOT_FOUND);
-        assert_eq!(runs.subscribe(&id).err().unwrap().status, StatusCode::NOT_FOUND);
-        assert_eq!(runs.subscribe_sse(&id).err().unwrap().status, StatusCode::NOT_FOUND);
-        assert_eq!(runs.metrics(&id, &MetricsQuery::default()).unwrap_err().status, StatusCode::NOT_FOUND);
-        assert_eq!(runs.logs(&id, &LogsQuery::last(10)).unwrap_err().status, StatusCode::NOT_FOUND);
+        for err in [
+            runs.record(&e).unwrap_err(),
+            runs.snapshot(&id).unwrap_err(),
+            runs.subscribe(&id).err().unwrap(),
+            runs.subscribe_sse(&id).err().unwrap(),
+            runs.metrics(&id, &MetricsQuery::default()).unwrap_err(),
+            runs.logs(&id, &LogsQuery::last(10)).unwrap_err(),
+        ] {
+            assert_eq!(err.status, StatusCode::NOT_FOUND);
+        }
         assert!(runs.list().is_empty());
         runs.shutdown(None);
     }

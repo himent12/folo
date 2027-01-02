@@ -41,8 +41,40 @@ pub struct RefTrain {
     pub note: String,
 }
 
-fn ref_device(gpu: bool) -> &'static str {
-    if gpu { GPU_NAME } else { CPU_NAME }
+crate::util::delegate_methods! {
+    fn ref_device(gpu: bool) -> &'static str => if gpu { GPU_NAME } else { CPU_NAME };
+    /// Learnable parameters at 80 classes (docs/MODEL.md §4).
+    pub fn params(arch: Arch) -> u64 => arch_specs(arch).0;
+    /// True when `d` matches the reference hardware.
+    pub fn same_hardware(d: &DeviceId) -> bool => d.device_name.contains(if d.is_gpu() { "RTX 4080 SUPER" } else { "i7-14700KF" });
+    /// Time multipliers `(low, high)` for a reference estimate.
+    pub fn band(d: &DeviceId) -> (f64, f64) => if same_hardware(d) { (0.7, 1.6) } else { (0.4, 3.0) };
+}
+
+fn rate(v: f64, d: &DeviceId) -> Rate {
+    let (lo, hi) = band(d);
+    Rate { imgs_per_s: r1(v), low: r1(v / hi), high: r1(v / lo), samples: 0 }
+}
+
+fn arch_specs(arch: Arch) -> (u64, f64, f64) {
+    match arch {
+        Arch::N => (2_624_064, 214.6, 0.577),
+        Arch::S => (9_458_736, 399.8, 0.558),
+        Arch::M => (20_114_672, 757.0, 0.56),
+        Arch::L => (25_372_144, 989.0, 0.56),
+        Arch::X => (56_966_160, 1683.0, 0.56),
+    }
+}
+
+/// Reference peak training GPU memory in bytes.
+pub fn memory(arch: Arch, imgsz: u32, batch: u32, amp: bool) -> u64 {
+    let (p, act, amp_factor) = arch_specs(arch);
+    p * 16
+        + (batch as f64
+            * act
+            * (1u64 << 20) as f64
+            * (imgsz as f64 / 640.0).powi(2)
+            * if amp { amp_factor } else { 1.0 }) as u64
 }
 
 /// Reference training rate of `(arch, imgsz, amp)` scaled from the nearest compute anchor.
@@ -97,44 +129,6 @@ pub fn infer(gpu: bool, arch: Arch, imgsz: u32, precision: InferPrecision) -> (f
     }
     note.push_str("; excludes decoding the image file");
     (lat * k, fwd * k, note)
-}
-
-fn arch_specs(arch: Arch) -> (u64, f64, f64) {
-    match arch {
-        Arch::N => (2_624_064, 214.6, 0.577),
-        Arch::S => (9_458_736, 399.8, 0.558),
-        Arch::M => (20_114_672, 757.0, 0.56),
-        Arch::L => (25_372_144, 989.0, 0.56),
-        Arch::X => (56_966_160, 1683.0, 0.56),
-    }
-}
-
-/// Learnable parameters at 80 classes (docs/MODEL.md §4).
-pub fn params(arch: Arch) -> u64 {
-    arch_specs(arch).0
-}
-
-/// Reference peak training GPU memory in bytes.
-pub fn memory(arch: Arch, imgsz: u32, batch: u32, amp: bool) -> u64 {
-    let (p, act, amp_factor) = arch_specs(arch);
-    let per_image =
-        act * (1u64 << 20) as f64 * (imgsz as f64 / 640.0).powi(2) * if amp { amp_factor } else { 1.0 };
-    p * 16 + (batch as f64 * per_image) as u64
-}
-
-/// True when `d` matches the reference hardware.
-pub fn same_hardware(d: &DeviceId) -> bool {
-    d.device_name.contains(if d.is_gpu() { "RTX 4080 SUPER" } else { "i7-14700KF" })
-}
-
-/// Time multipliers `(low, high)` for a reference estimate.
-pub fn band(d: &DeviceId) -> (f64, f64) {
-    if same_hardware(d) { (0.7, 1.6) } else { (0.4, 3.0) }
-}
-
-fn rate(v: f64, d: &DeviceId) -> Rate {
-    let (lo, hi) = band(d);
-    Rate { imgs_per_s: r1(v), low: r1(v / hi), high: r1(v / lo), samples: 0 }
 }
 
 /// Reference training API row at [`REFERENCE_BATCH`].

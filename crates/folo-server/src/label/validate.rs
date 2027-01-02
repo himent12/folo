@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use folo_api::{BBox, LabelImageProvenance};
 
 use crate::error::Result;
+use crate::util::ensure;
 
 use super::{MAX_CLASS_CHARS, MAX_CLASSES, MAX_MODEL_CHARS, MAX_NAME_CHARS, invalid, prompt};
 
@@ -14,37 +15,63 @@ const MAX_REASON_CHARS: usize = 48;
 const MAX_REASONS: usize = 16;
 const MAX_DETAIL_CHARS: usize = 500;
 
+fn check_label_text(field: &str, s: &str, max: usize, ctrl_msg: &str) -> Result<String> {
+    ensure(!s.chars().any(char::is_control), || invalid(ctrl_msg))?;
+    ensure(s.chars().count() <= max, || invalid(format!("{field} must be at most {max} characters")))?;
+    Ok(s.to_string())
+}
+
+pub(crate) fn check_name(name: &str) -> Result<String> {
+    let n = name.trim();
+    ensure(!n.is_empty(), || invalid("name must not be empty"))?;
+    check_label_text(
+        "name",
+        n,
+        MAX_NAME_CHARS,
+        "name must not contain line breaks or other control characters",
+    )
+}
+
+pub(crate) fn check_text(what: &str, text: &str, max: usize) -> Result<String> {
+    ensure(text.chars().count() <= max, || invalid(format!("{what} must be at most {max} characters")))?;
+    Ok(text.trim().to_string())
+}
+
+pub(super) fn check_clip_name(field: &str, raw: &str) -> Result<String> {
+    let s = raw.trim();
+    ensure(!s.is_empty(), || invalid(format!("{field} must not be empty")))?;
+    check_label_text(field, s, MAX_CLIP_CHARS, &format!("{field} must not contain control characters"))
+}
+
+fn check_opt_label(field: &str, raw: Option<String>, max: usize) -> Result<Option<String>> {
+    match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            check_label_text(field, s, max, &format!("{field} must not contain control characters")).map(Some)
+        }
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn check_model(model: Option<&str>) -> Result<Option<String>> {
     let model = model.map(str::trim).filter(|m| !m.is_empty());
-    if let Some(m) = model
-        && (m.chars().count() > MAX_MODEL_CHARS
-            || !m.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-[]".contains(c)))
-    {
-        return Err(invalid(format!(
-            "model must be at most {MAX_MODEL_CHARS} characters of A-Z a-z 0-9 . _ : / - [ ]"
-        )));
+    if let Some(m) = model {
+        ensure(
+            m.chars().count() <= MAX_MODEL_CHARS
+                && m.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-[]".contains(c)),
+            || {
+                invalid(format!(
+                    "model must be at most {MAX_MODEL_CHARS} characters of A-Z a-z 0-9 . _ : / - [ ]"
+                ))
+            },
+        )?;
     }
     Ok(model.map(str::to_string))
 }
 
-pub(crate) fn check_name(name: &str) -> Result<String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(invalid("name must not be empty"));
-    }
-    if name.chars().any(char::is_control) {
-        return Err(invalid("name must not contain line breaks or other control characters"));
-    }
-    if name.chars().count() > MAX_NAME_CHARS {
-        return Err(invalid(format!("name must be at most {MAX_NAME_CHARS} characters")));
-    }
-    Ok(name.to_string())
-}
-
 pub(super) fn check_classes(classes: &[String]) -> Result<Vec<String>> {
-    if classes.is_empty() || classes.len() > MAX_CLASSES {
-        return Err(invalid(format!("classes must have 1 to {MAX_CLASSES} names")));
-    }
+    ensure((1..=MAX_CLASSES).contains(&classes.len()), || {
+        invalid(format!("classes must have 1 to {MAX_CLASSES} names"))
+    })?;
     let mut seen = HashSet::new();
     classes
         .iter()
@@ -68,13 +95,6 @@ pub(super) fn check_classes(classes: &[String]) -> Result<Vec<String>> {
         .collect()
 }
 
-pub(crate) fn check_text(what: &str, text: &str, max: usize) -> Result<String> {
-    if text.chars().count() > max {
-        return Err(invalid(format!("{what} must be at most {max} characters")));
-    }
-    Ok(text.trim().to_string())
-}
-
 /// Clamps a finite box to `(width, height)`, normalizing corners; returns `None` if < 1 px on either axis.
 pub(crate) fn clip_box(b: &BBox, (width, height): (u32, u32)) -> Option<BBox> {
     let (w, h) = (width as f32, height as f32);
@@ -84,22 +104,19 @@ pub(crate) fn clip_box(b: &BBox, (width, height): (u32, u32)) -> Option<BBox> {
 }
 
 pub(super) fn check_boxes(boxes: &[BBox], classes: usize, size: (u32, u32)) -> Result<Vec<BBox>> {
-    if boxes.len() > prompt::MAX_BOXES {
-        return Err(invalid(format!("an image takes at most {} boxes", prompt::MAX_BOXES)));
-    }
+    ensure(boxes.len() <= prompt::MAX_BOXES, || {
+        invalid(format!("an image takes at most {} boxes", prompt::MAX_BOXES))
+    })?;
     boxes
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            if b.class as usize >= classes {
-                return Err(invalid(format!(
-                    "boxes[{i}]: class {} is not one of the job's {classes}",
-                    b.class
-                )));
-            }
-            if ![b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
-                return Err(invalid(format!("boxes[{i}]: coordinates must be finite numbers")));
-            }
+            ensure((b.class as usize) < classes, || {
+                invalid(format!("boxes[{i}]: class {} is not one of the job's {classes}", b.class))
+            })?;
+            ensure([b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()), || {
+                invalid(format!("boxes[{i}]: coordinates must be finite numbers"))
+            })?;
             clip_box(b, size).ok_or_else(|| {
                 invalid(format!(
                     "boxes[{i}]: less than a pixel of it is inside the {}x{} image",
@@ -108,35 +125,6 @@ pub(super) fn check_boxes(boxes: &[BBox], classes: usize, size: (u32, u32)) -> R
             })
         })
         .collect()
-}
-
-pub(super) fn check_clip_name(field: &str, raw: &str) -> Result<String> {
-    let clip = raw.trim();
-    if clip.is_empty() {
-        return Err(invalid(format!("{field} must not be empty")));
-    }
-    if clip.chars().any(char::is_control) {
-        return Err(invalid(format!("{field} must not contain control characters")));
-    }
-    if clip.chars().count() > MAX_CLIP_CHARS {
-        return Err(invalid(format!("{field} must be at most {MAX_CLIP_CHARS} characters")));
-    }
-    Ok(clip.to_string())
-}
-
-fn check_opt_label(field: &str, raw: Option<String>, max: usize) -> Result<Option<String>> {
-    let Some(s) = raw else { return Ok(None) };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(invalid(format!("{field} must not contain control characters")));
-    }
-    if trimmed.chars().count() > max {
-        return Err(invalid(format!("{field} must be at most {max} characters")));
-    }
-    Ok(Some(trimmed.to_string()))
 }
 
 pub(super) fn check_provenance(p: LabelImageProvenance) -> Result<LabelImageProvenance> {
@@ -148,54 +136,48 @@ pub(super) fn check_provenance(p: LabelImageProvenance) -> Result<LabelImageProv
     let compare_model_name =
         check_opt_label("provenance.compare_model_name", p.compare_model_name, MAX_PROVENANCE_MODEL_CHARS)?;
     let detail = check_opt_label("provenance.detail", p.detail, MAX_DETAIL_CHARS)?;
-    if p.reasons.len() > MAX_REASONS {
-        return Err(invalid(format!("provenance.reasons accepts at most {MAX_REASONS} entries")));
-    }
+    ensure(p.reasons.len() <= MAX_REASONS, || {
+        invalid(format!("provenance.reasons accepts at most {MAX_REASONS} entries"))
+    })?;
     let mut seen_reasons = HashSet::new();
     let mut reasons = Vec::with_capacity(p.reasons.len());
     for raw in p.reasons {
         let r = raw.trim();
-        if r.is_empty()
-            || r.chars().count() > MAX_REASON_CHARS
-            || !r.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        {
-            return Err(invalid(format!(
-                "provenance.reasons entries must be 1..={MAX_REASON_CHARS} characters of A-Z a-z 0-9 _ -"
-            )));
-        }
+        ensure(
+            !r.is_empty()
+                && r.chars().count() <= MAX_REASON_CHARS
+                && r.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
+            || {
+                invalid(format!(
+                    "provenance.reasons entries must be 1..={MAX_REASON_CHARS} characters of A-Z a-z 0-9 _ -"
+                ))
+            },
+        )?;
         if seen_reasons.insert(r.to_string()) {
             reasons.push(r.to_string());
         }
     }
-    if let Some(score) = p.score
-        && !score.is_finite()
-    {
-        return Err(invalid("provenance.score must be a finite number"));
-    }
-    let dhash = match p.dhash {
-        Some(raw) => {
+    ensure(p.score.is_none_or(f32::is_finite), || invalid("provenance.score must be a finite number"))?;
+    let dhash = p
+        .dhash
+        .map(|raw| {
             let h = raw.trim().to_ascii_lowercase();
-            if h.len() != 16 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(invalid("provenance.dhash must be 16 hexadecimal characters"));
-            }
-            Some(h)
-        }
-        None => None,
-    };
+            ensure(h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()), || {
+                invalid("provenance.dhash must be 16 hexadecimal characters")
+            })?;
+            Ok::<_, crate::error::Error>(h)
+        })
+        .transpose()?;
     Ok(LabelImageProvenance {
         clip,
-        timestamp_ms: p.timestamp_ms,
-        frame_index: p.frame_index,
         model_id,
         model_name,
         compare_model_id,
         compare_model_name,
         reasons,
         detail,
-        score: p.score,
         dhash,
-        proposed_boxes: p.proposed_boxes,
-        split_hint: p.split_hint,
+        ..p
     })
 }
 

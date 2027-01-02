@@ -224,18 +224,14 @@ impl MockWorlds {
 
     pub(super) fn delete_model_impl(&self, id: &str) -> Result<()> {
         for r in read_rw(&self.runs).iter() {
-            if run_owns_model_id(&lock_m(&r.state).run, id) {
-                return Err(err_run_active(&r.id));
-            }
+            bail_if!(run_owns_model_id(&lock_m(&r.state).run, id), err_run_active(&r.id));
         }
         let entry = self.find_model(id)?;
         if let Some(ref run_id) = entry.model.run_id
             && let Ok(r) = self.find_run(run_id)
         {
             let mut st = lock_m(&r.state);
-            if st.run.status.is_active() {
-                return Err(err_run_active(run_id));
-            }
+            bail_if!(st.run.status.is_active(), err_run_active(run_id));
             if st.run.model_id.as_deref() == Some(id) {
                 st.run.model_id = None;
             }

@@ -66,13 +66,11 @@ fn prep_done(
 pub(super) fn pack(args: WorldPackArgs, out: Out) -> Result<(), CliError> {
     check_out_dir(&args.out, "folo world pack --data ./frames_ds --out ./packed_ds")?;
     check_bound_u64("--jpeg-quality", u64::from(args.jpeg_quality), bounds::JPEG_QUALITY, "in 1..=100")?;
-    if !args.data.exists() {
-        return Err(not_found_err(
-            "world_dataset_not_found",
-            format!("{} does not exist", json::path(&args.data)),
-        )
-        .hint("pass a world dataset directory or `world.yaml` path"));
-    }
+    bail_if!(
+        !args.data.exists(),
+        not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(&args.data)),)
+            .hint("pass a world dataset directory or `world.yaml` path")
+    );
     ensure_empty_output(&args.out)?;
 
     let codec = args.codec.to_frame_codec();
@@ -91,14 +89,12 @@ pub(super) fn pack(args: WorldPackArgs, out: Out) -> Result<(), CliError> {
         secs,
         json!({ "action_space": manifest.action_space, "shards": split_counts(shards, true) }),
     ));
+    let [s0, s1, s2] = shards;
     out.human(format!(
-        "packed {} -> {} ({:?}, {} train / {} val / {} test shards) in {secs:.2}s",
+        "packed {} -> {} ({:?}, {s0} train / {s1} val / {s2} test shards) in {secs:.2}s",
         json::path(&args.data),
         json::path(&args.out),
         manifest.codec,
-        shards[0],
-        shards[1],
-        shards[2],
     ));
     Ok(())
 }
@@ -146,12 +142,10 @@ pub(super) fn split(args: WorldSplitArgs, out: Out) -> Result<(), CliError> {
         secs,
         json!({ "seed": args.seed, "episodes": split_counts(eps, true), "shards": split_counts(shards, false) }),
     ));
+    let [e0, e1, e2] = eps;
     out.human(format!(
-        "split {} ({total_episodes} episodes -> {} train / {} val / {} test) into {} in {secs:.2}s",
+        "split {} ({total_episodes} episodes -> {e0} train / {e1} val / {e2} test) into {} in {secs:.2}s",
         json::path(&args.data),
-        eps[0],
-        eps[1],
-        eps[2],
         json::path(&args.out),
     ));
     Ok(())
@@ -188,29 +182,21 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
     }
 
     let (mode, auto_dir_episodes_fallback) = resolve_import_mode(&args)?;
-    match mode {
-        ResolvedImportMode::Video if !args.src.is_file() => {
-            return Err(invalid_config(format!(
-                "`--mode video` requires `--src` to be a video file, got {}",
-                json::path(&args.src)
-            ))
-            .hint("pass a video file (e.g. `.mp4`, `.mkv`, `.webm`) with `--log <FILE>`, or omit `--mode video` for a folder"));
-        }
-        ResolvedImportMode::Frames if !args.src.is_dir() => {
-            return Err(invalid_config(format!(
-                "`--mode frames` requires `--src` to be a directory, got {}",
-                json::path(&args.src)
-            ))
-            .hint("pass a frames/episodes directory, or use `--mode video` / `--mode episodes` for a file"));
-        }
-        ResolvedImportMode::Episodes if !args.src.is_file() && !args.src.is_dir() => {
-            return Err(invalid_config(format!(
-                "`--mode episodes` requires `--src` to be a file or directory, got {}",
-                json::path(&args.src)
-            )));
-        }
-        _ => {}
-    }
+    invalid_if!(
+        mode == ResolvedImportMode::Video && !args.src.is_file(),
+        "`--mode video` requires `--src` to be a video file, got {}", json::path(&args.src);
+        hint: "pass a video file (e.g. `.mp4`, `.mkv`, `.webm`) with `--log <FILE>`, or omit `--mode video` for a folder"
+    );
+    invalid_if!(
+        mode == ResolvedImportMode::Frames && !args.src.is_dir(),
+        "`--mode frames` requires `--src` to be a directory, got {}", json::path(&args.src);
+        hint: "pass a frames/episodes directory, or use `--mode video` / `--mode episodes` for a file"
+    );
+    invalid_if!(
+        mode == ResolvedImportMode::Episodes && !args.src.is_file() && !args.src.is_dir(),
+        "`--mode episodes` requires `--src` to be a file or directory, got {}",
+        json::path(&args.src)
+    );
     invalid_if!(
         mode != ResolvedImportMode::Video && (args.episode_len.is_some() || args.chunk_overlap.is_some()),
         "--episode-len and --chunk-overlap are only supported with `--mode video`"
@@ -304,14 +290,10 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
             "steps_after_done": report.steps_after_done,
         }),
     ));
+    let [e0, e1, e2] = report.episodes;
     out.human(format!(
-        "imported {ep_total} episode(s) ({} train / {} val / {} test, {fr_total} frames, {storage_str}, {:?}) from {} into {} in {secs:.2}s",
-        report.episodes[0],
-        report.episodes[1],
-        report.episodes[2],
-        report.manifest.codec,
-        json::path(&args.src),
-        json::path(&report.root),
+        "imported {ep_total} episode(s) ({e0} train / {e1} val / {e2} test, {fr_total} frames, {storage_str}, {:?}) from {} into {} in {secs:.2}s",
+        report.manifest.codec, json::path(&args.src), json::path(&report.root),
     ));
     if report.inferred_flip_action_map.is_some() {
         out.human("  horizontal-flip action symmetry detected (`folo world train --flip-augment` ready)");

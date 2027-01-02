@@ -13,12 +13,25 @@ use super::Group;
 const POLL: Duration = Duration::from_millis(40);
 const TRANSIENT_GRACE: Duration = Duration::from_secs(30);
 
-pub(super) fn encode(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|x| x.to_le_bytes()).collect()
+crate::util::delegate_methods! {
+    pub(super) fn encode(values: &[f32]) -> Vec<u8> => values.iter().flat_map(|x| x.to_le_bytes()).collect();
+    pub(super) fn decode(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ => bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes);
+    // An 8 MiB block can take over a minute in either direction at 1 Mbit/s.
+    fn transfer_grace(bytes: usize) -> Duration => TRANSIENT_GRACE + Duration::from_secs(bytes as u64 / 96_000);
 }
 
-pub(super) fn decode(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
-    bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes)
+fn broadcast(group: &Group, path: &str, bytes: &[u8], stop: &AtomicBool) -> Result<()> {
+    parallel(group, stop, transfer_grace(bytes.len()), |c| Ok(c.put::<bool>(path, bytes)?.then_some(())))
+        .map(|_| ())
+}
+
+pub(super) fn finish(group: &Group, boundary: &Boundary, stop: &AtomicBool) -> Result<()> {
+    broadcast(
+        group,
+        &format!("/swarm/boundary/{}", boundary.epoch),
+        &serde_json::to_vec(boundary).expect("boundary serializes"),
+        stop,
+    )
 }
 
 fn parallel<T: Send>(
@@ -83,16 +96,6 @@ fn parallel<T: Send>(
     })
 }
 
-// An 8 MiB block can take over a minute in either direction at 1 Mbit/s.
-fn transfer_grace(bytes: usize) -> Duration {
-    TRANSIENT_GRACE + Duration::from_secs(bytes as u64 / 96_000)
-}
-
-fn broadcast(group: &Group, path: &str, bytes: &[u8], stop: &AtomicBool) -> Result<()> {
-    parallel(group, stop, transfer_grace(bytes.len()), |c| Ok(c.put::<bool>(path, bytes)?.then_some(())))?;
-    Ok(())
-}
-
 pub(super) fn average(group: &Group, block: Block, values: &mut [f32], stop: &AtomicBool) -> Result<()> {
     let path = format!(
         "/swarm/blocks/{}/{}/{}/{}/{}",
@@ -106,9 +109,7 @@ pub(super) fn average(group: &Group, block: Block, values: &mut [f32], stop: &At
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    if inputs.len() != group.peers.len() {
-        return Err(Error::Failed("incomplete swarm reduction".into()));
-    }
+    bail_if!(inputs.len() != group.peers.len(), Error::Failed("incomplete swarm reduction".into()));
     reduce(block, values, inputs)?;
     broadcast(group, &path, &encode(values), stop)
 }
@@ -128,9 +129,7 @@ fn reduce(block: Block, values: &mut [f32], inputs: Vec<Vec<u8>>) -> Result<()> 
     }
     for (dst, v) in values.iter_mut().zip(sum) {
         *dst = v as f32;
-        if !dst.is_finite() {
-            return Err(Error::Failed("a swarm worker produced a non-finite value".into()));
-        }
+        bail_if!(!dst.is_finite(), Error::Failed("a swarm worker produced a non-finite value".into()));
     }
     Ok(())
 }
@@ -150,11 +149,6 @@ pub(super) fn peer_scalers(group: &Group, epoch: u32, stop: &AtomicBool) -> Resu
                 .ok_or_else(|| Error::Failed("invalid swarm loss scaler".into()))
         })
         .collect()
-}
-
-pub(super) fn finish(group: &Group, boundary: &Boundary, stop: &AtomicBool) -> Result<()> {
-    let path = format!("/swarm/boundary/{}", boundary.epoch);
-    broadcast(group, &path, &serde_json::to_vec(boundary).expect("boundary serializes"), stop)
 }
 
 #[cfg(test)]
