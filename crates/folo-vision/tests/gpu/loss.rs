@@ -188,6 +188,7 @@ fn check_case(
     check_parity(dev, &anc, (&bx, &cx), &tgts, cfg, opts, tag)
 }
 
+/// Build GPU `LossSettings` for a given host [`LossConfig`] and classification loss kind.
 pub(crate) fn gpu_loss_settings(
     cfg: &LossConfig,
     cls_loss: folo_gpu::detect::ClsLossKind,
@@ -197,10 +198,12 @@ pub(crate) fn gpu_loss_settings(
     s
 }
 
+/// Collect host box coordinates for the GPU ground-truth views.
 pub(crate) fn gpu_gts_boxes(tgts: &[ImageTargets]) -> Vec<Vec<[f32; 4]>> {
     tgts.iter().map(|t| t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect()).collect()
 }
 
+/// Borrow the per-image ground-truth boxes, labels and optional weights.
 pub(crate) fn to_gpu_gts<'a>(
     boxes: &'a [Vec<[f32; 4]>],
     tgts: &'a [ImageTargets],

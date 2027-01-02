@@ -344,6 +344,7 @@ fn activate_mhc_fdr(m: &FoloV2Model, rng: &mut CoreRng, mix: f32, proj: f32) {
     common::activate_v2_mhc_fdr(m, rng, false, mix, proj, 0.18, 0.12, 0.10, 0.25);
 }
 
+/// Find the Python interpreter configured for ONNX parity tests.
 pub(crate) fn onnx_python() -> Option<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("FOLO_ONNX_PYTHON") {
         return Some(p.into());
@@ -352,12 +353,14 @@ pub(crate) fn onnx_python() -> Option<std::path::PathBuf> {
     ["Scripts/python.exe", "bin/python"].iter().map(|p| venv.join(p)).find(|p| p.is_file())
 }
 
+/// Download the tensor as contiguous host f32 values.
 pub(crate) fn f32_host(t: &Tensor) -> Vec<f32> {
     let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32).unwrap() };
     let t = if t.device().is_cpu() { t } else { t.to_device(folo_core::Device::Cpu).unwrap() };
     f32s(&t)
 }
 
+/// Compute the maximum elementwise absolute difference of equal-length slices.
 #[track_caller]
 pub(crate) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
@@ -365,6 +368,7 @@ pub(crate) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
+/// Run the v2 model with each detection head mode.
 pub(crate) fn run_v2_both_heads(
     m: &FoloV2Model,
     x: &Tensor,
@@ -378,6 +382,7 @@ pub(crate) fn run_v2_both_heads(
     (run(HeadMode::O2m), run(HeadMode::O2o))
 }
 
+/// Compare both v2 head outputs to their matching references.
 #[track_caller]
 pub(crate) fn assert_v2_heads_close(
     a: &(folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2),
@@ -404,6 +409,7 @@ pub(crate) fn assert_v2_heads_close(
     }
 }
 
+/// Compare v2 packed int8 inference against the fake-quantized reference.
 #[track_caller]
 pub(crate) fn check_v2_int8_fake_quant_parity(
     m: &mut FoloV2Model,
@@ -429,10 +435,12 @@ pub(crate) fn check_v2_int8_fake_quant_parity(
     cal
 }
 
+/// Convert a neural network test result into the core error type.
 pub(crate) fn nn_err<T>(r: folo_nn::Result<T>) -> folo_core::Result<T> {
     r.map_err(|e| folo_core::Error::Autograd(e.to_string()))
 }
 
+/// Save unfused, verify reload, fuse, verify fuse parity + fused export/reload; returns `(unfused_path, fused_path, fused_model, fused_heads)`.
 #[track_caller]
 pub(crate) fn check_v2_io_and_fuse(
     dir: &folo_test_support::TestDir,
@@ -475,6 +483,7 @@ pub(crate) fn check_v2_io_and_fuse(
     (unfused_path, fused_path, fused, h1)
 }
 
+/// Run a 1-epoch v2 `Trainer`, verify `FoloV2Model::open` round-trip, then verify `--weights` transfer inherits the v2 config.
 #[track_caller]
 pub(crate) fn run_v2_train_and_inherit(
     dir: &folo_test_support::TestDir,
@@ -497,6 +506,7 @@ pub(crate) fn run_v2_train_and_inherit(
     (saved_mc, Trainer::new(tiny_v2(1, 2), synth_train_data(ds), opts).unwrap())
 }
 
+/// Save `legacy`, transfer weights into a fresh `target_cfg` model, and assert step-0 eval outputs match.
 #[track_caller]
 pub(crate) fn check_v2_step0_transfer(
     dir: &folo_test_support::TestDir,
