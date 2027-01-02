@@ -209,8 +209,10 @@ fn three_swarm_workers_and_lost_best_weights_fallback() {
 #[test]
 #[ignore = "manual loopback communication benchmark (docs/CLOUD.md)"]
 fn swarm_loopback_overhead() {
-    let width = std::env::var("FOLO_TEST_CLOUD_WORKERS").map_or(2, |s| s.parse().unwrap());
+    let width = std::env::var("FOLO_TEST_CLOUD_WORKERS")
+        .map_or(2, |s| s.parse().expect("FOLO_TEST_CLOUD_WORKERS must be a worker count"));
     assert!((2..=folo_server::api::MAX_SWARM_SIZE).contains(&width));
+    let amp = std::env::var("FOLO_TEST_CLOUD_AMP").as_deref() == Ok("1");
     for size in [1, width] {
         let e = Env::new("cloud-swarm-overhead");
         e.cloud.swarm.store(size > 1, Ordering::SeqCst);
@@ -225,10 +227,34 @@ fn swarm_loopback_overhead() {
             })
             .unwrap();
         let mut cfg = cloud_run(&ds, &e.conn.id, 2);
-        cfg.batch = 8;
-        cfg.compute.as_mut().unwrap().swarm_size = size;
+        (cfg.amp, cfg.batch, cfg.compute.as_mut().unwrap().swarm_size) = (amp, 8, size);
+        let start = std::time::Instant::now();
         let run = e.store.create_run(cfg).unwrap();
-        assert_eq!((e.finish(&run.id).status, e.cloud.live()), (RunStatus::Completed, 0));
+        let done = e.finish(&run.id);
+        let elapsed = start.elapsed();
+        assert_eq!(
+            (done.status, e.cloud.live()),
+            (RunStatus::Completed, 0),
+            "{:?}",
+            log_of(&e.store, &run.id)
+        );
+        let metrics = e.metrics(&run.id);
+        assert_eq!((epochs(&metrics), e.instances().len()), (vec![1, 2], size as usize));
+        let file = folo_nn::io::ModelFile::open(e.weights(&run.id).join("last.folo")).unwrap();
+        let state = file.checkpoint().unwrap();
+        assert_eq!((state.epoch, state.train["swarm_size"].as_u64().unwrap_or(1)), (2, u64::from(size)));
+        if amp {
+            let scaler =
+                folo_nn::GradScaler::from_json(&file.metadata().extra[folo_vision::train::AMP_KEY]).unwrap();
+            eprintln!("AMP loss scale {}, {} skipped steps", scaler.scale(), scaler.skipped_steps());
+        }
+        let ep_s: Vec<_> = metrics.epochs.iter().map(|m| m.duration_s).collect();
+        eprintln!("{size} worker(s) on {}, wall {elapsed:.2?}, epochs {ep_s:.2?} s", done.device);
+        for line in log_of(&e.store, &run.id) {
+            if line.message.contains("MiB per peer") {
+                eprintln!("{}", line.message);
+            }
+        }
     }
 }
 
@@ -242,8 +268,8 @@ fn swarm_multi_runtime_preemption_reconnect_and_balance_acceptance() {
     e.cloud.fail(Call::State, Fault::Hidden, 1);
     e.cloud.hold_epochs(false);
     assert_eq!(
-        (e.finish(&id).status, epochs(&e.metrics(&id)), e.cloud.live()),
-        (RunStatus::Completed, vec![1, 2], 0)
+        (e.finish(&id).status, epochs(&e.metrics(&id)), e.cloud.live(), e.instances().len()),
+        (RunStatus::Completed, vec![1, 2], 0, 4)
     );
 
     // 2. Controller restart reconnects to existing workers.
@@ -261,4 +287,32 @@ fn swarm_multi_runtime_preemption_reconnect_and_balance_acceptance() {
     let id3 = held_pair(&e3);
     e3.store.terminate_instance(&follower_of(&e3, &id3).0).unwrap();
     e3.assert_lost(&id3, 2, "terminated by hand");
+
+    // 4. Checkpoint collection during balance exhaustion recovers best.folo and last.folo cleanly.
+    let e4 = Env::tuning("cloud-swarm-balance-exhaust", |t| t.swarm_check_every = Duration::from_millis(50));
+    let id4 = held_pair(&e4);
+    e4.cloud.fail(Call::Balance, Fault::Fail(ErrorKind::Refused), 1);
+    let done4 = e4.finish(&id4);
+    assert_eq!(
+        (done4.status, done4.error_code.as_deref(), e4.cloud.live()),
+        (RunStatus::Failed, Some("cloud_refused"), 0)
+    );
+    for file in ["last.folo", "best.folo"] {
+        folo_nn::io::ModelFile::open(e4.weights(&id4).join(file)).unwrap();
+    }
+
+    // 5. Stop and resume preserves swarm width and releases both attempts.
+    let e5 = Env::new("cloud-swarm-resume");
+    let id5 = held_pair(&e5);
+    e5.store.stop_run(&id5).unwrap();
+    let stopped = e5.finish(&id5);
+    assert_eq!((stopped.status, stopped.epoch, e5.cloud.live()), (RunStatus::Stopped, 1, 0));
+    let err = e5.store.resume_run(&id5, json!({"compute": null}).as_object().unwrap()).unwrap_err();
+    assert!(err.body.message.contains("swarm_size"));
+    e5.cloud.hold_epochs(false);
+    e5.store.resume_run(&id5, &Default::default()).unwrap();
+    assert_eq!(
+        (e5.finish(&id5).status, epochs(&e5.metrics(&id5)), e5.cloud.live(), e5.instances().len()),
+        (RunStatus::Completed, vec![1, 2], 0, 4)
+    );
 }
