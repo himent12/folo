@@ -55,9 +55,7 @@ impl MainQueue {
             let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_FOLO_MAIN_TASKS, WPARAM(0), LPARAM(0)) };
         }
     }
-    fn run_pending(&self) {
-        self.queue.run_one_batch(|| self.post_wake());
-    }
+    crate::impl_fns! { fn run_pending(&self) => self.queue.run_one_batch(|| self.post_wake()); }
 }
 
 /// The platform's `PlatformDispatcher`.
@@ -67,35 +65,18 @@ pub struct WindowsDispatcher {
 }
 
 impl WindowsDispatcher {
-    fn new() -> Self {
-        Self {
-            main: Arc::new(MainQueue::default()),
-            core: DispatcherCore::new(MAX_POOL_THREADS, IDLE_EXIT, "folo-ui-pool"),
-        }
-    }
-    fn set_main_window(&self, hwnd: HWND) {
-        self.main.hwnd.store(hwnd.0 as isize, Ordering::Release);
-        self.main.queue.wake_if_pending(|| self.main.post_wake());
-    }
-    /// How many background pool threads are alive (for tests and diagnostics).
-    pub fn pool_threads(&self) -> usize {
-        self.core.threads()
-    }
-    fn shut_down(&self) {
-        self.main.queue.shut_down();
-        crate::executor::drop_foreground_futures(self);
-        self.core.shut_down();
+    crate::impl_fns! {
+        fn new() -> Self => Self { main: Arc::new(MainQueue::default()), core: DispatcherCore::new(MAX_POOL_THREADS, IDLE_EXIT, "folo-ui-pool") };
+        fn set_main_window(&self, hwnd: HWND) => { self.main.hwnd.store(hwnd.0 as isize, Ordering::Release); self.main.queue.wake_if_pending(|| self.main.post_wake()); };
+        /// How many background pool threads are alive (for tests and diagnostics).
+        pub fn pool_threads(&self) -> usize => self.core.threads();
+        fn shut_down(&self) => { self.main.queue.shut_down(); crate::executor::drop_foreground_futures(self); self.core.shut_down(); };
     }
 }
 
 impl PlatformDispatcher for WindowsDispatcher {
     impl_dispatcher_core!(self => self.core);
-    fn dispatch_on_main_thread(&self, runnable: Runnable) {
-        self.main.queue.push(runnable, || {
-            self.main.post_wake();
-            true
-        });
-    }
+    crate::impl_fns! { fn dispatch_on_main_thread(&self, runnable: Runnable) => self.main.queue.push(runnable, || { self.main.post_wake(); true }); }
 }
 
 // --- GDI damage blitting & compositor frame pacing ---
@@ -159,13 +140,7 @@ pub(crate) struct FrameSlot {
 }
 
 impl FrameSlot {
-    pub(crate) fn new(hwnd: HWND) -> Arc<Self> {
-        Arc::new(Self {
-            hwnd: hwnd.0 as isize,
-            requested: AtomicBool::new(false),
-            in_flight: AtomicBool::new(false),
-        })
-    }
+    crate::impl_fns! { pub(crate) fn new(hwnd: HWND) -> Arc<Self> => Arc::new(Self { hwnd: hwnd.0 as isize, requested: AtomicBool::new(false), in_flight: AtomicBool::new(false) }); }
 }
 
 #[derive(Default)]
@@ -275,9 +250,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn message_window(&self) -> HWND {
-        self.message_window.get()
-    }
+    crate::impl_fns! { pub(crate) fn message_window(&self) -> HWND => self.message_window.get(); }
     pub(crate) fn drop_helper(&self) -> Option<IDropTargetHelper> {
         self.drop_helper
             .get_or_init(|| {
@@ -406,12 +379,7 @@ impl Platform for WindowsPlatform {
 struct Win32Launcher(Rc<Shared>);
 
 impl Launcher for Win32Launcher {
-    fn open_url(&self, url: &str) {
-        let url = url.to_string();
-        std::thread::spawn(move || {
-            let _ = shell::open_target(&url);
-        });
-    }
+    crate::impl_fns! { fn open_url(&self, url: &str) => { let url = url.to_string(); std::thread::spawn(move || { let _ = shell::open_target(&url); }); }; }
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,

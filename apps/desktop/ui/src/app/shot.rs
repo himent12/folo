@@ -61,12 +61,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 }
 
-fn live_bytes() -> Option<u64> {
-    COUNTING.load(Ordering::Relaxed).then(|| LIVE_BYTES.load(Ordering::Relaxed))
-}
-
-fn allocations() -> Option<u64> {
-    COUNTING.load(Ordering::Relaxed).then(|| ALLOCATIONS.load(Ordering::Relaxed))
+crate::impl_fns! {
+    fn live_bytes() -> Option<u64> => COUNTING.load(Ordering::Relaxed).then(|| LIVE_BYTES.load(Ordering::Relaxed));
+    fn allocations() -> Option<u64> => COUNTING.load(Ordering::Relaxed).then(|| ALLOCATIONS.load(Ordering::Relaxed));
 }
 
 /// Reads a flag's value from `args` (program name first), failing closed on missing/empty values.
@@ -129,34 +126,34 @@ impl HeadlessArgs {
         if rest.iter().any(|a| a == "--shot") && rest.iter().any(|a| a == "--bench-frames") {
             anyhow::bail!("--shot and --bench-frames cannot be used together");
         }
-        let prefix = |flag: &str, error: anyhow::Error| {
-            let msg = format!("{error:#}");
-            if msg.starts_with(flag) { anyhow!("{msg}") } else { anyhow!("{flag}: {msg}") }
+        let with_flag = |flag: &str, f: &dyn Fn() -> Result<Option<Self>>| -> Result<Option<Self>> {
+            f().map_err(|error| {
+                let msg = format!("{error:#}");
+                if msg.starts_with(flag) { anyhow!("{msg}") } else { anyhow!("{flag}: {msg}") }
+            })
         };
-        if let Some(frames) = flag_value(args, "--bench-frames").map_err(|e| prefix("--bench-frames", e))? {
-            let frames: usize = frames
-                .parse()
-                .with_context(|| format!("--bench-frames {frames}"))
-                .map_err(|e| prefix("--bench-frames", e))?;
+        if let Some(parsed) = with_flag("--bench-frames", &|| {
+            let Some(raw) = flag_value(args, "--bench-frames")? else { return Ok(None) };
+            let frames: usize = raw.parse().with_context(|| format!("--bench-frames {raw}"))?;
             anyhow::ensure!(frames > 0, "--bench-frames must be positive");
-            let options = parse_headless_options(args).map_err(|e| prefix("--bench-frames", e))?;
-            return Ok(Some(Self::Bench { frames, options }));
+            Ok(Some(Self::Bench { frames, options: parse_headless_options(args)? }))
+        })? {
+            return Ok(Some(parsed));
         }
-        if let Some(path) = flag_value(args, "--shot").map_err(|e| prefix("--shot", e))? {
-            let options = parse_headless_options(args).map_err(|e| prefix("--shot", e))?;
-            let settle_ms = parse_number(args, "--shot-time", SETTLE_TIME.as_millis() as f32)
-                .map_err(|e| prefix("--shot", e))?;
+        with_flag("--shot", &|| {
+            let Some(path) = flag_value(args, "--shot")? else { return Ok(None) };
+            let options = parse_headless_options(args)?;
+            let settle_ms = parse_number(args, "--shot-time", SETTLE_TIME.as_millis() as f32)?;
             anyhow::ensure!(
                 (0.0..=MAX_SETTLE_MS).contains(&settle_ms),
                 "--shot-time {settle_ms}: expected 0 to {MAX_SETTLE_MS} ms"
             );
-            return Ok(Some(Self::Shot {
+            Ok(Some(Self::Shot {
                 path: PathBuf::from(path),
                 options,
                 settle_time: Duration::from_millis(settle_ms as u64),
-            }));
-        }
-        Ok(None)
+            }))
+        })
     }
 }
 

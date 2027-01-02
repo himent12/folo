@@ -168,9 +168,7 @@ pub enum ClickEvent {
 }
 
 impl Default for ClickEvent {
-    fn default() -> Self {
-        Self::Keyboard(KeyboardClickEvent::default())
-    }
+    crate::impl_fns! { fn default() -> Self => Self::Keyboard(KeyboardClickEvent::default()); }
 }
 
 impl ClickEvent {
@@ -220,15 +218,9 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
-    /// Get all the mouse buttons in a list.
-    pub fn all() -> Vec<Self> {
-        vec![
-            Self::Left,
-            Self::Right,
-            Self::Middle,
-            Self::Navigate(NavigationDirection::Back),
-            Self::Navigate(NavigationDirection::Forward),
-        ]
+    crate::impl_fns! {
+        /// Get all the mouse buttons in a list.
+        pub fn all() -> Vec<Self> => vec![Self::Left, Self::Right, Self::Middle, Self::Navigate(NavigationDirection::Back), Self::Navigate(NavigationDirection::Forward)];
     }
 }
 
@@ -254,9 +246,9 @@ pub struct MouseMoveEvent {
 }
 
 impl MouseMoveEvent {
-    /// Returns true if the left mouse button is currently held down.
-    pub fn dragging(&self) -> bool {
-        self.pressed_button == Some(MouseButton::Left)
+    crate::impl_fns! {
+        /// Returns true if the left mouse button is currently held down.
+        pub fn dragging(&self) -> bool => self.pressed_button == Some(MouseButton::Left);
     }
 }
 
@@ -283,22 +275,15 @@ pub enum ScrollDelta {
 }
 
 impl Default for ScrollDelta {
-    fn default() -> Self {
-        Self::Lines(Default::default())
-    }
+    crate::impl_fns! { fn default() -> Self => Self::Lines(Default::default()); }
 }
 
 impl ScrollDelta {
-    /// Returns true if this is a precise scroll delta in pixels.
-    pub fn precise(&self) -> bool {
-        matches!(self, Self::Pixels(_))
-    }
-    /// Converts this scroll event into exact pixels.
-    pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
-        match self {
-            Self::Pixels(d) => *d,
-            Self::Lines(d) => point(line_height * d.x, line_height * d.y),
-        }
+    crate::impl_fns! {
+        /// Returns true if this is a precise scroll delta in pixels.
+        pub fn precise(&self) -> bool => matches!(self, Self::Pixels(_));
+        /// Converts this scroll event into exact pixels.
+        pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> => match self { Self::Pixels(d) => *d, Self::Lines(d) => point(line_height * d.x, line_height * d.y) };
     }
     /// Combines two scroll deltas: adds axes with matching signs, otherwise takes `other`.
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
@@ -334,13 +319,11 @@ pub struct MouseExitEvent {
 pub struct ExternalPaths(pub(crate) SmallVec<[PathBuf; 2]>);
 
 impl ExternalPaths {
-    /// The paths of a drop (e.g. a test simulating one).
-    pub fn new(paths: impl IntoIterator<Item = PathBuf>) -> Self {
-        Self(paths.into_iter().collect())
-    }
-    /// Convert this collection of paths into a slice.
-    pub fn paths(&self) -> &[PathBuf] {
-        &self.0
+    crate::impl_fns! {
+        /// The paths of a drop (e.g. a test simulating one).
+        pub fn new(paths: impl IntoIterator<Item = PathBuf>) -> Self => Self(paths.into_iter().collect());
+        /// Convert this collection of paths into a slice.
+        pub fn paths(&self) -> &[PathBuf] => &self.0;
     }
 }
 

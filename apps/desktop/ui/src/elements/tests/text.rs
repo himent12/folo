@@ -21,14 +21,7 @@ fn text_box(w: f32) -> crate::Div {
 }
 
 fn run(len: usize, color: u32, bg: Option<crate::Hsla>) -> TextRun {
-    TextRun {
-        len,
-        font: font("Fixed"),
-        color: rgb(color).into(),
-        background_color: bg,
-        underline: None,
-        strikethrough: None,
-    }
+    TextRun { background_color: bg, ..TextRun::plain(len, font("Fixed"), rgb(color).into()) }
 }
 
 #[test]
@@ -254,19 +247,19 @@ fn zero_replay_text_reuse_keep_alive_and_decoration_updates() {
 
     let mut win = open(view(hover.clone()));
     win.draw();
-    let shaped_after_first = win.read(|w| w.text_system().shaped_line_count());
+    let shaped = |w: &super::Win| w.read(|w| w.text_system().shaped_line_count());
+    let shaped_after_first = shaped(&win);
     assert!(shaped_after_first >= 5, "expected >= 5 shaped lines, got {shaped_after_first}");
 
     // Steady reused frames skip shaping completely while keeping cache entries alive in one lock session.
     for _ in 0..3 {
         win.refresh_draw();
-        assert_eq!(win.layout_stats(), (1, 0));
-        assert_eq!(win.read(|w| w.text_system().shaped_line_count()), shaped_after_first);
+        assert_eq!((win.layout_stats(), shaped(&win)), ((1, 0), shaped_after_first));
     }
 
     // Verify batched keep-alive kept WindowTextSystem's wrapped_lines entry alive across the 3 frames
     // and that truncate_layouts does not evict entries kept alive by begin_touch_wrapped.
-    let shaped_before_probe = win.read(|w| w.text_system().shaped_line_count());
+    let shaped_before_probe = shaped(&win);
     win.with(|w, _| {
         let idx = w.text_system().layout_index();
         let probe_run = crate::TextStyle::default().to_run(12);
@@ -279,25 +272,18 @@ fn zero_replay_text_reuse_keep_alive_and_decoration_updates() {
         );
         w.text_system().truncate_layouts(idx);
     });
-    assert_eq!(win.read(|w| w.text_system().shaped_line_count()), shaped_before_probe);
+    assert_eq!(shaped(&win), shaped_before_probe);
     // Another steady frame after truncate_layouts must finish_frame cleanly without re-shaping.
     win.refresh_draw();
-    assert_eq!(win.layout_stats(), (1, 0));
-    assert_eq!(win.read(|w| w.text_system().shaped_line_count()), shaped_before_probe);
+    assert_eq!((win.layout_stats(), shaped(&win)), ((1, 0), shaped_before_probe));
 
     // Decoration-only changes (hover colour/bg/underline/strikethrough) reuse layout AND match fresh pixels.
-    hover.set(true);
-    win.refresh_draw();
-    assert_eq!(win.layout_stats(), (1, 0));
-    let hovered_pixels = win.frame().pixels.clone();
-    let mut fresh_hovered = open(view(Rc::new(Cell::new(true))));
-    assert!(hovered_pixels == fresh_hovered.frame().pixels);
-
-    // Returning to unhovered matches a fresh unhovered window byte-for-byte.
-    hover.set(false);
-    win.refresh_draw();
-    assert_eq!(win.layout_stats(), (1, 0));
-    let unhovered_pixels = win.frame().pixels.clone();
-    let mut fresh_unhovered = open(view(Rc::new(Cell::new(false))));
-    assert!(unhovered_pixels == fresh_unhovered.frame().pixels);
+    for next in [true, false] {
+        hover.set(next);
+        win.refresh_draw();
+        assert_eq!(win.layout_stats(), (1, 0));
+        let pixels = win.frame().pixels.clone();
+        let mut fresh = open(view(Rc::new(Cell::new(next))));
+        assert!(pixels == fresh.frame().pixels);
+    }
 }

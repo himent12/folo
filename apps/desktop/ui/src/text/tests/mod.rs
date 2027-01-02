@@ -11,23 +11,13 @@ use crate::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-pub(super) fn text_system() -> Arc<TextSystem> {
-    Arc::new(TextSystem::new(Arc::new(FixedTextSystem::new())))
-}
-pub(super) fn window_text_system() -> WindowTextSystem {
-    WindowTextSystem::new(text_system())
-}
-pub(super) fn dummy_font() -> Font {
-    font("Dummy")
-}
-pub(super) fn run(len: usize, color: Hsla) -> TextRun {
-    TextRun::plain(len, dummy_font(), color)
-}
-pub(super) fn runs(lens: &[usize]) -> Vec<TextRun> {
-    lens.iter().map(|&len| run(len, Hsla::default())).collect()
-}
-pub(super) fn mono() -> Font {
-    font(".ZedMono")
+crate::impl_fns! {
+    pub(super) fn text_system() -> Arc<TextSystem> => Arc::new(TextSystem::new(Arc::new(FixedTextSystem::new())));
+    pub(super) fn window_text_system() -> WindowTextSystem => WindowTextSystem::new(text_system());
+    pub(super) fn dummy_font() -> Font => font("Dummy");
+    pub(super) fn run(len: usize, color: Hsla) -> TextRun => TextRun::plain(len, dummy_font(), color);
+    pub(super) fn runs(lens: &[usize]) -> Vec<TextRun> => lens.iter().map(|&len| run(len, Hsla::default())).collect();
+    pub(super) fn mono() -> Font => font(".ZedMono");
 }
 
 pub(super) type MockGlyph = (u32, f32, usize, bool);
@@ -73,14 +63,10 @@ pub(super) struct MockPlatform {
 }
 
 impl MockPlatform {
-    pub(super) fn widening() -> Self {
-        Self { widen_on_add: true, ..Self::default() }
-    }
-    pub(super) fn layout_calls(&self) -> usize {
-        self.layout_calls.load(Ordering::Relaxed)
-    }
-    pub(super) fn metrics_calls(&self) -> usize {
-        self.metrics_calls.load(Ordering::Relaxed)
+    crate::impl_fns! {
+        pub(super) fn widening() -> Self => Self { widen_on_add: true, ..Self::default() };
+        pub(super) fn layout_calls(&self) -> usize => self.layout_calls.load(Ordering::Relaxed);
+        pub(super) fn metrics_calls(&self) -> usize => self.metrics_calls.load(Ordering::Relaxed);
     }
 }
 
@@ -120,13 +106,9 @@ impl PlatformTextSystem for MockPlatform {
     }
 }
 
-fn counting() -> (Arc<MockPlatform>, WindowTextSystem) {
-    let p = Arc::new(MockPlatform::default());
-    (p.clone(), WindowTextSystem::new(Arc::new(TextSystem::new(p))))
-}
-
-fn shape(window: &WindowTextSystem, text: &'static str, size: f32) -> crate::ShapedLine {
-    window.shape_line(SharedString::from(text), px(size), &runs(&[text.len()]), None)
+crate::impl_fns! {
+    fn counting() -> (Arc<MockPlatform>, WindowTextSystem) => { let p = Arc::new(MockPlatform::default()); (p.clone(), WindowTextSystem::new(Arc::new(TextSystem::new(p)))) };
+    fn shape(window: &WindowTextSystem, text: &'static str, size: f32) -> crate::ShapedLine => window.shape_line(SharedString::from(text), px(size), &runs(&[text.len()]), None);
 }
 
 #[test]

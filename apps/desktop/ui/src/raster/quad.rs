@@ -96,6 +96,39 @@ fn quarter_ellipse_sdf(pt: [f32; 2], radii: [f32; 2]) -> f32 {
     ((v[0] * v[0] + v[1] * v[1]).sqrt() - 1.0) * (radii[0] + radii[1]) * -0.5
 }
 
+#[inline(always)]
+fn reduced_w(w: f32) -> f32 {
+    if w == 0. { -AA } else { w }
+}
+
+#[inline(always)]
+fn reduced_border(widths: [f32; 4], c2p: [f32; 2]) -> [f32; 2] {
+    let [w_t, w_r, w_b, w_l] = widths;
+    [reduced_w(if c2p[0] < 0. { w_l } else { w_r }), reduced_w(if c2p[1] < 0. { w_t } else { w_b })]
+}
+
+#[inline(always)]
+fn inner_sdf(cctp: [f32; 2], sbic: [f32; 2], reduced: [f32; 2], r: f32, outer: f32) -> f32 {
+    if cctp[0] <= 0. || cctp[1] <= 0. {
+        -sbic[0].max(sbic[1])
+    } else if sbic[0] > 0. || sbic[1] > 0. {
+        -1.0
+    } else if reduced[0] == reduced[1] {
+        -(outer + reduced[0])
+    } else {
+        quarter_ellipse_sdf(cctp, [(r - reduced[0]).max(0.), (r - reduced[1]).max(0.)])
+    }
+}
+
+#[inline(always)]
+fn blend_slice(row: &mut [u32], srcs: &[Src]) {
+    for (p, s) in row.iter_mut().zip(srcs) {
+        if !s.is_noop() {
+            *p = s.over(*p);
+        }
+    }
+}
+
 impl QuadShader {
     pub fn new(q: &Quad) -> Self {
         let origin = [q.bounds.origin.x.0, q.bounds.origin.y.0];
@@ -112,12 +145,10 @@ impl QuadShader {
         }
     }
 
-    pub fn unrounded(&self) -> bool {
-        self.radii.iter().all(|&r| r == 0.)
-    }
-
-    pub fn unbordered(&self) -> bool {
-        self.widths.iter().all(|&w| w == 0.)
+    crate::impl_fns! {
+        pub fn unrounded(&self) -> bool => self.radii.iter().all(|&r| r == 0.);
+        pub fn unbordered(&self) -> bool => self.widths.iter().all(|&w| w == 0.);
+        pub fn eval(&self, x: i32, y: i32) -> [f32; 4] => self.eval_with(x, y, self.paint.color_at(x as f32 + 0.5, y as f32 + 0.5));
     }
 
     pub fn eval_with(&self, x: i32, y: i32, bg: [f32; 4]) -> [f32; 4] {
@@ -129,9 +160,7 @@ impl QuadShader {
         let the_point = [x as f32 + 0.5 - self.origin[0], y as f32 + 0.5 - self.origin[1]];
         let c2p = [the_point[0] - half[0], the_point[1] - half[1]];
         let r = pick_corner_radius(c2p, &self.radii);
-        let [w_t, w_r, w_b, w_l] = self.widths;
-        let border = [if c2p[0] < 0. { w_l } else { w_r }, if c2p[1] < 0. { w_t } else { w_b }];
-        let reduced = border.map(|w| if w == 0. { -AA } else { w });
+        let reduced = reduced_border(self.widths, c2p);
         let ctp = [c2p[0].abs() - half[0], c2p[1].abs() - half[1]];
         let cctp = [ctp[0] + r, ctp[1] + r];
         let near_rounded = cctp[0] >= 0. && cctp[1] >= 0.;
@@ -140,15 +169,7 @@ impl QuadShader {
             return bg;
         }
         let outer = quad_sdf_impl(cctp, r);
-        let inner = if cctp[0] <= 0. || cctp[1] <= 0. {
-            -sbic[0].max(sbic[1])
-        } else if sbic[0] > 0. || sbic[1] > 0. {
-            -1.0
-        } else if reduced[0] == reduced[1] {
-            -(outer + reduced[0])
-        } else {
-            quarter_ellipse_sdf(cctp, [(r - reduced[0]).max(0.), (r - reduced[1]).max(0.)])
-        };
+        let inner = inner_sdf(cctp, sbic, reduced, r, outer);
         let mut color = bg;
         if inner.max(outer) < AA {
             let mut bc = self.border;
@@ -161,10 +182,6 @@ impl QuadShader {
         }
         color[3] *= sat(AA - outer);
         color
-    }
-
-    pub fn eval(&self, x: i32, y: i32) -> [f32; 4] {
-        self.eval_with(x, y, self.paint.color_at(x as f32 + 0.5, y as f32 + 0.5))
     }
 
     fn dash(
@@ -274,7 +291,7 @@ pub(crate) struct QuadPrep {
 
 #[inline]
 fn band_inset(r: f32, w: f32) -> f32 {
-    r.max((if w == 0. { -AA } else { w }) + AA).max(AA)
+    r.max(reduced_w(w) + AA).max(AA)
 }
 
 #[inline]
@@ -327,8 +344,7 @@ fn free_range(origin: f32, size: f32, t_low: f32, t_high: f32) -> (i32, i32, i32
 
 fn border_free_range(origin: f32, size: f32, split: i32, w_low: f32, w_high: f32) -> (i32, i32) {
     let (lo, hi) = raster_span(origin, origin + size);
-    let (red_low, red_high) =
-        (if w_low == 0. { -AA } else { w_low }, if w_high == 0. { -AA } else { w_high });
+    let (red_low, red_high) = (reduced_w(w_low), reduced_w(w_high));
     let (t_low, t_high) = ((red_low + AA).max(AA), (red_high + AA).max(AA));
     let free = |i: i32| {
         let (c, low) = ctp(i, origin, size);
@@ -369,7 +385,6 @@ impl QuadPrep {
             Src::new(std::array::from_fn(|i| sh.paint.solid[i] + (blended[i] - sh.paint.solid[i])))
         };
         let no_border_blend = !sh.dashed && blended == sh.paint.solid;
-        let reduced = |w: f32| if w == 0. { -AA } else { w };
         let (mut inside2, mut outside2) = ([-1.; 4], [f32::INFINITY; 4]);
         for (k, &(bx, by)) in [(w_l, w_t), (w_r, w_t), (w_r, w_b), (w_l, w_b)].iter().enumerate() {
             let r = sh.radii[k];
@@ -380,8 +395,7 @@ impl QuadPrep {
             if out2.is_finite() {
                 outside2[k] = out2;
             }
-            let (rx, ry) = (reduced(bx), reduced(by));
-            let inner = r - rx.max(ry).max(0.) - AA - EPS;
+            let inner = r - reduced_w(bx).max(reduced_w(by)).max(0.) - AA - EPS;
             if inner > 0. {
                 let in2 = inner * inner;
                 if in2.is_finite() {
@@ -445,9 +459,7 @@ impl QuadPrep {
                 }
             }
         }
-        let [w_t, w_r, w_b, w_l] = sh.widths;
-        let border = [if c2p[0] < 0. { w_l } else { w_r }, if c2p[1] < 0. { w_t } else { w_b }];
-        let reduced = border.map(|w| if w == 0. { -AA } else { w });
+        let reduced = reduced_border(sh.widths, c2p);
         let sbic = [ctp[0] + reduced[0], ctp[1] + reduced[1]];
         if sbic[0] < -AA && sbic[1] < -AA && !near_rounded {
             return self.bg;
@@ -468,15 +480,7 @@ impl QuadPrep {
             color[3] *= sat(AA - outer);
             return Src::new(color);
         }
-        let inner = if cctp[0] <= 0. || cctp[1] <= 0. {
-            -sbic[0].max(sbic[1])
-        } else if sbic[0] > 0. || sbic[1] > 0. {
-            -1.0
-        } else if reduced[0] == reduced[1] {
-            -(outer + reduced[0])
-        } else {
-            quarter_ellipse_sdf(cctp, [(r - reduced[0]).max(0.), (r - reduced[1]).max(0.)])
-        };
+        let inner = inner_sdf(cctp, sbic, reduced, r, outer);
         if outer <= -AA {
             if inner >= AA {
                 return self.bg;
@@ -673,19 +677,11 @@ impl QuadPrep {
                         let draw_bg = !self.bg.is_noop() && ia < ib;
                         for y in y0..y1 {
                             let row = t.row(y, r.x0, r.x1);
-                            for (p, s) in row[..ia].iter_mut().zip(lb) {
-                                if !s.is_noop() {
-                                    *p = s.over(*p);
-                                }
-                            }
+                            blend_slice(&mut row[..ia], lb);
                             if draw_bg {
                                 fill_span(&mut row[ia..ib], &self.bg);
                             }
-                            for (p, s) in row[ib..].iter_mut().zip(rb) {
-                                if !s.is_noop() {
-                                    *p = s.over(*p);
-                                }
-                            }
+                            blend_slice(&mut row[ib..], rb);
                         }
                     } else {
                         for y in y0..y1 {
@@ -918,43 +914,20 @@ mod tests {
     #[test]
     fn edge_cases_large_radii_wide_borders_and_blended_src_match_shader() {
         let clip = Bounds::new(point(px(0.), px(0.)), size(px(128.), px(96.)));
+        let mk = |o: (f32, f32), s: (f32, f32), bg: Hsla, border_color: Hsla, r: f32, bw: f32| Quad {
+            bounds: Bounds::new(point(px(o.0), px(o.1)), size(px(s.0), px(s.1))),
+            clip,
+            background: bg.into(),
+            border_color,
+            corner_radii: Corners::all(px(r)),
+            border_widths: Edges::all(px(bw)),
+            border_style: BorderStyle::Solid,
+        };
         let cases = [
-            Quad {
-                bounds: Bounds::new(point(px(4.), px(4.)), size(px(80.), px(60.))),
-                clip,
-                background: hsla(0.6, 0.7, 0.5, 1.).into(),
-                border_color: hsla(0.1, 0.8, 0.4, 1.),
-                corner_radii: Corners::all(px(1e10)),
-                border_widths: Edges::all(px(2.)),
-                border_style: BorderStyle::Solid,
-            },
-            Quad {
-                bounds: Bounds::new(point(px(4.), px(4.)), size(px(80.), px(60.))),
-                clip,
-                background: hsla(0.6, 0.7, 0.5, 1.).into(),
-                border_color: hsla(0.1, 0.8, 0.4, 1.),
-                corner_radii: Corners::all(px(1e20)),
-                border_widths: Edges::all(px(2.)),
-                border_style: BorderStyle::Solid,
-            },
-            Quad {
-                bounds: Bounds::new(point(px(-12.25), px(-8.5)), size(px(90.), px(72.))),
-                clip,
-                background: hsla(0., 0., 0., 0.).into(),
-                border_color: hsla(0.3, 0.9, 0.5, 0.8),
-                corner_radii: Corners::all(px(10.)),
-                border_widths: Edges::all(px(12.)),
-                border_style: BorderStyle::Solid,
-            },
-            Quad {
-                bounds: Bounds::new(point(px(6.), px(6.)), size(px(70.), px(50.))),
-                clip,
-                background: hsla(0.5, 0.6, 0.4, 0.7).into(),
-                border_color: hsla(0., 0., 0., 0.),
-                corner_radii: Corners::all(px(8.)),
-                border_widths: Edges::all(px(11.)),
-                border_style: BorderStyle::Solid,
-            },
+            mk((4., 4.), (80., 60.), hsla(0.6, 0.7, 0.5, 1.), hsla(0.1, 0.8, 0.4, 1.), 1e10, 2.),
+            mk((4., 4.), (80., 60.), hsla(0.6, 0.7, 0.5, 1.), hsla(0.1, 0.8, 0.4, 1.), 1e20, 2.),
+            mk((-12.25, -8.5), (90., 72.), hsla(0., 0., 0., 0.), hsla(0.3, 0.9, 0.5, 0.8), 10., 12.),
+            mk((6., 6.), (70., 50.), hsla(0.5, 0.6, 0.4, 0.7), hsla(0., 0., 0., 0.), 8., 11.),
         ];
         for (i, q) in cases.iter().enumerate() {
             let want = render_quad(q, 0x203040, None);

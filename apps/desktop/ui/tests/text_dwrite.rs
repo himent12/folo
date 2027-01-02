@@ -3,7 +3,7 @@
 
 mod common;
 use common::{
-    add_bundled_fonts, assert_covers, assert_emoji_color_mask, assert_subpixel_variants_differ,
+    add_bundled_fonts, all_glyphs, assert_covers, assert_emoji_color_mask, assert_subpixel_variants_differ,
     assert_tnum_equal_advances, geist, glyph_params, layout_id, tnum,
 };
 use folo_ui::text::dwrite::DirectWriteTextSystem;
@@ -75,7 +75,7 @@ fn bundled_layout_runs_tnum_metrics_and_masks() {
     let sample = "Training run · epoch 12 of 300 — val mAP 0.412";
     let (a, b) = (layout_id(&*platform, regular, sample, 13.), layout_id(&*platform, regular, sample, 13.));
     let pos = |l: &LineLayout| -> Vec<u32> {
-        l.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| f(g.position.x).to_bits())).collect()
+        all_glyphs(l).into_iter().map(|g| f(g.position.x).to_bits()).collect()
     };
     assert_eq!((f(a.width).to_bits(), pos(&a)), (f(b.width).to_bits(), pos(&b)));
     for scale in [2., 1.5] {
@@ -152,7 +152,7 @@ fn fallback_system_collection_emoji_and_bidi() {
     // Pure Hebrew, trailing RTL, pure Arabic, and mixed LTR+RTL+LTR.
     let hebrew = "שלום";
     let line = layout_id(&ts, regular, hebrew, 14.);
-    let glyphs: Vec<_> = line.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
+    let glyphs = all_glyphs(&line);
     let xs: Vec<f32> = glyphs.iter().map(|g| f(g.position.x)).collect();
     let carets: Vec<f32> = [0, 2, 4, 6, hebrew.len()].iter().map(|&ix| f(line.x_for_index(ix))).collect();
     assert_eq!(glyphs.iter().map(|g| g.index).collect::<Vec<_>>(), [6, 4, 2, 0]);
@@ -162,13 +162,7 @@ fn fallback_system_collection_emoji_and_bidi() {
 
     let trailing = "hello שלום";
     let tline = layout_id(&ts, regular, trailing, 14.);
-    let heb_left = tline
-        .runs
-        .iter()
-        .flat_map(|r| r.glyphs.iter())
-        .find(|g| g.index >= 6)
-        .map(|g| f(g.position.x))
-        .unwrap();
+    let heb_left = all_glyphs(&tline).into_iter().find(|g| g.index >= 6).map(|g| f(g.position.x)).unwrap();
     let spans = tline.selection_spans(0..trailing.len());
     assert!(
         f(tline.x_for_index(trailing.len())) == heb_left
@@ -183,7 +177,7 @@ fn fallback_system_collection_emoji_and_bidi() {
 
     let arabic = "مرحبا";
     let line = layout_id(&ts, regular, arabic, 14.);
-    let glyphs: Vec<_> = line.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
+    let glyphs = all_glyphs(&line);
     assert!(
         glyphs.len() >= 4
             && glyphs.iter().all(|g| g.index < arabic.len() && arabic.is_char_boundary(g.index))
@@ -195,7 +189,7 @@ fn fallback_system_collection_emoji_and_bidi() {
 
     let mixed = "hello שלום world";
     let line = layout_id(&ts, regular, mixed, 14.);
-    let glyphs: Vec<_> = line.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
+    let glyphs = all_glyphs(&line);
     assert_eq!(glyphs.len(), mixed.chars().count());
     assert_eq!(
         glyphs.iter().map(|g| g.index).filter(|&i| (6..14).contains(&i)).collect::<Vec<_>>(),

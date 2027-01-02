@@ -53,39 +53,19 @@ impl LayoutStyle {
         overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
         scrollbar_width: 0.0,
         position: Position::Relative,
-        inset: Rect {
-            left: LengthPercentageAuto::AUTO,
-            right: LengthPercentageAuto::AUTO,
-            top: LengthPercentageAuto::AUTO,
-            bottom: LengthPercentageAuto::AUTO,
-        },
-        size: Size { width: Dimension::AUTO, height: Dimension::AUTO },
-        min_size: Size { width: Dimension::AUTO, height: Dimension::AUTO },
-        max_size: Size { width: Dimension::AUTO, height: Dimension::AUTO },
+        inset: Rect::AUTO,
+        size: Size::AUTO,
+        min_size: Size::AUTO,
+        max_size: Size::AUTO,
         aspect_ratio: None,
-        margin: Rect {
-            left: LengthPercentageAuto::ZERO,
-            right: LengthPercentageAuto::ZERO,
-            top: LengthPercentageAuto::ZERO,
-            bottom: LengthPercentageAuto::ZERO,
-        },
-        padding: Rect {
-            left: LengthPercentage::ZERO,
-            right: LengthPercentage::ZERO,
-            top: LengthPercentage::ZERO,
-            bottom: LengthPercentage::ZERO,
-        },
-        border: Rect {
-            left: LengthPercentage::ZERO,
-            right: LengthPercentage::ZERO,
-            top: LengthPercentage::ZERO,
-            bottom: LengthPercentage::ZERO,
-        },
+        margin: TaffyZero::ZERO,
+        padding: TaffyZero::ZERO,
+        border: TaffyZero::ZERO,
         align_items: None,
         align_self: None,
         align_content: None,
         justify_content: None,
-        gap: Size { width: LengthPercentage::ZERO, height: LengthPercentage::ZERO },
+        gap: TaffyZero::ZERO,
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::NoWrap,
         flex_basis: Dimension::AUTO,
@@ -192,9 +172,7 @@ impl LayoutStyle {
 }
 
 impl Default for LayoutStyle {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
+    crate::impl_fns! { fn default() -> Self => Self::DEFAULT; }
 }
 
 /// Empty nested line-name iterator for zero-allocation CSS Grid repetition.
@@ -203,21 +181,14 @@ pub(crate) struct EmptyLineNames<'a>(PhantomData<&'a String>);
 
 impl<'a> Iterator for EmptyLineNames<'a> {
     type Item = std::iter::Empty<&'a String>;
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        None
-    }
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(0))
+    crate::impl_fns! {
+        #[inline] fn next(&mut self) -> Option<Self::Item> => None;
+        #[inline] fn size_hint(&self) -> (usize, Option<usize>) => (0, Some(0));
     }
 }
 
 impl ExactSizeIterator for EmptyLineNames<'_> {
-    #[inline]
-    fn len(&self) -> usize {
-        0
-    }
+    crate::impl_fns! { #[inline] fn len(&self) -> usize => 0; }
 }
 
 impl<'a> TemplateLineNames<'a, String> for EmptyLineNames<'a> {
@@ -242,19 +213,10 @@ impl GenericRepetition for UniformRepeat {
     where
         Self: 'a;
 
-    #[inline(always)]
-    fn count(&self) -> RepetitionCount {
-        RepetitionCount::Count(self.0)
-    }
-
-    #[inline(always)]
-    fn tracks(&self) -> Self::RepetitionTrackList<'_> {
-        std::iter::once(minmax(length(0.0_f32), fr(1.0_f32)))
-    }
-
-    #[inline(always)]
-    fn lines_names(&self) -> Self::TemplateLineNames<'_> {
-        EmptyLineNames(PhantomData)
+    crate::impl_fns! {
+        #[inline(always)] fn count(&self) -> RepetitionCount => RepetitionCount::Count(self.0);
+        #[inline(always)] fn tracks(&self) -> Self::RepetitionTrackList<'_> => std::iter::once(minmax(length(0.0_f32), fr(1.0_f32)));
+        #[inline(always)] fn lines_names(&self) -> Self::TemplateLineNames<'_> => EmptyLineNames(PhantomData);
     }
 }
 
@@ -267,17 +229,9 @@ macro_rules! field_getters {
 
 impl CoreStyle for LayoutStyle {
     type CustomIdent = String;
-
-    #[inline(always)]
-    fn box_generation_mode(&self) -> BoxGenerationMode {
-        match self.display {
-            Display::None => BoxGenerationMode::None,
-            _ => BoxGenerationMode::Normal,
-        }
-    }
-    #[inline(always)]
-    fn is_block(&self) -> bool {
-        matches!(self.display, Display::Block)
+    crate::impl_fns! {
+        #[inline(always)] fn box_generation_mode(&self) -> BoxGenerationMode => if matches!(self.display, Display::None) { BoxGenerationMode::None } else { BoxGenerationMode::Normal };
+        #[inline(always)] fn is_block(&self) -> bool => matches!(self.display, Display::Block);
     }
     field_getters! {
         overflow -> Point<Overflow>, scrollbar_width -> f32, position -> Position,
@@ -326,33 +280,14 @@ impl GridContainerStyle for LayoutStyle {
     where
         Self: 'a;
 
-    #[inline(always)]
-    fn grid_template_rows(&self) -> Option<Self::TemplateTrackList<'_>> {
-        Some(self.grid_rows.map(|c| GenericGridTemplateComponent::Repeat(UniformRepeat(c))).into_iter())
-    }
-    #[inline(always)]
-    fn grid_template_columns(&self) -> Option<Self::TemplateTrackList<'_>> {
-        Some(self.grid_cols.map(|c| GenericGridTemplateComponent::Repeat(UniformRepeat(c))).into_iter())
-    }
-    #[inline(always)]
-    fn grid_auto_rows(&self) -> Self::AutoTrackList<'_> {
-        std::iter::empty()
-    }
-    #[inline(always)]
-    fn grid_auto_columns(&self) -> Self::AutoTrackList<'_> {
-        std::iter::empty()
-    }
-    #[inline(always)]
-    fn grid_template_areas(&self) -> Option<Self::GridTemplateAreas<'_>> {
-        Some(std::iter::empty())
-    }
-    #[inline(always)]
-    fn grid_template_column_names(&self) -> Option<Self::TemplateLineNames<'_>> {
-        Some(EmptyLineNames(PhantomData))
-    }
-    #[inline(always)]
-    fn grid_template_row_names(&self) -> Option<Self::TemplateLineNames<'_>> {
-        Some(EmptyLineNames(PhantomData))
+    crate::impl_fns! {
+        #[inline(always)] fn grid_template_rows(&self) -> Option<Self::TemplateTrackList<'_>> => Some(self.grid_rows.map(|c| GenericGridTemplateComponent::Repeat(UniformRepeat(c))).into_iter());
+        #[inline(always)] fn grid_template_columns(&self) -> Option<Self::TemplateTrackList<'_>> => Some(self.grid_cols.map(|c| GenericGridTemplateComponent::Repeat(UniformRepeat(c))).into_iter());
+        #[inline(always)] fn grid_auto_rows(&self) -> Self::AutoTrackList<'_> => std::iter::empty();
+        #[inline(always)] fn grid_auto_columns(&self) -> Self::AutoTrackList<'_> => std::iter::empty();
+        #[inline(always)] fn grid_template_areas(&self) -> Option<Self::GridTemplateAreas<'_>> => Some(std::iter::empty());
+        #[inline(always)] fn grid_template_column_names(&self) -> Option<Self::TemplateLineNames<'_>> => Some(EmptyLineNames(PhantomData));
+        #[inline(always)] fn grid_template_row_names(&self) -> Option<Self::TemplateLineNames<'_>> => Some(EmptyLineNames(PhantomData));
     }
     field_getters! {
         gap -> Size<LengthPercentage>, align_content -> Option<AlignContent>,

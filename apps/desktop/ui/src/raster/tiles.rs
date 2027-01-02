@@ -229,20 +229,12 @@ impl Tiles {
         true
     }
 
-    pub fn invalidate(&mut self) {
-        self.hashes.fill(None);
-    }
-
-    pub fn len(&self) -> usize {
-        (self.cols * self.rows) as usize
-    }
-
-    pub fn rect(&self, t: usize) -> IRect {
-        tile_rect(t, self.cols, self.width, self.height)
-    }
-
-    pub fn bin(&mut self, items: &[Item], parts: usize, pool: Option<&Pool>) -> usize {
-        self.bin_within(items, parts, pool, MAX_ENTRIES)
+    crate::impl_fns! {
+        pub fn invalidate(&mut self) => self.hashes.fill(None);
+        pub fn len(&self) -> usize => (self.cols * self.rows) as usize;
+        pub fn rect(&self, t: usize) -> IRect => tile_rect(t, self.cols, self.width, self.height);
+        pub fn bin(&mut self, items: &[Item], parts: usize, pool: Option<&Pool>) -> usize => self.bin_within(items, parts, pool, MAX_ENTRIES);
+        pub fn entries(&self, t: usize) -> (&[u32], bool) => (&self.list[self.start[t] as usize..self.offsets[t + 1] as usize], self.occluded[t]);
     }
 
     fn bin_within(&mut self, items: &[Item], parts: usize, pool: Option<&Pool>, limit: u64) -> usize {
@@ -253,8 +245,7 @@ impl Tiles {
         let parts = parts.clamp(1, items.len().max(1));
         let chunk = items.len().div_ceil(parts).max(1);
 
-        self.counts.clear();
-        self.counts.resize(parts * n, 0);
+        reset_zero(&mut self.counts, parts * n);
         if parts == 1 {
             count_items(&mut self.counts[..n], items, cols);
         } else {
@@ -262,10 +253,8 @@ impl Tiles {
             for_each(pool, tasks, &|(counts, items): (&mut [u32], &[Item])| count_items(counts, items, cols));
         }
 
-        self.offsets.clear();
-        self.offsets.resize(n + 1, 0);
-        self.cursor.clear();
-        self.cursor.resize(parts * n, 0);
+        reset_zero(&mut self.offsets, n + 1);
+        reset_zero(&mut self.cursor, parts * n);
         let mut run = 0u64;
         for t in 0..n {
             self.offsets[t] = run as u32;
@@ -279,8 +268,7 @@ impl Tiles {
             }
         }
         self.offsets[n] = run as u32;
-        self.list.clear();
-        self.list.resize(run as usize, 0);
+        reset_zero(&mut self.list, run as usize);
 
         if parts == 1 {
             // SAFETY: single thread, `cursor` ranges partition `0..self.list.len()`.
@@ -384,10 +372,6 @@ impl Tiles {
         }
     }
 
-    pub fn entries(&self, t: usize) -> (&[u32], bool) {
-        (&self.list[self.start[t] as usize..self.offsets[t + 1] as usize], self.occluded[t])
-    }
-
     /// Merges ascending dirty tiles into rectangles: runs along rows, then matching spans down rows.
     pub fn damage(&self, dirty: &[u32]) -> Vec<Bounds<DevicePixels>> {
         let (mut done, mut open, mut next_open): (Vec<IRect>, Vec<IRect>, Vec<IRect>) = Default::default();
@@ -433,6 +417,11 @@ impl Tiles {
             })
             .collect()
     }
+}
+
+fn reset_zero(v: &mut Vec<u32>, n: usize) {
+    v.clear();
+    v.resize(n, 0);
 }
 
 #[allow(clippy::too_many_arguments)]

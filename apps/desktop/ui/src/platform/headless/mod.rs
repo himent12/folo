@@ -77,36 +77,22 @@ impl HeadlessPlatform {
         }
     }
 
-    /// What the next file prompts answer (`None`: cancelled).
-    pub fn answer_prompts(&self, answer: Option<Vec<PathBuf>>) {
-        *self.prompt_answer.borrow_mut() = answer;
-    }
-
-    /// Each window's frame appearance as last set by `set_frame_appearance`.
-    pub fn frame_appearances(&self) -> Vec<Option<WindowAppearance>> {
-        self.windows.borrow().iter().map(|w| w.frame_appearance.get()).collect()
-    }
-
-    /// A platform for `options`, panicking if the requested text backend is not compiled in.
-    pub fn from_options(options: HeadlessOptions) -> Self {
-        Self::try_from_options(options).unwrap_or_else(|e| panic!("headless text backend: {e:#}"))
-    }
-
-    /// `from_options`, returning an error when the text backend is not compiled in.
-    pub fn try_from_options(options: HeadlessOptions) -> Result<Self> {
-        Ok(Self::new(options.size, options.scale_factor, text_backend(options.text)?))
-    }
-
-    /// The dispatcher (for the harness to pump).
-    pub fn headless_dispatcher(&self) -> &Arc<HeadlessDispatcher> {
-        &self.dispatcher
+    crate::impl_fns! {
+        /// What the next file prompts answer (`None`: cancelled).
+        pub fn answer_prompts(&self, answer: Option<Vec<PathBuf>>) => *self.prompt_answer.borrow_mut() = answer;
+        /// Each window's frame appearance as last set by `set_frame_appearance`.
+        pub fn frame_appearances(&self) -> Vec<Option<WindowAppearance>> => self.windows.borrow().iter().map(|w| w.frame_appearance.get()).collect();
+        /// A platform for `options`, panicking if the requested text backend is not compiled in.
+        pub fn from_options(options: HeadlessOptions) -> Self => Self::try_from_options(options).unwrap_or_else(|e| panic!("headless text backend: {e:#}"));
+        /// `from_options`, returning an error when the text backend is not compiled in.
+        pub fn try_from_options(options: HeadlessOptions) -> Result<Self> => Ok(Self::new(options.size, options.scale_factor, text_backend(options.text)?));
+        /// The dispatcher (for the harness to pump).
+        pub fn headless_dispatcher(&self) -> &Arc<HeadlessDispatcher> => &self.dispatcher;
     }
 }
 
 impl Drop for HeadlessPlatform {
-    fn drop(&mut self) {
-        self.dispatcher.shut_down();
-    }
+    crate::impl_fns! { fn drop(&mut self) => self.dispatcher.shut_down(); }
 }
 
 #[rustfmt::skip]
@@ -241,9 +227,7 @@ struct DispatcherState => fn new() {
 }
 
 impl DispatcherState {
-    fn has_due(&self) -> bool {
-        self.delayed.iter().any(|(d, _)| *d <= self.now)
-    }
+    crate::impl_fns! { fn has_due(&self) -> bool => self.delayed.iter().any(|(d, _)| *d <= self.now); }
 }
 
 struct Shared {
@@ -261,33 +245,23 @@ pub struct HeadlessDispatcher {
 }
 
 impl Default for HeadlessDispatcher {
-    fn default() -> Self {
-        Self::new()
-    }
+    crate::impl_fns! { fn default() -> Self => Self::new(); }
 }
 
 impl HeadlessDispatcher {
-    /// A dispatcher whose main thread is the calling thread.
-    pub fn new() -> Self {
-        Self {
-            shared: Arc::new(Shared {
-                state: Mutex::new(DispatcherState::new()),
-                work: Condvar::new(),
-                progress: Condvar::new(),
-            }),
-            main_thread: std::thread::current().id(),
-            idle_timeout: Mutex::new(DEFAULT_IDLE_TIMEOUT),
-        }
-    }
-
-    /// Sets how long `run_until_idle` waits for background jobs before it panics.
-    pub fn set_idle_timeout(&self, timeout: Duration) {
-        *self.idle_timeout.lock() = timeout;
-    }
-
-    /// Runs main-thread runnables and due timers until none is left and no background job is outstanding.
-    pub fn run_until_idle(&self) -> bool {
-        self.run_until_held(0)
+    crate::impl_fns! {
+        /// A dispatcher whose main thread is the calling thread.
+        pub fn new() -> Self => Self { shared: Arc::new(Shared { state: Mutex::new(DispatcherState::new()), work: Condvar::new(), progress: Condvar::new() }), main_thread: std::thread::current().id(), idle_timeout: Mutex::new(DEFAULT_IDLE_TIMEOUT) };
+        /// Sets how long `run_until_idle` waits for background jobs before it panics.
+        pub fn set_idle_timeout(&self, timeout: Duration) => *self.idle_timeout.lock() = timeout;
+        /// Runs main-thread runnables and due timers until none is left and no background job is outstanding.
+        pub fn run_until_idle(&self) -> bool => self.run_until_held(0);
+        /// Moves the clock forward by `duration`, stepping through each timer deadline on the way.
+        pub fn advance_clock(&self, duration: Duration) => self.advance_clock_held(duration, 0);
+        /// Whether nothing is queued, due or running in the background.
+        pub fn is_idle(&self) -> bool => { let s = self.shared.state.lock(); s.foreground.is_empty() && s.outstanding == 0 && !s.has_due() };
+        /// When the next timer is due, if one is pending.
+        pub fn next_timer(&self) -> Option<Instant> => self.shared.state.lock().delayed.iter().map(|(d, _)| *d).min();
     }
 
     /// `run_until_idle`, returning once at most `held` background jobs remain outstanding.
@@ -356,11 +330,6 @@ impl HeadlessDispatcher {
         }
     }
 
-    /// Moves the clock forward by `duration`, stepping through each timer deadline on the way.
-    pub fn advance_clock(&self, duration: Duration) {
-        self.advance_clock_held(duration, 0);
-    }
-
     /// `advance_clock`, pumping with `run_until_held(held)`.
     pub fn advance_clock_held(&self, duration: Duration, held: usize) {
         let target = self.shared.state.lock().now + duration;
@@ -372,17 +341,6 @@ impl HeadlessDispatcher {
                 None => return s.now = target,
             }
         }
-    }
-
-    /// Whether nothing is queued, due or running in the background.
-    pub fn is_idle(&self) -> bool {
-        let s = self.shared.state.lock();
-        s.foreground.is_empty() && s.outstanding == 0 && !s.has_due()
-    }
-
-    /// When the next timer is due, if one is pending.
-    pub fn next_timer(&self) -> Option<Instant> {
-        self.shared.state.lock().delayed.iter().map(|(d, _)| *d).min()
     }
 
     /// Stops the dispatcher, drops queued runnables, and lets pool threads exit.
@@ -402,14 +360,13 @@ impl HeadlessDispatcher {
 }
 
 impl Drop for HeadlessDispatcher {
-    fn drop(&mut self) {
-        self.shut_down();
-    }
+    crate::impl_fns! { fn drop(&mut self) => self.shut_down(); }
 }
 
 impl PlatformDispatcher for HeadlessDispatcher {
-    fn is_main_thread(&self) -> bool {
-        std::thread::current().id() == self.main_thread
+    crate::impl_fns! {
+        fn is_main_thread(&self) -> bool => std::thread::current().id() == self.main_thread;
+        fn now(&self) -> Instant => self.shared.state.lock().now;
     }
 
     fn dispatch(&self, runnable: Runnable) {
@@ -452,10 +409,6 @@ impl PlatformDispatcher for HeadlessDispatcher {
         s.delayed.push((due, runnable));
         drop(s);
         self.shared.progress.notify_all();
-    }
-
-    fn now(&self) -> Instant {
-        self.shared.state.lock().now
     }
 }
 

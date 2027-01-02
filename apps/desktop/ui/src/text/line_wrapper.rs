@@ -9,31 +9,22 @@ use std::iter;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
+crate::struct_defaults! {
 /// Wraps and truncates lines of text in one font at one size, caching each character's and
 /// multi-scalar grapheme cluster's width.
-pub struct LineWrapper {
-    platform_text_system: Arc<dyn PlatformTextSystem>,
-    pub(crate) font_id: FontId,
-    pub(crate) font_size: Pixels,
-    cached_ascii_char_widths: [Option<Pixels>; 128],
+pub struct LineWrapper => pub(crate) fn new(font_id: FontId, font_size: Pixels, platform_text_system: Arc<dyn PlatformTextSystem>) {
+    platform_text_system: Arc<dyn PlatformTextSystem> = platform_text_system,
+    pub(crate) font_id: FontId = font_id,
+    pub(crate) font_size: Pixels = font_size,
+    cached_ascii_char_widths: [Option<Pixels>; 128] = [None; 128],
     cached_other_char_widths: FxHashMap<char, Pixels>,
     cached_grapheme_widths: FxHashMap<Box<str>, Pixels>,
+}
 }
 
 impl LineWrapper {
     /// The maximum indent that can be applied to a line.
     pub const MAX_INDENT: u32 = 256;
-
-    pub(crate) fn new(font_id: FontId, font_size: Pixels, text_system: Arc<dyn PlatformTextSystem>) -> Self {
-        Self {
-            platform_text_system: text_system,
-            font_id,
-            font_size,
-            cached_ascii_char_widths: [None; 128],
-            cached_other_char_widths: FxHashMap::default(),
-            cached_grapheme_widths: FxHashMap::default(),
-        }
-    }
 
     /// The boundaries at which `fragments` wrap at `wrap_width`. Never breaks inside an extended
     /// grapheme cluster (even when consecutive `LineFragment::Text` fragments split one).

@@ -3,8 +3,8 @@
 
 mod common;
 use common::{
-    add_bundled_fonts, assert_covers, assert_subpixel_variants_differ, assert_tnum_equal_advances, geist,
-    glyph_params, layout_id, tnum,
+    add_bundled_fonts, all_glyphs, assert_covers, assert_subpixel_variants_differ,
+    assert_tnum_equal_advances, geist, glyph_params, layout_id, tnum,
 };
 use folo_ui::text::portable::CosmicTextSystem;
 use folo_ui::{
@@ -24,7 +24,7 @@ fn layout(ts: &CosmicTextSystem, f: &Font, text: &str, size: f32) -> LineLayout 
 }
 
 fn glyph_ids(line: &LineLayout) -> Vec<GlyphId> {
-    line.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.id)).collect()
+    all_glyphs(line).into_iter().map(|g| g.id).collect()
 }
 
 #[test]
@@ -73,13 +73,9 @@ fn bundled_fonts_resolution_tnum_reproducibility_and_masks() {
         layout(&other_ts, &geist(500.), text, 14.),
     );
     let pos = |l: &LineLayout| -> Vec<(u32, u32, usize, u32)> {
-        l.runs
-            .iter()
-            .flat_map(|r| {
-                r.glyphs.iter().map(|g| {
-                    (g.id.0, f32::from(g.position.x).to_bits(), g.index, f32::from(g.position.y).to_bits())
-                })
-            })
+        all_glyphs(l)
+            .into_iter()
+            .map(|g| (g.id.0, f32::from(g.position.x).to_bits(), g.index, f32::from(g.position.y).to_bits()))
             .collect()
     };
     assert_eq!((pos(&first), pos(&first), first.width), (pos(&again), pos(&other), other.width));

@@ -5,16 +5,11 @@ use std::cmp::Ordering;
 use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 
-/// Convert an RGB hex color code number to a color type.
-pub fn rgb(hex: u32) -> Rgba {
-    let [_, r, g, b] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
-    Rgba { r, g, b, a: 1.0 }
-}
-
-/// Convert an RGBA hex color code number to [`Rgba`].
-pub fn rgba(hex: u32) -> Rgba {
-    let [r, g, b, a] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
-    Rgba { r, g, b, a }
+crate::impl_fns! {
+    /// Convert an RGB hex color code number to a color type.
+    pub fn rgb(hex: u32) -> Rgba => { let [_, r, g, b] = hex.to_be_bytes().map(|b| (b as f32) / 255.0); Rgba { r, g, b, a: 1.0 } };
+    /// Convert an RGBA hex color code number to [`Rgba`].
+    pub fn rgba(hex: u32) -> Rgba => { let [r, g, b, a] = hex.to_be_bytes().map(|b| (b as f32) / 255.0); Rgba { r, g, b, a } };
 }
 
 /// Swap from RGBA with premultiplied alpha to BGRA.
@@ -43,9 +38,7 @@ pub struct Rgba {
 }
 
 impl fmt::Debug for Rgba {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "rgba({:#010x})", u32::from(*self))
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut Formatter) -> fmt::Result => write!(f, "rgba({:#010x})", u32::from(*self)); }
 }
 
 impl Rgba {
@@ -116,37 +109,24 @@ impl Ord for Hsla {
     }
 }
 impl PartialOrd for Hsla {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+    crate::impl_fns! { fn partial_cmp(&self, other: &Self) -> Option<Ordering> => Some(self.cmp(other)); }
 }
 impl PartialEq for Hsla {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
+    crate::impl_fns! { fn eq(&self, other: &Self) -> bool => self.cmp(other).is_eq(); }
 }
 impl Eq for Hsla {}
 impl Hash for Hsla {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        for c in [self.h, self.s, self.l, self.a] {
-            state.write_u32(c.to_bits());
-        }
-    }
+    crate::impl_fns! { fn hash<H: Hasher>(&self, state: &mut H) => for c in [self.h, self.s, self.l, self.a] { state.write_u32(c.to_bits()); }; }
 }
 impl Display for Hsla {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "hsla({:.2}, {:.2}%, {:.2}%, {:.2})", self.h * 360., self.s * 100., self.l * 100., self.a)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result => write!(f, "hsla({:.2}, {:.2}%, {:.2}%, {:.2})", self.h * 360., self.s * 100., self.l * 100., self.a); }
 }
 
-/// Construct an [`Hsla`] object from plain values clamped to `[0, 1]`.
-pub fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla {
-    Hsla { h: h.clamp(0., 1.), s: s.clamp(0., 1.), l: l.clamp(0., 1.), a: a.clamp(0., 1.) }
-}
-
-/// Opaque grey in [`Hsla`], values clamped to `[0, 1]`.
-pub fn opaque_grey(lightness: f32, opacity: f32) -> Hsla {
-    Hsla { h: 0., s: 0., l: lightness.clamp(0., 1.), a: opacity.clamp(0., 1.) }
+crate::impl_fns! {
+    /// Construct an [`Hsla`] object from plain values clamped to `[0, 1]`.
+    pub fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla => Hsla { h: h.clamp(0., 1.), s: s.clamp(0., 1.), l: l.clamp(0., 1.), a: a.clamp(0., 1.) };
+    /// Opaque grey in [`Hsla`], values clamped to `[0, 1]`.
+    pub fn opaque_grey(lightness: f32, opacity: f32) -> Hsla => Hsla { h: 0., s: 0., l: lightness.clamp(0., 1.), a: opacity.clamp(0., 1.) };
 }
 
 macro_rules! const_colors {
@@ -256,12 +236,7 @@ pub enum ColorSpace {
 }
 
 impl Display for ColorSpace {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ColorSpace::Srgb => "sRGB",
-            ColorSpace::Oklab => "Oklab",
-        })
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result => f.write_str(match self { ColorSpace::Srgb => "sRGB", ColorSpace::Oklab => "Oklab" }); }
 }
 
 /// A background color, which can be either a solid color or a linear gradient.
@@ -298,34 +273,13 @@ impl fmt::Debug for Background {
 
 impl Eq for Background {}
 
-/// Creates a hash pattern background.
-pub fn pattern_slash(color: Hsla, width: f32, interval: f32) -> Background {
-    let height = (((width * 255.0) as u32 * 0xFFFF) + (interval * 255.0) as u32) as f32;
-    Background {
-        tag: BackgroundTag::PatternSlash,
-        solid: color,
-        gradient_angle_or_pattern_height: height,
-        ..Default::default()
-    }
-}
-
-/// Creates a solid background color.
-pub fn solid_background(color: impl Into<Hsla>) -> Background {
-    color.into().into()
-}
-
-/// Creates a LinearGradient background color.
-pub fn linear_gradient(
-    angle: f32,
-    from: impl Into<LinearColorStop>,
-    to: impl Into<LinearColorStop>,
-) -> Background {
-    Background {
-        tag: BackgroundTag::LinearGradient,
-        gradient_angle_or_pattern_height: angle,
-        colors: [from.into(), to.into()],
-        ..Default::default()
-    }
+crate::impl_fns! {
+    /// Creates a hash pattern background.
+    pub fn pattern_slash(color: Hsla, width: f32, interval: f32) -> Background => Background { tag: BackgroundTag::PatternSlash, solid: color, gradient_angle_or_pattern_height: (((width * 255.0) as u32 * 0xFFFF) + (interval * 255.0) as u32) as f32, ..Default::default() };
+    /// Creates a solid background color.
+    pub fn solid_background(color: impl Into<Hsla>) -> Background => color.into().into();
+    /// Creates a LinearGradient background color.
+    pub fn linear_gradient(angle: f32, from: impl Into<LinearColorStop>, to: impl Into<LinearColorStop>) -> Background => Background { tag: BackgroundTag::LinearGradient, gradient_angle_or_pattern_height: angle, colors: [from.into(), to.into()], ..Default::default() };
 }
 
 /// A color stop in a linear gradient.
@@ -338,46 +292,34 @@ pub struct LinearColorStop {
     pub percentage: f32,
 }
 
-/// Creates a new linear color stop.
-pub fn linear_color_stop(color: impl Into<Hsla>, percentage: f32) -> LinearColorStop {
-    LinearColorStop { color: color.into(), percentage }
+crate::impl_fns! {
+    /// Creates a new linear color stop.
+    pub fn linear_color_stop(color: impl Into<Hsla>, percentage: f32) -> LinearColorStop => LinearColorStop { color: color.into(), percentage };
 }
 
 impl LinearColorStop {
-    /// Returns a new color stop with its alpha multiplied by `factor`.
-    pub fn opacity(&self, factor: f32) -> Self {
-        Self { color: self.color.opacity(factor), ..*self }
+    crate::impl_fns! {
+        /// Returns a new color stop with its alpha multiplied by `factor`.
+        pub fn opacity(&self, factor: f32) -> Self => Self { color: self.color.opacity(factor), ..*self };
     }
 }
 
 impl Background {
-    /// Use specified color space for color interpolation.
-    pub fn color_space(mut self, color_space: ColorSpace) -> Self {
-        self.color_space = color_space;
-        self
-    }
-    /// Returns a new background color with its alpha multiplied by `factor`.
-    pub fn opacity(&self, factor: f32) -> Self {
-        Self { solid: self.solid.opacity(factor), colors: self.colors.map(|c| c.opacity(factor)), ..*self }
-    }
-    /// Returns whether the background color is transparent.
-    pub fn is_transparent(&self) -> bool {
-        match self.tag {
-            BackgroundTag::Solid | BackgroundTag::PatternSlash => self.solid.is_transparent(),
-            BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
-        }
+    crate::impl_fns! {
+        /// Use specified color space for color interpolation.
+        pub fn color_space(mut self, color_space: ColorSpace) -> Self => { self.color_space = color_space; self };
+        /// Returns a new background color with its alpha multiplied by `factor`.
+        pub fn opacity(&self, factor: f32) -> Self => Self { solid: self.solid.opacity(factor), colors: self.colors.map(|c| c.opacity(factor)), ..*self };
+        /// Returns whether the background color is transparent.
+        pub fn is_transparent(&self) -> bool => match self.tag { BackgroundTag::Solid | BackgroundTag::PatternSlash => self.solid.is_transparent(), BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()) };
     }
 }
 
 impl From<Hsla> for Background {
-    fn from(solid: Hsla) -> Self {
-        Self { solid, ..Default::default() }
-    }
+    crate::impl_fns! { fn from(solid: Hsla) -> Self => Self { solid, ..Default::default() }; }
 }
 impl From<Rgba> for Background {
-    fn from(value: Rgba) -> Self {
-        Hsla::from(value).into()
-    }
+    crate::impl_fns! { fn from(value: Rgba) -> Self => Hsla::from(value).into(); }
 }
 
 /// The kinds of fill that can be applied to a shape.
@@ -388,16 +330,13 @@ pub enum Fill {
 }
 
 impl Fill {
-    /// Unwrap this fill into a solid color, if it is one.
-    pub fn color(&self) -> Option<Background> {
-        let Fill::Color(color) = self;
-        Some(*color)
+    crate::impl_fns! {
+        /// Unwrap this fill into a solid color, if it is one.
+        pub fn color(&self) -> Option<Background> => { let Fill::Color(color) = self; Some(*color) };
     }
 }
 impl Default for Fill {
-    fn default() -> Self {
-        Self::Color(Background::default())
-    }
+    crate::impl_fns! { fn default() -> Self => Self::Color(Background::default()); }
 }
 
 macro_rules! impl_fill_from {

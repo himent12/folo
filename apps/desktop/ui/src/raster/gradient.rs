@@ -113,9 +113,11 @@ impl Paint {
         }
     }
 
-    #[inline]
-    pub fn t_at(&self, x: f32, y: f32) -> f32 {
-        sat((self.ax * x + self.ay * y + self.a0 - self.p0) / (self.p1 - self.p0))
+    crate::impl_fns! {
+        #[inline]
+        pub fn t_at(&self, x: f32, y: f32) -> f32 => sat((self.ax * x + self.ay * y + self.a0 - self.p0) / (self.p1 - self.p0));
+        pub fn is_solid(&self) -> bool => self.tag == BackgroundTag::Solid;
+        pub fn is_gradient(&self) -> bool => self.tag == BackgroundTag::LinearGradient;
     }
 
     pub fn gradient(&self, t: f32) -> [f32; 4] {
@@ -141,14 +143,6 @@ impl Paint {
             }
         }
     }
-
-    pub fn is_solid(&self) -> bool {
-        self.tag == BackgroundTag::Solid
-    }
-
-    pub fn is_gradient(&self) -> bool {
-        self.tag == BackgroundTag::LinearGradient
-    }
 }
 
 pub(crate) const LUT_STEPS: usize = 1024;
@@ -163,8 +157,12 @@ pub(crate) struct GradientSpan {
 }
 
 impl GradientSpan {
-    pub fn table(p: &Paint) -> Vec<Src> {
-        (0..=LUT_STEPS).map(|i| Src::new(p.gradient(i as f32 / LUT_STEPS as f32))).collect()
+    crate::impl_fns! {
+        pub fn table(p: &Paint) -> Vec<Src> => (0..=LUT_STEPS).map(|i| Src::new(p.gradient(i as f32 / LUT_STEPS as f32))).collect();
+        #[inline]
+        fn index(u: i64) -> usize => ((u.clamp(0, LUT_STEPS as i64 * FRAC) + FRAC / 2) >> 16) as usize;
+        #[inline]
+        pub fn at(&self, x: i32, y: i32) -> &Src => &self.lut[Self::index(self.k0 + self.kx * x as i64 + self.ky * y as i64)];
     }
 
     pub fn new(p: &Paint, lut: Arc<[Src]>) -> Self {
@@ -177,16 +175,6 @@ impl GradientSpan {
             ky: finite(p.ay as f64 * scale),
             k0: finite(((p.ax + p.ay) as f64 * 0.5 + p.a0 as f64 - p.p0 as f64) * scale),
         }
-    }
-
-    #[inline]
-    fn index(u: i64) -> usize {
-        ((u.clamp(0, LUT_STEPS as i64 * FRAC) + FRAC / 2) >> 16) as usize
-    }
-
-    #[inline]
-    pub fn at(&self, x: i32, y: i32) -> &Src {
-        &self.lut[Self::index(self.k0 + self.kx * x as i64 + self.ky * y as i64)]
     }
 
     pub fn draw(&self, span: &mut [u32], x0: i32, y: i32) {

@@ -115,21 +115,11 @@ impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
         self.frame += 1;
     }
 
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub fn set_budget(&mut self, budget: usize) {
-        self.budget = budget;
-    }
-
-    pub fn clear(&mut self) {
-        self.map.clear();
-        self.bytes = 0;
+    crate::impl_fns! {
+        pub fn bytes(&self) -> usize => self.bytes;
+        pub fn len(&self) -> usize => self.map.len();
+        pub fn set_budget(&mut self, budget: usize) => self.budget = budget;
+        pub fn clear(&mut self) => { self.map.clear(); self.bytes = 0; };
     }
 }
 
@@ -214,14 +204,24 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
     /// The default idle limit: about a minute at 60 Hz.
     pub const DEFAULT_MAX_IDLE_FRAMES: u64 = 3600;
 
-    /// A cache with the default budget and idle limit.
-    pub fn new() -> Self {
-        Self::with_budget(Self::DEFAULT_BUDGET, Self::DEFAULT_MAX_IDLE_FRAMES)
-    }
-
-    /// A cache holding about `budget_bytes` of masks, dropping masks idle for `max_idle_frames`.
-    pub fn with_budget(budget_bytes: usize, max_idle_frames: u64) -> Self {
-        Self { inner: ByteCache::new(budget_bytes, max_idle_frames) }
+    crate::impl_fns! {
+        /// A cache with the default budget and idle limit.
+        pub fn new() -> Self => Self::with_budget(Self::DEFAULT_BUDGET, Self::DEFAULT_MAX_IDLE_FRAMES);
+        /// A cache holding about `budget_bytes` of masks, dropping masks idle for `max_idle_frames`.
+        pub fn with_budget(budget_bytes: usize, max_idle_frames: u64) -> Self => Self { inner: ByteCache::new(budget_bytes, max_idle_frames) };
+        fn entry_bytes(mask: &V) -> usize => mask.byte_size() + std::mem::size_of::<K>() + 64;
+        /// Starts a frame (no-op kept for symmetry with `end_frame`).
+        pub fn begin_frame(&mut self) => ();
+        /// Ends a frame and evicts.
+        pub fn end_frame(&mut self) => self.inner.end_frame();
+        /// Bytes held (masks plus bookkeeping).
+        pub fn bytes(&self) -> usize => self.inner.bytes();
+        /// How many masks are cached.
+        pub fn len(&self) -> usize => self.inner.len();
+        /// Whether the cache is empty.
+        pub fn is_empty(&self) -> bool => self.inner.len() == 0;
+        /// Drops every mask.
+        pub fn clear(&mut self) => self.inner.clear();
     }
 
     /// The mask for `key`; on a miss `make` renders it (`Ok(None)` is not cached).
@@ -231,10 +231,6 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
         make: impl FnOnce() -> Result<Option<V>>,
     ) -> Result<Option<V>> {
         self.get_or_insert_with_by(key, || key.clone(), make)
-    }
-
-    fn entry_bytes(mask: &V) -> usize {
-        mask.byte_size() + std::mem::size_of::<K>() + 64
     }
 
     /// Like [`Self::get_or_insert_with`], looking up by a borrowed key `Q`.
@@ -266,34 +262,6 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
                 (mask, bytes)
             }))
         })
-    }
-
-    /// Starts a frame (no-op kept for symmetry with `end_frame`).
-    pub fn begin_frame(&mut self) {}
-
-    /// Ends a frame and evicts.
-    pub fn end_frame(&mut self) {
-        self.inner.end_frame();
-    }
-
-    /// Bytes held (masks plus bookkeeping).
-    pub fn bytes(&self) -> usize {
-        self.inner.bytes()
-    }
-
-    /// How many masks are cached.
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Whether the cache is empty.
-    pub fn is_empty(&self) -> bool {
-        self.inner.len() == 0
-    }
-
-    /// Drops every mask.
-    pub fn clear(&mut self) {
-        self.inner.clear();
     }
 }
 

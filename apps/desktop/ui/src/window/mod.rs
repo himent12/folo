@@ -52,9 +52,9 @@ use crate::{
 pub struct WindowId(pub(crate) u64);
 
 impl WindowId {
-    /// The id as a number.
-    pub fn as_u64(self) -> u64 {
-        self.0
+    crate::impl_fns! {
+        /// The id as a number.
+        pub fn as_u64(self) -> u64 => self.0;
     }
 }
 
@@ -66,18 +66,11 @@ pub struct AnyWindowHandle {
 }
 
 impl AnyWindowHandle {
-    /// The window's id.
-    pub fn window_id(&self) -> WindowId {
-        self.id
-    }
-
-    /// Updates the window (`Err` when it has closed).
-    pub fn update<C: AppContext, R>(
-        self,
-        cx: &mut C,
-        update: impl FnOnce(AnyView, &mut Window, &mut App) -> R,
-    ) -> anyhow::Result<R> {
-        cx.update_window(self, update)
+    crate::impl_fns! {
+        /// The window's id.
+        pub fn window_id(&self) -> WindowId => self.id;
+        /// Updates the window (`Err` when it has closed).
+        pub fn update[C: AppContext, R](self, cx: &mut C, update: impl FnOnce(AnyView, &mut Window, &mut App) -> R) -> anyhow::Result<R> => cx.update_window(self, update);
     }
 }
 
@@ -88,13 +81,10 @@ pub struct WindowHandle<V> {
 }
 
 impl<V: 'static> WindowHandle<V> {
-    pub(crate) fn new(id: WindowId) -> Self {
-        Self { any_handle: AnyWindowHandle { id, state_type: TypeId::of::<V>() }, state_type: PhantomData }
-    }
-
-    /// The window's id.
-    pub fn window_id(&self) -> WindowId {
-        self.any_handle.id
+    crate::impl_fns! {
+        pub(crate) fn new(id: WindowId) -> Self => Self { any_handle: AnyWindowHandle { id, state_type: TypeId::of::<V>() }, state_type: PhantomData };
+        /// The window's id.
+        pub fn window_id(&self) -> WindowId => self.any_handle.id;
     }
 
     /// Updates the root view with the window (`Err` when the window has closed).
@@ -126,17 +116,11 @@ impl<V: 'static> WindowHandle<V> {
 }
 
 impl<V> Clone for WindowHandle<V> {
-    fn clone(&self) -> Self {
-        *self
-    }
+    crate::impl_fns! { fn clone(&self) -> Self => *self; }
 }
-
 impl<V> Copy for WindowHandle<V> {}
-
 impl<V: 'static> From<WindowHandle<V>> for AnyWindowHandle {
-    fn from(handle: WindowHandle<V>) -> Self {
-        handle.any_handle
-    }
+    crate::impl_fns! { fn from(handle: WindowHandle<V>) -> Self => handle.any_handle; }
 }
 
 /// An input handler painted this frame, for the element with `focus_id`.
@@ -150,9 +134,7 @@ pub(crate) struct InputHandlerSlot {
 pub(crate) struct SharedInputHandler(pub(crate) Rc<RefCell<Box<dyn InputHandler>>>);
 
 impl SharedInputHandler {
-    pub(crate) fn new(handler: Box<dyn InputHandler>) -> Self {
-        Self(Rc::new(RefCell::new(handler)))
-    }
+    crate::impl_fns! { pub(crate) fn new(handler: Box<dyn InputHandler>) -> Self => Self(Rc::new(RefCell::new(handler))); }
 }
 
 /// The platform's view of the focused element's input handler: leases the window for each IME call.
@@ -163,10 +145,7 @@ pub(crate) struct WindowInputHandler {
 }
 
 impl WindowInputHandler {
-    fn with<R>(&mut self, f: impl FnOnce(&mut dyn InputHandler, &mut Window, &mut App) -> R) -> Option<R> {
-        let handler = self.handler.0.clone();
-        update_window(&self.app, self.window, move |window, cx| f(handler.borrow_mut().as_mut(), window, cx))
-    }
+    crate::impl_fns! { fn with<R>(&mut self, f: impl FnOnce(&mut dyn InputHandler, &mut Window, &mut App) -> R) -> Option<R> => { let handler = self.handler.0.clone(); update_window(&self.app, self.window, move |window, cx| f(handler.borrow_mut().as_mut(), window, cx)) }; }
 }
 
 #[rustfmt::skip]

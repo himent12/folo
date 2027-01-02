@@ -16,16 +16,24 @@ use std::sync::Arc;
 
 crate::actions!(win32_tests, [Handled]);
 
-fn platform() -> Rc<WindowsPlatform> {
-    Rc::new(WindowsPlatform::new(Arc::new(FixedTextSystem::new())).expect("Win32 platform"))
-}
-
-fn bounds() -> Bounds<Pixels> {
-    Bounds::new(point(px(0.), px(0.)), size(px(300.), px(200.)))
-}
-
-fn hidden_params() -> WindowParams {
-    WindowParams { bounds: bounds(), focus: false, show: false, ..Default::default() }
+crate::impl_fns! {
+    fn platform() -> Rc<WindowsPlatform> => Rc::new(WindowsPlatform::new(Arc::new(FixedTextSystem::new())).expect("Win32 platform"));
+    fn bounds() -> Bounds<Pixels> => Bounds::new(point(px(0.), px(0.)), size(px(300.), px(200.)));
+    fn hidden_params() -> WindowParams => WindowParams { bounds: bounds(), focus: false, show: false, ..Default::default() };
+    fn lparam_xy(x: i32, y: i32) -> isize => ((y as isize) << 16) | (x as isize & 0xFFFF);
+    fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) => {
+        // SAFETY: message to our own window on its thread.
+        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))) };
+    };
+    fn post(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) => {
+        // SAFETY: message posted to our own window.
+        unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)).expect("PostMessageW") };
+    };
+    fn destroy(hwnd: HWND) => {
+        // SAFETY: destroying our own window on its thread.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        pump();
+    };
 }
 
 fn open_app<V: Render + 'static>(
@@ -44,26 +52,12 @@ fn open_app<V: Render + 'static>(
     (app, handle, platform.window_handles()[0])
 }
 
-fn lparam_xy(x: i32, y: i32) -> isize {
-    ((y as isize) << 16) | (x as isize & 0xFFFF)
-}
-
 fn set_keys(down: &[VIRTUAL_KEY], toggled: &[VIRTUAL_KEY]) {
     let mut state = [0u8; 256];
     down.iter().for_each(|k| state[k.0 as usize] |= 0x80);
     toggled.iter().for_each(|k| state[k.0 as usize] |= 0x01);
     // SAFETY: 256-byte keyboard state for this thread.
     unsafe { SetKeyboardState(&state).expect("SetKeyboardState") };
-}
-
-fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) {
-    // SAFETY: message to our own window on its thread.
-    unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))) };
-}
-
-fn post(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) {
-    // SAFETY: message posted to our own window.
-    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)).expect("PostMessageW") };
 }
 
 fn pump() {
@@ -85,12 +79,6 @@ fn press(hwnd: HWND, vk: VIRTUAL_KEY, down: &[VIRTUAL_KEY], toggled: &[VIRTUAL_K
     send(hwnd, WM_KEYUP, vk.0 as usize, 1 | scan | (1 << 30) | (1 << 31));
     pump();
     set_keys(&[], &[]);
-}
-
-fn destroy(hwnd: HWND) {
-    // SAFETY: destroying our own window on its thread.
-    let _ = unsafe { DestroyWindow(hwnd) };
-    pump();
 }
 
 #[test]

@@ -329,8 +329,9 @@ struct RendererContext<'t, 'a, 'b> {
 
 #[allow(non_snake_case)]
 impl IDWritePixelSnapping_Impl for TextRenderer_Impl {
-    fn IsPixelSnappingDisabled(&self, _: *const c_void) -> ::windows::core::Result<BOOL> {
-        Ok(BOOL(0))
+    crate::impl_fns! {
+        fn IsPixelSnappingDisabled(&self, _: *const c_void) -> ::windows::core::Result<BOOL> => Ok(BOOL(0));
+        fn GetPixelsPerDip(&self, _: *const c_void) -> ::windows::core::Result<f32> => Ok(1.0);
     }
     fn GetCurrentTransform(
         &self,
@@ -340,9 +341,6 @@ impl IDWritePixelSnapping_Impl for TextRenderer_Impl {
         // SAFETY: DirectWrite passes a valid out pointer.
         unsafe { *transform = scale_transform(1.0) };
         Ok(())
-    }
-    fn GetPixelsPerDip(&self, _: *const c_void) -> ::windows::core::Result<f32> {
-        Ok(1.0)
     }
 }
 
@@ -431,37 +429,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         Ok(())
     }
 
-    fn DrawUnderline(
-        &self,
-        _: *const c_void,
-        _: f32,
-        _: f32,
-        _: *const DWRITE_UNDERLINE,
-        _: Ref<IUnknown>,
-    ) -> ::windows::core::Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-    fn DrawStrikethrough(
-        &self,
-        _: *const c_void,
-        _: f32,
-        _: f32,
-        _: *const DWRITE_STRIKETHROUGH,
-        _: Ref<IUnknown>,
-    ) -> ::windows::core::Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-    fn DrawInlineObject(
-        &self,
-        _: *const c_void,
-        _: f32,
-        _: f32,
-        _: Ref<IDWriteInlineObject>,
-        _: BOOL,
-        _: BOOL,
-        _: Ref<IUnknown>,
-    ) -> ::windows::core::Result<()> {
-        Err(E_NOTIMPL.into())
+    crate::impl_fns! {
+        fn DrawUnderline(&self, _: *const c_void, _: f32, _: f32, _: *const DWRITE_UNDERLINE, _: Ref<IUnknown>) -> ::windows::core::Result<()> => Err(E_NOTIMPL.into());
+        fn DrawStrikethrough(&self, _: *const c_void, _: f32, _: f32, _: *const DWRITE_STRIKETHROUGH, _: Ref<IUnknown>) -> ::windows::core::Result<()> => Err(E_NOTIMPL.into());
+        fn DrawInlineObject(&self, _: *const c_void, _: f32, _: f32, _: Ref<IDWriteInlineObject>, _: BOOL, _: BOOL, _: Ref<IUnknown>) -> ::windows::core::Result<()> => Err(E_NOTIMPL.into());
     }
 }
 

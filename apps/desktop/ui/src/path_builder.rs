@@ -23,10 +23,9 @@ pub struct StrokeOptions {
 }
 
 impl StrokeOptions {
-    /// These options with `width`.
-    pub fn with_line_width(mut self, width: f32) -> Self {
-        self.line_width = width;
-        self
+    crate::impl_fns! {
+        /// These options with `width`.
+        pub fn with_line_width(mut self, width: f32) -> Self => { self.line_width = width; self };
     }
 }
 
@@ -62,46 +61,33 @@ pub struct BuiltPath<P: Clone + Debug + Default + PartialEq = Pixels> {
 }
 
 impl<P: Clone + Debug + Default + PartialEq> BuiltPath<P> {
-    /// Wraps pre-tessellated triangles (three points per triangle) and their bounding box.
-    pub fn new(triangles: impl Into<Arc<[Point<P>]>>, bounds: Bounds<P>) -> Self {
-        Self { triangles: triangles.into(), bounds, cache_hash: None }
+    crate::impl_fns! {
+        /// Wraps pre-tessellated triangles (three points per triangle) and their bounding box.
+        pub fn new(triangles: impl Into<Arc<[Point<P>]>>, bounds: Bounds<P>) -> Self => Self { triangles: triangles.into(), bounds, cache_hash: None };
     }
 }
 
 impl<P: Clone + Debug + Default + PartialEq> PartialEq for BuiltPath<P> {
-    fn eq(&self, other: &Self) -> bool {
-        self.triangles == other.triangles && self.bounds == other.bounds
-    }
+    crate::impl_fns! { fn eq(&self, other: &Self) -> bool => self.triangles == other.triangles && self.bounds == other.bounds; }
 }
 
 impl BuiltPath<Pixels> {
-    /// This path in device pixels.
-    pub fn scale(&self, factor: f32) -> BuiltPath<ScaledPixels> {
-        BuiltPath {
-            triangles: self.triangles.iter().map(|p| p.scale(factor)).collect(),
-            bounds: self.bounds.scale(factor),
-            cache_hash: None,
-        }
+    crate::impl_fns! {
+        /// This path in device pixels.
+        pub fn scale(&self, factor: f32) -> BuiltPath<ScaledPixels> => BuiltPath { triangles: self.triangles.iter().map(|p| p.scale(factor)).collect(), bounds: self.bounds.scale(factor), cache_hash: None };
     }
 }
 
 impl BuiltPath<ScaledPixels> {
-    /// The scene's geometry for this path (a new id).
-    pub fn to_path_data(&self) -> PathData {
-        PathData::from_triangles(self.triangles.to_vec())
+    crate::impl_fns! {
+        /// The scene's geometry for this path (a new id).
+        pub fn to_path_data(&self) -> PathData => PathData::from_triangles(self.triangles.to_vec());
     }
 }
 
-/// Pushes a path scaled to device pixels, faded by element opacity, and clipped by the content mask.
-pub fn paint_path(
-    scene: &mut Scene,
-    cx: &StylePaint,
-    path: &BuiltPath<Pixels>,
-    color: impl Into<Background>,
-) {
-    push_path(scene, cx, path.bounds, color.into(), || {
-        crate::path_cache::scaled_path_data(path, cx.scale_factor)
-    });
+crate::impl_fns! {
+    /// Pushes a path scaled to device pixels, faded by element opacity, and clipped by the content mask.
+    pub fn paint_path(scene: &mut Scene, cx: &StylePaint, path: &BuiltPath<Pixels>, color: impl Into<Background>) => push_path(scene, cx, path.bounds, color.into(), || crate::path_cache::scaled_path_data(path, cx.scale_factor));
 }
 
 fn push_path(
@@ -499,8 +485,9 @@ mod tests {
 
     type Curve = Vec<(f32, f32)>;
 
-    fn curve_of(curve: &[(f32, f32)]) -> Vec<Point<Pixels>> {
-        curve.iter().map(|&(x, y)| point(px(x), px(y))).collect()
+    crate::impl_fns! {
+        fn curve_of(curve: &[(f32, f32)]) -> Vec<Point<Pixels>> => curve.iter().map(|&(x, y)| point(px(x), px(y))).collect();
+        fn path_in(scene: &Scene) -> Option<&scene::Path> => scene.primitives.iter().find_map(|p| if let Primitive::Path(p) = p { Some(p) } else { None });
     }
 
     /// A backdrop, and on it the area under `curve` or the same outline as a filled path.
@@ -544,10 +531,6 @@ mod tests {
             paint_path(&mut scene, &cx, &b.build().unwrap(), color);
         }
         scene
-    }
-
-    fn path_in(scene: &Scene) -> Option<&scene::Path> {
-        scene.primitives.iter().find_map(|p| if let Primitive::Path(p) = p { Some(p) } else { None })
     }
 
     /// Curves of every shape a chart draws, and the ones that lyon does not tessellate up to the outermost points.

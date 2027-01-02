@@ -99,31 +99,20 @@ struct LoadedFont {
     is_known_emoji_font: bool,
 }
 
-struct State {
-    font_system: FontSystem,
+crate::struct_defaults! {
+struct State => fn new() {
+    font_system: FontSystem = FontSystem::new_with_locale_and_db(LOCALE.into(), fontdb::Database::new()),
     system_fonts_loaded: bool,
-    swash: SwashCache,
+    swash: SwashCache = SwashCache::new(),
     scratch: ShapeBuffer,
     loaded_fonts: Vec<LoadedFont>,
     font_ids_by_family: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     images: HashMap<CacheKey, Option<SwashImage>>,
-    subpixel_variants_y: u8,
+    subpixel_variants_y: u8 = crate::SUBPIXEL_VARIANTS_Y,
+}
 }
 
 impl State {
-    fn new() -> Self {
-        Self {
-            font_system: FontSystem::new_with_locale_and_db(LOCALE.into(), fontdb::Database::new()),
-            system_fonts_loaded: false,
-            swash: SwashCache::new(),
-            scratch: ShapeBuffer::default(),
-            loaded_fonts: Vec::new(),
-            font_ids_by_family: HashMap::new(),
-            images: HashMap::new(),
-            subpixel_variants_y: crate::SUBPIXEL_VARIANTS_Y,
-        }
-    }
-
     fn load_system_fonts(&mut self) {
         if !std::mem::replace(&mut self.system_fonts_loaded, true) {
             self.font_system.db_mut().load_system_fonts();

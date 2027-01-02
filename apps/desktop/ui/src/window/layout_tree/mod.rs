@@ -166,10 +166,7 @@ impl Window {
             let bounds = state.bounds.unwrap_or_else(|| panic!("text {:?} was not prepainted", tm.text));
             (state, bounds)
         };
-        paint_text_lines(&state, bounds, self, cx);
-        if let Some(tm) = self.layout_engine_mut().tree.text_measure_mut(id.0) {
-            tm.cached = Some(state);
-        }
+        self.paint_and_restore_text(id, state, bounds, cx);
     }
 
     /// Paints a plain text layout node directly from `LayoutTree`'s inline cache (zero `Rc`/`RefCell`).
@@ -187,6 +184,16 @@ impl Window {
             .text_measure_mut(id.0)
             .and_then(|tm| tm.cached.take())
             .unwrap_or_else(|| panic!("text {text:?} was not measured"));
+        self.paint_and_restore_text(id, state, bounds, cx);
+    }
+
+    fn paint_and_restore_text(
+        &mut self,
+        id: LayoutId,
+        state: crate::elements::text::TextLayoutInner,
+        bounds: Bounds<Pixels>,
+        cx: &mut App,
+    ) {
         paint_text_lines(&state, bounds, self, cx);
         if let Some(tm) = self.layout_engine_mut().tree.text_measure_mut(id.0) {
             tm.cached = Some(state);
@@ -207,8 +214,13 @@ impl Window {
             width_bits: item_size.width.0.to_bits(),
             height_bits: item_size.height.0.to_bits(),
         };
-        let eng = self.layout_engine_mut();
-        LayoutId(eng.tree.add_uniform_list(layout_style, measure, scale, fgen))
+        LayoutId(self.layout_engine_mut().tree.add_uniform_list(layout_style, measure, scale, fgen))
+    }
+
+    fn add_custom_measured(&mut self, style: &UiStyle, custom: CustomMeasure) -> LayoutId {
+        let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
+        let layout_style = LayoutStyle::from_ui(style, rem, scale);
+        LayoutId(self.layout_engine_mut().tree.add_custom(layout_style, custom, scale, fgen))
     }
 
     /// Adds a leaf whose size `measure` computes from known dimensions and available space.
@@ -222,15 +234,7 @@ impl Window {
             ) -> crate::Size<Pixels>
             + 'static,
     {
-        let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
-        let layout_style = LayoutStyle::from_ui(&style, rem, scale);
-        let eng = self.layout_engine_mut();
-        LayoutId(eng.tree.add_custom(
-            layout_style,
-            CustomMeasure { measure: Box::new(measure), key: None, reset: None },
-            scale,
-            fgen,
-        ))
+        self.add_custom_measured(&style, CustomMeasure { measure: Box::new(measure), key: None, reset: None })
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -247,43 +251,19 @@ impl Window {
         ) -> crate::Size<Pixels>
         + 'static,
     ) -> LayoutId {
-        let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
-        let layout_style = LayoutStyle::from_ui(style.borrow(), rem, scale);
-        let eng = self.layout_engine_mut();
-        LayoutId(eng.tree.add_custom(
-            layout_style,
+        self.add_custom_measured(
+            style.borrow(),
             CustomMeasure { measure: Box::new(measure), key: Some(key), reset: Some(Box::new(reset)) },
-            scale,
-            fgen,
-        ))
+        )
     }
 
-    /// Computes the layout under `layout_id` in `available_space`.
-    pub fn compute_layout(
-        &mut self,
-        layout_id: LayoutId,
-        available_space: crate::Size<AvailableSpace>,
-        cx: &mut App,
-    ) {
-        let mut engine = self.layout_engine.take().expect("compute_layout is not re-entrant");
-        engine.compute_layout(layout_id, available_space, self, cx);
-        self.layout_engine = Some(engine);
-    }
-
-    /// A node's bounds in window coordinates (adds the current element offset).
-    pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
-        let sf = self.scale_factor();
-        let mut bounds = self.layout_engine_mut().layout_bounds(layout_id, sf);
-        bounds.origin += self.element_offset();
-        bounds
-    }
-
-    /// The current element offset (scroll containers and `prepaint_at` push it).
-    pub fn element_offset(&self) -> Point<Pixels> {
-        self.element_offset_stack.last().copied().unwrap_or_default()
-    }
-
-    fn layout_engine_mut(&mut self) -> &mut TaffyLayoutEngine {
-        self.layout_engine.as_mut().expect("the layout engine is out only during compute_layout")
+    crate::impl_fns! {
+        /// Computes the layout under `layout_id` in `available_space`.
+        pub fn compute_layout(&mut self, layout_id: LayoutId, available_space: crate::Size<AvailableSpace>, cx: &mut App) => { let mut engine = self.layout_engine.take().expect("compute_layout is not re-entrant"); engine.compute_layout(layout_id, available_space, self, cx); self.layout_engine = Some(engine); };
+        /// A node's bounds in window coordinates (adds the current element offset).
+        pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> => { let sf = self.scale_factor(); let mut bounds = self.layout_engine_mut().layout_bounds(layout_id, sf); bounds.origin += self.element_offset(); bounds };
+        /// The current element offset (scroll containers and `prepaint_at` push it).
+        pub fn element_offset(&self) -> Point<Pixels> => self.element_offset_stack.last().copied().unwrap_or_default();
+        fn layout_engine_mut(&mut self) -> &mut TaffyLayoutEngine => self.layout_engine.as_mut().expect("the layout engine is out only during compute_layout");
     }
 }

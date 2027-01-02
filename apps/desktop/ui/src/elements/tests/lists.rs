@@ -15,16 +15,10 @@ use crate::{
     uniform_list,
 };
 
-fn row_divs(range: Range<usize>, h: f32) -> Vec<Div> {
-    range.map(|ix| div().h(px(h)).w_full().bg(rgb(ix as u32 + 1))).collect()
-}
-
-fn scroll_box(id: &'static str, w: Option<f32>, h: f32, handle: &ScrollHandle) -> Stateful<Div> {
-    let d = div().id(id).h(px(h)).overflow_y_scroll().track_scroll(handle);
-    match w {
-        Some(w) => d.w(px(w)),
-        None => d.w_full(),
-    }
+crate::impl_fns! {
+    fn row_divs(range: Range<usize>, h: f32) -> Vec<Div> => range.map(|ix| div().h(px(h)).w_full().bg(rgb(ix as u32 + 1))).collect();
+    fn base_of(h: &UniformListScrollHandle) -> ScrollHandle => h.0.borrow().base_handle.clone();
+    fn scroll_box(id: &'static str, w: Option<f32>, h: f32, handle: &ScrollHandle) -> Stateful<Div> => { let d = div().id(id).h(px(h)).overflow_y_scroll().track_scroll(handle); if let Some(w) = w { d.w(px(w)) } else { d.w_full() } };
 }
 
 fn list_app(handle: UniformListScrollHandle) -> (Win, Rc<RefCell<Vec<Range<usize>>>>) {
@@ -75,7 +69,7 @@ fn uniform_list_rows_scrolling_reuse_pool_padding_and_clamping() {
     handle.scroll_to_item(50, ScrollStrategy::Top);
     let scene = win.refresh_draw();
     assert_eq!((ranges.borrow().last().cloned(), painted_rows(scene)[0]), (Some(50..55), (51, 0.)));
-    assert_eq!(*handle.0.borrow().base_handle.0.borrow().offset.borrow(), point(px(0.), px(-1000.)));
+    assert_eq!(base_of(&handle).offset(), point(px(0.), px(-1000.)));
 
     handle.scroll_to_item(52, ScrollStrategy::Bottom);
     assert_eq!(painted_rows(win.refresh_draw())[0], (51, 0.));
@@ -97,7 +91,7 @@ fn uniform_list_rows_scrolling_reuse_pool_padding_and_clamping() {
     win.wheel(25., 50., -5000.);
     assert!(win.is_dirty());
     win.frame();
-    assert_eq!(*handle.0.borrow().base_handle.0.borrow().offset.borrow(), point(px(0.), px(-1900.)));
+    assert_eq!(base_of(&handle).offset(), point(px(0.), px(-1900.)));
     win.wheel(25., 50., -40.);
     assert!(!win.is_dirty() && pool_info(&win).0 == 1);
 
@@ -131,7 +125,7 @@ fn uniform_list_rows_scrolling_reuse_pool_padding_and_clamping() {
             .track_scroll(hr.clone()),
         )
     });
-    let list_size = || handle.0.borrow().base_handle.0.borrow().bounds.size;
+    let list_size = || base_of(&handle).bounds().size;
     win.frame();
     assert_eq!(list_size(), crate::size(px(50.), px(100.)));
     win.refresh_draw();
@@ -172,7 +166,7 @@ fn uniform_list_rows_scrolling_reuse_pool_padding_and_clamping() {
         )
     });
     let scene = win.draw();
-    let base = handle.0.borrow().base_handle.clone();
+    let base = base_of(&handle);
     let rows =
         |s: &crate::Scene| painted_rows(s).into_iter().filter(|&(c, _)| c > 0 && c <= 10).collect::<Vec<_>>();
     assert_eq!((base.max_offset().height, &rows(scene)[..2]), (px(124.), &[(1, 12.), (2, 32.)][..]));
@@ -194,7 +188,7 @@ fn uniform_list_rows_scrolling_reuse_pool_padding_and_clamping() {
             .track_scroll(h2.clone()),
         )
     });
-    let base = handle.0.borrow().base_handle.clone();
+    let base = base_of(&handle);
     base.set_offset(point(px(0.), px(-124.)));
     win.frame();
     height.set(100.);

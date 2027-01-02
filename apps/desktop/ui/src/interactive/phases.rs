@@ -17,18 +17,13 @@ fn with_state<R>(
 }
 
 impl Interactivity {
-    /// Computes the style for this frame and requests the layout (the closure adds children).
-    pub fn request_layout(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-        f: impl FnOnce(Style, &mut Window, &mut App) -> LayoutId,
-    ) -> LayoutId {
-        self.request_layout_ref(global_id, inspector_id, window, cx, |style, window, cx| {
-            f(style.clone(), window, cx)
-        })
+    crate::impl_fns! {
+        /// Computes the style for this frame and requests the layout (the closure adds children).
+        pub fn request_layout(&mut self, global_id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>, window: &mut Window, cx: &mut App, f: impl FnOnce(Style, &mut Window, &mut App) -> LayoutId) -> LayoutId => self.request_layout_ref(global_id, inspector_id, window, cx, |style, window, cx| f(style.clone(), window, cx));
+        #[inline(always)] fn base_style(&self) -> Style => { let mut s = Style::default(); s.refine(&self.base_style); s };
+        #[inline(always)] fn restore_cached_style(&mut self, reused_index: Option<usize>, style: Style, window: &mut Window) => if let Some(index) = reused_index && index < window.frame_styles.len() { window.frame_styles[index] = style; self.cached_style = u32::try_from(index).ok(); };
+        #[inline(always)] fn take_or_base_style(&mut self, window: &mut Window) -> (Option<usize>, Style) => { let reused = self.take_cached_style_index(ElementClickedState::default(), window); let style = reused.map_or_else(|| self.base_style(), |i| std::mem::take(&mut window.frame_styles[i])); (reused, style) };
+        #[inline(always)] fn with_style_scope<R>(bounds: Bounds<Pixels>, style: &Style, window: &mut Window, f: impl FnOnce(&mut Window) -> R) -> R => window.with_text_style_ref(style.text_style(), |window| window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), f));
     }
 
     #[inline(always)]
@@ -49,30 +44,6 @@ impl Interactivity {
     }
 
     #[inline(always)]
-    fn restore_cached_style(&mut self, reused_index: Option<usize>, style: Style, window: &mut Window) {
-        if let Some(index) = reused_index
-            && index < window.frame_styles.len()
-        {
-            window.frame_styles[index] = style;
-            self.cached_style = u32::try_from(index).ok();
-        }
-    }
-
-    #[inline(always)]
-    fn take_or_base_style(&mut self, window: &mut Window) -> (Option<usize>, Style) {
-        let reused = self.take_cached_style_index(ElementClickedState::default(), window);
-        let style = match reused {
-            Some(index) => std::mem::take(&mut window.frame_styles[index]),
-            None => {
-                let mut s = Style::default();
-                s.refine(&self.base_style);
-                s
-            }
-        };
-        (reused, style)
-    }
-
-    #[inline(always)]
     fn paint_styled(
         bounds: Bounds<Pixels>,
         style: &Style,
@@ -83,16 +54,14 @@ impl Interactivity {
         window.with_element_opacity(style.opacity, |window| {
             let paint = window.style_paint();
             style.paint_before_children(bounds, &paint, &mut window.next_frame.scene);
-            window.with_text_style_ref(style.text_style(), |window| {
-                window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
-                    if let Some(hitbox) = hitbox
-                        && let Some(cursor) = style.mouse_cursor
-                        && window.active_drag.is_none()
-                    {
-                        window.set_cursor_style(cursor, hitbox);
-                    }
-                    f(window);
-                });
+            Self::with_style_scope(bounds, style, window, |window| {
+                if let Some(hitbox) = hitbox
+                    && let Some(cursor) = style.mouse_cursor
+                    && window.active_drag.is_none()
+                {
+                    window.set_cursor_style(cursor, hitbox);
+                }
+                f(window);
             });
             let paint = window.style_paint();
             style.paint_after_children(bounds, &paint, &mut window.next_frame.scene);
@@ -110,8 +79,7 @@ impl Interactivity {
         f: impl FnOnce(&Style, &mut Window, &mut App) -> LayoutId,
     ) -> LayoutId {
         if global_id.is_none() && self.extras.is_none() {
-            let mut style = Style::default();
-            style.refine(&self.base_style);
+            let style = self.base_style();
             let layout_id = f(&style, window, cx);
             self.cache_frame_style(style, None, window);
             return layout_id;
@@ -173,9 +141,7 @@ impl Interactivity {
             if let Some(index) = self.cached_style_index(ElementClickedState::default(), window) {
                 return f(&window.frame_styles[index], window);
             }
-            let mut style = Style::default();
-            style.refine(&self.base_style);
-            return f(&style, window);
+            return f(&self.base_style(), window);
         }
         with_state(global_id, window, |element_state, window| {
             let clicked = element_clicked_state(element_state.as_ref());
@@ -199,20 +165,10 @@ impl Interactivity {
         })
     }
 
-    /// Pushes the dispatch node and focus id, inserts the hitbox, clamps the scroll offset, and
-    /// prepaints children through `f`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepaint<R>(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        content_size: Size<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
-    ) -> R {
-        self.prepaint_with_dispatch(global_id, inspector_id, bounds, content_size, true, window, cx, f)
+    crate::impl_fns! {
+        /// Pushes the dispatch node and focus id, inserts the hitbox, clamps the scroll offset, and
+        /// prepaints children through `f`.
+        #[allow(clippy::too_many_arguments)] pub fn prepaint<R>(&mut self, global_id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>, bounds: Bounds<Pixels>, content_size: Size<Pixels>, window: &mut Window, cx: &mut App, f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R) -> R => self.prepaint_with_dispatch(global_id, inspector_id, bounds, content_size, true, window, cx, f);
     }
 
     /// Internal prepaint used by `Div`: skips pushing a pass-through dispatch node when
@@ -236,14 +192,12 @@ impl Interactivity {
 
         if global_id.is_none() && self.extras.is_none() {
             let (reused_index, style) = self.take_or_base_style(window);
-            let result = window.with_text_style_ref(style.text_style(), |window| {
-                window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
-                    let hitbox = style
-                        .mouse_cursor
-                        .is_some()
-                        .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
-                    f(&style, Point::default(), hitbox, window, cx)
-                })
+            let result = Self::with_style_scope(bounds, &style, window, |window| {
+                let hitbox = style
+                    .mouse_cursor
+                    .is_some()
+                    .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
+                f(&style, Point::default(), hitbox, window, cx)
             });
             self.restore_cached_style(reused_index, style, window);
             if self.dispatch_node.is_some() {
@@ -277,20 +231,18 @@ impl Interactivity {
 
             let has_active_click = clicked.is_clicked();
             let hitbox_behavior = self.extras().map_or(HitboxBehavior::Normal, |e| e.hitbox_behavior);
-            let result = window.with_text_style_ref(style.text_style(), |window| {
-                window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
-                    let hitbox = (self.should_insert_hitbox(&style) || has_active_click)
-                        .then(|| window.insert_hitbox(bounds, hitbox_behavior));
-                    if self.extras().is_some_and(|e| e.tooltip_builder.is_some())
-                        && let Some(active_tooltip) =
-                            element_state.as_ref().and_then(|s| s.active_tooltip.as_ref())
-                    {
-                        self.extras_mut().tooltip_id =
-                            set_tooltip_on_window(active_tooltip, hitbox.as_ref().map(|h| h.id), window);
-                    }
-                    let scroll_offset = self.clamp_scroll_position(bounds, &style, window);
-                    f(&style, scroll_offset, hitbox, window, cx)
-                })
+            let result = Self::with_style_scope(bounds, &style, window, |window| {
+                let hitbox = (self.should_insert_hitbox(&style) || has_active_click)
+                    .then(|| window.insert_hitbox(bounds, hitbox_behavior));
+                if self.extras().is_some_and(|e| e.tooltip_builder.is_some())
+                    && let Some(active_tooltip) =
+                        element_state.as_ref().and_then(|s| s.active_tooltip.as_ref())
+                {
+                    self.extras_mut().tooltip_id =
+                        set_tooltip_on_window(active_tooltip, hitbox.as_ref().map(|h| h.id), window);
+                }
+                let scroll_offset = self.clamp_scroll_position(bounds, &style, window);
+                f(&style, scroll_offset, hitbox, window, cx)
             });
             self.restore_cached_style(reused_index, style, window);
             (result, element_state)
@@ -509,8 +461,7 @@ impl Interactivity {
         element_state: Option<&InteractiveElementState>,
         window: &Window,
     ) -> Style {
-        let mut style = Style::default();
-        style.refine(&self.base_style);
+        let mut style = self.base_style();
         let (group_hover, self_hover) = self.active_hover_refinements(hitbox, window);
         Self::apply_refinements(&mut style, group_hover, self_hover);
         if let Some(extras) = self.extras() {

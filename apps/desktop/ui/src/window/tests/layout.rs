@@ -44,35 +44,17 @@ fn flex_tree(_: &mut Window, _: &mut Context<TestView>) -> Div {
 #[test]
 fn nested_flex_scale_and_wheel_scroll() {
     #[rustfmt::skip]
-    type RectCase = (usize, (f32, f32, f32, f32));
-    let cases: [(f32, &[RectCase]); 2] = [
-        (
-            1.0,
-            &[
-                (0, (0., 0., 400., 300.)),
-                (1, (12., 12., 376., 21.)),
-                (2, (12., 38., 50., 30.)),
-                (3, (68., 38., 220., 30.)),
-                (4, (294., 38., 94., 30.)),
-                (5, (384., 6., 10., 10.)),
-                (6, (12., 73., 376., 215.)),
-                (7, (12., 73., 376., 100.)),
-                (9, (12., 273., 376., 100.)),
-            ],
-        ),
-        (
-            1.5,
-            &[
-                (0, (0., 0., 600., 450.)),
-                (1, (18., 18., 564., 32.)),
-                (2, (18., 57., 75., 45.)),
-                (3, (102., 57., 330., 45.)),
-                (4, (441., 57., 141., 45.)),
-                (5, (576., 9., 15., 15.)),
-                (6, (18., 110., 564., 322.)),
-                (7, (18., 110., 564., 150.)),
-            ],
-        ),
+    let cases = [
+        (1.0_f32, &[
+            (0, (0., 0., 400., 300.)), (1, (12., 12., 376., 21.)), (2, (12., 38., 50., 30.)),
+            (3, (68., 38., 220., 30.)), (4, (294., 38., 94., 30.)), (5, (384., 6., 10., 10.)),
+            (6, (12., 73., 376., 215.)), (7, (12., 73., 376., 100.)), (9, (12., 273., 376., 100.)),
+        ][..]),
+        (1.5, &[
+            (0, (0., 0., 600., 450.)), (1, (18., 18., 564., 32.)), (2, (18., 57., 75., 45.)),
+            (3, (102., 57., 330., 45.)), (4, (441., 57., 141., 45.)), (5, (576., 9., 15., 15.)),
+            (6, (18., 110., 564., 322.)), (7, (18., 110., 564., 150.)),
+        ][..]),
     ];
     for (scale, expected) in cases {
         let mut w = Win::open(400., 300., scale, flex_tree);
@@ -518,23 +500,18 @@ fn layout_style_matches_style_to_taffy_on_every_getter() {
             (t.scrollbar_width().to_bits(), t.flex_grow().to_bits(), t.flex_shrink().to_bits()),
             "{label}"
         );
-        assert_eq!(
-            (
-                c.grid_auto_rows().count(),
-                c.grid_auto_columns().count(),
-                c.grid_template_areas().map(Iterator::count),
-                c.grid_template_column_names().map(Iterator::count),
-                c.grid_template_row_names().map(Iterator::count),
-            ),
-            (
-                t.grid_auto_rows().count(),
-                t.grid_auto_columns().count(),
-                t.grid_template_areas().map(Iterator::count),
-                t.grid_template_column_names().map(Iterator::count),
-                t.grid_template_row_names().map(Iterator::count),
-            ),
-            "{label}"
-        );
+        macro_rules! grid_counts {
+            ($s:expr) => {
+                (
+                    $s.grid_auto_rows().count(),
+                    $s.grid_auto_columns().count(),
+                    $s.grid_template_areas().map(Iterator::count),
+                    $s.grid_template_column_names().map(Iterator::count),
+                    $s.grid_template_row_names().map(Iterator::count),
+                )
+            };
+        }
+        assert_eq!(grid_counts!(c), grid_counts!(t), "{label}");
         assert_eq!(
             collect_tracks(c.grid_template_rows()),
             collect_tracks(t.grid_template_rows()),
@@ -574,31 +551,16 @@ fn layout_style_matches_style_to_taffy_on_every_getter() {
         _ => DefiniteLength::Fraction((r.below(10) as f32) * 0.1),
     };
     let rand_len = |r: &mut Rng| if r.below(3) == 0 { Length::Auto } else { Length::Definite(rand_def(r)) };
+    #[rustfmt::skip]
     const OVS: [Overflow; 3] = [Overflow::Visible, Overflow::Hidden, Overflow::Scroll];
-    const AIS: [Option<AlignItems>; 6] = [
-        None,
-        Some(AlignItems::FlexStart),
-        Some(AlignItems::FlexEnd),
-        Some(AlignItems::Center),
-        Some(AlignItems::Baseline),
-        Some(AlignItems::Stretch),
-    ];
-    const ACS: [Option<AlignContent>; 6] = [
-        None,
-        Some(AlignContent::Start),
-        Some(AlignContent::Center),
-        Some(AlignContent::SpaceBetween),
-        Some(AlignContent::SpaceAround),
-        Some(AlignContent::Stretch),
-    ];
-    const JCS: [Option<JustifyContent>; 6] = [
-        None,
-        Some(JustifyContent::Start),
-        Some(JustifyContent::End),
-        Some(JustifyContent::Center),
-        Some(JustifyContent::SpaceBetween),
-        Some(JustifyContent::SpaceEvenly),
-    ];
+    #[rustfmt::skip]
+    const AIS: [Option<AlignItems>; 6] = [None, Some(AlignItems::FlexStart), Some(AlignItems::FlexEnd), Some(AlignItems::Center), Some(AlignItems::Baseline), Some(AlignItems::Stretch)];
+    #[rustfmt::skip]
+    const ACS: [Option<AlignContent>; 6] = [None, Some(AlignContent::Start), Some(AlignContent::Center), Some(AlignContent::SpaceBetween), Some(AlignContent::SpaceAround), Some(AlignContent::Stretch)];
+    #[rustfmt::skip]
+    const JCS: [Option<JustifyContent>; 6] = [None, Some(JustifyContent::Start), Some(JustifyContent::End), Some(JustifyContent::Center), Some(JustifyContent::SpaceBetween), Some(JustifyContent::SpaceEvenly)];
+    #[rustfmt::skip]
+    const FDS: [FlexDirection; 4] = [FlexDirection::Row, FlexDirection::Column, FlexDirection::RowReverse, FlexDirection::ColumnReverse];
 
     for ix in 0..48 {
         let s = Style {
@@ -619,15 +581,7 @@ fn layout_style_matches_style_to_taffy_on_every_getter() {
             align_content: pick(&mut rng, &ACS),
             justify_content: pick(&mut rng, &JCS),
             gap: size(rand_def(&mut rng), rand_def(&mut rng)),
-            flex_direction: pick(
-                &mut rng,
-                &[
-                    FlexDirection::Row,
-                    FlexDirection::Column,
-                    FlexDirection::RowReverse,
-                    FlexDirection::ColumnReverse,
-                ],
-            ),
+            flex_direction: pick(&mut rng, &FDS),
             flex_wrap: pick(&mut rng, &[FlexWrap::NoWrap, FlexWrap::Wrap, FlexWrap::WrapReverse]),
             flex_basis: rand_len(&mut rng),
             flex_grow: rng.below(4) as f32,

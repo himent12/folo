@@ -39,9 +39,9 @@ enum UserEvent {
     Wake,
 }
 
-/// Whether `FOLO_UI_OFFSCREEN=1` is set.
-pub fn offscreen_requested() -> bool {
-    std::env::var_os("FOLO_UI_OFFSCREEN").is_some_and(|v| v == "1")
+crate::impl_fns! {
+    /// Whether `FOLO_UI_OFFSCREEN=1` is set.
+    pub fn offscreen_requested() -> bool => std::env::var_os("FOLO_UI_OFFSCREEN").is_some_and(|v| v == "1");
 }
 
 /// The winit dispatcher. Main-thread runnables run when the loop calls `drain_main`.
@@ -65,9 +65,7 @@ impl WinitDispatcher {
 
 impl PlatformDispatcher for WinitDispatcher {
     impl_dispatcher_core!(self => self.core);
-    fn dispatch_on_main_thread(&self, runnable: Runnable) {
-        self.main.push(runnable, || (self.waker)());
-    }
+    crate::impl_fns! { fn dispatch_on_main_thread(&self, runnable: Runnable) => self.main.push(runnable, || (self.waker)()); }
 }
 
 /// A monitor, as the app sees it.
@@ -91,9 +89,7 @@ impl WinitDisplay {
     }
 }
 
-fn display_uuid(name: Option<&str>, x: i32, y: i32) -> Uuid {
-    Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("{}@{x},{y}", name.unwrap_or("display")).as_bytes())
-}
+crate::impl_fns! { fn display_uuid(name: Option<&str>, x: i32, y: i32) -> Uuid => Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("{}@{x},{y}", name.unwrap_or("display")).as_bytes()); }
 
 #[rustfmt::skip]
 impl PlatformDisplay for WinitDisplay {
@@ -103,9 +99,7 @@ impl PlatformDisplay for WinitDisplay {
 }
 
 impl fmt::Debug for WinitDisplay {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WinitDisplay").field("id", &self.id).field("bounds", &self.bounds).finish()
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.debug_struct("WinitDisplay").field("id", &self.id).field("bounds", &self.bounds).finish(); }
 }
 
 #[derive(Default)]
@@ -228,19 +222,17 @@ struct Shared {
 
 struct LoopGuard<'a>(&'a Shared, *const ActiveEventLoop);
 impl Drop for LoopGuard<'_> {
-    fn drop(&mut self) {
-        self.0.active_loop.set(self.1);
-    }
+    crate::impl_fns! { fn drop(&mut self) => self.0.active_loop.set(self.1); }
 }
 
 impl Shared {
-    fn enter<'a>(&'a self, event_loop: &'a ActiveEventLoop) -> LoopGuard<'a> {
-        LoopGuard(self, self.active_loop.replace(event_loop as *const ActiveEventLoop))
-    }
-    fn with_loop<R>(&self, f: impl FnOnce(&ActiveEventLoop) -> R) -> Option<R> {
-        let el = self.active_loop.get();
-        // SAFETY: `enter` installs `&ActiveEventLoop` only while the winit callback is on the stack.
-        (!el.is_null()).then(|| f(unsafe { &*el }))
+    crate::impl_fns! {
+        fn enter<'a>(&'a self, event_loop: &'a ActiveEventLoop) -> LoopGuard<'a> => LoopGuard(self, self.active_loop.replace(event_loop as *const ActiveEventLoop));
+        fn with_loop<R>(&self, f: impl FnOnce(&ActiveEventLoop) -> R) -> Option<R> => {
+            let el = self.active_loop.get();
+            // SAFETY: `enter` installs `&ActiveEventLoop` only while the winit callback is on the stack.
+            (!el.is_null()).then(|| f(unsafe { &*el }))
+        };
     }
     fn live_windows(&self) -> Vec<Rc<window::WindowInner>> {
         let mut windows = self.windows.borrow_mut();
@@ -288,18 +280,20 @@ impl WinitPlatform {
         })
     }
 
-    /// The concrete dispatcher (for `drain_main` in tests and tools).
-    pub fn winit_dispatcher(&self) -> Arc<WinitDispatcher> {
-        self.shared.dispatcher.clone()
+    crate::impl_fns! {
+        /// The concrete dispatcher (for `drain_main` in tests and tools).
+        pub fn winit_dispatcher(&self) -> Arc<WinitDispatcher> => self.shared.dispatcher.clone();
     }
 }
 
 impl Platform for WinitPlatform {
-    fn dispatcher(&self) -> Arc<dyn PlatformDispatcher> {
-        self.shared.dispatcher.clone()
-    }
-    fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
-        self.text_system.clone()
+    crate::impl_fns! {
+        fn dispatcher(&self) -> Arc<dyn PlatformDispatcher> => self.shared.dispatcher.clone();
+        fn text_system(&self) -> Arc<dyn PlatformTextSystem> => self.text_system.clone();
+        fn quit(&self) => { self.shared.quit.set(true); self.shared.with_loop(|el| el.exit()); };
+        fn set_cursor_style(&self, style: CursorStyle) => { self.shared.cursor.set(style); self.shared.live_windows().into_iter().for_each(|w| w.apply_cursor(style)); };
+        fn write_to_clipboard(&self, item: ClipboardItem) => self.shared.clipboard.borrow_mut().write(item);
+        fn read_from_clipboard(&self) -> Option<ClipboardItem> => self.shared.clipboard.borrow_mut().read();
     }
     impl_service_forwarding!(self => self.services);
 
@@ -314,11 +308,6 @@ impl Platform for WinitPlatform {
             log_error(&format!("winit event loop: {error}"));
         }
         self.shared.dispatcher.shut_down();
-    }
-
-    fn quit(&self) {
-        self.shared.quit.set(true);
-        self.shared.with_loop(|el| el.exit());
     }
 
     fn activate(&self, _: bool) {
@@ -392,15 +381,6 @@ impl Platform for WinitPlatform {
             .or_else(|| self.shared.live_windows().first().and_then(|w| w.window.theme()));
         window::appearance(theme)
     }
-
-    fn set_cursor_style(&self, style: CursorStyle) {
-        self.shared.cursor.set(style);
-        self.shared.live_windows().into_iter().for_each(|w| w.apply_cursor(style));
-    }
-    #[rustfmt::skip]
-    fn write_to_clipboard(&self, item: ClipboardItem) { self.shared.clipboard.borrow_mut().write(item); }
-    #[rustfmt::skip]
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> { self.shared.clipboard.borrow_mut().read() }
 }
 
 struct LoopHandler {
@@ -409,22 +389,10 @@ struct LoopHandler {
 }
 
 impl ApplicationHandler<UserEvent> for LoopHandler {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let _guard = self.shared.enter(event_loop);
-        if let Some(cb) = self.on_finish_launching.take() {
-            cb();
-        }
-    }
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, UserEvent::Wake: UserEvent) {
-        let _guard = self.shared.enter(event_loop);
-        self.shared.dispatcher.drain_main();
-    }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let _guard = self.shared.enter(event_loop);
-        let window = self.shared.windows.borrow().get(&id).and_then(Weak::upgrade);
-        if let Some(window) = window {
-            window.handle_event(event);
-        }
+    crate::impl_fns! {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) => { let _guard = self.shared.enter(event_loop); if let Some(cb) = self.on_finish_launching.take() { cb(); } };
+        fn user_event(&mut self, event_loop: &ActiveEventLoop, UserEvent::Wake: UserEvent) => { let _guard = self.shared.enter(event_loop); self.shared.dispatcher.drain_main(); };
+        fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) => { let _guard = self.shared.enter(event_loop); let window = self.shared.windows.borrow().get(&id).and_then(Weak::upgrade); if let Some(window) = window { window.handle_event(event); } };
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let _guard = self.shared.enter(event_loop);

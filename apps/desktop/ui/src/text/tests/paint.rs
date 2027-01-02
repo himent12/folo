@@ -28,14 +28,12 @@ impl GlyphPainter for Recorder {
     fn paint_background(&mut self, b: Bounds<Pixels>, c: Hsla) { self.bgs.push((b, c)); }
 }
 
-fn everywhere() -> Bounds<Pixels> {
-    Bounds::new(point(px(-1000.), px(-1000.)), size(px(4000.), px(4000.)))
-}
-fn near(a: f32, b: f32) -> bool {
-    (a - b).abs() < 1e-3
-}
-fn dec(len: u32, color: Hsla, bg: Option<Hsla>) -> DecorationRun {
-    DecorationRun { len, color, background_color: bg, underline: None, strikethrough: None }
+crate::impl_fns! {
+    fn everywhere() -> Bounds<Pixels> => Bounds::new(point(px(-1000.), px(-1000.)), size(px(4000.), px(4000.)));
+    fn near(a: f32, b: f32) -> bool => (a - b).abs() < 1e-3;
+    fn dec(len: u32, color: Hsla, bg: Option<Hsla>) -> DecorationRun => DecorationRun { len, color, background_color: bg, underline: None, strikethrough: None };
+    fn paint_def(layout: &LineLayout, decs: &[DecorationRun], window: &WindowTextSystem, bg: bool) -> Recorder => paint_rec(layout, decs, &[], TextAlign::Left, None, window, bg);
+    fn paint_wrapped(line: &crate::WrappedLine, align: TextAlign, align_w: Option<Pixels>, window: &WindowTextSystem, bg: bool) -> Recorder => paint_rec(&line.layout.unwrapped_layout, &line.decoration_runs, &line.layout.wrap_boundaries, align, align_w, window, bg);
 }
 
 fn paint_rec(
@@ -127,7 +125,7 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
     assert_eq!(rec.glyphs.iter().map(|g| g.2).collect::<String>(), "abcd");
 
     let empty = LineLayout { font_size: px(16.), ..Default::default() };
-    assert!(paint_rec(&empty, &[], &[], TextAlign::Left, None, &window, false).glyphs.is_empty());
+    assert!(paint_def(&empty, &[], &window, false).glyphs.is_empty());
     assert_eq!(
         shape_and_paint(
             &window,
@@ -200,8 +198,7 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
     let fid = window.resolve_font(&dummy_font()).0;
     let layout =
         mock_layout(30., 12.8, 3.2, 5, &[(fid, &[('a' as u32, 0., 0, false), ('a' as u32, 10., 1, true)])]);
-    let rec =
-        paint_rec(&layout, &[dec(5, Hsla::default(), None)], &[], TextAlign::Left, None, &window, false);
+    let rec = paint_def(&layout, &[dec(5, Hsla::default(), None)], &window, false);
     assert!(
         rec.glyphs.len() == 1
             && rec.emojis.len() == 1
@@ -263,14 +260,10 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
         mock_layout(30., 12., 4., 6, &[(0, &[(3, 0., 4, false), (1, 10., 0, false), (2, 20., 2, false)])]);
     let decs = [dec(4, red, Some(green)), dec(2, blue, None)];
     assert_eq!(
-        paint_rec(&layout, &decs, &[], TextAlign::Left, None, &window, false)
-            .glyphs
-            .iter()
-            .map(|g| g.3)
-            .collect::<Vec<_>>(),
+        paint_def(&layout, &decs, &window, false).glyphs.iter().map(|g| g.3).collect::<Vec<_>>(),
         [blue, red, red]
     );
-    let bgs: Vec<_> = paint_rec(&layout, &decs, &[], TextAlign::Left, None, &window, true)
+    let bgs: Vec<_> = paint_def(&layout, &decs, &window, true)
         .bgs
         .into_iter()
         .map(|(b, c)| (b.origin.x, b.size.width, c))
@@ -280,16 +273,7 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
     let mut r1 = run(2, crate::white());
     (r1.background_color, r1.underline) = (Some(blue), Some(UnderlineStyle { color: Some(blue), ..ul }));
     let single = &window.shape_text("ab".into(), px(16.), &[r1], None, None).unwrap()[0];
-    let (b, _) = paint_rec(
-        &single.layout.unwrapped_layout,
-        &single.decoration_runs,
-        &single.layout.wrap_boundaries,
-        TextAlign::Right,
-        Some(px(100.)),
-        &window,
-        true,
-    )
-    .bgs[0];
+    let (b, _) = paint_wrapped(single, TextAlign::Right, Some(px(100.)), &window, true).bgs[0];
     assert!((b.origin.x.0 - 80.8).abs() < 0.05 && (b.size.width.0 - 19.2).abs() < 0.05);
 
     let mut r2 = run(11, crate::white());
@@ -299,15 +283,7 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
         Some(StrikethroughStyle { color: Some(blue), ..st }),
     );
     let wrapped = &window.shape_text("aa bbb cccc".into(), px(16.), &[r2], Some(px(72.)), None).unwrap()[0];
-    let fg = paint_rec(
-        &wrapped.layout.unwrapped_layout,
-        &wrapped.decoration_runs,
-        &wrapped.layout.wrap_boundaries,
-        TextAlign::Right,
-        Some(px(100.)),
-        &window,
-        false,
-    );
+    let fg = paint_wrapped(wrapped, TextAlign::Right, Some(px(100.)), &window, false);
     assert_eq!((fg.underlines.len(), fg.strikes.len()), (2, 2));
     assert!((fg.underlines[0].0 - 32.8).abs() < 0.05 && (fg.underlines[0].2 - 67.2).abs() < 0.05);
     assert!((fg.underlines[1].0 - 61.6).abs() < 0.05 && (fg.underlines[1].2 - 38.4).abs() < 0.05);

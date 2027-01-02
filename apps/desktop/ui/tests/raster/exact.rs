@@ -11,9 +11,11 @@ const H: u32 = 96;
 fn full() -> Bounds<ScaledPixels> {
     rect(0., 0., W as f32, H as f32)
 }
-
 fn quad(b: Bounds<ScaledPixels>, bg: impl Into<Background>) -> Quad {
     plain_quad(b, full(), bg)
+}
+fn ch(p: u32) -> [i32; 3] {
+    [(p >> 16 & 0xff) as i32, (p >> 8 & 0xff) as i32, (p & 0xff) as i32]
 }
 
 fn render(prims: impl IntoIterator<Item = Primitive>, blend: GlyphBlend) -> Framebuffer {
@@ -21,9 +23,8 @@ fn render(prims: impl IntoIterator<Item = Primitive>, blend: GlyphBlend) -> Fram
     Renderer::with_threads(1).render(&scene_of(prims), blend, &mut fb);
     fb
 }
-
-fn ch(p: u32) -> [i32; 3] {
-    [(p >> 16 & 0xff) as i32, (p >> 8 & 0xff) as i32, (p & 0xff) as i32]
+fn render_id(prims: impl IntoIterator<Item = Primitive>) -> Framebuffer {
+    render(prims, GlyphBlend::IDENTITY)
 }
 
 fn near(p: u32, want: [f32; 3], what: &str) {
@@ -33,10 +34,16 @@ fn near(p: u32, want: [f32; 3], what: &str) {
     }
 }
 
-fn img_prim(bounds: Bounds<ScaledPixels>, image: Arc<RenderImage>, r: f32, opacity: f32) -> Primitive {
+fn img_prim_clip(
+    bounds: Bounds<ScaledPixels>,
+    clip: Bounds<ScaledPixels>,
+    image: Arc<RenderImage>,
+    r: f32,
+    opacity: f32,
+) -> Primitive {
     Primitive::Image(Image {
         bounds,
-        clip: full(),
+        clip,
         corner_radii: Corners::all(sp(r)),
         image,
         frame: 0,
@@ -44,21 +51,23 @@ fn img_prim(bounds: Bounds<ScaledPixels>, image: Arc<RenderImage>, r: f32, opaci
         opacity,
     })
 }
+fn img_prim(bounds: Bounds<ScaledPixels>, image: Arc<RenderImage>, r: f32, opacity: f32) -> Primitive {
+    img_prim_clip(bounds, full(), image, r, opacity)
+}
 
 #[test]
 fn missing_image_frame_is_transparent_during_job_selection() {
     let mut prim = img_prim(full(), image(&mut Rng::new(8), 16, 16, false), 0., 1.);
     let Primitive::Image(sprite) = &mut prim else { unreachable!() };
     sprite.frame = 1;
-    let bg = Primitive::Quad(quad(full(), rgb(0x336699)));
-    let fb = render([bg, prim], GlyphBlend::IDENTITY);
+    let fb = render_id([Primitive::Quad(quad(full(), rgb(0x336699))), prim]);
     assert!(fb.pixels.iter().all(|&value| value == 0x336699));
 }
 
 #[test]
 fn quads_edges_circles_borders_and_clips() {
     // Integer-aligned opaque quad & top-left clip rule & offscreen cull.
-    let fb = render([Primitive::Quad(quad(rect(10., 20., 30., 15.), rgb(0x336699)))], GlyphBlend::IDENTITY);
+    let fb = render_id([Primitive::Quad(quad(rect(10., 20., 30., 15.), rgb(0x336699)))]);
     for y in 0..H {
         for x in 0..W {
             assert_eq!(
@@ -69,28 +78,28 @@ fn quads_edges_circles_borders_and_clips() {
     }
     let mut clipped = quad(full(), white());
     clipped.clip = rect(10.5, 20., 10., 5.25);
-    let fb = render([Primitive::Quad(clipped)], GlyphBlend::IDENTITY);
+    let fb = render_id([Primitive::Quad(clipped)]);
     for y in 0..H {
         for x in 0..W {
             assert_eq!(fb.pixel(x, y) != 0, (10..=19).contains(&x) && (20..=24).contains(&y));
         }
     }
     assert!(
-        render([Primitive::Quad(quad(rect(-500., -500., 100., 100.), white()))], GlyphBlend::IDENTITY)
+        render_id([Primitive::Quad(quad(rect(-500., -500., 100., 100.), white()))])
             .pixels
             .iter()
             .all(|&p| p == 0)
     );
 
     // Half-pixel centres & edge coverage.
-    let fb = render([Primitive::Quad(quad(rect(10.5, 10.5, 10., 10.), white()))], GlyphBlend::IDENTITY);
+    let fb = render_id([Primitive::Quad(quad(rect(10.5, 10.5, 10., 10.), white()))]);
     assert_eq!(
         (fb.pixel(10, 10), fb.pixel(19, 19), fb.pixel(20, 15), fb.pixel(9, 15)),
         (0xffffff, 0xffffff, 0, 0)
     );
     let mut q = quad(rect(10.25, 10., 40., 30.), white());
     (q.border_widths, q.border_color) = (Edges::all(sp(1.)), white());
-    let fb = render([Primitive::Quad(q)], GlyphBlend::IDENTITY);
+    let fb = render_id([Primitive::Quad(q)]);
     near(fb.pixel(10, 25), [255. * 0.75; 3], "left");
     near(fb.pixel(11, 25), [255.; 3], "inside");
     near(fb.pixel(49, 25), [255.; 3], "right");
@@ -99,7 +108,7 @@ fn quads_edges_circles_borders_and_clips() {
     // Circle coverage equals pi*r^2; bordered rounded quad outer/border/inner/corner edges.
     let mut c = quad(rect(20., 10., 60., 60.), white());
     c.corner_radii = Corners::all(sp(30.));
-    let fb = render([Primitive::Quad(c)], GlyphBlend::IDENTITY);
+    let fb = render_id([Primitive::Quad(c)]);
     let sum: f64 = fb.pixels.iter().map(|&p| (p & 0xff) as f64 / 255.).sum();
     let area = std::f64::consts::PI * 900.;
     assert!((sum - area).abs() / area < 0.002);
@@ -108,7 +117,7 @@ fn quads_edges_circles_borders_and_clips() {
     let mut rq = quad(rect(10.25, 10., 40., 30.), rgb(0x0000ff));
     (rq.border_widths, rq.border_color, rq.corner_radii) =
         (Edges::all(sp(2.)), rgb(0xff0000).into(), Corners::all(sp(8.)));
-    let fb = render([Primitive::Quad(rq)], GlyphBlend::IDENTITY);
+    let fb = render_id([Primitive::Quad(rq)]);
     near(fb.pixel(10, 25), [255. * 0.75, 0., 0.], "outer");
     near(fb.pixel(11, 25), [255., 0., 0.], "border");
     near(fb.pixel(12, 25), [255. * 0.25, 0., 255. * 0.75], "inner");
@@ -153,13 +162,10 @@ fn blending_gradients_glyphs_svg_and_images() {
         (0x123456, 0xabcdef, 0.1),
         (0xffffff, 0, 0.35),
     ] {
-        let fb = render(
-            [
-                Primitive::Quad(quad(full(), rgb(base))),
-                Primitive::Quad(quad(rect(0., 0., 8., 8.), Hsla { a, ..rgb(over).into() })),
-            ],
-            GlyphBlend::IDENTITY,
-        );
+        let fb = render_id([
+            Primitive::Quad(quad(full(), rgb(base))),
+            Primitive::Quad(quad(rect(0., 0., 8., 8.), Hsla { a, ..rgb(over).into() })),
+        ]);
         let (b, o, got) = (ch(base), ch(over), ch(fb.pixel(1, 1)));
         for i in 0..3 {
             assert_eq!(got[i], (o[i] as f32 * a + b[i] as f32 * (1. - a) + 0.5).floor() as i32);
@@ -172,7 +178,7 @@ fn blending_gradients_glyphs_svg_and_images() {
         let g =
             linear_gradient(90., linear_color_stop(rgb(0xff0000), 0.), linear_color_stop(rgb(0x0000ff), 1.))
                 .color_space(space);
-        let fb = render([Primitive::Quad(quad(rect(0., 0., 101., 20.), g))], GlyphBlend::IDENTITY);
+        let fb = render_id([Primitive::Quad(quad(rect(0., 0., 101., 20.), g))]);
         for x in [0u32, 50, 100] {
             let t = (x as f32 + 0.5) / 101.;
             let want = match space {
@@ -195,7 +201,7 @@ fn blending_gradients_glyphs_svg_and_images() {
             kind: SpriteKind::Glyph,
         })
     };
-    let fb = render([sprite(white())], GlyphBlend::IDENTITY);
+    let fb = render_id([sprite(white())]);
     for (i, &v) in values.iter().enumerate() {
         assert_eq!(ch(fb.pixel(4 + i as u32, 4))[0], v as i32);
     }
@@ -235,7 +241,7 @@ fn blending_gradients_glyphs_svg_and_images() {
     }
 
     let img = image(&mut rng, 20, 10, false);
-    let fb = render([img_prim(rect(30., 40., 20., 10.), img.clone(), 0., 1.)], GlyphBlend::IDENTITY);
+    let fb = render_id([img_prim(rect(30., 40., 20., 10.), img.clone(), 0., 1.)]);
     let bytes = img.as_bytes(0).unwrap();
     for y in 0..10u32 {
         for x in 0..20u32 {
@@ -249,7 +255,7 @@ fn blending_gradients_glyphs_svg_and_images() {
 
     let rimg = image(&mut rng, 40, 30, false);
     let (ox, oy, w, h, r, op) = (10.0f32, 12.0f32, 40.0f32, 30.0f32, 8.0f32, 0.75f32);
-    let fb = render([img_prim(rect(ox, oy, w, h), rimg.clone(), r, op)], GlyphBlend::IDENTITY);
+    let fb = render_id([img_prim(rect(ox, oy, w, h), rimg.clone(), r, op)]);
     let bytes = rimg.as_bytes(0).unwrap();
     for y in 0..30u32 {
         for x in 0..40u32 {
@@ -281,19 +287,8 @@ fn blending_gradients_glyphs_svg_and_images() {
         (rect(-100., -100., 3_000., 3_000.), rect(85., 14., 40., 44.), 85, 14, 40, 44),
         (rect(0.125, 0.25, 3_000., 2_000.), rect(18., 22., 48., 36.), 18, 22, 48, 36),
     ] {
-        let full_s = scene_of([img_prim(bounds, big_img.clone(), 0., 1.)]);
-        let (mut rf, mut fbf) = (Renderer::with_threads(1), Framebuffer::new(W, H));
-        rf.render(&full_s, GlyphBlend::IDENTITY, &mut fbf);
-
-        let clipped = scene_of([Primitive::Image(Image {
-            bounds,
-            clip,
-            corner_radii: Corners::default(),
-            image: big_img.clone(),
-            frame: 0,
-            grayscale: false,
-            opacity: 1.,
-        })]);
+        let fbf = render_id([img_prim(bounds, big_img.clone(), 0., 1.)]);
+        let clipped = scene_of([img_prim_clip(bounds, clip, big_img.clone(), 0., 1.)]);
         let (mut rc, mut fbc) = (Renderer::with_threads(1), Framebuffer::new(W, H));
         rc.render(&clipped, GlyphBlend::IDENTITY, &mut fbc);
         assert!(rc.cache_bytes() < (cw * ch * 4 + 4096) as usize);

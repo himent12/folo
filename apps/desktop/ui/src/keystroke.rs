@@ -38,9 +38,7 @@ pub struct InvalidKeystrokeError {
 
 impl Error for InvalidKeystrokeError {}
 impl Display for InvalidKeystrokeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Invalid keystroke \"{}\". {}", self.keystroke, KEYSTROKE_PARSE_EXPECTED_MESSAGE)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => write!(f, "Invalid keystroke \"{}\". {}", self.keystroke, KEYSTROKE_PARSE_EXPECTED_MESSAGE); }
 }
 
 /// Sentence explaining what keystroke parser expects, starting with "Expected ...".
@@ -127,13 +125,10 @@ impl Keystroke {
         Ok(Keystroke { modifiers, key, key_char })
     }
 
-    /// Produces a representation of this keystroke that [`Keystroke::parse`] understands.
-    pub fn unparse(&self) -> String {
-        unparse(&self.modifiers, &self.key)
-    }
-
-    fn has_non_shift_modifier(&self) -> bool {
-        self.modifiers.platform || self.modifiers.control || self.modifiers.function || self.modifiers.alt
+    crate::impl_fns! {
+        /// Produces a representation of this keystroke that [`Keystroke::parse`] understands.
+        pub fn unparse(&self) -> String => unparse(&self.modifiers, &self.key);
+        fn has_non_shift_modifier(&self) -> bool => self.modifiers.platform || self.modifiers.control || self.modifiers.function || self.modifiers.alt;
     }
 
     /// Returns true if this keystroke left the IME system in an incomplete state.
@@ -208,16 +203,10 @@ fn is_printable_key(key: &str) -> bool {
 }
 
 impl Display for Keystroke {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        display_modifiers(&self.modifiers, f)?;
-        display_key(&self.key, f)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => { display_modifiers(&self.modifiers, f)?; display_key(&self.key, f) }; }
 }
 impl Display for KeybindingKeystroke {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        display_modifiers(self.modifiers(), f)?;
-        display_key(self.key(), f)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => { display_modifiers(self.modifiers(), f)?; display_key(self.key(), f) }; }
 }
 
 /// The state of the modifier keys at some point in time.
@@ -311,14 +300,10 @@ pub struct Capslock {
 }
 
 impl AsKeystroke for Keystroke {
-    fn as_keystroke(&self) -> &Keystroke {
-        self
-    }
+    crate::impl_fns! { fn as_keystroke(&self) -> &Keystroke => self; }
 }
 impl AsKeystroke for KeybindingKeystroke {
-    fn as_keystroke(&self) -> &Keystroke {
-        &self.inner
-    }
+    crate::impl_fns! { fn as_keystroke(&self) -> &Keystroke => &self.inner; }
 }
 
 fn display_modifiers(m: &Modifiers, f: &mut fmt::Formatter<'_>) -> fmt::Result {
