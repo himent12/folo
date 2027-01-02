@@ -175,37 +175,35 @@ impl TrainConfig {
             !(self.v2_sta_rich == Some(true) && self.v2_vit_backbone.is_none() && !self.transfer),
             "v2_sta_rich requires v2_vit_backbone"
         );
-        if let Some(cnx) = &self.v2_convnext_backbone {
-            check!(
-                folo_nn::io::VALID_CONVNEXT_BACKBONES.contains(&cnx.as_str()),
-                "v2_convnext_backbone: unknown `{cnx}` (expected {})",
-                folo_nn::io::VALID_CONVNEXT_BACKBONES.join(", ")
-            );
+        if self.v2_convnext_backbone.is_some() {
             check!(
                 self.v2_vit_backbone.is_none() && self.v2_sta_rich != Some(true),
                 "v2_convnext_backbone cannot be combined with v2_vit_backbone or v2_sta_rich"
             );
-            check!(
-                self.v2_wide_p5 != Some(true)
-                    && self.v2_spatial_pe != Some(true)
-                    && self.v2_area_attn != Some(true)
-                    && self.v2_aifi_layers.unwrap_or(0) == 0,
-                "v2_convnext_backbone cannot be combined with CNN backbone extensions (v2_wide_p5, v2_spatial_pe, v2_area_attn, v2_aifi_layers)"
-            );
         }
-        if let Some(vit) = &self.v2_vit_backbone {
-            check!(
-                folo_nn::io::VALID_VIT_BACKBONES.contains(&vit.as_str()),
-                "v2_vit_backbone: unknown `{vit}` (expected {})",
-                folo_nn::io::VALID_VIT_BACKBONES.join(", ")
-            );
-            check!(
-                self.v2_wide_p5 != Some(true)
-                    && self.v2_spatial_pe != Some(true)
-                    && self.v2_area_attn != Some(true)
-                    && self.v2_aifi_layers.unwrap_or(0) == 0,
-                "v2_vit_backbone cannot be combined with CNN backbone extensions (v2_wide_p5, v2_spatial_pe, v2_area_attn, v2_aifi_layers)"
-            );
+        let has_cnn_ext = self.v2_wide_p5 == Some(true)
+            || self.v2_spatial_pe == Some(true)
+            || self.v2_area_attn == Some(true)
+            || self.v2_aifi_layers.unwrap_or(0) > 0;
+        for (field, opt, valid) in [
+            (
+                "v2_convnext_backbone",
+                &self.v2_convnext_backbone,
+                folo_nn::io::VALID_CONVNEXT_BACKBONES.as_slice(),
+            ),
+            ("v2_vit_backbone", &self.v2_vit_backbone, folo_nn::io::VALID_VIT_BACKBONES.as_slice()),
+        ] {
+            if let Some(name) = opt {
+                check!(
+                    valid.contains(&name.as_str()),
+                    "{field}: unknown `{name}` (expected {})",
+                    valid.join(", ")
+                );
+                check!(
+                    !has_cnn_ext,
+                    "{field} cannot be combined with CNN backbone extensions (v2_wide_p5, v2_spatial_pe, v2_area_attn, v2_aifi_layers)"
+                );
+            }
         }
         if let Some(beta2) = m.normuon_beta2 {
             folo_nn::optim::NorMuonConfig::new(beta2)

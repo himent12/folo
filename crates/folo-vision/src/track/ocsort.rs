@@ -186,57 +186,13 @@ pub(super) struct OcCore<F: BoxFilter> {
     camera: CameraMotion,
 }
 
-impl Default for OcSortTracker {
-    fn default() -> Self {
-        OcSortTracker::new(OcSortConfig::default()).expect("default OcSortConfig is valid")
-    }
-}
-
-impl OcSortTracker {
-    /// Create a new tracker with validated [`OcSortConfig`].
-    pub fn new(cfg: OcSortConfig) -> Result<Self> {
-        cfg.validate()?;
-        Ok(OcSortTracker { core: OcCore::new(cfg) })
-    }
-
-    /// The tracker's configuration.
-    pub fn config(&self) -> &OcSortConfig {
-        &self.core.cfg
-    }
-
-    /// Whether [`FrameContext::with_image`] would change the result.
-    pub fn uses_pixels(&self) -> bool {
-        self.core.cfg.uses_pixels()
-    }
-
-    super::tracker_accessors!(core.store);
-
-    /// Clear all tracks and the last frame, and reset the frame and track ID counters.
-    pub fn reset(&mut self) {
-        self.core.reset();
-    }
-
-    /// Process one frame's detections without pixels, so without camera motion compensation.
-    pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> {
-        self.step(detections, &FrameContext::new())
-    }
-
-    /// Process one frame's detections and what else is known about the frame. Returns active confirmed tracks sorted
-    /// by ascending `track_id`. On an error the tracker is unchanged. Embeddings are not used.
-    pub fn update_with(
-        &mut self,
-        detections: &[Detection],
-        frame: &FrameContext<'_>,
-    ) -> Result<Vec<TrackedDetection>> {
-        frame.check(detections.len())?;
-        Ok(self.step(detections, frame))
-    }
-
-    fn step(&mut self, detections: &[Detection], frame: &FrameContext<'_>) -> Vec<TrackedDetection> {
-        self.core.step(detections.iter().enumerate().map(Candidate::<crate::Xyxy>::new), frame);
-        self.active_tracks()
-    }
-}
+super::impl_core_tracker!(
+    OcSortTracker,
+    OcSortConfig,
+    OcCore,
+    update_doc: "Process one frame's detections without pixels, so without camera motion compensation.",
+    update_with_doc: "Process one frame's detections and what else is known about the frame. Returns active confirmed tracks sorted by ascending `track_id`. On an error the tracker is unchanged. Embeddings are not used."
+);
 
 impl<F: BoxFilter + Warp> OcCore<F> {
     /// `cfg` must be valid.

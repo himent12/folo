@@ -235,6 +235,63 @@ macro_rules! tracker_accessors {
 }
 use tracker_accessors;
 
+/// Shared `Default` and public tracker wrapper methods over a `core` holding `(cfg, store, ...)`.
+macro_rules! impl_core_tracker {
+    ($tracker:ident, $cfg:ident, $core:ident, update_doc: $update_doc:literal, update_with_doc: $update_with_doc:literal) => {
+        impl Default for $tracker {
+            fn default() -> Self {
+                $tracker::new($cfg::default()).expect(concat!("default ", stringify!($cfg), " is valid"))
+            }
+        }
+
+        impl $tracker {
+            /// Create a new tracker with validated configuration.
+            pub fn new(cfg: $cfg) -> Result<Self> {
+                cfg.validate()?;
+                Ok($tracker { core: $core::new(cfg) })
+            }
+
+            /// The tracker's configuration.
+            pub fn config(&self) -> &$cfg {
+                &self.core.cfg
+            }
+
+            /// Whether [`FrameContext::with_image`] would change the result.
+            pub fn uses_pixels(&self) -> bool {
+                self.core.cfg.uses_pixels()
+            }
+
+            super::tracker_accessors!(core.store);
+
+            /// Clear all tracks and the last frame, and reset the frame and track ID counters.
+            pub fn reset(&mut self) {
+                self.core.reset();
+            }
+
+            #[doc = $update_doc]
+            pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> {
+                self.step(detections, &FrameContext::new())
+            }
+
+            #[doc = $update_with_doc]
+            pub fn update_with(
+                &mut self,
+                detections: &[Detection],
+                frame: &FrameContext<'_>,
+            ) -> Result<Vec<TrackedDetection>> {
+                frame.check(detections.len())?;
+                Ok(self.step(detections, frame))
+            }
+
+            fn step(&mut self, detections: &[Detection], frame: &FrameContext<'_>) -> Vec<TrackedDetection> {
+                self.core.step(detections.iter().enumerate().map(Candidate::<crate::Xyxy>::new), frame);
+                self.active_tracks()
+            }
+        }
+    };
+}
+use impl_core_tracker;
+
 /// Deterministic two-stage ByteTrack multi-object tracker.
 #[derive(Clone, Debug)]
 pub struct ByteTracker {

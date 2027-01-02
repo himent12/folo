@@ -72,6 +72,34 @@ fn test_boundary(epoch: u32, scaler: Option<String>) -> Boundary {
     }
 }
 
+fn two_ranks<A: Send, B: Send>(
+    stop: &Arc<AtomicBool>,
+    f0: impl FnOnce(Arc<LocalExchange>, Arc<AtomicBool>) -> A + Send,
+    f1: impl FnOnce(Arc<LocalExchange>, Arc<AtomicBool>) -> B + Send,
+) -> (A, B) {
+    let group = LocalExchange::group(2).unwrap();
+    std::thread::scope(|s| {
+        let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
+        let (st0, st1) = (stop.clone(), stop.clone());
+        let h0 = s.spawn(move || f0(ex0, st0));
+        let h1 = s.spawn(move || f1(ex1, st1));
+        (h0.join().unwrap(), h1.join().unwrap())
+    })
+}
+
+#[track_caller]
+fn assert_both_err<A: std::fmt::Debug, B: std::fmt::Debug>(
+    (r0, r1): (crate::Result<A>, crate::Result<B>),
+    needle: Option<(usize, &str)>,
+    tag: &str,
+) {
+    assert!(r0.is_err() && r1.is_err(), "{tag}: {r0:?} / {r1:?}");
+    if let Some((rank, want)) = needle {
+        let err = if rank == 0 { r0.unwrap_err() } else { r1.unwrap_err() };
+        assert!(err.to_string().contains(want), "{tag}: {err}");
+    }
+}
+
 fn expected_weighted_mean(block: Block, inputs: &[Vec<f32>]) -> Vec<f32> {
     let size = inputs.len();
     let len = inputs[0].len();
@@ -142,51 +170,42 @@ fn local_exchange_zero_weight_and_nonfinite_inputs() {
         // 1 image across 2 ranks -> rank 0 weight = 1.0, rank 1 weight = 0.0.
         let block = test_block(1, 0, 0, 1);
         assert_eq!((block.weight(0, 2), block.weight(1, 2)), (1.0, 0.0));
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h0 = s.spawn(move || {
+        let (v0, v1) = two_ranks(
+            &stop,
+            |ex, st| {
                 let mut v = [1.25_f32, -3.5, 0.0];
-                ex0.average(block, &mut v, &st0).unwrap();
+                ex.average(block, &mut v, &st).unwrap();
                 v
-            });
-            let h1 = s.spawn(move || {
+            },
+            |ex, st| {
                 let mut v = [999.0_f32, -42.0, 7.0];
-                ex1.average(block, &mut v, &st1).unwrap();
+                ex.average(block, &mut v, &st).unwrap();
                 v
-            });
-            assert_eq!(h0.join().unwrap(), [1.25, -3.5, 0.0]);
-            assert_eq!(h1.join().unwrap(), [1.25, -3.5, 0.0]);
-        });
+            },
+        );
+        assert_eq!((v0, v1), ([1.25, -3.5, 0.0], [1.25, -3.5, 0.0]));
 
         // +Inf and -Inf on a zero-weight rank are still rejected immediately without deadlock.
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-            let group = LocalExchange::group(2).unwrap();
-            std::thread::scope(|s| {
-                let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-                let (st0, st1) = (stop.clone(), stop.clone());
-                let h0 = s.spawn(move || ex0.average(block, &mut [1.0, 2.0], &st0));
-                let h1 = s.spawn(move || {
-                    ex1.wait_for_average_arrivals(1);
-                    ex1.average(block, &mut [bad, 2.0], &st1)
-                });
-                let (r0, r1) = (h0.join().unwrap(), h1.join().unwrap());
-                assert!(r0.is_err() && r1.is_err(), "expected error for {bad}: {r0:?} / {r1:?}");
-                assert!(r1.unwrap_err().to_string().contains("non-finite"));
-            });
+            let res = two_ranks(
+                &stop,
+                |ex, st| ex.average(block, &mut [1.0, 2.0], &st),
+                |ex, st| {
+                    ex.wait_for_average_arrivals(1);
+                    ex.average(block, &mut [bad, 2.0], &st)
+                },
+            );
+            assert_both_err(res, Some((1, "non-finite")), &format!("{bad}"));
         }
 
         // Zero images on an epoch boundary yields NaN weights and is rejected cleanly.
         let zero_block = test_block(1, 0, 0, 0);
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h0 = s.spawn(move || ex0.average(zero_block, &mut [1.0, 2.0], &st0));
-            let h1 = s.spawn(move || ex1.average(zero_block, &mut [3.0, 4.0], &st1));
-            assert!(h0.join().unwrap().is_err() && h1.join().unwrap().is_err());
-        });
+        let res = two_ranks(
+            &stop,
+            |ex, st| ex.average(zero_block, &mut [1.0, 2.0], &st),
+            |ex, st| ex.average(zero_block, &mut [3.0, 4.0], &st),
+        );
+        assert_both_err(res, None, "zero images");
     });
 }
 
@@ -273,25 +292,24 @@ fn local_exchange_peer_scalers_and_finish_broadcast() {
 fn local_exchange_block_and_length_mismatch_wakes_all_ranks_without_deadlock() {
     run_with_timeout(SYNC_TIMEOUT, "block_and_length_mismatch", || {
         let stop = Arc::new(AtomicBool::new(false));
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h0 = s.spawn(move || ex0.average(test_block(1, 0, 0, 6), &mut [1.0, 2.0], &st0));
-            let h1 = s.spawn(move || ex1.average(test_block(1, 0, 1, 6), &mut [3.0, 4.0], &st1));
-            let (r0, r1) = (h0.join().unwrap(), h1.join().unwrap());
-            assert!(r0.is_err() && r1.is_err(), "expected mismatch error on both ranks: {r0:?} / {r1:?}");
-            assert!(r0.unwrap_err().to_string().contains("mismatch"));
-        });
-
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h0 = s.spawn(move || ex0.average(test_block(1, 0, 0, 6), &mut [1.0, 2.0], &st0));
-            let h1 = s.spawn(move || ex1.average(test_block(1, 0, 0, 6), &mut [3.0, 4.0, 5.0], &st1));
-            assert!(h0.join().unwrap().is_err() && h1.join().unwrap().is_err());
-        });
+        assert_both_err(
+            two_ranks(
+                &stop,
+                |ex, st| ex.average(test_block(1, 0, 0, 6), &mut [1.0, 2.0], &st),
+                |ex, st| ex.average(test_block(1, 0, 1, 6), &mut [3.0, 4.0], &st),
+            ),
+            Some((0, "mismatch")),
+            "block mismatch",
+        );
+        assert_both_err(
+            two_ranks(
+                &stop,
+                |ex, st| ex.average(test_block(1, 0, 0, 6), &mut [1.0, 2.0], &st),
+                |ex, st| ex.average(test_block(1, 0, 0, 6), &mut [3.0, 4.0, 5.0], &st),
+            ),
+            None,
+            "length mismatch",
+        );
     });
 }
 
@@ -300,95 +318,90 @@ fn local_exchange_cross_collective_and_bidirectional_epoch_mismatches_never_dead
     run_with_timeout(SYNC_TIMEOUT, "cross_collective_and_epoch_mismatches", || {
         let stop = Arc::new(AtomicBool::new(false));
         let scaler_json = Some(GradScaler::new().to_json());
+        let avg = |ex: Arc<LocalExchange>, st: Arc<AtomicBool>| {
+            ex.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st)
+        };
 
         // 1a. Rank 0 waits in average(), then Rank 1 calls finish() -> both fail fast.
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h0 = s.spawn(move || ex0.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st0));
-            let h1 = s.spawn(move || {
-                ex1.wait_for_average_arrivals(1);
-                ex1.finish(&mut test_boundary(1, None), &st1)
-            });
-            let (r0, r1) = (h0.join().unwrap(), h1.join().unwrap());
-            assert!(r0.is_err() && r1.is_err(), "1a: {r0:?} / {r1:?}");
-            assert!(r1.unwrap_err().to_string().contains("collective mismatch"));
-        });
+        assert_both_err(
+            two_ranks(&stop, avg, |ex, st| {
+                ex.wait_for_average_arrivals(1);
+                ex.finish(&mut test_boundary(1, None), &st)
+            }),
+            Some((1, "collective mismatch")),
+            "1a",
+        );
 
         // 1b. Reverse arrival: Rank 1 waits in finish(), then Rank 0 calls average() -> both fail fast.
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h1 = s.spawn(move || ex1.finish(&mut test_boundary(1, None), &st1));
-            let h0 = s.spawn(move || {
-                ex0.wait_for_follower_finish(1, 1);
-                ex0.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st0)
-            });
-            let (r0, r1) = (h0.join().unwrap(), h1.join().unwrap());
-            assert!(r0.is_err() && r1.is_err(), "1b: {r0:?} / {r1:?}");
-            assert!(r0.unwrap_err().to_string().contains("collective mismatch"));
-        });
+        assert_both_err(
+            two_ranks(
+                &stop,
+                |ex, st| {
+                    ex.wait_for_follower_finish(1, 1);
+                    avg(ex, st)
+                },
+                |ex, st| ex.finish(&mut test_boundary(1, None), &st),
+            ),
+            Some((0, "collective mismatch")),
+            "1b",
+        );
 
         // 2a. Rank 0 waits in peer_scalers(), then Rank 1 calls average() -> both fail fast.
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h0 = s.spawn(move || ex0.peer_scalers(1, &st0));
-            let h1 = s.spawn(move || {
-                ex1.wait_for_leader_peer_scalers(1);
-                ex1.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st1)
-            });
-            let (r0, r1) = (h0.join().unwrap(), h1.join().unwrap());
-            assert!(r0.is_err() && r1.is_err(), "2a: {r0:?} / {r1:?}");
-            assert!(r1.unwrap_err().to_string().contains("collective mismatch"));
-        });
+        assert_both_err(
+            two_ranks(
+                &stop,
+                |ex, st| ex.peer_scalers(1, &st),
+                |ex, st| {
+                    ex.wait_for_leader_peer_scalers(1);
+                    avg(ex, st)
+                },
+            ),
+            Some((1, "collective mismatch")),
+            "2a",
+        );
 
         // 2b. Reverse arrival: Rank 1 waits in average(), then Rank 0 calls peer_scalers() -> both fail fast.
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h1 = s.spawn(move || ex1.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st1));
-            let h0 = s.spawn(move || {
-                ex0.wait_for_average_arrivals(1);
-                ex0.peer_scalers(1, &st0)
-            });
-            let (r0, r1) = (h0.join().unwrap(), h1.join().unwrap());
-            assert!(r0.is_err() && r1.is_err(), "2b: {r0:?} / {r1:?}");
-            assert!(r0.unwrap_err().to_string().contains("collective mismatch"));
-        });
+        assert_both_err(
+            two_ranks(
+                &stop,
+                |ex, st| {
+                    ex.wait_for_average_arrivals(1);
+                    ex.peer_scalers(1, &st)
+                },
+                avg,
+            ),
+            Some((0, "collective mismatch")),
+            "2b",
+        );
 
         // 3. Rank 1 waits in average(), then Rank 0 calls finish() -> both fail fast.
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (st0, st1) = (stop.clone(), stop.clone());
-            let h1 = s.spawn(move || ex1.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st1));
-            let h0 = s.spawn(move || {
-                ex0.wait_for_average_arrivals(1);
-                ex0.finish(&mut test_boundary(1, None), &st0)
-            });
-            assert!(h0.join().unwrap().is_err() && h1.join().unwrap().is_err());
-        });
+        assert_both_err(
+            two_ranks(
+                &stop,
+                |ex, st| {
+                    ex.wait_for_average_arrivals(1);
+                    ex.finish(&mut test_boundary(1, None), &st)
+                },
+                avg,
+            ),
+            None,
+            "3",
+        );
 
         // 4. Bidirectional finish epoch mismatches (both (1, 2) and (2, 1), both arrival orders!).
         for (lead_ep, foll_ep) in [(2u32, 1u32), (1u32, 2u32)] {
-            // Follower arrives first, then leader arrives with mismatched epoch.
-            let group = LocalExchange::group(2).unwrap();
-            std::thread::scope(|s| {
-                let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-                let (st0, st1) = (stop.clone(), stop.clone());
-                let h1 = s.spawn(move || ex1.finish(&mut test_boundary(foll_ep, None), &st1));
-                let h0 = s.spawn(move || {
-                    ex0.wait_for_follower_finish(foll_ep, 1);
-                    ex0.finish(&mut test_boundary(lead_ep, None), &st0)
-                });
-                let (r0, r1) = (h0.join().unwrap(), h1.join().unwrap());
-                assert!(r0.is_err() && r1.is_err(), "foll-first ({lead_ep},{foll_ep}): {r0:?}/{r1:?}");
-            });
+            assert_both_err(
+                two_ranks(
+                    &stop,
+                    |ex, st| {
+                        ex.wait_for_follower_finish(foll_ep, 1);
+                        ex.finish(&mut test_boundary(lead_ep, None), &st)
+                    },
+                    |ex, st| ex.finish(&mut test_boundary(foll_ep, None), &st),
+                ),
+                None,
+                &format!("foll-first ({lead_ep},{foll_ep})"),
+            );
 
             // Leader publishes first, then follower arrives with mismatched epoch.
             let group = LocalExchange::group(2).unwrap();
@@ -399,25 +412,26 @@ fn local_exchange_cross_collective_and_bidirectional_epoch_mismatches_never_dead
 
         // 5. Bidirectional peer_scalers vs follower finish epoch mismatches.
         for leader_first in [true, false] {
-            let group = LocalExchange::group(2).unwrap();
             let sj = scaler_json.clone();
-            std::thread::scope(|s| {
-                let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-                let (st0, st1) = (stop.clone(), stop.clone());
-                let h0 = s.spawn(move || {
-                    if !leader_first {
-                        ex0.wait_for_follower_finish(2, 1);
-                    }
-                    ex0.peer_scalers(1, &st0)
-                });
-                let h1 = s.spawn(move || {
-                    if leader_first {
-                        ex1.wait_for_leader_peer_scalers(1);
-                    }
-                    ex1.finish(&mut test_boundary(2, sj), &st1)
-                });
-                assert!(h0.join().unwrap().is_err() && h1.join().unwrap().is_err());
-            });
+            assert_both_err(
+                two_ranks(
+                    &stop,
+                    |ex, st| {
+                        if !leader_first {
+                            ex.wait_for_follower_finish(2, 1);
+                        }
+                        ex.peer_scalers(1, &st)
+                    },
+                    |ex, st| {
+                        if leader_first {
+                            ex.wait_for_leader_peer_scalers(1);
+                        }
+                        ex.finish(&mut test_boundary(2, sj), &st)
+                    },
+                ),
+                None,
+                &format!("peer_scalers mismatch leader_first={leader_first}"),
+            );
         }
 
         // 6. Follower-to-follower epoch mismatch in a 3-rank group.
@@ -548,89 +562,57 @@ fn partition_workers_and_heterogeneous_swarm_auto_batch_preserve_limits_and_wd_e
         reserve_bytes: 0,
     };
 
-    // Heterogeneous GPUs: gpu:1 has tighter VRAM than gpu:0 -> swarm picks gpu:1's tighter batch,
-    // and rank 0's plan explicitly bounds `val_batch` even if rank 0 is not first in the budget slice.
-    let mut cfg = TrainConfig {
-        arch: "folo-n".into(),
+    let resolve = |cfg: &mut TrainConfig,
+                   probe: &mut TrainConfig,
+                   mc: &ModelConfig,
+                   gpus: &[(Device, MemoryBudget)]| {
+        resolve_swarm_auto_batch_for_budgets(cfg, probe, mc, 256, 2, None, Device::Gpu(0), gpus)
+    };
+    let auto_cfg = |arch: &str| TrainConfig {
+        arch: arch.into(),
         imgsz: 320,
         batch: 16,
         nbs: 64,
         auto_batch: true,
         ..TrainConfig::default()
     };
+
+    // Heterogeneous GPUs: gpu:1 has tighter VRAM than gpu:0 -> swarm picks gpu:1's tighter batch,
+    // and rank 0's plan explicitly bounds `val_batch` even if rank 0 is not first in the budget slice.
+    let mut cfg = auto_cfg("folo-n");
     let mut probe_cfg = cfg.clone();
     let mconf = ModelConfig::new("n", 2).unwrap();
-    let big = budget(24, 4);
-    let small = budget(2, 1);
-    let mut single_small_cfg = cfg.clone();
-    let mut single_small_probe = cfg.clone();
-    let (single_small, _) = resolve_swarm_auto_batch_for_budgets(
-        &mut single_small_cfg,
-        &mut single_small_probe,
-        &mconf,
-        256,
-        2,
-        None,
-        Device::Gpu(0),
-        &[(Device::Gpu(0), small)],
-    )
-    .unwrap()
-    .unwrap();
-    let (plan, _) = resolve_swarm_auto_batch_for_budgets(
-        &mut cfg,
-        &mut probe_cfg,
-        &mconf,
-        256,
-        2,
-        None,
-        Device::Gpu(0),
-        &[(Device::Gpu(1), small), (Device::Gpu(0), big)],
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(plan.chosen_batch, single_small.chosen_batch);
-    assert_eq!(cfg.batch, plan.chosen_batch);
+    let (big, small) = (budget(24, 4), budget(2, 1));
+    let (mut single_small_cfg, mut single_small_probe) = (cfg.clone(), cfg.clone());
+    let (single_small, _) =
+        resolve(&mut single_small_cfg, &mut single_small_probe, &mconf, &[(Device::Gpu(0), small)])
+            .unwrap()
+            .unwrap();
+    let (plan, _) =
+        resolve(&mut cfg, &mut probe_cfg, &mconf, &[(Device::Gpu(1), small), (Device::Gpu(0), big)])
+            .unwrap()
+            .unwrap();
+    assert_eq!((plan.chosen_batch, cfg.batch), (single_small.chosen_batch, plan.chosen_batch));
 
     // Where not even one image fits, the error proposes `--amp` only to a run without it.
     let tiny = MemoryBudget { limits: MemoryLimits { dedicated_bytes: Some(64 << 20), ..big.limits }, ..big };
     for amp in [false, true] {
         let mut cfg = TrainConfig { arch: "folo-n".into(), auto_batch: true, amp, ..TrainConfig::default() };
-        let gpus = [(Device::Gpu(0), big), (Device::Gpu(1), tiny)];
         let mut probe = cfg.clone();
-        let error = resolve_swarm_auto_batch_for_budgets(
-            &mut cfg,
-            &mut probe,
-            &mconf,
-            256,
-            2,
-            None,
-            Device::Gpu(0),
-            &gpus,
-        )
-        .unwrap_err()
-        .to_string();
+        let error = resolve(&mut cfg, &mut probe, &mconf, &[(Device::Gpu(0), big), (Device::Gpu(1), tiny)])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("cannot fit training on gpu:1: batch 1 does not fit"), "{error}");
         assert_eq!(error.contains("try --amp if `folo doctor` shows tensor cores"), !amp, "{error}");
     }
 
     // When rank 0 has the smaller VRAM and gpu:1 is larger, rank 0 caps val_batch explicitly.
-    let mut cfg_r0_small = TrainConfig {
-        arch: "folo-n".into(),
-        imgsz: 320,
-        batch: 16,
-        nbs: 64,
-        auto_batch: true,
-        ..TrainConfig::default()
-    };
+    let mut cfg_r0_small = auto_cfg("folo-n");
     let mut probe_r0_small = cfg_r0_small.clone();
-    let (plan_r0_small, _) = resolve_swarm_auto_batch_for_budgets(
+    let (plan_r0_small, _) = resolve(
         &mut cfg_r0_small,
         &mut probe_r0_small,
         &mconf,
-        256,
-        2,
-        None,
-        Device::Gpu(0),
         &[(Device::Gpu(1), big), (Device::Gpu(0), small)],
     )
     .unwrap()
@@ -640,30 +622,15 @@ fn partition_workers_and_heterogeneous_swarm_auto_batch_preserve_limits_and_wd_e
     // Transfer ViT config (`probe_cfg` inherits `transfer = true` + `v2_vit_backbone` -> AdamW
     // under auto rule 7, whereas `cfg` has not mutated `transfer`/`v2_vit_backbone` yet):
     // comparing pre-/post-plan `resolved_wd_mode` on `probe_cfg` must NOT spuriously pin `wd_eff`.
-    let mut vit_cfg = TrainConfig {
-        arch: "folo2-n".into(),
-        imgsz: 320,
-        batch: 16,
-        nbs: 64,
-        auto_batch: true,
-        ..TrainConfig::default()
-    };
+    let mut vit_cfg = auto_cfg("folo2-n");
     let mut vit_probe =
         TrainConfig { transfer: true, v2_vit_backbone: Some("vit_t".into()), ..vit_cfg.clone() };
     let mut vit_mconf = ModelConfig::new_v2("n", 2).unwrap();
     vit_mconf.vit_backbone = Some("vit_t".into());
-    let (vit_plan, _) = resolve_swarm_auto_batch_for_budgets(
-        &mut vit_cfg,
-        &mut vit_probe,
-        &vit_mconf,
-        256,
-        2,
-        None,
-        Device::Gpu(0),
-        &[(Device::Gpu(0), big), (Device::Gpu(1), big)],
-    )
-    .unwrap()
-    .unwrap();
+    let (vit_plan, _) =
+        resolve(&mut vit_cfg, &mut vit_probe, &vit_mconf, &[(Device::Gpu(0), big), (Device::Gpu(1), big)])
+            .unwrap()
+            .unwrap();
     // AdamW (decoupled wd) has constant `resolved_wd_mode` independent of `grad_accum`, so
     // `wd_eff` must remain `None` rather than being spuriously pinned due to comparing AdamW vs MuSGD!
     assert!(vit_plan.fits);

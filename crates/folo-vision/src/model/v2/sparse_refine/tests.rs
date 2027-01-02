@@ -1,13 +1,16 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Grads, Tensor, no_grad};
 use folo_nn::Module;
 use folo_nn::io::ModelConfig;
 use folo_test_support::TestDir;
 
 use super::*;
+use crate::boxes::Xyxy;
+use crate::loss::{ImageTargets, LossConfig};
 use crate::model::HeadMode;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::nms::NmsConfig;
@@ -15,13 +18,13 @@ use crate::test_util::{
     assert_all_params_finite_nonzero, assert_tensors_close, copy_uniform, f32v, hardware_gpu,
     randomize_linear, tiny_synth_dataset,
 };
-use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
+use crate::train::{EpochHook, TrainConfig, TrainData, TrainOptions, Trainer};
 
-fn param_count(m: &dyn Module) -> usize {
+pub(super) fn param_count(m: &dyn Module) -> usize {
     m.parameters().iter().map(Tensor::numel).sum()
 }
 
-fn randomize_sparse_deltas(sp: &SparseQueryRefiner, rng: &mut Rng) {
+pub(super) fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) {
     let _g = no_grad();
     for blk in sp.layers.items() {
         copy_uniform(&blk.gamma1, -0.25, 0.25, rng);
@@ -31,6 +34,163 @@ fn randomize_sparse_deltas(sp: &SparseQueryRefiner, rng: &mut Rng) {
     randomize_linear(&sp.delta_cls, 0.08, 0.05, rng);
     if let Some(di) = &sp.delta_iou {
         randomize_linear(di, 0.08, 0.05, rng);
+    }
+}
+
+pub(super) fn randomize_iter_gammas(sp: &SparseQueryRefiner, rng: &mut Rng) {
+    let _g = no_grad();
+    for g in sp.iter_gammas() {
+        copy_uniform(g, -0.25, 0.25, rng);
+    }
+}
+
+pub(super) fn small_refiner_raw(
+    layers: usize,
+    iterative: bool,
+    reg_max: usize,
+    nc: usize,
+    iou: bool,
+    rng: &mut Rng,
+) -> SparseQueryRefiner {
+    SparseQueryRefiner::new(
+        [8, 12, 16],
+        [8, 16, 32],
+        16,
+        layers,
+        16,
+        2,
+        reg_max,
+        nc,
+        iou,
+        &mut Init::new(rng),
+    )
+    .unwrap()
+    .with_iterative(iterative)
+    .unwrap()
+}
+
+pub(super) fn small_refiner(
+    layers: usize,
+    reg_max: usize,
+    nc: usize,
+    iou: bool,
+    rng: &mut Rng,
+) -> SparseQueryRefiner {
+    let sp = small_refiner_raw(layers, false, reg_max, nc, iou, rng);
+    randomize_sparse(&sp, rng);
+    sp
+}
+
+pub(super) fn small_inputs(
+    b: usize,
+    reg_max: usize,
+    nc: usize,
+    rng: &mut Rng,
+) -> ([Tensor; 3], Tensor, Tensor, Tensor) {
+    let p3 = Tensor::rand_uniform([b, 8, 4, 4], -0.8, 0.8, rng);
+    let p4 = Tensor::rand_uniform([b, 12, 2, 2], -0.8, 0.8, rng);
+    let p5 = Tensor::rand_uniform([b, 16, 1, 1], -0.8, 0.8, rng);
+    let a = 21usize;
+    let box_raw = Tensor::rand_uniform([b, 4 * reg_max, a], -0.6, 0.6, rng);
+    let mut cls_data = vec![0.0f32; b * nc * a];
+    for bi in 0..b {
+        for ai in 0..a {
+            let base = if ai < 16 { 1.5 + 0.04 * ai as f32 } else { -2.0 - 0.1 * (ai - 16) as f32 };
+            let win = (ai + bi) % nc;
+            for c in 0..nc {
+                cls_data[(bi * nc + c) * a + ai] = if c == win { base } else { base - 1.2 - 0.1 * c as f32 };
+            }
+        }
+    }
+    let cls_raw = Tensor::from_vec(cls_data, [b, nc, a]).unwrap();
+    let iou_raw = Tensor::rand_uniform([b, 1, a], -0.5, 0.5, rng);
+    ([p3, p4, p5], box_raw, cls_raw, iou_raw)
+}
+
+pub(super) fn sample_targets_32() -> Vec<ImageTargets> {
+    vec![
+        ImageTargets {
+            boxes: vec![Xyxy::new(4.0, 4.0, 18.0, 20.0), Xyxy::new(12.0, 10.0, 29.0, 28.0)],
+            labels: vec![0, 2],
+            weights: None,
+        },
+        ImageTargets { boxes: vec![Xyxy::new(6.0, 8.0, 24.0, 26.0)], labels: vec![1], weights: None },
+    ]
+}
+
+pub(super) fn cdn_ctx<'a>(
+    targets: &'a [ImageTargets],
+    groups: usize,
+    loss_cfg: &'a LossConfig,
+    iou_loss_gain: f32,
+    cdn_gain: f32,
+    seed: u64,
+    want_aux_layers: bool,
+) -> SparseTrainContext<'a> {
+    SparseTrainContext {
+        want_aux_layers,
+        cdn: Some(SparseCdnInput {
+            targets,
+            cdn_cfg: CdnConfig::with_groups(groups),
+            loss_cfg,
+            iou_loss_gain,
+            cdn_gain,
+            seed,
+        }),
+    }
+}
+
+pub(super) fn sq_mean_loss(box_raw: &Tensor, cls_raw: &Tensor, iou_raw: Option<&Tensor>) -> Tensor {
+    let term = |t: &Tensor| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap();
+    let l = term(box_raw).add(&term(cls_raw)).unwrap();
+    match iou_raw {
+        Some(i) => l.add(&term(i)).unwrap(),
+        None => l,
+    }
+}
+
+pub(super) fn tiny_train_data(n_train: usize, n_val: usize, seed: u64) -> TrainData {
+    let classes = ["circle", "square"];
+    TrainData {
+        train: tiny_synth_dataset(n_train, &classes, 64, seed),
+        val: tiny_synth_dataset(n_val, &classes, 64, seed + 1),
+        classes: classes.iter().map(|&s| s.into()).collect(),
+    }
+}
+
+pub(super) fn tiny_v2_train_cfg() -> TrainConfig {
+    let mut cfg = TrainConfig::for_arch("folo2-n");
+    (cfg.imgsz, cfg.batch, cfg.epochs, cfg.workers, cfg.device) = (64, 2, 1, 0, "cpu".into());
+    cfg.augment = folo_data::augment::AugmentConfig::none();
+    cfg
+}
+
+pub(super) fn assert_leaves_nonzero(grads: &Grads, leaves: &[(&str, &Tensor)], min_abs: f32, tag: &str) {
+    for &(name, t) in leaves {
+        let gv = f32v(grads.get(t).unwrap_or_else(|| panic!("{tag}: missing grad on {name}")));
+        assert!(
+            gv.iter().all(|v| v.is_finite()) && gv.iter().any(|v| v.abs() > min_abs),
+            "{tag}: zero or non-finite grad on {name}"
+        );
+    }
+}
+
+pub(super) fn assert_plan_replays(m: &FoloV2Model, x: &Tensor, tag: &str) -> super::super::HeadOutputV2 {
+    let (p0, p1, p2) = (m.forward(x).unwrap(), m.forward(x).unwrap(), m.forward(x).unwrap());
+    assert_eq!(f32v(&p0.box_raw), f32v(&p1.box_raw), "{tag}: p0 vs p1 box");
+    assert_eq!(f32v(&p1.box_raw), f32v(&p2.box_raw), "{tag}: p1 vs p2 box");
+    assert_eq!(f32v(&p1.cls_raw), f32v(&p2.cls_raw), "{tag}: p1 vs p2 cls");
+    assert!(m.plan_replays() >= 1, "{tag}: expected plan replay, refusal={:?}", m.plan_refusal());
+    p0
+}
+
+pub(super) struct StopAfterEpoch(pub u32);
+impl EpochHook for StopAfterEpoch {
+    fn pauses(&mut self, epoch: u32) -> bool {
+        epoch == self.0
+    }
+    fn pause(&mut self, _epoch: u32, stop: &AtomicBool) {
+        stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -196,20 +356,7 @@ fn sparse_refine_step0_exact_identity_cpu_and_gpu() {
 #[test]
 fn sparse_refine_grad_check_all_paths() {
     let mut rng = Rng::seed(314);
-    let sp = SparseQueryRefiner::new(
-        [8, 12, 16],
-        [8, 16, 32],
-        16, // k = 16 < A = 21 (4*4 + 2*2 + 1*1), testing strict top-K sparsity too!
-        2,
-        16,
-        2,
-        4,
-        3,
-        true,
-        &mut Init::new(&mut rng),
-    )
-    .unwrap();
-    randomize_sparse_deltas(&sp, &mut rng);
+    let sp = small_refiner(2, 4, 3, true, &mut rng);
 
     let p3 = Tensor::rand_uniform([1, 8, 4, 4], -0.8, 0.8, &mut rng);
     let p4 = Tensor::rand_uniform([1, 12, 2, 2], -0.8, 0.8, &mut rng);
@@ -304,20 +451,10 @@ fn sparse_refine_grad_check_all_paths() {
         .with_sparse_refine_k(32)
         .with_sparse_refine_layers(1);
     let m = FoloV2Model::with_rng(cfg, &mut Rng::seed(88)).unwrap();
-    randomize_sparse_deltas(m.head.sparse.as_ref().unwrap(), &mut rng);
+    randomize_sparse(m.head.sparse.as_ref().unwrap(), &mut rng);
     let img = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut rng);
     let out = m.forward(&img).unwrap();
-    let l = out
-        .box_raw
-        .square()
-        .unwrap()
-        .mean_all()
-        .unwrap()
-        .add(&out.cls_raw.square().unwrap().mean_all().unwrap())
-        .unwrap()
-        .add(&out.iou_raw.unwrap().square().unwrap().mean_all().unwrap())
-        .unwrap();
-    let g_full = l.backward().unwrap();
+    let g_full = sq_mean_loss(&out.box_raw, &out.cls_raw, out.iou_raw.as_ref()).backward().unwrap();
     assert_all_params_finite_nonzero(m.head.sparse.as_ref().unwrap(), &g_full, 1e-10);
     assert!(g_full.get(&m.backbone.as_cnn().unwrap().stem.conv.conv.weight).is_some());
 }
@@ -331,7 +468,7 @@ fn sparse_refine_cpu_vs_gpu_parity_f32_and_amp() {
         .with_sparse_refine_k(32)
         .with_sparse_refine_layers(2);
     let cpu = FoloV2Model::with_rng(cfg.clone(), &mut Rng::seed(99)).unwrap();
-    randomize_sparse_deltas(cpu.head.sparse.as_ref().unwrap(), &mut rng);
+    randomize_sparse(cpu.head.sparse.as_ref().unwrap(), &mut rng);
     let x_cpu = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
 
     // Standalone SparseQueryRefiner CPU F16-input fallback stays finite without DTypeMismatch.
@@ -377,13 +514,7 @@ fn sparse_refine_cpu_vs_gpu_parity_f32_and_amp() {
         );
 
         gpu.set_forward_plans(true);
-        let p0 = gpu.forward(&x_gpu).unwrap();
-        let p1 = gpu.forward(&x_gpu).unwrap();
-        let p2 = gpu.forward(&x_gpu).unwrap();
-        assert_eq!(f32v(&p0.box_raw), f32v(&p1.box_raw));
-        assert_eq!(f32v(&p1.box_raw), f32v(&p2.box_raw));
-        assert_eq!(f32v(&p1.cls_raw), f32v(&p2.cls_raw));
-        assert!(gpu.plan_replays() >= 1, "expected plan replay, refusal={:?}", gpu.plan_refusal());
+        assert_plan_replays(&gpu, &x_gpu, "gpu f32");
     }
 
     // Training-mode forward + backward GPU F32 & F16 AMP parity.
@@ -396,18 +527,7 @@ fn sparse_refine_cpu_vs_gpu_parity_f32_and_amp() {
     let og = gpu_tr.forward(&x_gpu).unwrap();
     assert_tensors_close(&og.box_raw, &oc.box_raw, 3e-3, "gpu train f32 box_raw");
     assert_tensors_close(&og.cls_raw, &oc.cls_raw, 3e-3, "gpu train f32 cls_raw");
-    let g_gpu = og
-        .box_raw
-        .square()
-        .unwrap()
-        .mean_all()
-        .unwrap()
-        .add(&og.cls_raw.square().unwrap().mean_all().unwrap())
-        .unwrap()
-        .add(&og.iou_raw.unwrap().square().unwrap().mean_all().unwrap())
-        .unwrap()
-        .backward()
-        .unwrap();
+    let g_gpu = sq_mean_loss(&og.box_raw, &og.cls_raw, og.iou_raw.as_ref()).backward().unwrap();
     assert_all_params_finite_nonzero(gpu_tr.head.sparse.as_ref().unwrap(), &g_gpu, 1e-10);
 
     if ctx.caps().shader_f16 {
@@ -450,16 +570,8 @@ fn sparse_refine_cpu_vs_gpu_parity_f32_and_amp() {
         let og_amp = folo_core::with_autocast(true, || gpu_tr.forward(&x_gpu)).unwrap();
         assert!(f32v(&og_amp.box_raw).iter().chain(&f32v(&og_amp.cls_raw)).all(|v| v.is_finite()));
         let g_amp = folo_core::with_autocast(true, || {
-            og_amp
-                .box_raw
-                .to_dtype(DType::F32)?
-                .square()?
-                .mean_all()?
-                .add(&og_amp.cls_raw.to_dtype(DType::F32)?.square()?.mean_all()?)?
-                .add(&og_amp.iou_raw.unwrap().to_dtype(DType::F32)?.square()?.mean_all()?)
+            sq_mean_loss(&og_amp.box_raw, &og_amp.cls_raw, og_amp.iou_raw.as_ref()).backward()
         })
-        .unwrap()
-        .backward()
         .unwrap();
         assert_all_params_finite_nonzero(gpu_tr.head.sparse.as_ref().unwrap(), &g_amp, 1e-10);
     }
@@ -475,7 +587,7 @@ fn sparse_refine_save_load_and_serde_backward_compat() {
         .with_sparse_refine_k(32)
         .with_sparse_refine_layers(2);
     let m = FoloV2Model::with_rng(cfg.clone(), &mut Rng::seed(12)).unwrap();
-    randomize_sparse_deltas(m.head.sparse.as_ref().unwrap(), &mut rng);
+    randomize_sparse(m.head.sparse.as_ref().unwrap(), &mut rng);
     m.eval();
 
     let path = tmp.join("sparse_v2.folo");
@@ -508,25 +620,16 @@ fn sparse_refine_save_load_and_serde_backward_compat() {
 #[test]
 fn sparse_refine_trainer_smoke_two_steps() {
     let tmp = TestDir::new("folo-sparse-refine-train");
-    let classes = ["circle", "square"];
-    let train_ds = tiny_synth_dataset(4, &classes, 64, 33);
-    let val_ds = tiny_synth_dataset(2, &classes, 64, 34);
-    let mut cfg = TrainConfig::for_arch("folo2-n");
-    cfg.imgsz = 64;
-    cfg.batch = 2;
-    cfg.epochs = 1;
-    cfg.workers = 0;
+    let mut cfg = tiny_v2_train_cfg();
     cfg.seed = 11;
-    cfg.device = "cpu".into();
     cfg.v2_iou_head = Some(true);
     cfg.v2_sparse_refine_k = Some(32);
     cfg.v2_sparse_refine_layers = Some(1);
     cfg.loss.golsd_weight = 0.25;
-    cfg.augment = folo_data::augment::AugmentConfig::none();
 
     let mut trainer = Trainer::new(
         cfg,
-        TrainData { train: train_ds, val: val_ds, classes: classes.iter().map(|&s| s.into()).collect() },
+        tiny_train_data(4, 2, 33),
         TrainOptions { run_dir: Some(tmp.path().to_path_buf()), ..TrainOptions::default() },
     )
     .unwrap();

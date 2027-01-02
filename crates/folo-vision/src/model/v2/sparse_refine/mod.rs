@@ -389,6 +389,36 @@ impl SparseQueryRefiner {
         self.refine_with_train_inner(feats, box_raw, cls_raw, iou_raw, img_h, img_w, active_ctx)
     }
 
+    /// Sample 9-point multi-scale `[p3, p4, p5]` features and 7-D box geometry for `n_q` queries,
+    /// returning the concatenated `[B, n_q, 27·d_s + 7]` tensor in `F32` (outside autocast).
+    #[allow(clippy::too_many_arguments)]
+    fn sample_query_inputs(
+        &self,
+        [p3, p4, p5]: [&Tensor; 3],
+        boxes: &sample::TopkBoxes,
+        max_cls: &Tensor,
+        iou: &Tensor,
+        n_q: usize,
+        (img_h, img_w): (f32, f32),
+    ) -> Result<Tensor> {
+        let (px, py) = canonical_9pt_coords(boxes)?;
+        let [s3, s4, s5] = [
+            sample_9pt_level(p3, &px, &py, self.strides[0], n_q)?,
+            sample_9pt_level(p4, &px, &py, self.strides[1], n_q)?,
+            sample_9pt_level(p5, &px, &py, self.strides[2], n_q)?,
+        ];
+        let geom = box_geometry_embedding(boxes, max_cls, iou, img_h, img_w)?;
+        Ok(Tensor::cat(&[&s3, &s4, &s5, &geom], 2)?)
+    }
+
+    /// Inject refreshed projected query features `q_ref` through the zero-init LayerScale gate `iter_gamma{li}`.
+    pub(super) fn apply_iter_gamma(&self, li: usize, q: &Tensor, q_ref: &Tensor) -> Result<Tensor> {
+        Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+            let gamma = to_f32(self.iter_gammas[li].clone())?.reshape([1, 1, self.d_q])?;
+            q.add(&q_ref.mul(&gamma)?)
+        })?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn refine_with_train_inner(
         &self,
@@ -480,7 +510,7 @@ impl SparseQueryRefiner {
         // 3. Differentiable top-K DFL decode + 9-point multi-scale bilinear sampling + geometry embedding.
         let bins = self.bins_on(dev)?;
         let anchors_tbl = self.cached_anchors(dev, level_hw)?;
-        let (boxes, s_p3, s_p4, s_p5, geom) = folo_core::with_autocast(false, || -> Result<_> {
+        let (boxes, q_in) = folo_core::with_autocast(false, || -> Result<_> {
             let boxes = decode_topk_boxes(
                 &topk_box_raw,
                 &anchors_tbl,
@@ -491,12 +521,15 @@ impl SparseQueryRefiner {
                 img_hf,
                 img_wf,
             )?;
-            let (px, py) = canonical_9pt_coords(&boxes)?;
-            let s_p3 = sample_9pt_level(&p3, &px, &py, self.strides[0], k_eff)?;
-            let s_p4 = sample_9pt_level(&p4, &px, &py, self.strides[1], k_eff)?;
-            let s_p5 = sample_9pt_level(&p5, &px, &py, self.strides[2], k_eff)?;
-            let geom = box_geometry_embedding(&boxes, &topk_max_cls, &topk_iou, img_hf, img_wf)?;
-            Ok((boxes, s_p3, s_p4, s_p5, geom))
+            let q_in = self.sample_query_inputs(
+                [&p3, &p4, &p5],
+                &boxes,
+                &topk_max_cls,
+                &topk_iou,
+                k_eff,
+                (img_hf, img_wf),
+            )?;
+            Ok((boxes, q_in))
         })?;
 
         // 3b. Training-only Contrastive Denoising branch reusing compressed [p3, p4, p5].
@@ -510,7 +543,6 @@ impl SparseQueryRefiner {
             None
         };
 
-        let q_in = Tensor::cat(&[&s_p3, &s_p4, &s_p5, &geom], 2)?;
         let mut q = lin_f32(&self.query_proj, &q_in)?;
 
         // 4. L Geometry-Biased Self-Attention + FFN decoder layers (collecting intermediate x_1..x_{L-1}
@@ -552,25 +584,18 @@ impl SparseQueryRefiner {
                                 img_hf,
                                 img_wf,
                             )?;
-                            let (px, py) = canonical_9pt_coords(&next_boxes)?;
-                            let r_p3 = sample_9pt_level(rp3, &px, &py, self.strides[0], k_eff)?;
-                            let r_p4 = sample_9pt_level(rp4, &px, &py, self.strides[1], k_eff)?;
-                            let r_p5 = sample_9pt_level(rp5, &px, &py, self.strides[2], k_eff)?;
-                            let r_geom = box_geometry_embedding(
+                            let next_q_in = self.sample_query_inputs(
+                                [rp3, rp4, rp5],
                                 &next_boxes,
                                 &topk_max_cls,
                                 &topk_iou,
-                                img_hf,
-                                img_wf,
+                                k_eff,
+                                (img_hf, img_wf),
                             )?;
-                            let next_q_in = Tensor::cat(&[&r_p3, &r_p4, &r_p5, &r_geom], 2)?;
                             Ok((next_q_in, next_boxes))
                         })?;
                         let q_ref = lin_f32(&self.query_proj, &next_q_in)?;
-                        q = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-                            let gamma = to_f32(self.iter_gammas[li].clone())?.reshape([1, 1, self.d_q])?;
-                            q.add(&q_ref.mul(&gamma)?)
-                        })?;
+                        q = self.apply_iter_gamma(li, &q, &q_ref)?;
                         cur_boxes = next_boxes;
                         boxes_xyxy = None;
                         geo_rel = None;

@@ -111,10 +111,7 @@ fn check_attention<B: Forward + Module>(
     fuse: Option<fn(&mut B)>,
 ) {
     cpu.train();
-    for (src, dst) in cpu.named_tensors().into_iter().zip(gpu.named_tensors()) {
-        assert_eq!(src.name, dst.name);
-        init::copy_(&dst.tensor, &src.tensor).unwrap();
-    }
+    copy_module_tensors(&cpu, &gpu);
     gpu.to_device(dev).unwrap();
     gpu.train();
 
@@ -205,6 +202,9 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
     let Some((dev, ctx, _guard)) = common::gpu::gpu_tc_only() else { return };
     let mut rng = CoreRng::seed(911);
 
+    let set_gammas = |g1: &Tensor, g2: &Tensor, c, rng: &mut CoreRng| {
+        [g1, g2].into_iter().for_each(|g| init::copy_(g, &unif(rng, [c], 0.25)).unwrap());
+    };
     let (c, aa_cpu) = (
         64usize,
         AreaAttentionBlock::new(
@@ -216,9 +216,7 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
         .unwrap(),
     );
     assert_eq!(aa_cpu.head_dim(), 32);
-    [&aa_cpu.gamma1, &aa_cpu.gamma2]
-        .into_iter()
-        .for_each(|g| init::copy_(g, &unif(&mut rng, [c], 0.25)).unwrap());
+    set_gammas(&aa_cpu.gamma1, &aa_cpu.gamma2, c, &mut rng);
     let aa_gpu = AreaAttentionBlock::new(
         c,
         default_area_heads(c),
@@ -239,9 +237,7 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
     let (c, aifi_cpu) =
         (128usize, AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut rng)).unwrap());
     assert_eq!(aifi_cpu.head_dim(), 64);
-    [&aifi_cpu.gamma1, &aifi_cpu.gamma2]
-        .into_iter()
-        .for_each(|g| init::copy_(g, &unif(&mut rng, [c], 0.25)).unwrap());
+    set_gammas(&aifi_cpu.gamma1, &aifi_cpu.gamma2, c, &mut rng);
     let aifi_gpu = AifiBlock::new(c, default_aifi_heads(c), &mut Init::new(&mut CoreRng::seed(912))).unwrap();
     check_attention("AifiBlock", aifi_cpu, aifi_gpu, [2, c, 4, 4], &mut rng, (dev, &ctx), None);
 }

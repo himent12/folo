@@ -4,7 +4,7 @@ use folo_nn::Module;
 
 use super::graph::Graph;
 use super::proto::{DataType, Dim};
-use super::{DynamicAxes, INPUT, OPSET, OnnxExport, OnnxOptions, onnx_val};
+use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, add_common_onnx_props, check_mapped, onnx_val};
 use crate::depth::{DEPTH_STRIDE, DepthDecoder, FoloDepthModel};
 use crate::model::Detector;
 use crate::{Error, Result};
@@ -78,9 +78,7 @@ impl FoloDepthModel {
         } else {
             g.add(OUTPUT, &scaled, &min);
         }
-        if let Some(t) = self.named_tensors().iter().find(|t| !g.used.contains(&t.name)) {
-            return Err(Error::Unsupported(format!("ONNX export: tensor `{}` is not mapped", t.name)));
-        }
+        check_mapped(&g, self.named_tensors(), |_| false)?;
 
         let (batch, height, width) = axes.input_dims(opts);
         let side = |pixels: u32, name: &str| {
@@ -100,19 +98,9 @@ impl FoloDepthModel {
         let mut m = opts.metadata.clone();
         m.retain(|k, _| k != "folo.classes" && k != "folo.imgsz" && !k.starts_with("folo.onnx."));
         m.extend(meta.to_map());
-        for (k, v) in [
-            ("folo.onnx.outputs", OUTPUT.to_string()),
-            ("folo.onnx.output_names", serde_json::json!([OUTPUT]).to_string()),
-            ("folo.onnx.imgsz", serde_json::json!([opts.height, opts.width]).to_string()),
-            ("folo.onnx.batch", if axes.batch { "dynamic".into() } else { opts.batch.to_string() }),
-            ("folo.onnx.dynamic", axes.is_any().to_string()),
-            ("folo.onnx.dynamic_batch", axes.batch.to_string()),
-            ("folo.onnx.dynamic_hw", axes.hw.to_string()),
-            ("folo.onnx.opset", OPSET.to_string()),
-            ("folo.onnx.depth_stride", DEPTH_STRIDE.to_string()),
-        ] {
-            m.insert(k.into(), v);
-        }
-        g.finish(input, vec![onnx_val(OUTPUT, elem, shape)], m)
+        let outputs = vec![onnx_val(OUTPUT, elem, shape)];
+        add_common_onnx_props(&mut m, opts, axes, OUTPUT, &outputs);
+        m.insert("folo.onnx.depth_stride".into(), DEPTH_STRIDE.to_string());
+        g.finish(input, outputs, m)
     }
 }

@@ -14,14 +14,11 @@ use super::*;
 use crate::model::HeadMode;
 use crate::nms::Detection;
 use crate::task_head::tests::{
-    Damaged, assert_same, check_average, check_loss_and_gradients, check_refused_batches, configs,
-    random_images, randomize,
+    Damaged, assert_named_tensors_eq, assert_same, check_average, check_loss_and_gradients,
+    check_refused_batches, configs, gpu_test_dtypes, overfit_task_config, random_images, randomize,
+    train_task, uniform,
 };
 use crate::test_util::{f32v, test_gpu_context};
-
-fn uniform(dims: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
-    Tensor::rand_uniform(dims, lo, hi, &mut Rng::seed(seed))
-}
 
 /// Masks of a `9 x 7` prototype grid with their crops: two in one image, one of them over the edge, and one without
 /// pixels.
@@ -276,9 +273,7 @@ fn check_files(cfg: &ModelConfig) {
         let back = FoloSegmentModel::open(&path).unwrap();
         assert_eq!((back.is_fused(), back.num_protos(), back.dtype()), (fuse, 8, DType::F32));
         assert_eq!((back.detector.classes(), back.detector.imgsz()), (model.detector.classes(), 64));
-        for (a, b) in back.named_tensors().iter().zip(model.named_tensors()) {
-            assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
-        }
+        assert_named_tensors_eq(&back, &model);
         if !half {
             let _g = no_grad();
             assert_eq!(f32v(&back.forward(&x).unwrap().protos), f32v(&model.forward(&x).unwrap().protos));
@@ -356,11 +351,7 @@ fn a_gpu_predicts_what_the_cpu_does() {
         model.fuse().unwrap();
         let _g = no_grad();
         let want = model.forward(&x).unwrap();
-        let mut types = vec![(DType::F32, 1e-3)];
-        if ctx.caps().shader_f16 {
-            types.push((DType::F16, 3e-2));
-        }
-        for (dtype, tol) in types {
+        for (dtype, tol) in gpu_test_dtypes(&ctx, 3e-2) {
             model.to_device(Device::Cpu).unwrap();
             model.to_dtype(dtype).unwrap();
             model.to_device(device).unwrap();
@@ -392,38 +383,12 @@ fn train(
     loss: SegLossConfig,
     cfg: TaskTrainConfig,
 ) -> (Vec<TaskLossItems>, FoloSegmentModel) {
-    let model = FoloSegmentModel::new(&configs(2)[0], &mut Rng::seed(12)).unwrap();
-    let mut trainer = TaskTrainer::new(model, loss, cfg, data.len()).unwrap();
-    let mut losses = Vec::new();
-    trainer
-        .fit(data, None, |e, _, _| {
-            losses.push(e.items);
-            Ok(true)
-        })
-        .unwrap();
-    (losses, trainer.into_model().unwrap())
-}
-
-fn overfit_config(epochs: usize, imgsz: u32) -> TaskTrainConfig {
-    TaskTrainConfig {
-        epochs,
-        batch: 4,
-        nbs: 4,
-        imgsz,
-        adamw: true,
-        lr0: 2e-3,
-        lrf: 0.1,
-        momentum: 0.9,
-        warmup_epochs: 2.0,
-        warmup_bias_lr: 2e-3,
-        flip_lr: 0.0,
-        ..Default::default()
-    }
+    train_task(FoloSegmentModel::new(&configs(2)[0], &mut Rng::seed(12)).unwrap(), data, loss, cfg)
 }
 
 #[test]
 fn training_lowers_the_mask_loss() {
-    let (losses, model) = train(&data(4, 64), SegLossConfig::default(), overfit_config(25, 64));
+    let (losses, model) = train(&data(4, 64), SegLossConfig::default(), overfit_task_config(25, 64, 2e-3));
     let mask = |i: &TaskLossItems| i.task[0].1 + i.task[1].1;
     let (first, last) = (mask(&losses[0]), mask(losses.last().unwrap()));
     assert!(last < 0.5 * first, "mask loss {first} -> {last}");
@@ -439,7 +404,7 @@ fn overfit_finds_every_mask() {
     // Two circles are about one stride wide. Without this rescue, the assigner can leave such objects without anchors.
     let mut loss = SegLossConfig::default();
     loss.detect.tal.stal_min_px = 32.0;
-    let (_, model) = train(&data, loss, overfit_config(300, 96));
+    let (_, model) = train(&data, loss, overfit_task_config(300, 96, 2e-3));
     let report = model.validate(&data, 96, 4).unwrap();
     let (boxes, masks) = (report.boxes.map50_95, report.masks.map50_95);
     // Prototypes of 24x24 pixels allow mask IoUs of 0.77 to 0.93 on these objects.

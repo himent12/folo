@@ -14,8 +14,8 @@ use crate::boxes::Xyxy;
 use crate::model::DetectorOutput;
 use crate::segment::tests::CocoAp;
 use crate::task_head::tests::{
-    Damaged, assert_same, check_loss_and_gradients, check_refused_batches, configs, first_batch,
-    random_images, randomize,
+    Damaged, assert_named_tensors_eq, assert_same, check_loss_and_gradients, check_refused_batches, configs,
+    first_batch, overfit_task_config, random_images, randomize, train_task, uniform,
 };
 use crate::test_util::{f32v, test_gpu_context};
 
@@ -43,10 +43,6 @@ fn targets(objects: &[Object]) -> Vec<KeypointTarget<'_>> {
             keypoints,
         })
         .collect()
-}
-
-fn uniform(dims: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
-    Tensor::rand_uniform(dims, lo, hi, &mut Rng::seed(seed))
 }
 
 #[test]
@@ -229,9 +225,7 @@ fn check_files(cfg: &ModelConfig, layout: KeypointLayout) {
         assert_eq!(file.task().as_str(), TASK);
         let back = FoloPoseModel::open(&path).unwrap();
         assert_eq!((back.layout(), back.is_fused(), back.dtype()), (model.layout(), fuse, DType::F32));
-        for (a, b) in back.named_tensors().iter().zip(model.named_tensors()) {
-            assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
-        }
+        assert_named_tensors_eq(&back, &model);
         if !half {
             let _g = no_grad();
             assert_eq!(f32v(&back.forward(&x).unwrap().kpt_raw), f32v(&model.forward(&x).unwrap().kpt_raw));
@@ -307,30 +301,8 @@ fn a_refused_batch_leaves_the_norms_as_they_were() {
 
 /// Trains on `data` and returns the mean loss of each epoch and the trained model.
 fn train(data: &SyntheticPoseDataset, epochs: usize, imgsz: u32) -> (Vec<TaskLossItems>, FoloPoseModel) {
-    let cfg = TaskTrainConfig {
-        epochs,
-        batch: 4,
-        nbs: 4,
-        imgsz,
-        adamw: true,
-        lr0: 2e-3,
-        lrf: 0.1,
-        momentum: 0.9,
-        warmup_epochs: 2.0,
-        warmup_bias_lr: 2e-3,
-        flip_lr: 0.0,
-        ..Default::default()
-    };
     let model = FoloPoseModel::new(&configs(1)[0], stick_layout(), &mut Rng::seed(12)).unwrap();
-    let mut trainer = TaskTrainer::new(model, PoseLossConfig::default(), cfg, data.len()).unwrap();
-    let mut losses = Vec::new();
-    trainer
-        .fit(data, None, |e, _, _| {
-            losses.push(e.items);
-            Ok(true)
-        })
-        .unwrap();
-    (losses, trainer.into_model().unwrap())
+    train_task(model, data, PoseLossConfig::default(), overfit_task_config(epochs, imgsz, 2e-3))
 }
 
 #[test]

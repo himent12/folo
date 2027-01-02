@@ -1,13 +1,13 @@
 //! [`FoloDepthModel`]: the backbone and neck of a FOLO detector with a decoder that predicts a depth per pixel.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Tensor};
 use folo_nn::io::ModelConfig;
 use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Mode, Module, ModuleList};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
+use crate::model::blocks::{Init, impl_fuse, impl_module_children};
 use crate::model::{Detector, check_model_input};
 use crate::task_head::encoder;
 
@@ -174,9 +174,7 @@ impl FoloDepthModel {
         let channels: Vec<_> = encoder::levels(&detector).into_iter().rev().map(|(c, _)| c).collect();
         let [p3, ..] = detector.neck_channels();
         let mut decoder = DepthDecoder::new(&channels, (p3 / 2).max(MIN_WIDTH), &mut Init::new(rng));
-        decoder.to_dtype(detector.dtype())?;
-        decoder.to_device(detector.device())?;
-        decoder.set_training(detector.is_training());
+        crate::task_head::place_like_detector(&detector, &mut [&mut decoder])?;
         Ok(FoloDepthModel { detector, decoder, range })
     }
 
@@ -213,31 +211,11 @@ impl FoloDepthModel {
         self.detector.set_imgsz(imgsz);
     }
 
-    /// Device of the weights.
-    pub fn device(&self) -> Device {
-        self.detector.device()
-    }
-
-    /// Type of the weights, `F32` or `F16`.
-    pub fn dtype(&self) -> DType {
-        self.detector.dtype()
-    }
-
-    /// Whether the model is fused.
-    pub fn is_fused(&self) -> bool {
-        self.detector.is_fused()
-    }
+    crate::task_head::task_model_common!(fuse: decoder);
 
     /// The largest stride: the sides of an input must be multiples of it.
     pub(crate) fn stride(&self) -> u32 {
         self.detector.strides().into_iter().max().expect("three strides")
-    }
-
-    /// Folds every BatchNorm into its convolution and switches to evaluation mode.
-    pub fn fuse(&mut self) -> Result<()> {
-        self.eval();
-        self.detector.fuse()?;
-        Ok(self.decoder.fuse_()?)
     }
 
     /// Depths `[B, 1, H / 4, W / 4]` in `F32` for `[B, 3, H, W]` values in `0..=1`. `H` and `W` must be multiples of 32.

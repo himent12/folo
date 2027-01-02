@@ -441,41 +441,24 @@ impl Detector {
         &self,
         x: &Tensor,
     ) -> Result<(DetectorOutput, [Tensor; 3], CrossKdFeatures)> {
-        match self {
-            Detector::V1(m) => {
-                let (out, pyr, cross) = m.forward_with_pyramid_and_cross_features(x)?;
-                Ok((DetectorOutput::from_v1(out), pyr, cross))
-            }
-            Detector::V2(m) => {
-                let (out, pyr, cross) = m.forward_with_pyramid_and_cross_features(x)?;
-                Ok((DetectorOutput::from_v2(out), pyr, cross))
-            }
-        }
+        match_det!(self, |m| {
+            let (out, pyr, cross) = m.forward_with_pyramid_and_cross_features(x)?;
+            Ok((out.into_det_out(), pyr, cross))
+        })
     }
 
     /// Run forward pass once, returning [`DetectorTrainingTaps`] for auxiliary backbone supervision,
     /// CWD / VFM distillation, and optional CrossKD.
     pub fn forward_training_taps(&self, x: &Tensor, want_cross_kd: bool) -> Result<DetectorTrainingTaps> {
-        match self {
-            Detector::V1(m) => {
-                let taps = m.forward_training_taps(x, want_cross_kd)?;
-                Ok(DetectorTrainingTaps {
-                    output: DetectorOutput::from_v1(taps.output),
-                    backbone_taps: taps.backbone_taps,
-                    neck_pyramid: taps.neck_pyramid,
-                    cross_features: taps.cross_features,
-                })
-            }
-            Detector::V2(m) => {
-                let taps = m.forward_training_taps(x, want_cross_kd)?;
-                Ok(DetectorTrainingTaps {
-                    output: DetectorOutput::from_v2(taps.output),
-                    backbone_taps: taps.backbone_taps,
-                    neck_pyramid: taps.neck_pyramid,
-                    cross_features: taps.cross_features,
-                })
-            }
-        }
+        match_det!(self, |m| {
+            let taps = m.forward_training_taps(x, want_cross_kd)?;
+            Ok(DetectorTrainingTaps {
+                output: taps.output.into_det_out(),
+                backbone_taps: taps.backbone_taps,
+                neck_pyramid: taps.neck_pyramid,
+                cross_features: taps.cross_features,
+            })
+        })
     }
 
     /// Run one training forward pass with opt-in `SparseQueryRefiner` intermediate-layer auxiliary
@@ -508,10 +491,7 @@ impl Detector {
 
     /// Run forward pass selecting `mode` in eval mode.
     pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<DetectorOutput> {
-        match self {
-            Detector::V1(m) => Ok(DetectorOutput::from_v1(m.forward_head(x, mode)?)),
-            Detector::V2(m) => Ok(DetectorOutput::from_v2(m.forward_head(x, mode)?)),
-        }
+        match_det!(self, |m| Ok(m.forward_head(x, mode)?.into_det_out()))
     }
 
     /// Run forward pass selecting `mode` in eval mode, also returning the `[P3, P4, P5]` neck features.
@@ -520,16 +500,24 @@ impl Detector {
         x: &Tensor,
         mode: HeadMode,
     ) -> Result<(DetectorOutput, [Tensor; 3])> {
-        match self {
-            Detector::V1(m) => {
-                let (out, pyr) = m.forward_head_with_pyramid(x, mode)?;
-                Ok((DetectorOutput::from_v1(out), pyr))
-            }
-            Detector::V2(m) => {
-                let (out, pyr) = m.forward_head_with_pyramid(x, mode)?;
-                Ok((DetectorOutput::from_v2(out), pyr))
-            }
-        }
+        match_det!(self, |m| {
+            let (out, pyr) = m.forward_head_with_pyramid(x, mode)?;
+            Ok((out.into_det_out(), pyr))
+        })
+    }
+}
+
+trait IntoDetectorOutput {
+    fn into_det_out(self) -> DetectorOutput;
+}
+impl IntoDetectorOutput for HeadOutput {
+    fn into_det_out(self) -> DetectorOutput {
+        DetectorOutput::from_v1(self)
+    }
+}
+impl IntoDetectorOutput for HeadOutputV2 {
+    fn into_det_out(self) -> DetectorOutput {
+        DetectorOutput::from_v2(self)
     }
 }
 

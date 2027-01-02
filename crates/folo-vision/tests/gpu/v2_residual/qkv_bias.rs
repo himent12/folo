@@ -1,9 +1,6 @@
 //! Where `VitBlock` adds the `qkv` bias and in which precision: alike in both passes of a checkpoint, in `F32` when no
 //! fused attention takes it, and before the projection is narrowed.
 
-use folo_core::{Device, with_autocast};
-use folo_vision::model::v2::{VitBackboneSpec, VitStaBackbone};
-
 use super::*;
 
 /// `(window, grid h, grid w, registers)`: global, divisible windows, and padded windows with a key mask.
@@ -84,14 +81,16 @@ fn v2_vit_checkpoint_forward_and_replay_round_the_qkv_bias_alike() {
                     bb.to_device(dev).unwrap();
                     bb.train();
                     ctx.trace_begin();
-                    let (p2, p3, p4, p5, gs) = with_autocast(amp, || bb.forward_pyramid(&x).unwrap());
+                    let outs = with_autocast(amp, || bb.forward_pyramid(&x).unwrap());
                     let ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
-                    let term = |t: &Tensor| {
-                        let f = t.to_dtype(DType::F32).unwrap();
-                        f.mul(&f).unwrap().mean_all().unwrap()
-                    };
-                    let outs = [p2, p3, p4, p5, gs];
-                    let loss = outs.iter().map(term).reduce(|a, b| a.add(&b).unwrap()).unwrap();
+                    let outs_arr = [outs.0, outs.1, outs.2, outs.3, outs.4];
+                    let loss = pyr_mean_sq_f32((
+                        outs_arr[0].clone(),
+                        outs_arr[1].clone(),
+                        outs_arr[2].clone(),
+                        outs_arr[3].clone(),
+                        outs_arr[4].clone(),
+                    ));
                     let g = loss.backward().unwrap();
                     let grads: Vec<_> = bb
                         .named_parameters()
@@ -99,7 +98,7 @@ fn v2_vit_checkpoint_forward_and_replay_round_the_qkv_bias_alike() {
                         .filter(|(name, _)| name.starts_with("block"))
                         .map(|(name, p)| (name, bits(g.get(&p).unwrap())))
                         .collect();
-                    (outs.map(|t| bits(&t)), grads, ops)
+                    (outs_arr.map(|t| bits(&t)), grads, ops)
                 };
                 let what = format!("window {window_size} cancel {cancel} amp {amp}");
                 let ((out, grads, ops), (out_ck, grads_ck, ops_ck)) = (run(false), run(true));
@@ -182,11 +181,7 @@ fn check_projection_beyond_f16(dev: Device, (ws, gh, gw, num_reg): (usize, usize
     constant_qkv(&cpu, 65536.0, -65535.5);
     attention_only(&cpu);
     let mut blk = VitBlock::new(64, 4, 2, ws, &mut Init::new(&mut Rng::seed(9621))).unwrap();
-    folo_core::with_no_grad(|| {
-        for ((_, dst), (_, src)) in blk.named_parameters().into_iter().zip(cpu.named_parameters()) {
-            dst.copy_from(&src).unwrap();
-        }
-    });
+    copy_module_state(&blk, &cpu);
     blk.to_device(dev).unwrap();
     let mut rng = Rng::seed(9622);
     let n = num_reg + gh * gw;

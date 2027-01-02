@@ -182,18 +182,9 @@ impl FoloV2Model {
                 )
                     .hash(&mut s);
                 for blk in b.aifi.items() {
-                    let (n1, n2) = (&blk.norm1, &blk.norm2);
-                    (
-                        blk.channels,
-                        blk.heads,
-                        n1.epsilon().to_bits(),
-                        n2.epsilon().to_bits(),
-                        n1.weight.is_some(),
-                        n1.bias.is_some(),
-                        n2.weight.is_some(),
-                        n2.bias.is_some(),
-                    )
-                        .hash(&mut s);
+                    (blk.channels, blk.heads).hash(&mut s);
+                    hash_layer_norm(&mut s, &blk.norm1);
+                    hash_layer_norm(&mut s, &blk.norm2);
                 }
             }
             super::V2Backbone::Vit(vit) => {
@@ -216,26 +207,14 @@ impl FoloV2Model {
                         vit.spec.tap_layers,
                         vit.out_channels,
                         vit.register_tokens.is_some(),
-                        vit.norm.epsilon().to_bits(),
-                        vit.norm.weight.is_some(),
-                        vit.norm.bias.is_some(),
                     ),
                 )
                     .hash(&mut s);
+                hash_layer_norm(&mut s, &vit.norm);
                 for blk in vit.blocks.items() {
-                    let (n1, n2) = (&blk.norm1, &blk.norm2);
-                    (
-                        blk.dim,
-                        blk.heads,
-                        blk.window_size,
-                        n1.epsilon().to_bits(),
-                        n2.epsilon().to_bits(),
-                        n1.weight.is_some(),
-                        n1.bias.is_some(),
-                        n2.weight.is_some(),
-                        n2.bias.is_some(),
-                    )
-                        .hash(&mut s);
+                    (blk.dim, blk.heads, blk.window_size).hash(&mut s);
+                    hash_layer_norm(&mut s, &blk.norm1);
+                    hash_layer_norm(&mut s, &blk.norm2);
                 }
                 for c in [
                     &vit.sta_stem,
@@ -327,22 +306,11 @@ impl FoloV2Model {
             for c in [&sp.proj_p3, &sp.proj_p4, &sp.proj_p5] {
                 hash_conv2d(&mut s, c);
             }
-            (sp.out_norm.epsilon().to_bits(), sp.out_norm.weight.is_some(), sp.out_norm.bias.is_some())
-                .hash(&mut s);
+            hash_layer_norm(&mut s, &sp.out_norm);
             for blk in sp.layers.items() {
-                let (n1, n2) = (&blk.norm1, &blk.norm2);
-                (
-                    blk.d_q,
-                    blk.heads,
-                    blk.geo_hidden,
-                    n1.epsilon().to_bits(),
-                    n2.epsilon().to_bits(),
-                    n1.weight.is_some(),
-                    n1.bias.is_some(),
-                    n2.weight.is_some(),
-                    n2.bias.is_some(),
-                )
-                    .hash(&mut s);
+                (blk.d_q, blk.heads, blk.geo_hidden).hash(&mut s);
+                hash_layer_norm(&mut s, &blk.norm1);
+                hash_layer_norm(&mut s, &blk.norm2);
             }
         }
         for lv in &h.levels {
