@@ -177,7 +177,7 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
     let s1 = eng.step(&Action::Discrete(1)).unwrap();
     let bs1 = beng.step_batch(&disc_acts(&[1, 2])).unwrap();
     assert_close(&row(bs1.frames.as_ref().unwrap(), 0), &s1.frame, 1e-5, 1e-5, "batched b0");
-    assert_fork_restore_exact(&mut eng, &[Action::Discrete(2)]);
+    assert_fork_restore_exact(&mut eng, &[Action::Discrete(2)], true);
 
     // 4. Bit-exact CPU BPTT checkpoint resume with DeltaNet.
     let (ds, _, _, _) = delayed_cue_dataset(16, "reveal");

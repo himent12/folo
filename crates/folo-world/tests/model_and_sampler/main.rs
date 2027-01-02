@@ -153,7 +153,7 @@ fn ode_solvers_cfg_and_rollout_fork_determinism() {
     let mut eng = rollout_e(model, euler(2), 777);
     eng.reset_tensor(ctx, Some(777)).unwrap();
     let snap = eng.fork_state();
-    let steps = assert_fork_restore_exact(&mut eng, &disc_acts(&[1, 2]));
+    let steps = assert_fork_restore_exact(&mut eng, &disc_acts(&[1, 2]), false);
     assert!(
         steps[0].step == 1
             && steps[1].step == 2
@@ -456,7 +456,7 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
         if !is_cont {
             assert_eq!(eng.state().action_history.to_vec::<u32>().unwrap(), vec![4, 2, 1]);
         }
-        let steps = assert_fork_restore_exact(&mut eng, &[a3, a2]);
+        let steps = assert_fork_restore_exact(&mut eng, &[a3, a2], false);
         assert_ne!(bits(&null_out.frame), bits(&steps[0].frame));
         let mut bad = eng.fork_state();
         bad.action_history = Tensor::zeros([1, 1]);

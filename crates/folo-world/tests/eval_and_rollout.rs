@@ -32,7 +32,7 @@ struct PhaseSpec {
     pred_done_at: &'static [usize],
     perturb_from_k: Option<usize>,
     nan_done_at: Option<usize>,
-    mem_ch: usize,
+    with_memory: bool,
 }
 
 impl Default for PhaseSpec {
@@ -45,7 +45,7 @@ impl Default for PhaseSpec {
             pred_done_at: &[],
             perturb_from_k: None,
             nan_done_at: None,
-            mem_ch: 0,
+            with_memory: false,
         }
     }
 }
@@ -54,7 +54,7 @@ impl PhaseSpec {
     fn build(self) -> (impl WorldModel, Arc<AtomicUsize>, SeenLog) {
         let cfg = tiny_cfg(16, self.ctx_len, self.num_actions)
             .with_reward_done(self.rd)
-            .with_memory_channels(self.mem_ch);
+            .with_memory_channels(if self.with_memory { 4 } else { 0 });
         let (calls, seen) = (Arc::new(AtomicUsize::new(0)), SeenLog::default());
         let (c_ref, s_ref) = (calls.clone(), seen.clone());
         let mut m = FnMemWorldModel::new(cfg, move |x_t, context, _, _, action, memory| {
@@ -89,7 +89,7 @@ impl PhaseSpec {
                 .transpose()?;
             Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
         });
-        if self.mem_ch > 0 {
+        if self.with_memory {
             m.action_history = true;
             m = m.with_mem_shape(|b, hw| [b, 4, hw[0] / 8, hw[1] / 8]);
         }
@@ -262,7 +262,7 @@ fn evaluate_dataset_terminal_aligned_probes_dedup_semantics_and_validation() {
         make_phase_ds(8, vec![0, 1, 2, 3, 1, 2, 3], Some(mk_d(7, 5, DoneFlag::Terminated)), None, 4);
     ds_b.episodes[0].transitions.rewards = Some(Vec::new());
     let (mem_m, _, seen_log) =
-        PhaseSpec { num_actions: 4, pred_done_at: &[5], mem_ch: 4, ..Default::default() }.build();
+        PhaseSpec { num_actions: 4, pred_done_at: &[5], with_memory: true, ..Default::default() }.build();
     let mut e_mem = rollout_e(mem_m, sc, 7);
     assert_eq!(WorldEvaluator::evaluate_dataset(&mut e_mem, &ds_b, &cfg0).unwrap().report.done_f1, Some(1.0));
     let seen = seen_log.lock().unwrap();

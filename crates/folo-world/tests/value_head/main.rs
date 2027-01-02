@@ -103,7 +103,7 @@ fn symlog_twohot_roundtrip_and_grad_checks() {
     )
     .unwrap();
 
-    let head = make_value_head(tiny_value_cfg(3, vec![4, 8], 8, 11, 5.0), 99, 0.0, false);
+    let head = make_value_head(tiny_value_cfg(3, vec![4, 8], 8, 11, 5.0), 99, None, false);
     let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, &mut Rng::seed(11));
     assert!(output_f32(&head.forward_logits(&x).unwrap()).iter().all(|&v| v == 0.0));
     assert!(output_f32(&head.predict_value(&x).unwrap()).iter().all(|&v| v.abs() < 1e-5));
@@ -167,7 +167,7 @@ fn compute_lambda_returns_analytical_and_validation() {
 fn world_value_head_io_bytes_f16_and_gpu_parity() {
     let dir = TestDir::new("folo-value-head-io");
     let cfg = tiny_value_cfg(4, vec![8, 16], 16, 51, 12.0);
-    let head = make_value_head(cfg.clone(), 42, 0.25, true);
+    let head = make_value_head(cfg.clone(), 42, Some((7, 0.25)), true);
     let x = Tensor::randn([3, 4, 8, 8], 0.0, 1.0, &mut Rng::seed(100));
     let (ref_l, ref_v) =
         (output_f32(&head.forward_logits(&x).unwrap()), output_f32(&head.predict_value(&x).unwrap()));
@@ -199,7 +199,12 @@ fn world_value_head_io_bytes_f16_and_gpu_parity() {
     );
 
     let Some(dev) = gpu() else { return };
-    let cpu_h = make_value_head(tiny_value_cfg(8, vec![16, 32], 32, 65, 15.0).with_groups(8), 314, 0.2, true);
+    let cpu_h = make_value_head(
+        tiny_value_cfg(8, vec![16, 32], 32, 65, 15.0).with_groups(8),
+        314,
+        Some((271, 0.2)),
+        true,
+    );
     let mut gpu_h = prep_gpu(cpu_h.clone_weights().unwrap(), dev, DType::F32, true);
     let (xc, tc) = (
         Tensor::randn([4, 8, 16, 16], 0.0, 1.0, &mut Rng::seed(999)),

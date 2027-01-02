@@ -249,27 +249,40 @@ pub fn zero_init_expected_velocity(x_t: &Tensor, ctx: &Tensor, t: &Tensor, tau: 
 }
 
 /// Assert that forking `eng`, stepping through `actions`, restoring the fork, and re-stepping
-/// yields bit-identical frames, raw latents, and recurrent memory (when present).
+/// yields bit-identical frames, raw latents, and recurrent memory.
+///
+/// Captures immutable F32 bit snapshots immediately after each step so buffer reuse across passes
+/// cannot mask overwrites, and requires `eng.state().memory` to be `Some` iff `expect_memory`.
 #[track_caller]
 pub fn assert_fork_restore_exact<W: WorldModel>(
     eng: &mut RolloutEngine<W>,
     actions: &[Action],
+    expect_memory: bool,
 ) -> Vec<folo_world::RolloutStep> {
     let snap = eng.fork_state();
-    let first: Vec<_> = actions.iter().map(|a| eng.step(a).unwrap()).collect();
-    let mem_first = eng.state().memory.as_ref().map(bits);
+    let capture = |eng: &mut RolloutEngine<W>| {
+        let mut steps = Vec::with_capacity(actions.len());
+        let mut step_bits = Vec::with_capacity(actions.len());
+        for a in actions {
+            let s = eng.step(a).unwrap();
+            let mem = if expect_memory {
+                Some(bits(eng.state().memory.as_ref().expect("expected recurrent memory state")))
+            } else {
+                assert!(eng.state().memory.is_none(), "unexpected recurrent memory state");
+                None
+            };
+            step_bits.push((bits(&s.frame), bits(&s.raw_latent), mem));
+            steps.push(s);
+        }
+        (steps, step_bits)
+    };
+    let (_, first_bits) = capture(eng);
     eng.restore_state(snap).unwrap();
-    let second: Vec<_> = actions.iter().map(|a| eng.step(a).unwrap()).collect();
-    let mem_second = eng.state().memory.as_ref().map(bits);
-    for (i, (a, b)) in first.iter().zip(&second).enumerate() {
-        assert_eq!(
-            (bits(&a.frame), bits(&a.raw_latent)),
-            (bits(&b.frame), bits(&b.raw_latent)),
-            "fork/restore step {i}"
-        );
+    let (second_steps, second_bits) = capture(eng);
+    for (i, (a, b)) in first_bits.iter().zip(&second_bits).enumerate() {
+        assert_eq!(a, b, "fork/restore step {i}");
     }
-    assert_eq!(mem_first, mem_second, "fork/restore memory");
-    first
+    second_steps
 }
 
 /// Assert that every item in `items` produces `Err` under `check`.

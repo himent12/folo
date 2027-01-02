@@ -387,7 +387,7 @@ fn cpu_vae_trainer_converges_and_latent_flow_model_contracts() {
                 && s1.reward().unwrap().is_some()
                 && s1.done().unwrap().is_some()
         );
-        assert_fork_restore_exact(&mut eng, &disc_acts(&[3, 4]));
+        assert_fork_restore_exact(&mut eng, &disc_acts(&[3, 4]), false);
     }
 }
 

@@ -20,6 +20,7 @@ use common::{
     randomize_zero_init_layers, rollout_e, row, synth_image, t_f32, tiny_cfg, tiny_cont_cfg, tiny_vae,
 };
 
+/// Mock [`WorldModel`] that toggles reward-head emission mid-stream via `emit_reward`.
 pub(crate) fn schema_flip_model(dev: Device, emit_reward: Arc<AtomicBool>) -> impl WorldModel {
     FnMemWorldModel::new(tiny_cfg(8, 1, 2).with_reward_done(true), move |x, _, _, _, _, _| {
         let b = x.dims4()?.0;

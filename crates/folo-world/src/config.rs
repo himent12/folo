@@ -216,9 +216,14 @@ impl WorldActionConfig {
         }
     }
 
-    pub(crate) fn check_matches_space(&self, space: &ActionSpace, caller: &str) -> Result<()> {
+    /// Validate `space` and verify its action config matches `self`, formatting any mismatch lazily.
+    pub(crate) fn check_matches_space(
+        &self,
+        space: &ActionSpace,
+        msg: impl FnOnce(&Self) -> String,
+    ) -> Result<()> {
         let got = Self::from_action_space(space)?;
-        invalid_if!(got != *self, "{caller}: action config {got:?} does not match model {self:?}");
+        invalid_if!(got != *self, "{}", msg(&got));
         Ok(())
     }
 }

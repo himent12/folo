@@ -12,7 +12,7 @@ use folo_data::world::{
 };
 use folo_nn::Module;
 
-use super::config::WorldTrainConfig;
+use super::config::{WorldTrainConfig, validate_dataset_action_compat};
 use super::latent::{LatentEpisodeCache, LatentEpochIter, LatentLoaderConfig, LatentSequenceLoader};
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
@@ -79,7 +79,7 @@ pub(super) fn validate_val_dataset(
     val_ds: Option<&dyn WorldDataset>,
 ) -> Result<()> {
     if let Some(vds) = val_ds {
-        cfg.model.action.check_matches_space(vds.action_space(), "WorldTrainer")?;
+        validate_dataset_action_compat(&cfg.model.action, vds.action_space())?;
         invalid_if!(
             vds.action_space() != train_space,
             "validation dataset action space {:?} does not match training dataset action space {:?}",

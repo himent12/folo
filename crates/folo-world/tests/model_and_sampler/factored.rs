@@ -5,7 +5,7 @@ use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Tensor, no_grad};
 use folo_world::{
     DiTWorldModel, FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel, NativeSampler, OdeSolver,
-    SampleConfig, TimeSchedule, WorldError, WorldModel, WorldModelConfig, WorldScale,
+    SampleConfig, TimeSchedule, VelocityOutput, WorldError, WorldModel, WorldModelConfig, WorldScale,
     sample_next_frame_from_noise, sample_next_frame_from_noise_with_memory,
 };
 
@@ -307,18 +307,33 @@ fn latent_wrappers_select_their_single_native_backbone() -> folo_world::Result<(
 
 #[test]
 fn custom_router_can_use_a_different_backbone_for_the_null_branch() -> folo_world::Result<()> {
+    struct Router(FlowWorldModel, FlowWorldModel);
+    impl folo_nn::Module for Router {
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn folo_nn::Module)) {
+            f("conditioned", &self.0);
+            f("null", &self.1);
+        }
+    }
+    impl WorldModel for Router {
+        fn config(&self) -> &WorldModelConfig {
+            self.0.config()
+        }
+        fn predict_velocity(
+            &self,
+            x: &Tensor,
+            ctx: &Tensor,
+            t: &Tensor,
+            tau: &Tensor,
+            a: &Tensor,
+        ) -> folo_world::Result<VelocityOutput> {
+            (if a.to_vec::<u32>()?[0] == 5 { &self.1 } else { &self.0 }).predict_velocity(x, ctx, t, tau, a)
+        }
+    }
+
     let (_guard, mut rng, cfg) = (no_grad(), Rng::seed(283), tiny_cfg(8, 2, 5));
-    let (m0, m1) = (
-        std::sync::Arc::new(FlowWorldModel::new(cfg.clone(), &mut rng)?),
-        std::sync::Arc::new(FlowWorldModel::new(cfg.clone(), &mut rng)?),
-    );
-    randomize_zero_init_layers(m0.as_ref(), 22, 0.04);
-    randomize_zero_init_layers(m1.as_ref(), 24, 0.04);
-    let (c0, u1) = (m0.clone(), m1.clone());
-    let router = FnWorldModel::new(cfg, move |x, ctx, t, tau, a| {
-        (if a.to_vec::<u32>()?[0] == 5 { u1.as_ref() } else { c0.as_ref() })
-            .predict_velocity(x, ctx, t, tau, a)
-    });
+    let router = Router(FlowWorldModel::new(cfg.clone(), &mut rng)?, FlowWorldModel::new(cfg, &mut rng)?);
+    randomize_zero_init_layers(&router.0, 22, 0.04);
+    randomize_zero_init_layers(&router.1, 24, 0.04);
     assert!(router.native_sampler().is_none());
     let (action, null) = (t_u32(&[2], [1]), t_u32(&[5], [1]));
     let (ctx, z0) =
@@ -329,8 +344,8 @@ fn custom_router_can_use_a_different_backbone_for_the_null_branch() -> folo_worl
     for time in [0.0f32, 0.5] {
         let t = t_f32(&[time], [1]);
         let (c, u) = (
-            m0.predict_velocity(&x, &ctx, &t, &tau, &action)?.velocity,
-            m1.predict_velocity(&x, &ctx, &t, &tau, &null)?.velocity,
+            router.0.predict_velocity(&x, &ctx, &t, &tau, &action)?.velocity,
+            router.1.predict_velocity(&x, &ctx, &t, &tau, &null)?.velocity,
         );
         assert_ne!(bits(&c), bits(&u));
         x = x.add(&u.add(&c.sub(&u)?.mul_scalar(1.7)?)?.mul_scalar(0.5)?)?;

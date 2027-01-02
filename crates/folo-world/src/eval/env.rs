@@ -18,7 +18,12 @@ pub(super) fn evaluate_env<W: WorldModel>(
     cfg.validate()?;
     env_cfg.validate()?;
     let probe_env = create_env(env_name, env_cfg.clone())?;
-    engine.model().config().action.check_matches_space(&probe_env.action_space(), "evaluate_env")?;
+    let model_act = &engine.model().config().action;
+    model_act.check_matches_space(&probe_env.action_space(), |got| {
+        format!(
+            "evaluate_env: environment `{env_name}` action config {got:?} does not match model {model_act:?}"
+        )
+    })?;
     drop(probe_env);
 
     let mut acc = HorizonAccum::new(cfg.horizon);

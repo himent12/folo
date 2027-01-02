@@ -93,6 +93,7 @@ pub(crate) fn mk_planner<W: WorldModel>(
     WorldPlanner::new(model, euler(1), space.clone(), cfg).unwrap()
 }
 
+/// Build a [`WorldPlanner`] backed by a [`BatchedRolloutEngine`] with fixed `batch` width and `seed`.
 pub(crate) fn from_batched<W: WorldModel>(
     model: W,
     batch: usize,

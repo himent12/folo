@@ -247,7 +247,11 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
         randomize_zero_init_layers(&base, 101, 0.12);
         if mem_ch == 0 {
             let (mut rng, _g) = (Rng::seed(9), no_grad());
-            let ((z0, ctx), act) = (rand_x_ctx(1, 3, 2, 16, 16, 0.5, &mut rng), t_u32(&[2], [1]));
+            let (ctx, z0, act) = (
+                Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng),
+                Tensor::randn([1, 3, 16, 16], 0.0, 1.0, &mut rng),
+                t_u32(&[2], [1]),
+            );
             let sample = |sc: SampleConfig| {
                 bits(&sample_next_frame_from_noise(&base, &ctx, &act, &z0, &sc).unwrap().frame)
             };

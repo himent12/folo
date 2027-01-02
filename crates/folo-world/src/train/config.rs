@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use folo_core::Device;
-use folo_data::world::{FlipActionMap, SequenceAugmentConfig};
+use folo_data::world::{ActionSpace, FlipActionMap, SequenceAugmentConfig};
 use folo_nn::optim::{AdamW, MuSgd, Optimizer, StandardGroups};
 use folo_nn::{EmaPowerConfig, LrSchedule, WsdTail};
 use serde::{Deserialize, Serialize};
@@ -274,6 +274,15 @@ fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldAction
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_dataset_action_compat(
+    model_act: &WorldActionConfig,
+    ds_space: &ActionSpace,
+) -> Result<()> {
+    model_act.check_matches_space(ds_space, |got| {
+        format!("model action config {model_act:?} does not match dataset action space {got:?}")
+    })
 }
 
 pub(super) fn validate_resume_config_compat(s: &WorldTrainConfig, c: &WorldTrainConfig) -> Result<()> {

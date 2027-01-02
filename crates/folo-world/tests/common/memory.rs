@@ -94,12 +94,15 @@ pub fn delayed_cue_dataset(
             .collect();
         build_episode(id, frames, vec![0, 0, 0, 0, 0, 0, 1, 0, 0], None, None)
     };
-    let ds = Arc::new(build_dataset(
-        Split::Train,
-        ActionSpace::Discrete { names: vec!["step".into(), second_action.into()] },
-        size,
-        vec![mk("red_0", &red), mk("blue_0", &blue)],
-    ));
+    let ds = Arc::new(InMemoryWorldDataset {
+        fps: 10.0,
+        ..build_dataset(
+            Split::Train,
+            ActionSpace::Discrete { names: vec!["step".into(), second_action.into()] },
+            size,
+            vec![mk("red_0", &red), mk("blue_0", &blue)],
+        )
+    });
     (ds, red, blue, gray)
 }
 

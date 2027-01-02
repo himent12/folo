@@ -16,7 +16,8 @@ const DIT_ZERO_PATS: &[&str] = &["adaln.proj.", "final_film.proj.", "final_proj.
 fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
     let Some(dev) = gpu() else { return };
     let (_guard, mut rng) = (FusedGuard, Rng::seed(4101));
-    let base_cpu = flow_raw(tiny_cfg(32, 2, 5).with_reward_done(true), 11);
+    let cfg = tiny_cfg(32, 2, 5).with_reward_done(true);
+    let base_cpu = flow_raw(cfg.clone(), 11);
     perturb_layers(&base_cpu, 12, 0.15, &["film.proj.", "out_film.proj.", "out_conv."]);
 
     let (x_c, ctx_c) = rand_x_ctx(2, 3, 2, 32, 32, 0.5, &mut rng);
@@ -70,7 +71,9 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
     }
 
     let (pctx, pdev) = private_gpu_ctx(8);
-    let trace_model = prep_gpu(clone_flow_model(&base_cpu, Device::Cpu), pdev, DType::F32, true);
+    let trace_model = flow_raw(cfg, 21);
+    perturb_layers(&trace_model, 22, 0.15, &["film.proj.", "out_film.proj.", "out_conv."]);
+    let trace_model = prep_gpu(trace_model, pdev, DType::F32, true);
     let [xp, ctxp, tp, taup] = trace_inputs(32, pdev, &mut rng);
     let actp = to_dev(&t_u32(&[1, 2], [1, 2]), pdev);
     let _ng = no_grad();

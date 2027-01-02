@@ -54,7 +54,10 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
     let ctx_len = engine.model().config().context_len;
     let h_steps = cfg.horizon;
     let space = ds.action_space();
-    engine.model().config().action.check_matches_space(space, "evaluate_dataset")?;
+    let model_act = &engine.model().config().action;
+    model_act.check_matches_space(space, |got| {
+        format!("evaluate_dataset: dataset action config {got:?} does not match model {model_act:?}")
+    })?;
 
     let mut out = DatasetAccum {
         acc: HorizonAccum::new(h_steps),

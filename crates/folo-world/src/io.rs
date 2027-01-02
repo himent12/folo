@@ -102,7 +102,12 @@ impl WorldWeightsMeta {
         check_pos_usize(self.default_denoise_steps, "default_denoise_steps")?;
         self.model.validate()?;
         if let Some(ref space) = self.action_space {
-            self.model.action.check_matches_space(space, "WorldWeightsMeta")?;
+            self.model.action.check_matches_space(space, |got| {
+                format!(
+                    "WorldWeightsMeta action_space ({got:?}) does not match model.action ({:?})",
+                    self.model.action
+                )
+            })?;
         }
         Ok(())
     }

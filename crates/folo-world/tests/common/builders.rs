@@ -335,11 +335,16 @@ pub fn row(t: &Tensor, idx: usize) -> Tensor {
     t.narrow(0, idx, 1).unwrap()
 }
 
-/// Construct a [`WorldValueHead`], optionally perturbing `out.` weights and switching to eval mode.
-pub fn make_value_head(cfg: WorldValueHeadConfig, seed: u64, out_std: f32, eval: bool) -> WorldValueHead {
+/// Construct a [`WorldValueHead`], optionally perturbing `out.` weights with `(seed, std)` and switching to eval mode.
+pub fn make_value_head(
+    cfg: WorldValueHeadConfig,
+    seed: u64,
+    perturb: Option<(u64, f32)>,
+    eval: bool,
+) -> WorldValueHead {
     let head = WorldValueHead::new(cfg, &mut Rng::seed(seed)).unwrap();
-    if out_std > 0.0 {
-        perturb_layers(&head, seed ^ 0xBEEF, out_std, &["out."]);
+    if let Some((pseed, std)) = perturb {
+        perturb_layers(&head, pseed, std, &["out."]);
     }
     if eval {
         head.eval();

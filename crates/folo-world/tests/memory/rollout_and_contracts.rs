@@ -27,7 +27,7 @@ fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
 
     let s1 = ce.step(&Action::Discrete(1)).unwrap();
     assert!(ce.state().memory.as_ref().unwrap().to_vec::<f32>().unwrap().iter().any(|v| v.abs() > 1e-5));
-    assert_fork_restore_exact(&mut ce, &disc_acts(&[2, 3]));
+    assert_fork_restore_exact(&mut ce, &disc_acts(&[2, 3]), true);
 
     ce.reset_tensor(init_ctx.clone(), Some(777)).unwrap();
     assert!(ce.state().memory.as_ref().unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0));
@@ -65,8 +65,13 @@ fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
     let mut ec1 = rollout_e(mc1, euler(1), 888);
     ec1.reset_tensor(Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng), Some(888)).unwrap();
     let _ = ec1.step(&Action::Discrete(1)).unwrap();
-    assert_fork_restore_exact(&mut ec1, &disc_acts(&[1, 1, 1]));
+    let snap1 = ec1.fork_state();
+    let ra: Vec<_> = (0..3).map(|_| bits(&ec1.step(&Action::Discrete(1)).unwrap().frame)).collect();
+    let m1a = bits(ec1.state().memory.as_ref().unwrap());
     assert!(ec1.plan_replays() >= 2, "refusal={:?}", ec1.plan_refusal());
+    ec1.restore_state(snap1).unwrap();
+    let rb: Vec<_> = (0..3).map(|_| bits(&ec1.step(&Action::Discrete(1)).unwrap().frame)).collect();
+    assert_eq!((ra, m1a), (rb, bits(ec1.state().memory.as_ref().unwrap())));
 }
 
 #[test]
