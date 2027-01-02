@@ -30,10 +30,12 @@ const TOL_F32_DEC: (f64, f64) = (1e-3, 1e-5);
 const TOL_F16_RAW: (f64, f64) = (1e-1, 5e-3);
 const TOL_F16_DEC: (f64, f64) = (0.5, 5e-3);
 
+/// Returns `true` when `FOLO_ONNX_REQUIRED` is set to a non-zero value.
 pub(super) fn required() -> bool {
     std::env::var("FOLO_ONNX_REQUIRED").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Locate the Python interpreter with `onnxruntime` installed, or skip unless `FOLO_ONNX_REQUIRED` is set.
 pub(super) fn python_or_skip() -> Option<std::path::PathBuf> {
     let py = onnx_python();
     if py.is_none() {
@@ -44,10 +46,12 @@ pub(super) fn python_or_skip() -> Option<std::path::PathBuf> {
     py
 }
 
+/// Draw seeded uniform `[0, 1)` NCHW image inputs.
 pub(super) fn rand_images(dims: [usize; 4], seed: u64) -> Tensor {
     Tensor::rand_uniform(dims, 0.0, 1.0, &mut CoreRng::seed(seed))
 }
 
+/// Build, BN-calibrate via one warmup batch, and fuse a task model for ONNX parity testing.
 pub(super) fn calibrated<M: Module>(
     cfg: &ModelConfig,
     seed: u64,
@@ -61,6 +65,7 @@ pub(super) fn calibrated<M: Module>(
     m
 }
 
+/// Randomize BN/head/FullPad weights on `cal`, run `warmup` to populate BN stats, and copy all tensors to `dst`.
 pub(super) fn randomize_and_copy(
     cal: &dyn Module,
     dst: &dyn Module,
@@ -94,6 +99,7 @@ pub(super) fn randomize_and_copy(
     }
 }
 
+/// Write `t` as raw little-endian `f32` bytes under `dir/name` and return its manifest descriptor.
 pub(super) fn dump(dir: &Path, name: &str, t: &Tensor) -> Value {
     std::fs::write(dir.join(name), f32s(t).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
     json!({ "file": name, "shape": t.dims() })
@@ -197,6 +203,7 @@ pub(super) fn ref_v2(out: &HeadOutputV2, decode: bool, max_det: usize, dir: &Pat
     }
 }
 
+/// Write an ONNX model, its inputs, and expected reference outputs into `dir` and append the test case to `cases`.
 pub(super) fn push_case(
     cases: &mut Vec<Value>,
     dir: &Path,
@@ -223,6 +230,7 @@ pub(super) fn push_case(
     cases.push(case);
 }
 
+/// Invoke `bench/parity/onnx_check.py` against the written manifest and assert every case passes.
 pub(super) fn run_onnx_check(py: &Path, dir: &Path, cases: Vec<Value>) {
     let manifest = dir.join("manifest.json");
     std::fs::write(&manifest, serde_json::to_vec_pretty(&json!({ "cases": cases })).unwrap()).unwrap();
@@ -250,6 +258,7 @@ fn small_convnext(widths: [usize; 4], seed: u64) -> V2Backbone {
     V2Backbone::ConvNeXt(Box::new(bb))
 }
 
+/// Build a tiny custom ConvNeXt-backed [`FoloV2Model`] with randomized BN params for ONNX tests.
 pub(super) fn small_convnext_v2(seed: u64) -> FoloV2Model {
     let mut m = v2_model(v2_cfg("n", 5).with_convnext_backbone(Some("convnext_t".into())), Some(seed));
     m.backbone = small_convnext(m.backbone.as_convnext().unwrap().out_channels, seed + 1);

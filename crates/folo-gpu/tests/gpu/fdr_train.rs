@@ -212,17 +212,17 @@ fn fdr_summary_and_film_parity_fd_noncontig_and_nof16() {
     let dt = if f16 { DType::F16 } else { DType::F32 };
     let xd = dev_unif([2, 64, 16, 16], -2.0, 2.0, dev, dt, &mut rng).requires_grad_();
     let ys = assert_ops(&ctx, &["fdr_summary"], "sum fwd", || fdr_s(&xd, 16, dt));
-    assert_ops(&ctx, &["fdr_summary_bwd"], "sum bwd", || {
-        ys.backward_with(&full_on([2, 8, 16, 16], 1.0, dt, dev)).unwrap()
-    });
+    let up_s = full_on([2, 8, 16, 16], 1.0, dt, dev);
+    assert_ops(&ctx, &["fdr_summary_bwd"], "sum bwd", || ys.backward_with(&up_s).unwrap());
     let hd = dev_unif([2, 32, 16, 16], -2.0, 2.0, dev, dt, &mut rng).requires_grad_();
     let (gd, bd) = (
         dev_unif([32], -0.5, 0.5, dev, DType::F32, &mut rng).requires_grad_(),
         dev_unif([32], -0.5, 0.5, dev, DType::F32, &mut rng).requires_grad_(),
     );
     let yf = assert_ops(&ctx, &["fdr_film_silu_fwd"], "film fwd", || fdr_f(&hd, &gd, &bd));
+    let up_f = full_on([2, 32, 16, 16], 1.0, dt, dev);
     assert_ops(&ctx, &["fdr_film_silu_bwd_dx_part", "fdr_film_silu_bwd_reduce"], "film bwd", || {
-        yf.backward_with(&full_on([2, 32, 16, 16], 1.0, dt, dev)).unwrap()
+        yf.backward_with(&up_f).unwrap()
     });
 
     let (xp, hp, gp, bp) = (xd.detach(), hd.detach(), gd.detach(), bd.detach());
@@ -558,8 +558,9 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
     let fd = dev_unif([2, 8, 8, 8], -1.0, 1.0, dev, dt, &mut rng).requires_grad_();
     let od = dev_unif([2, 8, 8, 8], 0.0, 1.0, dev, dt, &mut rng).requires_grad_();
     let yd = assert_ops(&ctx, &["fdr_edge_sample_fwd"], "edge fwd", || fdr_e(&fd, &od, 15.0));
+    let up_e = full_on([2, 32, 8, 8], 1.0, dt, dev);
     assert_ops(&ctx, &["fdr_edge_sample_bwd", "fdr_edge_feat_bwd"], "edge bwd", || {
-        yd.backward_with(&full_on([2, 32, 8, 8], 1.0, dt, dev)).unwrap()
+        yd.backward_with(&up_e).unwrap()
     });
     let (fdn, odn) = (fd.detach(), od.detach());
     let yng = with_no_grad(|| fdr_e(&fdn, &odn, 15.0));

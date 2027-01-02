@@ -13,6 +13,7 @@ use folo_vision::loss::{
     assign_batch_device, detection_loss, detection_loss_host, device_loss_supported,
 };
 
+/// Build a seeded synthetic 4-image batch (`[4, 64, A]` boxes, `[4, nc, A]` classes) for GPU/CPU loss parity.
 pub(crate) fn case(seed: u64, size: u32, nc: usize) -> (Anchors, Tensor, Tensor, Vec<ImageTargets>) {
     let anchors = make_anchors(size, size, &[8, 16, 32], 0.5);
     let (a, b, s, mut rng) = (anchors.len(), 4, size as f32, Rng::seed(seed));
@@ -44,12 +45,15 @@ pub(crate) fn case(seed: u64, size: u32, nc: usize) -> (Anchors, Tensor, Tensor,
     (anchors, box_raw, cls_raw, targets)
 }
 
+/// Construct a single-anchor table at grid coordinate `pt` with `stride`.
 pub(crate) fn single_anchor(pt: [f32; 2], stride: f32) -> Anchors {
     Anchors { points: vec![pt], strides: vec![stride], ..Default::default() }
 }
+/// Construct a single-image target batch containing one class-0 ground-truth box.
 pub(crate) fn single_gt(x1: f32, y1: f32, x2: f32, y2: f32) -> Vec<ImageTargets> {
     vec![ImageTargets { boxes: vec![Xyxy::new(x1, y1, x2, y2)], labels: vec![0], weights: None }]
 }
+/// Repeat a 1-side DFL bin pattern `pat` identically across all 4 sides and `a` anchors (`[1, 4*R, a]`).
 pub(crate) fn side_pattern(pat: &[f32], a: usize) -> Tensor {
     let r = pat.len();
     let mut data = vec![0.0f32; 4 * r * a];
@@ -61,6 +65,7 @@ pub(crate) fn side_pattern(pat: &[f32], a: usize) -> Tensor {
     Tensor::from_slice(&data, [1, 4 * r, a]).unwrap()
 }
 
+/// Assert that GPU and CPU batch assignments match identically in indices/labels and within tolerance in scores.
 pub(crate) fn assert_same_assignment(got: &BatchAssignment, want: &BatchAssignment) {
     assert!(want.num_fg() > 0);
     assert_eq!(
@@ -72,6 +77,7 @@ pub(crate) fn assert_same_assignment(got: &BatchAssignment, want: &BatchAssignme
     }
 }
 
+/// Outputs and box/class input gradients from a paired CPU-vs-GPU detection loss run.
 pub(crate) struct ParityRun {
     pub want: LossOutput,
     pub got: LossOutput,
@@ -81,6 +87,7 @@ pub(crate) struct ParityRun {
     pub g_cls_cpu: Option<Vec<f32>>,
 }
 
+/// Tolerances and check flags for [`check_parity`].
 #[derive(Clone, Copy)]
 pub(crate) struct ParityOpts {
     pub check_asg: bool,
@@ -91,6 +98,7 @@ pub(crate) struct ParityOpts {
     pub scale_floor: f32,
 }
 
+/// Default strict numerical parity tolerances for GPU loss math tests.
 pub(crate) const MATH_OPTS: ParityOpts = ParityOpts {
     check_asg: true,
     check_cls: true,
@@ -100,6 +108,7 @@ pub(crate) const MATH_OPTS: ParityOpts = ParityOpts {
     scale_floor: 1e-4,
 };
 
+/// Run `detection_loss_host` (CPU) and `detection_loss` (GPU) with backward and return both outputs and grads.
 pub(crate) fn run_parity(
     dev: Device,
     anc: &Anchors,
@@ -127,6 +136,7 @@ pub(crate) fn run_parity(
     }
 }
 
+/// Run [`run_parity`] and assert loss, assignment, and gradient agreement within `opts`.
 #[track_caller]
 pub(crate) fn check_parity(
     dev: Device,

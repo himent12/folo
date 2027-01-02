@@ -37,24 +37,31 @@ use folo_vision::{Predictor, TrainConfig, TrainData, TrainOptions, Trainer};
 
 type ParamWatch = Arc<Mutex<Option<(folo_core::Tensor, Vec<f32>)>>>;
 
+/// Synthetic 2-class (`circle`, `square`) dataset config with seed 3.
 pub(crate) fn shapes(train: usize, val: usize, imgsz: u32) -> SyntheticConfig {
     shapes_cfg(train, val, imgsz, 3, &["circle", "square"])
 }
+/// Build a [`TrainData`] from a [`SyntheticConfig`].
 pub(crate) fn data(cfg: &SyntheticConfig) -> TrainData {
     synth_train_data(cfg)
 }
+/// Tiny CPU training config for fast integration tests.
 pub(crate) fn micro_config(epochs: u32) -> TrainConfig {
     micro_train_cfg(epochs)
 }
+/// Create a temporary test run directory scoped under `train-<name>`.
 pub(crate) fn run_dir(name: &str) -> TestDir {
     TestDir::new(&format!("train-{name}"))
 }
+/// Resume a [`Trainer`] from checkpoint `p` with default overrides.
 pub(crate) fn resume(p: impl AsRef<Path>, td: TrainData, opts: TrainOptions) -> Trainer {
     Trainer::resume(p, td, opts, ResumeOverrides::default()).unwrap()
 }
+/// Build [`TrainOptions`] for `dir` that pauses cleanly after `after_epoch`.
 pub(crate) fn opts_stop(dir: &Path, after_epoch: u32) -> TrainOptions {
     TrainOptions { after_epoch: Some(Box::new(StopAfter(after_epoch))), ..train_opts(Some(dir)).0 }
 }
+/// Read and parse a JSON file from disk.
 pub(crate) fn read_json(p: impl AsRef<Path>) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }

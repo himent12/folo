@@ -17,10 +17,15 @@ use folo_gpu::{
 use folo_nn::Module;
 use half::f16;
 
-/// Lock order: `TEST_LOCK` first, then the device mutex of `shared_gpu_locked` or `private_coop_ctx`.
+/// Shared read lock for ordinary tests; `poison_uninit(true)` acquires a write lock via `PoisonGuard`.
+///
+/// Lock order: `TEST_LOCK` (read or write) first, then the device mutex of [`shared_gpu_locked`] or
+/// [`private_coop_ctx`]. The reverse order deadlocks against every test that follows this one.
 pub(crate) static TEST_LOCK: RwLock<()> = RwLock::new(());
 static SHARED_GPU_LOCK: Mutex<()> = Mutex::new(());
 
+/// Panics when no thread holds `TEST_LOCK`, so a device helper called before it fails instead of hanging.
+/// Another test's guard can hide the mistake in a parallel run; running the test alone always shows it.
 #[track_caller]
 fn assert_test_lock_held() {
     assert!(
@@ -67,7 +72,8 @@ impl Drop for PreflightCapGuard {
     }
 }
 
-fn is_usable_adapter(ctx: &GpuContext) -> bool {
+/// Returns `false` and logs a skip note for software adapters unless `FOLO_GPU_TEST_SOFTWARE` is set.
+pub(crate) fn is_usable_adapter(ctx: &GpuContext) -> bool {
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
         return false;
@@ -75,6 +81,7 @@ fn is_usable_adapter(ctx: &GpuContext) -> bool {
     true
 }
 
+/// The shared context and its mutex. The caller must already hold `TEST_LOCK`.
 #[track_caller]
 pub(crate) fn shared_gpu_locked() -> Option<(MutexGuard<'static, ()>, GpuContext, Device)> {
     assert_test_lock_held();
@@ -106,7 +113,8 @@ impl Drop for PrivateSlot {
     }
 }
 
-/// Keep bound until the last use of the device and its tensors.
+/// Guard owning a private GPU context and its slot ordinal.
+/// Keep this guard bound (even as `_ctx`) until the last use of the device and its tensors.
 pub(crate) struct PrivateContext {
     ctx: GpuContext,
     _slot: PrivateSlot,
@@ -118,6 +126,8 @@ impl Deref for PrivateContext {
     }
 }
 
+/// A context of its own, registered for this test. The caller must already hold `TEST_LOCK`, because caps that other
+/// tests set under its write lock, such as `set_storage_slots_cap`, apply to every context of the process.
 #[track_caller]
 pub(crate) fn private_dev_opts(opts: GpuOptions) -> Option<(Device, PrivateContext)> {
     assert_test_lock_held();
@@ -167,29 +177,39 @@ fn private_slots_and_context_cache_reuse() {
     assert_eq!(PrivateSlot::acquire().device(), other);
     drop(rep);
 
-    // 2. Stale context cache releases replaced queue before thread exit & refreshes backend/context.
-    let Some((dev, ctx)) = private_dev() else { return };
-    let old_backend = folo_core::backend::backend(dev).unwrap();
-    let old_ctx = folo_gpu::context_for(dev).unwrap();
-    assert!(old_ctx.same_device(&ctx));
-    let marker = ctx.cached_static_value(0, &[], 1, || Ok::<_, ()>(())).unwrap();
-    let old = std::sync::Arc::downgrade(&marker);
-    drop(marker);
-    std::thread::spawn(move || {
-        assert!(folo_gpu::context_for(Device::Gpu(usize::MAX)).is_none());
-        assert!(folo_gpu::context_for(dev).unwrap().same_device(&ctx));
-        ctx.sync().unwrap();
+    // 2. Stale context cache releases replaced queue before thread exit (no strong refs kept alive).
+    {
+        let Some((dev, ctx)) = private_dev() else { return };
+        let marker = ctx.cached_static_value(0, &[], 1, || Ok::<_, ()>(())).unwrap();
+        let old = std::sync::Arc::downgrade(&marker);
+        drop(marker);
+        std::thread::spawn(move || {
+            assert!(folo_gpu::context_for(Device::Gpu(usize::MAX)).is_none());
+            assert!(folo_gpu::context_for(dev).unwrap().same_device(&ctx));
+            ctx.sync().unwrap();
+            drop(ctx);
+            let (next, _fresh) = private_dev().unwrap();
+            assert_eq!(next, dev);
+            assert!(old.upgrade().is_none());
+        })
+        .join()
+        .unwrap();
+    }
+
+    // 3. Reused ordinal refreshes both the registered backend and GPU context.
+    {
+        let Some((dev, ctx)) = private_dev() else { return };
+        let old_backend = folo_core::backend::backend(dev).unwrap();
+        let old_ctx = folo_gpu::context_for(dev).unwrap();
+        assert!(old_ctx.same_device(&ctx));
         drop(ctx);
         let (next, fresh) = private_no_f16_dev().expect("second private device on a usable adapter");
         assert_eq!(next, dev);
-        assert!(old.upgrade().is_none());
         assert!(!old_ctx.same_device(&fresh));
         assert!(folo_gpu::context_for(dev).unwrap().same_device(&fresh));
         assert!(!std::sync::Arc::ptr_eq(&old_backend, &folo_core::backend::backend(dev).unwrap()));
         assert!(!folo_core::backend::computes_f16(dev));
-    })
-    .join()
-    .unwrap();
+    }
 }
 
 pub(crate) fn float_dtypes(has_f16: bool) -> &'static [DType] {
@@ -247,6 +267,7 @@ impl TcDevs {
         }
         t
     }
+    /// Build the `(label, dev, ctx, dtype, is_tc)` sweep across F32, F16 non-TC, optional F16 TC, and optional `!f16`.
     pub(crate) fn all_runs<'a>(
         &'a self,
         nof16: Option<(Device, &'a GpuContext)>,
@@ -275,6 +296,7 @@ impl TcDevs {
     }
 }
 
+/// The private tensor-core context and its mutex. The caller must already hold `TEST_LOCK`.
 #[track_caller]
 pub(crate) fn private_coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)> {
     assert_test_lock_held();
@@ -309,6 +331,7 @@ pub(crate) fn randn(shape: &[usize], seed: u64) -> Tensor {
 pub(crate) fn randn_s(shape: &[usize], seed: u64, scale: f32) -> Tensor {
     randn(shape, seed).mul_scalar(scale).unwrap()
 }
+/// Draw a uniform random CPU tensor in `[lo, hi)` using `rng`.
 pub(crate) fn rand_u(shape: impl Into<Shape>, lo: f32, hi: f32, rng: &mut Rng) -> Tensor {
     Tensor::rand_uniform(shape, lo, hi, rng)
 }
@@ -325,6 +348,7 @@ pub(crate) fn to_dev(t: &Tensor, dev: Device, dt: DType) -> Tensor {
 pub(crate) fn gpu_vec(v: Vec<f32>, shape: impl Into<Shape>, dev: Device, dt: DType) -> Tensor {
     to_dev(&Tensor::from_vec(v, shape).unwrap(), dev, dt)
 }
+/// Detach `t` and mark it as an autograd leaf on its current device.
 pub(crate) fn cpu_leaf(t: &Tensor) -> Tensor {
     t.detach().requires_grad_()
 }
@@ -356,14 +380,17 @@ pub(crate) fn dev_unif(
 ) -> Tensor {
     to_dev(&Tensor::rand_uniform(s, lo, hi, rng), dev, dt)
 }
+/// Upload `t` as a non-contiguous transposed F32 view on `dev` with the same logical shape as `t`.
 pub(crate) fn nc_view_t(t: &Tensor, d0: usize, d1: usize, dev: Device) -> Tensor {
     to_dev(&t.transpose(d0, d1).unwrap().contiguous().unwrap(), dev, DType::F32).transpose(d0, d1).unwrap()
 }
+/// Upload `t` as a leaf transposed storage on `dev` and return `(backing_leaf, non_contiguous_view)`.
 pub(crate) fn nc_leaf_t(t: &Tensor, d0: usize, d1: usize, dev: Device) -> (Tensor, Tensor) {
     let src = leaf(&t.transpose(d0, d1).unwrap().contiguous().unwrap(), dev, DType::F32);
     let view = src.transpose(d0, d1).unwrap();
     (src, view)
 }
+/// Prepend `pad` zero slices along `dim` on `dev` and return `(backing_leaf, offset_narrow_view)`.
 pub(crate) fn nc_pad_leaf(t: &Tensor, dim: usize, pad: usize, dev: Device) -> (Tensor, Tensor) {
     let mut z_sh = t.dims().to_vec();
     z_sh[dim] = pad;

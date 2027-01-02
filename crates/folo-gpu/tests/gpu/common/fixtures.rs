@@ -222,6 +222,7 @@ fn fuse_cls_iou_cpu(p_cls: f32, p_iou: f32, alpha: f32) -> f32 {
     if alpha == 0.5 { (s * p_iou).sqrt() } else { s.powf(1.0 - alpha) * p_iou.powf(alpha) }
 }
 
+/// CPU reference for DFL side `(mean, second_moment, entropy)` on one side's `rm` logits.
 pub(crate) fn cpu_dfl_side(logits: &[f32]) -> (f32, f32, f32) {
     let m = logits.iter().copied().fold(logits[0], f32::max);
     if logits.iter().any(|v| v.is_nan()) || !m.is_finite() {

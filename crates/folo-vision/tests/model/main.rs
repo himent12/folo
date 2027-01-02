@@ -28,22 +28,27 @@ pub(crate) use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 pub(crate) use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 pub(crate) use folo_vision::nms::NmsConfig;
 
+/// Build a default FOLO v1 detector for `scale` and `nc` classes.
 pub(crate) fn v1_model(scale: &str, nc: usize) -> FoloModel {
     FoloModel::new(ModelConfig::new(scale, nc).unwrap()).unwrap()
 }
 
+/// Build a FOLO v1 [`ModelConfig`] with an explicit head mode string (`"o2m"` / `"o2o"`).
 pub(crate) fn v1_head_cfg(scale: &str, nc: usize, head: &str) -> ModelConfig {
     ModelConfig { head: head.into(), ..ModelConfig::new(scale, nc).unwrap() }
 }
 
+/// Build a default [`FoloV2Config`] for `scale` and `nc` classes.
 pub(crate) fn v2_cfg(scale: &str, nc: usize) -> FoloV2Config {
     FoloV2Config::new(scale, nc).unwrap()
 }
 
+/// Build a [`FoloV2Config`] configured with a named ViT-STA backbone.
 pub(crate) fn vit_cfg(scale: &str, nc: usize, vit: &str) -> FoloV2Config {
     v2_cfg(scale, nc).with_vit_backbone(Some(vit.into()))
 }
 
+/// Build a compact 2-block custom `VitBackboneSpec` for fast unit/GPU parity tests.
 pub(crate) fn custom_vit_spec(
     dim: usize,
     window_size: usize,
@@ -67,6 +72,7 @@ pub(crate) fn custom_vit_spec(
     }
 }
 
+/// Build a weight-matched `(cpu, gpu)` pair of `VitStaBackbone`s on `dev`.
 pub(crate) fn vit_bb_pair(
     spec: folo_vision::model::v2::VitBackboneSpec,
     out_ch: [usize; 4],
@@ -81,10 +87,12 @@ pub(crate) fn vit_bb_pair(
     (cpu, gpu)
 }
 
+/// Sum mean-squared `box_raw` and `cls_raw` outputs into a scalar loss for gradient parity tests.
 pub(crate) fn v2_loss(o: &folo_vision::model::v2::HeadOutputV2, cast_f32: bool) -> Tensor {
     pyr_mean_sq(&[&o.box_raw, &o.cls_raw], cast_f32)
 }
 
+/// Convert a [`folo_vision::TrainConfig`] into an [`folo_vision::train::AutoBatchRequest`] for `nc` classes and `n` images.
 pub(crate) fn auto_batch_req(
     cfg: &folo_vision::TrainConfig,
     nc: usize,
@@ -93,6 +101,7 @@ pub(crate) fn auto_batch_req(
     folo_vision::train::AutoBatchRequest::from_train_config(cfg, nc, n, None, None, None).unwrap()
 }
 
+/// Run `VitStaBackbone::forward_pyramid` (optionally under AMP + loss scaling) and return outputs and backward grads.
 pub(crate) fn bb_pyr_grads(
     bb: &folo_vision::model::v2::VitStaBackbone,
     x: &Tensor,
@@ -107,6 +116,7 @@ pub(crate) fn bb_pyr_grads(
     ([p2, p3, p4, p5, gs], loss.backward().unwrap())
 }
 
+/// Verify forward, input-grad, and parameter-grad parity between uncheckpointed `m_ref` and checkpointed `m_ckpt`.
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 pub(crate) fn check_v2_ckpt_parity(
@@ -146,6 +156,7 @@ pub(crate) fn check_v2_ckpt_parity(
     assert_grad_parity(a, b, &gr, &gc, scale, grad_tol, true, tag);
 }
 
+/// Verify `F16` `ForwardPlans` capture, replay determinism, and parity against `m_ref` across `shapes`.
 #[track_caller]
 pub(crate) fn check_f16_plans(
     m_ref: &FoloV2Model,
@@ -189,6 +200,7 @@ pub(crate) fn check_f16_plans(
     }
 }
 
+/// Sum the mean-squared values across a slice of pyramid feature tensors.
 pub(crate) fn pyr_mean_sq(tensors: &[&Tensor], cast_f32: bool) -> Tensor {
     tensors
         .iter()
@@ -197,6 +209,7 @@ pub(crate) fn pyr_mean_sq(tensors: &[&Tensor], cast_f32: bool) -> Tensor {
         .unwrap()
 }
 
+/// Copy all named tensors verbatim from `src` into `dst`, asserting matching tensor names.
 pub(crate) fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) {
     for (s, d) in src.named_tensors().into_iter().zip(dst.named_tensors()) {
         assert_eq!(s.name, d.name);
@@ -204,6 +217,7 @@ pub(crate) fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) {
     }
 }
 
+/// Assert all five pyramid outputs `(p2, p3, p4, p5, gs)` agree within `tol`.
 #[track_caller]
 pub(crate) fn assert_pyr_close(a: &[&Tensor; 5], b: &[&Tensor; 5], tol: f32, tag: &str) {
     for (lvl, (x, y)) in ["p2", "p3", "p4", "p5", "gs"].into_iter().zip(a.iter().zip(b)) {
@@ -211,6 +225,7 @@ pub(crate) fn assert_pyr_close(a: &[&Tensor; 5], b: &[&Tensor; 5], tol: f32, tag
     }
 }
 
+/// Assert matching parameter gradients between `m_ref` and `m_cmp` after dividing by loss `scale`.
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 pub(crate) fn assert_grad_parity(
@@ -239,6 +254,7 @@ pub(crate) fn assert_grad_parity(
     }
 }
 
+/// Zero out class-branch output biases on both O2M and O2O heads of `m`.
 pub(crate) fn zero_v2_cls_bias(m: &FoloV2Model) {
     let zero = |b: &Option<Tensor>| {
         if let Some(b) = b {
@@ -249,6 +265,7 @@ pub(crate) fn zero_v2_cls_bias(m: &FoloV2Model) {
     m.head.o2o_cls.iter().flatten().for_each(|l| zero(&l.cls_branch.out.bias));
 }
 
+/// Assert every parameter name in `names` belongs exclusively to `StandardGroups::{target}`.
 #[track_caller]
 pub(crate) fn assert_std_group(sg: &folo_nn::optim::StandardGroups, target: &str, names: &[&str]) {
     for &want in names {
@@ -269,6 +286,7 @@ pub(crate) fn assert_std_group(sg: &folo_nn::optim::StandardGroups, target: &str
     }
 }
 
+/// Build a [`FoloV2Model`] with optional deterministic RNG seeding.
 pub(crate) fn v2_model(cfg: FoloV2Config, seed: Option<u64>) -> FoloV2Model {
     match seed {
         Some(s) => FoloV2Model::with_rng(cfg, &mut CoreRng::seed(s)).unwrap(),
@@ -276,20 +294,24 @@ pub(crate) fn v2_model(cfg: FoloV2Config, seed: Option<u64>) -> FoloV2Model {
     }
 }
 
+/// Build and immediately fuse a [`FoloV2Model`].
 pub(crate) fn v2_fused(cfg: FoloV2Config) -> FoloV2Model {
     let mut m = v2_model(cfg, None);
     m.fuse().unwrap();
     m
 }
 
+/// Compute `mean(t * t)`.
 pub(crate) fn mean_sq(t: &Tensor) -> Tensor {
     t.square().unwrap().mean_all().unwrap()
 }
 
+/// Cast `t` to `F32` and compute `mean(t * t)`.
 pub(crate) fn mean_sq_f32(t: &Tensor) -> Tensor {
     mean_sq(&t.to_dtype(DType::F32).unwrap())
 }
 
+/// Draw a uniform random tensor in `[-lim, lim)`.
 pub(crate) fn unif(rng: &mut CoreRng, dims: impl Into<folo_core::Shape>, lim: f32) -> Tensor {
     Tensor::rand_uniform(dims, -lim, lim, rng)
 }

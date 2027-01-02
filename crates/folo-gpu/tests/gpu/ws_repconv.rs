@@ -311,9 +311,8 @@ fn ws_repconv_edges_plans_dispatch_and_zero_tape_vram() {
     let _lk = TEST_LOCK.read().unwrap();
     let g = Branches::rand(6001, 64, 64, true).leaves(dev, dt);
     let w_fwd = assert_ops(&ctx, &["ws_repconv_fold_fwd"], "repconv fwd", || g.fold_gpu());
-    assert_ops(&ctx, &["ws_repconv_fold_bwd"], "repconv bwd", || {
-        w_fwd.backward_with(&full_on([64, 64, 3, 3], 1.0, dt, dev)).unwrap()
-    });
+    let up = full_on([64, 64, 3, 3], 1.0, dt, dev);
+    assert_ops(&ctx, &["ws_repconv_fold_bwd"], "repconv bwd", || w_fwd.backward_with(&up).unwrap());
 
     let d = g.map(Tensor::detach);
     let dg = d.gid.as_ref().unwrap();

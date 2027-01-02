@@ -186,7 +186,8 @@ fn amp_conv_linear_matmul_reduce_as_and_no_f16() {
         assert_eq!(ya.dtype(), DType::F16);
         close(&ya, &yr, 2e-2, "AMP conv+lin");
         assert!(fops.iter().all(|o| !o.name.starts_with("cast")));
-        let (ga, bops) = trace_ops(&ctx, || ya.backward_with(&to_dev(&wl, dev, DType::F16)).unwrap());
+        let wl_f16 = to_dev(&wl, dev, DType::F16);
+        let (ga, bops) = trace_ops(&ctx, || ya.backward_with(&wl_f16).unwrap());
         assert!(
             bops.iter().all(|o| !o.name.starts_with("cast"))
                 && (!ctx.tensor_cores() || bops.iter().all(|o| o.name != "gemm"))
@@ -289,9 +290,8 @@ fn amp_conv_linear_matmul_reduce_as_and_no_f16() {
             &[(&[1usize, 16384][..], 1usize), (&[1, 16387], 1), (&[16384, 32], 0), (&[16387, 33], 0)]
         {
             let xc = quant_f16(&Tensor::randn(sh, 0.0, 0.25, &mut rng));
-            let (yg, ops) = trace_ops(&ctx, || {
-                to_dev(&xc, dev, DType::F16).reduce_sum_as([dim], false, DType::F32).unwrap()
-            });
+            let xg = to_dev(&xc, dev, DType::F16);
+            let (yg, ops) = trace_ops(&ctx, || xg.reduce_sum_as([dim], false, DType::F32).unwrap());
             assert_eq!((yg.dtype(), ops.len()), (DType::F32, 2));
             assert_close(&yg, &xc.reduce_sum_as([dim], false, DType::F32).unwrap(), 2e-2, 2e-3, "split red");
         }

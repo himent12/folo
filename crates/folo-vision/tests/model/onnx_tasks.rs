@@ -10,10 +10,14 @@ use folo_vision::export::onnx::proto::Dim;
 use folo_vision::obb::{FoloObbModel, ObbNmsConfig, angle_from_logit, dist2rbox};
 use serde_json::{Value, json};
 
-use crate::onnx::{dump, push_case, python_or_skip, rand_images, run_onnx_check};
+use crate::onnx::{dump, push_case, python_or_skip, run_onnx_check};
 use crate::*;
 
 const CLASSES: usize = 3;
+
+fn images(b: usize, h: usize, w: usize) -> Tensor {
+    Tensor::rand_uniform([b, 3, h, w], 0.0, 1.0, &mut CoreRng::seed((b * h + w) as u64))
+}
 
 fn obb_cfg(v2: bool, o2o: bool) -> ModelConfig {
     let mut c = if v2 { ModelConfig::new_v2("n", CLASSES) } else { ModelConfig::new("n", CLASSES) }.unwrap();
@@ -28,7 +32,7 @@ fn make_obb(v2: bool, o2o: bool) -> FoloObbModel {
     let mut m = FoloObbModel::with_rng(&obb_cfg(v2, o2o), &mut CoreRng::seed(5)).unwrap();
     {
         let _g = no_grad();
-        m.forward(&rand_images([4, 3, 96, 96], 5)).unwrap();
+        m.forward(&images(4, 96, 96)).unwrap();
     }
     m.fuse().unwrap();
     m
@@ -43,7 +47,7 @@ fn make_cls(v2: bool) -> FoloClassifier {
     .unwrap();
     {
         let _g = no_grad();
-        m.forward(&rand_images([4, 3, 96, 96], 6)).unwrap();
+        m.forward(&images(4, 96, 96)).unwrap();
     }
     m.fuse().unwrap();
     m
@@ -161,11 +165,18 @@ fn obb_and_classify_onnx_graphs_and_onnxruntime_parity() {
         OnnxOptions { dynamic: true, decode: true, ..raw.clone() },
     );
     let few = OnnxOptions { max_det: 10, ..dec.clone() };
-    let one = [rand_images([1, 3, 64, 64], 3)];
-    let sizes = [rand_images([1, 3, 64, 64], 1), rand_images([2, 3, 96, 64], 2)];
+    let one = [images(1, 64, 64)];
+    let sizes = [images(1, 64, 64), images(2, 96, 64)];
 
     for (v2, r) in [
-        (false, vec![(HeadMode::O2m, &half, &one[..]), (HeadMode::O2o, &dyn_dec, &sizes[..])]),
+        (
+            false,
+            vec![
+                (HeadMode::O2m, &half, &one[..]),
+                (HeadMode::O2m, &dyn_dec, &sizes[..]),
+                (HeadMode::O2o, &dyn_dec, &sizes[..]),
+            ],
+        ),
         (
             true,
             vec![

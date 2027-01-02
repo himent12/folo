@@ -185,9 +185,9 @@ fn channel_gate_parity_fd_offset_wide_and_edges() {
             assert_eq!(f32s(got.get(&x).unwrap()), f32s(want.get(&x).unwrap()), "{tag} dx");
             close(got.get(&gate).unwrap(), want.get(&gate).unwrap(), 2e-4, &format!("{tag} dgate"));
 
-            let only_x = assert_ops(&ctx, &["channel_scale_f32_gate"], &tag, || {
-                gate_op(&x, &gate.detach()).backward_with(&g).unwrap()
-            });
+            let y_only_x = gate_op(&x, &gate.detach());
+            let only_x =
+                assert_ops(&ctx, &["channel_scale_f32_gate"], &tag, || y_only_x.backward_with(&g).unwrap());
             assert_eq!(f32s(only_x.get(&x).unwrap()), f32s(want.get(&x).unwrap()), "{tag} dx alone");
             let only_gate = gate_op(&x.detach(), &gate).backward_with(&g).unwrap();
             assert_eq!(
