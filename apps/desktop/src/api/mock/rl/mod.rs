@@ -220,16 +220,16 @@ impl MockRl {
         for (x0, y0, x1, y1) in [(0, 0, w, 2), (0, h - 2, w, h), (0, 0, 2, h), (w - 2, 0, w, h)] {
             img.fill_rect(x0, y0, x1, y1, border);
         }
-        let mut stamp = |margin: i64, sz: i64, col: [u8; 3]| {
-            let x = margin + i64::from(rng.below((w - margin - sz - 4) as u32));
-            let y = margin + i64::from(rng.below((h - margin - sz - 4) as u32));
+        let mut stamp = |margin: i64, pad: i64, sz: i64, col: [u8; 3]| {
+            let x = margin + i64::from(rng.below((w - pad) as u32));
+            let y = margin + i64::from(rng.below((h - pad) as u32));
             img.fill_rect(x, y, x + sz, y + sz, col);
         };
         for _ in 0..hazards {
-            stamp(6, 8, [224, 78, 86]);
+            stamp(6, 18, 8, [224, 78, 86]);
         }
-        stamp(8, 9, [64, 214, 148]);
-        stamp(6, 8, [74, 184, 255]);
+        stamp(8, 20, 9, [64, 214, 148]);
+        stamp(6, 18, 8, [74, 184, 255]);
         folo_data::encode(&img, folo_data::ImageFormat::Png)
             .map_err(|e| err("internal", format!("Could not encode RL preview PNG: {e}")))
     }

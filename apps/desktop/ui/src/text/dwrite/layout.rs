@@ -550,8 +550,9 @@ mod tests {
 
     #[test]
     fn clusters_utf16_layers_and_unpremultiply() {
+        type ClusterCase<'a> = (&'a [u16], usize, bool, &'a [(usize, usize, usize)]);
         #[rustfmt::skip]
-        let cases: &[(&[u16], usize, bool, &[(usize, usize, usize)])] = &[
+        let cases: &[ClusterCase<'_>] = &[
             (&[0], 1, false, &[(0, 0, 1)]),
             (&[0, 1, 2], 3, false, &[(0, 0, 1), (1, 1, 2), (2, 2, 3)]),
             (&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4], 5, false, &[(0, 0, 4), (11, 4, 5)]),

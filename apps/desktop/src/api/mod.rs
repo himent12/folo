@@ -439,6 +439,7 @@ pub mod types {
 
     pub trait SplitsExt {
         fn total(&self) -> u64;
+        /// Number of images in `split`.
         fn count(&self, split: Split) -> u64;
     }
 

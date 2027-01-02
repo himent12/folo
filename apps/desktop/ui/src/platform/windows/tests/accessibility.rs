@@ -107,12 +107,10 @@ fn uia_controls_focus_actions_and_stale_rejection() {
         (root.cast().unwrap(), root.cast().unwrap());
     // SAFETY: live local providers, valid generated COM parameters. No OS focus or input.
     unsafe {
-        let prop_str =
-            |p: &IRawElementProviderSimple, id| unsafe { p.GetPropertyValue(id) }.unwrap().to_string();
-        let prop_bool = |p: &IRawElementProviderSimple, id| {
-            bool::try_from(&unsafe { p.GetPropertyValue(id) }.unwrap()).unwrap()
-        };
-        let pat = |p: &IRawElementProviderSimple, id| unsafe { p.GetPatternProvider(id) }.unwrap();
+        let prop_str = |p: &IRawElementProviderSimple, id| p.GetPropertyValue(id).unwrap().to_string();
+        let prop_bool =
+            |p: &IRawElementProviderSimple, id| bool::try_from(&p.GetPropertyValue(id).unwrap()).unwrap();
+        let pat = |p: &IRawElementProviderSimple, id| p.GetPatternProvider(id).unwrap();
 
         check_absent(|out| (tree.vtable().GetFocus)(tree.as_raw(), out));
         check_absent(|out| (root.vtable().GetPatternProvider)(root.as_raw(), UIA_InvokePatternId, out));
