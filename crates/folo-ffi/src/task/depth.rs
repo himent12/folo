@@ -2,16 +2,14 @@
 
 use folo_core::Tensor;
 use folo_data::Letterbox;
-use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::Result;
 use folo_vision::depth;
 use rayon::prelude::*;
 use serde_json::json;
 
-use super::{About, RESULT_BYTES, Source, TaskHandle, TaskNet};
+use super::{About, Source, TaskHandle, TaskNet, begin_json, task_net_io};
 use crate::error::FfiResult;
 use crate::options::MapOptions;
-use crate::results::Json;
 use crate::types::{FoloDepthModel, FoloDepthResult, HandleTable, alloc_depth_result};
 
 pub(crate) type DepthHandle = TaskHandle<depth::FoloDepthModel>;
@@ -48,26 +46,11 @@ impl TaskNet for depth::FoloDepthModel {
     type Output = Tensor;
     type Found = Depths;
     type Settings = ();
-
-    fn read(file: &FoloFile) -> Result<Self> {
-        Self::from_file(file, Purpose::Inference)
-    }
+    task_net_io!(is_fused: |s| Self::is_fused(s), forward: forward);
 
     /// Without the classes of the detector that the network is built on.
     fn about(&self) -> Result<About> {
         Ok(About { classes: Vec::new(), ..About::on_detector(self.detector(), Self::TASK) })
-    }
-
-    fn is_fused(&self) -> bool {
-        Self::is_fused(self)
-    }
-
-    fn fuse(&mut self) -> Result<()> {
-        Self::fuse(self)
-    }
-
-    fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        Self::forward(self, input)
     }
 
     /// Finds nothing if the depths are not finite numbers.
@@ -93,10 +76,8 @@ pub(crate) fn predict_depth(
     opts: &MapOptions,
 ) -> FfiResult<*mut FoloDepthResult> {
     handle.predict(source, opts.call(), &(), |_, mut found| {
-        let [width, height] = found.size;
         let depths = found.objects.pop().ok_or_else(|| handle.not_finite("depths"))?;
-        let mut out = Json::with_capacity(RESULT_BYTES);
-        out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
+        let mut out = begin_json(found.size, 0)?;
         out.field(",\"depth\":{\"min\":", &depths.min)?;
         out.field(",\"max\":", &depths.max)?;
         out.field(",\"mean\":", &depths.mean)?;

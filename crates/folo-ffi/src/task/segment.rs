@@ -1,18 +1,16 @@
 //! Segmentation models: boxes with masks, each cut to the window that holds its pixels.
 
-use folo_core::Tensor;
 use folo_data::Letterbox;
 use folo_data::dataset::seg::BitMask;
-use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::Result;
 use folo_vision::segment::{self, SegDetection, SegOutput, SegPredictConfig};
 use rayon::prelude::*;
 use serde_json::json;
 
-use super::{About, BoxSettings, RESULT_BYTES, Source, TaskHandle, TaskNet};
+use super::{About, BoxSettings, Source, TaskHandle, TaskNet, begin_json, task_net_io};
 use crate::error::{FfiError, FfiResult};
 use crate::options::TaskOptions;
-use crate::results::{BOX_BYTES, Json, write_box};
+use crate::results::{BOX_BYTES, write_box};
 use crate::types::{
     FoloDetection, FoloMask, FoloMaskFormat, FoloSegmentModel, FoloSegmentResult, HandleTable, StagedMasks,
     alloc_segment_result,
@@ -30,25 +28,10 @@ impl TaskNet for segment::FoloSegmentModel {
     type Output = SegOutput;
     type Found = SegDetection;
     type Settings = SegPredictConfig;
-
-    fn read(file: &FoloFile) -> Result<Self> {
-        Self::from_file(file, Purpose::Inference)
-    }
-
-    fn fuse(&mut self) -> Result<()> {
-        segment::FoloSegmentModel::fuse(self)
-    }
+    task_net_io!(is_fused: |s| s.detector.is_fused(), forward: forward);
 
     fn about(&self) -> Result<About> {
         Ok(About::on_detector(&self.detector, Self::TASK))
-    }
-
-    fn is_fused(&self) -> bool {
-        self.detector.is_fused()
-    }
-
-    fn forward(&self, input: &Tensor) -> Result<SegOutput> {
-        segment::FoloSegmentModel::forward(self, input)
     }
 
     fn finish(
@@ -134,15 +117,13 @@ pub(crate) fn predict_segment(
     let format = opts.mask_format.unwrap_or(FoloMaskFormat::Bits);
     handle.predict(source, opts.call(), &cfg, |_, mut found| {
         let start = std::time::Instant::now();
-        let ([width, height], objects) = (found.size, &found.objects);
+        let objects = &found.objects;
         let staged = stage_masks(objects, format)?;
         let t = &found.timing;
         let packing = start.elapsed().as_secs_f64() * 1e3;
         found.timing = folo_vision::Timing::new(t.preprocess_ms, t.inference_ms, t.postprocess_ms + packing);
 
-        let object_bytes = BOX_BYTES + MASK_BYTES;
-        let mut out = Json::with_capacity(RESULT_BYTES + objects.len() * object_bytes);
-        out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
+        let mut out = begin_json(found.size, objects.len() * (BOX_BYTES + MASK_BYTES))?;
         out.text(",\"boxes\":[");
         out.list(objects.iter().zip(&staged.masks), |out, (d, m)| {
             write_box(out, &d.detection, &handle.about.classes)?;

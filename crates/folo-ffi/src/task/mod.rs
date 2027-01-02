@@ -94,6 +94,32 @@ pub(crate) trait TaskNet: Module + Sized {
     ) -> folo_vision::Result<Vec<Vec<Self::Found>>>;
 }
 
+/// Starts a task result's JSON object with `{"image":{"height":..,"width":..}}` (matching `serde_json::json!`).
+fn begin_json([width, height]: [u32; 2], extra_bytes: usize) -> FfiResult<Json> {
+    let mut out = Json::with_capacity(RESULT_BYTES + extra_bytes);
+    out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
+    Ok(out)
+}
+
+macro_rules! task_net_io {
+    (is_fused: |$s:ident| $fused:expr, forward: $fwd:ident) => {
+        fn read(file: &folo_nn::io::FoloFile) -> folo_vision::Result<Self> {
+            Self::from_file(file, folo_nn::io::Purpose::Inference).map_err(Into::into)
+        }
+        fn is_fused(&self) -> bool {
+            let $s = self;
+            $fused
+        }
+        fn fuse(&mut self) -> folo_vision::Result<()> {
+            Self::fuse(self).map_err(Into::into)
+        }
+        fn forward(&self, input: &folo_core::Tensor) -> folo_vision::Result<Self::Output> {
+            Self::$fwd(self, input).map_err(Into::into)
+        }
+    };
+}
+use task_net_io;
+
 /// A loaded model. Calls on one handle take turns.
 pub(crate) struct TaskHandle<M> {
     model: Mutex<M>,

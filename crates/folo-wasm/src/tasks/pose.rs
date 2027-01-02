@@ -7,7 +7,7 @@ use folo_vision::pose::{FoloPoseModel, PoseOutput, TASK, postprocess};
 use folo_vision::{Prediction, Timing};
 use serde::Serialize;
 
-use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, detector_tensors};
+use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, detector_tensors, task_net_io, task_wrapper};
 use super::{TaskInfo, TaskOptions, TaskResult};
 use crate::detector::{Instant, LoadOptions, err, ms};
 
@@ -25,20 +25,18 @@ pub struct PoseBox {
 /// What [`PoseEstimator::predict`] returns.
 pub type PoseResult = TaskResult<PoseBox>;
 
-/// A loaded pose model.
-pub struct PoseEstimator(TaskRuntime<FoloPoseModel>);
+task_wrapper!(
+    /// A loaded pose model.
+    pub struct PoseEstimator(FoloPoseModel),
+    load: "Reads a `.folo` file with a pose model and places it on the chosen backend. The precision is `f32` or `f16`.",
+    info: "Backend, model and class details."
+);
 
 impl TaskNet for FoloPoseModel {
     const TASK: &'static str = TASK;
     type Output = PoseOutput;
 
-    fn read(file: &FoloFile) -> folo_vision::Result<Self> {
-        let mut model = Self::from_file(file, Purpose::Inference)?;
-        if !model.is_fused() {
-            model.fuse()?;
-        }
-        Ok(model)
-    }
+    task_net_io!(checked_fuse, PoseOutput);
 
     fn describe(&self) -> NetInfo {
         NetInfo {
@@ -50,26 +48,12 @@ impl TaskNet for FoloPoseModel {
         }
     }
 
-    fn run(&self, input: &Tensor) -> folo_vision::Result<PoseOutput> {
-        self.forward(input)
-    }
-
     fn tensors(out: &mut PoseOutput) -> Vec<&mut Tensor> {
         detector_tensors(&mut out.detect).chain([&mut out.kpt_raw]).collect()
     }
 }
 
 impl PoseEstimator {
-    /// Reads a `.folo` file with a pose model and places it on the chosen backend. The precision is `f32` or `f16`.
-    pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
-        TaskRuntime::load(bytes, opts).await.map(Self)
-    }
-
-    /// Backend, model and class details.
-    pub fn info(&self) -> &TaskInfo {
-        &self.0.info
-    }
-
     /// Finds objects and their keypoints in an RGBA image (`width * height * 4` bytes, alpha ignored).
     pub async fn predict(
         &self,

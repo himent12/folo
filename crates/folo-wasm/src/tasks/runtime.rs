@@ -8,6 +8,7 @@ use folo_gpu::GpuContext;
 use folo_nn::Module;
 use folo_nn::io::FoloFile;
 use folo_vision::DetectorOutput;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use super::{TaskInfo, check_task};
 use crate::detector::{
@@ -78,6 +79,85 @@ pub(super) struct Outputs<O> {
     pub(super) preprocess_ms: f64,
     pub(super) inference_ms: f64,
 }
+
+/// Serializes a 2-field `{ width, height }` struct for masks and depth maps.
+pub(super) fn serialize_grid_size<T: Serialize, S: Serializer>(
+    name: &'static str,
+    width: T,
+    height: T,
+    to: S,
+) -> Result<S::Ok, S::Error> {
+    let mut size = to.serialize_struct(name, 2)?;
+    size.serialize_field("width", &width)?;
+    size.serialize_field("height", &height)?;
+    size.end()
+}
+
+/// Builds a non-box task result (`ClassifyResult`, `SemSegResult`, `DepthResult`) with shared metadata fields.
+macro_rules! task_result {
+    ($Result:ident, $info:expr, ($w:expr, $h:expr), ($pre:expr, $inf:expr, $start:expr); $($field:ident),+ $(,)?) => {{
+        let info = $info;
+        $Result {
+            model_id: info.model_id.clone(),
+            image: folo_api::ImageSize { width: $w, height: $h },
+            $($field,)+
+            timing: folo_vision::Timing::new($pre, $inf, crate::detector::ms($start)).to_api(),
+            device: info.device.clone(),
+            backend: info.backend,
+        }
+    }};
+}
+pub(super) use task_result;
+
+/// Declares a task wrapper struct (`pub struct $Name(TaskRuntime<$Model>)`) with its `load` and `info` methods.
+macro_rules! task_wrapper {
+    ($(#[$struct_doc:meta])* pub struct $Name:ident($Model:ty), load: $load_doc:literal, info: $info_doc:literal) => {
+        $(#[$struct_doc])*
+        pub struct $Name(TaskRuntime<$Model>);
+
+        impl $Name {
+            #[doc = $load_doc]
+            pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
+                TaskRuntime::load(bytes, opts).await.map(Self)
+            }
+
+            #[doc = $info_doc]
+            pub fn info(&self) -> &TaskInfo {
+                &self.0.info
+            }
+        }
+    };
+}
+pub(super) use task_wrapper;
+
+/// Expands the boilerplate `read` and `run` methods of [`TaskNet`].
+macro_rules! task_net_io {
+    (checked_fuse, $Output:ty) => {
+        fn read(file: &FoloFile) -> folo_vision::Result<Self> {
+            let mut model = Self::from_file(file, Purpose::Inference)?;
+            if !model.is_fused() {
+                model.fuse()?;
+            }
+            Ok(model)
+        }
+
+        fn run(&self, input: &Tensor) -> folo_vision::Result<$Output> {
+            self.forward(input)
+        }
+    };
+    (always_fuse, $Output:ty) => {
+        fn read(file: &FoloFile) -> folo_vision::Result<Self> {
+            let mut model = Self::from_file(file, Purpose::Inference)?;
+            model.fuse()?;
+            Ok(model)
+        }
+
+        fn run(&self, input: &Tensor) -> folo_vision::Result<$Output> {
+            self.forward(input).map_err(Into::into)
+        }
+    };
+}
+pub(super) use task_net_io;
 
 /// A loaded model.
 pub(super) struct TaskRuntime<M> {

@@ -1,16 +1,14 @@
 //! Classifiers: the probability of every class for a whole image, and the most likely classes by name.
 
-use folo_core::Tensor;
 use folo_data::Letterbox;
-use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::Result;
 use folo_vision::classify::{ClassificationResult, FoloClassifier};
 use serde_json::json;
 
-use super::{About, RESULT_BYTES, Source, TaskHandle, TaskNet, all_finite, c_name};
+use super::{About, Source, TaskHandle, TaskNet, all_finite, begin_json, c_name, task_net_io};
 use crate::error::{FfiResult, ensure_ffi};
 use crate::options::ClassifyOptions;
-use crate::results::{Json, write_class};
+use crate::results::write_class;
 use crate::types::{FoloClassifyModel, FoloClassifyResult, HandleTable, alloc_classify_result};
 
 /// Bytes reserved for the JSON of one class.
@@ -33,10 +31,7 @@ impl TaskNet for FoloClassifier {
     type Found = Scores;
     /// How many classes `top` lists.
     type Settings = usize;
-
-    fn read(file: &FoloFile) -> Result<Self> {
-        Ok(Self::from_file(file, Purpose::Inference)?)
-    }
+    task_net_io!(is_fused: |s| Self::is_fused(s), forward: classify);
 
     fn about(&self) -> Result<About> {
         Ok(About {
@@ -45,18 +40,6 @@ impl TaskNet for FoloClassifier {
             imgsz: self.imgsz(),
             in_channels: self.config().in_channels,
         })
-    }
-
-    fn is_fused(&self) -> bool {
-        FoloClassifier::is_fused(self)
-    }
-
-    fn fuse(&mut self) -> Result<()> {
-        Ok(FoloClassifier::fuse(self)?)
-    }
-
-    fn forward(&self, input: &Tensor) -> Result<Self::Output> {
-        Ok(self.classify(input)?)
     }
 
     fn finish(&self, out: Self::Output, _: Letterbox, top_k: &usize) -> Result<Vec<Vec<Scores>>> {
@@ -95,11 +78,9 @@ pub(crate) fn predict_classify(
     let classes = &handle.about.classes;
     let top_k = opts.top_k(classes.len())?;
     handle.predict(source, opts.call(), &top_k, |_, mut found| {
-        let [width, height] = found.size;
         let Scores { all, top } = found.objects.pop().expect("one result per image");
         ensure_ffi!(all_finite(&all), handle.not_finite("scores"));
-        let mut out = Json::with_capacity(RESULT_BYTES + top.len() * CLASS_BYTES);
-        out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
+        let mut out = begin_json(found.size, top.len() * CLASS_BYTES)?;
         out.text(",\"top\":[");
         out.list(&top, |out, &id| {
             write_class(out, id, all[id as usize], classes)?;

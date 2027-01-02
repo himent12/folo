@@ -35,15 +35,7 @@ fn depth_file(config: &ModelConfig, seed: u64) -> Vec<u8> {
 cached_bytes!(pub(crate) depth_v1, depth_file(&v1(), 31));
 cached_bytes!(depth_v2, depth_file(&ModelConfig::new_v2("n", 1).unwrap(), 32));
 
-fn depth_estimator(bytes: Vec<u8>, backend: BackendChoice) -> DepthEstimator {
-    block_on(DepthEstimator::load(bytes, load_options(backend))).unwrap()
-}
-
-fn native(bytes: Vec<u8>) -> FoloDepthModel {
-    let mut m = FoloDepthModel::from_file(&FoloFile::from_bytes(bytes).unwrap(), Purpose::Inference).unwrap();
-    m.fuse().unwrap();
-    m
-}
+task_helpers!(depth_estimator(DepthEstimator), native(FoloDepthModel));
 
 fn try_predict(picture: &Picture, m: &DepthEstimator, json: &str) -> Result<DepthResult, String> {
     block_on(m.predict(&picture.rgba, picture.w, picture.h, from_json(json)))
@@ -274,23 +266,18 @@ fn depths_that_are_no_numbers_are_an_error() {
 
 #[test]
 fn webgpu_gives_the_depths_of_the_cpu() {
-    if !has_gpu() {
-        return;
-    }
     let picture = Picture::new(130, 100);
-    for (bytes, precision, tolerance) in [
+    let cases = [
         (depth_v1(), Precision::F32, 1e-3),
         (depth_v2(), Precision::F32, 1e-3),
         (depth_v2(), Precision::F16, 0.03),
-    ] {
-        let want = predict(&picture, &depth_estimator(bytes.clone(), BackendChoice::Cpu), "{}");
-        let load = LoadOptions { precision: Some(precision), ..load_options(BackendChoice::Webgpu) };
-        let model = block_on(DepthEstimator::load(bytes, load)).unwrap();
-        assert_eq!(model.info().precision == precision, model.info().precision_fallback.is_none());
+    ];
+    check_webgpu_precision!(DepthEstimator, picture, cases, |model, cpu, precision, tolerance| {
+        let want = predict(&picture, &cpu, "{}");
         let got = try_predict(&picture, &model, "{}").unwrap();
         assert_eq!(got.backend, Backend::Webgpu);
         let off = difference(&got.depth.map, &want.map);
         assert!(off < tolerance, "{precision:?}: off by {off}");
         assert_summary(&got.depth, "WebGPU");
-    }
+    });
 }

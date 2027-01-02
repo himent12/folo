@@ -403,6 +403,26 @@ unsafe fn free_struct_cstring(ptr: *const c_char) {
     }
 }
 
+unsafe fn free_named_slice<T>(ptr: *mut T, len: usize, name: impl Fn(&T) -> *const c_char) {
+    if !ptr.is_null() {
+        // SAFETY: `ptr` and `len` came from `boxed_slice_into_raw`, each item's `name` from `CString::into_raw`.
+        unsafe {
+            for i in 0..len {
+                free_struct_cstring(name(&*ptr.add(i)));
+            }
+            free_boxed_slice(ptr, len);
+        }
+    }
+}
+
+unsafe fn free_boxed<T>(ptr: *mut T, drop_fields: impl FnOnce(&mut T)) {
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` came from `Box::into_raw` in this module and has not been freed.
+        let mut boxed = unsafe { Box::from_raw(ptr) };
+        drop_fields(&mut boxed);
+    }
+}
+
 /// Box a single [`FoloPrediction`].
 pub(crate) fn alloc_prediction(pred: &Prediction, json: CString) -> *mut FoloPrediction {
     Box::into_raw(Box::new(StagedPrediction::new(pred, json).into_raw_struct()))
@@ -417,17 +437,6 @@ unsafe fn drop_prediction_fields(pred: &mut FoloPrediction) {
     (pred.detections, pred.num_detections, pred.json) = (std::ptr::null_mut(), 0, std::ptr::null());
 }
 
-/// Frees a [`FoloPrediction`] allocated by [`alloc_prediction`]. Safe on NULL; free non-null pointers at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_prediction`].
-pub(crate) unsafe fn free_prediction(ptr: *mut FoloPrediction) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was returned by `alloc_prediction` and has not been freed.
-        unsafe { drop_prediction_fields(&mut Box::from_raw(ptr)) };
-    }
-}
-
 /// Box a [`FoloBatchPrediction`] from already-staged items and batch JSON.
 pub(crate) fn alloc_batch_prediction(
     staged_items: Vec<StagedPrediction>,
@@ -438,29 +447,6 @@ pub(crate) fn alloc_batch_prediction(
     Box::into_raw(Box::new(FoloBatchPrediction { items, count, json: json.into_raw().cast_const() }))
 }
 
-/// Frees a [`FoloBatchPrediction`] and all owned [`FoloPrediction`] items. Safe on NULL; free at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_batch_prediction`].
-pub(crate) unsafe fn free_batch_prediction(ptr: *mut FoloBatchPrediction) {
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: Caller guarantees `ptr` was returned by `alloc_batch_prediction` and has not been freed.
-    let boxed = unsafe { Box::from_raw(ptr) };
-    if !boxed.items.is_null() && boxed.count > 0 {
-        // SAFETY: `items` and `count` came from `boxed_slice_into_raw`.
-        for item in
-            unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(boxed.items, boxed.count)) }.iter_mut()
-        {
-            // SAFETY: Each item was produced by `StagedPrediction::into_raw_struct`.
-            unsafe { drop_prediction_fields(item) };
-        }
-    }
-    // SAFETY: `json` came from `CString::into_raw`.
-    unsafe { free_struct_cstring(boxed.json) };
-}
-
 /// Box a [`FoloTrackList`].
 pub(crate) fn alloc_track_list(
     tracks_vec: &[TrackedDetection],
@@ -469,21 +455,6 @@ pub(crate) fn alloc_track_list(
 ) -> *mut FoloTrackList {
     let (tracks, count) = boxed_slice_into_raw(tracks_vec.iter().map(FoloTrackedDetection::from).collect());
     Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json: json.into_raw().cast_const() }))
-}
-
-/// Frees a [`FoloTrackList`] allocated by [`alloc_track_list`]. Safe on NULL; free at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_track_list`].
-pub(crate) unsafe fn free_track_list(ptr: *mut FoloTrackList) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was returned by `alloc_track_list` and has not been freed.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        unsafe {
-            free_boxed_slice(boxed.tracks, boxed.count);
-            free_struct_cstring(boxed.json);
-        }
-    }
 }
 
 /// The masks of one image, packed into one buffer. Each mask's `data` is still NULL, and `offsets` tells where in
@@ -530,23 +501,6 @@ pub(crate) fn alloc_segment_result(
     }))
 }
 
-/// Frees a [`FoloSegmentResult`]. Safe on NULL; free at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_segment_result`].
-pub(crate) unsafe fn free_segment_result(ptr: *mut FoloSegmentResult) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was returned by `alloc_segment_result` and has not been freed.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        unsafe {
-            free_boxed_slice(boxed.detections, boxed.num_detections);
-            free_boxed_slice(boxed.masks, boxed.num_detections);
-            free_boxed_slice(boxed.mask_data, boxed.mask_data_len);
-            free_struct_cstring(boxed.json);
-        }
-    }
-}
-
 /// Values per keypoint in [`FoloPoseResult::keypoints`]: `x`, `y` and `conf`.
 const KEYPOINT_VALUES: usize = 3;
 
@@ -576,23 +530,6 @@ pub(crate) fn alloc_pose_result(
     }))
 }
 
-/// Frees a [`FoloPoseResult`]. Safe on NULL; free at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_pose_result`].
-pub(crate) unsafe fn free_pose_result(ptr: *mut FoloPoseResult) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was returned by `alloc_pose_result` and has not been freed.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        let values = boxed.num_detections * boxed.kpt_count as usize * boxed.kpt_stride as usize;
-        unsafe {
-            free_boxed_slice(boxed.detections, boxed.num_detections);
-            free_boxed_slice(boxed.keypoints, values);
-            free_struct_cstring(boxed.json);
-        }
-    }
-}
-
 /// One of the most likely classes of an image: id, probability and name.
 pub(crate) type NamedClass = (u32, f32, CString);
 
@@ -620,27 +557,6 @@ pub(crate) fn alloc_classify_result(
     }))
 }
 
-/// Frees a [`FoloClassifyResult`]. Safe on NULL; free at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_classify_result`].
-pub(crate) unsafe fn free_classify_result(ptr: *mut FoloClassifyResult) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was returned by `alloc_classify_result` and has not been freed.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        unsafe {
-            if !boxed.top.is_null() {
-                for i in 0..boxed.num_top {
-                    free_struct_cstring((*boxed.top.add(i)).name);
-                }
-            }
-            free_boxed_slice(boxed.top, boxed.num_top);
-            free_boxed_slice(boxed.scores, boxed.num_classes);
-            free_struct_cstring(boxed.json);
-        }
-    }
-}
-
 /// Box a [`FoloObbResult`].
 pub(crate) fn alloc_obb_result(
     [width, height]: [u32; 2],
@@ -658,21 +574,6 @@ pub(crate) fn alloc_obb_result(
         timing: timing.into(),
         json: json.into_raw().cast_const(),
     }))
-}
-
-/// Frees a [`FoloObbResult`]. Safe on NULL; free at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_obb_result`].
-pub(crate) unsafe fn free_obb_result(ptr: *mut FoloObbResult) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was returned by `alloc_obb_result` and has not been freed.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        unsafe {
-            free_boxed_slice(boxed.detections, boxed.num_detections);
-            free_struct_cstring(boxed.json);
-        }
-    }
 }
 
 /// A class with pixels: its id, their number, their part of the image, and its name.
@@ -706,27 +607,6 @@ pub(crate) fn alloc_semseg_result(
     }))
 }
 
-/// Frees a [`FoloSemsegResult`]. Safe on NULL; free at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_semseg_result`].
-pub(crate) unsafe fn free_semseg_result(ptr: *mut FoloSemsegResult) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was returned by `alloc_semseg_result` and has not been freed.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        unsafe {
-            if !boxed.shares.is_null() {
-                for i in 0..boxed.num_shares {
-                    free_struct_cstring((*boxed.shares.add(i)).name);
-                }
-            }
-            free_boxed_slice(boxed.shares, boxed.num_shares);
-            free_boxed_slice(boxed.class_map, boxed.class_map_len);
-            free_struct_cstring(boxed.json);
-        }
-    }
-}
-
 /// Box a [`FoloDepthResult`].
 pub(crate) fn alloc_depth_result(
     [width, height]: [u32; 2],
@@ -748,17 +628,61 @@ pub(crate) fn alloc_depth_result(
     }))
 }
 
-/// Frees a [`FoloDepthResult`]. Safe on NULL; free at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_depth_result`].
-pub(crate) unsafe fn free_depth_result(ptr: *mut FoloDepthResult) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was returned by `alloc_depth_result` and has not been freed.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        unsafe {
-            free_boxed_slice(boxed.depth, boxed.depth_len);
-            free_struct_cstring(boxed.json);
+macro_rules! ffi_result_frees {
+    ($($fn:ident($ty:ty) |$b:ident| $body:block)*) => {$(
+        /// Safe on NULL; free non-null pointers at most once.
+        ///
+        /// # Safety
+        /// `ptr` must be NULL or a live pointer previously returned by the matching allocator in this module.
+        pub(crate) unsafe fn $fn(ptr: *mut $ty) {
+            // SAFETY: Forwarded from caller.
+            unsafe { free_boxed(ptr, |$b| $body) };
         }
+    )*};
+}
+
+ffi_result_frees! {
+    free_prediction(FoloPrediction) |b| { drop_prediction_fields(b); }
+    free_batch_prediction(FoloBatchPrediction) |b| {
+        if !b.items.is_null() && b.count > 0 {
+            for item in Box::from_raw(std::ptr::slice_from_raw_parts_mut(b.items, b.count)).iter_mut() {
+                drop_prediction_fields(item);
+            }
+        }
+        free_struct_cstring(b.json);
+    }
+    free_track_list(FoloTrackList) |b| {
+        free_boxed_slice(b.tracks, b.count);
+        free_struct_cstring(b.json);
+    }
+    free_segment_result(FoloSegmentResult) |b| {
+        free_boxed_slice(b.detections, b.num_detections);
+        free_boxed_slice(b.masks, b.num_detections);
+        free_boxed_slice(b.mask_data, b.mask_data_len);
+        free_struct_cstring(b.json);
+    }
+    free_pose_result(FoloPoseResult) |b| {
+        let values = b.num_detections * b.kpt_count as usize * b.kpt_stride as usize;
+        free_boxed_slice(b.detections, b.num_detections);
+        free_boxed_slice(b.keypoints, values);
+        free_struct_cstring(b.json);
+    }
+    free_classify_result(FoloClassifyResult) |b| {
+        free_named_slice(b.top, b.num_top, |c| c.name);
+        free_boxed_slice(b.scores, b.num_classes);
+        free_struct_cstring(b.json);
+    }
+    free_obb_result(FoloObbResult) |b| {
+        free_boxed_slice(b.detections, b.num_detections);
+        free_struct_cstring(b.json);
+    }
+    free_semseg_result(FoloSemsegResult) |b| {
+        free_named_slice(b.shares, b.num_shares, |s| s.name);
+        free_boxed_slice(b.class_map, b.class_map_len);
+        free_struct_cstring(b.json);
+    }
+    free_depth_result(FoloDepthResult) |b| {
+        free_boxed_slice(b.depth, b.depth_len);
+        free_struct_cstring(b.json);
     }
 }

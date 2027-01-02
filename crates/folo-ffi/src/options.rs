@@ -212,12 +212,21 @@ impl ClassRef {
     }
 }
 
+fn check_opt_imgsz(imgsz: Option<u32>) -> FfiResult<()> {
+    imgsz.map_or(Ok(()), |sz| validate_imgsz(sz, "imgsz"))
+}
+
+fn check_nms_bounds(conf: f32, iou: f32, max_det: usize, imgsz: Option<u32>) -> FfiResult<()> {
+    check_unit("conf", conf)?;
+    check_unit("iou", iou)?;
+    ensure_ffi!(max_det > 0, FfiError::invalid_config("max_det must be at least 1"));
+    check_opt_imgsz(imgsz)
+}
+
 impl LoadOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
         let opts: Self = parse_options(raw, "load")?;
-        if let Some(sz) = opts.imgsz {
-            validate_imgsz(sz, "imgsz")?;
-        }
+        check_opt_imgsz(opts.imgsz)?;
         Ok(opts)
     }
 
@@ -257,19 +266,13 @@ impl TaskOptions {
             conf_inclusive: self.conf_inclusive,
             ..d
         };
-        for (name, v) in [("conf", nms.conf), ("iou", nms.iou)] {
-            check_unit(name, v)?;
-        }
-        ensure_ffi! {
-            nms.max_det > 0 => FfiError::invalid_config("max_det must be at least 1");
-            !nms.nms_kind.is_soft() =>
-                FfiError::invalid_config("nms_kind must be standard or diou for segmentation and pose");
-        }
+        check_nms_bounds(nms.conf, nms.iou, nms.max_det, self.imgsz)?;
+        ensure_ffi!(
+            !nms.nms_kind.is_soft(),
+            FfiError::invalid_config("nms_kind must be standard or diou for segmentation and pose"),
+        );
         if let Some(map) = &nms.per_class_conf {
             validate_per_class_conf(map).map_err(FfiError::from_vision)?;
-        }
-        if let Some(imgsz) = self.imgsz {
-            validate_imgsz(imgsz, "imgsz")?;
         }
         Ok(nms)
     }
@@ -309,9 +312,7 @@ impl_call_options!(TaskOptions { rect } ClassifyOptions {} ObbOptions { rect } M
 impl MapOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
         let opts: Self = parse_options(raw, "predict")?;
-        if let Some(imgsz) = opts.imgsz {
-            validate_imgsz(imgsz, "imgsz")?;
-        }
+        check_opt_imgsz(opts.imgsz)?;
         Ok(opts)
     }
 }
@@ -321,9 +322,7 @@ impl ClassifyOptions {
     pub(crate) fn top_k(&self, num_classes: usize) -> FfiResult<usize> {
         let k = self.top_k.unwrap_or(5);
         ensure_ffi!(k > 0, FfiError::invalid_config("top_k must be at least 1"));
-        if let Some(imgsz) = self.imgsz {
-            validate_imgsz(imgsz, "imgsz")?;
-        }
+        check_opt_imgsz(self.imgsz)?;
         Ok(k.min(num_classes))
     }
 }
@@ -340,13 +339,7 @@ impl ObbOptions {
             agnostic: self.agnostic_nms,
             ..d
         };
-        for (name, v) in [("conf", nms.conf), ("iou", nms.iou)] {
-            check_unit(name, v)?;
-        }
-        ensure_ffi!(nms.max_det > 0, FfiError::invalid_config("max_det must be at least 1"));
-        if let Some(imgsz) = self.imgsz {
-            validate_imgsz(imgsz, "imgsz")?;
-        }
+        check_nms_bounds(nms.conf, nms.iou, nms.max_det, self.imgsz)?;
         let ids =
             |list: &Vec<ClassRef>| list.iter().map(|c| c.resolve(names)).collect::<FfiResult<BTreeSet<_>>>();
         let classes = self.classes.as_ref().map(ids).transpose()?;

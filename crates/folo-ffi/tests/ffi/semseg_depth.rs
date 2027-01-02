@@ -5,8 +5,7 @@ use std::ffi::{CStr, c_char};
 use std::path::Path;
 use std::{ptr, slice};
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, rng::Rng};
 use folo_data::dataset::depth::DepthMap;
 use folo_data::{Image, ImageFormat, write_image};
 use folo_ffi::{
@@ -23,10 +22,12 @@ use folo_vision::semseg::{ClassMask, FoloSemSegModel};
 
 use crate::classify_obb::{test_images, warm_up_on_images};
 use crate::real_models::has_gpu;
-use crate::tasks::{CPU, IMGSZ, array, config, read, swapped};
+use crate::tasks::{
+    CPU, IMGSZ, array, assert_nonfinite_err, check_task_pair_errors, config, damage_params, read, swapped,
+};
 use crate::{
-    OwnedPtr, assert_fields, borrow_json, caller_frame, frame_kinds, last_err, output, path_cstr,
-    synthetic_rgb_image, take_json,
+    OwnedPtr, assert_fields, borrow_json, caller_frame, ffi_helpers, frame_kinds, last_err, output,
+    path_cstr, synthetic_rgb_image, take_json,
 };
 
 /// One name needs escaping in JSON.
@@ -51,15 +52,6 @@ pub(crate) fn save_depth(path: &Path, is_v2: bool) {
     model.save(path).unwrap();
 }
 
-/// Replaces every value of the parameter `name`.
-fn damage(model: &impl Module, name: &str, value: f32) {
-    let params = model.named_parameters();
-    let (_, param) = params.iter().find(|(n, _)| n == name).unwrap();
-    let _guard = no_grad();
-    let values = vec![value; param.dims().iter().product()];
-    param.copy_from(&Tensor::from_vec(values, param.dims()).unwrap()).unwrap();
-}
-
 /// The sizes of [`test_images`], and images so thin that the network sees less than one cell of them.
 fn pictures() -> Vec<Image> {
     let wide = synthetic_rgb_image(401, 40);
@@ -70,44 +62,19 @@ fn pictures() -> Vec<Image> {
     test_images().into_iter().chain(more).collect()
 }
 
-pub(crate) fn open_semseg(path: &Path, opts: &CStr) -> OwnedPtr<FoloSemsegModel> {
-    let path = path_cstr(path);
-    OwnedPtr::new(
-        output(|out| unsafe { folo_semseg_load(path.as_ptr(), opts.as_ptr(), out) }),
-        folo_semseg_free,
-    )
-}
-
-pub(crate) fn open_depth(path: &Path, opts: &CStr) -> OwnedPtr<FoloDepthModel> {
-    let path = path_cstr(path);
-    OwnedPtr::new(
-        output(|out| unsafe { folo_depth_load(path.as_ptr(), opts.as_ptr(), out) }),
-        folo_depth_free,
-    )
-}
-
-#[track_caller]
-pub(crate) fn segment(
-    model: &OwnedPtr<FoloSemsegModel>,
-    view: &FoloImageView,
-    opts: &CStr,
-) -> OwnedPtr<FoloSemsegResult> {
-    OwnedPtr::new(
-        output(|out| unsafe { folo_semseg_predict_image(model.as_ptr(), view, opts.as_ptr(), out) }),
-        folo_semseg_result_free,
-    )
-}
-
-#[track_caller]
-pub(crate) fn measure(
-    model: &OwnedPtr<FoloDepthModel>,
-    view: &FoloImageView,
-    opts: &CStr,
-) -> OwnedPtr<FoloDepthResult> {
-    OwnedPtr::new(
-        output(|out| unsafe { folo_depth_predict_image(model.as_ptr(), view, opts.as_ptr(), out) }),
-        folo_depth_result_free,
-    )
+ffi_helpers! {
+    pub(crate) owned open_semseg(path: &Path, opts: &CStr) -> FoloSemsegModel, folo_semseg_free =>
+        |out| folo_semseg_load(path_cstr(path).as_ptr(), opts.as_ptr(), out);
+    pub(crate) owned open_depth(path: &Path, opts: &CStr) -> FoloDepthModel, folo_depth_free =>
+        |out| folo_depth_load(path_cstr(path).as_ptr(), opts.as_ptr(), out);
+    pub(crate) owned segment(model: &OwnedPtr<FoloSemsegModel>, view: &FoloImageView, opts: &CStr) -> FoloSemsegResult, folo_semseg_result_free =>
+        |out| folo_semseg_predict_image(model.as_ptr(), view, opts.as_ptr(), out);
+    owned semseg_file(model: &OwnedPtr<FoloSemsegModel>, path: &Path, opts: &CStr) -> FoloSemsegResult, folo_semseg_result_free =>
+        |out| folo_semseg_predict_file(model.as_ptr(), path_cstr(path).as_ptr(), opts.as_ptr(), out);
+    pub(crate) owned measure(model: &OwnedPtr<FoloDepthModel>, view: &FoloImageView, opts: &CStr) -> FoloDepthResult, folo_depth_result_free =>
+        |out| folo_depth_predict_image(model.as_ptr(), view, opts.as_ptr(), out);
+    owned depth_file(model: &OwnedPtr<FoloDepthModel>, path: &Path, opts: &CStr) -> FoloDepthResult, folo_depth_result_free =>
+        |out| folo_depth_predict_file(model.as_ptr(), path_cstr(path).as_ptr(), opts.as_ptr(), out);
 }
 
 fn class_map(result: &FoloSemsegResult) -> &[u8] {
@@ -206,13 +173,7 @@ fn class_maps_match_the_engine_in_every_pixel_format() {
         write_image(img, &file, ImageFormat::Png).unwrap();
         let want = predict(img, 96);
         assert!(want != predict(img, IMGSZ), "`imgsz` changes nothing");
-        let (path, opts) = (path_cstr(&file), cr#"{"imgsz":96,"detailed_timing":true}"#);
-        let result = OwnedPtr::new(
-            output(|out| unsafe {
-                folo_semseg_predict_file(model.as_ptr(), path.as_ptr(), opts.as_ptr(), out)
-            }),
-            folo_semseg_result_free,
-        );
+        let result = semseg_file(&model, &file, cr#"{"imgsz":96,"detailed_timing":true}"#);
         assert_eq!(assert_classes(result.get(), &want)["effective"]["imgsz"], 96);
     }
 }
@@ -248,13 +209,7 @@ fn depths_match_the_engine_in_every_pixel_format() {
         // A file at another input size.
         let (img, file) = (&test_images()[0], dir.join("a.png"));
         write_image(img, &file, ImageFormat::Png).unwrap();
-        let (path, opts) = (path_cstr(&file), cr#"{"imgsz":96,"detailed_timing":true}"#);
-        let result = OwnedPtr::new(
-            output(|out| unsafe {
-                folo_depth_predict_file(model.as_ptr(), path.as_ptr(), opts.as_ptr(), out)
-            }),
-            folo_depth_result_free,
-        );
+        let result = depth_file(&model, &file, cr#"{"imgsz":96,"detailed_timing":true}"#);
         assert_eq!(assert_depths(result.get(), &predict(img, 96))["effective"]["imgsz"], 96);
     }
 }
@@ -264,14 +219,6 @@ fn depths_match_the_engine_in_every_pixel_format() {
 fn a_model_whose_outputs_are_not_finite_gives_an_error() {
     let dir = TestDir::new("ffi-semseg-depth-nan");
     let (_pixels, view) = caller_frame(&synthetic_rgb_image(64, 64), FoloPixelFormat::Rgb24, 0);
-    #[track_caller]
-    fn check(status: i32, is_null: bool, needle: &str) {
-        assert_eq!((status, is_null), (FoloStatus::Internal.code(), true));
-        let (message, code) = last_err();
-        assert!(message.unwrap().contains(needle), "{:?}", last_err());
-        assert_eq!(code.as_deref(), Some("internal"));
-    }
-
     // The weights of the second file are finite. Their products are not.
     for (i, (name, value)) in
         [("decoder.out.bias", f32::NAN), ("decoder.out.weight", f32::MAX)].into_iter().enumerate()
@@ -279,23 +226,23 @@ fn a_model_whose_outputs_are_not_finite_gives_an_error() {
         let weights = dir.join(format!("semseg-{i}.folo"));
         save_semseg(&weights, false);
         let model = FoloSemSegModel::open(&weights).unwrap();
-        damage(&model, name, value);
+        damage_params(&model, &[(name, value)]);
         model.save(&weights).unwrap();
         let model = open_semseg(&weights, CPU);
         let mut out = ptr::dangling_mut();
         let status = unsafe { folo_semseg_predict_image(model.as_ptr(), &view, ptr::null(), &mut out) };
-        check(status, out.is_null(), "scores of the model are not finite numbers");
+        assert_nonfinite_err(status, out.is_null(), "scores of the model are not finite numbers");
     }
 
     let weights = dir.join("depth.folo");
     save_depth(&weights, false);
     let model = depth::FoloDepthModel::open(&weights).unwrap();
-    damage(&model, "depth.out.bias", f32::NAN);
+    damage_params(&model, &[("depth.out.bias", f32::NAN)]);
     model.save(&weights).unwrap();
     let model = open_depth(&weights, CPU);
     let mut out = ptr::dangling_mut();
     let status = unsafe { folo_depth_predict_image(model.as_ptr(), &view, ptr::null(), &mut out) };
-    check(status, out.is_null(), "depths of the model are not finite numbers");
+    assert_nonfinite_err(status, out.is_null(), "depths of the model are not finite numbers");
 }
 
 #[test]
@@ -305,72 +252,21 @@ fn semantic_segmentation_and_depth_check_handles_pointers_images_and_options() {
     save_semseg(&paths[0], false);
     save_depth(&paths[1], false);
     let (seg, dep) = (open_semseg(&paths[0], CPU), open_depth(&paths[1], CPU));
-    let img = synthetic_rgb_image(20, 10);
-    let (_pixels, good) = caller_frame(&img, FoloPixelFormat::Bgr24, 0);
-
-    // The same call on both kinds of model.
-    let call = |view: *const FoloImageView, opts: &CStr, want: FoloStatus| {
-        let (mut s, mut d) = (ptr::dangling_mut(), ptr::dangling_mut());
-        let status =
-            [unsafe { folo_semseg_predict_image(seg.as_ptr(), view, opts.as_ptr(), &mut s) }, unsafe {
-                folo_depth_predict_image(dep.as_ptr(), view, opts.as_ptr(), &mut d)
-            }];
-        assert_eq!(status, [want.code(); 2], "{opts:?}: {:?}", last_err());
-        assert!(s.is_null() && d.is_null());
-    };
-    call(ptr::null(), c"", FoloStatus::NullPointer);
-    for view in [
-        FoloImageView { data: ptr::null(), ..good },
-        FoloImageView { width: 0, ..good },
-        FoloImageView { channels: 2, ..good },
-        FoloImageView { data_len: good.data_len - 1, ..good },
-        FoloImageView { stride_bytes: 59, ..good },
-        FoloImageView { channels: FoloPixelFormat::Bgra32.code(), ..good },
-    ] {
-        let want = if view.data.is_null() { FoloStatus::NullPointer } else { FoloStatus::InvalidImage };
-        call(&view, c"", want);
-    }
-    for opts in [c"[", cr#"{"imgsz":50}"#, cr#"{"conf":0.5}"#, cr#"{"top_k":1}"#] {
-        call(&good, opts, FoloStatus::InvalidConfig);
-    }
-
-    // Options are checked before the file is opened.
     let missing = path_cstr(&dir.join("missing.png"));
-    let (mut s, mut d) = (ptr::null_mut(), ptr::null_mut());
-    for (opts, want) in [(cr#"{"imgsz":0}"#, FoloStatus::InvalidConfig), (c"", FoloStatus::Io)] {
-        let (path, opts) = (missing.as_ptr(), opts.as_ptr());
-        assert_eq!(unsafe { folo_semseg_predict_file(seg.as_ptr(), path, opts, &mut s) }, want.code());
-        assert_eq!(unsafe { folo_depth_predict_file(dep.as_ptr(), path, opts, &mut d) }, want.code());
+    check_task_pair_errors! {
+        models: (seg, dep), paths: [folo_semseg_load(&paths[0]), folo_depth_load(&paths[1])],
+        a: (folo_semseg_predict_image, folo_semseg_predict_file, folo_semseg_info_json, folo_semseg_free, folo_semseg_result_free),
+        b: (folo_depth_predict_image, folo_depth_predict_file, folo_depth_info_json, folo_depth_free, folo_depth_result_free),
+        bad_opts: [c"[", cr#"{"imgsz":50}"#, cr#"{"conf":0.5}"#, cr#"{"top_k":1}"#],
+        before_free: |_good, _call| {
+            let (mut s, mut d) = (ptr::null_mut(), ptr::null_mut());
+            for (opts, want) in [(cr#"{"imgsz":0}"#, FoloStatus::InvalidConfig), (c"", FoloStatus::Io)] {
+                let (path, opts) = (missing.as_ptr(), opts.as_ptr());
+                assert_eq!(unsafe { folo_semseg_predict_file(seg.as_ptr(), path, opts, &mut s) }, want.code());
+                assert_eq!(unsafe { folo_depth_predict_file(dep.as_ptr(), path, opts, &mut d) }, want.code());
+            }
+        }
     }
-    let null = FoloStatus::NullPointer.code();
-    assert_eq!(unsafe { folo_semseg_predict_file(seg.as_ptr(), ptr::null(), ptr::null(), &mut s) }, null);
-    assert_eq!(unsafe { folo_depth_predict_image(dep.as_ptr(), &good, ptr::null(), ptr::null_mut()) }, null);
-
-    // int8 is for detectors.
-    let int8 = cr#"{"precision":"int8"}"#;
-    let (a, b) = (path_cstr(&paths[0]), path_cstr(&paths[1]));
-    let (mut s, mut d) = (ptr::dangling_mut(), ptr::dangling_mut());
-    let status = [unsafe { folo_semseg_load(a.as_ptr(), int8.as_ptr(), &mut s) }, unsafe {
-        folo_depth_load(b.as_ptr(), int8.as_ptr(), &mut d)
-    }];
-    assert_eq!((status, s.is_null(), d.is_null()), ([FoloStatus::NotSupported.code(); 2], true, true));
-
-    // Handles of another kind, freed handles and NULL.
-    let mut json: *mut c_char = ptr::null_mut();
-    let invalid = FoloStatus::InvalidHandle.code();
-    let (seg_raw, depth_raw) = (seg.as_mut_ptr(), dep.as_mut_ptr());
-    assert_eq!(unsafe { folo_semseg_info_json(depth_raw.cast(), &mut json) }, invalid);
-    assert_eq!(unsafe { folo_depth_info_json(seg_raw.cast(), &mut json) }, invalid);
-    unsafe {
-        folo_semseg_free(seg_raw);
-        folo_semseg_free(seg_raw);
-        folo_depth_free(depth_raw);
-        folo_semseg_free(ptr::null_mut());
-        folo_depth_free(ptr::null_mut());
-        folo_semseg_result_free(ptr::null_mut());
-        folo_depth_result_free(ptr::null_mut());
-    }
-    call(&good, c"", FoloStatus::InvalidHandle);
 }
 
 #[test]

@@ -10,7 +10,7 @@ use folo_vision::segment::{
 use folo_vision::{Prediction, Timing};
 use serde::{Deserialize, Serialize};
 
-use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, detector_tensors};
+use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, detector_tensors, task_net_io, task_wrapper};
 use super::{TaskInfo, TaskOptions, TaskResult};
 use crate::detector::{Instant, LoadOptions, err, ms};
 
@@ -79,20 +79,18 @@ pub struct SegmentBox {
 /// What [`Segmenter::predict`] returns.
 pub type SegmentResult = TaskResult<SegmentBox>;
 
-/// A loaded segmentation model.
-pub struct Segmenter(TaskRuntime<FoloSegmentModel>);
+task_wrapper!(
+    /// A loaded segmentation model.
+    pub struct Segmenter(FoloSegmentModel),
+    load: "Reads a `.folo` file with a segmentation model and places it on the chosen backend. The precision is `f32` or `f16`.",
+    info: "Backend, model and class details."
+);
 
 impl TaskNet for FoloSegmentModel {
     const TASK: &'static str = TASK;
     type Output = SegOutput;
 
-    fn read(file: &FoloFile) -> folo_vision::Result<Self> {
-        let mut model = Self::from_file(file, Purpose::Inference)?;
-        if !model.is_fused() {
-            model.fuse()?;
-        }
-        Ok(model)
-    }
+    task_net_io!(checked_fuse, SegOutput);
 
     fn describe(&self) -> NetInfo {
         NetInfo {
@@ -104,27 +102,12 @@ impl TaskNet for FoloSegmentModel {
         }
     }
 
-    fn run(&self, input: &Tensor) -> folo_vision::Result<SegOutput> {
-        self.forward(input)
-    }
-
     fn tensors(out: &mut SegOutput) -> Vec<&mut Tensor> {
         detector_tensors(&mut out.detect).chain([&mut out.coef_raw, &mut out.protos]).collect()
     }
 }
 
 impl Segmenter {
-    /// Reads a `.folo` file with a segmentation model and places it on the chosen backend. The precision is `f32` or
-    /// `f16`.
-    pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
-        TaskRuntime::load(bytes, opts).await.map(Self)
-    }
-
-    /// Backend, model and class details.
-    pub fn info(&self) -> &TaskInfo {
-        &self.0.info
-    }
-
     /// Finds and outlines objects in an RGBA image (`width * height * 4` bytes, alpha ignored).
     pub async fn predict(
         &self,

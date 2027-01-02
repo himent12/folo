@@ -4,16 +4,14 @@ use std::cmp::Reverse;
 
 use folo_core::{DType, Device, Tensor};
 use folo_data::Letterbox;
-use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::Result;
 use folo_vision::semseg::{self, ClassMask, FoloSemSegModel, class_masks};
 use rayon::prelude::*;
 use serde_json::json;
 
-use super::{About, RESULT_BYTES, Source, TaskHandle, TaskNet, all_finite, c_name};
+use super::{About, Source, TaskHandle, TaskNet, all_finite, begin_json, c_name, task_net_io};
 use crate::error::FfiResult;
 use crate::options::MapOptions;
-use crate::results::Json;
 use crate::types::{FoloSemsegModel, FoloSemsegResult, HandleTable, alloc_semseg_result};
 
 /// Bytes reserved for the JSON of one class.
@@ -52,25 +50,10 @@ impl TaskNet for FoloSemSegModel {
     type Output = Tensor;
     type Found = ClassMap;
     type Settings = ();
-
-    fn read(file: &FoloFile) -> Result<Self> {
-        Self::from_file(file, Purpose::Inference)
-    }
+    task_net_io!(is_fused: |s| Self::is_fused(s), forward: forward);
 
     fn about(&self) -> Result<About> {
         Ok(About::on_detector(&self.detector, Self::TASK))
-    }
-
-    fn is_fused(&self) -> bool {
-        FoloSemSegModel::is_fused(self)
-    }
-
-    fn fuse(&mut self) -> Result<()> {
-        FoloSemSegModel::fuse(self)
-    }
-
-    fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        FoloSemSegModel::forward(self, input)
     }
 
     /// Finds nothing if the scores are not finite numbers. Those pixels would get class 0.
@@ -100,10 +83,8 @@ pub(crate) fn predict_semseg(
 ) -> FfiResult<*mut FoloSemsegResult> {
     let classes = &handle.about.classes;
     handle.predict(source, opts.call(), &(), |_, mut found| {
-        let [width, height] = found.size;
         let ClassMap { map, pixels } = found.objects.pop().ok_or_else(|| handle.not_finite("scores"))?;
-        let mut out = Json::with_capacity(RESULT_BYTES + pixels.len() * CLASS_BYTES);
-        out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
+        let mut out = begin_json(found.size, pixels.len() * CLASS_BYTES)?;
         out.text(",\"classes\":[");
         let mut shares = Vec::with_capacity(pixels.len());
         out.list(pixels, |out, (id, pixels)| {

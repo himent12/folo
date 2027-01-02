@@ -2,20 +2,18 @@
 
 use std::mem::replace;
 
-use folo_core::Tensor;
 use folo_data::Letterbox;
 use folo_data::dataset::obb::unletterbox;
-use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::Result;
 use folo_vision::model::HeadMode;
 use folo_vision::obb::{self, ObbDetection, ObbNmsConfig, ObbOutput, obb_nms};
 use serde::Serialize;
 use serde_json::json;
 
-use super::{About, RESULT_BYTES, Source, TaskHandle, TaskNet};
+use super::{About, Source, TaskHandle, TaskNet, begin_json, task_net_io};
 use crate::error::FfiResult;
 use crate::options::ObbOptions;
-use crate::results::{Json, write_class};
+use crate::results::write_class;
 use crate::types::{FoloObbModel, FoloObbResult, HandleTable, alloc_obb_result};
 
 /// Bytes reserved for the JSON of one oriented box.
@@ -35,10 +33,7 @@ impl TaskNet for obb::FoloObbModel {
     type Output = ObbOutput;
     type Found = ObbDetection;
     type Settings = ObbSettings;
-
-    fn read(file: &FoloFile) -> Result<Self> {
-        Ok(Self::from_file(file, Purpose::Inference)?)
-    }
+    task_net_io!(is_fused: |s| Self::is_fused(s), forward: forward);
 
     fn about(&self) -> Result<About> {
         Ok(About {
@@ -47,18 +42,6 @@ impl TaskNet for obb::FoloObbModel {
             imgsz: self.imgsz(),
             in_channels: self.config()?.in_channels,
         })
-    }
-
-    fn is_fused(&self) -> bool {
-        obb::FoloObbModel::is_fused(self)
-    }
-
-    fn fuse(&mut self) -> Result<()> {
-        Ok(obb::FoloObbModel::fuse(self)?)
-    }
-
-    fn forward(&self, input: &Tensor) -> Result<ObbOutput> {
-        Ok(obb::FoloObbModel::forward(self, input)?)
     }
 
     fn finish(
@@ -121,9 +104,8 @@ pub(crate) fn predict_obb(
     let (nms, classes) = opts.resolve(&handle.about.classes)?;
     let settings = ObbSettings { nms, classes };
     handle.predict(source, opts.call(), &settings, |_, found| {
-        let ([width, height], objects) = (found.size, &found.objects);
-        let mut out = Json::with_capacity(RESULT_BYTES + objects.len() * OBB_BYTES);
-        out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
+        let objects = &found.objects;
+        let mut out = begin_json(found.size, objects.len() * OBB_BYTES)?;
         out.text(",\"boxes\":[");
         out.list(objects, |out, d| {
             write_class(out, d.class, d.score, &handle.about.classes)?;

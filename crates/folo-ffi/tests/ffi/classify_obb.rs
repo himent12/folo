@@ -27,10 +27,13 @@ use folo_vision::obb::{self, ObbDetection, ObbNmsConfig, obb_nms};
 use folo_vision::predict::InputSize;
 
 use crate::real_models::has_gpu;
-use crate::tasks::{CPU, IMGSZ, array, config, images, read, save_pose, save_segment, swapped};
+use crate::tasks::{
+    CPU, IMGSZ, array, assert_nonfinite_err, check_task_pair_errors, config, damage_params, images, read,
+    save_pose, save_segment, swapped,
+};
 use crate::{
-    OwnedPtr, assert_fields, borrow_json, caller_frame, cstr, frame_kinds, last_err, output, path_cstr,
-    synthetic_rgb_image, take_json,
+    OwnedPtr, assert_fields, borrow_json, caller_frame, cstr, ffi_helpers, frame_kinds, last_err, output,
+    path_cstr, synthetic_rgb_image, take_json,
 };
 
 /// More classes than the five that `top_k` lists by default. One name needs escaping in JSON.
@@ -61,13 +64,7 @@ pub(crate) fn save_classify(path: &Path, is_v2: bool) {
 fn save_damaged_classify(path: &Path, damage: &[(&str, f32)]) {
     save_classify(path, false);
     let model = FoloClassifier::open(path).unwrap();
-    let params = model.named_parameters();
-    let _guard = no_grad();
-    for (name, value) in damage {
-        let (_, param) = params.iter().find(|(n, _)| n == name).unwrap();
-        let values = vec![*value; param.dims().iter().product()];
-        param.copy_from(&Tensor::from_vec(values, param.dims()).unwrap()).unwrap();
-    }
+    damage_params(&model, damage);
     model.save(path).unwrap();
 }
 
@@ -81,41 +78,19 @@ pub(crate) fn save_obb(path: &Path, is_v2: bool, head: HeadMode) {
     model.save(path).unwrap();
 }
 
-fn open_classify(path: &Path, opts: &CStr) -> OwnedPtr<FoloClassifyModel> {
-    let path = path_cstr(path);
-    OwnedPtr::new(
-        output(|out| unsafe { folo_classify_load(path.as_ptr(), opts.as_ptr(), out) }),
-        folo_classify_free,
-    )
-}
-
-pub(crate) fn open_obb(path: &Path, opts: &CStr) -> OwnedPtr<FoloObbModel> {
-    let path = path_cstr(path);
-    OwnedPtr::new(output(|out| unsafe { folo_obb_load(path.as_ptr(), opts.as_ptr(), out) }), folo_obb_free)
-}
-
-#[track_caller]
-fn classify(
-    model: &OwnedPtr<FoloClassifyModel>,
-    view: &FoloImageView,
-    opts: &CStr,
-) -> OwnedPtr<FoloClassifyResult> {
-    OwnedPtr::new(
-        output(|out| unsafe { folo_classify_predict_image(model.as_ptr(), view, opts.as_ptr(), out) }),
-        folo_classify_result_free,
-    )
-}
-
-#[track_caller]
-pub(crate) fn detect(
-    model: &OwnedPtr<FoloObbModel>,
-    view: &FoloImageView,
-    opts: &CStr,
-) -> OwnedPtr<FoloObbResult> {
-    OwnedPtr::new(
-        output(|out| unsafe { folo_obb_predict_image(model.as_ptr(), view, opts.as_ptr(), out) }),
-        folo_obb_result_free,
-    )
+ffi_helpers! {
+    owned open_classify(path: &Path, opts: &CStr) -> FoloClassifyModel, folo_classify_free =>
+        |out| folo_classify_load(path_cstr(path).as_ptr(), opts.as_ptr(), out);
+    pub(crate) owned open_obb(path: &Path, opts: &CStr) -> FoloObbModel, folo_obb_free =>
+        |out| folo_obb_load(path_cstr(path).as_ptr(), opts.as_ptr(), out);
+    owned classify(model: &OwnedPtr<FoloClassifyModel>, view: &FoloImageView, opts: &CStr) -> FoloClassifyResult, folo_classify_result_free =>
+        |out| folo_classify_predict_image(model.as_ptr(), view, opts.as_ptr(), out);
+    owned classify_file(model: &OwnedPtr<FoloClassifyModel>, path: &Path, opts: &CStr) -> FoloClassifyResult, folo_classify_result_free =>
+        |out| folo_classify_predict_file(model.as_ptr(), path_cstr(path).as_ptr(), opts.as_ptr(), out);
+    pub(crate) owned detect(model: &OwnedPtr<FoloObbModel>, view: &FoloImageView, opts: &CStr) -> FoloObbResult, folo_obb_result_free =>
+        |out| folo_obb_predict_image(model.as_ptr(), view, opts.as_ptr(), out);
+    owned obb_file(model: &OwnedPtr<FoloObbModel>, path: &Path, opts: &CStr) -> FoloObbResult, folo_obb_result_free =>
+        |out| folo_obb_predict_file(model.as_ptr(), path_cstr(path).as_ptr(), opts.as_ptr(), out);
 }
 
 /// An image of the input size as the C ABI gives it to a network: `v * (1 / 255)`, as for detectors. The engine's
@@ -220,13 +195,7 @@ fn classes_match_the_engine_in_every_pixel_format() {
         // A file at another input size.
         let (img, file) = (&images()[0], dir.join("a.png"));
         write_image(img, &file, ImageFormat::Png).unwrap();
-        let (path, opts) = (path_cstr(&file), cr#"{"imgsz":96,"top_k":3}"#);
-        let result = OwnedPtr::new(
-            output(|out| unsafe {
-                folo_classify_predict_file(model.as_ptr(), path.as_ptr(), opts.as_ptr(), out)
-            }),
-            folo_classify_result_free,
-        );
+        let result = classify_file(&model, &file, cr#"{"imgsz":96,"top_k":3}"#);
         assert_eq!(assert_classes(result.get(), &scores(img, 96), 3)["effective"]["imgsz"], 96);
     }
 }
@@ -245,10 +214,7 @@ fn a_classifier_whose_scores_are_not_finite_gives_an_error() {
         let model = open_classify(&weights, CPU);
         let mut out = ptr::dangling_mut();
         let status = unsafe { folo_classify_predict_image(model.as_ptr(), &view, c"".as_ptr(), &mut out) };
-        assert_eq!((status, out.is_null()), (FoloStatus::Internal.code(), true), "{damage:?}");
-        let (message, code) = last_err();
-        assert!(message.unwrap().contains("not finite numbers"), "{damage:?}: {:?}", last_err());
-        assert_eq!(code.as_deref(), Some("internal"));
+        assert_nonfinite_err(status, out.is_null(), "not finite numbers");
     }
 }
 
@@ -380,11 +346,7 @@ fn oriented_boxes_match_the_engine_in_every_pixel_format() {
             let near = corners.into_iter().all(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) < 0.5);
             assert!(near && (a.score - b.score).abs() < 1e-3, "{a:?} {b:?}");
         }
-        let (path, opts) = (path_cstr(&file), cr#"{"conf":0.001,"iou":0.3,"max_det":4,"imgsz":96}"#);
-        let result = OwnedPtr::new(
-            output(|out| unsafe { folo_obb_predict_file(model.as_ptr(), path.as_ptr(), opts.as_ptr(), out) }),
-            folo_obb_result_free,
-        );
+        let result = obb_file(&model, &file, cr#"{"conf":0.001,"iou":0.3,"max_det":4,"imgsz":96}"#);
         assert_obbs(result.get(), &want);
 
         // Nothing found, or nothing asked for.
@@ -404,95 +366,40 @@ fn classifiers_and_oriented_boxes_check_handles_pointers_images_and_options() {
     save_classify(&paths[0], false);
     save_obb(&paths[1], false, HeadMode::O2m);
     let (cls, boxes) = (open_classify(&paths[0], CPU), open_obb(&paths[1], CPU));
-    let img = synthetic_rgb_image(20, 10);
-    let (_pixels, good) = caller_frame(&img, FoloPixelFormat::Bgr24, 0);
-
-    // The same call on both kinds of model.
-    let call = |view: *const FoloImageView, opts: &CStr, want: FoloStatus| {
-        let (mut c, mut o) = (ptr::dangling_mut(), ptr::dangling_mut());
-        let status =
-            [unsafe { folo_classify_predict_image(cls.as_ptr(), view, opts.as_ptr(), &mut c) }, unsafe {
-                folo_obb_predict_image(boxes.as_ptr(), view, opts.as_ptr(), &mut o)
-            }];
-        assert_eq!(status, [want.code(); 2], "{opts:?}: {:?}", last_err());
-        assert!(c.is_null() && o.is_null());
-    };
-    call(ptr::null(), c"", FoloStatus::NullPointer);
-    for view in [
-        FoloImageView { height: 0, ..good },
-        FoloImageView { channels: 2, ..good },
-        FoloImageView { data_len: good.data_len - 1, ..good },
-        FoloImageView { stride_bytes: 59, ..good },
-    ] {
-        call(&view, c"", FoloStatus::InvalidImage);
-    }
-    for opts in [c"[", cr#"{"imgsz":50}"#, cr#"{"nms_kind":"diou"}"#, cr#"{"mask_format":"bits"}"#] {
-        call(&good, opts, FoloStatus::InvalidConfig);
-    }
-
-    // Options of one kind, checked before the file is opened.
     let missing = path_cstr(&dir.join("missing.png"));
-    let (mut c, mut o) = (ptr::null_mut(), ptr::null_mut());
-    for (opts, needle) in [
-        (cr#"{"top_k":0}"#, "top_k"),
-        (cr#"{"conf":0.5}"#, "conf"),
-        // The network sees the central square, which has no padding to trim.
-        (cr#"{"rect":true}"#, "rect"),
-        (c"", "missing.png"),
-    ] {
-        let status =
-            unsafe { folo_classify_predict_file(cls.as_ptr(), missing.as_ptr(), opts.as_ptr(), &mut c) };
-        let want = if opts.is_empty() { FoloStatus::Io } else { FoloStatus::InvalidConfig };
-        assert_eq!(status, want.code(), "{opts:?}");
-        assert!(last_err().0.unwrap().contains(needle), "{opts:?}: {:?}", last_err());
+    check_task_pair_errors! {
+        models: (cls, boxes), paths: [folo_classify_load(&paths[0]), folo_obb_load(&paths[1])],
+        a: (folo_classify_predict_image, folo_classify_predict_file, folo_classify_info_json, folo_classify_free, folo_classify_result_free),
+        b: (folo_obb_predict_image, folo_obb_predict_file, folo_obb_info_json, folo_obb_free, folo_obb_result_free),
+        bad_opts: [c"[", cr#"{"imgsz":50}"#, cr#"{"nms_kind":"diou"}"#, cr#"{"mask_format":"bits"}"#],
+        before_free: |_good, _call| {
+            let check_missing = |call: &dyn Fn(&CStr) -> i32, cases: &[(&CStr, &str)]| {
+                for &(opts, needle) in cases {
+                    let want = if opts.is_empty() { FoloStatus::Io } else { FoloStatus::InvalidConfig };
+                    assert_eq!(call(opts), want.code(), "{opts:?}");
+                    assert!(last_err().0.unwrap().contains(needle), "{opts:?}: {:?}", last_err());
+                }
+            };
+            check_missing(
+                &|opts| {
+                    let mut c = ptr::null_mut();
+                    unsafe { folo_classify_predict_file(cls.as_ptr(), missing.as_ptr(), opts.as_ptr(), &mut c) }
+                },
+                &[(cr#"{"top_k":0}"#, "top_k"), (cr#"{"conf":0.5}"#, "conf"), (cr#"{"rect":true}"#, "rect"), (c"", "missing.png")],
+            );
+            check_missing(
+                &|opts| {
+                    let mut o = ptr::null_mut();
+                    unsafe { folo_obb_predict_file(boxes.as_ptr(), missing.as_ptr(), opts.as_ptr(), &mut o) }
+                },
+                &[
+                    (cr#"{"top_k":1}"#, "top_k"), (cr#"{"iou":1.5}"#, "iou"), (cr#"{"max_det":0}"#, "max_det"),
+                    (cr#"{"classes":[2]}"#, "no class 2"), (cr#"{"classes":["boat"]}"#, "no class named \"boat\""),
+                    (cr#"{"classes":[-1]}"#, "class id or a class name"), (c"", "missing.png"),
+                ],
+            );
+        }
     }
-    for (opts, needle) in [
-        (cr#"{"top_k":1}"#, "top_k"),
-        (cr#"{"iou":1.5}"#, "iou"),
-        (cr#"{"max_det":0}"#, "max_det"),
-        (cr#"{"classes":[2]}"#, "no class 2"),
-        (cr#"{"classes":["boat"]}"#, "no class named \"boat\""),
-        (cr#"{"classes":[-1]}"#, "class id or a class name"),
-        (c"", "missing.png"),
-    ] {
-        let status =
-            unsafe { folo_obb_predict_file(boxes.as_ptr(), missing.as_ptr(), opts.as_ptr(), &mut o) };
-        let want = if opts.is_empty() { FoloStatus::Io } else { FoloStatus::InvalidConfig };
-        assert_eq!(status, want.code(), "{opts:?}");
-        assert!(last_err().0.unwrap().contains(needle), "{opts:?}: {:?}", last_err());
-    }
-    let null = FoloStatus::NullPointer.code();
-    assert_eq!(unsafe { folo_classify_predict_file(cls.as_ptr(), ptr::null(), ptr::null(), &mut c) }, null);
-    assert_eq!(unsafe { folo_obb_predict_image(boxes.as_ptr(), &good, ptr::null(), ptr::null_mut()) }, null);
-
-    // int8 is for detectors.
-    for (path, load) in paths.iter().zip([true, false]) {
-        let (path, opts) = (path_cstr(path), cr#"{"precision":"int8"}"#);
-        let (mut c, mut o) = (ptr::null_mut(), ptr::null_mut());
-        let status = if load {
-            unsafe { folo_classify_load(path.as_ptr(), opts.as_ptr(), &mut c) }
-        } else {
-            unsafe { folo_obb_load(path.as_ptr(), opts.as_ptr(), &mut o) }
-        };
-        assert_eq!((status, c.is_null(), o.is_null()), (FoloStatus::NotSupported.code(), true, true));
-    }
-
-    // Handles of another kind, freed handles and NULL.
-    let mut json: *mut c_char = ptr::null_mut();
-    let invalid = FoloStatus::InvalidHandle.code();
-    let (cls_raw, obb_raw) = (cls.as_mut_ptr(), boxes.as_mut_ptr());
-    assert_eq!(unsafe { folo_classify_info_json(obb_raw.cast(), &mut json) }, invalid);
-    assert_eq!(unsafe { folo_obb_info_json(cls_raw.cast(), &mut json) }, invalid);
-    unsafe {
-        folo_classify_free(cls_raw);
-        folo_classify_free(cls_raw);
-        folo_obb_free(obb_raw);
-        folo_classify_free(ptr::null_mut());
-        folo_obb_free(ptr::null_mut());
-        folo_classify_result_free(ptr::null_mut());
-        folo_obb_result_free(ptr::null_mut());
-    }
-    call(&good, c"", FoloStatus::InvalidHandle);
 }
 
 /// Loads `$path`, and gives a closure that returns the JSON of an image's result. Everything a result holds is in it.

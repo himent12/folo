@@ -43,16 +43,7 @@ cached_bytes!(obb_o2o, obb_file(&v2_obb(HeadMode::O2o), 14));
 // FOLO v1 has a second angle branch for its NMS-free head.
 cached_bytes!(obb_v1_o2o, obb_file(&ModelConfig { head: "o2o".into(), ..v1() }, 15));
 
-pub(crate) fn detector(bytes: Vec<u8>, backend: BackendChoice) -> ObbDetector {
-    block_on(ObbDetector::load(bytes, load_options(backend))).unwrap()
-}
-
-fn native(bytes: Vec<u8>) -> FoloObbModel {
-    let mut m = FoloObbModel::from_file(&FoloFile::from_bytes(bytes).unwrap(), Purpose::Inference).unwrap();
-    m.fuse().unwrap();
-    m.set_imgsz(IMGSZ);
-    m
-}
+task_helpers!(pub(crate) detector(ObbDetector), native(FoloObbModel), imgsz: IMGSZ);
 
 fn find(picture: &Picture, m: &ObbDetector, json: &str) -> ObbResult {
     block_on(m.predict(&picture.rgba, picture.w, picture.h, from_json(json))).unwrap()
