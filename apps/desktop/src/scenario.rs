@@ -510,11 +510,8 @@ fn preload_many_classes(app: &mut FoloApp) {
     app.cm_cell = Some(app.cm_anchor);
 }
 
-fn preload_system(app: &mut FoloApp) {
-    if let Ok(s) = app.store.api.system() {
-        (app.store.features, app.store.capabilities, app.store.system) =
-            (s.features, s.capabilities, Load::Ready(s.system));
-    }
+crate::impl_fns! {
+    fn preload_system(app: &mut FoloApp) => if let Ok(s) = app.store.api.system() { (app.store.features, app.store.capabilities, app.store.system) = (s.features, s.capabilities, Load::Ready(s.system)); };
 }
 
 fn preload_bench(app: &mut FoloApp, route: &Route, partial: bool) {
@@ -568,19 +565,8 @@ fn preload_bench(app: &mut FoloApp, route: &Route, partial: bool) {
     }
 }
 
-fn preload_label(app: &mut FoloApp, route: &Route) {
-    preload_system(app);
-    let api = app.store.api.clone();
-    app.label.jobs = api.label_jobs().into();
-    let agents = api.label_agents();
-    if let Ok(list) = &agents {
-        app.sync_default_label_agent(list);
-    }
-    app.label.agents = agents.into();
-    if let Route::LabelJob(id) = route {
-        app.label.images.insert(id.clone(), api.label_images(id, 0, 500).map(|p| p.images).into());
-        app.label.logs.insert(id.clone(), api.label_logs(id).map(|r| r.lines).into());
-    }
+crate::impl_fns! {
+    fn preload_label(app: &mut FoloApp, route: &Route) => { preload_system(app); let api = app.store.api.clone(); app.label.jobs = api.label_jobs().into(); let agents = api.label_agents(); if let Ok(list) = &agents { app.sync_default_label_agent(list); } app.label.agents = agents.into(); if let Route::LabelJob(id) = route { app.label.images.insert(id.clone(), api.label_images(id, 0, 500).map(|p| p.images).into()); app.label.logs.insert(id.clone(), api.label_logs(id).map(|r| r.lines).into()); } };
 }
 
 fn preload_world(app: &mut FoloApp, fail_last_frame: bool) {
@@ -681,18 +667,8 @@ fn preload_run_compare(app: &mut FoloApp) {
     (app.store.runs, app.store.models) = (runs_res.into(), api.models().into());
 }
 
-fn preload_cloud(app: &mut FoloApp) {
-    preload_system(app);
-    let api = app.store.api.clone();
-    (app.store.runs, app.cloud.providers, app.cloud.connections, app.cloud.instances) = (
-        api.runs().into(),
-        api.cloud_providers().into(),
-        api.cloud_connections().into(),
-        api.cloud_instances().into(),
-    );
-    if let Route::Run(id) = &app.route {
-        app.store.install_logs(id, api.logs(id));
-    }
+crate::impl_fns! {
+    fn preload_cloud(app: &mut FoloApp) => { preload_system(app); let api = app.store.api.clone(); (app.store.runs, app.cloud.providers, app.cloud.connections, app.cloud.instances) = ( api.runs().into(), api.cloud_providers().into(), api.cloud_connections().into(), api.cloud_instances().into(), ); if let Route::Run(id) = &app.route { app.store.install_logs(id, api.logs(id)); } };
 }
 
 #[cfg(test)]

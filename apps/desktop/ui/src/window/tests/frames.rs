@@ -215,13 +215,13 @@ fn text_style_stack_and_deferred_prepaint_inheritance() {
         nest(win, 10);
         assert!(win.text_style_ref().is_none() && win.text_style() == def);
     });
-}
 
-#[test]
-fn global_element_id_interning_eviction_and_compute_style_state_preservation() {
-    let show = Rc::new(Cell::new(true));
-    let seen_ids: Rc<RefCell<Vec<GlobalElementId>>> = Rc::default();
-    let placeholder = Rc::new(Cell::new(false));
+    // GlobalElementId interning, eviction, and compute_style state preservation.
+    let (show, seen_ids, placeholder) = (
+        Rc::new(Cell::new(true)),
+        Rc::new(RefCell::new(Vec::<GlobalElementId>::new())),
+        Rc::new(Cell::new(false)),
+    );
     let (sh, si, ph) = (show.clone(), seen_ids.clone(), placeholder.clone());
     let mut w = Win::open(200., 100., 1.0, move |win, cx| {
         win.with_id("scope", |win| {
@@ -245,15 +245,12 @@ fn global_element_id_interning_eviction_and_compute_style_state_preservation() {
                 .into_any_element()
         }
     });
-
     let first = seen_ids.borrow()[0].clone();
     assert_eq!(seen_ids.borrow().len(), 2);
     w.with(|win, _| assert_eq!(win.rendered_frame.element_states.len(), 1));
-
     seen_ids.borrow_mut().clear();
     w.refresh_frame();
     assert!(Arc::ptr_eq(&first.0, &seen_ids.borrow()[0].0));
-
     show.set(false);
     placeholder.set(true);
     seen_ids.borrow_mut().clear();

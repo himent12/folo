@@ -76,16 +76,8 @@ pub struct WinitDisplay {
 }
 
 impl WinitDisplay {
-    pub(crate) fn new(index: usize, handle: MonitorHandle) -> Self {
-        let (scale, pos, phys) = (handle.scale_factor() as f32, handle.position(), handle.size());
-        Self {
-            id: DisplayId::new(index as u32),
-            uuid: display_uuid(handle.name().as_deref(), pos.x, pos.y),
-            bounds: Bounds::new(
-                point(px(pos.x as f32 / scale), px(pos.y as f32 / scale)),
-                size(px(phys.width as f32 / scale), px(phys.height as f32 / scale)),
-            ),
-        }
+    crate::impl_fns! {
+        pub(crate) fn new(index: usize, handle: MonitorHandle) -> Self => { let (scale, pos, phys) = (handle.scale_factor() as f32, handle.position(), handle.size()); Self { id: DisplayId::new(index as u32), uuid: display_uuid(handle.name().as_deref(), pos.x, pos.y), bounds: Bounds::new( point(px(pos.x as f32 / scale), px(pos.y as f32 / scale)), size(px(phys.width as f32 / scale), px(phys.height as f32 / scale)), ), } };
     }
 }
 
@@ -109,19 +101,8 @@ struct Clipboard {
 }
 
 impl Clipboard {
-    fn get(&mut self) -> Option<&mut arboard::Clipboard> {
-        if self.clipboard.is_none() {
-            match arboard::Clipboard::new() {
-                Ok(c) => self.clipboard = Some(c),
-                Err(error) if !std::mem::replace(&mut self.reported, true) => {
-                    log_error(&format!("no clipboard: {error}"));
-                }
-                Err(_) => {}
-            }
-        }
-        self.clipboard.as_mut()
-    }
     crate::impl_fns! {
+        fn get(&mut self) -> Option<&mut arboard::Clipboard> => { if self.clipboard.is_none() { match arboard::Clipboard::new() { Ok(c) => self.clipboard = Some(c), Err(error) if !std::mem::replace(&mut self.reported, true) => { log_error(&format!("no clipboard: {error}")); } Err(_) => {} } } self.clipboard.as_mut() };
         fn write(&mut self, item: ClipboardItem) => if let (Some(clipboard), Some(text)) = (self.get(), item.text()) { let _ = clipboard.set_text(text); };
         fn read(&mut self) -> Option<ClipboardItem> => self.get()?.get_text().ok().map(ClipboardItem::new_string);
     }
@@ -165,12 +146,8 @@ fn reveal_path_command(path: &Path) -> Command {
     }
 }
 
-fn dialog_thread<T: Send + 'static>(
-    f: impl FnOnce() -> Option<T> + Send + 'static,
-) -> oneshot::Receiver<Result<Option<T>>> {
-    let (tx, rx) = oneshot::channel();
-    on_thread("folo-ui-dialog", move || _ = tx.send(Ok(f())));
-    rx
+crate::impl_fns! {
+    fn dialog_thread[T: Send + 'static](f: impl FnOnce() -> Option<T> + Send + 'static,) -> oneshot::Receiver<Result<Option<T>>> => { let (tx, rx) = oneshot::channel(); on_thread("folo-ui-dialog", move || _ = tx.send(Ok(f()))); rx };
 }
 
 struct Launch;
@@ -223,16 +200,8 @@ impl Shared {
             // SAFETY: `enter` installs `&ActiveEventLoop` only while the winit callback is on the stack.
             (!el.is_null()).then(|| f(unsafe { &*el }))
         };
-    }
-    fn live_windows(&self) -> Vec<Rc<window::WindowInner>> {
-        let mut windows = self.windows.borrow_mut();
-        windows.retain(|_, w| w.strong_count() > 0);
-        windows.values().filter_map(Weak::upgrade).collect()
-    }
-    fn monitors(&self) -> Vec<MonitorHandle> {
-        self.with_loop(|el| el.available_monitors().collect())
-            .or_else(|| self.live_windows().first().map(|w| w.window.available_monitors().collect()))
-            .unwrap_or_default()
+        fn live_windows(&self) -> Vec<Rc<window::WindowInner>> => { let mut windows = self.windows.borrow_mut(); windows.retain(|_, w| w.strong_count() > 0); windows.values().filter_map(Weak::upgrade).collect() };
+        fn monitors(&self) -> Vec<MonitorHandle> => self.with_loop(|el| el.available_monitors().collect()) .or_else(|| self.live_windows().first().map(|w| w.window.available_monitors().collect())) .unwrap_or_default();
     }
 }
 
@@ -287,41 +256,11 @@ impl Platform for WinitPlatform {
     }
     impl_service_forwarding!(self => self.services);
 
-    fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        let Some(event_loop) = self.shared.pending_loop.borrow_mut().take() else {
-            return log_error("WinitPlatform::run called twice");
-        };
-        event_loop.set_control_flow(ControlFlow::Wait);
-        let mut app =
-            LoopHandler { shared: self.shared.clone(), on_finish_launching: Some(on_finish_launching) };
-        if let Err(error) = event_loop.run_app(&mut app) {
-            log_error(&format!("winit event loop: {error}"));
-        }
-        self.shared.dispatcher.shut_down();
-    }
-
-    fn activate(&self, _: bool) {
-        if !self.shared.offscreen
-            && let Some(window) = self.shared.live_windows().first()
-        {
-            window.window.focus_window();
-        }
-    }
-
-    fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
-        self.shared
-            .monitors()
-            .into_iter()
-            .enumerate()
-            .map(|(i, m)| Rc::new(WinitDisplay::new(i, m)) as Rc<dyn PlatformDisplay>)
-            .collect()
-    }
-
-    fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        let monitors = self.shared.monitors();
-        let primary = self.shared.with_loop(|el| el.primary_monitor()).flatten();
-        let index = primary.and_then(|p| monitors.iter().position(|m| *m == p)).unwrap_or(0);
-        Some(Rc::new(WinitDisplay::new(index, monitors.into_iter().nth(index)?)))
+    crate::impl_fns! {
+        fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) => { let Some(event_loop) = self.shared.pending_loop.borrow_mut().take() else { return log_error("WinitPlatform::run called twice"); }; event_loop.set_control_flow(ControlFlow::Wait); let mut app = LoopHandler { shared: self.shared.clone(), on_finish_launching: Some(on_finish_launching) }; if let Err(error) = event_loop.run_app(&mut app) { log_error(&format!("winit event loop: {error}")); } self.shared.dispatcher.shut_down(); };
+        fn activate(&self, _: bool) => if !self.shared.offscreen && let Some(window) = self.shared.live_windows().first() { window.window.focus_window(); };
+        fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> => self.shared .monitors() .into_iter() .enumerate() .map(|(i, m)| Rc::new(WinitDisplay::new(i, m)) as Rc<dyn PlatformDisplay>) .collect();
+        fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> => { let monitors = self.shared.monitors(); let primary = self.shared.with_loop(|el| el.primary_monitor()).flatten(); let index = primary.and_then(|p| monitors.iter().position(|m| *m == p)).unwrap_or(0); Some(Rc::new(WinitDisplay::new(index, monitors.into_iter().nth(index)?))) };
     }
 
     fn open_window(&self, mut params: WindowParams) -> Result<Box<dyn PlatformWindow>> {
@@ -363,13 +302,8 @@ impl Platform for WinitPlatform {
         Ok(Box::new(platform_window))
     }
 
-    fn window_appearance(&self) -> WindowAppearance {
-        let theme = self
-            .shared
-            .with_loop(|el| el.system_theme())
-            .flatten()
-            .or_else(|| self.shared.live_windows().first().and_then(|w| w.window.theme()));
-        window::appearance(theme)
+    crate::impl_fns! {
+        fn window_appearance(&self) -> WindowAppearance => { let theme = self .shared .with_loop(|el| el.system_theme()) .flatten() .or_else(|| self.shared.live_windows().first().and_then(|w| w.window.theme())); window::appearance(theme) };
     }
 }
 
@@ -383,20 +317,7 @@ impl ApplicationHandler<UserEvent> for LoopHandler {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) => { let _guard = self.shared.enter(event_loop); if let Some(cb) = self.on_finish_launching.take() { cb(); } };
         fn user_event(&mut self, event_loop: &ActiveEventLoop, UserEvent::Wake: UserEvent) => { let _guard = self.shared.enter(event_loop); self.shared.dispatcher.drain_main(); };
         fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) => { let _guard = self.shared.enter(event_loop); let window = self.shared.windows.borrow().get(&id).and_then(Weak::upgrade); if let Some(window) = window { window.handle_event(event); } };
-    }
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let _guard = self.shared.enter(event_loop);
-        let (now, mut wake_at) = (Instant::now(), None::<Instant>);
-        for window in self.shared.live_windows() {
-            window.end_batch();
-            if let Some(due) = window.schedule_frame(now) {
-                wake_at = Some(wake_at.map_or(due, |at| at.min(due)));
-            }
-        }
-        if self.shared.quit.get() {
-            return event_loop.exit();
-        }
-        event_loop.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) => { let _guard = self.shared.enter(event_loop); let (now, mut wake_at) = (Instant::now(), None::<Instant>); for window in self.shared.live_windows() { window.end_batch(); if let Some(due) = window.schedule_frame(now) { wake_at = Some(wake_at.map_or(due, |at| at.min(due))); } }; if self.shared.quit.get() { return event_loop.exit(); } event_loop.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)); };
     }
 }
 
@@ -406,13 +327,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    fn spawn_on(d: &Arc<WinitDispatcher>, main: bool, f: impl FnOnce() + Send + 'static) {
-        let d2 = d.clone();
-        let (r, t) = async_task::spawn(async move { f() }, move |r| {
-            if main { d2.dispatch_on_main_thread(r) } else { d2.dispatch(r) }
-        });
-        r.schedule();
-        t.detach();
+    crate::impl_fns! {
+        fn spawn_on(d: &Arc<WinitDispatcher>, main: bool, f: impl FnOnce() + Send + 'static) => { let d2 = d.clone(); let (r, t) = async_task::spawn(async move { f() }, move |r| { if main { d2.dispatch_on_main_thread(r) } else { d2.dispatch(r) } }); r.schedule(); t.detach(); };
     }
 
     #[test]

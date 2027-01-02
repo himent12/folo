@@ -259,57 +259,8 @@ fn rl_lab_example_has_keyboard_replay_and_never_trains_on_demo() {
     assert_eq!(h.read(|t| t.world.rl.index), 0);
     h.act_settle(|t, cx| t.rl_start(cx));
     assert!(h.read(|t| t.world.rl.example && !t.world.rl.busy()));
-}
 
-#[test]
-fn rl_lab_preserves_busy_setup_and_recovers_only_disconnected_experiments() {
-    let mut h = open_world(960., 620.);
-    h.act_settle(|t, cx| {
-        t.store.features.push(FEATURE_WORLD_RL.into());
-        t.world_set_tab(WorldTab::Rl, cx);
-    });
-    h.assert_mounted(&["rl-start", "rl-env", "rl-budget"]);
-    h.mutate_settle(|t| {
-        let lab = &mut t.world.rl;
-        let mut run = lab.current.as_ref().unwrap().as_ref().clone();
-        run.phase = WorldRlPhase::WorldTraining;
-        run.report = None;
-        run.curve.clear();
-        lab.current = Some(std::sync::Arc::new(run));
-        lab.example = false;
-        lab.error = Some(ApiError::new("server_unreachable", "Offline"));
-    });
-    h.assert_mounted(&["rl-stop", "rl-env", "rl-budget", "rl-retry", "rl-metric"]);
-    h.frame();
-    h.assert_unclipped(960., "RL Lab during world training");
-    let budget = h.read(|t| t.world.rl.budget);
-    h.focus("rl-budget");
-    h.press_settle("end");
-    h.check_eq(|t| t.world.rl.budget, budget);
-    h.activate_settle("rl-metric");
-    h.press_settle("home");
-    h.check_eq(|t| t.menu_hl, 4);
-    h.press_settle("escape");
-    h.act_settle(|t, cx| t.forget_unreachable_world(cx));
-    h.check(|t| t.world.rl.running() && t.world.rl.error.is_none());
-    // The owned server has no detector runs. Closing would still erase this in-memory experiment.
-    h.drive_settle(|t, w, cx| {
-        assert!(!t.should_close_with(Some(Vec::new()), w, cx));
-        assert!(t.confirm_close.is_some());
-    });
-    h.activate_settle("close-cancel");
-    h.check(|t| t.confirm_close.is_none() && t.world.rl.running());
-    h.act_settle(|t, cx| {
-        t.world.rl.error = Some(ApiError::new("invalid_response", "Invalid experiment"));
-        t.forget_unreachable_world(cx);
-    });
-    h.check(|t| t.world.rl.error.as_ref().is_some_and(|e| e.code == "invalid_response"));
-}
-
-#[test]
-fn rl_lab_seed_matches_the_unsigned_api_range() {
-    let mut h = open_world(1120., 800.);
-    h.world_tab(WorldTab::Rl);
+    // Unsigned seed validation matches the API range.
     h.act(|t, cx| {
         let lab = &t.world.rl;
         let seed = lab.seed.clone().unwrap();
@@ -325,7 +276,48 @@ fn rl_lab_seed_matches_the_unsigned_api_range() {
             seed.update(cx, |field, cx| field.set_text(raw.to_string(), cx));
             assert_eq!(lab.seed_value(cx), expected);
         }
+        seed.update(cx, |field, cx| field.set_text("42".to_string(), cx));
     });
+
+    // Busy setup preservation, close guard, and disconnected-only error recovery at compact size.
+    h.resize(960., 620.);
+    h.act_settle(|t, cx| {
+        t.store.features.push(FEATURE_WORLD_RL.into());
+        t.world_set_tab(WorldTab::Rl, cx);
+    });
+    h.assert_mounted(&["rl-start", "rl-env", "rl-budget"]);
+    h.mutate_settle(|t| {
+        let lab = &mut t.world.rl;
+        let mut run = lab.current.as_ref().unwrap().as_ref().clone();
+        run.phase = WorldRlPhase::WorldTraining;
+        run.report = None;
+        run.curve.clear();
+        (lab.current, lab.example, lab.error) =
+            (Some(std::sync::Arc::new(run)), false, Some(ApiError::new("server_unreachable", "Offline")));
+    });
+    h.assert_mounted(&["rl-stop", "rl-env", "rl-budget", "rl-retry", "rl-metric"]);
+    h.frame();
+    h.assert_unclipped(960., "RL Lab during world training");
+    let budget = h.read(|t| t.world.rl.budget);
+    h.focus("rl-budget");
+    h.press_settle("end");
+    h.check_eq(|t| t.world.rl.budget, budget);
+    h.activate_settle("rl-metric");
+    h.press_settle("home");
+    h.check_eq(|t| t.menu_hl, 4);
+    h.press_settle("escape");
+    h.act_settle(|t, cx| t.forget_unreachable_world(cx));
+    h.check(|t| t.world.rl.running() && t.world.rl.error.is_none());
+    h.drive_settle(|t, w, cx| {
+        assert!(!t.should_close_with(Some(Vec::new()), w, cx) && t.confirm_close.is_some());
+    });
+    h.activate_settle("close-cancel");
+    h.check(|t| t.confirm_close.is_none() && t.world.rl.running());
+    h.act_settle(|t, cx| {
+        t.world.rl.error = Some(ApiError::new("invalid_response", "Invalid experiment"));
+        t.forget_unreachable_world(cx);
+    });
+    h.check(|t| t.world.rl.error.as_ref().is_some_and(|e| e.code == "invalid_response"));
 }
 
 /// End-to-end acceptance with a disposable, RL-enabled service (see the Desktop README).

@@ -57,24 +57,11 @@ pub(crate) const MAIN_NAV: [NavEntry; 9] = [
 ];
 pub(crate) const SETTINGS_NAV: NavEntry = destination!("Settings", "settings", Settings, ",");
 
-/// Displayed seconds. Beyond two minutes, refresh only when the displayed minute changes.
-pub(super) fn sidebar_eta(r: &Run, stale: bool) -> Option<u64> {
-    let settled = r.epoch > 1
-        || (r.steps_per_epoch > 0 && r.step >= r.steps_per_epoch)
-        || (r.epochs == 1 && r.progress() >= 0.5);
-    let s = r.eta_s.filter(|s| !stale && settled && s.is_finite() && *s >= 0.)?.round() as u64;
-    Some(if s < 120 { s } else { s.div_ceil(60).saturating_mul(60) })
-}
-
-/// Public numbers only. Run names and IDs can contain private information.
-fn live_status(r: &Run, stale: bool) -> SharedString {
-    let prefix = if stale { "Last known, " } else { "" };
-    let mut value = format!("{prefix}epoch {} of {}, {} complete", r.epoch, r.epochs, live_pct(r));
-    if let Some(eta) = sidebar_eta(r, stale) {
-        value.push_str(", ");
-        value.push_str(&eta_label(eta));
-    }
-    value.into()
+crate::impl_fns! {
+    /// Displayed seconds. Beyond two minutes, refresh only when the displayed minute changes.
+    pub(super) fn sidebar_eta(r: &Run, stale: bool) -> Option<u64> => { let settled = r.epoch > 1 || (r.steps_per_epoch > 0 && r.step >= r.steps_per_epoch) || (r.epochs == 1 && r.progress() >= 0.5); let s = r.eta_s.filter(|s| !stale && settled && s.is_finite() && *s >= 0.)?.round() as u64; Some(if s < 120 { s } else { s.div_ceil(60).saturating_mul(60) }) };
+    /// Public numbers only. Run names and IDs can contain private information.
+    fn live_status(r: &Run, stale: bool) -> SharedString => { let prefix = if stale { "Last known, " } else { "" }; let mut value = format!("{prefix}epoch {} of {}, {} complete", r.epoch, r.epochs, live_pct(r)); if let Some(eta) = sidebar_eta(r, stale) { value.push_str(", "); value.push_str(&eta_label(eta)); } value.into() };
 }
 
 impl FoloApp {
@@ -119,12 +106,8 @@ impl FoloApp {
         scope.finish()
     }
 
-    fn drag_strip(&self, id: &'static str, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> {
-        div()
-            .id(id)
-            .window_control_area(WindowControlArea::Drag)
-            .occlude()
-            .capture_any_mouse_down(self.leave_kb(cx))
+    crate::impl_fns! {
+        fn drag_strip(&self, id: &'static str, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> => div() .id(id) .window_control_area(WindowControlArea::Drag) .occlude() .capture_any_mouse_down(self.leave_kb(cx));
     }
 
     pub(super) fn sidebar(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> impl IntoElement {
@@ -432,17 +415,9 @@ impl FoloApp {
         )
     }
 
-    /// Keep the destination when a labeling draft defers navigation until the next frame.
-    pub(super) fn open_keyboard_shortcuts(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        if self.label_route_has_renderable_dirty_draft() {
-            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Shortcuts);
-            return cx.notify();
-        }
-        self.navigate(Route::Settings, window, cx);
-        self.close_menus();
-        self.reveal_shortcuts = true;
-        self.focus_key("set-jump-Shortcuts", window, cx);
-        cx.notify();
+    crate::impl_fns! {
+        /// Keep the destination when a labeling draft defers navigation until the next frame.
+        pub(super) fn open_keyboard_shortcuts(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { if self.label_route_has_renderable_dirty_draft() { self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Shortcuts); return cx.notify(); } self.navigate(Route::Settings, window, cx); self.close_menus(); self.reveal_shortcuts = true; self.focus_key("set-jump-Shortcuts", window, cx); cx.notify(); };
     }
 
     pub(super) fn titlebar(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> impl IntoElement {
@@ -596,24 +571,9 @@ impl FoloApp {
             })
     }
 
-    /// Bare window caption drag band and buttons placed over overlay scrims so window chrome stays usable.
-    pub fn caption_controls(&self, w: &Window, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> {
-        let fullscreen = w.is_fullscreen();
-        titlebar_row()
-            .id("caption-controls")
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .child(self.drag_strip("caption-drag", cx).flex_1().h_full())
-            .children(
-                [
-                    ("caption-min", WindowControlArea::Min),
-                    ("caption-max", WindowControlArea::Max),
-                    ("caption-close", WindowControlArea::Close),
-                ]
-                .map(|(id, area)| self.caption_button(id, area, fullscreen, cx)),
-            )
+    crate::impl_fns! {
+        /// Bare window caption drag band and buttons placed over overlay scrims so window chrome stays usable.
+        pub fn caption_controls(&self, w: &Window, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> => { let fullscreen = w.is_fullscreen(); titlebar_row() .id("caption-controls") .absolute() .top_0() .left_0() .right_0() .child(self.drag_strip("caption-drag", cx).flex_1().h_full()) .children( [ ("caption-min", WindowControlArea::Min), ("caption-max", WindowControlArea::Max), ("caption-close", WindowControlArea::Close), ] .map(|(id, area)| self.caption_button(id, area, fullscreen, cx)), ) };
     }
 
     fn breadcrumbs(&self) -> Vec<(SharedString, Option<Route>)> {
@@ -649,14 +609,8 @@ impl FoloApp {
     }
 }
 
-fn brand_mark(t: &Theme, path: &'static str, accent: &'static str, w: f32, h: f32) -> impl IntoElement {
-    let layer = |p, color| folo_ui::svg().path(p).w(px(w)).h(px(h)).text_color(color);
-    div()
-        .relative()
-        .w(px(w))
-        .h(px(h))
-        .flex_none()
-        .pair(layer(path, t.text_primary), layer(accent, t.accent_line).absolute().top_0().left_0())
+crate::impl_fns! {
+    fn brand_mark(t: &Theme, path: &'static str, accent: &'static str, w: f32, h: f32) -> impl IntoElement => { let layer = |p, color| folo_ui::svg().path(p).w(px(w)).h(px(h)).text_color(color); div() .relative() .w(px(w)) .h(px(h)) .flex_none() .pair(layer(path, t.text_primary), layer(accent, t.accent_line).absolute().top_0().left_0()) };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -669,16 +623,7 @@ impl RunsBadge {
     crate::impl_fns! {
         fn of(runs: &[Run]) -> Self => { let n = |f: fn(RunStatus) -> bool| runs.iter().filter(|r| f(r.status)).count(); Self { training: n(|s| matches!(s, RunStatus::Running | RunStatus::Stopping)), queued: n(|s| s == RunStatus::Queued) } };
         fn total(self) -> usize => self.training + self.queued;
-    }
-    fn text(self, label: &str) -> String {
-        let mut s = label.to_string();
-        if self.training > 0 {
-            s += &format!(" · {} training", self.training);
-        }
-        if self.queued > 0 {
-            s += &format!(" · {} queued", self.queued);
-        }
-        s
+        fn text(self, label: &str) -> String => { let mut s = label.to_string(); if self.training > 0 { s += &format!(" · {} training", self.training); }; if self.queued > 0 { s += &format!(" · {} queued", self.queued); } s };
     }
 }
 
@@ -688,61 +633,50 @@ mod tests {
     use crate::app::test_helpers::AppHarness;
 
     #[test]
-    fn short_sidebar_keeps_tools_training_and_connection_clickable() {
+    fn sidebar_clicks_training_status_titlebar_and_runs_badge() {
+        use crate::theme::ModePref;
         for (width, x) in [(960., 28.), (1120., 105.)] {
             let mut h = AppHarness::settled_at(width, 620.);
             let live = h.read(|app| app.store.live_run().unwrap().id.clone());
-            h.click_n(x, 327., 1);
-            h.check_eq(|app| app.route.clone(), Route::Rl);
-            h.settle();
-            h.click_n(x, 500., 1);
-            h.check_eq(|app| app.route.clone(), Route::Run(live));
-            h.settle();
-            h.click_n(x, 596., 1);
-            h.check_eq(|app| app.route.clone(), Route::Settings);
+            for (y, want) in [(327., Route::Rl), (500., Route::Run(live)), (596., Route::Settings)] {
+                h.click_n(x, y, 1);
+                h.check_eq(|app| app.route.clone(), want);
+                h.settle();
+            }
         }
-    }
 
-    #[test]
-    fn training_status_exposes_public_progress_and_only_a_fresh_eta() {
-        let mut h = AppHarness::settled_at(1280., 800.);
-        let mut run = h.read(|app| app.store.live_run().unwrap().clone());
-        run.name = "private-name".into();
-        run.id = "private-id".into();
-        run.eta_s = Some(721.);
-        let status = super::live_status(&run, false);
-        assert!(status.ends_with("% complete, 13m left"));
-        assert!(!status.contains("private"));
-        let stale = super::live_status(&run, true);
-        assert!(stale.starts_with("Last known, epoch ") && stale.ends_with("% complete"));
-    }
-
-    #[test]
-    fn titlebar_cycles_modes_and_opens_the_keyboard_reference() {
-        use crate::theme::ModePref;
         let mut h = AppHarness::open_at(960., 620.);
+        let mut run = h.read(|app| app.store.live_run().unwrap().clone());
+        (run.name, run.id, run.eta_s) = ("private-name".into(), "private-id".into(), Some(721.));
+        let (status, stale) = (super::live_status(&run, false), super::live_status(&run, true));
+        assert!(status.ends_with("% complete, 13m left") && !status.contains("private"));
+        assert!(stale.starts_with("Last known, epoch ") && stale.ends_with("% complete"));
+
         h.act_settle(|t, cx| t.set_mode(ModePref::Dark, cx));
         for next in [ModePref::Light, ModePref::System, ModePref::Dark] {
             h.activate_settle("titlebar-theme");
             h.check_eq(|t| t.theme_prefs.mode, next);
         }
         h.activate_settle("titlebar-shortcuts");
-        h.check_eq(|t| t.route.clone(), Route::Settings);
-        assert!(h.is_focused("set-jump-Shortcuts"));
+        assert!(
+            h.read(|t| t.route == Route::Settings && !t.reveal_shortcuts)
+                && h.is_focused("set-jump-Shortcuts")
+        );
         let from_titlebar = h.read(|t| t.page_scroll.offset().y);
         assert!(from_titlebar < folo_ui::px(-400.));
-        assert!(!h.read(|t| t.reveal_shortcuts));
         h.activate_settle("set-jump-Connection");
         h.activate_settle("set-jump-Shortcuts");
         assert_eq!(h.read(|t| t.page_scroll.offset().y), from_titlebar);
-    }
 
-    #[test]
-    fn the_runs_badge_counts_training_and_queued_runs() {
         let b = RunsBadge { training: 1, queued: 2 };
-        assert_eq!(b.total(), 3);
-        assert_eq!(b.text("Runs"), "Runs · 1 training · 2 queued");
-        assert_eq!(RunsBadge { training: 0, queued: 1 }.text("Runs"), "Runs · 1 queued");
-        assert_eq!(RunsBadge::default().total(), 0);
+        assert_eq!(
+            (
+                b.total(),
+                b.text("Runs"),
+                RunsBadge { training: 0, queued: 1 }.text("Runs"),
+                RunsBadge::default().total()
+            ),
+            (3, "Runs · 1 training · 2 queued".into(), "Runs · 1 queued".into(), 0)
+        );
     }
 }

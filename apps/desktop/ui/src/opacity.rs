@@ -35,23 +35,10 @@ impl Scene {
         pub fn group_opacity(&self, group: u32) -> f32 => { let g = self.opacity_groups[group as usize]; g.parent.map_or(1.0, |p| self.group_opacity(p)) * g.outer * g.factor };
         /// Sets a group's factor (applied on the next `apply_opacity_groups`).
         pub(crate) fn set_group_factor(&mut self, group: u32, factor: f32) => self.opacity_groups[group as usize].factor = factor;
-    }
-
-    /// Records that `start..self.primitives.len()` belongs to `group` (skipped if empty).
-    pub(crate) fn push_group_span(&mut self, group: u32, start: usize) {
-        let end = self.primitives.len();
-        if end > start {
-            self.group_spans.push(GroupSpan { start: start as u32, end: end as u32, group });
-        }
-    }
-
-    /// After paint: snapshots grouped primitives at their base colours and fades them.
-    pub(crate) fn seal_opacity_groups(&mut self) {
-        self.group_base.clear();
-        for span in &self.group_spans {
-            self.group_base.extend_from_slice(&self.primitives[span.start as usize..span.end as usize]);
-        }
-        self.apply_opacity_groups();
+        /// Records that `start..self.primitives.len()` belongs to `group` (skipped if empty).
+        pub(crate) fn push_group_span(&mut self, group: u32, start: usize) => { let end = self.primitives.len(); if end > start { self.group_spans.push(GroupSpan { start: start as u32, end: end as u32, group }); } };
+        /// After paint: snapshots grouped primitives at their base colours and fades them.
+        pub(crate) fn seal_opacity_groups(&mut self) => { self.group_base.clear(); for span in &self.group_spans { self.group_base.extend_from_slice(&self.primitives[span.start as usize..span.end as usize]); } self.apply_opacity_groups(); };
     }
 
     /// Fades every grouped primitive from its base copy by its group's current opacity.

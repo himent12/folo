@@ -194,16 +194,8 @@ impl HeadlessRun {
     }
 }
 
-fn settle_first_window(
-    app: Rc<AppCell>,
-    platform: Rc<HeadlessPlatform>,
-    settle_time: Duration,
-) -> Result<(HeadlessApp, crate::AnyWindowHandle)> {
-    let mut harness = HeadlessApp::from_parts(app, platform);
-    harness.run_until_idle();
-    let window = *harness.windows().first().context("the app opened no window")?;
-    harness.settle_advancing(window, settle_time, SETTLE_STEP);
-    Ok((harness, window))
+crate::impl_fns! {
+    fn settle_first_window(app: Rc<AppCell>, platform: Rc<HeadlessPlatform>, settle_time: Duration,) -> Result<(HeadlessApp, crate::AnyWindowHandle)> => { let mut harness = HeadlessApp::from_parts(app, platform); harness.run_until_idle(); let window = *harness.windows().first().context("the app opened no window")?; harness.settle_advancing(window, settle_time, SETTLE_STEP); Ok((harness, window)) };
 }
 
 fn run_shot(
@@ -224,12 +216,8 @@ fn run_shot(
     write_png(path, &frame)
 }
 
-fn write_png(path: &std::path::Path, frame: &Framebuffer) -> Result<()> {
-    anyhow::ensure!(!frame.is_empty(), "the window has no pixels ({}x{})", frame.width, frame.height);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    crate::raster::debug::write_png(frame, path)
+crate::impl_fns! {
+    fn write_png(path: &std::path::Path, frame: &Framebuffer) -> Result<()> => { anyhow::ensure!(!frame.is_empty(), "the window has no pixels ({}x{})", frame.width, frame.height); if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?; } crate::raster::debug::write_png(frame, path) };
 }
 
 // --- Frame benchmark ---
@@ -247,12 +235,8 @@ struct Sample {
     allocations: Option<u64>,
 }
 
-fn percentile(sorted: &[u64], pct: usize) -> u64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let rank = (sorted.len() as u128 * pct.min(100) as u128).div_ceil(100) as usize;
-    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+crate::impl_fns! {
+    fn percentile(sorted: &[u64], pct: usize) -> u64 => { if sorted.is_empty() { return 0; } let rank = (sorted.len() as u128 * pct.min(100) as u128).div_ceil(100) as usize; sorted[rank.saturating_sub(1).min(sorted.len() - 1)] };
 }
 
 fn run_bench(

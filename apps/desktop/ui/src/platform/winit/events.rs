@@ -117,19 +117,8 @@ impl WindowInner {
         }
     }
 
-    pub fn end_batch(&self) {
-        let events = {
-            let mut s = self.state.borrow_mut();
-            s.ime.end_batch();
-            let pos = s.mouse_position;
-            s.file_drops.flush(pos)
-        };
-        for event in events {
-            self.dispatch(PlatformInput::FileDrop(event));
-        }
-    }
-
     crate::impl_fns! {
+        pub fn end_batch(&self) => { let events = { let mut s = self.state.borrow_mut(); s.ime.end_batch(); let pos = s.mouse_position; s.file_drops.flush(pos) }; for event in events { self.dispatch(PlatformInput::FileDrop(event)); } };
         fn notify_resize(&self) => { let (size, scale) = (self.content_size(), self.scale_factor()); self.call_cb(|c| &mut c.resize, |cb| cb(size, scale)); };
         pub fn request_close(&self) => if self.call_cb(|c| &mut c.should_close, |cb| cb()).unwrap_or(true) { self.close(); };
     }
@@ -208,17 +197,8 @@ impl WindowInner {
         }
     }
 
-    fn act(&self, action: ChromeAction) {
-        match action {
-            ChromeAction::None => {}
-            ChromeAction::Drag if self.window.drag_window().is_ok() => {
-                self.state.borrow_mut().pressed_buttons.retain(|b| *b != MouseButton::Left);
-            }
-            ChromeAction::Drag => {}
-            ChromeAction::ToggleMaximize => self.window.set_maximized(!self.window.is_maximized()),
-            ChromeAction::Minimize => self.window.set_minimized(true),
-            ChromeAction::Close => self.request_close(),
-        }
+    crate::impl_fns! {
+        fn act(&self, action: ChromeAction) => match action { ChromeAction::None => {} ChromeAction::Drag if self.window.drag_window().is_ok() => { self.state.borrow_mut().pressed_buttons.retain(|b| *b != MouseButton::Left); } ChromeAction::Drag => {} ChromeAction::ToggleMaximize => self.window.set_maximized(!self.window.is_maximized()), ChromeAction::Minimize => self.window.set_minimized(true), ChromeAction::Close => self.request_close(), };
     }
 
     fn key(&self, event: &KeyEvent) {
@@ -304,41 +284,9 @@ impl ImeBatchState {
     crate::impl_fns! {
         pub fn end_batch(&mut self) => (self.ended_composition, self.key_text, self.commit_text) = (false, None, None);
         pub fn on_disabled(&mut self) -> bool => { self.ended_composition = false; std::mem::take(&mut self.composing) };
-    }
-    pub fn on_preedit(&mut self, empty: bool) -> bool {
-        if empty {
-            let was = std::mem::take(&mut self.composing);
-            if was {
-                self.ended_composition = true;
-            }
-            was
-        } else {
-            self.composing = true;
-            self.ended_composition = false;
-            false
-        }
-    }
-    pub fn on_key_char(&mut self, text: Option<&str>) -> bool {
-        self.ended_composition = false;
-        if text.is_some() && self.commit_text.as_deref() == text {
-            (self.commit_text, self.key_text) = (None, None);
-            true
-        } else {
-            self.key_text = text.map(str::to_owned);
-            false
-        }
-    }
-    pub fn on_commit(&mut self, text: &str) -> bool {
-        if std::mem::take(&mut self.composing) | std::mem::take(&mut self.ended_composition) {
-            (self.key_text, self.commit_text) = (None, None);
-            false
-        } else if self.key_text.as_deref() == Some(text) {
-            (self.key_text, self.commit_text) = (None, None);
-            true
-        } else {
-            self.commit_text = Some(text.to_owned());
-            false
-        }
+        pub fn on_preedit(&mut self, empty: bool) -> bool => if empty { let was = std::mem::take(&mut self.composing); if was { self.ended_composition = true; } was } else { self.composing = true; self.ended_composition = false; false };
+        pub fn on_key_char(&mut self, text: Option<&str>) -> bool => { self.ended_composition = false; if text.is_some() && self.commit_text.as_deref() == text { (self.commit_text, self.key_text) = (None, None); true } else { self.key_text = text.map(str::to_owned); false } };
+        pub fn on_commit(&mut self, text: &str) -> bool => if std::mem::take(&mut self.composing) | std::mem::take(&mut self.ended_composition) { (self.key_text, self.commit_text) = (None, None); false } else if self.key_text.as_deref() == Some(text) { (self.key_text, self.commit_text) = (None, None); true } else { self.commit_text = Some(text.to_owned()); false };
     }
 }
 
@@ -366,17 +314,9 @@ mod tests {
         fn selected_text_range(&mut self, _: bool) -> Option<crate::UTF16Selection> { Some(crate::UTF16Selection { range: self.selection.clone(), reversed: false }) }
         fn marked_text_range(&mut self) -> Option<Range<usize>> { self.marked.clone() }
         fn text_for_range(&mut self, r: Range<usize>, _: &mut Option<Range<usize>>) -> Option<String> { self.text.get(r).map(str::to_owned) }
-        fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str) {
-            let r = r.or(self.marked.take()).unwrap_or(self.selection.clone());
-            self.text.replace_range(r.clone(), text);
-            self.selection = r.start + text.len()..r.start + text.len();
-            self.marked = None;
-        }
-        fn replace_and_mark_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: Option<Range<usize>>) {
-            let r = r.or(self.marked.clone()).unwrap_or(self.selection.clone());
-            self.text.replace_range(r.clone(), text);
-            self.marked = Some(r.start..r.start + text.len());
-            self.selection = r.start + text.len()..r.start + text.len();
+        crate::impl_fns! {
+            fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str) => { let r = r.or(self.marked.take()).unwrap_or(self.selection.clone()); self.text.replace_range(r.clone(), text); self.selection = r.start + text.len()..r.start + text.len(); self.marked = None; };
+            fn replace_and_mark_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: Option<Range<usize>>) => { let r = r.or(self.marked.clone()).unwrap_or(self.selection.clone()); self.text.replace_range(r.clone(), text); self.marked = Some(r.start..r.start + text.len()); self.selection = r.start + text.len()..r.start + text.len(); };
         }
         fn unmark_text(&mut self) { self.marked = None; }
         fn bounds_for_range(&mut self, _: Range<usize>) -> Option<crate::Bounds<crate::Pixels>> { None }

@@ -20,20 +20,8 @@ pub fn contains_query(text: &str, lower: &str) -> bool {
     text.to_lowercase().contains(lower)
 }
 
-pub fn queue_text(position: Option<u32>) -> String {
-    match position {
-        Some(1) => "Next to start".into(),
-        Some(n) => {
-            let s = match (n % 10, n % 100) {
-                (1, x) if x != 11 => "st",
-                (2, x) if x != 12 => "nd",
-                (3, x) if x != 13 => "rd",
-                _ => "th",
-            };
-            format!("{n}{s} in queue")
-        }
-        None => "Waiting to start".into(),
-    }
+crate::impl_fns! {
+    pub fn queue_text(position: Option<u32>) -> String => match position { Some(1) => "Next to start".into(), Some(n) => { let s = match (n % 10, n % 100) { (1, x) if x != 11 => "st", (2, x) if x != 12 => "nd", (3, x) if x != 13 => "rd", _ => "th", }; format!("{n}{s} in queue") } None => "Waiting to start".into(), };
 }
 
 pub fn queue_wait_text(position: Option<u32>, ahead: Option<(&str, Option<f64>)>) -> String {
@@ -53,13 +41,8 @@ pub fn queue_wait_text(position: Option<u32>, ahead: Option<(&str, Option<f64>)>
     }
 }
 
-pub fn share_spare<const N: usize>(spare: f32, cols: [(f32, f32, f32); N]) -> [f32; N] {
-    let w: f32 = cols.iter().map(|c| c.1).sum();
-    let share = if w > 0. { spare.max(0.) / w } else { 0. };
-    cols.map(|(b, wt, cap)| (b + share * wt).min(cap.max(b)).floor())
-}
-
 crate::impl_fns! {
+    pub fn share_spare[const N: usize](spare: f32, cols: [(f32, f32, f32); N]) -> [f32; N] => { let w: f32 = cols.iter().map(|c| c.1).sum(); let share = if w > 0. { spare.max(0.) / w } else { 0. }; cols.map(|(b, wt, cap)| (b + share * wt).min(cap.max(b)).floor()) };
     pub fn gpu_label(g: &GpuInfo) -> String => if g.memory_bytes > 0 { let (vram, unit) = bytes(g.memory_bytes); format!("{} · {vram} {unit} VRAM", short_gpu(&g.name)) } else { short_gpu(&g.name) };
     pub fn fmt_lr(v: f64) -> String => { let v = format!("{v:.6e}").parse::<f64>().unwrap_or(v); if v != 0. && v.abs() < 0.01 { crate::charts::in_pow(v, v.abs().log10().floor() as i32) } else { format!("{v:.6}").trim_end_matches('0').trim_end_matches('.').into() } };
     pub fn lr_sci(x: f64) -> String => if x == 0. { "0".into() } else if !x.is_finite() { "–".into() } else { let mut e = x.abs().log10().floor() as i32; if (x / 10f64.powi(e) * 100.).round().abs() >= 1000. { e += 1; } crate::charts::in_pow(x, e) };
@@ -105,56 +88,10 @@ crate::impl_fns! {
     pub fn offer_summary(o: &CloudOffer) -> String => format_offer(o, true);
     /// Fraction of a transfer completed when `total_bytes > 0`.
     pub fn transfer_frac(p: &TransferProgress) -> Option<f32> => (p.total_bytes > 0).then(|| (p.done_bytes as f64 / p.total_bytes as f64).clamp(0., 1.) as f32);
-}
-
-pub fn pr_caption(conf: Option<f32>, split: &str, iou: bool) -> String {
-    let mut s = "best F1".to_string();
-    if let Some(c) = conf {
-        s.push_str(&format!(" · conf {}", fmt_conf(c)));
-    }
-    if iou {
-        s.push_str(" · IoU 0.50");
-    }
-    if !split.is_empty() {
-        s.push_str(&format!(" · {split}"));
-    }
-    s
-}
-
-pub fn int(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-pub fn may_overflow(s: &str, size: f32, width: f32) -> bool {
-    let em: f32 = s
-        .chars()
-        .map(|c| match c {
-            'W' | 'M' | 'm' | 'w' => 0.9,
-            c if c.is_uppercase() => 0.7,
-            'i' | 'l' | 'j' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.3,
-            c if c.is_ascii() => 0.58,
-            _ => 1.0,
-        })
-        .sum();
-    em * size > width
-}
-
-fn scale_units(n: u64, table: &[(f64, usize, &'static str)], base: &'static str) -> (String, &'static str) {
-    let f = n as f64;
-    for &(div, prec, unit) in table {
-        if f >= div {
-            return (format!("{:.prec$}", f / div), unit);
-        }
-    }
-    (n.to_string(), base)
+    pub fn pr_caption(conf: Option<f32>, split: &str, iou: bool) -> String => { let mut s = "best F1".to_string(); if let Some(c) = conf { s.push_str(&format!(" · conf {}", fmt_conf(c))); }; if iou { s.push_str(" · IoU 0.50"); }; if !split.is_empty() { s.push_str(&format!(" · {split}")); } s };
+    pub fn int(n: u64) -> String => { let s = n.to_string(); let mut out = String::with_capacity(s.len() + s.len() / 3); for (i, ch) in s.chars().enumerate() { if i > 0 && (s.len() - i).is_multiple_of(3) { out.push(','); } out.push(ch); } out };
+    pub fn may_overflow(s: &str, size: f32, width: f32) -> bool => { let em: f32 = s .chars() .map(|c| match c { 'W' | 'M' | 'm' | 'w' => 0.9, c if c.is_uppercase() => 0.7, 'i' | 'l' | 'j' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.3, c if c.is_ascii() => 0.58, _ => 1.0, }) .sum(); em * size > width };
+    fn scale_units(n: u64, table: &[(f64, usize, &'static str)], base: &'static str) -> (String, &'static str) => { let f = n as f64; for &(div, prec, unit) in table { if f >= div { return (format!("{:.prec$}", f / div), unit); } } (n.to_string(), base) };
 }
 
 pub fn sci(size: TypeStep, color: Hsla, s: String) -> Div {
@@ -186,65 +123,14 @@ pub fn sci(size: TypeStep, color: Hsla, s: String) -> Div {
         })
 }
 
-/// Escapes Markdown syntax characters and collapses newlines so arbitrary run, model, dataset or class
-/// names render literally in GitHub-Flavored Markdown prose and tables.
-pub fn escape_md_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\r' | '\n' => out.push(' '),
-            '\\' | '|' | '[' | ']' | '(' | ')' | '`' | '*' | '_' | '<' | '>' | '~' | '!' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-pub fn device_label(device: &str) -> String {
-    match device.split_once(" (") {
-        Some((name, rest)) => {
-            let api = match rest.trim_end_matches(')') {
-                "vulkan" => "Vulkan",
-                "metal" => "Metal",
-                "dx12" => "DirectX 12",
-                "cuda" => "CUDA",
-                other => other,
-            };
-            format!("{} · {api}", short_gpu(name))
-        }
-        None => short_gpu(device),
-    }
-}
-
-fn format_offer(o: &CloudOffer, include_price: bool) -> String {
-    let gpu = if o.gpu_count > 1 { format!("{}× {}", o.gpu_count, o.gpu) } else { o.gpu.clone() };
-    let mut parts = vec![gpu];
-    if include_price {
-        parts.push(fmt_price(o.price_per_hour));
-    }
-    if o.vram_bytes > 0 {
-        let (v, u) = bytes(o.vram_bytes);
-        parts.push(format!("{v} {u}"));
-    }
-    parts.extend(o.detail.clone());
-    parts.join(" · ")
-}
-
-/// Transfer progress (`"1.1 of 4.5 GiB"` or `"300.0 MiB"` when total is unknown).
-pub fn fmt_transfer(p: &TransferProgress) -> String {
-    let (done, done_u) = bytes(p.done_bytes);
-    if p.total_bytes == 0 {
-        return format!("{done} {done_u}");
-    }
-    let (total, total_u) = bytes(p.total_bytes);
-    if done_u == total_u {
-        format!("{done} of {total} {total_u}")
-    } else {
-        format!("{done} {done_u} of {total} {total_u}")
-    }
+crate::impl_fns! {
+    /// Escapes Markdown syntax characters and collapses newlines so arbitrary run, model, dataset or class
+    /// names render literally in GitHub-Flavored Markdown prose and tables.
+    pub fn escape_md_cell(s: &str) -> String => { let mut out = String::with_capacity(s.len()); for ch in s.chars() { match ch { '\r' | '\n' => out.push(' '), '\\' | '|' | '[' | ']' | '(' | ')' | '`' | '*' | '_' | '<' | '>' | '~' | '!' => { out.push('\\'); out.push(ch); } _ => out.push(ch), } } out };
+    pub fn device_label(device: &str) -> String => match device.split_once(" (") { Some((name, rest)) => { let api = match rest.trim_end_matches(')') { "vulkan" => "Vulkan", "metal" => "Metal", "dx12" => "DirectX 12", "cuda" => "CUDA", other => other, }; format!("{} · {api}", short_gpu(name)) } None => short_gpu(device), };
+    fn format_offer(o: &CloudOffer, include_price: bool) -> String => { let gpu = if o.gpu_count > 1 { format!("{}× {}", o.gpu_count, o.gpu) } else { o.gpu.clone() }; let mut parts = vec![gpu]; if include_price { parts.push(fmt_price(o.price_per_hour)); }; if o.vram_bytes > 0 { let (v, u) = bytes(o.vram_bytes); parts.push(format!("{v} {u}")); } parts.extend(o.detail.clone()); parts.join(" · ") };
+    /// Transfer progress (`"1.1 of 4.5 GiB"` or `"300.0 MiB"` when total is unknown).
+    pub fn fmt_transfer(p: &TransferProgress) -> String => { let (done, done_u) = bytes(p.done_bytes); if p.total_bytes == 0 { return format!("{done} {done_u}"); } let (total, total_u) = bytes(p.total_bytes); if done_u == total_u { format!("{done} of {total} {total_u}") } else { format!("{done} {done_u} of {total} {total_u}") } };
 }
 
 #[cfg(test)]
@@ -278,17 +164,8 @@ mod tests {
         }
     }
 
-    fn offer(gpu: &str, vram: u64, detail: Option<&str>) -> CloudOffer {
-        CloudOffer {
-            id: "o".into(),
-            gpu: gpu.into(),
-            gpu_count: 1,
-            vram_bytes: vram,
-            price_per_hour: Some(0.69),
-            region: None,
-            detail: detail.map(Into::into),
-            availability: CloudAvailability::High,
-        }
+    crate::impl_fns! {
+        fn offer(gpu: &str, vram: u64, detail: Option<&str>) -> CloudOffer => CloudOffer { id: "o".into(), gpu: gpu.into(), gpu_count: 1, vram_bytes: vram, price_per_hour: Some(0.69), region: None, detail: detail.map(Into::into), availability: CloudAvailability::High, };
     }
 
     #[test]

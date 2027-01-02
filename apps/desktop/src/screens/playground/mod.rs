@@ -290,16 +290,7 @@ pub(super) mod test_util {
         pub(super) fn sbox_rect(class: u32, name: &str, score: f32, [x1, y1, x2, y2]: [f32; 4]) -> ScoredBox => mk_scored(class, name, score, x1, y1, x2, y2);
         pub(super) fn batch_result(model_id: &str, iou: f32, floor: f32, boxes: Vec<ScoredBox>) -> BatchItemResult => mk_batch_res(model_id, 640, 480, iou, floor, Default::default(), boxes);
         pub(super) fn batch_done(name: &str, boxes: Vec<ScoredBox>) -> PlayBatchItem => PlayBatchItem { name: name.to_string().into(), source: PlayBatchSource::Dataset { dataset_id: "ds".into(), image_id: name.into() }, status: BatchItemStatus::Done(Box::new(batch_result("m_1", 0.7, 0.05, boxes))) };
-    }
-    pub(super) fn fake_pred(model_id: &str, total_ms: f64, boxes: Vec<ScoredBox>) -> PredictResponse {
-        let mut p = mk_pred(model_id, 640, 480, boxes);
-        p.timing = Timing {
-            preprocess_ms: 1.0,
-            inference_ms: (total_ms - 1.5).max(0.1),
-            postprocess_ms: 0.5,
-            total_ms,
-        };
-        p
+        pub(super) fn fake_pred(model_id: &str, total_ms: f64, boxes: Vec<ScoredBox>) -> PredictResponse => { let mut p = mk_pred(model_id, 640, 480, boxes); p.timing = Timing { preprocess_ms: 1.0, inference_ms: (total_ms - 1.5).max(0.1), postprocess_ms: 0.5, total_ms, }; p };
     }
     pub(super) fn open_compare_sample(first_image: bool) -> AppHarness {
         let mut h = AppHarness::open();

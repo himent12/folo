@@ -59,16 +59,7 @@ impl CloudSim {
         fn deadline_at(&self, t: f64) -> Option<String> => (t >= self.pre[0]).then(|| self.at(self.base.max_hours as f64 * 3600.));
         pub(super) fn steps(&self) -> u64 => { let t = self.ended.map_or(self.elapsed(), |(e, _)| self.elapsed().min(e)); if t < self.train_at() { 0 } else { (self.anchor.1 + ((t - self.anchor.0).max(0.) / self.step_dt) as u64).min(self.total) } };
         pub(super) fn trained_by(&self, now: f64) -> Option<f64> => { let natural = self.anchor.0 + self.total.saturating_sub(self.anchor.1) as f64 * self.step_dt; let end = self.ended.map_or(natural, |(e, _)| e.min(natural)).max(self.train_at()); (now >= end).then_some(end) };
-    }
-
-    pub(super) fn released_by(&self, now: f64) -> Option<f64> {
-        if self.lost_at.is_some() {
-            return self.lost_at;
-        }
-        match self.ended {
-            Some((e, how)) if how == Ended::InstanceLost || e < self.train_at() => Some(e),
-            _ => self.trained_by(now).map(|t| t + COLLECT_S + RELEASE_S).filter(|r| now >= *r),
-        }
+        pub(super) fn released_by(&self, now: f64) -> Option<f64> => { if self.lost_at.is_some() { return self.lost_at; } match self.ended { Some((e, how)) if how == Ended::InstanceLost || e < self.train_at() => Some(e), _ => self.trained_by(now).map(|t| t + COLLECT_S + RELEASE_S).filter(|r| now >= *r), } };
     }
 
     fn phase(&self) -> (CloudPhase, Option<TransferProgress>) {
@@ -152,28 +143,8 @@ impl CloudSim {
         run.cloud = Some(cloud);
     }
 
-    fn base_instance(
-        &self,
-        id: String,
-        name: String,
-        run_id: &str,
-        status: CloudInstanceStatus,
-    ) -> CloudInstance {
-        CloudInstance {
-            id,
-            connection_id: self.base.connection_id.clone(),
-            provider: self.base.provider.clone(),
-            provider_ref: None,
-            name,
-            run_id: Some(run_id.into()),
-            offer: self.base.offer.clone(),
-            status,
-            created: self.at(0.),
-            ended: None,
-            deadline: None,
-            cost_usd: None,
-            error: None,
-        }
+    crate::impl_fns! {
+        fn base_instance(&self, id: String, name: String, run_id: &str, status: CloudInstanceStatus,) -> CloudInstance => CloudInstance { id, connection_id: self.base.connection_id.clone(), provider: self.base.provider.clone(), provider_ref: None, name, run_id: Some(run_id.into()), offer: self.base.offer.clone(), status, created: self.at(0.), ended: None, deadline: None, cost_usd: None, error: None, };
     }
 
     pub(super) fn instance(&self, run_id: &str) -> Option<CloudInstance> {
@@ -217,27 +188,8 @@ impl CloudSim {
     }
 }
 
-pub(super) fn launch_state(
-    run_id: &str,
-    compute: &Compute,
-    provider: &str,
-    offer: CloudOffer,
-    provisions: bool,
-) -> RunCloud {
-    RunCloud {
-        connection_id: compute.connection_id.clone(),
-        provider: provider.into(),
-        offer,
-        instance_id: provisions.then(|| format!("ci_{:04x}", hash(run_id) & 0xFFFF)),
-        phase: CloudPhase::Provisioning,
-        progress: None,
-        max_hours: compute.max_hours,
-        deadline: None,
-        cost_usd: None,
-        synced: None,
-        ended_in: None,
-        unanswered_since: None,
-    }
+crate::impl_fns! {
+    pub(super) fn launch_state(run_id: &str, compute: &Compute, provider: &str, offer: CloudOffer, provisions: bool,) -> RunCloud => RunCloud { connection_id: compute.connection_id.clone(), provider: provider.into(), offer, instance_id: provisions.then(|| format!("ci_{:04x}", hash(run_id) & 0xFFFF)), phase: CloudPhase::Provisioning, progress: None, max_hours: compute.max_hours, deadline: None, cost_usd: None, synced: None, ended_in: None, unanswered_since: None, };
 }
 
 pub(super) fn cloud_providers() -> Vec<CloudProvider> {
@@ -403,18 +355,8 @@ pub(super) fn runpod_offers() -> Vec<CloudOffer> {
     .collect()
 }
 
-pub(super) fn colab_offers() -> Vec<CloudOffer> {
-    [
-        ("T4@SHAPE_STANDARD", "Tesla T4", 16, "Colab Compute Units · Standard RAM"),
-        ("L4@SHAPE_STANDARD", "L4", 24, "Colab Compute Units · Standard RAM"),
-        ("A100@SHAPE_HIGHMEM", "A100", 40, "Colab Compute Units · High-RAM"),
-        ("H100@SHAPE_HIGHMEM", "H100", 80, "Colab Compute Units · High-RAM"),
-    ]
-    .into_iter()
-    .map(|(id, gpu, vram, detail)| {
-        make_offer(id, gpu, vram, None, None, Some(detail.into()), CloudAvailability::High)
-    })
-    .collect()
+crate::impl_fns! {
+    pub(super) fn colab_offers() -> Vec<CloudOffer> => [ ("T4@SHAPE_STANDARD", "Tesla T4", 16, "Colab Compute Units · Standard RAM"), ("L4@SHAPE_STANDARD", "L4", 24, "Colab Compute Units · Standard RAM"), ("A100@SHAPE_HIGHMEM", "A100", 40, "Colab Compute Units · High-RAM"), ("H100@SHAPE_HIGHMEM", "H100", 80, "Colab Compute Units · High-RAM"), ] .into_iter() .map(|(id, gpu, vram, detail)| { make_offer(id, gpu, vram, None, None, Some(detail.into()), CloudAvailability::High) }) .collect();
 }
 
 pub(super) fn gcp_offers() -> Vec<CloudOffer> {
@@ -441,23 +383,8 @@ pub(super) fn gcp_offers() -> Vec<CloudOffer> {
     .collect()
 }
 
-pub(super) fn runpod_connection() -> CloudConnection {
-    CloudConnection {
-        id: RUNPOD_CONNECTION.into(),
-        provider: "runpod".into(),
-        name: "RunPod".into(),
-        created: time::format(MOCK_NOW - 3 * 86_400),
-        status: CloudConnectionStatus::Ok,
-        account: Some("you@example.com".into()),
-        balance_usd: Some(42.17),
-        error: None,
-        note: None,
-        checked: Some(time::format(MOCK_NOW - 20 * 60)),
-        values: [("api_key".into(), "••••a1b2".into())].into(),
-    }
-}
-
 crate::impl_fns! {
+    pub(super) fn runpod_connection() -> CloudConnection => CloudConnection { id: RUNPOD_CONNECTION.into(), provider: "runpod".into(), name: "RunPod".into(), created: time::format(MOCK_NOW - 3 * 86_400), status: CloudConnectionStatus::Ok, account: Some("you@example.com".into()), balance_usd: Some(42.17), error: None, note: None, checked: Some(time::format(MOCK_NOW - 20 * 60)), values: [("api_key".into(), "••••a1b2".into())].into(), };
     fn pod_ref(key: &str) -> String => format!("{:016x}", hash(key))[..14].into();
     fn make_offer(id: &str, gpu: &str, vram_gb: u64, price_per_hour: Option<f64>, region: Option<&str>, detail: Option<String>, availability: CloudAvailability) -> CloudOffer => CloudOffer { id: id.into(), gpu: gpu.into(), gpu_count: 1, vram_bytes: vram_gb << 30, price_per_hour, region: region.map(Into::into), detail, availability };
     pub(super) fn secret_hint(s: &str) -> String => format!("••••{}", s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>());
@@ -465,28 +392,7 @@ crate::impl_fns! {
     pub(super) fn no_instance(id: &str) -> ApiError => err("instance_not_found", format!("No cloud instance {id}")).with_hint("Settings › Cloud lists the instances.");
     fn send_status(tx: &Sender<RunEvent>, status: RunStatus, epochs: u32, spe: u64) => { let _ = tx.send(RunEvent::Status(StatusEvent::new(status, None).with_length(epochs, spe))); };
     pub(super) fn unencrypted(url: &str) -> bool => { let Some(rest) = url.strip_prefix("http://") else { return false }; let host = rest.split(['/', ':']).next().unwrap_or_default(); !["localhost", "127.", "10.", "192.168.", "["].iter().any(|p| host.starts_with(p)) && !host.strip_prefix("172.").and_then(|r| r.split('.').next()?.parse::<u8>().ok()).is_some_and(|b| (16..32).contains(&b)) };
-}
-
-pub(super) fn offers_of(conn: &CloudConnection) -> ApiResult<Vec<CloudOffer>> {
-    ensure!(
-        conn.status != CloudConnectionStatus::Error,
-        err("cloud_auth_failed", conn.error.clone().unwrap_or_default())
-            .with_hint("Check the connection again in Settings › Cloud.")
-    );
-    match conn.provider.as_str() {
-        "runpod" => Ok(runpod_offers()),
-        "colab" => Ok(colab_offers()),
-        "gcp" => Ok(gcp_offers()),
-        _ => Ok(vec![make_offer(
-            "gpu:0",
-            "RTX 4080 SUPER",
-            16,
-            None,
-            None,
-            conn.account.clone(),
-            CloudAvailability::Unknown,
-        )]),
-    }
+    pub(super) fn offers_of(conn: &CloudConnection) -> ApiResult<Vec<CloudOffer>> => { ensure!( conn.status != CloudConnectionStatus::Error, err("cloud_auth_failed", conn.error.clone().unwrap_or_default()) .with_hint("Check the connection again in Settings › Cloud.") ); match conn.provider.as_str() { "runpod" => Ok(runpod_offers()), "colab" => Ok(colab_offers()), "gcp" => Ok(gcp_offers()), _ => Ok(vec![make_offer( "gpu:0", "RTX 4080 SUPER", 16, None, None, conn.account.clone(), CloudAvailability::Unknown, )]), } };
 }
 
 fn emit_steps(
@@ -521,22 +427,9 @@ fn emit_steps(
 }
 
 impl MockBackend {
-    /// Marks the active training cloud run as having recovered from a spot preemption.
-    pub fn cloud_preempted(self) -> Self {
-        self.with_active_cloud(|f| {
-            let sim = f.cloud.as_mut().unwrap();
-            sim.preempted = true;
-            let t = sim.at((sim.train_at() + 900.).min(sim.elapsed()).max(sim.train_at()));
-            let ep = ((sim.steps() / f.run.steps_per_epoch.max(1)).saturating_sub(2)).max(1);
-            f.logs.push(log_line(
-                t,
-                LogLevel::Warn,
-                format!("worker preempted or lost (spot instance reclaimed); auto-resuming from synced checkpoint weights/last.folo (epoch {ep}, attempt 1/3 after 10.0s backoff)"),
-            ));
-        })
-    }
-
     crate::impl_fns! {
+        /// Marks the active training cloud run as having recovered from a spot preemption.
+        pub fn cloud_preempted(self) -> Self => self.with_active_cloud(|f| { let sim = f.cloud.as_mut().unwrap(); sim.preempted = true; let t = sim.at((sim.train_at() + 900.).min(sim.elapsed()).max(sim.train_at())); let ep = ((sim.steps() / f.run.steps_per_epoch.max(1)).saturating_sub(2)).max(1); f.logs.push(log_line( t, LogLevel::Warn, format!("worker preempted or lost (spot instance reclaimed); auto-resuming from synced checkpoint weights/last.folo (epoch {ep}, attempt 1/3 after 10.0s backoff)"), )); });
         pub(super) fn connection(&self, id: &str) -> ApiResult<CloudConnection> => self.connections.lock().unwrap().iter().find(|c| c.id == id).cloned().ok_or_else(|| no_connection(id));
         pub(super) fn compute_offer(&self, c: &Compute, config: &TrainConfig) -> ApiResult<(CloudConnection, CloudOffer)> => self.compute_offer_for_device(c, &config.device);
         pub(super) fn check_cloud_impl(&self, id: &str) -> ApiResult<CloudConnection> => { self.check()?; let mut conns = self.connections.lock().unwrap(); let c = conns.iter_mut().find(|c| c.id == id).ok_or_else(|| no_connection(id))?; c.checked = Some(time::format(self.sim_now())); Ok(c.clone()) };

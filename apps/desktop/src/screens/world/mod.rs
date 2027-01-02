@@ -46,17 +46,7 @@ crate::impl_fns! {
     pub(super) fn fmt_opt_f32(v: Option<f32>, digits: usize) -> String => match v { Some(x) if x.is_finite() => format!("{x:.digits$}"), _ => "–".into() };
     pub(super) fn fmt_pct(v: f32) -> String => if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "–".into() };
     pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div => hstack(space::S_6).children(items.iter().map(|(l, v, u)| flex_cell(stat_at(t, l, v.clone(), u, None, KPI_VALUE))));
-}
-
-pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_space: bool) -> Vec<AnyElement> {
-    let mut out = Vec::new();
-    if memory_channels > 0 {
-        out.push(badge(t, format!("Mem {memory_channels}ch"), Tone::Info).any());
-    }
-    if latent_space {
-        out.push(badge(t, "Latent VAE", Tone::Accent).any());
-    }
-    out
+    pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_space: bool) -> Vec<AnyElement> => { let mut out = Vec::new(); if memory_channels > 0 { out.push(badge(t, format!("Mem {memory_channels}ch"), Tone::Info).any()); }; if latent_space { out.push(badge(t, "Latent VAE", Tone::Accent).any()); } out };
 }
 
 pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) {
@@ -116,19 +106,8 @@ impl FoloApp {
             .any()
     }
 
-    fn world_setup(&self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El {
-        let help = if self.world.datasets.ready().is_some_and(|list| !list.datasets.is_empty()) {
-            "Train on an episode dataset, then open the model here to try different actions."
-        } else {
-            "Generate episodes in Arena, Breakout or Drive, then train a model to predict what happens next."
-        };
-        empty_panel(
-            t,
-            "icons/layers.svg",
-            "No playable world models yet",
-            help,
-            Some(self.world_setup_action(window, cx)),
-        )
+    crate::impl_fns! {
+        fn world_setup(&self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El => { let help = if self.world.datasets.ready().is_some_and(|list| !list.datasets.is_empty()) { "Train on an episode dataset, then open the model here to try different actions." } else { "Generate episodes in Arena, Breakout or Drive, then train a model to predict what happens next." }; empty_panel( t, "icons/layers.svg", "No playable world models yet", help, Some(self.world_setup_action(window, cx)), ) };
     }
 
     /// Root World Models screen (`Route::World`).

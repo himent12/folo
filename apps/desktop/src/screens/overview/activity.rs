@@ -17,17 +17,8 @@ struct Work {
 }
 
 impl Work {
-    fn new(kind: &'static str, id: &str, name: &str, detail: String, route: Route) -> Self {
-        Self {
-            key: format!("ov-work-{kind}-{id}"),
-            kind,
-            name: name.into(),
-            detail,
-            alert: false,
-            route,
-            loops: false,
-            instance: None,
-        }
+    crate::impl_fns! {
+        fn new(kind: &'static str, id: &str, name: &str, detail: String, route: Route) -> Self => Self { key: format!("ov-work-{kind}-{id}"), kind, name: name.into(), detail, alert: false, route, loops: false, instance: None, };
     }
 }
 

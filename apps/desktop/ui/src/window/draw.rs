@@ -51,25 +51,7 @@ crate::impl_fns! {
     fn trace_frames() -> bool => { static ON: OnceLock<bool> = OnceLock::new(); *ON.get_or_init(|| std::env::var("FOLO_UI_TRACE").is_ok_and(|v| v.split(',').any(|p| p.trim() == "frames"))) };
     fn micros_since(start: Instant) -> u32 => start.elapsed().as_micros().min(u32::MAX as u128) as u32;
     fn clamp_tooltip_axis(mouse: Pixels, size: Pixels, limit: Pixels) -> Pixels => { let pos = mouse + px(1.); if pos + size <= limit { pos } else { let f = mouse - size - px(1.); if f >= Pixels::ZERO { f } else { Pixels::ZERO.max(limit - size) } } };
-}
-
-fn print_frame(t: &FrameTimes) {
-    eprintln!(
-        "folo-ui frame {}: build {} (render {}) layout {} prepaint {} paint {} finish {} raster {} present {} = {} us ({} prims, {} elements, {} hitboxes)",
-        t.frame,
-        t.build_us,
-        t.render_us,
-        t.layout_us,
-        t.prepaint_us,
-        t.paint_us,
-        t.finish_us,
-        t.raster_us,
-        t.present_us,
-        t.total_us(),
-        t.primitives,
-        t.elements,
-        t.hitboxes,
-    );
+    fn print_frame(t: &FrameTimes) => { eprintln!( "folo-ui frame {}: build {} (render {}) layout {} prepaint {} paint {} finish {} raster {} present {} = {} us ({} prims, {} elements, {} hitboxes)", t.frame, t.build_us, t.render_us, t.layout_us, t.prepaint_us, t.paint_us, t.finish_us, t.raster_us, t.present_us, t.total_us(), t.primitives, t.elements, t.hitboxes, ); };
 }
 
 /// The smallest factor change a paint animation tick shows (one 8-bit level of alpha).
@@ -305,35 +287,12 @@ impl Window {
         !self.damage.is_empty()
     }
 
-    fn present_all(&mut self) {
-        let full = Bounds::new(
-            Point::default(),
-            crate::size(
-                crate::DevicePixels(self.framebuffer.width as i32),
-                crate::DevicePixels(self.framebuffer.height as i32),
-            ),
-        );
-        self.platform_window.present(&self.framebuffer, &[full]);
-    }
-
-    /// The platform resized the window or changed its scale.
-    pub(crate) fn on_resize(&mut self, content_size: Size<Pixels>, scale_factor: f32, _cx: &mut App) {
-        self.viewport_size = content_size;
-        self.scale_factor = scale_factor;
-        self.display_id = self.platform_window.display().map(|d| d.id());
-        self.resize_framebuffer();
-        self.renderer.invalidate();
-        self.refresh();
-    }
-
-    /// The window moved: the display (and its scale) may have changed.
-    pub(crate) fn on_moved(&mut self, cx: &mut App) {
-        self.display_id = self.platform_window.display().map(|d| d.id());
-        let scale_factor = self.platform_window.scale_factor();
-        let size = self.platform_window.content_size();
-        if scale_factor != self.scale_factor || size != self.viewport_size {
-            self.on_resize(size, scale_factor, cx);
-        }
+    crate::impl_fns! {
+        fn present_all(&mut self) => { let full = Bounds::new( Point::default(), crate::size( crate::DevicePixels(self.framebuffer.width as i32), crate::DevicePixels(self.framebuffer.height as i32), ), ); self.platform_window.present(&self.framebuffer, &[full]); };
+        /// The platform resized the window or changed its scale.
+        pub(crate) fn on_resize(&mut self, content_size: Size<Pixels>, scale_factor: f32, _cx: &mut App) => { self.viewport_size = content_size; self.scale_factor = scale_factor; self.display_id = self.platform_window.display().map(|d| d.id()); self.resize_framebuffer(); self.renderer.invalidate(); self.refresh(); };
+        /// The window moved: the display (and its scale) may have changed.
+        pub(crate) fn on_moved(&mut self, cx: &mut App) => { self.display_id = self.platform_window.display().map(|d| d.id()); let scale_factor = self.platform_window.scale_factor(); let size = self.platform_window.content_size(); if scale_factor != self.scale_factor || size != self.viewport_size { self.on_resize(size, scale_factor, cx); } };
     }
 
     /// Lays out and prepaints the topmost active tooltip, clamped within the viewport.

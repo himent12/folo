@@ -6,43 +6,10 @@ use crate::screens::kit::prelude::*;
 use super::sync_disabled_focus;
 use crate::api::LabelImage;
 
-fn simple_notice(t_bg: Hsla, ic: &'static str, ic_c: Hsla, fg: Hsla, msg: impl Str) -> El {
-    hstack(8.)
-        .mx(px(14.))
-        .mt(px(10.))
-        .pad(10.)
-        .rad(radius::MD)
-        .bg(t_bg)
-        .pair(unshrunk(icon(ic, 14., ic_c)), sm(fg, msg).grow().wrap())
-        .any()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn action_notice(
-    t: &Theme,
-    bordered: bool,
-    min_w: f32,
-    ic: &'static str,
-    bold: bool,
-    msg: impl Str,
-    actions: Vec<AnyElement>,
-) -> El {
-    hwrap(8.)
-        .mx(px(14.))
-        .mt(px(10.))
-        .pad(10.)
-        .rad(radius::MD)
-        .bg(t.warning_muted)
-        .when(bordered, |d| d.border_col(t.warning_solid))
-        .justify_between()
-        .pair(
-            hstack(8.).grow_from(min_w).max_w_full().pair(
-                unshrunk(icon(ic, 14., t.warning_solid)),
-                sm(t.warning_text, msg).when(bold, |d| d.med()).grow().wrap(),
-            ),
-            hwrap(6.).flex_none().max_w_full().children(actions),
-        )
-        .any()
+crate::impl_fns! {
+    fn simple_notice(t_bg: Hsla, ic: &'static str, ic_c: Hsla, fg: Hsla, msg: impl Str) -> El => hstack(8.) .mx(px(14.)) .mt(px(10.)) .pad(10.) .rad(radius::MD) .bg(t_bg) .pair(unshrunk(icon(ic, 14., ic_c)), sm(fg, msg).grow().wrap()) .any();
+    #[allow(clippy::too_many_arguments)]
+    fn action_notice(t: &Theme, bordered: bool, min_w: f32, ic: &'static str, bold: bool, msg: impl Str, actions: Vec<AnyElement>,) -> El => hwrap(8.) .mx(px(14.)) .mt(px(10.)) .pad(10.) .rad(radius::MD) .bg(t.warning_muted) .when(bordered, |d| d.border_col(t.warning_solid)) .justify_between() .pair( hstack(8.).grow_from(min_w).max_w_full().pair( unshrunk(icon(ic, 14., t.warning_solid)), sm(t.warning_text, msg).when(bold, |d| d.med()).grow().wrap(), ), hwrap(6.).flex_none().max_w_full().children(actions), ) .any();
 }
 
 impl FoloApp {

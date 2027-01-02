@@ -57,20 +57,8 @@ pub fn assert_tnum_equal_advances(ts: &dyn PlatformTextSystem, weight: f32) {
     assert_ne!(layout_id(ts, plain_id, "1", 13.).width, layout_id(ts, plain_id, "0", 13.).width);
 }
 
-pub fn assert_subpixel_variants_differ(ts: &dyn PlatformTextSystem, font_id: FontId) {
-    let glyph = ts.glyph_for_char(font_id, 'l').unwrap();
-    let masks: Vec<(Bounds<DevicePixels>, Vec<u8>)> = (0..SUBPIXEL_VARIANTS_X)
-        .map(|v| {
-            let p = glyph_params(font_id, glyph, 13., 1.0, v);
-            let b = ts.glyph_raster_bounds(&p).unwrap();
-            (b, ts.rasterize_glyph(&p, b).unwrap().1)
-        })
-        .collect();
-    for i in 0..masks.len() {
-        for j in i + 1..masks.len() {
-            assert_ne!(masks[i], masks[j], "variants {i} and {j} match");
-        }
-    }
+folo_ui::impl_fns! {
+    pub fn assert_subpixel_variants_differ(ts: &dyn PlatformTextSystem, font_id: FontId) => { let glyph = ts.glyph_for_char(font_id, 'l').unwrap(); let masks: Vec<(Bounds<DevicePixels>, Vec<u8>)> = (0..SUBPIXEL_VARIANTS_X) .map(|v| { let p = glyph_params(font_id, glyph, 13., 1.0, v); let b = ts.glyph_raster_bounds(&p).unwrap(); (b, ts.rasterize_glyph(&p, b).unwrap().1) }) .collect(); for i in 0..masks.len() { for j in i + 1..masks.len() { assert_ne!(masks[i], masks[j], "variants {i} and {j} match"); } } };
 }
 
 pub fn assert_emoji_color_mask(

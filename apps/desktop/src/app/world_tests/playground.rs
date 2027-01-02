@@ -55,10 +55,61 @@ fn world_navigation_feature_gate_and_playground_session_flow() {
     });
 
     // Feature gate renders settings CTA when feature absent.
-    h.mutate_frame(|t| {
-        t.store.features.retain(|f| f != FEATURE_WORLD_MODELS);
-    });
+    h.mutate_frame(|t| t.store.features.retain(|f| f != FEATURE_WORLD_MODELS));
     h.assert_keys(&["world-settings"]);
+
+    // Empty world setup, Load::Idle skeleton parity, solver sanitization, and reconnect error cleanup.
+    let mut h = open_world(960., 620.);
+    h.notify_settle(|t, _| t.world.models.ready_mut().unwrap().models.clear());
+    h.activate_settle("world-first-train");
+    h.check(|t| t.world.tab == WorldTab::Runs && t.world.new_run_form.is_some());
+    h.notify_settle(|t, cx| {
+        t.world.datasets.ready_mut().unwrap().datasets.clear();
+        t.world_close_new_run_form(cx);
+        t.world_set_tab(WorldTab::Models, cx);
+    });
+    h.activate_settle("world-first-generate");
+    h.check(|t| t.world.tab == WorldTab::Datasets && t.world.synth_form.is_some());
+    let draft = h.read(|t| t.world.form_seq);
+    h.notify_settle(|t, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.activate_settle("world-first-generate");
+    h.check(|t| t.world.tab == WorldTab::Datasets && t.world.form_seq == draft);
+
+    let mut h = open_world(1280., 800.);
+    h.mutate_frame(|t| {
+        t.clear_focus();
+        (t.hold_loading, t.world.models) = (true, Load::Idle);
+    });
+    let idle_quads = h.scene().primitives.len();
+    assert!(!h.is_mounted("world-start-session") && !h.is_mounted("world-models-retry"));
+    h.mutate_frame(|t| t.world.models = Load::Loading);
+    assert_eq!(idle_quads, h.scene().primitives.len());
+
+    let api = WorldSpyBackend::new(true);
+    let mut custom = api.inner.world_models().unwrap();
+    (custom.models[0].denoise_steps, custom.models[0].solver) = (3, WorldOdeSolver::Unknown);
+    api.set_models(Some(custom));
+    let mut h = AppHarness::open_api_keys(api, 1280., 800., Mode::Dark);
+    h.nav(Route::World);
+    h.check(|t| (t.world.denoise_steps, t.world.solver) == (4, WorldOdeSolver::Euler));
+    h.world_tab(WorldTab::Datasets);
+    h.activate_settle("world-ds-synth-open");
+    h.world_tab(WorldTab::Runs);
+    h.activate_settle("world-run-new-open");
+    h.act(|t, cx| {
+        let unreach = ApiError::new("server_unreachable", "down");
+        (t.world.session_error, t.world.rollout_error) =
+            (Some(unreach.clone()), Some(ApiError::new("invalid_action", "bad")));
+        t.world.synth_form.as_mut().unwrap().error = Some(unreach.clone());
+        t.world.new_run_form.as_mut().unwrap().error = Some(unreach);
+        t.reconnected(cx);
+        assert!(
+            t.world.session_error.is_none()
+                && t.world.rollout_error.is_some()
+                && t.world.synth_form.as_ref().unwrap().error.is_none()
+                && t.world_run_form().error.is_none()
+        );
+    });
 }
 
 #[test]
@@ -161,82 +212,19 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
     assert_eq!((h.read(displayed), h.read(|t| t.world.session_error.is_some())), ((0, None), true));
     h.activate_settle("world-retry-frame");
     assert_eq!((h.read(displayed), h.read(|t| t.world.session_error.is_none())), ((0, Some(0)), true));
-}
 
-#[test]
-fn world_empty_setup_idle_skeleton_and_reconnect_sanitization() {
-    // 1. Empty world setup opens the right form and preserves drafts.
-    let mut h = open_world(960., 620.);
-    h.notify_settle(|t, _| t.world.models.ready_mut().unwrap().models.clear());
-    h.activate_settle("world-first-train");
-    h.check(|t| t.world.tab == WorldTab::Runs && t.world.new_run_form.is_some());
-    h.notify_settle(|t, cx| {
-        t.world.datasets.ready_mut().unwrap().datasets.clear();
-        t.world_close_new_run_form(cx);
-        t.world_set_tab(WorldTab::Models, cx);
-    });
-    h.activate_settle("world-first-generate");
-    h.check(|t| t.world.tab == WorldTab::Datasets && t.world.synth_form.is_some());
-    let draft = h.read(|t| t.world.form_seq);
-    h.notify_settle(|t, cx| t.world_set_tab(WorldTab::Runs, cx));
-    h.activate_settle("world-first-generate");
-    h.check(|t| t.world.tab == WorldTab::Datasets && t.world.form_seq == draft);
-
-    // 2. Load::Idle renders the same loading skeleton as Load::Loading (not empty state).
-    let mut h = open_world(1280., 800.);
-    h.mutate_frame(|t| {
-        t.clear_focus();
-        t.hold_loading = true;
-        t.world.models = Load::Idle;
-    });
-    let idle_quads = h.scene().primitives.len();
-    assert!(!h.is_mounted("world-start-session") && !h.is_mounted("world-models-retry"));
-    h.mutate_frame(|t| t.world.models = Load::Loading);
-    assert_eq!(idle_quads, h.scene().primitives.len());
-
-    // 3. Initial model sanitizes solver/denoise steps & reconnect clears only unreachable errors.
-    let api = WorldSpyBackend::new(true);
-    let mut custom = api.inner.world_models().unwrap();
-    (custom.models[0].denoise_steps, custom.models[0].solver) = (3, WorldOdeSolver::Unknown);
-    api.set_models(Some(custom));
-    let mut h = AppHarness::open_api_keys(api, 1280., 800., Mode::Dark);
-    h.nav(Route::World);
-    h.check(|t| (t.world.denoise_steps, t.world.solver) == (4, WorldOdeSolver::Euler));
-    h.world_tab(WorldTab::Datasets);
-    h.activate_settle("world-ds-synth-open");
-    h.world_tab(WorldTab::Runs);
-    h.activate_settle("world-run-new-open");
-    h.act(|t, cx| {
-        let unreach = ApiError::new("server_unreachable", "down");
-        t.world.session_error = Some(unreach.clone());
-        t.world.rollout_error = Some(ApiError::new("invalid_action", "bad"));
-        t.world.synth_form.as_mut().unwrap().error = Some(unreach.clone());
-        t.world.new_run_form.as_mut().unwrap().error = Some(unreach);
-        t.reconnected(cx);
-        assert!(
-            t.world.session_error.is_none()
-                && t.world.rollout_error.is_some()
-                && t.world.synth_form.as_ref().unwrap().error.is_none()
-                && t.world_run_form().error.is_none()
-        );
-    });
-}
-
-#[test]
-fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
-    let (api, mut h) = open_world_spy(true, WorldTab::Playground);
+    // Solver picker reaches UniPC-2 and fits compact + wide layouts without clipping.
     h.focus("world-solver-seg");
     h.press_settle("end");
     assert_eq!(h.read(|t| t.world.solver), WorldOdeSolver::UniPc2);
-
     h.activate_settle("world-start-session");
-    assert_eq!(api.last_session_req().solver, Some(WorldOdeSolver::UniPc2));
-    assert_eq!(h.read(|t| t.world_session().solver), WorldOdeSolver::UniPc2);
-
+    assert_eq!(
+        (api.last_session_req().solver, h.read(|t| t.world_session().solver)),
+        (Some(WorldOdeSolver::UniPc2), WorldOdeSolver::UniPc2)
+    );
     let down_key = h.read(|t| match &t.world_session().action_space {
         WorldActionSpace::Discrete { names } => {
-            let idx = names.iter().position(|n| n == "down").expect("arena down action");
-            format!("world-act-{idx}")
+            format!("world-act-{}", names.iter().position(|n| n == "down").expect("arena down action"))
         }
         other => panic!("expected discrete action space, got {other:?}"),
     });
@@ -261,9 +249,8 @@ fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
         let (top, bottom) = (sp(image.bounds.origin.y), sp(image.bounds.bottom()));
         assert!(
             top >= sp(image.clip.origin.y).max(0.) - 1. && bottom <= sp(image.clip.bottom()).min(h_px) + 1.,
-            "{label}: live image at {top}..{bottom}"
+            "{label}"
         );
-
         let mut focus_bounds = |key: &str| {
             h.drive_frame(|t, win, cx| {
                 t.kb = true;

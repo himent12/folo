@@ -57,19 +57,7 @@ impl Lab {
         /// Advance to the next nonzero reward, wrapping once and skipping this step.
         pub fn next_reward(&self) -> Option<usize> => { let r = &self.current.as_ref()?.report.as_ref()?.replay; (1..r.len()).map(|off| (self.index + off) % r.len()).find(|&i| r[i].reward != 0.) };
         pub fn toggle_play(&mut self) => if self.frames.len() >= 2 { if self.index + 1 >= self.frames.len() { self.index = 0; } self.playing = !self.playing; };
-    }
-
-    fn install(&mut self, data: Snapshot, example: bool, cx: &mut Context<FoloApp>) {
-        for image in self.frames.drain(..) {
-            cx.drop_image(image, None);
-        }
-        self.frames = data.frames;
-        self.distinct_actions = data.run.report.as_ref().map_or(0, |r| {
-            r.replay.iter().map(|frame| &frame.action).collect::<std::collections::BTreeSet<_>>().len()
-        });
-        self.current = Some(Arc::new(data.run));
-        self.example = example;
-        self.seek(0);
+        fn install(&mut self, data: Snapshot, example: bool, cx: &mut Context<FoloApp>) => { for image in self.frames.drain(..) { cx.drop_image(image, None); } self.frames = data.frames; self.distinct_actions = data.run.report.as_ref().map_or(0, |r| { r.replay.iter().map(|frame| &frame.action).collect::<std::collections::BTreeSet<_>>().len() }); self.current = Some(Arc::new(data.run)); self.example = example; self.seek(0); };
     }
 }
 
@@ -153,15 +141,7 @@ impl Snapshot {
 impl FoloApp {
     crate::impl_fns! {
         pub(crate) fn rl_available(&self) -> bool => self.store.features.iter().any(|f| f == FEATURE_WORLD_RL);
-    }
-
-    pub(crate) fn open_rl_lab(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
-        if self.label_route_has_renderable_dirty_draft() {
-            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::RlLab);
-            return cx.notify();
-        }
-        self.navigate(Route::World, w, cx);
-        self.world_set_tab(WorldTab::Rl, cx);
+        pub(crate) fn open_rl_lab(&mut self, w: &mut Window, cx: &mut Cx<'_>) => { if self.label_route_has_renderable_dirty_draft() { self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::RlLab); return cx.notify(); } self.navigate(Route::World, w, cx); self.world_set_tab(WorldTab::Rl, cx); };
     }
 
     pub(crate) fn ensure_rl_lab(&mut self, cx: &mut Cx<'_>) {
@@ -200,25 +180,9 @@ impl FoloApp {
         self.rl_request(Pending::Start(config), move |api| api.start_world_rl(config, &id), cx);
     }
 
-    pub(crate) fn rl_cancel(&mut self, cx: &mut Cx<'_>) {
-        if !self.rl_available() || self.hold_loading || !self.world.rl.running() || self.world.rl.stopping() {
-            return;
-        }
-        let Some(id) = self.world.rl.current.as_ref().map(|r| r.id.clone()) else { return };
-        self.rl_request(Pending::Cancel, move |api| api.cancel_world_rl(&id), cx);
-    }
-
-    pub(crate) fn rl_poll(&mut self, cx: &mut Cx<'_>) {
-        if !self.rl_available()
-            || self.hold_loading
-            || !(self.world.rl.running() || self.world.rl.recovering())
-            || self.world.rl.pending.is_some()
-        {
-            return;
-        }
-        let Some((id, _)) = self.world.rl.tracked() else { return };
-        let id = id.to_owned();
-        self.rl_request(Pending::Poll, move |api| api.world_rl(&id), cx);
+    crate::impl_fns! {
+        pub(crate) fn rl_cancel(&mut self, cx: &mut Cx<'_>) => { if !self.rl_available() || self.hold_loading || !self.world.rl.running() || self.world.rl.stopping() { return; } let Some(id) = self.world.rl.current.as_ref().map(|r| r.id.clone()) else { return }; self.rl_request(Pending::Cancel, move |api| api.cancel_world_rl(&id), cx); };
+        pub(crate) fn rl_poll(&mut self, cx: &mut Cx<'_>) => { if !self.rl_available() || self.hold_loading || !(self.world.rl.running() || self.world.rl.recovering()) || self.world.rl.pending.is_some() { return; } let Some((id, _)) = self.world.rl.tracked() else { return }; let id = id.to_owned(); self.rl_request(Pending::Poll, move |api| api.world_rl(&id), cx); };
     }
 
     fn rl_request(
@@ -301,12 +265,8 @@ impl FoloApp {
         false
     }
 
-    pub(crate) fn rl_export(&mut self, cx: &mut Cx<'_>) {
-        let Some(run) = self.world.rl.current.as_ref().filter(|r| r.report.is_some()) else { return };
-        let filename = format!("folo-rl-{}-{}.json", run.config.environment.as_str(), run.config.seed);
-        let built =
-            serde_json::to_string_pretty(run.as_ref()).map(|text| (text, filename, "RL experiment".into()));
-        self.save_text_export(built.map_err(Into::into), "Exported RL experiment", "Export failed", cx);
+    crate::impl_fns! {
+        pub(crate) fn rl_export(&mut self, cx: &mut Cx<'_>) => { let Some(run) = self.world.rl.current.as_ref().filter(|r| r.report.is_some()) else { return }; let filename = format!("folo-rl-{}-{}.json", run.config.environment.as_str(), run.config.seed); let built = serde_json::to_string_pretty(run.as_ref()).map(|text| (text, filename, "RL experiment".into())); self.save_text_export(built.map_err(Into::into), "Exported RL experiment", "Export failed", cx); };
     }
 }
 

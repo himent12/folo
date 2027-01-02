@@ -66,28 +66,15 @@ fn folder_name(path: &str) -> String {
 }
 
 impl RegisterForm {
-    pub(crate) fn fields(&self, cx: &App) -> FolderFields {
-        FolderFields {
-            path: clean_path(&self.path.read(cx).text()).to_owned(),
-            name: self.name.read(cx).text().trim().to_owned(),
-            format: [DatasetFormat::Auto, DatasetFormat::Yolo, DatasetFormat::Coco][self.format],
-        }
+    crate::impl_fns! {
+        pub(crate) fn fields(&self, cx: &App) -> FolderFields => FolderFields { path: clean_path(&self.path.read(cx).text()).to_owned(), name: self.name.read(cx).text().trim().to_owned(), format: [DatasetFormat::Auto, DatasetFormat::Yolo, DatasetFormat::Coco][self.format], };
     }
 }
 
 impl FolderFields {
-    pub(crate) fn path_error(&self) -> Option<&'static str> {
-        let full = self.path.starts_with(['/', '\\'])
-            || matches!(self.path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
-        (!full || self.path.contains(['\0', '\r', '\n'])).then_some("Enter a full path on the server.")
-    }
-
-    pub(crate) fn name_error(&self) -> Option<&'static str> {
-        (!self.name.is_empty()
-            && (self.name.len() > 64
-                || !self.name.as_bytes()[0].is_ascii_alphanumeric()
-                || !self.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))))
-        .then_some("Start with a letter or digit. Use up to 64 letters, digits, dots, dashes or underscores.")
+    crate::impl_fns! {
+        pub(crate) fn path_error(&self) -> Option<&'static str> => { let full = self.path.starts_with(['/', '\\']) || matches!(self.path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()); (!full || self.path.contains(['\0', '\r', '\n'])).then_some("Enter a full path on the server.") };
+        pub(crate) fn name_error(&self) -> Option<&'static str> => (!self.name.is_empty() && (self.name.len() > 64 || !self.name.as_bytes()[0].is_ascii_alphanumeric() || !self.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))) .then_some("Start with a letter or digit. Use up to 64 letters, digits, dots, dashes or underscores.");
     }
 }
 
@@ -146,32 +133,10 @@ impl FoloApp {
         .detach();
     }
 
-    pub(crate) fn close_register(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
-        if self.register.take().is_some_and(|f| f.submitting) {
-            self.toast_detail(
-                Tone::Info,
-                "Indexing in the background",
-                "The dataset will appear when it's ready.",
-                cx,
-            );
-        }
-        self.restore_focus(w);
-        cx.notify();
-    }
-
-    /// Use Studio's naming convention, including a unique suffix for a known folder name.
-    pub(crate) fn dataset_name_suggestion(&self, path: &str) -> String {
-        let base = folder_name(path);
-        let list = self.store.datasets.ready().map(Vec::as_slice).unwrap_or_default();
-        let mut name = base.clone();
-        for n in 2.. {
-            if name.is_empty() || !list.iter().any(|d| d.name.eq_ignore_ascii_case(&name)) {
-                break;
-            }
-            let suffix = format!("-{n}");
-            name = base[..base.len().min(64 - suffix.len())].to_string() + &suffix;
-        }
-        name
+    crate::impl_fns! {
+        pub(crate) fn close_register(&mut self, w: &mut Window, cx: &mut Cx<'_>) => { if self.register.take().is_some_and(|f| f.submitting) { self.toast_detail( Tone::Info, "Indexing in the background", "The dataset will appear when it's ready.", cx, ); } self.restore_focus(w); cx.notify(); };
+        /// Use Studio's naming convention, including a unique suffix for a known folder name.
+        pub(crate) fn dataset_name_suggestion(&self, path: &str) -> String => { let base = folder_name(path); let list = self.store.datasets.ready().map(Vec::as_slice).unwrap_or_default(); let mut name = base.clone(); for n in 2.. { if name.is_empty() || !list.iter().any(|d| d.name.eq_ignore_ascii_case(&name)) { break; } let suffix = format!("-{n}"); name = base[..base.len().min(64 - suffix.len())].to_string() + &suffix; } name };
     }
 
     pub(crate) fn submit_register(&mut self, cx: &mut Cx<'_>) {

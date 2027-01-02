@@ -163,53 +163,40 @@ fn passthrough_divs_skip_dispatch_nodes_and_hidden_sibling_balances_stack() {
     w.with(|win, _| assert_eq!(win.rendered_frame.dispatch_tree.len(), 3));
     assert!(hidden_fh != active_fh && root_fh != active_fh);
 
-    // Active sibling must receive its own context action (Beta) and must NOT inherit HiddenCtx (Alpha).
+    // Active sibling receives its own context action (Beta) and does not inherit HiddenCtx (Alpha).
     w.key("b", Some("b"));
     assert_eq!(take_log(&events), ["active beta"]);
     w.key("a", Some("a"));
     assert!(take_log(&events).is_empty(), "hidden sibling context must not leak into active sibling");
-}
 
-#[test]
-fn plain_wrapper_around_custom_canvas_isolates_direct_window_key_listener_from_focused_sibling() {
-    let events = log();
-    let ev = events.clone();
-    let (mut w, (root_fh, sibling_fh)) = Win::open_with(
+    // Plain wrapper around a custom canvas isolates direct window key listener from focused sibling.
+    let ev2 = events.clone();
+    let (mut w2, (root_fh, sibling_fh)) = Win::open_with(
         240.,
         100.,
         |cx| (cx.focus_handle(), cx.focus_handle()),
         move |(root_fh, sibling_fh): &(FocusHandle, FocusHandle)| {
-            let ev_canvas = ev.clone();
-            let ev_sib = ev.clone();
+            let (ev_canvas, ev_sib) = (ev2.clone(), ev2.clone());
             div()
                 .track_focus(root_fh)
                 .size_full()
-                .child(
-                    // Plain non-interactive wrapper containing a custom Canvas that registers a
-                    // key listener directly on `Window`: must retain its own dispatch node so
-                    // sibling focus does not trigger it.
-                    div().flex().child(paint_hook(move |w, _| {
-                        let ev_c = ev_canvas.clone();
-                        w.on_key_event(move |_: &crate::KeyDownEvent, phase, _, _| {
-                            if phase == crate::DispatchPhase::Bubble {
-                                ev_c.borrow_mut().push("canvas key".into());
-                            }
-                        });
-                    })),
-                )
+                .child(div().flex().child(paint_hook(move |w, _| {
+                    let ev_c = ev_canvas.clone();
+                    w.on_key_event(move |_: &crate::KeyDownEvent, phase, _, _| {
+                        if phase == crate::DispatchPhase::Bubble {
+                            ev_c.borrow_mut().push("canvas key".into());
+                        }
+                    });
+                })))
                 .child(div().flex().child(
                     box_div(80., 24.).track_focus(sibling_fh).on_key_down(record(&ev_sib, "sibling key")),
                 ))
         },
     );
     let _ = root_fh;
-    w.focus_and_frame(&sibling_fh);
-    w.key("x", Some("x"));
-    assert_eq!(
-        take_log(&events),
-        ["sibling key"],
-        "custom canvas key listener in an unrelated sibling wrapper must not fire"
-    );
+    w2.focus_and_frame(&sibling_fh);
+    w2.key("x", Some("x"));
+    assert_eq!(take_log(&events), ["sibling key"]);
 }
 
 #[test]

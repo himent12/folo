@@ -16,23 +16,8 @@ use super::forms::{
 };
 use super::{Action, Cx, FoloApp, Route, act, set_input, text_input};
 
-fn sub_nr(
-    entity: &Entity<TextInput>,
-    notify: bool,
-    cx: &mut Context<FoloApp>,
-    f: impl Fn(&mut NewRunForm, &str, &mut Context<FoloApp>) + 'static,
-) -> Subscription {
-    cx.subscribe(entity, move |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
-        if let Some(form) = this.new_run.as_mut() {
-            f(form, s, cx);
-            if notify {
-                cx.notify();
-            }
-        }
-    })
-}
-
 crate::impl_fns! {
+    fn sub_nr(entity: &Entity<TextInput>, notify: bool, cx: &mut Context<FoloApp>, f: impl Fn(&mut NewRunForm, &str, &mut Context<FoloApp>) + 'static,) -> Subscription => cx.subscribe(entity, move |this: &mut FoloApp, _, InputEvent::Changed(s), cx| { if let Some(form) = this.new_run.as_mut() { f(form, s, cx); if notify { cx.notify(); } } });
     fn set_form_arch(f: &mut NewRunForm, arch: ModelArch) => { f.arch_family = arch.family; f.arch = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(f.arch); };
     /// Replaces a 0-train-image list entry when a fresh per-dataset answer counts > 0 images.
     pub(super) fn recount_dataset(list: &mut [Dataset], ds: Dataset) -> bool => match list.iter_mut().find(|d| d.id == ds.id) { Some(slot) if slot.splits.train == 0 && ds.splits.train > 0 => { *slot = ds; true } _ => false };
@@ -57,40 +42,9 @@ impl FoloApp {
         fn nr_common_blocked(&self) -> bool => self.new_run.as_ref().is_some_and(|f| f.epochs_invalid || f.close_invalid || (f.lr_invalid && f.optimizer != 0) || f.optimizer_blocks().is_some()) || self.compute_blocked().is_some() || self.nr_arch_probe_pending() || self.nr_folo2_blocked().is_some();
         fn known_gpu_count(&self) -> Option<usize> => self.store.system.ready().map(|s| s.gpus.len()).or(self.store.last_gpu_count);
         pub fn nr_no_gpu(&self) -> Option<&'static str> => (self.known_gpu_count()? == 0).then_some("This server has no GPU: Auto and CPU train on its CPU");
-    }
-
-    pub fn nr_gone_name(&self) -> String {
-        let Some(id) = self.new_run.as_ref().map(|f| &f.dataset) else { return String::new() };
-        self.deleted
-            .get(id)
-            .cloned()
-            .or_else(|| {
-                self.store
-                    .runs
-                    .ready()?
-                    .iter()
-                    .filter(|r| r.config.dataset_id == *id)
-                    .find_map(|r| r.dataset.as_ref())
-                    .map(|d| d.name.clone())
-            })
-            .unwrap_or_else(|| "That dataset".into())
-    }
-
-    /// Opens the New run dialog prefilled from an existing run, resolving its canonical arch.
-    pub fn open_new_run_from_run(
-        &mut self,
-        run: &Run,
-        config: &TrainConfig,
-        note: Option<String>,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) {
-        self.open_new_run_from_arch(config, self.store.run_arch(run), note, w, cx);
-        if let Some(f) = self.new_run.as_mut() {
-            (f.source_run_id, f.arch_touched) = (Some(run.id.clone()), false);
-        }
-        self.probe_missing_model_archs(cx);
-        self.probe_new_run_sources(Some(&run.id), config.weights.as_deref(), cx);
+        pub fn nr_gone_name(&self) -> String => { let Some(id) = self.new_run.as_ref().map(|f| &f.dataset) else { return String::new() }; self.deleted .get(id) .cloned() .or_else(|| { self.store .runs .ready()? .iter() .filter(|r| r.config.dataset_id == *id) .find_map(|r| r.dataset.as_ref()) .map(|d| d.name.clone()) }) .unwrap_or_else(|| "That dataset".into()) };
+        /// Opens the New run dialog prefilled from an existing run, resolving its canonical arch.
+        pub fn open_new_run_from_run(&mut self, run: &Run, config: &TrainConfig, note: Option<String>, w: &mut Window, cx: &mut Cx<'_>,) => { self.open_new_run_from_arch(config, self.store.run_arch(run), note, w, cx); if let Some(f) = self.new_run.as_mut() { (f.source_run_id, f.arch_touched) = (Some(run.id.clone()), false); } self.probe_missing_model_archs(cx); self.probe_new_run_sources(Some(&run.id), config.weights.as_deref(), cx); };
     }
 
     /// Opens the New run dialog prefilled from a `TrainConfig` and canonical `ModelArch`.
@@ -290,20 +244,9 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Re-suggests the run name for the form's dataset and architecture, unless typed by hand.
-    pub fn resuggest_run_name(&mut self, cx: &mut Cx<'_>) {
-        let Some(f) = self.new_run.as_mut() else { return };
-        let Some(ds) = self.store.dataset_summary(&f.dataset) else { return };
-        let name = free_model_run_name(
-            &ds.name,
-            f.model_arch(),
-            self.store.runs.ready().map(Vec::as_slice).unwrap_or_default(),
-        );
-        if f.name_suggested.as_ref().is_none_or(|s| *s == name) {
-            return;
-        }
-        f.name_suggested = Some(name.clone());
-        set_input(&f.name.clone(), name, cx);
+    crate::impl_fns! {
+        /// Re-suggests the run name for the form's dataset and architecture, unless typed by hand.
+        pub fn resuggest_run_name(&mut self, cx: &mut Cx<'_>) => { let Some(f) = self.new_run.as_mut() else { return }; let Some(ds) = self.store.dataset_summary(&f.dataset) else { return }; let name = free_model_run_name( &ds.name, f.model_arch(), self.store.runs.ready().map(Vec::as_slice).unwrap_or_default(), ); if f.name_suggested.as_ref().is_none_or(|s| *s == name) { return; } f.name_suggested = Some(name.clone()); set_input(&f.name.clone(), name, cx); };
     }
 
     /// Reconciles an open New run form after an async `x-folo-arch` or `/cli` probe completes.
@@ -332,32 +275,9 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn nr_arch_probe_pending(&self) -> bool {
-        let Some(f) = self.new_run.as_ref() else { return false };
-        if f.weights.as_deref().is_some_and(|w| self.store.probing_model_archs.contains(w)) {
-            return true;
-        }
-        !f.arch_touched
-            && f.source_run_id.as_deref().is_some_and(|rid| {
-                self.store.probing_run_archs.contains(rid)
-                    || self.store.run(rid).is_some_and(|run| {
-                        [run.model_id.as_deref(), run.config.weights.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .any(|id| self.store.probing_model_archs.contains(id))
-                    })
-            })
-    }
-
-    pub fn nr_folo2_blocked(&self) -> Option<&'static str> {
-        let f = self.new_run.as_ref().filter(|f| f.arch_family.is_v2())?;
-        if self.store.system.ready().is_some() && !self.store.supports_folo2() {
-            Some("This server does not support FOLO v2 (folo2_arch). Switch to FOLO v1.")
-        } else if self.is_cloud_run(f) {
-            Some("FOLO v2 training is local-only for now — switch to Local or FOLO v1.")
-        } else {
-            None
-        }
+    crate::impl_fns! {
+        pub fn nr_arch_probe_pending(&self) -> bool => { let Some(f) = self.new_run.as_ref() else { return false }; if f.weights.as_deref().is_some_and(|w| self.store.probing_model_archs.contains(w)) { return true; } !f.arch_touched && f.source_run_id.as_deref().is_some_and(|rid| { self.store.probing_run_archs.contains(rid) || self.store.run(rid).is_some_and(|run| { [run.model_id.as_deref(), run.config.weights.as_deref()] .into_iter() .flatten() .any(|id| self.store.probing_model_archs.contains(id)) }) }) };
+        pub fn nr_folo2_blocked(&self) -> Option<&'static str> => { let f = self.new_run.as_ref().filter(|f| f.arch_family.is_v2())?; if self.store.system.ready().is_some() && !self.store.supports_folo2() { Some("This server does not support FOLO v2 (folo2_arch). Switch to FOLO v1.") } else if self.is_cloud_run(f) { Some("FOLO v2 training is local-only for now — switch to Local or FOLO v1.") } else { None } };
     }
 
     /// Builds the `TrainConfig` that the New run form would submit (or estimate).
@@ -408,23 +328,8 @@ impl FoloApp {
         ))
     }
 
-    pub fn nr_recheck_dataset(&mut self, cx: &mut Cx<'_>) {
-        let Some(id) = self.new_run.as_ref().map(|f| f.dataset.clone()) else { return };
-        if self.store.dataset_summary(&id).is_none_or(|d| d.splits.train > 0) {
-            return;
-        }
-        self.fetch(
-            cx,
-            move |api| api.dataset(&id),
-            |this, r, cx| {
-                if let Ok(ds) = r
-                    && let Some(list) = this.store.datasets.ready_mut()
-                    && recount_dataset(list, ds)
-                {
-                    cx.notify();
-                }
-            },
-        );
+    crate::impl_fns! {
+        pub fn nr_recheck_dataset(&mut self, cx: &mut Cx<'_>) => { let Some(id) = self.new_run.as_ref().map(|f| f.dataset.clone()) else { return }; if self.store.dataset_summary(&id).is_none_or(|d| d.splits.train > 0) { return; } self.fetch( cx, move |api| api.dataset(&id), |this, r, cx| { if let Ok(ds) = r && let Some(list) = this.store.datasets.ready_mut() && recount_dataset(list, ds) { cx.notify(); } }, ); };
     }
 
     pub fn compute_blocked(&self) -> Option<&'static str> {
@@ -450,13 +355,8 @@ impl FoloApp {
         }
     }
 
-    fn estimate_key(&self, cx: &App) -> Option<(String, TrainConfig, ModelArch)> {
-        let arch = self.new_run.as_ref()?.model_arch();
-        let mut config = self.form_config(cx)?;
-        config.name = "estimate".into();
-        let json = serde_json::to_string(&config).unwrap_or_default();
-        let key = if arch.is_v2() { format!("{}|{json}", arch.as_str()) } else { json };
-        Some((key, config, arch))
+    crate::impl_fns! {
+        fn estimate_key(&self, cx: &App) -> Option<(String, TrainConfig, ModelArch)> => { let arch = self.new_run.as_ref()?.model_arch(); let mut config = self.form_config(cx)?; config.name = "estimate".into(); let json = serde_json::to_string(&config).unwrap_or_default(); let key = if arch.is_v2() { format!("{}|{json}", arch.as_str()) } else { json }; Some((key, config, arch)) };
     }
 
     pub fn ensure_estimate(&mut self, cx: &mut Cx<'_>) {
@@ -487,22 +387,8 @@ impl FoloApp {
         });
     }
 
-    fn request_estimate(&mut self, key: String, config: TrainConfig, arch: ModelArch, cx: &mut Cx<'_>) {
-        self.fetch(
-            cx,
-            move |api| api.estimate_run_with_arch(&config, arch.wire_override()),
-            move |this, r, cx| {
-                if this.nr_estimate.as_ref().is_none_or(|(k, _)| *k != key) {
-                    return;
-                }
-                if let Ok(e) = &r {
-                    this.nr_estimate_last = Some(e.clone());
-                }
-                this.nr_estimate = Some((key, r.map_or_else(Load::Failed, Load::Ready)));
-                this.sync_compute(cx);
-                cx.notify();
-            },
-        );
+    crate::impl_fns! {
+        fn request_estimate(&mut self, key: String, config: TrainConfig, arch: ModelArch, cx: &mut Cx<'_>) => { self.fetch( cx, move |api| api.estimate_run_with_arch(&config, arch.wire_override()), move |this, r, cx| { if this.nr_estimate.as_ref().is_none_or(|(k, _)| *k != key) { return; }; if let Ok(e) = &r { this.nr_estimate_last = Some(e.clone()); } this.nr_estimate = Some((key, r.map_or_else(Load::Failed, Load::Ready))); this.sync_compute(cx); cx.notify(); }, ); };
     }
 
     fn toast_run_created(&mut self, id: &str, name: &str, cx: &mut Cx<'_>) {
@@ -644,20 +530,7 @@ impl FoloApp {
         }
     }
 
-    pub fn nr_device_gone(&self, cx: &App) -> Option<String> {
-        if let Some(why) = self.nr_device_local_gone() {
-            return Some(why);
-        }
-        let f = self.new_run.as_ref()?;
-        if self.is_cloud_run(f) {
-            return None;
-        }
-        let (key, _, _) = self.estimate_key(cx)?;
-        match &self.nr_estimate {
-            Some((k, Load::Failed(e))) if *k == key && e.code == "device_not_found" => {
-                Some(e.message.clone())
-            }
-            _ => None,
-        }
+    crate::impl_fns! {
+        pub fn nr_device_gone(&self, cx: &App) -> Option<String> => { if let Some(why) = self.nr_device_local_gone() { return Some(why); } let f = self.new_run.as_ref()?; if self.is_cloud_run(f) { return None; } let (key, _, _) = self.estimate_key(cx)?; match &self.nr_estimate { Some((k, Load::Failed(e))) if *k == key && e.code == "device_not_found" => { Some(e.message.clone()) } _ => None, } };
     }
 }

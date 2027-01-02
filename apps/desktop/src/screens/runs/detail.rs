@@ -18,25 +18,8 @@ const DEMO_NO_RESUME: &str = "Demo data can't resume runs";
 impl FoloApp {
     crate::impl_fns! {
         fn last_finished_epoch(&self, r: &Run) -> Option<u32> => Some(self.ready_run_data(&r.id)?.metrics().epochs.last().map_or(0, |e| e.epoch));
-    }
-
-    /// The last epoch with completed validation metrics (0 until the first evaluation finishes).
-    pub(crate) fn evaluated_epoch(&self, r: &Run) -> u32 {
-        if let Some(d) = self.ready_run_data(&r.id) {
-            return d.metrics().epochs.last().map_or(0, |e| e.epoch);
-        }
-        if r.epoch == 0 {
-            return 0;
-        }
-        let from_samples = self.store.samples.get(&r.id).and_then(|l| l.ready()).map_or(0, |s| s.epoch);
-        let fallback = if matches!(r.status, RunStatus::Completed | RunStatus::Stopped) {
-            r.epoch
-        } else if r.status.is_active() {
-            r.epoch.saturating_sub(1)
-        } else {
-            0
-        };
-        from_samples.max(fallback)
+        /// The last epoch with completed validation metrics (0 until the first evaluation finishes).
+        pub(crate) fn evaluated_epoch(&self, r: &Run) -> u32 => { if let Some(d) = self.ready_run_data(&r.id) { return d.metrics().epochs.last().map_or(0, |e| e.epoch); }; if r.epoch == 0 { return 0; } let from_samples = self.store.samples.get(&r.id).and_then(|l| l.ready()).map_or(0, |s| s.epoch); let fallback = if matches!(r.status, RunStatus::Completed | RunStatus::Stopped) { r.epoch } else if r.status.is_active() { r.epoch.saturating_sub(1) } else { 0 }; from_samples.max(fallback) };
     }
 
     fn resume_button(&self, r: &Run, window: &Window, cx: &mut Cx<'_>) -> El {

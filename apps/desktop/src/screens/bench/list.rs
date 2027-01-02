@@ -106,28 +106,10 @@ fn bench_list_row(
 }
 
 impl FoloApp {
-    fn reset_bench_list_filters(&mut self, focus_search: bool, w: &mut Window, cx: &mut Cx<'_>) {
-        (self.bench.list_filter, self.bench.list_sort) = (BenchListFilter::All, None);
-        self.bench_search.update(cx, |i, cx| i.set_text("", cx));
-        if focus_search {
-            w.focus(&self.bench_search.read(cx).focus_handle(cx));
-        }
-        cx.notify();
-    }
-
-    /// Without `vision_bench`: what the section needs, in place of its content.
-    pub(super) fn bench_unsupported_panel(&self, t: &Theme, w: &Window, cx: &mut Cx<'_>) -> El {
-        let settings = self
-            .kit(w, cx)
-            .nav_sec("bench-settings", "Connection settings", "icons/settings.svg", Route::Settings)
-            .any();
-        empty_panel(
-            t,
-            "icons/lock.svg",
-            "This server has no vision benchmarks",
-            "Benchmarks need a real folo serve: the demo server (folo serve --mock) has none. Start folo serve without --mock, connect to another server, or use the built-in demo.",
-            Some(settings),
-        )
+    crate::impl_fns! {
+        fn reset_bench_list_filters(&mut self, focus_search: bool, w: &mut Window, cx: &mut Cx<'_>) => { (self.bench.list_filter, self.bench.list_sort) = (BenchListFilter::All, None); self.bench_search.update(cx, |i, cx| i.set_text("", cx)); if focus_search { w.focus(&self.bench_search.read(cx).focus_handle(cx)); } cx.notify(); };
+        /// Without `vision_bench`: what the section needs, in place of its content.
+        pub(super) fn bench_unsupported_panel(&self, t: &Theme, w: &Window, cx: &mut Cx<'_>) -> El => { let settings = self .kit(w, cx) .nav_sec("bench-settings", "Connection settings", "icons/settings.svg", Route::Settings) .any(); empty_panel( t, "icons/lock.svg", "This server has no vision benchmarks", "Benchmarks need a real folo serve: the demo server (folo serve --mock) has none. Start folo serve without --mock, connect to another server, or use the built-in demo.", Some(settings), ) };
     }
 
     pub fn benches(&mut self, w: &mut Window, cx: &mut Cx<'_>) -> El {

@@ -38,57 +38,14 @@ impl<T> Span<T> {
     crate::impl_fns! {
         fn new() -> Self => Self(None);
         fn finish(&mut self, end_x: Pixels, half_w: Pixels, paint: impl FnMut(Point<Pixels>, Pixels, &T)) => Self::flush(self.0.take().as_ref(), end_x, half_w, false, paint);
-    }
-
-    fn flush_wrap(
-        &mut self,
-        end_x: Pixels,
-        next_x: Pixels,
-        lh: Pixels,
-        half_w: Pixels,
-        paint: impl FnMut(Point<Pixels>, Pixels, &T),
-    ) {
-        Self::flush(self.0.as_ref(), end_x, half_w, false, paint);
-        if let Some((o, _)) = self.0.as_mut() {
-            (o.x, o.y) = (next_x, o.y + lh);
-        }
-    }
-
-    fn flush(
-        span: Option<&(Point<Pixels>, T)>,
-        end_x: Pixels,
-        half_w: Pixels,
-        pre_nudge_w: bool,
-        mut paint: impl FnMut(Point<Pixels>, Pixels, &T),
-    ) {
-        if let Some(&(mut o, ref style)) = span {
-            let mut w = end_x - o.x;
-            if o.x == end_x {
-                o.x -= half_w;
-                if !pre_nudge_w {
-                    w = end_x - o.x;
-                }
-            }
-            paint(o, w, style);
-        }
+        fn flush_wrap(&mut self, end_x: Pixels, next_x: Pixels, lh: Pixels, half_w: Pixels, paint: impl FnMut(Point<Pixels>, Pixels, &T),) => { Self::flush(self.0.as_ref(), end_x, half_w, false, paint); if let Some((o, _)) = self.0.as_mut() { (o.x, o.y) = (next_x, o.y + lh); } };
+        fn flush(span: Option<&(Point<Pixels>, T)>, end_x: Pixels, half_w: Pixels, pre_nudge_w: bool, mut paint: impl FnMut(Point<Pixels>, Pixels, &T),) => if let Some(&(mut o, ref style)) = span { let mut w = end_x - o.x; if o.x == end_x { o.x -= half_w; if !pre_nudge_w { w = end_x - o.x; } } paint(o, w, style); };
     }
 }
 
 impl<T: PartialEq> Span<T> {
-    fn transition(
-        &mut self,
-        next: Option<&T>,
-        start: Point<Pixels>,
-        resolved: Option<T>,
-        half_w: Pixels,
-        pre_nudge_w: bool,
-        paint: impl FnMut(Point<Pixels>, Pixels, &T),
-    ) {
-        let done = self.0.as_ref().is_some_and(|(_, cur)| next != Some(cur)).then(|| self.0.take()).flatten();
-        if let Some(style) = resolved {
-            self.0.get_or_insert((start, style));
-        }
-        Self::flush(done.as_ref(), start.x, half_w, pre_nudge_w, paint);
+    crate::impl_fns! {
+        fn transition(&mut self, next: Option<&T>, start: Point<Pixels>, resolved: Option<T>, half_w: Pixels, pre_nudge_w: bool, paint: impl FnMut(Point<Pixels>, Pixels, &T),) => { let done = self.0.as_ref().is_some_and(|(_, cur)| next != Some(cur)).then(|| self.0.take()).flatten(); if let Some(style) = resolved { self.0.get_or_insert((start, style)); } Self::flush(done.as_ref(), start.x, half_w, pre_nudge_w, paint); };
     }
 }
 

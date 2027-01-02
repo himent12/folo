@@ -65,42 +65,14 @@ impl SvgRenderer {
         pub fn render(&self, params: &RenderSvgParams) -> anyhow::Result<Option<AlphaMask>> => self.render_ref(&params.path, params.size);
         /// Renders SVG `bytes` to a premultiplied RGBA pixmap.
         pub fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> => render_tree(&usvg::Tree::from_data(bytes, &self.usvg_options)?, size);
-    }
-
-    /// Renders `path` at `size` into an alpha mask without cloning `path` on cache hits.
-    pub(crate) fn render_ref(
-        &self,
-        path: &SharedString,
-        size: Size<DevicePixels>,
-    ) -> anyhow::Result<Option<AlphaMask>> {
-        anyhow::ensure!(!size.is_zero(), "can't render at a zero size");
-        let Some(tree) = self.tree(path)? else { return Ok(None) };
-        let pixmap = render_tree(&tree, SvgSize::Size(size))?;
-        let size = Size::new(DevicePixels(pixmap.width() as i32), DevicePixels(pixmap.height() as i32));
-        Ok(Some(AlphaMask::new(size, pixmap.pixels().iter().map(|p| p.alpha()).collect::<Vec<_>>())))
-    }
-
-    fn tree(&self, path: &SharedString) -> anyhow::Result<Option<Arc<usvg::Tree>>> {
-        if let Some(tree) = self.trees.lock().get(path.as_str()) {
-            return Ok(Some(tree.clone()));
-        }
-        let Some(bytes) = self.asset_source.load(path.as_str())? else { return Ok(None) };
-        let tree = Arc::new(usvg::Tree::from_data(&bytes, &self.usvg_options)?);
-        self.trees.lock().insert(path.clone(), tree.clone());
-        Ok(Some(tree))
+        /// Renders `path` at `size` into an alpha mask without cloning `path` on cache hits.
+        pub(crate) fn render_ref(&self, path: &SharedString, size: Size<DevicePixels>,) -> anyhow::Result<Option<AlphaMask>> => { anyhow::ensure!(!size.is_zero(), "can't render at a zero size"); let Some(tree) = self.tree(path)? else { return Ok(None) }; let pixmap = render_tree(&tree, SvgSize::Size(size))?; let size = Size::new(DevicePixels(pixmap.width() as i32), DevicePixels(pixmap.height() as i32)); Ok(Some(AlphaMask::new(size, pixmap.pixels().iter().map(|p| p.alpha()).collect::<Vec<_>>()))) };
+        fn tree(&self, path: &SharedString) -> anyhow::Result<Option<Arc<usvg::Tree>>> => { if let Some(tree) = self.trees.lock().get(path.as_str()) { return Ok(Some(tree.clone())); } let Some(bytes) = self.asset_source.load(path.as_str())? else { return Ok(None) }; let tree = Arc::new(usvg::Tree::from_data(&bytes, &self.usvg_options)?); self.trees.lock().insert(path.clone(), tree.clone()); Ok(Some(tree)) };
     }
 }
 
-fn render_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
-    let svg_size = tree.size();
-    let scale = match size {
-        SvgSize::Size(size) => size.width.0 as f32 / svg_size.width(),
-        SvgSize::ScaleFactor(scale) => scale,
-    };
-    let mut pixmap = Pixmap::new((svg_size.width() * scale) as u32, (svg_size.height() * scale) as u32)
-        .ok_or(usvg::Error::InvalidSize)?;
-    resvg::render(tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-    Ok(pixmap)
+crate::impl_fns! {
+    fn render_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> => { let svg_size = tree.size(); let scale = match size { SvgSize::Size(size) => size.width.0 as f32 / svg_size.width(), SvgSize::ScaleFactor(scale) => scale, }; let mut pixmap = Pixmap::new((svg_size.width() * scale) as u32, (svg_size.height() * scale) as u32) .ok_or(usvg::Error::InvalidSize)?; resvg::render(tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut()); Ok(pixmap) };
 }
 
 #[cfg(test)]

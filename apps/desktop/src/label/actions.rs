@@ -96,33 +96,11 @@ impl FoloApp {
         }
     }
 
-    /// Selects a specific image in the review workspace, resetting box selection, draft, and zoom.
-    pub fn select_label_image(&mut self, image_id: String, cx: &mut Cx<'_>) {
-        (self.label.pending_advance, self.label.editor.pending_switch) = (None, None);
-        if self.label.selected_image.as_deref() != Some(image_id.as_str()) {
-            self.label.selected_image = Some(image_id);
-            self.clear_box_selection();
-            (self.label.zoom, self.label.pan, self.label.review_error, self.label.confirm_delete_image) =
-                (1.0, (0., 0.), None, None);
-            self.label.editor.clear_drag();
-            cx.notify();
-        }
-    }
-
-    /// Steps through the filtered images (`delta = -1` prev, `+1` next).
-    pub fn step_label_image(&mut self, job_id: &str, delta: i32, cx: &mut Cx<'_>) {
-        let shown = self.current_filtered_label_images(job_id);
-        if shown.is_empty() {
-            return;
-        }
-        let cur = self
-            .label
-            .selected_image
-            .as_deref()
-            .and_then(|id| shown.iter().position(|im| im.id == id))
-            .unwrap_or(0);
-        let next = (cur as i32 + delta).rem_euclid(shown.len() as i32) as usize;
-        self.select_label_image(shown[next].id.clone(), cx);
+    crate::impl_fns! {
+        /// Selects a specific image in the review workspace, resetting box selection, draft, and zoom.
+        pub fn select_label_image(&mut self, image_id: String, cx: &mut Cx<'_>) => { (self.label.pending_advance, self.label.editor.pending_switch) = (None, None); if self.label.selected_image.as_deref() != Some(image_id.as_str()) { self.label.selected_image = Some(image_id); self.clear_box_selection(); (self.label.zoom, self.label.pan, self.label.review_error, self.label.confirm_delete_image) = (1.0, (0., 0.), None, None); self.label.editor.clear_drag(); cx.notify(); } };
+        /// Steps through the filtered images (`delta = -1` prev, `+1` next).
+        pub fn step_label_image(&mut self, job_id: &str, delta: i32, cx: &mut Cx<'_>) => { let shown = self.current_filtered_label_images(job_id); if shown.is_empty() { return; } let cur = self .label .selected_image .as_deref() .and_then(|id| shown.iter().position(|im| im.id == id)) .unwrap_or(0); let next = (cur as i32 + delta).rem_euclid(shown.len() as i32) as usize; self.select_label_image(shown[next].id.clone(), cx); };
     }
 
     /// Return a clean, reviewed frame to the review queue without rewriting its boxes or source.
@@ -387,50 +365,11 @@ impl FoloApp {
         );
     }
 
-    fn run_busy_job_op<T: Send + 'static>(
-        &mut self,
-        job_id: &str,
-        cx: &mut Context<Self>,
-        req: impl FnOnce(&dyn Backend, &str) -> ApiResult<T> + Send + 'static,
-        done: impl FnOnce(&mut Self, &str, ApiResult<T>, &mut Context<Self>) + 'static,
-    ) {
-        if !self.label.busy.insert(job_id.to_string()) {
-            return;
-        }
-        let (jid, jid2) = (job_id.to_string(), job_id.to_string());
-        cx.notify();
-        self.fetch_label(
-            cx,
-            move |api| req(api, &jid),
-            move |this, r, cx| {
-                this.label.busy.remove(&jid2);
-                done(this, &jid2, r, cx);
-            },
-        );
-    }
-
-    /// Stops an active agent labeling run on `job_id`.
-    pub fn stop_label_run(&mut self, job_id: &str, cx: &mut Cx<'_>) {
-        let seen = self.job_event_seq(job_id);
-        self.run_busy_job_op(job_id, cx, Backend::stop_labeling, move |this, _, r, cx| match r {
-            Ok(job) => {
-                this.upsert_label_job_if_fresh(job, seen);
-                this.toast(Tone::Neutral, "Stopping labeling run", None, cx);
-            }
-            Err(e) if e.code == "label_job_not_active" => this.refresh_label_jobs(cx),
-            Err(e) => this.toast_detail(Tone::Danger, "Couldn't stop labeling", e.message, cx),
-        });
-    }
-
-    pub(super) fn drop_label_job_cache(&mut self, job_id: &str) {
-        self.label.jobs_seq += 1;
-        if let Some(list) = self.label.jobs.ready_mut() {
-            list.retain(|j| j.id != job_id);
-        }
-        self.label.images.remove(job_id);
-        self.label.logs.remove(job_id);
-        self.label.logs_reqs.remove(job_id);
-        self.label.pending_log_events.remove(job_id);
+    crate::impl_fns! {
+        fn run_busy_job_op[T: Send + 'static](&mut self, job_id: &str, cx: &mut Context<Self>, req: impl FnOnce(&dyn Backend, &str) -> ApiResult<T> + Send + 'static, done: impl FnOnce(&mut Self, &str, ApiResult<T>, &mut Context<Self>) + 'static,) => { if !self.label.busy.insert(job_id.to_string()) { return; } let (jid, jid2) = (job_id.to_string(), job_id.to_string()); cx.notify(); self.fetch_label( cx, move |api| req(api, &jid), move |this, r, cx| { this.label.busy.remove(&jid2); done(this, &jid2, r, cx); }, ); };
+        /// Stops an active agent labeling run on `job_id`.
+        pub fn stop_label_run(&mut self, job_id: &str, cx: &mut Cx<'_>) => { let seen = self.job_event_seq(job_id); self.run_busy_job_op(job_id, cx, Backend::stop_labeling, move |this, _, r, cx| match r { Ok(job) => { this.upsert_label_job_if_fresh(job, seen); this.toast(Tone::Neutral, "Stopping labeling run", None, cx); } Err(e) if e.code == "label_job_not_active" => this.refresh_label_jobs(cx), Err(e) => this.toast_detail(Tone::Danger, "Couldn't stop labeling", e.message, cx), }); };
+        pub(super) fn drop_label_job_cache(&mut self, job_id: &str) => { self.label.jobs_seq += 1; if let Some(list) = self.label.jobs.ready_mut() { list.retain(|j| j.id != job_id); } self.label.images.remove(job_id); self.label.logs.remove(job_id); self.label.logs_reqs.remove(job_id); self.label.pending_log_events.remove(job_id); };
     }
 
     /// Deletes a labeling job (two-click confirmed).
@@ -515,37 +454,10 @@ impl FoloApp {
         }
     }
 
-    fn begin_label_form(
-        &mut self,
-        openers: &[&'static str],
-        placeholder: &'static str,
-        initial: Option<String>,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) -> (u64, Entity<TextInput>, Option<FocusHandle>) {
-        let ret = self.capture_label_return_focus(openers, w, cx);
-        self.label.form_seq += 1;
-        let input = cx.new(|cx| {
-            let mut i = TextInput::new(placeholder, cx);
-            if let Some(text) = initial {
-                i.set_text(text, cx);
-            }
-            i
-        });
-        w.focus(&input.read(cx).focus_handle(cx));
-        (self.label.form_seq, input, ret)
-    }
-
-    /// Open job details for an idle job. Keep the original values for a partial PUT.
-    pub fn edit_label_job(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) {
-        let Some(job) = self.label_job_by_id(id).cloned() else { return };
-        if job.status.is_active() || self.label.editor.is_dirty() || self.label.new_job.is_some() {
-            return;
-        }
-        self.label.add_folder = None;
-        self.label.export_ds = None;
-        self.label.confirm_delete_job = None;
-        self.open_job_fields(Some(job), window, cx);
+    crate::impl_fns! {
+        fn begin_label_form(&mut self, openers: &[&'static str], placeholder: &'static str, initial: Option<String>, w: &mut Window, cx: &mut Cx<'_>,) -> (u64, Entity<TextInput>, Option<FocusHandle>) => { let ret = self.capture_label_return_focus(openers, w, cx); self.label.form_seq += 1; let input = cx.new(|cx| { let mut i = TextInput::new(placeholder, cx); if let Some(text) = initial { i.set_text(text, cx); } i }); w.focus(&input.read(cx).focus_handle(cx)); (self.label.form_seq, input, ret) };
+        /// Open job details for an idle job. Keep the original values for a partial PUT.
+        pub fn edit_label_job(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) => { let Some(job) = self.label_job_by_id(id).cloned() else { return }; if job.status.is_active() || self.label.editor.is_dirty() || self.label.new_job.is_some() { return; } self.label.add_folder = None; self.label.export_ds = None; self.label.confirm_delete_job = None; self.open_job_fields(Some(job), window, cx); };
     }
 
     fn open_job_fields(&mut self, editing: Option<LabelJob>, window: &mut Window, cx: &mut Cx<'_>) {
@@ -578,15 +490,9 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Counts exclude some image statuses. Any stored box still references a class index.
-    pub(crate) fn label_job_has_boxes(&self, id: &str) -> bool {
-        self.label_job_by_id(id).is_some_and(|job| job.counts.boxes > 0)
-            || self
-                .label
-                .images
-                .get(id)
-                .and_then(|load| load.ready())
-                .is_some_and(|images| images.iter().any(|image| !image.boxes.is_empty()))
+    crate::impl_fns! {
+        /// Counts exclude some image statuses. Any stored box still references a class index.
+        pub(crate) fn label_job_has_boxes(&self, id: &str) -> bool => self.label_job_by_id(id).is_some_and(|job| job.counts.boxes > 0) || self .label .images .get(id) .and_then(|load| load.ready()) .is_some_and(|images| images.iter().any(|image| !image.boxes.is_empty()));
     }
 
     /// Validates and submits the New labeling job form.
@@ -743,24 +649,9 @@ impl FoloApp {
         );
     }
 
-    /// Opens the inline Export dataset form for `job`.
-    pub fn open_export_label_dataset(&mut self, job: &LabelJob, window: &mut Window, cx: &mut Cx<'_>) {
-        if self.label.new_job.is_some() {
-            return;
-        }
-        self.label.add_folder = None;
-        let (seq, name, return_focus) =
-            self.begin_label_form(&["label-export-open"], "Dataset name", Some(job.name.clone()), window, cx);
-        self.label.export_ds = Some(ExportDatasetForm {
-            job: job.id.clone(),
-            seq,
-            name,
-            val_idx: 1,
-            return_focus,
-            submitting: false,
-            error: None,
-        });
-        cx.notify();
+    crate::impl_fns! {
+        /// Opens the inline Export dataset form for `job`.
+        pub fn open_export_label_dataset(&mut self, job: &LabelJob, window: &mut Window, cx: &mut Cx<'_>) => { if self.label.new_job.is_some() { return; } self.label.add_folder = None; let (seq, name, return_focus) = self.begin_label_form(&["label-export-open"], "Dataset name", Some(job.name.clone()), window, cx); self.label.export_ds = Some(ExportDatasetForm { job: job.id.clone(), seq, name, val_idx: 1, return_focus, submitting: false, error: None, }); cx.notify(); };
     }
 
     /// Validates and submits the Export dataset form.
@@ -846,17 +737,8 @@ impl FoloApp {
         true
     }
 
-    /// Submits the open inline labeling form on `Ctrl+Enter`.
-    pub fn submit_label_form(&mut self, cx: &mut Cx<'_>) -> bool {
-        if self.label.new_job.is_some() {
-            self.submit_new_label_job(cx);
-        } else if self.label.add_folder.is_some() {
-            self.submit_add_label_folder(cx);
-        } else if self.label.export_ds.is_some() {
-            self.submit_export_label_dataset(cx);
-        } else {
-            return false;
-        }
-        true
+    crate::impl_fns! {
+        /// Submits the open inline labeling form on `Ctrl+Enter`.
+        pub fn submit_label_form(&mut self, cx: &mut Cx<'_>) -> bool => { if self.label.new_job.is_some() { self.submit_new_label_job(cx); } else if self.label.add_folder.is_some() { self.submit_add_label_folder(cx); } else if self.label.export_ds.is_some() { self.submit_export_label_dataset(cx); } else { return false; } true };
     }
 }

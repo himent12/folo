@@ -203,22 +203,8 @@ impl FoloApp {
         }
     }
 
-    pub fn reconnected(&mut self, cx: &mut Cx<'_>) {
-        self.clear_unreachable_dialogs();
-        if unreachable(&self.play_pred) {
-            self.rerun_predict(cx);
-        }
-        if self.play_compare.enabled && unreachable(&self.play_compare.pred_b) {
-            self.rerun_predict_b(cx);
-        }
-        self.reconnects += 1;
-        self.model_compare.clear_reports();
-        self.forget_unreachable_loads(cx);
-        self.store.images_px.forget_failed();
-        self.store.clear_arch_caches();
-        self.store.sync_known_archs();
-        self.refresh_lists(cx);
-        cx.notify();
+    crate::impl_fns! {
+        pub fn reconnected(&mut self, cx: &mut Cx<'_>) => { self.clear_unreachable_dialogs(); if unreachable(&self.play_pred) { self.rerun_predict(cx); }; if self.play_compare.enabled && unreachable(&self.play_compare.pred_b) { self.rerun_predict_b(cx); } self.reconnects += 1; self.model_compare.clear_reports(); self.forget_unreachable_loads(cx); self.store.images_px.forget_failed(); self.store.clear_arch_caches(); self.store.sync_known_archs(); self.refresh_lists(cx); cx.notify(); };
     }
 
     pub(super) fn forget_unreachable_loads(&mut self, cx: &mut Cx<'_>) {
@@ -440,16 +426,8 @@ impl FoloApp {
         self.toast_detail(Tone::Info, title, body, cx);
     }
 
-    pub fn connection_lost(&mut self, cx: &mut Cx<'_>) {
-        if self.server_mode != ServerMode::Local || !self.spawn_server || self.connecting.is_some() {
-            return;
-        }
-        let Some(url) = self.local_url.clone() else { return };
-        if self.recover_wait > 0 {
-            self.recover_wait -= 1;
-            return;
-        }
-        self.autoconnect(url, true, Reason::Recover, cx);
+    crate::impl_fns! {
+        pub fn connection_lost(&mut self, cx: &mut Cx<'_>) => { if self.server_mode != ServerMode::Local || !self.spawn_server || self.connecting.is_some() { return; } let Some(url) = self.local_url.clone() else { return }; if self.recover_wait > 0 { self.recover_wait -= 1; return; } self.autoconnect(url, true, Reason::Recover, cx); };
     }
 
     pub(super) fn note_data_dir(&mut self, dir: Option<&str>) {
@@ -468,24 +446,8 @@ impl FoloApp {
         }
     }
 
-    pub fn switch_source(&mut self, mode: ServerMode, cx: &mut Cx<'_>) {
-        match mode {
-            ServerMode::Mock => {
-                self.connect_seq += 1;
-                self.set_backend(
-                    Arc::new(crate::api::mock::MockBackend::new(4180, false)),
-                    ServerMode::Mock,
-                    cx,
-                );
-            }
-            ServerMode::Local => {
-                let url = self.server_url.read(cx).text().to_string();
-                let spawn = self.spawn_server
-                    && crate::api::http::address_ok(&url)
-                    && crate::api::http::is_loopback(&url);
-                self.autoconnect(url, spawn, Reason::Typed, cx);
-            }
-        }
+    crate::impl_fns! {
+        pub fn switch_source(&mut self, mode: ServerMode, cx: &mut Cx<'_>) => match mode { ServerMode::Mock => { self.connect_seq += 1; self.set_backend( Arc::new(crate::api::mock::MockBackend::new(4180, false)), ServerMode::Mock, cx, ); } ServerMode::Local => { let url = self.server_url.read(cx).text().to_string(); let spawn = self.spawn_server && crate::api::http::address_ok(&url) && crate::api::http::is_loopback(&url); self.autoconnect(url, spawn, Reason::Typed, cx); } };
     }
 }
 
@@ -506,20 +468,8 @@ mod tests {
     fn server_err() -> ApiError {
         ApiError { status: Some(500), code: "internal".into(), message: "Internal error".into(), hint: None }
     }
-    fn mk_connect(
-        submitting: bool,
-        error: Option<ConnectError>,
-        cx: &mut folo_ui::Context<crate::app::FoloApp>,
-    ) -> ConnectForm {
-        ConnectForm {
-            id: 1,
-            provider: 0,
-            fields: Vec::new(),
-            name: cx.new(|cx| TextInput::new("", cx)),
-            show_command: false,
-            submitting,
-            error,
-        }
+    crate::impl_fns! {
+        fn mk_connect(submitting: bool, error: Option<ConnectError>, cx: &mut folo_ui::Context<crate::app::FoloApp>,) -> ConnectForm => ConnectForm { id: 1, provider: 0, fields: Vec::new(), name: cx.new(|cx| TextInput::new("", cx)), show_command: false, submitting, error, };
     }
 
     #[test]

@@ -42,57 +42,24 @@ impl<T> Load<T> {
     pub fn reset_unreachable(&mut self) { self.reset_if(|e| e.code == "server_unreachable"); }
 }
 
-/// Inserts or replaces an item matching `id` in `list` (`front = true` prepends new items).
-pub(crate) fn upsert_by_id<T>(list: &mut Vec<T>, item: T, id: impl Fn(&T) -> &str, front: bool) {
-    match list.iter_mut().find(|x| id(x) == id(&item)) {
-        Some(slot) => *slot = item,
-        None if front => list.insert(0, item),
-        None => list.push(item),
-    }
-}
-
-/// Drains buffered events from `rx`, returning `(received_any, disconnected)`.
-pub(crate) fn drain_rx<T>(rx: &std::sync::mpsc::Receiver<T>, mut on_event: impl FnMut(T)) -> (bool, bool) {
-    let mut any = false;
-    loop {
-        match rx.try_recv() {
-            Ok(ev) => {
-                any = true;
-                on_event(ev);
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => return (any, false),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return (any, true),
-        }
-    }
+crate::impl_fns! {
+    /// Inserts or replaces an item matching `id` in `list` (`front = true` prepends new items).
+    pub(crate) fn upsert_by_id[T](list: &mut Vec<T>, item: T, id: impl Fn(&T) -> &str, front: bool) => match list.iter_mut().find(|x| id(x) == id(&item)) { Some(slot) => *slot = item, None if front => list.insert(0, item), None => list.push(item), };
+    /// Drains buffered events from `rx`, returning `(received_any, disconnected)`.
+    pub(crate) fn drain_rx[T](rx: &std::sync::mpsc::Receiver<T>, mut on_event: impl FnMut(T)) -> (bool, bool) => { let mut any = false; loop { match rx.try_recv() { Ok(ev) => { any = true; on_event(ev); } Err(std::sync::mpsc::TryRecvError::Empty) => return (any, false), Err(std::sync::mpsc::TryRecvError::Disconnected) => return (any, true), } } };
 }
 
 impl<T> From<ApiResult<T>> for Load<T> {
-    fn from(r: ApiResult<T>) -> Self {
-        match r {
-            Ok(v) => Load::Ready(v),
-            Err(e) => Load::Failed(e),
-        }
+    crate::impl_fns! {
+        fn from(r: ApiResult<T>) -> Self => match r { Ok(v) => Load::Ready(v), Err(e) => Load::Failed(e), };
     }
 }
 
-/// Whether `m` finds boxes. The server lists models of other vision tasks, but cannot run, score or train them yet.
-pub fn is_detector(m: &Model) -> bool {
-    m.task.is_none()
-}
-
-/// Order `a` before `b` by higher mAP50-95 (unevaluated last), `-best` before `-last`, then earlier `created`.
-pub fn better_model(a: &Model, b: &Model) -> Ordering {
-    let score = |m: &Model| m.metrics.as_ref().map_or(-1., |x| x.map50_95);
-    let rank = |m: &Model| {
-        if m.name.ends_with("-best") {
-            0
-        } else if m.name.ends_with("-last") {
-            2
-        } else {
-            1
-        }
-    };
-    score(b).total_cmp(&score(a)).then_with(|| rank(a).cmp(&rank(b))).then_with(|| a.created.cmp(&b.created))
+crate::impl_fns! {
+    /// Whether `m` finds boxes. The server lists models of other vision tasks, but cannot run, score or train them yet.
+    pub fn is_detector(m: &Model) -> bool => m.task.is_none();
+    /// Order `a` before `b` by higher mAP50-95 (unevaluated last), `-best` before `-last`, then earlier `created`.
+    pub fn better_model(a: &Model, b: &Model) -> Ordering => { let score = |m: &Model| m.metrics.as_ref().map_or(-1., |x| x.map50_95); let rank = |m: &Model| { if m.name.ends_with("-best") { 0 } else if m.name.ends_with("-last") { 2 } else { 1 } }; score(b).total_cmp(&score(a)).then_with(|| rank(a).cmp(&rank(b))).then_with(|| a.created.cmp(&b.created)) };
 }
 
 crate::struct_defaults! {
@@ -190,54 +157,18 @@ impl Store {
         pub fn best_model(&self, dataset: Option<&str>) -> Option<&Model> => self.detectors().filter(|m| dataset.is_some_and(|d| self.model_dataset(m) == Some(d))).min_by(|a, b| better_model(a, b)).or_else(|| self.detectors().min_by(|a, b| better_model(a, b)));
         /// Update `health` from periodic `/system` refresh results (`err = None` triggers re-check after failure).
         pub fn note_reachability(&mut self, err: Option<&ApiError>) => match err { Some(e) if e.code == "server_unreachable" || e.code == "unauthorized" => self.health = Load::Failed(e.clone()), None if matches!(self.health, Load::Failed(_)) => self.health = Load::Idle, _ => {} };
-    }
-
-    /// Record a run's canonical architecture (and its linked model's, if known).
-    pub fn note_run_arch(&mut self, run_id: &str, arch: ModelArch) {
-        self.run_archs.insert(run_id.to_string(), arch);
-        if let Some(model_id) = self.run(run_id).and_then(|r| r.model_id.clone())
-            && !self.probing_model_archs.contains(&model_id)
-            && !self.probed_model_archs.contains(&model_id)
-            && !self.model_archs.contains_key(&model_id)
-        {
-            self.model_archs.insert(model_id, arch);
-        }
-    }
-
-    /// Dataset display name for a run (falls back to recorded name + `"(removed)"` once datasets load).
-    pub fn run_dataset_name(&self, r: &Run) -> String {
-        if let Some(d) = self.dataset_summary(&r.config.dataset_id) {
-            return d.name.clone();
-        }
-        match (&r.dataset, self.datasets.ready().is_some()) {
-            (Some(d), true) => format!("{} (removed)", d.name),
-            (Some(d), false) => d.name.clone(),
-            (None, true) => "removed dataset".into(),
-            (None, false) => r.config.dataset_id.clone(),
-        }
-    }
-
-    /// Dataset display name by id (falls back to any run's recorded name before raw id).
-    pub fn dataset_name(&self, id: &str) -> String {
-        if let Some(d) = self.dataset_summary(id) {
-            return d.name.clone();
-        }
-        let run = self.runs.ready().and_then(|runs| {
-            let on = || runs.iter().filter(|r| r.config.dataset_id == id);
-            on().find(|r| r.dataset.is_some()).or_else(|| on().next())
-        });
-        run.map_or(id.to_string(), |r| self.run_dataset_name(r))
+        /// Record a run's canonical architecture (and its linked model's, if known).
+        pub fn note_run_arch(&mut self, run_id: &str, arch: ModelArch) => { self.run_archs.insert(run_id.to_string(), arch); if let Some(model_id) = self.run(run_id).and_then(|r| r.model_id.clone()) && !self.probing_model_archs.contains(&model_id) && !self.probed_model_archs.contains(&model_id) && !self.model_archs.contains_key(&model_id) { self.model_archs.insert(model_id, arch); } };
+        /// Dataset display name for a run (falls back to recorded name + `"(removed)"` once datasets load).
+        pub fn run_dataset_name(&self, r: &Run) -> String => { if let Some(d) = self.dataset_summary(&r.config.dataset_id) { return d.name.clone(); } match (&r.dataset, self.datasets.ready().is_some()) { (Some(d), true) => format!("{} (removed)", d.name), (Some(d), false) => d.name.clone(), (None, true) => "removed dataset".into(), (None, false) => r.config.dataset_id.clone(), } };
+        /// Dataset display name by id (falls back to any run's recorded name before raw id).
+        pub fn dataset_name(&self, id: &str) -> String => { if let Some(d) = self.dataset_summary(id) { return d.name.clone(); } let run = self.runs.ready().and_then(|runs| { let on = || runs.iter().filter(|r| r.config.dataset_id == id); on().find(|r| r.dataset.is_some()).or_else(|| on().next()) }); run.map_or(id.to_string(), |r| self.run_dataset_name(r)) };
     }
 }
 
-/// True when `path` is inside `<data_dir>/datasets/` (normalizes slashes; case-insensitive on Windows drives).
-pub fn written_by_server(path: &str, data_dir: Option<&str>) -> bool {
-    let norm = |p: &str| {
-        let s = p.replace('\\', "/").trim_end_matches('/').to_string();
-        let drive = s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic();
-        if drive { s.to_lowercase() } else { s }
-    };
-    data_dir.is_some_and(|dir| norm(path).starts_with(&format!("{}/datasets/", norm(dir))))
+crate::impl_fns! {
+    /// True when `path` is inside `<data_dir>/datasets/` (normalizes slashes; case-insensitive on Windows drives).
+    pub fn written_by_server(path: &str, data_dir: Option<&str>) -> bool => { let norm = |p: &str| { let s = p.replace('\\', "/").trim_end_matches('/').to_string(); let drive = s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic(); if drive { s.to_lowercase() } else { s } }; data_dir.is_some_and(|dir| norm(path).starts_with(&format!("{}/datasets/", norm(dir)))) };
 }
 
 #[cfg(test)]

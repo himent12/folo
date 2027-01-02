@@ -281,98 +281,35 @@ mod tests {
     }
 
     #[test]
-    fn virtualised_per_class_table_keeps_scroll_height_and_pins_focused_row() {
-        let mut h = AppHarness::settled_at(1280., 800.);
-        let spec = crate::scenario::Spec::parse("model+matrix-focus+many-classes");
-        h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
-
-        let mounted = h.keys_with("pc-row-").into_iter().filter(|k| h.is_mounted(k)).count();
-        assert!(mounted > 0 && mounted < 25, "expected virtualised slice of 80 rows, got {mounted}");
-        let (max_y, vp_h) = h.read(|t| {
-            (f32::from(t.pc_scroll.max_offset().height), f32::from(t.pc_scroll.bounds().size.height))
-        });
-        let expected_content_h = 80.0 * ROW + 2.0 * SCROLL_PAD;
-        assert!(
-            ((max_y + vp_h) - expected_content_h).abs() <= 2.0,
-            "virtualised scroll height must match 80 rows (max_y={max_y}, vp_h={vp_h}, want={expected_content_h})"
-        );
-
-        // Focusing an off-screen row keeps it mounted and focused at its exact position.
-        h.focus("pc-row-70");
-        h.assert_focused("pc-row-70");
-        h.assert_mounted(&["pc-row-70", "pc-row-0"]);
-
-        // Sorting still updates the table cleanly without dropping focus state.
-        h.activate_settle("pc-sort-map50");
-        assert_eq!(h.read(|t| t.class_table_sort), Some(("map50", true)));
-    }
-
-    #[test]
-    fn scrolled_away_hovered_row_clears_pr_focus_and_viewport_growth_mounts_rows() {
-        let mut h = AppHarness::settled_at(1280., 800.);
+    fn virtualised_per_class_table_focus_hover_resize_and_tab_order() {
+        let mut h = AppHarness::open_keys(1280., 800., crate::theme::Mode::Dark);
         let spec = crate::scenario::Spec::parse("model+many-classes");
         h.drive_settle(|this, w, cx| {
             crate::scenario::apply(this, &spec, w, cx);
             cx.notify();
         });
 
-        // Scroll the page so the per-class table sits squarely inside the 800px window.
-        h.drive_settle(|this, _, cx| {
-            let y = f32::from(this.pc_scroll.bounds().origin.y);
-            if y > 240. {
-                this.page_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(-(y - 240.))));
-                cx.notify();
-            }
+        let mounted = h.keys_with("pc-row-").into_iter().filter(|k| h.is_mounted(k)).count();
+        assert!(mounted > 0 && mounted < 25, "expected virtualised slice of 80 rows, got {mounted}");
+        let (max_y, vp_h) = h.read(|t| {
+            (f32::from(t.pc_scroll.max_offset().height), f32::from(t.pc_scroll.bounds().size.height))
         });
-        // Hover row 1, then scroll far below it so it leaves the visible range.
-        let b = h.read(|t| t.pc_scroll.bounds());
-        let (x, y1) = (f32::from(b.center().x), f32::from(b.origin.y) + SCROLL_PAD + ROW * 1.5);
-        h.hover(x, y1);
-        assert_eq!(h.read(|t| t.pr_focus), Some(1));
-        h.drive_settle(|this, _, cx| {
-            this.pc_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(-1500.)));
-            cx.notify();
-        });
-        assert!(h.is_mounted("pc-row-1"), "hovered row stays mounted until hover ends");
-        // Moving the pointer outside the table clears `pr_focus`.
-        h.hover(10., 10.);
-        assert_eq!(h.read(|t| t.pr_focus), None);
+        assert!(((max_y + vp_h) - (80.0 * ROW + 2.0 * SCROLL_PAD)).abs() <= 2.0);
 
-        // Growing the window height exposes more rows without leaving blank spacers.
-        h.drive_settle(|this, _, cx| {
-            this.pc_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(0.)));
-            cx.notify();
-        });
-        h.resize(1280., 1200.);
-        h.settle();
-        let vp_h = h.read(|t| f32::from(t.pc_scroll.bounds().size.height));
-        let want = CLASS_LIST.visible_range(80, 0.0, vp_h);
-        for idx in want {
-            assert!(h.is_mounted(&format!("pc-row-{idx}")), "expected pc-row-{idx} mounted after resize");
-        }
-    }
-
-    #[test]
-    fn tab_follows_class_order_even_after_scrolling_away_from_focus() {
-        let mut h = AppHarness::open_keys(1280., 800., crate::theme::Mode::Dark);
-        let spec = crate::scenario::Spec::parse("model+many-classes");
-        h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
-
+        // Focusing an off-screen row keeps it mounted; Tab / Shift+Tab follow class order.
+        h.focus("pc-row-70");
+        h.assert_focused("pc-row-70");
+        h.assert_mounted(&["pc-row-70", "pc-row-0"]);
         h.focus("pc-sort-class");
         h.press_settle("shift-tab");
         h.assert_focused("pr-chart");
         h.press_settle("tab");
         h.assert_focused("pc-sort-class");
-
-        // Entering the table backwards always starts on its final row.
         h.focus("pc-row-79");
         h.press_settle("tab");
         assert!(!h.is_focused("pc-row-79"));
         h.press_settle("shift-tab");
         h.assert_focused("pc-row-79");
-
-        // When a pointer scroll moves the viewport away, Tab and Shift+Tab still
-        // visit the direct neighbours of the class that owns keyboard focus.
         h.focus("pc-row-50");
         h.assert_mounted(&["pc-row-49", "pc-row-50", "pc-row-51"]);
         h.press_settle("tab");
@@ -382,5 +319,38 @@ mod tests {
         h.assert_focused("pc-row-19");
         h.press_settle("enter");
         assert_eq!(h.read(|t| t.pr_pin), Some(19));
+        h.press_settle("enter");
+
+        // Scroll table into viewport, hover row 1, scroll away, leave to clear `pr_focus`, then resize.
+        h.drive_settle(|this, _, cx| {
+            this.pc_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(0.)));
+            let y = f32::from(this.pc_scroll.bounds().origin.y);
+            if y > 240. {
+                this.page_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(-(y - 240.))));
+            }
+            cx.notify();
+        });
+        let b = h.read(|t| t.pc_scroll.bounds());
+        h.hover(f32::from(b.center().x), f32::from(b.origin.y) + SCROLL_PAD + ROW * 1.5);
+        assert_eq!(h.read(|t| t.pr_focus), Some(1));
+        h.drive_settle(|this, _, cx| {
+            this.pc_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(-1500.)));
+            cx.notify();
+        });
+        assert!(h.is_mounted("pc-row-1"));
+        h.hover(10., 10.);
+        assert_eq!(h.read(|t| t.pr_focus), None);
+        h.drive_settle(|this, _, cx| {
+            this.pc_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(0.)));
+            cx.notify();
+        });
+        h.resize(1280., 1200.);
+        h.settle();
+        let vp_h = h.read(|t| f32::from(t.pc_scroll.bounds().size.height));
+        for idx in CLASS_LIST.visible_range(80, 0.0, vp_h) {
+            assert!(h.is_mounted(&format!("pc-row-{idx}")), "expected pc-row-{idx} mounted after resize");
+        }
+        h.activate_settle("pc-sort-map50");
+        assert_eq!(h.read(|t| t.class_table_sort), Some(("map50", true)));
     }
 }

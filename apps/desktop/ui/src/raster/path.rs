@@ -17,11 +17,9 @@ const SAMPLES: [(i64, i64); 4] = [(-32, -96), (96, -32), (-96, 32), (32, 96)];
 const COUNT_MAX: u8 = 3;
 const LIMIT: f32 = (1 << 22) as f32;
 
-#[inline]
-fn fixed(v: f32) -> i64 {
-    let s = v.clamp(-LIMIT, LIMIT) * 256. + 0.5;
-    let i = s as i64;
-    if (i as f32) > s { i - 1 } else { i }
+crate::impl_fns! {
+    #[inline]
+    fn fixed(v: f32) -> i64 => { let s = v.clamp(-LIMIT, LIMIT) * 256. + 0.5; let i = s as i64; if (i as f32) > s { i - 1 } else { i } };
 }
 
 #[derive(Clone, Copy)]
@@ -34,35 +32,19 @@ struct Edge {
 }
 
 impl Edge {
-    fn new(a: (i64, i64), b: (i64, i64)) -> Self {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let top_left = dy < 0 || (dy == 0 && dx > 0);
-        Self { ax: a.0, ay: a.1, dx, dy, min: if top_left { 0 } else { 1 } }
-    }
-
-    #[inline(always)]
-    fn eval(&self, x: i64, y: i64) -> i64 {
-        self.dx * (y - self.ay) - self.dy * (x - self.ax) - self.min
-    }
-
-    /// How far the edge moves to the right per unit down: `None` for a horizontal edge.
-    fn slope(&self) -> Option<f64> {
-        (self.dy != 0).then_some(self.dx as f64 / self.dy as f64)
+    crate::impl_fns! {
+        fn new(a: (i64, i64), b: (i64, i64)) -> Self => { let (dx, dy) = (b.0 - a.0, b.1 - a.1); let top_left = dy < 0 || (dy == 0 && dx > 0); Self { ax: a.0, ay: a.1, dx, dy, min: if top_left { 0 } else { 1 } } };
+        #[inline(always)]
+        fn eval(&self, x: i64, y: i64) -> i64 => self.dx * (y - self.ay) - self.dy * (x - self.ax) - self.min;
+        /// How far the edge moves to the right per unit down: `None` for a horizontal edge.
+        fn slope(&self) -> Option<f64> => (self.dy != 0).then_some(self.dx as f64 / self.dy as f64);
     }
 }
 
 type Tri = ([(i64, i64); 3], [Edge; 3]);
 
-fn tri_setup(t: &[Point<ScaledPixels>; 3]) -> Option<Tri> {
-    let mut v = t.map(|p| (fixed(p.x.0), fixed(p.y.0)));
-    let area = (v[1].0 - v[0].0) * (v[2].1 - v[0].1) - (v[1].1 - v[0].1) * (v[2].0 - v[0].0);
-    if area == 0 {
-        return None;
-    }
-    if area < 0 {
-        v.swap(1, 2);
-    }
-    Some((v, [Edge::new(v[0], v[1]), Edge::new(v[1], v[2]), Edge::new(v[2], v[0])]))
+crate::impl_fns! {
+    fn tri_setup(t: &[Point<ScaledPixels>; 3]) -> Option<Tri> => { let mut v = t.map(|p| (fixed(p.x.0), fixed(p.y.0))); let area = (v[1].0 - v[0].0) * (v[2].1 - v[0].1) - (v[1].1 - v[0].1) * (v[2].0 - v[0].0); if area == 0 { return None; }; if area < 0 { v.swap(1, 2); } Some((v, [Edge::new(v[0], v[1]), Edge::new(v[1], v[2]), Edge::new(v[2], v[0])])) };
 }
 
 /// 4x MSAA triangle sample counts (2 bits per sample, saturating at 3), clipped per sample.
@@ -271,19 +253,8 @@ impl PathMask {
     }
 }
 
-pub(crate) fn sample_lut(a: f32, tint: &Tint) -> AlphaLut {
-    let a = sat(a);
-    let mut level = [0u32; 4];
-    for n in 1..4 {
-        level[n] = ((a + level[n - 1] as f32 / 255. * (1. - a)) * 255. + 0.5) as u32;
-    }
-    AlphaLut::from_alphas(
-        std::array::from_fn(|b| {
-            let sum: u32 = (0..4).map(|k| level[(b >> (2 * k)) & COUNT_MAX as usize]).sum();
-            alpha16(((sum + 2) / 4) as f32 / 255.)
-        }),
-        tint,
-    )
+crate::impl_fns! {
+    pub(crate) fn sample_lut(a: f32, tint: &Tint) -> AlphaLut => { let a = sat(a); let mut level = [0u32; 4]; for n in 1..4 { level[n] = ((a + level[n - 1] as f32 / 255. * (1. - a)) * 255. + 0.5) as u32; } AlphaLut::from_alphas( std::array::from_fn(|b| { let sum: u32 = (0..4).map(|k| level[(b >> (2 * k)) & COUNT_MAX as usize]).sum(); alpha16(((sum + 2) / 4) as f32 / 255.) }), tint, ) };
 }
 
 pub(crate) enum PathPaint {
@@ -309,13 +280,9 @@ pub(crate) fn draw(t: &mut Target, mask: &PathMask, paint: &PathPaint, r: IRect)
     }
 }
 
-#[inline]
-fn scaled(s: &Src, m: u32) -> Src {
-    if m == 255 {
-        return *s;
-    }
-    let k = |v: u32| ((v as u64 * m as u64 + 127) / 255) as u32;
-    Src { r: k(s.r), g: k(s.g), b: k(s.b), inv: ONE - k(ONE - s.inv), packed: s.packed }
+crate::impl_fns! {
+    #[inline]
+    fn scaled(s: &Src, m: u32) -> Src => { if m == 255 { return *s; } let k = |v: u32| ((v as u64 * m as u64 + 127) / 255) as u32; Src { r: k(s.r), g: k(s.g), b: k(s.b), inv: ONE - k(ONE - s.inv), packed: s.packed } };
 }
 
 pub(crate) fn draw_underline(t: &mut Target, u: &Underline, color: [f32; 4], r: IRect) {

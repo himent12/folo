@@ -38,15 +38,8 @@ impl ImageSort {
     }
 }
 
-fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        a.bytes()
-            .map(|c| c.to_ascii_lowercase())
-            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-            .then_with(|| a.cmp(b))
-    } else {
-        a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
-    }
+crate::impl_fns! {
+    fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering => if a.is_ascii() && b.is_ascii() { a.bytes() .map(|c| c.to_ascii_lowercase()) .cmp(b.bytes().map(|c| c.to_ascii_lowercase())) .then_with(|| a.cmp(b)) } else { a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)) };
 }
 
 /// Cache key and result for filtered and sorted dataset image indices.
@@ -146,19 +139,7 @@ impl FoloApp {
         pub fn img_sort(&self, id: &str) -> ImageSort => if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_sort } else { ImageSort::Default };
         pub fn dataset_image_filters_active(&self, id: &str) -> bool => self.ds_split.is_some() || self.class_filter(id).is_some() || self.empty_only(id) || !self.img_query(id).trim().is_empty() || self.img_sort(id) != ImageSort::Default;
         pub fn filtered_image(&self, id: &str, n: usize) -> Option<&ImageInfo> => self.ready_images(id)?.get(*self.filtered_indices(id).get(n)?);
-    }
-
-    pub fn reset_dataset_image_filters(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.ds_split = None;
-        self.clear_class_for(id);
-        self.clear_empty_for(id);
-        if self.ds_img_dataset.as_deref() == Some(id) {
-            self.ds_img_query.clear();
-            self.ds_img_search.update(cx, |i, cx| i.set_text("", cx));
-            self.ds_img_sort = ImageSort::Default;
-        }
-        self.reset_grid_scroll();
-        cx.notify();
+        pub fn reset_dataset_image_filters(&mut self, id: &str, cx: &mut Cx<'_>) => { self.ds_split = None; self.clear_class_for(id); self.clear_empty_for(id); if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_query.clear(); self.ds_img_search.update(cx, |i, cx| i.set_text("", cx)); self.ds_img_sort = ImageSort::Default; } self.reset_grid_scroll(); cx.notify(); };
     }
 
     pub fn filtered_indices(&self, id: &str) -> Rc<Vec<usize>> {

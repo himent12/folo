@@ -574,15 +574,8 @@ impl FoloApp {
     }
 }
 
-fn scroll_viewport(
-    handle: &folo_ui::UniformListScrollHandle,
-    row_h: f32,
-    clamp: bool,
-) -> (Bounds<Pixels>, Pixels, Pixels) {
-    let s = handle.0.borrow();
-    let h = &s.base_handle;
-    let y = if clamp { h.offset().y.clamp(-h.max_offset().height, px(0.)) } else { h.offset().y };
-    (h.bounds(), y, s.last_item_height.unwrap_or(px(row_h)))
+crate::impl_fns! {
+    fn scroll_viewport(handle: &folo_ui::UniformListScrollHandle, row_h: f32, clamp: bool,) -> (Bounds<Pixels>, Pixels, Pixels) => { let s = handle.0.borrow(); let h = &s.base_handle; let y = if clamp { h.offset().y.clamp(-h.max_offset().height, px(0.)) } else { h.offset().y }; (h.bounds(), y, s.last_item_height.unwrap_or(px(row_h))) };
 }
 
 fn tile_overlay(meta: &ImageInfo, class_names: &[SharedString]) -> folo_ui::Div {
@@ -605,16 +598,8 @@ fn tile_overlay(meta: &ImageInfo, class_names: &[SharedString]) -> folo_ui::Div 
         )
 }
 
-fn tile_class_counts(meta: &ImageInfo) -> Vec<(u32, usize)> {
-    let mut counts: Vec<(u32, usize)> = Vec::new();
-    for b in &meta.boxes {
-        match counts.iter_mut().find(|(c, _)| *c == b.class) {
-            Some((_, k)) => *k += 1,
-            None => counts.push((b.class, 1)),
-        }
-    }
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    counts
+crate::impl_fns! {
+    fn tile_class_counts(meta: &ImageInfo) -> Vec<(u32, usize)> => { let mut counts: Vec<(u32, usize)> = Vec::new(); for b in &meta.boxes { match counts.iter_mut().find(|(c, _)| *c == b.class) { Some((_, k)) => *k += 1, None => counts.push((b.class, 1)), } } counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))); counts };
 }
 
 fn format_tile_counts(meta: &ImageInfo, class_names: &[SharedString], cap: Option<usize>) -> String {

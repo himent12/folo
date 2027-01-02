@@ -110,38 +110,14 @@ impl RlState {
         pub fn clear_env_selection(&mut self) => { self.env_selection_touched = true; self.selected_env_ids.clear(); };
         /// Collects all held decoded preview textures for clean GPU/image release.
         pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> => self.preview_images.drain().map(|(_, img)| img).collect();
-    }
-
-    /// Auto-selects a single compatible default environment: when the selected base model declares
-    /// an explicit `action_space`, picks the first environment matching it (or leaves selection
-    /// empty when none match); otherwise falls back to the first available environment.
-    pub fn select_default_env(&mut self) {
-        let Some(envs) = self.envs.ready() else { return };
-        let picked = match self.selected_base().and_then(|b| b.action_space.as_ref()) {
-            Some(sp) => envs.iter().find(|e| action_spaces_compatible(&e.action_space, sp)),
-            None => envs.first(),
-        };
-        self.selected_env_ids.clear();
-        if let Some(env) = picked {
-            self.selected_env_ids.insert(env.id.clone());
-        }
-    }
-
-    /// Revalidates selected environments whenever the active base model changes: recomputes the
-    /// automatic default if untouched, or prunes environments incompatible with the new base's
-    /// declared `action_space`.
-    pub fn on_base_model_changed(&mut self) {
-        if !self.env_selection_touched {
-            return self.select_default_env();
-        }
-        let (Some(sp), Some(envs)) =
-            (self.selected_base().and_then(|b| b.action_space.clone()), self.envs.ready())
-        else {
-            return;
-        };
-        self.selected_env_ids.retain(|id| {
-            envs.iter().find(|e| &e.id == id).is_some_and(|e| action_spaces_compatible(&e.action_space, &sp))
-        });
+        /// Auto-selects a single compatible default environment: when the selected base model declares
+        /// an explicit `action_space`, picks the first environment matching it (or leaves selection
+        /// empty when none match); otherwise falls back to the first available environment.
+        pub fn select_default_env(&mut self) => { let Some(envs) = self.envs.ready() else { return }; let picked = match self.selected_base().and_then(|b| b.action_space.as_ref()) { Some(sp) => envs.iter().find(|e| action_spaces_compatible(&e.action_space, sp)), None => envs.first(), }; self.selected_env_ids.clear(); if let Some(env) = picked { self.selected_env_ids.insert(env.id.clone()); } };
+        /// Revalidates selected environments whenever the active base model changes: recomputes the
+        /// automatic default if untouched, or prunes environments incompatible with the new base's
+        /// declared `action_space`.
+        pub fn on_base_model_changed(&mut self) => { if !self.env_selection_touched { return self.select_default_env(); } let (Some(sp), Some(envs)) = (self.selected_base().and_then(|b| b.action_space.clone()), self.envs.ready()) else { return; }; self.selected_env_ids.retain(|id| { envs.iter().find(|e| &e.id == id).is_some_and(|e| action_spaces_compatible(&e.action_space, &sp)) }); };
     }
 
     /// Selects loaded environments sharing a compatible action space: scoped to the selected

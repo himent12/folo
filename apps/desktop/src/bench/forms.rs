@@ -145,24 +145,8 @@ impl FoloApp {
     crate::impl_fns! {
         /// True when the connected server advertises `bench_generated_source`.
         pub fn bench_generated_on(&self) -> bool => self.store.features.iter().any(|f| f == FEATURE_BENCH_GENERATED_SOURCE);
-    }
-
-    /// Where images can come from: the datasets, then the labeling jobs with labeled images.
-    pub fn bench_sources(&self) -> Vec<SourcePick> {
-        let datasets = self.store.datasets.ready().into_iter().flatten().map(|d| SourcePick::Dataset {
-            id: d.id.clone(),
-            name: d.name.clone(),
-            splits: d.splits,
-        });
-        let jobs = self.bench.jobs.ready().into_iter().flatten().filter(|j| j.counts.labeled > 0).map(|j| {
-            SourcePick::Job {
-                id: j.id.clone(),
-                name: j.name.clone(),
-                labeled: j.counts.labeled,
-                images: j.counts.images,
-            }
-        });
-        datasets.chain(jobs).collect()
+        /// Where images can come from: the datasets, then the labeling jobs with labeled images.
+        pub fn bench_sources(&self) -> Vec<SourcePick> => { let datasets = self.store.datasets.ready().into_iter().flatten().map(|d| SourcePick::Dataset { id: d.id.clone(), name: d.name.clone(), splits: d.splits, }); let jobs = self.bench.jobs.ready().into_iter().flatten().filter(|j| j.counts.labeled > 0).map(|j| { SourcePick::Job { id: j.id.clone(), name: j.name.clone(), labeled: j.counts.labeled, images: j.counts.images, } }); datasets.chain(jobs).collect() };
     }
 
     /// Where a form's `picked` source is in `sources`.
@@ -243,15 +227,9 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Fills the generated-source Classes input with one of the built-in shape presets (`3`, `5`, `8`).
-    pub fn set_bench_gen_class_preset(&mut self, preset: usize, cx: &mut Cx<'_>) {
-        let (Some(classes), Some(f)) = (SYNTH_CLASSES.get(preset), self.bench.new_bench.as_mut()) else {
-            return;
-        };
-        let joined = classes.join(", ");
-        f.gen_classes.update(cx, |input, cx| input.set_text(joined, cx));
-        f.error = None;
-        cx.notify();
+    crate::impl_fns! {
+        /// Fills the generated-source Classes input with one of the built-in shape presets (`3`, `5`, `8`).
+        pub fn set_bench_gen_class_preset(&mut self, preset: usize, cx: &mut Cx<'_>) => { let (Some(classes), Some(f)) = (SYNTH_CLASSES.get(preset), self.bench.new_bench.as_mut()) else { return; }; let joined = classes.join(", "); f.gen_classes.update(cx, |input, cx| input.set_text(joined, cx)); f.error = None; cx.notify(); };
     }
 
     /// Sets the New benchmark form's source and split, and updates its name if unedited.

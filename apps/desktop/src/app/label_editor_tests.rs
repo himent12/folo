@@ -15,34 +15,12 @@ use crate::store::ImgKind;
 use crate::theme::Mode;
 use crate::viz::{Fit, image_rect, to_image};
 
-fn pick_labeled(h: &mut AppHarness) -> LabelImage {
-    h.act_settle(|t, cx| {
-        let im = t
-            .label_imgs(JOB)
-            .iter()
-            .find(|i| i.status == LabelImageStatus::Labeled && !i.boxes.is_empty())
-            .unwrap()
-            .clone();
-        t.select_label_image(im.id.clone(), cx);
-        im
-    })
-}
-fn ed(t: &FoloApp) -> &LabelEditor {
-    &t.label.editor
-}
-fn ed_mut(t: &mut FoloApp) -> &mut LabelEditor {
-    &mut t.label.editor
-}
-fn sel_idx(t: &FoloApp) -> usize {
-    t.label.selected_box.as_ref().unwrap().index
-}
-fn stage_xy(t: &FoloApp) -> (f32, f32, f32) {
-    let b = t.label.stage_view.get().expect("stage bounds");
-    (
-        f32::from(b.origin.x + b.size.width * 0.5),
-        f32::from(b.origin.y + b.size.height * 0.5),
-        f32::from(b.origin.y),
-    )
+crate::impl_fns! {
+    fn pick_labeled(h: &mut AppHarness) -> LabelImage => h.act_settle(|t, cx| { let im = t .label_imgs(JOB) .iter() .find(|i| i.status == LabelImageStatus::Labeled && !i.boxes.is_empty()) .unwrap() .clone(); t.select_label_image(im.id.clone(), cx); im });
+    fn ed(t: &FoloApp) -> &LabelEditor => &t.label.editor;
+    fn ed_mut(t: &mut FoloApp) -> &mut LabelEditor => &mut t.label.editor;
+    fn sel_idx(t: &FoloApp) -> usize => t.label.selected_box.as_ref().unwrap().index;
+    fn stage_xy(t: &FoloApp) -> (f32, f32, f32) => { let b = t.label.stage_view.get().expect("stage bounds"); ( f32::from(b.origin.x + b.size.width * 0.5), f32::from(b.origin.y + b.size.height * 0.5), f32::from(b.origin.y), ) };
 }
 type StageGeom = ((f32, f32), (f32, f32), Point<Pixels>, (f32, f32));
 fn stage_img(t: &mut FoloApp, img_id: &str, d0: (f32, f32), d1: (f32, f32)) -> StageGeom {
@@ -56,11 +34,9 @@ fn stage_img(t: &mut FoloApp, img_id: &str, d0: (f32, f32), d1: (f32, f32)) -> S
     let ip0 = to_image(b, dims, Fit::Contain, t.label.zoom, t.label.pan, p0);
     (dims, ip0, p1, (f32::from(p0.x), f32::from(p0.y)))
 }
-fn add_box(t: &mut FoloApp, x1: f32, y1: f32, x2: f32, y2: f32) {
-    ed_mut(t).add_box(mk_box(0, x1, y1, x2, y2));
-}
-fn select_box(t: &mut FoloApp, img_id: &str, index: usize, rev: String) {
-    t.label.selected_box = Some(SelectedBox { image_id: img_id.into(), index, revision: rev });
+crate::impl_fns! {
+    fn add_box(t: &mut FoloApp, x1: f32, y1: f32, x2: f32, y2: f32) => { ed_mut(t).add_box(mk_box(0, x1, y1, x2, y2)); };
+    fn select_box(t: &mut FoloApp, img_id: &str, index: usize, rev: String) => { t.label.selected_box = Some(SelectedBox { image_id: img_id.into(), index, revision: rev }); };
 }
 
 #[test]

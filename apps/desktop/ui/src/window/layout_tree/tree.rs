@@ -38,13 +38,8 @@ pub(crate) enum MeasureKey {
 }
 
 impl MeasureKey {
-    fn hash_into(&self, hasher: &mut FxHasher) {
-        match self {
-            Self::Text { hash, .. } => {
-                0u8.hash(hasher);
-                hash.hash(hasher);
-            }
-        }
+    crate::impl_fns! {
+        fn hash_into(&self, hasher: &mut FxHasher) => match self { Self::Text { hash, .. } => { 0u8.hash(hasher); hash.hash(hasher); } };
     }
 }
 
@@ -71,12 +66,9 @@ pub(super) struct UniformListMeasure {
 }
 
 impl UniformListMeasure {
-    #[inline]
-    fn hash_into(&self, hasher: &mut FxHasher) {
-        2u8.hash(hasher);
-        self.item_count.hash(hasher);
-        self.width_bits.hash(hasher);
-        self.height_bits.hash(hasher);
+    crate::impl_fns! {
+        #[inline]
+        fn hash_into(&self, hasher: &mut FxHasher) => { 2u8.hash(hasher); self.item_count.hash(hasher); self.width_bits.hash(hasher); self.height_bits.hash(hasher); };
     }
 
     #[inline]
@@ -144,12 +136,8 @@ pub(super) struct Node {
 }
 
 impl Node {
-    pub(super) fn record(&mut self, inputs: LayoutInput, output: LayoutOutput) {
-        let k = self.answers.iter().position(|&(i, o)| i == inputs && o == output).unwrap_or_else(|| {
-            self.answers.push((inputs, output));
-            self.answers.len() - 1
-        });
-        self.requests.push(k as u32);
+    crate::impl_fns! {
+        pub(super) fn record(&mut self, inputs: LayoutInput, output: LayoutOutput) => { let k = self.answers.iter().position(|&(i, o)| i == inputs && o == output).unwrap_or_else(|| { self.answers.push((inputs, output)); self.answers.len() - 1 }); self.requests.push(k as u32); };
     }
 }
 
@@ -215,16 +203,11 @@ impl LayoutTree {
         self.computed_last = std::mem::take(&mut self.computed);
     }
 
-    #[inline]
-    pub(super) fn style_of(&self, ix: usize) -> &LayoutStyle {
-        let s = self.nodes[ix].style_idx;
-        if s == DEFAULT_STYLE_IDX { &LayoutStyle::DEFAULT } else { &self.styles[s as usize] }
-    }
-
-    #[inline]
-    fn prev_style_of(&self, ix: usize) -> &LayoutStyle {
-        let s = self.previous[ix].style_idx;
-        if s == DEFAULT_STYLE_IDX { &LayoutStyle::DEFAULT } else { &self.previous_styles[s as usize] }
+    crate::impl_fns! {
+        #[inline]
+        pub(super) fn style_of(&self, ix: usize) -> &LayoutStyle => { let s = self.nodes[ix].style_idx; if s == DEFAULT_STYLE_IDX { &LayoutStyle::DEFAULT } else { &self.styles[s as usize] } };
+        #[inline]
+        fn prev_style_of(&self, ix: usize) -> &LayoutStyle => { let s = self.previous[ix].style_idx; if s == DEFAULT_STYLE_IDX { &LayoutStyle::DEFAULT } else { &self.previous_styles[s as usize] } };
     }
 
     fn take_previous(&mut self, sig: u64, mut matches: impl FnMut(&Self, usize) -> bool) -> Option<u32> {
@@ -254,22 +237,9 @@ impl LayoutTree {
         None
     }
 
-    fn children_match(&self, prev_ix: usize, children: &[NodeId]) -> bool {
-        let old = &self.previous[prev_ix];
-        old.count as usize == children.len()
-            && self.previous_children[old.first as usize..(old.first + old.count) as usize]
-                .iter()
-                .zip(children)
-                .all(|(&prev_child, &child)| {
-                    self.nodes[usize::from(child)].reused_from == Some(usize::from(prev_child) as u32)
-                })
-    }
-
-    fn all_children_reusable(&self, children: &[NodeId]) -> bool {
-        !children.iter().any(|c| {
-            let n = &self.nodes[usize::from(*c)];
-            !n.reusable || n.reused_from.is_none()
-        })
+    crate::impl_fns! {
+        fn children_match(&self, prev_ix: usize, children: &[NodeId]) -> bool => { let old = &self.previous[prev_ix]; old.count as usize == children.len() && self.previous_children[old.first as usize..(old.first + old.count) as usize] .iter() .zip(children) .all(|(&prev_child, &child)| { self.nodes[usize::from(child)].reused_from == Some(usize::from(prev_child) as u32) }) };
+        fn all_children_reusable(&self, children: &[NodeId]) -> bool => !children.iter().any(|c| { let n = &self.nodes[usize::from(*c)]; !n.reusable || n.reused_from.is_none() });
     }
 
     fn finish_add(
@@ -496,18 +466,8 @@ impl LayoutTree {
         self.finish_add(Some(style), &[], MeasuredSlot::Custom(slot), sig, font_generation, reuse)
     }
 
-    pub(crate) fn compute(
-        &mut self,
-        root: NodeId,
-        available: Size<TaffySpace>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let scale_factor = window.scale_factor();
-        let mut view = View { tree: self, window, cx, scale_factor };
-        compute_root_layout(&mut view, root, available);
-        view.finish(root);
-        round_layout(&mut view, root);
+    crate::impl_fns! {
+        pub(crate) fn compute(&mut self, root: NodeId, available: Size<TaffySpace>, window: &mut Window, cx: &mut App,) => { let scale_factor = window.scale_factor(); let mut view = View { tree: self, window, cx, scale_factor }; compute_root_layout(&mut view, root, available); view.finish(root); round_layout(&mut view, root); };
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -582,11 +542,6 @@ impl LayoutTree {
     }
 }
 
-fn trim<T>(v: &mut Vec<T>, room: usize, reserve: bool) {
-    if v.capacity() > room + room / 2 {
-        v.shrink_to(room);
-    }
-    if reserve {
-        v.reserve_exact(room.saturating_sub(v.len()));
-    }
+crate::impl_fns! {
+    fn trim[T](v: &mut Vec<T>, room: usize, reserve: bool) => { if v.capacity() > room + room / 2 { v.shrink_to(room); }; if reserve { v.reserve_exact(room.saturating_sub(v.len())); } };
 }

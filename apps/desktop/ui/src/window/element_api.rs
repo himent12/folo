@@ -48,19 +48,8 @@ impl Window {
         pub fn with_id<R>(&mut self, id: impl Into<ElementId>, f: impl FnOnce(&mut Self) -> R) -> R => with_stack!(self.element_id_stack, id.into(), f);
         /// Runs `f` with `element_id` pushed on the id path, giving it the element's global id.
         pub fn with_global_id<R>(&mut self, element_id: ElementId, f: impl FnOnce(&GlobalElementId, &mut Self) -> R) -> R => with_stack!(self.element_id_stack, element_id, |w: &mut Self| { let global_id = w.intern_global_id(); f(&global_id, w) });
-    }
-
-    /// Runs `f` with colours painted at `opacity` times the current element opacity.
-    pub fn with_element_opacity<R>(&mut self, opacity: Option<f32>, f: impl FnOnce(&mut Self) -> R) -> R {
-        let Some(opacity) = opacity else { return f(self) };
-        if !self.opacity_group_stack.is_empty() {
-            return self.with_opacity_group(opacity, f).0;
-        }
-        let previous = self.element_opacity;
-        self.element_opacity = previous * opacity;
-        let result = f(self);
-        self.element_opacity = previous;
-        result
+        /// Runs `f` with colours painted at `opacity` times the current element opacity.
+        pub fn with_element_opacity[R](&mut self, opacity: Option<f32>, f: impl FnOnce(&mut Self) -> R) -> R => { let Some(opacity) = opacity else { return f(self) }; if !self.opacity_group_stack.is_empty() { return self.with_opacity_group(opacity, f).0; } let previous = self.element_opacity; self.element_opacity = previous * opacity; let result = f(self); self.element_opacity = previous; result };
     }
 
     /// Interns a `GlobalElementId` for the current `element_id_stack` across two frame generations.
@@ -110,32 +99,10 @@ impl Window {
         (Some((key, boxed)), Some(state))
     }
 
-    fn store_element_state<S: 'static>(
-        &mut self,
-        global_id: &GlobalElementId,
-        slot: Option<ElementStateSlot>,
-        state: S,
-    ) {
-        if let Some((key, mut boxed)) = slot {
-            *boxed.downcast_mut::<Option<S>>().expect("checked above") = Some(state);
-            self.next_frame.element_states.insert(key, boxed);
-        } else {
-            self.next_frame
-                .element_states
-                .insert(ElementStateKey(global_id.clone(), TypeId::of::<S>()), Box::new(Some(state)));
-        }
-    }
-
-    /// Runs `f` with the element's state of type `S` from the previous frame and keeps the returned state.
-    pub fn with_element_state<S: 'static, R>(
-        &mut self,
-        global_id: &GlobalElementId,
-        f: impl FnOnce(Option<S>, &mut Self) -> (R, S),
-    ) -> R {
-        let (slot, state) = self.take_element_state::<S>(global_id);
-        let (result, state) = f(state, self);
-        self.store_element_state(global_id, slot, state);
-        result
+    crate::impl_fns! {
+        fn store_element_state[S: 'static](&mut self, global_id: &GlobalElementId, slot: Option<ElementStateSlot>, state: S,) => if let Some((key, mut boxed)) = slot { *boxed.downcast_mut::<Option<S>>().expect("checked above") = Some(state); self.next_frame.element_states.insert(key, boxed); } else { self.next_frame .element_states .insert(ElementStateKey(global_id.clone(), TypeId::of::<S>()), Box::new(Some(state))); };
+        /// Runs `f` with the element's state of type `S` from the previous frame and keeps the returned state.
+        pub fn with_element_state[S: 'static, R](&mut self, global_id: &GlobalElementId, f: impl FnOnce(Option<S>, &mut Self) -> (R, S),) -> R => { let (slot, state) = self.take_element_state::<S>(global_id); let (result, state) = f(state, self); self.store_element_state(global_id, slot, state); result };
     }
 
     /// Like `with_optional_element_state`, omitting boxing/storage when `is_empty(&state)` is true.
@@ -158,19 +125,9 @@ impl Window {
         result
     }
 
-    /// `with_element_state` for an element that may have no id.
-    pub fn with_optional_element_state<S: 'static, R>(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        f: impl FnOnce(Option<Option<S>>, &mut Self) -> (R, Option<S>),
-    ) -> R {
-        match global_id {
-            Some(global_id) => self.with_element_state(global_id, |state, window| {
-                let (result, state) = f(Some(state), window);
-                (result, state.expect("an element with an id returns its state"))
-            }),
-            None => f(None, self).0,
-        }
+    crate::impl_fns! {
+        /// `with_element_state` for an element that may have no id.
+        pub fn with_optional_element_state[S: 'static, R](&mut self, global_id: Option<&GlobalElementId>, f: impl FnOnce(Option<Option<S>>, &mut Self) -> (R, Option<S>),) -> R => match global_id { Some(global_id) => self.with_element_state(global_id, |state, window| { let (result, state) = f(Some(state), window); (result, state.expect("an element with an id returns its state")) }), None => f(None, self).0, };
     }
 
     /// Adds a hitbox (clipped by the content mask) to this frame.
@@ -213,17 +170,7 @@ impl Window {
         /// Makes the current dispatch node track `focus_handle` (prepaint: the focus path).
         pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _cx: &App) => { if focus_handle.is_focused(self) { self.next_frame.focus = Some(focus_handle.id); } self.next_frame.dispatch_tree.set_focus_id(focus_handle.id); };
         pub(crate) fn insert_tab_stop(&mut self, focus_handle: &FocusHandle) => { let (tab_index, tab_stop) = focus_handle.tab_stop_config(); self.next_frame.dispatch_tree.insert_tab_stop(focus_handle.id, tab_index, tab_stop); };
-    }
-
-    pub(crate) fn set_tooltip_for(
-        &mut self,
-        tooltip: AnyTooltip,
-        source_hitbox: Option<HitboxId>,
-    ) -> TooltipId {
-        let id = TooltipId(self.next_tooltip_id);
-        self.next_tooltip_id = self.next_tooltip_id.wrapping_add(1);
-        self.next_frame.tooltip_requests.push(Some(TooltipRequest { id, tooltip, source_hitbox }));
-        id
+        pub(crate) fn set_tooltip_for(&mut self, tooltip: AnyTooltip, source_hitbox: Option<HitboxId>,) -> TooltipId => { let id = TooltipId(self.next_tooltip_id); self.next_tooltip_id = self.next_tooltip_id.wrapping_add(1); self.next_frame.tooltip_requests.push(Some(TooltipRequest { id, tooltip, source_hitbox })); id };
     }
 
     /// Adds a mouse listener of event type `Event` for this frame, partitioned by event kind.
@@ -251,30 +198,10 @@ impl Window {
         }
     }
 
-    /// Adds a key listener of event type `Event` to the current dispatch node.
-    pub fn on_key_event<Event: KeyEvent>(
-        &mut self,
-        listener: impl Fn(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
-    ) {
-        self.next_frame.dispatch_tree.on_key_event(Rc::new(
-            move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| {
-                if let Some(event) = event.downcast_ref::<Event>() {
-                    listener(event, phase, window, cx)
-                }
-            },
-        ));
-    }
-
-    /// Draws `element` after the main tree, at `absolute_offset`, above lower priorities.
-    pub fn defer_draw(&mut self, element: AnyElement, absolute_offset: Point<Pixels>, priority: usize) {
-        let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap_or_default();
-        self.next_frame.deferred_draws.push(DeferredDraw {
-            priority,
-            parent_node,
-            element_id_stack: self.element_id_stack.clone(),
-            text_style: self.text_style_stack.last().cloned(),
-            element: Some(element),
-            absolute_offset,
-        });
+    crate::impl_fns! {
+        /// Adds a key listener of event type `Event` to the current dispatch node.
+        pub fn on_key_event[Event: KeyEvent](&mut self, listener: impl Fn(&Event, DispatchPhase, &mut Window, &mut App) + 'static,) => { self.next_frame.dispatch_tree.on_key_event(Rc::new( move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| { if let Some(event) = event.downcast_ref::<Event>() { listener(event, phase, window, cx) } }, )); };
+        /// Draws `element` after the main tree, at `absolute_offset`, above lower priorities.
+        pub fn defer_draw(&mut self, element: AnyElement, absolute_offset: Point<Pixels>, priority: usize) => { let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap_or_default(); self.next_frame.deferred_draws.push(DeferredDraw { priority, parent_node, element_id_stack: self.element_id_stack.clone(), text_style: self.text_style_stack.last().cloned(), element: Some(element), absolute_offset, }); };
     }
 }

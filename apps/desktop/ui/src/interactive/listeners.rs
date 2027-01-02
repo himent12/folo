@@ -24,32 +24,13 @@ crate::impl_fns! {
     fn swap_tooltip(slot: &TooltipState, next: Option<ActiveTooltip>) -> Option<ActiveTooltip> => std::mem::replace(&mut *slot.borrow_mut(), next);
     fn clear_active_tooltip(active_tooltip: &TooltipState, window: &mut Window) => if matches!(swap_tooltip(active_tooltip, None), Some(ActiveTooltip::Visible { .. })) { window.refresh(); };
     fn tooltip_input_idle(pending: &Rc<RefCell<Option<MouseDownEvent>>>, window: &Window) -> bool => window.pressed_buttons.is_empty() && window.active_drag.is_none() && pending.borrow().is_none();
-}
-
-pub(crate) fn set_tooltip_on_window(
-    active_tooltip: &TooltipState,
-    source_hitbox: Option<HitboxId>,
-    window: &mut Window,
-) -> Option<TooltipId> {
-    let tooltip = match active_tooltip.borrow_mut().as_mut() {
-        Some(ActiveTooltip::Visible { tooltip }) => tooltip.clone(),
-        Some(ActiveTooltip::WaitingForShow { source_hitbox: slot, .. }) => {
-            *slot = source_hitbox;
-            return None;
-        }
-        None => return None,
-    };
-    Some(window.set_tooltip_for(tooltip, source_hitbox))
+    pub(crate) fn set_tooltip_on_window(active_tooltip: &TooltipState, source_hitbox: Option<HitboxId>, window: &mut Window,) -> Option<TooltipId> => { let tooltip = match active_tooltip.borrow_mut().as_mut() { Some(ActiveTooltip::Visible { tooltip }) => tooltip.clone(), Some(ActiveTooltip::WaitingForShow { source_hitbox: slot, .. }) => { *slot = source_hitbox; return None; } None => return None, }; Some(window.set_tooltip_for(tooltip, source_hitbox)) };
 }
 
 impl TooltipId {
-    /// Whether the mouse is over the tooltip shown this frame with this id.
-    pub fn is_hovered(&self, window: &Window) -> bool {
-        window.hovered.get()
-            && window
-                .tooltip_bounds
-                .as_ref()
-                .is_some_and(|(id, bounds)| id == self && bounds.contains(&window.mouse_position()))
+    crate::impl_fns! {
+        /// Whether the mouse is over the tooltip shown this frame with this id.
+        pub fn is_hovered(&self, window: &Window) -> bool => window.hovered.get() && window .tooltip_bounds .as_ref() .is_some_and(|(id, bounds)| id == self && bounds.contains(&window.mouse_position()));
     }
 }
 
@@ -293,29 +274,9 @@ impl Interactivity {
         dismiss_on!(MouseDownEvent, ScrollWheelEvent);
     }
 
-    pub(crate) fn paint_keyboard_listeners(&mut self, window: &mut Window) {
-        let Some(extras) = self.extras.as_deref_mut() else { return };
-        if let Some(context) = extras.key_context.clone() {
-            window.set_key_context(context);
-        }
-        for listener in extras.key_down_listeners.drain(..) {
-            window.on_key_event(move |event: &crate::KeyDownEvent, phase, window, cx| {
-                listener(event, phase, window, cx)
-            });
-        }
-        for (action_type, listener) in extras.action_listeners.drain(..) {
-            window.on_action(action_type, listener);
-        }
-    }
-
-    pub(crate) fn paint_hover_group_handler(&self, window: &mut Window) {
-        if let Some(group_hitbox) = self
-            .extras()
-            .and_then(|e| e.group_hover_style.as_ref())
-            .and_then(|g| window.group_hitboxes.get(&g.group))
-        {
-            window.on_hover_refresh(group_hitbox, group_hitbox.is_hovered(window));
-        }
+    crate::impl_fns! {
+        pub(crate) fn paint_keyboard_listeners(&mut self, window: &mut Window) => { let Some(extras) = self.extras.as_deref_mut() else { return }; if let Some(context) = extras.key_context.clone() { window.set_key_context(context); } for listener in extras.key_down_listeners.drain(..) { window.on_key_event(move |event: &crate::KeyDownEvent, phase, window, cx| { listener(event, phase, window, cx) }); } for (action_type, listener) in extras.action_listeners.drain(..) { window.on_action(action_type, listener); } };
+        pub(crate) fn paint_hover_group_handler(&self, window: &mut Window) => if let Some(group_hitbox) = self .extras() .and_then(|e| e.group_hover_style.as_ref()) .and_then(|g| window.group_hitboxes.get(&g.group)) { window.on_hover_refresh(group_hitbox, group_hitbox.is_hovered(window)); };
     }
 
     pub(crate) fn paint_scroll_listener(&self, hitbox: &Hitbox, style: &Style, window: &mut Window) {

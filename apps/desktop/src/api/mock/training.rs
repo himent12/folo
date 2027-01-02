@@ -27,29 +27,8 @@ pub(super) struct Curve {
 }
 
 impl Curve {
-    pub(super) fn new(
-        seed: u64,
-        c: &TrainConfig,
-        spe: u64,
-        lr0: f32,
-        map_max: f32,
-        ips: f32,
-        classes: u32,
-    ) -> Self {
-        Self {
-            seed,
-            epochs: c.epochs,
-            spe,
-            lr0,
-            batch: c.batch,
-            map_max,
-            ips,
-            classes,
-            close_mosaic: c.augment.close_mosaic,
-        }
-    }
-
     crate::impl_fns! {
+        pub(super) fn new(seed: u64, c: &TrainConfig, spe: u64, lr0: f32, map_max: f32, ips: f32, classes: u32,) -> Self => Self { seed, epochs: c.epochs, spe, lr0, batch: c.batch, map_max, ips, classes, close_mosaic: c.augment.close_mosaic, };
         fn noise(&self, i: u64, k: u64) -> f32 => Rng::new(self.seed ^ i.wrapping_mul(0x2545_F491) ^ k).normal();
         fn lr(&self, frac: f32) -> f32 => if frac < 3.0 { self.lr0 * (0.1 + 0.9 * frac / 3.0) } else { self.lr0 * (1.0 - 0.99 * ((frac - 3.0) / (self.epochs as f32 - 3.0)).clamp(0.0, 1.0)) };
         fn loss_at(&self, frac: f32) -> Loss => { let e = self.epochs as f32; let k = 1.0 - 0.1 * (frac - (e - self.close_mosaic as f32)).clamp(0.0, 1.0); let (box_, cls, dfl) = ((0.92 + 1.38 * (-frac / (e * 0.2)).exp()) * k, (0.40 + 2.7 * (-frac / (e * 0.1)).exp()) * k, (0.86 + 0.58 * (-frac / (e * 0.24)).exp()) * k); Loss { box_, cls, dfl, total: box_ + cls + dfl } };
@@ -345,34 +324,7 @@ crate::impl_fns! {
     fn arch_ref(arch: Arch) -> (f64, f64, f64) => match arch.as_str() { "folo-n" => (6.6, 420., 4.2), "folo-s" => (21.5, 260., 6.1), "folo-m" => (48.0, 140., 9.8), "folo-l" => (104.0, 80., 15.0), _ => (165.0, 52., 22.0) };
     fn reference_train(arch: Arch, imgsz: u32, amp: bool, cpu: bool) -> f64 => arch_ref(arch).1 * (640. / imgsz as f64).powi(2).min(3.6) * if amp { 1.15 } else { 1. } / if cpu { 25. } else { 1. };
     fn reference_latency(arch: Arch, imgsz: u32, f16: bool, cpu: bool) -> f64 => arch_ref(arch).2 * (imgsz as f64 / 640.).powi(2).max(0.3) * if f16 { 0.7 } else { 1. } * if cpu { 12. } else { 1. };
-}
-
-fn train_row(
-    dev: &str,
-    on: &str,
-    (arch, imgsz, batch, amp): (Arch, u32, u32, bool),
-    imgs_per_s: f64,
-    source: ThroughputSource,
-) -> TrainThroughput {
-    TrainThroughput {
-        device: dev.into(),
-        measured_on: on.into(),
-        arch,
-        imgsz,
-        batch,
-        amp,
-        imgs_per_s,
-        mosaic: None,
-        close_mosaic: None,
-        val: None,
-        startup_s: None,
-        peak_vram_bytes: None,
-        source,
-        samples: 0,
-        probes: 0,
-        updated: None,
-        note: (source == ThroughputSource::Reference).then(|| REF_NOTE.into()),
-    }
+    fn train_row(dev: &str, on: &str, (arch, imgsz, batch, amp): (Arch, u32, u32, bool), imgs_per_s: f64, source: ThroughputSource,) -> TrainThroughput => TrainThroughput { device: dev.into(), measured_on: on.into(), arch, imgsz, batch, amp, imgs_per_s, mosaic: None, close_mosaic: None, val: None, startup_s: None, peak_vram_bytes: None, source, samples: 0, probes: 0, updated: None, note: (source == ThroughputSource::Reference).then(|| REF_NOTE.into()), };
 }
 
 fn infer_row(

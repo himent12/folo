@@ -39,28 +39,8 @@ impl Caches {
         pub(crate) fn new() -> Self => Self { shadows: ByteCache::new(BUDGETS[0], MAX_IDLE), paths: ByteCache::new(BUDGETS[1], MAX_IDLE), images: ByteCache::new(BUDGETS[2], MAX_IDLE), luts: ByteCache::new(BUDGETS[3], MAX_IDLE), gradients: ByteCache::new(BUDGETS[4], MAX_IDLE) };
         pub(crate) fn end_frame(&mut self) => { self.shadows.end_frame(); self.paths.end_frame(); self.images.end_frame(); self.luts.end_frame(); self.gradients.end_frame(); };
         pub(crate) fn bytes(&self) -> usize => self.shadows.bytes() + self.paths.bytes() + self.images.bytes() + self.luts.bytes() + self.gradients.bytes();
-    }
-
-    pub fn set_budget(&mut self, total: usize) {
-        let sum: u128 = BUDGETS.iter().map(|&b| b as u128).sum();
-        let part = |i: usize| (total as u128 * BUDGETS[i] as u128 / sum) as usize;
-        self.shadows.set_budget(part(0));
-        self.paths.set_budget(part(1));
-        self.images.set_budget(part(2));
-        self.luts.set_budget(part(3));
-        self.gradients.set_budget(part(4));
-    }
-
-    fn gradient(&mut self, bg: &Background, p: &Paint) -> GradientSpan {
-        let h = bg.colors.iter().fold(mix(0x6ad1, bg.color_space as u64), |h, s| {
-            mix_f4(h, s.color.h, s.color.s, s.color.l, s.color.a)
-        });
-        let lut = self.gradients.get_or_insert_with(&finish(h), || {
-            let t: Arc<[Src]> = GradientSpan::table(p).into();
-            let bytes = t.len() * std::mem::size_of::<Src>() + 64;
-            (t, bytes)
-        });
-        GradientSpan::new(p, lut)
+        pub fn set_budget(&mut self, total: usize) => { let sum: u128 = BUDGETS.iter().map(|&b| b as u128).sum(); let part = |i: usize| (total as u128 * BUDGETS[i] as u128 / sum) as usize; self.shadows.set_budget(part(0)); self.paths.set_budget(part(1)); self.images.set_budget(part(2)); self.luts.set_budget(part(3)); self.gradients.set_budget(part(4)); };
+        fn gradient(&mut self, bg: &Background, p: &Paint) -> GradientSpan => { let h = bg.colors.iter().fold(mix(0x6ad1, bg.color_space as u64), |h, s| { mix_f4(h, s.color.h, s.color.s, s.color.l, s.color.a) }); let lut = self.gradients.get_or_insert_with(&finish(h), || { let t: Arc<[Src]> = GradientSpan::table(p).into(); let bytes = t.len() * std::mem::size_of::<Src>() + 64; (t, bytes) }); GradientSpan::new(p, lut) };
     }
 }
 
@@ -72,10 +52,8 @@ pub(crate) struct GlyphTables {
 }
 
 impl GlyphTables {
-    pub fn clear(&mut self) {
-        self.tables.clear();
-        self.colors.clear();
-        self.last = None;
+    crate::impl_fns! {
+        pub fn clear(&mut self) => { self.tables.clear(); self.colors.clear(); self.last = None; };
     }
 
     fn index(&mut self, caches: &mut Caches, color: Hsla, blend: &GlyphBlend) -> u32 {
@@ -147,35 +125,11 @@ pub(crate) enum Made {
 }
 
 impl Job {
-    /// Only color resampling uses the row pool. Other images can run as independent jobs.
-    pub fn parallel_image_pixels(&self) -> u64 {
-        match self {
-            Self::Image(key, image, frame, false, dst, _) if key.h >= 16 && *frame < image.frame_count() => {
-                let sz = image.size(*frame);
-                let source = [sz.width.0.max(0) as usize, sz.height.0.max(0) as usize];
-                let size = [key.w.max(0) as usize, key.h as usize];
-                if ImageCopy::exact_copy(source, size, *dst, key.crop) {
-                    0
-                } else {
-                    size[0] as u64 * size[1] as u64
-                }
-            }
-            _ => 0,
-        }
-    }
-
-    pub fn run(&self) -> Made {
-        self.run_with_pool(None)
-    }
-
-    pub fn run_with_pool(&self, pool: Option<&Pool>) -> Made {
-        match self {
-            Self::Shadow(_, shape, _) => Made::Shadow(Arc::new(shape.render())),
-            Self::Image(key, image, frame, grayscale, dst, _) => Made::Image(Arc::new(
-                ImageCopy::new_with_pool(image, *frame, *grayscale, key.w, key.h, *dst, key.crop, pool),
-            )),
-            Self::Path(key, path, clip) => Made::Path(Arc::new(PathMask::new(path, key.1, *clip))),
-        }
+    crate::impl_fns! {
+        /// Only color resampling uses the row pool. Other images can run as independent jobs.
+        pub fn parallel_image_pixels(&self) -> u64 => match self { Self::Image(key, image, frame, false, dst, _) if key.h >= 16 && *frame < image.frame_count() => { let sz = image.size(*frame); let source = [sz.width.0.max(0) as usize, sz.height.0.max(0) as usize]; let size = [key.w.max(0) as usize, key.h as usize]; if ImageCopy::exact_copy(source, size, *dst, key.crop) { 0 } else { size[0] as u64 * size[1] as u64 } } _ => 0, };
+        pub fn run(&self) -> Made => self.run_with_pool(None);
+        pub fn run_with_pool(&self, pool: Option<&Pool>) -> Made => match self { Self::Shadow(_, shape, _) => Made::Shadow(Arc::new(shape.render())), Self::Image(key, image, frame, grayscale, dst, _) => Made::Image(Arc::new( ImageCopy::new_with_pool(image, *frame, *grayscale, key.w, key.h, *dst, key.crop, pool), )), Self::Path(key, path, clip) => Made::Path(Arc::new(PathMask::new(path, key.1, *clip))), };
     }
 
     pub fn finish(self, made: Made, prim: &Primitive, caches: &mut Caches) -> Prep {

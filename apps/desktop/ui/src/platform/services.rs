@@ -88,26 +88,9 @@ pub(crate) struct WindowCallbacks {
     pub(crate) appearance_changed: Option<Box<dyn FnMut()>>,
 }
 
-/// Takes a callback or handler out of `cell`, runs `f` with no borrow held, and restores it unless replaced.
-pub(crate) fn with_slot<S, C: ?Sized, R>(
-    cell: &RefCell<S>,
-    slot: impl Fn(&mut S) -> &mut Option<Box<C>>,
-    f: impl FnOnce(&mut Box<C>) -> R,
-) -> Option<R> {
-    let mut item = slot(&mut cell.borrow_mut()).take()?;
-    let result = f(&mut item);
-    let displaced = {
-        let mut state = cell.borrow_mut();
-        let place = slot(&mut state);
-        if place.is_none() {
-            *place = Some(item);
-            None
-        } else {
-            Some(item)
-        }
-    };
-    drop(displaced);
-    Some(result)
+crate::impl_fns! {
+    /// Takes a callback or handler out of `cell`, runs `f` with no borrow held, and restores it unless replaced.
+    pub(crate) fn with_slot[S, C: ?Sized, R](cell: &RefCell<S>, slot: impl Fn(&mut S) -> &mut Option<Box<C>>, f: impl FnOnce(&mut Box<C>) -> R,) -> Option<R> => { let mut item = slot(&mut cell.borrow_mut()).take()?; let result = f(&mut item); let displaced = { let mut state = cell.borrow_mut(); let place = slot(&mut state); if place.is_none() { *place = Some(item); None } else { Some(item) } }; drop(displaced); Some(result) };
 }
 
 /// Generates the 10 `PlatformWindow::on_*` callback setter methods delegating to a `WindowCallbacks` expr.
@@ -139,26 +122,9 @@ pub(crate) struct ClickTracker {
 }
 
 impl ClickTracker {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn press(
-        &mut self,
-        button: MouseButton,
-        x: f32,
-        y: f32,
-        now: Instant,
-        interval: Duration,
-        tol_x: f32,
-        tol_y: f32,
-    ) -> usize {
-        let same = self.last.is_some_and(|(b, at, lx, ly)| {
-            b == button
-                && now.saturating_duration_since(at) < interval
-                && (lx - x).abs() <= tol_x
-                && (ly - y).abs() <= tol_y
-        });
-        self.count = if same { self.count + 1 } else { 1 };
-        self.last = Some((button, now, x, y));
-        self.count
+    crate::impl_fns! {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn press(&mut self, button: MouseButton, x: f32, y: f32, now: Instant, interval: Duration, tol_x: f32, tol_y: f32,) -> usize => { let same = self.last.is_some_and(|(b, at, lx, ly)| { b == button && now.saturating_duration_since(at) < interval && (lx - x).abs() <= tol_x && (ly - y).abs() <= tol_y }); self.count = if same { self.count + 1 } else { 1 }; self.last = Some((button, now, x, y)); self.count };
     }
 }
 
@@ -230,20 +196,9 @@ struct MainQueueState {
 }
 
 impl MainTaskQueue {
-    /// Pushes `runnable` and calls `wake` once per coalesced batch; drops queued tasks if `wake` returns `false`.
-    pub(crate) fn push(&self, runnable: Runnable, wake: impl FnOnce() -> bool) {
-        let should_wake = {
-            let mut s = self.0.lock();
-            if s.shut_down {
-                drop(s);
-                return drop(runnable);
-            }
-            s.tasks.push_back(runnable);
-            !std::mem::replace(&mut s.wake_pending, true)
-        };
-        if should_wake && !wake() {
-            self.clear();
-        }
+    crate::impl_fns! {
+        /// Pushes `runnable` and calls `wake` once per coalesced batch; drops queued tasks if `wake` returns `false`.
+        pub(crate) fn push(&self, runnable: Runnable, wake: impl FnOnce() -> bool) => { let should_wake = { let mut s = self.0.lock(); if s.shut_down { drop(s); return drop(runnable); } s.tasks.push_back(runnable); !std::mem::replace(&mut s.wake_pending, true) }; if should_wake && !wake() { self.clear(); } };
     }
 
     #[cfg(windows)]
@@ -360,37 +315,9 @@ impl BackgroundPool {
         }
     }
 
-    fn work(&self) {
-        let mut s = self.state.lock();
-        loop {
-            if let Some(runnable) = s.queue.pop_front() {
-                MutexGuard::unlocked(&mut s, || runnable.run());
-                continue;
-            }
-            if s.shut_down {
-                s.threads -= 1;
-                return;
-            }
-            s.idle += 1;
-            let timed_out = self.work.wait_for(&mut s, self.idle_exit).timed_out();
-            s.idle -= 1;
-            if s.wakeups > 0 {
-                s.wakeups -= 1;
-            } else if timed_out && s.queue.is_empty() {
-                s.threads -= 1;
-                return;
-            }
-        }
-    }
-
-    pub(crate) fn shut_down(&self) {
-        let queue = {
-            let mut s = self.state.lock();
-            s.shut_down = true;
-            std::mem::take(&mut s.queue)
-        };
-        self.work.notify_all();
-        drop(queue);
+    crate::impl_fns! {
+        fn work(&self) => { let mut s = self.state.lock(); loop { if let Some(runnable) = s.queue.pop_front() { MutexGuard::unlocked(&mut s, || runnable.run()); continue; }; if s.shut_down { s.threads -= 1; return; } s.idle += 1; let timed_out = self.work.wait_for(&mut s, self.idle_exit).timed_out(); s.idle -= 1; if s.wakeups > 0 { s.wakeups -= 1; } else if timed_out && s.queue.is_empty() { s.threads -= 1; return; } } };
+        pub(crate) fn shut_down(&self) => { let queue = { let mut s = self.state.lock(); s.shut_down = true; std::mem::take(&mut s.queue) }; self.work.notify_all(); drop(queue); };
     }
 }
 
@@ -431,12 +358,8 @@ fn push_delayed(heap: &mut BinaryHeap<Delayed>, at: Instant, runnable: Runnable)
     earliest
 }
 
-fn pop_due(heap: &mut BinaryHeap<Delayed>, now: Instant) -> Vec<Runnable> {
-    let mut due = Vec::new();
-    while heap.peek().is_some_and(|top| top.0 <= now) {
-        due.push(heap.pop().expect("peeked").2);
-    }
-    due
+crate::impl_fns! {
+    fn pop_due(heap: &mut BinaryHeap<Delayed>, now: Instant) -> Vec<Runnable> => { let mut due = Vec::new(); while heap.peek().is_some_and(|top| top.0 <= now) { due.push(heap.pop().expect("peeked").2); } due };
 }
 
 #[cfg(test)]
@@ -448,12 +371,8 @@ impl TimerWorkerProbe {
 }
 
 impl TimerQueue {
-    pub(crate) fn new() -> Self {
-        Self {
-            slot: Mutex::new(TimerSlot::NotStarted),
-            #[cfg(test)]
-            on_start: Mutex::default(),
-        }
+    crate::impl_fns! {
+        pub(crate) fn new() -> Self => Self { slot: Mutex::new(TimerSlot::NotStarted), #[cfg(test)] on_start: Mutex::default(), };
     }
 
     pub(crate) fn schedule(&self, duration: Duration, runnable: Runnable, pool: &Arc<BackgroundPool>) {
@@ -499,39 +418,10 @@ impl TimerQueue {
 }
 
 impl TimerWorker {
-    fn schedule(&self, at: Instant, runnable: Runnable) {
-        let mut queue = self.queue.lock();
-        if self.stopped.load(AtomicOrdering::Relaxed) {
-            drop(queue);
-            return drop(runnable);
-        }
-        if push_delayed(&mut queue, at, runnable) {
-            self.changed.notify_one();
-        }
-    }
-
-    fn run(&self, pool: &Arc<BackgroundPool>) {
-        let mut queue = self.queue.lock();
-        while !self.stopped.load(AtomicOrdering::Relaxed) {
-            let due = pop_due(&mut queue, Instant::now());
-            if !due.is_empty() {
-                MutexGuard::unlocked(&mut queue, || due.into_iter().for_each(|r| pool.dispatch(r)));
-            } else if let Some(at) = queue.peek().map(|top| top.0) {
-                self.changed.wait_until(&mut queue, at);
-            } else {
-                self.changed.wait(&mut queue);
-            }
-        }
-    }
-
-    fn shut_down(&self) {
-        let heap = {
-            let mut queue = self.queue.lock();
-            self.stopped.store(true, AtomicOrdering::Relaxed);
-            std::mem::take(&mut *queue)
-        };
-        self.changed.notify_all();
-        drop(heap);
+    crate::impl_fns! {
+        fn schedule(&self, at: Instant, runnable: Runnable) => { let mut queue = self.queue.lock(); if self.stopped.load(AtomicOrdering::Relaxed) { drop(queue); return drop(runnable); }; if push_delayed(&mut queue, at, runnable) { self.changed.notify_one(); } };
+        fn run(&self, pool: &Arc<BackgroundPool>) => { let mut queue = self.queue.lock(); while !self.stopped.load(AtomicOrdering::Relaxed) { let due = pop_due(&mut queue, Instant::now()); if !due.is_empty() { MutexGuard::unlocked(&mut queue, || due.into_iter().for_each(|r| pool.dispatch(r))); } else if let Some(at) = queue.peek().map(|top| top.0) { self.changed.wait_until(&mut queue, at); } else { self.changed.wait(&mut queue); } } };
+        fn shut_down(&self) => { let heap = { let mut queue = self.queue.lock(); self.stopped.store(true, AtomicOrdering::Relaxed); std::mem::take(&mut *queue) }; self.changed.notify_all(); drop(heap); };
     }
 }
 

@@ -36,21 +36,9 @@ pub(crate) struct Win {
 }
 
 impl Win {
-    /// Mount a closure-backed root without drawing until the test requests a frame.
-    pub(crate) fn mount<E: IntoElement>(
-        mut app: HeadlessApp,
-        options: WindowOptions,
-        mut render: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static,
-    ) -> Self {
-        let view = TestView(Box::new(move |win, cx| render(win, cx).into_any_element()));
-        let handle = app
-            .update(|cx| cx.open_window(options, |_, cx| cx.new(|_| view)))
-            .expect("open test window")
-            .into();
-        Self { app, handle }
-    }
-
     crate::impl_fns! {
+        /// Mount a closure-backed root without drawing until the test requests a frame.
+        pub(crate) fn mount[E: IntoElement](mut app: HeadlessApp, options: WindowOptions, mut render: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static,) -> Self => { let view = TestView(Box::new(move |win, cx| render(win, cx).into_any_element())); let handle = app .update(|cx| cx.open_window(options, |_, cx| cx.new(|_| view))) .expect("open test window") .into(); Self { app, handle } };
         fn open<E: IntoElement>(w: f32, h: f32, scale: f32, r: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static) -> Self => Self::open_on(fixed_app(size(px(w), px(h)), scale), r);
         fn open_1x<E: IntoElement>(w: f32, h: f32, mut r: impl FnMut() -> E + 'static) -> Self => Self::open(w, h, 1.0, move |_, _| r());
         fn open_on<E: IntoElement>(app: HeadlessApp, r: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static) -> Self => { let mut win = Self::mount(app, WindowOptions::default(), r); win.frame(); win };
@@ -85,17 +73,7 @@ impl Win {
         #[track_caller] fn assert_panics(&mut self, msg: &str, f: impl FnOnce(&mut Window, &mut App)) => assert!(self.with(|w, cx| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(w, cx)))).is_err(), "{msg}");
         fn quads(&mut self, c: Hsla) -> Vec<Bounds<ScaledPixels>> => self.scene().primitives.iter().filter_map(|p| match p { Primitive::Quad(q) if q.background.solid == c && !c.is_transparent() => Some(q.bounds), _ => None }).collect();
         #[track_caller] fn quad(&mut self, c: Hsla) -> Bounds<ScaledPixels> => { let q = self.quads(c); assert_eq!(q.len(), 1, "expected 1 quad of {c:?}, found {q:?}"); q[0] };
-    }
-    fn open_with<S: Clone + 'static, E: IntoElement>(
-        w: f32,
-        h: f32,
-        setup: impl FnOnce(&mut App) -> S,
-        render: impl Fn(&S) -> E + 'static,
-    ) -> (Self, S) {
-        let mut app = fixed_app(size(px(w), px(h)), 1.0);
-        let state = app.update(setup);
-        let s = state.clone();
-        (Self::open_on(app, move |_, _| render(&s)), state)
+        fn open_with[S: Clone + 'static, E: IntoElement](w: f32, h: f32, setup: impl FnOnce(&mut App) -> S, render: impl Fn(&S) -> E + 'static,) -> (Self, S) => { let mut app = fixed_app(size(px(w), px(h)), 1.0); let state = app.update(setup); let s = state.clone(); (Self::open_on(app, move |_, _| render(&s)), state) };
     }
 }
 
@@ -109,19 +87,8 @@ crate::impl_fns! {
     fn push_fn(events: &Log, label: &'static str) -> impl Fn() + 'static => { let events = events.clone(); move || events.borrow_mut().push(label.into()) };
     fn record<E>(events: &Log, label: &'static str) -> impl Fn(&E, &mut Window, &mut App) + 'static => { let push = push_fn(events, label); move |_, _, _| push() };
     fn take_log(events: &Log) -> Vec<String> => std::mem::take(&mut *events.borrow_mut());
-}
-
-#[track_caller]
-fn assert_bounds(a: Bounds<ScaledPixels>, e: Bounds<ScaledPixels>) {
-    let ok = [
-        a.origin.x.0 - e.origin.x.0,
-        a.origin.y.0 - e.origin.y.0,
-        a.size.width.0 - e.size.width.0,
-        a.size.height.0 - e.size.height.0,
-    ]
-    .into_iter()
-    .all(|d| d.abs() < 1e-3);
-    assert!(ok, "bounds {a:?} != expected {e:?}");
+    #[track_caller]
+    fn assert_bounds(a: Bounds<ScaledPixels>, e: Bounds<ScaledPixels>) => { let ok = [ a.origin.x.0 - e.origin.x.0, a.origin.y.0 - e.origin.y.0, a.size.width.0 - e.size.width.0, a.size.height.0 - e.size.height.0, ] .into_iter() .all(|d| d.abs() < 1e-3); assert!(ok, "bounds {a:?} != expected {e:?}"); };
 }
 
 struct Tip(f32, f32, Option<Rc<Cell<u32>>>);

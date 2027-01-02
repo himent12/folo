@@ -24,14 +24,7 @@ impl FoloApp {
         pub fn world_select_run(&mut self, id: String, cx: &mut Cx<'_>) => { self.world.selected_run_id = Some(id.clone()); self.ensure_world_run_metrics(&id, cx); cx.notify(); };
         pub fn ensure_world_run_metrics(&mut self, run_id: &str, cx: &mut Cx<'_>) => if self.world_on() && !self.hold_loading && self.world.run_metrics.get(run_id).is_none_or(Load::needs_fetch) { self.fetch_world_run_metrics(run_id, false, cx); };
         pub fn world_close_new_run_form(&mut self, cx: &mut Cx<'_>) => { self.world.new_run_form = None; cx.notify(); };
-    }
-
-    pub fn world_open_synth_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        self.world.form_seq += 1;
-        let name = text_input("arena-synth", "arena-custom", cx);
-        window.focus(&name.read(cx).focus_handle(cx));
-        self.world.synth_form = Some(WorldSynthForm::new(self.world.form_seq, name));
-        cx.notify();
+        pub fn world_open_synth_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.world.form_seq += 1; let name = text_input("arena-synth", "arena-custom", cx); window.focus(&name.read(cx).focus_handle(cx)); self.world.synth_form = Some(WorldSynthForm::new(self.world.form_seq, name)); cx.notify(); };
     }
 
     pub fn world_submit_synth_form(&mut self, cx: &mut Cx<'_>) {
@@ -248,14 +241,9 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Applies a `(width, height)` resolution preset to the open New World Run form.
-    pub fn world_apply_size_preset(&mut self, w: u32, h: u32, cx: &mut Cx<'_>) {
-        let Some(f) = self.world.new_run_form.as_mut() else { return };
-        (f.width, f.height, f.width_invalid, f.height_invalid) = (w, h, false, false);
-        for (input, val) in [(f.width_input.clone(), w), (f.height_input.clone(), h)] {
-            input.update(cx, |i, cx| i.set_text(val.to_string(), cx));
-        }
-        cx.notify();
+    crate::impl_fns! {
+        /// Applies a `(width, height)` resolution preset to the open New World Run form.
+        pub fn world_apply_size_preset(&mut self, w: u32, h: u32, cx: &mut Cx<'_>) => { let Some(f) = self.world.new_run_form.as_mut() else { return }; (f.width, f.height, f.width_invalid, f.height_invalid) = (w, h, false, false); for (input, val) in [(f.width_input.clone(), w), (f.height_input.clone(), h)] { input.update(cx, |i, cx| i.set_text(val.to_string(), cx)); } cx.notify(); };
     }
 
     /// Ensures cloud offers are fetched and a valid GPU offer is preselected for the open World
@@ -500,56 +488,9 @@ impl FoloApp {
         );
     }
 
-    pub fn world_export_model(&mut self, id: String, format: WorldExportFormat, cx: &mut Cx<'_>) {
-        let key = format!("{id}:{}", format.as_str());
-        let spec = WorldExportSpec { format, dynamic: false };
-        self.world_busy_op(
-            key,
-            |w| &mut w.exporting_models,
-            move |api| api.world_export_model(&id, &spec),
-            |this, res, cx| {
-                let (v, u) = bytes(res.bytes);
-                this.toast_detail(
-                    Tone::Success,
-                    format!("Exported {} ({v} {u})", res.format.label()),
-                    res.path,
-                    cx,
-                );
-            },
-            cx,
-        );
-    }
-
-    pub fn dismiss_world_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool {
-        if self.route != Route::World {
-            return false;
-        }
-        let dismissed = match self.world.tab {
-            WorldTab::Datasets => self.world.synth_form.take().is_some(),
-            WorldTab::Runs => self.world.new_run_form.take().is_some(),
-            WorldTab::Playground | WorldTab::Models | WorldTab::Rl => false,
-        };
-        if dismissed {
-            window.focus(&self.root_focus);
-            cx.notify();
-        }
-        dismissed
-    }
-
-    pub fn submit_world_form(&mut self, cx: &mut Cx<'_>) -> bool {
-        if self.route != Route::World {
-            return false;
-        }
-        match self.world.tab {
-            WorldTab::Datasets if self.world.synth_form.is_some() => {
-                self.world_submit_synth_form(cx);
-                true
-            }
-            WorldTab::Runs if self.world.new_run_form.is_some() => {
-                self.world_submit_new_run_form(cx);
-                true
-            }
-            _ => false,
-        }
+    crate::impl_fns! {
+        pub fn world_export_model(&mut self, id: String, format: WorldExportFormat, cx: &mut Cx<'_>) => { let key = format!("{id}:{}", format.as_str()); let spec = WorldExportSpec { format, dynamic: false }; self.world_busy_op( key, |w| &mut w.exporting_models, move |api| api.world_export_model(&id, &spec), |this, res, cx| { let (v, u) = bytes(res.bytes); this.toast_detail( Tone::Success, format!("Exported {} ({v} {u})", res.format.label()), res.path, cx, ); }, cx, ); };
+        pub fn dismiss_world_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool => { if self.route != Route::World { return false; } let dismissed = match self.world.tab { WorldTab::Datasets => self.world.synth_form.take().is_some(), WorldTab::Runs => self.world.new_run_form.take().is_some(), WorldTab::Playground | WorldTab::Models | WorldTab::Rl => false, }; if dismissed { window.focus(&self.root_focus); cx.notify(); } dismissed };
+        pub fn submit_world_form(&mut self, cx: &mut Cx<'_>) -> bool => { if self.route != Route::World { return false; } match self.world.tab { WorldTab::Datasets if self.world.synth_form.is_some() => { self.world_submit_synth_form(cx); true } WorldTab::Runs if self.world.new_run_form.is_some() => { self.world_submit_new_run_form(cx); true } _ => false, } };
     }
 }

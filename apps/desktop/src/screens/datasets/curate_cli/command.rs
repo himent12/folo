@@ -74,31 +74,12 @@ crate::impl_fns! {
     pub fn split_image_count(ds: &Dataset, sp: Split) -> u64 => ds.splits.count(sp);
     fn cli_source_format(fmt: DatasetFormat) -> Option<&'static str> => match fmt { DatasetFormat::Auto => None, DatasetFormat::Yolo => Some("yolo"), DatasetFormat::Coco => Some("coco") };
     fn split_cli_value(sp: Split) -> &'static str => match sp { Split::Train => "train", Split::Val => "val", Split::Test => "test" };
-}
-
-fn resolve_output_arg(path: &str, suffix: &str, notes: &mut Vec<String>) -> (String, bool) {
-    if let Some(raw_out) = derive_output_dir(path, suffix) {
-        quote_or_placeholder(&raw_out, "<output>", notes)
-    } else {
-        notes.push(format!("Replace <output-{suffix}> with a new or empty output folder path."));
-        (format!("<output-{suffix}>"), true)
-    }
+    fn resolve_output_arg(path: &str, suffix: &str, notes: &mut Vec<String>) -> (String, bool) => if let Some(raw_out) = derive_output_dir(path, suffix) { quote_or_placeholder(&raw_out, "<output>", notes) } else { notes.push(format!("Replace <output-{suffix}> with a new or empty output folder path.")); (format!("<output-{suffix}>"), true) };
 }
 
 impl DatasetCliState {
-    pub fn sync_dataset(&mut self, ds: &Dataset) {
-        if self.export_coco_split.is_some_and(|sp| split_image_count(ds, sp) == 0) {
-            self.export_coco_split = None;
-        }
-        if self.dataset_id.as_deref() == Some(ds.id.as_str()) {
-            if self.filter_class.is_some_and(|c| (c as usize) >= ds.classes.len()) {
-                self.filter_class = None;
-            }
-            return;
-        }
-        self.dataset_id = Some(ds.id.clone());
-        self.filter_class = None;
-        self.convert_to = DatasetTargetFormat::default_convert_target(ds.format);
+    crate::impl_fns! {
+        pub fn sync_dataset(&mut self, ds: &Dataset) => { if self.export_coco_split.is_some_and(|sp| split_image_count(ds, sp) == 0) { self.export_coco_split = None; }; if self.dataset_id.as_deref() == Some(ds.id.as_str()) { if self.filter_class.is_some_and(|c| (c as usize) >= ds.classes.len()) { self.filter_class = None; } return; } self.dataset_id = Some(ds.id.clone()); self.filter_class = None; self.convert_to = DatasetTargetFormat::default_convert_target(ds.format); };
     }
 }
 
@@ -141,18 +122,8 @@ fn derive_output_dir(path: &str, suffix: &str) -> Option<String> {
     Some(format!("{base}-{suffix}"))
 }
 
-fn quote_or_placeholder(raw: &str, ph: &str, notes: &mut Vec<String>) -> (String, bool) {
-    if raw.trim().is_empty() {
-        notes.push(format!("Replace {ph} with the dataset path."));
-        return (ph.into(), true);
-    }
-    folo_api::json::quote_path(raw).map_or_else(
-        || {
-            notes.push(format!("Replace {ph} with this value, quoted for your shell: {raw}"));
-            (ph.into(), true)
-        },
-        |q| (q, false),
-    )
+crate::impl_fns! {
+    fn quote_or_placeholder(raw: &str, ph: &str, notes: &mut Vec<String>) -> (String, bool) => { if raw.trim().is_empty() { notes.push(format!("Replace {ph} with the dataset path.")); return (ph.into(), true); } folo_api::json::quote_path(raw).map_or_else( || { notes.push(format!("Replace {ph} with this value, quoted for your shell: {raw}")); (ph.into(), true) }, |q| (q, false), ) };
 }
 
 const BLOCKED_PLACEHOLDER_REASON: &str =

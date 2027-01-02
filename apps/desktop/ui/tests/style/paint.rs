@@ -141,18 +141,9 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
 #[derive(Default)]
 struct Icons(AtomicUsize);
 impl AssetSource for Icons {
-    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(match path {
-            "icons/check.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/icons/check.svg"))),
-            "icons/logo-mark.svg" => {
-                Some(Cow::Borrowed(include_bytes!("../../../assets/icons/logo-mark.svg")))
-            }
-            _ => None,
-        })
-    }
-    fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(vec!["icons/check.svg".into(), "icons/logo-mark.svg".into()])
+    folo_ui::impl_fns! {
+        fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> => { self.0.fetch_add(1, Ordering::Relaxed); Ok(match path { "icons/check.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/icons/check.svg"))), "icons/logo-mark.svg" => { Some(Cow::Borrowed(include_bytes!("../../../assets/icons/logo-mark.svg"))) } _ => None, }) };
+        fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> => Ok(vec!["icons/check.svg".into(), "icons/logo-mark.svg".into()]);
     }
 }
 

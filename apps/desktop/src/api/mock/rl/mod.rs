@@ -185,19 +185,8 @@ impl MockRl {
         })
     }
 
-    pub(super) fn delete_env(&self, id: &str) -> ApiResult<()> {
-        let mut g = self.inner.lock().unwrap();
-        let pos = g
-            .envs
-            .iter()
-            .position(|e| e.id == id)
-            .ok_or_else(|| err("env_not_found", format!("No RL env '{id}'")))?;
-        ensure!(
-            g.envs[pos].source != RlEnvSource::Builtin,
-            err("invalid_action", "Built-in RL environments cannot be deleted")
-        );
-        g.envs.remove(pos);
-        Ok(())
+    crate::impl_fns! {
+        pub(super) fn delete_env(&self, id: &str) -> ApiResult<()> => { let mut g = self.inner.lock().unwrap(); let pos = g .envs .iter() .position(|e| e.id == id) .ok_or_else(|| err("env_not_found", format!("No RL env '{id}'")))?; ensure!( g.envs[pos].source != RlEnvSource::Builtin, err("invalid_action", "Built-in RL environments cannot be deleted") ); g.envs.remove(pos); Ok(()) };
     }
 
     pub(super) fn env_preview(&self, id: &str, seed: u64) -> ApiResult<Vec<u8>> {
@@ -234,16 +223,8 @@ impl MockRl {
             .map_err(|e| err("internal", format!("Could not encode RL preview PNG: {e}")))
     }
 
-    pub(super) fn delete_policy(&self, id: &str) -> ApiResult<()> {
-        let mut g = self.inner.lock().unwrap();
-        let pos = g
-            .policies
-            .iter()
-            .position(|p| p.id == id)
-            .ok_or_else(|| err("policy_not_found", format!("No RL policy '{id}'")))?;
-        g.policies.remove(pos);
-        g.base_models.retain(|m| m.source_id != id || m.kind != RlBaseModelKind::OmniRl);
-        Ok(())
+    crate::impl_fns! {
+        pub(super) fn delete_policy(&self, id: &str) -> ApiResult<()> => { let mut g = self.inner.lock().unwrap(); let pos = g .policies .iter() .position(|p| p.id == id) .ok_or_else(|| err("policy_not_found", format!("No RL policy '{id}'")))?; g.policies.remove(pos); g.base_models.retain(|m| m.source_id != id || m.kind != RlBaseModelKind::OmniRl); Ok(()) };
     }
 }
 

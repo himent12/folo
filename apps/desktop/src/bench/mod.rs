@@ -151,10 +151,8 @@ pub struct ExternalEntryForm => pub(super) fn new(
 }
 
 impl Drop for ExternalEntryForm {
-    fn drop(&mut self) {
-        if let Some(c) = self.cancel.take() {
-            c.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+    crate::impl_fns! {
+        fn drop(&mut self) => if let Some(c) = self.cancel.take() { c.store(true, std::sync::atomic::Ordering::Relaxed); };
     }
 }
 
@@ -267,28 +265,9 @@ pub struct BenchState {
 }
 
 impl FoloApp {
-    /// Closes `form` and returns focus to the button that opened it.
-    pub fn close_bench_form(&mut self, form: BenchForm, window: &mut Window, cx: &mut Cx<'_>) {
-        let opener = match form {
-            BenchForm::Design => {
-                self.bench.design = None;
-                "bench-design"
-            }
-            BenchForm::NewLoop => {
-                self.bench.new_loop = None;
-                "bench-loop-new"
-            }
-            BenchForm::NewBench => {
-                self.bench.new_bench = None;
-                "bench-new"
-            }
-            BenchForm::External => {
-                self.bench.external = None;
-                "bench-external-open"
-            }
-        };
-        window.focus(&self.fh(opener, cx));
-        cx.notify();
+    crate::impl_fns! {
+        /// Closes `form` and returns focus to the button that opened it.
+        pub fn close_bench_form(&mut self, form: BenchForm, window: &mut Window, cx: &mut Cx<'_>) => { let opener = match form { BenchForm::Design => { self.bench.design = None; "bench-design" } BenchForm::NewLoop => { self.bench.new_loop = None; "bench-loop-new" } BenchForm::NewBench => { self.bench.new_bench = None; "bench-new" } BenchForm::External => { self.bench.external = None; "bench-external-open" } }; window.focus(&self.fh(opener, cx)); cx.notify(); };
     }
 
     /// The inline form shown on the page now, if any (a form left on another tab isn't).

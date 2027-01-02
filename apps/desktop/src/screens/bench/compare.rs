@@ -19,16 +19,8 @@ use crate::theme::alpha;
 
 // Prefix the whole set on collisions so that repeated names remain
 // distinct even when truncated. Slots follow entries across baseline changes.
-fn distinguish_names(shown: &mut [BenchEntry], slots: &crate::charts::ComparisonSlots) {
-    if shown.iter().enumerate().any(|(i, e)| shown[..i].iter().any(|other| e.name == other.name)) {
-        for e in shown {
-            let mark = char::from(b'A' + slots.slot(&e.id) as u8);
-            e.name = format!("{mark} · {}", e.name);
-        }
-    }
-}
-
 crate::impl_fns! {
+    fn distinguish_names(shown: &mut [BenchEntry], slots: &crate::charts::ComparisonSlots) => if shown.iter().enumerate().any(|(i, e)| shown[..i].iter().any(|other| e.name == other.name)) { for e in shown { let mark = char::from(b'A' + slots.slot(&e.id) as u8); e.name = format!("{mark} · {}", e.name); } };
     fn slot_color(t: &Theme, slot: usize) -> Hsla => t.chart_series[COMPARE_SLOTS[slot % COMPARE_SLOTS.len()]];
     fn slot_swatch(c: Hsla) -> Div => w_fix(12.).h(px(4.)).rad(2.).bg(c);
     fn bar_track(t: &Theme, val: Option<f32>, c: Hsla) -> Div => grow().child(progress(t, val.unwrap_or(0.), if val.is_some() { c } else { t.line_subtle }, 5.));

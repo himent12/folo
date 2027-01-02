@@ -23,41 +23,10 @@ const SPLIT_CHOICES: [(Option<Split>, &str); 4] = [
     (Some(Split::Test), "test"),
 ];
 
-fn cli_chip(
-    ui: &mut ScreenUi<'_, '_, '_, '_>,
-    k: &str,
-    l: impl Into<SharedString>,
-    on: bool,
-    f: impl Fn(&mut DatasetCliState) + 'static,
-) -> El {
-    ui.toggle_chip(k, l, on, move |this, _, _| f(&mut this.ds_cli)).any()
-}
-
-fn tog_chip(
-    ui: &mut ScreenUi<'_, '_, '_, '_>,
-    k: &str,
-    l: &'static str,
-    on: bool,
-    f: fn(&mut DatasetCliState) -> &mut bool,
-) -> El {
-    cli_chip(ui, k, l, on, move |s| {
-        let b = f(s);
-        *b = !*b;
-    })
-}
-
-fn choice_chips<T: Copy + PartialEq + 'static>(
-    ui: &mut ScreenUi<'_, '_, '_, '_>,
-    prefix: &str,
-    items: &[(T, &'static str)],
-    cur: T,
-    set: fn(&mut DatasetCliState, T),
-) -> Vec<AnyElement> {
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, &(val, lbl))| cli_chip(ui, &format!("{prefix}-{i}"), lbl, cur == val, move |s| set(s, val)))
-        .collect()
+crate::impl_fns! {
+    fn cli_chip(ui: &mut ScreenUi<'_, '_, '_, '_>, k: &str, l: impl Into<SharedString>, on: bool, f: impl Fn(&mut DatasetCliState) + 'static,) -> El => ui.toggle_chip(k, l, on, move |this, _, _| f(&mut this.ds_cli)).any();
+    fn tog_chip(ui: &mut ScreenUi<'_, '_, '_, '_>, k: &str, l: &'static str, on: bool, f: fn(&mut DatasetCliState) -> &mut bool,) -> El => cli_chip(ui, k, l, on, move |s| { let b = f(s); *b = !*b; });
+    fn choice_chips[T: Copy + PartialEq + 'static](ui: &mut ScreenUi<'_, '_, '_, '_>, prefix: &str, items: &[(T, &'static str)], cur: T, set: fn(&mut DatasetCliState, T),) -> Vec<AnyElement> => items .iter() .enumerate() .map(|(i, &(val, lbl))| cli_chip(ui, &format!("{prefix}-{i}"), lbl, cur == val, move |s| set(s, val))) .collect();
 }
 
 fn fmt_chips(

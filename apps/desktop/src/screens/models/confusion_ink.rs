@@ -28,21 +28,9 @@ struct Ramp {
 const DARK: Ramp = Ramp { steps: [0.2, 0.3, 0.4], from: 0.48, end: 0.94 };
 const LIGHT: Ramp = Ramp { steps: [0.12, 0.2, 0.28], from: 0.36, end: 0.94 };
 
-/// Where a cell of share `v` sits on the ramp, as the ink share mixed into the panel; 0 when empty.
-pub fn ramp_share(v: f32, mode: Mode) -> f32 {
-    if v.is_nan() || v <= 0. {
-        return 0.;
-    }
-    let r = if mode == Mode::Dark { &DARK } else { &LIGHT };
-    if v < FLOOR[0] {
-        r.steps[0]
-    } else if v < FLOOR[1] {
-        r.steps[1]
-    } else if v < FLOOR[2] {
-        r.steps[2]
-    } else {
-        r.from + (v.min(1.) - FLOOR[2]) / (1. - FLOOR[2]) * (r.end - r.from)
-    }
+crate::impl_fns! {
+    /// Where a cell of share `v` sits on the ramp, as the ink share mixed into the panel; 0 when empty.
+    pub fn ramp_share(v: f32, mode: Mode) -> f32 => { if v.is_nan() || v <= 0. { return 0.; } let r = if mode == Mode::Dark { &DARK } else { &LIGHT }; if v < FLOOR[0] { r.steps[0] } else if v < FLOOR[1] { r.steps[1] } else if v < FLOOR[2] { r.steps[2] } else { r.from + (v.min(1.) - FLOOR[2]) / (1. - FLOOR[2]) * (r.end - r.from) } };
 }
 
 /// Precomputed oklab endpoints for [`cell_fill`] so painting a matrix grid converts
@@ -90,28 +78,9 @@ const PCT_LABELS: [&str; 101] = [
     "91%", "92%", "93%", "94%", "95%", "96%", "97%", "98%", "99%", "100%",
 ];
 
-fn oklab(c: Rgba) -> [f32; 3] {
-    let (r, g, b) = (lin(c.r), lin(c.g), lin(c.b));
-    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
-    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
-    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
-    [
-        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
-        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
-        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
-    ]
-}
-
-fn from_oklab([l, a, b]: [f32; 3]) -> Rgba {
-    let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
-    let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
-    let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
-    Rgba {
-        r: gamma(4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_),
-        g: gamma(-1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_38 * s_),
-        b: gamma(-0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_),
-        a: 1.,
-    }
+crate::impl_fns! {
+    fn oklab(c: Rgba) -> [f32; 3] => { let (r, g, b) = (lin(c.r), lin(c.g), lin(c.b)); let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt(); let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt(); let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt(); [ 0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s, 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s, 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s, ] };
+    fn from_oklab([l, a, b]: [f32; 3]) -> Rgba => { let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3); let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3); let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3); Rgba { r: gamma(4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_), g: gamma(-1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_38 * s_), b: gamma(-0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_), a: 1., } };
 }
 
 /// What a ranked line is: a true class taken for another, or missed (its objects matched nothing).
@@ -142,17 +111,9 @@ pub(super) const MIN_ROW: u32 = 20;
 /// How many lines each list shows.
 pub const RANK_MAX: usize = 5;
 
-/// Explanation shown in the confusion rail when no class qualifies for the ranked lists.
-pub(super) fn empty_rank_summary(conf: &[Vec<u32>]) -> &'static str {
-    if rank_confusions(conf, 1, 1).is_empty() {
-        return "No confusions and no misses: every object was found as its own class.";
-    }
-    let k = conf.len().saturating_sub(1);
-    if conf.iter().take(k).any(|r| r.iter().sum::<u32>() >= MIN_ROW) {
-        "No class with 20 or more objects had errors; classes with fewer than 20 objects are shown in the matrix."
-    } else {
-        "Classes need at least 20 objects to rank here; see the matrix for per-class errors."
-    }
+crate::impl_fns! {
+    /// Explanation shown in the confusion rail when no class qualifies for the ranked lists.
+    pub(super) fn empty_rank_summary(conf: &[Vec<u32>]) -> &'static str => { if rank_confusions(conf, 1, 1).is_empty() { return "No confusions and no misses: every object was found as its own class."; } let k = conf.len().saturating_sub(1); if conf.iter().take(k).any(|r| r.iter().sum::<u32>() >= MIN_ROW) { "No class with 20 or more objects had errors; classes with fewer than 20 objects are shown in the matrix." } else { "Classes need at least 20 objects to rank here; see the matrix for per-class errors." } };
 }
 
 /// The strongest confusions and misses of an (n+1)×(n+1) matrix (last row and column: no object /
@@ -180,16 +141,10 @@ pub fn rank_confusions(conf: &[Vec<u32>], limit: usize, min_row: u32) -> Vec<Ent
     out
 }
 
-/// The share of every true object the model missed (the Missed column over all class rows); None
-/// without objects.
-pub fn missed_overall(conf: &[Vec<u32>]) -> Option<f32> {
-    let k = conf.len().checked_sub(1)?;
-    let (mut total, mut miss) = (0u64, 0u64);
-    for row in conf.iter().take(k) {
-        total += row.iter().map(|&v| v as u64).sum::<u64>();
-        miss += row.get(k).copied().unwrap_or(0) as u64;
-    }
-    (total > 0).then_some(miss as f32 / total as f32)
+crate::impl_fns! {
+    /// The share of every true object the model missed (the Missed column over all class rows); None
+    /// without objects.
+    pub fn missed_overall(conf: &[Vec<u32>]) -> Option<f32> => { let k = conf.len().checked_sub(1)?; let (mut total, mut miss) = (0u64, 0u64); for row in conf.iter().take(k) { total += row.iter().map(|&v| v as u64).sum::<u64>(); miss += row.get(k).copied().unwrap_or(0) as u64; } (total > 0).then_some(miss as f32 / total as f32) };
 }
 
 #[cfg(test)]

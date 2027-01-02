@@ -29,36 +29,13 @@ pub(crate) struct CallGate {
 }
 
 impl CallGate {
-    /// Arm a fresh gate on `slot`, returning `(entered_rx, release_tx)`.
-    pub(crate) fn arm(slot: &Mutex<Option<Arc<Self>>>) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let (enter_tx, entered) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        *slot.lock().unwrap() =
-            Some(Arc::new(Self { entered: Mutex::new(Some(enter_tx)), wait: Mutex::new(wait) }));
-        (entered, release)
-    }
-
-    /// Start exactly one blocked request. Let the test decide when and how to release it.
-    pub(crate) fn hold(
-        slot: &Mutex<Option<Arc<Self>>>,
-        h: &mut AppHarness,
-        request: impl FnOnce(&mut FoloApp, &mut Context<FoloApp>),
-    ) -> mpsc::Sender<()> {
-        let (entered, release) = Self::arm(slot);
-        h.step_cx(1, request);
-        entered.recv().expect("gated backend request reached its gate");
-        release
-    }
-
-    /// Pause the current background request if `slot` holds an armed gate.
-    pub(crate) fn pause_slot(slot: &Mutex<Option<Arc<Self>>>) {
-        let gate = slot.lock().unwrap().take();
-        if let Some(gate) = gate {
-            if let Some(tx) = gate.entered.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            let _ = gate.wait.lock().unwrap().recv();
-        }
+    crate::impl_fns! {
+        /// Arm a fresh gate on `slot`, returning `(entered_rx, release_tx)`.
+        pub(crate) fn arm(slot: &Mutex<Option<Arc<Self>>>) -> (mpsc::Receiver<()>, mpsc::Sender<()>) => { let (enter_tx, entered) = mpsc::channel(); let (release, wait) = mpsc::channel(); *slot.lock().unwrap() = Some(Arc::new(Self { entered: Mutex::new(Some(enter_tx)), wait: Mutex::new(wait) })); (entered, release) };
+        /// Start exactly one blocked request. Let the test decide when and how to release it.
+        pub(crate) fn hold(slot: &Mutex<Option<Arc<Self>>>, h: &mut AppHarness, request: impl FnOnce(&mut FoloApp, &mut Context<FoloApp>),) -> mpsc::Sender<()> => { let (entered, release) = Self::arm(slot); h.step_cx(1, request); entered.recv().expect("gated backend request reached its gate"); release };
+        /// Pause the current background request if `slot` holds an armed gate.
+        pub(crate) fn pause_slot(slot: &Mutex<Option<Arc<Self>>>) => { let gate = slot.lock().unwrap().take(); if let Some(gate) = gate { if let Some(tx) = gate.entered.lock().unwrap().take() { let _ = tx.send(()); } let _ = gate.wait.lock().unwrap().recv(); } };
     }
 }
 
@@ -225,26 +202,9 @@ fwd_fns! {
     };
 }
 
-pub(crate) fn assert_sprites_unclipped<'a>(
-    sprites: impl IntoIterator<Item = &'a MonoSprite>,
-    max_x: Option<f32>,
-    ctx: &str,
-) {
-    for s in sprites {
-        let right = sp(s.bounds.right());
-        if let Some(w) = max_x {
-            assert!(right <= w + 0.5, "{ctx}: escaped {w} px: {:?}", s.bounds);
-        }
-        assert!(right <= sp(s.clip.right()) + 1.0, "{ctx}: clipped {:?}/{:?}", s.bounds, s.clip);
-    }
-}
-
-fn load_fonts(cx: &mut folo_ui::App, fonts: bool) {
-    if fonts {
-        cx.text_system()
-            .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
-            .unwrap();
-    }
+crate::impl_fns! {
+    pub(crate) fn assert_sprites_unclipped['a](sprites: impl IntoIterator<Item = &'a MonoSprite>, max_x: Option<f32>, ctx: &str,) => for s in sprites { let right = sp(s.bounds.right()); if let Some(w) = max_x { assert!(right <= w + 0.5, "{ctx}: escaped {w} px: {:?}", s.bounds); } assert!(right <= sp(s.clip.right()) + 1.0, "{ctx}: clipped {:?}/{:?}", s.bounds, s.clip); };
+    fn load_fonts(cx: &mut folo_ui::App, fonts: bool) => if fonts { cx.text_system() .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect()) .unwrap(); };
 }
 
 pub(crate) fn wait_for_held(
@@ -303,14 +263,8 @@ pub(crate) fn open_view_ext<V: Render + 'static>(
     (app, win)
 }
 
-pub(crate) fn open_view<V: Render + 'static>(
-    w: f32,
-    h: f32,
-    bind_input: bool,
-    fonts: bool,
-    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-) -> (HeadlessApp, WindowHandle<V>) {
-    open_view_ext(w, h, 1.0, folo_ui::TextBackend::default(), bind_input, fonts, build)
+crate::impl_fns! {
+    pub(crate) fn open_view[V: Render + 'static](w: f32, h: f32, bind_input: bool, fonts: bool, build: impl FnOnce(&mut Window, &mut Context<V>) -> V,) -> (HeadlessApp, WindowHandle<V>) => open_view_ext(w, h, 1.0, folo_ui::TextBackend::default(), bind_input, fonts, build);
 }
 
 impl FoloApp {

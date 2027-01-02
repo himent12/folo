@@ -32,13 +32,8 @@ where
     EmitterKey: 'static + Ord + Clone + fmt::Debug,
     Callback: 'static,
 {
-    pub(crate) fn new() -> Self {
-        SubscriberSet(Rc::new(RefCell::new(SubscriberSetState {
-            subscribers: BTreeMap::new(),
-            dropped_subscribers: Vec::new(),
-            dispatching: Vec::new(),
-            next_subscriber_id: 0,
-        })))
+    crate::impl_fns! {
+        pub(crate) fn new() -> Self => SubscriberSet(Rc::new(RefCell::new(SubscriberSetState { subscribers: BTreeMap::new(), dropped_subscribers: Vec::new(), dispatching: Vec::new(), next_subscriber_id: 0, })));
     }
 
     pub(crate) fn insert(
@@ -85,30 +80,9 @@ where
         (subscription, Box::new(move || active.set(true)))
     }
 
-    pub(crate) fn remove(&self, emitter: &EmitterKey) -> Vec<Callback> {
-        let subscribers = self.0.borrow_mut().subscribers.remove(emitter);
-        subscribers
-            .flatten()
-            .map(|s| s.into_values().filter(|sub| sub.active.get()).map(|sub| sub.callback).collect())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn retain(&self, emitter: &EmitterKey, mut f: impl FnMut(&mut Callback) -> bool) {
-        let Some(subscribers) = ({
-            let mut lock = self.0.borrow_mut();
-            let taken = lock.subscribers.get_mut(emitter).and_then(Option::take);
-            if taken.is_some() {
-                lock.dispatching.push(emitter.clone());
-            }
-            taken
-        }) else {
-            return;
-        };
-
-        let mut dispatch = Dispatch { set: &self.0, emitter, subscribers };
-        dispatch
-            .subscribers
-            .retain(|_, subscriber| if subscriber.active.get() { f(&mut subscriber.callback) } else { true });
+    crate::impl_fns! {
+        pub(crate) fn remove(&self, emitter: &EmitterKey) -> Vec<Callback> => { let subscribers = self.0.borrow_mut().subscribers.remove(emitter); subscribers .flatten() .map(|s| s.into_values().filter(|sub| sub.active.get()).map(|sub| sub.callback).collect()) .unwrap_or_default() };
+        pub(crate) fn retain(&self, emitter: &EmitterKey, mut f: impl FnMut(&mut Callback) -> bool) => { let Some(subscribers) = ({ let mut lock = self.0.borrow_mut(); let taken = lock.subscribers.get_mut(emitter).and_then(Option::take); if taken.is_some() { lock.dispatching.push(emitter.clone()); } taken }) else { return; }; let mut dispatch = Dispatch { set: &self.0, emitter, subscribers }; dispatch .subscribers .retain(|_, subscriber| if subscriber.active.get() { f(&mut subscriber.callback) } else { true }); };
     }
 
     #[cfg(test)]
@@ -181,19 +155,9 @@ mod tests {
     use super::{SubscriberSet, Subscription};
     use std::cell::RefCell;
 
-    fn add(set: &SubscriberSet<u8, u32>, val: u32) -> Subscription {
-        let (sub, activate) = set.insert(0, val);
-        activate();
-        sub
-    }
-
-    fn values(set: &SubscriberSet<u8, u32>) -> Vec<u32> {
-        let mut out = Vec::new();
-        set.retain(&0, |v| {
-            out.push(*v);
-            true
-        });
-        out
+    crate::impl_fns! {
+        fn add(set: &SubscriberSet<u8, u32>, val: u32) -> Subscription => { let (sub, activate) = set.insert(0, val); activate(); sub };
+        fn values(set: &SubscriberSet<u8, u32>) -> Vec<u32> => { let mut out = Vec::new(); set.retain(&0, |v| { out.push(*v); true }); out };
     }
 
     #[test]

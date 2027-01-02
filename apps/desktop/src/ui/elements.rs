@@ -113,36 +113,10 @@ pub fn rich(t: &Theme, s: TypeStep, color: Hsla, content: &str) -> Div {
         .child(folo_ui::StyledText::new(out).with_runs(runs))
 }
 
-/// Metadata line: fixed `lead` + optional `tag`, followed by ellipsized `" · "`-joined `rest`.
-pub fn meta_row(
-    size: TypeStep,
-    color: Hsla,
-    lead: impl Into<SharedString>,
-    tag: Option<folo_ui::Stateful<Div>>,
-    rest: &[String],
-) -> Div {
-    let rest: Vec<&str> = rest.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
-    div()
-        .w_full()
-        .row()
-        .gap(px(4.))
-        .min_w_0()
-        .child(text(size, color).flex_none().nw().child(lead.into()))
-        .children(tag)
-        .child_if(!rest.is_empty(), || {
-            text(size, color).grow().ml(px(-4.)).ellipsis().child(format!(" · {}", rest.join(" · ")))
-        })
-}
-
-fn path_lines(path: &str, width: f32, mut width_of: impl FnMut(&str) -> f32) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for seg in path.split_inclusive(['\\', '/']) {
-        match lines.last_mut() {
-            Some(line) if width_of(&format!("{line}{seg}")) <= width => line.push_str(seg),
-            _ => lines.push(seg.to_string()),
-        }
-    }
-    lines
+crate::impl_fns! {
+    /// Metadata line: fixed `lead` + optional `tag`, followed by ellipsized `" · "`-joined `rest`.
+    pub fn meta_row(size: TypeStep, color: Hsla, lead: impl Into<SharedString>, tag: Option<folo_ui::Stateful<Div>>, rest: &[String],) -> Div => { let rest: Vec<&str> = rest.iter().map(String::as_str).filter(|s| !s.is_empty()).collect(); div() .w_full() .row() .gap(px(4.)) .min_w_0() .child(text(size, color).flex_none().nw().child(lead.into())) .children(tag) .child_if(!rest.is_empty(), || { text(size, color).grow().ml(px(-4.)).ellipsis().child(format!(" · {}", rest.join(" · "))) }) };
+    fn path_lines(path: &str, width: f32, mut width_of: impl FnMut(&str) -> f32) -> Vec<String> => { let mut lines: Vec<String> = Vec::new(); for seg in path.split_inclusive(['\\', '/']) { match lines.last_mut() { Some(line) if width_of(&format!("{line}{seg}")) <= width => line.push_str(seg), _ => lines.push(seg.to_string()), } } lines };
 }
 
 pub fn duration_metric(t: &Theme, secs: Option<f64>, s: TypeStep, unit_step: TypeStep) -> Div {
@@ -188,16 +162,8 @@ pub fn chart_section(
     )
 }
 
-fn pulse_opacity(el: Div, id: String, ms: u64, curve: impl Fn(f32) -> f32 + 'static) -> AnyElement {
-    if reduce_motion() {
-        return el.any();
-    }
-    el.with_opacity_animation(
-        folo_ui::ElementId::Name(id.into()),
-        Animation::new(Duration::from_millis(ms)).repeat(),
-        curve,
-    )
-    .any()
+crate::impl_fns! {
+    fn pulse_opacity(el: Div, id: String, ms: u64, curve: impl Fn(f32) -> f32 + 'static) -> AnyElement => { if reduce_motion() { return el.any(); } el.with_opacity_animation( folo_ui::ElementId::Name(id.into()), Animation::new(Duration::from_millis(ms)).repeat(), curve, ) .any() };
 }
 
 /// A placeholder whose icon reflects a warning, an error or another status.

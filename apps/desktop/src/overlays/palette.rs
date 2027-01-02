@@ -19,26 +19,9 @@ enum Target {
 
 impl Target {
     // Build navigation and entity callbacks only for the rows that made the result list.
-    fn into_action(self) -> Action {
-        match self {
-            Self::Command(f) => f,
-            Self::Navigate(route) => act(move |app, w, cx| app.navigate(route.clone(), w, cx)),
-            Self::StopRun(id) => act(move |app, w, cx| {
-                app.ask_stop(id.clone(), w, cx);
-                cx.notify();
-            }),
-            Self::Theme(id) => act(move |app, _, cx| app.pick_theme(&id, cx)),
-        }
-    }
-
-    fn matches(&self, target: &PaletteTarget) -> bool {
-        match (self, target) {
-            (Self::Navigate(a), PaletteTarget::Route(b)) => a == b,
-            (Self::StopRun(a), PaletteTarget::StopRun(b)) => a == b,
-            (Self::Theme(a), PaletteTarget::Theme(b)) => a == b,
-            (Self::Command(_), PaletteTarget::Command) => true,
-            _ => false,
-        }
+    crate::impl_fns! {
+        fn into_action(self) -> Action => match self { Self::Command(f) => f, Self::Navigate(route) => act(move |app, w, cx| app.navigate(route.clone(), w, cx)), Self::StopRun(id) => act(move |app, w, cx| { app.ask_stop(id.clone(), w, cx); cx.notify(); }), Self::Theme(id) => act(move |app, _, cx| app.pick_theme(&id, cx)), };
+        fn as_palette_target(&self) -> PaletteTarget => match self { Self::Command(_) => PaletteTarget::Command, Self::Navigate(r) => PaletteTarget::Route(r.clone()), Self::StopRun(id) => PaletteTarget::StopRun(id.clone()), Self::Theme(id) => PaletteTarget::Theme(id.clone()), };
     }
 }
 
@@ -53,51 +36,19 @@ pub struct PaletteItem {
 }
 
 impl PaletteItem {
-    fn new(
-        group: &'static str,
-        icon: &'static str,
-        title: impl Into<String>,
-        detail: impl Into<String>,
-        keys: &'static [&'static str],
-        target: Target,
-    ) -> Self {
-        Self { group, icon, title: title.into(), detail: detail.into(), keys, target }
-    }
-
-    fn matches_row(&self, row: &PaletteRow) -> bool {
-        self.group == row.group && self.title == row.title && self.target.matches(&row.target)
-    }
-
-    fn row(&self) -> PaletteRow {
-        let target = match &self.target {
-            Target::Command(_) => PaletteTarget::Command,
-            Target::Navigate(route) => PaletteTarget::Route(route.clone()),
-            Target::StopRun(id) => PaletteTarget::StopRun(id.clone()),
-            Target::Theme(id) => PaletteTarget::Theme(id.clone()),
-        };
-        PaletteRow { group: self.group, title: self.title.clone(), target }
+    crate::impl_fns! {
+        fn new(group: &'static str, icon: &'static str, title: impl Into<String>, detail: impl Into<String>, keys: &'static [&'static str], target: Target) -> Self => Self { group, icon, title: title.into(), detail: detail.into(), keys, target };
+        fn matches_row(&self, row: &PaletteRow) -> bool => self.group == row.group && self.title == row.title && self.target.as_palette_target() == row.target;
+        fn row(&self) -> PaletteRow => PaletteRow { group: self.group, title: self.title.clone(), target: self.target.as_palette_target() };
     }
 }
 
 const BROWSE_LIMIT: usize = 48;
 const SEARCH_LIMIT: usize = 40;
 
-/// Subsequence score for an already lowercased query. Adjacent characters score higher.
-fn fuzzy(q: &str, s: &str) -> Option<i32> {
-    if q.is_empty() {
-        return Some(0);
-    }
-    let s = s.to_lowercase();
-    if let Some(pos) = s.find(q) {
-        return Some(if pos == 0 { 1200 } else { 1000 - s[..pos].chars().count() as i32 * 2 });
-    }
-    let (mut score, mut previous_end, mut it) = (0, None, s.char_indices());
-    for qc in q.chars() {
-        let (i, c) = it.find(|&(_, c)| c == qc)?;
-        score += if previous_end == Some(i) { 8 } else { 1 };
-        previous_end = Some(i + c.len_utf8());
-    }
-    Some(score)
+crate::impl_fns! {
+    /// Subsequence score for an already lowercased query. Adjacent characters score higher.
+    fn fuzzy(q: &str, s: &str) -> Option<i32> => { if q.is_empty() { return Some(0); } let s = s.to_lowercase(); if let Some(pos) = s.find(q) { return Some(if pos == 0 { 1200 } else { 1000 - s[..pos].chars().count() as i32 * 2 }); } let (mut score, mut previous_end, mut it) = (0, None, s.char_indices()); for qc in q.chars() { let (i, c) = it.find(|&(_, c)| c == qc)?; score += if previous_end == Some(i) { 8 } else { 1 }; previous_end = Some(i + c.len_utf8()); } Some(score) };
 }
 
 /// Keep the strongest matches in each search, with title/group matches before detail-only hits.
@@ -150,16 +101,8 @@ fn rank(q: &str, items: Vec<PaletteItem>) -> Vec<PaletteItem> {
 
 const PALETTE_PAGE_STEP: usize = 8;
 
-fn jump_palette(p: &mut crate::app::Palette, row_child: &[usize], n: usize, target: usize) {
-    if n == 0 {
-        return;
-    }
-    let prev = p.selected.min(n - 1);
-    p.selected = target.min(n - 1);
-    if let Some(&ix) = row_child.get(p.selected) {
-        let first_in_group = ix > 0 && (p.selected == 0 || row_child[p.selected - 1] + 1 != ix);
-        p.scroll.scroll_to_item(if p.selected <= prev && first_in_group { ix - 1 } else { ix });
-    }
+crate::impl_fns! {
+    fn jump_palette(p: &mut crate::app::Palette, row_child: &[usize], n: usize, target: usize) => { if n == 0 { return; } let prev = p.selected.min(n - 1); p.selected = target.min(n - 1); if let Some(&ix) = row_child.get(p.selected) { let first_in_group = ix > 0 && (p.selected == 0 || row_child[p.selected - 1] + 1 != ix); p.scroll.scroll_to_item(if p.selected <= prev && first_in_group { ix - 1 } else { ix }); } };
 }
 
 impl FoloApp {
@@ -674,32 +617,22 @@ mod tests {
     }
 
     #[test]
-    fn mixed_width_search_rewards_adjacent_characters_instead_of_byte_offsets() {
-        let hits = rank("A你B", vec![item("Models", "axy你-b"), item("Models", "a你-b")]);
-        assert_eq!(hits[0].title, "a你-b");
+    fn fuzzy_rank_multibyte_cutoff_and_group_ordering() {
+        assert_eq!(rank("A你B", vec![item("Models", "axy你-b"), item("Models", "a你-b")])[0].title, "a你-b");
         assert_eq!(fuzzy("cat", "猫cat"), fuzzy("cat", "xcat"));
-    }
-
-    #[test]
-    fn search_preserves_listing_order_at_the_cutoff_and_finds_late_matches() {
-        let mut entries: Vec<_> = (0..100).map(|i| item("Models", &format!("x-net-{i}"))).collect();
-        entries.push(item("Models", "net-latest"));
-        let hits = rank("NET", entries);
-        assert_eq!(hits.len(), 40);
-        assert_eq!(hits[0].title, "net-latest");
-        for (i, it) in hits[1..].iter().enumerate() {
-            assert_eq!(it.title, format!("x-net-{i}"));
-        }
-    }
-
-    #[test]
-    fn fuzzy_and_rank_group_order_cut_and_detail_matching() {
         assert!(fuzzy("run", "Runs").unwrap() > fuzzy("run", "shapes-n-run").unwrap());
         assert!(
             fuzzy("shn", "shapes-n").is_some()
                 && fuzzy("zzz", "shapes").is_none()
                 && fuzzy("", "x") == Some(0)
         );
+
+        let mut entries: Vec<_> = (0..100).map(|i| item("Models", &format!("x-net-{i}"))).collect();
+        entries.push(item("Models", "net-latest"));
+        let hits = rank("NET", entries);
+        assert!(hits.len() == 40 && hits[0].title == "net-latest");
+        assert!(hits[1..].iter().enumerate().all(|(i, it)| it.title == format!("x-net-{i}")));
+
         let mut items = vec![item("Actions", "New training run"), item("Go to", "Runs"), item("Runs", "a")];
         items.extend((0..39).map(|n| item("Runs", &format!("experiment-with-a-very-long-name-{n:03}"))));
         let ranked = rank("run", items);
@@ -831,18 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_tracks_the_same_run_when_matching_names_reorder() {
-        let (mut h, orig) = open_same_name_runs(2);
-        h.press_settle("down");
-        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (2, 1));
-        h.notify_settle(|app, _| app.run_list_mut().swap(0, 1));
-        h.check_eq(|app| app.pal().selected, 0);
-        h.press("enter");
-        h.check_eq(|app| app.route.clone(), Route::Run(orig[1].id.clone()));
-    }
-
-    #[test]
-    fn palette_clamps_after_shrink_and_empty_and_tracks_renames_and_targets() {
+    fn palette_selection_tracking_reordering_clamping_and_browse_limit_search() {
         let row = |group, title: &str, target| PaletteRow { group, title: title.into(), target };
         assert!(row("Runs", "old", PaletteTarget::Route(Route::Run("r1".into()))).same_target(&row(
             "Details",
@@ -865,22 +787,25 @@ mod tests {
             PaletteTarget::Command
         )));
 
-        let (mut h, runs_orig) = open_same_name_runs(3);
-        let b_id = runs_orig[1].id.clone();
+        let (mut h, orig) = open_same_name_runs(2);
         h.press_settle("down");
-        h.press_settle("down");
-        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (3, 2));
-        // Tail item removed: p.selected must clamp to 1 (run B), then still track run B across a swap.
-        h.notify_settle(|app, _| {
-            app.run_list_mut().pop();
-        });
         h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (2, 1));
         h.notify_settle(|app, _| app.run_list_mut().swap(0, 1));
         h.check_eq(|app| app.pal().selected, 0);
-        // Renaming in place keeps selection on run B.
+        h.press("enter");
+        h.check_eq(|app| app.route.clone(), Route::Run(orig[1].id.clone()));
+
+        let (mut h, runs_orig) = open_same_name_runs(3);
+        let b_id = runs_orig[1].id.clone();
+        h.press_all(&["down", "down"]);
+        h.settle();
+        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (3, 2));
+        h.notify_settle(|app, _| _ = app.run_list_mut().pop());
+        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (2, 1));
+        h.notify_settle(|app, _| app.run_list_mut().swap(0, 1));
+        h.check_eq(|app| app.pal().selected, 0);
         h.notify_settle(|app, _| app.run_list_mut()[0].name = "evening-orchard-renamed".into());
         h.check_eq(|app| app.pal().selected, 0);
-        // Emptying matches clamps p.selected to 0 so repopulation does not jump to an old index.
         h.notify_settle(|app, _| app.run_list_mut().clear());
         h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (0, 0));
         h.notify_settle(|app, _| app.store.runs = Load::Ready(runs_orig.clone()));
@@ -888,10 +813,7 @@ mod tests {
         h.press_settle("down");
         h.press("enter");
         h.check_eq(|app| app.route.clone(), Route::Run(b_id));
-    }
 
-    #[test]
-    fn keyboard_search_opens_a_run_beyond_the_browse_limit() {
         let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Settings);
         h.settle();
         let id = h.drive(|app, _, _| {
@@ -900,8 +822,7 @@ mod tests {
             let mut rows = (0..60)
                 .map(|i| {
                     let mut r = last.clone();
-                    r.id = format!("run-test-{i}");
-                    r.name = format!("trial-{i}");
+                    (r.id, r.name) = (format!("run-test-{i}"), format!("trial-{i}"));
                     r
                 })
                 .collect::<Vec<_>>();
@@ -912,12 +833,12 @@ mod tests {
         });
         h.press_settle("ctrl-k");
         h.check(|app| {
-            let rows = &app.palette.as_ref().unwrap().shown;
+            let rows = &app.pal().shown;
             rows.len() == 48 && !rows.iter().any(|row| row.title == "orchard-canopy")
         });
-        h.set_input(|app| app.palette.as_ref().unwrap().input.clone(), "  ORCHARD  ");
+        h.set_input(|app| app.pal().input.clone(), "  ORCHARD  ");
         h.settle();
-        h.check(|app| app.palette.as_ref().unwrap().shown[0].title == "orchard-canopy");
+        h.check(|app| app.pal().shown[0].title == "orchard-canopy");
         h.press("enter");
         h.check_eq(|app| app.route.clone(), Route::Run(id));
     }

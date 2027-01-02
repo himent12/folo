@@ -110,16 +110,8 @@ impl FoloApp {
         self.refresh_play_inference(cx);
     }
 
-    pub fn set_play_class_conf(&mut self, class_id: u32, conf: f32, cx: &mut Cx<'_>) {
-        self.play_thresholds.model_classes.remove(&class_id);
-        let val = round_conf(conf);
-        self.mutate_per_class(cx, |map| {
-            if map.get(&class_id).is_some_and(|&v| (v - val).abs() <= 1e-6) {
-                return false;
-            }
-            map.insert(class_id, val);
-            true
-        });
+    crate::impl_fns! {
+        pub fn set_play_class_conf(&mut self, class_id: u32, conf: f32, cx: &mut Cx<'_>) => { self.play_thresholds.model_classes.remove(&class_id); let val = round_conf(conf); self.mutate_per_class(cx, |map| { if map.get(&class_id).is_some_and(|&v| (v - val).abs() <= 1e-6) { return false; } map.insert(class_id, val); true }); };
     }
 
     pub fn apply_play_thresholds_json(&mut self, raw: &str, cx: &mut Cx<'_>) -> bool {
@@ -330,11 +322,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn copy_model_calibration_json(&mut self, model_id: &str, cx: &mut Cx<'_>) {
-        let Some(cal) = self.useful_model_calibration(model_id) else { return };
-        let classes = self.store.model(model_id).map(|m| m.classes.as_slice()).unwrap_or(&[]);
-        let note = threshold_summary(cal.global.best_conf, calibrated_classes(&cal).count());
-        let res = export_calibration_json(&cal, classes).map(|json| (json, note));
-        self.copy_json_toast(res, "Copied calibrated thresholds JSON", "Threshold copy failed", cx);
+    crate::impl_fns! {
+        pub fn copy_model_calibration_json(&mut self, model_id: &str, cx: &mut Cx<'_>) => { let Some(cal) = self.useful_model_calibration(model_id) else { return }; let classes = self.store.model(model_id).map(|m| m.classes.as_slice()).unwrap_or(&[]); let note = threshold_summary(cal.global.best_conf, calibrated_classes(&cal).count()); let res = export_calibration_json(&cal, classes).map(|json| (json, note)); self.copy_json_toast(res, "Copied calibrated thresholds JSON", "Threshold copy failed", cx); };
     }
 }

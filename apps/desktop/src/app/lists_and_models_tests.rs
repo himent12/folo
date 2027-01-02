@@ -39,20 +39,9 @@ fn playground_on_best(h: &mut AppHarness) -> (String, String, String) {
     });
     (first, run, next)
 }
-fn play_state(t: &FoloApp, title: &str) -> (Option<String>, Option<String>, Option<String>, bool, usize) {
-    (
-        t.play_model.clone(),
-        t.play_shown_model().map(|m| m.id.clone()),
-        t.play_pred.ready().map(|p| p.model_id.clone()),
-        t.play_pred_pending || t.play_pred_dim,
-        t.toast_count(title),
-    )
-}
-fn assert_clear_btn(h: &mut AppHarness, prefix: &str, btn: &str, input: fn(&FoloApp) -> Entity<TextInput>) {
-    h.assert_keys(&[btn]);
-    assert!(h.keys_with(prefix).is_empty());
-    h.activate_enter(btn);
-    assert!(h.text_of(input).is_empty() && h.is_input_focused(input));
+crate::impl_fns! {
+    fn play_state(t: &FoloApp, title: &str) -> (Option<String>, Option<String>, Option<String>, bool, usize) => ( t.play_model.clone(), t.play_shown_model().map(|m| m.id.clone()), t.play_pred.ready().map(|p| p.model_id.clone()), t.play_pred_pending || t.play_pred_dim, t.toast_count(title), );
+    fn assert_clear_btn(h: &mut AppHarness, prefix: &str, btn: &str, input: fn(&FoloApp) -> Entity<TextInput>) => { h.assert_keys(&[btn]); assert!(h.keys_with(prefix).is_empty()); h.activate_enter(btn); assert!(h.text_of(input).is_empty() && h.is_input_focused(input)); };
 }
 
 #[test]
@@ -276,24 +265,24 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
 }
 
 #[test]
-fn run_trends_load_on_reveal_and_offscreen_rows_stay_navigable() {
+fn tables_keyboard_nav_trends_live_filters_compare_and_model_classes() {
+    // Offscreen run rows load trends on reveal and stay navigable.
     let mut h = AppHarness::open_at(1280., 410.);
     h.settle();
     let last = h.upd(|t| {
         let queued = t.run_list().iter().find(|r| r.status == RunStatus::Queued).unwrap();
-        let mut rows = (0..80)
+        let mut rows: Vec<_> = (0..80)
             .map(|i| {
                 let mut r = queued.clone();
                 r.id = format!("queued-{i}");
                 r
             })
-            .collect::<Vec<_>>();
+            .collect();
         let done =
             t.run_list().iter().find(|r| r.status == RunStatus::Completed && r.epoch > 0).unwrap().clone();
         let id = done.id.clone();
         rows.push(done);
-        t.runs_sort = None;
-        t.store.runs = Load::Ready(rows);
+        (t.runs_sort, t.store.runs) = (None, Load::Ready(rows));
         t.store.run_data.remove(&id);
         id
     });
@@ -307,10 +296,8 @@ fn run_trends_load_on_reveal_and_offscreen_rows_stay_navigable() {
     h.check(|t| t.page_scroll_y() > 0. && t.store.run_data.get(&last).and_then(Load::ready).is_some());
     h.press_settle("enter");
     h.check(|t| matches!(&t.route, Route::Run(id) if id == &last));
-}
 
-#[test]
-fn compare_receives_only_the_models_that_matched_the_class_search() {
+    // Models compare receives only the models that matched the class search.
     let mut h = AppHarness::keys_on(1280., 800., crate::theme::Mode::Dark, Route::Models);
     h.settle();
     let wanted = h.read(|t| t.model_list().iter().rev().take(2).map(|m| m.id.clone()).collect::<Vec<_>>());
@@ -320,8 +307,7 @@ fn compare_receives_only_the_models_that_matched_the_class_search() {
         }
         t.set_text(&t.model_search, "Orchard-Grading", cx);
     });
-    let mounted = h.keys_with("model-row-").into_iter().filter(|key| h.is_mounted(key)).collect::<Vec<_>>();
-    assert_eq!(mounted.len(), 2);
+    assert_eq!(h.keys_with("model-row-").into_iter().filter(|k| h.is_mounted(k)).count(), 2);
     for id in &wanted {
         h.assert_mounted(&[&format!("model-row-{id}")]);
     }
@@ -331,10 +317,8 @@ fn compare_receives_only_the_models_that_matched_the_class_search() {
             && t.model_compare.ids.len() == 2
             && wanted.iter().all(|id| t.model_compare.ids.contains(id))
     });
-}
 
-#[test]
-fn tables_keyboard_nav_live_filters_and_model_classes() {
+    // Runs & Models table keyboard nav, live filters, and model class list.
     let mut h = AppHarness::at_on(1280., 260., Route::Runs);
     let run_ids: Vec<_> = h.read(|t| t.run_list().iter().map(|r| r.id.clone()).collect());
     assert!(run_ids.len() >= 2);

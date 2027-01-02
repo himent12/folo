@@ -31,50 +31,9 @@ crate::impl_fns! {
     fn last_x(series: &[Series]) -> f32 => series.iter().filter_map(|s| s.points.last().map(|p| p.0)).fold(f32::NEG_INFINITY, f32::max);
     fn clamp_in(v: Pixels, lo: Pixels, hi: Pixels) -> Pixels => v.min(hi).max(lo);
     fn spans_overlap(ax: Pixels, aw: Pixels, bx: Pixels, bw: Pixels, pad: Pixels) -> bool => ax < bx + bw + pad && bx < ax + aw + pad;
-}
-
-fn base_domain(data: [f32; 4], x_range: Option<(f32, f32)>) -> [f32; 4] {
-    let [mut x0, mut x1, mut y0, mut y1] = data;
-    if !y0.is_finite() {
-        (x0, x1, y0, y1) = (0.0, 1.0, 0.0, 1.0);
-    }
-    if let Some((a, b)) = x_range.filter(|(a, b)| a.is_finite() && b.is_finite()) {
-        (x0, x1) = (a, b);
-    }
-    [x0, x1, y0, y1]
-}
-
-pub(super) fn stroke_path(window: &mut Window, pts: &[Point<Pixels>], width: f32, color: Hsla, dash: &[f32]) {
-    if pts.len() < 2 {
-        return;
-    }
-    let mut b = PathBuilder::stroke(px(width));
-    if !dash.is_empty() {
-        let d: Vec<Pixels> = dash.iter().map(|v| px(*v)).collect();
-        b = b.dash_array(&d);
-    }
-    b.move_to(pts[0]);
-    for p in &pts[1..] {
-        b.line_to(*p);
-    }
-    if let Ok(path) = b.build() {
-        window.paint_path(path, color);
-    }
-}
-
-pub(super) fn fill_area(
-    window: &mut Window,
-    pts: &[Point<Pixels>],
-    bottom: Pixels,
-    color: Hsla,
-    top_opacity: f32,
-) {
-    let grad = linear_gradient(
-        180.,
-        linear_color_stop(alpha(color, top_opacity), 0.),
-        linear_color_stop(alpha(color, 0.), 1.),
-    );
-    window.paint_area(pts, bottom, grad);
+    fn base_domain(data: [f32; 4], x_range: Option<(f32, f32)>) -> [f32; 4] => { let [mut x0, mut x1, mut y0, mut y1] = data; if !y0.is_finite() { (x0, x1, y0, y1) = (0.0, 1.0, 0.0, 1.0); }; if let Some((a, b)) = x_range.filter(|(a, b)| a.is_finite() && b.is_finite()) { (x0, x1) = (a, b); } [x0, x1, y0, y1] };
+    pub(super) fn stroke_path(window: &mut Window, pts: &[Point<Pixels>], width: f32, color: Hsla, dash: &[f32]) => { if pts.len() < 2 { return; } let mut b = PathBuilder::stroke(px(width)); if !dash.is_empty() { let d: Vec<Pixels> = dash.iter().map(|v| px(*v)).collect(); b = b.dash_array(&d); } b.move_to(pts[0]); for p in &pts[1..] { b.line_to(*p); }; if let Ok(path) = b.build() { window.paint_path(path, color); } };
+    pub(super) fn fill_area(window: &mut Window, pts: &[Point<Pixels>], bottom: Pixels, color: Hsla, top_opacity: f32,) => { let grad = linear_gradient( 180., linear_color_stop(alpha(color, top_opacity), 0.), linear_color_stop(alpha(color, 0.), 1.), ); window.paint_area(pts, bottom, grad); };
 }
 
 pub fn line_chart(t: &Theme, mut spec: LineChart) -> AnyElement {

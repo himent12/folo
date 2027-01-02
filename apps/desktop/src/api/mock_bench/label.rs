@@ -28,35 +28,8 @@ crate::impl_fns! {
     fn new_label_image(id: String, file: String) -> LabelImage => LabelImage { id, file, width: 640, height: 480, status: LabelImageStatus::Pending, boxes: Vec::new(), source: None, error: None, reviewed: false, provenance: None };
     fn push_log(logs: &mut HashMap<String, Vec<LogLine>>, id: &str, now: i64, message: String) => logs.entry(id.into()).or_default().push(LogLine { t: time::format(now), level: LogLevel::Info, message });
     fn no_image(id: &str) -> ApiError => err("image_not_found", format!("No image {id}"));
-}
-
-fn sync_counts(d: &mut MockBenchData, job_id: &str) {
-    if let Some(imgs) = d.label_images.get(job_id) {
-        let mut c = LabelCounts { images: imgs.len() as u64, ..Default::default() };
-        for m in imgs {
-            match m.image.status {
-                LabelImageStatus::Pending | LabelImageStatus::Labeling => c.pending += 1,
-                LabelImageStatus::Labeled => {
-                    c.labeled += 1;
-                    c.boxes += m.image.boxes.len() as u64;
-                }
-                LabelImageStatus::Failed => c.failed += 1,
-            }
-        }
-        if let Some(job) = d.jobs.iter_mut().find(|j| j.id == job_id) {
-            job.counts = c;
-        }
-    }
-}
-
-fn editable_image_pos(imgs: Option<&[MockLabelImage]>, image_id: &str) -> ApiResult<usize> {
-    let imgs = imgs.ok_or_else(|| no_image(image_id))?;
-    let pos = imgs.iter().position(|m| m.image.id == image_id).ok_or_else(|| no_image(image_id))?;
-    ensure!(
-        imgs[pos].image.status != LabelImageStatus::Labeling,
-        err("label_job_active", "The agent is labeling this image right now.")
-    );
-    Ok(pos)
+    fn sync_counts(d: &mut MockBenchData, job_id: &str) => if let Some(imgs) = d.label_images.get(job_id) { let mut c = LabelCounts { images: imgs.len() as u64, ..Default::default() }; for m in imgs { match m.image.status { LabelImageStatus::Pending | LabelImageStatus::Labeling => c.pending += 1, LabelImageStatus::Labeled => { c.labeled += 1; c.boxes += m.image.boxes.len() as u64; } LabelImageStatus::Failed => c.failed += 1, } }; if let Some(job) = d.jobs.iter_mut().find(|j| j.id == job_id) { job.counts = c; } };
+    fn editable_image_pos(imgs: Option<&[MockLabelImage]>, image_id: &str) -> ApiResult<usize> => { let imgs = imgs.ok_or_else(|| no_image(image_id))?; let pos = imgs.iter().position(|m| m.image.id == image_id).ok_or_else(|| no_image(image_id))?; ensure!( imgs[pos].image.status != LabelImageStatus::Labeling, err("label_job_active", "The agent is labeling this image right now.") ); Ok(pos) };
 }
 
 pub(super) fn seed_job_images(
@@ -185,19 +158,8 @@ impl MockBench {
         })
     }
 
-    pub fn delete_label_job(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
-        self.with(ctx, |d, _, _| {
-            let idx = find_job_idx(&d.jobs, id)?;
-            ensure!(
-                !d.jobs[idx].status.is_active(),
-                err("label_job_active", "Stop the active agent run first.")
-            );
-            d.jobs.remove(idx);
-            d.label_images.remove(id);
-            d.label_img_seq.remove(id);
-            d.label_logs.remove(id);
-            Ok(())
-        })
+    crate::impl_fns! {
+        pub fn delete_label_job(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> => self.with(ctx, |d, _, _| { let idx = find_job_idx(&d.jobs, id)?; ensure!( !d.jobs[idx].status.is_active(), err("label_job_active", "Stop the active agent run first.") ); d.jobs.remove(idx); d.label_images.remove(id); d.label_img_seq.remove(id); d.label_logs.remove(id); Ok(()) });
     }
 
     pub fn import_label_images(
@@ -232,39 +194,9 @@ impl MockBench {
         })
     }
 
-    pub fn label_images(
-        &self,
-        id: &str,
-        offset: u32,
-        limit: u32,
-        ctx: BenchCtx<'_>,
-    ) -> ApiResult<LabelImagePage> {
-        self.with(ctx, |d, _, _| {
-            let _ = find_job(&d.jobs, id)?;
-            let imgs = d.label_images.get(id).map(Vec::as_slice).unwrap_or(&[]);
-            let lim = if limit == 0 { 100 } else { limit.min(1000) } as usize;
-            let images = imgs.iter().skip(offset as usize).take(lim).map(|m| m.image.clone()).collect();
-            Ok(LabelImagePage { total: imgs.len() as u64, images })
-        })
-    }
-
-    pub fn label_image_pixels(
-        &self,
-        job_id: &str,
-        image_id: &str,
-        thumb: Option<u32>,
-        ctx: BenchCtx<'_>,
-    ) -> ApiResult<ImageData> {
-        let src = self.with(ctx, |d, _, _| {
-            let _ = find_job(&d.jobs, job_id)?;
-            d.label_images
-                .get(job_id)
-                .and_then(|imgs| imgs.iter().find(|m| m.image.id == image_id))
-                .cloned()
-                .ok_or_else(|| no_image(image_id))
-        })?;
-        let (w, h, _) = thumb_size(src.image.width, src.image.height, thumb);
-        Ok(ImageData::Rgba { width: w, height: h, pixels: src.scene().render(w, h) })
+    crate::impl_fns! {
+        pub fn label_images(&self, id: &str, offset: u32, limit: u32, ctx: BenchCtx<'_>,) -> ApiResult<LabelImagePage> => self.with(ctx, |d, _, _| { let _ = find_job(&d.jobs, id)?; let imgs = d.label_images.get(id).map(Vec::as_slice).unwrap_or(&[]); let lim = if limit == 0 { 100 } else { limit.min(1000) } as usize; let images = imgs.iter().skip(offset as usize).take(lim).map(|m| m.image.clone()).collect(); Ok(LabelImagePage { total: imgs.len() as u64, images }) });
+        pub fn label_image_pixels(&self, job_id: &str, image_id: &str, thumb: Option<u32>, ctx: BenchCtx<'_>,) -> ApiResult<ImageData> => { let src = self.with(ctx, |d, _, _| { let _ = find_job(&d.jobs, job_id)?; d.label_images .get(job_id) .and_then(|imgs| imgs.iter().find(|m| m.image.id == image_id)) .cloned() .ok_or_else(|| no_image(image_id)) })?; let (w, h, _) = thumb_size(src.image.width, src.image.height, thumb); Ok(ImageData::Rgba { width: w, height: h, pixels: src.scene().render(w, h) }) };
     }
 
     pub fn update_label_image(
@@ -313,14 +245,8 @@ impl MockBench {
         })
     }
 
-    pub fn delete_label_image(&self, job_id: &str, image_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
-        self.with(ctx, |d, _, _| {
-            let _ = find_job(&d.jobs, job_id)?;
-            let pos = editable_image_pos(d.label_images.get(job_id).map(Vec::as_slice), image_id)?;
-            d.label_images.get_mut(job_id).unwrap().remove(pos);
-            sync_counts(d, job_id);
-            Ok(())
-        })
+    crate::impl_fns! {
+        pub fn delete_label_image(&self, job_id: &str, image_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> => self.with(ctx, |d, _, _| { let _ = find_job(&d.jobs, job_id)?; let pos = editable_image_pos(d.label_images.get(job_id).map(Vec::as_slice), image_id)?; d.label_images.get_mut(job_id).unwrap().remove(pos); sync_counts(d, job_id); Ok(()) });
     }
 
     pub fn start_labeling(&self, id: &str, req: &StartLabeling, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
@@ -397,19 +323,8 @@ impl MockBench {
         })
     }
 
-    pub fn stop_labeling(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
-        self.with(ctx, |d, _, now| {
-            let job = find_job_mut(&mut d.jobs, id)?;
-            ensure!(job.status.is_active(), err("label_job_not_active", "No agent run is active."));
-            job.status = LabelJobStatus::Idle;
-            if let Some(r) = job.run.as_mut() {
-                (r.outcome, r.finished) = (Some(LabelOutcome::Stopped), Some(time::format(now)));
-            }
-            Ok(job.clone())
-        })
-    }
-
     crate::impl_fns! {
+        pub fn stop_labeling(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> => self.with(ctx, |d, _, now| { let job = find_job_mut(&mut d.jobs, id)?; ensure!(job.status.is_active(), err("label_job_not_active", "No agent run is active.")); job.status = LabelJobStatus::Idle; if let Some(r) = job.run.as_mut() { (r.outcome, r.finished) = (Some(LabelOutcome::Stopped), Some(time::format(now))); } Ok(job.clone()) });
         pub fn label_logs(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<RunLogs> => self.with(ctx, |d, _, _| { let _ = find_job(&d.jobs, id)?; let lines = d.label_logs.get(id).cloned().unwrap_or_default(); let total = lines.len() as u64; Ok(RunLogs { lines, total }) });
     }
 

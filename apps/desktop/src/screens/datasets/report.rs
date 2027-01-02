@@ -178,26 +178,9 @@ pub fn build_dataset_health_json(
 }
 
 impl FoloApp {
-    pub fn export_dataset_health_csv(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
-        self.export_dataset_report(
-            ds_id,
-            "csv",
-            "Exported health report CSV",
-            "CSV report export failed",
-            |ds, s, i| Ok(build_dataset_health_csv(ds, s, i)),
-            cx,
-        );
-    }
-
-    pub fn export_dataset_health_json(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
-        self.export_dataset_report(
-            ds_id,
-            "json",
-            "Exported health report JSON",
-            "JSON report export failed",
-            build_dataset_health_json,
-            cx,
-        );
+    crate::impl_fns! {
+        pub fn export_dataset_health_csv(&mut self, ds_id: &str, cx: &mut Cx<'_>) => { self.export_dataset_report( ds_id, "csv", "Exported health report CSV", "CSV report export failed", |ds, s, i| Ok(build_dataset_health_csv(ds, s, i)), cx, ); };
+        pub fn export_dataset_health_json(&mut self, ds_id: &str, cx: &mut Cx<'_>) => { self.export_dataset_report( ds_id, "json", "Exported health report JSON", "JSON report export failed", build_dataset_health_json, cx, ); };
     }
 
     fn export_dataset_report(

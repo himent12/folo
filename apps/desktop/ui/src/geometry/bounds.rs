@@ -39,17 +39,8 @@ impl<T: Sub<Output = T> + Clone + Debug + Default + PartialEq> Bounds<T> {
     crate::impl_fns! {
         /// Constructs a `Bounds` from two corner points: the top left and bottom right corners.
         pub fn from_corners(top_left: Point<T>, bottom_right: Point<T>) -> Self => Bounds { size: size(bottom_right.x - top_left.x.clone(), bottom_right.y - top_left.y.clone()), origin: top_left };
-    }
-
-    /// Constructs a `Bounds` from a corner point and size, placing that corner at `origin`.
-    pub fn from_corner_and_size(corner: Corner, origin: Point<T>, size: Size<T>) -> Bounds<T> {
-        let origin = match corner {
-            Corner::TopLeft => origin,
-            Corner::TopRight => point(origin.x - size.width.clone(), origin.y),
-            Corner::BottomLeft => point(origin.x, origin.y - size.height.clone()),
-            Corner::BottomRight => point(origin.x - size.width.clone(), origin.y - size.height.clone()),
-        };
-        Bounds { origin, size }
+        /// Constructs a `Bounds` from a corner point and size, placing that corner at `origin`.
+        pub fn from_corner_and_size(corner: Corner, origin: Point<T>, size: Size<T>) -> Bounds<T> => { let origin = match corner { Corner::TopLeft => origin, Corner::TopRight => point(origin.x - size.width.clone(), origin.y), Corner::BottomLeft => point(origin.x, origin.y - size.height.clone()), Corner::BottomRight => point(origin.x - size.width.clone(), origin.y - size.height.clone()), }; Bounds { origin, size } };
     }
 }
 
@@ -78,14 +69,9 @@ impl<T: Add<T, Output = T> + Clone + Debug + Default + PartialEq> Bounds<T> {
     pub fn bottom_right(&self) -> Point<T> { Point { x: self.right(), y: self.bottom() } }
     /// Returns the bottom left corner point of the bounds.
     pub fn bottom_left(&self) -> Point<T> { Point { x: self.origin.x.clone(), y: self.bottom() } }
-    /// Returns the requested corner point of the bounds.
-    pub fn corner(&self, corner: Corner) -> Point<T> {
-        match corner {
-            Corner::TopLeft => self.origin.clone(),
-            Corner::TopRight => self.top_right(),
-            Corner::BottomLeft => self.bottom_left(),
-            Corner::BottomRight => self.bottom_right(),
-        }
+    crate::impl_fns! {
+        /// Returns the requested corner point of the bounds.
+        pub fn corner(&self, corner: Corner) -> Point<T> => match corner { Corner::TopLeft => self.origin.clone(), Corner::TopRight => self.top_right(), Corner::BottomLeft => self.bottom_left(), Corner::BottomRight => self.bottom_right(), };
     }
     /// Returns the center point of the bounds.
     pub fn center(&self) -> Point<T> where T: Half {

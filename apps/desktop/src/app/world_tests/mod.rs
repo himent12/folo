@@ -96,49 +96,17 @@ crate::impl_fns! {
     };
     pub(super) fn step_req(action: WorldAction, denoise_steps: Option<u32>, solver: Option<WorldOdeSolver>, format: WorldStepFormat) -> WorldStepRequest =>
         WorldStepRequest { action, steps: 1, denoise_steps, solver, format };
-}
-
-pub(super) fn open_world_spy(amp: bool, tab: WorldTab) -> (Arc<WorldSpyBackend>, AppHarness) {
-    let api = WorldSpyBackend::new(amp);
-    let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
-    h.nav(Route::World);
-    if tab != WorldTab::Playground {
-        h.world_tab(tab);
-    }
-    (api, h)
+    pub(super) fn open_world_spy(amp: bool, tab: WorldTab) -> (Arc<WorldSpyBackend>, AppHarness) => { let api = WorldSpyBackend::new(amp); let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark); h.nav(Route::World); if tab != WorldTab::Playground { h.world_tab(tab); } (api, h) };
 }
 
 impl Backend for WorldSpyBackend {
     delegate_backend_core!(@health @export @cloud @world);
 
-    fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> {
-        self.frame_requests.lock().unwrap().push((id.into(), frame));
-        CallGate::pause_slot(&self.episode_gate);
-        if self.fail_next_episode_frame.swap(false, Ordering::SeqCst) {
-            return Err(ApiError::new("image_not_found", "Frame unavailable"));
-        }
-        self.inner.world_episode_frame(id, episode_id, frame)
-    }
-
-    fn system(&self) -> ApiResult<SystemResponse> {
-        let mut resp = self.inner.system()?;
-        if let Some(caps) = resp.capabilities.as_mut() {
-            caps.amp.available = self.amp_available.load(Ordering::SeqCst);
-        }
-        Ok(resp)
-    }
-    fn world_runs(&self) -> ApiResult<WorldRunList> {
-        self.runs_poll_count.fetch_add(1, Ordering::SeqCst);
-        if self.fail_next_runs.swap(false, Ordering::SeqCst) {
-            return Err(ApiError::new("internal", "Run list temporarily unavailable"));
-        }
-        let snapshot = self.runs_override.lock().unwrap().clone().map_or_else(|| self.inner.world_runs(), Ok);
-        CallGate::pause_slot(&self.runs_gate);
-        snapshot
-    }
-    fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> {
-        self.created_runs.lock().unwrap().push(req.clone());
-        self.inner.world_create_run(req)
+    crate::impl_fns! {
+        fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> => { self.frame_requests.lock().unwrap().push((id.into(), frame)); CallGate::pause_slot(&self.episode_gate); if self.fail_next_episode_frame.swap(false, Ordering::SeqCst) { return Err(ApiError::new("image_not_found", "Frame unavailable")); } self.inner.world_episode_frame(id, episode_id, frame) };
+        fn system(&self) -> ApiResult<SystemResponse> => { let mut resp = self.inner.system()?; if let Some(caps) = resp.capabilities.as_mut() { caps.amp.available = self.amp_available.load(Ordering::SeqCst); } Ok(resp) };
+        fn world_runs(&self) -> ApiResult<WorldRunList> => { self.runs_poll_count.fetch_add(1, Ordering::SeqCst); if self.fail_next_runs.swap(false, Ordering::SeqCst) { return Err(ApiError::new("internal", "Run list temporarily unavailable")); } let snapshot = self.runs_override.lock().unwrap().clone().map_or_else(|| self.inner.world_runs(), Ok); CallGate::pause_slot(&self.runs_gate); snapshot };
+        fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> => { self.created_runs.lock().unwrap().push(req.clone()); self.inner.world_create_run(req) };
     }
     fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> {
         self.metrics_poll_count.fetch_add(1, Ordering::SeqCst);
@@ -154,35 +122,11 @@ impl Backend for WorldSpyBackend {
         }
         self.inner.world_run_metrics(id)
     }
-    fn world_models(&self) -> ApiResult<WorldModelList> {
-        self.models_poll_count.fetch_add(1, Ordering::SeqCst);
-        if let Some(ov) = self.models_override.lock().unwrap().clone() {
-            return Ok(ov);
-        }
-        self.inner.world_models()
-    }
-    fn world_create_session(&self, req: &CreateWorldSession) -> ApiResult<WorldSession> {
-        self.created_session_reqs.lock().unwrap().push(req.clone());
-        CallGate::pause_slot(&self.create_gate);
-        if self.fail_next_create.swap(false, Ordering::SeqCst) {
-            return Err(ApiError::new("session_limit", "Server session pool full"));
-        }
-        let sess = self.inner.world_create_session(req)?;
-        self.created_sessions.lock().unwrap().push(sess.id.clone());
-        Ok(sess)
-    }
-    fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> ApiResult<WorldRolloutResponse> {
-        CallGate::pause_slot(&self.rollout_gate);
-        self.inner.world_rollout_session(id, req)
-    }
-    fn world_session_frame(&self, id: &str, key: &str) -> ApiResult<ImageData> {
-        if self.fail_next_frame.swap(false, Ordering::SeqCst) {
-            return Err(ApiError::new("image_not_found", "Frame evicted"));
-        }
-        self.inner.world_session_frame(id, key)
-    }
-    fn world_delete_session(&self, id: &str) -> ApiResult<()> {
-        self.deleted_sessions.lock().unwrap().push(id.to_string());
-        self.inner.world_delete_session(id)
+    crate::impl_fns! {
+        fn world_models(&self) -> ApiResult<WorldModelList> => { self.models_poll_count.fetch_add(1, Ordering::SeqCst); if let Some(ov) = self.models_override.lock().unwrap().clone() { return Ok(ov); } self.inner.world_models() };
+        fn world_create_session(&self, req: &CreateWorldSession) -> ApiResult<WorldSession> => { self.created_session_reqs.lock().unwrap().push(req.clone()); CallGate::pause_slot(&self.create_gate); if self.fail_next_create.swap(false, Ordering::SeqCst) { return Err(ApiError::new("session_limit", "Server session pool full")); } let sess = self.inner.world_create_session(req)?; self.created_sessions.lock().unwrap().push(sess.id.clone()); Ok(sess) };
+        fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> ApiResult<WorldRolloutResponse> => { CallGate::pause_slot(&self.rollout_gate); self.inner.world_rollout_session(id, req) };
+        fn world_session_frame(&self, id: &str, key: &str) -> ApiResult<ImageData> => { if self.fail_next_frame.swap(false, Ordering::SeqCst) { return Err(ApiError::new("image_not_found", "Frame evicted")); } self.inner.world_session_frame(id, key) };
+        fn world_delete_session(&self, id: &str) -> ApiResult<()> => { self.deleted_sessions.lock().unwrap().push(id.to_string()); self.inner.world_delete_session(id) };
     }
 }

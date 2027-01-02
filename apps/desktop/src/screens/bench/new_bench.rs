@@ -244,20 +244,9 @@ impl FoloApp {
     }
 }
 
-/// Preview caption for a valid generated benchmark specification (proper singular/plural nouns).
-pub(super) fn generated_preview_note(spec: &folo_bench::GeneratedSourceSpec) -> String {
-    let geom = if spec.vary_aspect {
-        format!("up to {} px (varied aspect)", spec.imgsz)
-    } else {
-        format!("{}×{} px", spec.imgsz, spec.imgsz)
-    };
-    format!(
-        "{} deterministic {geom} {} ({}, seed {}), generated on the server with exact boxes.",
-        int(spec.images as u64),
-        if spec.images == 1 { "scene" } else { "scenes" },
-        counted(spec.classes.len() as u64, "class", "classes"),
-        spec.seed,
-    )
+crate::impl_fns! {
+    /// Preview caption for a valid generated benchmark specification (proper singular/plural nouns).
+    pub(super) fn generated_preview_note(spec: &folo_bench::GeneratedSourceSpec) -> String => { let geom = if spec.vary_aspect { format!("up to {} px (varied aspect)", spec.imgsz) } else { format!("{}×{} px", spec.imgsz, spec.imgsz) }; format!( "{} deterministic {geom} {} ({}, seed {}), generated on the server with exact boxes.", int(spec.images as u64), if spec.images == 1 { "scene" } else { "scenes" }, counted(spec.classes.len() as u64, "class", "classes"), spec.seed, ) };
 }
 
 #[cfg(test)]

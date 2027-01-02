@@ -14,23 +14,9 @@ use crate::bench::BenchTab;
 use crate::store::{Load, RunData};
 use crate::theme::Mode;
 
-fn title_band_glyphs(h: &mut AppHarness, min_x: f32, max_x: f32) -> (usize, f32, f32) {
-    let primary = h.theme(|t| t.text_primary);
-    let gs = glyphs_in(h.scene(), |g| {
-        let (x, y, _, _) = rect_of(g.bounds);
-        g.color == primary && (48. ..=105.).contains(&y) && (min_x..=max_x).contains(&x)
-    });
-    let (lo, _) = span(gs.iter().map(|g| sp(g.bounds.origin.x)));
-    let (_, hi) = span(gs.iter().map(|g| sp(g.bounds.right())));
-    (gs.len(), lo, hi)
-}
-fn assert_pagedown_roundtrip(h: &mut AppHarness, key: &str, scroll: fn(&FoloApp) -> (f32, f32)) {
-    h.focus(key);
-    assert!(h.read(|t| scroll(t).0) > 40.);
-    h.key_down("pagedown");
-    assert!(h.read(|t| scroll(t).1) > 40.);
-    h.key_down("pageup");
-    h.check_eq(|t| scroll(t).1, 0.);
+crate::impl_fns! {
+    fn title_band_glyphs(h: &mut AppHarness, min_x: f32, max_x: f32) -> (usize, f32, f32) => { let primary = h.theme(|t| t.text_primary); let gs = glyphs_in(h.scene(), |g| { let (x, y, _, _) = rect_of(g.bounds); g.color == primary && (48. ..=105.).contains(&y) && (min_x..=max_x).contains(&x) }); let (lo, _) = span(gs.iter().map(|g| sp(g.bounds.origin.x))); let (_, hi) = span(gs.iter().map(|g| sp(g.bounds.right()))); (gs.len(), lo, hi) };
+    fn assert_pagedown_roundtrip(h: &mut AppHarness, key: &str, scroll: fn(&FoloApp) -> (f32, f32)) => { h.focus(key); assert!(h.read(|t| scroll(t).0) > 40.); h.key_down("pagedown"); assert!(h.read(|t| scroll(t).1) > 40.); h.key_down("pageup"); h.check_eq(|t| scroll(t).1, 0.); };
 }
 fn assert_reopen_reveals(
     h: &mut AppHarness,
@@ -43,26 +29,8 @@ fn assert_reopen_reveals(
         assert!(is_open(t) && b.top() >= clip.top() && b.bottom() <= clip.bottom());
     });
 }
-fn open_anchored_menu(
-    h: &mut AppHarness,
-    key: &'static str,
-    export: bool,
-    clip_of: fn(&FoloApp) -> (Pixels, Bounds<Pixels>),
-) -> Bounds<Pixels> {
-    h.drive_settle(move |t, w, cx| {
-        let (max_h, b) = clip_of(t);
-        assert!(max_h > px(0.));
-        w.focus(&t.fh(key, cx));
-        if export {
-            t.export_open = true;
-        } else {
-            t.menu_open = Some(key);
-        }
-        t.menu_trigger.set(None);
-        t.menu_typeahead.reset_scroll_anchor();
-        cx.notify();
-        b
-    })
+crate::impl_fns! {
+    fn open_anchored_menu(h: &mut AppHarness, key: &'static str, export: bool, clip_of: fn(&FoloApp) -> (Pixels, Bounds<Pixels>),) -> Bounds<Pixels> => h.drive_settle(move |t, w, cx| { let (max_h, b) = clip_of(t); assert!(max_h > px(0.)); w.focus(&t.fh(key, cx)); if export { t.export_open = true; } else { t.menu_open = Some(key); } t.menu_trigger.set(None); t.menu_typeahead.reset_scroll_anchor(); cx.notify(); b });
 }
 
 #[test]

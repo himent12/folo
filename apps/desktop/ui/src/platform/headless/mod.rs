@@ -59,18 +59,8 @@ pub fn new(
 }
 
 impl HeadlessPlatform {
-    fn notify_windows<C: ?Sized>(
-        &self,
-        slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>,
-        f: impl Fn(&mut Box<C>),
-    ) {
-        let windows = self.windows.borrow().clone();
-        for w in windows {
-            with_slot(&w.callbacks, slot, &f);
-        }
-    }
-
     crate::impl_fns! {
+        fn notify_windows[C: ?Sized](&self, slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>, f: impl Fn(&mut Box<C>),) => { let windows = self.windows.borrow().clone(); for w in windows { with_slot(&w.callbacks, slot, &f); } };
         /// Changes the system's appearance and notifies every window through `on_appearance_changed`.
         pub fn set_appearance(&self, appearance: WindowAppearance) => if self.appearance.replace(appearance) != appearance { self.notify_windows(|c| &mut c.appearance_changed, |f| f()); };
         /// Every window becomes active (or inactive) through `on_active_status_change`.
@@ -101,14 +91,8 @@ impl Platform for HeadlessPlatform {
     fn activate(&self, _: bool) {}
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> { vec![self.display.clone()] }
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> { Some(self.display.clone()) }
-    fn open_window(&self, _: WindowParams) -> Result<Box<dyn PlatformWindow>> {
-        let state = Rc::new(HeadlessWindowState {
-            size: Cell::new(self.size), scale_factor: self.scale_factor,
-            mouse_position: Cell::new(crate::point(crate::px(-10_000.), crate::px(-10_000.))),
-            appearance: self.appearance.clone(), ..Default::default()
-        });
-        self.windows.borrow_mut().push(state.clone());
-        Ok(Box::new(HeadlessWindow { state, display: self.display.clone() }))
+    crate::impl_fns! {
+        fn open_window(&self, _: WindowParams) -> Result<Box<dyn PlatformWindow>> => { let state = Rc::new(HeadlessWindowState { size: Cell::new(self.size), scale_factor: self.scale_factor, mouse_position: Cell::new(crate::point(crate::px(-10_000.), crate::px(-10_000.))), appearance: self.appearance.clone(), ..Default::default() }); self.windows.borrow_mut().push(state.clone()); Ok(Box::new(HeadlessWindow { state, display: self.display.clone() })) };
     }
     fn window_appearance(&self) -> WindowAppearance { self.appearance.get() }
     fn open_url(&self, url: &str) { self.opened.borrow_mut().push(url.to_string()); }
@@ -259,38 +243,10 @@ impl HeadlessDispatcher {
         pub fn is_idle(&self) -> bool => { let s = self.shared.state.lock(); s.foreground.is_empty() && s.outstanding == 0 && !s.has_due() };
         /// When the next timer is due, if one is pending.
         pub fn next_timer(&self) -> Option<Instant> => self.shared.state.lock().delayed.iter().map(|(d, _)| *d).min();
-    }
-
-    /// `run_until_idle`, returning once at most `held` background jobs remain outstanding.
-    pub fn run_until_held(&self, held: usize) -> bool {
-        let timeout = *self.idle_timeout.lock();
-        self.pump(timeout, |s, ran, timed_out| {
-            if s.outstanding <= held {
-                Some(ran)
-            } else if timed_out && s.foreground.is_empty() {
-                let n = s.outstanding;
-                MutexGuard::unlocked(s, || {
-                    panic!("run_until_idle: {n} background job(s) still running after {timeout:?}")
-                });
-                unreachable!()
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Pumps queued foreground work and due timers, waiting up to `timeout` for dispatcher progress.
-    pub fn pump_progress(&self, timeout: Duration) -> bool {
-        let start = self.shared.state.lock().completed;
-        self.pump(timeout, |s, ran, timed_out| {
-            if ran || s.completed != start {
-                Some(true)
-            } else if s.outstanding == 0 || (timed_out && s.foreground.is_empty() && !s.has_due()) {
-                Some(false)
-            } else {
-                None
-            }
-        })
+        /// `run_until_idle`, returning once at most `held` background jobs remain outstanding.
+        pub fn run_until_held(&self, held: usize) -> bool => { let timeout = *self.idle_timeout.lock(); self.pump(timeout, |s, ran, timed_out| { if s.outstanding <= held { Some(ran) } else if timed_out && s.foreground.is_empty() { let n = s.outstanding; MutexGuard::unlocked(s, || { panic!("run_until_idle: {n} background job(s) still running after {timeout:?}") }); unreachable!() } else { None } }) };
+        /// Pumps queued foreground work and due timers, waiting up to `timeout` for dispatcher progress.
+        pub fn pump_progress(&self, timeout: Duration) -> bool => { let start = self.shared.state.lock().completed; self.pump(timeout, |s, ran, timed_out| { if ran || s.completed != start { Some(true) } else if s.outstanding == 0 || (timed_out && s.foreground.is_empty() && !s.has_due()) { Some(false) } else { None } }) };
     }
 
     fn pump(
@@ -327,32 +283,11 @@ impl HeadlessDispatcher {
         }
     }
 
-    /// `advance_clock`, pumping with `run_until_held(held)`.
-    pub fn advance_clock_held(&self, duration: Duration, held: usize) {
-        let target = self.shared.state.lock().now + duration;
-        loop {
-            self.run_until_held(held);
-            let mut s = self.shared.state.lock();
-            match s.delayed.iter().map(|(d, _)| *d).filter(|d| *d <= target).min() {
-                Some(due) => s.now = s.now.max(due),
-                None => return s.now = target,
-            }
-        }
-    }
-
-    /// Stops the dispatcher, drops queued runnables, and lets pool threads exit.
-    pub fn shut_down(&self) {
-        let drained = {
-            let mut s = self.shared.state.lock();
-            s.shut_down = true;
-            let bg = std::mem::take(&mut s.background);
-            s.outstanding -= bg.len();
-            (std::mem::take(&mut s.foreground), std::mem::take(&mut s.delayed), bg)
-        };
-        self.shared.work.notify_all();
-        self.shared.progress.notify_all();
-        drop(drained);
-        crate::executor::drop_foreground_futures(self);
+    crate::impl_fns! {
+        /// `advance_clock`, pumping with `run_until_held(held)`.
+        pub fn advance_clock_held(&self, duration: Duration, held: usize) => { let target = self.shared.state.lock().now + duration; loop { self.run_until_held(held); let mut s = self.shared.state.lock(); match s.delayed.iter().map(|(d, _)| *d).filter(|d| *d <= target).min() { Some(due) => s.now = s.now.max(due), None => return s.now = target, } } };
+        /// Stops the dispatcher, drops queued runnables, and lets pool threads exit.
+        pub fn shut_down(&self) => { let drained = { let mut s = self.shared.state.lock(); s.shut_down = true; let bg = std::mem::take(&mut s.background); s.outstanding -= bg.len(); (std::mem::take(&mut s.foreground), std::mem::take(&mut s.delayed), bg) }; self.shared.work.notify_all(); self.shared.progress.notify_all(); drop(drained); crate::executor::drop_foreground_futures(self); };
     }
 }
 
@@ -364,48 +299,9 @@ impl PlatformDispatcher for HeadlessDispatcher {
     crate::impl_fns! {
         fn is_main_thread(&self) -> bool => std::thread::current().id() == self.main_thread;
         fn now(&self) -> Instant => self.shared.state.lock().now;
-    }
-
-    fn dispatch(&self, runnable: Runnable) {
-        let mut s = self.shared.state.lock();
-        if s.shut_down {
-            return;
-        }
-        s.background.push_back(runnable);
-        s.outstanding += 1;
-        let spawn = s.background.len() > s.idle_workers;
-        drop(s);
-        if spawn {
-            let shared = self.shared.clone();
-            std::thread::Builder::new()
-                .name("folo-ui-headless".into())
-                .spawn(move || worker(shared))
-                .expect("spawn headless pool thread");
-        } else {
-            self.shared.work.notify_one();
-        }
-    }
-
-    fn dispatch_on_main_thread(&self, runnable: Runnable) {
-        let mut s = self.shared.state.lock();
-        if s.shut_down {
-            drop(s);
-            return drop(runnable);
-        }
-        s.foreground.push_back(runnable);
-        drop(s);
-        self.shared.progress.notify_all();
-    }
-
-    fn dispatch_after(&self, duration: Duration, runnable: Runnable) {
-        let mut s = self.shared.state.lock();
-        if s.shut_down {
-            return;
-        }
-        let due = s.now + duration;
-        s.delayed.push((due, runnable));
-        drop(s);
-        self.shared.progress.notify_all();
+        fn dispatch(&self, runnable: Runnable) => { let mut s = self.shared.state.lock(); if s.shut_down { return; } s.background.push_back(runnable); s.outstanding += 1; let spawn = s.background.len() > s.idle_workers; drop(s); if spawn { let shared = self.shared.clone(); std::thread::Builder::new() .name("folo-ui-headless".into()) .spawn(move || worker(shared)) .expect("spawn headless pool thread"); } else { self.shared.work.notify_one(); } };
+        fn dispatch_on_main_thread(&self, runnable: Runnable) => { let mut s = self.shared.state.lock(); if s.shut_down { drop(s); return drop(runnable); } s.foreground.push_back(runnable); drop(s); self.shared.progress.notify_all(); };
+        fn dispatch_after(&self, duration: Duration, runnable: Runnable) => { let mut s = self.shared.state.lock(); if s.shut_down { return; } let due = s.now + duration; s.delayed.push((due, runnable)); drop(s); self.shared.progress.notify_all(); };
     }
 }
 
@@ -434,10 +330,6 @@ fn worker(shared: Arc<Shared>) {
     }
 }
 
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "(non-string panic payload)".into())
+crate::impl_fns! {
+    fn panic_message(payload: &(dyn Any + Send)) -> String => payload .downcast_ref::<&str>() .map(|s| s.to_string()) .or_else(|| payload.downcast_ref::<String>().cloned()) .unwrap_or_else(|| "(non-string panic payload)".into());
 }

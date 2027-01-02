@@ -188,22 +188,8 @@ fn sorted_entries(b: &BenchFixture) -> Vec<BenchEntry> {
     list
 }
 
-fn snapshot_bench(b: &BenchFixture) -> Bench {
-    let best = sorted_entries(b)
-        .iter()
-        .find(|e| e.status == BenchEntryStatus::Done && e.fingerprint == b.bench.fingerprint)
-        .and_then(|e| {
-            let s = e.score.as_ref()?;
-            Some(BenchBest {
-                entry_id: e.id.clone(),
-                name: e.name.clone(),
-                score: s.total,
-                partial: s.partial,
-            })
-        });
-    let active =
-        b.entries.iter().any(|e| e.entry.status.is_active()) || b.loops.iter().any(|l| l.status.is_active());
-    Bench { entries: b.entries.len() as u64, best, active, ..b.bench.clone() }
+crate::impl_fns! {
+    fn snapshot_bench(b: &BenchFixture) -> Bench => { let best = sorted_entries(b) .iter() .find(|e| e.status == BenchEntryStatus::Done && e.fingerprint == b.bench.fingerprint) .and_then(|e| { let s = e.score.as_ref()?; Some(BenchBest { entry_id: e.id.clone(), name: e.name.clone(), score: s.total, partial: s.partial, }) }); let active = b.entries.iter().any(|e| e.entry.status.is_active()) || b.loops.iter().any(|l| l.status.is_active()); Bench { entries: b.entries.len() as u64, best, active, ..b.bench.clone() } };
 }
 
 fn fingerprint_of_source(
@@ -272,48 +258,12 @@ fn propose_plan(bench: &Bench, req: &DesignBench) -> BenchPlan {
     }
 }
 
-fn validate_bench_text<'a>(name: &'a str, desc: &str) -> ApiResult<&'a str> {
-    let name = name.trim();
-    ensure!(
-        !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control),
-        bad("Benchmark name must be 1 to 100 printable characters.")
-    );
-    ensure!(desc.chars().count() <= 4000, bad("Description must be at most 4,000 characters."));
-    Ok(name)
-}
-
 crate::impl_fns! {
+    fn validate_bench_text['a](name: &'a str, desc: &str) -> ApiResult<&'a str> => { let name = name.trim(); ensure!( !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control), bad("Benchmark name must be 1 to 100 printable characters.") ); ensure!(desc.chars().count() <= 4000, bad("Description must be at most 4,000 characters.")); Ok(name) };
     fn scale_boxes(boxes: &[BBox], k: f32, ox: f32, oy: f32) -> Vec<BBox> => boxes.iter().map(|b| BBox { class: b.class, x1: ox + b.x1 * k, y1: oy + b.y1 * k, x2: ox + b.x2 * k, y2: oy + b.y2 * k }).collect();
     fn distance_boxes(boxes: &[BBox], w: u32, h: u32, severity: u8) -> Vec<BBox> => { const SCALES: [f32; 5] = [0.8, 0.65, 0.5, 0.375, 0.25]; let k = SCALES[(severity.saturating_sub(1) as usize).min(4)]; scale_boxes(boxes, k, w as f32 * (1.0 - k) * 0.5, h as f32 * (1.0 - k) * 0.5) };
-}
-
-fn parse_cond_query(q: Option<(&str, u8)>) -> ApiResult<Option<(Condition, u8)>> {
-    let Some((c, s)) = q.filter(|(c, _)| !c.is_empty()) else { return Ok(None) };
-    let cond =
-        Condition::parse(c).ok_or_else(|| err("invalid_query", format!("Unknown condition `{c}`.")))?;
-    ensure!(
-        (1..=BENCH_SEVERITIES).contains(&s),
-        err("invalid_query", format!("Severity {s} must be 1..={BENCH_SEVERITIES}."))
-    );
-    Ok(Some((cond, s)))
-}
-
-fn sample_source(pool: &[BenchImgSource], seed: u64, max_images: usize) -> Vec<BenchImgSource> {
-    let mut order: Vec<usize> = (0..pool.len()).collect();
-    let mut rng = Rng::new(seed ^ 0x5A17_BEEF);
-    for i in (1..order.len()).rev() {
-        order.swap(i, rng.below((i + 1) as u32) as usize);
-    }
-    order
-        .into_iter()
-        .take(max_images)
-        .enumerate()
-        .map(|(idx, src_idx)| {
-            let mut im = pool[src_idx].clone();
-            im.id = (idx + 1).to_string();
-            im
-        })
-        .collect()
+    fn parse_cond_query(q: Option<(&str, u8)>) -> ApiResult<Option<(Condition, u8)>> => { let Some((c, s)) = q.filter(|(c, _)| !c.is_empty()) else { return Ok(None) }; let cond = Condition::parse(c).ok_or_else(|| err("invalid_query", format!("Unknown condition `{c}`.")))?; ensure!( (1..=BENCH_SEVERITIES).contains(&s), err("invalid_query", format!("Severity {s} must be 1..={BENCH_SEVERITIES}.")) ); Ok(Some((cond, s))) };
+    fn sample_source(pool: &[BenchImgSource], seed: u64, max_images: usize) -> Vec<BenchImgSource> => { let mut order: Vec<usize> = (0..pool.len()).collect(); let mut rng = Rng::new(seed ^ 0x5A17_BEEF); for i in (1..order.len()).rev() { order.swap(i, rng.below((i + 1) as u32) as usize); } order .into_iter() .take(max_images) .enumerate() .map(|(idx, src_idx)| { let mut im = pool[src_idx].clone(); im.id = (idx + 1).to_string(); im }) .collect() };
 }
 
 fn resolve_source(
@@ -426,29 +376,8 @@ impl MockBench {
         pub fn agents(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelAgent>> => self.with(ctx, |d, _, _| Ok(d.agents.clone()));
         pub fn jobs(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelJob>> => self.with(ctx, |d, _, _| Ok(d.jobs.clone()));
         pub fn get(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Bench> => self.with(ctx, |d, _, _| Ok(snapshot_bench(find_bench(&d.benches, id)?)));
-    }
-
-    fn with<T>(
-        &self,
-        ctx: BenchCtx<'_>,
-        f: impl FnOnce(&mut MockBenchData, f64, i64) -> ApiResult<T>,
-    ) -> ApiResult<T> {
-        if !self.enabled {
-            return Err(super::no_bench());
-        }
-        let mut guard = self.state.lock().unwrap();
-        let data = guard.get_or_insert_with(|| seed_data(ctx.0, ctx.1));
-        let (dt, now) = (self.elapsed(), self.sim_now());
-        advance(data, dt, now);
-        f(data, dt, now)
-    }
-
-    pub fn list(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<Bench>> {
-        self.with(ctx, |d, _, _| {
-            let mut out: Vec<Bench> = d.benches.iter().map(snapshot_bench).collect();
-            out.sort_by(|a, b| b.created.cmp(&a.created));
-            Ok(out)
-        })
+        fn with[T](&self, ctx: BenchCtx<'_>, f: impl FnOnce(&mut MockBenchData, f64, i64) -> ApiResult<T>,) -> ApiResult<T> => { if !self.enabled { return Err(super::no_bench()); } let mut guard = self.state.lock().unwrap(); let data = guard.get_or_insert_with(|| seed_data(ctx.0, ctx.1)); let (dt, now) = (self.elapsed(), self.sim_now()); advance(data, dt, now); f(data, dt, now) };
+        pub fn list(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<Bench>> => self.with(ctx, |d, _, _| { let mut out: Vec<Bench> = d.benches.iter().map(snapshot_bench).collect(); out.sort_by(|a, b| b.created.cmp(&a.created)); Ok(out) });
     }
 
     pub fn create(&self, req: &CreateBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
@@ -556,29 +485,9 @@ impl MockBench {
         })
     }
 
-    pub fn delete(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
-        self.with(ctx, |d, _, _| {
-            ensure!(
-                !snapshot_bench(find_bench(&d.benches, id)?).active,
-                err("bench_active", "Stop running entries and loops before deleting this benchmark.")
-            );
-            d.benches.retain(|x| x.bench.id != id);
-            Ok(())
-        })
-    }
-
-    pub fn design(&self, id: &str, req: &DesignBench, ctx: BenchCtx<'_>) -> ApiResult<BenchDesign> {
-        self.with(ctx, |d, _, _| {
-            let plan = propose_plan(&find_bench(&d.benches, id)?.bench, req);
-            let usage = LabelUsage {
-                calls: 1,
-                input_tokens: 1_840,
-                cached_input_tokens: 0,
-                output_tokens: 420,
-                cost_usd: (req.agent == LabelAgentId::Claude).then_some(0.0018),
-            };
-            Ok(BenchDesign { plan, usage })
-        })
+    crate::impl_fns! {
+        pub fn delete(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> => self.with(ctx, |d, _, _| { ensure!( !snapshot_bench(find_bench(&d.benches, id)?).active, err("bench_active", "Stop running entries and loops before deleting this benchmark.") ); d.benches.retain(|x| x.bench.id != id); Ok(()) });
+        pub fn design(&self, id: &str, req: &DesignBench, ctx: BenchCtx<'_>) -> ApiResult<BenchDesign> => self.with(ctx, |d, _, _| { let plan = propose_plan(&find_bench(&d.benches, id)?.bench, req); let usage = LabelUsage { calls: 1, input_tokens: 1_840, cached_input_tokens: 0, output_tokens: 420, cost_usd: (req.agent == LabelAgentId::Claude).then_some(0.0018), }; Ok(BenchDesign { plan, usage }) });
     }
 
     pub fn images(

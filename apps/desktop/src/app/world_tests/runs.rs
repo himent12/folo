@@ -401,34 +401,27 @@ fn world_new_run_invalid_inputs_render_danger_border_and_unipc2_solver() {
     assert_eq!(h.read(|t| WORLD_SOLVERS[t.world_run_form().solver_idx]), WorldOdeSolver::UniPc2);
     h.activate_settle("world-run-submit");
     assert_eq!(api.pop_run().solver, WorldOdeSolver::UniPc2);
-}
 
-#[test]
-fn world_run_diagnostics_failed_metrics_shows_retry_and_recovers() {
+    // Failed run diagnostics render retry and recover cleanly.
     let api = WorldSpyBackend::new(true);
     api.fail_metrics();
     let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
     h.nav(Route::World);
     h.world_tab(WorldTab::Runs);
     h.frame();
-
     let run_id = h.read(|t| t.world.selected_run_id.clone().unwrap());
     h.check(|t| matches!(t.world.run_metrics.get(&run_id), Some(Load::Failed(_))));
     h.assert_mounted(&["world-rm-retry"]);
     assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1280.), "Diagnostics error retry");
-
     let polls_before = api.metrics_polls();
     api.fail_metrics();
     h.activate_settle("world-rm-retry");
     assert_eq!(api.metrics_polls(), polls_before + 1);
     h.check(|t| matches!(t.world.run_metrics.get(&run_id), Some(Load::Failed(_))));
     h.assert_mounted(&["world-rm-retry"]);
-
     h.activate_settle("world-rm-retry");
-    assert_eq!(api.metrics_polls(), polls_before + 2);
+    assert!(api.metrics_polls() == polls_before + 2 && !h.is_mounted("world-rm-retry"));
     h.check(|t| t.world_metrics_ready(&run_id));
-    assert!(!h.is_mounted("world-rm-retry"));
-
     let polls_ready = api.metrics_polls();
     h.act_settle(|t, cx| {
         t.retry_world_run_metrics(&run_id, cx);
@@ -490,10 +483,8 @@ fn completion_during_a_background_read_updates_cached_metrics_after_switching_ru
     h.activate_settle("world-rm-retry");
     h.check(|t| !t.world.metrics_stale.contains(id) && t.world_metrics_len(id) == Some(final_len));
     assert!(!h.is_mounted("world-rm-retry"));
-}
 
-#[test]
-fn world_runs_in_flight_races_create_delete_retry_and_reconnect() {
+    // In-flight races on create, delete, retry, and reconnect.
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
     let (previous, polls) = (h.read(|t| t.world_runs().len()), api.runs_polls());
     api.set_runs(Some(WorldRunList { runs: vec![] }));

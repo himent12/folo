@@ -8,12 +8,8 @@ use smallvec::SmallVec;
 use crate::interactive::{ElementClickedState, listeners::set_tooltip_on_window};
 use crate::*;
 
-fn with_state<R>(
-    global_id: Option<&GlobalElementId>,
-    window: &mut Window,
-    f: impl FnOnce(Option<InteractiveElementState>, &mut Window) -> (R, Option<InteractiveElementState>),
-) -> R {
-    window.with_sparse_element_state(global_id, InteractiveElementState::is_empty, f)
+crate::impl_fns! {
+    fn with_state[R](global_id: Option<&GlobalElementId>, window: &mut Window, f: impl FnOnce(Option<InteractiveElementState>, &mut Window) -> (R, Option<InteractiveElementState>),) -> R => window.with_sparse_element_state(global_id, InteractiveElementState::is_empty, f);
 }
 
 impl Interactivity {
@@ -24,23 +20,8 @@ impl Interactivity {
         #[inline(always)] fn restore_cached_style(&mut self, reused_index: Option<usize>, style: Style, window: &mut Window) => if let Some(index) = reused_index && index < window.frame_styles.len() { window.frame_styles[index] = style; self.cached_style = u32::try_from(index).ok(); };
         #[inline(always)] fn take_or_base_style(&mut self, window: &mut Window) -> (Option<usize>, Style) => { let reused = self.take_cached_style_index(ElementClickedState::default(), window); let style = reused.map_or_else(|| self.base_style(), |i| std::mem::take(&mut window.frame_styles[i])); (reused, style) };
         #[inline(always)] fn with_style_scope<R>(bounds: Bounds<Pixels>, style: &Style, window: &mut Window, f: impl FnOnce(&mut Window) -> R) -> R => window.with_text_style_ref(style.text_style(), |window| window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), f));
-    }
-
-    #[inline(always)]
-    fn cache_frame_style(&mut self, style: Style, clicked: Option<ElementClickedState>, window: &mut Window) {
-        if window.drawing
-            && let Ok(index) = u32::try_from(window.frame_styles.len())
-        {
-            window.frame_styles.push(style);
-            self.cached_style = Some(index);
-            if let Some(c) = clicked
-                && (c.is_clicked() || self.extras.is_some())
-            {
-                self.extras_mut().cached_clicked = c;
-            }
-        } else {
-            self.cached_style = None;
-        }
+        #[inline(always)]
+        fn cache_frame_style(&mut self, style: Style, clicked: Option<ElementClickedState>, window: &mut Window) => if window.drawing && let Ok(index) = u32::try_from(window.frame_styles.len()) { window.frame_styles.push(style); self.cached_style = Some(index); if let Some(c) = clicked && (c.is_clicked() || self.extras.is_some()) { self.extras_mut().cached_clicked = c; } } else { self.cached_style = None; };
     }
 
     #[inline(always)]
@@ -155,17 +136,8 @@ impl Interactivity {
         })
     }
 
-    fn needs_dispatch_node(&self) -> bool {
-        self.extras.as_deref().is_some_and(|e| {
-            e.tracked_focus_handle.is_some()
-                || e.key_context.is_some()
-                || !e.key_down_listeners.is_empty()
-                || !e.action_listeners.is_empty()
-                || !e.click_listeners.is_empty()
-        })
-    }
-
     crate::impl_fns! {
+        fn needs_dispatch_node(&self) -> bool => self.extras.as_deref().is_some_and(|e| { e.tracked_focus_handle.is_some() || e.key_context.is_some() || !e.key_down_listeners.is_empty() || !e.action_listeners.is_empty() || !e.click_listeners.is_empty() });
         /// Pushes the dispatch node and focus id, inserts the hitbox, clamps the scroll offset, and
         /// prepaints children through `f`.
         #[allow(clippy::too_many_arguments)] pub fn prepaint<R>(&mut self, global_id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>, bounds: Bounds<Pixels>, content_size: Size<Pixels>, window: &mut Window, cx: &mut App, f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R) -> R => self.prepaint_with_dispatch(global_id, inspector_id, bounds, content_size, true, window, cx, f);

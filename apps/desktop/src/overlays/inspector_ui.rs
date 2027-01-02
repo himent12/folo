@@ -37,7 +37,7 @@ impl FoloApp {
     ) -> El {
         let insp = self.inspector.as_ref().unwrap();
         let (zoom, show_boxes, show_labels) = (insp.zoom, insp.boxes, insp.labels);
-        let (prev, next, close) = {
+        let (prev, next, close, zoom_out, zoom_in) = {
             let mut ui = self.kit(window, cx);
             (
                 ui.ico("insp-prev", "icons/chevron-left.svg", "Previous (←)", |t, _, cx| {
@@ -47,9 +47,13 @@ impl FoloApp {
                     t.step_inspector(1, cx)
                 }),
                 ui.ico("insp-close", "icons/x.svg", "Close (Esc)", FoloApp::close_inspector),
+                ui.ico("insp-zoom-out", "icons/zoom-out.svg", "Zoom out", |t, _, cx| {
+                    t.zoom_by(1.0 / 1.4, cx)
+                }),
+                ui.ico("insp-zoom-in", "icons/zoom-in.svg", "Zoom in", |t, _, cx| t.zoom_by(1.4, cx)),
             )
         };
-        let toggle_chip = |id, label, on, tip_txt, key, action, cx: &mut Context<Self>| {
+        let mut toggle_chip = |id, label, on, tip_txt, key, action| {
             self.chip(id, label, on, None, None, window, cx, action)
                 .tooltip(crate::controls::tip(tip_txt, Some(key)))
         };
@@ -60,7 +64,6 @@ impl FoloApp {
             "Toggle bounding boxes",
             "B",
             act(|this, _, cx| this.toggle_inspector_boxes(cx)),
-            cx,
         );
         let labels_toggle = toggle_chip(
             "insp-labels-toggle",
@@ -69,19 +72,15 @@ impl FoloApp {
             if show_boxes { "Toggle label chips" } else { "Show boxes and label chips" },
             "L",
             act(|this, _, cx| this.toggle_inspector_labels(cx)),
-            cx,
         );
         let pg_label =
             if window.viewport_size().width < px(1060.) { "Playground" } else { "Try in Playground" };
         let pg_blocked = self.open_image_blocked();
         let (pg_ds, pg_img) = (ds_id.to_string(), img_id.to_string());
         let sample_model = sample_run.and_then(|run| self.store.run(run)).and_then(|r| r.model_id.clone());
-        let mut playground_btn = self.kit(window, cx).opt_sec(
-            "insp-playground",
-            pg_label,
-            "icons/scan-eye.svg",
-            pg_blocked,
-            move |this, w, cx| {
+        let playground_btn = self
+            .kit(window, cx)
+            .opt_sec("insp-playground", pg_label, "icons/scan-eye.svg", pg_blocked, move |this, w, cx| {
                 if let Some(mid) = sample_model.as_deref()
                     && this.store.model(mid).is_some()
                 {
@@ -90,29 +89,21 @@ impl FoloApp {
                 this.close_inspector(w, cx);
                 this.navigate(Route::Playground, w, cx);
                 this.play_dataset_image(&pg_ds, &pg_img, cx);
-            },
-        );
-        if pg_blocked.is_none() {
-            playground_btn = playground_btn.tip("Run a model on this image in Playground");
-        }
+            })
+            .when(pg_blocked.is_none(), |b| b.tip("Run a model on this image in Playground"));
         if zoom <= 1.0 && self.fh("insp-fit", cx).is_focused(window) {
             self.focus_key("insp-zoom-in", window, cx);
         }
         let zoom_ctrls = hstack(2.).trio(
-            self.kit(window, cx)
-                .ico("insp-zoom-out", "icons/zoom-out.svg", "Zoom out", |t, _, cx| t.zoom_by(1.0 / 1.4, cx)),
+            zoom_out,
             self.zoom_readout(
                 "insp-fit",
                 zoom,
                 window,
                 cx,
-                act(|t, _, cx| {
-                    t.reset_inspector_view(false);
-                    cx.notify();
-                }),
+                act(|t, _, cx| (t.reset_inspector_view(false), cx.notify()).0),
             ),
-            self.kit(window, cx)
-                .ico("insp-zoom-in", "icons/zoom-in.svg", "Zoom in", |t, _, cx| t.zoom_by(1.4, cx)),
+            zoom_in,
         );
         let sep = || crate::screens::kit::sep_v(t, 16.);
         hstack(8.)

@@ -227,29 +227,8 @@ impl WorldState {
         /// Returns the currently selected runnable world model (excluding registered VAE codecs),
         /// falling back to the first runnable model.
         pub fn active_model(&self) -> Option<&WorldModel> => { let models = &self.models.ready()?.models; self.selected_model_id.as_deref().and_then(|id| models.iter().find(|m| m.id == id && !is_world_vae(m))).or_else(|| models.iter().find(|m| !is_world_vae(m))) };
-    }
-
-    /// True if any inline World form text field currently holds focus.
-    pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
-        let focused = |e: &Entity<TextInput>| e.read(cx).focus_handle(cx).is_focused(window);
-        (self.tab == WorldTab::Rl && self.rl.seed.as_ref().is_some_and(focused))
-            || self.synth_form.as_ref().is_some_and(|f| focused(&f.name))
-            || self.new_run_form.as_ref().is_some_and(|f| {
-                [&f.name, &f.width_input, &f.height_input, &f.vae_id, &f.hours_input].into_iter().any(focused)
-            })
-    }
-
-    fn apply_continuous(&mut self, space: &WorldActionSpace, reset: bool) {
-        let WorldActionSpace::Continuous { dim, low, high, .. } = space else {
-            return self.continuous_values.clear();
-        };
-        let n = *dim as usize;
-        if reset || self.continuous_values.len() != n {
-            self.continuous_values.clear();
-            self.continuous_values.resize(n, 0.0);
-        }
-        for (i, slot) in self.continuous_values.iter_mut().enumerate() {
-            *slot = slot.clamp(low.get(i).copied().unwrap_or(-1.0), high.get(i).copied().unwrap_or(1.0));
-        }
+        /// True if any inline World form text field currently holds focus.
+        pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool => { let focused = |e: &Entity<TextInput>| e.read(cx).focus_handle(cx).is_focused(window); (self.tab == WorldTab::Rl && self.rl.seed.as_ref().is_some_and(focused)) || self.synth_form.as_ref().is_some_and(|f| focused(&f.name)) || self.new_run_form.as_ref().is_some_and(|f| { [&f.name, &f.width_input, &f.height_input, &f.vae_id, &f.hours_input].into_iter().any(focused) }) };
+        fn apply_continuous(&mut self, space: &WorldActionSpace, reset: bool) => { let WorldActionSpace::Continuous { dim, low, high, .. } = space else { return self.continuous_values.clear(); }; let n = *dim as usize; if reset || self.continuous_values.len() != n { self.continuous_values.clear(); self.continuous_values.resize(n, 0.0); } for (i, slot) in self.continuous_values.iter_mut().enumerate() { *slot = slot.clamp(low.get(i).copied().unwrap_or(-1.0), high.get(i).copied().unwrap_or(1.0)); } };
     }
 }

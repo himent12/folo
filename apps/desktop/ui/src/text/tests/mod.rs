@@ -77,22 +77,10 @@ macro_rules! forward_inner {
 }
 
 impl PlatformTextSystem for MockPlatform {
-    fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
-        if self.widen_on_add {
-            self.widened.store(true, Ordering::Relaxed);
-        }
-        self.inner.add_fonts(fonts)
-    }
-    fn font_metrics(&self, id: FontId) -> crate::FontMetrics {
-        self.metrics_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.font_metrics(id)
-    }
-    fn layout_line(&self, text: &str, font_size: crate::Pixels, runs: &[crate::FontRun]) -> LineLayout {
-        self.layout_calls.fetch_add(1, Ordering::Relaxed);
-        let scale = if self.widened.load(Ordering::Relaxed) { 2. } else { 1. };
-        let mut layout = self.inner.layout_line(text, font_size * scale, runs);
-        layout.font_size = font_size;
-        layout
+    crate::impl_fns! {
+        fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> => { if self.widen_on_add { self.widened.store(true, Ordering::Relaxed); } self.inner.add_fonts(fonts) };
+        fn font_metrics(&self, id: FontId) -> crate::FontMetrics => { self.metrics_calls.fetch_add(1, Ordering::Relaxed); self.inner.font_metrics(id) };
+        fn layout_line(&self, text: &str, font_size: crate::Pixels, runs: &[crate::FontRun]) -> LineLayout => { self.layout_calls.fetch_add(1, Ordering::Relaxed); let scale = if self.widened.load(Ordering::Relaxed) { 2. } else { 1. }; let mut layout = self.inner.layout_line(text, font_size * scale, runs); layout.font_size = font_size; layout };
     }
     forward_inner! {
         fn all_font_names(&self) -> Vec<String>;

@@ -27,19 +27,8 @@ crate::impl_fns! {
         t.load_cached_image(k, move |_| { log.lock().unwrap().push(i); Ok(ImageData::Rgba { width: 1, height: 1, pixels: vec![0; 4] }) }, cx);
     };
     fn slot(t: &FoloApp, i: usize) -> &'static str => t.slot_state(&key(i));
-}
-
-fn fail(t: &mut FoloApp, i: usize, e: ApiError, cx: &mut Context<FoloApp>) {
-    assert!(t.store.images_px.begin(&key(i)));
-    t.load_cached_image(key(i), move |_| Err(e), cx);
-}
-
-fn draw(t: &mut FoloApp, ids: &[usize], cx: &mut Context<FoloApp>) -> usize {
-    let before = t.store.image_queue.started.len();
-    for &i in ids {
-        assert!(t.image(DS, &key(i).image, ImgKind::Thumb, cx).is_none());
-    }
-    t.store.image_queue.started.len() - before
+    fn fail(t: &mut FoloApp, i: usize, e: ApiError, cx: &mut Context<FoloApp>) => { assert!(t.store.images_px.begin(&key(i))); t.load_cached_image(key(i), move |_| Err(e), cx); };
+    fn draw(t: &mut FoloApp, ids: &[usize], cx: &mut Context<FoloApp>) -> usize => { let before = t.store.image_queue.started.len(); for &i in ids { assert!(t.image(DS, &key(i).image, ImgKind::Thumb, cx).is_none()); } t.store.image_queue.started.len() - before };
 }
 
 #[test]

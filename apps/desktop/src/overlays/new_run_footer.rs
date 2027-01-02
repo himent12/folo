@@ -12,17 +12,7 @@ crate::impl_fns! {
     fn limit_text(price: Option<f64>, hours: f32, hours_bad: bool) -> String => match price { _ if hours_bad => "—".to_string(), Some(p) => format!("{} at {}", fmt_cost(p * hours as f64), fmt_hours(hours)), None => fmt_hours(hours) };
     fn estimate_text(point: f64, lo: f64, hi: f64) -> (String, String) => { let (lo, hi) = (lo.min(hi).max(0.), lo.max(hi)); let p = point.clamp(lo, hi); (if hi >= 60. && p < 60. { "1 min".to_string() } else { rough_duration(p) }, rough_range(lo, hi)) };
     fn no_estimator(code: &str, local_amp: bool) -> bool => code == "not_supported" && !local_amp;
-}
-
-fn rough_range(lo: f64, hi: f64) -> String {
-    let (lo, hi) = (lo.min(hi).max(0.), lo.max(hi));
-    if hi < 60. {
-        format!("{:.0}–{:.0} s", lo.max(1.), hi.max(1.))
-    } else if hi < 3600. {
-        format!("{}–{} min", (lo / 60.).round().max(1.) as u64, (hi / 60.).round().max(1.) as u64)
-    } else {
-        format!("{:.1}–{:.1} h", lo / 3600., hi / 3600.)
-    }
+    fn rough_range(lo: f64, hi: f64) -> String => { let (lo, hi) = (lo.min(hi).max(0.), lo.max(hi)); if hi < 60. { format!("{:.0}–{:.0} s", lo.max(1.), hi.max(1.)) } else if hi < 3600. { format!("{}–{} min", (lo / 60.).round().max(1.) as u64, (hi / 60.).round().max(1.) as u64) } else { format!("{:.1}–{:.1} h", lo / 3600., hi / 3600.) } };
 }
 
 #[cfg(test)]

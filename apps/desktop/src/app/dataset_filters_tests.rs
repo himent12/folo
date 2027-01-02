@@ -14,16 +14,9 @@ use crate::theme::Mode;
 const HARD: &str = "ds_3b91";
 const SHAPES: &str = "ds_8f2c";
 
-fn shown(h: &mut AppHarness, id: &str) -> (usize, usize) {
-    h.read(|t| {
-        let all = t.imgs(id).len();
-        assert!(all > 0);
-        (t.filtered_indices(id).len(), all)
-    })
-}
-fn trunc_classes(t: &mut FoloApp, id: &str, len: usize) {
-    t.ds_mut(id).classes.truncate(len);
-    t.ds_item_mut(id).classes.truncate(len);
+crate::impl_fns! {
+    fn shown(h: &mut AppHarness, id: &str) -> (usize, usize) => h.read(|t| { let all = t.imgs(id).len(); assert!(all > 0); (t.filtered_indices(id).len(), all) });
+    fn trunc_classes(t: &mut FoloApp, id: &str, len: usize) => { t.ds_mut(id).classes.truncate(len); t.ds_item_mut(id).classes.truncate(len); };
 }
 
 #[test]
@@ -123,10 +116,8 @@ fn class_filter_persists_per_dataset_ignores_foreign_samples_and_clears_on_trunc
     assert_eq!(shown(&mut h, HARD), circle);
     answer(&mut h);
     assert_eq!(shown(&mut h, HARD), circle);
-}
 
-#[test]
-fn inspector_stays_anchored_when_class_or_empty_filters_change_under_it() {
+    // Inspector stays anchored when class or empty filters change under it.
     let mut h = AppHarness::on(Route::Dataset(HARD.into()));
     let (at, from, next) = h.read(|t| {
         let all = t.imgs(HARD);
@@ -141,7 +132,6 @@ fn inspector_stays_anchored_when_class_or_empty_filters_change_under_it() {
         t.step_inspector(1, cx);
     });
     h.check(|t| t.insp_id(HARD) == Some(next.as_str()));
-
     for clear_empty in [false, true] {
         let mut h = AppHarness::on(Route::Dataset(HARD.into()));
         if clear_empty {

@@ -22,36 +22,10 @@ crate::impl_fns! {
     pub fn is_comparable(e: &BenchEntry) -> bool => e.status == BenchEntryStatus::Done && e.score.is_some();
     // The interval panel displays three decimals. A smaller gap reads as a shared boundary.
     fn leads_at_printed_precision(leader: [f32; 2], peer: [f32; 2]) -> bool => matches!((displayed_scaled(leader[0], 3), displayed_scaled(peer[1], 3)), (Some(low), Some(high)) if low > high);
-}
-
-/// Picks the initial entries when opening Compare: `preferred` first if finished, then top ranked.
-pub fn default_compare_entries(entries: &[BenchEntry], preferred: Option<&str>) -> Vec<String> {
-    let mut out = Vec::with_capacity(COMPARE_MAX);
-    if let Some(pid) = preferred
-        && entries.iter().any(|e| e.id == pid && is_comparable(e))
-    {
-        out.push(pid.to_string());
-    }
-    for e in entries {
-        if out.len() >= COMPARE_MAX {
-            break;
-        }
-        if is_comparable(e) && !out.iter().any(|x| x == &e.id) {
-            out.push(e.id.clone());
-        }
-    }
-    out
-}
-
-/// Filters `selected` to distinct finished entries that still exist in `entries`, capped at [`COMPARE_MAX`].
-pub fn reconcile_compare_entries(selected: &[String], entries: &[BenchEntry]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    selected
-        .iter()
-        .filter(|id| entries.iter().any(|e| e.id == **id && is_comparable(e)) && seen.insert(id.as_str()))
-        .take(COMPARE_MAX)
-        .cloned()
-        .collect()
+    /// Picks the initial entries when opening Compare: `preferred` first if finished, then top ranked.
+    pub fn default_compare_entries(entries: &[BenchEntry], preferred: Option<&str>) -> Vec<String> => { let mut out = Vec::with_capacity(COMPARE_MAX); if let Some(pid) = preferred && entries.iter().any(|e| e.id == pid && is_comparable(e)) { out.push(pid.to_string()); } for e in entries { if out.len() >= COMPARE_MAX { break; }; if is_comparable(e) && !out.iter().any(|x| x == &e.id) { out.push(e.id.clone()); } } out };
+    /// Filters `selected` to distinct finished entries that still exist in `entries`, capped at [`COMPARE_MAX`].
+    pub fn reconcile_compare_entries(selected: &[String], entries: &[BenchEntry]) -> Vec<String> => { let mut seen = HashSet::new(); selected .iter() .filter(|id| entries.iter().any(|e| e.id == **id && is_comparable(e)) && seen.insert(id.as_str())) .take(COMPARE_MAX) .cloned() .collect() };
 }
 
 /// Plain-language caveats when compared entries are not like for like.
@@ -112,13 +86,8 @@ pub fn compare_caveats(shown: &[BenchEntry], bench: &Bench) -> Vec<String> {
     out
 }
 
-pub(crate) fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> {
-    if !v.is_finite() {
-        return None;
-    }
-    let formatted = format!("{v:.decimals$}");
-    let mag = formatted.chars().filter(char::is_ascii_digit).collect::<String>().parse::<i64>().ok()?;
-    Some(if formatted.starts_with('-') { -mag } else { mag })
+crate::impl_fns! {
+    pub(crate) fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> => { if !v.is_finite() { return None; } let formatted = format!("{v:.decimals$}"); let mag = formatted.chars().filter(char::is_ascii_digit).collect::<String>().parse::<i64>().ok()?; Some(if formatted.starts_with('-') { -mag } else { mag }) };
 }
 
 /// Returns the sole leader at the precision shown. For accuracy, its 95% interval must
@@ -215,24 +184,9 @@ pub struct CompareCondRow {
     pub values: Vec<Option<f32>>,
 }
 
-/// Builds per-condition retention rows in the benchmark's plan order.
-pub fn compare_condition_rows(bench: &Bench, results: &[Option<&BenchResult>]) -> Vec<CompareCondRow> {
-    bench
-        .plan
-        .conditions
-        .iter()
-        .map(|pc| CompareCondRow {
-            condition: pc.condition.clone(),
-            values: results
-                .iter()
-                .map(|r| {
-                    r.and_then(|res| res.robustness.as_ref())
-                        .and_then(|rob| rob.conditions.iter().find(|c| c.condition == pc.condition))
-                        .map(|c| c.retention)
-                })
-                .collect(),
-        })
-        .collect()
+crate::impl_fns! {
+    /// Builds per-condition retention rows in the benchmark's plan order.
+    pub fn compare_condition_rows(bench: &Bench, results: &[Option<&BenchResult>]) -> Vec<CompareCondRow> => bench .plan .conditions .iter() .map(|pc| CompareCondRow { condition: pc.condition.clone(), values: results .iter() .map(|r| { r.and_then(|res| res.robustness.as_ref()) .and_then(|rob| rob.conditions.iter().find(|c| c.condition == pc.condition)) .map(|c| c.retention) }) .collect(), }) .collect();
 }
 
 /// One class row across the compared entries: AP50-95 (`0..=1`) per entry slot.

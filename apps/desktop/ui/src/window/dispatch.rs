@@ -60,36 +60,9 @@ pub struct FocusHandle {
 }
 
 impl FocusHandle {
-    pub(crate) fn new(handles: &Arc<FocusMap>) -> Self {
-        let id = FocusId(handles.next_id.fetch_add(1, Ordering::Relaxed) + 1);
-        handles
-            .handles
-            .write()
-            .insert(id, FocusRef { ref_count: AtomicUsize::new(1), tab_stop: false, tab_index: 0 });
-        Self { id, handles: handles.clone(), tab_stop: false, tab_index: 0 }
-    }
-
-    pub(crate) fn for_id(id: FocusId, handles: &Arc<FocusMap>) -> Option<Self> {
-        let map = handles.handles.read();
-        let entry = map.get(&id)?;
-        let mut count = entry.ref_count.load(Ordering::SeqCst);
-        while count > 0 {
-            match entry.ref_count.compare_exchange(count, count + 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => {
-                    return Some(Self {
-                        id,
-                        handles: handles.clone(),
-                        tab_stop: entry.tab_stop,
-                        tab_index: entry.tab_index,
-                    });
-                }
-                Err(actual) => count = actual,
-            }
-        }
-        None
-    }
-
     crate::impl_fns! {
+        pub(crate) fn new(handles: &Arc<FocusMap>) -> Self => { let id = FocusId(handles.next_id.fetch_add(1, Ordering::Relaxed) + 1); handles .handles .write() .insert(id, FocusRef { ref_count: AtomicUsize::new(1), tab_stop: false, tab_index: 0 }); Self { id, handles: handles.clone(), tab_stop: false, tab_index: 0 } };
+        pub(crate) fn for_id(id: FocusId, handles: &Arc<FocusMap>) -> Option<Self> => { let map = handles.handles.read(); let entry = map.get(&id)?; let mut count = entry.ref_count.load(Ordering::SeqCst); while count > 0 { match entry.ref_count.compare_exchange(count, count + 1, Ordering::SeqCst, Ordering::SeqCst) { Ok(_) => { return Some(Self { id, handles: handles.clone(), tab_stop: entry.tab_stop, tab_index: entry.tab_index, }); } Err(actual) => count = actual, } } None };
         /// Makes the handle a Tab stop (or not).
         pub fn tab_stop(mut self, tab_stop: bool) -> Self => { self.tab_stop = tab_stop; if let Some(e) = self.handles.handles.write().get_mut(&self.id) { e.tab_stop = tab_stop; } self };
         /// Sets its position in Tab order.
@@ -113,13 +86,8 @@ impl Clone for FocusHandle {
 }
 
 impl Drop for FocusHandle {
-    fn drop(&mut self) {
-        let mut map = self.handles.handles.write();
-        if let Some(e) = map.get(&self.id)
-            && e.ref_count.fetch_sub(1, Ordering::SeqCst) == 1
-        {
-            map.remove(&self.id);
-        }
+    crate::impl_fns! {
+        fn drop(&mut self) => { let mut map = self.handles.handles.write(); if let Some(e) = map.get(&self.id) && e.ref_count.fetch_sub(1, Ordering::SeqCst) == 1 { map.remove(&self.id); } };
     }
 }
 
@@ -199,16 +167,8 @@ pub struct DispatchTree {
 }
 
 impl DispatchTree {
-    pub(crate) fn clear(&mut self) {
-        self.nodes.clear();
-        self.node_stack.clear();
-        self.context_stack.clear();
-        self.focusable_node_ids.clear();
-        self.tab_stops.clear();
-        self.tab_stop_last_index.clear();
-    }
-
     crate::impl_fns! {
+        pub(crate) fn clear(&mut self) => { self.nodes.clear(); self.node_stack.clear(); self.context_stack.clear(); self.focusable_node_ids.clear(); self.tab_stops.clear(); self.tab_stop_last_index.clear(); };
         pub(crate) fn len(&self) -> usize => self.nodes.len();
         pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> => self.node_stack.last().copied();
         fn active_node(&mut self) -> Option<&mut DispatchNode> => { let id = self.active_node_id()?; Some(&mut self.nodes[id.0]) };
@@ -221,22 +181,8 @@ impl DispatchTree {
         pub(crate) fn context_path(&self, dispatch_path: &[DispatchNodeId]) -> SmallVec<[KeyContext; 4]> => dispatch_path.iter().filter_map(|id| self.nodes.get(id.0)?.context.clone()).collect();
         pub(crate) fn node(&self, id: DispatchNodeId) -> &DispatchNode => &self.nodes[id.0];
         pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> => (!self.nodes.is_empty()).then_some(DispatchNodeId(0));
-    }
-
-    pub(crate) fn push_node(&mut self) -> DispatchNodeId {
-        let parent = self.node_stack.last().copied();
-        let node_id = DispatchNodeId(self.nodes.len());
-        self.nodes.push(DispatchNode { parent, ..Default::default() });
-        self.node_stack.push(node_id);
-        node_id
-    }
-
-    pub(crate) fn pop_node(&mut self) {
-        if let Some(node_id) = self.node_stack.pop()
-            && self.nodes[node_id.0].context.is_some()
-        {
-            self.context_stack.pop();
-        }
+        pub(crate) fn push_node(&mut self) -> DispatchNodeId => { let parent = self.node_stack.last().copied(); let node_id = DispatchNodeId(self.nodes.len()); self.nodes.push(DispatchNode { parent, ..Default::default() }); self.node_stack.push(node_id); node_id };
+        pub(crate) fn pop_node(&mut self) => if let Some(node_id) = self.node_stack.pop() && self.nodes[node_id.0].context.is_some() { self.context_stack.pop(); };
     }
 
     pub(crate) fn set_active_node(&mut self, node_id: DispatchNodeId) {
@@ -264,47 +210,10 @@ impl DispatchTree {
         }
     }
 
-    pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
-        if parent == child {
-            return true;
-        }
-        let Some(parent_node) = self.focusable_node_ids.get(&parent).copied() else { return false };
-        let mut current = self.focusable_node_ids.get(&child).copied();
-        while let Some(node_id) = current {
-            if node_id == parent_node {
-                return true;
-            }
-            current = self.nodes[node_id.0].parent;
-        }
-        false
-    }
-
-    pub(crate) fn dispatch_path(&self, node: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {
-        let mut path = SmallVec::new();
-        let mut current = Some(node);
-        while let Some(id) = current {
-            path.push(id);
-            current = self.nodes.get(id.0).and_then(|n| n.parent);
-        }
-        path.reverse();
-        path
-    }
-
-    pub(crate) fn bindings_for_input(
-        &self,
-        keystroke: &Keystroke,
-        dispatch_path: &[DispatchNodeId],
-    ) -> KeyMatch {
-        let bindings = self.keymap.as_ref().map_or_else(SmallVec::new, |keymap| {
-            let contexts = self.context_path(dispatch_path);
-            keymap
-                .borrow()
-                .bindings_for_input(std::slice::from_ref(keystroke), &contexts)
-                .into_iter()
-                .map(|b| b.action().boxed_clone())
-                .collect()
-        });
-        KeyMatch { bindings }
+    crate::impl_fns! {
+        pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool => { if parent == child { return true; } let Some(parent_node) = self.focusable_node_ids.get(&parent).copied() else { return false }; let mut current = self.focusable_node_ids.get(&child).copied(); while let Some(node_id) = current { if node_id == parent_node { return true; } current = self.nodes[node_id.0].parent; } false };
+        pub(crate) fn dispatch_path(&self, node: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> => { let mut path = SmallVec::new(); let mut current = Some(node); while let Some(id) = current { path.push(id); current = self.nodes.get(id.0).and_then(|n| n.parent); } path.reverse(); path };
+        pub(crate) fn bindings_for_input(&self, keystroke: &Keystroke, dispatch_path: &[DispatchNodeId],) -> KeyMatch => { let bindings = self.keymap.as_ref().map_or_else(SmallVec::new, |keymap| { let contexts = self.context_path(dispatch_path); keymap .borrow() .bindings_for_input(std::slice::from_ref(keystroke), &contexts) .into_iter() .map(|b| b.action().boxed_clone()) .collect() }); KeyMatch { bindings } };
     }
 
     /// The tab stop after (or before, with `reverse`) `focused`, wrapping by `(tab_index, paint_order)`.
@@ -329,12 +238,8 @@ impl DispatchTree {
 mod tests {
     use super::*;
 
-    fn tree_with(stops: &[(u64, isize, bool)]) -> DispatchTree {
-        let mut tree = DispatchTree::default();
-        for &(id, tab_index, tab_stop) in stops {
-            tree.insert_tab_stop(FocusId(id), tab_index, tab_stop);
-        }
-        tree
+    crate::impl_fns! {
+        fn tree_with(stops: &[(u64, isize, bool)]) -> DispatchTree => { let mut tree = DispatchTree::default(); for &(id, tab_index, tab_stop) in stops { tree.insert_tab_stop(FocusId(id), tab_index, tab_stop); } tree };
     }
 
     #[test]

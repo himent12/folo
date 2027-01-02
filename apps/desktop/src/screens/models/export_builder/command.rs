@@ -152,24 +152,8 @@ crate::impl_fns! {
     fn push_flags(parts: &mut Vec<String>, flags: &[(bool, &str)]) => parts.extend(flags.iter().filter(|(on, _)| *on).map(|(_, f)| (*f).into()));
     fn push_precision_flag(parts: &mut Vec<String>, precision: PredictPrecision) => if precision != PredictPrecision::F32 { parts.push(format!("--precision {}", precision.label())); };
     pub(super) fn fmt_thresh(v: f32) -> String => format!("{:.2}", v.clamp(0.0, 1.0));
-}
-
-fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &[u8]) -> Option<&'a str> {
-    let bytes = s.as_bytes();
-    (bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
-        .then(|| &s[..s.len() - suffix.len()])
-}
-
-fn format_int8_suffix(method: QuantMethod, policy: QuantF32Policy, macs: QuantF32MacBudget) -> String {
-    let tag = match policy {
-        QuantF32Policy::Auto => [None, Some("f32-10"), Some("f32-15")][macs as usize],
-        QuantF32Policy::P5Tail => Some("p5-tail"),
-        QuantF32Policy::None => Some("full"),
-    };
-    match tag {
-        Some(tag) => format!("int8-{}-{tag}", method.label()),
-        None => format!("int8-{}", method.label()),
-    }
+    fn strip_ascii_suffix_ignore_case['a](s: &'a str, suffix: &[u8]) -> Option<&'a str> => { let bytes = s.as_bytes(); (bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)) .then(|| &s[..s.len() - suffix.len()]) };
+    fn format_int8_suffix(method: QuantMethod, policy: QuantF32Policy, macs: QuantF32MacBudget) -> String => { let tag = match policy { QuantF32Policy::Auto => [None, Some("f32-10"), Some("f32-15")][macs as usize], QuantF32Policy::P5Tail => Some("p5-tail"), QuantF32Policy::None => Some("full"), }; match tag { Some(tag) => format!("int8-{}-{tag}", method.label()), None => format!("int8-{}", method.label()), } };
 }
 
 fn strip_int8_stem_suffix(stem: &str) -> Option<&str> {
@@ -208,22 +192,8 @@ pub(super) fn derive_quant_output_path(
     if derived.eq_ignore_ascii_case(path) { format!("{base}-{suffix}-recal.folo") } else { derived }
 }
 
-fn resolved_model_path(
-    m: &Model,
-    quantized: bool,
-    state: &ModelCliState,
-    suffix: &str,
-) -> Option<(String, bool)> {
-    if let Some(path) = m.path.as_deref().filter(|p| !p.trim().is_empty()) {
-        let p = if quantized {
-            derive_quant_output_path(path, state.quant_method, state.quant_f32_policy, state.quant_f32_macs)
-        } else {
-            path.to_string()
-        };
-        return Some((p, true));
-    }
-    (m.source == Some(ModelSource::Published))
-        .then(|| (if quantized { format!("{}-{suffix}.folo", m.id) } else { m.id.clone() }, false))
+crate::impl_fns! {
+    fn resolved_model_path(m: &Model, quantized: bool, state: &ModelCliState, suffix: &str,) -> Option<(String, bool)> => { if let Some(path) = m.path.as_deref().filter(|p| !p.trim().is_empty()) { let p = if quantized { derive_quant_output_path(path, state.quant_method, state.quant_f32_policy, state.quant_f32_macs) } else { path.to_string() }; return Some((p, true)); } (m.source == Some(ModelSource::Published)) .then(|| (if quantized { format!("{}-{suffix}.folo", m.id) } else { m.id.clone() }, false)) };
 }
 
 fn resolve_model_path_arg(

@@ -10,20 +10,9 @@ const MAX_PROFILE_WARMUP: u32 = 20;
 const MAX_PROFILE_REPEATS: u32 = 100;
 const MAX_PROFILE_PIXEL_PASSES: u64 = 640 * 640 * 256;
 
-fn bad(msg: impl Into<String>) -> ApiError {
-    err("invalid_body", msg)
-}
-
-fn check_opt<T: std::fmt::Display>(
-    val: Option<T>,
-    ok: impl FnOnce(&T) -> bool,
-    field: &str,
-    rule: &str,
-) -> ApiResult<()> {
-    match val {
-        Some(v) if !ok(&v) => Err(bad(format!("field `{field}`: {rule}, got {v}"))),
-        _ => Ok(()),
-    }
+crate::impl_fns! {
+    fn bad(msg: impl Into<String>) -> ApiError => err("invalid_body", msg);
+    fn check_opt[T: std::fmt::Display](val: Option<T>, ok: impl FnOnce(&T) -> bool, field: &str, rule: &str,) -> ApiResult<()> => match val { Some(v) if !ok(&v) => Err(bad(format!("field `{field}`: {rule}, got {v}"))), _ => Ok(()), };
 }
 
 fn check_profile_request(req: &InferenceProfileRequest) -> ApiResult<()> {

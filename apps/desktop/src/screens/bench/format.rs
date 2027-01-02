@@ -35,64 +35,14 @@ crate::impl_fns! {
     pub fn calibration_none(e: &BenchEntry) -> String => match (&e.contestant, e.scored) { (_, true) => format!("none reached {CALIBRATION_FLOOR}"), (BenchContestant::Agent { .. }, false) => "no confidences".into(), (_, false) => "confidences not used".into() };
     /// The same in a sentence, in Studio's words (`axisWhyNot`).
     pub fn calibration_why_not(e: &BenchEntry) -> String => match (&e.contestant, e.scored) { (_, true) => format!("No detection on the unchanged images reached confidence {CALIBRATION_FLOOR}."), (BenchContestant::Agent { .. }, false) => "This agent entry did not report confidences on its detections, so there is nothing to calibrate.".into(), (_, false) => "It was added as giving no confidences, so any scores in its predictions were not used.".into() };
-}
-
-/// Who an entry is, in a few words: "folo-n · 640 px", "Claude Code · sonnet", "External model".
-pub fn contestant_line(e: &BenchEntry) -> String {
-    match &e.contestant {
-        BenchContestant::Model { arch, imgsz, .. } => format!("{arch} · {imgsz} px"),
-        BenchContestant::Agent { agent, model, effort } => format!(
-            "{} · {} · {} effort",
-            agent_name(*agent),
-            model.as_deref().unwrap_or("default model"),
-            effort.label().to_lowercase()
-        ),
-        BenchContestant::External => "External model".into(),
-    }
-}
-
-/// Where a benchmark's images came from: "shapes-1k · val", "rejects · labeling job", or generated.
-pub fn source_line(b: &Bench) -> String {
-    if is_generated_bench(b) {
-        return if b.source_name.trim().is_empty() { "generated".into() } else { b.source_name.clone() };
-    }
-    match &b.source {
-        BenchSource::Dataset { split, .. } => {
-            format!("{} · {}", b.source_name, split.map_or("val", |s| s.as_str()))
-        }
-        BenchSource::LabelJob { .. } => format!("{} · labeling job", b.source_name),
-    }
-}
-
-/// A loop's accuracy from its teacher to its latest graded student.
-pub fn loop_trend(l: &BenchLoop) -> String {
-    let first = l.generations.first().and_then(|g| g.map50_95);
-    let last = l.generations.iter().rev().filter(|g| g.generation > 0).find_map(|g| g.map50_95);
-    match (first, last) {
-        (Some(a), Some(z)) => format!("mAP50-95 {} → {}", f3(a), f3(z)),
-        (Some(a), None) => format!("teacher mAP50-95 {}", f3(a)),
-        _ => "–".into(),
-    }
-}
-
-/// The leaderboard's ranks: finished entries with the benchmark's fingerprint; ties share a rank (1, 1, 3).
-pub fn ranks(b: &Bench, entries: &[BenchEntry]) -> Vec<Option<usize>> {
-    let (mut n, mut prev) = (0, None::<((String, bool), usize)>);
-    entries
-        .iter()
-        .map(|e| {
-            (e.status == BenchEntryStatus::Done && e.fingerprint == b.fingerprint).then(|| {
-                n += 1;
-                let shown = e.score.as_ref().map(|s| (score_text(s.total), s.partial));
-                let rank = match (&prev, &shown) {
-                    (Some((p, r)), Some(s)) if p == s => *r,
-                    _ => n,
-                };
-                prev = shown.map(|s| (s, rank));
-                rank
-            })
-        })
-        .collect()
+    /// Who an entry is, in a few words: "folo-n · 640 px", "Claude Code · sonnet", "External model".
+    pub fn contestant_line(e: &BenchEntry) -> String => match &e.contestant { BenchContestant::Model { arch, imgsz, .. } => format!("{arch} · {imgsz} px"), BenchContestant::Agent { agent, model, effort } => format!( "{} · {} · {} effort", agent_name(*agent), model.as_deref().unwrap_or("default model"), effort.label().to_lowercase() ), BenchContestant::External => "External model".into(), };
+    /// Where a benchmark's images came from: "shapes-1k · val", "rejects · labeling job", or generated.
+    pub fn source_line(b: &Bench) -> String => { if is_generated_bench(b) { return if b.source_name.trim().is_empty() { "generated".into() } else { b.source_name.clone() }; } match &b.source { BenchSource::Dataset { split, .. } => { format!("{} · {}", b.source_name, split.map_or("val", |s| s.as_str())) } BenchSource::LabelJob { .. } => format!("{} · labeling job", b.source_name), } };
+    /// A loop's accuracy from its teacher to its latest graded student.
+    pub fn loop_trend(l: &BenchLoop) -> String => { let first = l.generations.first().and_then(|g| g.map50_95); let last = l.generations.iter().rev().filter(|g| g.generation > 0).find_map(|g| g.map50_95); match (first, last) { (Some(a), Some(z)) => format!("mAP50-95 {} → {}", f3(a), f3(z)), (Some(a), None) => format!("teacher mAP50-95 {}", f3(a)), _ => "–".into(), } };
+    /// The leaderboard's ranks: finished entries with the benchmark's fingerprint; ties share a rank (1, 1, 3).
+    pub fn ranks(b: &Bench, entries: &[BenchEntry]) -> Vec<Option<usize>> => { let (mut n, mut prev) = (0, None::<((String, bool), usize)>); entries .iter() .map(|e| { (e.status == BenchEntryStatus::Done && e.fingerprint == b.fingerprint).then(|| { n += 1; let shown = e.score.as_ref().map(|s| (score_text(s.total), s.partial)); let rank = match (&prev, &shown) { (Some((p, r)), Some(s)) if p == s => *r, _ => n, }; prev = shown.map(|s| (s, rank)); rank }) }) .collect() };
 }
 
 impl FoloApp {
@@ -125,14 +75,9 @@ pub fn plan_origin(plan: &BenchPlan, default_len: Option<usize>) -> Option<&'sta
 
 const SAME_WAY: &str = "Each condition changes every image the same way for every contestant.";
 
-/// The Plan tab's first line: who designed the plan, else where it comes from ([`plan_origin`]).
-pub fn plan_intro(designed_by: Option<&str>, plan: &BenchPlan, default_len: Option<usize>) -> String {
-    match (designed_by, plan_origin(plan, default_len)) {
-        (Some(who), _) => format!("{who}. {SAME_WAY}"),
-        (None, Some(origin)) if plan.conditions.is_empty() => origin.into(),
-        (None, Some(origin)) => format!("{origin} {SAME_WAY}"),
-        (None, None) => SAME_WAY.into(),
-    }
+crate::impl_fns! {
+    /// The Plan tab's first line: who designed the plan, else where it comes from ([`plan_origin`]).
+    pub fn plan_intro(designed_by: Option<&str>, plan: &BenchPlan, default_len: Option<usize>) -> String => match (designed_by, plan_origin(plan, default_len)) { (Some(who), _) => format!("{who}. {SAME_WAY}"), (None, Some(origin)) if plan.conditions.is_empty() => origin.into(), (None, Some(origin)) => format!("{origin} {SAME_WAY}"), (None, None) => SAME_WAY.into(), };
 }
 
 /// Why an entry is partial, one reason each, matching Studio's `partialWhy`.
@@ -193,21 +138,8 @@ mod tests {
         BBox, Backend, BenchDetection, BenchEntryImage, BenchImage, BenchPlanCondition, mock::MockBackend,
     };
 
-    fn accuracy(f1: f32, best_conf: f32) -> BenchAccuracy {
-        BenchAccuracy {
-            map50_95: 0.,
-            ci95: [0., 0.],
-            map50: 0.,
-            map75: 0.,
-            precision: if f1 > 0. { 0.8 } else { 0. },
-            recall: if f1 > 0. { 0.5 } else { 0. },
-            f1,
-            best_conf,
-            map_small: Some(0.),
-            map_medium: None,
-            map_large: None,
-            per_class: Vec::new(),
-        }
+    crate::impl_fns! {
+        fn accuracy(f1: f32, best_conf: f32) -> BenchAccuracy => BenchAccuracy { map50_95: 0., ci95: [0., 0.], map50: 0., map75: 0., precision: if f1 > 0. { 0.8 } else { 0. }, recall: if f1 > 0. { 0.5 } else { 0. }, f1, best_conf, map_small: Some(0.), map_medium: None, map_large: None, per_class: Vec::new(), };
     }
 
     fn page(conf: Option<f32>, images: usize, total: u64, dets: usize) -> BenchEntryImagePage {

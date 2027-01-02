@@ -16,12 +16,8 @@ crate::impl_fns! {
 }
 
 impl Window {
-    fn sync_pressed_button(&mut self, button: Option<MouseButton>) {
-        match button {
-            Some(btn) if !self.pressed_buttons.contains(&btn) => self.pressed_buttons.push(btn),
-            Some(_) => {}
-            None => self.pressed_buttons.clear(),
-        }
+    crate::impl_fns! {
+        fn sync_pressed_button(&mut self, button: Option<MouseButton>) => match button { Some(btn) if !self.pressed_buttons.contains(&btn) => self.pressed_buttons.push(btn), Some(_) => {} None => self.pressed_buttons.clear(), };
     }
 
     /// The `on_input` callback: updates mouse/modifier state, translates file drops, then dispatches.
@@ -229,43 +225,13 @@ impl Window {
         });
     }
 
-    /// Matches `keystroke` under the focus path's contexts and dispatches bound actions until handled.
-    pub(crate) fn dispatch_keystroke_bindings(&mut self, keystroke: &Keystroke, cx: &mut App) -> bool {
-        let Some(node) = self.focus_node() else { return false };
-        let path = self.rendered_frame.dispatch_tree.dispatch_path(node);
-        let matched = self.rendered_frame.dispatch_tree.bindings_for_input(keystroke, &path);
-        for action in matched.bindings {
-            self.dispatch_action_on_node(node, action.as_ref(), cx);
-            if !cx.propagate_event {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Sends unhandled key text to the focused input handler (for platforms without OS text input).
-    pub(crate) fn insert_text_for_key(&mut self, event: &KeyDownEvent, cx: &mut App) {
-        let m = event.keystroke.modifiers;
-        if m.control || m.alt || m.platform || m.function {
-            return;
-        }
-        let Some(text) = event.keystroke.key_char.as_deref() else { return };
-        let Some(handler) = self.input_handler.clone() else { return };
-        handler.0.borrow_mut().replace_text_in_range(None, text, self, cx);
-        cx.propagate_event = false;
-    }
-
-    /// Dispatches `action` from the focused element (or root) after current effects.
-    pub fn dispatch_action(&mut self, action: Box<dyn Action>, cx: &mut App) {
-        let focus = self.focused_id(cx);
-        let handle = self.handle;
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, window, cx| {
-                if let Some(node) = window.focus_node_for(focus) {
-                    window.dispatch_action_on_node(node, action.as_ref(), cx);
-                }
-            });
-        });
+    crate::impl_fns! {
+        /// Matches `keystroke` under the focus path's contexts and dispatches bound actions until handled.
+        pub(crate) fn dispatch_keystroke_bindings(&mut self, keystroke: &Keystroke, cx: &mut App) -> bool => { let Some(node) = self.focus_node() else { return false }; let path = self.rendered_frame.dispatch_tree.dispatch_path(node); let matched = self.rendered_frame.dispatch_tree.bindings_for_input(keystroke, &path); for action in matched.bindings { self.dispatch_action_on_node(node, action.as_ref(), cx); if !cx.propagate_event { return true; } } false };
+        /// Sends unhandled key text to the focused input handler (for platforms without OS text input).
+        pub(crate) fn insert_text_for_key(&mut self, event: &KeyDownEvent, cx: &mut App) => { let m = event.keystroke.modifiers; if m.control || m.alt || m.platform || m.function { return; } let Some(text) = event.keystroke.key_char.as_deref() else { return }; let Some(handler) = self.input_handler.clone() else { return }; handler.0.borrow_mut().replace_text_in_range(None, text, self, cx); cx.propagate_event = false; };
+        /// Dispatches `action` from the focused element (or root) after current effects.
+        pub fn dispatch_action(&mut self, action: Box<dyn Action>, cx: &mut App) => { let focus = self.focused_id(cx); let handle = self.handle; cx.defer(move |cx| { let _ = handle.update(cx, |_, window, cx| { if let Some(node) = window.focus_node_for(focus) { window.dispatch_action_on_node(node, action.as_ref(), cx); } }); }); };
     }
 
     /// GPUI's `dispatch_action_on_node`: global capture, window capture, window bubble, global bubble.
@@ -299,31 +265,11 @@ impl Window {
         let _ = cx.dispatch_global_action(action, DispatchPhase::Bubble);
     }
 
-    /// Leaving the window clears hover via a synthetic mouse-move with an empty hit test.
-    pub(crate) fn on_hover_status_change(&mut self, hovered: bool, cx: &mut App) {
-        if self.hovered.replace(hovered) == hovered {
-            return;
-        }
-        if !hovered {
-            let event = MouseMoveEvent {
-                position: self.mouse_position,
-                pressed_button: self.pressed_buttons.first().copied(),
-                modifiers: self.modifiers,
-            };
-            cx.propagate_event = true;
-            self.dispatch_mouse_event(&event, cx);
-        }
-        self.refresh();
-    }
-
-    /// Returns the non-occluded window control area under the mouse in the rendered frame.
-    pub fn hit_test_window_control(&self) -> Option<WindowControlArea> {
-        let hit_test = self.rendered_frame.hit_test(self.mouse_position);
-        self.rendered_frame
-            .window_control_hitboxes
-            .iter()
-            .find(|c| hit_test.ids.contains(&c.hitbox.id))
-            .map(|c| c.area)
+    crate::impl_fns! {
+        /// Leaving the window clears hover via a synthetic mouse-move with an empty hit test.
+        pub(crate) fn on_hover_status_change(&mut self, hovered: bool, cx: &mut App) => { if self.hovered.replace(hovered) == hovered { return; }; if !hovered { let event = MouseMoveEvent { position: self.mouse_position, pressed_button: self.pressed_buttons.first().copied(), modifiers: self.modifiers, }; cx.propagate_event = true; self.dispatch_mouse_event(&event, cx); } self.refresh(); };
+        /// Returns the non-occluded window control area under the mouse in the rendered frame.
+        pub fn hit_test_window_control(&self) -> Option<WindowControlArea> => { let hit_test = self.rendered_frame.hit_test(self.mouse_position); self.rendered_frame .window_control_hitboxes .iter() .find(|c| hit_test.ids.contains(&c.hitbox.id)) .map(|c| c.area) };
     }
 }
 

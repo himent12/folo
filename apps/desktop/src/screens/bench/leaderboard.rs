@@ -45,17 +45,8 @@ struct BoardCols {
 }
 
 impl BoardCols {
-    fn for_width(content_width: f32, confirming: bool) -> Self {
-        let (compact, actions_w) = (
-            content_width < 870. + MAP_W + if confirming { 76. } else { 12. },
-            if confirming { 132. } else { 68. },
-        );
-        let (rank_w, entry_min_w, score_w, axis_w, gap, pad_x) = if compact {
-            (20., if confirming { 112. } else { 176. }, 52., [48., 48., 46., 44., 44.], 6., 12.)
-        } else {
-            (24., 160., 68., [74., 70., 76., 64., 64.], 12., 16.)
-        };
-        Self { rank_w, entry_min_w, score_w, axis_w, actions_w, gap, pad_x, compact }
+    crate::impl_fns! {
+        fn for_width(content_width: f32, confirming: bool) -> Self => { let (compact, actions_w) = ( content_width < 870. + MAP_W + if confirming { 76. } else { 12. }, if confirming { 132. } else { 68. }, ); let (rank_w, entry_min_w, score_w, axis_w, gap, pad_x) = if compact { (20., if confirming { 112. } else { 176. }, 52., [48., 48., 46., 44., 44.], 6., 12.) } else { (24., 160., 68., [74., 70., 76., 64., 64.], 12., 16.) }; Self { rank_w, entry_min_w, score_w, axis_w, actions_w, gap, pad_x, compact } };
     }
 }
 
@@ -93,12 +84,8 @@ pub(crate) fn empty_leaderboard_copy(has_models: bool, has_agents: bool) -> &'st
 }
 
 impl FoloApp {
-    fn toggle_expanded_error(&mut self, bid: &str, eid: &str, cx: &mut Cx<'_>) {
-        let pair = (bid.to_string(), eid.to_string());
-        if !self.bench.expanded_errors.remove(&pair) {
-            self.bench.expanded_errors.insert(pair);
-        }
-        cx.notify();
+    crate::impl_fns! {
+        fn toggle_expanded_error(&mut self, bid: &str, eid: &str, cx: &mut Cx<'_>) => { let pair = (bid.to_string(), eid.to_string()); if !self.bench.expanded_errors.remove(&pair) { self.bench.expanded_errors.insert(pair); } cx.notify(); };
     }
 
     fn contender_option(&self, c: &Contender) -> (SharedString, Option<SharedString>) {

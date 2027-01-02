@@ -21,38 +21,10 @@ pub struct LogHistory {
 }
 
 impl LogHistory {
-    fn consume_overlap(&mut self, l: &LogLine) -> bool {
-        let key = (l.t.clone(), l.message.clone());
-        let Some(count) = self.snapshot_overlap.get_mut(&key) else { return false };
-        *count -= 1;
-        if *count == 0 {
-            self.snapshot_overlap.remove(&key);
-            if self.snapshot_overlap.is_empty() {
-                self.snapshot_cutoff = None;
-            }
-        }
-        true
-    }
-
-    fn trim_to_cap(&mut self) {
-        if let Some(cut) = self.lines.len().checked_sub(LOG_BUFFER_CAP).filter(|&n| n > 0) {
-            self.lines.drain(..cut);
-            self.dropped = self.dropped.saturating_add(cut as u64);
-        }
-    }
-
-    fn push_live(&mut self, l: LogLine) -> bool {
-        if let Some(cutoff) = &self.snapshot_cutoff {
-            if l.t.as_str() > cutoff.as_str() {
-                self.snapshot_cutoff = None;
-                self.snapshot_overlap.clear();
-            } else if self.consume_overlap(&l) {
-                return false;
-            }
-        }
-        self.lines.push(l);
-        self.trim_to_cap();
-        true
+    crate::impl_fns! {
+        fn consume_overlap(&mut self, l: &LogLine) -> bool => { let key = (l.t.clone(), l.message.clone()); let Some(count) = self.snapshot_overlap.get_mut(&key) else { return false }; *count -= 1; if *count == 0 { self.snapshot_overlap.remove(&key); if self.snapshot_overlap.is_empty() { self.snapshot_cutoff = None; } } true };
+        fn trim_to_cap(&mut self) => if let Some(cut) = self.lines.len().checked_sub(LOG_BUFFER_CAP).filter(|&n| n > 0) { self.lines.drain(..cut); self.dropped = self.dropped.saturating_add(cut as u64); };
+        fn push_live(&mut self, l: LogLine) -> bool => { if let Some(cutoff) = &self.snapshot_cutoff { if l.t.as_str() > cutoff.as_str() { self.snapshot_cutoff = None; self.snapshot_overlap.clear(); } else if self.consume_overlap(&l) { return false; } } self.lines.push(l); self.trim_to_cap(); true };
     }
 }
 
@@ -136,20 +108,8 @@ impl History {
         }
     }
 
-    fn snapshot(&self) -> Derived {
-        Derived {
-            loss: self.loss.each_ref().map(GrowingPoints::snapshot),
-            lr: self.lr.snapshot(),
-            ips: self.ips.snapshot(),
-            map50: self.map50.snapshot(),
-            map50_95: self.map50_95.snapshot(),
-            precision: self.precision.snapshot(),
-            recall: self.recall.snapshot(),
-            lr_max: self.lr_max,
-            ips_max: self.ips_max,
-            loss_max: self.loss_max,
-            loss_min: self.loss_min,
-        }
+    crate::impl_fns! {
+        fn snapshot(&self) -> Derived => Derived { loss: self.loss.each_ref().map(GrowingPoints::snapshot), lr: self.lr.snapshot(), ips: self.ips.snapshot(), map50: self.map50.snapshot(), map50_95: self.map50_95.snapshot(), precision: self.precision.snapshot(), recall: self.recall.snapshot(), lr_max: self.lr_max, ips_max: self.ips_max, loss_max: self.loss_max, loss_min: self.loss_min, };
     }
 }
 
@@ -177,11 +137,9 @@ impl RunData {
         self.history.take();
     }
 
-    /// The chart series for everything recorded so far.
-    pub fn derived(&self) -> Derived {
-        let mut history = self.history.borrow_mut();
-        history.catch_up(&self.metrics, self.spe);
-        history.snapshot()
+    crate::impl_fns! {
+        /// The chart series for everything recorded so far.
+        pub fn derived(&self) -> Derived => { let mut history = self.history.borrow_mut(); history.catch_up(&self.metrics, self.spe); history.snapshot() };
     }
 }
 
@@ -251,16 +209,9 @@ impl Store {
         self.prune_pending(run_id);
     }
 
-    /// Re-apply streamed lengths after a run list refresh.
-    pub fn sync_run_list(&mut self) {
-        let Some(runs) = self.runs.ready_mut() else { return };
-        for run in runs {
-            let length = self.lengths.get(&run.id).copied().unwrap_or_default();
-            Self::apply_length(run, length);
-            if let Some(Load::Ready(data)) = self.run_data.get_mut(&run.id) {
-                data.set_spe(run.steps_per_epoch);
-            }
-        }
+    crate::impl_fns! {
+        /// Re-apply streamed lengths after a run list refresh.
+        pub fn sync_run_list(&mut self) => { let Some(runs) = self.runs.ready_mut() else { return }; for run in runs { let length = self.lengths.get(&run.id).copied().unwrap_or_default(); Self::apply_length(run, length); if let Some(Load::Ready(data)) = self.run_data.get_mut(&run.id) { data.set_spe(run.steps_per_epoch); } } };
     }
 
     fn invalidate_samples(&mut self, run_id: &str, finished: bool) {
@@ -366,25 +317,8 @@ impl Store {
         }
     }
 
-    fn set_length(&mut self, run_id: &str, spe: u64, epochs: u32) {
-        if spe > 0 || epochs > 0 {
-            let l = self.lengths.entry(run_id.to_string()).or_default();
-            if spe > 0 {
-                l.0 = spe;
-            }
-            if epochs > 0 {
-                l.1 = epochs;
-            }
-        }
-        let length = self.lengths.get(run_id).copied().unwrap_or_default();
-        let mut run_spe = 0;
-        if let Some(r) = self.run_mut(run_id) {
-            Self::apply_length(r, length);
-            run_spe = r.steps_per_epoch;
-        }
-        if let Some(Load::Ready(d)) = self.run_data.get_mut(run_id) {
-            d.set_spe(run_spe);
-        }
+    crate::impl_fns! {
+        fn set_length(&mut self, run_id: &str, spe: u64, epochs: u32) => { if spe > 0 || epochs > 0 { let l = self.lengths.entry(run_id.to_string()).or_default(); if spe > 0 { l.0 = spe; }; if epochs > 0 { l.1 = epochs; } } let length = self.lengths.get(run_id).copied().unwrap_or_default(); let mut run_spe = 0; if let Some(r) = self.run_mut(run_id) { Self::apply_length(r, length); run_spe = r.steps_per_epoch; }; if let Some(Load::Ready(d)) = self.run_data.get_mut(run_id) { d.set_spe(run_spe); } };
     }
 }
 
@@ -480,14 +414,9 @@ mod tests {
         }
     }
 
-    /// Everything in `d`, with floats as bits so that broken values compare too.
-    fn bits(d: &Derived) -> (Vec<Vec<(u32, u32)>>, Vec<u32>) {
-        let series = d.loss.iter().chain([&d.lr, &d.ips, &d.map50, &d.map50_95, &d.precision, &d.recall]);
-        let limits = d.loss_max.iter().chain(&d.loss_min).chain([&d.lr_max, &d.ips_max]);
-        (
-            series.map(|p| p.iter().map(|p| (p.0.to_bits(), p.1.to_bits())).collect()).collect(),
-            limits.map(|v| v.to_bits()).collect(),
-        )
+    crate::impl_fns! {
+        /// Everything in `d`, with floats as bits so that broken values compare too.
+        fn bits(d: &Derived) -> (Vec<Vec<(u32, u32)>>, Vec<u32>) => { let series = d.loss.iter().chain([&d.lr, &d.ips, &d.map50, &d.map50_95, &d.precision, &d.recall]); let limits = d.loss_max.iter().chain(&d.loss_min).chain([&d.lr_max, &d.ips_max]); ( series.map(|p| p.iter().map(|p| (p.0.to_bits(), p.1.to_bits())).collect()).collect(), limits.map(|v| v.to_bits()).collect(), ) };
     }
 
     #[test]
@@ -506,7 +435,6 @@ mod tests {
         assert_eq!(bits(&d.derived()), bits(&whole(&d)));
         for n in 1..=90 {
             d.push_step(step(n));
-            // An older or repeated step is not recorded.
             d.push_step(step(n.div_ceil(2)));
             if n % 10 == 0 {
                 d.push_epoch(mk_epoch(n as u32 / 10));
@@ -517,14 +445,12 @@ mod tests {
                 64 => d.edit_metrics(|m| m.steps.truncate(60)),
                 _ => {}
             }
-            // Steps also arrive in batches between two redraws.
             if n % 4 != 1 {
                 assert_eq!(bits(&d.derived()), bits(&whole(&d)), "after step {n}");
             }
         }
         assert_eq!(d.metrics.steps.len(), 86);
 
-        // A redraw reads the same series again, and a step appends to them without copying the history.
         let at = |d: &RunData| d.derived().loss.map(|p| p.as_ptr());
         let before = d.derived();
         assert!(before.lr.ptr_eq(&d.derived().lr) && before.map50.ptr_eq(&d.derived().map50));
@@ -534,35 +460,29 @@ mod tests {
             d.push_step(step(n));
             assert_eq!(at(&d), start);
         }
-    }
 
-    #[test]
-    fn series_follow_edited_records_and_a_new_epoch_length() {
         let steps = (1..=30).map(|n| mk_step(n, ((n - 1) / 10 + 1) as u32, 10, 3)).collect();
         let mut d = RunData::new(RunMetrics { steps, epochs: (1..=3).map(mk_epoch).collect() }, 10);
         let mut seen = vec![bits(&d.derived())];
         let mut check = |d: &RunData, what: &str| {
             let now = bits(&d.derived());
-            assert_eq!(now, bits(&whole(d)), "{what}");
-            assert!(!seen.contains(&now), "{what} changes the series");
+            assert!(now == bits(&whole(d)) && !seen.contains(&now), "{what}");
             seen.push(now);
         };
-        // The number of records stays the same.
         d.edit_metrics(|m| m.steps[3].loss.total = 9.);
-        check(&d, "an edited step");
+        check(&d, "edited step");
         d.edit_metrics(|m| m.epochs[0].val.map50 = 0.9);
-        check(&d, "an edited epoch");
+        check(&d, "edited epoch");
         d.set_spe(25);
-        check(&d, "a new epoch length");
-        // Not through `set_spe`: the series themselves notice it.
+        check(&d, "new spe");
         d.spe = 5;
-        check(&d, "an epoch length set directly");
+        check(&d, "direct spe");
         d.set_spe(0);
         assert_eq!(d.spe(), 5);
     }
 
     #[test]
-    fn streamed_lengths_survive_stale_snapshots() {
+    fn streamed_lengths_survive_stale_and_reordered_snapshots() {
         let (_, mut store) = mock_store(4200);
         let mut runs = store.api.runs().unwrap();
         let rid = runs[0].id.clone();
@@ -588,8 +508,8 @@ mod tests {
         store.install_run_data(&rid, Ok(RunData::new(RunMetrics { steps: vec![], epochs: vec![] }, 0)));
         assert_eq!(store.run_data[&rid].ready().unwrap().spe, 25);
 
-        let (_, mut store) = mock_store(4200);
-        let mut runs = store.api.runs().unwrap();
+        let (api, mut store) = mock_store(4200);
+        let mut runs = api.runs().unwrap();
         runs[0].steps_per_epoch = 0;
         let (rid, stale_runs) = (runs[0].id.clone(), runs.clone());
         store.runs = Load::Ready(runs);
@@ -603,27 +523,30 @@ mod tests {
         store.install_run_data(&rid, Ok(RunData::new(hist, 0)));
         let d = store.run_data[&rid].ready().unwrap();
         assert_eq!((d.spe, d.derived().loss[3].last().map(|p| p.0)), (25, Some(5. / 25.)));
-    }
 
-    #[test]
-    fn reordered_snapshot_updates_each_history_with_its_own_length() {
         let (api, mut store) = mock_store(4200);
         let mut rows = api.runs().unwrap();
         rows.truncate(2);
         let [a, b] = [rows[0].id.clone(), rows[1].id.clone()];
-        rows[0].steps_per_epoch = 15;
-        rows[1].steps_per_epoch = 20;
+        (rows[0].steps_per_epoch, rows[1].steps_per_epoch) = (15, 20);
         store.lengths.insert(b.clone(), (42, 7));
         for id in [&a, &b] {
-            let metrics = RunMetrics { steps: vec![], epochs: vec![] };
-            store.run_data.insert(id.clone(), Load::Ready(RunData::new(metrics, 1)));
+            store.run_data.insert(
+                id.clone(),
+                Load::Ready(RunData::new(RunMetrics { steps: vec![], epochs: vec![] }, 1)),
+            );
         }
         rows.reverse();
         store.runs = Load::Ready(rows);
         store.sync_run_list();
-        assert_eq!(store.run_data[&a].ready().unwrap().spe, 15);
-        assert_eq!(store.run_data[&b].ready().unwrap().spe, 42);
-        assert_eq!(store.run(&b).unwrap().epochs, 7);
+        assert_eq!(
+            (
+                store.run_data[&a].ready().unwrap().spe,
+                store.run_data[&b].ready().unwrap().spe,
+                store.run(&b).unwrap().epochs
+            ),
+            (15, 42, 7)
+        );
     }
 
     #[test]

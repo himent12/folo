@@ -8,16 +8,8 @@ use crate::api::{Bench, BenchLoop, BenchLoopStatus, BenchLoopVerdict, Label, tim
 use crate::screens::loading_rows;
 
 impl FoloApp {
-    pub(super) fn bench_loops(
-        &mut self,
-        t: &Theme,
-        b: &Bench,
-        loops: &Load<Vec<BenchLoop>>,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        let form = self.bench.new_loop.is_some().then(|| self.new_loop_form(t, b, w, cx));
-        vstack(16.).children(form).child(self.bench_loops_table(t, b, loops, w, cx)).any()
+    crate::impl_fns! {
+        pub(super) fn bench_loops(&mut self, t: &Theme, b: &Bench, loops: &Load<Vec<BenchLoop>>, w: &mut Window, cx: &mut Cx<'_>,) -> El => { let form = self.bench.new_loop.is_some().then(|| self.new_loop_form(t, b, w, cx)); vstack(16.).children(form).child(self.bench_loops_table(t, b, loops, w, cx)).any() };
     }
 
     fn bench_loops_table(

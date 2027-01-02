@@ -88,20 +88,7 @@ impl BuiltPath<ScaledPixels> {
 crate::impl_fns! {
     /// Pushes a path scaled to device pixels, faded by element opacity, and clipped by the content mask.
     pub fn paint_path(scene: &mut Scene, cx: &StylePaint, path: &BuiltPath<Pixels>, color: impl Into<Background>) => push_path(scene, cx, path.bounds, color.into(), || crate::path_cache::scaled_path_data(path, cx.scale_factor));
-}
-
-fn push_path(
-    scene: &mut Scene,
-    cx: &StylePaint,
-    bounds: Bounds<Pixels>,
-    color: Background,
-    path: impl FnOnce() -> Arc<PathData>,
-) {
-    let bounds = bounds.scale(cx.scale_factor);
-    let clip = cx.content_mask.scale(cx.scale_factor).bounds;
-    if !bounds.intersect(&clip).is_empty() {
-        scene.push_path(crate::scene::Path { bounds, clip, path: path(), paint: color.opacity(cx.opacity) });
-    }
+    fn push_path(scene: &mut Scene, cx: &StylePaint, bounds: Bounds<Pixels>, color: Background, path: impl FnOnce() -> Arc<PathData>,) => { let bounds = bounds.scale(cx.scale_factor); let clip = cx.content_mask.scale(cx.scale_factor).bounds; if !bounds.intersect(&clip).is_empty() { scene.push_path(crate::scene::Path { bounds, clip, path: path(), paint: color.opacity(cx.opacity) }); } };
 }
 
 /// Fills the area between `curve` and the horizontal line at `bottom`. It paints what a [`PathBuilder::fill`] of that
@@ -135,15 +122,9 @@ pub fn paint_area(
     push_path(scene, cx, bounds, color.into(), || Arc::new(PathData::from_outline(outline, cx.scale_factor)));
 }
 
-/// The filled polygon through `outline` in device pixels. Empty if lyon cannot tessellate it.
-pub(crate) fn tessellate_outline(outline: &[Point<Pixels>], scale_factor: f32) -> Tessellation {
-    let mut b = PathBuilder::fill();
-    b.add_polygon(outline, true);
-    let Ok(path) = b.build_uncached() else { return Tessellation::default() };
-    Tessellation {
-        triangles: path.triangles.iter().map(|p| p.scale(scale_factor)).collect(),
-        bounds: (!path.triangles.is_empty()).then_some(path.bounds.scale(scale_factor)),
-    }
+crate::impl_fns! {
+    /// The filled polygon through `outline` in device pixels. Empty if lyon cannot tessellate it.
+    pub(crate) fn tessellate_outline(outline: &[Point<Pixels>], scale_factor: f32) -> Tessellation => { let mut b = PathBuilder::fill(); b.add_polygon(outline, true); let Ok(path) = b.build_uncached() else { return Tessellation::default() }; Tessellation { triangles: path.triangles.iter().map(|p| p.scale(scale_factor)).collect(), bounds: (!path.triangles.is_empty()).then_some(path.bounds.scale(scale_factor)), } };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,16 +146,8 @@ struct SubPath {
 struct Affine([f32; 6]);
 
 impl Affine {
-    fn then(self, Affine([na, nb, nc, nd, ne, nf]): Affine) -> Affine {
-        let [a, b, c, d, e, f] = self.0;
-        Affine([
-            a * na + b * nc,
-            a * nb + b * nd,
-            c * na + d * nc,
-            c * nb + d * nd,
-            e * na + f * nc + ne,
-            e * nb + f * nd + nf,
-        ])
+    crate::impl_fns! {
+        fn then(self, Affine([na, nb, nc, nd, ne, nf]): Affine) -> Affine => { let [a, b, c, d, e, f] = self.0; Affine([ a * na + b * nc, a * nb + b * nd, c * na + d * nc, c * nb + d * nd, e * na + f * nc + ne, e * nb + f * nd + nf, ]) };
     }
 }
 
@@ -216,60 +189,15 @@ impl PathBuilder {
         pub fn rotate(&mut self, angle: f32) => { let (sin, cos) = angle.to_radians().sin_cos(); self.then_transform(Affine([cos, sin, -sin, cos, 0., 0.])); };
         /// Builds the path (transform, dash, tessellate), reusing recent results via [`crate::path_cache`].
         pub fn build(self) -> anyhow::Result<BuiltPath<Pixels>> => crate::path_cache::cached(|k| self.write_key(k), || self.build_uncached());
-    }
-    /// Sets alternating on/off dash lengths (an odd list is repeated once, as SVG does).
-    pub fn dash_array(mut self, dash_array: &[Pixels]) -> Self {
-        let mut array = dash_array.to_vec();
-        if dash_array.len() % 2 == 1 {
-            array.extend_from_slice(dash_array);
-        }
-        self.dash_array = Some(array);
-        self
-    }
-
-    /// Starts a new contour at `to` (ending the current one, open).
-    pub fn move_to(&mut self, to: Point<Pixels>) {
-        self.subpaths.push(SubPath { start: to, segments: Vec::new(), closed: false });
-        self.in_subpath = true;
-        self.current = to;
-        self.first = to;
-    }
-
-    fn push(&mut self, segment: Segment, to: Point<Pixels>) {
-        if !self.in_subpath {
-            self.move_to(self.current);
-        }
-        if let Some(subpath) = self.subpaths.last_mut() {
-            subpath.segments.push(segment);
-        }
-        self.current = to;
-    }
-
-    /// Adds a polygon as its own contour.
-    pub fn add_polygon(&mut self, points: &[Point<Pixels>], closed: bool) {
-        let Some((&first, rest)) = points.split_first() else {
-            return;
-        };
-        self.move_to(first);
-        for &p in rest {
-            self.line_to(p);
-        }
-        if closed {
-            self.close();
-        } else {
-            self.in_subpath = false;
-        }
-    }
-
-    /// Closes the current contour; the current point returns to its start.
-    pub fn close(&mut self) {
-        if self.in_subpath {
-            if let Some(subpath) = self.subpaths.last_mut() {
-                subpath.closed = true;
-            }
-            self.in_subpath = false;
-            self.current = self.first;
-        }
+        /// Sets alternating on/off dash lengths (an odd list is repeated once, as SVG does).
+        pub fn dash_array(mut self, dash_array: &[Pixels]) -> Self => { let mut array = dash_array.to_vec(); if dash_array.len() % 2 == 1 { array.extend_from_slice(dash_array); } self.dash_array = Some(array); self };
+        /// Starts a new contour at `to` (ending the current one, open).
+        pub fn move_to(&mut self, to: Point<Pixels>) => { self.subpaths.push(SubPath { start: to, segments: Vec::new(), closed: false }); self.in_subpath = true; self.current = to; self.first = to; };
+        fn push(&mut self, segment: Segment, to: Point<Pixels>) => { if !self.in_subpath { self.move_to(self.current); }; if let Some(subpath) = self.subpaths.last_mut() { subpath.segments.push(segment); } self.current = to; };
+        /// Adds a polygon as its own contour.
+        pub fn add_polygon(&mut self, points: &[Point<Pixels>], closed: bool) => { let Some((&first, rest)) = points.split_first() else { return; }; self.move_to(first); for &p in rest { self.line_to(p); }; if closed { self.close(); } else { self.in_subpath = false; } };
+        /// Closes the current contour; the current point returns to its start.
+        pub fn close(&mut self) => if self.in_subpath { if let Some(subpath) = self.subpaths.last_mut() { subpath.closed = true; } self.in_subpath = false; self.current = self.first; };
     }
 
     /// Encodes all inputs of [`Self::build`] as `u32` words (floats by bits) for exact cache matching.

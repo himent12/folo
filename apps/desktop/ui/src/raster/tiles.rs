@@ -49,22 +49,9 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    pub fn new(workers: usize) -> Self {
-        let shared = Arc::new(Shared::default());
-        let workers = (0..workers)
-            .map(|i| {
-                let shared = shared.clone();
-                std::thread::Builder::new()
-                    .name(format!("folo-ui-raster-{i}"))
-                    .spawn(move || worker(&shared))
-                    .expect("spawn a raster thread")
-            })
-            .collect();
-        Self { shared, workers }
-    }
-
-    pub fn threads(&self) -> usize {
-        self.workers.len() + 1
+    crate::impl_fns! {
+        pub fn new(workers: usize) -> Self => { let shared = Arc::new(Shared::default()); let workers = (0..workers) .map(|i| { let shared = shared.clone(); std::thread::Builder::new() .name(format!("folo-ui-raster-{i}")) .spawn(move || worker(&shared)) .expect("spawn a raster thread") }) .collect(); Self { shared, workers } };
+        pub fn threads(&self) -> usize => self.workers.len() + 1;
     }
 
     pub fn run<'a>(&self, job: &'a (dyn Fn() + Sync + 'a)) {
@@ -97,17 +84,8 @@ impl Pool {
     }
 }
 
-pub(crate) fn for_each<T: Send>(pool: Option<&Pool>, tasks: Vec<T>, f: &(dyn Fn(T) + Sync)) {
-    match pool {
-        Some(pool) if tasks.len() > 1 => {
-            let queue = Mutex::new(tasks);
-            pool.run(&|| loop {
-                let Some(t) = lock(&queue).pop() else { break };
-                f(t);
-            });
-        }
-        _ => tasks.into_iter().for_each(f),
-    }
+crate::impl_fns! {
+    pub(crate) fn for_each[T: Send](pool: Option<&Pool>, tasks: Vec<T>, f: &(dyn Fn(T) + Sync)) => match pool { Some(pool) if tasks.len() > 1 => { let queue = Mutex::new(tasks); pool.run(&|| loop { let Some(t) = lock(&queue).pop() else { break }; f(t); }); } _ => tasks.into_iter().for_each(f), };
 }
 
 fn worker(shared: &Shared) {
@@ -141,12 +119,8 @@ fn worker(shared: &Shared) {
 }
 
 impl Drop for Pool {
-    fn drop(&mut self) {
-        lock(&self.shared.state).shutdown = true;
-        self.shared.start.notify_all();
-        for w in self.workers.drain(..) {
-            let _ = w.join();
-        }
+    crate::impl_fns! {
+        fn drop(&mut self) => { lock(&self.shared.state).shutdown = true; self.shared.start.notify_all(); for w in self.workers.drain(..) { let _ = w.join(); } };
     }
 }
 
@@ -165,16 +139,9 @@ struct ListPtr(*mut u32);
 // SAFETY: used only by `Tiles::bin_within`, whose threads write disjoint (tile, part) ranges.
 unsafe impl Sync for ListPtr {}
 
-#[inline]
-fn count_items(counts: &mut [u32], items: &[Item], cols: usize) {
-    for it in items {
-        let [x0, y0, x1, y1] = it.tiles.map(|v| v as usize);
-        for ty in y0..y1 {
-            for c in &mut counts[ty * cols + x0..ty * cols + x1] {
-                *c += 1;
-            }
-        }
-    }
+crate::impl_fns! {
+    #[inline]
+    fn count_items(counts: &mut [u32], items: &[Item], cols: usize) => for it in items { let [x0, y0, x1, y1] = it.tiles.map(|v| v as usize); for ty in y0..y1 { for c in &mut counts[ty * cols + x0..ty * cols + x1] { *c += 1; } } };
 }
 
 #[inline]
@@ -207,23 +174,8 @@ pub(crate) struct Tiles {
 }
 
 impl Tiles {
-    pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        let (w, h) = (width as i32, height as i32);
-        if w == self.width && h == self.height && !self.hashes.is_empty() {
-            return false;
-        }
-        self.width = w;
-        self.height = h;
-        self.cols = (w + TILE - 1) / TILE;
-        self.rows = (h + TILE - 1) / TILE;
-        let n = (self.cols * self.rows) as usize;
-        self.hashes = vec![None; n];
-        self.start = vec![0; n];
-        self.occluded = vec![false; n];
-        true
-    }
-
     crate::impl_fns! {
+        pub fn resize(&mut self, width: u32, height: u32) -> bool => { let (w, h) = (width as i32, height as i32); if w == self.width && h == self.height && !self.hashes.is_empty() { return false; } self.width = w; self.height = h; self.cols = (w + TILE - 1) / TILE; self.rows = (h + TILE - 1) / TILE; let n = (self.cols * self.rows) as usize; self.hashes = vec![None; n]; self.start = vec![0; n]; self.occluded = vec![false; n]; true };
         pub(crate) fn invalidate(&mut self) => self.hashes.fill(None);
         pub(crate) fn len(&self) -> usize => (self.cols * self.rows) as usize;
         pub(crate) fn rect(&self, t: usize) -> IRect => tile_rect(t, self.cols, self.width, self.height);
@@ -340,30 +292,10 @@ impl Tiles {
         }
     }
 
-    /// Check the bounding rectangle of the animated items, in tile coordinates. Always redo the
-    /// opaque cut from the full list, since fading a cover can expose items below it.
-    pub fn diff_region(&mut self, items: &[Item], salt: u64, dirty: &mut Vec<u32>, region: IRect) {
-        dirty.clear();
-        for y in region.y0..region.y1 {
-            for x in region.x0..region.x1 {
-                let t = (y * self.cols + x) as usize;
-                if diff_tile(
-                    t,
-                    self.cols,
-                    self.width,
-                    self.height,
-                    &self.offsets,
-                    &self.list,
-                    items,
-                    salt,
-                    &mut self.hashes[t],
-                    &mut self.start[t],
-                    &mut self.occluded[t],
-                ) {
-                    dirty.push(t as u32);
-                }
-            }
-        }
+    crate::impl_fns! {
+        /// Check the bounding rectangle of the animated items, in tile coordinates. Always redo the
+        /// opaque cut from the full list, since fading a cover can expose items below it.
+        pub fn diff_region(&mut self, items: &[Item], salt: u64, dirty: &mut Vec<u32>, region: IRect) => { dirty.clear(); for y in region.y0..region.y1 { for x in region.x0..region.x1 { let t = (y * self.cols + x) as usize; if diff_tile( t, self.cols, self.width, self.height, &self.offsets, &self.list, items, salt, &mut self.hashes[t], &mut self.start[t], &mut self.occluded[t], ) { dirty.push(t as u32); } } } };
     }
 
     /// Merges ascending dirty tiles into rectangles: runs along rows, then matching spans down rows.
@@ -451,16 +383,8 @@ fn diff_tile(
     changed
 }
 
-fn fitting_items(items: &[Item], limit: u64) -> usize {
-    let mut total = 0u64;
-    for (i, it) in items.iter().enumerate() {
-        let [x0, y0, x1, y1] = it.tiles.map(u64::from);
-        total += x1.saturating_sub(x0) * y1.saturating_sub(y0);
-        if total > limit {
-            return i;
-        }
-    }
-    items.len()
+crate::impl_fns! {
+    fn fitting_items(items: &[Item], limit: u64) -> usize => { let mut total = 0u64; for (i, it) in items.iter().enumerate() { let [x0, y0, x1, y1] = it.tiles.map(u64::from); total += x1.saturating_sub(x0) * y1.saturating_sub(y0); if total > limit { return i; } } items.len() };
 }
 
 #[cfg(test)]

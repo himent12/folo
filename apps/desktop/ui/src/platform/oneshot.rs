@@ -27,24 +27,10 @@ pub struct Sender<T> {
 }
 
 impl<T> Sender<T> {
-    /// Sends the value. Fails (giving it back) if the receiver is gone.
-    pub fn send(self, value: T) -> Result<(), T> {
-        if Arc::strong_count(&self.state) == 1 {
-            return Err(value);
-        }
-        self.update_and_wake(|s| s.value = Some(value));
-        Ok(())
-    }
-
-    fn update_and_wake(&self, f: impl FnOnce(&mut State<T>)) {
-        let waker = {
-            let mut state = self.state.lock();
-            f(&mut state);
-            state.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+    crate::impl_fns! {
+        /// Sends the value. Fails (giving it back) if the receiver is gone.
+        pub fn send(self, value: T) -> Result<(), T> => { if Arc::strong_count(&self.state) == 1 { return Err(value); } self.update_and_wake(|s| s.value = Some(value)); Ok(()) };
+        fn update_and_wake(&self, f: impl FnOnce(&mut State<T>)) => { let waker = { let mut state = self.state.lock(); f(&mut state); state.waker.take() }; if let Some(waker) = waker { waker.wake(); } };
     }
 }
 
@@ -58,30 +44,17 @@ pub struct Receiver<T> {
 }
 
 impl<T> Receiver<T> {
-    /// The value if it has arrived (`Ok(None)`: not yet).
-    pub fn try_recv(&mut self) -> Result<Option<T>, Canceled> {
-        let mut state = self.state.lock();
-        match state.value.take() {
-            Some(value) => Ok(Some(value)),
-            None if state.sender_gone => Err(Canceled),
-            None => Ok(None),
-        }
+    crate::impl_fns! {
+        /// The value if it has arrived (`Ok(None)`: not yet).
+        pub fn try_recv(&mut self) -> Result<Option<T>, Canceled> => { let mut state = self.state.lock(); match state.value.take() { Some(value) => Ok(Some(value)), None if state.sender_gone => Err(Canceled), None => Ok(None), } };
     }
 }
 
 impl<T> Future for Receiver<T> {
     type Output = Result<T, Canceled>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.state.lock();
-        if let Some(value) = state.value.take() {
-            Poll::Ready(Ok(value))
-        } else if state.sender_gone {
-            Poll::Ready(Err(Canceled))
-        } else {
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        }
+    crate::impl_fns! {
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> => { let mut state = self.state.lock(); if let Some(value) = state.value.take() { Poll::Ready(Ok(value)) } else if state.sender_gone { Poll::Ready(Err(Canceled)) } else { state.waker = Some(cx.waker().clone()); Poll::Pending } };
     }
 }
 

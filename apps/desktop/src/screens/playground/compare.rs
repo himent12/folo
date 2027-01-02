@@ -142,28 +142,16 @@ pub struct CompareSummary {
 }
 
 impl CompareSummary {
-    /// Returns class rows matching `filter`.
-    pub fn filtered_classes(&self, filter: CompareClassFilter) -> Vec<&CompareClassRow> {
-        let want = match filter {
-            CompareClassFilter::All => return self.classes.iter().collect(),
-            CompareClassFilter::Both => CompareClassStatus::Both,
-            CompareClassFilter::OnlyA => CompareClassStatus::OnlyA,
-            CompareClassFilter::OnlyB => CompareClassStatus::OnlyB,
-        };
-        self.classes.iter().filter(|r| r.status == Some(want)).collect()
+    crate::impl_fns! {
+        /// Returns class rows matching `filter`.
+        pub fn filtered_classes(&self, filter: CompareClassFilter) -> Vec<&CompareClassRow> => { let want = match filter { CompareClassFilter::All => return self.classes.iter().collect(), CompareClassFilter::Both => CompareClassStatus::Both, CompareClassFilter::OnlyA => CompareClassStatus::OnlyA, CompareClassFilter::OnlyB => CompareClassStatus::OnlyB, }; self.classes.iter().filter(|r| r.status == Some(want)).collect() };
     }
 }
 
-/// Picks a sensible default Model B for `model_a`: prefers another detector with the same class
-/// list, then any other distinct detector, falling back to `model_a` in single-model workspaces.
-pub fn pick_default_model_b<'a>(model_a: Option<&Model>, models: &'a [Model]) -> Option<&'a Model> {
-    let detectors = || models.iter().filter(|m| is_detector(m));
-    let Some(a) = model_a else { return detectors().nth(1).or_else(|| detectors().next()) };
-    detectors()
-        .find(|m| m.id != a.id && m.classes == a.classes)
-        .or_else(|| detectors().find(|m| m.id != a.id))
-        .or_else(|| detectors().find(|m| m.id == a.id))
-        .or_else(|| detectors().next())
+crate::impl_fns! {
+    /// Picks a sensible default Model B for `model_a`: prefers another detector with the same class
+    /// list, then any other distinct detector, falling back to `model_a` in single-model workspaces.
+    pub fn pick_default_model_b['a](model_a: Option<&Model>, models: &'a [Model]) -> Option<&'a Model> => { let detectors = || models.iter().filter(|m| is_detector(m)); let Some(a) = model_a else { return detectors().nth(1).or_else(|| detectors().next()) }; detectors() .find(|m| m.id != a.id && m.classes == a.classes) .or_else(|| detectors().find(|m| m.id != a.id)) .or_else(|| detectors().find(|m| m.id == a.id)) .or_else(|| detectors().next()) };
 }
 
 /// Summarizes detection count delta, latency A vs B, and shared/unique class breakdowns.
@@ -441,10 +429,8 @@ mod tests {
     use crate::api::Backend;
     use crate::app::test_helpers::json_file;
 
-    fn fake_model(id: &str, name: &str, classes: &[&str]) -> Model {
-        let mut m = crate::api::mock::MockBackend::new(4200, true).models().unwrap().remove(0);
-        (m.id, m.name, m.classes) = (id.into(), name.into(), classes.iter().map(|s| (*s).into()).collect());
-        m
+    crate::impl_fns! {
+        fn fake_model(id: &str, name: &str, classes: &[&str]) -> Model => { let mut m = crate::api::mock::MockBackend::new(4200, true).models().unwrap().remove(0); (m.id, m.name, m.classes) = (id.into(), name.into(), classes.iter().map(|s| (*s).into()).collect()); m };
     }
 
     #[test]

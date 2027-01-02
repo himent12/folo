@@ -85,18 +85,9 @@ pub fn default_compare_runs(runs: &[Run], preferred: Option<&str>) -> Vec<String
     out
 }
 
-/// Deduplicates `ids`, drops runs no longer present in `runs`, and enforces `RUN_COMPARE_MAX`.
-pub fn reconcile_compare_runs(ids: &[String], runs: &[Run]) -> Vec<String> {
-    let known: HashSet<&str> = runs.iter().map(|r| r.id.as_str()).collect();
-    let mut seen = HashSet::new();
-    ids.iter()
-        .filter(|id| known.contains(id.as_str()) && seen.insert(id.as_str()))
-        .take(RUN_COMPARE_MAX)
-        .cloned()
-        .collect()
-}
-
 crate::impl_fns! {
+    /// Deduplicates `ids`, drops runs no longer present in `runs`, and enforces `RUN_COMPARE_MAX`.
+    pub fn reconcile_compare_runs(ids: &[String], runs: &[Run]) -> Vec<String> => { let known: HashSet<&str> = runs.iter().map(|r| r.id.as_str()).collect(); let mut seen = HashSet::new(); ids.iter() .filter(|id| known.contains(id.as_str()) && seen.insert(id.as_str())) .take(RUN_COMPARE_MAX) .cloned() .collect() };
     /// True when all compared runs trained on the same dataset (or fewer than 2 runs are compared).
     pub fn same_dataset(runs: &[Run]) -> bool => runs.first().is_none_or(|f| runs.iter().all(|r| r.config.dataset_id == f.config.dataset_id));
     pub fn map_x(x: f32, planned_epochs: u32, x_axis: CompareXAxis) -> f32 => match x_axis { CompareXAxis::Epochs => x, CompareXAxis::Progress => (x / planned_epochs.max(1) as f32 * 100.0).clamp(0.0, 100.0) };
@@ -105,17 +96,7 @@ crate::impl_fns! {
     pub fn build_map_points(run: &Run, data: &RunData, metric: CompareMapMetric, x_axis: CompareXAxis) -> Points => { let d = data.derived(); project_points(match metric { CompareMapMetric::Map50_95 => &d.map50_95, CompareMapMetric::Map50 => &d.map50 }, run.epochs, x_axis) };
     /// The finite points of a run's loss curve, kept like [`build_map_points`].
     pub fn build_loss_points(run: &Run, data: &RunData, part: usize, x_axis: CompareXAxis) -> Points => project_points(&data.derived().loss[part.min(3)], run.epochs, x_axis);
-}
-
-pub fn shared_x_max(runs: &[Run], series: &[Points], x_axis: CompareXAxis) -> f32 {
-    match x_axis {
-        CompareXAxis::Progress => 100.0,
-        CompareXAxis::Epochs => {
-            let from_series = series.iter().map(|pts| extents(pts).x.1).fold(0.0f32, f32::max);
-            let from_runs = runs.iter().map(|r| r.epoch.max(1) as f32).fold(0.0f32, f32::max);
-            from_series.max(from_runs).max(1.0)
-        }
-    }
+    pub fn shared_x_max(runs: &[Run], series: &[Points], x_axis: CompareXAxis) -> f32 => match x_axis { CompareXAxis::Progress => 100.0, CompareXAxis::Epochs => { let from_series = series.iter().map(|pts| extents(pts).x.1).fold(0.0f32, f32::max); let from_runs = runs.iter().map(|r| r.epoch.max(1) as f32).fold(0.0f32, f32::max); from_series.max(from_runs).max(1.0) } };
 }
 
 /// Marks which runs hold the highest `best.map50_95` within their dataset group (at 3-decimal

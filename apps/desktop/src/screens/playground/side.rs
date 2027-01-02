@@ -10,19 +10,9 @@ use crate::screens::{image_canvas, loading_rows};
 use crate::store::ImgKind;
 use crate::viz::Fit;
 
-/// "gpu:0" as the adapter's name ("RTX 4080 SUPER"), "cpu" as "CPU"; anything else as given.
-fn device_name(device: &str, system: Option<&SystemInfo>) -> String {
-    if let Some(name) = device.strip_prefix("local:") {
-        return format!("{name} in this app");
-    }
-    if device == "cpu" {
-        return "CPU".into();
-    }
-    device
-        .strip_prefix("gpu:")
-        .and_then(|n| n.parse::<u32>().ok())
-        .and_then(|n| system?.gpus.iter().find(|g| g.ordinal == n))
-        .map_or_else(|| device.to_string(), |g| short_gpu(&g.name))
+crate::impl_fns! {
+    /// "gpu:0" as the adapter's name ("RTX 4080 SUPER"), "cpu" as "CPU"; anything else as given.
+    fn device_name(device: &str, system: Option<&SystemInfo>) -> String => { if let Some(name) = device.strip_prefix("local:") { return format!("{name} in this app"); }; if device == "cpu" { return "CPU".into(); } device .strip_prefix("gpu:") .and_then(|n| n.parse::<u32>().ok()) .and_then(|n| system?.gpus.iter().find(|g| g.ordinal == n)) .map_or_else(|| device.to_string(), |g| short_gpu(&g.name)) };
 }
 
 /// Latency breakdown strip at the foot of the Playground side rail.

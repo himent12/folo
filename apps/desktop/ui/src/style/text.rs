@@ -102,17 +102,8 @@ pub struct HighlightStyle {
 impl Eq for HighlightStyle {}
 
 impl Hash for HighlightStyle {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (
-            self.color,
-            self.font_weight,
-            self.font_style,
-            self.background_color,
-            self.underline,
-            self.strikethrough,
-        )
-            .hash(state);
-        state.write_u32(u32::from_be_bytes(self.fade_out.map(f32::to_be_bytes).unwrap_or_default()));
+    crate::impl_fns! {
+        fn hash[H: Hasher](&self, state: &mut H) => { ( self.color, self.font_weight, self.font_style, self.background_color, self.underline, self.strikethrough, ) .hash(state); state.write_u32(u32::from_be_bytes(self.fade_out.map(f32::to_be_bytes).unwrap_or_default())); };
     }
 }
 

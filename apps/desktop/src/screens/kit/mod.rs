@@ -157,40 +157,10 @@ crate::impl_fns! {
     pub fn agent_unavailable_reason(agents: Option<&[LabelAgent]>, selected: Option<&LabelAgent>, loading_msg: &'static str) -> Option<&'static str> => if agents.is_none() { Some(loading_msg) } else if !selected.is_some_and(|a| a.available) { Some("Install Claude Code, Codex, or Antigravity on the server") } else { None };
     /// Returns a replacement default coding agent when `current` is absent or unavailable.
     pub fn pick_default_agent(agents: &[LabelAgent], current: Option<LabelAgentId>) -> Option<&LabelAgent> => (!current.is_some_and(|id| agents.iter().any(|a| a.id == id && a.available))).then(|| agents.iter().find(|a| a.available).or_else(|| agents.first())).flatten();
-}
-/// Greedily enables optional columns in priority order while they fit within `content - inset`.
-pub fn fit_cols<const N: usize>(
-    content: f32,
-    inset: f32,
-    base: f32,
-    gap: f32,
-    widths: [f32; N],
-) -> [bool; N] {
-    let inner = (content - inset).max(0.);
-    let mut used = base;
-    widths.map(|w| {
-        let ok = used + w + gap <= inner;
-        if ok {
-            used += w + gap;
-        }
-        ok
-    })
-}
-/// Appends column headers to `row` (`w == 0.` flexes, `right` right-aligns, else left-aligns).
-pub fn th_cells(row: Div, t: &Theme, cols: &[(&str, f32, bool)]) -> Div {
-    row.children(cols.iter().map(|&(label, w, right)| {
-        let h = crate::screens::th(t, label);
-        if w == 0. {
-            flex_cell(h)
-        } else if right {
-            right_cell(w, h)
-        } else {
-            fixed_cell(w, h)
-        }
-    }))
-}
-
-crate::impl_fns! {
+    /// Greedily enables optional columns in priority order while they fit within `content - inset`.
+    pub fn fit_cols[const N: usize](content: f32, inset: f32, base: f32, gap: f32, widths: [f32; N],) -> [bool; N] => { let inner = (content - inset).max(0.); let mut used = base; widths.map(|w| { let ok = used + w + gap <= inner; if ok { used += w + gap; } ok }) };
+    /// Appends column headers to `row` (`w == 0.` flexes, `right` right-aligns, else left-aligns).
+    pub fn th_cells(row: Div, t: &Theme, cols: &[(&str, f32, bool)]) -> Div => row.children(cols.iter().map(|&(label, w, right)| { let h = crate::screens::th(t, label); if w == 0. { flex_cell(h) } else if right { right_cell(w, h) } else { fixed_cell(w, h) } }));
     /// Inset monospace command box shared by CLI builders.
     pub fn cli_code_box(t: &Theme, cmd: impl Str, pad_x: f32, pad_y: f32) -> Div => div().pad_xy(pad_x, pad_y).surface_box(t.bg_inset, t.line_subtle, radius::MD).child(mono_sm(t.text_primary, cmd).wrap());
     /// Stacked label and control used by the World and RL forms.
@@ -232,16 +202,8 @@ crate::impl_fns! {
     pub fn chevron_up_down(up: bool) -> &'static str => if up { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
     /// Slugifies `name` when non-blank, otherwise falls back to `id`, then `fallback`.
     pub fn named_slug(name: &str, id: &str, max_len: usize, fallback: &str) -> String => slugify(if name.trim().is_empty() { id } else { name }, max_len, fallback);
-}
-/// Rounded inline danger notice with icon, message, and optional secondary hint.
-pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div {
-    div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair(
-        icon("icons/circle-alert.svg", 14., t.danger_solid),
-        vstack(2.)
-            .min_w_0()
-            .child(sm_wrap(t.danger_text, message))
-            .child_some(hint, |h| sm_wrap(t.text_secondary, h)),
-    )
+    /// Rounded inline danger notice with icon, message, and optional secondary hint.
+    pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div => div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair( icon("icons/circle-alert.svg", 14., t.danger_solid), vstack(2.) .min_w_0() .child(sm_wrap(t.danger_text, message)) .child_some(hint, |h| sm_wrap(t.text_secondary, h)), );
 }
 /// Styled `TextInput` container shared by screens, bench forms, and modal dialogs.
 #[allow(clippy::too_many_arguments)]
@@ -276,26 +238,8 @@ pub fn input_box(
         .when(app.ring(&fh, window), |d| d.child(crate::app::focus_ring(t, radius::MD)))
         .child(input)
 }
-pub fn text_box(
-    t: &Theme,
-    app: &FoloApp,
-    input: Entity<crate::input::TextInput>,
-    mono: bool,
-    h: f32,
-    window: &Window,
-    cx: &Context<FoloApp>,
-) -> Div {
-    let focus_fh = input.read(cx).focus_handle(cx);
-    input_box(t, app, input, h, 10., ty::SM.size, mono, false, window, cx).cursor_text().on_mouse_down(
-        folo_ui::MouseButton::Left,
-        cx.listener(move |_, _: &folo_ui::MouseDownEvent, w, cx| {
-            w.focus(&focus_fh);
-            w.prevent_default();
-            cx.notify();
-        }),
-    )
-}
 crate::impl_fns! {
+    pub fn text_box(t: &Theme, app: &FoloApp, input: Entity<crate::input::TextInput>, mono: bool, h: f32, window: &Window, cx: &Context<FoloApp>,) -> Div => { let focus_fh = input.read(cx).focus_handle(cx); input_box(t, app, input, h, 10., ty::SM.size, mono, false, window, cx).cursor_text().on_mouse_down( folo_ui::MouseButton::Left, cx.listener(move |_, _: &folo_ui::MouseDownEvent, w, cx| { w.focus(&focus_fh); w.prevent_default(); cx.notify(); }), ) };
     pub fn sync_disabled_focus(app: &FoloApp, key: &'static str, dis: bool, w: &mut Window, cx: &mut Cx<'_>) => { let dis_key = format!("{key}-disabled"); if dis && app.fh(key, cx).is_focused(w) { w.focus(&app.fh(dis_key, cx)); } else if !dis && app.fh(&dis_key, cx).is_focused(w) { w.focus(&app.fh(key, cx)); } };
     /// Shell-quotes `path` or returns `tag` plus a manual replacement note if unsafe to quote.
     pub fn quote_or_note(path: &str, tag: &str) -> (String, Option<String>) => match folo_api::json::quote_path(path) { Some(q) => (q, None), None => (tag.into(), Some(format!("Replace {tag} with this path, quoted for your shell: {path}"))) };
@@ -307,50 +251,12 @@ crate::impl_fns! {
     pub fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, desc: bool) -> Ordering => cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f64::total_cmp);
     /// Total fixed width of `base` columns plus enabled `opt` columns (each with 16px gap).
     pub fn fixed_cols_width(base: &[f32], opt: &[(bool, f32)]) -> f32 => base.iter().map(|w| w + 16.).sum::<f32>() + opt.iter().filter(|(on, _)| *on).map(|(_, w)| w + 16.).sum::<f32>();
-}
-
-/// Normalizes text to an ASCII lowercase hyphenated slug capped at `max_len` chars.
-pub fn slugify(raw: &str, max_len: usize, fallback: &str) -> String {
-    let (mut out, mut prev_dash) = (String::with_capacity(raw.len()), false);
-    for ch in raw.chars().map(|c| c.to_ascii_lowercase()) {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let mut s: String = out.chars().take(max_len).collect();
-    while s.ends_with('-') {
-        s.pop();
-    }
-    if s.is_empty() { fallback.into() } else { s }
-}
-/// Formats coding-agent call/token/cost usage shared by Agent Labeling and RL.
-pub fn format_usage(u: &LabelUsage) -> String {
-    let mut parts = vec![
-        counted(u.calls, "call", "calls"),
-        format!("{} in / {} out tok", int(u.input_tokens), int(u.output_tokens)),
-    ];
-    if let Some(c) = u.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
-        parts.push(format!("${c:.3}"));
-    }
-    parts.join(" · ")
-}
-
-/// Counts how many optional columns (each plus 16px gap) fit alongside `base` + `reserve`.
-pub fn fit_prefix(content: f32, base: &[f32], opt: &[f32], reserve: f32) -> usize {
-    let mut used: f32 = base.iter().map(|w| w + 16.).sum();
-    let mut n = 0;
-    for &w in opt {
-        if used + w + 16. + reserve > content {
-            break;
-        }
-        used += w + 16.;
-        n += 1;
-    }
-    n
+    /// Normalizes text to an ASCII lowercase hyphenated slug capped at `max_len` chars.
+    pub fn slugify(raw: &str, max_len: usize, fallback: &str) -> String => { let (mut out, mut prev_dash) = (String::with_capacity(raw.len()), false); for ch in raw.chars().map(|c| c.to_ascii_lowercase()) { if ch.is_ascii_alphanumeric() { out.push(ch); prev_dash = false; } else if !prev_dash && !out.is_empty() { out.push('-'); prev_dash = true; } } let mut s: String = out.chars().take(max_len).collect(); while s.ends_with('-') { s.pop(); }; if s.is_empty() { fallback.into() } else { s } };
+    /// Formats coding-agent call/token/cost usage shared by Agent Labeling and RL.
+    pub fn format_usage(u: &LabelUsage) -> String => { let mut parts = vec![ counted(u.calls, "call", "calls"), format!("{} in / {} out tok", int(u.input_tokens), int(u.output_tokens)), ]; if let Some(c) = u.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) { parts.push(format!("${c:.3}")); } parts.join(" · ") };
+    /// Counts how many optional columns (each plus 16px gap) fit alongside `base` + `reserve`.
+    pub fn fit_prefix(content: f32, base: &[f32], opt: &[f32], reserve: f32) -> usize => { let mut used: f32 = base.iter().map(|w| w + 16.).sum(); let mut n = 0; for &w in opt { if used + w + 16. + reserve > content { break; } used += w + 16.; n += 1; } n };
 }
 
 /// Keyboard navigation in display order. Share one snapshot across the rendered list,
@@ -361,12 +267,9 @@ pub(crate) struct RowKeys {
 }
 
 impl RowKeys {
-    /// Read the ids once, after the caller has sorted and filtered the displayed rows.
-    pub fn new<'a>(prefix: &'static str, ids: impl Iterator<Item = &'a String>) -> Self {
-        let mut ids = ids.peekable();
-        let first = ids.next();
-        let ids = ids.peek().is_some().then(|| first.into_iter().chain(ids).cloned().collect());
-        Self { prefix, ids }
+    crate::impl_fns! {
+        /// Read the ids once, after the caller has sorted and filtered the displayed rows.
+        pub fn new['a](prefix: &'static str, ids: impl Iterator<Item = &'a String>) -> Self => { let mut ids = ids.peekable(); let first = ids.next(); let ids = ids.peek().is_some().then(|| first.into_iter().chain(ids).cloned().collect()); Self { prefix, ids } };
     }
 
     /// Only consume navigation keys that have a destination.
@@ -415,43 +318,11 @@ impl VirtualList {
         /// Replacing `k` rows and their `k` adjacent gaps with one spacer element (which itself gets one
         /// flex `gap` from its neighbour) requires `k * (row_h + gap) - gap` pixels.
         pub(crate) fn spacer_height(&self, skipped: usize) -> Option<f32> => (skipped > 0).then(|| (skipped as f32 * self.stride() - self.gap).max(0.0));
-    }
-
-    /// Visible row index window `[start..end)` for `scroll_y` and `viewport_h` (including `overscan`).
-    pub(crate) fn visible_range(
-        &self,
-        total: usize,
-        scroll_y: f32,
-        viewport_h: f32,
-    ) -> std::ops::Range<usize> {
-        if total == 0 {
-            return 0..0;
-        }
-        let stride = self.stride();
-        let scroll_y = scroll_y.max(0.0);
-        let viewport_h = viewport_h.max(stride);
-        let first = ((scroll_y - self.pad).max(0.0) / stride).floor() as usize;
-        let last = ((scroll_y + viewport_h - self.pad).max(0.0) / stride).ceil() as usize;
-        first.saturating_sub(self.overscan).min(total)..last.saturating_add(self.overscan).min(total)
-    }
-
-    /// Computes the mounted window using the scroll handle's measured height (or `fallback_h` before
-    /// first layout) with upfront scroll-offset clamping. Returns `0..total` when `accessible` is true.
-    pub(crate) fn window_for(
-        &self,
-        total: usize,
-        scroll: &folo_ui::ScrollHandle,
-        fallback_h: f32,
-        accessible: bool,
-    ) -> std::ops::Range<usize> {
-        if accessible || total == 0 {
-            return 0..total;
-        }
-        let measured_h = f32::from(scroll.bounds().size.height);
-        let viewport_h = if measured_h > 0.0 { measured_h } else { fallback_h };
-        let max_scroll = (self.total_height(total) - viewport_h).max(0.0);
-        let scroll_y = f32::from(-scroll.offset().y).clamp(0.0, max_scroll);
-        self.visible_range(total, scroll_y, viewport_h)
+        /// Visible row index window `[start..end)` for `scroll_y` and `viewport_h` (including `overscan`).
+        pub(crate) fn visible_range(&self, total: usize, scroll_y: f32, viewport_h: f32,) -> std::ops::Range<usize> => { if total == 0 { return 0..0; } let stride = self.stride(); let scroll_y = scroll_y.max(0.0); let viewport_h = viewport_h.max(stride); let first = ((scroll_y - self.pad).max(0.0) / stride).floor() as usize; let last = ((scroll_y + viewport_h - self.pad).max(0.0) / stride).ceil() as usize; first.saturating_sub(self.overscan).min(total)..last.saturating_add(self.overscan).min(total) };
+        /// Computes the mounted window using the scroll handle's measured height (or `fallback_h` before
+        /// first layout) with upfront scroll-offset clamping. Returns `0..total` when `accessible` is true.
+        pub(crate) fn window_for(&self, total: usize, scroll: &folo_ui::ScrollHandle, fallback_h: f32, accessible: bool,) -> std::ops::Range<usize> => { if accessible || total == 0 { return 0..total; } let measured_h = f32::from(scroll.bounds().size.height); let viewport_h = if measured_h > 0.0 { measured_h } else { fallback_h }; let max_scroll = (self.total_height(total) - viewport_h).max(0.0); let scroll_y = f32::from(-scroll.offset().y).clamp(0.0, max_scroll); self.visible_range(total, scroll_y, viewport_h) };
     }
 
     /// Emits spacers and mounted rows for the union of `ranges`, preserving total scroll height.

@@ -10,17 +10,8 @@ crate::impl_fns! {
     pub fn rgb(hex: u32) -> Rgba => { let [_, r, g, b] = hex.to_be_bytes().map(|b| (b as f32) / 255.0); Rgba { r, g, b, a: 1.0 } };
     /// Convert an RGBA hex color code number to [`Rgba`].
     pub fn rgba(hex: u32) -> Rgba => { let [r, g, b, a] = hex.to_be_bytes().map(|b| (b as f32) / 255.0); Rgba { r, g, b, a } };
-}
-
-/// Swap from RGBA with premultiplied alpha to BGRA.
-pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
-    color.swap(0, 2);
-    if color[3] > 0 {
-        let a = color[3] as f32 / 255.;
-        for c in &mut color[..3] {
-            *c = (*c as f32 / a) as u8;
-        }
-    }
+    /// Swap from RGBA with premultiplied alpha to BGRA.
+    pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) => { color.swap(0, 2); if color[3] > 0 { let a = color[3] as f32 / 255.; for c in &mut color[..3] { *c = (*c as f32 / a) as u8; } } };
 }
 
 /// An RGBA color.
@@ -42,21 +33,9 @@ impl fmt::Debug for Rgba {
 }
 
 impl Rgba {
-    /// Create a new [`Rgba`] color by blending `other` on top of `self`.
-    pub fn blend(&self, other: Rgba) -> Self {
-        if other.a >= 1.0 {
-            other
-        } else if other.a <= 0.0 {
-            *self
-        } else {
-            let inv = 1.0 - other.a;
-            Rgba {
-                r: self.r * inv + other.r * other.a,
-                g: self.g * inv + other.g * other.a,
-                b: self.b * inv + other.b * other.a,
-                a: self.a,
-            }
-        }
+    crate::impl_fns! {
+        /// Create a new [`Rgba`] color by blending `other` on top of `self`.
+        pub fn blend(&self, other: Rgba) -> Self => if other.a >= 1.0 { other } else if other.a <= 0.0 { *self } else { let inv = 1.0 - other.a; Rgba { r: self.r * inv + other.r * other.a, g: self.g * inv + other.g * other.a, b: self.b * inv + other.b * other.a, a: self.a, } };
     }
 }
 
@@ -65,20 +44,8 @@ impl From<Rgba> for u32 {
 }
 
 impl From<Hsla> for Rgba {
-    fn from(Hsla { h, s, l, a }: Hsla) -> Self {
-        let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-        let x = c * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
-        let m = l - c / 2.0;
-        let (cm, xm) = (c + m, x + m);
-        let (r, g, b) = match (h * 6.0).floor() as i32 {
-            0 | 6 => (cm, xm, m),
-            1 => (xm, cm, m),
-            2 => (m, cm, xm),
-            3 => (m, xm, cm),
-            4 => (xm, m, cm),
-            _ => (cm, m, xm),
-        };
-        Rgba { r: r.clamp(0., 1.), g: g.clamp(0., 1.), b: b.clamp(0., 1.), a }
+    crate::impl_fns! {
+        fn from(Hsla { h, s, l, a }: Hsla) -> Self => { let c = (1.0 - (2.0 * l - 1.0).abs()) * s; let x = c * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs()); let m = l - c / 2.0; let (cm, xm) = (c + m, x + m); let (r, g, b) = match (h * 6.0).floor() as i32 { 0 | 6 => (cm, xm, m), 1 => (xm, cm, m), 2 => (m, cm, xm), 3 => (m, xm, cm), 4 => (xm, m, cm), _ => (cm, m, xm), }; Rgba { r: r.clamp(0., 1.), g: g.clamp(0., 1.), b: b.clamp(0., 1.), a } };
     }
 }
 
@@ -97,12 +64,8 @@ pub struct Hsla {
 }
 
 impl Ord for Hsla {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.h
-            .total_cmp(&other.h)
-            .then_with(|| self.s.total_cmp(&other.s))
-            .then_with(|| self.l.total_cmp(&other.l))
-            .then_with(|| self.a.total_cmp(&other.a))
+    crate::impl_fns! {
+        fn cmp(&self, other: &Self) -> Ordering => self.h .total_cmp(&other.h) .then_with(|| self.s.total_cmp(&other.s)) .then_with(|| self.l.total_cmp(&other.l)) .then_with(|| self.a.total_cmp(&other.a));
     }
 }
 impl PartialOrd for Hsla {
@@ -185,26 +148,8 @@ impl Hsla {
 }
 
 impl From<Rgba> for Hsla {
-    fn from(Rgba { r, g, b, a }: Rgba) -> Self {
-        let (max, min) = (r.max(g.max(b)), r.min(g.min(b)));
-        let (delta, l) = (max - min, (max + min) / 2.0);
-        let s = if l == 0.0 || l == 1.0 {
-            0.0
-        } else if l < 0.5 {
-            delta / (2.0 * l)
-        } else {
-            delta / (2.0 - 2.0 * l)
-        };
-        let h = if delta == 0.0 {
-            0.0
-        } else if max == r {
-            ((g - b) / delta).rem_euclid(6.0) / 6.0
-        } else if max == g {
-            ((b - r) / delta + 2.0) / 6.0
-        } else {
-            ((r - g) / delta + 4.0) / 6.0
-        };
-        Hsla { h, s, l, a }
+    crate::impl_fns! {
+        fn from(Rgba { r, g, b, a }: Rgba) -> Self => { let (max, min) = (r.max(g.max(b)), r.min(g.min(b))); let (delta, l) = (max - min, (max + min) / 2.0); let s = if l == 0.0 || l == 1.0 { 0.0 } else if l < 0.5 { delta / (2.0 * l) } else { delta / (2.0 - 2.0 * l) }; let h = if delta == 0.0 { 0.0 } else if max == r { ((g - b) / delta).rem_euclid(6.0) / 6.0 } else if max == g { ((b - r) / delta + 2.0) / 6.0 } else { ((r - g) / delta + 4.0) / 6.0 }; Hsla { h, s, l, a } };
     }
 }
 
@@ -253,18 +198,8 @@ pub struct Background {
 }
 
 impl fmt::Debug for Background {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self.tag {
-            BackgroundTag::Solid => write!(f, "Solid({:?})", self.solid),
-            BackgroundTag::LinearGradient => write!(
-                f,
-                "LinearGradient({}, {:?}, {:?})",
-                self.gradient_angle_or_pattern_height, self.colors[0], self.colors[1]
-            ),
-            BackgroundTag::PatternSlash => {
-                write!(f, "PatternSlash({:?}, {})", self.solid, self.gradient_angle_or_pattern_height)
-            }
-        }
+    crate::impl_fns! {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result => match self.tag { BackgroundTag::Solid => write!(f, "Solid({:?})", self.solid), BackgroundTag::LinearGradient => write!( f, "LinearGradient({}, {:?}, {:?})", self.gradient_angle_or_pattern_height, self.colors[0], self.colors[1] ), BackgroundTag::PatternSlash => { write!(f, "PatternSlash({:?}, {})", self.solid, self.gradient_angle_or_pattern_height) } };
     }
 }
 

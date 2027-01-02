@@ -57,51 +57,10 @@ fn compact_picker_titles_distinguish_run_checkpoints_without_renaming_files() {
     );
 }
 
-fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> Model {
-    let base = MockBackend::new(4200, true).models().unwrap().remove(0);
-    Model {
-        id: id.into(),
-        name: name.into(),
-        arch,
-        imgsz: 640,
-        classes: vec!["circle".into(), "square".into()],
-        run_id: None,
-        metrics: Some(ModelMetrics {
-            map50,
-            map50_95,
-            precision: 0.90,
-            recall: 0.85,
-            best_f1_conf: Some(0.32),
-        }),
-        head: Head::O2m,
-        source: None,
-        ..base
-    }
-}
-
 crate::impl_fns! {
+    fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> Model => { let base = MockBackend::new(4200, true).models().unwrap().remove(0); Model { id: id.into(), name: name.into(), arch, imgsz: 640, classes: vec!["circle".into(), "square".into()], run_id: None, metrics: Some(ModelMetrics { map50, map50_95, precision: 0.90, recall: 0.85, best_f1_conf: Some(0.32), }), head: Head::O2m, source: None, ..base } };
     fn reported(mut report: ModelEval, id: &str, revision: &str) -> Evaluation => { (report.dataset_id, report.dataset_name, report.split, report.split_fallback) = (Some(id.into()), Some("shapes".into()), Some(Split::Val), None); Evaluation { report, revision: Some(revision.into()) } };
-}
-
-fn sample_eval(pairs: &[(u32, f32, f32)]) -> ModelEval {
-    let api = MockBackend::new(4200, true);
-    let mid = api.models().unwrap()[0].id.clone();
-    ModelEval {
-        per_class: pairs
-            .iter()
-            .map(|&(class, map50_95, map50)| ClassMetrics {
-                class,
-                map50,
-                map50_95,
-                precision: 0.9,
-                recall: 0.85,
-            })
-            .collect(),
-        dataset_id: None,
-        dataset_name: None,
-        split: None,
-        ..api.model_eval(&mid).unwrap()
-    }
+    fn sample_eval(pairs: &[(u32, f32, f32)]) -> ModelEval => { let api = MockBackend::new(4200, true); let mid = api.models().unwrap()[0].id.clone(); ModelEval { per_class: pairs .iter() .map(|&(class, map50_95, map50)| ClassMetrics { class, map50, map50_95, precision: 0.9, recall: 0.85, }) .collect(), dataset_id: None, dataset_name: None, split: None, ..api.model_eval(&mid).unwrap() } };
 }
 
 #[test]

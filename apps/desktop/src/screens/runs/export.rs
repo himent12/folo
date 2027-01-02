@@ -241,17 +241,8 @@ pub fn build_run_metrics_json(
     Ok(serde_json::to_string_pretty(&payload)?)
 }
 
-fn resolve_cli_path(
-    path: Option<&str>,
-    tag: &str,
-    fallback: impl FnOnce() -> (String, Option<String>),
-) -> (String, Option<String>, Option<String>) {
-    if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
-        let (arg, note) = crate::screens::kit::quote_or_note(p, tag);
-        return (arg, None, note);
-    }
-    let (arg, placeholder) = fallback();
-    (arg, placeholder, None)
+crate::impl_fns! {
+    fn resolve_cli_path(path: Option<&str>, tag: &str, fallback: impl FnOnce() -> (String, Option<String>),) -> (String, Option<String>, Option<String>) => { if let Some(p) = path.filter(|p| !p.trim().is_empty()) { let (arg, note) = crate::screens::kit::quote_or_note(p, tag); return (arg, None, note); } let (arg, placeholder) = fallback(); (arg, placeholder, None) };
 }
 
 /// Builds shell-safe `folo val` and `folo predict` commands for a run's saved checkpoint.
@@ -304,32 +295,8 @@ impl FoloApp {
         };
         pub(crate) fn checkpoint_cli_for(&self, r: &Run) -> Option<CheckpointCliBundle> => build_checkpoint_cli(r, r.model_id.as_deref().and_then(|mid| self.store.model(mid)), self.store.dataset_summary(&r.config.dataset_id), self.eval_split(r));
         pub(super) fn save_run_export_file(&mut self, suggested: String, content: String, ok_title: &'static str, summary: String, cx: &mut Cx<'_>) => self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
-    }
-
-    fn export_run_epochs(&mut self, run_id: &str, cx: &mut Cx<'_>) -> Option<(Run, Vec<Epoch>)> {
-        let r = self.store.run(run_id)?.clone();
-        let epochs = self.ready_run_data(run_id).map(|d| d.metrics().epochs.clone()).unwrap_or_default();
-        if epochs.is_empty() {
-            self.toast_detail(
-                Tone::Neutral,
-                "Nothing to export yet",
-                "Wait for at least one evaluated epoch first.",
-                cx,
-            );
-            return None;
-        }
-        Some((r, epochs))
-    }
-
-    pub fn export_run_metrics_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) {
-        let Some((r, epochs)) = self.export_run_epochs(run_id, cx) else { return };
-        self.save_run_export_file(
-            run_export_filename(&r, "metrics", "csv"),
-            build_run_metrics_csv(&epochs),
-            "Exported run metrics CSV",
-            counted(epochs.len() as u64, "epoch", "epochs"),
-            cx,
-        );
+        fn export_run_epochs(&mut self, run_id: &str, cx: &mut Cx<'_>) -> Option<(Run, Vec<Epoch>)> => { let r = self.store.run(run_id)?.clone(); let epochs = self.ready_run_data(run_id).map(|d| d.metrics().epochs.clone()).unwrap_or_default(); if epochs.is_empty() { self.toast_detail( Tone::Neutral, "Nothing to export yet", "Wait for at least one evaluated epoch first.", cx, ); return None; } Some((r, epochs)) };
+        pub fn export_run_metrics_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) => { let Some((r, epochs)) = self.export_run_epochs(run_id, cx) else { return }; self.save_run_export_file( run_export_filename(&r, "metrics", "csv"), build_run_metrics_csv(&epochs), "Exported run metrics CSV", counted(epochs.len() as u64, "epoch", "epochs"), cx, ); };
     }
 
     pub fn export_run_per_class_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) {

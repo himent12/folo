@@ -159,28 +159,12 @@ pub fn bind_keys(cx: &mut App) {
 
 pub type Action = Rc<dyn Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>)>;
 
-pub fn act(f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static) -> Action {
-    Rc::new(f)
-}
-
-/// Creates a [`TextInput`] initialized with `initial` text.
-pub(super) fn text_input(
-    placeholder: impl Into<SharedString>,
-    initial: impl Into<SharedString>,
-    cx: &mut Context<FoloApp>,
-) -> Entity<TextInput> {
-    let (placeholder, initial) = (placeholder.into(), initial.into());
-    cx.new(|cx| {
-        let mut i = TextInput::new(placeholder, cx);
-        i.set_text(initial, cx);
-        i
-    })
-}
-
-/// Sets the text of a [`TextInput`] entity.
-pub(super) fn set_input(input: &Entity<TextInput>, text: impl Into<SharedString>, cx: &mut Context<FoloApp>) {
-    let text = text.into();
-    input.update(cx, |i, cx| i.set_text(text, cx));
+crate::impl_fns! {
+    pub fn act(f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static) -> Action => Rc::new(f);
+    /// Creates a [`TextInput`] initialized with `initial` text.
+    pub(super) fn text_input(placeholder: impl Into<SharedString>, initial: impl Into<SharedString>, cx: &mut Context<FoloApp>,) -> Entity<TextInput> => { let (placeholder, initial) = (placeholder.into(), initial.into()); cx.new(|cx| { let mut i = TextInput::new(placeholder, cx); i.set_text(initial, cx); i }) };
+    /// Sets the text of a [`TextInput`] entity.
+    pub(super) fn set_input(input: &Entity<TextInput>, text: impl Into<SharedString>, cx: &mut Context<FoloApp>) => { let text = text.into(); input.update(cx, |i, cx| i.set_text(text, cx)); };
 }
 
 crate::struct_defaults! {
@@ -546,49 +530,12 @@ impl FoloApp {
         this
     }
 
-    /// Runs `work` on the background executor, then applies the result on the UI thread.
-    pub(super) fn spawn_bg<T: Send + 'static>(
-        &self,
-        cx: &mut Context<Self>,
-        work: impl FnOnce() -> T + Send + 'static,
-        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-    ) {
-        let task = cx.background_executor().spawn(async move { work() });
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            this.update(cx, |this, cx| apply(this, res, cx)).ok();
-        })
-        .detach();
-    }
-
-    /// Runs `work` on the background executor, then applies the result with `window` on the UI thread.
-    pub(super) fn spawn_bg_window<T: Send + 'static>(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-        work: impl FnOnce() -> T + Send + 'static,
-        apply: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        let handle = window.window_handle();
-        let task = cx.background_executor().spawn(async move { work() });
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            handle.update(cx, |_, w, cx| this.update(cx, |this, cx| apply(this, res, w, cx))).ok();
-        })
-        .detach();
-    }
-
-    /// Runs `apply` on the UI thread after `wait`.
-    pub(super) fn spawn_after(
-        &self,
-        wait: std::time::Duration,
-        cx: &mut Cx<'_>,
-        apply: impl FnOnce(&mut Self, &mut Cx<'_>) + 'static,
-    ) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            this.update(cx, apply).ok();
-        })
-        .detach();
+    crate::impl_fns! {
+        /// Runs `work` on the background executor, then applies the result on the UI thread.
+        pub(super) fn spawn_bg[T: Send + 'static](&self, cx: &mut Context<Self>, work: impl FnOnce() -> T + Send + 'static, apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,) => { let task = cx.background_executor().spawn(async move { work() }); cx.spawn(async move |this, cx| { let res = task.await; this.update(cx, |this, cx| apply(this, res, cx)).ok(); }) .detach(); };
+        /// Runs `work` on the background executor, then applies the result with `window` on the UI thread.
+        pub(super) fn spawn_bg_window[T: Send + 'static](&self, window: &Window, cx: &mut Context<Self>, work: impl FnOnce() -> T + Send + 'static, apply: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,) => { let handle = window.window_handle(); let task = cx.background_executor().spawn(async move { work() }); cx.spawn(async move |this, cx| { let res = task.await; handle.update(cx, |_, w, cx| this.update(cx, |this, cx| apply(this, res, w, cx))).ok(); }) .detach(); };
+        /// Runs `apply` on the UI thread after `wait`.
+        pub(super) fn spawn_after(&self, wait: std::time::Duration, cx: &mut Cx<'_>, apply: impl FnOnce(&mut Self, &mut Cx<'_>) + 'static,) => { cx.spawn(async move |this, cx| { cx.background_executor().timer(wait).await; this.update(cx, apply).ok(); }) .detach(); };
     }
 }

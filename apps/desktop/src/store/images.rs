@@ -39,60 +39,21 @@ pub struct LoadQueue<T> {
 }
 
 impl<T> Default for LoadQueue<T> {
-    fn default() -> Self {
-        Self {
-            waiting: BTreeMap::new(),
-            asked: HashMap::new(),
-            seq: 0,
-            in_flight: 0,
-            #[cfg(test)]
-            started: Vec::new(),
-        }
+    crate::impl_fns! {
+        fn default() -> Self => Self { waiting: BTreeMap::new(), asked: HashMap::new(), seq: 0, in_flight: 0, #[cfg(test)] started: Vec::new(), };
     }
 }
 
 impl<T> LoadQueue<T> {
     pub const MAX_IN_FLIGHT: usize = 8;
 
-    /// Queue `job` for `key` as newest, replacing any already waiting job for `key`.
-    pub fn push(&mut self, key: ImgKey, job: T) {
-        self.seq += 1;
-        if let Some(old) = self.asked.insert(key.clone(), self.seq) {
-            self.waiting.remove(&old);
-        }
-        self.waiting.insert(self.seq, (key, job));
-    }
-
-    /// Promote a waiting `key` to newest; ignores in-flight or absent keys.
-    pub fn touch(&mut self, key: &ImgKey) {
-        let Some(at) = self.asked.get_mut(key) else { return };
-        if *at == self.seq {
-            return;
-        }
-        let Some(entry) = self.waiting.remove(&*at) else { return };
-        self.seq += 1;
-        *at = self.seq;
-        self.waiting.insert(self.seq, entry);
-    }
-
-    /// Pop and start the newest waiting job satisfying `wanted` while under [`Self::MAX_IN_FLIGHT`].
-    pub fn start_next(&mut self, mut wanted: impl FnMut(&ImgKey) -> bool) -> Option<(ImgKey, T)> {
-        if self.in_flight >= Self::MAX_IN_FLIGHT {
-            return None;
-        }
-        while let Some((_, (key, job))) = self.waiting.pop_last() {
-            self.asked.remove(&key);
-            if wanted(&key) {
-                self.in_flight += 1;
-                #[cfg(test)]
-                self.started.push(key.clone());
-                return Some((key, job));
-            }
-        }
-        None
-    }
-
     crate::impl_fns! {
+        /// Queue `job` for `key` as newest, replacing any already waiting job for `key`.
+        pub fn push(&mut self, key: ImgKey, job: T) => { self.seq += 1; if let Some(old) = self.asked.insert(key.clone(), self.seq) { self.waiting.remove(&old); } self.waiting.insert(self.seq, (key, job)); };
+        /// Promote a waiting `key` to newest; ignores in-flight or absent keys.
+        pub fn touch(&mut self, key: &ImgKey) => { let Some(at) = self.asked.get_mut(key) else { return }; if *at == self.seq { return; } let Some(entry) = self.waiting.remove(&*at) else { return }; self.seq += 1; *at = self.seq; self.waiting.insert(self.seq, entry); };
+        /// Pop and start the newest waiting job satisfying `wanted` while under [`Self::MAX_IN_FLIGHT`].
+        pub fn start_next(&mut self, mut wanted: impl FnMut(&ImgKey) -> bool) -> Option<(ImgKey, T)> => { if self.in_flight >= Self::MAX_IN_FLIGHT { return None; } while let Some((_, (key, job))) = self.waiting.pop_last() { self.asked.remove(&key); if wanted(&key) { self.in_flight += 1; #[cfg(test)] self.started.push(key.clone()); return Some((key, job)); } } None };
         pub fn done(&mut self) => self.in_flight = self.in_flight.saturating_sub(1);
         pub fn clear(&mut self) => { self.waiting.clear(); self.asked.clear(); self.in_flight = 0; };
         pub fn in_flight(&self) -> usize => self.in_flight;
@@ -151,39 +112,12 @@ impl ImageCache {
         fn drop_failed_slot(&mut self, k: &ImgKey) => { self.slots.remove(k); self.order.retain(|o| o != k); };
         /// Manual retry: drop failed slot and reset automatic retry budget.
         pub fn retry(&mut self, k: &ImgKey) => { if self.failed(k) { self.drop_failed_slot(k); } self.failures.remove(k); };
-    }
-
-    /// Mark `k` as loading; returns `false` if already present.
-    pub fn begin(&mut self, k: &ImgKey) -> bool {
-        if self.slots.contains_key(k) {
-            return false;
-        }
-        self.slots.insert(k.clone(), ImgSlot::Loading);
-        self.order.push_back(k.clone());
-        self.loading.insert(k.clone(), self.next_attempt);
-        self.next_attempt += 1;
-        true
-    }
-
-    /// Clear all slots and return decoded images to drop on the GPU.
-    pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
-        self.order.clear();
-        self.failures.clear();
-        self.loading.clear();
-        self.bytes = 0;
-        self.slots.drain().filter_map(|(_, s)| take_ready(s)).collect()
-    }
-
-    /// Evict all slots, attempts, and failure counts for `dataset`; returns freed images.
-    pub fn forget_dataset(&mut self, dataset: &str) -> Vec<Arc<RenderImage>> {
-        self.order.retain(|k| k.dataset != dataset);
-        self.loading.retain(|k, _| k.dataset != dataset);
-        self.failures.retain(|k, _| k.dataset != dataset);
-        let gone: Vec<ImgKey> = self.slots.keys().filter(|k| k.dataset == dataset).cloned().collect();
-        let freed: Vec<_> =
-            gone.into_iter().filter_map(|k| self.slots.remove(&k).and_then(take_ready)).collect();
-        self.bytes -= freed.iter().map(|img| image_bytes(img)).sum::<usize>();
-        freed
+        /// Mark `k` as loading; returns `false` if already present.
+        pub fn begin(&mut self, k: &ImgKey) -> bool => { if self.slots.contains_key(k) { return false; } self.slots.insert(k.clone(), ImgSlot::Loading); self.order.push_back(k.clone()); self.loading.insert(k.clone(), self.next_attempt); self.next_attempt += 1; true };
+        /// Clear all slots and return decoded images to drop on the GPU.
+        pub fn clear(&mut self) -> Vec<Arc<RenderImage>> => { self.order.clear(); self.failures.clear(); self.loading.clear(); self.bytes = 0; self.slots.drain().filter_map(|(_, s)| take_ready(s)).collect() };
+        /// Evict all slots, attempts, and failure counts for `dataset`; returns freed images.
+        pub fn forget_dataset(&mut self, dataset: &str) -> Vec<Arc<RenderImage>> => { self.order.retain(|k| k.dataset != dataset); self.loading.retain(|k, _| k.dataset != dataset); self.failures.retain(|k, _| k.dataset != dataset); let gone: Vec<ImgKey> = self.slots.keys().filter(|k| k.dataset == dataset).cloned().collect(); let freed: Vec<_> = gone.into_iter().filter_map(|k| self.slots.remove(&k).and_then(take_ready)).collect(); self.bytes -= freed.iter().map(|img| image_bytes(img)).sum::<usize>(); freed };
     }
 
     /// Store a completed fetch; returns images evicted to stay within budget.
@@ -228,57 +162,20 @@ impl ImageCache {
         evicted
     }
 
-    /// Timer-driven retry: drop failed slot if its latest failure still matches `token`.
-    pub fn forget(&mut self, k: &ImgKey, token: u64) {
-        if self.failed(k) && self.failures.get(k).is_some_and(|f| f.token == token) {
-            self.drop_failed_slot(k);
-            if self.failures.len() > Self::BUDGET {
-                let slots = &self.slots;
-                self.failures.retain(|o, _| o == k || slots.contains_key(o));
-            }
-        }
+    crate::impl_fns! {
+        /// Timer-driven retry: drop failed slot if its latest failure still matches `token`.
+        pub fn forget(&mut self, k: &ImgKey, token: u64) => if self.failed(k) && self.failures.get(k).is_some_and(|f| f.token == token) { self.drop_failed_slot(k); if self.failures.len() > Self::BUDGET { let slots = &self.slots; self.failures.retain(|o, _| o == k || slots.contains_key(o)); } };
     }
 }
 
-/// Decode an encoded image applying JPEG EXIF orientation (matching `folo_data::decode`), in the file's own pixel format.
-pub fn decode_upright(bytes: &[u8]) -> Option<DynamicImage> {
-    let mut img = image::load_from_memory(bytes).ok()?;
-    if let Some(o) = folo_data::jpeg_exif_orientation(bytes).and_then(image::metadata::Orientation::from_exif)
-    {
-        img.apply_orientation(o);
-    }
-    Some(img)
-}
-
-/// Give low-resolution world pixels crisp edges through the renderer's linear sampler.
-/// Integer expansion is limited to a 256 px texture and never alters the session data.
-pub(crate) fn world_frame_image(data: ImageData) -> Option<Arc<RenderImage>> {
-    let img = decode_image(data)?.into_rgba8();
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let scale = (256 / w.max(h)).min(8);
-    let img = if scale > 1 {
-        image::imageops::resize(&img, w * scale, h * scale, image::imageops::FilterType::Nearest)
-    } else {
-        img
-    };
-    render_image(img.into())
-}
-
-/// [`to_render_image`], downscaled proportionally so the long side is at most `max_side`.
-pub fn to_render_image_within(data: ImageData, max_side: Option<u32>) -> Option<Arc<RenderImage>> {
-    let mut img = decode_image(data)?;
-    if let Some(m) = max_side {
-        let (w, h) = img.dimensions();
-        let long = w.max(h);
-        if long > m {
-            let side = |v: u32| (u64::from(v) * u64::from(m) / u64::from(long)).max(1) as u32;
-            img = image::imageops::thumbnail(&img.into_rgba8(), side(w), side(h)).into();
-        }
-    }
-    render_image(img)
+crate::impl_fns! {
+    /// Decode an encoded image applying JPEG EXIF orientation (matching `folo_data::decode`), in the file's own pixel format.
+    pub fn decode_upright(bytes: &[u8]) -> Option<DynamicImage> => { let mut img = image::load_from_memory(bytes).ok()?; if let Some(o) = folo_data::jpeg_exif_orientation(bytes).and_then(image::metadata::Orientation::from_exif) { img.apply_orientation(o); } Some(img) };
+    /// Give low-resolution world pixels crisp edges through the renderer's linear sampler.
+    /// Integer expansion is limited to a 256 px texture and never alters the session data.
+    pub(crate) fn world_frame_image(data: ImageData) -> Option<Arc<RenderImage>> => { let img = decode_image(data)?.into_rgba8(); let (w, h) = img.dimensions(); if w == 0 || h == 0 { return None; } let scale = (256 / w.max(h)).min(8); let img = if scale > 1 { image::imageops::resize(&img, w * scale, h * scale, image::imageops::FilterType::Nearest) } else { img }; render_image(img.into()) };
+    /// [`to_render_image`], downscaled proportionally so the long side is at most `max_side`.
+    pub fn to_render_image_within(data: ImageData, max_side: Option<u32>) -> Option<Arc<RenderImage>> => { let mut img = decode_image(data)?; if let Some(m) = max_side { let (w, h) = img.dimensions(); let long = w.max(h); if long > m { let side = |v: u32| (u64::from(v) * u64::from(m) / u64::from(long)).max(1) as u32; img = image::imageops::thumbnail(&img.into_rgba8(), side(w), side(h)).into(); } } render_image(img) };
 }
 
 fn render_image(img: DynamicImage) -> Option<Arc<RenderImage>> {
@@ -305,21 +202,11 @@ fn render_image(img: DynamicImage) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
 
-    fn key(dataset: &str, image: impl Into<String>, kind: ImgKind) -> ImgKey {
-        ImgKey { dataset: dataset.into(), image: image.into(), kind }
-    }
-
-    fn thumb(i: impl Into<String>) -> ImgKey {
-        key("d", i, ImgKind::Thumb)
-    }
-
-    fn render(w: u32, h: u32) -> Arc<RenderImage> {
-        Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(w, h))]))
-    }
-
-    fn put(c: &mut ImageCache, k: ImgKey, img: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
-        assert!(c.begin(&k));
-        c.finish(k, img)
+    crate::impl_fns! {
+        fn key(dataset: &str, image: impl Into<String>, kind: ImgKind) -> ImgKey => ImgKey { dataset: dataset.into(), image: image.into(), kind };
+        fn thumb(i: impl Into<String>) -> ImgKey => key("d", i, ImgKind::Thumb);
+        fn render(w: u32, h: u32) -> Arc<RenderImage> => Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(w, h))]));
+        fn put(c: &mut ImageCache, k: ImgKey, img: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> => { assert!(c.begin(&k)); c.finish(k, img) };
     }
 
     #[test]
@@ -546,10 +433,6 @@ mod tests {
             let s = to_render_image(ImageData::Encoded(bytes)).unwrap().size(0);
             assert_eq!((s.width.0 as u32, s.height.0 as u32), (engine.width, engine.height));
         }
-    }
-
-    #[test]
-    fn every_pixel_format_shows_the_same_colors_in_bgra() {
         let rgba = image::RgbaImage::from_fn(9, 5, |x, y| {
             image::Rgba([x as u8 * 28, y as u8 * 50, 255 - x as u8 * 11, if x % 3 == 0 { 90 } else { 255 }])
         });
@@ -567,8 +450,10 @@ mod tests {
             let want: Vec<u8> = img.to_rgba8().pixels().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
             let (shown, w, h) = upright_render(png.get_ref()).unwrap();
             assert_eq!((w, h, shown.as_bytes(0).unwrap()), (9, 5, &want[..]), "{:?}", img.color());
-            let shown = to_render_image(ImageData::Encoded(png.into_inner())).unwrap();
-            assert_eq!(shown.as_bytes(0).unwrap(), &want[..]);
+            assert_eq!(
+                to_render_image(ImageData::Encoded(png.into_inner())).unwrap().as_bytes(0).unwrap(),
+                &want[..]
+            );
         }
         assert!(upright_render(b"not an image").is_none());
     }

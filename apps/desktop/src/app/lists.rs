@@ -63,22 +63,7 @@ impl ListTickets {
         pub fn changed(&mut self, list: List) => self.changed[list as usize] = self.seq;
         pub fn retry(&mut self, list: List) -> Option<u64> => (self.retrying[list as usize] == 0).then(|| { let t = self.start(list); self.retrying[list as usize] = t; t });
         pub fn answered(&mut self, list: List, ticket: u64) => { if self.retrying[list as usize] == ticket { self.retrying[list as usize] = 0; } self.in_flight[list as usize].retain(|&t| t != ticket); };
-    }
-    pub fn restart(&mut self, list: List) {
-        self.changed(list);
-        self.in_flight[list as usize].clear();
-        self.retrying[list as usize] = 0;
-        if list == List::Models {
-            self.model_reports.clear();
-            self.arch_probes.retain(|(is_run, _), _| *is_run);
-        }
-        if list == List::Runs {
-            self.arch_probes.retain(|(is_run, _), _| !*is_run);
-        }
-        if list == List::Datasets {
-            self.detail_installed.clear();
-            self.detail_in_flight.clear();
-        }
+        pub fn restart(&mut self, list: List) => { self.changed(list); self.in_flight[list as usize].clear(); self.retrying[list as usize] = 0; if list == List::Models { self.model_reports.clear(); self.arch_probes.retain(|(is_run, _), _| *is_run); }; if list == List::Runs { self.arch_probes.retain(|(is_run, _), _| !*is_run); }; if list == List::Datasets { self.detail_installed.clear(); self.detail_in_flight.clear(); } };
     }
 }
 
@@ -119,67 +104,10 @@ impl FoloApp {
         pub(super) fn changed_here(&mut self, list: List, cx: &mut Cx<'_>) => { self.list_tickets.changed(list); let (needs_fetch, _, failed) = self.list_state(list); if !needs_fetch && !failed { self.fetch_list(list, cx); } };
         pub(crate) fn effective_dataset<'a>(&'a self, d: &'a Dataset) -> &'a Dataset => self.store.dataset.get(&d.id).and_then(|l| l.ready()).unwrap_or(d);
         pub(super) fn sync_dataset_summary(&mut self, fresh: &Dataset) => if let Some(item) = self.store.datasets.ready_mut().and_then(|l| l.iter_mut().find(|d| d.id == fresh.id)) { copy_dataset_summary(item, fresh); };
-    }
-
-    fn take_list_answer<T>(&mut self, list: List, ticket: u64, r: ApiResult<T>) -> Option<T> {
-        let loaded = self.list_state(list).1;
-        self.list_tickets.answered(list, ticket);
-        if !self.list_tickets.current(list, ticket) {
-            return None;
-        }
-        match r {
-            Ok(v) => {
-                self.list_tickets.installed(list, ticket);
-                Some(v)
-            }
-            Err(e) => {
-                if !loaded {
-                    list_slot_mut!(self, list, |s| *s = Load::Failed(e));
-                }
-                None
-            }
-        }
-    }
-
-    fn fetch_list_with<T: Send + 'static>(
-        &mut self,
-        list: List,
-        ticket: u64,
-        cx: &mut Context<Self>,
-        call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
-        install: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-    ) {
-        self.fetch(cx, call, move |this, r, cx| {
-            if let Some(v) = this.take_list_answer(list, ticket, r) {
-                install(this, v, cx);
-            }
-        });
-    }
-
-    fn fetch_list_as(&mut self, list: List, ticket: u64, cx: &mut Cx<'_>) {
-        match list {
-            List::Datasets => self.fetch_list_with(
-                list,
-                ticket,
-                cx,
-                |a| a.datasets(),
-                move |this, l, cx| this.install_datasets(l, ticket, cx),
-            ),
-            List::Models => self.fetch_list_with(list, ticket, cx, |a| a.models(), Self::install_models),
-            List::Runs => self.fetch_list_with(list, ticket, cx, |a| a.runs(), Self::install_runs),
-        }
-    }
-
-    pub(super) fn invalidate_or_recheck_dataset(&mut self, id: &str, drop_record: bool, cx: &mut Cx<'_>) {
-        if self.inspecting(id) {
-            self.ds_recheck.insert(id.to_string());
-        } else {
-            self.ds_recheck.remove(id);
-            self.forget_dataset_contents(id, cx);
-            if drop_record {
-                self.store.dataset.remove(id);
-            }
-        }
+        fn take_list_answer[T](&mut self, list: List, ticket: u64, r: ApiResult<T>) -> Option<T> => { let loaded = self.list_state(list).1; self.list_tickets.answered(list, ticket); if !self.list_tickets.current(list, ticket) { return None; } match r { Ok(v) => { self.list_tickets.installed(list, ticket); Some(v) } Err(e) => { if !loaded { list_slot_mut!(self, list, |s| *s = Load::Failed(e)); } None } } };
+        fn fetch_list_with[T: Send + 'static](&mut self, list: List, ticket: u64, cx: &mut Context<Self>, call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static, install: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,) => { self.fetch(cx, call, move |this, r, cx| { if let Some(v) = this.take_list_answer(list, ticket, r) { install(this, v, cx); } }); };
+        fn fetch_list_as(&mut self, list: List, ticket: u64, cx: &mut Cx<'_>) => match list { List::Datasets => self.fetch_list_with( list, ticket, cx, |a| a.datasets(), move |this, l, cx| this.install_datasets(l, ticket, cx), ), List::Models => self.fetch_list_with(list, ticket, cx, |a| a.models(), Self::install_models), List::Runs => self.fetch_list_with(list, ticket, cx, |a| a.runs(), Self::install_runs), };
+        pub(super) fn invalidate_or_recheck_dataset(&mut self, id: &str, drop_record: bool, cx: &mut Cx<'_>) => if self.inspecting(id) { self.ds_recheck.insert(id.to_string()); } else { self.ds_recheck.remove(id); self.forget_dataset_contents(id, cx); if drop_record { self.store.dataset.remove(id); } };
     }
 
     pub(super) fn install_datasets(&mut self, mut list: Vec<Dataset>, ticket: u64, cx: &mut Cx<'_>) {
@@ -335,23 +263,9 @@ impl FoloApp {
         self.reconcile_play_model(cx);
     }
 
-    fn can_probe_arch(&self) -> bool {
-        !self.hold_loading && self.server_mode != super::ServerMode::Mock && self.store.supports_folo2()
-    }
-
-    fn is_permanent_probe_error(err: &ApiError) -> bool {
-        matches!(err.status, Some(400 | 404 | 405 | 410))
-            || matches!(
-                err.code.as_str(),
-                "not_found"
-                    | "model_not_found"
-                    | "run_not_found"
-                    | "invalid_config"
-                    | "bad_request"
-                    | "not_supported"
-                    | "method_not_allowed"
-                    | "gone"
-            )
+    crate::impl_fns! {
+        fn can_probe_arch(&self) -> bool => !self.hold_loading && self.server_mode != super::ServerMode::Mock && self.store.supports_folo2();
+        fn is_permanent_probe_error(err: &ApiError) -> bool => matches!(err.status, Some(400 | 404 | 405 | 410)) || matches!( err.code.as_str(), "not_found" | "model_not_found" | "run_not_found" | "invalid_config" | "bad_request" | "not_supported" | "method_not_allowed" | "gone" );
     }
 
     fn finish_arch_probe(
@@ -390,14 +304,8 @@ impl FoloApp {
         }
     }
 
-    fn needs_model_arch_probe(&self, id: &str) -> bool {
-        let t = id.trim();
-        !t.is_empty()
-            && !t.contains(['/', '\\'])
-            && !t.ends_with(".folo")
-            && !self.store.model_archs.contains_key(id)
-            && !self.store.probed_model_archs.contains(id)
-            && !self.store.probing_model_archs.contains(id)
+    crate::impl_fns! {
+        fn needs_model_arch_probe(&self, id: &str) -> bool => { let t = id.trim(); !t.is_empty() && !t.contains(['/', '\\']) && !t.ends_with(".folo") && !self.store.model_archs.contains_key(id) && !self.store.probed_model_archs.contains(id) && !self.store.probing_model_archs.contains(id) };
     }
 
     pub(super) fn probe_model_arch(&mut self, id: &str, cx: &mut Cx<'_>) {
@@ -414,32 +322,9 @@ impl FoloApp {
         );
     }
 
-    pub(super) fn probe_missing_model_archs(&mut self, cx: &mut Cx<'_>) {
-        if !self.can_probe_arch() {
-            return;
-        }
-        let ids: Vec<String> = self
-            .store
-            .models
-            .ready()
-            .into_iter()
-            .flatten()
-            .filter(|m| self.needs_model_arch_probe(&m.id))
-            .map(|m| m.id.clone())
-            .collect();
-        for id in ids {
-            self.probe_model_arch(&id, cx);
-        }
-    }
-
-    pub(super) fn probe_run_arch(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if !self.can_probe_arch() || self.store.run_archs.contains_key(id) {
-            return;
-        }
-        let Some(run) = self.store.run(id) else { return };
-        let mut probes = Vec::new();
-        self.collect_run_probes(run, &mut probes);
-        self.start_run_probes(probes, cx);
+    crate::impl_fns! {
+        pub(super) fn probe_missing_model_archs(&mut self, cx: &mut Cx<'_>) => { if !self.can_probe_arch() { return; } let ids: Vec<String> = self .store .models .ready() .into_iter() .flatten() .filter(|m| self.needs_model_arch_probe(&m.id)) .map(|m| m.id.clone()) .collect(); for id in ids { self.probe_model_arch(&id, cx); } };
+        pub(super) fn probe_run_arch(&mut self, id: &str, cx: &mut Cx<'_>) => { if !self.can_probe_arch() || self.store.run_archs.contains_key(id) { return; } let Some(run) = self.store.run(id) else { return }; let mut probes = Vec::new(); self.collect_run_probes(run, &mut probes); self.start_run_probes(probes, cx); };
     }
 
     pub(super) fn probe_missing_run_archs(&mut self, cx: &mut Cx<'_>) {
@@ -502,64 +387,12 @@ impl FoloApp {
         }
     }
 
-    fn install_runs(&mut self, mut runs: Vec<Run>, cx: &mut Cx<'_>) {
-        self.store.sync_known_archs();
-        let gone = gone_from(self.store.runs.ready(), &runs, |r| (&r.id, &r.name));
-        self.removed_elsewhere(List::Runs, gone, cx);
-        for r in &runs {
-            self.deleted.remove(&r.id);
-        }
-        runs.sort_by(|a, b| b.created.cmp(&a.created));
-        self.store.runs = Load::Ready(runs);
-        self.store.sync_run_list();
-        self.probe_missing_run_archs(cx);
-        self.subscribe_active(cx);
-        self.settle_lost_streams(cx);
-    }
-
-    pub(super) fn reset_run_stream(&mut self, id: &str) {
-        self.subscriptions.remove(id);
-        *self.sub_attempt.entry(id.to_string()).or_default() += 1;
-        self.subscribing.remove(id);
-        self.stream_lost.remove(id);
-        self.provisioning.remove(id);
-        self.history_retry.remove(id);
-    }
-
-    pub(super) fn purge_run_cache(&mut self, id: &str) {
-        self.reset_run_stream(id);
-        self.store.run_data.remove(id);
-        self.store.samples.remove(id);
-        self.store.logs.remove(id);
-        self.forget_history(id);
-    }
-
-    pub(super) fn clear_dataset_data_caches(
-        &mut self,
-        id: &str,
-    ) -> Vec<std::sync::Arc<folo_ui::RenderImage>> {
-        self.store.images.remove(id);
-        self.images_more.remove(id);
-        self.failed_pages.remove(id);
-        self.store.previews.remove(id);
-        self.store.issues.remove(id);
-        self.issue_reads.remove(id);
-        (*self.ds_filter_cache.borrow_mut(), *self.ds_split_counts.borrow_mut()) = (None, None);
-        self.store.images_px.forget_dataset(id)
-    }
-
-    pub(super) fn purge_dataset_cache(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.ds_recheck.remove(id);
-        self.ds_reads.remove(id);
-        self.list_tickets.forget_detail(id);
-        self.clear_scroll_anchor_for(id);
-        if self.inspector.as_ref().is_some_and(|i| i.dataset == id) {
-            self.take_inspector(cx);
-            (self.inspector_return, self.restore_pending) = (None, true);
-        }
-        self.store.dataset.remove(id);
-        let textures = self.clear_dataset_data_caches(id);
-        drop_textures(textures, cx);
+    crate::impl_fns! {
+        fn install_runs(&mut self, mut runs: Vec<Run>, cx: &mut Cx<'_>) => { self.store.sync_known_archs(); let gone = gone_from(self.store.runs.ready(), &runs, |r| (&r.id, &r.name)); self.removed_elsewhere(List::Runs, gone, cx); for r in &runs { self.deleted.remove(&r.id); } runs.sort_by(|a, b| b.created.cmp(&a.created)); self.store.runs = Load::Ready(runs); self.store.sync_run_list(); self.probe_missing_run_archs(cx); self.subscribe_active(cx); self.settle_lost_streams(cx); };
+        pub(super) fn reset_run_stream(&mut self, id: &str) => { self.subscriptions.remove(id); *self.sub_attempt.entry(id.to_string()).or_default() += 1; self.subscribing.remove(id); self.stream_lost.remove(id); self.provisioning.remove(id); self.history_retry.remove(id); };
+        pub(super) fn purge_run_cache(&mut self, id: &str) => { self.reset_run_stream(id); self.store.run_data.remove(id); self.store.samples.remove(id); self.store.logs.remove(id); self.forget_history(id); };
+        pub(super) fn clear_dataset_data_caches(&mut self, id: &str,) -> Vec<std::sync::Arc<folo_ui::RenderImage>> => { self.store.images.remove(id); self.images_more.remove(id); self.failed_pages.remove(id); self.store.previews.remove(id); self.store.issues.remove(id); self.issue_reads.remove(id); (*self.ds_filter_cache.borrow_mut(), *self.ds_split_counts.borrow_mut()) = (None, None); self.store.images_px.forget_dataset(id) };
+        pub(super) fn purge_dataset_cache(&mut self, id: &str, cx: &mut Cx<'_>) => { self.ds_recheck.remove(id); self.ds_reads.remove(id); self.list_tickets.forget_detail(id); self.clear_scroll_anchor_for(id); if self.inspector.as_ref().is_some_and(|i| i.dataset == id) { self.take_inspector(cx); (self.inspector_return, self.restore_pending) = (None, true); } self.store.dataset.remove(id); let textures = self.clear_dataset_data_caches(id); drop_textures(textures, cx); };
     }
 
     /// Takes what left `list` on the server out of the app. A request under way may have read the list before that,
@@ -588,13 +421,8 @@ impl FoloApp {
     }
 }
 
-pub(super) fn dataset_summary_changed(a: &Dataset, b: &Dataset) -> bool {
-    a.name != b.name
-        || a.path != b.path
-        || a.format != b.format
-        || a.classes != b.classes
-        || a.splits != b.splits
-        || (a.revision.is_some() && b.revision.is_some() && a.revision != b.revision)
+crate::impl_fns! {
+    pub(super) fn dataset_summary_changed(a: &Dataset, b: &Dataset) -> bool => a.name != b.name || a.path != b.path || a.format != b.format || a.classes != b.classes || a.splits != b.splits || (a.revision.is_some() && b.revision.is_some() && a.revision != b.revision);
 }
 
 fn gone_from<T>(
@@ -623,7 +451,7 @@ mod tests {
     use crate::app::test_helpers::AppHarness;
 
     #[test]
-    fn refresh_keeps_deletions_in_old_order_and_ignores_renames() {
+    fn list_tickets_gone_from_and_run_probes_dedup_work() {
         for n in [5, 128] {
             let old: Vec<_> = (0..n).map(|i| (format!("id-{i}"), format!("old-{i}"))).collect();
             let new: Vec<_> = (0..=n)
@@ -636,16 +464,26 @@ mod tests {
                 [("id-1".into(), "old-1".into()), ("id-3".into(), "old-3".into())]
             );
         }
-    }
 
-    #[test]
-    fn run_probes_keep_model_and_cli_fallbacks_without_repeating_known_work() {
-        let mut h = crate::app::test_helpers::AppHarness::settled();
+        let mut t = ListTickets::default();
+        let (a, b) = (t.ask(), t.ask());
+        assert!(t.current(List::Datasets, b));
+        t.installed(List::Datasets, b);
+        assert!(!t.current(List::Datasets, a));
+        let c = t.ask();
+        t.changed(List::Datasets);
+        assert!(!t.current(List::Datasets, c) && t.current(List::Models, c));
+        let d = t.ask();
+        assert!(t.current(List::Datasets, d));
+        let first = t.refresh_if_idle(List::Datasets).expect("first refresh starts");
+        assert!(t.refresh_if_idle(List::Datasets).is_none() && t.refresh_if_idle(List::Models).is_some());
+        t.answered(List::Datasets, first);
+        assert!(t.refresh_if_idle(List::Datasets).is_some());
+
+        let mut h = AppHarness::settled();
         h.upd(|app| {
             let mut run = app.run_list()[0].clone();
-            run.id = "probe-run".into();
-            run.model_id = Some("output".into());
-            run.config.weights = None;
+            (run.id, run.model_id, run.config.weights) = ("probe-run".into(), Some("output".into()), None);
             app.store.features = vec!["run_cli".into()];
             let mut probes = Vec::new();
             app.collect_run_probes(&run, &mut probes);
@@ -663,30 +501,6 @@ mod tests {
             app.collect_run_probes(&run, &mut probes);
             assert_eq!(probes, [ArchProbe::Model("source".into())]);
         });
-    }
-
-    #[test]
-    fn an_answer_counts_only_while_nothing_newer_stands() {
-        let mut t = ListTickets::default();
-        let (a, b) = (t.ask(), t.ask());
-        assert!(t.current(List::Datasets, b));
-        t.installed(List::Datasets, b);
-        assert!(!t.current(List::Datasets, a));
-        let c = t.ask();
-        t.changed(List::Datasets);
-        assert!(!t.current(List::Datasets, c) && t.current(List::Models, c));
-        let d = t.ask();
-        assert!(t.current(List::Datasets, d));
-    }
-
-    #[test]
-    fn refresh_if_idle_deduplicates_concurrent_refreshes() {
-        let mut t = ListTickets::default();
-        let first = t.refresh_if_idle(List::Datasets).expect("first refresh starts");
-        assert!(t.refresh_if_idle(List::Datasets).is_none());
-        assert!(t.refresh_if_idle(List::Models).is_some());
-        t.answered(List::Datasets, first);
-        assert!(t.refresh_if_idle(List::Datasets).is_some());
     }
 
     /// The id of a model file comes from its path, so a file moved away and back returns with the same id.

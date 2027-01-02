@@ -83,21 +83,8 @@ pub(super) fn check_external_boxes(predictions: &[BenchPrediction]) -> ApiResult
     Ok(())
 }
 
-fn build_samples(
-    images: &[BenchImgSource],
-    by_img: &HashMap<&str, &[BenchDetection]>,
-    dist_sev: Option<u8>,
-) -> Vec<folo_bench::Sample> {
-    images
-        .iter()
-        .map(|im| folo_bench::Sample {
-            truths: match dist_sev {
-                Some(sev) => distance_boxes(&im.boxes, im.width, im.height, sev),
-                None => im.boxes.clone(),
-            },
-            detections: by_img.get(im.id.as_str()).map(|s| s.to_vec()).unwrap_or_default(),
-        })
-        .collect()
+crate::impl_fns! {
+    fn build_samples(images: &[BenchImgSource], by_img: &HashMap<&str, &[BenchDetection]>, dist_sev: Option<u8>,) -> Vec<folo_bench::Sample> => images .iter() .map(|im| folo_bench::Sample { truths: match dist_sev { Some(sev) => distance_boxes(&im.boxes, im.width, im.height, sev), None => im.boxes.clone(), }, detections: by_img.get(im.id.as_str()).map(|s| s.to_vec()).unwrap_or_default(), }) .collect();
 }
 
 pub(super) fn score_external_entry(
@@ -409,41 +396,8 @@ crate::impl_fns! {
     fn mc(id: &str, arch: &str) -> BenchContestant => BenchContestant::Model { model_id: id.into(), arch: arch.into(), params: if arch == "folo-s" { 9_420_000 } else { 2_630_000 }, imgsz: 640 };
     fn spd(ms: f32) -> Option<BenchSpeed> => (ms > 0.0).then(|| BenchSpeed { device: "gpu:0".into(), ms_per_image: ms });
     fn mk_labels(threshold: f32, images: u64, labeled_images: u64, boxes: u64, ds: &str) -> BenchLabels => BenchLabels { threshold, images, labeled_images, boxes, excluded: 0, dataset_id: ds.into() };
-}
-
-fn seed_bench(
-    (id, name, desc): (&str, &str, &str),
-    (ds, max, hrs): (&str, usize, f64),
-    dss: &[DatasetFixture],
-    jobs: &[LabelJob],
-) -> BenchFixture {
-    let src = BenchSource::Dataset { dataset_id: ds.into(), split: Some(Split::Val) };
-    let (_, sname, cls, pool) = resolve_source(&src, dss, jobs, Split::Val).unwrap();
-    make_bench_fixture(
-        (id.into(), name.into(), desc.into(), time::format(h(hrs))),
-        (src, sname, cls, sample_source(&pool, 0, max)),
-        (folo_bench::default_plan(), 0, None),
-    )
-}
-
-fn gen_from(
-    g: u32,
-    ef: &EntryFixture,
-    labels: Option<BenchLabels>,
-    run: Option<&str>,
-    mid: &str,
-) -> BenchGeneration {
-    BenchGeneration {
-        generation: g,
-        labels,
-        run_id: run.map(Into::into),
-        model_id: Some(mid.into()),
-        model_name: Some(ef.entry.name.clone()),
-        entry_id: Some(ef.entry.id.clone()),
-        score: ef.entry.score.as_ref().map(|s| s.total),
-        map50_95: ef.entry.map50_95,
-        ci95: ef.entry.ci95,
-    }
+    fn seed_bench((id, name, desc): (&str, &str, &str), (ds, max, hrs): (&str, usize, f64), dss: &[DatasetFixture], jobs: &[LabelJob],) -> BenchFixture => { let src = BenchSource::Dataset { dataset_id: ds.into(), split: Some(Split::Val) }; let (_, sname, cls, pool) = resolve_source(&src, dss, jobs, Split::Val).unwrap(); make_bench_fixture( (id.into(), name.into(), desc.into(), time::format(h(hrs))), (src, sname, cls, sample_source(&pool, 0, max)), (folo_bench::default_plan(), 0, None), ) };
+    fn gen_from(g: u32, ef: &EntryFixture, labels: Option<BenchLabels>, run: Option<&str>, mid: &str,) -> BenchGeneration => BenchGeneration { generation: g, labels, run_id: run.map(Into::into), model_id: Some(mid.into()), model_name: Some(ef.entry.name.clone()), entry_id: Some(ef.entry.id.clone()), score: ef.entry.score.as_ref().map(|s| s.total), map50_95: ef.entry.map50_95, ci95: ef.entry.ci95, };
 }
 
 type LoopHead<'a> = (&'a str, &'a str, &'a str, BenchLoopStatus, Option<BenchLoopPhase>, f64, Option<f64>);

@@ -120,21 +120,7 @@ crate::impl_fns! {
     pub(super) fn paint_rect(window: &mut Window, x: Pixels, y: Pixels, w: Pixels, h: Pixels, color: Hsla) => window.paint_quad(fill(rect(x, y, w, h), color));
     pub(super) fn paint_rounded(window: &mut Window, b: Bounds<Pixels>, r: f32, color: Hsla) => window.paint_quad(fill(b, color).corner_radii(px(r)));
     pub fn sparkline(t: &Theme, values: Arc<Vec<f32>>, color: Hsla, height: f32, live: bool) -> AnyElement => sparkline_in(t, values, color, height, live, None);
-}
-
-pub(super) fn paint_text_aligned(
-    w: &mut Window,
-    cx: &mut App,
-    text: &str,
-    origin: Point<Pixels>,
-    color: Hsla,
-    sz: f32,
-    align_right: bool,
-) -> Pixels {
-    let line = shape(w, text, sz, tnum_sans(), color);
-    let o = if align_right { point(origin.x - line.width, origin.y) } else { origin };
-    let _ = line.paint(o, px(sz + 4.), w, cx);
-    line.width
+    pub(super) fn paint_text_aligned(w: &mut Window, cx: &mut App, text: &str, origin: Point<Pixels>, color: Hsla, sz: f32, align_right: bool,) -> Pixels => { let line = shape(w, text, sz, tnum_sans(), color); let o = if align_right { point(origin.x - line.width, origin.y) } else { origin }; let _ = line.paint(o, px(sz + 4.), w, cx); line.width };
 }
 
 /// Fit `text` inside `max_w` (trimming with `"…"` if needed), or `None` if nothing fits.

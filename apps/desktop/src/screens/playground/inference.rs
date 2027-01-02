@@ -104,25 +104,7 @@ pub(crate) enum Enhancement {
 impl Enhancement {
     crate::impl_fns! {
         pub(super) fn label(self) -> String => match self { Self::Sahi { tile_size, .. } => format!("SAHI {tile_size}px"), Self::Tta { hflip, scales } => format!("TTA {}×{}", scales.len(), if hflip { " + flip" } else { "" }) };
-    }
-
-    fn options(self, iou: Option<f32>, limit: usize) -> PredictOptions {
-        match self {
-            Self::Sahi { tile_size, overlap, full_image } => PredictOptions::with_tile(TileConfig {
-                overlap_x: overlap,
-                overlap_y: overlap,
-                full_image,
-                max_det: limit,
-                ..TileConfig::new(tile_size)
-            }),
-            Self::Tta { hflip, scales } => PredictOptions::with_tta(TtaConfig {
-                hflip,
-                scales: scales.to_vec(),
-                merge_iou: iou,
-                max_det: Some(limit),
-                ..Default::default()
-            }),
-        }
+        fn options(self, iou: Option<f32>, limit: usize) -> PredictOptions => match self { Self::Sahi { tile_size, overlap, full_image } => PredictOptions::with_tile(TileConfig { overlap_x: overlap, overlap_y: overlap, full_image, max_det: limit, ..TileConfig::new(tile_size) }), Self::Tta { hflip, scales } => PredictOptions::with_tta(TtaConfig { hflip, scales: scales.to_vec(), merge_iou: iou, max_det: Some(limit), ..Default::default() }), };
     }
 }
 
@@ -169,17 +151,8 @@ impl FoloApp {
         }
     }
 
-    fn change_inference(&mut self, update: impl FnOnce(&mut PlayInference), cx: &mut Cx<'_>) {
-        let before = self.play_inference.active();
-        update(&mut self.play_inference);
-        if self.play_inference_unavailable().is_some() {
-            self.play_inference.standard();
-        }
-        if self.play_inference.active() != before {
-            self.play_profile.clear();
-            self.refresh_play_inference(cx);
-        }
-        cx.notify();
+    crate::impl_fns! {
+        fn change_inference(&mut self, update: impl FnOnce(&mut PlayInference), cx: &mut Cx<'_>) => { let before = self.play_inference.active(); update(&mut self.play_inference); if self.play_inference_unavailable().is_some() { self.play_inference.standard(); }; if self.play_inference.active() != before { self.play_profile.clear(); self.refresh_play_inference(cx); } cx.notify(); };
     }
 
     pub(super) fn play_inference_controls(&mut self, w: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -351,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn enhanced_modes_block_profiling_and_use_engine_iou() {
+    fn enhanced_modes_capabilities_profiling_and_demo_guards() {
         use crate::api::{InferencePreset, PredictInput};
         use crate::app::test_helpers::mk_scored;
         use crate::store::Load;
@@ -363,14 +336,16 @@ mod tests {
         });
         h.upd_cx(|app, cx| {
             let report = app.play_profile.report.ready().unwrap().clone();
-            super::super::test_util::with_http_api(app, cx, |app, health, _, cx| {
-                app.store.health = Load::Ready(health);
+            super::super::test_util::with_http_api(app, cx, |app, mut health, system, cx| {
+                app.store.health = Load::Ready(health.clone());
                 app.play_target = Some(crate::local::Target::Cpu);
                 for mode in [Mode::Sahi, Mode::Tta] {
                     app.play_profile.report = Load::Ready(report.clone());
                     app.change_inference(|state| state.mode = mode, cx);
-                    assert!(matches!(app.play_profile.report, Load::Idle));
-                    assert!(app.play_profile_unavailable().unwrap().contains("Standard"));
+                    assert!(
+                        matches!(app.play_profile.report, Load::Idle)
+                            && app.play_profile_unavailable().unwrap().contains("Standard")
+                    );
                     app.run_play_profile(cx);
                     assert!(matches!(app.play_profile.report, Load::Idle));
                     app.play_inference.preset = InferencePreset::Accurate;
@@ -401,65 +376,50 @@ mod tests {
                             && matches!(app.play_profile.report, Load::Idle)
                     );
                 }
-            });
-        });
-    }
 
-    #[test]
-    fn server_health_can_enable_options_early_but_mock_and_capability_changes_clear_results() {
-        use crate::store::Load;
-
-        let mut h = AppHarness::settled();
-        h.upd_cx(|app, cx| {
-            // Exercise the HTTP capabilities without starting a server or making predictions.
-            super::super::test_util::with_http_api(app, cx, |app, mut health, system, cx| {
-                app.store.health = Load::Loading;
-                app.store.system = Load::Loading;
+                // Health capability transitions and mock/local clearing.
+                (app.play_target, app.store.health, app.store.system) = (None, Load::Loading, Load::Loading);
                 assert!(app.play_inference_unavailable().unwrap().contains("Checking"));
                 health.features = vec!["predict_options".into()];
                 app.store.health = Load::Ready(health.clone());
                 assert!(app.play_inference_unavailable().is_none());
-                app.play_inference.mode = Mode::Tta;
-                app.store.system = Load::Ready(system);
+                (app.play_inference.mode, app.store.system) = (Mode::Tta, Load::Ready(system));
                 let before = app.play_compare.pred_b_seq;
                 app.reconcile_play_capabilities(cx);
-                assert!(app.play_inference.active().is_none());
-                assert!(app.play_compare.pred_b_seq > before);
-                assert!(app.play_inference_unavailable().unwrap().contains("Local CPU"));
+                assert!(
+                    app.play_inference.active().is_none()
+                        && app.play_compare.pred_b_seq > before
+                        && app.play_inference_unavailable().unwrap().contains("Local CPU")
+                );
                 app.play_target = Some(crate::local::Target::Cpu);
                 assert!(app.play_inference_unavailable().is_none());
                 app.play_inference.mode = Mode::Sahi;
                 app.set_play_target(None, cx);
                 assert!(app.play_inference.active().is_none());
                 app.store.features.push("predict_options".into());
-                app.play_inference.mode = Mode::Tta;
-                app.store.health = Load::Loading;
+                (app.play_inference.mode, app.store.health) = (Mode::Tta, Load::Loading);
                 assert!(app.defer_enhanced_prediction());
                 app.reconcile_play_capabilities(cx);
                 assert!(app.play_inference.resume_on_health);
                 app.store.health = Load::Ready(health.clone());
                 app.reconcile_play_capabilities(cx);
-                assert!(!app.play_inference.resume_on_health);
-                assert!(app.play_inference.active().is_some());
+                assert!(!app.play_inference.resume_on_health && app.play_inference.active().is_some());
                 app.store.health = Load::Idle;
                 assert!(app.defer_enhanced_prediction());
                 health.mock = true;
                 app.store.health = Load::Ready(health);
                 app.reconcile_play_capabilities(cx);
-                assert!(app.play_inference_unavailable().unwrap().contains("Demo"));
-                assert!(app.play_inference.active().is_none());
-                assert!(!app.play_inference.resume_on_health);
+                assert!(
+                    app.play_inference_unavailable().unwrap().contains("Demo")
+                        && app.play_inference.active().is_none()
+                        && !app.play_inference.resume_on_health
+                );
             });
         });
-    }
 
-    #[test]
-    fn keyboard_does_not_enable_enhanced_predictions_on_demo_data() {
-        let mut h = AppHarness::open();
-        h.drive_settle(|app, w, cx| {
-            app.navigate(Route::Playground, w, cx);
-            app.pick_play_model("m_44c0".into(), cx);
-        });
+        // Keyboard does not enable enhanced predictions on demo data.
+        let mut h = AppHarness::on(Route::Playground);
+        h.pick_play_model("m_44c0");
         h.assert_keys(&["play-inference"]);
         h.activate_settle("play-inference");
         h.check(|app| app.play_inference.expanded && app.play_inference_unavailable().is_some());

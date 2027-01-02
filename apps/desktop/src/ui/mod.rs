@@ -172,17 +172,9 @@ pub fn reduce_motion() -> bool {
     REDUCE_MOTION.load(Ordering::Relaxed)
 }
 
-/// Fade an overlay in over 160 ms (instant under Reduce motion).
-pub fn appear<E: IntoElement + Styled + 'static>(el: E, id: &str) -> AnyElement {
-    if reduce_motion() {
-        return el.into_any_element();
-    }
-    el.with_opacity_animation(
-        SharedString::from(id.to_string()),
-        Animation::new(Duration::from_millis(160)).with_easing(folo_ui::ease_out_quint()),
-        |p| p,
-    )
-    .into_any_element()
+crate::impl_fns! {
+    /// Fade an overlay in over 160 ms (instant under Reduce motion).
+    pub fn appear[E: IntoElement + Styled + 'static](el: E, id: &str) -> AnyElement => { if reduce_motion() { return el.into_any_element(); } el.with_opacity_animation( SharedString::from(id.to_string()), Animation::new(Duration::from_millis(160)).with_easing(folo_ui::ease_out_quint()), |p| p, ) .into_any_element() };
 }
 
 #[cfg(test)]

@@ -68,15 +68,7 @@ impl LogFilterCache {
         pub(crate) fn indices(&self) -> &[usize] => &self.indices;
         fn take_pending_reflow(&self) -> bool => std::mem::take(&mut self.view.borrow_mut().pending_reflow);
         fn view(&self) -> Rc<RefCell<LogViewState>> => Rc::clone(&self.view);
-    }
-    pub(crate) fn clear(&mut self) {
-        (self.counts_key, self.counts, self.filter_key) = (None, (0, 0), None);
-        self.indices.clear();
-        let mut view = self.view.borrow_mut();
-        (view.layout_key, view.last_width, view.pending_reflow, view.view_rev) =
-            (None, None, false, view.view_rev.wrapping_add(1));
-        view.rows.clear();
-        view.offsets.clear();
+        pub(crate) fn clear(&mut self) => { (self.counts_key, self.counts, self.filter_key) = (None, (0, 0), None); self.indices.clear(); let mut view = self.view.borrow_mut(); (view.layout_key, view.last_width, view.pending_reflow, view.view_rev) = (None, None, false, view.view_rev.wrapping_add(1)); view.rows.clear(); view.offsets.clear(); };
     }
 }
 
@@ -324,18 +316,8 @@ impl FoloApp {
     }
 }
 
-pub(crate) fn format_log_lines(lines: &[&LogLine]) -> String {
-    lines
-        .iter()
-        .map(|l| {
-            format!(
-                "{} {} {}\n",
-                time::parse(&l.t).map(time::local_clock).unwrap_or_default(),
-                level_tag(l.level),
-                l.message
-            )
-        })
-        .collect()
+crate::impl_fns! {
+    pub(crate) fn format_log_lines(lines: &[&LogLine]) -> String => lines .iter() .map(|l| { format!( "{} {} {}\n", time::parse(&l.t).map(time::local_clock).unwrap_or_default(), level_tag(l.level), l.message ) }) .collect();
 }
 
 pub(crate) fn filter_log_indices(lines: &[LogLine], filter: LogFilter, query: &str) -> Vec<usize> {
@@ -425,27 +407,9 @@ pub(crate) fn truncation_notice(
     }
 }
 
-fn slash_paths(s: &str) -> String {
-    if !s.contains('\\') {
-        return s.into();
-    }
-    let drive = |w: &str| {
-        let b = w.trim_start_matches(['"', '\'', '(']).as_bytes();
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
-    };
-    s.split_inclusive(' ').map(|w| if drive(w) { w.replace('\\', "/") } else { w.into() }).collect()
-}
-
-fn level_counts(lines: &[LogLine]) -> (usize, usize) {
-    let (mut warns, mut errors) = (0usize, 0usize);
-    for l in lines {
-        match l.level {
-            LogLevel::Warn => warns += 1,
-            LogLevel::Error => errors += 1,
-            LogLevel::Debug | LogLevel::Info => {}
-        }
-    }
-    (warns, errors)
+crate::impl_fns! {
+    fn slash_paths(s: &str) -> String => { if !s.contains('\\') { return s.into(); } let drive = |w: &str| { let b = w.trim_start_matches(['"', '\'', '(']).as_bytes(); b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') }; s.split_inclusive(' ').map(|w| if drive(w) { w.replace('\\', "/") } else { w.into() }).collect() };
+    fn level_counts(lines: &[LogLine]) -> (usize, usize) => { let (mut warns, mut errors) = (0usize, 0usize); for l in lines { match l.level { LogLevel::Warn => warns += 1, LogLevel::Error => errors += 1, LogLevel::Debug | LogLevel::Info => {} } } (warns, errors) };
 }
 
 #[cfg(test)]

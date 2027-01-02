@@ -9,32 +9,10 @@ use super::{
 };
 use crate::{AlphaMask, ColorMask, DevicePixels, GlyphBlend, Size};
 
-/// `apply_contrast_and_gamma_correction` from GPUI's `alpha_correction.hlsl`.
-pub(crate) fn apply_contrast_and_gamma_correction(
-    sample: f32,
-    c: [f32; 3],
-    contrast: f32,
-    g: [f32; 4],
-) -> f32 {
-    let b = c[0] * 0.30 + c[1] * 0.59 + c[2] * 0.11;
-    let k = contrast * sat(4.0 * (0.75 - b));
-    let a = sample * (k + 1.0) / (sample * k + 1.0);
-    a + a * (1.0 - a) * ((g[0] * b + g[1]) * a + (g[2] * b + g[3]))
-}
-
-pub(crate) fn glyph_alpha_f32(m: u8, c: [f32; 4], blend: &GlyphBlend) -> f32 {
-    let s = m as f32 / 255.;
-    let a = if blend.apply {
-        apply_contrast_and_gamma_correction(
-            s,
-            [c[0], c[1], c[2]],
-            blend.grayscale_enhanced_contrast,
-            blend.gamma_ratios,
-        )
-    } else {
-        s
-    };
-    sat(c[3] * a)
+crate::impl_fns! {
+    /// `apply_contrast_and_gamma_correction` from GPUI's `alpha_correction.hlsl`.
+    pub(crate) fn apply_contrast_and_gamma_correction(sample: f32, c: [f32; 3], contrast: f32, g: [f32; 4],) -> f32 => { let b = c[0] * 0.30 + c[1] * 0.59 + c[2] * 0.11; let k = contrast * sat(4.0 * (0.75 - b)); let a = sample * (k + 1.0) / (sample * k + 1.0); a + a * (1.0 - a) * ((g[0] * b + g[1]) * a + (g[2] * b + g[3])) };
+    pub(crate) fn glyph_alpha_f32(m: u8, c: [f32; 4], blend: &GlyphBlend) -> f32 => { let s = m as f32 / 255.; let a = if blend.apply { apply_contrast_and_gamma_correction( s, [c[0], c[1], c[2]], blend.grayscale_enhanced_contrast, blend.gamma_ratios, ) } else { s }; sat(c[3] * a) };
 }
 
 /// Precomputed SSE2 blend parameters for one mask level `m`.
@@ -50,17 +28,9 @@ struct MaskEntry {
 
 #[cfg(target_arch = "x86_64")]
 impl MaskEntry {
-    #[inline]
-    fn new(tint: &Tint, a: u32) -> Self {
-        if a == 0 {
-            return Self { lo_inv: [0; 4], hi_nz: [0; 4] };
-        }
-        let h = ONE / 2;
-        let (rb, gb, bb) = (((tint.r * a) >> 8) + h, ((tint.g * a) >> 8) + h, ((tint.b * a) >> 8) + h);
-        Self {
-            lo_inv: [bb as i16, gb as i16, rb as i16, (ONE - a) as i16],
-            hi_nz: [(bb >> 16) as i16, (gb >> 16) as i16, (rb >> 16) as i16, -1],
-        }
+    crate::impl_fns! {
+        #[inline]
+        fn new(tint: &Tint, a: u32) -> Self => { if a == 0 { return Self { lo_inv: [0; 4], hi_nz: [0; 4] }; } let h = ONE / 2; let (rb, gb, bb) = (((tint.r * a) >> 8) + h, ((tint.g * a) >> 8) + h, ((tint.b * a) >> 8) + h); Self { lo_inv: [bb as i16, gb as i16, rb as i16, (ONE - a) as i16], hi_nz: [(bb >> 16) as i16, (gb >> 16) as i16, (rb >> 16) as i16, -1], } };
     }
 }
 
@@ -75,22 +45,9 @@ pub(crate) struct AlphaLut {
 }
 
 impl AlphaLut {
-    pub fn from_alphas(alphas: [u32; 256], tint: &Tint) -> Self {
-        let _ = tint;
-        Self {
-            #[cfg(target_arch = "x86_64")]
-            simd: std::array::from_fn(|m| MaskEntry::new(tint, alphas[m])),
-            full_opaque: alphas[255] == ONE,
-            alphas,
-            #[cfg(debug_assertions)]
-            tint: *tint,
-        }
-    }
-
-    pub fn glyph(c: [f32; 4], blend: &GlyphBlend) -> Self {
-        let tint = Tint::new(c);
-        let alphas = std::array::from_fn(|m| alpha16(glyph_alpha_f32(m as u8, c, blend)));
-        Self::from_alphas(alphas, &tint)
+    crate::impl_fns! {
+        pub fn from_alphas(alphas: [u32; 256], tint: &Tint) -> Self => { let _ = tint; Self { #[cfg(target_arch = "x86_64")] simd: std::array::from_fn(|m| MaskEntry::new(tint, alphas[m])), full_opaque: alphas[255] == ONE, alphas, #[cfg(debug_assertions)] tint: *tint, } };
+        pub fn glyph(c: [f32; 4], blend: &GlyphBlend) -> Self => { let tint = Tint::new(c); let alphas = std::array::from_fn(|m| alpha16(glyph_alpha_f32(m as u8, c, blend))); Self::from_alphas(alphas, &tint) };
     }
 }
 
@@ -201,21 +158,8 @@ pub(crate) fn draw_mask(
 crate::impl_fns! {
     fn holds(len: usize, size: Size<DevicePixels>, bpp: usize) -> bool => { let (w, h) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize); w.checked_mul(h).and_then(|n| n.checked_mul(bpp)).is_some_and(|n| n <= len) };
     fn mask_rect(origin: (i32, i32), w: i32, h: i32) -> IRect => IRect::new(origin.0, origin.1, origin.0.saturating_add(w), origin.1.saturating_add(h));
-}
-
-/// A 1:1 device-pixel-aligned glyph.
-pub(crate) fn draw_glyph(
-    t: &mut Target,
-    mask: &AlphaMask,
-    origin: (i32, i32),
-    lut: &AlphaLut,
-    tint: &Tint,
-    r: IRect,
-) {
-    let r = r.intersect(&mask_rect(origin, mask.size.width.0, mask.size.height.0));
-    if !r.is_empty() && holds(mask.data.len(), mask.size, 1) {
-        draw_mask(t, &mask.data, mask.size.width.0 as usize, origin, lut, tint, r);
-    }
+    /// A 1:1 device-pixel-aligned glyph.
+    pub(crate) fn draw_glyph(t: &mut Target, mask: &AlphaMask, origin: (i32, i32), lut: &AlphaLut, tint: &Tint, r: IRect,) => { let r = r.intersect(&mask_rect(origin, mask.size.width.0, mask.size.height.0)); if !r.is_empty() && holds(mask.data.len(), mask.size, 1) { draw_mask(t, &mask.data, mask.size.width.0 as usize, origin, lut, tint, r); } };
 }
 
 /// Fixed-point linear sampler axis matching GPU texel-centre addressing (8-bit filter weight).
@@ -227,18 +171,8 @@ pub(crate) struct Axis {
 }
 
 impl Axis {
-    pub fn new(dst0: f32, dst_len: f32, n: i32) -> Self {
-        let scale = n as f64 / dst_len as f64;
-        let scale = if scale.is_finite() { scale } else { 0. };
-        let one = (1u64 << 32) as f64;
-        Self {
-            k: (scale * one).round() as i64,
-            k0: (((0.5 - dst0 as f64) * scale - 0.5) * one).round() as i64,
-            n,
-        }
-    }
-
     crate::impl_fns! {
+        pub fn new(dst0: f32, dst_len: f32, n: i32) -> Self => { let scale = n as f64 / dst_len as f64; let scale = if scale.is_finite() { scale } else { 0. }; let one = (1u64 << 32) as f64; Self { k: (scale * one).round() as i64, k0: (((0.5 - dst0 as f64) * scale - 0.5) * one).round() as i64, n, } };
         #[inline(always)] pub(crate) fn raw(&self, i: i32) -> (i64, u32) => self.raw_i64(i as i64);
         #[inline(always)] pub(crate) fn raw_i64(&self, i: i64) -> (i64, u32) => { let u = self.k0 + self.k * i; (u >> 32, ((u >> 24) & 0xff) as u32) };
         #[inline(always)] pub(crate) fn at(&self, i: i32) -> (usize, usize, u32) => { let (i0, f) = self.raw(i); let last = (self.n - 1).max(0) as i64; (i0.clamp(0, last) as usize, (i0 + 1).clamp(0, last) as usize, f) };
@@ -287,15 +221,9 @@ pub(crate) fn draw_svg(
     }
 }
 
-#[inline(always)]
-fn svg_alpha(lut: &AlphaLut, s: u32) -> u32 {
-    let (i, f) = ((s >> 16) as usize, (s & 0xffff) as u64);
-    let a0 = lut.alphas[i] as u64;
-    if f == 0 {
-        return a0 as u32;
-    }
-    let a1 = lut.alphas[(i + 1).min(255)] as u64;
-    ((a0 * (65536 - f) + a1 * f + (1 << 15)) >> 16).min(ONE as u64) as u32
+crate::impl_fns! {
+    #[inline(always)]
+    fn svg_alpha(lut: &AlphaLut, s: u32) -> u32 => { let (i, f) = ((s >> 16) as usize, (s & 0xffff) as u64); let a0 = lut.alphas[i] as u64; if f == 0 { return a0 as u32; } let a1 = lut.alphas[(i + 1).min(255)] as u64; ((a0 * (65536 - f) + a1 * f + (1 << 15)) >> 16).min(ONE as u64) as u32 };
 }
 
 /// Premultiplied BGRA emoji, 1:1, scaled by `opacity` (`0..=ONE`).

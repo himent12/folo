@@ -590,23 +590,7 @@ mod tests {
         fn lg(hhmm: &str, level: LogLevel, message: &str) -> LogLine => LogLine { t: format!("2026-11-08T{hhmm}:00Z"), level, message: message.into() };
         fn plog(hhmm: &str, why: &str, tail: &str) -> LogLine => lg(hhmm, LogLevel::Warn, &format!("worker preempted or lost ({why}); auto-resuming from synced checkpoint weights/last.folo ({tail})"));
         fn ev(r: &Run, c: &RunCloud, logs: Option<&[LogLine]>, inst: Option<&[CloudInstance]>) -> SpotRecoveryStatus => spot_recovery_status(r, c, true, logs, inst, None);
-    }
-    fn old_inst(r: &Run, c: &RunCloud, id: &str, hhmm: &str) -> CloudInstance {
-        CloudInstance {
-            id: id.into(),
-            connection_id: c.connection_id.clone(),
-            provider: c.provider.clone(),
-            provider_ref: Some("pod-old".into()),
-            name: "folo-old".into(),
-            run_id: Some(r.id.clone()),
-            offer: c.offer.clone(),
-            status: CloudInstanceStatus::Terminated,
-            created: format!("2026-11-08T{hhmm}:00Z"),
-            ended: Some("2026-11-08T06:00:00Z".into()),
-            deadline: None,
-            cost_usd: Some(0.50),
-            error: None,
-        }
+        fn old_inst(r: &Run, c: &RunCloud, id: &str, hhmm: &str) -> CloudInstance => CloudInstance { id: id.into(), connection_id: c.connection_id.clone(), provider: c.provider.clone(), provider_ref: Some("pod-old".into()), name: "folo-old".into(), run_id: Some(r.id.clone()), offer: c.offer.clone(), status: CloudInstanceStatus::Terminated, created: format!("2026-11-08T{hhmm}:00Z"), ended: Some("2026-11-08T06:00:00Z".into()), deadline: None, cost_usd: Some(0.50), error: None, };
     }
 
     #[test]

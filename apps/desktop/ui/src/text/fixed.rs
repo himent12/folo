@@ -39,63 +39,11 @@ impl PlatformTextSystem for FixedTextSystem {
         fn advance(&self, _font_id: FontId, _glyph_id: GlyphId) -> Result<Size<f32>> => Ok(size(FIXED_ADVANCE_EM * UNITS_PER_EM as f32, 0.));
         fn glyph_for_char(&self, _font_id: FontId, ch: char) -> Option<GlyphId> => Some(GlyphId(ch as u32));
         fn glyph_blend(&self) -> GlyphBlend => GlyphBlend::none();
-    }
-
-    fn all_font_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.fonts.lock().iter().map(|f| f.family.to_string()).collect();
-        names.dedup();
-        names
-    }
-
-    fn font_id(&self, descriptor: &Font) -> Result<FontId> {
-        let mut fonts = self.fonts.lock();
-        if let Some(i) = fonts.iter().position(|f| f == descriptor) {
-            return Ok(FontId(i));
-        }
-        fonts.push(descriptor.clone());
-        Ok(FontId(fonts.len() - 1))
-    }
-
-    fn font_metrics(&self, _font_id: FontId) -> FontMetrics {
-        let em = UNITS_PER_EM as f32;
-        FontMetrics {
-            units_per_em: UNITS_PER_EM,
-            ascent: FIXED_ASCENT_EM * em,
-            descent: -FIXED_DESCENT_EM * em,
-            line_gap: 0.,
-            underline_position: -0.1 * em,
-            underline_thickness: 0.05 * em,
-            cap_height: 0.7 * em,
-            x_height: 0.5 * em,
-            bounding_box: Bounds::new(point(0., -FIXED_DESCENT_EM * em), size(FIXED_ADVANCE_EM * em, em)),
-        }
-    }
-
-    fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        if is_blank(params.glyph_id) {
-            return Ok(Bounds::default());
-        }
-        let em = params.font_size.0 * params.scale_factor;
-        let width = (FIXED_ADVANCE_EM * em).ceil() as i32;
-        let ascent = (FIXED_ASCENT_EM * em).ceil() as i32;
-        let descent = (FIXED_DESCENT_EM * em).ceil() as i32;
-        Ok(Bounds::new(
-            point(DevicePixels(0), DevicePixels(-ascent)),
-            size(DevicePixels(width), DevicePixels(ascent + descent)),
-        ))
-    }
-
-    fn rasterize_glyph(
-        &self,
-        params: &RenderGlyphParams,
-        raster_bounds: Bounds<DevicePixels>,
-    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        let (w, h) = (raster_bounds.size.width.0, raster_bounds.size.height.0);
-        if w < 0 || h < 0 {
-            return Err(anyhow!("negative raster bounds {raster_bounds:?}"));
-        }
-        let bpp = if params.is_emoji { 4 } else { 1 };
-        Ok((raster_bounds.size, vec![255; w as usize * h as usize * bpp]))
+        fn all_font_names(&self) -> Vec<String> => { let mut names: Vec<String> = self.fonts.lock().iter().map(|f| f.family.to_string()).collect(); names.dedup(); names };
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> => { let mut fonts = self.fonts.lock(); if let Some(i) = fonts.iter().position(|f| f == descriptor) { return Ok(FontId(i)); } fonts.push(descriptor.clone()); Ok(FontId(fonts.len() - 1)) };
+        fn font_metrics(&self, _font_id: FontId) -> FontMetrics => { let em = UNITS_PER_EM as f32; FontMetrics { units_per_em: UNITS_PER_EM, ascent: FIXED_ASCENT_EM * em, descent: -FIXED_DESCENT_EM * em, line_gap: 0., underline_position: -0.1 * em, underline_thickness: 0.05 * em, cap_height: 0.7 * em, x_height: 0.5 * em, bounding_box: Bounds::new(point(0., -FIXED_DESCENT_EM * em), size(FIXED_ADVANCE_EM * em, em)), } };
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> => { if is_blank(params.glyph_id) { return Ok(Bounds::default()); } let em = params.font_size.0 * params.scale_factor; let width = (FIXED_ADVANCE_EM * em).ceil() as i32; let ascent = (FIXED_ASCENT_EM * em).ceil() as i32; let descent = (FIXED_DESCENT_EM * em).ceil() as i32; Ok(Bounds::new( point(DevicePixels(0), DevicePixels(-ascent)), size(DevicePixels(width), DevicePixels(ascent + descent)), )) };
+        fn rasterize_glyph(&self, params: &RenderGlyphParams, raster_bounds: Bounds<DevicePixels>,) -> Result<(Size<DevicePixels>, Vec<u8>)> => { let (w, h) = (raster_bounds.size.width.0, raster_bounds.size.height.0); if w < 0 || h < 0 { return Err(anyhow!("negative raster bounds {raster_bounds:?}")); } let bpp = if params.is_emoji { 4 } else { 1 }; Ok((raster_bounds.size, vec![255; w as usize * h as usize * bpp])) };
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {

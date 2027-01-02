@@ -49,21 +49,8 @@ fn diff_items<T: Clone + PartialEq>(
     }
 }
 
-pub(super) fn pass_at(
-    plan: &BenchPlan,
-    images: u64,
-    conditions: bool,
-    done: u64,
-) -> (Option<String>, Option<u8>) {
-    let pass = (done / images.max(1)) as usize;
-    if pass == 0 || !conditions {
-        return (None, None);
-    }
-    plan.conditions
-        .iter()
-        .flat_map(|c| c.severities.iter().map(move |&s| (c.condition.clone(), s)))
-        .nth(pass - 1)
-        .map_or((None, None), |(c, s)| (Some(c), Some(s)))
+crate::impl_fns! {
+    pub(super) fn pass_at(plan: &BenchPlan, images: u64, conditions: bool, done: u64,) -> (Option<String>, Option<u8>) => { let pass = (done / images.max(1)) as usize; if pass == 0 || !conditions { return (None, None); } plan.conditions .iter() .flat_map(|c| c.severities.iter().map(move |&s| (c.condition.clone(), s))) .nth(pass - 1) .map_or((None, None), |(c, s)| (Some(c), Some(s))) };
 }
 
 fn step_loop(lp: &mut BenchLoop, t: f64, now: i64) {
@@ -420,17 +407,8 @@ impl MockBench {
         })
     }
 
-    pub fn stop_entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> {
-        self.with(ctx, |d, _, now| {
-            let ef = find_entry_mut(&mut find_bench_mut(&mut d.benches, id)?.entries, entry_id)?;
-            ensure!(
-                ef.entry.status.is_active(),
-                err("bench_entry_not_active", "The entry is no longer running.")
-            );
-            (ef.entry.status, ef.entry.finished, ef.open_records, ef.live) =
-                (BenchEntryStatus::Stopped, Some(time::format(now)), None, None);
-            Ok(ef.entry.clone())
-        })
+    crate::impl_fns! {
+        pub fn stop_entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> => self.with(ctx, |d, _, now| { let ef = find_entry_mut(&mut find_bench_mut(&mut d.benches, id)?.entries, entry_id)?; ensure!( ef.entry.status.is_active(), err("bench_entry_not_active", "The entry is no longer running.") ); (ef.entry.status, ef.entry.finished, ef.open_records, ef.live) = (BenchEntryStatus::Stopped, Some(time::format(now)), None, None); Ok(ef.entry.clone()) });
     }
 
     pub fn delete_entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
@@ -493,25 +471,9 @@ impl MockBench {
         })
     }
 
-    pub fn stop_loop(&self, id: &str, loop_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchLoop> {
-        self.with(ctx, |d, _, now| {
-            let lp = find_loop_mut(&mut find_bench_mut(&mut d.benches, id)?.loops, loop_id)?;
-            ensure!(lp.status.is_active(), err("bench_loop_not_active", "The loop is no longer running."));
-            (lp.status, lp.phase, lp.finished) = (BenchLoopStatus::Stopped, None, Some(time::format(now)));
-            Ok(lp.clone())
-        })
-    }
-
-    pub fn delete_loop(&self, id: &str, loop_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
-        self.with(ctx, |d, _, _| {
-            let b = find_bench_mut(&mut d.benches, id)?;
-            ensure!(
-                !find_loop(&b.loops, loop_id)?.status.is_active(),
-                err("bench_loop_active", "Stop the loop before deleting it.")
-            );
-            b.loops.retain(|l| l.id != loop_id);
-            Ok(())
-        })
+    crate::impl_fns! {
+        pub fn stop_loop(&self, id: &str, loop_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchLoop> => self.with(ctx, |d, _, now| { let lp = find_loop_mut(&mut find_bench_mut(&mut d.benches, id)?.loops, loop_id)?; ensure!(lp.status.is_active(), err("bench_loop_not_active", "The loop is no longer running.")); (lp.status, lp.phase, lp.finished) = (BenchLoopStatus::Stopped, None, Some(time::format(now))); Ok(lp.clone()) });
+        pub fn delete_loop(&self, id: &str, loop_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> => self.with(ctx, |d, _, _| { let b = find_bench_mut(&mut d.benches, id)?; ensure!( !find_loop(&b.loops, loop_id)?.status.is_active(), err("bench_loop_active", "Stop the loop before deleting it.") ); b.loops.retain(|l| l.id != loop_id); Ok(()) });
     }
 
     pub fn events(

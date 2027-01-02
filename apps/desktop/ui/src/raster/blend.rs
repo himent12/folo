@@ -35,59 +35,19 @@ pub(crate) struct Src {
 impl Src {
     pub const NOOP: Src = Src { r: 0, g: 0, b: 0, inv: ONE, packed: 0 };
 
-    #[inline]
-    pub fn new(c: [f32; 4]) -> Self {
-        let a = sat(c[3]);
-        let k = a * 255. * ONE as f32;
-        let (r, g, b) =
-            ((sat(c[0]) * k + 0.5) as u32, (sat(c[1]) * k + 0.5) as u32, (sat(c[2]) * k + 0.5) as u32);
-        let inv = ONE - alpha16(a);
-        let h = ONE / 2;
-        Self { r, g, b, inv, packed: pack((r + h) >> 16, (g + h) >> 16, (b + h) >> 16) }
-    }
-
-    #[inline]
-    pub fn is_noop(&self) -> bool {
-        self.inv == ONE
-    }
-
-    /// Exact `Src` equivalent of `tint.over(dst, a)` for any `a <= ONE`.
-    #[inline(always)]
-    pub fn from_tint_alpha(tint: &Tint, a: u32) -> Self {
-        debug_assert!(a <= ONE);
-        if a >= ONE {
-            Self { r: tint.r << 8, g: tint.g << 8, b: tint.b << 8, inv: 0, packed: tint.packed }
-        } else if a == 0 {
-            Self::NOOP
-        } else {
-            Self {
-                r: (tint.r * a) >> 8,
-                g: (tint.g * a) >> 8,
-                b: (tint.b * a) >> 8,
-                inv: ONE - a,
-                packed: tint.packed,
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub fn over(&self, dst: u32) -> u32 {
-        if self.inv == 0 {
-            return self.packed;
-        }
-        let h = ONE / 2;
-        let r = (self.r + ((dst >> 16) & 0xff) * self.inv + h) >> 16;
-        let g = (self.g + ((dst >> 8) & 0xff) * self.inv + h) >> 16;
-        let b = (self.b + (dst & 0xff) * self.inv + h) >> 16;
-        pack(r, g, b)
-    }
-
-    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
-    #[inline(always)]
-    fn fits_simd(&self) -> bool {
-        self.inv < ONE
-            && self.r.max(self.g).max(self.b).saturating_add(255 * self.inv).saturating_add(ONE / 2)
-                < (256 << 16)
+    crate::impl_fns! {
+        #[inline]
+        pub fn new(c: [f32; 4]) -> Self => { let a = sat(c[3]); let k = a * 255. * ONE as f32; let (r, g, b) = ((sat(c[0]) * k + 0.5) as u32, (sat(c[1]) * k + 0.5) as u32, (sat(c[2]) * k + 0.5) as u32); let inv = ONE - alpha16(a); let h = ONE / 2; Self { r, g, b, inv, packed: pack((r + h) >> 16, (g + h) >> 16, (b + h) >> 16) } };
+        #[inline]
+        pub fn is_noop(&self) -> bool => self.inv == ONE;
+        /// Exact `Src` equivalent of `tint.over(dst, a)` for any `a <= ONE`.
+        #[inline(always)]
+        pub fn from_tint_alpha(tint: &Tint, a: u32) -> Self => { debug_assert!(a <= ONE); if a >= ONE { Self { r: tint.r << 8, g: tint.g << 8, b: tint.b << 8, inv: 0, packed: tint.packed } } else if a == 0 { Self::NOOP } else { Self { r: (tint.r * a) >> 8, g: (tint.g * a) >> 8, b: (tint.b * a) >> 8, inv: ONE - a, packed: tint.packed, } } };
+        #[inline(always)]
+        pub fn over(&self, dst: u32) -> u32 => { if self.inv == 0 { return self.packed; } let h = ONE / 2; let r = (self.r + ((dst >> 16) & 0xff) * self.inv + h) >> 16; let g = (self.g + ((dst >> 8) & 0xff) * self.inv + h) >> 16; let b = (self.b + (dst & 0xff) * self.inv + h) >> 16; pack(r, g, b) };
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
+        #[inline(always)]
+        fn fits_simd(&self) -> bool => self.inv < ONE && self.r.max(self.g).max(self.b).saturating_add(255 * self.inv).saturating_add(ONE / 2) < (256 << 16);
     }
 }
 
@@ -119,17 +79,9 @@ pub(crate) fn fill_span(span: &mut [u32], src: &Src) {
     }
 }
 
-/// Fills rectangle `r` in `t` with `src`.
-pub(crate) fn fill_rect(t: &mut Target, src: &Src, r: IRect) {
-    if src.inv == 0 {
-        for y in r.y0..r.y1 {
-            t.row(y, r.x0, r.x1).fill(src.packed);
-        }
-    } else if !src.is_noop() {
-        for y in r.y0..r.y1 {
-            fill_span(t.row(y, r.x0, r.x1), src);
-        }
-    }
+crate::impl_fns! {
+    /// Fills rectangle `r` in `t` with `src`.
+    pub(crate) fn fill_rect(t: &mut Target, src: &Src, r: IRect) => if src.inv == 0 { for y in r.y0..r.y1 { t.row(y, r.x0, r.x1).fill(src.packed); } } else if !src.is_noop() { for y in r.y0..r.y1 { fill_span(t.row(y, r.x0, r.x1), src); } };
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -243,21 +195,11 @@ unsafe fn copy_rgb_span_neon(dst: &mut [[u32; 4]], src: &[[u32; 4]]) {
     }
 }
 
-#[inline(always)]
-fn blend_pm8_opaque_px(dst: &mut u32, s: u32) {
-    let a = s >> 24;
-    if a == 255 {
-        *dst = s & 0x00ff_ffff;
-    } else if a != 0 {
-        *dst = over_pm8(*dst, a, (s >> 16) & 0xff, (s >> 8) & 0xff, s & 0xff, ONE);
-    }
-}
-
-#[inline(always)]
-fn blend_pm8_opaque_partial4(d: &mut [u32; 4], s: &[u32; 4]) {
-    for i in 0..4 {
-        blend_pm8_opaque_px(&mut d[i], s[i]);
-    }
+crate::impl_fns! {
+    #[inline(always)]
+    fn blend_pm8_opaque_px(dst: &mut u32, s: u32) => { let a = s >> 24; if a == 255 { *dst = s & 0x00ff_ffff; } else if a != 0 { *dst = over_pm8(*dst, a, (s >> 16) & 0xff, (s >> 8) & 0xff, s & 0xff, ONE); } };
+    #[inline(always)]
+    fn blend_pm8_opaque_partial4(d: &mut [u32; 4], s: &[u32; 4]) => for i in 0..4 { blend_pm8_opaque_px(&mut d[i], s[i]); };
 }
 
 /// Copies or blends premultiplied `0xAARRGGBB` pixels from `src` over `dst` at full opacity (`ONE`),
@@ -399,38 +341,18 @@ pub(crate) struct Tint {
 }
 
 impl Tint {
-    #[inline]
-    pub fn new(c: [f32; 4]) -> Self {
-        let q = |v: f32| (sat(v) * 255. * 256. + 0.5) as u32;
-        let (r, g, b) = (q(c[0]), q(c[1]), q(c[2]));
-        let h = 1 << 7;
-        Self { r, g, b, packed: pack((r + h) >> 8, (g + h) >> 8, (b + h) >> 8) }
-    }
-
-    #[inline(always)]
-    pub fn over(&self, dst: u32, a: u32) -> u32 {
-        debug_assert!(a <= ONE);
-        let ia = ONE - a;
-        let h = 1 << 23;
-        let r = (self.r * a + (((dst >> 16) & 0xff) << 8) * ia + h) >> 24;
-        let g = (self.g * a + (((dst >> 8) & 0xff) << 8) * ia + h) >> 24;
-        let b = (self.b * a + ((dst & 0xff) << 8) * ia + h) >> 24;
-        pack(r, g, b)
+    crate::impl_fns! {
+        #[inline]
+        pub fn new(c: [f32; 4]) -> Self => { let q = |v: f32| (sat(v) * 255. * 256. + 0.5) as u32; let (r, g, b) = (q(c[0]), q(c[1]), q(c[2])); let h = 1 << 7; Self { r, g, b, packed: pack((r + h) >> 8, (g + h) >> 8, (b + h) >> 8) } };
+        #[inline(always)]
+        pub fn over(&self, dst: u32, a: u32) -> u32 => { debug_assert!(a <= ONE); let ia = ONE - a; let h = 1 << 23; let r = (self.r * a + (((dst >> 16) & 0xff) << 8) * ia + h) >> 24; let g = (self.g * a + (((dst >> 8) & 0xff) << 8) * ia + h) >> 24; let b = (self.b * a + ((dst & 0xff) << 8) * ia + h) >> 24; pack(r, g, b) };
     }
 }
 
-/// Premultiplied 8-bit pixel (`a`, `r`, `g`, `b` with `r, g, b <= a`) at extra alpha `m` (`0..=ONE`).
-#[inline(always)]
-pub(crate) fn over_pm8(dst: u32, a: u32, r: u32, g: u32, b: u32, m: u32) -> u32 {
-    if m >= ONE && a == 255 {
-        return pack(r, g, b);
-    }
-    let inv = ONE - (a * m + 127) / 255;
-    let h = ONE / 2;
-    let or = (r * m + ((dst >> 16) & 0xff) * inv + h) >> 16;
-    let og = (g * m + ((dst >> 8) & 0xff) * inv + h) >> 16;
-    let ob = (b * m + (dst & 0xff) * inv + h) >> 16;
-    pack(or.min(255), og.min(255), ob.min(255))
+crate::impl_fns! {
+    /// Premultiplied 8-bit pixel (`a`, `r`, `g`, `b` with `r, g, b <= a`) at extra alpha `m` (`0..=ONE`).
+    #[inline(always)]
+    pub(crate) fn over_pm8(dst: u32, a: u32, r: u32, g: u32, b: u32, m: u32) -> u32 => { if m >= ONE && a == 255 { return pack(r, g, b); } let inv = ONE - (a * m + 127) / 255; let h = ONE / 2; let or = (r * m + ((dst >> 16) & 0xff) * inv + h) >> 16; let og = (g * m + ((dst >> 8) & 0xff) * inv + h) >> 16; let ob = (b * m + (dst & 0xff) * inv + h) >> 16; pack(or.min(255), og.min(255), ob.min(255)) };
 }
 
 #[cfg(test)]

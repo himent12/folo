@@ -38,15 +38,7 @@ crate::impl_fns! {
     fn missing_delta(t: &Theme, slot: usize) -> Option<Div> => (slot > 0).then(|| xs(t.text_tertiary, "—").w_fix(46.).text_right());
     // Keep enough room for the score and signed difference on a four-model laptop view.
     fn score_bar(t: &Theme, slot: usize, value: Option<f32>, count: usize, lead: f32) -> Option<Div> => { let w = match (count, lead < 150.) { (2, _) => 96., (3, false) => 54., _ => return None }; Some(fixed_cell(w, progress(t, value?, t.chart_series[slot], 4.))) };
-}
-
-fn disambiguate(chosen: &mut [Model], all: &[Model]) {
-    let duplicates = duplicate_names(all);
-    for model in chosen {
-        if duplicates.contains(model.name.as_str()) {
-            model.name = format!("{} · {}", model.id, model.name);
-        }
-    }
+    fn disambiguate(chosen: &mut [Model], all: &[Model]) => { let duplicates = duplicate_names(all); for model in chosen { if duplicates.contains(model.name.as_str()) { model.name = format!("{} · {}", model.id, model.name); } } };
 }
 
 // In a narrow closed picker the end of a run name is often hidden. Lead with the
@@ -83,18 +75,8 @@ fn compact_trigger_titles(all: &[Model]) -> std::collections::HashMap<&str, Shar
         .collect()
 }
 
-fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
-    let eps = if decimals == 2 { 0.005 } else { 0.0005 };
-    let ink = if !dir || d.abs() <= eps {
-        t.text_tertiary
-    } else if d > eps {
-        t.success_text
-    } else {
-        t.danger_text
-    };
-    xs_tnum(ink, if decimals == 2 { fmt_signed_delta2(d) } else { fmt_signed_delta(d) })
-        .w_fix(46.)
-        .text_right()
+crate::impl_fns! {
+    fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div => { let eps = if decimals == 2 { 0.005 } else { 0.0005 }; let ink = if !dir || d.abs() <= eps { t.text_tertiary } else if d > eps { t.success_text } else { t.danger_text }; xs_tnum(ink, if decimals == 2 { fmt_signed_delta2(d) } else { fmt_signed_delta(d) }) .w_fix(46.) .text_right() };
 }
 
 fn compare_table_head(
@@ -122,18 +104,10 @@ fn compare_table_head(
 }
 
 impl FoloApp {
-    /// Opens side-by-side Model Compare (`Route::ModelCompare`), optionally seeding `seed` as
-    /// baseline slot 0. Preserves `seed` when `store.models` is not loaded yet.
-    pub fn open_model_compare(&mut self, seed: Option<String>, window: &mut Window, cx: &mut Cx<'_>) {
-        if let Some(sid) = seed {
-            self.model_compare.ids.retain(|id| id != &sid);
-            self.model_compare.ids.insert(0, sid);
-        }
-        self.model_compare.from_filter = None;
-        self.navigate(Route::ModelCompare, window, cx);
-    }
-
     crate::impl_fns! {
+        /// Opens side-by-side Model Compare (`Route::ModelCompare`), optionally seeding `seed` as
+        /// baseline slot 0. Preserves `seed` when `store.models` is not loaded yet.
+        pub fn open_model_compare(&mut self, seed: Option<String>, window: &mut Window, cx: &mut Cx<'_>) => { if let Some(sid) = seed { self.model_compare.ids.retain(|id| id != &sid); self.model_compare.ids.insert(0, sid); } self.model_compare.from_filter = None; self.navigate(Route::ModelCompare, window, cx); };
         pub fn model_compare_add(&mut self, id: String, cx: &mut Cx<'_>) => if self.model_compare.ids.len() < MODEL_COMPARE_MAX && !self.model_compare.ids.contains(&id) { self.model_compare.ids.push(id); cx.notify(); };
         pub fn model_compare_remove(&mut self, id: &str, cx: &mut Cx<'_>) => if self.model_compare.ids.len() > 2 { self.model_compare.ids.retain(|x| x != id); cx.notify(); };
         pub fn model_compare_make_baseline(&mut self, id: &str, cx: &mut Cx<'_>) => if compare_make_baseline(&mut self.model_compare.ids, id) { cx.notify(); };

@@ -29,35 +29,13 @@ const ID: &str = "ds_8f2c";
 type StartFn = fn(Duration) -> Result<Spawned, String>;
 type BackendFn = fn(&str) -> Arc<dyn Backend>;
 
-fn demo(_: &str) -> Arc<dyn Backend> {
-    mock()
-}
-fn failing(_: &str) -> Arc<dyn Backend> {
-    Arc::new(MockBackend::new(4200, true).failing())
-}
-fn found_local(_: Duration) -> Result<Spawned, String> {
-    Ok(Spawned::Running(LOCAL.into()))
-}
-fn conn(probe: fn(&str) -> Probe, start: StartFn, backend: BackendFn) -> Connector {
-    Connector { probe, start, backend }
-}
-fn connect_url(h: &mut AppHarness, c: Connector, url: &'static str) {
-    h.act(move |t, cx| {
-        t.connector = c;
-        t.set_text(&t.server_url, url, cx);
-        t.switch_source(ServerMode::Local, cx);
-    });
-}
-fn lose_server(local: Option<&str>, c: Connector) -> AppHarness {
-    let mut h = AppHarness::open();
-    let local = local.map(str::to_string);
-    h.act(move |t, cx| {
-        (t.connector, t.server_mode, t.local_url) = (c, ServerMode::Local, local);
-        t.set_text(&t.server_url, OLD, cx);
-        (t.store.api, t.store.system) = (failing(""), Load::Idle);
-        t.ensure_core(cx);
-    });
-    h
+crate::impl_fns! {
+    fn demo(_: &str) -> Arc<dyn Backend> => mock();
+    fn failing(_: &str) -> Arc<dyn Backend> => Arc::new(MockBackend::new(4200, true).failing());
+    fn found_local(_: Duration) -> Result<Spawned, String> => Ok(Spawned::Running(LOCAL.into()));
+    fn conn(probe: fn(&str) -> Probe, start: StartFn, backend: BackendFn) -> Connector => Connector { probe, start, backend };
+    fn connect_url(h: &mut AppHarness, c: Connector, url: &'static str) => { h.act(move |t, cx| { t.connector = c; t.set_text(&t.server_url, url, cx); t.switch_source(ServerMode::Local, cx); }); };
+    fn lose_server(local: Option<&str>, c: Connector) -> AppHarness => { let mut h = AppHarness::open(); let local = local.map(str::to_string); h.act(move |t, cx| { (t.connector, t.server_mode, t.local_url) = (c, ServerMode::Local, local); t.set_text(&t.server_url, OLD, cx); (t.store.api, t.store.system) = (failing(""), Load::Idle); t.ensure_core(cx); }); h };
 }
 macro_rules! counting_start {
     () => {{
@@ -69,37 +47,14 @@ macro_rules! counting_start {
         (f, &N)
     }};
 }
-fn page(paged: bool) -> (Arc<MockBackend>, AppHarness) {
-    let api =
-        if paged { Arc::new(MockBackend::new(4200, true).with_paged_splits(ID, 10_000, 60)) } else { mock() };
-    let mut h = AppHarness::open_with(api.clone());
-    h.nav(Route::Dataset(ID.into()));
-    (api, h)
-}
-fn put_ds(t: &mut FoloApp, d: Dataset) {
-    t.store.dataset.insert(ID.into(), Load::Ready(d));
-}
-fn set_old_rev(t: &mut FoloApp, rev: &str) {
-    let mut d = t.ds(ID).clone();
-    d.revision = Some(rev.into());
-    put_ds(t, d);
-}
-fn shift_box(imgs: &mut [ImageInfo]) -> f32 {
-    let b = imgs.iter_mut().find_map(|im| im.boxes.first_mut()).unwrap();
-    (b.x1, b.x2) = (b.x1 - 5., b.x2 - 5.);
-    b.x1 + 5.
-}
-fn bounce(h: &mut AppHarness) {
-    h.app.platform().set_active(false);
-    h.app.platform().set_active(true);
-}
-fn away_and_back(h: &mut AppHarness) {
-    bounce(h);
-    h.app.run_until_idle();
-}
-fn reenter(h: &mut AppHarness) {
-    away_and_back(h);
-    h.settle();
+crate::impl_fns! {
+    fn page(paged: bool) -> (Arc<MockBackend>, AppHarness) => { let api = if paged { Arc::new(MockBackend::new(4200, true).with_paged_splits(ID, 10_000, 60)) } else { mock() }; let mut h = AppHarness::open_with(api.clone()); h.nav(Route::Dataset(ID.into())); (api, h) };
+    fn put_ds(t: &mut FoloApp, d: Dataset) => { t.store.dataset.insert(ID.into(), Load::Ready(d)); };
+    fn set_old_rev(t: &mut FoloApp, rev: &str) => { let mut d = t.ds(ID).clone(); d.revision = Some(rev.into()); put_ds(t, d); };
+    fn shift_box(imgs: &mut [ImageInfo]) -> f32 => { let b = imgs.iter_mut().find_map(|im| im.boxes.first_mut()).unwrap(); (b.x1, b.x2) = (b.x1 - 5., b.x2 - 5.); b.x1 + 5. };
+    fn bounce(h: &mut AppHarness) => { h.app.platform().set_active(false); h.app.platform().set_active(true); };
+    fn away_and_back(h: &mut AppHarness) => { bounce(h); h.app.run_until_idle(); };
+    fn reenter(h: &mut AppHarness) => { away_and_back(h); h.settle(); };
 }
 
 #[test]

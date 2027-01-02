@@ -1,22 +1,8 @@
 //! Minimal RFC 3339 (UTC, `Z`) parsing and formatting, plus human durations.
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+crate::impl_fns! {
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 => { let y = if m <= 2 { y - 1 } else { y }; let era = y.div_euclid(400); let yoe = y - era * 400; let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468 };
+    fn civil_from_days(z: i64) -> (i64, i64, i64) => { let z = z + 719_468; let era = z.div_euclid(146_097); let doe = z - era * 146_097; let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153; let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 }); (yoe + era * 400 + i64::from(m <= 2), m, d) };
 }
 
 /// Parse `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` to Unix seconds.
@@ -108,28 +94,9 @@ fn local_offset_at(t: i64) -> i64 {
     if unsafe { localtime_r(&tt, &mut tm) }.is_null() { 0 } else { i64::from(tm.gmtoff) }
 }
 
-/// Human relative age ("just now", "4 min ago", "3 h ago", "yesterday", "5 d ago", or local date).
-pub fn ago(then: i64, now: i64) -> String {
-    let d = (now - then).max(0);
-    if d < 45 {
-        return "just now".into();
-    }
-    let min = ((d + 30) / 60).max(1);
-    if min < 60 {
-        return format!("{min} min ago");
-    }
-    let h = (d + 1800) / 3600;
-    if h < 24 {
-        return format!("{h} h ago");
-    }
-    if d < 2 * 86_400 {
-        return "yesterday".into();
-    }
-    let days = (d + 43_200) / 86_400;
-    if days < 14 {
-        return format!("{days} d ago");
-    }
-    calendar_date(then, local_offset_at(then))
+crate::impl_fns! {
+    /// Human relative age ("just now", "4 min ago", "3 h ago", "yesterday", "5 d ago", or local date).
+    pub fn ago(then: i64, now: i64) -> String => { let d = (now - then).max(0); if d < 45 { return "just now".into(); } let min = ((d + 30) / 60).max(1); if min < 60 { return format!("{min} min ago"); } let h = (d + 1800) / 3600; if h < 24 { return format!("{h} h ago"); }; if d < 2 * 86_400 { return "yesterday".into(); } let days = (d + 43_200) / 86_400; if days < 14 { return format!("{days} d ago"); } calendar_date(then, local_offset_at(then)) };
 }
 
 #[cfg(test)]

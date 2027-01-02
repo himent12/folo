@@ -117,19 +117,8 @@ impl FoloApp {
         pub(crate) fn play_presets_unavailable(&self) -> Option<&'static str> => self.play_local_feature_unavailable(self.store.supports_inference_presets(), "Cannot confirm server preset support. Check the connection.", "Checking server preset support…", "This server does not advertise inference presets. Choose Local CPU or GPU, or upgrade folo serve.");
         /// Returns a reason string when automatic preset profiling cannot run on the active target.
         pub(crate) fn play_profile_unavailable(&self) -> Option<&'static str> => if self.play_inference.active().is_some() { Some("Auto-profile measures a single pass. Switch Inference to Standard to profile.") } else { self.play_local_feature_unavailable(self.store.supports_inference_profile(), "Cannot confirm server profiling support. Check the connection.", "Checking server profiling support…", "This server does not support preset profiling. Choose Local CPU or GPU, or upgrade folo serve.") };
-    }
-
-    /// Selects a Playground inference preset (`Fast`, `Balanced`, or `Accurate`) and reruns inference.
-    pub fn set_play_preset(&mut self, preset: InferencePreset, cx: &mut Cx<'_>) {
-        if self.play_presets_unavailable().is_some() && preset != InferencePreset::Fast {
-            return;
-        }
-        if self.play_inference.preset != preset || self.play_iou_override {
-            self.play_inference.preset = preset;
-            self.clear_play_iou_override();
-            self.refresh_play_inference(cx);
-        }
-        cx.notify();
+        /// Selects a Playground inference preset (`Fast`, `Balanced`, or `Accurate`) and reruns inference.
+        pub fn set_play_preset(&mut self, preset: InferencePreset, cx: &mut Cx<'_>) => { if self.play_presets_unavailable().is_some() && preset != InferencePreset::Fast { return; }; if self.play_inference.preset != preset || self.play_iou_override { self.play_inference.preset = preset; self.clear_play_iou_override(); self.refresh_play_inference(cx); } cx.notify(); };
     }
 
     /// Measures `Fast`, `Balanced`, and `Accurate` on the active device and model against the budget.
@@ -398,7 +387,7 @@ mod tests {
     use crate::app::{Route, test_helpers::AppHarness};
 
     #[test]
-    fn budget_parsing_and_effective_summary_formatting() {
+    fn budget_parsing_summary_formatting_and_invalidation() {
         assert_eq!((parse_budget_ms(""), parse_budget_ms("  33.3 ")), (Ok(None), Ok(Some(33.3))));
         for bad in ["0", "-2", "abc"] {
             assert!(parse_budget_ms(bad).is_err(), "{bad}");
@@ -442,10 +431,9 @@ mod tests {
             ..eff
         };
         assert_eq!(format_effective_summary(&o2o), "Fast · o2o · NMS-free top-k");
-    }
 
-    #[test]
-    fn budget_edits_discard_reports_and_do_not_clear_new_validation_errors() {
+        // Budget edits discard reports and preserve validation errors; late profiles are discarded.
+        use std::sync::atomic::Ordering;
         let (api, mut h) = AppHarness::open_mock();
         h.stage_play("m_31aa", "ds_3b91", "img_03417");
         let budget = |app: &FoloApp| app.play_profile_budget.clone();
@@ -471,13 +459,7 @@ mod tests {
         h.step_cx(1, |app, cx| set_input(&budget(app), "0.01", cx));
         h.release_settle(held);
         h.check(|app| matches!(app.play_profile.report, Load::Idle));
-    }
 
-    #[test]
-    fn late_profiles_are_discarded_on_swap_image_replacement_and_batch_navigation() {
-        use std::sync::atomic::Ordering;
-        let (api, mut h) = AppHarness::open_mock();
-        h.stage_play("m_31aa", "ds_3b91", "img_03417");
         h.act_settle(|app, cx| app.set_play_compare(true, cx));
         for change in ["swap", "image", "batch"] {
             if change == "batch" {
@@ -508,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn committing_a_matching_slider_value_overrides_the_other_checkpoint() {
+    fn playground_presets_iou_override_profiler_and_legacy_fallback() {
         let mut h = AppHarness::open();
         h.stage_play("m_7c12", "ds_3b91", "img_03417");
         h.act_settle(|app, cx| {
@@ -531,10 +513,7 @@ mod tests {
         });
         h.check(|app| app.play_iou_override);
         h.check_eq(ious, [0.70, 0.70]);
-    }
 
-    #[test]
-    fn playground_presets_profiler_and_legacy_fallback() {
         let mut h = AppHarness::open();
         h.drive_settle(|app, w, cx| {
             app.navigate(Route::Playground, w, cx);
@@ -543,13 +522,12 @@ mod tests {
             app.play_dataset_image(&ds, "img_00801", cx);
         });
         h.check(|app| {
-            app.play_inference.preset == InferencePreset::Balanced && app.play_pred.ready().is_some()
-        });
-        h.check(|app| {
-            app.play_pred
-                .ready()
-                .and_then(|p| p.effective.as_ref())
-                .is_some_and(|e| e.preset == Some(InferencePreset::Balanced))
+            app.play_inference.preset == InferencePreset::Balanced
+                && app
+                    .play_pred
+                    .ready()
+                    .and_then(|p| p.effective.as_ref())
+                    .is_some_and(|e| e.preset == Some(InferencePreset::Balanced))
         });
 
         // Accurate resolves to 0.78 for this custom o2m checkpoint while the slider shows 0.70.
@@ -559,13 +537,12 @@ mod tests {
             let cached = app.play_iou_setting().resolved(app.play_pred.ready().unwrap());
             assert!(cached.matches(app.play_iou_setting()));
             app.on_play_iou_changed(cx);
-            assert!(app.play_iou_override);
-            assert!(!cached.matches(app.play_iou_setting()));
+            assert!(app.play_iou_override && !cached.matches(app.play_iou_setting()));
         });
 
-        h.act_settle(|app, cx| app.set_play_preset(InferencePreset::Balanced, cx));
         // Switching preset to Accurate updates effective settings and clears any manual IoU override.
         h.act_settle(|app, cx| {
+            app.set_play_preset(InferencePreset::Balanced, cx);
             app.play_iou = 0.55;
             app.on_play_iou_changed(cx);
             app.reset_play_iou_override(cx);
@@ -588,8 +565,7 @@ mod tests {
         // Open profiler, run against a 50ms budget, apply recommended, and override to Fast.
         h.activate_settle("play-profile-toggle");
         h.act_settle(|app, cx| {
-            let input = app.play_profile_budget.clone();
-            set_input(&input, "50", cx);
+            set_input(&app.play_profile_budget.clone(), "50", cx);
             app.run_play_profile(cx);
         });
         h.check(|app| {
@@ -602,17 +578,13 @@ mod tests {
         h.upd_cx(|app, cx| {
             super::super::test_util::with_http_api(app, cx, |app, mut health, system, cx| {
                 health.features.clear();
-                app.store.health = Load::Ready(health);
-                app.store.system = Load::Ready(system);
+                (app.store.health, app.store.system) = (Load::Ready(health), Load::Ready(system));
                 app.play_inference.preset = InferencePreset::Accurate;
                 app.reconcile_play_capabilities(cx);
-                assert!(app.play_presets_unavailable().is_some());
-                assert!(app.play_profile_unavailable().is_some());
+                assert!(app.play_presets_unavailable().is_some() && app.play_profile_unavailable().is_some());
                 assert_eq!(app.play_inference.preset, InferencePreset::Fast);
-                // Switching to Local CPU re-enables presets and profiling immediately.
                 app.play_target = Some(crate::local::Target::Cpu);
-                assert!(app.play_presets_unavailable().is_none());
-                assert!(app.play_profile_unavailable().is_none());
+                assert!(app.play_presets_unavailable().is_none() && app.play_profile_unavailable().is_none());
                 app.play_inference.preset = InferencePreset::Accurate;
                 app.set_play_target(None, cx);
                 assert_eq!(app.play_inference.preset, InferencePreset::Fast);

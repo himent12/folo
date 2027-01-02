@@ -67,32 +67,11 @@ impl<'a, T: 'static> Context<'a, T> {
         });
     }
 
-    /// Calls `on_event` with each event `entity` emits, while the subscription lives.
-    pub fn subscribe<T2: 'static + EventEmitter<Evt>, Evt: 'static>(
-        &mut self,
-        entity: &Entity<T2>,
-        mut on_event: impl FnMut(&mut T, Entity<T2>, &Evt, &mut Context<T>) + 'static,
-    ) -> Subscription {
-        let this = self.weak_entity();
-        self.app.subscribe_internal(entity, move |emitter, event, cx| {
-            this.update(cx, |this, cx| on_event(this, emitter, event, cx)).is_ok()
-        })
-    }
-
-    /// Calls `on_quit` when the app quits; the quit waits briefly for the returned future.
-    pub fn on_app_quit<Fut: 'static + Future<Output = ()>>(
-        &self,
-        mut on_quit: impl FnMut(&mut T, &mut Context<T>) -> Fut + 'static,
-    ) -> Subscription {
-        let this = self.weak_entity();
-        self.app.on_app_quit(move |cx| {
-            let future = this.update(cx, |this, cx| on_quit(this, cx)).ok();
-            async move {
-                if let Some(future) = future {
-                    future.await;
-                }
-            }
-        })
+    crate::impl_fns! {
+        /// Calls `on_event` with each event `entity` emits, while the subscription lives.
+        pub fn subscribe[T2: 'static + EventEmitter<Evt>, Evt: 'static](&mut self, entity: &Entity<T2>, mut on_event: impl FnMut(&mut T, Entity<T2>, &Evt, &mut Context<T>) + 'static,) -> Subscription => { let this = self.weak_entity(); self.app.subscribe_internal(entity, move |emitter, event, cx| { this.update(cx, |this, cx| on_event(this, emitter, event, cx)).is_ok() }) };
+        /// Calls `on_quit` when the app quits; the quit waits briefly for the returned future.
+        pub fn on_app_quit[Fut: 'static + Future<Output = ()>](&self, mut on_quit: impl FnMut(&mut T, &mut Context<T>) -> Fut + 'static,) -> Subscription => { let this = self.weak_entity(); self.app.on_app_quit(move |cx| { let future = this.update(cx, |this, cx| on_quit(this, cx)).ok(); async move { if let Some(future) = future { future.await; } } }) };
     }
 }
 
@@ -195,18 +174,8 @@ pub(crate) enum Effect {
 }
 
 impl App {
-    pub(crate) fn push_effect(&mut self, effect: Effect) {
-        match &effect {
-            Effect::NotifyGlobalObservers { global_type } => {
-                self.windows_need_refresh = true;
-                if !self.pending_global_notifications.insert(*global_type) {
-                    return;
-                }
-            }
-            Effect::RefreshWindows => self.windows_need_refresh = true,
-            _ => {}
-        }
-        self.pending_effects.push_back(effect);
+    crate::impl_fns! {
+        pub(crate) fn push_effect(&mut self, effect: Effect) => { match &effect { Effect::NotifyGlobalObservers { global_type } => { self.windows_need_refresh = true; if !self.pending_global_notifications.insert(*global_type) { return; } } Effect::RefreshWindows => self.windows_need_refresh = true, _ => {} } self.pending_effects.push_back(effect); };
     }
 
     pub(crate) fn flush_effects(&mut self) {
@@ -258,18 +227,8 @@ impl App {
         }
     }
 
-    pub(crate) fn release_dropped_entities(&mut self) {
-        loop {
-            let dropped = self.entities.take_dropped();
-            if dropped.is_empty() {
-                break;
-            }
-            for (entity_id, state) in dropped {
-                drop(self.observers.remove(&entity_id));
-                drop(self.event_listeners.remove(&entity_id));
-                drop(state);
-            }
-        }
+    crate::impl_fns! {
+        pub(crate) fn release_dropped_entities(&mut self) => loop { let dropped = self.entities.take_dropped(); if dropped.is_empty() { break; } for (entity_id, state) in dropped { drop(self.observers.remove(&entity_id)); drop(self.event_listeners.remove(&entity_id)); drop(state); } };
     }
 
     pub(crate) fn release_dropped_focus_handles(&mut self) {
@@ -296,17 +255,9 @@ impl App {
 
     // --- Observers, subscriptions, global actions & quit handlers ---
 
-    /// Says `entity_id` changed: its observers run at the flush, and every window redraws.
-    pub fn notify(&mut self, entity_id: EntityId) {
-        if self.drawing_window.is_none() {
-            self.windows_need_refresh = true;
-        }
-        if self.pending_notifications.insert(entity_id) {
-            self.push_effect(Effect::Notify { emitter: entity_id });
-        }
-    }
-
     crate::impl_fns! {
+        /// Says `entity_id` changed: its observers run at the flush, and every window redraws.
+        pub fn notify(&mut self, entity_id: EntityId) => { if self.drawing_window.is_none() { self.windows_need_refresh = true; }; if self.pending_notifications.insert(entity_id) { self.push_effect(Effect::Notify { emitter: entity_id }); } };
         /// Calls `on_notify` whenever `entity` notifies, while the subscription lives.
         pub fn observe[W: 'static](&mut self, entity: &Entity<W>, mut on_notify: impl FnMut(Entity<W>, &mut App) + 'static) -> Subscription => self.observe_internal(entity, move |e, cx| { on_notify(e, cx); true });
         /// Calls `on_event` with each event of type `Evt` that `entity` emits, while the subscription lives.
@@ -318,20 +269,7 @@ impl App {
         pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut App) + 'static) => self.global_action_listeners.entry(TypeId::of::<A>()).or_default().push(Rc::new(move |action, phase, cx| if phase == DispatchPhase::Bubble { listener(action.downcast_ref().expect("action type"), cx) }));
         /// Registers `on_quit` to run when the app quits; the quit waits briefly for the returned future.
         pub fn on_app_quit[Fut: 'static + Future<Output = ()>](&self, mut on_quit: impl FnMut(&mut App) -> Fut + 'static) -> Subscription => { let (sub, activate) = self.quit_observers.insert((), Box::new(move |cx| Box::pin(on_quit(cx)) as LocalBoxFuture)); activate(); sub };
-    }
-
-    pub(crate) fn observe_internal<W: 'static>(
-        &mut self,
-        entity: &Entity<W>,
-        mut on_notify: impl FnMut(Entity<W>, &mut App) -> bool + 'static,
-    ) -> Subscription {
-        let handle = entity.downgrade();
-        let (sub, activate) = self.observers.insert(
-            entity.entity_id(),
-            Box::new(move |cx| handle.upgrade().is_some_and(|e| on_notify(e, cx))),
-        );
-        self.defer(move |_| activate());
-        sub
+        pub(crate) fn observe_internal[W: 'static](&mut self, entity: &Entity<W>, mut on_notify: impl FnMut(Entity<W>, &mut App) -> bool + 'static,) -> Subscription => { let handle = entity.downgrade(); let (sub, activate) = self.observers.insert( entity.entity_id(), Box::new(move |cx| handle.upgrade().is_some_and(|e| on_notify(e, cx))), ); self.defer(move |_| activate()); sub };
     }
 
     pub(crate) fn subscribe_internal<T: 'static + EventEmitter<Evt>, Evt: 'static>(

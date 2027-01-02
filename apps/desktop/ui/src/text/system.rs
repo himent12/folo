@@ -70,14 +70,9 @@ impl TextSystem {
         }
     }
 
-    /// All font family names: the backend's, the fallback stack's and ".SystemUIFont", sorted.
-    pub fn all_font_names(&self) -> Vec<String> {
-        let mut names = self.platform_text_system.all_font_names();
-        names.extend(self.fallback_font_stack.iter().map(|f| f.family.to_string()));
-        names.push(".SystemUIFont".to_string());
-        names.sort();
-        names.dedup();
-        names
+    crate::impl_fns! {
+        /// All font family names: the backend's, the fallback stack's and ".SystemUIFont", sorted.
+        pub fn all_font_names(&self) -> Vec<String> => { let mut names = self.platform_text_system.all_font_names(); names.extend(self.fallback_font_stack.iter().map(|f| f.family.to_string())); names.push(".SystemUIFont".to_string()); names.sort(); names.dedup(); names };
     }
 
     /// Adds font files (the app's bundled fonts). Families are resolved again from now on, and the font
@@ -143,26 +138,9 @@ impl TextSystem {
         font_id
     }
 
-    fn resolve_font_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> FontId {
-        if let Ok(id) = self.font_id_by_key(key, to_owned) {
-            return id;
-        }
-        for fallback in &self.fallback_font_stack {
-            if let Ok(id) = self.font_id(fallback) {
-                return id;
-            }
-        }
-        let stack: Vec<&str> = self.fallback_font_stack.iter().map(|f| f.family.as_ref()).collect();
-        panic!("failed to resolve font '{}' or any of the fallbacks: {}", key.family, stack.join(", "));
-    }
-
-    fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
-        if let Some(metrics) = self.font_metrics.read().get(&font_id) {
-            return read(metrics);
-        }
-        let mut lock = self.font_metrics.write();
-        let metrics = lock.entry(font_id).or_insert_with(|| self.platform_text_system.font_metrics(font_id));
-        read(metrics)
+    crate::impl_fns! {
+        fn resolve_font_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> FontId => { if let Ok(id) = self.font_id_by_key(key, to_owned) { return id; } for fallback in &self.fallback_font_stack { if let Ok(id) = self.font_id(fallback) { return id; } } let stack: Vec<&str> = self.fallback_font_stack.iter().map(|f| f.family.as_ref()).collect(); panic!("failed to resolve font '{}' or any of the fallbacks: {}", key.family, stack.join(", ")); };
+        fn read_metrics[T](&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T => { if let Some(metrics) = self.font_metrics.read().get(&font_id) { return read(metrics); } let mut lock = self.font_metrics.write(); let metrics = lock.entry(font_id).or_insert_with(|| self.platform_text_system.font_metrics(font_id)); read(metrics) };
     }
 
     metric_forwarders! {
@@ -189,30 +167,10 @@ impl TextSystem {
         ch_advance => advance('0').width,
     }
 
-    pub(crate) fn line_wrapper_for_key(
-        self: &Arc<Self>,
-        font: FontKeyRef<'_>,
-        font_size: Pixels,
-    ) -> LineWrapperHandle {
-        let mut pool = self.wrapper_pool.lock();
-        let font_generation = self.font_generation();
-        let font_id = self.resolve_font_key(font);
-        let wrapper = pool
-            .entry((font_id, font_size))
-            .or_default()
-            .pop()
-            .unwrap_or_else(|| LineWrapper::new(font_id, font_size, self.platform_text_system.clone()));
-        LineWrapperHandle { wrapper: Some(wrapper), text_system: self.clone(), font_generation }
-    }
-
-    /// The device-pixel bounds of a glyph's raster, relative to its (floored) origin; cached.
-    pub fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        if let Some(&bounds) = self.raster_bounds.read().get(params) {
-            return Ok(bounds);
-        }
-        let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
-        self.raster_bounds.write().insert(params.clone(), bounds);
-        Ok(bounds)
+    crate::impl_fns! {
+        pub(crate) fn line_wrapper_for_key(self: &Arc<Self>, font: FontKeyRef<'_>, font_size: Pixels,) -> LineWrapperHandle => { let mut pool = self.wrapper_pool.lock(); let font_generation = self.font_generation(); let font_id = self.resolve_font_key(font); let wrapper = pool .entry((font_id, font_size)) .or_default() .pop() .unwrap_or_else(|| LineWrapper::new(font_id, font_size, self.platform_text_system.clone())); LineWrapperHandle { wrapper: Some(wrapper), text_system: self.clone(), font_generation } };
+        /// The device-pixel bounds of a glyph's raster, relative to its (floored) origin; cached.
+        pub fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> => { if let Some(&bounds) = self.raster_bounds.read().get(params) { return Ok(bounds); } let bounds = self.platform_text_system.glyph_raster_bounds(params)?; self.raster_bounds.write().insert(params.clone(), bounds); Ok(bounds) };
     }
 }
 
@@ -224,12 +182,8 @@ pub struct LineWrapperHandle {
 }
 
 impl Drop for LineWrapperHandle {
-    fn drop(&mut self) {
-        let mut pool = self.text_system.wrapper_pool.lock();
-        let wrapper = self.wrapper.take().expect("a handle holds its wrapper until dropped");
-        if self.font_generation == self.text_system.font_generation() {
-            pool.entry((wrapper.font_id, wrapper.font_size)).or_default().push(wrapper);
-        }
+    crate::impl_fns! {
+        fn drop(&mut self) => { let mut pool = self.text_system.wrapper_pool.lock(); let wrapper = self.wrapper.take().expect("a handle holds its wrapper until dropped"); if self.font_generation == self.text_system.font_generation() { pool.entry((wrapper.font_id, wrapper.font_size)).or_default().push(wrapper); } };
     }
 }
 

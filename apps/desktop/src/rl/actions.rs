@@ -53,25 +53,8 @@ impl FoloApp {
         pub fn clear_rl(&mut self, cx: &mut Cx<'_>) => { crate::app::drop_textures(self.rl.take_textures(), cx); self.rl = RlState { epoch: self.rl.epoch + 1, tab: self.rl.tab, ..Default::default() }; };
         /// Picks the first available coding agent if the current selection is unavailable.
         pub(crate) fn sync_default_rl_agent(&mut self, agents: &[LabelAgent]) => if let Some(first) = crate::screens::kit::pick_default_agent(agents, Some(self.rl.agent_id)) { (self.rl.agent_id, self.rl.model_idx, self.rl.effort, self.rl.fast) = (first.id, 0, first.default_effort, false); };
-    }
-
-    fn fetch_rl<T: Send + 'static>(
-        &mut self,
-        cx: &mut Context<Self>,
-        req: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
-        done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
-    ) {
-        self.fetch_epoch(|a| a.rl.epoch, cx, req, done);
-    }
-
-    fn rl_fetch_if_needed<T: Send + 'static>(
-        &mut self,
-        slot: fn(&mut Self) -> &mut Load<T>,
-        req: fn(&dyn Backend) -> ApiResult<T>,
-        done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        self.fetch_slot_epoch(|a| a.rl.epoch, slot, req, done, cx);
+        fn fetch_rl[T: Send + 'static](&mut self, cx: &mut Context<Self>, req: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static, done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,) => { self.fetch_epoch(|a| a.rl.epoch, cx, req, done); };
+        fn rl_fetch_if_needed[T: Send + 'static](&mut self, slot: fn(&mut Self) -> &mut Load<T>, req: fn(&dyn Backend) -> ApiResult<T>, done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static, cx: &mut Context<Self>,) => { self.fetch_slot_epoch(|a| a.rl.epoch, slot, req, done, cx); };
     }
 
     fn rl_busy_op<T: Send + 'static>(
@@ -419,58 +402,10 @@ impl FoloApp {
         );
     }
 
-    pub fn rl_select_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
-        self.rl.active_run_id = Some(run_id.clone());
-        self.rl.active_metrics = None;
-        self.rl.events = None;
-        self.rl.subscribing = None;
-        self.rl_fetch_run_metrics(run_id.clone(), cx);
-        let is_active = self
-            .rl
-            .runs
-            .ready()
-            .and_then(|l| l.iter().find(|r| r.id == run_id))
-            .is_some_and(|r| !r.status.is_terminal());
-        if is_active {
-            self.rl_subscribe_run(run_id, cx);
-        }
-        cx.notify();
-    }
-
-    pub fn rl_fetch_run_metrics(&mut self, run_id: String, cx: &mut Cx<'_>) {
-        if self.hold_loading {
-            return;
-        }
-        let id = run_id.clone();
-        self.fetch_rl(
-            cx,
-            move |api| api.rl_run_metrics(&id),
-            move |this, r, _| {
-                if this.rl.active_run_id.as_deref() == Some(run_id.as_str())
-                    && let Ok(metrics) = r
-                {
-                    merge_rl_metrics(&mut this.rl.active_metrics, metrics);
-                }
-            },
-        );
-    }
-
-    pub fn rl_stop_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
-        let req_id = run_id.clone();
-        self.rl_busy_op(
-            run_id,
-            |s| &mut s.busy_runs,
-            "Could not stop RL run",
-            move |api| api.stop_rl_run(&req_id),
-            |this, run, cx| {
-                let name = run.name.clone();
-                if let Some(list) = this.rl.runs.ready_mut() {
-                    upsert_run(list, run);
-                }
-                this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx);
-            },
-            cx,
-        );
+    crate::impl_fns! {
+        pub fn rl_select_run(&mut self, run_id: String, cx: &mut Cx<'_>) => { self.rl.active_run_id = Some(run_id.clone()); self.rl.active_metrics = None; self.rl.events = None; self.rl.subscribing = None; self.rl_fetch_run_metrics(run_id.clone(), cx); let is_active = self .rl .runs .ready() .and_then(|l| l.iter().find(|r| r.id == run_id)) .is_some_and(|r| !r.status.is_terminal()); if is_active { self.rl_subscribe_run(run_id, cx); } cx.notify(); };
+        pub fn rl_fetch_run_metrics(&mut self, run_id: String, cx: &mut Cx<'_>) => { if self.hold_loading { return; } let id = run_id.clone(); self.fetch_rl( cx, move |api| api.rl_run_metrics(&id), move |this, r, _| { if this.rl.active_run_id.as_deref() == Some(run_id.as_str()) && let Ok(metrics) = r { merge_rl_metrics(&mut this.rl.active_metrics, metrics); } }, ); };
+        pub fn rl_stop_run(&mut self, run_id: String, cx: &mut Cx<'_>) => { let req_id = run_id.clone(); self.rl_busy_op( run_id, |s| &mut s.busy_runs, "Could not stop RL run", move |api| api.stop_rl_run(&req_id), |this, run, cx| { let name = run.name.clone(); if let Some(list) = this.rl.runs.ready_mut() { upsert_run(list, run); } this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx); }, cx, ); };
     }
 
     pub fn rl_delete_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
@@ -495,35 +430,9 @@ impl FoloApp {
         );
     }
 
-    pub fn rl_delete_policy(&mut self, policy_id: String, cx: &mut Cx<'_>) {
-        let req_id = policy_id.clone();
-        self.rl_busy_op(
-            policy_id.clone(),
-            |s| &mut s.busy_policies,
-            "Could not delete RL policy",
-            move |api| api.delete_rl_policy(&req_id),
-            move |this, (), cx| {
-                if let Some(list) = this.rl.policies.ready_mut() {
-                    list.retain(|p| p.id != policy_id);
-                }
-                this.rl_refresh_base_models(cx);
-                this.toast(Tone::Neutral, "Deleted RL policy", None, cx);
-            },
-            cx,
-        );
-    }
-
-    fn rl_refresh_slot<T: Send + 'static>(
-        &mut self,
-        slot: fn(&mut RlState) -> &mut Load<T>,
-        req: fn(&dyn Backend) -> ApiResult<T>,
-        cx: &mut Context<Self>,
-    ) {
-        self.fetch_rl(cx, req, move |this, r, _| {
-            if let Ok(list) = r {
-                *slot(&mut this.rl) = Load::Ready(list);
-            }
-        });
+    crate::impl_fns! {
+        pub fn rl_delete_policy(&mut self, policy_id: String, cx: &mut Cx<'_>) => { let req_id = policy_id.clone(); self.rl_busy_op( policy_id.clone(), |s| &mut s.busy_policies, "Could not delete RL policy", move |api| api.delete_rl_policy(&req_id), move |this, (), cx| { if let Some(list) = this.rl.policies.ready_mut() { list.retain(|p| p.id != policy_id); } this.rl_refresh_base_models(cx); this.toast(Tone::Neutral, "Deleted RL policy", None, cx); }, cx, ); };
+        fn rl_refresh_slot[T: Send + 'static](&mut self, slot: fn(&mut RlState) -> &mut Load<T>, req: fn(&dyn Backend) -> ApiResult<T>, cx: &mut Context<Self>,) => { self.fetch_rl(cx, req, move |this, r, _| { if let Ok(list) = r { *slot(&mut this.rl) = Load::Ready(list); } }); };
     }
 
     fn rl_refresh_runs(&mut self, cx: &mut Cx<'_>) {
