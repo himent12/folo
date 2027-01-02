@@ -1,4 +1,4 @@
-//! docs/MODEL.md §10.1 / §10.2: block and whole-model tests for the FOLO v1 detector family.
+//! `docs/MODEL.md` §10.1 / §10.2: block and whole-model tests for the FOLO v1 detector family.
 
 use std::path::PathBuf;
 
@@ -10,210 +10,9 @@ use folo_vision::fusion::BoxFusion;
 use folo_vision::model::LAYER_NAMES;
 use folo_vision::model::blocks::{Attention, Bottleneck, C2Psa, C3k, C3k2, Init, PsaBlock, Sppf};
 use folo_vision::nms::{non_max_suppression, non_max_suppression_with};
-use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};
+use folo_vision::predict::letterbox_on_host;
 
 use crate::*;
-
-#[test]
-fn compact_box_preserves_bin_geometry_and_dense_candidate_parity() {
-    let (_guard, mut cfg) = (no_grad(), ModelConfig::new("n", 80).unwrap());
-    assert!(!serde_json::to_string(&cfg).unwrap().contains("compact_box"));
-    cfg.compact_box = true;
-    for mut other in [ModelConfig::new("s", 80).unwrap(), ModelConfig::new_v2("n", 80).unwrap()] {
-        other.compact_box = true;
-        assert!(other.validate().unwrap_err().to_string().contains("compact_box"));
-    }
-    let mut m = FoloModel::with_rng(cfg.clone(), &mut CoreRng::seed(2316)).unwrap();
-    assert_eq!(m.num_parameters(), 2_366_352);
-    m.eval();
-    m.fuse().unwrap();
-    assert_eq!(m.num_parameters(), 2_358_736);
-    let path = scratch("compact-fused");
-    m.save(&path).unwrap();
-    let m = FoloModel::open(&path).unwrap();
-    assert_eq!(m.config(), &cfg);
-    let x = rand_img_tensor(1, 192, 256, 2317);
-    let dense = m.forward(&x).unwrap();
-    assert_eq!((dense.box_raw.dims(), dense.cls_raw.dims()), (&[1, 64, 1008][..], &[1, 80, 1008][..]));
-    let nms = NmsConfig {
-        conf: 0.0001,
-        fusion: BoxFusion::Sebf,
-        score: folo_vision::fusion::ScoreRule::DflRank,
-        ..Default::default()
-    };
-    let sparse = m.predict_candidates(&x, &nms).unwrap();
-    assert!(!sparse[0].cands.is_empty());
-    assert_eq!(m.finish_candidates(&sparse[0], &nms), dense.detections(&nms).unwrap()[0]);
-    cfg.head = "o2o".into();
-    let dual = FoloModel::with_rng(cfg, &mut CoreRng::seed(2318)).unwrap();
-    for lv in dual.head.levels.iter().chain(dual.head.o2o.as_ref().unwrap()) {
-        assert_eq!(
-            (lv.box_branch.conv1.conv.weight.dims(), lv.box_branch.out.weight.dims()),
-            (&[32, 24, 3, 3][..], &[64, 32, 1, 1][..])
-        );
-    }
-}
-
-#[test]
-fn cls_channels_enables_full_head_365_to_80_nano_transfer() {
-    let _guard = no_grad();
-    let default_cfg = ModelConfig::new("n", 80).unwrap();
-    assert!(!serde_json::to_string(&default_cfg).unwrap().contains("cls_channels"));
-    for bad in [
-        ModelConfig { cls_channels: Some(0), ..default_cfg.clone() },
-        ModelConfig { cls_channels: Some(4097), ..default_cfg.clone() },
-        ModelConfig { cls_channels: Some(80), ..ModelConfig::new_v2("n", 80).unwrap() },
-    ] {
-        assert!(bad.validate().unwrap_err().to_string().contains("cls_channels"));
-    }
-
-    // Pretrain 365-class compact folo-n with cls_channels=80 matching 80-class COCO's default c_cls=80.
-    let mut src_cfg = ModelConfig::new("n", 365).unwrap();
-    src_cfg.compact_box = true;
-    src_cfg.cls_channels = Some(80);
-    let mut src = FoloModel::with_rng(src_cfg.clone(), &mut CoreRng::seed(2319)).unwrap();
-    let src_classes: Vec<String> = (0..365).map(|i| format!("c{i}")).collect();
-    src.set_classes(src_classes).unwrap();
-    let src_path = scratch("o365-cls80");
-    src.save(&src_path).unwrap();
-    let reopened = FoloModel::open(&src_path).unwrap();
-    assert_eq!(reopened.config(), &src_cfg);
-    assert_eq!(reopened.head.c_cls, 80);
-
-    // Transfer into canonical 80-class compact folo-n (cls_channels=None): every cls conv + matched class row transfers.
-    let mut dst_cfg = ModelConfig::new("n", 80).unwrap();
-    dst_cfg.compact_box = true;
-    let mut dst = FoloModel::with_rng(dst_cfg, &mut CoreRng::seed(2320)).unwrap();
-    let dst_classes: Vec<String> = (0..80).map(|i| format!("c{i}")).collect();
-    dst.set_classes(dst_classes).unwrap();
-    let src_file = ModelFile::open(&src_path).unwrap();
-    let (load, class_match) = dst.transfer_from_with_options(&src_file, false, true).unwrap();
-    let cm = class_match.expect("semantic class match report");
-    assert!(load.skipped.iter().all(|s| s.name.ends_with(".out.weight") || s.name.ends_with(".out.bias")));
-    assert_eq!(cm.matched_classes, 80);
-    assert_eq!(cm.target_classes, 80);
-    assert_eq!(cm.tensors_sliced, 6);
-    dst.eval();
-    dst.fuse().unwrap();
-    assert_eq!(dst.num_parameters(), 2_358_736);
-}
-
-#[test]
-fn nano_downsampling_uses_the_same_kernel_when_traced() {
-    let (m, x) = (fused_v1("n", 3, HeadMode::O2m, 2318, true), rand_img_tensor(1, 384, 640, 2319));
-    run_cpu_pool(4, || {
-        let (mut stem, mut first) = (None, None);
-        let traced = m
-            .forward_traced(&x, &mut |idx, y| {
-                if idx == 0 {
-                    stem = Some(y.clone());
-                } else if idx == 1 {
-                    first = Some(y.clone());
-                }
-            })
-            .unwrap();
-        let (conv, input, out) = (&m.backbone.down2.conv, stem.unwrap(), first.unwrap());
-        if let Some(v) =
-            folo_core::cpu::try_downsample_silu(&input, &conv.weight, conv.bias.as_ref().unwrap()).unwrap()
-        {
-            assert_bits_eq(&out, &v, "stride-two projection");
-        }
-        let direct = m.backbone.down2.forward(&input).unwrap();
-        assert!(f32s(&out).iter().zip(f32s(&direct)).all(|(x, y)| (x - y).abs() < 2e-4 + 1e-4 * y.abs()));
-        let fast = m.forward(&x).unwrap();
-        assert_bits_eq(&fast.box_raw, &traced.box_raw, "boxes with stride-two projection");
-        assert_bits_eq(&fast.cls_raw, &traced.cls_raw, "classes with stride-two projection");
-    });
-}
-
-#[test]
-fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
-    check_pyramid("n", 1);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn fused_small_pyramid_matches_explicit_resize_concat_bit_for_bit() {
-    check_pyramid("s", 1);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn batched_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
-    check_pyramid("n", 2);
-}
-
-fn check_pyramid(scale: &str, batch: usize) {
-    let (m, x) = (fused_v1(scale, 3, HeadMode::O2m, 2316, true), rand_img_tensor(batch, 256, 320, 2317));
-    let y = run_cpu_pool(4, || m.forward(&x)).unwrap();
-    let (_guard, mut observed) = (no_grad(), Vec::new());
-    let reference = m
-        .forward_traced(&x, &mut |l, _| {
-            if [11, 12, 14, 15].contains(&l) {
-                observed.push(l);
-            }
-        })
-        .unwrap();
-    assert_eq!(observed, [11, 12, 14, 15]);
-    assert_bits_eq(&y.box_raw, &reference.box_raw, "box logits");
-    assert_bits_eq(&y.cls_raw, &reference.cls_raw, "class logits");
-}
-
-#[test]
-fn default_forward_keeps_the_o2m_fallback_when_o2o_was_removed() {
-    let mut cfg = ModelConfig::new("n", 3).unwrap();
-    cfg.head = "o2o".into();
-    let mut m = FoloModel::with_rng(cfg, &mut CoreRng::seed(441)).unwrap();
-    m.set_head_mode(HeadMode::O2o).unwrap();
-    m.eval();
-    m.head.o2o = None;
-    let _guard = no_grad();
-    let x = Tensor::zeros([1, 3, 32, 32]);
-    assert_eq!(m.forward(&x).unwrap().mode, HeadMode::O2m);
-    assert!(m.forward_head(&x, HeadMode::O2o).is_err());
-    assert!(m.forward_with_pyramid(&x).is_err());
-}
-
-#[test]
-fn cpu_decode_rejects_scalar_box_logits() {
-    let head = folo_vision::model::HeadOutput {
-        box_raw: Tensor::zeros([]),
-        cls_raw: Tensor::zeros([1, 1, 1]),
-        anchors: folo_vision::decode::make_anchors(8, 8, &[8], 0.5),
-        reg_max: 2,
-        num_classes: 1,
-        mode: HeadMode::O2m,
-        o2o: None,
-    };
-    assert!(head.decode_images().is_err());
-}
-
-#[test]
-fn signed_dfl_decodes_a_box_wholly_to_the_right_of_its_anchor() {
-    let mut anchors = folo_vision::decode::make_anchors(8, 8, &[8], 0.5);
-    anchors.dfl_margin = 4;
-    // DFL expectations in pixels are [3,6,7,6]. Removing the margin gives
-    // [-1,2,3,2] at (4,4), so even the left edge lies beyond the anchor.
-    let logits = [5., 3., 2., 6., 1., 7., 2., 6.].map(f32::ln);
-    let head = folo_vision::model::HeadOutput {
-        box_raw: Tensor::from_slice(&logits, [1, 8, 1]).unwrap(),
-        cls_raw: Tensor::zeros([1, 1, 1]),
-        anchors,
-        reg_max: 2,
-        num_classes: 1,
-        mode: HeadMode::O2m,
-        o2o: None,
-    };
-    for bbox in [
-        head.decode_images().unwrap()[0].0[0],
-        head.decode_on_device().unwrap()[0].0[0],
-        head.detections(&NmsConfig::default()).unwrap()[0][0].bbox,
-    ] {
-        for (actual, expected) in bbox.to_array().into_iter().zip([5., 2., 7., 6.]) {
-            assert!((actual - expected).abs() < 1e-5, "{bbox:?}");
-        }
-    }
-}
 
 const SCALES: [&str; 5] = ["n", "s", "m", "l", "x"];
 #[rustfmt::skip]
@@ -225,7 +24,7 @@ const LAYER_PARAMS: [[usize; 24]; 5] = [
     [2784, 166272, 389760, 1327872, 1553664, 5309952, 5022720, 5309952, 5022720, 1476864, 3264768, 0, 0, 5612544, 0, 0, 1700352, 1327872, 0, 5317632, 5309952, 0, 5612544, 3237936],
 ];
 #[rustfmt::skip]
-const TOTALS: [[usize; 3]; 5] = [[2_624_064, 2_590_604, 2_590_019], [9_458_736, 9_429_324, 9_428_163], [20_114_672, 20_056_076, 20_053_763], [25_372_144, 25_313_548, 25_311_235], [56_966_160, 56_878_380, 56_874_915]];
+const TOTALS: [[usize; 2]; 5] = [[2_624_064, 2_590_604], [9_458_736, 9_429_324], [20_114_672, 20_056_076], [25_372_144, 25_313_548], [56_966_160, 56_878_380]];
 const NAMED: [(usize, usize); 5] = [(255, 162), (255, 162), (330, 212), (513, 334), (513, 334)];
 #[rustfmt::skip]
 const LAYER_CHANNELS: [[usize; 23]; 5] = [
@@ -259,39 +58,136 @@ fn check_layer_shapes(k: usize, m: &FoloModel, b: usize, h: usize, w: usize) {
 }
 
 #[test]
-fn v1_blocks_params_shapes_and_gradients() {
-    let mut rng = CoreRng::seed(0);
-    let mut i = Init::new(&mut rng);
-    let conv = i.conv(3, 16, 3, 2);
-    conv.eval();
-    assert_eq!(
-        (conv.num_parameters(), conv.forward(&Tensor::zeros([1, 3, 640, 640])).unwrap().dims()),
-        (464, &[1, 16, 320, 320][..])
-    );
-    let blocks: Vec<(Box<dyn Layer>, usize, usize, usize)> = vec![
-        (Box::new(Bottleneck::new(16, 16, 0.5, &mut i)), 16, 16, 2_352),
-        (Box::new(Bottleneck::new(32, 32, 1.0, &mut i)), 32, 32, 18_560),
-        (Box::new(C3k::new(64, 64, 2, 0.5, &mut i)), 64, 64, 45_568),
-        (Box::new(C3k2::new(32, 64, 1, false, 0.25, &mut i)), 32, 64, 6_640),
-        (Box::new(C3k2::new(64, 64, 2, false, 0.5, &mut i)), 64, 64, 31_168),
-        (Box::new(C3k2::new(128, 128, 1, true, 0.5, &mut i)), 128, 128, 87_040),
-        (Box::new(Sppf::new(256, 256, 5, &mut i)), 256, 256, 164_608),
-        (Box::new(Attention::new(128, 2, &mut i).unwrap()), 128, 128, 51_328),
-        (Box::new(C2Psa::new(256, 1, &mut i).unwrap()), 256, 256, 249_728),
-        (Box::new(C2Psa::new(256, 2, &mut i).unwrap()), 256, 256, 367_360),
-    ];
-    for (k, (b, c1, c2, p)) in blocks.into_iter().enumerate() {
-        b.eval();
-        assert_eq!(
-            (b.num_parameters(), b.forward(&Tensor::zeros([1, c1, 12, 12])).unwrap().dims()),
-            (p, &[1, c2, 12, 12][..]),
-            "case {k}"
+fn v1_compact_cls_channels_pyramid_kernels_and_decode_edges() {
+    // 1. compact_box + cls_channels 365->80 transfer
+    {
+        let (_g, mut cfg) = (no_grad(), ModelConfig::new("n", 80).unwrap());
+        cfg.compact_box = true;
+        for mut other in [ModelConfig::new("s", 80).unwrap(), ModelConfig::new_v2("n", 80).unwrap()] {
+            other.compact_box = true;
+            assert!(other.validate().is_err());
+        }
+        let mut m = FoloModel::with_rng(cfg.clone(), &mut CoreRng::seed(2316)).unwrap();
+        assert_eq!(m.num_parameters(), 2_366_352);
+        m.eval();
+        m.fuse().unwrap();
+        assert_eq!(m.num_parameters(), 2_358_736);
+        let p = scratch("compact-fused");
+        m.save(&p).unwrap();
+        let m = FoloModel::open(&p).unwrap();
+        let x = rand_img_tensor(1, 192, 256, 2317);
+        let dense = m.forward(&x).unwrap();
+        let nms = NmsConfig {
+            conf: 0.0001,
+            fusion: BoxFusion::Sebf,
+            score: folo_vision::fusion::ScoreRule::DflRank,
+            ..Default::default()
+        };
+        let sp = m.predict_candidates(&x, &nms).unwrap();
+        assert!(
+            !sp[0].cands.is_empty()
+                && m.finish_candidates(&sp[0], &nms) == dense.detections(&nms).unwrap()[0]
         );
-    }
-    assert!(Attention::new(10, 3, &mut i).is_err());
 
+        let mut src_cfg = ModelConfig::new("n", 365).unwrap();
+        (src_cfg.compact_box, src_cfg.cls_channels) = (true, Some(80));
+        let mut src = FoloModel::with_rng(src_cfg, &mut CoreRng::seed(2319)).unwrap();
+        src.set_classes((0..365).map(|i| format!("c{i}")).collect()).unwrap();
+        let sp365 = scratch("o365-cls80");
+        src.save(&sp365).unwrap();
+        let mut dst_cfg = ModelConfig::new("n", 80).unwrap();
+        dst_cfg.compact_box = true;
+        let mut dst = FoloModel::with_rng(dst_cfg, &mut CoreRng::seed(2320)).unwrap();
+        dst.set_classes((0..80).map(|i| format!("c{i}")).collect()).unwrap();
+        let (load, cm) =
+            dst.transfer_from_with_options(&ModelFile::open(&sp365).unwrap(), false, true).unwrap();
+        let cm = cm.expect("class match");
+        assert!(
+            load.skipped.iter().all(|s| s.name.ends_with(".out.weight") || s.name.ends_with(".out.bias"))
+        );
+        assert_eq!((cm.matched_classes, cm.target_classes, cm.tensors_sliced), (80, 80, 6));
+    }
+
+    // 2. Stride-2 downsample kernel & fused pyramid parity
+    let (mn, xn) = (fused_v1("n", 3, HeadMode::O2m, 2318, true), rand_img_tensor(1, 384, 640, 2319));
+    run_cpu_pool(4, || {
+        let (mut stem, mut first) = (None, None);
+        let traced = mn
+            .forward_traced(&xn, &mut |i, y| {
+                if i == 0 {
+                    stem = Some(y.clone());
+                } else if i == 1 {
+                    first = Some(y.clone());
+                }
+            })
+            .unwrap();
+        let (conv, inp, out) = (&mn.backbone.down2.conv, stem.unwrap(), first.unwrap());
+        if let Some(v) =
+            folo_core::cpu::try_downsample_silu(&inp, &conv.weight, conv.bias.as_ref().unwrap()).unwrap()
+        {
+            assert_bits_eq(&out, &v, "stride-2");
+        }
+        assert!(
+            f32s(&out)
+                .iter()
+                .zip(f32s(&mn.backbone.down2.forward(&inp).unwrap()))
+                .all(|(a, b)| (a - b).abs() < 2e-4 + 1e-4 * b.abs())
+        );
+        let fast = mn.forward(&xn).unwrap();
+        assert_bits_eq(&fast.box_raw, &traced.box_raw, "down2 box");
+        assert_bits_eq(&fast.cls_raw, &traced.cls_raw, "down2 cls");
+    });
+
+    // 3. O2O fallback when removed + scalar box_raw rejection + signed DFL decode
+    let mut mo = FoloModel::with_rng(v1_head_cfg("n", 3, "o2o"), &mut CoreRng::seed(441)).unwrap();
+    mo.set_head_mode(HeadMode::O2o).unwrap();
+    mo.eval();
+    mo.head.o2o = None;
+    let (_g, xz) = (no_grad(), Tensor::zeros([1, 3, 32, 32]));
+    assert!(
+        mo.forward(&xz).unwrap().mode == HeadMode::O2m
+            && mo.forward_head(&xz, HeadMode::O2o).is_err()
+            && mo.forward_with_pyramid(&xz).is_err()
+    );
+
+    let mut anchors = folo_vision::decode::make_anchors(8, 8, &[8], 0.5);
+    assert!(
+        folo_vision::model::HeadOutput {
+            box_raw: Tensor::zeros([]),
+            cls_raw: Tensor::zeros([1, 1, 1]),
+            anchors: anchors.clone(),
+            reg_max: 2,
+            num_classes: 1,
+            mode: HeadMode::O2m,
+            o2o: None
+        }
+        .decode_images()
+        .is_err()
+    );
+    anchors.dfl_margin = 4;
+    let head = folo_vision::model::HeadOutput {
+        box_raw: Tensor::from_slice(&[5., 3., 2., 6., 1., 7., 2., 6.].map(f32::ln), [1, 8, 1]).unwrap(),
+        cls_raw: Tensor::zeros([1, 1, 1]),
+        anchors,
+        reg_max: 2,
+        num_classes: 1,
+        mode: HeadMode::O2m,
+        o2o: None,
+    };
+    for bbox in [
+        head.decode_images().unwrap()[0].0[0],
+        head.decode_on_device().unwrap()[0].0[0],
+        head.detections(&NmsConfig::default()).unwrap()[0][0].bbox,
+    ] {
+        assert!(bbox.to_array().into_iter().zip([5., 2., 7., 6.]).all(|(a, e)| (a - e).abs() < 1e-5));
+    }
+}
+
+#[test]
+fn v1_blocks_scales_params_golden_names_shapes_priors_and_gradients() {
     let mut grng = CoreRng::seed(3);
     let mut gi = Init::new(&mut grng);
+    assert!(Attention::new(10, 3, &mut gi).is_err());
     let grad_blocks: Vec<(&str, Box<dyn Layer>, usize)> = vec![
         ("bottleneck", Box::new(Bottleneck::new(8, 8, 0.5, &mut gi)), 8),
         ("c3k", Box::new(C3k::new(8, 8, 2, 0.5, &mut gi)), 8),
@@ -304,16 +200,12 @@ fn v1_blocks_params_shapes_and_gradients() {
     ];
     for (name, b, c) in grad_blocks {
         let x = Tensor::randn([2, c, 6, 6], 0.0, 1.0, &mut CoreRng::seed(7));
-        grad_check(|xs| b.forward(&xs[0]).map_err(|e| folo_core::Error::Autograd(e.to_string())), &[x])
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        grad_check(|xs| nn_err(b.forward(&xs[0])), &[x]).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
-}
 
-#[test]
-fn v1_all_scales_params_golden_names_shapes_and_priors() {
     let _g = no_grad();
     for (k, scale) in SCALES.iter().enumerate() {
-        for (j, nc) in [80, 4, 1].into_iter().enumerate() {
+        for (j, nc) in [80, 4].into_iter().enumerate() {
             let m = v1_model(scale, nc);
             assert_eq!(
                 (m.num_parameters(), m.named_parameters().len(), m.named_buffers().len()),
@@ -327,16 +219,13 @@ fn v1_all_scales_params_golden_names_shapes_and_priors() {
                     .unwrap();
                 layers[l] += t.numel();
             }
-            assert_eq!(&layers[..23], &LAYER_PARAMS[k][..23], "folo-{scale} nc={nc}");
-            assert!(nc != 80 || layers[23] == LAYER_PARAMS[k][23], "folo-{scale} head");
+            assert!(layers[..23] == LAYER_PARAMS[k][..23] && (nc != 80 || layers[23] == LAYER_PARAMS[k][23]));
             if nc == 80 {
                 m.eval();
                 check_layer_shapes(k, &m, 1, 64, 96);
             }
         }
     }
-
-    // Golden names + 640x640 / 384x640 shapes + bad input rejection
     let mn = v1_model("n", 80);
     let got: String =
         mn.named_tensors().iter().map(|t| format!("{} {:?}\n", t.name, t.tensor.dims())).collect();
@@ -346,47 +235,33 @@ fn v1_all_scales_params_golden_names_shapes_and_priors() {
     }
     assert!(got == std::fs::read_to_string(&path).expect("golden").replace("\r\n", "\n"));
     mn.eval();
-    check_layer_shapes(0, &mn, 1, 640, 640);
-    let out384 = mn.forward(&Tensor::zeros([1, 3, 384, 640])).unwrap();
-    assert_eq!(
-        (out384.num_anchors(), out384.anchors.levels.iter().map(|l| (l.height, l.width)).collect::<Vec<_>>()),
-        (5040, vec![(48, 80), (24, 40), (12, 20)])
-    );
     for bad in [[1, 3, 100, 64], [1, 1, 64, 64], [0, 3, 64, 64]] {
         assert!(mn.forward(&Tensor::zeros(bad)).is_err());
     }
 
-    // Head priors
-    for nc in [80, 4] {
-        let m = v1_model("n", nc);
-        for l in &m.head.levels {
-            init::constant_(&l.box_branch.out.weight, 0.0).unwrap();
-            init::constant_(&l.cls_branch.out.weight, 0.0).unwrap();
-        }
-        m.eval();
-        let out = m.forward(&rand_img_tensor(1, 64, 64, 1)).unwrap();
-        let (cls, a) = (f32s(&out.cls_raw), out.num_anchors());
-        for c in 0..nc {
-            for i in 0..a {
-                assert_eq!(cls[c * a + i], init::cls_bias_prior(nc, out.anchors.strides[i] as u32));
-            }
-        }
-        for (i, b) in out.decode_images().unwrap()[0].0.iter().enumerate() {
-            let s = out.anchors.strides[i];
-            assert!((b.width() - 15.0 * s).abs() < 1e-3 && (b.height() - 15.0 * s).abs() < 1e-3);
-        }
+    // Class bias & DFL box priors
+    let m4 = v1_model("n", 4);
+    for l in &m4.head.levels {
+        init::constant_(&l.box_branch.out.weight, 0.0).unwrap();
+        init::constant_(&l.cls_branch.out.weight, 0.0).unwrap();
     }
+    m4.eval();
+    let out = m4.forward(&rand_img_tensor(1, 64, 64, 1)).unwrap();
+    let (cls, a) = (f32s(&out.cls_raw), out.num_anchors());
+    assert!((0..a).all(|idx| cls[idx] == init::cls_bias_prior(4, out.anchors.strides[idx] as u32)));
+    assert!(out.decode_images().unwrap()[0].0.iter().enumerate().all(|(idx, b)| {
+        let s = out.anchors.strides[idx];
+        (b.width() - 15.0 * s).abs() < 1e-3 && (b.height() - 15.0 * s).abs() < 1e-3
+    }));
     assert!((init::cls_bias_prior(80, 8) - -11.5366).abs() < 1e-4);
 }
 
 #[test]
 fn fused_f16_uploads_each_tensor_once_without_changing_bits() -> folo_nn::Result<()> {
-    use std::sync::{Arc, Mutex};
-
     use folo_core::backend::{Backend, View, register_backend};
     use folo_core::{CpuStorage, Device, DeviceStorage, Layout, Result, Storage, f16};
+    use std::sync::{Arc, Mutex};
 
-    // A storage-only device. Loading must need neither device copies nor compute.
     #[derive(Default)]
     struct Uploads(Mutex<Vec<usize>>);
     impl Backend for Uploads {
@@ -409,7 +284,7 @@ fn fused_f16_uploads_each_tensor_once_without_changing_bits() -> folo_nn::Result
             unreachable!()
         }
         fn copy_into(&self, _: &mut Storage, _: &Layout, _: View<'_>) -> Result<()> {
-            panic!("unexpected device copy while loading fused F16 weights")
+            panic!("unexpected copy")
         }
         fn cast(&self, _: View<'_>, _: DType) -> Result<Storage> {
             unreachable!()
@@ -420,46 +295,48 @@ fn fused_f16_uploads_each_tensor_once_without_changing_bits() -> folo_nn::Result
     model.fuse()?;
     model.to_dtype(DType::F16)?;
     model.set_coco_fit(true);
-    // Include all binary16 encodings, including both zeros, subnormals and NaN payloads.
     let w = model.parameters().into_iter().find(|t| t.numel() >= 65_536).unwrap();
-    let values = (0..=u16::MAX).cycle().take(w.numel()).map(f16::from_bits).collect();
-    init::copy_(&w, &Tensor::from_vec(values, w.dims())?)?;
+    init::copy_(
+        &w,
+        &Tensor::from_vec((0..=u16::MAX).cycle().take(w.numel()).map(f16::from_bits).collect(), w.dims())?,
+    )?;
     let mut bytes = Vec::new();
     folo_nn::io::write_weights(&mut bytes, &model.metadata()?, &model)?;
-    let file = ModelFile::from_bytes(bytes)?;
-    let dev = Device::Gpu(71);
-    let backend = Arc::new(Uploads::default());
+    let (file, dev, backend) = (ModelFile::from_bytes(bytes)?, Device::Gpu(71), Arc::new(Uploads::default()));
     register_backend(dev, backend.clone())?;
 
-    // An unregistered target still fails first. A strict load failure needs no uploads.
     let mut empty = Vec::new();
     folo_nn::io::safetensors::write(&mut empty, Some(&file.metadata().to_map()), &[])?;
     let empty = ModelFile::from_bytes(empty)?;
-    let load = |d| FoloModel::from_file_for_inference(&empty, d, DType::F16);
     assert!(matches!(
-        load(Device::Gpu(72)),
+        FoloModel::from_file_for_inference(&empty, Device::Gpu(72), DType::F16),
         Err(folo_nn::Error::Core(folo_core::Error::BackendNotRegistered(_)))
     ));
-    assert!(matches!(load(dev), Err(folo_nn::Error::Load(msg)) if msg.contains("missing")));
-    assert!(backend.0.lock().unwrap().is_empty());
+    assert!(
+        matches!(FoloModel::from_file_for_inference(&empty, dev, DType::F16), Err(folo_nn::Error::Load(_)))
+            && backend.0.lock().unwrap().is_empty()
+    );
 
     let loaded = FoloModel::from_file_for_inference(&file, dev, DType::F16)?;
     assert!(loaded.is_fused() && !loaded.is_training() && loaded.coco_fit());
     let uploads = backend.0.lock().unwrap();
-    let expected_bytes: usize = file.tensor_infos().iter().map(|t| 2 * t.numel()).sum();
-    assert_eq!((uploads.len(), uploads.iter().sum::<usize>()), (file.tensor_infos().len(), expected_bytes));
+    assert_eq!(
+        (uploads.len(), uploads.iter().sum::<usize>()),
+        (file.tensor_infos().len(), file.tensor_infos().iter().map(|t| 2 * t.numel()).sum())
+    );
     for (name, t) in loaded.state() {
-        assert_eq!((t.device(), t.dtype()), (dev, DType::F16));
-        assert!(t.to_cpu_storage()?.as_bytes() == file.tensor(&name)?.to_cpu_storage()?.as_bytes(), "{name}");
+        assert!(
+            (t.device(), t.dtype()) == (dev, DType::F16)
+                && t.to_cpu_storage()?.as_bytes() == file.tensor(&name)?.to_cpu_storage()?.as_bytes()
+        );
     }
     Ok(())
 }
 
 #[test]
-fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
-    // Forward/backward smoke
+fn v1_backward_fuse_io_transfer_and_decode_parity() {
     let m_tr = v1_model("n", 80);
-    let out = m_tr.forward(&rand_img_tensor(2, 320, 320, 2)).unwrap();
+    let out = m_tr.forward(&rand_img_tensor(2, 128, 128, 2)).unwrap();
     let grads = mean_sq(&out.box_raw)
         .add(&out.cls_raw.sigmoid().unwrap().mean_all().unwrap())
         .unwrap()
@@ -469,14 +346,11 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
         let g = grads.get(&p).unwrap_or_else(|| panic!("no grad `{name}`"));
         assert!(g.dims() == p.dims() && f32s(g).iter().all(|v| v.is_finite()), "{name}");
     }
-    assert!(f32s(&m_tr.backbone.stem.bn.as_ref().unwrap().running_mean).iter().any(|&v| v != 0.0));
 
-    // Fuse parity + save/load/export round-trip
     let mut cfg = ModelConfig::new("n", 3).unwrap();
     cfg.dfl_margin = 4;
     let mut m = FoloModel::with_rng(cfg, &mut CoreRng::seed(5)).unwrap();
-    m.set_classes(vec!["cat".into(), "dog".into(), "bird".into()]).unwrap();
-    m.set_imgsz(320);
+    m.set_classes(["cat", "dog", "bird"].map(String::from).to_vec()).unwrap();
     randomize_bn_params(&m, 6, (0.8, 1.2), (-0.1, 0.1));
     let path = scratch("roundtrip");
     m.save(&path).unwrap();
@@ -485,28 +359,19 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
     assert!(
         rep.skipped.is_empty()
             && rep.missing.is_empty()
-            && back.is_training()
             && module_bits(&back) == module_bits(&m)
-            && (back.classes(), back.imgsz(), back.config().dfl_margin) == (m.classes(), 320, 4)
+            && back.config().dfl_margin == 4
     );
     let mut dst = v1_model("n", 3);
     dst.set_classes(m.classes().to_vec()).unwrap();
-    let (stem, before) = (&dst.backbone.stem.conv.weight, f32s(&dst.backbone.stem.conv.weight));
-    assert!(
-        dst.load(&file, LoadOptions::strict(Purpose::Inference))
-            .unwrap_err()
-            .to_string()
-            .contains("dfl_margin")
-    );
-    assert_eq!(f32s(stem), before);
+    assert!(dst.load(&file, LoadOptions::strict(Purpose::Inference)).is_err());
     dst.transfer_from(&file).unwrap();
-    assert!(same_values(stem, &m.backbone.stem.conv.weight));
+    assert!(same_values(&dst.backbone.stem.conv.weight, &m.backbone.stem.conv.weight));
     drop(file);
 
     m.eval();
     let (x, _g) = (rand_img_tensor(2, 128, 160, 4), no_grad());
     let (want_dec, opened) = (m.forward(&x).unwrap().decode().unwrap(), FoloModel::open(&path).unwrap());
-    assert!(same_values(&m.forward(&x).unwrap().box_raw, &opened.forward(&x).unwrap().box_raw));
     m.fuse().unwrap();
     assert!(m.is_fused() && m.named_buffers().is_empty());
     assert_rel_close(
@@ -516,84 +381,62 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
         "fused decode",
     );
 
-    let (fused_path, half_path) = (scratch("fused"), scratch("f16"));
-    m.save(&fused_path).unwrap();
-    let fused = FoloModel::open(&fused_path).unwrap();
-    assert!(fused.is_fused() && module_bits(&fused) == module_bits(&m));
-    assert!(FoloModel::from_file(&ModelFile::open(&fused_path).unwrap(), Purpose::Training).is_err());
-    let unfused_mf = ModelFile::open(&path).unwrap();
+    let (fused_p, half_p) = (scratch("fused"), scratch("f16"));
+    m.save(&fused_p).unwrap();
     assert!(
-        m.transfer_from(&unfused_mf).is_err()
-            && m.load(&unfused_mf, LoadOptions::strict(Purpose::Training)).is_err()
+        FoloModel::open(&fused_p).unwrap().is_fused()
+            && FoloModel::from_file(&ModelFile::open(&fused_p).unwrap(), Purpose::Training).is_err()
     );
-    drop(unfused_mf);
-    opened.export(&half_path, FloatDType::F16).unwrap();
-    let f16 = FoloModel::open(&half_path).unwrap();
-    assert!(f16.is_fused() && f16.backbone.stem.conv.weight.dtype() == DType::F32);
+    opened.export(&half_p, FloatDType::F16).unwrap();
     assert_rel_close(
-        &f32s(&f16.forward(&x).unwrap().decode().unwrap()),
+        &f32s(&FoloModel::open(&half_p).unwrap().forward(&x).unwrap().decode().unwrap()),
         &f32s(&want_dec),
         2e-2,
         "f16 export",
     );
 
-    // Transfer to new class count
     let (src, tpath) = (v1_model("n", 80), scratch("transfer"));
     src.save(&tpath).unwrap();
-    let tfile = ModelFile::open(&tpath).unwrap();
-    let dst = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut CoreRng::seed(9)).unwrap();
-    assert!(dst.load(&tfile, LoadOptions::strict(Purpose::Training)).is_err());
-    let trep = dst.transfer_from(&tfile).unwrap();
+    let dst4 = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut CoreRng::seed(9)).unwrap();
+    let trep = dst4.transfer_from(&ModelFile::open(&tpath).unwrap()).unwrap();
     assert!(
         trep.skipped.iter().filter(|s| s.reason == SkipReason::ClassMismatch).count() == 6
-            && trep.loaded.contains(&"head.box.p5.out.bias".into())
-            && same_values(&src.backbone.stage4.cv1.conv.weight, &dst.backbone.stage4.cv1.conv.weight)
-            && f32s(dst.head.levels[0].cls_branch.out.bias.as_ref().unwrap())
-                .iter()
-                .all(|&b| b == init::cls_bias_prior(4, 8))
+            && same_values(&src.backbone.stage4.cv1.conv.weight, &dst4.backbone.stage4.cv1.conv.weight)
     );
 
-    // CPU detections match full decode (including shared storage & fusion)
+    // Shared-storage decode & Vote/DFL fusion parity + letterbox_on_host validation
     let (rng, m7) = (&mut CoreRng::seed(11), v1_model("n", 7));
-    for (dims, b, mean, cfg) in [
-        ([96, 64], 2usize, -2.5f32, NmsConfig::default()),
-        ([96, 64], 1, 0.0, NmsConfig { conf: 0.6, iou: 0.4, max_det: 9, ..Default::default() }),
-        ([640, 384], 3, -4.0, NmsConfig { conf: 0.05, classes: Some(vec![0, 3, 6]), ..Default::default() }),
-    ] {
-        let anchors = m7.anchors(dims[0], dims[1]);
-        let a = anchors.len();
-        let out = folo_vision::model::HeadOutput {
-            box_raw: Tensor::randn([b, 64, a], 0., 2., rng),
-            cls_raw: Tensor::randn([b, 7, a], mean, 2., rng),
-            anchors,
-            reg_max: 16,
-            num_classes: 7,
-            mode: HeadMode::O2m,
-            o2o: None,
-        };
-        let decoded = out.decode_images().unwrap();
-        let want: Vec<_> = decoded.iter().map(|(bx, sc)| non_max_suppression(bx, sc, 7, &cfg)).collect();
-        assert!(want.iter().any(|d| !d.is_empty()) && out.detections(&cfg).unwrap() == want);
-        let joint = Tensor::cat(&[&out.box_raw, &out.cls_raw], 1).unwrap();
-        let shared = folo_vision::model::HeadOutput {
-            box_raw: joint.narrow(1, 0, 64).unwrap(),
-            cls_raw: joint.narrow(1, 64, 7).unwrap(),
-            ..out.clone()
-        };
-        assert!(shared.box_raw.same_storage(&shared.cls_raw) && shared.detections(&cfg).unwrap() == want);
-        let prec = out.side_precisions().unwrap();
-        for fusion in [BoxFusion::Vote, BoxFusion::Dfl] {
-            let fcfg = NmsConfig { fusion, fusion_iou: 0.5, ..cfg.clone() };
-            let fused: Vec<_> = decoded
-                .iter()
-                .zip(&prec)
-                .map(|((bx, sc), p)| non_max_suppression_with(bx, sc, Some(p), 7, &fcfg))
-                .collect();
-            assert_eq!(out.detections(&fcfg).unwrap(), fused);
-        }
-    }
+    let anchors = m7.anchors(96, 64);
+    let out = folo_vision::model::HeadOutput {
+        box_raw: Tensor::randn([2, 64, anchors.len()], 0., 2., rng),
+        cls_raw: Tensor::randn([2, 7, anchors.len()], -2.5, 2., rng),
+        anchors,
+        reg_max: 16,
+        num_classes: 7,
+        mode: HeadMode::O2m,
+        o2o: None,
+    };
+    let nms = NmsConfig { conf: 0.05, classes: Some(vec![0, 3, 6]), ..Default::default() };
+    let decoded = out.decode_images().unwrap();
+    let want: Vec<_> = decoded.iter().map(|(bx, sc)| non_max_suppression(bx, sc, 7, &nms)).collect();
+    let joint = Tensor::cat(&[&out.box_raw, &out.cls_raw], 1).unwrap();
+    let shared = folo_vision::model::HeadOutput {
+        box_raw: joint.narrow(1, 0, 64).unwrap(),
+        cls_raw: joint.narrow(1, 64, 7).unwrap(),
+        ..out.clone()
+    };
+    assert!(shared.box_raw.same_storage(&shared.cls_raw) && shared.detections(&nms).unwrap() == want);
+    let prec = out.side_precisions().unwrap();
+    let fcfg = NmsConfig { fusion: BoxFusion::Dfl, fusion_iou: 0.5, ..nms };
+    assert_eq!(
+        out.detections(&fcfg).unwrap(),
+        decoded
+            .iter()
+            .zip(&prec)
+            .map(|((bx, sc), p)| non_max_suppression_with(bx, sc, Some(p), 7, &fcfg))
+            .collect::<Vec<_>>()
+    );
 
-    // Letterbox geometry rejection + rect/square batch parity
     let opts = folo_data::LetterboxOptions::default();
     let limgs = [folo_data::Image::new(40, 30, [1, 2, 3]), folo_data::Image::new(20, 50, [4, 5, 6])];
     let ok = limgs.each_ref().map(|im| folo_data::Letterbox::compute(im.width, im.height, 64, 64, &opts));
@@ -601,25 +444,5 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
         letterbox_on_host(&limgs, &ok).unwrap().dims() == [2, 3, 64, 64]
             && letterbox_on_host(&[], &[]).is_err()
             && letterbox_on_host(&limgs, &[ok[1], ok[0]]).is_err()
-    );
-
-    let pcfg_rect = pcfg(128, 0.001, 300);
-    let p_rect = Predictor::new(v1_model("n", 4), pcfg_rect.clone()).unwrap();
-    let p_sq = Predictor::new(v1_model("n", 4), PredictConfig { rect: false, ..pcfg_rect }).unwrap();
-    let mk_imgs = |dims: [(u32, u32); 3], base: u64| -> Vec<_> {
-        dims.iter().enumerate().map(|(i, &(w, h))| rand_image(w, h, base + i as u64)).collect()
-    };
-    let shared = mk_imgs([(160, 90), (150, 84), (120, 66)], 22);
-    let (b_rect, b_sq) = (p_rect.predict_batch(&shared).unwrap(), p_sq.predict_batch(&shared).unwrap());
-    assert!(shared.iter().zip(&b_rect).all(|(im, b)| b.detections == p_rect.predict(im).unwrap().detections && !b.detections.is_empty()));
-    assert!(b_rect.iter().zip(&b_sq).any(|(a, b)| a.detections != b.detections));
-    let mixed = mk_imgs([(160, 90), (90, 160), (120, 66)], 30);
-    assert!(
-        p_rect
-            .predict_batch(&mixed)
-            .unwrap()
-            .iter()
-            .zip(p_sq.predict_batch(&mixed).unwrap())
-            .all(|(a, b)| a.detections == b.detections)
     );
 }

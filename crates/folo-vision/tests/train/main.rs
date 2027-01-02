@@ -1,4 +1,4 @@
-//! Trainer, EMA, auto-batch, distillation, assigner, detection loss, Wave 7, and pipeline hardening tests.
+//! Trainer, EMA, auto-batch, distillation, assigner, loss, Wave 7, and pipeline hardening tests.
 
 mod assign_loss;
 mod auto_batch;
@@ -6,11 +6,9 @@ mod aux_head;
 #[path = "../common/mod.rs"]
 mod common;
 mod distill;
-mod distill_weights;
 mod epoch_snapshots;
 mod harden;
 mod lora;
-mod normuon_frontier;
 mod rfs;
 mod soft_weights;
 mod wave7;
@@ -28,10 +26,10 @@ use folo_api::{LogLevel, RunEvent, RunStatus};
 use folo_core::no_grad;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{AugmentConfig, InMemoryDataset, Split};
-use folo_nn::io::{ModelFile, Namespace};
+use folo_nn::io::{FileKind, FloatDType, FoloFile, LoadOptions, ModelFile, Namespace, Purpose, Source};
 use folo_nn::{Module, RunningStats};
 use folo_test_support::{TestDir, TestFile};
-use folo_vision::model::{FoloModel, HeadMode};
+use folo_vision::model::{Detector, FoloModel, HeadMode};
 use folo_vision::train::{OptimizerChoice, ResumeOverrides};
 use folo_vision::{Predictor, TrainConfig, TrainData, TrainOptions, Trainer};
 
@@ -52,16 +50,13 @@ pub(crate) fn run_dir(name: &str) -> TestDir {
 pub(crate) fn resume(p: impl AsRef<Path>, td: TrainData, opts: TrainOptions) -> Trainer {
     Trainer::resume(p, td, opts, ResumeOverrides::default()).unwrap()
 }
-/// Build [`TrainOptions`] targeting `dir` and stopping cleanly after `after_epoch`.
 pub(crate) fn opts_stop(dir: &Path, after_epoch: u32) -> TrainOptions {
     TrainOptions { after_epoch: Some(Box::new(StopAfter(after_epoch))), ..train_opts(Some(dir)).0 }
 }
-/// Read and parse a JSON file at `p`.
 pub(crate) fn read_json(p: impl AsRef<Path>) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }
 
-// Compare the initial parameters with the state restored after the first epoch.
 #[track_caller]
 fn check_training_module(
     cfg: TrainConfig,
@@ -87,39 +82,31 @@ fn check_training_module(
                 assert!(names.contains(&name.as_str()), "{tag}: missing {prefix} param {name}");
             }
             if let Some(ema) = t.ema_detector() {
-                assert!(
-                    !ema.named_tensors().iter().any(|nt| nt.name.starts_with(prefix)),
-                    "{tag}: {prefix} in EMA"
-                );
+                assert!(!ema.named_tensors().iter().any(|nt| nt.name.starts_with(prefix)), "{tag}: EMA leak");
             }
             initial.set((module_bits(branch), module_bits(t.detector()))).unwrap();
         },
         |t| {
             let (before, student) = initial.get().unwrap();
-            assert_ne!(&module_bits(module(t)), before, "{tag}: {prefix} weights must update");
-            assert_ne!(&module_bits(t.detector()), student, "{tag}: student weights must update");
+            assert_ne!(&module_bits(module(t)), before, "{tag}: {prefix} must update");
+            assert_ne!(&module_bits(t.detector()), student, "{tag}: student must update");
         },
     );
     (log_messages(&full), log_messages(&resumed))
 }
 
-// Check the unfused checkpoint against a fresh detector, and both export paths against its logits.
 #[track_caller]
 fn check_exports(ckpt: &Path, v2: bool, seed: u64) -> (std::path::PathBuf, usize) {
-    use folo_nn::io::{FileKind, FloatDType, FoloFile};
-    use folo_vision::model::{
-        Detector,
-        v2::{FoloV2Config, FoloV2Model},
-    };
+    use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
     let mut baseline = if v2 {
         Detector::from(FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap())
     } else {
-        Detector::from(folo_vision::FoloModel::new(folo_nn::io::ModelConfig::new("n", 2).unwrap()).unwrap())
+        Detector::from(FoloModel::new(folo_nn::io::ModelConfig::new("n", 2).unwrap()).unwrap())
     };
     let params = baseline.num_parameters();
     baseline.fuse().unwrap();
     let det = Detector::open(ckpt).unwrap();
-    assert_eq!((det.num_parameters(), det.is_v2()), (params, v2), "{ckpt:?}");
+    assert_eq!((det.num_parameters(), det.is_v2()), (params, v2));
     assert!(!det.named_tensors().iter().any(|nt| nt.name.contains("aux_head")));
     let probe = folo_core::Tensor::randn([1, 3, 64, 64], 0.0, 1.0, &mut folo_core::rng::Rng::seed(seed));
     let logits = |m: &Detector| {
@@ -135,16 +122,15 @@ fn check_exports(ckpt: &Path, v2: bool, seed: u64) -> (std::path::PathBuf, usize
     }
     for (path, count) in [(&fused, baseline.num_parameters()), (&unfused, params)] {
         let wf = ModelFile::open(path).unwrap();
+        assert!(wf.metadata().kind == FileKind::Weights && wf.names(Namespace::AuxHead).is_empty());
         assert!(
-            wf.metadata().kind == FileKind::Weights && wf.names(Namespace::AuxHead).is_empty(),
-            "{path:?}"
+            !wf.tensor_infos()
+                .iter()
+                .any(|i| i.name.contains("aux_head") || i.name.contains("distill_adapter"))
         );
-        for name in ["aux_head", "distill_adapter"] {
-            assert!(!wf.tensor_infos().iter().any(|i| i.name.contains(name)), "{path:?}: unexpected {name}");
-        }
         let model = Detector::open(path).unwrap();
-        assert_eq!(model.num_parameters(), count, "{path:?}");
-        assert!(common::max_abs_diff(&want, &logits(&model)) < 1e-4, "{path:?}: inference diverged");
+        assert_eq!(model.num_parameters(), count);
+        assert!(common::max_abs_diff(&want, &logits(&model)) < 1e-4);
     }
     (unfused, baseline.num_parameters())
 }
@@ -171,7 +157,11 @@ fn step_events(log: &EventLog) -> Vec<folo_api::Step> {
         .collect()
 }
 fn nonfinite_warns(log: &EventLog) -> usize {
-    log.lock().unwrap().iter().filter(|e| matches!(e, RunEvent::Log(l) if l.level == LogLevel::Warn && l.message.contains("non-finite"))).count()
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, RunEvent::Log(l) if l.level == LogLevel::Warn && l.message.contains("non-finite")))
+        .count()
 }
 fn nonfinite_opts(w: ParamWatch, stop_after_epoch: bool, poison_on_step1: bool) -> (TrainOptions, EventLog) {
     let (opts, log) = train_opts(None);
@@ -224,9 +214,8 @@ fn large_scale_jitter_resumes_bit_exactly_during_decay() {
         close_mosaic: 1,
         ..Default::default()
     };
-    let cfg = TrainConfig { augment, ..common::cpu_tiny_train_cfg(3) };
     run_and_assert_resume_bit_exact(
-        cfg,
+        TrainConfig { augment, ..common::cpu_tiny_train_cfg(3) },
         &data(&shapes(2, 1, 64)),
         &dir.join("full"),
         &dir.join("resumed"),
@@ -269,7 +258,7 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
     assert_eq!(
         (
             records.iter().filter(|r| r["event"] == "step").count(),
-            records.iter().filter(|r| r["event"] == "epoch").count()
+            records.iter().filter(|r| r["event"] == "epoch").count(),
         ),
         (10, 2)
     );
@@ -293,7 +282,7 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
             && !file.names(Namespace::Optim).is_empty()
             && dir_a.join("weights/best.folo").is_file()
     );
-    let (loaded, _) = FoloModel::from_file(&file, folo_nn::io::Purpose::Inference).unwrap();
+    let (loaded, _) = FoloModel::from_file(&file, Purpose::Inference).unwrap();
     assert!(
         loaded
             .named_tensors()
@@ -357,10 +346,14 @@ fn schedule_config_validation_stop_early_stop_and_metadata_preservation() {
         ),
         (50, 4, 13, 390, 39)
     );
-    let wf =
+    assert_eq!(
         Trainer::new(TrainConfig { warmup_floor: 100, ..cfg.clone() }, td.clone(), TrainOptions::default())
-            .unwrap();
-    assert_eq!(wf.schedule().contract().warmup_iters, 100);
+            .unwrap()
+            .schedule()
+            .contract()
+            .warmup_iters,
+        100
+    );
     let short = Trainer::new(TrainConfig { epochs: 10, ..cfg }, td, TrainOptions::default()).unwrap();
     assert!(short.warnings().len() == 1 && short.warnings()[0].contains("130 optimizer steps"));
     assert_eq!((t.optimizer().kind, t.optimizer().lr0), (OptimKind::MuSgd, 0.01));
@@ -376,36 +369,26 @@ fn schedule_config_validation_stop_early_stop_and_metadata_preservation() {
     );
 
     let dss = shapes(4, 1, 64);
-    let reject = |cfg, data, code, case: &str| {
-        assert_eq!(
-            Trainer::new(cfg, data, TrainOptions::default()).err().expect(case).code(),
-            code,
-            "{case}"
-        );
+    let reject = |cfg, data, code| {
+        assert_eq!(Trainer::new(cfg, data, TrainOptions::default()).err().unwrap().code(), code);
     };
-    for (bad, what) in [
-        (TrainConfig { imgsz: 48, ..micro_config(1) }, "imgsz"),
-        (TrainConfig { epochs: 0, ..micro_config(1) }, "epochs"),
-        (TrainConfig { arch: "folo-q".into(), ..micro_config(1) }, "arch"),
-        (TrainConfig { device: "tpu".into(), ..micro_config(1) }, "device"),
+    for bad in [
+        TrainConfig { imgsz: 48, ..micro_config(1) },
+        TrainConfig { epochs: 0, ..micro_config(1) },
+        TrainConfig { arch: "folo-q".into(), ..micro_config(1) },
+        TrainConfig { device: "tpu".into(), ..micro_config(1) },
     ] {
-        reject(bad, data(&dss), "invalid_config", what);
+        reject(bad, data(&dss), "invalid_config");
     }
-    reject(
-        TrainConfig { device: "gpu:3".into(), ..micro_config(1) },
-        data(&dss),
-        "device_not_found",
-        "missing GPU",
-    );
+    reject(TrainConfig { device: "gpu:3".into(), ..micro_config(1) }, data(&dss), "device_not_found");
     let empty = Arc::new(InMemoryDataset { samples: vec![], classes: vec!["a".into()], split: Split::Train });
     reject(
         micro_config(1),
         TrainData { train: empty.clone(), val: empty, classes: vec!["a".into()] },
         "invalid_dataset",
-        "empty",
     );
 
-    // Stop inside an epoch
+    // Mid-epoch stop refuses second run and save_checkpoint.
     let dir = run_dir("stop");
     let (opts, log) = train_opts(Some(&dir));
     let (stop, sink) = (opts.stop.clone(), log.clone());
@@ -431,7 +414,7 @@ fn schedule_config_validation_stop_early_stop_and_metadata_preservation() {
         ("invalid_config", "invalid_config")
     );
 
-    // Early-stopped run resumes cleanly without extra steps + unknown metadata preserved
+    // Early-stopped run resumes cleanly with unknown metadata preserved.
     let ds8 = shapes(8, 2, 64);
     let mut tp =
         Trainer::new(TrainConfig { patience: 1, ..micro_config(3) }, data(&ds8), train_opts(None).0).unwrap();
@@ -456,13 +439,16 @@ fn schedule_config_validation_stop_early_stop_and_metadata_preservation() {
 #[test]
 fn micro_run_loss_decreases() {
     let (opts, log) = train_opts(None);
-    let cfg = TrainConfig { nbs: 4, imgsz: 128, ema: false, ..micro_config(10) };
-    Trainer::new(cfg, data(&shapes(4, 1, 128)), opts).unwrap().run().unwrap();
+    Trainer::new(
+        TrainConfig { nbs: 4, imgsz: 128, ema: false, ..micro_config(10) },
+        data(&shapes(4, 1, 128)),
+        opts,
+    )
+    .unwrap()
+    .run()
+    .unwrap();
     let losses: Vec<f32> = epochs_of(&log).iter().map(|e| e.train_loss.total).collect();
-    assert!(
-        losses[losses.len() - 3..].iter().sum::<f32>() / 3.0 < 0.6 * losses[0],
-        "loss must fall: {losses:?}"
-    );
+    assert!(losses[losses.len() - 3..].iter().sum::<f32>() / 3.0 < 0.6 * losses[0], "{losses:?}");
 }
 
 /// docs/MODEL.md §10.4 overfit: `cargo test --release -p folo-vision --test train -- --ignored overfit`.
@@ -476,8 +462,10 @@ fn overfit_eight_images() {
     let train = Arc::new(SyntheticDataset::new(ds.clone(), Split::Train).unwrap());
     let (opts, log) = train_opts(None);
     let cfg = TrainConfig { epochs: 300, batch: 8, nbs: 8, imgsz: 320, patience: 1000, ..micro_config(300) };
-    let td = TrainData { train: train.clone(), val: train, classes: ds.classes };
-    let s = Trainer::new(cfg, td, opts).unwrap().run().unwrap();
+    let s = Trainer::new(cfg, TrainData { train: train.clone(), val: train, classes: ds.classes }, opts)
+        .unwrap()
+        .run()
+        .unwrap();
     let steps: Vec<f32> = step_events(&log).into_iter().map(|s| s.loss.total).collect();
     assert!(
         s.epochs_completed == 300
@@ -488,7 +476,6 @@ fn overfit_eight_images() {
 
 #[test]
 fn non_finite_batches_skip_fail_recover_and_carry_streak_across_resume() {
-    // Persistent NaN fails after MAX_NONFINITE_BATCHES without corrupting BN stats
     let (opts, log) = train_opts(None);
     let mut t =
         Trainer::new(TrainConfig { batch: 1, nbs: 1, ..micro_config(1) }, data(&shapes(12, 2, 64)), opts)
@@ -510,7 +497,6 @@ fn non_finite_batches_skip_fail_recover_and_carry_streak_across_resume() {
             && t.run().unwrap_err().code() == "invalid_config"
     );
 
-    // Transient NaN recovers and resumes bit-exact
     let (ds, root) = (shapes(8, 2, 64), run_dir("nan"));
     let run = |stop_after_epoch: bool| {
         let w: ParamWatch = Arc::default();
@@ -544,7 +530,6 @@ fn non_finite_batches_skip_fail_recover_and_carry_streak_across_resume() {
     r.save_checkpoint(&resumed).unwrap();
     assert_ckpts_eq(&last_a, &resumed, "nan recovery resume");
 
-    // Non-finite streak persists across checkpoint
     let w = ParamWatch::default();
     let (opts, _) = nonfinite_opts(w.clone(), false, true);
     let mut ts = Trainer::new(TrainConfig { nbs: 4, ..micro_config(1) }, data(&ds), opts).unwrap();
@@ -611,7 +596,6 @@ fn musgd_o2o_branch_and_transfer_weights_resume_bit_exactly() {
         }
     }
 
-    // O2O attached epochs boundary + O2O branch respects loss.tal
     let (ckpt_att, ds1) = (root.join("o2o-att.folo"), shapes(1, 1, 64));
     let att_cfg = TrainConfig {
         head: HeadMode::O2o,
@@ -658,7 +642,6 @@ fn musgd_o2o_branch_and_transfer_weights_resume_bit_exactly() {
             && o2o_w(TrainConfig { o2o_keeps_tal: false, ..custom_tal }) == plain
     );
 
-    // Auto MuSGD scratch vs transfer weights survive resume
     let auto_cfg = TrainConfig { optimizer: OptimizerChoice::Auto, transfer: true, ..micro_config(2) };
     let td2 = data(&shapes(2, 1, 64));
     let scratch = Trainer::new(auto_cfg.clone(), td2.clone(), train_opts(None).0).unwrap();
@@ -701,14 +684,19 @@ fn ema_window_resume_and_pc_pema_bit_exact_resume() {
     assert_eq!(saved_ema(&build(100, true)), (0.99f64.to_bits(), 20.0f64.to_bits()));
     assert_eq!((saved_ema(&build(10_000, true)), saved_ema(&build(100, false))), (default, default));
 
-    // Fine-tune EMA resumes bit-exact even if ema_run_fraction is stripped from folo.train
     let cfg_ft = TrainConfig { batch: 2, nbs: 2, ema_run_fraction: 4.0, ..micro_config(2) };
     let opts =
         |dir: &Path| TrainOptions { weights: Some(start.path().to_path_buf()), ..train_opts(Some(dir)).0 };
     let (dir_a, dir_b) = (run_dir("ema-a"), run_dir("ema-b"));
     Trainer::new(cfg_ft.clone(), data(&ds), opts(&dir_a)).unwrap().run().unwrap();
-    let opts_b = TrainOptions { weights: Some(start.path().to_path_buf()), ..opts_stop(&dir_b, 1) };
-    Trainer::new(cfg_ft, data(&ds), opts_b).unwrap().run().unwrap();
+    Trainer::new(
+        cfg_ft,
+        data(&ds),
+        TrainOptions { weights: Some(start.path().to_path_buf()), ..opts_stop(&dir_b, 1) },
+    )
+    .unwrap()
+    .run()
+    .unwrap();
     let knob = dir_b.join("knob.folo");
     patch_safetensors_meta(&dir_b.join("weights/last.folo"), &knob, |map| {
         let mut train: serde_json::Value = serde_json::from_str(&map["folo.train"]).unwrap();
@@ -723,7 +711,6 @@ fn ema_window_resume_and_pc_pema_bit_exact_resume() {
     resume(dir_b.join("weights/last.folo"), data(&ds), train_opts(Some(&dir_b)).0).run().unwrap();
     assert_ckpts_eq(&dir_a.join("weights/last.folo"), &dir_b.join("weights/last.folo"), "ema resume");
 
-    // PC-PEMA bit-exact resume
     let pema_cfg = TrainConfig { batch: 2, nbs: 2, ema_mode: folo_nn::EmaMode::Power, ..micro_config(2) };
     let (pa, pb) = (run_dir("pema-a"), run_dir("pema-b"));
     let (log_p, _) = run_and_assert_resume_bit_exact(pema_cfg.clone(), &data(&ds), &pa, &pb, "pc-pema");
@@ -743,15 +730,16 @@ fn ema_window_resume_and_pc_pema_bit_exact_resume() {
 
 #[test]
 fn mid_epoch_step_checkpointing_and_determinism() {
-    use folo_nn::io::{FileKind, LoadOptions, Purpose, Source};
-    use folo_vision::model::Detector;
-
     let ds = shapes(12, 2, 64);
     let base_cfg = TrainConfig { batch: 2, nbs: 4, ..micro_config(1) };
     let run = |dir: Option<&Path>, interval, ema| {
         let (opts, log) = train_opts(dir);
-        let cfg = TrainConfig { save_every_steps: interval, ema, ..base_cfg.clone() };
-        let mut t = Trainer::new(cfg, data(&ds), opts).unwrap();
+        let mut t = Trainer::new(
+            TrainConfig { save_every_steps: interval, ema, ..base_cfg.clone() },
+            data(&ds),
+            opts,
+        )
+        .unwrap();
         assert_eq!((t.batches_per_epoch(), t.accumulate()), (6, 2));
         let sum = t.run().unwrap();
         assert_eq!((sum.status, sum.epochs_completed, t.schedule().step()), (RunStatus::Completed, 1, 3));
@@ -760,13 +748,13 @@ fn mid_epoch_step_checkpointing_and_determinism() {
     let (dir_on, dir_off) = (run_dir("step-ckpt-on"), run_dir("step-ckpt-off"));
     let (log_on, log_off) =
         (run(Some(&dir_on), 2, base_cfg.ema), run(Some(&dir_off), base_cfg.save_every_steps, base_cfg.ema));
-
     assert!(
         !dir_off.join("weights/step.folo").exists()
             && !log_messages(&log_off).iter().any(|m| m.contains("saved weights/step.folo"))
     );
+
     let progress = |log: &EventLog| {
-        let messages: Vec<_> = log
+        let msgs: Vec<_> = log
             .lock()
             .unwrap()
             .iter()
@@ -777,16 +765,15 @@ fn mid_epoch_step_checkpointing_and_determinism() {
                 _ => None,
             })
             .collect();
-        assert_eq!(messages.len(), 1, "logs: {:?}", log_messages(log));
+        assert_eq!(msgs.len(), 1);
         for needle in ["epoch 1 batch 4/6 step 2:", "loss box ", " cls ", " dfl ", "lr ", "img/s"] {
-            assert!(messages[0].contains(needle), "missing {needle:?} in {:?}", messages[0]);
+            assert!(msgs[0].contains(needle));
         }
-        messages[0].contains("saved weights/step.folo")
+        msgs[0].contains("saved weights/step.folo")
     };
-    assert!(progress(&log_on), "step 2 did not report saving weights");
+    assert!(progress(&log_on));
 
     let step_path = dir_on.join("weights/step.folo");
-    assert!(step_path.is_file());
     let sf = ModelFile::open(&step_path).unwrap();
     assert!(
         sf.metadata().kind == FileKind::Weights
@@ -796,9 +783,13 @@ fn mid_epoch_step_checkpointing_and_determinism() {
             && sf.names(Namespace::Sched).is_empty()
     );
     let meta = sf.metadata();
-    for (key, value) in [("folo.epoch", "1"), (folo_vision::train::STEP_KEY, "2")] {
-        assert_eq!(meta.extra.get(key).map(String::as_str), Some(value), "{key}");
-    }
+    assert_eq!(
+        (
+            meta.extra.get("folo.epoch").map(String::as_str),
+            meta.extra.get(folo_vision::train::STEP_KEY).map(String::as_str)
+        ),
+        (Some("1"), Some("2"))
+    );
     let want_cls = ["circle".to_string(), "square".to_string()];
     assert_eq!(
         (meta.classes.as_slice(), Detector::open(&step_path).unwrap().classes()),
@@ -809,10 +800,12 @@ fn mid_epoch_step_checkpointing_and_determinism() {
     assert_eq!((rep_inf.source, rep_tr.source), (Source::Ema, Source::Model));
     det_tr.as_v1().unwrap().load(&sf, LoadOptions::strict(Purpose::Inference)).unwrap();
 
-    let xfer_opts = TrainOptions { weights: Some(step_path.clone()), ..train_opts(None).0 };
-    let _xfer =
-        Trainer::new(TrainConfig { transfer_load_ema: true, ..base_cfg.clone() }, data(&ds), xfer_opts)
-            .unwrap();
+    let _xfer = Trainer::new(
+        TrainConfig { transfer_load_ema: true, ..base_cfg.clone() },
+        data(&ds),
+        TrainOptions { weights: Some(step_path.clone()), ..train_opts(None).0 },
+    )
+    .unwrap();
     assert_eq!(
         Detector::new(&sf.metadata().config).unwrap().transfer_from_with_ema(&sf, true).unwrap().source,
         Source::Ema
@@ -824,6 +817,7 @@ fn mid_epoch_step_checkpointing_and_determinism() {
             .code(),
         "invalid_config"
     );
+
     let (last_on, last_off) = (dir_on.join("weights/last.folo"), dir_off.join("weights/last.folo"));
     assert_eq!(ModelFile::open(&last_on).unwrap().checkpoint().unwrap().sched.step, 3);
     let (ep_on, ep_off) = (&epochs_of(&log_on)[0], &epochs_of(&log_off)[0]);
@@ -835,12 +829,10 @@ fn mid_epoch_step_checkpointing_and_determinism() {
     let dir_last = run_dir("step-ckpt-last-batch");
     run(Some(&dir_last), 3, base_cfg.ema);
     assert!(!dir_last.join("weights/step.folo").exists());
-
     let dir_no_ema = run_dir("step-ckpt-no-ema");
     run(Some(&dir_no_ema), 2, false);
     let nf = ModelFile::open(dir_no_ema.join("weights/step.folo")).unwrap();
     assert!(nf.metadata().kind == FileKind::Weights && !nf.has_ema());
     Detector::open(dir_no_ema.join("weights/step.folo")).unwrap();
-
-    assert!(!progress(&run(None, 2, base_cfg.ema)), "unexpected save without a run directory");
+    assert!(!progress(&run(None, 2, base_cfg.ema)));
 }

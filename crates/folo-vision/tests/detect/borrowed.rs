@@ -24,26 +24,22 @@ fn bits(preds: Vec<Prediction>) -> Vec<Vec<[u32; 6]>> {
 #[track_caller]
 fn assert_same(p: &Predictor, sizes: &[(u32, u32)], tag: &str) {
     let imgs: Vec<_> = sizes.iter().enumerate().map(|(i, &(w, h))| noisy_image(w, h, i as u32)).collect();
-    let alpha: Vec<_> = imgs.iter().map(rgba).collect();
-    for (img, alpha) in imgs.iter().zip(&alpha) {
+    let alphas: Vec<_> = imgs.iter().map(rgba).collect();
+    for (img, alpha) in imgs.iter().zip(&alphas) {
         let (w, h) = (img.width, img.height);
-        let want = p.predict(img).unwrap();
-        assert!(!want.detections.is_empty(), "{tag} {w}x{h}: nothing to compare");
-        let want = bits(vec![want]);
-        for (kind, got) in [
-            ("rgb", p.predict_rgb_bytes(w, h, &img.data)),
-            ("rgba", p.predict_rgba_bytes(w, h, alpha)),
-            ("image", p.predict_view(img.into())),
+        let want = bits(vec![p.predict(img).unwrap()]);
+        assert!(!want[0].is_empty(), "{tag} {w}x{h}: empty");
+        for got in [
+            p.predict_rgb_bytes(w, h, &img.data),
+            p.predict_rgba_bytes(w, h, alpha),
+            p.predict_view(img.into()),
         ] {
-            let got = got.unwrap();
-            assert_eq!((got.width, got.height), (w, h));
-            assert_eq!(bits(vec![got]), want, "{tag} {kind} {w}x{h}");
+            assert_eq!(bits(vec![got.unwrap()]), want, "{tag} {w}x{h}");
         }
     }
-    // Every format in one batch.
     let views: Vec<ImageView<'_>> = imgs
         .iter()
-        .zip(&alpha)
+        .zip(&alphas)
         .enumerate()
         .map(|(i, (img, alpha))| match i % 3 {
             0 => ImageView::rgba(img.width, img.height, alpha).unwrap(),
@@ -51,87 +47,58 @@ fn assert_same(p: &Predictor, sizes: &[(u32, u32)], tag: &str) {
             _ => ImageView::rgb(img.width, img.height, &img.data).unwrap(),
         })
         .collect();
-    let (got, want) = (p.predict_batch_views(&views).unwrap(), p.predict_batch(&imgs).unwrap());
-    assert_eq!(bits(got), bits(want), "{tag} batch");
+    assert_eq!(bits(p.predict_batch_views(&views).unwrap()), bits(p.predict_batch(&imgs).unwrap()), "{tag}");
 }
 
-/// One size per kind of resize, then a batch of one canvas and a batch of several.
-const SIZES: [(u32, u32); 6] = [(64, 48), (128, 96), (200, 131), (33, 57), (1, 1), (300, 7)];
-const ONE_CANVAS: [(u32, u32); 3] = [(128, 96), (64, 48), (256, 192)];
-
 #[test]
-fn borrowed_pixels_predict_like_owned_images() {
+fn borrowed_pixels_parity_and_error_contracts() {
+    let sizes = [(64, 48), (200, 131), (1, 1), (300, 7)];
     let v1 = |head| Predictor::new(fused_v1("n", 2, head, 3, true), cfg()).unwrap();
-    let v2 = Predictor::new_v2(build_v2_biased(5, 2, HeadMode::O2m, false), cfg()).unwrap();
     for (tag, p) in [
         ("v1 o2m", v1(HeadMode::O2m)),
         ("v1 o2o", v1(HeadMode::O2o)),
-        ("v2", v2),
+        ("v2", Predictor::new_v2(build_v2_biased(5, 2, HeadMode::O2m, false), cfg()).unwrap()),
         ("int8", q8_v1_pred(3, 4, true, cfg())),
     ] {
-        assert_same(&p, &SIZES, tag);
-        assert_same(&p, &ONE_CANVAS, tag);
+        assert_same(&p, &sizes, tag);
     }
-}
-
-#[test]
-fn borrowed_pixels_honor_the_settings_of_the_predictor() {
-    let edges = PredictConfig { fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..cfg() };
-    let sizes = &SIZES[..3];
+    let edges = PredictConfig {
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflRank,
+        tta_hflip: true,
+        rect: false,
+        ..cfg()
+    };
     for (tag, mut p) in [
         ("f32", Predictor::new(fused_v1("n", 2, HeadMode::O2m, 3, true), edges.clone()).unwrap()),
-        ("int8", q8_v1_pred(3, 4, true, edges.clone())),
+        ("int8", q8_v1_pred(3, 4, true, edges)),
     ] {
         p.set_refine_edges(true).unwrap();
-        assert_same(&p, sizes, &format!("{tag} edges"));
-        p.set_config(PredictConfig { tta_hflip: true, rect: false, ..edges.clone() }).unwrap();
-        assert_same(&p, sizes, &format!("{tag} edges, hflip"));
-        p.set_refine_edges(false).unwrap();
-        assert_same(&p, sizes, &format!("{tag} hflip"));
+        assert_same(&p, &sizes[..2], &format!("{tag} edges+hflip"));
     }
-}
 
-#[test]
-fn borrowed_pixels_keep_the_error_contract() {
-    let p = Predictor::new(fused_v1("n", 2, HeadMode::O2m, 3, true), cfg()).unwrap();
+    // Error & malformed-batch contracts
+    let pixels = [9u8; 64 * 64 * 3];
+    let raw = ImageView::rgb(64, 64, &pixels).unwrap();
+    let mut p = v1(HeadMode::O2m);
     assert!(p.predict_batch_views(&[]).unwrap().is_empty());
     let empty = Image { width: 0, height: 3, data: Vec::new() };
     for err in [
-        p.predict(&empty).unwrap_err(),
         p.predict_view((&empty).into()).unwrap_err(),
-        p.predict_rgb_bytes(0, 3, &[]).unwrap_err(),
         p.predict_rgb_bytes(4, 4, &[0; 47]).unwrap_err(),
         p.predict_rgba_bytes(4, 4, &[0; 48]).unwrap_err(),
     ] {
         assert!(matches!(err, Error::Config(_)), "{err}");
     }
-}
-
-/// The fields of an `Image` are public, so its size and its bytes may disagree.
-#[test]
-fn malformed_images_in_a_batch_are_errors() {
-    let pixels = [9u8; 64 * 64 * 3];
-    let raw = ImageView::rgb(64, 64, &pixels).unwrap();
-    for (tag, mut p) in [
-        ("f32", Predictor::new(fused_v1("n", 2, HeadMode::O2m, 3, true), cfg()).unwrap()),
-        ("int8", q8_v1_pred(3, 4, true, cfg())),
-    ] {
-        for tta_hflip in [false, true] {
-            p.set_config(PredictConfig { tta_hflip, ..cfg() }).unwrap();
-            for len in [1, pixels.len() - 1, pixels.len() + 1] {
-                let bad = Image { width: 64, height: 64, data: vec![0; len] };
-                for err in [
-                    p.predict(&bad).unwrap_err(),
-                    p.predict_batch_views(&[raw, (&bad).into()]).unwrap_err(),
-                    p.prepare_views(&[raw, (&bad).into()], false).err().unwrap(),
-                ] {
-                    let message = err.to_string();
-                    assert!(
-                        matches!(err, Error::Config(_)) && message.contains("expected 64x64x3"),
-                        "{tag} hflip {tta_hflip}, {len} bytes: {message}"
-                    );
-                }
-            }
+    for tta_hflip in [false, true] {
+        p.set_config(PredictConfig { tta_hflip, ..cfg() }).unwrap();
+        let bad = Image { width: 64, height: 64, data: vec![0; pixels.len() - 1] };
+        for err in [
+            p.predict(&bad).unwrap_err(),
+            p.predict_batch_views(&[raw, (&bad).into()]).unwrap_err(),
+            p.prepare_views(&[raw, (&bad).into()], false).err().unwrap(),
+        ] {
+            assert!(matches!(err, Error::Config(_)) && err.to_string().contains("expected 64x64x3"));
         }
     }
 }

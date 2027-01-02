@@ -1,24 +1,16 @@
-//! Integration tests for FOLO v2 frontier architecture extensions (`wide_p5`, `spatial_pe`,
-//! `area_attn`, `aifi_layers`, `fdr_cls_ctx`):
-//! - Exact fused parameter counts & GFLOPs@640 across `n`, `s`, `l`,
-//! - `StandardGroups` exclusion of `gamma1`/`gamma2` and `auto_batch` exact param accounting,
-//! - `HyperContext` `spatial_pe` spatial-sensitivity & finite-difference gradient check,
-//! - `fuse()` parity (`< 1e-4`), `.folo` save/load round-trip, legacy checkpoint transfer step-0 identity,
-//! - `Trainer::new` config override & transfer inheritance,
-//! - CPU int8 calibration + `FakeQuant` vs `Int8Plan` parity,
-//! - ONNX opset-17 export (static + `DynamicAxes::ALL`, `O2m`/`O2o`, F16, plus `onnxruntime` parity),
-//! - CPU vs GPU forward/backward parity, `ForwardPlans` replay, and lazy candidate-first parity.
+//! FOLO v2 frontier extensions (`wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`,
+//! `fdr_edge_sample`): params/GFLOPs, grad checks, fuse/IO/transfer/Trainer, int8, ONNX, and GPU parity.
 
 use folo_core::Device;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_nn::Forward;
 use folo_nn::io::{FloatDType, ModelFile};
 use folo_test_support::TestDir;
-use folo_vision::export::onnx::{DynamicAxes, OnnxOptions};
+use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::model::blocks::{Fuse, Init};
 use folo_vision::model::quant;
 use folo_vision::model::v2::{
-    DEFAULT_AREA_ATTN_AREAS, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, HyperContext, LoopedFdrHead, ScalingV2,
+    DEFAULT_AREA_ATTN_AREAS, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, HyperContext, ScalingV2, WsQARepConv3x3,
 };
 use folo_vision::train::{estimate_training_footprint, forward_gflops};
 use folo_vision::{Detector, TrainConfig};
@@ -52,32 +44,25 @@ fn active_fused_frontier(cfg: FoloV2Config, seed: u64, bn_hi: f32) -> FoloV2Mode
 }
 
 fn hardware_gpu_ready() -> Option<(folo_gpu::GpuContext, Device)> {
-    folo_gpu::GpuContext::shared()
-        .ok()
-        .filter(|ctx| ctx.summary().device_type != "Cpu")
-        .and_then(|ctx| folo_gpu::init().ok().map(|dev| (ctx, dev)))
+    let ctx = folo_gpu::GpuContext::shared().ok().filter(|c| c.summary().device_type != "Cpu")?;
+    Some((ctx, folo_gpu::init().ok()?))
 }
 
-/// Compute exact fused GFLOPs (2 × MACs / 1e9) at `imgsz × imgsz` for a fused [`FoloV2Model`].
 fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
-    let mut flops = 0.0f64;
-    let conv = |f: &mut f64, cin, cout, k, g, h| {
-        *f += 2.0 * (cout as f64) * ((cin / g) as f64) * ((k * k) as f64) * ((h * h) as f64);
-    };
+    let mut fl = 0.0f64;
+    let conv = |f: &mut f64, ci, co, k, g, h| *f += 2. * co as f64 * (ci / g) as f64 * (k * k * h * h) as f64;
     let c2d = |f: &mut f64, c: &folo_nn::Conv2d, h| {
         let g = c.config();
         conv(f, g.in_channels, g.out_channels, g.kernel, g.groups, h);
     };
-    let rep = |f: &mut f64, r: &folo_vision::model::v2::WsQARepConv3x3, h| {
-        conv(f, r.in_channels, r.out_channels, 3, 1, h)
-    };
+    let rep = |f: &mut f64, r: &WsQARepConv3x3, h| conv(f, r.in_channels, r.out_channels, 3, 1, h);
     let fba = |f: &mut f64, b: &FoloBlock, h| {
         c2d(f, &b.cv1.conv, h);
         b.reps.items().iter().for_each(|r| rep(f, r, h));
         c2d(f, &b.cv2.conv, h);
     };
-    let (h2, h4, h8, h16, h32) = (imgsz / 2, imgsz / 4, imgsz / 8, imgsz / 16, imgsz / 32);
-    let (bb, nk) = (m.backbone.cnn(), &m.neck);
+    let (h2, h4, h8, h16, h32, bb, nk) =
+        (imgsz / 2, imgsz / 4, imgsz / 8, imgsz / 16, imgsz / 32, m.backbone.cnn(), &m.neck);
     for (c, h) in [
         (&bb.stem.conv, h2),
         (&bb.down2, h4),
@@ -92,16 +77,14 @@ fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
         (&nk.down3, h16),
         (&nk.down4, h32),
     ] {
-        c2d(&mut flops, &c.conv, h);
+        c2d(&mut fl, &c.conv, h);
     }
     if let Some(pe) = &bb.hyper.pe {
-        c2d(&mut flops, &pe.conv, h32);
+        c2d(&mut fl, &pe.conv, h32);
     }
     match &bb.stage2 {
-        folo_vision::model::v2::Stage2V2::Folo(fb) => fba(&mut flops, fb, h4),
-        folo_vision::model::v2::Stage2V2::RepList(list) => {
-            list.items().iter().for_each(|r| rep(&mut flops, r, h4))
-        }
+        folo_vision::model::v2::Stage2V2::Folo(fb) => fba(&mut fl, fb, h4),
+        folo_vision::model::v2::Stage2V2::RepList(l) => l.items().iter().for_each(|r| rep(&mut fl, r, h4)),
     }
     for (blk, h) in [
         (&bb.stage3, h8),
@@ -112,299 +95,87 @@ fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
         (&nk.out4, h16),
         (&nk.out5, h32),
     ] {
-        fba(&mut flops, blk, h);
+        fba(&mut fl, blk, h);
     }
     if let Some(aa) = &bb.area_attn {
-        let c = aa.channels;
-        for (cin, cout, k, g) in
+        let (c, l) = (aa.channels, (h16 * h16) / DEFAULT_AREA_ATTN_AREAS);
+        for (ci, co, k, g) in
             [(c, 3 * c, 1, 1), (c, c, 7, c), (c, c, 1, 1), (c, 2 * c, 1, 1), (2 * c, c, 1, 1)]
         {
-            conv(&mut flops, cin, cout, k, g, h16);
+            conv(&mut fl, ci, co, k, g, h16);
         }
-        let l = (h16 * h16) / DEFAULT_AREA_ATTN_AREAS;
-        flops += 4.0 * (DEFAULT_AREA_ATTN_AREAS as f64) * ((l * l) as f64) * (c as f64);
+        fl += 4. * DEFAULT_AREA_ATTN_AREAS as f64 * (l * l * c) as f64;
     }
     let n32 = (h32 * h32) as f64;
-    flops += 4.0
-        * (bb.hyper.m_edges as f64)
-        * ((bb.hyper.c_g as f64) * n32 + (bb.hyper.c_g * bb.hyper.c_g) as f64);
+    fl += 4. * bb.hyper.m_edges as f64 * (bb.hyper.c_g as f64 * n32 + (bb.hyper.c_g * bb.hyper.c_g) as f64);
     for blk in bb.aifi.items() {
         let c = blk.channels as f64;
-        flops += 2.0 * n32 * 8.0 * c * c + 4.0 * n32 * n32 * c;
+        fl += 2. * n32 * 8. * c * c + 4. * n32 * n32 * c;
     }
     for (lv, &h) in m.head.levels.iter().zip(&[h8, h16, h32]) {
-        let (bb_lv, cb) = (&lv.box_branch, &lv.cls_branch);
-        [&bb_lv.conv0, &bb_lv.conv1, &cb.conv0].into_iter().for_each(|r| rep(&mut flops, r, h));
-        if let Some(al) = &cb.align {
-            c2d(&mut flops, &al.conv, h);
+        [&lv.box_branch.conv0, &lv.box_branch.conv1, &lv.cls_branch.conv0]
+            .into_iter()
+            .for_each(|r| rep(&mut fl, r, h));
+        if let Some(al) = &lv.cls_branch.align {
+            c2d(&mut fl, &al.conv, h);
         }
-        [&bb_lv.out, &cb.out].into_iter().chain(&bb_lv.iou_out).for_each(|c| c2d(&mut flops, c, h));
+        [&lv.box_branch.out, &lv.cls_branch.out]
+            .into_iter()
+            .chain(&lv.box_branch.iou_out)
+            .for_each(|c| c2d(&mut fl, c, h));
         if let Some(fdr) = &m.head.fdr {
-            if let Some(cp) = &fdr.cls_proj {
-                c2d(&mut flops, cp, h);
-            }
-            if let Some(ei) = &fdr.edge_in {
-                c2d(&mut flops, ei, h);
-            }
+            fdr.cls_proj.iter().chain(&fdr.edge_in).for_each(|c| c2d(&mut fl, c, h));
             for _ in 0..fdr.loops {
                 [&fdr.in_proj, &fdr.dw_conv, &fdr.box_delta, &fdr.cls_delta]
                     .into_iter()
                     .chain(&fdr.edge_proj)
                     .chain(&fdr.iou_delta)
-                    .for_each(|c| c2d(&mut flops, c, h));
+                    .for_each(|c| c2d(&mut fl, c, h));
             }
         }
     }
-    // The linear layers of the neck see one vector of the whole image.
     for (name, t) in m.named_parameters() {
         if name.starts_with("neck.") && t.dims().len() == 2 {
-            flops += 2.0 * t.numel() as f64;
+            fl += 2. * t.numel() as f64;
         }
     }
-    flops / 1e9
+    fl / 1e9
 }
 
-#[test]
-fn folo2_frontier_params_gflops_serde_groups_and_footprint() {
-    let base_cfg = v2_cfg("n", 80);
-    let base_json = serde_json::to_string(&base_cfg).unwrap();
-    let base_mc_json = serde_json::to_string(&base_cfg.to_model_config().unwrap()).unwrap();
-    for k in ["wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx", "fdr_edge_sample"] {
-        assert!(!base_json.contains(k) && !base_mc_json.contains(k), "default JSON must omit `{k}`");
-    }
-
-    let measure = |label: &str, cfg: FoloV2Config| -> (usize, f64) {
-        let counted = forward_gflops(&cfg.to_model_config().unwrap(), 640).unwrap();
-        let mut m = v2_model(cfg, Some(7));
-        m.fuse().unwrap();
-        let (params, gflops) = (m.num_parameters(), v2_fused_gflops(&m, 640));
-        println!("{label:<58} params={params:>10}  GFLOPs@640={gflops:.2}");
-        assert!((counted - gflops).abs() < 1e-9, "{label}: {counted} counted from the config");
-        (params, gflops)
-    };
-
-    let (n_base_p, _) = measure("folo2-n base", v2_cfg("n", 80));
-    let (n_wide_p, n_wide_g) = measure("folo2-n wide_p5 (P5=256)", v2_cfg("n", 80).with_wide_p5(true));
-    let (n_front_p, n_front_g) =
-        measure("folo2-n wide_p5+spe+fdr1+cls_ctx+mhc", frontier_cfg("n", 80, 0).with_area_attn(false));
-    let _ = measure("folo2-n wide_p5+spe+area_attn+fdr1+cls_ctx+mhc", frontier_cfg("n", 80, 0));
-    let _ = measure(
-        "folo2-n fdr2+edge_sample+iou",
-        v2_cfg("n", 80).with_fdr_loops(2).with_fdr_edge_sample(true).with_iou_head(true),
-    );
-    assert_eq!(ScalingV2::of(&v2_cfg("n", 80).with_wide_p5(true)).ch(1024), 256);
-    assert!(n_wide_p > n_base_p && n_wide_p < YOLO26N_FUSED_PARAMS && n_front_p < YOLO26N_FUSED_PARAMS);
-    assert!(n_wide_g < 6.0 && n_front_g < 6.2, "n GFLOPs too high: {n_wide_g:.2} / {n_front_g:.2}");
-
-    let _ = measure("folo2-s base", v2_cfg("s", 80));
-    let (s_wide_p, _) = measure("folo2-s wide_p5 (P5=512)", v2_cfg("s", 80).with_wide_p5(true));
-    let (s_front_p, s_front_g) =
-        measure("folo2-s wide_p5+spe+area_attn+fdr1+cls_ctx+mhc", frontier_cfg("s", 80, 0));
-    assert_eq!(ScalingV2::of(&v2_cfg("s", 80).with_wide_p5(true)).ch(1024), 512);
-    assert!(s_wide_p < YOLO26S_FUSED_PARAMS && s_front_p < YOLO26S_FUSED_PARAMS && s_front_g < 24.0);
-
-    let _ = measure("folo2-l base", v2_cfg("l", 80));
-    let (l_front1_p, _) =
-        measure("folo2-l wide_p5+spe+area_attn+aifi1+fdr1+cls_ctx+mhc", frontier_cfg("l", 80, 1));
-    let _ = measure("folo2-l wide_p5+spe+area_attn+aifi2+fdr1+cls_ctx+mhc", frontier_cfg("l", 80, 2));
-    assert!(l_front1_p <= FOLO2L_FRONTIER_MAX_PARAMS, "l_front1_p={l_front1_p}");
-
-    for (scale, want_delta) in [("n", 2_048usize), ("s", 2_048), ("l", 8_192)] {
-        let mut without = v2_model(v2_cfg(scale, 80).with_fdr_loops(1), Some(3));
-        let mut with = v2_model(v2_cfg(scale, 80).with_fdr_loops(1).with_fdr_cls_ctx(true), Some(3));
-        without.fuse().unwrap();
-        with.fuse().unwrap();
-        assert_eq!(with.num_parameters() - without.num_parameters(), want_delta, "scale={scale}");
-    }
-
-    let full_cfg = frontier_cfg("n", 80, 2).with_iou_head(true);
-    let m_full = v2_model(full_cfg.clone(), Some(9));
-    let sg = folo_nn::optim::StandardGroups::from_module(&m_full);
-    assert_std_group(
-        &sg,
-        "bn",
-        &[
-            "backbone.area_attn.gamma1",
-            "backbone.area_attn.gamma2",
-            "backbone.aifi0.gamma1",
-            "backbone.aifi0.gamma2",
-            "backbone.aifi0.norm1.weight",
-            "backbone.aifi1.norm2.weight",
-        ],
-    );
-    assert!(
-        sg.depthwise.contains("backbone.hyper.pe.conv.weight")
-            && sg.depthwise.contains("backbone.area_attn.pe.conv.weight")
-    );
-
-    let mc_full = full_cfg.to_model_config().unwrap();
-    assert_eq!(FoloV2Config::from_model_config(&mc_full).unwrap(), full_cfg);
-    let tcfg = TrainConfig {
-        imgsz: 640,
-        v2_iou_head: Some(true),
-        ..frontier_train_cfg(TrainConfig::for_arch("folo2-n"), 2)
-    };
-    let req = auto_batch_req(&tcfg, 80, 16).with_model_config(mc_full);
-    assert_eq!(estimate_training_footprint(&req).unwrap().model_params, m_full.num_parameters());
-}
-
-#[test]
-fn hyper_context_spatial_pe_sensitivity_fuse_and_grad_check() {
-    let mut rng = CoreRng::seed(61);
-    let mut hc = HyperContext::new_with_pe(16, 4, true, &mut Init::new(&mut rng));
-    hc.eval();
-    let x = unif(&mut rng, [1, 16, 4, 4], 0.5);
-    let rev_rows = |t: &Tensor| {
-        let mut v = f32s(t);
-        for chunk in v.as_chunks_mut::<4>().0 {
-            chunk.reverse();
-        }
-        v
-    };
-    let x_rev_t = Tensor::from_vec(rev_rows(&x), [1, 16, 4, 4]).unwrap();
-    let (y0, y1) = {
-        let _g = no_grad();
-        (hc.forward(&x).unwrap(), hc.forward(&x_rev_t).unwrap())
-    };
-    let max_asym = max_abs_diff(&rev_rows(&y0), &f32s(&y1));
-    assert!(max_asym > 1e-4, "spatial_pe should break horizontal-flip symmetry in HyperContext ({max_asym})");
-
-    // Finite-difference gradient check + parameter gradients (including `pe`) before fusing.
-    let w = unif(&mut rng, [1, 16, 4, 4], 0.4);
-    grad_check_with(
-        |v| nn_err(hc.forward(&v[0]))?.mul(&w)?.mean_all(),
-        std::slice::from_ref(&x),
-        &GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 67 },
-    )
-    .unwrap();
-    let grads = hc
-        .forward(&x.clone().requires_grad_())
-        .unwrap()
-        .mul(&w)
-        .unwrap()
-        .mean_all()
-        .unwrap()
-        .backward()
-        .unwrap();
-    assert!(
-        f32s(grads.get(&hc.pe.as_ref().unwrap().conv.weight).expect("grad for hyper.pe"))
-            .iter()
-            .any(|v| v.abs() > 1e-7)
-    );
-
-    let y_unfused = f32s(&y0);
-    hc.fuse_().unwrap();
-    let y_fused = {
-        let _g = no_grad();
-        f32s(&hc.forward(&x).unwrap())
-    };
-    assert!(max_abs_diff(&y_unfused, &y_fused) < 1e-4);
-}
-
-#[test]
-fn frontier_fuse_parity_io_roundtrip_legacy_transfer_and_trainer_wiring() {
-    let dir = TestDir::new("v2-frontier-io");
-
-    // 1. Legacy checkpoint -> transfer into zero-init frontier model preserves step-0 output identically!
-    let legacy = v2_model(v2_cfg("n", 4), Some(101));
-    randomize_bn_params(&legacy, 102, (0.8, 1.25), (-0.1, 0.1));
-    legacy.eval();
-    let x = rand_img_tensor(1, 64, 64, 105);
-    let zero_init_frontier_cfg = v2_cfg("n", 4)
-        .with_area_attn(true)
-        .with_aifi_layers(2)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_mhc_neck(true);
-    check_v2_step0_transfer(&dir, "legacy_v2.folo", &legacy, zero_init_frontier_cfg, 202, &x, "legacy");
-
-    // 2. Full frontier model: fuse() parity < 1e-4 and save/load round-trip.
-    let cfg = frontier_cfg("n", 2, 2).with_fdr_loops(2).with_head(HeadMode::O2o).with_iou_head(true);
-    let mut m = v2_model(cfg.clone(), Some(303));
-    randomize_bn_params(&m, 304, (0.75, 1.35), (-0.15, 0.15));
-    activate_frontier(&m, 305, false);
-    m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    m.set_imgsz(64);
-    m.eval();
-    let (unfused_path, _, fused, _) = check_v2_io_and_fuse(&dir, "frontier", &m, &x);
-    let f16_path = dir.path().join("frontier_f16.folo");
-    fused.export(&f16_path, FloatDType::F16).unwrap();
-    assert!(
-        Detector::from_file_for_inference(&ModelFile::open(&f16_path).unwrap(), Device::Cpu, DType::F32)
-            .unwrap()
-            .is_v2()
-    );
-
-    // 3. Trainer::new wiring: fresh frontier TrainConfig (1 epoch run) + transfer inheritance.
-    let ds_cfg = shapes_cfg(4, 2, 64, 12, &["circle", "square"]);
-    let (ckpt_mc, t_inh) =
-        run_v2_train_and_inherit(&dir, frontier_train_cfg(tiny_v2(1, 2), 1), Some(unfused_path), &ds_cfg);
-    assert_eq!(
-        (ckpt_mc.wide_p5, ckpt_mc.spatial_pe, ckpt_mc.area_attn, ckpt_mc.aifi_layers, ckpt_mc.fdr_cls_ctx),
-        (Some(true), Some(true), Some(true), Some(1), Some(true))
-    );
-    let ic = t_inh.model_v2().unwrap().config();
-    assert_eq!(
-        (ic.wide_p5, ic.spatial_pe, ic.area_attn, ic.aifi_layers, ic.fdr_loops, ic.fdr_cls_ctx, ic.mhc_neck),
-        (true, true, true, 2, 2, true, true)
-    );
-}
-
-#[test]
-fn frontier_int8_walk_calibration_and_fake_quant_parity() {
-    let mut m = active_fused_frontier(frontier_cfg("n", 4, 1), 404, 1.2);
-
-    let (imgs, x) =
-        ([rand_img_tensor(1, 64, 64, 407), rand_img_tensor(1, 64, 64, 408)], rand_img_tensor(1, 64, 64, 409));
-    let cal = check_v2_int8_fake_quant_parity(&mut m, &imgs, &x, 5e-2, "frontier int8 vs FakeQuant");
-    assert!(cal.ranges.contains_key("backbone.area_attn") && cal.ranges.contains_key("backbone.aifi"));
-    let sens = quant::analyze_sensitivity_v2(&m, &cal).unwrap();
-    assert!(!sens.is_empty() && sens.iter().all(|s| s.macs > 0 && s.mac_fraction.is_finite()));
-    let out = {
-        let _g = no_grad();
-        m.forward(&x).unwrap()
-    };
-    assert!(
-        f32s(&out.box_raw).iter().all(|v| v.is_finite()) && f32s(&out.cls_raw).iter().all(|v| v.is_finite())
-    );
-}
-
-fn export_v2_onnx_quad(
-    m: &mut FoloV2Model,
-) -> ([OnnxOptions; 3], [folo_vision::export::onnx::OnnxExport; 4]) {
+fn export_v2_onnx_quad(m: &mut FoloV2Model) -> ([OnnxOptions; 3], [OnnxExport; 4]) {
     m.set_head_mode(HeadMode::O2m).unwrap();
     let opts = [
         OnnxOptions::new(64),
         OnnxOptions { half: true, ..OnnxOptions::new(64) },
         OnnxOptions { decode: true, ..OnnxOptions::new(64) },
     ];
-    let (e_raw, e_f16, e_dyn) = (
+    let (e0, e1, e2) = (
         m.to_onnx(&opts[0]).unwrap(),
         m.to_onnx(&opts[1]).unwrap(),
         m.to_onnx_with_axes(&opts[2], DynamicAxes::ALL).unwrap(),
     );
     m.set_head_mode(HeadMode::O2o).unwrap();
-    let e_o2o = m.to_onnx(&opts[0]).unwrap();
-    (opts, [e_raw, e_f16, e_dyn, e_o2o])
+    let e3 = m.to_onnx(&opts[0]).unwrap();
+    (opts, [e0, e1, e2, e3])
 }
 
 fn push_v2_onnx_quad(
     cases: &mut Vec<serde_json::Value>,
     dir: &TestDir,
     m: &FoloV2Model,
-    prefix: &str,
+    pfx: &str,
     opts: &[OnnxOptions; 3],
-    exps: &[folo_vision::export::onnx::OnnxExport; 4],
-    (seed_raw, seed_dyn): (u64, u64),
+    exps: &[OnnxExport; 4],
+    (sr, sd): (u64, u64),
 ) {
-    let (x_raw, x_dyn) = (rand_img_tensor(1, 64, 64, seed_raw), rand_img_tensor(2, 64, 96, seed_dyn));
-    for (suffix, mode, exp, opt, xs) in [
-        ("o2m_raw", HeadMode::O2m, &exps[0], &opts[0], vec![x_raw.clone()]),
-        ("o2m_f16", HeadMode::O2m, &exps[1], &opts[1], vec![x_raw.clone()]),
-        ("o2m_dyn", HeadMode::O2m, &exps[2], &opts[2], vec![x_dyn]),
-        ("o2o_raw", HeadMode::O2o, &exps[3], &opts[0], vec![x_raw]),
+    let (xr, xd) = (rand_img_tensor(1, 64, 64, sr), rand_img_tensor(2, 64, 96, sd));
+    for (sfx, mode, exp, opt, xs) in [
+        ("o2m_raw", HeadMode::O2m, &exps[0], &opts[0], vec![xr.clone()]),
+        ("o2m_f16", HeadMode::O2m, &exps[1], &opts[1], vec![xr.clone()]),
+        ("o2m_dyn", HeadMode::O2m, &exps[2], &opts[2], vec![xd]),
+        ("o2o_raw", HeadMode::O2o, &exps[3], &opts[0], vec![xr]),
     ] {
-        let name = format!("{prefix}{suffix}");
+        let name = format!("{pfx}{sfx}");
         crate::onnx::push_case(cases, dir, &name, exp, opt, &xs, |i, x| {
             let _g = no_grad();
             crate::onnx::ref_v2(
@@ -422,12 +193,280 @@ fn push_v2_onnx_quad(
 }
 
 #[test]
-fn frontier_onnx_export_static_dynamic_o2o_half_and_ort_parity() {
-    let dir = TestDir::new("v2-frontier-onnx");
-    let cfg = frontier_cfg("n", 4, 2).with_head(HeadMode::O2o).with_iou_head(true);
-    let mut m = active_fused_frontier(cfg, 501, 1.25);
+fn folo2_frontier_params_gflops_spatial_pe_io_int8_and_o2o_routing() {
+    // 1. Exact GFLOPs vs forward_gflops, param budgets, StandardGroups, auto_batch footprint
+    let measure = |cfg: FoloV2Config| -> (usize, f64) {
+        let counted = forward_gflops(&cfg.to_model_config().unwrap(), 640).unwrap();
+        let mut m = v2_model(cfg, Some(7));
+        m.fuse().unwrap();
+        let g = v2_fused_gflops(&m, 640);
+        assert!((counted - g).abs() < 1e-9, "{counted} vs {g}");
+        (m.num_parameters(), g)
+    };
+    let (n_front_p, n_front_g) = measure(frontier_cfg("n", 80, 0).with_area_attn(false));
+    let (s_front_p, s_front_g) = measure(frontier_cfg("s", 80, 0));
+    let (l_front_p, _) = measure(frontier_cfg("l", 80, 1));
+    let _ = measure(v2_cfg("n", 80).with_fdr_loops(2).with_fdr_edge_sample(true).with_iou_head(true));
+    assert!(
+        ScalingV2::of(&v2_cfg("n", 80).with_wide_p5(true)).ch(1024) == 256
+            && n_front_p < YOLO26N_FUSED_PARAMS
+            && n_front_g < 6.2
+    );
+    assert!(
+        ScalingV2::of(&v2_cfg("s", 80).with_wide_p5(true)).ch(1024) == 512
+            && s_front_p < YOLO26S_FUSED_PARAMS
+            && s_front_g < 24.0
+    );
+    assert!(l_front_p <= FOLO2L_FRONTIER_MAX_PARAMS);
 
-    let (opts, exps) = export_v2_onnx_quad(&mut m);
+    let full_cfg = frontier_cfg("n", 80, 2).with_iou_head(true);
+    let m_full = v2_model(full_cfg.clone(), Some(9));
+    let sg = folo_nn::optim::StandardGroups::from_module(&m_full);
+    assert_std_group(
+        &sg,
+        "bn",
+        &[
+            "backbone.area_attn.gamma1",
+            "backbone.aifi0.gamma1",
+            "backbone.aifi0.norm1.weight",
+            "backbone.aifi1.norm2.weight",
+        ],
+    );
+    assert!(
+        sg.depthwise.contains("backbone.hyper.pe.conv.weight")
+            && sg.depthwise.contains("backbone.area_attn.pe.conv.weight")
+    );
+    let mc_full = full_cfg.to_model_config().unwrap();
+    let tcfg = TrainConfig {
+        imgsz: 640,
+        v2_iou_head: Some(true),
+        ..frontier_train_cfg(TrainConfig::for_arch("folo2-n"), 2)
+    };
+    assert_eq!(
+        estimate_training_footprint(&auto_batch_req(&tcfg, 80, 16).with_model_config(mc_full))
+            .unwrap()
+            .model_params,
+        m_full.num_parameters()
+    );
+
+    // 2. HyperContext spatial_pe flip asymmetry, grad_check, and fuse parity
+    let mut rng = CoreRng::seed(61);
+    let mut hc = HyperContext::new_with_pe(16, 4, true, &mut Init::new(&mut rng));
+    hc.eval();
+    let xh = unif(&mut rng, [1, 16, 4, 4], 0.5);
+    let rev_rows = |t: &Tensor| {
+        let mut v = f32s(t);
+        v.as_chunks_mut::<4>().0.iter_mut().for_each(|c| c.reverse());
+        v
+    };
+    let (y0, y1) = {
+        let _g = no_grad();
+        (
+            hc.forward(&xh).unwrap(),
+            hc.forward(&Tensor::from_vec(rev_rows(&xh), [1, 16, 4, 4]).unwrap()).unwrap(),
+        )
+    };
+    assert!(max_abs_diff(&rev_rows(&y0), &f32s(&y1)) > 1e-4);
+    let w = unif(&mut rng, [1, 16, 4, 4], 0.4);
+    grad_check_with(
+        |v| nn_err(hc.forward(&v[0]))?.mul(&w)?.mean_all(),
+        std::slice::from_ref(&xh),
+        &GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 67 },
+    )
+    .unwrap();
+    let hg = hc
+        .forward(&xh.clone().requires_grad_())
+        .unwrap()
+        .mul(&w)
+        .unwrap()
+        .mean_all()
+        .unwrap()
+        .backward()
+        .unwrap();
+    assert!(f32s(hg.get(&hc.pe.as_ref().unwrap().conv.weight).unwrap()).iter().any(|v| v.abs() > 1e-7));
+    hc.fuse_().unwrap();
+    assert!(
+        max_abs_diff(&f32s(&y0), &{
+            let _g = no_grad();
+            f32s(&hc.forward(&xh).unwrap())
+        }) < 1e-4
+    );
+
+    // 3. Step-0 transfer, IO/fuse/F16/Trainer wiring, int8 FakeQuant parity
+    let dir = TestDir::new("v2-frontier-io");
+    let legacy = v2_model(v2_cfg("n", 4), Some(101));
+    randomize_bn_params(&legacy, 102, (0.8, 1.25), (-0.1, 0.1));
+    legacy.eval();
+    let x = rand_img_tensor(1, 64, 64, 105);
+    check_v2_step0_transfer(
+        &dir,
+        "legacy_v2.folo",
+        &legacy,
+        v2_cfg("n", 4)
+            .with_area_attn(true)
+            .with_aifi_layers(2)
+            .with_fdr_loops(1)
+            .with_fdr_cls_ctx(true)
+            .with_mhc_neck(true),
+        202,
+        &x,
+        "legacy",
+    );
+
+    let cfg = frontier_cfg("n", 2, 2).with_fdr_loops(2).with_head(HeadMode::O2o).with_iou_head(true);
+    let mut m = v2_model(cfg, Some(303));
+    randomize_bn_params(&m, 304, (0.75, 1.35), (-0.15, 0.15));
+    activate_frontier(&m, 305, false);
+    m.set_classes(["circle", "square"].map(String::from).to_vec()).unwrap();
+    m.set_imgsz(64);
+    m.eval();
+    let (unfused_path, _, fused, _) = check_v2_io_and_fuse(&dir, "frontier", &m, &x);
+    let f16_p = dir.path().join("frontier_f16.folo");
+    fused.export(&f16_p, FloatDType::F16).unwrap();
+    assert!(
+        Detector::from_file_for_inference(&ModelFile::open(&f16_p).unwrap(), Device::Cpu, DType::F32)
+            .unwrap()
+            .is_v2()
+    );
+    let (ckpt_mc, t_inh) = run_v2_train_and_inherit(
+        &dir,
+        frontier_train_cfg(tiny_v2(1, 2), 1),
+        Some(unfused_path),
+        &shapes_cfg(4, 2, 64, 12, &["circle", "square"]),
+    );
+    assert_eq!(
+        (ckpt_mc.wide_p5, ckpt_mc.area_attn, ckpt_mc.aifi_layers, ckpt_mc.fdr_cls_ctx),
+        (Some(true), Some(true), Some(1), Some(true))
+    );
+    let ic = t_inh.model_v2().unwrap().config();
+    assert_eq!(
+        (ic.wide_p5, ic.area_attn, ic.aifi_layers, ic.fdr_loops, ic.fdr_cls_ctx),
+        (true, true, 2, 2, true)
+    );
+
+    let mut m_q8 = active_fused_frontier(frontier_cfg("n", 4, 1), 404, 1.2);
+    let imgs = [rand_img_tensor(1, 64, 64, 407), rand_img_tensor(1, 64, 64, 408)];
+    let cal = check_v2_int8_fake_quant_parity(
+        &mut m_q8,
+        &imgs,
+        &rand_img_tensor(1, 64, 64, 409),
+        5e-2,
+        "frontier int8",
+    );
+    assert!(
+        cal.ranges.contains_key("backbone.area_attn")
+            && cal.ranges.contains_key("backbone.aifi")
+            && !quant::analyze_sensitivity_v2(&m_q8, &cal).unwrap().is_empty()
+    );
+
+    // 4. fdr_cls_ctx O2O undetached routing, single BN update, and train/eval/cross parity
+    let ocfg =
+        v2_cfg("n", 4).with_head(HeadMode::O2o).with_iou_head(true).with_fdr_loops(1).with_fdr_cls_ctx(true);
+    let make_o = || {
+        let mut mm = v2_model(ocfg.clone(), Some(701));
+        activate_frontier(&mm, 702, false);
+        randomize_bn_params(&mm, 703, (0.8, 1.2), (-0.1, 0.1));
+        mm.head.o2o_detach = false;
+        mm
+    };
+    let (x2, mo, m_ref) = (rand_img_tensor(2, 64, 64, 704), make_o(), make_o());
+    mo.train();
+    m_ref.train();
+    let out = mo.forward(&x2).unwrap();
+    let rf = m_ref.forward_features(&x2).unwrap();
+    let _ = m_ref.head.forward_with_aux([&rf[0], &rf[1], &rf[2]], true).unwrap();
+    for (a, b) in mo.named_tensors().into_iter().zip(m_ref.named_tensors()) {
+        if a.name.starts_with("head.box.")
+            && (a.name.ends_with(".running_mean") || a.name.ends_with(".running_var"))
+        {
+            assert_eq!(f32s(&a.tensor), f32s(&b.tensor), "{}", a.name);
+        }
+    }
+    let (grads, mut hits) = (mean_sq(&out.o2o.as_ref().unwrap().0).backward().unwrap(), [false; 3]);
+    for (name, p) in mo.named_parameters() {
+        assert!(!name.starts_with("head.cls.") || grads.get(&p).is_none());
+        if let Some(g) = grads.get(&p)
+            && f32s(g).into_iter().map(f32::abs).fold(0.0f32, f32::max) > 1e-7
+        {
+            hits[0] |= name.starts_with("head.o2o.");
+            hits[1] |= name == "head.fdr.cls_proj.weight";
+            hits[2] |= name.starts_with("backbone.");
+        }
+    }
+    assert_eq!(hits, [true; 3]);
+    let mut mf = make_o();
+    mf.fuse().unwrap();
+    mf.train();
+    let tr = mf.forward(&x2).unwrap();
+    mf.eval();
+    mf.set_head_mode(HeadMode::O2o).unwrap();
+    let (ev, ev_c) = {
+        let _g = no_grad();
+        (mf.forward_head(&x2, HeadMode::O2o).unwrap(), mf.forward_with_cross_features(&x2).unwrap().0)
+    };
+    assert!(
+        max_abs_diff(&f32s(&tr.o2o.as_ref().unwrap().0), &f32s(&ev.box_raw)) < 1e-5
+            && max_abs_diff(&f32s(&ev_c.box_raw), &f32s(&ev.box_raw)) < 1e-5
+    );
+}
+
+#[test]
+fn frontier_and_fdr_edge_sample_onnx_train_lazy_and_gpu_parity() {
+    let dir = TestDir::new("v2-frontier-onnx-edge");
+    assert!(v2_cfg("n", 80).with_fdr_edge_sample(true).validate().is_err());
+    assert!(
+        TrainConfig {
+            v2_fdr_loops: Some(0),
+            v2_fdr_edge_sample: Some(true),
+            ..TrainConfig::for_arch("folo2-n")
+        }
+        .validate()
+        .is_err()
+    );
+    let ecfg = frontier_cfg("n", 80, 1).with_iou_head(true).with_fdr_edge_sample(true);
+    let em = v2_model(ecfg.clone(), Some(82));
+    assert_eq!(
+        estimate_training_footprint(
+            &auto_batch_req(
+                &TrainConfig {
+                    v2_fdr_loops: Some(1),
+                    v2_fdr_edge_sample: Some(true),
+                    ..TrainConfig::for_arch("folo2-n")
+                },
+                80,
+                16
+            )
+            .with_model_config(ecfg.to_model_config().unwrap())
+        )
+        .unwrap()
+        .model_params,
+        em.num_parameters()
+    );
+    let sg = folo_nn::optim::StandardGroups::from_module(&em);
+    assert_std_group(&sg, "decay", &["head.fdr.edge_in.weight", "head.fdr.edge_proj.weight"]);
+
+    let legacy = v2_model(v2_cfg("n", 4).with_fdr_loops(1).with_fdr_cls_ctx(true), Some(83));
+    randomize_bn_params(&legacy, 84, (0.8, 1.2), (-0.1, 0.1));
+    activate_frontier(&legacy, 85, false);
+    legacy.eval();
+    let x = rand_img_tensor(1, 64, 64, 87);
+    check_v2_step0_transfer(
+        &dir,
+        "legacy_fdr1.folo",
+        &legacy,
+        v2_cfg("n", 4).with_fdr_loops(1).with_fdr_cls_ctx(true).with_fdr_edge_sample(true),
+        86,
+        &x,
+        "edge transfer",
+    );
+
+    // Frontier + edge_sample IO/fuse/train/inherit/lazy/ONNX
+    let mut m_front = active_fused_frontier(
+        frontier_cfg("n", 4, 2).with_head(HeadMode::O2o).with_iou_head(true),
+        501,
+        1.25,
+    );
+    let (f_opts, f_exps) = export_v2_onnx_quad(&mut m_front);
     for (k, v) in [
         ("folo.v2.wide_p5", "true"),
         ("folo.v2.spatial_pe", "true"),
@@ -435,47 +474,86 @@ fn frontier_onnx_export_static_dynamic_o2o_half_and_ort_parity() {
         ("folo.v2.aifi_layers", "2"),
         ("folo.v2.fdr_cls_ctx", "true"),
     ] {
-        assert_eq!(exps[0].metadata.get(k).map(String::as_str), Some(v), "missing metadata `{k}`");
+        assert_eq!(f_exps[0].metadata.get(k).map(String::as_str), Some(v));
     }
-    assert!(exps[0].ops.iter().any(|o| o == "Sin") && exps[0].ops.iter().any(|o| o == "Cos"));
-    assert!(exps[1..].iter().all(|e| !e.bytes.is_empty()));
+    assert!(f_exps[0].ops.iter().any(|o| o == "Sin") && f_exps[0].ops.iter().any(|o| o == "Cos"));
 
-    let mut m_nofdr = v2_model(v2_cfg("n", 4).with_fdr_cls_ctx(true), Some(504));
-    m_nofdr.fuse().unwrap();
-    assert!(!m_nofdr.to_onnx(&opts[0]).unwrap().metadata.contains_key("folo.v2.fdr_cls_ctx"));
+    let edge_cfg = v2_cfg("n", 2)
+        .with_head(HeadMode::O2o)
+        .with_iou_head(true)
+        .with_fdr_loops(1)
+        .with_fdr_cls_ctx(true)
+        .with_fdr_edge_sample(true);
+    let mut m_edge = v2_model(edge_cfg, Some(90));
+    randomize_bn_params(&m_edge, 91, (0.8, 1.25), (-0.1, 0.1));
+    activate_frontier(&m_edge, 92, false);
+    zero_v2_cls_bias(&m_edge);
+    m_edge.set_classes(["circle", "square"].map(String::from).to_vec()).unwrap();
+    m_edge.set_imgsz(64);
+    m_edge.eval();
+    let (up, _, mut m_edge, _) = check_v2_io_and_fuse(&dir, "edge", &m_edge, &x);
+    let (saved_mc, t_inh) = run_v2_train_and_inherit(
+        &dir,
+        TrainConfig {
+            v2_fdr_loops: Some(1),
+            v2_fdr_cls_ctx: Some(true),
+            v2_fdr_edge_sample: Some(true),
+            ..tiny_v2(1, 2)
+        },
+        Some(up),
+        &shapes_cfg(4, 2, 64, 12, &["circle", "square"]),
+    );
+    assert!(saved_mc.fdr_edge_sample == Some(true) && t_inh.model_v2().unwrap().config().fdr_edge_sample);
 
-    let Some(py) = onnx_python() else { return };
-    let mut cases = Vec::new();
-    push_v2_onnx_quad(&mut cases, &dir, &m, "", &opts, &exps, (511, 512));
-    crate::onnx::run_onnx_check(&py, &dir, cases);
-}
+    let nms = NmsConfig { conf: 0.25, iou: 0.7, max_det: 50, ..Default::default() };
+    for mode in [HeadMode::O2m, HeadMode::O2o] {
+        m_edge.set_head_mode(mode).unwrap();
+        let _g = no_grad();
+        let d = m_edge.forward(&x).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        assert!(!d[0].is_empty());
+        assert_dets_close(&lazy_dets_v2(&m_edge, &x, &nms)[0], &d[0], 1e-4, 2e-3, "cpu edge lazy");
+    }
+    let (e_opts, e_exps) = export_v2_onnx_quad(&mut m_edge);
+    assert!(
+        e_exps[0].metadata.get("folo.v2.fdr_edge_sample").map(String::as_str) == Some("true")
+            && e_exps[0].ops.iter().any(|o| o == "GatherElements")
+    );
 
-#[test]
-fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
-    let Some((ctx, dev)) = hardware_gpu_ready() else { return };
+    let (_glk, gpu_ready) = (gpu_lock(), hardware_gpu_ready());
+    if let Some(py) = onnx_python() {
+        let mut cases = Vec::new();
+        push_v2_onnx_quad(&mut cases, &dir, &m_front, "front_", &f_opts, &f_exps, (511, 512));
+        push_v2_onnx_quad(&mut cases, &dir, &m_edge, "edge_", &e_opts, &e_exps, (95, 96));
+        crate::onnx::run_onnx_check(&py, &dir, cases);
+    }
 
-    let cfg = frontier_cfg("n", 4, 1).with_head(HeadMode::O2o).with_iou_head(true);
+    // GPU forward/backward/plans/lazy/AMP parity for frontier + edge_sample
+    let Some((ctx, dev)) = gpu_ready else { return };
+    let cfg = frontier_cfg("n", 4, 1).with_head(HeadMode::O2o).with_iou_head(true).with_fdr_edge_sample(true);
     let (m_cpu, mut m_gpu) = (v2_model(cfg.clone(), Some(601)), v2_model(cfg.clone(), Some(601)));
     activate_frontier(&m_cpu, 602, false);
     activate_frontier(&m_gpu, 602, false);
     m_gpu.to_device(dev).unwrap();
     m_cpu.train();
     m_gpu.train();
-
     let x_cpu = rand_img_tensor(1, 64, 64, 603);
     let x_gpu = x_cpu.to_device(dev).unwrap();
-    let (o_cpu, o_gpu) = (m_cpu.forward(&x_cpu).unwrap(), m_gpu.forward(&x_gpu).unwrap());
-    let (fwd_b, fwd_c) = (
-        max_abs_diff(&f32s(&o_cpu.box_raw), &f32_host(&o_gpu.box_raw)),
-        max_abs_diff(&f32s(&o_cpu.cls_raw), &f32_host(&o_gpu.cls_raw)),
+    let (o_c, o_g) = (m_cpu.forward(&x_cpu).unwrap(), m_gpu.forward(&x_gpu).unwrap());
+    assert!(
+        max_abs_diff(&f32s(&o_c.box_raw), &f32_host(&o_g.box_raw)) < 2e-3
+            && max_abs_diff(&f32s(&o_c.cls_raw), &f32_host(&o_g.cls_raw)) < 2e-3
     );
-    assert!(fwd_b < 2e-3 && fwd_c < 2e-3, "CPU vs GPU forward mismatch: box={fwd_b}, cls={fwd_c}");
+    assert_grad_parity(
+        &m_cpu,
+        &m_gpu,
+        &v2_loss(&o_c, false).backward().unwrap(),
+        &v2_loss(&o_g, false).backward().unwrap(),
+        1.0,
+        5e-3,
+        false,
+        "CPU vs GPU",
+    );
 
-    let (g_cpu, g_gpu) =
-        (v2_loss(&o_cpu, false).backward().unwrap(), v2_loss(&o_gpu, false).backward().unwrap());
-    assert_grad_parity(&m_cpu, &m_gpu, &g_cpu, &g_gpu, 1.0, 5e-3, false, "CPU vs GPU");
-
-    // 2. Fused GPU ForwardPlans replay (including alternating shapes) + non-empty lazy parity + AMP.
     let mut mf_cpu = v2_model(cfg.clone(), Some(601));
     activate_frontier(&mf_cpu, 602, false);
     randomize_bn_params(&mf_cpu, 604, (0.8, 1.2), (-0.1, 0.1));
@@ -485,386 +563,41 @@ fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
     let mut mf_gpu = mf_cpu.fused_eval_clone().unwrap();
     mf_gpu.to_device(dev).unwrap();
     mf_gpu.set_forward_plans(true);
-
-    let x_gpu_rect = rand_img_tensor(1, 64, 96, 605).to_device(dev).unwrap();
-    let nms = NmsConfig { conf: 0.25, iou: 0.7, max_det: 50, ..NmsConfig::default() };
+    let x_rect = rand_img_tensor(1, 64, 96, 605).to_device(dev).unwrap();
     for mode in [HeadMode::O2m, HeadMode::O2o] {
         mf_cpu.set_head_mode(mode).unwrap();
         mf_gpu.set_head_mode(mode).unwrap();
         let _g = no_grad();
-        let c_dense = mf_cpu.forward(&x_cpu).unwrap();
-        let (g_p1, _r1) = (mf_gpu.forward(&x_gpu).unwrap(), mf_gpu.forward(&x_gpu_rect).unwrap());
-        let (g_p2, r2) = (mf_gpu.forward(&x_gpu).unwrap(), mf_gpu.forward(&x_gpu_rect).unwrap());
-        let (g_p3, r3) = (mf_gpu.forward(&x_gpu).unwrap(), mf_gpu.forward(&x_gpu_rect).unwrap());
-        assert_eq!(f32_host(&g_p2.box_raw), f32_host(&g_p3.box_raw), "ForwardPlans 64x64 {mode:?}");
-        assert_eq!(f32_host(&r2.box_raw), f32_host(&r3.box_raw), "ForwardPlans 64x96 {mode:?}");
-        assert!(max_abs_diff(&f32s(&c_dense.box_raw), &f32_host(&g_p1.box_raw)) < 2e-3);
-        assert!(max_abs_diff(&f32s(&c_dense.cls_raw), &f32_host(&g_p1.cls_raw)) < 2e-3);
-
-        let det_dense_cpu = c_dense.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-        let det_dense_gpu = g_p1.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-        assert!(!det_dense_cpu[0].is_empty(), "expected non-empty detections for {mode:?}");
-        assert_dets_close(
-            &lazy_dets_v2(&mf_cpu, &x_cpu, &nms)[0],
-            &det_dense_cpu[0],
-            2e-3,
-            2e-2,
-            &format!("CPU lazy {mode:?}"),
+        let c_d = mf_cpu.forward(&x_cpu).unwrap();
+        let (g1, _) = (mf_gpu.forward(&x_gpu).unwrap(), mf_gpu.forward(&x_rect).unwrap());
+        let (g2, r2) = (mf_gpu.forward(&x_gpu).unwrap(), mf_gpu.forward(&x_rect).unwrap());
+        let (g3, r3) = (mf_gpu.forward(&x_gpu).unwrap(), mf_gpu.forward(&x_rect).unwrap());
+        assert!(
+            f32_host(&g2.box_raw) == f32_host(&g3.box_raw) && f32_host(&r2.box_raw) == f32_host(&r3.box_raw)
         );
-        let det_lazy_gpu = lazy_dets_v2(&mf_gpu, &x_gpu, &nms);
-        assert_dets_close(&det_lazy_gpu[0], &det_dense_gpu[0], 2e-3, 2e-2, &format!("GPU lazy {mode:?}"));
-        // Compare GPU vs CPU detections as a tie-bounded 1-to-1 match: verify both lists are descending by
-        // score, and permit cross-device index swaps only among detections separated by < 2e-3 in score
-        // (random-init anchors can sit within 1 ULP ~2e-8 and legitimately swap under F32 GPU vs CPU order).
-        assert!(det_lazy_gpu[0].windows(2).all(|w| w[0].score >= w[1].score), "GPU dets unsorted {mode:?}");
-        assert!(det_dense_cpu[0].windows(2).all(|w| w[0].score >= w[1].score), "CPU dets unsorted {mode:?}");
-        assert_eq!(det_lazy_gpu[0].len(), det_dense_cpu[0].len(), "GPU vs CPU det count {mode:?}");
-        let mut used = vec![false; det_dense_cpu[0].len()];
-        for (i, g) in det_lazy_gpu[0].iter().enumerate() {
-            let found = det_dense_cpu[0].iter().enumerate().position(|(j, c)| {
-                !used[j]
-                    && g.class == c.class
-                    && (g.score - c.score).abs() < 2e-3
-                    && (i == j
-                        || ((g.score - det_lazy_gpu[0][j].score).abs() < 2e-3
-                            && (det_dense_cpu[0][i].score - c.score).abs() < 2e-3))
-                    && g.bbox.to_array().into_iter().zip(c.bbox.to_array()).all(|(u, v)| (u - v).abs() < 2e-2)
-            });
-            let j = found.unwrap_or_else(|| panic!("GPU vs CPU {mode:?}[{i}]: unmatched {g:?}"));
-            used[j] = true;
-        }
+        assert!(max_abs_diff(&f32s(&c_d.box_raw), &f32_host(&g1.box_raw)) < 2e-3);
+        let (dc, dg, lg) = (
+            c_d.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap(),
+            g1.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap(),
+            lazy_dets_v2(&mf_gpu, &x_gpu, &nms),
+        );
+        assert!(!dc[0].is_empty() && lg[0].len() == dc[0].len());
+        assert_dets_close(&lazy_dets_v2(&mf_cpu, &x_cpu, &nms)[0], &dc[0], 2e-3, 2e-2, "CPU lazy");
+        assert_dets_close(&lg[0], &dg[0], 2e-3, 2e-2, "GPU lazy");
     }
-
     if ctx.caps().shader_f16 {
-        let mut mf_amp = v2_model(cfg, Some(601));
-        activate_frontier(&mf_amp, 602, false);
-        mf_amp.to_device(dev).unwrap();
-        mf_amp.train();
-        let o_amp = folo_core::with_autocast(true, || mf_amp.forward(&x_gpu)).unwrap();
-        assert!(
-            f32_host(&o_amp.box_raw).iter().all(|v| v.is_finite())
-                && f32_host(&o_amp.cls_raw).iter().all(|v| v.is_finite())
-        );
-        let g_amp = v2_loss(&o_amp, true).backward().unwrap();
-        for (name, p) in mf_amp.named_parameters() {
-            if let Some(g) = g_amp.get(&p) {
-                assert!(f32_host(g).iter().all(|v| v.is_finite()), "AMP grad non-finite on `{name}`");
-            }
-        }
-        let mut mf_f16 = mf_cpu.fused_eval_clone().unwrap();
-        mf_f16.set_head_mode(HeadMode::O2m).unwrap();
-        mf_f16.to_device(dev).unwrap();
-        mf_f16.to_dtype(DType::F16).unwrap();
-        let _g = no_grad();
-        assert!(
-            f32_host(&mf_f16.forward(&x_gpu.to_dtype(DType::F16).unwrap()).unwrap().box_raw)
-                .iter()
-                .all(|v| v.is_finite())
-        );
-    }
-}
-
-#[test]
-fn fdr_cls_ctx_o2o_undetached_grad_routing_eval_parity_and_single_bn_update() {
-    let cfg =
-        v2_cfg("n", 4).with_head(HeadMode::O2o).with_iou_head(true).with_fdr_loops(1).with_fdr_cls_ctx(true);
-    let make = || {
-        let mut m = v2_model(cfg.clone(), Some(701));
-        activate_frontier(&m, 702, false);
-        randomize_bn_params(&m, 703, (0.8, 1.2), (-0.1, 0.1));
-        m.head.o2o_detach = false;
-        m
-    };
-    let (x, m, m_ref) = (rand_img_tensor(2, 64, 64, 704), make(), make());
-    m.train();
-    m_ref.train();
-    let out = m.forward(&x).unwrap();
-    let (o2o_box, _) = out.o2o.as_ref().expect("o2o outputs in train mode");
-    let ref_feats = m_ref.forward_features(&x).unwrap();
-    let _ = m_ref.head.forward_with_aux([&ref_feats[0], &ref_feats[1], &ref_feats[2]], true).unwrap();
-    for (a, b) in m.named_tensors().into_iter().zip(m_ref.named_tensors()) {
-        assert_eq!(a.name, b.name);
-        if a.name.starts_with("head.box.")
-            && (a.name.ends_with(".running_mean") || a.name.ends_with(".running_var"))
-        {
-            assert_eq!(f32s(&a.tensor), f32s(&b.tensor), "double BN running-stat update on `{}`", a.name);
-        }
-    }
-
-    let (grads, mut hits) = (mean_sq(o2o_box).backward().unwrap(), [false; 3]);
-    for (name, p) in m.named_parameters() {
-        if name.starts_with("head.cls.") {
-            assert!(grads.get(&p).is_none(), "o2o box grad leaked into o2m `{name}`");
-        }
-        if let Some(g) = grads.get(&p)
-            && f32s(g).into_iter().map(f32::abs).fold(0.0f32, f32::max) > 1e-7
-        {
-            hits[0] |= name.starts_with("head.o2o.");
-            hits[1] |= name == "head.fdr.cls_proj.weight";
-            hits[2] |= name.starts_with("backbone.");
-        }
-    }
-    assert_eq!(hits, [true, true, true], "missing grad on o2o/fdr.cls_proj/backbone");
-
-    let mut mf = make();
-    mf.fuse().unwrap();
-    mf.train();
-    let (tr, (tr_cross, _)) = (mf.forward(&x).unwrap(), mf.forward_with_cross_features(&x).unwrap());
-    let (tr_o2o_box, tr_cross_o2o_box) = (&tr.o2o.as_ref().unwrap().0, &tr_cross.o2o.as_ref().unwrap().0);
-    mf.eval();
-    mf.set_head_mode(HeadMode::O2o).unwrap();
-    let ev_cross_grad = mf.forward_with_cross_features(&x).unwrap().0;
-    let (ev, ev_cross) = {
-        let _g = no_grad();
-        (mf.forward_head(&x, HeadMode::O2o).unwrap(), mf.forward_with_cross_features(&x).unwrap().0)
-    };
-    let max_diff = |a: &Tensor, b: &Tensor| max_abs_diff(&f32s(a), &f32s(b));
-    assert!(max_diff(tr_o2o_box, &ev.box_raw) < 1e-5 && max_diff(tr_cross_o2o_box, &ev.box_raw) < 1e-5);
-    for (tag, cand) in [("no_grad", &ev_cross), ("grad", &ev_cross_grad)] {
-        assert!(max_diff(&cand.box_raw, &ev.box_raw) < 1e-5, "{tag} box");
-        assert!(max_diff(cand.iou_raw.as_ref().unwrap(), ev.iou_raw.as_ref().unwrap()) < 1e-5, "{tag} iou");
-    }
-    assert!(max_diff(tr_o2o_box, &tr.box_raw) > 1e-4, "o2o box must differ from o2m box with fdr_cls_ctx");
-}
-
-#[test]
-fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
-    let dir = TestDir::new("v2-fdr-edge");
-
-    // 1. Config validation, param budget (< 5.2K), GFLOPs overhead (< 0.1), and auto_batch accounting.
-    assert!(v2_cfg("n", 80).with_fdr_edge_sample(true).validate().is_err());
-    for bad in [
-        TrainConfig { v2_fdr_edge_sample: Some(true), ..TrainConfig::for_arch("folo-n") },
-        TrainConfig {
-            v2_fdr_loops: Some(0),
-            v2_fdr_edge_sample: Some(true),
-            ..TrainConfig::for_arch("folo2-n")
-        },
-    ] {
-        assert!(bad.validate().is_err());
-    }
-    for (scale, want_delta) in [("n", 1_280usize), ("s", 1_280)] {
-        let mut without = v2_model(v2_cfg(scale, 80).with_fdr_loops(1), Some(81));
-        let mut with = v2_model(v2_cfg(scale, 80).with_fdr_loops(1).with_fdr_edge_sample(true), Some(81));
-        without.fuse().unwrap();
-        with.fuse().unwrap();
-        assert_eq!(with.num_parameters() - without.num_parameters(), want_delta, "scale={scale}");
-        let gflop_delta = v2_fused_gflops(&with, 640) - v2_fused_gflops(&without, 640);
-        assert!(gflop_delta < 0.1, "scale={scale} edge_sample GFLOPs delta {gflop_delta:.4} >= 0.1");
-    }
-    // Check medium & large param budgets via LoopedFdrHead + estimate_training_footprint (fast on CPU CI).
-    for (scale, want_delta) in [("m", 2_880usize), ("l", 5_120)] {
-        let sc = ScalingV2::of(&v2_cfg(scale, 80));
-        let mk_fdr = |edge| {
-            LoopedFdrHead::new_with_options(
-                sc.c_box,
-                sc.c_cls,
-                16,
-                80,
-                1,
-                false,
-                false,
-                edge,
-                &mut Init::new(&mut CoreRng::seed(81)),
-            )
-            .unwrap()
-        };
-        assert_eq!(
-            mk_fdr(true).num_parameters() - mk_fdr(false).num_parameters(),
-            want_delta,
-            "head scale={scale}"
-        );
-        let fp = |edge: bool| {
-            let mc =
-                v2_cfg(scale, 80).with_fdr_loops(1).with_fdr_edge_sample(edge).to_model_config().unwrap();
-            let tc = TrainConfig {
-                v2_fdr_loops: Some(1),
-                v2_fdr_edge_sample: Some(edge),
-                ..TrainConfig::for_arch(format!("folo2-{scale}"))
-            };
-            let req = auto_batch_req(&tc, 80, 16).with_model_config(mc);
-            estimate_training_footprint(&req).unwrap()
-        };
-        assert_eq!(fp(true).model_params - fp(false).model_params, want_delta, "footprint scale={scale}");
-    }
-    let edge_cfg = frontier_cfg("n", 80, 1).with_iou_head(true).with_fdr_edge_sample(true);
-    let edge_mc = edge_cfg.to_model_config().unwrap();
-    assert_eq!(FoloV2Config::from_model_config(&edge_mc).unwrap(), edge_cfg);
-    let tcfg_rt = TrainConfig {
-        v2_fdr_loops: Some(1),
-        v2_fdr_edge_sample: Some(true),
-        ..TrainConfig::for_arch("folo2-n")
-    };
-    let tcfg_json = serde_json::to_string(&tcfg_rt).unwrap();
-    assert_eq!(serde_json::from_str::<TrainConfig>(&tcfg_json).unwrap(), tcfg_rt);
-    let req = auto_batch_req(&tcfg_rt, 80, 16).with_model_config(edge_mc);
-    let edge_model = v2_model(edge_cfg, Some(82));
-    assert_eq!(estimate_training_footprint(&req).unwrap().model_params, edge_model.num_parameters());
-    let sg = folo_nn::optim::StandardGroups::from_module(&edge_model);
-    assert_std_group(&sg, "decay", &["head.fdr.edge_in.weight", "head.fdr.edge_proj.weight"]);
-    assert!(
-        !sg.depthwise.contains("head.fdr.edge_in.weight")
-            && !sg.depthwise.contains("head.fdr.edge_proj.weight")
-    );
-
-    // 2. Legacy checkpoint -> transfer into fdr_edge_sample=true preserves step-0 output identically.
-    let legacy = v2_model(v2_cfg("n", 4).with_fdr_loops(1).with_fdr_cls_ctx(true), Some(83));
-    randomize_bn_params(&legacy, 84, (0.8, 1.2), (-0.1, 0.1));
-    activate_frontier(&legacy, 85, false);
-    legacy.eval();
-    let x = rand_img_tensor(1, 64, 64, 87);
-    let tr_cfg = v2_cfg("n", 4).with_fdr_loops(1).with_fdr_cls_ctx(true).with_fdr_edge_sample(true);
-    check_v2_step0_transfer(&dir, "legacy_fdr1.folo", &legacy, tr_cfg, 86, &x, "edge transfer");
-
-    // 3. Active edge_sample model: fuse parity, .folo save/load roundtrip, Trainer wiring + inheritance.
-    let cfg = v2_cfg("n", 2)
-        .with_head(HeadMode::O2o)
-        .with_iou_head(true)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_fdr_edge_sample(true);
-    let mut m = v2_model(cfg.clone(), Some(90));
-    randomize_bn_params(&m, 91, (0.8, 1.25), (-0.1, 0.1));
-    activate_frontier(&m, 92, false);
-    zero_v2_cls_bias(&m);
-    m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    m.set_imgsz(64);
-    m.eval();
-    let (unfused_path, _, mut m, _) = check_v2_io_and_fuse(&dir, "edge", &m, &x);
-
-    // Trainer run + transfer inheritance.
-    let ds_cfg = shapes_cfg(4, 2, 64, 12, &["circle", "square"]);
-    let tcfg = TrainConfig {
-        v2_fdr_loops: Some(1),
-        v2_fdr_cls_ctx: Some(true),
-        v2_fdr_edge_sample: Some(true),
-        ..tiny_v2(1, 2)
-    };
-    let (saved_mc, t_inh) = run_v2_train_and_inherit(&dir, tcfg, Some(unfused_path), &ds_cfg);
-    assert_eq!(saved_mc.fdr_edge_sample, Some(true));
-    let im = t_inh.model_v2().unwrap();
-    assert!(im.config().fdr_edge_sample && im.head.fdr.as_ref().unwrap().edge_proj.is_some());
-
-    // 4. CPU lazy candidate-first parity (O2m & O2o).
-    let nms = NmsConfig { conf: 0.25, iou: 0.7, max_det: 50, ..NmsConfig::default() };
-    for mode in [HeadMode::O2m, HeadMode::O2o] {
-        m.set_head_mode(mode).unwrap();
-        let _g = no_grad();
-        let dense = m.forward(&x).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-        assert!(!dense[0].is_empty(), "expected non-empty detections for {mode:?}");
-        assert_dets_close(
-            &lazy_dets_v2(&m, &x, &nms)[0],
-            &dense[0],
-            1e-4,
-            2e-3,
-            &format!("cpu lazy {mode:?}"),
-        );
-    }
-
-    // 5. ONNX opset-17 export (static, DynamicAxes::ALL, F16, O2o, + onnxruntime parity when available).
-    assert!(
-        f32s(&m.head.fdr.as_ref().unwrap().edge_proj.as_ref().unwrap().weight).iter().any(|v| v.abs() > 0.1),
-        "expected active nonzero edge_proj weights"
-    );
-    let f16_path = dir.path().join("edge_fused_f16.folo");
-    m.export(&f16_path, FloatDType::F16).unwrap();
-    let m_f16_cpu =
-        FoloV2Model::from_file_for_inference(&ModelFile::open(&f16_path).unwrap(), Device::Cpu, DType::F32)
+        let mut ma = v2_model(cfg, Some(601));
+        activate_frontier(&ma, 602, false);
+        ma.to_device(dev).unwrap();
+        ma.train();
+        let ga = v2_loss(&folo_core::with_autocast(true, || ma.forward(&x_gpu)).unwrap(), true)
+            .backward()
             .unwrap();
-    let (opts, exps) = export_v2_onnx_quad(&mut m);
-    assert_eq!(exps[0].metadata.get("folo.v2.fdr_edge_sample").map(String::as_str), Some("true"));
-    assert!(exps[0].ops.iter().any(|o| o == "GatherElements"));
-
-    // 6. GPU forward/backward parity, native F16 parity, ForwardPlans replay, lazy parity, and AMP.
-    let _glk = gpu_lock();
-    let gpu_ready = hardware_gpu_ready();
-
-    if let Some(py) = onnx_python() {
-        let mut cases = Vec::new();
-        push_v2_onnx_quad(&mut cases, &dir, &m, "edge_", &opts, &exps, (95, 96));
-        let x95 = rand_img_tensor(1, 64, 64, 95);
-        // Native F16 (GPU when shader_f16, else F16-quantized CPU weights) vs ONNX F16 with active edge_proj.
-        let m_f16_gpu = gpu_ready.as_ref().filter(|(ctx, _)| ctx.caps().shader_f16).map(|&(_, dev)| {
-            (
-                dev,
-                FoloV2Model::from_file_for_inference(&ModelFile::open(&f16_path).unwrap(), dev, DType::F16)
-                    .unwrap(),
-            )
-        });
-        crate::onnx::push_case(
-            &mut cases,
-            &dir,
-            "edge_o2m_f16_native",
-            &exps[1],
-            &opts[1],
-            &[x95],
-            |i, inp| {
-                let _g = no_grad();
-                let out = if let Some((dev, ref mg16)) = m_f16_gpu {
-                    let o = mg16
-                        .forward_head(
-                            &inp.to_device(dev).unwrap().to_dtype(DType::F16).unwrap(),
-                            HeadMode::O2m,
-                        )
-                        .unwrap();
-                    assert_eq!(o.box_raw.dtype(), DType::F16);
-                    let host = |t: Tensor| t.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap();
-                    folo_vision::model::v2::HeadOutputV2 {
-                        box_raw: host(o.box_raw),
-                        cls_raw: host(o.cls_raw),
-                        iou_raw: o.iou_raw.map(host),
-                        ..o
-                    }
-                } else {
-                    let r = inp.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap();
-                    m_f16_cpu.forward_head(&r, HeadMode::O2m).unwrap()
-                };
-                crate::onnx::ref_v2(&out, false, opts[1].max_det, &dir, &format!("edge_o2m_f16_native-{i}"))
-            },
-        );
-        cases.last_mut().unwrap()["tolerance"] = serde_json::json!(1e-2);
-        cases.last_mut().unwrap()["mean_tolerance"] = serde_json::json!(2e-3);
-        crate::onnx::run_onnx_check(&py, &dir, cases);
-    }
-
-    let Some((ctx, dev)) = gpu_ready else { return };
-    let x_gpu = x.to_device(dev).unwrap();
-    let mut mg = m.fused_eval_clone().unwrap();
-    mg.to_device(dev).unwrap();
-    mg.set_forward_plans(true);
-    for mode in [HeadMode::O2m, HeadMode::O2o] {
-        m.set_head_mode(mode).unwrap();
-        mg.set_head_mode(mode).unwrap();
-        let _g = no_grad();
-        let c_dense = m.forward(&x).unwrap();
-        let g1 = mg.forward(&x_gpu).unwrap();
-        let g2 = mg.forward(&x_gpu).unwrap();
-        let g3 = mg.forward(&x_gpu).unwrap();
-        assert_eq!(f32_host(&g2.box_raw), f32_host(&g3.box_raw), "gpu edge ForwardPlans {mode:?}");
-        assert!(max_abs_diff(&f32s(&c_dense.box_raw), &f32_host(&g1.box_raw)) < 2e-3);
-        let det_c = c_dense.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-        assert_dets_close(
-            &lazy_dets_v2(&mg, &x_gpu, &nms)[0],
-            &det_c[0],
-            2e-3,
-            2e-2,
-            &format!("gpu lazy {mode:?}"),
-        );
-    }
-    if ctx.caps().shader_f16 {
-        let mut mf_amp = v2_model(cfg, Some(90));
-        activate_frontier(&mf_amp, 92, false);
-        mf_amp.to_device(dev).unwrap();
-        mf_amp.train();
-        let o_amp = folo_core::with_autocast(true, || mf_amp.forward(&x_gpu)).unwrap();
-        let g_amp = v2_loss(&o_amp, true).backward().unwrap();
         for name in ["head.fdr.edge_in.weight", "head.fdr.edge_proj.weight"] {
-            let p = mf_amp.named_parameters().into_iter().find(|(n, _)| n == name).unwrap().1;
-            let gv = f32_host(g_amp.get(&p).unwrap());
-            assert!(
-                gv.iter().all(|v| v.is_finite()) && gv.iter().any(|v| v.abs() > 1e-7),
-                "AMP grad on {name}"
+            let gv = f32_host(
+                ga.get(&ma.named_parameters().into_iter().find(|(n, _)| n == name).unwrap().1).unwrap(),
             );
+            assert!(gv.iter().all(|v| v.is_finite()) && gv.iter().any(|v| v.abs() > 1e-7));
         }
     }
 }

@@ -17,15 +17,10 @@ use folo_gpu::{
 use folo_nn::Module;
 use half::f16;
 
-/// Shared read lock for ordinary tests; `poison_uninit(true)` acquires a write lock via `PoisonGuard`.
-///
-/// Lock order: `TEST_LOCK` (read or write) first, then the device mutex of [`shared_gpu_locked`] or
-/// [`private_coop_ctx`]. The reverse order deadlocks against every test that follows this one.
+/// Lock order: `TEST_LOCK` first, then the device mutex of `shared_gpu_locked` or `private_coop_ctx`.
 pub(crate) static TEST_LOCK: RwLock<()> = RwLock::new(());
 static SHARED_GPU_LOCK: Mutex<()> = Mutex::new(());
 
-/// Panics when no thread holds `TEST_LOCK`, so a device helper called before it fails instead of hanging.
-/// Another test's guard can hide the mistake in a parallel run; running the test alone always shows it.
 #[track_caller]
 fn assert_test_lock_held() {
     assert!(
@@ -72,7 +67,7 @@ impl Drop for PreflightCapGuard {
     }
 }
 
-pub(crate) fn is_usable_adapter(ctx: &GpuContext) -> bool {
+fn is_usable_adapter(ctx: &GpuContext) -> bool {
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
         return false;
@@ -80,7 +75,6 @@ pub(crate) fn is_usable_adapter(ctx: &GpuContext) -> bool {
     true
 }
 
-/// The shared context and its mutex. The caller must already hold `TEST_LOCK`.
 #[track_caller]
 pub(crate) fn shared_gpu_locked() -> Option<(MutexGuard<'static, ()>, GpuContext, Device)> {
     assert_test_lock_held();
@@ -89,11 +83,8 @@ pub(crate) fn shared_gpu_locked() -> Option<(MutexGuard<'static, ()>, GpuContext
     Some((SHARED_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner()), ctx, dev))
 }
 
-// Both registries retain the last context at each ordinal. Reuse slots, never contexts, so
-// registry size follows peak concurrent demand even for nested TC / non-TC / no-F16 fixtures.
 static PRIVATE_SLOTS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
 struct PrivateSlot(usize);
-
 impl PrivateSlot {
     fn acquire() -> Self {
         let mut slots = PRIVATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,24 +96,21 @@ impl PrivateSlot {
             Self(slots.len() - 1)
         }
     }
-
     fn device(&self) -> Device {
         Device::Gpu(10 + self.0)
     }
 }
-
 impl Drop for PrivateSlot {
     fn drop(&mut self) {
         PRIVATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner())[self.0] = false;
     }
 }
 
-/// Keep this guard bound (even as `_ctx`) until the last use of the device and its tensors.
+/// Keep bound until the last use of the device and its tensors.
 pub(crate) struct PrivateContext {
     ctx: GpuContext,
     _slot: PrivateSlot,
 }
-
 impl Deref for PrivateContext {
     type Target = GpuContext;
     fn deref(&self) -> &GpuContext {
@@ -130,8 +118,6 @@ impl Deref for PrivateContext {
     }
 }
 
-/// A context of its own, registered for this test. The caller must already hold `TEST_LOCK`, because caps that other
-/// tests set under its write lock, such as `set_storage_slots_cap`, apply to every context of the process.
 #[track_caller]
 pub(crate) fn private_dev_opts(opts: GpuOptions) -> Option<(Device, PrivateContext)> {
     assert_test_lock_held();
@@ -160,64 +146,50 @@ pub(crate) fn private_no_f16_dev() -> Option<(Device, PrivateContext)> {
 }
 
 #[test]
-fn private_slots_reuse_only_released_ordinals() {
-    // Keep other tests from taking the just-released slot between assertions.
+fn private_slots_and_context_cache_reuse() {
     let _exclusive = TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    // 1. Slot reuse only after release (including panic unwind).
     let first = PrivateSlot::acquire();
     let second = std::thread::spawn(PrivateSlot::acquire).join().unwrap();
     let dev = first.device();
     assert_ne!(dev, second.device());
-    let unwound = std::panic::catch_unwind(move || {
-        let _held = first;
-        std::panic::resume_unwind(Box::new(()));
-    });
-    assert!(unwound.is_err());
-    let replacement = PrivateSlot::acquire();
-    assert_eq!(replacement.device(), dev);
+    assert!(
+        std::panic::catch_unwind(move || {
+            let _held = first;
+            std::panic::resume_unwind(Box::new(()));
+        })
+        .is_err()
+    );
+    let rep = PrivateSlot::acquire();
+    assert_eq!(rep.device(), dev);
     let other = second.device();
     drop(second);
     assert_eq!(PrivateSlot::acquire().device(), other);
-}
+    drop(rep);
 
-#[test]
-fn stale_context_cache_releases_replaced_queue_before_thread_exit() {
-    // Exclude concurrent ForwardPlans cleanup, which temporarily clones all registered contexts.
-    let _exclusive = TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    let Some((dev, ctx)) = private_dev() else { return };
-    let marker = ctx.cached_static_value(0, &[], 1, || Ok::<_, ()>(())).unwrap();
-    let old = std::sync::Arc::downgrade(&marker);
-    drop(marker);
-    std::thread::spawn(move || {
-        // Even a miss used to pin every queue. Initialize the cache before wgpu's
-        // debug lock tracker, which would then be destroyed first on thread exit.
-        assert!(folo_gpu::context_for(Device::Gpu(usize::MAX)).is_none());
-        assert!(folo_gpu::context_for(dev).unwrap().same_device(&ctx));
-        ctx.sync().unwrap();
-        drop(ctx);
-        let (next, _fresh) = private_dev().unwrap();
-        assert_eq!(next, dev);
-        // Do not refresh the stale snapshot before the thread exits.
-        assert!(old.upgrade().is_none());
-    })
-    .join()
-    .unwrap();
-}
-
-#[test]
-fn reused_ordinal_refreshes_backend_and_context() {
-    let _exclusive = TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    // 2. Stale context cache releases replaced queue before thread exit & refreshes backend/context.
     let Some((dev, ctx)) = private_dev() else { return };
     let old_backend = folo_core::backend::backend(dev).unwrap();
     let old_ctx = folo_gpu::context_for(dev).unwrap();
     assert!(old_ctx.same_device(&ctx));
-    drop(ctx);
-
-    let (next, fresh) = private_no_f16_dev().expect("second private device on a usable adapter");
-    assert_eq!(next, dev);
-    assert!(!old_ctx.same_device(&fresh));
-    assert!(folo_gpu::context_for(dev).unwrap().same_device(&fresh));
-    assert!(!std::sync::Arc::ptr_eq(&old_backend, &folo_core::backend::backend(dev).unwrap()));
-    assert!(!folo_core::backend::computes_f16(dev));
+    let marker = ctx.cached_static_value(0, &[], 1, || Ok::<_, ()>(())).unwrap();
+    let old = std::sync::Arc::downgrade(&marker);
+    drop(marker);
+    std::thread::spawn(move || {
+        assert!(folo_gpu::context_for(Device::Gpu(usize::MAX)).is_none());
+        assert!(folo_gpu::context_for(dev).unwrap().same_device(&ctx));
+        ctx.sync().unwrap();
+        drop(ctx);
+        let (next, fresh) = private_no_f16_dev().expect("second private device on a usable adapter");
+        assert_eq!(next, dev);
+        assert!(old.upgrade().is_none());
+        assert!(!old_ctx.same_device(&fresh));
+        assert!(folo_gpu::context_for(dev).unwrap().same_device(&fresh));
+        assert!(!std::sync::Arc::ptr_eq(&old_backend, &folo_core::backend::backend(dev).unwrap()));
+        assert!(!folo_core::backend::computes_f16(dev));
+    })
+    .join()
+    .unwrap();
 }
 
 pub(crate) fn float_dtypes(has_f16: bool) -> &'static [DType] {
@@ -250,7 +222,6 @@ impl TcDevs {
     pub(crate) fn has_tc(&self) -> bool {
         self.ctx_tc.tensor_cores()
     }
-
     pub(crate) fn conv_modes(&self) -> Vec<(DType, Vec<GpuMode<'_>>)> {
         let mut modes = vec![(DType::F32, vec![("F32", self.dev_tc, &*self.ctx_tc, false)])];
         if self.has_f16() {
@@ -262,7 +233,6 @@ impl TcDevs {
         }
         modes
     }
-
     pub(crate) fn parity_targets(
         &self,
         f32_tol: f32,
@@ -277,8 +247,6 @@ impl TcDevs {
         }
         t
     }
-
-    /// Build the `(label, dev, ctx, dtype, is_tc)` sweep across F32, F16 non-TC, optional F16 TC, and optional `!f16`.
     pub(crate) fn all_runs<'a>(
         &'a self,
         nof16: Option<(Device, &'a GpuContext)>,
@@ -292,12 +260,13 @@ impl TcDevs {
             runs.push(("F16 TC", self.dev_tc, &*self.ctx_tc, DType::F16, true));
         }
         if let Some((dev, ctx)) = nof16 {
-            runs.push(("!f16 F32", dev, ctx, DType::F32, false));
-            runs.push(("!f16 F16", dev, ctx, DType::F16, false));
+            runs.extend([
+                ("!f16 F32", dev, ctx, DType::F32, false),
+                ("!f16 F16", dev, ctx, DType::F16, false),
+            ]);
         }
         runs
     }
-
     #[track_caller]
     pub(crate) fn assert_all_registered(&self, ctx_nof16: &GpuContext) {
         for (tag, ctx) in [("TC", &*self.ctx_tc), ("non-TC", &*self.ctx_notc), ("!f16", ctx_nof16)] {
@@ -306,7 +275,6 @@ impl TcDevs {
     }
 }
 
-/// The private tensor-core context and its mutex. The caller must already hold `TEST_LOCK`.
 #[track_caller]
 pub(crate) fn private_coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)> {
     assert_test_lock_held();
@@ -317,11 +285,7 @@ pub(crate) fn private_coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)
             let base = GpuContext::shared()
                 .map_err(|e| eprintln!("skipping tensor-core conv test (no adapter): {e}"))
                 .ok()?;
-            if !is_usable_adapter(&base) {
-                return None;
-            }
-            if !GpuOptions::from_env().enable_f16 {
-                eprintln!("skipping tensor-core conv test (FOLO_GPU_NO_F16 set)");
+            if !is_usable_adapter(&base) || !GpuOptions::from_env().enable_f16 {
                 return None;
             }
             if let Some(reason) = coop::adapter_unavailable_reason(base.adapter()) {
@@ -345,6 +309,9 @@ pub(crate) fn randn(shape: &[usize], seed: u64) -> Tensor {
 pub(crate) fn randn_s(shape: &[usize], seed: u64, scale: f32) -> Tensor {
     randn(shape, seed).mul_scalar(scale).unwrap()
 }
+pub(crate) fn rand_u(shape: impl Into<Shape>, lo: f32, hi: f32, rng: &mut Rng) -> Tensor {
+    Tensor::rand_uniform(shape, lo, hi, rng)
+}
 pub(crate) fn zeros_on(shape: impl Into<Shape>, dt: DType, dev: Device) -> Tensor {
     Tensor::zeros_with(shape, dt, dev).unwrap()
 }
@@ -357,6 +324,9 @@ pub(crate) fn to_dev(t: &Tensor, dev: Device, dt: DType) -> Tensor {
 }
 pub(crate) fn gpu_vec(v: Vec<f32>, shape: impl Into<Shape>, dev: Device, dt: DType) -> Tensor {
     to_dev(&Tensor::from_vec(v, shape).unwrap(), dev, dt)
+}
+pub(crate) fn cpu_leaf(t: &Tensor) -> Tensor {
+    t.detach().requires_grad_()
 }
 pub(crate) fn leaf(t: &Tensor, dev: Device, dt: DType) -> Tensor {
     to_dev(t, dev, dt).detach().requires_grad_()
@@ -385,6 +355,21 @@ pub(crate) fn dev_unif(
     rng: &mut Rng,
 ) -> Tensor {
     to_dev(&Tensor::rand_uniform(s, lo, hi, rng), dev, dt)
+}
+pub(crate) fn nc_view_t(t: &Tensor, d0: usize, d1: usize, dev: Device) -> Tensor {
+    to_dev(&t.transpose(d0, d1).unwrap().contiguous().unwrap(), dev, DType::F32).transpose(d0, d1).unwrap()
+}
+pub(crate) fn nc_leaf_t(t: &Tensor, d0: usize, d1: usize, dev: Device) -> (Tensor, Tensor) {
+    let src = leaf(&t.transpose(d0, d1).unwrap().contiguous().unwrap(), dev, DType::F32);
+    let view = src.transpose(d0, d1).unwrap();
+    (src, view)
+}
+pub(crate) fn nc_pad_leaf(t: &Tensor, dim: usize, pad: usize, dev: Device) -> (Tensor, Tensor) {
+    let mut z_sh = t.dims().to_vec();
+    z_sh[dim] = pad;
+    let src = leaf(&Tensor::cat(&[&Tensor::zeros(z_sh), t], dim).unwrap(), dev, DType::F32);
+    let view = src.narrow(dim, pad, t.dims()[dim]).unwrap();
+    (src, view)
 }
 pub(crate) fn to_f32_t(t: &Tensor) -> Tensor {
     if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32).unwrap() }
@@ -614,8 +599,7 @@ pub(crate) fn assert_vram_less<A, B>(
     fused: impl FnOnce() -> A,
     unfused: impl FnOnce() -> B,
 ) {
-    let unf = measure_vram_delta(ctx, unfused);
-    let fus = measure_vram_delta(ctx, fused);
+    let (unf, fus) = (measure_vram_delta(ctx, unfused), measure_vram_delta(ctx, fused));
     assert!(fus * factor < unf, "{label}: fused={fus}B vs unfused={unf}B (factor={factor})");
 }
 
@@ -686,14 +670,13 @@ pub(crate) fn gpu_finite_diff_sampled(
     tol: f32,
     label: &str,
 ) {
-    let leaves: Vec<_> = inputs.iter().map(|t| t.detach().requires_grad_()).collect();
+    let leaves: Vec<_> = inputs.iter().map(cpu_leaf).collect();
     let grads = eval_weighted(&leaves).sum_all().unwrap().backward().unwrap();
     let (eps, dev, mut pick) = (1e-3f32, inputs[0].device(), Rng::seed(9099));
     for (idx, leaf) in leaves.iter().enumerate() {
         let (ana, base, shape) = (f32s(grads.get(leaf).unwrap()), f32s(&leaf.detach()), leaf.dims().to_vec());
         let n = base.len();
-        let count = max_samples.map_or(n, |m| n.min(m));
-        for k in 0..count {
+        for k in 0..max_samples.map_or(n, |m| n.min(m)) {
             let j = if max_samples.is_some_and(|m| n > m) { (pick.next_u64() as usize) % n } else { k };
             let h = if max_samples.is_some() { eps * base[j].abs().max(1.0) } else { eps };
             let eval_at = |val: f32| -> f64 {
