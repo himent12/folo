@@ -90,12 +90,26 @@ fn check_reduction(device: &str) {
 }
 
 #[test]
-fn swarm_refuses_auto_batch_before_device_selection_and_probing() {
-    let cfg =
+fn swarm_validation_clock_and_time_limit_reporting() {
+    let bad =
         TrainConfig { auto_batch: true, device: "invalid-device".into(), ..small_cfg(OptimizerChoice::Sgd) };
     assert!(
-        matches!(Trainer::new(cfg, data(), options(0)), Err(Error::Config(s)) if s.contains("fixed batch"))
+        matches!(Trainer::new(bad, data(), options(0)), Err(Error::Config(s)) if s.contains("fixed batch"))
     );
+    let mut t = Trainer::new(small_cfg(OptimizerChoice::Sgd), data(), options(1)).unwrap();
+    let r = t.run().unwrap();
+    assert!(r.early_stopped && r.epochs.is_empty() && !t.at_boundary);
+    assert_eq!(
+        (t.epoch, t.sched.step(), t.opt.contract().step, t.ema.as_ref().unwrap().updates()),
+        (1, 2, 2, 2)
+    );
+    let peer = Arc::new(KnownPeer { time_limit: true });
+    let opts = TrainOptions { swarm: Some(Swarm::new(1, 2, peer).unwrap()), ..TrainOptions::default() };
+    let s = Trainer::new(small_cfg(OptimizerChoice::Sgd), data(), opts).unwrap().run().unwrap();
+    assert_eq!((s.status, s.time_limit, s.early_stopped), (RunStatus::Stopped, true, false));
+    let old = r#"{"epoch":1,"early_stop":true,"step":2,"param_steps":{},"scaler":null,"nonfinite_streak":0}"#;
+    let b: Boundary = serde_json::from_str(old).unwrap();
+    assert!(!b.time_limit && serde_json::to_string(&b).unwrap() == old);
 }
 
 #[test]
@@ -110,30 +124,6 @@ fn swarm_gpu_averages_and_restores_the_same_values_as_the_host_reference() {
     }
 }
 
-#[test]
-fn swarm_short_shard_takes_the_leader_clock_and_early_stop() {
-    let mut t = Trainer::new(small_cfg(OptimizerChoice::Sgd), data(), options(1)).unwrap();
-    let result = t.run().unwrap();
-    assert!(result.early_stopped && result.epochs.is_empty());
-    assert_eq!(
-        (t.epoch, t.sched.step(), t.opt.contract().step, t.ema.as_ref().unwrap().updates()),
-        (1, 2, 2, 2)
-    );
-    assert!(!t.at_boundary);
-}
-
-#[test]
-fn a_follower_reports_the_time_limit_of_the_leader() {
-    let peer = Arc::new(KnownPeer { time_limit: true });
-    let opts = TrainOptions { swarm: Some(Swarm::new(1, 2, peer).unwrap()), ..TrainOptions::default() };
-    let s = Trainer::new(small_cfg(OptimizerChoice::Sgd), data(), opts).unwrap().run().unwrap();
-    assert_eq!((s.status, s.time_limit, s.early_stopped), (RunStatus::Stopped, true, false));
-    // Workers from before the field neither send it nor mind it.
-    let old = r#"{"epoch":1,"early_stop":true,"step":2,"param_steps":{},"scaler":null,"nonfinite_streak":0}"#;
-    let b: Boundary = serde_json::from_str(old).unwrap();
-    assert!(!b.time_limit && serde_json::to_string(&b).unwrap() == old);
-}
-
 fn assert_ranks_agree(swarm: &LocalSwarmTrainer) {
     let ranks = swarm.trainers();
     assert!(ranks.len() >= 2);
@@ -141,15 +131,13 @@ fn assert_ranks_agree(swarm: &LocalSwarmTrainer) {
     let ref_ema = snap_bytes(ranks[0].ema_detector().unwrap(), "");
     let ref_step = ranks[0].schedule().step();
     for (r, tr) in ranks.iter().enumerate().skip(1) {
-        assert_eq!(tr.epochs_completed(), ranks[0].epochs_completed(), "rank {r} epoch mismatch");
-        assert_eq!(tr.schedule().step(), ref_step, "rank {r} schedule step mismatch");
-        assert_eq!(tr.opt.contract().step, ranks[0].opt.contract().step, "rank {r} optim step mismatch");
-        assert_eq!(snap_bytes(tr.detector(), ""), ref_model, "rank {r} live weights diverge from rank 0");
         assert_eq!(
-            snap_bytes(tr.ema_detector().unwrap(), ""),
-            ref_ema,
-            "rank {r} EMA weights diverge from rank 0"
+            (tr.epochs_completed(), tr.schedule().step(), tr.opt.contract().step),
+            (ranks[0].epochs_completed(), ref_step, ranks[0].opt.contract().step),
+            "rank {r}"
         );
+        assert_eq!(snap_bytes(tr.detector(), ""), ref_model, "rank {r} live");
+        assert_eq!(snap_bytes(tr.ema_detector().unwrap(), ""), ref_ema, "rank {r} EMA");
     }
 }
 
@@ -161,71 +149,49 @@ fn local_swarm_trains_folo_v1_and_v2_two_ranks_with_exact_weight_agreement() {
         ("local-swarm-v2-2r", "folo2-n", OptimizerChoice::Musgd),
     ] {
         let dir = folo_test_support::TestDir::new(tag);
-        let events = Arc::new(std::sync::Mutex::new(Vec::<folo_api::RunEvent>::new()));
-        let sink = Arc::clone(&events);
+        let (events, sink) = collect_events();
         let cfg = TrainConfig { arch: arch.into(), epochs: 2, ..small_cfg(opt) };
-        let opts = TrainOptions {
-            events: Some(Box::new(move |ev: &folo_api::RunEvent| sink.lock().unwrap().push(ev.clone()))),
-            ..opts_dir(&dir)
-        };
-        let mut swarm =
-            LocalSwarmTrainer::new(cfg, vec![Device::Cpu, Device::Cpu], data.clone(), opts).unwrap();
-        let summary = swarm.run().unwrap();
-        assert_eq!((summary.status, summary.epochs_completed), (RunStatus::Completed, 2));
-        assert_eq!(summary.epochs.len(), 2);
-        assert!(summary.epochs.iter().all(|e| e.train_loss.total.is_finite()));
-        assert!(dir.join("weights/last.folo").is_file());
-        assert_ranks_agree(&swarm);
-
-        let cfg_json = read_json(dir.join("config.json"));
-        assert_eq!(
-            (cfg_json["swarm"]["rank"].as_u64(), cfg_json["swarm"]["size"].as_u64()),
-            (Some(0), Some(2))
+        let opts = TrainOptions { events: Some(sink), ..opts_dir(&dir) };
+        let mut swarm = LocalSwarmTrainer::new(cfg, vec![Device::Cpu; 2], data.clone(), opts).unwrap();
+        let s = swarm.run().unwrap();
+        assert_eq!((s.status, s.epochs_completed, s.epochs.len()), (RunStatus::Completed, 2, 2));
+        assert!(
+            s.epochs.iter().all(|e| e.train_loss.total.is_finite())
+                && dir.join("weights/last.folo").is_file()
         );
-        let epoch_events = events.lock().unwrap().iter().filter(|e| matches!(e, RunEvent::Epoch(_))).count();
-        assert_eq!(epoch_events, 2, "{tag}: rank 0 should emit one epoch event per epoch");
+        assert_ranks_agree(&swarm);
+        let cj = read_json(dir.join("config.json"));
+        assert_eq!((cj["swarm"]["rank"].as_u64(), cj["swarm"]["size"].as_u64()), (Some(0), Some(2)));
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, RunEvent::Epoch(_))).count(), 2);
     }
 }
 
 #[test]
 fn local_swarm_three_ranks_uneven_shards_and_bit_exact_resume_continuity() {
-    // 9 total images with 2/9 val -> 7 training images -> uneven shards of sizes 3, 2, 2.
     let data = synthetic_data(9, &["circle", "square"], 59, 2.0 / 9.0);
     assert_eq!(data.train.len(), 7);
-    let devices = vec![Device::Cpu, Device::Cpu, Device::Cpu];
-    let cfg = TrainConfig { epochs: 2, ..small_cfg(OptimizerChoice::Sgd) };
-
-    // Continuous 2-epoch 3-rank run.
-    let mut continuous =
+    let (devices, cfg) = (vec![Device::Cpu; 3], TrainConfig { epochs: 2, ..small_cfg(OptimizerChoice::Sgd) });
+    let mut cont =
         LocalSwarmTrainer::new(cfg.clone(), devices.clone(), data.clone(), TrainOptions::default()).unwrap();
-    let cont_summary = continuous.run().unwrap();
-    assert_eq!((cont_summary.status, cont_summary.epochs_completed), (RunStatus::Completed, 2));
-    assert_ranks_agree(&continuous);
-
-    // Split run: stop after epoch 1, then resume across 3 ranks for epoch 2.
+    let cs = cont.run().unwrap();
+    assert_eq!((cs.status, cs.epochs_completed), (RunStatus::Completed, 2));
+    assert_ranks_agree(&cont);
     let dir = folo_test_support::TestDir::new("local-swarm-3r-resume");
-    let part_summary = train_local_swarm(cfg, devices.clone(), data.clone(), opts_stop(&dir, 1)).unwrap();
-    assert_eq!((part_summary.status, part_summary.epochs_completed), (RunStatus::Stopped, 1));
+    let ps = train_local_swarm(cfg, devices.clone(), data.clone(), opts_stop(&dir, 1)).unwrap();
+    assert_eq!((ps.status, ps.epochs_completed), (RunStatus::Stopped, 1));
     let ckpt = dir.join("weights/last.folo");
     assert!(ckpt.is_file());
-
-    // Wrong worker count on resume is refused cleanly.
-    let wrong_size = swarm_resume(&ckpt, vec![Device::Cpu; 2], data.clone(), TrainOptions::default());
-    assert!(matches!(wrong_size, Err(Error::Config(m)) if m.contains("needs 3 worker")));
-
-    let mut resumed = swarm_resume(&ckpt, devices, data, TrainOptions::default()).unwrap();
-    let res_summary = resumed.run().unwrap();
-    assert_eq!((res_summary.status, res_summary.epochs_completed), (RunStatus::Completed, 2));
-    assert_ranks_agree(&resumed);
-
-    // Exact bit-for-bit parity between continuous 3-rank run and stopped + resumed 3-rank run.
-    assert_eq!(
-        snap_bytes(continuous.trainers()[0].detector(), ""),
-        snap_bytes(resumed.trainers()[0].detector(), "")
+    assert!(
+        matches!(swarm_resume(&ckpt, vec![Device::Cpu; 2], data.clone(), TrainOptions::default()), Err(Error::Config(m)) if m.contains("needs 3 worker"))
     );
+    let mut res = swarm_resume(&ckpt, devices, data, TrainOptions::default()).unwrap();
+    let rs = res.run().unwrap();
+    assert_eq!((rs.status, rs.epochs_completed), (RunStatus::Completed, 2));
+    assert_ranks_agree(&res);
+    assert_eq!(snap_bytes(cont.trainers()[0].detector(), ""), snap_bytes(res.trainers()[0].detector(), ""));
     assert_eq!(
-        snap_bytes(continuous.trainers()[0].ema_detector().unwrap(), ""),
-        snap_bytes(resumed.trainers()[0].ema_detector().unwrap(), "")
+        snap_bytes(cont.trainers()[0].ema_detector().unwrap(), ""),
+        snap_bytes(res.trainers()[0].ema_detector().unwrap(), "")
     );
 }
 
@@ -244,10 +210,8 @@ fn local_swarm_graceful_stop_and_input_validation() {
         ..TrainOptions::default()
     };
     let cfg = TrainConfig { epochs: 4, ..small_cfg(OptimizerChoice::Sgd) };
-    let summary = train_local_swarm(cfg.clone(), vec![Device::Cpu, Device::Cpu], data.clone(), opts).unwrap();
-    assert_eq!((summary.status, summary.epochs_completed), (RunStatus::Stopped, 1));
-
-    // Input validation guards.
+    let s = train_local_swarm(cfg.clone(), vec![Device::Cpu; 2], data.clone(), opts).unwrap();
+    assert_eq!((s.status, s.epochs_completed), (RunStatus::Stopped, 1));
     for devices in
         [vec![Device::Cpu], vec![Device::Cpu, Device::Gpu(0)], vec![Device::Gpu(0), Device::Gpu(0)]]
     {
@@ -256,7 +220,7 @@ fn local_swarm_graceful_stop_and_input_validation() {
             Err(Error::Config(_))
         ));
     }
-    let tiny = synthetic_data(2, &["circle"], 11, 0.5); // 1 train image < 2 ranks
+    let tiny = synthetic_data(2, &["circle"], 11, 0.5);
     assert!(matches!(
         LocalSwarmTrainer::new(cfg, vec![Device::Cpu; 2], tiny, TrainOptions::default()),
         Err(Error::Dataset(_))
@@ -268,51 +232,61 @@ fn local_swarm_partitions_workers_shares_ram_cache_and_rejects_single_worker_res
     let data = synthetic_data(8, &["circle", "square"], 83, 0.25);
     let dir = folo_test_support::TestDir::new("local-swarm-workers-ram");
     let cfg = TrainConfig { epochs: 2, workers: 6, ..small_cfg(OptimizerChoice::Sgd) };
-    let opts = TrainOptions { cache: folo_data::CacheMode::Ram, ..opts_stop(&dir, 1) };
-    let mut swarm = LocalSwarmTrainer::new(cfg.clone(), vec![Device::Cpu; 2], data.clone(), opts).unwrap();
-    // Each rank gets total_workers / world_size = 3 loader workers, while rank 0 restores 6 for
-    // validation and checkpoints so repeated resumes do not keep dividing workers down to 1.
-    assert_eq!(swarm.config().workers, 6);
-    assert_eq!(swarm.trainers()[0].loader.config().workers, 3);
-    assert_eq!(swarm.trainers()[1].loader.config().workers, 3);
-    let summary = swarm.run().unwrap();
-    assert_eq!((summary.status, summary.epochs_completed), (RunStatus::Stopped, 1));
+    let mut swarm = LocalSwarmTrainer::new(
+        cfg,
+        vec![Device::Cpu; 2],
+        data.clone(),
+        TrainOptions { cache: folo_data::CacheMode::Ram, ..opts_stop(&dir, 1) },
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            swarm.config().workers,
+            swarm.trainers()[0].loader.config().workers,
+            swarm.trainers()[1].loader.config().workers
+        ),
+        (6, 3, 3)
+    );
+    let s = swarm.run().unwrap();
+    assert_eq!((s.status, s.epochs_completed), (RunStatus::Stopped, 1));
     let ckpt = dir.join("weights/last.folo");
     assert_eq!(read_json(dir.join("config.json"))["train"]["workers"].as_u64(), Some(6));
-
-    // Resuming preserves total workers = 6 on rank 0 while partitioning loaders to 3 each and
-    // sharing one RamCache across both ranks.
-    let mut resumed = swarm_resume(
+    let mut res = swarm_resume(
         &ckpt,
         vec![Device::Cpu; 2],
         data.clone(),
         TrainOptions { cache: folo_data::CacheMode::Ram, ..TrainOptions::default() },
     )
     .unwrap();
-    assert_eq!(resumed.config().workers, 6);
-    assert_eq!(resumed.trainers()[0].loader.config().workers, 3);
-    assert_eq!(resumed.trainers()[1].loader.config().workers, 3);
-    let res_summary = resumed.run().unwrap();
-    assert_eq!((res_summary.status, res_summary.epochs_completed), (RunStatus::Completed, 2));
-    assert_ranks_agree(&resumed);
-
-    // Resuming a 1-worker checkpoint with LocalSwarmTrainer fails cleanly upfront.
+    assert_eq!(
+        (
+            res.config().workers,
+            res.trainers()[0].loader.config().workers,
+            res.trainers()[1].loader.config().workers
+        ),
+        (6, 3, 3)
+    );
+    let rs = res.run().unwrap();
+    assert_eq!((rs.status, rs.epochs_completed), (RunStatus::Completed, 2));
+    assert_ranks_agree(&res);
     let single_dir = folo_test_support::TestDir::new("local-swarm-1w-ckpt");
-    let mut single = Trainer::new(
+    Trainer::new(
         TrainConfig { epochs: 2, ..small_cfg(OptimizerChoice::Sgd) },
         data.clone(),
         opts_stop(&single_dir, 1),
     )
+    .unwrap()
+    .run()
     .unwrap();
-    let _ = single.run().unwrap();
-    let single_ckpt = single_dir.join("weights/last.folo");
-    let err = swarm_resume(&single_ckpt, vec![Device::Cpu; 2], data, TrainOptions::default())
-        .err()
-        .expect("1-worker checkpoint must be rejected by 2-worker LocalSwarmTrainer::resume");
-    assert!(
-        matches!(err, Error::Config(ref m) if m.contains("needs 1 worker(s), got 2")),
-        "unexpected error: {err:?}"
-    );
+    let err = swarm_resume(
+        single_dir.join("weights/last.folo"),
+        vec![Device::Cpu; 2],
+        data,
+        TrainOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, Error::Config(ref m) if m.contains("needs 1 worker(s), got 2")), "{err:?}");
 }
 
 #[test]

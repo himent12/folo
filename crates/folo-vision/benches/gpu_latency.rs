@@ -1,7 +1,6 @@
-//! Where the time of a synchronised batch-1 forward goes, call by call. Run with
-//! `cargo bench -p folo-vision --bench gpu_latency` (`FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`,
-//! `FOLO_BENCH_CALLS`, `FOLO_BENCH_GAP_MS`, `FOLO_BENCH_SPINS`, `FOLO_BENCH_RAMP`, `FOLO_BENCH_ECORES`,
-//! `FOLO_BENCH_CALL`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_PLANS=toggle`).
+//! Synchronised batch-1 forward latency breakdown (`cargo bench -p folo-vision --bench gpu_latency`).
+//! Env: `FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`, `FOLO_BENCH_CALLS`, `FOLO_BENCH_GAP_MS`,
+//! `FOLO_BENCH_SPINS`, `FOLO_BENCH_RAMP`, `FOLO_BENCH_ECORES`, `FOLO_BENCH_CALL`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_PLANS=toggle`.
 
 mod common;
 
@@ -12,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::{
-    env_flag, env_list, env_str, for_gpu_configs, gpu_banner, gpu_fused_model, gpu_init, gpu_rand_input,
+    env_flag, env_list, env_str, for_gpu_configs, gpu_banner, gpu_init, gpu_load_or_fused, gpu_rand_input,
     gpu_warmup, ms, pct, prec_label,
 };
 use folo_core::backend::synchronize;
@@ -20,7 +19,6 @@ use folo_core::rng::Rng;
 use folo_core::{Device, no_grad};
 use folo_gpu::GpuContext;
 use folo_nn::Module;
-use folo_nn::io::ModelFile;
 use folo_vision::model::FoloModel;
 use folo_vision::nms::NmsConfig;
 use folo_vision::predict::Precision;
@@ -30,7 +28,6 @@ fn has_rdtscp() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAS.get_or_init(|| {
         use core::arch::x86_64::__cpuid;
-        // `__cpuid` was `unsafe fn` until Rust 1.94; keep `unsafe` for workspace MSRV 1.90.
         #[allow(unused_unsafe)]
         unsafe {
             __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 27) != 0
@@ -132,9 +129,7 @@ fn summary(samples: &[&Sample]) -> String {
     let col = |f: fn(&Sample) -> f64| samples.iter().map(|s| f(s)).collect::<Vec<f64>>();
     let (mut gr, mut mem, mut util) = (col(|s| s.gr), col(|s| s.mem), col(|s| s.util));
     let mut states = std::collections::BTreeMap::<&str, usize>::new();
-    for s in samples {
-        *states.entry(s.state.as_str()).or_default() += 1;
-    }
+    samples.iter().for_each(|s| *states.entry(s.state.as_str()).or_default() += 1);
     format!(
         "{} samples: graphics clock p10 {:.0} / p50 {:.0} / max {:.0} MHz, memory clock p10 {:.0} / p50 {:.0} MHz, \
          utilisation p50 {:.0}%, P-states {states:?}",
@@ -152,19 +147,6 @@ fn summary(samples: &[&Sample]) -> String {
 enum Call0 {
     Forward,
     Candidates,
-}
-
-fn load_model(scale: &str, dev: Device, prec: Precision, plans: bool) -> FoloModel {
-    let model = match std::env::var("FOLO_BENCH_WEIGHTS") {
-        Ok(w) => {
-            let file = ModelFile::open(w.replace("{scale}", scale)).expect("FOLO_BENCH_WEIGHTS");
-            FoloModel::from_file_for_inference(&file, dev, prec.dtype()).expect("weights")
-        }
-        Err(_) => gpu_fused_model(scale, dev, prec),
-    };
-    model.eval();
-    model.set_forward_plans(plans);
-    model
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,18 +167,22 @@ fn run(
     ctx.set_tensor_cores(tc);
     ctx.set_wait_spin(spin0);
     let label = prec_label(prec, tc);
-    let models: Vec<FoloModel> =
-        [true, false][..1 + toggle as usize].iter().map(|&p| load_model(scale, dev, prec, p)).collect();
-    let nms = NmsConfig::default();
-    let _g = no_grad();
+    let models: Vec<FoloModel> = [true, false][..1 + usize::from(toggle)]
+        .iter()
+        .map(|&p| {
+            let m = gpu_load_or_fused(scale, dev, prec);
+            m.eval();
+            m.set_forward_plans(p);
+            m
+        })
+        .collect();
+    let (nms, _g) = (NmsConfig::default(), no_grad());
     let x = gpu_rand_input(1, dev, prec, &mut Rng::seed(0));
     let call = |m: usize| match what {
         Call0::Forward => drop(black_box(models[m].forward(&x).expect("forward"))),
         Call0::Candidates => drop(black_box(models[m].predict_candidates(&x, &nms).expect("candidates"))),
     };
-    for m in 0..models.len() {
-        gpu_warmup(dev, 25, || call(m));
-    }
+    (0..models.len()).for_each(|m| gpu_warmup(dev, 25, || call(m)));
     if env_flag("FOLO_BENCH_RAMP") {
         ramp(dev, &|| call(0), &label, scale);
     }
@@ -204,13 +190,10 @@ fn run(
         if spins.is_empty() { vec![None] } else { spins.iter().copied().map(Some).collect() };
     let settings: Vec<(Option<Duration>, usize)> =
         spin_list.iter().flat_map(|&s| (0..models.len()).map(move |m| (s, m))).collect();
-    const BLOCK: usize = 50;
-    let n = settings.len();
-    let clocks = Clocks::start();
+    let (n, clocks, mut i) = (settings.len(), Clocks::start(), 0usize);
     let mut logs: Vec<Vec<Call>> = settings.iter().map(|_| Vec::with_capacity(calls)).collect();
-    let mut i = 0;
     while logs.iter().any(|l| l.len() < calls) {
-        let block = i / BLOCK;
+        let block = i / 50;
         let k = (block % n + block / n) % n;
         i += 1;
         if logs[k].len() >= calls {
@@ -223,22 +206,19 @@ fn run(
         if !gap.is_zero() {
             std::thread::sleep(gap);
         }
-        let c0 = cpu();
-        let t0 = Instant::now();
+        let (c0, t0) = (cpu(), Instant::now());
         call(m);
         let t1 = Instant::now();
         ctx.flush();
-        let t2 = Instant::now();
-        let c1 = cpu();
+        let (t2, c1) = (Instant::now(), cpu());
         synchronize(dev).expect("sync");
-        let c2 = cpu();
-        let t3 = Instant::now();
+        let (c2, t3) = (cpu(), Instant::now());
         logs[k].push(Call { enc: ms(t1 - t0), sub: ms(t2 - t1), wait: ms(t3 - t2), cpus: [c0, c1, c2] });
     }
-    let clocks = match clocks {
-        Some(c) => summary(&c.finish().iter().collect::<Vec<_>>()),
-        None => "nvidia-smi not available".into(),
-    };
+    let clocks = clocks.map_or_else(
+        || "nvidia-smi not available".into(),
+        |c| summary(&c.finish().iter().collect::<Vec<_>>()),
+    );
     let name = if what == Call0::Candidates { "candidates" } else { "forward" };
     println!(
         "\nfolo-{scale} {label} b1 {name}, {calls} synchronised calls per setting, {} ms sleep after each call",
@@ -273,8 +253,7 @@ fn ramp(dev: Device, forward: &dyn Fn(), label: &str, scale: &str) {
     const BUCKETS: usize = 40;
     let clocks = Clocks::start();
     std::thread::sleep(Duration::from_secs(2));
-    let start = Instant::now();
-    let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); BUCKETS];
+    let (start, mut buckets) = (Instant::now(), vec![Vec::new(); BUCKETS]);
     while start.elapsed() < Duration::from_secs(2) {
         let t = Instant::now();
         forward();
@@ -295,13 +274,14 @@ fn ramp(dev: Device, forward: &dyn Fn(), label: &str, scale: &str) {
     let samples = clocks.finish();
     let idle: Vec<&Sample> = samples.iter().filter(|s| s.at < start).collect();
     let busy: Vec<&Sample> = samples.iter().filter(|s| s.at >= start && s.at <= end).collect();
-    let mut gr: Vec<Vec<f64>> = vec![Vec::new(); BUCKETS];
-    for s in &busy {
-        gr[((s.at - start).as_millis() as usize / 50).min(BUCKETS - 1)].push(s.gr);
-    }
-    println!("  graphics clock (MHz) per 50 ms: {}", cells(&mut gr, 0));
-    println!("  GPU while idle: {}", summary(&idle));
-    println!("  GPU during the calls: {}", summary(&busy));
+    let mut gr = vec![Vec::new(); BUCKETS];
+    busy.iter().for_each(|s| gr[((s.at - start).as_millis() as usize / 50).min(BUCKETS - 1)].push(s.gr));
+    println!(
+        "  graphics clock (MHz) per 50 ms: {}\n  GPU while idle: {}\n  GPU during the calls: {}",
+        cells(&mut gr, 0),
+        summary(&idle),
+        summary(&busy)
+    );
 }
 
 fn report(log: &[Call], e_cores: &[u32]) {
@@ -326,15 +306,13 @@ fn report(log: &[Call], e_cores: &[u32]) {
         .collect();
         println!("  {name} ({} calls): {}", calls.len(), parts.join(" | "));
     };
-    let all: Vec<&Call> = log.iter().collect();
-    line("all", &all);
-    let mut totals: Vec<f64> = log.iter().map(Call::total).collect();
-    let p90 = pct(&mut totals, 0.9);
+    line("all", &log.iter().collect::<Vec<_>>());
+    let p90 = pct(&mut log.iter().map(Call::total).collect::<Vec<_>>(), 0.9);
     line("slowest decile", &log.iter().filter(|c| c.total() >= p90).collect::<Vec<_>>());
     if !e_cores.is_empty() {
-        let e_core = |c: &&Call| c.cpus.iter().any(|p| e_cores.contains(p));
-        line("touching a processor of FOLO_BENCH_ECORES", &log.iter().filter(e_core).collect::<Vec<_>>());
-        line("the other processors only", &log.iter().filter(|c| !e_core(c)).collect::<Vec<_>>());
+        let ec = |c: &&Call| c.cpus.iter().any(|p| e_cores.contains(p));
+        line("touching a processor of FOLO_BENCH_ECORES", &log.iter().filter(ec).collect::<Vec<_>>());
+        line("the other processors only", &log.iter().filter(|c| !ec(c)).collect::<Vec<_>>());
     }
     if log.iter().any(|c| c.cpus.contains(&u32::MAX)) {
         return println!("  processor numbers: not available (no rdtscp)");
@@ -342,15 +320,12 @@ fn report(log: &[Call], e_cores: &[u32]) {
     let wait = log.iter().filter(|c| c.cpus[1] != c.cpus[2]).count();
     let call = log.iter().filter(|c| c.cpus[0] != c.cpus[2]).count();
     println!(
-        "  calls whose thread changed processor across the wait (right before / after synchronize): {wait}; \
-         between the start of the call and the end of the wait: {call}"
+        "  calls whose thread changed processor across the wait (right before / after synchronize): {wait}; between the start of the call and the end of the wait: {call}"
     );
 }
 
 fn parse_cores(s: &str) -> Vec<u32> {
-    let num = |v: &str| {
-        v.trim().parse::<u32>().expect("FOLO_BENCH_ECORES: processor numbers and ranges, e.g. 16-27")
-    };
+    let num = |v: &str| v.trim().parse::<u32>().expect("FOLO_BENCH_ECORES: e.g. 16-27");
     let mut cores = Vec::new();
     for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         match part.split_once('-') {
@@ -364,15 +339,12 @@ fn parse_cores(s: &str) -> Vec<u32> {
 fn main() {
     let Some((dev, ctx)) = gpu_init("measure") else { return };
     gpu_banner("folo-vision GPU latency", &ctx);
-    let calls: usize = env_str("FOLO_BENCH_CALLS", "1000")
-        .parse()
-        .ok()
-        .filter(|&n| n > 0)
-        .expect("FOLO_BENCH_CALLS: a number of calls per setting, at least 1");
+    let calls: usize =
+        env_str("FOLO_BENCH_CALLS", "1000").parse().ok().filter(|&n| n > 0).expect("FOLO_BENCH_CALLS >= 1");
     let gap = Duration::from_millis(env_str("FOLO_BENCH_GAP_MS", "0").parse().expect("FOLO_BENCH_GAP_MS"));
     let spins: Vec<Duration> = env_list("FOLO_BENCH_SPINS", "")
         .iter()
-        .map(|s| Duration::from_micros(s.parse().expect("FOLO_BENCH_SPINS: microseconds")))
+        .map(|s| Duration::from_micros(s.parse().expect("FOLO_BENCH_SPINS")))
         .collect();
     let e_cores = parse_cores(&env_str("FOLO_BENCH_ECORES", ""));
     let what = match env_str("FOLO_BENCH_CALL", "forward").as_str() {
@@ -380,8 +352,7 @@ fn main() {
         "candidates" => Call0::Candidates,
         _ => panic!("FOLO_BENCH_CALL: forward or candidates"),
     };
-    let toggle = env_str("FOLO_BENCH_PLANS", "") == "toggle";
-    let spin0 = ctx.wait_spin();
+    let (toggle, spin0) = (env_str("FOLO_BENCH_PLANS", "") == "toggle", ctx.wait_spin());
     for_gpu_configs(dev, &ctx, "n", "f32,f16tc", "\n", |scale, _, prec, on| {
         run(scale, dev, &ctx, prec, on, calls, gap, &spins, spin0, &e_cores, what, toggle);
     });

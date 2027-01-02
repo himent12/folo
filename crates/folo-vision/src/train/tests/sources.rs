@@ -65,92 +65,70 @@ fn rewrite(dir: &Path, record: Option<Value>) {
 }
 
 #[test]
-fn a_run_keeps_the_hashes_of_its_start_weights_and_teachers_through_resumes() {
+fn sources_kept_through_resumes_and_changed_teacher_handling() {
     let dir = TestDir::new("sources-kept");
-    let [start, t1, t2] = ["start.folo", "t1.folo", "t2.folo"].map(|n| dir.join(n));
+    let [start, t1, t2, other] = ["start.folo", "t1.folo", "t2.folo", "other.folo"].map(|n| dir.join(n));
     let [w, a, b] = [(&start, 1), (&t1, 2), (&t2, 3)].map(|(p, seed)| write_model(p, seed));
     let run = dir.join("run");
     let want = json!({"weights": w, "teachers": [b, a]});
-
-    let opts = until(1, &run, Some(start.clone()));
-    Trainer::new(distilled(&[&t2, &t1]), two_classes(), opts).unwrap().run().unwrap();
+    Trainer::new(distilled(&[&t2, &t1]), two_classes(), until(1, &run, Some(start.clone())))
+        .unwrap()
+        .run()
+        .unwrap();
     assert_eq!(stored(&run), [want.clone(), want.clone()]);
-
-    // A resume does not read the start weights again, so what happens to that file does not matter.
+    // Resume does not re-read start weights.
     write_model(&start, 9);
     for epoch in [2, 3] {
         resume(&run, epoch, ResumeOverrides::default()).unwrap().run().unwrap();
         assert_eq!(stored(&run), [want.clone(), want.clone()], "after epoch {epoch}");
     }
-
     let scratch = micro(1, 0, TrainOptions::default());
     assert_eq!(json!(scratch.sources()), json!({"weights": "none", "teachers": []}));
     assert_eq!(scratch.run_config()[SOURCES_KEY], json!(scratch.sources()));
-}
-
-#[test]
-fn another_teacher_file_stops_a_resume_until_it_is_named() {
-    let dir = TestDir::new("sources-changed");
-    let (teacher, run) = (dir.join("t.folo"), dir.join("run"));
-    let old = write_model(&teacher, 2);
-    let cfg = distilled(&[&teacher]);
-    Trainer::new(cfg.clone(), two_classes(), until(1, &run, None)).unwrap().run().unwrap();
-
-    let new = write_model(&teacher, 3);
+    // Changing a teacher file stops resume until named.
+    let run2 = dir.join("run2");
+    let cfg = distilled(&[&t1]);
+    Trainer::new(cfg.clone(), two_classes(), until(1, &run2, None)).unwrap().run().unwrap();
+    let new = write_model(&t1, 4);
     let gains = DistillConfig { cls_gain: 0.5, ..cfg.distill.unwrap() };
     for distill in [None, Some(gains)] {
-        let e = resume(&run, 2, ResumeOverrides { distill, ..Default::default() }).err().unwrap().to_string();
-        assert!(e.contains(&old) && e.contains(&new) && e.contains("--teacher"), "{e}");
+        let e =
+            resume(&run2, 2, ResumeOverrides { distill, ..Default::default() }).err().unwrap().to_string();
+        assert!(e.contains(&a) && e.contains(&new) && e.contains("--teacher"), "{e}");
     }
-
-    // The first epoch used the old file, so its hash stays in the record.
-    let want = json!({"weights": "none", "teachers": [new], "earlier_teachers": [old]});
-    let named = ResumeOverrides { new_teacher: true, ..Default::default() };
-    resume(&run, 2, named).unwrap().run().unwrap();
-    assert_eq!(stored(&run), [want.clone(), want.clone()]);
-    resume(&run, 3, ResumeOverrides::default()).unwrap().run().unwrap();
-    assert_eq!(stored(&run), [want.clone(), want]);
-
-    // Another path in `distill` names the teacher as well.
-    let other = dir.join("other.folo");
-    let third = write_model(&other, 4);
+    let want2 = json!({"weights": "none", "teachers": [new], "earlier_teachers": [a]});
+    resume(&run2, 2, ResumeOverrides { new_teacher: true, ..Default::default() }).unwrap().run().unwrap();
+    assert_eq!(stored(&run2), [want2.clone(), want2.clone()]);
+    resume(&run2, 3, ResumeOverrides::default()).unwrap().run().unwrap();
+    assert_eq!(stored(&run2), [want2.clone(), want2]);
+    let third = write_model(&other, 5);
     let resumed_with = |teachers: &[&Path]| {
-        let overrides = ResumeOverrides { distill: distilled(teachers).distill, ..Default::default() };
-        let s = resume(&run, 4, overrides).unwrap().sources().unwrap().clone();
+        let ov = ResumeOverrides { distill: distilled(teachers).distill, ..Default::default() };
+        let s = resume(&run2, 4, ov).unwrap().sources().unwrap().clone();
         [s.teachers, s.earlier_teachers]
     };
-    assert_eq!(resumed_with(&[&other]), [vec![third.clone()], vec![old.clone(), new.clone()]]);
-    // A teacher that stays is not an earlier one, and one that left twice is listed once.
-    assert_eq!(resumed_with(&[&other, &teacher]), [vec![third.clone(), new.clone()], vec![old.clone()]]);
-    rewrite(&run, Some(json!({"weights": "none", "teachers": [new], "earlier_teachers": [new, old]})));
-    assert_eq!(resumed_with(&[&other]), [vec![third], vec![new, old]]);
-}
-
-#[test]
-fn a_checkpoint_without_the_record_resumes_and_stays_without_it() {
-    let dir = TestDir::new("sources-old");
-    let (teacher, run) = (dir.join("t.folo"), dir.join("run"));
-    write_model(&teacher, 2);
-    Trainer::new(distilled(&[&teacher]), two_classes(), until(1, &run, None)).unwrap().run().unwrap();
-
+    assert_eq!(resumed_with(&[&other]), [vec![third.clone()], vec![a.clone(), new.clone()]]);
+    assert_eq!(resumed_with(&[&other, &t1]), [vec![third.clone(), new.clone()], vec![a.clone()]]);
+    rewrite(&run2, Some(json!({"weights": "none", "teachers": [new], "earlier_teachers": [new, a]})));
+    assert_eq!(resumed_with(&[&other]), [vec![third], vec![new, a]]);
+    // Bad or absent source_sha256 records on resume.
     for bad in [
         json!("none"),
         json!({"weights": "none"}),
         json!({"weights": "", "teachers": []}),
         json!({"weights": "none", "teachers": ["none"]}),
     ] {
-        rewrite(&run, Some(bad.clone()));
-        let e = resume(&run, 2, ResumeOverrides::default()).err().unwrap().to_string();
+        rewrite(&run2, Some(bad.clone()));
+        let e = resume(&run2, 2, ResumeOverrides::default()).err().unwrap().to_string();
         assert!(e.contains("invalid folo.train.source_sha256"), "{bad}: {e}");
     }
-
-    rewrite(&run, None);
-    write_model(&teacher, 3);
-    let mut t = resume(&run, 2, ResumeOverrides::default()).unwrap();
+    rewrite(&run2, None);
+    write_model(&t1, 6);
+    let mut t = resume(&run2, 2, ResumeOverrides::default()).unwrap();
     assert!(t.sources().is_none());
     assert!(t.pending_logs.iter().any(|(_, m)| m.contains("does not say which teacher file")));
     t.run().unwrap();
-    assert_eq!(stored(&run), [Value::Null, Value::Null]);
+    assert_eq!(stored(&run2), [Value::Null, Value::Null]);
 }
 
 #[test]

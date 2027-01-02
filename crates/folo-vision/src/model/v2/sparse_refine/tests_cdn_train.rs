@@ -2,15 +2,12 @@ use folo_data::AugmentConfig;
 use folo_nn::Module;
 use folo_test_support::TestDir;
 
-use super::tests::{StopAfterEpoch, save_v2, sparse_v2_cfg, tiny_train_data, tiny_v2_train_cfg};
+use super::tests::{StopAfterEpoch, fp_of_tc, save_v2, sparse_v2_cfg, tiny_train_data, tiny_v2_train_cfg};
 use super::{SPARSE_CDN_MAX_GROUPS, SPARSE_CDN_MAX_QUERIES};
 use crate::model::HeadMode;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::test_util::f32v;
-use crate::train::{
-    AutoBatchRequest, OptimizerChoice, ResumeOverrides, TrainConfig, TrainOptions, Trainer,
-    estimate_training_footprint,
-};
+use crate::train::{OptimizerChoice, ResumeOverrides, TrainConfig, TrainOptions, Trainer};
 
 #[test]
 fn cdn_and_aux_config_validation_and_json() {
@@ -52,8 +49,6 @@ fn cdn_and_aux_config_validation_and_json() {
 
 #[test]
 fn cdn_and_aux_auto_batch_footprint() {
-    // Standalone from_train_config resolves v2 overrides, adds zero model_params/fixed_bytes,
-    // increases per_sample_bytes, and tracks high-nc single-tensor peak memory.
     let v2_mc = sparse_v2_cfg("n", 80, 300, 2).with_iou_head(true).to_model_config().unwrap();
     let fp_of = |aux: bool, cdn: bool| {
         let tc = TrainConfig {
@@ -64,9 +59,8 @@ fn cdn_and_aux_auto_batch_footprint() {
             sparse_cdn_gain: if cdn { 0.5 } else { 0.0 },
             ..TrainConfig::for_arch("folo2-n")
         };
-        let req = AutoBatchRequest::from_train_config(&tc, 80, 100, None, None, None).unwrap();
-        let fp_s = estimate_training_footprint(&req).unwrap();
-        assert_eq!(fp_s, estimate_training_footprint(&req.with_model_config(v2_mc.clone())).unwrap());
+        let fp_s = fp_of_tc(&tc, 80, 100, None);
+        assert_eq!(fp_s, fp_of_tc(&tc, 80, 100, Some(v2_mc.clone())));
         fp_s
     };
     let (fp_base, fp_aux, fp_cdn, fp_both) =
@@ -78,7 +72,6 @@ fn cdn_and_aux_auto_batch_footprint() {
             && fp_both.per_sample_bytes > fp_aux.per_sample_bytes
     );
 
-    // Small image + high nc: CDN [B, N_dn, nc] tensor exceeds dense [B, nc, A] peak.
     let fp_hi = |cdn_gain| {
         let tc = TrainConfig {
             imgsz: 64,
@@ -87,10 +80,7 @@ fn cdn_and_aux_auto_batch_footprint() {
             sparse_cdn_gain: cdn_gain,
             ..TrainConfig::for_arch("folo2-n")
         };
-        estimate_training_footprint(
-            &AutoBatchRequest::from_train_config(&tc, 5000, 10, None, None, None).unwrap(),
-        )
-        .unwrap()
+        fp_of_tc(&tc, 5000, 10, None)
     };
     let (fp_hi_base, fp_hi_cdn) = (fp_hi(0.0), fp_hi(0.5));
     let min_cdn_cls = 4 * (SPARSE_CDN_MAX_QUERIES as u64) * 5000;
@@ -124,7 +114,6 @@ fn cdn_and_aux_transfer_checkpoint_validation() {
 
 #[test]
 fn cdn_and_aux_trainer_bit_exact_resume() {
-    // 2-epoch Trainer + --resume bit-exactness with sparse_aux_gain + sparse_cdn_gain + dfl_margin + o2o + close_mosaic.
     let tmp = TestDir::new("folo-sparse-cdn-resume");
     let data = tiny_train_data(1, 1, 71);
     let cfg = TrainConfig {

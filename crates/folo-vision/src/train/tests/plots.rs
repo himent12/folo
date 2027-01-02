@@ -1,14 +1,12 @@
 //! `plots`: what a run draws, that a resumed run continues it, and that a plot that fails does not stop a run.
 
-use std::sync::Mutex;
-
 use folo_api::LogLevel;
 use folo_core::DType;
 use folo_data::{Image, read_image};
 use folo_test_support::TestDir;
 
 use super::super::plots::{RunPlots, TRAIN_BATCH_FILE, input_image};
-use super::*;
+use super::{sorted_names as files, *};
 use crate::metrics::{Evaluator, Truth};
 use crate::nms::Detection;
 use crate::plots::{self, BoxOverlay, EpochRecord};
@@ -22,13 +20,6 @@ fn cfg() -> TrainConfig {
 
 fn data() -> TrainData {
     synthetic_data(10, &["circle", "square"], 3, 0.2)
-}
-
-fn files(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> =
-        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-    names.sort_unstable();
-    names
 }
 
 /// The image of `3 * h * w` bytes, one colour after the other.
@@ -102,29 +93,28 @@ fn a_run_draws_its_plots_and_a_resumed_run_continues_them() {
 #[test]
 fn plots_that_cannot_be_written_do_not_stop_a_run() {
     let dir = TestDir::new("train-plots-blocked");
-    // On every system, a folder in the place of a file is in the way.
     let blocked = [plots::LABELS_FILE, TRAIN_BATCH_FILE, plots::RESULTS_FILE].map(|f| dir.join(f));
     blocked.iter().for_each(|f| std::fs::create_dir(f).unwrap());
-    let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
-    let log = warnings.clone();
-    let sink: EventSink = Box::new(move |e| {
-        if let RunEvent::Log(l) = e
-            && l.level == LogLevel::Warn
-            && l.message.contains("could not be drawn")
-        {
-            log.lock().unwrap().push(l.message.clone());
-        }
-    });
+    let (events, sink) = collect_events();
     let mut t = Trainer::new(cfg(), data(), TrainOptions { events: Some(sink), ..opts_dir(&dir) }).unwrap();
     let summary = t.run().unwrap();
     assert!(summary.epochs.len() == 3 && summary.best_weights.is_some());
-    let warnings = warnings.lock().unwrap();
+    let warnings: Vec<String> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Log(l) if l.level == LogLevel::Warn && l.message.contains("could not be drawn") => {
+                Some(l.message.clone())
+            }
+            _ => None,
+        })
+        .collect();
     let starts = ["labels.png", "train_batch0.jpg", "the plots of the run"];
     assert_eq!(warnings.len(), 3, "{warnings:?}");
-    assert!(warnings.iter().zip(starts).all(|(w, start)| w.starts_with(start)), "{warnings:?}");
-    // The blocked `results.png` does not cost the other plots.
+    assert!(warnings.iter().zip(starts).all(|(w, s)| w.starts_with(s)), "{warnings:?}");
     assert!(blocked.iter().all(|f| f.is_dir()) && EVAL_FILES.iter().all(|f| dir.join(f).is_file()));
-    assert_eq!(files(&dir).len(), 11, "{:?}", files(&dir));
+    assert_eq!(files(&dir).len(), 11);
 }
 
 /// An evaluation with one detection, which is right.

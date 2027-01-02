@@ -68,7 +68,6 @@ fn tiny_vit_ema_copies_embeddings_and_running_stats() {
 
 #[test]
 fn resolve_window_grid_and_bilinear_matrix_properties() {
-    // Divisible fast paths, non-divisible/rectangular grids (clamped when axis < ws), and global attention.
     for (gh, gw, ws, want) in [
         (40, 40, 10, (10, 10)),
         (30, 30, 10, (10, 10)),
@@ -90,19 +89,15 @@ fn resolve_window_grid_and_bilinear_matrix_properties() {
         assert_eq!(resolve_window_grid(gh, gw, ws), want, "({gh}, {gw}, {ws})");
     }
 
-    // 1-D bilinear matrix rows always sum to 1 and preserve constant/identity vectors.
     for (src, dst) in [(4, 4), (4, 6), (6, 4), (1, 5), (40, 30), (40, 24)] {
         let m = build_bilinear_matrix_1d(src, dst);
         assert_eq!(m.len(), src * dst);
         for y in 0..dst {
             let s: f32 = m[y * src..(y + 1) * src].iter().sum();
             assert!((s - 1.0).abs() < 1e-6, "src={src} dst={dst} row={y} sum={s}");
-        }
-        if src == dst {
-            for y in 0..dst {
+            if src == dst {
                 for x in 0..src {
-                    let want = if x == y { 1.0 } else { 0.0 };
-                    assert!((m[y * src + x] - want).abs() < 1e-6);
+                    assert!((m[y * src + x] - f32::from(x == y)).abs() < 1e-6);
                 }
             }
         }
@@ -294,20 +289,14 @@ fn padded_window_mask_invariants_exact_reference_and_grad_check() {
         (4, 12, 10),
     ] {
         let wp = WindowPlan::resolve(gh, gw, ws);
-        assert!(wp.is_padded(), "expected padded plan for ({gh}, {gw}, ws={ws})");
-        assert!(wp.pad_h < wp.wh && wp.pad_w < wp.ww);
+        assert!(wp.is_padded() && wp.pad_h < wp.wh && wp.pad_w < wp.ww, "({gh}, {gw}, ws={ws})");
         for num_reg in [0usize, 4] {
             let mask = build_window_attn_mask(gh, gw, wp.wh, wp.ww, num_reg);
             let seq_w = num_reg + wp.win_tokens();
             assert_eq!(mask.len(), wp.num_windows() * seq_w);
             let mut total_valid = 0usize;
-            for w in 0..wp.num_windows() {
-                let slice = &mask[w * seq_w..(w + 1) * seq_w];
-                // Register positions + top-left spatial token (0, 0) are ALWAYS unmasked.
-                for &v in &slice[..num_reg] {
-                    assert_eq!(v, 0.0);
-                }
-                assert_eq!(slice[num_reg], 0.0, "window {w} top-left spatial token must be valid");
+            for slice in mask.chunks_exact(seq_w) {
+                assert!(slice[..=num_reg].iter().all(|&v| v == 0.0));
                 let valid_in_win = slice.iter().filter(|&&v| v == 0.0).count();
                 assert!(valid_in_win > num_reg);
                 total_valid += valid_in_win;

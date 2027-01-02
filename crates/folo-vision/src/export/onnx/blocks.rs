@@ -194,15 +194,16 @@ impl Graph {
         };
         let (mut boxes, mut classes) = (vec![], vec![]);
         for ((l, name), x) in levels.iter().zip(LEVELS).zip(feats) {
-            let p = format!("{root}.box.{name}");
-            let bb = &l.box_branch;
-            let y = self.conv(&format!("{p}.conv0"), &bb.conv0, x)?;
-            let y = self.conv(&format!("{p}.conv1"), &bb.conv1, &y)?;
-            let y = self.conv2d(&format!("{p}.out"), &bb.out, &y)?;
-            boxes.push(self.reshape(&format!("{p}.flat"), &y, &[0, r4, -1]));
-
+            let (bb, cb) = (&l.box_branch, &l.cls_branch);
+            boxes.push(self.conv_branch(
+                &format!("{root}.box.{name}"),
+                &bb.conv0,
+                &bb.conv1,
+                &bb.out,
+                x,
+                r4,
+            )?);
             let p = format!("{root}.cls.{name}");
-            let cb = &l.cls_branch;
             let y = self.conv(&format!("{p}.dw0"), &cb.dw0, x)?;
             let y = self.conv(&format!("{p}.pw0"), &cb.pw0, &y)?;
             let y = self.conv(&format!("{p}.dw1"), &cb.dw1, &y)?;

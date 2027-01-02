@@ -502,15 +502,13 @@ impl SparseQueryRefiner {
 
         let mut q = lin_f32(&self.query_proj, &q_in)?;
 
-        // 4. L Geometry-Biased Self-Attention + FFN decoder layers (collecting intermediate x_1..x_{L-1}
-        //    strictly when intermediate auxiliary deep supervision is requested, and optionally re-sampling
-        //    9-point [P3, P4, P5] features + refreshing geometry at each intermediate layer's updated boxes).
+        let lin_t = |head: &Linear, q_in: &Tensor| -> Result<Tensor> {
+            Ok(lin_f32(head, q_in)?.transpose(1, 2)?.contiguous()?)
+        };
         let mut aux_states: Vec<(Tensor, Option<(Tensor, Tensor)>)> =
             if want_aux { Vec::with_capacity(self.layers.len() - 1) } else { Vec::new() };
         if !self.layers.is_empty() {
-            let mut cur_boxes = boxes;
-            let mut boxes_xyxy = None;
-            let mut geo_rel = None;
+            let (mut cur_boxes, mut boxes_xyxy, mut geo_rel) = (boxes, None, None);
             let last_idx = self.layers.len() - 1;
             for (li, blk) in self.layers.items().iter().enumerate() {
                 q = blk.forward_with_topk_boxes_and_mask(
@@ -523,7 +521,7 @@ impl SparseQueryRefiner {
                 if li < last_idx {
                     if self.iterative {
                         let q_mid = layer_norm_f32(&self.out_norm, &q)?;
-                        let d_box_mid = lin_f32(&self.delta_box, &q_mid)?.transpose(1, 2)?.contiguous()?;
+                        let d_box_mid = lin_t(&self.delta_box, &q_mid)?;
                         if want_aux {
                             aux_states.push((q.clone(), Some((q_mid, d_box_mid.clone()))));
                         }
@@ -531,11 +529,8 @@ impl SparseQueryRefiner {
                             iter_feats.as_ref().expect("iterative keeps compressed pyramid");
                         let cur_box_k = folo_core::with_autocast(false, || topk_box_raw.add(&d_box_mid))?;
                         let (next_boxes, next_q_in) = decode_sample(&cur_box_k, [rp3, rp4, rp5])?;
-                        let q_ref = lin_f32(&self.query_proj, &next_q_in)?;
-                        q = self.apply_iter_gamma(li, &q, &q_ref)?;
-                        cur_boxes = next_boxes;
-                        boxes_xyxy = None;
-                        geo_rel = None;
+                        q = self.apply_iter_gamma(li, &q, &lin_f32(&self.query_proj, &next_q_in)?)?;
+                        (cur_boxes, boxes_xyxy, geo_rel) = (next_boxes, None, None);
                     } else if want_aux {
                         aux_states.push((q.clone(), None));
                     }
@@ -545,55 +540,50 @@ impl SparseQueryRefiner {
         drop(iter_feats);
 
         // 5. Shared Pre-LN + zero-init residual heads + scatter_add back into dense tensors.
-        let idx_cls = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+        let idx_cls = folo_core::with_autocast(false, || {
             idx_u32.unsqueeze(1)?.broadcast_to([b, nc, k_eff])?.contiguous()
         })?;
         let idx_iou =
             iou_f32.as_ref().map(|_| folo_core::with_autocast(false, || idx_u32.unsqueeze(1))).transpose()?;
-        let project_and_scatter = |q_state: &Tensor,
-                                   pre: Option<(Tensor, Tensor)>|
-         -> Result<(Tensor, Tensor, Option<Tensor>)> {
-            let (q_out, d_box) = match pre {
-                Some((q_mid, d_box_mid)) => (q_mid, d_box_mid),
-                None => {
-                    let q_out = layer_norm_f32(&self.out_norm, q_state)?;
-                    let d_box = lin_f32(&self.delta_box, &q_out)?.transpose(1, 2)?.contiguous()?;
-                    (q_out, d_box)
-                }
-            };
-            let d_cls = lin_f32(&self.delta_cls, &q_out)?.transpose(1, 2)?.contiguous()?;
-            let d_iou = match (&self.delta_iou, &iou_f32) {
-                (Some(head), Some(_)) => Some(lin_f32(head, &q_out)?.transpose(1, 2)?.contiguous()?),
-                _ => None,
-            };
-            let (box_ref, cls_ref, iou_ref) = folo_core::with_autocast(false, || -> folo_core::Result<_> {
-                let box_ref = box_f32.scatter_add(2, &idx_box, &d_box)?;
-                let cls_ref = cls_f32.scatter_add(2, &idx_cls, &d_cls)?;
-                let iou_ref = match (&iou_f32, d_iou, &idx_iou) {
-                    (Some(ir), Some(di), Some(ii)) => Some(ir.scatter_add(2, ii, &di)?),
-                    (Some(ir), _, _) => Some(ir.clone()),
-                    (None, _, _) => None,
+        let project_and_scatter =
+            |q_state: &Tensor, pre: Option<(Tensor, Tensor)>| -> Result<(Tensor, Tensor, Option<Tensor>)> {
+                let (q_out, d_box) = match pre {
+                    Some(pair) => pair,
+                    None => {
+                        let q_out = layer_norm_f32(&self.out_norm, q_state)?;
+                        let d_box = lin_t(&self.delta_box, &q_out)?;
+                        (q_out, d_box)
+                    }
                 };
-                Ok((box_ref, cls_ref, iou_ref))
-            })?;
-            Ok((box_ref, cls_ref, iou_ref))
-        };
+                let d_cls = lin_t(&self.delta_cls, &q_out)?;
+                let d_iou = match (&self.delta_iou, &iou_f32) {
+                    (Some(head), Some(_)) => Some(lin_t(head, &q_out)?),
+                    _ => None,
+                };
+                Ok(folo_core::with_autocast(false, || -> folo_core::Result<_> {
+                    let iou_ref = match (&iou_f32, d_iou, &idx_iou) {
+                        (Some(ir), Some(di), Some(ii)) => Some(ir.scatter_add(2, ii, &di)?),
+                        (Some(ir), _, _) => Some(ir.clone()),
+                        (None, _, _) => None,
+                    };
+                    let b_out = box_f32.scatter_add(2, &idx_box, &d_box)?;
+                    let c_out = cls_f32.scatter_add(2, &idx_cls, &d_cls)?;
+                    Ok((b_out, c_out, iou_ref))
+                })?)
+            };
 
-        let mut aux_layers = Vec::with_capacity(aux_states.len());
-        for (q_aux, pre) in aux_states {
-            aux_layers.push(project_and_scatter(&q_aux, pre)?);
-        }
+        let aux_layers = aux_states
+            .into_iter()
+            .map(|(q_aux, pre)| project_and_scatter(&q_aux, pre))
+            .collect::<Result<Vec<_>>>()?;
         let (box_ref, cls_ref, iou_ref) = project_and_scatter(&q, None)?;
-
-        let box_out = to_dtype_if_needed(box_ref, box_dt)?;
-        let cls_out = to_dtype_if_needed(cls_ref, cls_dt)?;
         let iou_out = match (iou_ref, iou_raw) {
             (Some(r), Some(orig)) => Some(to_dtype_if_needed(r, orig.dtype())?),
             _ => None,
         };
         Ok(SparseRefineOutput {
-            box_raw: box_out,
-            cls_raw: cls_out,
+            box_raw: to_dtype_if_needed(box_ref, box_dt)?,
+            cls_raw: to_dtype_if_needed(cls_ref, cls_dt)?,
             iou_raw: iou_out,
             train: SparseTrainOutputs { aux_layers, cdn_loss },
         })

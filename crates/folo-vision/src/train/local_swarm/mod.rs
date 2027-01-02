@@ -69,8 +69,8 @@ fn split_rank_options(
 ) -> Result<Vec<TrainOptions>> {
     let world_size = exchanges.len();
     let shared_weights = if share_weights { opts.weights.take() } else { None };
-    let (step_interval, stop, cache) = (opts.step_interval, opts.stop.clone(), opts.cache);
-    let cache_dir = opts.cache_dir.clone();
+    let (step_interval, stop, cache, cache_dir) =
+        (opts.step_interval, opts.stop.clone(), opts.cache, opts.cache_dir.clone());
     let mut rank_opts = Vec::with_capacity(world_size);
     let leader_ex = Arc::clone(&exchanges[0]) as Arc<dyn Exchange>;
     rank_opts.push(TrainOptions {
@@ -82,16 +82,12 @@ fn split_rank_options(
         let peer_ex = Arc::clone(ex) as Arc<dyn Exchange>;
         rank_opts.push(TrainOptions {
             swarm: Some(Swarm::new(ex.rank(), world_size, peer_ex)?),
-            run_dir: None,
-            events: None,
             step_interval,
             stop: stop.clone(),
             weights: shared_weights.clone(),
             cache,
             cache_dir: cache_dir.clone(),
-            warnings: Vec::new(),
-            program: None,
-            after_epoch: None,
+            ..TrainOptions::default()
         });
     }
     Ok(rank_opts)
@@ -246,6 +242,32 @@ fn shared_features(distill: Option<&DistillConfig>) -> Result<Option<Arc<VfmStor
     Ok(spec.map(VfmStore::open_spec).transpose()?.map(Arc::new))
 }
 
+fn prepare_swarm_group(
+    devices: &[Device],
+    opts: TrainOptions,
+    share_weights: bool,
+) -> Result<(GroupControl, Arc<AtomicBool>, Vec<TrainOptions>)> {
+    let exchanges = LocalExchange::group(devices.len())?;
+    let (control, stop) = (exchanges[0].control(), opts.stop.clone());
+    let rank_opts = split_rank_options(&exchanges, opts, share_weights)?;
+    Ok((control, stop, rank_opts))
+}
+
+fn validate_swarm_entry(devices: &[Device], opts: &TrainOptions) -> Result<()> {
+    validate_swarm_devices(devices)?;
+    config_error_if!(
+        opts.swarm.is_some(),
+        "LocalSwarmTrainer manages Swarm membership itself; leave TrainOptions::swarm unset"
+    );
+    Ok(())
+}
+
+macro_rules! swarm_getters {
+    ($s:ident; $($(#[$m:meta])* $name:ident -> $ty:ty => $body:expr;)*) => {
+        $($(#[$m])* pub fn $name(&$s) -> $ty { $body })*
+    };
+}
+
 impl LocalSwarmTrainer {
     /// Builds a fresh local multi-device swarm across `devices` (`devices.len() >= 2`).
     pub fn new(
@@ -254,14 +276,8 @@ impl LocalSwarmTrainer {
         data: TrainData,
         opts: TrainOptions,
     ) -> Result<Self> {
-        validate_swarm_devices(&devices)?;
-        config_error_if!(
-            opts.swarm.is_some(),
-            "LocalSwarmTrainer manages Swarm membership itself; leave TrainOptions::swarm unset"
-        );
-        let mut check_cfg = cfg.clone();
-        check_cfg.device = devices[0].to_string();
-        check_cfg.validate()?;
+        validate_swarm_entry(&devices, &opts)?;
+        TrainConfig { device: devices[0].to_string(), ..cfg.clone() }.validate()?;
         let data = view(&cfg, data)?;
         if data.train.len() < devices.len() {
             return Err(Error::Dataset("a swarm needs at least one training image per worker".into()));
@@ -281,26 +297,20 @@ impl LocalSwarmTrainer {
         drop(start);
         let total_workers = cfg.workers;
         let shared = Shared { ram: shared_ram(&cfg, &data, opts.cache)?, features };
-        let mut per_rank_base = cfg.clone();
-        per_rank_base.auto_batch = false;
-        per_rank_base.workers = partition_workers(total_workers, devices.len());
-
-        let exchanges = LocalExchange::group(devices.len())?;
-        let control = exchanges[0].control();
-        let stop = opts.stop.clone();
-        let rank_opts = split_rank_options(&exchanges, opts, true)?;
-        drop(exchanges);
-
+        let per_rank_base = TrainConfig {
+            auto_batch: false,
+            workers: partition_workers(total_workers, devices.len()),
+            ..cfg
+        };
+        let (control, stop, rank_opts) = prepare_swarm_group(&devices, opts, true)?;
         let mut trainers = build_ranks_parallel(
             devices
                 .iter()
                 .copied()
                 .zip(rank_opts)
                 .map(|(dev, r_opts)| {
-                    let mut r_cfg = per_rank_base.clone();
-                    r_cfg.device = dev.to_string();
-                    let r_data = data.clone();
-                    let r_shared = shared.clone();
+                    let r_cfg = TrainConfig { device: dev.to_string(), ..per_rank_base.clone() };
+                    let (r_data, r_shared) = (data.clone(), shared.clone());
                     move || Trainer::new_from(r_cfg, Source::View(r_data, r_shared), r_opts)
                 })
                 .collect(),
@@ -318,13 +328,8 @@ impl LocalSwarmTrainer {
         opts: TrainOptions,
         overrides: ResumeOverrides,
     ) -> Result<Self> {
-        validate_swarm_devices(&devices)?;
-        config_error_if!(
-            opts.swarm.is_some(),
-            "LocalSwarmTrainer manages Swarm membership itself; leave TrainOptions::swarm unset"
-        );
-        let ckpt = checkpoint.as_ref();
-        let shown = folo_api::json::path(ckpt);
+        validate_swarm_entry(&devices, &opts)?;
+        let (ckpt, shown) = (checkpoint.as_ref(), folo_api::json::path(checkpoint.as_ref()));
         let file = super::open_checkpoint(ckpt)?;
         let c = file
             .checkpoint()
@@ -340,8 +345,8 @@ impl LocalSwarmTrainer {
         let rank_workers = partition_workers(total_workers, devices.len());
         let distill = overrides.distill.as_ref().or(stored.distill.as_ref());
         check_teachers(distill)?;
-        let features = shared_features(distill)?;
-        let shared = Shared { ram: shared_ram(&stored, &data, opts.cache)?, features };
+        let shared =
+            Shared { ram: shared_ram(&stored, &data, opts.cache)?, features: shared_features(distill)? };
 
         // Somebody may have replaced the file by now. All workers share this one, so they start from the same tensors.
         let file = super::open_checkpoint(ckpt)?;
@@ -350,23 +355,19 @@ impl LocalSwarmTrainer {
             "{shown} changed while the run was prepared; start again"
         );
 
-        let exchanges = LocalExchange::group(devices.len())?;
-        let control = exchanges[0].control();
-        let stop = opts.stop.clone();
-        let rank_opts = split_rank_options(&exchanges, opts, false)?;
-        drop(exchanges);
-
+        let (control, stop, rank_opts) = prepare_swarm_group(&devices, opts, false)?;
         let mut trainers = build_ranks_parallel(
             devices
                 .iter()
                 .copied()
                 .zip(rank_opts)
                 .map(|(dev, r_opts)| {
-                    let (r_file, r_data) = (&file, data.clone());
-                    let mut r_ov = overrides.clone();
-                    r_ov.device = Some(dev.to_string());
-                    r_ov.workers = Some(rank_workers);
-                    let r_shared = shared.clone();
+                    let (r_file, r_data, r_shared) = (&file, data.clone(), shared.clone());
+                    let r_ov = ResumeOverrides {
+                        device: Some(dev.to_string()),
+                        workers: Some(rank_workers),
+                        ..overrides.clone()
+                    };
                     move || Trainer::resume_from(ckpt, r_file, Source::View(r_data, r_shared), r_opts, r_ov)
                 })
                 .collect(),
@@ -377,39 +378,22 @@ impl LocalSwarmTrainer {
         Ok(Self { devices, trainers, control, stop })
     }
 
-    /// Devices participating in this local swarm, in rank order.
-    pub fn devices(&self) -> &[Device] {
-        &self.devices
-    }
-
-    /// Rank 0's resolved training configuration (`folo.train`).
-    pub fn config(&self) -> &TrainConfig {
-        self.trainers[0].config()
-    }
-
-    /// Rank 0's training batches per epoch (`nb`).
-    pub fn batches_per_epoch(&self) -> usize {
-        self.trainers[0].batches_per_epoch()
-    }
-
-    /// Batches per gradient accumulation window.
-    pub fn accumulate(&self) -> usize {
-        self.trainers[0].accumulate()
-    }
-
-    /// Rank 0's `Run.resolved` summary.
-    pub fn resolved_train(&self) -> folo_api::ResolvedTrain {
-        self.trainers[0].resolved_train()
-    }
-
-    /// Shared per-GPU auto-batch plan when `auto_batch` probed GPU VRAM on a fresh run.
-    pub fn auto_batch_plan(&self) -> Option<&AutoBatchPlan> {
-        self.trainers[0].auto_batch_plan()
-    }
-
-    /// All rank trainers (index = rank) for post-run inspection.
-    pub fn trainers(&self) -> &[Trainer] {
-        &self.trainers
+    swarm_getters! {
+        self;
+        /// Devices participating in this local swarm, in rank order.
+        devices -> &[Device] => &self.devices;
+        /// Rank 0's resolved training configuration (`folo.train`).
+        config -> &TrainConfig => self.trainers[0].config();
+        /// Rank 0's training batches per epoch (`nb`).
+        batches_per_epoch -> usize => self.trainers[0].batches_per_epoch();
+        /// Batches per gradient accumulation window.
+        accumulate -> usize => self.trainers[0].accumulate();
+        /// Rank 0's `Run.resolved` summary.
+        resolved_train -> folo_api::ResolvedTrain => self.trainers[0].resolved_train();
+        /// Shared per-GPU auto-batch plan when `auto_batch` probed GPU VRAM on a fresh run.
+        auto_batch_plan -> Option<&AutoBatchPlan> => self.trainers[0].auto_batch_plan();
+        /// All rank trainers (index = rank) for post-run inspection.
+        trainers -> &[Trainer] => &self.trainers;
     }
 
     /// Runs every rank concurrently on its own thread until completion, early stopping, cancellation,

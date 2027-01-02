@@ -137,13 +137,14 @@ unsafe fn pairs8<const LAYOUT: u8>(src: &Source, base: usize, at: &[usize; 8]) -
             }
         }
         PLANAR_U8 => {
-            for c in 0..3 {
+            let [out0, out1] = &mut out;
+            for (c, (o0, o1)) in out0.iter_mut().zip(out1.iter_mut()).enumerate() {
                 let base = base.wrapping_add(c * src.plane);
                 let pair =
                     |i: usize| unsafe { src.at(base.wrapping_add(at[i])).cast::<i16>().read_unaligned() };
                 let v = _mm_set_epi16(pair(7), pair(6), pair(5), pair(4), pair(3), pair(2), pair(1), pair(0));
                 let v = _mm256_cvtepu16_epi32(v);
-                (out[0][c], out[1][c]) = (byte(v), _mm256_cvtepi32_ps(_mm256_srli_epi32::<8>(v)));
+                (*o0, *o1) = (byte(v), _mm256_cvtepi32_ps(_mm256_srli_epi32::<8>(v)));
             }
         }
         PLANAR_F32 => {
@@ -153,9 +154,10 @@ unsafe fn pairs8<const LAYOUT: u8>(src: &Source, base: usize, at: &[usize; 8]) -
                 let v = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(255.0));
                 _mm256_cvtepi32_ps(_mm256_cvttps_epi32(v))
             };
-            for c in 0..3 {
+            let [out0, out1] = &mut out;
+            for (c, (o0, o1)) in out0.iter_mut().zip(out1.iter_mut()).enumerate() {
                 let [a, b] = unsafe { words8(src, base.wrapping_add(c * src.plane), at) };
-                (out[0][c], out[1][c]) = (denorm(a), denorm(b));
+                (*o0, *o1) = (denorm(a), denorm(b));
             }
         }
         _ => unreachable!("unknown pixel layout"),
@@ -274,9 +276,9 @@ unsafe fn strip<const LAYOUT: u8, const AXIS: usize>(
                     }
                 }
             }
-            for c in 0..3 {
-                for h in 0..HALVES {
-                    out[c][h] = lerp(rows[0].1[c][h], rows[1].1[c][h], inv, t);
+            for (c, out_c) in out.iter_mut().enumerate() {
+                for (h, dst) in out_c.iter_mut().enumerate() {
+                    *dst = lerp(rows[0].1[c][h], rows[1].1[c][h], inv, t);
                 }
             }
         }

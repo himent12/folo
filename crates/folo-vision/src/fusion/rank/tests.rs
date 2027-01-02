@@ -518,17 +518,9 @@ fn frozen_rank() -> RankTable<FEATURES> {
 }
 
 fn iou_rank(coefficients: [f32; 2]) -> RankTable<IOU_FEATURES> {
-    let mut linear = [0.; IOU_FEATURES];
-    linear[FEATURES..].copy_from_slice(&coefficients);
-    RankTable {
-        center: [0.; IOU_FEATURES],
-        gain: [1.; IOU_FEATURES],
-        bias: [0.; 12],
-        output: [0.; 12],
-        linear,
-        shift: 0.,
-        input: [[0.; 12]; IOU_FEATURES],
-    }
+    let mut t = crate::test_util::test_rank_table(0.0);
+    t.linear[FEATURES..].copy_from_slice(&coefficients);
+    t
 }
 
 #[test]

@@ -120,71 +120,79 @@ pub(super) fn split_groups(groups: Vec<ParamGroup>, scale: f64, decay: f64) -> V
 mod tests {
     use super::*;
 
+    fn mk_group(base: &str, names: &[String]) -> ParamGroup {
+        ParamGroup::new(base, names.iter().map(|n| (n.clone(), folo_core::Tensor::zeros([1]))).collect())
+            .lr(1.0)
+    }
+
+    fn lr_of(groups: &[ParamGroup], name: &str) -> f64 {
+        groups.iter().find(|g| g.params.iter().any(|(n, _)| n == name)).unwrap().base_lr
+    }
+
+    fn assert_lrs(
+        groups: &[ParamGroup],
+        scale: f64,
+        decay: f64,
+        items: impl IntoIterator<Item = (String, i32)>,
+    ) {
+        for (name, dist) in items {
+            let want = if dist < 0 { 1.0 } else { scale * decay.powi(dist) };
+            assert!((lr_of(groups, &name) - want).abs() < 1e-12, "{name}");
+        }
+    }
+
     #[test]
-    fn vit_block_names_scale_all_twelve_layers_and_ignore_nested_blocks() {
-        for prefix in ["backbone.", "backbone.vit."] {
-            for block in ["block", "blocks."] {
-                let mut expected = vec![
-                    (format!("{prefix}patch_embed.proj.weight"), 13),
-                    (format!("{prefix}pos_embed"), 13),
-                    (format!("{prefix}register_tokens"), 13),
-                    (format!("{prefix}norm.weight"), 0),
-                    (format!("{prefix}sta_p3.weight"), 0),
-                    ("backbone.psa.block0.attn.weight".into(), 0),
-                    ("backbone.unknown.block99.weight".into(), 0),
-                ];
-                for i in 0..12 {
-                    expected.push((format!("{prefix}{block}{i}.attn.weight"), 12 - i));
-                }
-                let params =
-                    expected.iter().map(|(n, _)| (n.clone(), folo_core::Tensor::zeros([1]))).collect();
-                let groups = split_groups(vec![ParamGroup::new("decay", params).lr(1.0)], 0.25, 0.5);
-                for (name, distance) in expected {
-                    let g = groups.iter().find(|g| g.params.iter().any(|(n, _)| n == &name)).unwrap();
-                    assert_eq!(g.base_lr, 0.25 * 0.5_f64.powi(distance), "{name}");
-                }
-            }
+    fn vit_convnext_and_multi_group_backbone_depths() {
+        for (prefix, block) in
+            ["backbone.", "backbone.vit."].into_iter().flat_map(|p| ["block", "blocks."].map(|b| (p, b)))
+        {
+            let mut exp: Vec<(String, i32)> = [
+                ("patch_embed.proj.weight", 13),
+                ("pos_embed", 13),
+                ("register_tokens", 13),
+                ("norm.weight", 0),
+                ("sta_p3.weight", 0),
+            ]
+            .map(|(k, d)| (format!("{prefix}{k}"), d))
+            .into_iter()
+            .chain([
+                ("backbone.psa.block0.attn.weight".into(), 0),
+                ("backbone.unknown.block99.weight".into(), 0),
+            ])
+            .chain((0..12).map(|i| (format!("{prefix}{block}{i}.attn.weight"), 12 - i)))
+            .collect();
+            let names: Vec<_> = exp.iter().map(|(n, _)| n.clone()).collect();
+            assert_lrs(&split_groups(vec![mk_group("decay", &names)], 0.25, 0.5), 0.25, 0.5, exp.drain(..));
         }
         assert_eq!(backbone_param_depth("backbone.psa.block0.attn.weight", 12), Some((4, 4)));
         for name in ["head.block0.weight", "backbone.unknown.block0.weight", "backbone.block0x.weight"] {
             assert_eq!(backbone_param_depth(name, 12), None, "{name}");
         }
-    }
-
-    #[test]
-    fn convnext_depth_follows_the_stages_and_groups_the_long_stage_by_three() {
         for (stage2, last) in [(9, 7), (27, 13)] {
-            let mut expected = vec![
-                ("backbone.cnx_stem.conv.weight".to_string(), 0),
-                ("backbone.cnx_stem.norm.weight".into(), 0),
-                ("backbone.cnx_stage0.block2.gamma".into(), 1),
-                ("backbone.cnx_down1.conv.weight".into(), 2),
-                ("backbone.cnx_stage1.block0.dwconv.weight".into(), 2),
-                ("backbone.cnx_down2.norm.weight".into(), 3),
-                ("backbone.cnx_down3.conv.weight".into(), last - 1),
-                ("backbone.cnx_stage3.block2.pwconv1.weight".into(), last - 1),
-                ("backbone.cnx_norm.weight".into(), last),
-                ("backbone.cnx_p2.conv.weight".into(), last),
-            ];
-            expected.extend((0..stage2).map(|j| (format!("backbone.cnx_stage2.block{j}.gamma"), 3 + j / 3)));
-            let params = expected.iter().map(|(n, _)| (n.clone(), folo_core::Tensor::zeros([1]))).collect();
-            let groups = split_groups(vec![ParamGroup::new("decay", params).lr(1.0)], 0.5, 0.85);
-            for (name, depth) in expected {
-                assert_eq!(backbone_param_depth(&name, stage2), Some((depth, last)), "{name}");
-                let g = groups.iter().find(|g| g.params.iter().any(|(n, _)| n == &name)).unwrap();
-                let want = 0.5 * 0.85_f64.powi((last - depth) as i32);
-                assert!((g.base_lr - want).abs() < 1e-12, "{name}: {} vs {want}", g.base_lr);
+            let exp: Vec<(String, usize)> = [
+                ("cnx_stem.conv.weight", 0),
+                ("cnx_stem.norm.weight", 0),
+                ("cnx_stage0.block2.gamma", 1),
+                ("cnx_down1.conv.weight", 2),
+                ("cnx_stage1.block0.dwconv.weight", 2),
+                ("cnx_down2.norm.weight", 3),
+                ("cnx_down3.conv.weight", last - 1),
+                ("cnx_stage3.block2.pwconv1.weight", last - 1),
+                ("cnx_norm.weight", last),
+                ("cnx_p2.conv.weight", last),
+            ]
+            .into_iter()
+            .map(|(n, d)| (format!("backbone.{n}"), d))
+            .chain((0..stage2).map(|j| (format!("backbone.cnx_stage2.block{j}.gamma"), 3 + j / 3)))
+            .collect();
+            let names: Vec<_> = exp.iter().map(|(n, _)| n.clone()).collect();
+            let groups = split_groups(vec![mk_group("decay", &names)], 0.5, 0.85);
+            for (name, depth) in &exp {
+                assert_eq!(backbone_param_depth(name, stage2), Some((*depth, last)), "{name}");
             }
+            assert_lrs(&groups, 0.5, 0.85, exp.into_iter().map(|(n, d)| (n, (last - d) as i32)));
         }
-    }
-
-    #[test]
-    fn vit_depth_uses_the_deepest_block_across_all_base_groups() {
-        let group = |base: &str, names: &[&str]| {
-            let params = names.iter().map(|n| (n.to_string(), folo_core::Tensor::zeros([1]))).collect();
-            ParamGroup::new(base, params).lr(1.0)
-        };
-        let names = [
+        let d12 = [
             ("backbone.patch_embed.proj.weight", 13),
             ("backbone.vit.pos_embed", 13),
             ("backbone.register_tokens", 13),
@@ -193,53 +201,42 @@ mod tests {
             ("backbone.norm.weight", 0),
             ("backbone.sta_p4.weight", 0),
         ];
-        let groups = split_groups(
-            vec![
-                group("decay", &names.map(|x| x.0)),
-                group("bias", &["backbone.vit.blocks.11.norm.bias", "head.blocks.15.bias"]),
-            ],
+        let b12 = [("backbone.vit.blocks.11.norm.bias", 1), ("head.blocks.15.bias", -1)];
+        let g12 = split_groups(
+            vec![mk_group("decay", &d12.map(|x| x.0.into())), mk_group("bias", &b12.map(|x| x.0.into()))],
             0.25,
             0.5,
         );
-        let lr =
-            |name: &str| groups.iter().find(|g| g.params.iter().any(|(n, _)| n == name)).unwrap().base_lr;
-        for (name, distance) in names {
-            assert_eq!(lr(name), 0.25 * 0.5f64.powi(distance), "{name}");
-        }
-        assert_eq!(lr("backbone.vit.blocks.11.norm.bias"), 0.125);
-        assert_eq!(lr("head.blocks.15.bias"), 1.0);
-    }
+        assert_lrs(&g12, 0.25, 0.5, d12.into_iter().chain(b12).map(|(n, d)| (n.into(), d)));
 
-    #[test]
-    fn vit_block_names_scale_all_twenty_four_layers_for_dinov2_l() {
-        let mut decay_names = vec![
-            ("backbone.patch_embed.weight".to_string(), 25),
-            ("backbone.pos_embed".to_string(), 25),
-            ("backbone.register_tokens".to_string(), 25),
-            ("backbone.norm.weight".to_string(), 0),
-            ("backbone.sta_s4.conv.weight".to_string(), 0),
-            ("backbone.sta_fuse_p3.conv.weight".to_string(), 0),
-        ];
-        for i in 0..24 {
-            decay_names.push((format!("backbone.block{i}.qkv.weight"), 24 - i));
-        }
-        let bias_names = vec![
-            ("backbone.block0.ls1".to_string(), 24),
-            ("backbone.block11.ls2".to_string(), 13),
-            ("backbone.block23.norm2.bias".to_string(), 1),
-            ("head.cls.bias".to_string(), -1),
-        ];
-        let to_group = |base: &str, items: &[(String, i32)]| {
-            let params = items.iter().map(|(n, _)| (n.clone(), folo_core::Tensor::zeros([1]))).collect();
-            ParamGroup::new(base, params).lr(1.0)
-        };
-        let groups =
-            split_groups(vec![to_group("decay", &decay_names), to_group("bias", &bias_names)], 0.25, 0.85);
-        let lr =
-            |name: &str| groups.iter().find(|g| g.params.iter().any(|(n, _)| n == name)).unwrap().base_lr;
-        for (name, dist) in decay_names.into_iter().chain(bias_names) {
-            let expected = if dist < 0 { 1.0 } else { 0.25 * 0.85_f64.powi(dist) };
-            assert!((lr(&name) - expected).abs() < 1e-12, "{name}: got {}, expected {expected}", lr(&name));
-        }
+        let d24: Vec<(String, i32)> = [
+            ("backbone.patch_embed.weight", 25),
+            ("backbone.pos_embed", 25),
+            ("backbone.register_tokens", 25),
+            ("backbone.norm.weight", 0),
+            ("backbone.sta_s4.conv.weight", 0),
+            ("backbone.sta_fuse_p3.conv.weight", 0),
+        ]
+        .into_iter()
+        .map(|(n, d)| (n.into(), d))
+        .chain((0..24).map(|i| (format!("backbone.block{i}.qkv.weight"), 24 - i)))
+        .collect();
+        let b24: Vec<(String, i32)> = [
+            ("backbone.block0.ls1", 24),
+            ("backbone.block11.ls2", 13),
+            ("backbone.block23.norm2.bias", 1),
+            ("head.cls.bias", -1),
+        ]
+        .map(|(n, d)| (n.into(), d))
+        .into();
+        let g24 = split_groups(
+            vec![
+                mk_group("decay", &d24.iter().map(|x| x.0.clone()).collect::<Vec<_>>()),
+                mk_group("bias", &b24.iter().map(|x| x.0.clone()).collect::<Vec<_>>()),
+            ],
+            0.25,
+            0.85,
+        );
+        assert_lrs(&g24, 0.25, 0.85, d24.into_iter().chain(b24));
     }
 }

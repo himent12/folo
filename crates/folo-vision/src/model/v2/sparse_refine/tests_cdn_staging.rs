@@ -4,7 +4,7 @@ use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
 
 use super::cdn::{DnBatch, DnLayout, cdn_layer_loss, prepare_dn_batch, prepare_dn_batch_within};
-use super::tests::{sample_targets_32, small_refiner};
+use super::tests::{bits_of, cdn_input, leaf_on, sample_targets_32, small_refiner};
 use super::*;
 use crate::loss::{ClsLossKind, LossConfig};
 
@@ -26,17 +26,12 @@ fn segments(dn: &DnBatch) -> Vec<&Tensor> {
     v
 }
 
-fn bits(t: &Tensor) -> Vec<u32> {
-    t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
-}
-
 fn distinct_storages(dn: &DnBatch) -> usize {
     segments(dn).iter().map(|t| t.storage_ptr_id()).collect::<std::collections::HashSet<_>>().len()
 }
 
 #[test]
 fn cdn_staging_falls_back_to_separate_uploads_past_the_storage_limit() {
-    // A private context: other tests trace dispatches on the shared one.
     let gpu = folo_gpu::GpuContext::new()
         .ok()
         .filter(|ctx| ctx.summary().device_type != "Cpu" && ctx.caps().max_storage_buffers >= 8)
@@ -44,16 +39,9 @@ fn cdn_staging_falls_back_to_separate_uploads_past_the_storage_limit() {
             folo_gpu::register(ctx, Device::Gpu(24)).unwrap();
             Device::Gpu(24)
         });
-    let targets = sample_targets_32(); // 2 and 1 boxes, so the batch also stages a padding mask.
+    let targets = sample_targets_32();
     let loss_cfg = LossConfig { reg_max: 8, cls_loss: ClsLossKind::Vfl, ..LossConfig::default() };
-    let cdn_in = SparseCdnInput {
-        targets: &targets,
-        cdn_cfg: CdnConfig::with_groups(3),
-        loss_cfg: &loss_cfg,
-        iou_loss_gain: 0.75,
-        cdn_gain: 1.0,
-        seed: 42,
-    };
+    let cdn_in = cdn_input(&targets, 3, &loss_cfg, 0.75, 1.0, 42);
     for dev in [Some(Device::Cpu), gpu].into_iter().flatten() {
         let mut sp = small_refiner(1, 8, 5, true, &mut Rng::seed(2142)).with_dfl_margin(1);
         sp.to_device(dev).unwrap();
@@ -64,18 +52,15 @@ fn cdn_staging_falls_back_to_separate_uploads_past_the_storage_limit() {
         let packed = prepare_dn_batch(&sp, &cdn_in, LEVELS, 32.0, 32.0, &bins, dev).unwrap().unwrap();
         assert_eq!(distinct_storages(&packed), 1, "{dev:?}: a small batch must stay one upload");
 
-        // The packed buffer's exact size still packs; one element less splits it, and every segment
-        // stays inside that limit.
         let lay = DnLayout::new(packed.b * packed.n_dn, 8, 5, Some([packed.b * packed.g_eff, 4])).unwrap();
         let total = lay.total as u64 * 4;
         assert_eq!(distinct_storages(&within(Some(total))), 1);
         let split = within(Some(total - 4));
         let segs = segments(&split);
-        assert_eq!(segs.len(), 9);
-        assert_eq!(distinct_storages(&split), segs.len(), "{dev:?}: each segment needs its own buffer");
+        assert_eq!((segs.len(), distinct_storages(&split)), (9, 9));
         for (i, (s, p)) in segs.iter().zip(segments(&packed)).enumerate() {
             assert!(s.layout().offset() == 0 && (s.numel() as u64 * 4) < total);
-            assert_eq!((s.dims(), bits(s)), (p.dims(), bits(p)), "{dev:?}: segment {i}");
+            assert_eq!((s.dims(), bits_of(s)), (p.dims(), bits_of(p)), "{dev:?}: segment {i}");
         }
         for (a, b) in [
             (&split.dn_ax, &packed.dn_ax),
@@ -85,14 +70,11 @@ fn cdn_staging_falls_back_to_separate_uploads_past_the_storage_limit() {
             (&split.sampling_boxes.x1, &packed.sampling_boxes.x1),
             (&split.sampling_boxes.y2, &packed.sampling_boxes.y2),
         ] {
-            assert_eq!(bits(a), bits(b));
+            assert_eq!(bits_of(a), bits_of(b));
         }
 
-        // The layer loss and its gradients do not depend on how the batch was staged.
         let mut rng = Rng::seed(7);
-        let mut rand = |dims: &[usize]| {
-            Tensor::rand_uniform(dims, -0.5, 0.5, &mut rng).to_device(dev).unwrap().detach().requires_grad_()
-        };
+        let mut rand = |dims: &[usize]| leaf_on(&Tensor::rand_uniform(dims, -0.5, 0.5, &mut rng), dev, true);
         let (db, dc) = (rand(packed.dn_box_base.dims()), rand(packed.dn_cls_base.dims()));
         let di = rand(&[packed.b * packed.g_eff, packed.group_size, 1]);
         let bins_1d = bins.reshape([1, 1, 8]).unwrap();
@@ -101,7 +83,12 @@ fn cdn_staging_falls_back_to_separate_uploads_past_the_storage_limit() {
                 cdn_layer_loss(dn, &db, &dc, Some(&di), &bins_1d, 8, 1, 32.0, 32.0, &loss_cfg, 0.75, false)
                     .unwrap();
             let g = l.backward().unwrap();
-            [bits(&l), bits(g.get(&db).unwrap()), bits(g.get(&dc).unwrap()), bits(g.get(&di).unwrap())]
+            [
+                bits_of(&l),
+                bits_of(g.get(&db).unwrap()),
+                bits_of(g.get(&dc).unwrap()),
+                bits_of(g.get(&di).unwrap()),
+            ]
         };
         assert_eq!(run(&split), run(&packed), "{dev:?}: loss or gradients changed with the staging path");
     }

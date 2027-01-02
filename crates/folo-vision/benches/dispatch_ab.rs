@@ -1,6 +1,5 @@
-//! Host cost of a fused GPU forward with the bind-group cache on and off, interleaved in one process.
-//! Run with `cargo bench -p folo-vision --bench dispatch_ab`
-//! (`FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`, `FOLO_BENCH_BATCH`, `FOLO_BENCH_ROUNDS`).
+//! Bind-group cache A/B GPU bench (`cargo bench -p folo-vision --bench dispatch_ab`).
+//! Env: `FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`, `FOLO_BENCH_BATCH`, `FOLO_BENCH_ROUNDS`.
 
 mod common;
 
@@ -24,8 +23,7 @@ fn main() {
     );
     let batches: Vec<usize> = env_parsed_list("FOLO_BENCH_BATCH", "1");
     for_gpu_configs(dev, &ctx, "n", "f32,f16tc", "skipping ", |scale, _, prec, want_tc| {
-        let model = gpu_fused_model(scale, dev, prec);
-        let _g = no_grad();
+        let (model, _g) = (gpu_fused_model(scale, dev, prec), no_grad());
         for &batch in &batches {
             let x = gpu_rand_input(batch, dev, prec, &mut Rng::seed(0));
             let forward = || drop(black_box(model.forward(&x).expect("forward")));
@@ -42,10 +40,9 @@ fn main() {
                         synchronize(dev).expect("sync");
                         call.push(ms(t.elapsed()));
                     }
-                    let pipe = gpu_throughput(dev, 0, 30, forward);
                     res[m][0].push(median(&mut enc));
                     res[m][1].push(median(&mut call));
-                    res[m][2].push(pipe);
+                    res[m][2].push(gpu_throughput(dev, 0, 30, forward));
                 }
                 let mode = |m: usize| format!("{:.3} {:.3} {:.3}", res[m][0][r], res[m][1][r], res[m][2][r]);
                 println!(

@@ -112,7 +112,6 @@ impl TalConfig {
     pub fn o2o() -> Self {
         Self::default().one_to_one()
     }
-
     /// These settings with the one-to-one selection (`topk = 7`, `topk2 = Some(1)`).
     pub fn one_to_one(self) -> Self {
         Self { topk: 7, topk2: Some(1), ..self }

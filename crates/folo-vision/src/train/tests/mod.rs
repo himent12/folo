@@ -116,6 +116,11 @@ pub(super) fn micro_on(device: &str, epochs: u32, patience: u32, opts: TrainOpti
     Trainer::new(cfg, synthetic_data(10, &["circle", "square"], 3, 0.2), opts).unwrap()
 }
 
+/// Build a [`Trainer`] with default [`TrainOptions`].
+pub(in crate::train) fn new_tr(cfg: TrainConfig, data: TrainData) -> Trainer {
+    Trainer::new(cfg, data, TrainOptions::default()).unwrap()
+}
+
 /// Build [`TrainOptions`] targeting `dir` with default settings.
 pub(in crate::train) fn opts_dir(dir: &Path) -> TrainOptions {
     TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() }
@@ -148,6 +153,23 @@ pub(in crate::train) fn swarm_resume(
 /// Read and parse a JSON file at `path`.
 pub(in crate::train) fn read_json(path: impl AsRef<Path>) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Build an event collector returning `(captured_events, event_sink)`.
+pub(in crate::train) fn collect_events() -> (Arc<std::sync::Mutex<Vec<RunEvent>>>, EventSink) {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    (events, Box::new(move |e: &RunEvent| sink.lock().unwrap().push(e.clone())))
+}
+
+/// Sorted filenames directly inside `dir`.
+pub(in crate::train) fn sorted_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 macro_rules! delegate_dataset {
@@ -185,7 +207,7 @@ pub(super) fn assert_bit_exact_resume(
     dir_tag: &str,
     mid_check: impl FnOnce(&Trainer),
 ) -> Trainer {
-    let mut cont = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
+    let mut cont = new_tr(cfg.clone(), data.clone());
     assert_eq!(cont.run().unwrap().epochs_completed, 2);
     let dir = folo_test_support::TestDir::new(dir_tag);
     let mut part = Trainer::new(cfg, data.clone(), opts_stop(&dir, 1)).unwrap();
@@ -370,13 +392,8 @@ fn device_loss_is_explained_and_reported() {
     );
 
     let reported = |e: Error, last: Option<(&Path, u32)>| {
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = events.clone();
-        let opts = TrainOptions {
-            events: Some(Box::new(move |e: &RunEvent| sink.lock().unwrap().push(e.clone()))),
-            ..TrainOptions::default()
-        };
-        let mut t = micro(1, 100, opts);
+        let (events, sink) = collect_events();
+        let mut t = micro(1, 100, TrainOptions { events: Some(sink), ..TrainOptions::default() });
         t.last_saved = last.map(|(p, n)| (p.to_path_buf(), n));
         assert!(t.report_end(Err(e)).is_err());
         let ev = events.lock().unwrap();

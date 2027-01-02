@@ -69,7 +69,7 @@ fn validate_golsd_logits(
         return Err(invalid(format!(
             "box logits shapes ({:?}, {:?}) mismatch [B, 4*reg_max, A]",
             early.dims(),
-            final_t.dims(),
+            final_t.dims()
         )));
     }
     if final_t.device() != early.device() {
@@ -216,33 +216,23 @@ mod tests {
             Tensor::from_slice(&[1.0f32, 0.0, 0.75, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.25, 0.0, 0.9], [b, a])
                 .unwrap();
 
-        // Identical logits -> exact 0 loss
-        let zero_l = go_lsd_loss(&early, &early, &fg_mask, 2.0).unwrap().item::<f32>().unwrap();
-        assert!(zero_l.abs() < 1e-6, "identical logits should give 0 KL, got {zero_l}");
+        assert!(go_lsd_loss(&early, &early, &fg_mask, 2.0).unwrap().item::<f32>().unwrap().abs() < 1e-6);
 
-        // Distinct logits -> strictly positive loss; final teacher receives NO gradient
-        let e_leaf = early.detach().requires_grad_();
-        let f_leaf = final_t.detach().requires_grad_();
+        let (e_leaf, f_leaf) = (early.detach().requires_grad_(), final_t.detach().requires_grad_());
         let loss = go_lsd_loss(&e_leaf, &f_leaf, &fg_mask, 2.5).unwrap();
         assert!(loss.item::<f32>().unwrap() > 0.0);
         let grads = loss.backward().unwrap();
-        assert!(grads.get(&f_leaf).is_none(), "final_box_logits must be detached");
+        assert!(grads.get(&f_leaf).is_none());
         let ge = grads.get(&e_leaf).unwrap().to_vec::<f32>().unwrap();
         assert!(ge.iter().all(|v| v.is_finite()) && ge.iter().any(|v| v.abs() > 1e-5));
 
-        // Background anchors (mask == 0) receive exact zero gradient
+        let mv = fg_mask.to_vec::<f32>().unwrap();
         for img in 0..b {
-            for an in 0..a {
-                let m = fg_mask.to_vec::<f32>().unwrap()[img * a + an];
-                if m == 0.0 {
-                    for c in 0..4 * rm {
-                        assert_eq!(ge[(img * 4 * rm + c) * a + an], 0.0);
-                    }
-                }
+            for an in (0..a).filter(|&an| mv[img * a + an] == 0.0) {
+                assert!((0..4 * rm).all(|c| ge[(img * 4 * rm + c) * a + an] == 0.0));
             }
         }
 
-        // Finite-difference gradient check
         grad_check_with(
             |v| go_lsd_loss(&v[0], &final_t, &fg_mask, 2.0),
             std::slice::from_ref(&early),
@@ -250,7 +240,6 @@ mod tests {
         )
         .unwrap();
 
-        // Sparse assignment helper matches dense go_lsd_loss scaled by B * weight
         let asg = BatchAssignment {
             batch: b,
             num_anchors: a,
@@ -266,12 +255,10 @@ mod tests {
         let dense_val = go_lsd_loss(&early, &final_t, &fg_mask, 2.0).unwrap().item::<f32>().unwrap();
         let sparse_val =
             go_lsd_loss_for_assignment(&early, &final_t, &asg, rm, 2.0, 0.5).unwrap().item::<f32>().unwrap();
-        assert!((sparse_val - (b as f32) * 0.5 * dense_val).abs() < 1e-5, "{sparse_val} vs {dense_val}");
+        assert!((sparse_val - (b as f32) * 0.5 * dense_val).abs() < 1e-5);
 
-        // Empty mask -> connected zero with zero gradients
-        let z_mask = Tensor::zeros([b, a]);
         let e2 = early.detach().requires_grad_();
-        let l0 = go_lsd_loss(&e2, &final_t, &z_mask, 2.0).unwrap();
+        let l0 = go_lsd_loss(&e2, &final_t, &Tensor::zeros([b, a]), 2.0).unwrap();
         assert_eq!(l0.item::<f32>().unwrap(), 0.0);
         assert!(l0.backward().unwrap().get(&e2).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0));
     }

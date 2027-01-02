@@ -211,7 +211,7 @@ impl FoloDepthModel {
         self.detector.set_imgsz(imgsz);
     }
 
-    crate::task_head::task_model_common!(fuse: decoder);
+    crate::task_head::task_model_common!(fuse: decoder; io);
 
     /// The largest stride: the sides of an input must be multiples of it.
     pub(crate) fn stride(&self) -> u32 {

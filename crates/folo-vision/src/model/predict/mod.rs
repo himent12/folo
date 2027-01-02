@@ -535,14 +535,14 @@ impl HeadOutput {
                     continue;
                 }
                 let img_box = self.box_raw.narrow(0, i, 1)?;
-                let mut p = wants.side.then(|| Vec::with_capacity(cands.len()));
-                let mut bp = wants.bin.then(|| Vec::with_capacity(cands.len()));
-                let mut ent = wants.ent.then(|| Vec::with_capacity(cands.len()));
+                let (mut p, mut bp, mut ent) = (
+                    wants.side.then(|| Vec::with_capacity(cands.len())),
+                    wants.bin.then(|| Vec::with_capacity(cands.len())),
+                    wants.ent.then(|| Vec::with_capacity(cands.len())),
+                );
                 let ent_ch = if wants.moments() { 8 } else { 0 };
                 for chunk in cands.chunks(max_cols) {
                     let mut idx: Vec<u32> = chunk.iter().map(|c| c.anchor).collect();
-                    // Pad a lone candidate to 2 columns so GPU softmax/reduce take the column kernels
-                    // (`inner > 1`) used by the dense path, keeping bit-for-bit parity.
                     if idx.len() == 1 && max_cols >= 2 {
                         idx.push(idx[0]);
                     }
@@ -552,22 +552,15 @@ impl HeadOutput {
                     let raw = dfl_stats_with(&gathered, rm, k.as_ref(), wants.moments(), wants.ent)?
                         .to_vec::<f32>()?;
                     for (m, c) in chunk.iter().enumerate() {
-                        let stride = strides[c.anchor as usize];
                         let (ps, bs, es) = decode_dfl_stats(
                             wants,
-                            stride,
+                            strides[c.anchor as usize],
                             |s| (raw[s * cols + m], raw[(4 + s) * cols + m]),
                             || raw[ent_ch * cols + m],
                         );
-                        if let (Some(pv), Some(v)) = (&mut p, ps) {
-                            pv.push(v);
-                        }
-                        if let (Some(bv), Some(v)) = (&mut bp, bs) {
-                            bv.push(v);
-                        }
-                        if let (Some(ev), Some(v)) = (&mut ent, es) {
-                            ev.push(v);
-                        }
+                        p.iter_mut().zip(ps).for_each(|(v, x)| v.push(x));
+                        bp.iter_mut().zip(bs).for_each(|(v, x)| v.push(x));
+                        ent.iter_mut().zip(es).for_each(|(v, x)| v.push(x));
                     }
                 }
                 results.push(ImageCandidates {

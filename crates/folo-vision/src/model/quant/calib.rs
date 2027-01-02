@@ -371,15 +371,12 @@ impl Observe<'_> {
 
 impl Exec for Observe<'_> {
     type A = Tensor;
-
     fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> {
         self.record_ret(name, conv.forward(x)?)
     }
-
     fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<Tensor> {
         self.record_ret(name, stem.forward(x)?)
     }
-
     fn conv(
         &mut self,
         name: &str,
@@ -389,40 +386,31 @@ impl Exec for Observe<'_> {
     ) -> Result<Tensor> {
         self.record_ret(name, conv_f32(conv, parts, res)?)
     }
-
     fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &Tensor, _out_f32: bool) -> Result<Tensor> {
         self.record_ret(name, rep.forward(x)?)
     }
-
     fn conv_f32(&mut self, _name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> {
         conv.forward(x)
     }
-
     fn quantize(&mut self, name: &str, x: &Tensor) -> Result<Tensor> {
         self.record_ret(name, x.clone())
     }
-
     fn dequantize(&mut self, x: &Tensor) -> Result<Tensor> {
         Ok(x.clone())
     }
-
     fn narrow(&mut self, x: &Tensor, start: usize, len: usize) -> Result<Tensor> {
         Ok(x.narrow(1, start, len)?)
     }
-
     fn max_pool(&mut self, x: &Tensor, k: usize) -> Result<Tensor> {
         Ok(x.max_pool2d(k, 1, k / 2)?)
     }
-
     fn upsample2(&mut self, x: &Tensor) -> Result<Tensor> {
         Ok(x.upsample_nearest2d(2)?)
     }
-
     fn space_to_depth2_parts(&mut self, x: &Tensor, _consumer_is_f32: bool) -> Result<[Tensor; 4]> {
         let (c, spd) = (x.dims4()?.1, space_to_depth_2x2(x)?);
         Ok([spd.narrow(1, 0, c)?, spd.narrow(1, c, c)?, spd.narrow(1, 2 * c, c)?, spd.narrow(1, 3 * c, c)?])
     }
-
     fn dims(&self, x: &Tensor) -> [usize; 4] {
         let d = x.dims();
         [d[0], d[1], d[2], d[3]]

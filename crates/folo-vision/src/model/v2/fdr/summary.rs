@@ -141,11 +141,7 @@ unsafe fn fdr_summary_side_avx2(
 }
 
 fn fdr_summary_cpu(box_logits: &Tensor, reg_max: usize) -> Result<Tensor> {
-    let l_f32 = if box_logits.dtype() == DType::F32 {
-        box_logits.clone()
-    } else {
-        box_logits.to_dtype(DType::F32)?
-    };
+    let l_f32 = super::super::to_f32(box_logits.clone())?;
     let (b, _, h, w) = l_f32.dims4()?;
     let hw = h * w;
     if b == 0 || hw == 0 {
@@ -189,11 +185,7 @@ fn fdr_summary_cpu(box_logits: &Tensor, reg_max: usize) -> Result<Tensor> {
 
 pub(super) fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins_norm: &Tensor) -> Result<Tensor> {
     let (b, _, h, w) = box_logits.dims4()?;
-    let l_f32 = if box_logits.dtype() == DType::F32 {
-        box_logits.clone()
-    } else {
-        box_logits.to_dtype(DType::F32)?
-    };
+    let l_f32 = super::super::to_f32(box_logits.clone())?;
     let l5 = l_f32.reshape([b, 4, reg_max, h, w])?;
     let p = l5.softmax(2)?;
     let log_p = l5.log_softmax(2)?;
@@ -318,12 +310,12 @@ mod gpu_train_tests {
         if ctx.caps().max_storage_buffers < 6 {
             return;
         }
-        let mut modes = vec![("F32", false, 3e-4, 5e-4)];
-        if ctx.caps().shader_f16 {
-            modes.push(("F16-AMP", true, 2e-2, 5e-2));
-        }
-
-        for (tag, amp, fwd_tol, bwd_tol) in modes {
+        let modes: &[(&str, bool, f32, f32)] = if ctx.caps().shader_f16 {
+            &[("F32", false, 3e-4, 5e-4), ("F16-AMP", true, 2e-2, 5e-2)]
+        } else {
+            &[("F32", false, 3e-4, 5e-4)]
+        };
+        for &(tag, amp, fwd_tol, bwd_tol) in modes {
             let mut rng = Rng::seed(3377);
             let mut fdr =
                 LoopedFdrHead::new_with_cls_ctx(16, 12, 16, 5, 2, true, true, &mut Init::new(&mut rng))
@@ -331,17 +323,15 @@ mod gpu_train_tests {
             randomize_fdr(&fdr, 0.2, 0.6, 0.25, &mut rng);
             fdr.to_device(dev).unwrap();
 
-            let (b, h, w, act_dt) = (2usize, 6usize, 8usize, if amp { DType::F16 } else { DType::F32 });
             let cast_dev = |t: Tensor| {
                 let d = t.to_device(dev).unwrap();
-                if amp { d.to_dtype(act_dt).unwrap() } else { d }
+                if amp { d.to_dtype(DType::F16).unwrap() } else { d }
             };
             let u: [Tensor; 5] = [16, 12, 64, 5, 1].map(|c| {
-                cast_dev(Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, &mut rng)).detach().requires_grad_()
+                cast_dev(Tensor::rand_uniform([2, c, 6, 8], -1.0, 1.0, &mut rng)).detach().requires_grad_()
             });
             let f: [Tensor; 5] = std::array::from_fn(|i| u[i].detach().requires_grad_());
-            let [wb, wc, wi] = [64, 5, 1].map(|c| cast_dev(Tensor::randn([b, c, h, w], 0.0, 0.3, &mut rng)));
-
+            let [wb, wc, wi] = [64, 5, 1].map(|c| cast_dev(Tensor::randn([2, c, 6, 8], 0.0, 0.3, &mut rng)));
             let eval_loss = |bx: &Tensor, cx: &Tensor, ix: &Tensor| {
                 let term = |x: &Tensor, wt: &Tensor| {
                     x.mul(wt).unwrap().mean_all().unwrap().to_dtype(DType::F32).unwrap()
@@ -377,9 +367,8 @@ mod gpu_train_tests {
                 let (gv, wv) = (f32v(got), f32v(want));
                 assert_eq!(gv.len(), wv.len(), "{tag} {name} len");
                 for (i, (&a, &b)) in gv.iter().zip(&wv).enumerate() {
-                    let diff = (a - b).abs();
                     assert!(
-                        a.is_finite() && b.is_finite() && diff <= tol + tol * b.abs(),
+                        a.is_finite() && b.is_finite() && (a - b).abs() <= tol + tol * b.abs(),
                         "{tag} {name}[{i}]: {a} vs {b} (tol={tol})"
                     );
                 }

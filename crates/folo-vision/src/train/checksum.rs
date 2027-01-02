@@ -75,7 +75,6 @@ mod tests {
         m
     }
 
-    /// The bytes of a checkpoint, as training writes it to `path`.
     fn checkpoint(path: &Path, averaged: bool, index: bool) -> Vec<u8> {
         let live = model(1);
         let ema = averaged.then(|| ModelEma::new(model(2), &model(2)).unwrap());
@@ -127,48 +126,37 @@ mod tests {
     }
 
     #[test]
-    fn the_averaged_weights_count_alone_if_nothing_else_is_read() {
+    fn checksum_rules_for_checkpoints_and_weights() {
         let (good, bad) = (Some(true), Some(false));
         let dir = TestDir::new("checksum-rule");
         let path = dir.join("last.folo");
-
         let plain = checkpoint(&path, true, false);
         assert_eq!(answers(plain.clone()), [good, good]);
         assert_eq!(flipped(&plain, TRAINED), [good, bad]);
         assert_eq!(flipped(&plain, AVERAGED), [bad, bad]);
-        // Without the value of the averaged weights the one of the whole file answers, and without that nothing does.
         let old = without(&plain, EMA_CRC_KEY);
         assert_eq!(answers(old.clone()), [good, good]);
         assert_eq!(flipped(&old, TRAINED), [bad, bad]);
         assert_eq!(flipped(&without(&old, DATA_CRC_KEY), AVERAGED), [None, None]);
         assert_eq!(flipped(&without(&plain, DATA_CRC_KEY), AVERAGED), [bad, None]);
-
-        // An export takes the integers from the trained weights.
         let index = checkpoint(&path, true, true);
         assert_eq!(answers(index.clone()), [good, good]);
-        // The same with floating numbers that no average holds, because training averages F32 and F16 only.
-        let kind = |kind| format!(r#""dtype":"{kind}","shape":[3]"#);
+        let kind = |k| format!(r#""dtype":"{k}","shape":[3]"#);
         let wide = replaced(&index, &kind("I64"), &kind("F64"));
         assert_eq!(FoloFile::from_bytes(wide.clone()).unwrap().info(INDEX).unwrap().dtype.as_str(), "F64");
         assert_eq!(answers(wide.clone()), [good, good]);
         for (name, bytes) in [INDEX, TRAINED, AVERAGED].into_iter().flat_map(|n| [(n, &index), (n, &wide)]) {
             assert_eq!(flipped(bytes, name), [bad, bad], "{name}");
         }
-
         let no_average = checkpoint(&path, false, false);
         assert_eq!(answers(no_average.clone()), [good, good]);
         assert_eq!(flipped(&no_average, TRAINED), [bad, bad]);
-    }
-
-    #[test]
-    fn a_weights_file_passes() {
-        let dir = TestDir::new("checksum-weights-file");
-        let path = dir.join("step.folo");
-        model(1).save(&path).unwrap();
-        let file = FoloFile::open(&path).unwrap();
+        let wpath = dir.join("step.folo");
+        model(1).save(&wpath).unwrap();
+        let file = FoloFile::open(&wpath).unwrap();
         for reads in [Reads::Averaged, Reads::All] {
             assert_eq!(intact(&file, reads), None);
-            check_weights(&path, &file, reads).unwrap();
+            check_weights(&wpath, &file, reads).unwrap();
         }
     }
 }

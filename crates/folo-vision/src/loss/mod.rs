@@ -156,7 +156,6 @@ pub struct LossConfig {
 fn default_golsd_temp() -> f32 {
     2.0
 }
-
 fn is_default_golsd_temp(v: &f32) -> bool {
     *v == default_golsd_temp()
 }

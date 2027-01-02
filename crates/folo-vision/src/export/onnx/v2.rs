@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::graph::{ConvInit, Graph};
-use super::proto::{AttrValue, DataType};
+use super::proto::AttrValue;
 use super::v2_convnext::BackboneNames;
 use super::{DynamicAxes, ExportModel, HeadNames, OnnxExport, OnnxOptions, build_export};
 use crate::model::HeadMode;
@@ -142,8 +142,8 @@ impl Graph {
         let [a_sp, v_sp] = self.split_n(&format!("{p}.av_split"), &av, &[m, cg], 1);
         let a_flat = self.reshape(&format!("{p}.a_flat"), &a_sp, &[0, m, -1]);
         let v_flat = self.reshape(&format!("{p}.v_flat"), &v_sp, &[0, cg, -1]);
-        let a_f32 = self.cast_if_half(&format!("{p}.a_f32"), &a_flat, DataType::Float);
-        let v_f32 = self.cast_if_half(&format!("{p}.v_f32"), &v_flat, DataType::Float);
+        let a_f32 = self.cast_f32(&format!("{p}.a_f32"), &a_flat);
+        let v_f32 = self.cast_f32(&format!("{p}.v_f32"), &v_flat);
 
         let a_gather = self.softmax(&format!("{p}.a_gather"), &a_f32, -1);
         let a_bcast = self.softmax(&format!("{p}.a_bcast"), &a_f32, 1);
@@ -163,10 +163,10 @@ impl Graph {
         let mut y_ctx = self.op("Reshape", &format!("{p}.y_ctx"), &[&y_flat, &v_shape]);
         if let Some(pe) = &hc.pe {
             let pe_out = self.conv(&format!("{p}.pe"), pe, &v_sp)?;
-            let pe_f32 = self.cast_if_half(&format!("{p}.pe_f32"), &pe_out, DataType::Float);
+            let pe_f32 = self.cast_f32(&format!("{p}.pe_f32"), &pe_out);
             y_ctx = self.add(&format!("{p}.pe_add"), &y_ctx, &pe_f32);
         }
-        let y_ctx = self.cast_if_half(&format!("{p}.y_ctx_f16"), &y_ctx, DataType::Float16);
+        let y_ctx = self.cast_f16(&format!("{p}.y_ctx_f16"), &y_ctx);
         let proj = self.conv(&format!("{p}.out_proj"), &hc.out_proj, &y_ctx)?;
         Ok((self.add(&format!("{p}.out_add"), x, &proj), g_scene))
     }
@@ -174,13 +174,13 @@ impl Graph {
     fn fullpad_gate(&mut self, p: &str, gate: &FullPadGate, feat: &str, g_scene: &str) -> Result<String> {
         let raw_f32 = self.linear_f32(p, ["proj", "g_in", "raw_f32"], &gate.proj, g_scene)?;
         let th = self.op("Tanh", &format!("{p}.tanh"), &[&raw_f32]);
-        let one = self.f32_init(&format!("{p}.one"), &[], &[1.0]);
+        let one = self.f32_scalar(&format!("{p}.one"), 1.0);
         let g = self.add(&format!("{p}.scale"), &th, &one);
         let g_4d = self.reshape(&format!("{p}.scale_4d"), &g, &[0, gate.c_tgt as i64, 1, 1]);
-        let feat_in = self.cast_if_half(&format!("{p}.feat_f32"), feat, DataType::Float);
+        let feat_in = self.cast_f32(&format!("{p}.feat_f32"), feat);
         let mul =
             self.mul(&format!("{p}.{}", if self.is_half() { "mul_f32" } else { "mul" }), &feat_in, &g_4d);
-        Ok(self.cast_if_half(&format!("{p}.out"), &mul, DataType::Float16))
+        Ok(self.cast_f16(&format!("{p}.out"), &mul))
     }
 
     fn birkhoff_neck_mix(
@@ -189,12 +189,14 @@ impl Graph {
         mix: &BirkhoffNeckMix,
         feats: [String; 3],
     ) -> Result<[String; 3]> {
-        let l_raw = self.weight(&format!("{p}.mix_logits"), &mix.mix_logits)?;
-        let l_f32 = self.cast_if_half(&format!("{p}.mix_logits_f32"), &l_raw, DataType::Float);
+        let l_f32 =
+            self.f32_weight(&format!("{p}.mix_logits"), &format!("{p}.mix_logits_f32"), &mix.mix_logits)?;
         let l_3x3 = self.reshape(&format!("{p}.mix_logits_3x3"), &l_f32, &[3, 3]);
-        let eps = self.f32_init(&format!("{p}.sinkhorn_eps"), &[], &[1e-7]);
-        let one = self.f32_init(&format!("{p}.one"), &[], &[1.0]);
-        let eps_comp = self.f32_init(&format!("{p}.comp_eps"), &[], &[1e-12]);
+        let (eps, one, eps_comp) = (
+            self.f32_scalar(&format!("{p}.sinkhorn_eps"), 1e-7),
+            self.f32_scalar(&format!("{p}.one"), 1.0),
+            self.f32_scalar(&format!("{p}.comp_eps"), 1e-12),
+        );
         let mut h = self.softmax(&format!("{p}.sk_init"), &l_3x3, 1);
         for step in 0..SINKHORN_STEPS {
             for (axis, tag) in [(0, "c"), (1, "r")] {
@@ -204,7 +206,6 @@ impl Graph {
                 h = self.div(&format!("{prefix}div"), &h, &denom);
             }
         }
-        // Exact Birkhoff marginal completion matching `sinkhorn_knopp_3x3`.
         for (axis, tag) in [(1, "r"), (0, "c")] {
             let prefix = format!("{p}.comp.{tag}");
             let sum = self.reduce_sum(&format!("{prefix}s"), &h, &[axis], true);
@@ -228,7 +229,7 @@ impl Graph {
         };
         let (mut f_f32, mut zs) = (Vec::with_capacity(3), Vec::with_capacity(3));
         for (l, (feat, name)) in feats.iter().zip(LEVELS).enumerate() {
-            let ff = self.cast_if_half(&format!("{p}.{name}.f32"), feat, DataType::Float);
+            let ff = self.cast_f32(&format!("{p}.{name}.f32"), feat);
             let pooled = self.reduce_mean(&format!("{p}.{name}.pool"), &ff, &[2, 3], false);
             let z = project(self, &format!("in_{name}"), &mix.proj_in[l], &pooled)?;
             let z = self.act(&format!("{p}.in_{name}.act"), folo_nn::Activation::Silu, &z)?;
@@ -246,7 +247,7 @@ impl Graph {
             let sc = self.add(&format!("{p}.{name}.scale"), &th, &one);
             let sc4 = self.reshape(&format!("{p}.{name}.scale_4d"), &sc, &[0, mix.channels[l] as i64, 1, 1]);
             let m_out = self.mul(&format!("{p}.{name}.mul"), &f_f32[l], &sc4);
-            outs.push(self.cast_if_half(&format!("{p}.{name}.out"), &m_out, DataType::Float16));
+            outs.push(self.cast_f16(&format!("{p}.{name}.out"), &m_out));
         }
         Ok(outs.try_into().expect("3 mixed features"))
     }
@@ -342,10 +343,9 @@ impl Graph {
     fn peak_suppress(&mut self, p: &str, sup: &PeakSuppress, logits: &str, feat: &str) -> Result<String> {
         let g = self.conv2d(&format!("{p}.gate"), &sup.gate, feat)?;
         let g = self.op("Sigmoid", &format!("{p}.gate_sig"), &[&g]);
-        let alpha_raw = self.weight(&format!("{p}.alpha_raw"), &sup.alpha_raw)?;
-        let a_in = self.cast_if_half(&format!("{p}.alpha_f32"), &alpha_raw, DataType::Float);
+        let a_in = self.f32_weight(&format!("{p}.alpha_raw"), &format!("{p}.alpha_f32"), &sup.alpha_raw)?;
         let sp = self.op("Softplus", &format!("{p}.alpha_sp"), &[&a_in]);
-        let alpha = self.cast_if_half(&format!("{p}.alpha_f16"), &sp, DataType::Float16);
+        let alpha = self.cast_f16(&format!("{p}.alpha_f16"), &sp);
         let alpha = self.reshape(&format!("{p}.alpha_4d"), &alpha, &[1, sup.num_classes as i64, 1, 1]);
         let z_max = self.maxpool(&format!("{p}.maxpool"), logits, 3, 1);
         let diff = self.sub(&format!("{p}.diff"), &z_max, logits);
@@ -367,27 +367,27 @@ impl Graph {
         let edge_proj = opt_conv("edge_proj", fdr.edge_proj.as_ref())?;
         let cls_delta = opt_conv("cls_delta", (!e2e).then_some(&fdr.cls_delta))?;
         let iou_delta = opt_conv("iou_delta", fdr.iou_delta.as_ref())?;
-        let one = self.f32_init(&format!("{p}.one"), &[], &[1.0]);
+        let one = self.f32_scalar(&format!("{p}.one"), 1.0);
         let mut steps = Vec::with_capacity(fdr.loops);
         for (k, st) in fdr.steps.items().iter().enumerate() {
-            let g_w = self.weight(&format!("{p}.step{k}.step_gamma"), &st.step_gamma)?;
-            let g_f32 = self.cast_if_half(&format!("{p}.step{k}.gamma_f32"), &g_w, DataType::Float);
-            let g_th = self.op("Tanh", &format!("{p}.step{k}.tanh"), &[&g_f32]);
-            let g_sc = self.add(&format!("{p}.step{k}.scale"), &g_th, &one);
-            let g_4d = self.reshape(&format!("{p}.step{k}.scale_4d"), &g_sc, &[1, fdr.c_box as i64, 1, 1]);
-            let b_w = self.weight(&format!("{p}.step{k}.bias"), &st.bias)?;
-            let b_f32 = self.cast_if_half(&format!("{p}.step{k}.bias_f32"), &b_w, DataType::Float);
-            let b_4d = self.reshape(&format!("{p}.step{k}.bias_4d"), &b_f32, &[1, fdr.c_box as i64, 1, 1]);
+            let sp = format!("{p}.step{k}");
+            let g_f32 =
+                self.f32_weight(&format!("{sp}.step_gamma"), &format!("{sp}.gamma_f32"), &st.step_gamma)?;
+            let g_th = self.op("Tanh", &format!("{sp}.tanh"), &[&g_f32]);
+            let g_sc = self.add(&format!("{sp}.scale"), &g_th, &one);
+            let g_4d = self.reshape(&format!("{sp}.scale_4d"), &g_sc, &[1, fdr.c_box as i64, 1, 1]);
+            let b_f32 = self.f32_weight(&format!("{sp}.bias"), &format!("{sp}.bias_f32"), &st.bias)?;
+            let b_4d = self.reshape(&format!("{sp}.bias_4d"), &b_f32, &[1, fdr.c_box as i64, 1, 1]);
             steps.push((g_4d, b_4d));
         }
         let bins_data: Vec<f32> = (0..fdr.reg_max).map(|r| r as f32 / (fdr.reg_max - 1) as f32).collect();
         let bins_norm = self.f32_init(&format!("{p}.bins_norm"), &[1, 1, fdr.reg_max, 1], &bins_data);
-        let inv_log_r = self.f32_init(&format!("{p}.inv_log_r"), &[], &[-1.0f32 / (fdr.reg_max as f32).ln()]);
-        let zero_f32 = self.f32_init(&format!("{p}.zero"), &[], &[0.0]);
+        let inv_log_r = self.f32_scalar(&format!("{p}.inv_log_r"), -1.0f32 / (fdr.reg_max as f32).ln());
+        let zero_f32 = self.f32_scalar(&format!("{p}.zero"), 0.0);
         let edge_scale = fdr
             .edge_in
             .as_ref()
-            .map(|_| self.f32_init(&format!("{p}.edge_scale"), &[], &[(fdr.reg_max - 1) as f32]));
+            .map(|_| self.f32_scalar(&format!("{p}.edge_scale"), (fdr.reg_max - 1) as f32));
         Ok(FdrOnnxInits {
             loops: fdr.loops,
             reg_max: fdr.reg_max,
@@ -438,7 +438,7 @@ impl Graph {
         });
         for k in 0..inits.loops {
             let sp = format!("{tag}.k{k}");
-            let bx_f32 = self.cast_if_half(&format!("{sp}.bx_f32"), &head.boxes, DataType::Float);
+            let bx_f32 = self.cast_f32(&format!("{sp}.bx_f32"), &head.boxes);
             let l4 = self.reshape(&format!("{sp}.l4"), &bx_f32, &[0, 4, inits.reg_max as i64, -1]);
             let prob = self.softmax(&format!("{sp}.prob"), &l4, 2);
             let log_p = self.log_softmax(&format!("{sp}.log_p"), &l4, 2);
@@ -452,7 +452,7 @@ impl Graph {
             let ent = self.mul(&format!("{sp}.ent"), &ent_raw, &inits.inv_log_r);
             let sum_flat = self.concat(&format!("{sp}.sum_flat"), &[&dist, &ent], 1);
             let sum_4d = self.op("Reshape", &format!("{sp}.sum_4d"), &[&sum_flat, &sum_shape]);
-            let sum_in = self.cast_if_half(&format!("{sp}.sum_in"), &sum_4d, DataType::Float16);
+            let sum_in = self.cast_f16(&format!("{sp}.sum_in"), &sum_4d);
             let inp = self.concat(&format!("{sp}.inp"), &[feat, &sum_in], 1);
             let mut h = self.conv2d_with_inits(&format!("{sp}.in_proj"), &inits.in_proj, &inp);
             if let Some(cc) = &cls_ctx {
@@ -465,11 +465,11 @@ impl Graph {
             }
             let h = self.act(&format!("{sp}.in_act"), folo_nn::Activation::Silu, &h)?;
             let h = self.conv2d_with_inits(&format!("{sp}.dw"), &inits.dw_conv, &h);
-            let h_f32 = self.cast_if_half(&format!("{sp}.h_f32"), &h, DataType::Float);
+            let h_f32 = self.cast_f32(&format!("{sp}.h_f32"), &h);
             let h_sc = self.mul(&format!("{sp}.film_mul"), &h_f32, &inits.steps[k].0);
             let h_sh = self.add(&format!("{sp}.film_add"), &h_sc, &inits.steps[k].1);
             let h_act = self.act(&format!("{sp}.film_act"), folo_nn::Activation::Silu, &h_sh)?;
-            let h_mod = self.cast_if_half(&format!("{sp}.h_mod"), &h_act, DataType::Float16);
+            let h_mod = self.cast_f16(&format!("{sp}.h_mod"), &h_act);
 
             let mut refine = |name: &str, init: &ConvInit, value: &mut String| {
                 let delta = self.conv2d_with_inits(&format!("{sp}.d_{name}"), init, &h_mod);
@@ -512,18 +512,14 @@ impl Graph {
                 bb.iou_out.as_ref().map(|m| self.conv2d(&format!("{bp}.iou_out"), m, &feat)).transpose()?;
             let mut flatten_boxes = |g: &mut Graph, boxes_raw: &str, iou: Option<&str>| {
                 boxes.push(g.reshape(&format!("{bp}.flat"), boxes_raw, &[0, r4, -1]));
-                if let Some(iou) = iou {
-                    ious.push(g.reshape(&format!("{bp}.iou_flat"), iou, &[0, 1, -1]));
-                }
+                ious.extend(iou.map(|iou| g.reshape(&format!("{bp}.iou_flat"), iou, &[0, 1, -1])));
             };
-            // Legacy graphs flatten the boxes before classification. FDR must first refine
-            // them using the class features, so only that path defers the Reshapes.
+            // Legacy graphs flatten boxes before classification; FDR defers Reshapes until after refinement.
             if fdr_inits.is_none() {
                 flatten_boxes(self, &bx, iou.as_deref());
             }
             let (cp, classes_raw, cls_feat) = if e2e {
-                let ol = &h.o2o_cls.as_ref().expect("o2o branch")[i];
-                let op = format!("head.o2o.{name}");
+                let (ol, op) = (&h.o2o_cls.as_ref().expect("o2o branch")[i], format!("head.o2o.{name}"));
                 let (logits, feat) = self.cls_branch_v2(&format!("{op}.cls"), &ol.cls_branch, x)?;
                 let out = self.peak_suppress(&format!("{op}.suppress"), &ol.suppress, &logits, &feat)?;
                 (op, out, feat)

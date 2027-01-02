@@ -1,6 +1,5 @@
-//! int8 against `f32` CPU prediction end to end at batch 1 (docs/BENCHMARKS.md rows 7 and 8).
-//! Run with `FOLO_BENCH_WEIGHTS=<folo quantize output> FOLO_BENCH_IMAGES=<image folder> cargo bench -p folo-vision --bench int8_e2e`
-//! (`FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_ITERS`, `FOLO_BENCH_ROUNDS`, `FOLO_BENCH_SIDE=int8|f32`).
+//! int8 vs f32 CPU prediction end-to-end at batch 1 (`cargo bench -p folo-vision --bench int8_e2e`).
+//! Env: `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_ITERS`, `FOLO_BENCH_ROUNDS`, `FOLO_BENCH_SIDE`.
 
 mod common;
 
@@ -54,14 +53,15 @@ fn bench_synth_preds(tag: &str, p_f32: &Predictor, p_q8: &Predictor, imgs: &[(&s
         for (prec, pred) in [("f32 ", p_f32), ("int8", p_q8)] {
             let sample = pred.predict(img).expect("predict");
             let s = time_ms(8, iters, || pred.predict(img).expect("predict"));
+            let t = sample.timing;
             println!(
                 "{tag} {prec} predict {label:<12} median {:>6.2} ms  min {:>6.2}  p90 {:>6.2}  (pre {:.2} inf {:.2} post {:.2} det {})",
                 s.median,
                 s.min,
                 s.p90,
-                sample.timing.preprocess_ms,
-                sample.timing.inference_ms,
-                sample.timing.postprocess_ms,
+                t.preprocess_ms,
+                t.inference_ms,
+                t.postprocess_ms,
                 sample.detections.len()
             );
         }
@@ -79,39 +79,28 @@ fn run_synthetic(iters: usize) {
     let (img640, img720) = (synth_image(640, 640, 10), synth_image(1280, 720, 11));
     let imgs = [("640x640", &img640), ("1280x720", &img720)];
 
-    let (m_f32, cal) = calibrate_v1_n();
-    let mut m_q8 = m_f32.fused_eval_clone().expect("clone");
-    m_q8.set_int8(Some(cal.clone())).expect("set_int8");
-    let plan = Int8Plan::new(cal);
-    bench_synth_core(
-        "folo-n",
-        iters,
-        || m_f32.forward(&x1).expect("fwd"),
-        || m_q8.forward(&x1).expect("fwd"),
-        || quant::exec::features(&m_f32, &plan, &x1).expect("feats"),
-        || quant::exec::features_rgb0_u8(&m_f32, &plan, &rgb0, 1, 640, 640).expect("feats"),
-        |f| m_f32.head.forward([&f[0], &f[1], &f[2]]).expect("head"),
-    );
-    let p_f32 = Predictor::new(m_f32, PredictConfig::default()).expect("pred");
-    let p_q8 = Predictor::new(m_q8, PredictConfig::default()).expect("pred");
-    bench_synth_preds("folo-n", &p_f32, &p_q8, &imgs, iters);
-
-    let (v2_f32, v2_cal) = calibrate_v2_n();
-    let mut v2_q8 = v2_f32.fused_eval_clone().expect("v2 clone");
-    v2_q8.set_int8(Some(v2_cal.clone())).expect("v2 set_int8");
-    let v2_plan = Int8Plan::new(v2_cal);
-    bench_synth_core(
-        "folo2-n",
-        iters,
-        || v2_f32.forward(&x1).expect("v2 fwd"),
-        || v2_q8.forward(&x1).expect("v2 q8 fwd"),
-        || quant::exec::features_v2(&v2_f32, &v2_plan, &x1).expect("v2 feats"),
-        || quant::exec::features_v2_rgb0_u8(&v2_f32, &v2_plan, &rgb0, 1, 640, 640).expect("v2 feats"),
-        |f| v2_f32.head.forward([&f[0], &f[1], &f[2]]).expect("v2 head"),
-    );
-    let p_v2_f32 = Predictor::new_v2(v2_f32, PredictConfig::default()).expect("pred v2");
-    let p_v2_q8 = Predictor::new_v2(v2_q8, PredictConfig::default()).expect("pred v2 q8");
-    bench_synth_preds("folo2-n", &p_v2_f32, &p_v2_q8, &imgs, iters);
+    macro_rules! run_family {
+        ($tag:literal, $cal_fn:ident, $feat:ident, $feat_u8:ident, $pred:ident) => {{
+            let (m_f32, cal) = $cal_fn();
+            let mut m_q8 = m_f32.fused_eval_clone().expect("clone");
+            m_q8.set_int8(Some(cal.clone())).expect("set_int8");
+            let plan = Int8Plan::new(cal);
+            bench_synth_core(
+                $tag,
+                iters,
+                || m_f32.forward(&x1).expect("fwd"),
+                || m_q8.forward(&x1).expect("q8 fwd"),
+                || quant::exec::$feat(&m_f32, &plan, &x1).expect("feats"),
+                || quant::exec::$feat_u8(&m_f32, &plan, &rgb0, 1, 640, 640).expect("feats"),
+                |f| m_f32.head.forward([&f[0], &f[1], &f[2]]).expect("head"),
+            );
+            let p_f32 = Predictor::$pred(m_f32, PredictConfig::default()).expect("pred");
+            let p_q8 = Predictor::$pred(m_q8, PredictConfig::default()).expect("pred");
+            bench_synth_preds($tag, &p_f32, &p_q8, &imgs, iters);
+        }};
+    }
+    run_family!("folo-n", calibrate_v1_n, features, features_rgb0_u8, new);
+    run_family!("folo2-n", calibrate_v2_n, features_v2, features_v2_rgb0_u8, new_v2);
 }
 
 fn main() {
@@ -126,20 +115,18 @@ fn main() {
     let imgs = load_images(&dir, n);
     assert!(!imgs.is_empty(), "no images in {dir}");
     let hd = resize_all(&imgs, 1280, 720);
-
     let file = ModelFile::open(&weights).expect("weights");
     let cal = Calibration::from_metadata(file.metadata()).expect("folo.quant").expect("no int8 calibration");
-    let open = |int8: bool| {
-        let mut m = Detector::from_file_for_inference(&file, Device::Cpu, DType::F32).expect("weights");
-        if int8 {
-            m.set_int8(Some(cal.clone())).expect("int8");
-        }
-        Predictor::from_detector(m, PredictConfig::default()).expect("predictor")
-    };
     let mut sides: Vec<(&str, Predictor)> = [("f32", false), ("int8", true)]
         .into_iter()
         .filter(|(name, _)| only.as_deref().is_none_or(|o| o == *name))
-        .map(|(name, int8)| (name, open(int8)))
+        .map(|(name, int8)| {
+            let mut m = Detector::from_file_for_inference(&file, Device::Cpu, DType::F32).expect("weights");
+            if int8 {
+                m.set_int8(Some(cal.clone())).expect("int8");
+            }
+            (name, Predictor::from_detector(m, PredictConfig::default()).expect("predictor"))
+        })
         .collect();
     println!(
         "int8_e2e: {weights}, {} images from {dir}, {} threads, {rounds} rounds x {iters} calls per side",
@@ -151,11 +138,9 @@ fn main() {
     {
         let (mut calls, mut rounds_med, mut dets) =
             (vec![Vec::new(); sides.len()], vec![Vec::new(); sides.len()], vec![0usize; sides.len()]);
-        for (_, p) in sides.iter_mut() {
+        for (_, p) in &mut sides {
             p.set_config(PredictConfig { rect, ..PredictConfig::default() }).expect("config");
-            for img in set.iter() {
-                black_box(p.predict(img).expect("predict"));
-            }
+            set.iter().for_each(|img| drop(black_box(p.predict(img).expect("predict"))));
         }
         for _ in 0..rounds {
             for (s, (_, p)) in sides.iter().enumerate() {

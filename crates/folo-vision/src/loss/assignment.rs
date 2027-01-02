@@ -197,8 +197,8 @@ fn score_and_resolve(
     let (alpha_op, beta_op) = (PowOp::from_exp(tal.alpha), PowOp::from_exp(tal.beta));
     let stal_min_k = if tal.stal_min_px > 0.0 { stal_min_matches(tal) } else { 0 };
     let (mut cands, mut flat) = (Vec::new(), Vec::with_capacity(n_g.saturating_mul(tal.topk.min(n_a))));
-    for g in 0..n_g {
-        let (gt_box, c) = (&inp.boxes[g], inp.labels[g] as usize);
+    for (g, (gt_box, &label)) in inp.boxes.iter().zip(inp.labels).enumerate() {
+        let c = label as usize;
         let (cls_row, lam) = (&inp.logits[c * n_a..(c + 1) * n_a], nwd_lambda(gt_box, tal.nwd_weight));
         let stal_c =
             if is_stal_small(gt_box, tal.stal_min_px) { stal_nwd_scale(tal.stal_min_px) } else { 0.0 };
@@ -217,8 +217,11 @@ fn score_and_resolve(
             Pick { anchor: a as u32, m, u }
         };
         for_gt_cands(g, &mut |a| cands.push(make_pick(a)));
-        if stal_c > 0.0 && cands.len() < stal_min_k {
-            for &a in stal_nearest[g].iter().take(stal_min_k) {
+        if stal_c > 0.0
+            && cands.len() < stal_min_k
+            && let Some(near) = stal_nearest.get(g)
+        {
+            for &a in near.iter().take(stal_min_k) {
                 if !cands.iter().any(|p| p.anchor == a) {
                     cands.push(make_pick(a as usize));
                 }
@@ -439,13 +442,11 @@ pub fn assign_batch(
                     if !finite || gt.is_empty() || n_a == 0 || cfg.tal.topk == 0 {
                         return (finite, ImageFg::default());
                     }
-                    let split_ignore = has_ignore_cfg
-                        && gt.weights.as_deref().is_some_and(|ws| {
-                            ws.iter().any(|&w| is_pseudo_ignore(w, cfg.pseudo_ignore_below))
-                        });
                     let (act_boxes_owned, act_labels_owned, act_ws_owned, ign_boxes, ign_labels);
-                    let (act_boxes, act_labels, act_ws): (&[Xyxy], &[u32], Option<&[f32]>) = if split_ignore {
-                        let ws = gt.weights.as_deref().expect("checked");
+                    let (act_boxes, act_labels, act_ws): (&[Xyxy], &[u32], Option<&[f32]>) = if has_ignore_cfg
+                        && let Some(ws) = gt.weights.as_deref()
+                        && ws.iter().any(|&w| is_pseudo_ignore(w, cfg.pseudo_ignore_below))
+                    {
                         let (mut ab, mut al, mut aw, mut ib, mut il) =
                             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
                         for ((&bx, &lbl), &w) in gt.boxes.iter().zip(&gt.labels).zip(ws) {
@@ -461,17 +462,16 @@ pub fn assign_batch(
                         (act_boxes_owned, act_labels_owned, act_ws_owned, ign_boxes, ign_labels) =
                             (ab, al, aw, ib, il);
                         (
-                            act_boxes_owned.as_slice(),
-                            act_labels_owned.as_slice(),
+                            &act_boxes_owned,
+                            &act_labels_owned,
                             (cfg.pseudo_weight_gamma > 0.0).then_some(act_ws_owned.as_slice()),
                         )
                     } else {
-                        ign_boxes = Vec::new();
-                        ign_labels = Vec::new();
+                        (ign_boxes, ign_labels) = (Vec::new(), Vec::new());
                         (
-                            gt.boxes.as_slice(),
-                            gt.labels.as_slice(),
-                            if cfg.pseudo_weight_gamma > 0.0 { gt.weights.as_deref() } else { None },
+                            &gt.boxes,
+                            &gt.labels,
+                            (cfg.pseudo_weight_gamma > 0.0).then_some(gt.weights.as_deref()).flatten(),
                         )
                     };
                     let mut fg = ImageFg::default();
@@ -497,10 +497,9 @@ pub fn assign_batch(
                         for p in outcome.resolved {
                             fg.anchor.push(p.anchor);
                             fg.label.push(act_labels[p.gt]);
-                            fg.score.push(match act_ws {
-                                Some(ws) => p.score * pseudo_gt_weight(ws[p.gt], cfg.pseudo_weight_gamma),
-                                None => p.score,
-                            });
+                            fg.score.push(act_ws.map_or(p.score, |ws| {
+                                p.score * pseudo_gt_weight(ws[p.gt], cfg.pseudo_weight_gamma)
+                            }));
                             fg.target.push(act_boxes[p.gt]);
                         }
                     }
@@ -508,28 +507,18 @@ pub fn assign_batch(
                         let pts = pts_px_shared.as_deref().expect("pts_px_shared");
                         let mut ign = vec![0u32; n_a];
                         for (bx, &lbl) in ign_boxes.iter().zip(&ign_labels) {
-                            let cb = candidate_box(bx, cfg.tal.min_box_size);
-                            let code = lbl + 1;
+                            let (cb, code) = (candidate_box(bx, cfg.tal.min_box_size), lbl + 1);
                             for (a, &[px, py]) in pts.iter().enumerate() {
                                 if cb.contains_point(px, py, cfg.tal.eps) {
-                                    let cur = ign[a];
-                                    if cur == 0 {
-                                        ign[a] = code;
-                                    } else if cur != code {
-                                        ign[a] = u32::MAX;
-                                    }
+                                    ign[a] = if ign[a] == 0 || ign[a] == code { code } else { u32::MAX };
                                 }
                             }
                         }
-                        for &a in &fg.anchor {
-                            ign[a as usize] = 0;
-                        }
+                        fg.anchor.iter().for_each(|&a| ign[a as usize] = 0);
                         let img_base = i * nc;
                         for (a, &code) in ign.iter().enumerate() {
                             if code == u32::MAX {
-                                for c in 0..nc {
-                                    fg.ignore_cls.push((img_base + c) * n_a + a);
-                                }
+                                fg.ignore_cls.extend((0..nc).map(|c| (img_base + c) * n_a + a));
                             } else if code > 0 {
                                 fg.ignore_cls.push((img_base + (code - 1) as usize) * n_a + a);
                             }
@@ -589,33 +578,32 @@ mod tests {
         if n_g == 0 || n_a == 0 || cfg.topk == 0 {
             return (vec![false; n_a], vec![0; n_a], vec![0.0; n_a]);
         }
-        let mut selected: Vec<Vec<(u32, f32, f32)>> = Vec::with_capacity(n_g);
+        let mut owner: Vec<Option<(u32, f32, f32)>> = vec![None; n_a];
         for g in 0..n_g {
-            let cb = candidate_box(&gt_bboxes[g], cfg.min_box_size);
-            let class = gt_labels[g] as usize;
-            let lam = nwd_lambda(&gt_bboxes[g], cfg.nwd_weight);
-            let mut cands: Vec<(u32, f32, f32)> = Vec::new();
-            for (a, p) in anchor_points.iter().enumerate() {
-                if cb.contains_point(p[0], p[1], cfg.eps) {
+            let (cb, class, lam) = (
+                candidate_box(&gt_bboxes[g], cfg.min_box_size),
+                gt_labels[g] as usize,
+                nwd_lambda(&gt_bboxes[g], cfg.nwd_weight),
+            );
+            let mut cands: Vec<(u32, f32, f32)> = anchor_points
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| cb.contains_point(p[0], p[1], cfg.eps))
+                .map(|(a, _)| {
                     let u = if cfg.nwd_weight > 0.0 {
                         (1.0 - lam) * iou_plain(&gt_bboxes[g], &pd_bboxes[a])
                             + lam * nwd_box(&gt_bboxes[g], &pd_bboxes[a], 12.8)
                     } else {
                         ciou_eps(&gt_bboxes[g], &pd_bboxes[a]).max(0.0)
                     };
-                    let m = pd_scores[a * num_classes + class].powf(cfg.alpha) * u.powf(cfg.beta);
-                    cands.push((a as u32, m, u));
-                }
-            }
+                    (a as u32, pd_scores[a * num_classes + class].powf(cfg.alpha) * u.powf(cfg.beta), u)
+                })
+                .collect();
             if cands.len() > cfg.topk {
                 cands.select_nth_unstable_by(cfg.topk - 1, |x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
                 cands.truncate(cfg.topk);
             }
-            selected.push(cands);
-        }
-        let mut owner: Vec<Option<(u32, f32, f32)>> = vec![None; n_a];
-        for (g, picks) in selected.iter().enumerate() {
-            for &(a, m, u) in picks {
+            for &(a, m, u) in &cands {
                 let slot = &mut owner[a as usize];
                 if slot.is_none_or(|(_, _, qu)| u > qu) {
                     *slot = Some((g as u32, m, u));
@@ -624,31 +612,22 @@ mod tests {
         }
         if let Some(k2) = cfg.topk2 {
             let mut mine: Vec<Vec<(f32, u32)>> = vec![Vec::new(); n_g];
-            for (a, o) in owner.iter().enumerate() {
-                if let Some((g, m, _)) = o {
-                    mine[*g as usize].push((*m, a as u32));
-                }
+            for (a, &(g, m, _)) in owner.iter().enumerate().filter_map(|(a, o)| o.as_ref().map(|v| (a, v))) {
+                mine[g as usize].push((m, a as u32));
             }
-            for list in &mut mine {
-                if list.len() > k2 {
-                    list.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
-                    for &(_, a) in &list[k2..] {
-                        owner[a as usize] = None;
-                    }
-                }
+            for list in mine.iter_mut().filter(|l| l.len() > k2) {
+                list.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+                list[k2..].iter().for_each(|&(_, a)| owner[a as usize] = None);
             }
         }
         let (mut m_max, mut u_max) = (vec![0.0f32; n_g], vec![0.0f32; n_g]);
         for &(g, m, u) in owner.iter().flatten() {
-            m_max[g as usize] = m_max[g as usize].max(m);
-            u_max[g as usize] = u_max[g as usize].max(u);
+            (m_max[g as usize], u_max[g as usize]) = (m_max[g as usize].max(m), u_max[g as usize].max(u));
         }
         let (mut fg, mut t_gt, mut t_sc) = (vec![false; n_a], vec![0usize; n_a], vec![0.0f32; n_a]);
-        for (a, o) in owner.iter().enumerate() {
-            let Some((g, m, _)) = *o else { continue };
+        for (a, &(g, m, _)) in owner.iter().enumerate().filter_map(|(a, o)| o.as_ref().map(|v| (a, v))) {
             let g = g as usize;
-            fg[a] = true;
-            t_gt[a] = g;
+            (fg[a], t_gt[a]) = (true, g);
             t_sc[a] = if cfg.eps_free {
                 if m_max[g] > 0.0 { (m / m_max[g]) * u_max[g] } else { 0.0 }
             } else {

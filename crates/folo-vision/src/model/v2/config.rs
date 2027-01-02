@@ -474,8 +474,7 @@ impl ScalingV2 {
         };
         if !legacy && cfg.wide_p5 {
             (max_channels, stage5_m) = match cfg.scale.as_str() {
-                "n" => (1024, 1),
-                "s" => (1024, 1),
+                "n" | "s" => (1024, 1),
                 "m" => (896, 2),
                 "l" => (512, 3),
                 "x" => (768, 3),
@@ -483,15 +482,10 @@ impl ScalingV2 {
             };
         }
         if cfg.vit_backbone.is_some() || cfg.convnext_backbone.is_some() {
-            // ViT-STA and ConvNeXt hold the capacity in the pretrained backbone; cap large-scale neck width
-            // to match the ViT embedding dimension (e.g. 384 for DINOv2-S on `folo2-l`) and keep neck depth
-            // compact (`m = 1` + `plus`), keeping `folo2-l + dinov2_s` ~29M and `folo2-s + vit_t` ~9.1M.
             (max_channels, neck_m, out3_m, out5_m) = match cfg.scale.as_str() {
-                "n" => (768, 1, 1, 1),
-                "s" => (768, 1, 1, 1),
+                "n" | "s" => (768, 1, 1, 1),
                 "m" => (512, 1, 1, 1),
-                "l" => (384, 1, 1, 1),
-                "x" => (384, 1, 1, 1),
+                "l" | "x" => (384, 1, 1, 1),
                 _ => unreachable!("validated above"),
             };
         }

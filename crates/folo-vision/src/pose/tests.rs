@@ -1,12 +1,11 @@
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Tensor, no_grad};
 use folo_data::dataset::pose::{StickConfig, SyntheticPoseDataset, Visibility, stick_layout};
 use folo_data::dataset::task::TaskDataset;
 use folo_data::{LetterboxOptions, Split};
 use folo_nn::Module;
-use folo_nn::io::{FoloFile, ModelConfig, Purpose};
-use folo_test_support::TestDir;
+use folo_nn::io::ModelConfig;
 use serde::Deserialize;
 
 use super::*;
@@ -14,10 +13,11 @@ use crate::boxes::Xyxy;
 use crate::model::DetectorOutput;
 use crate::segment::tests::CocoAp;
 use crate::task_head::tests::{
-    Damaged, assert_named_tensors_eq, assert_same, check_loss_and_gradients, check_refused_batches, configs,
-    first_batch, overfit_task_config, random_images, randomize, train_task, uniform,
+    Damaged, assert_same, check_loss_and_gradients, check_refused_batches, configs, first_batch,
+    gpu_forward_parity, overfit_task_config, random_images, randomize, task_file_roundtrip, train_task,
+    uniform, v1_v2_tests,
 };
-use crate::test_util::{f32v, test_gpu_context};
+use crate::test_util::f32v;
 
 const SIGMAS: [f32; 4] = [0.05, 0.1, 0.08, 0.2];
 
@@ -210,30 +210,14 @@ fn files_give_back_a_v2_model_and_its_layout() {
 }
 
 fn check_files(cfg: &ModelConfig, layout: KeypointLayout) {
-    let dir = TestDir::new("vision-pose");
-    let (x, path) = (random_images([1, 3, 64, 64], 5), dir.join("pose.folo"));
-    let mut model = random_model(cfg, layout, 6);
-    for (fuse, half) in [(false, false), (true, false), (true, true)] {
-        if fuse && !model.is_fused() {
-            model.fuse().unwrap();
-        }
-        if half {
-            model.to_dtype(DType::F16).unwrap();
-        }
-        model.save(&path).unwrap();
-        let file = FoloFile::open(&path).unwrap();
-        assert_eq!(file.task().as_str(), TASK);
-        let back = FoloPoseModel::open(&path).unwrap();
-        assert_eq!((back.layout(), back.is_fused(), back.dtype()), (model.layout(), fuse, DType::F32));
-        assert_named_tensors_eq(&back, &model);
-        if !half {
-            let _g = no_grad();
-            assert_eq!(f32v(&back.forward(&x).unwrap().kpt_raw), f32v(&model.forward(&x).unwrap().kpt_raw));
-        }
-        assert_eq!(FoloPoseModel::from_file(&file, Purpose::Training).is_err(), fuse);
-        let e = crate::segment::FoloSegmentModel::open(&path).err().unwrap().to_string();
-        assert!(e.contains("`pose`"), "{e}");
-    }
+    task_file_roundtrip!(
+        dir: "vision-pose", task: TASK, model: random_model(cfg, layout, 6), ty: FoloPoseModel,
+        fwd: |m, x| m.forward(x).unwrap().kpt_raw,
+        check: |_file, m, back, fuse| {
+            assert_eq!((back.layout(), back.is_fused(), back.dtype()), (m.layout(), fuse, DType::F32));
+        },
+        wrong: |p| crate::segment::FoloSegmentModel::open(p).err().unwrap().to_string(),
+    );
 }
 
 fn data(images: usize, imgsz: u32) -> SyntheticPoseDataset {
@@ -246,15 +230,10 @@ fn check_training_loss(cfg: &ModelConfig) {
     check_loss_and_gradients(model, &data(2, 64), &PoseLossConfig::default(), 0.02);
 }
 
-#[test]
-fn training_loss_reaches_every_v1_weight_on_cpu_and_gpu() {
-    check_training_loss(&configs(1)[0]);
-}
-
-#[test]
-fn training_loss_reaches_every_v2_weight_on_cpu_and_gpu() {
-    check_training_loss(&configs(1)[1]);
-}
+v1_v2_tests!(
+    training_loss_reaches_every_v1_weight_on_cpu_and_gpu,
+    training_loss_reaches_every_v2_weight_on_cpu_and_gpu => check_training_loss, 1
+);
 
 #[test]
 fn a_diverged_run_stops_with_the_weights_it_had() {
@@ -276,21 +255,16 @@ fn a_diverged_run_stops_with_the_weights_it_had() {
 
 #[test]
 fn a_gpu_predicts_what_the_cpu_does() {
-    let Some((device, _)) = test_gpu_context() else { return };
-    let x = random_images([2, 3, 64, 96], 9);
-    for cfg in &configs(1) {
-        let mut model = random_model(cfg, stick_layout(), 10);
-        model.fuse().unwrap();
-        let _g = no_grad();
-        let want = model.forward(&x).unwrap().kpt_raw;
-        model.to_device(device).unwrap();
-        assert_same(&model.forward(&x.to_device(device).unwrap()).unwrap().kpt_raw, &want, 1e-3, "keypoints");
-        assert_eq!(
-            model.predict(&[Image::new(90, 60, [90; 3])], 64, &NmsConfig::default()).unwrap().len(),
+    gpu_forward_parity!(
+        configs(1),
+        None,
+        |cfg| random_model(cfg, stick_layout(), 10),
+        |m, x| vec![m.forward(x).unwrap().kpt_raw],
+        |m| assert_eq!(
+            m.predict(&[Image::new(90, 60, [90; 3])], 64, &NmsConfig::default()).unwrap().len(),
             1
-        );
-        model.to_device(Device::Cpu).unwrap();
-    }
+        )
+    );
 }
 
 #[test]

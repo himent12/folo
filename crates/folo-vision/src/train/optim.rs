@@ -170,35 +170,28 @@ mod tests {
             augment: folo_data::AugmentConfig::none(),
             ..TrainConfig::for_arch("folo2-s")
         };
-
-        // 1. Scratch ViT run built from `TrainConfig::for_arch` (which defaults to cautious_wd=true, wd=0.004)
-        //    automatically switches to AdamW + wd=0.05 + LLRD (0.5, 0.85) without failing on cautious_wd.
         let t = build(TrainConfig { v2_vit_backbone: Some("vit_t".into()), ..base_cfg.clone() }, None);
         assert_eq!((t.optimizer().kind, t.optimizer().lr0), (OptimKind::AdamW, AUTO_VIT_LR0));
-        let non_bb_decay = t.param_groups().iter().find(|g| g.name == "decay").unwrap();
-        assert!((non_bb_decay.weight_decay - AUTO_VIT_WEIGHT_DECAY).abs() < 1e-12);
-        assert!(!non_bb_decay.cautious_wd && !non_bb_decay.decoupled_wd);
+        let non_bb = t.param_groups().iter().find(|g| g.name == "decay").unwrap();
+        assert!(
+            (non_bb.weight_decay - AUTO_VIT_WEIGHT_DECAY).abs() < 1e-12
+                && !non_bb.cautious_wd
+                && !non_bb.decoupled_wd
+        );
         let want_patch_lr =
             AUTO_VIT_LR0 * (AUTO_VIT_BACKBONE_LR_SCALE * AUTO_VIT_BACKBONE_LAYER_DECAY.powi(13));
         assert!((patch_lr(&t) - want_patch_lr).abs() < 1e-12);
-
-        // Save ViT weights and verify `--weights` transfer inherits `vit_backbone` and auto-selects AdamW + LLRD.
         let dir = TestDir::new("auto-vit-transfer");
         let ckpt = dir.join("vit.folo");
         t.model_v2().unwrap().save(&ckpt).unwrap();
-
         let t_xfer = build(base_cfg.clone(), Some(ckpt.clone()));
         assert_eq!(t_xfer.config().v2_vit_backbone.as_deref(), Some("vit_t"));
         assert_eq!((t_xfer.optimizer().kind, t_xfer.optimizer().lr0), (OptimKind::AdamW, AUTO_VIT_LR0));
         assert!((patch_lr(&t_xfer) - want_patch_lr).abs() < 1e-12);
-
-        // Explicit `backbone_lr_scale` override on transfer is respected (no default 0.85 decay injected).
         let t_ov = build(TrainConfig { backbone_lr_scale: 0.2, ..base_cfg.clone() }, Some(ckpt.clone()));
         assert_eq!(t_ov.optimizer().kind, OptimKind::AdamW);
         assert!((patch_lr(&t_ov) - AUTO_VIT_LR0 * 0.2).abs() < 1e-12);
-
-        // Explicit `weight_decay = 0.0005` and explicit `(1.0, 1.0)` LLRD disable auto substitution on transfer too.
-        let t_explicit = build(
+        let t_exp = build(
             TrainConfig {
                 weight_decay: 0.0005,
                 weight_decay_explicit: true,
@@ -209,8 +202,10 @@ mod tests {
             },
             Some(ckpt),
         );
-        let exp_decay = t_explicit.param_groups().iter().find(|g| g.name == "decay").unwrap();
-        assert!((exp_decay.weight_decay - 0.0005).abs() < 1e-12);
-        assert!((patch_lr(&t_explicit) - AUTO_VIT_LR0).abs() < 1e-12);
+        let exp_decay = t_exp.param_groups().iter().find(|g| g.name == "decay").unwrap();
+        assert!(
+            (exp_decay.weight_decay - 0.0005).abs() < 1e-12
+                && (patch_lr(&t_exp) - AUTO_VIT_LR0).abs() < 1e-12
+        );
     }
 }

@@ -33,19 +33,16 @@ impl<'a> GridMeta<'a> {
     pub(super) fn grids(&self) -> &[Grid] {
         &self.bg.as_ref().grids[self.grid_offset..self.grid_offset + self.dims[1]]
     }
-
     #[inline]
     pub(super) fn zeros(&self) -> &[u8] {
         &self.bg.as_ref().zeros[self.grid_offset..self.grid_offset + self.dims[1]]
     }
-
     pub(super) fn narrow(&self, start: usize, len: usize) -> Self {
         let [n, _, h, w] = self.dims;
         let grid_offset = self.grid_offset + start;
         let (grids_hash, max_scale) = self.bg.as_ref().slice_meta(grid_offset, len);
         GridMeta { dims: [n, len, h, w], bg: self.bg.clone(), grid_offset, grids_hash, max_scale }
     }
-
     pub(super) fn with_dims(&self, dims: [usize; 4]) -> Self {
         GridMeta { dims, ..self.clone() }
     }
@@ -174,7 +171,6 @@ impl<'a> QAct<'a> {
     ) -> Self {
         QAct { repr: QActRepr::U8(QActU8::new(pool, buf, dims, bg)) }
     }
-
     pub(super) fn from_f32_lazy(tensor: Tensor, bg: GridOwner<'a>) -> Result<Self> {
         let (n, c, h, w) = tensor.dims4()?;
         Ok(QAct {
@@ -185,7 +181,6 @@ impl<'a> QAct<'a> {
             }),
         })
     }
-
     #[inline]
     pub(super) fn dims(&self) -> [usize; 4] {
         match &self.repr {
@@ -193,14 +188,12 @@ impl<'a> QAct<'a> {
             QActRepr::F32(f) => f.m.dims,
         }
     }
-
     pub(super) fn to_f32(&self) -> Result<Tensor> {
         match &self.repr {
             QActRepr::U8(u) => u.to_f32(),
             QActRepr::F32(f) => Ok(f.tensor.clone()),
         }
     }
-
     #[inline]
     pub(super) fn cached_u8(&self) -> Option<&QActU8<'a>> {
         match &self.repr {

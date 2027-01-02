@@ -28,7 +28,7 @@ mod summary;
 
 use std::sync::{Arc, RwLock};
 
-use folo_core::{DType, Device, Tensor, TensorId, UnaryOp, is_grad_enabled, no_grad};
+use folo_core::{DType, Device, Tensor, TensorId, UnaryOp, is_grad_enabled, with_autocast, with_no_grad};
 use folo_nn::{Conv2d, Conv2dConfig, Error, Forward, Module, ModuleList, Result, TensorKind, init};
 
 use crate::model::blocks::Init;
@@ -102,22 +102,10 @@ fn zero_conv1x1(c_in: usize, c_out: usize, bias: bool, init_ctx: &mut LayerInit)
     Ok(conv)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FoldedDwKey {
-    device: Device,
-    dtype: DType,
-    w_id: TensorId,
-    w_ver: u64,
-    b_key: Option<(TensorId, u64)>,
-    g_id: TensorId,
-    g_ver: u64,
-    s_id: TensorId,
-    s_ver: u64,
-}
-
+type FoldedDwKey = (Device, DType, [(TensorId, u64); 3], Option<(TensorId, u64)>);
 type FoldedDwEntry = (FoldedDwKey, Option<(Tensor, Tensor)>);
 // Box, optional class and IoU logits, and the intermediate boxes for auxiliary loss.
-type RefinedLogits = (Tensor, Option<Tensor>, Option<Tensor>, Vec<Tensor>);
+pub(super) type RefinedLogits = (Tensor, Option<Tensor>, Option<Tensor>, Vec<Tensor>);
 
 /// Weight-shared Looped Fine-Grained Distribution Refinement adapter attached to [`super::LazyAlignHead`].
 ///
@@ -265,17 +253,13 @@ impl LoopedFdrHead {
         let box_delta = zero_conv1x1(c_box, 4 * reg_max, true, init_ctx)?;
         let cls_delta = zero_conv1x1(c_box, num_classes, true, init_ctx)?;
         let iou_delta = iou_head.then(|| zero_conv1x1(c_box, 1, true, init_ctx)).transpose()?;
-        // Allocate optional `cls_proj` after base FDR weights so enabling `fdr_cls_ctx` leaves base RNG identical.
+        // Allocate optional projections after base weights to preserve base RNG streams.
         let cls_proj = fdr_cls_ctx.then(|| zero_conv1x1(c_cls, c_box, false, init_ctx)).transpose()?;
-        // Allocate optional `edge_in` / `edge_proj` after `cls_proj` so enabling `fdr_edge_sample` leaves
-        // base + `cls_proj` RNG identical, with zero-initialized `edge_proj` for exact step-0 identity.
         let c_edge = if fdr_edge_sample { Self::edge_channels(c_box) } else { 0 };
         let edge_in =
             fdr_edge_sample.then(|| init_ctx.conv2d(Conv2dConfig::new(c_box, c_edge, 1).bias(false)));
         let edge_proj =
             fdr_edge_sample.then(|| zero_conv1x1(4 * c_edge, c_box, false, init_ctx)).transpose()?;
-        let bins_cache = RwLock::new(normalized_bins(reg_max)?);
-        let dw_folded_cache = RwLock::new(vec![None; loops]);
         Ok(Self {
             in_proj,
             cls_proj,
@@ -292,8 +276,8 @@ impl LoopedFdrHead {
             reg_max,
             num_classes,
             loops,
-            bins_cache,
-            dw_folded_cache,
+            bins_cache: RwLock::new(normalized_bins(reg_max)?),
+            dw_folded_cache: RwLock::new(vec![None; loops]),
             fused_cache: RwLock::new(None),
         })
     }
@@ -326,41 +310,34 @@ impl LoopedFdrHead {
     /// past `f16::MAX` (65504.0), so callers fall back cleanly to unfused `dw_conv` + `F32` FiLM.
     pub(crate) fn folded_dw(&self, k: usize, dev: Device, dt: DType) -> Result<Option<(Tensor, Tensor)>> {
         let step = &self.steps.items()[k];
-        let key = FoldedDwKey {
-            device: dev,
-            dtype: dt,
-            w_id: self.dw_conv.weight.id(),
-            w_ver: self.dw_conv.weight.storage_version(),
-            b_key: self.dw_conv.bias.as_ref().map(|b| (b.id(), b.storage_version())),
-            g_id: step.step_gamma.id(),
-            g_ver: step.step_gamma.storage_version(),
-            s_id: step.bias.id(),
-            s_ver: step.bias.storage_version(),
-        };
+        let tv = |t: &Tensor| (t.id(), t.storage_version());
+        let key: FoldedDwKey = (
+            dev,
+            dt,
+            [tv(&self.dw_conv.weight), tv(&step.step_gamma), tv(&step.bias)],
+            self.dw_conv.bias.as_ref().map(tv),
+        );
+        if let Some(Some((ck, val))) = self.dw_folded_cache.read().expect("dw_folded_cache lock").get(k)
+            && *ck == key
         {
-            let guard = self.dw_folded_cache.read().expect("dw_folded_cache lock");
-            if let Some(Some((cached_key, val))) = guard.get(k)
-                && *cached_key == key
-            {
-                return Ok(val.clone());
-            }
+            return Ok(val.clone());
         }
-        let folded: Option<(Tensor, Tensor)> = {
-            let _g = no_grad();
-            folo_core::with_autocast(false, || -> Result<Option<(Tensor, Tensor)>> {
+        let folded = with_no_grad(|| {
+            with_autocast(false, || -> Result<Option<(Tensor, Tensor)>> {
                 if cfg!(target_arch = "wasm32") && !dev.is_cpu() && dt == DType::F16 {
                     return Ok(None);
                 }
                 let to_dev_f32 = |t: &Tensor| -> Result<Tensor> {
                     let t = if t.device() == dev { t.clone() } else { t.to_device(dev)? };
-                    if t.dtype() == DType::F32 { Ok(t) } else { Ok(t.to_dtype(DType::F32)?) }
+                    Ok(super::to_f32(t)?)
                 };
-                let w_f32 = to_dev_f32(&self.dw_conv.weight)?;
-                let g_f32 = to_dev_f32(&step.step_gamma)?;
-                let s_f32 = to_dev_f32(&step.bias)?;
-                let c = self.c_box;
+                let (w_f32, g_f32, s_f32) = (
+                    to_dev_f32(&self.dw_conv.weight)?,
+                    to_dev_f32(&step.step_gamma)?,
+                    to_dev_f32(&step.bias)?,
+                );
                 let scale = g_f32.tanh()?.add_scalar(1.0)?;
-                let w_scaled = w_f32.mul(&scale.reshape([c, 1, 1, 1])?)?;
+                let w_scaled = w_f32.mul(&scale.reshape([self.c_box, 1, 1, 1])?)?;
                 let b_src_f32 = self.dw_conv.bias.as_ref().map(to_dev_f32).transpose()?;
                 let b_scaled = match &b_src_f32 {
                     Some(b) => b.mul(&scale)?.add(&s_f32)?,
@@ -371,34 +348,29 @@ impl LoopedFdrHead {
                 }
                 if dt == DType::F16 {
                     const F16_MAX: f32 = 65_504.0;
-                    let host_f32 = |t: &Tensor| -> Result<Vec<f32>> {
-                        let c = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? };
-                        Ok(c.to_vec::<f32>()?)
+                    let host = |t: &Tensor| -> Result<Vec<f32>> {
+                        Ok((if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? })
+                            .to_vec::<f32>()?)
                     };
-                    let (ws, wf) = (host_f32(&w_f32)?, host_f32(&w_scaled)?);
-                    let w_over = ws
-                        .iter()
-                        .zip(&wf)
-                        .any(|(&s, &f)| s.is_finite() && (!f.is_finite() || f.abs() > F16_MAX));
-                    if w_over {
+                    let bad = |f: f32| !f.is_finite() || f.abs() > F16_MAX;
+                    let (ws, wf) = (host(&w_f32)?, host(&w_scaled)?);
+                    if ws.iter().zip(&wf).any(|(&s, &f)| s.is_finite() && bad(f)) {
                         return Ok(None);
                     }
-                    let (ss, bf) = (host_f32(&s_f32)?, host_f32(&b_scaled)?);
-                    let bs = b_src_f32.as_ref().map(host_f32).transpose()?;
-                    let b_over = bf.iter().enumerate().any(|(i, &f)| {
-                        let src_fin = ss[i].is_finite() && bs.as_ref().is_none_or(|v| v[i].is_finite());
-                        src_fin && (!f.is_finite() || f.abs() > F16_MAX)
-                    });
-                    if b_over {
+                    let (ss, bf, bs) =
+                        (host(&s_f32)?, host(&b_scaled)?, b_src_f32.as_ref().map(host).transpose()?);
+                    if bf.iter().enumerate().any(|(i, &f)| {
+                        ss[i].is_finite() && bs.as_ref().is_none_or(|v| v[i].is_finite()) && bad(f)
+                    }) {
                         return Ok(None);
                     }
                 }
                 Ok(Some((w_scaled.to_dtype(dt)?, b_scaled.to_dtype(dt)?)))
-            })?
-        };
+            })
+        })?;
         let mut guard = self.dw_folded_cache.write().expect("dw_folded_cache lock");
-        if let Some(Some((cached_key, existing))) = guard.get(k)
-            && *cached_key == key
+        if let Some(Some((ck, existing))) = guard.get(k)
+            && *ck == key
         {
             return Ok(existing.clone());
         }
@@ -466,32 +438,29 @@ impl LoopedFdrHead {
             }
             Ok(pre.silu()?)
         };
-        if !is_grad_enabled() && folo_core::autocast_dtype().is_none() {
-            let p_in = self.in_proj.config().params();
-            let h = if feat_box.dtype() == self.in_proj.weight.dtype() && summary.dtype() == feat_dt {
-                let pre = Tensor::conv2d_act_cat(
-                    &[feat_box, &summary],
-                    &self.in_proj.weight,
-                    self.in_proj.bias.as_ref(),
-                    &p_in,
-                    (!has_extra).then_some(UnaryOp::Silu),
-                )?;
-                if has_extra { finish_pre_silu(pre)? } else { pre }
-            } else {
-                let inp = Tensor::cat(&[feat_box, &summary], 1)?;
-                finish_pre_silu(self.in_proj.forward(&inp)?)?
-            };
-            if let Some((w_eff, b_eff)) = self.folded_dw(k, h.device(), h.dtype())? {
-                let p_dw = self.dw_conv.config().params();
-                return Ok(h.conv2d_act(&w_eff, Some(&b_eff), &p_dw, Some(UnaryOp::Silu))?);
-            }
-            let h = self.dw_conv.forward(&h)?;
-            return self.steps.items()[k].apply(&h);
+        let inf_plain = !is_grad_enabled() && folo_core::autocast_dtype().is_none();
+        let h = if inf_plain && feat_box.dtype() == self.in_proj.weight.dtype() && summary.dtype() == feat_dt
+        {
+            let pre = Tensor::conv2d_act_cat(
+                &[feat_box, &summary],
+                &self.in_proj.weight,
+                self.in_proj.bias.as_ref(),
+                &self.in_proj.config().params(),
+                (!has_extra).then_some(UnaryOp::Silu),
+            )?;
+            if has_extra { finish_pre_silu(pre)? } else { pre }
+        } else {
+            finish_pre_silu(self.in_proj.forward(&Tensor::cat(&[feat_box, &summary], 1)?)?)?
+        };
+        if inf_plain && let Some((w_eff, b_eff)) = self.folded_dw(k, h.device(), h.dtype())? {
+            return Ok(h.conv2d_act(
+                &w_eff,
+                Some(&b_eff),
+                &self.dw_conv.config().params(),
+                Some(UnaryOp::Silu),
+            )?);
         }
-        let inp = Tensor::cat(&[feat_box, &summary], 1)?;
-        let h = finish_pre_silu(self.in_proj.forward(&inp)?)?;
-        let h = self.dw_conv.forward(&h)?;
-        self.steps.items()[k].apply(&h)
+        self.steps.items()[k].apply(&self.dw_conv.forward(&h)?)
     }
 
     /// Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]` without classification or edge context.
@@ -757,20 +726,14 @@ mod tests {
                 (data[hw], data[4 * hw], data[5 * hw], data[8 * hw + 2]) =
                     (f32::NEG_INFINITY, 500.0, -500.0, f32::NAN);
             }
-            let x = Tensor::from_vec(data, [b, 4 * rm, h, w]).unwrap();
-            let bins =
-                Tensor::from_vec((0..rm).map(|r| r as f32 / (rm - 1) as f32).collect(), [1, 1, rm, 1, 1])
-                    .unwrap();
-            let want = f32v(&fdr_summary_ref(&x, rm, &bins).unwrap());
-            let got = {
-                let _g = no_grad();
-                f32v(&fdr_summary(&x, rm, &bins).unwrap())
-            };
+            let (x, bins) =
+                (Tensor::from_vec(data, [b, 4 * rm, h, w]).unwrap(), normalized_bins(rm).unwrap());
+            let (want, got) = (
+                f32v(&fdr_summary_ref(&x, rm, &bins).unwrap()),
+                with_no_grad(|| f32v(&fdr_summary(&x, rm, &bins).unwrap())),
+            );
             for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
-                assert!(
-                    (g.is_nan() && w.is_nan()) || (g - w).abs() <= 1e-5,
-                    "cpu fdr_summary rm={rm} i={i}: got {g} want {w}"
-                );
+                assert!((g.is_nan() && w.is_nan()) || (g - w).abs() <= 1e-5, "cpu rm={rm} i={i}: {g} vs {w}");
             }
         }
 
@@ -781,8 +744,7 @@ mod tests {
         let (bx_ref, cx_ref, ix_ref, _) =
             fdr.refine_level(&feat, bx0.clone(), cx0.clone(), Some(ix0.clone()), false).unwrap();
         let refine_inf = |fdr: &LoopedFdrHead, f: &Tensor, b: &Tensor, c: &Tensor, i: &Tensor| {
-            let _g = no_grad();
-            fdr.refine_level(f, b.clone(), c.clone(), Some(i.clone()), false).unwrap()
+            with_no_grad(|| fdr.refine_level(f, b.clone(), c.clone(), Some(i.clone()), false).unwrap())
         };
         let (bx_inf, cx_inf, ix_inf, _) = refine_inf(&fdr, &feat, &bx0, &cx0, &ix0);
         for (tag, a, b) in [
@@ -792,26 +754,26 @@ mod tests {
         ] {
             assert_tensors_close(a, b, 1e-4, &format!("fdr folded {tag}"));
         }
-        let (w0, b0) = fdr.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
-        let (w1, b1) = fdr.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
-        assert_eq!((w0.id(), b0.id()), (w1.id(), b1.id()));
-        copy_uniform(&fdr.steps.items()[0].step_gamma, -0.6, 0.6, &mut rng);
-        let (w2, _) = fdr.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
-        assert_ne!(w0.id(), w2.id(), "step_gamma mutation must invalidate folded_dw cache");
-        copy_uniform(&fdr.dw_conv.weight, -0.4, 0.4, &mut rng);
-        let (w3, _) = fdr.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
-        assert_ne!(w2.id(), w3.id(), "dw_conv.weight mutation must invalidate folded_dw cache");
-        copy_uniform(&fdr.steps.items()[0].bias, -0.3, 0.3, &mut rng);
-        let (_, b4) = fdr.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
-        assert_ne!(b0.id(), b4.id(), "step.bias mutation must invalidate folded_dw cache");
-
-        {
-            let _g = no_grad();
+        let fold_ids = |f: &LoopedFdrHead| {
+            let (w, b) = f.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
+            (w.id(), b.id())
+        };
+        let mut prev = fold_ids(&fdr);
+        assert_eq!(prev, fold_ids(&fdr));
+        for (t, lim, tag) in [
+            (&fdr.steps.items()[0].step_gamma, 0.6, "step_gamma"),
+            (&fdr.dw_conv.weight, 0.4, "dw_conv.weight"),
+            (&fdr.steps.items()[0].bias, 0.3, "step.bias"),
+        ] {
+            copy_uniform(t, -lim, lim, &mut rng);
+            let next = fold_ids(&fdr);
+            assert_ne!(prev, next, "{tag} mutation must invalidate folded_dw cache");
+            prev = next;
+        }
+        with_no_grad(|| {
             let zero_bins = Tensor::zeros([1, 1, 16, 1, 1]);
             let s_zero = f32v(&fdr_summary(&bx0, 16, &zero_bins).unwrap());
-            for bi in 0..2 {
-                assert!(s_zero[bi * 160..bi * 160 + 80].iter().all(|&v| v == 0.0));
-            }
+            assert!((0..2).all(|bi| s_zero[bi * 160..bi * 160 + 80].iter().all(|&v| v == 0.0)));
             let bad_box = Tensor::zeros([1, 63, 1, 1]);
             assert!(fdr_summary(&bad_box, 16, &zero_bins).is_err());
             assert!(
@@ -824,7 +786,7 @@ mod tests {
                 )
                 .is_err()
             );
-        }
+        });
 
         let mut fdr_ov = LoopedFdrHead::new(4, 4, 2, 1, false, &mut Init::new(&mut rng)).unwrap();
         for (t, v) in [
@@ -847,29 +809,28 @@ mod tests {
             let f_in =
                 Tensor::full([1, 4, 3, 3], 0.001).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
             let b_in = Tensor::zeros([1, 16, 3, 3]).to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
-            let got_h = {
-                let _g = no_grad();
-                fdr_ov.step_hidden(0, &f_in, &b_in).unwrap()
-            };
+            let got_h = with_no_grad(|| fdr_ov.step_hidden(0, &f_in, &b_in).unwrap());
             let ref_h = fdr_ov.step_hidden(0, &f_in, &b_in).unwrap();
             assert!(f32v(&got_h).iter().all(|v| v.is_finite()));
             assert_tensors_close(&got_h, &ref_h, 1e-2, "F16 overflow fallback");
         }
 
-        let (bx_m_ref, _, _, _) =
+        let (bx_m_ref, ..) =
             fdr.refine_level(&feat, bx0.clone(), cx0.clone(), Some(ix0.clone()), false).unwrap();
-        let (bx_m_inf, _, _, _) = refine_inf(&fdr, &feat, &bx0, &cx0, &ix0);
-        assert_tensors_close(&bx_m_inf, &bx_m_ref, 1e-4, "post-mutation folded");
-
+        assert_tensors_close(
+            &refine_inf(&fdr, &feat, &bx0, &cx0, &ix0).0,
+            &bx_m_ref,
+            1e-4,
+            "post-mutation folded",
+        );
         let Some((dev, ctx)) = hardware_gpu() else { return };
         fdr.to_device(dev).unwrap();
         let [fg, bg, cg, ig] = [&feat, &bx0, &cx0, &ix0].map(|t| t.to_device(dev).unwrap());
-        let (bx_g, _, _, _) = refine_inf(&fdr, &fg, &bg, &cg, &ig);
-        assert_tensors_close(&bx_g, &bx_m_ref, 2e-4, "gpu f32 fdr box");
+        assert_tensors_close(&refine_inf(&fdr, &fg, &bg, &cg, &ig).0, &bx_m_ref, 2e-4, "gpu f32 fdr box");
         if ctx.caps().shader_f16 {
             fdr.to_dtype(DType::F16).unwrap();
             let [fg, bg, cg, ig] = [&fg, &bg, &cg, &ig].map(|t| t.to_dtype(DType::F16).unwrap());
-            let (bx_g16, _, _, _) = refine_inf(&fdr, &fg, &bg, &cg, &ig);
+            let bx_g16 = refine_inf(&fdr, &fg, &bg, &cg, &ig).0;
             assert_eq!(bx_g16.dtype(), DType::F16);
             assert_tensors_close(&bx_g16, &bx_m_ref, 1e-2, "gpu f16 fdr box");
         }

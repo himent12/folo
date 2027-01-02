@@ -16,12 +16,11 @@ fn data() -> TrainData {
     synthetic_data(8, &["circle"], 5, 0.25)
 }
 
-/// Writes the checkpoint of a run with or without averaged weights. Then one bit of the tensor `damaged` flips.
 fn checkpoint(path: &Path, averaged: bool, damaged: Option<&str>) {
-    let cfg = TrainConfig { ema: averaged, ..small_cfg(OptimizerChoice::Sgd) };
-    Trainer::new(cfg, data(), TrainOptions::default()).unwrap().save_checkpoint(path).unwrap();
-    let at = damaged.map(|name| ModelFile::open(path).unwrap().info(name).unwrap().offsets.0);
-    if let Some(at) = at {
+    new_tr(TrainConfig { ema: averaged, ..small_cfg(OptimizerChoice::Sgd) }, data())
+        .save_checkpoint(path)
+        .unwrap();
+    if let Some(at) = damaged.map(|name| ModelFile::open(path).unwrap().info(name).unwrap().offsets.0) {
         let mut bytes = std::fs::read(path).unwrap();
         let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
         bytes[data + at] ^= 1;
@@ -57,28 +56,25 @@ fn a_run_starts_only_from_whole_weights() {
         Trainer::new(cfg, data(), opts)
     };
     let averaged = "Its averaged weights are whole: --set transfer_load_ema=true starts from those. ";
-
-    checkpoint(&path, true, None);
-    for load_ema in [false, true] {
-        start(load_ema).unwrap();
-    }
-
-    checkpoint(&path, true, Some(TRAINED));
-    let message = refused(start(false));
-    assert!(message.contains(averaged), "{message}");
-    start(true).unwrap();
-
-    checkpoint(&path, true, Some(AVERAGED));
-    for load_ema in [false, true] {
-        let message = refused(start(load_ema));
-        assert!(!message.contains("averaged weights"), "{message}");
-    }
-
-    // Without averaged weights, a run takes the trained ones also with the setting.
-    checkpoint(&path, false, Some(TRAINED));
-    for load_ema in [false, true] {
-        let message = refused(start(load_ema));
-        assert!(!message.contains("averaged weights"), "{message}");
+    for (ema, damaged, expect_ok, expect_avg) in [
+        (true, None, [true, true], [false, false]),
+        (true, Some(TRAINED), [false, true], [true, false]),
+        (true, Some(AVERAGED), [false, false], [false, false]),
+        (false, Some(TRAINED), [false, false], [false, false]),
+    ] {
+        checkpoint(&path, ema, damaged);
+        for (i, load_ema) in [false, true].into_iter().enumerate() {
+            if expect_ok[i] {
+                start(load_ema).unwrap();
+            } else {
+                let msg = refused(start(load_ema));
+                assert_eq!(
+                    msg.contains(if expect_avg[i] { averaged } else { "averaged weights" }),
+                    expect_avg[i],
+                    "{msg}"
+                );
+            }
+        }
     }
 }
 
@@ -126,22 +122,18 @@ fn damaged_weights_are_refused_before_the_image_cache_is_made() {
     let (alone, swarm, plain_swarm) =
         (dir.join("alone.folo"), dir.join("swarm.folo"), dir.join("plain.folo"));
     checkpoint(&path, true, None);
-    Trainer::new(cfg.clone(), data(), TrainOptions::default()).unwrap().save_checkpoint(&alone).unwrap();
-    LocalSwarmTrainer::new(cfg.clone(), two(), data(), TrainOptions::default()).unwrap().trainers[0]
-        .save_checkpoint(&swarm)
-        .unwrap();
-    LocalSwarmTrainer::new(small_cfg(OptimizerChoice::Sgd), two(), data(), TrainOptions::default())
-        .unwrap()
-        .trainers[0]
-        .save_checkpoint(&plain_swarm)
-        .unwrap();
-
+    new_tr(cfg.clone(), data()).save_checkpoint(&alone).unwrap();
+    for (c, dst) in [(cfg.clone(), &swarm), (small_cfg(OptimizerChoice::Sgd), &plain_swarm)] {
+        LocalSwarmTrainer::new(c, two(), data(), TrainOptions::default()).unwrap().trainers[0]
+            .save_checkpoint(dst)
+            .unwrap();
+    }
     checkpoint(&path, true, Some(AVERAGED));
     let override_bad = ResumeOverrides { distill: cfg.distill.clone(), ..Default::default() };
     refused(Trainer::new(cfg.clone(), untouched(), ram_opts()));
     refused(LocalSwarmTrainer::new(cfg, two(), untouched(), ram_opts()));
-    refused(Trainer::resume(&alone, untouched(), ram_opts(), ResumeOverrides::default()));
-    refused(LocalSwarmTrainer::resume(&swarm, two(), untouched(), ram_opts(), ResumeOverrides::default()));
+    refused(resume_plain(&alone, untouched(), ram_opts()));
+    refused(swarm_resume(&swarm, two(), untouched(), ram_opts()));
     refused(Trainer::resume(&whole, untouched(), ram_opts(), override_bad.clone()));
     refused(LocalSwarmTrainer::resume(&plain_swarm, two(), untouched(), ram_opts(), override_bad));
 }

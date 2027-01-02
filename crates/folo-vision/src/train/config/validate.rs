@@ -9,28 +9,27 @@ use crate::error::{Error, Result};
 impl TrainConfig {
     /// Whether any `v2_*` architecture override is explicitly set on this config.
     pub(crate) fn has_v2_overrides(&self) -> bool {
-        [
-            self.v2_plus,
-            self.v2_iou_head,
-            self.v2_spd_stem,
-            self.v2_fullpad,
-            self.v2_mhc_neck,
-            self.v2_wide_p5,
-            self.v2_spatial_pe,
-            self.v2_area_attn,
-            self.v2_fdr_cls_ctx,
-            self.v2_fdr_edge_sample,
-            self.v2_sparse_refine_iter,
-            self.v2_sta_rich,
-        ]
-        .iter()
-        .any(Option::is_some)
-            || self.v2_fdr_loops.is_some()
-            || self.v2_aifi_layers.is_some()
-            || self.v2_vit_backbone.is_some()
-            || self.v2_convnext_backbone.is_some()
-            || self.v2_sparse_refine_k.is_some()
-            || self.v2_sparse_refine_layers.is_some()
+        macro_rules! any_some { ($($f:ident),+) => { $(self.$f.is_some())||+ }; }
+        any_some!(
+            v2_plus,
+            v2_iou_head,
+            v2_spd_stem,
+            v2_fullpad,
+            v2_mhc_neck,
+            v2_wide_p5,
+            v2_spatial_pe,
+            v2_area_attn,
+            v2_fdr_cls_ctx,
+            v2_fdr_edge_sample,
+            v2_sparse_refine_iter,
+            v2_sta_rich,
+            v2_fdr_loops,
+            v2_aifi_layers,
+            v2_vit_backbone,
+            v2_convnext_backbone,
+            v2_sparse_refine_k,
+            v2_sparse_refine_layers
+        )
     }
 
     /// Check every field against docs/API.md's limits and MODEL.md §8.1.
@@ -69,18 +68,16 @@ impl TrainConfig {
         if let Some(k) = self.v2_sparse_refine_k {
             check!(k == 0 || (16..=512).contains(&k), "v2_sparse_refine_k must be 0 or in 16..=512, got {k}");
         }
+        let no_sparse_k =
+            self.v2_sparse_refine_k == Some(0) || (self.v2_sparse_refine_k.is_none() && !self.transfer);
+        let no_multi_l = self.v2_sparse_refine_layers.is_some_and(|l| l < 2)
+            || (self.v2_sparse_refine_layers.is_none() && !self.transfer);
         check!(
-            !(self.v2_sparse_refine_layers.unwrap_or(0) > 0
-                && (self.v2_sparse_refine_k == Some(0)
-                    || (self.v2_sparse_refine_k.is_none() && !self.transfer))),
+            !(self.v2_sparse_refine_layers.unwrap_or(0) > 0 && no_sparse_k),
             "v2_sparse_refine_layers requires v2_sparse_refine_k in 16..=512"
         );
         check!(
-            !(self.v2_sparse_refine_iter == Some(true)
-                && (self.v2_sparse_refine_k == Some(0)
-                    || (self.v2_sparse_refine_k.is_none() && !self.transfer)
-                    || self.v2_sparse_refine_layers.is_some_and(|l| l < 2)
-                    || (self.v2_sparse_refine_layers.is_none() && !self.transfer))),
+            !(self.v2_sparse_refine_iter == Some(true) && (no_sparse_k || no_multi_l)),
             "v2_sparse_refine_iter requires v2_sparse_refine_k in 16..=512 and v2_sparse_refine_layers in 2..=4"
         );
         if let Some(s) = self.max_time_secs {
@@ -120,7 +117,9 @@ impl TrainConfig {
             self.imgsz
         );
         check!(self.lr0 > 0.0 && self.lr0 < 10.0, "lr0 must be in (0, 10), got {}", self.lr0);
-        check!(self.lrf > 0.0 && self.lrf <= 1.0, "lrf must be in (0, 1], got {}", self.lrf);
+        for (k, v) in [("lrf", self.lrf), ("backbone_layer_decay", self.backbone_layer_decay)] {
+            check!(v > 0.0 && v <= 1.0, "{k} must be in (0, 1], got {v}");
+        }
         for (name, v) in [("momentum", self.momentum), ("warmup_momentum", self.warmup_momentum)] {
             check!((0.0..1.0).contains(&v), "{name} must be in [0, 1), got {v}");
         }
@@ -134,16 +133,11 @@ impl TrainConfig {
             self.auto_batch_target
         );
         check!(
-            !((self.sparse_aux_gain > 0.0 || self.sparse_cdn_gain > 0.0)
-                && (!self.is_v2()
-                    || self.v2_sparse_refine_k == Some(0)
-                    || (self.v2_sparse_refine_k.is_none() && !self.transfer))),
+            !((self.sparse_aux_gain > 0.0 || self.sparse_cdn_gain > 0.0) && (!self.is_v2() || no_sparse_k)),
             "sparse_aux_gain / sparse_cdn_gain require a folo2-* model with v2_sparse_refine_k in 16..=512"
         );
         check!(
-            !(self.sparse_aux_gain > 0.0
-                && (self.v2_sparse_refine_layers.is_some_and(|layers| layers <= 1)
-                    || (self.v2_sparse_refine_layers.is_none() && !self.transfer))),
+            !(self.sparse_aux_gain > 0.0 && no_multi_l),
             "sparse_aux_gain requires v2_sparse_refine_layers in 2..=4"
         );
         check!(
@@ -241,11 +235,6 @@ impl TrainConfig {
         ] {
             check!(v.is_finite() && v > 0.0, "{k} must be a finite number > 0, got {v}");
         }
-        check!(
-            self.backbone_layer_decay > 0.0 && self.backbone_layer_decay <= 1.0,
-            "backbone_layer_decay must be in (0, 1], got {}",
-            self.backbone_layer_decay
-        );
         self.augment.validate().map_err(|e| Error::Config(format!("augment: {e}")))?;
         l.validate_params().map_err(Error::Config)?;
         if let Some(d) = &self.distill {

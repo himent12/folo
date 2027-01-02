@@ -11,6 +11,7 @@ use crate::Detector;
 use crate::classify::*;
 use crate::model::ModelConfig;
 use crate::obb::FoloObbModel;
+use crate::task_head::tests::assert_task_file_meta;
 use crate::test_util::{
     assert_all_params_finite_nonzero, assert_slice_close, assert_tensors_close, f32v, max_abs_diff, test_gpu,
 };
@@ -77,14 +78,8 @@ fn files_keep_the_model_and_its_task() {
         m.save(&path).unwrap();
 
         let file = FoloFile::open(&path).unwrap();
-        assert_eq!(file.task().as_str(), "classify");
-        // The keys every task file has.
-        let meta = file.as_custom_metadata().unwrap();
-        let config: serde_json::Value = meta.parse_config().unwrap();
         let base = if v2 { "folo2-n" } else { "folo-n" };
-        assert_eq!((meta.arch.as_str(), &config["arch"]), (m.arch().as_str(), &base.into()));
-        assert_eq!((&config["family"], &config["spec"]), (&"folo-classify".into(), &1.into()));
-        assert_eq!((&config["classes"][5], &config["imgsz"]), (&"fox".into(), &64.into()));
+        let config = assert_task_file_meta(&file, "classify", base, 64, Some((5, "fox")));
         assert_eq!(config["detector"], serde_json::to_value(m.config()).unwrap());
         assert!(ModelFile::open(&path).is_err(), "a detection loader must refuse it");
         assert!(FoloObbModel::from_file(&file, Purpose::Inference).is_err());

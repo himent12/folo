@@ -5,7 +5,7 @@ use folo_nn::{Module, NamedTensor};
 
 use super::decode::{ANCHORS, STRIDES};
 use super::graph::Graph;
-use super::proto::{DataType, Dim};
+use super::proto::Dim;
 use super::{DynamicAxes, OnnxExport, OnnxOptions, OnnxValue, build_export, onnx_val};
 use crate::Result;
 use crate::model::head::LEVELS;
@@ -59,12 +59,15 @@ impl Graph {
         feats: &[String; 3],
     ) -> Result<String> {
         let mut flat = Vec::with_capacity(feats.len());
-        for ((level, name), x) in b.levels.iter().zip(LEVELS).zip(feats) {
-            let p = format!("{p}.{name}");
-            let y = self.conv(&format!("{p}.conv0"), &level.conv0, x)?;
-            let y = self.conv(&format!("{p}.conv1"), &level.conv1, &y)?;
-            let y = self.conv2d(&format!("{p}.out"), &level.out, &y)?;
-            flat.push(self.reshape(&format!("{p}.flat"), &y, &[0, b.outputs() as i64, -1]));
+        for ((l, name), x) in b.levels.iter().zip(LEVELS).zip(feats) {
+            flat.push(self.conv_branch(
+                &format!("{p}.{name}"),
+                &l.conv0,
+                &l.conv1,
+                &l.out,
+                x,
+                b.outputs() as i64,
+            )?);
         }
         Ok(self.concat(output, &flat, 2))
     }
@@ -140,11 +143,10 @@ impl TaskHead for FoloPoseModel {
     /// [`crate::pose::decode_point`] and the sigmoid of the visibility, in `F32` like the boxes.
     fn decode(&self, g: &mut Graph, raw: &str) -> String {
         let [k, d] = self.layout().kpt_shape.map(|n| n as i64);
-        let raw = g.cast_if_half("pose.raw_f32", raw, DataType::Float);
+        let raw = g.cast_f32("pose.raw_f32", raw);
         let points = g.reshape("pose.points", &raw, &[0, k, d, -1]);
         let xy = g.slice_axis("pose.xy_raw", &points, 2, 0, 2);
-        let two = g.f32_init("pose.two", &[], &[2.0]);
-        let half = g.f32_init("pose.half", &[], &[0.5]);
+        let (two, half) = (g.f32_scalar("pose.two", 2.0), g.f32_scalar("pose.half", 0.5));
         let xy = g.mul("pose.xy_scaled", &xy, &two);
         let xy = g.sub("pose.xy_offset", &xy, &half);
         let xy = g.add("pose.xy_cells", &xy, ANCHORS);
@@ -155,8 +157,7 @@ impl TaskHead for FoloPoseModel {
             out = g.concat("pose.keypoints", &[&out, &v], 2);
         }
         let out = g.reshape("pose.columns", &out, &[0, k * d, -1]);
-        let elem = g.elem;
-        g.cast_if_half("pose.columns_f16", &out, elem)
+        g.cast_f16("pose.columns_f16", &out)
     }
 }
 

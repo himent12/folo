@@ -121,33 +121,26 @@ impl DecodeConstsKey {
 }
 
 pub(crate) fn decode_consts_key(dev: Device, anchors: &Anchors, rm: usize) -> DecodeConstsKey {
+    let pack_lv = |l: &crate::decode::AnchorLevel| {
+        [((l.height as u64) << 32) | (l.width as u64), ((l.start as u64) << 32) | (l.stride as u64)]
+    };
     if let Some(offset) = anchors.is_uniform_grid()
         && anchors.levels.len() <= UNIFORM_KEY_MAX_LEVELS
     {
         let mut words = [0u64; 4 + 2 * UNIFORM_KEY_MAX_LEVELS];
         // LSB = 0 tags a uniform structural key, disjoint from full custom keys (LSB = 1).
-        words[0] = device_cache_key(dev) << 1;
-        words[1] = rm as u64;
-        words[2] = anchors.len() as u64;
-        words[3] = offset.to_bits() as u64;
+        [words[0], words[1], words[2], words[3]] =
+            [device_cache_key(dev) << 1, rm as u64, anchors.len() as u64, offset.to_bits() as u64];
         for (i, l) in anchors.levels.iter().enumerate() {
-            words[4 + 2 * i] = ((l.height as u64) << 32) | (l.width as u64);
-            words[4 + 2 * i + 1] = ((l.start as u64) << 32) | (l.stride as u64);
+            [words[4 + 2 * i], words[4 + 2 * i + 1]] = pack_lv(l);
         }
         return DecodeConstsKey::Uniform { words, len: 4 + 2 * anchors.levels.len() };
     }
     let mut key = Vec::with_capacity(3 + anchors.levels.len() * 2 + anchors.points.len() * 2);
-    // LSB = 1 tags a custom full-point key so it can never collide with a uniform structural key.
-    key.push((device_cache_key(dev) << 1) | 1);
-    key.push(rm as u64);
-    key.push(anchors.len() as u64);
-    for l in &anchors.levels {
-        key.push(((l.height as u64) << 32) | (l.width as u64));
-        key.push(((l.start as u64) << 32) | (l.stride as u64));
-    }
+    key.extend([(device_cache_key(dev) << 1) | 1, rm as u64, anchors.len() as u64]);
+    anchors.levels.iter().for_each(|l| key.extend(pack_lv(l)));
     for (p, &s) in anchors.points.iter().zip(&anchors.strides) {
-        key.push(((p[0].to_bits() as u64) << 32) | (p[1].to_bits() as u64));
-        key.push(s.to_bits() as u64);
+        key.extend([((p[0].to_bits() as u64) << 32) | (p[1].to_bits() as u64), s.to_bits() as u64]);
     }
     DecodeConstsKey::Full(key)
 }
@@ -229,27 +222,18 @@ pub(crate) fn pack_site_records(
     if !wants.any_stats() {
         return Ok(Some(vec![out]));
     }
-    let dev = out.device();
-    let b = out.dims()[0];
-    let ch = dfl_stats_channels(wants.moments(), wants.ent);
+    let (dev, b, ch) = (out.device(), out.dims()[0], dfl_stats_channels(wants.moments(), wants.ent));
     let mut result = Vec::with_capacity(1 + 2 * parts.len());
     result.push(out);
-    for (_, sites, ..) in &parts {
-        result.push(sites.clone());
-    }
+    result.extend(parts.iter().map(|(_, sites, ..)| sites.clone()));
     for (raw, ..) in &parts {
-        let cap = raw.dims()[2];
-        let per_batch_bytes = ch.saturating_mul(cap).saturating_mul(4);
-        let cb = max_batch_for_storage(dev, b, per_batch_bytes);
-        if cb >= b {
-            result.push(dfl_stats_with(raw, rm, bins, wants.moments(), wants.ent)?);
-        } else {
-            let mut b0 = 0;
-            while b0 < b {
-                let n = cb.min(b - b0);
-                result.push(dfl_stats_with(&raw.narrow(0, b0, n)?, rm, bins, wants.moments(), wants.ent)?);
-                b0 += n;
-            }
+        let cb = max_batch_for_storage(dev, b, ch.saturating_mul(raw.dims()[2]).saturating_mul(4));
+        let mut b0 = 0;
+        while b0 < b {
+            let n = cb.min(b - b0);
+            let slice = if b0 == 0 && n == b { raw.clone() } else { raw.narrow(0, b0, n)? };
+            result.push(dfl_stats_with(&slice, rm, bins, wants.moments(), wants.ent)?);
+            b0 += n;
         }
     }
     Ok(Some(result))
@@ -646,56 +630,43 @@ mod tests {
         let dev = Device::Gpu(0);
         let a640 = make_anchors(640, 640, &[8, 16, 32], 0.5);
         let k1 = decode_consts_key(dev, &a640, 16);
-        let k2 = decode_consts_key(dev, &make_anchors(640, 640, &[8, 16, 32], 0.5), 16);
         assert!(matches!(k1, DecodeConstsKey::Uniform { len: 10, .. }));
-        assert_eq!(k1.as_slice(), k2.as_slice());
+        assert_eq!(
+            k1.as_slice(),
+            decode_consts_key(dev, &make_anchors(640, 640, &[8, 16, 32], 0.5), 16).as_slice()
+        );
 
-        // Different offset, reg_max, resolution, or device must produce distinct keys.
-        let k_off = decode_consts_key(dev, &make_anchors(640, 640, &[8, 16, 32], 0.0), 16);
-        let k_rm = decode_consts_key(dev, &a640, 8);
-        let k_rect = decode_consts_key(dev, &make_anchors(384, 640, &[8, 16, 32], 0.5), 16);
-        let k_dev = decode_consts_key(Device::Gpu(1), &a640, 16);
-        for other in [&k_off, &k_rm, &k_rect, &k_dev] {
-            assert!(matches!(other, DecodeConstsKey::Uniform { .. }));
-            assert_ne!(k1.as_slice(), other.as_slice());
+        for other in [
+            decode_consts_key(dev, &make_anchors(640, 640, &[8, 16, 32], 0.0), 16),
+            decode_consts_key(dev, &a640, 8),
+            decode_consts_key(dev, &make_anchors(384, 640, &[8, 16, 32], 0.5), 16),
+            decode_consts_key(Device::Gpu(1), &a640, 16),
+        ] {
+            assert!(matches!(other, DecodeConstsKey::Uniform { .. }) && k1.as_slice() != other.as_slice());
         }
 
-        // Manually constructed identical uniform Anchors matches the same Uniform key.
         let a_small = make_anchors(64, 64, &[8, 16], 0.5);
         let k_unif = decode_consts_key(dev, &a_small, 16);
-        let manual_same = Anchors {
+        let manual = Anchors {
             points: a_small.points.clone(),
             strides: a_small.strides.clone(),
             levels: a_small.levels.clone(),
             dfl_margin: 0,
         };
-        assert_eq!(manual_same, a_small);
-        assert_eq!(decode_consts_key(dev, &manual_same, 16).as_slice(), k_unif.as_slice());
+        assert_eq!(manual, a_small);
+        assert_eq!(decode_consts_key(dev, &manual, 16).as_slice(), k_unif.as_slice());
 
-        // Mutating interior point `points[5]` or interior stride `strides[5]` on a `make_anchors` table
-        // must invalidate `is_uniform_grid()` and fall back to distinct `DecodeConstsKey::Full` keys.
-        let mut custom_a = a_small.clone();
-        let mut custom_b = a_small.clone();
-        let mut custom_stride = a_small.clone();
-        custom_a.points[5][0] += 0.25;
-        custom_b.points[5][0] += 0.75;
-        custom_stride.strides[5] = 4.0;
-        let kc_a = decode_consts_key(dev, &custom_a, 16);
-        let kc_b = decode_consts_key(dev, &custom_b, 16);
-        let kc_s = decode_consts_key(dev, &custom_stride, 16);
-        assert!(matches!(kc_a, DecodeConstsKey::Full(_)));
-        assert!(matches!(kc_b, DecodeConstsKey::Full(_)));
-        assert!(matches!(kc_s, DecodeConstsKey::Full(_)));
-        assert_ne!(k_unif.as_slice(), kc_a.as_slice());
-        assert_ne!(kc_a.as_slice(), kc_b.as_slice());
-        assert_ne!(kc_a.as_slice(), kc_s.as_slice());
-        assert_ne!(k_unif.as_slice(), kc_s.as_slice());
-
-        // Boundary mutations also fall back cleanly.
-        let mut mutated = a_small;
-        mutated.points[0][0] = 1.25;
-        let k_mut = decode_consts_key(dev, &mutated, 16);
-        assert!(matches!(k_mut, DecodeConstsKey::Full(_)));
-        assert_ne!(k_unif.as_slice(), k_mut.as_slice());
+        let mut custom = [a_small.clone(), a_small.clone(), a_small.clone(), a_small];
+        custom[0].points[5][0] += 0.25;
+        custom[1].points[5][0] += 0.75;
+        custom[2].strides[5] = 4.0;
+        custom[3].points[0][0] = 1.25;
+        let keys = custom.map(|a| decode_consts_key(dev, &a, 16));
+        for (i, ki) in keys.iter().enumerate() {
+            assert!(matches!(ki, DecodeConstsKey::Full(_)) && k_unif.as_slice() != ki.as_slice());
+            for kj in &keys[i + 1..] {
+                assert_ne!(ki.as_slice(), kj.as_slice());
+            }
+        }
     }
 }

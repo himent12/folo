@@ -82,35 +82,41 @@ pub struct AuxBackboneHead {
 }
 
 impl AuxBackboneHead {
+    fn build_levels(
+        in_channels: [usize; 3],
+        (c_box, c_cls, reg_max, num_classes): (usize, usize, usize, usize),
+        strides: [u32; 3],
+        mal_bias_prior: bool,
+        mut init_ctx: Init<'_>,
+    ) -> Result<Self> {
+        let levels = std::array::from_fn(|i| AuxBackboneLevel {
+            box_branch: AuxBranch::new(in_channels[i], c_box, 4 * reg_max, &mut init_ctx),
+            cls_branch: AuxBranch::new(in_channels[i], c_cls, num_classes, &mut init_ctx),
+            stride: strides[i],
+        });
+        let head = Self { levels, in_channels, c_box, c_cls, reg_max, num_classes, mal_bias_prior };
+        head.reset_priors()?;
+        Ok(head)
+    }
+
     /// Construct an [`AuxBackboneHead`] matching `cfg`'s backbone `[P3, P4, P5]` channels and head widths.
     pub fn new(cfg: &FoloV2Config, mal_bias_prior: bool, rng: &mut Rng) -> Result<Self> {
         cfg.validate()?;
         let s = ScalingV2::of(cfg);
-        let in_channels = [s.ch(512), s.ch(512), s.ch(1024)];
-        let mut init_ctx = Init { rng, bn_eps: cfg.bn_eps, bn_momentum: cfg.bn_momentum };
-        let levels = std::array::from_fn(|i| AuxBackboneLevel {
-            box_branch: AuxBranch::new(in_channels[i], s.c_box, 4 * cfg.reg_max, &mut init_ctx),
-            cls_branch: AuxBranch::new(in_channels[i], s.c_cls, cfg.num_classes, &mut init_ctx),
-            stride: cfg.strides[i],
-        });
-        let head = Self {
-            levels,
-            in_channels,
-            c_box: s.c_box,
-            c_cls: s.c_cls,
-            reg_max: cfg.reg_max,
-            num_classes: cfg.num_classes,
+        let init_ctx = Init { rng, bn_eps: cfg.bn_eps, bn_momentum: cfg.bn_momentum };
+        Self::build_levels(
+            [s.ch(512), s.ch(512), s.ch(1024)],
+            (s.c_box, s.c_cls, cfg.reg_max, cfg.num_classes),
+            cfg.strides,
             mal_bias_prior,
-        };
-        head.reset_priors()?;
-        Ok(head)
+            init_ctx,
+        )
     }
 
     /// Deterministically build an [`AuxBackboneHead`] from a run's `seed` without touching the main
     /// model's RNG stream.
     pub fn from_seed(cfg: &FoloV2Config, mal_bias_prior: bool, seed: u64) -> Result<Self> {
-        let mut rng = Rng::seed(seed ^ AUX_HEAD_SEED_SALT);
-        Self::new(cfg, mal_bias_prior, &mut rng)
+        Self::new(cfg, mal_bias_prior, &mut Rng::seed(seed ^ AUX_HEAD_SEED_SALT))
     }
 
     /// Deterministically build an [`AuxBackboneHead`] for either a FOLO v1 (`folo-*`) or FOLO v2 (`folo2-*`)
@@ -120,22 +126,18 @@ impl AuxBackboneHead {
         if cfg.is_v2() {
             return Self::from_seed(&FoloV2Config::from_model_config(cfg)?, mal_bias_prior, seed);
         }
-        let s = Scaling::of(cfg);
-        let in_channels = [s.ch(512), s.ch(512), s.ch(1024)];
-        let reg_max = cfg.reg_max as usize;
+        let (s, reg_max) = (Scaling::of(cfg), cfg.reg_max as usize);
         let [_, c_box] = Detect::box_widths(s.ch(256), reg_max, cfg.compact_box);
         let c_cls = Detect::cls_width(s.ch(256), cfg.num_classes, cfg.cls_channels);
         let mut rng = Rng::seed(seed ^ AUX_HEAD_SEED_SALT);
-        let mut init_ctx = Init { rng: &mut rng, bn_eps: cfg.bn_eps, bn_momentum: cfg.bn_momentum };
-        let levels = std::array::from_fn(|i| AuxBackboneLevel {
-            box_branch: AuxBranch::new(in_channels[i], c_box, 4 * reg_max, &mut init_ctx),
-            cls_branch: AuxBranch::new(in_channels[i], c_cls, cfg.num_classes, &mut init_ctx),
-            stride: cfg.strides[i],
-        });
-        let head =
-            Self { levels, in_channels, c_box, c_cls, reg_max, num_classes: cfg.num_classes, mal_bias_prior };
-        head.reset_priors()?;
-        Ok(head)
+        let init_ctx = Init { rng: &mut rng, bn_eps: cfg.bn_eps, bn_momentum: cfg.bn_momentum };
+        Self::build_levels(
+            [s.ch(512), s.ch(512), s.ch(1024)],
+            (c_box, c_cls, reg_max, cfg.num_classes),
+            [cfg.strides[0], cfg.strides[1], cfg.strides[2]],
+            mal_bias_prior,
+            init_ctx,
+        )
     }
 
     fn cls_prior(&self, stride: u32) -> f32 {
@@ -239,6 +241,44 @@ mod tests {
         ]
     }
 
+    fn assert_aux_only_grads(
+        aux: &AuxBackboneHead,
+        backbone_taps: &[Tensor; 3],
+        anchors: &Anchors,
+        must_have: &[(&str, &Tensor)],
+        must_lack: impl Iterator<Item = (String, Tensor)>,
+        check_aux_finite: bool,
+    ) {
+        let [p3, p4, p5] = backbone_taps;
+        let (aux_box, aux_cls) = aux.forward([p3, p4, p5]).unwrap();
+        let loss =
+            detection_loss(&aux_box, &aux_cls, anchors, &tiny_targets(), &LossConfig::default()).unwrap();
+        assert!(loss.is_finite());
+        let grads = loss.total.backward().unwrap();
+        for &(name, p) in must_have {
+            assert!(
+                grads.get(p).is_some_and(|g| g
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.is_finite() && v.abs() > 1e-9)),
+                "{name} grad missing"
+            );
+        }
+        for (name, p) in must_lack {
+            assert!(grads.get(&p).is_none(), "param {name} should have no aux-only grad");
+        }
+        if check_aux_finite {
+            for (name, p) in aux.named_parameters() {
+                let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
+                assert!(
+                    g.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()),
+                    "non-finite grad for {name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn aux_head_shapes_priors_and_namespace_across_scales() {
         for (scale, wide_p5, mal) in [
@@ -250,32 +290,27 @@ mod tests {
             ("x", false, false),
         ] {
             let cfg = FoloV2Config::new(scale, 4).unwrap().with_wide_p5(wide_p5).with_mal_bias_prior(mal);
-            let s = ScalingV2::of(&cfg);
-            let head = AuxBackboneHead::from_seed(&cfg, mal, 7).unwrap();
+            let (s, head) = (ScalingV2::of(&cfg), AuxBackboneHead::from_seed(&cfg, mal, 7).unwrap());
             assert_eq!(head.in_channels, [s.ch(512), s.ch(512), s.ch(1024)]);
             assert_eq!((head.c_box, head.c_cls), (s.c_box, s.c_cls));
-
             let named = head.named_tensors();
             assert!(!named.is_empty());
             for nt in &named {
-                assert_eq!(Namespace::of(&nt.name), Namespace::AuxHead, "{}", nt.name);
-                assert_eq!(nt.tensor.dtype(), DType::F32, "{}", nt.name);
+                assert_eq!((Namespace::of(&nt.name), nt.tensor.dtype()), (Namespace::AuxHead, DType::F32));
             }
             for l in &head.levels {
                 let bb = l.box_branch.out.bias.as_ref().unwrap().to_vec::<f32>().unwrap();
                 assert!(bb.iter().all(|&v| (v - init::BOX_BIAS_PRIOR).abs() < 1e-6));
-                let want_cls = if mal { MAL_CLS_BIAS_PRIOR } else { init::cls_bias_prior(4, l.stride) };
+                let want = if mal { MAL_CLS_BIAS_PRIOR } else { init::cls_bias_prior(4, l.stride) };
                 let cb = l.cls_branch.out.bias.as_ref().unwrap().to_vec::<f32>().unwrap();
-                assert!(cb.iter().all(|&v| (v - want_cls).abs() < 1e-5), "scale={scale} mal={mal}");
+                assert!(cb.iter().all(|&v| (v - want).abs() < 1e-5), "scale={scale} mal={mal}");
             }
             if scale == "n" {
                 let mut rng = Rng::seed(11);
-                let feats = [
-                    Tensor::randn([2, head.in_channels[0], 8, 8], 0.0, 0.5, &mut rng),
-                    Tensor::randn([2, head.in_channels[1], 4, 4], 0.0, 0.5, &mut rng),
-                    Tensor::randn([2, head.in_channels[2], 2, 2], 0.0, 0.5, &mut rng),
-                ];
-                let (bx, cx) = head.forward([&feats[0], &feats[1], &feats[2]]).unwrap();
+                let f: [Tensor; 3] = std::array::from_fn(|i| {
+                    Tensor::randn([2, head.in_channels[i], 8 >> i, 8 >> i], 0.0, 0.5, &mut rng)
+                });
+                let (bx, cx) = head.forward(f.each_ref()).unwrap();
                 assert_eq!((bx.dims(), cx.dims()), (&[2, 64, 84][..], &[2, 4, 84][..]));
             }
         }
@@ -283,136 +318,99 @@ mod tests {
 
     #[test]
     fn aux_head_injects_direct_backbone_gradients_without_neck_flow() {
+        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(5));
+        let check_eval_eq = |b1: &Tensor, c1: &Tensor, b2: &Tensor, c2: &Tensor| {
+            assert_eq!(b1.to_vec::<f32>().unwrap(), b2.to_vec::<f32>().unwrap());
+            assert_eq!(c1.to_vec::<f32>().unwrap(), c2.to_vec::<f32>().unwrap());
+        };
         let cfg = FoloV2Config::new("n", 4).unwrap().with_area_attn(true).with_aifi_layers(1);
         let model = FoloV2Model::with_rng(cfg.clone(), &mut Rng::seed(3)).unwrap();
         let aux = AuxBackboneHead::from_seed(&cfg, false, 3).unwrap();
-        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(5));
-
-        // Main output from `forward_training_taps` matches plain `forward` (eval mode for deterministic BN).
         model.eval();
-        let plain = model.forward(&x).unwrap();
-        let tapped = model.forward_training_taps(&x, false).unwrap();
-        assert_eq!(plain.box_raw.to_vec::<f32>().unwrap(), tapped.output.box_raw.to_vec::<f32>().unwrap());
-        assert_eq!(plain.cls_raw.to_vec::<f32>().unwrap(), tapped.output.cls_raw.to_vec::<f32>().unwrap());
-
+        let (plain, tapped) = (model.forward(&x).unwrap(), model.forward_training_taps(&x, false).unwrap());
+        check_eval_eq(&plain.box_raw, &plain.cls_raw, &tapped.output.box_raw, &tapped.output.cls_raw);
         model.train();
         aux.train();
         let taps = model.forward_training_taps(&x, false).unwrap();
-        let (out, bb_taps) = (taps.output, taps.backbone_taps);
-        assert_eq!(bb_taps[0].dims(), [2, model.backbone_channels()[0], 8, 8]);
-        assert_eq!(bb_taps[1].dims(), [2, model.backbone_channels()[1], 4, 4]);
-        assert_eq!(bb_taps[2].dims(), [2, model.backbone_channels()[2], 2, 2]);
-
-        // Compute loss strictly on AuxBackboneHead outputs (zero gradient through neck or main head).
-        let (aux_box, aux_cls) = aux.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]]).unwrap();
-        let loss = detection_loss(&aux_box, &aux_cls, &out.anchors, &tiny_targets(), &LossConfig::default())
-            .unwrap();
-        assert!(loss.is_finite());
-        let grads = loss.total.backward().unwrap();
-
-        let has_nonzero = |t: &Tensor| {
-            grads
-                .get(t)
-                .is_some_and(|g| g.to_vec::<f32>().unwrap().iter().any(|v| v.is_finite() && v.abs() > 1e-9))
-        };
+        for (i, &c) in model.backbone_channels().iter().enumerate() {
+            assert_eq!(taps.backbone_taps[i].dims(), [2, c, 8 >> i, 8 >> i]);
+        }
         let bb = model.backbone.cnn();
-        for (name, param) in [
-            ("stem", &bb.stem.conv.conv.weight),
-            ("stage3", &bb.stage3.cv2.conv.weight),
-            ("stage4", &bb.stage4.cv2.conv.weight),
-            ("area_attn", &bb.area_attn.as_ref().unwrap().gamma1),
-            ("stage5", &bb.stage5.cv2.conv.weight),
-            ("sppf", &bb.sppf.cv2.conv.weight),
-            ("hyper", &bb.hyper.out_proj.conv.weight),
-            ("aifi", &bb.aifi.items()[0].gamma1),
-        ] {
-            assert!(has_nonzero(param), "{name} grad missing");
-        }
+        assert_aux_only_grads(
+            &aux,
+            &taps.backbone_taps,
+            &taps.output.anchors,
+            &[
+                ("stem", &bb.stem.conv.conv.weight),
+                ("stage3", &bb.stage3.cv2.conv.weight),
+                ("stage4", &bb.stage4.cv2.conv.weight),
+                ("area_attn", &bb.area_attn.as_ref().unwrap().gamma1),
+                ("stage5", &bb.stage5.cv2.conv.weight),
+                ("sppf", &bb.sppf.cv2.conv.weight),
+                ("hyper", &bb.hyper.out_proj.conv.weight),
+                ("aifi", &bb.aifi.items()[0].gamma1),
+            ],
+            model.neck.named_parameters().into_iter().chain(model.head.named_parameters()),
+            true,
+        );
 
-        for (name, p) in model.neck.named_parameters().into_iter().chain(model.head.named_parameters()) {
-            assert!(grads.get(&p).is_none(), "param {name} should have no aux-only grad");
-        }
-        for (name, p) in aux.named_parameters() {
-            let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
-            assert!(g.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()), "non-finite grad for {name}");
-        }
-    }
-
-    #[test]
-    fn aux_head_v1_compact_backbone_gradients_without_neck_flow() {
-        let mut mc = ModelConfig::new("n", 4).unwrap();
-        mc.compact_box = true;
-        mc.cls_channels = Some(80);
-        let model = crate::model::FoloModel::with_rng(mc.clone(), &mut Rng::seed(3)).unwrap();
-        let aux = AuxBackboneHead::from_model_config(&mc, false, 3).unwrap();
-        assert_eq!(aux.in_channels, model.backbone_channels());
-        assert_eq!((aux.c_box, aux.c_cls), (32, 80));
-
-        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(5));
-        model.eval();
-        let plain = model.forward(&x).unwrap();
-        let tapped = model.forward_training_taps(&x, true).unwrap();
-        assert_eq!(plain.box_raw.to_vec::<f32>().unwrap(), tapped.output.box_raw.to_vec::<f32>().unwrap());
-        assert_eq!(plain.cls_raw.to_vec::<f32>().unwrap(), tapped.output.cls_raw.to_vec::<f32>().unwrap());
+        let mc =
+            ModelConfig { compact_box: true, cls_channels: Some(80), ..ModelConfig::new("n", 4).unwrap() };
+        let v1 = crate::model::FoloModel::with_rng(mc.clone(), &mut Rng::seed(3)).unwrap();
+        let v1_aux = AuxBackboneHead::from_model_config(&mc, false, 3).unwrap();
+        assert_eq!((v1_aux.in_channels, v1_aux.c_box, v1_aux.c_cls), (v1.backbone_channels(), 32, 80));
+        v1.eval();
+        let (plain, tapped) = (v1.forward(&x).unwrap(), v1.forward_training_taps(&x, true).unwrap());
+        check_eval_eq(&plain.box_raw, &plain.cls_raw, &tapped.output.box_raw, &tapped.output.cls_raw);
         let cf = tapped.cross_features.expect("cross features requested");
         assert_eq!((cf.box_feats[0].dims()[1], cf.cls_feats[0].dims()[1]), (24, 80));
-
-        model.train();
-        aux.train();
-        let taps = model.forward_training_taps(&x, false).unwrap();
-        let (out, bb_taps) = (taps.output, taps.backbone_taps);
-        let (aux_box, aux_cls) = aux.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]]).unwrap();
-        let loss = detection_loss(&aux_box, &aux_cls, &out.anchors, &tiny_targets(), &LossConfig::default())
-            .unwrap();
-        assert!(loss.is_finite());
-        let grads = loss.total.backward().unwrap();
-        let has_nonzero = |t: &Tensor| {
-            grads
-                .get(t)
-                .is_some_and(|g| g.to_vec::<f32>().unwrap().iter().any(|v| v.is_finite() && v.abs() > 1e-9))
-        };
-        assert!(has_nonzero(&model.backbone.stem.conv.weight), "v1 stem grad missing");
-        assert!(has_nonzero(&model.backbone.stage3.cv2.conv.weight), "v1 stage3 grad missing");
-        assert!(has_nonzero(&model.backbone.stage4.cv2.conv.weight), "v1 stage4 grad missing");
-        assert!(has_nonzero(&model.backbone.stage5.cv2.conv.weight), "v1 stage5 grad missing");
-        assert!(has_nonzero(&model.backbone.sppf.cv2.conv.weight), "v1 sppf grad missing");
-        assert!(has_nonzero(&model.backbone.psa.cv2.conv.weight), "v1 psa grad missing");
-        for (name, p) in model.neck.named_parameters() {
-            assert!(grads.get(&p).is_none(), "v1 neck param {name} should have no aux-only grad");
-        }
-        for (name, p) in model.head.named_parameters() {
-            assert!(grads.get(&p).is_none(), "v1 main head param {name} should have no aux-only grad");
-        }
+        v1.train();
+        v1_aux.train();
+        let taps = v1.forward_training_taps(&x, false).unwrap();
+        let bb = &v1.backbone;
+        assert_aux_only_grads(
+            &v1_aux,
+            &taps.backbone_taps,
+            &taps.output.anchors,
+            &[
+                ("v1 stem", &bb.stem.conv.weight),
+                ("v1 stage3", &bb.stage3.cv2.conv.weight),
+                ("v1 stage4", &bb.stage4.cv2.conv.weight),
+                ("v1 stage5", &bb.stage5.cv2.conv.weight),
+                ("v1 sppf", &bb.sppf.cv2.conv.weight),
+                ("v1 psa", &bb.psa.cv2.conv.weight),
+            ],
+            v1.neck.named_parameters().into_iter().chain(v1.head.named_parameters()),
+            false,
+        );
     }
 
     #[test]
     fn aux_head_cpu_vs_gpu_forward_and_backward_parity() {
         let Some(dev) = crate::test_util::test_gpu() else { return };
         let cfg = FoloV2Config::new("n", 3).unwrap();
-        let cpu = AuxBackboneHead::from_seed(&cfg, false, 19).unwrap();
-        let mut gpu = AuxBackboneHead::from_seed(&cfg, false, 19).unwrap();
+        let (cpu, mut gpu) = (
+            AuxBackboneHead::from_seed(&cfg, false, 19).unwrap(),
+            AuxBackboneHead::from_seed(&cfg, false, 19).unwrap(),
+        );
         gpu.to_device(dev).unwrap();
         cpu.train();
         gpu.train();
-
         let mut rng = Rng::seed(23);
         let cpu_in: [Tensor; 3] = std::array::from_fn(|i| {
-            let s = 8 >> i;
-            Tensor::randn([2, cpu.in_channels[i], s, s], 0.0, 0.5, &mut rng).requires_grad_()
+            Tensor::randn([2, cpu.in_channels[i], 8 >> i, 8 >> i], 0.0, 0.5, &mut rng).requires_grad_()
         });
         let gpu_in = cpu_in.each_ref().map(|t| t.detach().to_device(dev).unwrap().requires_grad_());
-        let (cb, cc) = cpu.forward(cpu_in.each_ref()).unwrap();
-        let (gb, gc) = gpu.forward(gpu_in.each_ref()).unwrap();
+        let ((cb, cc), (gb, gc)) =
+            (cpu.forward(cpu_in.each_ref()).unwrap(), gpu.forward(gpu_in.each_ref()).unwrap());
         crate::test_util::assert_tensors_close(&cb, &gb, 2e-4, "aux_box_raw");
         crate::test_util::assert_tensors_close(&cc, &gc, 2e-4, "aux_cls_raw");
-
         let (anchors, targets) = (crate::decode::make_anchors(64, 64, &[8, 16, 32], 0.5), tiny_targets());
         let l_cpu = detection_loss(&cb, &cc, &anchors, &targets, &LossConfig::default()).unwrap();
         let l_gpu = detection_loss(&gb, &gc, &anchors, &targets, &LossConfig::default()).unwrap();
         assert!((l_cpu.total_value - l_gpu.total_value).abs() < 2e-3);
-
         let (g_cpu, g_gpu) = (l_cpu.total.backward().unwrap(), l_gpu.total.backward().unwrap());
-        let pairs = cpu_in
+        for (tag, cp, gp) in cpu_in
             .iter()
             .zip(&gpu_in)
             .enumerate()
@@ -422,8 +420,8 @@ mod tests {
                     .into_iter()
                     .zip(gpu.named_parameters())
                     .map(|((n, c), (_, g))| (format!("param_grad[{n}]"), c, g)),
-            );
-        for (tag, cp, gp) in pairs {
+            )
+        {
             crate::test_util::assert_tensors_close(
                 g_cpu.get(&cp).unwrap(),
                 g_gpu.get(&gp).unwrap(),

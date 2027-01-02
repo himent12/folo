@@ -244,9 +244,9 @@ impl KalmanBox {
         let alpha = trust.clamp(0.0, 1.0) as f64;
         let inv = 1.0 - alpha;
         let p = xyah(center_size(prior));
-        for i in 0..4 {
-            let v = inv * self.dims[i].pos + alpha * p[i];
-            self.dims[i].pos = if i >= 2 { v.max(1e-3) } else { v };
+        for (i, (&pi, dim)) in p.iter().zip(&mut self.dims).enumerate() {
+            let v = inv * dim.pos + alpha * pi;
+            dim.pos = if i >= 2 { v.max(1e-3) } else { v };
         }
         let frames = frames.max(1) as f64;
         let (ivx, ivy) = ((p[0] - prev_center.0) / frames, (p[1] - prev_center.1) / frames);
@@ -593,8 +593,8 @@ mod tests {
             self.transform(std::array::from_fn(|i| {
                 std::array::from_fn(|j| if i == j || (i < Z && j == i + Z) { 1.0 } else { 0.0 })
             }));
-            for i in 0..N {
-                self.p[i][i] += std[i] * std[i];
+            for (i, &s) in std.iter().enumerate() {
+                self.p[i][i] += s * s;
             }
         }
 
@@ -604,10 +604,10 @@ mod tests {
                 let s = self.p[m][m] + std[m] * std[m];
                 let gain: [f64; N] = std::array::from_fn(|i| self.p[i][m] / s);
                 let (innovation, row) = (z[m] - self.x[m], self.p[m]);
-                for i in 0..N {
-                    self.x[i] += gain[i] * innovation;
-                    for j in 0..N {
-                        self.p[i][j] -= gain[i] * row[j];
+                for (i, &g) in gain.iter().enumerate() {
+                    self.x[i] += g * innovation;
+                    for (dst, &r) in self.p[i].iter_mut().zip(&row) {
+                        *dst -= g * r;
                     }
                 }
             }

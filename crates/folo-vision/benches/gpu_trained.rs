@@ -1,7 +1,6 @@
-//! End-to-end GPU prediction with trained weights on real images (docs/BENCHMARKS.md).
-//! Run with `cargo bench -p folo-vision --bench gpu_trained` (`FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`,
-//! `FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`, `FOLO_BENCH_ITERS`,
-//! `FOLO_BENCH_PLANS=toggle`, `FOLO_BENCH_ROUNDS`, `FOLO_BENCH_VIEWS=1`).
+//! End-to-end GPU prediction with trained weights on real images (`cargo bench -p folo-vision --bench gpu_trained`).
+//! Env: `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_SCALES`,
+//! `FOLO_BENCH_PRECISION`, `FOLO_BENCH_ITERS`, `FOLO_BENCH_PLANS=toggle`, `FOLO_BENCH_ROUNDS`, `FOLO_BENCH_VIEWS=1`.
 
 mod common;
 
@@ -10,7 +9,7 @@ use std::time::Duration;
 
 use common::{
     env, env_opt, env_weights_images, for_gpu_configs, gpu_banner, gpu_calls, gpu_init, gpu_latency,
-    load_images, pct_ref, range_summary, resize_all,
+    load_images, pct_ref, range_summary, resize_all, sebf_rank_cfg,
 };
 use folo_core::Device;
 use folo_data::Image;
@@ -24,14 +23,12 @@ fn toggle(dev: Device, path: &str, prec: Precision, label: &str, images: &[Image
     off.model().set_forward_plans(false);
     let nms = NmsConfig { conf: on.config().conf, ..NmsConfig::default() };
     let x = on.prepare(std::slice::from_ref(&images[0]), true).expect("prepare").input;
-    const ROWS: [&str; 3] = ["b1", "b1 one", "step"];
     let mut all: [[Vec<f64>; 2]; 3] = Default::default();
     let mut med: [[Vec<f64>; 2]; 3] = Default::default();
     for r in 0..rounds {
         for k in 0..2 {
             let side = (r + k) % 2;
-            let pred = if side == 0 { &on } else { &off };
-            let mut next = 0;
+            let (pred, mut next) = (if side == 0 { &on } else { &off }, 0usize);
             let v = [
                 gpu_calls(dev, 20, iters, || {
                     black_box(pred.predict(&images[next % images.len()]).expect("predict"));
@@ -54,7 +51,7 @@ fn toggle(dev: Device, path: &str, prec: Precision, label: &str, images: &[Image
         on.model().plan_refusal(),
         off.model().plan_replays()
     );
-    for (row, name) in ROWS.iter().enumerate() {
+    for (row, name) in ["b1", "b1 one", "step"].iter().enumerate() {
         let side = |s: usize| {
             let (a, m) = (&all[row][s], &med[row][s]);
             format!(
@@ -66,13 +63,15 @@ fn toggle(dev: Device, path: &str, prec: Precision, label: &str, images: &[Image
             )
         };
         let (a, b) = (pct_ref(&all[row][0], 0.5), pct_ref(&all[row][1], 0.5));
-        println!("  {name:<7} on  {}", side(0));
-        println!("  {name:<7} off {}   on vs off p50 {:+.1}%", side(1), (a / b - 1.0) * 100.0);
+        println!(
+            "  {name:<7} on  {}\n  {name:<7} off {}   on vs off p50 {:+.1}%",
+            side(0),
+            side(1),
+            (a / b - 1.0) * 100.0
+        );
     }
 }
 
-// Predecode once. Time predict-only wall clock. Hash each image's detections
-// outside the timed interval, with a length prefix to preserve batch boundaries.
 fn views(
     dev: Device,
     path: &str,
@@ -82,16 +81,12 @@ fn views(
     hd: &[Image],
     iters: usize,
 ) {
-    use folo_vision::fusion::{BoxFusion, ScoreRule};
     const SIDES: [u32; 4] = [576, 640, 832, 1152];
     let cfg = PredictConfig {
         imgsz: 640,
-        conf: 0.25,
-        iou: 0.78,
         max_det: 1000,
-        fusion: BoxFusion::Sebf,
-        score: ScoreRule::DflRank,
-        ..Default::default()
+        rect: PredictConfig::default().rect,
+        ..sebf_rank_cfg(0.25)
     };
     let pred = Predictor::open_on(path, cfg, dev, prec).expect("predictor");
     for (data, src) in [("original", images), ("720p", hd)] {
@@ -101,10 +96,8 @@ fn views(
                 continue;
             }
             for mode in ["pair", "pyramid", "refined"] {
-                let mut wall = Vec::new();
-                let mut pre = Vec::new();
-                let mut hash = 0xcbf29ce484222325u64;
-                let mut boxes = 0usize;
+                let (mut wall, mut pre, mut hash, mut boxes) =
+                    (Vec::new(), Vec::new(), 0xcbf29ce484222325u64, 0usize);
                 for (i, batch) in chunks.clone().cycle().take(8 + iters).enumerate() {
                     let start = std::time::Instant::now();
                     let out = match mode {
@@ -129,8 +122,7 @@ fn views(
                         }
                     }
                 }
-                let times = common::stats_f64(&mut wall);
-                let prep = common::stats_f64(&mut pre);
+                let (times, prep) = (common::stats_f64(&mut wall), common::stats_f64(&mut pre));
                 println!(
                     "views {label} {data} {mode} {n} {iters} {:.5} {:.5} {:.5} {boxes} {hash:016x}",
                     times.median, times.p90, prep.median
@@ -148,14 +140,13 @@ fn main() {
     };
     let Some((dev, ctx)) = gpu_init("benchmark") else { return };
     let images = load_images(&dir, env("FOLO_BENCH_IMAGES_N", 16));
-    let (hd, sq) = (resize_all(&images, 1280, 720), resize_all(&images, 640, 640));
-    let iters: usize = env("FOLO_BENCH_ITERS", 100);
-    assert!(iters > 0 && !images.is_empty(), "expected positive iteration count and at least one image");
+    let (hd, sq, iters): (_, _, usize) =
+        (resize_all(&images, 1280, 720), resize_all(&images, 640, 640), env("FOLO_BENCH_ITERS", 100));
+    assert!(iters > 0 && !images.is_empty(), "expected positive iters and at least one image");
     gpu_banner(&format!("gpu_trained bench ({} images from {dir})", images.len()), &ctx);
     let warm = Duration::from_secs(1);
     for_gpu_configs(dev, &ctx, "n,s", "f32,f16,f16tc", "", |scale, p, prec, on| {
-        let path = weights.replace("{scale}", scale);
-        let tag = format!("folo-{scale} {p}");
+        let (path, tag) = (weights.replace("{scale}", scale), format!("folo-{scale} {p}"));
         if env("FOLO_BENCH_VIEWS", 0) == 1 {
             views(dev, &path, prec, &tag, &images, &hd, iters);
         } else if env_opt::<String>("FOLO_BENCH_PLANS").as_deref() == Some("toggle") {
@@ -181,18 +172,16 @@ fn main() {
                 });
                 (st, set.len(), last as f64 / set.len() as f64)
             };
-            let rows = [
+            for (name, (st, batch, d)) in [
                 ("b1", single(&images)),
                 ("b1 one", single(&images[..1])),
                 ("b1 640", single(&sq)),
                 ("b16", batched(&images)),
                 ("b16 640", batched(&sq)),
                 ("b16 hd", batched(&hd)),
-            ];
-            for (name, (st, batch, d)) in rows {
+            ] {
                 println!(
-                    "trained folo-{scale} {p:<6} predict {name:<6} median {:>8.2} ms  p90 {:>8.2}  min {:>8.2}  \
-                     ({:>6.0} img/s, {d:.1} det/img)",
+                    "trained folo-{scale} {p:<6} predict {name:<6} median {:>8.2} ms  p90 {:>8.2}  min {:>8.2}  ({:>6.0} img/s, {d:.1} det/img)",
                     st.median,
                     st.p90,
                     st.min,

@@ -123,32 +123,33 @@ impl Trainer {
         Ok((map, tensors))
     }
 
+    fn init_weights_meta(&self, epoch: u32) -> Result<folo_nn::io::Metadata> {
+        let mut meta = self.model.metadata()?;
+        meta.kind = FileKind::Weights;
+        meta.created = Some(rfc3339_now());
+        meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
+        self.name_start_record(&mut meta.extra);
+        Ok(meta)
+    }
+
     /// Build metadata for an unfused `weights/epoch_NNN.folo` snapshot (`folo.kind = "weights"`,
     /// `folo.fused = "false"`, 1-based `folo.epoch`, and epoch validation metrics).
     pub(super) fn epoch_weights_metadata(
         &self,
         epoch: u32,
-        metrics: &folo_api::ValMetrics,
+        m: &folo_api::ValMetrics,
     ) -> Result<BTreeMap<String, String>> {
-        let mut meta = self.model.metadata()?;
-        meta.kind = FileKind::Weights;
+        let mut meta = self.init_weights_meta(epoch)?;
         meta.fused = false;
-        if metrics.map50.is_finite()
-            && metrics.map50_95.is_finite()
-            && metrics.precision.is_finite()
-            && metrics.recall.is_finite()
-        {
+        if [m.map50, m.map50_95, m.precision, m.recall].iter().all(|v| v.is_finite()) {
             meta.metrics = Some(Metrics {
-                map50: metrics.map50 as f64,
-                map50_95: metrics.map50_95 as f64,
-                precision: metrics.precision as f64,
-                recall: metrics.recall as f64,
-                best_f1_conf: metrics.best_f1_conf.filter(|c| c.is_finite()).map(f32_decimal),
+                map50: m.map50 as f64,
+                map50_95: m.map50_95 as f64,
+                precision: m.precision as f64,
+                recall: m.recall as f64,
+                best_f1_conf: m.best_f1_conf.filter(|c| c.is_finite()).map(f32_decimal),
             });
         }
-        meta.created = Some(rfc3339_now());
-        meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
-        self.name_start_record(&mut meta.extra);
         let mut map = meta.to_map();
         map.insert("folo.fused".into(), "false".into());
         Ok(map)
@@ -161,12 +162,8 @@ impl Trainer {
         if let Some(lora) = &self.lora {
             lora.sync_ema(self.ema.as_ref())?;
         }
-        let mut meta = self.model.metadata()?;
-        meta.kind = FileKind::Weights;
-        meta.created = Some(rfc3339_now());
-        meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
+        let mut meta = self.init_weights_meta(epoch)?;
         meta.extra.insert(STEP_KEY.into(), step.to_string());
-        self.name_start_record(&mut meta.extra);
         let map = meta.to_map();
         let mut tensors: Vec<(String, folo_core::Tensor)> =
             self.model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
@@ -231,12 +228,7 @@ pub(super) fn filter_weights_snapshot_tensors(
         .filter(|(name, _)| match Namespace::of(name) {
             Namespace::Model => true,
             Namespace::Ema => !name.starts_with("ema.__"),
-            Namespace::Optim
-            | Namespace::Sched
-            | Namespace::DistillAdapter
-            | Namespace::AuxHead
-            | Namespace::Lora
-            | Namespace::Reserved => false,
+            _ => false,
         })
         .collect()
 }

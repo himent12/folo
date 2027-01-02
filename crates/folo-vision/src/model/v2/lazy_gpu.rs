@@ -24,50 +24,89 @@ use crate::model::predict::DflWants;
 use crate::model::quant::cache::FnvHasher;
 use crate::nms::{Candidate, NmsConfig, class_allowed};
 
-fn hash_act(h: &mut FnvHasher, a: Activation) {
-    std::mem::discriminant(&a).hash(h);
-    if let Activation::LeakyRelu(s) = a {
-        s.to_bits().hash(h);
+trait PlanHash {
+    fn ph(&self, h: &mut FnvHasher);
+}
+
+impl PlanHash for Activation {
+    fn ph(&self, h: &mut FnvHasher) {
+        std::mem::discriminant(self).hash(h);
+        if let Activation::LeakyRelu(s) = *self {
+            s.to_bits().hash(h);
+        }
     }
 }
 
-fn hash_conv2d(h: &mut FnvHasher, c: &Conv2d) {
-    let g = c.config();
-    (g.in_channels, g.out_channels, g.kernel, g.stride, g.padding, g.dilation, g.groups, g.bias).hash(h);
-}
-
-fn hash_cba(h: &mut FnvHasher, c: &ConvBnAct) {
-    hash_act(h, c.act);
-    c.bn.is_some().hash(h);
-    hash_conv2d(h, &c.conv);
-}
-
-fn hash_layer_norm(h: &mut FnvHasher, n: &LayerNorm) {
-    (n.epsilon().to_bits(), n.weight.is_some(), n.bias.is_some()).hash(h);
-}
-
-fn hash_rep(h: &mut FnvHasher, r: &WsQARepConv3x3) {
-    hash_act(h, r.act);
-    (r.in_channels, r.out_channels, r.bn.is_some(), r.branches.is_some(), r.fused.is_some()).hash(h);
-    if let Some(f) = &r.fused {
-        hash_conv2d(h, f);
+impl PlanHash for Conv2d {
+    fn ph(&self, h: &mut FnvHasher) {
+        let g = self.config();
+        (g.in_channels, g.out_channels, g.kernel, g.stride, g.padding, g.dilation, g.groups, g.bias).hash(h);
     }
 }
 
-fn hash_folo_block(h: &mut FnvHasher, b: &FoloBlock) {
-    hash_cba(h, &b.cv1);
-    (b.c_mid, b.reps.len()).hash(h);
-    b.reps.iter().for_each(|r| hash_rep(h, r));
-    hash_cba(h, &b.cv2);
+impl PlanHash for ConvBnAct {
+    fn ph(&self, h: &mut FnvHasher) {
+        self.act.ph(h);
+        self.bn.is_some().hash(h);
+        self.conv.ph(h);
+    }
 }
 
-fn hash_cls_branch(h: &mut FnvHasher, c: &ClsBranchV2) {
-    c.align.is_some().hash(h);
-    if let Some(a) = &c.align {
-        hash_cba(h, a);
+impl PlanHash for LayerNorm {
+    fn ph(&self, h: &mut FnvHasher) {
+        (self.epsilon().to_bits(), self.weight.is_some(), self.bias.is_some()).hash(h);
     }
-    hash_rep(h, &c.conv0);
-    hash_conv2d(h, &c.out);
+}
+
+impl PlanHash for WsQARepConv3x3 {
+    fn ph(&self, h: &mut FnvHasher) {
+        self.act.ph(h);
+        (
+            self.in_channels,
+            self.out_channels,
+            self.bn.is_some(),
+            self.branches.is_some(),
+            self.fused.is_some(),
+        )
+            .hash(h);
+        self.fused.ph(h);
+    }
+}
+
+impl PlanHash for FoloBlock {
+    fn ph(&self, h: &mut FnvHasher) {
+        self.cv1.ph(h);
+        (self.c_mid, self.reps.len()).hash(h);
+        self.reps.iter().for_each(|r| r.ph(h));
+        self.cv2.ph(h);
+    }
+}
+
+impl PlanHash for ClsBranchV2 {
+    fn ph(&self, h: &mut FnvHasher) {
+        self.align.ph(h);
+        self.conv0.ph(h);
+        self.out.ph(h);
+    }
+}
+
+impl<T: PlanHash> PlanHash for Option<T> {
+    fn ph(&self, h: &mut FnvHasher) {
+        self.is_some().hash(h);
+        if let Some(v) = self {
+            v.ph(h);
+        }
+    }
+}
+
+impl<T: PlanHash> PlanHash for &T {
+    fn ph(&self, h: &mut FnvHasher) {
+        (*self).ph(h);
+    }
+}
+
+fn ph_all<T: PlanHash>(h: &mut FnvHasher, items: impl IntoIterator<Item = T>) {
+    items.into_iter().for_each(|x| x.ph(h));
 }
 
 /// Owned `'static` [`Module`] carrying model tensors plus inference-only cached tensors
@@ -140,38 +179,35 @@ impl FoloV2Model {
         let (n, h) = (&self.neck, &self.head);
         match &self.backbone {
             super::V2Backbone::Cnn(b) => {
-                0u8.hash(&mut s);
-                b.stem.spd.hash(&mut s);
-                for c in [
-                    &b.stem.conv,
-                    &b.down2,
-                    &b.down3,
-                    &b.down4,
-                    &b.down5,
-                    &b.sppf.cv1,
-                    &b.sppf.cv2,
-                    &b.hyper.av_proj,
-                    &b.hyper.out_proj,
-                ]
-                .into_iter()
-                .chain(&b.hyper.pe)
-                .chain(b.area_attn.iter().flat_map(|aa| [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2]))
-                {
-                    hash_cba(&mut s, c);
-                }
+                (0u8, b.stem.spd).hash(&mut s);
+                ph_all(
+                    &mut s,
+                    [
+                        &b.stem.conv,
+                        &b.down2,
+                        &b.down3,
+                        &b.down4,
+                        &b.down5,
+                        &b.sppf.cv1,
+                        &b.sppf.cv2,
+                        &b.hyper.av_proj,
+                        &b.hyper.out_proj,
+                    ]
+                    .into_iter()
+                    .chain(&b.hyper.pe)
+                    .chain(b.area_attn.iter().flat_map(|aa| [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2])),
+                );
                 match &b.stage2 {
                     super::Stage2V2::Folo(fb) => {
                         1u8.hash(&mut s);
-                        hash_folo_block(&mut s, fb);
+                        fb.ph(&mut s);
                     }
                     super::Stage2V2::RepList(list) => {
                         (0u8, list.len()).hash(&mut s);
-                        list.iter().for_each(|r| hash_rep(&mut s, r));
+                        ph_all(&mut s, list.items());
                     }
                 }
-                for blk in [&b.stage3, &b.stage4, &b.stage5] {
-                    hash_folo_block(&mut s, blk);
-                }
+                ph_all(&mut s, [&b.stage3, &b.stage4, &b.stage5]);
                 (
                     b.sppf.k,
                     b.hyper.m_edges,
@@ -183,147 +219,131 @@ impl FoloV2Model {
                     .hash(&mut s);
                 for blk in b.aifi.items() {
                     (blk.channels, blk.heads).hash(&mut s);
-                    hash_layer_norm(&mut s, &blk.norm1);
-                    hash_layer_norm(&mut s, &blk.norm2);
+                    ph_all(&mut s, [&blk.norm1, &blk.norm2]);
                 }
             }
             super::V2Backbone::Vit(vit) => {
                 1u8.hash(&mut s);
-                hash_conv2d(&mut s, &vit.patch_embed);
+                vit.patch_embed.ph(&mut s);
+                let sp = &vit.spec;
                 (
-                    (
-                        vit.spec.dim,
-                        vit.spec.depth,
-                        vit.spec.heads,
-                        vit.spec.mlp_ratio,
-                        vit.spec.patch_size,
-                        vit.spec.window_size,
-                        vit.spec.global_layers,
-                        vit.spec.num_global_layers,
-                    ),
-                    (
-                        vit.spec.num_register_tokens,
-                        vit.spec.base_grid,
-                        vit.spec.tap_layers,
-                        vit.out_channels,
-                        vit.register_tokens.is_some(),
-                    ),
+                    sp.dim,
+                    sp.depth,
+                    sp.heads,
+                    sp.mlp_ratio,
+                    sp.patch_size,
+                    sp.window_size,
+                    sp.global_layers,
+                    sp.num_global_layers,
                 )
                     .hash(&mut s);
-                hash_layer_norm(&mut s, &vit.norm);
+                (
+                    sp.num_register_tokens,
+                    sp.base_grid,
+                    sp.tap_layers,
+                    vit.out_channels,
+                    vit.register_tokens.is_some(),
+                )
+                    .hash(&mut s);
+                vit.norm.ph(&mut s);
                 for blk in vit.blocks.items() {
                     (blk.dim, blk.heads, blk.window_size).hash(&mut s);
-                    hash_layer_norm(&mut s, &blk.norm1);
-                    hash_layer_norm(&mut s, &blk.norm2);
+                    ph_all(&mut s, [&blk.norm1, &blk.norm2]);
                 }
-                for c in [
-                    &vit.sta_stem,
-                    &vit.sta_s4,
-                    &vit.sta_s8,
-                    &vit.sta_s16,
-                    &vit.sta_p2_proj,
-                    &vit.sta_p3_proj,
-                    &vit.sta_p4_proj,
-                    &vit.sta_p5_down,
-                    &vit.sta_p5_proj,
-                ] {
-                    hash_cba(&mut s, c);
-                }
+                ph_all(
+                    &mut s,
+                    [
+                        &vit.sta_stem,
+                        &vit.sta_s4,
+                        &vit.sta_s8,
+                        &vit.sta_s16,
+                        &vit.sta_p2_proj,
+                        &vit.sta_p3_proj,
+                        &vit.sta_p4_proj,
+                        &vit.sta_p5_down,
+                        &vit.sta_p5_proj,
+                    ],
+                );
                 vit.sta_rich.is_some().hash(&mut s);
                 if let Some(r) = &vit.sta_rich {
                     for b in [&r.s4, &r.s8, &r.s16] {
-                        [&b.dw, &b.expand, &b.project].into_iter().for_each(|c| hash_cba(&mut s, c));
+                        ph_all(&mut s, [&b.dw, &b.expand, &b.project]);
                         b.gamma.is_some().hash(&mut s);
                     }
-                    hash_cba(&mut s, &r.inject.proj);
-                    hash_conv2d(&mut s, &r.inject.gate);
+                    r.inject.proj.ph(&mut s);
+                    r.inject.gate.ph(&mut s);
                     r.inject.gamma.is_some().hash(&mut s);
                 }
             }
             super::V2Backbone::ConvNeXt(cnx) => {
-                2u8.hash(&mut s);
-                (cnx.spec.dims, cnx.spec.depths, cnx.out_channels).hash(&mut s);
+                (2u8, cnx.spec.dims, cnx.spec.depths, cnx.out_channels).hash(&mut s);
                 for p in std::iter::once(&cnx.stem).chain(&cnx.downs) {
-                    hash_conv2d(&mut s, &p.conv);
-                    hash_layer_norm(&mut s, &p.norm);
+                    p.conv.ph(&mut s);
+                    p.norm.ph(&mut s);
                 }
                 for blk in cnx.stages.iter().flat_map(|st| st.items()) {
                     blk.dim.hash(&mut s);
-                    hash_conv2d(&mut s, &blk.dwconv);
-                    hash_layer_norm(&mut s, &blk.norm);
+                    blk.dwconv.ph(&mut s);
+                    blk.norm.ph(&mut s);
                 }
-                hash_layer_norm(&mut s, &cnx.norm);
-                cnx.laterals.iter().for_each(|c| hash_cba(&mut s, c));
+                cnx.norm.ph(&mut s);
+                ph_all(&mut s, &cnx.laterals);
             }
         }
-        for c in [&n.p2_proj, &n.down3, &n.down4] {
-            hash_cba(&mut s, c);
-        }
-        for blk in [&n.td4, &n.out3, &n.out4, &n.out5] {
-            hash_folo_block(&mut s, blk);
-        }
+        ph_all(&mut s, [&n.p2_proj, &n.down3, &n.down4]);
+        ph_all(&mut s, [&n.td4, &n.out3, &n.out4, &n.out5]);
         (
-            (
-                n.pad_p3.as_ref().map(|g| g.c_tgt),
-                n.pad_p4.as_ref().map(|g| g.c_tgt),
-                n.mhc_mix.as_ref().map(|m| (m.channels, m.d_ctx)),
-            ),
-            (
-                h.reg_max,
-                h.num_classes,
-                h.has_iou_head,
-                h.o2o_detach,
-                h.levels.len(),
-                h.fdr
-                    .as_ref()
-                    .map(|f| (f.c_box, f.c_cls, f.c_edge, f.reg_max, f.loops, f.iou_delta.is_some())),
-                h.sparse.as_ref().map(|sp| {
-                    (
-                        sp.k,
-                        sp.layers.len(),
-                        sp.d_q,
-                        sp.d_s,
-                        sp.heads,
-                        sp.dfl_margin,
-                        sp.delta_iou.is_some(),
-                        sp.is_iterative(),
-                        sp.iter_gammas().len(),
-                    )
-                }),
-                h.o2o_cls.as_ref().map(Vec::len),
-            ),
+            n.pad_p3.as_ref().map(|g| g.c_tgt),
+            n.pad_p4.as_ref().map(|g| g.c_tgt),
+            n.mhc_mix.as_ref().map(|m| (m.channels, m.d_ctx)),
+            h.reg_max,
+            h.num_classes,
+            h.has_iou_head,
+            h.o2o_detach,
+            h.levels.len(),
+            h.fdr.as_ref().map(|f| (f.c_box, f.c_cls, f.c_edge, f.reg_max, f.loops, f.iou_delta.is_some())),
+            h.sparse.as_ref().map(|sp| {
+                (
+                    sp.k,
+                    sp.layers.len(),
+                    sp.d_q,
+                    sp.d_s,
+                    sp.heads,
+                    sp.dfl_margin,
+                    sp.delta_iou.is_some(),
+                    sp.is_iterative(),
+                    sp.iter_gammas().len(),
+                )
+            }),
+            h.o2o_cls.as_ref().map(Vec::len),
         )
             .hash(&mut s);
         if let Some(fdr) = &h.fdr {
-            for c in [&fdr.in_proj, &fdr.dw_conv, &fdr.box_delta, &fdr.cls_delta]
-                .into_iter()
-                .chain([&fdr.cls_proj, &fdr.edge_in, &fdr.edge_proj, &fdr.iou_delta].into_iter().flatten())
-            {
-                hash_conv2d(&mut s, c);
-            }
+            ph_all(
+                &mut s,
+                [&fdr.in_proj, &fdr.dw_conv, &fdr.box_delta, &fdr.cls_delta].into_iter().chain(
+                    [&fdr.cls_proj, &fdr.edge_in, &fdr.edge_proj, &fdr.iou_delta].into_iter().flatten(),
+                ),
+            );
         }
         if let Some(sp) = &h.sparse {
-            for c in [&sp.proj_p3, &sp.proj_p4, &sp.proj_p5] {
-                hash_conv2d(&mut s, c);
-            }
-            hash_layer_norm(&mut s, &sp.out_norm);
+            ph_all(&mut s, [&sp.proj_p3, &sp.proj_p4, &sp.proj_p5]);
+            sp.out_norm.ph(&mut s);
             for blk in sp.layers.items() {
                 (blk.d_q, blk.heads, blk.geo_hidden).hash(&mut s);
-                hash_layer_norm(&mut s, &blk.norm1);
-                hash_layer_norm(&mut s, &blk.norm2);
+                ph_all(&mut s, [&blk.norm1, &blk.norm2]);
             }
         }
         for lv in &h.levels {
-            (lv.stride, lv.box_branch.iou_out.is_some()).hash(&mut s);
-            hash_rep(&mut s, &lv.box_branch.conv0);
-            hash_rep(&mut s, &lv.box_branch.conv1);
-            hash_conv2d(&mut s, &lv.box_branch.out);
-            lv.box_branch.iou_out.iter().for_each(|iou| hash_conv2d(&mut s, iou));
-            hash_cls_branch(&mut s, &lv.cls_branch);
+            lv.stride.hash(&mut s);
+            ph_all(&mut s, [&lv.box_branch.conv0, &lv.box_branch.conv1]);
+            lv.box_branch.out.ph(&mut s);
+            lv.box_branch.iou_out.ph(&mut s);
+            lv.cls_branch.ph(&mut s);
         }
         for ol in h.o2o_cls.iter().flatten() {
-            hash_cls_branch(&mut s, &ol.cls_branch);
-            hash_conv2d(&mut s, &ol.suppress.gate);
+            ol.cls_branch.ph(&mut s);
+            ol.suppress.gate.ph(&mut s);
             ol.suppress.num_classes.hash(&mut s);
         }
         s.finish()
@@ -672,14 +692,16 @@ mod tests {
     fn check_gpu_plan_parity(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig, alpha: f32, tol: f32, tag: &str) {
         let _g = no_grad();
         let dense = m.forward(x).unwrap().detections(nms, alpha).unwrap();
-        let before = m.plan_replays();
-        let first = run_lazy_v2(m, x, nms);
+        let (before, first) = (m.plan_replays(), run_lazy_v2(m, x, nms));
         for _ in 0..3 {
             let next = run_lazy_v2(m, x, nms);
             assert!(first.iter().zip(&next).all(|(a, b)| det_bits(a) == det_bits(b)));
         }
-        assert!(m.plan_replays() - before >= 2, "{tag} plan refused: {:?}", m.plan_refusal());
-        assert!(m.plan_refusal().is_none(), "{tag} unexpected plan refusal: {:?}", m.plan_refusal());
+        assert!(
+            m.plan_replays() - before >= 2 && m.plan_refusal().is_none(),
+            "{tag}: {:?}",
+            m.plan_refusal()
+        );
         for (bi, (d, l)) in dense.iter().zip(&first).enumerate() {
             assert_dets_close(l, d, tol, tol * 20.0, &format!("{tag} img={bi}"));
         }
@@ -697,29 +719,20 @@ mod tests {
                 let alpha = if iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 };
                 let m = make_fdr1_mhc_v2(mode, iou_head, 960 + offset);
                 assert!(m.candidates_first_applies(Device::Cpu, &nms));
-                {
-                    let _g = no_grad();
-                    let (dense, lazy) = (
-                        m.forward(&x_cpu).unwrap().detections(&nms, alpha).unwrap(),
-                        run_lazy_v2(&m, &x_cpu, &nms),
-                    );
+                folo_core::with_no_grad(|| {
+                    let dense = m.forward(&x_cpu).unwrap().detections(&nms, alpha).unwrap();
+                    let lazy = run_lazy_v2(&m, &x_cpu, &nms);
                     for (bi, (d, l)) in dense.iter().zip(&lazy).enumerate() {
                         assert_dets_close(l, d, 1e-4, 2e-3, &format!("cpu {mode:?} iou={iou_head} img={bi}"));
                     }
-                }
+                });
                 if let (Some((dev, _)), Some(xg)) = (&gpu, x_gpu.as_ref()) {
                     let mut mg = make_fdr1_mhc_v2(mode, iou_head, 970 + offset);
                     mg.to_device(*dev).unwrap();
                     assert!(mg.candidates_first_applies(*dev, &nms));
                     mg.set_forward_plans(true);
-                    check_gpu_plan_parity(
-                        &mg,
-                        xg,
-                        &nms,
-                        alpha,
-                        1e-4,
-                        &format!("gpu f32 {mode:?} iou={iou_head}"),
-                    );
+                    let tag = format!("gpu f32 {mode:?} iou={iou_head}");
+                    check_gpu_plan_parity(&mg, xg, &nms, alpha, 1e-4, &tag);
                 }
             }
         }
@@ -730,14 +743,8 @@ mod tests {
             m16.to_device(dev).unwrap();
             m16.to_dtype(DType::F16).unwrap();
             m16.set_forward_plans(true);
-            check_gpu_plan_parity(
-                &m16,
-                &xg.to_dtype(DType::F16).unwrap(),
-                &nms,
-                DEFAULT_IOU_FUSION_ALPHA,
-                2e-3,
-                "gpu f16 o2m iou",
-            );
+            let x16 = xg.to_dtype(DType::F16).unwrap();
+            check_gpu_plan_parity(&m16, &x16, &nms, DEFAULT_IOU_FUSION_ALPHA, 2e-3, "gpu f16 o2m iou");
         }
     }
 
@@ -750,7 +757,7 @@ mod tests {
             NmsConfig { conf: 0.01, conf_inclusive: false, iou: 1.0, max_det: 100, ..NmsConfig::default() };
         let gpu_dev = folo_gpu::init().ok();
         let x_gpu = gpu_dev.map(|d| x.to_device(d).unwrap());
-        for out_ch in [1usize, 4usize] {
+        for out_ch in [1usize, 4] {
             let mut m = make_fdr1_mhc_v2(HeadMode::O2m, true, 991 + out_ch as u64);
             let c_box = m.head.levels[0].box_branch.conv1.out_channels;
             m.head.fdr.as_mut().unwrap().iou_delta = None;
@@ -762,8 +769,7 @@ mod tests {
             assert!(
                 m.predict_candidates(&x, &nms0).is_err()
                     && m.predict_candidates(&x, &nms_pos).is_err()
-                    && m.forward(&x).is_err(),
-                "cpu stride-2 out_ch={out_ch} iou_out should return Err"
+                    && m.forward(&x).is_err()
             );
             if let (Some(dev), Some(xg)) = (gpu_dev, x_gpu.as_ref()) {
                 m.to_device(dev).unwrap();
@@ -772,8 +778,7 @@ mod tests {
                         && m.predict_candidates_gpu(xg, &nms_pos).is_err()
                         && m.forward(xg).is_err()
                         && (!m.candidates_first_applies(dev, &nms_pos)
-                            || m.predict_candidates(xg, &nms_pos).is_err()),
-                    "gpu stride-2 out_ch={out_ch} iou_out should return Err before flattening"
+                            || m.predict_candidates(xg, &nms_pos).is_err())
                 );
             }
         }
@@ -805,7 +810,7 @@ mod tests {
             classes: Some(vec![cls]),
             ..NmsConfig::default()
         };
-        let check_lazy_eq_dense = |m: &FoloV2Model, cfg: &NmsConfig, tag: &str| -> Vec<Detection> {
+        let check = |m: &FoloV2Model, cfg: &NmsConfig, tag: &str| -> Vec<Detection> {
             let _g = no_grad();
             let dense = m.forward(&x).unwrap().detections(cfg, DEFAULT_IOU_FUSION_ALPHA).unwrap();
             let lazy = run_lazy_v2(m, &x, cfg);
@@ -818,7 +823,7 @@ mod tests {
 
         let mut m_zero = make_fdr1_mhc_v2(HeadMode::O2m, true, 992);
         set_const_head(&mut m_zero, [-2.0, 2.0, -2.0, -2.0, -2.0], -200.0);
-        let d_zero = check_lazy_eq_dense(&m_zero, &nms_cls(0.0, true, 1000, 0), "zero_underflow");
+        let d_zero = check(&m_zero, &nms_cls(0.0, true, 1000, 0), "zero_underflow");
         assert!(!d_zero.is_empty() && d_zero.iter().all(|d| d.class == 0 && d.score == 0.0));
 
         let nms_sub_zero = NmsConfig {
@@ -827,27 +832,21 @@ mod tests {
         };
         let nms_sub_pos = nms_cls(1e-24, false, 1, 2);
         let mut m_fdr_sub = make_fdr1_mhc_v2(HeadMode::O2m, true, 996);
-        let mut m_plain_sub = make_v2_test_model(
-            FoloV2Config::new("n", 5).unwrap().with_head(HeadMode::O2m).with_iou_head(true),
-            997,
-            0.0,
-            None,
-            false,
-        );
+        let plain_cfg = FoloV2Config::new("n", 5).unwrap().with_head(HeadMode::O2m).with_iou_head(true);
+        let mut m_plain_sub = make_v2_test_model(plain_cfg, 997, 0.0, None, false);
         for m in [&mut m_fdr_sub, &mut m_plain_sub] {
             set_const_head(m, [-2.0, -2.0, 1.0, 2.0, -2.0], -103.0);
         }
         for (tag, m) in [("fdr1", &m_fdr_sub), ("plain_iou", &m_plain_sub)] {
             for (cname, cfg) in [("zero", &nms_sub_zero), ("pos_1e-24", &nms_sub_pos)] {
-                let d = check_lazy_eq_dense(m, cfg, &format!("{tag}/{cname}"));
+                let d = check(m, cfg, &format!("{tag}/{cname}"));
                 assert!(d.len() == 1 && d[0].class == 2 && d[0].score > 0.0, "{tag}/{cname}: {d:?}");
             }
         }
-
         let nms_norm_tie = nms_cls(0.25, false, 1, 0);
         for (tag, m) in [("fdr1_norm_tie", &mut m_fdr_sub), ("plain_norm_tie", &mut m_plain_sub)] {
             set_const_head(m, [0.0, 2e-7, -2.0, -2.0, -2.0], 0.0);
-            let d = check_lazy_eq_dense(m, &nms_norm_tie, tag);
+            let d = check(m, &nms_norm_tie, tag);
             assert!(d.len() == 1 && (d[0].class, d[0].score) == (0, 0.5), "{tag}: {d:?}");
         }
     }

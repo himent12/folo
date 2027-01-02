@@ -230,42 +230,26 @@ fn collect_active_gts(
     Ok(out)
 }
 
-#[inline]
-fn rand_sign(rng: &mut Rng) -> f32 {
-    if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 }
-}
-
 fn jitter_box(gt: Xyxy, is_neg: bool, noise_scale: f32, img_w: f32, img_h: f32, rng: &mut Rng) -> Xyxy {
-    let w = (gt.x2 - gt.x1).max(1.0);
-    let h = (gt.y2 - gt.y1).max(1.0);
-    let cx = 0.5 * (gt.x1 + gt.x2);
-    let cy = 0.5 * (gt.y1 + gt.y2);
-    let half = 0.5 * noise_scale.max(0.0);
-    let draw = |r: &mut Rng| -> f32 {
-        let sign = rand_sign(r);
-        let u = r.next_f32();
+    let (w, h) = ((gt.x2 - gt.x1).max(1.0), (gt.y2 - gt.y1).max(1.0));
+    let (cx, cy, half) = (0.5 * (gt.x1 + gt.x2), 0.5 * (gt.y1 + gt.y2), 0.5 * noise_scale.max(0.0));
+    let mut draw = || -> f32 {
+        let sign = if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 };
+        let u = rng.next_f32();
         sign * if is_neg { (1.0 + u) * half } else { u * half }
     };
-    let dx = draw(rng) * w;
-    let dy = draw(rng) * h;
-    let dw = draw(rng);
-    let dh = draw(rng);
-    let ncx = (cx + dx).clamp(0.0, img_w);
-    let ncy = (cy + dy).clamp(0.0, img_h);
-    let nw = (w * (1.0 + dw).max(0.25)).clamp(1.0, img_w.max(1.0));
-    let nh = (h * (1.0 + dh).max(0.25)).clamp(1.0, img_h.max(1.0));
-    let mut x1 = (ncx - 0.5 * nw).clamp(0.0, img_w);
-    let mut y1 = (ncy - 0.5 * nh).clamp(0.0, img_h);
-    let mut x2 = (ncx + 0.5 * nw).clamp(0.0, img_w);
-    let mut y2 = (ncy + 0.5 * nh).clamp(0.0, img_h);
-    if x2 - x1 < 1.0 {
-        x1 = (x1 - 0.5).clamp(0.0, (img_w - 1.0).max(0.0));
-        x2 = (x1 + 1.0).min(img_w.max(1.0));
-    }
-    if y2 - y1 < 1.0 {
-        y1 = (y1 - 0.5).clamp(0.0, (img_h - 1.0).max(0.0));
-        y2 = (y1 + 1.0).min(img_h.max(1.0));
-    }
+    let (dx, dy, dw, dh) = (draw() * w, draw() * h, draw(), draw());
+    let span = |c: f32, len: f32, d_c: f32, d_l: f32, lim: f32| {
+        let nc = (c + d_c).clamp(0.0, lim);
+        let nl = (len * (1.0 + d_l).max(0.25)).clamp(1.0, lim.max(1.0));
+        let (mut lo, mut hi) = ((nc - 0.5 * nl).clamp(0.0, lim), (nc + 0.5 * nl).clamp(0.0, lim));
+        if hi - lo < 1.0 {
+            lo = (lo - 0.5).clamp(0.0, (lim - 1.0).max(0.0));
+            hi = (lo + 1.0).min(lim.max(1.0));
+        }
+        (lo, hi)
+    };
+    let ((x1, x2), (y1, y2)) = (span(cx, w, dx, dw, img_w), span(cy, h, dy, dh, img_h));
     Xyxy::new(x1, y1, x2, y2)
 }
 
@@ -334,39 +318,6 @@ fn encode_dfl_prior(
             dst[base + r] = (-(diff * diff) * inv_2s2).max(DN_DFL_LOGIT_FLOOR);
         }
     }
-}
-
-fn topk_boxes_from_xyxy(
-    x1_raw: Tensor,
-    y1_raw: Tensor,
-    x2_raw: Tensor,
-    y2_raw: Tensor,
-    shape: [usize; 2],
-    img_h: f32,
-    img_w: f32,
-) -> Result<TopkBoxes> {
-    let x1 = x1_raw.clamp(0.0, img_w)?.reshape(shape)?;
-    let y1 = y1_raw.clamp(0.0, img_h)?.reshape(shape)?;
-    let x2 = x2_raw.clamp(0.0, img_w)?.reshape(shape)?;
-    let y2 = y2_raw.clamp(0.0, img_h)?.reshape(shape)?;
-    let cx = x1.add(&x2)?.mul_scalar(0.5)?;
-    let cy = y1.add(&y2)?.mul_scalar(0.5)?;
-    let bw = x2.sub(&x1)?.clamp(1e-3, img_w)?;
-    let bh = y2.sub(&y1)?.clamp(1e-3, img_h)?;
-    Ok(TopkBoxes { x1, y1, x2, y2, cx, cy, bw, bh })
-}
-
-fn reshape_topk_boxes(b: &TopkBoxes, shape: [usize; 2]) -> Result<TopkBoxes> {
-    Ok(TopkBoxes {
-        x1: b.x1.reshape(shape)?,
-        y1: b.y1.reshape(shape)?,
-        x2: b.x2.reshape(shape)?,
-        y2: b.y2.reshape(shape)?,
-        cx: b.cx.reshape(shape)?,
-        cy: b.cy.reshape(shape)?,
-        bw: b.bw.reshape(shape)?,
-        bh: b.bh.reshape(shape)?,
-    })
 }
 
 fn fill_dn_group_rows(
@@ -609,8 +560,9 @@ pub(super) fn prepare_dn_batch_within(
                 sp.dfl_margin,
             )?
         };
-        let sampling_boxes = topk_boxes_from_xyxy(sx1, sy1, sx2, sy2, [b, n_dn], img_h, img_w)?;
-        let grouped_boxes = reshape_topk_boxes(&sampling_boxes, [b * g_eff, group_size])?;
+        let sampling_boxes =
+            TopkBoxes::from_clamped_xyxy((sx1, sy1, sx2, sy2), Some([b, n_dn]), img_h, img_w)?;
+        let grouped_boxes = sampling_boxes.reshape([b * g_eff, group_size])?;
 
         Ok(DnBatch {
             b,
@@ -670,28 +622,19 @@ pub(super) fn run_cdn_branch(
         return Ok(zero_connected("sparse_cdn_zero", &[p3, p4, p5])?);
     };
 
-    // 1. Sample 9-point multi-scale features & 7-D box geometry using the exact same refiner sampler.
-    let q_in = folo_core::with_autocast(false, || {
-        sp.sample_query_inputs(
-            [p3, p4, p5],
-            &dn.sampling_boxes,
-            &dn.dn_max_cls,
-            &dn.dn_iou_base,
-            dn.n_dn,
-            (img_h, img_w),
-        )
-    })?;
-    let mut q = lin_f32(&sp.query_proj, &q_in)?.reshape([dn.b * dn.g_eff, dn.group_size, sp.d_q])?;
+    let sample_and_proj = |boxes: &TopkBoxes| -> Result<Tensor> {
+        let q_in = folo_core::with_autocast(false, || {
+            let pyr = [p3, p4, p5];
+            sp.sample_query_inputs(pyr, boxes, &dn.dn_max_cls, &dn.dn_iou_base, dn.n_dn, (img_h, img_w))
+        })?;
+        Ok(lin_f32(&sp.query_proj, &q_in)?.reshape([dn.b * dn.g_eff, dn.group_size, sp.d_q])?)
+    };
+    let mut q = sample_and_proj(&dn.sampling_boxes)?;
 
-    // 2. Run L decoder layers on factored per-group DN sequences [B * G, S, d_q] (exact mathematical
-    //    equivalence to joint block-diagonal masked attention with zero leakage into matching queries),
-    //    supervising every layer through the shared out_norm + delta_* heads and—when `sp.is_iterative()`
-    //    is enabled—re-sampling 9-point [P3, P4, P5] features + refreshing geometry at intermediate box updates.
     let bins_1d = bins.reshape([1, 1, sp.reg_max])?;
     let eval_layer = |q_l: &Tensor, need_boxes_grad: bool| -> Result<(Tensor, DecodedDnBoxes)> {
         let q_out = layer_norm_f32(&sp.out_norm, q_l)?;
-        let d_box = lin_f32(&sp.delta_box, &q_out)?;
-        let d_cls = lin_f32(&sp.delta_cls, &q_out)?;
+        let (d_box, d_cls) = (lin_f32(&sp.delta_box, &q_out)?, lin_f32(&sp.delta_cls, &q_out)?);
         let d_iou = sp.delta_iou.as_ref().map(|h| lin_f32(h, &q_out)).transpose()?;
         cdn_layer_loss(
             &dn,
@@ -713,50 +656,38 @@ pub(super) fn run_cdn_branch(
     let loss_sum = if sp.layers.is_empty() {
         eval_layer(&q, false)?.0
     } else {
-        let mut cur_grouped: Option<TopkBoxes> = None;
-        let mut boxes_xyxy = None;
-        let mut geo_rel = None;
+        let (mut cur_grouped, mut boxes_xyxy, mut geo_rel, mut acc): (
+            Option<TopkBoxes>,
+            _,
+            _,
+            Option<Tensor>,
+        ) = (None, None, None, None);
         let last_idx = sp.layers.len() - 1;
-        let mut acc: Option<Tensor> = None;
         for (li, blk) in sp.layers.items().iter().enumerate() {
-            let cur_boxes_ref = cur_grouped.as_ref().unwrap_or(&dn.grouped_boxes);
             q = blk.forward_with_topk_boxes_and_mask(
                 &q,
-                cur_boxes_ref,
+                cur_grouped.as_ref().unwrap_or(&dn.grouped_boxes),
                 &mut boxes_xyxy,
                 &mut geo_rel,
                 dn.group_mask.as_ref(),
             )?;
             let want_iter = sp.is_iterative() && li < last_idx;
-            let (term, (rx1, ry1, rx2, ry2)) = eval_layer(&q, want_iter)?;
+            let (term, raw_boxes) = eval_layer(&q, want_iter)?;
             acc = Some(match acc {
                 Some(prev) => prev.add(&term)?,
                 None => term,
             });
             if want_iter {
-                let (r_q_in, r_grouped) = folo_core::with_autocast(false, || -> Result<_> {
-                    let r_sampling = topk_boxes_from_xyxy(rx1, ry1, rx2, ry2, [dn.b, dn.n_dn], img_h, img_w)?;
-                    let r_grouped = reshape_topk_boxes(&r_sampling, [dn.b * dn.g_eff, dn.group_size])?;
-                    let r_q_in = sp.sample_query_inputs(
-                        [p3, p4, p5],
-                        &r_sampling,
-                        &dn.dn_max_cls,
-                        &dn.dn_iou_base,
-                        dn.n_dn,
-                        (img_h, img_w),
-                    )?;
-                    Ok((r_q_in, r_grouped))
+                let (r_sampling, r_grouped) = folo_core::with_autocast(false, || -> Result<_> {
+                    let s = TopkBoxes::from_clamped_xyxy(raw_boxes, Some([dn.b, dn.n_dn]), img_h, img_w)?;
+                    let g = s.reshape([dn.b * dn.g_eff, dn.group_size])?;
+                    Ok((s, g))
                 })?;
-                let q_ref =
-                    lin_f32(&sp.query_proj, &r_q_in)?.reshape([dn.b * dn.g_eff, dn.group_size, sp.d_q])?;
-                q = sp.apply_iter_gamma(li, &q, &q_ref)?;
-                cur_grouped = Some(r_grouped);
-                boxes_xyxy = None;
-                geo_rel = None;
+                q = sp.apply_iter_gamma(li, &q, &sample_and_proj(&r_sampling)?)?;
+                (cur_grouped, boxes_xyxy, geo_rel) = (Some(r_grouped), None, None);
             }
         }
         acc.expect("at least one DN layer")
     };
-    let scale = (dn.b as f32) * cdn_in.cdn_gain / num_layers;
-    Ok(loss_sum.mul_scalar(scale)?)
+    Ok(loss_sum.mul_scalar((dn.b as f32) * cdn_in.cdn_gain / num_layers)?)
 }

@@ -64,12 +64,13 @@ fn distill_scaled_preserves_the_recipe_and_scales_each_teacher_term_once() {
     for anneal in [crate::DistillAnneal::Linear, crate::DistillAnneal::Cosine] {
         let recipe = DistillConfig { anneal, close_scale: 0.0, ..d.clone() };
         let mid = super::epoch_distill_cfg(&recipe, 1, 3, 1).unwrap();
-        assert_eq!((mid.vfm_p3_gain, mid.vfm_rel_gain), (0.125, 1.0));
-        assert_eq!(mid.cross_kd_gain, recipe.cross_kd_gain);
+        assert_eq!(
+            (mid.vfm_p3_gain, mid.vfm_rel_gain, mid.cross_kd_gain),
+            (0.125, 1.0, recipe.cross_kd_gain)
+        );
         assert!(super::epoch_distill_cfg(&recipe, 2, 3, 1).is_none());
     }
-    let mut bank = DistillConfig::new_vfm("features", 0.5);
-    bank.close_scale = 0.0;
+    let bank = DistillConfig { close_scale: 0.0, ..DistillConfig::new_vfm("features", 0.5) };
     assert!(super::epoch_distill_cfg(&bank, 1, 2, 1).is_none());
     assert_eq!(super::epoch_distill_cfg(&bank, 0, 2, 1), Some(bank));
     for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
@@ -80,10 +81,11 @@ fn distill_scaled_preserves_the_recipe_and_scales_each_teacher_term_once() {
 
 #[test]
 fn epoch_targets_use_nchw_canvas_and_keep_scores() {
-    let targets =
-        super::batch_targets([1, 3, 64, 96], &[[0., 1., 0.5, 0.5, 0.5, 0.5]], Some(&[0.2])).unwrap();
-    assert_eq!(targets[0].boxes, [Xyxy::new(24., 16., 72., 48.)]);
-    assert_eq!(targets[0].weights.as_deref(), Some(&[0.2][..]));
+    let t = super::batch_targets([1, 3, 64, 96], &[[0., 1., 0.5, 0.5, 0.5, 0.5]], Some(&[0.2])).unwrap();
+    assert_eq!(
+        (t[0].boxes.as_slice(), t[0].weights.as_deref()),
+        (&[Xyxy::new(24., 16., 72., 48.)][..], Some(&[0.2][..]))
+    );
 }
 
 #[test]
@@ -96,22 +98,25 @@ fn annealing_reaches_the_floor_at_closure_or_the_last_epoch() {
                 let scales = [1.0, quarter, 0.5, 1.0 - quarter, 0.0, 0.0];
                 for e in 0..epochs {
                     let scale = super::distill_scale(&d, e, epochs, closing);
-                    let want = close_scale + (1.0 - close_scale) * scales[e as usize];
-                    assert!((scale - want).abs() < 1e-6, "{anneal:?} epoch {e}");
+                    assert!((scale - (close_scale + (1.0 - close_scale) * scales[e as usize])).abs() < 1e-6);
                     let kd = super::epoch_distill_cfg(&d, e, epochs, closing);
                     assert_eq!(kd.map(|x| x.cls_gain), (scale != 0.0).then_some(d.cls_gain * scale));
                 }
             }
-            assert_eq!(super::distill_scale(&d, 0, 1, 0), 1.0);
-            assert_eq!(super::distill_scale(&d, 0, 1, 1), close_scale);
-            assert_eq!(super::distill_scale(&d, 0, 1, u32::MAX), close_scale);
-            assert_eq!(super::distill_scale(&d, u32::MAX, 0, 0), close_scale);
-            assert_eq!(super::distill_scale(&d, 1, 2, 0), close_scale);
-            assert_eq!(super::distill_scale(&d, 1, 2, 1), close_scale);
+            for (e, ep, cl, want) in [
+                (0, 1, 0, 1.0),
+                (0, 1, 1, close_scale),
+                (0, 1, u32::MAX, close_scale),
+                (u32::MAX, 0, 0, close_scale),
+                (1, 2, 0, close_scale),
+                (1, 2, 1, close_scale),
+            ] {
+                assert_eq!(super::distill_scale(&d, e, ep, cl), want);
+            }
             let flat = DistillConfig { anneal: None, ..d };
-            assert_eq!(super::distill_scale(&flat, 3, 6, 2), 1.0);
-            assert_eq!(super::distill_scale(&flat, 4, 6, 2), close_scale);
-            assert_eq!(super::distill_scale(&flat, 5, 6, 0), 1.0);
+            for (e, ep, cl, want) in [(3, 6, 2, 1.0), (4, 6, 2, close_scale), (5, 6, 0, 1.0)] {
+                assert_eq!(super::distill_scale(&flat, e, ep, cl), want);
+            }
         }
     }
 }
@@ -174,32 +179,32 @@ fn write_yolo_and_vfm_fixture(dir: &Path, imgsz: u32) -> (TrainData, String) {
     };
     folo_data::synthetic::write_yolo(&synth_cfg, &ds_dir, ImageFormat::Png).unwrap();
     let loaded = folo_data::open(&ds_dir).unwrap();
-    let train_split = Arc::new(loaded.split(Split::Train).clone());
-    let val_split = Arc::new(loaded.split(Split::Val).clone());
-    let data = TrainData { train: train_split.clone(), val: val_split, classes: loaded.classes.clone() };
-
+    let train = Arc::new(loaded.split(Split::Train).clone());
+    let data = TrainData {
+        train: train.clone(),
+        val: Arc::new(loaded.split(Split::Val).clone()),
+        classes: loaded.classes.clone(),
+    };
     let vfm_dir = dir.join("vfm");
     std::fs::create_dir_all(&vfm_dir).unwrap();
-    let files: Vec<String> = (0..train_split.len())
-        .map(|i| train_split.image_path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned())
+    let files: Vec<String> = (0..train.len())
+        .map(|i| train.image_path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    let (gh, gw, ch) = (4usize, 4usize, 12usize);
+    let (gh, gw, ch, scale) = (4usize, 4usize, 12usize, 1.0f32 / 64.0);
     let rec_bytes = 4 + gh * gw * ch;
-    let scale = 1.0f32 / 64.0;
-    let mut bin = Vec::with_capacity(files.len() * rec_bytes);
-    for (slot, _) in files.iter().enumerate() {
-        bin.extend_from_slice(&scale.to_le_bytes());
-        for i in 0..gh * gw * ch {
-            let v = (((slot + 1) * 13 + i * 19) % 97) as f32 / 97.0 - 0.5;
-            bin.push(((v / scale).round().clamp(-127.0, 127.0) as i8) as u8);
-        }
-    }
+    let bin: Vec<u8> = (0..files.len())
+        .flat_map(|slot| {
+            scale.to_le_bytes().into_iter().chain((0..gh * gw * ch).map(move |i| {
+                let v = (((slot + 1) * 13 + i * 19) % 97) as f32 / 97.0 - 0.5;
+                ((v / scale).round().clamp(-127.0, 127.0) as i8) as u8
+            }))
+        })
+        .collect();
     let meta = serde_json::json!({
-        "version": 1, "model": "dinov2-test", "license": "Apache-2.0",
-        "grid_h": gh, "grid_w": gw, "channels": ch, "dtype": "i8", "layout": "hwc",
-        "count": files.len(), "record_bytes": rec_bytes, "files": files,
+        "version": 1, "model": "dinov2-test", "license": "Apache-2.0", "grid_h": gh, "grid_w": gw,
+        "channels": ch, "dtype": "i8", "layout": "hwc", "count": files.len(), "record_bytes": rec_bytes, "files": files,
     });
-    std::fs::write(vfm_dir.join("meta.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+    std::fs::write(vfm_dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
     std::fs::write(vfm_dir.join("features.bin"), bin).unwrap();
     (data, vfm_dir.to_string_lossy().into_owned())
 }
@@ -286,6 +291,54 @@ struct StepBatch<'a> {
     p3: Option<&'a (Tensor, Tensor)>,
 }
 
+fn make_step_inputs<'a>(
+    (box_raw, cls_raw): (Tensor, Tensor),
+    det: DetectorOutput,
+    targets: &'a [ImageTargets],
+    loss_cfg: &'a LossConfig,
+    o2o_cfg: &'a LossConfig,
+    distill: Option<&'a DistillConfig>,
+    snapshot: &'a RunningStats,
+) -> StepInputs<'a> {
+    StepInputs {
+        e: 0,
+        n: targets.len(),
+        box_raw,
+        cls_raw,
+        iou_raw: det.iou_raw,
+        aux_box_raw: det.aux_box_raw,
+        aux_head_out: None,
+        sparse_aux: Vec::new(),
+        sparse_cdn_loss: None,
+        out: det.head,
+        targets,
+        loss_cfg,
+        distill,
+        o2o_cfg,
+        snapshot,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_step(
+    trainer: &Trainer,
+    ctx: &folo_gpu::GpuContext,
+    pipelined: bool,
+    inp: StepInputs<'_>,
+    teacher_batch: Option<super::super::teacher::TeacherBatch>,
+    s_pyr: Option<[Tensor; 3]>,
+    vfm: VfmStepInputs,
+    cross_out: Option<super::super::teacher::TeacherOutput>,
+    need_kd_asg: bool,
+) -> super::step::StepOutcome {
+    if pipelined {
+        assert!(inp.can_pipe(trainer.device, teacher_batch.as_ref(), cross_out.as_ref()));
+        trainer.run_pipelined_step(ctx, inp, teacher_batch, s_pyr, vfm, cross_out, need_kd_asg).unwrap()
+    } else {
+        trainer.run_standard_step(Some(ctx), inp, teacher_batch, s_pyr, vfm, cross_out, need_kd_asg).unwrap()
+    }
+}
+
 // Capture training state before either timing window. The benchmark includes
 // the forward pass, while parity only counts waits inside the step itself.
 struct StepFixture<'a> {
@@ -320,14 +373,11 @@ impl<'a> StepFixture<'a> {
         let with_teacher = trainer.teacher.is_some();
         let need_kd_asg = with_teacher && self.distill.is_some_and(DistillConfig::needs_assignment);
         let teacher_batch = trainer.teacher.as_ref().map(|t| t.batch(x).unwrap());
-        let v2 = trainer.model.as_v2().unwrap();
-        let aux_head = trainer.aux_head.as_ref().unwrap();
+        let (v2, aux_head) = (trainer.model.as_v2().unwrap(), trainer.aux_head.as_ref().unwrap());
         let (v2_out, s_pyr, vp, cross_in, aux_raw) = {
             let _amp = trainer.scaler.is_some().then(folo_core::autocast);
             let taps = v2.forward_training_taps(x, with_teacher).unwrap();
-            let aux_raw = aux_head
-                .forward([&taps.backbone_taps[0], &taps.backbone_taps[1], &taps.backbone_taps[2]])
-                .unwrap();
+            let aux_raw = aux_head.forward(taps.backbone_taps.each_ref()).unwrap();
             let cross_in = match (taps.cross_features, &trainer.distill_adapters) {
                 (Some(cf), Some(ad)) if ad.has_cross_kd() => Some(ad.project_cross_features(&cf).unwrap()),
                 (cf, _) => cf,
@@ -340,28 +390,21 @@ impl<'a> StepFixture<'a> {
             (taps.output, s_pyr, vp, cross_in, aux_raw)
         };
         let cross_out = trainer.teacher.as_ref().zip(cross_in).map(|(t, ci)| t.cross_forward(&ci).unwrap());
-        let det_out = DetectorOutput::from_v2(v2_out);
-        let heads = |b, c, shared| crate::loss::loss_head_inputs(b, c, &self.loss_cfg, shared).unwrap();
-        let (box_raw, cls_raw) =
-            heads(&det_out.head.box_raw, &det_out.head.cls_raw, trainer.teacher.is_some());
-        let aux_head_out = Some(heads(&aux_raw.0, &aux_raw.1, false));
-        let mut inp = StepInputs {
-            e: 0,
-            n: batch.targets.len(),
-            box_raw,
-            cls_raw,
-            iou_raw: det_out.iou_raw,
-            aux_box_raw: det_out.aux_box_raw,
-            aux_head_out,
-            sparse_aux: Vec::new(),
-            sparse_cdn_loss: None,
-            out: det_out.head,
-            targets: batch.targets,
-            loss_cfg: &self.loss_cfg,
-            distill: self.distill,
-            o2o_cfg: &self.o2o_cfg,
-            snapshot: &self.snapshot,
+        let det = DetectorOutput::from_v2(v2_out);
+        let heads = |b: &Tensor, c: &Tensor, shared| {
+            crate::loss::loss_head_inputs(b, c, &self.loss_cfg, shared).unwrap()
         };
+        let main = heads(&det.head.box_raw, &det.head.cls_raw, with_teacher);
+        let mut inp = make_step_inputs(
+            main,
+            det,
+            batch.targets,
+            &self.loss_cfg,
+            &self.o2o_cfg,
+            self.distill,
+            &self.snapshot,
+        );
+        inp.aux_head_out = Some(heads(&aux_raw.0, &aux_raw.1, false));
         let mut p5 = batch.p5.clone();
         if let Some(term) = poison {
             let nan = Tensor::scalar(f32::NAN).to_device(x.device()).unwrap();
@@ -376,22 +419,15 @@ impl<'a> StepFixture<'a> {
                 _ => panic!("unknown term {term}"),
             }
         }
-        let vfm_inputs = VfmStepInputs {
+        let vfm = VfmStepInputs {
             preds: vp,
             targets: VfmBatchTargets { p5: Some(p5), p4: Some(batch.p4.clone()), p3: batch.p3.cloned() },
         };
         let start = before_step();
-        let out = if pipelined {
-            assert!(inp.can_pipe(trainer.device, teacher_batch.as_ref(), cross_out.as_ref()));
-            trainer
-                .run_pipelined_step(ctx, inp, teacher_batch, s_pyr, vfm_inputs, cross_out, need_kd_asg)
-                .unwrap()
-        } else {
-            trainer
-                .run_standard_step(Some(ctx), inp, teacher_batch, s_pyr, vfm_inputs, cross_out, need_kd_asg)
-                .unwrap()
-        };
-        (out, start)
+        (
+            dispatch_step(trainer, ctx, pipelined, inp, teacher_batch, s_pyr, vfm, cross_out, need_kd_asg),
+            start,
+        )
     }
 }
 
@@ -470,34 +506,52 @@ fn gpu_epoch_source_stages_the_vfm_targets_its_losses_read() {
     }
 }
 
+fn assert_grads_close(
+    params: &[(String, Tensor)],
+    pg: &folo_core::Grads,
+    sg: &folo_core::Grads,
+    scale_inv: f32,
+    rel_tol: f32,
+    ctx_label: &str,
+) {
+    for (name, p) in params {
+        let to_vec = |g: Option<&Tensor>, tag| -> Vec<f32> {
+            g.unwrap_or_else(|| panic!("{tag} missing grad for {name}"))
+                .to_vec::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(|v| v * scale_inv)
+                .collect()
+        };
+        let (vp, vs) = (to_vec(pg.get(p), "pipelined"), to_vec(sg.get(p), "standard"));
+        assert!(vp.iter().chain(&vs).all(|v| v.is_finite()), "{ctx_label} {name}: non-finite");
+        let max_ref = vs.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-3);
+        let max_diff = vp.iter().zip(&vs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff <= rel_tol * max_ref + 1e-4, "{ctx_label} {name}: diff={max_diff} ref={max_ref}");
+    }
+}
+
 #[test]
 fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back_nonfinite() {
-    // Wait counts cover a whole context. Keep unrelated tests' downloads out of this measurement
-    // and request tensor cores independently of whoever initialized the shared context first.
     let Some((dev, ctx, _release_guard)) = private_gpu(21, true) else { return };
     let dir = TestDir::new("pipelined-v2-parity");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let teacher_path = dir.join("teacher.folo");
     make_teacher(&teacher_path, "n", vec!["circle".into(), "square".into()], 99);
-
     let targets = sample_targets();
     let mut rng = Rng::seed(2026);
     let x_f32 = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
-    let vfm_p3 = vfm_pair(2, 8, dev, &mut rng);
-    let (vfm_p5, vfm_p4) = (vfm_pair(2, 2, dev, &mut rng), vfm_pair(2, 4, dev, &mut rng));
-
+    let (vfm_p3, vfm_p4, vfm_p5) =
+        (vfm_pair(2, 8, dev, &mut rng), vfm_pair(2, 4, dev, &mut rng), vfm_pair(2, 2, dev, &mut rng));
     let mut modes =
         vec![(HeadMode::O2m, false, false), (HeadMode::O2o, false, false), (HeadMode::O2m, false, true)];
     if ctx.caps().coop_f16 && ctx.caps().shader_f16 {
         modes.push((HeadMode::O2m, true, false));
     }
-
     for (head, amp, closed) in modes {
         let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, head, amp);
-        cfg.device = dev.to_string();
-        cfg.multi_scale = 0.25;
-        cfg.loss.pseudo_weight_gamma = 1.5;
-        cfg.loss.pseudo_ignore_below = 0.3;
+        (cfg.device, cfg.multi_scale) = (dev.to_string(), 0.25);
+        (cfg.loss.pseudo_weight_gamma, cfg.loss.pseudo_ignore_below) = (1.5, 0.3);
         if closed {
             cfg.loss.cls_loss = ClsLossKind::Qfl;
         } else if head == HeadMode::O2o {
@@ -506,16 +560,13 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
             cfg.loss.mal_gamma = 1.5;
         }
         let mut targets = sample_targets();
-        targets[0].weights = Some(vec![1., 0.2]);
-        targets[1].weights = Some(vec![0.65]);
+        (targets[0].weights, targets[1].weights) = (Some(vec![1., 0.2]), Some(vec![0.65]));
         let d = cfg.distill.as_mut().unwrap();
         d.close_scale = 0.25;
         if closed {
             d.background_cls_scale = 0.25;
         }
         let scheduled = super::epoch_distill_cfg(d, u32::from(closed), 2, 1).unwrap();
-        // Independent reference for the closed-window losses and every parameter gradient.
-        // The CrossKD multiplier stays at 0.7 because it uses the reduced class and DFL gains.
         let mut explicit = d.clone();
         if closed {
             (explicit.cls_gain, explicit.dfl_gain) = (0.125, 0.375);
@@ -525,12 +576,9 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         }
         let mut trainer = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
         if amp {
-            // This one-step fixture never runs the optimizer's dynamic backoff. At the default
-            // initial scale (65536) both paths overflow on T4 before gradients can be compared.
             trainer.scaler = Some(folo_nn::GradScaler::with_options(1024.0, 2.0, 0.5, 2000).unwrap());
         }
         let x_in = if amp { x_f32.to_dtype(DType::F16).unwrap() } else { x_f32.clone() };
-
         let batch = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4, p3: Some(&vfm_p3) };
         let run_step = |pipelined: bool, poison: Option<&str>| {
             let mut fixture = StepFixture::new(&trainer, &ctx, trainer.cfg.o2o_keeps_tal);
@@ -540,33 +588,22 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
                 ctx.reset_peak_memory();
                 (wait_count(&ctx), ctx.peak_memory().live_bytes)
             });
-            let waits = wait_count(&ctx) - w0;
-            // `held` is the whole forward graph. A step that kept it until backward ends would peak above
-            // it by at least every parameter gradient, so staying below proves activations are handed back.
-            let peak = ctx.peak_memory().peak_live_bytes;
+            let (waits, peak) = (wait_count(&ctx) - w0, ctx.peak_memory().peak_live_bytes);
             let grads = out.grads.as_ref().expect("finite step");
             let grad_bytes: u64 = all_trainable_params(&trainer)
                 .iter()
                 .filter_map(|(_, p)| grads.get(p))
                 .map(|g| folo_gpu::pool::size_class(4 * g.numel() as u64))
                 .sum();
-            assert!(
-                peak < held + grad_bytes,
-                "pipelined={pipelined}: peak {peak} B with {held} B of graph and {grad_bytes} B of gradients"
-            );
+            assert!(peak < held + grad_bytes, "pipelined={pipelined}: peak {peak} >= {held} + {grad_bytes}");
             fixture.snapshot.restore().unwrap();
             (out, waits)
         };
         let ((std_out, std_waits), (pipe_out, pipe_waits)) = (run_step(false, None), run_step(true, None));
-        assert!(std_out.finite && pipe_out.finite, "head={head:?} amp={amp}: expected finite");
-        assert!(pipe_waits <= 1 && std_waits >= 4, "head={head:?} amp={amp}: {pipe_waits} vs {std_waits}");
-
+        assert!(std_out.finite && pipe_out.finite && pipe_waits <= 1 && std_waits >= 4);
         let tol = if amp { 2e-3 } else { 2e-4 };
-        let ((pk, sk), (pdet, sdet)) = {
-            let (pk, sk) = (pipe_out.kd.unwrap(), std_out.kd.unwrap());
-            let dets = (pk.detector.unwrap(), sk.detector.unwrap());
-            ((pk, sk), dets)
-        };
+        let (pk, sk) = (pipe_out.kd.unwrap(), std_out.kd.unwrap());
+        let (pdet, sdet) = (pk.detector.unwrap(), sk.detector.unwrap());
         for (name, a, b) in [
             ("box", pipe_out.items.box_, std_out.items.box_),
             ("cls", pipe_out.items.cls, std_out.items.cls),
@@ -582,38 +619,20 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         ] {
             assert!(
                 a.is_finite() && b.is_finite() && (a - b).abs() <= tol + 1e-3 * b.abs(),
-                "{head:?} amp={amp} closed={closed} {name}: {a} vs {b}"
+                "{name}: {a} vs {b}"
             );
         }
-
-        let (pg, sg) = (pipe_out.grads.unwrap(), std_out.grads.unwrap());
-        let scale_inv = trainer.scaler.as_ref().map_or(1.0f32, |s| s.inv_scale());
-        for (pname, p) in all_trainable_params(&trainer) {
-            let scaled = |g: Option<&Tensor>, tag| -> Vec<f32> {
-                g.unwrap_or_else(|| panic!("{tag} missing grad for {pname}"))
-                    .to_vec::<f32>()
-                    .unwrap()
-                    .into_iter()
-                    .map(|v| v * scale_inv)
-                    .collect()
-            };
-            let (vp, vs) = (scaled(pg.get(&p), "pipelined"), scaled(sg.get(&p), "standard"));
-            assert!(
-                vp.iter().chain(&vs).all(|v| v.is_finite()),
-                "{head:?} amp={amp} closed={closed} param {pname}: non-finite gradient"
-            );
-            let max_ref = vs.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-3);
-            let max_diff = vp.iter().zip(&vs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(
-                max_diff <= (if amp { 5e-3 } else { 2e-3 }) * max_ref + 1e-4,
-                "{head:?} amp={amp} closed={closed} param {pname}: max_diff={max_diff} (max_ref={max_ref})"
-            );
-        }
+        assert_grads_close(
+            &all_trainable_params(&trainer),
+            &pipe_out.grads.unwrap(),
+            &std_out.grads.unwrap(),
+            trainer.scaler.as_ref().map_or(1.0, |s| s.inv_scale()),
+            if amp { 5e-3 } else { 2e-3 },
+            &format!("{head:?} amp={amp} closed={closed}"),
+        );
     }
-
-    // Non-finite rollback safety in run_pipelined_step across IoU, GO-LSD, VFM, and O2M poisoning!
-    let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false);
-    cfg.device = dev.to_string();
+    let cfg =
+        TrainConfig { device: dev.to_string(), ..full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false) };
     let trainer = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
     let batch = StepBatch { x: &x_f32, targets: &targets, p5: &vfm_p5, p4: &vfm_p4, p3: Some(&vfm_p3) };
     for (poison, pipelined) in
@@ -622,19 +641,10 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         let fixture = StepFixture::new(&trainer, &ctx, false);
         let before = buffer_vecs(&trainer.model);
         let (step, ()) = fixture.run(&batch, pipelined, Some(poison), || {});
-        assert!(
-            !step.finite && step.grads.is_none(),
-            "poison={poison} pipelined={pipelined}: must mark non-finite & drop grads"
-        );
+        assert!(!step.finite && step.grads.is_none(), "poison={poison} pipe={pipelined}");
         fixture.snapshot.restore().unwrap();
-        assert_eq!(
-            before,
-            buffer_vecs(&trainer.model),
-            "poison={poison} pipelined={pipelined}: BN running stats must roll back cleanly"
-        );
+        assert_eq!(before, buffer_vecs(&trainer.model), "poison={poison} pipe={pipelined}");
     }
-
-    // End-to-end 1-epoch Trainer::run() smoke + precompile registry check.
     let mut e2e = Trainer::new(TrainConfig { epochs: 1, ..cfg }, data, TrainOptions::default()).unwrap();
     let summary = e2e.run().unwrap();
     assert!(summary.epochs_completed == 1 && summary.epochs[0].train_loss.total.is_finite());
@@ -647,17 +657,14 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
     let dir = TestDir::new("pipelined-sparse-cdn-parity");
     let (data, _) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let targets = sample_targets();
-    let mut rng = Rng::seed(2028);
-    let x_f32 = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
-
-    let mut cfg = TrainConfig {
+    let x_f32 = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(2028)).to_device(dev).unwrap();
+    let cfg = TrainConfig {
         arch: "folo2-n".into(),
         epochs: 2,
         batch: 2,
         nbs: 2,
         imgsz: 64,
         device: dev.to_string(),
-        amp: false,
         head: HeadMode::O2o,
         workers: 0,
         seed: 31,
@@ -669,9 +676,9 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
         sparse_aux_gain: 0.5,
         sparse_cdn_gain: 0.75,
         sparse_cdn_groups: 3,
+        loss: LossConfig { cls_loss: ClsLossKind::Vfl, ..LossConfig::default() },
         ..TrainConfig::default()
     };
-    cfg.loss.cls_loss = ClsLossKind::Vfl;
     let trainer = Trainer::new(cfg, data, TrainOptions::default()).unwrap();
     trainer.model.train();
     let snapshot = RunningStats::capture_training(&trainer.model).unwrap();
@@ -688,31 +695,13 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
             seed: 99,
         }),
     };
-
     let run_one = |pipelined: bool, poison: Option<&str>| {
         let pass = trainer.model.forward_sparse_train(&x_f32, false, false, false, &sparse_ctx).unwrap();
-        let det_out = pass.output;
-        let (box_raw, cls_raw) = (
-            det_out.head.box_raw.to_dtype(DType::F32).unwrap(),
-            det_out.head.cls_raw.to_dtype(DType::F32).unwrap(),
-        );
-        let mut inp = StepInputs {
-            e: 0,
-            n: targets.len(),
-            box_raw,
-            cls_raw,
-            iou_raw: det_out.iou_raw,
-            aux_box_raw: det_out.aux_box_raw,
-            aux_head_out: None,
-            sparse_aux: pass.sparse.aux_layers,
-            sparse_cdn_loss: pass.sparse.cdn_loss,
-            out: det_out.head,
-            targets: &targets,
-            loss_cfg: &loss_cfg,
-            distill: None,
-            o2o_cfg: &o2o_cfg,
-            snapshot: &snapshot,
-        };
+        let det = pass.output;
+        let main =
+            (det.head.box_raw.to_dtype(DType::F32).unwrap(), det.head.cls_raw.to_dtype(DType::F32).unwrap());
+        let mut inp = make_step_inputs(main, det, &targets, &loss_cfg, &o2o_cfg, None, &snapshot);
+        (inp.sparse_aux, inp.sparse_cdn_loss) = (pass.sparse.aux_layers, pass.sparse.cdn_loss);
         if let Some(term) = poison {
             let nan = Tensor::scalar(f32::NAN).to_device(dev).unwrap();
             match term {
@@ -721,43 +710,26 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
                 _ => panic!("unknown poison {term}"),
             }
         }
-        let vfm = VfmStepInputs {
-            preds: super::super::distill_step::VfmStepPreds::default(),
-            targets: VfmBatchTargets { p5: None, p4: None, p3: None },
-        };
         ctx.sync().unwrap();
         let w0 = wait_count(&ctx);
-        let step = if pipelined {
-            assert!(inp.can_pipe(trainer.device, None, None));
-            trainer.run_pipelined_step(&ctx, inp, None, None, vfm, None, false).unwrap()
-        } else {
-            trainer.run_standard_step(Some(&ctx), inp, None, None, vfm, None, false).unwrap()
-        };
-        let waits = wait_count(&ctx) - w0;
-        (step, waits)
+        let step =
+            dispatch_step(&trainer, &ctx, pipelined, inp, None, None, VfmStepInputs::default(), None, false);
+        (step, wait_count(&ctx) - w0)
     };
-
     let (std_out, std_waits) = run_one(false, None);
     snapshot.restore().unwrap();
     let (pipe_out, pipe_waits) = run_one(true, None);
     snapshot.restore().unwrap();
-    assert!(std_out.finite && pipe_out.finite);
-    assert!(
-        pipe_waits <= 1 && std_waits >= 2,
-        "sparse aux+cdn pipelined step added synchronous readbacks: pipe={pipe_waits} vs std={std_waits}"
-    );
+    assert!(std_out.finite && pipe_out.finite && pipe_waits <= 1 && std_waits >= 2);
     assert!((pipe_out.items.total() - std_out.items.total()).abs() < 2e-4);
-    let (pg, sg) = (pipe_out.grads.unwrap(), std_out.grads.unwrap());
-    for (name, p) in trainer.model.named_parameters() {
-        let vp = pg.get(&p).unwrap().to_vec::<f32>().unwrap();
-        let vs = sg.get(&p).unwrap().to_vec::<f32>().unwrap();
-        assert!(vp.iter().chain(&vs).all(|v| v.is_finite()), "param {name}: non-finite gradient");
-        let max_ref = vs.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-3);
-        let max_diff = vp.iter().zip(&vs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(max_diff <= 2e-3 * max_ref + 1e-4, "param {name}: diff={max_diff}");
-    }
-
-    // Poisoning sparse_aux or sparse_cdn must mark non-finite, drop grads, and restore BN stats.
+    assert_grads_close(
+        &trainer.model.named_parameters(),
+        &pipe_out.grads.unwrap(),
+        &std_out.grads.unwrap(),
+        1.0,
+        2e-3,
+        "sparse_aux_cdn",
+    );
     let before = buffer_vecs(&trainer.model);
     for (poison, pipelined) in
         [("sparse_aux", true), ("sparse_aux", false), ("sparse_cdn", true), ("sparse_cdn", false)]
@@ -765,7 +737,7 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
         let (step, _) = run_one(pipelined, Some(poison));
         assert!(!step.finite && step.grads.is_none(), "poison={poison} pipe={pipelined}");
         snapshot.restore().unwrap();
-        assert_eq!(before, buffer_vecs(&trainer.model), "BN rollback poison={poison} pipe={pipelined}");
+        assert_eq!(before, buffer_vecs(&trainer.model), "poison={poison} pipe={pipelined}");
     }
 }
 
@@ -792,31 +764,21 @@ fn gpu_standard_aux_losses_match_host_assignment_with_distinct_refinement_steps(
     assert!(matches!(device, TrainingAssignment::Device { .. }));
     assert!(loss.target_score_sum > 1.0);
     let host = TrainingAssignment::Host(assign_batch_device(&bx, &cls, &anchors, &targets, &cfg).unwrap());
-    let inputs = StepInputs {
-        e: 0,
-        n: targets.len(),
-        box_raw: bx.clone(),
-        cls_raw: cls.clone(),
-        iou_raw: Some(iou.clone()),
-        aux_box_raw: early,
-        aux_head_out: None,
-        sparse_aux: Vec::new(),
-        sparse_cdn_loss: None,
-        out: crate::model::HeadOutput {
-            box_raw: bx,
-            cls_raw: cls,
+    let snap = RunningStats::capture(&folo_nn::Identity).unwrap();
+    let det = DetectorOutput {
+        head: crate::model::HeadOutput {
+            box_raw: bx.clone(),
+            cls_raw: cls.clone(),
             mode: HeadMode::O2m,
             o2o: None,
             anchors,
             reg_max: cfg.reg_max,
             num_classes: 2,
         },
-        targets: &targets,
-        loss_cfg: &cfg,
-        distill: None,
-        o2o_cfg: &cfg,
-        snapshot: &RunningStats::capture(&folo_nn::Identity).unwrap(),
+        iou_raw: Some(iou.clone()),
+        aux_box_raw: early,
     };
+    let inputs = make_step_inputs((bx, cls), det, &targets, &cfg, &cfg, None, &snap);
     let fused = inputs.standard_aux_loss(&device, 1.25).unwrap().unwrap();
     let reference = inputs.standard_aux_loss(&host, 1.25).unwrap().unwrap();
     assert_tensors_close(&fused, &reference, 1e-4, "IoU quality + GO-LSD");
@@ -877,11 +839,17 @@ fn bench_folo2s_pipelined_vs_standard_step() {
 
     for with_teacher in [false, true] {
         let mut d = if with_teacher {
-            let mut dc = DistillConfig::new(teacher_path.to_string_lossy());
-            (dc.cls_gain, dc.dfl_gain, dc.temperature, dc.bckd_gamma, dc.gt_verify) =
-                (0.5, 1.5, 4.0, 1.0, true);
-            (dc.cross_kd_gain, dc.cwd_gain, dc.iou_gain) = (0.5, 0.5, 0.5);
-            dc
+            DistillConfig {
+                cls_gain: 0.5,
+                dfl_gain: 1.5,
+                temperature: 4.0,
+                bckd_gamma: 1.0,
+                gt_verify: true,
+                cross_kd_gain: 0.5,
+                cwd_gain: 0.5,
+                iou_gain: 0.5,
+                ..DistillConfig::new(teacher_path.to_string_lossy())
+            }
         } else {
             DistillConfig::new_vfm_dual(vfm_dir.clone(), 1.0, 0.5)
         };
@@ -897,11 +865,10 @@ fn bench_folo2s_pipelined_vs_standard_step() {
             assert!(out.finite);
             drop(out);
             ctx.sync().unwrap();
-            let (dt_ms, waits) = (t0.elapsed().as_secs_f64() * 1e3, wait_count(&ctx) - w0);
+            let res = (t0.elapsed().as_secs_f64() * 1e3, (wait_count(&ctx) - w0).saturating_sub(1));
             fixture.snapshot.restore().unwrap();
-            (dt_ms, waits.saturating_sub(1))
+            res
         };
-
         let _ = (run_step(false), run_step(true));
         let (mut std_t, mut pip_t, mut std_w, mut pip_w) = (Vec::new(), Vec::new(), 0u64, 0u64);
         for round in 0..10 {

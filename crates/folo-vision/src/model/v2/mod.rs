@@ -550,15 +550,9 @@ impl FoloV2Model {
                 w,
                 sparse_ctx,
             )?;
-            let out = self.make_head_output_with_aux(
-                b_ref,
-                c_ref,
-                i_ref,
-                aux_box_raw,
-                HeadMode::O2m,
-                o2o_ref,
-                self.anchors(h, w),
-            );
+            let anc = self.anchors(h, w);
+            let out =
+                self.make_head_output_with_aux(b_ref, c_ref, i_ref, aux_box_raw, HeadMode::O2m, o2o_ref, anc);
             return Ok((out, cross, sp_out));
         }
         let shared = (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);

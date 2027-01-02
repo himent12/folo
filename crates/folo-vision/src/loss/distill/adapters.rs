@@ -191,32 +191,26 @@ impl DistillAdapters {
     pub fn is_empty(&self) -> bool {
         self.cwd.is_none() && self.cross_box.is_none() && self.cross_cls.is_none() && !self.has_vfm()
     }
-
     /// True when CWD neck feature projection adapters are present.
     pub fn has_cwd(&self) -> bool {
         self.cwd.is_some()
     }
-
     /// True when cross-scale CrossKD head feature projection adapters are present.
     pub fn has_cross_kd(&self) -> bool {
         self.cross_box.is_some() || self.cross_cls.is_some()
     }
-
     /// True when the P5 VFM projection adapter is present.
     pub fn has_vfm_p5(&self) -> bool {
         self.vfm_p5.is_some()
     }
-
     /// True when the P4 VFM projection adapter is present.
     pub fn has_vfm_p4(&self) -> bool {
         self.vfm_p4.is_some()
     }
-
     /// True when the P3 VFM projection adapter is present.
     pub fn has_vfm_p3(&self) -> bool {
         self.vfm_p3.is_some()
     }
-
     /// True when any VFM projection adapter is present.
     pub fn has_vfm(&self) -> bool {
         self.has_vfm_p5() || self.has_vfm_p4() || self.has_vfm_p3()
@@ -231,17 +225,14 @@ impl DistillAdapters {
         };
         forward_adapter_conv(conv, x)
     }
-
     /// Project student P5 features (`[B, C_P5, H/32, W/32]`) into VFM channel space `[B, C_vfm, H/32, W/32]`.
     pub fn project_vfm_p5(&self, p5: &Tensor) -> Result<Tensor> {
         Self::project_vfm(&self.vfm_p5, p5, "p5")
     }
-
     /// Project student P4 features (`[B, C_P4, H/16, W/16]`) into VFM channel space `[B, C_vfm, H/16, W/16]`.
     pub fn project_vfm_p4(&self, p4: &Tensor) -> Result<Tensor> {
         Self::project_vfm(&self.vfm_p4, p4, "p4")
     }
-
     /// Project student P3 features into the VFM channel space at stride 8.
     pub fn project_vfm_p3(&self, p3: &Tensor) -> Result<Tensor> {
         Self::project_vfm(&self.vfm_p3, p3, "p3")
@@ -271,28 +262,12 @@ impl DistillAdapters {
 
 impl Module for DistillAdapters {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (group, names) in [
-            (&self.cwd, ["distill_adapter.cwd.p3", "distill_adapter.cwd.p4", "distill_adapter.cwd.p5"]),
-            (
-                &self.cross_box,
-                [
-                    "distill_adapter.cross_box.p3",
-                    "distill_adapter.cross_box.p4",
-                    "distill_adapter.cross_box.p5",
-                ],
-            ),
-            (
-                &self.cross_cls,
-                [
-                    "distill_adapter.cross_cls.p3",
-                    "distill_adapter.cross_cls.p4",
-                    "distill_adapter.cross_cls.p5",
-                ],
-            ),
-        ] {
+        for (group, pfx) in
+            [(&self.cwd, "cwd"), (&self.cross_box, "cross_box"), (&self.cross_cls, "cross_cls")]
+        {
             if let Some(convs) = group {
-                for (name, conv) in names.iter().zip(convs) {
-                    f(name, conv);
+                for (lvl, conv) in ["p3", "p4", "p5"].iter().zip(convs) {
+                    f(&format!("distill_adapter.{pfx}.{lvl}"), conv);
                 }
             }
         }

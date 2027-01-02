@@ -273,6 +273,15 @@ fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()
     Ok(())
 }
 
+macro_rules! predict_accessors {
+    ($s:ident;
+     get { $($(#[$gm:meta])* $gname:ident -> $gty:ty => $gbody:expr;)* }
+     set { $($(#[$sm:meta])* $sname:ident($arg:ident: $sty:ty) => $sbody:expr;)* }) => {
+        $($(#[$gm])* pub fn $gname(&$s) -> $gty { $gbody })*
+        $($(#[$sm])* pub fn $sname(&mut $s, $arg: $sty) { $sbody })*
+    };
+}
+
 impl Predictor {
     /// Load `.folo` weights (`folo-*` or `folo2-*`; EMA when present) and fuse them.
     pub fn open(path: impl AsRef<Path>, cfg: PredictConfig) -> Result<Self> {
@@ -368,89 +377,55 @@ impl Predictor {
         Ok(self)
     }
 
-    /// The precision the model runs in.
-    pub fn precision(&self) -> Precision {
-        if self.model.dtype() == DType::F16 { Precision::F16 } else { Precision::F32 }
-    }
-    /// Why an f16 request runs in f32 ([`f16_unavailable`]), or `None`.
-    pub fn fallback(&self) -> Option<&str> {
-        self.fallback.as_deref()
-    }
-    /// The (fused) v1 model (panics on a `folo2-*` predictor).
-    pub fn model(&self) -> &FoloModel {
-        self.model.as_v1().expect(
-            "Predictor::model() requires a FOLO v1 model; use Predictor::detector() or Predictor::model_v2() for folo2-*",
-        )
-    }
-    /// The (fused) detector (`folo-*` or `folo2-*`).
-    pub fn detector(&self) -> &Detector {
-        &self.model
-    }
-    /// The (fused) FOLO v2 model, if predicting with `folo2-*`.
-    pub fn model_v2(&self) -> Option<&FoloV2Model> {
-        self.model.as_v2()
-    }
-    /// Model architecture identifier (`"folo-n"`, `"folo2-n"`, ...).
-    pub fn arch(&self) -> String {
-        self.model.arch()
-    }
-    /// Model default image size (`folo.imgsz`).
-    pub fn imgsz(&self) -> u32 {
-        self.model.imgsz()
-    }
-    /// Class names.
-    pub fn classes(&self) -> &[String] {
-        self.model.classes()
-    }
-    /// The settings.
-    pub fn config(&self) -> &PredictConfig {
-        &self.cfg
-    }
-    /// Optional per-class confidence thresholds (`class_id -> conf`).
-    pub fn per_class_conf(&self) -> Option<&BTreeMap<u32, f32>> {
-        self.options.per_class_conf.as_ref()
-    }
-    /// Whether confidence thresholding uses inclusive (`score >= conf`) final-score semantics.
-    pub fn conf_inclusive(&self) -> bool {
-        self.options.conf_inclusive
-    }
-    /// Whether single-pass RGB edge refinement runs by default in [`Self::predict`], [`Self::predict_file`],
-    /// and [`Self::predict_batch`].
-    pub fn refine_edges(&self) -> bool {
-        self.options.refine_edges
-    }
-    /// Whether multi-label candidate extraction is enabled (`false` by default for `predict`, `true` for `val`).
-    pub fn multi_label(&self) -> bool {
-        self.options.multi_label
-    }
-    /// Optional pre-NMS candidate cap (`None` uses [`NmsConfig::default`]'s `max_candidates`).
-    pub fn max_nms(&self) -> Option<usize> {
-        self.options.max_nms
-    }
-    /// Whether GPU stages synchronize after preprocess and forward for per-stage [`Timing`].
-    pub fn detailed_timing(&self) -> bool {
-        self.options.detailed_timing
-    }
-    /// The device the model runs on.
-    pub fn device(&self) -> Device {
-        self.model.device()
-    }
-
-    /// Enable or disable inclusive (`score >= conf`) final-score thresholding.
-    pub fn set_conf_inclusive(&mut self, inclusive: bool) {
-        self.options.conf_inclusive = inclusive;
-    }
-    /// Enable or disable multi-label candidate extraction on the `o2m` path.
-    pub fn set_multi_label(&mut self, multi_label: bool) {
-        self.options.multi_label = multi_label;
-    }
-    /// Cap pre-NMS candidate count (`None` uses [`NmsConfig::default`]'s `max_nms`).
-    pub fn set_max_nms(&mut self, max_nms: Option<usize>) {
-        self.options.max_nms = max_nms;
-    }
-    /// Enable or disable per-stage GPU synchronization for [`Timing`] breakdown.
-    pub fn set_detailed_timing(&mut self, on: bool) {
-        self.options.detailed_timing = on;
+    predict_accessors! {
+        self;
+        get {
+            /// The precision the model runs in.
+            precision -> Precision => if self.model.dtype() == DType::F16 { Precision::F16 } else { Precision::F32 };
+            /// Why an f16 request runs in f32 ([`f16_unavailable`]), or `None`.
+            fallback -> Option<&str> => self.fallback.as_deref();
+            /// The (fused) v1 model (panics on a `folo2-*` predictor).
+            model -> &FoloModel => self.model.as_v1().expect(
+                "Predictor::model() requires a FOLO v1 model; use Predictor::detector() or Predictor::model_v2() for folo2-*",
+            );
+            /// The (fused) detector (`folo-*` or `folo2-*`).
+            detector -> &Detector => &self.model;
+            /// The (fused) FOLO v2 model, if predicting with `folo2-*`.
+            model_v2 -> Option<&FoloV2Model> => self.model.as_v2();
+            /// Model architecture identifier (`"folo-n"`, `"folo2-n"`, ...).
+            arch -> String => self.model.arch();
+            /// Model default image size (`folo.imgsz`).
+            imgsz -> u32 => self.model.imgsz();
+            /// Class names.
+            classes -> &[String] => self.model.classes();
+            /// The settings.
+            config -> &PredictConfig => &self.cfg;
+            /// Optional per-class confidence thresholds (`class_id -> conf`).
+            per_class_conf -> Option<&BTreeMap<u32, f32>> => self.options.per_class_conf.as_ref();
+            /// Whether confidence thresholding uses inclusive (`score >= conf`) final-score semantics.
+            conf_inclusive -> bool => self.options.conf_inclusive;
+            /// Whether single-pass RGB edge refinement runs by default in [`Self::predict`], [`Self::predict_file`],
+            /// and [`Self::predict_batch`].
+            refine_edges -> bool => self.options.refine_edges;
+            /// Whether multi-label candidate extraction is enabled (`false` by default for `predict`, `true` for `val`).
+            multi_label -> bool => self.options.multi_label;
+            /// Optional pre-NMS candidate cap (`None` uses [`NmsConfig::default`]'s `max_candidates`).
+            max_nms -> Option<usize> => self.options.max_nms;
+            /// Whether GPU stages synchronize after preprocess and forward for per-stage [`Timing`].
+            detailed_timing -> bool => self.options.detailed_timing;
+            /// The device the model runs on.
+            device -> Device => self.model.device();
+        }
+        set {
+            /// Enable or disable inclusive (`score >= conf`) final-score thresholding.
+            set_conf_inclusive(inclusive: bool) => self.options.conf_inclusive = inclusive;
+            /// Enable or disable multi-label candidate extraction on the `o2m` path.
+            set_multi_label(multi_label: bool) => self.options.multi_label = multi_label;
+            /// Cap pre-NMS candidate count (`None` uses [`NmsConfig::default`]'s `max_nms`).
+            set_max_nms(max_nms: Option<usize>) => self.options.max_nms = max_nms;
+            /// Enable or disable per-stage GPU synchronization for [`Timing`] breakdown.
+            set_detailed_timing(on: bool) => self.options.detailed_timing = on;
+        }
     }
 
     /// Change the settings. `head: None` keeps the current branch.

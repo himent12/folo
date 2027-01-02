@@ -143,20 +143,14 @@ impl Int8Plan {
     pub fn calibration(&self) -> &Calibration {
         &self.cal
     }
-
     /// Cumulative activation scratch-buffer reuse and allocation counters across completed forwards on this plan.
     pub fn scratch_stats(&self) -> ScratchStats {
         self.stats.lock().map(|g| *g).unwrap_or_default()
     }
-
-    /// Whether this plan has been permanently invalidated.
     #[inline]
     pub(crate) fn is_invalidated(&self) -> bool {
         self.invalidated.load(Ordering::Acquire)
     }
-
-    /// Mark this plan stale after its model's weights were replaced with incompatible ones, immediately releasing
-    /// pooled scratch buffers and cached packed weight handles.
     pub(crate) fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Release);
         if let Ok(mut v) = self.scratch.lock() {

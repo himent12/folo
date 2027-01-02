@@ -125,29 +125,19 @@ fn gather_cpu_f32_into(v: &View<'_>, dst: &mut [f32], op: &'static str) -> CoreR
     if dst.is_empty() {
         return Ok(());
     }
-    match cpu {
-        CpuStorage::F32(src) => {
-            if let Some(range) = v.layout.contiguous_range() {
-                dst.copy_from_slice(&src[range]);
-            } else {
-                copy_strided_to_f32(src, v.layout.dims(), v.layout.strides(), v.layout.offset(), dst, |x| x);
+    let (dims, strides, off) = (v.layout.dims(), v.layout.strides(), v.layout.offset());
+    match (cpu, v.layout.contiguous_range()) {
+        (CpuStorage::F32(src), Some(r)) => dst.copy_from_slice(&src[r]),
+        (CpuStorage::F32(src), None) => copy_strided_to_f32(src, dims, strides, off, dst, |x| x),
+        (CpuStorage::F16(src), Some(r)) => {
+            for (d, &s) in dst.iter_mut().zip(&src[r]) {
+                *d = s.to_f32();
             }
-            Ok(())
         }
-        CpuStorage::F16(src) => {
-            if let Some(range) = v.layout.contiguous_range() {
-                for (d, &s) in dst.iter_mut().zip(&src[range]) {
-                    *d = s.to_f32();
-                }
-            } else {
-                copy_strided_to_f32(src, v.layout.dims(), v.layout.strides(), v.layout.offset(), dst, |x| {
-                    x.to_f32()
-                });
-            }
-            Ok(())
-        }
-        other => Err(CoreError::UnsupportedDType { op, dtype: other.dtype() }),
+        (CpuStorage::F16(src), None) => copy_strided_to_f32(src, dims, strides, off, dst, f16::to_f32),
+        (other, _) => return Err(CoreError::UnsupportedDType { op, dtype: other.dtype() }),
     }
+    Ok(())
 }
 
 /// Either a zero-copy contiguous `F32` view range (verified under per-task locks) or an owned serial
@@ -159,16 +149,11 @@ enum PreparedInput {
 
 impl PreparedInput {
     fn prealloc_scratch(t: &Tensor, elems: usize) -> Option<Vec<f32>> {
-        if t.dtype() == DType::F32 && t.layout().contiguous_range().is_some() {
-            None
-        } else {
-            Some(vec![0.0f32; elems])
-        }
+        (!(t.dtype() == DType::F32 && t.layout().contiguous_range().is_some())).then(|| vec![0.0f32; elems])
     }
 
     fn prepare(v: &View<'_>, scratch: Option<Vec<f32>>, elems: usize, op: &'static str) -> CoreResult<Self> {
-        let cpu = checked_cpu_storage(v, op)?;
-        if matches!(cpu, CpuStorage::F32(_))
+        if matches!(checked_cpu_storage(v, op)?, CpuStorage::F32(_))
             && let Some(range) = v.layout.contiguous_range().filter(|r| r.len() == elems)
         {
             return Ok(Self::Borrowed(range));
@@ -193,18 +178,79 @@ impl PreparedInput {
         gather_cpu_f32_into(v, buf, op)?;
         Ok(buf.as_slice())
     }
+
+    fn resolve<'a>(
+        &'a self,
+        slot: Option<usize>,
+        views: &[View<'a>],
+        op: &'static str,
+    ) -> CoreResult<&'a [f32]> {
+        match self {
+            Self::Owned(v) => Ok(v.as_slice()),
+            Self::Borrowed(r) => {
+                let v = &views[slot.unwrap()];
+                let data = v.storage.as_cpu(op)?.as_f32(op)?;
+                data.get(r.clone()).ok_or_else(|| CoreError::InvalidShape {
+                    op,
+                    shape: v.layout.shape().clone(),
+                    msg: "view exceeds storage bounds".into(),
+                })
+            }
+        }
+    }
+
+    fn owned_slice(&self) -> &[f32] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
 }
 
-fn borrowed_f32_slice<'a>(v: &View<'a>, range: &Range<usize>, op: &'static str) -> CoreResult<&'a [f32]> {
-    let data = v.storage.as_cpu(op)?.as_f32(op)?;
-    data.get(range.clone()).ok_or_else(|| CoreError::InvalidShape {
-        op,
-        shape: v.layout.shape().clone(),
-        msg: "view exceeds storage bounds".into(),
-    })
+fn collect_borrowed<'a, const N: usize>(
+    ts: &[&'a Tensor],
+    preps: &[PreparedInput],
+) -> (Vec<&'a Tensor>, [Option<usize>; N]) {
+    let mut borrowed = Vec::with_capacity(ts.len());
+    let mut slots = [None; N];
+    for (i, &t) in ts.iter().enumerate() {
+        if matches!(preps[i], PreparedInput::Borrowed(_)) {
+            slots[i] = Some(borrowed.len());
+            borrowed.push(t);
+        }
+    }
+    (borrowed, slots)
 }
 
-#[derive(Clone, Copy)]
+fn record_first_err(err: &Mutex<Option<CoreError>>, e: CoreError) {
+    let mut slot = err.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        *slot = Some(e);
+    }
+}
+
+fn opt_chunks(buf: &mut [f32], need: bool, chunk: usize, b: usize) -> Vec<Option<&mut [f32]>> {
+    if need { buf.chunks_mut(chunk).map(Some).collect() } else { (0..b).map(|_| None).collect() }
+}
+
+fn check_gen(t: &Tensor, recorded: u64, op: &'static str) -> CoreResult<()> {
+    let current = t.storage_write_generation();
+    if current != recorded {
+        return Err(CoreError::ModifiedInPlace { op, recorded, current });
+    }
+    Ok(())
+}
+
+fn feat_grad_tensor(df_vec: Vec<f32>, feat_dt: DType, shape: [usize; 4]) -> CoreResult<Tensor> {
+    if feat_dt == DType::F32 {
+        Tensor::from_vec(df_vec, shape)
+    } else {
+        // Serial conversion avoids entering Rayon for large F16 gradients.
+        Tensor::from_vec(df_vec.into_iter().map(f16::from_f32).collect::<Vec<_>>(), shape)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct BilinearTap {
     p00: usize,
     p01: usize,
@@ -270,18 +316,7 @@ fn cpu_sample_9pt_fwd_range(
         let bi = bk / k;
         let ki = bk - bi * k;
         let m0 = bi * m + ki * 9;
-        let mut taps = [BilinearTap {
-            p00: 0,
-            p01: 0,
-            p10: 0,
-            p11: 0,
-            wx0: 0.0,
-            wx1: 0.0,
-            wy0: 0.0,
-            wy1: 0.0,
-            in_x: false,
-            in_y: false,
-        }; 9];
+        let mut taps = [BilinearTap::default(); 9];
         for pi in 0..9 {
             taps[pi] = decode_bilinear_tap(px[m0 + pi], py[m0 + pi], h, w, stride);
         }
@@ -320,18 +355,7 @@ fn cpu_sample_9pt_bwd_batch(
     for ki in 0..k {
         let m0 = ki * 9;
         let grad_q = &grad_b[ki * q_out..(ki + 1) * q_out];
-        let mut taps = [BilinearTap {
-            p00: 0,
-            p01: 0,
-            p10: 0,
-            p11: 0,
-            wx0: 0.0,
-            wx1: 0.0,
-            wy0: 0.0,
-            wy1: 0.0,
-            in_x: false,
-            in_y: false,
-        }; 9];
+        let mut taps = [BilinearTap::default(); 9];
         for pi in 0..9 {
             taps[pi] = decode_bilinear_tap(px_b[m0 + pi], py_b[m0 + pi], h, w, stride);
         }
@@ -422,29 +446,24 @@ pub(super) fn cpu_sample_9pt_fwd(
 
     // Prepare F16 / non-contiguous inputs serially under ONE deduplicated guard and drop all guards
     // before entering Rayon. Contiguous F32 inputs stay zero-copy and are read task-locally.
-    let f_scratch = PreparedInput::prealloc_scratch(feat, feat_elems);
-    let px_scratch = PreparedInput::prealloc_scratch(px, coord_elems);
-    let py_scratch = PreparedInput::prealloc_scratch(py, coord_elems);
-    let (preps, gens) = try_with_views_bounded(OP, &[feat, px, py], |views| {
-        let gens =
-            [feat.storage_write_generation(), px.storage_write_generation(), py.storage_write_generation()];
-        let p0 = PreparedInput::prepare(&views[0], f_scratch, feat_elems, OP)?;
-        let p1 = PreparedInput::prepare(&views[1], px_scratch, coord_elems, OP)?;
-        let p2 = PreparedInput::prepare(&views[2], py_scratch, coord_elems, OP)?;
-        Ok(([p0, p1, p2], gens))
+    let all_ts = [feat, px, py];
+    let elems = [feat_elems, coord_elems, coord_elems];
+    let scratches = [0, 1, 2].map(|i| PreparedInput::prealloc_scratch(all_ts[i], elems[i]));
+    let (preps, gens) = try_with_views_bounded(OP, &all_ts, |views| {
+        let gens = all_ts.map(Tensor::storage_write_generation);
+        let [s0, s1, s2] = scratches;
+        Ok((
+            [
+                PreparedInput::prepare(&views[0], s0, feat_elems, OP)?,
+                PreparedInput::prepare(&views[1], s1, coord_elems, OP)?,
+                PreparedInput::prepare(&views[2], s2, coord_elems, OP)?,
+            ],
+            gens,
+        ))
     })?;
 
-    let all_ts = [feat, px, py];
-    let mut borrowed_ts: Vec<&Tensor> = Vec::with_capacity(3);
-    let mut borrowed_gens: Vec<u64> = Vec::with_capacity(3);
-    let mut borrowed_slot: [Option<usize>; 3] = [None; 3];
-    for i in 0..3 {
-        if matches!(preps[i], PreparedInput::Borrowed(_)) {
-            borrowed_slot[i] = Some(borrowed_ts.len());
-            borrowed_ts.push(all_ts[i]);
-            borrowed_gens.push(gens[i]);
-        }
-    }
+    let (borrowed_ts, borrowed_slot) = collect_borrowed::<3>(&all_ts, &preps);
+    let borrowed_gens: Vec<u64> = (0..3).filter(|&i| borrowed_slot[i].is_some()).map(|i| gens[i]).collect();
 
     let target_tasks = (rayon::current_num_threads().max(1) * 2).min(total_q);
     let min_q = (16_384 / q_out.max(1)).max(1);
@@ -458,38 +477,33 @@ pub(super) fn cpu_sample_9pt_fwd(
         }
         let bk0 = ti * q_per_task;
         if borrowed_ts.is_empty() {
-            let PreparedInput::Owned(ref fs) = preps[0] else { unreachable!() };
-            let PreparedInput::Owned(ref pxs) = preps[1] else { unreachable!() };
-            let PreparedInput::Owned(ref pys) = preps[2] else { unreachable!() };
-            cpu_sample_9pt_fwd_range(fs, pxs, pys, [d_s, h_l, w_l], k, stride_f, bk0, out_chunk);
+            cpu_sample_9pt_fwd_range(
+                preps[0].owned_slice(),
+                preps[1].owned_slice(),
+                preps[2].owned_slice(),
+                [d_s, h_l, w_l],
+                k,
+                stride_f,
+                bk0,
+                out_chunk,
+            );
             return;
         }
         let done = Tensor::try_with_views(&borrowed_ts, |views| {
-            for (bi, t) in borrowed_ts.iter().enumerate() {
-                if t.storage_write_generation() != borrowed_gens[bi] {
-                    return false;
+            if borrowed_ts.iter().zip(&borrowed_gens).any(|(t, &g)| t.storage_write_generation() != g) {
+                return false;
+            }
+            let r = |i: usize| preps[i].resolve(borrowed_slot[i], views, OP);
+            match (r(0), r(1), r(2)) {
+                (Ok(fs), Ok(pxs), Ok(pys)) => {
+                    cpu_sample_9pt_fwd_range(fs, pxs, pys, [d_s, h_l, w_l], k, stride_f, bk0, out_chunk);
+                    true
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    record_first_err(&err, e);
+                    false
                 }
             }
-            let resolve = |i: usize| -> CoreResult<&[f32]> {
-                match &preps[i] {
-                    PreparedInput::Owned(v) => Ok(v.as_slice()),
-                    PreparedInput::Borrowed(r) => {
-                        borrowed_f32_slice(&views[borrowed_slot[i].unwrap()], r, OP)
-                    }
-                }
-            };
-            let (fs, pxs, pys) = match (resolve(0), resolve(1), resolve(2)) {
-                (Ok(f), Ok(pxs), Ok(pys)) => (f, pxs, pys),
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                    let mut slot = err.lock().unwrap_or_else(|p| p.into_inner());
-                    if slot.is_none() {
-                        *slot = Some(e);
-                    }
-                    return false;
-                }
-            };
-            cpu_sample_9pt_fwd_range(fs, pxs, pys, [d_s, h_l, w_l], k, stride_f, bk0, out_chunk);
-            true
         })
         .unwrap_or(false);
         if !done {
@@ -500,13 +514,12 @@ pub(super) fn cpu_sample_9pt_fwd(
     if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(e);
     }
-    let gens_ok =
-        borrowed_ts.iter().enumerate().all(|(i, t)| t.storage_write_generation() == borrowed_gens[i]);
+    let gens_ok = borrowed_ts.iter().zip(&borrowed_gens).all(|(t, &g)| t.storage_write_generation() == g);
     if ok.load(Ordering::Acquire) && gens_ok {
         Ok((out_vec, gens))
     } else {
-        let final_gens = run_serial(&mut out_vec)?;
-        Ok((out_vec, final_gens))
+        let g = run_serial(&mut out_vec)?;
+        Ok((out_vec, g))
     }
 }
 
@@ -529,24 +542,13 @@ pub(super) fn cpu_sample_9pt_bwd(
     feat_dt: DType,
     [need_feat, need_px, need_py]: [bool; 3],
 ) -> CoreResult<Vec<Option<Tensor>>> {
-    let hw = h_l * w_l;
-    let m = k * 9;
-    let q_out = 9 * d_s;
+    let (hw, m, q_out) = (h_l * w_l, k * 9, 9 * d_s);
 
     let check_saved_gens = || -> CoreResult<()> {
-        let cur_px = px_saved.storage_write_generation();
-        if cur_px != px_gen {
-            return Err(CoreError::ModifiedInPlace { op: op_node, recorded: px_gen, current: cur_px });
-        }
-        let cur_py = py_saved.storage_write_generation();
-        if cur_py != py_gen {
-            return Err(CoreError::ModifiedInPlace { op: op_node, recorded: py_gen, current: cur_py });
-        }
+        check_gen(px_saved, px_gen, op_node)?;
+        check_gen(py_saved, py_gen, op_node)?;
         if let Some(fs) = feat_saved {
-            let cur_f = fs.storage_write_generation();
-            if cur_f != feat_gen {
-                return Err(CoreError::ModifiedInPlace { op: op_node, recorded: feat_gen, current: cur_f });
-            }
+            check_gen(fs, feat_gen, op_node)?;
         }
         Ok(())
     };
@@ -556,13 +558,7 @@ pub(super) fn cpu_sample_9pt_bwd(
         // Use `vec![0.0; n]` + `Tensor::from_vec` instead of `Tensor::zeros` so `alloc_filled`
         // cannot enter Rayon `par_chunks_mut` inside core autograd's `no_grad` guard.
         let df = need_feat
-            .then(|| {
-                if feat_dt == DType::F32 {
-                    Tensor::from_vec(vec![0.0f32; feat_elems], [b, d_s, h_l, w_l])
-                } else {
-                    Tensor::from_vec(vec![f16::from_f32(0.0); feat_elems], [b, d_s, h_l, w_l])
-                }
-            })
+            .then(|| feat_grad_tensor(vec![0.0f32; feat_elems], feat_dt, [b, d_s, h_l, w_l]))
             .transpose()?;
         let dpx = need_px.then(|| Tensor::from_vec(vec![0.0f32; coord_elems], [b, m])).transpose()?;
         let dpy = need_py.then(|| Tensor::from_vec(vec![0.0f32; coord_elems], [b, m])).transpose()?;
@@ -572,16 +568,35 @@ pub(super) fn cpu_sample_9pt_bwd(
     let mut df_vec = if need_feat { vec![0.0f32; feat_elems] } else { Vec::new() };
     let mut dpx_vec = if need_px { vec![0.0f32; coord_elems] } else { Vec::new() };
     let mut dpy_vec = if need_py { vec![0.0f32; coord_elems] } else { Vec::new() };
-    let batch_feat = d_s * hw;
-    let batch_grad = k * q_out;
+    let (batch_feat, batch_grad) = (d_s * hw, k * q_out);
 
     let mut lock_list: Vec<&Tensor> = Vec::with_capacity(4);
-    lock_list.push(px_saved);
-    lock_list.push(py_saved);
-    lock_list.push(g);
+    lock_list.extend([px_saved, py_saved, g]);
     if let Some(f_t) = feat_saved {
         lock_list.push(f_t);
     }
+
+    let run_batch = |bi: usize,
+                     pxs: &[f32],
+                     pys: &[f32],
+                     gs: &[f32],
+                     fs: Option<&[f32]>,
+                     dfc: Option<&mut [f32]>,
+                     dpxc: Option<&mut [f32]>,
+                     dpyc: Option<&mut [f32]>| {
+        cpu_sample_9pt_bwd_batch(
+            fs.map(|s| &s[bi * batch_feat..(bi + 1) * batch_feat]),
+            &pxs[bi * m..(bi + 1) * m],
+            &pys[bi * m..(bi + 1) * m],
+            &gs[bi * batch_grad..(bi + 1) * batch_grad],
+            dfc,
+            dpxc,
+            dpyc,
+            [d_s, h_l, w_l],
+            k,
+            stride_f,
+        );
+    };
 
     let run_bwd_serial = |df_v: &mut [f32], dpx_v: &mut [f32], dpy_v: &mut [f32]| -> CoreResult<()> {
         let mut px_tmp = PreparedInput::prealloc_scratch(px_saved, coord_elems);
@@ -597,20 +612,15 @@ pub(super) fn cpu_sample_9pt_bwd(
                 .map(|_| PreparedInput::as_serial_slice(&views[3], &mut f_tmp, feat_elems, op_bwd))
                 .transpose()?;
             for bi in 0..b {
-                let dfc = need_feat.then(|| &mut df_v[bi * batch_feat..(bi + 1) * batch_feat]);
-                let dpxc = need_px.then(|| &mut dpx_v[bi * m..(bi + 1) * m]);
-                let dpyc = need_py.then(|| &mut dpy_v[bi * m..(bi + 1) * m]);
-                cpu_sample_9pt_bwd_batch(
-                    fs.map(|s| &s[bi * batch_feat..(bi + 1) * batch_feat]),
-                    &pxs[bi * m..(bi + 1) * m],
-                    &pys[bi * m..(bi + 1) * m],
-                    &gs[bi * batch_grad..(bi + 1) * batch_grad],
-                    dfc,
-                    dpxc,
-                    dpyc,
-                    [d_s, h_l, w_l],
-                    k,
-                    stride_f,
+                run_batch(
+                    bi,
+                    pxs,
+                    pys,
+                    gs,
+                    fs,
+                    need_feat.then(|| &mut df_v[bi * batch_feat..(bi + 1) * batch_feat]),
+                    need_px.then(|| &mut dpx_v[bi * m..(bi + 1) * m]),
+                    need_py.then(|| &mut dpy_v[bi * m..(bi + 1) * m]),
                 );
             }
             Ok(())
@@ -642,113 +652,56 @@ pub(super) fn cpu_sample_9pt_bwd(
             Ok((ps, g_gen))
         })?;
 
-        let mut borrowed_ts: Vec<&Tensor> = Vec::with_capacity(4);
-        let mut borrowed_slot: [Option<usize>; 4] = [None; 4];
-        for i in 0..lock_list.len() {
-            if matches!(preps[i], PreparedInput::Borrowed(_)) {
-                borrowed_slot[i] = Some(borrowed_ts.len());
-                borrowed_ts.push(lock_list[i]);
-            }
-        }
+        let (borrowed_ts, borrowed_slot) = collect_borrowed::<4>(&lock_list, &preps);
         let g_borrowed = borrowed_slot[2].is_some();
-
         let ok = AtomicBool::new(true);
         let err: Mutex<Option<CoreError>> = Mutex::new(None);
         {
-            let df_chunks: Vec<Option<&mut [f32]>> = if need_feat {
-                df_vec.chunks_mut(batch_feat).map(Some).collect()
-            } else {
-                (0..b).map(|_| None).collect()
-            };
-            let dpx_chunks: Vec<Option<&mut [f32]>> = if need_px {
-                dpx_vec.chunks_mut(m).map(Some).collect()
-            } else {
-                (0..b).map(|_| None).collect()
-            };
-            let dpy_chunks: Vec<Option<&mut [f32]>> = if need_py {
-                dpy_vec.chunks_mut(m).map(Some).collect()
-            } else {
-                (0..b).map(|_| None).collect()
-            };
+            let df_chunks = opt_chunks(&mut df_vec, need_feat, batch_feat, b);
+            let dpx_chunks = opt_chunks(&mut dpx_vec, need_px, m, b);
+            let dpy_chunks = opt_chunks(&mut dpy_vec, need_py, m, b);
             df_chunks.into_par_iter().zip(dpx_chunks).zip(dpy_chunks).enumerate().for_each(
                 |(bi, ((dfc, dpxc), dpyc))| {
                     if !ok.load(Ordering::Relaxed) {
                         return;
                     }
-                    let record_err = |e: CoreError| {
-                        let mut slot = err.lock().unwrap_or_else(|p| p.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(e);
-                        }
-                    };
                     if borrowed_ts.is_empty() {
                         if let Err(e) = check_saved_gens() {
-                            record_err(e);
+                            record_first_err(&err, e);
                             ok.store(false, Ordering::Relaxed);
                             return;
                         }
-                        let PreparedInput::Owned(ref pxs) = preps[0] else { unreachable!() };
-                        let PreparedInput::Owned(ref pys) = preps[1] else { unreachable!() };
-                        let PreparedInput::Owned(ref gs) = preps[2] else { unreachable!() };
-                        let fs = feat_saved.map(|_| match &preps[3] {
-                            PreparedInput::Owned(v) => v.as_slice(),
-                            PreparedInput::Borrowed(_) => unreachable!(),
-                        });
-                        cpu_sample_9pt_bwd_batch(
-                            fs.map(|s| &s[bi * batch_feat..(bi + 1) * batch_feat]),
-                            &pxs[bi * m..(bi + 1) * m],
-                            &pys[bi * m..(bi + 1) * m],
-                            &gs[bi * batch_grad..(bi + 1) * batch_grad],
+                        run_batch(
+                            bi,
+                            preps[0].owned_slice(),
+                            preps[1].owned_slice(),
+                            preps[2].owned_slice(),
+                            feat_saved.map(|_| preps[3].owned_slice()),
                             dfc,
                             dpxc,
                             dpyc,
-                            [d_s, h_l, w_l],
-                            k,
-                            stride_f,
                         );
                         return;
                     }
                     let done = Tensor::try_with_views(&borrowed_ts, |views| {
                         if let Err(e) = check_saved_gens() {
-                            record_err(e);
+                            record_first_err(&err, e);
                             return false;
                         }
                         if g_borrowed && g.storage_write_generation() != g_gen {
                             return false;
                         }
-                        let resolve = |i: usize| -> CoreResult<&[f32]> {
-                            match &preps[i] {
-                                PreparedInput::Owned(v) => Ok(v.as_slice()),
-                                PreparedInput::Borrowed(r) => {
-                                    borrowed_f32_slice(&views[borrowed_slot[i].unwrap()], r, op_bwd)
-                                }
+                        let r = |i: usize| preps[i].resolve(borrowed_slot[i], views, op_bwd);
+                        match (r(0), r(1), r(2), feat_saved.map(|_| r(3)).transpose()) {
+                            (Ok(px), Ok(py), Ok(gv), Ok(fv)) => {
+                                run_batch(bi, px, py, gv, fv, dfc, dpxc, dpyc);
+                                true
                             }
-                        };
-                        let (pxs, pys, gs, fs) = match (
-                            resolve(0),
-                            resolve(1),
-                            resolve(2),
-                            feat_saved.map(|_| resolve(3)).transpose(),
-                        ) {
-                            (Ok(px), Ok(py), Ok(gv), Ok(fv)) => (px, py, gv, fv),
                             (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
-                                record_err(e);
-                                return false;
+                                record_first_err(&err, e);
+                                false
                             }
-                        };
-                        cpu_sample_9pt_bwd_batch(
-                            fs.map(|s| &s[bi * batch_feat..(bi + 1) * batch_feat]),
-                            &pxs[bi * m..(bi + 1) * m],
-                            &pys[bi * m..(bi + 1) * m],
-                            &gs[bi * batch_grad..(bi + 1) * batch_grad],
-                            dfc,
-                            dpxc,
-                            dpyc,
-                            [d_s, h_l, w_l],
-                            k,
-                            stride_f,
-                        );
-                        true
+                        }
                     })
                     .unwrap_or(false);
                     if !done {
@@ -763,8 +716,6 @@ pub(super) fn cpu_sample_9pt_bwd(
         check_saved_gens()?;
         let g_ok = !g_borrowed || g.storage_write_generation() == g_gen;
         if !(ok.load(Ordering::Acquire) && g_ok) {
-            // Upstream-only mutation or transient contention while saved inputs remain intact:
-            // zero accumulated buffers before tear-free serial fallback so partial batches never double-count.
             df_vec.fill(0.0);
             dpx_vec.fill(0.0);
             dpy_vec.fill(0.0);
@@ -774,17 +725,7 @@ pub(super) fn cpu_sample_9pt_bwd(
         run_bwd_serial(&mut df_vec, &mut dpx_vec, &mut dpy_vec)?;
     }
 
-    let d_feat = need_feat
-        .then(|| {
-            if feat_dt == DType::F32 {
-                Tensor::from_vec(df_vec, [b, d_s, h_l, w_l])
-            } else {
-                // Serial conversion avoids entering Rayon for large F16 gradients.
-                let df16: Vec<f16> = df_vec.into_iter().map(f16::from_f32).collect();
-                Tensor::from_vec(df16, [b, d_s, h_l, w_l])
-            }
-        })
-        .transpose()?;
+    let d_feat = need_feat.then(|| feat_grad_tensor(df_vec, feat_dt, [b, d_s, h_l, w_l])).transpose()?;
     let d_px = need_px.then(|| Tensor::from_vec(dpx_vec, [b, m])).transpose()?;
     let d_py = need_py.then(|| Tensor::from_vec(dpy_vec, [b, m])).transpose()?;
     Ok(vec![d_feat, d_px, d_py])

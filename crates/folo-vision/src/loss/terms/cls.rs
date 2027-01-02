@@ -40,9 +40,7 @@ fn sigmoid_fast(x: f32) -> f32 {
 
 #[inline(always)]
 fn fold_xs(s: &mut f32, xs: &[f32], f: impl Fn(f32) -> f32) {
-    for &x in xs {
-        *s += f(x);
-    }
+    xs.iter().for_each(|&x| *s += f(x));
 }
 #[inline(always)]
 fn map_xs(out: &mut [f32], xs: &[f32], g: f32, f: impl Fn(f32) -> f32) {
@@ -59,14 +57,11 @@ fn focal_neg_loss_with(s: &mut f32, xs: &[f32], scale: f32, pow: impl Fn(f32) ->
 
 #[inline]
 fn focal_neg_loss_add(s: &mut f32, xs: &[f32], scale: f32, gamma: f32) {
-    if gamma == 0.0 {
-        fold_xs(s, xs, |x| scale * softplus(x));
-    } else if gamma == 2.0 {
-        focal_neg_loss_with(s, xs, scale, |p| p * p);
-    } else if gamma == 1.0 {
-        focal_neg_loss_with(s, xs, scale, |p| p);
-    } else {
-        focal_neg_loss_with(s, xs, scale, |p| p.powf(gamma));
+    match gamma {
+        0.0 => fold_xs(s, xs, |x| scale * softplus(x)),
+        2.0 => focal_neg_loss_with(s, xs, scale, |p| p * p),
+        1.0 => focal_neg_loss_with(s, xs, scale, |p| p),
+        _ => focal_neg_loss_with(s, xs, scale, |p| p.powf(gamma)),
     }
 }
 
@@ -87,14 +82,11 @@ fn focal_neg_grad_with(
 
 #[inline]
 fn focal_neg_grad_slice(out: &mut [f32], xs: &[f32], g: f32, scale: f32, gamma: f32) {
-    if gamma == 0.0 {
-        map_xs(out, xs, g, |x| scale * sigmoid_fast(x));
-    } else if gamma == 2.0 {
-        focal_neg_grad_with(out, xs, g, scale, gamma, |p| p * p);
-    } else if gamma == 1.0 {
-        focal_neg_grad_with(out, xs, g, scale, gamma, |p| p);
-    } else {
-        focal_neg_grad_with(out, xs, g, scale, gamma, |p| p.powf(gamma));
+    match gamma {
+        0.0 => map_xs(out, xs, g, |x| scale * sigmoid_fast(x)),
+        2.0 => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p * p),
+        1.0 => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p),
+        _ => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p.powf(gamma)),
     }
 }
 
@@ -297,14 +289,11 @@ pub(crate) fn cls_loss_sum(
         ClsLossKind::Qfl => (1.0f32, cfg.qfl_beta, true),
     };
     let neg_comp = |x: &Tensor| -> Result<Tensor> {
-        let base = if neg_gm == 2.0 {
-            x.sigmoid()?.square()?.mul(&x.softplus()?)?
-        } else if neg_gm == 1.0 {
-            x.sigmoid()?.mul(&x.softplus()?)?
-        } else if neg_gm > 0.0 {
-            x.neg()?.softplus()?.mul_scalar(-neg_gm)?.exp()?.mul(&x.softplus()?)?
-        } else {
-            x.softplus()?
+        let base = match neg_gm {
+            2.0 => x.sigmoid()?.square()?.mul(&x.softplus()?)?,
+            1.0 => x.sigmoid()?.mul(&x.softplus()?)?,
+            g if g > 0.0 => x.neg()?.softplus()?.mul_scalar(-g)?.exp()?.mul(&x.softplus()?)?,
+            _ => x.softplus()?,
         };
         if neg_sc == 1.0 { Ok(base) } else { base.mul_scalar(neg_sc) }
     };
@@ -352,12 +341,10 @@ pub(crate) fn cls_loss_sum(
         ClsLossKind::Qfl if cfg.qfl_beta == 0.0 => bce_fg,
         ClsLossKind::Qfl => {
             let d = x_fg.sigmoid()?.sub(&t_pos)?;
-            let w = if cfg.qfl_beta == 2.0 {
-                d.square()?
-            } else if cfg.qfl_beta == 1.0 {
-                d.abs()?
-            } else {
-                d.abs()?.powf(cfg.qfl_beta)?
+            let w = match cfg.qfl_beta {
+                2.0 => d.square()?,
+                1.0 => d.abs()?,
+                b => d.abs()?.powf(b)?,
             };
             w.mul(&bce_fg)?
         }

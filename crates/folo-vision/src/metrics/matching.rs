@@ -198,7 +198,7 @@ pub(super) fn eval_one_image(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn match_class_into(
+fn match_class_into<S: EvalSink>(
     cfg: &EvalConfig,
     thresholds: &[f64; NUM_IOU_THRESHOLDS],
     preds: &[Detection],
@@ -210,7 +210,7 @@ fn match_class_into(
     g1: usize,
     class: usize,
     s: &mut EvalScratch,
-    sink: &mut impl EvalSink,
+    sink: &mut S,
 ) {
     let (np, ng, n_reg, coco) = (p1 - p0, g1 - g0, g_reg - g0, cfg.coco_compatible);
     let all_bits = (1u16 << NUM_IOU_THRESHOLDS) - 1;
@@ -218,15 +218,33 @@ fn match_class_into(
         return;
     }
     sink.reserve_dets(class, np);
-    if ng == 0 {
+    let push_unmatched = |sink: &mut S| {
         for &(_, pi) in &s.pred_order[p0..p1] {
             let p = &preds[pi as usize];
             let ig = if coco && outside_coco_area(&p.bbox) { all_bits } else { 0 };
             sink.push_det(class, DetRecord { score: p.score, tp: 0, ig });
         }
-        return;
+    };
+    if ng == 0 {
+        return push_unmatched(sink);
     }
     let thr0 = thresholds[0];
+    let finish_pred = |p: &Detection, overlaps: &[(usize, f64)], matched_at: &mut [u16], sink: &mut S| {
+        let (tp, mut ig) = match overlaps {
+            [] => (0, 0),
+            &[(g, v)] => {
+                let eligible = (1u16 << thresholds.partition_point(|&t| t <= v)) - 1;
+                let claims = eligible & !matched_at[g];
+                matched_at[g] |= claims;
+                if g < n_reg { (claims, 0) } else { (0, claims) }
+            }
+            overlaps => match_multiple(overlaps, matched_at, n_reg, thresholds),
+        };
+        if coco && outside_coco_area(&p.bbox) {
+            ig |= !tp & all_bits;
+        }
+        sink.push_det(class, DetRecord { score: p.score, tp, ig });
+    };
     // Fast path for the common 1-truth or 1-pred class: avoid building `gt_cache` and use direct
     // `f32` AABB early-reject before `iou_f64`.
     if ng == 1 || np == 1 {
@@ -244,20 +262,7 @@ fn match_class_into(
                     }
                 }
             }
-            let (tp, mut ig) = match s.overlaps.as_slice() {
-                [] => (0, 0),
-                &[(g, v)] => {
-                    let eligible = (1u16 << thresholds.partition_point(|&t| t <= v)) - 1;
-                    let claims = eligible & !s.matched_at[g];
-                    s.matched_at[g] |= claims;
-                    if g < n_reg { (claims, 0) } else { (0, claims) }
-                }
-                overlaps => match_multiple(overlaps, &mut s.matched_at, n_reg, thresholds),
-            };
-            if coco && outside_coco_area(pb) {
-                ig |= !tp & all_bits;
-            }
-            sink.push_det(class, DetRecord { score: p.score, tp, ig });
+            finish_pred(p, &s.overlaps, &mut s.matched_at, sink);
         }
         return;
     }
@@ -270,12 +275,7 @@ fn match_class_into(
         }
     }
     if s.gt_cache.is_empty() {
-        for &(_, pi) in &s.pred_order[p0..p1] {
-            let p = &preds[pi as usize];
-            let ig = if coco && outside_coco_area(&p.bbox) { all_bits } else { 0 };
-            sink.push_det(class, DetRecord { score: p.score, tp: 0, ig });
-        }
-        return;
+        return push_unmatched(sink);
     }
     // Walk detections in score order, with an independent claim bit per IoU threshold.
     // Most rows have zero or one possible match, even in densely labelled images.
@@ -303,20 +303,7 @@ fn match_class_into(
                 }
             }
         }
-        let (tp, mut ig) = match s.overlaps.as_slice() {
-            [] => (0, 0),
-            &[(g, v)] => {
-                let eligible = (1u16 << thresholds.partition_point(|&t| t <= v)) - 1;
-                let claims = eligible & !s.matched_at[g];
-                s.matched_at[g] |= claims;
-                if g < n_reg { (claims, 0) } else { (0, claims) }
-            }
-            overlaps => match_multiple(overlaps, &mut s.matched_at, n_reg, thresholds),
-        };
-        if coco && outside_coco_area(pb) {
-            ig |= !tp & all_bits;
-        }
-        sink.push_det(class, DetRecord { score: p.score, tp, ig });
+        finish_pred(p, &s.overlaps, &mut s.matched_at, sink);
     }
 }
 

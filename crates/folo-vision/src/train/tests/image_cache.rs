@@ -138,7 +138,7 @@ fn assert_same_model(cfg: TrainConfig, workers: usize, sizes: &[[usize; 2]], cac
     // On a drive that is almost full the cache stores nothing, and the runs still agree.
     let roomy = free_space(&dir).is_none_or(|free| free > DISK_CACHE_SPARE + (1 << 30));
     let data = few(&data(&dir), IMAGES);
-    let t = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
+    let t = new_tr(cfg.clone(), data.clone());
     let shapes = [0, 1].into_iter().flat_map(|e| t.loader.epoch(e)).map(|batch| batch.unwrap().shape);
     assert_eq!(Vec::from_iter(shapes.map(|[_, _, h, w]| [h, w]).collect::<BTreeSet<_>>()), sizes);
 
@@ -186,62 +186,47 @@ fn assert_same_model(cfg: TrainConfig, workers: usize, sizes: &[[usize; 2]], cac
 }
 
 #[test]
-fn a_run_with_the_disk_cache_trains_the_same_model() {
-    let cfg = TrainConfig { batch: 4, nbs: 4, ..cfg() };
-    assert_same_model(cfg, 1, &[[64, 64]], &[("empty", 0, 0..=0), ("partial", 2, 2..=2)]);
-}
-
-#[test]
-fn workers_that_fill_the_disk_cache_together_train_the_same_model() {
-    // One may have stored any number of images before the other logs what is there.
+fn disk_cache_modes_train_the_same_model() {
+    assert_same_model(
+        TrainConfig { batch: 4, nbs: 4, ..cfg() },
+        1,
+        &[[64, 64]],
+        &[("empty", 0, 0..=0), ("partial", 2, 2..=2)],
+    );
     assert_same_model(cfg(), 2, &[[64, 64]], &[("cache", 0, 0..=IMAGES)]);
-}
-
-#[test]
-fn workers_that_share_a_full_disk_cache_train_the_same_model() {
     assert_same_model(cfg(), 2, &[[64, 64]], &[("cache", IMAGES, IMAGES..=IMAGES)]);
+    assert_same_model(
+        TrainConfig { rect_train: true, imgsz: 96, seed: 4, ..cfg() },
+        1,
+        &[[64, 96], [96, 64], [96, 96]],
+        &[("cache", IMAGES, IMAGES..=IMAGES)],
+    );
+    assert_same_model(
+        TrainConfig { multi_scale: 0.5, batch: 4, nbs: 4, ..cfg() },
+        1,
+        &[[64, 64], [96, 96]],
+        &[("cache", IMAGES, 0..=0)],
+    );
 }
 
 #[test]
-fn rectangles_from_the_disk_cache_train_the_same_model() {
-    // A batch is at least 64 px wide and high, so at 64 px all would be squares. The seed is one that gives all shapes.
-    let cfg = TrainConfig { rect_train: true, imgsz: 96, seed: 4, ..cfg() };
-    assert_same_model(cfg, 1, &[[64, 96], [96, 64], [96, 96]], &[("cache", IMAGES, IMAGES..=IMAGES)]);
-}
-
-#[test]
-fn several_scales_from_the_disk_cache_train_the_same_model() {
-    let cfg = TrainConfig { multi_scale: 0.5, batch: 4, nbs: 4, ..cfg() };
-    // The images that are put there are shrunk to 64 px, so they are of no use.
-    assert_same_model(cfg, 1, &[[64, 64], [96, 96]], &[("cache", IMAGES, 0..=0)]);
-}
-
-#[test]
-fn a_cache_that_cannot_work_is_reported() {
-    let dir = TestDir::new("train-disk-cache-refused");
+fn disk_cache_errors_and_unwritable_dirs_are_reported_once() {
+    let dir = TestDir::new("train-disk-cache-err");
     let data = data(&dir);
     let new = |cache_dir| {
         let opts = TrainOptions { cache: CacheMode::Disk, cache_dir, ..TrainOptions::default() };
         Trainer::new(cfg(), data.clone(), opts).err().expect("an error").to_string()
     };
-    assert!(new(None).contains("cache_dir"));
-    assert!(new(Some(dir.join("train-0.png"))).contains("train-0.png"));
-
+    assert!(new(None).contains("cache_dir") && new(Some(dir.join("train-0.png"))).contains("train-0.png"));
     let memory = synthetic_data(8, &["circle", "square"], 4, 0.25);
     let (_, logs) = run(TrainConfig { epochs: 1, ..cfg() }, &memory, Some(&dir.join("cache")), 1);
-    assert_eq!(logs[0].0, LogLevel::Warn);
-    assert!(logs[0].1.ends_with("keeps none of the training images: they are not files"), "{logs:?}");
-}
-
-#[test]
-fn images_that_cannot_be_written_are_reported_once() {
-    let dir = TestDir::new("train-disk-cache-gone");
-    let data = data(&dir);
+    assert!(
+        logs[0].0 == LogLevel::Warn
+            && logs[0].1.ends_with("keeps none of the training images: they are not files")
+    );
     for workers in [1, 2] {
         let cache = dir.join(format!("cache-{workers}"));
-        let cfg = TrainConfig { epochs: 1, ..cfg() };
-        // Not at the first log line: by then another worker may have stored images.
-        let (_, logs) = run_with(cfg, &data, Some(&cache), workers, |_| {
+        let (_, logs) = run_with(TrainConfig { epochs: 1, ..cfg() }, &data, Some(&cache), workers, |_| {
             std::fs::remove_dir(&cache).unwrap();
             None
         });

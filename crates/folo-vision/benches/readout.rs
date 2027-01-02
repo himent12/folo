@@ -1,30 +1,22 @@
-//! Single-pass readout after the forward pass: fused SEBF + DFL-Rank, then RGB Box-Edges.
-//! Run with `cargo bench -p folo-vision --bench readout`. Every row prints a digest of its output bits,
-//! so two builds can be compared for parity as well as time.
-//!
-//! `FOLO_BENCH_ROUNDS` sets the samples per row (default 41) and `FOLO_BENCH_ONLY=edges` keeps the rows whose
-//! printed name contains that text. `RAYON_NUM_THREADS=1` times one core.
-//!
-//! Set `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES` to add `Predictor` rows at batch 1, 8 and 24 with the Balanced
-//! post-processing, and `FOLO_BENCH_GPU=1` to run those on the GPU instead. Every batch size goes through the same
-//! first 24 images of the folder. The rounds are rounded up so that each image is timed equally often.
+//! Single-pass readout bench: fused SEBF + DFL-Rank and RGB Box-Edges (`cargo bench -p folo-vision --bench readout`).
+//! Env: `FOLO_BENCH_ROUNDS`, `FOLO_BENCH_ONLY`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_GPU=1`.
 
 mod common;
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::hint::black_box;
 use std::time::Instant;
 
 use common::{
-    detections::{Rng, bbox, det_bits, jitter},
-    env, env_flag, env_str, env_weights_images, load_images, stats_f64, synth_image,
+    detections::{Rng, bbox, jitter},
+    dets_digest, env, env_flag, env_str, env_weights_images, load_images, sebf_rank_cfg, stats_f64,
+    synth_image,
 };
 use folo_core::Device;
 use folo_data::{Image, Letterbox};
 use folo_vision::edges::{refine_image_boxes, refine_planar_f32_boxes};
 use folo_vision::fusion::{BoxFusion, LoadedRankTable, RankTable, ScoreRule};
 use folo_vision::nms::{DflInputs, non_max_suppression_with_inputs};
-use folo_vision::predict::{Precision, PredictConfig, Predictor};
+use folo_vision::predict::{Precision, Predictor};
 use folo_vision::{Detection, NmsConfig, Xyxy};
 use rayon::prelude::*;
 
@@ -35,32 +27,23 @@ fn selected(name: &str) -> bool {
     name.contains(&env_str("FOLO_BENCH_ONLY", ""))
 }
 
-/// Median and minimum microseconds per call. Fast rows repeat inside a sample to stay above timer noise.
 fn row(name: &str, rounds: usize, mut run: impl FnMut() -> Vec<Vec<Detection>>) {
     if !selected(name) {
         return;
     }
-    let mut digest = DefaultHasher::new();
-    run().iter().for_each(|image| det_bits(image).hash(&mut digest));
+    let digest = dets_digest(&run());
     let start = Instant::now();
     black_box(run());
     let repeats = (400e-6 / start.elapsed().as_secs_f64().max(1e-9)).clamp(1., 200.) as usize;
     let mut times: Vec<f64> = (0..rounds)
         .map(|_| {
             let start = Instant::now();
-            for _ in 0..repeats {
-                black_box(run());
-            }
+            (0..repeats).for_each(|_| drop(black_box(run())));
             start.elapsed().as_secs_f64() * 1e6 / repeats as f64
         })
         .collect();
     let s = stats_f64(&mut times);
-    println!(
-        "{name:<46} median {:>9.2} us   min {:>9.2} us   bits {:016x}",
-        s.median,
-        s.min,
-        digest.finish()
-    );
+    println!("{name:<46} median {:>9.2} us   min {:>9.2} us   bits {digest:016x}", s.median, s.min);
 }
 
 fn main() {
@@ -86,12 +69,10 @@ fn boxes(rng: &mut Rng, lb: &Letterbox, n: usize) -> Vec<Detection> {
         .collect()
 }
 
-/// RGB refinement from the CPU network input and, as after GPU inference, from the decoded image.
 fn edges(rounds: usize) {
     let mut rng = Rng::new(74123);
     for (w, h) in [(SIZE, SIZE), (1280, 720)] {
-        let image = synth_image(w, h, 7);
-        let lb = Letterbox::compute(w, h, SIZE, SIZE, &Default::default());
+        let (image, lb) = (synth_image(w, h, 7), Letterbox::compute(w, h, SIZE, SIZE, &Default::default()));
         let mut planar = vec![0f32; 3 * (SIZE * SIZE) as usize];
         lb.apply_planar_f32(&image, folo_data::PAD_VALUE, 1.0 / 255.0, &mut planar);
         for n in [1, 8, 32, 300] {
@@ -110,7 +91,6 @@ fn edges(rounds: usize) {
     }
 }
 
-/// Decoded anchors of one image: five overlapping proposals per object with their DFL statistics.
 struct Scene {
     boxes: Vec<Xyxy>,
     scores: Vec<f32>,
@@ -122,8 +102,7 @@ struct Scene {
 
 impl Scene {
     fn new(objects: usize, seed: u64) -> Self {
-        let mut rng = Rng::new(seed);
-        let n = objects * 5;
+        let (mut rng, n) = (Rng::new(seed), objects * 5);
         let mut s = Scene {
             boxes: Vec::with_capacity(n),
             scores: vec![0.; n * CLASSES],
@@ -155,7 +134,6 @@ impl Scene {
     }
 }
 
-/// A well-conditioned table of `F` features. The coefficients only need realistic magnitudes.
 fn table<const F: usize>() -> Box<RankTable<F>> {
     let mut rng = Rng::new(0x7AB1E);
     let mut v = |lo, hi| rng.range(lo, hi);
@@ -170,7 +148,6 @@ fn table<const F: usize>() -> Box<RankTable<F>> {
     })
 }
 
-/// NMS, SEBF and DFL-Rank with the compiled-in, embedded 25-feature and embedded IoU tables.
 fn fused(rounds: usize) {
     let cfg = |rank_table: Option<LoadedRankTable>| NmsConfig {
         conf: 0.04,
@@ -199,9 +176,7 @@ fn fused(rounds: usize) {
     }
 }
 
-/// The complete predictor with SEBF, DFL-Rank and Box-Edges.
 fn predictor(rounds: usize) {
-    // The low threshold of validation fills the 32 refined boxes of every image.
     const CONFS: [f32; 2] = [0.25, 0.001];
     const BATCHES: [usize; 3] = [1, 8, 24];
     let gpu = env_flag("FOLO_BENCH_GPU");
@@ -220,26 +195,17 @@ fn predictor(rounds: usize) {
     assert!(!images.is_empty(), "no images in {dir}");
     let device = if gpu { folo_gpu::init().expect("GPU") } else { Device::Cpu };
     for conf in CONFS.into_iter().filter(|&conf| wanted(conf).next().is_some()) {
-        let cfg = PredictConfig {
-            rect: false,
-            conf,
-            iou: 0.78,
-            fusion: BoxFusion::Sebf,
-            score: ScoreRule::DflRank,
-            ..PredictConfig::default()
-        };
-        let mut pred = Predictor::open_on(&weights, cfg, device, Precision::F32).expect("weights");
+        let mut pred =
+            Predictor::open_on(&weights, sebf_rank_cfg(conf), device, Precision::F32).expect("weights");
         pred.set_refine_edges(true).expect("RGB model");
         for b in wanted(conf).filter(|&b| b <= images.len()) {
             let sets: Vec<&[Image]> = images.chunks_exact(b).collect();
-            let mut digest = DefaultHasher::new();
-            for set in &sets {
-                for p in pred.predict_batch(set).expect("predict") {
-                    det_bits(&p.detections).hash(&mut digest);
-                }
-            }
-            let calls = rounds.next_multiple_of(sets.len());
-            let mut times = [const { Vec::new() }; 3];
+            let dets: Vec<_> = sets
+                .iter()
+                .flat_map(|set| pred.predict_batch(set).expect("predict").into_iter().map(|p| p.detections))
+                .collect();
+            let (digest, calls, mut times) =
+                (dets_digest(&dets), rounds.next_multiple_of(sets.len()), [const { Vec::new() }; 3]);
             for set in sets.iter().cycle().take(calls) {
                 let start = Instant::now();
                 let out = black_box(pred.predict_batch(set).expect("predict"));
@@ -249,10 +215,9 @@ fn predictor(rounds: usize) {
             }
             let [wall, pre, post] = times.map(|mut t| stats_f64(&mut t).median);
             println!(
-                "{:<34} {:>2} images, {calls:>3} calls   median wall {wall:>7.3}   pre {pre:>6.3}   post {post:>6.3} ms/img   bits {:016x}",
+                "{:<34} {:>2} images, {calls:>3} calls   median wall {wall:>7.3}   pre {pre:>6.3}   post {post:>6.3} ms/img   bits {digest:016x}",
                 name(conf, b),
-                sets.len() * b,
-                digest.finish()
+                sets.len() * b
             );
         }
     }

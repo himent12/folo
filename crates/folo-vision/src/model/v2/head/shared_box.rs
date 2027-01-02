@@ -301,14 +301,21 @@ mod tests {
         cls_ctx: bool,
         detach: bool,
         iou: bool,
-        /// The sparse refiner makes the one-to-one branch predict IoU too.
         sparse: bool,
-        /// Ask for the CrossKD features and train through them.
         cross: bool,
     }
 
     const FULL: Setup =
         Setup { fdr: true, cls_ctx: true, detach: true, iou: true, sparse: false, cross: false };
+
+    fn gpu_f16() -> Option<Device> {
+        let (dev, ctx) = private_gpu_context()?;
+        ctx.caps().shader_f16.then_some(dev)
+    }
+
+    fn on_dt(t: Tensor, dev: Device, dt: DType) -> Tensor {
+        t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach()
+    }
 
     fn head(dev: Device, s: Setup) -> LazyAlignHead {
         let mut rng = Rng::seed(2931);
@@ -320,7 +327,7 @@ mod tests {
             cfg = cfg.with_sparse_refine_k(16).with_sparse_refine_layers(1);
         }
         let mut head = FoloV2Model::with_rng(cfg, &mut rng).unwrap().head;
-        for (_, p) in head.named_parameters().iter().filter(|(name, _)| name.starts_with("fdr.")) {
+        for (_, p) in head.named_parameters().iter().filter(|(n, _)| n.starts_with("fdr.")) {
             copy_uniform(p, -0.15, 0.15, &mut rng);
         }
         head.o2o_detach = s.detach;
@@ -337,15 +344,12 @@ mod tests {
         convs: usize,
     }
 
-    /// One training pass over a fresh head: `forward_train`, or branch by branch.
     fn pass(dev: Device, ctx: &folo_gpu::GpuContext, s: Setup, amp: bool, together: bool) -> Pass {
         let head = head(dev, s);
-        let mut rng = Rng::seed(2932);
-        let dt = if amp { DType::F16 } else { DType::F32 };
+        let (mut rng, dt) = (Rng::seed(2932), if amp { DType::F16 } else { DType::F32 });
         let feats: [Tensor; 3] = std::array::from_fn(|i| {
             let (c, hw) = (head.levels[i].box_branch.conv0.in_channels, 12 >> i);
-            let t = Tensor::rand_uniform([2, c, hw, hw], -1.0, 1.0, &mut rng);
-            t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_()
+            on_dt(Tensor::rand_uniform([2, c, hw, hw], -1.0, 1.0, &mut rng), dev, dt).requires_grad_()
         });
         let f = feats.each_ref();
         ctx.trace_begin();
@@ -375,16 +379,14 @@ mod tests {
             let cross = cross.into_iter().flat_map(|x| x.box_feats.into_iter().chain(x.cls_feats));
             [bx, cx, bo, co].into_iter().chain(ix).chain(io).chain(aux).chain(cross).collect::<Vec<_>>()
         });
-        let mut loss = Tensor::zeros([1]).to_device(dev).unwrap();
-        for y in &outs {
-            let g = Tensor::rand_uniform(y.shape().clone(), -0.1, 0.1, &mut rng);
-            let g = g.to_device(dev).unwrap().to_dtype(y.dtype()).unwrap();
+        let loss = outs.iter().fold(Tensor::zeros([1]).to_device(dev).unwrap(), |acc, y| {
+            let g = on_dt(Tensor::rand_uniform(y.shape().clone(), -0.1, 0.1, &mut rng), dev, y.dtype());
             let t = y.mul(&g).unwrap().sum_all().unwrap().to_dtype(DType::F32).unwrap();
-            loss = loss.add(&t.reshape([1]).unwrap()).unwrap();
-        }
+            acc.add(&t.reshape([1]).unwrap()).unwrap()
+        });
         let grads = loss.sum_all().unwrap().backward().unwrap();
-        let ops = ctx.trace_end();
-        let convs = ops.iter().filter(|o| o.name.contains("conv") || o.name.contains("gemm")).count();
+        let convs =
+            ctx.trace_end().iter().filter(|o| o.name.contains("conv") || o.name.contains("gemm")).count();
         Pass { outs, grads, feats, head, convs }
     }
 
@@ -398,7 +400,6 @@ mod tests {
         }
     }
 
-    /// Values, every gradient and the running statistics equal those of two separate branch passes.
     #[test]
     fn one_box_pass_matches_two() {
         let Some((dev, ctx)) = private_gpu_context() else { return };
@@ -422,18 +423,22 @@ mod tests {
                     assert_near(a, b, tol, &format!("{tag} out {i}"));
                 }
                 for (i, (a, b)) in one.feats.iter().zip(&two.feats).enumerate() {
-                    let (a, b) = (one.grads.get(a).unwrap(), two.grads.get(b).unwrap());
-                    assert_near(a, b, gtol, &format!("{tag} d_feat {i}"));
+                    assert_near(
+                        one.grads.get(a).unwrap(),
+                        two.grads.get(b).unwrap(),
+                        gtol,
+                        &format!("{tag} d_feat {i}"),
+                    );
                 }
-                let params = two.head.named_parameters();
-                for ((name, a), (_, b)) in one.head.named_parameters().iter().zip(&params) {
+                for ((name, a), (_, b)) in
+                    one.head.named_parameters().iter().zip(&two.head.named_parameters())
+                {
                     match (one.grads.get(a), two.grads.get(b)) {
                         (Some(a), Some(b)) => assert_near(a, b, gtol, &format!("{tag} {name}")),
                         (a, b) => assert_eq!(a.is_some(), b.is_some(), "{tag} {name}: presence"),
                     }
                 }
-                let buffers = two.head.named_tensors();
-                for (a, b) in one.head.named_tensors().iter().zip(&buffers) {
+                for (a, b) in one.head.named_tensors().iter().zip(&two.head.named_tensors()) {
                     if a.name.contains("running_") {
                         assert_near(&a.tensor, &b.tensor, tol, &format!("{tag} {}", a.name));
                     }
@@ -442,10 +447,6 @@ mod tests {
         }
     }
 
-    /// Checks `op`'s shared backward against central differences, with a different random gradient into each branch.
-    /// The differences always run in `F32`. With `amp` the backward runs in `F16`, where it adds the branches as
-    /// half sums. `x` is an input as well, or frozen, which sums the branches before the first gradient instead of
-    /// before the weight's.
     fn check_shared_gradients(
         dev: Device,
         params: &[Tensor],
@@ -456,7 +457,6 @@ mod tests {
         let frozen = (!train_x).then(|| inputs.remove(0));
         inputs.extend_from_slice(params);
         let eval = |v: &[Tensor]| -> Result<Tensor> {
-            // `grad_check_with` probes without gradients.
             let amp = amp && is_grad_enabled();
             let (x, p) = match &frozen {
                 Some(x) => (x, v),
@@ -466,8 +466,10 @@ mod tests {
             let p = p.iter().map(|t| t.to_device(dev)).collect::<folo_core::Result<_>>()?;
             let y = with_autocast(amp, || op(&Paired { o2m: x.clone(), o2o: x }, p))?;
             assert!(y.o2m.same_storage(&y.o2o), "the branches ran separately");
-            let y = Tensor::cat(&[y.o2m, y.o2o], 0)?.to_dtype(DType::F32)?;
-            Ok(y.mul_scalar(scale)?.to_device(Device::Cpu)?)
+            Ok(Tensor::cat(&[y.o2m, y.o2o], 0)?
+                .to_dtype(DType::F32)?
+                .mul_scalar(scale)?
+                .to_device(Device::Cpu)?)
         };
         let (atol, rtol) = if amp { (5e-3, 2e-2) } else { (2e-3, 1e-2) };
         let opts = GradCheck { eps: 1e-2, atol: atol * f64::from(scale), rtol, max_checks: 16, seed: 2937 };
@@ -475,7 +477,6 @@ mod tests {
             .unwrap_or_else(|e| panic!("amp={amp} train_x={train_x} scale={scale}: {e}"));
     }
 
-    /// `(amp, train_x, scale)`: at 40000 the gradients of both branches fit `F16`, but some of their sums do not.
     fn gradient_cases(ctx: &folo_gpu::GpuContext) -> Vec<(bool, bool, f32)> {
         let mut cases = vec![(false, true, 1.0), (false, false, 1.0)];
         if ctx.caps().shader_f16 {
@@ -523,26 +524,20 @@ mod tests {
         }
     }
 
-    /// `(name, gradient)` of every parameter that got one.
     fn param_grads(m: &dyn Module, g: &Grads) -> Vec<(String, Vec<f32>)> {
         m.named_parameters().into_iter().filter_map(|(n, p)| Some((n, f32v(g.get(&p)?)))).collect()
     }
 
-    /// `Σ 40000·(o2m + o2o)`: each branch's gradient fits `F16`, their sum does not.
     #[test]
     fn a_convolution_adds_branch_gradients_beyond_the_f16_range() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if !ctx.caps().shader_f16 {
-            return;
-        }
+        let Some(dev) = gpu_f16() else { return };
         let mut conv = Conv2d::new(Conv2dConfig::new(1, 1, 1), &mut Rng::seed(2933));
         with_no_grad(|| conv.weight.fill_assign(1.0)).unwrap();
         conv.to_device(dev).unwrap();
-        let x =
-            Tensor::full([1, 1, 1, 1], 0.5).to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach();
+        let x = on_dt(Tensor::full([1, 1, 1, 1], 0.5), dev, DType::F16);
         for x in [x.detach(), x.detach().requires_grad_()] {
-            let pair = Paired { o2m: x.clone(), o2o: x.detach() };
-            let y = with_autocast(true, || paired_conv(&conv, &pair)).unwrap();
+            let y = with_autocast(true, || paired_conv(&conv, &Paired { o2m: x.clone(), o2o: x.detach() }))
+                .unwrap();
             let part = |t: &Tensor| t.to_dtype(DType::F32).unwrap().mul_scalar(40000.0).unwrap();
             let g = part(&y.o2m).add(&part(&y.o2o)).unwrap().sum_all().unwrap().backward().unwrap();
             assert_eq!(f32v(g.get(&conv.weight).unwrap()), [40000.0]);
@@ -551,22 +546,17 @@ mod tests {
         }
     }
 
-    /// Whatever gradient scale two separate passes survive in `F16`, the shared pass survives as well.
     #[test]
     fn a_rep_conv_adds_branch_gradients_beyond_the_f16_range() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if !ctx.caps().shader_f16 {
-            return;
-        }
+        let Some(dev) = gpu_f16() else { return };
         let mut rng = Rng::seed(2934);
         let mut rep = WsQARepConv3x3::new(4, 8, &mut Init::new(&mut rng));
         rep.to_device(dev).unwrap();
         rep.train();
-        let mut unif = |dims: [usize; 4]| {
-            let t = Tensor::rand_uniform(dims, -1.0, 1.0, &mut rng).to_device(dev).unwrap();
-            t.to_dtype(DType::F16).unwrap().detach()
-        };
-        let (x, dir) = (unif([2, 4, 6, 6]), unif([2, 8, 6, 6]).to_dtype(DType::F32).unwrap());
+        let x = on_dt(Tensor::rand_uniform([2, 4, 6, 6], -1.0, 1.0, &mut rng), dev, DType::F16);
+        let dir = on_dt(Tensor::rand_uniform([2, 8, 6, 6], -1.0, 1.0, &mut rng), dev, DType::F16)
+            .to_dtype(DType::F32)
+            .unwrap();
         for x in [x.detach(), x.detach().requires_grad_()] {
             let mut survived = 0;
             for scale in (6..16).map(|e| 2f32.powi(e)) {
@@ -574,8 +564,10 @@ mod tests {
                     t.to_dtype(DType::F32).unwrap().mul(&dir).unwrap().mul_scalar(scale).unwrap().sum_all()
                 };
                 let (alone, both) = with_autocast(true, || {
-                    let pair = Paired { o2m: x.clone(), o2o: x.detach() };
-                    (rep.forward(&x).unwrap(), paired_rep_conv(&rep, &pair).unwrap())
+                    (
+                        rep.forward(&x).unwrap(),
+                        paired_rep_conv(&rep, &Paired { o2m: x.clone(), o2o: x.detach() }).unwrap(),
+                    )
                 });
                 let alone = param_grads(&rep, &part(&alone).unwrap().backward().unwrap());
                 if alone.iter().flat_map(|(_, g)| g).any(|v| !v.is_finite()) {
@@ -590,54 +582,49 @@ mod tests {
                     }
                 }
             }
-            assert!((3..10).contains(&survived), "the scales must cross the F16 limit, {survived} survived");
+            assert!((3..10).contains(&survived), "scales must cross F16 limit, {survived} survived");
         }
     }
 
-    /// A root gradient may be wider than the output it seeds.
     #[test]
     fn an_f32_root_gradient_equals_the_same_f16_one() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if !ctx.caps().shader_f16 {
-            return;
-        }
+        let Some(dev) = gpu_f16() else { return };
         let mut rng = Rng::seed(2935);
         let mut rep = WsQARepConv3x3::new(4, 8, &mut Init::new(&mut rng));
         let mut conv = Conv2d::new(Conv2dConfig::new(4, 8, 1), &mut rng);
         rep.to_device(dev).unwrap();
         rep.train();
         conv.to_device(dev).unwrap();
-        let x = Tensor::rand_uniform([2, 4, 6, 6], -1.0, 1.0, &mut rng).to_device(dev).unwrap();
-        let x = x.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let x =
+            on_dt(Tensor::rand_uniform([2, 4, 6, 6], -1.0, 1.0, &mut rng), dev, DType::F16).requires_grad_();
         let pair = Paired { o2m: x.clone(), o2o: x.detach() };
         let (a, b) = with_autocast(true, || {
             (paired_rep_conv(&rep, &pair).unwrap(), paired_conv(&conv, &pair).unwrap())
         });
         for (m, y) in [(&rep as &dyn Module, &a.o2m), (&rep, &a.o2o), (&conv, &b.o2m), (&conv, &b.o2o)] {
             let seeded = |dt: DType| {
-                let ones = Tensor::ones(y.shape().clone()).to_device(dev).unwrap().to_dtype(dt).unwrap();
-                let g = y.backward_with(&ones).unwrap();
+                let g = y.backward_with(&on_dt(Tensor::ones(y.shape().clone()), dev, dt)).unwrap();
                 (param_grads(m, &g), g.get(&x).map(f32v))
             };
             assert_eq!(seeded(DType::F32), seeded(DType::F16));
         }
     }
 
-    /// A detached one-to-one branch still trains the shared weights, and never reaches the features.
     #[test]
     fn one_to_one_gradient_stops_at_detached_features() {
-        let Some((dev, _ctx)) = private_gpu_context() else { return };
+        let Some((dev, _)) = private_gpu_context() else { return };
         let head = head(dev, FULL);
         let feats: [Tensor; 3] = std::array::from_fn(|i| {
-            let (c, hw) = (head.levels[i].box_branch.conv0.in_channels, 8 >> i);
-            Tensor::ones([2, c, hw, hw]).to_device(dev).unwrap().requires_grad_()
+            Tensor::ones([2, head.levels[i].box_branch.conv0.in_channels, 8 >> i, 8 >> i])
+                .to_device(dev)
+                .unwrap()
+                .requires_grad_()
         });
         let (o2m, o2o) = head.forward_train(feats.each_ref(), true).unwrap();
         let sum = |t: &Tensor| t.square().unwrap().sum_all().unwrap();
-        let g = sum(&o2o.unwrap().0).backward().unwrap();
         let w = &head.levels[0].box_branch.conv0.branches.as_ref().unwrap().w3x3;
+        let g = sum(&o2o.unwrap().0).backward().unwrap();
         assert!(feats.iter().all(|x| g.get(x).is_none()) && g.get(w).is_some());
-        // The one-to-many branch alone, over the same graph.
         let g = sum(&o2m.0).backward().unwrap();
         assert!(feats.iter().all(|x| g.get(x).is_some()) && g.get(w).is_some());
     }
@@ -646,12 +633,11 @@ mod tests {
     fn inference_and_cpu_keep_the_separate_passes() {
         let head_cpu = head(Device::Cpu, FULL);
         let feats: [Tensor; 3] = std::array::from_fn(|i| {
-            let (c, hw) = (head_cpu.levels[i].box_branch.conv0.in_channels, 8 >> i);
-            Tensor::ones([2, c, hw, hw])
+            Tensor::ones([2, head_cpu.levels[i].box_branch.conv0.in_channels, 8 >> i, 8 >> i])
         });
         assert!(head_cpu.forward_paired(feats.each_ref(), true).unwrap().is_none());
         assert!(head_cpu.forward_train(feats.each_ref(), true).unwrap().1.is_some());
-        let Some((dev, _ctx)) = private_gpu_context() else { return };
+        let Some((dev, _)) = private_gpu_context() else { return };
         let (head, on) = (head(dev, FULL), feats.map(|t| t.to_device(dev).unwrap()));
         assert!(with_no_grad(|| head.forward_paired(on.each_ref(), true)).unwrap().is_none());
     }

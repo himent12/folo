@@ -273,11 +273,14 @@ impl VitBlock {
             if wp.is_global() {
                 return self.run_flash_attn(&qkv, b, total_n, scale);
             }
-            let (wh, ww, nw_h, nw_w) = (wp.wh, wp.ww, wp.nw_h, wp.nw_w);
-            let num_win = wp.num_windows();
-            let win_tok = wp.win_tokens();
-            let c3 = 3 * c;
-            let partition = |sp: &Tensor| -> folo_core::Result<Tensor> {
+            let (wh, ww, nw_h, nw_w, num_win, win_tok, c3) =
+                (wp.wh, wp.ww, wp.nw_h, wp.nw_w, wp.num_windows(), wp.win_tokens(), 3 * c);
+            let prepare_sp = |sp: &Tensor| -> folo_core::Result<Tensor> {
+                let sp = if wp.is_padded() {
+                    sp.reshape([b, gh, gw, c3])?.pad(&[(0, wp.pad_h), (0, wp.pad_w), (0, 0)], 0.0)?
+                } else {
+                    sp.clone()
+                };
                 sp.reshape([b * nw_h, wh, nw_w, ww * c3])?.transpose(1, 2)?.contiguous()?.reshape([
                     b * num_win,
                     win_tok,
@@ -297,46 +300,32 @@ impl VitBlock {
                 }
             };
             let run_win_attn = |qkv_w: &Tensor, seq_w: usize| -> folo_core::Result<Tensor> {
-                if let Some(mask) = pad_mask.as_ref() {
-                    self.run_masked_attn(qkv_w, qkv_bias, (b, num_win, seq_w), scale, mask, fuse_attn)
-                } else {
-                    self.run_flash_attn(qkv_w, b * num_win, seq_w, scale)
-                }
-            };
-            let prepare_sp = |sp: &Tensor| -> folo_core::Result<Tensor> {
-                if wp.is_padded() {
-                    let padded =
-                        sp.reshape([b, gh, gw, c3])?.pad(&[(0, wp.pad_h), (0, wp.pad_w), (0, 0)], 0.0)?;
-                    partition(&padded)
-                } else {
-                    partition(sp)
+                match pad_mask.as_ref() {
+                    Some(mask) => {
+                        self.run_masked_attn(qkv_w, qkv_bias, (b, num_win, seq_w), scale, mask, fuse_attn)
+                    }
+                    None => self.run_flash_attn(qkv_w, b * num_win, seq_w, scale),
                 }
             };
             if num_reg == 0 {
-                let qkv_w = prepare_sp(&qkv)?;
-                let out_w = run_win_attn(&qkv_w, win_tok)?;
-                unpartition(&out_w)
+                unpartition(&run_win_attn(&prepare_sp(&qkv)?, win_tok)?)
             } else {
-                let qkv_reg = qkv.narrow(1, 0, num_reg)?;
-                let qkv_sp = qkv.narrow(1, num_reg, sp_n)?;
-                let qkv_reg_w =
-                    qkv_reg.unsqueeze(1)?.repeat(&[1, num_win, 1, 1])?.reshape([b * num_win, num_reg, c3])?;
-                let qkv_sp_w = prepare_sp(&qkv_sp)?;
-                let qkv_w = Tensor::cat(&[&qkv_reg_w, &qkv_sp_w], 1)?;
+                let qkv_reg_w = qkv
+                    .narrow(1, 0, num_reg)?
+                    .unsqueeze(1)?
+                    .repeat(&[1, num_win, 1, 1])?
+                    .reshape([b * num_win, num_reg, c3])?;
+                let qkv_w = Tensor::cat(&[&qkv_reg_w, &prepare_sp(&qkv.narrow(1, num_reg, sp_n)?)?], 1)?;
                 let out_w = run_win_attn(&qkv_w, num_reg + win_tok)?;
                 let out_reg =
                     out_w.narrow(1, 0, num_reg)?.reshape([b, num_win, num_reg, c])?.mean(1, false)?;
-                let out_sp = unpartition(&out_w.narrow(1, num_reg, win_tok)?)?;
-                Tensor::cat(&[&out_reg, &out_sp], 1)
+                Tensor::cat(&[&out_reg, &unpartition(&out_w.narrow(1, num_reg, win_tok)?)?], 1)
             }
         })?;
 
-        let gpu_fused = x.device().is_gpu() && x.dtype() == DType::F32;
-        let (t1, fc1_in) = if gpu_fused && (fuse.norm_res || fuse.add) {
+        let (t1, fc1_in) = if x.device().is_gpu() && x.dtype() == DType::F32 && (fuse.norm_res || fuse.add) {
             let (proj_d, proj_b) =
                 linear_no_bias_gpu(&self.proj, &align_input_dtype(&attn, self.proj.weight.dtype())?)?;
-            // Keep `n2` in `F32` under active AMP (matching `align_input_dtype`) so `fc1` backward
-            // computes `d_n2` in `F32` and scaled gradients never overflow `F16`.
             let active_ac =
                 folo_core::autocast_dtype().is_some() && folo_core::backend::computes_f16(x.device());
             let n2_dt = if active_ac { DType::F32 } else { self.fc1.weight.dtype() };

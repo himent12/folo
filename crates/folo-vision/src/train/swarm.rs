@@ -374,20 +374,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_fingerprint_uses_the_same_bytes_on_all_workers() {
+    fn layout_hash_scaler_combine_and_intermediate_rounds() {
         let t = Tensor::from_vec(vec![0.0_f32; 6], [2, 3]).unwrap();
         assert_eq!(layout_hash(&[("weight".into(), t)]), 0x581e_02f5_2d40_e7fd);
-    }
-
-    #[test]
-    fn follower_overflow_survives_the_boundary_and_allows_the_next_update() {
         let mut lead = GradScaler::new();
-        let mut peer = lead.clone();
-        let initial = lead.scale();
-        let mut peer_updates = 0;
+        let (mut peer, initial, mut peer_updates) = (lead.clone(), lead.scale(), 0);
         for _ in 0..2 {
             lead.update(false);
-            // One local window per epoch. Only the follower overflows at the original scale.
             let overflow = peer.scale() >= initial;
             peer.update(overflow);
             peer_updates += usize::from(!overflow);
@@ -399,16 +392,14 @@ mod tests {
             (peer_updates, peer.skipped_steps(), peer.skip_streak(), peer.growth_tracker()),
             (1, 1, 0, 1)
         );
-    }
-
-    #[test]
-    fn intermediate_rounds_require_a_full_window_and_a_batch_left_on_all_workers() {
         let completed = LOCAL_WINDOWS * 2;
         let even = 3 * 8 * completed;
         let due = |images, step| intermediate_due(images, 3, 8, 2, step);
-        assert!(!due(even + 3, completed - 1));
-        assert!(!due(even, completed));
-        assert!(!due(even + 2, completed));
-        assert!(due(even + 3, completed));
+        assert!(
+            !due(even + 3, completed - 1)
+                && !due(even, completed)
+                && !due(even + 2, completed)
+                && due(even + 3, completed)
+        );
     }
 }

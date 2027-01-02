@@ -185,31 +185,27 @@ pub(crate) fn predict_candidates_cpu_levels(
     let wants = DflWants::for_mode(mode, nms);
     let want_strides = DflWants::wants_strides(mode, nms);
     let cand_conf = nms.candidate_conf_for(mode);
-    let hw = [
-        feats[0].dims()[2] * feats[0].dims()[3],
-        feats[1].dims()[2] * feats[1].dims()[3],
-        feats[2].dims()[2] * feats[2].dims()[3],
-    ];
+    let hw = [0, 1, 2].map(|l| feats[l].dims()[2] * feats[l].dims()[3]);
     let offsets = [0, hw[0], hw[0] + hw[1]];
-    let par_levels =
+    let par =
         |f: &(dyn Fn(usize) -> Result<Vec<ImageCandidates>> + Sync)| -> Result<Vec<Vec<ImageCandidates>>> {
             (0..3).into_par_iter().map(|l| with_no_grad(|| f(l))).collect()
         };
-    // Only o2o needs a global top-k. On o2m start the box branch as soon as its
-    // level's scores are ready, without transposing candidate lists between stages.
     let boxed = if mode == HeadMode::O2m {
-        par_levels(&|l| {
+        par(&|l| {
             let mut found = class_level(l, &feats[l], cand_conf)?;
             found.iter_mut().for_each(|img| filter_o2m(img, nms));
             box_level(l, &feats[l], &found, offsets[l], wants, want_strides)
         })?
     } else {
-        let found: Vec<Vec<Vec<Found>>> = (0..3)
+        let mut found: Vec<_> = (0..3)
             .into_par_iter()
             .map(|l| with_no_grad(|| class_level(l, &feats[l], cand_conf)))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .map(Vec::into_iter)
+            .collect();
         let mut need: [Vec<Vec<Found>>; 3] = Default::default();
-        let mut found: Vec<_> = found.into_iter().map(Vec::into_iter).collect();
         for _ in 0..b {
             let per_level = [0, 1, 2].map(|l| found[l].next().unwrap_or_default());
             for (l, v) in needing_boxes(per_level, offsets, mode, nms).into_iter().enumerate() {
@@ -219,7 +215,7 @@ pub(crate) fn predict_candidates_cpu_levels(
         if need.iter().all(|lv| lv.iter().all(Vec::is_empty)) {
             return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
         }
-        par_levels(&|l| box_level(l, &feats[l], &need[l], offsets[l], wants, want_strides))?
+        par(&|l| box_level(l, &feats[l], &need[l], offsets[l], wants, want_strides))?
     };
     Ok(ImageCandidates::merge_levels(boxed, margin))
 }
@@ -577,22 +573,23 @@ mod tests {
         let out = Conv2d::new(Conv2dConfig::new(64, 64, 1), &mut Rng::seed(51));
         let x = Tensor::zeros([2, 64, 16, 16]);
         let mut need = vec![(0..128).map(|j| (j, 0, 0.5)).collect::<Vec<_>>(); 2];
-        // Each image is a serial GEMM, but 256 columns together would join the pool.
         assert!(compact_box_logits(&x, &out, &need, 256, [16, 16], 64)?.is_none());
         need[1].pop();
-        assert!(compact_box_logits(&x, &out, &need, 255, [16, 16], 64)?.is_some());
-        assert!(compact_box_logits(&x, &out, &need, 0, [16, 16], 64)?.is_none());
-        assert!(compact_box_logits(&x, &out, &need, 1, [0, 16], 64)?.is_none());
-        assert!(compact_box_logits(&x, &out, &need, 1, [16, 16], 0)?.is_none());
+        for (sites, hw, ch, want) in [
+            (255, [16, 16], 64, true),
+            (0, [16, 16], 64, false),
+            (1, [0, 16], 64, false),
+            (1, [16, 16], 0, false),
+        ] {
+            assert_eq!(compact_box_logits(&x, &out, &need, sites, hw, ch)?.is_some(), want);
+        }
         Ok(())
     }
 
     #[test]
     fn compact_projection_preserves_ragged_batches_and_dfl_stats() -> Result<()> {
         let _g = no_grad();
-        let mut rng = Rng::seed(512);
-        let (h, w) = (6, 11);
-        // Equal scores, repeated local anchors in different images and a partial GEMM panel.
+        let (mut rng, h, w) = (Rng::seed(512), 6, 11);
         let need = [
             vec![],
             vec![(0, 1, 0.75), (65, 0, 0.75)],
@@ -603,25 +600,25 @@ mod tests {
         let n = need.iter().map(Vec::len).sum();
         for (c, rm, bias) in [(64, 16, true), (32, 7, false), (16, 4, true)] {
             let out = Conv2d::new(Conv2dConfig::new(c, 4 * rm, 1).bias(bias), &mut rng);
-            let padded = Tensor::rand_uniform([need.len(), c, h, w + 1], -1., 1., &mut rng);
-            let strided = padded.narrow(3, 1, w)?;
+            let strided =
+                Tensor::rand_uniform([need.len(), c, h, w + 1], -1., 1., &mut rng).narrow(3, 1, w)?;
             let x = strided.contiguous()?;
             let project = |t| compact_box_logits(t, &out, &need, n, [h, w], 4 * rm);
             let logits = project(&x)?.expect("small contiguous projection");
             assert_eq!(logits.dims(), [1, 4 * rm, 1, n]);
-            let values = logits.to_vec::<f32>()?;
-            let dense = out.forward(&x)?.to_vec::<f32>()?;
+            let (values, dense) = (logits.to_vec::<f32>()?, out.forward(&x)?.to_vec::<f32>()?);
             let mut col = 0;
             for (img, v) in need.iter().enumerate() {
                 for &(j, _, _) in v {
                     for r in 0..4 * rm {
-                        let expected = dense[(img * 4 * rm + r) * h * w + j as usize];
-                        assert_eq!(values[r * n + col].to_bits(), expected.to_bits());
+                        assert_eq!(
+                            values[r * n + col].to_bits(),
+                            dense[(img * 4 * rm + r) * h * w + j as usize].to_bits()
+                        );
                     }
                     col += 1;
                 }
             }
-            // Force the original map path on identical features, including empty images.
             assert!(project(&strided)?.is_none());
             let decode = |features: &Tensor| {
                 run_box_branch_at(
@@ -634,7 +631,7 @@ mod tests {
                     true,
                     None,
                     &out,
-                    || panic!("sparse field expected"),
+                    || panic!("sparse"),
                     |_, _| Ok(features.clone()),
                 )
             };
@@ -678,12 +675,11 @@ mod tests {
 
     #[test]
     fn merging_sparse_levels_keeps_per_image_side_data_in_anchor_order() {
-        let wants = DflWants { side: true, bin: true, ent: true };
+        let (wants, bbox) =
+            (DflWants { side: true, bin: true, ent: true }, crate::boxes::Xyxy::new(0., 0., 9., 20.));
         let empty = || ImageCandidates::empty(wants, true);
-        let bbox = crate::boxes::Xyxy::new(0., 0., 9., 20.);
         let at = |anchor: u32| {
-            let mut img = empty();
-            let v = anchor as f32;
+            let (mut img, v) = (empty(), anchor as f32);
             img.push_cand(
                 Candidate { anchor, bbox, class: 0, score: 0.9 },
                 Some([v; 4]),
@@ -699,16 +695,10 @@ mod tests {
         want[0].extend_from(at(12));
         want[1].extend_from(at(13));
         assert_eq!(ImageCandidates::merge_levels(levels.clone(), 0), want);
-        for c in want.iter_mut().flat_map(|img| &mut img.cands) {
-            c.bbox = bbox.remove_dfl_margin(2);
-        }
+        want.iter_mut().flat_map(|img| &mut img.cands).for_each(|c| c.bbox = bbox.remove_dfl_margin(2));
         assert_eq!(ImageCandidates::merge_levels(levels, 2), want);
     }
 
-    /// The box branch at isolated anchors (every corner, every border, even and odd coordinates, neighbours
-    /// across a Winograd tile edge) of a rectangular input whose P5 map has odd sides, in two images with
-    /// different anchors: the dense forward's boxes bit for bit, with every buffer the branch did not write
-    /// poisoned to NaN.
     fn box_bits(b: &crate::boxes::Xyxy) -> [u32; 4] {
         [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits)
     }
@@ -784,7 +774,7 @@ mod tests {
                 let mut bins = vec![0f32; rm];
                 for c in &got[0].cands {
                     let k = c.anchor as usize;
-                    let (want, _, _, _) = dfl_box(
+                    let (want, ..) = dfl_box(
                         &mut bins,
                         |r| rg[r * hw + (k - lv.start)],
                         anchors.points[k],
@@ -797,9 +787,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Mixed Winograd/direct dispatch (`conv0` on direct `8->64` or F(2×2) `16->64` at `40×40`, `conv1` on
-    /// F(4×4) `64->64` at `40×40`) under `poison_uninit(true)`: `boxes_at` populates the full 6×6 patch of each
-    /// requested 4×4 tile in `conv0`, so `conv1` never reads NaN and matches the dense forward bit for bit.
     #[test]
     fn mixed_f2_conv0_f4_conv1_sites_match_dense_under_poison() {
         use crate::model::blocks::Init;
@@ -807,8 +794,11 @@ mod tests {
         let mut rng = Rng::seed(31);
         let mut m = make_fused_n(&mut rng);
         let anchors = m.anchors(320, 320);
-        let (h, w) = (anchors.levels[0].height, anchors.levels[0].width);
-        let c1 = m.head.levels[0].box_branch.conv1.conv.config();
+        let (h, w, c1) = (
+            anchors.levels[0].height,
+            anchors.levels[0].width,
+            m.head.levels[0].box_branch.conv1.conv.config(),
+        );
         assert_eq!((h, w, c1.in_channels, c1.out_channels), (40, 40, 64, 64));
         let pts = [(0, 0), (4, 4), (5, 5), (7, 7), (16, 20), (23, 19), (39, 39)];
         let _g = no_grad();
@@ -821,9 +811,6 @@ mod tests {
         }
     }
 
-    /// Sparse candidate-first parity at P5 `20x20` (`640x640` input) under `poison_uninit(true)` when `conv1`
-    /// takes Winograd F(4x4) (`128->128` has `C*O >= 8192`): `boxes_at` must populate full 6x6 tile patches
-    /// in `conv0` so `conv1` never reads NaN and matches dense bit for bit.
     #[test]
     fn p5_20x20_f4_sites_match_dense_under_poison() {
         use crate::model::blocks::Init;
@@ -836,8 +823,7 @@ mod tests {
         m.fuse().unwrap();
         let anchors = m.anchors(640, 640);
         let (h, w) = (anchors.levels[2].height, anchors.levels[2].width);
-        assert_eq!((h, w), (20, 20));
-        assert!(folo_core::cpu::uses_winograd4_3x3(128, 64, h, w));
+        assert!(h == 20 && w == 20 && folo_core::cpu::uses_winograd4_3x3(128, 64, h, w));
         let pts = [(0, 0), (3, 3), (4, 4), (7, 8), (11, 12), (16, 16), (19, 19)];
         assert!(build_sparse_sites_and_field(&[pts_need(&pts, w)], 1, h, w, 4).unwrap().is_some());
         let _g = no_grad();

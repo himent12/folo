@@ -137,13 +137,15 @@ impl Trainer {
         let mut cfg = TrainConfig { transfer: opts.weights.is_some(), ..cfg };
         let (data, shared) = source.resolve(&cfg)?;
         validate_setup(&cfg, &data, &opts, false)?;
-        let open = |path: PathBuf| open_start(&path, cfg.transfer_load_ema).map(|file| (path, file));
-        let opened = opts.weights.take().map(open).transpose()?;
+        let opened =
+            opts.weights.take().map(|p| open_start(&p, cfg.transfer_load_ema).map(|f| (p, f))).transpose()?;
         let transfer_mc = resolve_transfer_config(&mut cfg, &data, opened.as_ref().map(|(_, f)| f))?;
         let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref(), shared)?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
-        let small = object_size::small_class_note(t.data.train.as_ref(), &t.data.classes, &t.cfg);
-        t.pending_logs.extend(small.map(|note| (LogLevel::Info, note)));
+        t.pending_logs.extend(
+            object_size::small_class_note(t.data.train.as_ref(), &t.data.classes, &t.cfg)
+                .map(|n| (LogLevel::Info, n)),
+        );
         t.record_sources(opened.as_ref());
         Ok(t)
     }
@@ -176,10 +178,10 @@ impl Trainer {
             .map_err(|e| Error::Config(format!("{shown}: folo.train is not a TrainConfig: {e}")))?;
         super::swarm::check_resume(&c.train, opts.swarm.as_ref().map_or(1, |s| s.size()))?;
         let (data, shared) = source.resolve(&cfg)?;
+        let distill_override = overrides.distill.is_some();
         cfg.workers = overrides.workers.unwrap_or(cfg.workers);
         cfg.device = overrides.device.unwrap_or(cfg.device);
         cfg.data_format = overrides.data_format.unwrap_or(cfg.data_format);
-        let distill_override = overrides.distill.is_some();
         cfg.distill = overrides.distill.or(cfg.distill);
         cfg.max_time_secs = overrides.max_time_secs.or(cfg.max_time_secs);
         cfg.augment.close_mosaic_fixed = Some(resumed_close_mosaic(&c.train, &cfg));
@@ -187,7 +189,8 @@ impl Trainer {
             && n != data.train.len() as u64
         {
             return Err(Error::Dataset(format!(
-                "the checkpoint was trained on {n} training images, the dataset has {}; resume on the dataset the run started with",
+                "the checkpoint was trained on {n} training images, the dataset has {}; \
+                 resume on the dataset the run started with",
                 data.train.len()
             )));
         }
@@ -224,7 +227,8 @@ impl Trainer {
         let (want, got) = (t.sched.contract(), r.schedule.contract());
         if (want.epochs, want.steps_per_epoch, want.kind) != (got.epochs, got.steps_per_epoch, got.kind) {
             return Err(Error::Dataset(format!(
-                "the checkpoint's schedule ({} epochs of {} steps) does not match this dataset ({} of {}); resume on the dataset the run started with",
+                "the checkpoint's schedule ({} epochs of {} steps) does not match this dataset ({} of {}); \
+                 resume on the dataset the run started with",
                 got.epochs, got.steps_per_epoch, want.epochs, want.steps_per_epoch
             )));
         }
@@ -241,16 +245,22 @@ impl Trainer {
             })?;
             t.scaler = Some(GradScaler::from_json(v)?);
         }
-        t.epoch = u32::try_from(r.epoch).map_err(|_| Error::Config("folo.epoch out of range".into()))?;
-        t.best = r.best;
-        t.extra_meta = extra.clone();
-        [AMP_KEY, WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY].into_iter().for_each(|k| {
+        (t.epoch, t.best, t.extra_meta) = (
+            u32::try_from(r.epoch).map_err(|_| Error::Config("folo.epoch out of range".into()))?,
+            r.best,
+            extra.clone(),
+        );
+        // Strip runtime/calibration metadata that belongs to the checkpoint's weights, not later epochs.
+        for k in [
+            AMP_KEY,
+            WIOU_IOU_MEAN_KEY,
+            WIOU_IOU_MEAN_O2O_KEY,
+            COCO_FIT_META_KEY,
+            Metadata::RANK_TABLE,
+            Metadata::EDGE_TABLE,
+        ] {
             t.extra_meta.remove(k);
-        });
-        // A calibration that was attached to the checkpoint belongs to its weights, not to those of later epochs.
-        [COCO_FIT_META_KEY, Metadata::RANK_TABLE, Metadata::EDGE_TABLE].into_iter().for_each(|k| {
-            t.extra_meta.remove(k);
-        });
+        }
         let parse_pos = |k: &str, def: f32| -> Result<f32> {
             let Some(v) = extra.get(k) else { return Ok(def) };
             let p: f32 = v.parse().map_err(|_| Error::Config(format!("{k} `{v}` is not a number")))?;
@@ -413,9 +423,11 @@ impl Trainer {
         let rfs_positives_only = cfg.repeat_factor_t > 0.0
             && cfg.loss.pseudo_ignore_below > 0.0
             && (!is_resume || saved_len.is_some());
-        let u8_images = folo_gpu::context_for(device).is_some();
-        let vfm_p3 = cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p3());
-        let vfm_p4 = cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4());
+        let (u8_images, vfm_p3, vfm_p4) = (
+            folo_gpu::context_for(device).is_some(),
+            cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p3()),
+            cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4()),
+        );
         // Keep prefetch conservative when dense VFM feature targets are attached so multi-scale VFM
         // tensors do not retain excess host RAM during backpressure.
         let prefetch_batches = if vfm_store.is_some() {
@@ -429,8 +441,6 @@ impl Trainer {
             batch_size: cfg.batch,
             imgsz: cfg.imgsz,
             workers: cfg.workers,
-            shuffle: true,
-            drop_last: false,
             seed: cfg.seed,
             augment: Some(cfg.augment),
             epochs: cfg.epochs,
@@ -445,6 +455,7 @@ impl Trainer {
             vfm: vfm_store.clone(),
             vfm_p3,
             vfm_p4,
+            ..LoaderConfig::default()
         };
         let ignore_below = if rfs_positives_only { cfg.loss.pseudo_ignore_below } else { 0.0 };
         let loader = match shared.ram {
@@ -677,10 +688,12 @@ impl Trainer {
 }
 
 pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
-    mc.plus = cfg.v2_plus.or(mc.plus);
-    mc.iou_head = cfg.v2_iou_head.or(mc.iou_head);
-    mc.spd_stem = cfg.v2_spd_stem.or(mc.spd_stem);
-    mc.fullpad = cfg.v2_fullpad.or(mc.fullpad);
+    (mc.plus, mc.iou_head, mc.spd_stem, mc.fullpad) = (
+        cfg.v2_plus.or(mc.plus),
+        cfg.v2_iou_head.or(mc.iou_head),
+        cfg.v2_spd_stem.or(mc.spd_stem),
+        cfg.v2_fullpad.or(mc.fullpad),
+    );
     for (src, dst) in [
         (cfg.v2_mhc_neck, &mut mc.mhc_neck),
         (cfg.v2_wide_p5, &mut mc.wide_p5),
@@ -707,16 +720,13 @@ pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
     }
     // A backbone named in the config replaces the other kind that a checkpoint may bring along.
     if let Some(vit) = &cfg.v2_vit_backbone {
-        mc.vit_backbone = Some(vit.clone());
-        mc.convnext_backbone = None;
+        (mc.vit_backbone, mc.convnext_backbone) = (Some(vit.clone()), None);
     }
     if let Some(cnx) = &cfg.v2_convnext_backbone {
-        mc.convnext_backbone = Some(cnx.clone());
-        (mc.vit_backbone, mc.sta_rich) = (None, None);
+        (mc.convnext_backbone, mc.vit_backbone, mc.sta_rich) = (Some(cnx.clone()), None, None);
     }
     if cfg.v2_sparse_refine_k == Some(0) {
-        mc.sparse_refine_layers = None;
-        mc.sparse_refine_iter = None;
+        (mc.sparse_refine_layers, mc.sparse_refine_iter) = (None, None);
     }
     if cfg.v2_sparse_refine_layers.is_some_and(|l| l < 2) && cfg.v2_sparse_refine_iter.is_none() {
         mc.sparse_refine_iter = None;
@@ -763,71 +773,61 @@ pub(super) fn resolve_transfer_config(
     data: &TrainData,
     file: Option<&ModelFile>,
 ) -> Result<Option<ModelConfig>> {
-    if let Some(file) = file {
-        let src = &file.metadata().config;
-        cfg.dfl_margin.get_or_insert(src.dfl_margin);
-        if src.compact_box && super::auto_batch::parse_arch(&cfg.arch)? == (false, "n") {
-            cfg.compact_box.get_or_insert(true);
-        }
-        if let Some(w) = src.cls_channels
-            && !cfg.is_v2()
-            && !src.is_v2()
-            && src.scale == cfg.scale()?
-        {
-            let nc = data.classes.len().max(1);
-            let c_p3 = crate::model::Scaling::of(&ModelConfig::new(cfg.scale()?, nc)?).ch(256);
-            if w != crate::model::head::Detect::cls_width(c_p3, nc, None) {
-                cfg.cls_channels.get_or_insert(w);
-            }
-        }
-        if cfg.v2_vit_backbone.is_none()
-            && cfg.v2_convnext_backbone.is_none()
-            && cfg.is_v2()
-            && src.is_v2()
-            && src.scale == cfg.scale()?
-        {
+    let Some(file) = file else { return Ok(None) };
+    let src = &file.metadata().config;
+    let (scale, nc) = (cfg.scale()?.to_string(), data.classes.len());
+    let scale = scale.as_str();
+    cfg.dfl_margin.get_or_insert(src.dfl_margin);
+    if src.compact_box && super::auto_batch::parse_arch(&cfg.arch)? == (false, "n") {
+        cfg.compact_box.get_or_insert(true);
+    }
+    if cfg.is_v2() != src.is_v2() || src.scale != scale {
+        return Ok(None);
+    }
+    let mut mc = if src.is_v2() {
+        if cfg.v2_vit_backbone.is_none() && cfg.v2_convnext_backbone.is_none() {
             cfg.v2_vit_backbone.clone_from(&src.vit_backbone);
             cfg.v2_convnext_backbone.clone_from(&src.convnext_backbone);
         }
-    }
-    Ok(file.and_then(|file| {
-        let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
-        if cfg.is_v2() != src.is_v2() || src.scale != scale {
-            return None;
-        }
-        let nc = data.classes.len();
-        let mut mc = if src.is_v2() {
-            let mut mc = ModelConfig {
-                iou_head: src.iou_head,
-                spd_stem: src.spd_stem,
-                plus: src.plus,
-                fullpad: src.fullpad,
-                fdr_loops: src.fdr_loops,
-                mhc_neck: src.mhc_neck,
-                wide_p5: src.wide_p5,
-                spatial_pe: src.spatial_pe,
-                area_attn: src.area_attn,
-                aifi_layers: src.aifi_layers,
-                fdr_cls_ctx: src.fdr_cls_ctx,
-                fdr_edge_sample: src.fdr_edge_sample,
-                vit_backbone: src.vit_backbone.clone(),
-                convnext_backbone: src.convnext_backbone.clone(),
-                sta_rich: src.sta_rich,
-                sparse_refine_k: src.sparse_refine_k,
-                sparse_refine_layers: src.sparse_refine_layers,
-                sparse_refine_iter: src.sparse_refine_iter,
-                ..ModelConfig::new_v2_spec(scale, nc, src.spec).ok()?
-            };
-            apply_v2_overrides(cfg, &mut mc);
-            mc
-        } else {
-            ModelConfig::new(scale, nc).ok()?
+        let Ok(base) = ModelConfig::new_v2_spec(scale, nc, src.spec) else { return Ok(None) };
+        let mut mc = ModelConfig {
+            iou_head: src.iou_head,
+            spd_stem: src.spd_stem,
+            plus: src.plus,
+            fullpad: src.fullpad,
+            fdr_loops: src.fdr_loops,
+            mhc_neck: src.mhc_neck,
+            wide_p5: src.wide_p5,
+            spatial_pe: src.spatial_pe,
+            area_attn: src.area_attn,
+            aifi_layers: src.aifi_layers,
+            fdr_cls_ctx: src.fdr_cls_ctx,
+            fdr_edge_sample: src.fdr_edge_sample,
+            vit_backbone: src.vit_backbone.clone(),
+            convnext_backbone: src.convnext_backbone.clone(),
+            sta_rich: src.sta_rich,
+            sparse_refine_k: src.sparse_refine_k,
+            sparse_refine_layers: src.sparse_refine_layers,
+            sparse_refine_iter: src.sparse_refine_iter,
+            ..base
         };
-        mc.head = cfg.head.as_str().into();
-        // Folding uses running_var + epsilon, so copying the tensors alone can change predictions.
-        mc.bn_eps = src.bn_eps;
-        Some(mc)
-    }))
+        apply_v2_overrides(cfg, &mut mc);
+        mc
+    } else {
+        if let Some(w) = src.cls_channels {
+            let n = nc.max(1);
+            let c_p3 = crate::model::Scaling::of(&ModelConfig::new(scale, n)?).ch(256);
+            if w != crate::model::head::Detect::cls_width(c_p3, n, None) {
+                cfg.cls_channels.get_or_insert(w);
+            }
+        }
+        let Ok(mc) = ModelConfig::new(scale, nc) else { return Ok(None) };
+        mc
+    };
+    mc.head = cfg.head.as_str().into();
+    // Folding uses running_var + epsilon, so copying the tensors alone can change predictions.
+    mc.bn_eps = src.bn_eps;
+    Ok(Some(mc))
 }
 
 pub(super) fn build_model_config(
@@ -852,9 +852,8 @@ pub(super) fn build_model_config(
         }
     };
     if !is_resume {
-        mconf.dfl_margin = cfg.dfl_margin.unwrap_or_default();
-        mconf.compact_box = cfg.compact_box.unwrap_or_default();
-        mconf.cls_channels = cfg.cls_channels;
+        (mconf.dfl_margin, mconf.compact_box, mconf.cls_channels) =
+            (cfg.dfl_margin.unwrap_or_default(), cfg.compact_box.unwrap_or_default(), cfg.cls_channels);
     }
     Ok(mconf)
 }
@@ -898,14 +897,14 @@ pub(super) fn build_auto_batch_request(
         }
         _ => (None, None, None, None),
     };
-    let vfm_p5_ch = cfg.distill.as_ref().filter(|d| d.has_vfm_p5()).and(vfm_channels);
-    let vfm_p4_ch = cfg.distill.as_ref().filter(|d| d.has_vfm_p4()).and(vfm_channels);
+    let vfm_ch =
+        |f: fn(&crate::loss::DistillConfig) -> bool| cfg.distill.as_ref().filter(|d| f(d)).and(vfm_channels);
     let mut req = super::AutoBatchRequest::from_train_config(cfg, nc, n_train, t_arch, t_head, t_params)?
         .with_model_config(mconf.clone())
-        .with_distill_vfm_channels(vfm_p5_ch)
-        .with_distill_vfm_p4_channels(vfm_p4_ch)
-        .with_distill_vfm_p3_channels(cfg.distill.as_ref().filter(|d| d.has_vfm_p3()).and(vfm_channels))
-        .with_distill_vfm_rel_channels(cfg.distill.as_ref().filter(|d| d.has_vfm_rel()).and(vfm_channels));
+        .with_distill_vfm_channels(vfm_ch(crate::loss::DistillConfig::has_vfm_p5))
+        .with_distill_vfm_p4_channels(vfm_ch(crate::loss::DistillConfig::has_vfm_p4))
+        .with_distill_vfm_p3_channels(vfm_ch(crate::loss::DistillConfig::has_vfm_p3))
+        .with_distill_vfm_rel_channels(vfm_ch(crate::loss::DistillConfig::has_vfm_rel));
     if let Some(tc) = t_cfg {
         req = req.with_teacher_config(tc);
     }

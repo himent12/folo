@@ -334,10 +334,12 @@ impl Forward for Sppf {
             let [y1, y2, y3] = sppf_max_pool_f32(&y0, self.k)?;
             return self.cv2.forward_cat(&[&y0, &y1, &y2, &y3]);
         }
-        let pool = |t: &Tensor| t.max_pool2d(self.k, 1, self.k / 2);
-        let y1 = pool(&y0)?;
-        let y2 = pool(&y1)?;
-        let y3 = pool(&y2)?;
+        let [y1, y2, y3] = {
+            let y1 = y0.max_pool2d(self.k, 1, self.k / 2)?;
+            let y2 = y1.max_pool2d(self.k, 1, self.k / 2)?;
+            let y3 = y2.max_pool2d(self.k, 1, self.k / 2)?;
+            [y1, y2, y3]
+        };
         self.cv2.forward_cat(&[&y0, &y1, &y2, &y3])
     }
 }
@@ -663,17 +665,8 @@ impl Attention {
         let (hi, d) = (ch / hd, ch % hd);
         let o_head = &o_bnhd[(bi * heads + hi) * n * hd..(bi * heads + hi + 1) * n * hd];
         let v_off = (bi * heads + hi) * (2 * kd + hd) * n + (2 * kd + d) * n;
-        Self::write_o_plus_pe_plane_f32(
-            o_head,
-            hd,
-            d,
-            &qkv_s[v_off..v_off + n],
-            &pe_w[ch * 9..ch * 9 + 9],
-            pe_b.map_or(0.0, |bs| bs[ch]),
-            h,
-            w,
-            out_plane,
-        );
+        let (v, w9, b) = (&qkv_s[v_off..v_off + n], &pe_w[ch * 9..ch * 9 + 9], pe_b.map_or(0.0, |bs| bs[ch]));
+        Self::write_o_plus_pe_plane_f32(o_head, hd, d, v, w9, b, h, w, out_plane);
     }
 
     fn run_fused_attn_with_pe(
@@ -691,16 +684,8 @@ impl Attention {
             qkv.with_f32_slice(|qkv_s| {
                 pe_w.with_slice(|ws| {
                     BorrowedF32::with_opt_slice(pe_b.as_ref(), |bs| {
-                        attn_simd::fused_attn_o_bnhd(
-                            qkv_s,
-                            b,
-                            self.heads,
-                            self.key_dim,
-                            self.head_dim,
-                            n,
-                            scale,
-                            o_bnhd,
-                        );
+                        let (h, kd, hd) = (self.heads, self.key_dim, self.head_dim);
+                        attn_simd::fused_attn_o_bnhd(qkv_s, b, h, kd, hd, n, scale, o_bnhd);
                         on_ready(o_bnhd, qkv_s, ws, bs);
                         Ok(())
                     })
@@ -766,12 +751,8 @@ impl Attention {
                     (&buf4[..n], &buf4[n..2 * n], &buf4[2 * n..3 * n], &buf4[3 * n..4 * n]);
                 let [g0, g1, g2, g3] = [grids[ch0], grids[ch0 + 1], grids[ch0 + 2], grids[ch0 + 3]];
                 for p in 0..n {
-                    dst_c4[p] = u32::from_le_bytes([
-                        g0.quantize(p0[p]),
-                        g1.quantize(p1[p]),
-                        g2.quantize(p2[p]),
-                        g3.quantize(p3[p]),
-                    ]);
+                    let bs = [g0.quantize(p0[p]), g1.quantize(p1[p]), g2.quantize(p2[p]), g3.quantize(p3[p])];
+                    dst_c4[p] = u32::from_le_bytes(bs);
                 }
             };
             if b * c * n >= 16_384 {
@@ -914,7 +895,6 @@ impl Forward for C2Psa {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use folo_core::no_grad;
     use folo_core::rng::Rng;
 
     fn assert_bits_eq(got: &Tensor, want: &Tensor, tag: &str) {
@@ -932,33 +912,26 @@ mod tests {
         bt.eval();
         bt.fuse_().unwrap();
         let x_parent = Tensor::rand_uniform([1, 32, 8, 8], -1.0, 1.0, &mut rng);
-        let x_off = x_parent.narrow(1, 16, 16).unwrap();
-        let x_snapshot = x_parent.to_vec::<f32>().unwrap();
+        let (x_off, x_snapshot) = (x_parent.narrow(1, 16, 16).unwrap(), x_parent.to_vec::<f32>().unwrap());
         let bt_ref = bt.forward(&x_off).unwrap();
-        let bt_fast = {
-            let _ng = no_grad();
-            bt.forward(&x_off).unwrap()
-        };
+        let bt_fast = folo_core::with_no_grad(|| bt.forward(&x_off).unwrap());
         assert_bits_eq(&bt_fast, &bt_ref, "Bottleneck narrow offset");
         assert_eq!(x_parent.to_vec::<f32>().unwrap(), x_snapshot);
 
-        // Training backward still flows through both residual and conv branches.
         let xl = Tensor::rand_uniform([1, 16, 4, 4], -1.0, 1.0, &mut rng).requires_grad_();
         assert!(bt.forward(&xl).unwrap().sum_all().unwrap().backward().unwrap().get(&xl).is_some());
 
         let mut psa = PsaBlock::new(16, &mut Init::new(&mut rng)).unwrap();
         psa.eval();
         psa.fuse_().unwrap();
-        let (psa_fast, psa_ref) = {
-            let _ng = no_grad();
+        let (psa_fast, psa_ref) = folo_core::with_no_grad(|| {
             let fast = psa.forward(&x_off).unwrap();
             let (b, _, h, w) = x_off.dims4().unwrap();
-            let qkv = psa.attn.qkv.forward(&x_off).unwrap();
-            let pin = psa.attn.attend_and_pe(&qkv, b, h, w).unwrap();
+            let pin = psa.attn.attend_and_pe(&psa.attn.qkv.forward(&x_off).unwrap(), b, h, w).unwrap();
             let mid = psa.attn.proj.forward(&pin).unwrap().add(&x_off).unwrap();
             let ffn = psa.ffn2.forward(&psa.ffn1.forward(&mid).unwrap()).unwrap();
             (fast, ffn.add(&mid).unwrap())
-        };
+        });
         assert_bits_eq(&psa_fast, &psa_ref, "PsaBlock narrow offset");
         assert_eq!(x_parent.to_vec::<f32>().unwrap(), x_snapshot);
     }

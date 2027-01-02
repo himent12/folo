@@ -209,6 +209,162 @@ pub(crate) fn statistics(m: &dyn Module) -> Vec<f32> {
     m.named_tensors().iter().filter(|t| t.name.contains("running_")).flat_map(|t| f32v(&t.tensor)).collect()
 }
 
+/// Flattened parameter vector and Euclidean EMA lag ratio `||avg - cur|| / ||start - cur||`.
+pub(crate) fn flat_params(m: &dyn Module) -> Vec<f32> {
+    m.parameters().iter().flat_map(f32v).collect()
+}
+
+pub(crate) fn ema_lag_ratio(start: &[f32], average: &[f32], current: &[f32]) -> f32 {
+    let dist = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+    dist(average, current) / dist(start, current)
+}
+
+/// Checks common custom task `.folo` metadata keys (`task`, `family`, `spec`, `arch`, `imgsz`, `classes`).
+#[track_caller]
+pub(crate) fn assert_task_file_meta(
+    file: &folo_nn::io::FoloFile,
+    task: &str,
+    base_arch: &str,
+    imgsz: u32,
+    last_class: Option<(usize, &str)>,
+) -> serde_json::Value {
+    assert_eq!(file.task().as_str(), task);
+    let meta = file.as_custom_metadata().unwrap();
+    assert_eq!((meta.family.as_str(), meta.spec), (format!("folo-{task}").as_str(), 1));
+    let config: serde_json::Value = meta.parse_config().unwrap();
+    assert_eq!(
+        (meta.arch.as_str(), &config["arch"]),
+        (format!("{base_arch}-{task}").as_str(), &base_arch.into())
+    );
+    assert_eq!(config["imgsz"], imgsz);
+    if let Some((idx, name)) = last_class {
+        assert_eq!(config["classes"][idx], name);
+    }
+    config
+}
+
+/// Round-trips a task model through unfused F32, fused F32, and fused F16 `.folo` files.
+macro_rules! task_file_roundtrip {
+    (
+        dir: $dir:expr, task: $task:expr, model: $model:expr, ty: $ty:ty,
+        fwd: |$mf:ident, $x:ident| $fwd:expr,
+        check: |$file:ident, $mc:ident, $back:ident, $fused:ident| $check:expr,
+        wrong: |$path:ident| $wrong:expr $(,)?
+    ) => {{
+        let dir = folo_test_support::TestDir::new($dir);
+        let (x, path) =
+            ($crate::task_head::tests::random_images([1, 3, 64, 64], 4), dir.join(format!("{}.folo", $task)));
+        let mut model: $ty = $model;
+        for ($fused, half) in [(false, false), (true, false), (true, true)] {
+            if $fused && !model.is_fused() {
+                model.fuse().unwrap();
+            }
+            if half {
+                folo_nn::Module::to_dtype(&mut model, folo_core::DType::F16).unwrap();
+            }
+            model.save(&path).unwrap();
+            let $file = folo_nn::io::FoloFile::open(&path).unwrap();
+            assert_eq!($file.task().as_str(), $task);
+            let $back = <$ty>::open(&path).unwrap();
+            let $mc = &model;
+            $check;
+            $crate::task_head::tests::assert_named_tensors_eq(&$back, &model);
+            if !half {
+                let _g = folo_core::no_grad();
+                let run = |$mf: &$ty, $x: &folo_core::Tensor| $crate::test_util::f32v(&($fwd));
+                assert_eq!(run(&$back, &x), run(&model, &x));
+            }
+            assert_eq!(<$ty>::from_file(&$file, folo_nn::io::Purpose::Training).is_err(), $fused);
+            let $path = &path;
+            let e: String = $wrong;
+            assert!(e.contains(&format!("`{}`", $task)), "{e}");
+        }
+    }};
+}
+pub(crate) use task_file_roundtrip;
+
+/// Verifies fused GPU forward outputs (and optional F16) match CPU outputs across configs.
+macro_rules! gpu_forward_parity {
+    ($cfgs:expr, $f16_tol:expr, |$cfg:ident| $build:expr, |$mf:ident, $x:ident| $fwd:expr, |$mp:ident| $pred:expr) => {{
+        let Some((device, ctx)) = $crate::test_util::test_gpu_context() else { return };
+        let x = $crate::task_head::tests::random_images([2, 3, 64, 96], 9);
+        let dtypes = match $f16_tol {
+            Some(tol) => $crate::task_head::tests::gpu_test_dtypes(&ctx, tol),
+            None => vec![(folo_core::DType::F32, 1e-3)],
+        };
+        for (i, $cfg) in ($cfgs).iter().enumerate() {
+            let mut model = $build;
+            model.fuse().unwrap();
+            let _g = folo_core::no_grad();
+            let want: Vec<folo_core::Tensor> = {
+                let ($mf, $x) = (&model, &x);
+                $fwd
+            };
+            for &(dtype, tol) in &dtypes {
+                folo_nn::Module::to_device(&mut model, folo_core::Device::Cpu).unwrap();
+                folo_nn::Module::to_dtype(&mut model, dtype).unwrap();
+                folo_nn::Module::to_device(&mut model, device).unwrap();
+                let gx = x.to_device(device).unwrap().to_dtype(dtype).unwrap();
+                let got: Vec<folo_core::Tensor> = {
+                    let ($mf, $x) = (&model, &gx);
+                    $fwd
+                };
+                for (g, w) in got.iter().zip(&want) {
+                    $crate::task_head::tests::assert_same(g, w, tol, &format!("config {i} in {dtype}"));
+                }
+                let $mp = &model;
+                $pred;
+            }
+            folo_nn::Module::to_device(&mut model, folo_core::Device::Cpu).unwrap();
+        }
+    }};
+}
+pub(crate) use gpu_forward_parity;
+
+/// Defines paired `v1` and `v2` `#[test]` functions invoking a common checker.
+macro_rules! v1_v2_tests {
+    ($v1:ident, $v2:ident => $check:expr, $classes:expr) => {
+        #[test]
+        fn $v1() {
+            ($check)(&$crate::task_head::tests::configs($classes)[0]);
+        }
+        #[test]
+        fn $v2() {
+            ($check)(&$crate::task_head::tests::configs($classes)[1]);
+        }
+    };
+}
+pub(crate) use v1_v2_tests;
+
+/// Verifies CPU backward reaches every parameter with finite non-zero gradients and matches GPU gradients.
+pub(crate) fn check_dense_grad_parity<M: Module>(
+    mut model: M,
+    images: &Tensor,
+    tol: f32,
+    noise_scale: f32,
+    loss_fn: impl Fn(&M, &Tensor) -> (Tensor, f32),
+) -> Option<(Device, M)> {
+    let run = |m: &M, x: &Tensor| {
+        let (loss, val) = loss_fn(m, x);
+        let grads = loss.backward().unwrap();
+        let read = |(name, p): (String, Tensor)| {
+            let g = f32v(grads.get(&p).unwrap_or_else(|| panic!("{name} has no gradient")));
+            (name, g)
+        };
+        (val, m.named_parameters().into_iter().map(read).collect::<Vec<_>>())
+    };
+    let (want_loss, want) = run(&model, images);
+    for (name, g) in &want {
+        assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| *v != 0.0), "gradient of {name}");
+    }
+    let (device, _) = test_gpu_context()?;
+    model.to_device(device).unwrap();
+    let (on_gpu, got) = run(&model, &images.to_device(device).unwrap());
+    assert!((on_gpu - want_loss).abs() < 1e-3 * want_loss, "{on_gpu} is not {want_loss}");
+    assert_grad_norms_close(&got, &want, tol, noise_scale);
+    Some((device, model))
+}
+
 /// Generates the four shared `FitConfig`-based trainer tests (step-loop parity, GPU parity, refused
 /// batches, and malformed-batch rollback) for classify and OBB trainer test modules.
 macro_rules! fit_trainer_tests {
@@ -382,17 +538,14 @@ pub(crate) fn check_average<M: TaskModel>(
     data: &dyn TaskDataset<M::Label>,
     loss: M::LossConfig,
 ) {
-    let weights = |m: &M| m.parameters().iter().flat_map(f32v).collect::<Vec<_>>();
-    let distance = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
-    // How far the average is behind the current weights, as a share of the way they went.
     let lag = |start: &dyn Fn() -> M| {
         let [average, current] = [true, false].map(|ema| {
             let cfg = TaskTrainConfig { epochs: 12, batch: 1, nbs: 1, imgsz: 64, ema, ..Default::default() };
             let mut trainer = TaskTrainer::new(start(), loss.clone(), cfg, 1).unwrap();
             trainer.fit(data, None, |_, _, _| Ok(true)).unwrap();
-            weights(&trainer.into_model().unwrap())
+            flat_params(&trainer.into_model().unwrap())
         });
-        distance(&average, &current) / distance(&weights(&start()), &current)
+        ema_lag_ratio(&flat_params(&start()), &average, &current)
     };
     let scratch = lag(&new);
     let tuned = lag(&|| {

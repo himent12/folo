@@ -233,24 +233,24 @@ mod tests {
     use folo_data::{DataLoader, LoaderConfig, Split};
 
     fn test_gpu_ctx() -> Option<GpuContext> {
-        let Ok(ctx) = GpuContext::new() else {
-            eprintln!("note: skipping GPU test, no adapter");
-            return None;
-        };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            eprintln!("note: skipping GPU test on a software adapter");
-            return None;
-        }
-        Some(ctx)
+        let ctx = GpuContext::new().ok()?;
+        (ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok()).then_some(ctx)
     }
 
-    /// A batch staged on a lost device comes out of the feeder as a folo-core error that folo-gpu recognises as
-    /// device loss (so the trainer names the checkpoint to resume from), not as a generic failure.
+    fn padded(bytes: usize) -> u64 {
+        folo_gpu::context::staging_size(bytes as u64, u64::MAX)
+    }
+
     #[test]
     fn feeder_reports_a_lost_device() {
         let Some(ctx) = test_gpu_ctx() else { return };
-        let cfg = SyntheticConfig { images: 4, imgsz: 64, ..SyntheticConfig::default() };
-        let ds = std::sync::Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
+        let ds = Arc::new(
+            SyntheticDataset::new(
+                SyntheticConfig { images: 4, imgsz: 64, ..SyntheticConfig::default() },
+                Split::Train,
+            )
+            .unwrap(),
+        );
         let lc =
             LoaderConfig { batch_size: 2, imgsz: 64, workers: 1, u8_images: true, ..LoaderConfig::default() };
         let loader = DataLoader::new(ds, lc).unwrap();
@@ -258,19 +258,13 @@ mod tests {
         let mut feed = Feeder::new(loader.epoch(0), ctx, 2, false, |_| Ok(())).unwrap();
         match feed.next() {
             Some(Err(Error::Core(e))) => assert!(folo_gpu::is_device_lost(&e), "{e}"),
-            other => panic!("expected a device-lost error, got {:?}", other.map(|r| r.map(|_| ()))),
+            other => panic!("expected device-lost error, got {:?}", other.map(|r| r.map(|_| ()))),
         }
-        assert!(feed.next().is_none(), "the feeder stops after the error");
-    }
-
-    /// The bytes a staging buffer really takes.
-    fn padded(bytes: usize) -> u64 {
-        folo_gpu::context::staging_size(bytes as u64, u64::MAX)
+        assert!(feed.next().is_none());
     }
 
     #[test]
-    fn stage_depth_scales_with_memory_budget() {
-        // Buffers of 64 MiB have no unused bytes, so four of them take exactly the budget.
+    fn stage_depth_and_vfm_staging_budget() {
         assert_eq!(4 * padded(64 << 20), FEED_STAGE_MAX_BYTES as u64);
         for (bytes, want) in [
             (0, FEED_STAGE_MAX_DEPTH),
@@ -286,32 +280,32 @@ mod tests {
         ] {
             assert_eq!(stage_depth_for_bytes(bytes), want, "bytes={bytes}");
         }
-    }
-
-    #[test]
-    fn targets_above_a_batchs_staging_share_stay_on_the_host() {
-        // 384 channels at 640 px: P5 is 20x20, P4 40x40 and P3 80x80 `f32` cells per image.
         let pixels = |b: usize| b * 3 * 640 * 640;
         let vfm = |b: usize, c: usize| [20usize, 40, 80].map(|g| Some(4 * b * c * g * g));
         let fits = |b, c| targets_within(pixels(b), vfm(b, c), STAGE_BATCH_MAX_BYTES);
-        assert_eq!(fits(4, 384), [true, true, true]);
-        assert_eq!(fits(16, 384), [true, true, false]);
-        assert_eq!(fits(16, 768), [true, true, false]);
-        assert_eq!(fits(32, 768), [true, false, false]);
-        assert_eq!(fits(128, 384), [false; 3], "the pixels alone take the share");
-        // An absent or oversized target leaves its room to the next, and the limit itself still fits.
+        for (b, c, want) in [
+            (4, 384, [true, true, true]),
+            (16, 384, [true, true, false]),
+            (16, 768, [true, true, false]),
+            (32, 768, [true, false, false]),
+            (128, 384, [false; 3]),
+        ] {
+            assert_eq!(fits(b, c), want);
+        }
         let mib = |n: usize| Some(n << 20);
         assert_eq!(targets_within(16 << 20, [None, mib(128), mib(112)], 128 << 20), [false, false, true]);
         assert_eq!(targets_within(16 << 20, [mib(112), mib(1), None], 128 << 20), [true, false, false]);
-        // Two overlapping batches never exceed the budget of the whole feeder by more than the unused bytes of their
-        // buffers up to 16 MiB.
         for (b, c) in (1..=64).flat_map(|b| [384, 768, 1024].map(|c| (b, c))) {
-            let staged = vfm(b, c).into_iter().zip(fits(b, c)).filter(|t| t.1).filter_map(|t| t.0);
-            let buffers: Vec<usize> = staged.chain([pixels(b)]).collect();
+            let buffers: Vec<usize> = vfm(b, c)
+                .into_iter()
+                .zip(fits(b, c))
+                .filter(|t| t.1)
+                .filter_map(|t| t.0)
+                .chain([pixels(b)])
+                .collect();
             let batch: u64 = buffers.iter().map(|&bytes| padded(bytes)).sum();
             let small = buffers.iter().filter(|&&bytes| staging_class(bytes) <= 16 << 20).count() as u64;
-            let most = FEED_STAGE_MAX_BYTES as u64 + 2 * small * 256;
-            assert!(2 * batch <= most, "batch {b}, {c} channels: {batch} B");
+            assert!(2 * batch <= FEED_STAGE_MAX_BYTES as u64 + 2 * small * 256, "b={b} c={c}");
         }
     }
 
@@ -319,7 +313,7 @@ mod tests {
     fn feeder_preserves_order_recycles_and_stops_cleanly_on_early_drop() {
         let Some(ctx) = test_gpu_ctx() else { return };
         let cfg = SyntheticConfig { images: 12, imgsz: 64, val_fraction: 0.0, ..SyntheticConfig::default() };
-        let ds = std::sync::Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
+        let ds = Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
         let lc = LoaderConfig {
             batch_size: 2,
             imgsz: 64,
@@ -330,17 +324,13 @@ mod tests {
             ..LoaderConfig::default()
         };
         let loader = DataLoader::new(ds, lc).unwrap();
-        let feed = Feeder::new(loader.epoch(0), ctx.clone(), 2, false, |_| Ok(())).unwrap();
         let mut seen = Vec::new();
-        for item in feed {
+        for item in Feeder::new(loader.epoch(0), ctx.clone(), 2, false, |_| Ok(())).unwrap() {
             let (batch, staged, ()) = item.unwrap();
-            assert!(batch.images_u8.is_empty(), "keep_pixels=false recycles batch pixels");
-            assert_eq!(staged.len(), (2 * 3 * 64 * 64) as u64);
+            assert!(batch.images_u8.is_empty() && staged.len() == (2 * 3 * 64 * 64) as u64);
             seen.extend(batch.meta.iter().map(|m| m.index));
         }
         assert_eq!(seen, (0..12).collect::<Vec<_>>());
-
-        // Early drop after 1 batch must exit cleanly and allow subsequent epochs on the same loader.
         let mut early = Feeder::new(loader.epoch(1), ctx.clone(), 2, false, |_| Ok(())).unwrap();
         assert!(early.next().unwrap().is_ok());
         drop(early);

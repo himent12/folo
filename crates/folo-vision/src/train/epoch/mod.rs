@@ -108,19 +108,19 @@ impl Trainer {
                 freeze_bn(aux);
             }
         }
-        let loss_cfg = self.epoch_loss_cfg(e);
-        let o2o_cfg = loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal);
-        let epoch_distill = self.epoch_distill(e);
-        let distill = epoch_distill.as_ref();
+        let (loss_cfg, epoch_distill) = (self.epoch_loss_cfg(e), self.epoch_distill(e));
+        let (o2o_cfg, distill) = (loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal), epoch_distill.as_ref());
         let with_teacher = self.teacher.is_some() && distill.is_some();
-        let need_kd_asg = with_teacher && distill.is_some_and(DistillConfig::needs_assignment);
-        let want_cwd = with_teacher && distill.is_some_and(|d| d.cwd_gain > 0.0);
-        let want_cross_kd = with_teacher && distill.is_some_and(|d| d.cross_kd_gain > 0.0);
-        let want_vfm = distill.is_some_and(DistillConfig::has_vfm);
-        let want_sparse_aux = self.cfg.sparse_aux_gain > 0.0;
-        let want_sparse_cdn = self.cfg.sparse_cdn_gain > 0.0;
-        let want_sparse_train = want_sparse_aux || want_sparse_cdn;
-        let swarm_rank = self.swarm.as_ref().map_or(0, |s| s.rank());
+        let (need_kd_asg, want_cwd, want_cross_kd, want_vfm) = (
+            with_teacher && distill.is_some_and(DistillConfig::needs_assignment),
+            with_teacher && distill.is_some_and(|d| d.cwd_gain > 0.0),
+            with_teacher && distill.is_some_and(|d| d.cross_kd_gain > 0.0),
+            distill.is_some_and(DistillConfig::has_vfm),
+        );
+        let (want_sparse_aux, want_sparse_cdn) =
+            (self.cfg.sparse_aux_gain > 0.0, self.cfg.sparse_cdn_gain > 0.0);
+        let (want_sparse_train, swarm_rank) =
+            (want_sparse_aux || want_sparse_cdn, self.swarm.as_ref().map_or(0, |s| s.rank()));
         self.acc.zero();
         let (nb, acc_n) = (self.nb, self.accumulate);
         let decay = self.opt.groups().iter().position(|g| g.name == "decay").unwrap_or(0);
@@ -134,8 +134,8 @@ impl Trainer {
             Some((pe, src)) if pe == e => src,
             _ => self.start_epoch(e)?,
         };
-        let phase = self.mosaic_phase(e);
-        let aux_eval_ok = self.aux_head.as_ref().map_or(Ok(true), RunningStats::all_finite_eval)?;
+        let (phase, aux_eval_ok) =
+            (self.mosaic_phase(e), self.aux_head.as_ref().map_or(Ok(true), RunningStats::all_finite_eval)?);
         if !RunningStats::all_finite_eval(&self.model)? || !aux_eval_ok {
             return Err(Error::Failed(format!(
                 "epoch {}: frozen BatchNorm running statistics contain non-finite values; check loaded weights or checkpoint",
@@ -146,8 +146,7 @@ impl Trainer {
         if let Some(aux) = &self.aux_head {
             snapshot.extend_training(aux)?;
         }
-        let mut snapshot_dirty = false;
-        let (mut k, mut batch_start) = (0usize, Instant::now());
+        let (mut snapshot_dirty, mut k, mut batch_start) = (false, 0usize, Instant::now());
         let in_dt = if self.scaler.is_some() && folo_core::backend::computes_f16(self.device) {
             DType::F16
         } else {
@@ -203,22 +202,9 @@ impl Trainer {
             }
             let teacher_batch =
                 self.teacher.as_ref().filter(|_| with_teacher).map(|t| t.batch(&x)).transpose()?;
-            let project_distill = |pyr: &[Tensor; 3]| -> Result<(Option<[Tensor; 3]>, VfmStepPreds)> {
-                let s_pyr = want_cwd
-                    .then(|| self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(pyr))
-                    .transpose()?;
-                let vp = project_vfm_scales(self.distill_adapters.as_ref(), pyr, distill)?;
-                Ok((s_pyr, vp))
-            };
-            let project_cross = |cf: crate::model::v2::CrossKdFeatures| -> Result<_> {
-                match &self.distill_adapters {
-                    Some(ad) if ad.has_cross_kd() => Ok(ad.project_cross_features(&cf)?),
-                    _ => Ok(cf),
-                }
-            };
             let (det_out, student_pyramid, vfm_preds, cross_in, aux_head_raw, sparse_out) = {
                 let _amp = self.scaler.is_some().then(folo_core::autocast);
-                if want_sparse_train {
+                let (out, bb_taps, neck_pyr, cross_feats, sparse) = if want_sparse_train {
                     let cdn_targets = cdn_pixel_targets.as_deref().unwrap_or(&targets);
                     let sparse_ctx = crate::model::v2::SparseTrainContext {
                         want_aux_layers: want_sparse_aux,
@@ -231,46 +217,54 @@ impl Trainer {
                             seed: crate::model::v2::sparse_cdn_seed(self.cfg.seed, e, k, swarm_rank),
                         }),
                     };
-                    let want_pyr = want_cwd || want_vfm;
-                    let pass = self.model.forward_sparse_train(
+                    let p = self.model.forward_sparse_train(
                         &x,
                         self.aux_head.is_some(),
-                        want_pyr,
+                        want_cwd || want_vfm,
                         want_cross_kd,
                         &sparse_ctx,
                     )?;
-                    let aux_raw = match (&self.aux_head, pass.backbone_taps) {
-                        (Some(aux_head), Some(bb_taps)) => {
-                            Some(aux_head.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]])?)
-                        }
-                        _ => None,
-                    };
-                    let cross_in = pass.cross_features.map(project_cross).transpose()?;
-                    let (s_pyr, vp) = match &pass.neck_pyramid {
-                        Some(pyr) => project_distill(pyr)?,
-                        None => (None, VfmStepPreds::default()),
-                    };
-                    (pass.output, s_pyr, vp, cross_in, aux_raw, pass.sparse)
-                } else if let Some(aux_head) = &self.aux_head {
-                    let taps = self.model.forward_training_taps(&x, want_cross_kd)?;
-                    let bb_taps = taps.backbone_taps;
-                    let aux_raw = aux_head.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]])?;
-                    drop(bb_taps);
-                    let cross_in = taps.cross_features.map(project_cross).transpose()?;
-                    let (s_pyr, vp) = project_distill(&taps.neck_pyramid)?;
-                    (taps.output, s_pyr, vp, cross_in, Some(aux_raw), Default::default())
+                    (p.output, p.backbone_taps, p.neck_pyramid, p.cross_features, p.sparse)
+                } else if self.aux_head.is_some() {
+                    let t = self.model.forward_training_taps(&x, want_cross_kd)?;
+                    (
+                        t.output,
+                        Some(t.backbone_taps),
+                        Some(t.neck_pyramid),
+                        t.cross_features,
+                        Default::default(),
+                    )
                 } else if want_cross_kd {
-                    let (out, pyr, cross_feats) = self.model.forward_with_pyramid_and_cross_features(&x)?;
-                    let cross_in = project_cross(cross_feats)?;
-                    let (s_pyr, vp) = project_distill(&pyr)?;
-                    (out, s_pyr, vp, Some(cross_in), None, Default::default())
+                    let (o, p, cf) = self.model.forward_with_pyramid_and_cross_features(&x)?;
+                    (o, None, Some(p), Some(cf), Default::default())
                 } else if want_cwd || want_vfm {
-                    let (out, pyr) = self.model.forward_with_pyramid(&x)?;
-                    let (s_pyr, vp) = project_distill(&pyr)?;
-                    (out, s_pyr, vp, None, None, Default::default())
+                    let (o, p) = self.model.forward_with_pyramid(&x)?;
+                    (o, None, Some(p), None, Default::default())
                 } else {
-                    (self.model.forward(&x)?, None, VfmStepPreds::default(), None, None, Default::default())
-                }
+                    (self.model.forward(&x)?, None, None, None, Default::default())
+                };
+                let aux_raw = match (&self.aux_head, bb_taps) {
+                    (Some(h), Some(t)) => Some(h.forward([&t[0], &t[1], &t[2]])?),
+                    _ => None,
+                };
+                let cross_in = cross_feats
+                    .map(|cf| match &self.distill_adapters {
+                        Some(ad) if ad.has_cross_kd() => Ok(ad.project_cross_features(&cf)?),
+                        _ => Ok::<_, Error>(cf),
+                    })
+                    .transpose()?;
+                let (s_pyr, vp) = match &neck_pyr {
+                    Some(pyr) => (
+                        want_cwd
+                            .then(|| {
+                                self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(pyr)
+                            })
+                            .transpose()?,
+                        project_vfm_scales(self.distill_adapters.as_ref(), pyr, distill)?,
+                    ),
+                    None => (None, VfmStepPreds::default()),
+                };
+                (out, s_pyr, vp, cross_in, aux_raw, sparse)
             };
             let cross_out = match (&self.teacher, cross_in) {
                 (Some(t), Some(ci)) => Some(t.cross_forward(&ci)?),

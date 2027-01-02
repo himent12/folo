@@ -86,6 +86,7 @@ impl<'a> Int8<'a> {
     }
 
     /// `conv`'s packed weights for inputs `parts` (cached on `conv.conv.weight`).
+    #[cfg(test)]
     fn qconv_view(
         &self,
         conv: ConvView<'_>,
@@ -220,8 +221,30 @@ impl<'a> Int8<'a> {
         ]
     }
 
-    /// Execute the int8 conv into `out`, borrowing all input C4 views and the cached [`QConv`] from `self.pool`
-    /// simultaneously with zero mutex locks or `Arc` refcount traffic on steady-state cache hit.
+    /// Look up or pack `conv` for step `conv_step` in `self.pool`, returning `Some(qc)` only on the rare
+    /// hash-collision fallback (which callers must not store in the step cache).
+    #[inline]
+    pub(super) fn resolve_step_conv(
+        &self,
+        conv: ConvView<'_>,
+        pkeys: &[(&Arc<[Grid]>, usize, usize)],
+        allow_decouple: bool,
+        pack: impl FnOnce() -> Result<(Arc<QConv>, Option<ConvLiveness>)>,
+    ) -> Result<(usize, Option<Arc<QConv>>)> {
+        let step = self.conv_step.get();
+        self.conv_step.set(step + 1);
+        if self.pool.borrow().conv_hit(step, conv, pkeys, allow_decouple) {
+            return Ok((step, None));
+        }
+        let (qc, liveness) = pack()?;
+        if let Some(live) = liveness {
+            self.pool.borrow_mut().store_conv(step, conv, pkeys, allow_decouple, live, qc);
+            Ok((step, None))
+        } else {
+            Ok((step, Some(qc)))
+        }
+    }
+
     fn run_view(
         &self,
         name: &str,
@@ -235,22 +258,25 @@ impl<'a> Int8<'a> {
             return Err(Error::Invalid(format!("int8 {name}: parts of different shapes")));
         }
         let allow_decouple = self.plan.cal.version >= VERSION_V2;
-        let step = self.conv_step.get();
-        self.conv_step.set(step + 1);
-        let uncached = map_parts_try(
+        let (step, uncached) = map_parts_try(
             parts,
             |a| Ok((&a.m.bg.as_ref().grids, a.m.grid_offset, a.m.dims[1])),
             |pkeys| {
-                if self.pool.borrow().conv_hit(step, conv, pkeys, allow_decouple) {
-                    return Ok(None);
-                }
-                let (qc, liveness) = self.qconv_view(conv, parts)?;
-                if let Some(live) = liveness {
-                    self.pool.borrow_mut().store_conv(step, conv, pkeys, allow_decouple, live, qc);
-                    Ok(None)
-                } else {
-                    Ok(Some(qc))
-                }
+                self.resolve_step_conv(conv, pkeys, allow_decouple, || {
+                    map_parts_try(
+                        parts,
+                        |a| {
+                            Ok(PartKeyRef {
+                                grids_arc: &a.m.bg.as_ref().grids,
+                                grid_offset: a.m.grid_offset,
+                                channels: a.m.dims[1],
+                                grids_hash: a.m.grids_hash,
+                                max_scale: a.m.max_scale,
+                            })
+                        },
+                        |pk| load_qconv_view(conv, pk, allow_decouple),
+                    )
+                })
             },
         )?;
         let pool = self.pool.borrow();

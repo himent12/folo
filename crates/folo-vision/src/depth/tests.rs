@@ -18,7 +18,10 @@ use crate::export::onnx::proto::Dim;
 use crate::export::onnx::{DynamicAxes, OnnxOptions};
 use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, HeadMode};
-use crate::task_head::tests::{assert_grad_norms_close, assert_same, configs, random_images, randomize};
+use crate::task_head::tests::{
+    assert_same, check_dense_grad_parity, configs, ema_lag_ratio, flat_params, random_images, randomize,
+    v1_v2_tests,
+};
 use crate::test_util::{f32v, test_gpu_context};
 
 const RANGE: DepthRange = DepthRange { min_depth: 0.5, max_depth: 12.0 };
@@ -83,15 +86,10 @@ fn levels_are_those_of_the_detection_head() {
     }
 }
 
-#[test]
-fn v1_depths_stay_in_range_and_fusing_keeps_them() {
-    check_depths(&configs(1)[0]);
-}
-
-#[test]
-fn v2_depths_stay_in_range_and_fusing_keeps_them() {
-    check_depths(&configs(1)[1]);
-}
+v1_v2_tests!(
+    v1_depths_stay_in_range_and_fusing_keeps_them,
+    v2_depths_stay_in_range_and_fusing_keeps_them => check_depths, 1
+);
 
 fn check_depths(cfg: &ModelConfig) {
     let x = random_images([2, 3, 64, 96], 2);
@@ -590,53 +588,32 @@ fn training_learns_the_depth_of_two_rooms() {
 fn the_average_keeps_up_with_a_run_from_scratch() {
     let data = rooms(1);
     let net = || FoloDepthModel::new(&configs(1)[0], RANGE, &mut Rng::seed(1)).unwrap();
-    let weights = |m: &FoloDepthModel| m.parameters().iter().flat_map(f32v).collect::<Vec<_>>();
     let [average, current] = [true, false].map(|ema| {
         let cfg = DepthTrainConfig { epochs: 12, batch: 1, nbs: 1, ema, ..overfit_config() };
         let mut trainer = DepthTrainer::new(net(), DepthLossConfig::default(), cfg, 1).unwrap();
         trainer.fit(&data, None, |_, _, _| Ok(true)).unwrap();
-        weights(&trainer.into_model().unwrap())
+        flat_params(&trainer.into_model().unwrap())
     });
-    let distance = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
-    // As a share of the way that the current weights went.
-    let behind = distance(&average, &current) / distance(&weights(&net()), &current);
+    let behind = ema_lag_ratio(&flat_params(&net()), &average, &current);
     assert!(behind < 0.01, "the average is {behind} behind");
 }
 
-#[test]
-fn v1_steps_are_the_same_on_a_gpu_and_reach_every_weight() {
-    check_step(&configs(1)[0]);
-}
-
-#[test]
-fn v2_steps_are_the_same_on_a_gpu_and_reach_every_weight() {
-    check_step(&configs(1)[1]);
-}
+v1_v2_tests!(
+    v1_steps_are_the_same_on_a_gpu_and_reach_every_weight,
+    v2_steps_are_the_same_on_a_gpu_and_reach_every_weight => check_step, 1
+);
 
 fn check_step(cfg: &ModelConfig) {
     let data = rooms(2);
     let batch = batches(&data, 2, 64).remove(0);
     let truth = Tensor::from_vec(batch.depths.clone(), batch.depth_shape).unwrap();
-    let mut m = model(cfg, 21);
-    let run = |m: &FoloDepthModel, device: Device| {
-        let x = Tensor::from_vec(batch.images.clone(), batch.shape).unwrap().to_device(device).unwrap();
-        let loss = depth_loss(&m.forward(&x).unwrap(), &truth, &RANGE, &Default::default()).unwrap();
-        let grads = loss.total.backward().unwrap();
-        let get = |(name, p): (String, Tensor)| {
-            let g = f32v(grads.get(&p).unwrap_or_else(|| panic!("{name} has no gradient")));
-            (name, g)
-        };
-        (loss.items.total(), m.named_parameters().into_iter().map(get).collect::<Vec<_>>())
+    let images = Tensor::from_vec(batch.images.clone(), batch.shape).unwrap();
+    let Some((device, m)) = check_dense_grad_parity(model(cfg, 21), &images, 2e-2, 1e-5, |m, x| {
+        let loss = depth_loss(&m.forward(x).unwrap(), &truth, &RANGE, &Default::default()).unwrap();
+        (loss.total, loss.items.total())
+    }) else {
+        return;
     };
-    let (loss, want) = run(&m, Device::Cpu);
-    for (name, g) in &want {
-        assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| *v != 0.0), "gradient of {name}");
-    }
-    let Some((device, _)) = test_gpu_context() else { return };
-    m.to_device(device).unwrap();
-    let (on_gpu, got) = run(&m, device);
-    assert!((on_gpu - loss).abs() < 1e-3 * loss, "{on_gpu} is not {loss}");
-    assert_grad_norms_close(&got, &want, 2e-2, 1e-5);
     let cfg = DepthTrainConfig { batch: 2, nbs: 2, epochs: 1, ..overfit_config() };
     let mut trainer = DepthTrainer::new(m, Default::default(), cfg, 2).unwrap();
     let loss = trainer.step(batch.clone()).unwrap();

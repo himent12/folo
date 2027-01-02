@@ -2,23 +2,15 @@
 
 use super::*;
 use crate::model::{FoloModel, ModelConfig};
-use crate::test_util::{det_bits, tiny_synth_dataset};
+use crate::test_util::{det_bits, test_rank_table, tiny_synth_dataset};
 use crate::val::{ValConfig, validate, validate_refined_edges_detector};
-use crate::{PredictConfig, Predictor, RankTable};
+use crate::{PredictConfig, Predictor};
 use folo_data::Image;
 use folo_nn::io::{ModelFile, Purpose, save_weights};
 use folo_test_support::TestDir;
 
 fn rank(shift: f32) -> Arc<LoadedRankTable> {
-    Arc::new(LoadedRankTable::Base(Box::new(RankTable {
-        center: [0.; 25],
-        gain: [1.; 25],
-        bias: [0.; 12],
-        output: [0.; 12],
-        linear: [0.; 25],
-        shift,
-        input: [[0.; 12]; 25],
-    })))
+    Arc::new(LoadedRankTable::Base(Box::new(test_rank_table(shift))))
 }
 
 fn save(path: &std::path::Path, rank: &str, edge: &str) {
@@ -194,17 +186,7 @@ fn predictor_uses_the_current_weights_after_reload() {
 }
 
 fn iou_table() -> String {
-    LoadedRankTable::Iou(Box::new(RankTable {
-        center: [0.; 27],
-        gain: [1.; 27],
-        bias: [0.; 12],
-        output: [0.; 12],
-        linear: [0.; 27],
-        shift: 0.,
-        input: [[0.; 12]; 27],
-    }))
-    .to_compact_json_string()
-    .unwrap()
+    LoadedRankTable::Iou(Box::new(test_rank_table(0.0))).to_compact_json_string().unwrap()
 }
 
 #[test]

@@ -79,8 +79,8 @@ fn apply_readout_correction(p: f32, z: f32, correction: f32, fallback_nonfinite:
 #[inline]
 fn eval_correction<const F: usize>(features: &[f32; F], table: &RankTable<F>, guard_denom: bool) -> f32 {
     let (mut hidden, mut correction) = (table.bias, table.shift);
-    for j in 0..F {
-        let value = ((features[j] - table.center[j]) * table.gain[j]).clamp(-3., 3.);
+    for (j, &f) in features.iter().enumerate() {
+        let value = ((f - table.center[j]) * table.gain[j]).clamp(-3., 3.);
         correction += value * table.linear[j];
         for (u, w) in hidden.iter_mut().zip(table.input[j]) {
             *u += value * w;
@@ -187,8 +187,7 @@ impl Sources {
             slots[pos] = (slot, p);
         }
         let mut top = Self { count, ..Self::default() };
-        for s in 0..count {
-            let (slot, p) = slots[s];
+        for (s, &(slot, p)) in slots.iter().enumerate().take(count) {
             let c = boxes[slot];
             let (cw, ch) = (c.width().max(1.), c.height().max(1.));
             top.slot[s] = slot;

@@ -80,11 +80,9 @@ impl LoraRun {
     pub(super) fn adapters(&self) -> &LoraAdapters {
         &self.adapters
     }
-
     pub(super) fn trains_bn(&self) -> bool {
         self.train_bn
     }
-
     /// Keep only the trained parameters in the optimizer's groups, and add the factors.
     pub(super) fn restrict(&self, groups: &mut StandardGroups) {
         for g in [&mut groups.decay, &mut groups.bn, &mut groups.bias] {
@@ -92,7 +90,6 @@ impl LoraRun {
         }
         groups.decay.extend(self.named_parameters());
     }
-
     /// Put the frozen BatchNorm layers in evaluation mode. Call it after `model.train()`.
     pub(super) fn freeze_bn(&self, model: &Detector) {
         if !self.train_bn {
@@ -103,12 +100,10 @@ impl LoraRun {
             });
         }
     }
-
     /// Turn the gradients of the adapted weights into those of their factors.
     pub(super) fn project(&self, grads: &mut Grads) -> Result<()> {
         Ok(self.adapters.project_grads(grads)?)
     }
-
     /// After an optimizer step: write the new weights into the model and average the factors with the EMA's `decay`.
     pub(super) fn stepped(&mut self, decay: Option<f64>) -> Result<()> {
         self.adapters.write_weights()?;
@@ -117,7 +112,6 @@ impl LoraRun {
         }
         Ok(())
     }
-
     /// Write the adapted weights of the EMA model. They are stale after every step until then.
     pub(super) fn sync_ema(&self, model: Option<&ModelEma<Detector>>) -> Result<()> {
         if let (Some(factors), Some(model)) = (&self.ema, model) {
@@ -125,13 +119,11 @@ impl LoraRun {
         }
         Ok(())
     }
-
     /// Restore `lora.*` from a checkpoint whose model and EMA are already loaded.
     pub(super) fn restore(&mut self, file: &ModelFile) -> Result<()> {
         self.fingerprint = None;
         Ok(file.as_folo_file().restore_lora(self)?)
     }
-
     /// What the writer needs to make an adapter file from the tensors of a checkpoint.
     pub(super) fn sidecar(&mut self, model: &Detector, meta: BTreeMap<String, String>) -> Result<Sidecar> {
         let base = match &self.fingerprint {
@@ -146,36 +138,40 @@ impl LoraRun {
             meta,
         })
     }
-
     /// The startup log line.
     pub(super) fn summary(&self, model: &Detector) -> String {
         let c = self.adapters.config();
-        let adapters = self.num_parameters();
-        let params = model.named_parameters();
-        let full: usize =
-            params.iter().filter(|(n, _)| self.trained.contains(n)).map(|(_, t)| t.numel()).sum();
-        let total = model.num_parameters();
+        let full: usize = model
+            .named_parameters()
+            .iter()
+            .filter(|(n, _)| self.trained.contains(n))
+            .map(|(_, t)| t.numel())
+            .sum();
         let skipped = match self.adapters.grouped_layers().len() {
             0 => String::new(),
             n => format!("; depthwise and grouped convolutions have no low-rank form and stay frozen ({n})"),
         };
         format!(
-            "LoRA: rank {}, alpha {} (scale {}) on {} layers of a model with {total} parameters; trains {adapters} in \
+            "LoRA: rank {}, alpha {} (scale {}) on {} layers of a model with {} parameters; trains {} in \
              the adapters and {full} in the head{}{skipped}",
             c.rank,
             c.alpha,
             c.scale(),
             self.adapters.factors().0.len(),
+            model.num_parameters(),
+            self.num_parameters(),
             if self.train_bn { " and BatchNorm layers" } else { "; other BatchNorm layers are frozen" },
         )
     }
-}
-
-impl LoraRun {
     /// A warning if the adapters are not small, which is the point of them.
     pub(super) fn size_warning(&self) -> Option<String> {
-        let weight = |p: &LoraPair| p.b.dims()[0] * p.a.dims()[1..].iter().product::<usize>();
-        let weights: usize = self.adapters.factors().0.iter().map(weight).sum();
+        let weights: usize = self
+            .adapters
+            .factors()
+            .0
+            .iter()
+            .map(|p| p.b.dims()[0] * p.a.dims()[1..].iter().product::<usize>())
+            .sum();
         let factors = self.num_parameters();
         (factors > weights).then(|| {
             format!(

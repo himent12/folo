@@ -38,7 +38,6 @@ pub const DEFAULT_VFM_GAIN: f32 = 1.0;
 fn is_default_cwd_temperature(v: &f32) -> bool {
     *v == DEFAULT_CWD_TEMPERATURE
 }
-
 fn is_unscaled(v: &f32) -> bool {
     *v == 1.0
 }
@@ -167,14 +166,18 @@ impl DistillConfig {
         let mut d = self.clone();
         if factor != 1.0 {
             // CrossKD already multiplies the scaled class and DFL gains by cross_kd_gain.
-            d.cls_gain *= factor;
-            d.dfl_gain *= factor;
-            d.cwd_gain *= factor;
-            d.iou_gain *= factor;
-            d.vfm_gain *= factor;
-            d.vfm_p4_gain *= factor;
-            d.vfm_p3_gain *= factor;
-            d.vfm_rel_gain *= factor;
+            for g in [
+                &mut d.cls_gain,
+                &mut d.dfl_gain,
+                &mut d.cwd_gain,
+                &mut d.iou_gain,
+                &mut d.vfm_gain,
+                &mut d.vfm_p4_gain,
+                &mut d.vfm_p3_gain,
+                &mut d.vfm_rel_gain,
+            ] {
+                *g *= factor;
+            }
         }
         d
     }
@@ -183,47 +186,38 @@ impl DistillConfig {
     pub fn new(teacher: impl Into<String>) -> Self {
         Self { teacher: teacher.into(), ..Self::default() }
     }
-
     /// Standalone VFM P5 dense feature distillation settings (no detector teacher).
     pub fn new_vfm(vfm_dir: impl Into<String>, vfm_gain: f32) -> Self {
         Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, ..Self::default() }
     }
-
     /// Standalone dual-scale P5 + P4 (or P4-only) VFM dense feature distillation settings (no detector teacher).
     pub fn new_vfm_dual(vfm_dir: impl Into<String>, vfm_gain: f32, vfm_p4_gain: f32) -> Self {
         Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, vfm_p4_gain, ..Self::default() }
     }
-
     /// Whether a frozen detector teacher (or multi-teacher ensemble) is configured.
     pub fn has_teacher(&self) -> bool {
         !self.teacher.trim().is_empty()
     }
-
     /// Whether a non-empty VFM `.fvfm` bank directory spec is configured.
     pub fn has_vfm_dir(&self) -> bool {
         self.vfm_dir.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
-
     /// Whether precomputed VFM P5 (stride-32) dense feature distillation is active.
     pub fn has_vfm_p5(&self) -> bool {
         self.vfm_gain > 0.0 && self.has_vfm_dir()
     }
-
     /// Whether precomputed VFM P4 (stride-16) dense feature distillation is active.
     pub fn has_vfm_p4(&self) -> bool {
         self.vfm_p4_gain > 0.0 && self.has_vfm_dir()
     }
-
     /// Whether stride-8 P3 cosine distillation is active.
     pub fn has_vfm_p3(&self) -> bool {
         self.vfm_p3_gain > 0.0 && self.has_vfm_dir()
     }
-
     /// Whether patch affinity distillation on raw P5 features is active.
     pub fn has_vfm_rel(&self) -> bool {
         self.vfm_rel_gain > 0.0 && self.has_vfm_dir()
     }
-
     pub(crate) fn vfm_gains(&self) -> [(&'static str, f32); 4] {
         [
             ("vfm_gain", self.vfm_gain),
@@ -232,17 +226,14 @@ impl DistillConfig {
             ("vfm_rel_gain", self.vfm_rel_gain),
         ]
     }
-
     /// Whether any VFM term is active.
     pub fn has_vfm(&self) -> bool {
-        self.has_vfm_dir() && self.vfm_gains().iter().any(|&(_, gain)| gain > 0.0)
+        self.has_vfm_dir() && self.vfm_gains().iter().any(|&(_, g)| g > 0.0)
     }
-
     /// Whether at least one distillation term (detector teacher or VFM) is active.
     pub fn has_any_active_term(&self) -> bool {
         self.has_teacher() || self.has_vfm()
     }
-
     /// Whether the teacher loss needs the student's one-to-many assignment.
     pub(crate) fn needs_assignment(&self) -> bool {
         self.bckd_gamma > 0.0 || self.gt_verify || self.background_cls_scale != 1.0
@@ -250,22 +241,23 @@ impl DistillConfig {
 
     /// Validate distillation settings.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        for (name, v, lo, hi, fmt_range) in [
-            ("distill.cls_gain", self.cls_gain, 0.0, MAX_GAIN, None),
-            ("distill.dfl_gain", self.dfl_gain, 0.0, MAX_GAIN, None),
-            ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
-            ("distill.cwd_gain", self.cwd_gain, 0.0, MAX_GAIN, None),
-            ("distill.iou_gain", self.iou_gain, 0.0, MAX_GAIN, None),
-            ("distill.background_cls_scale", self.background_cls_scale, 0.0, 1.0, None),
-            ("distill.close_scale", self.close_scale, 0.0, 1.0, None),
-            ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
-            ("distill.cwd_temperature", self.cwd_temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
-            ("distill.bckd_gamma", self.bckd_gamma, 0.0, 5.0, Some("in 0..=5")),
+        let (t0, t1) = (*TEMPERATURE.start(), *TEMPERATURE.end());
+        for (name, v, lo, hi, custom) in [
+            ("cls_gain", self.cls_gain, 0.0, MAX_GAIN, None),
+            ("dfl_gain", self.dfl_gain, 0.0, MAX_GAIN, None),
+            ("cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
+            ("cwd_gain", self.cwd_gain, 0.0, MAX_GAIN, None),
+            ("iou_gain", self.iou_gain, 0.0, MAX_GAIN, None),
+            ("background_cls_scale", self.background_cls_scale, 0.0, 1.0, None),
+            ("close_scale", self.close_scale, 0.0, 1.0, None),
+            ("temperature", self.temperature, t0, t1, None),
+            ("cwd_temperature", self.cwd_temperature, t0, t1, None),
+            ("bckd_gamma", self.bckd_gamma, 0.0, 5.0, Some("in 0..=5")),
         ] {
             if !(lo..=hi).contains(&v) {
-                return Err(match fmt_range {
-                    Some(r) => format!("{name} must be {r}, got {v}"),
-                    None => format!("{name} must be a number from {lo} to {hi}, got {v}"),
+                return Err(match custom {
+                    Some(r) => format!("distill.{name} must be {r}, got {v}"),
+                    None => format!("distill.{name} must be a number from {lo} to {hi}, got {v}"),
                 });
             }
         }
@@ -281,27 +273,24 @@ impl DistillConfig {
             }
         }
         if !self.has_any_active_term() {
-            return Err(
-                "distill.teacher must name a .folo weights file or published weights (or set distill.vfm_dir with a positive VFM gain)"
-                    .into(),
-            );
+            return Err("distill.teacher must name a .folo weights file or published weights \
+                 (or set distill.vfm_dir with a positive VFM gain)"
+                .into());
         }
         if !self.has_teacher() {
             for (desc, on) in [
-                ("distill.background_cls_scale != 1", self.background_cls_scale != 1.0),
-                ("distill.cwd_gain > 0", self.cwd_gain > 0.0),
-                ("distill.cross_kd_gain > 0", self.cross_kd_gain > 0.0),
-                ("distill.iou_gain > 0", self.iou_gain > 0.0),
-                ("distill.teacher_weights", self.teacher_weights.is_some()),
+                ("background_cls_scale != 1", self.background_cls_scale != 1.0),
+                ("cwd_gain > 0", self.cwd_gain > 0.0),
+                ("cross_kd_gain > 0", self.cross_kd_gain > 0.0),
+                ("iou_gain > 0", self.iou_gain > 0.0),
+                ("teacher_weights", self.teacher_weights.is_some()),
             ] {
                 if on {
-                    return Err(format!("{desc} requires distill.teacher to be set"));
+                    return Err(format!("distill.{desc} requires distill.teacher to be set"));
                 }
             }
         }
-        if let Some(ws) = &self.teacher_weights {
-            normalize_weights(ws)?;
-        }
+        self.teacher_weights.as_deref().map(normalize_weights).transpose()?;
         Ok(())
     }
 

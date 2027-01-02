@@ -11,7 +11,7 @@ use folo_api::RunEvent;
 use folo_test_support::TestDir;
 use serde_json::Value;
 
-use super::super::tests::{gpu_device_or_skip, micro, micro_on};
+use super::super::tests::{gpu_device_or_skip, micro, micro_on, opts_dir, sorted_names};
 use super::super::{EpochHook, TrainOptions, TrainSummary, event_record};
 use super::EpochFiles;
 use crate::error::Result;
@@ -78,9 +78,9 @@ pub(super) fn wrote(f: &EpochFiles) {
 
 fn canonical(mut v: Value) -> Value {
     let o = v.as_object_mut().unwrap();
-    ["imgs_per_s", "eta_s", "duration_s", "t"].into_iter().for_each(|k| {
+    for k in ["imgs_per_s", "eta_s", "duration_s", "t"] {
         o.remove(k);
-    });
+    }
     if let Some(Value::String(m)) = o.get_mut("message") {
         *m = m.chars().fold(String::with_capacity(m.len()), |mut out, c| {
             if !c.is_ascii_digit() {
@@ -95,14 +95,6 @@ fn canonical(mut v: Value) -> Value {
 }
 fn ckpt_epoch(dir: &Path) -> u64 {
     folo_nn::io::ModelFile::open(dir.join("weights/last.folo")).unwrap().checkpoint().unwrap().epoch
-}
-fn sorted_names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    v.sort();
-    v
 }
 fn writers_in(dir: &Path) -> Vec<ThreadId> {
     WRITERS.lock().unwrap().iter().filter(|(p, _)| p.starts_with(dir)).map(|(_, t)| *t).collect()
@@ -142,8 +134,7 @@ fn run_in(
         after_epoch: hook,
         ..TrainOptions::default()
     };
-    let r = micro(3, 100, opts).run();
-    (r, seen.lock().unwrap().clone())
+    (micro(3, 100, opts).run(), seen.lock().unwrap().clone())
 }
 
 fn reference() -> &'static [Value] {
@@ -291,7 +282,6 @@ fn only_a_pause_waits_for_the_write() {
             && paused.is_empty()
             && seen == reference()
     );
-
     let dir = TestDir::new("train-writer-pause");
     let (s, seen, asked, paused) = run(Some(1), &dir);
     assert_eq!(
@@ -337,9 +327,9 @@ fn the_snapshot_does_not_change_when_training_goes_on_gpu() {
 }
 
 #[test]
-fn epoch_checkpoint_matches_save_checkpoint() {
+fn checkpoint_bytes_promote_best_and_snapshot_pruning() {
     let dir = TestDir::new("train-writer-bytes");
-    let mut t = micro(2, 100, TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() });
+    let mut t = micro(2, 100, opts_dir(&dir));
     t.run().unwrap();
     let other = dir.join("again.folo");
     t.save_checkpoint(&other).unwrap();
@@ -352,12 +342,8 @@ fn epoch_checkpoint_matches_save_checkpoint() {
     };
     let (a, b) = (std::fs::read(dir.join("weights/last.folo")).unwrap(), std::fs::read(&other).unwrap());
     assert!(a.len() == b.len() && blank(a) == blank(b));
-}
-
-#[test]
-fn promote_best_preserves_prior_best_when_last_overwritten() {
-    let dir = TestDir::new("train-writer-hardlink");
-    let weights = dir.join("weights");
+    // promote_best preserves prior best when last is overwritten.
+    let weights = dir.join("hl");
     std::fs::create_dir_all(&weights).unwrap();
     let (last, best) = (weights.join("last.folo"), weights.join("best.folo"));
     let write_last = |val: f32| {
@@ -367,10 +353,8 @@ fn promote_best_preserves_prior_best_when_last_overwritten() {
     let read_w = |p: &Path| {
         let bytes = std::fs::read(p).unwrap();
         let c = folo_nn::io::safetensors::Container::parse(&bytes).unwrap();
-        folo_nn::io::safetensors::decode(&c.tensors[0], c.data(&bytes, &c.tensors[0]))
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
+        let t = &c.tensors[0];
+        folo_nn::io::safetensors::decode(t, c.data(&bytes, t)).unwrap().to_vec::<f32>().unwrap()
     };
     write_last(1.0);
     super::promote_best(&last, &best).unwrap();
@@ -379,12 +363,7 @@ fn promote_best_preserves_prior_best_when_last_overwritten() {
     assert_eq!((read_w(&last), read_w(&best)), (vec![2.0, 3.0], vec![1.0, 2.0]));
     write_last(3.0);
     super::promote_best(&last, &best).unwrap();
-    assert_eq!(read_w(&best), vec![3.0, 4.0]);
-    assert!(sorted_names(&weights).iter().all(|n| !n.contains(".tmp")));
-}
-
-#[test]
-fn epoch_snapshot_name_parsing_pruning_and_tensor_filtering() {
+    assert!(read_w(&best) == vec![3.0, 4.0] && sorted_names(&weights).iter().all(|n| !n.contains(".tmp")));
     for (name, want) in [
         ("epoch_001.folo", Some(1)),
         ("epoch_010.folo", Some(10)),
@@ -409,10 +388,8 @@ fn epoch_snapshot_name_parsing_pruning_and_tensor_filtering() {
     ] {
         assert_eq!(super::parse_epoch_snapshot_name(bad), None, "{bad}");
     }
-
-    let dir = TestDir::new("train-writer-prune");
-    let weights = dir.join("weights");
-    std::fs::create_dir_all(weights.join("epoch_000.folo")).unwrap();
+    let pw = dir.join("prune");
+    std::fs::create_dir_all(pw.join("epoch_000.folo")).unwrap();
     for f in [
         "last.folo",
         "best.folo",
@@ -424,11 +401,11 @@ fn epoch_snapshot_name_parsing_pruning_and_tensor_filtering() {
         "epoch_1000.folo",
         "epoch_1001.folo",
     ] {
-        std::fs::write(weights.join(f), b"x").unwrap();
+        std::fs::write(pw.join(f), b"x").unwrap();
     }
-    super::prune_epoch_snapshots(&weights.join("epoch_1001.folo"), 2).unwrap();
+    super::prune_epoch_snapshots(&pw.join("epoch_1001.folo"), 2).unwrap();
     assert_eq!(
-        sorted_names(&weights),
+        sorted_names(&pw),
         [
             ".epoch_001.folo.99.tmp",
             "best.folo",
@@ -440,20 +417,15 @@ fn epoch_snapshot_name_parsing_pruning_and_tensor_filtering() {
             "step.folo",
         ]
     );
-
-    // Never removes the file just written even when higher-numbered snapshots already exist.
-    std::fs::write(weights.join("epoch_001.folo"), b"x").unwrap();
-    super::prune_epoch_snapshots(&weights.join("epoch_001.folo"), 2).unwrap();
+    std::fs::write(pw.join("epoch_001.folo"), b"x").unwrap();
+    super::prune_epoch_snapshots(&pw.join("epoch_001.folo"), 2).unwrap();
     assert!(
-        weights.join("epoch_001.folo").is_file()
-            && !weights.join("epoch_1000.folo").exists()
-            && weights.join("epoch_1001.folo").is_file()
+        pw.join("epoch_001.folo").is_file()
+            && !pw.join("epoch_1000.folo").exists()
+            && pw.join("epoch_1001.folo").is_file()
     );
-    // Keep = 1 leaves only the newly written snapshot among `epoch_<digits>.folo`.
-    super::prune_epoch_snapshots(&weights.join("epoch_001.folo"), 1).unwrap();
-    assert!(weights.join("epoch_001.folo").is_file() && !weights.join("epoch_1001.folo").exists());
-
-    // Tensor filter keeps Model + non-counter Ema and drops all training-only namespaces.
+    super::prune_epoch_snapshots(&pw.join("epoch_001.folo"), 1).unwrap();
+    assert!(pw.join("epoch_001.folo").is_file() && !pw.join("epoch_1001.folo").exists());
     let z = || folo_core::Tensor::from_slice(&[1.0_f32], [1]).unwrap();
     let names = [
         "backbone.stem.conv.weight",

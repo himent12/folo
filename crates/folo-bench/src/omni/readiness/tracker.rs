@@ -119,8 +119,7 @@ impl KalmanTrack {
             ax.predict(d, cfg.pos_q * q, cfg.vel_q * q);
         }
         let bounds = frame_size.map(f64::from);
-        for d in 0..2 {
-            let b = bounds[d];
+        for (d, b) in bounds.into_iter().enumerate() {
             let sz = &mut self.axes[2 + d].x;
             *sz = if sz.is_finite() { sz.clamp(1.0, b.max(1.0)) } else { 1.0 };
             let (half, pos) = (*sz * 0.5, &mut self.axes[d].x);

@@ -13,8 +13,8 @@ use super::{
     check_mapped, onnx_val,
 };
 use crate::classify::{ClassifierBackbone, FoloClassifier};
+use crate::model::HeadMode;
 use crate::model::head::LEVELS;
-use crate::model::{Detector, HeadMode};
 use crate::obb::FoloObbModel;
 use crate::{Error, Result};
 
@@ -36,27 +36,11 @@ impl FoloObbModel {
         let mut task = TaskGraph::new(self, self.is_fused(), max_stride, cfg.in_channels, opts, axes, None)?;
         let (b, elem) = (task.take_batch(), task.elem);
         let (g, mode) = (&mut task.g, self.head_mode());
-        let (feats, head) = match &self.detector {
-            Detector::V1(m) => {
-                let feats = g.body(m, INPUT, false)?;
-                let head = g.head(m, &feats, !opts.decode)?;
-                (feats, head)
-            }
-            Detector::V2(m) => {
-                let feats = g.body_v2(m, INPUT, false)?;
-                let head = g.head_v2(m, &feats, !opts.decode)?;
-                (feats, head)
-            }
-        };
-        let own = mode == HeadMode::O2o && self.o2o_angle.is_some();
-        let root = if own { "o2o_angle" } else { "angle" };
+        let (feats, head) = g.detector_body_and_head(&self.detector, INPUT, false, !opts.decode)?;
+        let root = if mode == HeadMode::O2o && self.o2o_angle.is_some() { "o2o_angle" } else { "angle" };
         let mut angles = Vec::with_capacity(3);
         for ((l, name), x) in self.angle_head(mode).levels.iter().zip(LEVELS).zip(&feats) {
-            let p = format!("{root}.{name}");
-            let y = g.conv(&format!("{p}.conv0"), &l.conv0, x)?;
-            let y = g.conv(&format!("{p}.conv1"), &l.conv1, &y)?;
-            let y = g.conv2d(&format!("{p}.out"), &l.out, &y)?;
-            angles.push(g.reshape(&format!("{p}.flat"), &y, &[0, 1, -1]));
+            angles.push(g.conv_branch(&format!("{root}.{name}"), &l.conv0, &l.conv1, &l.out, x, 1)?);
         }
         let angle = g.concat(if opts.decode { "head.angle_raw" } else { "angle_raw" }, &angles, 2);
 
@@ -68,7 +52,7 @@ impl FoloObbModel {
             let dist = g.distances(reg_max, &head.boxes);
             let (points, strides) = g.anchors(&cfg.strides, anchors.as_ref(), &feats);
             let boxes = g.rotated_boxes(&dist, &angle, &points, &strides);
-            let logits = g.cast_if_half("decode.cls_f32", &head.classes, DataType::Float);
+            let logits = g.cast_f32("decode.cls_f32", &head.classes);
             let scores = g.op("Sigmoid", "decode.scores", &[&logits]);
             let all = g.concat("decode.channels", &[&boxes, &scores], 1);
             let shape = if e2e {
@@ -172,15 +156,14 @@ impl Graph {
     /// `[B, 5, A]`: `cx, cy, w, h` in pixels and the angle, from side distances and anchors in grid units.
     fn rotated_boxes(&mut self, dist: &str, angle: &str, points: &str, strides: &str) -> String {
         let [lt, rb] = self.split_n("decode.ltrb", dist, &[2, 2], 1);
-        let angle = self.cast_if_half("decode.angle_f32", angle, DataType::Float);
+        let angle = self.cast_f32("decode.angle_f32", angle);
         let turn = self.op("Sigmoid", "decode.turn", &[&angle]);
-        let quarter = self.f32_init("decode.quarter", &[], &[0.25]);
-        let pi = self.f32_init("decode.pi", &[], &[PI]);
+        let (quarter, pi) = (self.f32_scalar("decode.quarter", 0.25), self.f32_scalar("decode.pi", PI));
         let turn = self.sub("decode.turn_offset", &turn, &quarter);
         let theta = self.mul("decode.theta", &turn, &pi);
         let (cos, sin) = (self.op("Cos", "decode.cos", &[&theta]), self.op("Sin", "decode.sin", &[&theta]));
 
-        let half = self.f32_init("decode.one_half", &[], &[0.5]);
+        let half = self.f32_scalar("decode.one_half", 0.5);
         let diff = self.sub("decode.offset2", &rb, &lt);
         let offset = self.mul("decode.offset", &diff, &half);
         let [x, y] = self.split_n("decode.offset_xy", &offset, &[1, 1], 1);

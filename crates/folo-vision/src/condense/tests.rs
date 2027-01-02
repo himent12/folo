@@ -10,12 +10,12 @@ use folo_test_support::TestDir;
 
 use super::*;
 use crate::edges::LoadedEdgeTable;
-use crate::fusion::{LoadedRankTable, RankTable};
+use crate::fusion::LoadedRankTable;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::model::{Detector, FoloModel, HeadMode};
 use crate::nms::NmsConfig;
 use crate::predict::{PredictConfig, Predictor};
-use crate::test_util::tiny_synth_dataset;
+use crate::test_util::{test_rank_table, tiny_synth_dataset};
 use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 fn inflated_v2_config() -> FoloV2Config {
@@ -40,17 +40,7 @@ fn make_inflated_v2_model(seed: u64) -> FoloV2Model {
 }
 
 fn dummy_rank_table_json() -> String {
-    LoadedRankTable::Base(Box::new(RankTable {
-        center: [0.0; 25],
-        gain: [1.0; 25],
-        bias: [0.0; 12],
-        output: [0.0; 12],
-        linear: [0.0; 25],
-        shift: 0.8,
-        input: [[0.0; 12]; 25],
-    }))
-    .to_compact_json_string()
-    .unwrap()
+    LoadedRankTable::Base(Box::new(test_rank_table(0.8))).to_compact_json_string().unwrap()
 }
 
 fn save_with_tables(model: &FoloV2Model, path: &Path) {

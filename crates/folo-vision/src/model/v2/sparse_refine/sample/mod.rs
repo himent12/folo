@@ -27,6 +27,55 @@ impl TopkBoxes {
     pub(super) fn as_xyxy(&self) -> Result<Tensor> {
         Ok(Tensor::stack(&[&self.x1, &self.y1, &self.x2, &self.y2], 2)?)
     }
+
+    /// Clamp raw `(x1, y1, x2, y2)` into `[0, img_w]×[0, img_h]`, reshape to `shape`, and derive `(cx, cy, bw, bh)`.
+    pub(super) fn from_clamped_xyxy(
+        (x1, y1, x2, y2): (Tensor, Tensor, Tensor, Tensor),
+        shape: Option<[usize; 2]>,
+        img_h: f32,
+        img_w: f32,
+    ) -> Result<Self> {
+        let clamp_opt = |t: Tensor, hi: f32| -> folo_core::Result<Tensor> {
+            let c = t.clamp(0.0, hi)?;
+            match shape {
+                Some(s) => c.reshape(s),
+                None => Ok(c),
+            }
+        };
+        let (x1, y1, x2, y2) =
+            (clamp_opt(x1, img_w)?, clamp_opt(y1, img_h)?, clamp_opt(x2, img_w)?, clamp_opt(y2, img_h)?);
+        let (cx, cy) = (x1.add(&x2)?.mul_scalar(0.5)?, y1.add(&y2)?.mul_scalar(0.5)?);
+        let (bw, bh) = (x2.sub(&x1)?.clamp(1e-3, img_w)?, y2.sub(&y1)?.clamp(1e-3, img_h)?);
+        Ok(Self { x1, y1, x2, y2, cx, cy, bw, bh })
+    }
+
+    /// Reshape all 8 `[B, K]` box fields to `shape`.
+    pub(super) fn reshape(&self, shape: [usize; 2]) -> Result<Self> {
+        Ok(Self {
+            x1: self.x1.reshape(shape)?,
+            y1: self.y1.reshape(shape)?,
+            x2: self.x2.reshape(shape)?,
+            y2: self.y2.reshape(shape)?,
+            cx: self.cx.reshape(shape)?,
+            cy: self.cy.reshape(shape)?,
+            bw: self.bw.reshape(shape)?,
+            bh: self.bh.reshape(shape)?,
+        })
+    }
+}
+
+/// Differentiable equivalent of [`crate::boxes::Xyxy::remove_dfl_margin`] for `(x1, y1, x2, y2)`.
+pub(super) fn remove_dfl_margin_xyxy(
+    (mut x1, mut y1, mut x2, mut y2): (Tensor, Tensor, Tensor, Tensor),
+    dfl_margin: u32,
+) -> folo_core::Result<(Tensor, Tensor, Tensor, Tensor)> {
+    if dfl_margin > 0 {
+        let mf = dfl_margin as f32;
+        let dx = x2.sub(&x1)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
+        let dy = y2.sub(&y1)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
+        (x1, y1, x2, y2) = (x1.add(&dx)?, y1.add(&dy)?, x2.sub(&dx)?, y2.sub(&dy)?);
+    }
+    Ok((x1, y1, x2, y2))
 }
 
 /// Build the `[3, A]` row-major anchor table `[ax_px..., ay_px..., stride_px...]` for the three pyramid levels.
@@ -64,39 +113,12 @@ pub(super) fn decode_topk_boxes(
 ) -> Result<TopkBoxes> {
     let (b, _, k) = topk_box_raw.dims3()?;
     let dist = topk_box_raw.reshape([b, 4, reg_max, k])?.softmax(2)?.mul(bins)?.sum(2, false)?;
-    let flat_idx = idx_u32.reshape([b * k])?;
-    let a_sel = anchors_tbl.index_select(1, &flat_idx)?.reshape([3, b, k])?;
-    let ax = a_sel.narrow(0, 0, 1)?.reshape([b, k])?;
-    let ay = a_sel.narrow(0, 1, 1)?.reshape([b, k])?;
-    let st = a_sel.narrow(0, 2, 1)?.reshape([b, k])?;
-
-    let dl = dist.narrow(1, 0, 1)?.reshape([b, k])?.mul(&st)?;
-    let dt = dist.narrow(1, 1, 1)?.reshape([b, k])?.mul(&st)?;
-    let dr = dist.narrow(1, 2, 1)?.reshape([b, k])?.mul(&st)?;
-    let db = dist.narrow(1, 3, 1)?.reshape([b, k])?.mul(&st)?;
-
-    let mut x1_raw = ax.sub(&dl)?;
-    let mut y1_raw = ay.sub(&dt)?;
-    let mut x2_raw = ax.add(&dr)?;
-    let mut y2_raw = ay.add(&db)?;
-    if dfl_margin > 0 {
-        let mf = dfl_margin as f32;
-        let dx = x2_raw.sub(&x1_raw)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
-        let dy = y2_raw.sub(&y1_raw)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
-        x1_raw = x1_raw.add(&dx)?;
-        y1_raw = y1_raw.add(&dy)?;
-        x2_raw = x2_raw.sub(&dx)?;
-        y2_raw = y2_raw.sub(&dy)?;
-    }
-    let x1 = x1_raw.clamp(0.0, img_w)?;
-    let y1 = y1_raw.clamp(0.0, img_h)?;
-    let x2 = x2_raw.clamp(0.0, img_w)?;
-    let y2 = y2_raw.clamp(0.0, img_h)?;
-    let cx = x1.add(&x2)?.mul_scalar(0.5)?;
-    let cy = y1.add(&y2)?.mul_scalar(0.5)?;
-    let bw = x2.sub(&x1)?.clamp(1e-3, img_w)?;
-    let bh = y2.sub(&y1)?.clamp(1e-3, img_h)?;
-    Ok(TopkBoxes { x1, y1, x2, y2, cx, cy, bw, bh })
+    let a_sel = anchors_tbl.index_select(1, &idx_u32.reshape([b * k])?)?.reshape([3, b, k])?;
+    let a_row = |i| a_sel.narrow(0, i, 1)?.reshape([b, k]);
+    let (ax, ay, st) = (a_row(0)?, a_row(1)?, a_row(2)?);
+    let d_side = |i| dist.narrow(1, i, 1)?.reshape([b, k])?.mul(&st);
+    let raw = (ax.sub(&d_side(0)?)?, ay.sub(&d_side(1)?)?, ax.add(&d_side(2)?)?, ay.add(&d_side(3)?)?);
+    TopkBoxes::from_clamped_xyxy(remove_dfl_margin_xyxy(raw, dfl_margin)?, None, img_h, img_w)
 }
 
 /// Build the 9 canonical sampling coordinates `(px, py)` (each `[B, K * 9]` in `F32`) for every box:
@@ -134,31 +156,27 @@ pub(super) fn sample_9pt_level_unfused(
     let gx = px.div_scalar(stride as f32)?.sub_scalar(0.5)?.clamp(0.0, max_x)?;
     let gy = py.div_scalar(stride as f32)?.sub_scalar(0.5)?.clamp(0.0, max_y)?;
 
-    let (x0_f, y0_f, idx_4) = folo_core::with_no_grad(|| -> folo_core::Result<(Tensor, Tensor, Tensor)> {
-        let x0_f = gx.floor()?;
-        let y0_f = gy.floor()?;
+    let (x0_f, y0_f, idx_4) = folo_core::with_no_grad(|| -> folo_core::Result<_> {
+        let (x0_f, y0_f) = (gx.floor()?, gy.floor()?);
         let x1_f = x0_f.add_scalar(1.0)?.clamp(0.0, max_x)?;
         let y1_f = y0_f.add_scalar(1.0)?.clamp(0.0, max_y)?;
-        let wf = w_l as f32;
-        let y0_row = y0_f.mul_scalar(wf)?;
-        let y1_row = y1_f.mul_scalar(wf)?;
-        let i00 = y0_row.add(&x0_f)?.to_dtype(DType::U32)?;
-        let i01 = y0_row.add(&x1_f)?.to_dtype(DType::U32)?;
-        let i10 = y1_row.add(&x0_f)?.to_dtype(DType::U32)?;
-        let i11 = y1_row.add(&x1_f)?.to_dtype(DType::U32)?;
-        let idx_4 = Tensor::cat(&[&i00, &i01, &i10, &i11], 1)?;
+        let (y0_row, y1_row) = (y0_f.mul_scalar(w_l as f32)?, y1_f.mul_scalar(w_l as f32)?);
+        let idx_4 = Tensor::cat(
+            &[
+                &y0_row.add(&x0_f)?.to_dtype(DType::U32)?,
+                &y0_row.add(&x1_f)?.to_dtype(DType::U32)?,
+                &y1_row.add(&x0_f)?.to_dtype(DType::U32)?,
+                &y1_row.add(&x1_f)?.to_dtype(DType::U32)?,
+            ],
+            1,
+        )?;
         Ok((x0_f, y0_f, idx_4))
     })?;
 
-    let wx1 = gx.sub(&x0_f)?;
-    let wy1 = gy.sub(&y0_f)?;
-    let wx0 = wx1.rsub_scalar(1.0)?;
-    let wy0 = wy1.rsub_scalar(1.0)?;
-    let w00 = wy0.mul(&wx0)?;
-    let w01 = wy0.mul(&wx1)?;
-    let w10 = wy1.mul(&wx0)?;
-    let w11 = wy1.mul(&wx1)?;
-    let weights = Tensor::stack(&[&w00, &w01, &w10, &w11], 1)?.unsqueeze(1)?;
+    let (wx1, wy1) = (gx.sub(&x0_f)?, gy.sub(&y0_f)?);
+    let (wx0, wy0) = (wx1.rsub_scalar(1.0)?, wy1.rsub_scalar(1.0)?);
+    let w4 = [&wy0.mul(&wx0)?, &wy0.mul(&wx1)?, &wy1.mul(&wx0)?, &wy1.mul(&wx1)?];
+    let weights = Tensor::stack(&w4, 1)?.unsqueeze(1)?;
 
     let feat_3d = feat_f32.reshape([b, d_s, h_l * w_l])?;
     let gathered = if folo_core::is_grad_enabled()
@@ -206,17 +224,18 @@ pub(super) fn sample_9pt_level(
     }
 
     let feat_dt = feat.dtype();
-    let Some(m) = m_opt else {
-        return sample_9pt_level_unfused(feat, px, py, stride, k);
-    };
-    let (Some(hw), Some(q_out)) = (h_l.checked_mul(w_l), d_s.checked_mul(9)) else {
-        return sample_9pt_level_unfused(feat, px, py, stride, k);
-    };
-    let (Some(out_elems), Some(feat_elems), Some(coord_elems)) = (
-        b.checked_mul(k).and_then(|bk| bk.checked_mul(q_out)),
-        b.checked_mul(d_s).and_then(|bd| bd.checked_mul(hw)),
-        b.checked_mul(m),
-    ) else {
+    let Some((_m, hw, q_out, out_elems, feat_elems, coord_elems)) = (|| {
+        let m = m_opt?;
+        let (hw, q_out) = (h_l.checked_mul(w_l)?, d_s.checked_mul(9)?);
+        Some((
+            m,
+            hw,
+            q_out,
+            b.checked_mul(k)?.checked_mul(q_out)?,
+            b.checked_mul(d_s)?.checked_mul(hw)?,
+            b.checked_mul(m)?,
+        ))
+    })() else {
         return sample_9pt_level_unfused(feat, px, py, stride, k);
     };
     if stride == 0
@@ -313,10 +332,12 @@ pub(super) fn box_geometry_embedding(
     img_h: f32,
     img_w: f32,
 ) -> Result<Tensor> {
-    let cx_n = boxes.cx.div_scalar(img_w)?;
-    let cy_n = boxes.cy.div_scalar(img_h)?;
-    let w_n = boxes.bw.div_scalar(img_w)?;
-    let h_n = boxes.bh.div_scalar(img_h)?;
+    let (cx_n, cy_n, w_n, h_n) = (
+        boxes.cx.div_scalar(img_w)?,
+        boxes.cy.div_scalar(img_h)?,
+        boxes.bw.div_scalar(img_w)?,
+        boxes.bh.div_scalar(img_h)?,
+    );
     let log_wh = boxes.bw.div(&boxes.bh)?.clamp(1e-4, 1e4)?.log()?;
     Ok(Tensor::stack(&[&cx_n, &cy_n, &w_n, &h_n, &log_wh, max_cls_logit, iou_logit], 2)?)
 }
@@ -327,19 +348,12 @@ pub(super) fn box_geometry_embedding(
 /// Uses smooth `sqrt(d² + 1e-6)` for `|cx_i - cx_j|` and `|cy_i - cy_j|` so same-row/same-column anchor
 /// pairs remain strictly smooth (`C^∞`) for autograd and finite-difference checks.
 pub(super) fn pairwise_box_relations(boxes: &TopkBoxes) -> Result<Tensor> {
-    let cx_i = boxes.cx.unsqueeze(2)?;
-    let cx_j = boxes.cx.unsqueeze(1)?;
-    let cy_i = boxes.cy.unsqueeze(2)?;
-    let cy_j = boxes.cy.unsqueeze(1)?;
-    let bw_i = boxes.bw.unsqueeze(2)?;
-    let bw_j = boxes.bw.unsqueeze(1)?;
-    let bh_i = boxes.bh.unsqueeze(2)?;
-    let bh_j = boxes.bh.unsqueeze(1)?;
+    let pair = |t: &Tensor| Ok::<_, folo_core::Error>((t.unsqueeze(2)?, t.unsqueeze(1)?));
+    let ((cx_i, cx_j), (cy_i, cy_j), (bw_i, bw_j), (bh_i, bh_j)) =
+        (pair(&boxes.cx)?, pair(&boxes.cy)?, pair(&boxes.bw)?, pair(&boxes.bh)?);
 
-    let abs_dx = cx_i.sub(&cx_j)?.square()?.add_scalar(1e-6)?.sqrt()?;
-    let abs_dy = cy_i.sub(&cy_j)?.square()?.add_scalar(1e-6)?.sqrt()?;
-    let g0 = abs_dx.div(&bw_i)?.add_scalar(1e-3)?.log()?;
-    let g1 = abs_dy.div(&bh_i)?.add_scalar(1e-3)?.log()?;
+    let g0 = cx_i.sub(&cx_j)?.square()?.add_scalar(1e-6)?.sqrt()?.div(&bw_i)?.add_scalar(1e-3)?.log()?;
+    let g1 = cy_i.sub(&cy_j)?.square()?.add_scalar(1e-6)?.sqrt()?.div(&bh_i)?.add_scalar(1e-3)?.log()?;
     let g2 = bw_j.div(&bw_i)?.clamp(1e-4, 1e4)?.log()?;
     let g3 = bh_j.div(&bh_i)?.clamp(1e-4, 1e4)?.log()?;
 
@@ -348,10 +362,8 @@ pub(super) fn pairwise_box_relations(boxes: &TopkBoxes) -> Result<Tensor> {
     let ix2 = boxes.x2.unsqueeze(2)?.minimum(&boxes.x2.unsqueeze(1)?)?;
     let iy2 = boxes.y2.unsqueeze(2)?.minimum(&boxes.y2.unsqueeze(1)?)?;
     let inter = ix2.sub(&ix1)?.relu()?.mul(&iy2.sub(&iy1)?.relu()?)?;
-    let area = boxes.bw.mul(&boxes.bh)?;
-    let union = area.unsqueeze(2)?.add(&area.unsqueeze(1)?)?.sub(&inter)?.maximum_scalar(1e-6)?;
-    let iou = inter.div(&union)?;
-
+    let (a_i, a_j) = pair(&boxes.bw.mul(&boxes.bh)?)?;
+    let iou = inter.div(&a_i.add(&a_j)?.sub(&inter)?.maximum_scalar(1e-6)?)?;
     Ok(Tensor::stack(&[&g0, &g1, &g2, &g3, &iou], 3)?)
 }
 
@@ -365,13 +377,9 @@ pub(super) fn pairwise_box_relations_xyxy(boxes_xyxy: &Tensor) -> Result<Tensor>
             boxes_xyxy.dims()
         )));
     }
-    let x1 = boxes_xyxy.narrow(2, 0, 1)?.reshape([b, n])?;
-    let y1 = boxes_xyxy.narrow(2, 1, 1)?.reshape([b, n])?;
-    let x2 = boxes_xyxy.narrow(2, 2, 1)?.reshape([b, n])?;
-    let y2 = boxes_xyxy.narrow(2, 3, 1)?.reshape([b, n])?;
-    let cx = x1.add(&x2)?.mul_scalar(0.5)?;
-    let cy = y1.add(&y2)?.mul_scalar(0.5)?;
-    let bw = x2.sub(&x1)?.maximum_scalar(1e-3)?;
-    let bh = y2.sub(&y1)?.maximum_scalar(1e-3)?;
+    let col = |i| boxes_xyxy.narrow(2, i, 1)?.reshape([b, n]);
+    let (x1, y1, x2, y2) = (col(0)?, col(1)?, col(2)?, col(3)?);
+    let (cx, cy) = (x1.add(&x2)?.mul_scalar(0.5)?, y1.add(&y2)?.mul_scalar(0.5)?);
+    let (bw, bh) = (x2.sub(&x1)?.maximum_scalar(1e-3)?, y2.sub(&y1)?.maximum_scalar(1e-3)?);
     pairwise_box_relations(&TopkBoxes { x1, y1, x2, y2, cx, cy, bw, bh })
 }

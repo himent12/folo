@@ -536,18 +536,17 @@ mod tests {
             assert!(out_iou.detections(&nms_plain, bad).is_err(), "detections({bad}) should fail");
         }
         for bad_blend in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
-            let bad_nms = NmsConfig { iou_rank_blend: bad_blend, ..nms_plain.clone() };
-            assert!(out_iou.detections(&bad_nms, 0.0).is_err(), "blend={bad_blend} should fail");
-            let bad_pcfg = PredictConfig {
-                imgsz: 64,
-                iou_alpha: 0.0,
-                iou_rank_blend: bad_blend,
-                ..PredictConfig::default()
-            };
-            assert!(bad_pcfg.validate().is_err(), "PredictConfig blend={bad_blend} should fail");
+            assert!(
+                out_iou
+                    .detections(&NmsConfig { iou_rank_blend: bad_blend, ..nms_plain.clone() }, 0.0)
+                    .is_err()
+            );
+            assert!(
+                PredictConfig { imgsz: 64, iou_alpha: 0.0, iou_rank_blend: bad_blend, ..Default::default() }
+                    .validate()
+                    .is_err()
+            );
         }
-        // Combining `iou_rank_blend > 0` with `iou_alpha > 0` must fail across every entry point
-        // (including `DetectorOutput::detections` when `iou_raw.is_none()`).
         {
             use crate::model::DetectorOutput;
             use crate::preset::{PresetOverrides, resolve_inference};
@@ -557,14 +556,18 @@ mod tests {
             assert!(out_stripped.detections(&blend_nms, 0.5).is_err());
             assert!(DetectorOutput::from_v2(out_iou.clone()).detections(&blend_nms, 0.5).is_err());
             assert!(DetectorOutput::from_v2(out_stripped.clone()).detections(&blend_nms, 0.5).is_err());
-            let bad_pcfg =
-                PredictConfig { imgsz: 64, iou_alpha: 0.5, iou_rank_blend: 0.25, ..PredictConfig::default() };
-            assert!(bad_pcfg.validate().is_err());
-            let bad_vcfg = ValConfig::new(64, 1).with_iou_rank_blend(0.25);
+            assert!(
+                PredictConfig { imgsz: 64, iou_alpha: 0.5, iou_rank_blend: 0.25, ..Default::default() }
+                    .validate()
+                    .is_err()
+            );
             let tiny_ds = tiny_synth_dataset(1, &["circle", "square"], 64, 13);
-            assert!(validate_v2(&with_iou_eval, tiny_ds, &bad_vcfg).is_err());
-            let det = crate::model::Detector::from(with_iou.fused_eval_clone().unwrap());
-            let profile = det.checkpoint_profile();
+            assert!(
+                validate_v2(&with_iou_eval, tiny_ds, &ValConfig::new(64, 1).with_iou_rank_blend(0.25))
+                    .is_err()
+            );
+            let profile =
+                crate::model::Detector::from(with_iou.fused_eval_clone().unwrap()).checkpoint_profile();
             assert!(
                 resolve_inference(
                     &profile,

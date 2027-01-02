@@ -3,7 +3,6 @@
 use folo_nn::LayerNorm;
 
 use super::graph::Graph;
-use super::proto::DataType;
 use crate::model::v2::{ConvNeXtBackbone, ConvNeXtBlock, V2Backbone};
 use crate::{Error, Result};
 
@@ -28,19 +27,19 @@ impl Graph {
     /// LayerNorm of the NHWC map `x` (`F32`), then back to an NCHW map in the graph's dtype.
     fn normed_nchw(&mut self, p: &str, norm: &LayerNorm, x: &str) -> Result<String> {
         let y = self.layer_norm_f32(p, norm, x)?;
-        let y = self.cast_if_half(&format!("{p}.half"), &y, DataType::Float16);
+        let y = self.cast_f16(&format!("{p}.half"), &y);
         Ok(self.transpose(&format!("{p}.nchw"), &y, &TO_NCHW))
     }
 
     /// The NCHW map `x` as an `F32` NHWC map.
     fn nhwc_f32(&mut self, p: &str, x: &str) -> String {
         let y = self.transpose(&format!("{p}.nhwc"), x, &TO_NHWC);
-        self.cast_if_half(&format!("{p}.f32"), &y, DataType::Float)
+        self.cast_f32(&format!("{p}.f32"), &y)
     }
 
     /// `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`: the GELU that the FOLO kernels compute. Opset 17 has no `Gelu`.
     fn gelu_f32(&mut self, p: &str, x: &str) -> String {
-        let k = |g: &mut Graph, name: &str, v: f32| g.f32_init(&format!("{p}.{name}"), &[], &[v]);
+        let k = |g: &mut Graph, name: &str, v: f32| g.f32_scalar(&format!("{p}.{name}"), v);
         let (one, half) = (k(self, "one", 1.0), k(self, "half", 0.5));
         let (c1, c2) = (k(self, "c1", (2.0 / std::f64::consts::PI).sqrt() as f32), k(self, "c2", 0.044_715));
         let sq = self.mul(&format!("{p}.sq"), x, x);
@@ -56,7 +55,7 @@ impl Graph {
 
     /// One block on an `F32` NHWC map.
     fn convnext_block(&mut self, p: &str, blk: &ConvNeXtBlock, x: &str) -> Result<String> {
-        let half = self.cast_if_half(&format!("{p}.half"), x, DataType::Float16);
+        let half = self.cast_f16(&format!("{p}.half"), x);
         let nchw = self.transpose(&format!("{p}.nchw"), &half, &TO_NCHW);
         let y = self.conv2d(&format!("{p}.dwconv"), &blk.dwconv, &nchw)?;
         let y = self.nhwc_f32(&format!("{p}.dwconv"), &y);
@@ -64,9 +63,7 @@ impl Graph {
         let y = self.linear_f32(p, ["pwconv1", "pwconv1_in", "pwconv1_f32"], &blk.pwconv1, &y)?;
         let y = self.gelu_f32(&format!("{p}.gelu"), &y);
         let y = self.linear_f32(p, ["pwconv2", "pwconv2_in", "pwconv2_f32"], &blk.pwconv2, &y)?;
-        // `[C]` broadcasts over the last axis of the NHWC map.
-        let gamma = self.weight(&format!("{p}.gamma"), &blk.gamma)?;
-        let gamma = self.cast_if_half(&format!("{p}.gamma_f32"), &gamma, DataType::Float);
+        let gamma = self.f32_weight(&format!("{p}.gamma"), &format!("{p}.gamma_f32"), &blk.gamma)?;
         let y = self.mul(&format!("{p}.scaled"), &y, &gamma);
         Ok(self.add(&format!("{p}.out"), x, &y))
     }
@@ -97,7 +94,7 @@ impl Graph {
         let c_p5 = b.out_channels[3];
         let g_scene = scene.then(|| {
             let p = "backbone.cnx_scene";
-            let f = self.cast_if_half(&format!("{p}.f32"), &p5, DataType::Float);
+            let f = self.cast_f32(&format!("{p}.f32"), &p5);
             let gap = self.reduce_mean(&format!("{p}.gap"), &f, &[2, 3], false);
             let pairs = self.reshape(&format!("{p}.pairs"), &gap, &[0, (c_p5 / 2) as i64, 2]);
             self.reduce_mean(&format!("{p}.mean"), &pairs, &[2], false)
