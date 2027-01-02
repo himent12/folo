@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn antithetic_mean_is_opt_in_and_precedes_clamp_and_color() {
-    let base = SampleConfig::new(OdeSolver::Euler, 1);
+    let base = euler(1);
     let json = serde_json::to_string(&base).unwrap();
     assert!(
         !json.contains("antithetic_mean") && serde_json::from_str::<SampleConfig>(&json).unwrap() == base
@@ -49,7 +49,7 @@ fn independent(model: impl WorldModel, action: Tensor) {
             .unwrap()
     };
     for base in [
-        SampleConfig::new(OdeSolver::Euler, 1),
+        euler(1),
         SampleConfig::new(OdeSolver::Midpoint, 1).with_cfg_scale(1.5),
         SampleConfig::new(OdeSolver::Heun, 2)
             .with_cfg_scale(1.6)
@@ -79,8 +79,7 @@ fn antithetic_trajectories_share_only_the_incoming_memory() {
         flow_raw(tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true), 377),
         t_u32(&[2, 3, 1, 4], [2, 2]),
     );
-    let mut dit = tiny_dit_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
-    dit.base.action = WorldActionConfig::Continuous { dim: 2 };
+    let dit = tiny_dit_cont_cfg(8, 2, 2).with_memory_channels(4).with_reward_done(true);
     independent(dit_raw(dit, 17), Tensor::randn([2, 2, 2], 0., 0.45, &mut Rng::seed(55)));
 }
 
@@ -90,7 +89,7 @@ fn antithetic_plan_does_not_replay_a_previous_single_trajectory() {
     let _guard = no_grad();
     let model = flow_raw(tiny_cfg(16, 2, 4).with_memory_channels(8).with_reward_done(true), 53);
     randomize_zero_init_layers(&model, 723, 0.04);
-    let base = SampleConfig::new(OdeSolver::Euler, 1);
+    let base = euler(1);
     let build = || rollout_e(clone_flow_model(&model, dev), base, 991);
     let (mut planned, mut eager) = (build(), build());
     eager.set_plans_enabled(false);
@@ -174,58 +173,6 @@ fn gpu_forecast_midpoint_handles_shared_offsets_tails_and_extremes() {
     }
 }
 
-/// Recurrent model that returns its memory in fresh storage or in one buffer it writes on every call.
-struct OneBuffer {
-    cfg: WorldModelConfig,
-    buffer: Option<Tensor>,
-}
-
-impl Module for OneBuffer {}
-
-impl WorldModel for OneBuffer {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn memory_shape(&self, batch: usize, [h, w]: [usize; 2]) -> Option<[usize; 4]> {
-        Some([batch, 1, h, w])
-    }
-    fn predict_velocity(
-        &self,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-    ) -> folo_world::Result<VelocityOutput> {
-        unreachable!("the sampler passes memory")
-    }
-    fn predict_velocity_with_memory(
-        &self,
-        x: &Tensor,
-        _: &Tensor,
-        t: &Tensor,
-        _: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> folo_world::Result<VelocityOutput> {
-        let scalar = |v: &Tensor| v.to_dtype(DType::F32)?.reshape([x.dims()[0], 1, 1, 1]);
-        let next = memory
-            .expect("stateful model")
-            .mul_scalar(0.5)?
-            .add(&x.narrow(1, 0, 1)?.mul_scalar(0.25)?)?
-            .add(&scalar(action)?.add(&scalar(t)?)?)?;
-        let velocity = next.broadcast_to(x.dims())?.mul_scalar(0.75)?;
-        let memory_out = match &self.buffer {
-            Some(buffer) => {
-                buffer.copy_from(&next)?;
-                buffer.clone()
-            }
-            None => next,
-        };
-        Ok(VelocityOutput { velocity, reward: None, done_logits: None, memory_out: Some(memory_out) })
-    }
-}
-
 #[test]
 fn every_solver_keeps_the_memory_it_still_reads_when_the_model_reuses_its_buffer() {
     let (_guard, mut rng) = (no_grad(), Rng::seed(2603));
@@ -234,7 +181,24 @@ fn every_solver_keeps_the_memory_it_still_reads_when_the_model_reuses_its_buffer
     let action = t_u32(&[1, 2], [2]);
     let run = |reuse: bool, cfg: &SampleConfig| {
         let buffer = reuse.then(|| Tensor::zeros([2, 1, 8, 8]));
-        let model = OneBuffer { cfg: tiny_cfg(8, 1, 3), buffer };
+        let model = FnMemWorldModel::new(tiny_cfg(8, 1, 3), move |x, _, t, _, action, memory| {
+            let scalar = |v: &Tensor| v.to_dtype(DType::F32)?.reshape([x.dims()[0], 1, 1, 1]);
+            let next = memory
+                .expect("stateful model")
+                .mul_scalar(0.5)?
+                .add(&x.narrow(1, 0, 1)?.mul_scalar(0.25)?)?
+                .add(&scalar(action)?.add(&scalar(t)?)?)?;
+            let velocity = next.broadcast_to(x.dims())?.mul_scalar(0.75)?;
+            let memory_out = match &buffer {
+                Some(buf) => {
+                    buf.copy_from(&next)?;
+                    buf.clone()
+                }
+                None => next,
+            };
+            Ok(VelocityOutput { velocity, reward: None, done_logits: None, memory_out: Some(memory_out) })
+        })
+        .with_mem_shape(|b, [h, w]| [b, 1, h, w]);
         let mut memory = Tensor::full([2, 1, 8, 8], 0.3);
         noise.each_ref().map(|z| {
             let out = folo_world::sample_next_frame_from_noise_with_memory(

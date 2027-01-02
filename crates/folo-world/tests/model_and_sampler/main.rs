@@ -16,10 +16,10 @@ use folo_data::world::Action;
 use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_world::{
-    FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver, PixelIdentityCodec, SampleConfig,
-    SpatialCodec, VelocityOutput, WorldActionConfig, WorldEvaluator, WorldModel, WorldModelConfig,
-    WorldScale, image_to_neg_one_tensor, neg_one_tensor_to_image, sample_next_frame_from_noise, symexp,
-    symexp_f32, symlog, symlog_f32,
+    FlowObjectiveConfig, FlowWorldModel, OdeSolver, PixelIdentityCodec, SampleConfig, SpatialCodec,
+    VelocityOutput, WorldActionConfig, WorldEvaluator, WorldModel, WorldModelConfig, WorldScale,
+    image_to_neg_one_tensor, neg_one_tensor_to_image, sample_next_frame_from_noise, symexp, symexp_f32,
+    symlog, symlog_f32,
 };
 
 #[test]
@@ -30,17 +30,20 @@ fn config_serde_validation_scales_and_zero_init() {
             .with_grad_checkpoint(true);
     cfg.validate().unwrap();
     assert_serde_roundtrip(&cfg);
-    for mutate in [
-        (|c| c.context_len = 0) as fn(&mut WorldModelConfig),
-        |c| c.image_size = [30, 32],
-        |c| c.action = WorldActionConfig::Discrete { num_actions: 0 },
-        |c| c.max_context_noise = 1.5,
-        |c| c.max_grid_hw = 4,
-    ] {
-        let mut c = cfg.clone();
-        mutate(&mut c);
-        assert!(c.validate().is_err());
-    }
+    assert_all_err(
+        [
+            (|c| c.context_len = 0) as fn(&mut WorldModelConfig),
+            |c| c.image_size = [30, 32],
+            |c| c.action = WorldActionConfig::Discrete { num_actions: 0 },
+            |c| c.max_context_noise = 1.5,
+            |c| c.max_grid_hw = 4,
+        ],
+        |mutate| {
+            let mut c = cfg.clone();
+            mutate(&mut c);
+            c.validate()
+        },
+    );
 
     let (mut rng, mut prev_params, _g) = (Rng::seed(1), 0usize, no_grad());
     for scale in [WorldScale::TinyTest, WorldScale::Nano, WorldScale::Small, WorldScale::Medium] {
@@ -49,13 +52,8 @@ fn config_serde_validation_scales_and_zero_init() {
         let model = FlowWorldModel::new(c, &mut rng).unwrap();
         assert!(model.num_parameters() > prev_params);
         prev_params = model.num_parameters();
-        let (x_t, ctx, t, tau, act) = (
-            Tensor::randn([1, 3, 16, 16], 0.0, 1.0, &mut rng),
-            Tensor::randn([1, 6, 16, 16], 0.0, 1.0, &mut rng),
-            t_f32(&[0.5], [1]),
-            Tensor::zeros([1]),
-            t_u32(&[2], [1]),
-        );
+        let (x_t, ctx) = rand_x_ctx(1, 3, 2, 16, 16, 1.0, &mut rng);
+        let (t, tau, act) = (t_f32(&[0.5], [1]), Tensor::zeros([1]), t_u32(&[2], [1]));
         let out = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
         assert_eq!(out.velocity.dims(), &[1, 3, 16, 16]);
         assert_close(
@@ -84,12 +82,8 @@ fn gradient_flow_discrete_continuous_and_checkpoint_parity() {
             7,
         );
         perturb_layers(&model, 42, 0.05, &["out_conv."]);
-        let (x1, ctx, rew, done) = (
-            Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-            Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-            t_f32(&[1.5, -0.5], [2]),
-            t_u8(&[0, 1], [2]),
-        );
+        let (x1, ctx) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
+        let (rew, done) = (t_f32(&[1.5, -0.5], [2]), t_u8(&[0, 1], [2]));
         let l_ref = obj
             .compute_loss(&model, &x1, &ctx, &act_tensor, Some(&rew), Some(&done), &mut Rng::seed(123))
             .unwrap();
@@ -149,29 +143,25 @@ fn ode_solvers_cfg_and_rollout_fork_determinism() {
     assert!(outs[0] != outs[1] && outs[0] != outs[2]);
     let s2 = |cfg_s| {
         bits(
-            &sample_next_frame_from_noise(
-                &model,
-                &ctx,
-                &act,
-                &z0,
-                &SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(cfg_s),
-            )
-            .unwrap()
-            .frame,
+            &sample_next_frame_from_noise(&model, &ctx, &act, &z0, &euler(2).with_cfg_scale(cfg_s))
+                .unwrap()
+                .frame,
         )
     };
     assert_ne!(s2(2.0), s2(1.0));
 
-    let mut eng = rollout_e(model, SampleConfig::new(OdeSolver::Euler, 2), 777);
+    let mut eng = rollout_e(model, euler(2), 777);
     eng.reset_tensor(ctx, Some(777)).unwrap();
     let snap = eng.fork_state();
-    let (s1, s2) = (eng.step(&Action::Discrete(1)).unwrap(), eng.step(&Action::Discrete(2)).unwrap());
-    assert!(s1.step == 1 && s2.step == 2 && s1.reward().unwrap().is_some() && s1.done().unwrap().is_some());
-    eng.restore_state(snap.clone()).unwrap();
-    assert_eq!(bits(&s1.frame), bits(&eng.step(&Action::Discrete(1)).unwrap().frame));
-    assert_eq!(bits(&s2.frame), bits(&eng.step(&Action::Discrete(2)).unwrap().frame));
+    let steps = assert_fork_restore_exact(&mut eng, &disc_acts(&[1, 2]), false);
+    assert!(
+        steps[0].step == 1
+            && steps[1].step == 2
+            && steps[0].reward().unwrap().is_some()
+            && steps[0].done().unwrap().is_some()
+    );
     eng.restore_state(snap).unwrap();
-    assert_ne!(bits(&s1.frame), bits(&eng.step(&Action::Discrete(3)).unwrap().frame));
+    assert_ne!(bits(&steps[0].frame), bits(&eng.step(&Action::Discrete(3)).unwrap().frame));
 }
 
 #[test]
@@ -189,7 +179,7 @@ fn custom_world_step_keeps_caller_thread_and_restores_modes_after_panic() {
         }
         Ok(vel_only(Tensor::zeros_like(x)?))
     });
-    let mut engine = rollout_e(model, SampleConfig::new(OdeSolver::Euler, 1), 33);
+    let mut engine = rollout_e(model, euler(1), 33);
     let (_cast, _stats) = (autocast(), no_bn_stats_update());
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.step(&Action::Discrete(1))));
     assert!(failed.is_err());
@@ -205,12 +195,8 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
     let model = FlowWorldModel::new(tiny_cont_cfg(32, 2, 2), &mut rng).unwrap();
     perturb_layers(&model, 301, 0.25, &["out_conv.", "film.proj."]);
     let _g = no_grad();
-    let (x, ctx, t, tau) = (
-        Tensor::randn([1, 3, 32, 32], 0.0, 1.0, &mut rng),
-        Tensor::randn([1, 6, 32, 32], 0.0, 1.0, &mut rng),
-        t_f32(&[0.5], [1]),
-        Tensor::zeros([1]),
-    );
+    let (x, ctx) = rand_x_ctx(1, 3, 2, 32, 32, 1.0, &mut rng);
+    let (t, tau) = (t_f32(&[0.5], [1]), Tensor::zeros([1]));
     assert_ne!(
         bits(&model.predict_velocity(&x, &ctx, &t, &tau, &Tensor::zeros([1, 2])).unwrap().velocity),
         bits(&model.predict_velocity(&x, &ctx, &t, &tau, &Tensor::zeros([1, 3])).unwrap().velocity),
@@ -225,8 +211,7 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
             memory_out: None,
         })
     });
-    let st =
-        rollout_e(done_only, SampleConfig::new(OdeSolver::Euler, 1), 7).step(&Action::Discrete(0)).unwrap();
+    let st = rollout_e(done_only, euler(1), 7).step(&Action::Discrete(0)).unwrap();
     assert!(
         st.reward().unwrap().is_none() && st.done().unwrap() == Some(folo_data::world::DoneFlag::Terminated)
     );
@@ -269,7 +254,7 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
         }
     }
     let model = CodecCopy(tiny_cfg(16, 2, 2), InvertCodec(std::thread::current().id()));
-    let mut ceng = rollout_e(model, SampleConfig::new(OdeSolver::Euler, 1), 3);
+    let mut ceng = rollout_e(model, euler(1), 3);
     let white = Image::new(16, 16, [255, 255, 255]);
     assert!(
         ceng.set_sample_config(ceng.sample_config().with_color_feedback(true)).is_err()
@@ -290,7 +275,7 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
         16,
         vec![build_episode("black", vec![Image::new(16, 16, [0, 0, 0]); 4], vec![0, 1, 0], None, None)],
     );
-    let ecfg = test_eval_cfg(SampleConfig::new(OdeSolver::Euler, 1), 2, 1, 1, 1, 7);
+    let ecfg = test_eval_cfg(euler(1), 2, 1, 1, 1, 7);
     for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
         let m = FnWorldModel::new(tiny_cfg(16, 2, 2), move |x, _, _, _, _| {
             Ok(vel_only(Tensor::full_with(x.dims(), bad as f64, x.dtype(), x.device())?))
@@ -303,14 +288,15 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
 
 #[test]
 fn action_history_flow_objective_multiscale_and_single_action_compat() {
-    for bad in [
-        FlowObjectiveConfig { t_zero_prob: 1.5, ..Default::default() },
-        FlowObjectiveConfig { done_pos_weight: 0.0, ..Default::default() },
-        FlowObjectiveConfig { l1_loss_weight: -0.1, ..Default::default() },
-        FlowObjectiveConfig { edge_loss_weight: f32::NAN, ..Default::default() },
-    ] {
-        assert!(bad.validate().is_err());
-    }
+    assert_all_err(
+        [
+            FlowObjectiveConfig { t_zero_prob: 1.5, ..Default::default() },
+            FlowObjectiveConfig { done_pos_weight: 0.0, ..Default::default() },
+            FlowObjectiveConfig { l1_loss_weight: -0.1, ..Default::default() },
+            FlowObjectiveConfig { edge_loss_weight: f32::NAN, ..Default::default() },
+        ],
+        |c| c.validate(),
+    );
 
     // 1. Action history slots influence velocity & single action matches left-null-padded history.
     let mut rng = Rng::seed(99);
@@ -334,11 +320,8 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
         );
         perturb_layers(&m, 99, 0.1, &["out_conv.", "film"]);
         let _g = no_grad();
-        let (x_t, ctx, z) = (
-            Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng),
-            Tensor::randn([1, 9, 16, 16], 0.0, 0.5, &mut rng),
-            Tensor::zeros([1]),
-        );
+        let (x_t, ctx) = rand_x_ctx(1, 3, 3, 16, 16, 0.5, &mut rng);
+        let z = Tensor::zeros([1]);
         let (vs, vp, vv) = (
             m.predict_velocity(&x_t, &ctx, &z, &z, &single).unwrap().velocity,
             m.predict_velocity(&x_t, &ctx, &z, &z, &padded).unwrap().velocity,
@@ -363,32 +346,20 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
     assert_eq!(fc1_shape, vec![spec.cond_dim, 2 * spec.channels[3] + 2 * spec.channels[0] + spec.cond_dim]);
     perturb_layers(&model, 303, 0.05, &["out_conv."]);
 
-    let (x1, ctx, act, rew, done) = (
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-        t_u32(&[1, 2, 0, 3], [2, 2]),
-        t_f32(&[1.0, -1.0], [2]),
-        t_u8(&[0, 1], [2]),
-    );
+    let (x1, ctx) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
+    let (act, rew, done) = (t_u32(&[1, 2, 0, 3], [2, 2]), t_f32(&[1.0, -1.0], [2]), t_u8(&[0, 1], [2]));
     let base_hi_t = FlowObjectiveConfig {
         logit_normal_mean: 2.2,
         logit_normal_std: 0.1,
         t_zero_prob: 0.0,
-        l1_loss_weight: 0.0,
-        edge_loss_weight: 0.0,
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
         reward_loss_weight: 1.0,
         done_loss_weight: 1.0,
         done_pos_weight: 1.0,
         aux_low_t_weighting: false,
-        ..Default::default()
+        ..flow_clean(true)
     };
     let loss_of = |c, r, d, seed| {
-        FlowObjective::new(c)
-            .unwrap()
-            .compute_loss(&model, &x1, &ctx, &act, r, d, &mut Rng::seed(seed))
-            .unwrap()
+        flow_obj(c).compute_loss(&model, &x1, &ctx, &act, r, d, &mut Rng::seed(seed)).unwrap()
     };
     let aux_loss = |c, seed| loss_of(c, Some(&rew), Some(&done), seed);
     let l_x1 = aux_loss(FlowObjectiveConfig { x1_loss_weighting: true, ..base_hi_t.clone() }, 77);
@@ -440,13 +411,8 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
         };
         (m, last)
     };
-    let obj_drop = FlowObjective::new(FlowObjectiveConfig {
-        t_zero_prob: 1.0,
-        cfg_drop_prob: 1.0,
-        context_noise_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
+    let obj_drop =
+        flow_obj(FlowObjectiveConfig { t_zero_prob: 1.0, cfg_drop_prob: 1.0, ..flow_clean(false) });
     let (rec_d, last_d) = mk_rec(tiny_cfg(16, 2, 4));
     obj_drop.compute_loss(&rec_d, &x1, &ctx, &act, None, None, &mut Rng::seed(123)).unwrap();
     let gd = last_d.lock().unwrap();
@@ -463,29 +429,26 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
     }
 
     // 4. RolloutEngine action_history seeding, rejection, fork/restore, and single-action compat.
-    for is_cont in [false, true] {
-        let acfg = if is_cont {
-            WorldActionConfig::Continuous { dim: 2 }
-        } else {
-            WorldActionConfig::Discrete { num_actions: 4 }
-        };
-        let sm = flow_raw(WorldModelConfig::new(WorldScale::TinyTest, [16, 16], 3, acfg), 31);
-        perturb_layers(&sm, 31, 0.25, &["out_conv.", "film"]);
-        let mut eng = rollout_e(sm, SampleConfig::new(OdeSolver::Euler, 1), 42);
-        let fs = [
-            Image::new(16, 16, [20, 40, 60]),
-            Image::new(16, 16, [40, 60, 80]),
-            Image::new(16, 16, [60, 80, 100]),
-        ];
-        let (a1, a2, a3) = if is_cont {
-            (
+    let fs = [
+        Image::new(16, 16, [20, 40, 60]),
+        Image::new(16, 16, [40, 60, 80]),
+        Image::new(16, 16, [60, 80, 100]),
+    ];
+    for (is_cont, cfg, [a1, a2, a3]) in [
+        (false, tiny_cfg(16, 3, 4), [Action::Discrete(2), Action::Discrete(1), Action::Discrete(3)]),
+        (
+            true,
+            tiny_cont_cfg(16, 3, 2),
+            [
                 Action::Continuous(vec![0.7, -0.3]),
                 Action::Continuous(vec![-0.4, 0.9]),
                 Action::Continuous(vec![0.1, 0.2]),
-            )
-        } else {
-            (Action::Discrete(2), Action::Discrete(1), Action::Discrete(3))
-        };
+            ],
+        ),
+    ] {
+        let sm = flow_raw(cfg, 31);
+        perturb_layers(&sm, 31, 0.25, &["out_conv.", "film"]);
+        let mut eng = rollout_e(sm, euler(1), 42);
         assert!(eng.reset_frames_with_actions(&fs[..1], std::slice::from_ref(&a1), Some(42)).is_err());
         eng.reset_frames(&fs, Some(42)).unwrap();
         let null_out = eng.step(&a3).unwrap();
@@ -493,19 +456,17 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
         if !is_cont {
             assert_eq!(eng.state().action_history.to_vec::<u32>().unwrap(), vec![4, 2, 1]);
         }
-        let snap = eng.fork_state();
-        let s1 = eng.step(&a3).unwrap();
-        assert_ne!(bits(&null_out.frame), bits(&s1.frame));
-        let s2 = eng.step(&a2).unwrap();
-        eng.restore_state(snap).unwrap();
-        assert_eq!(bits(&s1.frame), bits(&eng.step(&a3).unwrap().frame));
-        assert_eq!(bits(&s2.frame), bits(&eng.step(&a2).unwrap().frame));
+        let steps = assert_fork_restore_exact(&mut eng, &[a3, a2], false);
+        assert_ne!(bits(&null_out.frame), bits(&steps[0].frame));
         let mut bad = eng.fork_state();
         bad.action_history = Tensor::zeros([1, 1]);
         assert!(eng.restore_state(bad).is_err());
     }
 
-    for acfg in [WorldActionConfig::Discrete { num_actions: 4 }, WorldActionConfig::Continuous { dim: 2 }] {
+    for (acfg, act) in [
+        (WorldActionConfig::Discrete { num_actions: 4 }, Action::Discrete(1)),
+        (WorldActionConfig::Continuous { dim: 2 }, Action::Continuous(vec![0.5, -0.5])),
+    ] {
         for ctx_len in [1usize, 3] {
             let ac = acfg.clone();
             let sm = FnWorldModel::new(
@@ -520,14 +481,9 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
                     Ok(vel_only(Tensor::zeros(x.dims())))
                 },
             );
-            let mut eng = rollout_e(sm, SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(1.5), 7);
+            let mut eng = rollout_e(sm, euler(1).with_cfg_scale(1.5), 7);
             eng.reset_frames(&[Image::new(16, 16, [1, 2, 3])], Some(7)).unwrap();
-            let a = if matches!(acfg, WorldActionConfig::Discrete { .. }) {
-                Action::Discrete(1)
-            } else {
-                Action::Continuous(vec![0.5, -0.5])
-            };
-            assert!(eng.step(&a).is_ok() && eng.step(&a).is_ok());
+            assert!(eng.step(&act).is_ok() && eng.step(&act).is_ok());
         }
     }
 }

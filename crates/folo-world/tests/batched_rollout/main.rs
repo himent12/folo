@@ -4,46 +4,27 @@
 pub(crate) mod common;
 mod gpu;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::{DType, Device, Tensor};
 use folo_data::world::{Action, DoneFlag};
-use folo_nn::Module;
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutStep, LatentFlowWorldModel, OdeSolver,
-    SampleConfig, VelocityOutput, WorldModel, WorldModelConfig,
+    SampleConfig, VelocityOutput, WorldModel,
 };
 
 use common::{
-    assert_batched_vs_singles, assert_close, assert_tight_dense, batched_e, clone_flow_model,
-    clone_latent_model, cont_acts, disc_acts, flow_raw, make_singles, max_abs_diff,
-    randomize_zero_init_layers, rollout_e, synth_image, t_f32, tiny_cfg, tiny_cont_cfg, tiny_vae,
+    FnMemWorldModel, assert_all_err, assert_batched_vs_singles, assert_close, assert_tight_dense, batched_e,
+    clone_flow_model, clone_latent_model, cont_acts, disc_acts, euler, flow_raw, make_singles, max_abs_diff,
+    randomize_zero_init_layers, rollout_e, row, synth_image, t_f32, tiny_cfg, tiny_cont_cfg, tiny_vae,
 };
 
-pub(crate) struct SchemaFlipWorldModel {
-    pub(crate) cfg: WorldModelConfig,
-    pub(crate) dev: Device,
-    pub(crate) emit_reward: AtomicBool,
-}
-impl Module for SchemaFlipWorldModel {}
-impl WorldModel for SchemaFlipWorldModel {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn device(&self) -> Device {
-        self.dev
-    }
-    fn predict_velocity(
-        &self,
-        x: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-    ) -> folo_world::Result<VelocityOutput> {
+/// Mock [`WorldModel`] that toggles reward-head emission mid-stream via `emit_reward`.
+pub(crate) fn schema_flip_model(dev: Device, emit_reward: Arc<AtomicBool>) -> impl WorldModel {
+    FnMemWorldModel::new(tiny_cfg(8, 1, 2).with_reward_done(true), move |x, _, _, _, _, _| {
         let b = x.dims4()?.0;
-        let reward = self
-            .emit_reward
+        let reward = emit_reward
             .load(Ordering::Relaxed)
             .then(|| Tensor::zeros_with([b, 1], x.dtype(), x.device()))
             .transpose()?;
@@ -53,11 +34,8 @@ impl WorldModel for SchemaFlipWorldModel {
             done_logits: Some(Tensor::zeros_with([b, 2], x.dtype(), x.device())?),
             memory_out: None,
         })
-    }
-}
-
-fn row(t: &Tensor, b: usize) -> Tensor {
-    t.narrow(0, b, 1).unwrap()
+    })
+    .with_device(dev)
 }
 
 fn assert_branch_matches(
@@ -164,7 +142,7 @@ fn batched_parity_latent_flow_and_latents_only_planning() {
         );
         randomize_zero_init_layers(&flow, 303, 0.15);
         let base = LatentFlowWorldModel::new(flow, tiny_vae(4, 4, 31)).unwrap();
-        let sc = SampleConfig::new(OdeSolver::Euler, 2);
+        let sc = euler(2);
         let frames: Vec<_> = (0..ctx_len).map(|i| synth_image(32, 32, 9 + i as u8)).collect();
         let init_a = if ctx_len == 1 { vec![] } else { disc_acts(&[1]) };
         let (mut b_dec, mut b_lat) = (
@@ -216,7 +194,7 @@ fn batched_parity_latent_flow_and_latents_only_planning() {
 fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
     let m = flow_raw(tiny_cfg(16, 2, 4).with_memory_channels(8), 51);
     randomize_zero_init_layers(&m, 505, 0.15);
-    let mut eng = batched_e(m, SampleConfig::new(OdeSolver::Euler, 2), 4, 42);
+    let mut eng = batched_e(m, euler(2), 4, 42);
     let frames = [synth_image(16, 16, 3), synth_image(16, 16, 4)];
     eng.reset_broadcast(&frames, &[Action::Discrete(1)], Some(42)).unwrap();
     let same = vec![Action::Discrete(2); 4];
@@ -274,11 +252,9 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
     assert_eq!(dones, vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Terminated, DoneFlag::Terminated]);
     assert!(step.frame_image(4).is_err());
 
-    for bad_r in [[0.0f32, f32::NAN], [0.0, f32::INFINITY], [0.0, 100.0]] {
-        assert!(
-            mk_step(None, Tensor::zeros([2, 3, 4, 4]), Some(t_f32(&bad_r, [2, 1])), None).rewards().is_err()
-        );
-    }
+    assert_all_err([[0.0f32, f32::NAN], [0.0, f32::INFINITY], [0.0, 100.0]], |r| {
+        mk_step(None, Tensor::zeros([2, 3, 4, 4]), Some(t_f32(&r, [2, 1])), None).rewards()
+    });
     for bad_d in [[f32::NAN, 0.0, 0.0, 1.0], [0.0, f32::INFINITY, 0.0, 1.0]] {
         let s = mk_step(None, Tensor::zeros([2, 3, 4, 4]), None, Some(t_f32(&bad_d, [2, 2])));
         assert!(s.done_probs().is_err() && s.dones().is_err());
@@ -299,13 +275,10 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
     assert!(chk.frame_image_checked(0).unwrap().is_some() && chk.frame_image_checked(1).unwrap().is_none());
 
     let m2 = flow_raw(tiny_cfg(16, 2, 3).with_memory_channels(4), 7);
-    for b in [0, usize::MAX] {
-        assert!(
-            BatchedRolloutEngine::new(clone_flow_model(&m2, Device::Cpu), SampleConfig::default(), b, 1)
-                .is_err()
-        );
-    }
-    let mut e2 = batched_e(m2, SampleConfig::new(OdeSolver::Euler, 1), 2, 1);
+    assert_all_err([0, usize::MAX], |b| {
+        BatchedRolloutEngine::new(clone_flow_model(&m2, Device::Cpu), SampleConfig::default(), b, 1)
+    });
+    let mut e2 = batched_e(m2, euler(1), 2, 1);
     assert!(
         e2.step_batch(&[Action::Discrete(0)]).is_err()
             && e2.step_batch(&disc_acts(&[0, 3])).is_err()
@@ -314,7 +287,7 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
             && e2.state().branch_state(2).is_err()
     );
     let z = Tensor::full_with([1, 3, 16, 16], 2.5, DType::F32, Device::Cpu).unwrap();
-    let mut uc = SampleConfig::new(OdeSolver::Euler, 1);
+    let mut uc = euler(1);
     uc.clamp_output = false;
     assert!((e2.decode_latents(&z).unwrap().to_vec::<f32>().unwrap()[0] - 1.0).abs() < 1e-6);
     assert!((e2.decode_latents_with_config(&z, &uc).unwrap().to_vec::<f32>().unwrap()[0] - 2.5).abs() < 1e-6);
@@ -324,29 +297,18 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
     no_m.memory = None;
     tiny_hw.context = Tensor::zeros([2, 6, 4, 4]);
     tiny_hw.memory = Some(Tensor::zeros([2, 4, 0, 0]));
-    for s in [bad_s, no_m, tiny_hw] {
-        assert!(e2.restore_state(s).is_err());
-    }
+    assert_all_err([bad_s, no_m, tiny_hw], |s| e2.restore_state(s));
 
-    let mut ce =
-        batched_e(flow_raw(tiny_cont_cfg(16, 2, 2), 8), SampleConfig::new(OdeSolver::Euler, 1), 2, 1);
+    let mut ce = batched_e(flow_raw(tiny_cont_cfg(16, 2, 2), 8), euler(1), 2, 1);
     assert!(ce.step_batch(&cont_acts(&[&[0.0, f32::NAN], &[0.0, 0.0]])).is_err());
 
     // Mid-stream schema flip rejected without mutating state.
-    let mut sf = batched_e(
-        SchemaFlipWorldModel {
-            cfg: tiny_cfg(8, 1, 2).with_reward_done(true),
-            dev: Device::Cpu,
-            emit_reward: AtomicBool::new(true),
-        },
-        SampleConfig::new(OdeSolver::Euler, 1),
-        2,
-        1,
-    );
+    let emit_reward = Arc::new(AtomicBool::new(true));
+    let mut sf = batched_e(schema_flip_model(Device::Cpu, emit_reward.clone()), euler(1), 2, 1);
     let acts = disc_acts(&[0, 1]);
     assert!(sf.step_batch(&acts).unwrap().reward_tensor.is_some());
-    sf.model().emit_reward.store(false, Ordering::Relaxed);
+    emit_reward.store(false, Ordering::Relaxed);
     assert!(sf.step_batch(&acts).is_err() && sf.state().step == 1);
-    sf.model().emit_reward.store(true, Ordering::Relaxed);
+    emit_reward.store(true, Ordering::Relaxed);
     assert_eq!(sf.step_batch(&acts).unwrap().step, 2);
 }

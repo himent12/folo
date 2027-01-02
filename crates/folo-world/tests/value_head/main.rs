@@ -14,9 +14,9 @@ use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_world::{
-    BranchScoreContext, OdeSolver, PlannerConfig, SampleConfig, SymlogTwoHot, ValueBootstrappedScorer,
-    ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainer, WorldModel, WorldPlanner, WorldValueHead,
-    compute_lambda_returns, inspect_world_value_head_meta, symexp_f32, symlog_f32,
+    BranchScoreContext, PlannerConfig, SymlogTwoHot, ValueBootstrappedScorer, ValueHeadLrSchedule,
+    ValueHeadTrainConfig, ValueHeadTrainer, WorldModel, WorldPlanner, WorldValueHead, compute_lambda_returns,
+    inspect_world_value_head_meta, symexp_f32, symlog_f32,
 };
 
 // Reading a value-head output must fail on an unexpected dtype.
@@ -103,7 +103,7 @@ fn symlog_twohot_roundtrip_and_grad_checks() {
     )
     .unwrap();
 
-    let head = WorldValueHead::new(tiny_value_cfg(3, vec![4, 8], 8, 11, 5.0), &mut Rng::seed(99)).unwrap();
+    let head = make_value_head(tiny_value_cfg(3, vec![4, 8], 8, 11, 5.0), 99, None, false);
     let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, &mut Rng::seed(11));
     assert!(output_f32(&head.forward_logits(&x).unwrap()).iter().all(|&v| v == 0.0));
     assert!(output_f32(&head.predict_value(&x).unwrap()).iter().all(|&v| v.abs() < 1e-5));
@@ -167,9 +167,7 @@ fn compute_lambda_returns_analytical_and_validation() {
 fn world_value_head_io_bytes_f16_and_gpu_parity() {
     let dir = TestDir::new("folo-value-head-io");
     let cfg = tiny_value_cfg(4, vec![8, 16], 16, 51, 12.0);
-    let head = WorldValueHead::new(cfg.clone(), &mut Rng::seed(42)).unwrap();
-    perturb_layers(&head, 7, 0.25, &["out."]);
-    head.eval();
+    let head = make_value_head(cfg.clone(), 42, Some((7, 0.25)), true);
     let x = Tensor::randn([3, 4, 8, 8], 0.0, 1.0, &mut Rng::seed(100));
     let (ref_l, ref_v) =
         (output_f32(&head.forward_logits(&x).unwrap()), output_f32(&head.predict_value(&x).unwrap()));
@@ -201,10 +199,12 @@ fn world_value_head_io_bytes_f16_and_gpu_parity() {
     );
 
     let Some(dev) = gpu() else { return };
-    let gcfg = tiny_value_cfg(8, vec![16, 32], 32, 65, 15.0).with_groups(8);
-    let cpu_h = WorldValueHead::new(gcfg, &mut Rng::seed(314)).unwrap();
-    perturb_layers(&cpu_h, 271, 0.2, &["out."]);
-    cpu_h.eval();
+    let cpu_h = make_value_head(
+        tiny_value_cfg(8, vec![16, 32], 32, 65, 15.0).with_groups(8),
+        314,
+        Some((271, 0.2)),
+        true,
+    );
     let mut gpu_h = prep_gpu(cpu_h.clone_weights().unwrap(), dev, DType::F32, true);
     let (xc, tc) = (
         Tensor::randn([4, 8, 16, 16], 0.0, 1.0, &mut Rng::seed(999)),
@@ -376,7 +376,7 @@ pub(crate) fn build_trained_mock_value_head() -> WorldValueHead {
 #[test]
 fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
     let (head, space) = (build_trained_mock_value_head(), discrete_space(2));
-    let mut scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let mut scfg = euler(1).with_deterministic_init(true);
     scfg.clamp_output = false;
     let init = Image::new(8, 8, [128, 128, 128]);
     let (rews, dones, gamma, pen, vw) = (vec![0.5f32, 0.5], vec![0.20f32, 0.10], 0.9f32, 0.25f32, 1.5f32);

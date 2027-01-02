@@ -50,15 +50,13 @@ pub fn build_dataset(
     size: u32,
     episodes: Vec<InMemoryEpisode>,
 ) -> InMemoryWorldDataset {
-    let has_rewards = episodes.first().is_some_and(|e| e.transitions.rewards.is_some());
-    let has_dones = episodes.first().is_some_and(|e| e.transitions.dones.is_some());
     InMemoryWorldDataset {
         split,
         action_space,
         fps: 15.0,
         resolution: [size, size],
-        has_rewards,
-        has_dones,
+        has_rewards: episodes.first().is_some_and(|e| e.transitions.rewards.is_some()),
+        has_dones: episodes.first().is_some_and(|e| e.transitions.dones.is_some()),
         episodes,
     }
 }
@@ -82,15 +80,7 @@ fn build_synth_dataset(
             meta_json: None,
         })
         .collect();
-    Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space,
-        fps: 10.0,
-        resolution: [size, size],
-        has_rewards: true,
-        has_dones: true,
-        episodes,
-    })
+    Arc::new(InMemoryWorldDataset { fps: 10.0, ..build_dataset(Split::Train, action_space, size, episodes) })
 }
 
 pub fn synth_disc_dataset(size: u32, ep_lens: &[usize], interior_dones: bool) -> Arc<InMemoryWorldDataset> {

@@ -167,9 +167,7 @@ impl WorldTrainer {
                 && let Some(src_best) = ckpt_path.as_ref().parent().map(|p| p.join("best.folo"))
                 && src_best.is_file()
             {
-                if let Some(parent) = dst_best.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
+                crate::train::ensure_weights_dir(&self.cfg.save_dir)?;
                 std::fs::copy(&src_best, &dst_best)?;
             }
         }

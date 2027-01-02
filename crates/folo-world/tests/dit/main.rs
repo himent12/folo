@@ -13,8 +13,8 @@ use folo_nn::Module;
 use folo_world::model::dit::{DEFAULT_DIT_MLP_RATIO, LatentDiTWorldModel};
 use folo_world::model::{DiTScale, DiTWorldConfig, DiTWorldModel};
 use folo_world::{
-    BatchedNoiseMode, FlowObjective, FlowObjectiveConfig, OdeSolver, SampleConfig, WorldActionConfig,
-    WorldModel, sample_next_frame_from_noise,
+    BatchedNoiseMode, FlowObjectiveConfig, OdeSolver, SampleConfig, WorldActionConfig, WorldModel,
+    sample_next_frame_from_noise,
 };
 
 #[test]
@@ -53,31 +53,32 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
     assert_serde_roundtrip(&cfg);
     assert!(cfg.same_architecture(&cfg.clone().with_grad_checkpoint(false)));
 
-    for c in [
-        cfg.clone().with_patch_size(0),
-        cfg.clone().with_patch_size(3),
-        cfg.clone().with_patch_size(128),
-        cfg.clone().with_dims(0, 2, 4),
-        cfg.clone().with_dims(128, 0, 4),
-        cfg.clone().with_dims(128, 2, 0),
-        cfg.clone().with_dims(128, 2, 5),
-        cfg.clone().with_dims(10, 2, 2),
-        cfg.clone().with_mlp_ratio(0.0),
-        cfg.clone().with_mlp_ratio(f32::NAN),
-        cfg.clone().with_max_grid_hw(8),
-        cfg.clone().with_dims(128, usize::MAX, 4),
-        tiny_dit_cfg(256, 2, 4).with_patch_size(2),
-        DiTWorldConfig::from_scale(
-            DiTScale::Medium,
-            [16, 16],
-            1,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_dims(8192, 2, 16)
-        .with_memory_channels(512),
-    ] {
-        assert!(c.validate().is_err());
-    }
+    assert_all_err(
+        [
+            cfg.clone().with_patch_size(0),
+            cfg.clone().with_patch_size(3),
+            cfg.clone().with_patch_size(128),
+            cfg.clone().with_dims(0, 2, 4),
+            cfg.clone().with_dims(128, 0, 4),
+            cfg.clone().with_dims(128, 2, 0),
+            cfg.clone().with_dims(128, 2, 5),
+            cfg.clone().with_dims(10, 2, 2),
+            cfg.clone().with_mlp_ratio(0.0),
+            cfg.clone().with_mlp_ratio(f32::NAN),
+            cfg.clone().with_max_grid_hw(8),
+            cfg.clone().with_dims(128, usize::MAX, 4),
+            tiny_dit_cfg(256, 2, 4).with_patch_size(2),
+            DiTWorldConfig::from_scale(
+                DiTScale::Medium,
+                [16, 16],
+                1,
+                WorldActionConfig::Discrete { num_actions: 4 },
+            )
+            .with_dims(8192, 2, 16)
+            .with_memory_channels(512),
+        ],
+        |c| c.validate(),
+    );
     let mut bad_scale = cfg;
     bad_scale.base.scale = folo_world::WorldScale::Small;
     assert!(bad_scale.validate().is_err() && tiny_dit_cfg(256, 2, 4).with_patch_size(8).validate().is_ok());
@@ -90,10 +91,7 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
         let m = DiTWorldModel::new(c, &mut rng).unwrap();
         assert!(m.supports_action_history() && m.num_parameters() > prev_params);
         prev_params = m.num_parameters();
-        let (x_t, ctx) = (
-            Tensor::randn([2, 3, 16, 16], 0.0, 1.0, &mut rng),
-            Tensor::randn([2, 6, 16, 16], 0.0, 1.0, &mut rng),
-        );
+        let (x_t, ctx) = rand_x_ctx(2, 3, 2, 16, 16, 1.0, &mut rng);
         let (t, tau, act) = (t_f32(&[0.5, 0.99], [2]), t_f32(&[0.0, 0.35], [2]), t_u32(&[1, 4], [2]));
         let out = m.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
         assert_tight_dense(&out.velocity, "vel");
@@ -126,10 +124,7 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
         .with_reward_done(true);
         let m = DiTWorldModel::new(c, &mut rng).unwrap();
         assert_eq!(m.memory_shape(2, [16, 24]), Some([2, 8, 16 / p, 24 / p]));
-        let (x_t, ctx) = (
-            Tensor::randn([2, 4, 16, 24], 0.0, 0.5, &mut rng),
-            Tensor::randn([2, 12, 16, 24], 0.0, 0.5, &mut rng),
-        );
+        let (x_t, ctx) = rand_x_ctx(2, 4, 3, 16, 24, 0.5, &mut rng);
         let (t, tau, act_h) = (
             t_f32(&[0.2, 0.8], [2, 1]),
             t_f32(&[0.1, 0.0], [2, 1]),
@@ -159,7 +154,7 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
     }
     let mut eng = rollout_e(
         dit_raw(tiny_dit_cfg(16, 2, 4).with_patch_size(4).with_memory_channels(8), 19),
-        SampleConfig::new(OdeSolver::Euler, 1),
+        euler(1),
         19,
     );
     assert!(eng.reset_tensor(Tensor::zeros([1, 6, 15, 24]), Some(19)).is_err());
@@ -180,12 +175,8 @@ fn dit_gradient_flow_checkpoint_and_depth1_amp_parity() {
             .with_memory_channels(8);
         let mut model = dit_raw(cfg, 7);
         randomize_zero_init_layers(&model, 91, 0.08);
-        let (x1, ctx, rew, done) = (
-            Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-            Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-            t_f32(&[1.25, -0.75], [2]),
-            t_u8(&[0, 1], [2]),
-        );
+        let ((x1, ctx), rew, done) =
+            (rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng), t_f32(&[1.25, -0.75], [2]), t_u8(&[0, 1], [2]));
         let run = |m: &DiTWorldModel| {
             with_autocast(amp, || {
                 let l = obj
@@ -211,16 +202,12 @@ fn dit_flow_objective_cpu_training_convergence() {
         (4usize, [0u32, 1, 0, 1], [1.0f32, -1.0, 1.0, -1.0], [0u8, 1, 0, 1]);
     let (mut ctx_data, mut x1_data) = (vec![0.0f32; batch * 6 * 256], vec![0.0f32; batch * 3 * 256]);
     for (b, &act) in actions_raw.iter().enumerate() {
-        for c in 0..3 {
-            for y in 0..16 {
-                for x in 0..16 {
-                    let base = if (y / 4 + x / 4) % 2 == 0 { -0.2 } else { 0.2 };
-                    ctx_data[((b * 6 + c) * 16 + y) * 16 + x] = base;
-                    ctx_data[((b * 6 + 3 + c) * 16 + y) * 16 + x] = base;
-                    x1_data[((b * 3 + c) * 16 + y) * 16 + x] =
-                        base + if (act == 0 && x < 8) || (act == 1 && x >= 8) { 0.6 } else { -0.3 };
-                }
-            }
+        for (c, y, x) in (0..3).flat_map(|c| (0..16).flat_map(move |y| (0..16).map(move |x| (c, y, x)))) {
+            let base = if (y / 4 + x / 4) % 2 == 0 { -0.2 } else { 0.2 };
+            (ctx_data[((b * 6 + c) * 16 + y) * 16 + x], ctx_data[((b * 6 + 3 + c) * 16 + y) * 16 + x]) =
+                (base, base);
+            x1_data[((b * 3 + c) * 16 + y) * 16 + x] =
+                base + if (act == 0 && x < 8) || (act == 1 && x >= 8) { 0.6 } else { -0.3 };
         }
     }
     let (ctx, x1, act, rew, done) = (
@@ -230,16 +217,13 @@ fn dit_flow_objective_cpu_training_convergence() {
         t_f32(&rewards_raw, [batch]),
         t_u8(&dones_raw, [batch]),
     );
-    let obj = FlowObjective::new(FlowObjectiveConfig {
+    let obj = flow_obj(FlowObjectiveConfig {
         logit_normal_mean: -0.5,
         logit_normal_std: 0.5,
         t_zero_prob: 0.25,
-        context_noise_prob: 0.0,
         max_context_noise: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
+        ..flow_clean(false)
+    });
     let eval_loss = || {
         let _g = no_grad();
         obj.compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(999))
@@ -271,16 +255,15 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
             let sample = |sc: SampleConfig| {
                 bits(&sample_next_frame_from_noise(&base, &ctx, &act, &z0, &sc).unwrap().frame)
             };
-            let e = sample(SampleConfig::new(OdeSolver::Euler, 2));
+            let e = sample(euler(2));
             assert!(
                 e != sample(SampleConfig::new(OdeSolver::Midpoint, 2))
                     && e != sample(SampleConfig::new(OdeSolver::Heun, 2))
-                    && e != sample(SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(2.0))
+                    && e != sample(euler(2).with_cfg_scale(2.0))
             );
         }
         let sc = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.5);
-        let frames = synth_images(16, &[1, 2]);
-        let init_a = disc_acts(&[3]);
+        let (frames, init_a) = (synth_images(16, &[1, 2]), disc_acts(&[3]));
         let mut batched = batched_e(clone_dit_model(&base, Device::Cpu), sc, 3, 777);
         batched.set_noise_mode(BatchedNoiseMode::Shared);
         batched.reset_broadcast(&frames, &init_a, Some(777)).unwrap();
@@ -298,12 +281,7 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
             .with_reward_done(true),
         56,
     );
-    let mut bl = batched_e(
-        LatentDiTWorldModel::new(dit, tiny_vae(4, 4, 55)).unwrap(),
-        SampleConfig::new(OdeSolver::Euler, 2),
-        2,
-        88,
-    );
+    let mut bl = batched_e(LatentDiTWorldModel::new(dit, tiny_vae(4, 4, 55)).unwrap(), euler(2), 2, 88);
     bl.reset_broadcast(&synth_images(32, &[3, 4]), &[Action::Discrete(1)], Some(88)).unwrap();
     let ls = bl.step_batch_latents(&disc_acts(&[0, 2])).unwrap();
     assert!(ls.frames.is_none() && ls.raw_latents.dims() == [2, 4, 8, 8]);
@@ -326,35 +304,23 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
     let mut pe_w = vec![0.0f32; d * 2 * c_z * p * p];
     (pe_w[0], pe_w[(2 * c_z + 1) * p * p]) = (1.0, 1.0);
     let (mut fp_w, mut fp_b) = (vec![0.0f32; c_z * p * p * d], vec![0.0f32; c_z * p * p]);
-    for c in 0..c_z {
-        for py in 0..p {
-            for px in 0..p {
-                let row = (c * p + py) * p + px;
-                (fp_w[row * d + 1], fp_b[row]) = (1.0, (c * 100 + py * 10 + px) as f32);
-            }
-        }
+    for (c, py, px) in (0..c_z).flat_map(|c| (0..p).flat_map(move |py| (0..p).map(move |px| (c, py, px)))) {
+        let row = (c * p + py) * p + px;
+        (fp_w[row * d + 1], fp_b[row]) = (1.0, (c * 100 + py * 10 + px) as f32);
     }
     for (name, param) in m.named_parameters() {
-        match name.as_str() {
-            "patch_embed.weight" => {
-                param.copy_from(&Tensor::from_vec(pe_w.clone(), [d, 2 * c_z, p, p]).unwrap()).unwrap()
-            }
-            "patch_embed.bias" => param.copy_from(&Tensor::zeros([d])).unwrap(),
-            "final_proj.weight" => {
-                param.copy_from(&Tensor::from_vec(fp_w.clone(), [c_z * p * p, d]).unwrap()).unwrap()
-            }
-            "final_proj.bias" => {
-                param.copy_from(&Tensor::from_vec(fp_b.clone(), [c_z * p * p]).unwrap()).unwrap()
-            }
-            _ => {}
-        }
+        let src = match name.as_str() {
+            "patch_embed.weight" => t_f32(&pe_w, [d, 2 * c_z, p, p]),
+            "patch_embed.bias" => Tensor::zeros([d]),
+            "final_proj.weight" => t_f32(&fp_w, [c_z * p * p, d]),
+            "final_proj.bias" => t_f32(&fp_b, [c_z * p * p]),
+            _ => continue,
+        };
+        param.copy_from(&src).unwrap();
     }
     let mut x_data = vec![0.0f32; c_z * h * w];
-    for iy in 0..(h / p) {
-        for ix in 0..(w / p) {
-            x_data[iy * p * w + ix * p] = 10.0;
-            x_data[(h + iy * p) * w + ix * p] = (iy * (w / p) + ix) as f32;
-        }
+    for (iy, ix) in (0..h / p).flat_map(|iy| (0..w / p).map(move |ix| (iy, ix))) {
+        (x_data[iy * p * w + ix * p], x_data[(h + iy * p) * w + ix * p]) = (10.0, (iy * (w / p) + ix) as f32);
     }
     let x_t = Tensor::from_vec(x_data, [1, c_z, h, w]).unwrap();
     let out = m
@@ -367,24 +333,20 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
         )
         .unwrap();
     let delta = f32s(&out.velocity.add(&x_t).unwrap());
-    for c in 0..c_z {
-        for iy in 0..(h / p) {
-            for ix in 0..(w / p) {
-                let idx = (iy * (w / p) + ix) as f32;
-                let mu = (10.0 + idx) / d as f32;
-                let var = ((10.0 - mu).powi(2) + (idx - mu).powi(2) + (d - 2) as f32 * mu.powi(2)) / d as f32;
-                let norm1 = (idx - mu) / (var + 1e-5f32).sqrt();
-                for py in 0..p {
-                    for px in 0..p {
-                        assert_abs_lt(
-                            delta[(c * h + iy * p + py) * w + ix * p + px],
-                            (c * 100 + py * 10 + px) as f32 + norm1,
-                            1e-3,
-                            "unpatchify",
-                        );
-                    }
-                }
-            }
+    for (c, iy, ix) in
+        (0..c_z).flat_map(|c| (0..h / p).flat_map(move |iy| (0..w / p).map(move |ix| (c, iy, ix))))
+    {
+        let idx = (iy * (w / p) + ix) as f32;
+        let mu = (10.0 + idx) / d as f32;
+        let var = ((10.0 - mu).powi(2) + (idx - mu).powi(2) + (d - 2) as f32 * mu.powi(2)) / d as f32;
+        let norm1 = (idx - mu) / (var + 1e-5f32).sqrt();
+        for (py, px) in (0..p).flat_map(|py| (0..p).map(move |px| (py, px))) {
+            assert_abs_lt(
+                delta[(c * h + iy * p + py) * w + ix * p + px],
+                (c * 100 + py * 10 + px) as f32 + norm1,
+                1e-3,
+                "unpatchify",
+            );
         }
     }
 }

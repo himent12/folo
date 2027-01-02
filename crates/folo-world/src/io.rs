@@ -102,13 +102,12 @@ impl WorldWeightsMeta {
         check_pos_usize(self.default_denoise_steps, "default_denoise_steps")?;
         self.model.validate()?;
         if let Some(ref space) = self.action_space {
-            space.validate()?;
-            let space_cfg = crate::config::WorldActionConfig::from_action_space(space)?;
-            invalid_if!(
-                space_cfg != self.model.action,
-                "WorldWeightsMeta action_space ({space_cfg:?}) does not match model.action ({:?})",
-                self.model.action
-            );
+            self.model.action.check_matches_space(space, |got| {
+                format!(
+                    "WorldWeightsMeta action_space ({got:?}) does not match model.action ({:?})",
+                    self.model.action
+                )
+            })?;
         }
         Ok(())
     }

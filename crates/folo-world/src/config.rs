@@ -215,6 +215,17 @@ impl WorldActionConfig {
             Self::Continuous { dim } => *dim,
         }
     }
+
+    /// Validate `space` and verify its action config matches `self`, formatting any mismatch lazily.
+    pub(crate) fn check_matches_space(
+        &self,
+        space: &ActionSpace,
+        msg: impl FnOnce(&Self) -> String,
+    ) -> Result<()> {
+        let got = Self::from_action_space(space)?;
+        invalid_if!(got != *self, "{}", msg(&got));
+        Ok(())
+    }
 }
 
 /// Default per-frame channel count (`3` RGB channels for pixel-space world models).

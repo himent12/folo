@@ -10,6 +10,8 @@ use folo_world::{BatchedRolloutEngine, RolloutEngine, WorldModel};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::builders::row;
+
 pub fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
 }
@@ -246,6 +248,55 @@ pub fn zero_init_expected_velocity(x_t: &Tensor, ctx: &Tensor, t: &Tensor, tau: 
         .unwrap()
 }
 
+/// Assert that forking `eng`, stepping through `actions`, restoring the fork, and re-stepping
+/// yields bit-identical frames, raw latents, and recurrent memory.
+///
+/// Captures immutable F32 bit snapshots immediately after each step so buffer reuse across passes
+/// cannot mask overwrites, and requires `eng.state().memory` to be `Some` iff `expect_memory`.
+#[track_caller]
+pub fn assert_fork_restore_exact<W: WorldModel>(
+    eng: &mut RolloutEngine<W>,
+    actions: &[Action],
+    expect_memory: bool,
+) -> Vec<folo_world::RolloutStep> {
+    let snap = eng.fork_state();
+    let capture = |eng: &mut RolloutEngine<W>| {
+        let mut steps = Vec::with_capacity(actions.len());
+        let mut step_bits = Vec::with_capacity(actions.len());
+        for a in actions {
+            let s = eng.step(a).unwrap();
+            let mem = if expect_memory {
+                Some(bits(eng.state().memory.as_ref().expect("expected recurrent memory state")))
+            } else {
+                assert!(eng.state().memory.is_none(), "unexpected recurrent memory state");
+                None
+            };
+            step_bits.push((bits(&s.frame), bits(&s.raw_latent), mem));
+            steps.push(s);
+        }
+        (steps, step_bits)
+    };
+    let (_, first_bits) = capture(eng);
+    eng.restore_state(snap).unwrap();
+    let (second_steps, second_bits) = capture(eng);
+    for (i, (a, b)) in first_bits.iter().zip(&second_bits).enumerate() {
+        assert_eq!(a, b, "fork/restore step {i}");
+    }
+    second_steps
+}
+
+/// Assert that every item in `items` produces `Err` under `check`.
+#[track_caller]
+pub fn assert_all_err<T: Debug, U, E>(
+    items: impl IntoIterator<Item = T>,
+    mut check: impl FnMut(T) -> std::result::Result<U, E>,
+) {
+    for item in items {
+        let dbg = format!("{item:?}");
+        assert!(check(item).is_err(), "expected error for {dbg}");
+    }
+}
+
 #[track_caller]
 pub fn assert_batched_vs_singles<W: WorldModel>(
     batched: &mut BatchedRolloutEngine<W>,
@@ -261,11 +312,11 @@ pub fn assert_batched_vs_singles<W: WorldModel>(
         for (bi, (eng, act)) in singles.iter_mut().zip(acts.iter()).enumerate() {
             let ss = eng.step(act).unwrap();
             let tag = format!("{label} t={t} b={bi}");
-            assert_close(&bs.frames.as_ref().unwrap().narrow(0, bi, 1).unwrap(), &ss.frame, tol, tol, &tag);
-            assert_close(&bs.raw_latents.narrow(0, bi, 1).unwrap(), &ss.raw_latent, tol, tol, &tag);
+            assert_close(&row(bs.frames.as_ref().unwrap(), bi), &ss.frame, tol, tol, &tag);
+            assert_close(&row(&bs.raw_latents, bi), &ss.raw_latent, tol, tol, &tag);
             if let Some(ref brew) = brew {
                 assert_close(
-                    &bs.reward_tensor.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
+                    &row(bs.reward_tensor.as_ref().unwrap(), bi),
                     ss.reward_tensor.as_ref().unwrap(),
                     tol,
                     tol,
@@ -273,7 +324,7 @@ pub fn assert_batched_vs_singles<W: WorldModel>(
                 );
                 assert_abs_lt(brew[bi], ss.reward().unwrap().unwrap(), tol, &format!("{tag} rew_decoded"));
                 assert_close(
-                    &bs.done_logits.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
+                    &row(bs.done_logits.as_ref().unwrap(), bi),
                     ss.done_logits.as_ref().unwrap(),
                     tol,
                     tol,

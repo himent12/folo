@@ -12,6 +12,7 @@ mod trainer;
 pub mod value;
 mod window;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,7 +20,7 @@ use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
 use folo_nn::amp::GradScaler;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
-use folo_nn::{LrSchedule, Module};
+use folo_nn::{EmaPowerConfig, LrSchedule, ModelEma, Module};
 
 use crate::codec::PackedScalars;
 use crate::error::{
@@ -73,6 +74,24 @@ pub(crate) fn prepare_train_model<M: Module>(model: &mut M, device: Device) -> R
         model.to_device(device)?;
     }
     model.train();
+    Ok(())
+}
+
+/// Build an optional power-law EMA shadow copy of `model`.
+pub(crate) fn init_model_ema<M: Module>(
+    use_ema: bool,
+    ema_power: EmaPowerConfig,
+    model: &M,
+    clone_shadow: impl FnOnce() -> Result<M>,
+) -> Result<Option<ModelEma<M>>> {
+    use_ema.then(|| Ok(ModelEma::with_power(clone_shadow()?, model, ema_power)?)).transpose()
+}
+
+/// Ensure `<save_dir>/weights` exists when checkpoint saving is enabled.
+pub(crate) fn ensure_weights_dir(save_dir: &Option<PathBuf>) -> Result<()> {
+    if let Some(dir) = save_dir {
+        std::fs::create_dir_all(dir.join("weights"))?;
+    }
     Ok(())
 }
 

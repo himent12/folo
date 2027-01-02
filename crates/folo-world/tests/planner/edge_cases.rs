@@ -4,13 +4,13 @@ use folo_core::Tensor;
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{
-    BatchedNoiseMode, BatchedRolloutEngine, BranchScoreContext, BranchScorer, MemoryKind, OdeSolver,
-    PlannerConfig, PlannerKind, Result, SampleConfig, StepScore, TrajectoryAccumulator, VelocityOutput,
-    WorldError, WorldModel, WorldModelConfig, WorldPlanner, symlog_f32,
+    BatchedNoiseMode, BranchScoreContext, BranchScorer, MemoryKind, PlannerConfig, PlannerKind, Result,
+    StepScore, TrajectoryAccumulator, VelocityOutput, WorldError, WorldModel, WorldModelConfig, WorldPlanner,
+    symlog_f32,
 };
 
 use super::common::*;
-use super::{continuous_world, discrete_world, mk_planner, plan_state, zero_rollout_state};
+use super::{continuous_world, discrete_world, from_batched, mk_planner, plan_state, zero_rollout_state};
 
 // A callback forces immediate readback. Pass both probabilities through without
 // rounding them to f32 or recovering the survival tail by subtraction.
@@ -135,10 +135,8 @@ fn exhaustive_search_imagines_shared_prefixes_once() {
     let root = zero_rollout_state(make());
     // Batched steps per action. A batch of 4 splits the 3, 9 and 27 prefixes into 1, 3 and 7 groups.
     for (batch, repeat, shared_steps) in [(4, 1, 11), (4, 2, 11), (1, 1, 39), (27, 1, 3), (32, 1, 3)] {
-        let sample = SampleConfig::new(OdeSolver::Euler, 1);
-        let engine = BatchedRolloutEngine::new(make(), sample, batch, 0).unwrap();
         let config = PlannerConfig::exhaustive(3).with_action_repeat(repeat).with_seed(5);
-        let mut planner = WorldPlanner::from_engine(engine, discrete_space(3), config).unwrap();
+        let mut planner = from_batched(make(), batch, 0, &discrete_space(3), config);
         calls.store(0, Ordering::Relaxed);
         let shared = planner.plan_from_state(&root).unwrap();
         let shared_calls = calls.swap(0, Ordering::Relaxed);
@@ -152,62 +150,15 @@ fn exhaustive_search_imagines_shared_prefixes_once() {
 
 /// Counts steps in its memory and returns it in one of two alternating buffers, so every memory it hands out is
 /// overwritten two evaluations later. Each step's reward is half the count.
-struct ReusedMemory {
-    cfg: WorldModelConfig,
-    buffers: [Tensor; 2],
-    batch: usize,
-    calls: std::sync::atomic::AtomicUsize,
-}
-
-impl ReusedMemory {
-    fn new(batch: usize) -> Self {
-        Self {
-            cfg: tiny_cfg(8, 1, 2).with_reward_done(true),
-            buffers: std::array::from_fn(|_| Tensor::zeros([batch, 1, 1, 1])),
-            batch,
-            calls: Default::default(),
-        }
-    }
-
-    /// All branches share one count, which each buffer holds once and broadcasts.
-    fn broadcast(batch: usize) -> Self {
-        Self { batch, ..Self::new(1) }
-    }
-}
-
-impl folo_nn::Module for ReusedMemory {}
-
-impl WorldModel for ReusedMemory {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn memory_shape(&self, batch: usize, _: [usize; 2]) -> Option<[usize; 4]> {
-        Some([batch, 1, 1, 1])
-    }
-    fn predict_velocity(
-        &self,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-    ) -> Result<VelocityOutput> {
-        unreachable!("the engine passes memory")
-    }
-    fn predict_velocity_with_memory(
-        &self,
-        x: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> Result<VelocityOutput> {
+fn reused_memory(batch: usize, buf_batch: usize) -> impl WorldModel {
+    let buffers: [Tensor; 2] = std::array::from_fn(|_| Tensor::zeros([buf_batch, 1, 1, 1]));
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    FnMemWorldModel::new(tiny_cfg(8, 1, 2).with_reward_done(true), move |x, _, _, _, _, memory| {
         let b = x.dims()[0];
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(b, self.batch);
-        let buffer = &self.buffers[call % 2];
-        let memory = memory.expect("stateful model").narrow(0, 0, buffer.dims()[0])?;
+        let call = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(b, batch);
+        let buffer = &buffers[call % 2];
+        let memory = memory.expect("stateful model").narrow(0, 0, buf_batch)?;
         buffer.copy_from(&memory.add_scalar(1.0)?)?;
         let out = buffer.broadcast_to([b, 1, 1, 1])?;
         let rewards = f32s(&out).into_iter().map(|count| symlog_f32(0.5 * count)).collect();
@@ -217,17 +168,30 @@ impl WorldModel for ReusedMemory {
             done_logits: Some(Tensor::from_vec([0.0f32, -30.0].repeat(b), [b, 2])?),
             memory_out: Some(out),
         })
+    })
+    .with_mem_shape(|b, _| [b, 1, 1, 1])
+}
+
+fn reused_planner(
+    batch: usize,
+    buf_batch: usize,
+    sample: folo_world::SampleConfig,
+    pre_step: bool,
+    config: PlannerConfig,
+) -> (WorldPlanner<impl WorldModel>, folo_world::RolloutState) {
+    let mut engine = batched_e(reused_memory(batch, buf_batch), sample, batch, 0);
+    engine.reset_tensor(Tensor::zeros([batch, 3, 8, 8]), Some(1)).unwrap();
+    if pre_step {
+        engine.step_batch_latents(&vec![Action::Discrete(0); batch]).unwrap();
     }
+    let root = engine.fork_state().branch_state(0).unwrap();
+    (WorldPlanner::from_engine(engine, discrete_space(2), config).unwrap(), root)
 }
 
 #[test]
 fn exhaustive_search_keeps_the_memory_of_each_prefix() {
-    let sample = SampleConfig::new(OdeSolver::Euler, 1);
-    let config = PlannerConfig::exhaustive(3).with_discount(1.0);
-    let mut engine = BatchedRolloutEngine::new(ReusedMemory::new(2), sample, 2, 0).unwrap();
-    engine.reset_tensor(Tensor::zeros([2, 3, 8, 8]), Some(1)).unwrap();
-    let root = engine.fork_state().branch_state(0).unwrap();
-    let mut planner = WorldPlanner::from_engine(engine, discrete_space(2), config).unwrap();
+    let (mut planner, root) =
+        reused_planner(2, 2, euler(1), false, PlannerConfig::exhaustive(3).with_discount(1.0));
     // Every sequence counts 1, 2, 3. A parent overwritten by another branch would count further.
     let plan = planner.plan_from_state(&root).unwrap();
     assert!((plan.expected_return - 3.0).abs() < 1e-5, "{}", plan.expected_return);
@@ -235,13 +199,11 @@ fn exhaustive_search_keeps_the_memory_of_each_prefix() {
     for kind in [MemoryKind::ConvGru, MemoryKind::DeltaNet] {
         let cfg = tiny_cfg(8, 2, 2).with_memory_channels(8).with_memory_kind(kind).with_reward_done(true);
         let make = || make_flow(cfg.clone(), 42, folo_core::Device::Cpu);
-        let mut warm = BatchedRolloutEngine::new(make(), sample, 1, 0).unwrap();
+        let mut warm = batched_e(make(), euler(1), 1, 0);
         warm.reset_tensor(Tensor::full([1, 6, 8, 8], 0.4), Some(9)).unwrap();
         warm.step_batch_latents(&[Action::Discrete(1)]).unwrap();
         let root = warm.fork_state().branch_state(0).unwrap();
-        let engine = BatchedRolloutEngine::new(make(), sample, 3, 0).unwrap();
-        let config = PlannerConfig::exhaustive(3);
-        let mut planner = WorldPlanner::from_engine(engine, discrete_space(2), config).unwrap();
+        let mut planner = from_batched(make(), 3, 0, &discrete_space(2), PlannerConfig::exhaustive(3));
         let shared = planner.plan_from_state(&root).unwrap();
         let full = planner.plan_from_state_with_scorer(&root, &mut Immediate).unwrap();
         assert_eq!(shared.action_sequence, full.action_sequence, "{kind:?}");
@@ -252,7 +214,6 @@ fn exhaustive_search_keeps_the_memory_of_each_prefix() {
 
 #[test]
 fn every_planner_keeps_its_states_when_the_model_reuses_memory_buffers() {
-    let euler = |steps| SampleConfig::new(OdeSolver::Euler, steps);
     let samples = [euler(1), euler(3), euler(1).with_cfg_scale(1.5), euler(2).with_antithetic_mean(true)];
     let base = PlannerConfig::exhaustive(3).with_discount(1.0);
     let sampling =
@@ -263,18 +224,15 @@ fn every_planner_keeps_its_states_when_the_model_reuses_memory_buffers() {
         sampling(PlannerKind::Cem),
         sampling(PlannerKind::Mppi),
     ];
-    let models: [fn(usize) -> ReusedMemory; 2] = [ReusedMemory::new, ReusedMemory::broadcast];
-    let cases = models.iter().flat_map(|model| [1, 2].map(|batch| (model, batch)));
-    for ((model, batch), sample) in cases.flat_map(|case| samples.map(|sample| (case, sample))) {
+    for (broadcast, batch, sample) in [false, true]
+        .into_iter()
+        .flat_map(|br| [1, 2].into_iter().flat_map(move |b| samples.into_iter().map(move |s| (br, b, s))))
+    {
+        let buf_batch = if broadcast { 1 } else { batch };
+        let shared = buf_batch < batch;
         for config in &configs {
-            let model = model(batch);
-            let shared = model.buffers[0].dims()[0] < batch;
-            let mut engine = BatchedRolloutEngine::new(model, sample, batch, 0).unwrap();
-            engine.reset_tensor(Tensor::zeros([batch, 3, 8, 8]), Some(1)).unwrap();
-            engine.step_batch_latents(&vec![Action::Discrete(0); batch]).unwrap();
             // The root memory is one of the model's own buffers. It counts 1, so each plan counts 2, 3, 4.
-            let root = engine.fork_state().branch_state(0).unwrap();
-            let mut planner = WorldPlanner::from_engine(engine, discrete_space(2), config.clone()).unwrap();
+            let (mut planner, root) = reused_planner(batch, buf_batch, sample, true, config.clone());
             let plan = planner.plan_from_state(&root).unwrap();
             assert!(
                 (plan.expected_return - 4.5).abs() < 1e-5,
@@ -286,24 +244,16 @@ fn every_planner_keeps_its_states_when_the_model_reuses_memory_buffers() {
 
 #[test]
 fn failed_plan_restores_memory_the_model_has_overwritten() {
-    struct Fails(usize);
-    impl BranchScorer for Fails {
-        fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
-            self.0 += 1;
-            if self.0 == 3 {
-                return Err(WorldError::Invalid("scorer failed".into()));
-            }
-            Ok((ctx.model_rewards.to_vec(), vec![0.0; ctx.model_rewards.len()]))
+    let mut calls = 0usize;
+    let mut fails = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
+        calls += 1;
+        if calls == 3 {
+            return Err(WorldError::Invalid("scorer failed".into()));
         }
-    }
-    let sample = SampleConfig::new(OdeSolver::Euler, 1);
-    let mut engine = BatchedRolloutEngine::new(ReusedMemory::new(1), sample, 1, 0).unwrap();
-    engine.reset_tensor(Tensor::zeros([1, 3, 8, 8]), Some(1)).unwrap();
-    engine.step_batch_latents(&[Action::Discrete(0)]).unwrap();
-    let root = engine.fork_state().branch_state(0).unwrap();
-    let config = PlannerConfig::exhaustive(3);
-    let mut planner = WorldPlanner::from_engine(engine, discrete_space(2), config).unwrap();
-    assert!(planner.plan_from_state_with_scorer(&root, &mut Fails(0)).is_err());
+        Ok((ctx.model_rewards.to_vec(), vec![0.0; ctx.model_rewards.len()]))
+    };
+    let (mut planner, root) = reused_planner(1, 1, euler(1), true, PlannerConfig::exhaustive(3));
+    assert!(planner.plan_from_state_with_scorer(&root, &mut fails).is_err());
     assert_eq!(f32s(planner.engine().state().memory.as_ref().unwrap()), [1.0]);
 }
 
@@ -371,7 +321,7 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
     let root_c = zero_rollout_state(zero_head_model(c_cfg.clone()));
     let mut cp = mk_planner(
         zero_head_model(c_cfg),
-        &continuous_space_range(1, -1.0, 1.0),
+        &continuous_space(1),
         PlannerConfig::mppi(1, 32, 0.25)
             .with_std(0.8, 0.05)
             .with_discount(1.0)
@@ -429,7 +379,7 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
 
 #[test]
 fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
-    let (scfg, root) = (SampleConfig::new(OdeSolver::Euler, 1), zero_rollout_state(discrete_world(false)));
+    let root = zero_rollout_state(discrete_world(false));
 
     let mut exh = mk_planner(
         discrete_world(false),
@@ -464,21 +414,20 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         Ok((vec![2.0e38; ctx.active_branches], vec![0.0; ctx.active_branches]))
     };
     let mut bf = mk_planner(discrete_world(false), &discrete_space(4), bcfg.clone());
-    let mut bc =
-        WorldPlanner::from_engine(batched_e(discrete_world(false), scfg, 1, 0), discrete_space(4), bcfg)
-            .unwrap();
+    let mut bc = from_batched(discrete_world(false), 1, 0, &discrete_space(4), bcfg);
     assert!(
         bf.plan_from_state_with_scorer(&root, &mut ovf).is_err()
             && bc.plan_from_state_with_scorer(&root, &mut ovf).is_err()
     );
 
     let proot = zero_rollout_state(noise_sensitive_world(2, None));
-    let mut pp = WorldPlanner::from_engine(
-        batched_e(noise_sensitive_world(2, Some(2)), scfg, 4, 7),
-        discrete_space(2),
+    let mut pp = from_batched(
+        noise_sensitive_world(2, Some(2)),
+        4,
+        7,
+        &discrete_space(2),
         PlannerConfig::exhaustive(1).with_noise_mode(BatchedNoiseMode::Independent),
-    )
-    .unwrap();
+    );
     assert!(pp.plan_from_state(&proot).unwrap().expected_return.is_finite());
 
     let mut acc = TrajectoryAccumulator::new(2, 1.0, 0.0, true);
@@ -486,7 +435,7 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     assert!(
         acc.accumulate_values(1, &[10.0, f32::NAN], &[0.0, 0.0]).is_err() && acc.returns_f64() == [1.0, 2.0]
     );
-    let mut seng = batched_e(discrete_world(true), scfg, 2, 0);
+    let mut seng = batched_e(discrete_world(true), euler(1), 2, 0);
     seng.reset_from_rollout_state(&root).unwrap();
     let mut step = seng.step_batch_latents(&disc_acts(&[0, 1])).unwrap();
     assert!(acc.accumulate_step(&step, 2, 0, 0, 0, &[Action::Discrete(0)], None).is_err());
@@ -511,28 +460,20 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     ] {
         let rf = plan_state(noise_sensitive_world(3, None), &space3, cfg.clone(), &nroot);
         for b in [1usize, 3] {
-            let mut pb = WorldPlanner::from_engine(
-                batched_e(noise_sensitive_world(3, None), scfg, b, 42),
-                space3.clone(),
-                cfg.clone(),
-            )
-            .unwrap();
+            let mut pb = from_batched(noise_sensitive_world(3, None), b, 42, &space3, cfg.clone());
             assert_eq!(rf, pb.plan_from_state(&nroot).unwrap());
         }
     }
-    let ps = plan_state(
-        noise_sensitive_world(3, None),
-        &space3,
-        PlannerConfig::exhaustive(2).with_noise_mode(BatchedNoiseMode::Shared).with_seed(42),
-        &nroot,
-    );
-    let pi = plan_state(
-        noise_sensitive_world(3, None),
-        &space3,
-        PlannerConfig::exhaustive(2).with_noise_mode(BatchedNoiseMode::Independent).with_seed(42),
-        &nroot,
-    );
-    assert_ne!(ps.expected_return, pi.expected_return);
+    let plan_mode = |mode| {
+        plan_state(
+            noise_sensitive_world(3, None),
+            &space3,
+            PlannerConfig::exhaustive(2).with_noise_mode(mode).with_seed(42),
+            &nroot,
+        )
+        .expected_return
+    };
+    assert_ne!(plan_mode(BatchedNoiseMode::Shared), plan_mode(BatchedNoiseMode::Independent));
 
     let fixed = ActionSpace::Continuous {
         dim: 2,
@@ -546,10 +487,7 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         PlannerConfig::cem(1, 1, 1, 1),
         PlannerConfig::mppi(1, 1, 1.0),
     ] {
-        let r = WorldPlanner::from_engine(batched_e(continuous_world(), scfg, 1, 5), fixed.clone(), cfg)
-            .unwrap()
-            .plan_from_state(&croot)
-            .unwrap();
+        let r = from_batched(continuous_world(), 1, 5, &fixed, cfg).plan_from_state(&croot).unwrap();
         assert!(
             r.action_sequence.len() == 1
                 && fixed.contains(&r.best_action)

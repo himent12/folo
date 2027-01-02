@@ -490,7 +490,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         config: PlannerConfig,
     ) -> Result<Self> {
         let batch_size = Self::recommended_batch_size(&config, &action_space)?;
-        validate_action_space_matches_model(&action_space, &model.config().action)?;
+        check_planner_space(&action_space, &model.config().action)?;
         let engine = BatchedRolloutEngine::new(model, sample_cfg, batch_size, config.seed)?;
         Self::from_engine(engine, action_space, config)
     }
@@ -503,7 +503,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         config: PlannerConfig,
     ) -> Result<Self> {
         config.validate(&action_space)?;
-        validate_action_space_matches_model(&action_space, &engine.model().config().action)?;
+        check_planner_space(&action_space, &engine.model().config().action)?;
         engine.set_noise_mode(config.noise_mode);
         Ok(Self { engine, action_space, config, ws: WarmStartTracker::default() })
     }
@@ -696,16 +696,10 @@ fn snapshot_state<W: WorldModel>(engine: &BatchedRolloutEngine<W>) -> Result<Bat
     Ok(state)
 }
 
-pub(crate) fn validate_action_space_matches_model(
-    space: &ActionSpace,
-    model_action: &WorldActionConfig,
-) -> Result<()> {
-    let space_cfg = WorldActionConfig::from_action_space(space)?;
-    invalid_if!(
-        space_cfg != *model_action,
-        "WorldPlanner: ActionSpace {space:?} does not match model WorldActionConfig {model_action:?}"
-    );
-    Ok(())
+fn check_planner_space(space: &ActionSpace, model_act: &WorldActionConfig) -> Result<()> {
+    model_act.check_matches_space(space, |_| {
+        format!("WorldPlanner: ActionSpace {space:?} does not match model WorldActionConfig {model_act:?}")
+    })
 }
 
 pub(crate) fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {

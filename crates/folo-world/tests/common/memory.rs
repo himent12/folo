@@ -7,20 +7,19 @@ use std::sync::Arc;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::{
-    Action, ActionSpace, EpisodeTransitions, FrameNormalize, InMemoryEpisode, InMemoryWorldDataset,
-    SequenceLoader, SequenceLoaderConfig,
+    Action, ActionSpace, FrameNormalize, InMemoryWorldDataset, SequenceLoader, SequenceLoaderConfig,
 };
 use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_world::{
-    FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig,
-    WorldModelConfig, WorldOptimizerChoice, WorldTrainConfig, WorldTrainer,
-    sample_next_frame_from_noise_with_memory,
+    FlowObjective, FlowObjectiveConfig, FlowWorldModel, RolloutEngine, WorldModelConfig,
+    WorldOptimizerChoice, WorldTrainConfig, WorldTrainer, sample_next_frame_from_noise_with_memory,
 };
 
 use crate::common::{
-    assert_all_grads_finite, assert_close, assert_finite_diff_1d, copy_module_tensors, f32s,
-    flow_without_cfg_dropout, t_u32, tiny_train_cfg, to_dev,
+    assert_all_grads_finite, assert_close, assert_finite_diff_1d, build_dataset, build_episode,
+    copy_module_tensors, euler, f32s, flow_clean, flow_without_cfg_dropout, rollout_e, t_u32, tiny_train_cfg,
+    to_dev,
 };
 
 #[track_caller]
@@ -88,28 +87,21 @@ pub fn delayed_cue_dataset(
         Image::new(size, size, [30, 30, 230]),
         Image::new(size, size, [128, 128, 128]),
     );
-    let mk = |id: &str, cue: &Image| InMemoryEpisode {
-        id: id.into(),
-        frames: [0, 1, 1, 1, 1, 1, 1, 0, 1, 1]
+    let mk = |id: &str, cue: &Image| {
+        let frames = [0, 1, 1, 1, 1, 1, 1, 0, 1, 1]
             .into_iter()
             .map(|k| if k == 0 { cue.clone() } else { gray.clone() })
-            .collect(),
-        transitions: EpisodeTransitions {
-            actions_discrete: vec![0, 0, 0, 0, 0, 0, 1, 0, 0],
-            actions_continuous: Vec::new(),
-            rewards: None,
-            dones: None,
-        },
-        meta_json: None,
+            .collect();
+        build_episode(id, frames, vec![0, 0, 0, 0, 0, 0, 1, 0, 0], None, None)
     };
     let ds = Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: ActionSpace::Discrete { names: vec!["step".into(), second_action.into()] },
         fps: 10.0,
-        resolution: [size, size],
-        has_rewards: false,
-        has_dones: false,
-        episodes: vec![mk("red_0", &red), mk("blue_0", &blue)],
+        ..build_dataset(
+            Split::Train,
+            ActionSpace::Discrete { names: vec!["step".into(), second_action.into()] },
+            size,
+            vec![mk("red_0", &red), mk("blue_0", &blue)],
+        )
     });
     (ds, red, blue, gray)
 }
@@ -136,7 +128,7 @@ const NOISE_DRAWS: u64 = 4;
 pub fn eval_delayed_cue(model: &FlowWorldModel, red: &Image, blue: &Image) -> (f64, f64, f32, f32) {
     let clone_m = model.clone_structure(1).unwrap();
     copy_module_tensors(&clone_m, model);
-    let mut eng = RolloutEngine::new(clone_m, SampleConfig::new(OdeSolver::Euler, 1), 9001).unwrap();
+    let mut eng = rollout_e(clone_m, euler(1), 9001);
     let (mut mse_sum, mut rb) = (0.0, [0.0f32; 2]);
     for (draw, (i, cue)) in (0..NOISE_DRAWS).flat_map(|d| [(d, (0, red)), (d, (1, blue))]) {
         eng.reset_frames(std::slice::from_ref(cue), Some(9001 + draw)).unwrap();
@@ -219,17 +211,8 @@ pub fn assert_learns_recall(
 fn delayed_cue_trainer(ds: &Arc<InMemoryWorldDataset>, model: WorldModelConfig, epochs: u32) -> WorldTrainer {
     let cfg = WorldTrainConfig {
         model,
-        flow: FlowObjectiveConfig {
-            t_zero_prob: 1.0,
-            x1_loss_weighting: true,
-            l1_loss_weight: 0.0,
-            edge_loss_weight: 0.0,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
-            ..Default::default()
-        },
+        flow: FlowObjectiveConfig { t_zero_prob: 1.0, x1_loss_weighting: true, ..flow_clean(true) },
         optimizer: WorldOptimizerChoice::MuSgd,
-        epochs,
         batch_size: 2,
         lr0: 7e-2,
         lrf: 0.2,
@@ -254,7 +237,7 @@ fn memory_swap(
 ) -> Result<(), String> {
     model.eval();
     let _ng = no_grad();
-    let scfg = SampleConfig::new(OdeSolver::Euler, 1);
+    let scfg = euler(1);
     let noise = |rng: &mut Rng| Tensor::randn([1, 3, 8, 8], 0.0, 1.0, rng);
     // No action precedes the first step: 2 is the null token, as in training and rollouts.
     let (a_first, a_cor, a_rev) = (t_u32(&[2, 0], [1, 2]), t_u32(&[0, 0], [1, 2]), t_u32(&[0, 1], [1, 2]));

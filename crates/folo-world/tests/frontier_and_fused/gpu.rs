@@ -6,12 +6,11 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_nn::{Module, RoPE2d};
 use folo_world::model::set_fused_world_ops_override;
-use folo_world::{
-    AdaGnResBlock, BottleneckAttnBlock, DiTBlock, OdeSolver, SampleConfig, WorldModel, WorldVae,
-    WorldVaeConfig,
-};
+use folo_world::{AdaGnResBlock, BottleneckAttnBlock, DiTBlock, WorldModel, WorldVae, WorldVaeConfig};
 
 use crate::common::*;
+
+const DIT_ZERO_PATS: &[&str] = &["adaln.proj.", "final_film.proj.", "final_proj."];
 
 #[test]
 fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
@@ -21,18 +20,14 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
     let base_cpu = flow_raw(cfg.clone(), 11);
     perturb_layers(&base_cpu, 12, 0.15, &["film.proj.", "out_film.proj.", "out_conv."]);
 
-    let (x_c, ctx_c) = (
-        Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng),
-    );
+    let (x_c, ctx_c) = rand_x_ctx(2, 3, 2, 32, 32, 0.5, &mut rng);
     let (t_c, tau_c, act_c) =
         (t_f32(&[0.25, 0.75], [2]), t_f32(&[0.0, 0.2], [2]), t_u32(&[1, 3, 2, 4], [2, 2]));
 
     for &dt in gpu_dtypes(dev) {
         let model = prep_gpu(clone_flow_model(&base_cpu, Device::Cpu), dev, dt, true);
         let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, dt, &x_c, &ctx_c, &t_c, &tau_c, &act_c, false);
-        {
-            let _ng = no_grad();
+        folo_core::with_no_grad(|| {
             set_fused_world_ops_override(Some(false));
             let y_u = model.predict_velocity(&xg, &ctxg, &tg, &taug, &actg).unwrap();
             set_fused_world_ops_override(Some(true));
@@ -49,7 +44,7 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
                 if dt == DType::F16 { 3e-3 } else { 1e-4 },
                 &format!("FlowWorldModel reward {dt}"),
             );
-        }
+        });
 
         let blk = AdaGnResBlock::new(16, 24, 32, 8, &mut Rng::seed(501)).unwrap();
         perturb_layers(&blk, 502, 0.2, &["film.proj."]);
@@ -66,7 +61,7 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
         );
         assert_rollout_plan_replays(
             model,
-            SampleConfig::new(OdeSolver::Euler, 2),
+            euler(2),
             &synth_images(32, &[1, 2]),
             &[1, 2, 1, 2],
             77,
@@ -83,9 +78,9 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
     let actp = to_dev(&t_u32(&[1, 2], [1, 2]), pdev);
     let _ng = no_grad();
     set_fused_world_ops_override(Some(true));
-    pctx.trace_begin();
-    let _ = trace_model.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap();
-    let adagn_count = pctx.trace_end().iter().filter(|o| o.name == "adagn_act").count();
+    let (_, ops) =
+        trace_op_names(&pctx, || trace_model.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap());
+    let adagn_count = ops.iter().filter(|&&o| o == "adagn_act").count();
     assert!(adagn_count >= 15 && pctx.kernels_without_registry().is_empty(), "adagn_count={adagn_count}");
     assert_velocity_plan_replay(&trace_model, [&xp, &ctxp, &tp, &taup, &actp], "flow_adagn_plan");
 }
@@ -95,17 +90,15 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     let Some(dev) = gpu() else { return };
     let (_guard, mut rng) = (FusedGuard, Rng::seed(4202));
 
-    let cfg_diff = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4).with_diff_attn(true).with_reward_done(true);
-    let base_diff = dit_raw(cfg_diff.clone(), 31);
-    perturb_layers(&base_diff, 32, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj."]);
-    let cfg_std = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4);
-    let base_std = dit_raw(cfg_std.clone(), 33);
-    perturb_layers(&base_std, 34, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj."]);
-
-    let (x_c, ctx_c) = (
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
+    let (cfg_diff, cfg_std) = (
+        tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4).with_diff_attn(true).with_reward_done(true),
+        tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4),
     );
+    let (base_diff, base_std) = (dit_raw(cfg_diff.clone(), 31), dit_raw(cfg_std.clone(), 33));
+    perturb_layers(&base_diff, 32, 0.15, DIT_ZERO_PATS);
+    perturb_layers(&base_std, 34, 0.15, DIT_ZERO_PATS);
+
+    let (x_c, ctx_c) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
     let (t_c, tau_c, act_c) =
         (t_f32(&[0.25, 0.75], [2]), t_f32(&[0.0, 0.25], [2]), t_u32(&[0, 1, 2, 3], [2, 2]));
 
@@ -140,9 +133,7 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     let (_ng, has_8) = (no_grad(), pctx.caps().max_storage_buffers >= 8);
     let trace_vel = |m: &folo_world::DiTWorldModel, mem: Option<&Tensor>, fused: bool| {
         set_fused_world_ops_override(Some(fused));
-        pctx.trace_begin();
-        let out = m.predict_velocity_with_memory(&xp, &ctxp, &tp, &taup, &actp, mem).unwrap();
-        (out, pctx.trace_end())
+        trace_op_names(&pctx, || m.predict_velocity_with_memory(&xp, &ctxp, &tp, &taup, &actp, mem).unwrap())
     };
     for (base, depth, min_drop, expect_qk, plan_tag) in [
         (&base_diff, cfg_diff.depth, 6 * cfg_diff.depth, true, "dit_qk_rope_plan"),
@@ -151,9 +142,9 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
         let tm = prep_gpu(clone_dit_model(base, Device::Cpu), pdev, DType::F32, true);
         let ((_, u_ops), (_, f_ops)) = (trace_vel(&tm, None, false), trace_vel(&tm, None, true));
         if expect_qk {
-            assert_eq!(f_ops.iter().filter(|o| o.name == "qk_rmsnorm_rope2d").count(), 2 * depth);
+            assert_eq!(f_ops.iter().filter(|&&o| o == "qk_rmsnorm_rope2d").count(), 2 * depth);
         }
-        let nr = f_ops.iter().filter(|o| o.name == "norm_res_fwd").count();
+        let nr = f_ops.iter().filter(|&&o| o == "norm_res_fwd").count();
         if has_8 {
             assert_eq!(nr, 2 * depth, "{plan_tag}: expected pipelined norm_res_fwd");
             assert!(f_ops.len() + min_drop <= u_ops.len(), "{plan_tag}: u={} f={}", u_ops.len(), f_ops.len());
@@ -164,8 +155,6 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
         assert_velocity_plan_replay(&tm, [&xp, &ctxp, &tp, &taup, &actp], plan_tag);
     }
 
-    // Single-stream (`mhc_streams == 0`) looped DiT (`loop_steps = 2`) with and without midpoint
-    // spatial memory exercises both `!is_last_loop` pipelined handoff branches and `gated_res_add`.
     for mem_ch in [0usize, 8] {
         let mut lcfg = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4).with_loop_steps(2);
         if mem_ch > 0 {
@@ -187,11 +176,7 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
             assert_max_diff_le(mf, mu, 2e-4, &format!("loop2 mem={mem_ch} mem_out"));
         }
         if has_8 {
-            assert!(
-                lops.iter().any(|o| o.name == "norm_res_fwd")
-                    && lops.iter().any(|o| o.name == "gated_res_add"),
-                "loop2 mem={mem_ch}: expected norm_res_fwd and gated_res_add"
-            );
+            assert!(lops.contains(&"norm_res_fwd") && lops.contains(&"gated_res_add"));
         }
         assert!(pctx.kernels_without_registry().is_empty());
         if mem_ch == 0 {
@@ -278,7 +263,7 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
     set_fused_world_ops_override(Some(true));
     let mut eng = assert_rollout_plan_replays(
         gpu_model,
-        SampleConfig::new(OdeSolver::Euler, 2),
+        euler(2),
         &synth_images(16, &[1, 2]),
         &[0, 1, 2, 3],
         91,
@@ -287,11 +272,11 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
     );
     let replays_fused = eng.plan_replays();
     set_fused_world_ops_override(Some(false));
-    let _ = eng.step(&Action::Discrete(0)).unwrap();
+    eng.step(&Action::Discrete(0)).unwrap();
     assert_eq!(eng.plan_replays(), replays_fused, "toggling fused-ops override must not replay stale plan");
-    for a in disc_acts(&[1, 2, 3]) {
-        let _ = eng.step(&a).unwrap();
-    }
+    disc_acts(&[1, 2, 3]).iter().for_each(|a| {
+        eng.step(a).unwrap();
+    });
     assert!(eng.plan_replays() > replays_fused);
     set_fused_world_ops_override(None);
 
@@ -299,7 +284,7 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
         let gf16 = prep_gpu(clone_dit_model(&cpu_model, Device::Cpu), dev, DType::F16, false);
         assert_rollout_plan_replays(
             gf16,
-            SampleConfig::new(OdeSolver::Euler, 2),
+            euler(2),
             &synth_images(16, &[3, 4]),
             &[0, 1, 2],
             92,
@@ -309,9 +294,10 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
 
         let gamp = clone_dit_model(&cpu_model, dev);
         let obj = flow_without_cfg_dropout(0.0);
+        let (xa_c, ca_c) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
         let (xa, ca, aa, ra, da) = (
-            to_dev(&Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng), dev),
-            to_dev(&Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng), dev),
+            to_dev(&xa_c, dev),
+            to_dev(&ca_c, dev),
             to_dev(&t_u32(&[0, 1, 2, 3], [2, 2]), dev),
             to_dev(&t_f32(&[0.5, -0.5], [2]), dev),
             to_dev(&t_u8(&[0, 1], [2]), dev),
@@ -325,24 +311,21 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
     }
 
     let (gpu_inf, _ng) = (clone_dit_model(&cpu_model, dev), no_grad());
-    let (xc, ctxc, tc, tauc, actc) = (
-        Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng),
-        t_f32(&[0.5], [1]),
-        t_f32(&[0.0], [1]),
-        t_u32(&[1, 2], [1, 2]),
-    );
+    let (xc, ctxc) = rand_x_ctx(1, 3, 2, 16, 16, 0.5, &mut rng);
+    let (tc, tauc, actc) = (t_f32(&[0.5], [1]), t_f32(&[0.0], [1]), t_u32(&[1, 2], [1, 2]));
     let yc = cpu_model.predict_velocity(&xc, &ctxc, &tc, &tauc, &actc).unwrap();
     let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, DType::F32, &xc, &ctxc, &tc, &tauc, &actc, false);
-    let yg = gpu_inf.predict_velocity(&xg, &ctxg, &tg, &taug, &actg).unwrap();
-    assert_close(&yg.velocity, &yc.velocity, 3e-3, 3e-3, "frontier DiT no_grad CPU vs GPU");
+    assert_close(
+        &gpu_inf.predict_velocity(&xg, &ctxg, &tg, &taug, &actg).unwrap().velocity,
+        &yc.velocity,
+        3e-3,
+        3e-3,
+        "frontier DiT no_grad CPU vs GPU",
+    );
 
-    // Pure F32 and pure F16 (no autocast) GPU `grad_checkpoint` parity with nonzero modulation:
-    // verifies checkpointed forward (`with_no_grad`) and backward recomputation (`with_grad`) agree
-    // on both outputs and parameter gradients.
     drop(_ng);
     let ckpt_base = dit_raw(tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4), 888);
-    perturb_layers(&ckpt_base, 889, 0.2, &["adaln.proj.", "final_film.proj.", "final_proj."]);
+    perturb_layers(&ckpt_base, 889, 0.2, DIT_ZERO_PATS);
     for &dt in gpu_dtypes(dev) {
         let mut m_ref = prep_gpu(clone_dit_model(&ckpt_base, Device::Cpu), dev, dt, false);
         let mut m_ck = prep_gpu(clone_dit_model(&ckpt_base, Device::Cpu), dev, dt, false);
@@ -352,14 +335,17 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
         m_ck.set_grad_checkpoint(true);
         let (x_in, ctx_in, t_in, tau_in, act_in) =
             gpu_vel_inputs(dev, dt, &xc, &ctxc, &tc, &tauc, &actc, false);
-        let x_ref = x_in.detach().requires_grad_();
-        let x_ck = x_in.detach().requires_grad_();
-        let y_ref = m_ref.predict_velocity(&x_ref, &ctx_in, &t_in, &tau_in, &act_in).unwrap();
-        let y_ck = m_ck.predict_velocity(&x_ck, &ctx_in, &t_in, &tau_in, &act_in).unwrap();
+        let (x_ref, x_ck) = (x_in.detach().requires_grad_(), x_in.detach().requires_grad_());
+        let (y_ref, y_ck) = (
+            m_ref.predict_velocity(&x_ref, &ctx_in, &t_in, &tau_in, &act_in).unwrap(),
+            m_ck.predict_velocity(&x_ck, &ctx_in, &t_in, &tau_in, &act_in).unwrap(),
+        );
         let tol = if dt == DType::F16 { 1e-2 } else { 1e-5 };
         assert_close(&y_ck.velocity, &y_ref.velocity, tol, tol, &format!("dit grad_ckpt {dt} out"));
-        let g_ref = sq_mean_sum(&[&y_ref.velocity]).backward().unwrap();
-        let g_ck = sq_mean_sum(&[&y_ck.velocity]).backward().unwrap();
+        let (g_ref, g_ck) = (
+            sq_mean_sum(&[&y_ref.velocity]).backward().unwrap(),
+            sq_mean_sum(&[&y_ck.velocity]).backward().unwrap(),
+        );
         assert_close(
             g_ck.get(&x_ck).unwrap(),
             g_ref.get(&x_ref).unwrap(),

@@ -11,7 +11,9 @@ use folo_world::{OdeSolver, RolloutEngine, SampleConfig, WorldModel};
 use super::asserts::{
     assert_abs_lt, assert_all_finite, assert_close, assert_max_diff_le, assert_param_grads_close,
 };
-use super::builders::{disc_acts, flow_without_cfg_dropout, t_f32, t_u8, to_dev, to_gpu_dt};
+use super::builders::{
+    disc_acts, flow_without_cfg_dropout, rand_x_ctx, rollout_e, t_f32, t_u8, to_dev, to_gpu_dt,
+};
 
 pub struct FusedGuard;
 impl Drop for FusedGuard {
@@ -151,16 +153,12 @@ pub fn assert_gpu_world_model_parity<W: WorldModel>(
     grad_tol: f32,
     rng: &mut Rng,
 ) {
-    let to_g = |t: &Tensor| t.to_device(dev).unwrap();
-    let (xc, ctxc) = (
-        Tensor::randn([2, 3, size, size], 0.0, 0.5, rng).requires_grad_(),
-        Tensor::randn([2, 3 * cpu_model.config().context_len, size, size], 0.0, 0.5, rng),
-    );
+    let (xc, ctxc) = rand_x_ctx(2, 3, cpu_model.config().context_len, size, size, 0.5, rng);
+    let xc = xc.requires_grad_();
     let (tc, tauc) = (t_f32(&[0.25, 0.75], [2]), t_f32(&[0.0, 0.3], [2]));
-    let (xg, ctxg, tg, taug, actg) =
-        (to_g(&xc.detach()).requires_grad_(), to_g(&ctxc), to_g(&tc), to_g(&tauc), to_g(act_c));
+    let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, DType::F32, &xc, &ctxc, &tc, &tauc, act_c, true);
     let mem_c = mem_shape.map(|s| Tensor::randn(s, 0.0, 0.3, rng));
-    let mem_g = mem_c.as_ref().map(to_g);
+    let mem_g = mem_c.as_ref().map(|m| to_dev(m, dev));
     let yc = cpu_model.predict_velocity_with_memory(&xc, &ctxc, &tc, &tauc, act_c, mem_c.as_ref()).unwrap();
     let yg = gpu_model.predict_velocity_with_memory(&xg, &ctxg, &tg, &taug, &actg, mem_g.as_ref()).unwrap();
     assert_close(&yg.velocity, &yc.velocity, tol, tol, "gpu vel");
@@ -171,7 +169,7 @@ pub fn assert_gpu_world_model_parity<W: WorldModel>(
     }
     let obj = flow_without_cfg_dropout(0.0);
     let (rewc, donec) = (t_f32(&[1.0, -0.5], [2]), t_u8(&[0, 1], [2]));
-    let (rewg, doneg) = (to_g(&rewc), to_g(&donec));
+    let (rewg, doneg) = (to_dev(&rewc, dev), to_dev(&donec, dev));
     let lc = obj
         .compute_loss(cpu_model, &xc.detach(), &ctxc, act_c, Some(&rewc), Some(&donec), &mut Rng::seed(33))
         .unwrap();
@@ -199,10 +197,8 @@ pub fn assert_rollout_gpu_parity<W: WorldModel>(
     rng: &mut Rng,
 ) -> RolloutEngine<W> {
     let init_ctx = Tensor::randn([1, 3 * cpu_model.config().context_len, size, size], 0.0, 0.5, rng);
-    let (mut ce, mut ge) = (
-        RolloutEngine::new(cpu_model, SampleConfig::new(OdeSolver::Midpoint, 2), seed).unwrap(),
-        RolloutEngine::new(gpu_model, SampleConfig::new(OdeSolver::Midpoint, 2), seed).unwrap(),
-    );
+    let sc = SampleConfig::new(OdeSolver::Midpoint, 2);
+    let (mut ce, mut ge) = (rollout_e(cpu_model, sc, seed), rollout_e(gpu_model, sc, seed));
     ce.reset_tensor(init_ctx.clone(), Some(seed)).unwrap();
     ge.reset_tensor(init_ctx, Some(seed)).unwrap();
     for (i, a) in disc_acts(&[1, 2, 3, 0]).iter().enumerate() {
@@ -228,11 +224,19 @@ pub fn assert_rollout_plan_replays<W: WorldModel>(
     min_replays: u64,
     label: &str,
 ) -> RolloutEngine<W> {
-    let mut eng = RolloutEngine::new(model, scfg, seed).unwrap();
+    let mut eng = rollout_e(model, scfg, seed);
     eng.reset_frames(init_frames, Some(seed)).unwrap();
     for &a in actions {
         assert_all_finite(&eng.step(&Action::Discrete(a)).unwrap().frame, label);
     }
     assert!(eng.plan_replays() >= min_replays, "{label}: refusal={:?}", eng.plan_refusal());
     eng
+}
+
+/// Trace GPU kernel dispatch names emitted by `f` on `pctx`, returning `(output, op_names)`.
+pub fn trace_op_names<T>(pctx: &folo_gpu::GpuContext, f: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    pctx.trace_begin();
+    let out = f();
+    let names = pctx.trace_end().into_iter().map(|o| o.name).collect();
+    (out, names)
 }

@@ -15,7 +15,7 @@ use crate::batched_rollout::helpers::{
 };
 use crate::codec::{
     images_to_context_tensor, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
-    to_device_dtype,
+    tensor_to_cpu_f32, to_device_dtype,
 };
 use crate::config::WorldActionConfig;
 use crate::error::Result;
@@ -112,9 +112,8 @@ impl RolloutStep {
         let Some(ref t) = self.reward_tensor else {
             return Ok(None);
         };
-        let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        let raw = v.first().copied().unwrap_or(0.0);
-        Ok(Some(symexp_f32(raw)))
+        let v = tensor_to_cpu_f32(t)?;
+        Ok(Some(symexp_f32(v.first().copied().unwrap_or(0.0))))
     }
 
     /// Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.
@@ -169,7 +168,7 @@ impl RolloutStep {
         let Some(ref t) = self.done_logits else {
             return Ok(None);
         };
-        let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+        let v = tensor_to_cpu_f32(t)?;
         invalid_if!(v.len() != 2, "done_logits expected 2 values, got {}", v.len());
         Ok(Some([v[0], v[1]]))
     }
@@ -456,13 +455,6 @@ fn build_discrete_action_cache(
     device: Device,
 ) -> Result<Vec<Tensor>> {
     let WorldActionConfig::Discrete { num_actions } = *cfg else { return Ok(Vec::new()) };
-    (0..num_actions)
-        .map(|i| {
-            Ok(if use_history {
-                Tensor::full_with([1, 1], i as f64, DType::U32, device)?
-            } else {
-                Tensor::full_with([1], i as f64, DType::U32, device)?
-            })
-        })
-        .collect()
+    let shape: &[usize] = if use_history { &[1, 1] } else { &[1] };
+    (0..num_actions).map(|i| Ok(Tensor::full_with(shape, i as f64, DType::U32, device)?)).collect()
 }

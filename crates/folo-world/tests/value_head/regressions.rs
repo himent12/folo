@@ -1,7 +1,6 @@
 //! Edge-case & regression tests for `SymlogTwoHot`, `WorldValueHead`, `ValueHeadTrainer`,
 //! and `ValueBootstrappedScorer`.
 
-use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
 use folo_data::world::{Action, DoneFlag};
@@ -12,9 +11,9 @@ use folo_nn::io::{
 use folo_nn::optim::{AdamW, StandardGroups};
 use folo_nn::{DecayKind, LrSchedule, ModelEma, Module};
 use folo_world::{
-    BranchScoreContext, BranchScorer, LatentEpisodeCache, OdeSolver, PlannerConfig, SampleConfig,
-    SymlogTwoHot, ValueBootstrappedScorer, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
-    ValueHeadTrainer, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WorldModel, WorldPlanner, WorldValueHead,
+    BranchScoreContext, BranchScorer, LatentEpisodeCache, PlannerConfig, SymlogTwoHot,
+    ValueBootstrappedScorer, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainer,
+    WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WorldModel, WorldPlanner, WorldValueHead,
     WorldValueHeadConfig, WorldValueHeadMeta, world_value_task_kind,
 };
 
@@ -116,7 +115,7 @@ fn world_value_head_rejects_malformed_headers_and_corrupt_ema_shapes() {
         assert!(WorldValueHead::from_bytes(buf, Device::Cpu).is_err());
     }
 
-    let head = WorldValueHead::new(cfg, &mut Rng::seed(5)).unwrap();
+    let head = make_value_head(cfg, 5, None, false);
     let ema = ModelEma::new(head.clone_structure(6).unwrap(), &head).unwrap();
     let optim = AdamW::new(StandardGroups::from_module(&head).into_groups(1e-3, 0.9, 0.0)).unwrap();
     let sched = LrSchedule::with_warmup_iters(DecayKind::Linear, 1, 1, 1.0, 0, 0.0, 0.9).unwrap();
@@ -178,9 +177,7 @@ fn make_peaked_bias_value_head(
     num_bins: usize,
     max_symlog: f32,
 ) -> WorldValueHead {
-    let head =
-        WorldValueHead::new(tiny_value_cfg(in_ch, vec![4], 4, num_bins, max_symlog), &mut Rng::seed(1))
-            .unwrap();
+    let head = make_value_head(tiny_value_cfg(in_ch, vec![4], 4, num_bins, max_symlog), 1, None, false);
     let _ng = no_grad();
     let mut bias = vec![-40.0f32; num_bins];
     bias[target_bin] = 40.0;
@@ -207,11 +204,8 @@ fn plan_sc<W: WorldModel, S: BranchScorer>(
 
 #[test]
 fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting() {
-    let (space, scfg, init) = (
-        discrete_space(2),
-        SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true),
-        Image::new(8, 8, [128, 128, 128]),
-    );
+    let (space, scfg, init) =
+        (discrete_space(2), euler(1).with_deterministic_init(true), Image::new(8, 8, [128, 128, 128]));
     let f1 = std::slice::from_ref(&init);
     let mk_p = |w, cfg: PlannerConfig| WorldPlanner::new(w, scfg, space.clone(), cfg).unwrap();
 
@@ -266,9 +260,7 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
         assert_close_f32(plan_sc(&mut p_ns, f1, sc).unwrap().expected_return, want, tol, 1e-4, lbl);
     }
 
-    let h6 = WorldValueHead::new(tiny_value_cfg(6, vec![8], 16, 21, 6.0), &mut Rng::seed(13)).unwrap();
-    perturb_layers(&h6, 29, 0.5, &["out."]);
-    h6.eval();
+    let h6 = make_value_head(tiny_value_cfg(6, vec![8], 16, 21, 6.0), 13, Some((29, 0.5)), true);
     let cfg2 = PlannerConfig::exhaustive(1).with_discount(0.95);
     let mut sc6 = mk_sc(&h6, &cfg2);
     assert!(

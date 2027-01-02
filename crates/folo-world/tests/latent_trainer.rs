@@ -7,8 +7,9 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    assert_slice_close, f32s, images_to_rgb01_tensor, record_env_dataset, seq_loader, state_bits,
-    stop_after_epoch, tiny_cfg, tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume,
+    assert_all_err, assert_slice_close, euler, f32s, images_to_rgb01_tensor, record_env_dataset, rollout_e,
+    seq_loader, state_bits, stop_after_epoch, tiny_cfg, tiny_train_cfg, tiny_vae_eval, train_state_bits,
+    verify_bit_exact_resume,
 };
 use folo_api::WorldEvent;
 use folo_core::{Device, no_grad};
@@ -16,8 +17,8 @@ use folo_data::Split;
 use folo_data::world::{Action, FlipActionMap, SequenceAugmentConfig, WorldDataset};
 use folo_test_support::TestDir;
 use folo_world::{
-    FlowObjectiveConfig, LatentEpisodeCache, OdeSolver, RolloutEngine, SampleConfig, SpatialCodec,
-    WorldModel, WorldTrainConfig, WorldTrainer, load_world_weights,
+    FlowObjectiveConfig, LatentEpisodeCache, SpatialCodec, WorldModel, WorldTrainConfig, WorldTrainer,
+    load_world_weights,
 };
 
 #[test]
@@ -89,7 +90,7 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
             t_zero_prob: 0.25,
             ..Default::default()
         },
-        sample: SampleConfig::new(OdeSolver::Euler, 2),
+        sample: euler(2),
         batch_size: 6,
         lr0: 3e-3,
         warmup_iters: 2,
@@ -124,9 +125,7 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
     );
     let (lf, lm) = load_world_weights(dir.join("conv/weights/best.folo")).unwrap();
     assert!(lm.model.latent_space && lm.model.latent_channels == 4 && lf.config().latent_space);
-    let mut eng =
-        RolloutEngine::new(tr.into_latent_model().unwrap(), SampleConfig::new(OdeSolver::Euler, 2), 99)
-            .unwrap();
+    let mut eng = rollout_e(tr.into_latent_model().unwrap(), euler(2), 99);
     eng.reset_frames(&val_ds.episodes[0].frames[..2], Some(99)).unwrap();
     let st = eng.step(&Action::Discrete(2)).unwrap();
     assert!(
@@ -150,7 +149,7 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
                 .with_memory_channels(mem_ch)
                 .with_reward_done(true),
             flow: FlowObjectiveConfig { context_noise_prob: 0.3, cfg_drop_prob: 0.1, ..Default::default() },
-            sample: SampleConfig::new(OdeSolver::Euler, 2),
+            sample: euler(2),
             lr0: 1e-3,
             bptt_steps: bptt,
             self_forcing_prob: sf_prob,
@@ -172,16 +171,17 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
 
     // Guardrails: pixel model & HSV jitter rejected in latent mode.
     let pmodel = tiny_cfg(32, 2, 9);
-    for cfg in [
-        WorldTrainConfig { model: pmodel.clone(), ..Default::default() },
-        WorldTrainConfig {
-            model: pmodel.with_latent_channels(4),
-            augment: SequenceAugmentConfig { hsv: [0.05, 0.0, 0.0], ..Default::default() },
-            ..Default::default()
-        },
-    ] {
-        assert!(WorldTrainer::new_latent(cfg, rvae.clone_weights().unwrap(), rds.clone(), None).is_err());
-    }
+    assert_all_err(
+        [
+            WorldTrainConfig { model: pmodel.clone(), ..Default::default() },
+            WorldTrainConfig {
+                model: pmodel.with_latent_channels(4),
+                augment: SequenceAugmentConfig { hsv: [0.05, 0.0, 0.0], ..Default::default() },
+                ..Default::default()
+            },
+        ],
+        |cfg| WorldTrainer::new_latent(cfg, rvae.clone_weights().unwrap(), rds.clone(), None),
+    );
 }
 
 #[test]
@@ -193,28 +193,26 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
     assert!(!legacy.cache_ram && legacy.augment == SequenceAugmentConfig::default());
 
     let flip_perm = vec![0, 1, 2, 4, 3, 6, 5, 8, 7];
-    let aug_cfg = SequenceAugmentConfig {
-        hsv: [0.05, 0.1, 0.1],
+    let flip_aug = |hsv| SequenceAugmentConfig {
+        hsv,
         flip_lr: 0.5,
         flip_action_map: Some(FlipActionMap::Discrete { perm: flip_perm.clone() }),
-        ..SequenceAugmentConfig::default()
+        ..Default::default()
     };
+    let aug_cfg = flip_aug([0.05, 0.1, 0.1]);
     let base_model = tiny_cfg(32, 2, 9);
-    for bad_aug in [
-        SequenceAugmentConfig { flip_lr: 0.5, flip_action_map: None, ..SequenceAugmentConfig::default() },
-        SequenceAugmentConfig { hsv: [-0.1, 0.0, 0.0], ..SequenceAugmentConfig::default() },
-        SequenceAugmentConfig {
-            flip_lr: 0.5,
-            flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 1] }),
-            ..SequenceAugmentConfig::default()
-        },
-    ] {
-        assert!(
-            WorldTrainConfig { model: base_model.clone(), augment: bad_aug, ..Default::default() }
-                .validate()
-                .is_err()
-        );
-    }
+    assert_all_err(
+        [
+            SequenceAugmentConfig { flip_lr: 0.5, flip_action_map: None, ..Default::default() },
+            SequenceAugmentConfig { hsv: [-0.1, 0.0, 0.0], ..Default::default() },
+            SequenceAugmentConfig {
+                flip_lr: 0.5,
+                flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 1] }),
+                ..Default::default()
+            },
+        ],
+        |augment| WorldTrainConfig { model: base_model.clone(), augment, ..Default::default() }.validate(),
+    );
 
     // cache_ram=true bit-identical to cache_ram=false.
     let no_ram = WorldTrainConfig {
@@ -225,13 +223,8 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
         ..tiny_train_cfg(32, 2, 9, 2)
     };
     let ram = WorldTrainConfig { cache_ram: true, ..no_ram.clone() };
-    let (mut t_no, mut t_ram) = (
-        WorldTrainer::new(no_ram, ds.clone(), None).unwrap(),
-        WorldTrainer::new(ram.clone(), ds.clone(), None).unwrap(),
-    );
-    t_no.train().unwrap();
-    t_ram.train().unwrap();
-    assert_eq!(state_bits(t_ram.model()), state_bits(t_no.model()));
+    let ram_bits = train_state_bits(ram.clone(), ds.clone(), None);
+    assert_eq!(ram_bits, train_state_bits(no_ram, ds.clone(), None));
 
     // Augment + cache_ram serde roundtrip, active transformation, and resume with toggled cache_ram.
     let full_aug = WorldTrainConfig {
@@ -248,7 +241,7 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
     assert!(
         asum.epochs_completed == 2
             && asum.best_val_psnr.is_some_and(f32::is_finite)
-            && state_bits(t_aug.model()) != state_bits(t_ram.model())
+            && state_bits(t_aug.model()) != ram_bits
     );
 
     let sdir = dir.join("aug-res");
@@ -291,19 +284,21 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
     let mut vae_scaled = vae_a.clone_weights().unwrap();
     vae_scaled.set_latent_scale(2.0).unwrap();
     let vae_other = tiny_vae_eval(4, 4, 0.5, 20);
+    let fcfg = WorldTrainConfig {
+        model: base_model.with_latent_channels(4),
+        batch_size: 2,
+        lr0: 1e-3,
+        use_ema: false,
+        seed: 5,
+        ..tiny_train_cfg(32, 2, 9, 1)
+    };
     let mut t_lf = WorldTrainer::new_latent(
         WorldTrainConfig {
-            model: base_model.clone().with_latent_channels(4),
-            lr0: 1e-3,
-            use_ema: false,
+            batch_size: 4,
             seed: 51,
             save_dir: Some(dir.join("fp")),
-            augment: SequenceAugmentConfig {
-                flip_lr: 0.5,
-                flip_action_map: Some(FlipActionMap::Discrete { perm: flip_perm.clone() }),
-                ..SequenceAugmentConfig::default()
-            },
-            ..tiny_train_cfg(32, 2, 9, 1)
+            augment: flip_aug([0.0; 3]),
+            ..fcfg.clone()
         },
         vae_a.clone_weights().unwrap(),
         ds.clone(),
@@ -316,39 +311,22 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
     );
 
     let cache = Arc::new(LatentEpisodeCache::build(ds.as_ref(), &vae_a, [32, 32], 4).unwrap());
-    let fcfg = WorldTrainConfig {
-        model: base_model.with_latent_channels(4),
-        batch_size: 2,
-        lr0: 1e-3,
-        use_ema: false,
-        seed: 5,
-        ..tiny_train_cfg(32, 2, 9, 1)
-    };
     let fckpt = dir.join("fp/weights/last.folo");
     for bad_vae in [&vae_scaled, &vae_other] {
-        assert!(
-            WorldTrainer::new_latent_from_cache(
-                fcfg.clone(),
-                bad_vae.clone_weights().unwrap(),
-                cache.clone(),
-                None
-            )
-            .is_err()
-        );
+        let clone = || bad_vae.clone_weights().unwrap();
+        assert!(WorldTrainer::new_latent_from_cache(fcfg.clone(), clone(), cache.clone(), None).is_err());
         assert!(
             WorldTrainer::resume_latent(
                 &fckpt,
                 WorldTrainConfig { epochs: 2, ..fcfg.clone() },
-                bad_vae.clone_weights().unwrap(),
+                clone(),
                 ds.clone(),
                 None
             )
             .is_err()
         );
     }
-    let mut flipped = fcfg;
-    flipped.augment.flip_lr = 0.5;
-    flipped.augment.flip_action_map = Some(FlipActionMap::Discrete { perm: flip_perm });
+    let flipped = WorldTrainConfig { augment: flip_aug([0.0; 3]), ..fcfg };
     let err = WorldTrainer::new_latent_from_cache(flipped, vae_other, cache, None)
         .err()
         .expect("incompatible VAE and missing flipped latents");

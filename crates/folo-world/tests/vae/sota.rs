@@ -10,8 +10,8 @@ use folo_nn::io::{FileKind, FileMetadata, write_weights_any};
 use folo_test_support::TestDir;
 use folo_world::vae::VaeUpsample;
 use folo_world::{
-    VaeLoss, VaeLossConfig, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer,
-    load_world_vae, load_world_vae_from_bytes, write_world_vae_to_bytes,
+    VaeLoss, VaeLossConfig, WorldVae, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer, load_world_vae,
+    load_world_vae_from_bytes, write_world_vae_to_bytes,
 };
 
 use crate::common::*;
@@ -69,46 +69,43 @@ fn ref_flat_ssim_loss(x: &[f32], y: &[f32]) -> f32 {
 fn check_ssim_flat_and_nan(dev: Device, label: &str) {
     let ssim_only = VaeLossConfig { ssim_weight: 1.0, ..zero_vae_loss_cfg() };
     let (mu, lv) = (to_dev(&Tensor::zeros([1, 2, 2, 2]), dev), to_dev(&Tensor::zeros([1, 2, 2, 2]), dev));
-    let eval_s = |vals: Vec<f32>, tgt: &Tensor| {
-        VaeLoss::compute(
-            &ssim_only,
-            &to_dev(&Tensor::from_vec(vals, [1, 3, 5, 5]).unwrap(), dev),
-            tgt,
-            &mu,
-            &lv,
-        )
-        .unwrap()
-        .ssim_loss
-    };
+    let eval = |r: &Tensor, t: &Tensor| VaeLoss::compute(&ssim_only, r, t, &mu, &lv).unwrap();
+    let mk = |vals: Vec<f32>| to_dev(&Tensor::from_vec(vals, [1, 3, 5, 5]).unwrap(), dev);
 
-    let r240 = to_dev(&Tensor::full([1, 3, 5, 5], 240.0 / 255.0), dev).requires_grad_();
-    let t240 = to_dev(&Tensor::full([1, 3, 5, 5], 240.0 / 255.0), dev);
-    let l240 = VaeLoss::compute(&ssim_only, &r240, &t240, &mu, &lv).unwrap();
+    let (r240, t240) = (
+        to_dev(&Tensor::full([1, 3, 5, 5], 240.0 / 255.0), dev).requires_grad_(),
+        to_dev(&Tensor::full([1, 3, 5, 5], 240.0 / 255.0), dev),
+    );
+    let l240 = eval(&r240, &t240);
     assert_eq!(l240.ssim_loss, 0.0);
-    let gmax = f32s(l240.total.backward().unwrap().get(&r240).unwrap())
-        .into_iter()
-        .map(f32::abs)
-        .fold(0.0, max_or_nan);
-    assert_eq!(gmax, 0.0);
+    assert_eq!(
+        f32s(l240.total.backward().unwrap().get(&r240).unwrap())
+            .into_iter()
+            .map(f32::abs)
+            .fold(0.0, max_or_nan),
+        0.0
+    );
 
     let t220_v = vec![220.0 / 255.0; 75];
-    let t220 = to_dev(&Tensor::from_vec(t220_v.clone(), [1, 3, 5, 5]).unwrap(), dev);
+    let t220 = mk(t220_v.clone());
     let near_v: Vec<f32> =
         (0..75).map(|i| 219.0 / 255.0 + if i % 2 == 0 { 1.5e-3 } else { -1.5e-3 }).collect();
     for (vals, ltol) in [(vec![219.0 / 255.0; 75], 2e-7f32), (near_v, 1e-5)] {
-        let r = to_dev(&Tensor::from_vec(vals.clone(), [1, 3, 5, 5]).unwrap(), dev).requires_grad_();
-        let l = VaeLoss::compute(&ssim_only, &r, &t220, &mu, &lv).unwrap();
+        let r = mk(vals.clone()).requires_grad_();
+        let l = eval(&r, &t220);
         assert_abs_lt(l.ssim_loss, ref_flat_ssim_loss(&vals[..25], &t220_v[..25]), ltol, label);
         let grad = f32s(l.total.backward().unwrap().get(&r).unwrap());
         assert!(grad[0].abs() > 1e-5, "{label}: tiny grad {}", grad[0]);
-        assert_finite_diff_1d_vs_fd(&vals, &grad, 5e-4, 2e-5, 5e-3, 1, label, |v| eval_s(v, &t220));
+        assert_finite_diff_1d_vs_fd(&vals, &grad, 5e-4, 2e-5, 5e-3, 1, label, |v| {
+            eval(&mk(v), &t220).ssim_loss
+        });
     }
 
     for bad_val in [f32::NAN, f32::INFINITY] {
         let mut bv = vec![0.5f32; 75];
         bv[12] = bad_val;
-        let br = to_dev(&Tensor::from_vec(bv, [1, 3, 5, 5]).unwrap(), dev).requires_grad_();
-        let bl = VaeLoss::compute(&ssim_only, &br, &t220, &mu, &lv).unwrap();
+        let br = mk(bv).requires_grad_();
+        let bl = eval(&br, &t220);
         assert!(bl.ssim_loss.is_nan() && bl.total_value.is_nan());
         assert!(f32s(bl.total.backward().unwrap().get(&br).unwrap()).iter().any(|v| !v.is_finite()));
     }
@@ -127,14 +124,15 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
     assert_serde_roundtrip(&def);
 
     let zero = zero_vae_loss_cfg();
-    for bad in [
-        VaeLossConfig { ssim_weight: -0.1, ..def.clone() },
-        VaeLossConfig { laplacian_weight: f32::NAN, ..def.clone() },
-        VaeLossConfig { ssim_weight: f32::INFINITY, ..def.clone() },
-        zero.clone(),
-    ] {
-        assert!(bad.validate().is_err());
-    }
+    assert_all_err(
+        [
+            VaeLossConfig { ssim_weight: -0.1, ..def.clone() },
+            VaeLossConfig { laplacian_weight: f32::NAN, ..def.clone() },
+            VaeLossConfig { ssim_weight: f32::INFINITY, ..def.clone() },
+            zero.clone(),
+        ],
+        |c| c.validate(),
+    );
     let (ssim_only, lap_only) =
         (VaeLossConfig { ssim_weight: 1.0, ..zero.clone() }, VaeLossConfig { laplacian_weight: 1.0, ..zero });
     ssim_only.validate().unwrap();
@@ -143,15 +141,16 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
     let mut rng = Rng::seed(1001);
     let img = rand_rgb([2, 3, 8, 8], 0.2, &mut rng);
     let (mu, lv) = (Tensor::zeros([2, 4, 2, 2]), Tensor::zeros([2, 4, 2, 2]));
-    let id = VaeLoss::compute(&def, &img, &img, &mu, &lv).unwrap();
+    let eval = |c: &VaeLossConfig, r: &Tensor, t: &Tensor| VaeLoss::compute(c, r, t, &mu, &lv).unwrap();
+    let id = eval(&def, &img, &img);
     assert!(
         id.l1 == 0.0 && id.mse == 0.0 && id.grad == 0.0 && id.ssim_loss.abs() <= 1e-6 && id.laplacian == 0.0
     );
     let ci = Tensor::full([1, 3, 8, 8], 0.3);
-    assert!((0.0..1e-4).contains(&VaeLoss::compute(&ssim_only, &ci, &ci, &mu, &lv).unwrap().ssim_loss));
+    assert!((0.0..1e-4).contains(&eval(&ssim_only, &ci, &ci).ssim_loss));
 
     let pert = img.add(&Tensor::randn([2, 3, 8, 8], 0.0, 0.15, &mut rng)).unwrap().clamp(0.0, 1.0).unwrap();
-    let pl = VaeLoss::compute(&def, &pert, &img, &mu, &lv).unwrap();
+    let pl = eval(&def, &pert, &img);
     let want_t = def.l1_weight * pl.l1
         + def.mse_weight * pl.mse
         + def.grad_weight * pl.grad
@@ -160,15 +159,11 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
         + def.kl_weight * pl.kl;
     assert!(pl.ssim_loss > 0.01 && pl.ssim_loss < 2.0 && pl.laplacian > 0.01);
     assert_abs_lt(pl.total_value, want_t, 1e-5, "composite total");
-    let inv =
-        VaeLoss::compute(&ssim_only, &img.mul_scalar(-1.0).unwrap().add_scalar(1.0).unwrap(), &img, &mu, &lv)
-            .unwrap();
+    let inv = eval(&ssim_only, &img.mul_scalar(-1.0).unwrap().add_scalar(1.0).unwrap(), &img);
     assert!(inv.ssim_loss > 0.5 && inv.ssim_loss <= 2.0);
-    let leg = VaeLoss::compute(&legacy, &pert, &img, &mu, &lv).unwrap();
+    let leg = eval(&legacy, &pert, &img);
     assert_eq!((leg.ssim_loss, leg.laplacian), (0.0, 0.0));
-    let tiny =
-        VaeLoss::compute(&def, &Tensor::full([1, 3, 2, 2], 0.4), &Tensor::full([1, 3, 2, 2], 0.6), &mu, &lv)
-            .unwrap();
+    let tiny = eval(&def, &Tensor::full([1, 3, 2, 2], 0.4), &Tensor::full([1, 3, 2, 2], 0.6));
     assert_eq!((tiny.ssim_loss, tiny.laplacian), (0.0, 0.0));
 
     finite_diff_check_recon(&ssim_only, [1, 3, 6, 6], 401, "ssim_5x5");
@@ -228,10 +223,7 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
         FileMetadata::from(nr_m.to_custom_metadata(FileKind::Weights, None).unwrap()),
     );
     let wide_ps = WorldVae::new(
-        WorldVaeConfig::new(8, 8)
-            .with_base_channels(16)
-            .with_groups(4)
-            .with_upsample(VaeUpsample::PixelShuffle),
+        tiny_vae_cfg(8, 8).with_base_channels(16).with_upsample(VaeUpsample::PixelShuffle),
         &mut rng,
     )
     .unwrap();

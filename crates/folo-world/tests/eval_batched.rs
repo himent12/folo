@@ -5,18 +5,17 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use folo_core::{DType, Device, Tensor, with_autocast};
+use folo_core::{Device, with_autocast};
 use folo_data::world::{DoneFlag, EnvConfig, InMemoryEpisode, InMemoryWorldDataset};
 use folo_data::{Image, Split};
-use folo_nn::Module;
 use folo_world::{
-    DEFAULT_EVAL_BATCH_SIZE, OdeSolver, RolloutEngine, SampleConfig, TimeSchedule, VelocityOutput,
-    WorldEvalConfig, WorldEvalResult, WorldEvaluator, WorldModel, WorldModelConfig, symlog_f32,
+    DEFAULT_EVAL_BATCH_SIZE, RolloutEngine, TimeSchedule, WorldEvalConfig, WorldEvalResult, WorldEvaluator,
+    WorldModel, symlog_f32,
 };
 
 use common::{
-    FnWorldModel, build_dataset, build_episode, discrete_space, gpu, make_flow, make_latent, rollout_e,
-    synth_image, test_eval_cfg, tiny_cfg, tiny_cont_cfg,
+    FnMemWorldModel, FnWorldModel, build_dataset, build_episode, discrete_space, euler, gpu, make_flow,
+    make_latent, rollout_e, step_world_velocity, synth_image, test_eval_cfg, tiny_cfg, tiny_cont_cfg,
 };
 
 fn assert_opt_close(label: &str, a: Option<f32>, b: Option<f32>, tol: f32) {
@@ -130,10 +129,7 @@ fn eval_config_validation_and_cpu_batched_parity() {
         serde_json::from_str(r#"{"horizon":6,"max_episodes":3,"seed":99}"#).unwrap();
     assert_eq!((legacy.eval_batch_size, legacy.horizon, legacy.seed), (DEFAULT_EVAL_BATCH_SIZE, 6, 99));
 
-    let sc = SampleConfig::new(OdeSolver::Euler, 2)
-        .with_cfg_scale(1.5)
-        .with_cfg_rescale(0.5)
-        .with_schedule(TimeSchedule::Shifted(2.0));
+    let sc = euler(2).with_cfg_scale(1.5).with_cfg_rescale(0.5).with_schedule(TimeSchedule::Shifted(2.0));
     let mut eng = rollout_e(make_flow(tiny_cfg(32, 2, 9).with_reward_done(true), 101, Device::Cpu), sc, 7);
     let ecfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(false) };
     let ev = test_eval_cfg(sc, 3, 5, 3, 2, 77);
@@ -149,23 +145,15 @@ fn eval_config_validation_and_cpu_batched_parity() {
     assert_eval_close("arena det", &r4, &r4b, 0.0);
 
     let m_cfg = tiny_cont_cfg(32, 2, 2).with_memory_channels(8).with_reward_done(true);
-    let mut mem_eng =
-        rollout_e(make_flow(m_cfg, 202, Device::Cpu), SampleConfig::new(OdeSolver::Euler, 1), 9);
+    let mut mem_eng = rollout_e(make_flow(m_cfg, 202, Device::Cpu), euler(1), 9);
     let dcfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(true) };
     for det in [false, true] {
-        let e = test_eval_cfg(
-            SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(det),
-            3,
-            4,
-            2,
-            2,
-            55,
-        );
+        let e = test_eval_cfg(euler(1).with_deterministic_init(det), 3, 4, 2, 2, 55);
         check_env_pair(&format!("drive det={det}"), &mut mem_eng, "drive", &dcfg, &e, 1e-3);
     }
 
     let ds = make_mixed_dataset(32);
-    let ds_ev = test_eval_cfg(SampleConfig::new(OdeSolver::Euler, 1), 3, 5, 3, 1, 123);
+    let ds_ev = test_eval_cfg(euler(1), 3, 5, 3, 1, 123);
     for (tag, cfg) in [
         ("stateless_rd", tiny_cfg(32, 2, 9).with_reward_done(true)),
         ("memory_rd", tiny_cfg(32, 2, 9).with_memory_channels(8).with_reward_done(true)),
@@ -222,12 +210,7 @@ fn evaluate_batched_isolates_non_finite_branches() {
                 (done[s * 2], done[s * 2 + 1]) = (2.0, -2.0);
             }
         }
-        Ok(VelocityOutput {
-            velocity: Tensor::from_vec(vel, [b, 3, h, w])?.sub(x)?,
-            reward: Some(Tensor::from_vec(rew, [b, 1])?),
-            done_logits: Some(Tensor::from_vec(done, [b, 2])?),
-            memory_out: None,
-        })
+        step_world_velocity(x, [b, 3, h, w], vel, Some(rew), Some(done))
     });
     let ds = iso_ds(
         [("ok0", 10), ("bad_f", 20), ("ok2", 30), ("bad_d", 40)]
@@ -235,7 +218,7 @@ fn evaluate_batched_isolates_non_finite_branches() {
             .map(|(id, tag)| iso_ep(id, vec![Image::new(16, 16, [tag, 0, 0]); 6], vec![0, 1, 0, 1, 0]))
             .collect(),
     );
-    let sc = SampleConfig::new(OdeSolver::Euler, 1);
+    let sc = euler(1);
     let mut eng = rollout_e(model, sc, 5);
     let (_, r4) = check_ds_pair("non_finite", &mut eng, &ds, &test_eval_cfg(sc, 2, 4, 4, 1, 13), 1e-5);
     assert!(r4.report.psnr_1step.is_none() && r4.report.reward_mae.is_none() && r4.report.done_f1.is_none());
@@ -246,8 +229,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
     let Some(dev) = gpu() else { return };
     let ds = make_mixed_dataset(32);
 
-    let sc =
-        SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.25).with_schedule(TimeSchedule::Shifted(1.5));
+    let sc = euler(2).with_cfg_scale(1.25).with_schedule(TimeSchedule::Shifted(1.5));
     let mut eng = rollout_e(
         make_flow(tiny_cfg(32, 2, 9).with_memory_channels(8).with_reward_done(true), 505, dev),
         sc,
@@ -258,7 +240,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
     check_env_pair("gpu env", &mut eng, "arena", &ecfg, &ev, 1e-2);
     check_ds_pair("gpu ds", &mut eng, &ds, &ev, 1e-2);
 
-    let lsc = SampleConfig::new(OdeSolver::Euler, 1);
+    let lsc = euler(1);
     let mut leng = rollout_e(
         make_latent(tiny_cfg(32, 2, 9).with_latent_channels(4).with_reward_done(true), 606, dev),
         lsc,
@@ -268,26 +250,10 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
     with_autocast(true, || check_ds_pair("gpu latent autocast", &mut leng, &ds, &lev, 1e-2));
 
     // GPU dummy padding slots emitting NaN must not poison active episodes in tail chunk (5 eps, B=4).
-    struct DummyNanGpu(WorldModelConfig, Tensor);
-    impl Module for DummyNanGpu {
-        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, folo_nn::TensorKind)) {
-            f("anchor", &self.1, folo_nn::TensorKind::Buffer);
-        }
-    }
-    impl WorldModel for DummyNanGpu {
-        fn config(&self) -> &WorldModelConfig {
-            &self.0
-        }
-        fn predict_velocity(
-            &self,
-            x: &Tensor,
-            _: &Tensor,
-            _: &Tensor,
-            _: &Tensor,
-            act: &Tensor,
-        ) -> folo_world::Result<VelocityOutput> {
+    let dummy_nan_gpu =
+        FnMemWorldModel::new(tiny_cfg(16, 2, 2).with_reward_done(true), |x, _, _, _, act, _| {
             let (b, _, h, w) = x.dims4()?;
-            let (dev, acts, stride) = (x.device(), act.to_vec::<u32>()?, 3 * h * w);
+            let (acts, stride) = (act.to_vec::<u32>()?, 3 * h * w);
             let (mut vel, mut rew, mut done) =
                 (vec![0.25f32; b * stride], vec![symlog_f32(1.0); b], vec![0.0f32; b * 2]);
             for (s, &a) in acts.iter().enumerate().take(b) {
@@ -298,14 +264,9 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
                     (done[s * 2], done[s * 2 + 1]) = (-2.0, 2.0);
                 }
             }
-            Ok(VelocityOutput {
-                velocity: Tensor::from_vec(vel, [b, 3, h, w])?.to_device(dev)?.sub(x)?,
-                reward: Some(Tensor::from_vec(rew, [b, 1])?.to_device(dev)?),
-                done_logits: Some(Tensor::from_vec(done, [b, 2])?.to_device(dev)?),
-                memory_out: None,
-            })
-        }
-    }
+            step_world_velocity(x, [b, 3, h, w], vel, Some(rew), Some(done))
+        })
+        .with_device(dev);
     let pad_ds = iso_ds(
         (0..5)
             .map(|ep| {
@@ -317,14 +278,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
             })
             .collect(),
     );
-    let mut peng = rollout_e(
-        DummyNanGpu(
-            tiny_cfg(16, 2, 2).with_reward_done(true),
-            Tensor::zeros_with([1], DType::F32, dev).unwrap(),
-        ),
-        lsc,
-        17,
-    );
+    let mut peng = rollout_e(dummy_nan_gpu, lsc, 17);
     let (_, p4) =
         check_ds_pair("gpu pad nan isolation", &mut peng, &pad_ds, &test_eval_cfg(lsc, 2, 5, 0, 1, 29), 1e-4);
     assert!(p4.report.psnr_1step.is_some() && p4.report.reward_mae.is_some() && p4.report.done_f1.is_some());

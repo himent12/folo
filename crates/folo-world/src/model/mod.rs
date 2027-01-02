@@ -574,23 +574,18 @@ macro_rules! impl_latent_world_model {
             fn config(&self) -> &crate::config::WorldModelConfig {
                 self.$field.config()
             }
-
             fn codec(&self) -> &dyn crate::codec::SpatialCodec {
                 &self.vae
             }
-
             fn supports_action_history(&self) -> bool {
                 self.$field.supports_action_history()
             }
-
             fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
                 self.$field.memory_shape(batch, latent_hw)
             }
-
             fn memory_dtype(&self, default_dtype: folo_core::DType) -> folo_core::DType {
                 self.$field.memory_dtype(default_dtype)
             }
-
             fn predict_velocity(
                 &self,
                 x_t: &folo_core::Tensor,
@@ -601,7 +596,6 @@ macro_rules! impl_latent_world_model {
             ) -> crate::error::Result<crate::model::VelocityOutput> {
                 self.$field.predict_velocity(x_t, context, t, tau, action)
             }
-
             fn predict_velocity_with_memory(
                 &self,
                 x_t: &folo_core::Tensor,
@@ -613,15 +607,12 @@ macro_rules! impl_latent_world_model {
             ) -> crate::error::Result<crate::model::VelocityOutput> {
                 self.$field.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
             }
-
             fn native_sampler(&self) -> Option<crate::model::NativeSampler<'_>> {
                 self.$field.native_sampler()
             }
-
             fn supports_deferred_scoring(&self) -> bool {
                 self.$field.supports_deferred_scoring()
             }
-
             fn supports_variable_batch(&self) -> bool {
                 self.$field.supports_variable_batch()
             }

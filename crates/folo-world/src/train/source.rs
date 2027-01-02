@@ -12,7 +12,7 @@ use folo_data::world::{
 };
 use folo_nn::Module;
 
-use super::config::{WorldTrainConfig, is_augment_active, validate_dataset_action_compat};
+use super::config::{WorldTrainConfig, validate_dataset_action_compat};
 use super::latent::{LatentEpisodeCache, LatentEpochIter, LatentLoaderConfig, LatentSequenceLoader};
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
@@ -114,7 +114,7 @@ pub(super) fn build_sequence_loader(
 ) -> Result<(SequenceLoader, usize)> {
     let (effective_oversample, prefix_offset, loader_context_len) =
         loader_window_params(cfg, ds.has_dones())?;
-    let augment = is_augment_active(&cfg.augment).then(|| cfg.augment.clone());
+    let augment = cfg.augment.is_active().then(|| cfg.augment.clone());
     let cache = if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
     let lcfg = SequenceLoaderConfig {
         batch_size: cfg.batch_size,
