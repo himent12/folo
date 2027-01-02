@@ -372,7 +372,9 @@ fn is_gpu_oom_or_limit(err: &OmniError) -> bool {
         return true;
     }
     let core = match err {
-        OmniError::Core(e) | OmniError::Nn(folo_nn::Error::Core(e)) => Some(e),
+        OmniError::Core(e)
+        | OmniError::Nn(folo_nn::Error::Core(e))
+        | OmniError::World(folo_world::WorldError::Core(e)) => Some(e),
         _ => None,
     };
     if matches!(

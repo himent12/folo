@@ -18,7 +18,7 @@ use folo_world::AdaGnResBlock;
 use folo_world::model::{qk_rope2d_gpu_eligible, try_gpu_adagn_act_with_policy};
 
 use super::ops::match_dtype_into;
-use crate::error::{Result, world_to_omni_err};
+use crate::error::{OmniError, Result, world_to_omni_err};
 
 static DEFAULT_FUSED_OMNI_OPS: OnceLock<bool> = OnceLock::new();
 
@@ -140,7 +140,10 @@ fn try_fused_group_norm_film_act_with_subgroups(
             )
         },
     )
-    .map_err(world_to_omni_err)
+    .map_err(|e| match e {
+        folo_world::WorldError::Core(c) => OmniError::Core(c),
+        other => world_to_omni_err(other),
+    })
 }
 
 /// Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference
