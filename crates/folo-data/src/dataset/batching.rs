@@ -60,6 +60,7 @@ pub(super) struct EpochCursor {
 }
 
 impl EpochCursor {
+    /// Creates a cursor over one epoch's deterministic sample order, partitioned into batches of `batch_size`.
     pub(super) fn new(
         len: usize,
         batch_size: usize,
@@ -76,6 +77,7 @@ impl EpochCursor {
         }
     }
 
+    /// Returns the next batch's sample indices, or `None` once all batches of the epoch have been yielded.
     pub(super) fn next_batch(&mut self) -> Option<&[usize]> {
         if self.next >= self.batches {
             return None;
@@ -86,12 +88,14 @@ impl EpochCursor {
         Some(&self.order[start..end])
     }
 
+    /// Exact remaining batch count for [`Iterator::size_hint`].
     pub(super) fn size_hint(&self) -> (usize, Option<usize>) {
         let left = self.batches - self.next;
         (left, Some(left))
     }
 }
 
+/// Validates shared `batch_size` (`>= 1`) and `imgsz` (`1..=16384`) loader settings.
 pub(super) fn check_batching(batch_size: usize, imgsz: u32) -> Result<()> {
     if batch_size == 0 {
         bail_cfg!("batch_size must be at least 1");

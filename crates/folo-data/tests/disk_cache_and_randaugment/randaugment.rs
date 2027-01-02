@@ -298,7 +298,7 @@ fn settings_are_checked_and_have_defaults() {
         ("magnitude", RandAugmentConfig { magnitude: MAX_MAGNITUDE + 1, ..config.clone() }),
         ("ops", RandAugmentConfig { ops: Vec::new(), ..config.clone() }),
     ] {
-        assert_err_contains(RandAugment::new(bad).map(|_| ()), name);
+        assert_err_contains(RandAugment::new(bad), name);
     }
     // No operations, no change.
     let mut image = picture(9, 9);

@@ -598,7 +598,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
     let lcfg = SequenceLoaderConfig { load_boxes: true, ..sequence_config(1, 1, 1, [16, 16]) };
     let reject = |data: InMemoryWorldDataset, first: Vec<FrameBox>, reason: &str| {
         let ds = TestWorld::new(Arc::new(data), Some(box_sidecar(&["obj"], [("ep0", vec![first, vec![]])])));
-        assert_err_contains(SequenceLoader::new(ds, lcfg.clone()).map(|_| ()), reason);
+        assert_err_contains(SequenceLoader::new(ds, lcfg.clone()), reason);
     };
     reject(inner.clone(), vec![fb(5, 0.5, 0.5, 0.2, 0.2)], "class_id 5");
     let mut duplicate = inner;

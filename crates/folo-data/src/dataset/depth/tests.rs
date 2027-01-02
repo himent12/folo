@@ -359,6 +359,7 @@ fn batches_depend_on_seed_and_epoch_only() {
         (DepthLoaderConfig { imgsz: 30, ..cfg }, "multiple"),
         (DepthLoaderConfig { stride: 0, ..cfg }, "multiple"),
         (DepthLoaderConfig { flip_lr: 2.0, ..cfg }, "flip_lr"),
+        (DepthLoaderConfig { flip_lr: 2.0, stride: 0, ..cfg }, "flip_lr"),
     ] {
         assert_err_contains(epoch_batches(&data, &cfg, 0), part);
     }

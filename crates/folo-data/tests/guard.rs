@@ -144,10 +144,10 @@ fn check_denied_world_frame() {
     write_png(&denied, 16, 16, [4, 5, 6]);
     let steps = root.join("episode/steps.jsonl");
     write(&steps, "");
-    assert_err_contains(open_world(root.path()).map(|_| ()), "expected 1 transitions for 2 frames");
+    assert_err_contains(open_world(root.path()), "expected 1 transitions for 2 frames");
 
     write(&steps, r#"{"action":0}"#);
-    assert_err_contains(open_world(root.path()).map(|_| ()), folo_data::guard::DENIED);
+    assert_err_contains(open_world(root.path()), folo_data::guard::DENIED);
     let report = check_world(root.path(), &Default::default()).unwrap();
     assert_eq!((report.frames_checked, report.error_count()), (2, 1));
     let issue = &report.issues[0];

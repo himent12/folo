@@ -109,7 +109,7 @@ fn large_images_are_shrunk_as_the_loader_shrinks_them() {
     }
     assert_eq!((cache.stats().hits, cache.stats().misses), (2, 2));
     let zero = DiskCacheOptions { max_side: Some(0), ..Default::default() };
-    assert_err_contains(DiskImageCache::open(dir.join("zero"), zero).map(|_| ()), "max_side");
+    assert_err_contains(DiskImageCache::open(dir.join("zero"), zero), "max_side");
 }
 
 #[test]
@@ -391,5 +391,5 @@ fn the_loader_gives_the_same_batches_from_the_cache() {
         )
         .unwrap(),
     );
-    assert_err_contains(CachedDataset::new(plain, shrunk).map(|_| ()), "max_side");
+    assert_err_contains(CachedDataset::new(plain, shrunk), "max_side");
 }

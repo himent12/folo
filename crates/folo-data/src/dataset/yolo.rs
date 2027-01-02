@@ -31,7 +31,17 @@ pub(super) fn sibling_path_for(image: &Path, folder: &Path, ext: &str) -> Option
 /// becomes `.txt` (`ds/images/train/a.jpg` → `ds/labels/train/a.txt`). Without an `images` component the label sits
 /// next to the image.
 pub fn label_path_for(image: &Path) -> PathBuf {
-    sibling_path_for(image, Path::new("labels"), "txt").unwrap_or_else(|| image.with_extension("txt"))
+    let comps: Vec<_> = image.components().collect();
+    let replace = comps
+        .iter()
+        .rposition(|c| c.as_os_str() == OsStr::new("images"))
+        .filter(|&pos| pos + 1 < comps.len());
+    let mut out = PathBuf::with_capacity(image.as_os_str().len() + 8);
+    for (i, c) in comps.into_iter().enumerate() {
+        out.push(if Some(i) == replace { OsStr::new("labels") } else { c.as_os_str() });
+    }
+    out.set_extension("txt");
+    out
 }
 
 pub(crate) struct LabelPaths {
@@ -128,6 +138,7 @@ pub(crate) struct YoloScan {
     pub splits: BTreeMap<Split, Vec<PathBuf>>,
     pub report: LoadReport,
     pub sources: Vec<PathBuf>,
+    /// Parsed top-level YAML document (`Value::Null` for directory scans).
     pub yaml: Value,
 }
 
@@ -136,6 +147,11 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
     let shown = crate::paths::shown(yaml);
     let v: Value = serde_yaml::from_str(strip_bom(&text))
         .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
+    scan_yaml_value(yaml, v)
+}
+
+pub(crate) fn scan_yaml_value(yaml: &Path, v: Value) -> Result<YoloScan> {
+    let shown = crate::paths::shown(yaml);
     if !v.is_mapping() {
         bail_fmt!("{shown}: expected a mapping at the top level");
     }
@@ -457,6 +473,10 @@ mod tests {
             PathBuf::from("x/images/ds/labels/v/b.txt")
         );
         assert_eq!(label_path_for(Path::new("flat/c.jpeg")), PathBuf::from("flat/c.txt"));
+        assert_eq!(
+            label_path_for(Path::new("ds/images/train/images")),
+            PathBuf::from("ds/images/train/images.txt")
+        );
 
         let dir = folo_test_support::TestDir::new("yolo-bad-classes-txt");
         std::fs::create_dir_all(dir.join("images")).unwrap();

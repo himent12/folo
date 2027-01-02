@@ -95,11 +95,13 @@ impl SyntheticConfig {
     }
 }
 
+/// Number of training items out of `images` when `val_fraction` is held out for validation.
 pub(crate) fn train_count(images: usize, val_fraction: f32) -> usize {
     let val = (images as f64 * f64::from(val_fraction)).round() as usize;
     images - val.min(images)
 }
 
+/// Global index range assigned to `split` (`Test` is always empty).
 pub(crate) fn split_range(images: usize, val_fraction: f32, split: Split) -> std::ops::Range<usize> {
     let train = train_count(images, val_fraction);
     match split {
@@ -109,6 +111,7 @@ pub(crate) fn split_range(images: usize, val_fraction: f32, split: Split) -> std
     }
 }
 
+/// Validates that every named `(field, value)` pair lies within `[0.0, 1.0]`.
 pub(crate) fn check_unit_fractions(fields: &[(&str, f32)]) -> Result<()> {
     for &(name, f) in fields {
         if !(0.0..=1.0).contains(&f) {
@@ -118,6 +121,7 @@ pub(crate) fn check_unit_fractions(fields: &[(&str, f32)]) -> Result<()> {
     Ok(())
 }
 
+/// Resolves user-supplied shape/class names case-insensitively against `known`, optionally rejecting duplicates.
 pub(crate) fn resolve_shape_kinds(
     classes: &[String],
     known: &[&str],

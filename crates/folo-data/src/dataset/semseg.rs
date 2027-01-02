@@ -8,7 +8,7 @@ use super::task::{
 };
 use super::{IssueKind, LoadReport, Split, read_classes_file, yolo};
 use crate::convert::{format_yolo_yaml, mkdir};
-use crate::error::{DataError, Result, bail_cfg, bail_fmt, read_guarded, write_io};
+use crate::error::{DataError, Result, bail_cfg, bail_fmt, read_guarded, read_string_guarded, write_io};
 use crate::image::{Image, ImageFormat, header_reader, read_image, write_image};
 use crate::letterbox::Letterbox;
 use crate::synthetic::{SyntheticConfig, polygons::generate_seg};
@@ -450,8 +450,11 @@ pub fn open_semseg_splits(path: impl AsRef<Path>, wanted: &[Split]) -> Result<Lo
     };
     let scan = match &yaml {
         Some(file) => {
+            let text = read_string_guarded(file)?;
             crate::unfinished::check(crate::paths::parent_dir(file))?;
-            yolo::scan_yaml(file)?
+            let v: Value = serde_yaml::from_str(super::labels::strip_bom(&text))
+                .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
+            yolo::scan_yaml_value(file, v)?
         }
         None => yolo::scan_dir(path),
     };

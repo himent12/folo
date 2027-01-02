@@ -118,8 +118,8 @@ pub fn sample(image: Image, boxes: Vec<BBox>) -> Sample {
 
 /// Asserts `res` is `Err` whose `Display` message contains `needle`.
 #[track_caller]
-pub fn assert_err_contains<T: std::fmt::Debug, E: std::fmt::Display>(res: Result<T, E>, needle: &str) {
-    let msg = res.unwrap_err().to_string();
+pub fn assert_err_contains<T, E: std::fmt::Display>(res: Result<T, E>, needle: &str) {
+    let msg = res.err().expect("expected Err").to_string();
     assert!(msg.contains(needle), "expected error containing {needle:?}, got: {msg}");
 }
 
@@ -390,14 +390,24 @@ pub fn assert_no_tmp_files(dir: &Path) {
     assert!(leftover.is_empty(), "leftover tmp files in {}: {leftover:?}", dir.display());
 }
 
-/// Creates a relative file symlink, returning `false` if the OS denies symlink creation.
+/// Creates a relative file symlink, returning `false` only on Windows when symlink privileges are not held.
 pub fn try_symlink_file(target_unix: &str, link: &Path) -> bool {
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     #[cfg(unix)]
     let res = std::os::unix::fs::symlink(target_unix, link);
     #[cfg(windows)]
     let res = std::os::windows::fs::symlink_file(target_unix.replace('/', "\\"), link);
-    res.is_ok()
+    match res {
+        Ok(()) => true,
+        #[cfg(windows)]
+        Err(err)
+            if err.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32) =>
+        {
+            false
+        }
+        Err(err) => panic!("failed to create file symlink {} -> {target_unix}: {err}", link.display()),
+    }
 }
 
 /// Sorted relative `/` paths of all regular files under `dir`.

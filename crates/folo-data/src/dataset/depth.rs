@@ -471,6 +471,9 @@ pub fn epoch_batches<'a>(
     if cfg.batch_size == 0 {
         bail_cfg!("batch_size must be positive");
     }
+    if !(0.0..=1.0).contains(&cfg.flip_lr) {
+        bail_cfg!("flip_lr must be in [0, 1], got {}", cfg.flip_lr);
+    }
     collate(&[], cfg.imgsz, cfg.stride)?;
     let task_cfg = TaskLoaderConfig {
         batch_size: cfg.batch_size,
