@@ -145,11 +145,7 @@ impl Analyzer<'_> {
         };
 
         let taps = cfg.kernel * cfg.kernel;
-        let macs = (c as u64)
-            .saturating_mul(o as u64)
-            .saturating_mul(taps as u64)
-            .saturating_mul(oh as u64)
-            .saturating_mul(ow as u64);
+        let macs = [c, o, taps, oh, ow].into_iter().fold(1u64, |a, v| a.saturating_mul(v as u64));
 
         let orig_w = conv.conv.weight.to_dtype(folo_core::DType::F32)?.to_vec::<f32>()?;
         let part_grids: Vec<&[Grid]> = parts.iter().map(|a| a.grids.as_slice()).collect();
@@ -195,10 +191,7 @@ fn measure_weight_sqnr(
     part_grids: &[&[Grid]],
     decouple: bool,
 ) -> (f64, f64) {
-    let mut f_sig = 0.0f64;
-    let mut f_err = 0.0f64;
-    let mut u_sig = 0.0f64;
-    let mut u_err = 0.0f64;
+    let (mut f_sig, mut f_err, mut u_sig, mut u_err) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
     let mut eval_slice = |ch0: usize, pg: &[Grid]| {
         let (folded, q, scales) = super::fold_and_quantize_weights(orig, o, c, taps, ch0, pg);
@@ -279,11 +272,7 @@ impl Exec for Analyzer<'_> {
         let [n, _, h, w] = parts[0].dims;
         let cfg = conv.conv.config();
         let (oh, ow) = self.inspect_conv(name, conv, parts, res)?.unwrap_or((h, w));
-        // Mirror `f32` residual broadcasting (e.g. a 1×1 conv output added to a 2×2 residual produces 2×2).
-        let (oh, ow) = match res {
-            Some(r) => (oh.max(r.dims[2]), ow.max(r.dims[3])),
-            None => (oh, ow),
-        };
+        let (oh, ow) = res.map_or((oh, ow), |r| (oh.max(r.dims[2]), ow.max(r.dims[3])));
         let grids = self.cal.channel_params(name, cfg.out_channels)?;
         Ok(SymAct { dims: [n, cfg.out_channels, oh, ow], grids })
     }
@@ -376,10 +365,7 @@ impl Exec for Analyzer<'_> {
     fn quantize(&mut self, name: &str, x: &Tensor) -> Result<SymAct> {
         let [n, c, h, w] = match self.pending_attn_dims.take() {
             Some(d) => d,
-            None => {
-                let (n, c, h, w) = x.dims4()?;
-                [n, c, h, w]
-            }
+            None => x.dims4()?.into(),
         };
         let grids = self.cal.channel_params(name, c)?;
         Ok(SymAct { dims: [n, c, h, w], grids })

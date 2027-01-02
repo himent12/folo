@@ -8,19 +8,16 @@ use super::cdn::{
 use super::layer::lin_f32;
 use super::sample::{decode_topk_boxes, pairwise_box_relations};
 use super::tests::{
-    cdn_ctx, cdn_input, randomize_sparse, sample_targets_32, small_inputs, small_refiner, sq_mean_loss,
+    assert_grads_close, cdn_ctx, cdn_input, leaf, randomize_sparse, sample_targets_32, small_inputs,
+    small_refiner, sparse_of, sparse_v2_cfg, sq_mean_loss, v2_model, weighted_triple,
 };
 use super::*;
 use crate::boxes::Xyxy;
 use crate::loss::{ClsLossKind, ImageTargets, LossConfig};
-use crate::model::v2::{FoloV2Config, FoloV2Model};
+use crate::model::v2::FoloV2Model;
 use crate::test_util::{
     assert_all_params_finite_nonzero, assert_tensors_close, copy_matching_state, f32v, hardware_gpu,
 };
-
-fn leaf(t: &Tensor) -> Tensor {
-    t.detach().requires_grad_()
-}
 
 fn tgt(boxes: Vec<Xyxy>, labels: Vec<u32>, weights: Option<Vec<f32>>) -> ImageTargets {
     ImageTargets { boxes, labels, weights }
@@ -35,17 +32,6 @@ fn refine32(
     ctx: Option<&SparseTrainContext<'_>>,
 ) -> SparseRefineOutput {
     sp.refine_with_train(pyr, b, c, i, 32, 32, ctx).unwrap()
-}
-
-fn weighted_loss(
-    ab: &Tensor,
-    ac: &Tensor,
-    ai: &Tensor,
-    wb: &Tensor,
-    wc: &Tensor,
-    wi: &Tensor,
-) -> folo_core::Result<Tensor> {
-    ab.mul(wb)?.mean_all()?.add(&ac.mul(wc)?.mean_all()?)?.add(&ai.mul(wi)?.mean_all()?)
 }
 
 fn dense_grid_boxes(n: usize) -> Vec<Xyxy> {
@@ -154,22 +140,10 @@ fn cdn_zero_gt_leakage_and_block_diagonal_mask_equivalence() {
     let anchors_tbl = sp.cached_anchors(Device::Cpu, level_hw).unwrap();
     let idx_u32 = Tensor::from_vec((0..2).flat_map(|_| 0u32..16).collect(), [2, k_match]).unwrap();
     let idx_box = idx_u32.unsqueeze(1).unwrap().broadcast_to([2, 16, k_match]).unwrap().contiguous().unwrap();
-    let mb = decode_topk_boxes(
-        &box_raw.gather(2, &idx_box).unwrap(),
-        &anchors_tbl,
-        &idx_u32,
-        &bins,
-        4,
-        0,
-        32.0,
-        32.0,
-    )
-    .unwrap();
-    let (p3_c, p4_c, p5_c) = (
-        super::conv_f32(&sp.proj_p3, &p3).unwrap(),
-        super::conv_f32(&sp.proj_p4, &p4).unwrap(),
-        super::conv_f32(&sp.proj_p5, &p5).unwrap(),
-    );
+    let topk_b = box_raw.gather(2, &idx_box).unwrap();
+    let mb = decode_topk_boxes(&topk_b, &anchors_tbl, &idx_u32, &bins, 4, 0, 32.0, 32.0).unwrap();
+    let [p3_c, p4_c, p5_c] = [(&sp.proj_p3, &p3), (&sp.proj_p4, &p4), (&sp.proj_p5, &p5)]
+        .map(|(c, x)| super::conv_f32(c, x).unwrap());
     let build_q = |boxes: &super::sample::TopkBoxes, mc: &Tensor, io: &Tensor, k: usize| {
         let q_in = sp.sample_query_inputs([&p3_c, &p4_c, &p5_c], boxes, mc, io, k, (32.0, 32.0)).unwrap();
         lin_f32(&sp.query_proj, &q_in).unwrap()
@@ -197,7 +171,6 @@ fn cdn_zero_gt_leakage_and_block_diagonal_mask_equivalence() {
             Some(&full_mask),
         )
         .unwrap();
-
     let (q_m_l, q_d_l) = (leaf(&q_m), leaf(&q_d));
     let out_m_fac = blk.forward_with_geo(&q_m_l, &pairwise_box_relations(&mb).unwrap()).unwrap();
     let out_d_fac = blk
@@ -210,22 +183,17 @@ fn cdn_zero_gt_leakage_and_block_diagonal_mask_equivalence() {
         .reshape([2, dn.n_dn, sp.d_q])
         .unwrap();
     let out_fac = cat1(&out_m_fac, &out_d_fac);
-    assert_tensors_close(&out_fac, &out_joint, 1e-5, "factored vs joint block-diagonal fwd");
-
+    assert_tensors_close(&out_fac, &out_joint, 1e-5, "factored vs joint fwd");
     let w_g = Tensor::randn([2, t_tot, sp.d_q], 0.0, 0.5, &mut rng);
     let g_joint = out_joint.mul(&w_g).unwrap().sum_all().unwrap().backward().unwrap();
     let g_fac = out_fac.mul(&w_g).unwrap().sum_all().unwrap().backward().unwrap();
-    assert_tensors_close(
-        &cat1(g_fac.get(&q_m_l).unwrap(), g_fac.get(&q_d_l).unwrap()),
-        g_joint.get(&q_joint_in).unwrap(),
-        1e-5,
-        "factored vs joint block-diagonal input grad",
-    );
+    let g_in = cat1(g_fac.get(&q_m_l).unwrap(), g_fac.get(&q_d_l).unwrap());
+    assert_tensors_close(&g_in, g_joint.get(&q_joint_in).unwrap(), 1e-5, "in grad");
     assert_tensors_close(
         g_fac.get(&blk.qkv.weight).unwrap(),
         g_joint.get(&blk.qkv.weight).unwrap(),
         1e-5,
-        "factored vs joint block-diagonal qkv grad",
+        "qkv grad",
     );
 }
 
@@ -294,7 +262,7 @@ fn cdn_and_aux_layer_finite_difference_grad_checks() {
                 )
                 .map_err(|e| folo_core::Error::Autograd(e.to_string()))?;
             let (ab, ac, ai) = &out.train.aux_layers[0];
-            weighted_loss(ab, ac, ai.as_ref().unwrap(), &wb, &wc, &wi)
+            weighted_triple(ab, ac, ai.as_ref().unwrap(), &wb, &wc, &wi)
         },
         &[p3.clone(), p4.clone(), p5.clone(), box_raw.clone(), cls_raw.clone(), iou_raw.clone()],
         &GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2.5e-2, max_checks: 30, seed: 9 },
@@ -305,7 +273,7 @@ fn cdn_and_aux_layer_finite_difference_grad_checks() {
     let out_aux = refine32(&sp, [&p3, &p4, &p5], &box_raw, &cls_raw, Some(&iou_raw), Some(&ctx_aux));
     assert_eq!(out_aux.train.aux_layers.len(), 1);
     let (ab, ac, ai) = &out_aux.train.aux_layers[0];
-    let g_aux = weighted_loss(ab, ac, ai.as_ref().unwrap(), &wb, &wc, &wi).unwrap().backward().unwrap();
+    let g_aux = weighted_triple(ab, ac, ai.as_ref().unwrap(), &wb, &wc, &wi).unwrap().backward().unwrap();
     assert_all_params_finite_nonzero(&sp.layers.items()[0], &g_aux, 1e-8);
     assert!(g_aux.get(&sp.layers.items()[1].qkv.weight).is_none(), "layer1 must not get layer0 aux grad");
 }
@@ -389,8 +357,7 @@ fn cdn_empty_variable_dense_gt_dfl_margin_and_zero_layers() {
         );
     }
 
-    let v2_cfg = FoloV2Config::new("n", 3).unwrap().with_sparse_refine_k(16).with_sparse_refine_layers(2);
-    let m = FoloV2Model::with_rng(v2_cfg, &mut Rng::seed(19)).unwrap();
+    let m = FoloV2Model::with_rng(sparse_v2_cfg("n", 3, 16, 2), &mut Rng::seed(19)).unwrap();
     let img = Tensor::rand_uniform([3, 3, 64, 64], 0.0, 1.0, &mut rng);
     {
         let _ng = no_grad();
@@ -490,14 +457,10 @@ fn cdn_empty_variable_dense_gt_dfl_margin_and_zero_layers() {
 fn cdn_and_aux_cpu_vs_gpu_f32_and_amp_parity() {
     let Some((dev, ctx)) = hardware_gpu() else { return };
     let mut rng = Rng::seed(3131);
-    let cfg = FoloV2Config::new("n", 4)
-        .unwrap()
-        .with_iou_head(true)
-        .with_sparse_refine_k(32)
-        .with_sparse_refine_layers(2);
-    let cpu = FoloV2Model::with_rng(cfg.clone(), &mut Rng::seed(17)).unwrap();
-    randomize_sparse(cpu.head.sparse.as_ref().unwrap(), &mut rng);
-    let mut gpu = FoloV2Model::with_rng(cfg, &mut Rng::seed(17)).unwrap();
+    let cfg = sparse_v2_cfg("n", 4, 32, 2).with_iou_head(true);
+    let cpu = v2_model(cfg.clone(), 17);
+    randomize_sparse(sparse_of(&cpu), &mut rng);
+    let mut gpu = v2_model(cfg, 17);
     copy_matching_state(&cpu, &gpu);
     gpu.to_device(dev).unwrap();
 
@@ -509,7 +472,6 @@ fn cdn_and_aux_cpu_vs_gpu_f32_and_amp_parity() {
     ];
     let loss_cfg = LossConfig { cls_loss: ClsLossKind::Vfl, ..LossConfig::default() };
     let sparse_ctx = cdn_ctx(&targets, 3, &loss_cfg, 1.0, 0.75, 42, true);
-
     cpu.train();
     gpu.train();
     let pass_c = cpu.forward_sparse_train(&x_cpu, false, false, false, &sparse_ctx).unwrap();
@@ -522,19 +484,14 @@ fn cdn_and_aux_cpu_vs_gpu_f32_and_amp_parity() {
     ] {
         assert_tensors_close(g, c, 3e-3, &format!("gpu f32 {tag}"));
     }
-
     let (g_c, g_g) = (
         pass_c.sparse.cdn_loss.unwrap().backward().unwrap(),
         pass_g.sparse.cdn_loss.unwrap().backward().unwrap(),
     );
-    let (sp_c, sp_g) = (cpu.head.sparse.as_ref().unwrap(), gpu.head.sparse.as_ref().unwrap());
+    let (sp_c, sp_g) = (sparse_of(&cpu), sparse_of(&gpu));
     assert_all_params_finite_nonzero(sp_g, &g_g, 1e-10);
-    assert_tensors_close(
-        g_g.get(&sp_g.delta_box.weight).unwrap(),
-        g_c.get(&sp_c.delta_box.weight).unwrap(),
-        5e-3,
-        "gpu f32 cdn delta_box grad",
-    );
+    let p = [("delta_box", &sp_g.delta_box.weight, &sp_c.delta_box.weight)];
+    assert_grads_close(&g_g, &g_c, &p, 5e-3, "gpu f32");
 
     if ctx.caps().shader_f16 {
         let pass_amp = folo_core::with_autocast(true, || {
@@ -614,8 +571,7 @@ fn cdn_layer_loss_fused_gpu_matches_unfused_ref_and_collapses_dispatches() {
             need_boxes_grad,
         )
         .unwrap();
-        let fused_ops = ctx.trace_end();
-        assert!(fused_ops.len() <= 5, "{tag}: expected <= 5 fused fwd dispatches, got {}", fused_ops.len());
+        assert!(ctx.trace_end().len() <= 5, "{tag}: expected <= 5 fused fwd dispatches");
 
         let (db_r, dc_r, di_r) = leaves();
         ctx.trace_begin();
@@ -633,8 +589,7 @@ fn cdn_layer_loss_fused_gpu_matches_unfused_ref_and_collapses_dispatches() {
             0.75,
         )
         .unwrap();
-        let ref_ops = ctx.trace_end();
-        assert!(ref_ops.len() >= 100, "{tag}: expected >= 100 ref fwd dispatches, got {}", ref_ops.len());
+        assert!(ctx.trace_end().len() >= 100, "{tag}: expected >= 100 ref fwd dispatches");
 
         assert_tensors_close(&lf, &lr, 2e-3, &format!("{tag} loss"));
         for (k, (a, b)) in
@@ -642,7 +597,6 @@ fn cdn_layer_loss_fused_gpu_matches_unfused_ref_and_collapses_dispatches() {
         {
             assert_tensors_close(a, b, 1e-4, &format!("{tag} box[{k}]"));
         }
-
         let add_boxes = |l: Tensor, (x1, y1, x2, y2): (Tensor, Tensor, Tensor, Tensor)| {
             if !need_boxes_grad {
                 return l;
@@ -651,9 +605,8 @@ fn cdn_layer_loss_fused_gpu_matches_unfused_ref_and_collapses_dispatches() {
             l.add(&sum.mul(&bw).unwrap().sum_all().unwrap()).unwrap()
         };
         let (gf, gr) = (add_boxes(lf, bf).backward().unwrap(), add_boxes(lr, br).backward().unwrap());
-        for (k, f, r) in [("d_box", &db_f, &db_r), ("d_cls", &dc_f, &dc_r), ("d_iou", &di_f, &di_r)] {
-            assert_tensors_close(gf.get(f).unwrap(), gr.get(r).unwrap(), 5e-4, &format!("{tag} {k}"));
-        }
+        let gp = [("d_box", &db_f, &db_r), ("d_cls", &dc_f, &dc_r), ("d_iou", &di_f, &di_r)];
+        assert_grads_close(&gf, &gr, &gp, 5e-4, tag);
     }
     assert!(ctx.kernels_without_registry().is_empty());
 }

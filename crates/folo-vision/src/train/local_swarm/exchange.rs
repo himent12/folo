@@ -40,6 +40,7 @@ struct ActiveAverage {
     reducing: bool,
 }
 
+#[derive(Default)]
 struct EpochBoundary {
     /// Follower scalers submitted on `finish` (indexed by rank; slot 0 unused).
     follower_scalers: Vec<Option<Option<String>>>,
@@ -52,15 +53,11 @@ struct EpochBoundary {
 
 impl EpochBoundary {
     fn new(world_size: usize) -> Self {
-        Self {
-            follower_scalers: vec![None; world_size],
-            followers_arrived: 0,
-            leader_boundary: None,
-            completed_ranks: 0,
-        }
+        Self { follower_scalers: vec![None; world_size], ..Self::default() }
     }
 }
 
+#[derive(Default)]
 pub(super) struct State {
     world_size: usize,
     current_round: u64,
@@ -79,16 +76,10 @@ impl State {
     fn new(world_size: usize) -> Self {
         Self {
             world_size,
-            current_round: 0,
             next_round_for_rank: vec![0; world_size],
-            current: None,
-            prev_result: None,
-            epochs: BTreeMap::new(),
             phases: vec![RankPhase::Idle; world_size],
             detached: vec![false; world_size],
-            cancelled: false,
-            aborted: None,
-            first_abort_rank: None,
+            ..Self::default()
         }
     }
 
@@ -178,21 +169,16 @@ impl Shared {
     }
 
     fn complete_epoch(state: &mut State, epoch: u32, world_size: usize) {
-        let done = {
-            let entry = state.epochs.get_mut(&epoch).expect("present");
-            entry.completed_ranks += 1;
-            entry.completed_ranks == world_size
-        };
-        if done {
+        let entry = state.epochs.get_mut(&epoch).expect("present");
+        entry.completed_ranks += 1;
+        if entry.completed_ranks == world_size {
             state.epochs.remove(&epoch);
         }
     }
 
     pub(super) fn abort_from(&self, rank: Option<usize>, reason: impl Into<String>) {
         let mut s = self.lock();
-        s.record_abort(rank, reason.into());
-        self.aborted_flag.store(true, Ordering::Release);
-        self.cv.notify_all();
+        let _ = self.fail(&mut s, rank, reason.into());
     }
 
     /// Marks `rank` as gone, so a peer waiting for it in a collective fails instead of hanging.
@@ -295,8 +281,12 @@ impl LocalExchange {
         GroupControl { shared: Arc::clone(&self.shared) }
     }
 
-    fn fail(&self, s: &mut State, msg: String) -> Error {
-        self.shared.fail(s, Some(self.rank), msg)
+    fn who(&self) -> String {
+        if self.rank == 0 { "leader".into() } else { format!("worker {}", self.rank + 1) }
+    }
+
+    fn fail(&self, s: &mut State, msg: impl Into<String>) -> Error {
+        self.shared.fail(s, Some(self.rank), msg.into())
     }
 
     fn check_no_avg(&self, s: &mut State, op: &str, epoch: u32, waiting: bool) -> Result<()> {
@@ -306,19 +296,14 @@ impl LocalExchange {
             } else {
                 ("entered", "while group is awaiting")
             };
-            let msg = if self.rank == 0 {
+            return Err(self.fail(
+                s,
                 format!(
-                    "swarm collective mismatch: leader {verb} {op}(epoch {epoch}) {rel} average({:?})",
+                    "swarm collective mismatch: {} {verb} {op}(epoch {epoch}) {rel} average({:?})",
+                    self.who(),
                     cur.block
-                )
-            } else {
-                format!(
-                    "swarm collective mismatch: worker {} {verb} {op}(epoch {epoch}) {rel} average({:?})",
-                    self.rank + 1,
-                    cur.block
-                )
-            };
-            return Err(self.fail(s, msg));
+                ),
+            ));
         }
         Ok(())
     }
@@ -359,6 +344,17 @@ impl Drop for LocalExchange {
     }
 }
 
+macro_rules! fail {
+    ($self:expr, $s:expr, $($arg:tt)+) => {{
+        let msg = format!($($arg)+);
+        return Err($self.fail(&mut $s, msg));
+    }};
+    ($self:expr, $s:expr; rank $r:expr, $($arg:tt)+) => {{
+        let msg = format!($($arg)+);
+        return Err($self.shared.fail(&mut $s, Some($r), msg));
+    }};
+}
+
 impl Exchange for LocalExchange {
     fn is_aborted(&self) -> bool {
         self.shared.aborted_flag.load(Ordering::Acquire)
@@ -379,7 +375,6 @@ impl Exchange for LocalExchange {
             self.shared.abort_from(Some(self.rank), msg.clone());
             return Err(Error::Failed(msg));
         }
-
         let (my_round, ready_inputs) = {
             let mut s = self.shared.lock();
             if self.shared.is_stopped(&mut s, stop)? {
@@ -394,38 +389,42 @@ impl Exchange for LocalExchange {
                     RankPhase::Finish(e) => format!("worker {} is awaiting finish(epoch {e})", r + 1),
                     RankPhase::Idle | RankPhase::Average(_) => continue,
                 };
-                let msg = format!(
+                fail!(
+                    self,
+                    s,
                     "swarm collective mismatch: worker {w} entered average(epoch {}) while {peer}",
                     block.epoch
                 );
-                return Err(self.fail(&mut s, msg));
             }
             if self.rank != 0 {
                 if let Some((&e, _)) = s.epochs.iter().find(|(_, entry)| {
                     entry.leader_boundary.is_some() && entry.follower_scalers[self.rank].is_none()
                 }) {
-                    let msg = format!(
+                    fail!(
+                        self,
+                        s,
                         "swarm collective mismatch: worker {w} entered average(epoch {}) while leader already finished epoch {e}",
                         block.epoch
                     );
-                    return Err(self.fail(&mut s, msg));
                 }
             } else if let Some((&e, _)) =
                 s.epochs.iter().find(|(e, entry)| entry.leader_boundary.is_some() && block.epoch <= **e)
             {
-                let msg = format!(
+                fail!(
+                    self,
+                    s,
                     "swarm collective mismatch: leader entered average(epoch {}) after already finishing epoch {e}",
                     block.epoch
                 );
-                return Err(self.fail(&mut s, msg));
             }
             let my_round = s.next_round_for_rank[self.rank];
             if my_round != s.current_round {
-                let msg = format!(
+                fail!(
+                    self,
+                    s,
                     "swarm worker {w} out of sync on reduction round (worker at {my_round}, group at {})",
                     s.current_round
                 );
-                return Err(self.fail(&mut s, msg));
             }
             let world_size = s.world_size;
             let cur = s.current.get_or_insert_with(|| ActiveAverage {
@@ -436,40 +435,37 @@ impl Exchange for LocalExchange {
                 reducing: false,
             });
             if cur.block != block || cur.len != values.len() {
-                let msg = format!(
+                fail!(
+                    self,
+                    s,
                     "swarm block mismatch on worker {w}: expected {:?} ({} elems), got {:?} ({} elems)",
                     cur.block,
                     cur.len,
                     block,
                     values.len()
                 );
-                return Err(self.fail(&mut s, msg));
             }
             if cur.inputs[self.rank].is_some() {
-                return Err(
-                    self.fail(&mut s, format!("duplicate swarm arrival from worker {w} for {block:?}"))
-                );
+                fail!(self, s, "duplicate swarm arrival from worker {w} for {block:?}");
             }
             cur.inputs[self.rank] = Some(values.to_vec());
             cur.arrived += 1;
-            let finished_arriving = cur.arrived == world_size;
-            let gathered = finished_arriving.then(|| {
+            let finished = cur.arrived == world_size;
+            let gathered = finished.then(|| {
                 cur.reducing = true;
                 cur.inputs.iter_mut().map(|slot| slot.take().expect("all ranks arrived")).collect::<Vec<_>>()
             });
             s.phases[self.rank] = RankPhase::Average(block);
-            if !finished_arriving {
+            if !finished {
                 #[cfg(test)]
                 self.shared.cv.notify_all();
             }
             (my_round, gathered)
         };
-
         if let Some(inputs) = ready_inputs {
             let guard = PanicAbortGuard::new(&self.shared, self.rank);
             let reduced = reduce_rank_ordered(block, &inputs);
             guard.disarm();
-
             let mut s = self.shared.lock();
             Shared::check_aborted(&s)?;
             let out = match reduced {
@@ -484,9 +480,8 @@ impl Exchange for LocalExchange {
                 return Ok(());
             }
             let arc = Arc::new(out);
-            s.prev_result = Some((my_round, Arc::clone(&arc)));
-            s.current = None;
-            s.current_round = my_round + 1;
+            (s.prev_result, s.current, s.current_round) =
+                (Some((my_round, Arc::clone(&arc))), None, my_round + 1);
             s.next_round_for_rank[self.rank] = my_round + 1;
             for phase in &mut s.phases {
                 if matches!(phase, RankPhase::Average(_)) {
@@ -498,21 +493,15 @@ impl Exchange for LocalExchange {
             values.copy_from_slice(&arc);
             return Ok(());
         }
-
         let mut s = self.shared.lock();
         loop {
             Shared::check_aborted(&s)?;
             if s.current_round > my_round {
                 let res = match &s.prev_result {
                     Some((round, data)) if *round == my_round => Arc::clone(data),
-                    _ => {
-                        return Err(
-                            self.fail(&mut s, format!("swarm reduction result missing for round {my_round}"))
-                        );
-                    }
+                    _ => fail!(self, s, "swarm reduction result missing for round {my_round}"),
                 };
-                s.next_round_for_rank[self.rank] = my_round + 1;
-                s.phases[self.rank] = RankPhase::Idle;
+                (s.next_round_for_rank[self.rank], s.phases[self.rank]) = (my_round + 1, RankPhase::Idle);
                 drop(s);
                 values.copy_from_slice(&res);
                 return Ok(());
@@ -525,8 +514,7 @@ impl Exchange for LocalExchange {
                 && !cur.reducing
                 && let Some(dead) = (0..s.world_size).find(|&r| s.detached[r] && cur.inputs[r].is_none())
             {
-                let msg = format!("swarm worker {} exited before completing the reduction", dead + 1);
-                return Err(self.shared.fail(&mut s, Some(dead), msg));
+                fail!(self, s; rank dead, "swarm worker {} exited before completing the reduction", dead + 1);
             }
             s = self.shared.wait_poll(s);
         }
@@ -559,29 +547,20 @@ impl Exchange for LocalExchange {
                 let mut scalers = Vec::with_capacity(world_size - 1);
                 for (offset, maybe_json) in raw.into_iter().enumerate() {
                     let Some(sc) = maybe_json.as_deref().and_then(|j| GradScaler::from_json(j).ok()) else {
-                        let msg = format!("missing or invalid swarm loss scaler from worker {}", offset + 2);
-                        return Err(self.shared.fail(&mut s, Some(offset + 1), msg));
+                        fail!(self, s; rank offset + 1, "missing or invalid swarm loss scaler from worker {}", offset + 2);
                     };
                     scalers.push(sc);
                 }
                 s.phases[0] = RankPhase::Idle;
                 return Ok(scalers);
             }
-            if let Some((other_epoch, r)) = s.mismatched_follower_epoch(epoch) {
-                let msg = format!(
-                    "swarm epoch boundary mismatch: leader expected epoch {epoch}, worker {} is at epoch {other_epoch}",
-                    r + 1
-                );
-                return Err(self.shared.fail(&mut s, Some(r), msg));
+            if let Some((other, r)) = s.mismatched_follower_epoch(epoch) {
+                fail!(self, s; rank r, "swarm epoch boundary mismatch: leader expected epoch {epoch}, worker {} is at epoch {other}", r + 1);
             }
             if let Some(dead) =
                 (1..world_size).find(|&r| s.detached[r] && s.epochs[&epoch].follower_scalers[r].is_none())
             {
-                let msg = format!(
-                    "swarm worker {} exited before reporting loss scaler for epoch {epoch}",
-                    dead + 1
-                );
-                return Err(self.shared.fail(&mut s, Some(dead), msg));
+                fail!(self, s; rank dead, "swarm worker {} exited before reporting loss scaler for epoch {epoch}", dead + 1);
             }
             s = self.shared.wait_poll(s);
         }
@@ -596,55 +575,50 @@ impl Exchange for LocalExchange {
         let world_size = s.world_size;
         if self.rank == 0 {
             self.check_no_avg(&mut s, "finish", epoch, false)?;
-            if let Some((other_epoch, r)) = s.mismatched_follower_epoch(epoch) {
-                let msg = format!(
-                    "swarm epoch boundary mismatch: leader finished epoch {epoch}, worker {} is waiting at epoch {other_epoch}",
-                    r + 1
-                );
-                return Err(self.shared.fail(&mut s, Some(r), msg));
+            if let Some((other, r)) = s.mismatched_follower_epoch(epoch) {
+                fail!(self, s; rank r, "swarm epoch boundary mismatch: leader finished epoch {epoch}, worker {} is waiting at epoch {other}", r + 1);
             }
             let entry = s.epochs.entry(epoch).or_insert_with(|| EpochBoundary::new(world_size));
             if entry.leader_boundary.is_some() {
-                return Err(self
-                    .fail(&mut s, format!("duplicate swarm boundary finish from leader for epoch {epoch}")));
+                fail!(self, s, "duplicate swarm boundary finish from leader for epoch {epoch}");
             }
             entry.leader_boundary = Some(boundary.clone());
             Shared::complete_epoch(&mut s, epoch, world_size);
-            for phase in &mut s.phases {
-                if *phase == RankPhase::Finish(epoch) {
-                    *phase = RankPhase::Idle;
-                }
-            }
+            s.phases
+                .iter_mut()
+                .filter(|p| **p == RankPhase::Finish(epoch))
+                .for_each(|p| *p = RankPhase::Idle);
             self.shared.cv.notify_all();
             return Ok(());
         }
-
+        let check_leader_epoch = |s: &mut State| -> Result<()> {
+            if let Some(other) = s.mismatched_leader_epoch(self.rank, epoch) {
+                fail!(
+                    self,
+                    *s,
+                    "swarm epoch boundary mismatch: worker {w} expected epoch {epoch}, leader finished epoch {other}"
+                );
+            }
+            Ok(())
+        };
         if let RankPhase::PeerScalers(other) = s.phases[0]
             && other != epoch
         {
-            return Err(self.fail(
-                &mut s,
-                format!("swarm epoch boundary mismatch: worker {w} entered finish(epoch {epoch}), leader expects epoch {other}"),
-            ));
+            fail!(
+                self,
+                s,
+                "swarm epoch boundary mismatch: worker {w} entered finish(epoch {epoch}), leader expects epoch {other}"
+            );
         }
         if let Some((other, peer)) = s.mismatched_follower_epoch(epoch) {
-            return Err(self.fail(
-                &mut s,
-                format!(
-                    "swarm epoch boundary mismatch: worker {w} entered finish(epoch {epoch}), worker {} is waiting at epoch {other}",
-                    peer + 1
-                ),
-            ));
+            fail!(
+                self,
+                s,
+                "swarm epoch boundary mismatch: worker {w} entered finish(epoch {epoch}), worker {} is waiting at epoch {other}",
+                peer + 1
+            );
         }
-        if let Some(other) = s.mismatched_leader_epoch(self.rank, epoch) {
-            return Err(self.fail(
-                &mut s,
-                format!("swarm epoch boundary mismatch: worker {w} expected epoch {epoch}, leader finished epoch {other}"),
-            ));
-        }
-
-        // If the leader already published `leader_boundary` for `epoch`, consume it immediately
-        // even if the leader has already moved ahead to the next epoch's `average`.
+        check_leader_epoch(&mut s)?;
         let published = s.epochs.get(&epoch).and_then(|e| e.leader_boundary.clone());
         if published.is_none() {
             self.check_no_avg(&mut s, "finish", epoch, false)?;
@@ -652,10 +626,7 @@ impl Exchange for LocalExchange {
         {
             let entry = s.epochs.entry(epoch).or_insert_with(|| EpochBoundary::new(world_size));
             if entry.follower_scalers[self.rank].is_some() {
-                return Err(self.fail(
-                    &mut s,
-                    format!("duplicate swarm boundary finish from worker {w} for epoch {epoch}"),
-                ));
+                fail!(self, s, "duplicate swarm boundary finish from worker {w} for epoch {epoch}");
             }
             entry.follower_scalers[self.rank] = Some(boundary.scaler.clone());
             entry.followers_arrived += 1;
@@ -669,7 +640,6 @@ impl Exchange for LocalExchange {
         }
         s.phases[self.rank] = RankPhase::Finish(epoch);
         self.shared.cv.notify_all();
-
         loop {
             Shared::check_aborted(&s)?;
             if let Some(reply) = s.epochs.get(&epoch).and_then(|e| e.leader_boundary.clone()) {
@@ -684,18 +654,9 @@ impl Exchange for LocalExchange {
                 return Ok(());
             }
             self.check_no_avg(&mut s, "finish", epoch, true)?;
-            if let Some(other) = s.mismatched_leader_epoch(self.rank, epoch) {
-                return Err(self.fail(
-                    &mut s,
-                    format!("swarm epoch boundary mismatch: worker {w} expected epoch {epoch}, leader finished epoch {other}"),
-                ));
-            }
+            check_leader_epoch(&mut s)?;
             if s.detached[0] {
-                return Err(self.shared.fail(
-                    &mut s,
-                    Some(0),
-                    format!("swarm leader exited before finishing epoch {epoch}"),
-                ));
+                fail!(self, s; rank 0, "swarm leader exited before finishing epoch {epoch}");
             }
             s = self.shared.wait_poll(s);
         }
@@ -705,11 +666,10 @@ impl Exchange for LocalExchange {
 /// Deterministic rank-ordered `f64` weighted mean matching `folo-server`'s remote swarm reducer
 /// bit-for-bit (`((r0 * w0 + r1 * w1) + ...) as f32`).
 fn reduce_rank_ordered(block: Block, inputs: &[Vec<f32>]) -> Result<Vec<f32>> {
-    let size = inputs.len();
-    if size == 0 {
+    if inputs.is_empty() {
         return Err(Error::Failed("empty swarm reduction".into()));
     }
-    let len = inputs[0].len();
+    let (size, len) = (inputs.len(), inputs[0].len());
     if inputs.iter().any(|v| v.len() != len) {
         return Err(Error::Failed("swarm block length mismatch".into()));
     }

@@ -162,14 +162,22 @@ impl LoopedFdrHead {
 
     fn fused_weights(&self, dt: DType) -> Result<Arc<FusedWeights>> {
         let edge_proj = self.edge_proj.as_ref().expect("checked by fused_dtype");
-        let (b_in, b_dw) = (self.in_proj.bias.as_ref(), self.dw_conv.bias.as_ref());
-        let (b_in, b_dw) = (b_in.expect("checked by fused_dtype"), b_dw.expect("checked by fused_dtype"));
+        let (b_in, b_dw) =
+            (self.in_proj.bias.as_ref().expect("checked"), self.dw_conv.bias.as_ref().expect("checked"));
         let steps = self.steps.items();
-        let mut ps = vec![&self.in_proj.weight, b_in, &edge_proj.weight, &self.dw_conv.weight, b_dw];
-        ps.extend([&self.box_delta.weight, &self.cls_delta.weight]);
-        ps.extend(self.iou_delta.as_ref().map(|c| &c.weight));
-        ps.extend(steps.iter().flat_map(|s| [&s.step_gamma, &s.bias]));
-        let key: WeightKey = (b_in.device(), dt, ps.iter().map(|t| (t.id(), t.storage_version())).collect());
+        let ps = [
+            &self.in_proj.weight,
+            b_in,
+            &edge_proj.weight,
+            &self.dw_conv.weight,
+            b_dw,
+            &self.box_delta.weight,
+            &self.cls_delta.weight,
+        ]
+        .into_iter()
+        .chain(self.iou_delta.as_ref().map(|c| &c.weight))
+        .chain(steps.iter().flat_map(|s| [&s.step_gamma, &s.bias]));
+        let key: WeightKey = (b_in.device(), dt, ps.map(|t| (t.id(), t.storage_version())).collect());
         if let Some(w) = self.fused_cache.read().expect("fused_cache lock").as_ref()
             && w.key == key
         {
@@ -257,21 +265,15 @@ impl LoopedFdrHead {
         let (c, reg_max, step) = (self.c_box, self.reg_max, &self.steps.items()[k]);
         let edge_proj = self.edge_proj.as_ref().expect("checked by fused_dtype");
         let cls_delta = x.cls.as_ref().map(|_| &self.cls_delta);
-        // Inputs in the order the backward returns their gradients.
         let mut inputs = Inputs::default();
-        let (i_feat, i_edge) = (inputs.push(f.feat_box), inputs.push(f.edge));
-        let i_ctx = f.cls_ctx.map(|t| inputs.push(t));
+        let (i_feat, i_edge, i_ctx) =
+            (inputs.push(f.feat_box), inputs.push(f.edge), f.cls_ctx.map(|t| inputs.push(t)));
         let iou_in = x.iou.as_ref().filter(|_| iou_delta.is_some());
         let logits = [Some(&x.boxes), x.cls.as_ref(), iou_in].map(|t| t.map(|t| inputs.push(t)));
         let i_in = (inputs.push(&self.in_proj.weight), self.in_proj.bias.as_ref().map(|b| inputs.push(b)));
         let i_edge_proj = inputs.push(&edge_proj.weight);
-        let i_film = [
-            Some(&self.dw_conv.weight),
-            self.dw_conv.bias.as_ref(),
-            Some(&step.step_gamma),
-            Some(&step.bias),
-        ]
-        .map(|t| inputs.push(t.expect("checked by fused_dtype")));
+        let b_dw = self.dw_conv.bias.as_ref().expect("checked by fused_dtype");
+        let i_film = [&self.dw_conv.weight, b_dw, &step.step_gamma, &step.bias].map(|t| inputs.push(t));
         let heads = [Some(&self.box_delta), cls_delta, iou_delta];
         let i_heads =
             heads.map(|m| m.map(|m| (inputs.push(&m.weight), m.bias.as_ref().map(|b| inputs.push(b)))));
@@ -280,17 +282,20 @@ impl LoopedFdrHead {
 
         let need: Vec<bool> = inputs.0.iter().map(|t| t.requires_grad()).collect();
         let any = |ids: &[usize]| ids.iter().any(|&i| need[i]);
-        let below_pre = any(&[i_feat, i_edge, i_in.0, i_edge_proj]) || logits[0].is_some_and(|i| need[i]);
-        let need_edges = any(&[i_edge]) || logits[0].is_some_and(|i| need[i]);
+        let need_box_in = logits[0].is_some_and(|i| need[i]);
+        let need_edges = need[i_edge] || need_box_in;
+        let below_pre = any(&[i_feat, i_edge, i_in.0, i_edge_proj]) || need_box_in;
         let need_dz = below_pre || i_in.1.is_some_and(|i| need[i]) || i_ctx.is_some_and(|i| need[i]);
         let need_h = need_dz || any(&i_film);
-        let (feat, edge, boxes) = (f.feat_box.detach(), f.edge.detach(), x.boxes.detach());
-        let ctx = f.cls_ctx.map(Tensor::detach);
+        let (feat, edge, boxes, ctx) =
+            (f.feat_box.detach(), f.edge.detach(), x.boxes.detach(), f.cls_ctx.map(Tensor::detach));
 
-        let outs = [Some(&out.boxes), out.cls.as_ref(), out.iou.as_ref().filter(|_| iou_delta.is_some())];
-        let present: Vec<Tensor> = outs.iter().flatten().map(|t| (*t).clone()).collect();
         // `multi_output` takes a fixed count; absent logits repeat the box output and never receive a gradient.
-        let slots: [Tensor; 3] = std::array::from_fn(|i| outs[i].unwrap_or(&present[0]).clone());
+        let slots = [
+            out.boxes.clone(),
+            out.cls.clone().unwrap_or_else(|| out.boxes.clone()),
+            out.iou.as_ref().filter(|_| iou_delta.is_some()).cloned().unwrap_or_else(|| out.boxes.clone()),
+        ];
         let n_inputs = need.len();
         let [boxes_y, cls_y, iou_y] =
             multi_output("fdr_refine_step", &inputs.0, &inputs.0, slots, move |gs: [Option<Tensor>; 3]| {
@@ -319,8 +324,8 @@ impl LoopedFdrHead {
                     let parts: Vec<&Tensor> = gs.iter().flatten().collect();
                     let dh =
                         Tensor::conv2d_act_cat(&parts, &tape.w.heads(&head_w, bits)?, None, &CONV1X1, None)?;
-                    let table = &tape.w.tables[k];
-                    let (dz, film) = folo_gpu::fdr_dwfilm_backward(&tape.pre, ctx.as_ref(), &dh, table)?;
+                    let (dz, film) =
+                        folo_gpu::fdr_dwfilm_backward(&tape.pre, ctx.as_ref(), &dh, &tape.w.tables[k])?;
                     drop(dh);
                     for (i, g) in i_film.into_iter().zip(film) {
                         grads[i] = Some(g);
@@ -332,8 +337,8 @@ impl LoopedFdrHead {
                         grads[i] = Some(bias_grad(&dz)?);
                     }
                     if need[i_in.0] || need[i_edge_proj] {
-                        let rest = [c, SUMMARY + edge_ch, 1, 1];
-                        let d_rest = conv_weight_grad(&tape.edges, &dz, rest, &CONV1X1)?;
+                        let d_rest =
+                            conv_weight_grad(&tape.edges, &dz, [c, SUMMARY + edge_ch, 1, 1], &CONV1X1)?;
                         if need[i_in.0] {
                             let d_feat = conv_weight_grad(&feat, &dz, [c, c, 1, 1], &CONV1X1)?;
                             grads[i_in.0] = Some(Tensor::cat(&[&d_feat, &d_rest.narrow(1, 0, SUMMARY)?], 1)?);
@@ -353,10 +358,7 @@ impl LoopedFdrHead {
                         let d_edges = conv_input_grad(&dz, &w_rest, &tape.edges, &CONV1X1)?;
                         drop(dz);
                         if need[i_box] {
-                            let res = match &gs[0] {
-                                Some(g) => g.clone(),
-                                None => Tensor::zeros_like(&boxes)?,
-                            };
+                            let res = gs[0].clone().map_or_else(|| Tensor::zeros_like(&boxes), Ok)?;
                             grads[i_box] =
                                 Some(folo_gpu::fdr_edge_summary_backward(&boxes, &edge, &d_edges, &res)?);
                         }
@@ -420,6 +422,33 @@ mod tests {
 
     const DIMS: [usize; 3] = [2, 18, 13];
 
+    fn gpu_fdr(need_f16: bool) -> Option<(Device, crate::test_util::PrivateGpu)> {
+        let (dev, ctx) = private_gpu_context()?;
+        (ctx.caps().max_storage_buffers >= 7 && (!need_f16 || ctx.caps().shader_f16)).then_some((dev, ctx))
+    }
+
+    fn with_separate<T>(sep: bool, f: impl FnOnce() -> T) -> T {
+        SEPARATE_OPS.set(sep);
+        let out = f();
+        SEPARATE_OPS.set(false);
+        out
+    }
+
+    fn run_all(
+        fdr: &LoopedFdrHead,
+        v: &[Tensor; 5],
+        cls: bool,
+        iou: bool,
+        aux: bool,
+    ) -> super::super::RefinedLogits {
+        let [fb, fc, bx, cx, ix] = v.clone();
+        fdr.refine_loop(&fb, Some(&fc), bx, cls.then_some(cx), iou.then_some(ix), aux).unwrap()
+    }
+
+    fn on_dt(t: &Tensor, dev: Device, dt: DType) -> Tensor {
+        t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach()
+    }
+
     fn head(dev: Device, cls_ctx: bool, iou: bool) -> LoopedFdrHead {
         let mut rng = Rng::seed(2921);
         let mut fdr =
@@ -430,7 +459,6 @@ mod tests {
         fdr
     }
 
-    /// `[feat_box, feat_cls, box, class, IoU]` values shared by every device and dtype.
     fn values(spread: f32) -> [Tensor; 5] {
         let mut rng = Rng::seed(2922);
         let [b, h, w] = DIMS;
@@ -438,7 +466,6 @@ mod tests {
             .map(|(c, a)| Tensor::rand_uniform([b, c, h, w], -a, a, &mut rng))
     }
 
-    /// Which outputs exist, and which contribute to the loss.
     #[derive(Clone, Copy, Debug)]
     struct Mode {
         cls_ctx: bool,
@@ -457,27 +484,19 @@ mod tests {
     fn pass(dev: Device, amp: bool, scale: f32, m: Mode, vals: &[Tensor; 5]) -> Pass {
         let fdr = head(dev, m.cls_ctx, m.iou);
         let dt = if amp { DType::F16 } else { DType::F32 };
-        let on = |t: &Tensor| t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach();
-        let leaves = vals.each_ref().map(|t| on(t).requires_grad_());
-        let [fb, fc, bx, cx, ix] = leaves.clone();
+        let leaves = vals.each_ref().map(|t| on_dt(t, dev, dt).requires_grad_());
         let outs = with_autocast(amp, || {
-            let (b, c, i, aux) =
-                fdr.refine_loop(&fb, Some(&fc), bx, m.cls.then_some(cx), m.iou.then_some(ix), true).unwrap();
+            let (b, c, i, aux) = run_all(&fdr, &leaves, m.cls, m.iou, true);
             let last = m.final_loss.then_some(b).into_iter().chain(c).chain(i).filter(|_| m.final_loss);
             aux.into_iter().chain(last).collect::<Vec<_>>()
         });
         let mut rng = Rng::seed(2923);
-        let mut loss: Option<Tensor> = None;
-        for y in &outs {
-            let g = on(&Tensor::rand_uniform(y.shape().clone(), -0.1, 0.1, &mut rng));
+        let loss = outs.iter().fold(None::<Tensor>, |acc, y| {
+            let g = on_dt(&Tensor::rand_uniform(y.shape().clone(), -0.1, 0.1, &mut rng), dev, dt);
             let t = y.mul(&g).unwrap().sum_all().unwrap().to_dtype(DType::F32).unwrap();
-            loss = Some(match loss {
-                Some(l) => l.add(&t).unwrap(),
-                None => t,
-            });
-        }
-        let grads = loss.unwrap().mul_scalar(scale).unwrap().backward().unwrap();
-        Pass { outs, grads, leaves, fdr }
+            Some(acc.map_or(t.clone(), |l| l.add(&t).unwrap()))
+        });
+        Pass { outs, grads: loss.unwrap().mul_scalar(scale).unwrap().backward().unwrap(), leaves, fdr }
     }
 
     #[track_caller]
@@ -501,13 +520,11 @@ mod tests {
         for (i, (g, w)) in got.leaves.iter().zip(&want.leaves).enumerate() {
             pair(got.grads.get(g), want.grads.get(w), &format!("input {i}"));
         }
-        let want_params = want.fdr.named_parameters();
-        for ((name, g), (_, w)) in got.fdr.named_parameters().iter().zip(&want_params) {
+        for ((name, g), (_, w)) in got.fdr.named_parameters().iter().zip(&want.fdr.named_parameters()) {
             pair(got.grads.get(g), want.grads.get(w), name);
         }
     }
 
-    /// Largest and root-mean-square error of `got / scale`, relative to the peak of `want`.
     fn errors(got: &Tensor, want: &Tensor, scale: f32) -> [f32; 2] {
         let (g, w) = (f32v(got), f32v(want));
         let peak = w.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(0.1);
@@ -516,8 +533,6 @@ mod tests {
         [e.iter().fold(0.0, |m, &e| if e >= m { e } else { m }), rms]
     }
 
-    /// F16 rounding moves edge samples across pixel centres, where their gradient jumps, so the fused step is
-    /// held to the error the separate ops make in F16 against the same F32 reference.
     fn check_f16(got: &Pass, separate: &Pass, want: &Pass, scale: f32, tag: &str) {
         let near = |g: &Tensor, s: &Tensor, w: &Tensor, k: f32, floor: f32, name: &str| {
             let ([gm, gr], [sm, sr]) = (errors(g, w, k), errors(s, w, k));
@@ -532,8 +547,12 @@ mod tests {
             (g, s, w) => assert!(g.is_none() && s.is_none() && w.is_none(), "{tag} d_{name}: presence"),
         };
         for i in 0..got.leaves.len() {
-            let grad = |p: &Pass| p.grads.get(&p.leaves[i]).cloned();
-            trip(grad(got).as_ref(), grad(separate).as_ref(), grad(want).as_ref(), &format!("input {i}"));
+            trip(
+                got.grads.get(&got.leaves[i]),
+                separate.grads.get(&separate.leaves[i]),
+                want.grads.get(&want.leaves[i]),
+                &format!("input {i}"),
+            );
         }
         let (gp, sp, wp) =
             (got.fdr.named_parameters(), separate.fdr.named_parameters(), want.fdr.named_parameters());
@@ -547,28 +566,26 @@ mod tests {
         Mode { cls_ctx: true, iou: true, cls: false, final_loss: true },
         Mode { cls_ctx: false, iou: false, cls: false, final_loss: true },
         Mode { cls_ctx: false, iou: true, cls: true, final_loss: true },
-        // Only the intermediate boxes reach the loss, so the last step gets no gradient at all.
         Mode { cls_ctx: true, iou: true, cls: true, final_loss: false },
     ];
 
-    /// The CPU has no fused step, so it checks values and every gradient independently.
     #[test]
     fn fused_step_matches_separate_ops_on_the_cpu() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if ctx.caps().max_storage_buffers < 7 {
-            return;
-        }
+        let Some((dev, ctx)) = gpu_fdr(false) else { return };
         for spread in [1.0, 6.0] {
             let vals = values(spread);
             for m in MODES {
                 let want = pass(Device::Cpu, false, 1.0, m, &vals);
-                let got = pass(dev, false, 1.0, m, &vals);
-                check(&got, &want, 1.0, (2e-5, 1e-4), &format!("F32 spread={spread} {m:?}"));
+                check(
+                    &pass(dev, false, 1.0, m, &vals),
+                    &want,
+                    1.0,
+                    (2e-5, 1e-4),
+                    &format!("F32 spread={spread} {m:?}"),
+                );
                 if ctx.caps().shader_f16 {
                     let got = pass(dev, true, 256.0, m, &vals);
-                    SEPARATE_OPS.set(true);
-                    let separate = pass(dev, true, 256.0, m, &vals);
-                    SEPARATE_OPS.set(false);
+                    let separate = with_separate(true, || pass(dev, true, 256.0, m, &vals));
                     check_f16(&got, &separate, &want, 256.0, &format!("AMP spread={spread} {m:?}"));
                 }
             }
@@ -576,32 +593,26 @@ mod tests {
         assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
     }
 
-    /// Overflow in the fused step's F16 gradients must reach the leaves, where a `GradScaler` looks for it, and
-    /// must not start at a lower scale than with the separate ops. At the scale both accept, gradients are right.
     #[test]
     fn grad_scaler_backs_off_no_further_than_with_separate_ops() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if ctx.caps().max_storage_buffers < 7 || !ctx.caps().shader_f16 {
-            return;
-        }
-        let run = |separate: bool, scale: f64, m: Mode, vals: &[Tensor; 5]| {
-            SEPARATE_OPS.set(separate);
-            let p = pass(dev, true, scale as f32, m, vals);
-            SEPARATE_OPS.set(false);
-            p
-        };
+        let Some((dev, _)) = gpu_fdr(true) else { return };
         for (spread, m) in [(1.0, MODES[0]), (6.0, MODES[3])] {
             let vals = values(spread);
-            let settle = |separate: bool| {
+            let run = |sep: bool, scale: f64| with_separate(sep, || pass(dev, true, scale as f32, m, &vals));
+            let settle = |sep: bool| {
                 let mut scaler = GradScaler::with_options(2f64.powi(24), 2.0, 0.5, 2000).unwrap();
                 loop {
-                    let p = run(separate, scaler.scale(), m, &vals);
+                    let p = run(sep, scaler.scale());
                     let params = p.fdr.parameters();
-                    let all = p.leaves.iter().chain(&params).filter_map(|t| p.grads.get(t));
-                    let grads: Vec<Tensor> = all.map(|g| g.to_dtype(DType::F32).unwrap()).collect();
-                    let grads: Vec<&Tensor> = grads.iter().collect();
-                    let finite = unscale_(&grads, scaler.inv_scale()).unwrap();
-                    if scaler.update(!finite) == ScaleUpdate::Kept {
+                    let grads: Vec<Tensor> = p
+                        .leaves
+                        .iter()
+                        .chain(&params)
+                        .filter_map(|t| p.grads.get(t))
+                        .map(|g| g.to_dtype(DType::F32).unwrap())
+                        .collect();
+                    let refs: Vec<&Tensor> = grads.iter().collect();
+                    if scaler.update(!unscale_(&refs, scaler.inv_scale()).unwrap()) == ScaleUpdate::Kept {
                         return (scaler.scale(), scaler.skipped_steps());
                     }
                 }
@@ -610,29 +621,25 @@ mod tests {
             assert!(skipped > 0, "a loss scale of 2^24 must overflow F16");
             assert!(fused >= separate, "{m:?}: settled at {fused}, separate ops at {separate}");
             let want = pass(Device::Cpu, false, 1.0, m, &vals);
-            let at = |s: bool| run(s, separate, m, &vals);
-            check_f16(&at(false), &at(true), &want, separate as f32, &format!("scale {separate} {m:?}"));
+            check_f16(
+                &run(false, separate),
+                &run(true, separate),
+                &want,
+                separate as f32,
+                &format!("scale {separate} {m:?}"),
+            );
         }
     }
 
-    /// A root gradient may be wider than the output it seeds. Its values count, not its bytes.
     #[test]
     fn an_f32_root_gradient_equals_the_same_f16_one() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if ctx.caps().max_storage_buffers < 7 || !ctx.caps().shader_f16 {
-            return;
-        }
-        let fdr = head(dev, true, true);
-        let [fb, fc, bx, cx, ix] =
-            values(1.0).map(|t| t.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach());
-        let (b, c, i, _) =
-            with_autocast(true, || fdr.refine_loop(&fb, Some(&fc), bx, Some(cx), Some(ix), false).unwrap());
+        let Some((dev, _)) = gpu_fdr(true) else { return };
+        let (fdr, vals) = (head(dev, true, true), values(1.0).map(|t| on_dt(&t, dev, DType::F16)));
+        let (b, c, i, _) = with_autocast(true, || run_all(&fdr, &vals, true, true, false));
         for (name, y) in [("box", b), ("class", c.unwrap()), ("IoU", i.unwrap())] {
             assert_eq!(y.dtype(), DType::F16);
-            let seeded = |dt: DType| {
-                let ones = Tensor::ones(y.shape().clone()).to_device(dev).unwrap().to_dtype(dt).unwrap();
-                y.backward_with(&ones).unwrap()
-            };
+            let seeded =
+                |dt: DType| y.backward_with(&on_dt(&Tensor::ones(y.shape().clone()), dev, dt)).unwrap();
             let (wide, narrow) = (seeded(DType::F32), seeded(DType::F16));
             for (p_name, p) in fdr.named_parameters() {
                 assert_eq!(wide.get(&p).map(f32v), narrow.get(&p).map(f32v), "{name} output: d_{p_name}");
@@ -650,18 +657,20 @@ mod tests {
         let dev = Device::Gpu(61);
         folo_gpu::register(ctx.clone(), dev).unwrap();
         let (vals, m) = (values(2.0), MODES[0]);
-        let got = pass(dev, false, 1.0, m, &vals);
-        check(&got, &pass(Device::Cpu, false, 1.0, m, &vals), 1.0, (2e-5, 1e-4), "no shader-f16");
+        check(
+            &pass(dev, false, 1.0, m, &vals),
+            &pass(Device::Cpu, false, 1.0, m, &vals),
+            1.0,
+            (2e-5, 1e-4),
+            "no shader-f16",
+        );
         assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
         ctx.release_memory().unwrap();
     }
 
     #[test]
     fn fused_step_passes_finite_differences() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if ctx.caps().max_storage_buffers < 7 {
-            return;
-        }
+        let Some((dev, _)) = gpu_fdr(false) else { return };
         let mut rng = Rng::seed(2924);
         let mut fdr =
             LoopedFdrHead::new_with_options(4, 6, 4, 3, 2, true, true, true, &mut Init::new(&mut rng))
@@ -672,7 +681,12 @@ mod tests {
             .map(|(c, a)| Tensor::rand_uniform([1, c, 5, 5], -a, a, &mut rng));
         grad_check_with(
             |v| {
-                let v: Vec<Tensor> = v.iter().map(|t| t.to_device(dev)).collect::<folo_core::Result<_>>()?;
+                let v: [Tensor; 5] = v
+                    .iter()
+                    .map(|t| t.to_device(dev))
+                    .collect::<folo_core::Result<Vec<_>>>()?
+                    .try_into()
+                    .unwrap();
                 let (b, c, i, _) = fdr
                     .refine_loop(
                         &v[0],
@@ -686,7 +700,6 @@ mod tests {
                 Tensor::cat(&[b, c.unwrap(), i.unwrap()], 1)?.to_device(Device::Cpu)
             },
             &inputs,
-            // Edge samples have kinks at pixel centres, so a small step and few of them.
             &GradCheck { eps: 4e-3, atol: 6e-3, rtol: 3e-2, max_checks: 24, seed: 2925 },
         )
         .unwrap();
@@ -694,62 +707,37 @@ mod tests {
 
     #[test]
     fn frozen_parts_cost_nothing_and_in_place_writes_are_caught() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if ctx.caps().max_storage_buffers < 7 {
-            return;
-        }
-        let fdr = head(dev, true, true);
-        let vals = values(1.0).map(|t| t.to_device(dev).unwrap());
-        let run = |vals: &[Tensor; 5]| {
-            let [fb, fc, bx, cx, ix] = vals.clone();
-            let (b, ..) = fdr.refine_loop(&fb, Some(&fc), bx, Some(cx), Some(ix), false).unwrap();
-            b.square().unwrap().sum_all().unwrap()
-        };
+        let Some((dev, ctx)) = gpu_fdr(false) else { return };
+        let (fdr, vals) = (head(dev, true, true), values(1.0).map(|t| t.to_device(dev).unwrap()));
+        let run = || run_all(&fdr, &vals, true, true, false).0.square().unwrap().sum_all().unwrap();
         let names = |loss: &Tensor| {
             ctx.trace_begin();
-            let g = loss.backward().unwrap();
-            (g, ctx.trace_end().into_iter().map(|o| o.name).collect::<Vec<_>>())
+            (loss.backward().unwrap(), ctx.trace_end().into_iter().map(|o| o.name).collect::<Vec<_>>())
         };
-        // Inputs without gradients: the first step stops at its own parameters.
-        let (g, ops) = names(&run(&vals));
-        let count = |ops: &[&str], n: &str| ops.iter().filter(|&&o| o == n).count();
-        assert_eq!(count(&ops, "fdr_dwfilm_bwd"), 2);
-        assert_eq!(count(&ops, "fdr_edge_summary_bwd"), 1, "only the second step's boxes need a gradient");
+        let (g, ops) = names(&run());
+        let count = |n: &str| ops.iter().filter(|&&o| o == n).count();
+        assert_eq!((count("fdr_dwfilm_bwd"), count("fdr_edge_summary_bwd")), (2, 1));
         assert!(g.get(&fdr.in_proj.weight).is_some());
-        // Only the box output head trains: no hidden gradient in the last step.
-        for (name, p) in fdr.named_parameters() {
-            p.set_requires_grad(name.starts_with("box_delta"));
-        }
-        let (g, _) = names(&run(&vals));
+        fdr.named_parameters().into_iter().for_each(|(n, p)| p.set_requires_grad(n.starts_with("box_delta")));
+        let (g, _) = names(&run());
         assert!(g.get(&fdr.box_delta.weight).is_some() && g.get(&fdr.in_proj.weight).is_none());
-        for p in fdr.parameters() {
-            p.set_requires_grad(true);
-        }
+        fdr.parameters().into_iter().for_each(|p| p.set_requires_grad(true));
         for p in [&fdr.in_proj.weight, &fdr.dw_conv.weight, &fdr.steps.items()[0].step_gamma, &vals[0]] {
-            let loss = run(&vals);
+            let loss = run();
             with_no_grad(|| p.copy_from(&p.add_scalar(0.5).unwrap())).unwrap();
             assert!(matches!(loss.backward(), Err(CoreError::ModifiedInPlace { .. })));
         }
     }
 
-    /// Without gradients the fused hidden map serves native F16 and F32, and follows every weight update.
     #[test]
     fn fused_inference_tracks_weights_in_every_dtype() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if ctx.caps().max_storage_buffers < 7 {
-            return;
-        }
-        let vals = values(2.0);
-        let mut rng = Rng::seed(2926);
+        let Some((dev, ctx)) = gpu_fdr(false) else { return };
+        let (vals, mut rng) = (values(2.0), Rng::seed(2926));
         let dtypes: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
         for &dt in dtypes {
             let (cpu, mut fdr) = (head(Device::Cpu, true, true), head(dev, true, true));
             fdr.to_dtype(dt).unwrap();
-            let on = vals.each_ref().map(|t| t.to_device(dev).unwrap().to_dtype(dt).unwrap());
-            let refine = |f: &LoopedFdrHead, v: &[Tensor; 5]| {
-                let [fb, fc, bx, cx, ix] = v.clone();
-                with_no_grad(|| f.refine_loop(&fb, Some(&fc), bx, Some(cx), Some(ix), false).unwrap())
-            };
+            let on = vals.each_ref().map(|t| on_dt(t, dev, dt));
             let targets = [
                 |f: &LoopedFdrHead| f.dw_conv.weight.clone(),
                 |f: &LoopedFdrHead| f.steps.items()[1].step_gamma.clone(),
@@ -758,15 +746,19 @@ mod tests {
             ];
             for pick in targets {
                 copy_uniform(&pick(&cpu), -0.4, 0.4, &mut rng);
-                with_no_grad(|| {
-                    let src = pick(&cpu).to_device(dev).unwrap().to_dtype(dt).unwrap();
-                    pick(&fdr).copy_from(&src).unwrap();
-                });
-                let (want, got) = (refine(&cpu, &vals), refine(&fdr, &on));
+                with_no_grad(|| pick(&fdr).copy_from(&on_dt(&pick(&cpu), dev, dt)).unwrap());
+                let (want, got) = (
+                    with_no_grad(|| run_all(&cpu, &vals, true, true, false)),
+                    with_no_grad(|| run_all(&fdr, &on, true, true, false)),
+                );
                 let tol = if dt == DType::F32 { 3e-5 } else { 6e-3 };
-                assert_near(&got.0, &want.0, 1.0, tol, &format!("{dt:?} boxes"));
-                assert_near(&got.1.unwrap(), &want.1.unwrap(), 1.0, tol, &format!("{dt:?} classes"));
-                assert_near(&got.2.unwrap(), &want.2.unwrap(), 1.0, tol, &format!("{dt:?} IoU"));
+                for (tag, g, w) in [
+                    ("boxes", &got.0, &want.0),
+                    ("classes", got.1.as_ref().unwrap(), want.1.as_ref().unwrap()),
+                    ("IoU", got.2.as_ref().unwrap(), want.2.as_ref().unwrap()),
+                ] {
+                    assert_near(g, w, 1.0, tol, &format!("{dt:?} {tag}"));
+                }
             }
             let edge = fdr.project_edge_feat(&on[0]).unwrap().unwrap();
             let feats = StepFeats { feat_box: &on[0], edge: &edge, cls_ctx: None };
@@ -774,16 +766,16 @@ mod tests {
         }
     }
 
-    /// A recorded forward replays with the fused weights it read, and records again after an update.
     #[test]
     fn forward_plans_replay_the_fused_step() {
-        let Some((dev, ctx)) = private_gpu_context() else { return };
-        if ctx.caps().max_storage_buffers < 7 {
-            return;
-        }
+        let Some((dev, ctx)) = gpu_fdr(false) else { return };
         let mut rng = Rng::seed(2927);
-        let cfg = FoloV2Config::new("n", 3).unwrap().with_iou_head(true).with_fdr_loops(2);
-        let cfg = cfg.with_fdr_cls_ctx(true).with_fdr_edge_sample(true);
+        let cfg = FoloV2Config::new("n", 3)
+            .unwrap()
+            .with_iou_head(true)
+            .with_fdr_loops(2)
+            .with_fdr_cls_ctx(true)
+            .with_fdr_edge_sample(true);
         let mut m = FoloV2Model::with_rng(cfg, &mut rng).unwrap();
         randomize_fdr(m.head.fdr.as_ref().unwrap(), 0.2, 0.6, 0.25, &mut rng);
         m.eval();
@@ -796,12 +788,7 @@ mod tests {
             m.set_forward_plans(false);
             ctx.trace_begin();
             let want = run(&m);
-            let ops = ctx.trace_end();
-            assert_eq!(
-                ops.iter().filter(|o| o.name == "fdr_edge_summary_fwd").count(),
-                6,
-                "3 levels x 2 loops"
-            );
+            assert_eq!(ctx.trace_end().iter().filter(|o| o.name == "fdr_edge_summary_fwd").count(), 6);
             assert_ne!(want, last);
             m.set_forward_plans(true);
             let before = m.plans.replays();

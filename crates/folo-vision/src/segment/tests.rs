@@ -1,24 +1,23 @@
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Tensor, no_grad};
 use folo_data::dataset::seg::SyntheticSegDataset;
 use folo_data::dataset::task::TaskDataset;
 use folo_data::synthetic::SyntheticConfig;
 use folo_data::{Letterbox, LetterboxOptions, Split};
 use folo_nn::Module;
-use folo_nn::io::{FoloFile, ModelConfig, Purpose};
-use folo_test_support::TestDir;
+use folo_nn::io::ModelConfig;
 use serde::Deserialize;
 
 use super::*;
 use crate::model::HeadMode;
 use crate::nms::Detection;
 use crate::task_head::tests::{
-    Damaged, assert_named_tensors_eq, assert_same, check_average, check_loss_and_gradients,
-    check_refused_batches, configs, gpu_test_dtypes, overfit_task_config, random_images, randomize,
-    train_task, uniform,
+    Damaged, assert_same, assert_task_file_meta, check_average, check_loss_and_gradients,
+    check_refused_batches, configs, gpu_forward_parity, overfit_task_config, random_images, randomize,
+    task_file_roundtrip, train_task, uniform, v1_v2_tests,
 };
-use crate::test_util::{f32v, test_gpu_context};
+use crate::test_util::f32v;
 
 /// Masks of a `9 x 7` prototype grid with their crops: two in one image, one of them over the edge, and one without
 /// pixels.
@@ -234,55 +233,29 @@ fn outputs_have_yolo_shapes_and_survive_fusing() {
     assert!(e.to_string().contains("one-to-one"), "{e}");
 }
 
-#[test]
-fn files_give_back_a_v1_model() {
-    check_files(&configs(2)[0]);
-}
-
-#[test]
-fn files_give_back_a_v2_model() {
-    check_files(&configs(2)[1]);
-}
+v1_v2_tests!(files_give_back_a_v1_model, files_give_back_a_v2_model => check_files, 2);
 
 fn check_files(cfg: &ModelConfig) {
-    let dir = TestDir::new("vision-segment");
-    let (x, path) = (random_images([1, 3, 64, 64], 4), dir.join("seg.folo"));
     let mut rng = Rng::seed(6);
     let mut detector = Detector::from_model_config(cfg, &mut rng).unwrap();
     detector.set_classes(vec!["cat".into(), "dog".into()]).unwrap();
     detector.set_imgsz(64);
-    let mut model = FoloSegmentModel::from_detector(detector, 8, &mut rng).unwrap();
+    let model = FoloSegmentModel::from_detector(detector, 8, &mut rng).unwrap();
     randomize(&model, 7);
     model.eval();
-    for (fuse, half) in [(false, false), (true, false), (true, true)] {
-        if fuse && !model.is_fused() {
-            model.fuse().unwrap();
-        }
-        if half {
-            model.to_dtype(DType::F16).unwrap();
-        }
-        model.save(&path).unwrap();
-        let file = FoloFile::open(&path).unwrap();
-        assert_eq!(file.task().as_str(), TASK);
-        let meta = file.as_custom_metadata().unwrap();
-        assert_eq!((meta.family.as_str(), meta.spec), ("folo-segment", 1));
-        let config: serde_json::Value = meta.parse_config().unwrap();
-        assert_eq!(config["arch"], model.detector.arch());
-        assert_eq!(meta.arch, format!("{}-segment", model.detector.arch()));
-        assert_eq!((&config["classes"][1], &config["imgsz"]), (&"dog".into(), &64.into()));
-        let back = FoloSegmentModel::open(&path).unwrap();
-        assert_eq!((back.is_fused(), back.num_protos(), back.dtype()), (fuse, 8, DType::F32));
-        assert_eq!((back.detector.classes(), back.detector.imgsz()), (model.detector.classes(), 64));
-        assert_named_tensors_eq(&back, &model);
-        if !half {
-            let _g = no_grad();
-            assert_eq!(f32v(&back.forward(&x).unwrap().protos), f32v(&model.forward(&x).unwrap().protos));
-        }
-        assert_eq!(FoloSegmentModel::from_file(&file, Purpose::Training).is_err(), fuse);
-        let e = crate::pose::FoloPoseModel::open(&path).err().unwrap().to_string();
-        assert!(e.contains("`segment`"), "{e}");
-        assert!(Detector::open(&path).is_err());
-    }
+    task_file_roundtrip!(
+        dir: "vision-segment", task: TASK, model: model, ty: FoloSegmentModel,
+        fwd: |m, x| m.forward(x).unwrap().protos,
+        check: |file, m, back, fuse| {
+            assert_task_file_meta(&file, TASK, &m.detector.arch(), 64, Some((1, "dog")));
+            assert_eq!((back.is_fused(), back.num_protos(), back.dtype()), (fuse, 8, DType::F32));
+            assert_eq!((back.detector.classes(), back.detector.imgsz()), (m.detector.classes(), 64));
+        },
+        wrong: |p| {
+            assert!(Detector::open(p).is_err());
+            crate::pose::FoloPoseModel::open(p).err().unwrap().to_string()
+        },
+    );
 }
 
 fn data(images: usize, imgsz: u32) -> SyntheticSegDataset {
@@ -308,15 +281,10 @@ fn check_training_loss(cfg: &ModelConfig) {
     check_loss_and_gradients(model, &data(2, 64), &SegLossConfig::default(), 0.02);
 }
 
-#[test]
-fn training_loss_reaches_every_v1_weight_on_cpu_and_gpu() {
-    check_training_loss(&configs(2)[0]);
-}
-
-#[test]
-fn training_loss_reaches_every_v2_weight_on_cpu_and_gpu() {
-    check_training_loss(&configs(2)[1]);
-}
+v1_v2_tests!(
+    training_loss_reaches_every_v1_weight_on_cpu_and_gpu,
+    training_loss_reaches_every_v2_weight_on_cpu_and_gpu => check_training_loss, 2
+);
 
 #[test]
 fn validation_and_training_need_the_models_classes() {
@@ -343,26 +311,23 @@ fn validation_and_training_need_the_models_classes() {
 
 #[test]
 fn a_gpu_predicts_what_the_cpu_does() {
-    let Some((device, ctx)) = test_gpu_context() else { return };
-    let x = random_images([2, 3, 64, 96], 9);
-    for (i, cfg) in configs(2).iter().enumerate() {
-        let mut model = FoloSegmentModel::new(cfg, &mut Rng::seed(10)).unwrap();
-        randomize(&model, 11);
-        model.fuse().unwrap();
-        let _g = no_grad();
-        let want = model.forward(&x).unwrap();
-        for (dtype, tol) in gpu_test_dtypes(&ctx, 3e-2) {
-            model.to_device(Device::Cpu).unwrap();
-            model.to_dtype(dtype).unwrap();
-            model.to_device(device).unwrap();
-            let got = model.forward(&x.to_device(device).unwrap().to_dtype(dtype).unwrap()).unwrap();
-            assert_same(&got.coef_raw, &want.coef_raw, tol, &format!("coefficients of {i} in {dtype}"));
-            assert_same(&got.protos, &want.protos, tol, &format!("prototypes of {i} in {dtype}"));
-            let found =
-                model.predict(&[Image::new(90, 60, [90; 3])], 64, &SegPredictConfig::default()).unwrap();
-            assert_eq!(found.len(), 1);
-        }
-    }
+    gpu_forward_parity!(
+        configs(2),
+        Some(3e-2),
+        |cfg| {
+            let m = FoloSegmentModel::new(cfg, &mut Rng::seed(10)).unwrap();
+            randomize(&m, 11);
+            m
+        },
+        |m, x| {
+            let o = m.forward(x).unwrap();
+            vec![o.coef_raw, o.protos]
+        },
+        |m| assert_eq!(
+            m.predict(&[Image::new(90, 60, [90; 3])], 64, &SegPredictConfig::default()).unwrap().len(),
+            1
+        )
+    );
 }
 
 #[test]

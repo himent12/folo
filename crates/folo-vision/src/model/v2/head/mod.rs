@@ -652,7 +652,7 @@ mod tests {
     use super::*;
     use crate::model::v2::{FoloV2Config, FoloV2Model};
     use folo_core::testing::{GradCheck, grad_check_with};
-    use folo_core::{DType, autocast, rng::Rng};
+    use folo_core::{DType, rng::Rng, with_autocast};
 
     #[test]
     fn peak_suppress_under_autocast_keeps_f32_alpha_grad_finite() {
@@ -664,10 +664,7 @@ mod tests {
             .detach()
             .requires_grad_();
         let feat = Tensor::rand_uniform([2, 8, 32, 32], -1.0, 1.0, &mut rng).requires_grad_();
-        let out = {
-            let _amp = autocast();
-            ps.apply(&logits_f16, &feat).unwrap()
-        };
+        let out = with_autocast(true, || ps.apply(&logits_f16, &feat).unwrap());
         assert_eq!(out.dtype(), DType::F32);
         let grads = out.sum_all().unwrap().mul_scalar(65_536.0).unwrap().backward().unwrap();
         let g = grads.get(&ps.alpha_raw).unwrap();
@@ -687,11 +684,11 @@ mod tests {
             cls_feats: [v[3].clone(), v[4].clone(), v[5].clone()],
         };
         let sq_sum = |a: &Tensor, b: &Tensor, mean: bool| -> Tensor {
-            let reduce = |t: &Tensor| {
+            let r = |t: &Tensor| {
                 let s = t.square().unwrap();
                 if mean { s.mean_all().unwrap() } else { s.sum_all().unwrap() }
             };
-            reduce(a).add(&reduce(b)).unwrap()
+            r(a).add(&r(b)).unwrap()
         };
         for do_fuse in [false, true] {
             let mut rng = Rng::seed(101 + u64::from(do_fuse));
@@ -735,9 +732,13 @@ mod tests {
             let (bx, cx) = head.forward_cross_tail(&to_cf(&leaves)).unwrap();
             let grads = sq_sum(&bx, &cx, false).backward().unwrap();
             assert!(
-                leaves.iter().all(|l| {
-                    grads.get(l).unwrap().to_vec::<f32>().unwrap().iter().any(|v| v.abs() > 1e-6)
-                })
+                leaves.iter().all(|l| grads
+                    .get(l)
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.abs() > 1e-6))
             );
             assert!(head.parameters().iter().all(|p| grads.get(p).is_none()));
         }

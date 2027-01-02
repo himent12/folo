@@ -207,26 +207,17 @@ impl Trainer {
             None => json!(NONE),
         };
         let record = json!({
-            "format": FORMAT,
-            "version": 1,
-            "created": rfc3339_now(),
-            "run": self.cfg.name,
+            "format": FORMAT, "version": 1, "created": rfc3339_now(), "run": self.cfg.name,
             "program": { "version": version, "file": program.file, "sha256": program.sha256 },
-            "seed": self.cfg.seed,
-            "settings": settings,
-            "classes": self.data.classes,
+            "seed": self.cfg.seed, "settings": settings, "classes": self.data.classes,
             "outside": {
-                "weights": weights,
-                "teachers": or_none(&self.teacher_files()?),
-                "features": or_none(&self.feature_files()?),
-                "matched_features": self.matched_features(),
+                "weights": weights, "teachers": or_none(&self.teacher_files()?),
+                "features": or_none(&self.feature_files()?), "matched_features": self.matched_features(),
             },
             "data": inputs.summary(),
             "start": {
-                "epoch": self.epoch,
-                "file_sha256": sha256_hex(&initial),
-                "tensors": count,
-                "tensors_sha256": tensors_sha256,
+                "epoch": self.epoch, "file_sha256": sha256_hex(&initial),
+                "tensors": count, "tensors_sha256": tensors_sha256,
             },
         });
         let text = serde_json::to_string_pretty(&record).expect("record serialises") + "\n";
@@ -235,11 +226,9 @@ impl Trainer {
         self.pending_logs.push((
             LogLevel::Info,
             format!(
-                "start record: {} of {} and the initial state are in {}; the weights files of this run name it \
+                "start record: {RECORD} of {} and the initial state are in {}; the weights files of this run name it \
                  (sha256 {entry})",
-                RECORD,
-                inputs.count(),
-                folo_api::json::path(dir),
+                inputs.count(), folo_api::json::path(dir),
             ),
         ));
         self.extra_meta.insert(Metadata::START_RECORD.into(), entry);

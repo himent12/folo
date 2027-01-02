@@ -1,5 +1,4 @@
-//! CPU-only replay of every tracker on precomputed detections, upright and rotated, camera motion compensation by frame
-//! size, and the identity errors on scenes with known identities. Run with cargo bench -p folo-vision --bench tracking.
+//! CPU replay of all trackers (upright/rotated), GMC, and identity errors (`cargo bench -p folo-vision --bench tracking`).
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -11,7 +10,6 @@ use folo_vision::track::{
 };
 use folo_vision::{Detection, Xyxy};
 
-// The tests read more of it.
 #[allow(dead_code)]
 #[path = "../tests/detect/track_scenes.rs"]
 mod track_scenes;
@@ -40,8 +38,7 @@ fn frames(n: usize, scene: Scene) -> Vec<Vec<Detection>> {
         .map(|t| {
             let mut boxes = Vec::new();
             for i in 0..n {
-                let phase = (t + 7 * i) % 30;
-                let mut score = 0.9;
+                let (phase, mut score) = ((t + 7 * i) % 30, 0.9);
                 if t > 0 && scene == Scene::Moving {
                     match phase {
                         0..=1 => continue,
@@ -52,21 +49,19 @@ fn frames(n: usize, scene: Scene) -> Vec<Vec<Detection>> {
                 let mut x = (2 * (i % cols) + 1) * width / (2 * cols);
                 let mut y = (2 * (i / cols) + 1) * height / (2 * (n / cols));
                 if scene == Scene::Miss {
-                    // Keep the original tracks coasting. Later boxes cannot spawn.
                     y = if t == 0 { y / 3 } else { y / 3 + height / 2 };
                     if t > 0 {
                         score = 0.55;
                     }
                 } else if i % 4 == 1 && n >= 96 {
-                    // Same-class neighbors overlap. Duplicate some boxes to force tied minima.
                     x = (2 * (i % cols - 1) + 1) * width / (2 * cols);
                     if scene != Scene::Ambiguous || i % 12 != 1 {
                         x += 22;
                     }
                 }
                 let phase = (t + i / 2 * 11) % 40;
-                let cx = (x + phase.abs_diff(20) / 2) as f32 - 5.0;
-                let cy = (y + phase.abs_diff(20) / 4) as f32 - 2.0;
+                let (cx, cy) =
+                    ((x + phase.abs_diff(20) / 2) as f32 - 5.0, (y + phase.abs_diff(20) / 4) as f32 - 2.0);
                 boxes.push(Detection {
                     bbox: Xyxy::new(cx - 18.0, cy - 17.0, cx + 18.0, cy + 17.0),
                     class: [0, 0, 1, 2][i % 4],
@@ -89,18 +84,17 @@ fn replay<D, T>(input: &[Vec<D>], mut update: impl FnMut(&[D]) -> T, times: &mut
     }
 }
 
-/// The percentiles of ten replays after one to warm up. `replay` runs a new tracker over the scene.
-fn time(mut replay: impl FnMut(&mut Vec<u128>)) -> (u128, u128) {
-    let mut times = Vec::with_capacity(10 * FRAMES);
-    replay(&mut times);
-    times.clear();
-    (0..10).for_each(|_| replay(&mut times));
-    percentiles(&mut times)
-}
-
 fn percentiles(times: &mut [u128]) -> (u128, u128) {
     times.sort_unstable();
     (times[times.len() / 2], times[times.len() * 95 / 100])
+}
+
+fn time(mut f: impl FnMut(&mut Vec<u128>)) -> (u128, u128) {
+    let mut times = Vec::with_capacity(10 * FRAMES);
+    f(&mut times);
+    times.clear();
+    (0..10).for_each(|_| f(&mut times));
+    percentiles(&mut times)
 }
 
 fn updates() {
@@ -113,30 +107,31 @@ fn updates() {
         (96, Scene::Miss),
     ] {
         let input = frames(n, scene);
-        // The same boxes, each turned by an angle of its own.
         let turn = |(i, d): (usize, &Detection)| {
             let ((cx, cy), (w, h)) = (d.bbox.center(), (d.bbox.width(), d.bbox.height()));
-            let angle = (i * 7 % 22) as f32 * 0.14;
-            ObbDetection { bbox: ObbBox::new(cx, cy, w, h, angle), score: d.score, class: d.class }
+            ObbDetection {
+                bbox: ObbBox::new(cx, cy, w, h, (i * 7 % 22) as f32 * 0.14),
+                score: d.score,
+                class: d.class,
+            }
         };
         let turned: Vec<Vec<_>> = input.iter().map(|f| f.iter().enumerate().map(turn).collect()).collect();
         for kind in TrackerKind::ALL {
             let mut cfg = TrackerConfig::from(kind);
             cfg.shared_mut().track_buffer = if scene == Scene::Miss { 300 } else { 30 };
-            let (p50, p95) = time(|times| {
-                let mut tracker = MultiObjectTracker::new(cfg.clone()).unwrap();
-                replay(&input, |frame| tracker.update(frame), times);
+            let (p50, p95) = time(|t| {
+                let mut tr = MultiObjectTracker::new(cfg.clone()).unwrap();
+                replay(&input, |f| tr.update(f), t);
             });
-            let (t50, t95) = time(|times| {
-                let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
-                replay(&turned, |frame| tracker.update(frame), times);
+            let (t50, t95) = time(|t| {
+                let mut tr = ObbTracker::new(cfg.clone()).unwrap();
+                replay(&turned, |f| tr.update(f), t);
             });
             println!("{kind} {scene:?} {n}: p50 {p50} ns, p95 {p95} ns; rotated p50 {t50} ns, p95 {t95} ns");
         }
     }
 }
 
-/// Each pixel of `image` as a square of `k` by `k`.
 fn enlarge(image: &Image, k: usize) -> Image {
     let mut data = Vec::with_capacity(image.data.len() * k * k);
     for row in image.data.chunks_exact(image.stride()) {
@@ -215,7 +210,6 @@ fn identities() {
     table("dancers", 12, &|seed| dancers(seed, 160));
 }
 
-/// Rotated boxes against the upright boxes around them, on the same detections.
 fn rotated_identities() {
     let seeds = 12;
     let scenes = [("diagonal lanes", false), ("diagonal lanes, ships collide", true)];

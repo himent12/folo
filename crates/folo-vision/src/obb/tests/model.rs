@@ -11,6 +11,7 @@ use crate::Detector;
 use crate::decode::make_anchors;
 use crate::model::{HeadMode, ModelConfig};
 use crate::obb::*;
+use crate::task_head::tests::assert_task_file_meta;
 use crate::test_util::{assert_tensors_close, f32v, test_gpu};
 
 fn config(v2: bool, o2o: bool) -> ModelConfig {
@@ -86,14 +87,8 @@ fn files_keep_the_model_and_its_task() {
         m.save(&path).unwrap();
 
         let file = FoloFile::open(&path).unwrap();
-        assert_eq!(file.task().as_str(), "obb");
-        // The keys every task file has.
-        let meta = file.as_custom_metadata().unwrap();
-        let config: serde_json::Value = meta.parse_config().unwrap();
         let base = if v2 { "folo2-n" } else { "folo-n" };
-        assert_eq!((meta.arch.as_str(), &config["arch"]), (format!("{base}-obb").as_str(), &base.into()));
-        assert_eq!((&config["family"], &config["spec"]), (&"folo-obb".into(), &1.into()));
-        assert_eq!((&config["classes"][2], &config["imgsz"]), (&"truck".into(), &64.into()));
+        let config = assert_task_file_meta(&file, "obb", base, 64, Some((2, "truck")));
         assert_eq!(config["detector"], serde_json::to_value(m.config().unwrap()).unwrap());
         assert!(ModelFile::open(&path).is_err(), "a detection loader must refuse it");
         let back = FoloObbModel::open(&path).unwrap();

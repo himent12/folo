@@ -4,11 +4,10 @@ use folo_nn::io::FileMetadata;
 
 use super::graph::Graph;
 use super::obb_classify::{MetaFilter, TaskGraph};
-use super::proto::{DataType, Dim};
+use super::proto::Dim;
 use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, onnx_val};
 use crate::Result;
 use crate::depth::{DEPTH_STRIDE, DepthDecoder, FoloDepthModel};
-use crate::model::Detector;
 
 /// The output's name.
 const OUTPUT: &str = "depth";
@@ -60,20 +59,16 @@ impl FoloDepthModel {
             range.max_depth
         );
         let (g, elem) = (&mut task.g, task.elem);
-        let ([p3, p4, p5], p2) = match self.detector() {
-            Detector::V1(m) => (g.body(m, INPUT, false)?, None),
-            Detector::V2(m) => {
-                let feats = g.body_v2(m, INPUT, false)?;
-                (feats, Some(g.p2.clone().expect("a v2 body has P2")))
-            }
-        };
+        let [p3, p4, p5] = g.detector_body(self.detector(), INPUT, false)?;
+        let p2 = g.p2.clone();
         let levels: Vec<&str> = [&p5, &p4, &p3].into_iter().chain(&p2).map(String::as_str).collect();
         let logits = g.depth_logits(self.decoder(), &levels)?;
-        // In `F32`, like the forward pass.
-        let logits = g.cast_if_half("depth.logits_f32", &logits, DataType::Float);
+        let logits = g.cast_f32("depth.logits_f32", &logits);
         let unit = g.op("Sigmoid", "depth.unit", &[&logits]);
-        let span = g.f32_init("depth.span", &[], &[range.max_depth - range.min_depth]);
-        let min = g.f32_init("depth.min", &[], &[range.min_depth]);
+        let (span, min) = (
+            g.f32_scalar("depth.span", range.max_depth - range.min_depth),
+            g.f32_scalar("depth.min", range.min_depth),
+        );
         let scaled = g.mul("depth.scaled", &unit, &span);
         if g.is_half() {
             let depth = g.add("depth.depth_f32", &scaled, &min);

@@ -21,38 +21,31 @@ impl Default for FnvHasher {
         Self::new()
     }
 }
-
 impl FnvHasher {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-
     #[inline]
     pub(crate) fn new() -> Self {
         Self(Self::OFFSET)
     }
 }
-
 impl Hasher for FnvHasher {
     #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
-
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let mut h = self.0;
         for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(Self::PRIME);
+            h = (h ^ u64::from(b)).wrapping_mul(Self::PRIME);
         }
         self.0 = h;
     }
-
     #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0 ^ i).wrapping_mul(Self::PRIME);
     }
-
     #[inline]
     fn write_usize(&mut self, i: usize) {
         self.write_u64(i as u64);
@@ -65,7 +58,6 @@ pub(crate) struct FnvBuildHasher;
 
 impl BuildHasher for FnvBuildHasher {
     type Hasher = FnvHasher;
-
     #[inline]
     fn build_hasher(&self) -> FnvHasher {
         FnvHasher::new()
@@ -221,10 +213,7 @@ impl LayoutBiasKey {
             strides: strides.to_vec(),
             silu,
             bias_cache: bias.map(Arc::downgrade),
-            bias_bits: match bias {
-                Some(b) => b.bits.to_vec(),
-                None => vec![0u32; out_channels],
-            },
+            bias_bits: bias.map_or_else(|| vec![0u32; out_channels], |b| b.bits.to_vec()),
         }
     }
 
@@ -255,14 +244,8 @@ impl LayoutBiasKey {
 
 fn hash_bias(h: &mut FnvHasher, bias: Option<&Arc<BiasCache>>, out_channels: usize) {
     match bias {
-        Some(b) => {
-            1u8.hash(h);
-            b.hash.hash(h);
-        }
-        None => {
-            0u8.hash(h);
-            out_channels.hash(h);
-        }
+        Some(b) => (1u8, b.hash).hash(h),
+        None => (0u8, out_channels).hash(h),
     }
 }
 

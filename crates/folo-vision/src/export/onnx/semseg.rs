@@ -7,7 +7,6 @@ use super::obb_classify::{MetaFilter, TaskGraph};
 use super::proto::{AttrValue, Dim};
 use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, onnx_val};
 use crate::error::Result;
-use crate::model::Detector;
 use crate::semseg::FoloSemSegModel;
 
 impl Graph {
@@ -45,10 +44,7 @@ impl FoloSemSegModel {
             Some("ONNX export needs a fused model (Conv+BN folded): call FoloSemSegModel::fuse first"),
         )?;
         let g = &mut task.g;
-        let feats = match &self.detector {
-            Detector::V1(m) => g.body(m, INPUT, false)?,
-            Detector::V2(m) => g.body_v2(m, INPUT, false)?,
-        };
+        let feats = g.detector_body(&self.detector, INPUT, false)?;
         let levels: Vec<String> = g.p2.take().into_iter().chain(feats).collect();
 
         let mut y: Option<String> = None;

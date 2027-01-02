@@ -47,19 +47,16 @@ impl NmsKind {
     pub(crate) fn is_standard(&self) -> bool {
         matches!(self, NmsKind::Standard)
     }
-
     /// True for score-decaying NMS variants (`Soft*` / `Matrix*`), which have no hard suppression clusters.
     #[inline]
     pub fn is_soft(&self) -> bool {
         !matches!(self, Self::Standard | Self::Diou)
     }
-
     /// True for Matrix-NMS variants (`MatrixLinear` / `MatrixGaussian`).
     #[inline]
     pub fn is_matrix(&self) -> bool {
         matches!(self, NmsKind::MatrixLinear | NmsKind::MatrixGaussian { .. })
     }
-
     #[inline]
     pub(crate) fn gaussian_sigma(&self) -> Option<f32> {
         match *self {
@@ -175,19 +172,16 @@ impl NmsConfig {
     pub fn val() -> Self {
         Self { conf: 0.001, multi_label: true, ..Self::default() }
     }
-
     /// Builder attaching per-class confidence thresholds (`class_id -> conf`).
     pub fn with_per_class_conf(mut self, thresholds: BTreeMap<u32, f32>) -> Self {
         self.per_class_conf = Some(thresholds);
         self
     }
-
     /// Whether `score` passes threshold `thr` under [`NmsConfig::conf_inclusive`].
     #[inline]
     pub fn score_passes(&self, score: f32, thr: f32) -> bool {
         if self.conf_inclusive { score >= thr } else { score > thr }
     }
-
     /// Strict lower bound `floor` such that `score > floor` retains every finite `f32` passing `thr`.
     #[inline]
     pub(crate) fn strict_floor(&self, thr: f32) -> f32 {
@@ -199,37 +193,31 @@ impl NmsConfig {
             thr.next_down()
         }
     }
-
     /// Effective confidence threshold for `class`.
     #[inline]
     pub fn conf_for_class(&self, class: u32) -> f32 {
         self.per_class_conf.as_ref().and_then(|m| m.get(&class).copied()).unwrap_or(self.conf)
     }
-
     /// Minimum effective confidence threshold across `conf` and `per_class_conf`.
     #[inline]
     pub fn min_conf(&self) -> f32 {
         self.per_class_conf.as_ref().map_or(self.conf, |m| m.values().copied().fold(self.conf, f32::min))
     }
-
     #[inline]
     fn has_score_rule(&self) -> bool {
         !self.nms_kind.is_soft() && self.score != ScoreRule::None
     }
-
     /// Builder attaching a runtime DFL-Rank readout table ([`LoadedRankTable`]).
     pub fn with_rank_table(mut self, rank_table: Arc<LoadedRankTable>) -> Self {
         self.rank_table = Some(rank_table);
         self
     }
-
     /// True when a 27-feature IoU-aware runtime DFL-Rank table is active for `ScoreRule::DflRank`.
     #[inline]
     pub(crate) fn has_iou_rank_table(&self) -> bool {
         self.score == ScoreRule::DflRank
             && self.rank_table.as_deref().is_some_and(LoadedRankTable::is_iou_aware)
     }
-
     /// True when post-rescoring localization-quality logit calibration (`iou_rank_blend > 0`)
     /// or a 27-feature IoU-aware `DFL-Rank` table needs raw `iou_raw` logits.
     #[inline]
@@ -237,37 +225,31 @@ impl NmsConfig {
         self.has_score_rule()
             && ((self.iou_rank_blend.is_finite() && self.iou_rank_blend > 0.0) || self.has_iou_rank_table())
     }
-
     #[inline]
     fn raw_candidate_conf_for_value(&self, c: f32) -> f32 {
         let cap = (self.calibrated_post_filter_enabled() || (self.conf_inclusive && self.has_score_rule()))
             && c > CALIBRATED_PRE_CONF;
         if cap { CALIBRATED_PRE_CONF } else { c }
     }
-
     /// Pre-NMS candidate threshold for `class`.
     #[inline]
     pub fn candidate_conf_for_class(&self, class: u32) -> f32 {
         self.raw_candidate_conf_for_value(self.conf_for_class(class))
     }
-
     /// Scalar pre-NMS strict extraction floor across all classes.
     #[inline]
     pub fn candidate_conf(&self) -> f32 {
         self.strict_floor(self.raw_candidate_conf_for_value(self.min_conf()))
     }
-
     /// Like [`NmsConfig::candidate_conf`], or `strict_floor(min_conf())` for [`HeadMode::O2o`].
     #[inline]
     pub fn candidate_conf_for(&self, mode: HeadMode) -> f32 {
         if mode == HeadMode::O2m { self.candidate_conf() } else { self.strict_floor(self.min_conf()) }
     }
-
     #[inline]
     fn calibrated_post_filter_enabled(&self) -> bool {
         !self.multi_label && !self.nms_kind.is_soft() && self.score.is_calibrated()
     }
-
     #[inline]
     pub(crate) fn post_filter_score_for_class(&self, class: u32) -> bool {
         self.has_score_rule()
@@ -275,7 +257,6 @@ impl NmsConfig {
                 || (self.calibrated_post_filter_enabled()
                     && self.conf_for_class(class) > CALIBRATED_PRE_CONF))
     }
-
     #[inline]
     pub(crate) fn post_filter_score(&self) -> bool {
         self.has_score_rule()

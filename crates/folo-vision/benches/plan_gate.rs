@@ -1,6 +1,5 @@
-//! The ceiling of a frozen forward plan: a fused GPU forward against two replays of its own trace, interleaved.
-//! Run with `cargo bench -p folo-vision --bench plan_gate`
-//! (`FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`, `FOLO_BENCH_BATCH`, `FOLO_BENCH_ROUNDS`, `FOLO_BENCH_CALLS`).
+//! Frozen forward plan ceiling bench (`cargo bench -p folo-vision --bench plan_gate`).
+//! Env: `FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`, `FOLO_BENCH_BATCH`, `FOLO_BENCH_ROUNDS`, `FOLO_BENCH_CALLS`.
 
 mod common;
 
@@ -23,24 +22,20 @@ fn main() {
     println!("folo-vision plan gate on {} (forward vs trace replays, {rounds} rounds)", ctx.summary().name);
     let batches: Vec<usize> = env_parsed_list("FOLO_BENCH_BATCH", "1");
     for_gpu_configs(dev, &ctx, "n", "f32,f16tc", "skipping ", |scale, _, prec, want_tc| {
-        let (model, planned) = (gpu_fused_model(scale, dev, prec), gpu_fused_model(scale, dev, prec));
+        let (model, planned, _g) =
+            (gpu_fused_model(scale, dev, prec), gpu_fused_model(scale, dev, prec), no_grad());
         planned.set_forward_plans(true);
-        let _g = no_grad();
         for &batch in &batches {
             let x = gpu_rand_input(batch, dev, prec, &mut Rng::seed(0));
             let forward = || drop(black_box(model.forward(&x).expect("forward")));
             let plan = || drop(black_box(planned.forward(&x).expect("forward")));
-            for _ in 0..3 {
-                plan();
-            }
+            (0..3).for_each(|_| plan());
             let replays = planned.plan_replays();
             plan();
             if planned.plan_replays() == replays {
                 println!("  no plan: {:?}", planned.plan_refusal());
             }
-            for _ in 0..10 {
-                forward();
-            }
+            (0..10).for_each(|_| forward());
             synchronize(dev).expect("sync");
             ctx.trace_begin();
             forward();
@@ -48,15 +43,15 @@ fn main() {
             synchronize(dev).expect("sync");
             let frozen = ctx.freeze(&ops).expect("freeze");
             let names = |k: &str| ops.iter().filter(|o| o.name == k).count();
+            let (plans, bytes) = ctx.plan_stats();
             println!(
-                "\nfolo-{scale} {prec}{} b{batch}: {} traced operations ({} copies, {} clears)",
+                "\nfolo-{scale} {prec}{} b{batch}: {} traced operations ({} copies, {} clears)\n  plans held by the context: {plans}, {:.1} MiB",
                 if want_tc { " tc" } else { "" },
                 ops.len(),
                 names("copy"),
-                names("clear")
+                names("clear"),
+                mib(bytes)
             );
-            let (plans, bytes) = ctx.plan_stats();
-            println!("  plans held by the context: {plans}, {:.1} MiB", mib(bytes));
             let run = |m: usize| match m {
                 0 => forward(),
                 1 => ops.iter().for_each(|op| ctx.replay(op).expect("replay")),
@@ -71,31 +66,27 @@ fn main() {
                 for k in 0..4 {
                     let m = (r + k) % 4;
                     gpu_warmup(dev, 5, || run(m));
-                    let d0 = ctx.work_stats().dispatches;
-                    let mut tot = Vec::with_capacity(calls);
+                    let (d0, mut tot) = (ctx.work_stats().dispatches, Vec::with_capacity(calls));
                     for _ in 0..calls {
                         let (e, s, w) = gpu_timed_call(dev, &ctx, || run(m));
                         let t = e + s + w;
-                        for (dst, val) in all[m].iter_mut().zip([e, s, w, t]) {
-                            dst.push(val);
-                        }
+                        all[m].iter_mut().zip([e, s, w, t]).for_each(|(dst, val)| dst.push(val));
                         tot.push(t);
                     }
                     dispatches[m] = (ctx.work_stats().dispatches - d0) / calls as u64;
                     per_round[m][1].push(gpu_throughput(dev, 0, 30, || run(m)));
                     per_round[m][0].push(pct(&mut tot, 0.5));
                 }
-                for m in 0..4 {
-                    line += &format!("  {} {:.3} / {:.3}", MODES[m], per_round[m][0][r], per_round[m][1][r]);
-                }
+                (0..4).for_each(|m| {
+                    line += &format!("  {} {:.3} / {:.3}", MODES[m], per_round[m][0][r], per_round[m][1][r])
+                });
                 println!("  round {r:>2} (sync call / pipelined ms):{line}");
             }
             println!("  dispatches per call: {dispatches:?}");
             for m in 0..4 {
                 let [e, s, w, t] = &mut all[m];
                 println!(
-                    "  {:<8} call p50 {:.3} p90 {:.3} p99 {:.3} | enc p50 {:.3} sub {:.3} wait {:.3} | \
-                     round medians {} | pipelined {}",
+                    "  {:<8} call p50 {:.3} p90 {:.3} p99 {:.3} | enc p50 {:.3} sub {:.3} wait {:.3} | round medians {} | pipelined {}",
                     MODES[m],
                     pct(t, 0.5),
                     pct(t, 0.9),

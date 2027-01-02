@@ -33,7 +33,7 @@ fn data() -> TrainData {
 }
 
 #[test]
-fn rectangular_batches_train_and_resume_to_the_same_bits() {
+fn rectangular_batches_train_resume_swarm_and_default_serde() {
     let t = assert_bit_exact_resume(cfg(), data(), "rect-resume", |t| {
         let shapes: Vec<_> = t.loader.epoch(1).map(|b| b.unwrap().shape).collect();
         assert_eq!(shapes.len(), 4);
@@ -41,27 +41,20 @@ fn rectangular_batches_train_and_resume_to_the_same_bits() {
         let ckpt = folo_nn::io::ModelFile::open(t.last_saved.as_ref().unwrap().0.clone()).unwrap();
         assert_eq!(ckpt.checkpoint().unwrap().train["rect_train"], true);
     });
-    let mut square =
-        Trainer::new(TrainConfig { rect_train: false, ..cfg() }, data(), TrainOptions::default()).unwrap();
+    let mut square = new_tr(TrainConfig { rect_train: false, ..cfg() }, data());
     square.run().unwrap();
     assert!(snap_bytes(t.detector(), "") != snap_bytes(square.detector(), ""));
-}
-
-#[test]
-fn a_local_swarm_trains_on_rectangles_from_one_ram_cache() {
-    let run = |cache| {
+    let run_swarm = |cache| {
         let opts = TrainOptions { cache, ..TrainOptions::default() };
-        let cfg = TrainConfig { epochs: 1, ..cfg() };
-        let mut swarm = LocalSwarmTrainer::new(cfg, vec![Device::Cpu; 2], data(), opts).unwrap();
+        let mut swarm =
+            LocalSwarmTrainer::new(TrainConfig { epochs: 1, ..cfg() }, vec![Device::Cpu; 2], data(), opts)
+                .unwrap();
         swarm.run().unwrap();
         snap_bytes(swarm.trainers[0].detector(), "")
     };
-    assert!(run(CacheMode::Ram) == run(CacheMode::None));
-}
-
-#[test]
-fn the_default_leaves_no_trace_in_the_config() {
+    assert!(run_swarm(CacheMode::Ram) == run_swarm(CacheMode::None));
     let json = serde_json::to_value(TrainConfig { rect_train: false, ..cfg() }).unwrap();
-    assert!(json.get("rect_train").is_none());
-    assert!(!serde_json::from_value::<TrainConfig>(json).unwrap().rect_train);
+    assert!(
+        json.get("rect_train").is_none() && !serde_json::from_value::<TrainConfig>(json).unwrap().rect_train
+    );
 }

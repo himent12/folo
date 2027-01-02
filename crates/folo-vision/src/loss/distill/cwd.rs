@@ -46,8 +46,7 @@ pub fn cwd_loss(
     );
     loss_error_if!(!(0.0..=MAX_GAIN).contains(&gain), "cwd_loss: gain must be in 0..={MAX_GAIN}, got {gain}");
     let dev = student_feats[0].device();
-    let mut batch: Option<usize> = None;
-    let mut dims = [[0usize; 4]; 3];
+    let (mut batch, mut dims) = (None, [[0usize; 4]; 3]);
     for l in 0..3 {
         let (sf, tf) = (&student_feats[l], &teacher_feats[l]);
         loss_error_if!(
@@ -79,11 +78,8 @@ pub fn cwd_loss(
         }
         batch = Some(sb);
         dims[l] = [sb, sc, sh, sw];
-    }
-
-    for l in 0..3 {
-        check_f32_or_f16(OP, &student_feats[l])?;
-        check_f32_or_f16(OP, &teacher_feats[l])?;
+        check_f32_or_f16(OP, sf)?;
+        check_f32_or_f16(OP, tf)?;
     }
     if gain == 0.0 {
         return zero_connected("cwd_zero", &[&student_feats[0], &student_feats[1], &student_feats[2]]);
@@ -92,39 +88,27 @@ pub fn cwd_loss(
         return folo_gpu::distill::cwd_loss(student_feats, teacher_feats, temp, gain);
     }
 
-    let s_f32 = [
-        as_f32_or_f16(OP, &student_feats[0])?,
-        as_f32_or_f16(OP, &student_feats[1])?,
-        as_f32_or_f16(OP, &student_feats[2])?,
-    ];
     let b = batch.expect("3 levels");
     let t2 = temp * temp;
     let mut level_sum: Option<Tensor> = None;
-
     for l in 0..3 {
         let [bl, c, h, w] = dims[l];
-        let hw = h * w;
-        let sf_flat = s_f32[l].contiguous()?.reshape([bl, c, hw])?;
-        let sf_scaled = if temp == 1.0 { sf_flat } else { sf_flat.div_scalar(temp)? };
-        let log_ps = sf_scaled.log_softmax(2)?;
-
+        let scale = |t: Tensor| -> Result<Tensor> {
+            let f = t.contiguous()?.reshape([bl, c, h * w])?;
+            if temp == 1.0 { Ok(f) } else { f.div_scalar(temp) }
+        };
+        let log_ps = scale(as_f32_or_f16(OP, &student_feats[l])?)?.log_softmax(2)?;
         let (pt, log_pt) = {
             let _g = no_grad();
-            let tf_flat =
-                as_f32_or_f16(OP, &teacher_feats[l])?.detach().contiguous()?.reshape([bl, c, hw])?;
-            let tf_scaled = if temp == 1.0 { tf_flat } else { tf_flat.div_scalar(temp)? };
-            let log_pt = tf_scaled.log_softmax(2)?;
-            let pt = log_pt.exp()?;
-            (pt, log_pt)
+            let log_pt = scale(as_f32_or_f16(OP, &teacher_feats[l])?.detach())?.log_softmax(2)?;
+            (log_pt.exp()?, log_pt)
         };
-
-        let kl_bc = pt.mul(&log_pt.sub(&log_ps)?)?.sum(2, false)?;
-        let kl_l = sum_fixed_order(&kl_bc)?.mul_scalar(t2 / (bl * c) as f32)?;
+        let kl_l = sum_fixed_order(&pt.mul(&log_pt.sub(&log_ps)?)?.sum(2, false)?)?
+            .mul_scalar(t2 / (bl * c) as f32)?;
         level_sum = Some(match level_sum {
             Some(prev) => prev.add(&kl_l)?,
             None => kl_l,
         });
     }
-
     level_sum.expect("3 levels").mul_scalar(gain * (b as f32) / 3.0)
 }

@@ -62,10 +62,9 @@ fn validate(
         b == 0 || c == 0 || h == 0 || w == 0,
         "{op}: shape [{b}, {c}, {h}, {w}] must be non-empty"
     );
-
-    check_f32_or_f16(op, pred)?;
-    check_f32_or_f16(op, target)?;
-    check_f32_or_f16(op, mask)?;
+    for t in [pred, target, mask] {
+        check_f32_or_f16(op, t)?;
+    }
     Ok([b, c, h, w])
 }
 
@@ -179,7 +178,6 @@ pub fn vfm_p5_cosine_loss(
 ) -> Result<Tensor> {
     vfm_projected_cosine_loss("vfm_p5_cosine_loss", student_p5, adapter, target, mask, gain)
 }
-
 /// Apply the training-only `1×1` P4 projection `adapter` to `student_p4` and evaluate [`vfm_cosine_loss`].
 pub fn vfm_p4_cosine_loss(
     student_p4: &Tensor,
@@ -190,7 +188,6 @@ pub fn vfm_p4_cosine_loss(
 ) -> Result<Tensor> {
     vfm_projected_cosine_loss("vfm_p4_cosine_loss", student_p4, adapter, target, mask, gain)
 }
-
 /// Apply the training-only `1×1` P3 projection `adapter` to `student_p3` and evaluate [`vfm_cosine_loss`].
 pub fn vfm_p3_cosine_loss(
     student_p3: &Tensor,

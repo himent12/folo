@@ -270,10 +270,10 @@ fn run_quant_conv_parts(
             out_dims = [n, oc_n, oh, ow];
             let rv = raw.to_vec::<f32>()?;
             let dst = sum.get_or_insert_with(|| vec![0.0; rv.len()]);
-            for (d_img, r_img) in dst.chunks_exact_mut(oc_n * oh * ow).zip(rv.chunks_exact(oc_n * oh * ow)) {
+            let plane = oh * ow;
+            for (di, ri) in dst.chunks_exact_mut(oc_n * plane).zip(rv.chunks_exact(oc_n * plane)) {
                 for (oc, &s) in sc.iter().enumerate().take(oc_n) {
-                    let range = oc * oh * ow..(oc + 1) * oh * ow;
-                    for (d, &r) in d_img[range.clone()].iter_mut().zip(&r_img[range]) {
+                    for (d, &r) in di[oc * plane..(oc + 1) * plane].iter_mut().zip(&ri[oc * plane..]) {
                         *d = r.round_ties_even().mul_add(s, *d);
                     }
                 }
@@ -282,9 +282,10 @@ fn run_quant_conv_parts(
         }
         let mut dst = sum.expect("at least one part");
         let [_, oc_n, oh, ow] = out_dims;
-        for d_img in dst.chunks_exact_mut(oc_n * oh * ow) {
+        let plane = oh * ow;
+        for di in dst.chunks_exact_mut(oc_n * plane) {
             for (oc, &b) in bias_v.iter().enumerate().take(oc_n) {
-                d_img[oc * oh * ow..(oc + 1) * oh * ow].iter_mut().for_each(|v| *v += b);
+                di[oc * plane..(oc + 1) * plane].iter_mut().for_each(|v| *v += b);
             }
         }
         (dst, out_dims)
@@ -293,11 +294,11 @@ fn run_quant_conv_parts(
         let (qw, sc) = quantized_folded_weight(&orig_w, o, c, taps, 0, &all_grids)?;
         let raw = Tensor::conv2d_act_cat(norm_parts, &qw, None, &p, None)?;
         let (n, oc_n, oh, ow) = raw.dims4()?;
-        let mut rv = raw.to_vec::<f32>()?;
-        for r_img in rv.chunks_exact_mut(oc_n * oh * ow) {
+        let (mut rv, plane) = (raw.to_vec::<f32>()?, oh * ow);
+        for ri in rv.chunks_exact_mut(oc_n * plane) {
             for oc in 0..oc_n {
                 let (s, b) = (sc[oc], bias_v[oc]);
-                r_img[oc * oh * ow..(oc + 1) * oh * ow]
+                ri[oc * plane..(oc + 1) * plane]
                     .iter_mut()
                     .for_each(|v| *v = v.round_ties_even().mul_add(s, b));
             }

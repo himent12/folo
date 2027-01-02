@@ -32,6 +32,10 @@ fn mul3(a: u64, b: u64, c: u64) -> u64 {
 fn add(a: u64, b: u64) -> u64 {
     a.saturating_add(b)
 }
+#[inline]
+fn sum(xs: &[u64]) -> u64 {
+    xs.iter().copied().fold(0, add)
+}
 fn pool_round(bytes: u64) -> u64 {
     mul(bytes, POOL_OVERHEAD_NUM).div_ceil(POOL_OVERHEAD_DEN)
 }
@@ -77,6 +81,27 @@ fn trainable_fixed_bytes(kind: OptimKind, params: u64, conv_weights: u64, bn_buf
     add(add(mul(params, 8), optimizer_state_bytes(kind, params, conv_weights)), mul(bn_buffers, 4))
 }
 
+fn loss_work_bytes(reg_max: usize, nc: usize, anchors: u64) -> (u64, u64, u64) {
+    let (box_b, cls_b) = (mul3(mul(4, reg_max as u64), anchors, 4), mul3(nc as u64, anchors, 4));
+    (box_b, cls_b, add(mul(add(box_b, cls_b), 3), mul(anchors, 32)))
+}
+
+fn sparse_sample_geo(n: u64, d_s: usize, heads: usize, l: u64) -> (u64, u64, u64, u64, u64) {
+    let sample_b = mul(mul(3 * (72 * d_s as u64 + 36), n), 4);
+    let sample_peak = mul(mul(36 * d_s as u64, n), 4);
+    if l > 0 {
+        (
+            sample_b,
+            sample_peak,
+            mul(mul3(n, n, 18), 4),
+            mul(mul3(n, n, (32 + 3 * heads) as u64), 4),
+            mul(mul3(n, n, 16u64.max(heads as u64)), 4),
+        )
+    } else {
+        (sample_b, sample_peak, 0, 0, 0)
+    }
+}
+
 pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<FootprintDetails> {
     req.validate()?;
     let mconf = match &req.model_config {
@@ -92,15 +117,14 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     }
     let (mut per_sample, mut max_single, mut max_fixed) =
         (st.per_sample_bytes, st.max_single_tensor, mul(st.max_weight_elems, 4));
-
+    let anchors = total_anchors(imgsz);
     if req.aux_head {
-        let (bb_ch, c_box, c_cls, reg_max, num_classes) = if mconf.is_v2() {
-            let v2_cfg = FoloV2Config::from_model_config(&mconf)?;
-            let s = ScalingV2::of(&v2_cfg);
-            ([s.ch(512), s.ch(512), s.ch(1024)], s.c_box, s.c_cls, v2_cfg.reg_max, v2_cfg.num_classes)
+        let (bb_ch, c_box, c_cls, reg_max, nc) = if mconf.is_v2() {
+            let v2 = FoloV2Config::from_model_config(&mconf)?;
+            let s = ScalingV2::of(&v2);
+            ([s.ch(512), s.ch(512), s.ch(1024)], s.c_box, s.c_cls, v2.reg_max, v2.num_classes)
         } else {
-            let s = Scaling::of(&mconf);
-            let reg_max = mconf.reg_max as usize;
+            let (s, reg_max) = (Scaling::of(&mconf), mconf.reg_max as usize);
             let [_, c_box] = Detect::box_widths(s.ch(256), reg_max, mconf.compact_box);
             let c_cls = Detect::cls_width(s.ch(256), mconf.num_classes, mconf.cls_channels);
             ([s.ch(512), s.ch(512), s.ch(1024)], c_box, c_cls, reg_max, mconf.num_classes)
@@ -112,11 +136,9 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
             aux_st.conv(cin, c_box, 3, 1, h);
             aux_st.conv2d_bias(c_box, 4 * reg_max, 1, h);
             aux_st.conv(cin, c_cls, 3, 1, h);
-            aux_st.conv2d_bias(c_cls, num_classes, 1, h);
+            aux_st.conv2d_bias(c_cls, nc, 1, h);
         }
-        let anchors = total_anchors(imgsz);
-        let (box_b, cls_b) = (mul3(mul(4, reg_max as u64), anchors, 4), mul3(num_classes as u64, anchors, 4));
-        let loss_work = add(mul(add(box_b, cls_b), 3), mul(anchors, 32));
+        let (box_b, cls_b, loss_work) = loss_work_bytes(reg_max, nc, anchors);
         fixed = add(
             fixed,
             trainable_fixed_bytes(req.optimizer, aux_st.params, aux_st.conv_weight_params, aux_st.bn_buffers),
@@ -126,56 +148,38 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         max_fixed = max_fixed.max(mul(aux_st.max_weight_elems, 4));
         st.convs.extend(aux_st.convs);
     }
-
     if (req.sparse_aux || req.sparse_cdn) && mconf.is_v2() && mconf.sparse_refine_k.unwrap_or(0) > 0 {
-        let v2_cfg = FoloV2Config::from_model_config(&mconf)?;
-        let d_q = crate::model::v2::default_sparse_dim(&v2_cfg.scale);
-        let d_s = d_q / 4;
-        let heads = crate::model::v2::default_sparse_heads(d_q);
-        let r4 = 4 * v2_cfg.reg_max;
-        let nc = v2_cfg.num_classes;
-        let has_iou = usize::from(v2_cfg.iou_head);
-        let l = v2_cfg.sparse_refine_layers as u64;
-        let anchors = total_anchors(imgsz);
+        let v2 = FoloV2Config::from_model_config(&mconf)?;
+        let d_q = crate::model::v2::default_sparse_dim(&v2.scale);
+        let (d_s, heads) = (d_q / 4, crate::model::v2::default_sparse_heads(d_q));
+        let (r4, nc, has_iou, l) =
+            (4 * v2.reg_max, v2.num_classes, usize::from(v2.iou_head), v2.sparse_refine_layers as u64);
         if req.sparse_aux && l >= 2 {
-            let k = (v2_cfg.sparse_refine_k as u64).min(anchors);
+            let k = (v2.sparse_refine_k as u64).min(anchors);
             let q_head_b = mul(mul(k, (2 * d_q + r4 + nc + has_iou) as u64), 4);
-            let (box_b, cls_b, iou_b) =
-                (mul3(r4 as u64, anchors, 4), mul3(nc as u64, anchors, 4), mul3(has_iou as u64, anchors, 4));
-            let loss_work = add(add(mul(add(box_b, cls_b), 3), mul(anchors, 32)), mul(iou_b, 2));
+            let (box_b, cls_b, base_loss) = loss_work_bytes(v2.reg_max, nc, anchors);
+            let loss_work = add(base_loss, mul(mul3(has_iou as u64, anchors, 4), 2));
             per_sample = add(per_sample, mul(add(q_head_b, loss_work), l - 1));
             max_single = max_single.max(box_b).max(cls_b);
         }
         if req.sparse_cdn {
-            let n_dn = crate::model::v2::SPARSE_CDN_MAX_QUERIES as u64;
-            let q_in = 3 * 9 * d_s + 7;
-            let iter_steps = if v2_cfg.sparse_refine_iter && l >= 2 { l - 1 } else { 0 };
-            let sample_once = mul(mul(3 * (72 * d_s as u64 + 36), n_dn), 4);
-            let sample_b = mul(sample_once, 1 + iter_steps);
-            let sup_layers = l.max(1);
-            let iter_linear_b = mul(iter_steps, mul(mul(n_dn, (q_in + 4 * d_q + 2 * r4 + 12) as u64), 4));
-            let linear_b = add(
-                mul(
-                    mul(
-                        n_dn,
-                        q_in as u64
-                            + mul(l, (10 * d_q) as u64)
-                            + mul(sup_layers, (2 * d_q + 3 * (r4 + nc + has_iou)) as u64),
-                    ),
-                    4,
-                ),
-                iter_linear_b,
-            );
-            let geo_b = if l > 0 {
-                mul(mul3(n_dn, n_dn, mul(1 + iter_steps, 18) + mul(l, (32 + 3 * heads) as u64)), 4)
-            } else {
-                0
-            };
-            let cdn_peak = mul(mul(36 * d_s as u64, n_dn), 4)
-                .max(mul3(4, n_dn, nc as u64))
-                .max(mul3(4, n_dn, r4 as u64))
-                .max(if l > 0 { mul(mul3(n_dn, n_dn, 16u64.max(heads as u64)), 4) } else { 0 });
-            per_sample = add(per_sample, add(add(sample_b, linear_b), geo_b));
+            let (n_dn, q_in) = (crate::model::v2::SPARSE_CDN_MAX_QUERIES as u64, 3 * 9 * d_s + 7);
+            let iter_steps = if v2.sparse_refine_iter && l >= 2 { l - 1 } else { 0 };
+            let (sample_once, sample_peak, pair_b, layer_geo_b, geo_peak) =
+                sparse_sample_geo(n_dn, d_s, heads, l);
+            let iter_lin = mul(iter_steps, mul3(n_dn, (q_in + 4 * d_q + 2 * r4 + 12) as u64, 4));
+            let lin_per = sum(&[
+                q_in as u64,
+                mul(l, (10 * d_q) as u64),
+                mul(l.max(1), (2 * d_q + 3 * (r4 + nc + has_iou)) as u64),
+            ]);
+            let linear_b = add(mul3(n_dn, lin_per, 4), iter_lin);
+            let geo_b = add(mul(pair_b, 1 + iter_steps), mul(layer_geo_b, l));
+            let cdn_peak = [sample_peak, mul3(4, n_dn, nc as u64), mul3(4, n_dn, r4 as u64), geo_peak]
+                .into_iter()
+                .max()
+                .unwrap();
+            per_sample = sum(&[per_sample, mul(sample_once, 1 + iter_steps), linear_b, geo_b]);
             max_single = max_single.max(cdn_peak);
         }
     }
@@ -264,11 +268,8 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         // squared differences and backward scratch at the largest sampled canvas.
         let side = (imgsz / 32) as u64;
         let n = mul(side, side);
-        let pairs = mul(n, n);
-        let student = mul(n, st.neck_channels[2] as u64);
-        let bank = mul(n, cv as u64);
-        let features = add(mul(student, 6), mul(bank, 4));
-        per_sample = add(per_sample, mul(add(features, mul(pairs, 6)), 4));
+        let (pairs, student, bank) = (mul(n, n), mul(n, st.neck_channels[2] as u64), mul(n, cv as u64));
+        per_sample = add(per_sample, mul(sum(&[mul(student, 6), mul(bank, 4), mul(pairs, 6)]), 4));
         max_single = max_single.max(mul(pairs.max(student).max(bank), 4));
     }
     let (fixed_bytes, eval) =
@@ -350,6 +351,9 @@ impl ModelStats {
         let elems = mul3(cout as u64, h as u64, h as u64);
         let out_b = mul(elems, self.elem());
         self.add_act(mul(elems, if self.amp { 8 } else { 12 }), out_b, out_b);
+    }
+    fn track_single(&mut self, c: usize, h: usize) {
+        self.max_single_tensor = self.max_single_tensor.max(self.sq_bytes(c, h));
     }
     fn add_cat(&mut self, c: usize, h: usize) {
         let b = self.sq_bytes(c, h);
@@ -522,9 +526,7 @@ impl ModelStats {
     fn finish_loss(&mut self, in_ch: usize, imgsz: usize, reg_max: usize, nc: usize, o2o: bool) {
         let in_b = mul(mul3(in_ch as u64, imgsz as u64, imgsz as u64), 4);
         self.add_act(in_b, in_b, in_b);
-        let anchors = total_anchors(imgsz);
-        let (box_b, cls_b) = (mul3(mul(4, reg_max as u64), anchors, 4), mul3(nc as u64, anchors, 4));
-        let work = add(mul(add(box_b, cls_b), 3), mul(anchors, 32));
+        let (box_b, cls_b, work) = loss_work_bytes(reg_max, nc, total_anchors(imgsz));
         self.per_sample_bytes = add(self.per_sample_bytes, mul(work, if o2o { 2 } else { 1 }));
         self.max_single_tensor = self.max_single_tensor.max(box_b).max(cls_b);
     }
@@ -629,14 +631,14 @@ fn analyze_folo_v2_model(
         st.hyper_context(c9, s.hyper_edges, cfg.spatial_pe, h32);
         (0..cfg.aifi_layers).for_each(|_| st.aifi_block(c9, h32));
     }
-    st.max_single_tensor = st.max_single_tensor.max(st.sq_bytes(c9 + c6, h16));
+    st.track_single(c9 + c6, h16);
     st.folo_block(c9 + c6, c13, s.neck_m, c13 / 2, h16);
     st.pw(4 * c1, c1, h8);
-    st.max_single_tensor = st.max_single_tensor.max(st.sq_bytes(c13 + c4 + c1, h8));
+    st.track_single(c13 + c4 + c1, h8);
     st.folo_block(c13 + c4 + c1, c16, s.out3_m, c16 / 2, h8);
     for (cd, cat_c, co, m, h) in [(c16, c16 + c13, c19, s.neck_m, h16), (c19, c19 + c9, c22, s.out5_m, h32)] {
         st.conv(cd, cd, 3, 1, h);
-        st.max_single_tensor = st.max_single_tensor.max(st.sq_bytes(cat_c, h));
+        st.track_single(cat_c, h);
         st.folo_block(cat_c, co, m, co / 2, h);
     }
     if cfg.fullpad {
@@ -659,42 +661,37 @@ fn analyze_folo_v2_model(
         st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, h);
     }
     if cfg.fdr_loops > 0 {
-        let r4 = 4 * cfg.reg_max;
-        let in_w = ((s.c_box + 8) * s.c_box) as u64;
-        let cls_w = if cfg.fdr_cls_ctx { (s.c_cls * s.c_box) as u64 } else { 0 };
-        let c_edge =
-            if cfg.fdr_edge_sample { crate::model::v2::LoopedFdrHead::edge_channels(s.c_box) } else { 0 };
-        let edge_in_w = (s.c_box * c_edge) as u64;
-        let edge_proj_w = (4 * c_edge * s.c_box) as u64;
-        let dw_w = (s.c_box * 9) as u64;
-        let bx_w = (s.c_box * r4) as u64;
-        let cl_w = (s.c_box * cfg.num_classes) as u64;
-        let iou_w = if cfg.iou_head { s.c_box as u64 } else { 0 };
-        let conv_w = in_w + cls_w + edge_in_w + edge_proj_w + dw_w + bx_w + cl_w + iou_w;
-        let biases = (2 * s.c_box + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64;
-        let film = (2 * cfg.fdr_loops * s.c_box) as u64;
-        st.add_params(
-            conv_w,
-            biases + film,
-            in_w.max(cls_w).max(edge_in_w).max(edge_proj_w).max(bx_w).max(cl_w),
-            0,
+        let (r4, c_edge) = (
+            4 * cfg.reg_max,
+            if cfg.fdr_edge_sample { crate::model::v2::LoopedFdrHead::edge_channels(s.c_box) } else { 0 },
         );
+        let (in_w, cls_w, edge_in_w, edge_proj_w, dw_w, bx_w, cl_w, iou_w) = (
+            ((s.c_box + 8) * s.c_box) as u64,
+            if cfg.fdr_cls_ctx { (s.c_cls * s.c_box) as u64 } else { 0 },
+            (s.c_box * c_edge) as u64,
+            (4 * c_edge * s.c_box) as u64,
+            (s.c_box * 9) as u64,
+            (s.c_box * r4) as u64,
+            (s.c_box * cfg.num_classes) as u64,
+            if cfg.iou_head { s.c_box as u64 } else { 0 },
+        );
+        let conv_w = in_w + cls_w + edge_in_w + edge_proj_w + dw_w + bx_w + cl_w + iou_w;
+        let extra =
+            ((2 + 2 * cfg.fdr_loops) * s.c_box + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64;
+        let max_w = [in_w, cls_w, edge_in_w, edge_proj_w, bx_w, cl_w].into_iter().max().unwrap();
+        st.add_params(conv_w, extra, max_w, 0);
         for &(_, h) in &levels {
-            // Retained F32 tensors per loop: softmax/log_softmax/safe_log_p (`3 * r4`), summary (`8`),
-            // and F32 FiLM intermediates (`2 * c_box`).
             let f32_loop = mul(mul3((3 * r4 + 8 + 2 * s.c_box) as u64, h as u64, h as u64), 4);
-            // Retained active-precision (F16 under AMP, F32 otherwise) conv/delta activations per loop.
             let edge_loop_ch = if cfg.fdr_edge_sample { 4 * c_edge + s.c_box } else { 0 };
             let act_loop = st.sq_bytes(
-                (s.c_box + 8) + 3 * s.c_box + edge_loop_ch + r4 + cfg.num_classes + usize::from(cfg.iou_head),
+                4 * s.c_box + 8 + edge_loop_ch + r4 + cfg.num_classes + usize::from(cfg.iou_head),
                 h,
             );
-            let per_loop = add(f32_loop, act_loop);
             let f32_single = mul(mul3(r4 as u64, h as u64, h as u64), 4);
             let eval_edge_ch = if cfg.fdr_edge_sample { 4 * c_edge } else { 0 };
             let eval_b = add(st.sq_bytes(s.c_box + 8 + eval_edge_ch, h), f32_single);
             st.add_act(
-                mul(per_loop, cfg.fdr_loops as u64),
+                mul(add(f32_loop, act_loop), cfg.fdr_loops as u64),
                 eval_b,
                 f32_single.max(st.sq_bytes(cfg.num_classes, h)).max(st.sq_bytes(eval_edge_ch, h)),
             );
@@ -710,79 +707,64 @@ fn analyze_folo_v2_model(
                 st.push_conv(s.c_box, c_edge, 1, 1, h);
                 st.push_conv(4 * c_edge, s.c_box, 1, 1, h);
             }
-            st.push_conv(s.c_box, s.c_box, 3, s.c_box, h);
-            st.push_conv(s.c_box, r4, 1, 1, h);
-            st.push_conv(s.c_box, cfg.num_classes, 1, 1, h);
+            for (ci, co, k, g) in
+                [(s.c_box, s.c_box, 3, s.c_box), (s.c_box, r4, 1, 1), (s.c_box, cfg.num_classes, 1, 1)]
+            {
+                st.push_conv(ci, co, k, g, h);
+            }
             if cfg.iou_head {
                 st.push_conv(s.c_box, 1, 1, 1, h);
             }
-            // A further loop runs the same layers again, except the two that prepare its inputs.
-            let loop_w = conv_w - cls_w - edge_in_w;
-            st.add_macs(mul(cfg.fdr_loops as u64 - 1, mul3(loop_w, h as u64, h as u64)));
+            st.add_macs(mul(cfg.fdr_loops as u64 - 1, mul3(conv_w - cls_w - edge_in_w, h as u64, h as u64)));
         }
     }
     if cfg.sparse_refine_k > 0 {
         let d_q = crate::model::v2::default_sparse_dim(&cfg.scale);
-        let d_s = d_q / 4;
-        let heads = crate::model::v2::default_sparse_heads(d_q);
-        let k = cfg.sparse_refine_k.min(h8 * h8 + h16 * h16 + h32 * h32) as u64;
-        let r4 = 4 * cfg.reg_max;
-        let q_in = 3 * 9 * d_s + 7;
+        let (d_s, heads, r4, iou) = (
+            d_q / 4,
+            crate::model::v2::default_sparse_heads(d_q),
+            4 * cfg.reg_max,
+            usize::from(cfg.iou_head),
+        );
+        let (k, q_in, l) = (
+            cfg.sparse_refine_k.min(h8 * h8 + h16 * h16 + h32 * h32) as u64,
+            3 * 9 * d_s + 7,
+            cfg.sparse_refine_layers as u64,
+        );
         let mut proj_act = 0u64;
         for (cin, h) in levels {
             st.conv2d_bias(cin, d_s, 1, h);
             proj_act = add(proj_act, st.sq_bytes(d_s, h));
         }
-        let lin_w = (q_in * d_q + d_q * r4 + d_q * cfg.num_classes + usize::from(cfg.iou_head) * d_q) as u64;
-        let lin_b = (d_q + 2 * d_q + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64;
-        let per_layer_w = (8 * d_q * d_q + 5 * 16 + 16 * heads) as u64;
-        let per_layer_b = (13 * d_q + 16) as u64;
-        let l = cfg.sparse_refine_layers as u64;
+        let lin_w = (q_in * d_q + d_q * (r4 + cfg.num_classes + iou)) as u64;
+        let lin_b = (3 * d_q + r4 + cfg.num_classes + iou) as u64;
+        let pair_w = (5 * 16 + 16 * heads) as u64;
+        let (per_layer_w, per_layer_b) = ((8 * d_q * d_q) as u64 + pair_w, (13 * d_q + 16) as u64);
         let iter_steps = if cfg.sparse_refine_iter && l >= 2 { l - 1 } else { 0 };
-        let iter_gammas = mul(iter_steps, d_q as u64);
         st.add_params(
             add(lin_w, mul(per_layer_w, l)),
-            add(add(lin_b, mul(per_layer_b, l)), iter_gammas),
+            sum(&[lin_b, mul(per_layer_b, l), mul(iter_steps, d_q as u64)]),
             (q_in * d_q).max(3 * d_q * d_q) as u64,
             0,
         );
-        // Linear layers of the `k` queries, and in each layer their attention and the bias of every pair of boxes.
-        let pair_w = (5 * 16 + 16 * heads) as u64;
         st.add_macs(mul(k, add(lin_w, mul((8 * d_q * d_q) as u64, l))));
         st.add_macs(mul(l, mul3(k, k, 2 * d_q as u64 + pair_w)));
         st.add_macs(mul3(iter_steps, k, (q_in * d_q + d_q * r4) as u64));
-        // 9-point bilinear sampling across 3 levels (gathered + bilinear weights + U32 indices).
-        let sample_b = mul(mul(3 * (72 * d_s as u64 + 36), k), 4);
-        let sample_peak = mul(mul(36 * d_s as u64, k), 4);
-        // Query projection, out_norm, residual heads, and per-layer attention/FFN (including SiLU input).
-        let q_base_b =
-            mul(mul(k, (q_in + 2 * d_q + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64), 4);
-        let layer_q_b = mul(mul(k, (10 * d_q) as u64), 4);
-        // Pairwise box relations and geometry-biased attention (strictly 0 when `sparse_refine_layers == 0`).
-        let (pair_b, layer_geo_b, geo_peak) = if l > 0 {
-            let pair_b = mul(mul3(k, k, 18), 4);
-            let layer_geo_b = mul(mul3(k, k, (32 + 3 * heads) as u64), 4);
-            let geo_peak = mul(mul3(k, k, 16u64.max(heads as u64)), 4);
-            (pair_b, layer_geo_b, geo_peak)
-        } else {
-            (0, 0, 0)
-        };
-        let iter_step_b = add(add(sample_b, pair_b), mul(mul(k, (q_in + 6 * d_q + 3 * r4 + 12) as u64), 4));
-        let iter_train_b = mul(iter_step_b, iter_steps);
-        let train_pass =
-            add(add(add(sample_b, q_base_b), add(pair_b, mul(add(layer_q_b, layer_geo_b), l))), iter_train_b);
-        let train_b = if cfg.has_o2o() {
-            // Training runs `sparse.refine` a second time for the O2O branch (including proj_p3/p4/p5).
-            add(mul(train_pass, 2), proj_act)
-        } else {
-            train_pass
-        };
-        let eval_b = add(
-            add(add(sample_peak, q_base_b), pair_b.max(layer_geo_b)),
-            if iter_steps > 0 { proj_act } else { 0 },
-        );
-        let single = sample_peak.max(q_base_b).max(geo_peak);
-        st.add_act(train_b, eval_b, single);
+        let (sample_b, sample_peak, pair_b, layer_geo_b, geo_peak) = sparse_sample_geo(k, d_s, heads, l);
+        let q_base_b = mul3(k, (q_in + 2 * d_q + r4 + cfg.num_classes + iou) as u64, 4);
+        let layer_q_b = mul3(k, (10 * d_q) as u64, 4);
+        let iter_step_b = sum(&[sample_b, pair_b, mul3(k, (q_in + 6 * d_q + 3 * r4 + 12) as u64, 4)]);
+        let train_pass = sum(&[
+            sample_b,
+            q_base_b,
+            pair_b,
+            mul(add(layer_q_b, layer_geo_b), l),
+            mul(iter_step_b, iter_steps),
+        ]);
+        let train_b = if cfg.has_o2o() { add(mul(train_pass, 2), proj_act) } else { train_pass };
+        let eval_b =
+            sum(&[sample_peak, q_base_b, pair_b.max(layer_geo_b), if iter_steps > 0 { proj_act } else { 0 }]);
+        st.add_act(train_b, eval_b, sample_peak.max(q_base_b).max(geo_peak));
     }
     if cfg.has_o2o() {
         for (cin, h) in levels {
@@ -840,7 +822,7 @@ fn analyze_folo_model(cfg: &ModelConfig, imgsz: usize, amp: bool, record_convs: 
         if let Some((di, do_)) = down {
             st.conv(di, do_, 3, 1, h);
         }
-        st.max_single_tensor = st.max_single_tensor.max(st.sq_bytes(cat_c, h));
+        st.track_single(cat_c, h);
         st.c3k2(cat_c, co, r2, s.c3k(c3k), 0.5, h);
     }
     let (reg_max, nc, o2o) = (cfg.reg_max as usize, cfg.num_classes, cfg.has_o2o());

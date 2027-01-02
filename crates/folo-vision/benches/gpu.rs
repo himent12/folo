@@ -1,6 +1,6 @@
-//! The FOLO detector on the GPU (docs/BENCHMARKS.md's FOLO columns). Run with
-//! `cargo bench -p folo-vision --bench gpu` (`FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`,
-//! `FOLO_BENCH_SECTIONS`, `FOLO_BENCH_TRAIN`, `FOLO_BENCH_CLIP=1`, `FOLO_BENCH_OPTIM=musgd`).
+//! The FOLO detector on the GPU (`cargo bench -p folo-vision --bench gpu`).
+//! Env: `FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`, `FOLO_BENCH_SECTIONS`, `FOLO_BENCH_TRAIN`,
+//! `FOLO_BENCH_CLIP=1`, `FOLO_BENCH_OPTIM=musgd`.
 
 mod common;
 
@@ -33,8 +33,7 @@ fn gpu_load() -> String {
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "n/a".into())
+        .map_or_else(|| "n/a".into(), |s| s.trim().to_string())
 }
 
 fn row(name: &str, s: &Stats, batch: usize) {
@@ -49,12 +48,10 @@ fn row(name: &str, s: &Stats, batch: usize) {
 
 fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool, sections: &str) {
     ctx.set_tensor_cores(tc);
-    let label = prec_label(prec, tc);
-    let model = gpu_fused_model(scale, dev, prec);
+    let (label, model) = (prec_label(prec, tc), gpu_fused_model(scale, dev, prec));
     model.set_forward_plans(true);
     println!("\nfolo-{scale} {label}: {} parameters (fused)", model.num_parameters());
-    let rng = &mut Rng::seed(0);
-    let _g = no_grad();
+    let (rng, _g) = (&mut Rng::seed(0), no_grad());
 
     if sections.contains("forward") {
         println!("  [gpu load before forward: {}]", gpu_load());
@@ -65,22 +62,17 @@ fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: 
             synchronize(dev).expect("sync");
             let w1 = ctx.work_stats();
             ctx.reset_peak_memory();
-            let base = ctx.pool_stats().live_bytes;
-            let iters = if batch == 1 { 100 } else { 30 };
-            let s = gpu_latency(dev, 25, LATENCY_WARM, iters, || {
-                drop(black_box(model.forward(&x).expect("forward")))
-            });
+            let (base, iters) = (ctx.pool_stats().live_bytes, if batch == 1 { 100 } else { 30 });
+            let fwd = || drop(black_box(model.forward(&x).expect("forward")));
+            let s = gpu_latency(dev, 25, LATENCY_WARM, iters, fwd);
             let peak = ctx.pool_stats().peak_live_bytes;
             row(&format!("forward b{batch} (fused, {label})"), &s, batch);
             let w2 = ctx.work_stats();
-            let t = gpu_throughput(dev, THROUGHPUT_WARMUP, iters, || {
-                drop(black_box(model.forward(&x).expect("forward")))
-            });
+            let t = gpu_throughput(dev, THROUGHPUT_WARMUP, iters, fwd);
             let w3 = ctx.work_stats();
             println!(
-                "    pipelined {:.2} ms/call = {:.0} img/s; {} dispatches, {} submissions, {:.1} new bind groups per \
-             call; peak {:.0} MiB (activations {:.0} MiB above weights + input)",
-                t,
+                "    pipelined {t:.2} ms/call = {:.0} img/s; {} dispatches, {} submissions, {:.1} new bind groups per \
+                 call; peak {:.0} MiB (activations {:.0} MiB above weights + input)",
                 batch as f64 * 1e3 / t,
                 w1.dispatches - w0.dispatches,
                 w1.submissions - w0.submissions,
@@ -99,13 +91,12 @@ fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: 
     assert_eq!(pred.precision(), prec);
     let (model, nms) = (pred.model(), folo_vision::nms::NmsConfig::default());
     type Shape = fn(usize) -> (u32, u32);
-    let sizes: [(usize, &str, Shape); 4] = [
-        (1, "", |_| (640, 640)),
+    for (batch, shape, wh) in [
+        (1, "", (|_| (640, 640)) as Shape),
         (16, "", |_| (640, 640)),
         (16, " 1280x720", |_| (1280, 720)),
         (16, " mixed", mixed_shape),
-    ];
-    for (batch, shape, wh) in sizes {
+    ] {
         let images: Vec<Image> = (0..batch)
             .map(|i| {
                 let (w, h) = wh(i);
@@ -126,7 +117,7 @@ fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: 
         let s = gpu_latency(dev, 10, LATENCY_WARM, iters, &mut run);
         row(&format!("predict b{batch}{shape} (e2e, {label})"), &s, batch);
         let t = gpu_throughput(dev, THROUGHPUT_WARMUP, iters, &mut run);
-        println!("    back to back {:.2} ms/call = {:.0} img/s", t, batch as f64 * 1e3 / t);
+        println!("    back to back {t:.2} ms/call = {:.0} img/s", batch as f64 * 1e3 / t);
         if !shape.is_empty() {
             continue;
         }
@@ -151,8 +142,7 @@ fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: 
         }
         let (a, b, c) = (stats_dur(pre), stats_dur(fwd), stats_dur(post));
         println!(
-            "    split (medians): upload + letterbox {:.2} ms, forward {:.2} ms, decode + download + NMS {:.2} ms; \
-             {dets} detections in the last call",
+            "    split (medians): upload + letterbox {:.2} ms, forward {:.2} ms, decode + download + NMS {:.2} ms; {dets} detections in the last call",
             a.median, b.median, c.median
         );
     }
@@ -160,9 +150,9 @@ fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: 
 
 fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
     let rng = &mut Rng::seed(1);
-    let label = if amp { "amp" } else { "f32" };
     let clip = if env_str("FOLO_BENCH_CLIP", "") == "1" { 10.0 } else { 0.0 };
-    let label = if clip > 0.0 { format!("{label}, clip {clip}") } else { label.to_string() };
+    let base_lbl = if amp { "amp" } else { "f32" };
+    let label = if clip > 0.0 { format!("{base_lbl}, clip {clip}") } else { base_lbl.into() };
     println!("\nfolo-{scale} training ({label})\n  [gpu load before train: {}]", gpu_load());
     let mut model = FoloModel::new(ModelConfig::new(scale, 80).expect("config")).expect("model");
     model.to_device(dev).expect("to_device");
@@ -181,8 +171,10 @@ fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
         .map(|_| ImageTargets {
             boxes: (0..8)
                 .map(|_| {
-                    let (cx, cy) = (rng.uniform(64.0, 576.0), rng.uniform(64.0, 576.0));
-                    let (w, h) = (rng.uniform(16.0, 128.0), rng.uniform(16.0, 128.0));
+                    let ((cx, cy), (w, h)) = (
+                        (rng.uniform(64.0, 576.0), rng.uniform(64.0, 576.0)),
+                        (rng.uniform(16.0, 128.0), rng.uniform(16.0, 128.0)),
+                    );
                     Xyxy::new(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
                 })
                 .collect(),
@@ -190,9 +182,8 @@ fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
             weights: None,
         })
         .collect();
-    let lcfg = LossConfig::default();
-    let profile: std::cell::RefCell<[Profile; 4]> = Default::default();
-    let reserved = std::cell::Cell::new(0u64);
+    let (lcfg, profile, reserved) =
+        (LossConfig::default(), std::cell::RefCell::<[Profile; 4]>::default(), std::cell::Cell::new(0u64));
     let mut step = |split: bool, host: bool| {
         let (mut phase, mut enc, mut mark) = (0, [Duration::ZERO; 4], Instant::now());
         let mut sync = |on: bool| {
@@ -258,16 +249,14 @@ fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
         (t0.elapsed(), [t1 - t0, t2 - t1, t3 - t2, t3.elapsed()], enc)
     };
     let w0 = ctx.work_stats();
-    for _ in 0..3 {
+    (0..3).for_each(|_| {
         step(false, false);
-    }
+    });
     let w1 = ctx.work_stats();
     ctx.reset_peak_memory();
     let misses = ctx.pool_stats().misses;
     let s = stats_dur((0..10).map(|_| step(false, false).0).collect());
-    let w2 = ctx.work_stats();
-    let misses = ctx.pool_stats().misses - misses;
-    let pool = ctx.pool_stats();
+    let (w2, pool) = (ctx.work_stats(), ctx.pool_stats());
     row(&format!("train step b16 ({label}, {optim})"), &s, 16);
     let mut split = |host: bool| {
         step(true, host);
@@ -282,15 +271,15 @@ fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
         "    split (medians, each phase synchronised): forward {f:.1} ms, loss {l:.1} ms, backward {b:.1} ms, \
          {} {o:.1} ms; {} dispatches, {} submissions, {:.0} new bind groups and {:.0} new buffers per step; \
          peak {:.0} MiB live, {:.0} MiB held by the pool (need {:.0} MiB), {:.0} MiB of device memory",
-        if amp { format!("unscale + check + {optim}") } else { optim.to_string() },
+        if amp { format!("unscale + check + {optim}") } else { optim.into() },
         (w1.dispatches - w0.dispatches) / 3,
         (w1.submissions - w0.submissions) / 3,
         (w2.bind_groups - w1.bind_groups) as f64 / 10.0,
-        misses as f64 / 10.0,
+        (pool.misses - misses) as f64 / 10.0,
         mib(pool.peak_live_bytes),
         mib(pool.peak_held_bytes),
         mib(pool.need_bytes),
-        mib(reserved.get())
+        mib(reserved.get()),
     );
     println!(
         "    host encode time of each phase (medians): forward {:.1} ms, loss {:.1} ms, backward {:.1} ms, step {:.1} ms",
@@ -302,11 +291,10 @@ fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
     }
     if ctx.profiling() {
         profile.take();
-        const STEPS: usize = 5;
-        for _ in 0..STEPS {
+        (0..5).for_each(|_| {
             step(true, false);
-        }
-        print_profile(&profile.borrow(), STEPS);
+        });
+        print_profile(&profile.borrow(), 5);
     }
     if amp {
         println!("    loss scale {} after {skipped} skipped steps", scaler.scale());
@@ -325,10 +313,10 @@ fn print_profile(profile: &[Profile; 4], steps: usize) {
             total * per,
             count / steps as u64
         );
-        let mut by_key: std::collections::HashMap<String, (u64, f64)> = Default::default();
+        let mut by_key: Profile = Default::default();
         for (label, &(n, ms)) in rows {
             let tag = label.split(' ').next().unwrap_or(label);
-            let key = label.rsplit_once('/').map_or_else(|| tag.to_string(), |(_, k)| format!("{tag}/{k}"));
+            let key = label.rsplit_once('/').map_or_else(|| tag.into(), |(_, k)| format!("{tag}/{k}"));
             let e = by_key.entry(key).or_default();
             *e = (e.0 + n, e.1 + ms);
         }
@@ -349,16 +337,17 @@ fn print_profile(profile: &[Profile; 4], steps: usize) {
 fn main() {
     let Some((dev, ctx)) = gpu_init("benchmark") else { return };
     gpu_banner("folo-vision GPU bench", &ctx);
-    let sections = env_str("FOLO_BENCH_SECTIONS", "forward,predict,train");
-    let train = env_list("FOLO_BENCH_TRAIN", "f32,amp");
-    let precisions = parse_precisions("f32,f16,f16tc");
-    let tc = ctx.tensor_cores();
+    let (sections, train, precisions, tc) = (
+        env_str("FOLO_BENCH_SECTIONS", "forward,predict,train"),
+        env_list("FOLO_BENCH_TRAIN", "f32,amp"),
+        parse_precisions("f32,f16,f16tc"),
+        ctx.tensor_cores(),
+    );
     for scale in env_list("FOLO_BENCH_SCALES", "n,s") {
         for &(_, prec, on) in &precisions {
-            if !gpu_prec_ready(dev, &ctx, &format!("\nfolo-{scale} "), prec, on) {
-                continue;
+            if gpu_prec_ready(dev, &ctx, &format!("\nfolo-{scale} "), prec, on) {
+                bench_infer(&scale, dev, &ctx, prec, on, &sections);
             }
-            bench_infer(&scale, dev, &ctx, prec, on, &sections);
         }
         ctx.set_tensor_cores(tc);
         if !sections.contains("train") {

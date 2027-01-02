@@ -20,7 +20,7 @@ fn t3_grad(v: Vec<f32>, s: [usize; 3]) -> Tensor {
 pub(super) fn boxes(data: &[f32]) -> Tensor {
     Tensor::from_slice(data, [data.len() / 4, 4]).unwrap()
 }
-fn img_t(boxes: &[[f32; 4]], labels: &[u32]) -> ImageTargets {
+pub(super) fn img_t(boxes: &[[f32; 4]], labels: &[u32]) -> ImageTargets {
     ImageTargets {
         boxes: boxes.iter().map(|&[x1, y1, x2, y2]| Xyxy::new(x1, y1, x2, y2)).collect(),
         labels: labels.to_vec(),
@@ -79,21 +79,16 @@ fn assert_fused_eq_comp_cls(
         loss_impl(bx, &c1, anchors, asg, cfg, true).unwrap(),
         loss_impl(bx, &c2, anchors, asg, cfg, false).unwrap(),
     );
-    if abs_loss_tol {
-        assert!((f.items.cls - c.items.cls).abs() < 1e-5, "{cfg:?}: {} vs {}", f.items.cls, c.items.cls);
-    } else {
-        assert!((f.items.cls - c.items.cls).abs() <= 1e-5 * (1.0 + c.items.cls.abs()), "{cfg:?}");
-    }
+    let tol = if abs_loss_tol { 1e-5 } else { 1e-5 * (1.0 + c.items.cls.abs()) };
+    assert!((f.items.cls - c.items.cls).abs() <= tol, "{cfg:?}: {} vs {}", f.items.cls, c.items.cls);
     let (gf, gc) = (grad_vec(&f.total, &c1), grad_vec(&c.total, &c2));
-    for (&x, &y) in gf.iter().zip(&gc) {
-        assert!(
-            x.is_finite() && y.is_finite() && (x - y).abs() <= atol + rtol * y.abs(),
-            "{cfg:?}: {x} vs {y}"
-        );
-    }
-    for &idx in &asg.ignore_cls {
-        assert_eq!((gf[idx], gc[idx]), (0.0, 0.0), "{cfg:?}: ignored grad[{idx}]");
-    }
+    assert!(
+        gf.iter()
+            .zip(&gc)
+            .all(|(&x, &y)| x.is_finite() && y.is_finite() && (x - y).abs() <= atol + rtol * y.abs()),
+        "{cfg:?}"
+    );
+    assert!(asg.ignore_cls.iter().all(|&i| (gf[i], gc[i]) == (0.0, 0.0)), "{cfg:?}");
 }
 
 #[test]
@@ -250,14 +245,11 @@ fn new_losses_finite_diff_and_edge_cases() {
     }
     let (bx4, cx1) = (t3_grad(b4, [1, 4 * r4, a]), Tensor::zeros([1, 1, a]).requires_grad_());
     let cfg_base = lc(|c| (c.box_gain, c.cls_gain, c.dfl_gain, c.reg_max) = (0.0, 0.0, 1.0, r4));
-    let g_base =
-        grad_vec(&loss_with_assignment(&bx4, &cx1, &anchors, &asg_ot, &cfg_base).unwrap().total, &bx4);
-    let g_ot = grad_vec(
-        &loss_with_assignment(&bx4, &cx1, &anchors, &asg_ot, &LossConfig { dfl_ot_weight: 1.0, ..cfg_base })
-            .unwrap()
-            .total,
-        &bx4,
-    );
+    let ot_grad = |w| {
+        let cfg = LossConfig { dfl_ot_weight: w, ..cfg_base };
+        grad_vec(&loss_with_assignment(&bx4, &cx1, &anchors, &asg_ot, &cfg).unwrap().total, &bx4)
+    };
+    let (g_base, g_ot) = (ot_grad(0.0), ot_grad(1.0));
     let want = [-5.0f32 / 6.0, -5.0 / 6.0, -1.0 / 3.0, 2.0];
     for s in 0..4 {
         let mut sum = 0.0f32;
@@ -277,13 +269,8 @@ fn new_losses_finite_diff_and_edge_cases() {
         (c.reg_max, c.box_loss, c.rpiou_kappa, c.rpiou_delta) = (2, BoxLossKind::Rpiou, 1e16, 0.1);
         (c.box_gain, c.cls_gain, c.dfl_gain) = (1.0, 0.0, 0.0);
     });
-    assert!(
-        loss_with_assignment(&bx2, &Tensor::zeros([1, 1, 1]), &a1, &asg1, &cfg_rpi)
-            .unwrap()
-            .total_value
-            .abs()
-            < 1e-6
-    );
+    let rpi_v = loss_with_assignment(&bx2, &Tensor::zeros([1, 1, 1]), &a1, &asg1, &cfg_rpi).unwrap();
+    assert!(rpi_v.total_value.abs() < 1e-6);
 
     let (b2x4, b1x4, b1x3, b4t) =
         (Tensor::zeros([2, 4]), Tensor::zeros([1, 4]), Tensor::zeros([1, 3]), Tensor::zeros([4]));
@@ -597,14 +584,14 @@ fn ignore_cls_fused_matches_composite_across_cls_losses() {
     let mut asg_mix =
         make_asg(b, nc, a, &[(0, 2, 0, 0.7), (1, 5, 2, 0.4)], vec![Xyxy::new(4.0, 4.0, 20.0, 20.0); 2]);
     asg_mix.ignore_cls = vec![1, a + 3, 2 * a + 3, nc * a + 4, (nc + 1) * a + 4];
-    let mut asg_empty_fg = BatchAssignment {
+    let asg_empty_fg = BatchAssignment {
         batch: b,
         num_anchors: a,
         num_classes: nc,
         inputs_finite: true,
+        ignore_cls: vec![0, a + 1, (nc + 2) * a + 7],
         ..Default::default()
     };
-    asg_empty_fg.ignore_cls = vec![0, a + 1, (nc + 2) * a + 7];
 
     for asg in [&asg_mix, &asg_empty_fg] {
         for cfg in [

@@ -30,7 +30,7 @@ impl Graph {
         }
         let (zero, one) = (self.i64_const(&[0], true), self.i64_const(&[1], true));
         let (two, four) = (self.i64_const(&[2], false), self.i64_const(&[4], false));
-        let half = self.f32_init("decode.half", &[], &[0.5]);
+        let half = self.f32_scalar("decode.half", 0.5);
         let (mut pts, mut strides_out) = (vec![], vec![]);
         for ((x, name), &s) in feats.iter().zip(LEVELS).zip(strides) {
             let p = format!("decode.{name}");
@@ -68,7 +68,7 @@ impl Graph {
 
     /// The DFL expectation of each side, `[B, 4, A]` in grid units and `F32`.
     pub(super) fn distances(&mut self, reg_max: usize, boxes: &str) -> String {
-        let box_in = self.cast_if_half("decode.box_f32", boxes, DataType::Float);
+        let box_in = self.cast_f32("decode.box_f32", boxes);
         let logits = self.reshape("decode.dfl_logits", &box_in, &[0, 4, reg_max as i64, -1]);
         let prob = self.softmax("decode.dfl_softmax", &logits, 2);
         let bins: Vec<f32> = (0..reg_max).map(|i| i as f32).collect();
@@ -96,9 +96,11 @@ impl Graph {
         let x2y2 = self.mul("decode.x2y2", &x2y2, &strides);
         let margin = cfg.dfl_margin;
         let (x1y1, x2y2) = if margin > 0 {
-            let half = self.f32_init("decode.margin.half", &[], &[0.5]);
-            let zero = self.f32_init("decode.margin.zero", &[], &[0.]);
-            let limit = self.f32_init("decode.margin.limit", &[], &[margin as f32]);
+            let (half, zero, limit) = (
+                self.f32_scalar("decode.margin.half", 0.5),
+                self.f32_scalar("decode.margin.zero", 0.),
+                self.f32_scalar("decode.margin.limit", margin as f32),
+            );
             let size = self.sub("decode.margin.size", &x2y2, &x1y1);
             let room = self.sub("decode.margin.room", &size, &half);
             let radius = self.mul("decode.margin.radius", &room, &half);

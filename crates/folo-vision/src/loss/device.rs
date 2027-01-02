@@ -26,55 +26,48 @@ fn gpu_targets(
     pseudo_weight_gamma: f32,
     pseudo_ignore_below: f32,
 ) -> Vec<GpuTargetTable<'_>> {
-    let active_w = pseudo_weight_gamma > 0.0 && targets.iter().any(|t| t.weights.is_some());
-    let active_ign = pseudo_ignore_below > 0.0 && targets.iter().any(|t| t.weights.is_some());
+    let has_w = targets.iter().any(|t| t.weights.is_some());
+    let (active_w, active_ign) = (pseudo_weight_gamma > 0.0 && has_w, pseudo_ignore_below > 0.0 && has_w);
     targets
         .iter()
         .map(|t| {
-            let split = active_ign
-                && t.weights
-                    .as_deref()
-                    .is_some_and(|ws| ws.iter().any(|&s| is_pseudo_ignore(s, pseudo_ignore_below)));
-            if split {
-                let ws = t.weights.as_deref().expect("checked");
+            let ws = t.weights.as_deref();
+            if active_ign
+                && let Some(ws) = ws
+                && ws.iter().any(|&s| is_pseudo_ignore(s, pseudo_ignore_below))
+            {
                 let (mut boxes, mut labels, mut weights, mut ignore_boxes, mut ignore_labels) =
                     (Vec::new(), Vec::new(), active_w.then(Vec::new), Vec::new(), Vec::new());
                 for ((b, &l), &s) in t.boxes.iter().zip(&t.labels).zip(ws) {
-                    let arr = [b.x1, b.y1, b.x2, b.y2];
                     if is_pseudo_ignore(s, pseudo_ignore_below) {
-                        ignore_boxes.push(arr);
+                        ignore_boxes.push(b.to_array());
                         ignore_labels.push(l);
                     } else {
-                        boxes.push(arr);
+                        boxes.push(b.to_array());
                         labels.push(l);
                         if let Some(w_out) = weights.as_mut() {
                             w_out.push(pseudo_gt_weight(s, pseudo_weight_gamma));
                         }
                     }
                 }
-                GpuTargetTable {
+                return GpuTargetTable {
                     boxes,
                     labels: std::borrow::Cow::Owned(labels),
                     weights,
                     ignore_boxes,
                     ignore_labels,
-                }
-            } else {
-                let boxes = t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect();
-                let weights = active_w
+                };
+            }
+            GpuTargetTable {
+                boxes: t.boxes.iter().map(|b| b.to_array()).collect(),
+                labels: std::borrow::Cow::Borrowed(&t.labels),
+                weights: active_w
                     .then(|| {
-                        t.weights
-                            .as_ref()
-                            .map(|ws| ws.iter().map(|&s| pseudo_gt_weight(s, pseudo_weight_gamma)).collect())
+                        ws.map(|ws| ws.iter().map(|&s| pseudo_gt_weight(s, pseudo_weight_gamma)).collect())
                     })
-                    .flatten();
-                GpuTargetTable {
-                    boxes,
-                    labels: std::borrow::Cow::Borrowed(&t.labels),
-                    weights,
-                    ignore_boxes: Vec::new(),
-                    ignore_labels: Vec::new(),
-                }
+                    .flatten(),
+                ignore_boxes: Vec::new(),
+                ignore_labels: Vec::new(),
             }
         })
         .collect()
@@ -334,15 +327,11 @@ pub(super) fn unpack_device_assignment(
     if let Some(dense) = dense {
         let ba = batch * num_anchors;
         for i in 0..batch {
-            let img_base = i * num_classes;
-            let cell_base = i * num_anchors;
+            let (img_base, cell_base) = (i * num_classes, i * num_anchors);
             for a in 0..num_anchors {
-                let cell = cell_base + a;
-                let code = dense[cell];
+                let (cell, code) = (cell_base + a, dense[cell_base + a]);
                 if code == u32::MAX {
-                    for c in 0..num_classes {
-                        out.ignore_cls.push((img_base + c) * num_anchors + a);
-                    }
+                    out.ignore_cls.extend((0..num_classes).map(|c| (img_base + c) * num_anchors + a));
                 } else if code > 0 && f32::from_bits(dense[ba + cell]) < 0.0 {
                     out.ignore_cls.push((img_base + (code - 1) as usize) * num_anchors + a);
                 }

@@ -605,32 +605,15 @@ pub fn batched_nms_with_kind(
     kind: NmsKind,
 ) -> Vec<(usize, f32)> {
     if !kind.is_soft() {
-        return batched_nms_inner(
-            boxes,
-            scores,
-            classes,
-            iou_thr,
-            max_det,
-            agnostic,
-            false,
-            kind == NmsKind::Diou,
-        )
-        .0
-        .into_iter()
-        .map(|i| (i, scores[i]))
-        .collect();
+        let diou = kind == NmsKind::Diou;
+        return batched_nms_inner(boxes, scores, classes, iou_thr, max_det, agnostic, false, diou)
+            .0
+            .into_iter()
+            .map(|i| (i, scores[i]))
+            .collect();
     }
-    super::soft::batched_soft_dispatch(
-        boxes,
-        scores,
-        classes,
-        iou_thr,
-        &|_| score_thr,
-        false,
-        max_det,
-        agnostic,
-        kind,
-    )
+    let thr = |_: u32| score_thr;
+    super::soft::batched_soft_dispatch(boxes, scores, classes, iou_thr, &thr, false, max_det, agnostic, kind)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -784,15 +767,9 @@ mod tests {
 
     #[test]
     fn capped_suppression_matches_full_order_including_tail_owners() {
-        // Equal scores straddle the cut. Sparse class IDs also exercise the
-        // stable-sort branch of bucketing. Each repeated box is owned by the
-        // first winner of its class at that location.
-        let n = 384;
-        let limit = 19;
+        let (n, limit) = (384, 19);
         let mut scores: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
-        scores[1] = f32::NAN;
-        scores[101] = f32::NEG_INFINITY;
-        scores[66] = -0.;
+        (scores[1], scores[101], scores[66]) = (f32::NAN, f32::NEG_INFINITY, -0.);
         let boxes: Vec<_> = (0..n)
             .map(|i| {
                 let x = (i % 47) as f32 * 8.;
@@ -809,11 +786,7 @@ mod tests {
                     let (mut expected, owner) = run(n, true);
                     expected.truncate(limit);
                     let mut owner = owner.unwrap();
-                    for o in &mut owner {
-                        if *o >= limit as u32 {
-                            *o = u32::MAX;
-                        }
-                    }
+                    owner.iter_mut().filter(|o| **o >= limit as u32).for_each(|o| *o = u32::MAX);
                     assert!(owner.contains(&u32::MAX));
                     assert!(owner.iter().filter(|&&o| o == (limit - 1) as u32).count() > 1);
                     assert_eq!(run(limit, false), (expected.clone(), None));
@@ -826,41 +799,29 @@ mod tests {
     #[test]
     fn crowded_prefix_continues_to_lower_scores() {
         let n = 256;
-        let mut boxes = vec![Xyxy::new(0., 0., 2., 2.); n];
-        let classes = vec![1; n];
-        let scores = vec![0.5; n];
+        let (mut boxes, classes, scores) = (vec![Xyxy::new(0., 0., 2., 2.); n], vec![1; n], vec![0.5; n]);
         for i in [220, 229, 240] {
-            let x = i as f32;
-            boxes[i] = Xyxy::new(x, 0., x + 4., 4.);
+            boxes[i] = Xyxy::new(i as f32, 0., i as f32 + 4., 4.);
         }
         for agnostic in [false, true] {
             let run = |owners| batched_nms_inner(&boxes, &scores, &classes, 0.5, 3, agnostic, owners, false);
             assert_eq!(run(false), (vec![0, 220, 229], None));
             let mut expected = vec![0; n];
-            expected[220] = 1;
-            expected[229] = 2;
-            expected[240] = u32::MAX;
+            (expected[220], expected[229], expected[240]) = (1, 2, u32::MAX);
             assert_eq!(run(true), (vec![0, 220, 229], Some(expected)));
         }
     }
 
     #[test]
     fn tail_owners_use_first_match_and_respect_absent_classes() {
-        // The first two boxes survive each other. Every other box would
-        // match both, but class 7 has no winner before the global cap.
         let mut boxes = vec![Xyxy::new(1., 0., 5., 4.); 128];
-        boxes[8] = Xyxy::new(0., 0., 4., 4.);
-        boxes[9] = Xyxy::new(2., 0., 6., 4.);
-        let mut classes = vec![2; boxes.len()];
-        classes[127] = 7;
-        let mut scores = vec![0.1; boxes.len()];
-        scores[8] = 0.8;
-        scores[9] = 0.9;
+        (boxes[8], boxes[9]) = (Xyxy::new(0., 0., 4., 4.), Xyxy::new(2., 0., 6., 4.));
+        let (mut classes, mut scores) = (vec![2; 128], vec![0.1; 128]);
+        (classes[127], scores[8], scores[9]) = (7, 0.8, 0.9);
         let (kept, owners) = batched_nms_inner(&boxes, &scores, &classes, 0.5, 2, false, true, false);
         assert_eq!(kept, [9, 8]);
-        let mut expected = vec![0; boxes.len()];
-        expected[8] = 1;
-        expected[127] = u32::MAX;
+        let mut expected = vec![0; 128];
+        (expected[8], expected[127]) = (1, u32::MAX);
         assert_eq!(owners.unwrap(), expected);
     }
 
@@ -891,9 +852,7 @@ mod tests {
         if std::is_x86_feature_detected!("avx2") {
             let arena = BoxArena::new(boxes.iter().copied());
             let soa = arena.view();
-            for (pivot, track_own) in
-                [(boxes[0], false), (boxes[0], true), (boxes[1], false), (boxes[1], true)]
-            {
+            for (pivot, own) in [(boxes[0], false), (boxes[0], true), (boxes[1], false), (boxes[1], true)] {
                 let (mut sup_s, mut sup_a) = (vec![false; boxes.len()], vec![false; boxes.len()]);
                 let (mut own_s, mut own_a) = (vec![u32::MAX; boxes.len()], vec![u32::MAX; boxes.len()]);
                 suppress_iou_scalar(
@@ -903,7 +862,7 @@ mod tests {
                     0.5,
                     7,
                     &mut sup_s,
-                    track_own.then_some(&mut own_s[..]),
+                    own.then_some(&mut own_s[..]),
                 );
                 unsafe {
                     suppress_iou_avx2(
@@ -913,7 +872,7 @@ mod tests {
                         0.5,
                         7,
                         &mut sup_a,
-                        track_own.then_some(&mut own_a[..]),
+                        own.then_some(&mut own_a[..]),
                     );
                 }
                 assert_eq!((sup_s, own_s), (sup_a, own_a));

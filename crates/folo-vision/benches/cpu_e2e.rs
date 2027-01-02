@@ -1,7 +1,6 @@
-//! CPU predictor end to end at batch 1 (docs/BENCHMARKS.md row 8). Run with
-//! `cargo bench -p folo-vision --bench cpu_e2e` (`FOLO_BENCH_ITERS`, `FOLO_BENCH_SCALE`, `FOLO_BENCH_BATCH`,
-//! `FOLO_BENCH_LAYERS=1`, `FOLO_BENCH_UNTRAINED=0`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N`).
-//! Set `FOLO_BENCH_EDGES=1` with trained weights and images to time single-pass edge refinement.
+//! CPU predictor end-to-end at batch 1 (`cargo bench -p folo-vision --bench cpu_e2e`).
+//! Env: `FOLO_BENCH_ITERS`, `FOLO_BENCH_SCALE`, `FOLO_BENCH_BATCH`, `FOLO_BENCH_LAYERS=1`,
+//! `FOLO_BENCH_UNTRAINED=0`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_EDGES=1`.
 
 mod common;
 
@@ -10,25 +9,25 @@ use std::time::{Duration, Instant};
 
 use common::{
     env, env_opt, env_str, env_weights_images, layer_times, load_images, median, mixed_shape, ms, resize_all,
-    stats_f64, synth_image, time_ms,
+    sebf_rank_cfg, stats_f64, synth_image, time_ms,
 };
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 use folo_data::Image;
 use folo_nn::Module;
 use folo_vision::Prediction;
-use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::{FoloModel, ModelConfig};
 use folo_vision::predict::{PredictConfig, Predictor};
 
 fn bench_batch(pred: &Predictor, label: &str, set: &[Image], iters: usize) {
     let st = time_ms(3, iters.div_ceil(4), || pred.predict_batch(set).expect("predict"));
+    let n = set.len() as f64 * 1e3;
     println!(
         "{label:<38} median {:>7.2} ms   min {:>7.2}   {:>6.1} img/s (best {:.1})",
         st.median,
         st.min,
-        set.len() as f64 * 1e3 / st.median,
-        set.len() as f64 * 1e3 / st.min,
+        n / st.median,
+        n / st.min
     );
 }
 
@@ -68,9 +67,8 @@ fn bench_single(
 }
 
 fn main() {
-    let iters: usize = env("FOLO_BENCH_ITERS", 100);
-    let scale = env_str("FOLO_BENCH_SCALE", "n");
-    let batch: usize = env("FOLO_BENCH_BATCH", 0);
+    let (iters, scale, batch): (usize, _, usize) =
+        (env("FOLO_BENCH_ITERS", 100), env_str("FOLO_BENCH_SCALE", "n"), env("FOLO_BENCH_BATCH", 0));
     let layers = env_opt::<String>("FOLO_BENCH_LAYERS").as_deref() == Some("1");
     println!(
         "folo-vision cpu_e2e bench, folo-{scale}, {} rayon threads, {iters} iters",
@@ -82,7 +80,6 @@ fn main() {
     {
         return trained(iters, batch);
     }
-
     let mut fwd = model();
     fwd.eval();
     fwd.fuse().expect("fuse");
@@ -106,15 +103,15 @@ fn main() {
         ("predict 1280x720 u8", synth_image(1280, 720, 2), false),
         ("predict 640x640 u8, 20 ms idle first", synth_image(640, 640, 1), true),
     ] {
-        for _ in 0..5 {
-            black_box(pred.predict(&img).expect("predict"));
-        }
+        (0..5).for_each(|_| drop(black_box(pred.predict(&img).expect("predict"))));
         bench_single(name, &[img], iters, idle, false, |x| pred.predict(x).expect("predict"));
     }
     type Shape = fn(usize) -> (u32, u32);
-    let sets: [(&str, Shape); 3] =
-        [("640x640", |_| (640, 640)), ("1280x720", |_| (1280, 720)), ("mixed", mixed_shape)];
-    for (shape, wh) in sets.into_iter().filter(|_| batch > 0) {
+    for (shape, wh) in
+        [("640x640", (|_| (640, 640)) as Shape), ("1280x720", |_| (1280, 720)), ("mixed", mixed_shape)]
+            .into_iter()
+            .filter(|_| batch > 0)
+    {
         let imgs: Vec<Image> = (0..batch)
             .map(|i| {
                 let (w, h) = wh(i);
@@ -127,9 +124,9 @@ fn main() {
 }
 
 fn trained(iters: usize, batch: usize) {
-    let Some((weights, dir)) = env_weights_images(
-        "trained rows skipped: set FOLO_BENCH_WEIGHTS (a .folo file) and FOLO_BENCH_IMAGES (an image folder)",
-    ) else {
+    let Some((weights, dir)) =
+        env_weights_images("trained rows skipped: set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES")
+    else {
         return;
     };
     let imgs = load_images(&dir, env("FOLO_BENCH_IMAGES_N", 16));
@@ -137,18 +134,9 @@ fn trained(iters: usize, batch: usize) {
     let mut pred = Predictor::open(&weights, PredictConfig::default()).expect("weights");
     println!("trained: {weights}, {} images from {dir}", imgs.len());
     if env_opt::<String>("FOLO_BENCH_EDGES").as_deref() == Some("1") {
-        pred.set_config(PredictConfig {
-            rect: false,
-            iou: 0.78,
-            fusion: BoxFusion::Sebf,
-            score: ScoreRule::DflRank,
-            ..PredictConfig::default()
-        })
-        .expect("edge config");
+        pred.set_config(sebf_rank_cfg(PredictConfig::default().conf)).expect("edge config");
         let run = |x: &Image| pred.predict_refined_edges(x).expect("predict with edge refinement");
-        for img in &imgs {
-            black_box(run(img));
-        }
+        imgs.iter().for_each(|img| drop(black_box(run(img))));
         return bench_single("trained 640x640 (refined edges)", &imgs, iters, false, true, run);
     }
     let hd = resize_all(&imgs, 1280, 720);
@@ -161,9 +149,7 @@ fn trained(iters: usize, batch: usize) {
         if clear {
             folo_core::cpu::clear_buffer_cache();
         }
-        for img in set.iter() {
-            black_box(pred.predict(img).expect("predict"));
-        }
+        set.iter().for_each(|img| drop(black_box(pred.predict(img).expect("predict"))));
         bench_single(name, set, iters, false, true, |x| pred.predict(x).expect("predict"));
     }
     for (shape, src) in [("640x640", &imgs), ("1280x720", &hd)].into_iter().filter(|_| batch > 0) {

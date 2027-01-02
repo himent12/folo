@@ -726,42 +726,32 @@ fn batched_validation_with_diagnostics_matches_batch_one() {
     );
 }
 
-fn batched_val_cfg(hflip: bool) -> ValConfig {
-    let cfg = val_cfg(64, 2, 2, 0.001, Some(12));
-    if hflip { cfg.with_tta_hflip(true) } else { cfg }
+macro_rules! batched_val_test {
+    ($name:ident, $hflip:expr, |$m:ident, $ds:ident, $cfg:ident| $body:expr) => {
+        #[test]
+        fn $name() {
+            let cfg = val_cfg(64, 2, 2, 0.001, Some(12));
+            let cfg = if $hflip { cfg.with_tta_hflip(true) } else { cfg };
+            batch_parity(4, &cfg, |$m, $ds, $cfg| $body);
+        }
+    };
 }
-
-#[test]
-fn batched_hflip_validation_matches_batch_one() {
-    batch_parity(4, &batched_val_cfg(true), |m, ds, cfg| {
-        let r = validate_detector(m, ds, cfg).unwrap();
-        (r.report, r.detections)
-    });
-}
-
-#[test]
-fn batched_edge_validation_matches_batch_one() {
-    batch_parity(4, &batched_val_cfg(false), |m, ds, cfg| {
-        let r = validate_refined_edges_detector(m, ds, cfg).unwrap();
-        (r.report, r.detections)
-    });
-}
-
-#[test]
-fn batched_adaptive_pyramid_validation_matches_batch_one() {
-    batch_parity(4, &batched_val_cfg(true), |m, ds, cfg| {
-        let (r, full) = validate_adaptive_pyramid_detector(m, ds, cfg, [32, 64, 96, 128]).unwrap();
-        (r.report, r.detections, full)
-    });
-}
-
-#[test]
-fn batched_adaptive_pair_validation_matches_batch_one() {
-    batch_parity(4, &batched_val_cfg(true), |m, ds, cfg| {
-        let (r, used) = validate_adaptive_pair_detector(m, ds, cfg, [32, 64, 96, 128]).unwrap();
-        (r.report, r.detections, used)
-    });
-}
+batched_val_test!(batched_hflip_validation_matches_batch_one, true, |m, ds, cfg| {
+    let r = validate_detector(m, ds, cfg).unwrap();
+    (r.report, r.detections)
+});
+batched_val_test!(batched_edge_validation_matches_batch_one, false, |m, ds, cfg| {
+    let r = validate_refined_edges_detector(m, ds, cfg).unwrap();
+    (r.report, r.detections)
+});
+batched_val_test!(batched_adaptive_pyramid_validation_matches_batch_one, true, |m, ds, cfg| {
+    let (r, full) = validate_adaptive_pyramid_detector(m, ds, cfg, [32, 64, 96, 128]).unwrap();
+    (r.report, r.detections, full)
+});
+batched_val_test!(batched_adaptive_pair_validation_matches_batch_one, true, |m, ds, cfg| {
+    let (r, used) = validate_adaptive_pair_detector(m, ds, cfg, [32, 64, 96, 128]).unwrap();
+    (r.report, r.detections, used)
+});
 
 #[test]
 fn post_rejects_a_batch_whose_lists_disagree() {

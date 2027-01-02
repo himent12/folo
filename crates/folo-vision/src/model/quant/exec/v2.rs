@@ -13,7 +13,7 @@ use super::{GridOwner, Int8, Int8Plan, QAct, QActRepr, QActU8, run_walk_with};
 #[cfg(target_arch = "x86_64")]
 use crate::model::attn_simd;
 use crate::model::attn_simd::with_stack_or_heap;
-use crate::model::quant::cache::{BoundaryGrids, PartKeyRef, load_qconv_view};
+use crate::model::quant::cache::{BoundaryGrids, PartKeyRef};
 use crate::model::quant::walk::{self, Exec};
 use crate::model::quant::{ConvView, VERSION_V2, int8_able_view, spd_stem_int8_able};
 use crate::model::v2::mhc::{f32_spatial_means, scale_f32_tensor};
@@ -162,28 +162,19 @@ impl<'a> Int8<'a> {
             if cfg.kernel == 1 && cfg.stride == 1 && cfg.padding == 0 {
                 let view = ConvView::from_cba(conv);
                 let pixel_bg = BoundaryGrids::pixel_12();
-                let allow_decouple = self.plan.cal.version >= VERSION_V2;
-                let step = self.conv_step.get();
-                self.conv_step.set(step + 1);
-                let pkey = [(&pixel_bg.grids, 0usize, 12usize)];
-                let uncached = if self.pool.borrow().conv_hit(step, view, &pkey, allow_decouple) {
-                    None
-                } else {
-                    let pk = [PartKeyRef {
-                        grids_arc: &pixel_bg.grids,
-                        grid_offset: 0,
-                        channels: 12,
-                        grids_hash: pixel_bg.hash,
-                        max_scale: pixel_bg.max_scale,
-                    }];
-                    let (qc, liveness) = load_qconv_view(view, &pk, allow_decouple)?;
-                    if let Some(live) = liveness {
-                        self.pool.borrow_mut().store_conv(step, view, &pkey, allow_decouple, live, qc);
-                        None
-                    } else {
-                        Some(qc)
-                    }
-                };
+                let pk = [PartKeyRef {
+                    grids_arc: &pixel_bg.grids,
+                    grid_offset: 0,
+                    channels: 12,
+                    grids_hash: pixel_bg.hash,
+                    max_scale: pixel_bg.max_scale,
+                }];
+                let (step, uncached) = self.resolve_step_conv(
+                    view,
+                    &[(&pixel_bg.grids, 0, 12)],
+                    &pk,
+                    self.plan.cal.version >= VERSION_V2,
+                )?;
                 return self.run_pooled_u8(n, o, oh * ow, bg, |data, grids| {
                     let pool = self.pool.borrow();
                     let qc: &q8::QConv = uncached.as_deref().unwrap_or_else(|| pool.conv_at(step));
@@ -490,8 +481,6 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// AVX2 `pack_rgb0_to_spd12_c4` and `space_to_depth2_c4` match scalar bit-for-bit across small, odd,
-    /// SIMD-aligned, and SIMD+tail widths.
     #[test]
     fn spd12_and_space_to_depth2_c4_match_scalar_bit_for_bit() {
         for &(n, h, w) in &[
@@ -507,42 +496,37 @@ mod tests {
         ] {
             let rgb0: Vec<u32> = (0..n * h * w)
                 .map(|i: usize| {
-                    let r = (i.wrapping_mul(37) % 251) as u32;
-                    let g = (i.wrapping_mul(73) % 251) as u32;
-                    let b = (i.wrapping_mul(113) % 251) as u32;
-                    r | (g << 8) | (b << 16)
+                    ((i.wrapping_mul(37) % 251) as u32)
+                        | (((i.wrapping_mul(73) % 251) as u32) << 8)
+                        | (((i.wrapping_mul(113) % 251) as u32) << 16)
                 })
                 .collect();
-            let (oh, ow) = (h / 2, w / 2);
+            let (oh, ow, hw) = (h / 2, w / 2, h * w);
             let ohw = oh * ow;
-            let mut got = vec![0u32; n * 3 * ohw];
+            let (mut got, mut want) = (vec![0u32; n * 3 * ohw], vec![0u32; n * 3 * ohw]);
             q8::pack_rgb0_to_spd12_c4(&rgb0, n, h, w, &mut got);
-
-            let mut want = vec![0u32; n * 3 * ohw];
             for img in 0..n {
-                let src = &rgb0[img * h * w..(img + 1) * h * w];
-                let dst = &mut want[img * 3 * ohw..(img + 1) * 3 * ohw];
-                let (g0, rest) = dst.split_at_mut(ohw);
+                let src = &rgb0[img * hw..(img + 1) * hw];
+                let (g0, rest) = want[img * 3 * ohw..(img + 1) * 3 * ohw].split_at_mut(ohw);
                 let (g1, g2) = rest.split_at_mut(ohw);
                 for oy in 0..oh {
                     for ox in 0..ow {
-                        let p_tl = src[(2 * oy) * w + 2 * ox];
-                        let p_tr = src[(2 * oy) * w + 2 * ox + 1];
-                        let p_bl = src[(2 * oy + 1) * w + 2 * ox];
-                        let p_br = src[(2 * oy + 1) * w + 2 * ox + 1];
+                        let [tl, tr, bl, br] = [
+                            src[2 * oy * w + 2 * ox],
+                            src[2 * oy * w + 2 * ox + 1],
+                            src[(2 * oy + 1) * w + 2 * ox],
+                            src[(2 * oy + 1) * w + 2 * ox + 1],
+                        ];
                         let idx = oy * ow + ox;
-                        g0[idx] = (p_tl & 0x00FF_FFFF) | (p_tr << 24);
-                        g1[idx] = ((p_tr >> 8) & 0x0000_FFFF) | (p_bl << 16);
-                        g2[idx] = ((p_bl >> 16) & 0x0000_00FF) | (p_br << 8);
+                        g0[idx] = (tl & 0x00FF_FFFF) | (tr << 24);
+                        g1[idx] = ((tr >> 8) & 0x0000_FFFF) | (bl << 16);
+                        g2[idx] = ((bl >> 16) & 0x0000_00FF) | (br << 8);
                     }
                 }
             }
-            assert_eq!(got, want, "pack_rgb0_to_spd12_c4 mismatch for ({n}, {h}, {w})");
+            assert_eq!(got, want, "pack_rgb0_to_spd12_c4 ({n}, {h}, {w})");
 
-            // Also test `space_to_depth2_c4` for c = 12 (3 C4 groups).
-            let c = 12usize;
-            let groups = c / 4;
-            let hw = h * w;
+            let (c, groups) = (12usize, 3usize);
             let src_c4: Vec<u32> =
                 (0..n * groups * hw).map(|i| (i as u32).wrapping_mul(2654435761) ^ 0xA55A_3C17).collect();
             let pool = Rc::new(RefCell::new(ScratchPool::default()));
@@ -552,29 +536,28 @@ mod tests {
                 [n, c, h, w],
                 GridOwner::Borrowed(BoundaryGrids::pixel_12()),
             );
-            let mut got_s2d = vec![0u32; n * 4 * groups * ohw];
-            {
-                let p = pool.borrow();
-                space_to_depth2_c4(&u, p.slice(u.buf.slot()), &mut got_s2d);
-            }
-            let mut want_s2d = vec![0u32; n * 4 * groups * ohw];
-            let part_words = groups * ohw;
+            let (mut got_s2d, mut want_s2d) =
+                (vec![0u32; n * 4 * groups * ohw], vec![0u32; n * 4 * groups * ohw]);
+            space_to_depth2_c4(&u, pool.borrow().slice(u.buf.slot()), &mut got_s2d);
+            let pw = groups * ohw;
             for img in 0..n {
-                let dst_img = &mut want_s2d[img * 4 * part_words..(img + 1) * 4 * part_words];
+                let dst = &mut want_s2d[img * 4 * pw..(img + 1) * 4 * pw];
                 for g in 0..groups {
                     let sp = &src_c4[img * groups * hw + g * hw..][..hw];
                     for oy in 0..oh {
                         for ox in 0..ow {
                             let idx = g * ohw + oy * ow + ox;
-                            dst_img[idx] = sp[(2 * oy) * w + 2 * ox];
-                            dst_img[part_words + idx] = sp[(2 * oy) * w + 2 * ox + 1];
-                            dst_img[2 * part_words + idx] = sp[(2 * oy + 1) * w + 2 * ox];
-                            dst_img[3 * part_words + idx] = sp[(2 * oy + 1) * w + 2 * ox + 1];
+                            (dst[idx], dst[pw + idx], dst[2 * pw + idx], dst[3 * pw + idx]) = (
+                                sp[2 * oy * w + 2 * ox],
+                                sp[2 * oy * w + 2 * ox + 1],
+                                sp[(2 * oy + 1) * w + 2 * ox],
+                                sp[(2 * oy + 1) * w + 2 * ox + 1],
+                            );
                         }
                     }
                 }
             }
-            assert_eq!(got_s2d, want_s2d, "space_to_depth2_c4 mismatch for ({n}, {c}, {h}, {w})");
+            assert_eq!(got_s2d, want_s2d, "space_to_depth2_c4 ({n}, {c}, {h}, {w})");
         }
     }
 }

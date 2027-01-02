@@ -121,15 +121,7 @@ fn load_edge_export_rank_table(
 #[test]
 fn edge_export_rank_table_validates_27_feature_iou_alpha_and_head() {
     let dir = folo_test_support::TestDir::new("edge-export-rank-table");
-    let table27 = LoadedRankTable::Iou(Box::new(crate::fusion::RankTable {
-        center: [0.0; 27],
-        gain: [1.0; 27],
-        bias: [0.0; 12],
-        output: [0.0; 12],
-        linear: [0.0; 27],
-        shift: 0.0,
-        input: [[0.0; 12]; 27],
-    }));
+    let table27 = LoadedRankTable::Iou(Box::new(crate::test_util::test_rank_table(0.0)));
     let path = dir.join("rank27.json");
     std::fs::write(&path, table27.to_json_string().unwrap()).unwrap();
     let p = path.to_str().unwrap();

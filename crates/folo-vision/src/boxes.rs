@@ -54,43 +54,36 @@ impl Xyxy {
     pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
         Self { x1, y1, x2, y2 }
     }
-
     /// From a `[x1, y1, x2, y2]` array.
     #[inline]
     pub const fn from_array(a: [f32; 4]) -> Self {
         Self::new(a[0], a[1], a[2], a[3])
     }
-
     /// As a `[x1, y1, x2, y2]` array.
     #[inline]
     pub const fn to_array(self) -> [f32; 4] {
         [self.x1, self.y1, self.x2, self.y2]
     }
-
     /// Width, clamped at zero for inverted boxes.
     #[inline]
     pub fn width(&self) -> f32 {
         (self.x2 - self.x1).max(0.0)
     }
-
     /// Height, clamped at zero for inverted boxes.
     #[inline]
     pub fn height(&self) -> f32 {
         (self.y2 - self.y1).max(0.0)
     }
-
     /// Area; zero for empty or inverted boxes.
     #[inline]
     pub fn area(&self) -> f32 {
         self.width() * self.height()
     }
-
     /// Centre point `(cx, cy)`.
     #[inline]
     pub fn center(&self) -> (f32, f32) {
         ((self.x1 + self.x2) * 0.5, (self.y1 + self.y2) * 0.5)
     }
-
     /// Convert to centre + size (preserves negative extents on inverted boxes).
     #[inline]
     pub fn to_cxcywh(self) -> Cxcywh {
@@ -101,7 +94,6 @@ impl Xyxy {
             h: self.y2 - self.y1,
         }
     }
-
     /// Clip to the image rectangle `[0, width] x [0, height]`.
     #[inline]
     pub fn clip(self, width: f32, height: f32) -> Self {
@@ -112,30 +104,25 @@ impl Xyxy {
             y2: self.y2.clamp(0.0, height),
         }
     }
-
     /// Multiply x coordinates by `sx` and y coordinates by `sy`.
     #[inline]
     pub fn scale(self, sx: f32, sy: f32) -> Self {
         Self { x1: self.x1 * sx, y1: self.y1 * sy, x2: self.x2 * sx, y2: self.y2 * sy }
     }
-
     /// Shift by `(dx, dy)`.
     #[inline]
     pub fn translate(self, dx: f32, dy: f32) -> Self {
         Self { x1: self.x1 + dx, y1: self.y1 + dy, x2: self.x2 + dx, y2: self.y2 + dy }
     }
-
     /// Whether all four coordinates are finite (neither `NaN` nor `±Inf`).
     #[inline]
     pub(crate) fn is_finite(&self) -> bool {
         self.x1.is_finite() && self.y1.is_finite() && self.x2.is_finite() && self.y2.is_finite()
     }
-
     #[inline]
     pub(crate) fn collapsed_f64(&self) -> (f64, f64, f64, f64) {
         (self.x1 as f64, self.y1 as f64, self.x2.max(self.x1) as f64, self.y2.max(self.y1) as f64)
     }
-
     /// Area of the intersection with `other` (zero when disjoint or non-finite).
     #[inline]
     pub fn intersection(&self, other: &Xyxy) -> f32 {
@@ -145,7 +132,6 @@ impl Xyxy {
         (self.x2.min(other.x2) - self.x1.max(other.x1)).max(0.0)
             * (self.y2.min(other.y2) - self.y1.max(other.y1)).max(0.0)
     }
-
     /// Whether the point lies strictly inside the box by more than `eps` on every side.
     #[inline]
     pub fn contains_point(&self, x: f32, y: f32, eps: f32) -> bool {
@@ -159,14 +145,12 @@ impl Cxcywh {
     pub const fn new(cx: f32, cy: f32, w: f32, h: f32) -> Self {
         Self { cx, cy, w, h }
     }
-
     /// Convert to corners.
     #[inline]
     pub fn to_xyxy(self) -> Xyxy {
         let (hw, hh) = (self.w * 0.5, self.h * 0.5);
         Xyxy { x1: self.cx - hw, y1: self.cy - hh, x2: self.cx + hw, y2: self.cy + hh }
     }
-
     /// Area; zero for negative sizes.
     #[inline]
     pub fn area(&self) -> f32 {
@@ -179,7 +163,6 @@ impl From<Cxcywh> for Xyxy {
         b.to_xyxy()
     }
 }
-
 impl From<Xyxy> for Cxcywh {
     fn from(b: Xyxy) -> Self {
         b.to_cxcywh()

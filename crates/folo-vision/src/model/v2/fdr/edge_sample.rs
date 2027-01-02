@@ -20,7 +20,7 @@ use super::super::{to_dtype_if_needed, to_f32};
 
 const PAR_ELEMS_THRESHOLD: usize = 32_768;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct EdgeTap {
     p0: usize,
     p1: usize,
@@ -74,7 +74,7 @@ fn cpu_fwd_bs(
     offset_scale: f32,
 ) {
     let hw = h * w;
-    let mut taps = vec![EdgeTap { p0: 0, p1: 0, w0: 0.0, w1: 0.0, in_bounds: false, is_nan: false }; w];
+    let mut taps = vec![EdgeTap::default(); w];
     for y in 0..h {
         let row = y * w;
         fill_row_taps(&mut taps, &off_bs[row..row + w], side, y, h, w, offset_scale);
@@ -134,7 +134,7 @@ fn cpu_bwd_batch(
 ) {
     let hw = h * w;
     let side_out = c_e * hw;
-    let mut taps = vec![EdgeTap { p0: 0, p1: 0, w0: 0.0, w1: 0.0, in_bounds: false, is_nan: false }; w];
+    let mut taps = vec![EdgeTap::default(); w];
     for side in 0..4 {
         let sign_scale = (if side < 2 { -1.0f32 } else { 1.0f32 }) * offset_scale;
         let off_side = &off_b[side * hw..(side + 1) * hw];
@@ -296,52 +296,40 @@ fn fdr_edge_sample_impl(
         let mut df_vec = if need_feat { vec![0.0f32; b * c_e * hw] } else { Vec::new() };
         let mut do_vec = if need_off { vec![0.0f32; b * c_off * hw] } else { Vec::new() };
 
-        let batch_feat = c_e * hw;
-        let batch_off = c_off * hw;
-        let batch_grad = 4 * c_e * hw;
+        let (batch_feat, batch_off, batch_grad) = (c_e * hw, c_off * hw, 4 * c_e * hw);
         f_f32.with_f32_slice(|fs| {
             o_f32.with_f32_slice(|os| {
                 g_f32.with_f32_slice(|gs| {
+                    let run_b = |bi: usize, dfc: Option<&mut [f32]>, doc: Option<&mut [f32]>| {
+                        cpu_bwd_batch(
+                            &fs[bi * batch_feat..(bi + 1) * batch_feat],
+                            &os[bi * batch_off..(bi + 1) * batch_off],
+                            &gs[bi * batch_grad..(bi + 1) * batch_grad],
+                            dfc,
+                            doc,
+                            [c_e, h, w],
+                            offset_scale,
+                        );
+                    };
                     if out_elems >= PAR_ELEMS_THRESHOLD && b > 1 {
-                        fn opt_chunks(
-                            buf: &mut [f32],
-                            need: bool,
-                            stride: usize,
-                            b: usize,
-                        ) -> Vec<Option<&mut [f32]>> {
+                        fn opt(buf: &mut [f32], need: bool, st: usize, b: usize) -> Vec<Option<&mut [f32]>> {
                             if need {
-                                buf.chunks_mut(stride).map(Some).collect()
+                                buf.chunks_mut(st).map(Some).collect()
                             } else {
                                 (0..b).map(|_| None).collect()
                             }
                         }
-                        let (df_chunks, do_chunks) = (
-                            opt_chunks(&mut df_vec, need_feat, batch_feat, b),
-                            opt_chunks(&mut do_vec, need_off, batch_off, b),
-                        );
-                        df_chunks.into_par_iter().zip(do_chunks).enumerate().for_each(|(bi, (dfc, doc))| {
-                            cpu_bwd_batch(
-                                &fs[bi * batch_feat..(bi + 1) * batch_feat],
-                                &os[bi * batch_off..(bi + 1) * batch_off],
-                                &gs[bi * batch_grad..(bi + 1) * batch_grad],
-                                dfc,
-                                doc,
-                                [c_e, h, w],
-                                offset_scale,
-                            );
-                        });
+                        opt(&mut df_vec, need_feat, batch_feat, b)
+                            .into_par_iter()
+                            .zip(opt(&mut do_vec, need_off, batch_off, b))
+                            .enumerate()
+                            .for_each(|(bi, (dfc, doc))| run_b(bi, dfc, doc));
                     } else {
                         for bi in 0..b {
-                            let dfc = need_feat.then(|| &mut df_vec[bi * batch_feat..(bi + 1) * batch_feat]);
-                            let doc = need_off.then(|| &mut do_vec[bi * batch_off..(bi + 1) * batch_off]);
-                            cpu_bwd_batch(
-                                &fs[bi * batch_feat..(bi + 1) * batch_feat],
-                                &os[bi * batch_off..(bi + 1) * batch_off],
-                                &gs[bi * batch_grad..(bi + 1) * batch_grad],
-                                dfc,
-                                doc,
-                                [c_e, h, w],
-                                offset_scale,
+                            run_b(
+                                bi,
+                                need_feat.then(|| &mut df_vec[bi * batch_feat..(bi + 1) * batch_feat]),
+                                need_off.then(|| &mut do_vec[bi * batch_off..(bi + 1) * batch_off]),
                             );
                         }
                     }
@@ -513,7 +501,6 @@ mod tests {
 
     #[test]
     fn looped_fdr_edge_sample_zero_init_budget_rng_and_grad_check() {
-        // 1. Parameter budget and same-seed base+cls_ctx RNG preservation.
         let base = LoopedFdrHead::new_with_cls_ctx(
             32,
             64,
@@ -538,7 +525,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!((edge.c_edge, edge.num_parameters() - base.num_parameters()), (8, 1_280));
-        // Base + cls_proj weights must be bit-identical on the same seed.
         assert_eq!(f32v(&edge.in_proj.weight), f32v(&base.in_proj.weight));
         assert_eq!(f32v(&edge.dw_conv.weight), f32v(&base.dw_conv.weight));
         assert_eq!(
@@ -561,7 +547,6 @@ mod tests {
         .unwrap();
         assert_eq!((edge_l.c_edge, edge_l.num_parameters() - base_l.num_parameters()), (16, 5_120));
 
-        // 2. Step-0 exact identity (edge_proj is zero-initialized).
         let mut rng = Rng::seed(43);
         let [feat, feat_cls, bx0, cx0, ix0] = [(32, 1.0), (64, 1.0), (64, 2.0), (80, 2.0), (1, 1.0)]
             .map(|(c, lim)| Tensor::rand_uniform([2, c, 5, 6], -lim, lim, &mut rng));
@@ -581,7 +566,7 @@ mod tests {
             (f32v(&bx_e), f32v(&cx_e), f32v(&ix_e.unwrap())),
             (f32v(&bx_b), f32v(&cx_b), f32v(&ix_b.unwrap()))
         );
-        // Also exact identity even after base delta weights are randomized, as long as edge_proj stays 0.
+
         randomize_fdr(&base, 0.2, 0.3, 0.15, &mut Rng::seed(44));
         randomize_fdr(&edge, 0.2, 0.3, 0.15, &mut Rng::seed(44));
         folo_nn::init::constant_(&edge.edge_proj.as_ref().unwrap().weight, 0.0).unwrap();
@@ -592,19 +577,18 @@ mod tests {
             assert_tensors_close(e, b, 1e-6, &format!("zero edge_proj {nm} identity"));
         }
 
-        // 3. End-to-end LoopedFdrHead finite-difference grad check with fdr_edge_sample = true (2 loops).
         check_fdr_grad_and_backward(true, 4, 47, 49, 0.25, 0.35);
 
-        // 4. GPU F32 & F16-AMP end-to-end LoopedFdrHead parity with fdr_edge_sample = true.
         let Some((dev, ctx)) = test_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 6 {
             return;
         }
-        let mut modes = vec![("F32", false, 5e-4, 1e-3)];
-        if ctx.caps().shader_f16 {
-            modes.push(("F16-AMP", true, 3e-2, 6e-2));
-        }
-        for (tag, amp, fwd_tol, bwd_tol) in modes {
+        let modes: &[(&str, bool, f32, f32)] = if ctx.caps().shader_f16 {
+            &[("F32", false, 5e-4, 1e-3), ("F16-AMP", true, 3e-2, 6e-2)]
+        } else {
+            &[("F32", false, 5e-4, 1e-3)]
+        };
+        for &(tag, amp, fwd_tol, bwd_tol) in modes {
             let mk_fdr = || {
                 let h = LoopedFdrHead::new_with_options(
                     16,
@@ -624,15 +608,14 @@ mod tests {
             let (fdr_cpu, mut fdr_gpu) = (mk_fdr(), mk_fdr());
             fdr_gpu.to_device(dev).unwrap();
             let mut rng = Rng::seed(7735);
-            let (b, h, w) = (2usize, 6usize, 7usize);
-            let ins_cpu: [Tensor; 5] = [16, 12, 64, 5, 1]
-                .map(|c| Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, &mut rng).detach().requires_grad_());
+            let ins_cpu = [16, 12, 64, 5, 1]
+                .map(|c| Tensor::rand_uniform([2, c, 6, 7], -1.0, 1.0, &mut rng).detach().requires_grad_());
             let to_gpu = |t: &Tensor| {
                 let d = t.to_device(dev).unwrap();
                 if amp { d.to_dtype(DType::F16).unwrap() } else { d }
             };
-            let ins_gpu: [Tensor; 5] = ins_cpu.each_ref().map(|t| to_gpu(t).detach().requires_grad_());
-            let ws_cpu = [64, 5, 1].map(|c| Tensor::randn([b, c, h, w], 0.0, 0.3, &mut rng));
+            let ins_gpu = ins_cpu.each_ref().map(|t| to_gpu(t).detach().requires_grad_());
+            let ws_cpu = [64, 5, 1].map(|c| Tensor::randn([2, c, 6, 7], 0.0, 0.3, &mut rng));
             let ws_gpu = ws_cpu.each_ref().map(to_gpu);
             let run_fdr = |head: &LoopedFdrHead, ins: &[Tensor; 5], ws: &[Tensor; 3]| {
                 let (bx, cx, ix, _) = head
@@ -658,11 +641,11 @@ mod tests {
                     .unwrap();
                 ([bx, cx, ix], g)
             };
-            let (out_c, gc) = run_fdr(&fdr_cpu, &ins_cpu, &ws_cpu);
-            let (out_g, gg) = with_autocast(amp, || run_fdr(&fdr_gpu, &ins_gpu, &ws_gpu));
-            for (name, g, c) in
-                ["box", "cls", "iou"].into_iter().zip(&out_g).zip(&out_c).map(|((n, g), c)| (n, g, c))
-            {
+            let ((out_c, gc), (out_g, gg)) = (
+                run_fdr(&fdr_cpu, &ins_cpu, &ws_cpu),
+                with_autocast(amp, || run_fdr(&fdr_gpu, &ins_gpu, &ws_gpu)),
+            );
+            for ((name, g), c) in ["box", "cls", "iou"].into_iter().zip(&out_g).zip(&out_c) {
                 assert_tensors_close(g, c, fwd_tol, &format!("{tag} fdr_edge {name}"));
             }
             for ((name, pc), (_, pg)) in

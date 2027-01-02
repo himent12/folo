@@ -111,13 +111,8 @@ impl<'a> SiteEvalCfg<'a> {
                         };
                         let point = [(j % w) as f32 + 0.5, (j / w) as f32 + 0.5];
                         let (bbox, p, bp, ent) = dfl_box(bins, |r| rg[r * hw + j], point, st, self.wants);
-                        ic.push_cand(
-                            Candidate { anchor: (offset + j) as u32, class, score, bbox },
-                            p,
-                            bp,
-                            ent,
-                            st,
-                        );
+                        let cand = Candidate { anchor: (offset + j) as u32, class, score, bbox };
+                        ic.push_cand(cand, p, bp, ent, st);
                     }
                     ic
                 })
@@ -282,13 +277,17 @@ impl FoloV2Model {
             Ok(per_img)
         };
 
+        let step0_h = |feat_box: &Tensor, bx0: &Tensor, feat_cls: Option<&Tensor>| -> Result<Tensor> {
+            let cls_ctx = fdr.project_cls_ctx(feat_cls)?;
+            let edge_feat = fdr.project_edge_feat(feat_box)?;
+            fdr.step_hidden_with_ctx(0, feat_box, bx0, cls_ctx.as_ref(), edge_feat.as_ref())
+        };
         let want_cls_ctx = fdr.cls_proj.is_some();
         let boxed = if o2o {
             let found = par3(|l| {
                 let (cls, feat_cls) =
                     self.head.forward_cls_level_opt_feat(l, &feats[l], true, want_cls_ctx)?;
-                let per_img = extract_and_filter(&cls, l)?;
-                Ok((cls, feat_cls, per_img))
+                Ok((cls.clone(), feat_cls, extract_and_filter(&cls, l)?))
             })?;
             if found.iter().all(|(_, _, lv)| lv.iter().all(Vec::is_empty)) {
                 return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
@@ -298,9 +297,7 @@ impl FoloV2Model {
                     return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
                 }
                 let (bx0, feat_box) = self.head.levels[l].box_branch.forward_box_only_with_feat(&feats[l])?;
-                let cls_ctx = fdr.project_cls_ctx(found[l].1.as_ref())?;
-                let edge_feat = fdr.project_edge_feat(&feat_box)?;
-                let h = fdr.step_hidden_with_ctx(0, &feat_box, &bx0, cls_ctx.as_ref(), edge_feat.as_ref())?;
+                let h = step0_h(&feat_box, &bx0, found[l].1.as_ref())?;
                 self.eval_fdr1_sites_level_cpu(
                     fdr,
                     l,
@@ -321,9 +318,7 @@ impl FoloV2Model {
             let (box_res, cls_res) = (box_res?, cls_res?);
             par3(|l| {
                 let ((bx0, feat_box), (cx0, feat_cls)) = (&box_res[l], &cls_res[l]);
-                let cls_ctx = fdr.project_cls_ctx(feat_cls.as_ref())?;
-                let edge_feat = fdr.project_edge_feat(feat_box)?;
-                let h = fdr.step_hidden_with_ctx(0, feat_box, bx0, cls_ctx.as_ref(), edge_feat.as_ref())?;
+                let h = step0_h(feat_box, bx0, feat_cls.as_ref())?;
                 let cx1 = LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, cx0)?;
                 let need = extract_and_filter(&cx1, l)?;
                 if need.iter().all(Vec::is_empty) {
@@ -349,13 +344,9 @@ impl FoloV2Model {
         cfg: SiteEvalCfg<'_>,
     ) -> Result<Vec<ImageCandidates>> {
         let (b, c_box, h_dim, w_dim) = feat_box.dims4()?;
-        let hw = h_dim * w_dim;
-        let nc = self.head.num_classes;
-        let rm = self.head.reg_max;
-        let ch_box = 4 * rm;
-        let lv = &self.head.levels[l];
-        let st = lv.stride as f32;
-        let has_iou = self.head.has_iou_head;
+        let (hw, nc, rm, lv) =
+            (h_dim * w_dim, self.head.num_classes, self.head.reg_max, &self.head.levels[l]);
+        let (ch_box, st, has_iou) = (4 * rm, lv.stride as f32, self.head.has_iou_head);
         let iou_conv = has_iou.then(|| require_iou_out(lv, l)).transpose()?;
         let can_sparse = super::is_plain_1x1(&fdr.box_delta, Some(c_box), ch_box)
             && iou_conv.is_none_or(|c| super::is_plain_1x1(c, Some(c_box), 1))
@@ -363,10 +354,8 @@ impl FoloV2Model {
         if !can_sparse {
             let check_4d = |t: &Tensor, want: [usize; 4], name: &str| -> Result<()> {
                 if t.dims() != want {
-                    return Err(Error::Invalid(format!(
-                        "FoloV2Model: level {l} {name} expected shape {want:?}, got {:?}",
-                        t.dims()
-                    )));
+                    let msg = format!("FoloV2Model: level {l} {name} expected {want:?}, got {:?}", t.dims());
+                    return Err(Error::Invalid(msg));
                 }
                 Ok(())
             };
@@ -402,19 +391,17 @@ impl FoloV2Model {
         };
         let iou_wb = iou_conv.map(conv_wb).transpose()?;
         let iou_dwb = has_iou.then(|| fdr.iou_delta.as_ref().map(conv_wb).transpose()).transpose()?.flatten();
-
         let per_cls = nc * hw;
-        let res = feat_box.with_f32_slice(|fs| {
+        Ok(feat_box.with_f32_slice(|fs| {
             bx0.with_f32_slice(|bs0| {
                 h.with_f32_slice(|hs| {
                     cls.with_f32_slice(|cs| {
                         bw_box.with_slice(|wb| {
                             BorrowedF32::with_opt_slice(bb_box.as_ref(), |bb| {
                                 let mut delta = BoxDelta::new(wb, bb);
-                                let mut h_px = vec![0.0f32; c_box];
+                                let (mut h_px, mut bx1_px) = (vec![0.0f32; c_box], vec![0.0f32; ch_box]);
                                 let mut f_px = if has_iou { vec![0.0f32; c_box] } else { Vec::new() };
-                                let mut bx1_px = vec![0.0f32; ch_box];
-                                let out: Vec<ImageCandidates> = need
+                                Ok(need
                                     .iter()
                                     .enumerate()
                                     .map(|(i, v)| {
@@ -454,31 +441,24 @@ impl FoloV2Model {
                                                 let pt = [(j % w_dim) as f32 + 0.5, (j / w_dim) as f32 + 0.5];
                                                 let (bbox, p, bp, ent) =
                                                     dfl_box(bins, |r| bx1_px[r], pt, st, cfg.wants);
-                                                ic.push_cand(
-                                                    Candidate {
-                                                        anchor: (offset + j) as u32,
-                                                        class,
-                                                        score,
-                                                        bbox,
-                                                    },
-                                                    p,
-                                                    bp,
-                                                    ent,
-                                                    st,
-                                                );
+                                                let cand = Candidate {
+                                                    anchor: (offset + j) as u32,
+                                                    class,
+                                                    score,
+                                                    bbox,
+                                                };
+                                                ic.push_cand(cand, p, bp, ent, st);
                                             }
                                             ic
                                         })
                                     })
-                                    .collect();
-                                Ok(out)
+                                    .collect())
                             })
                         })
                     })
                 })
             })
-        })?????;
-        Ok(res)
+        })?????)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -567,26 +547,18 @@ mod tests {
         folo_core::cpu::poison_uninit(true);
         let x_cpu = Tensor::rand_uniform([2, 3, 128, 128], 0.0, 1.0, &mut Rng::seed(808));
         let per_cls = BTreeMap::from([(0u32, 0.20f32), (2, 0.35)]);
+        let nms_base = NmsConfig { conf: 0.25, iou: 0.7, max_det: 100, ..NmsConfig::default() };
         let configs = [
-            NmsConfig { conf: 0.25, iou: 0.7, max_det: 100, ..NmsConfig::default() },
-            NmsConfig { conf: 0.40, iou: 0.7, max_det: 100, conf_inclusive: true, ..NmsConfig::default() },
-            NmsConfig { conf: 0.001, iou: 0.7, max_det: 300, ..NmsConfig::default() },
+            nms_base.clone(),
+            NmsConfig { conf: 0.40, conf_inclusive: true, ..nms_base.clone() },
+            NmsConfig { conf: 0.001, max_det: 300, ..nms_base.clone() },
             NmsConfig {
                 conf: 0.30,
-                iou: 0.7,
-                max_det: 100,
                 per_class_conf: Some(per_cls),
                 classes: Some(vec![0, 2]),
-                ..NmsConfig::default()
+                ..nms_base.clone()
             },
-            NmsConfig {
-                conf: 0.25,
-                iou: 0.7,
-                max_det: 100,
-                fusion: BoxFusion::Sebf,
-                score: ScoreRule::DflConsensus,
-                ..NmsConfig::default()
-            },
+            NmsConfig { fusion: BoxFusion::Sebf, score: ScoreRule::DflConsensus, ..nms_base },
         ];
         for mode in [HeadMode::O2m, HeadMode::O2o] {
             let m = make_iou_v2(mode, 810 + (mode == HeadMode::O2o) as u64);
@@ -629,10 +601,8 @@ mod tests {
                             })
                             .expect("matched det");
                         used[j] = true;
-                        assert!(
-                            (dl.score - dd.score).abs() < 1e-5
-                                && diffs(dd).into_iter().fold(0.0f32, f32::max) < 1e-4
-                        );
+                        let max_d = diffs(dd).into_iter().fold(0.0f32, f32::max);
+                        assert!((dl.score - dd.score).abs() < 1e-5 && max_d < 1e-4);
                     }
                 }
             }
@@ -654,56 +624,39 @@ mod tests {
             let dense = m16.forward(&x16).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
             let lazy = run_lazy_v2(&m16, &x16, &nms);
             for (d, l) in dense.iter().zip(&lazy) {
-                assert!(
-                    l.len() == d.len()
-                        && l.iter()
-                            .zip(d)
-                            .all(|(a, b)| a.class == b.class && (a.score - b.score).abs() < 1e-4)
-                );
+                assert_eq!(l.len(), d.len());
+                assert!(l.iter().zip(d).all(|(a, b)| a.class == b.class && (a.score - b.score).abs() < 1e-4));
             }
         }
     }
 
-    /// `FoloV2Model` candidate-first parity at P5 `20x20` (`640x640` input) under `poison_uninit(true)` when
-    /// `conv1` takes Winograd F(4x4) (`96->96`, `C*O = 9216 >= 8192`), and verifying stock `folo2-s`'s `32->32`
-    /// `conv1` stays on `tile = 2` (non-F(4x4)).
     #[test]
     fn lazy_v2_p5_20x20_f4_matches_dense_under_poison() {
         folo_core::cpu::poison_uninit(true);
         let mut rng = Rng::seed(909);
-        let mut m = FoloV2Model::with_rng(
-            FoloV2Config::new("s", 5).unwrap().with_head(HeadMode::O2m).with_iou_head(true),
-            &mut rng,
-        )
-        .unwrap();
+        let cfg = FoloV2Config::new("s", 5).unwrap().with_head(HeadMode::O2m).with_iou_head(true);
+        let mut m = FoloV2Model::with_rng(cfg, &mut rng).unwrap();
         let (h, w) = (20usize, 20usize);
         let stock_c1 = &m.head.levels[2].box_branch.conv1;
-        assert!(
-            !folo_core::cpu::uses_winograd4_3x3(stock_c1.in_channels, stock_c1.out_channels, h, w),
-            "stock folo2-s 32->32 conv1 should stay on tile=2 at 20x20"
-        );
-        // Upgrade P5 box branch to `96->96` (`9216 >= 8192`) so `conv1` takes Winograd F(4x4) at 20x20.
+        assert!(!folo_core::cpu::uses_winograd4_3x3(stock_c1.in_channels, stock_c1.out_channels, h, w));
         let c_in = m.head.levels[2].box_branch.conv0.in_channels;
-        let mut init = crate::model::blocks::Init::new(&mut rng);
-        m.head.levels[2].box_branch =
-            crate::model::v2::BoxBranchV2::new(c_in, 96, m.head.reg_max, true, &mut init);
+        m.head.levels[2].box_branch = crate::model::v2::BoxBranchV2::new(
+            c_in,
+            96,
+            m.head.reg_max,
+            true,
+            &mut crate::model::blocks::Init::new(&mut rng),
+        );
         m.eval();
         m.fuse().unwrap();
         let lv = &m.head.levels[2];
-        assert!(folo_core::cpu::uses_winograd4_3x3(
-            lv.box_branch.conv1.in_channels,
-            lv.box_branch.conv1.out_channels,
-            h,
-            w,
-        ));
+        let b1 = &lv.box_branch.conv1;
+        assert!(folo_core::cpu::uses_winograd4_3x3(b1.in_channels, b1.out_channels, h, w));
         let feat = Tensor::rand_uniform([1, c_in, h, w], -1.0, 1.0, &mut rng);
         let pts = [(0, 0), (3, 3), (4, 4), (7, 8), (19, 19)];
         let need: Vec<Vec<crate::model::predict::Found>> =
             vec![pts.iter().map(|&(y, x)| ((y * w + x) as u32, 0, 0.9)).collect()];
-        assert!(
-            super::build_sparse_sites_and_field(&need, 1, h, w, 4).unwrap().is_some(),
-            "expected sparse F(4x4) execution rather than dense fallback"
-        );
+        assert!(super::build_sparse_sites_and_field(&need, 1, h, w, 4).unwrap().is_some());
         let nms = NmsConfig { conf: 0.01, iou: 0.7, max_det: 100, ..NmsConfig::default() };
         let _g = no_grad();
         let cls_feat = lv.cls_branch.forward(&feat).unwrap();

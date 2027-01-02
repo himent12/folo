@@ -351,7 +351,6 @@ pub(super) fn add_class_names(m: &mut BTreeMap<String, String>, classes: &[Strin
     m.insert("names".into(), serde_json::Value::Object(names).to_string());
 }
 
-/// Verify that every tensor in `tensors` was emitted into `g` or is explicitly ignored by `unused`.
 fn check_mapped(
     g: &Graph,
     tensors: impl IntoIterator<Item = folo_nn::NamedTensor>,
@@ -363,21 +362,6 @@ fn check_mapped(
         }
     }
     Ok(())
-}
-
-/// Describes a graph and its classes in the metadata of its file.
-fn add_graph_metadata(
-    m: &mut BTreeMap<String, String>,
-    opts: &OnnxOptions,
-    axes: DynamicAxes,
-    kind: &str,
-    strides: &[u32],
-    classes: &[String],
-    outputs: &[OnnxValue],
-) {
-    add_class_names(m, classes);
-    add_common_onnx_props(m, opts, axes, kind, outputs);
-    m.insert("folo.onnx.strides".into(), serde_json::json!(strides).to_string());
 }
 
 fn build_export(
@@ -420,23 +404,20 @@ fn build_export(
 
     let (feats, head) = match model {
         ExportModel::V1(m) => {
-            let feats = g.body(m, INPUT, project_neck)?;
-            let head = g.head(m, &feats, !opts.decode)?;
-            (feats, head)
+            let f = g.body(m, INPUT, project_neck)?;
+            let h = g.head(m, &f, !opts.decode)?;
+            (f, h)
         }
         ExportModel::V2(m) => {
-            let feats = g.body_v2(m, INPUT, project_neck)?;
-            let head = g.head_v2(m, &feats, !opts.decode)?;
-            (feats, head)
+            let f = g.body_v2(m, INPUT, project_neck)?;
+            let h = g.head_v2(m, &f, !opts.decode)?;
+            (f, h)
         }
     };
     let extra = task.map(|t| t.nodes(&mut g, &feats, &bdim, axes, opts)).transpose()?;
     let e2e = head_mode == HeadMode::O2o;
     let anchors = (!axes.hw).then(|| crate::decode::make_anchors(opts.height, opts.width, strides, 0.5));
-    let a = match &anchors {
-        Some(a) => Dim::Value(a.len()),
-        None => Dim::Param("anchors".into()),
-    };
+    let a = anchors.as_ref().map_or_else(|| Dim::Param("anchors".into()), |a| Dim::Value(a.len()));
     let mut outputs = if opts.decode {
         let all = g.decode(&meta.config, reg_max, anchors.as_ref(), &feats, &head, e2e);
         if e2e {
@@ -458,12 +439,8 @@ fn build_export(
     } else {
         let raw = |name, channels| onnx_val(name, elem, vec![bdim.clone(), Dim::Value(channels), a.clone()]);
         let mut outs = vec![raw(head.boxes, 4 * reg_max), raw(head.classes, nc)];
-        if let Some(iou) = head.iou {
-            outs.push(raw(iou, 1));
-        }
-        if let Some(extra) = &extra {
-            outs.push(raw(extra.anchors.clone(), extra.channels));
-        }
+        outs.extend(head.iou.map(|iou| raw(iou, 1)));
+        outs.extend(extra.as_ref().map(|e| raw(e.anchors.clone(), e.channels)));
         outs
     };
     outputs.extend(extra.into_iter().flat_map(|e| e.others));
@@ -506,7 +483,9 @@ fn build_export(
     if project_neck {
         m.insert("folo.onnx.project_neck".into(), "true".into());
     }
-    add_graph_metadata(&mut m, opts, axes, kind, strides, &meta.classes, &outputs);
+    add_class_names(&mut m, &meta.classes);
+    add_common_onnx_props(&mut m, opts, axes, kind, &outputs);
+    m.insert("folo.onnx.strides".into(), serde_json::json!(strides).to_string());
     m.insert("folo.onnx.head".into(), head_mode.as_str().into());
     m.insert("folo.onnx.reg_max".into(), reg_max.to_string());
     if opts.decode && e2e {
@@ -565,14 +544,13 @@ mod tests {
                 }
             }
         }
-        let mut graph = None;
+        let (mut graph, mut out) = (None, BTreeMap::new());
         for_fields(model_bytes, |n, w, s, _| {
             if (n, w) == (7, 2) {
-                graph = Some(s);
+                graph = Some(s)
             }
         });
-        let mut out = BTreeMap::new();
-        for_fields(graph.expect("ModelProto graph field"), |n, w, tensor, _| {
+        for_fields(graph.expect("graph"), |n, w, tensor, _| {
             if (n, w) == (5, 2) {
                 let (mut dtype, mut name) = (0i64, String::new());
                 for_fields(tensor, |tn, tw, ts, tv| match (tn, tw) {
@@ -590,11 +568,12 @@ mod tests {
     fn raw_half_decoded_dynamic_and_error_cases() {
         let unfused = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
         assert!(unfused.to_onnx(&OnnxOptions::new(64)).err().unwrap().to_string().contains("fused"));
-
         let mut m = fused("n", 3, false);
         for (h, w, b) in [(0, 64, 1), (64, 100, 1), (64, 64, 0)] {
-            let opts = OnnxOptions { height: h, width: w, batch: b, ..OnnxOptions::new(64) };
-            assert!(matches!(m.to_onnx(&opts), Err(Error::Config(_))));
+            assert!(matches!(
+                m.to_onnx(&OnnxOptions { height: h, width: w, batch: b, ..OnnxOptions::new(64) }),
+                Err(Error::Config(_))
+            ));
         }
         m.set_classes(["a", "b", "c"].map(Into::into).to_vec()).unwrap();
         let x = m.to_onnx(&OnnxOptions { batch: 2, ..OnnxOptions::new(64) }).unwrap();
@@ -662,8 +641,8 @@ mod tests {
 
     #[test]
     fn o2o_and_half_decode_f32_invariants() {
-        let mut m = fused("n", 4, true);
-        let o2m = fused("n", 4, false).to_onnx(&OnnxOptions::new(96)).unwrap();
+        let (mut m, o2m) =
+            (fused("n", 4, true), fused("n", 4, false).to_onnx(&OnnxOptions::new(96)).unwrap());
         let raw = m.to_onnx(&OnnxOptions::new(96)).unwrap();
         assert_eq!(
             (
@@ -701,8 +680,9 @@ mod tests {
         let dyn_keys =
             ["decode.dfl_bins", "decode.half", "decode.p3.stride", "decode.p4.stride", "decode.p5.stride"];
         for (dynamic, f32_keys) in [(false, &static_keys[..]), (true, &dyn_keys[..])] {
-            let opts = OnnxOptions { decode: true, half: true, dynamic, ..OnnxOptions::new(64) };
-            let x = m3.to_onnx(&opts).unwrap();
+            let x = m3
+                .to_onnx(&OnnxOptions { decode: true, half: true, dynamic, ..OnnxOptions::new(64) })
+                .unwrap();
             let dt = initializer_dtypes(&x.bytes);
             assert!(f32_keys.iter().all(|&k| dt.get(k) == Some(&DataType::Float.code())));
             assert_eq!(dt.get("backbone.stem.conv.weight"), Some(&DataType::Float16.code()));

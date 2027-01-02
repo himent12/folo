@@ -43,19 +43,16 @@ impl Anchors {
     pub fn len(&self) -> usize {
         self.points.len()
     }
-
     /// Whether there are no anchors.
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
     }
-
     /// Anchor `i`'s centre in input pixels.
     #[inline]
     pub fn point_px(&self, i: usize) -> [f32; 2] {
         let s = self.strides[i];
         [self.points[i][0] * s, self.points[i][1] * s]
     }
-
     /// All anchor centres in input pixels.
     pub fn points_px(&self) -> Vec<[f32; 2]> {
         (0..self.len()).map(|i| self.point_px(i)).collect()
@@ -606,16 +603,13 @@ mod tests {
             make_anchors(640, 640, &[8, 16, 32], 0.5),
             build_anchors_uncached(640, 640, &[8, 16, 32], 0.5)
         );
-        // Manually constructed identical Anchors compares equal and validates as uniform.
         let manual = Anchors {
             points: a.points.clone(),
             strides: a.strides.clone(),
             levels: a.levels.clone(),
             dfl_margin: 0,
         };
-        assert_eq!(manual, a);
-        assert_eq!(manual.is_uniform_grid(), Some(0.5));
-        // Mutating either a boundary or an interior point/stride invalidates `is_uniform_grid()`.
+        assert_eq!((&manual, manual.is_uniform_grid()), (&a, Some(0.5)));
         for mutate in [
             (|t: &mut Anchors| t.points[0] = [0.25, 0.5]) as fn(&mut Anchors),
             |t| t.points[5][0] += 0.25,
@@ -625,8 +619,7 @@ mod tests {
             mutate(&mut m);
             assert_eq!(m.is_uniform_grid(), None);
         }
-        // Oversized table (> 4 MiB) bypasses the cache without increasing retained bytes past budget.
-        let huge = make_anchors(600, 600, &[1], 0.5); // 360,000 * 12 = 4.32 MiB > 4 MiB
+        let huge = make_anchors(600, 600, &[1], 0.5);
         assert_eq!(huge.len(), 360_000);
         let guard = anchor_cache().lock().unwrap_or_else(|p| p.into_inner());
         assert!(guard.total_bytes <= ANCHOR_CACHE_MAX_BYTES);

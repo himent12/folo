@@ -1,12 +1,5 @@
-//! FOLO v2 `LoopedFdrHead` and `LazyAlignHead` on the GPU at the real `folo2-l` + DINOv2 head geometry
-//! (P3 80x80, P4 40x40, P5 20x20, `c_box = 64`, `c_cls = 128`, `reg_max = 16`, 80 classes, 2 FDR loops with
-//! class context, edge sampling and the IoU head). Reports F16-AMP training (forward + backward) and fused
-//! inference time, dispatches and VRAM, and the same for training the neck that feeds the head. Run with
-//! `cargo bench -p folo-vision --bench fdr_head` (`FOLO_BENCH_PART=fdr,head,infer,neck`, `FOLO_BENCH_BATCH=24`,
-//! `FOLO_BENCH_ITERS=20`; `FOLO_GPU_PROFILE=1` adds GPU time per kernel).
-//!
-//! Steps repeat with unchanged weights and no optimizer, so the timings leave out what a training step adds after
-//! each weight update: rebuilding the fused step's concatenated and packed weights, a few small dispatches.
+//! FOLO v2 `LoopedFdrHead`, `LazyAlignHead`, and `NeckV2` GPU bench (`cargo bench -p folo-vision --bench fdr_head`).
+//! Env: `FOLO_BENCH_PART=fdr,head,infer,neck`, `FOLO_BENCH_BATCH=24`, `FOLO_BENCH_ITERS=20`, `FOLO_GPU_PROFILE=1`.
 
 mod common;
 
@@ -22,15 +15,12 @@ use folo_vision::model::blocks::Fuse;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model, FullPadGate, LazyAlignHead, LoopedFdrHead, NeckV2};
 
 const SIZES: [usize; 3] = [80, 40, 20];
-
-/// One pyramid level: box features, class features, box, class and IoU logits.
 type Level = [Tensor; 5];
 
 fn randn(dev: Device, shape: &[usize], std: f32, dt: DType, rng: &mut Rng) -> Tensor {
     Tensor::randn(shape, 0.0, std, rng).to_device(dev).expect("upload").to_dtype(dt).expect("dtype")
 }
 
-/// The zero-initialized output projections train away from zero, so give every parameter a nonzero value.
 fn model(dev: Device, o2o: bool, rng: &mut Rng) -> (LazyAlignHead, NeckV2) {
     let cfg = FoloV2Config::new("l", 80)
         .expect("config")
@@ -54,16 +44,21 @@ fn model(dev: Device, o2o: bool, rng: &mut Rng) -> (LazyAlignHead, NeckV2) {
     (head, neck)
 }
 
-struct Report {
-    wall: f64,
-    gpu: Vec<(String, u64, f64)>,
-    dispatches: u64,
-    tape: f64,
-    peak: f64,
+fn total(outs: &[Tensor], seeds: &[Tensor]) -> Tensor {
+    outs.iter()
+        .zip(seeds)
+        .map(|(y, g)| y.mul(g).expect("mul").sum_all().expect("sum").to_dtype(DType::F32).expect("f32"))
+        .reduce(|a, b| a.add(&b).expect("add"))
+        .expect("outputs")
 }
 
-fn measure(ctx: &GpuContext, iters: usize, fwd: impl Fn() -> Vec<Tensor>, seeds: &[Tensor]) -> Report {
-    // One backward per step: weight every output into a scalar as the detection loss does.
+fn measure_and_print(
+    name: &str,
+    ctx: &GpuContext,
+    iters: usize,
+    fwd: impl Fn() -> Vec<Tensor>,
+    seeds: &[Tensor],
+) {
     let step = || {
         let outs = fwd();
         if !seeds.is_empty() {
@@ -74,7 +69,6 @@ fn measure(ctx: &GpuContext, iters: usize, fwd: impl Fn() -> Vec<Tensor>, seeds:
         step();
         ctx.sync().expect("sync");
     }
-    ctx.sync().expect("sync");
     let _ = ctx.profile_take();
     let mut wall = Vec::with_capacity(iters);
     for _ in 0..iters {
@@ -83,7 +77,7 @@ fn measure(ctx: &GpuContext, iters: usize, fwd: impl Fn() -> Vec<Tensor>, seeds:
         ctx.sync().expect("sync");
         wall.push(ms(t.elapsed()));
     }
-    let gpu = ctx
+    let mut gpu: Vec<_> = ctx
         .profile_take()
         .into_iter()
         .map(|r| (r.label, r.count / iters as u64, r.ms / iters as f64))
@@ -99,39 +93,16 @@ fn measure(ctx: &GpuContext, iters: usize, fwd: impl Fn() -> Vec<Tensor>, seeds:
         drop(loss.backward().expect("backward"));
     }
     ctx.sync().expect("sync");
-    Report {
-        wall: median(&mut wall),
-        gpu,
-        dispatches: ctx.work_stats().dispatches - d0,
-        tape: mib(tape),
-        peak: mib(ctx.peak_memory().peak_live_bytes.saturating_sub(base)),
-    }
-}
-
-fn total(outs: &[Tensor], seeds: &[Tensor]) -> Tensor {
-    let mut sum: Option<Tensor> = None;
-    for (y, g) in outs.iter().zip(seeds) {
-        let t = y.mul(g).expect("mul").sum_all().expect("sum").to_dtype(DType::F32).expect("f32");
-        sum = Some(match sum {
-            Some(s) => s.add(&t).expect("add"),
-            None => t,
-        });
-    }
-    sum.expect("outputs")
-}
-
-fn print(name: &str, r: &Report) {
+    let gpu_ms: f64 = gpu.iter().map(|g| g.2).sum();
+    let disp = ctx.work_stats().dispatches - d0;
+    let peak = mib(ctx.peak_memory().peak_live_bytes.saturating_sub(base));
     println!(
-        "{name:<34} {:>9.3} {:>9.3} {:>7} {:>10.1} {:>10.1}",
-        r.wall,
-        r.gpu.iter().map(|g| g.2).sum::<f64>(),
-        r.dispatches,
-        r.tape,
-        r.peak
+        "{name:<34} {:>9.3} {gpu_ms:>9.3} {disp:>7} {:>10.1} {peak:>10.1}",
+        median(&mut wall),
+        mib(tape)
     );
-    let mut rows: Vec<_> = r.gpu.iter().collect();
-    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
-    for (label, n, t) in rows.into_iter().take(env("FOLO_BENCH_ROWS", 45)) {
+    gpu.sort_by(|a, b| b.2.total_cmp(&a.2));
+    for (label, n, t) in gpu.into_iter().take(env("FOLO_BENCH_ROWS", 45)) {
         println!("      {t:>8.3} ms {n:>4} x {label}");
     }
 }
@@ -160,7 +131,6 @@ fn run_fdr(fdr: &LoopedFdrHead, ls: &[Level], record_aux: bool) -> Vec<Tensor> {
     outs
 }
 
-/// The neck as a training step runs it, from space-to-depth P2, P3, P4, P5 and the scene vector.
 fn run_neck(n: &NeckV2, [p2, p3, p4, p5, g]: [&Tensor; 5]) -> Vec<Tensor> {
     let up = |t: &Tensor| t.upsample_nearest2d(2).expect("upsample");
     let td4 = n.td4.forward_cat(&[&up(p5), p4]).expect("td4");
@@ -175,11 +145,24 @@ fn run_neck(n: &NeckV2, [p2, p3, p4, p5, g]: [&Tensor; 5]) -> Vec<Tensor> {
     vec![gate(&n.pad_p3, out3), gate(&n.pad_p4, out4), out5]
 }
 
+fn run_train(
+    name: &str,
+    ctx: &GpuContext,
+    dev: Device,
+    iters: usize,
+    rng: &mut Rng,
+    fwd: impl Fn() -> Vec<Tensor>,
+) {
+    let seeds: Vec<Tensor> =
+        fwd().iter().map(|y| randn(dev, y.dims(), 1e-3, y.dtype(), rng).detach()).collect();
+    measure_and_print(name, ctx, iters, fwd, &seeds);
+    ctx.release_memory().expect("release");
+}
+
 fn main() {
     let Some((dev, ctx)) = gpu_init("benchmark") else { return };
     if !ctx.caps().shader_f16 {
-        println!("fdr_head needs shader-f16; skipping");
-        return;
+        return println!("fdr_head needs shader-f16; skipping");
     }
     gpu_banner("folo-vision FDR head bench", &ctx);
     let parts = env_list("FOLO_BENCH_PART", "fdr,head,infer,neck");
@@ -195,11 +178,9 @@ fn main() {
     if on("fdr") {
         let ls = levels(dev, b, DType::F16, true, &mut rng);
         let fdr = head.fdr.as_ref().expect("fdr");
-        let fwd = || with_autocast(true, || run_fdr(fdr, &ls, true));
-        let seeds: Vec<Tensor> =
-            fwd().iter().map(|y| randn(dev, y.dims(), 1e-3, y.dtype(), &mut rng).detach()).collect();
-        print(&format!("LoopedFdrHead train b{b}"), &measure(&ctx, iters, fwd, &seeds));
-        ctx.release_memory().expect("release");
+        run_train(&format!("LoopedFdrHead train b{b}"), &ctx, dev, iters, &mut rng, || {
+            with_autocast(true, || run_fdr(fdr, &ls, true))
+        });
     }
     if on("head") {
         head.train();
@@ -207,20 +188,16 @@ fn main() {
             let c = head.levels[i].box_branch.conv0.in_channels;
             randn(dev, &[b, c, SIZES[i], SIZES[i]], 0.5, DType::F16, &mut rng).detach().requires_grad_()
         });
-        let fwd = || {
+        run_train(&format!("LazyAlignHead o2m+o2o train b{b}"), &ctx, dev, iters, &mut rng, || {
             with_autocast(true, || {
-                let f = [&feats[0], &feats[1], &feats[2]];
-                let ((bx, cx, ix, aux), o2o) = head.forward_train(f, true).expect("head");
+                let ((bx, cx, ix, aux), o2o) =
+                    head.forward_train([&feats[0], &feats[1], &feats[2]], true).expect("head");
                 let (ob, oc, _) = o2o.expect("o2o branch");
                 let mut v = vec![bx, cx, ix.expect("iou"), ob, oc];
                 v.extend(aux);
                 v
             })
-        };
-        let seeds: Vec<Tensor> =
-            fwd().iter().map(|y| randn(dev, y.dims(), 1e-3, y.dtype(), &mut rng).detach()).collect();
-        print(&format!("LazyAlignHead o2m+o2o train b{b}"), &measure(&ctx, iters, fwd, &seeds));
-        ctx.release_memory().expect("release");
+        });
     }
     if on("neck") {
         neck.train();
@@ -228,18 +205,14 @@ fn main() {
         let (c2, c3) = (width(&neck.p2_proj.conv.weight), width(&neck.out3.cv1.conv.weight));
         let (c4, c5) = (width(&neck.td4.cv1.conv.weight), width(&neck.out5.cv1.conv.weight));
         let (up4, p2) = (width(&neck.down4.conv.weight), neck.p2_proj.conv.weight.dims()[0]);
-        let c5 = c5 - up4;
-        let td4 = neck.td4.cv2.conv.weight.dims()[0];
-        let shapes = [[c2, 80], [c3 - td4 - p2, 80], [c4 - c5, 40], [c5, 20]];
+        let (c5, td4) = (c5 - up4, neck.td4.cv2.conv.weight.dims()[0]);
         let mut leaf =
             |shape: &[usize]| randn(dev, shape, 0.5, DType::F16, &mut rng).detach().requires_grad_();
-        let xs = shapes.map(|[c, s]| leaf(&[b, c, s, s]));
+        let xs = [[c2, 80], [c3 - td4 - p2, 80], [c4 - c5, 40], [c5, 20]].map(|[c, s]| leaf(&[b, c, s, s]));
         let g = leaf(&[b, neck.pad_p3.as_ref().map_or(1, |p| width(&p.proj.weight))]);
-        let fwd = || with_autocast(true, || run_neck(&neck, [&xs[0], &xs[1], &xs[2], &xs[3], &g]));
-        let seeds: Vec<Tensor> =
-            fwd().iter().map(|y| randn(dev, y.dims(), 1e-3, y.dtype(), &mut rng).detach()).collect();
-        print(&format!("NeckV2 train b{b}"), &measure(&ctx, iters, fwd, &seeds));
-        ctx.release_memory().expect("release");
+        run_train(&format!("NeckV2 train b{b}"), &ctx, dev, iters, &mut rng, || {
+            with_autocast(true, || run_neck(&neck, [&xs[0], &xs[1], &xs[2], &xs[3], &g]))
+        });
     }
     if on("infer") {
         head.eval();
@@ -250,16 +223,27 @@ fn main() {
             let n = if b == 1 { 10 * iters } else { 2 * iters };
             let ls = levels(dev, b, DType::F16, false, &mut rng);
             let fdr = head.fdr.as_ref().expect("fdr");
-            print(&format!("LoopedFdrHead infer b{b}"), &measure(&ctx, n, || run_fdr(fdr, &ls, false), &[]));
+            measure_and_print(
+                &format!("LoopedFdrHead infer b{b}"),
+                &ctx,
+                n,
+                || run_fdr(fdr, &ls, false),
+                &[],
+            );
             let feats: [Tensor; 3] = std::array::from_fn(|i| {
                 let c = head.levels[i].box_branch.conv0.in_channels;
                 randn(dev, &[b, c, SIZES[i], SIZES[i]], 0.5, DType::F16, &mut rng).detach()
             });
-            let fwd = || {
-                let (bx, cx, ix) = head.forward([&feats[0], &feats[1], &feats[2]]).expect("o2m");
-                vec![bx, cx, ix.expect("iou")]
-            };
-            print(&format!("LazyAlignHead o2m infer b{b}"), &measure(&ctx, n, fwd, &[]));
+            measure_and_print(
+                &format!("LazyAlignHead o2m infer b{b}"),
+                &ctx,
+                n,
+                || {
+                    let (bx, cx, ix) = head.forward([&feats[0], &feats[1], &feats[2]]).expect("o2m");
+                    vec![bx, cx, ix.expect("iou")]
+                },
+                &[],
+            );
         }
     }
 }

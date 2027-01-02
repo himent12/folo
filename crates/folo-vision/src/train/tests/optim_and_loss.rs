@@ -6,7 +6,7 @@ use folo_test_support::TestDir;
 
 use super::super::*;
 use super::{
-    gpu_device_or_skip, micro, micro_on, opts_stop, resume_plain, rewrite_checkpoint_meta, small_cfg,
+    gpu_device_or_skip, micro, micro_on, new_tr, opts_stop, resume_plain, rewrite_checkpoint_meta, small_cfg,
     synthetic_data,
 };
 
@@ -92,24 +92,23 @@ fn vfl_and_qfl_initialize_focal_bias_prior() {
             );
         }
     };
-    let vfl_loss = LossConfig { cls_loss: ClsLossKind::Vfl, vfl_gamma: 2.0, ..LossConfig::default() };
-    let qfl_loss = LossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 2.0, ..LossConfig::default() };
+    let vfl = |g| LossConfig { cls_loss: ClsLossKind::Vfl, vfl_gamma: g, ..LossConfig::default() };
+    let qfl = |b| LossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: b, ..LossConfig::default() };
+    let (vfl_loss, qfl_loss) = (vfl(2.0), qfl(2.0));
     for (arch, loss, focal) in [
         ("folo-n", vfl_loss, true),
         ("folo2-n", vfl_loss, true),
         ("folo-n", qfl_loss, true),
         ("folo2-n", qfl_loss, true),
-        ("folo-n", LossConfig { cls_loss: ClsLossKind::Vfl, vfl_gamma: 0.0, ..LossConfig::default() }, false),
-        ("folo-n", LossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 0.0, ..LossConfig::default() }, false),
+        ("folo-n", vfl(0.0), false),
+        ("folo-n", qfl(0.0), false),
         ("folo-n", LossConfig::default(), false),
     ] {
-        let t = Trainer::new(make_cfg(arch, loss), make_data(&["circle", "square"]), TrainOptions::default())
-            .unwrap();
+        let t = new_tr(make_cfg(arch, loss), make_data(&["circle", "square"]));
         assert_biases(&t, arch == "folo2-n", &|s| {
             if focal { FOCAL_PRIOR } else { folo_nn::init::cls_bias_prior(2, s) }
         });
     }
-
     let dir = TestDir::new("focal-bias-transfer");
     let (src_w, ckpt, vfl_cfg) = (dir.join("src.folo"), dir.join("last.folo"), make_cfg("folo-n", vfl_loss));
     let set_v1 = |t: &Trainer, val: f32| {
@@ -118,18 +117,16 @@ fn vfl_and_qfl_initialize_focal_bias_prior() {
             folo_nn::init::constant_(&params[name.as_str()], val).unwrap();
         }
     };
-    let src =
-        Trainer::new(vfl_cfg.clone(), make_data(&["circle", "square"]), TrainOptions::default()).unwrap();
+    let src = new_tr(vfl_cfg.clone(), make_data(&["circle", "square"]));
     set_v1(&src, -1.25);
     folo_nn::io::save_weights(&src_w, &src.detector().metadata().unwrap(), src.detector()).unwrap();
-
     for (cls, want) in
         [(&["circle", "square", "triangle"][..], FOCAL_PRIOR), (&["circle", "square"][..], -1.25)]
     {
         let opts = TrainOptions { weights: Some(src_w.clone()), ..TrainOptions::default() };
         assert_biases(&Trainer::new(vfl_cfg.clone(), make_data(cls), opts).unwrap(), false, &|_| want);
     }
-    let t_ck = Trainer::new(vfl_cfg, make_data(&["circle", "square"]), TrainOptions::default()).unwrap();
+    let t_ck = new_tr(vfl_cfg, make_data(&["circle", "square"]));
     set_v1(&t_ck, -2.5);
     t_ck.save_checkpoint(&ckpt).unwrap();
     let t_res = resume_plain(&ckpt, make_data(&["circle", "square"]), TrainOptions::default()).unwrap();
@@ -145,8 +142,7 @@ fn pc_pema_uses_warmup_effective_lf() {
         ema_mode: folo_nn::EmaMode::Power,
         ..small_cfg(OptimizerChoice::Adamw)
     };
-    let mut t = Trainer::new(cfg, synthetic_data(8, &["circle", "square"], 9, 0.25), TrainOptions::default())
-        .unwrap();
+    let mut t = new_tr(cfg, synthetic_data(8, &["circle", "square"], 9, 0.25));
     let power = t.ema.as_ref().unwrap().contract().power.expect("PC-PEMA config");
     assert!(t.sched.warmup_iters() > 2);
     let p0 = t.model.parameters()[0].clone();
@@ -193,14 +189,13 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
         ..small_cfg(OptimizerChoice::Adamw)
     };
     let dir = TestDir::new("wiou-o2o-ema");
-    let mut t = Trainer::new(cfg.clone(), make_data(), TrainOptions::default()).unwrap();
+    let mut t = new_tr(cfg.clone(), make_data());
     assert_eq!((t.wiou_iou_mean, t.wiou_iou_mean_o2o), (1.0, 1.0));
     t.train_epoch(0, &mut super::super::epoch::Clock::default()).unwrap();
     t.epoch = 1;
     assert!(t.wiou_iou_mean.is_finite() && t.wiou_iou_mean > 0.0 && t.wiou_iou_mean != 1.0);
     assert!(t.wiou_iou_mean_o2o.is_finite() && t.wiou_iou_mean_o2o > 0.0 && t.wiou_iou_mean_o2o != 1.0);
     assert_ne!(t.wiou_iou_mean.to_bits(), t.wiou_iou_mean_o2o.to_bits());
-
     let check_o2o_keys = |p: &std::path::Path, want_o2o: bool| {
         let f = folo_nn::io::ModelFile::open(p).unwrap();
         let ex = &f.metadata().extra;
@@ -224,14 +219,9 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
         (lres.wiou_iou_mean.to_bits(), lres.wiou_iou_mean_o2o.to_bits()),
         (t.wiou_iou_mean.to_bits(), t.wiou_iou_mean.to_bits())
     );
-    Trainer::new(
-        TrainConfig { head: crate::model::HeadMode::O2m, ..cfg },
-        make_data(),
-        TrainOptions::default(),
-    )
-    .unwrap()
-    .save_checkpoint(&o2m_ckpt)
-    .unwrap();
+    new_tr(TrainConfig { head: crate::model::HeadMode::O2m, ..cfg }, make_data())
+        .save_checkpoint(&o2m_ckpt)
+        .unwrap();
     check_o2o_keys(&o2m_ckpt, false);
 }
 
@@ -297,17 +287,12 @@ fn the_step_weight_hint_follows_the_first_line_of_a_new_run_only() {
     resumed.run().unwrap();
     assert_eq!(hints("new"), [true]);
 
-    // So are those of a run that was saved before its first epoch.
     let start = dir.join("start.folo");
-    Trainer::new(cfg.clone(), data.clone(), TrainOptions::default())
-        .unwrap()
-        .save_checkpoint(&start)
-        .unwrap();
+    new_tr(cfg.clone(), data.clone()).save_checkpoint(&start).unwrap();
     let mut resumed = resume_plain(&start, data.clone(), options("start", 1, None)).unwrap();
     assert_eq!(resumed.epoch, 0);
     resumed.run().unwrap();
     assert!(hints("start").is_empty());
-
     Trainer::new(cfg, data, options("tuned", 1, Some(last))).unwrap().run().unwrap();
     assert!(hints("tuned").is_empty());
 }

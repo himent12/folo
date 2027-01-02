@@ -32,87 +32,93 @@ pub const MAX_AUTO_BATCH: usize = 1024;
 pub const MAX_AUTO_BATCH_CLASSES: usize = 1_000_000;
 const MAX_VAL_BATCH: usize = 4096;
 
-/// Inputs describing a training run for [`estimate_training_footprint`], [`auto_batch_plan`], and
-/// [`probe_batch_size`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AutoBatchRequest {
-    /// Detector architecture (`"folo-n"` … `"folo-x"`, `"folo2-n"` … `"folo2-x"`, or scale letter `"n"` … `"x"`).
-    pub arch: String,
-    /// Square training image size (multiple of 32 in `64..=4096`).
-    pub imgsz: u32,
-    /// Number of detection classes (`1..=1_000_000`).
-    pub num_classes: usize,
-    /// Detection head (`o2m` or dual `o2o`).
-    pub head: HeadMode,
-    /// Mixed-precision (`F16` activations / `F32` master weights, BN stats, softmax, loss, optimizer).
-    pub amp: bool,
-    /// Whether an EMA shadow model is kept on the device.
-    pub ema: bool,
-    /// Resolved optimizer kind.
-    pub optimizer: OptimKind,
-    /// User-requested physical micro-batch size (`1..=1024`).
-    pub requested_batch: usize,
-    /// Nominal effective batch size (`nbs`, `>= 1`) used for gradient accumulation.
-    pub nominal_batch: usize,
-    /// Target fraction of dedicated VRAM to stay within (default `0.80`, valid in `0.25..=0.95`).
-    pub target_utilization: f64,
-    /// Optional upper cap on the chosen physical micro-batch.
-    pub max_batch: Option<usize>,
-    /// Requested validation batch size (`0` = default `2 * chosen_batch`).
-    #[serde(default)]
-    pub val_batch: usize,
-    /// Optional frozen distillation teacher architecture.
-    pub teacher_arch: Option<String>,
-    /// Detection head of the frozen distillation teacher.
-    #[serde(default)]
-    pub teacher_head: HeadMode,
-    /// Optional exact frozen teacher parameter count.
-    pub teacher_params: Option<usize>,
-    /// Optional resolved student [`folo_nn::io::ModelConfig`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_config: Option<folo_nn::io::ModelConfig>,
-    /// Optional resolved distillation teacher [`folo_nn::io::ModelConfig`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub teacher_config: Option<folo_nn::io::ModelConfig>,
-    /// Whether Channel-Wise Knowledge Distillation (`distill.cwd_gain > 0`) is enabled on `[P3, P4, P5]`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub distill_cwd: bool,
-    /// Whether to retain the differentiable CrossKD tail and train any required projections.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub distill_cross_kd: bool,
-    /// Primary teacher for CrossKD when an ensemble's largest teacher supplies `teacher_config`.
-    /// Also supplies the ordinary teacher shape if CrossKD is enabled and no other shape is given.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cross_kd_teacher_config: Option<folo_nn::io::ModelConfig>,
-    /// Optional precomputed VFM P5 dense feature channel width (`C_vfm`) when `distill.vfm_gain > 0`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub distill_vfm_channels: Option<usize>,
-    /// Optional precomputed VFM P4 dense feature channel width (`C_vfm`) when `distill.vfm_p4_gain > 0`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub distill_vfm_p4_channels: Option<usize>,
-    /// Bank channel count for P3 cosine distillation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub distill_vfm_p3_channels: Option<usize>,
-    /// Bank channel count for raw P5 patch affinity distillation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub distill_vfm_rel_channels: Option<usize>,
-    /// Whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub aux_head: bool,
-    /// Whether per-block gradient checkpointing (`grad_checkpoint = true`) is enabled for ViT and ConvNeXt backbones.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub grad_checkpoint: bool,
-    /// Whether `SparseQueryRefiner` intermediate-layer auxiliary supervision (`sparse_aux_gain > 0`) is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sparse_aux: bool,
-    /// Whether `SparseQueryRefiner` Contrastive Denoising Training (`sparse_cdn_gain > 0`) is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sparse_cdn: bool,
-    /// Optional lower multi-scale bound (`< imgsz`, multiple of 32) when `multi_scale > 0`.
-    /// Used on `vit_backbone` models to also check the largest padded-window resolution below a
-    /// window-divisible upper bound `imgsz`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_scale_min_imgsz: Option<u32>,
+macro_rules! auto_batch_request_struct {
+    (
+        $(#[$smeta:meta])*
+        pub struct $name:ident {
+            $($(#[$fmeta:meta])* $(@skip($skip:literal))? pub $field:ident: $ty:ty,)*
+        }
+    ) => {
+        $(#[$smeta])*
+        pub struct $name {
+            $(
+                $(#[$fmeta])*
+                $(#[serde(default, skip_serializing_if = $skip)])?
+                pub $field: $ty,
+            )*
+        }
+    };
+}
+
+auto_batch_request_struct! {
+    /// Inputs describing a training run for [`estimate_training_footprint`], [`auto_batch_plan`], and
+    /// [`probe_batch_size`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct AutoBatchRequest {
+        /// Detector architecture (`"folo-n"` … `"folo-x"`, `"folo2-n"` … `"folo2-x"`, or scale letter `"n"` … `"x"`).
+        pub arch: String,
+        /// Square training image size (multiple of 32 in `64..=4096`).
+        pub imgsz: u32,
+        /// Number of detection classes (`1..=1_000_000`).
+        pub num_classes: usize,
+        /// Detection head (`o2m` or dual `o2o`).
+        pub head: HeadMode,
+        /// Mixed-precision (`F16` activations / `F32` master weights, BN stats, softmax, loss, optimizer).
+        pub amp: bool,
+        /// Whether an EMA shadow model is kept on the device.
+        pub ema: bool,
+        /// Resolved optimizer kind.
+        pub optimizer: OptimKind,
+        /// User-requested physical micro-batch size (`1..=1024`).
+        pub requested_batch: usize,
+        /// Nominal effective batch size (`nbs`, `>= 1`) used for gradient accumulation.
+        pub nominal_batch: usize,
+        /// Target fraction of dedicated VRAM to stay within (default `0.80`, valid in `0.25..=0.95`).
+        pub target_utilization: f64,
+        /// Optional upper cap on the chosen physical micro-batch.
+        pub max_batch: Option<usize>,
+        /// Requested validation batch size (`0` = default `2 * chosen_batch`).
+        #[serde(default)]
+        pub val_batch: usize,
+        /// Optional frozen distillation teacher architecture.
+        pub teacher_arch: Option<String>,
+        /// Detection head of the frozen distillation teacher.
+        #[serde(default)]
+        pub teacher_head: HeadMode,
+        /// Optional exact frozen teacher parameter count.
+        pub teacher_params: Option<usize>,
+        /// Optional resolved student [`folo_nn::io::ModelConfig`].
+        @skip("Option::is_none") pub model_config: Option<folo_nn::io::ModelConfig>,
+        /// Optional resolved distillation teacher [`folo_nn::io::ModelConfig`].
+        @skip("Option::is_none") pub teacher_config: Option<folo_nn::io::ModelConfig>,
+        /// Whether Channel-Wise Knowledge Distillation (`distill.cwd_gain > 0`) is enabled on `[P3, P4, P5]`.
+        @skip("std::ops::Not::not") pub distill_cwd: bool,
+        /// Whether to retain the differentiable CrossKD tail and train any required projections.
+        @skip("std::ops::Not::not") pub distill_cross_kd: bool,
+        /// Primary teacher for CrossKD when an ensemble's largest teacher supplies `teacher_config`.
+        /// Also supplies the ordinary teacher shape if CrossKD is enabled and no other shape is given.
+        @skip("Option::is_none") pub cross_kd_teacher_config: Option<folo_nn::io::ModelConfig>,
+        /// Optional precomputed VFM P5 dense feature channel width (`C_vfm`) when `distill.vfm_gain > 0`.
+        @skip("Option::is_none") pub distill_vfm_channels: Option<usize>,
+        /// Optional precomputed VFM P4 dense feature channel width (`C_vfm`) when `distill.vfm_p4_gain > 0`.
+        @skip("Option::is_none") pub distill_vfm_p4_channels: Option<usize>,
+        /// Bank channel count for P3 cosine distillation.
+        @skip("Option::is_none") pub distill_vfm_p3_channels: Option<usize>,
+        /// Bank channel count for raw P5 patch affinity distillation.
+        @skip("Option::is_none") pub distill_vfm_rel_channels: Option<usize>,
+        /// Whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
+        @skip("std::ops::Not::not") pub aux_head: bool,
+        /// Whether per-block gradient checkpointing (`grad_checkpoint = true`) is enabled for ViT and ConvNeXt backbones.
+        @skip("std::ops::Not::not") pub grad_checkpoint: bool,
+        /// Whether `SparseQueryRefiner` intermediate-layer auxiliary supervision (`sparse_aux_gain > 0`) is enabled.
+        @skip("std::ops::Not::not") pub sparse_aux: bool,
+        /// Whether `SparseQueryRefiner` Contrastive Denoising Training (`sparse_cdn_gain > 0`) is enabled.
+        @skip("std::ops::Not::not") pub sparse_cdn: bool,
+        /// Optional lower multi-scale bound (`< imgsz`, multiple of 32) when `multi_scale > 0`.
+        /// Used on `vit_backbone` models to also check the largest padded-window resolution below a
+        /// window-divisible upper bound `imgsz`.
+        @skip("Option::is_none") pub multi_scale_min_imgsz: Option<u32>,
+    }
 }
 
 macro_rules! auto_batch_builders {
@@ -233,14 +239,6 @@ impl AutoBatchRequest {
                 self.target_utilization.is_finite() && (lo..=hi).contains(&self.target_utilization),
                 "target_utilization out of range",
             ),
-            (self.max_batch != Some(0), "max_batch must be at least 1 when set"),
-            (self.distill_vfm_channels != Some(0), "distill_vfm_channels must be at least 1 when set"),
-            (self.distill_vfm_p3_channels != Some(0), "distill_vfm_p3_channels must be at least 1 when set"),
-            (
-                self.distill_vfm_rel_channels != Some(0),
-                "distill_vfm_rel_channels must be at least 1 when set",
-            ),
-            (self.distill_vfm_p4_channels != Some(0), "distill_vfm_p4_channels must be at least 1 when set"),
             (self.val_batch <= MAX_VAL_BATCH, "val_batch out of range"),
             (
                 self.multi_scale_min_imgsz
@@ -249,6 +247,15 @@ impl AutoBatchRequest {
             ),
         ] {
             config_error_if!(!ok, "auto_batch: {msg}");
+        }
+        for (name, v) in [
+            ("max_batch", self.max_batch),
+            ("distill_vfm_channels", self.distill_vfm_channels),
+            ("distill_vfm_p3_channels", self.distill_vfm_p3_channels),
+            ("distill_vfm_rel_channels", self.distill_vfm_rel_channels),
+            ("distill_vfm_p4_channels", self.distill_vfm_p4_channels),
+        ] {
+            config_error_if!(v == Some(0), "auto_batch: {name} must be at least 1 when set");
         }
         if let Some(t) = &self.teacher_arch {
             parse_scale(t)?;
@@ -489,13 +496,16 @@ fn worst_case_footprint_details(req: &AutoBatchRequest) -> Result<FootprintDetai
     let mut sz = req.imgsz.saturating_sub(32);
     while sz >= min_sz {
         if is_padded(sz) {
-            let pad_req = AutoBatchRequest { imgsz: sz, multi_scale_min_imgsz: None, ..req.clone() };
-            let pad_det = estimate_footprint_details(&pad_req)?;
-            det.fp.per_sample_bytes = det.fp.per_sample_bytes.max(pad_det.fp.per_sample_bytes);
+            let p = estimate_footprint_details(&AutoBatchRequest {
+                imgsz: sz,
+                multi_scale_min_imgsz: None,
+                ..req.clone()
+            })?;
+            det.fp.per_sample_bytes = det.fp.per_sample_bytes.max(p.fp.per_sample_bytes);
             det.fp.max_single_tensor_per_sample =
-                det.fp.max_single_tensor_per_sample.max(pad_det.fp.max_single_tensor_per_sample);
-            det.eval_per_sample_bytes = det.eval_per_sample_bytes.max(pad_det.eval_per_sample_bytes);
-            det.eval_max_single_tensor = det.eval_max_single_tensor.max(pad_det.eval_max_single_tensor);
+                det.fp.max_single_tensor_per_sample.max(p.fp.max_single_tensor_per_sample);
+            det.eval_per_sample_bytes = det.eval_per_sample_bytes.max(p.eval_per_sample_bytes);
+            det.eval_max_single_tensor = det.eval_max_single_tensor.max(p.eval_max_single_tensor);
             break;
         }
         sz = sz.saturating_sub(32);
@@ -549,29 +559,24 @@ pub fn auto_batch_plan(req: &AutoBatchRequest, budget: &MemoryBudget) -> Result<
     } else if best < target_cap {
         (best, fail_factor(best.saturating_add(1).min(target_cap)), true, true)
     } else {
-        let f = if budgeted.limits.dedicated_bytes.is_none() {
-            if target_cap < req.requested_batch {
+        let f = match () {
+            _ if budgeted.limits.dedicated_bytes.is_none() && target_cap < req.requested_batch => {
                 BatchLimitFactor::MaxBatchCap
-            } else {
-                BatchLimitFactor::DeviceUnbounded
             }
-        } else if req.max_batch.unwrap_or(target_eff) > MAX_AUTO_BATCH {
-            BatchLimitFactor::ConfigMaxBatch
-        } else if req.max_batch.is_some_and(|m| m != def_target && m <= MAX_AUTO_BATCH) {
-            BatchLimitFactor::MaxBatchCap
-        } else {
-            BatchLimitFactor::RequestedBatch
+            _ if budgeted.limits.dedicated_bytes.is_none() => BatchLimitFactor::DeviceUnbounded,
+            _ if req.max_batch.unwrap_or(target_eff) > MAX_AUTO_BATCH => BatchLimitFactor::ConfigMaxBatch,
+            _ if req.max_batch.is_some_and(|m| m != def_target && m <= MAX_AUTO_BATCH) => {
+                BatchLimitFactor::MaxBatchCap
+            }
+            _ => BatchLimitFactor::RequestedBatch,
         };
         (target_cap, f, true, false)
     };
-    let mut max_fit_batch = if !fits {
-        Some(0)
-    } else if hw_limited {
-        Some(raw_chosen)
-    } else {
-        raw_hw.map(|hw| hw.max(raw_chosen))
+    let mut max_fit_batch = match (fits, hw_limited) {
+        (false, _) => Some(0),
+        (true, true) => Some(raw_chosen),
+        (true, false) => raw_hw.map(|hw| hw.max(raw_chosen)),
     };
-
     let (mut chosen_batch, mut nominal_batch, mut grad_accum, mut effective_batch) = if fits {
         let c = if hw_limited && raw_chosen < target_eff {
             compatible_micro_batch(raw_chosen, target_eff, fits_both)
@@ -590,11 +595,9 @@ pub fn auto_batch_plan(req: &AutoBatchRequest, budget: &MemoryBudget) -> Result<
     };
 
     let eval_single_1 = det.eval_max_single_tensor.max(det.max_fixed_tensor_bytes);
-    let max_val_buf = if budgeted.aligned_bytes(eval_single_1, AllocationKind::Storage).is_none() {
-        Some(0)
-    } else {
-        budgeted.estimate_max_batch(0, 0, det.eval_max_single_tensor)
-    };
+    let max_val_buf = budgeted
+        .aligned_bytes(eval_single_1, AllocationKind::Storage)
+        .map_or(Some(0), |_| budgeted.estimate_max_batch(0, 0, det.eval_max_single_tensor));
     let max_val_vram = budgeted
         .limits
         .dedicated_bytes
@@ -724,13 +727,15 @@ mod tests {
     use crate::model::v2::FoloV2Config;
 
     #[test]
-    fn fdr_edge_sample_accounts_for_o2o_replay_and_eval_working_memory() {
+    fn fdr_edge_sample_and_vit_multiscale_peak_accounting() {
         let details = |head: HeadMode, edge: bool, loops: usize| {
-            let mut cfg = TrainConfig::for_arch("folo2-n");
-            cfg.head = head;
-            cfg.amp = false;
-            cfg.v2_fdr_loops = Some(loops);
-            cfg.v2_fdr_edge_sample = Some(edge);
+            let cfg = TrainConfig {
+                head,
+                amp: false,
+                v2_fdr_loops: Some(loops),
+                v2_fdr_edge_sample: Some(edge),
+                ..TrainConfig::for_arch("folo2-n")
+            };
             let mc = FoloV2Config::new("n", 80)
                 .unwrap()
                 .with_head(head)
@@ -745,24 +750,20 @@ mod tests {
         };
         let (o2m_off, o2m_on) = (details(HeadMode::O2m, false, 2), details(HeadMode::O2m, true, 2));
         let (o2o_off, o2o_on) = (details(HeadMode::O2o, false, 2), details(HeadMode::O2o, true, 2));
-        // Shared weights: exact +1,280 params on both O2m and O2o (no double-counting).
-        assert_eq!(o2m_on.fp.model_params - o2m_off.fp.model_params, 1_280);
-        assert_eq!(o2o_on.fp.model_params - o2o_off.fp.model_params, 1_280);
-        // Training activations: O2o replays edge_in + sampled_edge + edge_proj across all loops -> 2x delta.
-        let o2m_act = o2m_on.fp.per_sample_bytes - o2m_off.fp.per_sample_bytes;
-        let o2o_act = o2o_on.fp.per_sample_bytes - o2o_off.fp.per_sample_bytes;
-        assert!(o2m_act > 0 && o2o_act == 2 * o2m_act, "o2m={o2m_act} o2o={o2o_act}");
-        // Eval working memory includes edge_in (c_edge=8) + sampled_edge (4*c_edge=32) = 40 ch/anchor,
-        // scaled by eval_forward_bytes / 2 and the 5/4 pool allowance.
+        assert_eq!(
+            (
+                o2m_on.fp.model_params - o2m_off.fp.model_params,
+                o2o_on.fp.model_params - o2o_off.fp.model_params
+            ),
+            (1_280, 1_280)
+        );
+        let (o2m_act, o2o_act) = (
+            o2m_on.fp.per_sample_bytes - o2m_off.fp.per_sample_bytes,
+            o2o_on.fp.per_sample_bytes - o2o_off.fp.per_sample_bytes,
+        );
         let eval_delta = o2m_on.eval_per_sample_bytes - o2m_off.eval_per_sample_bytes;
-        assert_eq!(eval_delta, 8400 * 40 * 4 / 2 * 5 / 4);
+        assert!(o2m_act > 0 && o2o_act == 2 * o2m_act && eval_delta == 8400 * 40 * 4 / 2 * 5 / 4);
         assert_eq!(o2o_on.eval_per_sample_bytes - o2o_off.eval_per_sample_bytes, eval_delta);
-    }
-
-    #[test]
-    fn vit_multi_scale_divisible_upper_bound_accounts_for_padded_peak() {
-        // imgsz=1280 with multi_scale=0.25 spans 960..=1600. 1600 (g=100) is window-divisible (FlashAttn),
-        // while 1568 (g=98) triggers ViTDet padded 10x10 windows across 8 blocks with a real VRAM surcharge.
         let single_1600 = TrainConfig {
             imgsz: 1600,
             amp: true,
@@ -770,35 +771,29 @@ mod tests {
             ..TrainConfig::for_arch("folo2-l")
         };
         let ms_1280 = TrainConfig { imgsz: 1280, multi_scale: 0.25, ..single_1600.clone() };
-        let req_single =
-            AutoBatchRequest::from_train_config(&single_1600, 80, 1000, None, None, None).unwrap();
+        let req_s = AutoBatchRequest::from_train_config(&single_1600, 80, 1000, None, None, None).unwrap();
         let req_ms = AutoBatchRequest::from_train_config(&ms_1280, 80, 1000, None, None, None).unwrap();
-        assert_eq!(req_single.multi_scale_min_imgsz, None);
-        assert!(!serde_json::to_string(&req_single).unwrap().contains("multi_scale_min_imgsz"));
+        assert!(
+            req_s.multi_scale_min_imgsz.is_none()
+                && !serde_json::to_string(&req_s).unwrap().contains("multi_scale_min_imgsz")
+        );
         assert_eq!((req_ms.imgsz, req_ms.multi_scale_min_imgsz), (1600, Some(960)));
-
-        let fp_1600 = estimate_training_footprint(&req_single).unwrap();
+        let fp_1600 = estimate_training_footprint(&req_s).unwrap();
         let fp_1568 = estimate_training_footprint(&AutoBatchRequest {
             imgsz: 1568,
             multi_scale_min_imgsz: None,
-            ..req_single.clone()
+            ..req_s
         })
         .unwrap();
         let fp_ms = estimate_training_footprint(&req_ms).unwrap();
-
-        // Padded 1568 exceeds divisible 1600 in per-sample activation VRAM (8 padded attention blocks),
-        // while 1600 keeps the larger peak single tensor; multi-scale takes the elementwise upper bound.
-        assert!(
-            fp_1568.per_sample_bytes > fp_1600.per_sample_bytes,
-            "expected padded 1568 ({}) > divisible 1600 ({})",
-            fp_1568.per_sample_bytes,
-            fp_1600.per_sample_bytes
-        );
-        assert_eq!(fp_ms.per_sample_bytes, fp_1568.per_sample_bytes);
+        assert!(fp_1568.per_sample_bytes > fp_1600.per_sample_bytes);
         assert_eq!(
-            fp_ms.max_single_tensor_per_sample,
-            fp_1600.max_single_tensor_per_sample.max(fp_1568.max_single_tensor_per_sample)
+            (fp_ms.per_sample_bytes, fp_ms.max_single_tensor_per_sample, fp_ms.fixed_bytes),
+            (
+                fp_1568.per_sample_bytes,
+                fp_1600.max_single_tensor_per_sample.max(fp_1568.max_single_tensor_per_sample),
+                fp_1600.fixed_bytes,
+            )
         );
-        assert_eq!(fp_ms.fixed_bytes, fp_1600.fixed_bytes);
     }
 }

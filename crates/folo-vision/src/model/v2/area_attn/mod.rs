@@ -40,19 +40,27 @@ fn add_layerscale_residual_reference(
     Ok(if out.dtype() == out_dtype { out } else { out.to_dtype(out_dtype)? })
 }
 
+fn finish_layerscale_fallback(
+    x: &Tensor,
+    delta: &Tensor,
+    gamma: &Tensor,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    if !folo_core::is_grad_enabled()
+        && folo_core::autocast_dtype().is_none()
+        && x.device().is_gpu()
+        && let Some(y) = folo_gpu::try_gated_residual_add_nchw(x, delta, None, Some(gamma), out_dtype)?
+    {
+        return Ok(y);
+    }
+    add_layerscale_residual_reference(x, delta, gamma, out_dtype)
+}
+
 fn add_layerscale_residual(x: &Tensor, delta: Tensor, gamma: &Tensor, out_dtype: DType) -> Result<Tensor> {
     match layerscale::try_layerscale_residual_cpu(x, delta, gamma, out_dtype)? {
         layerscale::ResidualOutcome::Computed(out) => Ok(out),
         layerscale::ResidualOutcome::Fallback(delta) => {
-            if !folo_core::is_grad_enabled()
-                && folo_core::autocast_dtype().is_none()
-                && x.device().is_gpu()
-                && let Some(y) =
-                    folo_gpu::try_gated_residual_add_nchw(x, &delta, None, Some(gamma), out_dtype)?
-            {
-                return Ok(y);
-            }
-            add_layerscale_residual_reference(x, &delta, gamma, out_dtype)
+            finish_layerscale_fallback(x, &delta, gamma, out_dtype)
         }
     }
 }
@@ -66,15 +74,7 @@ fn add_layerscale_residual_owned(
     match layerscale::try_layerscale_residual_cpu_owned(x, delta, gamma, out_dtype)? {
         layerscale::OwnedResidualOutcome::Computed(out) => Ok(out),
         layerscale::OwnedResidualOutcome::Fallback { x, delta } => {
-            if !folo_core::is_grad_enabled()
-                && folo_core::autocast_dtype().is_none()
-                && x.device().is_gpu()
-                && let Some(y) =
-                    folo_gpu::try_gated_residual_add_nchw(&x, &delta, None, Some(gamma), out_dtype)?
-            {
-                return Ok(y);
-            }
-            add_layerscale_residual_reference(&x, &delta, gamma, out_dtype)
+            finish_layerscale_fallback(&x, &delta, gamma, out_dtype)
         }
     }
 }
@@ -353,19 +353,16 @@ mod tests {
         copy_uniform(&blk.gamma1, -0.45, 0.45, rng);
         copy_uniform(&blk.gamma2, -0.45, 0.45, rng);
         for t in blk.named_tensors() {
-            let bounds = if t.name.ends_with("running_mean") {
-                Some((-0.25, 0.25))
-            } else if t.name.ends_with("running_var") {
-                Some((0.5, 1.5))
-            } else if t.name.ends_with(".bn.weight") {
-                Some((0.6, 1.4))
-            } else if t.name.ends_with(".bn.bias") {
-                Some((-0.2, 0.2))
-            } else {
-                None
-            };
-            if let Some((lo, hi)) = bounds {
-                copy_uniform(&t.tensor, lo, hi, rng);
+            for (sfx, lo, hi) in [
+                ("running_mean", -0.25, 0.25),
+                ("running_var", 0.5, 1.5),
+                (".bn.weight", 0.6, 1.4),
+                (".bn.bias", -0.2, 0.2),
+            ] {
+                if t.name.ends_with(sfx) {
+                    copy_uniform(&t.tensor, lo, hi, rng);
+                    break;
+                }
             }
         }
         blk.eval();

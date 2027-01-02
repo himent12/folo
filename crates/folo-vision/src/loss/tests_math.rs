@@ -51,10 +51,8 @@ fn saeiou_extreme_and_degenerate_edge_cases() {
         lv.is_finite()
             && lv > 0.0
             && lv < 2.0
-            && grad_vec(&l_huge.sum_all().unwrap(), &huge_a).iter().all(|v| v.is_finite()),
-        "huge 1e15 S-AEIoU loss out of range: {lv}"
+            && grad_vec(&l_huge.sum_all().unwrap(), &huge_a).iter().all(|v| v.is_finite())
     );
-
     let edge_a = boxes(&[
         0.0, 0.0, 1e-12, 1e-12, 5.0, 5.0, 5.0, 5.0, 10.0, 12.0, 4.0, 6.0, 1.0, 1.0, 1.0, 8.0, 0.0, 0.0, 10.0,
         10.0,
@@ -180,7 +178,7 @@ fn saeiou_and_crps_config_validation_and_serde() {
     assert!(cfg.validate_params().is_ok());
     let json = serde_json::to_string(&cfg).unwrap();
     assert!(json.contains("\"saeiou\"") && json.contains("\"vfl\""));
-    assert_eq!(serde_json::from_str::<LossConfig>(&json).unwrap(), cfg);
+    crate::test_util::assert_serde_rt(&cfg);
     for w in [-0.01, f32::NAN, f32::INFINITY] {
         assert!(LossConfig { dfl_crps_weight: w, ..LossConfig::default() }.validate_params().is_err());
     }

@@ -377,6 +377,19 @@ pub(crate) fn assert_serde_rt<T: Serialize + DeserializeOwned + PartialEq + Debu
     assert_eq!(&back, val, "serde round-trip mismatch: {json}");
 }
 
+/// Zero-weight unit-gain `RankTable<F>` with the given `shift`, for unit tests.
+pub(crate) fn test_rank_table<const F: usize>(shift: f32) -> crate::fusion::RankTable<F> {
+    crate::fusion::RankTable {
+        center: [0.0; F],
+        gain: [1.0; F],
+        bias: [0.0; 12],
+        output: [0.0; 12],
+        linear: [0.0; F],
+        shift,
+        input: [[0.0; 12]; F],
+    }
+}
+
 /// Build a FIFO (breadth-first) Rayon pool for deadlock-regression unit tests.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn breadth_first_pool(threads: usize) -> rayon::ThreadPool {

@@ -190,6 +190,10 @@ impl Graph {
         self.initializer(name, DataType::Float, dims, data.iter().copied().map(f32::to_le_bytes))
     }
 
+    pub(super) fn f32_scalar(&mut self, name: &str, val: f32) -> String {
+        self.f32_init(name, &[], &[val])
+    }
+
     pub(super) fn i64_const(&mut self, values: &[i64], scalar: bool) -> String {
         let mut key = values.to_vec();
         key.push(scalar as i64);
@@ -235,8 +239,29 @@ impl Graph {
     pub(super) fn cast_if(&mut self, cond: bool, name: &str, x: &str, to: DataType) -> String {
         if cond { self.cast(name, x, to) } else { x.to_string() }
     }
-    pub(super) fn cast_if_half(&mut self, name: &str, x: &str, to: DataType) -> String {
-        self.cast_if(self.is_half(), name, x, to)
+    pub(super) fn cast_f32(&mut self, name: &str, x: &str) -> String {
+        self.cast_if(self.is_half(), name, x, DataType::Float)
+    }
+    pub(super) fn cast_f16(&mut self, name: &str, x: &str) -> String {
+        self.cast_if(self.is_half(), name, x, DataType::Float16)
+    }
+    pub(super) fn f32_weight(&mut self, name: &str, f32_name: &str, t: &Tensor) -> Result<String> {
+        let w = self.weight(name, t)?;
+        Ok(self.cast_f32(f32_name, &w))
+    }
+    pub(super) fn conv_branch(
+        &mut self,
+        p: &str,
+        c0: &ConvBnAct,
+        c1: &ConvBnAct,
+        out: &Conv2d,
+        x: &str,
+        ch: i64,
+    ) -> Result<String> {
+        let y = self.conv(&format!("{p}.conv0"), c0, x)?;
+        let y = self.conv(&format!("{p}.conv1"), c1, &y)?;
+        let y = self.conv2d(&format!("{p}.out"), out, &y)?;
+        Ok(self.reshape(&format!("{p}.flat"), &y, &[0, ch, -1]))
     }
 
     pub(super) fn conv2d_inits(&mut self, p: &str, c: &Conv2d) -> Result<ConvInit> {
@@ -378,6 +403,33 @@ impl Graph {
     graph_axis_ops!(softmax => "Softmax", log_softmax => "LogSoftmax");
     graph_bin_ops!(add => "Add", sub => "Sub", mul => "Mul", div => "Div");
 
+    pub(super) fn detector_body(
+        &mut self,
+        d: &crate::model::Detector,
+        x: &str,
+        project_neck: bool,
+    ) -> Result<[String; 3]> {
+        match d {
+            crate::model::Detector::V1(m) => self.body(m, x, project_neck),
+            crate::model::Detector::V2(m) => self.body_v2(m, x, project_neck),
+        }
+    }
+
+    pub(super) fn detector_body_and_head(
+        &mut self,
+        d: &crate::model::Detector,
+        x: &str,
+        project_neck: bool,
+        are_outputs: bool,
+    ) -> Result<([String; 3], super::HeadNames)> {
+        let feats = self.detector_body(d, x, project_neck)?;
+        let head = match d {
+            crate::model::Detector::V1(m) => self.head(m, &feats, are_outputs)?,
+            crate::model::Detector::V2(m) => self.head_v2(m, &feats, are_outputs)?,
+        };
+        Ok((feats, head))
+    }
+
     pub(super) fn finish(
         self,
         input: OnnxValue,
@@ -454,38 +506,23 @@ mod tests {
         let special =
             [0.0, -0.0, 1.0, f32::NAN, f32::INFINITY, -f32::INFINITY, 1e-7, -3e-5, 65_519.0, 65_520.0];
         let row = Tensor::from_vec(special.to_vec(), [2, 5]).unwrap();
-        // A view whose rows are not contiguous, a tensor without elements and a scalar.
-        let column = row.transpose(0, 1).unwrap();
-        let empty = Tensor::from_vec(Vec::<f32>::new(), [0, 3]).unwrap();
-        let scalar = Tensor::from_vec(vec![2.5f32], &[] as &[usize]).unwrap();
-        // A contiguous view that starts inside its storage, and sources that are already half precision.
-        let second = row.narrow(0, 1, 1).unwrap();
         let half = row.to_dtype(DType::F16).unwrap();
-        let half_column = half.transpose(0, 1).unwrap();
         let mut weights = [
             ("row", row.clone()),
-            ("column", column),
-            ("empty", empty),
-            ("scalar", scalar),
-            ("second", second),
-            ("half", half),
-            ("half_column", half_column),
+            ("column", row.transpose(0, 1).unwrap()),
+            ("empty", Tensor::from_vec(Vec::<f32>::new(), [0, 3]).unwrap()),
+            ("scalar", Tensor::from_vec(vec![2.5f32], &[] as &[usize]).unwrap()),
+            ("second", row.narrow(0, 1, 1).unwrap()),
+            ("half", half.clone()),
+            ("half_column", half.transpose(0, 1).unwrap()),
         ]
-        .map(|(name, t)| (name.to_string(), t))
+        .map(|(n, t)| (n.to_string(), t))
         .to_vec();
-        // The length varints grow by a byte after 127 and 16,383 bytes, in either precision.
         for n in [31, 32, 63, 64, 4095, 4096, 8191, 8192] {
             weights.push((format!("n{n}"), Tensor::arange(0.0, n as f32, 1.0).unwrap()));
         }
         for elem in [DataType::Float, DataType::Float16] {
-            let value = |name: &str| OnnxValue { name: name.into(), dtype: elem.name(), shape: vec![] };
-            let encode = |v: &[f32]| -> Vec<u8> {
-                if elem == DataType::Float {
-                    v.iter().flat_map(|v| v.to_le_bytes()).collect()
-                } else {
-                    v.iter().flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes()).collect()
-                }
-            };
+            let val = |n: &str| OnnxValue { name: n.into(), dtype: elem.name(), shape: vec![] };
             let mut g = Graph::new(elem);
             let y = g.op("Relu", "relu", &[INPUT]);
             let mut expected = Msg(g.nodes.0.clone());
@@ -502,16 +539,20 @@ mod tests {
             );
             for (name, t) in &weights {
                 assert_eq!(g.weight(name, t).unwrap(), *name);
-                let values = t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-                expected.msg(5, &proto::tensor(name, elem, t.dims(), &encode(&values)));
+                let vs = t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+                let raw: Vec<u8> = if elem == DataType::Float {
+                    vs.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else {
+                    vs.iter().flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes()).collect()
+                };
+                expected.msg(5, &proto::tensor(name, elem, t.dims(), &raw));
             }
             assert!(g.weight("row", &row).unwrap_err().to_string().contains("mapped twice"));
             assert!(g.weight(&y, &row).unwrap_err().to_string().contains("clashes"));
             expected
                 .msg(11, &proto::value_info("in", elem, &[]))
                 .msg(12, &proto::value_info("out", elem, &[]));
-
-            let export = g.finish(value("in"), vec![value("out")], BTreeMap::new()).unwrap();
+            let export = g.finish(val("in"), vec![val("out")], BTreeMap::new()).unwrap();
             assert_eq!(export.initializers, 1 + weights.len());
             let mut header = Msg::default();
             header.msg_header(7, expected.0.len());
@@ -521,23 +562,23 @@ mod tests {
 
     #[test]
     fn a_weight_converted_during_the_export_is_an_error() {
-        let export = |elem, to: Option<DType>| {
-            let weight = Tensor::arange(0.0, 8.0, 1.0).unwrap();
+        let export = |elem: DataType, to: Option<DType>| {
+            let w = Tensor::arange(0.0, 8.0, 1.0).unwrap();
             let mut g = Graph::new(elem);
-            g.weight("w", &weight).unwrap();
-            if let Some(dtype) = to {
-                weight.to_dtype_(dtype).unwrap();
+            g.weight("w", &w).unwrap();
+            if let Some(dt) = to {
+                w.to_dtype_(dt).unwrap();
             }
-            let value = OnnxValue { name: "x".into(), dtype: elem.name(), shape: vec![] };
-            g.finish(value, vec![], BTreeMap::new()).map(|e| e.bytes)
+            let v = OnnxValue { name: "x".into(), dtype: elem.name(), shape: vec![] };
+            g.finish(v, vec![], BTreeMap::new()).map(|e| e.bytes)
         };
-        // One changes the byte count, the other only the type.
-        for dtype in [DType::F16, DType::U32] {
-            let err = export(DataType::Float, Some(dtype)).unwrap_err().to_string();
+        for dt in [DType::F16, DType::U32] {
+            let err = export(DataType::Float, Some(dt)).unwrap_err().to_string();
             assert!(err.contains("`w` changed during the export"), "{err}");
-            // A half-precision graph holds its own converted copy.
-            let half = |to| export(DataType::Float16, to).unwrap();
-            assert_eq!(half(Some(dtype)), half(None));
+            assert_eq!(
+                export(DataType::Float16, Some(dt)).unwrap(),
+                export(DataType::Float16, None).unwrap()
+            );
         }
     }
 }

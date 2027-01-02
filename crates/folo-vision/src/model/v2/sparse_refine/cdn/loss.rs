@@ -6,6 +6,7 @@ use folo_gpu::detect::ClsLossKind as GpuClsLossKind;
 use folo_gpu::{CdnBoxLossConfig, CdnClsLossConfig};
 use folo_nn::Result;
 
+use super::super::sample::remove_dfl_margin_xyxy;
 use super::DnBatch;
 use crate::loss::{ClsLossKind, LossConfig};
 
@@ -34,15 +35,8 @@ pub(in super::super) fn decode_dn_boxes_raw(
     let n = ax.numel();
     let dist = box_logits.reshape([n, 4, reg_max])?.softmax(2)?.mul(bins_1d)?.sum(2, false)?;
     let (dl, dt, dr, db) = split4(&dist)?;
-    let (mut x1, mut y1, mut x2, mut y2) =
-        (ax.sub(&dl.mul(st)?)?, ay.sub(&dt.mul(st)?)?, ax.add(&dr.mul(st)?)?, ay.add(&db.mul(st)?)?);
-    if dfl_margin > 0 {
-        let mf = dfl_margin as f32;
-        let dx = x2.sub(&x1)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
-        let dy = y2.sub(&y1)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
-        (x1, y1, x2, y2) = (x1.add(&dx)?, y1.add(&dy)?, x2.sub(&dx)?, y2.sub(&dy)?);
-    }
-    Ok((x1, y1, x2, y2))
+    let raw = (ax.sub(&dl.mul(st)?)?, ay.sub(&dt.mul(st)?)?, ax.add(&dr.mul(st)?)?, ay.add(&db.mul(st)?)?);
+    Ok(remove_dfl_margin_xyxy(raw, dfl_margin)?)
 }
 
 /// Device-native smooth CIoU + Charbonnier normalized L1 box loss and plain IoU (zero host syncs).
@@ -56,15 +50,14 @@ fn dn_box_ciou_l1(
     img_w: f32,
 ) -> folo_core::Result<(Tensor, Tensor)> {
     let (gt_x1, gt_y1, gt_x2, gt_y2) = split4(gt_boxes)?;
-
-    let w1 = pd_x2.sub(pd_x1)?.relu()?.add_scalar(EPS)?;
-    let h1 = pd_y2.sub(pd_y1)?.relu()?.add_scalar(EPS)?;
-    let w2 = gt_x2.sub(&gt_x1)?.relu()?.add_scalar(EPS)?;
-    let h2 = gt_y2.sub(&gt_y1)?.relu()?.add_scalar(EPS)?;
-
-    let iw = pd_x2.minimum(&gt_x2)?.sub(&pd_x1.maximum(&gt_x1)?)?.relu()?;
-    let ih = pd_y2.minimum(&gt_y2)?.sub(&pd_y1.maximum(&gt_y1)?)?.relu()?;
-    let inter = iw.mul(&ih)?;
+    let span = |a: &Tensor, b: &Tensor| b.sub(a)?.relu()?.add_scalar(EPS);
+    let (w1, h1) = (span(pd_x1, pd_x2)?, span(pd_y1, pd_y2)?);
+    let (w2, h2) = (span(&gt_x1, &gt_x2)?, span(&gt_y1, &gt_y2)?);
+    let inter = pd_x2
+        .minimum(&gt_x2)?
+        .sub(&pd_x1.maximum(&gt_x1)?)?
+        .relu()?
+        .mul(&pd_y2.minimum(&gt_y2)?.sub(&pd_y1.maximum(&gt_y1)?)?.relu()?)?;
     let union = w1.mul(&h1)?.add(&w2.mul(&h2)?)?.sub(&inter)?.relu()?.add_scalar(EPS)?;
     let iou = inter.div(&union)?;
 
@@ -72,12 +65,10 @@ fn dn_box_ciou_l1(
     let ch = pd_y2.maximum(&gt_y2)?.sub(&pd_y1.minimum(&gt_y1)?)?.relu()?;
     let dx = gt_x1.add(&gt_x2)?.sub(pd_x1)?.sub(pd_x2)?;
     let dy = gt_y1.add(&gt_y2)?.sub(pd_y1)?.sub(pd_y2)?;
-    let rho2 = dx.square()?.add(&dy.square()?)?.mul_scalar(0.25)?;
     let c2 = cw.square()?.add(&ch.square()?)?.add_scalar(EPS)?;
-    let rho2_over_c2 = rho2.div(&c2)?;
+    let rho2_over_c2 = dx.square()?.add(&dy.square()?)?.mul_scalar(0.25)?.div(&c2)?;
 
-    // Smooth device-native aspect term matching CIoU without host sync:
-    // atan(w/h) - pi/4 = atan((w - h)/(w + h)) ≈ u / (1 + 0.28125 * u^2).
+    // Smooth device-native aspect term: atan(w/h) - pi/4 = atan((w - h)/(w + h)) ≈ u / (1 + 0.28125 * u^2).
     let aspect = |w: &Tensor, h: &Tensor| -> folo_core::Result<Tensor> {
         let u = w.sub(h)?.div(&w.add(h)?.add_scalar(EPS)?)?;
         u.div(&u.square()?.mul_scalar(0.28125)?.add_scalar(1.0)?)
@@ -86,18 +77,16 @@ fn dn_box_ciou_l1(
         .sub(&aspect(&w1, &h1)?)?
         .square()?
         .mul_scalar(4.0 / (std::f32::consts::PI * std::f32::consts::PI))?;
-    let alpha = folo_core::with_no_grad(|| {
-        let raw = v.sub(&iou)?.add_scalar(1.0 + EPS)?;
-        v.div(&raw.maximum_scalar(EPS)?)
-    })?;
+    let alpha = folo_core::with_no_grad(|| v.div(&v.sub(&iou)?.add_scalar(1.0 + EPS)?.maximum_scalar(EPS)?))?;
     let ciou_loss = iou.rsub_scalar(1.0)?.add(&rho2_over_c2)?.add(&v.mul(&alpha)?)?;
 
-    // Smooth Charbonnier L1 on normalized xyxy coordinates in [0, 1].
-    let smooth_abs = |d: Tensor| d.square()?.add_scalar(1e-6)?.sqrt()?.sub_scalar(1e-3);
-    let l1 = smooth_abs(pd_x1.sub(&gt_x1)?.div_scalar(img_w)?)?
-        .add(&smooth_abs(pd_y1.sub(&gt_y1)?.div_scalar(img_h)?)?)?
-        .add(&smooth_abs(pd_x2.sub(&gt_x2)?.div_scalar(img_w)?)?)?
-        .add(&smooth_abs(pd_y2.sub(&gt_y2)?.div_scalar(img_h)?)?)?;
+    let smooth_abs = |a: &Tensor, b: &Tensor, s: f32| {
+        a.sub(b)?.div_scalar(s)?.square()?.add_scalar(1e-6)?.sqrt()?.sub_scalar(1e-3)
+    };
+    let l1 = smooth_abs(pd_x1, &gt_x1, img_w)?
+        .add(&smooth_abs(pd_y1, &gt_y1, img_h)?)?
+        .add(&smooth_abs(pd_x2, &gt_x2, img_w)?)?
+        .add(&smooth_abs(pd_y2, &gt_y2, img_h)?)?;
     Ok((ciou_loss.add(&l1)?, iou))
 }
 

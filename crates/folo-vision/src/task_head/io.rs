@@ -55,8 +55,8 @@ pub(crate) fn save(path: impl AsRef<Path>, meta: CustomMetadata, model: &dyn Mod
     Ok(save_weights_any(path, &FileMetadata::Custom(meta), model)?)
 }
 
-/// The config of a `task` file.
-pub(crate) fn read_config<H: DeserializeOwned>(file: &FoloFile, task: &str) -> Result<TaskConfig<H>> {
+/// Validates that `file` holds a custom `task` model of `SPEC` and returns its metadata.
+pub(crate) fn read_task_metadata<'a>(file: &'a FoloFile, task: &str) -> Result<&'a CustomMetadata> {
     let meta = file.as_custom_metadata().filter(|m| m.task.as_str() == task).ok_or_else(|| {
         Error::Config(format!("this .folo file holds a `{}` model, not a `{task}` model", file.task()))
     })?;
@@ -66,7 +66,12 @@ pub(crate) fn read_config<H: DeserializeOwned>(file: &FoloFile, task: &str) -> R
         meta.family,
         meta.spec
     );
-    let cfg: TaskConfig<H> = meta.parse_config()?;
+    Ok(meta)
+}
+
+/// The config of a `task` file.
+pub(crate) fn read_config<H: DeserializeOwned>(file: &FoloFile, task: &str) -> Result<TaskConfig<H>> {
+    let cfg: TaskConfig<H> = read_task_metadata(file, task)?.parse_config()?;
     config_error_if!(
         cfg.classes.len() != cfg.detector.num_classes,
         "folo.config has {} class names for {} classes",
@@ -76,6 +81,21 @@ pub(crate) fn read_config<H: DeserializeOwned>(file: &FoloFile, task: &str) -> R
     Ok(cfg)
 }
 
+/// Builds a detector from `detector_cfg` in `file`, checking its architecture and applying `imgsz`.
+pub(crate) fn build_detector_checked(
+    file: &FoloFile,
+    detector_cfg: &ModelConfig,
+    arch: &str,
+    imgsz: u32,
+    purpose: Purpose,
+    rng: &mut Rng,
+) -> Result<Detector> {
+    let mut det = Detector::for_task_file(file, detector_cfg, purpose, rng)?;
+    config_error_if!(det.arch() != arch, "folo.config says arch {arch}, but its detector is {}", det.arch());
+    det.set_imgsz(imgsz);
+    Ok(det)
+}
+
 /// The detector of the config `cfg` of `file`. See [`Detector::for_task_file`] for its weights.
 pub(crate) fn build_detector<H>(
     file: &FoloFile,
@@ -83,15 +103,8 @@ pub(crate) fn build_detector<H>(
     purpose: Purpose,
     rng: &mut Rng,
 ) -> Result<Detector> {
-    let mut det = Detector::for_task_file(file, &cfg.detector, purpose, rng)?;
-    config_error_if!(
-        det.arch() != cfg.arch,
-        "folo.config says arch {}, but its detector is {}",
-        cfg.arch,
-        det.arch()
-    );
+    let mut det = build_detector_checked(file, &cfg.detector, &cfg.arch, cfg.imgsz, purpose, rng)?;
     det.set_classes(cfg.classes.clone())?;
-    det.set_imgsz(cfg.imgsz);
     Ok(det)
 }
 

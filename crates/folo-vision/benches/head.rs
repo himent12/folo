@@ -1,7 +1,5 @@
-//! End-to-end prediction with the one-to-one head (top-k, no NMS) against the one-to-many head with NMS on the same
-//! trained `head = "o2o"` model (docs/MODEL.md §6.6). Run with
-//! `FOLO_BENCH_WEIGHTS=<o2o .folo> FOLO_BENCH_IMAGES=<folder> cargo bench -p folo-vision --bench head`
-//! (`FOLO_BENCH_DEVICE=cpu,gpu`, `FOLO_BENCH_IMGSZ=640`).
+//! End-to-end o2o (top-k) vs o2m (+NMS) head benchmark (`cargo bench -p folo-vision --bench head`).
+//! Env: `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_DEVICE=cpu,gpu`, `FOLO_BENCH_IMGSZ=640`.
 
 mod common;
 
@@ -13,13 +11,12 @@ use folo_vision::model::{FoloModel, HeadMode};
 use folo_vision::predict::{PredictConfig, Predictor};
 
 fn main() {
-    let Some((weights, dir)) = env_weights_images(
-        "set FOLO_BENCH_WEIGHTS (an o2o .folo) and FOLO_BENCH_IMAGES (a folder of images); skipping",
-    ) else {
+    let Some((weights, dir)) =
+        env_weights_images("set FOLO_BENCH_WEIGHTS (an o2o .folo) and FOLO_BENCH_IMAGES; skipping")
+    else {
         return;
     };
-    let imgsz: u32 = env("FOLO_BENCH_IMGSZ", 640);
-    let imgs = load_images(&dir, 16);
+    let (imgsz, imgs): (u32, _) = (env("FOLO_BENCH_IMGSZ", 640), load_images(&dir, 16));
     assert_eq!(imgs.len(), 16, "FOLO_BENCH_IMAGES needs at least 16 images");
     for dev in env_list("FOLO_BENCH_DEVICE", "cpu,gpu") {
         let device = match dev.as_str() {
@@ -34,7 +31,7 @@ fn main() {
             other => panic!("unknown device {other}"),
         };
         let model = FoloModel::open_on(&weights, device).expect("weights");
-        assert!(model.has_o2o(), "FOLO_BENCH_WEIGHTS must be an o2o model (folo train --head o2o)");
+        assert!(model.has_o2o(), "FOLO_BENCH_WEIGHTS must be an o2o model");
         println!(
             "{device} ({} rayon threads), imgsz {imgsz}, {} classes",
             rayon::current_num_threads(),
@@ -64,11 +61,10 @@ fn main() {
             }
             for (k, name) in ["o2o (top-k, no NMS)", "o2m + NMS"].into_iter().enumerate() {
                 let (n, w, p) = (wall[k].len(), median(&mut wall[k]), median(&mut post[k]));
-                let per_img = boxes[k] as f64 / (n * batch) as f64;
                 println!(
-                    "  b{batch:<2} {name:<20} median {w:>8.2} ms/call ({:>6.1} img/s)  postprocess {p:>6.3} ms/img  \
-                     {per_img:>5.1} boxes/img",
-                    1e3 * batch as f64 / w
+                    "  b{batch:<2} {name:<20} median {w:>8.2} ms/call ({:>6.1} img/s)  postprocess {p:>6.3} ms/img  {:>5.1} boxes/img",
+                    1e3 * batch as f64 / w,
+                    boxes[k] as f64 / (n * batch) as f64
                 );
             }
         }

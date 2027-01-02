@@ -168,17 +168,17 @@ fn extract_layer(m: &dyn Module) -> Option<GaugeLayer> {
         });
     }
     let block = any.downcast_ref::<WsQARepConv3x3>().filter(|b| !b.is_fused())?;
-    let (b, bn) = (block.branches.as_ref()?, block.bn.as_ref()?);
-    let f32s = [&b.w3x3, &b.w1x3, &b.w3x1, &b.w1x1, &bn.running_mean, &bn.running_var];
-    let dims = b.w3x3.dims();
-    let (c_out, c_in) = (block.out_channels, block.in_channels);
-    let ok = f32s.iter().all(|t| t.dtype() == DType::F32)
+    let (b, bn, c_out, c_in) =
+        (block.branches.as_ref()?, block.bn.as_ref()?, block.out_channels, block.in_channels);
+    let ok = [&b.w3x3, &b.w1x3, &b.w3x1, &b.w1x1, &bn.running_mean, &bn.running_var]
+        .iter()
+        .all(|t| t.dtype() == DType::F32)
         && b.gamma_id
             .as_ref()
             .is_none_or(|g| g.dtype() == DType::F32 && c_in == c_out && g.dims() == [c_out])
         && c_out > 0
         && c_in > 0
-        && dims == [c_out, c_in, 3, 3]
+        && b.w3x3.dims() == [c_out, c_in, 3, 3]
         && b.w1x3.dims() == [c_out, c_in, 1, 3]
         && b.w3x1.dims() == [c_out, c_in, 3, 1]
         && b.w1x1.dims() == [c_out, c_in, 1, 1]
@@ -313,22 +313,19 @@ fn rescale_ws_qarep_host(
         for ci in 0..r.c_in {
             let (b11, b33, b13) = (base_c + ci, (base_c + ci) * 9, (base_c + ci) * 3);
             let id = if ci == c { gamma_c } else { 0.0 };
-            // Exact equivalent 3x3 filter matching WsQARepConv3x3::effective_weight():
+            let (f, w3, w13, w31) =
+                (f64::from, &w3x3[b33..b33 + 9], &w1x3[b13..b13 + 3], &w3x1[b13..b13 + 3]);
             // W_eff = w3x3 + pad(w1x3) + pad(w3x1) + pad(w1x1) + diag_3x3(gamma_id).
             let k = [
-                f64::from(w3x3[b33]),
-                f64::from(w3x3[b33 + 1]) + f64::from(w3x1[b13]),
-                f64::from(w3x3[b33 + 2]),
-                f64::from(w3x3[b33 + 3]) + f64::from(w1x3[b13]),
-                f64::from(w3x3[b33 + 4])
-                    + f64::from(w1x3[b13 + 1])
-                    + f64::from(w3x1[b13 + 1])
-                    + f64::from(w1x1[b11])
-                    + id,
-                f64::from(w3x3[b33 + 5]) + f64::from(w1x3[b13 + 2]),
-                f64::from(w3x3[b33 + 6]),
-                f64::from(w3x3[b33 + 7]) + f64::from(w3x1[b13 + 2]),
-                f64::from(w3x3[b33 + 8]),
+                f(w3[0]),
+                f(w3[1]) + f(w31[0]),
+                f(w3[2]),
+                f(w3[3]) + f(w13[0]),
+                f(w3[4]) + f(w13[1]) + f(w31[1]) + f(w1x1[b11]) + id,
+                f(w3[5]) + f(w13[2]),
+                f(w3[6]),
+                f(w3[7]) + f(w31[2]),
+                f(w3[8]),
             ];
             sum_sq += k.iter().map(|&v| v * v).sum::<f64>();
         }
@@ -353,11 +350,11 @@ fn rescale_ws_qarep_host(
             (&r.w1x1, w1x1),
             (&r.running_mean, mu),
             (&r.running_var, var),
-        ] {
+        ]
+        .into_iter()
+        .chain(r.gamma_id.as_ref().zip(gamma_id))
+        {
             write_back_f32(dst, data)?;
-        }
-        if let (Some(gt), Some(g)) = (&r.gamma_id, gamma_id) {
-            write_back_f32(gt, g)?;
         }
     }
     Ok((rescaled, r.c_out))
@@ -372,10 +369,10 @@ mod tests {
     use super::*;
     use crate::model::blocks::{Fuse, Init};
     use crate::model::v2::WsQARepConv3x3;
-    use crate::test_util::max_abs_diff;
+    use crate::test_util::{f32v, max_abs_diff};
 
     fn rep_effective_channel_norms(rep: &WsQARepConv3x3) -> Vec<f32> {
-        let w = rep.effective_weight().unwrap().to_vec::<f32>().unwrap();
+        let w = f32v(&rep.effective_weight().unwrap());
         let fan = w.len() / rep.out_channels;
         (0..rep.out_channels)
             .map(|c| {
@@ -430,12 +427,11 @@ mod tests {
                     t.copy_from(&Tensor::rand_uniform([c_out], lo, hi, &mut rng)).unwrap();
                 }
             }
-
             let mut rep_before_fuse = clone_rep(&rep, seed + 1);
             rep_before_fuse.eval();
             rep_before_fuse.fuse_().unwrap();
             let x = Tensor::randn([2, c_in, 7, 7], 0.0, 1.0, &mut rng);
-            let snapshot = |r: &WsQARepConv3x3| {
+            let snap = |r: &WsQARepConv3x3| {
                 let _g = no_grad();
                 (
                     r.forward(&x).unwrap().to_vec::<f32>().unwrap(),
@@ -443,51 +439,33 @@ mod tests {
                     rep_effective_channel_norms(r),
                 )
             };
-            let (y_before, y_exp_before, norms_before) = snapshot(&rep);
-            let report = apply_floor_gauge_norm(&rep).unwrap();
+            let (y0, ye0, n0) = snap(&rep);
+            let r = apply_floor_gauge_norm(&rep).unwrap();
             assert_eq!(
                 [
-                    report.layers_visited,
-                    report.layers_rescaled,
-                    report.rep_layers_visited,
-                    report.rep_layers_rescaled,
-                    report.total_channels,
+                    r.layers_visited,
+                    r.layers_rescaled,
+                    r.rep_layers_visited,
+                    r.rep_layers_rescaled,
+                    r.total_channels
                 ],
-                [1, 1, 1, 1, c_out],
-                "c_in={c_in} c_out={c_out}"
+                [1, 1, 1, 1, c_out]
             );
-            assert!(report.channels_rescaled >= 5 && report.channels_rescaled < c_out);
-
-            let (y_after, y_exp_after, norms_after) = snapshot(&rep);
-            assert!(max_abs_diff(&y_before, &y_after) < 1e-5, "c_in={c_in} c_out={c_out}: eval diff");
-            assert!(
-                max_abs_diff(&y_exp_before, &y_exp_after) < 1e-5,
-                "c_in={c_in} c_out={c_out}: explicit diff"
-            );
-            for (c, (&b, &a)) in norms_before.iter().zip(&norms_after).enumerate() {
+            assert!(r.channels_rescaled >= 5 && r.channels_rescaled < c_out);
+            let (y1, ye1, n1) = snap(&rep);
+            assert!(max_abs_diff(&y0, &y1) < 1e-5 && max_abs_diff(&ye0, &ye1) < 1e-5);
+            for (&b, &a) in n0.iter().zip(&n1) {
                 let want = if b <= MIN_LIVE_NORM || b >= GAUGE_TARGET_NORM {
                     b
                 } else {
                     (b * MAX_ALPHA).min(GAUGE_TARGET_NORM)
                 };
-                assert!(
-                    (a - want).abs() <= 1e-5 * want.max(1.0),
-                    "c_in={c_in} c_out={c_out} ch {c}: norm before={b}, after={a}, want={want}"
-                );
+                assert!((a - want).abs() <= 1e-5 * want.max(1.0), "before={b} after={a} want={want}");
             }
-
             rep.fuse_().unwrap();
             let (f0, f1) = (rep_before_fuse.fused.as_ref().unwrap(), rep.fused.as_ref().unwrap());
-            let w_diff =
-                max_abs_diff(&f0.weight.to_vec::<f32>().unwrap(), &f1.weight.to_vec::<f32>().unwrap());
-            let b_diff = max_abs_diff(
-                &f0.bias.as_ref().unwrap().to_vec::<f32>().unwrap(),
-                &f1.bias.as_ref().unwrap().to_vec::<f32>().unwrap(),
-            );
-            assert!(
-                w_diff < 1e-5 && b_diff < 1e-5,
-                "c_in={c_in} c_out={c_out}: w={w_diff:.3e} b={b_diff:.3e}"
-            );
+            assert!(max_abs_diff(&f32v(&f0.weight), &f32v(&f1.weight)) < 1e-5);
+            assert!(max_abs_diff(&f32v(f0.bias.as_ref().unwrap()), &f32v(f1.bias.as_ref().unwrap())) < 1e-5);
         }
     }
 
@@ -514,28 +492,23 @@ mod tests {
         for m in [&fused_rep as &dyn Module, &f16_rep, &biased, &fused_cba] {
             assert_eq!(apply_floor_gauge_norm(m).unwrap(), GaugeNormReport::default());
         }
-
-        // Corrupt/non-finite/overflowing BN stats skip affected channels untouched.
-        let rep_bad_bn = WsQARepConv3x3::new(4, 6, &mut Init::new(&mut rng));
+        let rep_bad = WsQARepConv3x3::new(4, 6, &mut Init::new(&mut rng));
         let (bn_bad, w33_before) = {
             let _g = no_grad();
-            let bn = rep_bad_bn.bn.as_ref().unwrap();
+            let bn = rep_bad.bn.as_ref().unwrap();
             let mu = [f32::NAN, 0.1, 0.2, 0.3, f32::MAX, 0.25];
             let var = [0.5, f32::NAN, f32::INFINITY, -0.25, 0.5, 0.5];
             bn.running_mean.copy_from(&Tensor::from_slice(&mu, [6]).unwrap()).unwrap();
             bn.running_var.copy_from(&Tensor::from_slice(&var, [6]).unwrap()).unwrap();
-            (bn, rep_bad_bn.branches.as_ref().unwrap().w3x3.to_vec::<f32>().unwrap())
+            (bn, rep_bad.branches.as_ref().unwrap().w3x3.to_vec::<f32>().unwrap())
         };
-        assert_eq!(apply_floor_gauge_norm(&rep_bad_bn).unwrap().channels_rescaled, 1);
-        let (mu_after, var_after) =
+        assert_eq!(apply_floor_gauge_norm(&rep_bad).unwrap().channels_rescaled, 1);
+        let (mu_a, var_a) =
             (bn_bad.running_mean.to_vec::<f32>().unwrap(), bn_bad.running_var.to_vec::<f32>().unwrap());
-        let w33_after = rep_bad_bn.branches.as_ref().unwrap().w3x3.to_vec::<f32>().unwrap();
-        assert!(mu_after[0].is_nan() && var_after[1].is_nan());
-        assert!(var_after[2].is_infinite() && var_after[3] == -0.25 && mu_after[4] == f32::MAX);
-        assert!(mu_after[5].is_finite() && mu_after[5] > 0.25 && var_after[5].is_finite());
+        let w33_a = rep_bad.branches.as_ref().unwrap().w3x3.to_vec::<f32>().unwrap();
+        assert!(mu_a[0].is_nan() && var_a[1].is_nan() && var_a[2].is_infinite() && var_a[3] == -0.25);
+        assert!(mu_a[4] == f32::MAX && mu_a[5].is_finite() && mu_a[5] > 0.25 && var_a[5].is_finite());
         let fan33 = w33_before.len() / 6;
-        for ch in 0..5 {
-            assert_eq!(&w33_after[ch * fan33..(ch + 1) * fan33], &w33_before[ch * fan33..(ch + 1) * fan33]);
-        }
+        assert_eq!(&w33_a[..5 * fan33], &w33_before[..5 * fan33]);
     }
 }

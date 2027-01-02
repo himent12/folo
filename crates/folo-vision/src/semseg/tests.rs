@@ -4,8 +4,7 @@ use folo_data::dataset::semseg::{SemSegSample, SyntheticSemSeg, collate};
 use folo_data::synthetic::SyntheticConfig;
 use folo_data::{DataError, Letterbox, LetterboxOptions, Split};
 use folo_nn::Module;
-use folo_nn::io::{FoloFile, ModelConfig, Purpose};
-use folo_test_support::TestDir;
+use folo_nn::io::ModelConfig;
 
 use super::loss::tests::sample;
 use super::*;
@@ -13,10 +12,10 @@ use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, HeadMode};
 use crate::task_head::encoder;
 use crate::task_head::tests::{
-    assert_grad_norms_close, assert_named_tensors_eq, assert_same, configs, gpu_test_dtypes,
-    overfit_task_config, random_images, randomize,
+    assert_same, assert_task_file_meta, check_dense_grad_parity, configs, flat_params, gpu_forward_parity,
+    overfit_task_config, random_images, randomize, task_file_roundtrip, v1_v2_tests,
 };
-use crate::test_util::{f32v, test_gpu, test_gpu_context};
+use crate::test_util::{f32v, test_gpu};
 
 fn random_model(cfg: &ModelConfig, seed: u64) -> FoloSemSegModel {
     let model = FoloSemSegModel::new(cfg, &mut Rng::seed(seed)).unwrap();
@@ -126,56 +125,30 @@ fn logits_have_the_size_of_the_finest_level_and_survive_fusing() {
     assert!(e.to_string().contains("one of the 3 classes"), "{e}");
 }
 
-#[test]
-fn files_give_back_a_v1_model() {
-    check_files(&configs(2)[0]);
-}
-
-#[test]
-fn files_give_back_a_v2_model() {
-    check_files(&configs(2)[1]);
-}
+v1_v2_tests!(files_give_back_a_v1_model, files_give_back_a_v2_model => check_files, 2);
 
 fn check_files(cfg: &ModelConfig) {
-    let dir = TestDir::new("vision-semseg");
-    let (x, path) = (random_images([1, 3, 64, 64], 4), dir.join("semseg.folo"));
     let mut rng = Rng::seed(6);
     let mut detector = Detector::from_model_config(cfg, &mut rng).unwrap();
     detector.set_classes(vec!["road".into(), "sky".into()]).unwrap();
     detector.set_imgsz(64);
-    let mut model = FoloSemSegModel::from_detector(detector, 7, &mut rng).unwrap();
+    let model = FoloSemSegModel::from_detector(detector, 7, &mut rng).unwrap();
     randomize(&model, 7);
     model.eval();
-    for (fuse, half) in [(false, false), (true, false), (true, true)] {
-        if fuse && !model.is_fused() {
-            model.fuse().unwrap();
-        }
-        if half {
-            model.to_dtype(DType::F16).unwrap();
-        }
-        model.save(&path).unwrap();
-        let file = FoloFile::open(&path).unwrap();
-        assert_eq!(file.task().as_str(), "semseg");
-        let meta = file.as_custom_metadata().unwrap();
-        assert_eq!((meta.family.as_str(), meta.spec), ("folo-semseg", 1));
-        let config: serde_json::Value = meta.parse_config().unwrap();
-        assert_eq!(config["arch"], model.detector.arch());
-        assert_eq!(meta.arch, format!("{}-semseg", model.detector.arch()));
-        assert_eq!((&config["classes"][1], &config["imgsz"]), (&"sky".into(), &64.into()));
-        assert_eq!(config["ignore_index"], 7);
-        let back = FoloSemSegModel::open(&path).unwrap();
-        assert_eq!((back.is_fused(), back.ignore_index(), back.dtype()), (fuse, 7, DType::F32));
-        assert_eq!((back.detector.classes(), back.detector.imgsz()), (model.detector.classes(), 64));
-        assert_named_tensors_eq(&back, &model);
-        if !half {
-            let _g = no_grad();
-            assert_eq!(f32v(&back.forward(&x).unwrap()), f32v(&model.forward(&x).unwrap()));
-        }
-        assert_eq!(FoloSemSegModel::from_file(&file, Purpose::Training).is_err(), fuse);
-        let e = crate::segment::FoloSegmentModel::open(&path).err().unwrap().to_string();
-        assert!(e.contains("`semseg`"), "{e}");
-        assert!(Detector::open(&path).is_err());
-    }
+    task_file_roundtrip!(
+        dir: "vision-semseg", task: "semseg", model: model, ty: FoloSemSegModel,
+        fwd: |m, x| m.forward(x).unwrap(),
+        check: |file, m, back, fuse| {
+            let config = assert_task_file_meta(&file, "semseg", &m.detector.arch(), 64, Some((1, "sky")));
+            assert_eq!(config["ignore_index"], 7);
+            assert_eq!((back.is_fused(), back.ignore_index(), back.dtype()), (fuse, 7, DType::F32));
+            assert_eq!((back.detector.classes(), back.detector.imgsz()), (m.detector.classes(), 64));
+        },
+        wrong: |p| {
+            assert!(Detector::open(p).is_err());
+            crate::segment::FoloSegmentModel::open(p).err().unwrap().to_string()
+        },
+    );
 }
 
 /// Compares the classes of random scores with a plain reading of them, pixel by pixel, and returns the scores. All
@@ -248,22 +221,13 @@ fn class_masks_match_a_pixel_by_pixel_reference() {
 
 #[test]
 fn a_gpu_predicts_what_the_cpu_does() {
-    let Some((device, ctx)) = test_gpu_context() else { return };
-    let x = random_images([2, 3, 64, 96], 9);
-    for cfg in &configs(2) {
-        let mut model = random_model(cfg, 10);
-        model.fuse().unwrap();
-        let _g = no_grad();
-        let want = model.forward(&x).unwrap();
-        for (dtype, tol) in gpu_test_dtypes(&ctx, 3e-2) {
-            model.to_device(Device::Cpu).unwrap();
-            model.to_dtype(dtype).unwrap();
-            model.to_device(device).unwrap();
-            let got = model.forward(&x.to_device(device).unwrap().to_dtype(dtype).unwrap()).unwrap();
-            assert_same(&got, &want, tol, &format!("{} in {dtype}", model.detector.arch()));
-            assert_eq!(model.predict(&[Image::new(90, 60, [90; 3])], 64).unwrap().len(), 1);
-        }
-    }
+    gpu_forward_parity!(
+        configs(2),
+        Some(3e-2),
+        |cfg| random_model(cfg, 10),
+        |m, x| vec![m.forward(x).unwrap()],
+        |m| assert_eq!(m.predict(&[Image::new(90, 60, [90; 3])], 64).unwrap().len(), 1)
+    );
 }
 
 fn data(images: usize, imgsz: u32) -> SyntheticSemSeg {
@@ -289,43 +253,22 @@ fn batch(data: &dyn SemSegDataset, indices: &[usize]) -> folo_data::dataset::sem
 
 /// The loss reaches every weight, with the same gradients on a GPU.
 fn check_training_loss(cfg: &ModelConfig) {
-    let mut model = FoloSemSegModel::new(cfg, &mut Rng::seed(8)).unwrap();
+    let model = FoloSemSegModel::new(cfg, &mut Rng::seed(8)).unwrap();
     model.train();
     let batch = batch(&data(2, 64), &[0, 1]);
     let images = Tensor::from_vec(batch.images, batch.shape).unwrap();
-    let run = |model: &FoloSemSegModel, images: &Tensor| {
-        let logits = model.forward(images).unwrap();
-        let (loss, items) = semseg_loss(&logits, &batch.masks, 255, &SemSegLossConfig::default()).unwrap();
-        let grads = loss.backward().unwrap();
-        let read = |(name, p): (String, Tensor)| {
-            let grad = grads.get(&p).unwrap_or_else(|| panic!("{name} has no gradient"));
-            (name, f32v(grad))
-        };
-        (items, model.named_parameters().into_iter().map(read).collect::<Vec<_>>())
-    };
-    let (items, want) = run(&model, &images);
-    assert!(items.ce > 0.5 && items.dice > 0.3, "{items:?}");
-    let still: Vec<_> = want.iter().filter(|(_, g)| g.iter().all(|v| *v == 0.0)).map(|(n, _)| n).collect();
-    assert!(still.is_empty(), "no gradient reaches {still:?}");
-    assert!(want.iter().all(|(_, g)| g.iter().all(|v| v.is_finite())));
-
-    let Some((device, _)) = test_gpu_context() else { return };
-    model.to_device(device).unwrap();
-    let (on_gpu, got) = run(&model, &images.to_device(device).unwrap());
-    assert!((on_gpu.total() - items.total()).abs() < 1e-3 * items.total(), "{on_gpu:?}, not {items:?}");
-    // A bias before a norm has no effect: its gradient is the rounding error of a sum that should be zero.
-    assert_grad_norms_close(&got, &want, 0.02, 1e-6);
+    check_dense_grad_parity(model, &images, 0.02, 1e-6, |m, x| {
+        let (loss, items) =
+            semseg_loss(&m.forward(x).unwrap(), &batch.masks, 255, &Default::default()).unwrap();
+        assert!(items.ce > 0.5 && items.dice > 0.3, "{items:?}");
+        (loss, items.total())
+    });
 }
 
-#[test]
-fn training_loss_reaches_every_v1_weight_on_cpu_and_gpu() {
-    check_training_loss(&configs(3)[0]);
-}
-
-#[test]
-fn training_loss_reaches_every_v2_weight_on_cpu_and_gpu() {
-    check_training_loss(&configs(3)[1]);
-}
+v1_v2_tests!(
+    training_loss_reaches_every_v1_weight_on_cpu_and_gpu,
+    training_loss_reaches_every_v2_weight_on_cpu_and_gpu => check_training_loss, 3
+);
 
 /// Trains a v2 model on `data` and returns it with the mean loss of the first and the last epoch.
 fn overfit(data: &SyntheticSemSeg, epochs: usize) -> (FoloSemSegModel, [f32; 2]) {
@@ -403,7 +346,7 @@ fn trainer(cfg: TaskTrainConfig, images: usize) -> SemSegTrainer {
 }
 
 fn weights(model: &FoloSemSegModel) -> Vec<f32> {
-    model.parameters().iter().flat_map(f32v).collect()
+    flat_params(model)
 }
 
 /// The running statistics of the norms.

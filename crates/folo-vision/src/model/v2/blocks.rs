@@ -14,7 +14,7 @@ use std::sync::RwLock;
 
 use folo_core::cpu::gemm::{Strided, gemm};
 use folo_core::cpu::q8::{self, Grid};
-use folo_core::{Conv2dParams, DType, Device, Tensor, is_grad_enabled, no_grad};
+use folo_core::{Conv2dParams, DType, Device, Tensor, is_grad_enabled, with_no_grad};
 use folo_nn::{
     Activation, BatchNorm2d, Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, Linear, Module, ModuleList,
     Result, TensorKind, init,
@@ -116,16 +116,13 @@ impl QARepBranches {
     fn eye_on(&self, dev: Device, dt: DType, c: usize) -> Result<Tensor> {
         let lock = self.eye_cache.as_ref().expect("eye_cache present iff gamma_id is Some");
         {
-            let guard = lock.read().expect("eye_cache lock");
-            if guard.device() == dev && guard.dtype() == dt {
-                return Ok(guard.clone());
+            let g = lock.read().expect("eye_cache lock");
+            if g.device() == dev && g.dtype() == dt {
+                return Ok(g.clone());
             }
         }
-        let fresh = no_grad();
-        let eye = Tensor::eye(c).to_device(dev)?.to_dtype(dt)?;
-        drop(fresh);
-        let mut guard = lock.write().expect("eye_cache lock");
-        *guard = eye.clone();
+        let eye = with_no_grad(|| Tensor::eye(c).to_device(dev)?.to_dtype(dt))?;
+        *lock.write().expect("eye_cache lock") = eye.clone();
         Ok(eye)
     }
 }
@@ -230,10 +227,11 @@ impl WsQARepConv3x3 {
         {
             return Ok(w);
         }
-        let mut w = b.w3x3.clone();
-        w = w.add(&b.w1x3.pad(&[(1, 1), (0, 0)], 0.0)?)?;
-        w = w.add(&b.w3x1.pad(&[(0, 0), (1, 1)], 0.0)?)?;
-        w = w.add(&b.w1x1.pad(&[(1, 1), (1, 1)], 0.0)?)?;
+        let mut w = b
+            .w3x3
+            .add(&b.w1x3.pad(&[(1, 1), (0, 0)], 0.0)?)?
+            .add(&b.w3x1.pad(&[(0, 0), (1, 1)], 0.0)?)?
+            .add(&b.w1x1.pad(&[(1, 1), (1, 1)], 0.0)?)?;
         if let Some(gamma_id) = &b.gamma_id {
             let c = self.out_channels;
             let eye = b.eye_on(gamma_id.device(), gamma_id.dtype(), c)?;
@@ -557,44 +555,33 @@ impl HyperContext {
             let v_off = a_off + mn;
             let a_slice = &av_s[a_off..a_off + mn];
 
-            // 1. a_gather = softmax(a_logits, dim=-1) over n for each hyperedge row (AVX2).
             for r in 0..m {
                 attn_simd::softmax_row_copy(&a_slice[r * n..(r + 1) * n], &mut a_gather[r * n..(r + 1) * n]);
             }
-
-            // 2. a_bcast = softmax(a_logits, dim=1) over m (row-major contiguous AVX2).
             attn_simd::softmax_cols_row_major(a_slice, a_bcast, m, n, mx_buf, sum_buf);
-
-            // 3. e_t[m, cg] = a_gather[m, n] @ v[cg, n]^T (direct without transpose copy!).
-            let ga = Strided::lhs(a_gather, 0, n, 1);
-            let vb = Strided::rhs(av_s, v_off, 1, n);
-            gemm(m, cg, n, &ga, &vb, e_t, cg, false, true);
-
-            // 4. h1[m, cg] = silu(e_t @ w1^T + b1)
-            let et_a = Strided::lhs(e_t, 0, cg, 1);
-            let w1_b = Strided::rhs(w1, 0, 1, cg);
-            gemm(m, cg, cg, &et_a, &w1_b, h1, cg, false, true);
-            if let Some(bs) = b1 {
-                for row in h1.chunks_exact_mut(cg) {
-                    for (x, &bv) in row.iter_mut().zip(bs) {
-                        *x = folo_core::cpu::silu(*x + bv);
-                    }
-                }
-            } else {
-                for x in h1.iter_mut() {
-                    *x = folo_core::cpu::silu(*x);
-                }
+            gemm(
+                m,
+                cg,
+                n,
+                &Strided::lhs(a_gather, 0, n, 1),
+                &Strided::rhs(av_s, v_off, 1, n),
+                e_t,
+                cg,
+                false,
+                true,
+            );
+            gemm(m, cg, cg, &Strided::lhs(e_t, 0, cg, 1), &Strided::rhs(w1, 0, 1, cg), h1, cg, false, true);
+            match b1 {
+                Some(bs) => h1.chunks_exact_mut(cg).for_each(|row| {
+                    row.iter_mut().zip(bs).for_each(|(x, &bv)| *x = folo_core::cpu::silu(*x + bv));
+                }),
+                None => h1.iter_mut().for_each(|x| *x = folo_core::cpu::silu(*x)),
             }
-
-            // 5. e_ffn[m, cg] = h1 @ w2^T + b2; e_prime_t = e_t + e_ffn; g_scene = mean_m(e_prime_t)
-            let h1_a = Strided::lhs(h1, 0, cg, 1);
-            let w2_b = Strided::rhs(w2, 0, 1, cg);
-            gemm(m, cg, cg, &h1_a, &w2_b, e_ffn, cg, false, true);
+            gemm(m, cg, cg, &Strided::lhs(h1, 0, cg, 1), &Strided::rhs(w2, 0, 1, cg), e_ffn, cg, false, true);
             let gs_out = &mut g_scene[bi * cg..(bi + 1) * cg];
             gs_out.fill(0.0);
             for r in 0..m {
-                let row_et = &mut e_t[r * cg..(r + 1) * cg];
-                let row_ffn = &e_ffn[r * cg..(r + 1) * cg];
+                let (row_et, row_ffn) = (&mut e_t[r * cg..(r + 1) * cg], &e_ffn[r * cg..(r + 1) * cg]);
                 match b2 {
                     Some(bs) => {
                         for c in 0..cg {
@@ -612,15 +599,18 @@ impl HyperContext {
                     }
                 }
             }
-            for g in gs_out.iter_mut() {
-                *g *= inv_m;
-            }
-
-            // 6. y_ctx[cg, n] = e_prime_t^T[cg, m] @ a_bcast[m, n]
-            let ep_a = Strided::lhs(e_t, 0, 1, cg);
-            let ab_b = Strided::rhs(a_bcast, 0, n, 1);
-            let dst_y = &mut y_ctx[bi * cg * n..(bi + 1) * cg * n];
-            gemm(cg, n, m, &ep_a, &ab_b, dst_y, n, false, true);
+            gs_out.iter_mut().for_each(|g| *g *= inv_m);
+            gemm(
+                cg,
+                n,
+                m,
+                &Strided::lhs(e_t, 0, 1, cg),
+                &Strided::rhs(a_bcast, 0, n, 1),
+                &mut y_ctx[bi * cg * n..(bi + 1) * cg * n],
+                n,
+                false,
+                true,
+            );
         }
     }
 
@@ -873,7 +863,6 @@ mod tests {
     #[test]
     fn sppf_fused_max_pool_bit_exact_and_psa_hyper_conv_add_parity() {
         let mut rng = Rng::seed(4041);
-        // 1. Sppf L1-hot single-pass CPU max pool bit-exact parity (small + parallel >= 16_384, -0.0, +0.0, NaN)
         for &(b, c, h, w) in &[(1usize, 8usize, 5usize, 7usize), (2, 32, 17, 19)] {
             let mut sppf = Sppf::new(c, c, 5, &mut Init::new(&mut rng));
             sppf.eval();
@@ -884,19 +873,14 @@ mod tests {
             }
             let x = Tensor::from_vec(data, [b, c, h, w]).unwrap();
             let y_ref = sppf.forward(&x).unwrap().to_vec::<f32>().unwrap();
-            let y_fast = {
-                let _g = no_grad();
-                sppf.forward(&x).unwrap().to_vec::<f32>().unwrap()
-            };
+            let y_fast = with_no_grad(|| sppf.forward(&x).unwrap().to_vec::<f32>().unwrap());
             for (i, (&rf, &ff)) in y_ref.iter().zip(&y_fast).enumerate() {
                 assert!(
                     (rf.is_nan() && ff.is_nan()) || rf.to_bits() == ff.to_bits(),
-                    "sppf bit mismatch {b}x{c}x{h}x{w} idx={i}: ref={rf:?} fast={ff:?}"
+                    "sppf {b}x{c}x{h}x{w}[{i}]: {rf:?} vs {ff:?}"
                 );
             }
         }
-
-        // 2. PsaBlock and HyperContext conv2d_add parity on CPU + GPU (F32 & F16)
         let mut psa = PsaBlock::new(32, &mut Init::new(&mut rng)).unwrap();
         let mut hyper = HyperContext::new(32, 4, &mut Init::new(&mut rng));
         psa.eval();
@@ -906,8 +890,8 @@ mod tests {
         let x = Tensor::rand_uniform([2, 32, 8, 8], -1.0, 1.0, &mut rng);
         let (psa_ref, (hyp_ref, _)) = (psa.forward(&x).unwrap(), hyper.forward_with_scene(&x).unwrap());
         let check_pair = |psa: &PsaBlock, hyper: &HyperContext, inp: &Tensor, tol: f32, tag: &str| {
-            let _g = no_grad();
-            let (p, (h, _)) = (psa.forward(inp).unwrap(), hyper.forward_with_scene(inp).unwrap());
+            let (p, (h, _)) =
+                with_no_grad(|| (psa.forward(inp).unwrap(), hyper.forward_with_scene(inp).unwrap()));
             assert_eq!((p.dtype(), h.dtype()), (inp.dtype(), inp.dtype()));
             assert_tensors_close(&p, &psa_ref, tol, &format!("{tag} psa"));
             assert_tensors_close(&h, &hyp_ref, tol, &format!("{tag} hyper"));

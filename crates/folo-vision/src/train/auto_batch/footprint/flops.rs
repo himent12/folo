@@ -52,9 +52,7 @@ mod tests {
 
     #[test]
     fn every_size_costs_what_the_docs_say() {
-        let cents =
-            |config: &ModelConfig, imgsz| (forward_gflops(config, imgsz).unwrap() * 100.0).round() / 100.0;
-        // docs/MODEL.md: v1 at 640 and 320, and v2 at 640 in the compact and the older layout.
+        let cents = |c: &ModelConfig, sz| (forward_gflops(c, sz).unwrap() * 100.0).round() / 100.0;
         for (scale, v1, v1_320, compact, legacy) in [
             ("n", 6.54, 1.62, 5.43, 6.57),
             ("s", 21.59, 5.37, 18.20, 21.67),
@@ -62,17 +60,16 @@ mod tests {
             ("l", 87.15, 21.74, 83.32, 103.00),
             ("x", 195.27, 48.75, 135.57, 180.32),
         ] {
-            let config = ModelConfig::new(scale, 80).unwrap();
-            assert_eq!((cents(&config, 640), cents(&config, 320)), (v1, v1_320), "folo-{scale}");
+            let c = ModelConfig::new(scale, 80).unwrap();
+            assert_eq!((cents(&c, 640), cents(&c, 320)), (v1, v1_320), "folo-{scale}");
             for (spec, want) in [(FOLO2_SPEC, compact), (FOLO2_SPEC_LEGACY, legacy)] {
-                let config = ModelConfig::new_v2_spec(scale, 80, spec).unwrap();
-                assert_eq!(cents(&config, 640), want, "folo2-{scale} spec {spec}");
+                assert_eq!(cents(&ModelConfig::new_v2_spec(scale, 80, spec).unwrap(), 640), want);
             }
         }
     }
 
     #[test]
-    fn the_downloads_cost_what_the_benchmarks_say() {
+    fn downloads_backbones_refine_and_o2o_gflops() {
         let mut nano = ModelConfig::new("n", 80).unwrap();
         nano.compact_box = true;
         check(&nano, 640, 5.4877312);
@@ -81,46 +78,34 @@ mod tests {
         check(&small, 640, 20.458651648);
         (small.fdr_loops, small.mhc_neck) = (Some(1), Some(true));
         check(&small, 640, 20.562506752);
-        // Each refinement loop runs the same layers again.
         small.fdr_loops = Some(2);
         check(&small, 640, 20.666263552);
-    }
 
-    #[test]
-    fn a_pretrained_backbone_counts_with_its_linear_layers_and_attention() {
-        // 12 blocks on 40 × 40 patches of 384 channels: 67.95 in linear layers and 17.69 in attention, which four blocks
-        // run over the whole image and eight in 16 windows. 4.50 for the adapter, 2.81 for the neck and the head.
-        check(&v2(|c| c.vit_backbone = Some("dinov2_s".into())), 640, 92.950052864);
-        // 32 × 32 patches do not fill the windows of 10 × 10. They are padded.
-        check(&v2(|c| c.vit_backbone = Some("dinov2_s".into())), 512, 56.571957248);
         let reg4 = |rich: bool| {
             v2(|c| (c.vit_backbone, c.sta_rich) = (Some("dinov2_s_reg4".into()), rich.then_some(true)))
         };
-        check(&reg4(false), 640, 93.359095808);
-        check(&reg4(true), 640, 95.236087808);
-        // 69.66 in the blocks, 3.81 between and beside them, 2.81 for the neck and the head.
-        check(&v2(|c| c.convnext_backbone = Some("convnext_t".into())), 640, 76.290289664);
-    }
-
-    #[test]
-    fn query_refinement_counts_each_layer_and_each_new_look() {
         let refine = |layers: u32, iter: bool| {
             v2(|c| {
                 (c.sparse_refine_k, c.sparse_refine_layers, c.sparse_refine_iter) =
                     (Some(300), Some(layers), iter.then_some(true));
             })
         };
-        check(&refine(0, false), 640, 5.474789888);
-        check(&refine(3, false), 640, 5.663372288);
-        check(&refine(3, true), 640, 5.702002688);
-    }
-
-    #[test]
-    fn a_one_to_one_head_does_not_count_twice() {
+        for (cfg, sz, want) in [
+            (v2(|c| c.vit_backbone = Some("dinov2_s".into())), 640, 92.950052864),
+            (v2(|c| c.vit_backbone = Some("dinov2_s".into())), 512, 56.571957248),
+            (reg4(false), 640, 93.359095808),
+            (reg4(true), 640, 95.236087808),
+            (v2(|c| c.convnext_backbone = Some("convnext_t".into())), 640, 76.290289664),
+            (refine(0, false), 640, 5.474789888),
+            (refine(3, false), 640, 5.663372288),
+            (refine(3, true), 640, 5.702002688),
+        ] {
+            check(&cfg, sz, want);
+        }
         for mut config in [ModelConfig::new("n", 80).unwrap(), v2(|c| c.fdr_loops = Some(1))] {
-            let one_to_many = forward_gflops(&config, 640).unwrap();
+            let o2m = forward_gflops(&config, 640).unwrap();
             config.head = "o2o".into();
-            check(&config, 640, one_to_many);
+            check(&config, 640, o2m);
         }
     }
 
@@ -136,14 +121,13 @@ mod tests {
         ] {
             assert!(forward_gflops(&config, 640).is_err(), "{config:?}");
         }
-        // Any image size gives a number, even one that no model takes.
         for imgsz in [0, 1, 33, u32::MAX] {
             for vit in [None, Some("dinov2_s".to_string())] {
-                let refined = v2(|c| (c.vit_backbone, c.sparse_refine_k) = (vit, Some(300)));
-                assert!(forward_gflops(&refined, imgsz).unwrap().is_finite(), "{imgsz}");
+                let c = v2(|c| (c.vit_backbone, c.sparse_refine_k) = (vit, Some(300)));
+                assert!(forward_gflops(&c, imgsz).unwrap().is_finite(), "{imgsz}");
             }
-            let attention = v2(|c| (c.area_attn, c.aifi_layers) = (Some(true), Some(1)));
-            assert!(forward_gflops(&attention, imgsz).unwrap().is_finite(), "{imgsz}");
+            let c = v2(|c| (c.area_attn, c.aifi_layers) = (Some(true), Some(1)));
+            assert!(forward_gflops(&c, imgsz).unwrap().is_finite(), "{imgsz}");
         }
     }
 }

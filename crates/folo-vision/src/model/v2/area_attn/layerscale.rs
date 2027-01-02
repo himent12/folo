@@ -115,6 +115,16 @@ impl DeltaBuf {
 /// When both `x` and `delta` have unique tight backing storage (e.g., the second LayerScale
 /// `mid + gamma2 * ffn_out`), extracts both buffers via [`Tensor::try_into_unique_cpu_f32`] and
 /// computes in parallel with zero locks and zero allocations, recycling `x`'s buffer afterwards.
+struct PooledF32(Vec<f32>);
+impl Drop for PooledF32 {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        if !v.is_empty() {
+            folo_core::cpu::recycle_buffer(v);
+        }
+    }
+}
+
 pub(super) fn try_layerscale_residual_cpu_owned(
     x: Tensor,
     delta: Tensor,
@@ -124,28 +134,15 @@ pub(super) fn try_layerscale_residual_cpu_owned(
     let Some((b, c, h, w, hw, _total)) = check_layerscale_dims(&x, &delta, gamma, out_dtype) else {
         return Ok(OwnedResidualOutcome::Fallback { x, delta });
     };
-
     match x.try_into_unique_cpu_f32() {
         Ok(x_vec) => {
-            let gamma_vec = match folo_core::cpu::snapshot_f32(gamma) {
-                Ok(g) => g,
-                Err(err) => {
-                    folo_core::cpu::recycle_buffer(x_vec);
-                    return Err(err);
-                }
-            };
+            let x_guard = PooledF32(x_vec);
+            let gamma_vec = folo_core::cpu::snapshot_f32(gamma)?;
             let mut d_vec = match delta.try_into_unique_cpu_f32() {
                 Ok(v) => v,
-                Err(delta) => match folo_core::cpu::snapshot_f32(&delta) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        folo_core::cpu::recycle_buffer(x_vec);
-                        return Err(err);
-                    }
-                },
+                Err(delta) => folo_core::cpu::snapshot_f32(&delta)?,
             };
-            layerscale_residual_inplace_slices(&x_vec, &mut d_vec, &gamma_vec, b, c, hw);
-            folo_core::cpu::recycle_buffer(x_vec);
+            layerscale_residual_inplace_slices(&x_guard.0, &mut d_vec, &gamma_vec, b, c, hw);
             Ok(OwnedResidualOutcome::Computed(Tensor::from_vec(d_vec, [b, c, h, w])?))
         }
         Err(x) => match try_layerscale_residual_cpu(&x, delta, gamma, out_dtype)? {
@@ -183,7 +180,10 @@ pub(super) fn try_layerscale_residual_cpu(
     if !use_par {
         let run_serial = |dst: &mut [f32]| {
             try_serial_with_x(x, x_range.clone(), |xs| {
-                layerscale_residual_inplace_slices_serial(xs, dst, &gamma_vec, b, c, hw);
+                if let Some(t) = checked_total(b, c, hw, "layerscale: total overflow") {
+                    assert!(xs.len() >= t && dst.len() >= t && gamma_vec.len() >= c);
+                    layerscale_chunk_inplace(0, &xs[..t], &mut dst[..t], &gamma_vec, c, hw);
+                }
             })
         };
         return match delta.try_into_unique_cpu_f32() {
@@ -253,7 +253,10 @@ pub(super) fn try_layerscale_residual_cpu(
 
     let ok_done = (ok.load(Ordering::Acquire) && x.storage_write_generation() == before_gen)
         || try_serial_with_x(x, x_range, |xs| {
-            layerscale_residual_out_slices_serial(xs, d_slice, &gamma_vec, &mut out, b, c, hw);
+            if let Some(t) = checked_total(b, c, hw, "layerscale: total overflow") {
+                assert!(xs.len() >= t && d_slice.len() >= t && out.len() >= t && gamma_vec.len() >= c);
+                layerscale_chunk_out(0, &xs[..t], &d_slice[..t], &gamma_vec, &mut out[..t], c, hw);
+            }
         });
     if ok_done {
         delta_buf.recycle();
@@ -323,37 +326,6 @@ fn layerscale_chunk_out(
             *o = g.mul_add(d, x);
         }
     }
-}
-
-fn layerscale_residual_inplace_slices_serial(
-    xs: &[f32],
-    ds: &mut [f32],
-    gs: &[f32],
-    b: usize,
-    c: usize,
-    hw: usize,
-) {
-    let Some(total) = checked_total(b, c, hw, "layerscale_residual_inplace_slices: total overflow") else {
-        return;
-    };
-    assert!(xs.len() >= total && ds.len() >= total && gs.len() >= c);
-    layerscale_chunk_inplace(0, &xs[..total], &mut ds[..total], gs, c, hw);
-}
-
-fn layerscale_residual_out_slices_serial(
-    xs: &[f32],
-    ds: &[f32],
-    gs: &[f32],
-    out: &mut [f32],
-    b: usize,
-    c: usize,
-    hw: usize,
-) {
-    let Some(total) = checked_total(b, c, hw, "layerscale_residual_out_slices: total overflow") else {
-        return;
-    };
-    assert!(xs.len() >= total && ds.len() >= total && out.len() >= total && gs.len() >= c);
-    layerscale_chunk_out(0, &xs[..total], &ds[..total], gs, &mut out[..total], c, hw);
 }
 
 /// Fused in-place LayerScale residual over contiguous NCHW slices: `ds[b, c, i] = xs[b, c, i] + gs[c] * ds[b, c, i]`.

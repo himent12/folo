@@ -148,6 +148,14 @@ impl SparseRefineLayer {
         Ok(folo_gpu::try_sparse_geo_bias(boxes_xyxy, &self.geo1.weight, b1, &self.geo2.weight)?)
     }
 
+    fn check_dq(&self, x: &Tensor) -> Result<(usize, usize)> {
+        let (b, n, d_q) = x.dims3()?;
+        if d_q != self.d_q {
+            return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
+        }
+        Ok((b, n))
+    }
+
     /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, K, d_q]` and `geo_rel: [B, K, K, 5]`
     /// (both `F32`), returning `[B, K, d_q]` in `F32`.
     pub fn forward_with_geo(&self, x: &Tensor, geo_rel: &Tensor) -> Result<Tensor> {
@@ -163,10 +171,7 @@ impl SparseRefineLayer {
         geo_rel: &Tensor,
         attn_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let (_, _, d_q) = x.dims3()?;
-        if d_q != self.d_q {
-            return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
-        }
+        self.check_dq(x)?;
         let geo_bias = self.project_geo_bias_with_chunk(geo_rel, GEO_MLP_MAX_ROWS)?;
         self.forward_with_bias_and_mask(x, &geo_bias, attn_mask)
     }
@@ -181,10 +186,7 @@ impl SparseRefineLayer {
         boxes_xyxy: &Tensor,
         attn_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let (b, n, d_q) = x.dims3()?;
-        if d_q != self.d_q {
-            return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
-        }
+        let (b, n) = self.check_dq(x)?;
         if boxes_xyxy.dims() != [b, n, 4] {
             return Err(Error::Invalid(format!(
                 "SparseRefineLayer: boxes_xyxy {:?} does not match expected [{b}, {n}, 4]",
@@ -210,10 +212,7 @@ impl SparseRefineLayer {
         cached_geo_rel: &mut Option<Tensor>,
         attn_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let (_, _, d_q) = x.dims3()?;
-        if d_q != self.d_q {
-            return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
-        }
+        self.check_dq(x)?;
         if !x.device().is_cpu() {
             let xyxy = match boxes_xyxy {
                 Some(t) => t,

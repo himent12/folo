@@ -275,106 +275,66 @@ pub struct Trainer {
 
 type BatchSource = Box<dyn Iterator<Item = Result<(Batch, Option<folo_gpu::Staged>)>> + Send>;
 
-impl Trainer {
-    /// The resolved configuration (`folo.train`).
-    pub fn config(&self) -> &TrainConfig {
-        &self.cfg
-    }
-    /// The device the run trains on.
-    pub fn device(&self) -> Device {
-        self.device
-    }
-    /// The live training model (v1 `folo-*`; panics on `folo2-*`).
-    pub fn model(&self) -> &FoloModel {
-        self.model
-            .as_v1()
-            .expect("Trainer::model() requires a FOLO v1 model; use Trainer::detector() or Trainer::model_v2() for folo2-*")
-    }
-    /// The live training detector (`folo-*` or `folo2-*`).
-    pub fn detector(&self) -> &Detector {
-        &self.model
-    }
-    /// The live FOLO v2 training model, if training `folo2-*`.
-    pub fn model_v2(&self) -> Option<&FoloV2Model> {
-        self.model.as_v2()
-    }
-    /// The EMA model (eval mode, v1 `folo-*`), if the run keeps one.
-    pub fn ema_model(&self) -> Option<&FoloModel> {
-        self.ema.as_ref().and_then(|e| e.module().as_v1())
-    }
-    /// The EMA detector (`folo-*` or `folo2-*`, eval mode), if the run keeps one.
-    pub fn ema_detector(&self) -> Option<&Detector> {
-        self.ema.as_ref().map(|e| e.module())
-    }
-    /// The EMA FOLO v2 model (eval mode), if training `folo2-*` with EMA enabled.
-    pub fn ema_model_v2(&self) -> Option<&FoloV2Model> {
-        self.ema.as_ref().and_then(|e| e.module().as_v2())
-    }
-    /// The optimizer the config resolved to.
-    pub fn optimizer(&self) -> ResolvedOptim {
-        self.resolved
-    }
-    /// The optimizer's parameter groups.
-    pub fn param_groups(&self) -> &[folo_nn::optim::ParamGroup] {
-        self.opt.groups()
-    }
-    /// Training-only distillation projection adapters (`distill_adapter.*`), if CWD, cross-scale
-    /// CrossKD, or VFM P5/P4/P3 adapters are active.
-    pub fn distill_adapters(&self) -> Option<&crate::loss::distill::DistillAdapters> {
-        self.distill_adapters.as_ref()
-    }
-    /// Training-only auxiliary backbone supervision head (`aux_head.*`), if `aux_head_gain > 0`.
-    pub fn aux_head(&self) -> Option<&AuxBackboneHead> {
-        self.aux_head.as_ref()
-    }
-    /// The low-rank adapters (`lora.*`), if `lora_rank > 0`.
-    pub fn lora_adapters(&self) -> Option<&folo_nn::lora::LoraAdapters> {
-        self.lora.as_ref().map(lora::LoraRun::adapters)
-    }
-    /// Training batches per epoch, `nb`.
-    pub fn batches_per_epoch(&self) -> usize {
-        self.nb
-    }
-    /// Batches per accumulation window.
-    pub fn accumulate(&self) -> usize {
-        self.accumulate
-    }
-    /// The LR schedule.
-    pub fn schedule(&self) -> &LrSchedule {
-        &self.sched
-    }
-    /// Epochs completed so far.
-    pub fn epochs_completed(&self) -> u32 {
-        self.epoch
-    }
-    /// The early-stopping state.
-    pub fn best(&self) -> BestState {
-        self.best
-    }
-    /// Non-finite batches in a row so far.
-    pub fn nonfinite_streak(&self) -> usize {
-        self.consecutive_bad
-    }
-    /// The [`schedule_warnings`] of this run.
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
-    }
-    /// The loss scaler of a mixed-precision run (`amp`).
-    pub fn loss_scaler(&self) -> Option<&GradScaler> {
-        self.scaler.as_ref()
-    }
-    /// The flag [`TrainOptions::stop`] that stops this run.
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
-    }
-    /// The GPU auto-batch sizing plan, when [`TrainConfig::auto_batch`] ran on a GPU.
-    pub fn auto_batch_plan(&self) -> Option<&AutoBatchPlan> {
-        self.auto_batch_plan.as_ref()
-    }
+macro_rules! trainer_getters {
+    ($s:ident; $($(#[$m:meta])* $name:ident -> $ty:ty => $body:expr;)*) => {
+        $($(#[$m])* pub fn $name(&$s) -> $ty { $body })*
+    };
+}
 
-    /// The files the run took weights from, `None` when it was resumed from a checkpoint that does not say.
-    pub fn sources(&self) -> Option<&SourceFiles> {
-        self.sources.as_ref()
+impl Trainer {
+    trainer_getters! {
+        self;
+        /// The resolved configuration (`folo.train`).
+        config -> &TrainConfig => &self.cfg;
+        /// The device the run trains on.
+        device -> Device => self.device;
+        /// The live training model (v1 `folo-*`; panics on `folo2-*`).
+        model -> &FoloModel => self.model.as_v1().expect(
+            "Trainer::model() requires a FOLO v1 model; use Trainer::detector() or Trainer::model_v2() for folo2-*"
+        );
+        /// The live training detector (`folo-*` or `folo2-*`).
+        detector -> &Detector => &self.model;
+        /// The live FOLO v2 training model, if training `folo2-*`.
+        model_v2 -> Option<&FoloV2Model> => self.model.as_v2();
+        /// The EMA model (eval mode, v1 `folo-*`), if the run keeps one.
+        ema_model -> Option<&FoloModel> => self.ema.as_ref().and_then(|e| e.module().as_v1());
+        /// The EMA detector (`folo-*` or `folo2-*`, eval mode), if the run keeps one.
+        ema_detector -> Option<&Detector> => self.ema.as_ref().map(|e| e.module());
+        /// The EMA FOLO v2 model (eval mode), if training `folo2-*` with EMA enabled.
+        ema_model_v2 -> Option<&FoloV2Model> => self.ema.as_ref().and_then(|e| e.module().as_v2());
+        /// The optimizer the config resolved to.
+        optimizer -> ResolvedOptim => self.resolved;
+        /// The optimizer's parameter groups.
+        param_groups -> &[folo_nn::optim::ParamGroup] => self.opt.groups();
+        /// Training-only distillation projection adapters (`distill_adapter.*`), if CWD, cross-scale
+        /// CrossKD, or VFM P5/P4/P3 adapters are active.
+        distill_adapters -> Option<&crate::loss::distill::DistillAdapters> => self.distill_adapters.as_ref();
+        /// Training-only auxiliary backbone supervision head (`aux_head.*`), if `aux_head_gain > 0`.
+        aux_head -> Option<&AuxBackboneHead> => self.aux_head.as_ref();
+        /// The low-rank adapters (`lora.*`), if `lora_rank > 0`.
+        lora_adapters -> Option<&folo_nn::lora::LoraAdapters> => self.lora.as_ref().map(lora::LoraRun::adapters);
+        /// Training batches per epoch, `nb`.
+        batches_per_epoch -> usize => self.nb;
+        /// Batches per accumulation window.
+        accumulate -> usize => self.accumulate;
+        /// The LR schedule.
+        schedule -> &LrSchedule => &self.sched;
+        /// Epochs completed so far.
+        epochs_completed -> u32 => self.epoch;
+        /// The early-stopping state.
+        best -> BestState => self.best;
+        /// Non-finite batches in a row so far.
+        nonfinite_streak -> usize => self.consecutive_bad;
+        /// The [`schedule_warnings`] of this run.
+        warnings -> &[String] => &self.warnings;
+        /// The loss scaler of a mixed-precision run (`amp`).
+        loss_scaler -> Option<&GradScaler> => self.scaler.as_ref();
+        /// The flag [`TrainOptions::stop`] that stops this run.
+        stop_flag -> Arc<AtomicBool> => self.stop.clone();
+        /// The GPU auto-batch sizing plan, when [`TrainConfig::auto_batch`] ran on a GPU.
+        auto_batch_plan -> Option<&AutoBatchPlan> => self.auto_batch_plan.as_ref();
+        /// The files the run took weights from, `None` when it was resumed from a checkpoint that does not say.
+        sources -> Option<&SourceFiles> => self.sources.as_ref();
     }
 
     fn stopping(&self) -> bool {
@@ -429,7 +389,8 @@ impl Trainer {
             obj[SOURCES_KEY] = serde_json::json!(s);
         }
         if let Some(s) = &self.swarm {
-            obj["swarm"] = serde_json::json!({"rank": s.rank(), "size": s.size(), "local_images": s.images(self.loader.epoch_len())});
+            let local = s.images(self.loader.epoch_len());
+            obj["swarm"] = serde_json::json!({"rank": s.rank(), "size": s.size(), "local_images": local});
         }
         obj
     }

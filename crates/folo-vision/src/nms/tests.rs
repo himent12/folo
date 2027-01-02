@@ -10,6 +10,15 @@ fn lcg(state: &mut u64) -> f32 {
     (*state >> 40) as f32 / (1u64 << 24) as f32
 }
 
+fn rand_box(s: &mut u64, span: f32, min_sz: f32, sz_span: f32) -> Xyxy {
+    let (x, y) = (lcg(s) * span, lcg(s) * span);
+    b(x, y, x + min_sz + lcg(s) * sz_span, y + min_sz + lcg(s) * sz_span)
+}
+
+fn rand_boxes(s: &mut u64, n: usize, span: f32, min_sz: f32, sz_span: f32) -> Vec<Xyxy> {
+    (0..n).map(|_| rand_box(s, span, min_sz, sz_span)).collect()
+}
+
 #[test]
 fn basic_class_aware_sparse_ties_and_post_filters() {
     let boxes = [b(0., 0., 10., 10.), b(1., 1., 11., 11.), b(0., 0., 10., 10.), b(50., 50., 60., 60.)];
@@ -53,8 +62,7 @@ fn rows_pairs_and_candidates_match_split_nms() {
     let (a, nc, mut state) = (5000usize, 3usize, 12345u64);
     let (mut rows, mut boxes, mut scores) = (Vec::with_capacity(a * (4 + nc)), Vec::new(), Vec::new());
     for _ in 0..a {
-        let (x, y) = (lcg(&mut state) * 600.0, lcg(&mut state) * 600.0);
-        let bx = b(x, y, x + 5.0 + lcg(&mut state) * 60.0, y + 5.0 + lcg(&mut state) * 60.0);
+        let bx = rand_box(&mut state, 600.0, 5.0, 60.0);
         rows.extend_from_slice(&bx.to_array());
         boxes.push(bx);
         for _ in 0..nc {
@@ -138,12 +146,7 @@ fn rows_pairs_and_candidates_match_split_nms() {
 fn nms_sorted_avx2_matches_naive_across_vector_lengths() {
     for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
         let mut s = 0x1234_5678u64 ^ n as u64;
-        let boxes: Vec<Xyxy> = (0..n)
-            .map(|_| {
-                let (x, y) = (lcg(&mut s) * 40.0, lcg(&mut s) * 40.0);
-                b(x, y, x + 2.0 + lcg(&mut s) * 20.0, y + 2.0 + lcg(&mut s) * 20.0)
-            })
-            .collect();
+        let boxes = rand_boxes(&mut s, n, 40.0, 2.0, 20.0);
         let (thr, (kept, own)) = (0.45f32, nms_sorted_with_owner(&boxes, 0.45, n));
         let (mut ref_sup, mut ref_kept, mut ref_own) = (vec![false; n], Vec::new(), vec![u32::MAX; n]);
         for i in 0..n {
@@ -219,9 +222,8 @@ fn soft_nms_decay_monotonicity_boundaries_ties_and_degenerate() {
             out.len() == 4
                 && out.windows(2).all(|w| w[0].1 >= w[1].1)
                 && out.iter().all(|&(i, s)| s <= cscores[i])
-        );
-        assert!(
-            out.iter().find(|&&(i, _)| i == 1).unwrap().1 > out.iter().find(|&&(i, _)| i == 3).unwrap().1
+                && out.iter().find(|&&(i, _)| i == 1).unwrap().1
+                    > out.iter().find(|&&(i, _)| i == 3).unwrap().1
         );
     }
 
@@ -321,34 +323,16 @@ fn diou_nms_behavior_ownership_and_random_reference_parity() {
 
     let mut s = 0xD100_BEEFu64;
     for &thr in &[-0.25f32, 0.0, 0.35, 0.55, 0.85] {
-        let mut rboxes: Vec<Xyxy> = (0..45)
-            .map(|i| match i {
-                3 => b(5., 5., 5., 5.),
-                7 => b(20., 20., 10., 10.),
-                _ => {
-                    let (x, y) = (lcg(&mut s) * 25.0, lcg(&mut s) * 25.0);
-                    b(x, y, x + 5.0 + lcg(&mut s) * 12.0, y + 5.0 + lcg(&mut s) * 12.0)
-                }
-            })
-            .collect();
+        let mut rboxes = rand_boxes(&mut s, 45, 25.0, 5.0, 12.0);
+        (rboxes[3], rboxes[7]) = (b(5., 5., 5., 5.), b(20., 20., 10., 10.));
         rboxes.push(b(f32::NAN, 0., 10., 10.));
         let rscores: Vec<f32> = (0..rboxes.len()).map(|_| (lcg(&mut s) * 10.0).floor() / 10.0).collect();
         let rclasses: Vec<u32> = (0..rboxes.len()).map(|i| (i % 3) as u32).collect();
         for agnostic in [false, true] {
             let got =
                 batched_nms_with_kind(&rboxes, &rscores, &rclasses, thr, 0.0, 20, agnostic, NmsKind::Diou);
-            let mut order: Vec<usize> = (0..rboxes.len()).collect();
-            order.sort_by(|&i, &j| rscores[j].total_cmp(&rscores[i]).then(i.cmp(&j)));
-            let mut want = Vec::new();
-            for i in order {
-                if !want.iter().any(|&(k, _): &(usize, f32)| {
-                    (agnostic || rclasses[k] == rclasses[i])
-                        && iou(&rboxes[k], &rboxes[i], IouKind::Diou) > thr
-                }) {
-                    want.push((i, rscores[i]));
-                }
-            }
-            want.truncate(20);
+            let want_idx = naive_batched_ref(&rboxes, &rscores, &rclasses, thr, 20, agnostic, false, true).0;
+            let want: Vec<_> = want_idx.into_iter().map(|i| (i, rscores[i])).collect();
             assert_eq!(got, want);
         }
     }
@@ -407,25 +391,40 @@ fn naive_batched_ref(
 }
 
 #[track_caller]
-fn check_batched_parity(boxes: &[Xyxy], scores: &[f32], classes: &[u32], caps: &[usize], tag: &str) {
-    for &cap in caps {
-        for agnostic in [false, true] {
-            for diou in [false, true] {
-                for own in [false, true] {
-                    assert_eq!(
-                        kernel::batched_nms_inner(boxes, scores, classes, 0.5, cap, agnostic, own, diou),
-                        naive_batched_ref(boxes, scores, classes, 0.5, cap, agnostic, own, diou),
-                        "{tag} cap={cap} ag={agnostic} diou={diou} own={own}"
-                    );
+fn check_batched_grid(
+    boxes: &[Xyxy],
+    scores: &[f32],
+    classes: &[u32],
+    thrs: &[f32],
+    caps: &[usize],
+    dious: &[bool],
+    tag: &str,
+) {
+    for &thr in thrs {
+        for &cap in caps {
+            for agnostic in [false, true] {
+                for &diou in dious {
+                    for own in [false, true] {
+                        assert_eq!(
+                            kernel::batched_nms_inner(boxes, scores, classes, thr, cap, agnostic, own, diou),
+                            naive_batched_ref(boxes, scores, classes, thr, cap, agnostic, own, diou),
+                            "{tag} thr={thr} cap={cap} ag={agnostic} diou={diou} own={own}"
+                        );
+                    }
                 }
             }
         }
     }
 }
 
+#[track_caller]
+fn check_batched_parity(boxes: &[Xyxy], scores: &[f32], classes: &[u32], caps: &[usize], tag: &str) {
+    check_batched_grid(boxes, scores, classes, &[0.5], caps, &[false, true], tag);
+}
+
 #[test]
 fn capped_nms_edge_cases_and_threshold_boundaries() {
-    for (agnostic, diou, track_owner) in [
+    for (ag, diou, own) in [
         (false, false, false),
         (false, false, true),
         (true, false, true),
@@ -433,10 +432,7 @@ fn capped_nms_edge_cases_and_threshold_boundaries() {
         (true, true, false),
     ] {
         for cap in [0, 5] {
-            assert_eq!(
-                kernel::batched_nms_inner(&[], &[], &[], 0.5, cap, agnostic, track_owner, diou),
-                (vec![], None)
-            );
+            assert_eq!(kernel::batched_nms_inner(&[], &[], &[], 0.5, cap, ag, own, diou), (vec![], None));
         }
     }
     for n in [127usize, 128] {
@@ -478,19 +474,8 @@ fn iou_ties_overflow_and_every_threshold_sign_match_reference() {
     ]);
     let scores: Vec<_> = (0..boxes.len()).map(|i| ((i * 31) % 17) as f32 * 0.05).collect();
     let classes: Vec<_> = (0..boxes.len()).map(|i| (i % 3) as u32).collect();
-    for thr in [f32::NEG_INFINITY, -0.1, -0.0, 0.0, 1e-30, 1.0 / 3.0, 0.5, 1.0, f32::INFINITY, f32::NAN] {
-        for (cap, agnostic, own) in
-            [(20, false, false), (20, false, true), (20, true, true), (400, true, false)]
-        {
-            for diou in [false, true] {
-                assert_eq!(
-                    kernel::batched_nms_inner(&boxes, &scores, &classes, thr, cap, agnostic, own, diou),
-                    naive_batched_ref(&boxes, &scores, &classes, thr, cap, agnostic, own, diou),
-                    "thr={thr} cap={cap} ag={agnostic} own={own} diou={diou}"
-                );
-            }
-        }
-    }
+    let thrs = [f32::NEG_INFINITY, -0.1, -0.0, 0.0, 1e-30, 1.0 / 3.0, 0.5, 1.0, f32::INFINITY, f32::NAN];
+    check_batched_grid(&boxes, &scores, &classes, &thrs, &[20, 400], &[false, true], "ties");
 }
 
 /// Concentric boxes have DIoU = IoU, so a height a few units of roundoff around `thr` times the winner's lands on
@@ -695,19 +680,14 @@ fn capped_nms_all_tail_owned_nan_scores_boxes_and_fusion_parity() {
         let own = own.unwrap();
         let fused =
             fuse_boxes_sebf(&kept, &fboxes, &fscores, &fclasses, agnostic, 0.5, Some(&own), iou_thr, None);
-        let score_own = (!agnostic).then_some(own.as_slice());
-        let new_scores = elc_scores(&kept, &fboxes, &fscores, &fclasses, score_own, iou_thr);
+        let new_scores =
+            elc_scores(&kept, &fboxes, &fscores, &fclasses, (!agnostic).then_some(own.as_slice()), iou_thr);
         let mut want: Vec<_> =
             kept.iter().enumerate().map(|(i, &k)| det(fused[i], new_scores[i], fclasses[k])).collect();
         want.sort_by(|a, b| b.score.total_cmp(&a.score));
         want.truncate(max_det);
-        assert_eq!(got.len(), want.len());
-        for (g, w) in got.iter().zip(&want) {
-            assert_eq!(
-                (g.class, g.score.to_bits(), g.bbox.to_array().map(f32::to_bits)),
-                (w.class, w.score.to_bits(), w.bbox.to_array().map(f32::to_bits))
-            );
-        }
+        let key = |d: &Detection| (d.class, d.score.to_bits(), d.bbox.to_array().map(f32::to_bits));
+        assert_eq!(got.iter().map(key).collect::<Vec<_>>(), want.iter().map(key).collect::<Vec<_>>());
     }
 }
 
@@ -779,18 +759,15 @@ fn naive_soft_nms_ref(
 #[test]
 fn soft_nms_and_diou_avx2_match_naive_reference_bit_exact() {
     let mut s = 0x50F7_D100u64;
-    let mut boxes: Vec<Xyxy> = (0..180)
-        .map(|i| match i {
-            5 => b(10., 10., 10., 10.),
-            11 => b(30., 30., 10., 10.),
-            23 => b(f32::NAN, 0., 20., 20.),
-            37 => b(0., f32::INFINITY, 20., 20.),
-            _ => {
-                let (x, y) = (lcg(&mut s) * 180.0, lcg(&mut s) * 180.0);
-                b(x, y, x + 6.0 + lcg(&mut s) * 40.0, y + 6.0 + lcg(&mut s) * 40.0)
-            }
-        })
-        .collect();
+    let mut boxes = rand_boxes(&mut s, 180, 180.0, 6.0, 40.0);
+    for (i, bx) in [
+        (5, b(10., 10., 10., 10.)),
+        (11, b(30., 30., 10., 10.)),
+        (23, b(f32::NAN, 0., 20., 20.)),
+        (37, b(0., f32::INFINITY, 20., 20.)),
+    ] {
+        boxes[i] = bx;
+    }
     let scores: Vec<f32> = (0..boxes.len())
         .map(|i| match i {
             17 => f32::NAN,
@@ -810,41 +787,19 @@ fn soft_nms_and_diou_avx2_match_naive_reference_bit_exact() {
         }
     }
 
-    // Exercise AVX2 DIoU-NMS across vector tail lengths (16-lane, 8-lane, scalar tail) with
-    // finite-only boxes (triggers `suppress_diou_avx2`) and inverted/zero-area boxes.
     boxes.retain(|bx| bx.is_finite());
     let finite_scores: Vec<f32> = (0..boxes.len()).map(|i| 0.99 - i as f32 * 0.004).collect();
     let classes: Vec<u32> = (0..boxes.len()).map(|i| (i % 4) as u32).collect();
     for n in [1usize, 7, 8, 9, 15, 16, 17, 33, boxes.len()] {
-        for thr in [-0.2f32, 0.0, 0.45, 0.7] {
-            for agnostic in [false, true] {
-                for own in [false, true] {
-                    assert_eq!(
-                        kernel::batched_nms_inner(
-                            &boxes[..n],
-                            &finite_scores[..n],
-                            &classes[..n],
-                            thr,
-                            40,
-                            agnostic,
-                            own,
-                            true
-                        ),
-                        naive_batched_ref(
-                            &boxes[..n],
-                            &finite_scores[..n],
-                            &classes[..n],
-                            thr,
-                            40,
-                            agnostic,
-                            own,
-                            true
-                        ),
-                        "diou n={n} thr={thr} ag={agnostic} own={own}"
-                    );
-                }
-            }
-        }
+        check_batched_grid(
+            &boxes[..n],
+            &finite_scores[..n],
+            &classes[..n],
+            &[-0.2, 0.0, 0.45, 0.7],
+            &[40],
+            &[true],
+            &format!("diou n={n}"),
+        );
     }
 }
 
@@ -852,13 +807,7 @@ fn soft_nms_and_diou_avx2_match_naive_reference_bit_exact() {
 fn diou_nms_non_finite_boxes_match_reference() {
     const BAD: [f32; 3] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
     let mut s = 0xD10F_1217u64;
-    let mut boxes: Vec<Xyxy> = (0..60)
-        .map(|_| {
-            let (x, y) = (lcg(&mut s) * 60.0, lcg(&mut s) * 60.0);
-            b(x, y, x + 10.0 + lcg(&mut s) * 30.0, y + 10.0 + lcg(&mut s) * 30.0)
-        })
-        .collect();
-    // Each bad value in each coordinate, from the top-scoring box (a non-finite winner) onward.
+    let mut boxes = rand_boxes(&mut s, 60, 60.0, 10.0, 30.0);
     for (k, bx) in boxes.iter_mut().step_by(4).take(12).enumerate() {
         let v = BAD[k % 3];
         match k / 3 {
@@ -871,18 +820,7 @@ fn diou_nms_non_finite_boxes_match_reference() {
     boxes.push(b(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY));
     let scores: Vec<f32> = (0..boxes.len()).map(|i| 0.99 - i as f32 * 0.01).collect();
     let classes: Vec<u32> = (0..boxes.len()).map(|i| (i % 2) as u32).collect();
-    for thr in [-0.2f32, 0.0, 0.45] {
-        for agnostic in [false, true] {
-            for own in [false, true] {
-                let n = boxes.len();
-                assert_eq!(
-                    kernel::batched_nms_inner(&boxes, &scores, &classes, thr, n, agnostic, own, true),
-                    naive_batched_ref(&boxes, &scores, &classes, thr, n, agnostic, own, true),
-                    "thr={thr} agnostic={agnostic} own={own}"
-                );
-            }
-        }
-    }
+    check_batched_grid(&boxes, &scores, &classes, &[-0.2, 0.0, 0.45], &[boxes.len()], &[true], "diou_nf");
 }
 
 #[test]

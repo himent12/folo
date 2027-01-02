@@ -1,20 +1,18 @@
-//! Paired CPU benchmark for FOLO-n downsampling and top-down neck projections.
-//! RAYON_NUM_THREADS=8 cargo bench -p folo-vision --bench pyramid
-//! FOLO_BENCH_WIDE=1 adds larger v1 and v2 joins. FOLO_BENCH_ITERS sets the number of timed pairs.
-//! Set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES for a trained FOLO-n parity check.
+//! Paired CPU bench for FOLO-n downsampling and top-down neck projections (`cargo bench -p folo-vision --bench pyramid`).
+//! Env: `FOLO_BENCH_WIDE=1`, `FOLO_BENCH_ITERS`, `FOLO_BENCH_BATCH`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`.
+
 mod common;
-use folo_core::{Conv2dParams, Result, Tensor, UnaryOp, no_grad, rng::Rng};
+
 use std::{hint::black_box, time::Instant};
 
+use folo_core::{Conv2dParams, Result, Tensor, UnaryOp, no_grad, rng::Rng};
+
 fn main() -> Result<()> {
-    // Match the worker context of the CPU predictor.
     folo_core::cpu::in_pool(measure)
 }
 
 fn measure() -> Result<()> {
-    let _no_grad = no_grad();
-    let mut rng = Rng::seed(2316);
-    let batch = common::env("FOLO_BENCH_BATCH", 1usize);
+    let (_no_grad, mut rng, batch) = (no_grad(), Rng::seed(2316), common::env("FOLO_BENCH_BATCH", 1usize));
     println!("{} Rayon workers, projection batch {batch}, F32, SiLU", rayon::current_num_threads());
     let standard = [
         (256, 128, 0, 128, 20, 20),
@@ -52,7 +50,6 @@ fn measure() -> Result<()> {
         let detail = (extra > 0).then(|| Tensor::randn([batch, extra, x * 2, y * 2], 0., 0.4, &mut rng));
         let weights = Tensor::randn([o, c + h + extra, 1, 1], 0., 0.05, &mut rng);
         let b = Tensor::randn([o], 0., 0.5, &mut rng);
-        let act = Some(UnaryOp::Silu);
         let fast = || folo_core::cpu::try_project_upcat2x_silu(&low, &high, detail.as_ref(), &weights, &b);
         if fast()?.is_none() {
             println!("{c}+{h}+{extra}->{o} at {x}x{y} uses resize + convolution at this worker count");
@@ -67,15 +64,18 @@ fn measure() -> Result<()> {
                     &weights,
                     Some(&b),
                     &Conv2dParams::default(),
-                    act,
+                    Some(UnaryOp::Silu),
                 )
             } else {
                 Ok(fast()?.unwrap())
             }
         };
-        let (ref0, ref1) = (run(0)?.to_vec::<f32>()?, run(1)?.to_vec::<f32>()?);
-        let neq = ref0.iter().zip(&ref1).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-        assert_eq!(neq, 0, "{c}+{h}+{extra}->{o} at {x}x{y}");
+        let (r0, r1) = (run(0)?.to_vec::<f32>()?, run(1)?.to_vec::<f32>()?);
+        assert_eq!(
+            r0.iter().zip(&r1).filter(|(a, b)| a.to_bits() != b.to_bits()).count(),
+            0,
+            "{c}+{h}+{extra}->{o} at {x}x{y}"
+        );
         let [a, b] = compare(run)?;
         println!("{c}+{h}+{extra}->{o} at {x}x{y} {a:.2}us -> {b:.2}us {:.3}x", a / b);
     }
@@ -94,9 +94,11 @@ fn measure() -> Result<()> {
         (64, 64, 320, 320),
         (128, 128, 160, 160),
     ] {
-        let x = Tensor::randn([1, c, h, w], 0., 0.5, &mut rng);
-        let weight = Tensor::randn([o, c, 3, 3], 0., 0.04, &mut rng);
-        let bias = Tensor::randn([o], 0., 0.3, &mut rng);
+        let (x, weight, bias) = (
+            Tensor::randn([1, c, h, w], 0., 0.5, &mut rng),
+            Tensor::randn([o, c, 3, 3], 0., 0.04, &mut rng),
+            Tensor::randn([o], 0., 0.3, &mut rng),
+        );
         let p = Conv2dParams { stride: [2; 2], padding: [1; 2], ..Default::default() };
         let fast = || folo_core::cpu::try_downsample_silu(&x, &weight, &bias);
         let Some(y) = fast()? else {
@@ -107,17 +109,16 @@ fn measure() -> Result<()> {
             0 => x.conv2d_act(&weight, Some(&bias), &p, Some(UnaryOp::Silu)),
             _ => Ok(fast()?.unwrap()),
         };
-        let max_error = compare_downsampling(&y, &run(0)?)?;
+        let max_err = compare_downsampling(&y, &run(0)?)?;
         let [a, b] = compare(run)?;
-        println!("stride 2 {c}->{o} at {h}x{w} {a:.2}us -> {b:.2}us {:.3}x max error {max_error:.3e}", a / b);
+        println!("stride 2 {c}->{o} at {h}x{w} {a:.2}us -> {b:.2}us {:.3}x max error {max_err:.3e}", a / b);
     }
     check_trained();
     Ok(())
 }
 
 fn compare(run: impl Fn(usize) -> Result<Tensor>) -> Result<[f64; 2]> {
-    let mut timings = [vec![], vec![]];
-    let iters = common::env("FOLO_BENCH_ITERS", 101usize).max(1);
+    let (mut timings, iters) = ([vec![], vec![]], common::env("FOLO_BENCH_ITERS", 101usize).max(1));
     for r in 0..iters + 9 {
         for i in [r % 2, 1 - r % 2] {
             let t = Instant::now();
@@ -127,32 +128,25 @@ fn compare(run: impl Fn(usize) -> Result<Tensor>) -> Result<[f64; 2]> {
             }
         }
     }
-    let [a, b] = timings.map(|mut ts| {
-        ts.sort_by(f64::total_cmp);
-        ts[ts.len() / 2]
-    });
-
-    Ok([a, b])
+    Ok(timings.map(|mut ts| common::median(&mut ts)))
 }
 
 fn compare_downsampling(y: &Tensor, reference: &Tensor) -> Result<f32> {
     assert_eq!(y.dims(), reference.dims());
-    let mut max_error = 0f32;
+    let mut max_err = 0f32;
     for (x, y) in y.to_vec::<f32>()?.into_iter().zip(reference.to_vec::<f32>()?) {
         let err = (x - y).abs();
         assert!(err < 3e-5 + 1e-5 * y.abs(), "transformed {x}, direct {y}, error {err}");
-        max_error = max_error.max(err);
+        max_err = max_err.max(err);
     }
-    Ok(max_error)
+    Ok(max_err)
 }
 
-// Tracing materializes the actual resize and concatenation. Compare both heads
-// before thresholds or NMS can hide a difference.
 fn check_trained() {
     use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};
-    let Some((weights, dir)) = common::env_weights_images(
-        "Trained check skipped. Set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES to include it.",
-    ) else {
+    let Some((weights, dir)) =
+        common::env_weights_images("Trained check skipped. Set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES.")
+    else {
         return;
     };
     let pred = Predictor::open(&weights, PredictConfig::default()).expect("FOLO-n weights");
@@ -160,16 +154,15 @@ fn check_trained() {
     assert_eq!(m.config().scale, "n", "trained check needs FOLO-n");
     let images = common::load_images(dir, common::env("FOLO_BENCH_IMAGES_N", 16));
     assert!(!images.is_empty(), "empty image folder");
+    let p = Conv2dParams { stride: [2; 2], padding: [1; 2], ..Default::default() };
     for (w, h) in [(640, 640), (640, 384)] {
-        let mut count = 0;
-        let mut accepted = [0; 3];
-        let mut layer_errors = [0f32; 3];
+        let (mut count, mut accepted, mut errs) = (0, [0; 3], [0f32; 3]);
         for (i, img) in images.iter().enumerate() {
             let lb = folo_data::Letterbox::compute(img.width, img.height, w, h, &Default::default());
             let x = letterbox_on_host(std::slice::from_ref(img), &[lb]).unwrap();
             let fast = m.forward(&x).unwrap();
             let reference = m
-                .forward_traced(&x, &mut |index, activation| {
+                .forward_traced(&x, &mut |index, act| {
                     let conv = match index {
                         0 => &m.backbone.down2.conv,
                         2 => &m.backbone.down3.conv,
@@ -177,17 +170,13 @@ fn check_trained() {
                         _ => return,
                     };
                     let bias = conv.bias.as_ref().expect("fused bias");
-                    let Some(y) =
-                        folo_core::cpu::try_downsample_silu(activation, &conv.weight, bias).unwrap()
+                    let Some(y) = folo_core::cpu::try_downsample_silu(act, &conv.weight, bias).unwrap()
                     else {
                         return;
                     };
-                    let p = Conv2dParams { stride: [2; 2], padding: [1; 2], ..Default::default() };
-                    let plain =
-                        activation.conv2d_act(&conv.weight, Some(bias), &p, Some(UnaryOp::Silu)).unwrap();
-                    let err = compare_downsampling(&y, &plain).unwrap();
+                    let plain = act.conv2d_act(&conv.weight, Some(bias), &p, Some(UnaryOp::Silu)).unwrap();
                     accepted[index / 2] += 1;
-                    layer_errors[index / 2] = layer_errors[index / 2].max(err);
+                    errs[index / 2] = errs[index / 2].max(compare_downsampling(&y, &plain).unwrap());
                 })
                 .unwrap();
             for (head, a, b) in
@@ -199,7 +188,9 @@ fn check_trained() {
                 assert!(bits(a).eq(bits(b)), "image {i}, {w}x{h}, {head}");
             }
         }
-        println!("Trained {w}x{h} downsampling: accepted {accepted:?}, max errors {layer_errors:?}");
-        println!("Trained {w}x{h}: {count} bit-identical logits across {} images", images.len());
+        println!(
+            "Trained {w}x{h} downsampling: accepted {accepted:?}, max errors {errs:?}\nTrained {w}x{h}: {count} bit-identical logits across {} images",
+            images.len()
+        );
     }
 }

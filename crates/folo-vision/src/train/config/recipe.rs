@@ -129,31 +129,32 @@ impl TrainConfig {
             )));
         }
         let mut cfg = Self::for_arch_and_optimizer(arch.clone(), optimizer);
-        cfg.v2_fdr_loops = Some(2);
-        cfg.v2_fdr_cls_ctx = Some(true);
-        cfg.v2_fdr_edge_sample = Some(true);
-        cfg.v2_mhc_neck = Some(true);
-        cfg.v2_iou_head = Some(true);
-        cfg.v2_fullpad = Some(true);
-        cfg.v2_sparse_refine_k = Some(300);
-        cfg.v2_sparse_refine_layers = Some(2);
-        cfg.sparse_cdn_gain = 1.0;
-        cfg.sparse_aux_gain = 0.5;
-        cfg.loss.mal_gamma = 1.5;
-        cfg.loss.dfl_ot_weight = 0.25;
-        cfg.loss.golsd_weight = 0.5;
-        cfg.loss.tal.eps_free = true;
-        cfg.loss.tal.stal_min_px = 16.0;
-        cfg.augment.scale_min = Some(0.1);
-        cfg.augment.scale_max = Some(2.0);
-        cfg.augment.decay_epochs = 6;
-        cfg.multi_scale = 0.25;
-        cfg.multi_scale_interval = 16;
-        cfg.keep_last_epochs = 5;
-        cfg.ema_mode = folo_nn::EmaMode::Power;
-        cfg.cos_lr = true;
-        cfg.lr_schedule = LrScheduleKind::Cosine;
-
+        let mut loss = cfg.loss;
+        (loss.mal_gamma, loss.dfl_ot_weight, loss.golsd_weight) = (1.5, 0.25, 0.5);
+        (loss.tal.eps_free, loss.tal.stal_min_px) = (true, 16.0);
+        let mut augment = cfg.augment;
+        (augment.scale_min, augment.scale_max, augment.decay_epochs) = (Some(0.1), Some(2.0), 6);
+        cfg = Self {
+            v2_fdr_loops: Some(2),
+            v2_fdr_cls_ctx: Some(true),
+            v2_fdr_edge_sample: Some(true),
+            v2_mhc_neck: Some(true),
+            v2_iou_head: Some(true),
+            v2_fullpad: Some(true),
+            v2_sparse_refine_k: Some(300),
+            v2_sparse_refine_layers: Some(2),
+            sparse_cdn_gain: 1.0,
+            sparse_aux_gain: 0.5,
+            loss,
+            augment,
+            multi_scale: 0.25,
+            multi_scale_interval: 16,
+            keep_last_epochs: 5,
+            ema_mode: folo_nn::EmaMode::Power,
+            cos_lr: true,
+            lr_schedule: LrScheduleKind::Cosine,
+            ..cfg
+        };
         match recipe {
             TrainRecipe::Vit => {
                 cfg.v2_vit_backbone = Some(TrainRecipe::vit_backbone_for_scale(scale)?.into());
@@ -162,19 +163,17 @@ impl TrainConfig {
             TrainRecipe::ConvNeXt => {
                 cfg.v2_convnext_backbone = Some(TrainRecipe::convnext_backbone_for_scale(scale)?.into());
             }
-            TrainRecipe::Standard | TrainRecipe::Frontier => {}
+            TrainRecipe::Standard | TrainRecipe::Frontier => return Ok(cfg),
         }
-        if matches!(recipe, TrainRecipe::Vit | TrainRecipe::ConvNeXt) {
-            cfg.grad_checkpoint = true;
-            if optimizer == OptimizerChoice::Auto {
-                cfg.decoupled_wd = false;
-                cfg.cautious_wd = false;
-                cfg.weight_decay = folo_nn::optim::AUTO_VIT_WEIGHT_DECAY;
-                cfg.weight_decay_explicit = true;
-                cfg.backbone_lr_scale = folo_nn::optim::AUTO_VIT_BACKBONE_LR_SCALE;
-                cfg.backbone_layer_decay = folo_nn::optim::AUTO_VIT_BACKBONE_LAYER_DECAY;
-                cfg.backbone_lr_explicit = true;
-            }
+        cfg.grad_checkpoint = true;
+        if optimizer == OptimizerChoice::Auto {
+            (cfg.decoupled_wd, cfg.cautious_wd, cfg.weight_decay, cfg.weight_decay_explicit) =
+                (false, false, folo_nn::optim::AUTO_VIT_WEIGHT_DECAY, true);
+            (cfg.backbone_lr_scale, cfg.backbone_layer_decay, cfg.backbone_lr_explicit) = (
+                folo_nn::optim::AUTO_VIT_BACKBONE_LR_SCALE,
+                folo_nn::optim::AUTO_VIT_BACKBONE_LAYER_DECAY,
+                true,
+            );
         }
         Ok(cfg)
     }

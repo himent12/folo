@@ -118,15 +118,14 @@ pub fn select_hardware_adapters(
     adapters: &[folo_gpu::AdapterSummary],
     adapter_filter: Option<&str>,
 ) -> Vec<folo_gpu::AdapterSummary> {
-    type CardKey<'a> = (u32, u32, &'a str, &'a str);
-    type BestBackend<'a> = (u32, usize, &'a str);
-    let mut best_backend_for_card: std::collections::BTreeMap<CardKey<'_>, BestBackend<'_>> =
-        std::collections::BTreeMap::new();
+    fn card_key(a: &folo_gpu::AdapterSummary) -> (u32, u32, &str, &str) {
+        (a.vendor, a.device, a.name.as_str(), a.device_type.as_str())
+    }
+    let mut best_backend = std::collections::BTreeMap::<_, (u32, usize, &str)>::new();
     for a in adapters.iter().filter(|a| a.device_type != "Cpu") {
-        let key = (a.vendor, a.device, a.name.as_str(), a.device_type.as_str());
         let rank = adapter_backend_rank(&a.backend);
-        best_backend_for_card
-            .entry(key)
+        best_backend
+            .entry(card_key(a))
             .and_modify(|cur| {
                 if rank > cur.0 || (rank == cur.0 && a.index < cur.1) {
                     *cur = (rank, a.index, a.backend.as_str());
@@ -136,16 +135,13 @@ pub fn select_hardware_adapters(
     }
     let preferred = preferred_adapter(adapters, adapter_filter);
     if let Some(p) = preferred {
-        let key = (p.vendor, p.device, p.name.as_str(), p.device_type.as_str());
-        best_backend_for_card.insert(key, (adapter_backend_rank(&p.backend), p.index, p.backend.as_str()));
+        best_backend.insert(card_key(p), (adapter_backend_rank(&p.backend), p.index, p.backend.as_str()));
     }
     let mut selected: Vec<folo_gpu::AdapterSummary> = adapters
         .iter()
         .filter(|a| {
             a.device_type != "Cpu"
-                && best_backend_for_card
-                    .get(&(a.vendor, a.device, a.name.as_str(), a.device_type.as_str()))
-                    .is_some_and(|(_, _, backend)| *backend == a.backend.as_str())
+                && best_backend.get(&card_key(a)).is_some_and(|(_, _, b)| *b == a.backend.as_str())
         })
         .cloned()
         .collect();
@@ -203,6 +199,15 @@ pub fn discover_all_hardware_adapters() -> Vec<(usize, folo_gpu::AdapterSummary)
     select_all_hardware_adapters(&folo_gpu::GpuContext::enumerate(&opts), opts.adapter.as_deref())
 }
 
+fn check_gpu_limit(count: usize, spec: &str, verb: &str) -> Result<()> {
+    let max = folo_api::MAX_SWARM_SIZE as usize;
+    config_error_if!(
+        count > max,
+        "local multi-GPU swarm supports at most {max} GPUs, {verb} {count} for `{spec}`; select up to {max} explicitly (e.g. --device gpu:0,1,...)"
+    );
+    Ok(())
+}
+
 /// Parses a single- or multi-device training specification into an ordered list of [`Device`]s.
 ///
 /// Accepted forms:
@@ -220,17 +225,10 @@ pub fn parse_device_list(spec: &str) -> Result<Vec<Device>> {
             parse_device_list_for(spec, discovered.len())?; // At most MAX_SWARM_SIZE.
             return Ok(discovered.into_iter().map(|(ordinal, _)| Device::Gpu(ordinal)).collect());
         }
-        // Honor already-registered GPU backends (e.g. software GPU test adapters) when hardware
-        // discovery returns none.
         let registered: Vec<Device> =
             folo_core::backend::available_devices().into_iter().filter(|d| !d.is_cpu()).collect();
         if !registered.is_empty() {
-            let max = folo_api::MAX_SWARM_SIZE as usize;
-            config_error_if!(
-                registered.len() > max,
-                "local multi-GPU swarm supports at most {max} GPUs, found {} in `{spec}`; select up to {max} explicitly (e.g. --device gpu:0,1,...)",
-                registered.len()
-            );
+            check_gpu_limit(registered.len(), spec, "found")?;
             return Ok(registered);
         }
         return Err(device_not_found(Device::Gpu(0)));
@@ -241,8 +239,7 @@ pub fn parse_device_list(spec: &str) -> Result<Vec<Device>> {
 /// Like [`parse_device_list`], resolving `"gpu:all"` / `"cuda:all"` against an explicit `discovered_gpus`
 /// count for deterministic testing on single-GPU or CPU-only machines.
 pub fn parse_device_list_for(spec: &str, discovered_gpus: usize) -> Result<Vec<Device>> {
-    let trimmed = spec.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = spec.trim().to_ascii_lowercase();
     match lower.as_str() {
         "cpu" => return Ok(vec![Device::Cpu]),
         "auto" | "" => return Ok(vec![auto_device()]),
@@ -251,57 +248,37 @@ pub fn parse_device_list_for(spec: &str, discovered_gpus: usize) -> Result<Vec<D
             if discovered_gpus == 0 {
                 return Err(device_not_found(Device::Gpu(0)));
             }
-            let max = folo_api::MAX_SWARM_SIZE as usize;
-            config_error_if!(
-                discovered_gpus > max,
-                "local multi-GPU swarm supports at most {max} GPUs, discovered {discovered_gpus} for `{spec}`; select up to {max} explicitly (e.g. --device gpu:0,1,...)"
-            );
+            check_gpu_limit(discovered_gpus, spec, "discovered")?;
             return Ok((0..discovered_gpus).map(Device::Gpu).collect());
         }
         _ => {}
     }
-
     let invalid = || {
         Error::Config(format!("device must be auto, cpu, gpu:<n>, gpu:<n>,<m>,... or gpu:all, got `{spec}`"))
     };
-
-    // Single `gpu:<n>` / `cuda:<n>` without commas.
     if !lower.contains(',') {
-        return match lower
+        return lower
             .strip_prefix("gpu:")
             .or_else(|| lower.strip_prefix("cuda:"))
             .and_then(|n| n.parse::<usize>().ok())
-        {
-            Some(i) => Ok(vec![Device::Gpu(i)]),
-            None => Err(invalid()),
-        };
+            .map(|i| vec![Device::Gpu(i)])
+            .ok_or_else(invalid);
     }
-
-    // Comma-separated list: either shorthand `gpu:0,1,2` / `cuda:0,1` or explicit `gpu:0,gpu:1`.
     let parts: Vec<&str> = lower.split(',').collect();
-    if parts.iter().any(|p| p.trim().is_empty()) {
-        return Err(Error::Config(format!("empty device entry in `{spec}`")));
-    }
-
-    let mut devices = Vec::with_capacity(parts.len());
-    let mut seen_gpu = false;
-    let mut shorthand_gpu = false;
+    config_error_if!(parts.iter().any(|p| p.trim().is_empty()), "empty device entry in `{spec}`");
+    let (mut devices, mut seen_gpu, mut shorthand_gpu) = (Vec::with_capacity(parts.len()), false, false);
     for (idx, raw) in parts.iter().enumerate() {
         let token = raw.trim();
-        if token == "cpu" || token == "auto" {
-            return Err(Error::Config(format!(
-                "cannot combine `{token}` in multi-device list `{spec}`; pass only GPU ordinals (e.g. `gpu:0,1`) or `gpu:all`"
-            )));
-        }
-        if matches!(token, "all" | "gpu:all" | "cuda:all") {
-            return Err(Error::Config(format!(
-                "`gpu:all` cannot be combined with other devices in `{spec}`"
-            )));
-        }
+        config_error_if!(
+            token == "cpu" || token == "auto",
+            "cannot combine `{token}` in multi-device list `{spec}`; pass only GPU ordinals (e.g. `gpu:0,1`) or `gpu:all`"
+        );
+        config_error_if!(
+            matches!(token, "all" | "gpu:all" | "cuda:all"),
+            "`gpu:all` cannot be combined with other devices in `{spec}`"
+        );
         let ordinal = if let Some(rest) = token.strip_prefix("gpu:").or_else(|| token.strip_prefix("cuda:")) {
-            if idx == 0 {
-                shorthand_gpu = true;
-            }
+            shorthand_gpu |= idx == 0;
             seen_gpu = true;
             rest.parse::<usize>().map_err(|_| invalid())?
         } else if idx > 0 && shorthand_gpu {
@@ -310,21 +287,13 @@ pub fn parse_device_list_for(spec: &str, discovered_gpus: usize) -> Result<Vec<D
             return Err(invalid());
         };
         let dev = Device::Gpu(ordinal);
-        if devices.contains(&dev) {
-            return Err(Error::Config(format!("duplicate device {dev} in `{spec}`")));
-        }
+        config_error_if!(devices.contains(&dev), "duplicate device {dev} in `{spec}`");
         devices.push(dev);
     }
-
     if !seen_gpu || devices.is_empty() {
         return Err(invalid());
     }
-    let max = folo_api::MAX_SWARM_SIZE as usize;
-    config_error_if!(
-        devices.len() > max,
-        "local multi-GPU swarm supports at most {max} GPUs, got {} in `{spec}`",
-        devices.len()
-    );
+    check_gpu_limit(devices.len(), spec, "got")?;
     Ok(devices)
 }
 
@@ -345,14 +314,14 @@ pub fn format_device_list(devices: &[Device]) -> String {
         [] => String::new(),
         [only] => only.to_string(),
         many if many.iter().all(|d| !d.is_cpu()) => {
-            let ordinals: Vec<String> = many
+            let ords: Vec<String> = many
                 .iter()
                 .map(|d| match d {
                     Device::Gpu(i) => i.to_string(),
                     Device::Cpu => unreachable!(),
                 })
                 .collect();
-            format!("gpu:{}", ordinals.join(","))
+            format!("gpu:{}", ords.join(","))
         }
         many => many.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
     }
@@ -445,15 +414,11 @@ mod tests {
         ] {
             assert_eq!(parse_device_list(spec).unwrap(), want, "{spec}");
         }
-
-        // `gpu:all` / `cuda:all` resolution across 0..=9 discovered GPUs.
         assert!(matches!(parse_device_list_for("gpu:all", 0), Err(Error::DeviceNotFound(_))));
         assert_eq!(parse_device_list_for("gpu:all", 1).unwrap(), vec![g(0)]);
         assert_eq!(parse_device_list_for("CUDA:ALL", 4).unwrap(), vec![g(0), g(1), g(2), g(3)]);
         assert_eq!(parse_device_list_for("gpu:all", 8).unwrap().len(), 8);
         assert!(matches!(parse_device_list_for("gpu:all", 9), Err(Error::Config(_))));
-
-        // Reject duplicates, mixed cpu/gpu, empty entries, bad syntax, and > MAX_SWARM_SIZE.
         for bad in [
             "gpu:0,0",
             "gpu:1,0,1",
@@ -479,102 +444,97 @@ mod tests {
             "0,1",
             "gpu:0,1,2,3,4,5,6,7,8",
         ] {
-            let err = parse_device_list(bad).expect_err(&format!("expected `{bad}` to fail"));
-            assert!(matches!(err, Error::Config(_)), "expected Config error for `{bad}`, got {err:?}");
+            assert!(matches!(parse_device_list(bad), Err(Error::Config(_))), "{bad}");
         }
-
-        // Canonical formatting round-trips cleanly.
         assert_eq!(format_device_list(&[Device::Cpu]), "cpu");
-        assert_eq!(format_device_list(&[Device::Gpu(0)]), "gpu:0");
-        assert_eq!(format_device_list(&[Device::Gpu(0), Device::Gpu(2), Device::Gpu(3)]), "gpu:0,2,3");
+        assert_eq!(format_device_list(&[g(0)]), "gpu:0");
+        assert_eq!(format_device_list(&[g(0), g(2), g(3)]), "gpu:0,2,3");
     }
 
     #[test]
     fn select_hardware_adapters_deduplicates_backends_and_preserves_multi_gpu() {
         let a = fake_adapter;
-        let hw = |xs: &[folo_gpu::AdapterSummary]| {
-            select_hardware_adapters(xs, None).iter().map(|x| x.index).collect::<Vec<_>>()
+        let ids = |xs: &[folo_gpu::AdapterSummary], f| {
+            let sel = select_hardware_adapters(xs, f);
+            let all = select_all_hardware_adapters(xs, f);
+            assert!(all.iter().all(|(o, x)| sel[*o] == *x), "{f:?}");
+            (
+                sel.iter().map(|x| x.index).collect::<Vec<_>>(),
+                all.iter().map(|(_, x)| x.index).collect::<Vec<_>>(),
+                all.iter().map(|(o, _)| *o).collect::<Vec<_>>(),
+            )
         };
-        let all = |xs: &[folo_gpu::AdapterSummary]| {
-            select_all_hardware_adapters(xs, None).iter().map(|(_, x)| x.index).collect::<Vec<_>>()
-        };
-
-        // Windows 1x discrete + 1x iGPU exposed on both Vulkan and DX12, plus software CPU driver.
-        let win_1gpu = [
-            a(0, "RTX 4080 SUPER", "DiscreteGpu", "Vulkan"),
-            a(1, "Intel UHD 770", "IntegratedGpu", "Vulkan"),
-            a(2, "RTX 4080 SUPER", "DiscreteGpu", "Dx12"),
-            a(3, "Intel UHD 770", "IntegratedGpu", "Dx12"),
-            a(4, "Microsoft Basic Render Driver", "Cpu", "Dx12"),
-        ];
-        assert_eq!((hw(&win_1gpu), all(&win_1gpu)), (vec![0, 1], vec![0]));
-
-        // Linux 4x identical RTX 5090 + llvmpipe software adapter.
-        let linux_4gpu = [
-            a(0, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
-            a(1, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
-            a(2, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
-            a(3, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
-            a(4, "llvmpipe", "Cpu", "Vulkan"),
-        ];
-        assert_eq!(all(&linux_4gpu), vec![0, 1, 2, 3]);
-
-        // Windows 2x discrete + 1x iGPU -> `gpu:all` picks only the 2 discrete GPUs.
-        let win_2gpu = [
-            a(0, "Intel UHD", "IntegratedGpu", "Vulkan"),
-            a(1, "RTX 4090", "DiscreteGpu", "Vulkan"),
-            a(2, "RTX 4090", "DiscreteGpu", "Vulkan"),
-            a(3, "RTX 4090", "DiscreteGpu", "Dx12"),
-            a(4, "RTX 4090", "DiscreteGpu", "Dx12"),
-        ];
-        assert_eq!((hw(&win_2gpu), all(&win_2gpu)), (vec![1, 2, 0], vec![1, 2]));
-
-        // Windows mixed-backend discrete GPUs: Card A on Vulkan+DX12 and Card B only on DX12.
         let mut dx12_only = a(3, "Intel Arc A770", "DiscreteGpu", "Dx12");
         (dx12_only.vendor, dx12_only.device) = (0x8086, 0x56a0);
-        let win_mixed = [
+        for (adapters, want_hw, want_all) in [
+            (
+                vec![
+                    a(0, "RTX 4080 SUPER", "DiscreteGpu", "Vulkan"),
+                    a(1, "Intel UHD 770", "IntegratedGpu", "Vulkan"),
+                    a(2, "RTX 4080 SUPER", "DiscreteGpu", "Dx12"),
+                    a(3, "Intel UHD 770", "IntegratedGpu", "Dx12"),
+                    a(4, "Microsoft Basic Render Driver", "Cpu", "Dx12"),
+                ],
+                vec![0, 1],
+                vec![0],
+            ),
+            (
+                vec![
+                    a(0, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
+                    a(1, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
+                    a(2, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
+                    a(3, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
+                    a(4, "llvmpipe", "Cpu", "Vulkan"),
+                ],
+                vec![0, 1, 2, 3],
+                vec![0, 1, 2, 3],
+            ),
+            (
+                vec![
+                    a(0, "Intel UHD", "IntegratedGpu", "Vulkan"),
+                    a(1, "RTX 4090", "DiscreteGpu", "Vulkan"),
+                    a(2, "RTX 4090", "DiscreteGpu", "Vulkan"),
+                    a(3, "RTX 4090", "DiscreteGpu", "Dx12"),
+                    a(4, "RTX 4090", "DiscreteGpu", "Dx12"),
+                ],
+                vec![1, 2, 0],
+                vec![1, 2],
+            ),
+            (
+                vec![
+                    a(0, "RTX 4090", "DiscreteGpu", "Vulkan"),
+                    a(1, "RTX 4090", "DiscreteGpu", "Dx12"),
+                    a(2, "Intel UHD", "IntegratedGpu", "Dx12"),
+                    dx12_only,
+                ],
+                vec![0, 3, 2],
+                vec![0, 3],
+            ),
+            (vec![a(0, "llvmpipe", "Cpu", "Vulkan")], vec![], vec![]),
+        ] {
+            let (got_hw, got_all, _) = ids(&adapters, None);
+            assert_eq!((got_hw, got_all), (want_hw, want_all));
+        }
+        let adapters = [
             a(0, "RTX 4090", "DiscreteGpu", "Vulkan"),
-            a(1, "RTX 4090", "DiscreteGpu", "Dx12"),
-            a(2, "Intel UHD", "IntegratedGpu", "Dx12"),
-            dx12_only,
+            a(1, "RTX 4090", "DiscreteGpu", "Vulkan"),
+            a(2, "RTX 4090", "DiscreteGpu", "Dx12"),
+            a(3, "RTX 4090", "DiscreteGpu", "Dx12"),
+            a(4, "Intel UHD", "IntegratedGpu", "Vulkan"),
+            a(5, "Microsoft Basic Render Driver", "Cpu", "Dx12"),
         ];
-        assert_eq!((hw(&win_mixed), all(&win_mixed)), (vec![0, 3, 2], vec![0, 3]));
-
-        // CPU-only runner: no hardware GPUs.
-        let cpu_only = [a(0, "llvmpipe", "Cpu", "Vulkan")];
-        assert!(hw(&cpu_only).is_empty() && all(&cpu_only).is_empty());
-    }
-
-    #[test]
-    fn folo_gpu_adapter_moves_its_card_to_ordinal_zero_for_every_spec() {
-        let adapters = vec![
-            fake_adapter(0, "RTX 4090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(1, "RTX 4090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(2, "RTX 4090", "DiscreteGpu", "Dx12"),
-            fake_adapter(3, "RTX 4090", "DiscreteGpu", "Dx12"),
-            fake_adapter(4, "Intel UHD", "IntegratedGpu", "Vulkan"),
-            fake_adapter(5, "Microsoft Basic Render Driver", "Cpu", "Dx12"),
-        ];
-        // (FOLO_GPU_ADAPTER, adapter index of gpu:0, gpu:1, ..., ordinals of gpu:all). The orders are those
-        // of `rank_and_dedup_gpus` in folo-ffi, so the Python SDK numbers the cards alike.
         for (filter, order, all) in [
             (None, vec![0, 1, 4], vec![0, 1]),
             (Some("  "), vec![0, 1, 4], vec![0, 1]),
             (Some("1"), vec![1, 0, 4], vec![0, 1]),
             (Some("rtx"), vec![1, 0, 4], vec![0, 1]),
-            // An explicit DX12 view replaces the Vulkan views of the same model.
             (Some("3"), vec![3, 2, 4], vec![0, 1]),
-            // gpu:all still means the discrete cards, under the ordinals they have alone.
             (Some("intel"), vec![4, 0, 1], vec![1, 2]),
-            // Software adapters and filters without a match do not renumber the hardware.
             (Some("5"), vec![0, 1, 4], vec![0, 1]),
             (Some("no-such-adapter"), vec![0, 1, 4], vec![0, 1]),
         ] {
-            let selected = select_hardware_adapters(&adapters, filter);
-            assert_eq!(selected.iter().map(|a| a.index).collect::<Vec<_>>(), order, "{filter:?}");
-            let every = select_all_hardware_adapters(&adapters, filter);
-            assert_eq!(every.iter().map(|(ordinal, _)| *ordinal).collect::<Vec<_>>(), all, "{filter:?}");
-            assert!(every.iter().all(|(ordinal, a)| selected[*ordinal] == *a), "{filter:?}");
+            let (got_hw, _, got_ord) = ids(&adapters, filter);
+            assert_eq!((got_hw, got_ord), (order, all), "{filter:?}");
         }
     }
 }

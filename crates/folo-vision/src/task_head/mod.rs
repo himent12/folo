@@ -23,7 +23,8 @@ pub use branch::{AnchorBranch, AnchorLevel};
 pub use eval::{ApReport, ClassAp};
 pub(crate) use eval::{OverlapEvaluator, Scored, Target};
 pub(crate) use io::{
-    finish_from_file, from_file, metadata, place_like_detector, same_detector, save, task_model_common,
+    build_detector_checked, finish_from_file, from_file, metadata, place_like_detector, read_task_metadata,
+    same_detector, save, task_model_common,
 };
 pub(crate) use positives::{
     DetectLoss, detection_loss_with_positives, gather_anchors, host_f32, image_targets, pixel_box,

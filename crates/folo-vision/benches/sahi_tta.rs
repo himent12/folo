@@ -1,10 +1,11 @@
-//! SAHI tiled inference and Test-Time Augmentation (TTA) benchmark on CPU (int8) and GPU (f16).
-//! Run with `cargo bench -p folo-vision --bench sahi_tta` (`FOLO_BENCH_ITERS`, `FOLO_BENCH_MODE=all|gpu|cpu`).
+//! SAHI tiled inference and TTA benchmark on CPU (int8) and GPU (f16) (`cargo bench -p folo-vision --bench sahi_tta`).
+//! Env: `FOLO_BENCH_ITERS`, `FOLO_BENCH_MODE=all|gpu|cpu`.
 
 mod common;
 
 use common::{
-    build_fused_v1_n, build_fused_v2_n, calibrate_v1_n, env, env_str, gpu_init, synth_image, time_ms_last,
+    build_fused_v1_n, build_fused_v2_n, calibrate_v1_n, env, env_str, gpu_init, rgb_to_rgba, synth_image,
+    time_ms_last,
 };
 use folo_data::Image;
 use folo_vision::model::Detector;
@@ -28,9 +29,7 @@ fn bench_predictor(
         tile_batch: 8,
         ..Default::default()
     };
-    let tile_nf = TileConfig { full_image: false, ..tile.clone() };
-    let tta = TtaConfig::default();
-
+    let (tile_nf, tta) = (TileConfig { full_image: false, ..tile.clone() }, TtaConfig::default());
     let report = |tag: &str, per_img: bool, s: common::Stats, t: folo_vision::predict::Timing| {
         let pfx = if per_img { "per-img " } else { "" };
         println!(
@@ -38,6 +37,8 @@ fn bench_predictor(
             s.median, s.min, t.preprocess_ms, t.inference_ms, t.postprocess_ms
         );
     };
+    let rgba = rgb_to_rgba(&synth_image(3840, 2160, 40));
+    let frame = ImageView::rgba(3840, 2160, &rgba).expect("view");
     let (s, p) = time_ms_last(2, iters, || pred.predict_tiled(img_hd, &tile).expect("tiled"));
     report("sahi 1x1920x1080 (full)", false, s, p.timing);
     let (s, ps) =
@@ -46,11 +47,6 @@ fn bench_predictor(
     let (s, ps) =
         time_ms_last(2, iters, || pred.predict_batch_tiled(batch_sq, &tile_nf).expect("batch tiled nf"));
     report("sahi 4x1280x1280 (tiles)", true, s, ps[0].timing);
-    // A borrowed frame, against first copying it into an `Image`.
-    let (w, h) = (3840, 2160);
-    let rgba: Vec<u8> =
-        synth_image(w, h, 40).data.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
-    let frame = ImageView::rgba(w, h, &rgba).expect("view");
     let (s, p) = time_ms_last(2, iters, || pred.predict_tiled(&frame.to_image(), &tile).expect("tiled copy"));
     report("sahi 4K RGBA (copied)", false, s, p.timing);
     let (s, p) = time_ms_last(2, iters, || pred.predict_tiled_view(frame, &tile).expect("tiled view"));
@@ -66,7 +62,6 @@ fn main() {
     let img_hd = synth_image(1920, 1080, 10);
     let batch_sq: Vec<Image> = (0..4).map(|i| synth_image(1280, 1280, 20 + i)).collect();
     let batch_hd: Vec<Image> = (0..4).map(|i| synth_image(1920, 1080, 30 + i)).collect();
-
     if mode == "all" || mode == "cpu" {
         let iters = env("FOLO_BENCH_ITERS", 5usize);
         println!("sahi_tta CPU int8 ({} threads, {iters} iters):", rayon::current_num_threads());
@@ -75,18 +70,18 @@ fn main() {
         let p_cpu = Predictor::new(m, PredictConfig::default()).expect("predictor");
         bench_predictor("folo-n cpu-int8", &p_cpu, &img_hd, &batch_sq, &batch_hd, iters);
     }
-
     if mode == "all" || mode == "gpu" {
         let iters = env("FOLO_BENCH_ITERS", 10usize);
         let Some((dev, _)) = gpu_init("benchmark sahi_tta GPU") else { return };
         println!("sahi_tta GPU f16 ({iters} iters):");
-        let run_gpu = |tag: &str, mut det: Detector| {
+        for (tag, mut det) in [
+            ("folo-n gpu-f16", Detector::from(build_fused_v1_n().0)),
+            ("folo2-n gpu-f16", build_fused_v2_n().0.into()),
+        ] {
             det.to_device(dev).expect("to_device");
             let pred = Predictor::from_detector_with_precision(det, PredictConfig::default(), Precision::F16)
                 .expect("pred");
             bench_predictor(tag, &pred, &img_hd, &batch_sq, &batch_hd, iters);
-        };
-        run_gpu("folo-n gpu-f16", build_fused_v1_n().0.into());
-        run_gpu("folo2-n gpu-f16", build_fused_v2_n().0.into());
+        }
     }
 }

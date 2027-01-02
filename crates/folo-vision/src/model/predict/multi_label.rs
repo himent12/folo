@@ -504,12 +504,11 @@ mod tests {
 
     #[test]
     fn topk_and_half_precision_keep_full_decode() {
-        let mut head = head(5);
-        let nms = NmsConfig::val();
-        head.mode = HeadMode::O2o;
-        assert!(head.multi_label_on_cpu(&nms).unwrap().is_none());
-        head.mode = HeadMode::O2m;
-        head.box_raw = head.box_raw.to_dtype(DType::F16).unwrap();
-        assert!(head.multi_label_on_cpu(&nms).unwrap().is_none());
+        let (mut h, nms) = (head(5), NmsConfig::val());
+        h.mode = HeadMode::O2o;
+        assert!(h.multi_label_on_cpu(&nms).unwrap().is_none());
+        h.mode = HeadMode::O2m;
+        h.box_raw = h.box_raw.to_dtype(DType::F16).unwrap();
+        assert!(h.multi_label_on_cpu(&nms).unwrap().is_none());
     }
 }

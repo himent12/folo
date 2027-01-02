@@ -862,8 +862,8 @@ fn project<const WIDTH: usize, const OUTPUT: usize>(
 // perpendicular sides. All four predictions see the same initial box.
 fn shifts(img: &Canvas<'_>, d: &Detection, i: usize, params: EdgeParams<'_>) -> [f32; 4] {
     let x = features(img, d, i).map(|mut x| {
-        for j in 0..COLS {
-            x[j] = ((x[j] - params.center[j]) * params.gain[j]).clamp(-4., 4.);
+        for (j, v) in x.iter_mut().enumerate() {
+            *v = ((*v - params.center[j]) * params.gain[j]).clamp(-4., 4.);
         }
         x
     });

@@ -22,32 +22,23 @@ pub(super) struct KdReport {
 
 impl KdReport {
     const KEYS: [&'static str; 6] = ["cwd", "vfm", "vfm_p4", "vfm_p3", "vfm_rel", "iou"];
-
     fn scalars(self) -> [Option<f32>; 6] {
         [self.cwd, self.vfm, self.vfm_p4, self.vfm_p3, self.vfm_rel, self.iou]
     }
-
     pub(super) fn is_finite(self) -> bool {
         self.detector.is_none_or(|(c, d)| c.is_finite() && d.is_finite())
             && self.scalars().into_iter().all(|v| v.is_none_or(f32::is_finite))
     }
-
     pub(super) fn note(self) -> String {
-        let mut p = Vec::with_capacity(8);
-        if let Some((c, d)) = self.detector {
-            p.push(format!("cls {c}"));
-            p.push(format!("dfl {d}"));
-        }
-        for (k, v) in Self::KEYS.into_iter().zip(self.scalars()) {
-            if let Some(v) = v {
-                p.push(format!("{k} {v}"));
-            }
-        }
-        format!(" (distillation {})", p.join(", "))
+        let det = self.detector.into_iter().flat_map(|(c, d)| [format!("cls {c}"), format!("dfl {d}")]);
+        let rest =
+            Self::KEYS.into_iter().zip(self.scalars()).filter_map(|(k, v)| v.map(|v| format!("{k} {v}")));
+        format!(" (distillation {})", det.chain(rest).collect::<Vec<_>>().join(", "))
     }
 }
 
 /// Device-resident detached VFM target/mask pairs for one training batch.
+#[derive(Default)]
 pub(super) struct VfmBatchTargets {
     pub(super) p5: Option<(Tensor, Tensor)>,
     pub(super) p4: Option<(Tensor, Tensor)>,
@@ -63,6 +54,7 @@ pub(super) struct VfmStepPreds {
     raw_p5: Option<Tensor>,
 }
 
+#[derive(Default)]
 pub(super) struct VfmStepInputs {
     pub(super) preds: VfmStepPreds,
     pub(super) targets: VfmBatchTargets,
@@ -103,24 +95,18 @@ pub(super) fn vfm_scales(distill: Option<&DistillConfig>) -> [bool; 3] {
     distill.map_or([false; 3], |d| [d.has_vfm_p5() || d.has_vfm_rel(), d.has_vfm_p4(), d.has_vfm_p3()])
 }
 
-fn take_vfm_targets(batch: &mut Batch) -> [Option<Vec<f32>>; 3] {
-    [batch.vfm_target.take(), batch.vfm_p4_target.take(), batch.vfm_p3_target.take()]
-}
-
 /// Move the wanted `scales` of `batch`'s targets to staging buffers, off the training thread, and drop the others.
-/// A target that does not fit in `budget` bytes beside the pixels stays in `batch`. So do the masks: they are hundreds
-/// of times smaller, and the staging pool keeps only a few free buffers.
+/// A target that does not fit in `budget` bytes beside the pixels stays in `batch`.
 pub(super) fn stage_vfm(
     ctx: &GpuContext,
     batch: &mut Batch,
     scales: [bool; 3],
     budget: u64,
 ) -> Result<StagedVfm> {
-    let targets = [&mut batch.vfm_target, &mut batch.vfm_p4_target, &mut batch.vfm_p3_target];
-    for (t, want) in targets.into_iter().zip(scales) {
+    let mut targets = [&mut batch.vfm_target, &mut batch.vfm_p4_target, &mut batch.vfm_p3_target];
+    targets.iter_mut().zip(scales).for_each(|(t, want)| {
         t.take_if(|_| !want);
-    }
-    let targets = [&mut batch.vfm_target, &mut batch.vfm_p4_target, &mut batch.vfm_p3_target];
+    });
     let bytes = targets.each_ref().map(|t| t.as_ref().map(|t| size_of_val(t.as_slice())));
     let fits = targets_within(batch.images_u8.len(), bytes, budget);
     let mut out = StagedVfm::default();
@@ -139,12 +125,13 @@ pub(super) fn load_vfm_batch_targets(
     distill: Option<&DistillConfig>,
     device: Device,
 ) -> Result<VfmBatchTargets> {
-    let scales = vfm_scales(distill);
-    let masks = [batch.vfm_mask.take(), batch.vfm_p4_mask.take(), batch.vfm_p3_mask.take()];
-    let shapes = [batch.vfm_shape, batch.vfm_p4_shape, batch.vfm_p3_shape];
     let _g = folo_core::no_grad();
+    let scales = vfm_scales(distill);
+    let host = [batch.vfm_target.take(), batch.vfm_p4_target.take(), batch.vfm_p3_target.take()]
+        .into_iter()
+        .zip([batch.vfm_mask.take(), batch.vfm_p4_mask.take(), batch.vfm_p3_mask.take()]);
+    let shapes = [batch.vfm_shape, batch.vfm_p4_shape, batch.vfm_p3_shape];
     let mut out: [Option<(Tensor, Tensor)>; 3] = Default::default();
-    let host = take_vfm_targets(batch).into_iter().zip(masks);
     let parts = staged.into_iter().zip(host).zip(shapes).zip(["vfm", "vfm_p4", "vfm_p3"]);
     for ((slot, want), (((staged, (target, mask)), shape), tag)) in out.iter_mut().zip(scales).zip(parts) {
         if !want {

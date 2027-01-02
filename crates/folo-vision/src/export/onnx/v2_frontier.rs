@@ -28,7 +28,7 @@ pub(super) struct FdrEdgeLevelCtx {
 impl Graph {
     // Area attention and AIFI use different layouts but the same scaled dot-product readout.
     fn attention_f32(&mut self, p: &str, q: &str, kt: &str, v: &str, hd: usize) -> String {
-        let scale = self.f32_init(&format!("{p}.scale"), &[], &[(hd as f64).powf(-0.5) as f32]);
+        let scale = self.f32_scalar(&format!("{p}.scale"), (hd as f64).powf(-0.5) as f32);
         let scores = self.op("MatMul", &format!("{p}.scores"), &[q, kt]);
         let scaled = self.mul(&format!("{p}.scaled"), &scores, &scale);
         let weights = self.softmax(&format!("{p}.attn_w"), &scaled, -1);
@@ -57,17 +57,15 @@ impl Graph {
         let [q_sp, k_sp, v_sp] = self.split_n(&format!("{p}.qkv_split"), &qkv, &[c, c, c], 1);
         let x_shape = self.op("Shape", &format!("{p}.x_shape"), &[x]);
 
-        // Attention in F32 over [B, A, heads, L, hd].
         let mut prep_qkv = |tag: &str, sp: &str, transpose_last: bool| -> String {
-            let f = self.cast_if_half(&format!("{p}.{tag}_f32"), sp, DataType::Float);
+            let f = self.cast_f32(&format!("{p}.{tag}_f32"), sp);
             let r1 = self.reshape(&format!("{p}.{tag}_cal"), &f, &[0, c, a, -1]);
             let t1 = self.transpose(&format!("{p}.{tag}_acl"), &r1, &[0, 2, 1, 3]);
             let r2 = self.reshape(&format!("{p}.{tag}_5d"), &t1, &[0, a, heads, hd, -1]);
             if transpose_last { self.transpose(&format!("{p}.{tag}_5dt"), &r2, &[0, 1, 2, 4, 3]) } else { r2 }
         };
-        let q5 = prep_qkv("q", &q_sp, true);
-        let k5 = prep_qkv("k", &k_sp, false);
-        let v5 = prep_qkv("v", &v_sp, true);
+        let (q5, k5, v5) =
+            (prep_qkv("q", &q_sp, true), prep_qkv("k", &k_sp, false), prep_qkv("v", &v_sp, true));
 
         let o5 = self.attention_f32(p, &q5, &k5, &v5, aa.head_dim());
         let o5t = self.transpose(&format!("{p}.o_5dt"), &o5, &[0, 1, 2, 4, 3]);
@@ -76,9 +74,9 @@ impl Graph {
         let attn_nchw = self.op("Reshape", &format!("{p}.attn_nchw"), &[&o_cal, &x_shape]);
 
         let pe = self.conv(&format!("{p}.pe"), &aa.pe, &v_sp)?;
-        let pe_f32 = self.cast_if_half(&format!("{p}.pe_f32"), &pe, DataType::Float);
+        let pe_f32 = self.cast_f32(&format!("{p}.pe_f32"), &pe);
         let comb_f32 = self.add(&format!("{p}.comb"), &attn_nchw, &pe_f32);
-        let comb = self.cast_if_half(&format!("{p}.comb_f16"), &comb_f32, DataType::Float16);
+        let comb = self.cast_f16(&format!("{p}.comb_f16"), &comb_f32);
         let proj = self.conv(&format!("{p}.proj"), &aa.proj, &comb)?;
 
         let mid = self.layerscale_res_4d(p, "gamma1", &aa.gamma1, x, &proj, c)?;
@@ -96,14 +94,13 @@ impl Graph {
         delta: &str,
         c: i64,
     ) -> Result<String> {
-        let gw = self.weight(&format!("{p}.{gname}"), gamma)?;
-        let gf = self.cast_if_half(&format!("{p}.{gname}_f32"), &gw, DataType::Float);
+        let gf = self.f32_weight(&format!("{p}.{gname}"), &format!("{p}.{gname}_f32"), gamma)?;
         let g4 = self.reshape(&format!("{p}.{gname}_4d"), &gf, &[1, c, 1, 1]);
-        let xf = self.cast_if_half(&format!("{p}.{gname}_xf32"), x, DataType::Float);
-        let df = self.cast_if_half(&format!("{p}.{gname}_df32"), delta, DataType::Float);
+        let xf = self.cast_f32(&format!("{p}.{gname}_xf32"), x);
+        let df = self.cast_f32(&format!("{p}.{gname}_df32"), delta);
         let sc = self.mul(&format!("{p}.{gname}_mul"), &df, &g4);
         let sum = self.add(&format!("{p}.{gname}_add"), &xf, &sc);
-        Ok(self.cast_if_half(&format!("{p}.{gname}_out"), &sum, DataType::Float16))
+        Ok(self.cast_f16(&format!("{p}.{gname}_out"), &sum))
     }
 
     /// Slice `[H]` and `[W]` (1-D and scalar) from a 4-D `Shape` tensor using `{p}.{tag}` value names.
@@ -136,26 +133,33 @@ impl Graph {
         let shape = self.op("Shape", &format!("{p}.shape"), &[x]);
         let (h_1d, w_1d, h_sc, w_sc) = self.spatial_hw_dims(p, "", &shape);
 
-        let zero = self.i64_const(&[0], true);
-        let one = self.i64_const(&[1], true);
-        let one_1d = self.i64_const(&[1], false);
+        let (zero, one, one_1d) =
+            (self.i64_const(&[0], true), self.i64_const(&[1], true), self.i64_const(&[1], false));
         let hw1_shape = self.concat(&format!("{p}.hw1_shape"), &[&h_1d, &w_1d, &one_1d], 0);
-
-        let xr = self.op("Range", &format!("{p}.x_range"), &[&zero, &w_sc, &one]);
-        let yr = self.op("Range", &format!("{p}.y_range"), &[&zero, &h_sc, &one]);
-        let xf = self.cast(&format!("{p}.x_f32"), &xr, DataType::Float);
-        let yf = self.cast(&format!("{p}.y_f32"), &yr, DataType::Float);
-        let x_row = self.reshape(&format!("{p}.x_row"), &xf, &[1, -1, 1]);
-        let y_col = self.reshape(&format!("{p}.y_col"), &yf, &[-1, 1, 1]);
-        let x_grid = self.op("Expand", &format!("{p}.x_grid"), &[&x_row, &hw1_shape]);
-        let y_grid = self.op("Expand", &format!("{p}.y_grid"), &[&y_col, &hw1_shape]);
-
-        let ax = self.mul(&format!("{p}.ang_x"), &x_grid, &omega);
-        let ay = self.mul(&format!("{p}.ang_y"), &y_grid, &omega);
-        let sx = self.op("Sin", &format!("{p}.sin_x"), &[&ax]);
-        let cx = self.op("Cos", &format!("{p}.cos_x"), &[&ax]);
-        let sy = self.op("Sin", &format!("{p}.sin_y"), &[&ay]);
-        let cy = self.op("Cos", &format!("{p}.cos_y"), &[&ay]);
+        let (xr, yr) = (
+            self.op("Range", &format!("{p}.x_range"), &[&zero, &w_sc, &one]),
+            self.op("Range", &format!("{p}.y_range"), &[&zero, &h_sc, &one]),
+        );
+        let (xf, yf) = (
+            self.cast(&format!("{p}.x_f32"), &xr, DataType::Float),
+            self.cast(&format!("{p}.y_f32"), &yr, DataType::Float),
+        );
+        let (x_row, y_col) = (
+            self.reshape(&format!("{p}.x_row"), &xf, &[1, -1, 1]),
+            self.reshape(&format!("{p}.y_col"), &yf, &[-1, 1, 1]),
+        );
+        let (x_grid, y_grid) = (
+            self.op("Expand", &format!("{p}.x_grid"), &[&x_row, &hw1_shape]),
+            self.op("Expand", &format!("{p}.y_grid"), &[&y_col, &hw1_shape]),
+        );
+        let (ax, ay) = (
+            self.mul(&format!("{p}.ang_x"), &x_grid, &omega),
+            self.mul(&format!("{p}.ang_y"), &y_grid, &omega),
+        );
+        let (sx, cx) =
+            (self.op("Sin", &format!("{p}.sin_x"), &[&ax]), self.op("Cos", &format!("{p}.cos_x"), &[&ax]));
+        let (sy, cy) =
+            (self.op("Sin", &format!("{p}.sin_y"), &[&ay]), self.op("Cos", &format!("{p}.cos_y"), &[&ay]));
         let pe_hwc = self.concat(&format!("{p}.pe_hwc"), &[&sx, &cx, &sy, &cy], 2);
         Ok(self.reshape(&format!("{p}.pe"), &pe_hwc, &[1, -1, channels as i64]))
     }
@@ -165,18 +169,16 @@ impl Graph {
         let diff = self.sub(&format!("{p}.diff"), x_f32, &mean);
         let sq = self.mul(&format!("{p}.sq"), &diff, &diff);
         let var = self.reduce_mean(&format!("{p}.var"), &sq, &[-1], true);
-        let eps = self.f32_init(&format!("{p}.eps"), &[], &[norm.epsilon() as f32]);
+        let eps = self.f32_scalar(&format!("{p}.eps"), norm.epsilon() as f32);
         let var_e = self.add(&format!("{p}.var_eps"), &var, &eps);
         let std = self.op("Sqrt", &format!("{p}.std"), &[&var_e]);
         let mut y = self.div(&format!("{p}.norm"), &diff, &std);
         if let Some(w) = &norm.weight {
-            let ww = self.weight(&format!("{p}.weight"), w)?;
-            let wf = self.cast_if_half(&format!("{p}.w_f32"), &ww, DataType::Float);
+            let wf = self.f32_weight(&format!("{p}.weight"), &format!("{p}.w_f32"), w)?;
             y = self.mul(&format!("{p}.scale"), &y, &wf);
         }
         if let Some(b) = &norm.bias {
-            let bb = self.weight(&format!("{p}.bias"), b)?;
-            let bf = self.cast_if_half(&format!("{p}.b_f32"), &bb, DataType::Float);
+            let bf = self.f32_weight(&format!("{p}.bias"), &format!("{p}.b_f32"), b)?;
             y = self.add(&format!("{p}.shift"), &y, &bf);
         }
         Ok(y)
@@ -186,7 +188,7 @@ impl Graph {
     pub(super) fn aifi_block(&mut self, p: &str, blk: &AifiBlock, x: &str, pe: &str) -> Result<String> {
         let (c, heads, hd) = (blk.channels as i64, blk.heads as i64, blk.head_dim() as i64);
         let x_shape = self.op("Shape", &format!("{p}.x_shape"), &[x]);
-        let x_f32 = self.cast_if_half(&format!("{p}.x_f32"), x, DataType::Float);
+        let x_f32 = self.cast_f32(&format!("{p}.x_f32"), x);
         let x_cn = self.reshape(&format!("{p}.x_cn"), &x_f32, &[0, c, -1]);
         let t0 = self.transpose(&format!("{p}.t0"), &x_cn, &[0, 2, 1]);
 
@@ -200,10 +202,7 @@ impl Graph {
             let r = self.reshape(&format!("{p}.{tag}_4d"), t, &[0, -1, heads, hd]);
             self.transpose(&format!("{p}.{tag}_bhnd"), &r, &[0, 2, 1, 3])
         };
-        let q = to_heads("q", &q_pe);
-        let k = to_heads("k", &k_pe);
-        let v = to_heads("v", &v_raw);
-
+        let (q, k, v) = (to_heads("q", &q_pe), to_heads("k", &k_pe), to_heads("v", &v_raw));
         let kt = self.transpose(&format!("{p}.kt"), &k, &[0, 1, 3, 2]);
         let o4 = self.attention_f32(p, &q, &kt, &v, blk.head_dim());
         let o_bnhd = self.transpose(&format!("{p}.o_bnhd"), &o4, &[0, 2, 1, 3]);
@@ -212,14 +211,12 @@ impl Graph {
         let proj = self.linear_f32(p, ["proj", "proj_in", "proj_f32"], &blk.proj, &o_bnc)?;
         let residual =
             |g: &mut Graph, i: usize, gamma: &folo_core::Tensor, x: &str, delta: &str| -> Result<String> {
-                let weight = g.weight(&format!("{p}.gamma{i}"), gamma)?;
-                let gain = g.cast_if_half(&format!("{p}.gamma{i}_f32"), &weight, DataType::Float);
+                let gain = g.f32_weight(&format!("{p}.gamma{i}"), &format!("{p}.gamma{i}_f32"), gamma)?;
                 let gain = g.reshape(&format!("{p}.gamma{i}_3d"), &gain, &[1, 1, c]);
                 let scaled = g.mul(&format!("{p}.sc{i}"), delta, &gain);
                 Ok(g.add(&format!("{p}.res{i}"), x, &scaled))
             };
         let t1 = residual(self, 1, &blk.gamma1, &t0, &proj)?;
-
         let h2 = self.layer_norm_f32(&format!("{p}.norm2"), &blk.norm2, &t1)?;
         let f1_pre = self.linear_f32(p, ["ffn1", "ffn1_in", "ffn1_f32"], &blk.ffn1, &h2)?;
         let f1 = self.act(&format!("{p}.ffn_act"), folo_nn::Activation::Silu, &f1_pre)?;
@@ -228,7 +225,7 @@ impl Graph {
 
         let y_cn = self.transpose(&format!("{p}.y_cn"), &t2, &[0, 2, 1]);
         let y_f32 = self.op("Reshape", &format!("{p}.y_nchw"), &[&y_cn, &x_shape]);
-        Ok(self.cast_if_half(&format!("{p}.out"), &y_f32, DataType::Float16))
+        Ok(self.cast_f16(&format!("{p}.out"), &y_f32))
     }
 
     /// Precompute per-level dynamic coordinate grids and `GatherElements` target shapes for ONNX opset-17
@@ -242,41 +239,50 @@ impl Graph {
         c_edge: usize,
     ) -> FdrEdgeLevelCtx {
         let ce = c_edge as i64;
-        let ef_f32 = self.cast_if_half(&format!("{p}.ef_f32"), edge_feat, DataType::Float);
+        let ef_f32 = self.cast_f32(&format!("{p}.ef_f32"), edge_feat);
         let ef_flat = self.reshape(&format!("{p}.ef_flat"), &ef_f32, &[0, ce, -1]);
 
         let (h_1d, w_1d, h_sc, w_sc) = self.spatial_hw_dims(p, "e", feat_shape);
 
-        let zero_i = self.i64_const(&[0], true);
-        let one_i = self.i64_const(&[1], true);
-        let h_m1_i = self.sub(&format!("{p}.eh_m1_i"), &h_sc, &one_i);
-        let w_m1_i = self.sub(&format!("{p}.ew_m1_i"), &w_sc, &one_i);
-        let h_m1_f = self.cast(&format!("{p}.eh_m1_f"), &h_m1_i, DataType::Float);
-        let w_m1_f = self.cast(&format!("{p}.ew_m1_f"), &w_m1_i, DataType::Float);
-
-        let xr = self.op("Range", &format!("{p}.ex_range"), &[&zero_i, &w_sc, &one_i]);
-        let yr = self.op("Range", &format!("{p}.ey_range"), &[&zero_i, &h_sc, &one_i]);
+        let (zero_i, one_i) = (self.i64_const(&[0], true), self.i64_const(&[1], true));
+        let (h_m1_i, w_m1_i) = (
+            self.sub(&format!("{p}.eh_m1_i"), &h_sc, &one_i),
+            self.sub(&format!("{p}.ew_m1_i"), &w_sc, &one_i),
+        );
+        let (h_m1_f, w_m1_f) = (
+            self.cast(&format!("{p}.eh_m1_f"), &h_m1_i, DataType::Float),
+            self.cast(&format!("{p}.ew_m1_f"), &w_m1_i, DataType::Float),
+        );
+        let (xr, yr) = (
+            self.op("Range", &format!("{p}.ex_range"), &[&zero_i, &w_sc, &one_i]),
+            self.op("Range", &format!("{p}.ey_range"), &[&zero_i, &h_sc, &one_i]),
+        );
         let hw_shape = self.concat(&format!("{p}.ehw_shape"), &[&h_1d, &w_1d], 0);
-        let x_row = self.reshape(&format!("{p}.ex_row"), &xr, &[1, -1]);
-        let y_col = self.reshape(&format!("{p}.ey_col"), &yr, &[-1, 1]);
-        let x_2d = self.op("Expand", &format!("{p}.ex_2d"), &[&x_row, &hw_shape]);
-        let y_2d = self.op("Expand", &format!("{p}.ey_2d"), &[&y_col, &hw_shape]);
-        let x_i_flat = self.reshape(&format!("{p}.ex_i_flat"), &x_2d, &[1, 1, -1]);
-        let y_i_flat = self.reshape(&format!("{p}.ey_i_flat"), &y_2d, &[1, 1, -1]);
-        let x_f_flat = self.cast(&format!("{p}.ex_f_flat"), &x_i_flat, DataType::Float);
-        let y_f_flat = self.cast(&format!("{p}.ey_f_flat"), &y_i_flat, DataType::Float);
+        let (x_row, y_col) = (
+            self.reshape(&format!("{p}.ex_row"), &xr, &[1, -1]),
+            self.reshape(&format!("{p}.ey_col"), &yr, &[-1, 1]),
+        );
+        let (x_2d, y_2d) = (
+            self.op("Expand", &format!("{p}.ex_2d"), &[&x_row, &hw_shape]),
+            self.op("Expand", &format!("{p}.ey_2d"), &[&y_col, &hw_shape]),
+        );
+        let (x_i_flat, y_i_flat) = (
+            self.reshape(&format!("{p}.ex_i_flat"), &x_2d, &[1, 1, -1]),
+            self.reshape(&format!("{p}.ey_i_flat"), &y_2d, &[1, 1, -1]),
+        );
+        let (x_f_flat, y_f_flat) = (
+            self.cast(&format!("{p}.ex_f_flat"), &x_i_flat, DataType::Float),
+            self.cast(&format!("{p}.ey_f_flat"), &y_i_flat, DataType::Float),
+        );
         let y_w_flat = self.mul(&format!("{p}.ey_w_flat"), &y_i_flat, &w_sc);
-
-        let ce_1d = self.i64_const(&[ce], false);
-        let ce4_1d = self.i64_const(&[4 * ce], false);
-        let four_1d = self.i64_const(&[4], false);
+        let (ce_1d, ce4_1d, four_1d) =
+            (self.i64_const(&[ce], false), self.i64_const(&[4 * ce], false), self.i64_const(&[4], false));
         let hw_1d = self.mul(&format!("{p}.ehw_1d"), &h_1d, &w_1d);
         let hw4_1d = self.mul(&format!("{p}.ehw4_1d"), &hw_1d, &four_1d);
         let idx_expand_shape = self.concat(&format!("{p}.eidx_shape"), &[b_dim, &ce_1d, &hw4_1d], 0);
         let out_5d_shape =
             self.concat(&format!("{p}.eo5_shape"), &[b_dim, &ce_1d, &four_1d, &h_1d, &w_1d], 0);
         let out_4d_shape = self.concat(&format!("{p}.eo4_shape"), &[b_dim, &ce4_1d, &h_1d, &w_1d], 0);
-
         FdrEdgeLevelCtx {
             ef_flat,
             x_f_flat,
@@ -311,14 +317,12 @@ impl Graph {
         let one_i = self.i64_const(&[1], true);
 
         let mut side_taps = |tag: &str, d: &str, horiz: bool, minus: bool| -> (String, String, String) {
-            let base = if horiz { &ctx.x_f_flat } else { &ctx.y_f_flat };
-            let raw = if minus {
-                self.sub(&format!("{sp}.e_{tag}_raw"), base, d)
+            let (base, max_f, max_i) = if horiz {
+                (&ctx.x_f_flat, &ctx.w_m1_f, &ctx.w_m1_i)
             } else {
-                self.add(&format!("{sp}.e_{tag}_raw"), base, d)
+                (&ctx.y_f_flat, &ctx.h_m1_f, &ctx.h_m1_i)
             };
-            let max_f = if horiz { &ctx.w_m1_f } else { &ctx.h_m1_f };
-            let max_i = if horiz { &ctx.w_m1_i } else { &ctx.h_m1_i };
+            let raw = self.op(if minus { "Sub" } else { "Add" }, &format!("{sp}.e_{tag}_raw"), &[base, d]);
             let u = self.op("Clip", &format!("{sp}.e_{tag}_u"), &[&raw, zero_f32, max_f]);
             let c0_f = self.op("Floor", &format!("{sp}.e_{tag}_c0f"), &[&u]);
             let w1 = self.sub(&format!("{sp}.e_{tag}_w1"), &u, &c0_f);
@@ -331,8 +335,10 @@ impl Graph {
                     self.add(&format!("{sp}.e_{tag}_p1"), &ctx.y_w_flat, &c1),
                 )
             } else {
-                let r0 = self.mul(&format!("{sp}.e_{tag}_r0"), &c0, &ctx.w_sc);
-                let r1 = self.mul(&format!("{sp}.e_{tag}_r1"), &c1, &ctx.w_sc);
+                let (r0, r1) = (
+                    self.mul(&format!("{sp}.e_{tag}_r0"), &c0, &ctx.w_sc),
+                    self.mul(&format!("{sp}.e_{tag}_r1"), &c1, &ctx.w_sc),
+                );
                 (
                     self.add(&format!("{sp}.e_{tag}_p0"), &r0, &ctx.x_i_flat),
                     self.add(&format!("{sp}.e_{tag}_p1"), &r1, &ctx.x_i_flat),
@@ -371,6 +377,6 @@ impl Graph {
         let l5 = self.op("Reshape", &format!("{sp}.edge_l5"), &[&lerp, &ctx.out_5d_shape]);
         let l5t = self.transpose(&format!("{sp}.edge_l5t"), &l5, &[0, 2, 1, 3, 4]);
         let out_f32 = self.op("Reshape", &format!("{sp}.edge_out_f32"), &[&l5t, &ctx.out_4d_shape]);
-        self.cast_if_half(&format!("{sp}.edge_out"), &out_f32, DataType::Float16)
+        self.cast_f16(&format!("{sp}.edge_out"), &out_f32)
     }
 }
