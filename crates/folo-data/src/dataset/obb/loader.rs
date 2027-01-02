@@ -1,6 +1,6 @@
 //! Augmentation and batching of rotated-box samples.
 
-use super::super::batching::{EpochCursor, batch_count, check_batching, render_batch, sample_rng};
+use super::super::batching::{check_batching, impl_epoch_loader, render_batch, sample_rng};
 use super::{ObbBox, ObbSource, ObbTarget};
 use crate::augment::{AugmentConfig, flip_lr_image, flip_ud_image, random_affine_matrix, random_hsv};
 use crate::error::{DataError, Result};
@@ -159,29 +159,6 @@ impl ObbLoader {
         Ok(ObbLoader { source, cfg })
     }
 
-    /// The configuration.
-    pub fn config(&self) -> &ObbLoaderConfig {
-        &self.cfg
-    }
-
-    /// The dataset.
-    pub fn source(&self) -> &Arc<dyn ObbSource> {
-        &self.source
-    }
-
-    /// Batches per epoch.
-    pub fn num_batches(&self) -> usize {
-        batch_count(self.source.len(), self.cfg.batch_size, self.cfg.drop_last)
-    }
-
-    /// The batches of epoch `epoch`, each one built (in parallel over its images) when asked for.
-    pub fn epoch(&self, epoch: u32) -> ObbEpoch<'_> {
-        let c = self.cfg;
-        let cursor =
-            EpochCursor::new(self.source.len(), c.batch_size, c.drop_last, c.shuffle, c.seed, epoch.into());
-        ObbEpoch { loader: self, epoch, cursor }
-    }
-
     fn fitted(&self, index: usize) -> Result<(ObbSample, Letterbox)> {
         Ok(self.source.get(index)?.letterbox(self.cfg.imgsz))
     }
@@ -223,23 +200,4 @@ impl ObbLoader {
     }
 }
 
-/// The batches of one epoch ([`ObbLoader::epoch`]).
-pub struct ObbEpoch<'a> {
-    loader: &'a ObbLoader,
-    epoch: u32,
-    cursor: EpochCursor,
-}
-
-impl Iterator for ObbEpoch<'_> {
-    type Item = Result<ObbBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        Some(self.loader.batch(self.epoch, self.cursor.next_batch()?))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.cursor.size_hint()
-    }
-}
-
-impl ExactSizeIterator for ObbEpoch<'_> {}
+impl_epoch_loader!(ObbLoader, ObbEpoch, ObbLoaderConfig, ObbSource, ObbBatch);

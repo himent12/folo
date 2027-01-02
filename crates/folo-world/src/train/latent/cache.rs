@@ -184,21 +184,10 @@ impl LatentEpisodeCache {
         const has_rewards(&self) -> bool => self.has_rewards => "Whether cached episodes include reward targets.";
         const has_dones(&self) -> bool => self.has_dones => "Whether cached episodes include terminal (`done`) flags.";
         ref action_space => action_space: ActionSpace = "Action space shared by all cached episodes.";
-    }
-
-    /// Total number of cached latent frames across all episodes.
-    pub fn total_frames(&self) -> usize {
-        self.episodes.iter().map(|e| e.num_frames).sum()
-    }
-
-    /// True if horizontally flipped latent frames were also pre-encoded.
-    pub fn has_flipped(&self) -> bool {
-        self.episodes.first().is_some_and(|e| e.latents_flipped.is_some())
-    }
-
-    /// Number of `f32` elements per latent frame (`C_z * H_z * W_z`).
-    pub const fn frame_elems(&self) -> usize {
-        self.latent_channels * self.latent_hw[0] * self.latent_hw[1]
+        const frame_elems(&self) -> usize => self.latent_channels * self.latent_hw[0] * self.latent_hw[1] => "Number of `f32` elements per latent frame (`C_z * H_z * W_z`).";
+        fn total_frames(&self) -> usize => self.episodes.iter().map(|e| e.num_frames).sum() => "Total number of cached latent frames across all episodes.";
+        fn has_flipped(&self) -> bool => self.episodes.first().is_some_and(|e| e.latents_flipped.is_some()) => "True if horizontally flipped latent frames were also pre-encoded.";
+        fn memory_bytes(&self) -> usize => self.episodes.iter().map(|e| (e.latents.len() + e.latents_flipped.as_ref().map_or(0, Vec::len)) * size_of::<f32>()).sum() => "Total host memory (bytes) occupied by the stored `f32` latent buffers.";
     }
 
     /// Borrow cached episode `ep`.
@@ -226,13 +215,5 @@ impl LatentEpisodeCache {
         })?;
         let [hz, wz] = self.latent_hw;
         to_device_if_needed(Tensor::from_slice(slice, [1, self.latent_channels, hz, wz])?, device)
-    }
-
-    /// Total host memory (bytes) occupied by the stored `f32` latent buffers.
-    pub fn memory_bytes(&self) -> usize {
-        self.episodes
-            .iter()
-            .map(|e| (e.latents.len() + e.latents_flipped.as_ref().map_or(0, Vec::len)) * size_of::<f32>())
-            .sum()
     }
 }

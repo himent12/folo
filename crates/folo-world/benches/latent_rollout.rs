@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common::{
-    GpuBenchEnv, bench_single_rollout, build_latent_flow, d8c8_vae_cfg, nano_latent_cfg, prep_eval, sync,
-    synth_arena_dataset, time_ms,
+    GpuBenchEnv, bench_single_modes, bench_single_rollout, build_latent_flow, d8c8_vae_cfg, init_ctx,
+    nano_latent_cfg, prep_eval, sync, synth_arena_dataset, time_ms,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
@@ -149,30 +149,20 @@ fn main() {
     env.print_adapter();
     println!("{:-<96}", "");
 
-    let (iters, init_ctx) = (30usize, Tensor::randn([1, 32, 32, 32], 0.0, 0.5, &mut Rng::seed(7)));
+    let (iters, ctx) = (30usize, init_ctx(32, 32, 32));
     let modes = [
         ("1-step Euler", OdeSolver::Euler, 1),
         ("3-step Euler", OdeSolver::Euler, 3),
         ("2-step Midpoint", OdeSolver::Midpoint, 2),
     ];
     for (dt_name, dtype) in env.dtypes() {
-        for (sname, solver, steps) in modes {
-            for (tag, plans) in [("eager", false), ("ForwardPlans", true)] {
-                bench_single_rollout(
-                    &format!("{dt_name} {sname} ({tag})"),
-                    build_latent_flow(9, false, VaeUpsample::Nearest, dtype, env.dev),
-                    init_ctx.clone(),
-                    SampleConfig::new(solver, steps),
-                    plans,
-                    env.dev,
-                    iters,
-                );
-            }
-        }
+        bench_single_modes(dt_name, &modes, &ctx, env.dev, iters, || {
+            build_latent_flow(9, false, VaeUpsample::Nearest, dtype, env.dev)
+        });
         bench_single_rollout(
             &format!("{dt_name} 1-step Euler PixelShuffle (ForwardPlans)"),
             build_latent_flow(9, false, VaeUpsample::PixelShuffle, dtype, env.dev),
-            init_ctx.clone(),
+            ctx.clone(),
             SampleConfig::new(OdeSolver::Euler, 1),
             true,
             env.dev,

@@ -16,16 +16,14 @@ use crate::error::{OmniError, Result, check_mul_usize, ensure_omni};
 
 const LEVEL_NAMES: [&str; 3] = ["p3", "p4", "p5"];
 
-/// Decoupled GroupNorm + SiLU box regression branch with optional IoU localization-quality output.
-pub struct OmniBoxBranch {
-    /// First 3×3 GroupNorm + SiLU conv (`in_ch -> c_box`).
-    pub conv0: ConvGnSilu,
-    /// Second 3×3 GroupNorm + SiLU conv (`c_box -> c_box`).
-    pub conv1: ConvGnSilu,
-    /// 1×1 DFL output projection (`c_box -> 4 * reg_max`), bias initialized to a localized geometric prior.
-    pub out: Conv2d,
-    /// Optional 1×1 geometric IoU quality logit projection (`c_box -> 1`), bias initialized to `0.0`.
-    pub iou_out: Option<Conv2d>,
+folo_data::data_structs! {
+    /// Decoupled GroupNorm + SiLU box regression branch with optional IoU localization-quality output.
+    @bare OmniBoxBranch {
+        pub conv0: ConvGnSilu => "First 3×3 GroupNorm + SiLU conv (`in_ch -> c_box`).",
+        pub conv1: ConvGnSilu => "Second 3×3 GroupNorm + SiLU conv (`c_box -> c_box`).",
+        pub out: Conv2d => "1×1 DFL output projection (`c_box -> 4 * reg_max`), bias initialized to a localized geometric prior.",
+        pub iou_out: Option<Conv2d> => "Optional 1×1 geometric IoU quality logit projection (`c_box -> 1`), bias initialized to `0.0`.",
+    }
 }
 
 impl OmniBoxBranch {
@@ -60,14 +58,13 @@ impl OmniBoxBranch {
 
 folo_nn::impl_module_children!(OmniBoxBranch => conv0, conv1, out, (opt iou_out));
 
-/// Decoupled GroupNorm + SiLU classification branch.
-pub struct OmniClsBranch {
-    /// First 3×3 GroupNorm + SiLU conv (`in_ch -> c_cls`).
-    pub conv0: ConvGnSilu,
-    /// Second 3×3 GroupNorm + SiLU conv (`c_cls -> c_cls`).
-    pub conv1: ConvGnSilu,
-    /// 1×1 class logit projection (`c_cls -> num_classes`), bias initialized to [`MAL_CLS_BIAS_PRIOR`].
-    pub out: Conv2d,
+folo_data::data_structs! {
+    /// Decoupled GroupNorm + SiLU classification branch.
+    @bare OmniClsBranch {
+        pub conv0: ConvGnSilu => "First 3×3 GroupNorm + SiLU conv (`in_ch -> c_cls`).",
+        pub conv1: ConvGnSilu => "Second 3×3 GroupNorm + SiLU conv (`c_cls -> c_cls`).",
+        pub out: Conv2d => "1×1 class logit projection (`c_cls -> num_classes`), bias initialized to [`MAL_CLS_BIAS_PRIOR`].",
+    }
 }
 
 impl OmniClsBranch {
@@ -87,12 +84,12 @@ impl OmniClsBranch {
 
 folo_nn::impl_module_children!(OmniClsBranch => conv0, conv1, out);
 
-/// One level of the optional NMS-free one-to-one (`PeakSuppress`) classification branch.
-pub struct OmniO2oLevel {
-    /// Classification branch producing pre-suppression logits and features.
-    pub cls: OmniClsBranch,
-    /// Content-adaptive `3×3` local-peak spatial competition gate (`folo_vision::model::v2::PeakSuppress`).
-    pub suppress: PeakSuppress,
+folo_data::data_structs! {
+    /// One level of the optional NMS-free one-to-one (`PeakSuppress`) classification branch.
+    @bare OmniO2oLevel {
+        pub cls: OmniClsBranch => "Classification branch producing pre-suppression logits and features.",
+        pub suppress: PeakSuppress => "Content-adaptive `3×3` local-peak spatial competition gate (`folo_vision::model::v2::PeakSuppress`).",
+    }
 }
 
 impl OmniO2oLevel {
@@ -110,42 +107,29 @@ impl OmniO2oLevel {
 
 folo_nn::impl_module_children!(OmniO2oLevel => cls, suppress);
 
-/// One pyramid level of [`OmniDetectHead`].
-pub struct OmniHeadLevel {
-    /// Box regression + optional IoU quality branch.
-    pub box_branch: OmniBoxBranch,
-    /// One-to-many classification branch.
-    pub cls_branch: OmniClsBranch,
-}
-
-/// Decoupled GroupNorm + SiLU anchor-free detection head over `(n3, n4, n5)` (plus optional
-/// stride-4 `n2` when `p2_head = true`).
-pub struct OmniDetectHead {
-    /// Per-level `o2m` box & classification branches `[p3, p4, p5]`.
-    pub levels: [OmniHeadLevel; 3],
-    /// Optional NMS-free one-to-one (`PeakSuppress`) classification branches `[p3, p4, p5]`.
-    pub o2o_cls: Option<[OmniO2oLevel; 3]>,
-    /// Optional stride-4 (`P2`) box & classification branches when `p2_head = true`.
-    pub p2_level: Option<OmniHeadLevel>,
-    /// Optional stride-4 (`P2`) NMS-free one-to-one (`PeakSuppress`) classification branch when `p2_head && o2o_head`.
-    pub o2o_p2: Option<OmniO2oLevel>,
-    /// Effective P3–P5 detection strides in pixels (`[8, 16, 32]` in pixel or `pixel_perception`
-    /// mode, scaled by `latent_downsample` in coupled latent mode).
-    pub strides: [u32; 3],
-    /// Effective stride-4 (`P2`) pixel stride (`4 * perception_downsample`) when `p2_head = true`.
-    pub p2_stride: Option<u32>,
-    /// DFL bins per side (`reg_max >= 2`).
-    pub reg_max: usize,
-    /// Symmetric DFL box-boundary margin in pixels (`0` = disabled).
-    pub dfl_margin: u32,
-    /// Number of detection classes.
-    pub num_classes: usize,
-    /// Whether `iou_out` is enabled.
-    pub has_iou_head: bool,
-    /// Whether `o2o` detaches neck features during training (default `true`).
-    pub o2o_detach: bool,
-    head_mode: HeadMode,
-    mode: Mode,
+folo_data::data_structs! {
+    /// One pyramid level of [`OmniDetectHead`].
+    @bare OmniHeadLevel {
+        pub box_branch: OmniBoxBranch => "Box regression + optional IoU quality branch.",
+        pub cls_branch: OmniClsBranch => "One-to-many classification branch.",
+    }
+    /// Decoupled GroupNorm + SiLU anchor-free detection head over `(n3, n4, n5)` (plus optional
+    /// stride-4 `n2` when `p2_head = true`).
+    @bare OmniDetectHead {
+        pub levels: [OmniHeadLevel; 3] => "Per-level `o2m` box & classification branches `[p3, p4, p5]`.",
+        pub o2o_cls: Option<[OmniO2oLevel; 3]> => "Optional NMS-free one-to-one (`PeakSuppress`) classification branches `[p3, p4, p5]`.",
+        pub p2_level: Option<OmniHeadLevel> => "Optional stride-4 (`P2`) box & classification branches when `p2_head = true`.",
+        pub o2o_p2: Option<OmniO2oLevel> => "Optional stride-4 (`P2`) NMS-free one-to-one (`PeakSuppress`) classification branch when `p2_head && o2o_head`.",
+        pub strides: [u32; 3] => "Effective P3–P5 detection strides in pixels (`[8, 16, 32]` in pixel or `pixel_perception` mode, scaled by `latent_downsample` in coupled latent mode).",
+        pub p2_stride: Option<u32> => "Effective stride-4 (`P2`) pixel stride (`4 * perception_downsample`) when `p2_head = true`.",
+        pub reg_max: usize => "DFL bins per side (`reg_max >= 2`).",
+        pub dfl_margin: u32 => "Symmetric DFL box-boundary margin in pixels (`0` = disabled).",
+        pub num_classes: usize => "Number of detection classes.",
+        pub has_iou_head: bool => "Whether `iou_out` is enabled.",
+        pub o2o_detach: bool => "Whether `o2o` detaches neck features during training (default `true`).",
+        head_mode: HeadMode,
+        mode: Mode,
+    }
 }
 
 impl OmniDetectHead {

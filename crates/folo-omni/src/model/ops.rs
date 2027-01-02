@@ -65,15 +65,15 @@ pub(crate) fn upsample_to(x: &Tensor, target_hw: [usize; 2]) -> Result<Tensor> {
     }
 }
 
-/// Fused `Conv2d(bias = false) -> GroupNorm -> SiLU` building block.
-///
-/// Zero BatchNorm state guarantees identical `B = 1` autoregressive rollout and training behavior,
-/// and dispatches a single fused GPU `GroupNorm + SiLU` kernel.
-pub struct ConvGnSilu {
-    /// Bias-free spatial convolution.
-    pub conv: Conv2d,
-    /// Affine GroupNorm fused with SiLU in `forward`.
-    pub norm: GroupNorm,
+folo_data::data_structs! {
+    /// Fused `Conv2d(bias = false) -> GroupNorm -> SiLU` building block.
+    ///
+    /// Zero BatchNorm state guarantees identical `B = 1` autoregressive rollout and training behavior,
+    /// and dispatches a single fused GPU `GroupNorm + SiLU` kernel.
+    @bare ConvGnSilu {
+        pub conv: Conv2d => "Bias-free spatial convolution.",
+        pub norm: GroupNorm => "Affine GroupNorm fused with SiLU in `forward`.",
+    }
 }
 
 impl ConvGnSilu {
@@ -104,19 +104,16 @@ impl ConvGnSilu {
 
 folo_nn::impl_module_children!(ConvGnSilu => conv, norm);
 
-/// Pre-activation GroupNorm + SiLU residual block:
-/// `GroupNorm -> SiLU -> Conv3x3 -> GroupNorm -> SiLU -> Conv3x3 + skip`.
-pub struct GnResBlock {
-    /// First GroupNorm.
-    pub norm1: GroupNorm,
-    /// First 3×3 convolution (`in_ch -> out_ch`).
-    pub conv1: Conv2d,
-    /// Second GroupNorm.
-    pub norm2: GroupNorm,
-    /// Second 3×3 convolution (`out_ch -> out_ch`).
-    pub conv2: Conv2d,
-    /// Optional 1×1 skip projection when `in_ch != out_ch`.
-    pub skip: Option<Conv2d>,
+folo_data::data_structs! {
+    /// Pre-activation GroupNorm + SiLU residual block:
+    /// `GroupNorm -> SiLU -> Conv3x3 -> GroupNorm -> SiLU -> Conv3x3 + skip`.
+    @bare GnResBlock {
+        pub norm1: GroupNorm => "First GroupNorm.",
+        pub conv1: Conv2d => "First 3×3 convolution (`in_ch -> out_ch`).",
+        pub norm2: GroupNorm => "Second GroupNorm.",
+        pub conv2: Conv2d => "Second 3×3 convolution (`out_ch -> out_ch`).",
+        pub skip: Option<Conv2d> => "Optional 1×1 skip projection when `in_ch != out_ch`.",
+    }
 }
 
 impl GnResBlock {

@@ -85,40 +85,31 @@ impl From<OmniVelocityOutput> for VelocityOutput {
     }
 }
 
-/// Unified Vision + World Model (`FoloOmniModel`).
-///
-/// Combines a pure GroupNorm + SiLU perception pyramid ([`OmniPerceptionEncoder`]), lossless
-/// `SPD-P2 -> P3` PAN-FPN neck ([`OmniNeck`]), zero-init [`PredictiveFusionGate`], decoupled
-/// anchor-free [`OmniDetectHead`], zero-init Vision → World [`ObjectPriorInjector`], World → Vision
-/// [`FuturePyramidAdapter`], and 4-level AdaGN + 2-D RoPE Rectified Flow [`OmniDynamicsCore`].
-///
-/// Implements both [`Module`] and [`folo_world::WorldModel`], so it works directly with
-/// `folo_world::RolloutEngine`, `BatchedRolloutEngine`, `WorldPlanner`, and `WorldEvaluator`.
-pub struct FoloOmniModel {
-    config: OmniModelConfig,
-    world_config: WorldModelConfig,
-    /// Multi-scale GroupNorm + SiLU perception pyramid encoder.
-    pub encoder: OmniPerceptionEncoder,
-    /// Lossless SPD-P2→P3 PAN-FPN neck.
-    pub neck: OmniNeck,
-    /// Optional zero-init World → Vision gated residual fusion.
-    pub predictive_gate: Option<PredictiveFusionGate>,
-    /// Optional zero-init learned per-step FiLM modulator across equilibrium bridge loops (`bridge_step_mod`).
-    pub bridge_step_mod: Option<BridgeStepModulator>,
-    /// Decoupled anchor-free detection head emitting [`HeadOutputV2`].
-    pub detect_head: OmniDetectHead,
-    /// Optional zero-init Vision → World object/motion/scene prior injector.
-    pub object_prior: Option<ObjectPriorInjector>,
-    /// World → Vision future feature pyramid adapter.
-    pub future_adapter: FuturePyramidAdapter,
-    /// 4-level AdaGN + 2-D RoPE Rectified Flow dynamics UNet + optional reward/done head.
-    pub dynamics: OmniDynamicsCore,
-    /// Optional causal action-prior head predicting the next action from perception + past history.
-    pub action_prior: Option<ActionPriorHead>,
-    /// Cached GPU [`ForwardPlans`] for single-frame eval detection (`detect_image`) & `n3` seeding.
-    pub(crate) vision_plans: ForwardPlans,
-    /// Cached GPU [`ForwardPlans`] for anticipatory [`FuturePyramid`] detection decoding.
-    pub(crate) future_head_plans: ForwardPlans,
+folo_data::data_structs! {
+    /// Unified Vision + World Model (`FoloOmniModel`).
+    ///
+    /// Combines a pure GroupNorm + SiLU perception pyramid ([`OmniPerceptionEncoder`]), lossless
+    /// `SPD-P2 -> P3` PAN-FPN neck ([`OmniNeck`]), zero-init [`PredictiveFusionGate`], decoupled
+    /// anchor-free [`OmniDetectHead`], zero-init Vision → World [`ObjectPriorInjector`], World → Vision
+    /// [`FuturePyramidAdapter`], and 4-level AdaGN + 2-D RoPE Rectified Flow [`OmniDynamicsCore`].
+    ///
+    /// Implements both [`Module`] and [`folo_world::WorldModel`], so it works directly with
+    /// `folo_world::RolloutEngine`, `BatchedRolloutEngine`, `WorldPlanner`, and `WorldEvaluator`.
+    @bare FoloOmniModel {
+        config: OmniModelConfig,
+        world_config: WorldModelConfig,
+        pub encoder: OmniPerceptionEncoder => "Multi-scale GroupNorm + SiLU perception pyramid encoder.",
+        pub neck: OmniNeck => "Lossless SPD-P2→P3 PAN-FPN neck.",
+        pub predictive_gate: Option<PredictiveFusionGate> => "Optional zero-init World → Vision gated residual fusion.",
+        pub bridge_step_mod: Option<BridgeStepModulator> => "Optional zero-init learned per-step FiLM modulator across equilibrium bridge loops (`bridge_step_mod`).",
+        pub detect_head: OmniDetectHead => "Decoupled anchor-free detection head emitting [`HeadOutputV2`].",
+        pub object_prior: Option<ObjectPriorInjector> => "Optional zero-init Vision → World object/motion/scene prior injector.",
+        pub future_adapter: FuturePyramidAdapter => "World → Vision future feature pyramid adapter.",
+        pub dynamics: OmniDynamicsCore => "4-level AdaGN + 2-D RoPE Rectified Flow dynamics UNet + optional reward/done head.",
+        pub action_prior: Option<ActionPriorHead> => "Optional causal action-prior head predicting the next action from perception + past history.",
+        pub(crate) vision_plans: ForwardPlans => "Cached GPU [`ForwardPlans`] for single-frame eval detection (`detect_image`) & `n3` seeding.",
+        pub(crate) future_head_plans: ForwardPlans => "Cached GPU [`ForwardPlans`] for anticipatory [`FuturePyramid`] detection decoding.",
+    }
 }
 
 pub(crate) fn each_module_tensor(m: &dyn Module, f: &mut dyn FnMut(&Tensor)) {
@@ -215,26 +206,10 @@ impl FoloOmniModel {
         call future_head_plan_replays => future_head_plans.replays() -> u64 = "Number of GPU `decode_future_head_eval` / `decode_branch_detections` calls answered from a cached [`ForwardPlans`] replay.";
         ref config => config: OmniModelConfig = "Unified model configuration.";
         ref world_config => world_config: WorldModelConfig = "Cached [`WorldModelConfig`] view for `folo-world` runtime compatibility.";
-    }
-
-    /// Total learnable parameter count (buffers excluded).
-    pub fn param_count(&self) -> u64 {
-        self.num_parameters() as u64
-    }
-
-    /// Wire summary (`folo_api::OmniModelSummary`) describing capabilities and parameter count.
-    pub fn summary(&self) -> OmniModelSummary {
-        self.config.to_api_summary(self.param_count())
-    }
-
-    /// Device on which the model's parameters reside (`Device::Cpu` if parameterless).
-    pub fn device(&self) -> Device {
-        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
-    }
-
-    /// Floating dtype of the model's parameters (`F32` or `F16`).
-    pub fn weight_dtype(&self) -> DType {
-        Module::dtype(self)
+        fn param_count(&self) -> u64 => self.num_parameters() as u64 => "Total learnable parameter count (buffers excluded).";
+        fn summary(&self) -> OmniModelSummary => self.config.to_api_summary(self.param_count()) => "Wire summary (`folo_api::OmniModelSummary`) describing capabilities and parameter count.";
+        fn device(&self) -> Device => self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device()) => "Device on which the model's parameters reside (`Device::Cpu` if parameterless).";
+        fn weight_dtype(&self) -> DType => Module::dtype(self) => "Floating dtype of the model's parameters (`F32` or `F16`).";
     }
 
     /// Enable or disable activation checkpointing for subsequent training forwards.

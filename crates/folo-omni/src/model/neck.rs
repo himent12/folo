@@ -126,17 +126,31 @@ fn conv_gn_silu_up_split(
     group_norm_film_act_infer(&layer.norm, &summed, None, None, NormAct::Silu)
 }
 
-/// Multi-scale detection features emitted by [`OmniNeck`] (or fused by [`PredictiveFusionGate`]).
-#[derive(Debug, Clone)]
-pub struct OmniNeckFeatures {
-    /// Optional stride-4 high-resolution detection features `[B, enc_c2, H/4, W/4]` when `p2_head = true`.
-    pub n2: Option<Tensor>,
-    /// Stride-8 detection & object-prior features `[B, neck_c3, H/8, W/8]`.
-    pub n3: Tensor,
-    /// Stride-16 detection features `[B, neck_c4, H/16, W/16]`.
-    pub n4: Tensor,
-    /// Stride-32 detection features `[B, neck_c5, H/32, W/32]`.
-    pub n5: Tensor,
+folo_data::data_structs! {
+    /// Multi-scale detection features emitted by [`OmniNeck`] (or fused by [`PredictiveFusionGate`]).
+    @plain Debug, Clone OmniNeckFeatures {
+        pub n2: Option<Tensor> => "Optional stride-4 high-resolution detection features `[B, enc_c2, H/4, W/4]` when `p2_head = true`.",
+        pub n3: Tensor => "Stride-8 detection & object-prior features `[B, neck_c3, H/8, W/8]`.",
+        pub n4: Tensor => "Stride-16 detection features `[B, neck_c4, H/16, W/16]`.",
+        pub n5: Tensor => "Stride-32 detection features `[B, neck_c5, H/32, W/32]`.",
+    }
+    /// GroupNorm + SiLU PAN-FPN neck with lossless `SPD-P2 -> P3` cross-scale injection
+    /// (inspired by FOLO v2-Iso).
+    @bare OmniNeck {
+        pub td4_proj: ConvGnSilu => "Top-down P4 fusion projection `cat[up(p5), p4] -> nc4`.",
+        pub td4_res: GnResBlock => "Top-down P4 refinement residual block.",
+        pub p2_proj: ConvGnSilu => "Lossless `space_to_depth_2x2(s2)` projection `4 * c2 -> c2`.",
+        pub out3_proj: ConvGnSilu => "Top-down P3 fusion projection `cat[up(td4), p3, p2_spd] -> nc3`.",
+        pub out3_res: GnResBlock => "P3 refinement residual block.",
+        pub down3: ConvGnSilu => "Bottom-up stride-2 `n3 -> H/16`.",
+        pub out4_proj: ConvGnSilu => "Bottom-up P4 fusion projection `cat[down3, td4] -> nc4`.",
+        pub out4_res: GnResBlock => "P4 refinement residual block.",
+        pub down4: ConvGnSilu => "Bottom-up stride-2 `n4 -> H/32`.",
+        pub out5_proj: ConvGnSilu => "Bottom-up P5 fusion projection `cat[down4, p5] -> nc5`.",
+        pub out5_res: GnResBlock => "P5 refinement residual block.",
+        pub out2_proj: Option<ConvGnSilu> => "Optional top-down stride-4 P2 fusion projection `cat[up(n3), s2] -> c2` when `p2_head = true`.",
+        pub out2_res: Option<GnResBlock> => "Optional stride-4 P2 refinement residual block (`c2 -> c2`) when `p2_head = true`.",
+    }
 }
 
 impl OmniNeckFeatures {
@@ -144,37 +158,6 @@ impl OmniNeckFeatures {
     pub fn as_array(&self) -> [&Tensor; 3] {
         [&self.n3, &self.n4, &self.n5]
     }
-}
-
-/// GroupNorm + SiLU PAN-FPN neck with lossless `SPD-P2 -> P3` cross-scale injection
-/// (inspired by FOLO v2-Iso).
-pub struct OmniNeck {
-    /// Top-down P4 fusion projection `cat[up(p5), p4] -> nc4`.
-    pub td4_proj: ConvGnSilu,
-    /// Top-down P4 refinement residual block.
-    pub td4_res: GnResBlock,
-    /// Lossless `space_to_depth_2x2(s2)` projection `4 * c2 -> c2`.
-    pub p2_proj: ConvGnSilu,
-    /// Top-down P3 fusion projection `cat[up(td4), p3, p2_spd] -> nc3`.
-    pub out3_proj: ConvGnSilu,
-    /// P3 refinement residual block.
-    pub out3_res: GnResBlock,
-    /// Bottom-up stride-2 `n3 -> H/16`.
-    pub down3: ConvGnSilu,
-    /// Bottom-up P4 fusion projection `cat[down3, td4] -> nc4`.
-    pub out4_proj: ConvGnSilu,
-    /// P4 refinement residual block.
-    pub out4_res: GnResBlock,
-    /// Bottom-up stride-2 `n4 -> H/32`.
-    pub down4: ConvGnSilu,
-    /// Bottom-up P5 fusion projection `cat[down4, p5] -> nc5`.
-    pub out5_proj: ConvGnSilu,
-    /// P5 refinement residual block.
-    pub out5_res: GnResBlock,
-    /// Optional top-down stride-4 P2 fusion projection `cat[up(n3), s2] -> c2` when `p2_head = true`.
-    pub out2_proj: Option<ConvGnSilu>,
-    /// Optional stride-4 P2 refinement residual block (`c2 -> c2`) when `p2_head = true`.
-    pub out2_res: Option<GnResBlock>,
 }
 
 impl OmniNeck {

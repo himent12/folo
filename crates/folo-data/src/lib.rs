@@ -162,6 +162,10 @@ macro_rules! data_structs {
     (@val) => { ::core::default::Default::default() };
     (@val $e:expr) => { $e };
     (@go) => {};
+    (@go $(#[$meta:meta])* @bare $name:ident $(<$($lt:lifetime),+>)? { $($body:tt)* } $($rest:tt)*) => {
+        $crate::data_structs!(@b [$(#[$meta])*] $name [$($($lt),+)?] [] $($body)*);
+        $crate::data_structs!(@go $($rest)*);
+    };
     (@go $(#[$meta:meta])* @default @plain $($rest:tt)*) => {
         $crate::data_structs!(@plain yes [$(#[$meta])*] [] $($rest)*);
     };
@@ -182,6 +186,13 @@ macro_rules! data_structs {
     (@plain $df:ident $m:tt [$($d:tt)*] $last:ident $name:ident $(<$($lt:lifetime),+>)? { $($body:tt)* } $($rest:tt)*) => {
         $crate::data_structs!(@s $df $m [$($d)* $last] $name [$($($lt),+)?] [] [] $($body)*);
         $crate::data_structs!(@go $($rest)*);
+    };
+    (@b [$($meta:tt)*] $name:ident [$($lt:lifetime),*] [$($out:tt)*]) => {
+        $($meta)*
+        pub struct $name<$($lt),*> { $($out)* }
+    };
+    (@b $m:tt $n:ident $g:tt [$($o:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        $crate::data_structs!(@b $m $n $g [$($o)* $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] $($($r)*)?);
     };
     (@s no [$($meta:tt)*] [$($derives:tt)*] $name:ident [$($lt:lifetime),*] [$($out:tt)*] [$($defs:tt)*]) => {
         #[derive($($derives)*)]
@@ -294,6 +305,14 @@ macro_rules! pub_accessors {
     };
     ($(#[$meta:meta])* call $fn_name:ident => $field:ident . $method:ident() -> $ty:ty $(= $doc:literal)?; $($rest:tt)*) => {
         $(#[$meta])* $(#[doc = $doc])? pub fn $fn_name(&self) -> $ty { self.$field.$method() }
+        $crate::pub_accessors!($($rest)*);
+    };
+    ($(#[$meta:meta])* opt_deref $fn_name:ident => $($path:ident).+ : $ty:ty $(= $doc:literal)?; $($rest:tt)*) => {
+        $(#[$meta])* $(#[doc = $doc])? pub fn $fn_name(&self) -> Option<&$ty> { self.$($path).+.as_deref() }
+        $crate::pub_accessors!($($rest)*);
+    };
+    ($(#[$meta:meta])* fn $fn_name:ident(&$self:ident) -> $ty:ty => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[$meta])* $(#[doc = $doc])? pub fn $fn_name(&$self) -> $ty { $body }
         $crate::pub_accessors!($($rest)*);
     };
     ($(#[$meta:meta])* const $fn_name:ident(&$self:ident) -> $ty:ty => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {

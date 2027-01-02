@@ -110,28 +110,25 @@ fn rms_normalize_2d(x: &Tensor, target_dt: DType) -> Result<Tensor> {
     match_dtype(&normed, target_dt)
 }
 
-/// Vision → World bridge injecting spatial object/motion priors into `OmniDynamicsCore`'s `H/8`
-/// bottleneck and global scene/saliency modulation into the AdaGN conditioning vector `cond`.
-///
-/// Both output projections (`spatial_proj` and `cond_fc2`) are **zero-initialised** so at init
-/// both residuals are identically `0.0`, preserving `x1_hat == (1 - tau) * c_last` exact.
-pub struct ObjectPriorInjector {
-    /// Spatial pre-norm over `cat[n3, s3, delta_n3]` (`2 * neck_c3 + num_classes`).
-    pub spatial_norm: GroupNorm,
-    /// Optional 4× strided spatial downsampler (`H/8 -> H/16 -> H/32`) when `pixel_perception == true`.
-    pub spatial_down: Option<(ConvGnSilu, ConvGnSilu)>,
-    /// Zero-initialised `Conv1x1` residual into bottleneck (`H/8` or `H/32` when `pixel_perception`).
-    pub spatial_proj: Conv2d,
-    /// Global scene/saliency MLP hidden layer (`neck_c4 + nc + neck_c5 + nc + 2 * enc_c5 -> cond_dim`).
-    pub cond_fc1: Linear,
-    /// Zero-initialised global conditioning modulation (`cond_dim -> cond_dim`).
-    pub cond_fc2: Linear,
-    neck_c3: usize,
-    neck_c4: usize,
-    neck_c5: usize,
-    num_classes: usize,
-    scene_dim: usize,
-    normalize_scene_prior: bool,
+folo_data::data_structs! {
+    /// Vision → World bridge injecting spatial object/motion priors into `OmniDynamicsCore`'s `H/8`
+    /// bottleneck and global scene/saliency modulation into the AdaGN conditioning vector `cond`.
+    ///
+    /// Both output projections (`spatial_proj` and `cond_fc2`) are **zero-initialised** so at init
+    /// both residuals are identically `0.0`, preserving `x1_hat == (1 - tau) * c_last` exact.
+    @bare ObjectPriorInjector {
+        pub spatial_norm: GroupNorm => "Spatial pre-norm over `cat[n3, s3, delta_n3]` (`2 * neck_c3 + num_classes`).",
+        pub spatial_down: Option<(ConvGnSilu, ConvGnSilu)> => "Optional 4× strided spatial downsampler (`H/8 -> H/16 -> H/32`) when `pixel_perception == true`.",
+        pub spatial_proj: Conv2d => "Zero-initialised `Conv1x1` residual into bottleneck (`H/8` or `H/32` when `pixel_perception`).",
+        pub cond_fc1: Linear => "Global scene/saliency MLP hidden layer (`neck_c4 + nc + neck_c5 + nc + 2 * enc_c5 -> cond_dim`).",
+        pub cond_fc2: Linear => "Zero-initialised global conditioning modulation (`cond_dim -> cond_dim`).",
+        neck_c3: usize,
+        neck_c4: usize,
+        neck_c5: usize,
+        num_classes: usize,
+        scene_dim: usize,
+        normalize_scene_prior: bool,
+    }
 }
 
 impl ObjectPriorInjector {
@@ -302,19 +299,33 @@ impl Module for ObjectPriorInjector {
     }
 }
 
-/// World → Vision future feature pyramid emitted by [`FuturePyramidAdapter`].
-///
-/// Matches the exact shapes of [`OmniNeckFeatures`] `{ n3, n4, n5 }`, plugging straight into both
-/// [`super::detect_head::OmniDetectHead`] (anticipatory future detection) and
-/// [`super::neck::PredictiveFusionGate`] (temporal occlusion/stress recovery).
-#[derive(Debug, Clone)]
-pub struct FuturePyramid {
-    /// Stride-8 future features `[B, neck_c3, H/8, W/8]`.
-    pub f3: Tensor,
-    /// Stride-16 future features `[B, neck_c4, H/16, W/16]`.
-    pub f4: Tensor,
-    /// Stride-32 future features `[B, neck_c5, H/32, W/32]`.
-    pub f5: Tensor,
+folo_data::data_structs! {
+    /// World → Vision future feature pyramid emitted by [`FuturePyramidAdapter`].
+    ///
+    /// Matches the exact shapes of [`OmniNeckFeatures`] `{ n3, n4, n5 }`, plugging straight into both
+    /// [`super::detect_head::OmniDetectHead`] (anticipatory future detection) and
+    /// [`super::neck::PredictiveFusionGate`] (temporal occlusion/stress recovery).
+    @plain Debug, Clone FuturePyramid {
+        pub f3: Tensor => "Stride-8 future features `[B, neck_c3, H/8, W/8]`.",
+        pub f4: Tensor => "Stride-16 future features `[B, neck_c4, H/16, W/16]`.",
+        pub f5: Tensor => "Stride-32 future features `[B, neck_c5, H/32, W/32]`.",
+    }
+    /// World → Vision adapter projecting `OmniDynamicsCore`'s post-`mid_res2` feature `d3`
+    /// modulated by `cond` into a 3-scale [`FuturePyramid`] `{ f3, f4, f5 }`:
+    /// - Standard mode (`pixel_perception == false`): `d3 (H_op/8) -> proj3 (f3) -> down4 (f4) -> down5 (f5)`.
+    /// - Decoupled pixel-perception mode (`pixel_perception == true`, `d4` latents):
+    ///   `d3 (H/32) -> proj5 (f5) -> up2x + up4 (f4, H/16) -> up2x + up3 (f3, H/8)`.
+    @bare FuturePyramidAdapter {
+        pub norm: GroupNorm => "Pre-FiLM GroupNorm on `d3` (`c_mid`).",
+        pub film: FiLM => "Action/time conditioning FiLM modulation on `d3`.",
+        pub proj3: Option<ConvGnSilu> => "1×1 projection `c_mid -> neck_c3` at `H_op/8` (`pixel_perception == false`).",
+        pub down4: Option<ConvGnSilu> => "Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c3 -> neck_c4`) producing `f4` (`pixel_perception == false`).",
+        pub down5: Option<ConvGnSilu> => "Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c4 -> neck_c5`) producing `f5` (`pixel_perception == false`).",
+        pub proj5: Option<ConvGnSilu> => "1×1 projection `c_mid -> neck_c5` at `H/32` (`pixel_perception == true`).",
+        pub up4: Option<ConvGnSilu> => "2× upsample refinement `Conv3x3 + GroupNorm + SiLU` (`neck_c5 -> neck_c4`) producing `f4` (`pixel_perception == true`).",
+        pub up3: Option<ConvGnSilu> => "2× upsample refinement `Conv3x3 + GroupNorm + SiLU` (`neck_c4 -> neck_c3`) producing `f3` (`pixel_perception == true`).",
+        c_mid: usize,
+    }
 }
 
 impl FuturePyramid {
@@ -322,31 +333,6 @@ impl FuturePyramid {
     pub fn as_neck_features(&self) -> OmniNeckFeatures {
         OmniNeckFeatures { n2: None, n3: self.f3.clone(), n4: self.f4.clone(), n5: self.f5.clone() }
     }
-}
-
-/// World → Vision adapter projecting `OmniDynamicsCore`'s post-`mid_res2` feature `d3`
-/// modulated by `cond` into a 3-scale [`FuturePyramid`] `{ f3, f4, f5 }`:
-/// - Standard mode (`pixel_perception == false`): `d3 (H_op/8) -> proj3 (f3) -> down4 (f4) -> down5 (f5)`.
-/// - Decoupled pixel-perception mode (`pixel_perception == true`, `d4` latents):
-///   `d3 (H/32) -> proj5 (f5) -> up2x + up4 (f4, H/16) -> up2x + up3 (f3, H/8)`.
-pub struct FuturePyramidAdapter {
-    /// Pre-FiLM GroupNorm on `d3` (`c_mid`).
-    pub norm: GroupNorm,
-    /// Action/time conditioning FiLM modulation on `d3`.
-    pub film: FiLM,
-    /// 1×1 projection `c_mid -> neck_c3` at `H_op/8` (`pixel_perception == false`).
-    pub proj3: Option<ConvGnSilu>,
-    /// Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c3 -> neck_c4`) producing `f4` (`pixel_perception == false`).
-    pub down4: Option<ConvGnSilu>,
-    /// Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c4 -> neck_c5`) producing `f5` (`pixel_perception == false`).
-    pub down5: Option<ConvGnSilu>,
-    /// 1×1 projection `c_mid -> neck_c5` at `H/32` (`pixel_perception == true`).
-    pub proj5: Option<ConvGnSilu>,
-    /// 2× upsample refinement `Conv3x3 + GroupNorm + SiLU` (`neck_c5 -> neck_c4`) producing `f4` (`pixel_perception == true`).
-    pub up4: Option<ConvGnSilu>,
-    /// 2× upsample refinement `Conv3x3 + GroupNorm + SiLU` (`neck_c4 -> neck_c3`) producing `f3` (`pixel_perception == true`).
-    pub up3: Option<ConvGnSilu>,
-    c_mid: usize,
 }
 
 impl FuturePyramidAdapter {
@@ -418,25 +404,18 @@ folo_nn::impl_module_children!(FuturePyramidAdapter =>
     norm, film, (opt proj3), (opt down4), (opt down5), (opt proj5), (opt up4), (opt up3),
 );
 
-/// Device-resident output of one looped bidirectional Perception ↔ Dynamics equilibrium pass
-/// ([`super::FoloOmniModel::refine_bridge_equilibrium`]).
-#[derive(Debug, Clone)]
-pub struct EquilibriumBridgeOutput {
-    /// Equilibrium-refined multi-scale neck features `{ n3, n4, n5 }`.
-    pub neck: OmniNeckFeatures,
-    /// Perception context updated with the final refined `{ n3, n4, n5 }`, refreshed class
-    /// saliency `{ s3, s4, s5 }`, and consistent temporal `delta_n3`.
-    pub ctx: OmniPerceptionContext,
-    /// Final World → Vision [`FuturePyramid`] emitted on the last equilibrium iteration.
-    pub future_pyramid: FuturePyramid,
-    /// Final causal dynamics bottleneck tensor `d3`.
-    pub d3: Tensor,
-    /// Final effective AdaGN conditioning vector `cond_eff`.
-    pub cond_eff: Tensor,
-    /// Optional updated recurrent spatial memory from the final causal bottleneck pass.
-    pub memory_out: Option<Tensor>,
-    /// Number of equilibrium loop iterations executed (`>= 1`).
-    pub loops_executed: usize,
+folo_data::data_structs! {
+    /// Device-resident output of one looped bidirectional Perception ↔ Dynamics equilibrium pass
+    /// ([`super::FoloOmniModel::refine_bridge_equilibrium`]).
+    @plain Debug, Clone EquilibriumBridgeOutput {
+        pub neck: OmniNeckFeatures => "Equilibrium-refined multi-scale neck features `{ n3, n4, n5 }`.",
+        pub ctx: OmniPerceptionContext => "Perception context updated with the final refined `{ n3, n4, n5 }`, refreshed class saliency `{ s3, s4, s5 }`, and consistent temporal `delta_n3`.",
+        pub future_pyramid: FuturePyramid => "Final World → Vision [`FuturePyramid`] emitted on the last equilibrium iteration.",
+        pub d3: Tensor => "Final causal dynamics bottleneck tensor `d3`.",
+        pub cond_eff: Tensor => "Final effective AdaGN conditioning vector `cond_eff`.",
+        pub memory_out: Option<Tensor> => "Optional updated recurrent spatial memory from the final causal bottleneck pass.",
+        pub loops_executed: usize => "Number of equilibrium loop iterations executed (`>= 1`).",
+    }
 }
 
 /// Krasnoselskii-Mann harmonic damping step `omega_k = 1 / (k + 1)` for 0-based loop index `k`.

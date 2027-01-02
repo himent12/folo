@@ -223,11 +223,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         call dynamics_plan_replays => dynamics_plans.replays() -> u64 = "Number of GPU `detect_next` dynamics passes (action transitions and speculative anticipation) answered from a cached [`ForwardPlans`] replay.";
         call dynamics_plan_refusal => dynamics_plans.refusal() -> Option<String> = "Reason the last GPU `detect_next` dynamics plan recording was declined, if any.";
         opt_ref pending_prior => pending_prior: FuturePyramid = "Most recently predicted [`FuturePyramid`] waiting to fuse into the next observed frame.";
-    }
-
-    /// Latest recurrent spatial memory tensor (`[1, C_mem, H_op/8, W_op/8]`), if stateful.
-    pub fn latest_memory(&self) -> Option<&Tensor> {
-        self.rollout.state().memory.as_ref()
+        fn latest_memory(&self) -> Option<&Tensor> => self.rollout.state().memory.as_ref() => "Latest recurrent spatial memory tensor (`[1, C_mem, H_op/8, W_op/8]`), if stateful.";
+        fn persistence_config(&self) -> Option<&TemporalPersistenceConfig> => self.persistence.as_ref().map(persistence::PersistentSlotBank::config) => "Active temporal persistence configuration, if enabled.";
+        fn persistent_objects(&self) -> &[PersistentObjectSlot] => self.persistence.as_ref().map_or(&[], persistence::PersistentSlotBank::slots) => "Current live persistent object slots (empty when disabled or before [`Self::reset`]).";
+        fn temporal_confidence_config(&self) -> Option<&TemporalConfidenceConfig> => self.temporal_confidence.as_ref().map(TemporalConfidenceFilter::config) => "Active [`TemporalConfidenceConfig`], if temporal confidence filtering is attached.";
+        fn temporal_confidence_predictions(&self) -> Vec<PredictedTrackHint> => self.temporal_confidence.as_ref().map_or_else(Vec::new, TemporalConfidenceFilter::active_predictions) => "Strictly causal 1-step-ahead predicted centers (in model input coordinates `image_size`, matching [`TemporalDetectOutput::tracks`] and [`TemporalDetectOutput::persistent_objects`]) from the attached [`TemporalConfidenceFilter`] for confirmed moving tracks (empty when disabled).";
+        fn plan_refusal(&self) -> Option<String> => self.detect_plans.refusal().or_else(|| self.dynamics_plans.refusal()) => "Reason the last GPU `detect_next` plan recording was declined (perception or dynamics), if any.";
     }
 
     super::stream_runner_common_methods!();
@@ -281,16 +282,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         Ok(())
     }
 
-    /// Active temporal persistence configuration, if enabled.
-    pub fn persistence_config(&self) -> Option<&TemporalPersistenceConfig> {
-        self.persistence.as_ref().map(persistence::PersistentSlotBank::config)
-    }
-
-    /// Current live persistent object slots (empty when disabled or before [`Self::reset`]).
-    pub fn persistent_objects(&self) -> &[PersistentObjectSlot] {
-        self.persistence.as_ref().map_or(&[], persistence::PersistentSlotBank::slots)
-    }
-
     #[inline]
     pub(super) fn feedback_fused_neck(&self) -> bool {
         self.persistence.as_ref().is_some_and(|b| b.config().feedback_fused_neck)
@@ -331,25 +322,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         Ok(())
     }
 
-    /// Active [`TemporalConfidenceConfig`], if temporal confidence filtering is attached.
-    pub fn temporal_confidence_config(&self) -> Option<&TemporalConfidenceConfig> {
-        self.temporal_confidence.as_ref().map(TemporalConfidenceFilter::config)
-    }
-
     /// Reset only the attached [`TemporalConfidenceFilter`] state (if any), leaving world-model
     /// rollout, tracker, and persistence state intact.
     pub fn reset_temporal_confidence(&mut self) {
         if let Some(ref mut filter) = self.temporal_confidence {
             filter.reset();
         }
-    }
-
-    /// Strictly causal 1-step-ahead predicted centers (in model input coordinates `image_size`,
-    /// matching [`TemporalDetectOutput::tracks`] and [`TemporalDetectOutput::persistent_objects`])
-    /// from the attached [`TemporalConfidenceFilter`] for confirmed moving tracks (empty when
-    /// disabled).
-    pub fn temporal_confidence_predictions(&self) -> Vec<PredictedTrackHint> {
-        self.temporal_confidence.as_ref().map_or_else(Vec::new, TemporalConfidenceFilter::active_predictions)
     }
 
     pub(super) fn step_tracker(
@@ -380,11 +358,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.detect_plans.set_enabled(on);
         self.dynamics_plans.set_enabled(on);
         self.rollout.set_plans_enabled(on);
-    }
-
-    /// Reason the last GPU `detect_next` plan recording was declined (perception or dynamics), if any.
-    pub fn plan_refusal(&self) -> Option<String> {
-        self.detect_plans.refusal().or_else(|| self.dynamics_plans.refusal())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

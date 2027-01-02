@@ -42,14 +42,13 @@ folo_data::data_structs! {
     }
 }
 
-/// Lightweight GroupNorm + SiLU Spatial Pyramid Pooling Fast (SPPF) at P5.
-pub struct OmniSppf {
-    /// Input channel halving projection (`c -> c/2`, 1×1).
-    pub cv1: ConvGnSilu,
-    /// 5×5 stride-1 padding-2 max pool applied 3 times sequentially.
-    pub pool: MaxPool2d,
-    /// Output fusion projection (`4 * (c/2) -> c`, 1×1).
-    pub cv2: ConvGnSilu,
+folo_data::data_structs! {
+    /// Lightweight GroupNorm + SiLU Spatial Pyramid Pooling Fast (SPPF) at P5.
+    @bare OmniSppf {
+        pub cv1: ConvGnSilu => "Input channel halving projection (`c -> c/2`, 1×1).",
+        pub pool: MaxPool2d => "5×5 stride-1 padding-2 max pool applied 3 times sequentially.",
+        pub cv2: ConvGnSilu => "Output fusion projection (`4 * (c/2) -> c`, 1×1).",
+    }
 }
 
 impl OmniSppf {
@@ -76,46 +75,32 @@ impl OmniSppf {
 
 folo_nn::impl_module_children!(OmniSppf => cv1, cv2);
 
-/// Pure GroupNorm + SiLU perception pyramid encoder (zero BatchNorm drift at `B = 1`).
-///
-/// Maps `[B, C_in, H, W]` (`[-1, 1]` pixels or VAE latents) into [`PerceptionPyramid`]
-/// (`s0..p5` + `scene_vec [B, 2 * c5]`), with SPPF and 2-D RoPE global attention at `p5`.
-pub struct OmniPerceptionEncoder {
-    in_channels: usize,
-    grad_checkpoint: bool,
-    attn_window: usize,
-    /// Full-resolution stem conv (`C_in -> c0`, 3×3 s=1) when `spd_stem == false`.
-    pub stem_conv: Option<ConvGnSilu>,
-    /// Full-resolution stem residual block (`c0 -> c0`) when `spd_stem == false`.
-    pub stem_res: Option<Arc<GnResBlock>>,
-    /// Stride-2 downsample to `s1` (`c0 -> c1`) when `spd_stem == false`.
-    pub down1: Option<ConvGnSilu>,
-    /// Lossless 2×2 space-to-depth stem projection (`4 * C_in -> c1`, 1×1) when `spd_stem == true`.
-    pub stem_spd: Option<ConvGnSilu>,
-    /// Stage-1 residual block (`c1 -> c1`).
-    pub stage1: Arc<GnResBlock>,
-    /// Stride-2 downsample to `s2` (`c1 -> c2`).
-    pub down2: ConvGnSilu,
-    /// Stage-2 residual block (`c2 -> c2`).
-    pub stage2: Arc<GnResBlock>,
-    /// Stride-2 downsample to `p3` (`c2 -> c3`).
-    pub down3: ConvGnSilu,
-    /// Stage-3 residual blocks (`c3 -> c3`).
-    pub stage3: Vec<Arc<GnResBlock>>,
-    /// Stride-2 downsample to `p4` (`c3 -> c4`).
-    pub down4: ConvGnSilu,
-    /// Stage-4 residual blocks (`c4 -> c4`).
-    pub stage4: Vec<Arc<GnResBlock>>,
-    /// Stride-2 downsample to `p5` (`c4 -> c5`).
-    pub down5: ConvGnSilu,
-    /// Stage-5 residual blocks (`c5 -> c5`).
-    pub stage5: Vec<Arc<GnResBlock>>,
-    /// Lightweight multi-scale SPPF at `p5`.
-    pub sppf: OmniSppf,
-    /// Precomputed 2-D RoPE buffers for `p5` global attention.
-    pub p5_rope: Arc<RoPE2d>,
-    /// 2-D RoPE QK-RMSNorm global self-attention at `p5`.
-    pub p5_attn: Arc<BottleneckAttnBlock>,
+folo_data::data_structs! {
+    /// Pure GroupNorm + SiLU perception pyramid encoder (zero BatchNorm drift at `B = 1`).
+    ///
+    /// Maps `[B, C_in, H, W]` (`[-1, 1]` pixels or VAE latents) into [`PerceptionPyramid`]
+    /// (`s0..p5` + `scene_vec [B, 2 * c5]`), with SPPF and 2-D RoPE global attention at `p5`.
+    @bare OmniPerceptionEncoder {
+        in_channels: usize,
+        grad_checkpoint: bool,
+        attn_window: usize,
+        pub stem_conv: Option<ConvGnSilu> => "Full-resolution stem conv (`C_in -> c0`, 3×3 s=1) when `spd_stem == false`.",
+        pub stem_res: Option<Arc<GnResBlock>> => "Full-resolution stem residual block (`c0 -> c0`) when `spd_stem == false`.",
+        pub down1: Option<ConvGnSilu> => "Stride-2 downsample to `s1` (`c0 -> c1`) when `spd_stem == false`.",
+        pub stem_spd: Option<ConvGnSilu> => "Lossless 2×2 space-to-depth stem projection (`4 * C_in -> c1`, 1×1) when `spd_stem == true`.",
+        pub stage1: Arc<GnResBlock> => "Stage-1 residual block (`c1 -> c1`).",
+        pub down2: ConvGnSilu => "Stride-2 downsample to `s2` (`c1 -> c2`).",
+        pub stage2: Arc<GnResBlock> => "Stage-2 residual block (`c2 -> c2`).",
+        pub down3: ConvGnSilu => "Stride-2 downsample to `p3` (`c2 -> c3`).",
+        pub stage3: Vec<Arc<GnResBlock>> => "Stage-3 residual blocks (`c3 -> c3`).",
+        pub down4: ConvGnSilu => "Stride-2 downsample to `p4` (`c3 -> c4`).",
+        pub stage4: Vec<Arc<GnResBlock>> => "Stage-4 residual blocks (`c4 -> c4`).",
+        pub down5: ConvGnSilu => "Stride-2 downsample to `p5` (`c4 -> c5`).",
+        pub stage5: Vec<Arc<GnResBlock>> => "Stage-5 residual blocks (`c5 -> c5`).",
+        pub sppf: OmniSppf => "Lightweight multi-scale SPPF at `p5`.",
+        pub p5_rope: Arc<RoPE2d> => "Precomputed 2-D RoPE buffers for `p5` global attention.",
+        pub p5_attn: Arc<BottleneckAttnBlock> => "2-D RoPE QK-RMSNorm global self-attention at `p5`.",
+    }
 }
 
 impl OmniPerceptionEncoder {

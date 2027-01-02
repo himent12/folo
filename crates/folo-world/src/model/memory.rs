@@ -10,7 +10,7 @@ use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm};
 
 use super::{match_dtype, match_dtype_into, residual_fuse_out, zero_conv2d};
 use crate::config::MAX_MEMORY_CHANNELS;
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, pub_accessors};
 
 /// Initial update-gate bias for the legacy ConvGRU cell (`sigmoid(-1.5) ≈ 0.18`), favouring state
 /// retention across early BPTT unroll steps so gradients propagate cleanly over short horizons.
@@ -26,39 +26,34 @@ const FAST_LANE_MAX_TAU: f64 = 24.0;
 /// overflow on `wasm32` and runaway host allocations from untrusted dimensions).
 const MAX_MEMORY_CELL_WEIGHT_ELEMS: usize = 32_000_000;
 
-/// Gated 2-D convolutional GRU cell ([`SpatialMemoryCell`]) attached at `FlowWorldModel`'s bottleneck.
-///
-/// Given bottleneck features `feat [B, C_mid, H_b, W_b]`, previous spatial memory state
-/// `h_prev [B, C_mem, H_b, W_b]`, and an optional external write gate `write_gate`
-/// (`[B, 1, H_b, W_b]` or `[B, C_mem, H_b, W_b]` in `[0, 1]`):
-///
-/// 1. `feat_proj = proj_in(norm(feat))` (`GroupNorm` + `Conv1x1: C_mid -> C_mem`)
-/// 2. `[r, z] = sigmoid(gates_conv(cat([feat_proj, h_prev], 1)))` (`Conv3x3: 2 * C_mem -> 2 * C_mem`)
-/// 3. `h_cand = tanh(cand_conv(cat([feat_proj, r * h_prev], 1)))` (`Conv3x3: 2 * C_mem -> C_mem`)
-/// 4. `z_eff = z * write_gate` (or `z` when `write_gate` is `None`)
-/// 5. `h_next = (1 - z_eff) * h_prev + z_eff * h_cand` (computed and carried in strict `F32` when
-///    `max_horizon_steps > 0` so long-horizon gates never quantize to `0` in `F16`)
-/// 6. `feat_out = feat + fuse_out(out_norm(h_next))` (zero-initialised `Conv1x1: C_mem -> C_mid` residual injection)
-///
-/// Because `fuse_out` is zero-initialised, a newly constructed memory-enabled model behaves identically
-/// to the stateless Markov baseline at step 0 and smoothly learns to inject persistent spatial memory.
-pub struct SpatialMemoryCell {
-    /// Pre-projection group normalisation stabilizing unnormalized bottleneck residual inputs.
-    pub norm: GroupNorm,
-    /// Input bottleneck projection (`Conv1x1: C_mid -> C_mem`).
-    pub proj_in: Conv2d,
-    /// Joint reset (`r`) and update (`z`) gate convolution (`Conv3x3: 2 * C_mem -> 2 * C_mem`).
-    pub gates_conv: Conv2d,
-    /// Candidate memory state convolution (`Conv3x3: 2 * C_mem -> C_mem`).
-    pub cand_conv: Conv2d,
-    /// Group normalisation applied to `h_next` before `fuse_out` so injected memory has consistent scale
-    /// across arbitrary rollout lengths without altering the recurrent state `h_next`.
-    pub out_norm: GroupNorm,
-    /// Zero-initialised residual fusion projection back into bottleneck space (`Conv1x1: C_mem -> C_mid`).
-    pub fuse_out: Conv2d,
-    in_channels: usize,
-    mem_channels: usize,
-    max_horizon_steps: usize,
+folo_data::data_structs! {
+    /// Gated 2-D convolutional GRU cell ([`SpatialMemoryCell`]) attached at `FlowWorldModel`'s bottleneck.
+    ///
+    /// Given bottleneck features `feat [B, C_mid, H_b, W_b]`, previous spatial memory state
+    /// `h_prev [B, C_mem, H_b, W_b]`, and an optional external write gate `write_gate`
+    /// (`[B, 1, H_b, W_b]` or `[B, C_mem, H_b, W_b]` in `[0, 1]`):
+    ///
+    /// 1. `feat_proj = proj_in(norm(feat))` (`GroupNorm` + `Conv1x1: C_mid -> C_mem`)
+    /// 2. `[r, z] = sigmoid(gates_conv(cat([feat_proj, h_prev], 1)))` (`Conv3x3: 2 * C_mem -> 2 * C_mem`)
+    /// 3. `h_cand = tanh(cand_conv(cat([feat_proj, r * h_prev], 1)))` (`Conv3x3: 2 * C_mem -> C_mem`)
+    /// 4. `z_eff = z * write_gate` (or `z` when `write_gate` is `None`)
+    /// 5. `h_next = (1 - z_eff) * h_prev + z_eff * h_cand` (computed and carried in strict `F32` when
+    ///    `max_horizon_steps > 0` so long-horizon gates never quantize to `0` in `F16`)
+    /// 6. `feat_out = feat + fuse_out(out_norm(h_next))` (zero-initialised `Conv1x1: C_mem -> C_mid` residual injection)
+    ///
+    /// Because `fuse_out` is zero-initialised, a newly constructed memory-enabled model behaves identically
+    /// to the stateless Markov baseline at step 0 and smoothly learns to inject persistent spatial memory.
+    @bare SpatialMemoryCell {
+        pub norm: GroupNorm => "Pre-projection group normalisation stabilizing unnormalized bottleneck residual inputs.",
+        pub proj_in: Conv2d => "Input bottleneck projection (`Conv1x1: C_mid -> C_mem`).",
+        pub gates_conv: Conv2d => "Joint reset (`r`) and update (`z`) gate convolution (`Conv3x3: 2 * C_mem -> 2 * C_mem`).",
+        pub cand_conv: Conv2d => "Candidate memory state convolution (`Conv3x3: 2 * C_mem -> C_mem`).",
+        pub out_norm: GroupNorm => "Group normalisation applied to `h_next` before `fuse_out` so injected memory has consistent scale across arbitrary rollout lengths without altering the recurrent state `h_next`.",
+        pub fuse_out: Conv2d => "Zero-initialised residual fusion projection back into bottleneck space (`Conv1x1: C_mem -> C_mid`).",
+        in_channels: usize,
+        mem_channels: usize,
+        max_horizon_steps: usize,
+    }
 }
 
 pub(super) fn safe_gn_groups(channels: usize) -> usize {
@@ -180,19 +175,10 @@ impl SpatialMemoryCell {
         })
     }
 
-    /// Bottleneck feature channel count (`C_mid`).
-    pub const fn in_channels(&self) -> usize {
-        self.in_channels
-    }
-
-    /// Recurrent spatial memory channel count (`C_mem`).
-    pub const fn mem_channels(&self) -> usize {
-        self.mem_channels
-    }
-
-    /// Configured multi-timescale chrono horizon in steps (`0` = legacy single-timescale cell).
-    pub const fn max_horizon_steps(&self) -> usize {
-        self.max_horizon_steps
+    pub_accessors! {
+        const in_channels(&self) -> usize => self.in_channels => "Bottleneck feature channel count (`C_mid`).";
+        const mem_channels(&self) -> usize => self.mem_channels => "Recurrent spatial memory channel count (`C_mem`).";
+        const max_horizon_steps(&self) -> usize => self.max_horizon_steps => "Configured multi-timescale chrono horizon in steps (`0` = legacy single-timescale cell).";
     }
 
     /// Update the recurrent spatial memory state and inject it residually into `feat`.

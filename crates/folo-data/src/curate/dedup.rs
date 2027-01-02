@@ -97,25 +97,12 @@ crate::data_structs! {
 }
 
 impl DedupReport {
-    /// Total input images across all splits.
-    pub fn total_input(&self) -> usize {
-        self.input_splits.iter().sum()
-    }
-    /// Total surviving images across all splits.
-    pub fn total_kept(&self) -> usize {
-        self.output_splits.iter().sum()
-    }
-    /// Total dropped images across all splits.
-    pub fn total_dropped(&self) -> usize {
-        self.dropped_splits.iter().sum()
-    }
-    /// Number of duplicate / near-duplicate groups that spanned two or more splits.
-    pub fn cross_split_groups(&self) -> usize {
-        self.groups.iter().filter(|g| g.cross_split).count()
-    }
-    /// `true` when no duplicate or near-duplicate images were found and no unreadable images occurred.
-    pub fn is_clean(&self) -> bool {
-        self.groups.is_empty() && self.unreadable.is_empty()
+    crate::pub_accessors! {
+        fn total_input(&self) -> usize => self.input_splits.iter().sum() => "Total input images across all splits.";
+        fn total_kept(&self) -> usize => self.output_splits.iter().sum() => "Total surviving images across all splits.";
+        fn total_dropped(&self) -> usize => self.dropped_splits.iter().sum() => "Total dropped images across all splits.";
+        fn cross_split_groups(&self) -> usize => self.groups.iter().filter(|g| g.cross_split).count() => "Number of duplicate / near-duplicate groups that spanned two or more splits.";
+        fn is_clean(&self) -> bool => self.groups.is_empty() && self.unreadable.is_empty() => "`true` when no duplicate or near-duplicate images were found and no unreadable images occurred.";
     }
 }
 

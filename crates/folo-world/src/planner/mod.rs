@@ -436,24 +436,17 @@ impl<W: WorldModel> WorldPlanner<W> {
         Ok(Self { engine, action_space, config, ws: WarmStartTracker::default() })
     }
 
-    /// Borrow the underlying [`BatchedRolloutEngine`].
-    pub fn engine(&self) -> &BatchedRolloutEngine<W> {
-        &self.engine
-    }
-
-    /// Mutably borrow the underlying [`BatchedRolloutEngine`].
-    pub fn engine_mut(&mut self) -> &mut BatchedRolloutEngine<W> {
-        &mut self.engine
+    folo_data::pub_accessors! {
+        ref engine => engine: BatchedRolloutEngine<W> = "Borrow the underlying [`BatchedRolloutEngine`].";
+        mut engine_mut => engine: BatchedRolloutEngine<W> = "Mutably borrow the underlying [`BatchedRolloutEngine`].";
+        ref config => config: PlannerConfig = "Active [`PlannerConfig`].";
+        ref action_space => action_space: ActionSpace = "Action space planned over.";
+        call warm_start_sequence => ws.nominal_sequence() -> Option<Vec<Action>> = "Inspect the current warm-start nominal action sequence, if any.";
     }
 
     /// Consume this planner and return the underlying [`BatchedRolloutEngine`].
     pub fn into_engine(self) -> BatchedRolloutEngine<W> {
         self.engine
-    }
-
-    /// Active [`PlannerConfig`].
-    pub fn config(&self) -> &PlannerConfig {
-        &self.config
     }
 
     /// Replace the active [`PlannerConfig`], updating the engine's noise mode and clearing any
@@ -469,11 +462,6 @@ impl<W: WorldModel> WorldPlanner<W> {
         Ok(())
     }
 
-    /// Action space planned over.
-    pub fn action_space(&self) -> &ActionSpace {
-        &self.action_space
-    }
-
     /// Clear any cached receding-horizon warm-start distribution and reset the internal step counter.
     pub fn reset_warm_start(&mut self) {
         self.ws.reset();
@@ -486,11 +474,6 @@ impl<W: WorldModel> WorldPlanner<W> {
     /// `true`, without double-shifting if `advance_warm_start()` was already called explicitly.
     pub fn advance_warm_start(&mut self) {
         self.ws.advance(&self.action_space);
-    }
-
-    /// Inspect the current warm-start nominal action sequence, if any.
-    pub fn warm_start_sequence(&self) -> Option<Vec<Action>> {
-        self.ws.nominal_sequence()
     }
 
     /// Plan from a single-stream [`RolloutState`] (carrying forward its context frames, action

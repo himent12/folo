@@ -385,36 +385,13 @@ impl DataLoader {
         })
     }
 
-    /// The configuration.
-    pub fn config(&self) -> &LoaderConfig {
-        &self.shared.cfg
-    }
-
-    /// The record in [`LoaderConfig::vfm`] of each image of the dataset, `None` for an image without one.
-    pub fn vfm_slots(&self) -> Option<&[Option<VfmLoc>]> {
-        self.shared.vfm_slots.as_deref()
-    }
-
-    /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).
-    pub fn output_size(&self) -> [u32; 2] {
-        self.shared.output_size
-    }
-
-    /// The dataset.
-    pub fn dataset(&self) -> &Arc<dyn Dataset> {
-        &self.shared.ds
-    }
-
-    /// The cache of [`CacheMode::Disk`], for what it holds and what it did. Loaders of one process with the same folder
-    /// and sizes share it, whatever their datasets are: it counts what all of them did, and keeps the images of each until
-    /// the last of them is gone.
-    pub fn disk_cache(&self) -> Option<&Arc<DiskImageCache>> {
-        self.shared.disk.as_deref().map(LoaderCache::cache)
-    }
-
-    /// How much of the dataset the cache of [`CacheMode::Disk`] holds, and what the rest needs.
-    pub fn disk_cache_need(&self) -> Option<DiskCacheNeed> {
-        self.shared.disk.as_ref().map(|disk| disk.need(&*self.shared.ds))
+    crate::pub_accessors! {
+        ref config => shared.cfg: LoaderConfig = "The configuration.";
+        opt_deref vfm_slots => shared.vfm_slots: [Option<VfmLoc>] = "The record in [`LoaderConfig::vfm`] of each image of the dataset, `None` for an image without one.";
+        copy output_size => shared.output_size: [u32; 2] = "Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).";
+        ref dataset => shared.ds: Arc<dyn Dataset> = "The dataset.";
+        fn disk_cache(&self) -> Option<&Arc<DiskImageCache>> => self.shared.disk.as_deref().map(LoaderCache::cache) => "The cache of [`CacheMode::Disk`], for what it holds and what it did. Loaders of one process with the same folder and sizes share it, whatever their datasets are: it counts what all of them did, and keeps the images of each until the last of them is gone.";
+        fn disk_cache_need(&self) -> Option<DiskCacheNeed> => self.shared.disk.as_ref().map(|disk| disk.need(&*self.shared.ds)) => "How much of the dataset the cache of [`CacheMode::Disk`] holds, and what the rest needs.";
     }
 
     /// Waits until the cache of [`CacheMode::Disk`] has written the images that were loaded so far. Dropping the loader

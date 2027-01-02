@@ -381,11 +381,7 @@ pub struct WorldValueHead {
     stages: Vec<ValueConvStage>,
     fc1: Linear,
     out: Linear,
-    /// Pre-computed `[1, num_bins]` `F32` bin centers kept on the model's device (never quantized to
-    /// `F16` and excluded from `.folo` weights since it is deterministically derived from `config`).
     bins_f32: Tensor,
-    /// Pre-computed `[1, num_bins]` `F32` bin indices `0..num_bins` kept on the model's device so
-    /// training loss calls incur zero per-minibatch host-to-device uploads.
     idx_grid_f32: Tensor,
 }
 

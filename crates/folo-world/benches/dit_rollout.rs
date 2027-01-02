@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    GpuBenchEnv, bench_single_rounds, d8c8_vae_cfg, discrete_actions, dit_cfg, fmt_refusal, prep_eval,
-    time_batched_rounds,
+    GpuBenchEnv, bench_single_rounds, d8c8_vae_cfg, discrete_actions, dit_cfg, fmt_refusal, init_ctx,
+    prep_eval, time_batched_rounds,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
@@ -82,55 +82,52 @@ fn main() {
         "Protocol: median of {TIMED_ROUNDS} rounds ({SINGLE_ITERS} single / {BATCH_ITERS} batch steps each, 4 warmup)"
     );
 
-    let dtypes = env.dtypes();
-    let pixel_ctx = Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7));
-    let latent_ctx = Tensor::randn([1, 32, 32, 32], 0.0, 0.5, &mut Rng::seed(7));
+    let (dtypes, pixel_ctx, latent_ctx) = (env.dtypes(), init_ctx(12, 64, 64), init_ctx(32, 32, 32));
     let single_modes = [
         (1, false, "1-step Euler (eager)"),
         (1, true, "1-step Euler (ForwardPlans)"),
         (3, true, "3-step Euler (ForwardPlans)"),
     ];
-
-    println!("\n=== 1. Pixel-space DiTWorldModel @ 64x64 (patch=4, 256 tokens, B=1) ===\n{:-<104}", "");
-    for scale in [DiTScale::Nano, DiTScale::Small] {
-        for &(dt_name, dtype) in &dtypes {
-            for (steps, plans, tag) in single_modes {
-                bench_single_rounds(
-                    &format!("{} {dt_name} {tag}", scale.as_str()),
-                    52,
-                    build_pixel_dit(scale, false, dtype, env.dev),
-                    pixel_ctx.clone(),
-                    SampleConfig::new(OdeSolver::Euler, steps),
-                    plans,
-                    env.dev,
-                    TIMED_ROUNDS,
-                    SINGLE_ITERS,
-                );
+    let run_single_suite = |title: &str, latent: bool| {
+        println!("\n=== {title} ===\n{:-<104}", "");
+        for scale in [DiTScale::Nano, DiTScale::Small] {
+            for &(dt_name, dtype) in &dtypes {
+                for (steps, plans, tag) in single_modes {
+                    let sc = SampleConfig::new(OdeSolver::Euler, steps);
+                    if latent {
+                        bench_single_rounds(
+                            &format!("{} latent {dt_name} {tag}", scale.as_str()),
+                            52,
+                            build_latent_dit(scale, false, dtype, env.dev),
+                            latent_ctx.clone(),
+                            sc,
+                            plans,
+                            env.dev,
+                            TIMED_ROUNDS,
+                            SINGLE_ITERS,
+                        );
+                    } else {
+                        bench_single_rounds(
+                            &format!("{} {dt_name} {tag}", scale.as_str()),
+                            52,
+                            build_pixel_dit(scale, false, dtype, env.dev),
+                            pixel_ctx.clone(),
+                            sc,
+                            plans,
+                            env.dev,
+                            TIMED_ROUNDS,
+                            SINGLE_ITERS,
+                        );
+                    }
+                }
             }
         }
-    }
-
-    println!(
-        "\n=== 2. LatentDiTWorldModel + WorldVae(d8c8) @ 256x256 -> 32x32x8 (patch=2, 256 tokens, B=1) ===\n{:-<104}",
-        ""
+    };
+    run_single_suite("1. Pixel-space DiTWorldModel @ 64x64 (patch=4, 256 tokens, B=1)", false);
+    run_single_suite(
+        "2. LatentDiTWorldModel + WorldVae(d8c8) @ 256x256 -> 32x32x8 (patch=2, 256 tokens, B=1)",
+        true,
     );
-    for scale in [DiTScale::Nano, DiTScale::Small] {
-        for &(dt_name, dtype) in &dtypes {
-            for (steps, plans, tag) in single_modes {
-                bench_single_rounds(
-                    &format!("{} latent {dt_name} {tag}", scale.as_str()),
-                    52,
-                    build_latent_dit(scale, false, dtype, env.dev),
-                    latent_ctx.clone(),
-                    SampleConfig::new(OdeSolver::Euler, steps),
-                    plans,
-                    env.dev,
-                    TIMED_ROUNDS,
-                    SINGLE_ITERS,
-                );
-            }
-        }
-    }
 
     let batch = 16usize;
     println!("\n=== 3. BatchedRolloutEngine (B={batch}, reward/done, 1-step Euler) ===\n{:-<104}", "");

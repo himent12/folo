@@ -88,34 +88,14 @@ impl AuditOptions {
 }
 
 impl AuditReport {
-    /// Total redundant image copies across all exact duplicate groups.
-    pub fn duplicate_image_count(&self) -> usize {
-        self.duplicate_groups.iter().map(|g| g.images.len().saturating_sub(1)).sum()
-    }
-
-    /// Total redundant images across all perceptual near-duplicate groups.
-    pub fn near_duplicate_image_count(&self) -> usize {
-        self.near_duplicate_groups.iter().map(|g| g.images.len().saturating_sub(1)).sum()
-    }
-
-    /// True if any exact duplicate images were found.
-    pub fn has_duplicates(&self) -> bool {
-        !self.duplicate_groups.is_empty()
-    }
-
-    /// True if any perceptual near-duplicate images were found.
-    pub fn has_near_duplicates(&self) -> bool {
-        !self.near_duplicate_groups.is_empty()
-    }
-
-    /// True if any perceptual near-duplicate images span multiple splits.
-    pub fn has_near_duplicate_leakage(&self) -> bool {
-        !self.near_duplicate_leakage.is_empty()
-    }
-
-    /// True if any exact or perceptual duplicate group spans two or more splits.
-    pub fn has_split_leakage(&self) -> bool {
-        !self.split_leakage.is_empty() || !self.near_duplicate_leakage.is_empty()
+    crate::pub_accessors! {
+        fn duplicate_image_count(&self) -> usize => self.duplicate_groups.iter().map(|g| g.images.len().saturating_sub(1)).sum() => "Total redundant image copies across all exact duplicate groups.";
+        fn near_duplicate_image_count(&self) -> usize => self.near_duplicate_groups.iter().map(|g| g.images.len().saturating_sub(1)).sum() => "Total redundant images across all perceptual near-duplicate groups.";
+        fn has_duplicates(&self) -> bool => !self.duplicate_groups.is_empty() => "True if any exact duplicate images were found.";
+        fn has_near_duplicates(&self) -> bool => !self.near_duplicate_groups.is_empty() => "True if any perceptual near-duplicate images were found.";
+        fn has_near_duplicate_leakage(&self) -> bool => !self.near_duplicate_leakage.is_empty() => "True if any perceptual near-duplicate images span multiple splits.";
+        fn has_split_leakage(&self) -> bool => !self.split_leakage.is_empty() || !self.near_duplicate_leakage.is_empty() => "True if any exact or perceptual duplicate group spans two or more splits.";
+        fn is_clean(&self) -> bool => self.duplicate_groups.is_empty() && self.near_duplicate_groups.is_empty() && self.unreadable.is_empty() => "True when no duplicates, near-duplicates, leakage, or unreadable images were found.";
     }
 
     /// True if any exact or perceptual duplicate group includes both `train` and `val`.
@@ -123,13 +103,6 @@ impl AuditReport {
         let has_tv = |s: &[Split]| s.contains(&Split::Train) && s.contains(&Split::Val);
         self.split_leakage.iter().any(|l| has_tv(&l.splits))
             || self.near_duplicate_leakage.iter().any(|l| has_tv(&l.splits))
-    }
-
-    /// True when no duplicates, near-duplicates, leakage, or unreadable images were found.
-    pub fn is_clean(&self) -> bool {
-        self.duplicate_groups.is_empty()
-            && self.near_duplicate_groups.is_empty()
-            && self.unreadable.is_empty()
     }
 }
 

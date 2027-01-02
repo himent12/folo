@@ -505,15 +505,15 @@ mod tests {
     }
 
     #[test]
-    fn inference_box_handles_tiny_widths_and_every_vector_tail() {
+    fn inference_box_handles_tiny_widths_tails_and_every_rounding_sum() {
         let opts = LetterboxOptions { stride: Some(8), ..Default::default() };
-        for f in [2, 3] {
+        for f in [2u32, 3] {
             for w in 1..=23 {
                 let img = crate::test_util::noisy_image(57, w * f, 5 * f);
                 let lb = Letterbox::compute(img.width, img.height, w, 5, &opts);
                 let canvas = lb.apply(&img, 211);
-                let mut planar = vec![f32::NAN; canvas.data.len()];
-                let mut packed = vec![u32::MAX; canvas.data.len() / 3];
+                let (mut planar, mut packed) =
+                    (vec![f32::NAN; canvas.data.len()], vec![u32::MAX; canvas.data.len() / 3]);
                 lb.apply_planar_f32(&img, 211, 1.0 / 255.0, &mut planar);
                 lb.apply_rgb0_u8(&img, 211, &mut packed);
                 assert_f32_bits_eq(&planar, &planar_reference(&canvas, 1.0 / 255.0), "box tail");
@@ -521,16 +521,9 @@ mod tests {
                     assert_eq!(word.to_le_bytes(), [r, g, b, 0]);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn inference_box_rounds_every_possible_sum() {
-        for f in [2u32, 3] {
-            let n = f * f;
+            let (n, scale) = (f * f, -0.017f32);
             let width = n * 255 + 1;
             let mut img = Image::new(width * f, f, [0; 3]);
-            // Box x sums to x in red and 255*n - x in green, including both sides of every rounding boundary.
             for x in 0..width {
                 for i in 0..n {
                     let v = x.saturating_sub(255 * i).min(255) as u8;
@@ -538,9 +531,8 @@ mod tests {
                 }
             }
             let lb = Letterbox::compute(img.width, f, width, 1, &LetterboxOptions::default());
-            let mut packed = vec![u32::MAX; width as usize];
-            let mut planar = vec![f32::NAN; 3 * width as usize];
-            let scale = -0.017;
+            let (mut packed, mut planar) =
+                (vec![u32::MAX; width as usize], vec![f32::NAN; 3 * width as usize]);
             lb.apply_rgb0_u8(&img, 0, &mut packed);
             lb.apply_planar_f32(&img, 0, scale, &mut planar);
             for x in 0..width {

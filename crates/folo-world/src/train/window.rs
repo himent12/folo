@@ -120,33 +120,23 @@ mod tests {
     }
 
     #[test]
-    fn packed_scalars_keep_slot_order_and_read_missing_slots_as_zero() {
+    fn packed_scalars_and_window_parity_with_separate_readbacks() {
         for dev in devices() {
             let (a, b) = (on(&[1.5], dev), Tensor::full([], -2.0).to_device(dev).unwrap());
             let packed = PackedScalars::new([None, Some(&a), None, Some(&b)]).unwrap();
             assert_eq!(packed.host().is_some(), dev.is_cpu());
             assert_eq!(packed.device_tensor().is_none(), dev.is_cpu());
             assert_eq!(packed.finish().unwrap(), [0.0, 1.5, 0.0, -2.0]);
-        }
-        assert_eq!(PackedScalars::new([None; 2]).unwrap().finish().unwrap(), [0.0; 2]);
-    }
-
-    #[test]
-    fn window_matches_separate_readbacks_bit_for_bit() {
-        for dev in devices() {
             for (clip, scale) in [(0.0, 1.0), (0.0, 1024.0), (0.05, 1.0), (0.05, 1024.0), (1e6, 1024.0)] {
-                let batches = [(0.7f32, 0.3f32), (-1.1, 0.2)];
-                let inv = 1.0 / (scale * 5.0);
-                let (p, q) = (Problem::new(dev, 1.0), Problem::new(dev, 1.0));
+                let (inv, (p, q)) = (1.0 / (scale * 5.0), (Problem::new(dev, 1.0), Problem::new(dev, 1.0)));
                 let (mut acc, mut want_acc) = (p.acc(), q.acc());
                 let (mut pending, mut want) = (Vec::new(), Vec::new());
-                for ((x, y), n) in batches.into_iter().zip([2.0f32, 3.0]) {
+                for ((x, y), n) in [(0.7f32, 0.3f32), (-1.1, 0.2)].into_iter().zip([2.0f32, 3.0]) {
                     let (loss, part) = p.loss(x, y);
                     let scalars = PackedScalars::new([Some(&loss), None, Some(&part)]).unwrap();
                     drop(part);
                     accumulate_loss(&mut acc, loss, &scalars, &[n, scale]).unwrap();
                     pending.push(scalars);
-
                     let (loss, part) = q.loss(x, y);
                     want.push([host(&loss)[0], 0.0, host(&part)[0]]);
                     let scaled = loss.mul_scalar(n).unwrap().mul_scalar(scale).unwrap();
@@ -158,17 +148,17 @@ mod tests {
                 assert_eq!(p.grads(&acc), q.grads(&want_acc), "{dev:?} clip {clip} scale {scale}");
             }
         }
+        assert_eq!(PackedScalars::new([None; 2]).unwrap().finish().unwrap(), [0.0; 2]);
     }
 
     #[test]
-    fn window_reports_every_loss_and_rejects_bad_losses_and_gradients() {
+    fn window_bad_losses_gradients_and_gradless_reads() {
         for dev in devices() {
             for clip in [0.0, 1.0] {
-                // The second loss is NaN, then only a gradient is infinite: d sqrt(b) / db at 0.
+                // Second loss is NaN, then only a gradient is infinite: d sqrt(b) / db at 0.
                 for (b, x2, want_nan) in [(1.0, f32::NAN, true), (0.0, 0.5, false)] {
                     let p = Problem::new(dev, b);
-                    let mut acc = p.acc();
-                    let mut pending = Vec::new();
+                    let (mut acc, mut pending) = (p.acc(), Vec::new());
                     for x in [1.0, x2, 2.0] {
                         let (loss, _) = p.loss(x, 1.0);
                         let scalars = PackedScalars::new([Some(&loss)]).unwrap();
@@ -180,12 +170,6 @@ mod tests {
                     assert_eq!((nan, finite), (vec![false, want_nan, false], false), "{dev:?} clip {clip}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn window_without_gradients_still_reads_its_losses() {
-        for dev in devices() {
             let p = Problem::new(dev, 1.0);
             let loss = Tensor::full([], 3.0).to_dtype(DType::F32).unwrap().to_device(dev).unwrap();
             let pending = vec![PackedScalars::new([Some(&loss)]).unwrap()];

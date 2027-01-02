@@ -44,36 +44,28 @@ use super::returns::ReturnNormalizer;
 /// premature policy collapse.
 const EXPECTED_Q_ADV_RMS_FLOOR: f32 = 0.1;
 
-/// Unified DreamerV3 / TD-MPC2 Object- & Memory-Aware Actor-Critic for [`FoloOmniModel`].
-///
-/// Bundles:
-/// - [`OmniPolicyHead`] (`actor`): LayerNorm + SiLU (+ optional SimNorm) discrete unimix or
-///   continuous tanh-Gaussian policy,
-/// - [`OmniCriticEnsemble`] (`critics` / `target_critics`): state-value `V(s)` distributional
-///   critics when `config.use_q_critic == false`,
-/// - [`OmniQCriticEnsemble`] (`q_critics` / `target_q_critics`): discrete action-value `Q(s, a)`
-///   distributional critics when `config.use_q_critic == true`,
-/// - [`ReturnNormalizer`] (`return_normalizer`): DreamerV3 5th/95th percentile return normalizer.
-pub struct OmniActorCritic {
-    config: OmniActorCriticConfig,
-    /// Trainable Actor policy head.
-    pub actor: OmniPolicyHead,
-    /// Trainable state-value distributional Critic ensemble (active when `use_q_critic == false`).
-    pub critics: OmniCriticEnsemble,
-    /// Slow-EMA target state-value Critic ensemble (`requires_grad = false`).
-    pub target_critics: OmniCriticEnsemble,
-    /// Optional trainable discrete action-value distributional `Q(s, a)` Critic ensemble
-    /// (`Some` when `config.use_q_critic == true`).
-    pub q_critics: Option<OmniQCriticEnsemble>,
-    /// Optional slow-EMA target discrete action-value `Q(s, a)` Critic ensemble
-    /// (`Some` and `requires_grad = false` when `config.use_q_critic == true`).
-    pub target_q_critics: Option<OmniQCriticEnsemble>,
-    /// DreamerV3 5th/95th percentile return normalizer state.
-    pub return_normalizer: ReturnNormalizer,
-    /// Cached device-resident `[1, num_bins]` `F32` bin centers (excluded from `.folo` weights).
-    bins_f32: Tensor,
-    /// Cached device-resident `[1, num_bins]` `F32` bin indices `0..num_bins` (excluded from `.folo`).
-    idx_grid_f32: Tensor,
+folo_data::data_structs! {
+    /// Unified DreamerV3 / TD-MPC2 Object- & Memory-Aware Actor-Critic for [`FoloOmniModel`].
+    ///
+    /// Bundles:
+    /// - [`OmniPolicyHead`] (`actor`): LayerNorm + SiLU (+ optional SimNorm) discrete unimix or
+    ///   continuous tanh-Gaussian policy,
+    /// - [`OmniCriticEnsemble`] (`critics` / `target_critics`): state-value `V(s)` distributional
+    ///   critics when `config.use_q_critic == false`,
+    /// - [`OmniQCriticEnsemble`] (`q_critics` / `target_q_critics`): discrete action-value `Q(s, a)`
+    ///   distributional critics when `config.use_q_critic == true`,
+    /// - [`ReturnNormalizer`] (`return_normalizer`): DreamerV3 5th/95th percentile return normalizer.
+    @bare OmniActorCritic {
+        config: OmniActorCriticConfig,
+        pub actor: OmniPolicyHead => "Trainable Actor policy head.",
+        pub critics: OmniCriticEnsemble => "Trainable state-value distributional Critic ensemble (active when `use_q_critic == false`).",
+        pub target_critics: OmniCriticEnsemble => "Slow-EMA target state-value Critic ensemble (`requires_grad = false`).",
+        pub q_critics: Option<OmniQCriticEnsemble> => "Optional trainable discrete action-value distributional `Q(s, a)` Critic ensemble (`Some` when `config.use_q_critic == true`).",
+        pub target_q_critics: Option<OmniQCriticEnsemble> => "Optional slow-EMA target discrete action-value `Q(s, a)` Critic ensemble (`Some` and `requires_grad = false` when `config.use_q_critic == true`).",
+        pub return_normalizer: ReturnNormalizer => "DreamerV3 5th/95th percentile return normalizer state.",
+        bins_f32: Tensor,
+        idx_grid_f32: Tensor,
+    }
 }
 
 impl OmniActorCritic {

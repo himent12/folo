@@ -268,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn classes_are_kept_by_name_or_id_and_numbered_from_zero() {
+    fn class_map_relabel_single_cls_and_errors() {
         let names = strings(&["cat", "dog", "bird", "Dog"]);
         let map = |keep: &[&str]| ClassMap::new(&names, Some(&strings(keep)), false);
         let m = map(&["2", "CAT"]).unwrap();
@@ -277,103 +277,105 @@ mod tests {
             (&strings(&["cat", "bird"])[..], [Some(0), None, Some(1), None, None])
         );
         assert_eq!(map(&["Dog", "name:dog", "id:1"]).unwrap().names(), ["dog", "Dog"]);
-        for (keep, message) in [
+        for (keep, msg) in [
             (&[][..], "empty"),
             (&["cow"], "0 cat, 1 dog"),
             (&["4"], "`4` is not a class"),
             (&["id:cat"], "not a class"),
             (&[""], "not a class"),
         ] {
-            assert_err_contains(map(keep), message);
+            assert_err_contains(map(keep), msg);
         }
         assert_err_contains(
             ClassMap::new(&strings(&["a", "0"]), Some(&strings(&["0"])), false),
             "`id:0` or `id:1`",
         );
-    }
 
-    #[test]
-    fn a_class_view_drops_boxes_and_their_weights_but_no_image() {
+        // Class view drops excluded boxes + their weights, preserves images.
         let ds = base(4);
-        let map = ClassMap::new(&ds.classes, Some(&strings(&["bird"])), false).unwrap();
-        let view = DatasetView::new(ds.clone()).with_classes(&map).unwrap();
+        let bird = ClassMap::new(&ds.classes, Some(&strings(&["bird"])), false).unwrap();
+        let view = DatasetView::new(ds.clone()).with_classes(&bird).unwrap();
         assert_eq!((view.len(), view.class_names()), (4, &strings(&["bird"])[..]));
-        // Image 0 has cat and dog, 1 dog and bird, 2 bird and cat, 3 cat and dog.
         assert_eq!([0, 1, 2, 3].map(|i| view.boxes(i).len()), [0, 1, 1, 0]);
         assert_eq!([0, 1, 2, 3].map(|i| view.weights(i)), [Some(&[][..]), None, Some(&[0.25][..]), None]);
         for (i, whole) in ds.samples.iter().enumerate() {
             let s = view.get(i).unwrap();
-            assert_eq!((&s.boxes[..], s.weights.as_deref()), (view.boxes(i), view.weights(i)));
+            assert_eq!(
+                (&s.boxes[..], s.weights.as_deref(), &s.image),
+                (view.boxes(i), view.weights(i), &whole.image)
+            );
             assert!(s.boxes.iter().all(|b| b.class == 0));
-            assert_eq!(s.image, whole.image);
         }
         assert_eq!(view.stats().boxes, 2);
         assert!(matches!(view.get(4), Err(DataError::OutOfRange { index: 4, len: 4 })));
-    }
 
-    #[test]
-    fn single_cls_puts_every_box_in_one_class() {
-        let ds = base(3);
+        // single_cls merges all kept classes to 0.
+        let ds3 = base(3);
         let one = |keep: Option<&[String]>| {
-            let map = ClassMap::new(&ds.classes, keep, true).unwrap();
-            DatasetView::new(ds.clone()).with_classes(&map).unwrap()
+            DatasetView::new(ds3.clone())
+                .with_classes(&ClassMap::new(&ds3.classes, keep, true).unwrap())
+                .unwrap()
         };
         let all = one(None);
         assert_eq!(all.class_names(), [SINGLE_CLASS_NAME]);
         assert!((0..3).all(|i| all.boxes(i).len() == 2 && all.boxes(i).iter().all(|b| b.class == 0)));
-        assert_eq!(all.weights(0), ds.weights(0));
-        let two = one(Some(&strings(&["dog", "bird"])));
-        assert_eq!([0, 1, 2].map(|i| two.boxes(i).len()), [1, 2, 1]);
+        assert_eq!(all.weights(0), ds3.weights(0));
+        assert_eq!([0, 1, 2].map(|i| one(Some(&strings(&["dog", "bird"]))).boxes(i).len()), [1, 2, 1]);
         assert_eq!(one(Some(&strings(&["dog"]))).class_names(), ["dog"]);
-    }
 
-    #[test]
-    fn a_fraction_is_seeded_nested_and_in_order() {
-        let ds = base(40);
-        let part =
-            |fraction, seed| widths(&DatasetView::new(ds.clone()).with_fraction(fraction, seed).unwrap());
-        let quarter = part(0.25, 7);
-        assert_eq!(quarter.len(), 10);
-        assert!(quarter.is_sorted());
-        assert_eq!(quarter, part(0.25, 7));
-        assert_ne!(quarter, part(0.25, 8));
-        assert_ne!(quarter, (0..10).collect::<Vec<_>>());
-        let half = part(0.5, 7);
-        assert!(quarter.iter().all(|i| half.contains(i)));
-        assert_eq!(part(1.0, 7), (0..40).collect::<Vec<_>>());
-        assert_eq!(part(1e-9, 7).len(), 1);
-        for bad in [0.0, -0.5, 1.01, f64::NAN] {
-            assert!(DatasetView::new(ds.clone()).with_fraction(bad, 0).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn views_combine_in_any_order() {
-        let ds = base(30);
-        let map = ClassMap::new(&ds.classes, Some(&strings(&["dog", "cat"])), false).unwrap();
-        let a = DatasetView::new(ds.clone()).with_classes(&map).unwrap().with_fraction(0.3, 1).unwrap();
-        let b = DatasetView::new(ds).with_fraction(0.3, 1).unwrap().with_classes(&map).unwrap();
-        assert_eq!((a.len(), widths(&a)), (9, widths(&b)));
-        for i in 0..9 {
-            assert_eq!((a.boxes(i), a.weights(i)), (b.boxes(i), b.weights(i)));
-        }
-        let nested = DatasetView::new(Arc::new(a)).with_fraction(0.5, 2).unwrap();
-        assert!(widths(&nested).iter().all(|w| widths(&b).contains(w)));
-    }
-
-    #[test]
-    fn a_view_refuses_a_box_of_an_unnamed_class() {
-        let mut ds = InMemoryDataset::clone(&base(2));
-        ds.samples[1].boxes[0].class = 3;
-        let map = ClassMap::new(&ds.classes, None, true).unwrap();
+        // Rejects unnamed class boxes and too-short class maps.
+        let mut bad = InMemoryDataset::clone(&base(2));
+        bad.samples[1].boxes[0].class = 3;
+        let all_map = ClassMap::new(&bad.classes, None, true).unwrap();
         assert_err_contains(
-            DatasetView::new(Arc::new(ds)).with_classes(&map),
+            DatasetView::new(Arc::new(bad)).with_classes(&all_map),
             "image 1 has a box of class 3",
+        );
+        let id_map = |ns: &[&str]| ClassMap::new(&strings(ns), None, false).unwrap();
+        assert_err_contains(
+            DatasetView::new(base(3)).with_classes(&id_map(&["a", "b"])),
+            "for 2 classes, but the dataset has 3",
+        );
+        assert_eq!(
+            DatasetView::new(base(3))
+                .with_classes(&id_map(&["a", "b", "c", "d"]))
+                .unwrap()
+                .class_names()
+                .len(),
+            4
         );
     }
 
     #[test]
-    fn a_view_keeps_scores_that_only_get_knows_and_maps_classes_twice() {
+    fn fraction_composition_and_chained_late_scores() {
+        let ds = base(40);
+        let part = |f, seed| widths(&DatasetView::new(ds.clone()).with_fraction(f, seed).unwrap());
+        let quarter = part(0.25, 7);
+        assert!(
+            quarter.len() == 10
+                && quarter.is_sorted()
+                && quarter == part(0.25, 7)
+                && quarter != part(0.25, 8)
+        );
+        assert_ne!(quarter, (0..10).collect::<Vec<_>>());
+        let half = part(0.5, 7);
+        assert!(quarter.iter().all(|i| half.contains(i)));
+        assert_eq!((part(1.0, 7), part(1e-9, 7).len()), ((0..40).collect::<Vec<_>>(), 1));
+        for bad in [0.0, -0.5, 1.01, f64::NAN] {
+            assert!(DatasetView::new(ds.clone()).with_fraction(bad, 0).is_err(), "{bad}");
+        }
+
+        // Views commute regardless of class/fraction order.
+        let ds30 = base(30);
+        let map = ClassMap::new(&ds30.classes, Some(&strings(&["dog", "cat"])), false).unwrap();
+        let a = DatasetView::new(ds30.clone()).with_classes(&map).unwrap().with_fraction(0.3, 1).unwrap();
+        let b = DatasetView::new(ds30).with_fraction(0.3, 1).unwrap().with_classes(&map).unwrap();
+        assert_eq!((a.len(), widths(&a)), (9, widths(&b)));
+        assert!((0..9).all(|i| (a.boxes(i), a.weights(i)) == (b.boxes(i), b.weights(i))));
+        let nested = DatasetView::new(Arc::new(a)).with_fraction(0.5, 2).unwrap();
+        assert!(widths(&nested).iter().all(|w| widths(&b).contains(w)));
+
+        // Keeps scores that only `get()` provides and composes chained class maps.
         struct Late(Arc<InMemoryDataset>);
         impl Dataset for Late {
             fn len(&self) -> usize {
@@ -392,13 +394,12 @@ mod tests {
                 Split::Train
             }
         }
-        let ds = base(3);
-        let keep =
-            |names: &[String], keep: &[&str]| ClassMap::new(names, Some(&strings(keep)), false).unwrap();
-        let late = DatasetView::new(Arc::new(Late(ds.clone())));
-        let two = late.with_classes(&keep(&ds.classes, &["cat", "bird"])).unwrap();
+        let ds3 = base(3);
+        let keep = |ns: &[String], k: &[&str]| ClassMap::new(ns, Some(&strings(k)), false).unwrap();
+        let two = DatasetView::new(Arc::new(Late(ds3.clone())))
+            .with_classes(&keep(&ds3.classes, &["cat", "bird"]))
+            .unwrap();
         let one = keep(two.class_names(), &["bird"]);
-        // Image 2 has bird (score 0.25) and cat.
         let s = two.get(2).unwrap();
         assert_eq!(
             (s.boxes.iter().map(|b| b.class).collect::<Vec<_>>(), s.weights),
@@ -407,14 +408,6 @@ mod tests {
         assert!(two.weights(2).is_none());
         let s = two.with_classes(&one).unwrap().get(2).unwrap();
         assert_eq!((s.boxes[0].class, s.boxes.len(), s.weights), (0, 1, Some(vec![0.25])));
-    }
-
-    #[test]
-    fn a_view_refuses_a_map_that_misses_classes() {
-        let map = |names: &[&str]| ClassMap::new(&strings(names), None, false).unwrap();
-        let view = |map| DatasetView::new(base(3)).with_classes(&map);
-        assert_err_contains(view(map(&["a", "b"])), "for 2 classes, but the dataset has 3");
-        assert_eq!(view(map(&["a", "b", "c", "d"])).unwrap().class_names().len(), 4);
     }
 
     /// The loader reads files itself, or from the RAM cache; both must see the labels of the view.

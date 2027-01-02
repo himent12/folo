@@ -384,7 +384,6 @@ mod tests {
     use crate::test_util::{write_file, write_png};
     use folo_test_support::TestDir;
 
-    /// Even-odd test of one point against every edge.
     fn inside(points: &[[f32; 2]], x: f64, y: f64) -> bool {
         let mut odd = false;
         for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
@@ -397,106 +396,116 @@ mod tests {
     }
 
     #[test]
-    fn rasterizer_matches_a_point_test_at_every_pixel_centre() {
+    fn rasterizer_bitmask_clip_and_trace_geometry() {
         let mut rng = Rng::new(3);
         for case in 0..60 {
-            let (w, h) = (1 + rng.below(150), 1 + rng.below(40));
-            let n = 3 + rng.below(9);
-            // Random vertices cross themselves and reach outside the mask.
-            let points: Vec<[f32; 2]> = (0..n)
+            let (w, h, n) = (1 + rng.below(150), 1 + rng.below(40), 3 + rng.below(9));
+            let pts: Vec<[f32; 2]> = (0..n)
                 .map(|_| [rng.uniform(-0.3, 1.3) * w as f32, rng.uniform(-0.3, 1.3) * h as f32])
                 .collect();
-            let mask = rasterize_polygon(&points, w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    let want = inside(&points, x as f64 + 0.5, y as f64 + 0.5);
-                    assert_eq!(mask.get(x, y), want, "case {case}: ({x}, {y}) of {w}x{h}");
-                }
+            let mask = rasterize_polygon(&pts, w, h);
+            for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                assert_eq!(mask.get(x, y), inside(&pts, x as f64 + 0.5, y as f64 + 0.5), "case {case}");
             }
         }
-    }
-
-    #[test]
-    fn rasterized_rectangles_are_pixel_exact_and_shared_edges_do_not_overlap() {
         let rect = rasterize_polygon(&[[2.0, 1.0], [70.0, 1.0], [70.0, 4.0], [2.0, 4.0]], 80, 6);
-        assert_eq!((rect.count(), rect.bounds()), (68 * 3, Some([2, 1, 70, 4])));
-        // Both windings, and centres exactly on the edges: left and top belong to the shape.
-        let on_centres = rasterize_polygon(&[[1.5, 1.5], [1.5, 3.5], [4.5, 3.5], [4.5, 1.5]], 8, 8);
-        assert_eq!((on_centres.count(), on_centres.bounds()), (3 * 2, Some([1, 1, 4, 3])));
-
-        // A fan of triangles around one point covers its rectangle exactly once.
+        let on_c = rasterize_polygon(&[[1.5, 1.5], [1.5, 3.5], [4.5, 3.5], [4.5, 1.5]], 8, 8);
+        assert_eq!(
+            (rect.count(), rect.bounds(), on_c.count(), on_c.bounds()),
+            (204, Some([2, 1, 70, 4]), 6, Some([1, 1, 4, 3]))
+        );
         let corners = [[0.0, 0.0], [31.0, 0.0], [31.0, 17.0], [0.0, 17.0]];
-        let mut covered = 0;
-        for i in 0..4 {
-            covered += rasterize_polygon(&[[11.3, 7.7], corners[i], corners[(i + 1) % 4]], 31, 17).count();
-        }
-        assert_eq!(covered, 31 * 17);
-
+        let cov: u64 = (0..4)
+            .map(|i| rasterize_polygon(&[[11.3, 7.7], corners[i], corners[(i + 1) % 4]], 31, 17).count())
+            .sum();
+        assert_eq!((cov, rasterize_polygon(&corners, 0, 9).bounds()), (31 * 17, None));
         for bad in [&[[0.0, 0.0], [5.0, 5.0]][..], &[[0.0, 0.0], [5.0, f32::NAN], [5.0, 0.0]][..]] {
             assert_eq!(rasterize_polygon(bad, 8, 8).count(), 0);
         }
-        assert_eq!(rasterize_polygon(&corners, 0, 9).bounds(), None);
-    }
 
-    #[test]
-    fn bitmask_operations_match_plain_pixels() {
         let mut rng = Rng::new(8);
         for (w, h) in [(1, 1), (63, 3), (64, 3), (65, 3), (200, 7)] {
-            let maps = [0, 1].map(|_| (0..w * h).map(|_| rng.f32()).collect::<Vec<f32>>());
+            let maps = [0, 1].map(|_| (0..w * h).map(|_| rng.f32()).collect::<Vec<_>>());
             let [a, b] = [0, 1].map(|i| BitMask::from_values(&maps[i], w, h, 0.5));
             let on = |i: usize, k: usize| maps[i][k] > 0.5;
-            let count = |f: &dyn Fn(usize) -> bool| (0..w * h).filter(|&k| f(k)).count() as u64;
-            let (inter, union) = (count(&|k| on(0, k) && on(1, k)), count(&|k| on(0, k) || on(1, k)));
-            assert_eq!((a.count(), a.intersection(&b)), (count(&|k| on(0, k)), inter));
-            let iou = if union == 0 { 0.0 } else { inter as f32 / union as f32 };
-            assert!((a.iou(&b) - iou).abs() < 1e-6);
+            let cnt = |f: &dyn Fn(usize) -> bool| (0..w * h).filter(|&k| f(k)).count() as u64;
+            let (inter, union) = (cnt(&|k| on(0, k) && on(1, k)), cnt(&|k| on(0, k) || on(1, k)));
+            assert_eq!((a.count(), a.intersection(&b)), (cnt(&|k| on(0, k)), inter));
+            assert!((a.iou(&b) - if union == 0 { 0.0 } else { inter as f32 / union as f32 }).abs() < 1e-6);
             let mut dense = Vec::new();
             a.extend_f32(&mut dense);
             assert!((0..w * h).all(|k| (dense[k] == 1.0) == on(0, k)));
-
             let (y, x0) = (rng.below(h), rng.below(w));
             let x1 = x0 + rng.below(w - x0 + 1);
             let mut span = BitMask::new(w, h);
             span.fill_span(y, x0, x1 + 500 * usize::from(x1 == w));
-            assert_eq!(span.count(), (x1 - x0) as u64);
-            assert_eq!(span.bounds(), (x1 > x0).then_some([x0, y, x1, y + 1]));
+            assert_eq!(
+                (span.count(), span.bounds()),
+                ((x1 - x0) as u64, (x1 > x0).then_some([x0, y, x1, y + 1]))
+            );
         }
         let empty = BitMask::new(5, 5);
         assert_eq!((empty.iou(&empty), empty.bounds()), (0.0, None));
-    }
 
-    #[test]
-    fn clipping_keeps_the_part_inside_the_image() {
         let star: Vec<[f32; 2]> = (0..10)
             .map(|i| {
-                let (s, c) = (i as f32 * std::f32::consts::PI / 5.0).sin_cos();
-                let r = if i % 2 == 0 { 0.6 } else { 0.25 };
+                let ((s, c), r) =
+                    ((i as f32 * std::f32::consts::PI / 5.0).sin_cos(), if i % 2 == 0 { 0.6 } else { 0.25 });
                 [0.8 + r * c, 0.1 + r * s]
             })
             .collect();
         let clipped = clip_polygon(&star);
         assert!(clipped.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
-        let mask = |polygon: &[[f32; 2]]| SegLabel { class: 0, polygon: polygon.to_vec() }.mask(160, 160);
-        let (a, b) = (mask(&star), mask(&clipped));
-        assert!(a.count() > 1000 && a.iou(&b) > 0.999, "{a:?} {b:?}");
-        assert!(clip_polygon(&[[1.2, 0.1], [1.5, 0.1], [1.5, 0.4]]).is_empty());
-        let square = [[0.1, 0.1], [0.6, 0.1], [0.6, 0.5], [0.1, 0.5]];
-        assert_eq!(clip_polygon(&square), square);
-        assert!((polygon_area(&square) - 0.2).abs() < 1e-6);
+        let mk_mask = |p: &[[f32; 2]]| SegLabel { class: 0, polygon: p.to_vec() }.mask(160, 160);
+        let (ma, mb) = (mk_mask(&star), mk_mask(&clipped));
+        assert!(ma.count() > 1000 && ma.iou(&mb) > 0.999);
+        let sq = [[0.1, 0.1], [0.6, 0.1], [0.6, 0.5], [0.1, 0.5]];
+        assert!(
+            clip_polygon(&[[1.2, 0.1], [1.5, 0.1], [1.5, 0.4]]).is_empty()
+                && clip_polygon(&sq) == sq
+                && (polygon_area(&sq) - 0.2).abs() < 1e-6
+        );
+
+        let mut rng = Rng::new(5);
+        for case in 0..20 {
+            let (w, h) = (1 + case % 9, 1 + case * 3 % 11);
+            let pts: Vec<[f32; 2]> =
+                (0..3).map(|_| [rng.uniform(0.0, w as f32), rng.uniform(0.0, h as f32)]).collect();
+            let (traced, mut near) = (trace_polygon(&pts, w, h), BitMask::new(w, h));
+            for (a, b) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+                for t in (0..=2000).map(|i| i as f32 / 2000.0) {
+                    let [x, y] = [0, 1].map(|i| a[i] + (b[i] - a[i]) * t);
+                    assert!(traced.get((x as usize).min(w - 1), (y as usize).min(h - 1)));
+                    let reach = |v: f32| (v - 0.01).max(0.0) as usize..(v + 0.01) as usize + 1;
+                    reach(y).for_each(|ry| near.fill_span(ry, reach(x).start, reach(x).end));
+                }
+            }
+            assert_eq!(traced.intersection(&near), traced.count());
+        }
+        assert_eq!(trace_polygon(&[[-9.0, 1.5], [-5.0, 1.5]], 4, 4).bounds(), Some([0, 1, 1, 2]));
+        assert_eq!(trace_polygon(&[[f32::NAN, 1.0]], 4, 4).count(), 0);
+        let tiny = SegLabel { class: 0, polygon: vec![[0.51, 0.51], [0.52, 0.51], [0.52, 0.52]] };
+        let thin =
+            SegLabel { class: 0, polygon: vec![[0.1, 0.1003], [0.9, 0.9003], [0.9, 0.9004], [0.1, 0.1004]] }
+                .mask(40, 40);
+        assert!(
+            tiny.mask(10, 10).bounds() == Some([5, 5, 6, 6])
+                && (32..=66).contains(&thin.count())
+                && thin.get(20, 20)
+        );
     }
 
     #[test]
-    fn label_text_parses_and_reports_bad_lines() {
+    fn label_parsing_area_flips_and_dataset_io() {
         let text = "\u{feff}1 0.1 0.2 0.5 0.2 0.3 0.6\r\n\n0 0.1 0.1 0.4 0.1 0.4 1.005 0.1 0.9\n\
                     1 0.1 0.2 0.5 0.2 0.3 0.6\n0 0.1 0.1 0.2 0.1 0.3 0.1\n";
         let (labels, warnings) = parse_seg_labels(text, Some(2)).unwrap();
-        assert_eq!((labels.len(), warnings.len()), (2, 3), "{warnings:?}");
-        assert_eq!(labels[0].polygon, [[0.1, 0.2], [0.5, 0.2], [0.3, 0.6]]);
+        assert_eq!(
+            (labels.len(), warnings.len(), labels[0].polygon.as_slice(), labels[1].polygon[2]),
+            (2, 3, [[0.1, 0.2], [0.5, 0.2], [0.3, 0.6]].as_slice(), [0.4, 1.0])
+        );
         let b = labels[0].bbox();
-        assert_eq!(b.class, 1);
-        let want = [0.1, 0.2, 0.5, 0.6];
-        assert!(b.xyxy().iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-6), "{b:?}");
-        assert_eq!(labels[1].polygon[2], [0.4, 1.0]);
+        assert!(b.class == 1 && b.xyxy().iter().zip([0.1, 0.2, 0.5, 0.6]).all(|(a, w)| (a - w).abs() < 1e-6));
         for (line, part) in [
             ("0 0.5 0.5 0.2 0.2", "need polygons"),
             ("0 0.1 0.1 0.2 0.2 0.3", "got 6 values"),
@@ -506,76 +515,33 @@ mod tests {
             ("0 0.1 0.1 0.2 nan 0.3 0.3", "not a finite number"),
             ("0 10 10 20 20 30 30", "normalised"),
         ] {
-            let (n, message) = parse_seg_labels(&format!("\n{line}\n"), Some(2)).unwrap_err();
-            assert!(n == 2 && message.contains(part), "{line}: {message}");
+            let (n, msg) = parse_seg_labels(&format!("\n{line}\n"), Some(2)).unwrap_err();
+            assert!(n == 2 && msg.contains(part), "{line}: {msg}");
         }
         let mut line = String::new();
         labels[0].write_line(&mut line);
         assert_eq!(parse_seg_labels(&line, None).unwrap().0, labels[..1]);
-    }
 
-    #[test]
-    fn outlines_without_area_are_dropped_and_others_kept() {
-        let parse = |points: &str| parse_seg_labels(&format!("0 {points}"), Some(1)).unwrap();
-        for points in [
+        let parse = |pts: &str| parse_seg_labels(&format!("0 {pts}"), Some(1)).unwrap();
+        for pts in [
             "0.1 0.1 0.5 0.5 0.9 0.9",
             "0.1 0.2 0.5 0.4 0.9 0.6",
             "0.3 0.5 0.7 0.5 0.4 0.5",
-            // There and back around a corner, and a triangle drawn twice.
             "0.1 0.1 0.9 0.2 0.8 0.9 0.9 0.2",
             "0.2 0.2 0.8 0.2 0.5 0.8 0.2 0.2 0.8 0.2 0.5 0.8",
         ] {
-            let (labels, warnings) = parse(points);
-            assert_eq!((labels.len(), warnings.len()), (0, 1), "{points}: {warnings:?}");
+            let (l, w) = parse(pts);
+            assert_eq!((l.len(), w.len()), (0, 1));
         }
-        // Two squares drawn in opposite directions and joined by a bridge: their signed areas cancel.
         let bridged = "0.1 0.1 0.3 0.1 0.3 0.3 0.1 0.3 0.1 0.1 0.6 0.6 0.6 0.8 0.8 0.8 0.8 0.6 0.6 0.6";
-        let bow_tie = "0.1 0.1 0.9 0.9 0.9 0.1 0.1 0.9";
-        let sliver = "0.1 0.1 0.9 0.9 0.90001 0.9 0.10001 0.1";
-        for points in [bridged, bow_tie, sliver] {
-            let (labels, warnings) = parse(points);
-            assert_eq!((labels.len(), warnings.len()), (1, 0), "{points}: {warnings:?}");
+        for pts in [bridged, "0.1 0.1 0.9 0.9 0.9 0.1 0.1 0.9", "0.1 0.1 0.9 0.9 0.90001 0.9 0.10001 0.1"] {
+            let (l, w) = parse(pts);
+            assert_eq!((l.len(), w.len()), (1, 0));
         }
-        let bridged = &parse(bridged).0[0];
-        assert!(polygon_area(&bridged.polygon) < 1e-6);
-        assert_eq!(bridged.mask(100, 100).count(), 800);
-    }
+        let b0 = &parse(bridged).0[0];
+        assert!(polygon_area(&b0.polygon) < 1e-6 && b0.mask(100, 100).count() == 800);
 
-    #[test]
-    fn traced_pixels_are_those_the_outline_passes() {
-        let mut rng = Rng::new(5);
-        for case in 0..20 {
-            let (w, h) = (1 + case % 9, 1 + case * 3 % 11);
-            let points: Vec<[f32; 2]> =
-                (0..3).map(|_| [rng.uniform(0.0, w as f32), rng.uniform(0.0, h as f32)]).collect();
-            let traced = trace_polygon(&points, w, h);
-            let mut near = BitMask::new(w, h);
-            for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
-                for t in (0..=2000).map(|i| i as f32 / 2000.0) {
-                    let [x, y] = [0, 1].map(|i| a[i] + (b[i] - a[i]) * t);
-                    let (x0, y0) = (x as usize, y as usize);
-                    assert!(traced.get(x0.min(w - 1), y0.min(h - 1)), "{points:?}: {x},{y}");
-                    // The next sample can be in a neighbour.
-                    let reach = |v: f32| (v - 0.01).max(0.0) as usize..(v + 0.01) as usize + 1;
-                    reach(y).for_each(|y| near.fill_span(y, reach(x).start, reach(x).end));
-                }
-            }
-            assert_eq!(traced.intersection(&near), traced.count(), "{points:?}");
-        }
-        assert_eq!(trace_polygon(&[[-9.0, 1.5], [-5.0, 1.5]], 4, 4).bounds(), Some([0, 1, 1, 2]));
-        assert_eq!(trace_polygon(&[[f32::NAN, 1.0]], 4, 4).count(), 0);
-
-        // A tiny object gets its pixel, and a thin one its line, not its whole box.
-        let label = |polygon: Vec<[f32; 2]>| SegLabel { class: 0, polygon };
-        let tiny = label(vec![[0.51, 0.51], [0.52, 0.51], [0.52, 0.52]]);
-        assert_eq!(tiny.mask(10, 10).bounds(), Some([5, 5, 6, 6]));
-        let thin = label(vec![[0.1, 0.1003], [0.9, 0.9003], [0.9, 0.9004], [0.1, 0.1004]]).mask(40, 40);
-        assert!((32..=66).contains(&thin.count()) && thin.get(20, 20), "{thin:?}");
-    }
-
-    #[test]
-    fn flips_and_letterboxing_move_the_mask_with_the_pixels() {
-        // A red shape on black: its label must cover the red pixels after every transform.
+        // Flips + letterboxing follow pixels.
         let label = SegLabel { class: 0, polygon: vec![[0.1, 0.1], [0.55, 0.2], [0.3, 0.9]] };
         let (w, h) = (192, 96);
         let shape = label.mask(w, h);
@@ -587,77 +553,71 @@ mod tests {
         }
         let mut sample = SegSample { image, labels: vec![label] };
         sample.flip_horizontal(&()).unwrap();
-        let red = |v: &[f32], w: usize, h: usize| BitMask::from_values(v, w, h, 0.5);
+        let red = |v: &[f32], w, h| BitMask::from_values(v, w, h, 0.5);
         let plane: Vec<f32> = sample.image.data.chunks(3).map(|p| f32::from(p[0]) / 255.0).collect();
         assert!(red(&plane, w, h).iou(&sample.labels[0].mask(w, h)) > 0.98);
-
         let batch = collate(vec![sample], 384).unwrap();
         assert_eq!((batch.shape, batch.letterboxes[0].pad), ([1, 3, 384, 384], [0.0, 96.0]));
-        let got = red(&batch.images[..384 * 384], 384, 384);
-        let iou = got.iou(&batch.labels[0][0].mask(384, 384));
-        assert!(iou > 0.97, "{got:?}: {iou}");
+        assert!(red(&batch.images[..384 * 384], 384, 384).iou(&batch.labels[0][0].mask(384, 384)) > 0.97);
         assert!(collate(Vec::<SegSample>::new(), 0).is_err());
-        let empty = SegSample { image: Image::new(0, 4, [0; 3]), labels: Vec::new() };
-        assert!(collate(vec![empty], 32).is_err());
-    }
+        assert!(
+            collate(vec![SegSample { image: Image::new(0, 4, [0; 3]), labels: Vec::new() }], 32).is_err()
+        );
 
-    #[test]
-    fn unreadable_images_are_replaced_and_reported() {
-        let dir = TestDir::new("seg-unreadable");
+        // Unreadable image replacement + folder open with issues.
+        let root = TestDir::new("seg-io");
+        let (u, o) = (root.join("unreadable"), root.join("open"));
         for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
-            write_png(&dir.join(format!("images/train/{name}.png")), 16, 16, [40 * i as u8; 3]);
+            write_png(&u.join(format!("images/train/{name}.png")), 16, 16, [40 * i as u8; 3]);
             write_file(
-                &dir.join(format!("labels/train/{name}.txt")),
+                &u.join(format!("labels/train/{name}.txt")),
                 format!("0 0.1 0.1 0.{} 0.1 0.5 0.5\n", i + 5),
             );
         }
-        write_file(&dir.join("data.yaml"), "train: images/train\nval: images/train\nnames: {0: thing}\n");
-        let ds = open_seg(dir.path()).unwrap();
+        write_file(&u.join("data.yaml"), "train: images/train\nval: images/train\nnames: {0: thing}\n");
+        let ds = open_seg(&u).unwrap();
         let cfg = TaskLoaderConfig { batch_size: 3, imgsz: 16, seed: 0, shuffle: false, flip_lr: 0.0 };
         let first = || epoch_batches(&ds.train, &cfg, 0).unwrap().next().unwrap();
         assert!(first().unwrap().unreadable.is_empty());
-        // The files go bad after the dataset was opened.
-        std::fs::write(dir.join("images/train/b.png"), b"not an image").unwrap();
-        let batch = first().unwrap();
-        assert_eq!((batch.unreadable.len(), batch.unreadable[0].index), (1, 1));
-        assert!(batch.labels[1] == batch.labels[2] && batch.labels[1] != batch.labels[0]);
-        let plane = 3 * 16 * 16;
-        assert_eq!(batch.images[plane..2 * plane], batch.images[2 * plane..]);
-        for name in ["a", "c"] {
-            std::fs::remove_file(dir.join(format!("images/train/{name}.png"))).unwrap();
-        }
+        std::fs::write(u.join("images/train/b.png"), b"not an image").unwrap();
+        let b = first().unwrap();
+        assert_eq!((b.unreadable.len(), b.unreadable[0].index), (1, 1));
+        assert!(
+            b.labels[1] == b.labels[2]
+                && b.labels[1] != b.labels[0]
+                && b.images[768..1536] == b.images[1536..]
+        );
+        ["a", "c"]
+            .into_iter()
+            .for_each(|n| std::fs::remove_file(u.join(format!("images/train/{n}.png"))).unwrap());
         assert!(first().is_err());
-    }
 
-    #[test]
-    fn a_dataset_folder_opens_with_its_problems_reported() {
-        let dir = TestDir::new("seg-open");
         for (name, text) in
             [("a", Some("0 0.1 0.1 0.9 0.1 0.5 0.9\n")), ("b", None), ("c", Some("0 0.5 0.5 0.2 0.2\n"))]
         {
-            write_png(&dir.join(format!("images/train/{name}.png")), 20, 10, [9; 3]);
-            if let Some(text) = text {
-                write_file(&dir.join(format!("labels/train/{name}.txt")), text);
+            write_png(&o.join(format!("images/train/{name}.png")), 20, 10, [9; 3]);
+            if let Some(t) = text {
+                write_file(&o.join(format!("labels/train/{name}.txt")), t);
             }
         }
-        write_file(&dir.join("images/train/d.png"), b"not a picture");
-        write_file(&dir.join("data.yaml"), "train: images/train\nnames: [thing]\n");
-        let ds = open_seg(dir.path()).unwrap();
-        assert_eq!((ds.train.len(), ds.val.len(), &ds.classes[..]), (2, 0, &["thing".to_string()][..]));
-        assert_eq!((ds.train.labels(0).len(), ds.train.labels(1).len()), (1, 0));
-        assert_eq!(ds.train.entries()[0].size, (20, 10));
-        let report = &ds.report;
-        assert_eq!((report.broken_labels(), report.skipped_images()), (1, 1), "{:?}", report.issues);
+        write_file(&o.join("images/train/d.png"), b"not a picture");
+        write_file(&o.join("data.yaml"), "train: images/train\nnames: [thing]\n");
+        let ds = open_seg(&o).unwrap();
+        assert_eq!((ds.train.len(), ds.val.len(), ds.classes.as_slice()), (2, 0, &["thing".to_string()][..]));
+        assert_eq!(
+            (ds.train.labels(0).len(), ds.train.labels(1).len(), ds.train.entries()[0].size),
+            (1, 0, (20, 10))
+        );
+        assert_eq!((ds.report.broken_labels(), ds.report.skipped_images()), (1, 1));
         assert!(ds.train.get(2).is_err());
-
-        let cfg = TaskLoaderConfig { batch_size: 8, imgsz: 32, ..TaskLoaderConfig::default() };
-        let images = |epoch| {
-            let mut batches = epoch_batches(&ds.train, &cfg, epoch).unwrap();
-            let batch = batches.next().unwrap().unwrap();
-            assert!(batches.next().is_none());
-            batch.labels
+        let lcfg = TaskLoaderConfig { batch_size: 8, imgsz: 32, ..Default::default() };
+        let imgs = |e| {
+            let mut it = epoch_batches(&ds.train, &lcfg, e).unwrap();
+            let b = it.next().unwrap().unwrap();
+            assert!(it.next().is_none());
+            b.labels
         };
-        assert_eq!(images(1), images(1));
-        assert!(epoch_batches(&ds.train, &TaskLoaderConfig { flip_lr: 2.0, ..cfg }, 0).is_err());
+        assert_eq!(imgs(1), imgs(1));
+        assert!(epoch_batches(&ds.train, &TaskLoaderConfig { flip_lr: 2.0, ..lcfg }, 0).is_err());
     }
 }

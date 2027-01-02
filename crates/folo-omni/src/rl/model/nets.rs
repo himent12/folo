@@ -207,14 +207,9 @@ impl OmniPolicyHead {
         with_autocast(false, || super::offline::fold_input(&self.layers[0].linear, &mean, &std, &center))
     }
 
-    /// Floating weight dtype of this Actor head.
-    pub fn weight_dtype(&self) -> DType {
-        Module::dtype(self)
-    }
-
-    /// Device on which this Actor head resides.
-    pub fn device(&self) -> Device {
-        module_device(self)
+    pub_accessors! {
+        fn weight_dtype(&self) -> DType => Module::dtype(self) => "Floating weight dtype of this Actor head.";
+        fn device(&self) -> Device => module_device(self) => "Device on which this Actor head resides.";
     }
 
     /// Forward pass mapping `[B, feature_dim]` state features into an [`OmniPolicyDist`] (with
@@ -434,16 +429,8 @@ macro_rules! critic_ensemble_common {
             pub_accessors! {
                 call len => nets.len() -> usize = "Number of critics in this ensemble.";
                 call is_empty => nets.is_empty() -> bool = "True if empty.";
-            }
-
-            /// Floating weight dtype of this ensemble.
-            pub fn weight_dtype(&self) -> DType {
-                Module::dtype(self)
-            }
-
-            /// Device holding this ensemble's parameters.
-            pub fn device(&self) -> Device {
-                module_device(self)
+                fn weight_dtype(&self) -> DType => Module::dtype(self) => "Floating weight dtype of this ensemble.";
+                fn device(&self) -> Device => module_device(self) => "Device holding this ensemble's parameters.";
             }
         }
 

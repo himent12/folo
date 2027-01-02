@@ -187,19 +187,10 @@ impl LatentSequenceLoader {
         Ok(Self { cache, episode_boxes, box_classes, all_windows, params })
     }
 
-    /// Names of the classes in the optional sidecar.
-    pub fn box_classes(&self) -> Option<&[String]> {
-        self.box_classes.as_deref()
-    }
-
-    /// The shared encoded frames and transitions.
-    pub fn cache(&self) -> &Arc<LatentEpisodeCache> {
-        &self.cache
-    }
-
-    /// Number of batches including the final partial batch.
-    pub fn batches_per_epoch(&self) -> usize {
-        self.all_windows.len().div_ceil(self.params.batch_size)
+    folo_data::pub_accessors! {
+        opt_deref box_classes => box_classes: [String] = "Names of the classes in the optional sidecar.";
+        ref cache => cache: Arc<LatentEpisodeCache> = "The shared encoded frames and transitions.";
+        fn batches_per_epoch(&self) -> usize => self.all_windows.len().div_ceil(self.params.batch_size) => "Number of batches including the final partial batch.";
     }
 
     /// Shuffle and stream the windows for this epoch.

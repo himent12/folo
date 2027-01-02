@@ -142,14 +142,9 @@ impl ValueHeadTrainer {
         Ok(Self { cfg, model, target_model, optimizer, schedule, acc, scaler, episodes, frame_shape, rng })
     }
 
-    /// Borrow the live [`WorldValueHead`].
-    pub fn model(&self) -> &WorldValueHead {
-        &self.model
-    }
-
-    /// Borrow the slow EMA target [`WorldValueHead`].
-    pub fn target_model(&self) -> &WorldValueHead {
-        &self.target_model
+    crate::error::pub_accessors! {
+        ref model => model: WorldValueHead = "Borrow the live [`WorldValueHead`].";
+        ref target_model => target_model: WorldValueHead = "Borrow the slow EMA target [`WorldValueHead`].";
     }
 
     /// Consume the trainer and return the trained live [`WorldValueHead`] in eval mode.

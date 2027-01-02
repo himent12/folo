@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn reward_for_proximity_favors_motion_towards_either_side() {
+    fn proximity_and_reversal_policy_scores() {
         let space = lr_space();
         let make = |delta: f32| {
             let mut f = vec![0.; 19];
@@ -535,41 +535,33 @@ mod tests {
             [Action::Discrete(0), Action::Discrete(1)]
         );
         assert!(ac.actor.set_motion_scores(&[0.; 4], 1, None).is_err());
-    }
 
-    #[test]
-    fn reversed_motion_can_override_an_attractive_pair() {
-        let space = lr_space();
+        // Reversed motion can override an attractive pair.
         let mut motion = Motion::new(2, &space);
         (motion.cross[2], motion.cross[3]) = (-0.1, 0.1);
         let mut change = [[0.; 2]; MAX_GEOSPATIAL_PAIRWISE_CLASSES];
-        let mut feed = |motion: &mut Motion,
-                        range: std::ops::RangeInclusive<u64>,
-                        act: usize,
-                        dx: f32,
-                        rel: &[f32; 3]| {
+        for (range, act, dx, rel, check_none) in [
+            (1u64..=16, 0, 0.1f32, [0.5, 0., 0.5], false),
+            (17..=32, 0, 0.1, [-0.5, 0., 0.5], true),
+            (33..=96, 1, 0.15, [0.5, 0., 0.5], true),
+            (97..=160, 0, -0.1, [-0.5, 0., 0.5], false),
+            (161..=176, 1, -0.1, [-0.5, 0., 0.5], false),
+        ] {
             change[1][0] = dx;
             for n in range {
-                motion.responses.observe(n, act, change, rel);
+                motion.responses.observe(n, act, change, &rel);
                 if n == 1 {
                     assert!(motion.reversal(2, None).is_none());
                 }
             }
-        };
-        feed(&mut motion, 1..=16, 0, 0.1, &[0.5, 0., 0.5]);
-        feed(&mut motion, 17..=32, 0, 0.1, &[-0.5, 0., 0.5]);
-        assert!(motion.reversal(2, None).is_none());
-        feed(&mut motion, 33..=96, 1, 0.15, &[0.5, 0., 0.5]);
-        assert!(motion.reversal(2, None).is_none());
-        feed(&mut motion, 97..=160, 0, -0.1, &[-0.5, 0., 0.5]);
-        feed(&mut motion, 161..=176, 1, -0.1, &[-0.5, 0., 0.5]);
+            if check_none {
+                assert!(motion.reversal(2, None).is_none());
+            }
+        }
         let reversal = motion.reversal(2, None).unwrap();
         let ac = OmniActorCritic::new(lr_cfg(14), &mut Rng::seed(1)).unwrap();
         ac.actor.set_motion_scores(&[1., -1., 0., 0.], 1, Some(&reversal)).unwrap();
-        let mut rows = vec![0.; 38];
-        rows[16..19].copy_from_slice(&[0.5, 0., 0.5]);
-        rows[35..38].copy_from_slice(&[-0.5, 0., 0.5]);
-        let x = Tensor::from_vec(rows, [2, 19]).unwrap();
+        let x = Tensor::from_vec([make(0.5), make(-0.5)].concat(), [2, 19]).unwrap();
         assert_eq!(
             ac.forward_actor(&x).unwrap().greedy_actions(&space).unwrap(),
             [Action::Discrete(1), Action::Discrete(0)]
@@ -577,21 +569,17 @@ mod tests {
     }
 
     #[test]
-    fn constant_returns_cannot_be_normalized_into_a_preference() {
+    fn constant_returns_and_continuous_drift_moments() {
         let episodes: Vec<_> = [0., 0., 0., 0., 0.25, 0.25]
             .into_iter()
             .map(|x| EpisodeMoments::new((&dummy_cached_ep(vec![0], vec![], 5., vec![x, 0.], 1)).into(), 1))
             .collect();
         assert_eq!(EpisodeMoments::slopes(&episodes), (vec![0.], vec![false]));
-    }
 
-    #[test]
-    fn continuous_fit_separates_fixed_drift_from_controlled_motion() {
         let space =
             ActionSpace::Continuous { dim: 1, names: vec!["control".into()], low: vec![-1.], high: vec![1.] };
         let mut motion = Motion::new(2, &space);
-        // A rare change of control affects only the vertical displacement. The
-        // fixed horizontal drift is a difference of two representable f32 values.
+        // Rare control change affects only vertical displacement; fixed horizontal drift is representable f32 diff.
         for (count, delta) in [(1, 1. / 8192.), (4095, 0.)] {
             let features = vec![2_f32.powi(-44), 0., 0., 0., 0.125, 0., delta, 0.];
             let cached = dummy_cached_ep(vec![], vec![0.75 + delta], 1., features, 4);

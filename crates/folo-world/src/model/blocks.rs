@@ -269,26 +269,19 @@ impl Module for ActionEncoder {
     }
 }
 
-/// Joint conditioning module encoding flow time `t`, context noise `tau`, and `action` into `[B, cond_dim]`.
-pub struct CondEmbed {
-    /// Sinusoidal encoder for flow time `t`.
-    pub time_emb: SinusoidalTimeEmbedding,
-    /// First projection for `t`.
-    pub time_fc1: Linear,
-    /// Second projection for `t`.
-    pub time_fc2: Linear,
-    /// Sinusoidal encoder for context noise level `tau`.
-    pub tau_emb: SinusoidalTimeEmbedding,
-    /// First projection for `tau`.
-    pub tau_fc1: Linear,
-    /// Second projection for `tau`.
-    pub tau_fc2: Linear,
-    /// Discrete or continuous action encoder.
-    pub action: ActionEncoder,
-    /// Joint fusion MLP layer 1.
-    pub out_fc1: Linear,
-    /// Joint fusion MLP layer 2.
-    pub out_fc2: Linear,
+folo_data::data_structs! {
+    /// Joint conditioning module encoding flow time `t`, context noise `tau`, and `action` into `[B, cond_dim]`.
+    @bare CondEmbed {
+        pub time_emb: SinusoidalTimeEmbedding => "Sinusoidal encoder for flow time `t`.",
+        pub time_fc1: Linear => "First projection for `t`.",
+        pub time_fc2: Linear => "Second projection for `t`.",
+        pub tau_emb: SinusoidalTimeEmbedding => "Sinusoidal encoder for context noise level `tau`.",
+        pub tau_fc1: Linear => "First projection for `tau`.",
+        pub tau_fc2: Linear => "Second projection for `tau`.",
+        pub action: ActionEncoder => "Discrete or continuous action encoder.",
+        pub out_fc1: Linear => "Joint fusion MLP layer 1.",
+        pub out_fc2: Linear => "Joint fusion MLP layer 2.",
+    }
 }
 
 impl CondEmbed {
@@ -350,20 +343,16 @@ folo_nn::impl_module_children!(CondEmbed =>
     time_emb, time_fc1, time_fc2, tau_emb, tau_fc1, tau_fc2, action, out_fc1, out_fc2,
 );
 
-/// AdaGN residual block: `GroupNorm -> GELU -> Conv3x3 -> GroupNorm -> FiLM(AdaGN) -> GELU -> Conv3x3 + skip`.
-pub struct AdaGnResBlock {
-    /// Input group normalisation.
-    pub norm1: GroupNorm,
-    /// First 3×3 convolution (`in_ch -> out_ch`).
-    pub conv1: Conv2d,
-    /// Post-conv group normalisation (before FiLM).
-    pub norm2: GroupNorm,
-    /// Zero-initialised AdaGN FiLM modulation (`cond_dim -> 2 * out_ch`).
-    pub film: FiLM,
-    /// Second 3×3 convolution (`out_ch -> out_ch`).
-    pub conv2: Conv2d,
-    /// Optional 1×1 skip projection when `in_ch != out_ch`.
-    pub skip: Option<Conv2d>,
+folo_data::data_structs! {
+    /// AdaGN residual block: `GroupNorm -> GELU -> Conv3x3 -> GroupNorm -> FiLM(AdaGN) -> GELU -> Conv3x3 + skip`.
+    @bare AdaGnResBlock {
+        pub norm1: GroupNorm => "Input group normalisation.",
+        pub conv1: Conv2d => "First 3×3 convolution (`in_ch -> out_ch`).",
+        pub norm2: GroupNorm => "Post-conv group normalisation (before FiLM).",
+        pub film: FiLM => "Zero-initialised AdaGN FiLM modulation (`cond_dim -> 2 * out_ch`).",
+        pub conv2: Conv2d => "Second 3×3 convolution (`out_ch -> out_ch`).",
+        pub skip: Option<Conv2d> => "Optional 1×1 skip projection when `in_ch != out_ch`.",
+    }
 }
 
 // Check the actual layer and activation because callers can replace
@@ -468,12 +457,12 @@ impl AdaGnResBlock {
 
 folo_nn::impl_module_children!(AdaGnResBlock => norm1, conv1, norm2, film, conv2, (opt skip));
 
-/// Bottleneck 2-D spatial self-attention block with QK-RMSNorm and 2-D RoPE.
-pub struct BottleneckAttnBlock {
-    /// Pre-attention group normalisation.
-    pub norm: GroupNorm,
-    /// Multi-head spatial self-attention (`qk_norm = true`).
-    pub attn: MultiHeadAttention,
+folo_data::data_structs! {
+    /// Bottleneck 2-D spatial self-attention block with QK-RMSNorm and 2-D RoPE.
+    @bare BottleneckAttnBlock {
+        pub norm: GroupNorm => "Pre-attention group normalisation.",
+        pub attn: MultiHeadAttention => "Multi-head spatial self-attention (`qk_norm = true`).",
+    }
 }
 
 impl BottleneckAttnBlock {
@@ -517,19 +506,15 @@ enum RewardDoneMode {
     MultiScaleV3,
 }
 
-/// Auxiliary symlog reward and 2-class terminal (`done`) head tapping bottleneck features `mid.res1`
-/// (and, in spec 3, the full-resolution decoder output feature map right before `out_conv`) + `cond`.
-pub struct RewardDoneHead {
-    /// Hidden projection:
-    /// - spec 3: `Linear(2 * c3 + 2 * c0 + cond_dim, cond_dim)`
-    /// - spec 2: `Linear(2 * c3 + cond_dim, cond_dim)`
-    /// - spec 1: `Linear(c3 + cond_dim, cond_dim)`
-    pub fc1: Linear,
-    /// Scalar symlog reward output `Linear(cond_dim, 1)`.
-    pub reward_out: Linear,
-    /// 2-class done logits output `Linear(cond_dim, 2)` (`[running, done]`).
-    pub done_out: Linear,
-    mode: RewardDoneMode,
+folo_data::data_structs! {
+    /// Auxiliary symlog reward and 2-class terminal (`done`) head tapping bottleneck features `mid.res1`
+    /// (and, in spec 3, the full-resolution decoder output feature map right before `out_conv`) + `cond`.
+    @bare RewardDoneHead {
+        pub fc1: Linear => "Hidden projection (`2*c3 + 2*c0 + cond_dim` in spec 3, `2*c3 + cond_dim` in spec 2, `c3 + cond_dim` in spec 1 -> `cond_dim`).",
+        pub reward_out: Linear => "Scalar symlog reward output `Linear(cond_dim, 1)`.",
+        pub done_out: Linear => "2-class done logits output `Linear(cond_dim, 2)` (`[running, done]`).",
+        mode: RewardDoneMode,
+    }
 }
 
 impl RewardDoneHead {

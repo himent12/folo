@@ -203,19 +203,15 @@ impl_with_setters!(ValueHeadTrainConfig {
     with_context_len(context_len: usize) => context_len: "Set the number of stacked frames `L >= 1` per input state.",
 });
 
-/// One pre-encoded episode of latent (or pixel) frames plus transitions for [`ValueHeadTrainer`].
-#[derive(Debug, Clone)]
-pub struct ValueEpisode {
-    /// Number of frames `N >= 2` in this episode.
-    pub num_frames: usize,
-    /// Per-frame shape `[C_z, H_z, W_z]`.
-    pub frame_shape: [usize; 3],
-    /// Contiguous `[N, C_z, H_z, W_z]` `f32` frames.
-    pub frames: Vec<f32>,
-    /// Per-transition scalar rewards (length `N - 1`).
-    pub rewards: Vec<f32>,
-    /// Per-transition termination flags (length `N - 1`).
-    pub dones: Vec<DoneFlag>,
+folo_data::data_structs! {
+    /// One pre-encoded episode of latent (or pixel) frames plus transitions for [`ValueHeadTrainer`].
+    @plain Debug, Clone ValueEpisode {
+        pub num_frames: usize => "Number of frames `N >= 2` in this episode.",
+        pub frame_shape: [usize; 3] => "Per-frame shape `[C_z, H_z, W_z]`.",
+        pub frames: Vec<f32> => "Contiguous `[N, C_z, H_z, W_z]` `f32` frames.",
+        pub rewards: Vec<f32> => "Per-transition scalar rewards (length `N - 1`).",
+        pub dones: Vec<DoneFlag> => "Per-transition termination flags (length `N - 1`).",
+    }
 }
 
 impl ValueEpisode {

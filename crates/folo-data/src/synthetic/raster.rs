@@ -515,33 +515,35 @@ mod tests {
     }
 
     #[test]
-    fn polygon_sdf_signs() {
+    fn sdf_quantize_coverage_and_lattice_parity() {
         let sq = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
         let prep = PreparedPrim::from_prim(&Prim::Poly(sq.clone()));
         for (x, y) in [(5.0, 5.0), (15.0, 5.0), (13.0, 14.0), (0.0, 10.0), (3.25, 7.75)] {
             assert_eq!(at(&prep, x, y).to_bits(), sd_polygon_ref(&sq, x, y).to_bits());
         }
-        assert!((at(&prep, 5.0, 5.0) + 5.0).abs() < 1e-5 && (at(&prep, 15.0, 5.0) - 5.0).abs() < 1e-5);
-        assert!((at(&prep, 13.0, 14.0) - 5.0).abs() < 1e-5);
-        let p = PreparedPrim::from_prim(&Prim::Annulus { c: [0.0, 0.0], mid: 5.0, half: 1.0 });
-        assert!(at(&p, 5.0, 0.0) < 0.0 && at(&p, 0.0, 0.0) > 0.0 && at(&p, 7.0, 0.0) > 0.0);
-
-        // A concave polygon with a repeated vertex (a zero-length edge), over whole blocks.
+        assert!(
+            (at(&prep, 5.0, 5.0) + 5.0).abs() < 1e-5
+                && (at(&prep, 15.0, 5.0) - 5.0).abs() < 1e-5
+                && (at(&prep, 13.0, 14.0) - 5.0).abs() < 1e-5
+        );
+        let ann = PreparedPrim::from_prim(&Prim::Annulus { c: [0.0, 0.0], mid: 5.0, half: 1.0 });
+        assert!(at(&ann, 5.0, 0.0) < 0.0 && at(&ann, 0.0, 0.0) > 0.0 && at(&ann, 7.0, 0.0) > 0.0);
         let mut rng = Rng::new(3);
         for _ in 0..200 {
             let mut v: Vec<[f32; 2]> =
                 (0..3 + rng.below(6)).map(|_| [rng.uniform(0.0, 20.0), rng.uniform(0.0, 20.0)]).collect();
             v.push(v[v.len() - 1]);
-            let (prep, xs) = (PreparedPrim::from_prim(&Prim::Poly(v.clone())), centres(rng.below(9)));
-            let y = rng.below(20) as f32 + 0.5;
+            let (prep, xs, y) = (
+                PreparedPrim::from_prim(&Prim::Poly(v.clone())),
+                centres(rng.below(9)),
+                rng.below(20) as f32 + 0.5,
+            );
             for (d, x) in prep.sdf(&xs, y).into_iter().zip(xs) {
                 assert_eq!(d.to_bits(), sd_polygon_ref(&v, x, y).to_bits(), "{v:?} at ({x}, {y})");
             }
         }
-    }
 
-    #[test]
-    fn round_u8_matches_round_then_clamp() {
+        // round_u8 and quantize match round().clamp(0, 255).
         let want = |v: f32| v.round().clamp(0.0, 255.0) as u8;
         for i in -40..=1100 {
             let v = i as f32 * 0.25;
@@ -556,22 +558,17 @@ mod tests {
         let mut dst = vec![0; src.len()];
         quantize(&src, &mut dst);
         assert!(src.iter().zip(&dst).all(|(&v, &q)| q == want(v * 255.0)));
-    }
 
-    #[test]
-    fn coverage_is_antialiased_and_exact() {
+        // Antialiased disc coverage matches analytic area.
         let mut c = Canvas::new(40, 40);
         c.draw(
             &[Prim::Disc { c: [20.0, 20.0], r: 10.0 }],
             &Paint { color: [1.0; 3], shade: 0.0, shadow: ([0.0; 2], 0.0), rim: 0.0 },
         );
         let (total, area): (f32, f32) = (c.px.iter().map(|p| p[0]).sum(), std::f32::consts::PI * 100.0);
-        assert!((total - area).abs() / area < 0.01, "{total} vs {area}");
-        assert!(c.px.iter().any(|p| p[0] > 0.05 && p[0] < 0.95));
-    }
+        assert!((total - area).abs() / area < 0.01 && c.px.iter().any(|p| p[0] > 0.05 && p[0] < 0.95));
 
-    #[test]
-    fn streaming_lattice_row_matches_direct_sample_bit_exact() {
+        // Streaming lattice matches direct bilinear smoothstep bit-identically.
         let (w, h, cell) = (53, 37, 7.5f32);
         let lat = Lattice::new(w, h, cell, 42);
         let mut row = vec![0.0f32; w];

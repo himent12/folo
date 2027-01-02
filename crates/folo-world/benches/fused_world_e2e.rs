@@ -6,8 +6,8 @@
 mod common;
 
 use common::{
-    GpuBenchEnv, alternating_rounds, dit_cfg, median_f64, perturb_named, prep_eval, sync, to_cpu_f32,
-    trace_ops,
+    GpuBenchEnv, alternating_rounds, dit_cfg, init_ctx, max_abs_diff, median_f64, perturb_named, prep_eval,
+    sync, trace_ops,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -22,10 +22,6 @@ const ZERO_INIT_PATS: &[&str] =
     &["film.proj.", "out_film.proj.", "out_conv.", "adaln.proj.", "final_film.proj.", "final_proj."];
 const PAIRS: usize = 5;
 const WARMUP: usize = 4;
-
-fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
-    to_cpu_f32(a).into_iter().zip(to_cpu_f32(b)).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
-}
 
 // Single rollouts set the attention override explicitly. Batched Flow measurements
 // leave it untouched, even when clearing the fused-kernel override.
@@ -179,7 +175,7 @@ fn flow_builder(size: [u32; 2], dtype: DType, dev: Device) -> impl Fn() -> FlowW
 }
 
 fn initial_context([w, h]: [u32; 2]) -> Tensor {
-    Tensor::randn([1, 12, h as usize, w as usize], 0.0, 0.5, &mut Rng::seed(7))
+    init_ctx(12, h as usize, w as usize)
 }
 
 fn main() {
