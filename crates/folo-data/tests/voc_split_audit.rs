@@ -96,7 +96,9 @@ fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip(
         (ds.split_sizes(), Format::Voc)
     );
     let raw_xml = std::fs::read_to_string(voc2_dir.join("Annotations/000001.xml")).unwrap();
-    assert!(["<xmin>1</xmin>", "<xmax>100</xmax>", "<xmax>1</xmax>"].iter().all(|n| raw_xml.contains(n)));
+    for needle in ["<xmin>1</xmin>", "<xmax>100</xmax>", "<xmax>1</xmax>"] {
+        assert!(raw_xml.contains(needle), "{raw_xml}");
+    }
     assert!(!raw_xml.contains(".0000"), "{raw_xml}");
     let from_voc2 = open(&voc2_dir).unwrap();
     check_eq(&from_voc2);

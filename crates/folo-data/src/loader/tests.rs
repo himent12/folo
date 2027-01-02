@@ -388,7 +388,8 @@ fn unexpected_worker_unwind_shuts_down_gate_without_deadlock() {
     // An unrelated loader must neither observe nor consume `loader`'s injected panic.
     assert_eq!(collect_batches(&sibling, 0).len(), 32);
     let mut it = loader.epoch(0);
-    assert!(it.next().expect("iterator must yield an error instead of truncating silently").is_err());
+    let first = it.next().expect("iterator must yield an error instead of truncating silently");
+    assert!(first.is_err(), "expected pipeline error after injected worker unwind, got Ok");
     assert!(it.next().is_none(), "epoch must end after reporting worker failure");
     drop(it);
     assert!(t0.elapsed() < Duration::from_secs(10), "unexpected unwind took too long / stalled");

@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    TempDir, assert_err_contains, assert_splits_boxes_close, cann, ccats, check_default, cimg, link_folder,
-    write, write_coco, write_png, write_yolo_ds, write_yolo_item,
+    TempDir, assert_err_contains, assert_splits_boxes_close, ccats, check_default, cimg, link_folder, write,
+    write_coco, write_png, write_yolo_ds, write_yolo_item,
 };
 use folo_data::check::{CheckKind, CheckOptions, Severity, check};
 use folo_data::convert::convert;
@@ -248,7 +248,7 @@ fn coco_test_only(t: &TempDir, declared: (u32, u32)) -> std::path::PathBuf {
     write_coco(
         &root.join("annotations/instances_test.json"),
         json!([cimg(1, "a.png", declared.0, declared.1)]),
-        json!([cann(1, 3, [2.0, 2.0, 8.0, 8.0])]),
+        json!([{"id": 1, "image_id": 1, "category_id": 3, "bbox": [2, 2, 8, 8], "iscrowd": 0}]),
         ccats(&[(3, "thing")]),
     );
     root
@@ -302,7 +302,7 @@ fn convert_gives_extensionless_images_a_readable_extension() {
     write_coco(
         &root.join("annotations/instances_train.json"),
         json!([cimg(1, "plain", 16, 16), cimg(2, "odd.bin", 16, 16)]),
-        json!([cann(1, 1, [2.0, 2.0, 8.0, 8.0])]),
+        json!([{"id": 1, "image_id": 1, "category_id": 1, "bbox": [2, 2, 8, 8], "iscrowd": 0}]),
         ccats(&[(1, "thing")]),
     );
     let ds = open(&root).unwrap();

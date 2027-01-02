@@ -234,6 +234,7 @@ impl EnvBase {
         self.score += delta;
         *events |= ev;
     }
+    /// Decrements `hp`, records collision/termination flags, and awards `hit_pen` or `fatal_pen`.
     #[inline]
     pub(crate) fn damage(
         &mut self,

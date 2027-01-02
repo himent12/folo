@@ -4,9 +4,7 @@
 
 mod common;
 
-use common::loader::{
-    assert_ram_parity, assert_workers_parity, in_mem_ds, load_batches, loader_cfg, rect_ds,
-};
+use common::loader::{assert_workers_parity, in_mem_ds, load_batches, loader_cfg, rect_ds};
 use common::{
     TempDir, assert_config_err, assert_format_err, find_entry_weights, sample, unpack_tar, write, write_png,
     write_yolo_ds,
@@ -23,7 +21,7 @@ use folo_data::curate::{
 use folo_data::pack::{pack, packed_len};
 use folo_data::warp::Affine;
 use folo_data::{
-    BBox, Dataset, Format, Image, LetterboxOptions, LoaderConfig, OpenOptions, Rng, Sample, Split,
+    BBox, CacheMode, Dataset, Format, Image, LetterboxOptions, LoaderConfig, OpenOptions, Rng, Sample, Split,
     letterbox_sample, open, open_splits,
 };
 use std::path::Path;
@@ -418,7 +416,14 @@ fn soft_weights_propagate_in_lockstep_through_all_augmentations_and_loader() {
             assert!((w - w_of(row[1] as u32)).abs() < 1e-6);
         }
     }
-    assert_ram_parity(&weighted_ds, &LoaderConfig { workers: 2, ..base_lcfg.clone() }, 0);
+    assert_eq!(
+        load_batches(
+            &weighted_ds,
+            LoaderConfig { workers: 2, cache: CacheMode::Ram, ..base_lcfg.clone() },
+            0
+        ),
+        b0
+    );
 
     let plain_ds = rect_ds(8, 200, 64, 0, 64, 3);
     assert!(load_batches(&plain_ds, base_lcfg, 0).iter().all(|b| b.target_weights.is_none()));

@@ -448,6 +448,7 @@ pub(crate) fn resolve_contained_sidecar(
     Ok(Some((canon_path, meta)))
 }
 
+/// Resolves a box sidecar inside `root` and verifies that it is a regular file.
 pub(crate) fn resolve_contained_sidecar_file(
     root: &Path,
     sidecar_path: &Path,

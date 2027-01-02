@@ -411,17 +411,17 @@ pub(super) fn fetch_mosaic_raw<F: Fn(usize) -> Result<FetchedSample>>(
     rng: &mut Rng,
 ) -> Result<([FetchedSample; 4], PrimaryMeta)> {
     let ids = [index, rng.below(len), rng.below(len), rng.below(len)];
-    let mut fetched = Vec::with_capacity(4);
-    for id in ids {
+    let mut slots: [Option<FetchedSample>; 4] = [const { None }; 4];
+    for (slot, id) in slots.iter_mut().zip(ids) {
         match fetch(id) {
-            Ok(p) => fetched.push(p),
+            Ok(p) => *slot = Some(p),
             Err(e) => {
-                fetched.into_iter().for_each(FetchedSample::recycle);
+                slots.into_iter().flatten().for_each(FetchedSample::recycle);
                 return Err(e);
             }
         }
     }
-    let samples: [FetchedSample; 4] = fetched.try_into().ok().unwrap();
+    let samples = slots.map(Option::unwrap);
     let meta = PrimaryMeta {
         index: samples[0].index(),
         orig_size: samples[0].orig_size(),

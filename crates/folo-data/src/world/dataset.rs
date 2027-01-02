@@ -365,6 +365,7 @@ impl LoadedWorldDataset {
         [self.train.len(), self.val.len(), self.test.len()]
     }
 
+    /// Returns `true` when all three splits (`train`, `val`, `test`) are empty.
     pub(crate) fn has_no_episodes(&self) -> bool {
         self.train.is_empty() && self.val.is_empty() && self.test.is_empty()
     }
