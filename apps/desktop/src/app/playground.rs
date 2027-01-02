@@ -169,31 +169,6 @@ impl FoloApp {
         pub fn run_predict(&mut self, cx: &mut Cx<'_>) => self.start_stage_predict(false, cx);
         #[cfg(test)]
         pub(super) fn play_pred_answered(&mut self, seq: u64, key: (u64, String), r: ApiResult<PredictResponse>) => self.finish_stage_predict(false, seq, key, None, r);
-        /// Installs a cached or completed Model A prediction onto the stage with its metadata.
-        pub(super) fn apply_pred_a_ready(&mut self, pred: PredictResponse, meta: PlayPredMeta) => { let key = (self.play_image_gen, meta.model_id.clone()); let s = self.pred_slot_mut(false); (*s.pred, *s.pending, *s.dim, *s.pred_for, *s.floor, *s.per_class, *s.meta) = (Load::Ready(pred), false, false, Some(key), meta.floor, meta.per_class_conf.clone(), Some(meta)); self.clear_play_hover(); };
-        /// Reruns Model A and/or Model B when their fetched thresholds no longer match current settings.
-        pub(super) fn rerun_stale_thresholds(&mut self, cx: &mut Cx<'_>) => {
-            if !thresholds_match(&self.play_fetched_per_class, self.play_fetched_floor, self.play_conf, &self.play_thresholds.per_class) { self.run_predict(cx); }
-            if self.play_compare.enabled && self.pred_b_thresholds_stale() { self.run_predict_b(cx); }
-        };
-        fn reset_stage(&mut self, next: Option<PlayImage>) -> Option<Arc<folo_ui::RenderImage>> => { self.play_profile.clear(); self.play_image_gen += 1; let old = std::mem::replace(&mut self.play_image, next).map(|p| p.image); self.clear_play_hover(); self.clear_play_pred_b(); (self.play_zoom, self.play_pan, self.play_drag) = (1.0, (0., 0.), None); old };
-        /// Puts a new image on the Playground stage and starts inference.
-        pub(super) fn set_play_image(&mut self, img: PlayImage, cx: &mut Cx<'_>) => { if let Some(old) = self.reset_stage(Some(img)) { cx.drop_image(old, None); } self.clear_stage_pred(false); self.run_stage_predict(cx); };
-        /// Returns the validation dataset offered for the active Playground model.
-        pub fn play_sample_dataset(&self) -> Option<String> => { let (model, datasets) = (self.play_shown_model()?, self.store.datasets.ready()?); model.run_id.as_ref().and_then(|r| self.store.run(r)).map(|r| &r.config.dataset_id).and_then(|id| datasets.iter().find(|d| d.id == *id && d.splits.val > 0)).or_else(|| datasets.iter().find(|d| d.classes == model.classes && d.splits.val > 0)).map(|d| d.id.clone()) };
-        /// Probes for a local inference GPU once off the UI thread.
-        pub fn probe_local_gpu(&mut self, cx: &mut Cx<'_>) => if matches!(self.local_gpu, Load::Idle) && self.store.api.local_inference() { self.local_gpu = Load::Loading; self.spawn_bg(cx, crate::local::gpu, |this, r, cx| { this.local_gpu = match r { Ok((_, name)) => Load::Ready(name), Err(e) => Load::Failed(ApiError::new("no_gpu", e)) }; cx.notify(); }); };
-        /// Selects Playground model `id` and runs inference on the staged image.
-        pub fn pick_play_model(&mut self, id: String, cx: &mut Cx<'_>) => { self.select_play_model(id); self.run_predict(cx); if self.play_compare.enabled && self.play_image.is_some() && self.pred_b_needs_rerun() { self.run_predict_b(cx); } };
-        /// If `id` is no longer in the ready model list, returns its display name (from `deleted` or id).
-        pub(super) fn missing_play_model_name(&self, id: &Option<String>) -> Option<String> => { let models = self.store.models.ready()?; let id = id.as_ref().filter(|id| !models.iter().any(|m| m.id == **id))?; Some(self.deleted.get(id).cloned().unwrap_or_else(|| id.clone())) };
-        /// Why Open image cannot run right now.
-        pub fn open_image_blocked(&self) -> Option<&'static str> => match &self.store.models { Load::Failed(_) if self.store.runs.error().is_some() => Some("Not connected"), Load::Failed(_) => Some("Models didn't load: retry under Best models"), Load::Idle | Load::Loading => Some("Loading models…"), Load::Ready(_) if self.store.no_detectors() => Some("Train a model first"), Load::Ready(_) => None };
-        /// Prompts for one or more local image files to open in Playground.
-        pub fn pick_image(&mut self, window: &mut Window, cx: &mut Cx<'_>) => self.prompt_play_paths(folo_ui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Open images".into()) }, "Can't open an image yet", window, cx, Self::open_play_paths);
-        pub(super) fn open_request(&mut self) -> OpenRequest => { self.play_open_seq += 1; let model = self.model_in_context(&self.route).map(|id| { let name = self.store.model(&id).map(|m| &m.name).or(self.deleted.get(&id)).unwrap_or(&id).clone(); (id, name) }); OpenRequest { ticket: self.play_open_seq, model } };
-        pub(super) fn open_play_file(&mut self, path: PathBuf, req: OpenRequest, w: &mut Window, cx: &mut Cx<'_>) => if req.ticket == self.play_open_seq { let name: SharedString = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into(); let read = cx.background_executor().spawn(async move { read_local_play_image(&path, name, None, true) }); self.open_decoding(req, read, w, cx); };
-        pub(super) fn model_in_context(&self, route: &Route) -> Option<String> => match route { Route::Model(id) => self.store.model(id).is_none_or(is_detector).then(|| id.clone()), Route::Run(id) => self.store.run(id).filter(|r| matches!(r.status, RunStatus::Completed | RunStatus::Stopped))?.model_id.clone(), _ => None };
     }
 
     /// Builds a `PredictRequest` and its effective confidence floor from current Playground settings.
@@ -344,6 +319,30 @@ impl FoloApp {
         self.clear_stage_hover(is_b);
     }
 
+    /// Installs a cached or completed Model A prediction onto the stage with its metadata.
+    pub(super) fn apply_pred_a_ready(&mut self, pred: PredictResponse, meta: PlayPredMeta) {
+        let key = (self.play_image_gen, meta.model_id.clone());
+        let s = self.pred_slot_mut(false);
+        (*s.pred, *s.pending, *s.dim, *s.pred_for) = (Load::Ready(pred), false, false, Some(key));
+        (*s.floor, *s.per_class, *s.meta) = (meta.floor, meta.per_class_conf.clone(), Some(meta));
+        self.clear_play_hover();
+    }
+
+    /// Reruns Model A and/or Model B when their fetched thresholds no longer match current settings.
+    pub(super) fn rerun_stale_thresholds(&mut self, cx: &mut Cx<'_>) {
+        if !thresholds_match(
+            &self.play_fetched_per_class,
+            self.play_fetched_floor,
+            self.play_conf,
+            &self.play_thresholds.per_class,
+        ) {
+            self.run_predict(cx);
+        }
+        if self.play_compare.enabled && self.pred_b_thresholds_stale() {
+            self.run_predict_b(cx);
+        }
+    }
+
     /// Checks whether an `OpenRequest` can open (its page model still exists and inference is allowed).
     pub(super) fn check_open_request(&mut self, req: &OpenRequest, single: bool, cx: &mut Cx<'_>) -> bool {
         if let Some((id, name)) = &req.model
@@ -427,6 +426,25 @@ impl FoloApp {
                 }
             },
         );
+    }
+
+    fn reset_stage(&mut self, next: Option<PlayImage>) -> Option<Arc<folo_ui::RenderImage>> {
+        self.play_profile.clear();
+        self.play_image_gen += 1;
+        let old = std::mem::replace(&mut self.play_image, next).map(|p| p.image);
+        self.clear_play_hover();
+        self.clear_play_pred_b();
+        (self.play_zoom, self.play_pan, self.play_drag) = (1.0, (0., 0.), None);
+        old
+    }
+
+    /// Puts a new image on the Playground stage and starts inference.
+    pub(super) fn set_play_image(&mut self, img: PlayImage, cx: &mut Cx<'_>) {
+        if let Some(old) = self.reset_stage(Some(img)) {
+            cx.drop_image(old, None);
+        }
+        self.clear_stage_pred(false);
+        self.run_stage_predict(cx);
     }
 
     /// Puts a batch image on the stage reusing its already-fresh Model A prediction.
@@ -519,6 +537,40 @@ impl FoloApp {
         self.run_stage_predict(cx);
     }
 
+    /// Returns the validation dataset offered for the active Playground model.
+    pub fn play_sample_dataset(&self) -> Option<String> {
+        let (model, datasets) = (self.play_shown_model()?, self.store.datasets.ready()?);
+        let of_run = model.run_id.as_ref().and_then(|r| self.store.run(r)).map(|r| &r.config.dataset_id);
+        of_run
+            .and_then(|id| datasets.iter().find(|d| d.id == *id && d.splits.val > 0))
+            .or_else(|| datasets.iter().find(|d| d.classes == model.classes && d.splits.val > 0))
+            .map(|d| d.id.clone())
+    }
+
+    /// Probes for a local inference GPU once off the UI thread.
+    pub fn probe_local_gpu(&mut self, cx: &mut Cx<'_>) {
+        if !matches!(self.local_gpu, Load::Idle) || !self.store.api.local_inference() {
+            return;
+        }
+        self.local_gpu = Load::Loading;
+        self.spawn_bg(cx, crate::local::gpu, |this, r, cx| {
+            this.local_gpu = match r {
+                Ok((_, name)) => Load::Ready(name),
+                Err(e) => Load::Failed(ApiError::new("no_gpu", e)),
+            };
+            cx.notify();
+        });
+    }
+
+    /// Selects Playground model `id` and runs inference on the staged image.
+    pub fn pick_play_model(&mut self, id: String, cx: &mut Cx<'_>) {
+        self.select_play_model(id);
+        self.run_predict(cx);
+        if self.play_compare.enabled && self.play_image.is_some() && self.pred_b_needs_rerun() {
+            self.run_predict_b(cx);
+        }
+    }
+
     pub(super) fn drop_play_models_for_run(&mut self, run: &str, made: &[String]) {
         let made_by =
             |m: Option<&String>, r: Option<&str>| m.is_some_and(|id| made.contains(id)) || r == Some(run);
@@ -530,6 +582,13 @@ impl FoloApp {
             let name = self.play_compare.model_b.as_ref().and_then(|m| self.deleted.get(m)).cloned();
             self.drop_play_model_b(name);
         }
+    }
+
+    /// If `id` is no longer in the ready model list, returns its display name (from `deleted` or id).
+    pub(super) fn missing_play_model_name(&self, id: &Option<String>) -> Option<String> {
+        let models = self.store.models.ready()?;
+        let id = id.as_ref().filter(|id| !models.iter().any(|m| m.id == **id))?;
+        Some(self.deleted.get(id).cloned().unwrap_or_else(|| id.clone()))
     }
 
     /// Reconciles Model A (and Model B) against the current model catalog after loads or deletes.
@@ -607,6 +666,60 @@ impl FoloApp {
         }
     }
 
+    /// Why Open image cannot run right now.
+    pub fn open_image_blocked(&self) -> Option<&'static str> {
+        match &self.store.models {
+            Load::Failed(_) if self.store.runs.error().is_some() => Some("Not connected"),
+            Load::Failed(_) => Some("Models didn't load: retry under Best models"),
+            Load::Idle | Load::Loading => Some("Loading models…"),
+            Load::Ready(_) if self.store.no_detectors() => Some("Train a model first"),
+            Load::Ready(_) => None,
+        }
+    }
+
+    /// Prompts for one or more local image files to open in Playground.
+    pub fn pick_image(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
+        self.prompt_play_paths(
+            folo_ui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Open images".into()),
+            },
+            "Can't open an image yet",
+            window,
+            cx,
+            Self::open_play_paths,
+        );
+    }
+
+    pub(super) fn open_request(&mut self) -> OpenRequest {
+        self.play_open_seq += 1;
+        let model = self.model_in_context(&self.route).map(|id| {
+            let name =
+                self.store.model(&id).map(|m| &m.name).or(self.deleted.get(&id)).unwrap_or(&id).clone();
+            (id, name)
+        });
+        OpenRequest { ticket: self.play_open_seq, model }
+    }
+
+    pub(super) fn open_play_file(
+        &mut self,
+        path: PathBuf,
+        req: OpenRequest,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        if req.ticket != self.play_open_seq {
+            return;
+        }
+        let name: SharedString =
+            path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into();
+        let read =
+            cx.background_executor().spawn(async move { read_local_play_image(&path, name, None, true) });
+        self.open_decoding(req, read, w, cx);
+    }
+
     pub(super) fn open_decoding(
         &mut self,
         req: OpenRequest,
@@ -655,6 +768,19 @@ impl FoloApp {
         self.apply_open_request_model(req.model);
         self.clear_play_batch();
         self.set_play_image(image, cx);
+    }
+
+    pub(super) fn model_in_context(&self, route: &Route) -> Option<String> {
+        match route {
+            Route::Model(id) => self.store.model(id).is_none_or(is_detector).then(|| id.clone()),
+            Route::Run(id) => self
+                .store
+                .run(id)
+                .filter(|r| matches!(r.status, RunStatus::Completed | RunStatus::Stopped))?
+                .model_id
+                .clone(),
+            _ => None,
+        }
     }
 }
 

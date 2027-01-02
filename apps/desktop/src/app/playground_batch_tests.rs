@@ -16,18 +16,27 @@ use crate::screens::playground::{
 use crate::store::Load;
 use crate::theme::Mode;
 
-crate::impl_fns! {
-    fn fake_batch_result(model_id: &str, iou: f32, floor: f32, n: usize) -> BatchItemResult => mk_batch_res(
-        model_id, 64, 48, iou, floor, Default::default(),
-        (0..n).map(|i| { let x = 10.0 + i as f32 * 5.0; mk_scored((i % 3) as u32, &format!("cls_{}", i % 3), 0.9 - i as f32 * 0.05, x, 12., x + 30., 42.) }).collect(),
-    );
-    fn start_run(t: &mut FoloApp) -> u64 => { t.play_batch.running = true; t.play_batch.run_gen += 1; t.play_batch.run_gen };
-    fn st_of(t: &FoloApp, i: usize) -> &'static str => match t.play_batch.items[i].status {
+fn fake_batch_result(model_id: &str, iou: f32, floor: f32, n: usize) -> BatchItemResult {
+    let boxes = (0..n)
+        .map(|i| {
+            let x = 10.0 + i as f32 * 5.0;
+            mk_scored((i % 3) as u32, &format!("cls_{}", i % 3), 0.9 - i as f32 * 0.05, x, 12., x + 30., 42.)
+        })
+        .collect();
+    mk_batch_res(model_id, 64, 48, iou, floor, Default::default(), boxes)
+}
+fn start_run(t: &mut FoloApp) -> u64 {
+    t.play_batch.running = true;
+    t.play_batch.run_gen += 1;
+    t.play_batch.run_gen
+}
+fn st_of(t: &FoloApp, i: usize) -> &'static str {
+    match t.play_batch.items[i].status {
         BatchItemStatus::Pending => "pending",
         BatchItemStatus::Running => "running",
         BatchItemStatus::Done(_) => "done",
         BatchItemStatus::Failed(_) => "failed",
-    };
+    }
 }
 
 #[test]

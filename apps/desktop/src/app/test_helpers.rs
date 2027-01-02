@@ -622,7 +622,11 @@ impl AppHarness {
         };
         /// Draw each requested frame before draining its queued work.
         fn settle_frames(&mut self, frames: usize) => for _ in 0..frames { self.frame(); self.app.run_until_idle(); };
-        fn sim(&mut self, ev: PlatformInput) => { self.app.simulate_input(self.window.into(), ev); self.app.run_until_idle(); };
+    }
+
+    pub(super) fn sim(&mut self, ev: PlatformInput) {
+        self.app.simulate_input(self.window.into(), ev);
+        self.app.run_until_idle();
     }
     #[allow(clippy::too_many_arguments)]
     fn open_ext(

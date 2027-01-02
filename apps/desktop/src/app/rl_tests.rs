@@ -294,18 +294,23 @@ impl Backend for CountingRlBackend {
 }
 
 crate::impl_fns! {
-    fn open_counted_rl() -> (Arc<CountingRlBackend>, AppHarness) => {
-        let api = CountingRlBackend::new();
-        let mut h = AppHarness::open_scaled(api.clone(), 1280., 800., 1.0);
-        h.nav(Route::Rl);
-        h.settle();
-        (api, h)
-    };
-    fn start_frozen_run(h: &mut AppHarness) -> String => { h.act_settle(crate::app::FoloApp::rl_start_run); h.read(|app| app.rl.active_run_id.clone().expect("active run")) };
     fn make_rl_iter(iteration: u32, total_iterations: u32, mean_return: f32) -> RlRunIteration => RlRunIteration {
         iteration, total_iterations, actor_loss: 0.2, critic_loss: 0.3, entropy: 0.8, mean_return, elapsed_s: f64::from(iteration),
     };
     fn iter_nums(app: &crate::app::FoloApp) -> Vec<u32> => app.rl.active_metrics.as_ref().unwrap().iterations.iter().map(|i| i.iteration).collect();
+}
+
+fn open_counted_rl() -> (Arc<CountingRlBackend>, AppHarness) {
+    let api = CountingRlBackend::new();
+    let mut h = AppHarness::open_scaled(api.clone(), 1280., 800., 1.0);
+    h.nav(Route::Rl);
+    h.settle();
+    (api, h)
+}
+
+fn start_frozen_run(h: &mut AppHarness) -> String {
+    h.act_settle(crate::app::FoloApp::rl_start_run);
+    h.read(|app| app.rl.active_run_id.clone().expect("active run"))
 }
 
 #[test]

@@ -75,14 +75,9 @@ impl<T> From<ApiResult<T>> for Load<T> {
     }
 }
 
-crate::impl_fns! {
-    /// Whether `m` finds boxes. The server lists models of other vision tasks, but cannot run, score or train them yet.
-    pub fn is_detector(m: &Model) -> bool => m.task.is_none();
-    /// True when `path` is inside `<data_dir>/datasets/` (normalizes slashes; case-insensitive on Windows drives).
-    pub fn written_by_server(path: &str, data_dir: Option<&str>) -> bool => {
-        let norm = |p: &str| { let s = p.replace('\\', "/").trim_end_matches('/').to_string(); if s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic() { s.to_lowercase() } else { s } };
-        data_dir.is_some_and(|dir| norm(path).starts_with(&format!("{}/datasets/", norm(dir))))
-    };
+/// Whether `m` finds boxes. The server lists models of other vision tasks, but cannot run, score or train them yet.
+pub fn is_detector(m: &Model) -> bool {
+    m.task.is_none()
 }
 
 /// Order `a` before `b` by higher mAP50-95 (unevaluated last), `-best` before `-last`, then earlier `created`.
@@ -235,13 +230,24 @@ impl Store {
     }
 }
 
+/// True when `path` is inside `<data_dir>/datasets/` (normalizes slashes; case-insensitive on Windows drives).
+pub fn written_by_server(path: &str, data_dir: Option<&str>) -> bool {
+    let norm = |p: &str| {
+        let s = p.replace('\\', "/").trim_end_matches('/').to_string();
+        let drive = s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic();
+        if drive { s.to_lowercase() } else { s }
+    };
+    data_dir.is_some_and(|dir| norm(path).starts_with(&format!("{}/datasets/", norm(dir))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::mock::MockBackend;
 
-    crate::impl_fns! {
-        fn mock_store() -> (Arc<MockBackend>, Store) => { let api = Arc::new(MockBackend::new(4200, true)); (api.clone(), Store::new(api)) };
+    fn mock_store() -> (Arc<MockBackend>, Store) {
+        let api = Arc::new(MockBackend::new(4200, true));
+        (api.clone(), Store::new(api))
     }
 
     #[test]

@@ -9,26 +9,37 @@ use super::training::resolve;
 use super::*;
 
 crate::impl_fns! {
-    fn edit_sim<R>(m: &MockBackend, id: &str, f: impl FnOnce(&mut CloudSim) -> R) -> R => f(m.runs.lock().unwrap().iter_mut().find(|r| r.run.id == id).and_then(|r| r.cloud.as_mut()).unwrap());
     fn log_lines(m: &MockBackend, id: &str) -> Vec<String> => m.logs(id).unwrap().lines.into_iter().map(|l| l.message).collect();
-    fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig => {
-        let mut c = MockBackend::new(0, true).run("run_7d1e").unwrap().config;
-        (c.name, c.device) = ("cloudy".into(), "auto".into());
-        c.compute = Some(Compute { connection_id: RUNPOD_CONNECTION.into(), offer_id: offer.into(), max_hours, disk_gb: None, swarm_size: 1 });
-        c
-    };
     fn new_cloud_run(m: &MockBackend) -> Run => m.create_run(cloud_cfg(RTX4090_OFFER, 12.)).unwrap();
-    fn drain_until_stopped(rx: &Subscription) -> (Vec<u64>, bool) => {
-        let (mut steps, mut saw_ckpt) = (Vec::new(), false);
-        loop {
-            match rx.recv_timeout(Duration::from_secs(5)).expect("stream ends with a status") {
-                RunEvent::Step(s) => steps.push(s.step),
-                RunEvent::Log(l) => saw_ckpt |= l.message.contains("checkpoint"),
-                RunEvent::Status(s) if s.status == RunStatus::Stopped => return (steps, saw_ckpt),
-                _ => {}
-            }
+}
+
+fn edit_sim<R>(m: &MockBackend, id: &str, f: impl FnOnce(&mut CloudSim) -> R) -> R {
+    f(m.runs.lock().unwrap().iter_mut().find(|r| r.run.id == id).and_then(|r| r.cloud.as_mut()).unwrap())
+}
+
+fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig {
+    let mut c = MockBackend::new(0, true).run("run_7d1e").unwrap().config;
+    (c.name, c.device) = ("cloudy".into(), "auto".into());
+    c.compute = Some(Compute {
+        connection_id: RUNPOD_CONNECTION.into(),
+        offer_id: offer.into(),
+        max_hours,
+        disk_gb: None,
+        swarm_size: 1,
+    });
+    c
+}
+
+fn drain_until_stopped(rx: &Subscription) -> (Vec<u64>, bool) {
+    let (mut steps, mut saw_ckpt) = (Vec::new(), false);
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)).expect("stream ends with a status") {
+            RunEvent::Step(s) => steps.push(s.step),
+            RunEvent::Log(l) => saw_ckpt |= l.message.contains("checkpoint"),
+            RunEvent::Status(s) if s.status == RunStatus::Stopped => return (steps, saw_ckpt),
+            _ => {}
         }
-    };
+    }
 }
 
 #[test]

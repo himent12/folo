@@ -91,17 +91,32 @@ pub fn parse_device(raw: &str) -> ParsedDevice {
     }
 }
 
-crate::impl_fns! {
-    /// GPU adapter index for a device string (`"gpu"`, `"cuda"`, `"gpu:1"`, `"CUDA:0"`).
-    pub fn gpu_index(device: &str) -> Option<usize> => match parse_device(device) { ParsedDevice::Preset(1) => Some(0), ParsedDevice::Gpu(i) => Some(i), _ => None };
-    /// Human-readable label for a device string (`"auto"` -> `"Auto"`, `"gpu:1"` -> `"GPU 1"`).
-    pub fn device_label(device: &str) -> String => match parse_device(device) { ParsedDevice::Preset(0) => "Auto".into(), ParsedDevice::Preset(1) => "GPU 0".into(), ParsedDevice::Preset(2) => "CPU".into(), ParsedDevice::Preset(_) => device.to_string(), ParsedDevice::Gpu(i) => format!("GPU {i}"), ParsedDevice::Unknown(s) => s };
-    /// Strips surrounding whitespace and at most one leading `+`, returning `None` if empty or `++`.
-    pub(crate) fn trim_optional_plus(s: &str) -> Option<&str> => { let t = s.trim(); let t = t.strip_prefix('+').unwrap_or(t); (!t.is_empty() && !t.starts_with('+')).then_some(t) };
-    /// Parses a synthetic image count in `1..=100_000` (plain or grouped by thousands via `,`, `_`, ` `).
-    pub fn parse_images(s: &str) -> Option<u64> => parse_grouped_u64(s, 1, 100_000);
-    /// Validation message for a typed run name.
-    pub fn run_name_error(name: &str) -> Option<String> => { let n = name.trim().chars().count(); if n == 0 { Some("Give the run a name.".into()) } else if n > MAX_RUN_NAME { Some(format!("At most {MAX_RUN_NAME} characters (this one has {n}).")) } else { None } };
+/// GPU adapter index for a device string (`"gpu"`, `"cuda"`, `"gpu:1"`, `"CUDA:0"`).
+pub fn gpu_index(device: &str) -> Option<usize> {
+    match parse_device(device) {
+        ParsedDevice::Preset(1) => Some(0),
+        ParsedDevice::Gpu(i) => Some(i),
+        _ => None,
+    }
+}
+
+/// Human-readable label for a device string (`"auto"` -> `"Auto"`, `"gpu:1"` -> `"GPU 1"`).
+pub fn device_label(device: &str) -> String {
+    match parse_device(device) {
+        ParsedDevice::Preset(0) => "Auto".into(),
+        ParsedDevice::Preset(1) => "GPU 0".into(),
+        ParsedDevice::Preset(2) => "CPU".into(),
+        ParsedDevice::Preset(_) => device.to_string(),
+        ParsedDevice::Gpu(i) => format!("GPU {i}"),
+        ParsedDevice::Unknown(s) => s,
+    }
+}
+
+/// Strips surrounding whitespace and at most one leading `+`, returning `None` if empty or `++`.
+pub(crate) fn trim_optional_plus(s: &str) -> Option<&str> {
+    let t = s.trim();
+    let t = t.strip_prefix('+').unwrap_or(t);
+    (!t.is_empty() && !t.starts_with('+')).then_some(t)
 }
 
 /// Parses an unsigned integer in `min..=max` (plain or grouped by thousands via `,`, `_`, ` `).
@@ -116,7 +131,13 @@ pub(crate) fn parse_grouped_u64(s: &str, min: u64, max: u64) -> Option<u64> {
     groups.concat().parse::<u64>().ok().filter(|v| (min..=max).contains(v))
 }
 
+/// Parses a synthetic image count in `1..=100_000` (plain or grouped by thousands via `,`, `_`, ` `).
+pub fn parse_images(s: &str) -> Option<u64> {
+    parse_grouped_u64(s, 1, 100_000)
+}
+
 crate::struct_defaults! {
+/// State for the Generate synthetic dataset dialog.
 pub struct SynthForm => pub(super) fn new(id: u64, name: Entity<TextInput>, images: Entity<TextInput>) {
     pub id: u64 = id,
     pub name: Entity<TextInput> = name,
@@ -127,6 +148,18 @@ pub struct SynthForm => pub(super) fn new(id: u64, name: Entity<TextInput>, imag
     pub sent_name: String,
     pub error: Option<ApiError>,
 }
+}
+
+/// Validation message for a typed run name.
+pub fn run_name_error(name: &str) -> Option<String> {
+    let n = name.trim().chars().count();
+    if n == 0 {
+        Some("Give the run a name.".into())
+    } else if n > MAX_RUN_NAME {
+        Some(format!("At most {MAX_RUN_NAME} characters (this one has {n})."))
+    } else {
+        None
+    }
 }
 
 crate::struct_defaults! {
@@ -204,9 +237,18 @@ impl NewRunForm {
         Some(v.to_string())
     }
 
+    /// Validates close-mosaic text against the current epoch count.
+    pub fn check_close(&mut self, s: &str) {
+        match parse_close(s, self.epochs) {
+            Some(v) => {
+                self.close_mosaic = v as f32;
+                self.close_invalid = false;
+            }
+            None => self.close_invalid = true,
+        }
+    }
+
     crate::impl_fns! {
-        /// Validates close-mosaic text against the current epoch count.
-        pub fn check_close(&mut self, s: &str) => match parse_close(s, self.epochs) { Some(v) => (self.close_mosaic, self.close_invalid) = (v as f32, false), None => self.close_invalid = true };
         /// Picks optimizer `i` of [`OPTIMIZERS`] (clearing any unknown prefilled state).
         pub fn pick_optimizer(&mut self, i: usize) => (self.optimizer, self.optimizer_unknown) = (i, false);
         /// Why the form cannot start for its optimizer, if it cannot.
@@ -221,16 +263,29 @@ impl NewRunForm {
         pub fn pick_device(&mut self, i: usize) => (self.device, self.custom_device) = (i, None);
         /// Canonical architecture selected in the New run form (`folo-*` or `folo2-*`).
         pub fn model_arch(&self) -> ModelArch => ModelArch::new(self.arch_family, ARCHS[self.arch.min(ARCHS.len() - 1)]);
-        /// Prefills the optimizer from a run's config; unknown optimizers block Start until replaced.
-        pub fn prefill_optimizer(&mut self, o: Optimizer) => match optimizer_index(o) { Some(i) => self.pick_optimizer(i), None => (self.optimizer, self.optimizer_unknown) = (0, true) };
+    }
+
+    /// Prefills the optimizer from a run's config; unknown optimizers block Start until replaced.
+    pub fn prefill_optimizer(&mut self, o: Optimizer) {
+        match optimizer_index(o) {
+            Some(i) => self.pick_optimizer(i),
+            None => (self.optimizer, self.optimizer_unknown) = (0, true),
+        }
     }
 }
 
-crate::impl_fns! {
-    /// Carries hidden settings (`seed`, `hsv`, `translate`, `cos_lr`, `patience`, `lrf`, `warmup_epochs`) from `base` into `c`.
-    pub fn carry_over(base: Option<&TrainConfig>, mut c: TrainConfig) -> TrainConfig => { if let Some(b) = base { (c.seed, c.augment.hsv, c.augment.translate, c.cos_lr, c.patience, c.lrf, c.warmup_epochs) = (b.seed, b.augment.hsv, b.augment.translate, b.cos_lr, b.patience, b.lrf, b.warmup_epochs); } c };
-    fn model_choice(m: &Model, ma: ModelArch, detail: Option<String>) -> StartChoice => StartChoice { id: Some(m.id.clone()), label: m.name.clone(), detail, arch: ARCHS.iter().position(|a| *a == ma.scale), family: Some(ma.family) };
-    fn published_summary(m: &Model) -> String => { let on = m.about.as_deref().and_then(pretrained_on).map_or("Pretrained".to_string(), |d| format!("Pretrained on {d}")); let n = m.classes.len(); format!("{on} ({n} {}) · good for fine-tuning", if n == 1 { "class" } else { "classes" }) };
+/// Carries hidden settings (`seed`, `hsv`, `translate`, `cos_lr`, `patience`, `lrf`, `warmup_epochs`) from `base` into `c`.
+pub fn carry_over(base: Option<&TrainConfig>, mut c: TrainConfig) -> TrainConfig {
+    if let Some(b) = base {
+        c.seed = b.seed;
+        c.augment.hsv = b.augment.hsv;
+        c.augment.translate = b.augment.translate;
+        c.cos_lr = b.cos_lr;
+        c.patience = b.patience;
+        c.lrf = b.lrf;
+        c.warmup_epochs = b.warmup_epochs;
+    }
+    c
 }
 
 // ---- Start from weights selection ----
@@ -243,6 +298,16 @@ pub struct StartChoice {
     pub detail: Option<String>,
     pub arch: Option<usize>,
     pub family: Option<ArchFamily>,
+}
+
+fn model_choice(m: &Model, ma: ModelArch, detail: Option<String>) -> StartChoice {
+    StartChoice {
+        id: Some(m.id.clone()),
+        label: m.name.clone(),
+        detail,
+        arch: ARCHS.iter().position(|a| *a == ma.scale),
+        family: Some(ma.family),
+    }
 }
 
 /// Ordered Start from options for `target`, preserving `current` when it matches `base` weights.
@@ -304,18 +369,40 @@ fn pretrained_on(about: &str) -> Option<&str> {
     })
 }
 
+fn published_summary(m: &Model) -> String {
+    let on = m
+        .about
+        .as_deref()
+        .and_then(pretrained_on)
+        .map_or("Pretrained".to_string(), |d| format!("Pretrained on {d}"));
+    let n = m.classes.len();
+    format!("{on} ({n} {}) · good for fine-tuning", if n == 1 { "class" } else { "classes" })
+}
+
 impl FoloApp {
-    crate::impl_fns! {
-        /// Start from options for the open New run form.
-        pub fn nr_start_choices(&self) -> Vec<StartChoice> => { let Some(f) = self.new_run.as_ref() else { return Vec::new() }; let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default(); start_choices_with_arch(models, f.model_arch(), f.weights.as_deref(), f.base.as_ref().and_then(|b| b.weights.as_deref()), |m| self.store.model_arch(m)) };
-        /// Error message when picked weights were deleted while selected.
-        pub fn nr_weights_gone(&self) -> Option<String> => { let (f, models) = (self.new_run.as_ref()?, self.store.models.ready()?); let w = f.weights.as_deref()?; let from_base = f.base.as_ref().and_then(|b| b.weights.as_deref()) == Some(w); (!models.iter().any(|m| m.id == w) && !from_base).then(|| format!("{} was deleted. Pick other weights, or From scratch.", f.weights_name.as_deref().unwrap_or(w))) };
-        /// Index of the form's currently selected weights in `choices`, or `None` if gone.
-        pub fn nr_start_selected(&self, choices: &[StartChoice]) -> Option<usize> => { let current = self.new_run.as_ref()?.weights.as_deref(); choices.iter().position(|c| c.id.as_deref() == current) };
-        /// Sets the scale index by hand (no-op if unchanged).
-        pub fn nr_set_arch(&mut self, arch: usize, cx: &mut Cx<'_>) => if let Some(f) = self.new_run.as_mut().filter(|f| f.arch != arch) { (f.arch, f.arch_touched) = (arch, true); self.nr_arch_changed(cx); };
-        /// Sets the architecture family (`FOLO v1` / `FOLO v2`) by hand.
-        pub fn nr_set_arch_family(&mut self, family: ArchFamily, cx: &mut Cx<'_>) => if let Some(f) = self.new_run.as_mut().filter(|f| f.arch_family != family) { (f.arch_family, f.arch_touched) = (family, true); self.nr_arch_changed(cx); };
+    /// Start from options for the open New run form.
+    pub fn nr_start_choices(&self) -> Vec<StartChoice> {
+        let Some(f) = self.new_run.as_ref() else { return Vec::new() };
+        let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
+        start_choices_with_arch(
+            models,
+            f.model_arch(),
+            f.weights.as_deref(),
+            f.base.as_ref().and_then(|b| b.weights.as_deref()),
+            |m| self.store.model_arch(m),
+        )
+    }
+
+    /// Error message when picked weights were deleted while selected.
+    pub fn nr_weights_gone(&self) -> Option<String> {
+        let f = self.new_run.as_ref()?;
+        let w = f.weights.as_deref()?;
+        let models = self.store.models.ready()?;
+        let from_base = f.base.as_ref().and_then(|b| b.weights.as_deref()) == Some(w);
+        (!models.iter().any(|m| m.id == w) && !from_base).then(|| {
+            let name = f.weights_name.clone().unwrap_or_else(|| w.to_string());
+            format!("{name} was deleted. Pick other weights, or From scratch.")
+        })
     }
 
     /// Picks a Start from option, switching architecture family/scale to match.
@@ -335,6 +422,28 @@ impl FoloApp {
         }
         self.resuggest_run_name(cx);
         cx.notify();
+    }
+
+    /// Index of the form's currently selected weights in `choices`, or `None` if gone.
+    pub fn nr_start_selected(&self, choices: &[StartChoice]) -> Option<usize> {
+        let current = self.new_run.as_ref()?.weights.as_deref();
+        choices.iter().position(|c| c.id.as_deref() == current)
+    }
+
+    /// Sets the scale index by hand (no-op if unchanged).
+    pub fn nr_set_arch(&mut self, arch: usize, cx: &mut Cx<'_>) {
+        let Some(f) = self.new_run.as_mut().filter(|f| f.arch != arch) else { return };
+        f.arch = arch;
+        f.arch_touched = true;
+        self.nr_arch_changed(cx);
+    }
+
+    /// Sets the architecture family (`FOLO v1` / `FOLO v2`) by hand.
+    pub fn nr_set_arch_family(&mut self, family: ArchFamily, cx: &mut Cx<'_>) {
+        let Some(f) = self.new_run.as_mut().filter(|f| f.arch_family != family) else { return };
+        f.arch_family = family;
+        f.arch_touched = true;
+        self.nr_arch_changed(cx);
     }
 
     /// Clears incompatible weights after a manual architecture change and updates the suggested name.

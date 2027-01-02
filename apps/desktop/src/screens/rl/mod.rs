@@ -13,11 +13,40 @@ use crate::screens::kit::prelude::*;
 use crate::screens::overview::kit::*;
 use crate::screens::page_header;
 
-crate::impl_fns! {
-    pub(super) fn base_kind_tone(kind: RlBaseModelKind) -> Tone => match kind { RlBaseModelKind::Detect => Tone::Info, RlBaseModelKind::World => Tone::Warning, RlBaseModelKind::Omni => Tone::Accent, RlBaseModelKind::OmniRl => Tone::Success };
-    pub(super) fn difficulty_tone(diff: RlEnvDifficulty) -> Tone => match diff { RlEnvDifficulty::Easy => Tone::Success, RlEnvDifficulty::Medium => Tone::Info, RlEnvDifficulty::Hard => Tone::Warning, RlEnvDifficulty::Adversarial => Tone::Danger };
-    pub(super) fn source_tone(src: RlEnvSource) -> Tone => match src { RlEnvSource::Builtin => Tone::Neutral, RlEnvSource::Agent => Tone::Accent, RlEnvSource::Custom => Tone::Info };
-    pub(super) fn run_status_tone(status: RlRunStatus) -> Tone => match status { RlRunStatus::Queued => Tone::Neutral, RlRunStatus::Running => Tone::Accent, RlRunStatus::Done => Tone::Success, RlRunStatus::Failed => Tone::Danger, RlRunStatus::Stopped => Tone::Warning };
+pub(super) fn base_kind_tone(kind: RlBaseModelKind) -> Tone {
+    match kind {
+        RlBaseModelKind::Detect => Tone::Info,
+        RlBaseModelKind::World => Tone::Warning,
+        RlBaseModelKind::Omni => Tone::Accent,
+        RlBaseModelKind::OmniRl => Tone::Success,
+    }
+}
+
+pub(super) fn difficulty_tone(diff: RlEnvDifficulty) -> Tone {
+    match diff {
+        RlEnvDifficulty::Easy => Tone::Success,
+        RlEnvDifficulty::Medium => Tone::Info,
+        RlEnvDifficulty::Hard => Tone::Warning,
+        RlEnvDifficulty::Adversarial => Tone::Danger,
+    }
+}
+
+pub(super) fn source_tone(src: RlEnvSource) -> Tone {
+    match src {
+        RlEnvSource::Builtin => Tone::Neutral,
+        RlEnvSource::Agent => Tone::Accent,
+        RlEnvSource::Custom => Tone::Info,
+    }
+}
+
+pub(super) fn run_status_tone(status: RlRunStatus) -> Tone {
+    match status {
+        RlRunStatus::Queued => Tone::Neutral,
+        RlRunStatus::Running => Tone::Accent,
+        RlRunStatus::Done => Tone::Success,
+        RlRunStatus::Failed => Tone::Danger,
+        RlRunStatus::Stopped => Tone::Warning,
+    }
 }
 
 pub(super) use crate::screens::kit::{
@@ -27,11 +56,45 @@ pub(super) use crate::screens::kit::{
 type ItemAction = fn(&mut FoloApp, String, &mut Context<FoloApp>);
 
 impl ScreenUi<'_, '_, '_, '_> {
-    crate::impl_fns! {
-        /// Stop a live training run, keeping its disabled reason while the request is pending.
-        pub(in crate::screens) fn stop_run_btn(&mut self, prefix: &str, id: &str, busy: bool, stop: ItemAction) -> S => self.item_action_btn(prefix, id, ("Stopping…", "Stop"), Btn::Danger, "icons/stop.svg", busy, "Stopping run", stop);
-        /// Remove a finished run, a policy or a generated environment.
-        pub(in crate::screens) fn delete_btn(&mut self, prefix: &str, id: &str, busy: bool, reason: &'static str, delete: ItemAction) -> S => self.item_action_btn(prefix, id, ("Deleting…", "Delete"), Btn::Secondary, "icons/trash-2.svg", busy, reason, delete);
+    /// Stop a live training run, keeping its disabled reason while the request is pending.
+    pub(in crate::screens) fn stop_run_btn(
+        &mut self,
+        prefix: &str,
+        id: &str,
+        busy: bool,
+        stop: ItemAction,
+    ) -> S {
+        self.item_action_btn(
+            prefix,
+            id,
+            ("Stopping…", "Stop"),
+            Btn::Danger,
+            "icons/stop.svg",
+            busy,
+            "Stopping run",
+            stop,
+        )
+    }
+
+    /// Remove a finished run, a policy or a generated environment.
+    pub(in crate::screens) fn delete_btn(
+        &mut self,
+        prefix: &str,
+        id: &str,
+        busy: bool,
+        reason: &'static str,
+        delete: ItemAction,
+    ) -> S {
+        self.item_action_btn(
+            prefix,
+            id,
+            ("Deleting…", "Delete"),
+            Btn::Secondary,
+            "icons/trash-2.svg",
+            busy,
+            reason,
+            delete,
+        )
     }
 }
 
@@ -90,7 +153,15 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    crate::impl_fns! {
-        fn rl_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El => self.unsupported_frame(t, "RL", "rl-settings", "This server does not support reinforcement learning", "RL requires a `folo serve` advertising the `rl` feature, or the built-in demo. Upgrade `folo serve` or switch data source in Settings.", window, cx);
+    fn rl_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
+        self.unsupported_frame(
+            t,
+            "RL",
+            "rl-settings",
+            "This server does not support reinforcement learning",
+            "RL requires a `folo serve` advertising the `rl` feature, or the built-in demo. Upgrade `folo serve` or switch data source in Settings.",
+            window,
+            cx,
+        )
     }
 }

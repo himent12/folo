@@ -168,11 +168,20 @@ impl RunData {
         pub fn last_epoch(&self) -> Option<&Epoch> => self.metrics.epochs.last();
         /// Recent finite throughput samples (imgs/s), newest last.
         pub fn recent_ips(&self, n: usize) -> Vec<f32> => { let s = &self.metrics.steps; s[s.len().saturating_sub(n)..].iter().map(|s| s.imgs_per_s).filter(|v| v.is_finite()).collect() };
-        /// Change any of the records.
-        #[cfg(test)]
-        pub fn edit_metrics(&mut self, edit: impl FnOnce(&mut RunMetrics)) => { edit(&mut self.metrics); self.history.take(); };
-        /// The chart series for everything recorded so far.
-        pub fn derived(&self) -> Derived => { let mut history = self.history.borrow_mut(); history.catch_up(&self.metrics, self.spe); history.snapshot() };
+    }
+
+    /// Change any of the records.
+    #[cfg(test)]
+    pub fn edit_metrics(&mut self, edit: impl FnOnce(&mut RunMetrics)) {
+        edit(&mut self.metrics);
+        self.history.take();
+    }
+
+    /// The chart series for everything recorded so far.
+    pub fn derived(&self) -> Derived {
+        let mut history = self.history.borrow_mut();
+        history.catch_up(&self.metrics, self.spe);
+        history.snapshot()
     }
 }
 

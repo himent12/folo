@@ -35,8 +35,13 @@ impl Deleted {
         }
     }
 
+    pub fn remove(&mut self, id: &str) {
+        if self.names.remove(id).is_some() {
+            self.order.retain(|i| i != id);
+        }
+    }
+
     crate::impl_fns! {
-        pub fn remove(&mut self, id: &str) => if self.names.remove(id).is_some() { self.order.retain(|i| i != id); };
         pub fn get(&self, id: &str) -> Option<&String> => self.names.get(id);
         pub fn clear(&mut self) => { self.names.clear(); self.order.clear(); };
         #[cfg(test)]
@@ -168,19 +173,6 @@ type PressListener = Box<dyn Fn(&folo_ui::MouseDownEvent, &mut Window, &mut App)
 impl FoloApp {
     crate::impl_fns! {
         pub(super) fn reset_run_filters(&mut self, filter: RunFilter, cx: &mut Cx<'_>) => { (self.run_filter, self.run_family_filter, self.run_arch_filter) = (filter, None, None); set_input(&self.run_search.clone(), "", cx); };
-        fn route_gone(&self, route: &Route) -> bool => deleted_route(&self.deleted, route).is_some() || match route { Route::Bench(id) | Route::BenchCompare(id) => self.bench.removed.contains_key(id), Route::BenchEntry(b, e) => self.bench.removed.contains_key(b) || self.bench.removed.contains_key(e), Route::LabelJob(id) => self.label.removed.contains(id), _ => false };
-        pub fn parent_route(&self) -> Option<Route> => match &self.route { Route::Dataset(_) => Some(Route::Datasets), Route::Run(_) | Route::RunCompare => Some(Route::Runs), Route::Model(_) | Route::ModelCompare => Some(Route::Models), Route::Bench(_) => Some(Route::Benches), Route::BenchEntry(b, _) | Route::BenchCompare(b) => Some(Route::Bench(b.clone())), Route::LabelJob(_) => Some(Route::LabelJobs), _ => None };
-        pub(super) fn dialog_open(&self) -> bool => self.new_run.is_some() || self.register.is_some() || self.synth.is_some() || self.confirm_stop.is_some() || self.confirm_delete.is_some() || self.confirm_close.is_some() || self.cloud.connect.is_some() || self.cloud.disconnect.is_some() || self.cloud.terminate.is_some();
-        pub fn modal_open(&self) -> bool => self.dialog_open() || self.inspector.is_some();
-        pub(super) fn nav_shortcut(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) => if !self.modal_open() { self.palette = None; self.navigate(route, window, cx); };
-        /// Returns a stable focus handle for `key`; tab order follows paint order.
-        pub fn fh(&self, key: impl Into<SharedString>, cx: &mut Cx<'_>) -> FocusHandle => self.focus.borrow_mut().entry(key.into()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
-        pub fn passing_stop(&self, key: &str, shown: bool, cx: &mut Cx<'_>) -> Option<FocusHandle> => { let exists = shown || self.focus.borrow().contains_key(key); exists.then(|| self.fh(key.to_string(), cx).tab_stop(shown)) };
-        pub fn hint_keys(&self, keys: impl Into<SharedString>) => *self.key_hint.borrow_mut() = Some(keys.into());
-        pub fn ring(&self, fh: &FocusHandle, window: &Window) -> bool => self.kb && fh.is_focused(window);
-        pub fn focus_key(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) => window.focus(&self.fh(key.to_string(), cx));
-        pub fn focus_key_and_reveal(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) => { self.kb = true; self.focus_key(key, window, cx); REVEAL.with(|r| *r.borrow_mut() = Some(vec![self.play_side_scroll.clone(), self.page_scroll.clone()])); cx.notify(); };
-        pub(super) fn leave_kb(&self, cx: &mut Cx<'_>) -> PressListener => Box::new(cx.listener(|this, _: &folo_ui::MouseDownEvent, _, cx| if this.kb { this.kb = false; cx.notify(); }));
     }
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) {
@@ -210,6 +202,20 @@ impl FoloApp {
         push_history(&mut self.history, prev);
         self.forward_history.clear();
         self.after_navigate(window, cx);
+    }
+
+    fn route_gone(&self, route: &Route) -> bool {
+        if deleted_route(&self.deleted, route).is_some() {
+            return true;
+        }
+        match route {
+            Route::Bench(id) | Route::BenchCompare(id) => self.bench.removed.contains_key(id),
+            Route::BenchEntry(b, e) => {
+                self.bench.removed.contains_key(b) || self.bench.removed.contains_key(e)
+            }
+            Route::LabelJob(id) => self.label.removed.contains(id),
+            _ => false,
+        }
     }
 
     fn step_history(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) -> bool {
@@ -248,6 +254,18 @@ impl FoloApp {
             return cx.notify();
         }
         self.step_history(true, window, cx);
+    }
+
+    pub fn parent_route(&self) -> Option<Route> {
+        match &self.route {
+            Route::Dataset(_) => Some(Route::Datasets),
+            Route::Run(_) | Route::RunCompare => Some(Route::Runs),
+            Route::Model(_) | Route::ModelCompare => Some(Route::Models),
+            Route::Bench(_) => Some(Route::Benches),
+            Route::BenchEntry(b, _) | Route::BenchCompare(b) => Some(Route::Bench(b.clone())),
+            Route::LabelJob(_) => Some(Route::LabelJobs),
+            _ => None,
+        }
     }
 
     fn after_navigate(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
@@ -313,6 +331,30 @@ impl FoloApp {
         cx.notify();
     }
 
+    pub(super) fn dialog_open(&self) -> bool {
+        self.new_run.is_some()
+            || self.register.is_some()
+            || self.synth.is_some()
+            || self.confirm_stop.is_some()
+            || self.confirm_delete.is_some()
+            || self.confirm_close.is_some()
+            || self.cloud.connect.is_some()
+            || self.cloud.disconnect.is_some()
+            || self.cloud.terminate.is_some()
+    }
+
+    crate::impl_fns! {
+        pub fn modal_open(&self) -> bool => self.dialog_open() || self.inspector.is_some();
+        pub(super) fn nav_shortcut(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) => if !self.modal_open() { self.palette = None; self.navigate(route, window, cx); };
+        /// Returns a stable focus handle for `key`; tab order follows paint order.
+        pub fn fh(&self, key: impl Into<SharedString>, cx: &mut Cx<'_>) -> FocusHandle => self.focus.borrow_mut().entry(key.into()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+        pub fn passing_stop(&self, key: &str, shown: bool, cx: &mut Cx<'_>) -> Option<FocusHandle> => { let exists = shown || self.focus.borrow().contains_key(key); exists.then(|| self.fh(key.to_string(), cx).tab_stop(shown)) };
+        pub fn hint_keys(&self, keys: impl Into<SharedString>) => *self.key_hint.borrow_mut() = Some(keys.into());
+        pub fn ring(&self, fh: &FocusHandle, window: &Window) -> bool => self.kb && fh.is_focused(window);
+        pub fn focus_key(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) => window.focus(&self.fh(key.to_string(), cx));
+        pub fn focus_key_and_reveal(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) => { self.kb = true; self.focus_key(key, window, cx); REVEAL.with(|r| *r.borrow_mut() = Some(vec![self.play_side_scroll.clone(), self.page_scroll.clone()])); cx.notify(); };
+    }
+
     pub(super) fn bind_activate(
         &self,
         el: folo_ui::Stateful<folo_ui::Div>,
@@ -339,6 +381,15 @@ impl FoloApp {
                 }
             }))
             .when(ring, |d| d.child(focus_ring(&t, radius)))
+    }
+
+    pub(super) fn leave_kb(&self, cx: &mut Cx<'_>) -> PressListener {
+        Box::new(cx.listener(|this, _: &folo_ui::MouseDownEvent, _, cx| {
+            if this.kb {
+                this.kb = false;
+                cx.notify();
+            }
+        }))
     }
 
     pub(crate) fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -549,11 +600,30 @@ fn reveal(mut b: Bounds<Pixels>, window: &mut Window) {
     }
 }
 
-crate::impl_fns! {
-    pub(crate) fn reveal_pending() -> bool => REVEAL.with(|r| r.borrow().is_some());
-    pub(crate) fn reveal_bounds_in_scroll(b: Bounds<Pixels>, h: &ScrollHandle, window: &mut Window) -> bool => { let vp = h.bounds(); vp.size.width > px(0.) && vp.size.height > px(0.) && scroll_bounds_into_view(b, h, px(16.), px(40.), true, window).is_some() };
-    /// Keyboard focus ring: 2 px in the focus colour, 2 px outside the control.
-    pub fn focus_ring(t: &Theme, radius: f32) -> folo_ui::Div => { let off = tsize::FOCUS_OFFSET + tsize::FOCUS_RING; div().absolute().top(px(-off)).left(px(-off)).right(px(-off)).bottom(px(-off)).rad(radius + off).border_2().border_color(t.focus).child(folo_ui::canvas(|b, window, _| reveal(b, window), |_, _, _, _| {}).size_full()) };
+pub(crate) fn reveal_pending() -> bool {
+    REVEAL.with(|r| r.borrow().is_some())
+}
+
+pub(crate) fn reveal_bounds_in_scroll(b: Bounds<Pixels>, h: &ScrollHandle, window: &mut Window) -> bool {
+    let vp = h.bounds();
+    vp.size.width > px(0.)
+        && vp.size.height > px(0.)
+        && scroll_bounds_into_view(b, h, px(16.), px(40.), true, window).is_some()
+}
+
+/// Keyboard focus ring: 2 px in the focus colour, 2 px outside the control.
+pub fn focus_ring(t: &Theme, radius: f32) -> folo_ui::Div {
+    let off = tsize::FOCUS_OFFSET + tsize::FOCUS_RING;
+    div()
+        .absolute()
+        .top(px(-off))
+        .left(px(-off))
+        .right(px(-off))
+        .bottom(px(-off))
+        .rad(radius + off)
+        .border_2()
+        .border_color(t.focus)
+        .child(folo_ui::canvas(|b, window, _| reveal(b, window), |_, _, _, _| {}).size_full())
 }
 
 #[cfg(test)]

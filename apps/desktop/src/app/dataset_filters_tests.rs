@@ -14,9 +14,16 @@ use crate::theme::Mode;
 const HARD: &str = "ds_3b91";
 const SHAPES: &str = "ds_8f2c";
 
-crate::impl_fns! {
-    fn shown(h: &mut AppHarness, id: &str) -> (usize, usize) => h.read(|t| { let all = t.imgs(id).len(); assert!(all > 0); (t.filtered_indices(id).len(), all) });
-    fn trunc_classes(t: &mut FoloApp, id: &str, len: usize) => { t.ds_mut(id).classes.truncate(len); t.ds_item_mut(id).classes.truncate(len); };
+fn shown(h: &mut AppHarness, id: &str) -> (usize, usize) {
+    h.read(|t| {
+        let all = t.imgs(id).len();
+        assert!(all > 0);
+        (t.filtered_indices(id).len(), all)
+    })
+}
+fn trunc_classes(t: &mut FoloApp, id: &str, len: usize) {
+    t.ds_mut(id).classes.truncate(len);
+    t.ds_item_mut(id).classes.truncate(len);
 }
 
 #[test]
@@ -435,12 +442,16 @@ fn hidden_test_split_does_not_empty_the_next_dataset() {
     h.assert_insp(SHAPES, &first);
 }
 
-crate::impl_fns! {
-    fn hard_test_split() -> AppHarness => {
-        let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Dataset(HARD.into()));
-        h.focus("ds-split"); h.press_settle("end"); h.check_eq(|t| t.ds_split, Some(Split::Test)); h
-    };
-    fn recheck_without_test(h: &mut AppHarness) => h.mutate_settle(|t| {
+fn hard_test_split() -> AppHarness {
+    let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Dataset(HARD.into()));
+    h.focus("ds-split");
+    h.press_settle("end");
+    h.check_eq(|t| t.ds_split, Some(Split::Test));
+    h
+}
+
+fn recheck_without_test(h: &mut AppHarness) {
+    h.mutate_settle(|t| {
         t.store.api = Arc::new(MockBackend::new(4200, true).with_paged_splits(HARD, 3200, 800));
         t.ds_recheck.insert(HARD.into());
     });

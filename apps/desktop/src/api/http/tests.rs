@@ -13,12 +13,33 @@ crate::impl_fns! {
     pub(super) fn no_content() -> Vec<u8> => http_resp("204 No Content", "", "");
     pub(super) fn png_resp(body: &[u8]) -> Vec<u8> => http_resp("200 OK", "content-type: image/png\r\n", body);
     pub(super) fn sse_resp(body: &str) -> Vec<u8> => http_resp("200 OK", "content-type: text/event-stream\r\n", body);
-    pub(super) fn req_body_json(raw: String) -> serde_json::Value => serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
-    pub(super) fn recv_json(rx: &Receiver<String>, prefix: &str) -> serde_json::Value => { let raw = rx.recv().unwrap(); assert!(raw.starts_with(prefix), "expected prefix {prefix:?}, got {raw:?}"); req_body_json(raw) };
-    pub(super) fn canned_api(responses: Vec<Vec<u8>>) -> (HttpBackend, Receiver<String>) => { let (url, rx) = canned_server(responses); (HttpBackend::new(&url), rx) };
-    pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) => { let got = rx.recv().unwrap(); assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}"); };
-    pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) => { let got = rx.recv().unwrap(); assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}"); };
-    pub(super) fn assert_api(rx: &Receiver<String>, method: &str, path: &str) => assert_req_line(rx, &format!("{method} /api{path} HTTP/1.1"));
+    pub(super) fn req_body_json(raw: String) -> serde_json::Value =>
+        serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    pub(super) fn recv_json(rx: &Receiver<String>, prefix: &str) -> serde_json::Value =>
+        serde_json::from_str(&recv_body(rx, prefix)).unwrap();
+    pub(super) fn assert_api(rx: &Receiver<String>, method: &str, path: &str) =>
+        assert_req_line(rx, &format!("{method} /api{path} HTTP/1.1"));
+}
+
+pub(super) fn recv_body(rx: &Receiver<String>, prefix: &str) -> String {
+    let raw = rx.recv().unwrap();
+    assert!(raw.starts_with(prefix), "expected prefix {prefix:?}, got {raw:?}");
+    raw.split_once("\r\n\r\n").unwrap().1.to_owned()
+}
+
+pub(super) fn canned_api(responses: Vec<Vec<u8>>) -> (HttpBackend, Receiver<String>) {
+    let (url, rx) = canned_server(responses);
+    (HttpBackend::new(&url), rx)
+}
+
+pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) {
+    let got = rx.recv().unwrap();
+    assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}");
+}
+
+pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) {
+    let got = rx.recv().unwrap();
+    assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}");
 }
 
 fn tcp_once(f: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
@@ -668,9 +689,12 @@ fn label_calls_hit_their_paths_page_and_decode_sse_and_conflicts() {
     };
     let job = api.update_label_job("lb_1", &update).unwrap();
     assert_eq!(job.classes, ["car", "person"]);
-    let payload = recv_json(&reqs, "PUT /api/label/jobs/lb_1 ");
-    assert_eq!(serde_json::from_value::<UpdateLabelJob>(payload.clone()).unwrap(), update);
-    assert_eq!(payload, serde_json::json!({"name": "street", "expect": {"name": "road"}}));
+    let raw_body = recv_body(&reqs, "PUT /api/label/jobs/lb_1 ");
+    assert_eq!(serde_json::from_slice::<UpdateLabelJob>(raw_body.as_bytes()).unwrap(), update);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(raw_body.as_bytes()).unwrap(),
+        serde_json::json!({"name": "street", "expect": {"name": "road"}})
+    );
     let page = api.label_images("lb_1", 0, 1000).unwrap();
     assert_eq!(
         (page.total, page.images.len(), page.images[0].id.as_str(), page.images[1].id.as_str()),

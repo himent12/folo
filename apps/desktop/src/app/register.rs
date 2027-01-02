@@ -26,8 +26,9 @@ pub(crate) struct FolderFields {
     pub format: DatasetFormat,
 }
 
-crate::impl_fns! {
-    fn clean_path(raw: &str) -> &str => { let v = raw.trim(); ['"', '\''].into_iter().find_map(|q| v.strip_prefix(q)?.strip_suffix(q).map(str::trim)).unwrap_or(v) };
+fn clean_path(raw: &str) -> &str {
+    let v = raw.trim();
+    ['"', '\''].into_iter().find_map(|q| v.strip_prefix(q)?.strip_suffix(q).map(str::trim)).unwrap_or(v)
 }
 
 fn folder_name(path: &str) -> String {
@@ -65,15 +66,28 @@ fn folder_name(path: &str) -> String {
 }
 
 impl RegisterForm {
-    crate::impl_fns! {
-        pub(crate) fn fields(&self, cx: &App) -> FolderFields => FolderFields { path: clean_path(&self.path.read(cx).text()).to_owned(), name: self.name.read(cx).text().trim().to_owned(), format: [DatasetFormat::Auto, DatasetFormat::Yolo, DatasetFormat::Coco][self.format] };
+    pub(crate) fn fields(&self, cx: &App) -> FolderFields {
+        FolderFields {
+            path: clean_path(&self.path.read(cx).text()).to_owned(),
+            name: self.name.read(cx).text().trim().to_owned(),
+            format: [DatasetFormat::Auto, DatasetFormat::Yolo, DatasetFormat::Coco][self.format],
+        }
     }
 }
 
 impl FolderFields {
-    crate::impl_fns! {
-        pub(crate) fn path_error(&self) -> Option<&'static str> => { let full = self.path.starts_with(['/', '\\']) || matches!(self.path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()); (!full || self.path.contains(['\0', '\r', '\n'])).then_some("Enter a full path on the server.") };
-        pub(crate) fn name_error(&self) -> Option<&'static str> => (!self.name.is_empty() && (self.name.len() > 64 || !self.name.as_bytes()[0].is_ascii_alphanumeric() || !self.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))).then_some("Start with a letter or digit. Use up to 64 letters, digits, dots, dashes or underscores.");
+    pub(crate) fn path_error(&self) -> Option<&'static str> {
+        let full = self.path.starts_with(['/', '\\'])
+            || matches!(self.path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+        (!full || self.path.contains(['\0', '\r', '\n'])).then_some("Enter a full path on the server.")
+    }
+
+    pub(crate) fn name_error(&self) -> Option<&'static str> {
+        (!self.name.is_empty()
+            && (self.name.len() > 64
+                || !self.name.as_bytes()[0].is_ascii_alphanumeric()
+                || !self.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))))
+        .then_some("Start with a letter or digit. Use up to 64 letters, digits, dots, dashes or underscores.")
     }
 }
 

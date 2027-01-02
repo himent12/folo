@@ -76,11 +76,32 @@ pub fn reconcile_compare_models(ids: &mut Vec<String>, store: &Store, models: &[
     }
 }
 
+/// Whether all compared models share the same ranked evaluation dataset and split, preferring each
+/// loaded [`ModelEval`]'s recorded `dataset_id` + `split` provenance when present.
+pub fn same_eval_set_with_evals(store: &Store, models: &[&Model], evals: &[Option<&ModelEval>]) -> bool {
+    let Some(first) = models.first() else { return true };
+    let base = eval_set_with_report(store, first, evals.first().copied().flatten());
+    base.ranked
+        && models[1..].iter().enumerate().all(|(i, m)| {
+            let set = eval_set_with_report(store, m, evals.get(i + 1).copied().flatten());
+            set.ranked && set.key == base.key
+        })
+}
+
+fn fmt_signed(delta: f32, d: usize) -> String {
+    if !delta.is_finite() {
+        return String::new();
+    }
+    if delta.abs() < if d == 2 { 0.005 } else { 0.0005 } {
+        format!("{:.d$}", 0.0)
+    } else if delta > 0.0 {
+        format!("+{delta:.d$}")
+    } else {
+        format!("{delta:.d$}")
+    }
+}
+
 crate::impl_fns! {
-    /// Whether all compared models share the same ranked evaluation dataset and split, preferring each
-    /// loaded [`ModelEval`]'s recorded `dataset_id` + `split` provenance when present.
-    pub fn same_eval_set_with_evals(store: &Store, models: &[&Model], evals: &[Option<&ModelEval>]) -> bool => { let Some(first) = models.first() else { return true }; let base = eval_set_with_report(store, first, evals.first().copied().flatten()); base.ranked && models[1..].iter().enumerate().all(|(i, m)| { let set = eval_set_with_report(store, m, evals.get(i + 1).copied().flatten()); set.ranked && set.key == base.key }) };
-    fn fmt_signed(delta: f32, d: usize) -> String => if !delta.is_finite() { String::new() } else if delta.abs() < if d == 2 { 0.005 } else { 0.0005 } { format!("{:.d$}", 0.0) } else if delta > 0.0 { format!("+{delta:.d$}") } else { format!("{delta:.d$}") };
     /// Formats a signed 3-decimal delta (`+0.042`, `-0.018`, `0.000`).
     pub fn fmt_signed_delta(delta: f32) -> String => fmt_signed(delta, 3);
     /// Formats a signed 2-decimal delta (`+0.04`, `-0.02`, `0.00`).
@@ -93,19 +114,6 @@ crate::impl_fns! {
     /// Builds a GitHub-Flavored Markdown comparison report (summary metrics table + per-class AP50-95
     /// and AP50 delta tables vs baseline slot 0).
     pub(super) fn build_model_compare_markdown(models: &[&Model], archs: &[ModelArch], comparison: &Comparison) -> String => build_compare_report(true, models, archs, comparison);
-    fn interleave_blank(vals: impl IntoIterator<Item = String>, gap: &str) -> Vec<String> => { let mut out = Vec::new(); for (i, v) in vals.into_iter().enumerate() { out.push(v); if i > 0 { out.push(gap.into()); } } out };
-    fn compare_header(lead: &[&str], models: &[&Model], delta_sfx: &str) -> Vec<String> => { let mut hdr: Vec<String> = lead.iter().map(|&s| s.into()).collect(); for (i, m) in models.iter().enumerate() { if i == 0 { hdr.push(format!("{} (baseline)", m.name)); } else { hdr.push(m.name.clone()); hdr.push(format!("{} {delta_sfx}", m.name)); } } hdr };
-    /// Suggested filename for a model comparison export (`<m0>-vs-<m1>-compare.<ext>`).
-    pub fn model_compare_filename(models: &[&Model], ext: &str) -> String => match models { [] => format!("models-compare.{ext}"), [a] => format!("{}-compare.{ext}", slug_part(&a.name, 40)), [a, b] => format!("{}-vs-{}-compare.{ext}", slug_part(&a.name, 28), slug_part(&b.name, 28)), [a, b, rest @ ..] => format!("{}-vs-{}-plus-{}-compare.{ext}", slug_part(&a.name, 24), slug_part(&b.name, 24), rest.len()) };
-    fn csv_row(out: &mut String, cols: &[String], numeric_from: usize) => {
-        for (i, col) in cols.iter().enumerate() {
-            if i > 0 { out.push(','); }
-            if i >= numeric_from { out.push_str(col) } else { push_csv_safe_text(out, col) }
-        }
-        out.push_str("\r\n");
-    };
-    fn md_row(out: &mut String, cols: &[String]) => { out.push('|'); for col in cols { out.push(' '); out.push_str(&escape_md_cell(col)); out.push_str(" |"); } out.push('\n'); };
-    fn md_table_head(out: &mut String, lead: &str, models: &[&Model]) => { let hdr = compare_header(&[lead], models, "Δ"); md_row(out, &hdr); out.push('|'); for i in 0..hdr.len() { out.push_str(if i == 0 { " --- |" } else { " ---: |" }); } out.push('\n'); };
 }
 
 fn fmt_metric_cells(vals: &[Option<f32>], d: usize, md: bool, comparable: Option<&[bool]>) -> Vec<String> {
@@ -123,6 +131,75 @@ fn fmt_metric_cells(vals: &[Option<f32>], d: usize, md: bool, comparable: Option
         }
     }
     out
+}
+
+fn interleave_blank(vals: impl IntoIterator<Item = String>, gap: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, v) in vals.into_iter().enumerate() {
+        out.push(v);
+        if i > 0 {
+            out.push(gap.into());
+        }
+    }
+    out
+}
+
+fn compare_header(lead: &[&str], models: &[&Model], delta_sfx: &str) -> Vec<String> {
+    let mut hdr: Vec<String> = lead.iter().map(|&s| s.into()).collect();
+    for (i, m) in models.iter().enumerate() {
+        if i == 0 {
+            hdr.push(format!("{} (baseline)", m.name));
+        } else {
+            hdr.push(m.name.clone());
+            hdr.push(format!("{} {delta_sfx}", m.name));
+        }
+    }
+    hdr
+}
+
+/// Suggested filename for a model comparison export (`<m0>-vs-<m1>-compare.<ext>`).
+pub fn model_compare_filename(models: &[&Model], ext: &str) -> String {
+    match models {
+        [] => format!("models-compare.{ext}"),
+        [a] => format!("{}-compare.{ext}", slug_part(&a.name, 40)),
+        [a, b] => format!("{}-vs-{}-compare.{ext}", slug_part(&a.name, 28), slug_part(&b.name, 28)),
+        [a, b, rest @ ..] => format!(
+            "{}-vs-{}-plus-{}-compare.{ext}",
+            slug_part(&a.name, 24),
+            slug_part(&b.name, 24),
+            rest.len()
+        ),
+    }
+}
+
+fn csv_row(out: &mut String, cols: &[String], numeric_from: usize) {
+    for (i, col) in cols.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if i >= numeric_from { out.push_str(col) } else { push_csv_safe_text(out, col) }
+    }
+    out.push_str("\r\n");
+}
+
+fn md_row(out: &mut String, cols: &[String]) {
+    out.push('|');
+    for col in cols {
+        out.push(' ');
+        out.push_str(&escape_md_cell(col));
+        out.push_str(" |");
+    }
+    out.push('\n');
+}
+
+fn md_table_head(out: &mut String, lead: &str, models: &[&Model]) {
+    let hdr = compare_header(&[lead], models, "Δ");
+    md_row(out, &hdr);
+    out.push('|');
+    for i in 0..hdr.len() {
+        out.push_str(if i == 0 { " --- |" } else { " ---: |" });
+    }
+    out.push('\n');
 }
 
 fn build_compare_report(md: bool, models: &[&Model], archs: &[ModelArch], comparison: &Comparison) -> String {

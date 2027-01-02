@@ -85,7 +85,6 @@ impl ListTickets {
 crate::impl_fns! {
     fn copy_dataset_summary(dst: &mut Dataset, src: &Dataset) => { (dst.name, dst.path, dst.format, dst.classes, dst.splits) = (src.name.clone(), src.path.clone(), src.format, src.classes.clone(), src.splits); };
     fn load_state<T>(l: &Load<T>) -> (bool, bool, bool) => (l.needs_fetch(), l.ready().is_some(), l.error().is_some());
-    pub(super) fn dataset_summary_changed(a: &Dataset, b: &Dataset) -> bool => a.name != b.name || a.path != b.path || a.format != b.format || a.classes != b.classes || a.splits != b.splits || (a.revision.is_some() && b.revision.is_some() && a.revision != b.revision);
 }
 
 macro_rules! list_slot_mut {
@@ -120,13 +119,6 @@ impl FoloApp {
         pub(super) fn changed_here(&mut self, list: List, cx: &mut Cx<'_>) => { self.list_tickets.changed(list); let (needs_fetch, _, failed) = self.list_state(list); if !needs_fetch && !failed { self.fetch_list(list, cx); } };
         pub(crate) fn effective_dataset<'a>(&'a self, d: &'a Dataset) -> &'a Dataset => self.store.dataset.get(&d.id).and_then(|l| l.ready()).unwrap_or(d);
         pub(super) fn sync_dataset_summary(&mut self, fresh: &Dataset) => if let Some(item) = self.store.datasets.ready_mut().and_then(|l| l.iter_mut().find(|d| d.id == fresh.id)) { copy_dataset_summary(item, fresh); };
-        pub(super) fn invalidate_or_recheck_dataset(&mut self, id: &str, drop_record: bool, cx: &mut Cx<'_>) => if self.inspecting(id) { self.ds_recheck.insert(id.to_string()); } else { self.ds_recheck.remove(id); self.forget_dataset_contents(id, cx); if drop_record { self.store.dataset.remove(id); } };
-        fn can_probe_arch(&self) -> bool => !self.hold_loading && self.server_mode != super::ServerMode::Mock && self.store.supports_folo2();
-        fn is_permanent_probe_error(err: &ApiError) -> bool => matches!(err.status, Some(400 | 404 | 405 | 410)) || matches!(err.code.as_str(), "not_found" | "model_not_found" | "run_not_found" | "invalid_config" | "bad_request" | "not_supported" | "method_not_allowed" | "gone");
-        fn needs_model_arch_probe(&self, id: &str) -> bool => { let t = id.trim(); !t.is_empty() && !t.contains(['/', '\\']) && !t.ends_with(".folo") && !self.store.model_archs.contains_key(id) && !self.store.probed_model_archs.contains(id) && !self.store.probing_model_archs.contains(id) };
-        pub(super) fn probe_run_arch(&mut self, id: &str, cx: &mut Cx<'_>) => if self.can_probe_arch() && !self.store.run_archs.contains_key(id) && let Some(run) = self.store.run(id) { let mut probes = Vec::new(); self.collect_run_probes(run, &mut probes); self.start_run_probes(probes, cx); };
-        pub(super) fn reset_run_stream(&mut self, id: &str) => { self.subscriptions.remove(id); *self.sub_attempt.entry(id.to_string()).or_default() += 1; self.subscribing.remove(id); self.stream_lost.remove(id); self.provisioning.remove(id); self.history_retry.remove(id); };
-        pub(super) fn purge_run_cache(&mut self, id: &str) => { self.reset_run_stream(id); self.store.run_data.remove(id); self.store.samples.remove(id); self.store.logs.remove(id); self.forget_history(id); };
     }
 
     fn take_list_answer<T>(&mut self, list: List, ticket: u64, r: ApiResult<T>) -> Option<T> {
@@ -175,6 +167,18 @@ impl FoloApp {
             ),
             List::Models => self.fetch_list_with(list, ticket, cx, |a| a.models(), Self::install_models),
             List::Runs => self.fetch_list_with(list, ticket, cx, |a| a.runs(), Self::install_runs),
+        }
+    }
+
+    pub(super) fn invalidate_or_recheck_dataset(&mut self, id: &str, drop_record: bool, cx: &mut Cx<'_>) {
+        if self.inspecting(id) {
+            self.ds_recheck.insert(id.to_string());
+        } else {
+            self.ds_recheck.remove(id);
+            self.forget_dataset_contents(id, cx);
+            if drop_record {
+                self.store.dataset.remove(id);
+            }
         }
     }
 
@@ -331,6 +335,25 @@ impl FoloApp {
         self.reconcile_play_model(cx);
     }
 
+    fn can_probe_arch(&self) -> bool {
+        !self.hold_loading && self.server_mode != super::ServerMode::Mock && self.store.supports_folo2()
+    }
+
+    fn is_permanent_probe_error(err: &ApiError) -> bool {
+        matches!(err.status, Some(400 | 404 | 405 | 410))
+            || matches!(
+                err.code.as_str(),
+                "not_found"
+                    | "model_not_found"
+                    | "run_not_found"
+                    | "invalid_config"
+                    | "bad_request"
+                    | "not_supported"
+                    | "method_not_allowed"
+                    | "gone"
+            )
+    }
+
     fn finish_arch_probe(
         &mut self,
         is_run: bool,
@@ -367,6 +390,16 @@ impl FoloApp {
         }
     }
 
+    fn needs_model_arch_probe(&self, id: &str) -> bool {
+        let t = id.trim();
+        !t.is_empty()
+            && !t.contains(['/', '\\'])
+            && !t.ends_with(".folo")
+            && !self.store.model_archs.contains_key(id)
+            && !self.store.probed_model_archs.contains(id)
+            && !self.store.probing_model_archs.contains(id)
+    }
+
     pub(super) fn probe_model_arch(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.can_probe_arch() || !self.needs_model_arch_probe(id) {
             return;
@@ -397,6 +430,16 @@ impl FoloApp {
         for id in ids {
             self.probe_model_arch(&id, cx);
         }
+    }
+
+    pub(super) fn probe_run_arch(&mut self, id: &str, cx: &mut Cx<'_>) {
+        if !self.can_probe_arch() || self.store.run_archs.contains_key(id) {
+            return;
+        }
+        let Some(run) = self.store.run(id) else { return };
+        let mut probes = Vec::new();
+        self.collect_run_probes(run, &mut probes);
+        self.start_run_probes(probes, cx);
     }
 
     pub(super) fn probe_missing_run_archs(&mut self, cx: &mut Cx<'_>) {
@@ -474,6 +517,23 @@ impl FoloApp {
         self.settle_lost_streams(cx);
     }
 
+    pub(super) fn reset_run_stream(&mut self, id: &str) {
+        self.subscriptions.remove(id);
+        *self.sub_attempt.entry(id.to_string()).or_default() += 1;
+        self.subscribing.remove(id);
+        self.stream_lost.remove(id);
+        self.provisioning.remove(id);
+        self.history_retry.remove(id);
+    }
+
+    pub(super) fn purge_run_cache(&mut self, id: &str) {
+        self.reset_run_stream(id);
+        self.store.run_data.remove(id);
+        self.store.samples.remove(id);
+        self.store.logs.remove(id);
+        self.forget_history(id);
+    }
+
     pub(super) fn clear_dataset_data_caches(
         &mut self,
         id: &str,
@@ -526,6 +586,15 @@ impl FoloApp {
             }
         }
     }
+}
+
+pub(super) fn dataset_summary_changed(a: &Dataset, b: &Dataset) -> bool {
+    a.name != b.name
+        || a.path != b.path
+        || a.format != b.format
+        || a.classes != b.classes
+        || a.splits != b.splits
+        || (a.revision.is_some() && b.revision.is_some() && a.revision != b.revision)
 }
 
 fn gone_from<T>(

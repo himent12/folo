@@ -106,20 +106,13 @@ impl FoloApp {
         pub(crate) fn update_label_box_transform(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, cx: &mut Cx<'_>) => self.update_stage_gesture(pos, false, cx);
         pub(crate) fn finish_label_box_transform(&mut self, cx: &mut Cx<'_>) => self.finish_stage_gesture(false, cx);
         pub(crate) fn update_label_box_draw(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, cx: &mut Cx<'_>) => self.update_stage_gesture(pos, true, cx);
-        fn select_draft_box(&mut self, image_id: &str, index: usize, cx: &mut Cx<'_>) => { let revision = self.label.editor.draft_revision(); self.label.selected_box = Some(SelectedBox { image_id: image_id.to_string(), index, revision }); (self.label.hover_box, self.label.review_error) = (None, None); cx.notify(); };
-        fn dispatch_label_switch(&mut self, job_id: &str, switch: PendingImageSwitch, cx: &mut Cx<'_>) => if self.label.editor.is_dirty() { self.label.editor.pending_switch = Some(switch); cx.notify(); } else { self.execute_pending_label_switch(job_id, switch, cx); };
-        /// Ensures `self.label.editor` is bound to `(job_id, image_id)` and returns the server snapshot.
-        pub(crate) fn ensure_label_editor_synced(&mut self, job_id: &str, image_id: &str) -> Option<LabelImage> => { let im = self.label_image_by_id(job_id, image_id)?.clone(); let n = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len()); self.label.editor.sync_image(job_id, &im, n, self.label.mutating); Some(im) };
-        /// Deletes the currently selected box from the local draft of `image_id` (undoable via `Ctrl+Z`).
-        pub fn delete_selected_label_box(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => if let Some((sel, _)) = self.prepare_selected_box(job_id, image_id, "deleting", cx) && self.label.editor.delete_box(sel.index) { self.clear_selection_and_notify(cx); };
-        /// Reclassifies the currently selected box in the local draft of `image_id` (undoable via `Ctrl+Z`).
-        pub fn reclassify_selected_label_box(&mut self, job_id: &str, image_id: &str, class: u32, cx: &mut Cx<'_>) => if let Some((sel, _)) = self.prepare_selected_box(job_id, image_id, "reclassifying", cx) { self.label.editor.draw_class = class; if self.label.editor.reclassify_box(sel.index, class) { self.select_draft_box(image_id, sel.index, cx); } };
-        fn apply_label_history(&mut self, job_id: &str, image_id: &str, undo: bool, cx: &mut Cx<'_>) => if self.prepare_editable_image(job_id, image_id, cx).is_some() && if undo { self.label.editor.undo() } else { self.label.editor.redo() } { self.clear_selection_and_notify(cx); };
-        /// Reverts unsaved box edits back to the last saved/server boxes (undoable via `Ctrl+Z`).
-        pub fn discard_label_edits(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => if !self.label.mutating && self.ensure_label_editor_synced(job_id, image_id).is_some() && self.label.editor.discard() { self.clear_selection_and_notify(cx); };
-        fn stage_image_point(&self, pos: folo_ui::Point<folo_ui::Pixels>) -> Option<(f32, f32)> => { let b = self.label.stage_view.get()?; let im = self.label_image_by_id(self.label.editor.job_id.as_deref()?, self.label.editor.image_id.as_deref()?)?; Some(crate::viz::to_image(b, (im.width.max(1) as f32, im.height.max(1) as f32), crate::viz::Fit::Contain, self.label.zoom, self.label.pan, pos)) };
-        /// Duplicates the currently selected box on `image_id` with smart edge-aware offset (`Ctrl+D`).
-        pub fn duplicate_selected_label_box(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => if let Some((sel, im)) = self.prepare_selected_box(job_id, image_id, "duplicating", cx) && let Some(new_idx) = self.label.editor.duplicate_box(sel.index, im.width.max(1) as f32, im.height.max(1) as f32) { self.select_draft_box(image_id, new_idx, cx); };
+    }
+
+    fn select_draft_box(&mut self, image_id: &str, index: usize, cx: &mut Cx<'_>) {
+        let revision = self.label.editor.draft_revision();
+        self.label.selected_box = Some(SelectedBox { image_id: image_id.to_string(), index, revision });
+        (self.label.hover_box, self.label.review_error) = (None, None);
+        cx.notify();
     }
 
     pub(super) fn prepare_editable_image(
@@ -304,6 +297,15 @@ impl FoloApp {
         }
     }
 
+    fn dispatch_label_switch(&mut self, job_id: &str, switch: PendingImageSwitch, cx: &mut Cx<'_>) {
+        if self.label.editor.is_dirty() {
+            self.label.editor.pending_switch = Some(switch);
+            cx.notify();
+        } else {
+            self.execute_pending_label_switch(job_id, switch, cx);
+        }
+    }
+
     /// True when the open `Route::LabelJob` has an unsaved box draft whose image is still loaded.
     pub(crate) fn label_route_has_renderable_dirty_draft(&self) -> bool {
         let crate::app::Route::LabelJob(job_id) = &self.route else { return false };
@@ -318,6 +320,14 @@ impl FoloApp {
                 .image_id
                 .as_deref()
                 .is_some_and(|id| self.label_image_by_id(job_id, id).is_some())
+    }
+
+    /// Ensures `self.label.editor` is bound to `(job_id, image_id)` and returns the server snapshot.
+    pub(crate) fn ensure_label_editor_synced(&mut self, job_id: &str, image_id: &str) -> Option<LabelImage> {
+        let im = self.label_image_by_id(job_id, image_id)?.clone();
+        let n_classes = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len());
+        self.label.editor.sync_image(job_id, &im, n_classes, self.label.mutating);
+        Some(im)
     }
 
     fn active_label_image_id(&self, job_id: &str) -> Option<String> {
@@ -526,6 +536,57 @@ impl FoloApp {
         }
     }
 
+    /// Deletes the currently selected box from the local draft of `image_id` (undoable via `Ctrl+Z`).
+    pub fn delete_selected_label_box(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
+        let Some((sel, _)) = self.prepare_selected_box(job_id, image_id, "deleting", cx) else { return };
+        if self.label.editor.delete_box(sel.index) {
+            self.clear_selection_and_notify(cx);
+        }
+    }
+
+    /// Reclassifies the currently selected box in the local draft of `image_id` (undoable via `Ctrl+Z`).
+    pub fn reclassify_selected_label_box(
+        &mut self,
+        job_id: &str,
+        image_id: &str,
+        class: u32,
+        cx: &mut Cx<'_>,
+    ) {
+        let Some((sel, _)) = self.prepare_selected_box(job_id, image_id, "reclassifying", cx) else { return };
+        self.label.editor.draw_class = class;
+        if self.label.editor.reclassify_box(sel.index, class) {
+            self.select_draft_box(image_id, sel.index, cx);
+        }
+    }
+
+    fn apply_label_history(&mut self, job_id: &str, image_id: &str, undo: bool, cx: &mut Cx<'_>) {
+        if self.prepare_editable_image(job_id, image_id, cx).is_some()
+            && if undo { self.label.editor.undo() } else { self.label.editor.redo() }
+        {
+            self.clear_selection_and_notify(cx);
+        }
+    }
+
+    /// Reverts unsaved box edits back to the last saved/server boxes (undoable via `Ctrl+Z`).
+    pub fn discard_label_edits(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
+        if !self.label.mutating
+            && self.ensure_label_editor_synced(job_id, image_id).is_some()
+            && self.label.editor.discard()
+        {
+            self.clear_selection_and_notify(cx);
+        }
+    }
+
+    fn stage_image_point(&self, pos: folo_ui::Point<folo_ui::Pixels>) -> Option<(f32, f32)> {
+        let b = self.label.stage_view.get()?;
+        let im = self.label_image_by_id(
+            self.label.editor.job_id.as_deref()?,
+            self.label.editor.image_id.as_deref()?,
+        )?;
+        let dims = (im.width.max(1) as f32, im.height.max(1) as f32);
+        Some(crate::viz::to_image(b, dims, crate::viz::Fit::Contain, self.label.zoom, self.label.pan, pos))
+    }
+
     fn update_stage_gesture(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, is_draw: bool, cx: &mut Cx<'_>) {
         if let Some(img_pt) = self.stage_image_point(pos) {
             let px_pt = (f32::from(pos.x), f32::from(pos.y));
@@ -634,6 +695,15 @@ impl FoloApp {
                 format!("Jumped to unlabeled image {file}."),
                 cx,
             );
+        }
+    }
+
+    /// Duplicates the currently selected box on `image_id` with smart edge-aware offset (`Ctrl+D`).
+    pub fn duplicate_selected_label_box(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
+        let Some((sel, im)) = self.prepare_selected_box(job_id, image_id, "duplicating", cx) else { return };
+        let (w, h) = (im.width.max(1) as f32, im.height.max(1) as f32);
+        if let Some(new_idx) = self.label.editor.duplicate_box(sel.index, w, h) {
+            self.select_draft_box(image_id, new_idx, cx);
         }
     }
 

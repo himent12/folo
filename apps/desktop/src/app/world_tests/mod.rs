@@ -89,13 +89,6 @@ impl FoloApp {
 
 crate::impl_fns! {
     pub(super) fn open_world(w: f32, h: f32) -> AppHarness => AppHarness::keys_on(w, h, Mode::Dark, Route::World);
-    pub(super) fn open_world_spy(amp: bool, tab: WorldTab) -> (Arc<WorldSpyBackend>, AppHarness) => {
-        let api = WorldSpyBackend::new(amp);
-        let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
-        h.nav(Route::World);
-        if tab != WorldTab::Playground { h.world_tab(tab); }
-        (api, h)
-    };
     pub(super) fn sess_req(model_id: &str, format: WorldStepFormat) -> CreateWorldSession => CreateWorldSession {
         model_id: model_id.into(), run_id: None, checkpoint: None,
         init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 7 },
@@ -103,6 +96,16 @@ crate::impl_fns! {
     };
     pub(super) fn step_req(action: WorldAction, denoise_steps: Option<u32>, solver: Option<WorldOdeSolver>, format: WorldStepFormat) -> WorldStepRequest =>
         WorldStepRequest { action, steps: 1, denoise_steps, solver, format };
+}
+
+pub(super) fn open_world_spy(amp: bool, tab: WorldTab) -> (Arc<WorldSpyBackend>, AppHarness) {
+    let api = WorldSpyBackend::new(amp);
+    let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
+    h.nav(Route::World);
+    if tab != WorldTab::Playground {
+        h.world_tab(tab);
+    }
+    (api, h)
 }
 
 impl Backend for WorldSpyBackend {

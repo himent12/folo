@@ -74,8 +74,15 @@ impl GrowingPoints {
 
 crate::impl_fns! {
     pub(super) fn finite_pt(p: &Point) -> bool => p.0.is_finite() && p.1.is_finite();
-    /// Append a column's lowest and highest point, from left to right.
-    fn push_range(out: &mut Vec<Point>, (lo, hi): (Point, Point)) => { let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) }; out.push(first); if second != first { out.push(second); } };
+}
+
+/// Append a column's lowest and highest point, from left to right.
+fn push_range(out: &mut Vec<Point>, (lo, hi): (Point, Point)) {
+    let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) };
+    out.push(first);
+    if second != first {
+        out.push(second);
+    }
 }
 
 /// A result worked out point by point, which can therefore take more points later.
@@ -272,8 +279,12 @@ struct Envelope => fn new(x0: f32, x1: f32, columns: usize) {
 }
 
 impl Envelope {
-    crate::impl_fns! {
-        fn column_end(&self, column: usize) -> f32 => if column + 1 == self.columns { f32::INFINITY } else { self.x0 + self.span * (column + 1) as f32 / self.columns as f32 };
+    fn column_end(&self, column: usize) -> f32 {
+        if column + 1 == self.columns {
+            f32::INFINITY
+        } else {
+            self.x0 + self.span * (column + 1) as f32 / self.columns as f32
+        }
     }
 }
 

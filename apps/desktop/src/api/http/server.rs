@@ -25,8 +25,8 @@ pub struct ServerProcess {
 }
 
 impl ServerProcess {
-    crate::impl_fns! {
-        pub fn running(&mut self) -> bool => matches!(self.child.try_wait(), Ok(None));
+    pub fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 }
 
@@ -102,9 +102,15 @@ pub enum Probe {
     Nothing,
 }
 
-crate::impl_fns! {
-    pub fn probe(url: &str) -> Probe => probe_through(url, ureq::Proxy::try_from_env());
-    pub(super) fn probe_through(url: &str, proxy: Option<ureq::Proxy>) -> Probe => { let health = super::HttpBackend::new(url).url("/health"); let direct = proxy.as_ref().is_none_or(|p| health.parse().is_ok_and(|uri| p.is_no_proxy(&uri))); let found = if direct { super::refused::check(&health) } else { Found::Unsure }; probe_with_found(url, &health, proxy, found) };
+pub fn probe(url: &str) -> Probe {
+    probe_through(url, ureq::Proxy::try_from_env())
+}
+
+pub(super) fn probe_through(url: &str, proxy: Option<ureq::Proxy>) -> Probe {
+    let health = super::HttpBackend::new(url).url("/health");
+    let direct = proxy.as_ref().is_none_or(|p| health.parse().is_ok_and(|uri| p.is_no_proxy(&uri)));
+    let found = if direct { super::refused::check(&health) } else { Found::Unsure };
+    probe_with_found(url, &health, proxy, found)
 }
 
 fn probe_with_found(url: &str, health: &str, proxy: Option<ureq::Proxy>, found: Found) -> Probe {

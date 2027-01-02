@@ -21,34 +21,38 @@ use crate::screens::models::filter_models;
 use crate::screens::runs::filter_runs;
 use crate::store::{Load, Store};
 
-crate::impl_fns! {
-    fn playground_on_best(h: &mut AppHarness) -> (String, String, String) => {
-        let (first, run) = h.drive(|t, w, cx| {
-            t.navigate(Route::Playground, w, cx);
-            t.play_dataset_image("ds_3b91", "img_03417", cx);
-            let first = t.play_model.clone().unwrap();
-            (first.clone(), t.store.model(&first).unwrap().run_id.clone().unwrap())
-        });
-        let next = h.read(|t| {
-            assert_eq!(t.play_pred.ready().map(|p| p.model_id.as_str()), Some(first.as_str()));
-            let mut rest = t.model_list().to_vec();
-            rest.retain(|m| m.run_id.as_deref() != Some(run.as_str()));
-            let mut s = Store::new(t.store.api.clone());
-            (s.runs, s.models) = (t.store.runs.clone(), Load::Ready(rest));
-            s.best_model(None).unwrap().id.clone()
-        });
-        (first, run, next)
-    };
-    fn play_state(t: &FoloApp, title: &str) -> (Option<String>, Option<String>, Option<String>, bool, usize) => (
-        t.play_model.clone(), t.play_shown_model().map(|m| m.id.clone()),
-        t.play_pred.ready().map(|p| p.model_id.clone()), t.play_pred_pending || t.play_pred_dim, t.toast_count(title),
-    );
-    fn assert_clear_btn(h: &mut AppHarness, prefix: &str, btn: &str, input: fn(&FoloApp) -> Entity<TextInput>) => {
-        h.assert_keys(&[btn]);
-        assert!(h.keys_with(prefix).is_empty());
-        h.activate_enter(btn);
-        assert!(h.text_of(input).is_empty() && h.is_input_focused(input));
-    };
+fn playground_on_best(h: &mut AppHarness) -> (String, String, String) {
+    let (first, run) = h.drive(|t, w, cx| {
+        t.navigate(Route::Playground, w, cx);
+        t.play_dataset_image("ds_3b91", "img_03417", cx);
+        let first = t.play_model.clone().unwrap();
+        let run = t.store.model(&first).unwrap().run_id.clone().unwrap();
+        (first, run)
+    });
+    let next = h.read(|t| {
+        assert_eq!(t.play_pred.ready().map(|p| p.model_id.as_str()), Some(first.as_str()));
+        let mut rest = t.model_list().to_vec();
+        rest.retain(|m| m.run_id.as_deref() != Some(run.as_str()));
+        let mut s = Store::new(t.store.api.clone());
+        (s.runs, s.models) = (t.store.runs.clone(), Load::Ready(rest));
+        s.best_model(None).unwrap().id.clone()
+    });
+    (first, run, next)
+}
+fn play_state(t: &FoloApp, title: &str) -> (Option<String>, Option<String>, Option<String>, bool, usize) {
+    (
+        t.play_model.clone(),
+        t.play_shown_model().map(|m| m.id.clone()),
+        t.play_pred.ready().map(|p| p.model_id.clone()),
+        t.play_pred_pending || t.play_pred_dim,
+        t.toast_count(title),
+    )
+}
+fn assert_clear_btn(h: &mut AppHarness, prefix: &str, btn: &str, input: fn(&FoloApp) -> Entity<TextInput>) {
+    h.assert_keys(&[btn]);
+    assert!(h.keys_with(prefix).is_empty());
+    h.activate_enter(btn);
+    assert!(h.text_of(input).is_empty() && h.is_input_focused(input));
 }
 
 #[test]

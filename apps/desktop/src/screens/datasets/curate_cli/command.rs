@@ -69,12 +69,41 @@ pub struct DatasetCliState {
 }
 
 crate::impl_fns! {
-    pub fn split_image_count(ds: &Dataset, sp: Split) -> u64 => match sp { Split::Train => ds.splits.train, Split::Val => ds.splits.val, Split::Test => ds.splits.test };
-    fn resolve_output_arg(path: &str, suffix: &str, notes: &mut Vec<String>) -> (String, bool) => if let Some(raw_out) = derive_output_dir(path, suffix) { quote_or_placeholder(&raw_out, "<output>", notes) } else { notes.push(format!("Replace <output-{suffix}> with a new or empty output folder path.")); (format!("<output-{suffix}>"), true) };
-    fn cli_source_format(fmt: DatasetFormat) -> Option<&'static str> => match fmt { DatasetFormat::Auto => None, DatasetFormat::Yolo => Some("yolo"), DatasetFormat::Coco => Some("coco") };
-    fn split_cli_value(sp: Split) -> &'static str => match sp { Split::Train => "train", Split::Val => "val", Split::Test => "test" };
     fn push_opt(parts: &mut Vec<String>, flag: &str, val: Option<&str>) => if let Some(v) = val { parts.extend([flag.into(), v.into()]); };
     fn push_flag(parts: &mut Vec<String>, cond: bool, flag: &str) => if cond { parts.push(flag.into()); };
+}
+
+pub fn split_image_count(ds: &Dataset, sp: Split) -> u64 {
+    match sp {
+        Split::Train => ds.splits.train,
+        Split::Val => ds.splits.val,
+        Split::Test => ds.splits.test,
+    }
+}
+
+fn resolve_output_arg(path: &str, suffix: &str, notes: &mut Vec<String>) -> (String, bool) {
+    if let Some(raw_out) = derive_output_dir(path, suffix) {
+        quote_or_placeholder(&raw_out, "<output>", notes)
+    } else {
+        notes.push(format!("Replace <output-{suffix}> with a new or empty output folder path."));
+        (format!("<output-{suffix}>"), true)
+    }
+}
+
+fn cli_source_format(fmt: DatasetFormat) -> Option<&'static str> {
+    match fmt {
+        DatasetFormat::Auto => None,
+        DatasetFormat::Yolo => Some("yolo"),
+        DatasetFormat::Coco => Some("coco"),
+    }
+}
+
+fn split_cli_value(sp: Split) -> &'static str {
+    match sp {
+        Split::Train => "train",
+        Split::Val => "val",
+        Split::Test => "test",
+    }
 }
 
 impl DatasetCliState {

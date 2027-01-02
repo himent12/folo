@@ -21,11 +21,22 @@ pub struct DatasetClassReportRow {
     pub status: &'static str,
 }
 
-crate::impl_fns! {
-    fn severity_str(s: Severity) -> &'static str => match s { Severity::Danger => "danger", Severity::Warning => "warning", Severity::Ok => "ok", Severity::Info => "info" };
-    fn balance_severity_str(s: BalanceSeverity) -> &'static str => match s { BalanceSeverity::SingleOrEmpty => "single_or_empty", BalanceSeverity::Balanced => "balanced", BalanceSeverity::Skewed => "skewed", BalanceSeverity::Severe => "severe" };
-    /// Suggested filename for a dataset health report (`<slug>-health-report.csv` / `.json`).
-    pub fn dataset_report_filename(ds: &Dataset, ext: &str) -> String => format!("{}-health-report.{ext}", slugify(if ds.name.trim().is_empty() { ds.id.as_str() } else { ds.name.as_str() }, 64, "dataset"));
+fn severity_str(s: Severity) -> &'static str {
+    match s {
+        Severity::Danger => "danger",
+        Severity::Warning => "warning",
+        Severity::Ok => "ok",
+        Severity::Info => "info",
+    }
+}
+
+fn balance_severity_str(s: BalanceSeverity) -> &'static str {
+    match s {
+        BalanceSeverity::SingleOrEmpty => "single_or_empty",
+        BalanceSeverity::Balanced => "balanced",
+        BalanceSeverity::Skewed => "skewed",
+        BalanceSeverity::Severe => "severe",
+    }
 }
 
 /// Builds the per-class distribution sorted by `boxes DESC, class_id ASC`.
@@ -49,6 +60,12 @@ pub fn sorted_class_distribution(ds: &Dataset, s: &DatasetStats) -> Vec<DatasetC
         .collect();
     rows.sort_by(|a, b| b.boxes.cmp(&a.boxes).then_with(|| a.class_id.cmp(&b.class_id)));
     rows
+}
+
+/// Suggested filename for a dataset health report (`<slug>-health-report.csv` / `.json`).
+pub fn dataset_report_filename(ds: &Dataset, ext: &str) -> String {
+    let raw = if ds.name.trim().is_empty() { ds.id.as_str() } else { ds.name.as_str() };
+    format!("{}-health-report.{ext}", slugify(raw, 64, "dataset"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,9 +196,26 @@ pub fn build_dataset_health_json(
 }
 
 impl FoloApp {
-    crate::impl_fns! {
-        pub fn export_dataset_health_csv(&mut self, ds_id: &str, cx: &mut Cx<'_>) => self.export_dataset_report(ds_id, "csv", "Exported health report CSV", "CSV report export failed", |ds, s, i| Ok(build_dataset_health_csv(ds, s, i)), cx);
-        pub fn export_dataset_health_json(&mut self, ds_id: &str, cx: &mut Cx<'_>) => self.export_dataset_report(ds_id, "json", "Exported health report JSON", "JSON report export failed", build_dataset_health_json, cx);
+    pub fn export_dataset_health_csv(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
+        self.export_dataset_report(
+            ds_id,
+            "csv",
+            "Exported health report CSV",
+            "CSV report export failed",
+            |ds, s, i| Ok(build_dataset_health_csv(ds, s, i)),
+            cx,
+        );
+    }
+
+    pub fn export_dataset_health_json(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
+        self.export_dataset_report(
+            ds_id,
+            "json",
+            "Exported health report JSON",
+            "JSON report export failed",
+            build_dataset_health_json,
+            cx,
+        );
     }
 
     fn export_dataset_report(

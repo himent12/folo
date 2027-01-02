@@ -114,8 +114,19 @@ impl FoloApp {
         }
     }
 
+    fn retry_list_reset(&mut self, list: List, cx: &mut Cx<'_>) {
+        self.list_tickets.restart(list);
+        match list {
+            List::Models => self.store.probing_model_archs.clear(),
+            List::Runs => self.store.probing_run_archs.clear(),
+            List::Datasets => {}
+        }
+        self.set_list_idle(list);
+        self.ensure_core(cx);
+        cx.notify();
+    }
+
     crate::impl_fns! {
-        fn retry_list_reset(&mut self, list: List, cx: &mut Cx<'_>) => { self.list_tickets.restart(list); match list { List::Models => self.store.probing_model_archs.clear(), List::Runs => self.store.probing_run_archs.clear(), List::Datasets => {} } self.set_list_idle(list); self.ensure_core(cx); cx.notify(); };
         /// Retries a failed model list from scratch.
         pub fn retry_models(&mut self, cx: &mut Cx<'_>) => self.retry_list_reset(List::Models, cx);
         /// Retries a failed dataset list from scratch.
@@ -143,18 +154,6 @@ impl FoloApp {
         /// Queues an off-UI-thread image fetch and decode into `key` (already marked loading).
         pub fn load_cached_image(&mut self, key: ImgKey, call: impl FnOnce(&dyn Backend) -> ApiResult<ImageData> + Send + 'static, cx: &mut Cx<'_>) => { self.store.image_queue.push(key, Box::new(call)); self.start_queued_images(cx); };
         fn step_needs_every_tick(&self, run_id: &str) -> bool => match &self.route { Route::Run(open) => open == run_id, Route::RunCompare => self.run_compare.ids.iter().any(|id| id == run_id), Route::Overview => self.store.live_run().is_some_and(|r| r.id == run_id), _ => false };
-        pub fn ensure_run_data(&mut self, id: &str, cx: &mut Cx<'_>) => { self.probe_run_arch(id, cx); if self.store.run_data.get(id).is_none_or(|l| l.needs_fetch()) { self.store.run_data.insert(id.to_string(), Load::Loading); self.fetch_run_metrics(id, false, cx); } };
-        /// Retries a run's validation samples after a failed load or background refresh.
-        pub fn retry_samples(&mut self, id: &str, cx: &mut Cx<'_>) => { self.store.samples_refresh_error.remove(id); if self.sample_epoch.is_none() && matches!(self.store.samples.get(id), Some(Load::Ready(_))) { self.store.samples_stale.insert(id.to_string()); } else { self.store.samples.remove(id); self.store.samples_stale.remove(id); } self.ensure_samples(id, cx); cx.notify(); };
-        fn refresh_all_lists(&mut self, dedup: bool, cx: &mut Cx<'_>) => { for list in [List::Datasets, List::Models, List::Runs] { let (_, ready, failed) = self.list_state(list); if failed { self.retry_list(list, cx); } else if ready { if dedup { self.refresh_list_if_idle(list, cx) } else { self.fetch_list(list, cx) } } } self.ensure_core(cx); };
-        /// Returns a decoded image if cached, or queues its background fetch.
-        pub fn image(&mut self, dataset: &str, image: &str, kind: ImgKind, cx: &mut Cx<'_>) -> Option<Arc<folo_ui::RenderImage>> => { let key = ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind }; let (thumb, ds, im) = ((kind == ImgKind::Thumb).then_some(320), key.dataset.clone(), key.image.clone()); self.cached_image(key, move |api| api.image(&ds, &im, thumb), cx) };
-        fn load_run_data_again(&mut self, id: &str, cx: &mut Cx<'_>) => if self.store.forget_run_data(id) { self.ensure_run_data(id, cx); };
-        fn end_unseen(&mut self, id: &str, status: RunStatus, cx: &mut Cx<'_>) => { self.stream_lost.remove(id); self.run_ended(id, status, cx); if matches!(self.store.logs.get(id), Some(Load::Ready(_) | Load::Loading)) { self.store.logs.remove(id); self.ensure_logs(id, cx); } self.invalidate_shown_samples(id); };
-        /// The epoch picked for the sample pictures, if this run's page is open.
-        fn picked_epoch(&self, id: &str) -> Option<u32> => self.sample_epoch.filter(|_| matches!(&self.route, Route::Run(r) if r == id));
-        /// Shows the newest sample pictures again if the run went back to before the picked epoch.
-        fn drop_lost_pick(&mut self, id: &str) => if let Some(Load::Ready(data)) = self.store.run_data.get(id) && self.picked_epoch(id).is_some_and(|e| e > data.last_epoch().map_or(0, |e| e.epoch)) { self.sample_epoch = None; self.store.samples.remove(id); self.history_tickets.remove(&(id.to_string(), "samples")); };
     }
 
     pub fn ensure_core(&mut self, cx: &mut Cx<'_>) {
@@ -283,6 +282,14 @@ impl FoloApp {
         );
     }
 
+    pub fn ensure_run_data(&mut self, id: &str, cx: &mut Cx<'_>) {
+        self.probe_run_arch(id, cx);
+        if self.store.run_data.get(id).is_none_or(|l| l.needs_fetch()) {
+            self.store.run_data.insert(id.to_string(), Load::Loading);
+            self.fetch_run_metrics(id, false, cx);
+        }
+    }
+
     pub fn ensure_samples(&mut self, id: &str, cx: &mut Cx<'_>) {
         let stale_failed = self.sample_epoch.is_none()
             && matches!(self.store.samples.get(id), Some(Load::Failed(_)))
@@ -332,6 +339,19 @@ impl FoloApp {
         );
     }
 
+    /// Retries a run's validation samples after a failed load or background refresh.
+    pub fn retry_samples(&mut self, id: &str, cx: &mut Cx<'_>) {
+        self.store.samples_refresh_error.remove(id);
+        if self.sample_epoch.is_none() && matches!(self.store.samples.get(id), Some(Load::Ready(_))) {
+            self.store.samples_stale.insert(id.to_string());
+        } else {
+            self.store.samples.remove(id);
+            self.store.samples_stale.remove(id);
+        }
+        self.ensure_samples(id, cx);
+        cx.notify();
+    }
+
     pub fn ensure_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.store.logs.get(id).is_none_or(|l| l.needs_fetch()) {
             return;
@@ -370,6 +390,18 @@ impl FoloApp {
                 }
             },
         );
+    }
+
+    fn refresh_all_lists(&mut self, dedup: bool, cx: &mut Cx<'_>) {
+        for list in [List::Datasets, List::Models, List::Runs] {
+            let (_, ready, failed) = self.list_state(list);
+            if failed {
+                self.retry_list(list, cx);
+            } else if ready {
+                if dedup { self.refresh_list_if_idle(list, cx) } else { self.fetch_list(list, cx) }
+            }
+        }
+        self.ensure_core(cx);
     }
 
     /// Handles a terminal status on a run's stream: toasts, refreshes runs/models, reloads full history.
@@ -422,6 +454,20 @@ impl FoloApp {
             self.load_cached_image(key, call, cx);
         }
         None
+    }
+
+    /// Returns a decoded image if cached, or queues its background fetch.
+    pub fn image(
+        &mut self,
+        dataset: &str,
+        image: &str,
+        kind: ImgKind,
+        cx: &mut Cx<'_>,
+    ) -> Option<Arc<folo_ui::RenderImage>> {
+        let key = ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind };
+        let (thumb, ds, im) =
+            ((kind == ImgKind::Thumb).then_some(320), key.dataset.clone(), key.image.clone());
+        self.cached_image(key, move |api| api.image(&ds, &im, thumb), cx)
     }
 
     fn start_queued_images(&mut self, cx: &mut Cx<'_>) {
@@ -553,6 +599,12 @@ impl FoloApp {
         .detach();
     }
 
+    fn load_run_data_again(&mut self, id: &str, cx: &mut Cx<'_>) {
+        if self.store.forget_run_data(id) {
+            self.ensure_run_data(id, cx);
+        }
+    }
+
     /// Drains buffered run events into the store; returns `true` if visible UI state changed.
     pub(crate) fn drain_streams(&mut self, cx: &mut Cx<'_>) -> bool {
         let (mut changed, mut ended, mut finished) = (false, Vec::new(), Vec::new());
@@ -619,6 +671,32 @@ impl FoloApp {
             self.end_unseen(&id, status, cx);
         }
         changed
+    }
+
+    fn end_unseen(&mut self, id: &str, status: RunStatus, cx: &mut Cx<'_>) {
+        self.stream_lost.remove(id);
+        self.run_ended(id, status, cx);
+        if matches!(self.store.logs.get(id), Some(Load::Ready(_) | Load::Loading)) {
+            self.store.logs.remove(id);
+            self.ensure_logs(id, cx);
+        }
+        self.invalidate_shown_samples(id);
+    }
+
+    /// The epoch picked for the sample pictures, if this run's page is open.
+    fn picked_epoch(&self, id: &str) -> Option<u32> {
+        self.sample_epoch.filter(|_| matches!(&self.route, Route::Run(r) if r == id))
+    }
+
+    /// Shows the newest sample pictures again if the run went back to before the picked epoch.
+    fn drop_lost_pick(&mut self, id: &str) {
+        let Some(Load::Ready(data)) = self.store.run_data.get(id) else { return };
+        let last = data.last_epoch().map_or(0, |e| e.epoch);
+        if self.picked_epoch(id).is_some_and(|e| e > last) {
+            self.sample_epoch = None;
+            self.store.samples.remove(id);
+            self.history_tickets.remove(&(id.to_string(), "samples"));
+        }
     }
 
     /// Loads the sample pictures again: their epoch may have been trained anew. Only the newest stay until then.
