@@ -16,8 +16,8 @@ use crate::errors::Error;
 use crate::proxy::HttpStore;
 use crate::server::FoloMcp;
 use crate::test_support::{
-    LoopbackServer, assert_fields, call_code as code, call_err as err, call_ok as ok, call_raw, json_merge,
-    proxy_mcp_features, proxy_mcp_with, real_mcp, write_rgb,
+    LoopbackServer, assert_fields, assert_hint, call_code as code, call_err as err, call_ok as ok, call_raw,
+    expect_code, json_merge, proxy_mcp_features, proxy_mcp_with, real_mcp, str_field, write_rgb,
 };
 
 struct Scripted {
@@ -67,16 +67,12 @@ impl Agent for Scripted {
         };
         let images: Vec<Value> =
             (1..=req.images.len()).map(|i| json!({ "image": i, "boxes": [b] })).collect();
-        let usage = if agy {
-            LabelUsage {
-                calls: 1,
-                input_tokens: 600,
-                cached_input_tokens: 120,
-                output_tokens: 40,
-                cost_usd: None,
-            }
-        } else {
-            LabelUsage { calls: 1, input_tokens: 600, output_tokens: 20, ..LabelUsage::default() }
+        let usage = LabelUsage {
+            calls: 1,
+            input_tokens: 600,
+            cached_input_tokens: if agy { 120 } else { 0 },
+            output_tokens: if agy { 40 } else { 20 },
+            ..LabelUsage::default()
         };
         Ok(AgentReply { text: json!({ "images": images }).to_string(), usage })
     }
@@ -119,16 +115,13 @@ fn j(job: &str, extra: Value) -> Value {
     json_merge(json!({ "job_id": job }), extra)
 }
 async fn create_job(s: &FoloMcp, name: &str, classes: &[&str], paths: &[&str]) -> String {
-    ok(s, "create_label_job", json!({ "name": name, "classes": classes, "paths": paths })).await["job_id"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    str_field(
+        &ok(s, "create_label_job", json!({ "name": name, "classes": classes, "paths": paths })).await,
+        "job_id",
+    )
 }
 async fn revision(s: &FoloMcp, job: &str, image_id: &str) -> String {
-    ok(s, "view_label_image", j(job, json!({ "image_id": image_id }))).await["image"]["revision"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    str_field(&ok(s, "view_label_image", j(job, json!({ "image_id": image_id }))).await["image"], "revision")
 }
 async fn wait_idle(s: &FoloMcp, job: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -150,17 +143,20 @@ async fn flow(s: &FoloMcp, folder: &Path) {
         json!({ "name": "street", "classes": ["car", "person"], "paths": [folder] }),
     )
     .await;
-    let job = made["job_id"].as_str().unwrap().to_string();
+    let job = str_field(&made, "job_id");
     assert_fields(&made, json!({ "images": 5, "added": 5, "skipped": 0 }));
     let again = ok(s, "create_label_job", j(&job, json!({ "paths": [folder] }))).await;
     assert_eq!(
         (&again["added"], &again["skipped"], again["skipped_first"].as_array().unwrap().len()),
         (&json!(0), &json!(5), 5)
     );
-    assert_eq!(
-        code(s, "create_label_job", j(&job, json!({ "name": "x", "paths": [folder] }))).await,
-        "invalid_arguments"
-    );
+    expect_code(
+        s,
+        "create_label_job",
+        j(&job, json!({ "name": "x", "paths": [folder] })),
+        "invalid_arguments",
+    )
+    .await;
 
     assert_eq!(
         ok(s, "start_labeling", j(&job, json!({ "agent": "claude", "image_ids": ["1", "2"] }))).await,
@@ -179,7 +175,8 @@ async fn flow(s: &FoloMcp, folder: &Path) {
             && st["log"].as_array().unwrap().len() <= 5
     );
     let e = err(s, "start_labeling", j(&job, json!({ "agent": "claude" }))).await;
-    assert!(e.body.code == "invalid_arguments" && e.body.hint.as_deref().unwrap().contains("scope: \"all\""));
+    assert_eq!(e.body.code, "invalid_arguments");
+    assert_hint(&e, &["scope: \"all\""]);
 
     let p = ok(s, "list_label_images", j(&job, json!({ "reviewed": false, "limit": 2 }))).await;
     assert_eq!(
@@ -196,7 +193,7 @@ async fn flow(s: &FoloMcp, folder: &Path) {
     let (v, text, blocks) = call(s, "view_label_image", json!({ "job_id": job })).await.unwrap();
     assert_fields(&v, json!({ "to_review": 5, "classes": ["car", "person"] }));
     assert_fields(&v["image"], json!({ "id": "1", "size": [64, 48], "num_boxes": 1 }));
-    let rev = v["image"]["revision"].as_str().unwrap().to_string();
+    let rev = str_field(&v["image"], "revision");
     assert_eq!(p["items"][0]["revision"].as_str().unwrap().split('-').next(), Some("1"));
     for want in ["View 64x48 px", "1 car 16,5,48,29", "Classes: 0 car, 1 person", rev.as_str()] {
         assert!(text.contains(want), "{want}: {text}");
@@ -225,22 +222,16 @@ async fn flow(s: &FoloMcp, folder: &Path) {
         }),
     );
     assert_eq!(code(s, "set_label_boxes", edit).await, "label_boxes_changed");
-    let rev = fixed["revision"].as_str().unwrap().to_string();
+    let rev = str_field(&fixed, "revision");
     assert_ne!(rev, revision(s, &job, "2").await);
 
     let shown = ok(s, "view_label_image", img1(json!({}))).await;
-    assert_eq!(
-        ok(
-            s,
-            "set_label_boxes",
-            img1(json!({ "expect": rev, "size": shown["image"]["size"], "boxes": shown["image"]["boxes"] }))
-        )
-        .await["revision"],
-        rev
-    );
+    let same =
+        img1(json!({ "expect": rev, "size": shown["image"]["size"], "boxes": shown["image"]["boxes"] }));
+    assert_eq!(ok(s, "set_label_boxes", same).await["revision"], rev);
     let fixed = ok(s, "set_label_boxes", img1(json!({ "expect": rev, "remove": [2] }))).await;
     assert_eq!(fixed["boxes"], json!([[1, 16, 5, 48, 29]]));
-    let rev = fixed["revision"].as_str().unwrap().to_string();
+    let rev = str_field(&fixed, "revision");
     for bad in [
         json!({}),
         json!({ "boxes": [], "remove": [1], "expect": rev }),
@@ -314,19 +305,11 @@ async fn flow(s: &FoloMcp, folder: &Path) {
         (&ds["train"], &ds["val"], &ok(s, "list_label_jobs", json!({})).await["items"][0]["dataset_id"]),
         (&json!(4), &json!(1), &ds["dataset_id"])
     );
-    assert!(
-        err(s, "stop_labeling", json!({ "job_id": job })).await.body.hint.unwrap().contains("label_status")
-    );
-    assert!(
-        err(s, "label_status", json!({ "job_id": "lb_nope" }))
-            .await
-            .body
-            .hint
-            .unwrap()
-            .contains("list_label_jobs")
-    );
-    assert_eq!(code(s, "view_label_image", j(&job, json!({ "size": 99 }))).await, "invalid_arguments");
-    assert_eq!(code(s, "view_label_image", j(&job, json!({ "from": 0 }))).await, "invalid_arguments");
+    assert_hint(&err(s, "stop_labeling", json!({ "job_id": job })).await, &["label_status"]);
+    assert_hint(&err(s, "label_status", json!({ "job_id": "lb_nope" })).await, &["list_label_jobs"]);
+    for bad in [json!({ "size": 99 }), json!({ "from": 0 })] {
+        expect_code(s, "view_label_image", j(&job, bad), "invalid_arguments").await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -360,7 +343,7 @@ async fn labeling_through_a_server() {
 
     // Legacy server fallback (without image filters or revisions).
     let o = proxy_mcp_features(&srv.url, &client, false, &[]);
-    let job = ok(&s, "list_label_jobs", json!({})).await["items"][0]["id"].as_str().unwrap().to_string();
+    let job = str_field(&ok(&s, "list_label_jobs", json!({})).await["items"][0], "id");
     for (tool, args) in [
         ("label_status", j(&job, json!({ "log_lines": 0 }))),
         ("list_label_images", j(&job, json!({ "status": "labeled", "reviewed": true, "limit": 2 }))),
@@ -402,20 +385,16 @@ async fn labeling_through_a_server() {
         assert_eq!(code(&c, tool, args).await, "not_supported", "{tool}");
     }
     assert_eq!(ok(&c, "create_label_job", json!({ "name": "later", "classes": ["car"] })).await["images"], 0);
-    assert!(
-        err(&s, "create_label_job", json!({ "name": "x", "classes": ["car"], "paths": [r"\photos"] }))
-            .await
-            .body
-            .message
-            .contains("drive")
-    );
-    assert!(
-        err(&s, "start_labeling", j(&job, json!({ "agent": "claude", "scope": "all", "fast": true })))
-            .await
-            .body
-            .message
-            .contains("no Fast tier")
-    );
+    for (tool, args, want) in [
+        ("create_label_job", json!({ "name": "x", "classes": ["car"], "paths": [r"\photos"] }), "drive"),
+        (
+            "start_labeling",
+            j(&job, json!({ "agent": "claude", "scope": "all", "fast": true })),
+            "no Fast tier",
+        ),
+    ] {
+        assert!(err(&s, tool, args).await.body.message.contains(want), "{tool}");
+    }
     assert_eq!(ok(&c, "label_status", json!({ "job_id": job })).await["reviewed"], 5);
     srv.shutdown().await;
     store.shutdown();
@@ -499,7 +478,7 @@ async fn confine_edge_cases_and_antigravity_agent() {
     }
     let made =
         ok(&s, "create_label_job", json!({ "name": "in", "classes": ["car"], "paths": ["photos"] })).await;
-    let inside = made["job_id"].as_str().unwrap().to_string();
+    let inside = str_field(&made, "job_id");
     assert_eq!(
         (&made["images"], &ok(&s, "list_label_jobs", json!({})).await["total"]),
         (&json!(5), &json!(1))
@@ -542,38 +521,31 @@ async fn confine_edge_cases_and_antigravity_agent() {
         }
     }
     let (t_img, t_rev) = tall.unwrap();
-    assert_eq!(
-        code(
-            &open,
-            "set_label_boxes",
-            j(&job, json!({ "image_id": t_img, "expect": t_rev, "size": [7, 256], "remove": [1] }))
-        )
-        .await,
-        "invalid_arguments"
-    );
+    let bad_sz = j(&job, json!({ "image_id": t_img, "expect": t_rev, "size": [7, 256], "remove": [1] }));
+    expect_code(&open, "set_label_boxes", bad_sz, "invalid_arguments").await;
 
-    let missing = folo_api::json::path(home.join("nope"));
+    let (missing, photos_p) =
+        (folo_api::json::path(home.join("nope")), folo_api::json::path(data.join("photos")));
     let before_jobs = ok(&open, "list_label_jobs", json!({})).await["total"].as_u64().unwrap();
-    assert_eq!(
-        code(&open, "create_label_job", json!({ "name": "x", "classes": ["car"], "paths": [missing] })).await,
-        "path_not_found"
-    );
+    expect_code(
+        &open,
+        "create_label_job",
+        json!({ "name": "x", "classes": ["car"], "paths": [missing] }),
+        "path_not_found",
+    )
+    .await;
     assert_eq!(ok(&open, "list_label_jobs", json!({})).await["total"], before_jobs);
-    let e = err(&open, "create_label_job", json!({ "name": "x", "classes": ["car"], "paths": [folo_api::json::path(data.join("photos")), missing] })).await;
-    assert!(
-        e.body.code == "path_not_found"
-            && e.body.hint.as_deref().unwrap().contains("create_label_job with job_id")
-            && !e.body.hint.unwrap().contains("  ")
-    );
-    assert_eq!(
-        code(
-            &open,
-            "create_label_job",
-            json!({ "name": "x", "paths": [folo_api::json::path(data.join("photos"))] })
-        )
-        .await,
-        "invalid_arguments"
-    );
+    let e = err(
+        &open,
+        "create_label_job",
+        json!({ "name": "x", "classes": ["car"], "paths": [photos_p, missing] }),
+    )
+    .await;
+    assert_eq!(e.body.code, "path_not_found");
+    assert_hint(&e, &["create_label_job with job_id"]);
+    assert!(!e.body.hint.unwrap().contains("  "));
+    expect_code(&open, "create_label_job", json!({ "name": "x", "paths": [photos_p] }), "invalid_arguments")
+        .await;
     let too_many: Vec<String> = (0..101).map(|i| format!("img_{i}.png")).collect();
     for args in [
         json!({ "name": "big", "classes": ["car"], "paths": too_many }),

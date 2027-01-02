@@ -22,18 +22,18 @@ use crate::test_support::{
 fn old_proxy() -> HttpStore {
     HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![])
 }
+fn store_at(srv: &MockApi) -> HttpStore {
+    HttpStore::new(&srv.server.url, None)
+}
+fn gate_pair() -> (mpsc::Sender<()>, mpsc::Receiver<()>, mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>) {
+    let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
+    (etx, erx, rtx, Mutex::new(rrx))
+}
 fn onnx(o: OnnxSwitches) -> ExportSpec {
     ExportSpec { format: ExportFormat::Onnx, onnx: o }
 }
 fn val_req() -> ValRequest {
-    ValRequest {
-        model_id: "m1".into(),
-        dataset_id: "ds1".into(),
-        split: Split::Val,
-        imgsz: None,
-        conf: 0.001,
-        iou: 0.7,
-    }
+    serde_json::from_value(json!({ "model_id": "m1", "dataset_id": "ds1" })).unwrap()
 }
 fn pred_input() -> PredictInput {
     PredictInput {
@@ -69,7 +69,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         }
         other => panic!("unexpected: {other}"),
     });
-    let (s, dl) = (HttpStore::new(&srv.server.url, None), Instant::now() + Duration::from_secs(5));
+    let (s, dl) = (store_at(&srv), Instant::now() + Duration::from_secs(5));
     assert!(
         s.is_mock()
             && s.has_feature(FEATURE_EXPORT_ONNX_SWITCHES).unwrap()
@@ -89,7 +89,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         "GET /api/system" => ("200 OK", system_json(&[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other}"),
     });
-    let ls = HttpStore::new(&legacy.server.url, None);
+    let ls = store_at(&legacy);
     assert!(ls.has_feature(FEATURE_VISION_BENCH).unwrap() && !ls.is_mock());
     assert_not_impl(
         &ls.export_model("m1", onnx(OnnxSwitches { decode: true, ..Default::default() })).unwrap_err(),
@@ -102,13 +102,12 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other:?}"),
     });
-    let fs = HttpStore::new(&flaky.server.url, None);
+    let fs = store_at(&flaky);
     assert!(!fs.is_mock() && fs.is_mock() && fs.has_feature(FEATURE_VISION_BENCH).unwrap());
     assert_eq!(flaky.requests(), ["GET /api/health", "GET /api/health"]);
 
     // Concurrent legacy checks probe `/api/system` only once.
-    let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
-    let rrx = Mutex::new(rrx);
+    let (etx, erx, rtx, rrx) = gate_pair();
     let conc = MockApi::start(move |req, _| match req {
         "GET /api/health" => ("200 OK", health_json(false, &[])),
         "GET /api/system" => {
@@ -117,7 +116,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         }
         other => panic!("unexpected: {other}"),
     });
-    let cs = Arc::new(HttpStore::new(&conc.server.url, None));
+    let cs = Arc::new(store_at(&conc));
     let (p, c) = (Arc::clone(&cs), cs.until(Instant::now() + Duration::from_secs(5)));
     let t1 = std::thread::spawn(move || p.has_feature(FEATURE_VISION_BENCH).unwrap());
     erx.recv().unwrap();
@@ -130,8 +129,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
     assert_eq!(conc.requests(), ["GET /api/health", "GET /api/system"]);
 
     // In-flight probe does not repopulate after `clear_probe_cache`.
-    let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
-    let rrx = Mutex::new(rrx);
+    let (etx, erx, rtx, rrx) = gate_pair();
     let race = MockApi::start(move |req, idx| match (req, idx) {
         ("GET /api/health", 0) => {
             let _ = (etx.send(()), rrx.lock().unwrap().recv());
@@ -140,7 +138,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other:?}"),
     });
-    let gs = Arc::new(HttpStore::new(&race.server.url, None));
+    let gs = Arc::new(store_at(&race));
     let gp = Arc::clone(&gs);
     let t = std::thread::spawn(move || gp.has_feature("stale_feature").unwrap());
     erx.recv().unwrap();
@@ -283,10 +281,10 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
             "POST /api/runs" => {
                 let v: Value = serde_json::from_str(body).unwrap();
                 saw_c.store(if expect_null { v.get("max_preempt_retries") == Some(&Value::Null) } else { v.get("max_preempt_retries").is_some() }, Ordering::SeqCst);
-                Reply::json("200 OK", run_json("run_c1", "queued", cfg_c.clone(), None))
+                Reply::ok(run_json("run_c1", "queued", cfg_c.clone(), None))
             }
-            "GET /api/runs/run_c1" => Reply::json("200 OK", run_json("run_c1", "running", cfg_c.clone(), Some(("cloud_preemption", json!({ "retries": 1, "max_retries": 5, "recovering": true, "preempted_instances": ["ci_old1"] }))))),
-            "GET /api/system" => Reply::json("200 OK", json!({ "cpu": { "name": "T", "threads": 8, "util": 0.1 }, "memory": { "used_bytes": 1, "total_bytes": 2 }, "gpus": [], "data_dir": "/tmp/folo", "features": [FEATURE_CLOUD_SPOT_RESUME], "capabilities": null, "gpu_pool": null, "cpu_simd": { "avx2": true, "avx_vnni": true, "avx512_vnni": true, "neon": false, "int8_fast": true, "int8_kernel": "AVX-512 VNNI (512-bit)" } }).to_string()),
+            "GET /api/runs/run_c1" => Reply::ok(run_json("run_c1", "running", cfg_c.clone(), Some(("cloud_preemption", json!({ "retries": 1, "max_retries": 5, "recovering": true, "preempted_instances": ["ci_old1"] }))))),
+            "GET /api/system" => Reply::ok(json!({ "cpu": { "name": "T", "threads": 8, "util": 0.1 }, "memory": { "used_bytes": 1, "total_bytes": 2 }, "gpus": [], "data_dir": "/tmp/folo", "features": [FEATURE_CLOUD_SPOT_RESUME], "capabilities": null, "gpu_pool": null, "cpu_simd": { "avx2": true, "avx_vnni": true, "avx512_vnni": true, "neon": false, "int8_fast": true, "int8_kernel": "AVX-512 VNNI (512-bit)" } }).to_string()),
             other => panic!("unexpected: {other}"),
         }
         });
@@ -437,17 +435,13 @@ fn legacy_predict_and_val_forward_without_capability_probe() {
     let seen_bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let seen_c = Arc::clone(&seen_bodies);
     let srv = MockApi::raw(move |req, body, _| match req {
-        "POST /api/predict" => {
+        "POST /api/predict" | "POST /api/val" => {
             seen_c.lock().unwrap().push((req.into(), serde_json::from_str(body).unwrap()));
-            Reply::json("200 OK", pred_resp.clone())
-        }
-        "POST /api/val" => {
-            seen_c.lock().unwrap().push((req.into(), serde_json::from_str(body).unwrap()));
-            Reply::json("200 OK", val_resp.clone())
+            Reply::ok(if req == "POST /api/predict" { pred_resp.clone() } else { val_resp.clone() })
         }
         other => panic!("legacy proxy call unexpectedly hit {other}"),
     });
-    let (s, vr) = (HttpStore::new(&srv.server.url, None), val_req());
+    let (s, vr) = (store_at(&srv), val_req());
 
     // Omitted preset + omitted iou: sparse body (no `iou` key) and NO `/api/health` or `/api/system` probe.
     s.predict_with_spec(pred_input(), InferenceSpec::default()).unwrap();
@@ -493,13 +487,13 @@ fn folo2_cloud_train_list_models_v2_metadata_and_estimate_resource() {
     });
     let m_v2_list = m_v2.clone();
     let srv = MockApi::raw(move |req, body, _| match req {
-        "GET /api/health" => Reply::json(
-            "200 OK",
-            health_json(false, &[FEATURE_FOLO2_ARCH, folo_api::FEATURE_CLOUD, folo_api::FEATURE_COLAB_SWARM]),
-        ),
-        "GET /api/datasets/ds_1" => Reply::json("200 OK", dataset_json("ds_1")),
-        "GET /api/models" => Reply::json("200 OK", json!({ "models": [m_v2_list] }).to_string()),
-        "GET /api/models/folo-s" => Reply::json("200 OK", m_v2.to_string()).header("x-folo-arch: folo2-s"),
+        "GET /api/health" => Reply::ok(health_json(
+            false,
+            &[FEATURE_FOLO2_ARCH, folo_api::FEATURE_CLOUD, folo_api::FEATURE_COLAB_SWARM],
+        )),
+        "GET /api/datasets/ds_1" => Reply::ok(dataset_json("ds_1")),
+        "GET /api/models" => Reply::ok(json!({ "models": [m_v2_list] }).to_string()),
+        "GET /api/models/folo-s" => Reply::ok(m_v2.to_string()).header("x-folo-arch: folo2-s"),
         "POST /api/runs" => {
             let v: Value = serde_json::from_str(body).unwrap();
             runs_c.lock().unwrap().push(v.clone());
@@ -514,21 +508,16 @@ fn folo2_cloud_train_list_models_v2_metadata_and_estimate_resource() {
             )
         }
         "POST /api/runs/estimate" => {
-            let v: Value = serde_json::from_str(body).unwrap();
-            est_c.lock().unwrap().push(v);
-            Reply::json(
-                "200 OK",
+            est_c.lock().unwrap().push(serde_json::from_str(body).unwrap());
+            Reply::ok(
                 json!({
-                    "device": "cpu", "device_name": "CPU",
-                    "train_images": 10, "val_images": 2, "batches_per_epoch": 5, "epochs": 1,
-                    "phases": [], "val_imgs_per_s": 10.0, "startup_s": 0.1,
-                    "est_epoch_s": 1.0, "est_total_s": 1.1,
-                    "est_total_s_low": 0.8, "est_total_s_high": 1.4,
-                    "source": "reference", "confidence": "low",
-                    "basis": {
-                        "source": "reference", "arch": "folo-s", "imgsz": 640, "batch": 16, "amp": false,
-                        "measured_on": "CPU", "samples": 0, "updated": null, "exact": false, "note": "ref"
-                    },
+                    "device": "cpu", "device_name": "CPU", "train_images": 10, "val_images": 2,
+                    "batches_per_epoch": 5, "epochs": 1, "phases": [], "val_imgs_per_s": 10.0,
+                    "startup_s": 0.1, "est_epoch_s": 1.0, "est_total_s": 1.1, "est_total_s_low": 0.8,
+                    "est_total_s_high": 1.4, "source": "reference", "confidence": "low",
+                    "basis": { "source": "reference", "arch": "folo-s", "imgsz": 640, "batch": 16,
+                               "amp": false, "measured_on": "CPU", "samples": 0, "updated": null,
+                               "exact": false, "note": "ref" },
                     "val_source": "reference", "est_peak_vram_bytes": null, "vram_source": null
                 })
                 .to_string(),

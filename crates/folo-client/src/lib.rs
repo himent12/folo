@@ -253,12 +253,13 @@ pub fn check_base_url(url: &str) -> std::result::Result<(), String> {
 
 /// Percent-encodes one path segment or query value.
 pub fn encode(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -442,11 +443,11 @@ impl Client {
     pub(crate) fn check_response(
         &self,
         res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
-    ) -> Result<(HeaderMap, ureq::Body)> {
+    ) -> Result<(StatusCode, HeaderMap, ureq::Body)> {
         let res = res.map_err(|e| self.transport_error(e))?;
         let (status, headers) = (res.status(), res.headers().clone());
         if status.is_success() {
-            Ok((headers, res.into_body()))
+            Ok((status, headers, res.into_body()))
         } else {
             Err(self.failure(status, &read_error_body(res.into_body())))
         }
@@ -456,7 +457,7 @@ impl Client {
         &self,
         res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<(HeaderMap, Vec<u8>)> {
-        let (headers, body) = self.check_response(res)?;
+        let (_, headers, body) = self.check_response(res)?;
         let body = body.into_with_config().limit(MAX_BODY).reader();
         let bytes =
             read_body(&headers, body, u64::MAX).map_err(|e| self.unreachable(ureq::Error::from(e)))?;
@@ -522,7 +523,7 @@ impl Client {
     /// without buffering the entire oversized response into memory.
     pub fn get_bytes_limited(&self, path: &str, max_bytes: u64) -> Result<(HeaderMap, Vec<u8>)> {
         self.check_deadline()?;
-        let (headers, body) = self.check_response(self.auth(self.agent.get(self.url(path))).call())?;
+        let (_, headers, body) = self.check_response(self.auth(self.agent.get(self.url(path))).call())?;
         let too_large = || {
             Self::make_error(
                 Some(StatusCode::PAYLOAD_TOO_LARGE),
@@ -632,11 +633,7 @@ impl Client {
         if let Some(etag) = etag {
             req = req.header(IF_MATCH, etag);
         }
-        let res = req.call().map_err(|e| StreamError::Http(self.transport_error(e)))?;
-        let (status, headers) = (res.status(), res.headers().clone());
-        if !status.is_success() {
-            return Err(StreamError::Http(self.failure(status, &read_error_body(res.into_body()))));
-        }
+        let (status, headers, body) = self.check_response(req.call()).map_err(StreamError::Http)?;
         let etag = header_str(&headers, ETAG).unwrap_or_default().to_string();
         let declared = self.range_bounds(status, &headers, range.start).map_err(StreamError::Http)?;
         let is_partial = status == StatusCode::PARTIAL_CONTENT;
@@ -651,7 +648,7 @@ impl Client {
             return Err(too_large());
         }
 
-        let mut reader = res.into_body().into_reader();
+        let mut reader = body.into_reader();
         let mut buf = vec![0u8; STREAM_CHUNK];
         let mut written = 0u64;
         loop {

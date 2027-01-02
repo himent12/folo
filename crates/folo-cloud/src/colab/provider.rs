@@ -63,16 +63,7 @@ impl Provider for Colab {
         let (creds, quota_project) = self.parse_connection(values)?;
         let base_url = checked_worker_base_url(values)?;
         let token = self.token(&creds)?;
-        let headers = quota_headers(quota_project.as_deref());
-        let reply = self.api.get_with_headers(
-            &format!("{}/v1beta/subscription", self.api_base),
-            &token,
-            &headers,
-            &creds.secrets(),
-        )?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
+        let reply = self.get_ok("/v1beta/subscription", &token, &creds, quota_project.as_deref())?;
         let sub: Subscription = reply.json()?;
         let label = match sub.tier.as_str() {
             "SUBSCRIPTION_TIER_PRO_PLUS" => "Colab Pro+ / AI Ultra".into(),
@@ -193,17 +184,8 @@ impl Provider for Colab {
     fn find(&self, values: &Values, name: &str) -> Result<Vec<String>> {
         let (creds, quota_project) = self.parse_connection(values)?;
         let token = self.token(&creds)?;
-        let headers = quota_headers(quota_project.as_deref());
-        let reply = self.api.get_with_headers(
-            &format!("{}/v1beta/runtimes", self.api_base),
-            &token,
-            &headers,
-            &creds.secrets(),
-        )?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
-        let list: ListRuntimesResponse = reply.json()?;
+        let list: ListRuntimesResponse =
+            self.get_ok("/v1beta/runtimes", &token, &creds, quota_project.as_deref())?.json()?;
         let want_id = runtime_id_of(name);
         let want_name = format!("runtimes/{want_id}");
         let mut out = Vec::new();
@@ -335,47 +317,35 @@ impl Colab {
                 return Err(err);
             }
         };
+        let fail =
+            |id: &str, err| self.cleanup_after_bootstrap_failure(&creds, quota_project.as_deref(), id, err);
         let created_id = runtime.name.strip_prefix("runtimes/").unwrap_or(&runtime_id).to_string();
         if let Err(err) = check_runtime_id(&created_id) {
-            return Err(self.cleanup_after_bootstrap_failure(
-                &creds,
-                quota_project.as_deref(),
-                &runtime_id,
-                err,
-            ));
+            return Err(fail(&runtime_id, err));
         }
 
         let fresh_token = self.token(&creds).unwrap_or(token);
-        let conn = match runtime.connection_info {
-            Some(c) if !c.url.is_empty() && !c.token.is_empty() => c,
-            _ => match self
-                .get_runtime(&fresh_token, &creds, quota_project.as_deref(), &created_id)
-                .ok()
-                .flatten()
-                .and_then(|r| r.connection_info)
-                .filter(|c| !c.url.is_empty() && !c.token.is_empty())
-            {
-                Some(c) => c,
-                None => {
-                    return Err(self.cleanup_after_bootstrap_failure(
-                        &creds,
-                        quota_project.as_deref(),
-                        &created_id,
-                        Error::new(
-                            ErrorKind::Unavailable,
-                            "Google Colab created a runtime without connectionInfo",
-                        ),
-                    ));
-                }
-            },
-        };
+        let conn = runtime
+            .connection_info
+            .filter(|c| !c.url.is_empty() && !c.token.is_empty())
+            .or_else(|| {
+                self.get_runtime(&fresh_token, &creds, quota_project.as_deref(), &created_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.connection_info)
+                    .filter(|c| !c.url.is_empty() && !c.token.is_empty())
+            })
+            .ok_or_else(|| {
+                fail(
+                    &created_id,
+                    Error::new(
+                        ErrorKind::Unavailable,
+                        "Google Colab created a runtime without connectionInfo",
+                    ),
+                )
+            })?;
         if let Err(err) = self.bootstrap_runtime(&conn, &spec.token, &script, cancelled) {
-            return Err(self.cleanup_after_bootstrap_failure(
-                &creds,
-                quota_project.as_deref(),
-                &created_id,
-                err,
-            ));
+            return Err(fail(&created_id, err));
         }
         Ok(created_id)
     }
@@ -444,7 +414,6 @@ impl Colab {
         mut op: Operation,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Runtime> {
-        let headers = quota_headers(quota_project);
         let mut last_token = initial_token.to_string();
         for _ in 0..MAX_OP_POLLS {
             check_pending(cancelled)?;
@@ -511,12 +480,9 @@ impl Colab {
                     "Google Colab returned an invalid operation path",
                 ));
             }
-            let url = format!("{}/v1/{op_path}", self.api_base);
-            let reply = self.api.get_with_headers(&url, &last_token, &headers, &creds.secrets())?;
-            if !reply.is_success() {
-                let err = self.failure(&reply, creds);
-                return Err(Error::new(ErrorKind::Unavailable, err.message));
-            }
+            let reply = self
+                .get_ok(&format!("/v1/{op_path}"), &last_token, creds, quota_project)
+                .map_err(|err| Error::new(ErrorKind::Unavailable, err.message))?;
             op = reply.json()?;
         }
         Err(Error::new(ErrorKind::Unavailable, "Google Colab runtime creation timed out"))

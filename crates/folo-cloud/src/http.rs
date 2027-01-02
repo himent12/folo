@@ -110,9 +110,8 @@ impl Api {
     }
 
     pub fn get(&self, url: &str, key: &str) -> Result<Reply> {
-        self.call(Method::GET, url, key, &[], None, &[])
+        self.get_with_headers(url, key, &[], &[])
     }
-
     pub fn get_with_headers(
         &self,
         url: &str,
@@ -122,11 +121,9 @@ impl Api {
     ) -> Result<Reply> {
         self.call(Method::GET, url, key, headers, None, secrets)
     }
-
     pub fn post<B: Serialize + ?Sized>(&self, url: &str, key: &str, body: &B) -> Result<Reply> {
         self.json_call(Method::POST, url, key, &[], body, &[])
     }
-
     pub fn post_with_secrets<B: Serialize + ?Sized>(
         &self,
         url: &str,
@@ -136,7 +133,6 @@ impl Api {
     ) -> Result<Reply> {
         self.json_call(Method::POST, url, key, &[], body, secrets)
     }
-
     pub fn post_with_headers<B: Serialize + ?Sized>(
         &self,
         url: &str,
@@ -147,7 +143,6 @@ impl Api {
     ) -> Result<Reply> {
         self.json_call(Method::POST, url, key, headers, body, secrets)
     }
-
     pub fn put_with_headers<B: Serialize + ?Sized>(
         &self,
         url: &str,
@@ -158,7 +153,6 @@ impl Api {
     ) -> Result<Reply> {
         self.json_call(Method::PUT, url, key, headers, body, secrets)
     }
-
     pub fn post_form(&self, url: &str, form_body: &str, secrets: &[&str]) -> Result<Reply> {
         self.call(
             Method::POST,
@@ -169,11 +163,9 @@ impl Api {
             secrets,
         )
     }
-
     pub fn delete(&self, url: &str, key: &str) -> Result<Reply> {
-        self.call(Method::DELETE, url, key, &[], None, &[])
+        self.delete_with_headers(url, key, &[], &[])
     }
-
     pub fn delete_with_headers(
         &self,
         url: &str,

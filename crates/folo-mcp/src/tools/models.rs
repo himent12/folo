@@ -292,28 +292,27 @@ impl Inner {
         thresholds_path: Option<String>,
         per_class_conf: Option<BTreeMap<u32, f32>>,
     ) -> Result<(Option<f32>, Option<BTreeMap<u32, f32>>, bool), Error> {
-        if explicit_conf.is_some() && thresholds_path.is_some() {
-            return Err(invalid_arguments("give either conf or thresholds_path, not both"));
-        }
+        ensure(
+            !(explicit_conf.is_some() && thresholds_path.is_some()),
+            "give either conf or thresholds_path, not both",
+        )?;
         match (thresholds_path, per_class_conf) {
             (Some(_), Some(_)) => {
                 Err(invalid_arguments("give either thresholds_path or per_class_conf, not both"))
             }
             (Some(p), None) => {
-                if p.trim().is_empty() {
-                    return Err(invalid_arguments("thresholds_path must not be empty"));
-                }
+                ensure(!p.trim().is_empty(), "thresholds_path must not be empty")?;
                 let paths = self.paths.clone();
                 let cal = run_blocking(move || match paths.resolve_for_batch(&p)? {
                     BatchPath::Ready(resolved) => read_thresholds(&resolved),
                     BatchPath::Missing(err) => Err(err),
                 })
                 .await?;
-                if cal.is_empty() {
-                    Ok((explicit_conf, None, false))
+                Ok(if cal.is_empty() {
+                    (explicit_conf, None, false)
                 } else {
-                    Ok((Some(cal.global.best_conf), Some(cal.per_class_map()), true))
-                }
+                    (Some(cal.global.best_conf), Some(cal.per_class_map()), true)
+                })
             }
             (None, Some(map)) => {
                 check_per_class_conf(&map, None).map_err(to_invalid_args)?;
@@ -416,9 +415,7 @@ impl Inner {
                 if paths.len() > MAX_BATCH {
                     return Err(too_many_inputs(format!("{} paths given, at most {MAX_BATCH}", paths.len())));
                 }
-                if paths.is_empty() {
-                    return Err(invalid_arguments("paths must not be empty"));
-                }
+                ensure(!paths.is_empty(), "paths must not be empty")?;
                 Ok(paths)
             }
             (None, Some(g)) => Err(g),
@@ -443,9 +440,7 @@ impl Inner {
             Err(g) => {
                 let paths = self.paths.clone();
                 let found = run_blocking(move || paths.expand_glob(&g)).await?;
-                if found.is_empty() {
-                    return Err(invalid_arguments("the glob matches no files"));
-                }
+                ensure(!found.is_empty(), "the glob matches no files")?;
                 found.into_iter().map(|p| (folo_api::json::path(&p), BatchPath::Ready(p))).collect()
             }
         };
@@ -769,9 +764,7 @@ fn read_image(path: &Path) -> Result<Vec<u8>, Error> {
         |shown, _| path_not_found_shown(shown),
         |shown, _| payload_too_large(format!("{shown} is larger than 64 MiB")),
     )?;
-    if bytes.is_empty() {
-        return Err(invalid_arguments("image must not be empty"));
-    }
+    ensure(!bytes.is_empty(), "image must not be empty")?;
     Ok(bytes)
 }
 

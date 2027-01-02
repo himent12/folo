@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::fixture::{Answer, Fixture, assert_error, bash_syntax, values as kv};
+use crate::fixture::{
+    Answer, Fixture, adc_json, assert_error, bash_syntax, launch_spec, oauth_ok as mk_oauth, values as kv,
+    write_answer,
+};
 use crate::{ErrorKind, InstanceState, LaunchSpec, Provider};
 
 const REFRESH: &str = "1//0g_COLAB_REFRESH_SECRET_1234";
@@ -16,14 +19,12 @@ const OFFICIAL: &str =
     concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
 
 fn adc_values() -> crate::Values {
-    let credentials = format!(
-        r#"{{"type":"authorized_user","client_id":"cid","client_secret":"{CLIENT_SECRET}","refresh_token":"{REFRESH}","quota_project_id":"my-quota-proj"}}"#
-    );
+    let credentials = adc_json(CLIENT_SECRET, REFRESH, r#","quota_project_id":"my-quota-proj""#);
     kv(&[("credentials_key", &credentials), ("worker_base_url", OFFICIAL)])
 }
 
 fn oauth_ok() -> Answer {
-    Answer::json(200, r#"{"access_token":"ya29.colab_access_1","expires_in":3600}"#)
+    mk_oauth("ya29.colab_access_1")
 }
 
 #[test]
@@ -96,14 +97,7 @@ fn swarm_bootstrap_pins_source_and_exports_the_token_only_to_serve() {
 }
 
 fn test_spec(name: &str, offer_id: &str) -> LaunchSpec {
-    LaunchSpec {
-        name: name.into(),
-        offer_id: offer_id.into(),
-        disk_gb: 20,
-        token: WORKER_TOKEN.into(),
-        lifetime_s: 3600,
-        worker_base_url: "https://example.com/folo".into(),
-    }
+    launch_spec(name, offer_id, 20, WORKER_TOKEN, "https://example.com/folo")
 }
 
 struct JupyterFixture {
@@ -112,6 +106,7 @@ struct JupyterFixture {
     state: Arc<JupyterState>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+#[derive(Default)]
 struct JupyterState {
     ws_cmds: Mutex<Vec<String>>,
     put_paths: Mutex<Vec<String>>,
@@ -124,37 +119,30 @@ struct JupyterState {
 }
 
 impl JupyterFixture {
-    fn finish(mut self) {
+    fn shutdown(&mut self, panic_on_err: bool) {
         self.state.stop.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect(self.addr);
         if let Some(t) = self.thread.take() {
-            t.join().unwrap();
+            let res = t.join();
+            if panic_on_err {
+                res.unwrap();
+            }
         }
+    }
+    fn finish(mut self) {
+        self.shutdown(true);
     }
 }
 
 impl Drop for JupyterFixture {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect(self.addr);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.shutdown(false);
     }
 }
 
 /// Loopback HTTP + RFC 6455 WebSocket fixture mimicking Colab's Jupyter server (including rejecting hidden dotfiles).
 fn spawn_jupyter(reject_ws_status: Option<u16>) -> JupyterFixture {
-    let state = Arc::new(JupyterState {
-        ws_cmds: Mutex::new(Vec::new()),
-        put_paths: Mutex::new(Vec::new()),
-        started: AtomicBool::new(false),
-        ready: AtomicBool::new(false),
-        failed: AtomicBool::new(false),
-        reject_ws_status,
-        ws_rejected: std::sync::atomic::AtomicUsize::new(0),
-        stop: AtomicBool::new(false),
-    });
+    let state = Arc::new(JupyterState { reject_ws_status, ..Default::default() });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let st = state.clone();
@@ -177,19 +165,16 @@ fn spawn_jupyter(reject_ws_status: Option<u16>) -> JupyterFixture {
                 (0usize, false, String::new(), false);
             loop {
                 let mut h = String::new();
-                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || matches!(h.as_str(), "\r\n" | "\n") {
                     break;
                 }
                 if let Some((k, v)) = h.split_once(':') {
-                    let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-                    if k == "content-length" {
-                        content_len = v.parse().unwrap_or(0);
-                    } else if k == "upgrade" && v.eq_ignore_ascii_case("websocket") {
-                        is_ws = true;
-                    } else if k == "sec-websocket-key" {
-                        ws_key = v.to_string();
-                    } else if k == "x-colab-runtime-proxy-token" && v == PROXY_TOKEN {
-                        got_proxy_hdr = true;
+                    match (k.trim().to_ascii_lowercase().as_str(), v.trim()) {
+                        ("content-length", v) => content_len = v.parse().unwrap_or(0),
+                        ("upgrade", v) if v.eq_ignore_ascii_case("websocket") => is_ws = true,
+                        ("sec-websocket-key", v) => ws_key = v.to_string(),
+                        ("x-colab-runtime-proxy-token", PROXY_TOKEN) => got_proxy_hdr = true,
+                        _ => {}
                     }
                 }
             }
@@ -197,24 +182,20 @@ fn spawn_jupyter(reject_ws_status: Option<u16>) -> JupyterFixture {
             if is_ws {
                 if let Some(code) = st.reject_ws_status {
                     st.ws_rejected.fetch_add(1, Ordering::SeqCst);
-                    let _ = stream.write_all(
-                        format!(
-                            "HTTP/1.1 {code} Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
-                        .as_bytes(),
-                    );
+                    write_answer(&mut stream, &Answer::empty(code));
                     continue;
                 }
                 let accept = ws::websocket_accept(&ws_key);
                 stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).unwrap();
                 let mut hdr = [0u8; 2];
                 reader.read_exact(&mut hdr).unwrap();
-                let len = if (hdr[1] & 0x7f) == 126 {
-                    let mut b = [0u8; 2];
-                    reader.read_exact(&mut b).unwrap();
-                    u16::from_be_bytes(b) as usize
-                } else {
-                    (hdr[1] & 0x7f) as usize
+                let len = match hdr[1] & 0x7f {
+                    126 => {
+                        let mut b = [0u8; 2];
+                        reader.read_exact(&mut b).unwrap();
+                        u16::from_be_bytes(b) as usize
+                    }
+                    n => n as usize,
                 };
                 let (mut mask, mut payload) = ([0u8; 4], vec![0u8; len]);
                 reader.read_exact(&mut mask).unwrap();
@@ -230,32 +211,31 @@ fn spawn_jupyter(reject_ws_status: Option<u16>) -> JupyterFixture {
                 reader.read_exact(&mut vec![0u8; content_len]).unwrap();
             }
             let has_hidden = path.split('?').next().unwrap_or("").split('/').any(|seg| seg.starts_with('.'));
-            let (status, resp_body) = if has_hidden {
-                (404, r#"{"message":"hidden files disabled"}"#)
-            } else if method == "POST" && path == "/api/terminals" {
-                (200, r#"{"name":"1"}"#)
-            } else if method == "PUT" && path.starts_with("/api/contents/content/") {
-                st.put_paths.lock().unwrap().push(path.clone());
-                (201, r#"{"name":"ok"}"#)
-            } else if method == "GET"
-                && path == "/api/contents/content/folo-worker-started?content=1"
-                && st.started.load(Ordering::SeqCst)
-            {
-                (200, r#"{"content":"started\n"}"#)
-            } else if method == "GET"
-                && path == "/api/contents/content/folo-worker-failed?content=1"
-                && st.failed.load(Ordering::SeqCst)
-            {
-                (200, r#"{"content":"exit 1\n"}"#)
-            } else if method == "GET"
-                && path == "/api/contents/content/folo-worker-url?content=1"
-                && st.ready.load(Ordering::SeqCst)
-            {
-                (200, r#"{"content":"https://sunny-owl.trycloudflare.com\n"}"#)
-            } else {
-                (404, "{}")
+            let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                _ if has_hidden => (404, r#"{"message":"hidden files disabled"}"#),
+                ("POST", "/api/terminals") => (200, r#"{"name":"1"}"#),
+                ("PUT", p) if p.starts_with("/api/contents/content/") => {
+                    st.put_paths.lock().unwrap().push(path.clone());
+                    (201, r#"{"name":"ok"}"#)
+                }
+                ("GET", "/api/contents/content/folo-worker-started?content=1")
+                    if st.started.load(Ordering::SeqCst) =>
+                {
+                    (200, r#"{"content":"started\n"}"#)
+                }
+                ("GET", "/api/contents/content/folo-worker-failed?content=1")
+                    if st.failed.load(Ordering::SeqCst) =>
+                {
+                    (200, r#"{"content":"exit 1\n"}"#)
+                }
+                ("GET", "/api/contents/content/folo-worker-url?content=1")
+                    if st.ready.load(Ordering::SeqCst) =>
+                {
+                    (200, r#"{"content":"https://sunny-owl.trycloudflare.com\n"}"#)
+                }
+                _ => (404, "{}"),
             };
-            let _ = stream.write_all(format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len()).as_bytes());
+            write_answer(&mut stream, &Answer::json(status, resp_body));
         }
     });
     JupyterFixture { base: format!("http://{addr}"), addr, state, thread: Some(thread) }
@@ -308,14 +288,7 @@ fn cancelled_operation_deletes_the_requested_runtime_and_leaves_the_reaper_armed
         Answer::json(200, "{}"),
     ]);
     let colab = Colab::with_urls(f.base(), f.url("/token"));
-    let spec = LaunchSpec {
-        name: "folo-run_1-ab".into(),
-        offer_id: "L4".into(),
-        disk_gb: 40,
-        token: WORKER_TOKEN.into(),
-        lifetime_s: 3600,
-        worker_base_url: "https://example.com/folo".into(),
-    };
+    let spec = LaunchSpec { disk_gb: 40, ..test_spec("folo-run_1-ab", "L4") };
     let err = colab
         .launch_swarm_worker(&adc_values(), &spec, &|| {
             f.requests().iter().any(|r| r.path.starts_with("/v1beta/runtimes?"))
@@ -489,10 +462,14 @@ fn blackwell_offers_discovery_sorting_vram_and_parse_offer() {
         ]
     );
     assert_eq!(offers[5].detail.as_deref(), Some("Colab Compute Units · High-RAM"));
-    assert_eq!(offers::parse_offer("G4"), Some(("G4", "SHAPE_UNSPECIFIED")));
-    assert_eq!(offers::parse_offer("RTX_PRO_6000"), Some(("RTX_PRO_6000", "SHAPE_UNSPECIFIED")));
-    assert_eq!(offers::parse_offer("B200"), Some(("B200", "SHAPE_UNSPECIFIED")));
-    assert_eq!(offers::parse_offer("G4@SHAPE_HIGHMEM"), Some(("G4", "SHAPE_HIGHMEM")));
-    assert_eq!(offers::parse_offer("G4@"), None);
-    assert_eq!(offers::parse_offer("@SHAPE_HIGHMEM"), None);
+    for (input, want) in [
+        ("G4", Some(("G4", "SHAPE_UNSPECIFIED"))),
+        ("RTX_PRO_6000", Some(("RTX_PRO_6000", "SHAPE_UNSPECIFIED"))),
+        ("B200", Some(("B200", "SHAPE_UNSPECIFIED"))),
+        ("G4@SHAPE_HIGHMEM", Some(("G4", "SHAPE_HIGHMEM"))),
+        ("G4@", None),
+        ("@SHAPE_HIGHMEM", None),
+    ] {
+        assert_eq!(offers::parse_offer(input), want, "{input}");
+    }
 }

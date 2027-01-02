@@ -98,26 +98,20 @@ impl Client {
             .config()
             .timeout_global(timeout)
             .build();
-        let (_, body) = self.check_response(req.call())?;
+        let (_, _, body) = self.check_response(req.call())?;
         let mut reader = BufReader::new(body.into_reader());
         let mut parser = SseParser::default();
         let mut line = String::new();
         loop {
             line.clear();
             match reader.read_line(&mut line) {
-                Ok(0) => {
-                    if let Some(msg) = parser.flush()
-                        && on_msg(msg).is_break()
-                    {
+                Ok(n) => {
+                    let msg = if n == 0 { parser.flush() } else { parser.feed_line(&line) };
+                    if msg.is_some_and(|m| on_msg(m).is_break()) {
                         return Ok(SseEnd::Stopped);
                     }
-                    return Ok(SseEnd::Eof);
-                }
-                Ok(_) => {
-                    if let Some(msg) = parser.feed_line(&line)
-                        && on_msg(msg).is_break()
-                    {
-                        return Ok(SseEnd::Stopped);
+                    if n == 0 {
+                        return Ok(SseEnd::Eof);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

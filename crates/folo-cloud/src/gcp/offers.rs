@@ -18,25 +18,15 @@ pub(crate) enum Tier {
 }
 
 impl Tier {
-    pub fn suffix(self) -> &'static str {
+    fn meta(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Tier::Standard => "standard",
-            Tier::Spot => "spot",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Tier::Standard => "Standard",
-            Tier::Spot => "Spot (preemptible)",
+            Tier::Standard => ("standard", "Standard", "STANDARD"),
+            Tier::Spot => ("spot", "Spot (preemptible)", "SPOT"),
         }
     }
 
     pub fn provisioning_model(self) -> &'static str {
-        match self {
-            Tier::Standard => "STANDARD",
-            Tier::Spot => "SPOT",
-        }
+        self.meta().2
     }
 }
 
@@ -154,12 +144,8 @@ impl Gcp {
         project: &str,
         zone: &str,
     ) -> Result<Vec<CloudOffer>> {
-        let url = format!("{}/projects/{project}/zones/{zone}/acceleratorTypes", self.compute_base);
-        let reply = self.api.get_with_headers(&url, token, &[], &creds.secrets())?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, creds));
-        }
-        let list: AcceleratorList = reply.json()?;
+        let list: AcceleratorList =
+            self.get_ok(&self.zone_url(project, zone, "acceleratorTypes"), token, creds)?.json()?;
         let mut offers = Vec::new();
         for item in list.items {
             if item.deprecated.is_some() {
@@ -176,14 +162,15 @@ impl Gcp {
                     Tier::Spot => profile.spot_usd_hr,
                     Tier::Standard => profile.standard_usd_hr,
                 };
+                let (suffix, label, _) = tier.meta();
                 offers.push(CloudOffer {
-                    id: format!("{}@{}", profile.accelerator, tier.suffix()),
+                    id: format!("{}@{suffix}", profile.accelerator),
                     gpu: profile.display_name.into(),
                     gpu_count: 1,
                     vram_bytes: profile.vram_gib * GIB,
                     price_per_hour: Some(price),
                     region: Some(zone.into()),
-                    detail: Some(format!("{} · {}", tier.label(), profile.machine_type)),
+                    detail: Some(format!("{label} · {}", profile.machine_type)),
                     availability: CloudAvailability::High,
                 });
             }

@@ -79,12 +79,7 @@ impl Colab {
         creds: &crate::google_auth::Credentials,
         quota_project: Option<&str>,
     ) -> Result<Vec<CloudOffer>> {
-        let url = format!("{}/v1beta/runtimespecs", self.api_base);
-        let headers = super::quota_headers(quota_project);
-        let reply = self.api.get_with_headers(&url, token, &headers, &creds.secrets())?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, creds));
-        }
+        let reply = self.get_ok("/v1beta/runtimespecs", token, creds, quota_project)?;
         let body: ListRuntimeSpecsResponse = reply.json()?;
         let mut ranked: Vec<(u32, CloudOffer)> = Vec::new();
         for spec in body.runtime_specs {

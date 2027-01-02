@@ -151,40 +151,19 @@ fn http_upload_finish_recovery_and_refusal_rules() {
         );
         clear_entries(url, id);
 
-        for (name, fate, want_st, want_code, status, phrase) in [
-            ("unsent", Fate::Never, None, None, BenchEntryStatus::Running, "was left"),
-            (
-                "conflict",
-                Fate::Answer(409, "bench_entry_not_open"),
-                Some(409),
-                Some("bench_entry_not_open"),
-                BenchEntryStatus::Running,
-                "was left",
-            ),
-            (
-                "broken",
-                Fate::Answer(500, "internal"),
-                Some(500),
-                Some("internal"),
-                BenchEntryStatus::Running,
-                "was left",
-            ),
-            (
-                "busy",
-                Fate::Answer(503, "busy"),
-                Some(503),
-                Some("busy"),
-                BenchEntryStatus::Running,
-                "was left",
-            ),
+        for (name, fate, want_err) in [
+            ("unsent", Fate::Never, None),
+            ("conflict", Fate::Answer(409, "bench_entry_not_open"), Some((409, "bench_entry_not_open"))),
+            ("broken", Fate::Answer(500, "internal"), Some((500, "internal"))),
+            ("busy", Fate::Answer(503, "busy"), Some((503, "busy"))),
         ] {
             let (via, rem) =
                 Forwarder::counting(url, move |l| if finishes_entry(l) { fate } else { Fate::Pass });
             let e = submit_whole(&via.url, id, name, dir).unwrap_err();
-            if let (Some(st), Some(c)) = (want_st, want_code) {
-                assert_eq!((e.status.as_u16(), e.body.code.as_str()), (st, c));
+            if let Some(want) = want_err {
+                assert_eq!((e.status.as_u16(), e.body.code.as_str()), want);
             }
-            assert_kept(url, id, &e, name, status, phrase, &rem);
+            assert_kept(url, id, &e, name, BenchEntryStatus::Running, "was left", &rem);
             clear_entries(url, id);
         }
 
@@ -285,35 +264,27 @@ fn http_upload_races_lost_starts_interrupts_and_error_lines() {
 
         // Conditional stop races (finished / stopped / lost 409).
         let file = bad_file(dir);
-        let (other, bench) = (http(url), id.to_string());
-        let via_fin = Forwarder::new(url, move |l| {
-            if stops_entry(l) {
-                let eid = entry_id_from_line(l, true);
-                other.add_predictions(&bench, eid, vec![record("4", 0)]).unwrap();
-                other.finish(&bench, eid).unwrap();
-            }
-            Fate::Pass
-        });
-        assert_hint(
-            &submit(&via_fin.url, id, "raced-fin", &file).unwrap_err(),
-            &["'raced-fin'", "it is done"],
-        );
-        assert_eq!(http(url).entries(id).unwrap()[0].status, folo_api::BenchEntryStatus::Done);
-        clear_entries(url, id);
-        for (name, fate) in [("raced-stop", Fate::Pass), ("raced-lost-409", Fate::LoseAnswer)] {
+        for (name, finish, fate, phrase, status) in [
+            ("raced-fin", true, Fate::Pass, "it is done", BenchEntryStatus::Done),
+            ("raced-stop", false, Fate::Pass, "it is stopped", BenchEntryStatus::Stopped),
+            ("raced-lost-409", false, Fate::LoseAnswer, "it is stopped", BenchEntryStatus::Stopped),
+        ] {
             let (other, bench) = (http(url), id.to_string());
             let via = Forwarder::new(url, move |l| {
                 if stops_entry(l) {
-                    other.stop_entry(&bench, entry_id_from_line(l, true)).unwrap();
+                    let eid = entry_id_from_line(l, true);
+                    if finish {
+                        other.add_predictions(&bench, eid, vec![record("4", 0)]).unwrap();
+                        other.finish(&bench, eid).unwrap();
+                    } else {
+                        other.stop_entry(&bench, eid).unwrap();
+                    }
                     return fate;
                 }
                 Fate::Pass
             });
-            assert_hint(
-                &submit(&via.url, id, name, &file).unwrap_err(),
-                &[&format!("'{name}'"), "it is stopped"],
-            );
-            assert_eq!(http(url).entries(id).unwrap()[0].status, folo_api::BenchEntryStatus::Stopped);
+            assert_hint(&submit(&via.url, id, name, &file).unwrap_err(), &[&format!("'{name}'"), phrase]);
+            assert_eq!(http(url).entries(id).unwrap()[0].status, status);
             clear_entries(url, id);
         }
 

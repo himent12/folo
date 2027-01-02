@@ -101,19 +101,38 @@ impl Gcp {
     #[cfg(test)]
     pub(crate) fn with_urls(compute_base: impl Into<String>, token_url: impl Into<String>) -> Gcp {
         Gcp {
-            api: Api::new("Google Cloud"),
             compute_base: compute_base.into().trim_end_matches('/').into(),
             token_url_override: Some(token_url.into()),
             op_poll_interval: Duration::from_millis(5),
             guest_attr_interval: Duration::ZERO,
-            guest_attr_cache: Arc::new(Mutex::new(HashMap::new())),
             check_download: false,
-            tokens: Arc::new(TokenCache::default()),
+            ..Gcp::new()
         }
     }
 
     pub(crate) fn default_token_uri(&self) -> &str {
         self.token_url_override.as_deref().unwrap_or(DEFAULT_TOKEN_URI)
+    }
+
+    pub(crate) fn zone_url(&self, project: &str, zone: &str, rest: &str) -> String {
+        if rest.is_empty() {
+            format!("{}/projects/{project}/zones/{zone}", self.compute_base)
+        } else {
+            format!("{}/projects/{project}/zones/{zone}/{rest}", self.compute_base)
+        }
+    }
+
+    pub(crate) fn get_ok(
+        &self,
+        url: &str,
+        token: &str,
+        creds: &Credentials,
+    ) -> crate::Result<crate::http::Reply> {
+        let reply = self.api.get_with_headers(url, token, &[], &creds.secrets())?;
+        if !reply.is_success() {
+            return Err(self.failure(&reply, creds));
+        }
+        Ok(reply)
     }
 
     pub(crate) fn failure(&self, reply: &crate::http::Reply, creds: &Credentials) -> Error {
@@ -128,43 +147,38 @@ impl Gcp {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct GceOperation {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub status: String,
     pub error: Option<GceOpError>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct GceOpError {
-    #[serde(default)]
     pub errors: Vec<GceOpErrorItem>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct GceOpErrorItem {
-    #[serde(default)]
     pub code: String,
-    #[serde(default)]
     pub message: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct Instance {
     pub name: String,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub network_interfaces: Vec<InstanceNet>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct InstanceNet {
-    #[serde(default)]
     pub access_configs: Vec<InstanceAccess>,
 }
 
@@ -185,9 +199,9 @@ impl Instance {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct InstanceList {
-    #[serde(default)]
     pub items: Vec<Instance>,
 }
 
@@ -197,9 +211,9 @@ pub(crate) struct GuestAttributes {
     pub query_value: Option<GuestQueryValue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct GuestQueryValue {
-    #[serde(default)]
     pub items: Vec<GuestAttrItem>,
 }
 

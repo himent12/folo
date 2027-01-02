@@ -269,7 +269,7 @@ async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
 
     let open = call_raw(&server, "world_session_open", json!({ "model_id": model_id, "init": env_init("arena", 11), "denoise_steps": 1, "include_image": true })).await.unwrap();
     assert_png_blocks(&open.links, 1);
-    let sid = open.value["session_id"].as_str().unwrap().to_string();
+    let sid = str_field(&open.value, "session_id");
     assert_fields(&open.value["session"], json!({ "width": 40, "height": 24, "memory_channels": 8 }));
     let seqs: [Vec<u32>; 3] = [vec![0, 0], vec![1, 1], vec![2, 2]];
     let roll = call_ok(
@@ -478,6 +478,15 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
         }
     }
 
+    let check_no_leak = async |srv: &FoloMcp, probes: &[&str], hidden: &[&str]| {
+        for probe in probes {
+            let e = call_err(srv, "world_datasets", json!({ "dataset_id": probe })).await;
+            let hint = e.body.hint.as_deref().unwrap_or("");
+            assert!(e.body.code == "world_dataset_not_found" && hidden.iter().all(|h| !hint.contains(h)));
+        }
+    };
+    let typo_of = |id: &str| format!("{}x", &id[..id.len().saturating_sub(1)]);
+
     let emb = real_mcp(&store, &server_dir, true);
     let listed = call_ok(&emb, "world_datasets", json!({})).await;
     assert_eq!(
@@ -503,16 +512,8 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
         ],
     )
     .await;
-    let typo = format!("{}x", &outside_ds.id[..outside_ds.id.len().saturating_sub(1)]);
-    for probe in [typo.as_str(), "outside-arena"] {
-        let e = call_err(&emb, "world_datasets", json!({ "dataset_id": probe })).await;
-        let hint = e.body.hint.as_deref().unwrap_or("");
-        assert!(
-            e.body.code == "world_dataset_not_found"
-                && !hint.contains(&outside_ds.id)
-                && !hint.contains("outside-arena")
-        );
-    }
+    check_no_leak(&emb, &[&typo_of(&outside_ds.id), "outside-arena"], &[&outside_ds.id, "outside-arena"])
+        .await;
 
     let srv = LoopbackServer::start(store.clone()).await;
     let proxy = proxy_mcp(&srv.url, &other_dir, true);
@@ -540,12 +541,7 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
     )
     .await;
     assert_eq!(store.worlds().unwrap().list_datasets().unwrap().len(), before);
-    let inside_typo = format!("{}x", &inside_ds.id[..inside_ds.id.len().saturating_sub(1)]);
-    let pe = call_err(&proxy, "world_datasets", json!({ "dataset_id": inside_typo })).await;
-    assert!(
-        pe.body.code == "world_dataset_not_found"
-            && !pe.body.hint.as_deref().unwrap_or("").contains(&inside_ds.id)
-    );
+    check_no_leak(&proxy, &[&typo_of(&inside_ds.id)], &[&inside_ds.id]).await;
 
     srv.shutdown().await;
     store.shutdown();
@@ -716,36 +712,18 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     let mock = folo_server::MockStore::new();
     let run = mock.worlds().unwrap().get_run("wrun_a101").unwrap();
     let bm = mock.worlds().unwrap().run_metrics("wrun_a101").unwrap();
-    let steps = (1..=400)
-        .map(|s| {
-            let mut st = bm.steps[0];
-            st.step = s;
-            st.epoch = s as u32;
-            st
-        })
-        .collect();
-    let epochs = (1..=400)
-        .map(|e| {
-            let mut ep = bm.epochs[0].clone();
-            ep.epoch = e;
-            ep
-        })
-        .collect();
+    let steps = (1..=400).map(|s| folo_api::WorldStep { step: s, epoch: s as u32, ..bm.steps[0] }).collect();
+    let epochs = (1..=400).map(|e| folo_api::WorldEpoch { epoch: e, ..bm.epochs[0].clone() }).collect();
     let capped = capped_world_run_resource(run, WorldRunMetrics { steps, epochs });
-    assert!(
-        capped["metrics_truncated"] == true
-            && capped["metrics_total"]["steps"] == 400
-            && capped["metrics_total"]["epochs"] == 400
+    assert_fields(
+        &capped,
+        json!({ "metrics_truncated": true, "metrics_total": { "steps": 400, "epochs": 400 } }),
     );
     let (ks, ke) =
         (capped["metrics"]["steps"].as_array().unwrap(), capped["metrics"]["epochs"].as_array().unwrap());
-    assert!(
-        ks.len() == 200
-            && ks[0]["step"] == 201
-            && ks[199]["step"] == 400
-            && ke.len() == 200
-            && ke[0]["epoch"] == 201
-            && ke[199]["epoch"] == 400
+    assert_eq!(
+        (ks.len(), &ks[0]["step"], &ks[199]["step"], ke.len(), &ke[0]["epoch"], &ke[199]["epoch"]),
+        (200, &json!(201), &json!(400), 200, &json!(201), &json!(400))
     );
 }
 

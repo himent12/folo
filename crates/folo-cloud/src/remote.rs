@@ -32,8 +32,7 @@ impl Remote {
         Remote
     }
 
-    fn check_with_ca(&self, values: &Values, tls_ca: Option<&folo_client::TlsCa>) -> Result<Account> {
-        let server = Server::of(values)?;
+    fn check_with_ca(&self, server: &Server, tls_ca: Option<&folo_client::TlsCa>) -> Result<Account> {
         let (client, custom_ca) = server.client_with_ca(tls_ca);
         let health: Health = client.get("/health").map_err(|e| {
             if e.is_unreachable() { server.unreachable(e, custom_ca) } else { server.not_folo(e) }
@@ -57,7 +56,7 @@ impl Remote {
                 ),
             ));
         }
-        Ok(Account { note: server.note(), label: Some(server.host), balance_usd: None })
+        Ok(Account { note: server.note(), label: Some(server.host.clone()), balance_usd: None })
     }
 }
 
@@ -97,7 +96,7 @@ impl Provider for Remote {
     fn check(&self, values: &Values) -> Result<Account> {
         let server = Server::of(values)?;
         let tls_ca = if server.https { crate::tls_ca_from_env()? } else { None };
-        self.check_with_ca(values, tls_ca.as_ref())
+        self.check_with_ca(&server, tls_ca.as_ref())
     }
 
     fn offers(&self, values: &Values) -> Result<Vec<CloudOffer>> {
@@ -338,7 +337,8 @@ mod tests {
                 let _ = std::io::copy(&mut s, &mut std::io::sink());
             }
         });
-        let e = Remote.check_with_ca(&values(&format!("{scheme}://{addr}"), TOKEN), None).unwrap_err();
+        let srv = Server::of(&values(&format!("{scheme}://{addr}"), TOKEN)).unwrap();
+        let e = Remote.check_with_ca(&srv, None).unwrap_err();
         // Only wake accept if the client failed before connecting. Reconnecting to a closed
         // listener can take two seconds on Windows for each of the three diagnostic cases.
         if !claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -361,14 +361,7 @@ mod tests {
             (ep.url.as_str(), ep.token.as_str(), Remote.fixed_endpoint(&values("nope", TOKEN))),
             ("https://gpu-box.example.com", TOKEN, None)
         );
-        let spec = crate::LaunchSpec {
-            name: String::new(),
-            offer_id: "gpu".into(),
-            disk_gb: 1,
-            token: String::new(),
-            lifetime_s: 1,
-            worker_base_url: String::new(),
-        };
+        let spec = crate::fixture::launch_spec("", "gpu", 1, "", "");
         assert_eq!(
             Remote.launch(&values("https://x.example", ""), &spec).unwrap_err().kind,
             ErrorKind::Invalid

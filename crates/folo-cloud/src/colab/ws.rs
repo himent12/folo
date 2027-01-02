@@ -32,7 +32,7 @@ pub(crate) fn send_terminal_command(
         return Err(Error::new(ErrorKind::Unavailable, "Colab returned a malformed runtime proxy token"));
     }
     let parsed = parse_ws_target(base_url, terminal_name, allow_insecure_loopback)?;
-    let tcp = connect_tcp(&parsed.host, parsed.port, proxy_token)?;
+    let mut tcp = connect_tcp(&parsed.host, parsed.port, proxy_token)?;
     let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
     if parsed.tls {
@@ -41,18 +41,16 @@ pub(crate) fn send_terminal_command(
             .map_err(|_| ws_err(format!("invalid TLS host `{}`", parsed.host), proxy_token))?;
         let conn = ClientConnection::new(cfg, server_name)
             .map_err(|e| ws_err(format!("TLS init: {e}"), proxy_token))?;
-        let mut stream = StreamOwned::new(conn, tcp);
-        run_ws_session(&mut stream, &parsed, proxy_token, command)
+        run_ws_session(&mut StreamOwned::new(conn, tcp), &parsed, proxy_token, command)
     } else {
-        let mut stream = tcp;
-        run_ws_session(&mut stream, &parsed, proxy_token, command)
+        run_ws_session(&mut tcp, &parsed, proxy_token, command)
     }
 }
 
 fn tls_client_config() -> std::result::Result<Arc<ClientConfig>, rustls::Error> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    let cfg = ClientConfig::builder_with_provider(folo_client::tls_crypto_provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -71,12 +69,9 @@ pub(crate) fn check_proxy_url(
     base_url: &str,
     allow_insecure_loopback: bool,
 ) -> Result<(bool, String, http::Uri)> {
-    if folo_client::check_base_url(base_url).is_err() {
-        return Err(Error::new(ErrorKind::Unavailable, "Colab returned an invalid runtime proxy URL"));
-    }
-    let uri: http::Uri = base_url
-        .parse()
-        .map_err(|_| Error::new(ErrorKind::Unavailable, "Colab returned an invalid runtime proxy URL"))?;
+    let bad = || Error::new(ErrorKind::Unavailable, "Colab returned an invalid runtime proxy URL");
+    folo_client::check_base_url(base_url).map_err(|_| bad())?;
+    let uri: http::Uri = base_url.parse().map_err(|_| bad())?;
     let host = uri
         .host()
         .filter(|h| !h.is_empty())
@@ -191,19 +186,17 @@ fn run_ws_session<S: Read + Write>(
     loop {
         let hdr = read_bounded_line(&mut reader, &mut budget)
             .map_err(|e| ws_err(format!("reading WebSocket headers: {e}"), proxy_token))?;
-        if hdr.is_empty() {
-            break;
-        }
-        if hdr == "\r\n" || hdr == "\n" {
-            terminated = true;
-            break;
-        }
-        if !hdr.ends_with('\n') {
-            break;
+        match hdr.as_str() {
+            "" => break,
+            "\r\n" | "\n" => {
+                terminated = true;
+                break;
+            }
+            _ if !hdr.ends_with('\n') => break,
+            _ => {}
         }
         if let Some((name, val)) = hdr.trim_end_matches(['\r', '\n']).split_once(':') {
-            let name = name.trim();
-            let val = val.trim();
+            let (name, val) = (name.trim(), val.trim());
             if name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
                 has_upgrade = true;
             } else if name.eq_ignore_ascii_case("connection")

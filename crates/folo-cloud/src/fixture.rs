@@ -13,11 +13,35 @@ use std::time::Duration;
 
 use folo_test_support::ChildGuard;
 
-use crate::{Error, ErrorKind, Values};
+use crate::{Error, ErrorKind, LaunchSpec, Values};
 
 /// Builds [`Values`] from `(key, value)` pairs.
 pub fn values(pairs: &[(&str, &str)]) -> Values {
     Values::from(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>())
+}
+
+/// Builds an `authorized_user` ADC JSON payload for tests.
+pub fn adc_json(client_secret: &str, refresh: &str, extra: &str) -> String {
+    format!(
+        r#"{{"type":"authorized_user","client_id":"cid","client_secret":"{client_secret}","refresh_token":"{refresh}"{extra}}}"#
+    )
+}
+
+/// Scripted OAuth2 token response for `token`.
+pub fn oauth_ok(token: &str) -> Answer {
+    Answer::json(200, format!(r#"{{"access_token":"{token}","expires_in":3600}}"#))
+}
+
+/// Builds a [`LaunchSpec`] for provider unit tests.
+pub fn launch_spec(name: &str, offer_id: &str, disk_gb: u32, token: &str, base_url: &str) -> LaunchSpec {
+    LaunchSpec {
+        name: name.into(),
+        offer_id: offer_id.into(),
+        disk_gb,
+        token: token.into(),
+        lifetime_s: 3600,
+        worker_base_url: base_url.into(),
+    }
 }
 
 /// Asserts `e` has `kind`, contains `part`, and leaks none of `secrets` in `message` or `{e:?}`.
@@ -222,12 +246,13 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
     Some(Request { method, path, headers, body })
 }
 
-fn write_answer(stream: &mut TcpStream, answer: &Answer) {
+pub fn write_answer(stream: &mut TcpStream, answer: &Answer) {
+    use std::fmt::Write as _;
     let mut head = format!("HTTP/1.1 {} Fixture\r\nConnection: close\r\n", answer.status);
     for (name, value) in &answer.headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        let _ = write!(head, "{name}: {value}\r\n");
     }
-    head.push_str(&format!("Content-Length: {}\r\n\r\n", answer.body.len()));
+    let _ = write!(head, "Content-Length: {}\r\n\r\n", answer.body.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(answer.body.as_bytes());
     let _ = stream.flush();

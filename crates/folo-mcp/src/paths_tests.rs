@@ -142,7 +142,7 @@ fn resolve_for_batch_records_missing_inside_and_rejects_missing_outside() {
     let data = root.join("data");
     std::fs::create_dir_all(data.join("sub")).unwrap();
     write_file(&data.join("ok.png"), b"x");
-    let p = PathPolicy { data_dir: data.clone(), confine: true };
+    let p = pol(&data, true);
 
     assert!(matches!(p.resolve_for_batch("ok.png").unwrap(), BatchPath::Ready(_)));
     for missing in ["missing.png", "sub/deep/missing.png"] {
@@ -159,7 +159,7 @@ fn resolve_for_batch_records_missing_inside_and_rejects_missing_outside() {
     {
         std::os::unix::fs::symlink(root.join("outside_missing.png"), data.join("broken_out.png")).unwrap();
         assert_outside(p.resolve_for_batch("broken_out.png").map(|_| ()), "broken_out");
-        let canon_p = PathPolicy { data_dir: std::fs::canonicalize(&data).unwrap(), confine: true };
+        let canon_p = pol(&std::fs::canonicalize(&data).unwrap(), true);
         std::os::unix::fs::symlink(data.join("loop_b"), data.join("loop_a")).unwrap();
         std::os::unix::fs::symlink(data.join("loop_a"), data.join("loop_b")).unwrap();
         assert_outside(canon_p.resolve_for_batch("loop_a").map(|_| ()), "symlink loop");
@@ -176,10 +176,10 @@ fn resolve_for_batch_records_missing_inside_and_rejects_missing_outside() {
         make_junction(&cased.join("broken_escape"), &gone);
         std::fs::remove_dir(&gone).unwrap();
 
-        let wp = PathPolicy { data_dir: cased.clone(), confine: true };
+        let wp = pol(&cased, true);
         assert!(matches!(wp.resolve_for_batch("../mixeddata/missing.png").unwrap(), BatchPath::Missing(_)));
         let verbatim_cased = std::fs::canonicalize(&cased).unwrap();
-        let vp = PathPolicy { data_dir: verbatim_cased.clone(), confine: true };
+        let vp = pol(&verbatim_cased, true);
         let verbatim_escape = format!(r"{}\..\outside_missing.png", verbatim_cased.display());
         let verbatim_dot_escape = format!(r"{}\.\escape\missing.png", verbatim_cased.display());
         for (pol, path) in [
@@ -204,7 +204,7 @@ fn confined_glob_enforces_boundaries_and_symlink_semantics() {
     write_file(&data.join("sub/a.png"), b"x");
     write_file(&data.join("a.png"), b"x");
     write_file(&data.join("b.png"), b"x");
-    let p = PathPolicy { data_dir: data.clone(), confine: true };
+    let p = pol(&data, true);
 
     let abs_out = format!("{}/*.nope", folo_api::json::path(&outside));
     let abs_missing = format!("{}/nonexistent/*.png", folo_api::json::path(&outside));
@@ -231,21 +231,22 @@ fn confined_glob_enforces_boundaries_and_symlink_semantics() {
     let meta_dir = root.join("data [v2]");
     write_file(&meta_dir.join("m.png"), b"x");
     let escaped_abs = format!("{}/data [[]v2[]]/*.png", folo_api::json::path(root.path()));
-    assert_eq!(PathPolicy { data_dir: meta_dir, confine: true }.expand_glob(&escaped_abs).unwrap().len(), 1);
+    assert_eq!(pol(&meta_dir, true).expand_glob(&escaped_abs).unwrap().len(), 1);
 
+    let check_escapes = |pats: &[&str]| {
+        for pat in pats {
+            assert_outside(p.expand_glob(pat), pat);
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::os::unix::fs::symlink(&outside, data.join("escape_dir")).unwrap();
-        for pat in ["**/*.nope", "*/*.nope", "**/"] {
-            assert_outside(p.expand_glob(pat), pat);
-        }
+        check_escapes(&["**/*.nope", "*/*.nope", "**/"]);
         std::fs::remove_file(data.join("escape_dir")).unwrap();
 
         std::os::unix::fs::symlink(outside.join("gone"), data.join("dangling_escape")).unwrap();
-        for pat in ["**/*.nope", "**/"] {
-            assert_outside(p.expand_glob(pat), pat);
-        }
+        check_escapes(&["**/*.nope", "**/"]);
         std::fs::remove_file(data.join("dangling_escape")).unwrap();
 
         let alias_parent = root.join("alias_parent");
@@ -259,22 +260,13 @@ fn confined_glob_enforces_boundaries_and_symlink_semantics() {
         std::fs::create_dir_all(root.join("cyc/sub")).unwrap();
         write_file(&root.join("cyc/x.png"), b"x");
         std::os::unix::fs::symlink(root.join("cyc"), root.join("cyc/sub/loop")).unwrap();
-        assert_eq!(
-            PathPolicy { data_dir: root.to_path_buf(), confine: false }
-                .expand_glob("cyc/**/*.png")
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(pol(root.path(), false).expand_glob("cyc/**/*.png").unwrap().len(), 1);
 
         let alias_dir = root.join("aliases");
         write_file(&alias_dir.join("orig.png"), b"x");
         std::os::unix::fs::symlink(alias_dir.join("orig.png"), alias_dir.join("dup.png")).unwrap();
         for confine in [false, true] {
-            assert_eq!(
-                PathPolicy { data_dir: alias_dir.clone(), confine }.expand_glob("*.png").unwrap().len(),
-                2
-            );
+            assert_eq!(pol(&alias_dir, confine).expand_glob("*.png").unwrap().len(), 2);
         }
 
         // Traverse-only parent folder.
@@ -282,7 +274,7 @@ fn confined_glob_enforces_boundaries_and_symlink_semantics() {
         let locked = parent.join("data [v1]");
         write_file(&locked.join("a.png"), b"x");
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
-        let res = PathPolicy { data_dir: locked, confine: true }.expand_glob("*.png");
+        let res = pol(&locked, true).expand_glob("*.png");
         let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755));
         let matched = res.unwrap();
         assert_eq!((matched.len(), matched[0].file_name().and_then(|s| s.to_str())), (1, Some("a.png")));
@@ -290,18 +282,14 @@ fn confined_glob_enforces_boundaries_and_symlink_semantics() {
     #[cfg(windows)]
     {
         make_junction(&data.join("escape_dir"), &outside);
-        for pat in ["**/*.nope", "*/*.nope", "**/"] {
-            assert_outside(p.expand_glob(pat), pat);
-        }
+        check_escapes(&["**/*.nope", "*/*.nope", "**/"]);
         let _ = std::fs::remove_dir(data.join("escape_dir"));
 
         let gone = root.join("gone_dir");
         std::fs::create_dir_all(&gone).unwrap();
         make_junction(&data.join("dangling_escape"), &gone);
         std::fs::remove_dir(&gone).unwrap();
-        for pat in ["**/*.nope", "**/"] {
-            assert_outside(p.expand_glob(pat), pat);
-        }
+        check_escapes(&["**/*.nope", "**/"]);
         let _ = std::fs::remove_dir(data.join("dangling_escape"));
 
         let alias_parent = root.join("alias_parent");
@@ -311,9 +299,6 @@ fn confined_glob_enforces_boundaries_and_symlink_semantics() {
             1
         );
         let _ = std::fs::remove_dir(&alias_parent);
-
-        for pat in ["/sub/*.png", r"\sub\*.png"] {
-            assert_outside(p.expand_glob(pat), pat);
-        }
+        check_escapes(&["/sub/*.png", r"\sub\*.png"]);
     }
 }
