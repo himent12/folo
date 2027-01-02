@@ -118,12 +118,7 @@ fn one_cycle_schedule_phases_inverse_momentum_and_serde() {
         assert!(s.clone().with_one_cycle(pct, div).is_err());
     }
     assert!(s.with_poly_power(2.0).is_err());
-    assert!(
-        LrSchedule::new(DecayKind::Cosine, 10, 5, 0.01, 0.0, 0.0, 0.8)
-            .unwrap()
-            .with_one_cycle(0.3, 25.0)
-            .is_err()
-    );
+    assert!(sched(DecayKind::Cosine, 10, 0.01, 0.8).with_one_cycle(0.3, 25.0).is_err());
 }
 
 #[test]

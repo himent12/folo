@@ -137,20 +137,7 @@ impl Optimizer for AdamW {
                 let grad = grads.grad(p);
                 if let Some(grad) = grad {
                     check_grad_shape("adamw", name, grad, p)?;
-                    let dev = p.device();
-                    if !dev.is_cpu() && p.has_f16_cache() {
-                        let f16 = match cached_f16 {
-                            Some((d, ok)) if d == dev => ok,
-                            _ => {
-                                let ok = folo_core::backend::computes_f16(dev);
-                                cached_f16 = Some((dev, ok));
-                                ok
-                            }
-                        };
-                        if f16 {
-                            f16_shadows.push((gi, pi));
-                        }
-                    }
+                    super::dispatch::record_f16_shadow(p, gi, pi, &mut cached_f16, &mut f16_shadows);
                 }
                 resolved.push(grad);
             }

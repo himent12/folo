@@ -187,13 +187,13 @@ fn avx2_fallback_and_parallel_modes_are_bitwise_equal() {
         };
         (bits(&y), bits(&m), bits(&v), weighted_grads(&y, w, [x, g, b]))
     };
+    let mk_pool = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
     for dims in [[3, 2, 1, 1], [2, 3, 5, 7], [2, 2, 16, 16], [1, 2, 17, 19], [2, 3, 33, 17], [2, 128, 19, 17]]
     {
         let (x, gamma, beta, w) = rand_case(dims, 13, 0.3, 1.5);
         let run = |fallback: bool| {
             // A pool of its own: the flag belongs to its only worker and goes away with it.
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-            pool.install(|| {
+            mk_pool(1).install(|| {
                 FORCE_FALLBACK.set(fallback);
                 snap(ACT_SILU, &x, &gamma, &beta, &w)
             })
@@ -201,8 +201,7 @@ fn avx2_fallback_and_parallel_modes_are_bitwise_equal() {
         assert_eq!(run(false), run(true), "{dims:?}");
     }
 
-    let p1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let p8 = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+    let (p1, p8) = (mk_pool(1), mk_pool(8));
     for dims in [[2, 64, 19, 17], [4, 2, 96, 97]] {
         let (x, gamma, beta, w) = rand_case(dims, 29, 0.2, 1.4);
         for act in [ACT_NONE, ACT_SILU, ACT_RELU] {

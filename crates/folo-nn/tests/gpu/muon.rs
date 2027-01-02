@@ -5,8 +5,8 @@ use folo_core::backend::MuonSettings;
 
 use super::*;
 
-fn refs(v: &[Tensor]) -> Vec<&Tensor> {
-    v.iter().collect()
+fn up_all(ts: &[Tensor], dev: Device) -> Vec<Tensor> {
+    ts.iter().map(|t| to_dev(t, dev)).collect()
 }
 
 #[track_caller]
@@ -63,18 +63,8 @@ fn assert_normuon_parity(co: &MuSgd, go: &MuSgd, tag: &str) {
     assert!(checked > 0, "{tag}: expected at least one NorMuon buffer");
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mk_group(
-    name: &str,
-    ps: Vec<(String, Tensor)>,
-    dws: &[bool],
-    lr: f64,
-    mom: f64,
-    wd: f64,
-    nest: bool,
-    cautious: bool,
-) -> ParamGroup {
-    let g = ParamGroup::new(name, ps).lr(lr).momentum(mom).weight_decay(wd).nesterov(nest).cautious(cautious);
+fn mk_group(name: &str, ps: Vec<(String, Tensor)>, dws: &[bool], lr: f64, mom: f64, wd: f64) -> ParamGroup {
+    let g = ParamGroup::new(name, ps).lr(lr).momentum(mom).weight_decay(wd);
     if dws.is_empty() { g } else { g.with_depthwise(dws.to_vec()) }
 }
 
@@ -83,17 +73,16 @@ fn mk_geo_musgd(groups: Vec<ParamGroup>, weights: MuSgdWeights, with_norm: bool)
     if with_norm { opt.with_normuon(0.95).unwrap() } else { opt }
 }
 
-fn step_pair(
-    co: &mut MuSgd,
-    go: &mut MuSgd,
-    cp: &[Tensor],
-    gp: &[Tensor],
-    dev: Device,
-    mk_g: impl FnMut(usize, &Tensor) -> Option<Tensor>,
-) {
-    let (gc, gg) = paired_grads(cp, gp, dev, mk_g);
-    co.step(&gc).unwrap();
-    go.step(&gg).unwrap();
+fn muon_ext(
+    ps: &[&Tensor],
+    ms: &[&Tensor],
+    gs: &[&Tensor],
+    vs: Option<&[&Tensor]>,
+    scales: &[f32],
+    dws: &[bool],
+    settings: &MuonSettings,
+) -> bool {
+    no_grad_run(|| Tensor::muon_step_many_ext_(ps, ms, gs, vs, scales, None, dws, settings).unwrap())
 }
 
 fn check_cross_group_alias_musgd(dev: Device, rng: &mut Rng, cautious: bool, with_norm: bool, label: &str) {
@@ -110,8 +99,8 @@ fn check_cross_group_alias_musgd(dev: Device, rng: &mut Rng, cautious: bool, wit
     let mk_al = |a: &Tensor, b: &Tensor| {
         let opt = MuSgd::with_ortho(
             vec![
-                mk_group("decay", vec![("w0".into(), a.clone())], &[], 0.05, 0.9, 0.0, true, cautious),
-                mk_group("decay.cls", vec![("w1".into(), b.clone())], &[], 0.15, 0.9, 0.0, true, cautious),
+                mk_group("decay", vec![("w0".into(), a.clone())], &[], 0.05, 0.9, 0.0).cautious(cautious),
+                mk_group("decay.cls", vec![("w1".into(), b.clone())], &[], 0.15, 0.9, 0.0).cautious(cautious),
             ],
             MuSgdWeights { muon: 0.5, sgd: 0.0 },
             MuonOrtho::Polar4,
@@ -121,13 +110,8 @@ fn check_cross_group_alias_musgd(dev: Device, rng: &mut Rng, cautious: bool, wit
     };
     let (mut oc, mut og) = (mk_al(&p0c, &p1c), mk_al(&p0g, &p1g));
     for _ in 0..2 {
-        let (mut gc, mut gg) = (Grads::default(), Grads::default());
-        gc.insert(&p0c, g0c.clone());
-        gc.insert(&p1c, p0c.detach());
-        gg.insert(&p0g, g0g.clone());
-        gg.insert(&p1g, p0g.detach());
-        oc.step(&gc).unwrap();
-        og.step(&gg).unwrap();
+        oc.step(&grads_map(&[(&p0c, g0c.clone()), (&p1c, p0c.detach())])).unwrap();
+        og.step(&grads_map(&[(&p0g, g0g.clone()), (&p1g, p0g.detach())])).unwrap();
     }
     let cmp = if with_norm || cautious { close_nc } else { close_or_nan };
     cmp(&p0g, &p0c, &format!("{label} w0"));
@@ -152,18 +136,14 @@ fn check_fused_vs_ref(
     label: &str,
     mut extra: impl FnMut(MuonOrtho, bool, &[Tensor]),
 ) {
-    let up = |ts: &[Tensor]| ts.iter().map(|t| to_dev(t, dev)).collect::<Vec<_>>();
     let scales: Vec<f32> = ms.iter().map(|m| muon_scale(m.dims())).collect();
     for &ortho in orthos {
         for nesterov in [false, true] {
-            let (pg, mg, gg) = (up(ps), up(ms), up(gs));
+            let (pg, mg, gg) = (up_all(ps, dev), up_all(ms, dev), up_all(gs, dev));
             let settings = muon_settings(ortho, 0.9, nesterov, 1.0);
-            {
-                let _g = no_grad();
-                assert!(
-                    Tensor::muon_step_many_(&refs(&pg), &refs(&mg), &refs(&gg), &scales, &settings).unwrap()
-                );
-            }
+            assert!(no_grad_run(|| {
+                Tensor::muon_step_many_(&refs(&pg), &refs(&mg), &refs(&gg), &scales, &settings).unwrap()
+            }));
             for (a, b) in mg.iter().zip(ms).chain(gg.iter().zip(gs)) {
                 assert_bits_eq(a, b, "read-only");
             }
@@ -214,8 +194,6 @@ fn run_5param_musgd(
                 0.02,
                 0.937,
                 5e-4,
-                true,
-                false,
             ),
             mk_group(
                 "decay.cls",
@@ -224,16 +202,14 @@ fn run_5param_musgd(
                 0.06,
                 0.937,
                 5e-4,
-                true,
-                false,
             ),
-            mk_group("bn", vec![("bn".into(), ps[4].clone())], &[], 0.02, 0.937, 0.0, true, false),
+            mk_group("bn", vec![("bn".into(), ps[4].clone())], &[], 0.02, 0.937, 0.0),
         ];
         MuSgd::with_ortho_and_geo(groups, MuSgdWeights { muon: 0.5, sgd: 0.5 }, ortho, geo).unwrap()
     };
     let (mut co, mut go) = (mk(&cp), mk(&gp));
     for _ in 0..steps {
-        step_pair(&mut co, &mut go, &cp, &gp, dev, |_, pc| {
+        step_opt_pair(&mut co, &mut go, &cp, &gp, dev, |_, pc| {
             Some(Tensor::rand_uniform(pc.shape().clone(), -0.3, 0.3, &mut rng))
         });
     }
@@ -358,9 +334,7 @@ fn musgd_multi_group_geomuon_alias_and_overflow() {
     let (p0_m, p1_m, p0_s, p1_s) =
         (to_gpu_leaf(&w0, dev), to_gpu_leaf(&w1, dev), to_gpu_leaf(&w0, dev), to_gpu_leaf(&w1, dev));
     let (g0_g, g1_g) = (to_dev(&g0, dev), to_dev(&g1, dev));
-    let grp = |n, wn: &str, p: &Tensor, lr| {
-        mk_group(n, vec![(wn.into(), p.clone())], &[], lr, 0.9, 0.01, true, false)
-    };
+    let grp = |n, wn: &str, p: &Tensor, lr| mk_group(n, vec![(wn.into(), p.clone())], &[], lr, 0.9, 0.01);
     let mut multi = MuSgd::new(vec![grp("g0", "w0", &p0_m, 0.03), grp("g1", "w1", &p1_m, 0.07)]).unwrap();
     let mut s0 = MuSgd::new(vec![grp("g0", "w0", &p0_s, 0.03)]).unwrap();
     let mut s1 = MuSgd::new(vec![grp("g1", "w1", &p1_s, 0.07)]).unwrap();
@@ -392,8 +366,8 @@ fn musgd_multi_group_geomuon_alias_and_overflow() {
     let (p0, p1) = (to_gpu_leaf(&a0, dev), to_gpu_leaf(&a1, dev));
     let mut ov = MuSgd::with_ortho(
         vec![
-            mk_group("decay", vec![("w0".into(), p0.clone())], &[], 1.0, 0.9, 0.0, true, false),
-            mk_group("decay.cls", vec![("w1".into(), p1.clone())], &[], 2.0e38, 0.9, 0.0, true, false),
+            mk_group("decay", vec![("w0".into(), p0.clone())], &[], 1.0, 0.9, 0.0),
+            mk_group("decay.cls", vec![("w1".into(), p1.clone())], &[], 2.0e38, 0.9, 0.0),
         ],
         MuSgdWeights { muon: 1.0, sgd: 0.0 },
         MuonOrtho::Polar4,
@@ -410,7 +384,8 @@ fn musgd_multi_group_geomuon_alias_and_overflow() {
         let dc = Tensor::rand_uniform([32, 1, 3, 3], -0.5, 0.5, &mut rng).requires_grad_();
         let dg = to_gpu_leaf(&dc, dev);
         let mk = |p: &Tensor| {
-            let g = mk_group("decay", vec![("dw".into(), p.clone())], &[true], 0.02, 0.9, 5e-4, nest, false);
+            let g =
+                mk_group("decay", vec![("dw".into(), p.clone())], &[true], 0.02, 0.9, 5e-4).nesterov(nest);
             mk_geo_musgd(vec![g], MuSgdWeights { muon: 1.0, sgd: sgd_w }, false)
         };
         let (mut oc, mut og) = (mk(&dc), mk(&dg));
@@ -420,9 +395,14 @@ fn musgd_multi_group_geomuon_alias_and_overflow() {
             } else {
                 Tensor::rand_uniform([32, 1, 3, 3], -scale, scale, &mut rng)
             };
-            step_pair(&mut oc, &mut og, std::slice::from_ref(&dc), std::slice::from_ref(&dg), dev, |_, _| {
-                Some(g.clone())
-            });
+            step_opt_pair(
+                &mut oc,
+                &mut og,
+                std::slice::from_ref(&dc),
+                std::slice::from_ref(&dg),
+                dev,
+                |_, _| Some(g.clone()),
+            );
         }
         assert_all_finite(&dg, name);
         close_or_nan(&dg, &dc, name);
@@ -463,62 +443,48 @@ fn musgd_fused_gpu_normuon_and_cautious_parity() {
         let (is_geo, mixed_caut) = (geo == MuonGeoMode::Geo, tag == "both_polar4_mixed_caut");
         let mk = |ps: &[Tensor]| {
             let pick = |idxs: &[usize]| idxs.iter().map(|&i| (format!("w{i}"), ps[i].clone())).collect();
-            let dw = |m: &'static [bool]| if is_geo { m } else { &[] };
+            let grp = |n, idxs: &[usize], m: &'static [bool], lr, mom, wd, nest, caut| {
+                mk_group(n, pick(idxs), if is_geo { m } else { &[] }, lr, mom, wd)
+                    .nesterov(nest)
+                    .cautious(caut)
+            };
             let groups = if multi_group {
                 vec![
-                    mk_group(
+                    grp(
                         "decay",
-                        pick(&[0, 1, 2, 3, 7]),
-                        dw(&[false, false, false, false, true]),
+                        &[0, 1, 2, 3, 7],
+                        &[false, false, false, false, true],
                         0.02,
                         0.937,
                         5e-4,
                         nesterov,
                         cautious_all || mixed_caut,
                     ),
-                    mk_group(
+                    grp(
                         "decay.cls",
-                        pick(&[4, 5, 6, 8]),
-                        dw(&[false, false, false, true]),
+                        &[4, 5, 6, 8],
+                        &[false, false, false, true],
                         0.06,
                         0.937,
                         5e-4,
                         nesterov,
                         cautious_all,
                     ),
-                    mk_group(
-                        "bn",
-                        vec![("bn".into(), ps[9].clone())],
-                        &[],
-                        0.02,
-                        0.937,
-                        0.0,
-                        true,
-                        cautious_all,
-                    ),
+                    grp("bn", &[9], &[], 0.02, 0.937, 0.0, true, cautious_all),
                 ]
             } else {
                 vec![
-                    mk_group(
+                    grp(
                         "decay",
-                        pick(&[0, 1, 2, 3, 4, 5, 6, 7, 8]),
-                        dw(&[false, false, false, false, false, false, false, true, true]),
+                        &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+                        &[false, false, false, false, false, false, false, true, true],
                         0.03,
                         0.9,
                         5e-4,
                         nesterov,
                         cautious_all,
                     ),
-                    mk_group(
-                        "bn",
-                        vec![("bn".into(), ps[9].clone())],
-                        &[],
-                        0.03,
-                        0.0,
-                        0.0,
-                        false,
-                        cautious_all,
-                    ),
+                    grp("bn", &[9], &[], 0.03, 0.0, 0.0, false, cautious_all),
                 ]
             };
             let opt =
@@ -531,7 +497,7 @@ fn musgd_fused_gpu_normuon_and_cautious_parity() {
                 let lr = if step == 0 { 0.0 } else { 0.02 };
                 (co.groups_mut()[0].lr, go.groups_mut()[0].lr) = (lr, lr);
             }
-            step_pair(&mut co, &mut go, &cp, &gp, dev, |_, pc| {
+            step_opt_pair(&mut co, &mut go, &cp, &gp, dev, |_, pc| {
                 Some(Tensor::rand_uniform(pc.shape().clone(), -0.3, 0.3, &mut rng))
             });
         }
@@ -560,16 +526,8 @@ fn musgd_fused_gpu_normuon_and_cautious_parity() {
         [("decay", 0.02, "a", &many_ps[..8]), ("decay.cls", 0.06, "b", &many_ps[8..])]
             .into_iter()
             .map(|(n, lr, pfx, sl)| {
-                mk_group(
-                    n,
-                    sl.iter().enumerate().map(|(i, p)| (format!("{pfx}{i}"), p.clone())).collect(),
-                    &dws,
-                    lr,
-                    0.9,
-                    0.0,
-                    true,
-                    true,
-                )
+                let named = sl.iter().enumerate().map(|(i, p)| (format!("{pfx}{i}"), p.clone())).collect();
+                mk_group(n, named, &dws, lr, 0.9, 0.0).cautious(true)
             })
             .collect();
     let mut fused_opt = mk_geo_musgd(many_groups, MuSgdWeights { muon: 0.5, sgd: 0.5 }, true);
@@ -596,7 +554,7 @@ fn musgd_fused_gpu_normuon_cautious_edges_and_aliasing() {
     let mk = |ps: &[Tensor], names: &[&str], dws: &[bool], lr, mom, nest, with_norm| {
         let named = names.iter().zip(ps).map(|(n, p)| ((*n).into(), p.clone())).collect();
         mk_geo_musgd(
-            vec![mk_group("decay", named, dws, lr, mom, 0.0, nest, true)],
+            vec![mk_group("decay", named, dws, lr, mom, 0.0).nesterov(nest).cautious(true)],
             MuSgdWeights { muon: 1.0, sgd: 0.0 },
             with_norm,
         )
@@ -616,9 +574,11 @@ fn musgd_fused_gpu_normuon_cautious_edges_and_aliasing() {
             mk(&cp, &["d", "dw"], &[false, true], 0.1, 0.95, false, with_norm),
             mk(&gp, &["d", "dw"], &[false, true], 0.1, 0.95, false, with_norm),
         );
-        step_pair(&mut oc, &mut og, &cp, &gp, dev, |_, p| Some(Tensor::full(p.shape().clone(), 10.0f32)));
+        step_opt_pair(&mut oc, &mut og, &cp, &gp, dev, |_, p| Some(Tensor::full(p.shape().clone(), 10.0f32)));
         let mid: Vec<Vec<f32>> = gp.iter().map(f32s).collect();
-        step_pair(&mut oc, &mut og, &cp, &gp, dev, |_, p| Some(Tensor::full(p.shape().clone(), -1e-4f32)));
+        step_opt_pair(&mut oc, &mut og, &cp, &gp, dev, |_, p| {
+            Some(Tensor::full(p.shape().clone(), -1e-4f32))
+        });
         for (i, tag) in [(0, "dense"), (1, "dw")] {
             assert_eq!(f32s(&gp[i]), mid[i], "all-disagree {tag} with_norm={with_norm}");
             close_nc(&gp[i], &cp[i], &format!("all-disagree {tag} parity"));
@@ -641,26 +601,19 @@ fn musgd_fused_gpu_normuon_cautious_edges_and_aliasing() {
             ]
         });
         let vs_c: Vec<Tensor> = shapes.iter().map(|s| Tensor::zeros([s[0]])).collect();
-        let up = |ts: &[Tensor]| ts.iter().map(|t| to_dev(t, dev)).collect::<Vec<_>>();
-        let (ps_g, ms_g, gs_g, vs_g) = (up(&ps_c), up(&ms_c), up(&gs_c), up(&vs_c));
+        let (ps_g, ms_g, gs_g, vs_g) =
+            (up_all(&ps_c, dev), up_all(&ms_c, dev), up_all(&gs_c, dev), up_all(&vs_c, dev));
         let scales = [muon_scale_geo(&[8, 12]), muon_scale_geo(&[12, 8]), 1.0, 1.0, 1.0];
         let settings = nc_settings(false);
-        {
-            let _g = no_grad();
-            assert!(
-                Tensor::muon_step_many_ext_(
-                    &refs(&ps_g),
-                    &refs(&ms_g),
-                    &refs(&gs_g),
-                    Some(&refs(&vs_g)),
-                    &scales,
-                    None,
-                    &[false, false, true, false, false],
-                    &settings
-                )
-                .unwrap()
-            );
-        }
+        assert!(muon_ext(
+            &refs(&ps_g),
+            &refs(&ms_g),
+            &refs(&gs_g),
+            Some(&refs(&vs_g)),
+            &scales,
+            &[false, false, true, false, false],
+            &settings
+        ));
         assert!(f32s(&ps_g[0]).iter().all(|a| a.is_finite() && *a < 0.0));
         assert_bits_eq(&ps_g[1], &ps_c[1], "zero grad param");
         assert_bits_eq(&vs_g[1], &vs_c[1], "zero grad v");
@@ -684,7 +637,7 @@ fn musgd_fused_gpu_normuon_cautious_edges_and_aliasing() {
         let mut gv = vec![0.2f32; pc.numel()];
         gv[3] = f32::NAN;
         let g = Tensor::from_vec(gv, shape).unwrap();
-        step_pair(&mut oc, &mut og, std::slice::from_ref(&pc), std::slice::from_ref(&pg), dev, |_, _| {
+        step_opt_pair(&mut oc, &mut og, std::slice::from_ref(&pc), std::slice::from_ref(&pg), dev, |_, _| {
             Some(g.clone())
         });
         close_nc(&pg, &pc, if dw { "nan dw" } else { "nan dense" });
@@ -699,37 +652,18 @@ fn musgd_fused_gpu_normuon_cautious_edges_and_aliasing() {
         let v0 = gpu_zeros(&[8], dev);
         let settings = nc_settings(true);
         let (p0_before, v0_before) = (f32s(&p0), f32s(&v0));
-        {
-            let _g = no_grad();
-            assert!(
-                !Tensor::muon_step_many_ext_(
-                    &[&p0, &p1],
-                    &[&m0, &m1],
-                    &[&g0, &g0],
-                    Some(&[&v0, &v0]),
-                    &[1.0, 1.0],
-                    None,
-                    &[false, false],
-                    &settings
-                )
-                .unwrap()
-            );
-            let v_big = gpu_zeros(&[8, 1], dev);
-            let (v_1d, p_s, m_s) = (v_big.reshape([8]).unwrap(), ru(&[8, 1], 0.5), ru(&[8, 1], 0.5));
-            assert!(
-                !Tensor::muon_step_many_ext_(
-                    &[&p_s],
-                    &[&m_s],
-                    &[&v_big],
-                    Some(&[&v_1d]),
-                    &[1.0],
-                    None,
-                    &[false],
-                    &settings
-                )
-                .unwrap()
-            );
-        }
+        assert!(!muon_ext(
+            &[&p0, &p1],
+            &[&m0, &m1],
+            &[&g0, &g0],
+            Some(&[&v0, &v0]),
+            &[1.0, 1.0],
+            &[false, false],
+            &settings
+        ));
+        let v_big = gpu_zeros(&[8, 1], dev);
+        let (v_1d, p_s, m_s) = (v_big.reshape([8]).unwrap(), ru(&[8, 1], 0.5), ru(&[8, 1], 0.5));
+        assert!(!muon_ext(&[&p_s], &[&m_s], &[&v_big], Some(&[&v_1d]), &[1.0], &[false], &settings));
         assert_eq!((f32s(&p0), f32s(&v0)), (p0_before, v0_before));
         check_cross_group_alias_musgd(dev, &mut rng, true, true, "norm+caut alias");
     }

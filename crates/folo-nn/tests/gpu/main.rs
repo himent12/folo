@@ -5,7 +5,7 @@
 
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Device, Error as CoreError, Grads, Tensor, no_grad};
+use folo_core::{DType, Device, Error as CoreError, Grads, Tensor};
 use folo_nn::optim::*;
 use folo_nn::*;
 
@@ -13,8 +13,9 @@ use folo_nn::*;
 mod common;
 
 pub(crate) use common::{
-    assert_all_finite, assert_bits_eq, close_or_nan_tol, close_tol as close, f32s, gpu, gpu_zeros, grads_map,
-    paired_grads, randomize_bn, to_dev, to_gpu_leaf,
+    TensorModule, assert_all_finite, assert_bits_eq, clone_leaf, close_or_nan_tol, close_tol as close, f32s,
+    gpu, gpu_zeros, grads_map, mk_opt, no_grad_run, paired_grads, paired_leaves, randomize_bn, refs,
+    step_opt_pair, t_f32, to_dev, to_gpu_leaf,
 };
 
 macro_rules! gpu {
@@ -57,6 +58,15 @@ fn dot_grads(ps: &[Tensor], gs: &[Tensor]) -> Grads {
         loss = loss.add(&p.mul(&to_dev(g, p.device())).unwrap().sum_all().unwrap()).unwrap();
     }
     loss.backward().unwrap()
+}
+
+fn dot_grad(p: &Tensor, g: &Tensor) -> Grads {
+    dot_grads(std::slice::from_ref(p), std::slice::from_ref(g))
+}
+
+fn unit_bn(g: Tensor, b: Tensor, dev: Device, mom: f64) -> BatchNorm2d {
+    let c = g.numel();
+    BatchNorm2d::from_tensors(g, b, gpu_zeros(&[c], dev), to_dev(&Tensor::ones([c]), dev), 1e-3, mom).unwrap()
 }
 
 struct Net {
@@ -139,16 +149,13 @@ fn device_movement_and_training_steps_match_cpu() {
         let make = || {
             let n = Net::new(5);
             let sg = StandardGroups::from_module(&n);
-            let opt: Box<dyn Optimizer> = match kind {
-                OptimKind::AdamW => Box::new(AdamW::new(sg.into_groups(1e-3, 0.9, 5e-4)).unwrap()),
-                OptimKind::Sgd => Box::new(Sgd::new(sg.into_groups(0.05, 0.9, 5e-4)).unwrap()),
-                OptimKind::MuSgd => Box::new(
-                    MuSgd::new(sg.into_boosted_groups(0.05, 0.9, 5e-4, |k| k.starts_with("head."), 3.0))
-                        .unwrap(),
-                ),
+            let groups = match kind {
+                OptimKind::AdamW => sg.into_groups(1e-3, 0.9, 5e-4),
+                OptimKind::Sgd => sg.into_groups(0.05, 0.9, 5e-4),
+                OptimKind::MuSgd => sg.into_boosted_groups(0.05, 0.9, 5e-4, |k| k.starts_with("head."), 3.0),
             };
             let ema = ModelEma::with_params(Net::new(6), &n, 0.9, 2.0).unwrap();
-            (n, opt, ema)
+            (n, mk_opt(kind, groups), ema)
         };
         let step = |n: &Net, o: &mut Box<dyn Optimizer>, e: &mut ModelEma<Net>, inp: &Tensor| {
             let out = n.forward(inp);
@@ -274,7 +281,7 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
     let mean = xs.iter().map(|&a| a as f64).sum::<f64>() / 8.0;
     let var = xs.iter().map(|&a| (a as f64 - mean).powi(2)).sum::<f64>() / 8.0;
     let (xh, gh, bh) = (
-        to_gpu_leaf(&Tensor::from_vec(xs.clone(), [2, 1, 2, 2]).unwrap(), dev),
+        to_gpu_leaf(&t_f32(&xs, [2, 1, 2, 2]), dev),
         to_gpu_leaf(&Tensor::ones([1]), dev),
         to_gpu_leaf(&Tensor::zeros([1]), dev),
     );
@@ -289,14 +296,14 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
     }
     let rv_want = 0.5 + 0.5 * var * 8.0 / 7.0;
     assert!((f32s(&rvh)[0] as f64 - rv_want).abs() <= 1e-3 * rv_want);
-    let wh = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 3.0, -1.0, 2.0, 0.25, -0.5], [2, 1, 2, 2]).unwrap();
+    let wh = t_f32(&[1.0, -2.0, 0.5, 3.0, -1.0, 2.0, 0.25, -0.5], [2, 1, 2, 2]);
     let g_h = yh.mul(&to_dev(&wh, dev)).unwrap().sum_all().unwrap().backward().unwrap();
     assert!(f32s(g_h.get(&xh).unwrap()).iter().all(|d| d.is_finite() && d.abs() < 1e-13));
     let wv = f32s(&wh);
-    let db_want: f32 = wv.iter().sum();
-    let dg_want: f32 = wv.iter().zip(&ys).map(|(w, y)| w * y).sum();
-    assert!((f32s(g_h.get(&bh).unwrap())[0] - db_want).abs() < 1e-3);
-    assert!((f32s(g_h.get(&gh).unwrap())[0] - dg_want).abs() < 1e-2);
+    assert!((f32s(g_h.get(&bh).unwrap())[0] - wv.iter().sum::<f32>()).abs() < 1e-3);
+    assert!(
+        (f32s(g_h.get(&gh).unwrap())[0] - wv.iter().zip(&ys).map(|(w, y)| w * y).sum::<f32>()).abs() < 1e-2
+    );
 
     // Ordinary large-mean (1000 ± 0.5) SiLU forward/backward vs CPU reference.
     let x1k = Tensor::from_vec(
@@ -304,21 +311,10 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
         [2, 1, 2, 2],
     )
     .unwrap();
-    let (g1k, b1k) =
-        (Tensor::from_slice(&[1.3f32], [1]).unwrap(), Tensor::from_slice(&[-0.2f32], [1]).unwrap());
+    let (g1k, b1k) = (t_f32(&[1.3], [1]), t_f32(&[-0.2], [1]));
     let run_1k = |d: Device| {
         let (x, g, b) = (to_gpu_leaf(&x1k, d), to_gpu_leaf(&g1k, d), to_gpu_leaf(&b1k, d));
-        let y = BatchNorm2d::from_tensors(
-            g.clone(),
-            b.clone(),
-            gpu_zeros(&[1], d),
-            to_dev(&Tensor::ones([1]), d),
-            1e-3,
-            0.1,
-        )
-        .unwrap()
-        .forward_act(&x, Activation::Silu)
-        .unwrap();
+        let y = unit_bn(g.clone(), b.clone(), d, 0.1).forward_act(&x, Activation::Silu).unwrap();
         let gr = y.mul(&to_dev(&wh, d)).unwrap().sum_all().unwrap().backward().unwrap();
         (y, gr.get(&x).unwrap().clone(), gr.get(&g).unwrap().clone(), gr.get(&b).unwrap().clone())
     };
@@ -334,19 +330,10 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
     ];
     grad_check_with(
         |v| {
-            let bn = BatchNorm2d::from_tensors(
-                v[1].to_device(dev)?,
-                v[2].to_device(dev)?,
-                gpu_zeros(&[3], dev),
-                to_dev(&Tensor::ones([3]), dev),
-                1e-3,
-                0.03,
-            )
-            .map_err(|e| CoreError::Autograd(e.to_string()))?;
-            let y = bn
-                .forward_act(&v[0].to_device(dev)?, Activation::Silu)
-                .map_err(|e| CoreError::Autograd(e.to_string()))?;
-            y.to_device(Device::Cpu)
+            let bn = unit_bn(v[1].to_device(dev)?, v[2].to_device(dev)?, dev, 0.03);
+            bn.forward_act(&v[0].to_device(dev)?, Activation::Silu)
+                .map_err(|e| CoreError::Autograd(e.to_string()))?
+                .to_device(Device::Cpu)
         },
         &inputs,
         &GradCheck { eps: 1e-2, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 7 },
@@ -367,23 +354,16 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
         randomize_bn(m.bn.as_ref().unwrap(), c2, r);
         m.eval();
         let x = Tensor::randn([2, c1, 13, 11], 0.0, 1.0, r);
-        let want = {
-            let _g = no_grad();
-            m.forward(&x).unwrap()
-        };
+        let want = no_grad_run(|| m.forward(&x).unwrap());
         m.to_device(dev).unwrap();
         let xg = to_dev(&x, dev);
-        {
-            let _g = no_grad();
-            close(&m.forward(&xg).unwrap(), &want, 1e-4, 1e-4, "folded");
-        }
+        no_grad_run(|| close(&m.forward(&xg).unwrap(), &want, 1e-4, 1e-4, "folded"));
         let y = m.forward(&xg).unwrap();
         close(&y, &want, 1e-4, 1e-4, "composite");
         assert!(y.sum_all().unwrap().backward().unwrap().get(&m.bn.as_ref().unwrap().weight).is_some());
         m.fuse_().unwrap();
         assert_eq!(m.conv.weight.device(), dev);
-        let _g = no_grad();
-        close(&m.forward(&xg).unwrap(), &want, 1e-4, 1e-4, "fused");
+        no_grad_run(|| close(&m.forward(&xg).unwrap(), &want, 1e-4, 1e-4, "fused"));
     }
 }
 
@@ -394,28 +374,24 @@ fn fused_optimizer_and_multi_tensor_kernels() {
     let rng = &mut Rng::seed(40);
     let p0 = Tensor::randn([3, 7, 13], 0.0, 1.0, rng);
     let grads: Vec<Tensor> = (0..3).map(|_| Tensor::randn([3, 7, 13], 0.0, 0.5, rng)).collect();
-    for (what, is_adam, mom, wd, nesterov) in [
-        ("sgd plain", false, 0.0, 0.0, false),
-        ("sgd decay", false, 0.0, 1e-2, false),
-        ("sgd mom", false, 0.9, 0.0, false),
-        ("sgd nest+wd", false, 0.937, 5e-4, true),
-        ("adamw", true, 0.9, 0.0, false),
-        ("adamw wd", true, 0.9, 0.05, false),
+    for (what, kind, mom, wd, nesterov) in [
+        ("sgd plain", OptimKind::Sgd, 0.0, 0.0, false),
+        ("sgd decay", OptimKind::Sgd, 0.0, 1e-2, false),
+        ("sgd mom", OptimKind::Sgd, 0.9, 0.0, false),
+        ("sgd nest+wd", OptimKind::Sgd, 0.937, 5e-4, true),
+        ("adamw", OptimKind::AdamW, 0.9, 0.0, false),
+        ("adamw wd", OptimKind::AdamW, 0.9, 0.05, false),
     ] {
         let run = |d: Device| {
-            let p = to_gpu_leaf(&Tensor::from_vec(f32s(&p0), p0.shape().clone()).unwrap(), d);
+            let p = if d.is_cpu() { clone_leaf(&p0) } else { to_gpu_leaf(&p0, d) };
             let g = ParamGroup::new("g", vec![("p".into(), p.clone())])
                 .lr(0.01)
                 .momentum(mom)
                 .weight_decay(wd)
                 .nesterov(nesterov);
-            let mut opt: Box<dyn Optimizer> = if is_adam {
-                Box::new(AdamW::new(vec![g]).unwrap())
-            } else {
-                Box::new(Sgd::new(vec![g]).unwrap())
-            };
+            let mut opt = mk_opt(kind, vec![g]);
             for gr in &grads {
-                opt.step(&dot_grads(std::slice::from_ref(&p), std::slice::from_ref(gr))).unwrap();
+                opt.step(&dot_grad(&p, gr)).unwrap();
             }
             (p, opt.state_tensors().unwrap())
         };
@@ -462,16 +438,8 @@ fn fused_optimizer_and_multi_tensor_kernels() {
         for i in 0..sizes.len() {
             assert!(pa[i].optimizer_step_(&g[i], &sa[i].iter().collect::<Vec<_>>(), &step).unwrap());
         }
-        let ss: Vec<Vec<&Tensor>> = sb.iter().map(|s| s.iter().collect()).collect();
-        assert!(
-            Tensor::optimizer_step_many_(
-                &pb.iter().collect::<Vec<_>>(),
-                &g.iter().collect::<Vec<_>>(),
-                &ss,
-                &step
-            )
-            .unwrap()
-        );
+        let ss: Vec<Vec<&Tensor>> = sb.iter().map(|s| refs(s)).collect();
+        assert!(Tensor::optimizer_step_many_(&refs(&pb), &refs(&g), &ss, &step).unwrap());
         for i in 0..sizes.len() {
             assert_eq!(f32s(&pa[i]), f32s(&pb[i]), "{step:?}[{i}]");
             for (a, b) in sa[i].iter().zip(&sb[i]) {
@@ -490,15 +458,7 @@ fn fused_optimizer_and_multi_tensor_kernels() {
     let base: Vec<Tensor> = (0..5).map(|_| to_dev(&Tensor::randn([4, 3, 11], 0.0, 1.0, rng), dev)).collect();
     let (pa, pb) = (copy(&base), copy(&base));
     let step = OptimStep::Axpby { a: 1.0, b: -0.002 };
-    assert!(
-        Tensor::optimizer_step_many_(
-            &pb.iter().collect::<Vec<_>>(),
-            &views.iter().collect::<Vec<_>>(),
-            &vec![Vec::new(); 5],
-            &step
-        )
-        .unwrap()
-    );
+    assert!(Tensor::optimizer_step_many_(&refs(&pb), &refs(&views), &vec![Vec::new(); 5], &step).unwrap());
     for ((a, b), v) in pa.iter().zip(&pb).zip(&views) {
         a.add_scaled_assign(v, -0.002).unwrap();
         assert_eq!(f32s(a), f32s(b));
@@ -518,7 +478,7 @@ fn fused_optimizer_and_multi_tensor_kernels() {
         for x in &xa {
             assert!(x.unscale_check_(4.0, &fa).unwrap());
         }
-        assert!(Tensor::unscale_check_many_(&xb.iter().collect::<Vec<_>>(), 4.0, &fb).unwrap());
+        assert!(Tensor::unscale_check_many_(&refs(&xb), 4.0, &fb).unwrap());
         for (a, b) in xa.iter().zip(&xb) {
             assert_eq!(f32s(a), f32s(b));
         }
@@ -581,9 +541,7 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
     let mut eacc = GradAccumulator::new(std::slice::from_ref(&dp));
     let mut put = |vals: [f32; 4]| {
         eacc.zero();
-        let mut g = Grads::default();
-        g.insert(&dp, to_dev(&Tensor::from_slice(&vals, [4]).unwrap(), dev));
-        eacc.add_owned(g).unwrap();
+        eacc.add_owned(grads_map(&[(&dp, to_dev(&t_f32(&vals, [4]), dev))])).unwrap();
         eacc.global_norm().unwrap()
     };
     let tiny = f32::from_bits(1);
@@ -594,10 +552,8 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
     assert_eq!(put([1.0, f32::INFINITY, 2.0, 3.0]), f64::INFINITY);
     assert!(put([1.0, f32::INFINITY, f32::NAN, 3.0]).is_nan());
     let dp2 = gpu_zeros(&[4], dev).requires_grad_();
-    let sg = to_dev(&Tensor::from_slice(&[3.0f32, 0.0, 0.0, 0.0], [4]).unwrap(), dev);
-    let mut sm = Grads::default();
-    sm.insert(&dp, sg.clone());
-    sm.insert(&dp2, sg);
+    let sg = to_dev(&t_f32(&[3.0, 0.0, 0.0, 0.0], [4]), dev);
+    let sm = grads_map(&[(&dp, sg.clone()), (&dp2, sg)]);
     assert!((global_grad_norm(&[dp, dp2], &sm).unwrap() - 18.0f64.sqrt()).abs() <= 1e-6);
 
     // RunningStats all_finite / capture_training / restore / eval on GPU.
@@ -607,10 +563,7 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
     let mut snap = RunningStats::capture_training(&m).unwrap();
     assert!(snap.len() == 4 && snap.all_finite_live().unwrap());
     let buf = m.named_buffers().into_iter().nth(3).unwrap().1;
-    let write_buf = |vals: &[f32]| {
-        let _g = no_grad();
-        buf.copy_from(&to_dev(&Tensor::from_slice(vals, [4]).unwrap(), dev)).unwrap();
-    };
+    let write_buf = |vals: &[f32]| no_grad_run(|| buf.copy_from(&to_dev(&t_f32(vals, [4]), dev)).unwrap());
     write_buf(&[1.5, 2.5, 3.5, 4.5]);
     snap.recapture().unwrap();
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -621,28 +574,26 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
     }
     m.eval();
     assert!(RunningStats::all_finite_eval(&m).unwrap());
-    {
-        let _g = no_grad();
-        buf.fill_assign(f32::INFINITY).unwrap();
-    }
+    no_grad_run(|| buf.fill_assign(f32::INFINITY).unwrap());
     assert!(!RunningStats::all_finite_eval(&m).unwrap());
 
     // norm_partials_many (AbsMax, ScaledSquares, NaN), scale_many_, and huge-finite clip.
-    {
-        let _g = no_grad();
+    no_grad_run(|| {
         let sizes: Vec<usize> = (0..25).map(|i| [1, 255, 256, 257, 1000, 3, 40_000][i % 7] + i).collect();
         let xs: Vec<Tensor> = sizes
             .iter()
             .enumerate()
             .map(|(i, &n)| to_dev(&Tensor::randn([n], 0.0, [1e-3, 1.0, 50.0][i % 3], rng), dev))
             .collect();
-        let refs: Vec<&Tensor> = xs.iter().collect();
-        let peak =
-            Tensor::norm_partials_many(&refs, NormReduce::AbsMax, None).unwrap().unwrap().max_all().unwrap();
+        let xrefs = refs(&xs);
+        let max_of = |ts: &[&Tensor]| {
+            Tensor::norm_partials_many(ts, NormReduce::AbsMax, None).unwrap().unwrap().max_all().unwrap()
+        };
+        let peak = max_of(&xrefs);
         let want_peak = xs.iter().flat_map(f32s).map(f32::abs).fold(0.0f32, f32::max);
         assert_eq!(peak.item::<f32>().unwrap(), want_peak);
         let h = peak.sqrt().unwrap().recip().unwrap();
-        let parts = Tensor::norm_partials_many(&refs, NormReduce::ScaledSquares, Some(&h)).unwrap().unwrap();
+        let parts = Tensor::norm_partials_many(&xrefs, NormReduce::ScaledSquares, Some(&h)).unwrap().unwrap();
         let p = parts.numel();
         assert_eq!(p, sizes.iter().map(|n| n.div_ceil(256)).sum::<usize>());
         let hv = h.item::<f32>().unwrap();
@@ -652,37 +603,28 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
                 <= (16 + p.div_ceil(256)) as f64 * f64::powi(2.0, -24) * exact
         );
 
-        let nan = to_dev(&Tensor::from_slice(&[1.0f32, f32::NAN, -3.0], [3]).unwrap(), dev);
-        assert!(
-            Tensor::norm_partials_many(&[&nan, &xs[0]], NormReduce::AbsMax, None)
-                .unwrap()
-                .unwrap()
-                .max_all()
-                .unwrap()
-                .item::<f32>()
-                .unwrap()
-                .is_nan()
-        );
+        let nan = to_dev(&t_f32(&[1.0, f32::NAN, -3.0], [3]), dev);
+        assert!(max_of(&[&nan, &xs[0]]).item::<f32>().unwrap().is_nan());
 
         let (f1, f2) = (to_dev(&Tensor::full([1], 0.37), dev), to_dev(&Tensor::full([1], 1.9), dev));
         let (a, b): (Vec<Tensor>, Vec<Tensor>) =
             xs.iter().map(|x| (x.mul_scalar(1.0).unwrap(), x.mul_scalar(1.0).unwrap())).unzip();
-        assert!(Tensor::scale_many_(&b.iter().collect::<Vec<_>>(), &f1, &f2).unwrap());
+        assert!(Tensor::scale_many_(&refs(&b), &f1, &f2).unwrap());
         for (x, y) in a.iter().zip(&b) {
             x.mul_assign(&f1).unwrap();
             x.mul_assign(&f2).unwrap();
             assert_eq!(f32s(x), f32s(y));
         }
         assert!(!Tensor::scale_many_(&[&b[0], &f1], &f1, &f2).unwrap());
-    }
+    });
     for vals in [[1e20f32, -2e20, 3e19, 0.0], [1e38, -1e38, 3e38, 2e38]] {
         let p = Tensor::zeros([4]).requires_grad_();
         let dp = to_gpu_leaf(&p, dev);
-        let g = Tensor::from_slice(&vals, [4]).unwrap();
+        let g = t_f32(&vals, [4]);
         let (mut cpu, mut gpu) =
             (GradAccumulator::new(std::slice::from_ref(&p)), GradAccumulator::new(std::slice::from_ref(&dp)));
-        cpu.add(&dot_grads(std::slice::from_ref(&p), std::slice::from_ref(&g))).unwrap();
-        gpu.add(&dot_grads(std::slice::from_ref(&dp), std::slice::from_ref(&g))).unwrap();
+        cpu.add(&dot_grad(&p, &g)).unwrap();
+        gpu.add(&dot_grad(&dp, &g)).unwrap();
         cpu.clip_grad_norm(10.0).unwrap();
         gpu.clip_grad_norm(10.0).unwrap();
         close(gpu.grad(&dp).unwrap(), cpu.grad(&p).unwrap(), 1e-5, 1e-5, "huge clip");
@@ -743,6 +685,27 @@ fn amp_linear_composite(l: &Linear, x: &Tensor) -> folo_core::Result<Tensor> {
     y.reshape(dims)
 }
 
+#[track_caller]
+fn check_amp_grads(got: &Grads, want: &Grads, leaves: &[&Tensor], f32_seed: Option<&Grads>, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    if let Some(wide) = f32_seed {
+        assert_eq!(wide.len(), want.len(), "{what}");
+    }
+    for &t in leaves {
+        assert_eq!(got.get(t).is_some(), t.requires_grad(), "{what}: {:?}", t.dims());
+        if let Some(g) = got.get(t) {
+            let w = want.get(t).unwrap();
+            assert_eq!((g.dtype(), w.dtype()), (t.dtype(), t.dtype()), "{what}: {:?}", t.dims());
+            assert_bits_eq(g, w, &format!("{what}: {:?}", t.dims()));
+            if let Some(wide) = f32_seed {
+                let s = wide.get(t).unwrap();
+                assert_eq!(s.dtype(), t.dtype(), "{what}: F32 seed");
+                close(s, w, 2e-2, 2e-2, &format!("{what}: F32 seed"));
+            }
+        }
+    }
+}
+
 #[test]
 fn autocast_linear_with_frozen_computed_and_native_f16_operands() {
     let dev = gpu!();
@@ -768,49 +731,40 @@ fn autocast_linear_with_frozen_computed_and_native_f16_operands() {
             });
             let run = |f: &dyn Fn(&Linear, &Tensor) -> Tensor| {
                 let _amp = folo_core::autocast();
-                let of = |t: &Tensor| match params {
-                    Params::Computed => t.mul_scalar(1.5).unwrap(),
-                    _ => t.clone(),
+                let of = |t: &Tensor| {
+                    if params == Params::Computed { t.mul_scalar(1.5).unwrap() } else { t.clone() }
                 };
                 let l = Linear::from_tensors(of(&w), Some(of(&b))).unwrap();
                 // The layer runs twice, so every gradient of a parameter is a sum.
                 f(&l, &x).add(&f(&l, &x.silu().unwrap())).unwrap()
             };
             let what = format!("{params:?}, frozen {frozen:03b}");
-            let y = run(&|l, x| l.forward(x).unwrap());
-            let want_y = run(&|l, x| amp_linear_composite(l, x).unwrap());
+            let (y, want_y) =
+                (run(&|l, x| l.forward(x).unwrap()), run(&|l, x| amp_linear_composite(l, x).unwrap()));
             assert_eq!(y.dtype(), DType::F16, "{what}");
             assert_bits_eq(&y, &want_y, &what);
-            let seed =
-                to_dev(&Tensor::randn(y.dims(), 0.0, 1.0, &mut rng), dev).to_dtype(DType::F16).unwrap();
-            let (got, want) = (y.backward_with(&seed).unwrap(), want_y.backward_with(&seed).unwrap());
-            assert_eq!(got.len(), want.len(), "{what}");
-            for t in [&x, &w, &b] {
-                assert_eq!(got.get(t).is_some(), t.requires_grad(), "{what}: {:?}", t.dims());
-                if let Some(g) = got.get(t) {
-                    assert_eq!(g.dtype(), t.dtype(), "{what}: {:?}", t.dims());
-                    assert_bits_eq(g, want.get(t).unwrap(), &format!("{what}: {:?}", t.dims()));
-                }
-            }
+            let seed = to_dev(&Tensor::randn(y.dims(), 0.0, 1.0, &mut rng), dev);
+            let seed16 = seed.to_dtype(DType::F16).unwrap();
+            check_amp_grads(
+                &y.backward_with(&seed16).unwrap(),
+                &want_y.backward_with(&seed16).unwrap(),
+                &[&x, &w, &b],
+                None,
+                &what,
+            );
 
             // One call on its own takes an F32 seed for its F16 output, whatever dtype its parameters have.
             let _amp = folo_core::autocast();
             let y = Linear::from_tensors(w.clone(), Some(b.clone())).unwrap().forward(&x).unwrap();
-            let seed = to_dev(&Tensor::randn(y.dims(), 0.0, 1.0, &mut rng), dev);
-            let narrow = y.backward_with(&seed.to_dtype(DType::F16).unwrap()).unwrap();
+            let narrow = y.backward_with(&seed16).unwrap();
             let wide = y.backward_with(&seed).unwrap();
-            assert_eq!(wide.len(), narrow.len(), "{what}");
-            for t in [&x, &w, &b].into_iter().filter(|t| t.requires_grad()) {
-                let (g, n) = (wide.get(t).unwrap(), narrow.get(t).unwrap());
-                assert_eq!(g.dtype(), t.dtype(), "{what}: F32 seed");
-                close(g, n, 2e-2, 2e-2, &format!("{what}: F32 seed"));
-            }
+            check_amp_grads(&narrow, &narrow, &[&x, &w, &b], Some(&wide), &what);
         }
     }
 
     // Without autocast the product is F32, and an operand that F16 cannot hold survives an F16 seed.
-    let x = to_gpu_leaf(&Tensor::ones([1, 1]), dev);
-    let l = Linear::from_tensors(to_gpu_leaf(&Tensor::full([1, 1], 65536.0), dev), None).unwrap();
+    let (x, w) = (to_gpu_leaf(&Tensor::ones([1, 1]), dev), to_gpu_leaf(&Tensor::full([1, 1], 65536.0), dev));
+    let l = Linear::from_tensors(w, None).unwrap();
     let seed = to_dev(&Tensor::ones([1, 1]), dev).to_dtype(DType::F16).unwrap();
     let grads = l.forward(&x).unwrap().backward_with(&seed).unwrap();
     assert_eq!(
@@ -846,13 +800,9 @@ fn autocast_linear_matches_the_composite_bit_for_bit() {
             assert_bits_eq(&y, &want_y, &what);
             // The composite's last `reshape` turns down an F32 seed for its F16 output; the one node takes it.
             let (_, seeded_f32) = run(&linear, DType::F32);
-            assert_eq!((got.len(), seeded_f32.len()), (want.len(), want.len()), "{what}");
-            for t in [Some(&leaf), Some(&l.weight), l.bias.as_ref()].into_iter().flatten() {
-                let (g, w, s) = (got.get(t).unwrap(), want.get(t).unwrap(), seeded_f32.get(t).unwrap());
-                assert_eq!((g.dtype(), s.dtype()), (w.dtype(), w.dtype()), "{what}");
-                assert_bits_eq(g, w, &what);
-                close(s, w, 2e-2, 2e-2, &what);
-            }
+            let leaves: Vec<&Tensor> =
+                [Some(&leaf), Some(&l.weight), l.bias.as_ref()].into_iter().flatten().collect();
+            check_amp_grads(&got, &want, &leaves, Some(&seeded_f32), &what);
         }
     }
     assert_all_kernels_registered();

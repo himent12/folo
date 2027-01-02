@@ -27,23 +27,40 @@ fn header() -> BTreeMap<String, String> {
     h
 }
 
-fn bytes(h: BTreeMap<String, String>, name: &str, data: Vec<u8>) -> Vec<u8> {
+fn write_raw(h: &BTreeMap<String, String>, entries: &[(String, Tensor)]) -> Vec<u8> {
     let mut buf = Vec::new();
+    io::safetensors::write(&mut buf, Some(h), entries).unwrap();
+    buf
+}
+
+fn bytes(h: BTreeMap<String, String>, name: &str, data: Vec<u8>) -> Vec<u8> {
     let n = data.len();
-    io::safetensors::write(
-        &mut buf,
-        Some(&h),
+    write_raw(
+        &h,
         &[
             ("layer.bias".into(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()),
             (name.into(), Tensor::from_vec(data, [n]).unwrap()),
         ],
     )
-    .unwrap();
-    buf
+}
+
+fn bits_of(t: &Tensor) -> Vec<u32> {
+    t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
+}
+
+struct Net(Vec<(String, Tensor)>);
+impl Module for Net {
+    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+        self.0.iter().for_each(|(n, t)| f(n, t, TensorKind::Parameter));
+    }
 }
 
 fn load(data: Vec<u8>) -> Result<ModelFile> {
     ModelFile::from_bytes(bytes(header(), "layer.weight", data))
+}
+
+fn target_w(weight: Tensor) -> Net {
+    Net(vec![("layer.bias".into(), Tensor::zeros([2])), ("layer.weight".into(), weight)])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -170,9 +187,7 @@ fn initializer_preserves_unfused_metadata_and_rebuilds_zero_strips_in_any_order(
         ("a.w3x3".into(), Tensor::from_vec(data, [n]).unwrap()),
         strip("a.w1x3"),
     ];
-    let mut buf = Vec::new();
-    io::safetensors::write(&mut buf, Some(&init_header()), &entries).unwrap();
-    let f = ModelFile::from_bytes(buf).unwrap();
+    let f = ModelFile::from_bytes(write_raw(&init_header(), &entries)).unwrap();
     assert!(!f.metadata().fused && !f.metadata().to_map().contains_key(MARKER));
     assert_eq!(f.tensor("a.w3x3").unwrap().to_vec::<f16>().unwrap(), [f16::NEG_ONE; 18]);
     for (name, h, w) in [("a.w1x1", 1, 1), ("a.w3x1", 3, 1), ("a.w1x3", 1, 3)] {
@@ -190,8 +205,7 @@ fn initializer_rejects_wrong_fusion_status_and_unbacked_zero_extents() {
     }
     assert!(ModelFile::from_bytes(bytes(h.clone(), "layer.weight", d.clone())).is_ok());
     for conv in [false, true] {
-        let wrong = block(4, false, conv).0;
-        assert!(ModelFile::from_bytes(bytes(h.clone(), "a.w3x3", wrong)).is_err());
+        assert!(ModelFile::from_bytes(bytes(h.clone(), "a.w3x3", block(4, false, conv).0)).is_err());
     }
     h.insert("folo.fused".into(), "true".into());
     assert!(ModelFile::from_bytes(bytes(h, "layer.weight", d.clone())).is_err());
@@ -201,18 +215,15 @@ fn initializer_rejects_wrong_fusion_status_and_unbacked_zero_extents() {
         ("a.w3x3", [2, 1, 3, 3], "a.gamma_id"),
         ("a.w3x3", [2, 1, 3, 3], "a.weight"),
     ] {
-        let mut buf = Vec::new();
         let w = Tensor::from_vec(vec![f16::ONE; shape.iter().product()], shape).unwrap();
-        io::safetensors::write(
-            &mut buf,
-            Some(&init_header()),
+        let buf = write_raw(
+            &init_header(),
             &[
                 (name.into(), Tensor::from_vec(Vec::<u8>::new(), [0]).unwrap()),
                 (kernel.into(), w),
                 ("b.weight".into(), Tensor::from_vec(d.clone(), [d.len()]).unwrap()),
             ],
-        )
-        .unwrap();
+        );
         assert!(ModelFile::from_bytes(buf).is_err(), "{name}");
     }
 }
@@ -236,14 +247,6 @@ fn reject_bad_headers_before_allocating_weight_storage() {
     assert!(load(bad).is_err());
 }
 
-struct Target(Tensor, Tensor);
-impl Module for Target {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("layer.bias", &self.0, TensorKind::Parameter);
-        f("layer.weight", &self.1, TensorKind::Parameter);
-    }
-}
-
 #[test]
 fn invalid_late_block_leaves_earlier_targets_untouched() {
     for mut data in [block(5, true, false).0, matrix(4, true, 108), matrix(5, true, 128)] {
@@ -251,14 +254,14 @@ fn invalid_late_block_leaves_earlier_targets_untouched() {
         let file = load(data).unwrap();
         let shape = file.info("layer.weight").unwrap().shape.as_slice();
         for opts in [LoadOptions::strict(Purpose::Inference), LoadOptions::partial(Purpose::Inference)] {
-            let target = Target(Tensor::zeros([2]), Tensor::zeros(shape));
-            assert!(file.load(&target, &opts).unwrap_err().to_string().contains("unused literals"));
-            assert_eq!((target.0.storage_version(), target.1.storage_version()), (0, 0));
+            let t = target_w(Tensor::zeros(shape));
+            assert!(file.load(&t, &opts).unwrap_err().to_string().contains("unused literals"));
+            assert_eq!((t.0[0].1.storage_version(), t.0[1].1.storage_version()), (0, 0));
         }
         // A transfer which skips the corrupt matrix can still load its selected bias.
-        let smaller = Target(Tensor::zeros([2]), Tensor::zeros([1, 3]));
+        let smaller = target_w(Tensor::zeros([1, 3]));
         file.load(&smaller, &LoadOptions::partial(Purpose::Inference)).unwrap();
-        assert_eq!(smaller.0.to_vec::<f32>().unwrap(), [1., -1.]);
+        assert_eq!(smaller.0[0].1.to_vec::<f32>().unwrap(), [1., -1.]);
     }
 }
 
@@ -422,15 +425,13 @@ fn strict_load_matches_scalar_bits_for_aligned_and_cross_byte_groups() {
                 let file = load(matrix(bits, escape, group)).unwrap();
                 let data = matrix(bits, escape, group);
                 let expected = scalar(Table::parse(&data).unwrap().0, &data).unwrap();
-                let bits_of =
-                    |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
                 // A contiguous subview must update exactly its range and version.
                 let storage = Tensor::ones([5, group]);
-                let target = Target(Tensor::zeros([2]), storage.narrow(0, 1, 3).unwrap().requires_grad_());
+                let t = target_w(storage.narrow(0, 1, 3).unwrap().requires_grad_());
                 let version = storage.storage_version();
-                file.load(&target, &LoadOptions::strict(Purpose::Inference)).unwrap();
+                file.load(&t, &LoadOptions::strict(Purpose::Inference)).unwrap();
                 assert_eq!(storage.storage_version(), version + 1);
-                assert_eq!(bits_of(&target.1), expected, "{bits} {escape} {group}");
+                assert_eq!(bits_of(&t.0[1].1), expected, "{bits} {escape} {group}");
                 let half = file.tensor("layer.weight").unwrap();
                 assert_eq!(bits_of(&half.to_dtype(DType::F32).unwrap()), expected, "{bits} {escape} {group}");
                 for row in [0, 4] {
@@ -519,14 +520,14 @@ fn preflight_distinguishes_unused_and_selected_overflow_before_writes() {
     data[table.end_scales] = 0; // The coefficient is used, but with scale 0.5.
     let file = load(data.clone()).unwrap();
     let opts = LoadOptions::strict(Purpose::Inference);
-    let target = Target(Tensor::zeros([2]), Tensor::zeros([3, 128]));
-    file.load(&target, &opts).unwrap();
-    assert_eq!(target.1.to_vec::<f32>().unwrap()[0], 32256.);
+    let t = target_w(Tensor::zeros([3, 128]));
+    file.load(&t, &opts).unwrap();
+    assert_eq!(t.0[1].1.to_vec::<f32>().unwrap()[0], 32256.);
     *data.last_mut().unwrap() = 0x01;
     let file = load(data).unwrap();
-    let untouched = Target(Tensor::zeros([2]), Tensor::zeros([3, 128]));
+    let untouched = target_w(Tensor::zeros([3, 128]));
     assert!(file.load(&untouched, &opts).unwrap_err().to_string().contains("nonfinite LUT1 weight"));
-    assert_eq!((untouched.0.storage_version(), untouched.1.storage_version()), (0, 0));
+    assert_eq!((untouched.0[0].1.storage_version(), untouched.0[1].1.storage_version()), (0, 0));
 }
 
 #[test]
@@ -537,23 +538,23 @@ fn direct_load_keeps_dtype_and_strided_copy_rules() {
     for weight in
         [Tensor::zeros([3, 128]).to_dtype(DType::F16).unwrap(), Tensor::zeros([128, 3]).t().unwrap()]
     {
-        let target = Target(Tensor::zeros([2]), weight);
-        file.load(&target, &opts).unwrap();
+        let t = target_w(weight);
+        file.load(&t, &opts).unwrap();
         assert_eq!(
-            target.1.to_dtype(DType::F16).unwrap().to_vec::<f16>().unwrap(),
+            t.0[1].1.to_dtype(DType::F16).unwrap().to_vec::<f16>().unwrap(),
             expected.to_vec::<f16>().unwrap()
         );
     }
-    let target = Target(Tensor::zeros([2]), Tensor::zeros([3, 128]).to_dtype(DType::U8).unwrap());
-    assert!(matches!(file.load(&target, &opts), Err(Error::Load(_))));
-    assert_eq!(target.0.storage_version(), 0);
-    let report = file.load(&target, &LoadOptions::partial(Purpose::Inference)).unwrap();
+    let t = target_w(Tensor::zeros([3, 128]).to_dtype(DType::U8).unwrap());
+    assert!(matches!(file.load(&t, &opts), Err(Error::Load(_))));
+    assert_eq!(t.0[0].1.storage_version(), 0);
+    let report = file.load(&t, &LoadOptions::partial(Purpose::Inference)).unwrap();
     assert_eq!(
         (
             report.loaded.as_slice(),
             report.missing.as_slice(),
             &report.skipped[0].reason,
-            target.1.storage_version()
+            t.0[1].1.storage_version()
         ),
         (
             &["layer.bias".into()][..],
@@ -579,13 +580,6 @@ fn preflight_reports_first_error_in_decode_order() {
     assert!(error(&data).contains("nonfinite LUT1 coefficient"));
 }
 
-struct Net(Vec<(String, Tensor)>);
-impl Module for Net {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        self.0.iter().for_each(|(n, t)| f(n, t, TensorKind::Parameter));
-    }
-}
-
 /// Enough packed bytes that several threads validate them.
 #[test]
 fn parallel_validation_reports_the_first_bad_block_and_writes_nothing() {
@@ -594,17 +588,18 @@ fn parallel_validation_reports_the_first_bad_block_and_writes_nothing() {
     let names: Vec<String> = (10..22).map(|i| format!("l{i}.weight")).collect();
     assert!(names.len() * good.len() >= PAR_VALIDATE_BYTES);
     let load = |threads, bad: &[(usize, usize)]| {
-        let entry = |(i, name): (usize, &String)| {
-            let mut data = good.clone();
-            for &(_, at) in bad.iter().filter(|b| b.0 == i) {
-                data[at..at + 2].copy_from_slice(&f16::NAN.to_le_bytes());
-            }
-            (name.clone(), Tensor::from_vec(data, [good.len()]).unwrap())
-        };
-        let mut buf = Vec::new();
-        let entries: Vec<_> = names.iter().enumerate().map(entry).collect();
-        io::safetensors::write(&mut buf, Some(&header()), &entries).unwrap();
-        let file = ModelFile::from_bytes(buf).unwrap();
+        let entries: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut data = good.clone();
+                for &(_, at) in bad.iter().filter(|b| b.0 == i) {
+                    data[at..at + 2].copy_from_slice(&f16::NAN.to_le_bytes());
+                }
+                (name.clone(), Tensor::from_vec(data, [good.len()]).unwrap())
+            })
+            .collect();
+        let file = ModelFile::from_bytes(write_raw(&header(), &entries)).unwrap();
         let net = Net(names.iter().map(|n| (n.clone(), Tensor::zeros([3, group]))).collect());
         let done = in_threads(threads, || file.load(&net, &LoadOptions::strict(Purpose::Inference)));
         (done.map_err(|e| e.to_string()), net)
@@ -615,10 +610,7 @@ fn parallel_validation_reports_the_first_bad_block_and_writes_nothing() {
         let (done, net) = load(threads, &[]);
         assert_eq!(done.unwrap().loaded, names);
         for (name, t) in &net.0 {
-            assert!(
-                t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).eq(expected.iter().copied()),
-                "{name}"
-            );
+            assert!(bits_of(t) == expected, "{name}");
         }
         // The last scale of block 4 takes longer to find than the first coefficient of block 9.
         let (done, net) = load(threads, &[(9, HEADER), (4, table.end_scales - 2)]);
@@ -641,13 +633,10 @@ fn packed_weights_load_the_same_in_parallel_and_on_a_device() {
         })
         .collect();
     entries.push(("d.bias".into(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()));
-    let mut buf = Vec::new();
-    io::safetensors::write(&mut buf, Some(&header()), &entries).unwrap();
-    let file = ModelFile::from_bytes(buf).unwrap();
+    let file = ModelFile::from_bytes(write_raw(&header(), &entries)).unwrap();
     assert!(file.is_packed());
     let names = ["a.weight", "b.weight", "c.weight", "d.bias"];
     let decoded = names.map(|n| file.tensor(n).unwrap().to_dtype(DType::F32).unwrap());
-    let bits_of = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
     assert!(decoded.iter().map(nbytes).sum::<usize>() > 1 << 20);
     for (threads, to) in [(1, Device::Cpu), (4, Device::Cpu), (4, DEV)] {
         let zeros = |t: &Tensor| Tensor::zeros_with(t.shape(), DType::F32, to).unwrap();

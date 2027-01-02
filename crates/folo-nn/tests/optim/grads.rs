@@ -191,26 +191,24 @@ fn add_owned_aliasing_and_extreme_norm_clipping() {
     assert_eq!(eacc.clip_grad_norm(mn).unwrap().to_bits(), n.to_bits());
     assert!((eacc.global_norm().unwrap() - mn).abs() <= 1e-5 * mn);
 
-    eacc.zero();
+    let set_ep = |acc: &mut GradAccumulator, g: &[f32]| {
+        acc.zero();
+        acc.add_owned(grads_for(&ep, g)).unwrap();
+    };
     let tiny = f32::from_bits(1);
-    eacc.add_owned(grads_for(&ep, &[tiny, tiny])).unwrap();
+    set_ep(&mut eacc, &[tiny, tiny]);
     assert!(
         (eacc.global_norm().unwrap() - 2.0f64.sqrt() * tiny as f64).abs()
             <= 1e-12 * 2.0f64.sqrt() * tiny as f64
     );
-
-    eacc.zero();
-    eacc.add_owned(grads_for(&ep, &[3.0, 4.0])).unwrap();
+    set_ep(&mut eacc, &[3.0, 4.0]);
     assert!(eacc.unscale_clip(1.0, 0.0).unwrap() && f32s(eacc.grad(&ep).unwrap()) == [3.0, 4.0]);
     assert!(eacc.unscale_clip(1.0, 1.0).unwrap() && (eacc.global_norm().unwrap() - 1.0).abs() < 1e-5);
-    eacc.zero();
-    eacc.add_owned(grads_for(&ep, &[1.0, f32::NAN])).unwrap();
+    set_ep(&mut eacc, &[1.0, f32::NAN]);
     assert!(!eacc.unscale_clip(1.0, 0.0).unwrap() && !eacc.unscale_clip(1.0, 1.0).unwrap());
-    eacc.zero();
-    eacc.add_owned(grads_for(&ep, &[1.0, -2.0])).unwrap();
+    set_ep(&mut eacc, &[1.0, -2.0]);
     assert!(eacc.unscale_clip(1.0, 1e-100).unwrap() && f32s(eacc.grad(&ep).unwrap()) == [0.0, 0.0]);
-    eacc.zero();
-    eacc.add_owned(grads_for(&ep, &[f32::MAX, 0.0])).unwrap();
+    set_ep(&mut eacc, &[f32::MAX, 0.0]);
     let _ = eacc.clip_grad_norm(1e-42).unwrap();
     let clipped = f32s(eacc.grad(&ep).unwrap());
     assert!(clipped.iter().all(|x| x.is_finite()) && clipped[0] > 0.0);

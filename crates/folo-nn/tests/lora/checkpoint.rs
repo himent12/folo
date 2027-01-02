@@ -41,11 +41,7 @@ impl Run {
             ParamGroup::new("bias", bias).lr(0.02).momentum(0.9),
         ];
         let params: Vec<Tensor> = groups.iter().flat_map(|g| &g.params).map(|(_, t)| t.clone()).collect();
-        let opt: Box<dyn Optimizer> = if adamw {
-            Box::new(AdamW::new(groups).unwrap())
-        } else {
-            Box::new(MuSgd::with_weights(groups, MuSgdWeights::default()).unwrap())
-        };
+        let opt = mk_opt(if adamw { OptimKind::AdamW } else { OptimKind::MuSgd }, groups);
         let ema = ModelEma::new(Net::new(seed, 4), &net).unwrap();
         let sched = LrSchedule::new(DecayKind::Linear, 2, 4, 0.01, 0.0, 0.0, 0.8).unwrap();
         Self { net, lora, opt, sched, ema, acc: GradAccumulator::new(&params), data: Rng::seed(9) }
@@ -156,16 +152,16 @@ fn damaged_lora_state_is_an_error() {
 
     let mut c = good.clone();
     c.1.push(("lora.extra.lora_a".into(), Tensor::zeros([2, 2])));
-    let e = write(&dir, "a.folo", &c).err().unwrap().to_string();
-    assert!(e.contains("not in any optimizer group"), "{e}");
+    assert_err_contains(write(&dir, "a.folo", &c), "not in any optimizer group");
 
     let mut c = good.clone();
     c.0.insert("folo.kind".into(), "weights".into());
-    let e = write(&dir, "b.folo", &c).err().unwrap().to_string();
-    assert!(e.contains("lora."), "{e}");
+    assert_err_contains(write(&dir, "b.folo", &c), "lora.");
 
     let mut c = good.clone();
     c.1.retain(|(n, _)| !n.ends_with("stem.conv.base"));
-    let e = write(&dir, "c.folo", &c).unwrap().restore_lora(&run.lora).unwrap_err().to_string();
-    assert!(e.contains("missing `lora.backbone.stem.conv.base`"), "{e}");
+    assert_err_contains(
+        write(&dir, "c.folo", &c).unwrap().restore_lora(&run.lora),
+        "missing `lora.backbone.stem.conv.base`",
+    );
 }

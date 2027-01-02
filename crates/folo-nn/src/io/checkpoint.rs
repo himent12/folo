@@ -203,10 +203,9 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
         w.validate().map_err(|e| Error::Metadata(format!("folo.optim: {e}")))?;
     }
 
-    let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
-    let adapters: BTreeSet<&str> = file.names(Namespace::DistillAdapter).into_iter().collect();
-    let aux_head: BTreeSet<&str> = file.names(Namespace::AuxHead).into_iter().collect();
-    let lora: BTreeSet<&str> = file.names(Namespace::Lora).into_iter().collect();
+    let [model, adapters, aux_head, lora] =
+        [Namespace::Model, Namespace::DistillAdapter, Namespace::AuxHead, Namespace::Lora]
+            .map(|ns| file.names(ns).into_iter().collect::<BTreeSet<_>>());
     let (mut seen, mut muon_params) = (BTreeSet::new(), BTreeSet::new());
     for g in &optim.groups {
         let is_muon = crate::optim::is_muon_group(&g.name);
@@ -223,29 +222,18 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
             }
         }
     }
-    let ungrouped_adapters: Vec<&str> = adapters.difference(&seen).copied().collect();
-    ensure_err!(
-        ungrouped_adapters.is_empty(),
-        Metadata,
-        "folo.optim: distill_adapter tensors not in any optimizer group: {ungrouped_adapters:?}"
-    );
-    let ungrouped_aux: Vec<&str> = aux_head
-        .iter()
-        .copied()
-        .filter(|n| !n.ends_with(".running_mean") && !n.ends_with(".running_var") && !seen.contains(n))
-        .collect();
-    ensure_err!(
-        ungrouped_aux.is_empty(),
-        Metadata,
-        "folo.optim: aux_head parameters not in any optimizer group: {ungrouped_aux:?}"
-    );
-    let ungrouped_lora: Vec<&str> =
-        lora.iter().copied().filter(|n| is_lora_factor(n) && !seen.contains(n)).collect();
-    ensure_err!(
-        ungrouped_lora.is_empty(),
-        Metadata,
-        "folo.optim: lora factors not in any optimizer group: {ungrouped_lora:?}"
-    );
+    for (label, set, include) in [
+        ("distill_adapter tensors", &adapters, (|_: &str| true) as fn(&str) -> bool),
+        ("aux_head parameters", &aux_head, |n| !n.ends_with(".running_mean") && !n.ends_with(".running_var")),
+        ("lora factors", &lora, is_lora_factor),
+    ] {
+        let missing: Vec<&str> = set.iter().copied().filter(|n| include(n) && !seen.contains(n)).collect();
+        ensure_err!(
+            missing.is_empty(),
+            Metadata,
+            "folo.optim: {label} not in any optimizer group: {missing:?}"
+        );
+    }
     optim.check_depthwise(
         |name| {
             muon_params
@@ -463,10 +451,13 @@ pub fn checkpoint_contents_any_with_lora(
         ("folo.best".into(), to_json(&p.best)),
     ]);
 
-    let mut tensors: Vec<(String, Tensor)> = model.into_iter().map(|t| (t.name, t.tensor)).collect();
-    tensors.extend(adapter_tensors.into_iter().map(|t| (t.name, t.tensor)));
-    tensors.extend(aux_tensors.into_iter().map(|t| (t.name, t.tensor)));
-    tensors.extend(lora_tensors.into_iter().map(|t| (t.name, t.tensor)));
+    let mut tensors: Vec<(String, Tensor)> = model
+        .into_iter()
+        .chain(adapter_tensors)
+        .chain(aux_tensors)
+        .chain(lora_tensors)
+        .map(|t| (t.name, t.tensor))
+        .collect();
     if let Some(ema) = p.ema {
         map.insert("folo.ema".into(), to_json(&ema.contract()));
         tensors.extend(ema.ema_tensors().into_iter().map(|(n, t)| (format!("ema.{n}"), t)));
@@ -593,6 +584,12 @@ impl FoloFile {
         problems
     }
 
+    fn check_extra_namespace(&self, ns: Namespace, label: &str, live: &[crate::NamedTensor]) -> Result<()> {
+        let problems = self.extra_namespace_problems(ns, live);
+        ensure_err!(problems.is_empty(), Load, "{label} mismatch on resume: {}", problems.join("; "));
+        Ok(())
+    }
+
     fn finish_resume(
         &self,
         c: &CheckpointMeta,
@@ -664,8 +661,7 @@ impl FoloFile {
     pub fn restore_lora(&self, lora: &dyn Module) -> Result<()> {
         self.require_checkpoint()?;
         let live = lora.named_tensors();
-        let problems = self.extra_namespace_problems(Namespace::Lora, &live);
-        ensure_err!(problems.is_empty(), Load, "lora mismatch on resume: {}", problems.join("; "));
+        self.check_extra_namespace(Namespace::Lora, "lora", &live)?;
         let _g = folo_core::no_grad();
         live.iter().try_for_each(|t| self.copy_named_tensor(t))
     }
@@ -683,13 +679,7 @@ impl FoloFile {
     ) -> Result<Resumed> {
         self.require_checkpoint()?;
         let live_aux = aux_head.map(Module::named_tensors).unwrap_or_default();
-        let aux_problems = self.extra_namespace_problems(Namespace::AuxHead, &live_aux);
-        ensure_err!(
-            aux_problems.is_empty(),
-            Load,
-            "aux_head mismatch on resume: {}",
-            aux_problems.join("; ")
-        );
+        self.check_extra_namespace(Namespace::AuxHead, "aux_head", &live_aux)?;
 
         let live_adapters = adapters.map(Module::named_tensors).unwrap_or_default();
         let adapter_problems = self.extra_namespace_problems(Namespace::DistillAdapter, &live_adapters);

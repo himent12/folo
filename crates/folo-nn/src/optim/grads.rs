@@ -25,9 +25,12 @@ pub struct DeviceUnscaleClip<'a> {
 
 impl std::fmt::Debug for DeviceUnscaleClip<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (max_norm, pre) = match &self.plan {
+            ClipPlan::Fused { max_norm, pre, .. } | ClipPlan::Legacy { max_norm, pre, .. } => (max_norm, pre),
+        };
         f.debug_struct("DeviceUnscaleClip")
-            .field("max_norm", &self.plan.max_norm())
-            .field("pre", &self.plan.pre())
+            .field("max_norm", max_norm)
+            .field("pre", pre)
             .field("r_shape", self.plan.finite_scalar().shape())
             .finish()
     }
@@ -57,18 +60,6 @@ impl ClipPlan {
         match self {
             Self::Fused { finite, .. } => finite,
             Self::Legacy { r, .. } => r,
-        }
-    }
-
-    fn max_norm(&self) -> f64 {
-        match self {
-            Self::Fused { max_norm, .. } | Self::Legacy { max_norm, .. } => *max_norm,
-        }
-    }
-
-    fn pre(&self) -> f32 {
-        match self {
-            Self::Fused { pre, .. } | Self::Legacy { pre, .. } => *pre,
         }
     }
 }

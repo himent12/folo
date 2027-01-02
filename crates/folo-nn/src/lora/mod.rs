@@ -82,22 +82,13 @@ impl LoraConfig {
         Self { rank, alpha: rank as f32, dropout: 0.0, target: LoraTarget::default() }
     }
 
-    /// Set the strength of the update.
-    pub fn alpha(mut self, alpha: f32) -> Self {
-        self.alpha = alpha;
-        self
-    }
-
-    /// Set the dropout of the low-rank path.
-    pub fn dropout(mut self, dropout: f32) -> Self {
-        self.dropout = dropout;
-        self
-    }
-
-    /// Set the layers to adapt.
-    pub fn target(mut self, target: LoraTarget) -> Self {
-        self.target = target;
-        self
+    crate::layers::config_setters! {
+        /// Set the strength of the update.
+        alpha: f32;
+        /// Set the dropout of the low-rank path.
+        dropout: f32;
+        /// Set the layers to adapt.
+        target: LoraTarget;
     }
 
     /// The factor `alpha / rank` of the low-rank update.
@@ -165,6 +156,14 @@ fn as_matrix(t: &Tensor) -> Result<Tensor> {
 fn low_rank_product(weight: &Tensor, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     let [a, b] = [a, b].map(|t| as_matrix(t).and_then(|t| Ok(t.to_dtype(DType::F32)?)));
     Ok(b?.matmul(&a?)?.reshape(weight.shape())?)
+}
+
+/// Allocate a fresh tensor matching `t`'s shape, dtype, and device and copy its storage without gradients.
+fn clone_storage(t: &Tensor) -> Result<Tensor> {
+    let _g = no_grad();
+    let copy = Tensor::zeros_with(t.shape(), t.dtype(), t.device())?;
+    copy.copy_from(t)?;
+    Ok(copy)
 }
 
 /// Add `scale · B·A` to `weight` in place.

@@ -543,20 +543,18 @@ mod tests {
         }
 
         let good = LrSchedule::new(DecayKind::Linear, 10, 13, lrf, 3.0, 0.1, 0.8).unwrap().contract().clone();
-        for (mut_fn, needle) in [
-            (
-                &(|c: &mut SchedContract| (c.epochs, c.steps_per_epoch) = (u64::MAX, 2))
-                    as &dyn Fn(&mut SchedContract),
-                "overflows",
-            ),
-            (&|c| c.warmup_iters = 131, "warmup"),
-            (&|c| c.steps_per_epoch = 0, "invalid"),
-            (&|c| c.lrf = f64::NAN, "invalid"),
-            (&|c| c.decay_fraction = Some(0.2), "wsd"),
-            (&|c| c.wsd_tail = Some(WsdTail::Cosine), "wsd"),
-            (&|c| c.restart_period = Some(10), "cosine_restarts"),
-            (&|c| c.restart_mult = Some(2), "cosine_restarts"),
-        ] {
+        type Patch = fn(&mut SchedContract);
+        let bad_cases: [(Patch, &str); 8] = [
+            (|c| (c.epochs, c.steps_per_epoch) = (u64::MAX, 2), "overflows"),
+            (|c| c.warmup_iters = 131, "warmup"),
+            (|c| c.steps_per_epoch = 0, "invalid"),
+            (|c| c.lrf = f64::NAN, "invalid"),
+            (|c| c.decay_fraction = Some(0.2), "wsd"),
+            (|c| c.wsd_tail = Some(WsdTail::Cosine), "wsd"),
+            (|c| c.restart_period = Some(10), "cosine_restarts"),
+            (|c| c.restart_mult = Some(2), "cosine_restarts"),
+        ];
+        for (mut_fn, needle) in bad_cases {
             let mut bad = good.clone();
             mut_fn(&mut bad);
             assert!(

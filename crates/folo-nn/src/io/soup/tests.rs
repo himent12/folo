@@ -26,6 +26,9 @@ impl SimpleNet {
             steps: Tensor::from_vec(vec![steps], folo_core::Shape::scalar()).unwrap(),
         }
     }
+    fn uniform(w: f32, b: f32, steps: i64) -> Self {
+        Self::new(vec![w; 4], vec![b; 2], steps)
+    }
 }
 
 impl Module for SimpleNet {
@@ -131,9 +134,13 @@ fn soup_pair(a: &Path, b: &Path, out: &Path, opts: &SoupOptions) -> Result<SoupS
     soup_files(&[(a.to_path_buf(), 1.0), (b.to_path_buf(), 1.0)], out, opts)
 }
 
+fn assert_err<T>(res: Result<T>, needle: &str) {
+    let err = res.err().expect("expected error").to_string();
+    assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+}
+
 fn soup_pair_err(a: &Path, b: &Path, out: &Path, opts: &SoupOptions, needle: &str) {
-    let err = soup_pair(a, b, out, opts).unwrap_err();
-    assert!(err.to_string().contains(needle), "expected `{needle}` in `{err}`");
+    assert_err(soup_pair(a, b, out, opts), needle);
 }
 
 #[test]
@@ -178,40 +185,14 @@ fn ema_preference_mixed_ema_plain_and_bf16_f16_support() {
     let dir = TestDir::new("soup-ema-dtypes");
     let meta = detect_meta("n", &["obj"]);
     let (c1, c2) = (dir.join("c1.folo"), dir.join("c2.folo"));
-    write_ckpt(
-        &c1,
-        &meta,
-        &SimpleNet::new(vec![0.0; 4], vec![0.0; 2], 5),
-        Some(&SimpleNet::new(vec![10.0; 4], vec![20.0; 2], 5)),
-    );
-    write_ckpt(
-        &c2,
-        &meta,
-        &SimpleNet::new(vec![2.0; 4], vec![4.0; 2], 8),
-        Some(&SimpleNet::new(vec![30.0; 4], vec![40.0; 2], 8)),
-    );
+    write_ckpt(&c1, &meta, &SimpleNet::uniform(0.0, 0.0, 5), Some(&SimpleNet::uniform(10.0, 20.0, 5)));
+    write_ckpt(&c2, &meta, &SimpleNet::uniform(2.0, 4.0, 8), Some(&SimpleNet::uniform(30.0, 40.0, 8)));
     let plain = write_net(&dir, "plain.folo", &meta, vec![50.0; 4], vec![60.0; 2], 12);
-
+    let (def, live) = (SoupOptions::default(), SoupOptions { use_ema: false, fuse_bn: false });
     for (name, inputs, opts, want_src, want_w, want_b, want_steps) in [
-        ("ema.folo", [&c1, &c2], SoupOptions::default(), [Source::Ema, Source::Ema], 20.0, 30.0, Some(8)),
-        (
-            "mix_ema_plain.folo",
-            [&c1, &plain],
-            SoupOptions::default(),
-            [Source::Ema, Source::Model],
-            30.0,
-            40.0,
-            Some(12),
-        ),
-        (
-            "live.folo",
-            [&c1, &c2],
-            SoupOptions { use_ema: false, fuse_bn: false },
-            [Source::Model, Source::Model],
-            1.0,
-            2.0,
-            None,
-        ),
+        ("ema.folo", [&c1, &c2], def, [Source::Ema, Source::Ema], 20.0, 30.0, Some(8)),
+        ("mix_ema_plain.folo", [&c1, &plain], def, [Source::Ema, Source::Model], 30.0, 40.0, Some(12)),
+        ("live.folo", [&c1, &c2], live, [Source::Model, Source::Model], 1.0, 2.0, None),
     ] {
         let out = dir.join(name);
         let s = soup_pair(inputs[0], inputs[1], &out, &opts).unwrap();
@@ -361,12 +342,12 @@ fn rejects_invalid_inputs_weights_metadata_shapes_quant_and_lut() {
         dir.join("out.folo"),
         SoupOptions::default(),
     );
-    assert!(
-        soup_files(&[(a_path.clone(), 1.0)], &out, &opts).unwrap_err().to_string().contains("at least 2")
-    );
+    assert_err(soup_files(&[(a_path.clone(), 1.0)], &out, &opts), "at least 2");
     for bad_w in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
-        let err = soup_files(&[(a_path.clone(), 1.0), (b_path.clone(), bad_w)], &out, &opts).unwrap_err();
-        assert!(err.to_string().contains("finite and > 0"), "{bad_w}: {err}");
+        assert_err(
+            soup_files(&[(a_path.clone(), 1.0), (b_path.clone(), bad_w)], &out, &opts),
+            "finite and > 0",
+        );
     }
 
     let diff_cls = write_unit_net(&dir, "diff_cls.folo", &detect_meta("n", &["cat", "bird"]));
@@ -459,8 +440,8 @@ fn soup_to_bytes_allow_single_and_validate_soup_inputs() {
     let diff_arch =
         write_net(&dir, "diff_arch.folo", &detect_meta("s", &["cat", "dog"]), w0.clone(), b0.clone(), 7);
     let def = SoupOptions::default();
-    assert!(soup_to_bytes(&[(ckpt.clone(), 1.0)], &def).unwrap_err().to_string().contains("at least 2"));
-    assert!(soup_to_bytes_allow_single(&[], &def).unwrap_err().to_string().contains("at least 1"));
+    assert_err(soup_to_bytes(&[(ckpt.clone(), 1.0)], &def), "at least 2");
+    assert_err(soup_to_bytes_allow_single(&[], &def), "at least 1");
 
     let (ema_bytes, ema_sum) = soup_to_bytes_allow_single(&[(ckpt.clone(), 1.0)], &def).unwrap();
     assert_eq!((ema_sum.weights, ema_sum.sources), (vec![1.0], vec![Source::Ema]));
@@ -488,9 +469,7 @@ fn soup_to_bytes_allow_single_and_validate_soup_inputs() {
 
     validate_soup_inputs(&[ckpt.clone(), plain], &def).unwrap();
     assert!(validate_soup_inputs(std::slice::from_ref(&ckpt), &def).is_err());
-    assert!(
-        validate_soup_inputs(&[ckpt, diff_arch], &def).unwrap_err().to_string().contains("architectures")
-    );
+    assert_err(validate_soup_inputs(&[ckpt, diff_arch], &def), "architectures");
 }
 
 /// The blockwise average has the bits of one `f64` pass over whole tensors, for every float dtype and at block edges.
@@ -545,7 +524,7 @@ fn blockwise_average_has_the_bits_of_one_pass() {
 #[test]
 fn every_opening_finds_a_damaged_checkpoint() {
     let dir = TestDir::new("soup-damaged");
-    let (meta, net) = (detect_meta("n", &["cat"]), |x: f32| SimpleNet::new(vec![x; 4], vec![x; 2], 7));
+    let (meta, net) = (detect_meta("n", &["cat"]), |x: f32| SimpleNet::uniform(x, x, 7));
     let inputs = ["a.folo", "b.folo"].map(|name| {
         let path = dir.join(name);
         write_ckpt(&path, &meta, &net(1.0), Some(&net(2.0)));

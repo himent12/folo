@@ -4,14 +4,14 @@
 use std::collections::HashMap;
 
 use folo_core::rng::Rng;
-use folo_core::{Grads, Tensor, no_grad};
+use folo_core::{Grads, Tensor};
 use folo_nn::optim::*;
 use folo_nn::*;
 
 use super::muon::ortho_f64;
 use crate::{
-    assert_bits_eq, bits, cautious_apply_f64, close, f32s, gpu, grads_for, grads_map, in_threads,
-    non_contig_pair, paired_grads, param, param_names, sgd_ref_f64, to_gpu_leaf,
+    assert_bits_eq, bits, cautious_apply_f64, clone_leaf, close, f32s, gpu, grads_for, grads_map, in_threads,
+    no_grad_run, non_contig_pair, param, param_names, sgd_ref_f64, step_opt_pair, t_f32, to_gpu_leaf,
 };
 
 fn normuon_f64(o: &[f64], v: &mut [f64], rows: usize, cols: usize, cfg: NorMuonConfig) -> Vec<f64> {
@@ -33,10 +33,8 @@ fn normuon_f64(o: &[f64], v: &mut [f64], rows: usize, cols: usize, cfg: NorMuonC
 
 #[test]
 fn normuon_and_cautious_musgd_match_f64_reference_and_disabled_is_bit_exact() {
-    let (w_a, w_b) = (
-        Tensor::from_slice(&[0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3]).unwrap().requires_grad_(),
-        Tensor::from_slice(&[0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3]).unwrap().requires_grad_(),
-    );
+    let init_w = [0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6];
+    let (w_a, w_b) = (t_f32(&init_w, [2, 3]).requires_grad_(), t_f32(&init_w, [2, 3]).requires_grad_());
     let (mut opt_a, mut opt_b) = (
         mk_decay_musgd(vec![("w".into(), w_a.clone())], 0.05, 0.9, 0.0, true, false, MuSgdWeights::default()),
         mk_decay_musgd(vec![("w".into(), w_b.clone())], 0.05, 0.9, 0.0, true, false, MuSgdWeights::default())
@@ -60,8 +58,7 @@ fn normuon_and_cautious_musgd_match_f64_reference_and_disabled_is_bit_exact() {
         (true, true, MuSgdWeights { muon: 0.5, sgd: 0.5 }, MuonOrtho::Polar4),
         (true, true, MuSgdWeights { muon: 1.0, sgd: 0.0 }, MuonOrtho::Polar5),
     ] {
-        let w = Tensor::from_slice(&[0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3]).unwrap().requires_grad_();
-        let bn = param(&[1.0, 0.9]);
+        let (w, bn) = (t_f32(&init_w, [2, 3]).requires_grad_(), param(&[1.0, 0.9]));
         let (lr, mu, wd) = (0.04f64, 0.9f64, 0.01f64);
         let groups = vec![
             ParamGroup::new("decay", vec![("w".into(), w.clone())])
@@ -87,9 +84,7 @@ fn normuon_and_cautious_musgd_match_f64_reference_and_disabled_is_bit_exact() {
         let (mut mw, mut sw, mut sb, mut vw) = (vec![0.0; 6], vec![0.0; 6], vec![0.0; 2], vec![0.0; 2]);
 
         for k in 0..3 {
-            let g_w = Tensor::from_slice(&gw[k], [2, 3]).unwrap();
-            let g_b = Tensor::from_slice(&gb[k], [2]).unwrap();
-            opt.step(&grads_map(&[(&w, g_w), (&bn, g_b)])).unwrap();
+            opt.step(&grads_map(&[(&w, t_f32(&gw[k], [2, 3])), (&bn, t_f32(&gb[k], [2]))])).unwrap();
 
             let gw64 = to_f64(&gw[k]);
             for (mi, gi) in mw.iter_mut().zip(&gw64) {
@@ -176,12 +171,11 @@ fn normuon_and_cautious_contract_state_resume_and_error_guards() {
 
         // Resume into a fresh default MuSgd (starting from disabled NorMuon + non-cautious).
         let (mut resumed, res_ps) = mk_run(MuonNormMode::None, false);
-        {
-            let _g = no_grad();
+        no_grad_run(|| {
             for (dst, src) in res_ps.iter().zip(&orig_ps) {
                 dst.copy_from(&src.detach()).unwrap();
             }
-        }
+        });
         resumed.apply_contract(&parsed).unwrap();
         resumed.load_state(parsed.step, &st_map).unwrap();
         assert_eq!((resumed.norm_mode(), resumed.groups()[0].cautious), (norm, cautious));
@@ -279,8 +273,8 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
     };
     let (wc, mut oc) = mk_pair(true);
     let (ws, mut os) = mk_pair(false);
-    let g1 = Tensor::from_slice(&[10.0f32, 0.0, 0.0, 0.0, 10.0, 10.0], [2, 3]).unwrap();
-    let g2 = Tensor::from_slice(&[-1.0f32, 0.0, 0.0, 0.0, -1.0, 0.5], [2, 3]).unwrap();
+    let g1 = t_f32(&[10.0, 0.0, 0.0, 0.0, 10.0, 10.0], [2, 3]);
+    let g2 = t_f32(&[-1.0, 0.0, 0.0, 0.0, -1.0, 0.5], [2, 3]);
     oc.step(&grads_map(&[(&wc, g1.clone())])).unwrap();
     os.step(&grads_map(&[(&ws, g1)])).unwrap();
     let (bc, bs) = (f32s(&wc), f32s(&ws));
@@ -297,8 +291,8 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
     // 2. Contiguous fast path matches non-contiguous generic path bitwise for Cautious MuSGD.
     let vals: Vec<f32> = (0..6).map(|i| i as f32 * 0.3 - 0.7).collect();
     let (fast, slow) = non_contig_pair(&vals, 2, 3);
-    let g_a = Tensor::from_slice(&[0.5f32, -0.4, 0.3, -0.2, 0.6, -0.1], [2, 3]).unwrap();
-    let g_b = Tensor::from_slice(&[-0.1f32, 0.2, -0.05, 0.15, -0.2, 0.3], [2, 3]).unwrap();
+    let g_a = t_f32(&[0.5, -0.4, 0.3, -0.2, 0.6, -0.1], [2, 3]);
+    let g_b = t_f32(&[-0.1, 0.2, -0.05, 0.15, -0.2, 0.3], [2, 3]);
     let (mut of, mut oslow) = (
         mk_decay_musgd(vec![("w".into(), fast.clone())], 0.05, 0.9, 0.01, true, true, w_half),
         mk_decay_musgd(vec![("w".into(), slow.clone())], 0.05, 0.9, 0.01, true, true, w_half),
@@ -310,13 +304,11 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
     }
 
     // 3. Edge cases: all-zero active mask, empty tensor, depthwise GeoMuon + NorMuon + Cautious.
-    let w_zero = Tensor::from_slice(&[1.0f32, -1.0, 0.5, -0.5], [2, 2]).unwrap().requires_grad_();
+    let w_zero = t_f32(&[1.0, -1.0, 0.5, -0.5], [2, 2]).requires_grad_();
     let mut oz = mk_decay_musgd(vec![("w".into(), w_zero.clone())], 0.1, 0.95, 0.0, false, true, w_only);
-    oz.step(&grads_map(&[(&w_zero, Tensor::from_slice(&[10.0f32, 0.0, 0.0, 10.0], [2, 2]).unwrap())]))
-        .unwrap();
+    oz.step(&grads_map(&[(&w_zero, t_f32(&[10.0, 0.0, 0.0, 10.0], [2, 2]))])).unwrap();
     let mid = bits(&w_zero);
-    oz.step(&grads_map(&[(&w_zero, Tensor::from_slice(&[-0.01f32, 0.0, 0.0, -0.01], [2, 2]).unwrap())]))
-        .unwrap();
+    oz.step(&grads_map(&[(&w_zero, t_f32(&[-0.01, 0.0, 0.0, -0.01], [2, 2]))])).unwrap();
     assert_eq!(bits(&w_zero), mid, "active == 0 leaves weights untouched");
 
     let w_empty = Tensor::zeros([0, 4]).requires_grad_();
@@ -355,10 +347,7 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
         .map(|i| (format!("w{i}"), Tensor::randn([32, 64, 3, 3], 0.0, 0.2, &mut rng).requires_grad_()))
         .collect();
     assert!(ps_par.iter().map(|(_, t)| t.numel()).sum::<usize>() >= 65_536);
-    let ps_ser: Vec<(String, Tensor)> = ps_par
-        .iter()
-        .map(|(n, t)| (n.clone(), Tensor::from_vec(f32s(t), t.shape().clone()).unwrap().requires_grad_()))
-        .collect();
+    let ps_ser: Vec<(String, Tensor)> = ps_par.iter().map(|(n, t)| (n.clone(), clone_leaf(t))).collect();
     let mk_big = |ps| mk_decay_musgd(ps, 0.02, 0.9, 5e-4, true, true, w_half).with_normuon(0.95).unwrap();
     let (mut opar, mut oser) = (mk_big(ps_par.clone()), mk_big(ps_ser.clone()));
     for _ in 0..2 {
@@ -429,53 +418,40 @@ fn normuon_cautious_musgd_gpu_parity() {
             shapes.iter().map(|s| Tensor::rand_uniform(*s, -0.4, 0.4, &mut rng).requires_grad_()).collect();
         let gpu_ps: Vec<Tensor> = cpu_ps.iter().map(|t| to_gpu_leaf(t, dev)).collect();
         let mk = |ps: &[Tensor]| {
-            let g0 =
-                ParamGroup::new("decay", vec![("c0".into(), ps[0].clone()), ("l0".into(), ps[1].clone())])
-                    .lr(0.02)
-                    .momentum(0.9)
-                    .weight_decay(5e-4)
-                    .cautious(cautious);
-            let mut g1 = ParamGroup::new(
-                "decay.cls",
-                vec![("l1".into(), ps[2].clone()), ("dw".into(), ps[3].clone())],
-            )
-            .lr(0.05)
-            .momentum(0.9)
-            .weight_decay(5e-4)
-            .cautious(cautious);
-            if geo == MuonGeoMode::Geo {
-                g1 = g1.with_depthwise(vec![false, true]);
-            }
-            let g2 = ParamGroup::new("bn", vec![("bn".into(), ps[4].clone())])
-                .lr(0.02)
-                .momentum(0.9)
-                .cautious(cautious);
-            MuSgd::with_ortho_and_geo(
-                vec![g0, g1, g2],
-                MuSgdWeights { muon: 0.5, sgd: 0.5 },
-                MuonOrtho::Polar4,
-                geo,
-            )
-            .unwrap()
-            .with_norm_mode(norm)
-            .unwrap()
+            let grp = |n, items: Vec<(&str, usize)>, lr, wd, dw: &[bool]| {
+                let g =
+                    ParamGroup::new(n, items.into_iter().map(|(k, i)| (k.into(), ps[i].clone())).collect())
+                        .lr(lr)
+                        .momentum(0.9)
+                        .weight_decay(wd)
+                        .cautious(cautious);
+                if dw.is_empty() { g } else { g.with_depthwise(dw.to_vec()) }
+            };
+            let dw1: &[bool] = if geo == MuonGeoMode::Geo { &[false, true] } else { &[] };
+            let gs = vec![
+                grp("decay", vec![("c0", 0), ("l0", 1)], 0.02, 5e-4, &[]),
+                grp("decay.cls", vec![("l1", 2), ("dw", 3)], 0.05, 5e-4, dw1),
+                grp("bn", vec![("bn", 4)], 0.02, 0.0, &[]),
+            ];
+            MuSgd::with_ortho_and_geo(gs, MuSgdWeights { muon: 0.5, sgd: 0.5 }, MuonOrtho::Polar4, geo)
+                .unwrap()
+                .with_norm_mode(norm)
+                .unwrap()
         };
         let (mut oc, mut og) = (mk(&cpu_ps), mk(&gpu_ps));
         for _ in 0..4 {
-            let (gc, gg) = paired_grads(&cpu_ps, &gpu_ps, dev, |_, pc| {
+            step_opt_pair(&mut oc, &mut og, &cpu_ps, &gpu_ps, dev, |_, pc| {
                 Some(Tensor::rand_uniform(pc.shape().clone(), -0.3, 0.3, &mut rng))
             });
-            oc.step(&gc).unwrap();
-            og.step(&gg).unwrap();
         }
+        let close_t = |g: &Tensor, c: &Tensor, tol: f64| {
+            close(&f32s(g), &f32s(c).into_iter().map(f64::from).collect::<Vec<_>>(), tol);
+        };
         for (i, (pc, pg)) in cpu_ps.iter().zip(&gpu_ps).enumerate() {
-            let want: Vec<f64> = f32s(pc).into_iter().map(f64::from).collect();
-            close(&f32s(pg), &want, 2e-3);
+            close_t(pg, pc, 2e-3);
             if !norm.is_none() && i < 4 {
                 let (gi, pi) = if i < 2 { (0, i) } else { (1, i - 2) };
-                let vc: Vec<f64> =
-                    f32s(oc.normuon_buffer(gi, pi).unwrap()).into_iter().map(f64::from).collect();
-                close(&f32s(og.normuon_buffer(gi, pi).unwrap()), &vc, 1e-3);
+                close_t(og.normuon_buffer(gi, pi).unwrap(), oc.normuon_buffer(gi, pi).unwrap(), 1e-3);
             }
         }
         if !norm.is_none() {
@@ -505,14 +481,12 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
         Tensor::from_vec((0..out_d).map(|i| if i < 4 { 4.0 } else { 0.25 }).collect(), [1, out_d]).unwrap();
     let y_target =
         x.matmul(&tw1).unwrap().silu().unwrap().matmul(&tw2).unwrap().mul(&scale_t).unwrap().detach();
-    let (init_w1, init_b1) =
-        (f32s(&Tensor::randn([hid_d, in_d], 0.0, 0.15, &mut Rng::seed(7))), vec![0.0f32; hid_d]);
-    let (init_w2, init_b2) =
-        (f32s(&Tensor::randn([out_d, hid_d], 0.0, 0.15, &mut Rng::seed(8))), vec![0.0f32; out_d]);
-    let mk_lin = |w: &[f32], b: &[f32], out: usize, inp: usize| {
+    let [init_w1, init_w2] = [(hid_d, in_d, 7), (out_d, hid_d, 8)]
+        .map(|(o, i, s)| f32s(&Tensor::randn([o, i], 0.0, 0.15, &mut Rng::seed(s))));
+    let mk_lin = |w: &[f32], out: usize, inp: usize| {
         Linear::from_tensors(
-            Tensor::from_slice(w, [out, inp]).unwrap().requires_grad_(),
-            Some(Tensor::from_slice(b, [out]).unwrap().requires_grad_()),
+            t_f32(w, [out, inp]).requires_grad_(),
+            Some(Tensor::zeros([out]).requires_grad_()),
         )
         .unwrap()
     };
@@ -520,9 +494,9 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
         .into_iter()
         .map(|(label, kind)| {
             let net = Sequential::new()
-                .push_named("l1", mk_lin(&init_w1, &init_b1, hid_d, in_d))
+                .push_named("l1", mk_lin(&init_w1, hid_d, in_d))
                 .push(Activation::Silu)
-                .push_named("l2", mk_lin(&init_w2, &init_b2, out_d, hid_d));
+                .push_named("l2", mk_lin(&init_w2, out_d, hid_d));
             let sg = StandardGroups::from_module(&net);
             let mut opt: Box<dyn Optimizer> = if kind == 0 {
                 Box::new(AdamW::new(sg.into_groups(0.03, 0.9, 1e-4)).unwrap())
@@ -531,11 +505,8 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
                 if kind == 3 {
                     gs.iter_mut().for_each(|g| g.cautious = true);
                 }
-                let mut o = MuSgd::with_weights(gs, MuSgdWeights { muon: 0.5, sgd: 0.5 }).unwrap();
-                if kind >= 2 {
-                    o = o.with_normuon(0.95).unwrap();
-                }
-                Box::new(o)
+                let o = MuSgd::with_weights(gs, MuSgdWeights { muon: 0.5, sgd: 0.5 }).unwrap();
+                Box::new(if kind >= 2 { o.with_normuon(0.95).unwrap() } else { o })
             };
             let (mut last_loss, mut cv_sum, mut cv_count, mut elapsed) =
                 (0.0f64, 0.0f64, 0usize, std::time::Duration::ZERO);

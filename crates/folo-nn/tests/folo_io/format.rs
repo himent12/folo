@@ -10,8 +10,8 @@ use folo_test_support::TestDir;
 use serde_json::Value;
 
 use crate::{
-    assert_max_diff, bits, classes, le_f32, m_forward, meta, net, net_fused, parse_independently, perturb,
-    rewrite, state_bits, tmp,
+    TensorModule, assert_err_contains, assert_max_diff, bits, classes, le_f32, m_forward, meta, net,
+    net_fused, parse_independently, perturb, rewrite, state_bits, tmp,
 };
 
 #[test]
@@ -166,7 +166,7 @@ fn reads_a_hand_built_safetensors_blob() {
 
     let plain = hand_built(false);
     assert!(safetensors::Container::parse(&plain).is_ok());
-    assert!(ModelFile::from_bytes(plain.clone()).err().unwrap().to_string().contains("import"));
+    assert_err_contains(ModelFile::from_bytes(plain.clone()), "import");
     let mut md = meta(FileKind::Weights, 1);
     md.dtype = FloatDType::F16;
     let m = tiny();
@@ -176,13 +176,6 @@ fn reads_a_hand_built_safetensors_blob() {
 
 #[test]
 fn dense_load_matches_tensor_decode_in_views() {
-    struct Target(Tensor);
-    impl Module for Target {
-        fn visit_tensors(&self, visit: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-            visit("weight", &self.0, TensorKind::Parameter);
-        }
-    }
-
     let halves: Vec<_> = (0..=u16::MAX).map(f16::from_bits).collect();
     let floats = vec![0., -0., f32::from_bits(1), f32::INFINITY, f32::from_bits(0xff80_4321), -1.25];
     for (dtype, tensor) in [
@@ -204,11 +197,11 @@ fn dense_load_matches_tensor_decode_in_views() {
             let base = Tensor::ones([rows + 2, cols]).to_dtype(dst).unwrap().requires_grad_();
             let view = base.narrow(0, 1, rows).unwrap();
             let strided = Tensor::zeros([cols, rows]).to_dtype(dst).unwrap().t().unwrap();
-            for target in [Target(view), Target(strided)] {
-                let version = target.0.storage_version();
-                file.load_for_inference(&target).unwrap();
-                assert_eq!(target.0.storage_version(), version + 1);
-                assert_eq!(target.0.to_cpu_storage().unwrap().as_bytes(), expected.as_bytes());
+            for t in [view, strided] {
+                let version = t.storage_version();
+                file.load_for_inference(&TensorModule::single("weight", t.clone())).unwrap();
+                assert_eq!(t.storage_version(), version + 1);
+                assert_eq!(t.to_cpu_storage().unwrap().as_bytes(), expected.as_bytes());
             }
             for row in [0, rows + 1] {
                 let edge = base.narrow(0, row, 1).unwrap().to_dtype(DType::F32).unwrap();
@@ -234,11 +227,9 @@ fn strict_and_partial_loading() {
     let mut swapped = classes(3);
     swapped.swap(0, 1);
     let same = net(3, &mut Rng::seed(4));
-    assert!(
-        f.load(&same, &LoadOptions::strict(Purpose::Training).with_classes(swapped.clone()))
-            .unwrap_err()
-            .to_string()
-            .contains("partial")
+    assert_err_contains(
+        f.load(&same, &LoadOptions::strict(Purpose::Training).with_classes(swapped.clone())),
+        "partial",
     );
     assert_ne!(state_bits(&same), state_bits(&src));
 
@@ -309,12 +300,7 @@ fn export_fuses_and_matches_unfused_eval() {
         );
         let fused = net_fused(3, &mut Rng::seed(6));
         fused.eval();
-        assert!(
-            f.load(&fused, &LoadOptions::strict(Purpose::Training))
-                .unwrap_err()
-                .to_string()
-                .contains("inference")
-        );
+        assert_err_contains(f.load(&fused, &LoadOptions::strict(Purpose::Training)), "inference");
         f.load_for_inference(&fused).unwrap();
         assert_max_diff(&m_forward(&fused, &x).to_vec::<f32>().unwrap(), &want, tol, dtype.as_str());
     }

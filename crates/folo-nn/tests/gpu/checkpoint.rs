@@ -6,15 +6,7 @@ use folo_test_support::TestDir;
 use super::*;
 
 /// Odd lengths, an empty tensor and a view, so batches start at every alignment.
-struct Tensors(Vec<(String, Tensor, TensorKind)>);
-
-impl Module for Tensors {
-    fn visit_tensors(&self, visit: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        self.0.iter().for_each(|(n, t, k)| visit(n, t, *k));
-    }
-}
-
-fn tensors(seed: u64, dev: Device) -> Tensors {
+fn tensors(seed: u64, dev: Device) -> TensorModule {
     let rng = &mut Rng::seed(seed);
     let mut out = Vec::new();
     for (i, shape) in [&[33, 5][..], &[1], &[0, 4], &[7, 3, 3, 3], &[129], &[64, 65]].into_iter().enumerate()
@@ -28,12 +20,12 @@ fn tensors(seed: u64, dev: Device) -> Tensors {
     let wide = to_dev(&Tensor::randn([6, 10], 0.0, 1.0, rng), dev);
     out.push(("m.view".into(), wide.narrow(1, 3, 5).unwrap(), TensorKind::Buffer));
     out.push(("m.index".into(), to_dev(&Tensor::arange_i64(-3, 4), dev), TensorKind::Buffer));
-    Tensors(out)
+    TensorModule(out)
 }
 
 struct Run {
-    model: Tensors,
-    ema: ModelEma<Tensors>,
+    model: TensorModule,
+    ema: ModelEma<TensorModule>,
     opt: AdamW,
     sched: LrSchedule,
 }
@@ -94,12 +86,12 @@ fn gpu_checkpoint_equals_the_cpu_file_and_resumes_exactly() {
 fn f16_weights_load_and_save_the_same_on_the_gpu() {
     let dev = gpu!();
     let half = |seed, dev| {
-        let Tensors(t) = tensors(seed, dev);
+        let TensorModule(t) = tensors(seed, dev);
         // Consecutive odd lengths, so F16 batches start halfway through a 32-bit word.
         let t = t.into_iter().filter(|(_, t, _)| t.dtype() == DType::F32);
-        Tensors(t.map(|(n, t, k)| (n, t.detach().to_dtype(DType::F16).unwrap(), k)).collect())
+        TensorModule(t.map(|(n, t, k)| (n, t.detach().to_dtype(DType::F16).unwrap(), k)).collect())
     };
-    let saved = |m: &Tensors| {
+    let saved = |m: &TensorModule| {
         let mut out = Vec::new();
         write_weights(&mut out, &meta(), m).unwrap();
         out

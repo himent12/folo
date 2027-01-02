@@ -1,10 +1,10 @@
 //! Newton-Schulz, Polar-FOLO orthogonalisation, and MuSGD reference step tests.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::{DType, Tensor};
 use folo_nn::optim::*;
 
-use crate::{G1, G2, bits, close, f32s, grads_map, param, sgd_ref_f64};
+use crate::{G1, G2, bits, close, f32s, grads_map, no_grad_run, param, sgd_ref_f64, t_f32};
 
 /// Newton–Schulz / Polar-FOLO in `f64` on a row-major `rows x cols` matrix.
 pub(super) fn ortho_f64(m: &[f64], rows: usize, cols: usize, ortho: MuonOrtho) -> Vec<f64> {
@@ -114,9 +114,9 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
     let mut nan_data = vec![0.25_f32; 16];
     nan_data[5] = f32::NAN;
     let batch = [
-        Tensor::from_slice(&[2e19_f32], [1, 1]).unwrap(),
-        Tensor::from_vec(vec![1e19_f32; 256], [16, 16]).unwrap(),
-        Tensor::from_vec(vec![1e38_f32; 16], [4, 4]).unwrap(),
+        t_f32(&[2e19], [1, 1]),
+        Tensor::full([16, 16], 1e19),
+        Tensor::full([4, 4], 1e38),
         Tensor::from_vec(nan_data, [4, 4]).unwrap(),
     ];
     for ortho in [MuonOrtho::Ns5, MuonOrtho::Polar4, MuonOrtho::Polar5, MuonOrtho::Polar3Cs9] {
@@ -139,8 +139,8 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
     // Polar3Cs9 edge cases + contract round-trip.
     let rank1: Vec<f32> = (0..8).flat_map(|i| (0..12).map(move |j| ((i + 1) * (j + 1)) as f32)).collect();
     for t in [
-        Tensor::from_vec(vec![1e-30f32; 16], [4, 4]).unwrap(),
-        Tensor::from_slice(&[3.0f32, -4.0, 12.0, 0.5, -2.5], [1, 5]).unwrap(),
+        Tensor::full([4, 4], 1e-30),
+        t_f32(&[3.0, -4.0, 12.0, 0.5, -2.5], [1, 5]),
         Tensor::from_vec(rank1, [8, 12]).unwrap(),
     ] {
         let got = f32s(&orthogonalize_with(&t, MuonOrtho::Polar3Cs9).unwrap());
@@ -170,8 +170,8 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
     let _ = orthogonalize_with(&m, MuonOrtho::Polar4).unwrap();
     assert_eq!(before, bits(&m));
     let (pa, pb) = (
-        Tensor::from_slice(&[0.5f32, -0.3, 0.2, 0.4], [2, 2]).unwrap().requires_grad_(),
-        Tensor::from_slice(&[-0.1f32, 0.6, -0.4, 0.2], [2, 2]).unwrap().requires_grad_(),
+        t_f32(&[0.5, -0.3, 0.2, 0.4], [2, 2]).requires_grad_(),
+        t_f32(&[-0.1, 0.6, -0.4, 0.2], [2, 2]).requires_grad_(),
     );
     let mut mopt = MuSgd::new(vec![
         ParamGroup::new("decay", vec![("a".into(), pa.clone()), ("b".into(), pb.clone())])
@@ -180,11 +180,10 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
     ])
     .unwrap();
     let (ba, bb) = (mopt.muon_buffer(0, 0).unwrap().clone(), mopt.muon_buffer(0, 1).unwrap().clone());
-    {
-        let _g = no_grad();
-        ba.copy_from(&Tensor::from_slice(&[0.1f32, 0.2, -0.1, 0.3], [2, 2]).unwrap()).unwrap();
-        bb.copy_from(&Tensor::from_slice(&[-0.2f32, 0.1, 0.4, -0.1], [2, 2]).unwrap()).unwrap();
-    }
+    no_grad_run(|| {
+        ba.copy_from(&t_f32(&[0.1, 0.2, -0.1, 0.3], [2, 2])).unwrap();
+        bb.copy_from(&t_f32(&[-0.2, 0.1, 0.4, -0.1], [2, 2])).unwrap();
+    });
     mopt.step(&grads_map(&[(&pa, bb), (&pb, ba)])).unwrap();
 }
 
@@ -246,9 +245,8 @@ fn musgd_matches_reference_steps() {
         (MuSgdWeights { muon: 0.5, sgd: 0.5 }, MuonOrtho::Polar4),
         (MuSgdWeights { muon: 0.5, sgd: 0.5 }, MuonOrtho::Ns5),
     ] {
-        let w =
-            Tensor::from_slice(&[0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3, 1, 1]).unwrap().requires_grad_();
-        let h = Tensor::from_slice(&[0.2f32, -0.1, 0.3, 0.7], [2, 2, 1, 1]).unwrap().requires_grad_();
+        let w = t_f32(&[0.3, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3, 1, 1]).requires_grad_();
+        let h = t_f32(&[0.2, -0.1, 0.3, 0.7], [2, 2, 1, 1]).requires_grad_();
         let bn = param(&[1.0, 0.9]);
         let (lr, mu, wd) = (0.05f64, 0.9f64, 0.01f64);
         let groups = vec![

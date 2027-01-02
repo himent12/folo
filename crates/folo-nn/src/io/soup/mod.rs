@@ -272,29 +272,14 @@ fn combine_int_tensor(
 struct PreparedSoup {
     meta_map: BTreeMap<String, String>,
     tensors: Vec<(String, Tensor)>,
-    arch: String,
-    task: TaskKind,
-    weights: Vec<f64>,
-    sources: Vec<Source>,
-    float_tensors: usize,
-    non_float_tensors: usize,
-    fused: bool,
+    summary: SoupSummary,
 }
 
 impl PreparedSoup {
-    fn into_summary(self, output: PathBuf, tensors_written: usize, bytes: u64) -> SoupSummary {
-        SoupSummary {
-            output,
-            arch: self.arch,
-            task: self.task,
-            weights: self.weights,
-            sources: self.sources,
-            tensors_written,
-            float_tensors: self.float_tensors,
-            non_float_tensors: self.non_float_tensors,
-            fused: self.fused,
-            bytes,
-        }
+    fn into_summary(mut self, output: PathBuf, bytes: u64) -> SoupSummary {
+        self.summary.output = output;
+        self.summary.bytes = bytes;
+        self.summary
     }
 }
 
@@ -521,16 +506,22 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
         }
     }
 
+    let tensors_written = final_tensors.len();
     Ok(PreparedSoup {
         meta_map,
         tensors: final_tensors,
-        arch,
-        task,
-        weights: weights_norm,
-        sources,
-        float_tensors,
-        non_float_tensors,
-        fused: final_fused,
+        summary: SoupSummary {
+            output: PathBuf::new(),
+            arch,
+            task,
+            weights: weights_norm,
+            sources,
+            tensors_written,
+            float_tensors,
+            non_float_tensors,
+            fused: final_fused,
+            bytes: 0,
+        },
     })
 }
 
@@ -538,9 +529,7 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
 /// (unpacked, unquantized, matching task/architecture/config/classes/fusion status, identical logical tensor
 /// keys, shapes, and dtype categories) without decoding tensor payloads or leaving file handles open.
 pub fn validate_soup_inputs(inputs: &[PathBuf], opts: &SoupOptions) -> Result<()> {
-    let validated = open_and_validate_inputs(inputs, opts, 2)?;
-    drop(validated);
-    Ok(())
+    open_and_validate_inputs(inputs, opts, 2).map(drop)
 }
 
 /// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files and write the
@@ -566,18 +555,15 @@ pub fn validate_soup_inputs(inputs: &[PathBuf], opts: &SoupOptions) -> Result<()
 ///   written atomically, so replacing an input path in place is safe on Windows as well as Unix.
 pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) -> Result<SoupSummary> {
     let prepared = prepare_soup(inputs, opts, 2)?;
-    let tensors_written = prepared.tensors.len();
-
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
     safetensors::write_file(output, Some(&prepared.meta_map), &prepared.tensors)?;
     let bytes = std::fs::metadata(output).map_err(|e| Error::io(output, e))?.len();
-    Ok(prepared.into_summary(output.to_path_buf(), tensors_written, bytes))
+    Ok(prepared.into_summary(output.to_path_buf(), bytes))
 }
 
 fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupSummary)> {
-    let tensors_written = prepared.tensors.len();
     // Room for the whole file (generous for the header), since growing the buffer would hold it twice.
     let header = prepared.meta_map.iter().map(|(k, v)| 2 * (k.len() + v.len()) + 16);
     let tensors = prepared.tensors.iter().map(|(n, t)| nbytes(t).saturating_add(2 * n.len() + 160));
@@ -585,7 +571,7 @@ fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupS
     let mut bytes = Vec::with_capacity(capacity.filter(|&n| n <= isize::MAX as usize).unwrap_or(0));
     safetensors::write_to(&mut bytes, Some(&prepared.meta_map), &prepared.tensors, safetensors::Sink::Own)?;
     let byte_len = bytes.len() as u64;
-    Ok((bytes, prepared.into_summary(PathBuf::new(), tensors_written, byte_len)))
+    Ok((bytes, prepared.into_summary(PathBuf::new(), byte_len)))
 }
 
 /// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory

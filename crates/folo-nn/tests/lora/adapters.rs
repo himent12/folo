@@ -32,8 +32,7 @@ fn targets_select_layers() {
     // The head is not eligible here, so naming it finds nothing.
     let e = attach(&net, &LoraConfig::new(2).target(patterns(&["head"]))).err().unwrap().to_string();
     assert!(e.contains("no layer") && e.contains("head"), "{e}");
-    let e = attach(&net, &LoraConfig::new(2).dropout(0.1)).err().unwrap().to_string();
-    assert!(e.contains("dropout"), "{e}");
+    assert_err_contains(attach(&net, &LoraConfig::new(2).dropout(0.1)), "dropout");
 }
 
 #[test]
@@ -62,9 +61,10 @@ fn projected_gradients_match_finite_differences() {
         assert_eq!(grads.get(&t.tensor).is_some(), t.name.starts_with("head."), "{}", t.name);
     }
     let loss = || {
-        let _g = no_grad();
-        l.write_weights().unwrap();
-        weighted_sum(&net.forward(&x).unwrap(), &w)
+        no_grad_run(|| {
+            l.write_weights().unwrap();
+            weighted_sum(&net.forward(&x).unwrap(), &w)
+        })
     };
     for (name, t) in l.named_factors() {
         check_grad(&name, &t, grads.get(&t).expect(&name), &loss);
@@ -169,24 +169,20 @@ fn factors_in_another_order_reach_their_own_layers() {
     }
 
     // Factors that do not fit are refused before the first weight changes.
-    let weights = || copy.named_tensors().iter().map(|t| bits(&t.tensor)).collect::<Vec<_>>();
-    let before = weights();
-    let with = |change: &dyn Fn(&mut Vec<LoraPair>)| {
+    let before = state_bits(&copy);
+    for (want, change) in [
+        ("0 different layers", (|f: &mut Vec<LoraPair>| f.clear()) as fn(&mut Vec<LoraPair>)),
+        ("1 different layers in 2 pairs", |f| f[1] = f[0].clone()),
+        ("no factors of the right shape for `z`", |f| f[1].layer = "y".into()),
+        ("no factors of the right shape for `z`", |f| f[1].a = f[1].b.clone()),
+    ] {
         let mut f = factors.clone();
         change(&mut f.0);
-        l.write_weights_to(&f, &copy).unwrap_err().to_string()
-    };
-    for (want, e) in [
-        ("0 different layers", with(&|f| f.clear())),
-        ("1 different layers in 2 pairs", with(&|f| f[1] = f[0].clone())),
-        ("no factors of the right shape for `z`", with(&|f| f[1].layer = "y".into())),
-        ("no factors of the right shape for `z`", with(&|f| f[1].a = f[1].b.clone())),
-    ] {
-        assert!(e.contains(want), "{want}: {e}");
+        assert_err_contains(l.write_weights_to(&f, &copy), want);
     }
     let other = Sequential::new().push_named("z", Linear::new(4, 4, true, &mut Rng::seed(1)));
-    assert!(l.write_weights_to(&factors, &other).unwrap_err().to_string().contains("no `a.weight`"));
-    assert_eq!(weights(), before);
+    assert_err_contains(l.write_weights_to(&factors, &other), "no `a.weight`");
+    assert_eq!(state_bits(&copy), before);
 }
 
 #[test]

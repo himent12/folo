@@ -6,7 +6,8 @@ use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Device, Grads, Tensor, autocast, no_grad};
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
-use folo_nn::{BatchNorm2d, Error, Module, Result};
+use folo_nn::optim::{AdamW, MuSgd, OptimKind, Optimizer, ParamGroup, Sgd};
+use folo_nn::{BatchNorm2d, Error, Module, Result, TensorKind};
 use folo_test_support::TestDir;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -260,4 +261,93 @@ pub fn check_amp_fwd_bwd(
     close_rel(&ya, want_cpu, tol, label);
     let ga = loss(&ya).backward().unwrap();
     assert!(f32s(ga.get(input_gpu).unwrap()).iter().all(|v| v.is_finite()), "{label}: non-finite grad");
+}
+
+/// Minimal [`Module`] backed by a flat list of named parameters and buffers.
+pub struct TensorModule(pub Vec<(String, Tensor, TensorKind)>);
+
+impl TensorModule {
+    /// Build a module whose tensors are all [`TensorKind::Parameter`].
+    pub fn params<S: Into<String>>(items: impl IntoIterator<Item = (S, Tensor)>) -> Self {
+        Self(items.into_iter().map(|(n, t)| (n.into(), t, TensorKind::Parameter)).collect())
+    }
+    /// Build a single-parameter module.
+    pub fn single(name: &str, t: Tensor) -> Self {
+        Self::params([(name, t)])
+    }
+}
+
+impl Module for TensorModule {
+    fn visit_tensors(&self, visit: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+        self.0.iter().for_each(|(n, t, k)| visit(n, t, *k));
+    }
+}
+
+/// Construct an `F32` tensor from a slice and shape.
+pub fn t_f32<const N: usize>(v: &[f32], s: [usize; N]) -> Tensor {
+    Tensor::from_slice(v, s).unwrap()
+}
+
+/// Construct an `I64` tensor from a slice and shape.
+pub fn t_i64<const N: usize>(v: &[i64], s: [usize; N]) -> Tensor {
+    Tensor::from_slice(v, s).unwrap()
+}
+
+/// Borrow a slice of tensors as `Vec<&Tensor>`.
+pub fn refs(v: &[Tensor]) -> Vec<&Tensor> {
+    v.iter().collect()
+}
+
+/// Run `f` inside a `no_grad()` guard.
+pub fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
+    let _g = no_grad();
+    f()
+}
+
+/// Clone `t` into a fresh CPU leaf tensor with `requires_grad = true`.
+pub fn clone_leaf(t: &Tensor) -> Tensor {
+    Tensor::from_vec(f32s(t), t.shape().clone()).unwrap().requires_grad_()
+}
+
+/// Clone each tensor in `init` into paired CPU and `dev` leaf tensors.
+pub fn paired_leaves(init: &[Tensor], dev: Device) -> (Vec<Tensor>, Vec<Tensor>) {
+    (init.iter().map(clone_leaf).collect(), init.iter().map(|t| to_gpu_leaf(t, dev)).collect())
+}
+
+/// Assert `res` is `Err` and its display message contains `needle`.
+#[track_caller]
+pub fn assert_err_contains<T, E: std::fmt::Display>(res: std::result::Result<T, E>, needle: &str) {
+    let err = match res {
+        Ok(_) => panic!("expected error containing `{needle}`, got Ok"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains(needle), "expected `{needle}` in error: {err}");
+}
+
+/// Snapshot a module's named tensors as `(name, f32_bits)` pairs.
+pub fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
+    m.named_tensors().into_iter().map(|nt| (nt.name, bits(&nt.tensor))).collect()
+}
+
+/// Construct a boxed optimizer of `kind` over `groups`.
+pub fn mk_opt(kind: OptimKind, groups: Vec<ParamGroup>) -> Box<dyn Optimizer> {
+    match kind {
+        OptimKind::Sgd => Box::new(Sgd::new(groups).unwrap()),
+        OptimKind::AdamW => Box::new(AdamW::new(groups).unwrap()),
+        OptimKind::MuSgd => Box::new(MuSgd::new(groups).unwrap()),
+    }
+}
+
+/// Build paired CPU/GPU gradients via `mk_g` and step both optimizers.
+pub fn step_opt_pair(
+    oc: &mut dyn Optimizer,
+    og: &mut dyn Optimizer,
+    cp: &[Tensor],
+    gp: &[Tensor],
+    dev: Device,
+    mk_g: impl FnMut(usize, &Tensor) -> Option<Tensor>,
+) {
+    let (gc, gg) = paired_grads(cp, gp, dev, mk_g);
+    oc.step(&gc).unwrap();
+    og.step(&gg).unwrap();
 }

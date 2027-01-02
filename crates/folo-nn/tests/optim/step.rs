@@ -6,8 +6,8 @@ use folo_nn::optim::*;
 use folo_nn::*;
 
 use crate::{
-    G1, G2, VecModule, assert_bits_eq, bits, close, f32s, grads_for, non_contig_pair, param, param_names,
-    vec1,
+    G1, G2, VecModule, assert_bits_eq, bits, clone_leaf, close, f32s, grads_for, mk_opt, non_contig_pair,
+    param, param_names, vec1,
 };
 
 #[test]
@@ -68,18 +68,16 @@ fn sgd_and_adamw_exact_steps_and_generic_parity() {
     let (fast, slow) = non_contig_pair(&vals, 2, 3);
     let gv: Vec<f32> = (0..6).map(|i| (i as f32 - 2.5) * 0.11).collect();
     for kind in [OptimKind::Sgd, OptimKind::AdamW] {
-        let mk = |t: &Tensor| -> Box<dyn Optimizer> {
-            let g = vec![
-                ParamGroup::new("decay", vec![("w".into(), t.clone())])
-                    .lr(0.05)
-                    .momentum(0.9)
-                    .weight_decay(0.01),
-            ];
-            if kind == OptimKind::Sgd {
-                Box::new(Sgd::new(g).unwrap())
-            } else {
-                Box::new(AdamW::new(g).unwrap())
-            }
+        let mk = |t: &Tensor| {
+            mk_opt(
+                kind,
+                vec![
+                    ParamGroup::new("decay", vec![("w".into(), t.clone())])
+                        .lr(0.05)
+                        .momentum(0.9)
+                        .weight_decay(0.01),
+                ],
+            )
         };
         let (mut a, mut b) = (mk(&fast), mk(&slow));
         for _ in 0..3 {
@@ -172,34 +170,20 @@ fn large_multi_group_sgd_and_adamw_parallel_plan_is_exact() {
         ]
     };
     let clone_ps = |ps: &[Vec<(String, Tensor)>]| {
-        ps.iter()
-            .map(|g| {
-                g.iter()
-                    .map(|(n, t)| {
-                        (n.clone(), Tensor::from_vec(f32s(t), t.shape().clone()).unwrap().requires_grad_())
-                    })
-                    .collect()
-            })
-            .collect::<Vec<_>>()
+        ps.iter().map(|g| g.iter().map(|(n, t)| (n.clone(), clone_leaf(t))).collect()).collect::<Vec<_>>()
     };
     let mk_gs = |ps: &[Vec<(String, Tensor)>]| {
-        vec![
-            ParamGroup::new("decay", ps[0].clone()).lr(0.01).momentum(0.9).weight_decay(5e-4),
-            ParamGroup::new("bn", ps[1].clone()).lr(0.01).momentum(0.9),
-            ParamGroup::new("bias", ps[2].clone()).lr(0.01).momentum(0.9),
-        ]
+        [("decay", 0, 5e-4), ("bn", 1, 0.0), ("bias", 2, 0.0)]
+            .map(|(n, i, wd)| ParamGroup::new(n, ps[i].clone()).lr(0.01).momentum(0.9).weight_decay(wd))
+            .to_vec()
     };
-    let pool_par = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-    let pool_ser = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    for is_adam in [false, true] {
+    let [pool_par, pool_ser] =
+        [4, 1].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+    for kind in [OptimKind::Sgd, OptimKind::AdamW] {
         let ps = make_ps(&mut rng);
         assert!(ps.iter().flatten().map(|(_, t)| t.numel()).sum::<usize>() >= 65_536);
         let rps = clone_ps(&ps);
-        let (mut opt, mut opt_ref): (Box<dyn Optimizer>, Box<dyn Optimizer>) = if is_adam {
-            (Box::new(AdamW::new(mk_gs(&ps)).unwrap()), Box::new(AdamW::new(mk_gs(&rps)).unwrap()))
-        } else {
-            (Box::new(Sgd::new(mk_gs(&ps)).unwrap()), Box::new(Sgd::new(mk_gs(&rps)).unwrap()))
-        };
+        let (mut opt, mut opt_ref) = (mk_opt(kind, mk_gs(&ps)), mk_opt(kind, mk_gs(&rps)));
         for _ in 0..3 {
             let (mut gs, mut gs_ref) = (Grads::default(), Grads::default());
             for (g, rg) in ps.iter().zip(&rps) {
@@ -238,8 +222,7 @@ fn adamw_per_param_step_bias_correction_and_contract() {
     let parsed: OptimContract = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
     assert_eq!(parsed, c);
 
-    let (bb_res, head_res) =
-        (param(&[1.0, -2.0]), Tensor::from_vec(f32s(&head), [2]).unwrap().requires_grad_());
+    let (bb_res, head_res) = (param(&[1.0, -2.0]), clone_leaf(&head));
     let mut opt_res = mk(vec![("bb".into(), bb_res.clone()), ("head".into(), head_res.clone())]);
     let st: std::collections::HashMap<String, Tensor> = opt.state_tensors().unwrap().into_iter().collect();
     opt_res.apply_contract(&parsed).unwrap();

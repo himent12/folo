@@ -13,7 +13,9 @@ mod checkpoint;
 mod file;
 mod layers;
 
-pub(crate) use common::{assert_bits_eq, bits, close_tol, f32s, randn};
+pub(crate) use common::{
+    assert_bits_eq, assert_err_contains, bits, close_tol, f32s, mk_opt, no_grad_run, randn, state_bits,
+};
 
 /// Fill the factors of a layer or adapter set with random values, as if it had been trained.
 pub(crate) fn randomize(params: &[(String, Tensor)], rng: &mut Rng) {
@@ -124,8 +126,7 @@ fn configs_are_validated() {
         (ok.clone().target(patterns(&[])), "custom_patterns"),
         (ok.clone().target(patterns(&["neck", " "])), "custom_patterns"),
     ] {
-        let e = bad.validate().unwrap_err().to_string();
-        assert!(e.contains(want), "{e}");
+        assert_err_contains(bad.validate(), want);
     }
     let json = serde_json::to_string(&ok.clone().target(LoraTarget::AllLinear)).unwrap();
     assert_eq!(serde_json::from_str::<LoraConfig>(&json).unwrap(), ok.target(LoraTarget::AllLinear));

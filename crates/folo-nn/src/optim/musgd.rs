@@ -200,11 +200,7 @@ impl MuSgd {
             }
         }
         if !want_normuon {
-            for gv in &mut self.normuon_v {
-                for v in gv {
-                    *v = None;
-                }
-            }
+            self.normuon_v.iter_mut().flatten().for_each(|v| *v = None);
         }
         Ok(())
     }
@@ -414,25 +410,47 @@ fn apply_dw_post(
     }
 }
 
-fn apply_ortho_post(
-    mat_ps: &[&Tensor],
-    mat_us: &[Tensor],
-    mat_vs: &[Option<&Tensor>],
-    mat_gs: &[&Tensor],
-    c: MuonStepCfg,
-    can_par: bool,
-) -> Result<()> {
-    use rayon::prelude::*;
-    if mat_ps.is_empty() {
-        return Ok(());
+struct MatBatch<'a> {
+    ps: Vec<&'a Tensor>,
+    us: Vec<Tensor>,
+    vs: Vec<Option<&'a Tensor>>,
+    gs: Vec<&'a Tensor>,
+}
+
+impl<'a> MatBatch<'a> {
+    fn with_capacity(n: usize, c: MuonStepCfg) -> Self {
+        Self {
+            ps: Vec::with_capacity(n),
+            us: Vec::with_capacity(n),
+            vs: Vec::with_capacity(if c.normuon.is_some() { n } else { 0 }),
+            gs: Vec::with_capacity(if c.cautious { n } else { 0 }),
+        }
     }
-    let mut os = orthogonalize_many_geo(mat_us, c.ortho, c.geo)?;
-    let apply_one = |i: usize, o: &mut Tensor| -> Result<()> {
-        if let Some(cfg) = c.normuon {
-            normuon_apply_inplace(o, mat_vs[i].expect("allocated"), cfg)?;
+
+    fn push(&mut self, p: &'a Tensor, u: Tensor, v: Option<&'a Tensor>, g: &'a Tensor, c: MuonStepCfg) {
+        self.ps.push(p);
+        self.us.push(u);
+        if c.normuon.is_some() {
+            self.vs.push(v);
         }
         if c.cautious {
-            muon_cautious_apply_tensor(mat_ps[i], o, mat_gs[i], c.lr)?;
+            self.gs.push(g);
+        }
+    }
+}
+
+fn apply_ortho_post(mats: &MatBatch<'_>, c: MuonStepCfg, can_par: bool) -> Result<()> {
+    use rayon::prelude::*;
+    if mats.ps.is_empty() {
+        return Ok(());
+    }
+    let mut os = orthogonalize_many_geo(&mats.us, c.ortho, c.geo)?;
+    let apply_one = |i: usize, o: &mut Tensor| -> Result<()> {
+        if let Some(cfg) = c.normuon {
+            normuon_apply_inplace(o, mats.vs[i].expect("allocated"), cfg)?;
+        }
+        if c.cautious {
+            muon_cautious_apply_tensor(mats.ps[i], o, mats.gs[i], c.lr)?;
         }
         Ok(())
     };
@@ -450,7 +468,7 @@ fn apply_ortho_post(
             }
         }
     }
-    if c.cautious { Ok(()) } else { axpby_many(mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr) }
+    if c.cautious { Ok(()) } else { axpby_many(&mats.ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr) }
 }
 
 fn muon_step_cpu(
@@ -518,24 +536,7 @@ fn muon_step_cpu(
         Ok(Some(PreparedMat { p, u, v, g }))
     };
 
-    let (mut mat_ps, mut mat_us) = (Vec::with_capacity(ps.len()), Vec::with_capacity(ps.len()));
-    let (mut mat_vs, mut mat_gs) = (
-        Vec::with_capacity(if c.normuon.is_some() { ps.len() } else { 0 }),
-        Vec::with_capacity(if c.cautious { ps.len() } else { 0 }),
-    );
-    macro_rules! push_mat {
-        ($m:expr) => {{
-            let m = $m;
-            mat_ps.push(m.p);
-            mat_us.push(m.u);
-            if c.normuon.is_some() {
-                mat_vs.push(m.v);
-            }
-            if c.cautious {
-                mat_gs.push(m.g);
-            }
-        }};
-    }
+    let mut mats = MatBatch::with_capacity(dws.iter().filter(|&&dw| !dw).count(), c);
     if can_par {
         let prepared: Vec<Option<PreparedMat<'_>>> = folo_core::cpu::in_pool(|| {
             (0..ps.len())
@@ -547,13 +548,13 @@ fn muon_step_cpu(
                 .collect::<Result<Vec<_>>>()
         })?;
         for m in prepared.into_iter().flatten() {
-            push_mat!(m);
+            mats.push(m.p, m.u, m.v, m.g, c);
         }
     } else {
         for i in 0..ps.len() {
             if is_fast(i) {
                 if let Some(m) = prepare_one(i)? {
-                    push_mat!(m);
+                    mats.push(m.p, m.u, m.v, m.g, c);
                 }
             } else {
                 axpby_many(&[bs[i]], &[gs[i].as_tensor()], c.mu, one_minus_mu)?;
@@ -570,7 +571,7 @@ fn muon_step_cpu(
             }
         }
     }
-    apply_ortho_post(&mat_ps, &mat_us, &mat_vs, &mat_gs, c, can_par)
+    apply_ortho_post(&mats, c, can_par)
 }
 
 /// Per-channel Polar LMO direction `O` for a depthwise conv weight `[C, 1, kH, kW]`,
@@ -645,30 +646,21 @@ fn muon_step_tensor_ops(
     } else {
         bs.iter().map(|b| b.mul_scalar(1.0)).collect::<folo_core::Result<Vec<_>>>()?
     };
-    let (mut mat_ps, mut mat_us) = (Vec::new(), Vec::new());
-    let mut mat_vs = Vec::new();
-    let mut mat_gs = Vec::new();
+    let mut mats = MatBatch::with_capacity(dws.iter().filter(|&&dw| !dw).count(), c);
     for (i, ((&p, u), &dw)) in ps.iter().zip(us).zip(dws).enumerate() {
         let v = vs.get(i).copied().flatten();
-        let g = || cautious_snaps.get(i).and_then(Option::as_ref).unwrap_or_else(|| gs[i].as_tensor());
+        let g = cautious_snaps.get(i).and_then(Option::as_ref).unwrap_or_else(|| gs[i].as_tensor());
         if dw {
             if c.normuon.is_none() && !c.cautious {
                 muon_dw_step_tensor(p, &u, c.lr)?;
             } else {
-                apply_dw_post(p, &u, v, g(), c, false)?;
+                apply_dw_post(p, &u, v, g, c, false)?;
             }
         } else {
-            mat_ps.push(p);
-            mat_us.push(u);
-            if c.normuon.is_some() {
-                mat_vs.push(v);
-            }
-            if c.cautious {
-                mat_gs.push(g());
-            }
+            mats.push(p, u, v, g, c);
         }
     }
-    apply_ortho_post(&mat_ps, &mat_us, &mat_vs, &mat_gs, c, false)
+    apply_ortho_post(&mats, c, false)
 }
 
 #[allow(clippy::too_many_arguments)]
