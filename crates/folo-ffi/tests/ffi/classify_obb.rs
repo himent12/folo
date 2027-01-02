@@ -372,7 +372,7 @@ fn classifiers_and_oriented_boxes_check_handles_pointers_images_and_options() {
         a: (folo_classify_predict_image, folo_classify_predict_file, folo_classify_info_json, folo_classify_free, folo_classify_result_free),
         b: (folo_obb_predict_image, folo_obb_predict_file, folo_obb_info_json, folo_obb_free, folo_obb_result_free),
         bad_opts: [c"[", cr#"{"imgsz":50}"#, cr#"{"nms_kind":"diou"}"#, cr#"{"mask_format":"bits"}"#],
-        before_free: |_good, _call| {
+        before_free: {
             let check_missing = |call: &dyn Fn(&CStr) -> i32, cases: &[(&CStr, &str)]| {
                 for &(opts, needle) in cases {
                     let want = if opts.is_empty() { FoloStatus::Io } else { FoloStatus::InvalidConfig };

@@ -75,6 +75,7 @@ pub(crate) fn damage_params(model: &impl Module, updates: &[(&str, f32)]) {
     }
 }
 
+/// Asserts that a non-finite network output returned `FoloStatus::Internal` with `needle` in the error message.
 #[track_caller]
 pub(crate) fn assert_nonfinite_err(status: i32, is_null: bool, needle: &str) {
     assert_eq!((status, is_null), (FoloStatus::Internal.code(), true));
@@ -104,11 +105,11 @@ macro_rules! check_task_pair_errors {
         a: ($a_img:ident, $a_file:ident, $a_info:ident, $a_free:ident, $a_res_free:ident),
         b: ($b_img:ident, $b_file:ident, $b_info:ident, $b_free:ident, $b_res_free:ident),
         bad_opts: [$($bad_opt:expr),+ $(,)?],
-        before_free: |$good:ident, $call:ident| $before_free:block
+        before_free: $before_free:block
     ) => {{
         let img = synthetic_rgb_image(20, 10);
-        let (_pixels, $good) = caller_frame(&img, FoloPixelFormat::Bgr24, 0);
-        let $call = |view: *const FoloImageView, opts: &CStr, want: FoloStatus| {
+        let (_pixels, good) = caller_frame(&img, FoloPixelFormat::Bgr24, 0);
+        let call = |view: *const FoloImageView, opts: &CStr, want: FoloStatus| {
             let (mut oa, mut ob) = (ptr::dangling_mut(), ptr::dangling_mut());
             let status = [
                 unsafe { $a_img($a.as_ptr(), view, opts.as_ptr(), &mut oa) },
@@ -117,26 +118,27 @@ macro_rules! check_task_pair_errors {
             assert_eq!(status, [want.code(); 2], "{opts:?}: {:?}", last_err());
             assert!(oa.is_null() && ob.is_null());
         };
-        $call(ptr::null(), c"", FoloStatus::NullPointer);
+        call(ptr::null(), c"", FoloStatus::NullPointer);
         for view in [
-            FoloImageView { data: ptr::null(), ..$good },
-            FoloImageView { width: 0, ..$good },
-            FoloImageView { height: 0, ..$good },
-            FoloImageView { channels: 2, ..$good },
-            FoloImageView { data_len: $good.data_len - 1, ..$good },
-            FoloImageView { stride_bytes: 59, ..$good },
-            FoloImageView { channels: FoloPixelFormat::Bgra32.code(), ..$good },
+            FoloImageView { data: ptr::null(), ..good },
+            FoloImageView { width: 0, ..good },
+            FoloImageView { height: 0, ..good },
+            FoloImageView { channels: 1, ..good },
+            FoloImageView { channels: 2, ..good },
+            FoloImageView { data_len: good.data_len - 1, ..good },
+            FoloImageView { stride_bytes: 59, ..good },
+            FoloImageView { channels: FoloPixelFormat::Bgra32.code(), ..good },
         ] {
             let want = if view.data.is_null() { FoloStatus::NullPointer } else { FoloStatus::InvalidImage };
-            $call(&view, c"", want);
+            call(&view, c"", want);
         }
         for opts in [$($bad_opt),+] {
-            $call(&$good, opts, FoloStatus::InvalidConfig);
+            call(&good, opts, FoloStatus::InvalidConfig);
         }
         $before_free
         let (mut oa, null) = (ptr::null_mut(), FoloStatus::NullPointer.code());
         assert_eq!(unsafe { $a_file($a.as_ptr(), ptr::null(), ptr::null(), &mut oa) }, null);
-        assert_eq!(unsafe { $b_img($b.as_ptr(), &$good, ptr::null(), ptr::null_mut()) }, null);
+        assert_eq!(unsafe { $b_img($b.as_ptr(), &good, ptr::null(), ptr::null_mut()) }, null);
         let int8 = cr#"{"precision":"int8"}"#;
         $(
             let p = path_cstr($int8_path);
@@ -158,7 +160,7 @@ macro_rules! check_task_pair_errors {
             $a_res_free(ptr::null_mut());
             $b_res_free(ptr::null_mut());
         }
-        $call(&$good, c"", FoloStatus::InvalidHandle);
+        call(&good, c"", FoloStatus::InvalidHandle);
     }};
 }
 pub(crate) use check_task_pair_errors;
@@ -501,7 +503,7 @@ fn task_models_check_handles_pointers_images_and_options() {
         a: (folo_segment_predict_image, folo_segment_predict_file, folo_segment_info_json, folo_segment_free, folo_segment_result_free),
         b: (folo_pose_predict_image, folo_pose_predict_file, folo_pose_info_json, folo_pose_free, folo_pose_result_free),
         bad_opts: [c"{", cr#"{"conf":2}"#, cr#"{"preset":"fast"}"#, cr#"{"nms_kind":"soft_linear"}"#],
-        before_free: |_good, _call| {
+        before_free: {
             let (mut s, mut p) = (ptr::null_mut(), ptr::null_mut());
             for (opts, want) in [(cr#"{"max_det":0}"#, FoloStatus::InvalidConfig), (c"", FoloStatus::Io)] {
                 let (path, opts) = (missing.as_ptr(), opts.as_ptr());

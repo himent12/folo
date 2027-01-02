@@ -266,18 +266,20 @@ fn depths_that_are_no_numbers_are_an_error() {
 
 #[test]
 fn webgpu_gives_the_depths_of_the_cpu() {
-    let picture = Picture::new(130, 100);
-    let cases = [
-        (depth_v1(), Precision::F32, 1e-3),
-        (depth_v2(), Precision::F32, 1e-3),
-        (depth_v2(), Precision::F16, 0.03),
-    ];
-    check_webgpu_precision!(DepthEstimator, picture, cases, |model, cpu, precision, tolerance| {
-        let want = predict(&picture, &cpu, "{}");
-        let got = try_predict(&picture, &model, "{}").unwrap();
-        assert_eq!(got.backend, Backend::Webgpu);
-        let off = difference(&got.depth.map, &want.map);
-        assert!(off < tolerance, "{precision:?}: off by {off}");
-        assert_summary(&got.depth, "WebGPU");
-    });
+    check_webgpu_precision!(
+        DepthEstimator,
+        [
+            (depth_v1(), Precision::F32, 1e-3),
+            (depth_v2(), Precision::F32, 1e-3),
+            (depth_v2(), Precision::F16, 0.03),
+        ],
+        |picture, model, cpu, precision, tolerance| {
+            let want = predict(&picture, &cpu, "{}");
+            let got = try_predict(&picture, &model, "{}").unwrap();
+            assert_eq!(got.backend, Backend::Webgpu);
+            let off = difference(&got.depth.map, &want.map);
+            assert!(off < tolerance, "{precision:?}: off by {off}");
+            assert_summary(&got.depth, "WebGPU");
+        }
+    );
 }

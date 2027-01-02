@@ -22,10 +22,11 @@ macro_rules! task_helpers {
 }
 
 macro_rules! check_webgpu_precision {
-    ($Wasm:ty, $picture:expr, $cases:expr, |$model:ident, $want_model:ident, $precision:ident, $tol:ident| $body:block) => {
+    ($Wasm:ty, $cases:expr, |$picture:ident, $model:ident, $want_model:ident, $precision:ident, $tol:ident| $body:block) => {
         if !has_gpu() {
             return;
         }
+        let $picture = Picture::new(130, 100);
         for (bytes, $precision, $tol) in $cases {
             let $want_model =
                 block_on(<$Wasm>::load(bytes.clone(), load_options(BackendChoice::Cpu))).unwrap();

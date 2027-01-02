@@ -62,19 +62,21 @@ fn classes_are_those_of_native_prediction() {
 
 #[test]
 fn webgpu_gives_the_probabilities_of_the_cpu() {
-    let picture = Picture::new(130, 100);
-    let cases = [
-        (classify_v1(), Precision::F32, 1e-3),
-        (classify_v2(), Precision::F32, 1e-3),
-        (classify_v2(), Precision::F16, 0.05),
-    ];
-    check_webgpu_precision!(Classifier, picture, cases, |model, cpu, precision, tolerance| {
-        let want = classify(&picture, &cpu, r#"{"topK":7}"#);
-        let got = classify(&picture, &model, r#"{"topK":7}"#);
-        assert_eq!((got.backend, got.top.len()), (Backend::Webgpu, want.top.len()));
-        for w in &want.top {
-            let g = got.top.iter().find(|g| g.class == w.class).unwrap();
-            assert!((g.score - w.score).abs() < tolerance, "{precision:?}: {g:?}, {w:?}");
+    check_webgpu_precision!(
+        Classifier,
+        [
+            (classify_v1(), Precision::F32, 1e-3),
+            (classify_v2(), Precision::F32, 1e-3),
+            (classify_v2(), Precision::F16, 0.05),
+        ],
+        |picture, model, cpu, precision, tolerance| {
+            let want = classify(&picture, &cpu, r#"{"topK":7}"#);
+            let got = classify(&picture, &model, r#"{"topK":7}"#);
+            assert_eq!((got.backend, got.top.len()), (Backend::Webgpu, want.top.len()));
+            for w in &want.top {
+                let g = got.top.iter().find(|g| g.class == w.class).unwrap();
+                assert!((g.score - w.score).abs() < tolerance, "{precision:?}: {g:?}, {w:?}");
+            }
         }
-    });
+    );
 }

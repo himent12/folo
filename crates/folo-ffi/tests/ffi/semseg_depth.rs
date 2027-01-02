@@ -258,7 +258,7 @@ fn semantic_segmentation_and_depth_check_handles_pointers_images_and_options() {
         a: (folo_semseg_predict_image, folo_semseg_predict_file, folo_semseg_info_json, folo_semseg_free, folo_semseg_result_free),
         b: (folo_depth_predict_image, folo_depth_predict_file, folo_depth_info_json, folo_depth_free, folo_depth_result_free),
         bad_opts: [c"[", cr#"{"imgsz":50}"#, cr#"{"conf":0.5}"#, cr#"{"top_k":1}"#],
-        before_free: |_good, _call| {
+        before_free: {
             let (mut s, mut d) = (ptr::null_mut(), ptr::null_mut());
             for (opts, want) in [(cr#"{"imgsz":0}"#, FoloStatus::InvalidConfig), (c"", FoloStatus::Io)] {
                 let (path, opts) = (missing.as_ptr(), opts.as_ptr());

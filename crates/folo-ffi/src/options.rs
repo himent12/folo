@@ -216,11 +216,11 @@ fn check_opt_imgsz(imgsz: Option<u32>) -> FfiResult<()> {
     imgsz.map_or(Ok(()), |sz| validate_imgsz(sz, "imgsz"))
 }
 
-fn check_nms_bounds(conf: f32, iou: f32, max_det: usize, imgsz: Option<u32>) -> FfiResult<()> {
+fn check_nms_bounds(conf: f32, iou: f32, max_det: usize) -> FfiResult<()> {
     check_unit("conf", conf)?;
     check_unit("iou", iou)?;
     ensure_ffi!(max_det > 0, FfiError::invalid_config("max_det must be at least 1"));
-    check_opt_imgsz(imgsz)
+    Ok(())
 }
 
 impl LoadOptions {
@@ -266,7 +266,7 @@ impl TaskOptions {
             conf_inclusive: self.conf_inclusive,
             ..d
         };
-        check_nms_bounds(nms.conf, nms.iou, nms.max_det, self.imgsz)?;
+        check_nms_bounds(nms.conf, nms.iou, nms.max_det)?;
         ensure_ffi!(
             !nms.nms_kind.is_soft(),
             FfiError::invalid_config("nms_kind must be standard or diou for segmentation and pose"),
@@ -274,6 +274,7 @@ impl TaskOptions {
         if let Some(map) = &nms.per_class_conf {
             validate_per_class_conf(map).map_err(FfiError::from_vision)?;
         }
+        check_opt_imgsz(self.imgsz)?;
         Ok(nms)
     }
 
@@ -339,7 +340,8 @@ impl ObbOptions {
             agnostic: self.agnostic_nms,
             ..d
         };
-        check_nms_bounds(nms.conf, nms.iou, nms.max_det, self.imgsz)?;
+        check_nms_bounds(nms.conf, nms.iou, nms.max_det)?;
+        check_opt_imgsz(self.imgsz)?;
         let ids =
             |list: &Vec<ClassRef>| list.iter().map(|c| c.resolve(names)).collect::<FfiResult<BTreeSet<_>>>();
         let classes = self.classes.as_ref().map(ids).transpose()?;
@@ -637,6 +639,10 @@ mod tests {
             for err in [options.segment().unwrap_err(), options.pose().unwrap_err()] {
                 assert_eq!(err.status, FoloStatus::InvalidConfig, "{raw}");
             }
+        }
+        let both = parse(r#"{"imgsz":50,"nms_kind":"soft_linear"}"#);
+        for err in [both.segment().unwrap_err(), both.pose().unwrap_err()] {
+            assert!(err.message.contains("nms_kind"), "{}", err.message);
         }
         assert!(parse(r#"{"mask_threshold":1.1}"#).segment().is_err());
         for raw in [r#"{"mask_threshold":0.5}"#, r#"{"mask_format":"bits"}"#, r#"{"polygons":false}"#] {

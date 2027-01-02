@@ -254,19 +254,21 @@ fn scores_that_are_no_numbers_are_an_error() {
 
 #[test]
 fn webgpu_gives_the_masks_of_the_cpu() {
-    let picture = Picture::new(130, 100);
-    let cases = [
-        (semseg_v1(), Precision::F32, 1e-3),
-        (semseg_v2(), Precision::F32, 1e-3),
-        (semseg_v2(), Precision::F16, 0.02),
-    ];
-    check_webgpu_precision!(SemSegmenter, picture, cases, |model, cpu, precision, tolerance| {
-        let want = predict(&picture, &cpu, "{}");
-        assert!(want.classes.len() > 2, "needs classes, {:?}", want.classes);
-        let got = predict(&picture, &model, "{}");
-        assert_eq!(got.backend, Backend::Webgpu);
-        let differ = difference(&got.mask, &want.mask);
-        assert!(differ < tolerance, "{precision:?}: {differ} of the pixels differ");
-        assert_summary(&got, "WebGPU");
-    });
+    check_webgpu_precision!(
+        SemSegmenter,
+        [
+            (semseg_v1(), Precision::F32, 1e-3),
+            (semseg_v2(), Precision::F32, 1e-3),
+            (semseg_v2(), Precision::F16, 0.02),
+        ],
+        |picture, model, cpu, precision, tolerance| {
+            let want = predict(&picture, &cpu, "{}");
+            assert!(want.classes.len() > 2, "needs classes, {:?}", want.classes);
+            let got = predict(&picture, &model, "{}");
+            assert_eq!(got.backend, Backend::Webgpu);
+            let differ = difference(&got.mask, &want.mask);
+            assert!(differ < tolerance, "{precision:?}: {differ} of the pixels differ");
+            assert_summary(&got, "WebGPU");
+        }
+    );
 }
