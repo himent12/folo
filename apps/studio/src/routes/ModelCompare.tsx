@@ -331,11 +331,11 @@ css`
   .slot :global(select) { grid-area: 1 / 1; height: 100%; min-height: var(--control-md); }
   .slot :global(.select .shown) { grid-area: 1 / 1; position: relative; inset: auto; align-self: center; padding: var(--space-1) 28px var(--space-1) var(--space-3); white-space: normal; line-height: var(--type-base-line); overflow-wrap: anywhere; }
   .tools { justify-content: space-between; min-height: var(--control-sm); }
-  .base { min-height: var(--control-sm); display: flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); }
-  .base::before { content: ''; width: 8px; height: 8px; border-radius: 50%; box-shadow: 0 0 0 1px var(--line-strong); }
-  .base[aria-pressed="true"] { color: var(--accent-text); }
-  .base[aria-pressed="true"]::before { background: var(--accent-solid); box-shadow: none; }
-  .base:hover { color: var(--text-primary); }
+  .tools .base { min-height: var(--control-sm); display: flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); }
+  .tools .base::before { content: ''; width: 8px; height: 8px; border-radius: 50%; box-shadow: 0 0 0 1px var(--line-strong); }
+  .tools .base[aria-pressed="true"] { color: var(--accent-text); }
+  .tools .base[aria-pressed="true"]::before { background: var(--accent-solid); box-shadow: none; }
+  .tools .base:hover { color: var(--text-primary); }
   @media (max-width: 1023px) {
     .models { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2) var(--space-4); }
   }
@@ -344,10 +344,10 @@ css`
     .slot { display: flex; align-items: center; gap: var(--space-2); }
     .slot :global(.select) { flex: 1; order: -1; }
     .tools { gap: 0; }
-    .base { min-width: 68px; white-space: nowrap; gap: var(--space-1-5); }
+    .tools .base { min-width: 68px; white-space: nowrap; gap: var(--space-1-5); }
   }
   @media (pointer: coarse) {
-    .add, .base, .slot :global(select) { min-height: 44px; }
+    .add, .tools .base, .slot :global(select) { min-height: 44px; }
     .add select { font-size: var(--type-lg-size); }
   }
   table { table-layout: fixed; }

@@ -138,7 +138,7 @@ describe('the benchmark page, plan editing & list', () => {
     expect(submitBtn().disabled).toBe(false);
   });
 
-  it('disambiguates duplicate names, caps Compare selection, and redirects 404 delete', async () => {
+  it('guards useAddQuery against closing while allowClose is false', async () => {
     goRoute('/benchmarks/bn_9f03?add=external'); let allowClose = false, state!: ReturnType<typeof useAddQuery>;
     env.mount(() => ((state = useAddQuery(() => router.go('/benchmarks/bn_9f03', { replace: true }), () => allowClose)), <div />));
     goRoute('/benchmarks/bn_9f03'); expect(state.addOpen.get()).toBe(true);

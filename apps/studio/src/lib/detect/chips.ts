@@ -104,7 +104,9 @@ function place(boxes: readonly (ChipBox | null)[], b: ChipBounds, H: number, sma
         if (slides) (add(clampX(rt + 2)), add(clampX(l - w - 2)));
       }
       if (row.side === 'beside') {
-        for (const x of [own!.x - w - 3, own!.r + 3]) if (x >= b.minX && x + w <= b.maxX) consider(x, ry, 'beside', rank, 0, true);
+        const lx = own!.x - w - 3, rx = own!.r + 3;
+        if (lx >= b.minX && lx + w <= b.maxX) consider(lx, ry, 'beside', rank, 0, true);
+        if (rx >= b.minX && rx + w <= b.maxX) consider(rx, ry, 'beside', rank, 0, true);
         continue;
       }
       for (const x of xs) { const nudge = Math.abs(x - x0); consider(x, ry, row.side, rank, nudge > 0 ? 5 + nudge / 100 : 0, small); }
