@@ -3,8 +3,10 @@
 mod class_transfer;
 #[path = "../common/mod.rs"]
 mod common;
+mod depth_onnx;
 mod o2o;
 mod onnx;
+mod onnx_tasks;
 mod task_onnx;
 mod v1;
 mod v2;
@@ -12,8 +14,10 @@ mod v2_e2e;
 mod v2_fdr_mhc;
 mod v2_frontier;
 mod v2_frontier_f16;
+mod v2_frontier_lut1;
 mod v2_multiscale;
 mod v2_vit_sta;
+mod v2_vit_sta_flagship;
 mod v2_vit_sta_grad_ckpt;
 
 pub(crate) use common::*;

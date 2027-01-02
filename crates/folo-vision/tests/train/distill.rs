@@ -20,13 +20,13 @@ use folo_vision::{DistillConfig, TrainConfig, TrainData, TrainOptions, Trainer};
 const NO_TEACHER_HASHES: &[(&str, u64)] =
     &[("x86_64-windows-msvc", 0x9918_848f_6d63_6c94), ("x86_64-linux-gnu", 0x9918_848f_6d63_6c94)];
 
-fn data() -> TrainData {
+pub(super) fn data() -> TrainData {
     synth_train_data(&shapes_cfg(8, 2, 64, 3, &["circle", "square"]))
 }
 fn micro(epochs: u32) -> TrainConfig {
     TrainConfig { nbs: 4, ..micro_train_cfg(epochs) }
 }
-fn micro_v2(epochs: u32) -> TrainConfig {
+pub(super) fn micro_v2(epochs: u32) -> TrainConfig {
     TrainConfig { arch: "folo2-n".into(), ..micro(epochs) }
 }
 fn b2(base: TrainConfig) -> TrainConfig {
@@ -101,13 +101,13 @@ pub(super) fn fused_teacher(dir: &TestDir, scale: &str, seed: u64, iou_head: boo
 fn with_teacher(cfg: TrainConfig, teacher: &str) -> TrainConfig {
     TrainConfig { distill: Some(DistillConfig::new(teacher)), ..cfg }
 }
-fn train(cfg: TrainConfig) -> (u64, Vec<String>) {
+pub(super) fn train(cfg: TrainConfig) -> (u64, Vec<String>) {
     let (opts, log) = train_opts(None);
     let mut t = Trainer::new(cfg, data(), opts).unwrap();
     t.run().unwrap();
     (weights_hash(&t), log_messages(&log))
 }
-fn stop_at_one(dir: &Path, cfg: TrainConfig, data: TrainData) -> Trainer {
+pub(super) fn stop_at_one(dir: &Path, cfg: TrainConfig, data: TrainData) -> Trainer {
     let mut t = Trainer::new(
         cfg,
         data,
@@ -117,7 +117,7 @@ fn stop_at_one(dir: &Path, cfg: TrainConfig, data: TrainData) -> Trainer {
     t.run().unwrap();
     t
 }
-fn resume_with(
+pub(super) fn resume_with(
     dir: &Path,
     data: TrainData,
     distill: DistillConfig,
@@ -142,7 +142,7 @@ fn assert_rejected(result: folo_vision::Result<Trainer>, expected: &str) {
     assert!(err.to_string().contains(expected), "expected {expected:?}, got {err}");
 }
 #[track_caller]
-fn assert_has_log(msgs: &[String], needles: &[&str]) {
+pub(super) fn assert_has_log(msgs: &[String], needles: &[&str]) {
     assert!(msgs.iter().any(|l| needles.iter().all(|n| l.contains(n))), "missing {needles:?} in {msgs:?}");
 }
 fn check_adapter_resume(
@@ -381,55 +381,6 @@ fn folo2_distill_cross_family_iou_head_ensemble_and_teacher_weights() {
             && rc.run().unwrap().epochs_completed == 2
     );
     assert_has_log(&log_messages(&log_rc), &["epoch 2: distillation cls", "cwd "]);
-
-    let w_cfg = |epochs, ws| {
-        student_iou(epochs, DistillConfig { iou_gain: 0.5, teacher_weights: ws, ..DistillConfig::new(&spec) })
-    };
-    let (h_eq, log_eq) = train(w_cfg(1, None));
-    let ((hw_a, log_wa), (hw_a2, _), (hw_flip, _)) = (
-        train(w_cfg(1, Some(vec![4.0, 1.0]))),
-        train(w_cfg(1, Some(vec![0.8, 0.2]))),
-        train(w_cfg(1, Some(vec![0.2, 0.8]))),
-    );
-    assert!(!log_eq.iter().any(|l| l.contains("w=")) && hw_a == hw_a2 && hw_a != h_eq && hw_a != hw_flip);
-    assert_has_log(&log_wa, &["2-teacher ensemble", "w=0.800", "w=0.200"]);
-    let (_, log_wb) = run_and_assert_resume_bit_exact(
-        w_cfg(2, Some(vec![0.75, 0.25])),
-        &data(),
-        &dir.join("w-a"),
-        &dir.join("w-b"),
-        "weighted resume",
-    );
-    assert_has_log(&log_messages(&log_wb), &["w=0.750", "w=0.250"]);
-    assert_eq!(
-        ModelFile::open(dir.join("w-b/weights/last.folo")).unwrap().checkpoint().unwrap().train["distill"]["teacher_weights"],
-        serde_json::json!([0.75, 0.25])
-    );
-
-    let ov_dir = dir.join("w-override");
-    stop_at_one(&ov_dir, w_cfg(2, None), data());
-    let bad_ov = DistillConfig { teacher_weights: Some(vec![0.5, 0.3, 0.2]), ..DistillConfig::new(&spec) };
-    for err in [
-        Trainer::resume(
-            ov_dir.join("weights/last.folo"),
-            data(),
-            TrainOptions::default(),
-            ResumeOverrides { distill: Some(bad_ov), ..Default::default() },
-        )
-        .err()
-        .unwrap(),
-        Trainer::new(w_cfg(1, Some(vec![1.0])), data(), TrainOptions::default()).err().unwrap(),
-    ] {
-        assert!(err.code() == "invalid_config" && err.to_string().contains("expected 2"));
-    }
-    let (mut rw, log_rw) = resume_with(
-        &ov_dir,
-        data(),
-        DistillConfig { iou_gain: 0.5, teacher_weights: Some(vec![0.9, 0.1]), ..DistillConfig::new(&spec) },
-        None,
-    );
-    assert_eq!(rw.run().unwrap().epochs_completed, 2);
-    assert_has_log(&log_messages(&log_rw), &["w=0.900", "w=0.100"]);
 }
 
 #[test]

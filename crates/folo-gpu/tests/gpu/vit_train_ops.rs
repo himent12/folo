@@ -362,7 +362,7 @@ fn vit_qkv_poison_zero_dim_and_f32_register_division() {
             .unwrap()
             .clone();
         assert_eq!(dow.dtype(), DType::F16);
-        for (idx, chunk) in f32s(&dow).chunks_exact(16).enumerate() {
+        for (idx, chunk) in f32s(&dow).as_chunks::<16>().0.iter().enumerate() {
             let want = if (idx % 6) < 2 { 16384.0f32 } else { 2.0f32 };
             assert!(chunk.iter().all(|&v| v == want));
         }

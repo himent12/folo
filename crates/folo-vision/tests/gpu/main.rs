@@ -1,35 +1,37 @@
 //! GPU integration tests: forward/backward/f16/TC/in-place parity, borrowed frames, fused eval clone,
 //! `ForwardPlans`, candidate-first head (v1 & v2), GPU assigner & loss, GPU training & AMP, and distillation.
 
+mod borrowed;
 #[path = "../common/mod.rs"]
 mod common;
 mod distill;
+mod eval_clone;
 mod lazy_head;
 mod loss;
+mod loss_math;
 mod plan;
 mod soft_weights;
 mod stal;
 mod train_amp;
 mod v2_residual;
 
+use common::assert_bits_eq;
 use common::gpu::{
-    assert_decode_gap, assert_f16_predictor_matches_f32, close_tensor, folo_model, gpu_f16, noisy_image,
-    on_dev, with_locked_gpu,
+    assert_decode_gap, assert_f16_predictor_matches_f32, close_tensor, folo_model, noisy_image, on_dev,
+    with_locked_gpu,
 };
-use common::{assert_bits_eq, det_bits, fused_v1, randomize_bn_params};
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::{Letterbox, LetterboxOptions};
+use folo_nn::Module;
 use folo_nn::io::{FloatDType, ModelFile};
-use folo_nn::{Module, init};
 use folo_test_support::TestFile;
 use folo_vision::Precision;
 use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{ImageTargets, LossConfig, detection_loss};
-use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_vision::model::{Detector, FoloModel, HeadMode, HeadOutput, ModelConfig};
+use folo_vision::model::{FoloModel, HeadMode, HeadOutput, ModelConfig};
 use folo_vision::nms::NmsConfig;
-use folo_vision::predict::{ImageView, PredictConfig, Predictor, letterbox_on_device, letterbox_on_host};
+use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_device, letterbox_on_host};
 
 macro_rules! gpu {
     () => {{
@@ -183,50 +185,10 @@ fn gpu_eval_train_open_letterbox_borrowed_and_in_place_concat_match_cpu() {
             "rect cls",
         );
     }
-
-    // 4. Borrowed RGB/RGBA frames upload and predict bit-identically to owned images
-    let mut mb = fused_v1("n", 2, HeadMode::O2m, 3, true);
-    mb.to_device(dev).unwrap();
-    let cfg = PredictConfig { imgsz: 64, conf: 0.0, max_det: 40, ..Default::default() };
-    let mut pb = Predictor::new(mb, cfg.clone()).unwrap();
-    let other = noisy_image(90, 70, 5);
-    for (w, h) in [(64, 64), (128, 96), (201, 131), (400, 301)] {
-        let img = noisy_image(w, h, w);
-        let stride = w as usize * 4 + 8;
-        let mut padded = vec![9u8; stride * h as usize];
-        for (row, src) in padded.chunks_exact_mut(stride).zip(img.data.chunks_exact(w as usize * 3)) {
-            for (o, p) in row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<3>().0) {
-                o[..3].copy_from_slice(p);
-            }
-        }
-        let views = [
-            ImageView::rgb(w, h, &img.data).unwrap(),
-            ImageView::rgba_with_stride(w, h, &padded, stride).unwrap(),
-        ];
-        assert_bits_eq(
-            &pb.prepare_views(&views, true).unwrap().input,
-            &pb.prepare(&[img.clone(), img.clone()], true).unwrap().input,
-            "views",
-        );
-        for (edges, tta_hflip) in [(false, false), (true, false), (false, true), (true, true)] {
-            pb.set_config(PredictConfig { tta_hflip, ..cfg.clone() }).unwrap();
-            pb.set_refine_edges(edges).unwrap();
-            let want = pb.predict(&img).unwrap().detections;
-            assert!(!want.is_empty());
-            for view in views {
-                assert_eq!(det_bits(&pb.predict_view(view).unwrap().detections), det_bits(&want));
-            }
-            let wb = pb.predict_batch(&[img.clone(), other.clone(), img.clone()]).unwrap();
-            let gb = pb.predict_batch_views(&[views[0], (&other).into(), views[1]]).unwrap();
-            assert!(gb.iter().zip(&wb).all(|(a, b)| det_bits(&a.detections) == det_bits(&b.detections)));
-        }
-        pb.set_config(cfg.clone()).unwrap();
-        pb.set_refine_edges(false).unwrap();
-    }
 }
 
 #[test]
-fn fused_forward_concat_in_place_eval_clone_export_and_upload_submissions() {
+fn fused_forward_concat_in_place_and_upload_submissions() {
     with_locked_gpu(|dev, ctx| {
         let _g = no_grad();
         let mut m = FoloModel::new(ModelConfig::new("n", 4).unwrap()).unwrap();
@@ -256,95 +218,6 @@ fn fused_forward_concat_in_place_eval_clone_export_and_upload_submissions() {
             drop(model);
         }
         ctx.sync().unwrap();
-
-        // Fused eval clone reads back once & matches CPU bit-for-bit across v1/v2/o2o/vit/F16
-        let waits = || {
-            let s = ctx.work_stats();
-            s.spin_waits + s.blocked_waits
-        };
-        let state = |m: &Detector| -> Vec<(String, DType, Vec<usize>, Vec<u8>)> {
-            m.named_tensors()
-                .into_iter()
-                .map(|t| {
-                    (
-                        t.name,
-                        t.tensor.dtype(),
-                        t.tensor.dims().to_vec(),
-                        t.tensor.to_cpu_storage().unwrap().as_bytes().to_vec(),
-                    )
-                })
-                .collect()
-        };
-        let half = gpu_f16().is_some();
-        for (what, dtype) in [
-            ("v1", DType::F32),
-            ("v1", DType::F16),
-            ("v1 o2o", DType::F32),
-            ("v2", DType::F32),
-            ("v2", DType::F16),
-            ("v2 o2o", DType::F32),
-            ("v2 vit", DType::F32),
-        ] {
-            if dtype == DType::F16 && !half {
-                continue;
-            }
-            let v2 = |h| FoloV2Config::new("n", 3).unwrap().with_head(h);
-            let v2_m = |cfg| Detector::from(FoloV2Model::with_rng(cfg, &mut Rng::seed(5)).unwrap());
-            let mut dm = match what {
-                "v1" => Detector::from(folo_model(3, "o2m", None)),
-                "v1 o2o" => Detector::from(folo_model(3, "o2o", None)),
-                "v2" => v2_m(v2(HeadMode::O2m)),
-                "v2 o2o" => v2_m(v2(HeadMode::O2o)),
-                _ => v2_m(v2(HeadMode::O2m).with_vit_backbone(Some("vit_t".into())).with_sta_rich(true)),
-            };
-            dm.set_head_mode(if what.ends_with("o2o") { HeadMode::O2o } else { HeadMode::O2m }).unwrap();
-            dm.set_classes(["a", "b", "c"].map(String::from).to_vec()).unwrap();
-            dm.set_imgsz(320);
-            randomize_bn_params(&dm, 6, (0.3, 1.7), (-0.4, 0.4));
-            for (_, p) in dm.named_parameters().into_iter().filter(|(n, _)| n.ends_with(".gamma")) {
-                init::copy_(&p, &Tensor::rand_uniform(p.shape().clone(), 0.2, 0.6, &mut Rng::seed(7)))
-                    .unwrap();
-            }
-            dm.to_dtype(dtype).unwrap();
-            let want = state(&dm.fused_eval_clone().unwrap());
-            dm.to_device(dev).unwrap();
-            dm.train();
-            let source = state(&dm);
-            let b0 = waits();
-            let clone = dm.fused_eval_clone().unwrap();
-            assert_eq!(waits() - b0, 1, "{what}");
-            assert!(
-                clone.is_fused()
-                    && !clone.is_training()
-                    && clone.parameters().iter().all(|p| !p.requires_grad())
-                    && clone.named_tensors().iter().all(|t| t.tensor.device() == dev)
-            );
-            assert_eq!(
-                (clone.head_mode(), clone.imgsz(), clone.classes()),
-                (dm.head_mode(), 320, dm.classes())
-            );
-            assert!(state(&clone) == want);
-
-            let b1 = waits();
-            let again = clone.fused_eval_clone().unwrap();
-            assert!(waits() - b1 == 0 && state(&again) == want);
-            clone
-                .named_tensors()
-                .iter()
-                .for_each(|t| t.tensor.copy_from(&t.tensor.zeros_like().unwrap()).unwrap());
-            assert!(state(&again) == want && !dm.is_fused() && dm.is_training() && state(&dm) == source);
-        }
-
-        // v2 export reads back once and matches CPU bytes
-        let mut mv2 = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(3)).unwrap();
-        randomize_bn_params(&mv2, 4, (0.3, 1.7), (-0.4, 0.4));
-        let (cpu_f, gpu_f) = (TestFile::new("export-cpu", "m.folo"), TestFile::new("export-gpu", "m.folo"));
-        mv2.export(&cpu_f, FloatDType::F16).unwrap();
-        mv2.to_device(dev).unwrap();
-        let b2 = waits();
-        mv2.export(&gpu_f, FloatDType::F16).unwrap();
-        assert_eq!(waits() - b2, 1);
-        assert!(std::fs::read(&gpu_f).unwrap() == std::fs::read(&cpu_f).unwrap());
     });
 }
 

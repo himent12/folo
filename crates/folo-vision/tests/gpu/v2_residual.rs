@@ -15,6 +15,7 @@ use folo_vision::model::v2::{
 use crate::common::gpu::{close_scale, close_tensor, f32s, trace_ops, with_locked_gpu};
 
 mod padded_window;
+mod qkv_bias;
 
 #[allow(clippy::too_many_arguments)]
 fn test_vit_spec(
