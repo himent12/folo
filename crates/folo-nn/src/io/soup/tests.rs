@@ -39,60 +39,104 @@ impl Module for SimpleNet {
     }
 }
 
-/// Defines compact soup test helpers.
-macro_rules! soup_helpers {
-    ($($tt:tt)*) => { $($tt)* };
+fn detect_meta(scale: &str, classes: &[&str]) -> Metadata {
+    let classes: Vec<String> = classes.iter().map(|s| (*s).to_string()).collect();
+    Metadata::new(FileKind::Weights, ModelConfig::new(scale, classes.len()).unwrap(), classes, 640).unwrap()
 }
-
-soup_helpers! {
-    fn detect_meta(scale: &str, classes: &[&str]) -> Metadata {
-        let classes: Vec<String> = classes.iter().map(|s| (*s).to_string()).collect();
-        Metadata::new(FileKind::Weights, ModelConfig::new(scale, classes.len()).unwrap(), classes, 640).unwrap()
+fn write_ckpt(path: &Path, meta: &Metadata, live: &SimpleNet, ema_net: Option<&SimpleNet>) {
+    let (opt, sched, rng, train) = (
+        Sgd::new(StandardGroups::from_module(live).into_groups(0.01, 0.9, 0.0)).unwrap(),
+        LrSchedule::new(DecayKind::Linear, 2, 10, 0.01, 0.0, 0.0, 0.8).unwrap(),
+        RngState::default(),
+        serde_json::json!({"epochs": 1}),
+    );
+    let ema = ema_net.map(|e| {
+        ModelEma::new(
+            SimpleNet::new(
+                e.w.to_vec::<f32>().unwrap(),
+                e.b.to_vec::<f32>().unwrap(),
+                e.steps.item::<i64>().unwrap(),
+            ),
+            e,
+        )
+        .unwrap()
+    });
+    let parts = CheckpointParts {
+        model: live,
+        ema: ema.as_ref().map(|e| e as &dyn crate::EmaState),
+        optimizer: &opt,
+        schedule: &sched,
+        rng: &rng,
+        epoch: 1,
+        best: BestState::default(),
+        train_config: &train,
+    };
+    save_checkpoint(path, meta, &parts).unwrap();
+}
+fn write_raw_single_tensor(
+    path: &Path,
+    meta: &Metadata,
+    name: &str,
+    dtype: &str,
+    shape: &[usize],
+    bytes: &[u8],
+) {
+    let header = format!(
+        "{{\"__metadata__\":{},\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":{},\"data_offsets\":[0,{}]}}}}",
+        serde_json::to_string(&meta.to_map()).unwrap(),
+        serde_json::to_string(shape).unwrap(),
+        bytes.len()
+    );
+    let mut raw = (header.len() as u64).to_le_bytes().to_vec();
+    raw.extend_from_slice(header.as_bytes());
+    raw.extend_from_slice(bytes);
+    std::fs::write(path, raw).unwrap();
+}
+fn write_net(dir: &TestDir, name: &str, meta: &Metadata, w: Vec<f32>, b: Vec<f32>, steps: i64) -> PathBuf {
+    let path = dir.join(name);
+    save_weights(&path, meta, &SimpleNet::new(w, b, steps)).unwrap();
+    path
+}
+/// Flips a bit of the tensor `name`. The same call again makes the file whole.
+fn flip(path: &Path, name: &str) {
+    let at = FoloFile::open(path).unwrap().info(name).unwrap().offsets.0;
+    let mut bytes = std::fs::read(path).unwrap();
+    let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    bytes[data + at] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
+fn assert_net_vals(
+    file: &ModelFile,
+    want_w: &[f32],
+    want_b: &[f32],
+    want_steps: Option<i64>,
+    tol: Option<f32>,
+) {
+    let (w, b) = (
+        file.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(),
+        file.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap(),
+    );
+    assert_eq!((w.len(), b.len()), (want_w.len(), want_b.len()));
+    match tol {
+        Some(t) => assert!(w.iter().zip(want_w).chain(b.iter().zip(want_b)).all(|(g, w)| (g - w).abs() < t)),
+        None => assert_eq!((w.as_slice(), b.as_slice()), (want_w, want_b)),
     }
-    fn write_ckpt(path: &Path, meta: &Metadata, live: &SimpleNet, ema_net: Option<&SimpleNet>) {
-        let (opt, sched, rng, train) = (
-            Sgd::new(StandardGroups::from_module(live).into_groups(0.01, 0.9, 0.0)).unwrap(),
-            LrSchedule::new(DecayKind::Linear, 2, 10, 0.01, 0.0, 0.0, 0.8).unwrap(),
-            RngState::default(),
-            serde_json::json!({"epochs": 1}),
-        );
-        let ema = ema_net.map(|e| ModelEma::new(SimpleNet::new(e.w.to_vec::<f32>().unwrap(), e.b.to_vec::<f32>().unwrap(), e.steps.item::<i64>().unwrap()), e).unwrap());
-        let parts = CheckpointParts { model: live, ema: ema.as_ref().map(|e| e as &dyn crate::EmaState), optimizer: &opt, schedule: &sched, rng: &rng, epoch: 1, best: BestState::default(), train_config: &train };
-        save_checkpoint(path, meta, &parts).unwrap();
+    if let Some(s) = want_steps {
+        assert_eq!(file.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), s);
     }
-    fn write_raw_single_tensor(path: &Path, meta: &Metadata, name: &str, dtype: &str, shape: &[usize], bytes: &[u8]) {
-        let header = format!("{{\"__metadata__\":{},\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":{},\"data_offsets\":[0,{}]}}}}", serde_json::to_string(&meta.to_map()).unwrap(), serde_json::to_string(shape).unwrap(), bytes.len());
-        let mut raw = (header.len() as u64).to_le_bytes().to_vec();
-        raw.extend_from_slice(header.as_bytes());
-        raw.extend_from_slice(bytes);
-        std::fs::write(path, raw).unwrap();
-    }
-    fn write_net(dir: &TestDir, name: &str, meta: &Metadata, w: Vec<f32>, b: Vec<f32>, steps: i64) -> PathBuf {
-        let path = dir.join(name);
-        save_weights(&path, meta, &SimpleNet::new(w, b, steps)).unwrap();
-        path
-    }
-    /// Flips a bit of the tensor `name`. The same call again makes the file whole.
-    fn flip(path: &Path, name: &str) {
-        let at = FoloFile::open(path).unwrap().info(name).unwrap().offsets.0;
-        let mut bytes = std::fs::read(path).unwrap();
-        let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-        bytes[data + at] ^= 1;
-        std::fs::write(path, bytes).unwrap();
-    }
-    fn assert_net_vals(file: &ModelFile, want_w: &[f32], want_b: &[f32], want_steps: Option<i64>, tol: Option<f32>) {
-        let (w, b) = (file.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), file.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap());
-        assert_eq!((w.len(), b.len()), (want_w.len(), want_b.len()));
-        match tol {
-            Some(t) => assert!(w.iter().zip(want_w).chain(b.iter().zip(want_b)).all(|(g, w)| (g - w).abs() < t)),
-            None => assert_eq!((w.as_slice(), b.as_slice()), (want_w, want_b)),
-        }
-        if let Some(s) = want_steps { assert_eq!(file.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), s); }
-    }
-    fn write_unit_net(dir: &TestDir, name: &str, meta: &Metadata) -> PathBuf { write_net(dir, name, meta, vec![1.0; 4], vec![0.0; 2], 1) }
-    fn soup_pair(a: &Path, b: &Path, out: &Path, opts: &SoupOptions) -> Result<SoupSummary> { soup_files(&[(a.to_path_buf(), 1.0), (b.to_path_buf(), 1.0)], out, opts) }
-    fn assert_err<T>(res: Result<T>, needle: &str) { let err = res.err().expect("expected error").to_string(); assert!(err.contains(needle), "expected `{needle}` in `{err}`"); }
-    fn soup_pair_err(a: &Path, b: &Path, out: &Path, opts: &SoupOptions, needle: &str) { assert_err(soup_pair(a, b, out, opts), needle); }
+}
+fn write_unit_net(dir: &TestDir, name: &str, meta: &Metadata) -> PathBuf {
+    write_net(dir, name, meta, vec![1.0; 4], vec![0.0; 2], 1)
+}
+fn soup_pair(a: &Path, b: &Path, out: &Path, opts: &SoupOptions) -> Result<SoupSummary> {
+    soup_files(&[(a.to_path_buf(), 1.0), (b.to_path_buf(), 1.0)], out, opts)
+}
+fn assert_err<T>(res: Result<T>, needle: &str) {
+    let err = res.err().expect("expected error").to_string();
+    assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+}
+fn soup_pair_err(a: &Path, b: &Path, out: &Path, opts: &SoupOptions, needle: &str) {
+    assert_err(soup_pair(a, b, out, opts), needle);
 }
 
 #[test]

@@ -85,13 +85,6 @@ use crate::error::GpuError;
 use crate::kernels::strided;
 use crate::pool::GpuBuffer;
 
-/// Generates documented backend registration, buffer, and error helper functions.
-macro_rules! backend_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 /// Name used in errors.
 pub const BACKEND_NAME: &str = "wgpu";
 
@@ -100,9 +93,9 @@ pub struct GpuStorage {
     buf: GpuBuffer,
 }
 impl GpuStorage {
-    backend_fns! {
-        /// Pooled buffer holding dense elements from byte 0.
-        pub fn buffer(&self) -> &GpuBuffer { &self.buf }
+    /// Pooled buffer holding dense elements from byte 0.
+    pub fn buffer(&self) -> &GpuBuffer {
+        &self.buf
     }
 }
 
@@ -117,46 +110,99 @@ impl std::fmt::Debug for GpuBackend {
     }
 }
 impl GpuBackend {
-    backend_fns! {
-        /// Creates a backend serving `device` with `ctx`.
-        pub fn new(ctx: GpuContext, device: Device) -> Self { Self { ctx, device } }
-        /// Underlying [`GpuContext`].
-        pub fn context(&self) -> &GpuContext { &self.ctx }
+    crate::short_fns! {
+        pub fn new(ctx: GpuContext, device: Device) -> Self => Self { ctx, device } => "Creates a backend serving `device` with `ctx`.";
+        pub fn context(&self) -> &GpuContext => &self.ctx => "Underlying [`GpuContext`].";
     }
 }
 
 static INIT: OnceLock<std::result::Result<Device, String>> = OnceLock::new();
 
-backend_fns! {
-    fn register_shared(ctx: std::result::Result<GpuContext, GpuError>) -> std::result::Result<Device, String> { let ctx = ctx.map_err(|e| e.reason())?; let device = Device::Gpu(0); register(ctx, device).map_err(|e| e.to_string())?; Ok(device) }
-    /// Starts a non-blocking download of `t` into a new CPU tensor.
-    pub fn download_deferred(ctx: &GpuContext, t: &Tensor) -> Result<DeferredDownload> { Ok(download_many_deferred(ctx, &[t])?.pop().expect("single download")) }
-    /// Copies all `tensors` to CPU in one GPU submission and wait (blocking; native only).
-    pub fn download_many(ctx: &GpuContext, tensors: &[&Tensor]) -> Result<Vec<Tensor>> { download_many_deferred(ctx, tensors)?.into_iter().map(DeferredDownload::finish).collect() }
-    fn contexts() -> &'static std::sync::Mutex<Vec<(Device, GpuContext)>> { static CONTEXTS: OnceLock<std::sync::Mutex<Vec<(Device, GpuContext)>>> = OnceLock::new(); CONTEXTS.get_or_init(Default::default) }
-    /// Whether `device: auto` may use the GPU `device`. Not when its adapter is a software one
-    /// ([`AdapterSummary::is_software`](crate::AdapterSummary::is_software)), unless `FOLO_GPU_ADAPTER` asks for it: a
-    /// machine without a GPU often has one, and FOLO's own CPU kernels are usually much faster.
-    pub fn auto_may_use(device: Device) -> bool { context_for(device).is_none_or(|ctx| ctx.summary().suits_auto(adapter_from_env)) }
-    /// What to tell a user who named the GPU `device`, when it is a software adapter that [`auto_may_use`] refuses.
-    pub fn software_note(device: Device) -> Option<String> { context_for(device)?.summary().software_note(device, adapter_from_env) }
-    /// Fast-path conversion for contiguous packed `[oh, ow, 3]` `U8` RGB tensors in one GPU buffer into
-    /// `[B, 3, oh, ow]` (`F32` or `F16`). Returns `Ok(None)` if the layout does not qualify.
-    pub fn rgb8_hwc_to_chw_norm_batch(ctx: &GpuContext, device: Device, images: &[&Tensor], oh: usize, ow: usize, scale: f32, dtype: CoreDType) -> Result<Option<Tensor>> { rgb8_hwc_to_chw_affine_batch(ctx, device, images, oh, ow, scale, 0.0, dtype) }
-    /// Wraps a pooled buffer as a dense folo-core tensor of `shape` and `dtype`.
-    pub fn tensor_from_buffer(device: Device, dtype: CoreDType, shape: impl Into<Shape>, buf: GpuBuffer) -> Result<Tensor> { let shape = shape.into(); Tensor::from_storage(Storage::Device(DeviceStorage::new(device, dtype, shape.numel(), GpuStorage { buf })), shape) }
-    pub(super) fn raw_storage_buf(s: &Storage) -> Option<&wgpu::Buffer> { match s { Storage::Device(ds) => ds.downcast_ref::<GpuStorage>().map(|s| s.buf.raw()), Storage::Cpu(_) => None } }
-    pub(super) fn raw_tensor_buf(t: &Tensor) -> Option<wgpu::Buffer> { t.with_view(|v| raw_storage_buf(v.storage).cloned()) }
-    /// Underlying wgpu buffer of a dense (contiguous, offset 0) GPU tensor, or `None`.
-    pub fn dense_buffer(t: &Tensor) -> Option<wgpu::Buffer> { (t.is_contiguous() && t.layout().offset() == 0).then(|| raw_tensor_buf(t)).flatten() }
-    #[cfg(test)]
-    pub(crate) fn storage_buffer(t: &Tensor) -> wgpu::Buffer { raw_tensor_buf(t).expect("a GPU tensor") }
-    fn is_gpu_err(e: &Error, sample: GpuError) -> bool { let prefix = sample.to_string(); matches!(e, Error::Backend { backend, msg } if *backend == BACKEND_NAME && msg.starts_with(prefix.as_str())) }
-    /// Whether `e` is this backend reporting [`GpuError::DeviceLost`].
-    pub fn is_device_lost(e: &Error) -> bool { is_gpu_err(e, GpuError::DeviceLost(String::new())) }
-    /// Whether `e` is this backend reporting [`GpuError::OutOfMemory`].
-    pub fn is_out_of_memory(e: &Error) -> bool { is_gpu_err(e, GpuError::OutOfMemory(String::new())) }
-    fn core_err(e: GpuError) -> Error { Error::Backend { backend: BACKEND_NAME, msg: e.to_string() } }
+fn register_shared(ctx: std::result::Result<GpuContext, GpuError>) -> std::result::Result<Device, String> {
+    let ctx = ctx.map_err(|e| e.reason())?;
+    let device = Device::Gpu(0);
+    register(ctx, device).map_err(|e| e.to_string())?;
+    Ok(device)
+}
+/// Starts a non-blocking download of `t` into a new CPU tensor.
+pub fn download_deferred(ctx: &GpuContext, t: &Tensor) -> Result<DeferredDownload> {
+    Ok(download_many_deferred(ctx, &[t])?.pop().expect("single download"))
+}
+/// Copies all `tensors` to CPU in one GPU submission and wait (blocking; native only).
+pub fn download_many(ctx: &GpuContext, tensors: &[&Tensor]) -> Result<Vec<Tensor>> {
+    download_many_deferred(ctx, tensors)?.into_iter().map(DeferredDownload::finish).collect()
+}
+fn contexts() -> &'static std::sync::Mutex<Vec<(Device, GpuContext)>> {
+    static CONTEXTS: OnceLock<std::sync::Mutex<Vec<(Device, GpuContext)>>> = OnceLock::new();
+    CONTEXTS.get_or_init(Default::default)
+}
+/// Whether `device: auto` may use the GPU `device`. Not when its adapter is a software one
+/// ([`AdapterSummary::is_software`](crate::AdapterSummary::is_software)), unless `FOLO_GPU_ADAPTER` asks for it: a
+/// machine without a GPU often has one, and FOLO's own CPU kernels are usually much faster.
+pub fn auto_may_use(device: Device) -> bool {
+    context_for(device).is_none_or(|ctx| ctx.summary().suits_auto(adapter_from_env))
+}
+/// What to tell a user who named the GPU `device`, when it is a software adapter that [`auto_may_use`] refuses.
+pub fn software_note(device: Device) -> Option<String> {
+    context_for(device)?.summary().software_note(device, adapter_from_env)
+}
+/// Fast-path conversion for contiguous packed `[oh, ow, 3]` `U8` RGB tensors in one GPU buffer into
+/// `[B, 3, oh, ow]` (`F32` or `F16`). Returns `Ok(None)` if the layout does not qualify.
+pub fn rgb8_hwc_to_chw_norm_batch(
+    ctx: &GpuContext,
+    device: Device,
+    images: &[&Tensor],
+    oh: usize,
+    ow: usize,
+    scale: f32,
+    dtype: CoreDType,
+) -> Result<Option<Tensor>> {
+    rgb8_hwc_to_chw_affine_batch(ctx, device, images, oh, ow, scale, 0.0, dtype)
+}
+/// Wraps a pooled buffer as a dense folo-core tensor of `shape` and `dtype`.
+pub fn tensor_from_buffer(
+    device: Device,
+    dtype: CoreDType,
+    shape: impl Into<Shape>,
+    buf: GpuBuffer,
+) -> Result<Tensor> {
+    let shape = shape.into();
+    Tensor::from_storage(
+        Storage::Device(DeviceStorage::new(device, dtype, shape.numel(), GpuStorage { buf })),
+        shape,
+    )
+}
+pub(super) fn raw_storage_buf(s: &Storage) -> Option<&wgpu::Buffer> {
+    match s {
+        Storage::Device(ds) => ds.downcast_ref::<GpuStorage>().map(|s| s.buf.raw()),
+        Storage::Cpu(_) => None,
+    }
+}
+pub(super) fn raw_tensor_buf(t: &Tensor) -> Option<wgpu::Buffer> {
+    t.with_view(|v| raw_storage_buf(v.storage).cloned())
+}
+/// Underlying wgpu buffer of a dense (contiguous, offset 0) GPU tensor, or `None`.
+pub fn dense_buffer(t: &Tensor) -> Option<wgpu::Buffer> {
+    (t.is_contiguous() && t.layout().offset() == 0).then(|| raw_tensor_buf(t)).flatten()
+}
+#[cfg(test)]
+pub(crate) fn storage_buffer(t: &Tensor) -> wgpu::Buffer {
+    raw_tensor_buf(t).expect("a GPU tensor")
+}
+fn is_gpu_err(e: &Error, sample: GpuError) -> bool {
+    let prefix = sample.to_string();
+    matches!(e, Error::Backend { backend, msg } if *backend == BACKEND_NAME && msg.starts_with(prefix.as_str()))
+}
+/// Whether `e` is this backend reporting [`GpuError::DeviceLost`].
+pub fn is_device_lost(e: &Error) -> bool {
+    is_gpu_err(e, GpuError::DeviceLost(String::new()))
+}
+/// Whether `e` is this backend reporting [`GpuError::OutOfMemory`].
+pub fn is_out_of_memory(e: &Error) -> bool {
+    is_gpu_err(e, GpuError::OutOfMemory(String::new()))
+}
+fn core_err(e: GpuError) -> Error {
+    Error::Backend { backend: BACKEND_NAME, msg: e.to_string() }
 }
 
 impl From<GpuError> for Error {

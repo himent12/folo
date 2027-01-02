@@ -319,69 +319,76 @@ fn run_until_lost(r: &Rig, callback: impl FnOnce() + Send + 'static) {
 
 #[test]
 fn device_loss_callbacks_panics_and_drop_teardown() {
-    let r = threaded_rig!(1);
-    let held = r.ctx.hold_submits();
-    (0..5).for_each(|i| r.step(i));
-    r.ctx.destroy_device();
-    drop(held);
-    assert_lost(r.ctx.sync());
-    assert_eq!(r.ctx.queued_submits(), 0);
-    let before = r.ctx.work_stats().submissions;
-    r.step(1);
-    r.ctx.flush();
-    assert_eq!(r.ctx.work_stats().submissions, before, "a lost device accepts no batch");
-
-    let r = threaded_rig!(1);
-    let other = r.ctx.clone();
-    run_until_lost(&r, move || {
-        other.queue().submit([]);
-        other.destroy_device();
-    });
-
-    let r = threaded_rig!(1);
-    run_until_lost(&r, || panic!("callback panic (expected by this test)"));
-    assert!(r.ctx.lost_reason().unwrap().contains("callback panic"));
-
-    let r = threaded_rig!(1);
-    let other = r.ctx.clone();
-    let ((go, gone), (nested, was_nested), (resume, resumed)) = (channel(), channel(), channel::<()>());
-    r.on_first_batch(move || {
-        gone.recv_timeout(WAIT).unwrap();
-        other.queue();
-        nested.send(()).unwrap();
-        _ = resumed.recv_timeout(WAIT);
-    });
-    (1..6).for_each(|i| r.step(i));
-    go.send(()).unwrap();
-    was_nested.recv_timeout(WAIT).unwrap();
-    assert_eq!(r.ctx.queued_submits(), 6);
-    resume.send(()).unwrap();
-    r.ctx.sync().unwrap();
-    assert_eq!((r.ctx.queued_submits(), r.value()), (0, (0..6).fold(0, step)));
-
-    let r = threaded_rig!(1);
-    let raw = Raw::new(&r);
-    r.ctx.pause_submit_threads(true);
-    (0..6).for_each(|i| r.step(i));
-    assert_eq!(r.ctx.queued_submits(), 6);
-    drop(r);
-    assert_eq!(raw.value(), (0..6).fold(0, step));
-
-    let r = threaded_rig!(1);
-    let raw = Raw::new(&r);
-    let ((give, take), (dropped, was_dropped), (resume, resumed)) =
-        (channel::<GpuContext>(), channel(), channel::<()>());
-    r.on_first_batch(move || {
-        drop(take.recv_timeout(WAIT).unwrap());
-        dropped.send(()).unwrap();
-        _ = resumed.recv_timeout(WAIT);
-    });
-    (1..6).for_each(|i| r.step(i));
-    assert_eq!(r.ctx.queued_submits(), 6);
-    let Rig { ctx, kernel, x } = r;
-    drop((kernel, x));
-    give.send(ctx).unwrap();
-    was_dropped.recv_timeout(WAIT).unwrap();
-    assert_eq!(raw.value(), (0..6).fold(0, step));
-    resume.send(()).unwrap();
+    {
+        let r = threaded_rig!(1);
+        let held = r.ctx.hold_submits();
+        (0..5).for_each(|i| r.step(i));
+        r.ctx.destroy_device();
+        drop(held);
+        assert_lost(r.ctx.sync());
+        assert_eq!(r.ctx.queued_submits(), 0);
+        let before = r.ctx.work_stats().submissions;
+        r.step(1);
+        r.ctx.flush();
+        assert_eq!(r.ctx.work_stats().submissions, before, "a lost device accepts no batch");
+    }
+    {
+        let r = threaded_rig!(1);
+        let other = r.ctx.clone();
+        run_until_lost(&r, move || {
+            other.queue().submit([]);
+            other.destroy_device();
+        });
+    }
+    {
+        let r = threaded_rig!(1);
+        run_until_lost(&r, || panic!("callback panic (expected by this test)"));
+        assert!(r.ctx.lost_reason().unwrap().contains("callback panic"));
+    }
+    {
+        let r = threaded_rig!(1);
+        let other = r.ctx.clone();
+        let ((go, gone), (nested, was_nested), (resume, resumed)) = (channel(), channel(), channel::<()>());
+        r.on_first_batch(move || {
+            gone.recv_timeout(WAIT).unwrap();
+            other.queue();
+            nested.send(()).unwrap();
+            _ = resumed.recv_timeout(WAIT);
+        });
+        (1..6).for_each(|i| r.step(i));
+        go.send(()).unwrap();
+        was_nested.recv_timeout(WAIT).unwrap();
+        assert_eq!(r.ctx.queued_submits(), 6);
+        resume.send(()).unwrap();
+        r.ctx.sync().unwrap();
+        assert_eq!((r.ctx.queued_submits(), r.value()), (0, (0..6).fold(0, step)));
+    }
+    {
+        let r = threaded_rig!(1);
+        let raw = Raw::new(&r);
+        r.ctx.pause_submit_threads(true);
+        (0..6).for_each(|i| r.step(i));
+        assert_eq!(r.ctx.queued_submits(), 6);
+        drop(r);
+        assert_eq!(raw.value(), (0..6).fold(0, step));
+    }
+    {
+        let r = threaded_rig!(1);
+        let raw = Raw::new(&r);
+        let ((give, take), (dropped, was_dropped), (resume, resumed)) =
+            (channel::<GpuContext>(), channel(), channel::<()>());
+        r.on_first_batch(move || {
+            drop(take.recv_timeout(WAIT).unwrap());
+            dropped.send(()).unwrap();
+            _ = resumed.recv_timeout(WAIT);
+        });
+        (1..6).for_each(|i| r.step(i));
+        assert_eq!(r.ctx.queued_submits(), 6);
+        let Rig { ctx, kernel, x } = r;
+        drop((kernel, x));
+        give.send(ctx).unwrap();
+        was_dropped.recv_timeout(WAIT).unwrap();
+        assert_eq!(raw.value(), (0..6).fold(0, step));
+        resume.send(()).unwrap();
+    }
 }

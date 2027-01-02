@@ -216,46 +216,50 @@ fn release_memory_drops_staging_still_being_mapped() {
 
 #[test]
 fn device_loss_oom_map_outcome_and_profiling() {
-    let ctx = private_gpu!();
-    ctx.record_oom_for_test("vram exhausted");
-    ctx.record_error_for_test("cascading invalid buffer");
-    ctx.record_error_for_test("cascading invalid bind group");
-    assert!(matches!(
-        ctx.take_error_for_test().unwrap_err(),
-        GpuError::OutOfMemory(ref m) if m.contains("vram exhausted") && m.contains("2 follow-on")
-    ));
-    assert!(ctx.take_error_for_test().is_ok() && ctx.take_oom_for_test().is_none());
+    {
+        let ctx = private_gpu!();
+        ctx.record_oom_for_test("vram exhausted");
+        ctx.record_error_for_test("cascading invalid buffer");
+        ctx.record_error_for_test("cascading invalid bind group");
+        assert!(matches!(
+            ctx.take_error_for_test().unwrap_err(),
+            GpuError::OutOfMemory(ref m) if m.contains("vram exhausted") && m.contains("2 follow-on")
+        ));
+        assert!(ctx.take_error_for_test().is_ok() && ctx.take_oom_for_test().is_none());
 
-    ctx.record_oom_for_test("direct oom");
-    ctx.record_error_for_test("stale follow-on");
-    let msg = ctx.take_oom_for_test().expect("oom message");
-    assert!(msg.contains("direct oom") && msg.contains("1 follow-on") && ctx.take_error_for_test().is_ok());
+        ctx.record_oom_for_test("direct oom");
+        ctx.record_error_for_test("stale follow-on");
+        let msg = ctx.take_oom_for_test().expect("oom message");
+        assert!(
+            msg.contains("direct oom") && msg.contains("1 follow-on") && ctx.take_error_for_test().is_ok()
+        );
 
-    ctx.record_oom_for_test("oom during map");
-    ctx.record_error_for_test("cascading map error");
-    assert!(matches!(ctx.map_outcome(Err("map failed".into())), Err(GpuError::OutOfMemory(_))));
-    assert!(ctx.sync().is_ok());
+        ctx.record_oom_for_test("oom during map");
+        ctx.record_error_for_test("cascading map error");
+        assert!(matches!(ctx.map_outcome(Err("map failed".into())), Err(GpuError::OutOfMemory(_))));
+        assert!(ctx.sync().is_ok());
 
-    ctx.record_error_for_test("plain validation");
-    assert!(
-        matches!(ctx.take_error_for_test(), Err(GpuError::Wgpu(ref m)) if m.contains("plain validation"))
-    );
-    assert!(ctx.take_error_for_test().is_ok());
+        ctx.record_error_for_test("plain validation");
+        assert!(
+            matches!(ctx.take_error_for_test(), Err(GpuError::Wgpu(ref m)) if m.contains("plain validation"))
+        );
+        assert!(ctx.take_error_for_test().is_ok());
 
-    assert!(matches!(ctx.map_outcome(Err("rejected".into())), Err(GpuError::Map(_))));
-    assert!(ctx.map_outcome(Ok(())).is_ok());
-    ctx.record_error_for_test("Out of Memory allocating staging buffer");
-    assert!(
-        matches!(ctx.map_outcome(Err("map failed".into())).unwrap_err(), GpuError::Wgpu(ref m) if m.contains("Out of Memory"))
-    );
-    assert!(
-        ctx.map_outcome(Ok(())).is_ok()
-            && matches!(ctx.map_outcome(Err("rejected".into())), Err(GpuError::Map(_)))
-    );
-    ctx.destroy_device();
-    assert!(ctx.sync().is_err());
-    assert_lost(ctx.map_outcome(Err("rejected".into())));
-    assert_lost(ctx.map_outcome(Ok(())));
+        assert!(matches!(ctx.map_outcome(Err("rejected".into())), Err(GpuError::Map(_))));
+        assert!(ctx.map_outcome(Ok(())).is_ok());
+        ctx.record_error_for_test("Out of Memory allocating staging buffer");
+        assert!(
+            matches!(ctx.map_outcome(Err("map failed".into())).unwrap_err(), GpuError::Wgpu(ref m) if m.contains("Out of Memory"))
+        );
+        assert!(
+            ctx.map_outcome(Ok(())).is_ok()
+                && matches!(ctx.map_outcome(Err("rejected".into())), Err(GpuError::Map(_)))
+        );
+        ctx.destroy_device();
+        assert!(ctx.sync().is_err());
+        assert_lost(ctx.map_outcome(Err("rejected".into())));
+        assert_lost(ctx.map_outcome(Ok(())));
+    }
 
     let fresh = || {
         let c = GpuContext::new().unwrap();
@@ -264,34 +268,46 @@ fn device_loss_oom_map_outcome_and_profiling() {
         c.destroy_device();
         (c, b)
     };
-    let (c1, _) = fresh();
-    assert_lost(c1.sync());
-    assert!(c1.lost_reason().is_some());
-    assert_lost(c1.sync());
-    let (c2, buf2) = fresh();
-    assert_lost(c2.read(buf2.raw(), 0, 4));
-    let (c3, _) = fresh();
-    assert_lost(c3.stage(&[7; 64]));
-    assert!(crate::is_device_lost(&folo_core::Error::from(c3.sync().unwrap_err())));
-    assert!(!crate::is_device_lost(&folo_core::Error::from(GpuError::Wgpu("validation".into()))));
+    {
+        let (c1, _) = fresh();
+        assert_lost(c1.sync());
+        assert!(c1.lost_reason().is_some());
+        assert_lost(c1.sync());
+    }
+    {
+        let (c2, buf2) = fresh();
+        assert_lost(c2.read(buf2.raw(), 0, 4));
+    }
+    {
+        let (c3, _) = fresh();
+        assert_lost(c3.stage(&[7; 64]));
+        assert!(crate::is_device_lost(&folo_core::Error::from(c3.sync().unwrap_err())));
+        assert!(!crate::is_device_lost(&folo_core::Error::from(GpuError::Wgpu("validation".into()))));
+    }
 
     let prof = || GpuContext::with_options(&GpuOptions { profile: true, ..GpuOptions::from_env() }).unwrap();
-    let pc = prof();
-    if pc.profiling() {
-        let buf = pc.alloc(256).unwrap();
-        pc.sync().unwrap();
-        let ((done, check), other) = (std::sync::mpsc::channel(), pc.clone());
-        pc.queue().on_submitted_work_done(move || {
-            let probe = other.clone();
-            other.queue().on_submitted_work_done(move || _ = done.send(probe.profile_idle()));
-            other.destroy_device();
-        });
-        pc.clear(buf.raw(), 256);
-        pc.flush();
-        assert!(pc.lost_reason().is_some() && check.try_recv().is_err());
-        assert_lost(pc.sync());
-        assert_eq!(check.try_recv(), Ok(true));
-
+    let has_prof = {
+        let pc = prof();
+        if pc.profiling() {
+            let buf = pc.alloc(256).unwrap();
+            pc.sync().unwrap();
+            let ((done, check), other) = (std::sync::mpsc::channel(), pc.clone());
+            pc.queue().on_submitted_work_done(move || {
+                let probe = other.clone();
+                other.queue().on_submitted_work_done(move || _ = done.send(probe.profile_idle()));
+                other.destroy_device();
+            });
+            pc.clear(buf.raw(), 256);
+            pc.flush();
+            assert!(pc.lost_reason().is_some() && check.try_recv().is_err());
+            assert_lost(pc.sync());
+            assert_eq!(check.try_recv(), Ok(true));
+            true
+        } else {
+            false
+        }
+    };
+    if has_prof {
         let pc2 = prof();
         let (a, b) = (pc2.upload(&[1u8; 256]).unwrap(), pc2.alloc(256).unwrap());
         pc2.copy(a.raw(), 0, b.raw(), 0, 256);
@@ -325,7 +341,8 @@ fn waits_spin_then_block() {
         assert!(t.to_vec().unwrap().iter().all(|&v| v == 0.5 + adds as f32));
         (after.spin_waits - before.spin_waits, after.blocked_waits - before.blocked_waits, waited)
     };
-    assert_eq!((job(0, 4096, 300).0, job(0, 4096, 300).1), (0, 1));
+    let (s0, b0, _) = job(0, 4096, 300);
+    assert_eq!((s0, b0), (0, 1));
     let before = ctx.work_stats();
     ctx.sync().unwrap();
     let after = ctx.work_stats();

@@ -27,21 +27,31 @@ pub enum TaskKind {
     Other(String),
 }
 
-/// Generates concise task-metadata accessor and conversion methods.
-macro_rules! task_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 impl TaskKind {
-    task_fns! {
-        /// Wire string for `folo.task`.
-        pub fn as_str(&self) -> &str { match self { Self::Detect => "detect", Self::World => "world", Self::Other(s) => s.as_str() } }
-        /// True if this task is object detection (`"detect"`).
-        pub fn is_detect(&self) -> bool { self.as_str() == "detect" }
-        /// Parse and validate a `folo.task` string (`[a-z][a-z0-9_-]*`).
-        pub fn parse(s: &str) -> Result<Self> { ensure_err!(is_valid_task_name(s), Metadata, "invalid folo.task `{s}` (expected lowercase `[a-z][a-z0-9_-]*`)"); Ok(match s { "detect" => Self::Detect, "world" => Self::World, other => Self::Other(other.to_string()) }) }
+    /// Wire string for `folo.task`.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Detect => "detect",
+            Self::World => "world",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+    /// True if this task is object detection (`"detect"`).
+    pub fn is_detect(&self) -> bool {
+        self.as_str() == "detect"
+    }
+    /// Parse and validate a `folo.task` string (`[a-z][a-z0-9_-]*`).
+    pub fn parse(s: &str) -> Result<Self> {
+        ensure_err!(
+            is_valid_task_name(s),
+            Metadata,
+            "invalid folo.task `{s}` (expected lowercase `[a-z][a-z0-9_-]*`)"
+        );
+        Ok(match s {
+            "detect" => Self::Detect,
+            "world" => Self::World,
+            other => Self::Other(other.to_string()),
+        })
     }
 }
 
@@ -271,17 +281,40 @@ macro_rules! delegate_meta {
 }
 
 impl FileMetadata {
-    task_fns! {
-        /// Parse and validate any `.folo` v1 `__metadata__` map, dispatching on `folo.task`.
-        pub fn from_map(map: &BTreeMap<String, String>) -> Result<Self> { match map.get("folo.task").map(String::as_str) { None | Some("detect") => Metadata::from_map(map).map(Self::Detect), Some(_) => CustomMetadata::from_map(map).map(Self::Custom) } }
-        /// Copy as `weights` metadata: current crate version, checkpoint-only keys dropped.
-        pub fn for_weights(&self) -> Self { match self { Self::Detect(m) => Self::Detect(m.for_weights()), Self::Custom(m) => Self::Custom(m.for_weights()) } }
-        /// The file's task (`TaskKind::Detect` for detection files).
-        pub fn task(&self) -> TaskKind { match self { Self::Detect(_) => TaskKind::Detect, Self::Custom(m) => m.task.clone() } }
-        /// Detection metadata, if this file is a detection model.
-        pub fn as_detect(&self) -> Option<&Metadata> { match self { Self::Detect(m) => Some(m), Self::Custom(_) => None } }
-        /// Custom task metadata, if this file is a non-detection model.
-        pub fn as_custom(&self) -> Option<&CustomMetadata> { match self { Self::Detect(_) => None, Self::Custom(m) => Some(m) } }
+    /// Parse and validate any `.folo` v1 `__metadata__` map, dispatching on `folo.task`.
+    pub fn from_map(map: &BTreeMap<String, String>) -> Result<Self> {
+        match map.get("folo.task").map(String::as_str) {
+            None | Some("detect") => Metadata::from_map(map).map(Self::Detect),
+            Some(_) => CustomMetadata::from_map(map).map(Self::Custom),
+        }
+    }
+    /// Copy as `weights` metadata: current crate version, checkpoint-only keys dropped.
+    pub fn for_weights(&self) -> Self {
+        match self {
+            Self::Detect(m) => Self::Detect(m.for_weights()),
+            Self::Custom(m) => Self::Custom(m.for_weights()),
+        }
+    }
+    /// The file's task (`TaskKind::Detect` for detection files).
+    pub fn task(&self) -> TaskKind {
+        match self {
+            Self::Detect(_) => TaskKind::Detect,
+            Self::Custom(m) => m.task.clone(),
+        }
+    }
+    /// Detection metadata, if this file is a detection model.
+    pub fn as_detect(&self) -> Option<&Metadata> {
+        match self {
+            Self::Detect(m) => Some(m),
+            Self::Custom(_) => None,
+        }
+    }
+    /// Custom task metadata, if this file is a non-detection model.
+    pub fn as_custom(&self) -> Option<&CustomMetadata> {
+        match self {
+            Self::Detect(_) => None,
+            Self::Custom(m) => Some(m),
+        }
     }
 
     delegate_meta! {

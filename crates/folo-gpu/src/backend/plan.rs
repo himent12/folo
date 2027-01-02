@@ -29,11 +29,6 @@ pub struct ForwardPlans {
     refusal: Mutex<Option<String>>,
 }
 
-/// Defines compact [`ForwardPlans`] methods and helper functions while preserving doc comments.
-macro_rules! fwd_plan_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
 impl Default for ForwardPlans {
     fn default() -> Self {
         Self::with_enabled(true)
@@ -55,44 +50,84 @@ fn whole_buffer(t: &Tensor) -> Option<wgpu::Buffer> {
 }
 
 impl ForwardPlans {
-    fwd_plan_fns! {
-        /// An owner with no plans, plans enabled.
-        pub fn new() -> Self { Self::default() }
-        /// An owner with no plans, enabled or disabled ([`ForwardPlans::set_enabled`]).
-        pub fn with_enabled(on: bool) -> Self {
-            Self { id: NEXT_OWNER.fetch_add(1, Ordering::Relaxed), enabled: AtomicBool::new(on), max_plans: AtomicUsize::new(usize::MAX), replays: AtomicU64::new(0), refusal: Mutex::new(None) }
+    /// An owner with no plans, plans enabled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// An owner with no plans, enabled or disabled ([`ForwardPlans::set_enabled`]).
+    pub fn with_enabled(on: bool) -> Self {
+        Self {
+            id: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            enabled: AtomicBool::new(on),
+            max_plans: AtomicUsize::new(usize::MAX),
+            replays: AtomicU64::new(0),
+            refusal: Mutex::new(None),
         }
-        fn eligible_many(&self, xs: &[&Tensor]) -> Option<(GpuContext, Device, Vec<wgpu::Buffer>)> {
-            let dev = xs.first()?.device();
-            if dev.is_cpu() || is_grad_enabled() || autocast_dtype().is_some() || !xs.iter().all(|x| x.device() == dev) { return None; }
-            let ctx = context_for(dev)?;
-            if !ctx.forward_plans() || ctx.profiling() || ctx.tracing() || ctx.is_lost() { return None; }
-            let inputs = xs.iter().map(|x| dense_buffer(x)).collect::<Option<Vec<_>>>()?;
-            (!(1..inputs.len()).any(|i| inputs[..i].contains(&inputs[i]))).then_some((ctx, dev, inputs))
+    }
+    fn eligible_many(&self, xs: &[&Tensor]) -> Option<(GpuContext, Device, Vec<wgpu::Buffer>)> {
+        let dev = xs.first()?.device();
+        if dev.is_cpu()
+            || is_grad_enabled()
+            || autocast_dtype().is_some()
+            || !xs.iter().all(|x| x.device() == dev)
+        {
+            return None;
         }
-        /// Turns this owner's plans on or off; turning them off drops existing plans.
-        pub fn set_enabled(&self, on: bool) { self.enabled.store(on, Ordering::Relaxed); if !on { self.forget(); } }
-        /// Whether forward plan recording/replay is currently enabled for this owner.
-        pub fn is_enabled(&self) -> bool { self.enabled.load(Ordering::Relaxed) }
-        /// Sets an optional per-owner LRU cap on cached plans (`None` uses the context-wide [`crate::MAX_PLANS`]
-        /// and byte caps). Immediately evicts excess LRU plans belonging to this owner when lowered.
-        pub fn set_max_plans(&self, limit: Option<usize>) {
-            self.max_plans.store(limit.unwrap_or(usize::MAX), Ordering::Relaxed);
-            if let Some(cap) = limit {
-                for ctx in lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect::<Vec<_>>() { drop(ctx.plans().evict_owner_to(self.id, cap)); }
+        let ctx = context_for(dev)?;
+        if !ctx.forward_plans() || ctx.profiling() || ctx.tracing() || ctx.is_lost() {
+            return None;
+        }
+        let inputs = xs.iter().map(|x| dense_buffer(x)).collect::<Option<Vec<_>>>()?;
+        (!(1..inputs.len()).any(|i| inputs[..i].contains(&inputs[i]))).then_some((ctx, dev, inputs))
+    }
+    /// Turns this owner's plans on or off; turning them off drops existing plans.
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+        if !on {
+            self.forget();
+        }
+    }
+    /// Whether forward plan recording/replay is currently enabled for this owner.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+    /// Sets an optional per-owner LRU cap on cached plans (`None` uses the context-wide [`crate::MAX_PLANS`]
+    /// and byte caps). Immediately evicts excess LRU plans belonging to this owner when lowered.
+    pub fn set_max_plans(&self, limit: Option<usize>) {
+        self.max_plans.store(limit.unwrap_or(usize::MAX), Ordering::Relaxed);
+        if let Some(cap) = limit {
+            for ctx in lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect::<Vec<_>>() {
+                drop(ctx.plans().evict_owner_to(self.id, cap));
             }
         }
-        /// Active per-owner plan cap, or `None` when bounded only by the context-wide caps.
-        pub fn max_plans(&self) -> Option<usize> { let v = self.max_plans.load(Ordering::Relaxed); (v != usize::MAX).then_some(v) }
-        /// Calls answered from a plan so far.
-        pub fn replays(&self) -> u64 { self.replays.load(Ordering::Relaxed) }
-        fn forget(&self) { for ctx in lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect::<Vec<_>>() { ctx.plans().remove_owner(self.id); } }
-        /// Why the last recording of this owner did not become a plan, if it did not.
-        pub fn refusal(&self) -> Option<String> { lock_unpoison(&self.refusal).clone() }
-        /// Runs `f(x)`, replaying a cached plan for `key` when valid or recording one on the second sighting.
-        pub fn run<E: From<folo_core::Error>>(&self, key: &[u64], x: &Tensor, tensors: &Tensors<'_>, f: impl FnOnce(&Tensor) -> std::result::Result<Vec<Tensor>, E>) -> std::result::Result<Vec<Tensor>, E> {
-            self.run_many(key, &[x], tensors, |xs| f(xs[0]))
+    }
+    /// Active per-owner plan cap, or `None` when bounded only by the context-wide caps.
+    pub fn max_plans(&self) -> Option<usize> {
+        let v = self.max_plans.load(Ordering::Relaxed);
+        (v != usize::MAX).then_some(v)
+    }
+    /// Calls answered from a plan so far.
+    pub fn replays(&self) -> u64 {
+        self.replays.load(Ordering::Relaxed)
+    }
+    fn forget(&self) {
+        for ctx in lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect::<Vec<_>>() {
+            ctx.plans().remove_owner(self.id);
         }
+    }
+    /// Why the last recording of this owner did not become a plan, if it did not.
+    pub fn refusal(&self) -> Option<String> {
+        lock_unpoison(&self.refusal).clone()
+    }
+    /// Runs `f(x)`, replaying a cached plan for `key` when valid or recording one on the second sighting.
+    pub fn run<E: From<folo_core::Error>>(
+        &self,
+        key: &[u64],
+        x: &Tensor,
+        tensors: &Tensors<'_>,
+        f: impl FnOnce(&Tensor) -> std::result::Result<Vec<Tensor>, E>,
+    ) -> std::result::Result<Vec<Tensor>, E> {
+        self.run_many(key, &[x], tensors, |xs| f(xs[0]))
     }
 
     /// Runs `f(xs)`, replaying a cached multi-input plan for `key` when valid or recording one on the second
@@ -282,32 +317,55 @@ fn unchanged(plan: &Plan, xs: &[&Tensor], tensors: &Tensors<'_>) -> (bool, bool)
     (ok, aliased_ext)
 }
 
-fwd_plan_fns! {
-    fn write_sig(dst: &mut [u64], key: &[u64], tensor_cores: bool, xs: &[&Tensor], input_bytes: &[u64]) {
-        dst[0] = key.len() as u64;
-        let mut p = 1 + key.len();
-        dst[1..p].copy_from_slice(key);
-        (dst[p], dst[p + 1]) = (tensor_cores as u64, xs.len() as u64);
-        p += 2;
-        for (x, &logical) in xs.iter().zip(input_bytes) {
-            (dst[p], dst[p + 1], dst[p + 2]) = (x.dtype() as u64, logical, x.dims().len() as u64);
-            p += 3;
-            for &d in x.dims() { dst[p] = d as u64; p += 1; }
+fn write_sig(dst: &mut [u64], key: &[u64], tensor_cores: bool, xs: &[&Tensor], input_bytes: &[u64]) {
+    dst[0] = key.len() as u64;
+    let mut p = 1 + key.len();
+    dst[1..p].copy_from_slice(key);
+    (dst[p], dst[p + 1]) = (tensor_cores as u64, xs.len() as u64);
+    p += 2;
+    for (x, &logical) in xs.iter().zip(input_bytes) {
+        (dst[p], dst[p + 1], dst[p + 2]) = (x.dtype() as u64, logical, x.dims().len() as u64);
+        p += 3;
+        for &d in x.dims() {
+            dst[p] = d as u64;
+            p += 1;
         }
     }
-    fn with_buf_refs<T, R>(items: &[T], as_buf: impl Fn(&T) -> &wgpu::Buffer, f: impl FnOnce(&[&wgpu::Buffer]) -> R) -> R {
-        const INLINE: usize = 8;
-        if items.is_empty() { return f(&[]); }
-        if items.len() <= INLINE {
-            let mut arr = [as_buf(&items[0]); INLINE];
-            for (slot, item) in arr.iter_mut().zip(items).skip(1) { *slot = as_buf(item); }
-            f(&arr[..items.len()])
-        } else {
-            f(&items.iter().map(as_buf).collect::<Vec<_>>())
+}
+fn with_buf_refs<T, R>(
+    items: &[T],
+    as_buf: impl Fn(&T) -> &wgpu::Buffer,
+    f: impl FnOnce(&[&wgpu::Buffer]) -> R,
+) -> R {
+    const INLINE: usize = 8;
+    if items.is_empty() {
+        return f(&[]);
+    }
+    if items.len() <= INLINE {
+        let mut arr = [as_buf(&items[0]); INLINE];
+        for (slot, item) in arr.iter_mut().zip(items).skip(1) {
+            *slot = as_buf(item);
         }
+        f(&arr[..items.len()])
+    } else {
+        f(&items.iter().map(as_buf).collect::<Vec<_>>())
     }
-    fn replay(ctx: &GpuContext, plan: &Plan, device: Device, inputs: &[wgpu::Buffer], bufs: Vec<crate::pool::GpuBuffer>) -> Result<Vec<Tensor>> {
-        with_buf_refs(inputs, |b| b, |in_refs| with_buf_refs(&bufs, |b| b.raw(), |out_refs| ctx.replay_plan(plan, in_refs, out_refs)));
-        plan.results.iter().zip(bufs).map(|(r, buf)| tensor_from_buffer(device, r.dtype, r.shape.clone(), buf)).collect()
-    }
+}
+fn replay(
+    ctx: &GpuContext,
+    plan: &Plan,
+    device: Device,
+    inputs: &[wgpu::Buffer],
+    bufs: Vec<crate::pool::GpuBuffer>,
+) -> Result<Vec<Tensor>> {
+    with_buf_refs(
+        inputs,
+        |b| b,
+        |in_refs| with_buf_refs(&bufs, |b| b.raw(), |out_refs| ctx.replay_plan(plan, in_refs, out_refs)),
+    );
+    plan.results
+        .iter()
+        .zip(bufs)
+        .map(|(r, buf)| tensor_from_buffer(device, r.dtype, r.shape.clone(), buf))
+        .collect()
 }

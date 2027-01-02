@@ -116,47 +116,71 @@ impl Tensor {
     }
 }
 
-/// Defines compact SwiGLU composite fallback helpers.
-macro_rules! swiglu_fns {
-    ($($tt:tt)*) => { $($tt)* };
+fn swiglu_composite(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    if gate.dtype() == DType::F16 {
+        return gate.to_dtype(DType::F32)?.silu()?.mul(&up.to_dtype(DType::F32)?)?.to_dtype(DType::F16);
+    }
+    gate.silu()?.mul(up)
 }
-
-swiglu_fns! {
-    fn swiglu_composite(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
-        if gate.dtype() == DType::F16 { return gate.to_dtype(DType::F32)?.silu()?.mul(&up.to_dtype(DType::F32)?)?.to_dtype(DType::F16); }
-        gate.silu()?.mul(up)
-    }
-    fn swiglu_split_composite(x: &Tensor, last: usize, h: usize) -> Result<Tensor> {
-        if x.numel() == 0 {
-            let out = Tensor::zeros_with(x.shape().with_dim(last, h), x.dtype(), x.device())?;
-            if !Tensor::needs_track(&[x]) { return Ok(out); }
-            let xd = x.detach();
-            return Ok(out.track_saved_cells("swiglu_split", &[x], SmallVec::new(), move |_| Ok(smallvec::smallvec![Some(xd.zeros_like()?)])));
+fn swiglu_split_composite(x: &Tensor, last: usize, h: usize) -> Result<Tensor> {
+    if x.numel() == 0 {
+        let out = Tensor::zeros_with(x.shape().with_dim(last, h), x.dtype(), x.device())?;
+        if !Tensor::needs_track(&[x]) {
+            return Ok(out);
         }
-        if x.dtype() == DType::F16 { return swiglu_split_composite(&x.to_dtype(DType::F32)?, last, h)?.to_dtype(DType::F16); }
-        x.narrow(last, 0, h)?.silu()?.mul(&x.narrow(last, h, h)?)
+        let xd = x.detach();
+        return Ok(out.track_saved_cells("swiglu_split", &[x], SmallVec::new(), move |_| {
+            Ok(smallvec::smallvec![Some(xd.zeros_like()?)])
+        }));
     }
-    fn swiglu_backward_composite(gate: &Tensor, up: &Tensor, g: &Tensor, need_gate: bool, need_up: bool) -> Result<SmallVec<[Option<Tensor>; 2]>> {
-        let dt = gate.dtype();
-        if gate.numel() == 0 { return Ok(smallvec::smallvec![need_gate.then(|| gate.zeros_like()).transpose()?, need_up.then(|| up.zeros_like()).transpose()?]); }
-        crate::with_no_grad(|| {
-            let (g32, gate32) = (to_f32_detached(g)?, to_f32_detached(gate)?);
-            let s = gate32.sigmoid()?;
-            let dg = need_gate.then(|| {
+    if x.dtype() == DType::F16 {
+        return swiglu_split_composite(&x.to_dtype(DType::F32)?, last, h)?.to_dtype(DType::F16);
+    }
+    x.narrow(last, 0, h)?.silu()?.mul(&x.narrow(last, h, h)?)
+}
+fn swiglu_backward_composite(
+    gate: &Tensor,
+    up: &Tensor,
+    g: &Tensor,
+    need_gate: bool,
+    need_up: bool,
+) -> Result<SmallVec<[Option<Tensor>; 2]>> {
+    let dt = gate.dtype();
+    if gate.numel() == 0 {
+        return Ok(smallvec::smallvec![
+            need_gate.then(|| gate.zeros_like()).transpose()?,
+            need_up.then(|| up.zeros_like()).transpose()?
+        ]);
+    }
+    crate::with_no_grad(|| {
+        let (g32, gate32) = (to_f32_detached(g)?, to_f32_detached(gate)?);
+        let s = gate32.sigmoid()?;
+        let dg = need_gate
+            .then(|| {
                 let dsilu = s.add(&gate32.mul(&s)?.mul(&s.rsub_scalar(1.0)?)?)?;
                 cast_dtype(g32.mul(&to_f32_detached(up)?)?.mul(&dsilu)?, dt)
-            }).transpose()?;
-            let du = need_up.then(|| cast_dtype(g32.mul(&gate32.mul(&s)?)?, dt)).transpose()?;
-            Ok(smallvec::smallvec![dg, du])
-        })
+            })
+            .transpose()?;
+        let du = need_up.then(|| cast_dtype(g32.mul(&gate32.mul(&s)?)?, dt)).transpose()?;
+        Ok(smallvec::smallvec![dg, du])
+    })
+}
+fn swiglu_split_backward_composite(
+    x: &Tensor,
+    g: &Tensor,
+    last: usize,
+    h: usize,
+) -> Result<SmallVec<[Option<Tensor>; 2]>> {
+    if x.numel() == 0 {
+        return Ok(smallvec::smallvec![Some(x.zeros_like()?)]);
     }
-    fn swiglu_split_backward_composite(x: &Tensor, g: &Tensor, last: usize, h: usize) -> Result<SmallVec<[Option<Tensor>; 2]>> {
-        if x.numel() == 0 { return Ok(smallvec::smallvec![Some(x.zeros_like()?)]); }
-        crate::with_no_grad(|| {
-            let parts = swiglu_backward_composite(&x.narrow(last, 0, h)?, &x.narrow(last, h, h)?, g, true, true)?;
-            Ok(smallvec::smallvec![Some(Tensor::cat(&[parts[0].as_ref().unwrap(), parts[1].as_ref().unwrap()], last)?)])
-        })
-    }
+    crate::with_no_grad(|| {
+        let parts = swiglu_backward_composite(&x.narrow(last, 0, h)?, &x.narrow(last, h, h)?, g, true, true)?;
+        Ok(smallvec::smallvec![Some(Tensor::cat(
+            &[parts[0].as_ref().unwrap(), parts[1].as_ref().unwrap()],
+            last
+        )?)])
+    })
 }
 
 #[cfg(test)]

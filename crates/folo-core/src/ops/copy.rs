@@ -9,40 +9,128 @@ use crate::backend;
 use crate::shape::DimVec;
 use crate::{DType, Device, Dim, Error, Layout, Result, Shape, Storage, Tensor};
 
-/// Generates concise indexing, splitting, and conversion [`Tensor`] methods.
-macro_rules! copy_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) -> $ret { $($body)* } )*
-    };
-}
-
 impl Tensor {
-    copy_fns! {
-        fn check_match_except_dim(&self, other: &Tensor, d: usize, op: &'static str) -> Result<()> { if other.rank() != self.rank() || !other.dims().iter().zip(self.dims()).enumerate().all(|(i, (a, b))| i == d || a == b) { return Err(Error::ShapeMismatch { op, lhs: self.shape().clone(), rhs: other.shape().clone() }); } Ok(()) }
-        fn index_common(&self, dim: impl Dim, idx: &Tensor, op: &'static str) -> Result<usize> { let d = dim.to_index(self.rank(), op)?; idx.check_index_dtype(op)?; self.check_same_device(idx, op)?; Ok(d) }
-        /// Split into views of `size` along `dim` (last piece may be smaller).
-        pub fn split(&self, size: usize, dim: impl Dim) -> Result<Vec<Tensor>> { let d = dim.to_index(self.rank(), "split")?; if size == 0 { return Err(Error::invalid_arg("split", "size must be positive")); } let n = self.dims()[d]; (0..n.div_ceil(size)).map(|i| self.narrow(d, i * size, size.min(n - i * size))).collect() }
-        /// Split into `chunks` nearly equal views along `dim` (piece size `ceil(n / chunks)`).
-        pub fn chunk(&self, chunks: usize, dim: impl Dim) -> Result<Vec<Tensor>> { let d = dim.to_index(self.rank(), "chunk")?; if chunks == 0 { return Err(Error::invalid_arg("chunk", "chunks must be positive")); } self.split(self.dims()[d].div_ceil(chunks).max(1), d) }
-        /// Select entries `indices` (1-D, `I64`/`U32`) along `dim` (any dtype).
-        pub fn index_select(&self, dim: impl Dim, indices: &Tensor) -> Result<Tensor> { self.select_index_op(dim, indices, false) }
-        /// Copy of `self` with `src` slices added at 1-D `indices` along `dim` (duplicates accumulate).
-        pub fn index_add(&self, dim: impl Dim, indices: &Tensor, src: &Tensor) -> Result<Tensor> { self.scatter_index_op(dim, indices, src, false) }
-        /// Gather along `dim` at `index` (output has `index`'s shape).
-        pub fn gather(&self, dim: impl Dim, index: &Tensor) -> Result<Tensor> { self.select_index_op(dim, index, true) }
-        /// Copy of `self` with `src` scatter-added along `dim` at `index`.
-        pub fn scatter_add(&self, dim: impl Dim, index: &Tensor, src: &Tensor) -> Result<Tensor> { self.scatter_index_op(dim, index, src, true) }
-        pub(crate) fn gather_backward(&self, d: usize, index: &Tensor, in_shape: &Shape) -> Result<Tensor> { let b = self.backend()?; Tensor::wrap(with_views_of([self, index], |[gv, iv]| b.gather_backward(gv, d, iv, in_shape))?, in_shape.clone(), "gather_backward") }
-        /// `value` where `mask != 0`, else `self` (`mask` broadcasts to `self`).
-        pub fn masked_fill(&self, mask: &Tensor, value: f32) -> Result<Tensor> { let out = mask.where_cond(&self.scalar_like(value)?, self)?; if out.shape() != self.shape() { return Err(Error::ShapeMismatch { op: "masked_fill", lhs: self.shape().clone(), rhs: mask.shape().clone() }); } Ok(out) }
-        /// Convert to `dtype` (gradients flow between float dtypes).
-        pub fn to_dtype(&self, dtype: DType) -> Result<Tensor> { if dtype == self.dtype() { return Ok(self.clone()); } let b = self.backend()?; let out = Tensor::wrap(self.with_view(|v| b.cast(v, dtype))?, self.shape().clone(), "to_dtype")?; if !(dtype.is_float() && self.dtype().is_float()) { return Ok(out); } Ok(out.maybe_track_none("to_dtype", &[self], || { let src = self.dtype(); move |g| Ok(grads![Some(g.to_dtype(src)?)]) })) }
-        /// Copy to `device` (no-op if already there; gradients flow back to source device).
-        pub fn to_device(&self, device: Device) -> Result<Tensor> { if device == self.device() { return Ok(self.clone()); } let s = backend::backend(device)?.upload(device, &self.to_cpu_storage()?)?; let out = Tensor::wrap(s, self.shape().clone(), "to_device")?; Ok(out.maybe_track_none("to_device", &[self], || { let src = self.device(); move |g| Ok(grads![Some(g.to_device(src)?)]) })) }
-        fn check_leaf(&self, op: &'static str, alt: &'static str) -> Result<()> { if !self.is_leaf() { return Err(Error::Autograd(format!("{op}: {} is the result of a recorded op; detach it or use {alt}", self.grad_fn_name().unwrap_or("?")))); } Ok(()) }
-        fn replace_leaf_storage(&self, make: impl FnOnce(&Storage) -> Result<Storage>) -> Result<()> { let cell = self.cell(); let mut guard = cell.write_unversioned(); let new = make(&guard)?; cell.replace(&mut guard, new); cell.mark_modified(); Ok(()) }
-        /// Convert this leaf tensor's storage to `dtype` in place (keeps identity, `requires_grad`, layout; bumps version).
-        pub fn to_dtype_(&self, dtype: DType) -> Result<()> { if dtype == self.dtype() { return Ok(()); } self.check_leaf("to_dtype_", "to_dtype")?; self.replace_leaf_storage(|s| backend::backend(s.device())?.cast(backend::View::new(s, &Layout::contiguous(Shape::new(&[s.len()]))), dtype)) }
+    fn check_match_except_dim(&self, other: &Tensor, d: usize, op: &'static str) -> Result<()> {
+        if other.rank() != self.rank()
+            || !other.dims().iter().zip(self.dims()).enumerate().all(|(i, (a, b))| i == d || a == b)
+        {
+            return Err(Error::ShapeMismatch { op, lhs: self.shape().clone(), rhs: other.shape().clone() });
+        }
+        Ok(())
+    }
+    fn index_common(&self, dim: impl Dim, idx: &Tensor, op: &'static str) -> Result<usize> {
+        let d = dim.to_index(self.rank(), op)?;
+        idx.check_index_dtype(op)?;
+        self.check_same_device(idx, op)?;
+        Ok(d)
+    }
+    /// Split into views of `size` along `dim` (last piece may be smaller).
+    pub fn split(&self, size: usize, dim: impl Dim) -> Result<Vec<Tensor>> {
+        let d = dim.to_index(self.rank(), "split")?;
+        if size == 0 {
+            return Err(Error::invalid_arg("split", "size must be positive"));
+        }
+        let n = self.dims()[d];
+        (0..n.div_ceil(size)).map(|i| self.narrow(d, i * size, size.min(n - i * size))).collect()
+    }
+    /// Split into `chunks` nearly equal views along `dim` (piece size `ceil(n / chunks)`).
+    pub fn chunk(&self, chunks: usize, dim: impl Dim) -> Result<Vec<Tensor>> {
+        let d = dim.to_index(self.rank(), "chunk")?;
+        if chunks == 0 {
+            return Err(Error::invalid_arg("chunk", "chunks must be positive"));
+        }
+        self.split(self.dims()[d].div_ceil(chunks).max(1), d)
+    }
+    /// Select entries `indices` (1-D, `I64`/`U32`) along `dim` (any dtype).
+    pub fn index_select(&self, dim: impl Dim, indices: &Tensor) -> Result<Tensor> {
+        self.select_index_op(dim, indices, false)
+    }
+    /// Copy of `self` with `src` slices added at 1-D `indices` along `dim` (duplicates accumulate).
+    pub fn index_add(&self, dim: impl Dim, indices: &Tensor, src: &Tensor) -> Result<Tensor> {
+        self.scatter_index_op(dim, indices, src, false)
+    }
+    /// Gather along `dim` at `index` (output has `index`'s shape).
+    pub fn gather(&self, dim: impl Dim, index: &Tensor) -> Result<Tensor> {
+        self.select_index_op(dim, index, true)
+    }
+    /// Copy of `self` with `src` scatter-added along `dim` at `index`.
+    pub fn scatter_add(&self, dim: impl Dim, index: &Tensor, src: &Tensor) -> Result<Tensor> {
+        self.scatter_index_op(dim, index, src, true)
+    }
+    pub(crate) fn gather_backward(&self, d: usize, index: &Tensor, in_shape: &Shape) -> Result<Tensor> {
+        let b = self.backend()?;
+        Tensor::wrap(
+            with_views_of([self, index], |[gv, iv]| b.gather_backward(gv, d, iv, in_shape))?,
+            in_shape.clone(),
+            "gather_backward",
+        )
+    }
+    /// `value` where `mask != 0`, else `self` (`mask` broadcasts to `self`).
+    pub fn masked_fill(&self, mask: &Tensor, value: f32) -> Result<Tensor> {
+        let out = mask.where_cond(&self.scalar_like(value)?, self)?;
+        if out.shape() != self.shape() {
+            return Err(Error::ShapeMismatch {
+                op: "masked_fill",
+                lhs: self.shape().clone(),
+                rhs: mask.shape().clone(),
+            });
+        }
+        Ok(out)
+    }
+    /// Convert to `dtype` (gradients flow between float dtypes).
+    pub fn to_dtype(&self, dtype: DType) -> Result<Tensor> {
+        if dtype == self.dtype() {
+            return Ok(self.clone());
+        }
+        let b = self.backend()?;
+        let out = Tensor::wrap(self.with_view(|v| b.cast(v, dtype))?, self.shape().clone(), "to_dtype")?;
+        if !(dtype.is_float() && self.dtype().is_float()) {
+            return Ok(out);
+        }
+        Ok(out.maybe_track_none("to_dtype", &[self], || {
+            let src = self.dtype();
+            move |g| Ok(grads![Some(g.to_dtype(src)?)])
+        }))
+    }
+    /// Copy to `device` (no-op if already there; gradients flow back to source device).
+    pub fn to_device(&self, device: Device) -> Result<Tensor> {
+        if device == self.device() {
+            return Ok(self.clone());
+        }
+        let s = backend::backend(device)?.upload(device, &self.to_cpu_storage()?)?;
+        let out = Tensor::wrap(s, self.shape().clone(), "to_device")?;
+        Ok(out.maybe_track_none("to_device", &[self], || {
+            let src = self.device();
+            move |g| Ok(grads![Some(g.to_device(src)?)])
+        }))
+    }
+    fn check_leaf(&self, op: &'static str, alt: &'static str) -> Result<()> {
+        if !self.is_leaf() {
+            return Err(Error::Autograd(format!(
+                "{op}: {} is the result of a recorded op; detach it or use {alt}",
+                self.grad_fn_name().unwrap_or("?")
+            )));
+        }
+        Ok(())
+    }
+    fn replace_leaf_storage(&self, make: impl FnOnce(&Storage) -> Result<Storage>) -> Result<()> {
+        let cell = self.cell();
+        let mut guard = cell.write_unversioned();
+        let new = make(&guard)?;
+        cell.replace(&mut guard, new);
+        cell.mark_modified();
+        Ok(())
+    }
+    /// Convert this leaf tensor's storage to `dtype` in place (keeps identity, `requires_grad`, layout; bumps version).
+    pub fn to_dtype_(&self, dtype: DType) -> Result<()> {
+        if dtype == self.dtype() {
+            return Ok(());
+        }
+        self.check_leaf("to_dtype_", "to_dtype")?;
+        self.replace_leaf_storage(|s| {
+            backend::backend(s.device())?
+                .cast(backend::View::new(s, &Layout::contiguous(Shape::new(&[s.len()]))), dtype)
+        })
     }
 
     fn select_index_op(&self, dim: impl Dim, idx: &Tensor, is_gather: bool) -> Result<Tensor> {

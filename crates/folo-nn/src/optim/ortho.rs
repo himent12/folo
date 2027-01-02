@@ -18,17 +18,11 @@ pub enum MuonGeoMode {
     Geo,
 }
 
-/// Defines compact orthogonalisation methods and helpers while preserving doc comments.
-macro_rules! ortho_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
 impl MuonGeoMode {
-    ortho_fns! {
-        /// True when this is legacy mode.
-        pub fn is_legacy(&self) -> bool { *self == MuonGeoMode::Legacy }
+    crate::short_fns! {
+        pub fn is_legacy(&self) -> bool => *self == MuonGeoMode::Legacy => "True when this is legacy mode.";
         /// Canonical lowercase name (`"legacy"`, `"geo"`).
-        pub fn as_str(self) -> &'static str { match self { MuonGeoMode::Legacy => "legacy", MuonGeoMode::Geo => "geo" } }
+        pub fn as_str(self) -> &'static str => match self { MuonGeoMode::Legacy => "legacy", MuonGeoMode::Geo => "geo" };
     }
 }
 
@@ -86,58 +80,120 @@ pub enum MuonOrtho {
 }
 
 impl MuonOrtho {
-    ortho_fns! {
-        /// True when this is the default [`MuonOrtho::Polar4`] schedule.
-        pub fn is_default(&self) -> bool { *self == MuonOrtho::Polar4 }
-        /// Per-step odd-quintic coefficients `(a_k, b_k, c_k)` (empty for `Polar3Cs9`; use [`Self::cs9_schedule`]).
-        pub fn schedule(self) -> &'static [(f32, f32, f32)] { match self { MuonOrtho::Ns5 => &NS5_SCHEDULE, MuonOrtho::Polar4 => &POLAR4_COEFFS, MuonOrtho::Polar5 => &POLAR5_COEFFS, MuonOrtho::Polar3Cs9 => &[] } }
-        /// Per-step Completed-Square degree-9 coefficients `(gamma, delta, eta, xi, c4)` when `Polar3Cs9`.
-        pub fn cs9_schedule(self) -> Option<&'static [Cs9StepCoeffs]> { matches!(self, MuonOrtho::Polar3Cs9).then_some(&POLAR3_CS9_COEFFS[..]) }
-        /// True when this schedule uses the Completed-Square degree-9 polynomial (`Polar3Cs9`).
-        pub fn is_cs9(self) -> bool { self == MuonOrtho::Polar3Cs9 }
-        /// Whether step 0 applies zero-extra-GEMM Schatten-4 (or Schatten-8 for `Polar3Cs9`) spectral rescaling.
-        pub fn schatten4(self) -> bool { !matches!(self, MuonOrtho::Ns5) }
-        /// Canonical lowercase name (`"ns5"`, `"polar4"`, `"polar5"`, `"polar3_cs9"`).
-        pub fn as_str(self) -> &'static str { match self { MuonOrtho::Ns5 => "ns5", MuonOrtho::Polar4 => "polar4", MuonOrtho::Polar5 => "polar5", MuonOrtho::Polar3Cs9 => "polar3_cs9" } }
+    /// True when this is the default [`MuonOrtho::Polar4`] schedule.
+    pub fn is_default(&self) -> bool {
+        *self == MuonOrtho::Polar4
+    }
+    /// Per-step odd-quintic coefficients `(a_k, b_k, c_k)` (empty for `Polar3Cs9`; use [`Self::cs9_schedule`]).
+    pub fn schedule(self) -> &'static [(f32, f32, f32)] {
+        match self {
+            MuonOrtho::Ns5 => &NS5_SCHEDULE,
+            MuonOrtho::Polar4 => &POLAR4_COEFFS,
+            MuonOrtho::Polar5 => &POLAR5_COEFFS,
+            MuonOrtho::Polar3Cs9 => &[],
+        }
+    }
+    /// Per-step Completed-Square degree-9 coefficients `(gamma, delta, eta, xi, c4)` when `Polar3Cs9`.
+    pub fn cs9_schedule(self) -> Option<&'static [Cs9StepCoeffs]> {
+        matches!(self, MuonOrtho::Polar3Cs9).then_some(&POLAR3_CS9_COEFFS[..])
+    }
+    /// True when this schedule uses the Completed-Square degree-9 polynomial (`Polar3Cs9`).
+    pub fn is_cs9(self) -> bool {
+        self == MuonOrtho::Polar3Cs9
+    }
+    /// Whether step 0 applies zero-extra-GEMM Schatten-4 (or Schatten-8 for `Polar3Cs9`) spectral rescaling.
+    pub fn schatten4(self) -> bool {
+        !matches!(self, MuonOrtho::Ns5)
+    }
+    /// Canonical lowercase name (`"ns5"`, `"polar4"`, `"polar5"`, `"polar3_cs9"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MuonOrtho::Ns5 => "ns5",
+            MuonOrtho::Polar4 => "polar4",
+            MuonOrtho::Polar5 => "polar5",
+            MuonOrtho::Polar3Cs9 => "polar3_cs9",
+        }
     }
 }
 
-ortho_fns! {
-    /// The scale [`super::MuSgd`] gives a parameter's orthogonalised update: `sqrt(max(1, d₋₂ / d₋₁))`.
-    pub fn muon_scale(dims: &[usize]) -> f32 { let n = dims.len(); if n < 2 { 1.0 } else { (dims[n - 2] as f32 / dims[n - 1] as f32).max(1.0).sqrt() } }
-    /// True 2-D flattened aspect scale for `Conv-GeoMuon`: `sqrt(max(1, m / n))`.
-    pub fn muon_scale_geo(dims: &[usize]) -> f32 { if dims.len() < 2 { return 1.0; } let (rows, cols) = (dims[0], dims.iter().product::<usize>() / dims[0].max(1)); if cols == 0 { 1.0 } else { (rows as f32 / cols as f32).max(1.0).sqrt() } }
-    /// Newton–Schulz orthogonalisation of one matrix `g` using [`MuonOrtho::Ns5`].
-    pub fn orthogonalize(g: &Tensor) -> Result<Tensor> { orthogonalize_with(g, MuonOrtho::Ns5) }
-    /// [`orthogonalize`] with a chosen [`MuonOrtho`] schedule.
-    pub fn orthogonalize_with(g: &Tensor, ortho: MuonOrtho) -> Result<Tensor> { Ok(orthogonalize_many_with(std::slice::from_ref(g), ortho)?.remove(0)) }
-    /// [`super::MuSgd`]'s update directions for `us` (rank ≥ 2) using legacy [`MuonOrtho::Ns5`].
-    pub fn orthogonalize_many(us: &[Tensor]) -> Result<Vec<Tensor>> { orthogonalize_many_with(us, MuonOrtho::Ns5) }
-    /// [`super::MuSgd`]'s update directions for `us` (rank ≥ 2) using `ortho` and [`muon_scale`].
-    pub fn orthogonalize_many_with(us: &[Tensor], ortho: MuonOrtho) -> Result<Vec<Tensor>> { orthogonalize_many_geo(us, ortho, MuonGeoMode::Legacy) }
-    #[inline] fn inv_alpha_powers(alpha: f32) -> (f32, f32, f32) { let inv_a = if alpha == 0.0 { 0.0 } else { 1.0 / alpha }; let ia2 = inv_a * inv_a; (inv_a, ia2, ia2 * ia2) }
-    #[inline] fn add_diag(aa_b: &mut [f32], rmax: usize, delta: f32) { for r in 0..rmax { aa_b[r * rmax + r] += delta; } }
-    /// `dst = a·dst + b·src` on CPU tensors.
-    fn axpby(dst: &Tensor, src: &Tensor, a: f32, b: f32) -> Result<()> { src.with_f32_slice(|s| dst.update_f32(|d| axpby_slice(d, s, a, b)))??; Ok(()) }
-    fn tensor_inv_alpha(src: &Tensor, norm: &Tensor, eps_s: Option<&Tensor>, sqrts: usize) -> Result<(Tensor, Tensor, Tensor)> {
-        let mut alpha = src.square()?.sum([1, 2], true)?;
-        for _ in 0..sqrts { alpha = alpha.sqrt()?; }
-        let alpha = alpha.add(&eps_s.expect("s4 enabled").div(norm)?)?;
-        let inv_a = alpha.eq_scalar(0.0)?.where_cond(&Tensor::zeros_with(alpha.shape(), DType::F32, alpha.device())?, &alpha.recip()?)?;
-        let ia2 = inv_a.square()?;
-        Ok((inv_a, ia2.clone(), ia2.square()?))
+/// The scale [`super::MuSgd`] gives a parameter's orthogonalised update: `sqrt(max(1, d₋₂ / d₋₁))`.
+pub fn muon_scale(dims: &[usize]) -> f32 {
+    let n = dims.len();
+    if n < 2 { 1.0 } else { (dims[n - 2] as f32 / dims[n - 1] as f32).max(1.0).sqrt() }
+}
+/// True 2-D flattened aspect scale for `Conv-GeoMuon`: `sqrt(max(1, m / n))`.
+pub fn muon_scale_geo(dims: &[usize]) -> f32 {
+    if dims.len() < 2 {
+        return 1.0;
     }
-    fn tensor_step_x(x: &Tensor, bm: &Tensor, k: f32, inv_a: Option<&Tensor>) -> Result<Tensor> {
-        match inv_a { Some(ia) => Ok(x.mul(&ia.mul_scalar(k)?)?.add(&bm.matmul(x)?.mul(ia)?)?), None => Ok(x.mul_scalar(k)?.add(&bm.matmul(x)?)?) }
+    let (rows, cols) = (dims[0], dims.iter().product::<usize>() / dims[0].max(1));
+    if cols == 0 { 1.0 } else { (rows as f32 / cols as f32).max(1.0).sqrt() }
+}
+/// Newton–Schulz orthogonalisation of one matrix `g` using [`MuonOrtho::Ns5`].
+pub fn orthogonalize(g: &Tensor) -> Result<Tensor> {
+    orthogonalize_with(g, MuonOrtho::Ns5)
+}
+/// [`orthogonalize`] with a chosen [`MuonOrtho`] schedule.
+pub fn orthogonalize_with(g: &Tensor, ortho: MuonOrtho) -> Result<Tensor> {
+    Ok(orthogonalize_many_with(std::slice::from_ref(g), ortho)?.remove(0))
+}
+/// [`super::MuSgd`]'s update directions for `us` (rank ≥ 2) using legacy [`MuonOrtho::Ns5`].
+pub fn orthogonalize_many(us: &[Tensor]) -> Result<Vec<Tensor>> {
+    orthogonalize_many_with(us, MuonOrtho::Ns5)
+}
+/// [`super::MuSgd`]'s update directions for `us` (rank ≥ 2) using `ortho` and [`muon_scale`].
+pub fn orthogonalize_many_with(us: &[Tensor], ortho: MuonOrtho) -> Result<Vec<Tensor>> {
+    orthogonalize_many_geo(us, ortho, MuonGeoMode::Legacy)
+}
+#[inline]
+fn inv_alpha_powers(alpha: f32) -> (f32, f32, f32) {
+    let inv_a = if alpha == 0.0 { 0.0 } else { 1.0 / alpha };
+    let ia2 = inv_a * inv_a;
+    (inv_a, ia2, ia2 * ia2)
+}
+#[inline]
+fn add_diag(aa_b: &mut [f32], rmax: usize, delta: f32) {
+    for r in 0..rmax {
+        aa_b[r * rmax + r] += delta;
     }
-    fn gram(x: &Tensor) -> Result<Tensor> { Ok(x.matmul(&x.transpose(1, 2)?.contiguous()?)?) }
-    /// The scaled update direction of `u` from its orthogonalised matrix `o` (`t`: orthogonalised transposed).
-    fn direction(o: &Tensor, t: bool, u: &Tensor, geo: MuonGeoMode) -> Result<Tensor> {
-        let o = if t { o.transpose(0, 1)? } else { o.clone() };
-        let s = if geo == MuonGeoMode::Legacy { muon_scale(u.dims()) } else { muon_scale_geo(u.dims()) };
-        let o = o.contiguous()?.reshape(u.shape().clone())?;
-        Ok(if s != 1.0 { o.mul_scalar(s)? } else { o })
+}
+/// `dst = a·dst + b·src` on CPU tensors.
+fn axpby(dst: &Tensor, src: &Tensor, a: f32, b: f32) -> Result<()> {
+    src.with_f32_slice(|s| dst.update_f32(|d| axpby_slice(d, s, a, b)))??;
+    Ok(())
+}
+fn tensor_inv_alpha(
+    src: &Tensor,
+    norm: &Tensor,
+    eps_s: Option<&Tensor>,
+    sqrts: usize,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    let mut alpha = src.square()?.sum([1, 2], true)?;
+    for _ in 0..sqrts {
+        alpha = alpha.sqrt()?;
     }
+    let alpha = alpha.add(&eps_s.expect("s4 enabled").div(norm)?)?;
+    let inv_a = alpha
+        .eq_scalar(0.0)?
+        .where_cond(&Tensor::zeros_with(alpha.shape(), DType::F32, alpha.device())?, &alpha.recip()?)?;
+    let ia2 = inv_a.square()?;
+    Ok((inv_a, ia2.clone(), ia2.square()?))
+}
+fn tensor_step_x(x: &Tensor, bm: &Tensor, k: f32, inv_a: Option<&Tensor>) -> Result<Tensor> {
+    match inv_a {
+        Some(ia) => Ok(x.mul(&ia.mul_scalar(k)?)?.add(&bm.matmul(x)?.mul(ia)?)?),
+        None => Ok(x.mul_scalar(k)?.add(&bm.matmul(x)?)?),
+    }
+}
+fn gram(x: &Tensor) -> Result<Tensor> {
+    Ok(x.matmul(&x.transpose(1, 2)?.contiguous()?)?)
+}
+/// The scaled update direction of `u` from its orthogonalised matrix `o` (`t`: orthogonalised transposed).
+fn direction(o: &Tensor, t: bool, u: &Tensor, geo: MuonGeoMode) -> Result<Tensor> {
+    let o = if t { o.transpose(0, 1)? } else { o.clone() };
+    let s = if geo == MuonGeoMode::Legacy { muon_scale(u.dims()) } else { muon_scale_geo(u.dims()) };
+    let o = o.contiguous()?.reshape(u.shape().clone())?;
+    Ok(if s != 1.0 { o.mul_scalar(s)? } else { o })
 }
 
 /// Orthogonalise the CPU matrix `x` (`[1, r, c]`, `r <= c`) in place.

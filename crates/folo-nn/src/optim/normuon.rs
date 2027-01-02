@@ -40,11 +40,6 @@ pub struct NorMuonConfig {
     pub eps: f64,
 }
 
-/// Defines compact NorMuon config and mode methods while preserving doc comments.
-macro_rules! normuon_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
 impl Default for NorMuonConfig {
     fn default() -> Self {
         Self { beta2: NORMUON_DEFAULT_BETA2, eps: NORMUON_DEFAULT_EPS }
@@ -52,20 +47,32 @@ impl Default for NorMuonConfig {
 }
 
 impl NorMuonConfig {
-    normuon_fns! {
-        /// Create a [`NorMuonConfig`] with the given `beta2` and default [`NORMUON_DEFAULT_EPS`].
-        pub fn new(beta2: f64) -> Self { Self { beta2, eps: NORMUON_DEFAULT_EPS } }
-        /// Override `eps`.
-        pub fn eps(mut self, eps: f64) -> Self { self.eps = eps; self }
-        /// Validate that `beta2` is finite in `[0.0, 1.0)` with `(beta2 as f32) < 1.0` and `eps` is
-        /// finite and strictly positive in both `f64` and `f32`.
-        pub fn validate(&self) -> Result<()> {
-            let (b2_f32, eps_f32) = (self.beta2 as f32, self.eps as f32);
-            if self.beta2.is_finite() && (0.0..1.0).contains(&self.beta2) && b2_f32 < 1.0 && self.eps.is_finite() && self.eps > 0.0 && eps_f32.is_finite() && eps_f32 > 0.0 {
-                Ok(())
-            } else {
-                Err(Error::Invalid(format!("normuon: expected 0 <= beta2 < 1 and eps > 0 (representable in f32), got {self:?}")))
-            }
+    /// Create a [`NorMuonConfig`] with the given `beta2` and default [`NORMUON_DEFAULT_EPS`].
+    pub fn new(beta2: f64) -> Self {
+        Self { beta2, eps: NORMUON_DEFAULT_EPS }
+    }
+    /// Override `eps`.
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+    /// Validate that `beta2` is finite in `[0.0, 1.0)` with `(beta2 as f32) < 1.0` and `eps` is
+    /// finite and strictly positive in both `f64` and `f32`.
+    pub fn validate(&self) -> Result<()> {
+        let (b2_f32, eps_f32) = (self.beta2 as f32, self.eps as f32);
+        if self.beta2.is_finite()
+            && (0.0..1.0).contains(&self.beta2)
+            && b2_f32 < 1.0
+            && self.eps.is_finite()
+            && self.eps > 0.0
+            && eps_f32.is_finite()
+            && eps_f32 > 0.0
+        {
+            Ok(())
+        } else {
+            Err(Error::Invalid(format!(
+                "normuon: expected 0 <= beta2 < 1 and eps > 0 (representable in f32), got {self:?}"
+            )))
         }
     }
 }
@@ -82,15 +89,30 @@ pub enum MuonNormMode {
 }
 
 impl MuonNormMode {
-    normuon_fns! {
-        /// True when neuron-wise normalisation is disabled.
-        pub fn is_none(&self) -> bool { matches!(self, MuonNormMode::None) }
-        /// The active [`NorMuonConfig`], if NorMuon is enabled.
-        pub fn config(&self) -> Option<NorMuonConfig> { match *self { MuonNormMode::None => None, MuonNormMode::NorMuon(cfg) => Some(cfg) } }
-        /// Validate the mode configuration.
-        pub fn validate(&self) -> Result<()> { match self { MuonNormMode::None => Ok(()), MuonNormMode::NorMuon(cfg) => cfg.validate() } }
-        /// Canonical lowercase name (`"none"`, `"normuon"`).
-        pub fn as_str(&self) -> &'static str { match self { MuonNormMode::None => "none", MuonNormMode::NorMuon(_) => "normuon" } }
+    /// True when neuron-wise normalisation is disabled.
+    pub fn is_none(&self) -> bool {
+        matches!(self, MuonNormMode::None)
+    }
+    /// The active [`NorMuonConfig`], if NorMuon is enabled.
+    pub fn config(&self) -> Option<NorMuonConfig> {
+        match *self {
+            MuonNormMode::None => None,
+            MuonNormMode::NorMuon(cfg) => Some(cfg),
+        }
+    }
+    /// Validate the mode configuration.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            MuonNormMode::None => Ok(()),
+            MuonNormMode::NorMuon(cfg) => cfg.validate(),
+        }
+    }
+    /// Canonical lowercase name (`"none"`, `"normuon"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MuonNormMode::None => "none",
+            MuonNormMode::NorMuon(_) => "normuon",
+        }
     }
 }
 

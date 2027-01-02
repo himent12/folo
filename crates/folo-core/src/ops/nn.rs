@@ -43,6 +43,12 @@ fn matmul_saved<'a>(
     saved
 }
 
+fn matmul_shape(batch: &Shape, r: usize, c: usize) -> Shape {
+    let mut d: DimVec = batch.dims().iter().copied().collect();
+    d.extend([r, c]);
+    Shape::from(d)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn matmul_dispatch(
     a: &Tensor,
@@ -91,39 +97,36 @@ fn matmul_rhs_grad(
     }
 }
 
-macro_rules! nn_wrappers {
-    ($( $(#[$m:meta])* $($doc:literal)? $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
-        $( $(#[$m])* $(#[doc = $doc])? $vis fn $name ($($args)*) -> $ret { $($body)* } )*
-    };
+fn pool_sq(k: usize, s: usize, p: usize) -> Pool2dParams {
+    Pool2dParams { kernel: [k; 2], stride: [s; 2], padding: [p; 2] }
 }
 
-nn_wrappers! {
-    fn matmul_shape(batch: &Shape, r: usize, c: usize) -> Shape { let mut d: DimVec = batch.dims().iter().copied().collect(); d.extend([r, c]); Shape::from(d) }
-    fn pool_sq(k: usize, s: usize, p: usize) -> Pool2dParams { Pool2dParams { kernel: [k; 2], stride: [s; 2], padding: [p; 2] } }
+macro_rules! nn_wrappers {
+    ($($doc:literal pub fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* })*) => {
+        $(#[doc = $doc] pub fn $name ($($args)*) -> $ret { $($body)* })*
+    };
 }
 
 impl Tensor {
     nn_wrappers! {
         "Matrix product `[.., m, k] @ [.., k, n] -> [.., m, n]` with broadcast batch dims (under [`crate::autocast`], forward runs in `F16` while backward preserves `F32` gradients for `F32` operands)."
         pub fn matmul(&self, other: &Tensor) -> Result<Tensor> { if casts(self) || casts(other) { self.matmul_autocast(other) } else { self.matmul_raw(other) } }
-        /// Matrix product `[.., m, k] @ [.., k, n] -> [.., m, n]` storing the result as `out_dtype`
-        /// (`F16 x F16 -> F32` accumulates in `F32` directly without casting operands).
-        pub fn matmul_as(&self, other: &Tensor, out_dtype: DType) -> Result<Tensor> { self.matmul_scaled_as(other, 1.0, out_dtype) }
         "2-D convolution of NCHW input with OIHW weight and optional `[C_out]` bias (symmetric params)."
-        pub fn conv2d(&self, weight: &Tensor, bias: Option<&Tensor>, stride: usize, padding: usize, dilation: usize, groups: usize) -> Result<Tensor> { self.conv2d_with(weight, bias, &Conv2dParams { stride: [stride; 2], padding: [padding; 2], dilation: [dilation; 2], groups }) }
+        pub fn conv2d(&self, weight: &Tensor, bias: Option<&Tensor>, stride: usize, padding: usize, dilation: usize, groups: usize) -> Result<Tensor> {
+            self.conv2d_with(weight, bias, &Conv2dParams { stride: [stride; 2], padding: [padding; 2], dilation: [dilation; 2], groups })
+        }
         "Max pooling with square `kernel`, `stride`, and `padding`."
         pub fn max_pool2d(&self, kernel: usize, stride: usize, padding: usize) -> Result<Tensor> { self.max_pool2d_with(&pool_sq(kernel, stride, padding)) }
         "Average pooling with square `kernel`, `stride`, and `padding` (padding counts in divisor)."
         pub fn avg_pool2d(&self, kernel: usize, stride: usize, padding: usize) -> Result<Tensor> { self.avg_pool2d_with(&pool_sq(kernel, stride, padding)) }
         "Nearest-neighbour upsampling of NCHW by an integer factor on both axes."
         pub fn upsample_nearest2d(&self, scale: usize) -> Result<Tensor> { self.upsample_nearest2d_hw([scale, scale]) }
-        fn conv2d_kernel(&self, weight: &Tensor, bias: Option<&Tensor>, p: &Conv2dParams) -> Result<Storage> { let backend = self.backend()?; match bias { Some(bt) => with_views_of([self, weight, bt], |[x, wv, bv]| backend.conv2d(x, wv, Some(bv), p)), None => with_views_of([self, weight], |[x, wv]| backend.conv2d(x, wv, None, p)) } }
-        /// [`Tensor::avg_pool2d`] with per-axis parameters.
-        pub fn avg_pool2d_with(&self, p: &Pool2dParams) -> Result<Tensor> { let [oh, ow] = self.check_pool("avg_pool2d", p)?; let (b, shape) = (self.backend()?, Shape::new(&[self.dims()[0], self.dims()[1], oh, ow])); let out = Tensor::wrap(self.with_view(|v| b.avg_pool2d(v, p))?, shape, "avg_pool2d")?; let p = *p; Ok(self.track_1_bwd("avg_pool2d", "avg_pool2d_backward", out, move |b, gv, s| b.avg_pool2d_backward(gv, s, &p))) }
-        /// Adaptive average pooling to `[oh, ow]` (`[1, 1]` is global average pooling).
-        pub fn adaptive_avg_pool2d(&self, out_hw: [usize; 2]) -> Result<Tensor> { const OP: &str = "adaptive_avg_pool2d"; self.check_float(OP)?; let (n, c, h, w) = self.check_nchw(OP)?; if out_hw.contains(&0) || h == 0 || w == 0 { return Err(Error::invalid_arg(OP, format!("output size {out_hw:?} for input {}", self.shape()))); } let (b, shape) = (self.backend()?, Shape::new(&[n, c, out_hw[0], out_hw[1]])); let out = Tensor::wrap(self.with_view(|v| b.adaptive_avg_pool2d(v, out_hw))?, shape, OP)?; Ok(self.track_1_bwd(OP, "adaptive_avg_pool2d_backward", out, |b, gv, s| b.adaptive_avg_pool2d_backward(gv, s))) }
-        /// Nearest-neighbour upsampling by integer factors `[sh, sw]`.
-        pub fn upsample_nearest2d_hw(&self, scale: [usize; 2]) -> Result<Tensor> { const OP: &str = "upsample_nearest2d"; self.check_float(OP)?; let (n, c, h, w) = self.check_nchw(OP)?; if scale.contains(&0) { return Err(Error::invalid_arg(OP, "scale must be positive")); } let Some((oh, ow)) = h.checked_mul(scale[0]).zip(w.checked_mul(scale[1])).filter(|&(oh, ow)| [c, oh, ow].iter().try_fold(n, |a, &b| a.checked_mul(b)).is_some()) else { return Err(Error::invalid_arg(OP, format!("scale {scale:?} of {} is too large", self.shape()))); }; let (b, shape) = (self.backend()?, Shape::new(&[n, c, oh, ow])); let out = Tensor::wrap(self.with_view(|v| b.upsample_nearest2d(v, scale))?, shape, OP)?; Ok(self.track_1_bwd(OP, "upsample_nearest2d_backward", out, move |b, gv, _| b.upsample_nearest2d_backward(gv, scale))) }
+    }
+
+    /// Matrix product `[.., m, k] @ [.., k, n] -> [.., m, n]` storing the result as `out_dtype`
+    /// (`F16 x F16 -> F32` accumulates in `F32` directly without casting operands).
+    pub fn matmul_as(&self, other: &Tensor, out_dtype: DType) -> Result<Tensor> {
+        self.matmul_scaled_as(other, 1.0, out_dtype)
     }
 
     /// Scaled matrix product `alpha * (self @ other)` storing the result as `out_dtype` (bypasses autocast;
@@ -336,6 +339,14 @@ impl Tensor {
         Ok(Shape::new(&[n, o, oh, ow]))
     }
 
+    fn conv2d_kernel(&self, weight: &Tensor, bias: Option<&Tensor>, p: &Conv2dParams) -> Result<Storage> {
+        let backend = self.backend()?;
+        match bias {
+            Some(bt) => with_views_of([self, weight, bt], |[x, wv, bv]| backend.conv2d(x, wv, Some(bv), p)),
+            None => with_views_of([self, weight], |[x, wv]| backend.conv2d(x, wv, None, p)),
+        }
+    }
+
     /// [`Tensor::conv2d`] with per-axis parameters (runs in `F16` under [`crate::autocast`] on `F16` backends).
     pub fn conv2d_with(&self, weight: &Tensor, bias: Option<&Tensor>, p: &Conv2dParams) -> Result<Tensor> {
         const OP: &str = "conv2d";
@@ -425,6 +436,54 @@ impl Tensor {
                 let s = with_views_of([g, &idx], |[gv, iv]| b.max_pool2d_backward(gv, iv, &in_shape, &p))?;
                 Ok(grads![Some(Tensor::wrap(s, in_shape.clone(), "max_pool2d_backward")?)])
             }
+        }))
+    }
+
+    /// [`Tensor::avg_pool2d`] with per-axis parameters.
+    pub fn avg_pool2d_with(&self, p: &Pool2dParams) -> Result<Tensor> {
+        let [oh, ow] = self.check_pool("avg_pool2d", p)?;
+        let (b, shape) = (self.backend()?, Shape::new(&[self.dims()[0], self.dims()[1], oh, ow]));
+        let out = Tensor::wrap(self.with_view(|v| b.avg_pool2d(v, p))?, shape, "avg_pool2d")?;
+        let p = *p;
+        Ok(self.track_1_bwd("avg_pool2d", "avg_pool2d_backward", out, move |b, gv, s| {
+            b.avg_pool2d_backward(gv, s, &p)
+        }))
+    }
+
+    /// Adaptive average pooling to `[oh, ow]` (`[1, 1]` is global average pooling).
+    pub fn adaptive_avg_pool2d(&self, out_hw: [usize; 2]) -> Result<Tensor> {
+        const OP: &str = "adaptive_avg_pool2d";
+        self.check_float(OP)?;
+        let (n, c, h, w) = self.check_nchw(OP)?;
+        if out_hw.contains(&0) || h == 0 || w == 0 {
+            return Err(Error::invalid_arg(OP, format!("output size {out_hw:?} for input {}", self.shape())));
+        }
+        let (b, shape) = (self.backend()?, Shape::new(&[n, c, out_hw[0], out_hw[1]]));
+        let out = Tensor::wrap(self.with_view(|v| b.adaptive_avg_pool2d(v, out_hw))?, shape, OP)?;
+        Ok(self.track_1_bwd(OP, "adaptive_avg_pool2d_backward", out, |b, gv, s| {
+            b.adaptive_avg_pool2d_backward(gv, s)
+        }))
+    }
+
+    /// Nearest-neighbour upsampling by integer factors `[sh, sw]`.
+    pub fn upsample_nearest2d_hw(&self, scale: [usize; 2]) -> Result<Tensor> {
+        const OP: &str = "upsample_nearest2d";
+        self.check_float(OP)?;
+        let (n, c, h, w) = self.check_nchw(OP)?;
+        if scale.contains(&0) {
+            return Err(Error::invalid_arg(OP, "scale must be positive"));
+        }
+        let Some((oh, ow)) = h
+            .checked_mul(scale[0])
+            .zip(w.checked_mul(scale[1]))
+            .filter(|&(oh, ow)| [c, oh, ow].iter().try_fold(n, |a, &b| a.checked_mul(b)).is_some())
+        else {
+            return Err(Error::invalid_arg(OP, format!("scale {scale:?} of {} is too large", self.shape())));
+        };
+        let (b, shape) = (self.backend()?, Shape::new(&[n, c, oh, ow]));
+        let out = Tensor::wrap(self.with_view(|v| b.upsample_nearest2d(v, scale))?, shape, OP)?;
+        Ok(self.track_1_bwd(OP, "upsample_nearest2d_backward", out, move |b, gv, _| {
+            b.upsample_nearest2d_backward(gv, scale)
         }))
     }
 }

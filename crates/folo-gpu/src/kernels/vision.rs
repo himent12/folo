@@ -50,7 +50,7 @@ pub use ws_repconv::{ws_repconv_fold_bwd, ws_repconv_fold_fwd};
 
 use super::detect::{MAX_REG_MAX, common_prelude};
 use super::{
-    check_buf, check_storage_slots, emit_binds, kernel_defs, prod, push_uz, wgsl_1d, wgsl_packed_f16_load,
+    check_buf, check_storage_slots, emit_binds, prod, push_uz, wgsl_1d, wgsl_packed_f16_load,
     wgsl_packed_f16_word_main,
 };
 use crate::DType;
@@ -65,49 +65,50 @@ use Access::{Read as R, ReadWrite as RW};
 
 use super::check_no_rw_alias_opt as check_no_rw_alias;
 
-kernel_defs! {
-    LETTERBOX_PREFILTER: fixed "letterbox_prefilter", [R, RW], include_str!("../shaders/letterbox_prefilter.wgsl");
-    COLOR_FEEDBACK: fixed "color_feedback", [R, R, RW], include_str!("../shaders/color_feedback.wgsl");
-    FORECAST_MIDPOINT: "forecast_midpoint", [R, R, RW], |spec| {
-        if spec.get_bool("PACKED_HALF") {
-            // Assign one complete output word to each thread. Independently addressed inputs can start on either
-            // half of a word; reuse the cast helpers so denormals survive and ties round to nearest even.
-            use super::strided::{FN_F16_DECODE, FN_F16_ENCODE};
-            return format!(
-                "{}{FN_F16_DECODE}{FN_F16_ENCODE}{}{}\
-                 fn average_at(j: u32) -> u32 {{ return f16bits_u32(bitcast<u32>((ld_a(pu(1u) + j) + ld_b(pu(2u) + j)) * 0.5)); }}\n{}",
-                emit_binds(&[("A", "u32"), ("B", "u32")], &[("Y", "u32")]),
-                wgsl_packed_f16_load("ld_a", "A"),
-                wgsl_packed_f16_load("ld_b", "B"),
-                wgsl_packed_f16_word_main(256, "pu(0u)", "average_at"),
-            );
-        }
-        // Scale first only if adding might overflow. Equal minima survive on hardware with gradual F32 underflow.
-        wgsl_1d(
-            &[("A", "T"), ("B", "T")],
-            &[("Y", "T")],
-            "",
-            "pu(0u)",
-            "  let a = f32(A[pu(1u) + i]); let b = f32(B[pu(2u) + i]);\n\
-             \x20 let large = max(abs(a), abs(b)) > bitcast<f32>(0x7effffffu);\n\
-             \x20 let sum = select(a, a * 0.5, large) + select(b, b * 0.5, large);\n\
-             \x20 Y[i] = select(sum * 0.5, sum, large);\n",
-        )
-    };
-    MOTION_FEEDBACK: "motion_feedback", [R, R, RW], |_| readout::shader();
-    LETTERBOX: "letterbox", [R, R, RW], gen_letterbox;
-    DETECT: "detect", [R, R, R, RW, R], |spec| {
-        format!(
-            "{}{}{}{}",
-            common_prelude(&detect_stats_prelude(spec)),
-            super::detect::CLASS_CHOICE,
-            include_str!("../shaders/detect.wgsl"),
-            detect_dfl_emit_wgsl(spec, "BOX"),
-        )
-    };
-    U8_SCALE: "u8_to_float_scale", [R, RW], gen_u8_scale;
-    RGB8_CHW_NORM: "rgb8_hwc_to_chw_norm", [R, RW], gen_rgb8_chw_norm;
-}
+static LETTERBOX_PREFILTER: KernelDef =
+    KernelDef::fixed("letterbox_prefilter", &[R, RW], include_str!("../shaders/letterbox_prefilter.wgsl"));
+static COLOR_FEEDBACK: KernelDef =
+    KernelDef::fixed("color_feedback", &[R, R, RW], include_str!("../shaders/color_feedback.wgsl"));
+static FORECAST_MIDPOINT: KernelDef = KernelDef::generated("forecast_midpoint", &[R, R, RW], |spec| {
+    if spec.get_bool("PACKED_HALF") {
+        // Assign one complete output word to each thread. Independently addressed inputs can start on either
+        // half of a word; reuse the cast helpers so denormals survive and ties round to nearest even.
+        use super::strided::{FN_F16_DECODE, FN_F16_ENCODE};
+        return format!(
+            "{}{FN_F16_DECODE}{FN_F16_ENCODE}{}{}\
+             fn average_at(j: u32) -> u32 {{ return f16bits_u32(bitcast<u32>((ld_a(pu(1u) + j) + ld_b(pu(2u) + j)) * 0.5)); }}\n{}",
+            emit_binds(&[("A", "u32"), ("B", "u32")], &[("Y", "u32")]),
+            wgsl_packed_f16_load("ld_a", "A"),
+            wgsl_packed_f16_load("ld_b", "B"),
+            wgsl_packed_f16_word_main(256, "pu(0u)", "average_at"),
+        );
+    }
+    // Scale first only if adding might overflow. Equal minima survive on hardware with gradual F32 underflow.
+    wgsl_1d(
+        &[("A", "T"), ("B", "T")],
+        &[("Y", "T")],
+        "",
+        "pu(0u)",
+        "  let a = f32(A[pu(1u) + i]); let b = f32(B[pu(2u) + i]);\n\
+         \x20 let large = max(abs(a), abs(b)) > bitcast<f32>(0x7effffffu);\n\
+         \x20 let sum = select(a, a * 0.5, large) + select(b, b * 0.5, large);\n\
+         \x20 Y[i] = select(sum * 0.5, sum, large);\n",
+    )
+});
+static MOTION_FEEDBACK: KernelDef =
+    KernelDef::generated("motion_feedback", &[R, R, RW], |_| readout::shader());
+static LETTERBOX: KernelDef = KernelDef::generated("letterbox", &[R, R, RW], gen_letterbox);
+static DETECT: KernelDef = KernelDef::generated("detect", &[R, R, R, RW, R], |spec| {
+    format!(
+        "{}{}{}{}",
+        common_prelude(&detect_stats_prelude(spec)),
+        super::detect::CLASS_CHOICE,
+        include_str!("../shaders/detect.wgsl"),
+        detect_dfl_emit_wgsl(spec, "BOX"),
+    )
+});
+static U8_SCALE: KernelDef = KernelDef::generated("u8_to_float_scale", &[R, RW], gen_u8_scale);
+static RGB8_CHW_NORM: KernelDef = KernelDef::generated("rgb8_hwc_to_chw_norm", &[R, RW], gen_rgb8_chw_norm);
 
 fn gen_letterbox(spec: &Spec) -> String {
     let (y_ty, helper, limit, coords, pad_cond, pad_val, sample) = if spec.get_bool("VEC4") {
@@ -784,12 +785,16 @@ mod tests {
     use crate::pool::PoolStats;
 
     #[test]
-    fn vision_prefilter_letterbox_and_bias_guards() {
-        assert!(
-            prefilter_fits(1, 1) && prefilter_fits(4100, 4100) && (4101u64 * 4101 * 255) <= u32::MAX as u64
-        );
-        assert!(!prefilter_fits(4101, 4101) && !prefilter_fits(usize::MAX, 2));
+    fn prefilter_guard_counts_the_rounding_term() {
+        assert!(prefilter_fits(1, 1));
+        assert!(prefilter_fits(4100, 4100));
+        assert!((4101u64 * 4101 * 255) <= u32::MAX as u64);
+        assert!(!prefilter_fits(4101, 4101));
+        assert!(!prefilter_fits(usize::MAX, 2));
+    }
 
+    #[test]
+    fn two_pass_letterbox_falls_back_under_memory_pressure_and_limits() {
         const MB: u64 = 1024 * 1024;
         let check = |max_buf, max_bind, ded, live, cached| {
             let b = MemoryBudget::new(
@@ -808,43 +813,35 @@ mod tests {
             letterbox_two_pass_cells(&b, 2, 2, 2048, 2048, 2048, 2048)
         };
         assert_eq!(check(64 * MB, 32 * MB, Some(100 * MB), 0, 0), Some(2048 * 2048));
-        for (a, b, d, l, c) in [
-            (64, 32, Some(100), 92, 0),
-            (64, 32, Some(100), 50, 40),
-            (64, 8, None, 0, 0),
-            (8, 32, None, 0, 0),
-        ] {
-            assert_eq!(check(a * MB, b * MB, d.map(|v| v * MB), l * MB, c * MB), None);
+        assert_eq!(check(64 * MB, 32 * MB, Some(100 * MB), 92 * MB, 0), None);
+        assert_eq!(check(64 * MB, 32 * MB, Some(100 * MB), 50 * MB, 40 * MB), None);
+        assert_eq!(check(64 * MB, 8 * MB, None, 0, 0), None);
+        assert_eq!(check(8 * MB, 32 * MB, None, 0, 0), None);
+    }
+
+    #[test]
+    fn detect_candidates_rejects_reg_max_overflow_when_batch_zero() {
+        let Some(ctx) = crate::tests::ctx() else { return };
+        if ctx.caps().max_storage_buffers < 5 {
+            return;
         }
+        let (d, dt) = (ctx.alloc(16).unwrap(), super::DType::F32);
+        let r = d.raw();
+        let res =
+            super::detect_candidates_with_iou(&ctx, r, r, None, r, r, 0, 1, 1, usize::MAX, 0.25, 0.0, dt);
+        assert!(matches!(res, Err(super::GpuError::Limit(_))), "expected Limit error, got {res:?}");
+    }
+
+    #[test]
+    fn rgb8_chw_norm_bias_specialization_leaves_unbiased_wgsl_untouched() {
         for vec4 in [false, true] {
             let plain = super::gen_rgb8_chw_norm(&super::Spec::new().bool("VEC4", vec4));
             let bias_off =
                 super::gen_rgb8_chw_norm(&super::Spec::new().bool("VEC4", vec4).bool("BIAS", false));
             let bias_on = super::gen_rgb8_chw_norm(&super::Spec::new().bool("VEC4", vec4).bool("BIAS", true));
-            assert!(plain == bias_off && !plain.contains("pf(5u)") && !plain.contains("bias"));
+            assert_eq!(plain, bias_off);
+            assert!(!plain.contains("pf(5u)") && !plain.contains("bias"));
             assert!(bias_on.contains("let bias = pf(5u);") && bias_on.contains("* scale + bias"));
-        }
-        if let Some(ctx) = crate::tests::ctx()
-            && ctx.caps().max_storage_buffers >= 5
-        {
-            let d = ctx.alloc(16).unwrap();
-            let r = d.raw();
-            let res = super::detect_candidates_with_iou(
-                &ctx,
-                r,
-                r,
-                None,
-                r,
-                r,
-                0,
-                1,
-                1,
-                usize::MAX,
-                0.25,
-                0.0,
-                super::DType::F32,
-            );
-            assert!(matches!(res, Err(super::GpuError::Limit(_))), "expected Limit error, got {res:?}");
         }
     }
 }

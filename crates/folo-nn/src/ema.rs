@@ -672,30 +672,28 @@ mod tests {
 
     #[test]
     fn ema_special_ieee_and_pc_pema_contract() {
-        let (se, sm) = (
-            [
-                0.0f32,
-                -0.0,
-                f32::MIN_POSITIVE / 8.0,
-                -f32::MIN_POSITIVE / 4.0,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                1.0,
-                -1.0,
-                0.0,
-            ],
-            [
-                -0.0f32,
-                0.0,
-                f32::MIN_POSITIVE / 16.0,
-                f32::MIN_POSITIVE / 2.0,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                -0.0,
-                0.0,
-                -0.0,
-            ],
-        );
+        let se = [
+            0.0f32,
+            -0.0,
+            f32::MIN_POSITIVE / 8.0,
+            -f32::MIN_POSITIVE / 4.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0,
+            -1.0,
+            0.0,
+        ];
+        let sm = [
+            -0.0f32,
+            0.0,
+            f32::MIN_POSITIVE / 16.0,
+            f32::MIN_POSITIVE / 2.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            -0.0,
+        ];
         let (mut a, mut b) = (se.to_vec(), se.to_vec());
         a.iter_mut().zip(&sm).for_each(|(e, &m)| *e = *e * 0.5 + m * 0.5);
         axpby_slice(&mut b, &sm, 0.5, 0.5);

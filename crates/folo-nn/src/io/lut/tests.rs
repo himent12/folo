@@ -13,28 +13,50 @@ use crate::io::{
 use crate::test_device::{DEV, device, in_threads};
 use crate::{Module, TensorKind};
 
-/// Defines compact LUT1 test helpers.
-macro_rules! lut_helpers {
-    ($($(#[$m:meta])* fn $name:ident($($arg:tt)*) -> $ret:ty $body:block)*) => { $($(#[$m])* fn $name($($arg)*) -> $ret $body)* };
+fn meta() -> Metadata {
+    let mut m = Metadata::new(FileKind::Weights, ModelConfig::new("n", 1).unwrap(), vec!["ball".into()], 640)
+        .unwrap();
+    (m.fused, m.dtype) = (true, FloatDType::F16);
+    m
 }
-
-lut_helpers! {
-    fn meta() -> Metadata {
-        let mut m = Metadata::new(FileKind::Weights, ModelConfig::new("n", 1).unwrap(), vec!["ball".into()], 640).unwrap();
-        (m.fused, m.dtype) = (true, FloatDType::F16);
-        m
-    }
-    fn header() -> BTreeMap<String, String> { let mut h = meta().to_map(); h.insert(MARKER.into(), "lut1".into()); h }
-    fn init_header() -> BTreeMap<String, String> { let mut h = header(); h.remove("folo.fused"); h.insert(MARKER.into(), "lut1-init".into()); h }
-    fn write_raw(h: &BTreeMap<String, String>, entries: &[(String, Tensor)]) -> Vec<u8> { let mut buf = Vec::new(); io::safetensors::write(&mut buf, Some(h), entries).unwrap(); buf }
-    fn u8_t(data: Vec<u8>) -> Tensor { let n = data.len(); Tensor::from_vec(data, [n]).unwrap() }
-    fn bytes(h: BTreeMap<String, String>, name: &str, data: Vec<u8>) -> Vec<u8> {
-        write_raw(&h, &[("layer.bias".into(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()), (name.into(), u8_t(data))])
-    }
-    fn bits_of(t: &Tensor) -> Vec<u32> { t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect() }
-    fn load(data: Vec<u8>) -> Result<ModelFile> { ModelFile::from_bytes(bytes(header(), "layer.weight", data)) }
-    fn target_w(weight: Tensor) -> Net { Net(vec![("layer.bias".into(), Tensor::zeros([2])), ("layer.weight".into(), weight)]) }
-    fn scalar(table: Table, data: &[u8]) -> Result<Vec<u32>> { let mut bits = Vec::new(); table.visit(data, |v| bits.push(v.to_f32().to_bits()))?; Ok(bits) }
+fn header() -> BTreeMap<String, String> {
+    let mut h = meta().to_map();
+    h.insert(MARKER.into(), "lut1".into());
+    h
+}
+fn init_header() -> BTreeMap<String, String> {
+    let mut h = header();
+    h.remove("folo.fused");
+    h.insert(MARKER.into(), "lut1-init".into());
+    h
+}
+fn write_raw(h: &BTreeMap<String, String>, entries: &[(String, Tensor)]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    io::safetensors::write(&mut buf, Some(h), entries).unwrap();
+    buf
+}
+fn u8_t(data: Vec<u8>) -> Tensor {
+    let n = data.len();
+    Tensor::from_vec(data, [n]).unwrap()
+}
+fn bytes(h: BTreeMap<String, String>, name: &str, data: Vec<u8>) -> Vec<u8> {
+    write_raw(
+        &h,
+        &[
+            ("layer.bias".into(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()),
+            (name.into(), u8_t(data)),
+        ],
+    )
+}
+crate::short_fns! {
+    fn bits_of(t: &Tensor) -> Vec<u32> => t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+    fn load(data: Vec<u8>) -> Result<ModelFile> => ModelFile::from_bytes(bytes(header(), "layer.weight", data));
+    fn target_w(weight: Tensor) -> Net => Net(vec![("layer.bias".into(), Tensor::zeros([2])), ("layer.weight".into(), weight)]);
+}
+fn scalar(table: Table, data: &[u8]) -> Result<Vec<u32>> {
+    let mut bits = Vec::new();
+    table.visit(data, |v| bits.push(v.to_f32().to_bits()))?;
+    Ok(bits)
 }
 
 struct Net(Vec<(String, Tensor)>);

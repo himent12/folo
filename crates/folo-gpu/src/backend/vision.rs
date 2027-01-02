@@ -26,54 +26,126 @@ use crate::profile;
 static STORAGE_PREFLIGHT_CAP: AtomicU64 = AtomicU64::new(0);
 static STORAGE_SLOTS_CAP: AtomicU32 = AtomicU32::new(0);
 
-/// Generates concise storage-limit and vision backend wrappers while preserving doc comments.
-macro_rules! vision_backend_fns {
-    ($($tt:tt)*) => { $($tt)* };
+/// Test-only override capping [`effective_storage_limit`] (pass `None` to clear). Returns the previous cap.
+#[doc(hidden)]
+pub fn set_storage_preflight_cap(cap: Option<u64>) -> Option<u64> {
+    let prev = STORAGE_PREFLIGHT_CAP.swap(cap.unwrap_or(0), Ordering::Relaxed);
+    (prev > 0).then_some(prev)
 }
-
-vision_backend_fns! {
-    /// Test-only override capping [`effective_storage_limit`] (pass `None` to clear). Returns the previous cap.
-    #[doc(hidden)] pub fn set_storage_preflight_cap(cap: Option<u64>) -> Option<u64> { let prev = STORAGE_PREFLIGHT_CAP.swap(cap.unwrap_or(0), Ordering::Relaxed); (prev > 0).then_some(prev) }
-    /// Test-only override capping [`effective_storage_slots`] (pass `None` to clear). Returns the previous cap.
-    #[doc(hidden)] pub fn set_storage_slots_cap(cap: Option<u32>) -> Option<u32> { let prev = STORAGE_SLOTS_CAP.swap(cap.unwrap_or(0), Ordering::Relaxed); (prev > 0).then_some(prev) }
-    /// Effective per-stage storage-buffer binding count for `ctx` (honoring any test slots cap).
-    pub(crate) fn ctx_storage_slots(ctx: &GpuContext) -> u32 { let (hw, cap) = (ctx.caps().max_storage_buffers, STORAGE_SLOTS_CAP.load(Ordering::Relaxed)); if cap > 0 { hw.min(cap) } else { hw } }
-    /// Effective per-stage storage-buffer binding count for a `folo-gpu` device (`None` on CPU / unknown device).
-    pub fn effective_storage_slots(dev: folo_core::Device) -> Option<u32> { super::context_for(dev).map(|ctx| ctx_storage_slots(&ctx)) }
-    /// Effective single-storage-buffer byte ceiling for `ctx` (honoring any test preflight cap).
-    pub(crate) fn ctx_storage_limit(ctx: &GpuContext) -> u64 { let (hw, cap) = (ctx.caps().max_buffer_size.min(ctx.caps().max_storage_buffer_binding_size), STORAGE_PREFLIGHT_CAP.load(Ordering::Relaxed)); if cap > 0 { hw.min(cap) } else { hw } }
-    /// Effective single-storage-buffer byte ceiling for a `folo-gpu` device (`None` on CPU / unknown device).
-    pub fn effective_storage_limit(dev: folo_core::Device) -> Option<u64> { super::context_for(dev).map(|ctx| ctx_storage_limit(&ctx)) }
-    /// Checks whether a storage buffer of `bytes` fits within `limit` after pool size-class rounding.
-    pub fn storage_fits_limit(limit: u64, bytes: u64) -> bool { crate::memory_budget::aligned_within_limit(bytes.max(4), limit).is_some() }
-    /// Checks whether a storage buffer of `bytes` fits within `ctx`'s per-buffer and storage-binding limits.
-    pub(super) fn storage_fits(ctx: &GpuContext, bytes: u64) -> bool { storage_fits_limit(ctx_storage_limit(ctx), bytes) }
-    /// Clamp and smooth GPU predictions `[B, 3, H, W]` using local contrast. Pull
-    /// colors toward the nearest RGB sample in the last frame of `[B, 3 * L, H, W]`
-    /// with motion-dependent strength. F32 and F16 storage, F32 arithmetic.
-    /// This inference-only operation rejects differentiable inputs while recording gradients.
-    pub fn color_feedback(raw: &folo_core::Tensor, history: &folo_core::Tensor) -> Result<folo_core::Tensor> { rgb_feedback::<false>(raw, history) }
-    /// Apply the learned temporal correction to RGB predictions on the GPU.
-    /// Uses the last two frames of NCHW history, repeating the latest when L = 1.
-    /// This inference-only kernel accepts F32 and F16 storage with F32 arithmetic.
-    pub fn motion_feedback(raw: &folo_core::Tensor, history: &folo_core::Tensor) -> Result<folo_core::Tensor> { rgb_feedback::<true>(raw, history) }
-    fn adagn_film_buf<'a>(prepared: &'a Option<(OwnedDense, usize, usize)>, tensor: Option<&Tensor>) -> Option<AdagnFilmBuf<'a>> { prepared.as_ref().zip(tensor).map(|((b, offset, row_stride), t)| AdagnFilmBuf { buf: b.raw(), dtype: kdt(t.dtype()), offset: *offset, row_stride: *row_stride }) }
-    fn check_detect_decode_params(op: &'static str, p: &DetectDecode) -> Result<()> { if p.reg_max == 0 || p.num_classes == 0 { Err(Error::InvalidArgument { op, msg: format!("reg_max and num_classes must be non-zero ({p:?})") }) } else { Ok(()) } }
-    fn check_detect_head_dtypes(op: &'static str, box_dt: CoreDType, cls_dt: CoreDType, anchors_dt: CoreDType, iou_dt: Option<CoreDType>) -> Result<()> { check_dtype_eq(op, box_dt, cls_dt)?; check_dtype_eq(op, CoreDType::F32, anchors_dt)?; if let Some(dt) = iou_dt { check_dtype_eq(op, box_dt, dt)?; } Ok(()) }
-    fn validate_detect_head_shapes(op: &'static str, box_shape: &Shape, cls_shape: &Shape, iou_shape: Option<&Shape>, anchors_shape: &Shape, p: &DetectDecode) -> Result<(usize, usize, usize)> {
-        let inv = |msg: String| Error::InvalidShape { op, shape: box_shape.clone(), msg };
-        let box_ch = p.reg_max.checked_mul(4).ok_or_else(|| inv(format!("4 * reg_max overflows ({p:?})")))?;
-        let [b, r, a] = *box_shape.dims() else { return Err(inv("expected [B, 4 * reg_max, A]".into())) };
-        if a == 0 || r != box_ch { return Err(inv(format!("expected [{b}, {box_ch}, A] with A > 0"))); }
-        check_shape_eq(op, &[b, p.num_classes, a], cls_shape)?;
-        check_shape_eq(op, &[3, a], anchors_shape)?;
-        if let Some(iou) = iou_shape { check_shape_eq(op, &[b, 1, a], iou)?; }
-        Ok((b, a, box_ch))
+/// Test-only override capping [`effective_storage_slots`] (pass `None` to clear). Returns the previous cap.
+#[doc(hidden)]
+pub fn set_storage_slots_cap(cap: Option<u32>) -> Option<u32> {
+    let prev = STORAGE_SLOTS_CAP.swap(cap.unwrap_or(0), Ordering::Relaxed);
+    (prev > 0).then_some(prev)
+}
+/// Effective per-stage storage-buffer binding count for `ctx` (honoring any test slots cap).
+pub(crate) fn ctx_storage_slots(ctx: &GpuContext) -> u32 {
+    let (hw, cap) = (ctx.caps().max_storage_buffers, STORAGE_SLOTS_CAP.load(Ordering::Relaxed));
+    if cap > 0 { hw.min(cap) } else { hw }
+}
+/// Effective per-stage storage-buffer binding count for a `folo-gpu` device (`None` on CPU / unknown device).
+pub fn effective_storage_slots(dev: folo_core::Device) -> Option<u32> {
+    super::context_for(dev).map(|ctx| ctx_storage_slots(&ctx))
+}
+/// Effective single-storage-buffer byte ceiling for `ctx` (honoring any test preflight cap).
+pub(crate) fn ctx_storage_limit(ctx: &GpuContext) -> u64 {
+    let (hw, cap) = (
+        ctx.caps().max_buffer_size.min(ctx.caps().max_storage_buffer_binding_size),
+        STORAGE_PREFLIGHT_CAP.load(Ordering::Relaxed),
+    );
+    if cap > 0 { hw.min(cap) } else { hw }
+}
+/// Effective single-storage-buffer byte ceiling for a `folo-gpu` device (`None` on CPU / unknown device).
+pub fn effective_storage_limit(dev: folo_core::Device) -> Option<u64> {
+    super::context_for(dev).map(|ctx| ctx_storage_limit(&ctx))
+}
+/// Checks whether a storage buffer of `bytes` fits within `limit` after pool size-class rounding.
+pub fn storage_fits_limit(limit: u64, bytes: u64) -> bool {
+    crate::memory_budget::aligned_within_limit(bytes.max(4), limit).is_some()
+}
+/// Checks whether a storage buffer of `bytes` fits within `ctx`'s per-buffer and storage-binding limits.
+pub(super) fn storage_fits(ctx: &GpuContext, bytes: u64) -> bool {
+    storage_fits_limit(ctx_storage_limit(ctx), bytes)
+}
+/// Clamp and smooth GPU predictions `[B, 3, H, W]` using local contrast. Pull
+/// colors toward the nearest RGB sample in the last frame of `[B, 3 * L, H, W]`
+/// with motion-dependent strength. F32 and F16 storage, F32 arithmetic.
+/// This inference-only operation rejects differentiable inputs while recording gradients.
+pub fn color_feedback(raw: &folo_core::Tensor, history: &folo_core::Tensor) -> Result<folo_core::Tensor> {
+    rgb_feedback::<false>(raw, history)
+}
+/// Apply the learned temporal correction to RGB predictions on the GPU.
+/// Uses the last two frames of NCHW history, repeating the latest when L = 1.
+/// This inference-only kernel accepts F32 and F16 storage with F32 arithmetic.
+pub fn motion_feedback(raw: &folo_core::Tensor, history: &folo_core::Tensor) -> Result<folo_core::Tensor> {
+    rgb_feedback::<true>(raw, history)
+}
+fn adagn_film_buf<'a>(
+    prepared: &'a Option<(OwnedDense, usize, usize)>,
+    tensor: Option<&Tensor>,
+) -> Option<AdagnFilmBuf<'a>> {
+    prepared.as_ref().zip(tensor).map(|((b, offset, row_stride), t)| AdagnFilmBuf {
+        buf: b.raw(),
+        dtype: kdt(t.dtype()),
+        offset: *offset,
+        row_stride: *row_stride,
+    })
+}
+fn check_detect_decode_params(op: &'static str, p: &DetectDecode) -> Result<()> {
+    if p.reg_max == 0 || p.num_classes == 0 {
+        Err(Error::InvalidArgument { op, msg: format!("reg_max and num_classes must be non-zero ({p:?})") })
+    } else {
+        Ok(())
     }
-    fn checked_detect_max_in(op: &'static str, box_shape: &Shape, b: usize, a: usize, num_classes: usize, box_ch: usize) -> Result<usize> {
-        let inv = |msg: &str| Error::InvalidShape { op, shape: box_shape.clone(), msg: msg.into() };
-        b.checked_mul(a).ok_or_else(|| inv("batch * anchors overflows"))?.checked_mul(num_classes.max(box_ch)).ok_or_else(|| inv("head input size overflows"))
+}
+fn check_detect_head_dtypes(
+    op: &'static str,
+    box_dt: CoreDType,
+    cls_dt: CoreDType,
+    anchors_dt: CoreDType,
+    iou_dt: Option<CoreDType>,
+) -> Result<()> {
+    check_dtype_eq(op, box_dt, cls_dt)?;
+    check_dtype_eq(op, CoreDType::F32, anchors_dt)?;
+    if let Some(dt) = iou_dt {
+        check_dtype_eq(op, box_dt, dt)?;
     }
+    Ok(())
+}
+fn validate_detect_head_shapes(
+    op: &'static str,
+    box_shape: &Shape,
+    cls_shape: &Shape,
+    iou_shape: Option<&Shape>,
+    anchors_shape: &Shape,
+    p: &DetectDecode,
+) -> Result<(usize, usize, usize)> {
+    let inv = |msg: String| Error::InvalidShape { op, shape: box_shape.clone(), msg };
+    let box_ch = p.reg_max.checked_mul(4).ok_or_else(|| inv(format!("4 * reg_max overflows ({p:?})")))?;
+    let [b, r, a] = *box_shape.dims() else { return Err(inv("expected [B, 4 * reg_max, A]".into())) };
+    if a == 0 || r != box_ch {
+        return Err(inv(format!("expected [{b}, {box_ch}, A] with A > 0")));
+    }
+    check_shape_eq(op, &[b, p.num_classes, a], cls_shape)?;
+    check_shape_eq(op, &[3, a], anchors_shape)?;
+    if let Some(iou) = iou_shape {
+        check_shape_eq(op, &[b, 1, a], iou)?;
+    }
+    Ok((b, a, box_ch))
+}
+fn checked_detect_max_in(
+    op: &'static str,
+    box_shape: &Shape,
+    b: usize,
+    a: usize,
+    num_classes: usize,
+    box_ch: usize,
+) -> Result<usize> {
+    let inv = |msg: &str| Error::InvalidShape { op, shape: box_shape.clone(), msg: msg.into() };
+    b.checked_mul(a)
+        .ok_or_else(|| inv("batch * anchors overflows"))?
+        .checked_mul(num_classes.max(box_ch))
+        .ok_or_else(|| inv("head input size overflows"))
 }
 
 /// Fused single-dispatch 3-stage `5×5` stride-1 pad-2 max-pool-and-concat for SPPF blocks:

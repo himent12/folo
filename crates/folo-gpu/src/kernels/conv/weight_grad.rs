@@ -11,8 +11,8 @@ use crate::error::Result;
 use crate::kernels::gemm::{
     self, BatchStrides, GEMM, GemmDesc, TileConfig, base_spec, gemm_params, grid_mn, matmul_spec,
 };
-use crate::kernels::{WGSL_MAIN_64, check_buf, coop, emit_binds, kernel_defs, prod};
-use crate::pipeline::{Access, Kernel, Params, Spec};
+use crate::kernels::{WGSL_MAIN_64, check_buf, coop, emit_binds, prod};
+use crate::pipeline::{Access, Kernel, KernelDef, Params, Spec};
 
 fn gen_wgrad_reduce(spec: &Spec) -> String {
     let head = emit_binds(&[("PART", "vec4<f32>")], &[("GW", "vec4<T>")]);
@@ -59,7 +59,8 @@ fn gen_wgrad_reduce(spec: &Spec) -> String {
     )
 }
 
-kernel_defs!(pub(super) WGRAD_REDUCE = "conv2d_wgrad_reduce", &[Access::Read, Access::ReadWrite], gen_wgrad_reduce;);
+pub(super) static WGRAD_REDUCE: KernelDef =
+    KernelDef::generated("conv2d_wgrad_reduce", &[Access::Read, Access::ReadWrite], gen_wgrad_reduce);
 
 pub(crate) fn finish_wgrad(
     ctx: &GpuContext,
@@ -568,10 +569,8 @@ pub fn conv2d_backward_weight_as(
             .then(|| ctx.alloc(DType::F32.bytes(prod(&[chunks, wn])?)))
             .transpose()?;
         let k = ctx.kernel(&DEPTHWISE_GRAD, spec)?;
-        let p = crate::kernels::push_uz(
-            Params::new(),
-            &[d.c_out, chunks, ps, np_u, per_image, per_row, d.h, d.w, ow],
-        )?;
+        let p = [d.c_out, chunks, ps, np_u, per_image, per_row, d.h, d.w, ow];
+        let p = crate::kernels::push_uz(Params::new(), &p)?;
         ctx.dispatch(
             &k,
             &[grad, x, tmp.as_ref().map_or(gw, |t| t.raw())],
@@ -640,15 +639,20 @@ mod tests {
                         ("wide 1x1", pick_config_pointwise_wgrad(limit, (n, m), plane), (n, m)),
                     ] {
                         assert!(
-                            cfg.valid() && cfg.workgroup_bytes() <= limit && gemm::covers(cfg, m, n),
+                            cfg.valid() && cfg.workgroup_bytes() <= limit,
                             "{limit}: {name} {m}x{n} {cfg:?}"
                         );
+                        assert!(gemm::covers(cfg, m, n), "{limit}: {name} {m}x{n} {cfg:?}");
                     }
                 }
             }
         }
+        // Planes a deep tile would not fit in stay on the per-image path.
         assert_eq!(pick_config_pointwise_wgrad(49152, (256, 256), 25).bk, 16);
+    }
 
+    #[test]
+    fn wgrad_reduce_generates_flat_subgroup_and_portable_variants() {
         let flat = gen_wgrad_reduce(&Spec::new().bool("FLAT", true));
         assert!(
             flat.contains("@workgroup_size(64)")
@@ -661,16 +665,10 @@ mod tests {
                 && sg.contains("@builtin(subgroup_id)")
                 && sg.contains("@builtin(subgroup_invocation_id)")
         );
-        assert!(
-            sg.matches("workgroupBarrier()").count() == 1
-                && sg.contains("subgroupShuffleDown")
-                && !sg.contains("select(")
-        );
+        assert_eq!(sg.matches("workgroupBarrier()").count(), 1);
+        assert!(sg.contains("subgroupShuffleDown") && !sg.contains("select("));
         let portable = gen_wgrad_reduce(&Spec::new().bool("FLAT", false).subgroups(false));
-        assert!(
-            portable.contains("@workgroup_size(8, 32)")
-                && !portable.contains("subgroupShuffleDown")
-                && portable.matches("workgroupBarrier()").count() == 5
-        );
+        assert!(portable.contains("@workgroup_size(8, 32)") && !portable.contains("subgroupShuffleDown"));
+        assert_eq!(portable.matches("workgroupBarrier()").count(), 5);
     }
 }

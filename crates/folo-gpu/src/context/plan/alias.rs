@@ -108,19 +108,18 @@ mod tests {
     }
 
     #[test]
-    fn alias_empty_chain_skips_and_oldest_slot_preference() {
+    fn alias_empty_and_sequential_chain_uses_two_slots() {
         let (slot_of, slots) = alias_internal_intervals(&[]);
         assert!(slot_of.is_empty() && slots.is_empty());
-
         let chain: Vec<_> = (0..10).map(|i| iv(1024, RW, i, i + 1)).collect();
         let (slot_of, slots) = alias_internal_intervals(&chain);
         verify_slot_invariants(&chain, &slot_of, &slots);
-        assert!(
-            slots.len() == 2
-                && (0..9).all(|i| slot_of[i] != slot_of[i + 1])
-                && (0..8).all(|i| slot_of[i] == slot_of[i + 2])
-        );
+        assert_eq!(slots.len(), 2);
+        assert!((0..9).all(|i| slot_of[i] != slot_of[i + 1]) && (0..8).all(|i| slot_of[i] == slot_of[i + 2]));
+    }
 
+    #[test]
+    fn alias_preserves_skip_connections_same_op_and_distinct_buckets() {
         let intervals = vec![
             iv(1024, RW, 0, 10),
             iv(1024, RW, 1, 2),
@@ -136,16 +135,16 @@ mod tests {
         verify_slot_invariants(&intervals, &slot_of, &slots);
         assert!((1..7).all(|i| slot_of[0] != slot_of[i]));
         assert!(slot_of[4] != slot_of[5] && slot_of[4] != slot_of[6] && slot_of[5] != slot_of[6]);
-        assert!(
-            slots[slot_of[7]].size == 2048
-                && slots[slot_of[7]].members.len() >= 2
-                && slots[slot_of[8]].members == [8]
-        );
+        assert!(slots[slot_of[7]].size == 2048 && slots[slot_of[7]].members.len() >= 2);
+        assert_eq!(slots[slot_of[8]].members, vec![8]);
         assert_eq!((slots.len(), slots.iter().map(|s| s.size).sum::<u64>()), (5, 2048 + 4 * 1024));
+    }
 
-        let unsorted = vec![iv(512, RW, 5, 6), iv(512, RW, 0, 3), iv(512, RW, 0, 1)];
-        let (slot_of, slots) = alias_internal_intervals(&unsorted);
-        verify_slot_invariants(&unsorted, &slot_of, &slots);
+    #[test]
+    fn alias_prefers_oldest_dead_slot_and_handles_unsorted_inputs() {
+        let intervals = vec![iv(512, RW, 5, 6), iv(512, RW, 0, 3), iv(512, RW, 0, 1)];
+        let (slot_of, slots) = alias_internal_intervals(&intervals);
+        verify_slot_invariants(&intervals, &slot_of, &slots);
         assert!(slots.len() == 2 && slot_of[0] == slot_of[2] && slot_of[0] != slot_of[1]);
     }
 

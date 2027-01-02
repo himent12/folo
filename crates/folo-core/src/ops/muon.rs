@@ -62,47 +62,92 @@ pub struct MuonSettings {
     pub cautious: bool,
 }
 
-/// Defines compact [`MuonSettings`] and Muon step methods while preserving doc comments.
-macro_rules! muon_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
 impl MuonSettings {
-    muon_fns! {
-        fn base(momentum: f32, nesterov: bool, steps: usize, schatten4: bool, cs9: bool, eps: f32, lr: f32) -> Self {
-            MuonSettings { momentum, nesterov, steps, schatten4, cs9, eps, lr, step_coeffs: [(0.0, 0.0, 0.0); MAX_MUON_STEPS], cs9_coeffs: [(0.0, 0.0, 0.0, 0.0, 0.0); MAX_MUON_STEPS], normuon_beta2: None, normuon_eps: DEFAULT_NORMUON_EPS, cautious: false }
+    fn base(
+        momentum: f32,
+        nesterov: bool,
+        steps: usize,
+        schatten4: bool,
+        cs9: bool,
+        eps: f32,
+        lr: f32,
+    ) -> Self {
+        MuonSettings {
+            momentum,
+            nesterov,
+            steps,
+            schatten4,
+            cs9,
+            eps,
+            lr,
+            step_coeffs: [(0.0, 0.0, 0.0); MAX_MUON_STEPS],
+            cs9_coeffs: [(0.0, 0.0, 0.0, 0.0, 0.0); MAX_MUON_STEPS],
+            normuon_beta2: None,
+            normuon_eps: DEFAULT_NORMUON_EPS,
+            cautious: false,
         }
-        /// Enable NorMuon neuron-wise second-moment normalisation with EMA decay `beta2` and stability `eps`.
-        pub fn with_normuon(mut self, beta2: f32, eps: f32) -> Self { self.normuon_beta2 = Some(beta2); self.normuon_eps = eps; self }
-        /// Enable or disable Cautious sign-agreement update masking.
-        pub fn with_cautious(mut self, cautious: bool) -> Self { self.cautious = cautious; self }
-        /// Per-step odd-quintic schedule (`len <= MAX_MUON_STEPS`) with optional step-0 Schatten-4 rescaling.
-        pub fn from_schedule(momentum: f32, nesterov: bool, schedule: &[(f32, f32, f32)], schatten4: bool, eps: f32, lr: f32) -> Self {
-            let mut s = Self::base(momentum, nesterov, schedule.len(), schatten4, false, eps, lr);
-            let n = schedule.len().min(MAX_MUON_STEPS);
-            s.step_coeffs[..n].copy_from_slice(&schedule[..n]);
-            s
-        }
-        /// Per-step Completed-Square degree-9 schedule (`Polar3-CS9` + step-0 Schatten-8 rescaling).
-        pub fn from_cs9(momentum: f32, nesterov: bool, schedule: &[(f32, f32, f32, f32, f32)], eps: f32, lr: f32) -> Self {
-            let mut s = Self::base(momentum, nesterov, schedule.len(), true, true, eps, lr);
-            let n = schedule.len().min(MAX_MUON_STEPS);
-            s.cs9_coeffs[..n].copy_from_slice(&schedule[..n]);
-            s
-        }
+    }
+    /// Enable NorMuon neuron-wise second-moment normalisation with EMA decay `beta2` and stability `eps`.
+    pub fn with_normuon(mut self, beta2: f32, eps: f32) -> Self {
+        self.normuon_beta2 = Some(beta2);
+        self.normuon_eps = eps;
+        self
+    }
+    /// Enable or disable Cautious sign-agreement update masking.
+    pub fn with_cautious(mut self, cautious: bool) -> Self {
+        self.cautious = cautious;
+        self
+    }
+    /// Per-step odd-quintic schedule (`len <= MAX_MUON_STEPS`) with optional step-0 Schatten-4 rescaling.
+    pub fn from_schedule(
+        momentum: f32,
+        nesterov: bool,
+        schedule: &[(f32, f32, f32)],
+        schatten4: bool,
+        eps: f32,
+        lr: f32,
+    ) -> Self {
+        let mut s = Self::base(momentum, nesterov, schedule.len(), schatten4, false, eps, lr);
+        let n = schedule.len().min(MAX_MUON_STEPS);
+        s.step_coeffs[..n].copy_from_slice(&schedule[..n]);
+        s
+    }
+    /// Per-step Completed-Square degree-9 schedule (`Polar3-CS9` + step-0 Schatten-8 rescaling).
+    pub fn from_cs9(
+        momentum: f32,
+        nesterov: bool,
+        schedule: &[(f32, f32, f32, f32, f32)],
+        eps: f32,
+        lr: f32,
+    ) -> Self {
+        let mut s = Self::base(momentum, nesterov, schedule.len(), true, true, eps, lr);
+        let n = schedule.len().min(MAX_MUON_STEPS);
+        s.cs9_coeffs[..n].copy_from_slice(&schedule[..n]);
+        s
     }
 }
 
 impl Tensor {
-    muon_fns! {
-        /// Fused MuSGD Muon update over matrix-shaped parameters; `Ok(false)` if unsupported or ineligible.
-        pub fn muon_step_many_(params: &[&Tensor], momenta: &[&Tensor], grads: &[&Tensor], scales: &[f32], settings: &MuonSettings) -> Result<bool> {
-            Self::muon_step_many_geo_(params, momenta, grads, scales, &vec![false; params.len()], settings)
-        }
-        /// Extended [`Tensor::muon_step_many_`] with per-parameter `depthwise` flags (`Conv-GeoMuon`).
-        pub fn muon_step_many_geo_(params: &[&Tensor], momenta: &[&Tensor], grads: &[&Tensor], scales: &[f32], depthwise: &[bool], settings: &MuonSettings) -> Result<bool> {
-            Self::muon_step_many_ext_(params, momenta, grads, None, scales, None, depthwise, settings)
-        }
+    /// Fused MuSGD Muon update over matrix-shaped parameters; `Ok(false)` if unsupported or ineligible.
+    pub fn muon_step_many_(
+        params: &[&Tensor],
+        momenta: &[&Tensor],
+        grads: &[&Tensor],
+        scales: &[f32],
+        settings: &MuonSettings,
+    ) -> Result<bool> {
+        Self::muon_step_many_geo_(params, momenta, grads, scales, &vec![false; params.len()], settings)
+    }
+    /// Extended [`Tensor::muon_step_many_`] with per-parameter `depthwise` flags (`Conv-GeoMuon`).
+    pub fn muon_step_many_geo_(
+        params: &[&Tensor],
+        momenta: &[&Tensor],
+        grads: &[&Tensor],
+        scales: &[f32],
+        depthwise: &[bool],
+        settings: &MuonSettings,
+    ) -> Result<bool> {
+        Self::muon_step_many_ext_(params, momenta, grads, None, scales, None, depthwise, settings)
     }
 
     /// Extended [`Tensor::muon_step_many_geo_`] with optional NorMuon per-row EMA buffers (`normuon_vs`)

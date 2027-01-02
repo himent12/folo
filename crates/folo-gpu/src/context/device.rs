@@ -55,17 +55,6 @@ pub struct AdapterSummary {
     pub subgroup_size: (u32, u32),
 }
 
-/// Generates concise adapter-selection and context-constructor methods while preserving doc comments.
-macro_rules! device_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
-/// Generates concise async context-constructor methods while preserving doc comments.
-macro_rules! device_async_fns {
-    ($( $(#[$m:meta])* $vis:vis async fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis async fn $name ($($args)*) -> $ret { $($body)* } )*
-    };
-}
 impl AdapterSummary {
     fn new(index: usize, adapter: &wgpu::Adapter) -> Self {
         let (i, l) = (adapter.get_info(), adapter.limits());
@@ -89,14 +78,23 @@ impl AdapterSummary {
         }
     }
 
-    device_fns! {
-        /// Whether the adapter draws on the CPU, like llvmpipe and WARP. FOLO runs on it, but usually much slower than with its
-        /// own CPU kernels.
-        pub fn is_software(&self) -> bool { self.device_type == "Cpu" }
-        /// The rule of [`crate::auto_may_use`], where `asked` gives [`GpuOptions::adapter`]. Only a software adapter needs it.
-        pub(crate) fn suits_auto(&self, asked: impl FnOnce() -> Option<String>) -> bool { !self.is_software() || asked().is_some() }
-        /// The text of [`crate::software_note`].
-        pub(crate) fn software_note(&self, device: folo_core::Device, asked: impl FnOnce() -> Option<String>) -> Option<String> { (!self.suits_auto(asked)).then(|| format!("{device} runs on {}, a software adapter; the CPU is usually faster", self.name)) }
+    /// Whether the adapter draws on the CPU, like llvmpipe and WARP. FOLO runs on it, but usually much slower than with its
+    /// own CPU kernels.
+    pub fn is_software(&self) -> bool {
+        self.device_type == "Cpu"
+    }
+    /// The rule of [`crate::auto_may_use`], where `asked` gives [`GpuOptions::adapter`]. Only a software adapter needs it.
+    pub(crate) fn suits_auto(&self, asked: impl FnOnce() -> Option<String>) -> bool {
+        !self.is_software() || asked().is_some()
+    }
+    /// The text of [`crate::software_note`].
+    pub(crate) fn software_note(
+        &self,
+        device: folo_core::Device,
+        asked: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        (!self.suits_auto(asked))
+            .then(|| format!("{device} runs on {}, a software adapter; the CPU is usually faster", self.name))
     }
 }
 
@@ -150,23 +148,42 @@ impl std::fmt::Display for AdapterSummary {
     }
 }
 
-device_fns! {
-    fn instance(backends: wgpu::Backends) -> wgpu::Instance { let mut desc = wgpu::InstanceDescriptor::new_without_display_handle(); desc.backends = backends; desc.flags = desc.flags.with_env(); wgpu::Instance::new(desc) }
-    fn default_backends() -> wgpu::Backends { wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12 | wgpu::Backends::BROWSER_WEBGPU }
-    /// The index of the adapter that [`GpuOptions::adapter`] asks for, if there is one: an index, else the best whose name
-    /// contains it. Without it, the best of all, so a software adapter only when there is no other.
-    fn pick(adapters: &[Candidate], options: &GpuOptions) -> Option<usize> {
-        let (score, all) = (|i: &usize| adapter_score(&adapters[*i], options.power_preference), 0..adapters.len());
-        let Some(filter) = &options.adapter else { return all.max_by_key(|i| (score(i), std::cmp::Reverse(*i))); };
-        if let Ok(i) = filter.parse::<usize>() { return all.contains(&i).then_some(i); }
-        let name = filter.to_ascii_lowercase();
-        all.filter(|&i| adapters[i].0.to_ascii_lowercase().contains(&name)).max_by_key(score)
+fn instance(backends: wgpu::Backends) -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    desc.flags = desc.flags.with_env();
+    wgpu::Instance::new(desc)
+}
+fn default_backends() -> wgpu::Backends {
+    wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12 | wgpu::Backends::BROWSER_WEBGPU
+}
+/// The index of the adapter that [`GpuOptions::adapter`] asks for, if there is one: an index, else the best whose name
+/// contains it. Without it, the best of all, so a software adapter only when there is no other.
+fn pick(adapters: &[Candidate], options: &GpuOptions) -> Option<usize> {
+    let (score, all) =
+        (|i: &usize| adapter_score(&adapters[*i], options.power_preference), 0..adapters.len());
+    let Some(filter) = &options.adapter else {
+        return all.max_by_key(|i| (score(i), std::cmp::Reverse(*i)));
+    };
+    if let Ok(i) = filter.parse::<usize>() {
+        return all.contains(&i).then_some(i);
     }
-    fn tensor_cores_refusal(tensor_cores: Option<bool>, left_out: bool, unavailable: impl FnOnce() -> Option<String>, tested_on: impl FnOnce() -> bool) -> Option<String> {
-        if tensor_cores == Some(false) { return Some((if left_out { TENSOR_CORES_LEFT_OUT } else { TENSOR_CORES_TURNED_OFF }).to_string()); }
-        if let Some(why) = unavailable() { return Some(format!("off: {why}")); }
-        (tensor_cores.is_none() && !tested_on()).then(|| TENSOR_CORES_NOT_REQUESTED.to_string())
+    let name = filter.to_ascii_lowercase();
+    all.filter(|&i| adapters[i].0.to_ascii_lowercase().contains(&name)).max_by_key(score)
+}
+fn tensor_cores_refusal(
+    tensor_cores: Option<bool>,
+    left_out: bool,
+    unavailable: impl FnOnce() -> Option<String>,
+    tested_on: impl FnOnce() -> bool,
+) -> Option<String> {
+    if tensor_cores == Some(false) {
+        return Some((if left_out { TENSOR_CORES_LEFT_OUT } else { TENSOR_CORES_TURNED_OFF }).to_string());
     }
+    if let Some(why) = unavailable() {
+        return Some(format!("off: {why}"));
+    }
+    (tensor_cores.is_none() && !tested_on()).then(|| TENSOR_CORES_NOT_REQUESTED.to_string())
 }
 
 // wgpu 30 enumerates Vulkan before DX12 on Windows. DX12 enumeration creates a D3D12
@@ -215,46 +232,88 @@ fn adapter_score(&(_, device_type, backend): &Candidate, power: wgpu::PowerPrefe
 }
 
 impl GpuContext {
-    device_fns! {
-        /// Lists adapters visible with `options.backends` (empty in the browser).
-        pub fn enumerate(options: &GpuOptions) -> Vec<AdapterSummary> {
-            #[cfg(not(target_arch = "wasm32"))]
-            { let inst = instance(options.backends.unwrap_or_else(default_backends)); pollster::block_on(inst.enumerate_adapters(wgpu::Backends::all())).iter().enumerate().map(|(i, a)| AdapterSummary::new(i, a)).collect() }
-            #[cfg(target_arch = "wasm32")]
-            { let _ = options; Vec::new() }
+    /// Lists adapters visible with `options.backends` (empty in the browser).
+    pub fn enumerate(options: &GpuOptions) -> Vec<AdapterSummary> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let inst = instance(options.backends.unwrap_or_else(default_backends));
+            pollster::block_on(inst.enumerate_adapters(wgpu::Backends::all()))
+                .iter()
+                .enumerate()
+                .map(|(i, a)| AdapterSummary::new(i, a))
+                .collect()
         }
-        /// Creates a context with [`GpuOptions::from_env`] (blocking; use [`Self::new_async`] in the browser).
-        pub fn new() -> Result<Self> { let (options, left_out) = GpuOptions::from_env_with_left_out(); Self::with_options_inner(&options, left_out) }
-        /// Creates a context with [`GpuOptions::from_env`] adjusted by `configure` (blocking). Preserves the
-        /// [`crate::context::TENSOR_CORES_LEFT_OUT`] status when [`crate::context::leave_out_tensor_cores`] set
-        /// [`GpuOptions::tensor_cores`] and `configure` leaves it unchanged.
-        pub fn from_env_with(configure: impl FnOnce(&mut GpuOptions)) -> Result<Self> { let (options, left_out) = GpuOptions::from_env_configured(configure); Self::with_options_inner(&options, left_out) }
-        /// Process-wide shared context (blocking on native; returns the already-created context in the browser).
-        pub fn shared() -> Result<Self> {
-            #[cfg(not(target_arch = "wasm32"))]
-            let r = match SHARED.get() { Some(r) => r, None => { let _creating = lock_unpoison(&SHARED_INIT); SHARED.get_or_init(|| Self::new().map_err(|e| e.reason())) } };
-            #[cfg(target_arch = "wasm32")]
-            let r = SHARED.get().ok_or(GpuError::Unsupported(NO_BLOCKING))?;
-            r.clone().map_err(GpuError::NoAdapter)
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = options;
+            Vec::new()
         }
-        /// Creates a context with explicit options (blocking; use [`Self::with_options_async`] in the browser).
-        pub fn with_options(options: &GpuOptions) -> Result<Self> { Self::with_options_inner(options, false) }
-        pub(crate) fn with_options_inner(options: &GpuOptions, tensor_cores_left_out: bool) -> Result<Self> {
-            #[cfg(not(target_arch = "wasm32"))] { pollster::block_on(Self::with_options_async_inner(options, tensor_cores_left_out)) }
-            #[cfg(target_arch = "wasm32")] { let _ = (options, tensor_cores_left_out); Err(GpuError::Unsupported(NO_BLOCKING)) }
+    }
+    /// Creates a context with [`GpuOptions::from_env`] (blocking; use [`Self::new_async`] in the browser).
+    pub fn new() -> Result<Self> {
+        let (options, left_out) = GpuOptions::from_env_with_left_out();
+        Self::with_options_inner(&options, left_out)
+    }
+    /// Creates a context with [`GpuOptions::from_env`] adjusted by `configure` (blocking). Preserves the
+    /// [`crate::context::TENSOR_CORES_LEFT_OUT`] status when [`crate::context::leave_out_tensor_cores`] set
+    /// [`GpuOptions::tensor_cores`] and `configure` leaves it unchanged.
+    pub fn from_env_with(configure: impl FnOnce(&mut GpuOptions)) -> Result<Self> {
+        let (options, left_out) = GpuOptions::from_env_configured(configure);
+        Self::with_options_inner(&options, left_out)
+    }
+    /// Process-wide shared context (blocking on native; returns the already-created context in the browser).
+    pub fn shared() -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let r = match SHARED.get() {
+            Some(r) => r,
+            None => {
+                let _creating = lock_unpoison(&SHARED_INIT);
+                SHARED.get_or_init(|| Self::new().map_err(|e| e.reason()))
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let r = SHARED.get().ok_or(GpuError::Unsupported(NO_BLOCKING))?;
+        r.clone().map_err(GpuError::NoAdapter)
+    }
+    /// Creates a context with explicit options (blocking; use [`Self::with_options_async`] in the browser).
+    pub fn with_options(options: &GpuOptions) -> Result<Self> {
+        Self::with_options_inner(options, false)
+    }
+    pub(crate) fn with_options_inner(options: &GpuOptions, tensor_cores_left_out: bool) -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            pollster::block_on(Self::with_options_async_inner(options, tensor_cores_left_out))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (options, tensor_cores_left_out);
+            Err(GpuError::Unsupported(NO_BLOCKING))
         }
     }
 
-    device_async_fns! {
-        /// Non-blocking [`GpuContext::new`].
-        pub async fn new_async() -> Result<Self> { let (options, left_out) = GpuOptions::from_env_with_left_out(); Self::with_options_async_inner(&options, left_out).await }
-        /// Non-blocking [`GpuContext::shared`].
-        pub async fn shared_async() -> Result<Self> {
-            #[cfg(not(target_arch = "wasm32"))] { Self::shared() }
-            #[cfg(target_arch = "wasm32")] { if let Some(r) = SHARED.get() { return r.clone().map_err(GpuError::NoAdapter); } let created = Self::new_async().await.map_err(|e| e.reason()); SHARED.get_or_init(|| created).clone().map_err(GpuError::NoAdapter) }
+    /// Non-blocking [`GpuContext::new`].
+    pub async fn new_async() -> Result<Self> {
+        let (options, left_out) = GpuOptions::from_env_with_left_out();
+        Self::with_options_async_inner(&options, left_out).await
+    }
+    /// Non-blocking [`GpuContext::shared`].
+    pub async fn shared_async() -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::shared()
         }
-        /// Non-blocking [`GpuContext::with_options`].
-        pub async fn with_options_async(options: &GpuOptions) -> Result<Self> { Self::with_options_async_inner(options, false).await }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(r) = SHARED.get() {
+                return r.clone().map_err(GpuError::NoAdapter);
+            }
+            let created = Self::new_async().await.map_err(|e| e.reason());
+            SHARED.get_or_init(|| created).clone().map_err(GpuError::NoAdapter)
+        }
+    }
+    /// Non-blocking [`GpuContext::with_options`].
+    pub async fn with_options_async(options: &GpuOptions) -> Result<Self> {
+        Self::with_options_async_inner(options, false).await
     }
 
     async fn with_options_async_inner(options: &GpuOptions, tensor_cores_left_out: bool) -> Result<Self> {

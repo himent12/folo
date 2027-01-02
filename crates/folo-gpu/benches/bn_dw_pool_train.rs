@@ -233,7 +233,10 @@ fn main() {
     println!("{:<44} {:>9} {:>9} {:>5} {:>9}", "case", "ms", "eff GB/s", "disp", "tmp KiB");
     for &dt in common::dtypes(&ctx).iter().rev() {
         let tag = if dt == DType::F16 { "f16 " } else { "f32 " };
-        if !common::matches_csv(dtypes.as_deref().unwrap_or(""), tag.trim(), false) {
+        if !dtypes
+            .as_deref()
+            .is_none_or(|f| f.is_empty() || f.split(',').any(|p| p.trim().eq_ignore_ascii_case(tag.trim())))
+        {
             continue;
         }
         // One pair of inputs serves every case that fits in a binding. f32 leaves out the P1 64-channel case.

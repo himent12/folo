@@ -482,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn peak_limits_and_headroom() {
+    fn peak_memory_deltas_and_held_bytes() {
         let stats = PoolStats {
             live_bytes: 512 * MIB,
             cached_bytes: 256 * MIB,
@@ -491,26 +491,26 @@ mod tests {
             ..PoolStats::default()
         };
         let peak = PeakMemory::from_pool_stats(stats);
-        assert_eq!(
-            (peak.held_bytes(), peak.peak_delta_bytes(), stats.held_bytes()),
-            (768 * MIB, 1024 * MIB, 768 * MIB)
-        );
+        assert_eq!(peak.held_bytes(), 768 * MIB);
+        assert_eq!(peak.peak_delta_bytes(), 1024 * MIB);
+        assert_eq!(stats.held_bytes(), 768 * MIB);
+    }
 
+    #[test]
+    fn limits_from_wgpu_and_zero_dedicated_normalization() {
         let wl = wgpu::Limits {
             max_buffer_size: 512 * MIB,
             max_storage_buffer_binding_size: 128 * MIB,
             ..wgpu::Limits::default()
         };
         let lim = MemoryLimits::from_wgpu(&wl, Some(0));
-        assert_eq!(
-            (
-                lim.dedicated_bytes,
-                lim.single_buffer_limit(AllocationKind::Storage),
-                lim.single_buffer_limit(AllocationKind::Buffer)
-            ),
-            (None, 128 * MIB, 512 * MIB)
-        );
+        assert_eq!(lim.dedicated_bytes, None);
+        assert_eq!(lim.single_buffer_limit(AllocationKind::Storage), 128 * MIB);
+        assert_eq!(lim.single_buffer_limit(AllocationKind::Buffer), 512 * MIB);
+    }
 
+    #[test]
+    fn headroom_distinguishes_storage_binding_vs_max_buffer_vs_vram() {
         let usage = MemoryUsage {
             pool: PoolStats {
                 live_bytes: 13 * GIB,
@@ -524,57 +524,42 @@ mod tests {
             ..MemoryUsage::default()
         };
         let budget = MemoryBudget::new(sample_limits(), usage).with_reserve_bytes(GIB);
-        assert_eq!(
-            (budget.usable_vram_bytes(), budget.free_vram_bytes(), budget.free_without_reclaim_bytes()),
-            (Some(15 * GIB), Some(2 * GIB), Some(0))
-        );
+        assert_eq!(budget.usable_vram_bytes(), Some(15 * GIB));
+        assert_eq!(budget.free_vram_bytes(), Some(2 * GIB));
+        assert_eq!(budget.free_without_reclaim_bytes(), Some(0));
 
         let ok = budget.estimate_headroom(GIB, AllocationKind::Storage);
         assert!(ok.fits && ok.needs_reclaim && ok.blocker.is_none() && ok.aligned_bytes == Some(GIB));
 
-        let check_blk = |sz, kind, blk, must: &[&str], forbid: Option<&str>| {
-            let e = budget.estimate_headroom(sz, kind);
-            let msg = e.to_string();
-            assert!(
-                !e.fits
-                    && e.blocker == Some(blk)
-                    && must.iter().all(|s| msg.contains(s))
-                    && forbid.is_none_or(|s| !msg.contains(s)),
-                "{msg}"
-            );
-        };
-        check_blk(
-            2 * GIB + 512 * MIB,
-            AllocationKind::Storage,
-            HeadroomBlocker::ExceedsStorageBindingLimit,
-            &["max_storage_buffer_binding_size"],
-            None,
+        let storage_over = budget.estimate_headroom(2 * GIB + 512 * MIB, AllocationKind::Storage);
+        assert!(
+            !storage_over.fits && storage_over.blocker == Some(HeadroomBlocker::ExceedsStorageBindingLimit)
         );
-        check_blk(
-            5 * GIB,
-            AllocationKind::Buffer,
-            HeadroomBlocker::ExceedsMaxBufferSize,
-            &["max_buffer_size", "4.00 GiB"],
-            None,
+        assert!(storage_over.to_string().contains("max_storage_buffer_binding_size"), "{storage_over}");
+
+        let buf_over = budget.estimate_headroom(5 * GIB, AllocationKind::Buffer);
+        assert!(!buf_over.fits && buf_over.blocker == Some(HeadroomBlocker::ExceedsMaxBufferSize));
+        assert!(
+            buf_over.to_string().contains("max_buffer_size") && buf_over.to_string().contains("4.00 GiB"),
+            "{buf_over}"
         );
-        check_blk(
-            5 * GIB,
-            AllocationKind::Storage,
-            HeadroomBlocker::ExceedsMaxBufferSize,
-            &["max_buffer_size", "4.00 GiB"],
-            Some("2.00 GiB"),
+        let storage_over_max = budget.estimate_headroom(5 * GIB, AllocationKind::Storage);
+        assert!(
+            !storage_over_max.fits && storage_over_max.blocker == Some(HeadroomBlocker::ExceedsMaxBufferSize)
         );
-        check_blk(
-            3 * GIB,
-            AllocationKind::Buffer,
-            HeadroomBlocker::ExceedsDeviceMemory,
-            &["remaining VRAM"],
-            None,
+        let msg = storage_over_max.to_string();
+        assert!(
+            msg.contains("max_buffer_size") && msg.contains("4.00 GiB") && !msg.contains("2.00 GiB"),
+            "{msg}"
         );
+
+        let vram_over = budget.estimate_headroom(3 * GIB, AllocationKind::Buffer);
+        assert!(!vram_over.fits && vram_over.blocker == Some(HeadroomBlocker::ExceedsDeviceMemory));
+        assert!(vram_over.to_string().contains("remaining VRAM"), "{vram_over}");
     }
 
     #[test]
-    fn device_allocated_max_batch_and_alignment_bounds() {
+    fn device_allocated_subtracts_disjoint_pool_cache_but_keeps_untracked_live_buffers() {
         let usage = MemoryUsage {
             pool: PoolStats { live_bytes: 2 * GIB, cached_bytes: 8 * GIB, ..PoolStats::default() },
             plan_bytes: 128 * MIB,
@@ -583,83 +568,61 @@ mod tests {
             device_reserved_bytes: Some(12 * GIB),
             ..MemoryUsage::default()
         };
-        assert_eq!(
-            (
-                usage.effective_live_bytes(),
-                usage.effective_allocated_bytes(),
-                usage.effective_reserved_bytes()
-            ),
-            (3 * GIB, 11 * GIB + 192 * MIB, 12 * GIB)
-        );
+        assert_eq!(usage.effective_live_bytes(), 3 * GIB);
+        assert_eq!(usage.effective_allocated_bytes(), 11 * GIB + 192 * MIB);
+        assert_eq!(usage.effective_reserved_bytes(), 12 * GIB);
         let budget = MemoryBudget::new(sample_limits(), usage);
-        assert_eq!(
-            (budget.free_vram_bytes(), budget.free_without_reclaim_bytes()),
-            (Some(13 * GIB), Some(4 * GIB + 832 * MIB))
-        );
+        assert_eq!(budget.free_vram_bytes(), Some(13 * GIB));
+        assert_eq!(budget.free_without_reclaim_bytes(), Some(4 * GIB + 832 * MIB));
 
         let slack_only = MemoryUsage {
-            pool: PoolStats { live_bytes: 512 * MIB, ..PoolStats::default() },
+            pool: PoolStats { live_bytes: 512 * MIB, cached_bytes: 0, ..PoolStats::default() },
             device_allocated_bytes: Some(512 * MIB),
             device_reserved_bytes: Some(GIB),
             ..MemoryUsage::default()
         };
-        let est = MemoryBudget::new(MemoryLimits::new(Some(GIB), GIB, GIB), slack_only)
-            .estimate_headroom(256 * MIB, AllocationKind::Storage);
-        assert!(
-            est.fits && !est.needs_reclaim && est.available_without_reclaim_bytes == Some(512 * MIB),
-            "{est}"
-        );
+        let small = MemoryBudget::new(MemoryLimits::new(Some(GIB), GIB, GIB), slack_only);
+        let est = small.estimate_headroom(256 * MIB, AllocationKind::Storage);
+        assert!(est.fits && !est.needs_reclaim, "unused driver block slack should not claim reclaim: {est}");
+        assert_eq!(est.available_without_reclaim_bytes, Some(512 * MIB));
+    }
 
-        let usage2 = MemoryUsage::from_pool(PoolStats { live_bytes: 2 * GIB, ..PoolStats::default() });
-        let b_res = MemoryBudget::new(sample_limits(), usage2).with_reserve_fraction(0.10);
-        for (fx, ps, single, want) in [
-            (GIB, 512 * MIB, 0, Some(22)),
-            (GIB, 512 * MIB, 256 * MIB, Some(8)),
-            (20 * GIB, 512 * MIB, 64 * MIB, Some(0)),
-            (20 * GIB, 0, 64 * MIB, Some(0)),
-        ] {
-            assert_eq!(b_res.estimate_max_batch(fx, ps, single), want);
-        }
-        let unknown = MemoryBudget::new(MemoryLimits::new(None, 4 * GIB, 2 * GIB), usage2);
-        assert_eq!(
-            (
-                unknown.estimate_max_batch(GIB, 512 * MIB, 0),
-                unknown.estimate_max_batch(GIB, 512 * MIB, 512 * MIB)
-            ),
-            (None, Some(4))
-        );
+    #[test]
+    fn estimate_max_batch_respects_vram_reserve_and_single_tensor_limit() {
+        let usage = MemoryUsage::from_pool(PoolStats { live_bytes: 2 * GIB, ..PoolStats::default() });
+        let budget = MemoryBudget::new(sample_limits(), usage).with_reserve_fraction(0.10);
+        assert_eq!(budget.estimate_max_batch(GIB, 512 * MIB, 0), Some(22));
+        assert_eq!(budget.estimate_max_batch(GIB, 512 * MIB, 256 * MIB), Some(8));
+        assert_eq!(budget.estimate_max_batch(20 * GIB, 512 * MIB, 64 * MIB), Some(0));
+        assert_eq!(budget.estimate_max_batch(20 * GIB, 0, 64 * MIB), Some(0));
+
+        let unknown = MemoryBudget::new(MemoryLimits::new(None, 4 * GIB, 2 * GIB), usage);
+        assert_eq!(unknown.estimate_max_batch(GIB, 512 * MIB, 0), None);
+        assert_eq!(unknown.estimate_max_batch(GIB, 512 * MIB, 512 * MIB), Some(4));
+
         let tight = MemoryBudget::new(MemoryLimits::new(None, 1022, 1022), MemoryUsage::default());
-        assert_eq!(
-            (
-                tight.estimate_max_batch(0, 0, 1021),
-                tight.estimate_max_batch(0, 0, 510),
-                tight.estimate_max_batch(0, 0, 511)
-            ),
-            (Some(0), Some(2), Some(1))
-        );
+        assert_eq!(tight.estimate_max_batch(0, 0, 1021), Some(0));
+        assert_eq!(tight.estimate_max_batch(0, 0, 510), Some(2));
+        assert_eq!(tight.estimate_max_batch(0, 0, 511), Some(1));
+    }
 
-        let b1k = MemoryBudget::new(MemoryLimits::new(Some(8 * GIB), 1024, 1024), MemoryUsage::default());
-        assert_eq!(
-            (
-                b1k.aligned_bytes(1024, AllocationKind::Storage),
-                b1k.aligned_bytes(1025, AllocationKind::Storage),
-                b1k.aligned_bytes(u64::MAX, AllocationKind::Storage),
-                b1k.aligned_bytes(u64::MAX - 1, AllocationKind::Buffer)
-            ),
-            (Some(1024), None, None, None)
-        );
-        assert_eq!(
-            (aligned_within_limit(u64::MAX, u64::MAX), aligned_within_limit((1 << 62) + 1, u64::MAX)),
-            (None, Some((1 << 62) + 4))
-        );
-        assert_eq!(
-            (
-                tight.aligned_bytes(1020, AllocationKind::Storage),
-                tight.aligned_bytes(1021, AllocationKind::Storage)
-            ),
-            (Some(1020), None)
-        );
-        let diag = b1k.format_limit_diagnostic(2048, AllocationKind::Storage);
+    #[test]
+    fn near_limit_alignment_and_diagnostic_format_never_overflow() {
+        let lim = MemoryLimits::new(Some(8 * GIB), 1024, 1024);
+        let budget = MemoryBudget::new(lim, MemoryUsage::default());
+        assert_eq!(budget.aligned_bytes(1024, AllocationKind::Storage), Some(1024));
+        assert_eq!(budget.aligned_bytes(1025, AllocationKind::Storage), None);
+        assert_eq!(budget.aligned_bytes(u64::MAX, AllocationKind::Storage), None);
+        assert_eq!(budget.aligned_bytes(u64::MAX - 1, AllocationKind::Buffer), None);
+
+        assert_eq!(aligned_within_limit(u64::MAX, u64::MAX), None);
+        assert_eq!(aligned_within_limit((1 << 62) + 1, u64::MAX), Some((1 << 62) + 4));
+
+        let b2 = MemoryBudget::new(MemoryLimits::new(None, 1022, 1022), MemoryUsage::default());
+        assert_eq!(b2.aligned_bytes(1020, AllocationKind::Storage), Some(1020));
+        assert_eq!(b2.aligned_bytes(1021, AllocationKind::Storage), None);
+
+        let diag = budget.format_limit_diagnostic(2048, AllocationKind::Storage);
         assert!(diag.contains("2048 bytes") && diag.contains("pool live") && diag.contains("VRAM"), "{diag}");
     }
 }

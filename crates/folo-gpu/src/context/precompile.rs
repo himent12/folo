@@ -48,19 +48,28 @@ enum SlotState {
     Done(Option<Arc<Kernel>>),
 }
 
-/// Generates concise precompile helper and accessor methods.
-macro_rules! precompile_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 impl Slot {
-    precompile_fns! {
-        fn start(&self) -> bool { let mut s = lock_unpoison(&self.state); if matches!(*s, SlotState::Queued) { *s = SlotState::Running; true } else { false } }
-        fn finish(&self, k: Option<Arc<Kernel>>) { *lock_unpoison(&self.state) = SlotState::Done(k); self.done.notify_all(); }
-        fn wait_settled(&self) { let mut s = lock_unpoison(&self.state); while matches!(*s, SlotState::Queued | SlotState::Running) { s = self.wait(s); } }
-        fn is_done(&self) -> bool { matches!(*lock_unpoison(&self.state), SlotState::Done(_)) }
+    fn start(&self) -> bool {
+        let mut s = lock_unpoison(&self.state);
+        if matches!(*s, SlotState::Queued) {
+            *s = SlotState::Running;
+            true
+        } else {
+            false
+        }
+    }
+    fn finish(&self, k: Option<Arc<Kernel>>) {
+        *lock_unpoison(&self.state) = SlotState::Done(k);
+        self.done.notify_all();
+    }
+    fn wait_settled(&self) {
+        let mut s = lock_unpoison(&self.state);
+        while matches!(*s, SlotState::Queued | SlotState::Running) {
+            s = self.wait(s);
+        }
+    }
+    fn is_done(&self) -> bool {
+        matches!(*lock_unpoison(&self.state), SlotState::Done(_))
     }
 
     fn take(&self) -> (Option<Arc<Kernel>>, bool) {
@@ -206,32 +215,61 @@ impl GpuContext {
         Ok(kernel)
     }
 
-    precompile_fns! {
-        #[inline]
-        pub(super) fn recorded(&self, kernel: &Kernel) -> bool { kernel.recorded.load(Ordering::Relaxed) == self.inner.precompile.generation.load(Ordering::Relaxed) }
-        pub(super) fn record_use(&self, key: &KernelKey, kernel: &Kernel) { let p = &self.inner.precompile; for r in lock_unpoison(&p.recordings).iter() { r.used(key); } kernel.recorded.store(p.generation.load(Ordering::Relaxed), Ordering::Relaxed); }
-        pub(super) fn drop_finished_precompiles(&self) { lock_unpoison(&self.inner.precompile.slots).retain(|_, s| !s.is_done()); }
-        fn find_recording(&self, kind: &str, shape: &str) -> Option<Arc<Recording>> { let tag = format!("{kind} | {shape}"); lock_unpoison(&self.inner.precompile.recordings).iter().find(|r| r.tag == tag).cloned() }
-        #[cfg(test)]
-        pub(crate) fn recorded_kernels(&self, kind: &str, shape: &str) -> Vec<&'static str> { self.find_recording(kind, shape).map_or_else(Vec::new, |r| r.keys().iter().map(|k| k.name).collect()) }
-        #[cfg(test)]
-        pub(crate) fn precompile_slots(&self) -> usize { lock_unpoison(&self.inner.precompile.slots).len() }
-        /// List file for `(kind, shape)` once [`GpuContext::precompile`] started one (tests).
-        #[doc(hidden)]
-        pub fn kernel_list_file(&self, kind: &str, shape: &str) -> Option<std::path::PathBuf> { self.find_recording(kind, shape).map(|r| r.path().to_path_buf()) }
-        /// Waits for all queued precompile worker slots to settle (tests).
-        #[doc(hidden)]
-        pub fn precompile_wait(&self) { for slot in lock_unpoison(&self.inner.precompile.slots).values().cloned().collect::<Vec<_>>() { slot.wait_settled(); } }
-        /// Precompile threads of every context that nothing has waited for, finished ones included (tests).
-        #[cfg(not(target_arch = "wasm32"))]
-        #[doc(hidden)]
-        pub fn precompile_workers() -> usize { lock_unpoison(&WORKERS).len() }
-        /// Number of first uses satisfied by a precompiled pipeline (tests).
-        #[doc(hidden)]
-        pub fn precompiled_taken(&self) -> u64 { self.inner.precompile.taken.load(Ordering::Relaxed) }
-        /// Writes dirty recordings to disk now (tests).
-        #[doc(hidden)]
-        pub fn save_kernel_lists(&self) { for r in lock_unpoison(&self.inner.precompile.recordings).clone() { r.save(); } }
+    #[inline]
+    pub(super) fn recorded(&self, kernel: &Kernel) -> bool {
+        kernel.recorded.load(Ordering::Relaxed) == self.inner.precompile.generation.load(Ordering::Relaxed)
+    }
+    pub(super) fn record_use(&self, key: &KernelKey, kernel: &Kernel) {
+        let p = &self.inner.precompile;
+        for r in lock_unpoison(&p.recordings).iter() {
+            r.used(key);
+        }
+        kernel.recorded.store(p.generation.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    pub(super) fn drop_finished_precompiles(&self) {
+        lock_unpoison(&self.inner.precompile.slots).retain(|_, s| !s.is_done());
+    }
+    fn find_recording(&self, kind: &str, shape: &str) -> Option<Arc<Recording>> {
+        let tag = format!("{kind} | {shape}");
+        lock_unpoison(&self.inner.precompile.recordings).iter().find(|r| r.tag == tag).cloned()
+    }
+    #[cfg(test)]
+    pub(crate) fn recorded_kernels(&self, kind: &str, shape: &str) -> Vec<&'static str> {
+        self.find_recording(kind, shape).map_or_else(Vec::new, |r| r.keys().iter().map(|k| k.name).collect())
+    }
+    #[cfg(test)]
+    pub(crate) fn precompile_slots(&self) -> usize {
+        lock_unpoison(&self.inner.precompile.slots).len()
+    }
+    /// List file for `(kind, shape)` once [`GpuContext::precompile`] started one (tests).
+    #[doc(hidden)]
+    pub fn kernel_list_file(&self, kind: &str, shape: &str) -> Option<std::path::PathBuf> {
+        self.find_recording(kind, shape).map(|r| r.path().to_path_buf())
+    }
+    /// Waits for all queued precompile worker slots to settle (tests).
+    #[doc(hidden)]
+    pub fn precompile_wait(&self) {
+        for slot in lock_unpoison(&self.inner.precompile.slots).values().cloned().collect::<Vec<_>>() {
+            slot.wait_settled();
+        }
+    }
+    /// Precompile threads of every context that nothing has waited for, finished ones included (tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn precompile_workers() -> usize {
+        lock_unpoison(&WORKERS).len()
+    }
+    /// Number of first uses satisfied by a precompiled pipeline (tests).
+    #[doc(hidden)]
+    pub fn precompiled_taken(&self) -> u64 {
+        self.inner.precompile.taken.load(Ordering::Relaxed)
+    }
+    /// Writes dirty recordings to disk now (tests).
+    #[doc(hidden)]
+    pub fn save_kernel_lists(&self) {
+        for r in lock_unpoison(&self.inner.precompile.recordings).clone() {
+            r.save();
+        }
     }
 
     /// Kernels compiled in this context that are missing from the precompile registry or bounds (tests).

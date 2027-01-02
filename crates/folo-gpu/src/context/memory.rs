@@ -101,47 +101,79 @@ pub(super) fn recycle_staging(
     });
 }
 
-/// Generates documented [`GpuContext`] memory inspection and delegation methods.
-macro_rules! mem_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 impl GpuContext {
-    mem_fns! {
-        /// Buffer pool counters.
-        pub fn pool_stats(&self) -> PoolStats { self.pool().stats() }
-        /// Snapshot of live, cached, and peak pooled buffer bytes.
-        pub fn peak_memory(&self) -> PeakMemory { self.pool().peak_memory() }
-        /// Atomically reads [`PeakMemory`] and resets the pool's peak watermarks to current live/held bytes.
-        pub fn take_peak_memory(&self) -> PeakMemory { self.pool().take_peak() }
-        /// Device memory `(allocated, reserved)` reported by wgpu's allocator, or `None` where unavailable.
-        pub fn device_memory(&self) -> Option<(u64, u64)> { self.inner.device.generate_allocator_report().map(|r| (r.total_allocated_bytes, r.total_reserved_bytes)) }
-        /// Resets the pool's peak-memory watermarks to current live/held bytes.
-        pub fn reset_peak_memory(&self) { self.pool().reset_peak(); }
-        /// Hardware per-buffer limits and dedicated VRAM total for this context.
-        pub fn memory_limits(&self) -> MemoryLimits { MemoryLimits::from_capabilities(&self.inner.caps, self.inner.summary.memory_bytes) }
-        /// Per-buffer limit diagnostic using only immutable limits and pool counters (safe against re-entrancy).
-        pub(super) fn limit_diagnostic(&self, requested_bytes: u64, kind: AllocationKind) -> String { MemoryBudget::new(self.memory_limits(), MemoryUsage::from_pool(self.pool_stats())).format_limit_diagnostic(requested_bytes, kind) }
-        /// Live [`MemoryBudget`] for this context.
-        pub fn memory_budget(&self) -> MemoryBudget { MemoryBudget::new(self.memory_limits(), self.memory_usage()) }
-        /// Estimates headroom for a single allocation of `bytes` against this context's live [`MemoryBudget`].
-        pub fn estimate_headroom(&self, bytes: u64, kind: AllocationKind) -> HeadroomEstimate { self.memory_budget().estimate_headroom(bytes, kind) }
-        /// Number of entries currently held in this context's static value cache (for tests).
-        pub fn static_cache_len(&self) -> usize { lock_unpoison(&self.inner.static_cache).entries.len() }
-        #[cfg(test)]
-        pub(crate) fn anchor_cache_len(&self) -> usize { lock_unpoison(&self.inner.anchors).entries.len() }
-        #[cfg(test)]
-        pub(crate) fn set_pool_cap(&self, bytes: u64) { self.pool().max_cached_bytes = bytes; }
-        #[cfg(test)]
-        pub(crate) fn idle_staging(&self) -> usize { self.staging().bufs.len() }
-        /// Allocates a pooled storage buffer of at least `bytes` bytes (contents unspecified).
-        pub fn alloc(&self, bytes: u64) -> Result<GpuBuffer> { self.alloc_usage(bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST) }
-        /// Uploads `data` into a new pooled storage buffer.
-        pub fn upload(&self, data: &[u8]) -> Result<GpuBuffer> { let buf = self.alloc(data.len() as u64)?; self.write(&buf, 0, data)?; Ok(buf) }
-        pub(super) fn recycle_staging(&self, buf: wgpu::Buffer, generation: u64) { recycle_staging(&self.inner.staging, &self.inner.lost, buf, generation); }
-        fn wrap_pooled(&self, buf: wgpu::Buffer, class: u64) -> GpuBuffer { let gpu_buf = GpuBuffer::new(buf, class, self.inner.pool.clone()); self.record_taken(gpu_buf.raw()); gpu_buf }
+    crate::short_fns! {
+        pub fn pool_stats(&self) -> PoolStats => self.pool().stats() => "Buffer pool counters.";
+        pub fn peak_memory(&self) -> PeakMemory => self.pool().peak_memory() => "Snapshot of live, cached, and peak pooled buffer bytes.";
+    }
+    /// Atomically reads [`PeakMemory`] and resets the pool's peak watermarks to current live/held bytes.
+    pub fn take_peak_memory(&self) -> PeakMemory {
+        self.pool().take_peak()
+    }
+    /// Device memory `(allocated, reserved)` reported by wgpu's allocator, or `None` where unavailable.
+    pub fn device_memory(&self) -> Option<(u64, u64)> {
+        self.inner
+            .device
+            .generate_allocator_report()
+            .map(|r| (r.total_allocated_bytes, r.total_reserved_bytes))
+    }
+    /// Resets the pool's peak-memory watermarks to current live/held bytes.
+    pub fn reset_peak_memory(&self) {
+        self.pool().reset_peak();
+    }
+    /// Hardware per-buffer limits and dedicated VRAM total for this context.
+    pub fn memory_limits(&self) -> MemoryLimits {
+        MemoryLimits::from_capabilities(&self.inner.caps, self.inner.summary.memory_bytes)
+    }
+    /// Per-buffer limit diagnostic using only immutable limits and pool counters (safe against re-entrancy).
+    pub(super) fn limit_diagnostic(&self, requested_bytes: u64, kind: AllocationKind) -> String {
+        MemoryBudget::new(self.memory_limits(), MemoryUsage::from_pool(self.pool_stats()))
+            .format_limit_diagnostic(requested_bytes, kind)
+    }
+    /// Live [`MemoryBudget`] for this context.
+    pub fn memory_budget(&self) -> MemoryBudget {
+        MemoryBudget::new(self.memory_limits(), self.memory_usage())
+    }
+    /// Estimates headroom for a single allocation of `bytes` against this context's live [`MemoryBudget`].
+    pub fn estimate_headroom(&self, bytes: u64, kind: AllocationKind) -> HeadroomEstimate {
+        self.memory_budget().estimate_headroom(bytes, kind)
+    }
+    /// Number of entries currently held in this context's static value cache (for tests).
+    pub fn static_cache_len(&self) -> usize {
+        lock_unpoison(&self.inner.static_cache).entries.len()
+    }
+    #[cfg(test)]
+    pub(crate) fn anchor_cache_len(&self) -> usize {
+        lock_unpoison(&self.inner.anchors).entries.len()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_pool_cap(&self, bytes: u64) {
+        self.pool().max_cached_bytes = bytes;
+    }
+    #[cfg(test)]
+    pub(crate) fn idle_staging(&self) -> usize {
+        self.staging().bufs.len()
+    }
+    /// Allocates a pooled storage buffer of at least `bytes` bytes (contents unspecified).
+    pub fn alloc(&self, bytes: u64) -> Result<GpuBuffer> {
+        self.alloc_usage(
+            bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        )
+    }
+    /// Uploads `data` into a new pooled storage buffer.
+    pub fn upload(&self, data: &[u8]) -> Result<GpuBuffer> {
+        let buf = self.alloc(data.len() as u64)?;
+        self.write(&buf, 0, data)?;
+        Ok(buf)
+    }
+    pub(super) fn recycle_staging(&self, buf: wgpu::Buffer, generation: u64) {
+        recycle_staging(&self.inner.staging, &self.inner.lost, buf, generation);
+    }
+    fn wrap_pooled(&self, buf: wgpu::Buffer, class: u64) -> GpuBuffer {
+        let gpu_buf = GpuBuffer::new(buf, class, self.inner.pool.clone());
+        self.record_taken(gpu_buf.raw());
+        gpu_buf
     }
 
     /// Current GPU memory usage snapshot across pool, plans, anchors, staging, uniform chunks, and wgpu allocator.

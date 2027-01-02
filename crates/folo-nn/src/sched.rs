@@ -122,56 +122,127 @@ pub struct LrSchedule {
 pub const WARMUP_FLOOR: u64 = 100;
 const WARMUP_FLOOR_TENTHS: u64 = 3;
 
-/// Generates concise LR-schedule math helpers and [`LrSchedule`] builder/accessor methods.
-macro_rules! sched_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
+/// Compute warmup iterations with [`WARMUP_FLOOR`] (capped to 30% of `epochs * steps_per_epoch`).
+pub fn warmup_iters(warmup_epochs: f64, epochs: u64, steps_per_epoch: u64) -> u64 {
+    warmup_iters_floor(warmup_epochs, epochs, steps_per_epoch, WARMUP_FLOOR)
 }
-
-sched_fns! {
-    /// Compute warmup iterations with [`WARMUP_FLOOR`] (capped to 30% of `epochs * steps_per_epoch`).
-    pub fn warmup_iters(warmup_epochs: f64, epochs: u64, steps_per_epoch: u64) -> u64 { warmup_iters_floor(warmup_epochs, epochs, steps_per_epoch, WARMUP_FLOOR) }
-    /// [`warmup_iters`] with an explicit `floor` (still capped to 30% of the run and `(epochs - 1) * spe`).
-    pub fn warmup_iters_floor(warmup_epochs: f64, epochs: u64, steps_per_epoch: u64, floor: u64) -> u64 { if warmup_epochs.is_nan() || warmup_epochs <= 0.0 { return 0; } let total = epochs.saturating_mul(steps_per_epoch); let floor = floor.min(total.saturating_mul(WARMUP_FLOOR_TENTHS) / 10); ((warmup_epochs * steps_per_epoch as f64).round() as u64).max(floor).min(epochs.saturating_sub(1).saturating_mul(steps_per_epoch)) }
-    #[inline] fn interp(t: u64, w: u64, a: f64, b: f64) -> f64 { a + (b - a) * (t as f64 / w as f64) }
-    #[inline] fn cos_decay(u: f64) -> f64 { 0.5 * (1.0 + (std::f64::consts::PI * u).cos()) }
-    #[inline] fn cos_rise(u: f64) -> f64 { 0.5 * (1.0 - (std::f64::consts::PI * u).cos()) }
-    #[inline] fn lerp_to_one(keep: f64, floor: f64) -> f64 { keep + (1.0 - keep) * floor }
+/// [`warmup_iters`] with an explicit `floor` (still capped to 30% of the run and `(epochs - 1) * spe`).
+pub fn warmup_iters_floor(warmup_epochs: f64, epochs: u64, steps_per_epoch: u64, floor: u64) -> u64 {
+    if warmup_epochs.is_nan() || warmup_epochs <= 0.0 {
+        return 0;
+    }
+    let total = epochs.saturating_mul(steps_per_epoch);
+    let floor = floor.min(total.saturating_mul(WARMUP_FLOOR_TENTHS) / 10);
+    ((warmup_epochs * steps_per_epoch as f64).round() as u64)
+        .max(floor)
+        .min(epochs.saturating_sub(1).saturating_mul(steps_per_epoch))
+}
+crate::short_fns! {
+    #[inline] fn interp(t: u64, w: u64, a: f64, b: f64) -> f64 => a + (b - a) * (t as f64 / w as f64);
+    #[inline] fn cos_decay(u: f64) -> f64 => 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
+    #[inline] fn cos_rise(u: f64) -> f64 => 0.5 * (1.0 - (std::f64::consts::PI * u).cos());
+    #[inline] fn lerp_to_one(keep: f64, floor: f64) -> f64 => keep + (1.0 - keep) * floor;
 }
 
 impl LrSchedule {
-    sched_fns! {
-        /// Build a schedule computing `warmup_iters` from `warmup_epochs` via [`warmup_iters`].
-        pub fn new(kind: DecayKind, epochs: u64, steps_per_epoch: u64, lrf: f64, warmup_epochs: f64, warmup_bias_lr: f64, warmup_momentum: f64) -> Result<Self> { let w = warmup_iters(warmup_epochs, epochs, steps_per_epoch); Self::with_warmup_iters(kind, epochs, steps_per_epoch, lrf, w, warmup_bias_lr, warmup_momentum) }
-        /// Build a schedule with an exact warmup length in iterations.
-        pub fn with_warmup_iters(kind: DecayKind, epochs: u64, steps_per_epoch: u64, lrf: f64, warmup_iters: u64, warmup_bias_lr: f64, warmup_momentum: f64) -> Result<Self> { Self::from_contract(SchedContract { kind, unit: SchedUnit::Iteration, epochs, steps_per_epoch, lrf, warmup_iters, warmup_bias_lr, warmup_momentum, step: 0, decay_fraction: None, wsd_tail: None, restart_period: None, restart_mult: None, poly_power: None, one_cycle_pct_start: None, one_cycle_div_factor: None }) }
-        /// Configure decay fraction `(0, 1]` and tail shape on [`DecayKind::Wsd`].
-        pub fn with_wsd(mut self, decay_fraction: f64, tail: WsdTail) -> Result<Self> { (self.c.decay_fraction, self.c.wsd_tail) = (Some(decay_fraction), Some(tail)); Self::from_contract(self.c) }
-        /// Configure first post-warmup cycle length (`period >= 1`) and multiplier (`mult >= 1`) on [`DecayKind::CosineRestarts`].
-        pub fn with_restarts(mut self, period: u64, mult: u64) -> Result<Self> { (self.c.restart_period, self.c.restart_mult) = (Some(period), Some(mult)); Self::from_contract(self.c) }
-        /// Configure power exponent (`power > 0`, finite) on [`DecayKind::Polynomial`].
-        pub fn with_poly_power(mut self, power: f64) -> Result<Self> { self.c.poly_power = Some(power); Self::from_contract(self.c) }
-        /// Configure rising fraction `(0, 1)` and initial divisor `>= 1` on [`DecayKind::OneCycle`].
-        pub fn with_one_cycle(mut self, pct_start: f64, div_factor: f64) -> Result<Self> { (self.c.one_cycle_pct_start, self.c.one_cycle_div_factor) = (Some(pct_start), Some(div_factor)); Self::from_contract(self.c) }
-        /// The `folo.sched` contract (with the current step).
-        pub fn contract(&self) -> &SchedContract { &self.c }
-        /// `T = epochs · steps_per_epoch`.
-        pub fn total_iters(&self) -> u64 { self.c.epochs * self.c.steps_per_epoch }
-        /// Warmup length `W`.
-        pub fn warmup_iters(&self) -> u64 { self.c.warmup_iters }
-        /// Iteration counter `t` (completed optimizer steps).
-        pub fn step(&self) -> u64 { self.c.step }
-        /// Count one optimizer step.
-        pub fn advance(&mut self) { self.c.step += 1; }
-        /// Effective LR multiplier `lr(t) / base_lr` for non-bias parameter groups (includes warmup ramp).
-        pub fn effective_lf(&self, t: u64) -> f64 { let f = self.lf(t); if t < self.c.warmup_iters { interp(t, self.c.warmup_iters, 0.0, f) } else { f } }
-        /// Learning rate of `group` at iteration `t`.
-        pub fn lr_at(&self, t: u64, group: &ParamGroup) -> f64 { let target = group.base_lr * self.lf(t); if t < self.c.warmup_iters { let start = if is_bias_group(&group.name) { self.c.warmup_bias_lr } else { 0.0 }; interp(t, self.c.warmup_iters, start, target) } else { target } }
-        /// Set every group's `lr` and `momentum` for the current iteration.
-        pub fn apply(&self, opt: &mut dyn Optimizer) { self.apply_to_groups(opt.groups_mut()); }
-        /// Set every [`ParamGroup`]'s `lr` and `momentum` for the current iteration.
-        pub fn apply_to_groups(&self, groups: &mut [ParamGroup]) { let t = self.c.step; for g in groups { g.lr = self.lr_at(t, g); g.momentum = self.momentum_at(t, g); } }
+    /// Build a schedule computing `warmup_iters` from `warmup_epochs` via [`warmup_iters`].
+    pub fn new(
+        kind: DecayKind,
+        epochs: u64,
+        steps_per_epoch: u64,
+        lrf: f64,
+        warmup_epochs: f64,
+        warmup_bias_lr: f64,
+        warmup_momentum: f64,
+    ) -> Result<Self> {
+        let w = warmup_iters(warmup_epochs, epochs, steps_per_epoch);
+        Self::with_warmup_iters(kind, epochs, steps_per_epoch, lrf, w, warmup_bias_lr, warmup_momentum)
+    }
+    /// Build a schedule with an exact warmup length in iterations.
+    pub fn with_warmup_iters(
+        kind: DecayKind,
+        epochs: u64,
+        steps_per_epoch: u64,
+        lrf: f64,
+        warmup_iters: u64,
+        warmup_bias_lr: f64,
+        warmup_momentum: f64,
+    ) -> Result<Self> {
+        Self::from_contract(SchedContract {
+            kind,
+            unit: SchedUnit::Iteration,
+            epochs,
+            steps_per_epoch,
+            lrf,
+            warmup_iters,
+            warmup_bias_lr,
+            warmup_momentum,
+            step: 0,
+            decay_fraction: None,
+            wsd_tail: None,
+            restart_period: None,
+            restart_mult: None,
+            poly_power: None,
+            one_cycle_pct_start: None,
+            one_cycle_div_factor: None,
+        })
+    }
+    /// Configure decay fraction `(0, 1]` and tail shape on [`DecayKind::Wsd`].
+    pub fn with_wsd(mut self, decay_fraction: f64, tail: WsdTail) -> Result<Self> {
+        (self.c.decay_fraction, self.c.wsd_tail) = (Some(decay_fraction), Some(tail));
+        Self::from_contract(self.c)
+    }
+    /// Configure first post-warmup cycle length (`period >= 1`) and multiplier (`mult >= 1`) on [`DecayKind::CosineRestarts`].
+    pub fn with_restarts(mut self, period: u64, mult: u64) -> Result<Self> {
+        (self.c.restart_period, self.c.restart_mult) = (Some(period), Some(mult));
+        Self::from_contract(self.c)
+    }
+    /// Configure power exponent (`power > 0`, finite) on [`DecayKind::Polynomial`].
+    pub fn with_poly_power(mut self, power: f64) -> Result<Self> {
+        self.c.poly_power = Some(power);
+        Self::from_contract(self.c)
+    }
+    /// Configure rising fraction `(0, 1)` and initial divisor `>= 1` on [`DecayKind::OneCycle`].
+    pub fn with_one_cycle(mut self, pct_start: f64, div_factor: f64) -> Result<Self> {
+        (self.c.one_cycle_pct_start, self.c.one_cycle_div_factor) = (Some(pct_start), Some(div_factor));
+        Self::from_contract(self.c)
+    }
+    crate::short_fns! {
+        pub fn contract(&self) -> &SchedContract => &self.c => "The `folo.sched` contract (with the current step).";
+        pub fn total_iters(&self) -> u64 => self.c.epochs * self.c.steps_per_epoch => "`T = epochs · steps_per_epoch`.";
+        pub fn warmup_iters(&self) -> u64 => self.c.warmup_iters => "Warmup length `W`.";
+        pub fn step(&self) -> u64 => self.c.step => "Iteration counter `t` (completed optimizer steps).";
+    }
+    /// Count one optimizer step.
+    pub fn advance(&mut self) {
+        self.c.step += 1;
+    }
+    /// Effective LR multiplier `lr(t) / base_lr` for non-bias parameter groups (includes warmup ramp).
+    pub fn effective_lf(&self, t: u64) -> f64 {
+        let f = self.lf(t);
+        if t < self.c.warmup_iters { interp(t, self.c.warmup_iters, 0.0, f) } else { f }
+    }
+    /// Learning rate of `group` at iteration `t`.
+    pub fn lr_at(&self, t: u64, group: &ParamGroup) -> f64 {
+        let target = group.base_lr * self.lf(t);
+        if t < self.c.warmup_iters {
+            let start = if is_bias_group(&group.name) { self.c.warmup_bias_lr } else { 0.0 };
+            interp(t, self.c.warmup_iters, start, target)
+        } else {
+            target
+        }
+    }
+    /// Set every group's `lr` and `momentum` for the current iteration.
+    pub fn apply(&self, opt: &mut dyn Optimizer) {
+        self.apply_to_groups(opt.groups_mut());
+    }
+    /// Set every [`ParamGroup`]'s `lr` and `momentum` for the current iteration.
+    pub fn apply_to_groups(&self, groups: &mut [ParamGroup]) {
+        let t = self.c.step;
+        for g in groups {
+            g.lr = self.lr_at(t, g);
+            g.momentum = self.momentum_at(t, g);
+        }
     }
 
     /// Validate and construct a schedule from a `folo.sched` contract.

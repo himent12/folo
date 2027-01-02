@@ -49,8 +49,17 @@ struct CdnBench {
     layers: usize,
     box_cfg: CdnBoxLossConfig,
     cls_cfg: CdnClsLossConfig,
-    // Host staging slices: [box_base, cls_base, max_cls, ax, ay, st, gt, onehot, pos_w, active]
-    host: [Vec<f32>; 10],
+    // Host staging slices for upload benchmark
+    h_box_base: Vec<f32>,
+    h_cls_base: Vec<f32>,
+    h_max_cls: Vec<f32>,
+    h_ax: Vec<f32>,
+    h_ay: Vec<f32>,
+    h_st: Vec<f32>,
+    h_gt: Vec<f32>,
+    h_onehot: Vec<f32>,
+    h_pos_w: Vec<f32>,
+    h_active: Vec<f32>,
     // Packed GPU staging views
     box_base: Tensor,
     anchors_and_weight: Tensor,
@@ -63,7 +72,7 @@ struct CdnBench {
     pos_onehot: Tensor,
     active_mask: Tensor,
     bins_1d: Tensor,
-    // Per-layer leaves: [d_box, d_cls, d_iou]
+    // Per-layer leaves
     d_box: Vec<Tensor>,
     d_cls: Vec<Tensor>,
     d_iou: Vec<Tensor>,
@@ -82,42 +91,55 @@ impl CdnBench {
         cls_cfg: CdnClsLossConfig,
         rng: &mut Rng,
     ) -> Self {
-        let (n, ch) = (b * n_dn, 4 * reg_max);
+        let n = b * n_dn;
+        let ch = 4 * reg_max;
         let mut h_box_base = Vec::with_capacity(n * ch);
         for _ in 0..n * 4 {
             let peak = rng.uniform(1.0, (reg_max - 2) as f32);
-            h_box_base.extend((0..reg_max).map(|r| {
+            for r in 0..reg_max {
                 let d = r as f32 - peak;
-                (-0.5 * d * d / (0.75 * 0.75)).max(-12.0)
-            }));
-        }
-        let (mut h_cls_base, h_max_cls, h_active) = (vec![-2.0f32; n * nc], vec![1.0f32; n], vec![1.0f32; n]);
-        let (mut h_ax, mut h_ay, mut h_st) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
-        let (mut h_gt, mut h_onehot, mut h_pos_w) =
-            (vec![0.0f32; n * 4], vec![0.0f32; n * nc], vec![0.0f32; n]);
-        let mut sum_pos = 0.0f32;
-        for q in 0..n {
-            let (ax, ay) = (rng.uniform(48.0, 592.0), rng.uniform(48.0, 592.0));
-            (h_ax[q], h_ay[q], h_st[q]) = (ax, ay, [8.0f32, 16.0, 32.0][q % 3]);
-            let lbl = q % nc;
-            h_cls_base[q * nc + lbl] = 1.0;
-            if q % 2 == 0 {
-                let (x1, y1) = (
-                    (ax - rng.uniform(8.0, 80.0)).clamp(0.0, 620.0),
-                    (ay - rng.uniform(8.0, 80.0)).clamp(0.0, 620.0),
-                );
-                h_gt[q * 4..q * 4 + 4].copy_from_slice(&[
-                    x1,
-                    y1,
-                    (x1 + rng.uniform(12.0, 120.0)).min(640.0),
-                    (y1 + rng.uniform(12.0, 120.0)).min(640.0),
-                ]);
-                (h_onehot[q * nc + lbl], h_pos_w[q]) = (1.0, 1.0);
-                sum_pos += 1.0;
-            } else {
-                (h_gt[q * 4 + 2], h_gt[q * 4 + 3]) = (1.0, 1.0);
+                h_box_base.push((-0.5 * d * d / (0.75 * 0.75)).max(-12.0));
             }
         }
+        let mut h_cls_base = vec![-2.0f32; n * nc];
+        let mut h_max_cls = vec![1.0f32; n];
+        let mut h_ax = vec![0.0f32; n];
+        let mut h_ay = vec![0.0f32; n];
+        let mut h_st = vec![0.0f32; n];
+        let mut h_gt = vec![0.0f32; n * 4];
+        let mut h_onehot = vec![0.0f32; n * nc];
+        let mut h_pos_w = vec![0.0f32; n];
+        let mut h_active = vec![1.0f32; n];
+        let mut sum_pos = 0.0f32;
+
+        for q in 0..n {
+            let st = [8.0f32, 16.0, 32.0][q % 3];
+            let ax = rng.uniform(48.0, 592.0);
+            let ay = rng.uniform(48.0, 592.0);
+            h_ax[q] = ax;
+            h_ay[q] = ay;
+            h_st[q] = st;
+            let is_pos = q % 2 == 0;
+            let lbl = q % nc;
+            h_cls_base[q * nc + lbl] = 1.0;
+            h_max_cls[q] = 1.0;
+            h_active[q] = 1.0;
+            if is_pos {
+                let x1 = (ax - rng.uniform(8.0, 80.0)).clamp(0.0, 620.0);
+                let y1 = (ay - rng.uniform(8.0, 80.0)).clamp(0.0, 620.0);
+                h_gt[q * 4] = x1;
+                h_gt[q * 4 + 1] = y1;
+                h_gt[q * 4 + 2] = (x1 + rng.uniform(12.0, 120.0)).min(640.0);
+                h_gt[q * 4 + 3] = (y1 + rng.uniform(12.0, 120.0)).min(640.0);
+                h_onehot[q * nc + lbl] = 1.0;
+                h_pos_w[q] = 1.0;
+                sum_pos += 1.0;
+            } else {
+                h_gt[q * 4 + 2] = 1.0;
+                h_gt[q * 4 + 3] = 1.0;
+            }
+        }
+
         let inv_norm = 1.0 / sum_pos.max(1.0);
         let box_cfg = CdnBoxLossConfig {
             reg_max,
@@ -125,10 +147,11 @@ impl CdnBench {
             img_h: 640.0,
             img_w: 640.0,
             box_scale: 7.5 * inv_norm,
-            iou_scale: inv_norm,
+            iou_scale: 1.0 * inv_norm,
             need_boxes_grad: false,
         };
         let cls_cfg = CdnClsLossConfig { cls_scale: 0.5 * inv_norm, ..cls_cfg };
+
         let _ng = no_grad();
         let (p_gpu, offs, vs) = pack_views(
             dev,
@@ -149,10 +172,14 @@ impl CdnBench {
             .unwrap()
             .to_device(dev)
             .unwrap();
-        let mut leaves = |cols, std| {
-            (0..layers).map(|_| common::dev_leaf(dev, &[b, n_dn, cols], 0.0, std, DType::F32, rng)).collect()
-        };
-        let (d_box, d_cls, d_iou) = (leaves(ch, 0.25), leaves(nc, 0.5), leaves(1, 0.5));
+
+        let d_box =
+            (0..layers).map(|_| common::dev_leaf(dev, &[b, n_dn, ch], 0.0, 0.25, DType::F32, rng)).collect();
+        let d_cls =
+            (0..layers).map(|_| common::dev_leaf(dev, &[b, n_dn, nc], 0.0, 0.5, DType::F32, rng)).collect();
+        let d_iou =
+            (0..layers).map(|_| common::dev_leaf(dev, &[b, n_dn, 1], 0.0, 0.5, DType::F32, rng)).collect();
+
         Self {
             dev,
             b,
@@ -162,7 +189,16 @@ impl CdnBench {
             layers,
             box_cfg,
             cls_cfg,
-            host: [h_box_base, h_cls_base, h_max_cls, h_ax, h_ay, h_st, h_gt, h_onehot, h_pos_w, h_active],
+            h_box_base,
+            h_cls_base,
+            h_max_cls,
+            h_ax,
+            h_ay,
+            h_st,
+            h_gt,
+            h_onehot,
+            h_pos_w,
+            h_active,
             box_base,
             anchors_and_weight,
             dn_ax,
@@ -182,15 +218,8 @@ impl CdnBench {
 
     /// Per-op DFL decode of `[N, 4 * reg_max]` logits, including the `dfl_margin` shrinkage.
     fn decode_unfused(&self, logits: &Tensor, ax: &Tensor, ay: &Tensor, st: &Tensor) -> [Tensor; 4] {
-        let dist = logits
-            .reshape([ax.numel(), 4, self.reg_max])
-            .unwrap()
-            .softmax(2)
-            .unwrap()
-            .mul(&self.bins_1d)
-            .unwrap()
-            .sum(2, false)
-            .unwrap();
+        let dist = logits.reshape([ax.numel(), 4, self.reg_max]).unwrap().softmax(2).unwrap();
+        let dist = dist.mul(&self.bins_1d).unwrap().sum(2, false).unwrap();
         let side = |i: usize| dist.narrow(1, i, 1).unwrap().squeeze(1).unwrap().mul(st).unwrap();
         let [x1, y1, x2, y2] = [
             ax.sub(&side(0)).unwrap(),
@@ -202,11 +231,8 @@ impl CdnBench {
             return [x1, y1, x2, y2];
         }
         let shrink = |lo: &Tensor, hi: &Tensor| {
-            hi.sub(lo)
-                .unwrap()
-                .relu()
-                .unwrap()
-                .sub_scalar(0.5)
+            let w = hi.sub(lo).unwrap().relu().unwrap();
+            w.sub_scalar(0.5)
                 .unwrap()
                 .mul_scalar(0.5)
                 .unwrap()
@@ -217,43 +243,45 @@ impl CdnBench {
         [x1.add(&dx).unwrap(), y1.add(&dy).unwrap(), x2.sub(&dx).unwrap(), y2.sub(&dy).unwrap()]
     }
 
-    /// Staging before packing: 10 host uploads, 1 GPU clear (`iou_base`), and the per-op decode.
+    /// Staging before packing: 10 host uploads, 1 GPU clear (`iou_base`), and the per-op decode. Returns
+    /// every staged tensor followed by the decoded `x1, y1, x2, y2`.
     fn upload_staging_unfused(&self) -> Vec<Tensor> {
         let _ng = no_grad();
-        let (b, q, n, ch, h) = (self.b, self.n_dn, self.b * self.n_dn, 4 * self.reg_max, &self.host);
+        let (b, q, n, ch) = (self.b, self.n_dn, self.b * self.n_dn, 4 * self.reg_max);
         let up = |v: &[f32], d: &[usize]| Tensor::from_slice(v, d).unwrap().to_device(self.dev).unwrap();
         let mut out = vec![
-            up(&h[0], &[b, q, ch]),
-            up(&h[1], &[b, q, self.nc]),
-            up(&h[2], &[b, q]),
+            up(&self.h_box_base, &[b, q, ch]),
+            up(&self.h_cls_base, &[b, q, self.nc]),
+            up(&self.h_max_cls, &[b, q]),
             Tensor::zeros_with([b, q], DType::F32, self.dev).unwrap(),
-            up(&h[3], &[n]),
-            up(&h[4], &[n]),
-            up(&h[5], &[n]),
-            up(&h[8], &[n]),
-            up(&h[6], &[n, 4]),
-            up(&h[7], &[n, self.nc]),
-            up(&h[9], &[n, 1]),
+            up(&self.h_ax, &[n]),
+            up(&self.h_ay, &[n]),
+            up(&self.h_st, &[n]),
+            up(&self.h_pos_w, &[n]),
+            up(&self.h_gt, &[n, 4]),
+            up(&self.h_onehot, &[n, self.nc]),
+            up(&self.h_active, &[n, 1]),
         ];
         out.extend(self.decode_unfused(&out[0], &out[4], &out[5], &out[6]));
         out
     }
 
-    /// Packed staging: 1 host upload, zero-copy views, and the fused decode.
+    /// Packed staging: 1 host upload, zero-copy views, and the fused decode. Same outputs, in order, as
+    /// [`Self::upload_staging_unfused`].
     fn upload_staging_packed(&self) -> Vec<Tensor> {
         let _ng = no_grad();
-        let (b, q, n, ch, h) = (self.b, self.n_dn, self.b * self.n_dn, 4 * self.reg_max, &self.host);
+        let (b, q, n, ch) = (self.b, self.n_dn, self.b * self.n_dn, 4 * self.reg_max);
         let (p, offs, vs) = pack_views(
             self.dev,
             &[
-                (&[&h[0]], &[b, q, ch]),
-                (&[&h[1]], &[b, q, self.nc]),
-                (&[&h[2]], &[b, q]),
+                (&[&self.h_box_base], &[b, q, ch]),
+                (&[&self.h_cls_base], &[b, q, self.nc]),
+                (&[&self.h_max_cls], &[b, q]),
                 (&[], &[b, q]),
-                (&[&h[3], &h[4], &h[5], &h[8]], &[4, n]),
-                (&[&h[6]], &[n, 4]),
-                (&[&h[7]], &[n, self.nc]),
-                (&[&h[9]], &[n, 1]),
+                (&[&self.h_ax, &self.h_ay, &self.h_st, &self.h_pos_w], &[4, n]),
+                (&[&self.h_gt], &[n, 4]),
+                (&[&self.h_onehot], &[n, self.nc]),
+                (&[&self.h_active], &[n, 1]),
             ],
         );
         let [box_b, cls_b, mc, ib, anc, gt, oh, am]: [Tensor; 8] = vs.try_into().unwrap();
@@ -272,53 +300,28 @@ impl CdnBench {
             [0, 1, 2, 3].map(|i| self.gt_boxes.narrow(1, i, 1).unwrap().squeeze(1).unwrap());
         let span = |lo: &Tensor, hi: &Tensor| hi.sub(lo).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
         let (w1, h1, w2, h2) = (span(&x1, &x2), span(&y1, &y2), span(&gx1, &gx2), span(&gy1, &gy2));
-        let gap = |a: &Tensor, b: &Tensor, c: &Tensor, d: &Tensor| {
-            a.sub(b).unwrap().relu().unwrap().mul(&c.sub(d).unwrap().relu().unwrap()).unwrap()
-        };
-        let inter = gap(
-            &x2.minimum(&gx2).unwrap(),
-            &x1.maximum(&gx1).unwrap(),
-            &y2.minimum(&gy2).unwrap(),
-            &y1.maximum(&gy1).unwrap(),
-        );
-        let union = w1
-            .mul(&h1)
-            .unwrap()
-            .add(&w2.mul(&h2).unwrap())
-            .unwrap()
-            .sub(&inter)
-            .unwrap()
-            .relu()
-            .unwrap()
-            .add_scalar(EPS)
-            .unwrap();
+        let iw = x2.minimum(&gx2).unwrap().sub(&x1.maximum(&gx1).unwrap()).unwrap().relu().unwrap();
+        let ih = y2.minimum(&gy2).unwrap().sub(&y1.maximum(&gy1).unwrap()).unwrap().relu().unwrap();
+        let inter = iw.mul(&ih).unwrap();
+        let area = w1.mul(&h1).unwrap().add(&w2.mul(&h2).unwrap()).unwrap();
+        let union = area.sub(&inter).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
         let iou = inter.div(&union).unwrap();
-        let sq_sum = |a: &Tensor, b: &Tensor| a.square().unwrap().add(&b.square().unwrap()).unwrap();
-        let c2 = sq_sum(
-            &x2.maximum(&gx2).unwrap().sub(&x1.minimum(&gx1).unwrap()).unwrap().relu().unwrap(),
-            &y2.maximum(&gy2).unwrap().sub(&y1.minimum(&gy1).unwrap()).unwrap().relu().unwrap(),
-        )
-        .add_scalar(EPS)
-        .unwrap();
-        let rho2 = sq_sum(
-            &gx1.add(&gx2).unwrap().sub(&x1).unwrap().sub(&x2).unwrap(),
-            &gy1.add(&gy2).unwrap().sub(&y1).unwrap().sub(&y2).unwrap(),
-        )
-        .mul_scalar(0.25)
-        .unwrap();
+        let cw = x2.maximum(&gx2).unwrap().sub(&x1.minimum(&gx1).unwrap()).unwrap().relu().unwrap();
+        let ch_b = y2.maximum(&gy2).unwrap().sub(&y1.minimum(&gy1).unwrap()).unwrap().relu().unwrap();
+        let dx = gx1.add(&gx2).unwrap().sub(&x1).unwrap().sub(&x2).unwrap();
+        let dy = gy1.add(&gy2).unwrap().sub(&y1).unwrap().sub(&y2).unwrap();
+        let rho2 = dx.square().unwrap().add(&dy.square().unwrap()).unwrap().mul_scalar(0.25).unwrap();
+        let c2 = cw.square().unwrap().add(&ch_b.square().unwrap()).unwrap().add_scalar(EPS).unwrap();
         let aspect = |w: &Tensor, h: &Tensor| {
             let u = w.sub(h).unwrap().div(&w.add(h).unwrap().add_scalar(EPS).unwrap()).unwrap();
             u.div(&u.square().unwrap().mul_scalar(0.28125).unwrap().add_scalar(1.0).unwrap()).unwrap()
         };
-        let v = aspect(&w2, &h2)
-            .sub(&aspect(&w1, &h1))
-            .unwrap()
-            .square()
-            .unwrap()
-            .mul_scalar(4.0 / (std::f32::consts::PI * std::f32::consts::PI))
-            .unwrap();
+        let v_scale = 4.0 / (std::f32::consts::PI * std::f32::consts::PI);
+        let v =
+            aspect(&w2, &h2).sub(&aspect(&w1, &h1)).unwrap().square().unwrap().mul_scalar(v_scale).unwrap();
         let alpha = with_no_grad(|| {
-            v.div(&v.sub(&iou).unwrap().add_scalar(1.0 + EPS).unwrap().maximum_scalar(EPS).unwrap()).unwrap()
+            let raw = v.sub(&iou).unwrap().add_scalar(1.0 + EPS).unwrap();
+            v.div(&raw.maximum_scalar(EPS).unwrap()).unwrap()
         });
         let ciou = iou
             .rsub_scalar(1.0)
@@ -328,18 +331,8 @@ impl CdnBench {
             .add(&v.mul(&alpha).unwrap())
             .unwrap();
         let sa = |a: &Tensor, b: &Tensor| {
-            a.sub(b)
-                .unwrap()
-                .div_scalar(640.0)
-                .unwrap()
-                .square()
-                .unwrap()
-                .add_scalar(1e-6)
-                .unwrap()
-                .sqrt()
-                .unwrap()
-                .sub_scalar(1e-3)
-                .unwrap()
+            let d = a.sub(b).unwrap().div_scalar(640.0).unwrap().square().unwrap();
+            d.add_scalar(1e-6).unwrap().sqrt().unwrap().sub_scalar(1e-3).unwrap()
         };
         let l1 = sa(&x1, &gx1)
             .add(&sa(&y1, &gy1))
@@ -405,10 +398,8 @@ impl CdnBench {
             ClsLossKind::Vfl => bce_pos.mul(&t_mat).unwrap(),
             ClsLossKind::Qfl if self.cls_cfg.qfl_beta == 0.0 => bce_pos.mul(&self.pos_onehot).unwrap(),
             ClsLossKind::Qfl => {
-                let (beta, d2) = (
-                    self.cls_cfg.qfl_beta,
-                    cls_logits.sigmoid().unwrap().sub(&t_mat).unwrap().square().unwrap(),
-                );
+                let beta = self.cls_cfg.qfl_beta;
+                let d2 = cls_logits.sigmoid().unwrap().sub(&t_mat).unwrap().square().unwrap();
                 let abs = || d2.add_scalar(1e-12).unwrap().sqrt().unwrap();
                 let w = if beta == 2.0 {
                     d2
@@ -423,11 +414,8 @@ impl CdnBench {
         let l_cls =
             neg_loss.add(&pos_loss).unwrap().sum_all().unwrap().mul_scalar(self.cls_cfg.cls_scale).unwrap();
         let il = self.d_iou[l].reshape([n]).unwrap();
-        let l_iou = il
-            .softplus()
-            .unwrap()
-            .sub(&il.mul(&iou_det).unwrap())
-            .unwrap()
+        let iou_bce = il.softplus().unwrap().sub(&il.mul(&iou_det).unwrap()).unwrap();
+        let l_iou = iou_bce
             .mul(&self.pos_weight)
             .unwrap()
             .sum_all()

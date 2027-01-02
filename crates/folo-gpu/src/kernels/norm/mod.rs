@@ -244,11 +244,39 @@ fn gen_bn_pointwise(spec: &Spec, bwd: bool) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 kernel_defs!(
-    STATS = "bn_stats", &[R, RW], |s| gen_bn_reduce(s, true, true, include_str!("../../shaders/bn_stats.wgsl"), "let c = wid.x; let chunk = wid.y; let t = bn_stats_thread(c, chunk, lid);", "let o = (c * pu(4u) + chunk) * 3u; PART[o] = acc.x; PART[o + 1u] = acc.y; PART[o + 2u] = acc.z;");
-    FINALIZE = "bn_finalize", &[R, R, R, RW, RW, RW, RW, RW], |s| gen_bn_reduce(s, true, false, include_str!("../../shaders/bn_finalize.wgsl"), "let c = wid.x; let t = bn_finalize_thread(c, lid);", "bn_finalize_write(c, acc.x, acc.y, acc.z);");
+    STATS = "bn_stats", &[R, RW], |s| gen_bn_reduce(
+        s,
+        true,
+        true,
+        include_str!("../../shaders/bn_stats.wgsl"),
+        "let c = wid.x; let chunk = wid.y; let t = bn_stats_thread(c, chunk, lid);",
+        "let o = (c * pu(4u) + chunk) * 3u; PART[o] = acc.x; PART[o + 1u] = acc.y; PART[o + 2u] = acc.z;",
+    );
+    FINALIZE = "bn_finalize", &[R, R, R, RW, RW, RW, RW, RW], |s| gen_bn_reduce(
+        s,
+        true,
+        false,
+        include_str!("../../shaders/bn_finalize.wgsl"),
+        "let c = wid.x; let t = bn_finalize_thread(c, lid);",
+        "bn_finalize_write(c, acc.x, acc.y, acc.z);",
+    );
     APPLY = "bn_apply", &[R, R, RW], |s| gen_bn_pointwise(s, false);
-    BWD_REDUCE = "bn_bwd_reduce", &[R, R, R, R, R, R, RW], |s| gen_bn_reduce(s, false, true, include_str!("../../shaders/bn_bwd_reduce.wgsl"), "let c = wid.x; let chunk = wid.y; let a = bn_bwd_reduce_thread(c, chunk, lid);", "let o = (c * pu(4u) + chunk) * 2u; PART[o] = v1; PART[o + 1u] = v2;");
-    BWD_FINALIZE = "bn_bwd_finalize", &[R, R, R, R, R, RW, RW, RW], |s| gen_bn_reduce(s, false, false, include_str!("../../shaders/bn_bwd_finalize.wgsl"), "let c = wid.x; let a = bn_bwd_finalize_thread(c, lid);", "bn_bwd_finalize_write(c, v1, v2);");
+    BWD_REDUCE = "bn_bwd_reduce", &[R, R, R, R, R, R, RW], |s| gen_bn_reduce(
+        s,
+        false,
+        true,
+        include_str!("../../shaders/bn_bwd_reduce.wgsl"),
+        "let c = wid.x; let chunk = wid.y; let a = bn_bwd_reduce_thread(c, chunk, lid);",
+        "let o = (c * pu(4u) + chunk) * 2u; PART[o] = v1; PART[o + 1u] = v2;",
+    );
+    BWD_FINALIZE = "bn_bwd_finalize", &[R, R, R, R, R, RW, RW, RW], |s| gen_bn_reduce(
+        s,
+        false,
+        false,
+        include_str!("../../shaders/bn_bwd_finalize.wgsl"),
+        "let c = wid.x; let a = bn_bwd_finalize_thread(c, lid);",
+        "bn_bwd_finalize_write(c, v1, v2);",
+    );
     BWD_DX = "bn_bwd_dx", &[R, R, R, RW], |s| gen_bn_pointwise(s, true);
 );
 

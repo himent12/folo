@@ -40,17 +40,20 @@ pub(crate) struct TensorInner {
 
 recycle!(TensorInner, weak);
 
-macro_rules! inline_getters {
-    ($( $(#[$m:meta])* $($doc:literal)? $vis:vis fn $name:ident(&$self:ident) -> $ret:ty { $body:expr } )*) => {
-        $( $(#[$m])* $(#[doc = $doc])? #[inline] $vis fn $name(&$self) -> $ret { $body } )*
-    };
-}
-
 impl TensorInner {
-    inline_getters! {
-        pub(crate) fn requires_grad_live(&self) -> bool { self.node.is_some() || self.requires_grad.load(Ordering::Relaxed) }
-        pub(crate) fn dtype(&self) -> DType { self.storage.dtype() }
-        pub(crate) fn device(&self) -> Device { self.storage.device() }
+    #[inline]
+    pub(crate) fn requires_grad_live(&self) -> bool {
+        self.node.is_some() || self.requires_grad.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn dtype(&self) -> DType {
+        self.storage.dtype()
+    }
+
+    #[inline]
+    pub(crate) fn device(&self) -> Device {
+        self.storage.device()
     }
 }
 
@@ -84,8 +87,14 @@ impl std::ops::Deref for BackendRef {
 pub struct Tensor(pub(crate) Shared<TensorInner>);
 
 macro_rules! tensor_fns {
-    ($( $(#[$m:meta])* $($doc:literal)? $vis:vis fn $name:ident $(<$($g:ident $(: $b:path)?),*>)? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $(#[doc = $doc])? $vis fn $name $(<$($g $(: $b)?),*>)? ($($args)*) $(-> $ret)? { $($body)* } )*
+    ($($($doc:literal)? $vis:vis fn $name:ident $(<$($g:ident : $b:path),*>)? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $($(#[doc = $doc])? $vis fn $name $(<$($g : $b),*>)? ($($args)*) $(-> $ret)? { $($body)* })*
+    };
+}
+
+macro_rules! inline_getters {
+    ($($($doc:literal)? $vis:vis fn $name:ident(&$self:ident) -> $ret:ty { $body:expr })*) => {
+        $($(#[doc = $doc])? #[inline] $vis fn $name(&$self) -> $ret { $body })*
     };
 }
 
@@ -107,13 +116,36 @@ macro_rules! track_wrappers {
 }
 
 impl Tensor {
+    pub(crate) fn from_cell(storage: Shared<StorageCell>, layout: Layout) -> Tensor {
+        Tensor(Shared::new(TensorInner {
+            id: TensorId::next(),
+            storage,
+            layout,
+            requires_grad: AtomicBool::new(false),
+            node: None,
+        }))
+    }
+
+    /// Wrap a storage as a contiguous tensor of `shape` (`storage.len() == shape.numel()`).
+    pub fn from_storage(storage: Storage, shape: impl Into<Shape>) -> Result<Tensor> {
+        let shape = shape.into();
+        if storage.len() != shape.numel() {
+            return Err(Error::invalid_shape(
+                "from_storage",
+                &shape,
+                format!("storage holds {} elements", storage.len()),
+            ));
+        }
+        Ok(Self::make(storage, shape))
+    }
+
+    pub(crate) fn make(storage: Storage, shape: Shape) -> Tensor {
+        debug_assert_eq!(storage.len(), shape.numel());
+        Self::from_cell(Shared::new(StorageCell::new(storage)), Layout::contiguous(shape))
+    }
+
     tensor_fns! {
-        pub(crate) fn from_cell(storage: Shared<StorageCell>, layout: Layout) -> Tensor { Tensor(Shared::new(TensorInner { id: TensorId::next(), storage, layout, requires_grad: AtomicBool::new(false), node: None })) }
-        /// Wrap a storage as a contiguous tensor of `shape` (`storage.len() == shape.numel()`).
-        pub fn from_storage(storage: Storage, shape: impl Into<Shape>) -> Result<Tensor> { let shape = shape.into(); if storage.len() != shape.numel() { return Err(Error::invalid_shape("from_storage", &shape, format!("storage holds {} elements", storage.len()))); } Ok(Self::make(storage, shape)) }
-        pub(crate) fn make(storage: Storage, shape: Shape) -> Tensor { debug_assert_eq!(storage.len(), shape.numel()); Self::from_cell(Shared::new(StorageCell::new(storage)), Layout::contiguous(shape)) }
         pub(crate) fn with_layout(&self, layout: Layout) -> Tensor { Self::from_cell(self.0.storage.clone(), layout) }
-        pub(crate) fn uninit_with(shape: impl Into<Shape>, dtype: DType, device: Device) -> Result<Tensor> { let shape = shape.into(); let s = if device.is_cpu() && dtype == DType::F32 { Storage::Cpu(CpuStorage::F32(crate::cpu::alloc_uninit(shape.numel()))) } else { backend::backend(device)?.alloc_uninit(device, dtype, shape.numel())? }; Ok(Self::make(s, shape)) }
         "A tensor from host data." pub fn from_vec<T: Element>(data: Vec<T>, shape: impl Into<Shape>) -> Result<Tensor> { Self::from_storage(Storage::Cpu(T::into_storage(data)), shape) }
         "A tensor from a host slice (copied)." pub fn from_slice<T: Element>(data: &[T], shape: impl Into<Shape>) -> Result<Tensor> { Self::from_vec(data.to_vec(), shape) }
         "A tensor from raw native-endian bytes." pub fn from_bytes(bytes: &[u8], dtype: DType, shape: impl Into<Shape>) -> Result<Tensor> { Self::from_storage(Storage::Cpu(CpuStorage::from_bytes(bytes, dtype)?), shape) }
@@ -126,69 +158,40 @@ impl Tensor {
         "Zeros with this tensor's shape, dtype and device." pub fn zeros_like(&self) -> Result<Tensor> { self.full_like(0.0) }
         "Ones with this tensor's shape, dtype and device." pub fn ones_like(&self) -> Result<Tensor> { self.full_like(1.0) }
         "`value` everywhere, with this tensor's shape, dtype and device." pub fn full_like(&self, value: f64) -> Result<Tensor> { Self::full_with(self.shape(), value, self.dtype(), self.device()) }
-        /// `start, start + step, ..` up to (excluding) `end`, as `F32`.
-        pub fn arange(start: f32, end: f32, step: f32) -> Result<Tensor> { if step == 0.0 || !step.is_finite() || !start.is_finite() || !end.is_finite() { return Err(Error::invalid_arg("arange", format!("bad range {start}..{end} step {step}"))); } let n = ((end - start) / step).ceil().max(0.0) as usize; Self::from_vec((0..n).map(|i| start + i as f32 * step).collect(), [n]) }
-        /// `start..end` as `I64` (for index tensors).
-        pub fn arange_i64(start: i64, end: i64) -> Tensor { let v: Vec<i64> = (start..end.max(start)).collect(); let n = v.len(); Self::make(Storage::Cpu(CpuStorage::I64(v)), Shape::new(&[n])) }
-        /// The `n x n` identity matrix, `F32`.
-        pub fn eye(n: usize) -> Tensor { let mut v = vec![0f32; n * n]; for i in 0..n { v[i * n + i] = 1.0; } Self::make(Storage::Cpu(CpuStorage::F32(v)), Shape::new(&[n, n])) }
-        /// Uniform samples in `[lo, hi)`, `F32` on the CPU.
-        pub fn rand_uniform(shape: impl Into<Shape>, lo: f32, hi: f32, rng: &mut Rng) -> Tensor { let shape = shape.into(); Self::make(Storage::Cpu(CpuStorage::F32((0..shape.numel()).map(|_| rng.uniform(lo, hi)).collect())), shape) }
-        /// Normal samples `(mean, std)`, `F32` on the CPU.
-        pub fn randn(shape: impl Into<Shape>, mean: f32, std: f32, rng: &mut Rng) -> Tensor { let shape = shape.into(); let mut v = vec![0f32; shape.numel()]; rng.fill_normal(&mut v, mean, std); Self::make(Storage::Cpu(CpuStorage::F32(v)), shape) }
         "Size of dimension `d` (negative counts from the end)." pub fn dim(&self, d: impl crate::Dim) -> Result<usize> { self.shape().dim(d) }
         "True if `self` and `other` share a storage buffer." pub fn same_storage(&self, other: &Tensor) -> bool { Shared::ptr_eq(&self.0.storage, &other.0.storage) }
         "Opaque storage identity (the address of the inner storage cell; no lock acquired). Only valid for comparing concurrently live tensors; a dropped storage's address may be reused by a later allocation." pub fn storage_ptr_id(&self) -> usize { Shared::as_ptr(&self.0.storage) as usize }
         "Mark this leaf as requiring grad and return it." pub fn requires_grad_(self) -> Tensor { self.set_requires_grad(true); self }
-        /// Set whether this leaf requires grad.
-        ///
-        /// Affects subsequent recorded ops. Enabling `requires_grad` after a forward pass does not
-        /// retroactively differentiate ops already recorded while it was `false`, whereas disabling it
-        /// still suppresses gradient delivery for live leaves.
-        pub fn set_requires_grad(&self, on: bool) { self.0.requires_grad.store(on, Ordering::Relaxed) }
         "New tensor sharing the data, cut from the graph." pub fn detach(&self) -> Tensor { self.with_layout(self.0.layout.clone()) }
-        fn scalar_seed(&self, op: &str, with_op: &str) -> Result<Tensor> { if self.numel() != 1 { return Err(Error::Autograd(format!("{op}() needs a single-element tensor, got shape {}; use {with_op}(grad)", self.shape()))); } self.ones_like() }
-        /// Reverse-mode gradients of this single-element tensor w.r.t. every contributing grad leaf.
-        pub fn backward(&self) -> Result<Grads> { autograd::backward(self, self.scalar_seed("backward", "backward_with")?) }
         "Reverse-mode gradients seeded with `grad` (same shape as `self`)." pub fn backward_with(&self, grad: &Tensor) -> Result<Grads> { autograd::backward(self, grad.detach()) }
-        /// Like [`Tensor::backward`], consuming the autograd graph progressively to free saved
-        /// activations and intermediate gradients as reverse traversal walks backward.
-        ///
-        /// Each reachable graph node can be consumed at most once; running backward again on a clone
-        /// or another root sharing already-consumed nodes returns [`Error::Autograd`].
-        pub fn backward_consuming(self) -> Result<Grads> { let seed = self.scalar_seed("backward_consuming", "backward_with_consuming")?; autograd::backward_consuming(self, seed) }
-        /// Like [`Tensor::backward_with`], consuming the autograd graph progressively to free saved
-        /// activations and intermediate gradients as reverse traversal walks backward.
-        ///
-        /// Each reachable graph node can be consumed at most once; running backward again on a clone
-        /// or another root sharing already-consumed nodes returns [`Error::Autograd`].
-        pub fn backward_with_consuming(self, grad: &Tensor) -> Result<Grads> { autograd::backward_consuming(self, grad.detach()) }
-        #[inline] pub(crate) fn needs_track(inputs: &[&Tensor]) -> bool { autograd::is_grad_enabled() && inputs.iter().any(|t| t.requires_grad()) }
-        /// This op input as its backward closure keeps it: a tensor to read under `no_grad`.
-        ///
-        /// Shares the handle of a result instead of making a detached one. The node it came from is held by the op's
-        /// [`GraphEdge`] anyway. A leaf is always detached: it may start to require grad later, and the edges of other ops
-        /// must be able to tell when the caller has dropped it. Only for inputs: any other tensor would hold its graph from
-        /// inside the closure.
-        #[inline] pub(crate) fn captured(&self) -> Tensor { if self.is_leaf() { self.detach() } else { self.clone() } }
-        /// `self` cut from the graph, reusing the handle when nothing else holds it.
-        fn into_detached(mut self) -> Tensor { if Shared::get_mut(&mut self.0).is_some_and(|t| t.node.is_none() && !*t.requires_grad.get_mut()) { self } else { self.detach() } }
-        #[inline] pub(crate) fn is_uniquely_owned(&mut self) -> bool { Shared::get_mut(&mut self.0).is_some_and(|inner| Shared::get_mut(&mut inner.storage).is_some()) }
         pub(crate) fn backend(&self) -> Result<BackendRef> { BackendRef::of(self.device()) }
         "Elements in row-major order as host data (downloads from device if needed)." pub fn to_cpu_storage(&self) -> Result<CpuStorage> { let b = self.backend()?; self.with_view(|v| b.download(v)) }
-        /// Run `f` with a backend [`View`] of this tensor (read-locked for the duration).
-        pub fn with_view<R>(&self, f: impl FnOnce(View<'_>) -> R) -> R { let s = self.0.storage.read(); f(View::of_cell(&s, &self.0.layout, self.0.storage.derived())) }
-        /// Run `f` with backend [`View`]s of `ts`, holding one deduplicated read lock per distinct storage cell
-        /// across the entire call (so views sharing a cell never self-deadlock and no borrowed storage can be
-        /// mutated or replaced before `f` finishes).
-        pub fn with_views<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R { crate::ops::with_views_dyn(ts, f) }
-        /// Non-blocking deduplicated read [`View`]s across `ts`: acquires one `try_read` guard per distinct
-        /// storage cell and invokes `f`, returning `None` immediately if any input storage is write-locked.
-        pub fn try_with_views<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> Option<R> { crate::ops::try_with_views_dyn(ts, f) }
-        /// Rows of a rank-2 tensor.
-        pub fn to_vec2<T: Element>(&self) -> Result<Vec<Vec<T>>> { let (r, c) = self.dims2()?; let v = self.to_vec::<T>()?; Ok(if c == 0 { vec![vec![]; r] } else { v.chunks(c).map(<[T]>::to_vec).collect() }) }
-        /// Single element of a one-element tensor.
-        pub fn item<T: Element>(&self) -> Result<T> { if self.numel() != 1 { return Err(Error::invalid_shape("item", self.shape(), "expected exactly one element")); } Ok(self.to_vec::<T>()?[0]) }
+    }
+
+    pub(crate) fn uninit_with(shape: impl Into<Shape>, dtype: DType, device: Device) -> Result<Tensor> {
+        let shape = shape.into();
+        let s = if device.is_cpu() && dtype == DType::F32 {
+            Storage::Cpu(CpuStorage::F32(crate::cpu::alloc_uninit(shape.numel())))
+        } else {
+            backend::backend(device)?.alloc_uninit(device, dtype, shape.numel())?
+        };
+        Ok(Self::make(s, shape))
+    }
+
+    /// `start, start + step, ..` up to (excluding) `end`, as `F32`.
+    pub fn arange(start: f32, end: f32, step: f32) -> Result<Tensor> {
+        if step == 0.0 || !step.is_finite() || !start.is_finite() || !end.is_finite() {
+            return Err(Error::invalid_arg("arange", format!("bad range {start}..{end} step {step}")));
+        }
+        let n = ((end - start) / step).ceil().max(0.0) as usize;
+        Self::from_vec((0..n).map(|i| start + i as f32 * step).collect(), [n])
+    }
+
+    /// `start..end` as `I64` (for index tensors).
+    pub fn arange_i64(start: i64, end: i64) -> Tensor {
+        let v: Vec<i64> = (start..end.max(start)).collect();
+        let n = v.len();
+        Self::make(Storage::Cpu(CpuStorage::I64(v)), Shape::new(&[n]))
     }
 
     /// `n` evenly spaced values from `start` to `end` inclusive, as `F32`.
@@ -204,6 +207,32 @@ impl Tensor {
             }
         };
         Self::make(Storage::Cpu(CpuStorage::F32(v)), Shape::new(&[n]))
+    }
+
+    /// The `n x n` identity matrix, `F32`.
+    pub fn eye(n: usize) -> Tensor {
+        let mut v = vec![0f32; n * n];
+        for i in 0..n {
+            v[i * n + i] = 1.0;
+        }
+        Self::make(Storage::Cpu(CpuStorage::F32(v)), Shape::new(&[n, n]))
+    }
+
+    /// Uniform samples in `[lo, hi)`, `F32` on the CPU.
+    pub fn rand_uniform(shape: impl Into<Shape>, lo: f32, hi: f32, rng: &mut Rng) -> Tensor {
+        let shape = shape.into();
+        Self::make(
+            Storage::Cpu(CpuStorage::F32((0..shape.numel()).map(|_| rng.uniform(lo, hi)).collect())),
+            shape,
+        )
+    }
+
+    /// Normal samples `(mean, std)`, `F32` on the CPU.
+    pub fn randn(shape: impl Into<Shape>, mean: f32, std: f32, rng: &mut Rng) -> Tensor {
+        let shape = shape.into();
+        let mut v = vec![0f32; shape.numel()];
+        rng.fill_normal(&mut v, mean, std);
+        Self::make(Storage::Cpu(CpuStorage::F32(v)), shape)
     }
 
     fn philox_on(
@@ -290,13 +319,6 @@ impl Tensor {
         "True if this tensor was not produced by a recorded op." pub fn is_leaf(&self) -> bool { self.0.node.is_none() }
         "Name of the op that produced this tensor, if recorded." pub fn grad_fn_name(&self) -> Option<&'static str> { self.0.node.as_ref().map(|n| n.op) }
         "Storage mutation version, bumped by in-place writes and conversions." pub fn storage_version(&self) -> u64 { self.0.storage.version() }
-        /// Compare this generation across read-locked views to detect intervening writes.
-        /// Every writer advances it under the exclusive lock, including unversioned writes.
-        /// [`Self::storage_version`] can advance while a writer is still waiting.
-        pub fn storage_write_generation(&self) -> u64 { self.0.storage.write_generation() }
-        /// Whether this tensor's storage currently holds a cached `F16` shadow populated by [`Tensor::to_f16_cached`]
-        /// or [`Tensor::prewarm_f16_caches`].
-        pub fn has_f16_cache(&self) -> bool { self.0.storage.has_f16_cache() }
         "Number of live handles (tensors, views, and saved autograd nodes) sharing this storage." pub fn storage_ref_count(&self) -> usize { Shared::strong_count(&self.0.storage) }
         pub(crate) fn node(&self) -> Option<&Node> { self.0.node.as_deref() }
         pub(crate) fn node_arc(&self) -> Option<Shared<Node>> { self.0.node.clone() }
@@ -305,10 +327,63 @@ impl Tensor {
         pub(crate) fn saved_cell(&self) -> (Shared<StorageCell>, u64) { (self.0.storage.clone(), self.storage_version()) }
     }
 
+    #[inline]
+    pub(crate) fn is_uniquely_owned(&mut self) -> bool {
+        Shared::get_mut(&mut self.0).is_some_and(|inner| Shared::get_mut(&mut inner.storage).is_some())
+    }
+
     dims_n! {
         "Two dims of a rank-2 tensor." dims2 -> (usize, usize) : [a, b] rank "2";
         "Three dims of a rank-3 tensor." dims3 -> (usize, usize, usize) : [a, b, c] rank "3";
         "Four dims of a rank-4 tensor." dims4 -> (usize, usize, usize, usize) : [a, b, c, d] rank "4";
+    }
+
+    /// Set whether this leaf requires grad.
+    ///
+    /// Affects subsequent recorded ops. Enabling `requires_grad` after a forward pass does not
+    /// retroactively differentiate ops already recorded while it was `false`, whereas disabling it
+    /// still suppresses gradient delivery for live leaves.
+    pub fn set_requires_grad(&self, on: bool) {
+        self.0.requires_grad.store(on, Ordering::Relaxed)
+    }
+
+    fn scalar_seed(&self, op: &str, with_op: &str) -> Result<Tensor> {
+        if self.numel() != 1 {
+            return Err(Error::Autograd(format!(
+                "{op}() needs a single-element tensor, got shape {}; use {with_op}(grad)",
+                self.shape()
+            )));
+        }
+        self.ones_like()
+    }
+
+    /// Reverse-mode gradients of this single-element tensor w.r.t. every contributing grad leaf.
+    pub fn backward(&self) -> Result<Grads> {
+        autograd::backward(self, self.scalar_seed("backward", "backward_with")?)
+    }
+
+    /// Like [`Tensor::backward`], consuming the autograd graph progressively to free saved
+    /// activations and intermediate gradients as reverse traversal walks backward.
+    ///
+    /// Each reachable graph node can be consumed at most once; running backward again on a clone
+    /// or another root sharing already-consumed nodes returns [`Error::Autograd`].
+    pub fn backward_consuming(self) -> Result<Grads> {
+        let seed = self.scalar_seed("backward_consuming", "backward_with_consuming")?;
+        autograd::backward_consuming(self, seed)
+    }
+
+    /// Like [`Tensor::backward_with`], consuming the autograd graph progressively to free saved
+    /// activations and intermediate gradients as reverse traversal walks backward.
+    ///
+    /// Each reachable graph node can be consumed at most once; running backward again on a clone
+    /// or another root sharing already-consumed nodes returns [`Error::Autograd`].
+    pub fn backward_with_consuming(self, grad: &Tensor) -> Result<Grads> {
+        autograd::backward_consuming(self, grad.detach())
+    }
+
+    #[inline]
+    pub(crate) fn needs_track(inputs: &[&Tensor]) -> bool {
+        autograd::is_grad_enabled() && inputs.iter().any(|t| t.requires_grad())
     }
 
     #[inline]
@@ -344,6 +419,24 @@ impl Tensor {
             c
         });
         self.record(op, inputs, cells, BackwardFn::new(make_bw(out_copy)))
+    }
+
+    /// This op input as its backward closure keeps it: a tensor to read under `no_grad`.
+    ///
+    /// Shares the handle of a result instead of making a detached one. The node it came from is held by the op's
+    /// [`GraphEdge`] anyway. A leaf is always detached: it may start to require grad later, and the edges of other ops
+    /// must be able to tell when the caller has dropped it. Only for inputs: any other tensor would hold its graph from
+    /// inside the closure.
+    #[inline]
+    pub(crate) fn captured(&self) -> Tensor {
+        if self.is_leaf() { self.detach() } else { self.clone() }
+    }
+
+    /// `self` cut from the graph, reusing the handle when nothing else holds it.
+    fn into_detached(mut self) -> Tensor {
+        let plain =
+            Shared::get_mut(&mut self.0).is_some_and(|t| t.node.is_none() && !*t.requires_grad.get_mut());
+        if plain { self } else { self.detach() }
     }
 
     /// Record a downstream op on `output`, version-checking `saved` and, if `with_output`, `output` itself.
@@ -537,6 +630,13 @@ impl Tensor {
         }))
     }
 
+    /// Whether this tensor's storage currently holds a cached `F16` shadow populated by [`Tensor::to_f16_cached`]
+    /// or [`Tensor::prewarm_f16_caches`].
+    #[inline]
+    pub fn has_f16_cache(&self) -> bool {
+        self.0.storage.has_f16_cache()
+    }
+
     /// Batch-populates the cached `F16` shadows of eligible full-storage contiguous `F32` tensors on
     /// `F16`-capable device backends via [`backend::Backend::cast_many_f32_to_f16`].
     ///
@@ -649,6 +749,33 @@ impl Tensor {
         crate::with_no_grad(|| self.to_dtype(DType::F16))
     }
 
+    /// Compare this generation across read-locked views to detect intervening writes.
+    /// Every writer advances it under the exclusive lock, including unversioned writes.
+    /// [`Self::storage_version`] can advance while a writer is still waiting.
+    #[inline]
+    pub fn storage_write_generation(&self) -> u64 {
+        self.0.storage.write_generation()
+    }
+
+    /// Run `f` with a backend [`View`] of this tensor (read-locked for the duration).
+    pub fn with_view<R>(&self, f: impl FnOnce(View<'_>) -> R) -> R {
+        let s = self.0.storage.read();
+        f(View::of_cell(&s, &self.0.layout, self.0.storage.derived()))
+    }
+
+    /// Run `f` with backend [`View`]s of `ts`, holding one deduplicated read lock per distinct storage cell
+    /// across the entire call (so views sharing a cell never self-deadlock and no borrowed storage can be
+    /// mutated or replaced before `f` finishes).
+    pub fn with_views<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R {
+        crate::ops::with_views_dyn(ts, f)
+    }
+
+    /// Non-blocking deduplicated read [`View`]s across `ts`: acquires one `try_read` guard per distinct
+    /// storage cell and invokes `f`, returning `None` immediately if any input storage is write-locked.
+    pub fn try_with_views<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> Option<R> {
+        crate::ops::try_with_views_dyn(ts, f)
+    }
+
     /// Value derived from this CPU `F32` tensor's row-major elements, cached with its storage until next write.
     pub fn derived_f32<T: std::any::Any + Send + Sync>(
         &self,
@@ -678,6 +805,21 @@ impl Tensor {
             ));
         }
         Ok(T::from_storage(self.to_cpu_storage()?).expect("dtype"))
+    }
+
+    /// Rows of a rank-2 tensor.
+    pub fn to_vec2<T: Element>(&self) -> Result<Vec<Vec<T>>> {
+        let (r, c) = self.dims2()?;
+        let v = self.to_vec::<T>()?;
+        Ok(if c == 0 { vec![vec![]; r] } else { v.chunks(c).map(<[T]>::to_vec).collect() })
+    }
+
+    /// Single element of a one-element tensor.
+    pub fn item<T: Element>(&self) -> Result<T> {
+        if self.numel() != 1 {
+            return Err(Error::invalid_shape("item", self.shape(), "expected exactly one element"));
+        }
+        Ok(self.to_vec::<T>()?[0])
     }
 
     /// Run `f` on elements as one contiguous `&[f32]` (CPU, `F32`), borrowing when contiguous.

@@ -59,50 +59,72 @@ pub fn write_checkpoint(
     })
 }
 
-/// Defines compact checksum helpers while preserving doc comments.
-macro_rules! crc_fns {
-    ($($tt:tt)*) => { $($tt)* };
+fn is_ema(e: &Entry<'_>) -> bool {
+    e.name.starts_with("ema.")
 }
-
-crc_fns! {
-    fn is_ema(e: &Entry<'_>) -> bool { e.name.starts_with("ema.") }
-    /// Whether what `reads` needs of `file` is what was written. `None` if the file has no checksum.
-    pub fn intact(file: &FoloFile, reads: Reads) -> Option<bool> {
-        let train = &file.checkpoint()?.train;
-        let written = |key: &str| train.get(key)?.as_u64();
-        let averaged = reads == Reads::Averaged && file.has_ema() && file.source_names(Source::Ema).iter().all(|(_, name)| name.starts_with("ema."));
-        if averaged && let Some(ema) = written(EMA_CRC_KEY) { return Some(file.ema_crc32().map(u64::from) == Some(ema)); }
-        Some(written(DATA_CRC_KEY)? == u64::from(file.data_crc32()))
+/// Whether what `reads` needs of `file` is what was written. `None` if the file has no checksum.
+pub fn intact(file: &FoloFile, reads: Reads) -> Option<bool> {
+    let train = &file.checkpoint()?.train;
+    let written = |key: &str| train.get(key)?.as_u64();
+    let averaged = reads == Reads::Averaged
+        && file.has_ema()
+        && file.source_names(Source::Ema).iter().all(|(_, name)| name.starts_with("ema."));
+    if averaged && let Some(ema) = written(EMA_CRC_KEY) {
+        return Some(file.ema_crc32().map(u64::from) == Some(ema));
     }
-    /// Refuses a damaged checkpoint before its weights go into a new file or another model. The damage would go along, and
-    /// nothing would show it later: a weights file has no checksum, and inference does not compare the one of a checkpoint. A
-    /// file without one passes. The message calls the file `shown`.
-    pub fn check_weights(file: &FoloFile, reads: Reads, shown: impl Display) -> Result<()> { if intact(file, reads) == Some(false) { Err(damaged(shown, "")) } else { Ok(()) } }
-    /// Refuses a damaged checkpoint before a run starts from its trained weights. Such a start looks like a good one: every
-    /// tensor has the right name and shape. If the averaged weights are whole, the message has `averaged` too, which says how
-    /// to start from those. A file without a checksum passes. The message calls the file `shown`.
-    pub fn check_start(file: &FoloFile, shown: impl Display, averaged: &str) -> Result<()> {
-        if intact(file, Reads::All) != Some(false) { return Ok(()); }
-        let way_out = if intact(file, Reads::Averaged) == Some(true) { format!("Its averaged weights are whole: {averaged}. ") } else { String::new() };
-        Err(damaged(shown, &way_out))
+    Some(written(DATA_CRC_KEY)? == u64::from(file.data_crc32()))
+}
+/// Refuses a damaged checkpoint before its weights go into a new file or another model. The damage would go along, and
+/// nothing would show it later: a weights file has no checksum, and inference does not compare the one of a checkpoint. A
+/// file without one passes. The message calls the file `shown`.
+pub fn check_weights(file: &FoloFile, reads: Reads, shown: impl Display) -> Result<()> {
+    if intact(file, reads) == Some(false) { Err(damaged(shown, "")) } else { Ok(()) }
+}
+/// Refuses a damaged checkpoint before a run starts from its trained weights. Such a start looks like a good one: every
+/// tensor has the right name and shape. If the averaged weights are whole, the message has `averaged` too, which says how
+/// to start from those. A file without a checksum passes. The message calls the file `shown`.
+pub fn check_start(file: &FoloFile, shown: impl Display, averaged: &str) -> Result<()> {
+    if intact(file, Reads::All) != Some(false) {
+        return Ok(());
     }
-    fn damaged(shown: impl Display, way_out: &str) -> Error {
-        Error::Load(format!("{shown} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied here. {way_out}A tool that changes a checkpoint has to update or remove its checksums (docs/FORMAT.md)"))
+    let way_out = if intact(file, Reads::Averaged) == Some(true) {
+        format!("Its averaged weights are whole: {averaged}. ")
+    } else {
+        String::new()
+    };
+    Err(damaged(shown, &way_out))
+}
+fn damaged(shown: impl Display, way_out: &str) -> Error {
+    Error::Load(format!(
+        "{shown} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied here. {way_out}A tool that changes a checkpoint has to update or remove its checksums (docs/FORMAT.md)"
+    ))
+}
+/// Refuses `file`, opened from `path` to continue its run, if its tensors are not the ones that were written. Zeros or
+/// parts of another file leave the container readable, and the run would train on with them. The message calls the file
+/// `shown` and says what to do, because the server shows a failed run's message only.
+pub fn check_checkpoint(file: &FoloFile, path: &Path, shown: &str) -> Result<()> {
+    if intact(file, Reads::All) != Some(false) {
+        return Ok(());
     }
-    /// Refuses `file`, opened from `path` to continue its run, if its tensors are not the ones that were written. Zeros or
-    /// parts of another file leave the container readable, and the run would train on with them. The message calls the file
-    /// `shown` and says what to do, because the server shows a failed run's message only.
-    pub fn check_checkpoint(file: &FoloFile, path: &Path, shown: &str) -> Result<()> {
-        if intact(file, Reads::All) != Some(false) { return Ok(()); }
-        let best = FoloFile::open(path.with_file_name("best.folo")).ok()
-            .filter(|f| f.task() == file.task() && intact(f, Reads::All) == Some(true))
-            .and_then(|f| Some(f.checkpoint()?.epoch))
-            .map_or_else(String::new, |epoch| format!(", or resume from best.folo next to it if that is from the same run (whole, epoch {epoch})"));
-        let fresh = if file.task() != TaskKind::Detect { "Otherwise start a new run" }
-        else if intact(file, Reads::Averaged) == Some(true) { "The averaged weights of the refused file are whole: --set transfer_load_ema=true with --weights starts a new run" }
-        else { "If it was changed on purpose, update or remove its checksums (docs/FORMAT.md)" };
-        Err(Error::Load(format!("{shown} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied here{best}. {fresh}")))
-    }
+    let best = FoloFile::open(path.with_file_name("best.folo"))
+        .ok()
+        .filter(|f| f.task() == file.task() && intact(f, Reads::All) == Some(true))
+        .and_then(|f| Some(f.checkpoint()?.epoch))
+        .map_or_else(String::new, |epoch| {
+            format!(
+                ", or resume from best.folo next to it if that is from the same run (whole, epoch {epoch})"
+            )
+        });
+    let fresh = if file.task() != TaskKind::Detect {
+        "Otherwise start a new run"
+    } else if intact(file, Reads::Averaged) == Some(true) {
+        "The averaged weights of the refused file are whole: --set transfer_load_ema=true with --weights starts a new run"
+    } else {
+        "If it was changed on purpose, update or remove its checksums (docs/FORMAT.md)"
+    };
+    Err(Error::Load(format!(
+        "{shown} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied here{best}. {fresh}"
+    )))
 }
 
 /// Passes the data section on to `w` and adds up both checksums. It reads no byte twice and uses no other thread.

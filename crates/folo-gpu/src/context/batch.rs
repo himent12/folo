@@ -67,11 +67,6 @@ impl Batch {
     }
 }
 
-/// Generates concise batch-management methods while preserving doc comments.
-macro_rules! batch_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
 /// Wraps an encoded GPU operation in optional timestamp profiler queries.
 macro_rules! timed {
     ($self:expr, $label:expr, $target:expr, $body:expr) => {{
@@ -88,33 +83,140 @@ macro_rules! timed {
 }
 
 impl GpuContext {
-    batch_fns! {
-        pub(super) fn lock_for_submit(&self) -> LockedBatch<'_> { LockedBatch { batch: self.batch(), plan_retired: RetireOnDrop { ctx: self, retired: Retired::None }, device_use: None } }
-        pub(super) fn sweep_binds_locked(&self, guard: &mut LockedBatch<'_>) { let retired = self.sweep_binds(&mut guard.batch); guard.plan_retired.retired.merge(retired); }
-        /// Number of compiled pipelines in the cache.
-        pub fn pipeline_count(&self) -> usize { self.inner.kernels.read().expect("kernel lock").len() }
-        /// Copies `len` bytes between buffers in stream order.
-        pub fn copy(&self, src: &wgpu::Buffer, src_off: u64, dst: &wgpu::Buffer, dst_off: u64, len: u64) { let _ = self.copy_recorded(src, src_off, dst, dst_off, len); }
-        fn encode_bytes_op(&self, name: &'static str, bytes: u64, kind: impl FnOnce() -> TracedKind, f: impl FnOnce(&mut wgpu::CommandEncoder)) -> bool { let captured = self.record(|| TracedOp { name, spec: String::new(), groups: [(bytes / 4).min(u32::MAX as u64) as u32, 1, 1], kind: kind() }); let mut b = self.lock_for_submit(); let enc = self.encoder(&mut b); timed!(self, name, enc, f(enc)); self.bump(&mut b); captured }
-        /// Like [`GpuContext::copy`], returning whether an active trace or plan recording captured it.
-        pub(super) fn copy_recorded(&self, src: &wgpu::Buffer, src_off: u64, dst: &wgpu::Buffer, dst_off: u64, len: u64) -> bool { len != 0 && self.encode_bytes_op("copy", len, || TracedKind::Copy { src: src.clone(), src_off, dst: dst.clone(), dst_off, len }, |enc| enc.copy_buffer_to_buffer(src, src_off, dst, dst_off, len)) }
-        /// Zeroes the first `bytes` bytes of `buf` (rounded up to 4) in stream order.
-        pub fn clear(&self, buf: &wgpu::Buffer, bytes: u64) { let bytes = bytes.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).min(buf.size()); if bytes > 0 { self.encode_bytes_op("clear", bytes, || TracedKind::Clear { buf: buf.clone(), bytes }, |enc| enc.clear_buffer(buf, 0, Some(bytes))); } }
-        /// Submits the open batch without waiting.
-        pub fn flush(&self) { let mut b = self.lock_for_submit(); self.submit(&mut b); }
-        pub(super) fn encoder<'b>(&self, b: &'b mut Batch) -> &'b mut wgpu::CommandEncoder { b.pass = None; b.last_pipeline = None; b.encoder.get_or_insert_with(|| self.inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("folo-gpu batch") })) }
-        fn bump<'a>(&'a self, b: &mut LockedBatch<'a>) { b.dispatches += 1; let every = self.inner.flush_every.load(Ordering::Relaxed); if b.dispatches >= b.limit.min(every) { self.submit_behind(b); b.limit = (b.limit * 2).min(every); } }
-        #[cfg(target_arch = "wasm32")] pub(super) fn submit_behind<'a>(&'a self, guard: &mut LockedBatch<'a>) -> bool { self.submit(guard).is_some() }
-        /// Compiles or fetches from the cache the pipeline for `def` specialised with `spec`.
-        pub(crate) fn kernel(&self, def: &'static KernelDef, spec: Spec) -> Result<Arc<Kernel>> { let key = KernelKey { name: def.name, spec }; if let Some(k) = self.inner.kernels.read().expect("kernel lock").get(&key).cloned() { if !self.recorded(&k) { self.record_use(&key, &k); } return Ok(k); } self.first_use(def, key) }
-        pub(super) fn sweep_binds(&self, b: &mut Batch) -> Retired { let retired = self.pool().take_retired(); match &retired { Retired::None => {} Retired::Some(ids) => b.binds.retire(ids), Retired::All => b.binds.clear() } retired }
-        /// Toggles the bind-group cache on or off (turning it off clears existing entries).
-        pub fn set_bind_cache(&self, on: bool) { let mut b = self.batch(); b.binds.off = !on; if !on { b.binds.clear(); } }
-        /// Number of cached bind groups.
-        pub fn bind_cache_len(&self) -> usize { self.batch().binds.len() }
-        #[cfg(test)] pub(crate) fn bind_index_size(&self) -> (usize, usize) { self.batch().binds.index_size() }
-        /// 1-D launch grid folded into x/y when exceeding `max_workgroups_per_dim`.
-        pub(crate) fn grid_1d(&self, threads: u64, wg: u32) -> Result<[u32; 3]> { let (groups, max) = (threads.div_ceil(wg as u64), self.inner.caps.max_workgroups_per_dim as u64); if groups <= max { return Ok([groups as u32, 1, 1]); } let y = groups.div_ceil(max); limit_error_if!(y > max, format!("{threads} threads do not fit one dispatch")); Ok([max as u32, y as u32, 1]) }
+    pub(super) fn lock_for_submit(&self) -> LockedBatch<'_> {
+        LockedBatch {
+            batch: self.batch(),
+            plan_retired: RetireOnDrop { ctx: self, retired: Retired::None },
+            device_use: None,
+        }
+    }
+    pub(super) fn sweep_binds_locked(&self, guard: &mut LockedBatch<'_>) {
+        let retired = self.sweep_binds(&mut guard.batch);
+        guard.plan_retired.retired.merge(retired);
+    }
+    /// Number of compiled pipelines in the cache.
+    pub fn pipeline_count(&self) -> usize {
+        self.inner.kernels.read().expect("kernel lock").len()
+    }
+    /// Copies `len` bytes between buffers in stream order.
+    pub fn copy(&self, src: &wgpu::Buffer, src_off: u64, dst: &wgpu::Buffer, dst_off: u64, len: u64) {
+        let _ = self.copy_recorded(src, src_off, dst, dst_off, len);
+    }
+    fn encode_bytes_op(
+        &self,
+        name: &'static str,
+        bytes: u64,
+        kind: impl FnOnce() -> TracedKind,
+        f: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> bool {
+        let captured = self.record(|| TracedOp {
+            name,
+            spec: String::new(),
+            groups: [(bytes / 4).min(u32::MAX as u64) as u32, 1, 1],
+            kind: kind(),
+        });
+        let mut b = self.lock_for_submit();
+        let enc = self.encoder(&mut b);
+        timed!(self, name, enc, f(enc));
+        self.bump(&mut b);
+        captured
+    }
+    /// Like [`GpuContext::copy`], returning whether an active trace or plan recording captured it.
+    pub(super) fn copy_recorded(
+        &self,
+        src: &wgpu::Buffer,
+        src_off: u64,
+        dst: &wgpu::Buffer,
+        dst_off: u64,
+        len: u64,
+    ) -> bool {
+        len != 0
+            && self.encode_bytes_op(
+                "copy",
+                len,
+                || TracedKind::Copy { src: src.clone(), src_off, dst: dst.clone(), dst_off, len },
+                |enc| enc.copy_buffer_to_buffer(src, src_off, dst, dst_off, len),
+            )
+    }
+    /// Zeroes the first `bytes` bytes of `buf` (rounded up to 4) in stream order.
+    pub fn clear(&self, buf: &wgpu::Buffer, bytes: u64) {
+        let bytes = bytes.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).min(buf.size());
+        if bytes > 0 {
+            self.encode_bytes_op(
+                "clear",
+                bytes,
+                || TracedKind::Clear { buf: buf.clone(), bytes },
+                |enc| enc.clear_buffer(buf, 0, Some(bytes)),
+            );
+        }
+    }
+    /// Submits the open batch without waiting.
+    pub fn flush(&self) {
+        let mut b = self.lock_for_submit();
+        self.submit(&mut b);
+    }
+    pub(super) fn encoder<'b>(&self, b: &'b mut Batch) -> &'b mut wgpu::CommandEncoder {
+        b.pass = None;
+        b.last_pipeline = None;
+        b.encoder.get_or_insert_with(|| {
+            self.inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("folo-gpu batch") })
+        })
+    }
+    fn bump<'a>(&'a self, b: &mut LockedBatch<'a>) {
+        b.dispatches += 1;
+        let every = self.inner.flush_every.load(Ordering::Relaxed);
+        if b.dispatches >= b.limit.min(every) {
+            self.submit_behind(b);
+            b.limit = (b.limit * 2).min(every);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn submit_behind<'a>(&'a self, guard: &mut LockedBatch<'a>) -> bool {
+        self.submit(guard).is_some()
+    }
+    /// Compiles or fetches from the cache the pipeline for `def` specialised with `spec`.
+    pub(crate) fn kernel(&self, def: &'static KernelDef, spec: Spec) -> Result<Arc<Kernel>> {
+        let key = KernelKey { name: def.name, spec };
+        if let Some(k) = self.inner.kernels.read().expect("kernel lock").get(&key).cloned() {
+            if !self.recorded(&k) {
+                self.record_use(&key, &k);
+            }
+            return Ok(k);
+        }
+        self.first_use(def, key)
+    }
+    pub(super) fn sweep_binds(&self, b: &mut Batch) -> Retired {
+        let retired = self.pool().take_retired();
+        match &retired {
+            Retired::None => {}
+            Retired::Some(ids) => b.binds.retire(ids),
+            Retired::All => b.binds.clear(),
+        }
+        retired
+    }
+    /// Toggles the bind-group cache on or off (turning it off clears existing entries).
+    pub fn set_bind_cache(&self, on: bool) {
+        let mut b = self.batch();
+        b.binds.off = !on;
+        if !on {
+            b.binds.clear();
+        }
+    }
+    crate::short_fns! {
+        pub fn bind_cache_len(&self) -> usize => self.batch().binds.len() => "Number of cached bind groups.";
+        #[cfg(test)] pub(crate) fn bind_index_size(&self) -> (usize, usize) => self.batch().binds.index_size();
+    }
+    /// 1-D launch grid folded into x/y when exceeding `max_workgroups_per_dim`.
+    pub(crate) fn grid_1d(&self, threads: u64, wg: u32) -> Result<[u32; 3]> {
+        let (groups, max) = (threads.div_ceil(wg as u64), self.inner.caps.max_workgroups_per_dim as u64);
+        if groups <= max {
+            return Ok([groups as u32, 1, 1]);
+        }
+        let y = groups.div_ceil(max);
+        limit_error_if!(y > max, format!("{threads} threads do not fit one dispatch"));
+        Ok([max as u32, y as u32, 1])
     }
 
     pub(super) fn prepare_pass(&self, b: &mut Batch, pipeline_id: u64, pipeline: &wgpu::ComputePipeline) {

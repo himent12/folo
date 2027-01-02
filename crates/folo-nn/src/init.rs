@@ -14,32 +14,61 @@ pub enum FanMode {
     FanOut,
 }
 
-/// Generates concise weight-initialisation functions while preserving doc comments.
-macro_rules! init_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) -> $ret { $($body)* } )*
-    };
+/// `(fan_in, fan_out)` of a weight shape (`_calculate_fan_in_and_fan_out`). Rank-1 gives `(n, n)`.
+pub fn fans(shape: &Shape) -> (usize, usize) {
+    let d = shape.dims();
+    match d.len() {
+        0 => (1, 1),
+        1 => (d[0], d[0]),
+        _ => {
+            let rf: usize = d[2..].iter().product();
+            (d[1] * rf, d[0] * rf)
+        }
+    }
 }
-
-init_fns! {
-    /// `(fan_in, fan_out)` of a weight shape (`_calculate_fan_in_and_fan_out`). Rank-1 gives `(n, n)`.
-    pub fn fans(shape: &Shape) -> (usize, usize) { let d = shape.dims(); match d.len() { 0 => (1, 1), 1 => (d[0], d[0]), _ => { let rf: usize = d[2..].iter().product(); (d[1] * rf, d[0] * rf) } } }
-    /// Recommended gain for leaky-ReLU slope `a` (`sqrt(2 / (1 + a²))`; `a = 0` is ReLU).
-    pub fn leaky_relu_gain(a: f64) -> f64 { (2.0 / (1.0 + a * a)).sqrt() }
-    fn fan(shape: &Shape, mode: FanMode) -> Result<usize> { let (fi, fo) = fans(shape); let f = if mode == FanMode::FanIn { fi } else { fo }; invalid_if!(f == 0, "init: zero fan for shape {shape}"); Ok(f) }
-    fn xavier_fan_sum(shape: &Shape) -> Result<f64> { let (fi, fo) = fans(shape); invalid_if!(fi + fo == 0, "init: zero fans for shape {shape}"); Ok((fi + fo) as f64) }
-    /// `U(-bound, bound)` samples of `shape`.
-    pub fn uniform(shape: impl Into<Shape>, bound: f64, rng: &mut Rng) -> Tensor { let b = bound as f32; Tensor::rand_uniform(shape, -b, b, rng) }
-    /// `N(0, std²)` samples of `shape`.
-    pub fn normal(shape: impl Into<Shape>, std: f64, rng: &mut Rng) -> Tensor { Tensor::randn(shape, 0.0, std as f32, rng) }
-    /// Kaiming (He) uniform: `U(-b, b)`, `b = gain · sqrt(3 / fan)`.
-    pub fn kaiming_uniform(shape: impl Into<Shape>, a: f64, mode: FanMode, rng: &mut Rng) -> Result<Tensor> { let shape = shape.into(); Ok(uniform(shape.clone(), leaky_relu_gain(a) * (3.0 / fan(&shape, mode)? as f64).sqrt(), rng)) }
-    /// Kaiming (He) normal: `N(0, std²)`, `std = gain / sqrt(fan)`.
-    pub fn kaiming_normal(shape: impl Into<Shape>, a: f64, mode: FanMode, rng: &mut Rng) -> Result<Tensor> { let shape = shape.into(); Ok(normal(shape.clone(), leaky_relu_gain(a) / (fan(&shape, mode)? as f64).sqrt(), rng)) }
-    /// Xavier (Glorot) uniform: `U(-b, b)`, `b = gain · sqrt(6 / (fan_in + fan_out))`.
-    pub fn xavier_uniform(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<Tensor> { let shape = shape.into(); Ok(uniform(shape.clone(), gain * (6.0 / xavier_fan_sum(&shape)?).sqrt(), rng)) }
-    /// Xavier (Glorot) normal: `N(0, std²)`, `std = gain · sqrt(2 / (fan_in + fan_out))`.
-    pub fn xavier_normal(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<Tensor> { let shape = shape.into(); Ok(normal(shape.clone(), gain * (2.0 / xavier_fan_sum(&shape)?).sqrt(), rng)) }
+/// Recommended gain for leaky-ReLU slope `a` (`sqrt(2 / (1 + a²))`; `a = 0` is ReLU).
+pub fn leaky_relu_gain(a: f64) -> f64 {
+    (2.0 / (1.0 + a * a)).sqrt()
+}
+fn fan(shape: &Shape, mode: FanMode) -> Result<usize> {
+    let (fi, fo) = fans(shape);
+    let f = if mode == FanMode::FanIn { fi } else { fo };
+    invalid_if!(f == 0, "init: zero fan for shape {shape}");
+    Ok(f)
+}
+fn xavier_fan_sum(shape: &Shape) -> Result<f64> {
+    let (fi, fo) = fans(shape);
+    invalid_if!(fi + fo == 0, "init: zero fans for shape {shape}");
+    Ok((fi + fo) as f64)
+}
+/// `U(-bound, bound)` samples of `shape`.
+pub fn uniform(shape: impl Into<Shape>, bound: f64, rng: &mut Rng) -> Tensor {
+    let b = bound as f32;
+    Tensor::rand_uniform(shape, -b, b, rng)
+}
+/// `N(0, std²)` samples of `shape`.
+pub fn normal(shape: impl Into<Shape>, std: f64, rng: &mut Rng) -> Tensor {
+    Tensor::randn(shape, 0.0, std as f32, rng)
+}
+/// Kaiming (He) uniform: `U(-b, b)`, `b = gain · sqrt(3 / fan)`.
+pub fn kaiming_uniform(shape: impl Into<Shape>, a: f64, mode: FanMode, rng: &mut Rng) -> Result<Tensor> {
+    let shape = shape.into();
+    Ok(uniform(shape.clone(), leaky_relu_gain(a) * (3.0 / fan(&shape, mode)? as f64).sqrt(), rng))
+}
+/// Kaiming (He) normal: `N(0, std²)`, `std = gain / sqrt(fan)`.
+pub fn kaiming_normal(shape: impl Into<Shape>, a: f64, mode: FanMode, rng: &mut Rng) -> Result<Tensor> {
+    let shape = shape.into();
+    Ok(normal(shape.clone(), leaky_relu_gain(a) / (fan(&shape, mode)? as f64).sqrt(), rng))
+}
+/// Xavier (Glorot) uniform: `U(-b, b)`, `b = gain · sqrt(6 / (fan_in + fan_out))`.
+pub fn xavier_uniform(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<Tensor> {
+    let shape = shape.into();
+    Ok(uniform(shape.clone(), gain * (6.0 / xavier_fan_sum(&shape)?).sqrt(), rng))
+}
+/// Xavier (Glorot) normal: `N(0, std²)`, `std = gain · sqrt(2 / (fan_in + fan_out))`.
+pub fn xavier_normal(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<Tensor> {
+    let shape = shape.into();
+    Ok(normal(shape.clone(), gain * (2.0 / xavier_fan_sum(&shape)?).sqrt(), rng))
 }
 
 /// Seeded Orthogonal initialization (Saxe et al. 2014; Mezzadri 2007; thin Householder QR in `f64`).
@@ -167,15 +196,24 @@ fn householder_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f6
 /// Box-regression output bias prior of docs/MODEL.md §6.5 (`2.0`).
 pub const BOX_BIAS_PRIOR: f32 = 2.0;
 
-init_fns! {
-    /// Default conv/linear uniform bound `1 / sqrt(fan_in)` (docs/MODEL.md §2.9).
-    pub fn default_conv_bound(fan_in: usize) -> f64 { 1.0 / (fan_in.max(1) as f64).sqrt() }
-    /// Overwrite every element of `t` with `value` under `no_grad`.
-    pub fn constant_(t: &Tensor, value: f32) -> Result<()> { let _g = no_grad(); Ok(t.fill_assign(value)?) }
-    /// Overwrite `t` with `src` under `no_grad`.
-    pub fn copy_(t: &Tensor, src: &Tensor) -> Result<()> { let _g = no_grad(); Ok(t.copy_from(src)?) }
-    /// Class-output bias prior of docs/MODEL.md §6.5: `ln(5 / nc / (640 / stride)²)`.
-    pub fn cls_bias_prior(num_classes: usize, stride: u32) -> f32 { let cells = 640.0 / stride as f64; (5.0 / num_classes as f64 / (cells * cells)).ln() as f32 }
+/// Default conv/linear uniform bound `1 / sqrt(fan_in)` (docs/MODEL.md §2.9).
+pub fn default_conv_bound(fan_in: usize) -> f64 {
+    1.0 / (fan_in.max(1) as f64).sqrt()
+}
+/// Overwrite every element of `t` with `value` under `no_grad`.
+pub fn constant_(t: &Tensor, value: f32) -> Result<()> {
+    let _g = no_grad();
+    Ok(t.fill_assign(value)?)
+}
+/// Overwrite `t` with `src` under `no_grad`.
+pub fn copy_(t: &Tensor, src: &Tensor) -> Result<()> {
+    let _g = no_grad();
+    Ok(t.copy_from(src)?)
+}
+/// Class-output bias prior of docs/MODEL.md §6.5: `ln(5 / nc / (640 / stride)²)`.
+pub fn cls_bias_prior(num_classes: usize, stride: u32) -> f32 {
+    let cells = 640.0 / stride as f64;
+    (5.0 / num_classes as f64 / (cells * cells)).ln() as f32
 }
 
 #[cfg(test)]

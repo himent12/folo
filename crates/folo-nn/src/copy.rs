@@ -16,29 +16,34 @@ const PAR_BYTES: usize = 1 << 20;
 /// every WebGPU adapter has, and small enough that a transfer needs little extra device memory.
 pub(crate) const BATCH_BYTES: usize = 8 << 20;
 
-/// Generates concise copy helpers while preserving doc comments.
-macro_rules! copy_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) -> $ret { $($body)* } )*
-    };
+/// Bytes of the elements of `t`. A broadcast view can have more elements than fit in memory.
+pub(crate) fn nbytes(t: &Tensor) -> usize {
+    t.numel().saturating_mul(t.dtype().size_in_bytes())
 }
-
-copy_fns! {
-    /// Bytes of the elements of `t`. A broadcast view can have more elements than fit in memory.
-    pub(crate) fn nbytes(t: &Tensor) -> usize { t.numel().saturating_mul(t.dtype().size_in_bytes()) }
-    /// Elements of the largest of `batches` whose destinations have this dtype.
-    fn largest_batch(dsts: &[&Tensor], batches: &[Range<usize>], dtype: DType) -> usize { let numel = |r: &Range<usize>| dsts[r.clone()].iter().map(|t| t.numel()).sum::<usize>(); batches.iter().filter(|r| dsts[r.start].dtype() == dtype).map(numel).max().unwrap_or(0) }
-    /// Copy the host tensor `src` into the host tensor `dst` without leaving this thread, or return `false` for tensors
-    /// that need [`Tensor::copy_from`].
-    fn copy_here(dst: &Tensor, src: &Tensor) -> Result<bool> {
-        if dst.shape() != src.shape() { return Ok(false); }
-        src.with_view(|v| {
-            let (Some(elements), Storage::Cpu(host)) = (v.layout.contiguous_range(), v.storage) else { return Ok(false); };
-            if host.dtype() != dst.dtype() { return Ok(false); }
-            let sz = host.dtype().size_in_bytes();
-            Ok(dst.try_copy_from_float_bytes(&host.as_bytes()[elements.start * sz..elements.end * sz], host.dtype())?)
-        })
+/// Elements of the largest of `batches` whose destinations have this dtype.
+fn largest_batch(dsts: &[&Tensor], batches: &[Range<usize>], dtype: DType) -> usize {
+    let numel = |r: &Range<usize>| dsts[r.clone()].iter().map(|t| t.numel()).sum::<usize>();
+    batches.iter().filter(|r| dsts[r.start].dtype() == dtype).map(numel).max().unwrap_or(0)
+}
+/// Copy the host tensor `src` into the host tensor `dst` without leaving this thread, or return `false` for tensors
+/// that need [`Tensor::copy_from`].
+fn copy_here(dst: &Tensor, src: &Tensor) -> Result<bool> {
+    if dst.shape() != src.shape() {
+        return Ok(false);
     }
+    src.with_view(|v| {
+        let (Some(elements), Storage::Cpu(host)) = (v.layout.contiguous_range(), v.storage) else {
+            return Ok(false);
+        };
+        if host.dtype() != dst.dtype() {
+            return Ok(false);
+        }
+        let sz = host.dtype().size_in_bytes();
+        Ok(dst.try_copy_from_float_bytes(
+            &host.as_bytes()[elements.start * sz..elements.end * sz],
+            host.dtype(),
+        )?)
+    })
 }
 
 /// Split `tensors` into host tensors (alone) and runs of device tensors of one device and dtype that hold at most
@@ -163,11 +168,32 @@ mod tests {
     use crate::Error;
     use crate::test_device::{DEV, DOWNLOADS, UPLOADS, device, in_threads, values};
 
-    copy_fns! {
-        fn tensors(n: usize) -> Vec<Tensor> { (0..n).map(|i| Tensor::full([1 << 17], i as f32)).collect() }
-        fn bits(t: &Tensor) -> Vec<u8> { t.to_cpu_storage().unwrap().as_bytes().to_vec() }
-        fn uploads(pairs: &[(Tensor, Tensor)]) -> usize { let before = UPLOADS.load(Ordering::SeqCst); copy_each(pairs, |(d, s)| (d, Some(s)), |_, _| Ok(false), |(d, s)| Ok(s.to_dtype(d.dtype())?)).unwrap(); UPLOADS.load(Ordering::SeqCst) - before }
-        fn left_the_thread(items: &[(Tensor, Tensor)]) -> bool { let (here, elsewhere) = (std::thread::current().id(), AtomicBool::new(false)); copy_each(items, |(d, s)| (d, Some(s)), |_, _| Ok(false), |(_, s)| { assert!(!folo_core::is_grad_enabled()); if std::thread::current().id() != here { elsewhere.store(true, Ordering::Relaxed); } Ok(s.clone()) }).unwrap(); elsewhere.into_inner() }
+    crate::short_fns! {
+        fn tensors(n: usize) -> Vec<Tensor> => (0..n).map(|i| Tensor::full([1 << 17], i as f32)).collect();
+        fn bits(t: &Tensor) -> Vec<u8> => t.to_cpu_storage().unwrap().as_bytes().to_vec();
+    }
+    fn uploads(pairs: &[(Tensor, Tensor)]) -> usize {
+        let before = UPLOADS.load(Ordering::SeqCst);
+        copy_each(pairs, |(d, s)| (d, Some(s)), |_, _| Ok(false), |(d, s)| Ok(s.to_dtype(d.dtype())?))
+            .unwrap();
+        UPLOADS.load(Ordering::SeqCst) - before
+    }
+    fn left_the_thread(items: &[(Tensor, Tensor)]) -> bool {
+        let (here, elsewhere) = (std::thread::current().id(), AtomicBool::new(false));
+        copy_each(
+            items,
+            |(d, s)| (d, Some(s)),
+            |_, _| Ok(false),
+            |(_, s)| {
+                assert!(!folo_core::is_grad_enabled());
+                if std::thread::current().id() != here {
+                    elsewhere.store(true, Ordering::Relaxed);
+                }
+                Ok(s.clone())
+            },
+        )
+        .unwrap();
+        elsewhere.into_inner()
     }
 
     #[test]

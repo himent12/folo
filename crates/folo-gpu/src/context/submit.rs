@@ -284,37 +284,101 @@ impl Drop for Submitter {
     }
 }
 
-/// Generates concise submission-thread helper methods while preserving doc comments.
-macro_rules! submit_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
 impl GpuContext {
-    submit_fns! {
-        /// Whether full batches go to submission threads. Not on a machine with one logical processor, nor with
-        /// profiling, which reads its queries back on every submission.
-        pub fn submit_threads(&self) -> bool { self.wants_submit_threads() && self.inner.submitter.get().map_or_else(|| thread_count() > 0, Option::is_some) }
-        fn wants_submit_threads(&self) -> bool { self.inner.submit_behind.load(Ordering::Relaxed) && !self.profiling() }
-        /// Turns the submission threads on or off (for A/B runs). Results and submission order are the same either way.
-        pub fn set_submit_threads(&self, on: bool) { self.inner.submit_behind.store(on, Ordering::Relaxed); }
-        /// Starts the submission threads. `false` when this context has none, so tests of them have nothing to check.
-        #[cfg(test)] pub(crate) fn start_submit_threads(&self) -> bool { self.submitter().is_some() }
-        /// Keeps queued batches from being submitted while the guard lives.
-        #[cfg(test)] pub(crate) fn hold_submits(&self) -> MutexGuard<'_, ()> { lock_unpoison(&self.submitter().expect("submission thread").shared.hold) }
-        /// Leaves queued batches to the calling threads.
-        #[cfg(test)] pub(crate) fn pause_submit_threads(&self, on: bool) { let shared = &self.submitter().expect("submission thread").shared; let _s = lock_unpoison(&shared.state); shared.paused.store(on, Ordering::SeqCst); shared.work.notify_all(); }
-        /// Batches (and staging returns) not yet on the queue.
-        #[cfg(test)] pub(crate) fn queued_submits(&self) -> u64 { self.submitter().expect("submission thread").shared.pending() }
-        /// Whether a batch is being submitted, and how many encoded ones wait behind it.
-        #[cfg(test)] pub(crate) fn submit_stages(&self) -> (bool, usize) { let s = lock_unpoison(&self.submitter().expect("submission thread").shared.state); (s.submitting.is_some(), s.jobs.iter().filter(|j| matches!(j.commands, Commands::Finished(_))).count()) }
-        fn submitter(&self) -> Option<&Submitter> { if !self.wants_submit_threads() { return None; } self.inner.submitter.get_or_init(|| Submitter::spawn(Target { device: self.inner.device.clone(), queue: self.inner.queue.clone(), lost: self.inner.lost.clone(), staging: self.inner.staging.clone() })).as_ref() }
-        /// Closes the open batch and queues it for the submission threads. Submits it here when there are none.
-        /// Returns whether the batch was accepted (`false`: it was empty, or the device is lost).
-        pub(super) fn submit_behind<'a>(&'a self, guard: &mut LockedBatch<'a>) -> bool { let Some(submitter) = self.submitter() else { return self.submit(guard).is_some() }; let Some(closed) = self.close_batch(guard) else { return false }; let staging = std::mem::take(&mut guard.pending_staging_remap); if self.is_lost() { return false; } let uniforms = guard.written_params(closed.chunk, closed.cursor).map(|(buf, bytes)| (buf.clone(), bytes.to_vec())).collect(); self.inner.stats.submissions.fetch_add(1, Ordering::Relaxed); submitter.shared.push(Job { commands: Commands::Open(closed.encoder), uniforms, staging }); true }
-        /// Returns once every batch handed to the submission threads is on the queue.
-        pub(super) fn drain_submits(&self) { if let Some(Some(s)) = self.inner.submitter.get() { s.shared.drain(); } }
-        /// Recycles an uploaded staging buffer. The batch that copies from it can still wait for the submission
-        /// thread, and mapping the buffer first would fail that batch, so the request then queues up behind it.
-        pub(super) fn recycle_after_submits(&self, buf: wgpu::Buffer, generation: u64) { match self.inner.submitter.get() { Some(Some(s)) if s.shared.pending() > 0 => s.shared.push(Job { commands: Commands::Finished(None), uniforms: Vec::new(), staging: vec![(buf, generation)] }), _ => self.recycle_staging(buf, generation) } }
+    /// Whether full batches go to submission threads. Not on a machine with one logical processor, nor with
+    /// profiling, which reads its queries back on every submission.
+    pub fn submit_threads(&self) -> bool {
+        self.wants_submit_threads()
+            && self.inner.submitter.get().map_or_else(|| thread_count() > 0, Option::is_some)
+    }
+    fn wants_submit_threads(&self) -> bool {
+        self.inner.submit_behind.load(Ordering::Relaxed) && !self.profiling()
+    }
+    /// Turns the submission threads on or off (for A/B runs). Results and submission order are the same either way.
+    pub fn set_submit_threads(&self, on: bool) {
+        self.inner.submit_behind.store(on, Ordering::Relaxed);
+    }
+    /// Starts the submission threads. `false` when this context has none, so tests of them have nothing to check.
+    #[cfg(test)]
+    pub(crate) fn start_submit_threads(&self) -> bool {
+        self.submitter().is_some()
+    }
+    /// Keeps queued batches from being submitted while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn hold_submits(&self) -> MutexGuard<'_, ()> {
+        lock_unpoison(&self.submitter().expect("submission thread").shared.hold)
+    }
+    /// Leaves queued batches to the calling threads.
+    #[cfg(test)]
+    pub(crate) fn pause_submit_threads(&self, on: bool) {
+        let shared = &self.submitter().expect("submission thread").shared;
+        let _s = lock_unpoison(&shared.state);
+        shared.paused.store(on, Ordering::SeqCst);
+        shared.work.notify_all();
+    }
+    /// Batches (and staging returns) not yet on the queue.
+    #[cfg(test)]
+    pub(crate) fn queued_submits(&self) -> u64 {
+        self.submitter().expect("submission thread").shared.pending()
+    }
+    /// Whether a batch is being submitted, and how many encoded ones wait behind it.
+    #[cfg(test)]
+    pub(crate) fn submit_stages(&self) -> (bool, usize) {
+        let s = lock_unpoison(&self.submitter().expect("submission thread").shared.state);
+        (
+            s.submitting.is_some(),
+            s.jobs.iter().filter(|j| matches!(j.commands, Commands::Finished(_))).count(),
+        )
+    }
+    fn submitter(&self) -> Option<&Submitter> {
+        if !self.wants_submit_threads() {
+            return None;
+        }
+        self.inner
+            .submitter
+            .get_or_init(|| {
+                Submitter::spawn(Target {
+                    device: self.inner.device.clone(),
+                    queue: self.inner.queue.clone(),
+                    lost: self.inner.lost.clone(),
+                    staging: self.inner.staging.clone(),
+                })
+            })
+            .as_ref()
+    }
+    /// Closes the open batch and queues it for the submission threads. Submits it here when there are none.
+    /// Returns whether the batch was accepted (`false`: it was empty, or the device is lost).
+    pub(super) fn submit_behind<'a>(&'a self, guard: &mut LockedBatch<'a>) -> bool {
+        let Some(submitter) = self.submitter() else { return self.submit(guard).is_some() };
+        let Some(closed) = self.close_batch(guard) else { return false };
+        let staging = std::mem::take(&mut guard.pending_staging_remap);
+        if self.is_lost() {
+            return false;
+        }
+        let uniforms = guard
+            .written_params(closed.chunk, closed.cursor)
+            .map(|(buf, bytes)| (buf.clone(), bytes.to_vec()))
+            .collect();
+        self.inner.stats.submissions.fetch_add(1, Ordering::Relaxed);
+        submitter.shared.push(Job { commands: Commands::Open(closed.encoder), uniforms, staging });
+        true
+    }
+    /// Returns once every batch handed to the submission threads is on the queue.
+    pub(super) fn drain_submits(&self) {
+        if let Some(Some(s)) = self.inner.submitter.get() {
+            s.shared.drain();
+        }
+    }
+    /// Recycles an uploaded staging buffer. The batch that copies from it can still wait for the submission
+    /// thread, and mapping the buffer first would fail that batch, so the request then queues up behind it.
+    pub(super) fn recycle_after_submits(&self, buf: wgpu::Buffer, generation: u64) {
+        match self.inner.submitter.get() {
+            Some(Some(s)) if s.shared.pending() > 0 => s.shared.push(Job {
+                commands: Commands::Finished(None),
+                uniforms: Vec::new(),
+                staging: vec![(buf, generation)],
+            }),
+            _ => self.recycle_staging(buf, generation),
+        }
     }
 }

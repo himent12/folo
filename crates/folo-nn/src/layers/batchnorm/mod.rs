@@ -39,60 +39,103 @@ pub struct BatchNorm2d {
     mode: Mode,
 }
 
-/// Defines compact [`BatchNorm2d`] methods and helpers while preserving doc comments.
-macro_rules! bn_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
 impl BatchNorm2d {
-    bn_fns! {
-        /// `channels` with docs/MODEL.md's `eps = 1e-3` and `momentum = 0.03`, in training mode.
-        pub fn new(channels: usize) -> Self { Self::with_options(channels, BN_EPS, BN_MOMENTUM) }
-        /// `channels` with an explicit `eps` and `momentum`.
-        pub fn with_options(channels: usize, eps: f64, momentum: f64) -> Self {
-            Self { weight: Tensor::ones([channels]).requires_grad_(), bias: Tensor::zeros([channels]).requires_grad_(), running_mean: Tensor::zeros([channels]), running_var: Tensor::ones([channels]), eps, momentum, mode: Mode::new() }
+    /// `channels` with docs/MODEL.md's `eps = 1e-3` and `momentum = 0.03`, in training mode.
+    pub fn new(channels: usize) -> Self {
+        Self::with_options(channels, BN_EPS, BN_MOMENTUM)
+    }
+    /// `channels` with an explicit `eps` and `momentum`.
+    pub fn with_options(channels: usize, eps: f64, momentum: f64) -> Self {
+        Self {
+            weight: Tensor::ones([channels]).requires_grad_(),
+            bias: Tensor::zeros([channels]).requires_grad_(),
+            running_mean: Tensor::zeros([channels]),
+            running_var: Tensor::ones([channels]),
+            eps,
+            momentum,
+            mode: Mode::new(),
         }
-        /// A BatchNorm over existing `[C]` `F32` tensors.
-        pub fn from_tensors(weight: Tensor, bias: Tensor, running_mean: Tensor, running_var: Tensor, eps: f64, momentum: f64) -> Result<Self> {
-            let c = weight.numel();
-            for (name, t) in [("weight", &weight), ("bias", &bias), ("running_mean", &running_mean), ("running_var", &running_var)] {
-                invalid_if!(t.dims() != [c] || t.dtype() != DType::F32, "BatchNorm2d: {name} is {:?} {}, expected [{c}] f32", t.dims(), t.dtype());
+    }
+    /// A BatchNorm over existing `[C]` `F32` tensors.
+    pub fn from_tensors(
+        weight: Tensor,
+        bias: Tensor,
+        running_mean: Tensor,
+        running_var: Tensor,
+        eps: f64,
+        momentum: f64,
+    ) -> Result<Self> {
+        let c = weight.numel();
+        for (name, t) in [
+            ("weight", &weight),
+            ("bias", &bias),
+            ("running_mean", &running_mean),
+            ("running_var", &running_var),
+        ] {
+            invalid_if!(
+                t.dims() != [c] || t.dtype() != DType::F32,
+                "BatchNorm2d: {name} is {:?} {}, expected [{c}] f32",
+                t.dims(),
+                t.dtype()
+            );
+        }
+        Ok(Self { weight, bias, running_mean, running_var, eps, momentum, mode: Mode::new() })
+    }
+    /// Number of channels.
+    pub fn channels(&self) -> usize {
+        self.weight.numel()
+    }
+    fn check_input(&self, x: &Tensor) -> Result<(usize, usize)> {
+        let (n, c, h, w) = x
+            .dims4()
+            .map_err(|_| Error::Invalid(format!("BatchNorm2d: input must be NCHW, got {:?}", x.dims())))?;
+        invalid_if!(
+            c != self.channels(),
+            "BatchNorm2d: input has {c} channels, layer has {}",
+            self.channels()
+        );
+        Ok((c, n * h * w))
+    }
+    /// Per-channel `(scale, shift)` for evaluation: `scale = γ / sqrt(running_var + eps)`,
+    /// `shift = β − running_mean · scale`.
+    pub fn eval_scale_shift(&self) -> Result<(Tensor, Tensor)> {
+        let scale = self.weight.mul(&self.running_var.add_scalar(self.eps as f32)?.rsqrt()?)?;
+        Ok((scale.clone(), self.bias.sub(&self.running_mean.mul(&scale)?)?))
+    }
+    /// `act(BatchNorm(x))`, fusing activation and running-stats update where supported.
+    pub fn forward_act(&self, x: &Tensor, act: Activation) -> Result<Tensor> {
+        if self.mode.is_training() && !x.device().is_cpu() {
+            let (_, n) = self.check_input(x)?;
+            check_train_count(n, x)?;
+            if let Some(y) = self.train_fused(x, act.unary_op())? {
+                return Ok(y);
             }
-            Ok(Self { weight, bias, running_mean, running_var, eps, momentum, mode: Mode::new() })
-        }
-        /// Number of channels.
-        pub fn channels(&self) -> usize { self.weight.numel() }
-        fn check_input(&self, x: &Tensor) -> Result<(usize, usize)> {
-            let (n, c, h, w) = x.dims4().map_err(|_| Error::Invalid(format!("BatchNorm2d: input must be NCHW, got {:?}", x.dims())))?;
-            invalid_if!(c != self.channels(), "BatchNorm2d: input has {c} channels, layer has {}", self.channels());
-            Ok((c, n * h * w))
-        }
-        /// Per-channel `(scale, shift)` for evaluation: `scale = γ / sqrt(running_var + eps)`,
-        /// `shift = β − running_mean · scale`.
-        pub fn eval_scale_shift(&self) -> Result<(Tensor, Tensor)> {
-            let scale = self.weight.mul(&self.running_var.add_scalar(self.eps as f32)?.rsqrt()?)?;
-            Ok((scale.clone(), self.bias.sub(&self.running_mean.mul(&scale)?)?))
-        }
-        /// `act(BatchNorm(x))`, fusing activation and running-stats update where supported.
-        pub fn forward_act(&self, x: &Tensor, act: Activation) -> Result<Tensor> {
-            if self.mode.is_training() && !x.device().is_cpu() {
-                let (_, n) = self.check_input(x)?;
-                check_train_count(n, x)?;
-                if let Some(y) = self.train_fused(x, act.unary_op())? { return Ok(y); }
-                if act.unary_op().is_some() && let Some(y) = self.train_fused(x, None)? { return act.forward(&y); }
+            if act.unary_op().is_some()
+                && let Some(y) = self.train_fused(x, None)?
+            {
+                return act.forward(&y);
             }
-            let (y, applied) = self.forward_plain(x, act)?;
-            if applied { Ok(y) } else { act.forward(&y) }
         }
-        fn train_fused(&self, x: &Tensor, act: Option<UnaryOp>) -> Result<Option<Tensor>> {
-            let running = is_bn_stats_update_enabled().then_some((&self.running_mean, &self.running_var, self.momentum));
-            let Some(out) = x.batch_norm_act_train(&self.weight, &self.bias, self.eps, act, running)? else { return Ok(None); };
-            let ((xd, w, b), (mean, invstd), inputs) = ((x.detach(), self.weight.detach(), self.bias.detach()), (out.mean, out.invstd), [x, &self.weight, &self.bias]);
-            Ok(Some(Tensor::custom_op_only_saved("batch_norm2d_act", &inputs, &inputs, out.y, move |g| {
-                let (dx, dw, db) = xd.batch_norm_act_train_backward(g, &w, &b, &mean, &invstd, act)?.ok_or(folo_core::Error::NotSupported { op: "batch_norm_act_train_backward", backend: "?" })?;
-                Ok(vec![Some(dx), Some(dw), Some(db)])
-            })?))
-        }
+        let (y, applied) = self.forward_plain(x, act)?;
+        if applied { Ok(y) } else { act.forward(&y) }
+    }
+    fn train_fused(&self, x: &Tensor, act: Option<UnaryOp>) -> Result<Option<Tensor>> {
+        let running =
+            is_bn_stats_update_enabled().then_some((&self.running_mean, &self.running_var, self.momentum));
+        let Some(out) = x.batch_norm_act_train(&self.weight, &self.bias, self.eps, act, running)? else {
+            return Ok(None);
+        };
+        let ((xd, w, b), (mean, invstd), inputs) = (
+            (x.detach(), self.weight.detach(), self.bias.detach()),
+            (out.mean, out.invstd),
+            [x, &self.weight, &self.bias],
+        );
+        Ok(Some(Tensor::custom_op_only_saved("batch_norm2d_act", &inputs, &inputs, out.y, move |g| {
+            let (dx, dw, db) = xd.batch_norm_act_train_backward(g, &w, &b, &mean, &invstd, act)?.ok_or(
+                folo_core::Error::NotSupported { op: "batch_norm_act_train_backward", backend: "?" },
+            )?;
+            Ok(vec![Some(dx), Some(dw), Some(db)])
+        })?))
     }
 
     fn forward_plain(&self, x: &Tensor, act: Activation) -> Result<(Tensor, bool)> {

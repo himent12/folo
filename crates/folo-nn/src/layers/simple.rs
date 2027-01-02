@@ -19,19 +19,33 @@ pub struct Linear {
     pub bias: Option<Tensor>,
 }
 
-/// Generates concise methods for simple layers while preserving doc comments.
-macro_rules! simple_fns {
-    ($($tt:tt)*) => { $($tt)* };
-}
-
 impl Linear {
-    simple_fns! {
-        /// Zero-initialised projection for residual and conditioning branches. Consumes no RNG draws.
-        pub(super) fn zeros(input: usize, output: usize, bias: bool) -> Result<Self> { Self::from_tensors(Tensor::zeros([output, input]).requires_grad_(), bias.then(|| Tensor::zeros([output]).requires_grad_())) }
-        /// PyTorch's default init: weight then bias, `U(−b, b)` with `b = 1 / sqrt(in)`.
-        pub fn new(in_features: usize, out_features: usize, bias: bool, rng: &mut Rng) -> Self { let b = init::default_conv_bound(in_features); Self { weight: init::uniform([out_features, in_features], b, rng).requires_grad_(), bias: bias.then(|| init::uniform([out_features], b, rng).requires_grad_()) } }
-        /// A layer over existing tensors.
-        pub fn from_tensors(weight: Tensor, bias: Option<Tensor>) -> Result<Self> { let (o, _) = weight.dims2().map_err(|_| Error::Invalid(format!("Linear: weight must be [out, in], got {:?}", weight.dims())))?; if let Some(b) = &bias && b.dims() != [o] { return Err(Error::Invalid(format!("Linear: bias {:?} does not match [{o}]", b.dims()))); } Ok(Self { weight, bias }) }
+    /// Zero-initialised projection for residual and conditioning branches. Consumes no RNG draws.
+    pub(super) fn zeros(input: usize, output: usize, bias: bool) -> Result<Self> {
+        Self::from_tensors(
+            Tensor::zeros([output, input]).requires_grad_(),
+            bias.then(|| Tensor::zeros([output]).requires_grad_()),
+        )
+    }
+    /// PyTorch's default init: weight then bias, `U(−b, b)` with `b = 1 / sqrt(in)`.
+    pub fn new(in_features: usize, out_features: usize, bias: bool, rng: &mut Rng) -> Self {
+        let b = init::default_conv_bound(in_features);
+        Self {
+            weight: init::uniform([out_features, in_features], b, rng).requires_grad_(),
+            bias: bias.then(|| init::uniform([out_features], b, rng).requires_grad_()),
+        }
+    }
+    /// A layer over existing tensors.
+    pub fn from_tensors(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
+        let (o, _) = weight.dims2().map_err(|_| {
+            Error::Invalid(format!("Linear: weight must be [out, in], got {:?}", weight.dims()))
+        })?;
+        if let Some(b) = &bias
+            && b.dims() != [o]
+        {
+            return Err(Error::Invalid(format!("Linear: bias {:?} does not match [{o}]", b.dims())));
+        }
+        Ok(Self { weight, bias })
     }
 }
 
@@ -221,14 +235,34 @@ pub enum Activation {
 }
 
 impl Activation {
-    simple_fns! {
-        /// The folo-core op this activation applies (`None` for identity), for fused kernels.
-        pub fn unary_op(self) -> Option<UnaryOp> { Some(match self { Self::Identity => return None, Self::Silu => UnaryOp::Silu, Self::Relu => UnaryOp::Relu, Self::LeakyRelu(s) => UnaryOp::LeakyRelu(s), Self::Sigmoid => UnaryOp::Sigmoid, Self::Tanh => UnaryOp::Tanh, Self::Hardswish => UnaryOp::Hardswish, Self::Gelu => UnaryOp::Gelu }) }
+    /// The folo-core op this activation applies (`None` for identity), for fused kernels.
+    pub fn unary_op(self) -> Option<UnaryOp> {
+        Some(match self {
+            Self::Identity => return None,
+            Self::Silu => UnaryOp::Silu,
+            Self::Relu => UnaryOp::Relu,
+            Self::LeakyRelu(s) => UnaryOp::LeakyRelu(s),
+            Self::Sigmoid => UnaryOp::Sigmoid,
+            Self::Tanh => UnaryOp::Tanh,
+            Self::Hardswish => UnaryOp::Hardswish,
+            Self::Gelu => UnaryOp::Gelu,
+        })
     }
 }
 impl Module for Activation {}
 impl Forward for Activation {
-    simple_fns! { fn forward(&self, x: &Tensor) -> Result<Tensor> { Ok(match *self { Self::Identity => x.clone(), Self::Silu => x.silu()?, Self::Relu => x.relu()?, Self::LeakyRelu(s) => x.leaky_relu(s)?, Self::Sigmoid => x.sigmoid()?, Self::Tanh => x.tanh()?, Self::Hardswish => x.hardswish()?, Self::Gelu => x.gelu()? }) } }
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(match *self {
+            Self::Identity => x.clone(),
+            Self::Silu => x.silu()?,
+            Self::Relu => x.relu()?,
+            Self::LeakyRelu(s) => x.leaky_relu(s)?,
+            Self::Sigmoid => x.sigmoid()?,
+            Self::Tanh => x.tanh()?,
+            Self::Hardswish => x.hardswish()?,
+            Self::Gelu => x.gelu()?,
+        })
+    }
 }
 
 /// Returns its input.
@@ -236,7 +270,9 @@ impl Forward for Activation {
 pub struct Identity;
 impl Module for Identity {}
 impl Forward for Identity {
-    simple_fns! { fn forward(&self, x: &Tensor) -> Result<Tensor> { Ok(x.clone()) } }
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.clone())
+    }
 }
 
 /// Max pooling with a square window (padded positions are −∞, docs/MODEL.md §2.5).
@@ -250,12 +286,16 @@ pub struct MaxPool2d {
     pub padding: usize,
 }
 impl MaxPool2d {
-    simple_fns! { /// A `kernel × kernel` max pool.
-    pub fn new(kernel: usize, stride: usize, padding: usize) -> Self { Self { kernel, stride, padding } } }
+    /// A `kernel × kernel` max pool.
+    pub fn new(kernel: usize, stride: usize, padding: usize) -> Self {
+        Self { kernel, stride, padding }
+    }
 }
 impl Module for MaxPool2d {}
 impl Forward for MaxPool2d {
-    simple_fns! { fn forward(&self, x: &Tensor) -> Result<Tensor> { Ok(x.max_pool2d(self.kernel, self.stride, self.padding)?) } }
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.max_pool2d(self.kernel, self.stride, self.padding)?)
+    }
 }
 
 /// Nearest-neighbour upsampling by an integer factor (docs/MODEL.md §2.8).
@@ -265,12 +305,16 @@ pub struct Upsample {
     pub scale: usize,
 }
 impl Upsample {
-    simple_fns! { /// Nearest upsampling by `scale`.
-    pub fn nearest(scale: usize) -> Self { Self { scale } } }
+    /// Nearest upsampling by `scale`.
+    pub fn nearest(scale: usize) -> Self {
+        Self { scale }
+    }
 }
 impl Module for Upsample {}
 impl Forward for Upsample {
-    simple_fns! { fn forward(&self, x: &Tensor) -> Result<Tensor> { Ok(x.upsample_nearest2d(self.scale)?) } }
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.upsample_nearest2d(self.scale)?)
+    }
 }
 
 /// Defines a stateless pixel-rearrangement layer (`PixelShuffle` / `PixelUnshuffle`).
@@ -307,11 +351,13 @@ pub struct Concat {
     pub dim: usize,
 }
 impl Concat {
-    simple_fns! {
-        /// Concatenate along channels (`dim = 1` of `NCHW`).
-        pub fn channels() -> Self { Self { dim: 1 } }
-        /// Concatenate `xs` in order.
-        pub fn forward<T: Borrow<Tensor>>(&self, xs: &[T]) -> Result<Tensor> { Ok(Tensor::cat(xs, self.dim)?) }
+    /// Concatenate along channels (`dim = 1` of `NCHW`).
+    pub fn channels() -> Self {
+        Self { dim: 1 }
+    }
+    /// Concatenate `xs` in order.
+    pub fn forward<T: Borrow<Tensor>>(&self, xs: &[T]) -> Result<Tensor> {
+        Ok(Tensor::cat(xs, self.dim)?)
     }
 }
 impl Module for Concat {}

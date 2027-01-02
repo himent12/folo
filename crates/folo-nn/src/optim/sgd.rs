@@ -91,56 +91,102 @@ impl Sgd {
     }
 }
 
-/// Defines compact [`Sgd`] helpers while preserving doc comments.
-macro_rules! sgd_fns {
-    ($($tt:tt)*) => { $($tt)* };
+fn sgd_params(grp: &ParamGroup, lr_scale: f64) -> (SgdParams, bool) {
+    let decoupled = grp.decoupled_wd || grp.cautious_wd;
+    let c = SgdParams {
+        lr: (grp.lr * lr_scale) as f32,
+        mu: grp.momentum as f32,
+        wd: if decoupled { (grp.lr * grp.weight_decay) as f32 } else { grp.weight_decay as f32 },
+        nesterov: grp.nesterov,
+        cautious_wd: grp.cautious_wd,
+    };
+    (c, decoupled)
 }
 
-sgd_fns! {
-    fn sgd_params(grp: &ParamGroup, lr_scale: f64) -> (SgdParams, bool) {
-        let decoupled = grp.decoupled_wd || grp.cautious_wd;
-        (SgdParams { lr: (grp.lr * lr_scale) as f32, mu: grp.momentum as f32, wd: if decoupled { (grp.lr * grp.weight_decay) as f32 } else { grp.weight_decay as f32 }, nesterov: grp.nesterov, cautious_wd: grp.cautious_wd }, decoupled)
-    }
-    fn to_optim_step(c: SgdParams, decoupled: bool, cautious: bool) -> OptimStep {
-        match (decoupled, cautious) {
-            (true, true) => OptimStep::SgdDecoupledCautious { lr: c.lr, momentum: c.mu, wd_step: c.wd, nesterov: c.nesterov, cautious_wd: c.cautious_wd },
-            (true, false) => OptimStep::SgdDecoupled { lr: c.lr, momentum: c.mu, wd_step: c.wd, nesterov: c.nesterov, cautious: c.cautious_wd },
-            (false, true) => OptimStep::SgdCautious { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov },
-            (false, false) => OptimStep::Sgd { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov },
+fn to_optim_step(c: SgdParams, decoupled: bool, cautious: bool) -> OptimStep {
+    match (decoupled, cautious) {
+        (true, true) => OptimStep::SgdDecoupledCautious {
+            lr: c.lr,
+            momentum: c.mu,
+            wd_step: c.wd,
+            nesterov: c.nesterov,
+            cautious_wd: c.cautious_wd,
+        },
+        (true, false) => OptimStep::SgdDecoupled {
+            lr: c.lr,
+            momentum: c.mu,
+            wd_step: c.wd,
+            nesterov: c.nesterov,
+            cautious: c.cautious_wd,
+        },
+        (false, true) => {
+            OptimStep::SgdCautious { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov }
+        }
+        (false, false) => {
+            OptimStep::Sgd { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov }
         }
     }
-    fn update_param(p: &Tensor, g: &Tensor, buf: Option<&Tensor>, grp: &ParamGroup, lr_scale: f64) -> Result<()> {
-        let (c, decoupled) = sgd_params(grp, lr_scale);
-        if buf.map_or_else(|| cpu_fast_disjoint(&[p], g), |b| cpu_fast_disjoint(&[p, b], g)) {
-            let kernel = match (decoupled, grp.cautious) {
-                (true, true) => sgd_decoupled_cautious_slice,
-                (true, false) => sgd_decoupled_slice,
-                (false, true) => sgd_coupled_cautious_slice,
-                (false, false) => sgd_coupled_slice,
-            };
-            return g.with_f32_slice(|gs| -> Result<()> {
-                match buf { Some(b) => b.update_f32(|bs| p.update_f32(|ps| kernel(ps, gs, Some(bs), c)))??, None => p.update_f32(|ps| kernel(ps, gs, None, c))? }
-                Ok(())
-            })?;
-        }
-        let g = g.to_dtype(DType::F32)?;
-        if !p.device().is_cpu() && p.optimizer_step_(&g, &buf.filter(|_| c.mu != 0.0).into_iter().collect::<Vec<_>>(), &to_optim_step(c, decoupled, grp.cautious))? {
+}
+
+fn update_param(p: &Tensor, g: &Tensor, buf: Option<&Tensor>, grp: &ParamGroup, lr_scale: f64) -> Result<()> {
+    let (c, decoupled) = sgd_params(grp, lr_scale);
+    let fast_ok = buf.map_or_else(|| cpu_fast_disjoint(&[p], g), |b| cpu_fast_disjoint(&[p, b], g));
+    if fast_ok {
+        let kernel = match (decoupled, grp.cautious) {
+            (true, true) => sgd_decoupled_cautious_slice,
+            (true, false) => sgd_decoupled_slice,
+            (false, true) => sgd_coupled_cautious_slice,
+            (false, false) => sgd_coupled_slice,
+        };
+        return g.with_f32_slice(|gs| -> Result<()> {
+            match buf {
+                Some(b) => b.update_f32(|bs| p.update_f32(|ps| kernel(ps, gs, Some(bs), c)))??,
+                None => p.update_f32(|ps| kernel(ps, gs, None, c))?,
+            }
+            Ok(())
+        })?;
+    }
+    let g = g.to_dtype(DType::F32)?;
+    if !p.device().is_cpu() {
+        let state: Vec<&Tensor> = buf.filter(|_| c.mu != 0.0).into_iter().collect();
+        if p.optimizer_step_(&g, &state, &to_optim_step(c, decoupled, grp.cautious))? {
             return Ok(());
         }
-        let d = if !decoupled && c.wd != 0.0 { g.add(&p.mul_scalar(c.wd)?)? } else { g };
-        let u = if let Some(b) = buf && c.mu != 0.0 {
-            b.mul_scalar_assign(c.mu)?;
-            b.add_assign(&d)?;
-            if c.nesterov { d.add(&b.mul_scalar(c.mu)?)? } else { b.clone() }
-        } else { d.clone() };
-        let (u_eff, scale_t) = if grp.cautious { let (mask, scale) = cautious_mask_and_scale_tensor(&u, &d)?; (u.mul(&mask)?, Some(scale)) } else { (u, None) };
-        let decay = (decoupled && c.wd != 0.0).then(|| {
-            if c.cautious_wd { u_eff.mul(p)?.gt_scalar(0.0)?.where_cond(&p.mul_scalar(c.wd)?, &p.zeros_like()?) } else { p.mul_scalar(c.wd) }
-        }).transpose()?;
-        if let Some(scale) = scale_t { p.add_assign(&u_eff.mul(&scale.mul_scalar(-c.lr)?)?)?; } else { p.add_scaled_assign(&u_eff, -c.lr)?; }
-        if let Some(decay) = decay { p.add_scaled_assign(&decay, -1.0)?; }
-        Ok(())
     }
+    let d = if !decoupled && c.wd != 0.0 { g.add(&p.mul_scalar(c.wd)?)? } else { g };
+    let u = if let Some(b) = buf
+        && c.mu != 0.0
+    {
+        b.mul_scalar_assign(c.mu)?;
+        b.add_assign(&d)?;
+        if c.nesterov { d.add(&b.mul_scalar(c.mu)?)? } else { b.clone() }
+    } else {
+        d.clone()
+    };
+    let (u_eff, scale_t) = if grp.cautious {
+        let (mask, scale) = cautious_mask_and_scale_tensor(&u, &d)?;
+        (u.mul(&mask)?, Some(scale))
+    } else {
+        (u, None)
+    };
+    let decay = if decoupled && c.wd != 0.0 {
+        if c.cautious_wd {
+            Some(u_eff.mul(p)?.gt_scalar(0.0)?.where_cond(&p.mul_scalar(c.wd)?, &p.zeros_like()?)?)
+        } else {
+            Some(p.mul_scalar(c.wd)?)
+        }
+    } else {
+        None
+    };
+    if let Some(scale) = scale_t {
+        p.add_assign(&u_eff.mul(&scale.mul_scalar(-c.lr)?)?)?;
+    } else {
+        p.add_scaled_assign(&u_eff, -c.lr)?;
+    }
+    if let Some(decay) = decay {
+        p.add_scaled_assign(&decay, -1.0)?;
+    }
+    Ok(())
 }
 
 impl Optimizer for Sgd {

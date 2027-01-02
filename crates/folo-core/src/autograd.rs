@@ -22,13 +22,6 @@ thread_local! {
     static BN_SUPPRESSIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Generates documented autograd guard and mode helper functions.
-macro_rules! autograd_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident $(<$($g:ident),*>)? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name $(<$($g),*>)? ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 /// RAII guard returned by [`no_grad`] or [`enable_grad`]; restores the previous grad mode when dropped (per-thread, `!Send`).
 #[must_use = "grad mode is changed only while the guard is alive"]
 pub struct NoGradGuard {
@@ -66,21 +59,34 @@ impl Drop for NoBnStatsGuard {
     }
 }
 
-autograd_fns! {
-    /// True unless a [`no_grad`] guard is alive on this thread.
-    pub fn is_grad_enabled() -> bool { GRAD_ENABLED.with(Cell::get) }
-    /// Enable graph recording on this thread until the returned guard is dropped.
-    pub fn enable_grad() -> NoGradGuard { grad_mode(true) }
-    pub(crate) fn grad_mode(enabled: bool) -> NoGradGuard { NoGradGuard { prev: GRAD_ENABLED.with(|g| g.replace(enabled)), _not_send: PhantomData } }
-    /// Run `f` with grad recording disabled.
-    pub fn with_no_grad<R>(f: impl FnOnce() -> R) -> R { let _g = no_grad(); f() }
-    /// Run `f` with grad recording enabled.
-    pub fn with_grad<R>(f: impl FnOnce() -> R) -> R { let _g = enable_grad(); f() }
-    /// Whether `BatchNorm2d` updates its running statistics during training forward on this thread.
-    #[inline] pub fn is_bn_stats_update_enabled() -> bool { BN_SUPPRESSIONS.get() == 0 }
-    /// Suppress `BatchNorm2d` running-statistics updates on this thread while still using batch statistics in
-    /// training mode. Nesting-safe and panic-safe.
-    #[inline] pub fn no_bn_stats_update() -> NoBnStatsGuard { BN_SUPPRESSIONS.set(BN_SUPPRESSIONS.get() + 1); NoBnStatsGuard { _not_send: PhantomData } }
+crate::short_fns! {
+    pub fn is_grad_enabled() -> bool => GRAD_ENABLED.with(Cell::get) => "True unless a [`no_grad`] guard is alive on this thread.";
+    pub fn enable_grad() -> NoGradGuard => grad_mode(true) => "Enable graph recording on this thread until the returned guard is dropped.";
+}
+pub(crate) fn grad_mode(enabled: bool) -> NoGradGuard {
+    NoGradGuard { prev: GRAD_ENABLED.with(|g| g.replace(enabled)), _not_send: PhantomData }
+}
+/// Run `f` with grad recording disabled.
+pub fn with_no_grad<R>(f: impl FnOnce() -> R) -> R {
+    let _g = no_grad();
+    f()
+}
+/// Run `f` with grad recording enabled.
+pub fn with_grad<R>(f: impl FnOnce() -> R) -> R {
+    let _g = enable_grad();
+    f()
+}
+/// Whether `BatchNorm2d` updates its running statistics during training forward on this thread.
+#[inline]
+pub fn is_bn_stats_update_enabled() -> bool {
+    BN_SUPPRESSIONS.get() == 0
+}
+/// Suppress `BatchNorm2d` running-statistics updates on this thread while still using batch statistics in
+/// training mode. Nesting-safe and panic-safe.
+#[inline]
+pub fn no_bn_stats_update() -> NoBnStatsGuard {
+    BN_SUPPRESSIONS.set(BN_SUPPRESSIONS.get() + 1);
+    NoBnStatsGuard { _not_send: PhantomData }
 }
 
 /// Thread-local forward modes captured before handing work to the CPU pool or splitting a head.
@@ -147,9 +153,16 @@ pub(crate) struct GraphEdge {
 }
 
 impl GraphEdge {
-    autograd_fns! {
-        #[inline] pub(crate) fn is_leaf(&self) -> bool { matches!(self.target, EdgeTarget::Leaf { .. }) }
-        #[inline] fn node(&self) -> Option<&Shared<Node>> { match &self.target { EdgeTarget::Node(n) => Some(n), EdgeTarget::Leaf { .. } => None } }
+    #[inline]
+    pub(crate) fn is_leaf(&self) -> bool {
+        matches!(self.target, EdgeTarget::Leaf { .. })
+    }
+    #[inline]
+    fn node(&self) -> Option<&Shared<Node>> {
+        match &self.target {
+            EdgeTarget::Node(n) => Some(n),
+            EdgeTarget::Leaf { .. } => None,
+        }
     }
 
     pub(crate) fn from_tensor(t: &Tensor) -> Self {
@@ -308,19 +321,21 @@ type IdMap<V> = HashMap<TensorId, V, BuildHasherDefault<IdHasher>>;
 pub struct Grads(IdMap<Tensor>);
 
 impl Grads {
-    autograd_fns! {
-        /// Gradient of `t`, if reached.
-        pub fn get(&self, t: &Tensor) -> Option<&Tensor> { self.0.get(&t.id()) }
-        /// Remove and return the gradient of `t`.
-        pub fn remove(&mut self, t: &Tensor) -> Option<Tensor> { self.0.remove(&t.id()) }
-        /// Set the gradient of `t` (e.g. after clipping).
-        pub fn insert(&mut self, t: &Tensor, grad: Tensor) { self.0.insert(t.id(), grad); }
-        /// Number of tensors with a gradient.
-        pub fn len(&self) -> usize { self.0.len() }
-        /// True if no gradient was produced.
-        pub fn is_empty(&self) -> bool { self.0.is_empty() }
-        /// All `(id, gradient)` pairs, in arbitrary order.
-        pub fn iter(&self) -> impl Iterator<Item = (TensorId, &Tensor)> { self.0.iter().map(|(&k, v)| (k, v)) }
+    crate::short_fns! {
+        pub fn get(&self, t: &Tensor) -> Option<&Tensor> => self.0.get(&t.id()) => "Gradient of `t`, if reached.";
+        pub fn remove(&mut self, t: &Tensor) -> Option<Tensor> => self.0.remove(&t.id()) => "Remove and return the gradient of `t`.";
+    }
+    /// Set the gradient of `t` (e.g. after clipping).
+    pub fn insert(&mut self, t: &Tensor, grad: Tensor) {
+        self.0.insert(t.id(), grad);
+    }
+    crate::short_fns! {
+        pub fn len(&self) -> usize => self.0.len() => "Number of tensors with a gradient.";
+        pub fn is_empty(&self) -> bool => self.0.is_empty() => "True if no gradient was produced.";
+    }
+    /// All `(id, gradient)` pairs, in arbitrary order.
+    pub fn iter(&self) -> impl Iterator<Item = (TensorId, &Tensor)> {
+        self.0.iter().map(|(&k, v)| (k, v))
     }
 }
 
@@ -447,13 +462,22 @@ fn accumulate(acc: Tensor, g: &Tensor) -> Result<Tensor> {
     acc.add(g)
 }
 
-autograd_fns! {
-    fn consumed_err(op: &'static str) -> Error { Error::Autograd(format!("backward of `{op}`: graph node was already consumed by backward_consuming()")) }
-    fn check_root(op: &'static str, root: &Tensor, seed: &Tensor) -> Result<()> { if !root.requires_grad() { return Err(Error::Autograd(format!("{op}() on a tensor that does not require grad"))); } check_shape_eq(op, root.shape(), seed.shape()) }
-    pub(crate) fn backward_consuming(root: Tensor, seed: Tensor) -> Result<Grads> { backward_releasing("backward_consuming", root, seed, Walk::Consume) }
-    /// [`backward_consuming`] for a graph the caller built and drops here, which may lead into one it did not build:
-    /// frees what only this graph holds as the walk passes it, and keeps nodes that others can still reach.
-    pub(crate) fn backward_unshared(root: Tensor, seed: Tensor) -> Result<Grads> { backward_releasing("backward", root, seed, Walk::ConsumeUnshared) }
+fn consumed_err(op: &'static str) -> Error {
+    Error::Autograd(format!("backward of `{op}`: graph node was already consumed by backward_consuming()"))
+}
+fn check_root(op: &'static str, root: &Tensor, seed: &Tensor) -> Result<()> {
+    if !root.requires_grad() {
+        return Err(Error::Autograd(format!("{op}() on a tensor that does not require grad")));
+    }
+    check_shape_eq(op, root.shape(), seed.shape())
+}
+pub(crate) fn backward_consuming(root: Tensor, seed: Tensor) -> Result<Grads> {
+    backward_releasing("backward_consuming", root, seed, Walk::Consume)
+}
+/// [`backward_consuming`] for a graph the caller built and drops here, which may lead into one it did not build:
+/// frees what only this graph holds as the walk passes it, and keeps nodes that others can still reach.
+pub(crate) fn backward_unshared(root: Tensor, seed: Tensor) -> Result<Grads> {
+    backward_releasing("backward", root, seed, Walk::ConsumeUnshared)
 }
 
 fn check_saved_versions(op: &'static str, saved: &[(Shared<StorageCell>, u64)]) -> Result<()> {

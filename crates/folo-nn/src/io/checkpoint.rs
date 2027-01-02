@@ -120,18 +120,26 @@ pub struct CheckpointMeta {
     pub best: BestState,
 }
 
-/// Generates documented checkpoint serialization and resume forwarding wrappers.
-macro_rules! ckpt_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
+fn ema_model_names(file: &FoloFile) -> BTreeSet<&str> {
+    file.names(Namespace::Ema)
+        .into_iter()
+        .filter(|n| !n.starts_with("ema.__"))
+        .map(|n| &n["ema.".len()..])
+        .collect()
 }
-
-ckpt_fns! {
-    fn ema_model_names(file: &FoloFile) -> BTreeSet<&str> { file.names(Namespace::Ema).into_iter().filter(|n| !n.starts_with("ema.__")).map(|n| &n["ema.".len()..]).collect() }
-    fn is_lora_factor(name: &str) -> bool { name.ends_with(".lora_a") || name.ends_with(".lora_b") }
-    fn counter(v: u64) -> Result<Tensor> { let v = i64::try_from(v).map_err(|_| Error::Invalid(format!("counter {v} does not fit an I64")))?; Ok(Tensor::from_vec(vec![v], folo_core::Shape::scalar())?) }
-    fn optim_state_keys(kind: OptimKind) -> &'static [&'static str] { match kind { OptimKind::Sgd => &["momentum_buffer"], OptimKind::AdamW => &["exp_avg", "exp_avg_sq"], OptimKind::MuSgd => &["momentum_buffer", "muon_buffer"] } }
+fn is_lora_factor(name: &str) -> bool {
+    name.ends_with(".lora_a") || name.ends_with(".lora_b")
+}
+fn counter(v: u64) -> Result<Tensor> {
+    let v = i64::try_from(v).map_err(|_| Error::Invalid(format!("counter {v} does not fit an I64")))?;
+    Ok(Tensor::from_vec(vec![v], folo_core::Shape::scalar())?)
+}
+fn optim_state_keys(kind: OptimKind) -> &'static [&'static str] {
+    match kind {
+        OptimKind::Sgd => &["momentum_buffer"],
+        OptimKind::AdamW => &["exp_avg", "exp_avg_sq"],
+        OptimKind::MuSgd => &["momentum_buffer", "muon_buffer"],
+    }
 }
 
 pub(crate) fn validate_ema_coverage(file: &FoloFile) -> Result<()> {
@@ -305,29 +313,66 @@ pub struct CheckpointParts<'a> {
 /// Metadata map and named tensor list of a `.folo` file.
 pub type FileContents = (BTreeMap<String, String>, Vec<(String, Tensor)>);
 
-ckpt_fns! {
-    /// Tensors and metadata map of a checkpoint (what [`save_checkpoint`] writes).
-    pub fn checkpoint_contents(meta: &Metadata, p: &CheckpointParts<'_>) -> Result<FileContents> { checkpoint_contents_with_extras(meta, p, None, None) }
-    /// [`checkpoint_contents`] with optional training-only distillation adapters (`distill_adapter.*`).
-    ///
-    /// Adapter tensors are written in [`Namespace::DistillAdapter`] (checkpoint-only, excluded from
-    /// `ema.*` and exported inference weights) and must be grouped in `p.optimizer`.
-    pub fn checkpoint_contents_with_adapters(meta: &Metadata, p: &CheckpointParts<'_>, adapters: Option<&dyn Module>) -> Result<FileContents> { checkpoint_contents_with_extras(meta, p, adapters, None) }
-    /// [`checkpoint_contents`] with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
-    ///
-    /// Both namespaces are checkpoint-only (excluded from `ema.*` and exported inference weights); all
-    /// parameters in either module must be grouped in `p.optimizer`.
-    pub fn checkpoint_contents_with_extras(meta: &Metadata, p: &CheckpointParts<'_>, adapters: Option<&dyn Module>, aux_head: Option<&dyn Module>) -> Result<FileContents> { checkpoint_contents_any_with_extras(&FileMetadata::Detect(meta.clone()), p, adapters, aux_head) }
-    /// Tensors and metadata map of a checkpoint for any task (what [`save_checkpoint_any`] writes).
-    pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> Result<FileContents> { checkpoint_contents_any_with_extras(meta, p, None, None) }
-    /// [`checkpoint_contents_any`] with optional training-only distillation adapters (`distill_adapter.*`).
-    pub fn checkpoint_contents_any_with_adapters(meta: &FileMetadata, p: &CheckpointParts<'_>, adapters: Option<&dyn Module>) -> Result<FileContents> { checkpoint_contents_any_with_extras(meta, p, adapters, None) }
-    /// [`checkpoint_contents_any`] with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
-    pub fn checkpoint_contents_any_with_extras(meta: &FileMetadata, p: &CheckpointParts<'_>, adapters: Option<&dyn Module>, aux_head: Option<&dyn Module>) -> Result<FileContents> { checkpoint_contents_any_with_lora(meta, p, adapters, aux_head, None) }
-    /// Write a checkpoint atomically to `path`.
-    pub fn save_checkpoint(path: impl AsRef<Path>, meta: &Metadata, parts: &CheckpointParts<'_>) -> Result<()> { save_checkpoint_any(path, &FileMetadata::Detect(meta.clone()), parts) }
-    /// Write a checkpoint for any task atomically to `path`, with its checksums.
-    pub fn save_checkpoint_any(path: impl AsRef<Path>, meta: &FileMetadata, parts: &CheckpointParts<'_>) -> Result<()> { let (map, tensors) = checkpoint_contents_any(meta, parts)?; super::write_checkpoint(path.as_ref(), &map, &tensors) }
+/// Tensors and metadata map of a checkpoint (what [`save_checkpoint`] writes).
+pub fn checkpoint_contents(meta: &Metadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
+    checkpoint_contents_with_extras(meta, p, None, None)
+}
+/// [`checkpoint_contents`] with optional training-only distillation adapters (`distill_adapter.*`).
+///
+/// Adapter tensors are written in [`Namespace::DistillAdapter`] (checkpoint-only, excluded from
+/// `ema.*` and exported inference weights) and must be grouped in `p.optimizer`.
+pub fn checkpoint_contents_with_adapters(
+    meta: &Metadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+) -> Result<FileContents> {
+    checkpoint_contents_with_extras(meta, p, adapters, None)
+}
+/// [`checkpoint_contents`] with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
+///
+/// Both namespaces are checkpoint-only (excluded from `ema.*` and exported inference weights); all
+/// parameters in either module must be grouped in `p.optimizer`.
+pub fn checkpoint_contents_with_extras(
+    meta: &Metadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+    aux_head: Option<&dyn Module>,
+) -> Result<FileContents> {
+    checkpoint_contents_any_with_extras(&FileMetadata::Detect(meta.clone()), p, adapters, aux_head)
+}
+/// Tensors and metadata map of a checkpoint for any task (what [`save_checkpoint_any`] writes).
+pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
+    checkpoint_contents_any_with_extras(meta, p, None, None)
+}
+/// [`checkpoint_contents_any`] with optional training-only distillation adapters (`distill_adapter.*`).
+pub fn checkpoint_contents_any_with_adapters(
+    meta: &FileMetadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+) -> Result<FileContents> {
+    checkpoint_contents_any_with_extras(meta, p, adapters, None)
+}
+/// [`checkpoint_contents_any`] with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
+pub fn checkpoint_contents_any_with_extras(
+    meta: &FileMetadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+    aux_head: Option<&dyn Module>,
+) -> Result<FileContents> {
+    checkpoint_contents_any_with_lora(meta, p, adapters, aux_head, None)
+}
+/// Write a checkpoint atomically to `path`.
+pub fn save_checkpoint(path: impl AsRef<Path>, meta: &Metadata, parts: &CheckpointParts<'_>) -> Result<()> {
+    save_checkpoint_any(path, &FileMetadata::Detect(meta.clone()), parts)
+}
+/// Write a checkpoint for any task atomically to `path`, with its checksums.
+pub fn save_checkpoint_any(
+    path: impl AsRef<Path>,
+    meta: &FileMetadata,
+    parts: &CheckpointParts<'_>,
+) -> Result<()> {
+    let (map, tensors) = checkpoint_contents_any(meta, parts)?;
+    super::write_checkpoint(path.as_ref(), &map, &tensors)
 }
 
 /// [`checkpoint_contents_any_with_extras`] of a low-rank fine-tuning run, with its state in `lora.*`.
@@ -459,19 +504,43 @@ pub struct Resumed {
 }
 
 impl FoloFile {
-    ckpt_fns! {
-        /// Resume training for any task without class-list checking: strictly load model, restore optimizer,
-        /// rebuild schedule, and restore EMA. It does not compare the checksum, so call
-        /// [`check_checkpoint`](super::check_checkpoint) first.
-        pub fn resume(&self, model: &dyn Module, optimizer: &mut dyn Optimizer, ema: Option<&mut dyn EmaState>) -> Result<Resumed> { self.resume_inner(model, optimizer, ema, None) }
-        fn require_checkpoint(&self) -> Result<&CheckpointMeta> { self.checkpoint().ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into())) }
-        /// Decode the tensors `names` on every core, keyed by their names without `prefix`.
-        fn decode_all(&self, names: &[&str], prefix: &str) -> Result<HashMap<String, Tensor>> { let decode = |n: &&str| Ok((n[prefix.len()..].to_string(), self.tensor(n)?)); folo_core::cpu::in_pool(|| names.par_iter().map(decode).collect::<Vec<_>>()).into_iter().collect() }
-        fn copy_named_tensor(&self, t: &crate::NamedTensor) -> Result<()> { let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?; t.tensor.copy_from(&src)?; Ok(()) }
-        fn check_extra_namespace(&self, ns: Namespace, label: &str, live: &[crate::NamedTensor]) -> Result<()> { let problems = self.extra_namespace_problems(ns, live); ensure_err!(problems.is_empty(), Load, "{label} mismatch on resume: {}", problems.join("; ")); Ok(()) }
-        /// Restore the `lora.*` state of a low-rank fine-tuning run into `lora`, whose tensors must match it exactly.
-        /// Call it beside [`Self::resume`], which restores the model, the optimizer state of the factors and the EMA.
-        pub fn restore_lora(&self, lora: &dyn Module) -> Result<()> { self.require_checkpoint()?; let live = lora.named_tensors(); self.check_extra_namespace(Namespace::Lora, "lora", &live)?; let _g = folo_core::no_grad(); live.iter().try_for_each(|t| self.copy_named_tensor(t)) }
+    /// Resume training for any task without class-list checking: strictly load model, restore optimizer,
+    /// rebuild schedule, and restore EMA. It does not compare the checksum, so call
+    /// [`check_checkpoint`](super::check_checkpoint) first.
+    pub fn resume(
+        &self,
+        model: &dyn Module,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+    ) -> Result<Resumed> {
+        self.resume_inner(model, optimizer, ema, None)
+    }
+    fn require_checkpoint(&self) -> Result<&CheckpointMeta> {
+        self.checkpoint().ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))
+    }
+    /// Decode the tensors `names` on every core, keyed by their names without `prefix`.
+    fn decode_all(&self, names: &[&str], prefix: &str) -> Result<HashMap<String, Tensor>> {
+        let decode = |n: &&str| Ok((n[prefix.len()..].to_string(), self.tensor(n)?));
+        folo_core::cpu::in_pool(|| names.par_iter().map(decode).collect::<Vec<_>>()).into_iter().collect()
+    }
+    fn copy_named_tensor(&self, t: &crate::NamedTensor) -> Result<()> {
+        let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
+        t.tensor.copy_from(&src)?;
+        Ok(())
+    }
+    fn check_extra_namespace(&self, ns: Namespace, label: &str, live: &[crate::NamedTensor]) -> Result<()> {
+        let problems = self.extra_namespace_problems(ns, live);
+        ensure_err!(problems.is_empty(), Load, "{label} mismatch on resume: {}", problems.join("; "));
+        Ok(())
+    }
+    /// Restore the `lora.*` state of a low-rank fine-tuning run into `lora`, whose tensors must match it exactly.
+    /// Call it beside [`Self::resume`], which restores the model, the optimizer state of the factors and the EMA.
+    pub fn restore_lora(&self, lora: &dyn Module) -> Result<()> {
+        self.require_checkpoint()?;
+        let live = lora.named_tensors();
+        self.check_extra_namespace(Namespace::Lora, "lora", &live)?;
+        let _g = folo_core::no_grad();
+        live.iter().try_for_each(|t| self.copy_named_tensor(t))
     }
 
     fn begin_resume(
@@ -723,24 +792,59 @@ impl FoloFile {
 }
 
 impl ModelFile {
-    ckpt_fns! {
-        /// Resume training: strictly load model, restore optimizer, rebuild schedule, and restore EMA.
-        /// As [`FoloFile::resume`], it does not compare the checksum.
-        pub fn resume(&self, model: &dyn Module, optimizer: &mut dyn Optimizer, ema: Option<&mut dyn EmaState>, classes: Option<Vec<String>>) -> Result<Resumed> { self.0.resume_inner(model, optimizer, ema, classes) }
-        /// Resume training with optional training-only distillation adapters (`distill_adapter.*`).
-        ///
-        /// When `allow_adapter_change` is `false`, the checkpoint's `distill_adapter.*` tensors must match
-        /// `adapters` strictly (bit-exact resume). When `allow_adapter_change` is `true` (e.g. a resume
-        /// override changed distillation settings), model parameters and their optimizer state are still
-        /// strictly restored while newly attached adapters start with fresh zero optimizer state.
-        pub fn resume_with_distill_adapters(&self, model: &dyn Module, adapters: Option<&dyn Module>, optimizer: &mut dyn Optimizer, ema: Option<&mut dyn EmaState>, classes: Option<Vec<String>>, allow_adapter_change: bool) -> Result<Resumed> { self.resume_with_extras(model, adapters, None, optimizer, ema, classes, allow_adapter_change) }
-        /// Resume training with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
-        ///
-        /// `aux_head.*` tensors always require a strict match on resume. `distill_adapter.*` tensors require
-        /// a strict match when `allow_adapter_change` is `false`, and allow fresh/dropped adapters when
-        /// `allow_adapter_change` is `true`.
-        #[allow(clippy::too_many_arguments)]
-        pub fn resume_with_extras(&self, model: &dyn Module, adapters: Option<&dyn Module>, aux_head: Option<&dyn Module>, optimizer: &mut dyn Optimizer, ema: Option<&mut dyn EmaState>, classes: Option<Vec<String>>, allow_adapter_change: bool) -> Result<Resumed> { self.0.resume_with_extras_inner(model, adapters, aux_head, optimizer, ema, classes, allow_adapter_change) }
+    /// Resume training: strictly load model, restore optimizer, rebuild schedule, and restore EMA.
+    /// As [`FoloFile::resume`], it does not compare the checksum.
+    pub fn resume(
+        &self,
+        model: &dyn Module,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+        classes: Option<Vec<String>>,
+    ) -> Result<Resumed> {
+        self.0.resume_inner(model, optimizer, ema, classes)
+    }
+    /// Resume training with optional training-only distillation adapters (`distill_adapter.*`).
+    ///
+    /// When `allow_adapter_change` is `false`, the checkpoint's `distill_adapter.*` tensors must match
+    /// `adapters` strictly (bit-exact resume). When `allow_adapter_change` is `true` (e.g. a resume
+    /// override changed distillation settings), model parameters and their optimizer state are still
+    /// strictly restored while newly attached adapters start with fresh zero optimizer state.
+    pub fn resume_with_distill_adapters(
+        &self,
+        model: &dyn Module,
+        adapters: Option<&dyn Module>,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+        classes: Option<Vec<String>>,
+        allow_adapter_change: bool,
+    ) -> Result<Resumed> {
+        self.resume_with_extras(model, adapters, None, optimizer, ema, classes, allow_adapter_change)
+    }
+    /// Resume training with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
+    ///
+    /// `aux_head.*` tensors always require a strict match on resume. `distill_adapter.*` tensors require
+    /// a strict match when `allow_adapter_change` is `false`, and allow fresh/dropped adapters when
+    /// `allow_adapter_change` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_with_extras(
+        &self,
+        model: &dyn Module,
+        adapters: Option<&dyn Module>,
+        aux_head: Option<&dyn Module>,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+        classes: Option<Vec<String>>,
+        allow_adapter_change: bool,
+    ) -> Result<Resumed> {
+        self.0.resume_with_extras_inner(
+            model,
+            adapters,
+            aux_head,
+            optimizer,
+            ema,
+            classes,
+            allow_adapter_change,
+        )
     }
 }
 

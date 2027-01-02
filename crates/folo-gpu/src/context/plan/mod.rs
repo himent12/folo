@@ -178,19 +178,14 @@ pub struct Frozen {
     submits: Option<u32>,
 }
 
-/// Generates concise forward-plan store and [`GpuContext`] plan accessors.
-macro_rules! plan_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 impl Frozen {
-    plan_fns! {
-        /// Number of operations in the frozen list.
-        pub fn len(&self) -> usize { self.steps.iter().filter(|s| !matches!(s, Step::Reads(_) | Step::Submit)).count() }
-        /// Whether the frozen list is empty.
-        pub fn is_empty(&self) -> bool { self.steps.is_empty() }
+    /// Number of operations in the frozen list.
+    pub fn len(&self) -> usize {
+        self.steps.iter().filter(|s| !matches!(s, Step::Reads(_) | Step::Submit)).count()
+    }
+    /// Whether the frozen list is empty.
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
     }
 }
 
@@ -207,9 +202,11 @@ struct DynamicBindCache {
 }
 
 impl DynamicBindCache {
-    plan_fns! {
-        fn clear(&mut self) { self.entries.clear(); }
-        fn retire(&mut self, ids: &FxSet) { self.entries.retain(|(_, entry_ids, _)| !entry_ids.iter().any(|id| ids.contains(id))); }
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+    fn retire(&mut self, ids: &FxSet) {
+        self.entries.retain(|(_, entry_ids, _)| !entry_ids.iter().any(|id| ids.contains(id)));
     }
 }
 
@@ -255,18 +252,54 @@ struct StoreEntry {
 }
 
 impl PlanStore {
-    plan_fns! {
-        pub(crate) fn new(dedicated_bytes: u64, is_discrete: bool) -> Self { let (max_bytes, max_bytes_each) = plan_byte_limits(dedicated_bytes, is_discrete); Self { entries: Vec::new(), seen: FxSet::default(), refused: FxSet::default(), tick: 0, max_bytes, max_bytes_each } }
-        pub(crate) fn limits(&self) -> (u64, u64) { (self.max_bytes, self.max_bytes_each) }
-        pub(crate) fn get(&mut self, owner: u64, key: u64) -> Option<Arc<Plan>> { self.tick += 1; let tick = self.tick; self.entries.iter_mut().find(|e| e.owner == owner && e.key == key).map(|e| { e.used = tick; e.plan.clone() }) }
-        pub(crate) fn owner_len(&self, owner: u64) -> usize { self.entries.iter().filter(|e| e.owner == owner).count() }
-        pub(crate) fn snapshot(&self) -> Vec<Arc<Plan>> { self.entries.iter().map(|e| e.plan.clone()).collect() }
-        pub(crate) fn refuse(&mut self, owner: u64, key: u64) { if self.refused.len() >= 1024 { self.refused.clear(); } self.refused.insert(id_of(&(owner, key))); }
-        pub(crate) fn remove(&mut self, owner: u64, key: u64) { self.entries.retain(|e| e.owner != owner || e.key != key); }
-        pub(crate) fn remove_owner(&mut self, owner: u64) { self.entries.retain(|e| e.owner != owner); }
-        pub(crate) fn drain(&mut self) -> (u64, Vec<Arc<Plan>>) { let bytes = self.bytes(); let plans = self.entries.drain(..).map(|e| e.plan).collect(); self.seen.clear(); self.refused.clear(); (bytes, plans) }
-        pub(crate) fn len(&self) -> usize { self.entries.len() }
-        pub(crate) fn bytes(&self) -> u64 { self.entries.iter().map(|e| e.plan.bytes).sum() }
+    pub(crate) fn new(dedicated_bytes: u64, is_discrete: bool) -> Self {
+        let (max_bytes, max_bytes_each) = plan_byte_limits(dedicated_bytes, is_discrete);
+        Self {
+            entries: Vec::new(),
+            seen: FxSet::default(),
+            refused: FxSet::default(),
+            tick: 0,
+            max_bytes,
+            max_bytes_each,
+        }
+    }
+    pub(crate) fn limits(&self) -> (u64, u64) {
+        (self.max_bytes, self.max_bytes_each)
+    }
+    pub(crate) fn get(&mut self, owner: u64, key: u64) -> Option<Arc<Plan>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.entries.iter_mut().find(|e| e.owner == owner && e.key == key).map(|e| {
+            e.used = tick;
+            e.plan.clone()
+        })
+    }
+    crate::short_fns! {
+        pub(crate) fn owner_len(&self, owner: u64) -> usize => self.entries.iter().filter(|e| e.owner == owner).count();
+        pub(crate) fn snapshot(&self) -> Vec<Arc<Plan>> => self.entries.iter().map(|e| e.plan.clone()).collect();
+    }
+    pub(crate) fn refuse(&mut self, owner: u64, key: u64) {
+        if self.refused.len() >= 1024 {
+            self.refused.clear();
+        }
+        self.refused.insert(id_of(&(owner, key)));
+    }
+    pub(crate) fn remove(&mut self, owner: u64, key: u64) {
+        self.entries.retain(|e| e.owner != owner || e.key != key);
+    }
+    pub(crate) fn remove_owner(&mut self, owner: u64) {
+        self.entries.retain(|e| e.owner != owner);
+    }
+    pub(crate) fn drain(&mut self) -> (u64, Vec<Arc<Plan>>) {
+        let bytes = self.bytes();
+        let plans = self.entries.drain(..).map(|e| e.plan).collect();
+        self.seen.clear();
+        self.refused.clear();
+        (bytes, plans)
+    }
+    crate::short_fns! {
+        pub(crate) fn len(&self) -> usize => self.entries.len();
+        pub(crate) fn bytes(&self) -> u64 => self.entries.iter().map(|e| e.plan.bytes).sum();
     }
 
     pub(crate) fn second_sighting(&mut self, owner: u64, key: u64) -> bool {
@@ -328,47 +361,114 @@ impl PlanStore {
 }
 
 impl GpuContext {
-    plan_fns! {
-        fn key(&self) -> usize { Arc::as_ptr(&self.inner) as usize }
-        pub(crate) fn recording(&self) -> bool { let mut on = false; with_recorder(self, |_| on = true); on }
-        pub(super) fn record_op(&self, op: TracedOp) { with_recorder(self, |rec| rec.ops.push(op)); }
-        pub(crate) fn record_taint(&self, why: &'static str) { with_recorder(self, |rec| { rec.tainted.get_or_insert(why); }); }
-        pub(crate) fn plan_epoch(&self) -> u64 { self.inner.plan_epoch.load(Ordering::Relaxed) }
-        pub(super) fn bump_plan_epoch(&self) { self.inner.plan_epoch.fetch_add(1, Ordering::Relaxed); }
-        pub(crate) fn plans(&self) -> std::sync::MutexGuard<'_, PlanStore> { lock_unpoison(&self.inner.plans) }
-        /// Whether forward plans are enabled for this context.
-        pub fn forward_plans(&self) -> bool { self.inner.plans_on.load(Ordering::Relaxed) }
-        /// Clears all stored plans and empties each drained plan's dynamic bind-group cache after
-        /// dropping the `plans` lock so no lingering `Arc<Plan>` clone keeps dynamic binds alive.
-        pub(super) fn clear_plans(&self) -> u64 { let (bytes, plans) = self.plans().drain(); for plan in plans { lock_unpoison(&plan.last).iter_mut().for_each(DynamicBindCache::clear); } bytes }
-        /// Enables or disables forward plans (disabling clears all stored plans).
-        pub fn set_forward_plans(&self, on: bool) { self.inner.plans_on.store(on, Ordering::Relaxed); if !on { self.clear_plans(); } }
-        /// Whether new forward plans run their independent steps side by side.
-        pub fn plan_levels(&self) -> bool { self.inner.plan_levels.load(Ordering::Relaxed) }
-        /// Runs the independent steps of forward plans built from now on side by side, or one after another. Plans already
-        /// built keep their order.
-        pub fn set_plan_levels(&self, on: bool) { self.inner.plan_levels.store(on, Ordering::Relaxed); }
-        /// `(count, pinned_bytes)` of plans currently kept in this context.
-        pub fn plan_stats(&self) -> (usize, u64) { let s = self.plans(); (s.len(), s.bytes()) }
-        /// `(max_total_bytes, max_each_bytes)` forward-plan byte caps active for this context.
-        pub fn plan_byte_limits(&self) -> (u64, u64) { self.plans().limits() }
-        #[cfg(test)]
-        pub(crate) fn plan_internal_buffers(&self) -> usize { self.plans().entries.iter().map(|e| e.plan._internal.len()).sum() }
-        /// Sets how many bytes new plan buffers may still take, and returns what was left.
-        #[cfg(test)]
-        pub(crate) fn set_plan_room(&self, bytes: u64) -> u64 { self.inner.plan_room.swap(bytes, Ordering::Relaxed) }
-        /// Overwrites every buffer the plans keep between replays, in stream order.
-        #[cfg(test)]
-        pub(crate) fn fill_plan_buffers(&self, byte: u8) { self.sync().unwrap(); for plan in self.plans().snapshot() { for b in &plan._internal { self.inner.queue.write_buffer(b, 0, &vec![byte; b.size() as usize]); } } }
-        #[cfg(test)]
-        pub(crate) fn plan_dynamic_bind_entries(&self) -> usize { self.plans().snapshot().iter().map(|p| lock_unpoison(&p.last).iter().map(|c| c.entries.len()).sum::<usize>()).sum() }
-        #[cfg(test)]
-        pub(crate) fn plan_dynamic_bind_holds_id(&self, id: u64) -> bool { self.plans().snapshot().iter().any(|p| lock_unpoison(&p.last).iter().any(|c| c.entries.iter().any(|(_, ids, _)| ids.contains(&id)))) }
-        /// Freezes traced operations into a [`Frozen`] list for [`GpuContext::replay_frozen`].
-        pub fn freeze(&self, ops: &[TracedOp]) -> Result<Frozen> { self.freeze_mapped(ops, self.params_buffer(ops)?, |_, b| Buf::Fixed(b.clone(), None)) }
-        /// Encodes a [`Frozen`] list into the open command batch.
-        pub fn replay_frozen(&self, f: &Frozen) { let mut b = self.lock_for_submit(); self.encode_steps(&mut b, f, &[], &[], None); }
-        pub(crate) fn replay_plan(&self, plan: &Plan, inputs: &[&wgpu::Buffer], results: &[&wgpu::Buffer]) { let mut b = self.lock_for_submit(); self.encode_steps(&mut b, &plan.frozen, inputs, results, Some(&plan.last)); }
+    fn key(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+    pub(crate) fn recording(&self) -> bool {
+        let mut on = false;
+        with_recorder(self, |_| on = true);
+        on
+    }
+    pub(super) fn record_op(&self, op: TracedOp) {
+        with_recorder(self, |rec| rec.ops.push(op));
+    }
+    pub(crate) fn record_taint(&self, why: &'static str) {
+        with_recorder(self, |rec| {
+            rec.tainted.get_or_insert(why);
+        });
+    }
+    pub(crate) fn plan_epoch(&self) -> u64 {
+        self.inner.plan_epoch.load(Ordering::Relaxed)
+    }
+    pub(super) fn bump_plan_epoch(&self) {
+        self.inner.plan_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn plans(&self) -> std::sync::MutexGuard<'_, PlanStore> {
+        lock_unpoison(&self.inner.plans)
+    }
+    /// Whether forward plans are enabled for this context.
+    pub fn forward_plans(&self) -> bool {
+        self.inner.plans_on.load(Ordering::Relaxed)
+    }
+    /// Clears all stored plans and empties each drained plan's dynamic bind-group cache after
+    /// dropping the `plans` lock so no lingering `Arc<Plan>` clone keeps dynamic binds alive.
+    pub(super) fn clear_plans(&self) -> u64 {
+        let (bytes, plans) = self.plans().drain();
+        for plan in plans {
+            lock_unpoison(&plan.last).iter_mut().for_each(DynamicBindCache::clear);
+        }
+        bytes
+    }
+    /// Enables or disables forward plans (disabling clears all stored plans).
+    pub fn set_forward_plans(&self, on: bool) {
+        self.inner.plans_on.store(on, Ordering::Relaxed);
+        if !on {
+            self.clear_plans();
+        }
+    }
+    /// Whether new forward plans run their independent steps side by side.
+    pub fn plan_levels(&self) -> bool {
+        self.inner.plan_levels.load(Ordering::Relaxed)
+    }
+    /// Runs the independent steps of forward plans built from now on side by side, or one after another. Plans already
+    /// built keep their order.
+    pub fn set_plan_levels(&self, on: bool) {
+        self.inner.plan_levels.store(on, Ordering::Relaxed);
+    }
+    /// `(count, pinned_bytes)` of plans currently kept in this context.
+    pub fn plan_stats(&self) -> (usize, u64) {
+        let s = self.plans();
+        (s.len(), s.bytes())
+    }
+    /// `(max_total_bytes, max_each_bytes)` forward-plan byte caps active for this context.
+    pub fn plan_byte_limits(&self) -> (u64, u64) {
+        self.plans().limits()
+    }
+    #[cfg(test)]
+    pub(crate) fn plan_internal_buffers(&self) -> usize {
+        self.plans().entries.iter().map(|e| e.plan._internal.len()).sum()
+    }
+    /// Sets how many bytes new plan buffers may still take, and returns what was left.
+    #[cfg(test)]
+    pub(crate) fn set_plan_room(&self, bytes: u64) -> u64 {
+        self.inner.plan_room.swap(bytes, Ordering::Relaxed)
+    }
+    /// Overwrites every buffer the plans keep between replays, in stream order.
+    #[cfg(test)]
+    pub(crate) fn fill_plan_buffers(&self, byte: u8) {
+        self.sync().unwrap();
+        for plan in self.plans().snapshot() {
+            for b in &plan._internal {
+                self.inner.queue.write_buffer(b, 0, &vec![byte; b.size() as usize]);
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn plan_dynamic_bind_entries(&self) -> usize {
+        self.plans()
+            .snapshot()
+            .iter()
+            .map(|p| lock_unpoison(&p.last).iter().map(|c| c.entries.len()).sum::<usize>())
+            .sum()
+    }
+    #[cfg(test)]
+    pub(crate) fn plan_dynamic_bind_holds_id(&self, id: u64) -> bool {
+        self.plans().snapshot().iter().any(|p| {
+            lock_unpoison(&p.last).iter().any(|c| c.entries.iter().any(|(_, ids, _)| ids.contains(&id)))
+        })
+    }
+    /// Freezes traced operations into a [`Frozen`] list for [`GpuContext::replay_frozen`].
+    pub fn freeze(&self, ops: &[TracedOp]) -> Result<Frozen> {
+        self.freeze_mapped(ops, self.params_buffer(ops)?, |_, b| Buf::Fixed(b.clone(), None))
+    }
+    /// Encodes a [`Frozen`] list into the open command batch.
+    pub fn replay_frozen(&self, f: &Frozen) {
+        let mut b = self.lock_for_submit();
+        self.encode_steps(&mut b, f, &[], &[], None);
+    }
+    pub(crate) fn replay_plan(&self, plan: &Plan, inputs: &[&wgpu::Buffer], results: &[&wgpu::Buffer]) {
+        let mut b = self.lock_for_submit();
+        self.encode_steps(&mut b, &plan.frozen, inputs, results, Some(&plan.last));
     }
 
     pub(crate) fn record_begin(&self) -> Option<RecordGuard> {

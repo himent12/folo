@@ -71,35 +71,51 @@ pub enum OptimKind {
     MuSgd,
 }
 
-/// Generates documented optimizer configuration and helper functions.
-macro_rules! optim_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 impl OptimKind {
-    optim_fns! {
-        /// `"sgd"`, `"adamw"` or `"musgd"`.
-        pub fn as_str(self) -> &'static str { match self { OptimKind::Sgd => "sgd", OptimKind::AdamW => "adamw", OptimKind::MuSgd => "musgd" } }
+    /// `"sgd"`, `"adamw"` or `"musgd"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OptimKind::Sgd => "sgd",
+            OptimKind::AdamW => "adamw",
+            OptimKind::MuSgd => "musgd",
+        }
     }
 }
 
 /// The name of the bias group, which docs/MODEL.md §8.4 warms up from `warmup_bias_lr`.
 pub const BIAS_GROUP: &str = "bias";
 
-optim_fns! {
-    /// Whether a group warms up from `warmup_bias_lr`: [`BIAS_GROUP`] and its `bias.<suffix>` splits.
-    pub fn is_bias_group(name: &str) -> bool { name == BIAS_GROUP || name.strip_prefix(BIAS_GROUP).is_some_and(|r| r.starts_with('.')) }
-    pub(crate) fn is_depthwise_conv_shape(shape: &[usize]) -> bool { matches!(shape, &[c, 1, kh, kw] if c > 1 && kh > 0 && kw > 0) }
-    pub(crate) fn depthwise_mask(params: &[(String, Tensor)], pred: impl Fn(&str) -> bool) -> Vec<bool> { let mask: Vec<bool> = params.iter().map(|(n, _)| pred(n)).collect(); if mask.iter().any(|&b| b) { mask } else { Vec::new() } }
-    fn is_false(b: &bool) -> bool { !*b }
-    /// Gradient accumulation length, docs/MODEL.md §8.1: `max(round(nbs / batch), 1)`.
-    pub fn accumulate_steps(nbs: usize, batch: usize) -> usize { ((nbs as f64 / batch.max(1) as f64).round() as usize).max(1) }
-    /// Effective weight decay, docs/MODEL.md §8.2: `weight_decay · batch · accumulate / nbs`.
-    pub fn effective_weight_decay(weight_decay: f64, batch: usize, accumulate: usize, nbs: usize) -> f64 { weight_decay * batch as f64 * accumulate as f64 / nbs.max(1) as f64 }
-    /// docs/MODEL.md §8.2 `auto`, using [`AUTO_RULE`].
-    pub fn auto_optimizer(n_train: usize, batch: usize, nbs: usize, epochs: usize, num_classes: usize) -> AutoChoice { auto_optimizer_rule(AUTO_RULE, n_train, batch, nbs, epochs, num_classes) }
+/// Whether a group warms up from `warmup_bias_lr`: [`BIAS_GROUP`] and its `bias.<suffix>` splits.
+pub fn is_bias_group(name: &str) -> bool {
+    name == BIAS_GROUP || name.strip_prefix(BIAS_GROUP).is_some_and(|r| r.starts_with('.'))
+}
+pub(crate) fn is_depthwise_conv_shape(shape: &[usize]) -> bool {
+    matches!(shape, &[c, 1, kh, kw] if c > 1 && kh > 0 && kw > 0)
+}
+pub(crate) fn depthwise_mask(params: &[(String, Tensor)], pred: impl Fn(&str) -> bool) -> Vec<bool> {
+    let mask: Vec<bool> = params.iter().map(|(n, _)| pred(n)).collect();
+    if mask.iter().any(|&b| b) { mask } else { Vec::new() }
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+/// Gradient accumulation length, docs/MODEL.md §8.1: `max(round(nbs / batch), 1)`.
+pub fn accumulate_steps(nbs: usize, batch: usize) -> usize {
+    ((nbs as f64 / batch.max(1) as f64).round() as usize).max(1)
+}
+/// Effective weight decay, docs/MODEL.md §8.2: `weight_decay · batch · accumulate / nbs`.
+pub fn effective_weight_decay(weight_decay: f64, batch: usize, accumulate: usize, nbs: usize) -> f64 {
+    weight_decay * batch as f64 * accumulate as f64 / nbs.max(1) as f64
+}
+/// docs/MODEL.md §8.2 `auto`, using [`AUTO_RULE`].
+pub fn auto_optimizer(
+    n_train: usize,
+    batch: usize,
+    nbs: usize,
+    epochs: usize,
+    num_classes: usize,
+) -> AutoChoice {
+    auto_optimizer_rule(AUTO_RULE, n_train, batch, nbs, epochs, num_classes)
 }
 
 /// A named set of parameters sharing hyperparameters (`base_*` for config; `lr`/`momentum` for current step).
@@ -159,17 +175,29 @@ impl ParamGroup {
         }
     }
 
-    optim_fns! {
-        /// Whether parameter `i` is a depthwise convolution weight.
-        pub fn is_depthwise(&self, i: usize) -> bool { self.depthwise.get(i).copied().unwrap_or(false) }
-        /// Set the base (and current) learning rate.
-        pub fn lr(mut self, lr: f64) -> Self { (self.base_lr, self.lr) = (lr, lr); self }
-        /// Set the base (and current) momentum / β1.
-        pub fn momentum(mut self, m: f64) -> Self { (self.base_momentum, self.momentum) = (m, m); self }
-        /// Set AdamW's β2 and ε.
-        pub fn adam(mut self, beta2: f64, eps: f64) -> Self { (self.beta2, self.eps) = (beta2, eps); self }
-        /// Set the per-parameter depthwise conv mask.
-        pub fn with_depthwise(mut self, mask: Vec<bool>) -> Self { self.depthwise = mask; self }
+    /// Whether parameter `i` is a depthwise convolution weight.
+    pub fn is_depthwise(&self, i: usize) -> bool {
+        self.depthwise.get(i).copied().unwrap_or(false)
+    }
+    /// Set the base (and current) learning rate.
+    pub fn lr(mut self, lr: f64) -> Self {
+        (self.base_lr, self.lr) = (lr, lr);
+        self
+    }
+    /// Set the base (and current) momentum / β1.
+    pub fn momentum(mut self, m: f64) -> Self {
+        (self.base_momentum, self.momentum) = (m, m);
+        self
+    }
+    /// Set AdamW's β2 and ε.
+    pub fn adam(mut self, beta2: f64, eps: f64) -> Self {
+        (self.beta2, self.eps) = (beta2, eps);
+        self
+    }
+    /// Set the per-parameter depthwise conv mask.
+    pub fn with_depthwise(mut self, mask: Vec<bool>) -> Self {
+        self.depthwise = mask;
+        self
     }
 
     crate::layers::config_setters! {

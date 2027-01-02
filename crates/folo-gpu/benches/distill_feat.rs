@@ -52,8 +52,7 @@ fn unfused_vfm(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32) -> Tens
     cell.sum_all().unwrap().div(&denom).unwrap().mul_scalar(gain * b as f32).unwrap()
 }
 
-fn print_header(title: &str) {
-    println!("\n=== {title} ===");
+fn print_header() {
     println!(
         "{:<34} {:<4} {:>9} {:>9} {:>8} {:>10} {:>10} {:>10} {:>10} {:>9}",
         "config",
@@ -84,10 +83,8 @@ fn run_cmp(
         drop((l_u, l_f));
         ctx.release_memory().unwrap();
     }
-    let ((u_tape, u_pk, _), (f_tape, f_pk, _)) = (
-        common::measure_loss_vram(ctx, &reference, seed, true),
-        common::measure_loss_vram(ctx, &fused, seed, true),
-    );
+    let (u_tape, u_pk, _) = common::measure_loss_vram(ctx, &reference, seed, true);
+    let (f_tape, f_pk, _) = common::measure_loss_vram(ctx, &fused, seed, true);
     let (u_ms, f_ms) = common::time_pair::<5, 2>(
         ctx,
         repeats,
@@ -108,19 +105,19 @@ fn main() {
     let (dtypes, mut rng) = (common::training_dtypes(dev), Rng::seed(2026));
     let seed = Tensor::full_with([], 1.0, DType::F32, dev).unwrap();
 
-    print_header("1. CWD Loss [P3, P4, P5] Forward + Backward (Unfused Composite vs Fused GPU)");
-    for &(label, dims, repeats) in &[
+    println!("\n=== 1. CWD Loss [P3, P4, P5] Forward + Backward (Unfused Composite vs Fused GPU) ===");
+    print_header();
+    let cwd_cases: &[(&str, [[usize; 4]; 3], usize)] = &[
         ("folo2-s 640p B=64 [128,256,512]", [[64, 128, 80, 80], [64, 256, 40, 40], [64, 512, 20, 20]], 5),
         ("folo2-l 640p B=64 [256,512,512]", [[64, 256, 80, 80], [64, 512, 40, 40], [64, 512, 20, 20]], 4),
         ("folo2-l 800p B=64 [256,512,512]", [[64, 256, 100, 100], [64, 512, 50, 50], [64, 512, 25, 25]], 3),
         ("folo2-x 640p B=32 [320,640,640]", [[32, 320, 80, 80], [32, 640, 40, 40], [32, 640, 20, 20]], 4),
         ("folo2-x 800p B=32 [320,640,640]", [[32, 320, 100, 100], [32, 640, 50, 50], [32, 640, 25, 25]], 3),
-    ] {
+    ];
+    for &(label, dims, repeats) in cwd_cases {
         for &dt in dtypes {
-            let (s, t) = (
-                dims.map(|d| common::dev_leaf(dev, &d, 0.0, 1.0, dt, &mut rng)),
-                dims.map(|d| common::dev_randn(dev, &d, 0.0, 1.0, dt, &mut rng)),
-            );
+            let s = dims.map(|d| common::dev_leaf(dev, &d, 0.0, 1.0, dt, &mut rng));
+            let t = dims.map(|d| common::dev_randn(dev, &d, 0.0, 1.0, dt, &mut rng));
             run_cmp(
                 (&ctx, &seed, dt),
                 label,
@@ -134,20 +131,20 @@ fn main() {
         }
     }
 
-    print_header("2. Masked VFM Cosine Loss Forward + Backward (Unfused Composite vs Fused GPU)");
-    for &(label, d @ [b, _, h, w], repeats) in &[
+    println!("\n=== 2. Masked VFM Cosine Loss Forward + Backward (Unfused Composite vs Fused GPU) ===");
+    print_header();
+    let vfm_cases: &[(&str, [usize; 4], usize)] = &[
         ("VFM P5 640p B=64 C=384 20x20", [64, 384, 20, 20], 8),
         ("VFM P3 640p B=16 C=384 80x80", [16, 384, 80, 80], 4),
         ("VFM P4 640p B=64 C=384 40x40", [64, 384, 40, 40], 5),
         ("VFM P4 800p B=64 C=384 50x50", [64, 384, 50, 50], 4),
         ("VFM P4 640p B=64 C=768 40x40", [64, 768, 40, 40], 3),
         ("VFM P4 800p B=32 C=1024 50x50", [32, 1024, 50, 50], 3),
-    ] {
+    ];
+    for &(label, d @ [b, _, h, w], repeats) in vfm_cases {
         for &dt in dtypes {
-            let (p, t) = (
-                common::dev_leaf(dev, &d, 0.0, 1.0, dt, &mut rng),
-                common::dev_randn(dev, &d, 0.0, 1.0, dt, &mut rng),
-            );
+            let p = common::dev_leaf(dev, &d, 0.0, 1.0, dt, &mut rng);
+            let t = common::dev_randn(dev, &d, 0.0, 1.0, dt, &mut rng);
             let mv: Vec<f32> = (0..b * h * w).map(|i| if i % 8 == 0 { 0.0 } else { 1.0 }).collect();
             let m = common::to_dt(Tensor::from_vec(mv, [b, 1, h, w]).unwrap().to_device(dev).unwrap(), dt);
             run_cmp(
@@ -164,14 +161,14 @@ fn main() {
     }
 
     for &dt in dtypes {
-        let mut mk_vfm = |s| {
+        let mk_vfm = |s, rng: &mut Rng| {
             (
-                common::dev_leaf(dev, &[64, 384, s, s], 0.0, 1.0, dt, &mut rng),
-                common::dev_randn(dev, &[64, 384, s, s], 0.0, 1.0, dt, &mut rng),
+                common::dev_leaf(dev, &[64, 384, s, s], 0.0, 1.0, dt, rng),
+                common::dev_randn(dev, &[64, 384, s, s], 0.0, 1.0, dt, rng),
                 Tensor::full_with([64, 1, s, s], 1.0, dt, dev).unwrap(),
             )
         };
-        let ((p4, t4, m4), (p5, t5, m5)) = (mk_vfm(50), mk_vfm(25));
+        let ((p4, t4, m4), (p5, t5, m5)) = (mk_vfm(50, &mut rng), mk_vfm(25, &mut rng));
         run_cmp(
             (&ctx, &seed, dt),
             "Dual VFM P4+P5 800p B=64 C=384",

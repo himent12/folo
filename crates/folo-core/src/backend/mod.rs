@@ -25,32 +25,23 @@ macro_rules! unsupported_methods {
     };
 }
 
-/// Generates concise default and registry methods for [`Backend`] while preserving doc comments.
-macro_rules! backend_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 /// Kernels for one kind of device. See the [module docs](self) for the contract.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub trait Backend: Send + Sync + 'static {
     /// Short name used in errors (`"cpu"`, `"wgpu"`).
     fn name(&self) -> &'static str;
-    backend_fns! {
-        /// Wait for all queued work on this backend and surface any asynchronous error.
-        fn synchronize(&self) -> Result<()> { Ok(()) }
-        /// Whether compute ops accept `F16` data (CPU keeps `F16` for storage only).
-        fn computes_f16(&self) -> bool { false }
+    crate::short_fns! {
+        fn synchronize(&self) -> Result<()> => Ok(()) => "Wait for all queued work on this backend and surface any asynchronous error.";
+        fn computes_f16(&self) -> bool => false => "Whether compute ops accept `F16` data (CPU keeps `F16` for storage only).";
     }
 
     // ----- Memory (required) -----
 
     /// Contiguous buffer of `len` elements of `dtype` filled with `value`.
     fn full(&self, device: Device, dtype: DType, len: usize, value: f64) -> Result<Storage>;
-    backend_fns! {
-        /// Contiguous buffer of `len` elements of `dtype` with unspecified contents; defaults to zeros.
-        fn alloc_uninit(&self, device: Device, dtype: DType, len: usize) -> Result<Storage> { self.full(device, dtype, len, 0.0) }
+    /// Contiguous buffer of `len` elements of `dtype` with unspecified contents; defaults to zeros.
+    fn alloc_uninit(&self, device: Device, dtype: DType, len: usize) -> Result<Storage> {
+        self.full(device, dtype, len, 0.0)
     }
     /// Copy host data to `device`.
     fn upload(&self, device: Device, data: &CpuStorage) -> Result<Storage>;
@@ -202,20 +193,70 @@ pub trait Backend: Send + Sync + 'static {
         cast_if_needed(self, s, || out_shape, out)
     }
 
-    backend_fns! {
-        /// [`Backend::conv2d_backward_weight`] stored as `out`; defaults to computing then casting.
-        fn conv2d_backward_weight_as(&self, x: View<'_>, grad: View<'_>, weight_shape: &Shape, p: &Conv2dParams, out: DType) -> Result<Storage> { cast_if_needed(self, self.conv2d_backward_weight(x, grad, weight_shape, p)?, || weight_shape.clone(), out) }
-        /// [`Backend::max_pool2d`] values alone (may skip index allocation); defaults to dropping indices.
-        fn max_pool2d_values(&self, x: View<'_>, p: &Pool2dParams) -> Result<Storage> { self.max_pool2d(x, p).map(|(v, _)| v) }
-        /// Gradient of [`Backend::index_select`]; defaults to `index_add` into zeros.
-        fn index_select_backward(&self, grad: View<'_>, dim: usize, idx: View<'_>, input_shape: &Shape) -> Result<Storage> { let z = self.full(grad.storage.device(), DType::F32, input_shape.numel(), 0.0)?; self.index_add(View::new(&z, &Layout::contiguous(input_shape.clone())), dim, idx, grad) }
-        /// Gradient of [`Backend::gather`]; defaults to `scatter_add` into zeros.
-        fn gather_backward(&self, grad: View<'_>, dim: usize, idx: View<'_>, input_shape: &Shape) -> Result<Storage> { let z = self.full(grad.storage.device(), DType::F32, input_shape.numel(), 0.0)?; self.scatter_add(View::new(&z, &Layout::contiguous(input_shape.clone())), dim, idx, grad) }
-        /// Decode anchor-free detection head into `U32 [B, 1 + 7*A]` candidate records without IoU fusion;
-        /// defaults to [`Backend::detect_candidates_with_iou`] with `iou_raw = None, iou_alpha = 0.0`.
-        fn detect_candidates(&self, box_raw: View<'_>, cls_raw: View<'_>, anchors: View<'_>, p: &DetectDecode) -> Result<Storage> { self.detect_candidates_with_iou(box_raw, cls_raw, None, anchors, p, 0.0) }
-        /// Tile-patched [`Backend::conv2d_act_at`] permitting tiled algorithms (e.g. Winograd F(4x4)); defaults to `conv2d_act_at`.
-        fn conv2d_act_at_tiles(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>, at: View<'_>) -> Result<Storage> { self.conv2d_act_at(x, w, bias, p, act, at) }
+    /// [`Backend::conv2d_backward_weight`] stored as `out`; defaults to computing then casting.
+    fn conv2d_backward_weight_as(
+        &self,
+        x: View<'_>,
+        grad: View<'_>,
+        weight_shape: &Shape,
+        p: &Conv2dParams,
+        out: DType,
+    ) -> Result<Storage> {
+        cast_if_needed(
+            self,
+            self.conv2d_backward_weight(x, grad, weight_shape, p)?,
+            || weight_shape.clone(),
+            out,
+        )
+    }
+    /// [`Backend::max_pool2d`] values alone (may skip index allocation); defaults to dropping indices.
+    fn max_pool2d_values(&self, x: View<'_>, p: &Pool2dParams) -> Result<Storage> {
+        self.max_pool2d(x, p).map(|(v, _)| v)
+    }
+    /// Gradient of [`Backend::index_select`]; defaults to `index_add` into zeros.
+    fn index_select_backward(
+        &self,
+        grad: View<'_>,
+        dim: usize,
+        idx: View<'_>,
+        input_shape: &Shape,
+    ) -> Result<Storage> {
+        let z = self.full(grad.storage.device(), DType::F32, input_shape.numel(), 0.0)?;
+        self.index_add(View::new(&z, &Layout::contiguous(input_shape.clone())), dim, idx, grad)
+    }
+    /// Gradient of [`Backend::gather`]; defaults to `scatter_add` into zeros.
+    fn gather_backward(
+        &self,
+        grad: View<'_>,
+        dim: usize,
+        idx: View<'_>,
+        input_shape: &Shape,
+    ) -> Result<Storage> {
+        let z = self.full(grad.storage.device(), DType::F32, input_shape.numel(), 0.0)?;
+        self.scatter_add(View::new(&z, &Layout::contiguous(input_shape.clone())), dim, idx, grad)
+    }
+    /// Decode anchor-free detection head into `U32 [B, 1 + 7*A]` candidate records without IoU fusion;
+    /// defaults to [`Backend::detect_candidates_with_iou`] with `iou_raw = None, iou_alpha = 0.0`.
+    fn detect_candidates(
+        &self,
+        box_raw: View<'_>,
+        cls_raw: View<'_>,
+        anchors: View<'_>,
+        p: &DetectDecode,
+    ) -> Result<Storage> {
+        self.detect_candidates_with_iou(box_raw, cls_raw, None, anchors, p, 0.0)
+    }
+    /// Tile-patched [`Backend::conv2d_act_at`] permitting tiled algorithms (e.g. Winograd F(4x4)); defaults to `conv2d_act_at`.
+    fn conv2d_act_at_tiles(
+        &self,
+        x: View<'_>,
+        w: View<'_>,
+        bias: Option<View<'_>>,
+        p: &Conv2dParams,
+        act: Option<UnaryOp>,
+        at: View<'_>,
+    ) -> Result<Storage> {
+        self.conv2d_act_at(x, w, bias, p, act, at)
     }
 }
 
@@ -299,13 +340,30 @@ pub fn backend(device: Device) -> Result<Arc<dyn Backend>> {
     Ok(b)
 }
 
-backend_fns! {
-    /// Whether `device`'s backend computes in `F16` ([`Backend::computes_f16`]); `false` if unregistered.
-    #[inline] pub fn computes_f16(device: Device) -> bool { match device { Device::Cpu => false, Device::Gpu(i) if i < u64::BITS as usize => (GPU_COMPUTES_F16.load(Ordering::Relaxed) & (1u64 << i)) != 0, Device::Gpu(_) => backend(device).is_ok_and(|b| b.computes_f16()) } }
-    /// Global monotonic counter bumped on every in-place storage write across all tensors.
-    #[inline] pub fn storage_write_epoch() -> u64 { crate::storage::write_epoch() }
-    /// Wait for all queued work on `device` to finish (see [`Backend::synchronize`]).
-    pub fn synchronize(device: Device) -> Result<()> { backend(device)?.synchronize() }
-    /// Every device with a backend: `Cpu` first, then registered GPUs.
-    pub fn available_devices() -> Vec<Device> { let reg = GPU_BACKENDS.read().unwrap_or_else(|e| e.into_inner()); std::iter::once(Device::Cpu).chain(reg.iter().enumerate().filter(|(_, b)| b.is_some()).map(|(i, _)| Device::Gpu(i))).collect() }
+/// Whether `device`'s backend computes in `F16` ([`Backend::computes_f16`]); `false` if unregistered.
+#[inline]
+pub fn computes_f16(device: Device) -> bool {
+    match device {
+        Device::Cpu => false,
+        Device::Gpu(i) if i < u64::BITS as usize => {
+            (GPU_COMPUTES_F16.load(Ordering::Relaxed) & (1u64 << i)) != 0
+        }
+        Device::Gpu(_) => backend(device).is_ok_and(|b| b.computes_f16()),
+    }
+}
+/// Global monotonic counter bumped on every in-place storage write across all tensors.
+#[inline]
+pub fn storage_write_epoch() -> u64 {
+    crate::storage::write_epoch()
+}
+/// Wait for all queued work on `device` to finish (see [`Backend::synchronize`]).
+pub fn synchronize(device: Device) -> Result<()> {
+    backend(device)?.synchronize()
+}
+/// Every device with a backend: `Cpu` first, then registered GPUs.
+pub fn available_devices() -> Vec<Device> {
+    let reg = GPU_BACKENDS.read().unwrap_or_else(|e| e.into_inner());
+    std::iter::once(Device::Cpu)
+        .chain(reg.iter().enumerate().filter(|(_, b)| b.is_some()).map(|(i, _)| Device::Gpu(i)))
+        .collect()
 }

@@ -8,19 +8,52 @@ use super::{
 use crate::backend::{ClassSites, DETECT_RECORD_WORDS, DetectDecode, LetterboxImage, SiteLevel};
 use crate::{CpuStorage, DType, Device, Error, Result, Shape, Storage, Tensor};
 
-/// Generates concise vision-op helpers while preserving doc comments.
-macro_rules! vision_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name ($($args)*) -> $ret { $($body)* } )*
-    };
+fn wrap_opt(r: Result<Storage>, shape: impl FnOnce() -> Shape, op: &'static str) -> Result<Option<Tensor>> {
+    opt_unsupported(r)?.map(|s| Tensor::wrap(s, shape(), op)).transpose()
 }
-
-vision_fns! {
-    fn wrap_opt(r: Result<Storage>, shape: impl FnOnce() -> Shape, op: &'static str) -> Result<Option<Tensor>> { opt_unsupported(r)?.map(|s| Tensor::wrap(s, shape(), op)).transpose() }
-    fn check_ps_grad(g: &Tensor, dev: Device, dims: [usize; 4], op: &'static str) -> Result<()> { if g.device() != dev { Err(Error::DeviceMismatch { op, lhs: dev, rhs: g.device() }) } else if !g.dtype().is_float() { Err(Error::UnsupportedDType { op, dtype: g.dtype() }) } else if g.dims() != dims { Err(Error::ShapeMismatch { op, lhs: Shape::new(&dims), rhs: g.shape().clone() }) } else { Ok(()) } }
-    #[inline] fn ps_softplus_f32(x: f32) -> f32 { if x.is_nan() || x > 88.0 { x } else if x <= -88.722_84 { 0.0 } else { x.max(0.0) + (-x.abs()).exp().ln_1p() } }
-    #[inline] fn ps_sigmoid_f32(x: f32) -> f32 { if x.is_nan() { x } else if x <= -88.722_84 { 0.0 } else if x >= 88.0 { 1.0 } else if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) } }
-    fn peak_suppress_composite(cls: &Tensor, alpha_raw: &Tensor, gate_logit: &Tensor) -> Result<Tensor> { let (_, c, _, _) = cls.dims4()?; let cls_dt = cls.dtype(); let z = cast_dtype(cls.clone(), DType::F32)?; let a = cast_dtype(alpha_raw.clone(), DType::F32)?.softplus()?.reshape([1, c, 1, 1])?; let g = cast_dtype(gate_logit.clone(), DType::F32)?.sigmoid()?; cast_dtype(z.sub(&z.max_pool2d(3, 1, 1)?.sub(&z)?.mul(&g)?.mul(&a)?)?, cls_dt) }
+fn check_ps_grad(g: &Tensor, dev: Device, dims: [usize; 4], op: &'static str) -> Result<()> {
+    if g.device() != dev {
+        Err(Error::DeviceMismatch { op, lhs: dev, rhs: g.device() })
+    } else if !g.dtype().is_float() {
+        Err(Error::UnsupportedDType { op, dtype: g.dtype() })
+    } else if g.dims() != dims {
+        Err(Error::ShapeMismatch { op, lhs: Shape::new(&dims), rhs: g.shape().clone() })
+    } else {
+        Ok(())
+    }
+}
+#[inline]
+fn ps_softplus_f32(x: f32) -> f32 {
+    if x.is_nan() || x > 88.0 {
+        x
+    } else if x <= -88.722_84 {
+        0.0
+    } else {
+        x.max(0.0) + (-x.abs()).exp().ln_1p()
+    }
+}
+#[inline]
+fn ps_sigmoid_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        x
+    } else if x <= -88.722_84 {
+        0.0
+    } else if x >= 88.0 {
+        1.0
+    } else if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+fn peak_suppress_composite(cls: &Tensor, alpha_raw: &Tensor, gate_logit: &Tensor) -> Result<Tensor> {
+    let (_, c, _, _) = cls.dims4()?;
+    let cls_dt = cls.dtype();
+    let z = cast_dtype(cls.clone(), DType::F32)?;
+    let a = cast_dtype(alpha_raw.clone(), DType::F32)?.softplus()?.reshape([1, c, 1, 1])?;
+    let g = cast_dtype(gate_logit.clone(), DType::F32)?.sigmoid()?;
+    cast_dtype(z.sub(&z.max_pool2d(3, 1, 1)?.sub(&z)?.mul(&g)?.mul(&a)?)?, cls_dt)
 }
 
 fn track_peak_suppress<F>(
@@ -127,9 +160,14 @@ impl Tensor {
         wrap_opt(r, || Shape::new(&[k, 3, oh, ow]), OP)
     }
 
-    vision_fns! {
-        /// Decode raw head outputs into `U32 [B, 1 + 7*A]` candidate records; `Ok(None)` if unsupported.
-        pub fn detect_candidates(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Tensor, p: &DetectDecode) -> Result<Option<Tensor>> { Self::detect_candidates_with_iou(box_raw, cls_raw, None, anchors, p, 0.0) }
+    /// Decode raw head outputs into `U32 [B, 1 + 7*A]` candidate records; `Ok(None)` if unsupported.
+    pub fn detect_candidates(
+        box_raw: &Tensor,
+        cls_raw: &Tensor,
+        anchors: &Tensor,
+        p: &DetectDecode,
+    ) -> Result<Option<Tensor>> {
+        Self::detect_candidates_with_iou(box_raw, cls_raw, None, anchors, p, 0.0)
     }
 
     /// Decode raw head outputs into `U32 [B, 1 + 7*A]` candidate records with optional fused IoU quality

@@ -87,17 +87,10 @@ pub struct TensorInfo {
     pub offsets: (usize, usize),
 }
 
-/// Generates concise safetensors helper functions and methods.
-macro_rules! st_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident $(<$($lt:lifetime),*>)? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
-        $( $(#[$m])* $vis fn $name $(<$($lt),*>)? ($($args)*) $(-> $ret)? { $($body)* } )*
-    };
-}
-
 impl TensorInfo {
-    st_fns! {
-        /// Number of elements.
-        pub fn numel(&self) -> usize { self.shape.iter().product() }
+    /// Number of elements.
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
     }
 }
 
@@ -112,15 +105,21 @@ pub struct Container {
 }
 
 impl Container {
-    st_fns! {
-        /// Parse and validate `bytes` (the whole file) under docs/FORMAT.md's reader acceptance rules.
-        pub fn parse(bytes: &[u8]) -> Result<Self> { Self::parse_header(bytes, bytes.len() as u64) }
-        /// Everything after the header of `bytes`, the file this was parsed from.
-        pub(super) fn data_section<'a>(&self, bytes: &'a [u8]) -> &'a [u8] { &bytes[self.data_start..] }
-        /// Read and validate only the header of `path` (`8 + N` bytes) without reading tensor payloads.
-        pub fn read_header(path: &Path) -> Result<Self> { Self::read_header_from_file(std::fs::File::open(path).map_err(|e| Error::io(path, e))?, path) }
-        /// Raw little-endian bytes of `info` within `bytes`.
-        pub fn data<'a>(&self, bytes: &'a [u8], info: &TensorInfo) -> &'a [u8] { &bytes[self.data_start + info.offsets.0..self.data_start + info.offsets.1] }
+    /// Parse and validate `bytes` (the whole file) under docs/FORMAT.md's reader acceptance rules.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_header(bytes, bytes.len() as u64)
+    }
+    /// Everything after the header of `bytes`, the file this was parsed from.
+    pub(super) fn data_section<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[self.data_start..]
+    }
+    /// Read and validate only the header of `path` (`8 + N` bytes) without reading tensor payloads.
+    pub fn read_header(path: &Path) -> Result<Self> {
+        Self::read_header_from_file(std::fs::File::open(path).map_err(|e| Error::io(path, e))?, path)
+    }
+    /// Raw little-endian bytes of `info` within `bytes`.
+    pub fn data<'a>(&self, bytes: &'a [u8], info: &TensorInfo) -> &'a [u8] {
+        &bytes[self.data_start + info.offsets.0..self.data_start + info.offsets.1]
     }
 
     /// CRC-32 of the data section of `path`, the file whose header this is. For a file with metadata that this version
@@ -263,23 +262,76 @@ impl Container {
     }
 }
 
-st_fns! {
-    /// Decode a tensor's bytes into a CPU tensor.
-    pub fn decode(info: &TensorInfo, data: &[u8]) -> Result<Tensor> { let dtype = info.dtype.to_core().ok_or_else(|| Error::Load(format!("tensor `{}` has dtype {}, which FOLO does not support", info.name, info.dtype.as_str())))?; Ok(Tensor::from_bytes(&swap_le(data, info.dtype.size()), dtype, info.shape.as_slice())?) }
-    /// Write a safetensors file in FOLO's layout (descending dtype size, then name, 8-aligned data).
-    ///
-    /// No tensor is locked while `w` runs, so `w` may use them. Each tensor is written as it is when its turn comes; one
-    /// that another handle converts to a different dtype meanwhile is an error.
-    pub fn write(w: &mut dyn Write, metadata: Option<&BTreeMap<String, String>>, tensors: &[(String, Tensor)]) -> Result<()> { write_to(w, metadata, tensors, Sink::Caller) }
-    /// [`write()`] for a `w` of the given kind.
-    pub(super) fn write_to(w: &mut dyn Write, metadata: Option<&BTreeMap<String, String>>, tensors: &[(String, Tensor)], sink: Sink) -> Result<()> { let entries = entries(tensors)?; write_header(w, header(metadata, &entries))?; super::payload::write_all(w, &entries, sink) }
-    /// Writes the header, filled up with spaces so that the data after it is aligned.
-    pub(super) fn write_header(w: &mut dyn Write, mut header: String) -> Result<()> { while !(8 + header.len()).is_multiple_of(8) { header.push(' '); } ensure_err!(header.len() as u64 <= MAX_HEADER, Format, "header exceeds the {MAX_HEADER}-byte limit"); w.write_all(&(header.len() as u64).to_le_bytes()).map_err(Error::write)?; w.write_all(header.as_bytes()).map_err(Error::write) }
-    /// Create a uniquely named temp file next to `path` (`<path>.<pid>.<n>.tmp`, `create_new`). An error names `path`.
-    pub fn create_temp_beside(path: &Path) -> Result<(PathBuf, std::fs::File)> { super::create_unique_temp(|n| { let mut name = path.as_os_str().to_owned(); name.push(format!(".{}.{n}.tmp", std::process::id())); PathBuf::from(name) }).map_err(|e| Error::io(path, e)) }
-    /// [`write()`] to `path` atomically via [`create_temp_beside`] and [`rename_over`](super::rename_over).
-    pub fn write_file(path: &Path, metadata: Option<&BTreeMap<String, String>>, tensors: &[(String, Tensor)]) -> Result<()> { write_file_with(path, metadata, tensors, super::RenameRetry::DEFAULT) }
-    pub(crate) fn write_file_with(path: &Path, metadata: Option<&BTreeMap<String, String>>, tensors: &[(String, Tensor)], retry: super::RenameRetry) -> Result<()> { replace_file(path, retry, |file, path| { let mut w = std::io::BufWriter::with_capacity(1 << 20, file); write_to(&mut w, metadata, tensors, Sink::Own)?; w.flush().map_err(|e| Error::io(path, e)) }) }
+/// Decode a tensor's bytes into a CPU tensor.
+pub fn decode(info: &TensorInfo, data: &[u8]) -> Result<Tensor> {
+    let dtype = info.dtype.to_core().ok_or_else(|| {
+        Error::Load(format!(
+            "tensor `{}` has dtype {}, which FOLO does not support",
+            info.name,
+            info.dtype.as_str()
+        ))
+    })?;
+    Ok(Tensor::from_bytes(&swap_le(data, info.dtype.size()), dtype, info.shape.as_slice())?)
+}
+/// Write a safetensors file in FOLO's layout (descending dtype size, then name, 8-aligned data).
+///
+/// No tensor is locked while `w` runs, so `w` may use them. Each tensor is written as it is when its turn comes; one
+/// that another handle converts to a different dtype meanwhile is an error.
+pub fn write(
+    w: &mut dyn Write,
+    metadata: Option<&BTreeMap<String, String>>,
+    tensors: &[(String, Tensor)],
+) -> Result<()> {
+    write_to(w, metadata, tensors, Sink::Caller)
+}
+/// [`write()`] for a `w` of the given kind.
+pub(super) fn write_to(
+    w: &mut dyn Write,
+    metadata: Option<&BTreeMap<String, String>>,
+    tensors: &[(String, Tensor)],
+    sink: Sink,
+) -> Result<()> {
+    let entries = entries(tensors)?;
+    write_header(w, header(metadata, &entries))?;
+    super::payload::write_all(w, &entries, sink)
+}
+/// Writes the header, filled up with spaces so that the data after it is aligned.
+pub(super) fn write_header(w: &mut dyn Write, mut header: String) -> Result<()> {
+    while !(8 + header.len()).is_multiple_of(8) {
+        header.push(' ');
+    }
+    ensure_err!(header.len() as u64 <= MAX_HEADER, Format, "header exceeds the {MAX_HEADER}-byte limit");
+    w.write_all(&(header.len() as u64).to_le_bytes()).map_err(Error::write)?;
+    w.write_all(header.as_bytes()).map_err(Error::write)
+}
+/// Create a uniquely named temp file next to `path` (`<path>.<pid>.<n>.tmp`, `create_new`). An error names `path`.
+pub fn create_temp_beside(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    super::create_unique_temp(|n| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{n}.tmp", std::process::id()));
+        PathBuf::from(name)
+    })
+    .map_err(|e| Error::io(path, e))
+}
+/// [`write()`] to `path` atomically via [`create_temp_beside`] and [`rename_over`](super::rename_over).
+pub fn write_file(
+    path: &Path,
+    metadata: Option<&BTreeMap<String, String>>,
+    tensors: &[(String, Tensor)],
+) -> Result<()> {
+    write_file_with(path, metadata, tensors, super::RenameRetry::DEFAULT)
+}
+pub(crate) fn write_file_with(
+    path: &Path,
+    metadata: Option<&BTreeMap<String, String>>,
+    tensors: &[(String, Tensor)],
+    retry: super::RenameRetry,
+) -> Result<()> {
+    replace_file(path, retry, |file, path| {
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+        write_to(&mut w, metadata, tensors, Sink::Own)?;
+        w.flush().map_err(|e| Error::io(path, e))
+    })
 }
 
 pub(super) fn swap_le(b: &[u8], _size: usize) -> Cow<'_, [u8]> {

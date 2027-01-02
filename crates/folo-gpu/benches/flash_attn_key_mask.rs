@@ -83,64 +83,54 @@ fn run_masked_attn(
 }
 
 struct PaddedVitBlock {
-    norms: [LayerNorm; 2],
+    norm1: LayerNorm,
     qkv: Linear,
     proj: Linear,
+    ls1: Tensor,
+    norm2: LayerNorm,
     fc1: Linear,
     fc2: Linear,
-    ls: [Tensor; 2],
+    ls2: Tensor,
 }
 
 impl PaddedVitBlock {
     fn new(dev: Device, rng: &mut Rng) -> Self {
         Self {
-            norms: [0, 1].map(|_| common::mk_layer_norm(dev, DIM, EPS as f64, rng)),
+            norm1: common::mk_layer_norm(dev, DIM, EPS as f64, rng),
             qkv: common::mk_linear(dev, DIM, 3 * DIM, rng),
             proj: common::mk_linear(dev, DIM, DIM, rng),
+            ls1: common::dev_leaf(dev, &[DIM], 0.01, 0.005, DType::F32, rng),
+            norm2: common::mk_layer_norm(dev, DIM, EPS as f64, rng),
             fc1: common::mk_linear(dev, DIM, MLP_DIM, rng),
             fc2: common::mk_linear(dev, MLP_DIM, DIM, rng),
-            ls: [0, 1].map(|_| common::dev_leaf(dev, &[DIM], 0.01, 0.005, DType::F32, rng)),
+            ls2: common::dev_leaf(dev, &[DIM], 0.01, 0.005, DType::F32, rng),
         }
     }
 
     fn forward_amp(&self, x: &Tensor, gh: usize, gw: usize, mask_4d: &Tensor, fused_attn: bool) -> Tensor {
-        let ((b, _, c), (wh, ww)) = (x.dims3().unwrap(), (WS, WS));
-        let (pad_h, pad_w) = ((wh - gh % wh) % wh, (ww - gw % ww) % ww);
-        let ((ph, pw), sp_n, c3) = ((gh + pad_h, gw + pad_w), gh * gw, 3 * c);
-        let ((nw_h, nw_w), win_tok, scale) = ((ph / wh, pw / ww), wh * ww, (HD as f64).powf(-0.5) as f32);
-        let num_win = nw_h * nw_w;
+        let (b, _, c) = x.dims3().unwrap();
+        let (wh, ww) = (WS, WS);
+        let pad_h = (wh - gh % wh) % wh;
+        let pad_w = (ww - gw % ww) % ww;
+        let (ph, pw) = (gh + pad_h, gw + pad_w);
+        let (nw_h, nw_w) = (ph / wh, pw / ww);
+        let (num_win, win_tok, sp_n, c3) = (nw_h * nw_w, wh * ww, gh * gw, 3 * c);
+        let scale = (HD as f64).powf(-0.5) as f32;
 
         let n1 = with_autocast(false, || {
-            x.layer_norm(self.norms[0].weight.as_ref(), self.norms[0].bias.as_ref(), EPS).unwrap()
+            x.layer_norm(self.norm1.weight.as_ref(), self.norm1.bias.as_ref(), EPS).unwrap()
         });
         let qkv = self.qkv.forward(&n1).unwrap().to_dtype(DType::F16).unwrap();
 
         let attn = with_autocast(false, || {
-            let qkv_reg_w = qkv
-                .narrow(1, 0, NUM_REG)
-                .unwrap()
-                .unsqueeze(1)
-                .unwrap()
-                .repeat(&[1, num_win, 1, 1])
-                .unwrap()
-                .reshape([b * num_win, NUM_REG, c3])
-                .unwrap();
-            let padded = qkv
-                .narrow(1, NUM_REG, sp_n)
-                .unwrap()
-                .reshape([b, gh, gw, c3])
-                .unwrap()
-                .pad(&[(0, pad_h), (0, pad_w), (0, 0)], 0.0)
-                .unwrap();
-            let qkv_sp_w = padded
-                .reshape([b * nw_h, wh, nw_w, ww * c3])
-                .unwrap()
-                .transpose(1, 2)
-                .unwrap()
-                .contiguous()
-                .unwrap()
-                .reshape([b * num_win, win_tok, c3])
-                .unwrap();
+            let qkv_reg = qkv.narrow(1, 0, NUM_REG).unwrap();
+            let qkv_sp = qkv.narrow(1, NUM_REG, sp_n).unwrap();
+            let qkv_reg_w = qkv_reg.unsqueeze(1).unwrap().repeat(&[1, num_win, 1, 1]).unwrap();
+            let qkv_reg_w = qkv_reg_w.reshape([b * num_win, NUM_REG, c3]).unwrap();
+            let padded =
+                qkv_sp.reshape([b, gh, gw, c3]).unwrap().pad(&[(0, pad_h), (0, pad_w), (0, 0)], 0.0).unwrap();
+            let qkv_sp_w = padded.reshape([b * nw_h, wh, nw_w, ww * c3]).unwrap().transpose(1, 2).unwrap();
+            let qkv_sp_w = qkv_sp_w.contiguous().unwrap().reshape([b * num_win, win_tok, c3]).unwrap();
             let qkv_w = Tensor::cat(&[&qkv_reg_w, &qkv_sp_w], 1).unwrap();
             let out_w = run_masked_attn(&qkv_w, (b, num_win, NUM_REG + win_tok), scale, mask_4d, fused_attn);
             let out_reg = out_w
@@ -150,23 +140,11 @@ impl PaddedVitBlock {
                 .unwrap()
                 .mean(1, false)
                 .unwrap();
-            let out_sp = out_w
-                .narrow(1, NUM_REG, win_tok)
-                .unwrap()
-                .reshape([b * nw_h, nw_w, wh, ww * c])
-                .unwrap()
-                .transpose(1, 2)
-                .unwrap()
-                .contiguous()
-                .unwrap()
-                .reshape([b, ph, pw, c])
-                .unwrap()
-                .narrow(1, 0, gh)
-                .unwrap()
-                .narrow(2, 0, gw)
-                .unwrap()
-                .contiguous()
-                .unwrap();
+            let out_sp =
+                out_w.narrow(1, NUM_REG, win_tok).unwrap().reshape([b * nw_h, nw_w, wh, ww * c]).unwrap();
+            let out_sp =
+                out_sp.transpose(1, 2).unwrap().contiguous().unwrap().reshape([b, ph, pw, c]).unwrap();
+            let out_sp = out_sp.narrow(1, 0, gh).unwrap().narrow(2, 0, gw).unwrap().contiguous().unwrap();
             Tensor::cat(&[&out_reg, &out_sp.reshape([b, sp_n, c]).unwrap()], 1).unwrap()
         });
 
@@ -175,20 +153,19 @@ impl PaddedVitBlock {
             x,
             &proj_d,
             Some(proj_b),
-            Some(&self.ls[0]),
-            self.norms[1].weight.as_ref(),
-            self.norms[1].bias.as_ref(),
+            Some(&self.ls1),
+            self.norm2.weight.as_ref(),
+            self.norm2.bias.as_ref(),
             EPS,
             true,
             DType::F32,
         )
         .unwrap()
         .unwrap();
+        let t1 = t1.unwrap();
         let h = self.fc1.forward(&n2).unwrap().to_dtype(DType::F16).unwrap().gelu().unwrap();
         let (fc2_d, fc2_b) = common::linear_no_bias(&self.fc2, &h);
-        try_gated_residual_add(&t1.unwrap(), &fc2_d, Some(fc2_b), Some(&self.ls[1]), DType::F32)
-            .unwrap()
-            .unwrap()
+        try_gated_residual_add(&t1, &fc2_d, Some(fc2_b), Some(&self.ls2), DType::F32).unwrap().unwrap()
     }
 }
 
