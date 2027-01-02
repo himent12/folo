@@ -69,42 +69,32 @@ class TestBalanced(unittest.TestCase):
     IMAGE = np.zeros((64, 64, 3), np.uint8) if np is not None else None
 
     def setUp(self) -> None:
-        self.tmp = _helpers.temp_dir(self, "balanced")
-        self.path = self.tmp / "m.onnx"
-        self.path.touch()
+        self.tmp = _helpers.temp_dir(self, "balanced"); self.path = self.tmp / "m.onnx"; self.path.touch()
 
     def open(self, about: Dict[str, str], rows: Any = ROWS, **options: Any) -> Any:
         from folo.runtimes import ExportedDetector
-
         _helpers.start_patch(self, mock.patch.dict(sys.modules, {"onnxruntime": fake_onnxruntime(rows, metadata=about)}))
         return ExportedDetector(self.path, **options)
 
     def without_library(self, error: Any = folo.FoloLibraryNotFoundError) -> Any:
         from folo import runtimes
-
         return _helpers.start_patch(self, mock.patch.object(runtimes, "get_lib", side_effect=error("the library is older than this SDK")))
 
     def test_it_runs_only_when_the_caller_asks(self) -> None:
-        load = self.without_library()
-        detector = self.open(metadata())
-        fast = detector.predict(self.IMAGE, preset="fast")
-        self.assertEqual(fast.effective.notes, ())
+        load, detector = self.without_library(), self.open(metadata())
+        fast = detector.predict(self.IMAGE, preset="fast"); self.assertEqual(fast.effective.notes, ())
         for options in ({}, {"preset": None}, {"preset": DEFAULT_PRESET}):
-            result = detector.predict(self.IMAGE, **options)
-            self.assertEqual((result.boxes, result.effective.fusion, result.effective.score, result.effective.iou), (fast.boxes, "none", "none", 0.7))
+            r = detector.predict(self.IMAGE, **options)
+            self.assertEqual((r.boxes, r.effective.fusion, r.effective.score, r.effective.iou), (fast.boxes, "none", "none", 0.7))
         self.assertIn('pass preset="balanced"', detector.predict(self.IMAGE).effective.notes[0])
-        with folo.Folo(self.path) as model:  # Its own default is passed on as such.
-            self.assertIn('pass preset="balanced"', model(self.IMAGE).prediction.effective.notes[0])
+        with folo.Folo(self.path) as model: self.assertIn('pass preset="balanced"', model(self.IMAGE).prediction.effective.notes[0])
         load.assert_not_called()
 
     def test_without_the_library_it_says_that_fast_ran(self) -> None:
         for error in (folo.FoloLibraryNotFoundError, folo.FoloAbiMismatchError):
-            self.without_library(error)
-            detector = self.open(metadata())
-            result = detector.predict(self.IMAGE, preset="balanced")
-            self.assertEqual((result.effective.preset, result.effective.fusion, len(result.boxes)), ("fast", "none", 2))
-            self.assertRegex(result.effective.notes[0], "ran as fast, .*older than this SDK")
-            self.assertEqual(self.record(detector), ("fast", "none", "none", 0.7))
+            self.without_library(error); detector = self.open(metadata()); r = detector.predict(self.IMAGE, preset="balanced")
+            self.assertEqual((r.effective.preset, r.effective.fusion, len(r.boxes), self.record(detector)), ("fast", "none", 2, ("fast", "none", "none", 0.7)))
+            self.assertRegex(r.effective.notes[0], "ran as fast, .*older than this SDK")
 
     @unittest.skipUnless(has_library(), "the native library is not built")
     def test_a_library_from_before_it_still_tracks(self) -> None:
@@ -204,18 +194,13 @@ class TestBalanced(unittest.TestCase):
     @unittest.skipUnless(np is not None and has_library("folo_postprocess"), "the native library is not built")
     def test_the_library_finds_what_only_its_neighbours_lift(self) -> None:
         # Eight places see the same object, none of them with a score over 0.25.
-        row: List[float] = [8, 8, 40, 40, *np.zeros(80)]
-        row[4 + 2] = 0.2
-        marked = self.open(coco(), [row] * 8)
+        row: List[float] = [8, 8, 40, 40, *np.zeros(80)]; row[4 + 2] = 0.2; marked = self.open(coco(), [row] * 8)
         self.assertEqual(len(marked.predict(self.IMAGE).boxes), 0)
-        result = marked.predict(np.zeros((128, 128, 3), np.uint8), preset="balanced")
-        box, = result.boxes
-        self.assertEqual((box.class_name, [round(x, 3) for x in box.xyxy]), ("car", [16, 16, 80, 80]))
+        result = marked.predict(np.zeros((128, 128, 3), np.uint8), preset="balanced"); box, = result.boxes; eff = result.effective
         self.assertTrue(0.3 < box.conf < 0.4, box.conf)
-        effective = result.effective
-        self.assertEqual((effective.preset, effective.checkpoint_profile, effective.fusion, effective.score), ("balanced", "coco_o2m", "sebf", "dfl-loop"))
-        self.assertEqual((round(effective.iou, 4), effective.conf, effective.imgsz, effective.rect), (0.78, 0.25, 64, False))
-        self.assertIn("without the box distribution", effective.notes[0])
+        self.assertEqual((box.class_name, [round(x, 3) for x in box.xyxy], eff.preset, eff.checkpoint_profile, eff.fusion, eff.score, round(eff.iou, 4), eff.conf, eff.imgsz, eff.rect),
+                         ("car", [16, 16, 80, 80], "balanced", "coco_o2m", "sebf", "dfl-loop", 0.78, 0.25, 64, False))
+        self.assertIn("without the box distribution", eff.notes[0])
         for options, count in (({"per_class_conf": {"2": 0.5}}, 0), ({"score": "none"}, 0), ({"conf": 0.1, "score": "none", "fusion": "none"}, 1), ({"conf": 0.5}, 0)):
             self.assertEqual(len(marked.predict(self.IMAGE, preset="balanced", **options).boxes), count, options)
         preset, fusion, score, iou = self.record(marked)

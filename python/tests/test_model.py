@@ -66,30 +66,23 @@ class TestFolo(unittest.TestCase):
         return self.tmp / "in"
 
     def test_one_image_gives_one_result_and_loads_the_network_once(self) -> None:
-        self.assertIs(folo.YOLO, folo.Folo)
-        self.assertIsNone(self.model._detector)
+        self.assertIs(folo.YOLO, folo.Folo); self.assertIsNone(self.model._detector)
         result = self.model(FRAME, conf=0.3, max_det=5)
         self.assertIsInstance(result, folo.Results)
-        self.assertEqual((result.boxes.xyxy, result.names, result.task, result.boxes.id), ([(1.0, 1.0, 5.0, 5.0)], {0: "cat", 1: "dog"}, "detect", None))
         native = self.native
-        self.assertEqual({k: native.calls[0][k] for k in ("conf", "max_det", "preset", "bgr")}, {"conf": 0.3, "max_det": 5, "preset": "balanced", "bgr": False})
-        self.model(FRAME)
-        self.assertIs(self.native, native)
+        self.assertEqual((result.boxes.xyxy, result.names, result.task, result.boxes.id, {k: native.calls[0][k] for k in ("conf", "max_det", "preset", "bgr")}),
+                         ([(1.0, 1.0, 5.0, 5.0)], {0: "cat", 1: "dog"}, "detect", None, {"conf": 0.3, "max_det": 5, "preset": "balanced", "bgr": False}))
+        self.model(FRAME); self.assertIs(self.native, native)
 
     def test_folders_lists_and_missing_files(self) -> None:
-        folder = self.images("b.png", "a.png", "sub/c.PNG")
-        (folder / "notes.txt").touch()
+        folder = self.images("b.png", "a.png", "sub/c.PNG"); (folder / "notes.txt").touch()
         try: os.symlink(folder, folder / "sub" / "loop")
         except OSError: pass  # Windows only allows it with a privilege. The rest holds without the loop.
-        results = self.model(folder)
-        self.assertEqual([os.path.relpath(r.path, folder) for r in results], ["a.png", "b.png", os.path.join("sub", "c.PNG")])
-        self.assertEqual(len(self.model([folder / "a.png", FRAME])), 2)
-        self.assertIsInstance(self.model([FRAME]), list)
-        self.assertEqual(self.model([]), [])
+        self.assertEqual(([os.path.relpath(r.path, folder) for r in self.model(folder)], len(self.model([folder / "a.png", FRAME])), isinstance(self.model([FRAME]), list), self.model([])),
+                         (["a.png", "b.png", os.path.join("sub", "c.PNG")], 2, True, []))
         (self.tmp / "empty").mkdir()
         with self.assertRaisesRegex(folo.FoloInvalidImageError, "no images found"): self.model(self.tmp / "empty")
-        for name, value in (("batch", 0), ("batch", True), ("stream", 1), ("save", "yes")):
-            with self.subTest(name), self.assertRaises(folo.FoloInvalidConfigError): self.model(FRAME, **{name: value})
+        _helpers.assert_raises_all(self, folo.FoloInvalidConfigError, (lambda k=k, v=v: self.model(FRAME, **{k: v}) for k, v in (("batch", 0), ("batch", True), ("stream", 1), ("save", "yes"))))
 
     def test_streams_hold_one_batch_at_a_time(self) -> None:
         read = []
@@ -184,15 +177,11 @@ class TestFolo(unittest.TestCase):
     @_helpers.needs_library
     def test_tracking_gives_every_box_an_id(self) -> None:
         results = self.model.track([FRAME] * 3, imgsz=64)
-        self.assertEqual([r.boxes.id for r in results], [[1]] * 3)
-        self.assertEqual([r.tracks.frame_id for r in results], [1, 2, 3])
-        # The first frame is asked twice: once to learn the score rule. dfl-loop moves scores, so the floor is under 0.1.
-        self.assertEqual([round(call["conf"], 4) for call in self.native.calls], [0.1, 0.0242, 0.0242, 0.0242])
+        self.assertEqual(([r.boxes.id for r in results], [r.tracks.frame_id for r in results], [round(c["conf"], 4) for c in self.native.calls]),
+                         ([[1]] * 3, [1, 2, 3], [0.1, 0.0242, 0.0242, 0.0242]))
         self.assertTrue(all(call["conf_inclusive"] for call in self.native.calls))
-        self.model.track(FRAME, imgsz=64)
-        self.assertEqual(len(self.native.calls), 5)
-        self.model.track(FRAME, conf=0.4)
-        self.assertEqual((len(self.native.calls), round(self.native.calls[-1]["conf"], 4)), (7, 0.1295))
+        self.model.track(FRAME, imgsz=64); n5 = len(self.native.calls); self.model.track(FRAME, conf=0.4)
+        self.assertEqual((n5, len(self.native.calls), round(self.native.calls[-1]["conf"], 4)), (5, 7, 0.1295))
 
     @_helpers.needs_library
     def test_tracked_boxes_score_over_conf(self) -> None:
@@ -205,18 +194,16 @@ class TestFolo(unittest.TestCase):
             with self.subTest(score), mock.patch.object(_Detector, "score", score):
                 tracker = {"low_thresh": 0.0, "high_thresh": 0.0, "new_track_thresh": 0.0}
                 self.assertEqual([len(self.model.track(FRAME, conf=conf, conf_inclusive=i, tracker=tracker).boxes) for i in (False, True)], [0, 1])
-        for options in ({}, {"conf": 0.5}):
-            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "conf_inclusive must be a bool"): self.model.track(FRAME, conf_inclusive="false", **options)
+        _helpers.assert_raises_regex_all(self, folo.FoloInvalidConfigError, (
+            *((lambda b=b, i=i: self.model.track(FRAME, conf=b, conf_inclusive=i), "conf must be") for b in (-0.1, 1.5, True, "x") for i in (False, True)),
+            *((lambda o=o: self.model.track(FRAME, conf_inclusive="false", **o), "conf_inclusive must be a bool") for o in ({}, {"conf": 0.5})),
+        ))
         # A solution that covers every detection takes those that reached the tracker, whether it follows them or not.
-        offered = [self.model.track(FRAME, **given)._offered for given in ({}, {"conf": 0.5}, {"tracker": {"low_thresh": 0.3}})]
-        for got, want in zip(offered, (0.1, 0.5, 0.3)): self.assertAlmostEqual(got, want, places=6)
+        for got, want in zip((self.model.track(FRAME, **g)._offered for g in ({}, {"conf": 0.5}, {"tracker": {"low_thresh": 0.3}})), (0.1, 0.5, 0.3)):
+            self.assertAlmostEqual(got, want, places=6)
         self.model.track(FRAME, persist=True, conf=0.5)
         self.assertEqual(self.model.track(FRAME, persist=True, conf=0.6).tracks.frame_id, 2)
-        for bad in (-0.1, 1.5, True, "x"):
-            for inclusive in (False, True):
-                with self.subTest(bad), self.assertRaisesRegex(folo.FoloInvalidConfigError, "conf must be"): self.model.track(FRAME, conf=bad, conf_inclusive=inclusive)
-        with mock.patch.object(_Detector, "score_rule", "none"):
-            self.model.track(FRAME, imgsz=96, tracker={"low_thresh": 0.2})
+        with mock.patch.object(_Detector, "score_rule", "none"): self.model.track(FRAME, imgsz=96, tracker={"low_thresh": 0.2})
         self.assertEqual([call["conf"] for call in self.native.calls[-2:]], [0.2, 0.2])
 
     @_helpers.needs_library
@@ -227,27 +214,21 @@ class TestFolo(unittest.TestCase):
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "reset_tracker"): self.model.track(FRAME, persist=True, tracker={"track_buffer": 5})
         self.model.reset_tracker()
         self.assertEqual(self.model.track(FRAME, persist=True, tracker={"track_buffer": 5}).tracks.frame_id, 1)
-        for bad in ({"lib": "x"}, {"high_thresh": "x"}):
-            with self.assertRaises(folo.FoloInvalidConfigError): self.model.track(FRAME, tracker=bad)
+        _helpers.assert_raises_all(self, folo.FoloInvalidConfigError, (lambda b=b: self.model.track(FRAME, tracker=b) for b in ({"lib": "x"}, {"high_thresh": "x"})))
 
     def test_closing_frees_the_network_and_ends_the_object(self) -> None:
-        with self.model as model:
-            model(FRAME)
-            native = model.detector
-        self.assertTrue(native.closed and model.closed)
-        model.close()
-        for use in (lambda: model(FRAME), lambda: model.track(FRAME), lambda: model.val("d"), lambda: model.train("d"),
-                    lambda: model.export("onnx"), lambda: model.info, model.__enter__):
-            with self.assertRaisesRegex(folo.FoloError, "closed"): use()
+        with self.model as model: model(FRAME); native = model.detector
+        self.assertTrue(native.closed and model.closed); model.close()
+        _helpers.assert_raises_regex_all(self, folo.FoloError, (
+            (fn, "closed") for fn in (lambda: model(FRAME), lambda: model.track(FRAME), lambda: model.val("d"), lambda: model.train("d"),
+                                      lambda: model.export("onnx"), lambda: model.info, model.__enter__)
+        ))
 
     def test_an_unfinished_stream_does_not_leak_its_tracker(self) -> None:
         with mock.patch("folo.model.Tracker") as tracker:
             tracker.return_value.update.return_value = folo.TrackResult(1, 0, 0, ())
-            results = self.model.track([FRAME] * 3, conf=0.5, stream=True)
-            next(results)
-            tracker.return_value.close.assert_not_called()
-            del results
-            gc.collect()
+            results = self.model.track([FRAME] * 3, conf=0.5, stream=True); next(results)
+            tracker.return_value.close.assert_not_called(); del results; gc.collect()
             tracker.return_value.close.assert_called_once_with()
 
 

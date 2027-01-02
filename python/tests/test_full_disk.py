@@ -43,16 +43,12 @@ class TestFailedExport(unittest.TestCase):
                     self.assertEqual((os.listdir(self.folder), output.read_text()), (["out.file"], "old"))
 
     def test_a_folder_that_takes_no_file_names_the_output(self) -> None:
-        (self.folder / "file").touch()
-        locked = self.folder / "locked"
-        locked.mkdir(mode=0o500)
+        (self.folder / "file").touch(); locked = self.folder / "locked"; locked.mkdir(mode=0o500)
         cases = [(self.folder / "file" / "new" / "out.file", "Not a directory")]
         if os.geteuid() != 0: cases.append((locked / "out.file", "Permission denied"))  # Root may write everywhere.
         for (output, reason), kind in product(cases, ("folo", "onnx")):
-            with self.subTest(reason=reason, kind=kind):
-                with self.assertRaises(folo.FoloIoError) as failed: folo.export(self.model, kind, output)
-                self.assertIn(f"cannot create {output}: ", str(failed.exception))
-                self.assertIn(reason, str(failed.exception))
+            with self.subTest(reason=reason, kind=kind), self.assertRaises(folo.FoloIoError) as failed: folo.export(self.model, kind, output)
+            self.assertIn(f"cannot create {output}: ", str(failed.exception)); self.assertIn(reason, str(failed.exception))
         self.assertEqual(os.listdir(locked), [])
 
 

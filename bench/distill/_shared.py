@@ -8,14 +8,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 
 _BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
+if _BENCH not in sys.path: sys.path.insert(0, _BENCH)
 from _common import IMAGE_EXTS, is_strict_int, read_json, to_finite_float  # noqa: E402,F401
 
-INPUT_FORMATS = ("auto", "coco", "jsonl")
-KNOWN_NON_PREDICTION_EVENTS = frozenset({"done", "error", "profile"})
-_PATH_SPLIT_RE = re.compile(r"[/\\]+")
+INPUT_FORMATS, KNOWN_NON_PREDICTION_EVENTS, _PATH_SPLIT_RE = ("auto", "coco", "jsonl"), frozenset({"done", "error", "profile"}), re.compile(r"[/\\]+")
 
 
 def split_path_parts(raw: str) -> list[str]:
@@ -55,8 +51,7 @@ def rgb_keys(path: Path, option: str = "RGB content check", *, oriented_only: bo
     Image, ImageOps = require_pillow(option)
     with Image.open(path) as image:
         if image.format == "JPEG" and image.getexif().get(274, 1) != 1:
-            if oriented_only:
-                return (_image_rgb_key(ImageOps.exif_transpose(image)),)
+            if oriented_only: return (_image_rgb_key(ImageOps.exif_transpose(image)),)
             raw, oriented = _image_rgb_key(image), _image_rgb_key(ImageOps.exif_transpose(image))
             return (raw,) if oriented == raw else (raw, oriented)
         return (_image_rgb_key(image),)
@@ -69,12 +64,9 @@ def rgb_key(path: Path, option: str = "RGB content check") -> str:
 
 def extract_basename(file_str: Any, label: str) -> str:
     """Validate and return the image filename component of `file_str`, raising ValueError if invalid."""
-    if not isinstance(file_str, str) or not file_str.strip():
-        raise ValueError(f"{label} must be a non-empty string, got {file_str!r}")
-    if file_str.endswith(("/", "\\")):
-        raise ValueError(f"{label} must point to an image file, not a directory: {file_str!r}")
-    parts = split_path_parts(file_str)
-    if not parts or not parts[-1].strip() or parts[-1] in (".", ".."):
+    if not isinstance(file_str, str) or not file_str.strip(): raise ValueError(f"{label} must be a non-empty string, got {file_str!r}")
+    if file_str.endswith(("/", "\\")): raise ValueError(f"{label} must point to an image file, not a directory: {file_str!r}")
+    if not (parts := split_path_parts(file_str)) or not parts[-1].strip() or parts[-1] in (".", ".."):
         raise ValueError(f"{label} has no valid image filename: {file_str!r}")
     return parts[-1]
 
@@ -83,8 +75,7 @@ def load_forbidden_set(
     val_annotations: Path | None = None, val_images_dir: Path | None = None, forbidden_ids_path: Path | None = None,
 ) -> tuple[set[int], set[str]]:
     """Collect forbidden image IDs and lowercase filename stems from val2017 / blocklists."""
-    ids: set[int] = set()
-    stems: set[str] = set()
+    ids, stems = set(), set()
 
     def add_name(name: str) -> None:
         stems.add(norm_stem(name))
@@ -97,13 +88,11 @@ def load_forbidden_set(
     if val_annotations is not None:
         for im in read_json(val_annotations).get("images", []): add_image(im)
     if val_images_dir is not None:
-        if not val_images_dir.is_dir():
-            raise FileNotFoundError(f"--val-images-dir does not exist or is not a directory: {val_images_dir}")
+        if not val_images_dir.is_dir(): raise FileNotFoundError(f"--val-images-dir does not exist or is not a directory: {val_images_dir}")
         for p in val_images_dir.rglob("*"):
             if p.is_file() and p.suffix.lower() in IMAGE_EXTS: add_name(p.name)
     if forbidden_ids_path is not None:
-        text = forbidden_ids_path.read_text(encoding="utf-8").strip()
-        if text.startswith(("[", "{")):
+        if (text := forbidden_ids_path.read_text(encoding="utf-8").strip()).startswith(("[", "{")):
             raw = json.loads(text)
             for item in (raw.get("images", raw) if isinstance(raw, dict) else raw):
                 if isinstance(item, dict): add_image(item)
@@ -122,8 +111,7 @@ def is_forbidden_coco_id(img_id: int, val_ids: set[int], val_stems: set[str]) ->
 
 def is_forbidden_jsonl_image(file_str: str, basename: str, val_ids: set[int], val_stems: set[str]) -> bool:
     """Return True if a JSONL prediction path/basename overlaps the validation blocklist or val2017."""
-    base_lower = basename.lower()
-    stem_lower = PurePosixPath(base_lower).stem
+    base_lower = basename.lower(); stem_lower = PurePosixPath(base_lower).stem
     num_id = int(stem_lower) if (stem_lower.isascii() and stem_lower.isdigit()) else None
     return (stem_lower in val_stems or base_lower in val_stems
             or (num_id is not None and is_forbidden_coco_id(num_id, val_ids, val_stems))
@@ -141,9 +129,7 @@ def detect_input_format(path: Path) -> str:
                 except json.JSONDecodeError as exc: raise ValueError(f"Unrecognized or malformed prediction file {path}: {exc}") from exc
                 if isinstance(obj, dict):
                     ev = obj.get("event")
-                    if (isinstance(ev, str) and (ev == "prediction" or ev in KNOWN_NON_PREDICTION_EVENTS)) or (
-                        ev is None and {"file", "image", "boxes"} <= obj.keys()
-                    ):
+                    if (isinstance(ev, str) and (ev == "prediction" or ev in KNOWN_NON_PREDICTION_EVENTS)) or (ev is None and {"file", "image", "boxes"} <= obj.keys()):
                         return "jsonl"
             raise ValueError(f"Unrecognized prediction file format in {path}: expected COCO results JSON list or `folo predict --json` JSONL")
     if path.suffix.lower() == ".jsonl": return "jsonl"
@@ -201,11 +187,10 @@ def raise_val_leakage(n_images: int, sample: str, n_boxes: int | None = None) ->
 
 def check_unit_float(value: Any, label: str, *, low_open: bool = False) -> float:
     """Validate a non-bool finite float in `[0, 1]` (or `(0, 1]` when `low_open=True`)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{label} must be finite in {'(0, 1]' if low_open else '[0, 1]'}, got {value!r}")
+    bad = lambda: ValueError(f"{label} must be finite in {'(0, 1]' if low_open else '[0, 1]'}, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value): raise bad()
     out = float(value)
-    if not (0.0 < out <= 1.0 if low_open else 0.0 <= out <= 1.0):
-        raise ValueError(f"{label} must be finite in {'(0, 1]' if low_open else '[0, 1]'}, got {value!r}")
+    if not (0.0 < out <= 1.0 if low_open else 0.0 <= out <= 1.0): raise bad()
     return out
 
 

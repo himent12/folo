@@ -18,13 +18,10 @@ from _shared import (  # noqa: E402
 )
 import wbf_jsonl as _wbf_jsonl  # noqa: E402
 
-try:
-    import numpy as _np
-except ImportError:
-    _np = None
+try: import numpy as _np
+except ImportError: _np = None
 
-CONF_TYPES = ("avg", "max", "box_and_model_avg")
-_NUMPY_GROUP_THRESHOLD = 24
+CONF_TYPES, _NUMPY_GROUP_THRESHOLD = ("avg", "max", "box_and_model_avg"), 24
 
 
 def validate_weights(weights: Sequence[float] | None, num_models: int) -> list[float]:
@@ -201,46 +198,32 @@ def fuse_detections(
         val_images_dir=val_images_dir, forbidden_ids_path=forbidden_ids_path, exclude_val=exclude_val, use_numpy=use_numpy,
     )
     grouped: dict[tuple[int, int], list] = defaultdict(list)
-    input_boxes_per_model, kept_boxes_per_model, skipped_low_score = [], [], 0
-    val_overlap_image_ids: set[int] = set()
-    val_overlap_boxes = 0
-
+    input_boxes_per_model, kept_boxes_per_model, skipped_low_score, val_overlap_image_ids, val_overlap_boxes = [], [], 0, set(), 0
     for model_idx, dets in enumerate(model_detections):
-        weight, kept_here = params.weights[model_idx], 0
-        input_boxes_per_model.append(len(dets))
+        weight, kept_here = params.weights[model_idx], 0; input_boxes_per_model.append(len(dets))
         for det_idx, d in enumerate(dets):
             lbl = f"Model {model_idx} detection[{det_idx}]"
             require_dict_keys(d, ("image_id", "category_id", "bbox", "score"), lbl)
             raw_img_id, raw_cat_id = d["image_id"], d["category_id"]
             if not _is_strict_int(raw_img_id): raise ValueError(f"{lbl} image_id must be an int, got {raw_img_id!r}")
             if not _is_strict_int(raw_cat_id): raise ValueError(f"{lbl} category_id must be an int, got {raw_cat_id!r}")
-            if not 0.0 <= (score := box_number(d["score"], "score", model_idx, det_idx)) <= 1.0:
-                raise ValueError(f"{lbl} score must be in [0, 1], got {score}")
-            bbox = d["bbox"]
-            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-                raise ValueError(f"{lbl} bbox must be a 4-element list [x,y,w,h], got {bbox!r}")
+            if not 0.0 <= (score := box_number(d["score"], "score", model_idx, det_idx)) <= 1.0: raise ValueError(f"{lbl} score must be in [0, 1], got {score}")
+            if not isinstance(bbox := d["bbox"], (list, tuple)) or len(bbox) != 4: raise ValueError(f"{lbl} bbox must be a 4-element list [x,y,w,h], got {bbox!r}")
             x, y, bw, bh = (box_number(bbox[i], f"bbox[{i}]", model_idx, det_idx) for i in range(4))
             if bw <= 0.0 or bh <= 0.0: raise ValueError(f"{lbl} bbox width and height must be > 0, got ({bw}, {bh})")
             x2, y2 = x + bw, y + bh
-            if not (math.isfinite(x2) and math.isfinite(y2) and math.isfinite(bw * bh)):
-                raise ValueError(f"{lbl} bbox corners or area overflow float64: {bbox!r}")
+            if not (math.isfinite(x2) and math.isfinite(y2) and math.isfinite(bw * bh)): raise ValueError(f"{lbl} bbox corners or area overflow float64: {bbox!r}")
             if x2 <= x or y2 <= y: raise ValueError(f"{lbl} bbox width/height absorbed in float64: {bbox!r}")
             if params.val_guard_requested and is_forbidden_coco_id(raw_img_id, params.val_ids, params.val_stems):
                 val_overlap_image_ids.add(raw_img_id); val_overlap_boxes += 1; continue
-            if score < params.skip_box_thr:
-                skipped_low_score += 1; continue
-            grouped[(raw_img_id, raw_cat_id)].append((weight * score, score, model_idx, x, y, x2, y2, weight, det_idx))
-            kept_here += 1
+            if score < params.skip_box_thr: skipped_low_score += 1; continue
+            grouped[(raw_img_id, raw_cat_id)].append((weight * score, score, model_idx, x, y, x2, y2, weight, det_idx)); kept_here += 1
         kept_boxes_per_model.append(kept_here)
-
     if val_overlap_image_ids and not exclude_val:
         raise_val_leakage(len(val_overlap_image_ids), f"image_id {', '.join(str(i) for i in sorted(val_overlap_image_ids)[:5])}", val_overlap_boxes)
-
     fused_items, stats = _fuse_grouped_candidates(grouped, params, use_numpy=use_numpy)
-    fused = sorted(
-        [{"image_id": i, "category_id": c, "bbox": [x1, y1, x2 - x1, y2 - y1], "score": sc} for i, c, x1, y1, x2, y2, sc in fused_items],
-        key=lambda d: (d["image_id"], -d["score"], d["category_id"], *d["bbox"]),
-    )
+    fused = sorted([{"image_id": i, "category_id": c, "bbox": [x1, y1, x2 - x1, y2 - y1], "score": sc} for i, c, x1, y1, x2, y2, sc in fused_items],
+                   key=lambda d: (d["image_id"], -d["score"], d["category_id"], *d["bbox"]))
     return fused, _build_summary(
         fmt="coco", params=params, stats=stats, input_boxes_per_model=input_boxes_per_model,
         kept_boxes_per_model=kept_boxes_per_model, skipped_low_score=skipped_low_score,
@@ -259,8 +242,7 @@ def fuse_jsonl_files(inputs: Sequence[Path], output: Path, **kwargs: Any) -> dic
 
 def fuse_files(inputs: Sequence[Path], output: Path, *, input_format: str = "auto", **opts: Any) -> dict[str, Any]:
     t0 = time.monotonic()
-    if resolve_input_format(inputs, input_format) == "jsonl":
-        return fuse_jsonl_files(inputs, output, **opts)
+    if resolve_input_format(inputs, input_format) == "jsonl": return fuse_jsonl_files(inputs, output, **opts)
     fused, summary = fuse_detections([load_coco_results(p) for p in inputs], **opts)
     write_json_atomic(output, fused)
     summary["output"], summary["elapsed_seconds"] = str(output), round(time.monotonic() - t0, 4)
@@ -283,8 +265,7 @@ _CLI_SPEC = (
 )
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    return cli(_CLI_SPEC, __doc__, argv)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace: return cli(_CLI_SPEC, __doc__, argv)
 
 
 def main(argv: list[str] | None = None) -> int:

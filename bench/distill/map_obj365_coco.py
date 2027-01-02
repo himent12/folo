@@ -40,8 +40,7 @@ def category_map(categories):
         names[cid] = " ".join(cat["name"].casefold().split())
     aliases = ALIASES if "suitcase" in names.values() else {**ALIASES, "luggage": "suitcase"}
     result = {cid: COCO_IDS[COCO_NAMES.index(n)] if (n := aliases.get(raw, raw)) in COCO_NAMES else None for cid, raw in names.items()}
-    if not any(result.values()):
-        raise ValueError("no recognized Objects365 categories")
+    if not any(result.values()): raise ValueError("no recognized Objects365 categories")
     return result
 
 
@@ -93,30 +92,23 @@ def index_sources(db, args, guard, stats):
         if (cid := categories[source_id]) is not None:
             db.execute("INSERT INTO human VALUES (?,?,?)", (iid, cid, json.dumps(ann["bbox"])))
     db.execute("CREATE INDEX by_image ON human(image)")
-    if db.execute("SELECT 1 FROM human WHERE image NOT IN (SELECT id FROM images) LIMIT 1").fetchone():
-        raise ValueError("unknown ground-truth image ID")
-
+    if db.execute("SELECT 1 FROM human WHERE image NOT IN (SELECT id FROM images) LIMIT 1").fetchone(): raise ValueError("unknown ground-truth image ID")
     for model, path in enumerate(args.predictions):
         with path.open(encoding="utf-8-sig") as stream:
             for line in stream:
-                if not line.strip(): continue
-                rec = json.loads(line)
-                if rec.get("event") in ("done", "profile"): continue
+                if not line.strip() or (rec := json.loads(line)).get("event") in ("done", "profile"): continue
                 if rec.get("event", "prediction") != "prediction": raise ValueError(f"unexpected prediction event in {path}")
                 name = rec["file"]
                 if guard.blocked(name): raise ValueError(f"holdout leakage in {path}: {name}")
-                image = db.execute("SELECT id,w,h FROM images WHERE name=?", (extract_basename(name, "prediction").casefold(),)).fetchone()
-                if image is None: raise ValueError(f"unknown or excluded prediction: {name}")
+                if (image := db.execute("SELECT id,w,h FROM images WHERE name=?", (extract_basename(name, "prediction").casefold(),)).fetchone()) is None:
+                    raise ValueError(f"unknown or excluded prediction: {name}")
                 iid, w, h = image
-                if any(checked_id(s) != iid for s in (rec.get("image_id", iid), rec["image"].get("id", iid))):
-                    raise ValueError(f"prediction image ID mismatch: {name}")
-                if any(not is_strict_int(rec["image"][k]) or rec["image"][k] != dim for k, dim in (("width", w), ("height", h))):
-                    raise ValueError(f"dimension mismatch: {name}")
+                if any(checked_id(s) != iid for s in (rec.get("image_id", iid), rec["image"].get("id", iid))): raise ValueError(f"prediction image ID mismatch: {name}")
+                if any(not is_strict_int(rec["image"][k]) or rec["image"][k] != dim for k, dim in (("width", w), ("height", h))): raise ValueError(f"dimension mismatch: {name}")
                 if not isinstance(rec["boxes"], list): raise ValueError(f"invalid predictions: {name}")
                 for box in rec["boxes"]:
                     cls = checked_id(box["class"])
-                    if cls >= 80 or box.get("name", COCO_NAMES[cls]) != COCO_NAMES[cls]:
-                        raise ValueError(f"invalid COCO class/name in {path}: {box}")
+                    if cls >= 80 or box.get("name", COCO_NAMES[cls]) != COCO_NAMES[cls]: raise ValueError(f"invalid COCO class/name in {path}: {box}")
                 try: db.execute("INSERT INTO teachers VALUES (?,?,?)", (iid, model, line))
                 except sqlite3.IntegrityError as exc: raise ValueError(f"duplicate prediction: {name}") from exc
 

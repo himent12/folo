@@ -19,40 +19,45 @@ def make_temp_dir(prefix: str) -> Path:
     if base := os.environ.get("FOLO_TEST_TMP", "").strip(): Path(base).mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=f"folo-py-{prefix}-", dir=base or None))
 
-
 def remove_temp_dir(path: Optional[Path]) -> None:
     if path is not None and path.exists(): shutil.rmtree(path, ignore_errors=True)
-
 
 def temp_dir(tc: unittest.TestCase, prefix: str) -> Path:
     tmp = make_temp_dir(prefix); tc.addCleanup(remove_temp_dir, tmp); return tmp
 
-
 def class_temp_dir(cls: Any, prefix: str) -> Path:
     tmp = make_temp_dir(prefix); cls.addClassCleanup(remove_temp_dir, tmp); return tmp
-
 
 def start_patch(tc: unittest.TestCase, patcher: Any) -> Any:
     started = patcher.start(); tc.addCleanup(patcher.stop); return started
 
-
 TIMING: Dict[str, float] = {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5}
-
 
 def c_timing() -> Any:
     from folo._ffi import CFoloTiming
     return CFoloTiming(1.0, 2.0, 0.5, 3.5)
 
-
 def json_bytes(value: Any) -> bytes: return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
-
 
 def report_bytes(width: int, height: int, effective: Dict[str, Any], **fields: Any) -> bytes:
     return json_bytes({"image": {"width": width, "height": height}, **fields, "timing": TIMING, "device": "cpu", "precision": "f32", "effective": effective})
 
-
 def with_fields(obj: Any, **fields: Any) -> Any:
     other = copy.copy(obj); other.__dict__.update(fields); return other
+
+def make_prediction(*boxes: Any, width: int = 100, height: int = 50, timing: Any = None, effective: Any = None) -> Any:
+    import folo
+    return folo.PredictionResult(
+        width, height, boxes, timing or folo.Timing(0, 0, 0, 0), "cpu", "f32",
+        folo.EffectiveInference.from_dict({}) if effective is None else effective,
+    )
+
+def assert_struct_sizes(tc: unittest.TestCase, *pairs: Tuple[Any, Any]) -> None:
+    for layout, kind in pairs: tc.assertEqual(layout.size, ctypes.sizeof(kind), kind.__name__)
+
+def assert_roundtrip(tc: unittest.TestCase, obj: Any) -> None:
+    import pickle
+    for other in (pickle.loads(pickle.dumps(obj)), copy.deepcopy(obj), copy.copy(obj)): tc.assertEqual(other, obj)
 
 
 def synthetic_rgb_bytes(width: int, height: int) -> bytes:
@@ -62,11 +67,8 @@ def synthetic_rgb_bytes(width: int, height: int) -> bytes:
     for y in range(height):
         for x in range(width):
             off = (y * width + x) * 3
-            buf[off : off + 3] = (230, 45, 60) if (x0 <= x < x1 and y0 <= y < y1) else (
-                (x * 255 // w1) & 0xFF, (y * 255 // h1) & 0xFF, ((x + y) * 127 // wh2) & 0xFF,
-            )
+            buf[off : off + 3] = (230, 45, 60) if (x0 <= x < x1 and y0 <= y < y1) else ((x * 255 // w1) & 0xFF, (y * 255 // h1) & 0xFF, ((x + y) * 127 // wh2) & 0xFF)
     return bytes(buf)
-
 
 def write_rgb_png(path: Path, rgb: bytes, width: int, height: int) -> None:
     """Writes an uncompressed-filter RGB PNG using only Python stdlib ``struct`` and ``zlib``."""
@@ -76,7 +78,6 @@ def write_rgb_png(path: Path, rgb: bytes, width: int, height: int) -> None:
     raw = b"".join(b"\x00" + rgb[y * row : (y + 1) * row] for y in range(height))
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
-
 
 def find_folo_cli() -> Optional[Path]:
     """Locates a built ``folo`` CLI binary if present in ``FOLO_CLI``, ``CARGO_TARGET_DIR``, or ``target/``."""
@@ -88,37 +89,28 @@ def find_folo_cli() -> Optional[Path]:
             if (cand := root / profile / exe).is_file(): return cand.resolve()
     return None
 
-
 def prediction_boxes(records: str) -> List[Dict[str, Any]]:
     """Read the first prediction from CLI JSON lines, including saved golden runs."""
     return next(rec["boxes"] for line in records.splitlines() if line.strip() and "boxes" in (rec := json.loads(line)))
 
-
 def cli_boxes(cli: Path, model: Path, image: Path, preset: str, *options: str) -> List[Dict[str, Any]]:
     """Run the CPU reference with the same preset and overrides as the SDK."""
-    proc = subprocess.run(
-        [str(cli), "predict", "--model", str(model), str(image), "--device", "cpu", "--preset", preset, *options, "--json"],
-        check=True, capture_output=True, text=True,
-    )
-    return prediction_boxes(proc.stdout)
-
+    cmd = [str(cli), "predict", "--model", str(model), str(image), "--device", "cpu", "--preset", preset, *options, "--json"]
+    return prediction_boxes(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout)
 
 def pad_rows(raw: bytes, row_bytes: int, height: int, stride: int, fill: bytes = b"") -> bytearray:
     """Packs ``height`` tightly packed rows into a strided buffer with optional per-row trailing pad bytes."""
     out = bytearray(stride * height)
     for y in range(height):
-        dst = y * stride
-        out[dst : dst + row_bytes] = raw[y * row_bytes : (y + 1) * row_bytes]
+        dst = y * stride; out[dst : dst + row_bytes] = raw[y * row_bytes : (y + 1) * row_bytes]
         if fill: out[dst + row_bytes : dst + row_bytes + len(fill)] = fill
     return out
-
 
 def optional_import(module: str, attr: Optional[str] = None) -> Any:
     """Imports an optional runtime extra (e.g. NumPy, PIL.Image) or returns ``None`` if unavailable."""
     from folo._converters import load_package  # Without the telemetry of some packages.
     try: mod = load_package(module); return getattr(mod, attr) if attr else mod
     except ImportError: return None
-
 
 @lru_cache(maxsize=None)
 def _has_library() -> bool:
@@ -128,11 +120,9 @@ def _has_library() -> bool:
         if os.environ.get("FOLO_LIB", "").strip(): raise  # A run that names a library must not skip its tests.
         return False
 
-
 def needs_library(test: Any) -> Any:
     """Skips a test that calls native code when no ``folo_ffi`` library was built."""
     return unittest.skipUnless(_has_library(), "no built folo library")(test)
-
 
 def bgra_to_rgba(pixels: Union[bytes, bytearray]) -> bytes:
     """Reference BGRA->RGBA byte swap for unit tests."""
@@ -144,47 +134,43 @@ def assert_raises_all(tc: unittest.TestCase, exc: Type[BaseException], calls: It
     for fn in calls:
         with tc.assertRaises(exc): fn()
 
+def assert_raises_regex_all(tc: unittest.TestCase, exc: Type[BaseException], cases: Iterable[Tuple[Callable[[], Any], str]]) -> None:
+    """Asserts that every ``(callable, regex)`` pair raises ``exc`` matching ``regex``."""
+    for fn, pattern in cases:
+        with tc.subTest(pattern=pattern), tc.assertRaisesRegex(exc, pattern): fn()
 
 class OlderCdll:
     """Proxies a native library while hiding one symbol to simulate an older ``folo-ffi`` build."""
-
     def __init__(self, library: Any, missing: str) -> None:
         self._library, self._missing = library, missing
         if hasattr(library, "_handle"): self._handle = library._handle
-
     def __getattr__(self, name: str) -> Any:
         if name == self._missing: raise AttributeError(name)
         return getattr(self._library, name)
 
-
 def assert_task_unsupported(tc: unittest.TestCase, tasks: Sequence[str], *, frame: Any = None, track_video: bool = False, val_train_export: bool = False) -> None:
     """Asserts that detector-only methods raise ``FoloInvalidConfigError`` naming each task."""
     import folo
-
     for task in tasks:
         m = task_folo(tc, task)
-        calls: List[Tuple[Callable[[], Any], str]] = [(lambda: m("clip.mp4"), "videos are for detection models"), (m.profile, r"profile\(\)"), (lambda: m.benchmark("d"), r"benchmark\(\)")]
-        if frame is not None: calls.insert(0, (lambda: m.track(frame), r"track\(\) follows boxes"))
-        if track_video: calls.append((lambda: m.track("rtsp://camera", stream=True), "videos"))
-        if val_train_export:
-            calls += [(lambda: m.val("d"), r"val\(\) is for detection, instance segmentation and pose models"),
-                      (lambda: m.train("d"), r"train\(\) is for detection, instance segmentation and pose models"), (m.export, "")]
+        calls: List[Tuple[Callable[[], Any], str]] = [
+            *([(lambda: m.track(frame), r"track\(\) follows boxes")] if frame is not None else []),
+            (lambda: m("clip.mp4"), "videos are for detection models"), (m.profile, r"profile\(\)"), (lambda: m.benchmark("d"), r"benchmark\(\)"),
+            *([(lambda: m.track("rtsp://camera", stream=True), "videos")] if track_video else []),
+            *([(lambda: m.val("d"), r"val\(\) is for detection, instance segmentation and pose models"),
+               (lambda: m.train("d"), r"train\(\) is for detection, instance segmentation and pose models"), (m.export, "")] if val_train_export else []),
+        ]
         for call, error in calls:
             with tc.subTest(task, error=error), tc.assertRaisesRegex(folo.FoloInvalidConfigError, f"{error}.*`{task}` model"): call()
 
-
-def assert_boxes_match_json(
-    tc: unittest.TestCase, got_boxes: Sequence[Any], want_boxes: List[Dict[str, Any]],
-    *, label: str = "boxes", check_name: bool = True,
-) -> None:
+def assert_boxes_match_json(tc: unittest.TestCase, got_boxes: Sequence[Any], want_boxes: List[Dict[str, Any]], *, label: str = "boxes", check_name: bool = True) -> None:
     """Asserts SDK ``DetectionBox`` results match CLI/golden JSON boxes within standard tolerances."""
     tc.assertEqual(len(got_boxes), len(want_boxes), f"{label}: box count mismatch")
     for idx, (a, b) in enumerate(zip(got_boxes, want_boxes)):
         tc.assertEqual(a.class_id, int(b["class"]), f"{label}[{idx}] class_id")
         if check_name and "name" in b: tc.assertEqual(a.class_name, str(b["name"]), f"{label}[{idx}] class_name")
         tc.assertAlmostEqual(a.conf, float(b["score"]), places=5, msg=f"{label}[{idx}] conf")
-        for coord in ("x1", "y1", "x2", "y2"):
-            tc.assertAlmostEqual(getattr(a, coord), float(b[coord]), places=4, msg=f"{label}[{idx}] {coord}")
+        for coord in ("x1", "y1", "x2", "y2"): tc.assertAlmostEqual(getattr(a, coord), float(b[coord]), places=4, msg=f"{label}[{idx}] {coord}")
 
 
 def real_checkpoints_dir() -> Optional[Path]:
@@ -248,20 +234,14 @@ def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[
     def add(name: str, shape: Sequence[int], value: Optional[float] = None, spread: float = 1.0) -> None:
         size = math.prod(shape)
         tensors[name] = list(shape), array.array("f", [value] * size if value is not None else (rng.gauss(0.0, spread) for _ in range(size))).tobytes()
-
     def conv(name: str, inputs: int, outputs: int, gain: float = 1.0, size: int = 3) -> None:
         add(f"{name}.conv.weight", (outputs, inputs, size, size), spread=(size * size * inputs) ** -0.5)
-        for part, value in (("weight", gain), ("bias", 0.0), ("running_mean", 0.0), ("running_var", 1.0)):
-            add(f"{name}.bn.{part}", (outputs,), value)
-
+        for part, value in (("weight", gain), ("bias", 0.0), ("running_mean", 0.0), ("running_var", 1.0)): add(f"{name}.bn.{part}", (outputs,), value)
     def last(name: str, inputs: int, outputs: int) -> None:
-        add(f"{name}.weight", (outputs, inputs, 1, 1), spread=2 * inputs**-0.5)
-        add(f"{name}.bias", (outputs,))
-
+        add(f"{name}.weight", (outputs, inputs, 1, 1), spread=2 * inputs**-0.5); add(f"{name}.bias", (outputs,))
     def edges_only(name: str) -> None:
         """Lets a convolution answer to edges only, so that what follows it is not the same everywhere."""
-        shape, raw = tensors[name]
-        kernels = array.array("f", raw)
+        shape, raw = tensors[name]; kernels = array.array("f", raw)
         for at in range(0, len(kernels), 9):
             mean = sum(kernels[at : at + 9]) / 9
             for i in range(at, at + 9): kernels[i] -= mean
@@ -270,34 +250,28 @@ def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[
     channels = [tensors[f"head.box.{level}.conv0.conv.weight"][0][1] for level in ("p3", "p4", "p5")]
     if task not in ("segment", "pose"):
         for name, (shape, raw) in tensors.items():
-            if name.endswith(".bn.weight"):
-                tensors[name] = shape, array.array("f", [v * (2.0 if task == "classify" else 2.6) for v in array.array("f", raw)]).tobytes()
+            if name.endswith(".bn.weight"): tensors[name] = shape, array.array("f", [v * (2.0 if task == "classify" else 2.6) for v in array.array("f", raw)]).tobytes()
     extra: Dict[str, Any] = {}
     branch, outputs = {"segment": ("coef", 32), "pose": ("kpt", math.prod(kpt_shape)), "obb": ("angle", 1)}.get(task, ("", 0))
     if task == "segment":
         extra = {"num_protos": 32}
         # So that the masks have a shape and are not all or nothing.
         conv("proto.cv1", channels[0], channels[0], 50.0); conv("proto.cv2", channels[0], channels[0]); last("proto.out", channels[0], 32)
-        edges_only("proto.cv1.conv.weight")
-        add("proto.out.bias", (32,), 0.0)
-    elif task == "pose":
-        extra = {"kpt_shape": list(kpt_shape), "flip_idx": list(range(kpt_shape[0]))}
+        edges_only("proto.cv1.conv.weight"); add("proto.out.bias", (32,), 0.0)
+    elif task == "pose": extra = {"kpt_shape": list(kpt_shape), "flip_idx": list(range(kpt_shape[0]))}
     elif task == "classify":
-        extra = {"embed": 24, "dropout": 0.0}
-        tensors = {name: tensor for name, tensor in tensors.items() if name.startswith("backbone.")}
+        extra, tensors = {"embed": 24, "dropout": 0.0}, {n: t for n, t in tensors.items() if n.startswith("backbone.")}
         conv("head.conv", tensors["backbone.psa.cv2.conv.weight"][0][0], 24, 20.0, size=1)
         add("head.linear.weight", (config["num_classes"], 24)); add("head.linear.bias", (config["num_classes"],), 0.0)
     elif task in ("semseg", "depth"):
         # The convolution before the last one answers to edges only, so that not every pixel gets the same.
-        tensors = {name: tensor for name, tensor in tensors.items() if not name.startswith("head.")}
-        width = channels[0] if task == "semseg" else max(channels[0] // 2, 32)
+        tensors, width = {n: t for n, t in tensors.items() if not n.startswith("head.")}, (channels[0] if task == "semseg" else max(channels[0] // 2, 32))
         if task == "semseg":
             extra = {"ignore_index": 255}
             for i, inputs in enumerate(channels): conv(f"decoder.lateral{i}", inputs, width, size=1)
             conv("decoder.fuse", width, width, 200.0); last("decoder.out", width, config["num_classes"])
         else:
-            extra = {"min_depth": 0.5, "max_depth": 20.0}
-            conv("depth.entry", channels[2], width, size=1)
+            extra = {"min_depth": 0.5, "max_depth": 20.0}; conv("depth.entry", channels[2], width, size=1)
             for i, inputs in enumerate(channels[1::-1]): conv(f"depth.stage{i}.lateral", inputs, width, size=1); conv(f"depth.stage{i}.fuse", width, width)
             conv("depth.refine", width, width, 50.0); last("depth.out", width, 1)
         edges_only("decoder.fuse.conv.weight" if task == "semseg" else "depth.refine.conv.weight")
@@ -306,21 +280,15 @@ def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[
         conv(f"{branch}.{level}.conv0", width, hidden, 400.0 if task == "obb" else 1.0); conv(f"{branch}.{level}.conv1", hidden, hidden); last(f"{branch}.{level}.out", hidden, outputs)
         if task == "obb": edges_only(f"{branch}.{level}.conv0.conv.weight")
 
-    config = {
-        "family": f"folo-{task}", "spec": 1, "arch": meta["folo.arch"], "classes": json.loads(meta["folo.classes"]),
-        "imgsz": int(meta["folo.imgsz"]), "detector": config, **extra,
-    }
+    config = {"family": f"folo-{task}", "spec": 1, "arch": meta["folo.arch"], "classes": json.loads(meta["folo.classes"]), "imgsz": int(meta["folo.imgsz"]), "detector": config, **extra}
     header: Dict[str, Any] = {"__metadata__": {
         "folo.format": "1", "folo.task": task, "folo.kind": "weights", "folo.arch": f"{meta['folo.arch']}-{task}",
         "folo.dtype": "F32", "folo.version": meta["folo.version"], "folo.created": meta["folo.created"], "folo.config": json.dumps(config),
     }}
     body = bytearray()
     for name in sorted(tensors):
-        shape, raw = tensors[name]
-        header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [len(body), len(body) + len(raw)]}
-        body += raw
-    text = json.dumps(header).encode()
-    text += b" " * (-len(text) % 8)
+        shape, raw = tensors[name]; header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [len(body), len(body) + len(raw)]}; body += raw
+    text = json.dumps(header).encode(); text += b" " * (-len(text) % 8)
     path.write_bytes(struct.pack("<Q", len(text)) + text + body)
     return path
 

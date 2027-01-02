@@ -60,8 +60,7 @@ class ContentionWatch(threading.Thread):
         while True:
             if not self.paused.is_set():
                 t0, load = time.perf_counter(), foreign_gpu_load()
-                with self.lock:
-                    self.samples.append((t0, time.perf_counter(), load))
+                with self.lock: self.samples.append((t0, time.perf_counter(), load))
             time.sleep(self.gap_s)
 
     def tag(self, row: dict) -> dict:
@@ -88,8 +87,7 @@ def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, fl
     deadline, load = t0 + max_wait_s, foreign_gpu_load(max_wait_s if max_wait_s > 0 else None)
     while load != {} and (remaining := deadline - time.perf_counter()) > 0:
         if load is None:
-            if (failures := failures + 1) >= max_failures:
-                print("[wait] GPU load unknown after repeated query failures", flush=True); break
+            if (failures := failures + 1) >= max_failures: print("[wait] GPU load unknown after repeated query failures", flush=True); break
             delay = 5
         else:
             failures, delay = 0, 20
@@ -98,15 +96,13 @@ def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, fl
         if (remaining := deadline - time.perf_counter()) <= 0: break
         load = foreign_gpu_load(remaining)
     if load: print(f"[wait] GPU still busy after {time.perf_counter() - t0:.0f} s: {load}", flush=True)
-    WATCH.reset()
-    return load
+    WATCH.reset(); return load
 
 
 def cpu_name() -> str:
     try:
         if sys.platform == "win32":
-            if out := subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"], capture_output=True, text=True, timeout=20).stdout.strip():
-                return out
+            if out := subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"], capture_output=True, text=True, timeout=20).stdout.strip(): return out
         elif sys.platform.startswith("linux"):
             for line in Path("/proc/cpuinfo").read_text().splitlines():
                 if line.partition(":")[0].strip() == "model name": return line.partition(":")[2].strip()
@@ -116,7 +112,6 @@ def cpu_name() -> str:
 
 def environment() -> dict:
     import cv2, numpy, psutil, torch, ultralytics
-
     return {
         "python": sys.version.split()[0], "torch": torch.__version__, "torch_cuda": torch.version.cuda,
         "cudnn": torch.backends.cudnn.version(), "ultralytics": ultralytics.__version__, "numpy": numpy.__version__,
@@ -129,8 +124,7 @@ def environment() -> dict:
 
 
 def _cuda_peak_mib(torch) -> dict:
-    return {"max_memory_allocated_mib": round(torch.cuda.max_memory_allocated() / 2**20),
-            "max_memory_reserved_mib": round(torch.cuda.max_memory_reserved() / 2**20)}
+    return {"max_memory_allocated_mib": round(torch.cuda.max_memory_allocated() / 2**20), "max_memory_reserved_mib": round(torch.cuda.max_memory_reserved() / 2**20)}
 
 
 def _infer(m, x, torch):
@@ -139,15 +133,11 @@ def _infer(m, x, torch):
 
 def section_params(weights_dir: Path) -> dict:
     from ultralytics import YOLO
-
     out = {}
     for name in MODELS:
-        m = YOLO(str(weights_dir / f"{name}.pt")).model.float()
-        n_l, n_p, _, gflops = m.info(verbose=True, imgsz=IMGSZ)
-        m.fuse(verbose=False)
-        f_l, f_p, _, f_gflops = m.info(verbose=True, imgsz=IMGSZ)
-        out[name] = {"layers": n_l, "params": n_p, "gflops_640": round(gflops, 3), "fused_layers": f_l,
-                     "fused_params": f_p, "fused_gflops_640": round(f_gflops, 3), "nc": len(m.names)}
+        m = YOLO(str(weights_dir / f"{name}.pt")).model.float(); n_l, n_p, _, gflops = m.info(verbose=True, imgsz=IMGSZ)
+        m.fuse(verbose=False); f_l, f_p, _, f_gflops = m.info(verbose=True, imgsz=IMGSZ)
+        out[name] = {"layers": n_l, "params": n_p, "gflops_640": round(gflops, 3), "fused_layers": f_l, "fused_params": f_p, "fused_gflops_640": round(f_gflops, 3), "nc": len(m.names)}
         print(f"[params] {name}: {n_p:,} params, {gflops:.1f} GFLOPs (fused {f_p:,}, {f_gflops:.1f})", flush=True)
     return out
 

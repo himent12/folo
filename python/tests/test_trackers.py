@@ -76,9 +76,7 @@ class TestTrackerKinds(unittest.TestCase):
         self.assertEqual(uses, [True, False, True, False, True, False])
 
     def test_the_kind_is_checked_before_anything_is_loaded(self) -> None:
-        for kind in ("BoT-SORT", "deepsort", "", None, 1, True, ["botsort"]):
-            with self.subTest(kind), self.assertRaisesRegex(FoloInvalidConfigError, "bytetrack, botsort, ocsort"):
-                folo.Tracker(kind, lib="/nonexistent")  # type: ignore[arg-type]
+        _helpers.assert_raises_regex_all(self, FoloInvalidConfigError, ((lambda k=k: folo.Tracker(k, lib="/nonexistent"), "bytetrack, botsort, ocsort") for k in ("BoT-SORT", "deepsort", "", None, 1, True, ["botsort"])))  # type: ignore[arg-type]
 
 
 def with_points(*found: Tuple[float, float, float, float, float]) -> folo.PoseResult:
@@ -257,13 +255,11 @@ class TestSkippedFrames(unittest.TestCase):
     def test_a_pause_costs_no_id_if_the_tracker_knows_of_it(self) -> None:
         for kind in self.KINDS:
             with self.subTest(kind):
-                silent = self.walk(kind)
-                self.assertEqual(silent[:2], ([(2, 1)], 21))
-                self.assertEqual(self.walk(kind, lambda tracker: tracker.skip_frames(0)), silent)
-                told = self.walk(kind, lambda tracker: tracker.skip_frames(14))
-                self.assertEqual(told[:2], ([(1, 35)], 35))
-                self.assertEqual(self.walk(kind, lambda tracker: [tracker.skip_frames(n) for n in (5, 0, 9)]), told)
-                self.assertEqual(self.walk(kind, lambda tracker: tracker._lib.folo_tracker_skip_frames(tracker._handle, 14)), told)
+                silent, told = self.walk(kind), self.walk(kind, lambda t: t.skip_frames(14))
+                self.assertEqual((silent[:2], self.walk(kind, lambda t: t.skip_frames(0)), told[:2],
+                                  self.walk(kind, lambda t: [t.skip_frames(n) for n in (5, 0, 9)]),
+                                  self.walk(kind, lambda t: t._lib.folo_tracker_skip_frames(t._handle, 14))),
+                                 (([(2, 1)], 21), silent, ([(1, 35)], 35), told, told))
 
     def test_wrong_numbers_are_errors_and_change_nothing(self) -> None:
         numbers: List[Any] = [14.0, float("nan"), float("inf")]
@@ -276,20 +272,16 @@ class TestSkippedFrames(unittest.TestCase):
                     with self.subTest(frames), self.assertRaises(FoloInvalidConfigError) as caught: tracker.skip_frames(frames)
                     self.assertTrue(str(caught.exception).endswith(f"frames must be an integer in 0..=2147483647, got {frames!r}{hint}"), caught.exception)
             self.assertEqual(tracker.update(boxes(9.0)).frame_id, 2)
-            tracker.skip_frames(2**31 - 1)
-            self.assertEqual(tracker.update(boxes(9.0)).frame_id, 2**31 + 2)
+            tracker.skip_frames(2**31 - 1); self.assertEqual(tracker.update(boxes(9.0)).frame_id, 2**31 + 2)
         with self.assertRaises(FoloInvalidHandleError): tracker.skip_frames(1)
 
     def test_a_refused_frame_keeps_the_number_and_a_reset_clears_it(self) -> None:
         for kind in self.KINDS:
             with self.subTest(kind), folo.Tracker(kind) as tracker:
-                tracker.update(boxes(9.0))
-                tracker.skip_frames(4)
+                tracker.update(boxes(9.0)); tracker.skip_frames(4)
                 with self.assertRaises(FoloInvalidConfigError): tracker.update([(1, 2, 3)])  # type: ignore[list-item]
-                self.assertEqual(tracker.update(boxes(9.0)).frame_id, 6)
-                tracker.skip_frames(4)
-                tracker.reset()
-                self.assertEqual(tracker.update(boxes(9.0)).frame_id, 1)
+                f6 = tracker.update(boxes(9.0)).frame_id; tracker.skip_frames(4); tracker.reset()
+                self.assertEqual((f6, tracker.update(boxes(9.0)).frame_id), (6, 1))
 
     def test_a_library_from_before_it_does_everything_else(self) -> None:
         with folo.Tracker() as tracker:
@@ -304,19 +296,15 @@ class TestSkippedFrames(unittest.TestCase):
 
 class TestFoloTrackers(unittest.TestCase):
     def test_a_name_or_options_with_a_kind(self) -> None:
-        defaults = {"low_thresh": 0.1, "new_track_thresh": 0.6}
-        self.assertEqual(_tracker_settings(None), {"kind": "bytetrack", **defaults})
-        self.assertEqual(_tracker_settings("ocsort"), {"kind": "ocsort", **defaults})
-        self.assertEqual(_tracker_settings({"kind": "botsort", "with_reid": True, "gmc": None}), {"kind": "botsort", "with_reid": True, **defaults})
-        self.assertEqual(_tracker_settings({"high_thresh": 0.7}), {"kind": "bytetrack", "high_thresh": 0.7, "low_thresh": 0.1, "new_track_thresh": 0.7})
-        for bad in ("sort", {"kind": "sort"}, {"kind": 1}, {"tracker": "botsort"}, 5, ["botsort"]):
-            with self.subTest(bad), self.assertRaises(FoloInvalidConfigError): _tracker_settings(bad)  # type: ignore[arg-type]
+        d = {"low_thresh": 0.1, "new_track_thresh": 0.6}
+        self.assertEqual((_tracker_settings(None), _tracker_settings("ocsort"), _tracker_settings({"kind": "botsort", "with_reid": True, "gmc": None}), _tracker_settings({"high_thresh": 0.7})),
+                         ({"kind": "bytetrack", **d}, {"kind": "ocsort", **d}, {"kind": "botsort", "with_reid": True, **d}, {"kind": "bytetrack", "high_thresh": 0.7, "low_thresh": 0.1, "new_track_thresh": 0.7}))
+        _helpers.assert_raises_all(self, FoloInvalidConfigError, (lambda b=b: _tracker_settings(b) for b in ("sort", {"kind": "sort"}, {"kind": 1}, {"tracker": "botsort"}, 5, ["botsort"])))  # type: ignore[arg-type]
 
     def test_videos_only_have_bytetrack(self) -> None:
         self.assertEqual(track_flags(_tracker_settings("bytetrack"), None), track_flags(_tracker_settings({}), None))
         self.assertNotIn("kind", track_flags(_tracker_settings("bytetrack"), None))
-        for kind in ("botsort", "ocsort"):
-            with self.assertRaisesRegex(FoloInvalidConfigError, f"decode the frames and pass them instead for {kind}"): track_flags(_tracker_settings(kind), None)
+        _helpers.assert_raises_regex_all(self, FoloInvalidConfigError, ((lambda k=k: track_flags(_tracker_settings(k), None), f"decode the frames and pass them instead for {k}") for k in ("botsort", "ocsort")))
 
     def test_the_tracker_gets_the_frame_when_it_has_a_use_for_it(self) -> None:
         folder = _helpers.temp_dir(self, "tracker-model")
@@ -380,26 +368,16 @@ class TestFoloTrackers(unittest.TestCase):
 
     def test_a_tracker_of_the_caller_stays_theirs(self) -> None:
         if (run := _helpers.synthetic_run()) is None: self.skipTest("no built folo program")
-        frame = (_helpers.synthetic_rgb_bytes(64, 48), 64, 48)
-        def number(result: Any) -> int: return int(result.tracks.frame_id)
+        frame, number = (_helpers.synthetic_rgb_bytes(64, 48), 64, 48), lambda r: int(r.tracks.frame_id)
         own = folo.Tracker(); self.addCleanup(own.close)
         with folo.Folo(run.model, device="cpu", imgsz=64) as model:
-            self.assertEqual(number(model.track(frame, persist=True)), 1)
-            self.assertEqual([number(model.track(frame, tracker=own, persist=persist)) for persist in (False, True)], [1, 2])
-            self.assertEqual(number(model.track(frame, persist=True)), 2)  # The object's own tracker knows nothing of it.
+            self.assertEqual((number(model.track(frame, persist=True)), [number(model.track(frame, tracker=own, persist=p)) for p in (False, True)], number(model.track(frame, persist=True))), (1, [1, 2], 2))
             results: Any = model.track([frame] * 3, tracker=own, stream=True)
-            self.assertEqual(number(next(results)), 3)
-            results.close()
-            model.reset_tracker()
-            self.assertEqual(number(model.track(frame, tracker=own)), 4)
+            n3 = number(next(results)); results.close(); model.reset_tracker()
             def camera() -> Iterator[Any]:
-                for dropped in (0, 3, 1):
-                    own.skip_frames(dropped)
-                    yield frame
-
-            own.skip_frames(5)
-            self.assertEqual(number(model.track(frame, tracker=own)), 10)
-            self.assertEqual([number(result) for result in model.track(camera(), tracker=own, stream=True)], [11, 15, 17])
+                for dropped in (0, 3, 1): own.skip_frames(dropped); yield frame
+            n4 = number(model.track(frame, tracker=own)); own.skip_frames(5)
+            self.assertEqual((n3, n4, number(model.track(frame, tracker=own)), [number(r) for r in model.track(camera(), tracker=own, stream=True)]), (3, 4, 10, [11, 15, 17]))
         self.assertFalse(own.closed)
         with folo.Folo(run.model, device="cpu", imgsz=64) as model, mock.patch.object(folo.Detector, "predict") as predict:
             with self.assertRaisesRegex(FoloInvalidConfigError, "decode the frames"): model.track("clip.mp4", tracker=own)

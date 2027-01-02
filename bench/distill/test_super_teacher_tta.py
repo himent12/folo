@@ -12,10 +12,8 @@ import teacher_data as data
 from pseudo_fixtures import TeacherCase, _write_json
 from wbf_ensemble import fuse_jsonl_records
 
-try:
-    from PIL import Image
-except ImportError:
-    Image = None
+try: from PIL import Image
+except ImportError: Image = None
 
 
 def _mock_hf(side=800, batch=2):
@@ -35,22 +33,19 @@ class TestTeacher(TeacherCase):
         box, = runner.view_boxes([([-5, 10, 30, 70], .7, 5), ([10, 2, 10, 4], .2, 5)], {5: 0}, 100, 60, True)
         self.assertEqual(box, {"class": 0, "name": "person", "score": .7, "x1": 70., "y1": 10., "x2": 100, "y2": 60})
         for score, label in [(float("nan"), 5), (.5, 1), (-1., 5)]:
-            with self.assertRaises(ValueError):
-                list(runner.view_boxes([([1, 2, 3, 4], score, label)], {5: 0}, 100, 60, False))
+            with self.assertRaises(ValueError): list(runner.view_boxes([([1, 2, 3, 4], score, label)], {5: 0}, 100, 60, False))
 
     def test_both_hub_vocabularies_and_sparse_mapping(self):
         names = {v: k for k, v in runner.ALIASES.items()}
         hf = {str(i): names.get(name, name) for i, name in enumerate(data.COCO_NAMES)}
-        self.assertEqual(runner.coco_label_map(hf), {i: i for i in range(80)})
-        self.assertEqual(runner.coco_label_map({**dict(zip(data.COCO_IDS, data.COCO_NAMES)), 0: "N/A"})[72], 62)
+        self.assertEqual((runner.coco_label_map(hf), runner.coco_label_map({**dict(zip(data.COCO_IDS, data.COCO_NAMES)), 0: "N/A"})[72]), ({i: i for i in range(80)}, 62))
         for bad in ("LABEL_1", "car", "N/A"):
             with self.assertRaises(ValueError): runner.coco_label_map({**hf, "0": bad})
 
     def test_refuse_unverified_license_before_weight_download(self):
         for card in (None, {}, {"license": "other"}):
             hub = Mock(model_info=Mock(return_value=SimpleNamespace(sha="commit", card_data=card)))
-            with patch.dict(sys.modules, huggingface_hub=hub), self.assertRaisesRegex(ValueError, "Apache"):
-                runner.load_predictor(runner.DFINE, None, "cpu")
+            with patch.dict(sys.modules, huggingface_hub=hub), self.assertRaisesRegex(ValueError, "Apache"): runner.load_predictor(runner.DFINE, None, "cpu")
 
     def test_hub_revision_resize_and_original_target_order(self):
         hub, tr, proc, detector, torch = _mock_hf(800, 2)
@@ -61,22 +56,16 @@ class TestTeacher(TeacherCase):
             predict, _, rev = runner.load_predictor(runner.DFINE, "main", "cpu")
             self.assertEqual(list(map(list, predict(images, 800, .1))), [[([1., 2., 5., 6.], .5, 1)]] * 2)
         torch.autocast.assert_not_called()
-        self.assertEqual(rev, "pinned")
-        for factory in (tr.AutoImageProcessor, tr.AutoModelForObjectDetection):
-            self.assertEqual(factory.from_pretrained.call_args.kwargs["revision"], rev)
-        self.assertTrue(tr.AutoModelForObjectDetection.from_pretrained.call_args.kwargs["use_safetensors"])
+        self.assertEqual((rev, [f.from_pretrained.call_args.kwargs["revision"] for f in (tr.AutoImageProcessor, tr.AutoModelForObjectDetection)],
+                          tr.AutoModelForObjectDetection.from_pretrained.call_args.kwargs["use_safetensors"]), ("pinned", ["pinned", "pinned"], True))
         proc.assert_called_once_with(images=images, size={"height": 800, "width": 800}, return_tensors="pt")
         proc.post_process_object_detection.assert_called_once_with(detector.return_value, threshold=.1, target_sizes=[(60, 100), (80, 40)])
         for dtype, precision in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
-            torch.autocast.reset_mock()
-            outputs = detector.return_value = Mock()
-            logits, boxes = outputs.logits, outputs.pred_boxes
+            torch.autocast.reset_mock(); outputs = detector.return_value = Mock(); logits, boxes = outputs.logits, outputs.pred_boxes
             with patch.dict(sys.modules, huggingface_hub=hub, transformers=tr, torch=torch):
-                predict, _, _ = runner.load_predictor(runner.DFINE, None, "cuda:1", dtype)
-                predict(images, 800, .1)
+                predict, _, _ = runner.load_predictor(runner.DFINE, None, "cuda:1", dtype); predict(images, 800, .1)
             torch.autocast.assert_called_once_with(device_type="cuda", dtype=precision)
-            self.assertIs(outputs.logits, logits.float.return_value.cpu.return_value)
-            self.assertIs(outputs.pred_boxes, boxes.float.return_value.cpu.return_value)
+            self.assertEqual((outputs.logits is logits.float.return_value.cpu.return_value, outputs.pred_boxes is boxes.float.return_value.cpu.return_value), (True, True))
         proc.post_process_object_detection.return_value = proc.post_process_object_detection.return_value[:1]
         self.assertEqual(list(predict(images[0], 800, .1)), [([1., 2., 5., 6.], .5, 1)])
 
@@ -88,11 +77,9 @@ class TestTeacher(TeacherCase):
             for field in ("logits", "pred_boxes"):
                 for bad in (float("nan"), float("inf")):
                     outputs = detector.return_value = Mock()
-                    outputs.logits.float.return_value.cpu.return_value = .5
-                    outputs.pred_boxes.float.return_value.cpu.return_value = .3
+                    outputs.logits.float.return_value.cpu.return_value, outputs.pred_boxes.float.return_value.cpu.return_value = .5, .3
                     getattr(outputs, field).float.return_value.cpu.return_value = bad
-                    with self.assertRaisesRegex(ValueError, field):
-                        predict([SimpleNamespace(height=60, width=100)], 640, .1)
+                    with self.assertRaisesRegex(ValueError, field): predict([SimpleNamespace(height=60, width=100)], 640, .1)
         proc.post_process_object_detection.assert_not_called()
 
     def test_cuda_preflight_precedes_inventory(self):

@@ -183,16 +183,14 @@ class FvfmWriter:
                 with contextlib.suppress(OSError): self._fh.close()
             for p in (self._bin_tmp, self._meta_tmp):
                 with contextlib.suppress(OSError): p.unlink(missing_ok=True)
-        finally:
-            self._release_lock()
+        finally: self._release_lock()
 
 
 def read_fvfm_record(bank_dir: Path, slot: int) -> np.ndarray:
     meta = read_json(Path(bank_dir) / "meta.json")
     if meta.get("version") != 1 or meta.get("dtype") != "i8" or meta.get("layout") != "hwc": raise ValueError(f"Unsupported .fvfm metadata in {bank_dir}")
-    count = int(meta["count"])
+    count, rec_bytes = int(meta["count"]), int(meta["record_bytes"])
     if not (0 <= slot < count): raise IndexError(f"Slot {slot} out of range [0, {count})")
-    rec_bytes = int(meta["record_bytes"])
     with (Path(bank_dir) / "features.bin").open("rb") as f:
         f.seek(slot * rec_bytes)
         return decode_fvfm_record(f.read(rec_bytes), int(meta["grid_h"]), int(meta["grid_w"]), int(meta["channels"]))
@@ -272,23 +270,19 @@ def _extract_with_timm(args: argparse.Namespace) -> dict[str, Any]:
         with torch.inference_mode():
             for rels, imgs_u8 in loader:
                 x = (imgs_u8.to(device=device, non_blocking=True).to(torch.float32).div_(255.0) - mean) / std
-                with (torch.autocast(device_type="cuda", dtype=ac_dtype) if ac_dtype is not None else contextlib.nullcontext()):
-                    tokens = model.forward_features(x)
+                with (torch.autocast(device_type="cuda", dtype=ac_dtype) if ac_dtype is not None else contextlib.nullcontext()): tokens = model.forward_features(x)
                 patch_tokens = tokens[:, num_prefix:, :].to(torch.float32)
                 if patch_tokens.shape[1] != grid_in_h * grid_in_w:
                     raise RuntimeError(f"Unexpected spatial token count {patch_tokens.shape[1]} (expected {grid_in_h}*{grid_in_w} after stripping {num_prefix} prefix tokens)")
                 if proj_t is not None: patch_tokens = patch_tokens @ proj_t
                 feat_nchw = F.normalize(patch_tokens, p=2, dim=-1, eps=1e-6).view(patch_tokens.shape[0], grid_in_h, grid_in_w, args.channels).permute(0, 3, 1, 2)
-                if (grid_in_h, grid_in_w) != (args.grid_h, args.grid_w):
-                    feat_nchw = F.interpolate(feat_nchw, size=(args.grid_h, args.grid_w), mode="bilinear", align_corners=False)
-                for rel, hw_c in zip(rels, feat_nchw.permute(0, 2, 3, 1).contiguous().cpu().numpy()):
-                    writer.write(str(rel), hw_c, normalize_tokens=True)
+                if (grid_in_h, grid_in_w) != (args.grid_h, args.grid_w): feat_nchw = F.interpolate(feat_nchw, size=(args.grid_h, args.grid_w), mode="bilinear", align_corners=False)
+                for rel, hw_c in zip(rels, feat_nchw.permute(0, 2, 3, 1).contiguous().cpu().numpy()): writer.write(str(rel), hw_c, normalize_tokens=True)
                 done += len(rels)
                 if done == len(entries) or done % max(args.batch_size * 10, 1) < len(rels):
                     print(f"[extract_vfm] {done}/{len(entries)} ({done / max(time.perf_counter() - t0, 1e-6):.1f} img/s)", file=sys.stderr)
         return writer.finish()
-    except BaseException:
-        writer.abort(); raise
+    except BaseException: writer.abort(); raise
 
 
 _CLI_SPEC = (

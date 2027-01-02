@@ -113,10 +113,9 @@ class Fetching(TempDirCase):
         labels = mine / "train" / suites.TRUTH; before, original = labels.stat(), labels.read_bytes()
         labels.write_bytes(original.replace(b'"category_id": 0', b'"category_id": 1', 1))
         os.utime(labels, ns=(before.st_atime_ns, before.st_mtime_ns))
-        self.assertEqual((labels.stat().st_size, labels.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
-        self.assertFalse(self.evict(), "an edit counts even when the size and time are the old ones")
-        labels.write_bytes(original); self.assertTrue(self.evict())
-        self.assertEqual((mine.exists(), list((self.here / ".downloads").iterdir())), (False, []))
+        self.assertEqual((labels.stat().st_size, labels.stat().st_mtime_ns, self.evict()), (before.st_size, before.st_mtime_ns, False))
+        labels.write_bytes(original)
+        self.assertEqual((self.evict(), mine.exists(), list((self.here / ".downloads").iterdir())), (True, False, []))
 
     def test_an_interrupted_deletion_leaves_no_half_dataset(self) -> None:
         self.fetch(self.opener())
@@ -234,22 +233,19 @@ class Reports(TempDirCase):
     names = ("pill", "actions", "ball")  # Misc, Sport, Sport
 
     def write(self, variant: str, scores: dict[str, float], **changes) -> None:
-        for name, ap in scores.items():
-            write_json(self.root / variant / name / "result.json", row(variant, SUITE.datasets[name], ap, **changes))
+        for name, ap in scores.items(): write_json(self.root / variant / name / "result.json", row(variant, SUITE.datasets[name], ap, **changes))
 
     def fill(self, *variants: str, ap: float = 0.5) -> None:
         for v in variants: self.write(v, dict.fromkeys(self.names, ap))
 
     def write_identity(self, variant: str, datasets: tuple[str, ...], part: str, updates: dict, **extra) -> None:
         for name in datasets:
-            identity = row(variant, SUITE.datasets[name], 0.5)["identity"]
-            identity[part].update(updates)
+            identity = row(variant, SUITE.datasets[name], 0.5)["identity"]; identity[part].update(updates)
             self.write(variant, {name: 0.5}, identity=identity, **extra)
 
     def call(self, *args: str) -> tuple[int, str]:
         said = io.StringIO()
-        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-            code = report.main(["--results", str(self.root), "--baseline", "s", *args])
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said): code = report.main(["--results", str(self.root), "--baseline", "s", *args])
         return code, said.getvalue()
 
     def test_the_numbers(self) -> None:
@@ -506,8 +502,7 @@ class Cloud(TempDirCase):
         self.assertEqual(cloud_run.merge(SUITE, [again], into), {"added": 0, "already there": 1}, "only the time and the packing differ")
         for pat, src in (("other settings", add("three", "s", "pill", fingerprint="0")),
                          ("another training run", add("four", "s", "pill", training={"best": None, "seconds": 1, "best_sha256": "c"})),
-                         ("other scores or boxes", add("six", "s", "pill", ap=0.2)),
-                         ("other scores or boxes", add("seven", "s", "pill", boxes=b"other")),
+                         ("other scores or boxes", add("six", "s", "pill", ap=0.2)), ("other scores or boxes", add("seven", "s", "pill", boxes=b"other")),
                          ("has no results", self.root / "into" / "s")):
             with self.subTest(pat), self.assertRaisesRegex(SystemExit, pat): cloud_run.merge(SUITE, [src], into)
         with tarfile.open(self.root / "twice.tgz", "w:gz") as tar: tar.add(one, "."); tar.add(one, ".")

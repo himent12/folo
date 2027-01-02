@@ -43,24 +43,20 @@ print(json.dumps({
 
 class TestTaskExport(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = _helpers.temp_dir(self, "task-export")
-        self.bin = self.tmp / "bin"
-        self.bin.mkdir()
+        self.tmp = _helpers.temp_dir(self, "task-export"); self.bin = self.tmp / "bin"; self.bin.mkdir()
         for patch in (mock.patch("folo._converters._has_module", sys.modules.__contains__), mock.patch("folo._converters.shutil.which", return_value=None)):
             _helpers.start_patch(self, patch)
         self.cli = _helpers.write_program(self.bin / "folo", _PROGRAM)
         self.models = {task: self.model(task) for task in ("segment", "pose")}
 
-    def tearDown(self) -> None:
-        self.assertEqual(list(self.tmp.glob("**/.folo-*")), [], "a temporary folder was left behind")
+    def tearDown(self) -> None: self.assertEqual(list(self.tmp.glob("**/.folo-*")), [], "a temporary folder was left behind")
 
     def model(self, task: str, **options: Any) -> folo.Folo:
         head = {"segment": {"num_protos": 32}, "pose": {"kpt_shape": [5, 3]}}.get(task, {})
         path = _helpers.write_folo_header(self.tmp / f"{task}.folo", CLASSES, task=task, config={"detector": {"strides": [8, 16, 32]}, **head})
         return folo.Folo(path, device="cpu", **{"cli": self.cli, **options})
 
-    def calls(self) -> List[List[str]]:
-        return [json.loads(line) for line in (self.bin / "calls.jsonl").read_text().splitlines()]
+    def calls(self) -> List[List[str]]: return [json.loads(line) for line in (self.bin / "calls.jsonl").read_text().splitlines()]
 
     def test_plans(self) -> None:
         for task, model in self.models.items():
@@ -184,8 +180,7 @@ class TestRealTaskExports(unittest.TestCase):
             self.assertGreater(len(before), 3)
             self.assertEqual((after.boxes, getattr(after, "masks", after.boxes)), (before.boxes, getattr(before, "masks", before.boxes)))
             half: Any = self.models[name].export("folo", half=True, output=self.tmp / f"{name}.folo")
-            self.assertEqual(half.dtype, "f16")
-            self.assertLess(half.bytes, 0.6 * result.bytes)
+            self.assertEqual(half.dtype, "f16"); self.assertLess(half.bytes, 0.6 * result.bytes)
 
     def test_graphs_have_the_tensors_of_the_plan(self) -> None:
         cases = ({}, {"decode": False}, {"dynamic": True}, {"half": True, "batch": 2}, {"frame": (1280, 720)}, {"frame": (480, 1280), "decode": False})

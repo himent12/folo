@@ -123,24 +123,22 @@ class TestWithoutARuntime(unittest.TestCase):
 @unittest.skipIf(np is None, "NumPy is not installed")
 class TestThreads(unittest.TestCase):
     """How many threads a runtime may start. Rust's standard library and Rayon have the same rules."""
-
-    def setUp(self) -> None:
-        self.tmp = _helpers.temp_dir(self, "threads")
+    def setUp(self) -> None: self.tmp = _helpers.temp_dir(self, "threads")
 
     def quota(self, group: str, **limits: str) -> Any:
         """The quota in a tree with the groups a and a/b. ``limits`` are their files, and ``top`` is that of the root."""
         from folo.runtimes import _quota
-
         mount = self.tmp / "cgroup"
         (mount / "a" / "b").mkdir(parents=True, exist_ok=True)
         for name, folder in (("top", mount), ("a", mount / "a"), ("b", mount / "a" / "b")):
             (folder / "cgroup.controllers").write_text("cpu\n")
-            (folder / "cpu.max").unlink() if (folder / "cpu.max").exists() else None
+            if (folder / "cpu.max").exists(): (folder / "cpu.max").unlink()
             if name in limits: (folder / "cpu.max").write_text(limits[name])
         (self.tmp / "self").write_bytes(group.encode())  # Linux ends lines with a line feed only.
         return _quota(self.tmp / "self", mount)
 
     def test_the_quota_of_a_container(self) -> None:
+        from folo.runtimes import _quota
         for limits, want in (
             ({}, None), ({"b": "max 100000\n"}, None), ({"b": "200000 100000\n"}, 2), ({"b": "350000 100000\n"}, 3), ({"b": "50000 100000\n"}, 0),
             ({"a": "300000 100000\n", "b": "max 100000\n"}, 3), ({"a": "300000 100000\n", "b": "800000 100000\n"}, 3), ({"top": "100000 50000\n"}, 2),
@@ -151,19 +149,15 @@ class TestThreads(unittest.TestCase):
         self.assertEqual(self.quota("0::/\n", top="400000 100000\n", a="100000 100000\n"), 4, "only the groups above count")
         self.assertIsNone(self.quota("0::/elsewhere\n", top="100000 100000\n"), "this group is not in the tree")
         self.assertIsNone(self.quota("4:cpu,cpuacct:/a/b\n", b="100000 100000\n"), "cgroup v1")
-        from folo.runtimes import _quota
         self.assertIsNone(_quota(self.tmp / "missing", self.tmp))
 
     def test_any_name_of_a_group_is_read(self) -> None:
         from folo.runtimes import _quota
-
         names = [b"app", "a\u2028b".encode(), b"a\x0bb", b"app-\xff"]
         for name in names if sys.platform == "linux" else names[:1]:  # Other systems do not allow all of these names.
             with self.subTest(name):
-                folder = self.tmp / "cgroup" / os.fsdecode(name)
-                folder.mkdir(parents=True)
-                (folder / "cgroup.controllers").touch()
-                (folder / "cpu.max").write_text("200000 100000")
+                folder = self.tmp / "cgroup" / os.fsdecode(name); folder.mkdir(parents=True)
+                (folder / "cgroup.controllers").touch(); (folder / "cpu.max").write_text("200000 100000")
                 (self.tmp / "self").write_bytes(b"1:name=x:/\n0::/" + name + b"\n")
                 self.assertEqual(_quota(self.tmp / "self", self.tmp / "cgroup"), 2)
         (self.tmp / "self").write_bytes(b"0::/a\0b\n")
@@ -171,7 +165,6 @@ class TestThreads(unittest.TestCase):
 
     def test_a_sandbox_can_forbid_to_ask_for_the_processors(self) -> None:
         from folo import runtimes
-
         with mock.patch.object(sys, "platform", "linux"), mock.patch.object(os, "sched_getaffinity", side_effect=PermissionError, create=True), \
                 mock.patch.object(os, "cpu_count", return_value=8), mock.patch.dict(os.environ):
             os.environ.pop("RAYON_NUM_THREADS", None)
@@ -180,7 +173,6 @@ class TestThreads(unittest.TestCase):
 
     def test_the_number_of_the_own_engine(self) -> None:
         from folo import runtimes
-
         for given, cpus, quota, want in (
             (None, 8, None, 8), (None, 8, 3, 3), (None, 2, 3, 2), (None, 8, 0, 1), ("5", 8, 3, 5), ("+5", 8, None, 5), ("20", 8, None, 20),
             ("0", 8, 3, 3), ("", 8, 3, 3), ("-1", 8, 3, 3), ("two", 8, 3, 3), (" 2", 8, 3, 3), ("2.5", 8, None, 8),
@@ -194,18 +186,14 @@ class TestThreads(unittest.TestCase):
 
     def test_two_processors_of_one_core_count_once(self) -> None:
         from folo.runtimes import _cores
-
         for i, siblings in enumerate(("0-1", "0-1", "2-3", "2-3", "4")):
-            folder = self.tmp / f"cpu{i}" / "topology"
-            folder.mkdir(parents=True)
+            folder = self.tmp / f"cpu{i}" / "topology"; folder.mkdir(parents=True)
             (folder / "thread_siblings_list").write_text(siblings + "\n")
-        (self.tmp / "cpufreq").mkdir()
-        (self.tmp / "cpu5").mkdir()  # Switched off: it has no topology.
+        (self.tmp / "cpufreq").mkdir(); (self.tmp / "cpu5").mkdir()  # Switched off: it has no topology.
         self.assertEqual([_cores(cpus, self.tmp) for cpus in (None, {0, 1}, {1, 2}, {4})], [3, 1, 2, 1])
 
     def test_where_nobody_knows_the_cores_any_lower_number_counts(self) -> None:
         from folo import runtimes
-
         cores = runtimes._cores
         with mock.patch.multiple(runtimes, _cores=lambda cpus: cores(cpus, self.tmp / "none"), _allowed_cpus=lambda: set(range(8)), _quota=lambda: None), \
                 mock.patch.object(os, "cpu_count", return_value=8), mock.patch.dict(os.environ):
@@ -330,13 +318,10 @@ class TestExportedDetector(unittest.TestCase):
     ROWS = ((8, 8, 40, 40, 0.9, 0.1), (9, 9, 41, 41, 0.8, 0.0), (40, 40, 60, 60, 0.0, 0.7), (0, 0, 9, 9, 0.1, 0.0))
 
     def setUp(self) -> None:
-        self.tmp = _helpers.temp_dir(self, "exported")
-        self.path = self.tmp / "m.onnx"
-        self.path.touch()
+        self.tmp = _helpers.temp_dir(self, "exported"); self.path = self.tmp / "m.onnx"; self.path.touch()
 
     def open(self, rows: Any = ROWS, **options: Any) -> Any:
         from folo.runtimes import ExportedDetector
-
         self.runtime = fake_onnxruntime(rows, **options)
         _helpers.start_patch(self, mock.patch.dict(sys.modules, {"onnxruntime": self.runtime}))
         return ExportedDetector(self.path)
@@ -364,9 +349,7 @@ class TestExportedDetector(unittest.TestCase):
         detector, frame = self.open(shape=("batch", 3, 64, 64)), np.zeros((64, 64, 3), np.uint8)
 
         def frames() -> Any:
-            for value in (51, 255):
-                frame[:] = value
-                yield frame
+            for value in (51, 255): frame[:] = value; yield frame
 
         self.assertEqual(len(detector.predict_batch(frames())), 2)
         np.testing.assert_allclose(self.runtime.seen[-1].max(axis=(1, 2, 3)), [0.2, 1.0])
@@ -417,8 +400,7 @@ class TestExportedDetector(unittest.TestCase):
         ):
             with self.subTest(options), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): detector.predict(image, **options)
         self.assertEqual(len(detector.predict(image, fusion="none", score=None).boxes), 2)
-        detector.close()
-        detector.close()
+        detector.close(); detector.close()
         with self.assertRaises(folo.FoloInvalidHandleError): detector.predict(image)
 
     def test_files_that_are_no_folo_export_are_refused(self) -> None:
@@ -458,7 +440,6 @@ class TestExportedDetector(unittest.TestCase):
     def limited(self, own: int, cores: int = 12) -> Any:
         """FOLO's own engine would use ``own`` threads, on a computer with ``cores`` cores."""
         from folo import runtimes
-
         return mock.patch.multiple(runtimes, _own_threads=lambda: own, _cores=lambda cpus: cores)
 
     def test_onnx_runtime_gets_a_number_only_when_it_is_lower(self) -> None:
@@ -471,39 +452,31 @@ class TestExportedDetector(unittest.TestCase):
 
     def test_openvino_gets_a_number_only_when_it_is_lower(self) -> None:
         from folo.runtimes import _open_openvino
-
-        folder = self.tmp / "ir"
-        folder.mkdir()
-        (folder / "model.xml").touch()
+        folder = self.tmp / "ir"; folder.mkdir(); (folder / "model.xml").touch()
         (folder / "metadata.json").write_text(json.dumps({"names": {"0": "cat"}, "shape": [1, 3, 64, 64], "outputs": [{"name": "detections", "tensor": "detections"}], "end_to_end": False}))
         size = SimpleNamespace(is_dynamic=False, get_length=lambda: 64)
         image = SimpleNamespace(get_partial_shape=lambda: [size] * 4, get_element_type=lambda: SimpleNamespace(to_dtype=lambda: np.float32))
-        compiled = SimpleNamespace(inputs=[image], outputs=[], create_infer_request=lambda: None)
-        graph = SimpleNamespace(has_rt_info=lambda path: False)
+        compiled, graph = SimpleNamespace(inputs=[image], outputs=[], create_infer_request=lambda: None), SimpleNamespace(has_rt_info=lambda path: False)
         for own, devices, want in ((2, ["CPU"], 2), (12, ["CPU"], None), (2, ["CPU", "GPU"], None)):
-            compile_model = mock.Mock(return_value=compiled)
-            module: Any = ModuleType("openvino")
-            module.Core = lambda: SimpleNamespace(available_devices=devices, read_model=lambda path: graph, compile_model=compile_model)
+            compile_model, module = mock.Mock(return_value=compiled), ModuleType("openvino")
+            module.Core = lambda: SimpleNamespace(available_devices=devices, read_model=lambda path: graph, compile_model=compile_model)  # type: ignore[attr-defined]
             with self.subTest(own=own, devices=devices), self.limited(own), mock.patch.dict(sys.modules, {"openvino": module}):
                 _open_openvino(folder, "auto")
                 self.assertEqual(compile_model.call_args.args[2].get("INFERENCE_NUM_THREADS"), want)
 
     def test_an_openvino_folder_with_other_files(self) -> None:
         from folo.runtimes import _file_card, _network
-
         for name in ("a.xml", "b.xml"): (self.tmp / name).touch()
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass one of a.xml, b.xml"): _network(self.tmp)
         (self.tmp / "model.xml").touch()
         self.assertEqual(_network(self.tmp).name, "model.xml")
         # Early exports with open sizes said 1 for them, and nothing about the decoding.
-        card = {"names": {"0": "cat"}, "shape": [1, 3, 1, 1], "outputs": [{"name": "detections", "tensor": "detections"}], "end_to_end": False}
-        path = self.tmp / "metadata.json"
+        card, path = {"names": {"0": "cat"}, "shape": [1, 3, 1, 1], "outputs": [{"name": "detections", "tensor": "detections"}], "end_to_end": False}, self.tmp / "metadata.json"
         for change, want in (
             ({}, (0, "decoded", "", None, None)), ({"shape": [1, 3, 96, 96], "end_to_end": True}, (96, "end2end", "o2o", None, None)),
             ({"imgsz": 128, "head": "o2o", "outputs": [{"name": "0", "tensor": "box_raw"}], "strides": [8, 16, 32], "dfl_margin": 2}, (128, "raw", "o2o", (8, 16, 32), 2)),
         ):
-            path.write_text(json.dumps({**card, **change}))
-            got = _file_card(path)
+            path.write_text(json.dumps({**card, **change})); got = _file_card(path)
             self.assertEqual((got.imgsz, got.outputs, got.head, got.strides, got.margin), want)
         for broken in ("[]", "{}", "{", json.dumps({**card, "imgsz": "big"}), json.dumps({**card, "end_to_end": 1}), json.dumps({**card, "names": None})):
             path.write_text(broken)
@@ -671,8 +644,7 @@ class TestRealRuntimes(unittest.TestCase):
 
     def test_the_boxes_depend_on_the_image(self) -> None:
         first, second = (self.model.detector.predict(picture(seed, 64, 64), preset="fast").boxes for seed in (0, 1))
-        self.assertGreater(len(first), 5)
-        self.assertNotEqual([b.xyxy for b in first], [b.xyxy for b in second])
+        self.assertGreater(len(first), 5); self.assertNotEqual([b.xyxy for b in first], [b.xyxy for b in second])
 
     def exported(self, kind: str, name: str, **options: Any) -> Path:
         """An export that the tests share."""
@@ -702,24 +674,19 @@ class TestRealRuntimes(unittest.TestCase):
     def compare_frames(self, kind: str) -> None:
         """A graph in the shape of a camera gives its pictures the canvas that FOLO gives them, here 64x32 or 32x64."""
         # The tight ones have 32.49 pixels on the short side. Fitted into the canvas itself, the long side would lose one.
-        for name, (width, height) in (
-            ("wide", (96, 40)), ("upright", (40, 96)), ("uneven", (201, 77)), ("tight", (130, 66)), ("tight-upright", (66, 130)),
-        ):
+        for name, (width, height) in (("wide", (96, 40)), ("upright", (40, 96)), ("uneven", (201, 77)), ("tight", (130, 66)), ("tight-upright", (66, 130))):
             path = self.exported(kind, name, frame=(width, height))
-            # The last one is twice as large, so it has the same shape.
-            pictures = [picture(7, width, height), picture(8, width, height), picture(9, 2 * width, 2 * height)]
+            pictures = [picture(7, width, height), picture(8, width, height), picture(9, 2 * width, 2 * height)]  # The last has twice the size, same shape.
             with self.subTest(name): self.compare_export(path, rect=True, images=pictures)
 
     def compare_export(self, path: Path, rect: bool, model: Any = None, images: Any = None) -> None:
         model = model or self.model
         with folo.Folo(path, device="cpu") as exported:
-            self.assertEqual(exported.names, self.model.names)
-            self.assertEqual(exported.info.imgsz, 64)
+            self.assertEqual((exported.names, exported.info.imgsz), (self.model.names, 64))
             for image in images or self.images:
                 # Every place that the network looks at, and what is left with the usual thresholds.
                 for settings in ({"conf": 1e-5, "iou": 1.0, "multi_label": True}, {"conf": 0.001}):
-                    want = model.detector.predict(image, preset="fast", rect=rect, **settings)
-                    got = exported.predict(image, **settings)
+                    want, got = model.detector.predict(image, preset="fast", rect=rect, **settings), exported.predict(image, **settings)
                     self.assertGreater(len(want.boxes), (60 if "iou" in settings else 10) // (2 if images else 1))  # Half a square has half the places.
                     self.assert_same(got.boxes, want.boxes)
 
@@ -733,10 +700,8 @@ class TestRealRuntimes(unittest.TestCase):
     def compare_accuracy(self, path: Path) -> None:
         want = self.model.val(self.data, preset="fast", imgsz=64)
         with folo.Folo(path, device="cpu") as exported, warnings.catch_warnings():
-            warnings.simplefilter("error")
-            got = exported.val(self.data, batch=3)
-        self.assertGreater(want.map50_95, 0.1)
-        self.assertLess(want.map50_95, 0.95)
+            warnings.simplefilter("error"); got = exported.val(self.data, batch=3)
+        self.assertTrue(0.1 < want.map50_95 < 0.95)
         for name in ("map50", "map50_95", "precision", "recall"):
             self.assertAlmostEqual(getattr(got, name), getattr(want, name), places=4, msg=name)
         self.assertEqual([c.name for c in got.per_class], [c.name for c in want.per_class])
@@ -744,9 +709,7 @@ class TestRealRuntimes(unittest.TestCase):
 
     @unittest.skipUnless(installed("onnxruntime"), "onnxruntime is not installed")
     def test_onnx_finds_the_same_boxes(self) -> None:
-        self.compare_boxes("onnx")
-        self.compare_margin("onnx")
-        self.compare_frames("onnx")
+        self.compare_boxes("onnx"); self.compare_margin("onnx"); self.compare_frames("onnx")
 
     @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
     def test_onnx_runs_balanced(self) -> None:
@@ -762,8 +725,7 @@ class TestRealRuntimes(unittest.TestCase):
                 self.assertNotEqual([b.xyxy for b in result.boxes], [b.xyxy for b in exported.detector.predict(self.images[0], conf=0.001).boxes])
                 fused.append(result.boxes)
                 metrics = exported.val(self.data, preset="balanced")
-                self.assertEqual((metrics.raw["preset"], metrics.raw["fusion"]), ("balanced", "sebf"))
-                self.assertGreater(metrics.map50, 0.1)
+                self.assertEqual((metrics.raw["preset"], metrics.raw["fusion"]), ("balanced", "sebf")); self.assertGreater(metrics.map50, 0.1)
         self.assert_same(*fused)
 
     @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
@@ -772,8 +734,7 @@ class TestRealRuntimes(unittest.TestCase):
         images = {"gray16": pillow.frombytes("I;16", (64, 64), gray.astype("<u2").tobytes()), "palette": pillow.fromarray(self.images[0]).convert("P")}
         with folo.Folo(self.exported("onnx", "fixed"), device="cpu") as exported:
             for name, image in images.items():
-                path = self.tmp / f"{name}.png"
-                image.save(path)
+                path = self.tmp / f"{name}.png"; image.save(path)
                 want, got = (d.predict(path, preset="fast", conf=0.001, rect=r).boxes for d, r in ((self.model.detector, False), (exported.detector, None)))
                 self.assertGreater(len(want), 10)
                 np.testing.assert_allclose([(*b.xyxy, b.conf) for b in got], [(*b.xyxy, b.conf) for b in want], atol=0.02, err_msg=name)
@@ -789,25 +750,20 @@ class TestRealRuntimes(unittest.TestCase):
 
     @unittest.skipUnless(installed("openvino"), "OpenVINO is not installed")
     def test_openvino_finds_the_same_boxes(self) -> None:
-        self.compare_boxes("openvino")
-        self.compare_margin("openvino")
-        self.compare_frames("openvino")
+        self.compare_boxes("openvino"); self.compare_margin("openvino"); self.compare_frames("openvino")
 
     @unittest.skipUnless(installed("openvino") and pillow, "OpenVINO or Pillow is not installed")
-    def test_openvino_has_the_same_accuracy(self) -> None:
-        self.compare_accuracy(self.exported("openvino", "fixed"))
+    def test_openvino_has_the_same_accuracy(self) -> None: self.compare_accuracy(self.exported("openvino", "fixed"))
 
     @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
     def test_benchmark(self) -> None:
         kept = self.tmp / "kept"
         report = self.model.benchmark(self.data, formats=["onnx"], imgsz=64, runs=2, output=kept)
         weights, onnx = report
-        self.assertEqual((weights.format, onnx.format, report.images, report.passed), ("folo", "onnx", 4, True))
+        self.assertEqual((weights.format, onnx.format, report.images, report.passed, report["onnx"]), ("folo", "onnx", 4, True, onnx))
         self.assertAlmostEqual(onnx.map50_95, weights.map50_95, places=4)
-        self.assertEqual(onnx.delta_map_vs_folo, onnx.map50_95 - weights.map50_95)
-        self.assertEqual(onnx.size_mb, (kept / f"{self.model.weights.stem}.onnx").stat().st_size / 1e6)
+        self.assertEqual((onnx.delta_map_vs_folo, onnx.size_mb), (onnx.map50_95 - weights.map50_95, (kept / f"{self.model.weights.stem}.onnx").stat().st_size / 1e6))
         self.assertGreater(onnx.latency_ms, onnx.inference_ms)
-        self.assertEqual(report["onnx"], onnx)
         self.assertLessEqual({"format", "size_mb", "latency_ms", "map50", "map50_95", "delta_map_vs_folo", "validated"}, set(report.summary()[1]))
         self.assertRegex(str(report), r"(?s)tolerance 0.01.*format +size_mb.*\nfolo .*\nonnx .* yes ")
 
@@ -815,11 +771,9 @@ class TestRealRuntimes(unittest.TestCase):
 @unittest.skipIf(np is None or pillow is None or not HAS_LIB, "needs NumPy, Pillow and a built folo program")
 class TestBenchmarkErrors(unittest.TestCase):
     def setUp(self) -> None:
-        run = _helpers.synthetic_run()
-        assert run is not None
-        self.data, self.model = run.dataset, folo.Folo(run.model, device="cpu")
+        run = _helpers.synthetic_run(); assert run is not None
+        self.data, self.model, self.tmp = run.dataset, folo.Folo(run.model, device="cpu"), _helpers.temp_dir(self, "benchmark")
         self.addCleanup(self.model.close)
-        self.tmp = _helpers.temp_dir(self, "benchmark")
 
     def test_what_is_missing_fails_before_anything_runs(self) -> None:
         for name in ("images", "labels"): (self.tmp / name / "val").mkdir(parents=True)
@@ -834,10 +788,7 @@ class TestBenchmarkErrors(unittest.TestCase):
 
     def test_only_the_whole_split_counts(self) -> None:
         from folo.benchmark import BenchmarkRow, _judged
-
-        def metrics(value: float, images: int = 4, boxes: int = 9) -> folo.ValMetrics:
-            return folo.ValMetrics.from_dict({"map50": value, "map50_95": value, "precision": 0, "recall": 0, "images": images, "boxes": boxes})
-
+        metrics = lambda v, images=4, boxes=9: folo.ValMetrics.from_dict({"map50": v, "map50_95": v, "precision": 0, "recall": 0, "images": images, "boxes": boxes})
         for theirs, ours, want in (
             (metrics(0.5), metrics(0.495), (True, None)), (metrics(0.5), metrics(0.48), (False, None)),
             (metrics(0.5), metrics(0.5, images=3), (False, "measured on 3 images with 9 labels, but the split has 4 with 9")),
@@ -850,16 +801,14 @@ class TestBenchmarkErrors(unittest.TestCase):
     def test_a_runtime_that_breaks_gets_a_row(self) -> None:
         with mock.patch.dict(sys.modules, {"onnxruntime": fake_onnxruntime((), opens=RuntimeError("no memory"))}):
             report = self.model.benchmark(self.data, formats=["onnx", "folo"], runs=1, imgsz=64)
-        self.assertTrue(report["folo"].validated)
-        self.assertRegex(report["onnx"].error, "cannot be opened by ONNX Runtime: no memory")
+        self.assertTrue(report["folo"].validated); self.assertRegex(report["onnx"].error, "cannot be opened by ONNX Runtime: no memory")
 
     def test_a_format_that_fails_does_not_stop_the_others(self) -> None:
         with mock.patch.dict(sys.modules, {"onnxruntime": None}):
             report = self.model.benchmark(self.data, formats=["onnx", "folo"], runs=1, imgsz=64)
             self.assertEqual([row.format for row in report], ["folo", "onnx"])
-            self.assertIn("pip install onnxruntime", report["onnx"].error)
+            self.assertIn("pip install onnxruntime", report["onnx"].error); self.assertIn("pip install onnxruntime", str(report))
             self.assertFalse(report.passed or report["onnx"].validated)
-            self.assertIn("pip install onnxruntime", str(report))
             for options, why in (({"formats": "onnx"}, "must be a list"), ({"formats": ["ncnn"]}, "ncnn cannot run"), ({"runs": 0}, "runs must be"), ({"tolerance": 2}, "tolerance must be")):
                 with self.subTest(options), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): self.model.benchmark(self.data, **options)
 

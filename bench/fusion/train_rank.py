@@ -21,24 +21,16 @@ def feature_stats(with_iou=False):
 def train(rows, steps=7200, batch=2048, seed=2316, center=CENTER, gain=GAIN):
     """Predict the TP bits at .50, .75 and the fraction across all ten IoUs."""
     width, reg = 32, .00008
-    if rows.shape[1] != 3 + len(gain):
-        raise ValueError(f"Expected {3 + len(gain)} columns, got {rows.shape[1]}")
-    rng = np.random.default_rng(seed)
-    normalized = np.ascontiguousarray(((rows[:, 3:] - center) * gain).clip(-3., 3.))
+    if rows.shape[1] != 3 + len(gain): raise ValueError(f"Expected {3 + len(gain)} columns, got {rows.shape[1]}")
+    rng, normalized = np.random.default_rng(seed), np.ascontiguousarray(((rows[:, 3:] - center) * gain).clip(-3., 3.))
     labels, baseline = rows[:, :3].copy(), rows[:, 5:6].copy()
-    a = (rng.normal(size=(len(gain) + 1, width)) * .25).astype("f")
-    b = np.zeros((width + 1, 3), dtype="f"); b[-1] = [-.1, -.9, -.9]
-    params = [a, b]
+    a, b = (rng.normal(size=(len(gain) + 1, width)) * .25).astype("f"), np.zeros((width + 1, 3), dtype="f")
+    b[-1], params = [-.1, -.9, -.9], [a, b]
     first, second = [np.zeros_like(p) for p in params], [np.zeros_like(p) for p in params]
-
     for step in range(steps):
-        pick = rng.integers(len(rows), size=batch)
-        x, y, z = normalized[pick], labels[pick], baseline[pick]
-        h = x @ a[:-1] + a[-1]
-        gate = 1. / (1. + np.exp(-h.clip(-30, 30)))
-        act = h * gate
-        pred = z + act @ b[:-1] + b[-1]
-        d = (1. / (1. + np.exp(-pred.clip(-40, 40))) - y) / batch
+        pick = rng.integers(len(rows), size=batch); x, y, z = normalized[pick], labels[pick], baseline[pick]
+        h = x @ a[:-1] + a[-1]; gate = 1. / (1. + np.exp(-h.clip(-30, 30))); act = h * gate
+        pred = z + act @ b[:-1] + b[-1]; d = (1. / (1. + np.exp(-pred.clip(-40, 40))) - y) / batch
         dh = (d @ b[:-1].T) * (gate + act * (1. - gate))
         grads = [np.vstack([x.T @ dh, dh.sum(0)]) + reg * a, np.vstack([act.T @ d, d.sum(0)]) + reg * b]
         lr = .015 if step < steps * .7 else .004

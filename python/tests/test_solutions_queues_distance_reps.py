@@ -39,29 +39,23 @@ class TestQueueManager(unittest.TestCase):
         self.assertEqual(queue.finish(), [])
 
     def test_a_missed_detection_keeps_the_place_and_the_time(self) -> None:
-        queue = QueueManager([SQUARE], fps=2, patience=1)
-        both, second = [box(50, 50, 1), box(40, 40, 2)], [box(40, 40, 2)]
-        seen = [queue.update(boxes)["1"].waiting for boxes in (both, both, second, both)]
-        self.assertEqual([list(waiting.items()) for waiting in seen], [
-            [(1, 0.0), (2, 0.0)], [(1, 0.5), (2, 0.5)], [(1, 0.5), (2, 1.0)], [(1, 1.5), (2, 1.5)],
-        ])
+        queue, both, second = QueueManager([SQUARE], fps=2, patience=1), [box(50, 50, 1), box(40, 40, 2)], [box(40, 40, 2)]
+        self.assertEqual([list(queue.update(b)["1"].waiting.items()) for b in (both, both, second, both)],
+                         [[(1, 0.0), (2, 0.0)], [(1, 0.5), (2, 0.5)], [(1, 0.5), (2, 1.0)], [(1, 1.5), (2, 1.5)]])
         for boxes in (second, second, both): status = queue.update(boxes)["1"]
         self.assertEqual(list(status.waiting.items()), [(2, 3.0), (1, 0.0)])  # Gone for too long, so back at the end.
 
     def test_who_is_seen_outside_is_not_waiting(self) -> None:
-        inside, outside, other = box(50, 50, 1), box(150, 50, 1), box(40, 40, 2)
-        queue = QueueManager([SQUARE], fps=10, max_length=1, max_wait=0.4)
+        inside, outside, other, queue = box(50, 50, 1), box(150, 50, 1), box(40, 40, 2), QueueManager([SQUARE], fps=10, max_length=1, max_wait=0.4)
         for _ in range(6): status = queue.update([inside])["1"]
         self.assertEqual((list(status.waiting), status.alert), ([1], True))
         for boxes in ([outside, other], [other], [other]):  # Also when the model misses them after they left.
             status = queue.update(boxes)["1"]
             self.assertEqual((list(status.waiting), status.length, status.peak, status.alert, status.finished), ([2], 1, 1, False, ()))
         status = queue.update([other, inside])["1"]
-        self.assertEqual([(key, round(wait, 6)) for key, wait in status.waiting.items()], [(1, 0.9), (2, 0.3)])  # Back in time.
-        self.assertEqual((status.peak, status.alert), (2, True))
-        self.assertEqual(list(queue.update([other])["1"].waiting), [1, 2])  # Missed inside, and no longer outside.
-        ended = [visit.track_id for _ in range(15) for visit in queue.update([other, outside])["1"].finished]
-        self.assertEqual((ended, list(queue.update([other, inside])["1"].waiting)), ([1], [2, 1]))
+        self.assertEqual(([(k, round(w, 6)) for k, w in status.waiting.items()], status.peak, status.alert, list(queue.update([other])["1"].waiting),
+                          [v.track_id for _ in range(15) for v in queue.update([other, outside])["1"].finished], list(queue.update([other, inside])["1"].waiting)),
+                         ([(1, 0.9), (2, 0.3)], 2, True, [1, 2], [1], [2, 1]))
 
     def test_an_alert_for_the_length_and_for_the_wait(self) -> None:
         for options, want in (({"max_length": 1}, [0, 0, 1, 1]), ({"max_wait": 0.2}, [0, 0, 0, 1]), ({"max_length": 0}, [1] * 4), ({}, [0] * 4)):
@@ -70,8 +64,10 @@ class TestQueueManager(unittest.TestCase):
 
     def test_it_needs_tracks_and_a_clock_and_a_refused_frame_changes_nothing(self) -> None:
         queue = QueueManager([SQUARE])
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "QueueManager needs the time"): queue.update([])
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, r"QueueManager .*model\.track\(\)"): queue.update([box(50, 50, None)], timestamp=1)
+        _helpers.assert_raises_regex_all(self, folo.FoloInvalidConfigError, (
+            (lambda: queue.update([]), "QueueManager needs the time"),
+            (lambda: queue.update([box(50, 50, None)], timestamp=1), r"QueueManager .*model\.track\(\)"),
+        ))
         queue.update([box(50, 50)], timestamp=5)
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "went back"): queue.update([], timestamp=4)
         self.assertEqual(queue.update([box(50, 50)], timestamp=7.5)["1"].waiting, {1: 2.5})
@@ -116,10 +112,10 @@ class TestDistanceCalculator(unittest.TestCase):
     def test_every_pair_from_the_closest(self) -> None:
         boxes = [box(0, 0, 1), box(30, 40, 2, 1), box(0, 10, 3)]
         pairs = DistanceCalculator().update(result(boxes))
-        self.assertEqual([(p.first.track_id, p.second.track_id, round(p.value, 3)) for p in pairs], [(1, 3, 10.0), (2, 3, 42.426), (1, 2, 50.0)])
-        self.assertEqual((pairs[0].points, pairs[0].close, pairs[0].alert), (((0, 0), (0, 10)), False, False))
-        self.assertEqual([p.value for p in DistanceCalculator(classes=["person"], pixels_per_meter=4).update(result(boxes))], [2.5])
-        self.assertEqual((DistanceCalculator().update(boxes[:1]), DistanceCalculator().unit, DistanceCalculator(pixels_per_meter=1).unit), ([], "px", "m"))
+        self.assertEqual(([(p.first.track_id, p.second.track_id, round(p.value, 3)) for p in pairs], pairs[0].points, pairs[0].close, pairs[0].alert,
+                          [p.value for p in DistanceCalculator(classes=["person"], pixels_per_meter=4).update(result(boxes))],
+                          DistanceCalculator().update(boxes[:1]), DistanceCalculator().unit, DistanceCalculator(pixels_per_meter=1).unit),
+                         ([(1, 3, 10.0), (2, 3, 42.426), (1, 2, 50.0)], ((0, 0), (0, 10)), False, False, [2.5], [], "px", "m"))
 
     def test_the_anchor_is_what_is_measured(self) -> None:
         boxes = [box(0, 0, 1, size=20), box(0, 40, 2, size=40)]
@@ -226,9 +222,8 @@ class TestRepCounter(unittest.TestCase):
 
     def test_there_and_back_is_one(self) -> None:
         seen = self.follow(RepCounter((0, 1, 2), up_angle=150, down_angle=90), [120, 170, 120, 80, 100, 85, 120, 160, 175, 60, 150])
-        self.assertEqual([s.stage for s in seen], [None, "up", "up", "down", "down", "down", "down", "up", "up", "down", "up"])
-        self.assertEqual([s.count for s in seen], [0] * 7 + [1] * 3 + [2])
-        self.assertEqual([i for i, s in enumerate(seen) if s.completed], [7, 10])
+        self.assertEqual(([s.stage for s in seen], [s.count for s in seen], [i for i, s in enumerate(seen) if s.completed]),
+                         ([None, "up", "up", "down", "down", "down", "down", "up", "up", "down", "up"], [0] * 7 + [1] * 3 + [2], [7, 10]))
         self.assertAlmostEqual(seen[0].angle or 0, 120)
 
     def test_it_counts_in_the_stage_where_somebody_began(self) -> None:
@@ -238,11 +233,8 @@ class TestRepCounter(unittest.TestCase):
         counter = RepCounter((0, 1, 2))
         for frame in range(40):
             counter.update(poses([(key, 170 if frame // key % 2 else 40) for key in (1, 2, 5)][:: 1 if frame % 2 else -1]))
-        self.assertEqual((counter.counts, counter.total), ({1: 19, 2: 9, 5: 3}, 31))
-        only = RepCounter((0, 1, 2), classes=["car"])
-        self.assertEqual(list(only.update(poses([(1, 90), (2, 90), (3, 90)]))), [1, 3])
-        counter.reset()
-        self.assertEqual((counter.counts, counter.total, self.follow(counter, [170])[0].count), ({}, 0, 0))
+        self.assertEqual((counter.counts, counter.total, list(RepCounter((0, 1, 2), classes=["car"]).update(poses([(1, 90), (2, 90), (3, 90)])))), ({1: 19, 2: 9, 5: 3}, 31, [1, 3]))
+        counter.reset(); self.assertEqual((counter.counts, counter.total, self.follow(counter, [170])[0].count), ({}, 0, 0))
 
     def test_a_joint_that_cannot_be_seen_changes_nothing(self) -> None:
         for hidden in ({"conf": (0.9, 0.9, 0.4)}, {"conf": (0.4, 0.9, 0.9)}):
@@ -265,24 +257,20 @@ class TestRepCounter(unittest.TestCase):
             self.assertEqual(RepCounter((0, 1, 2)).update(frame)[1], RepStatus(0, None, None, False))  # No angle, and not "down".
 
     def test_it_says_what_it_needs(self) -> None:
-        counter = RepCounter((0, 1, 2))
-        for source in (result([box(5, 5)]), [box(5, 5)], [poses([(1, 90)])]):
-            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pose model"): counter.update(source)  # type: ignore[arg-type]
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, r"model\.track\(\)"): counter.update(poses([(1, 90)], tracked=False))
-        far = RepCounter((0, 1, 7))
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "keypoints 0 to 2, so there is no keypoint 7"): far.update(poses([(1, 90)]))
+        counter, far = RepCounter((0, 1, 2)), RepCounter((0, 1, 7))
+        _helpers.assert_raises_regex_all(self, folo.FoloInvalidConfigError, (
+            *((lambda s=s: counter.update(s), "pose model") for s in (result([box(5, 5)]), [box(5, 5)], [poses([(1, 90)])])),  # type: ignore[arg-type]
+            (lambda: counter.update(poses([(1, 90)], tracked=False)), r"model\.track\(\)"),
+            (lambda: far.update(poses([(1, 90)])), "keypoints 0 to 2, so there is no keypoint 7"),
+        ))
         self.assertEqual((far._people.frame, counter._people.frame), (-1, -1))
 
     def test_who_is_gone_for_long_starts_again(self) -> None:
         counter = RepCounter((0, 1, 2), forget_after=2)
-        self.follow(counter, [170, 40, 170])
-        counter.update(poses([]))
+        self.follow(counter, [170, 40, 170]); counter.update(poses([]))
         self.assertEqual(self.follow(counter, [40, 170])[1].count, 2)
-        counter.update(poses([]))
-        self.assertEqual(counter.counts, {1: 2})
-        counter.update(poses([]))
-        self.assertEqual(counter.counts, {})  # As the next frame will have it.
-        self.assertEqual((self.follow(counter, [40])[0].count, counter.total), (0, 2))
+        counter.update(poses([])); self.assertEqual(counter.counts, {1: 2})
+        counter.update(poses([])); self.assertEqual((counter.counts, self.follow(counter, [40])[0].count, counter.total), ({}, 0, 2))
 
     @unittest.skipIf(pillow is None, "Pillow is not installed")
     def test_draw(self) -> None:

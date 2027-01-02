@@ -25,8 +25,7 @@ def box(x: float, y: float, track: Optional[int] = 1, kind: int = 0, size: float
 def result(boxes: Iterable[DetectionBox], *, tracked: bool = True, image: Any = None, size: Tuple[int, int] = (100, 100), bgr: bool = False) -> Results:
     """What `track` or `predict` gives for one frame."""
     found = tuple(boxes)
-    effective: Any = None
-    prediction = PredictionResult(size[0], size[1], found, Timing(0, 0, 0, 0), "cpu", "f32", effective)
+    prediction = PredictionResult(size[0], size[1], found, Timing(0, 0, 0, 0), "cpu", "f32", None)  # type: ignore[arg-type]
     return Results(prediction, NAMES, orig_img=image, tracks=TrackResult(0, len(found), 0, found) if tracked else None, bgr=bgr)
 
 
@@ -87,45 +86,36 @@ class TestObjectCounter(unittest.TestCase):
 
     def test_directions_and_classes(self) -> None:
         counter = ObjectCounter(self.LINE)
-        self.assertEqual(self.walk(counter, [(50, 40), (50, 60), (50, 70), (50, 30)]), ["in", "out"])
-        self.assertEqual(self.walk(counter, [(30, 90), (30, 10)], track=2, kind=1), ["out"])
-        self.assertEqual((counter.in_count, counter.out_count), (1, 2))
-        self.assertEqual(counter.per_class, {"person": {"in": 1, "out": 1}, "car": {"in": 0, "out": 1}})
-        self.assertEqual(self.walk(ObjectCounter(self.LINE[::-1]), [(50, 40), (50, 60)]), ["out"])
+        self.assertEqual((self.walk(counter, [(50, 40), (50, 60), (50, 70), (50, 30)]), self.walk(counter, [(30, 90), (30, 10)], track=2, kind=1),
+                          counter.in_count, counter.out_count, counter.per_class, self.walk(ObjectCounter(self.LINE[::-1]), [(50, 40), (50, 60)])),
+                         (["in", "out"], ["out"], 1, 2, {"person": {"in": 1, "out": 1}, "car": {"in": 0, "out": 1}}, ["out"]))
 
     def test_the_event_says_who_when_and_where(self) -> None:
-        counter = ObjectCounter(self.LINE)
-        counter.update([])
-        counter.update([box(40, 45, 9, 1)])
+        counter = ObjectCounter(self.LINE); counter.update([]); counter.update([box(40, 45, 9, 1)])
         self.assertEqual(counter.update([box(42, 55, 9, 1)]), [solutions.Crossing(9, 1, "car", "in", 2, (42, 55))])
 
     def test_only_the_piece_between_the_points_counts(self) -> None:
-        self.assertEqual(self.walk(ObjectCounter(self.LINE), [(10, 40), (10, 60)]), [])
         around = [(50, 40), (90, 40), (90, 60), (50, 60)]  # Past the end, and back under the line.
-        self.assertEqual(self.walk(ObjectCounter(self.LINE), around), [])
-        self.assertEqual(self.walk(ObjectCounter(self.LINE), [*around, (50, 40)]), ["out"])
+        self.assertEqual([self.walk(ObjectCounter(self.LINE), p) for p in ([(10, 40), (10, 60)], around, [*around, (50, 40)])], [[], [], ["out"]])
 
     def test_stops_on_the_line(self) -> None:
-        self.assertEqual(self.walk(ObjectCounter(self.LINE), [(50, 40), (50, 50), (50, 50), (50, 60)]), ["in"])
-        self.assertEqual(self.walk(ObjectCounter(self.LINE), [(50, 40), (50, 50), (50, 40)]), [])
-        self.assertEqual(self.walk(ObjectCounter(self.LINE), [(50, 50), (50, 60)]), [])  # Nobody saw where it came from.
+        self.assertEqual([self.walk(ObjectCounter(self.LINE), p) for p in ([(50, 40), (50, 50), (50, 50), (50, 60)], [(50, 40), (50, 50), (50, 40)], [(50, 50), (50, 60)])], [["in"], [], []])
 
     def test_a_margin_ignores_jitter(self) -> None:
         jitter = [(50, 40), (50, 51), (50, 49), (50, 52), (50, 48), (50, 60)]
-        self.assertEqual(self.walk(ObjectCounter(self.LINE), jitter), ["in", "out", "in", "out", "in"])
-        self.assertEqual(self.walk(ObjectCounter(self.LINE, margin=3), jitter), ["in"])
-        self.assertEqual(self.walk(ObjectCounter(SQUARE, margin=3), [(50, 10), (50, 21), (50, 19), (50, 22), (50, 40), (50, 79), (50, 81), (50, 90)]), ["in", "out"])
+        self.assertEqual((self.walk(ObjectCounter(self.LINE), jitter), self.walk(ObjectCounter(self.LINE, margin=3), jitter),
+                          self.walk(ObjectCounter(SQUARE, margin=3), [(50, 10), (50, 21), (50, 19), (50, 22), (50, 40), (50, 79), (50, 81), (50, 90)])),
+                         (["in", "out", "in", "out", "in"], ["in"], ["in", "out"]))
 
     def test_a_gap_in_the_track_still_counts_until_it_is_forgotten(self) -> None:
         for gap, want in ((5, ["in"]), (6, [])):
-            counter = ObjectCounter(self.LINE, forget_after=5)
-            self.walk(counter, [(50, 40)])
+            counter = ObjectCounter(self.LINE, forget_after=5); self.walk(counter, [(50, 40)])
             for _ in range(gap - 1): counter.update([])
             self.assertEqual(self.walk(counter, [(50, 60)]), want, gap)
 
     def test_an_object_that_is_first_seen_within_the_margin(self) -> None:
-        walks = (([(50, 47), (50, 60)], ["in"]), ([(50, 47), (50, 52), (50, 40)], []), ([(50, 53), (50, 47), (50, 60)], []), ([(50, 50), (50, 60)], []))
-        for path, want in walks: self.assertEqual(self.walk(ObjectCounter(self.LINE, margin=5), path), want, path)
+        for path, want in (([(50, 47), (50, 60)], ["in"]), ([(50, 47), (50, 52), (50, 40)], []), ([(50, 53), (50, 47), (50, 60)], []), ([(50, 50), (50, 60)], [])):
+            self.assertEqual(self.walk(ObjectCounter(self.LINE, margin=5), path), want, path)
 
     def test_turning_around_within_the_margin_is_no_crossing_later(self) -> None:
         around = [(90, 40), (90, 60), (50, 60)]
@@ -134,24 +124,19 @@ class TestObjectCounter(unittest.TestCase):
         self.assertEqual(self.walk(ObjectCounter(self.LINE, margin=5), [(50, 40), (50, 52), (50, 48), (50, 53), (50, 60)]), ["in"])
 
     def test_region_counts_entering_and_leaving(self) -> None:
-        counter = ObjectCounter(SQUARE)
-        self.assertEqual(self.walk(counter, [(50, 50), (50, 90), (50, 50), (90, 50)]), ["out", "in", "out"])
         notched = [(0, 0), (100, 0), (100, 100), (50, 50), (0, 100)]  # The bottom has a notch.
-        self.assertEqual(self.walk(ObjectCounter(notched), [(50, 40), (50, 90), (80, 70)]), ["out", "in"])
+        self.assertEqual((self.walk(ObjectCounter(SQUARE), [(50, 50), (50, 90), (50, 50), (90, 50)]), self.walk(ObjectCounter(notched), [(50, 40), (50, 90), (80, 70)])),
+                         (["out", "in", "out"], ["out", "in"]))
 
     def test_the_anchor_decides_when(self) -> None:
         path = [(50, y) for y in range(40, 61, 2)]
-        frames = {}
-        for anchor in ("top", "center", "bottom"):
-            counter = ObjectCounter(self.LINE, anchor=anchor)
-            frames[anchor] = [event.frame for at in path for event in counter.update([box(*at)])]
-        self.assertEqual(frames, {"bottom": [3], "center": [6], "top": [8]})
+        self.assertEqual({a: [e.frame for c in (ObjectCounter(self.LINE, anchor=a),) for at in path for e in c.update([box(*at)])] for a in ("top", "center", "bottom")},
+                         {"bottom": [3], "center": [6], "top": [8]})
 
     def test_many_tracks_leave_no_state_behind(self) -> None:
         counter = ObjectCounter(self.LINE, forget_after=10)
         for track in range(500): counter.update([box(50, 40, track)])
-        self.assertLess(len(counter._tracks._states), 50)
-        counter.reset()
+        self.assertLess(len(counter._tracks._states), 50); counter.reset()
         self.assertEqual((counter.in_count, counter.per_class, len(counter._tracks._states)), (0, {}, 0))
 
     @unittest.skipIf(pillow is None, "Pillow is not installed")
@@ -212,34 +197,25 @@ class TestRegionCounter(unittest.TestCase):
         self.assertEqual((status.dwell, status.visits), ({1: 10}, 0))
 
     def test_an_open_visit_needs_the_time_of_every_frame(self) -> None:
-        zones = RegionCounter([SQUARE])
-        zones.update([])
-        zones.update([box(50, 50)], timestamp=0)
+        zones = RegionCounter([SQUARE]); zones.update([]); zones.update([box(50, 50)], timestamp=0)
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "timestamp="): zones.update([])
-        self.assertEqual([v.seconds for v in zones.update([], timestamp=2)["1"].finished], [0])
-        zones.update([])
+        self.assertEqual([v.seconds for v in zones.update([], timestamp=2)["1"].finished], [0]); zones.update([])
 
     def test_a_refused_time_leaves_the_clock_alone(self) -> None:
         zones = RegionCounter([SQUARE], fps=10)
         for _ in range(12): zones.update([box(50, 50)])
-        for wrong in (0, math.nan):
-            with self.assertRaises(folo.FoloInvalidConfigError): zones.update([], timestamp=wrong)
+        _helpers.assert_raises_all(self, folo.FoloInvalidConfigError, [lambda w=w: zones.update([], timestamp=w) for w in (0, math.nan)])
         self.assertAlmostEqual(zones.update([box(50, 50)])["1"].dwell[1], 1.2)
 
     def test_time_does_not_go_back(self) -> None:
-        zones = RegionCounter([SQUARE])
-        zones.update([], timestamp=5)
-        zones.update([], timestamp=5)
+        zones = RegionCounter([SQUARE]); zones.update([], timestamp=5); zones.update([], timestamp=5)
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "went back"): zones.update([], timestamp=4)
-        zones.reset()
-        self.assertEqual(zones.update([box(50, 50)], timestamp=0)["1"].dwell, {1: 0})
-        for wrong in ("1", math.inf, True):
-            with self.assertRaises(folo.FoloInvalidConfigError): zones.update([], timestamp=wrong)
+        zones.reset(); self.assertEqual(zones.update([box(50, 50)], timestamp=0)["1"].dwell, {1: 0})
+        _helpers.assert_raises_all(self, folo.FoloInvalidConfigError, [lambda w=w: zones.update([], timestamp=w) for w in ("1", math.inf, True)])
 
     @unittest.skipIf(pillow is None, "Pillow is not installed")
     def test_draw(self) -> None:
-        zones = RegionCounter({"tür": SQUARE, "b": [(0, 0), (10, 0), (0, 10)]}, fps=1)
-        zones.update([box(50, 50)])
+        zones = RegionCounter({"tür": SQUARE, "b": [(0, 0), (10, 0), (0, 10)]}, fps=1); zones.update([box(50, 50)])
         self.assertIsNotNone(zones.draw(pillow.new("RGB", (100, 100))).getbbox())
 
 
@@ -292,57 +268,43 @@ class TestSpeedEstimator(unittest.TestCase):
         for now, x in ((0, 0), (0.4, 4), (1.5, 15)): seen = speed.update([box(x, 0)], timestamp=now)
         self.assertAlmostEqual(seen[1], 10.0)
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "timestamp="): speed.update([])
-        speed.reset()
-        self.assertEqual((speed.speeds, speed.update([box(0, 0)], timestamp=0)), ({}, {}))
+        speed.reset(); self.assertEqual((speed.speeds, speed.update([box(0, 0)], timestamp=0)), ({}, {}))
 
     @unittest.skipIf(pillow is None, "Pillow is not installed")
     def test_draw(self) -> None:
-        black = pillow.new("RGB", (100, 100))
-        speed = SpeedEstimator(fps=1, pixels_per_meter=1)
-        speed.update([box(50, 50)])
-        self.assertIsNone(speed.draw(black).getbbox())
-        speed.update([box(50, 50)])
-        self.assertIsNotNone(speed.draw(black).getbbox())
+        black, speed = pillow.new("RGB", (100, 100)), SpeedEstimator(fps=1, pixels_per_meter=1)
+        speed.update([box(50, 50)]); self.assertIsNone(speed.draw(black).getbbox())
+        speed.update([box(50, 50)]); self.assertIsNotNone(speed.draw(black).getbbox())
 
 
 class TestHeatmap(unittest.TestCase):
     def test_cells_add_up(self) -> None:
-        heat = Heatmap(cell=10)
-        self.assertEqual((heat.grid, heat.size), ([], None))
+        heat = Heatmap(cell=10); self.assertEqual((heat.grid, heat.size), ([], None))
         for _ in range(3): heat.update(result([DetectionBox(0, 0, 20, 10, 0.9, 0), DetectionBox(15, 5, 45, 15, 0.9, 0)], size=(45, 20)))
-        self.assertEqual(heat.grid, [[3, 6, 3, 3, 3], [0, 3, 3, 3, 3]])
-        self.assertEqual(heat.size, (45, 20))
+        self.assertEqual((heat.grid, heat.size), ([[3, 6, 3, 3, 3], [0, 3, 3, 3, 3]], (45, 20)))
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "is for 45x20"): heat.update(result([], size=(20, 45)))
-        heat.reset()
-        self.assertEqual(heat.grid, [])
+        heat.reset(); self.assertEqual(heat.grid, [])
 
     def test_the_sum_matches_a_plain_count(self) -> None:
         import random
-
-        rng, heat = random.Random(4), Heatmap(size=(160, 96), cell=8)
-        plain = [[0] * 20 for _ in range(12)]
+        rng, heat, plain = random.Random(4), Heatmap(size=(160, 96), cell=8), [[0] * 20 for _ in range(12)]
         for _ in range(200):
-            x1, y1 = rng.uniform(-40, 170), rng.uniform(-40, 100)
-            x2, y2 = x1 + rng.uniform(0, 90), y1 + rng.uniform(0, 90)
+            x1, y1 = rng.uniform(-40, 170), rng.uniform(-40, 100); x2, y2 = x1 + rng.uniform(0, 90), y1 + rng.uniform(0, 90)
             heat.update([DetectionBox(x1, y1, x2, y2, 0.5, 0)])
-            for row in range(12):
-                for column in range(20):
-                    plain[row][column] += x1 < 8 * column + 8 and x2 > 8 * column and y1 < 8 * row + 8 and y2 > 8 * row
+            for r in range(12):
+                for c in range(20): plain[r][c] += x1 < 8 * c + 8 and x2 > 8 * c and y1 < 8 * r + 8 and y2 > 8 * r
         self.assertEqual(heat.grid, plain)
 
     def test_a_spot_at_the_feet(self) -> None:
-        heat = Heatmap(size=(40, 40), cell=10, radius=5, anchor="bottom")
-        heat.update([DetectionBox(10, 0, 20, 25, 0.9, 0)])
+        heat = Heatmap(size=(40, 40), cell=10, radius=5, anchor="bottom"); heat.update([DetectionBox(10, 0, 20, 25, 0.9, 0)])
         self.assertEqual(heat.grid, [[0] * 4, [0] * 4, [0, 1, 0, 0], [0] * 4])
 
     def test_old_visits_fade(self) -> None:
         heat = Heatmap(size=(20, 10), cell=10, decay=0.5)
-        heat.update([DetectionBox(0, 0, 10, 10, 0.9, 0)])
-        heat.update([DetectionBox(10, 0, 20, 10, 0.9, 0)])
+        heat.update([DetectionBox(0, 0, 10, 10, 0.9, 0)]); heat.update([DetectionBox(10, 0, 20, 10, 0.9, 0)])
         self.assertEqual(heat.grid, [[0.5, 1.0]])
         for _ in range(1000): heat.update([DetectionBox(0, 0, 10, 10, 0.9, 0)])  # The weight would not fit a float.
-        self.assertAlmostEqual(heat.grid[0][0], 2.0)
-        self.assertEqual(heat.grid[0][1], 0.0)
+        self.assertAlmostEqual(heat.grid[0][0], 2.0); self.assertEqual(heat.grid[0][1], 0.0)
 
     def test_boxes_alone_do_not_say_the_size(self) -> None:
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass size="): Heatmap().update([])
@@ -515,14 +477,15 @@ class TestObjectBlurrer(unittest.TestCase):
         self.assertEqual((bad_color._frame, bad_color._held), (0, {}))
 
     def test_the_image_must_be_there_and_fit(self) -> None:
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass it as the second"): ObjectBlurrer().apply([box(5, 5)])
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "wrong places"): ObjectBlurrer().apply(result([], size=(50, 50)), self.image)
+        _helpers.assert_raises_regex_all(self, folo.FoloInvalidConfigError, (
+            (lambda: ObjectBlurrer().apply([box(5, 5)]), "pass it as the second"),
+            (lambda: ObjectBlurrer().apply(result([], size=(50, 50)), self.image), "wrong places"),
+        ))
         with self.assertRaisesRegex(ValueError, "has no image"): ObjectBlurrer().apply(result([]))
 
     @unittest.skipIf(np is None, "NumPy is not installed")
     def test_opencv_frames_come_out_as_rgb(self) -> None:
-        frame = np.zeros((100, 100, 3), np.uint8)
-        frame[..., 0] = 255  # Blue in OpenCV's order.
+        frame = np.zeros((100, 100, 3), np.uint8); frame[..., 0] = 255  # Blue in OpenCV's order.
         for out in (ObjectBlurrer().apply(result([], image=frame, bgr=True)), ObjectBlurrer().apply([], frame, bgr=True)):
             self.assertEqual(out.getpixel((5, 5)), (0, 0, 255))
 

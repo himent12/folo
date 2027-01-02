@@ -37,35 +37,28 @@ _dumps = _helpers.json_bytes
 class TestPredictionDecoding(unittest.TestCase):
     def test_struct_formats_match_the_ctypes_layouts(self) -> None:
         self.assertEqual(ctypes.sizeof(CFoloPrediction), 64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.sizeof(CFoloPrediction))
-        self.assertEqual((_decode.DETECTION.size, _decode.TRACK.size), (ctypes.sizeof(CFoloDetection), ctypes.sizeof(CFoloTrackedDetection)))
+        _helpers.assert_struct_sizes(self, (_decode.DETECTION, CFoloDetection), (_decode.TRACK, CFoloTrackedDetection))
         det = CFoloDetection(1.0, 2.0, 3.0, 4.0, 0.5, 2**32 - 1)
-        self.assertEqual(_decode.DETECTION.unpack(bytes(det)), (1.0, 2.0, 3.0, 4.0, 0.5, 2**32 - 1))
         fields = dict(track_id=2**40, age=3, hits=4, class_id=5, score=0.5, x1=1.0, y1=2.0, x2=3.0, y2=4.0)
-        self.assertEqual(_decode.TRACK.unpack(bytes(CFoloTrackedDetection(**fields))), tuple(fields.values()))
         text, dets = b"{}", (CFoloDetection * 1)(det)
-        native = CFoloPrediction(7, 8, dets, 1, CFoloTiming(1.0, 2.0, 3.0, 4.0), text)
-        got = _decode.PREDICTION.unpack_from(native)
-        self.assertEqual((got[:2], got[2], got[3:8]), ((7, 8), ctypes.addressof(dets), (1, 1.0, 2.0, 3.0, 4.0)))
-        self.assertEqual(ctypes.string_at(got[8]), text)
+        got = _decode.PREDICTION.unpack_from(CFoloPrediction(7, 8, dets, 1, CFoloTiming(1.0, 2.0, 3.0, 4.0), text))
+        self.assertEqual((_decode.DETECTION.unpack(bytes(det)), _decode.TRACK.unpack(bytes(CFoloTrackedDetection(**fields))),
+                          got[:2], got[2], got[3:8], ctypes.string_at(got[8])),
+                         ((1.0, 2.0, 3.0, 4.0, 0.5, 2**32 - 1), tuple(fields.values()), (7, 8), ctypes.addressof(dets), (1, 1.0, 2.0, 3.0, 4.0), text))
 
     def test_result_matches_the_report_with_and_without_the_short_parse(self) -> None:
         report = _report()
         # Orders in which the metadata cannot be split off: `timing` last, and `device` ahead of the boxes.
-        timing_last, device_first = dict(sorted(report.items())), {"device": report["device"], **report}
-        spaced = json.dumps(report).encode()
+        timing_last, device_first, spaced = dict(sorted(report.items())), {"device": report["device"], **report}, json.dumps(report).encode()
+        want_boxes = tuple(folo.DetectionBox(*b[:5], b[5], w["name"]) for b, w in zip(BOXES, report["boxes"]))
         for text in (_dumps(report), _dumps(timing_last), _dumps(device_first), spaced):
             res = _decode_native(text)
-            self.assertEqual((res.width, res.height, res.device, res.precision, res.iou_rank_blend), (64, 48, "gpu:0", "f32", 0.5))
-            self.assertEqual(res.effective, folo.EffectiveInference.from_dict(EFFECTIVE))
-            self.assertEqual(res.timing, folo.Timing(1.0, 2.0, 0.5, 3.5))
-            self.assertEqual(res.boxes, tuple(folo.DetectionBox(*b[:5], b[5], w["name"]) for b, w in zip(BOXES, report["boxes"])))
-            self.assertEqual(res.raw_json, report)
-            self.assertEqual(res.class_names, CLASSES)
-        self.assertEqual(vars(res.boxes[0]), vars(folo.DetectionBox(*BOXES[0], CLASSES[1])))
+            self.assertEqual((res.width, res.height, res.device, res.precision, res.iou_rank_blend, res.effective, res.timing, res.boxes, res.raw_json, res.class_names),
+                             (64, 48, "gpu:0", "f32", 0.5, folo.EffectiveInference.from_dict(EFFECTIVE), folo.Timing(1.0, 2.0, 0.5, 3.5), want_boxes, report, CLASSES))
+        self.assertEqual((vars(res.boxes[0]), _decode_native(_dumps(_report(iou_rank_blend=None))).iou_rank_blend, _decode_native(_dumps(_report(device="cpu"))).device),
+                         (vars(folo.DetectionBox(*BOXES[0], CLASSES[1])), None, "cpu"))
         # Frames of one loop share their metadata, and a changed setting is never served from it.
         self.assertIs(_decode_native(_dumps(report)).effective, _decode_native(_dumps(_report([])), []).effective)
-        self.assertIsNone(_decode_native(_dumps(_report(iou_rank_blend=None))).iou_rank_blend)
-        self.assertEqual(_decode_native(_dumps(_report(device="cpu"))).device, "cpu")
         for text in (None, b"{}"):
             bare = _decode_native(text, BOXES[:2])
             self.assertEqual((bare.device, [b.class_name for b in bare], bare.raw_json), ("", [CLASSES[1], ""], {}))
@@ -75,17 +68,13 @@ class TestPredictionDecoding(unittest.TestCase):
         text, report = _dumps(_report()), _report()
         fresh = lambda: _decode_native(text)
         res = fresh()
-        self.assertNotIn("raw_json", vars(res))
-        self.assertIs(res.raw_json, res.raw_json)
-        self.assertNotIn("_raw_json", vars(res))
-        self.assertEqual(fresh(), fresh())
-        self.assertNotEqual(fresh(), _decode_native(_dumps(_report(image="b.png"))))
+        self.assertNotIn("raw_json", vars(res)); self.assertIs(res.raw_json, res.raw_json); self.assertNotIn("_raw_json", vars(res))
         built = folo.PredictionResult(**{f.name: getattr(res, f.name) for f in dataclasses.fields(res)})
-        self.assertEqual((built, built.raw_json, repr(built)), (fresh(), report, repr(fresh())))
+        self.assertEqual((fresh(), built, built.raw_json, repr(built), dataclasses.asdict(fresh())["raw_json"], dataclasses.replace(fresh(), width=5).width),
+                         (fresh(), fresh(), report, repr(fresh()), report, 5))
+        self.assertNotEqual(fresh(), _decode_native(_dumps(_report(image="b.png"))))
         for clone in (copy.copy, copy.deepcopy, lambda r: pickle.loads(pickle.dumps(r)), dataclasses.replace):
             self.assertEqual((clone(fresh()), clone(fresh()).raw_json), (res, report))
-        self.assertEqual(dataclasses.asdict(fresh())["raw_json"], report)
-        self.assertEqual(dataclasses.replace(fresh(), width=5).width, 5)
         with self.assertRaises(dataclasses.FrozenInstanceError): fresh().raw_json = {}  # type: ignore[misc]
         with self.assertRaisesRegex(AttributeError, "'PredictionResult' object has no attribute 'nope'"): fresh().nope
         with self.assertRaises(AttributeError): object.__new__(folo.PredictionResult).raw_json

@@ -135,8 +135,7 @@ def fuse_jsonl_records(
 
 def fuse_jsonl_files(inputs: Sequence[Path], output: Path, **kwargs: Any) -> dict[str, Any]:
     t0 = time.monotonic()
-    if not inputs:
-        raise ValueError("--inputs requires at least one prediction JSONL file")
+    if not inputs: raise ValueError("--inputs requires at least one prediction JSONL file")
     fused_records, summary = fuse_jsonl_records([load_jsonl_predictions(p) for p in inputs], **kwargs)
     write_jsonl_atomic(output, fused_records)
     summary["output"], summary["elapsed_seconds"] = str(output), round(time.monotonic() - t0, 4)

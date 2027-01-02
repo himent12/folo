@@ -1,23 +1,23 @@
 """Box/score swap between folo-s (teacher) and folo-n v3 (student) on val2017 dumps."""
 
-import os
-import sys
+import os, sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
 
-sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[1] / "fusion") if str(p) not in sys.path]
+_ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(p) for p in (_ROOT, _ROOT / "fusion") if str(p) not in sys.path]
 from _common import chunks, fmt_ap_line  # noqa: E402
 import coco  # noqa: E402
 from dump import Dump  # noqa: E402
 from post import postprocess  # noqa: E402
 
-S = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FOLO_STUDENT_DUMP", "runs-bench/dumps/folo-n-val")
-T = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("FOLO_TEACHER_DUMP", "runs-bench/dumps/folo-s-val")
-GT = sys.argv[3] if len(sys.argv) > 3 else os.environ.get("FOLO_COCO_VAL_GT", "datasets/coco/annotations/instances_val2017.json")
-CFG, KEYS = {}, ("s", "t", "sT", "sH", "tS")
-_s = _t = None
+S, T, GT = (sys.argv[i] if len(sys.argv) > i else os.environ.get(env, default) for i, env, default in (
+    (1, "FOLO_STUDENT_DUMP", "runs-bench/dumps/folo-n-val"), (2, "FOLO_TEACHER_DUMP", "runs-bench/dumps/folo-s-val"),
+    (3, "FOLO_COCO_VAL_GT", "datasets/coco/annotations/instances_val2017.json"),
+))
+CFG, KEYS, _s, _t = {}, ("s", "t", "sT", "sH", "tS"), None, None
 
 
 def clone(im):

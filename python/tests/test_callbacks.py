@@ -78,63 +78,46 @@ def feed(callbacks: List[TrainCallback], *records: Dict[str, Any], run: Optional
 
 class TestOrder(unittest.TestCase):
     def test_every_call_in_order(self) -> None:
-        log: List[Any] = []
-        run = TrainRun()
+        log: List[Any] = []; run = TrainRun()
         followers = feed([Diary("a.", log), Diary("b.", log)], {"event": "log", "message": "hi"}, started(), step(1), epoch(1, 0.3), run=run)
-        self.assertEqual(log, [
-            ("a.start", 3, 2), ("b.start", 3, 2), ("a.step", 1), ("b.step", 1), ("a.val", 0.3), ("a.epoch", 1, 1), ("b.val", 0.3), ("b.epoch", 1, 1),
-        ])
+        self.assertEqual(log, [("a.start", 3, 2), ("b.start", 3, 2), ("a.step", 1), ("b.step", 1), ("a.val", 0.3), ("a.epoch", 1, 1), ("b.val", 0.3), ("b.epoch", 1, 1)])
         for record in (epoch(2, 0.4), epoch(3, 0.4)): followers.handle(record)
         self.assertEqual((run.best.epoch if run.best else None, run.status, run.result), (2, "running", None))
-        del log[:]
-        followers.finish(outcome())
+        del log[:]; followers.finish(outcome())
         self.assertEqual((log, run.status), ([("a.end", "completed"), ("b.end", "completed")], "completed"))
 
     def test_what_a_step_and_an_epoch_hold(self) -> None:
-        run = TrainRun()
-        feed([TrainCallback()], started(), step(2), epoch(1), run=run)
-        last, first = run.last_step, run.history[0]
-        assert last is not None
-        self.assertEqual((last.epoch, last.step, last.lr, last.images_per_second, last.eta_s), (1, 2, 0.005, 9.0, 4.0))
+        run = TrainRun(); feed([TrainCallback()], started(), step(2), epoch(1), run=run)
+        last, first = run.last_step, run.history[0]; assert last is not None
+        self.assertEqual((last.epoch, last.step, last.lr, last.images_per_second, last.eta_s, first.train_loss["total"], first.duration_s, first.scalars(), TrainEpoch.from_dict(epoch(1)).scalars()),
+                         (1, 2, 0.005, 9.0, 4.0, 9.0, 2.5, {**SCALARS, "lr": 0.005}, SCALARS))
         self.assertNotEqual(last.loss["cls"], last.loss["cls"], "a loss that is no number")
-        self.assertEqual((first.train_loss["total"], first.duration_s, first.scalars()), (9.0, 2.5, {**SCALARS, "lr": 0.005}))
-        self.assertEqual(TrainEpoch.from_dict(epoch(1)).scalars(), SCALARS)
 
     def test_an_epoch_without_accuracy_is_never_the_best(self) -> None:
-        run = TrainRun()
-        followers = feed([Diary()], started(), epoch(1, None), run=run)
-        self.assertIsNone(run.best)
+        run = TrainRun(); followers = feed([Diary()], started(), epoch(1, None), run=run); self.assertIsNone(run.best)
         for number, score in ((2, 0.1), (3, None), (4, 0.3)): followers.handle(epoch(number, score))
         self.assertIs(run.best, run.history[3])
 
     def test_the_learning_rate_is_from_the_same_epoch(self) -> None:
-        run = TrainRun()
-        feed([Diary()], started(), epoch(1), step(4, epoch=2), epoch(2), epoch(3), run=run)
-        self.assertEqual([e.lr for e in run.history], [None, 0.0025, None])
-        self.assertNotIn("lr", run.history[2].scalars())
+        run = TrainRun(); feed([Diary()], started(), epoch(1), step(4, epoch=2), epoch(2), epoch(3), run=run)
+        self.assertEqual([e.lr for e in run.history], [None, 0.0025, None]); self.assertNotIn("lr", run.history[2].scalars())
 
     def test_an_exception_ends_those_that_have_started(self) -> None:
         for fails, ended in (("start", ["a.end"]), ("epoch", ["a.end", "b.end"])):
-            log: List[Any] = []
-            followers = feed([Diary("a.", log), Diary("b.", log, fails)])
+            log: List[Any] = []; followers = feed([Diary("a.", log), Diary("b.", log, fails)])
             with self.subTest(fails):
                 with self.assertRaises(KeyError) as caught:
                     for record in (started(), epoch(1)): followers.handle(record)
                 followers.fail(caught.exception)
-                self.assertEqual([entry for entry in log if "end" in entry[0]], [(name, "failed") for name in ended])
-                self.assertIs(followers.run.error, caught.exception)
-        followers = feed([Diary()], started())
-        followers.fail(KeyboardInterrupt())
+                self.assertEqual(([e for e in log if "end" in e[0]], followers.run.error), ([(n, "failed") for n in ended], caught.exception))
+        followers = feed([Diary()], started()); followers.fail(KeyboardInterrupt())
         self.assertEqual(followers.callbacks[0].log[-1], ("end", "stopped"))  # type: ignore[attr-defined]
 
     def test_a_run_that_never_started_ends_nothing(self) -> None:
-        diary = Diary()
-        feed([diary], {"event": "log"}).fail(folo.FoloCliError("no dataset", exit_code=2))
-        self.assertEqual(diary.log, [])
+        diary = Diary(); feed([diary], {"event": "log"}).fail(folo.FoloCliError("no dataset", exit_code=2)); self.assertEqual(diary.log, [])
 
     def test_all_are_ended_when_one_fails_at_the_end(self) -> None:
-        log: List[Any] = []
-        callbacks: List[TrainCallback] = [Diary("a.", log, "end"), Diary("b.", log)]
+        log: List[Any] = []; callbacks: List[TrainCallback] = [Diary("a.", log, "end"), Diary("b.", log)]
         with self.assertRaisesRegex(KeyError, "a.end"): feed(callbacks, started()).finish(outcome())
         self.assertEqual(log[-1], ("b.end", "completed"))
         with self.assertWarnsRegex(RuntimeWarning, "failed at the end of the run: KeyError"): feed(callbacks, started()).fail(OSError())
@@ -142,17 +125,14 @@ class TestOrder(unittest.TestCase):
     def test_an_interrupt_at_the_end_does_not_skip_the_others(self) -> None:
         class Interrupted(TrainCallback):
             def on_train_end(self, run: TrainRun) -> None: raise KeyboardInterrupt
-
         diary = Diary()
         with self.assertRaises(KeyboardInterrupt): feed([Interrupted(), diary], started()).finish(outcome())
-        # A program may catch the error of the first one and go on, but not the interrupt.
         with self.assertRaises(KeyboardInterrupt): feed([Diary(fails="end"), Interrupted()], started()).finish(outcome())
         with self.assertWarnsRegex(RuntimeWarning, "KeyboardInterrupt"): feed([Interrupted(), diary], started()).fail(OSError())
         self.assertEqual([entry for entry in diary.log if entry[0] == "end"], [("end", "completed"), ("end", "failed")])
 
     def test_wrong_callbacks_are_refused(self) -> None:
-        for wrong, why in ((Diary, r"make an object of it with \(\)"), (print, "derive its class")):
-            with self.assertRaisesRegex(folo.FoloInvalidConfigError, why): _Followers([wrong], TrainRun())  # type: ignore[list-item]
+        _helpers.assert_raises_regex_all(self, folo.FoloInvalidConfigError, ((lambda: _Followers([Diary], TrainRun()), r"make an object of it with \(\)"), (lambda: _Followers([print], TrainRun()), "derive its class")))  # type: ignore[list-item]
 
 
 _PROGRAM = f'''
@@ -214,23 +194,17 @@ class TestTraining(unittest.TestCase):
             self.assertEqual(sorted(_CHOICES[name]), sorted(text for value in args[name] for text in (value["value"], *value["aliases"])), name)
 
     def test_a_resumed_run_shows_no_device_that_it_does_not_use(self) -> None:
-        diaries = [Diary(), Diary(), Diary()]
         runs: List[TrainRun] = []
-        for diary in diaries: diary.on_train_end = runs.append  # type: ignore[method-assign]
-        self.model.train(resume="last.folo", callbacks=[diaries[0]], verbose=False)
-        self.model.train(resume="last.folo", device="gpu:1", callbacks=[diaries[1]], verbose=False)
-        self.model.train("data.yaml", callbacks=[diaries[2]], verbose=False)
+        for args, kw in (((), {"resume": "last.folo"}), ((), {"resume": "last.folo", "device": "gpu:1"}), (("data.yaml",), {})):
+            diary = Diary(); diary.on_train_end = runs.append  # type: ignore[method-assign]
+            self.model.train(*args, callbacks=[diary], verbose=False, **kw)  # type: ignore[arg-type]
         self.assertEqual([run.settings for run in runs], [{}, {"device": "gpu:1"}, {"device": "cpu"}])
 
     def test_a_resumed_run_names_its_model_from_the_folder_too(self) -> None:
-        run = self.tmp / "run"
-        (run / "weights").mkdir(parents=True)
-        _helpers.write_folo_header(run / "weights" / "last.folo", arch="folo-s")
-        runs: List[TrainRun] = []
-        diary = Diary()
-        diary.on_train_end = runs.append  # type: ignore[method-assign]
+        run = self.tmp / "run"; (run / "weights").mkdir(parents=True); _helpers.write_folo_header(run / "weights" / "last.folo", arch="folo-s")
+        runs: List[TrainRun] = []; diary = Diary(); diary.on_train_end = runs.append  # type: ignore[method-assign]
         for resume in (run, run / "weights" / "last.folo", self.tmp / "missing"): self.model.train(resume=resume, callbacks=[diary], verbose=False)
-        self.assertEqual([run.model for run in runs], ["folo-s", "folo-s", ""])
+        self.assertEqual([r.model for r in runs], ["folo-s", "folo-s", ""])
 
     def test_a_failed_run_ends_them_and_raises_its_error(self) -> None:
         diary = Diary(fails="end")
@@ -303,17 +277,14 @@ class TestLoggers(Packages):
             with mock.patch.dict(sys.modules, {name: types.ModuleType(name)}), self.assertRaisesRegex(folo.FoloMissingToolError, name): make()
 
     def test_wandb(self) -> None:
-        wandb, run = self.wandb()
-        logger = WandbCallback("shapes", config={"note": "x"}, upload_weights=True, mode="offline")
+        wandb, run = self.wandb(); logger = WandbCallback("shapes", config={"note": "x"}, upload_weights=True, mode="offline")
         wandb.init.assert_not_called()
         feed([logger], started(), step(1), epoch(1), epoch(2, train_loss={"box": None})).finish(outcome(weights=Path("best.folo")))
         wandb.init.assert_called_once_with(project="shapes", name="exp", mode="offline", config={"model": "folo-n", "epochs": 3, "lr0": 0.01, "note": "x"})
         self.assertEqual((run.define_metric.call_args_list[-1], run.log.call_args_list[0]), (mock.call("lr", step_metric="epoch"), mock.call({"epoch": 1, **SCALARS, "lr": 0.01})))
         self.assertNotIn("train/box_loss", run.log.call_args_list[1].args[0])  # Not a number.
-        wandb.Artifact.return_value.add_file.assert_called_once_with("best.folo")
-        run.finish.assert_called_once_with(exit_code=0)
-        feed([WandbCallback()], started()).fail(OSError())
-        self.assertEqual(run.finish.call_args, mock.call(exit_code=1))
+        wandb.Artifact.return_value.add_file.assert_called_once_with("best.folo"); run.finish.assert_called_once_with(exit_code=0)
+        feed([WandbCallback()], started()).fail(OSError()); self.assertEqual(run.finish.call_args, mock.call(exit_code=1))
 
     def test_wandb_uses_a_run_that_is_active(self) -> None:
         wandb, run = self.wandb(active=True)
@@ -410,10 +381,8 @@ class TestLoggers(Packages):
         for ending in (run.finish, task.mark_failed, mlflow.end_run): ending.side_effect = OSError("gone")  # The first error counts.
         for make in (WandbCallback, ClearmlCallback, MlflowCallback):
             with self.assertRaisesRegex(OSError, "full"): feed([make()], started())
-        run.finish.assert_called_once_with(exit_code=1)
-        task.mark_failed.assert_called_once_with(force=True)
-        task.close.assert_called_once_with()  # Although it could not be marked.
-        mlflow.end_run.assert_called_once_with("FAILED")
+        run.finish.assert_called_once_with(exit_code=1); task.mark_failed.assert_called_once_with(force=True)
+        task.close.assert_called_once_with(); mlflow.end_run.assert_called_once_with("FAILED")
 
     def test_a_run_of_the_user_stays_open_when_it_cannot_be_set_up(self) -> None:
         (_, run), (_, task) = self.wandb(active=True), self.clearml(active=True)
@@ -422,12 +391,9 @@ class TestLoggers(Packages):
             with self.assertRaisesRegex(OSError, "full"): feed([make()], started())
         self.assertEqual((run.finish.call_count, task.mark_failed.call_count, task.close.call_count), (0, 0, 0))
 
-
 class TestTaskRuns(Packages):
     """Runs of segmentation and pose models: every logger gets the numbers of the masks or keypoints next to those of the boxes."""
-
-    def setUp(self) -> None:
-        self.tmp = _helpers.temp_dir(self, "task-runs")
+    def setUp(self) -> None: self.tmp = _helpers.temp_dir(self, "task-runs")
 
     def each(self) -> List[Tuple[Dict[str, Any], Dict[str, float]]]:
         """The first epoch of a run of each task, and every number of it: first the losses, then the accuracy."""
@@ -437,14 +403,11 @@ class TestTaskRuns(Packages):
 
     def test_the_numbers_of_an_epoch(self) -> None:
         for record, scalars in self.each():
-            run, metrics = TrainRun(), []
-            diary = Diary()
-            diary.on_val_end = lambda run, own: metrics.append(own)  # type: ignore[method-assign]
+            run, metrics, diary = TrainRun(), [], Diary(); diary.on_val_end = lambda run, own: metrics.append(own)  # type: ignore[method-assign]
             feed([diary], {**started(), "steps_per_epoch": None}, record, run=run)
-            self.assertEqual((run.history[0].scalars(), run.last_step, run.history[0].train_loss["total"]), (scalars, None, 9.0))
             own = folo.TaskMetrics(0.375, 0.125, 0.625, (0.375, 0.0))
-            self.assertEqual((metrics[0].masks, metrics[0].keypoints), (own, None) if "masks" in record["val"] else (None, own))
-            self.assertEqual((metrics[0].map50_95, metrics[0].fitness), (0.5, 0.125))
+            self.assertEqual((run.history[0].scalars(), run.last_step, run.history[0].train_loss["total"], metrics[0].masks, metrics[0].keypoints, metrics[0].map50_95, metrics[0].fitness),
+                             (scalars, None, 9.0, *((own, None) if "masks" in record["val"] else (None, own)), 0.5, 0.125))
             record["train_loss"]["aux"] = 0.5  # Only models on a v2 detector have it.
             self.assertEqual(TrainEpoch.from_dict(record).scalars(), {**scalars, "train/aux_loss": 0.5})
 
@@ -456,76 +419,53 @@ class TestTaskRuns(Packages):
 
     def test_loggers_receive_task_scalars(self) -> None:
         for record, scalars in self.each():
-            _, run = self.wandb()
-            feed([WandbCallback()], started(), record).finish(outcome())
-            run.log.assert_called_once_with({"epoch": 1, **scalars})
-
-            mlflow = self.mlflow()
-            feed([MlflowCallback()], started(), record).finish(outcome())
-            sent = mlflow.log_metrics.call_args.args[0]
+            _, run = self.wandb(); feed([WandbCallback()], started(), record).finish(outcome()); run.log.assert_called_once_with({"epoch": 1, **scalars})
+            mlflow = self.mlflow(); feed([MlflowCallback()], started(), record).finish(outcome()); sent = mlflow.log_metrics.call_args.args[0]
             self.assertEqual(sent, {name.translate({40: None, 41: None}): value for name, value in scalars.items()})
             self.assertIn("metrics/mAP50-95M" if "masks" in record["val"] else "metrics/mAP50-95P", sent)
             for name in sent: self.assertRegex(name, r"^[/\w.\- ]*$")  # The rule of MLflow.
-
-            _, task = self.clearml()
-            feed([ClearmlCallback()], started(), record).finish(outcome())
-            points = [tuple(c.kwargs.values()) for c in task.get_logger().report_scalar.call_args_list]
-            self.assertEqual(points, [(*name.split("/"), value, 1) for name, value in scalars.items()])
-
-            path = self.tmp / "run.csv"
-            feed([CsvCallback(path)], started(), record, {**record, "epoch": 2})
-            rows = [line.split(",") for line in path.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(rows, [["epoch", "time", *scalars], ["1", "2.5", *map(str, scalars.values())], ["2", "5.0", *map(str, scalars.values())]])
+            _, task = self.clearml(); feed([ClearmlCallback()], started(), record).finish(outcome())
+            self.assertEqual([tuple(c.kwargs.values()) for c in task.get_logger().report_scalar.call_args_list], [(*n.split("/"), v, 1) for n, v in scalars.items()])
+            path = self.tmp / "run.csv"; feed([CsvCallback(path)], started(), record, {**record, "epoch": 2})
+            self.assertEqual([line.split(",") for line in path.read_text(encoding="utf-8").splitlines()],
+                             [["epoch", "time", *scalars], ["1", "2.5", *map(str, scalars.values())], ["2", "5.0", *map(str, scalars.values())]])
 
     def test_the_settings_name_the_task(self) -> None:
-        cli = _helpers.write_program(self.tmp / "folo", _PROGRAM)
-        _helpers.write_folo_header(self.tmp / "best.folo")
+        cli = _helpers.write_program(self.tmp / "folo", _PROGRAM); _helpers.write_folo_header(self.tmp / "best.folo")
         for weights, options, want in (("segment", {}, "segment"), ("pose", {}, "pose"), (None, {"task": "pose"}, "pose"), (None, {}, None), (None, {"task": "http://10.0.0.1/key"}, None)):
             with self.subTest(weights, **options):
-                diary, runs = Diary(), []
-                diary.on_train_end = runs.append  # type: ignore[method-assign]
+                diary, runs = Diary(), []; diary.on_train_end = runs.append  # type: ignore[method-assign]
                 source = "folo2-n" if weights is None else _helpers.write_folo_header(self.tmp / f"{weights}.folo", task=weights)
                 folo.Folo(source, pretrained=weights is not None, device="cpu", cli=cli).train("data.yaml", callbacks=[diary], verbose=False, **options)  # type: ignore[arg-type]
                 self.assertEqual(runs[0].settings.get("task"), want)
 
-
 class TestCsv(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = _helpers.temp_dir(self, "csv")
-        self.path = self.tmp / "logs" / "run.csv"
-
+    def setUp(self) -> None: self.tmp = _helpers.temp_dir(self, "csv"); self.path = self.tmp / "logs" / "run.csv"
     def rows(self) -> List[List[str]]: return [line.split(",") for line in self.path.read_text(encoding="utf-8").splitlines()]
 
     def test_one_row_per_epoch(self) -> None:
         followers = feed([CsvCallback(self.path)], started(), step(1), epoch(1))
         self.assertEqual(self.rows(), [["epoch", "time", *SCALARS, "lr"], ["1", "2.5", *map(str, SCALARS.values()), "0.01"]])
-        followers.handle(epoch(2, train_loss={"box": None, "cls": 1, "dfl": 1}))
-        followers.finish(outcome())
-        self.assertEqual((self.rows()[2][:3], len(self.rows())), (["2", "5.0", "nan"], 3))
-        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["run.csv"])
+        followers.handle(epoch(2, train_loss={"box": None, "cls": 1, "dfl": 1})); followers.finish(outcome())
+        self.assertEqual((self.rows()[2][:3], len(self.rows()), [p.name for p in self.path.parent.iterdir()]), (["2", "5.0", "nan"], 3, ["run.csv"]))
 
     def test_the_epoch_that_another_callback_stops_at_is_not_missing(self) -> None:
-        stop, logger = Diary(fails="epoch"), CsvCallback(self.path)
-        followers = feed([stop, logger], started())
+        followers = feed([Diary(fails="epoch"), CsvCallback(self.path)], started())
         with self.assertRaises(KeyError) as caught: followers.handle(epoch(1))
-        followers.fail(caught.exception)
-        self.assertEqual([row[0] for row in self.rows()], ["epoch", "1"])
+        followers.fail(caught.exception); self.assertEqual([row[0] for row in self.rows()], ["epoch", "1"])
 
     def test_a_new_run_starts_over_and_a_resumed_one_goes_on(self) -> None:
         feed([CsvCallback(self.path)], started(), *(epoch(n) for n in (1, 2, 3)))
         with open(self.path, "a", encoding="utf-8") as file: file.write("4,x")  # Cut off.
         feed([CsvCallback(self.path)], started(), epoch(3, 0.9), epoch(4), run=TrainRun(resumed=True))
         self.assertEqual([(row[0], row[1], row[8]) for row in self.rows()[1:]], [("1", "2.5", "0.25"), ("2", "5.0", "0.25"), ("3", "7.5", "0.9"), ("4", "10.0", "0.25")])
-        feed([CsvCallback(self.path)], started(), epoch(1))
-        self.assertEqual(len(self.rows()), 2)
+        feed([CsvCallback(self.path)], started(), epoch(1)); self.assertEqual(len(self.rows()), 2)
 
     def test_a_locked_file_gets_its_rows_later(self) -> None:
         followers = feed([CsvCallback(self.path)], started(), epoch(1))
-        with mock.patch("folo.callbacks.os.replace", side_effect=PermissionError("open in another program")), self.assertWarns(RuntimeWarning):
-            followers.handle(epoch(2))
+        with mock.patch("folo.callbacks.os.replace", side_effect=PermissionError("open in another program")), self.assertWarns(RuntimeWarning): followers.handle(epoch(2))
         self.assertEqual((len(self.rows()), len(list(self.path.parent.iterdir()))), (2, 1))
-        followers.finish(outcome())
-        self.assertEqual([row[0] for row in self.rows()], ["epoch", "1", "2"])
+        followers.finish(outcome()); self.assertEqual([row[0] for row in self.rows()], ["epoch", "1", "2"])
 
     def test_another_file_is_not_replaced(self) -> None:
         self.path.parent.mkdir()

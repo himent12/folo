@@ -63,36 +63,29 @@ class NearlyEqual(unittest.TestCase):
 
 class TestNativeResults(NearlyEqual):
     def test_struct_formats_match_the_ctypes_layouts(self) -> None:
-        for layout, kind in ((_decode.CLASS_SCORE, CFoloClassScore), (_decode.CLASSIFY_RESULT, CFoloClassifyResult),
-                             (_decode.OBB, CFoloObbDetection), (_decode.OBB_RESULT, CFoloObbResult)):
-            self.assertEqual(layout.size, ctypes.sizeof(kind))
+        _helpers.assert_struct_sizes(self, (_decode.CLASS_SCORE, CFoloClassScore), (_decode.CLASSIFY_RESULT, CFoloClassifyResult),
+                                     (_decode.OBB, CFoloObbDetection), (_decode.OBB_RESULT, CFoloObbResult))
 
     def test_classes(self) -> None:
         result = classified()
-        self.assertEqual((result.width, result.height, result.probs, result.device, result.precision), (40, 30, PROBS, "cpu", "f32"))
-        self.assertEqual(result.top, (folo.ClassScore(2, 0.625, "plane"), folo.ClassScore(1, 0.25, CLASSES[1])))
-        # As a sequence it is its best classes, so that a result is never empty and thus never false.
-        self.assertEqual((len(result), result[0].class_name, [one.class_id for one in result], result[0].score), (2, "plane", [2, 1], 0.625))
-        self.assertEqual((result.boxes, result.class_names, result.timing.total_ms), ((), CLASSES, 3.5))
-        self.assertEqual((result.effective.top_k, result.effective.imgsz, result.effective.classes), (2, 64, None))
         self.assertNotIn("raw_json", vars(result))
-        self.assertEqual(result.raw_json["top"][0]["name"], "plane")
-        self.assertEqual(pickle.loads(pickle.dumps(classified())), result)
+        self.assertEqual((result.width, result.height, result.probs, result.device, result.precision, result.top, len(result), result[0].class_name,
+                          [one.class_id for one in result], result[0].score, result.boxes, result.class_names, result.timing.total_ms,
+                          result.effective.top_k, result.effective.imgsz, result.effective.classes, result.raw_json["top"][0]["name"],
+                          pickle.loads(pickle.dumps(classified()))),
+                         (40, 30, PROBS, "cpu", "f32", (folo.ClassScore(2, 0.625, "plane"), folo.ClassScore(1, 0.25, CLASSES[1])), 2, "plane",
+                          [2, 1], 0.625, (), CLASSES, 3.5, 2, 64, None, "plane", result))
 
     def test_rotated_boxes(self) -> None:
-        result = oriented()
-        first = result[0]
+        result = oriented(); first = result[0]
         self.assertIsInstance(first, folo.DetectionBox)
         self.assertNear(first.xywhr, BOXES[0][:5])
-        self.assertEqual((first.corners, first.xyxy, first.conf, first.class_name), (CORNERS[0], (9.0, 5.0, 31.0, 25.0), 0.875, "ship"))
-        self.assertEqual((first.area, first.track_id, first.xywh), (200.0, None, (20.0, 15.0, 22.0, 20.0)))
-        self.assertEqual([box.class_id for box in result], [0, 2, 0])
-        self.assertEqual((result.effective.classes, result.effective.agnostic_nms, result.effective.top_k), ((0, 2), True, None))
-        self.assertEqual(copy.copy(first), first)
-        self.assertEqual(pickle.loads(pickle.dumps(oriented())), result)
-        self.assertEqual((len(oriented(0)), oriented(0).boxes), (0, ()))
-        # The dataclass itself makes the same box as the decoder, which does not go through it.
-        self.assertEqual(folo.OrientedBox(9.0, 5.0, 31.0, 25.0, 0.875, 0, "ship", cx=20.0, cy=15.0, w=20.0, h=10.0, angle=first.angle, corners=CORNERS[0]), first)
+        self.assertEqual((first.corners, first.xyxy, first.conf, first.class_name, first.area, first.track_id, first.xywh,
+                          [box.class_id for box in result], result.effective.classes, result.effective.agnostic_nms, result.effective.top_k,
+                          copy.copy(first), pickle.loads(pickle.dumps(oriented())), len(oriented(0)), oriented(0).boxes,
+                          folo.OrientedBox(9.0, 5.0, 31.0, 25.0, 0.875, 0, "ship", cx=20.0, cy=15.0, w=20.0, h=10.0, angle=first.angle, corners=CORNERS[0])),
+                         (CORNERS[0], (9.0, 5.0, 31.0, 25.0), 0.875, "ship", 200.0, None, (20.0, 15.0, 22.0, 20.0),
+                          [0, 2, 0], (0, 2), True, None, first, result, 0, (), first))
 
 
 class TestOptions(unittest.TestCase):
@@ -107,34 +100,29 @@ class TestOptions(unittest.TestCase):
         return json.loads(encoded) if encoded is not None else None
 
     def test_options(self) -> None:
-        self.assertIsNone(self.sent(folo.Classifier))
-        self.assertIsNone(self.sent(folo.ObbDetector, bgr=True))
-        self.assertEqual(self.sent(folo.Classifier, top_k=3, imgsz=96, detailed_timing=True), {"top_k": 3, "imgsz": 96, "detailed_timing": True})
-        self.assertEqual(self.sent(folo.ObbDetector, conf=0.0, iou=0.5, max_det=7, imgsz=64, agnostic_nms=True),
-                         {"conf": 0.0, "iou": 0.5, "max_det": 7, "imgsz": 64, "agnostic_nms": True})
+        self.assertEqual((self.sent(folo.Classifier), self.sent(folo.ObbDetector, bgr=True),
+                          self.sent(folo.Classifier, top_k=3, imgsz=96, detailed_timing=True),
+                          self.sent(folo.ObbDetector, conf=0.0, iou=0.5, max_det=7, imgsz=64, agnostic_nms=True)),
+                         (None, None, {"top_k": 3, "imgsz": 96, "detailed_timing": True}, {"conf": 0.0, "iou": 0.5, "max_det": 7, "imgsz": 64, "agnostic_nms": True}))
 
     def test_trimmed_inputs(self) -> None:
         for kind in (folo.Segmenter, folo.PoseEstimator, folo.ObbDetector, folo.SemanticSegmenter, folo.DepthEstimator):
             with self.subTest(kind):
-                self.assertIs((self.sent(kind, rect=True) or {}).get("rect"), True)
-                self.assertNotIn("rect", self.sent(kind, rect=False) or {})
-                for bad in (1, None, "yes"):
-                    with self.assertRaisesRegex(FoloInvalidConfigError, "rect must be a bool"): self.sent(kind, rect=bad)
+                self.assertEqual(((self.sent(kind, rect=True) or {}).get("rect"), "rect" in (self.sent(kind, rect=False) or {})), (True, False))
+                _helpers.assert_raises_regex_all(self, FoloInvalidConfigError, ((lambda b=b: self.sent(kind, rect=b), "rect must be a bool") for b in (1, None, "yes")))
         with self.assertRaises(TypeError): self.sent(folo.Classifier, rect=True)  # It sees the square in the middle.
 
     def test_classes_are_ids_and_names(self) -> None:
         for classes, want in ((0, [0]), ("ship", ["ship"]), ([2, "ship"], [2, "ship"]), ((), []), ({1}, [1]), ((i for i in (1, 0)), [1, 0])):
             with self.subTest(want=want): self.assertEqual(self.sent(folo.ObbDetector, classes=classes), {"classes": want})
-        for bad in (True, 1.5, [None], [1.0], [[0]], [True], object()):
-            with self.subTest(bad=bad), self.assertRaisesRegex(FoloInvalidConfigError, "ids or names of classes"): self.sent(folo.ObbDetector, classes=bad)
+        _helpers.assert_raises_regex_all(self, FoloInvalidConfigError, ((lambda b=b: self.sent(folo.ObbDetector, classes=b), "ids or names of classes") for b in (True, 1.5, [None], [1.0], [[0]], [True], object())))
 
     def test_flags_are_checked_and_settings_are_encoded_once(self) -> None:
-        for kind, bad in ((folo.Classifier, {"detailed_timing": 1}), (folo.ObbDetector, {"agnostic_nms": "yes"}), (folo.ObbDetector, {"conf": math.nan}),
-                          (folo.Classifier, {"top_k": [3]}), (folo.Classifier, {"imgsz": {1}})):
-            with self.subTest(bad):
-                if bad == {"top_k": [3]}: self.assertEqual(self.sent(kind, **bad), bad)  # For the library to refuse.
-                else:
-                    with self.assertRaises(FoloInvalidConfigError): self.sent(kind, **bad)
+        self.assertEqual(self.sent(folo.Classifier, top_k=[3]), {"top_k": [3]})  # For the library to refuse.
+        _helpers.assert_raises_all(self, FoloInvalidConfigError, (
+            lambda: self.sent(folo.Classifier, detailed_timing=1), lambda: self.sent(folo.ObbDetector, agnostic_nms="yes"),
+            lambda: self.sent(folo.ObbDetector, conf=math.nan), lambda: self.sent(folo.Classifier, imgsz={1}),
+        ))
         options: Dict[str, Any] = dict(top_k=4, imgsz=None, detailed_timing=False)
         self.assertIs(_task_options(**options), _task_options(**options))
         # Equal to Python, but not to the library.
@@ -232,13 +220,15 @@ class TestResults(NearlyEqual):
             return [(float(x) * 40, float(y) * 30) for x, y in zip(values[::2], values[1::2])]
 
         # A long box that enters from the left ends where it leaves the image. Half of a square on its corner has a quarter in it.
-        self.assertNear(label(0.0, 15.0, 20.0, 2.0, TURNED), [(7.4, 21.8), (8.6, 20.2), (1.2, 14.65), (0.0, 16.25)])
         r = math.sqrt(50)
-        self.assertNear(label(0.0, 15.0, 20.0, 20.0, math.pi / 4), [(r, 15 + r), (2 * r, 15.0), (r, 15 - r), (0.0, 15.0)], 1e-3)
-        # Upright ones, at one edge, at two, and at all of them.
-        self.assertNear(label(20.0, 30.0, 4.0, 20.0, 0.0), [(22.0, 30.0), (22.0, 20.0), (18.0, 20.0), (18.0, 30.0)])
-        self.assertNear(label(40.0, 30.0, 20.0, 10.0, 0.0), [(40.0, 30.0), (40.0, 25.0), (30.0, 25.0), (30.0, 30.0)])
-        self.assertNear(label(20.0, 15.0, 400.0, 300.0, 0.0), [(40.0, 30.0), (40.0, 0.0), (0.0, 0.0), (0.0, 30.0)])
+        for box, want, tol in (
+            ((0.0, 15.0, 20.0, 2.0, TURNED), [(7.4, 21.8), (8.6, 20.2), (1.2, 14.65), (0.0, 16.25)], 1e-4),
+            ((0.0, 15.0, 20.0, 20.0, math.pi / 4), [(r, 15 + r), (2 * r, 15.0), (r, 15 - r), (0.0, 15.0)], 1e-3),
+            ((20.0, 30.0, 4.0, 20.0, 0.0), [(22.0, 30.0), (22.0, 20.0), (18.0, 20.0), (18.0, 30.0)], 1e-4),
+            ((40.0, 30.0, 20.0, 10.0, 0.0), [(40.0, 30.0), (40.0, 25.0), (30.0, 25.0), (30.0, 30.0)], 1e-4),
+            ((20.0, 15.0, 400.0, 300.0, 0.0), [(40.0, 30.0), (40.0, 0.0), (0.0, 0.0), (0.0, 30.0)], 1e-4),
+        ):
+            self.assertNear(label(*box), want, tol)
         # Boxes that pass by a corner of the image, and one far away: the upright box around the first two reaches into it.
         for outside in ((-2.0, -2.0, 2.0, 16.0, math.pi / 4), (42.0, 32.0, 2.0, 16.0, math.pi / 4), (90.0, 15.0, 4.0, 4.0, 0.0)):
             with self.subTest(outside): self.assertEqual(label(*outside), [])
@@ -384,8 +374,7 @@ class TestRealModels(_helpers.RealTaskTestBase, NearlyEqual):
             self.assertNear(model((cut, side, side), imgsz=96).probs, result.probs, 1e-6)
             left = b"".join(self.rgb[y * self.WIDTH * 3 :][: side * 3] for y in range(side))
             self.assertGreater(max(abs(a - b) for a, b in zip(model((left, side, side), imgsz=96).probs, result.probs)), 1e-5)
-            for bad in ({"top_k": 0}, {"top_k": -1}, {"top_k": [3]}, {"imgsz": 33}, {"bgr": "yes"}):
-                with self.subTest(bad), self.assertRaises(FoloInvalidConfigError): model.predict(self.frame, **bad)
+            _helpers.assert_raises_all(self, FoloInvalidConfigError, (lambda b=b: model.predict(self.frame, **b) for b in ({"top_k": 0}, {"top_k": -1}, {"top_k": [3]}, {"imgsz": 33}, {"bgr": "yes"})))
             with self.assertRaises(FoloInvalidImageError): model.predict((b"12", 1, 1))
         with self.assertRaises(FoloInvalidHandleError): model.predict(self.frame)
 
@@ -408,21 +397,17 @@ class TestRealModels(_helpers.RealTaskTestBase, NearlyEqual):
             self.assertEqual((trimmed.effective.rect, result.effective.rect, len(trimmed) > 3), (True, False, True))
             self.assertNotEqual(trimmed.boxes, result.boxes)
 
-            names = model.classes
-            wanted = result[0].class_id
+            names, wanted = model.classes, result[0].class_id
             only = model.predict(self.frame, classes=names[wanted].upper(), **self.OPTIONS)
-            self.assertEqual(({box.class_id for box in only}, only.effective.classes), ({wanted}, (wanted,)))
-            self.assertEqual(only.boxes, model.predict(self.frame, classes=[wanted], **self.OPTIONS).boxes)
-            self.assertEqual(only.boxes, tuple(box for box in result if box.class_id == wanted))
-            self.assertEqual(model.predict(self.frame, classes=[], **self.OPTIONS).boxes, ())
-            self.assertEqual(model.predict(self.frame, max_det=2, **self.OPTIONS).boxes, result.boxes[:2])
-            self.assertEqual(model.predict(self.frame, conf=1.0).boxes, ())
+            self.assertEqual(({box.class_id for box in only}, only.effective.classes, only.boxes, only.boxes,
+                              model.predict(self.frame, classes=[], **self.OPTIONS).boxes,
+                              model.predict(self.frame, max_det=2, **self.OPTIONS).boxes, model.predict(self.frame, conf=1.0).boxes),
+                             ({wanted}, (wanted,), model.predict(self.frame, classes=[wanted], **self.OPTIONS).boxes,
+                              tuple(box for box in result if box.class_id == wanted), (), result.boxes[:2], ()))
             fewer = model.predict(self.frame, agnostic_nms=True, iou=0.1, **self.OPTIONS)
             self.assertTrue(fewer.effective.agnostic_nms and len(fewer) < len(model.predict(self.frame, iou=0.1, **self.OPTIONS)))
-            for bad in ({"classes": "boat"}, {"classes": 3}, {"conf": 2.0}, {"max_det": 0}, {"iou": "x"}, {"agnostic_nms": 1}):
-                with self.subTest(bad), self.assertRaises(FoloInvalidConfigError): model.predict(self.frame, **bad)
-        for kind, task in ((folo.ObbDetector, "classify"), (folo.Classifier, "obb"), (folo.Detector, "obb"), (folo.Detector, "classify")):
-            with self.subTest(kind, task=task), self.assertRaises(FoloInvalidWeightsError): kind(self.models[task], device="cpu")
+            _helpers.assert_raises_all(self, FoloInvalidConfigError, (lambda b=b: model.predict(self.frame, **b) for b in ({"classes": "boat"}, {"classes": 3}, {"conf": 2.0}, {"max_det": 0}, {"iou": "x"}, {"agnostic_nms": 1})))
+        _helpers.assert_raises_all(self, FoloInvalidWeightsError, (lambda k=k, t=t: k(self.models[t], device="cpu") for k, t in ((folo.ObbDetector, "classify"), (folo.Classifier, "obb"), (folo.Detector, "obb"), (folo.Detector, "classify"))))
 
     def test_folo_runs_both(self) -> None:
         with folo.Folo(self.models["classify"], device="cpu", imgsz=96) as model, folo.Classifier(self.models["classify"], device="cpu") as alone:
