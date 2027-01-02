@@ -235,6 +235,25 @@ impl EnvBase {
         *events |= ev;
     }
     #[inline]
+    pub(crate) fn damage(
+        &mut self,
+        hp: &mut u32,
+        hit_pen: f32,
+        fatal_pen: f32,
+        reward: &mut f32,
+        events: &mut u32,
+        done: &mut DoneFlag,
+    ) {
+        *hp = hp.saturating_sub(1);
+        let (pen, ev) = if *hp == 0 {
+            *done = DoneFlag::Terminated;
+            (fatal_pen, event::COLLISION | event::MISS)
+        } else {
+            (hit_pen, event::COLLISION)
+        };
+        self.award(reward, events, pen, ev);
+    }
+    #[inline]
     pub(crate) fn finish(&mut self, events: u32, mut done: DoneFlag) -> DoneFlag {
         if done == DoneFlag::Running && self.step_count >= self.cfg.max_steps {
             done = DoneFlag::Truncated;

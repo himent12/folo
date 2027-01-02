@@ -119,9 +119,10 @@ fn a_yaml_pointing_into_a_marked_folder_is_refused() {
 #[test]
 fn a_coco_annotation_file_of_a_marked_folder_is_refused() {
     let t = TempDir::new("unfinished-coco");
-    write_small(&t.join("src")).unwrap();
     let out = t.join("coco");
-    folo_data::convert::convert(&open(t.join("src")).unwrap(), &out, Format::Coco).unwrap();
+    let src = t.join("src");
+    write_small(&src).unwrap();
+    folo_data::convert::convert(&open(&src).unwrap(), &out, Format::Coco).unwrap();
     assert!(!out.join(MARKER).exists());
     write(&out.join(MARKER), "");
     assert_unfinished(&out);
@@ -133,9 +134,9 @@ fn a_coco_annotation_file_of_a_marked_folder_is_refused() {
 #[test]
 fn a_coco_file_beside_a_marked_folder_opens() {
     let t = TempDir::new("unfinished-coco-beside");
-    write_small(&t.join("src")).unwrap();
-    let out = t.join("coco");
-    folo_data::convert::convert(&open(t.join("src")).unwrap(), &out, Format::Coco).unwrap();
+    let (src, out) = (t.join("src"), t.join("coco"));
+    write_small(&src).unwrap();
+    folo_data::convert::convert(&open(&src).unwrap(), &out, Format::Coco).unwrap();
     std::fs::rename(out.join("annotations/instances_val.json"), out.join("instances_val.json")).unwrap();
     write(&out.join("partial").join(MARKER), "");
     let json = out.join("partial/../instances_val.json");

@@ -4,9 +4,9 @@
 mod common;
 
 use common::{
-    TempDir, assert_boxes_close, assert_ds, assert_err_uncreated, assert_no_tmp_files, open_yolo_ds,
-    synth_images, try_symlink_file, with_exif_orientation, with_train_box, write, write_png, write_yolo_ds,
-    write_yolo_encoded,
+    TempDir, assert_boxes_close, assert_ds, assert_err_uncreated, assert_no_tmp_files,
+    assert_splits_boxes_close, open_yolo_ds, synth_images, try_symlink_file, with_exif_orientation,
+    with_train_box, write, write_png, write_yolo_ds, write_yolo_encoded,
 };
 use folo_data::{
     AuditOptions, BBox, CocoExportOptions, CocoImageMode, Dataset, FileDataset, Format, Image, ImageFormat,
@@ -17,43 +17,38 @@ use folo_data::{
 use std::path::Path;
 
 fn make_yolo_fixture(root: &Path, tricky: bool) {
-    let (yaml, items) = if tricky {
+    let (yaml, n0, n1, n2, n3, l0) = if tricky {
         (
             "train: images/train\nval: images/val\ntest: images/test\n\
              names:\n  0: \"cat & dog\"\n  1: \"A<B>\"\n  2: \"bird's \\\"nest\\\"\"\n  3: \"unused_class\"\n",
-            [
-                (
-                    "train",
-                    "a&b'c.png",
-                    (40, 20),
-                    [200, 10, 10],
-                    Some("0 0.5 0.5 0.5 0.5\n1 0.25 0.5 0.25 0.5\n"),
-                ),
-                ("train", "sub/Frame.jpg.png", (32, 24), [10, 200, 10], Some("2 0.5 0.5 0.25 0.5\n")),
-                ("train", "#bg scene.png", (16, 16), [10, 10, 200], None),
-                ("val", "A&B'C.png", (20, 30), [100, 100, 10], Some("1 0.5 0.5 0.4 0.4\n")),
-                ("test", "t0.png", (24, 24), [10, 100, 100], Some("2 0.5 0.5 0.5 0.25\n")),
-            ],
+            "a&b'c.png",
+            "sub/Frame.jpg.png",
+            "#bg scene.png",
+            "A&B'C.png",
+            "0 0.5 0.5 0.5 0.5\n1 0.25 0.5 0.25 0.5\n",
         )
     } else {
         (
             "train: images/train\nval: images/val\ntest: images/test\nnames: [cat, dog, bird]\n",
-            [
-                (
-                    "train",
-                    "a/Frame.png",
-                    (40, 20),
-                    [200, 10, 10],
-                    Some("0 0.5 0.5 0.5 0.5\n2 0.25 0.25 0.25 0.5\n"),
-                ),
-                ("train", "b/frame.png", (32, 24), [10, 200, 10], Some("1 0.5 0.5 0.25 0.5\n")),
-                ("train", "bg.png", (16, 16), [10, 10, 200], None),
-                ("val", "v0.png", (20, 30), [100, 100, 10], Some("1 0.5 0.5 0.4 0.4\n")),
-                ("test", "t0.png", (24, 24), [10, 100, 100], Some("2 0.5 0.5 0.5 0.25\n")),
-            ],
+            "a/Frame.png",
+            "b/frame.png",
+            "bg.png",
+            "v0.png",
+            "0 0.5 0.5 0.5 0.5\n2 0.25 0.25 0.25 0.5\n",
         )
     };
-    write_yolo_ds(root, yaml, &items);
+    let l1 = if tricky { "2 0.5 0.5 0.25 0.5\n" } else { "1 0.5 0.5 0.25 0.5\n" };
+    write_yolo_ds(
+        root,
+        yaml,
+        &[
+            ("train", n0, (40, 20), [200, 10, 10], Some(l0)),
+            ("train", n1, (32, 24), [10, 200, 10], Some(l1)),
+            ("train", n2, (16, 16), [10, 10, 200], None),
+            ("val", n3, (20, 30), [100, 100, 10], Some("1 0.5 0.5 0.4 0.4\n")),
+            ("test", "t0.png", (24, 24), [10, 100, 100], Some("2 0.5 0.5 0.5 0.25\n")),
+        ],
+    );
 }
 
 #[test]
@@ -103,12 +98,10 @@ fn export_coco_modes_determinism_validation_decoy_and_symlink() {
         assert!(
             back.report.issues.is_empty() && back.classes == yolo.classes && back.split_sizes() == [3, 1, 1]
         );
+        assert_splits_boxes_close(&yolo, &back, &Split::ALL, 1e-4);
         for split in Split::ALL {
             let (o, b) = (yolo.split(split), back.split(split));
-            for i in 0..o.len() {
-                assert_eq!(o.entries()[i].size, b.entries()[i].size);
-                assert_boxes_close(o.boxes(i), b.boxes(i), 1e-4);
-            }
+            (0..o.len()).for_each(|i| assert_eq!(o.entries()[i].size, b.entries()[i].size));
             let gt = open_coco_ground_truth(&out, split).unwrap();
             assert_eq!(gt.categories, vec![(1, "cat".into()), (2, "dog".into()), (3, "bird".into())]);
             for (idx, im) in gt.images.iter().enumerate() {

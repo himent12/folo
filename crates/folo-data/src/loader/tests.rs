@@ -1,17 +1,12 @@
 use super::*;
-use crate::dataset::{InMemoryDataset, Split};
+use crate::dataset::Split;
 use crate::image::{Image, Sample};
-use crate::test_util::{HookDataset, assert_err_contains, collect_batches, load_batches, strings};
+use crate::test_util::{
+    HookDataset, assert_err_contains, collect_batches, load_batches, mem_ds, pattern_img, solid_sample,
+};
 
 fn tiny_ds(n: usize) -> Arc<dyn Dataset> {
-    let samples = (0..n)
-        .map(|k| Sample {
-            image: Image { width: 32, height: 32, data: vec![(k * 17) as u8; 32 * 32 * 3] },
-            boxes: Vec::new(),
-            weights: None,
-        })
-        .collect();
-    Arc::new(InMemoryDataset { samples, classes: strings(&["obj"]), split: Split::Train })
+    mem_ds((0..n).map(|k| solid_sample(32, 32, [(k * 17) as u8; 3], Vec::new())).collect(), &["obj"])
 }
 
 fn lcfg(
@@ -22,6 +17,10 @@ fn lcfg(
     augment: Option<crate::augment::AugmentConfig>,
 ) -> LoaderConfig {
     LoaderConfig { batch_size, imgsz, workers, seed, augment, ..Default::default() }
+}
+
+fn plain_cfg(batch_size: usize, workers: usize, prefetch_batches: usize) -> LoaderConfig {
+    LoaderConfig { shuffle: false, prefetch_batches, ..lcfg(batch_size, 32, workers, 0, None) }
 }
 
 #[test]
@@ -59,7 +58,6 @@ fn imbalanced_ds() -> Arc<dyn Dataset> {
     use crate::bbox::BBox;
     let samples = (0..36usize)
         .map(|k| {
-            let data = (0..32 * 32 * 3).map(|idx| ((k * 29 + idx * 7) & 0xff) as u8).collect();
             let boxes = match k {
                 0..=24 => vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)],
                 25..=28 => vec![BBox::new(1, 0.4, 0.6, 0.25, 0.25)],
@@ -71,14 +69,14 @@ fn imbalanced_ds() -> Arc<dyn Dataset> {
                 ],
                 _ => Vec::new(),
             };
-            Sample { image: Image { width: 32, height: 32, data }, boxes, weights: None }
+            Sample {
+                image: pattern_img(32, 32, |idx| ((k * 29 + idx * 7) & 0xff) as u8),
+                boxes,
+                weights: None,
+            }
         })
         .collect();
-    Arc::new(InMemoryDataset {
-        samples,
-        classes: ["common", "rare", "ultra"].map(String::from).into(),
-        split: Split::Train,
-    })
+    mem_ds(samples, &["common", "rare", "ultra"])
 }
 
 #[test]
@@ -352,51 +350,25 @@ fn persistent_pool_lsj_multiscale_panic_and_concurrent_epochs_parity() {
             inner_get.get(index)
         },
     });
-    let p_cfg = LoaderConfig {
-        batch_size: 4,
-        imgsz: 32,
-        workers: 4,
-        shuffle: false,
-        augment: None,
-        ..Default::default()
-    };
-    let p_loader = DataLoader::new(bad_ds, p_cfg).unwrap();
-    let res: Vec<bool> = p_loader.epoch(0).map(|b| b.is_ok()).collect();
-    assert_eq!(res, [false, true]);
-    // Second epoch on the same persistent pool still runs cleanly after the caught panic.
-    let res2: Vec<bool> = p_loader.epoch(1).map(|b| b.is_ok()).collect();
-    assert_eq!(res2, [false, true]);
+    let p_loader =
+        DataLoader::new(bad_ds, LoaderConfig { shuffle: false, ..lcfg(4, 32, 4, 0, None) }).unwrap();
+    for epoch in [0, 1] {
+        assert_eq!(p_loader.epoch(epoch).map(|b| b.is_ok()).collect::<Vec<_>>(), [false, true]);
+    }
 }
 
 #[test]
 fn drop_loader_before_live_epoch_iter_never_self_joins() {
     let ds = tiny_ds(32);
     for iter in 0..32u32 {
-        let workers = if iter % 2 == 0 { 4 } else { 8 };
-        let loader = DataLoader::new(
-            ds.clone(),
-            LoaderConfig {
-                batch_size: 4,
-                imgsz: 32,
-                workers,
-                prefetch_batches: 1,
-                shuffle: false,
-                augment: None,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let loader = DataLoader::new(ds.clone(), plain_cfg(4, if iter % 2 == 0 { 4 } else { 8 }, 1)).unwrap();
         let mut epoch_it = loader.epoch(iter);
-        // Drop `DataLoader` while `EpochIter` and the worker pool are actively running.
         drop(loader);
         if iter % 3 == 0 {
-            // Early drop after one batch while workers are still in flight.
             assert!(epoch_it.next().unwrap().is_ok());
             drop(epoch_it);
         } else {
-            // Full drain followed by drop where `EpochIter` holds the last `Arc<Shared>`.
-            let batches: Vec<Batch> = epoch_it.map(Result::unwrap).collect();
-            assert_eq!(batches.len(), 8);
+            assert_eq!(epoch_it.map(Result::unwrap).count(), 8);
         }
     }
 }
@@ -408,31 +380,17 @@ fn unexpected_worker_unwind_shuts_down_gate_without_deadlock() {
     // `total = 64 > window = 2 * (1 + 1) + 4 = 8`, so healthy peer workers park on `gate.wait_cv`
     // while worker 0 unwinds after claiming `pos = 0` (before sending on `tx`).
     let ds = tiny_ds(64);
-    let cfg = LoaderConfig {
-        batch_size: 2,
-        imgsz: 32,
-        workers: 4,
-        prefetch_batches: 1,
-        shuffle: false,
-        augment: None,
-        ..Default::default()
-    };
-    let loader = DataLoader::new(ds.clone(), cfg.clone()).unwrap();
-    let sibling = DataLoader::new(ds, cfg).unwrap();
+    let cfg = plain_cfg(2, 4, 1);
+    let (loader, sibling) =
+        (DataLoader::new(ds.clone(), cfg.clone()).unwrap(), DataLoader::new(ds, cfg).unwrap());
     let t0 = Instant::now();
     loader.inject_worker_panic_at(0);
     // An unrelated loader must neither observe nor consume `loader`'s injected panic.
-    let sibling_batches: Vec<Batch> = sibling.epoch(0).map(Result::unwrap).collect();
-    assert_eq!(sibling_batches.len(), 32);
+    assert_eq!(collect_batches(&sibling, 0).len(), 32);
     let mut it = loader.epoch(0);
-    let first = it.next().expect("iterator must yield an error instead of truncating silently");
-    assert!(first.is_err(), "expected pipeline error after injected worker unwind, got Ok");
+    assert!(it.next().expect("iterator must yield an error instead of truncating silently").is_err());
     assert!(it.next().is_none(), "epoch must end after reporting worker failure");
     drop(it);
     assert!(t0.elapsed() < Duration::from_secs(10), "unexpected unwind took too long / stalled");
-
-    // Because the poisoned pool is discarded instead of returned to `Shared`, the next epoch spawns a
-    // fresh healthy pool and completes normally.
-    let recovered: Vec<Batch> = loader.epoch(1).map(Result::unwrap).collect();
-    assert_eq!(recovered.len(), 32);
+    assert_eq!(collect_batches(&loader, 1).len(), 32);
 }

@@ -1,6 +1,6 @@
 mod common;
 
-use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch, sequence_config};
+use common::sequence::{assert_batches_bit_exact, assert_seq_workers_parity, collect_epoch, sequence_config};
 use common::world::{cont, discrete_episode, discrete_world_ds};
 use folo_data::world::{
     DoneFlag, EpisodeTransitions, FlipActionMap, FrameNormalize, InMemoryEpisode, InMemoryWorldDataset,
@@ -60,16 +60,15 @@ fn deterministic_bit_exact_across_worker_counts() {
             seed: 12345,
             ..sequence_config(4, 3, 2, [24, 16])
         };
-        let ref_batches = load_epoch(ds.clone(), base_cfg.clone(), 2);
+        let workers: Vec<usize> = (1..=16).collect();
+        let ref_batches = assert_seq_workers_parity(
+            ds.clone(),
+            base_cfg,
+            &workers,
+            2,
+            &format!("u8={u8_frames} norm={normalize:?}"),
+        );
         assert!(!ref_batches.is_empty());
-        for workers in 1..=16usize {
-            let got = load_epoch(ds.clone(), SequenceLoaderConfig { workers, ..base_cfg.clone() }, 2);
-            assert_batches_bit_exact(
-                &ref_batches,
-                &got,
-                &format!("u8={u8_frames} norm={normalize:?} workers={workers}"),
-            );
-        }
     }
 }
 
@@ -120,9 +119,7 @@ fn stride_padding_continuous_flip_center_crop_and_drop_last() {
         seed: 7,
         ..sequence_config(3, 3, 2, [16, 16])
     };
-    let b0 = load_epoch(ds.clone(), cfg.clone(), 0);
-    let b4 = load_epoch(ds, SequenceLoaderConfig { workers: 4, ..cfg }, 0);
-    assert_batches_bit_exact(&b0, &b4, "stride=2 padded continuous workers 0 vs 4");
+    let b0 = assert_seq_workers_parity(ds, cfg, &[4], 0, "stride=2 padded continuous");
     assert!(b0.iter().all(|b| b.len() == 3), "drop_last must drop incomplete trailing batch");
     assert_eq!((&b0[0].frame_mask[0..5], &b0[0].step_mask[0..4]), (&[0, 0, 1, 1, 1][..], &[0, 0, 1, 1][..]));
     assert_eq!(

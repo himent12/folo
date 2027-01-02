@@ -277,14 +277,7 @@ impl Environment for ShooterEnv {
             let hr = s.player_r + b.r;
             let cy = s.player_y.clamp(prev_y, b.y);
             if done == DoneFlag::Running && dist2(b.x, cy, s.player_x, s.player_y) <= hr * hr {
-                s.lives = s.lives.saturating_sub(1);
-                let (pen, ev) = if s.lives == 0 {
-                    done = DoneFlag::Terminated;
-                    (-2.0, event::COLLISION | event::MISS)
-                } else {
-                    (-0.5, event::COLLISION)
-                };
-                self.base.award(&mut reward, &mut events, pen, ev);
+                self.base.damage(&mut s.lives, -0.5, -2.0, &mut reward, &mut events, &mut done);
             } else if b.y - b.r <= h {
                 kept_eb.push(b);
             }

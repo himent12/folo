@@ -365,6 +365,10 @@ impl LoadedWorldDataset {
         [self.train.len(), self.val.len(), self.test.len()]
     }
 
+    pub(crate) fn has_no_episodes(&self) -> bool {
+        self.train.is_empty() && self.val.is_empty() && self.test.is_empty()
+    }
+
     /// Frame, step and optional metadata files in all loose splits. For packed
     /// data this is empty. The manifest, split folders and shards are in [`Self::sources`].
     pub fn loose_episode_files(&self) -> impl Iterator<Item = &Path> {

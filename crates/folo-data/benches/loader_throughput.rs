@@ -62,18 +62,13 @@ impl Args {
     }
 }
 
-fn lsj_aug(copy_paste_prob: f32) -> AugmentConfig {
+fn lsj_aug(copy_paste: f32) -> AugmentConfig {
     AugmentConfig {
         mosaic: 1.0,
         mixup: 0.0,
-        copy_paste: copy_paste_prob,
-        hsv: [0.015, 0.7, 0.4],
-        fliplr: 0.5,
+        copy_paste,
         scale_min: Some(0.1),
         scale_max: Some(2.0),
-        translate: 0.1,
-        degrees: 0.0,
-        shear: 0.0,
         ..AugmentConfig::default()
     }
 }
@@ -152,76 +147,54 @@ fn full_mix_aug() -> AugmentConfig {
     AugmentConfig { mosaic: 1.0, mixup: 0.15, copy_paste: 0.3, ..AugmentConfig::default() }
 }
 
-/// Loaders that serve decoded images from memory, so augmentation and collation are all the work.
-fn ram_tables(train: &Arc<dyn Dataset>, args: &Args) -> folo_data::Result<()> {
+/// Runs all RAM-cache or uncached-JPEG throughput tables.
+fn loader_tables(train: &Arc<dyn Dataset>, args: &Args, cache: CacheMode) -> folo_data::Result<()> {
     let base = |w: usize| LoaderConfig {
         batch_size: args.batch_size,
         imgsz: args.imgsz,
         workers: w,
         seed: 0,
         u8_images: true,
-        cache: CacheMode::Ram,
+        cache,
         ..Default::default()
     };
     let lsj = "Mosaic + LSJ [0.1, 2.0]";
-    bench_table(&format!("DataLoader RAM cache: {lsj} + HSV + FlipLR (u8)"), train, args, |w| {
-        LoaderConfig { augment: Some(lsj_aug(0.0)), ..base(w) }
-    })?;
-    bench_table(
-        &format!("DataLoader RAM cache: {lsj} + CopyPaste 0.3 + HSV + FlipLR (u8)"),
-        train,
-        args,
-        |w| LoaderConfig { augment: Some(lsj_aug(0.3)), ..base(w) },
-    )?;
-    bench_table(
-        &format!("DataLoader RAM cache: Multi-Scale ±25% {lsj} + HSV + FlipLR (u8)"),
-        train,
-        args,
-        |w| LoaderConfig { multi_scale: 0.25, augment: Some(lsj_aug(0.0)), ..base(w) },
-    )?;
     let mix = "Mosaic + scale [0.5, 1.5] + CopyPaste 0.3 + MixUp 0.15";
-    bench_table(&format!("DataLoader RAM cache: {mix} + HSV + FlipLR (u8)"), train, args, |w| {
-        LoaderConfig { augment: Some(full_mix_aug()), ..base(w) }
-    })?;
-    let rotate = AugmentConfig { degrees: 10.0, shear: 2.0, ..lsj_aug(0.0) };
-    bench_table(
-        &format!("DataLoader RAM cache: {lsj} + Rotate 10 + Shear 2 + HSV + FlipLR (u8)"),
-        train,
-        args,
-        |w| LoaderConfig { augment: Some(rotate), ..base(w) },
-    )
-}
-
-/// Loaders that decode every image from disk, as training does when the dataset does not fit in memory.
-fn jpeg_tables(train: &Arc<dyn Dataset>, args: &Args) -> folo_data::Result<()> {
-    let base = |w: usize| LoaderConfig {
-        batch_size: args.batch_size,
-        imgsz: args.imgsz,
-        workers: w,
-        seed: 0,
-        u8_images: true,
-        cache: CacheMode::None,
-        ..Default::default()
+    let (prefix, cases) = match cache {
+        CacheMode::Ram => (
+            "DataLoader RAM cache",
+            vec![
+                (format!("{lsj} + HSV + FlipLR (u8)"), 0.0, true, Some(lsj_aug(0.0))),
+                (format!("{lsj} + CopyPaste 0.3 + HSV + FlipLR (u8)"), 0.0, true, Some(lsj_aug(0.3))),
+                (format!("Multi-Scale ±25% {lsj} + HSV + FlipLR (u8)"), 0.25, true, Some(lsj_aug(0.0))),
+                (format!("{mix} + HSV + FlipLR (u8)"), 0.0, true, Some(full_mix_aug())),
+                (
+                    format!("{lsj} + Rotate 10 + Shear 2 + HSV + FlipLR (u8)"),
+                    0.0,
+                    true,
+                    Some(AugmentConfig { degrees: 10.0, shear: 2.0, ..lsj_aug(0.0) }),
+                ),
+            ],
+        ),
+        _ => (
+            "DataLoader JPEG decode",
+            vec![
+                (format!("{lsj} + HSV + FlipLR (u8)"), 0.0, true, Some(lsj_aug(0.0))),
+                (format!("Multi-Scale ±25% {lsj} + HSV + FlipLR (u8)"), 0.25, true, Some(lsj_aug(0.0))),
+                (format!("{mix} + HSV + FlipLR (u8)"), 0.0, true, Some(full_mix_aug())),
+                ("validation letterbox (u8)".into(), 0.0, false, None),
+            ],
+        ),
     };
-    let lsj = "Mosaic + LSJ [0.1, 2.0] + HSV + FlipLR (u8)";
-    bench_table(&format!("DataLoader JPEG decode: {lsj}"), train, args, |w| LoaderConfig {
-        augment: Some(lsj_aug(0.0)),
-        ..base(w)
-    })?;
-    bench_table(&format!("DataLoader JPEG decode: Multi-Scale ±25% {lsj}"), train, args, |w| {
-        LoaderConfig { multi_scale: 0.25, augment: Some(lsj_aug(0.0)), ..base(w) }
-    })?;
-    bench_table(
-        "DataLoader JPEG decode: Mosaic + scale [0.5, 1.5] + CopyPaste 0.3 + MixUp 0.15 + HSV + FlipLR (u8)",
-        train,
-        args,
-        |w| LoaderConfig { augment: Some(full_mix_aug()), ..base(w) },
-    )?;
-    bench_table("DataLoader JPEG decode: validation letterbox (u8)", train, args, |w| LoaderConfig {
-        augment: None,
-        shuffle: false,
-        ..base(w)
-    })
+    for (desc, multi_scale, shuffle, augment) in cases {
+        bench_table(&format!("{prefix}: {desc}"), train, args, |w| LoaderConfig {
+            multi_scale,
+            shuffle,
+            augment,
+            ..base(w)
+        })?;
+    }
+    Ok(())
 }
 
 fn main() -> folo_data::Result<()> {
@@ -238,8 +211,8 @@ fn main() -> folo_data::Result<()> {
             args.batch_size,
             args.imgsz
         );
-        ram_tables(&train, &args)?;
-        return jpeg_tables(&train, &args);
+        loader_tables(&train, &args, CacheMode::Ram)?;
+        return loader_tables(&train, &args, CacheMode::None);
     }
     let images = args.images.unwrap_or(192);
     let dir = TestDir::new(&format!("folo-data-thr-bench-{images}"));
@@ -270,30 +243,20 @@ fn main() -> folo_data::Result<()> {
     let aug_mid = AugmentConfig { scale_min: Some(0.50), scale_max: Some(1.50), ..aug_lsj };
 
     folo_data::par::serial(|| {
-        stage_bench("mosaic_affine LSJ [0.10, 2.00]", m, |i| {
-            black_box(mosaic_affine(
-                [&samples[i], &samples[(i + 1) % m], &samples[(i + 2) % m], &samples[(i + 3) % m]],
-                args.imgsz,
-                &aug_lsj,
-                &mut rng,
-            ));
-        });
-        stage_bench("mosaic_affine LSJ small [0.10, 0.24]", m, |i| {
-            black_box(mosaic_affine(
-                [&samples[i], &samples[(i + 1) % m], &samples[(i + 2) % m], &samples[(i + 3) % m]],
-                args.imgsz,
-                &aug_small,
-                &mut rng,
-            ));
-        });
-        stage_bench("mosaic_affine LSJ mid [0.50, 1.50]", m, |i| {
-            black_box(mosaic_affine(
-                [&samples[i], &samples[(i + 1) % m], &samples[(i + 2) % m], &samples[(i + 3) % m]],
-                args.imgsz,
-                &aug_mid,
-                &mut rng,
-            ));
-        });
+        for (label, aug) in [
+            ("mosaic_affine LSJ [0.10, 2.00]", aug_lsj),
+            ("mosaic_affine LSJ small [0.10, 0.24]", aug_small),
+            ("mosaic_affine LSJ mid [0.50, 1.50]", aug_mid),
+        ] {
+            stage_bench(label, m, |i| {
+                black_box(mosaic_affine(
+                    [&samples[i], &samples[(i + 1) % m], &samples[(i + 2) % m], &samples[(i + 3) % m]],
+                    args.imgsz,
+                    &aug,
+                    &mut rng,
+                ));
+            });
+        }
         let mut hsv_img = samples[0].image.clone();
         stage_bench("HSV jitter 640x640 (in-place)", m, |_| {
             random_hsv(&mut hsv_img, [0.015, 0.7, 0.4], &mut rng);
@@ -348,6 +311,6 @@ fn main() -> folo_data::Result<()> {
         println!("| {w:>7} | {:>8.3} | {:>9.1} |", s * 1e3 / n_ep as f64, n_ep as f64 / s);
     }
 
-    ram_tables(&train, &args)?;
-    jpeg_tables(&train, &args)
+    loader_tables(&train, &args, CacheMode::Ram)?;
+    loader_tables(&train, &args, CacheMode::None)
 }

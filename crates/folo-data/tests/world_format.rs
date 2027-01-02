@@ -1,6 +1,9 @@
 mod common;
 
-use common::world::{synth_frame, train_splits, write_discrete_world_manifest, write_fep_ep, write_loose_ep};
+use common::world::{
+    synth_frame, train_splits, write_discrete_world_manifest, write_fep_ep, write_loose_ep,
+    write_loose_train_manifest,
+};
 use common::{
     assert_err_contains, fep_header, fnv1a, try_symlink_file, unpack_tar, world_manifest, write, write_png,
 };
@@ -138,15 +141,7 @@ fn loose_frames_layout_pack_to_fep_and_tar_stream() {
 fn loose_frame_scan_preserves_order_and_counts_only_episode_files() {
     let root = TestDir::new("world-frame-scan");
     let split = root.join("episodes/train");
-    write_discrete_world_manifest(
-        root.path(),
-        WorldStorage::Frames,
-        FrameCodec::Png,
-        [16, 16],
-        &["noop", "move"],
-        false,
-        train_splits(&["episodes/train"]),
-    );
+    write_loose_train_manifest(root.path(), [16, 16], &["noop", "move"], false, "episodes/train");
     write(&split.join("notes.txt"), "not an episode");
     for (name, action) in [("b", 1), ("a", 0)] {
         let ep = split.join(name);
@@ -194,15 +189,7 @@ fn loose_frame_bytes_follow_changes_through_another_hard_link() {
     std::fs::create_dir(frames.join("ignored.png")).unwrap();
     let steps = "{\"action\":0}\n".repeat(15);
     write(&ep.join("steps.jsonl"), &steps);
-    write_discrete_world_manifest(
-        root.path(),
-        WorldStorage::Frames,
-        FrameCodec::Png,
-        [16, 16],
-        &["noop"],
-        false,
-        train_splits(&["episode"]),
-    );
+    write_loose_train_manifest(root.path(), [16, 16], &["noop"], false, "episode");
     let ds = open_world(root.path()).unwrap();
     assert_eq!(ds.train.episode_len(0), 16);
     assert_eq!(ds.train.storage_bytes(), 16 * source.metadata().unwrap().len() + steps.len() as u64);
@@ -220,15 +207,7 @@ fn loose_frame_links_use_target_sizes_and_ignore_dangling_links() {
     assert!(try_symlink_file("missing.png", &frames.join("0.png")));
     write_png(&frames.join("1.png"), 16, 16, [4, 5, 6]);
     write(&ep.join("steps.jsonl"), r#"{"action":0}"#);
-    write_discrete_world_manifest(
-        root.path(),
-        WorldStorage::Frames,
-        FrameCodec::Png,
-        [16, 16],
-        &["noop"],
-        false,
-        train_splits(&["episode"]),
-    );
+    write_loose_train_manifest(root.path(), [16, 16], &["noop"], false, "episode");
     let ds = open_world(root.path()).unwrap();
     assert_eq!(ds.train.episode_len(0), 2);
     assert_eq!(ds.loose_episode_files().last().unwrap(), frames.join("2.png"));
@@ -346,15 +325,7 @@ fn bad_frames_are_reported_in_order_although_frames_are_decoded_in_parallel() {
         (0..120).map(|f| (!bad.contains(&f)).then(|| synth_frame(16, 16, f as u8))).collect();
     let steps = "{\"action\":0,\"reward\":0.5,\"done\":0}\n".repeat(119);
     write_loose_ep(&root.join("episodes/train/ep"), &frames, &steps, None);
-    write_discrete_world_manifest(
-        root.path(),
-        WorldStorage::Frames,
-        FrameCodec::Png,
-        [16, 16],
-        &["a", "b", "c"],
-        true,
-        train_splits(&["episodes/train"]),
-    );
+    write_loose_train_manifest(root.path(), [16, 16], &["a", "b", "c"], true, "episodes/train");
     let out = TestDir::new("world-bad-frames-out");
     for codec in [FrameCodec::RawRgb24, FrameCodec::Jpeg] {
         let to = out.join(format!("{codec:?}"));

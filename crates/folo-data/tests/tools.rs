@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    TempDir, assert_err_contains, assert_splits_boxes_close, check_default, cimg, link_folder, write,
-    write_coco, write_png, write_yolo_item,
+    TempDir, assert_err_contains, assert_splits_boxes_close, cann, ccats, check_default, cimg, link_folder,
+    write, write_coco, write_png, write_yolo_ds, write_yolo_item,
 };
 use folo_data::check::{CheckKind, CheckOptions, Severity, check};
 use folo_data::convert::convert;
@@ -23,22 +23,25 @@ fn kinds(report: &folo_data::check::CheckReport) -> Vec<(CheckKind, String, Opti
 #[test]
 fn check_finds_every_kind_of_problem() {
     let t = TempDir::new("check");
-    write(&t.join("data.yaml"), "train: images/train\nval: images/val\nnames: [a, b]\n");
-    write_yolo_item(t.path(), "train", "ok.png", 16, 16, [200, 0, 0], Some("0 0.5 0.5 0.5 0.5\n"));
-    write_yolo_item(t.path(), "train", "copy.png", 16, 16, [200, 0, 0], Some("1 0.5 0.5 0.5 0.5\n"));
-    write_yolo_item(
+    write_yolo_ds(
         t.path(),
-        "train",
-        "lines.png",
-        16,
-        8,
-        [0, 200, 0],
-        Some(
-            "0 0.5 0.5 0.2 0.2\n7 0.5 0.5 0.1 0.1\n0 0.5 0.5 0.2 0.2\n0 40 40 10 10\n0 0.5\n0 0.995 0.5 0.02 0.1\n",
-        ),
+        "train: images/train\nval: images/val\nnames: [a, b]\n",
+        &[
+            ("train", "ok.png", (16, 16), [200, 0, 0], Some("0 0.5 0.5 0.5 0.5\n")),
+            ("train", "copy.png", (16, 16), [200, 0, 0], Some("1 0.5 0.5 0.5 0.5\n")),
+            (
+                "train",
+                "lines.png",
+                (16, 8),
+                [0, 200, 0],
+                Some(
+                    "0 0.5 0.5 0.2 0.2\n7 0.5 0.5 0.1 0.1\n0 0.5 0.5 0.2 0.2\n0 40 40 10 10\n0 0.5\n0 0.995 0.5 0.02 0.1\n",
+                ),
+            ),
+            ("val", "empty.png", (8, 8), [0, 0, 200], None),
+        ],
     );
     write(&t.join("images/train/corrupt.jpg"), b"\xFF\xD8\xFF\xE0 definitely not a jpeg");
-    write_yolo_item(t.path(), "val", "empty.png", 8, 8, [0, 0, 200], None);
 
     let report = check_default(t.path());
     assert_eq!(
@@ -245,8 +248,8 @@ fn coco_test_only(t: &TempDir, declared: (u32, u32)) -> std::path::PathBuf {
     write_coco(
         &root.join("annotations/instances_test.json"),
         json!([cimg(1, "a.png", declared.0, declared.1)]),
-        json!([{"id": 1, "image_id": 1, "category_id": 3, "bbox": [2, 2, 8, 8], "iscrowd": 0}]),
-        json!([{"id": 3, "name": "thing"}]),
+        json!([cann(1, 3, [2.0, 2.0, 8.0, 8.0])]),
+        ccats(&[(3, "thing")]),
     );
     root
 }
@@ -299,8 +302,8 @@ fn convert_gives_extensionless_images_a_readable_extension() {
     write_coco(
         &root.join("annotations/instances_train.json"),
         json!([cimg(1, "plain", 16, 16), cimg(2, "odd.bin", 16, 16)]),
-        json!([{"id": 1, "image_id": 1, "category_id": 1, "bbox": [2, 2, 8, 8], "iscrowd": 0}]),
-        json!([{"id": 1, "name": "thing"}]),
+        json!([cann(1, 1, [2.0, 2.0, 8.0, 8.0])]),
+        ccats(&[(1, "thing")]),
     );
     let ds = open(&root).unwrap();
     assert_eq!(ds.split_sizes(), [2, 0, 0]);

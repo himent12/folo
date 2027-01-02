@@ -2,10 +2,12 @@
 mod common;
 mod export;
 
-use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch, sequence_config};
+use common::sequence::{
+    assert_batches_bit_exact, assert_seq_ram_parity, collect_epoch, load_epoch, sequence_config,
+};
 use common::world::{
     box_rect, box_sidecar, cid, count_box_hits, discrete_episode, discrete_world_ds, env_cfg, fb,
-    pixel_bounds, train_splits, write_discrete_world_manifest, write_loose_ep,
+    pixel_bounds, train_splits, write_discrete_world_manifest, write_loose_ep, write_loose_train_manifest,
 };
 use common::world_dataset::TestWorld;
 use common::{assert_err_contains, assert_f32_bits_eq};
@@ -534,10 +536,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
     }
     for resize_mode in [ResizeMode::Letterbox, ResizeMode::CenterCrop] {
         let cfg = SequenceLoaderConfig { frame_stride: 2, size: [96, 64], resize_mode, ..boxed_cfg.clone() };
-        assert_eq!(
-            load_epoch(train_arc.clone(), cfg.clone(), 0),
-            load_epoch(train_arc.clone(), SequenceLoaderConfig { cache: CacheMode::Ram, ..cfg }, 0)
-        );
+        assert_seq_ram_parity(train_arc.clone(), cfg, 0, &format!("boxed ram parity {resize_mode:?}"));
     }
 
     // Loose episode with per-frame varying dims under Letterbox (cached & uncached).
@@ -553,15 +552,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
         "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n",
         None,
     );
-    write_discrete_world_manifest(
-        d_var.path(),
-        WorldStorage::Frames,
-        FrameCodec::Png,
-        [64, 64],
-        &["noop"],
-        true,
-        train_splits(&["episodes/train"]),
-    );
+    write_loose_train_manifest(d_var.path(), [64, 64], &["noop"], true, "episodes/train");
     save_world_boxes(
         d_var.path(),
         "train",

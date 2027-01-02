@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::loader::{assert_workers_parity, in_mem_ds, load_batches, loader_cfg, permissive};
+use common::loader::{assert_ram_parity, assert_workers_parity, in_mem_ds, loader_cfg, permissive, rect_ds};
 use common::*;
 use folo_data::augment::{
     BoxFilter, MAX_IOA, MAX_PERSPECTIVE, affine_sample, box_blur_3x3, box_ioa, copy_paste, cutmix, flip_lr,
@@ -12,8 +12,8 @@ use folo_data::augment::{
 };
 use folo_data::warp::{Affine, Projective};
 use folo_data::{
-    AugmentConfig, BBox, CacheMode, DataLoader, Image, InMemoryDataset, LetterboxOptions, LoaderConfig,
-    PAD_VALUE, Rng, Sample, Split, TrainTransform, decode, letterbox_sample,
+    AugmentConfig, BBox, DataLoader, Image, InMemoryDataset, LetterboxOptions, LoaderConfig, PAD_VALUE, Rng,
+    Sample, Split, TrainTransform, decode, letterbox_sample,
 };
 
 fn geometric() -> AugmentConfig {
@@ -262,11 +262,7 @@ fn cutmix_without_a_box_to_show_changes_nothing_but_the_draws() {
 
 #[test]
 fn channel_swap_exchanges_red_and_blue_last() {
-    let ds = in_mem_ds(
-        (0..4).map(|k| random_rect_sample(k, 90, 70, 4)).collect(),
-        &["a", "b", "c", "d"],
-        Split::Train,
-    );
+    let ds = rect_ds(4, 0, 90, 0, 70, 4);
     let plain = AugmentConfig { mixup: 0.5, blur_prob: 0.5, flipud: 0.5, ..Default::default() };
     for seed in 0..6 {
         let run = |aug| {
@@ -372,11 +368,7 @@ fn hsv_leaves_boxes_alone_and_is_deterministic() {
 
 #[test]
 fn train_transform_end_to_end() {
-    let ds = in_mem_ds(
-        (0..8).map(|k| random_rect_sample(50 + k, 180 + 20 * k as u32, 140, 5)).collect(),
-        &["a", "b", "c", "d"],
-        Split::Train,
-    );
+    let ds = rect_ds(8, 50, 180, 20, 140, 5);
     let aug = permissive(AugmentConfig { hsv: [0.0; 3], degrees: 10.0, flipud: 0.5, ..Default::default() });
     let t = TrainTransform::train(160, aug, 0, 0);
     let mut mosaics = 0;
@@ -402,11 +394,7 @@ fn train_transform_end_to_end() {
 
 #[test]
 fn same_seed_same_result() {
-    let ds = in_mem_ds(
-        (0..4).map(|k| random_rect_sample(k, 100, 80, 3)).collect(),
-        &["a", "a", "a", "a"],
-        Split::Train,
-    );
+    let ds = rect_ds(4, 0, 100, 0, 80, 3);
     let t = TrainTransform::train(
         96,
         AugmentConfig { degrees: 5.0, shear: 2.0, mixup: 0.5, ..Default::default() },
@@ -465,16 +453,10 @@ fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
         })
         .collect();
 
-    let encode_png = |buf: &[u8], w: u32, h: u32, ct: image::ExtendedColorType| {
-        use image::ImageEncoder;
-        let mut out = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut out).write_image(buf, w, h, ct).unwrap();
-        out
-    };
     let luma_img =
-        decode(&encode_png(&[10, 50, 90, 130, 170, 210], 3, 2, image::ExtendedColorType::L8)).unwrap();
+        decode(&encode_png_raw(&[10, 50, 90, 130, 170, 210], 3, 2, image::ExtendedColorType::L8)).unwrap();
     assert_eq!(luma_img.pixel(2, 1), [210, 210, 210]);
-    let rgba_img = decode(&encode_png(
+    let rgba_img = decode(&encode_png_raw(
         &[11, 22, 33, 255, 44, 55, 66, 0, 77, 88, 99, 128],
         3,
         1,
@@ -498,14 +480,7 @@ fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
 
 #[test]
 fn fused_planar_loader_matches_apply_bit_exact() {
-    let mk_ds = |base: u64, w, dw, h| {
-        in_mem_ds(
-            (0..6).map(|k| random_rect_sample(base + k, w + dw * k as u32, h, 4)).collect(),
-            &["a", "a", "a", "a"],
-            Split::Train,
-        )
-    };
-    let (ds1, ds2) = (mk_ds(200, 150, 17, 110), mk_ds(400, 130, 19, 96));
+    let (ds1, ds2) = (rect_ds(6, 200, 150, 17, 110, 4), rect_ds(6, 400, 130, 19, 96, 4));
     let def = AugmentConfig::default();
     let flip = AugmentConfig { flipud: 0.5, fliplr: 0.5, ..def };
     let rot = AugmentConfig { degrees: 12.0, shear: 3.0, ..flip };
@@ -617,11 +592,7 @@ fn copy_paste_ioa_guard_clipping_determinism_and_close_mosaic() {
     }
     assert_consistent(&a, 1.5, 0.85, "copy_paste boxes stay on their pixels");
 
-    let ds = in_mem_ds(
-        (0..6).map(|k| random_rect_sample(300 + k, 140 + 13 * k as u32, 100, 4)).collect(),
-        &["a", "a", "a", "a"],
-        Split::Train,
-    );
+    let ds = rect_ds(6, 300, 140, 13, 100, 4);
     let closed = |copy_paste| {
         TrainTransform::train(96, AugmentConfig { copy_paste, close_mosaic: 2, ..Default::default() }, 8, 10)
     };
@@ -638,31 +609,15 @@ fn copy_paste_ioa_guard_clipping_determinism_and_close_mosaic() {
         u8_images: true,
         ..loader_cfg(3, 96, 2, 51, Some(AugmentConfig { copy_paste: 1.0, ..Default::default() }))
     };
-    assert_eq!(
-        load_batches(&ds, base_loader.clone(), 0),
-        load_batches(&ds, LoaderConfig { cache: CacheMode::Ram, ..base_loader }, 0)
-    );
+    assert_ram_parity(&ds, &base_loader, 0);
 
     // Guided copy_paste_min_weight filters low-confidence pseudo boxes through TrainTransform / DataLoader.
-    let mut weighted_donor = Sample { image: Image::new(96, 96, [0, 0, 0]), boxes: vec![], weights: None };
-    weighted_donor.image.fill_rect(8, 8, 36, 36, [220, 20, 20]);
-    weighted_donor.image.fill_rect(52, 52, 84, 84, [20, 220, 20]);
-    weighted_donor.boxes.push(BBox::from_pixel_xyxy(0, [8.0, 8.0, 36.0, 36.0], 96, 96));
-    weighted_donor.boxes.push(BBox::from_pixel_xyxy(1, [52.0, 52.0, 84.0, 84.0], 96, 96));
+    let mut weighted_donor = rect_sample(96, 96, &[(0, [8, 8, 36, 36]), (1, [52, 52, 84, 84])]);
     weighted_donor.weights = Some(vec![0.20, 0.85]);
     let w_ds = in_mem_ds(vec![weighted_donor], &["low", "high"], Split::Train);
     let tf = TrainTransform::train(
         96,
-        AugmentConfig {
-            mosaic: 0.0,
-            copy_paste: 1.0,
-            copy_paste_min_weight: 0.7,
-            fliplr: 0.0,
-            scale: 0.0,
-            translate: 0.0,
-            hsv: [0.0; 3],
-            ..Default::default()
-        },
+        AugmentConfig { copy_paste: 1.0, copy_paste_min_weight: 0.7, ..AugmentConfig::none() },
         0,
         10,
     );

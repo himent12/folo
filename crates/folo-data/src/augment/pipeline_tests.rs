@@ -1,14 +1,11 @@
 use super::*;
 use crate::augment::mosaic_affine;
 use crate::dataset::{InMemoryDataset, Split};
-use crate::test_util::assert_f32_bits_eq;
+use crate::test_util::{assert_f32_bits_eq, pattern_img, solid_sample};
 
 #[test]
 fn symmetric_bounds_keep_legacy_pixels_boxes_and_rng() {
-    let mut image = Image::new(64, 64, [0; 3]);
-    for (i, channel) in image.data.iter_mut().enumerate() {
-        *channel = (i * 73 + i / 29) as u8;
-    }
+    let image = pattern_img(64, 64, |i| (i * 73 + i / 29) as u8);
     let fetch = |i| {
         Ok(Fetched::decoded(
             i,
@@ -256,30 +253,20 @@ fn features_follow_pixels_through_perspective_and_cutmix() {
 #[test]
 fn mosaic_drops_outer_edge_sliver_and_planar_matches_apply_bit_exact() {
     let s = 400u32;
-    let cfg = AugmentConfig {
-        mosaic: 1.0,
-        mixup: 0.0,
-        hsv: [0.0; 3],
-        fliplr: 0.0,
-        flipud: 0.0,
-        scale: 0.5,
-        translate: 0.0,
-        degrees: 0.0,
-        shear: 0.0,
-        ..AugmentConfig::default()
-    };
+    let cfg = AugmentConfig { mosaic: 1.0, scale: 0.5, ..AugmentConfig::none() };
     let sliver_samples = |xc: i64, yc: i64| {
         let (x1b, y1b) = ((s as i64 - xc) as f32, (s as i64 - yc) as f32);
-        let empty = |c: [u8; 3]| Sample { image: Image::new(s, s, c), boxes: vec![], weights: None };
+        let empty = |c| solid_sample(s, s, c, vec![]);
         [
-            Sample {
-                image: Image::new(s, s, [200, 40, 40]),
-                boxes: vec![
+            solid_sample(
+                s,
+                s,
+                [200, 40, 40],
+                vec![
                     BBox::from_pixel_xyxy(0, [0.0, y1b + 20.0, x1b + 6.0, y1b + 160.0], s, s),
                     BBox::from_pixel_xyxy(1, [x1b + 40.0, y1b + 40.0, x1b + 140.0, y1b + 140.0], s, s),
                 ],
-                weights: None,
-            },
+            ),
             empty([40, 200, 40]),
             empty([40, 40, 200]),
             empty([180, 180, 40]),

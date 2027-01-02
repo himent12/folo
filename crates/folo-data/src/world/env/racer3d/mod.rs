@@ -302,14 +302,7 @@ impl Environment for Racer3dEnv {
                     s.speed *= 0.32;
                     rv.z = (s.player_z + NEAR_Z + 2.0).rem_euclid(ROAD_SEGS as f32);
                     rv.prev_screen = None;
-                    s.hp = s.hp.saturating_sub(1);
-                    let (pen, ev) = if s.hp == 0 {
-                        done = DoneFlag::Terminated;
-                        (-2.0, event::COLLISION | event::MISS)
-                    } else {
-                        (-0.8, event::COLLISION)
-                    };
-                    self.base.award(&mut reward, &mut events, pen, ev);
+                    self.base.damage(&mut s.hp, -0.8, -2.0, &mut reward, &mut events, &mut done);
                 }
             } else if done == DoneFlag::Running && crossed_fwd && s.speed > rv.speed {
                 self.base.award(&mut reward, &mut events, 0.8, event::COLLECT);

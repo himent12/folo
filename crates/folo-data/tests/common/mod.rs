@@ -123,6 +123,33 @@ pub fn assert_err_contains<T, E: std::fmt::Display>(res: Result<T, E>, needle: &
     assert!(msg.contains(needle), "expected error containing {needle:?}, got: {msg}");
 }
 
+/// Asserts `res` is `Err(DataError::Format(_))`.
+#[track_caller]
+pub fn assert_format_err<T: std::fmt::Debug>(res: folo_data::Result<T>, ctx: &str) {
+    let err = res.unwrap_err();
+    assert!(matches!(err, folo_data::DataError::Format(_)), "{ctx}: expected Format error, got {err:?}");
+}
+
+/// Asserts `res` is `Err(DataError::Config(_))`.
+#[track_caller]
+pub fn assert_config_err<T: std::fmt::Debug>(res: folo_data::Result<T>, ctx: &str) {
+    let err = res.unwrap_err();
+    assert!(matches!(err, folo_data::DataError::Config(_)), "{ctx}: expected Config error, got {err:?}");
+}
+
+/// Encodes raw pixel bytes as a PNG with color type `ct`.
+pub fn encode_png_raw(buf: &[u8], w: u32, h: u32, ct: image::ExtendedColorType) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out).write_image(buf, w, h, ct).unwrap();
+    out
+}
+
+/// Builds a minimal unweighted [`folo_data::ImageEntry`] with only image path and boxes.
+pub fn img_entry(image: PathBuf, boxes: Vec<BBox>) -> folo_data::ImageEntry {
+    folo_data::ImageEntry { image, label: None, size: None, boxes, weights: None }
+}
+
 /// Writes `data.yaml` (if non-empty) plus YOLO items, then opens the dataset.
 pub fn open_yolo_ds(root: &Path, yaml: &str, items: &[YoloItem<'_>]) -> LoadedDataset {
     write_yolo_ds(root, yaml, items);

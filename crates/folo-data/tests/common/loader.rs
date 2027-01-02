@@ -25,6 +25,13 @@ pub fn permissive(cfg: AugmentConfig) -> AugmentConfig {
     AugmentConfig { min_box_px: 0.0, min_area_ratio: 0.0, max_aspect: 1e9, ..cfg }
 }
 
+/// Builds a 4-class `InMemoryDataset` of `n` random rect samples with widths `w + dw * k`.
+pub fn rect_ds(n: usize, base_seed: u64, w: u32, dw: u32, h: u32, boxes: usize) -> Arc<dyn Dataset> {
+    let samples =
+        (0..n).map(|k| random_rect_sample(base_seed + k as u64, w + dw * k as u32, h, boxes)).collect();
+    in_mem_ds(samples, &["a", "b", "c", "d"], Split::Train)
+}
+
 /// Builds an `InMemoryDataset` with `n` varying-width random rect samples.
 pub fn rect_dataset(n: usize) -> Arc<dyn Dataset> {
     let samples = (0..n).map(|k| random_rect_sample(k as u64, 90 + (k as u32 % 5) * 13, 70, 4)).collect();
@@ -126,6 +133,17 @@ pub fn assert_workers_parity(
         let got = load_batches(ds, LoaderConfig { workers, ..base.clone() }, epoch);
         assert_eq!(got, reference, "workers={workers}");
     }
+    reference
+}
+
+/// Asserts that `CacheMode::Ram` produces bit-identical batches to `base` (returning `base`'s batches).
+#[track_caller]
+pub fn assert_ram_parity(ds: &Arc<dyn Dataset>, base: &LoaderConfig, epoch: u32) -> Vec<Batch> {
+    let reference = load_batches(ds, base.clone(), epoch);
+    assert_eq!(
+        load_batches(ds, LoaderConfig { cache: folo_data::CacheMode::Ram, ..base.clone() }, epoch),
+        reference
+    );
     reference
 }
 

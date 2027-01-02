@@ -448,6 +448,19 @@ pub(crate) fn resolve_contained_sidecar(
     Ok(Some((canon_path, meta)))
 }
 
+pub(crate) fn resolve_contained_sidecar_file(
+    root: &Path,
+    sidecar_path: &Path,
+) -> Result<Option<(PathBuf, std::fs::Metadata)>> {
+    let Some((canon_path, meta)) = resolve_contained_sidecar(root, sidecar_path)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        bail_cfg!("expected box sidecar {} to be a regular file", crate::paths::shown(sidecar_path));
+    }
+    Ok(Some((canon_path, meta)))
+}
+
 pub(crate) fn load_world_boxes_from_path(path: &Path) -> Result<WorldBoxSidecar> {
     let bytes = read_guarded(path)?;
     let sidecar: WorldBoxSidecar = serde_json::from_slice(&bytes).map_err(|e| {
@@ -489,10 +502,12 @@ mod tests {
 
     #[test]
     fn resolve_contained_sidecar_rejects_paths_outside_root() {
-        let root_dir = folo_test_support::TestDir::new("world-boxes-contain-root");
-        let outside_dir = folo_test_support::TestDir::new("world-boxes-contain-out");
-        let outside_file = outside_dir.path().join("secret_boxes.json");
+        let (root_dir, outside_dir) = (
+            folo_test_support::TestDir::new("world-boxes-contain-root"),
+            folo_test_support::TestDir::new("world-boxes-contain-out"),
+        );
         let body = r#"{"classes":["a"],"episodes":{}}"#;
+        let outside_file = outside_dir.path().join("secret_boxes.json");
         std::fs::write(&outside_file, body).unwrap();
         let rel_escape = root_dir
             .path()
@@ -500,16 +515,10 @@ mod tests {
             .join(outside_dir.path().file_name().unwrap())
             .join("secret_boxes.json");
         for bad in [&outside_file, &rel_escape] {
-            assert!(
-                resolve_contained_sidecar(root_dir.path(), bad).unwrap_err().to_string().contains("outside")
-            );
+            crate::test_util::assert_err_contains(resolve_contained_sidecar(root_dir.path(), bad), "outside");
         }
-        assert!(
-            resolve_contained_sidecar(root_dir.path(), &root_dir.path().join("train_boxes.json"))
-                .unwrap()
-                .is_none()
-        );
         let inside_file = root_dir.path().join("train_boxes.json");
+        assert!(resolve_contained_sidecar(root_dir.path(), &inside_file).unwrap().is_none());
         std::fs::write(&inside_file, body).unwrap();
         let (canon, meta) = resolve_contained_sidecar(root_dir.path(), &inside_file).unwrap().unwrap();
         assert!(meta.is_file() && canon.starts_with(std::fs::canonicalize(root_dir.path()).unwrap()));

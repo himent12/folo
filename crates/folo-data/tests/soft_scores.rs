@@ -4,8 +4,13 @@
 
 mod common;
 
-use common::loader::{assert_workers_parity, in_mem_ds, load_batches, loader_cfg};
-use common::{TempDir, find_entry_weights, sample, unpack_tar, write, write_png, write_yolo_ds};
+use common::loader::{
+    assert_ram_parity, assert_workers_parity, in_mem_ds, load_batches, loader_cfg, rect_ds,
+};
+use common::{
+    TempDir, assert_config_err, assert_format_err, find_entry_weights, sample, unpack_tar, write, write_png,
+    write_yolo_ds,
+};
 use folo_data::augment::{
     AugmentConfig, BoxFilter, TrainTransform, affine_sample, copy_paste, flip_lr, flip_ud, mixup,
     mosaic_affine, mosaic4, random_affine, random_erasing,
@@ -18,8 +23,8 @@ use folo_data::curate::{
 use folo_data::pack::{pack, packed_len};
 use folo_data::warp::Affine;
 use folo_data::{
-    BBox, CacheMode, DataError, Dataset, Format, Image, LetterboxOptions, LoaderConfig, OpenOptions, Rng,
-    Sample, Split, letterbox_sample, open, open_splits,
+    BBox, Dataset, Format, Image, LetterboxOptions, LoaderConfig, OpenOptions, Rng, Sample, Split,
+    letterbox_sample, open, open_splits,
 };
 use std::path::Path;
 
@@ -56,12 +61,6 @@ const BOX0: Option<&str> = Some("0 0.5 0.5 0.2 0.2\n");
 fn write_scored_yolo(dir: &Path, yaml: &str, items: &[common::YoloItem<'_>], rows: &[(&str, bool, &str)]) {
     write_yolo_ds(dir, yaml, items);
     write(&dir.join("soft_scores.jsonl"), sidecar_lines(rows));
-}
-
-#[track_caller]
-fn assert_format_err<T: std::fmt::Debug>(res: folo_data::Result<T>, ctx: &str) {
-    let err = res.unwrap_err();
-    assert!(matches!(err, DataError::Format(_)), "{ctx}: expected Format error, got {err:?}");
 }
 
 #[test]
@@ -419,20 +418,9 @@ fn soft_weights_propagate_in_lockstep_through_all_augmentations_and_loader() {
             assert!((w - w_of(row[1] as u32)).abs() < 1e-6);
         }
     }
-    assert_eq!(
-        load_batches(
-            &weighted_ds,
-            LoaderConfig { workers: 2, cache: CacheMode::Ram, ..base_lcfg.clone() },
-            0
-        ),
-        b0
-    );
+    assert_ram_parity(&weighted_ds, &LoaderConfig { workers: 2, ..base_lcfg.clone() }, 0);
 
-    let plain_ds = in_mem_ds(
-        (0..8).map(|k| common::random_rect_sample(200 + k, 64, 64, 3)).collect(),
-        &["c0", "c1", "c2", "c3"],
-        Split::Train,
-    );
+    let plain_ds = rect_ds(8, 200, 64, 0, 64, 3);
     assert!(load_batches(&plain_ds, base_lcfg, 0).iter().all(|b| b.target_weights.is_none()));
 }
 
@@ -533,10 +521,9 @@ fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
     }
 
     let voc_bad_dir = t.join("voc_rejected");
-    assert!(
-        matches!(convert(&ds0, &voc_bad_dir, Format::Voc).unwrap_err(), DataError::Config(_))
-            && !voc_bad_dir.exists()
-    );
+    let voc_res = convert(&ds0, &voc_bad_dir, Format::Voc);
+    assert!(!voc_bad_dir.exists());
+    assert_config_err(voc_res, "voc rejected");
     let voc_val_dir = t.join("voc_val_only");
     export_voc(&ds0, &voc_val_dir, &VocExportOptions { splits: vec![Split::Val], ..Default::default() })
         .unwrap();
@@ -546,10 +533,9 @@ fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
     write_yolo_ds(&d_plain, YAML_CAT, &[("train", "p.png", (64, 64), [50, 50, 50], BOX0)]);
     let plain = open(&d_plain).unwrap();
     write_merged(&[&plain], &t.join("pm"), &MergeConfig::default()).unwrap();
-    assert!(!t.join("pm/soft_scores.jsonl").exists());
     convert(&plain, &t.join("py"), Format::Yolo).unwrap();
-    assert!(!t.join("py/soft_scores.jsonl").exists());
     convert(&plain, &t.join("pc"), Format::Coco).unwrap();
+    assert!(!t.join("pm/soft_scores.jsonl").exists() && !t.join("py/soft_scores.jsonl").exists());
     assert!(
         !std::fs::read_to_string(t.join("pc/annotations/instances_train.json"))
             .unwrap()
@@ -586,13 +572,12 @@ fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
         test: folo_data::FileDataset::new(Split::Test, ds0.classes.clone(), Vec::new()),
         ..ds0.clone()
     };
-    for bad_res in [
-        filter_dataset(&bad_ds, &FilterConfig::default()).map(|_| ()),
-        remap_classes(&bad_ds, &RemapConfig::default()).map(|_| ()),
-        export_voc(&bad_ds, &t.join("voc_bad"), &VocExportOptions::default()).map(|_| ()),
-    ] {
-        assert!(matches!(bad_res.unwrap_err(), DataError::Config(_)));
-    }
+    assert_config_err(filter_dataset(&bad_ds, &FilterConfig::default()), "filter bad");
+    assert_config_err(remap_classes(&bad_ds, &RemapConfig::default()), "remap bad");
+    let voc_bad = t.join("voc_bad");
+    assert_config_err(export_voc(&bad_ds, &voc_bad, &VocExportOptions::default()), "voc bad");
+    assert!(!voc_bad.exists());
     let mut tar_bad = Vec::new();
-    assert!(matches!(pack(&bad_ds, &mut tar_bad).unwrap_err(), DataError::Config(_)) && tar_bad.is_empty());
+    assert_config_err(pack(&bad_ds, &mut tar_bad), "pack bad");
+    assert!(tar_bad.is_empty());
 }

@@ -5,7 +5,8 @@ use crate::dataset::Split;
 use crate::error::{DataError, Result};
 use crate::pack::{TAR_END_LEN, copy_exact_len, tar_entry_len, write_tar_end, write_tar_entry};
 use crate::world::boxes::{
-    load_world_boxes_from_path, resolve_contained_sidecar, save_world_boxes, world_boxes_path,
+    load_world_boxes_from_path, resolve_contained_sidecar, resolve_contained_sidecar_file, save_world_boxes,
+    world_boxes_path,
 };
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset, open_world};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
@@ -24,20 +25,16 @@ pub fn pack_frames_to_fep(
     max_shard_bytes: Option<u64>,
 ) -> Result<WorldManifest> {
     let ds = open_world(src_path)?;
-    if ds.train.is_empty() && ds.val.is_empty() && ds.test.is_empty() {
+    if ds.has_no_episodes() {
         bail_cfg!("cannot pack an empty world dataset");
     }
     let mut split_sidecars = Vec::new();
     for split in Split::ALL {
-        let src = ds.split(split);
-        if src.is_empty() {
+        if ds.split(split).is_empty() {
             continue;
         }
         let sidecar_path = world_boxes_path(&ds.root, split.as_str())?;
-        if let Some((canon_path, meta)) = resolve_contained_sidecar(&ds.root, &sidecar_path)? {
-            if !meta.is_file() {
-                bail_cfg!("expected box sidecar {} to be a regular file", crate::paths::shown(&sidecar_path));
-            }
+        if let Some((canon_path, _)) = resolve_contained_sidecar_file(&ds.root, &sidecar_path)? {
             split_sidecars.push((split, load_world_boxes_from_path(&canon_path)?));
         }
     }
@@ -92,7 +89,7 @@ fn push_file(
 }
 
 fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) -> Result<()>) -> Result<()> {
-    if ds.train.is_empty() && ds.val.is_empty() && ds.test.is_empty() {
+    if ds.has_no_episodes() {
         bail_cfg!("nothing to pack: {} has no episodes", crate::paths::shown(&ds.root));
     }
     let mut canonical_splits = WorldSplits::default();
@@ -164,7 +161,7 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
                 copy_exact_len(file, len, out)
             }
             TarContent::SidecarFile(file, len) => {
-                let (canon, meta) = resolve_contained_sidecar(&ds.root, file)?.ok_or_else(|| {
+                let (canon, _) = resolve_contained_sidecar_file(&ds.root, file)?.ok_or_else(|| {
                     DataError::io(
                         file,
                         std::io::Error::new(
@@ -173,9 +170,6 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
                         ),
                     )
                 })?;
-                if !meta.is_file() {
-                    bail_cfg!("expected box sidecar {} to be a regular file", crate::paths::shown(file));
-                }
                 copy_exact_len(&canon, len, out)
             }
             TarContent::Bytes(bytes) => out.write_all(bytes).map_err(|e| DataError::io(name, e)),

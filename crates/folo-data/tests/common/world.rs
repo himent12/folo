@@ -106,6 +106,19 @@ pub fn write_discrete_world_manifest(
         .unwrap();
 }
 
+/// Writes a loose PNG `world.yaml` manifest for one discrete `train` split folder.
+pub fn write_loose_train_manifest(dir: &Path, res: [u32; 2], names: &[&str], has_rd: bool, split_dir: &str) {
+    write_discrete_world_manifest(
+        dir,
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        res,
+        names,
+        has_rd,
+        train_splits(&[split_dir]),
+    );
+}
+
 /// Writes one discrete episode into an open [`FepWriter`].
 pub fn write_fep_ep<W: std::io::Write + std::io::Seek>(
     w: &mut FepWriter<W>,

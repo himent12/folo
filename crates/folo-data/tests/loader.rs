@@ -3,14 +3,15 @@
 mod common;
 
 use common::loader::{
-    WrapDs, assert_unmap_batch_boxes, assert_workers_parity, collect_batches as collect, counting_ds,
-    first_batch, flaky, flat_batches as flat, in_mem_ds, load_batches, loader_cfg, permissive, rect_dataset,
+    WrapDs, assert_ram_parity, assert_unmap_batch_boxes, assert_workers_parity, collect_batches as collect,
+    counting_ds, first_batch, flaky, flat_batches as flat, in_mem_ds, load_batches, loader_cfg, permissive,
+    rect_dataset,
 };
 use common::*;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
-    AugmentConfig, BBox, Batch, CacheMode, DataError, DataLoader, Dataset, FileDataset, Image, ImageEntry,
-    ImageFormat, LoaderConfig, PAD_VALUE, Result, Rng, Split, TrainTransform, encode, multi_scale_bounds,
+    AugmentConfig, BBox, Batch, CacheMode, DataError, DataLoader, Dataset, FileDataset, Image, ImageFormat,
+    LoaderConfig, PAD_VALUE, Result, Rng, Split, TrainTransform, encode, multi_scale_bounds,
     multi_scale_imgsz, multi_scale_imgsz_at, ram_cache_bytes_rect,
 };
 use std::sync::Arc;
@@ -471,10 +472,7 @@ fn multi_scale_loader_determinism_boxes_pooling_and_ram_cache() {
         Split::Train,
     );
     let ms_cfg = LoaderConfig { shuffle: false, multi_scale: 0.5, ..loader_cfg(2, 128, 0, 5, None) };
-    assert_eq!(
-        load_batches(&tiny_ds, ms_cfg.clone(), 0),
-        load_batches(&tiny_ds, LoaderConfig { cache: CacheMode::Ram, ..ms_cfg }, 0)
-    );
+    assert_ram_parity(&tiny_ds, &ms_cfg, 0);
     assert_eq!(
         load_batches(&ds, cfg(2), 0),
         load_batches(&ds, LoaderConfig { multi_scale: 0.0, ..cfg(2) }, 0)
@@ -552,17 +550,13 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         let tf = TrainTransform::train(
             size[0],
             permissive(AugmentConfig {
-                mosaic: 1.0,
                 copy_paste: 0.5,
-                mixup: 0.0,
                 hsv: [0.0; 3],
-                fliplr: 0.5,
                 flipud: 0.5,
                 scale: 0.4,
                 translate: 0.15,
                 degrees: 10.0,
                 shear: 3.0,
-                erasing_prob: 0.0,
                 ..AugmentConfig::default()
             }),
             0,
@@ -588,11 +582,8 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         blur_prob: 0.3,
         gray_prob: 0.3,
         erasing_prob: 0.5,
-        hsv: [0.015, 0.7, 0.4],
-        fliplr: 0.5,
         flipud: 0.5,
         scale: 0.4,
-        translate: 0.1,
         degrees: 8.0,
         shear: 2.0,
         ..AugmentConfig::default()
@@ -650,13 +641,9 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
 fn multi_scale_interval_batches_hold_resolution_across_workers() {
     let ds = rect_dataset(36);
     let base = LoaderConfig {
-        batch_size: 3,
-        imgsz: 128,
-        workers: 0,
-        seed: 42,
         multi_scale: 0.5,
         multi_scale_interval: 4,
-        ..Default::default()
+        ..loader_cfg(3, 128, 0, 42, Some(AugmentConfig::default()))
     };
     let ref_e0 = assert_workers_parity(&ds, &base, &[1, 2, 4], 0);
     assert_eq!(ref_e0.len(), 12);
@@ -706,13 +693,7 @@ fn deferred_jpegs_give_the_batches_of_decoded_images() {
     let entries = files.iter().enumerate().map(|(i, (name, bytes))| {
         write(&dir.join(name), bytes);
         let boxes = [BBox::new(0, 0.4, 0.5, 0.5, 0.6), BBox::new(1, 0.7, 0.6, 0.3, 0.4)];
-        ImageEntry {
-            image: dir.join(name),
-            label: None,
-            size: None,
-            boxes: boxes[..i % 3].to_vec(),
-            weights: None,
-        }
+        img_entry(dir.join(name), boxes[..i % 3].to_vec())
     });
     let on_disk: Arc<dyn Dataset> =
         Arc::new(FileDataset::new(Split::Train, vec!["a".into(), "b".into()], entries.collect()));
@@ -776,7 +757,7 @@ fn deferred_jpegs_give_the_batches_of_the_image_crate() {
         let entries = files.iter().enumerate().map(|(i, (bytes, _))| {
             let image = dir.join(format!("{name}{i}.jpg"));
             write(&image, bytes);
-            ImageEntry { image, label: None, size: None, boxes: boxes.clone(), weights: None }
+            img_entry(image, boxes.clone())
         });
         let on_disk: Arc<dyn Dataset> =
             Arc::new(FileDataset::new(Split::Train, vec!["a".into()], entries.collect()));

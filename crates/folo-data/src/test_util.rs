@@ -169,6 +169,16 @@ pub(crate) fn load_batches(ds: &Arc<dyn Dataset>, cfg: LoaderConfig, epoch: u32)
     collect_batches(&DataLoader::new(ds.clone(), cfg).unwrap(), epoch)
 }
 
+/// Builds a solid-color `Sample` with the given boxes and `weights: None`.
+pub(crate) fn solid_sample(w: u32, h: u32, color: [u8; 3], boxes: Vec<BBox>) -> Sample {
+    Sample { image: Image::new(w, h, color), boxes, weights: None }
+}
+
+/// Wraps `samples` in an `Arc<dyn Dataset>` with `classes` and `Split::Train`.
+pub(crate) fn mem_ds(samples: Vec<Sample>, classes: &[&str]) -> Arc<dyn Dataset> {
+    Arc::new(crate::InMemoryDataset { samples, classes: strings(classes), split: Split::Train })
+}
+
 /// Dataset wrapper delegating `get` to `on_get`.
 pub(crate) struct HookDataset<F: Fn(usize) -> Result<Sample> + Send + Sync> {
     pub(crate) inner: Arc<dyn Dataset>,
