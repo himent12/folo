@@ -506,11 +506,10 @@ fn norm_backward_composite(
         Some(wt) => g32.mul(wt)?,
         None => g32.clone(),
     };
-    let c2 = gw.mul(&xh)?.mean(-1, true)?;
     let dx32 = if mean.is_some() {
-        let c1_adj = gw.mean(-1, true)?.sub(&xh.mean(-1, true)?.mul(&c2)?)?;
-        r.mul(&gw.sub(&c1_adj.add(&xh.mul(&c2)?)?)?)?
+        r.mul(&ln_d_centered(&gw, &xh)?)?
     } else {
+        let c2 = gw.mul(&xh)?.mean(-1, true)?;
         r.mul(&gw.sub(&xh.mul(&c2)?)?)?
     };
     let mut out: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![Some(cast_dtype(dx32, x.dtype())?)];
@@ -543,13 +542,9 @@ pub(super) fn group_norm_backward_composite(
     }
     let g32 = cast_dtype(g.clone(), DType::F32)?;
     let group_size = (c / num_groups) * h * wi;
-    let xh_g = if need_x || need_w {
-        let x32 = cast_dtype(x.clone(), DType::F32)?;
-        let (mean, rstd_s, scale) = (stats.narrow(1, 0, 1)?, stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
-        Some(x32.reshape([n * num_groups, group_size])?.mul(&scale)?.sub(&mean.mul(&scale)?)?.mul(&rstd_s)?)
-    } else {
-        None
-    };
+    let xh_g = (need_x || need_w)
+        .then(|| gn_xh_grouped(&cast_dtype(x.clone(), DType::F32)?, stats, n * num_groups, group_size))
+        .transpose()?;
     let dx = need_x
         .then(|| {
             let dx32 = gn_dx_from_du(&g32, xh_g.as_ref().unwrap(), w, stats, (n, c, h, wi, num_groups))?;
@@ -565,6 +560,24 @@ pub(super) fn group_norm_backward_composite(
         out.push(need_b.then(|| cast_dtype(g32.sum([0, 2, 3], false)?, bt.dtype())).transpose()?);
     }
     Ok(out)
+}
+
+/// Centered LayerNorm/GroupNorm backward gradient `gw - (mean(gw) - mean(xh) * c2 + xh * c2)` along `-1`.
+pub(super) fn ln_d_centered(gw: &Tensor, xh: &Tensor) -> Result<Tensor> {
+    let c2 = gw.mul(xh)?.mean(-1, true)?;
+    let c1_adj = gw.mean(-1, true)?.sub(&xh.mean(-1, true)?.mul(&c2)?)?;
+    gw.sub(&c1_adj.add(&xh.mul(&c2)?)?)
+}
+
+/// Reconstruct normalized GroupNorm activations `[groups, group_size]` in `F32` from saved `stats`.
+pub(super) fn gn_xh_grouped(
+    x32: &Tensor,
+    stats: &Tensor,
+    groups: usize,
+    group_size: usize,
+) -> Result<Tensor> {
+    let (mean, rstd_s, scale) = (stats.narrow(1, 0, 1)?, stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
+    x32.reshape([groups, group_size])?.mul(&scale)?.sub(&mean.mul(&scale)?)?.mul(&rstd_s)
 }
 
 /// Extreme-scale-safe composite GroupNorm `dx` in `F32` given upstream `du` (`[n, c, h, wi]`),
@@ -584,9 +597,7 @@ pub(super) fn gn_dx_from_du(
         None => du.clone(),
     };
     let gw_g = gw.reshape([n * num_groups, group_size])?;
-    let c2 = gw_g.mul(xh_g)?.mean(-1, true)?;
-    let c1_adj = gw_g.mean(-1, true)?.sub(&xh_g.mean(-1, true)?.mul(&c2)?)?;
-    let d_centered = gw_g.sub(&c1_adj.add(&xh_g.mul(&c2)?)?)?;
+    let d_centered = ln_d_centered(&gw_g, xh_g)?;
     let combined = rstd_s.mul(&scale)?;
     let combined_abs = combined.abs()?;
     let use_combined =

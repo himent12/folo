@@ -3,13 +3,16 @@
 use folo_core::rng::Rng;
 use folo_core::{AllDims, Conv2dParams, DType, Grads, Result, Tensor, UnaryOp, no_grad};
 
+fn tensor_bits(t: &Tensor) -> Vec<u32> {
+    t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+}
+
 fn bits_in_pool(threads: usize, f: &(dyn Fn() -> Result<Vec<Tensor>> + Sync)) -> Vec<Vec<u32>> {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-        f().unwrap()
-            .iter()
-            .map(|t| t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect())
-            .collect()
-    })
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap()
+        .install(|| f().unwrap().iter().map(tensor_bits).collect())
 }
 
 fn assert_reproducible(name: &str, f: &(dyn Fn() -> Result<Vec<Tensor>> + Sync)) {
@@ -306,26 +309,11 @@ fn philox_and_world_primitives_are_bitwise_reproducible() -> Result<()> {
 #[test]
 fn flash_attn_general_shapes_are_bitwise_reproducible() -> Result<()> {
     let mut r = Rng::seed(24);
-    let (q_vit, k_vit, v_vit) = (
-        rn(&mut r, &[2, 4, 100, 64], 0.8),
-        rn(&mut r, &[2, 4, 100, 64], 0.8),
-        rn(&mut r, &[2, 4, 100, 64], 0.8),
-    );
-    let (q_c, k_c, v_c) = (
-        rn(&mut r, &[1, 4, 73, 48], 0.8),
-        rn(&mut r, &[1, 4, 73, 48], 0.8),
-        rn(&mut r, &[1, 4, 73, 48], 0.8),
-    );
-    let (q_kv, k_kv, v_kv) = (
-        rn(&mut r, &[1, 8, 1, 64], 0.8),
-        rn(&mut r, &[1, 8, 137, 64], 0.8),
-        rn(&mut r, &[1, 8, 137, 64], 0.8),
-    );
-    let (q_d, k_d, v_d) = (
-        rn(&mut r, &[2, 6, 45, 12], 0.8),
-        rn(&mut r, &[2, 6, 45, 12], 0.8),
-        rn(&mut r, &[2, 6, 45, 12], 0.8),
-    );
+    let qkv = |r: &mut Rng, b, h, nq, nkv, d| [nq, nkv, nkv].map(|n| rn(r, &[b, h, n, d], 0.8));
+    let [q_vit, k_vit, v_vit] = qkv(&mut r, 2, 4, 100, 100, 64);
+    let [q_c, k_c, v_c] = qkv(&mut r, 1, 4, 73, 73, 48);
+    let [q_kv, k_kv, v_kv] = qkv(&mut r, 1, 8, 1, 137, 64);
+    let [q_d, k_d, v_d] = qkv(&mut r, 2, 6, 45, 45, 12);
     assert_reproducible("flash_attn_general", &|| {
         let _ng = no_grad();
         Ok(vec![
@@ -396,11 +384,10 @@ fn batched_matmul_has_the_bits_of_single_products() -> Result<()> {
     {
         let (x, y) = (rn(&mut rng, &[b, k, m], 1.0).t()?, rn(&mut rng, &[b, k, n], 1.0));
         assert_reproducible("batched matmul", &|| Ok(vec![x.matmul(&y)?]));
-        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        let all = bits(&x.matmul(&y)?);
+        let all = tensor_bits(&x.matmul(&y)?);
         for (i, got) in all.chunks(m * n).enumerate() {
             let one = x.narrow(0, i, 1)?.squeeze(0)?.matmul(&y.narrow(0, i, 1)?.squeeze(0)?)?;
-            assert!(got == bits(&one), "product {i} of [{b}, {m}, {k}] x [{b}, {k}, {n}]");
+            assert!(got == tensor_bits(&one), "product {i} of [{b}, {m}, {k}] x [{b}, {k}, {n}]");
         }
     }
     Ok(())

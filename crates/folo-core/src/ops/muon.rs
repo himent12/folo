@@ -1,10 +1,7 @@
 //! MuSGD's fused Muon update ([`Tensor::muon_step_many_`]), behind `Backend::muon_step_many`.
 
-use std::collections::HashSet;
-
-use super::{check_inplace_grad, dedup_read_guards, with_write_unversioned};
+use super::{check_inplace_grad, dedup_read_guards, unique_targets_disjoint_reads, with_write_unversioned};
 use crate::backend::View;
-use crate::shared::Shared;
 use crate::{DType, Error, Result, Storage, Tensor};
 
 /// One matrix (or depthwise channel bank) of [`crate::backend::Backend::muon_step_many`].
@@ -218,8 +215,7 @@ impl Tensor {
             (None, None) => {}
         }
         let Some(&first) = params.first() else { return Ok(true) };
-        let v_iter = normuon_vs.into_iter().flatten().copied();
-        check_inplace_grad(OP, params.iter().copied().chain(v_iter.clone()))?;
+        check_inplace_grad(OP, params.iter().copied().chain(normuon_vs.into_iter().flatten().copied()))?;
         let dev = first.device();
         for (i, ((p, m), g)) in params.iter().zip(momenta).zip(grads).enumerate() {
             if p.rank() < 2 || m.shape() != p.shape() || g.shape() != p.shape() {
@@ -244,15 +240,17 @@ impl Tensor {
                 }
             }
         }
-        let mut written = HashSet::with_capacity(if normuon_vs.is_some() { 2 * n } else { n });
-        if !params.iter().copied().chain(v_iter).all(|t| written.insert(Shared::as_ptr(t.cell())))
-            || momenta.iter().chain(grads).any(|t| written.contains(&Shared::as_ptr(t.cell())))
-        {
+        let n_targets = if normuon_vs.is_some() { 2 * n } else { n };
+        if !unique_targets_disjoint_reads(
+            n_targets,
+            params.iter().copied().chain(normuon_vs.into_iter().flatten().copied()),
+            momenta.iter().chain(grads).copied(),
+        ) {
             return Ok(false);
         }
         let (b, (guards, ids)) =
             (first.backend()?, dedup_read_guards(momenta.iter().zip(grads).flat_map(|(&m, &g)| [m, g])));
-        let mut targets: Vec<&Tensor> = Vec::with_capacity(if normuon_vs.is_some() { 2 * n } else { n });
+        let mut targets: Vec<&Tensor> = Vec::with_capacity(n_targets);
         targets.extend_from_slice(params);
         if let Some(vs) = normuon_vs {
             targets.extend_from_slice(vs);

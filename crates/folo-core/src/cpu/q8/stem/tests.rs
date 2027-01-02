@@ -57,6 +57,42 @@ fn pack_f32_to_spd12_c4_matches_scalar_bit_exact() {
     }
 }
 
+fn check_stem_spd12_vs_conv(
+    (n, oh, ow, o, silu): (usize, usize, usize, usize, bool),
+    spd: &[u32],
+    cv: &QConv,
+    out_grid: Grid,
+    check_4t: bool,
+    tag: &str,
+    run: impl Fn(QOut<'_>) + Sync,
+) {
+    let (ohw, words) = (oh * ow, n * (o / 4) * oh * ow);
+    let spd_view = c4(spd, 0, 3 * ohw, 12, 0);
+    let pc_grids: Vec<Grid> =
+        (0..o).map(|i| Grid::from_range(-1.2 - 0.05 * i as f32, 3.0 + 0.1 * i as f32)).collect();
+    fn mk_out<'a>(pc: bool, data: &'a mut [u32], grids: &'a [Grid], grid: Grid) -> QOut<'a> {
+        if pc { QOut::U8PerChannel { data, grids } } else { QOut::U8 { data, grid } }
+    }
+    for pc in [false, true] {
+        let (mut got, mut want) = (alloc(n, o, ohw), alloc(n, o, ohw));
+        run(mk_out(pc, &mut got, &pc_grids, out_grid));
+        conv(&[spd_view], n, oh, ow, cv, None, mk_out(pc, &mut want, &pc_grids, out_grid));
+        assert_eq!(&got[..words], &want[..words], "{tag} pc={pc} n={n} {oh}x{ow} o={o} silu={silu}");
+        if check_4t && !pc {
+            let mut mt = alloc(n, o, ohw);
+            with_threads(4, || run(QOut::U8 { data: &mut mt, grid: out_grid }));
+            assert_eq!(&mt[..words], &want[..words], "{tag} 4t");
+            recycle(mt);
+        }
+        recycle(got);
+        recycle(want);
+    }
+    let (mut got_f, mut want_f) = (vec![0.0f32; n * o * ohw], vec![0.0f32; n * o * ohw]);
+    run(QOut::F32 { data: &mut got_f });
+    conv(&[spd_view], n, oh, ow, cv, None, QOut::F32 { data: &mut want_f });
+    assert_bits_eq(&got_f, &want_f, &format!("{tag} F32"));
+}
+
 #[test]
 fn stem_spd12_u8_matches_pack_plus_conv_bit_exact() {
     let mut rng = Rng::seed(0x5BD1_2002);
@@ -96,28 +132,9 @@ fn stem_spd12_u8_matches_pack_plus_conv_bit_exact() {
                 );
             }
         }
-        let spd_view = c4(&spd, 0, 3 * ohw, 12, 0);
-        let pc_grids: Vec<Grid> =
-            (0..o).map(|i| Grid::from_range(-1.2 - 0.05 * i as f32, 3.0 + 0.1 * i as f32)).collect();
-        fn mk_out<'a>(pc: bool, data: &'a mut [u32], grids: &'a [Grid], grid: Grid) -> QOut<'a> {
-            if pc { QOut::U8PerChannel { data, grids } } else { QOut::U8 { data, grid } }
-        }
-        for pc in [false, true] {
-            let (mut got, mut want) = (alloc(n, o, ohw), alloc(n, o, ohw));
-            stem_spd12_u8(&x_rgb0, n, h, w, &cv, mk_out(pc, &mut got, &pc_grids, out_grid));
-            conv(&[spd_view], n, oh, ow, &cv, None, mk_out(pc, &mut want, &pc_grids, out_grid));
-            assert_eq!(
-                &got[..n * (o / 4) * ohw],
-                &want[..n * (o / 4) * ohw],
-                "stem_spd12_u8 pc={pc} n={n} {oh}x{ow} o={o} silu={silu}"
-            );
-            recycle(got);
-            recycle(want);
-        }
-        let (mut got_f, mut want_f) = (vec![0.0f32; n * o * ohw], vec![0.0f32; n * o * ohw]);
-        stem_spd12_u8(&x_rgb0, n, h, w, &cv, QOut::F32 { data: &mut got_f });
-        conv(&[spd_view], n, oh, ow, &cv, None, QOut::F32 { data: &mut want_f });
-        assert_bits_eq(&got_f, &want_f, "stem_spd12_u8 F32");
+        check_stem_spd12_vs_conv((n, oh, ow, o, silu), &spd, &cv, out_grid, false, "stem_spd12_u8", |out| {
+            stem_spd12_u8(&x_rgb0, n, h, w, &cv, out);
+        });
     }
 }
 
@@ -131,61 +148,31 @@ fn stem_spd12_f32_matches_pack_plus_conv_bit_exact() {
         (1, 3, 9, 12, false), (1, 3, 15, 16, true), (1, 3, 16, 16, false), (1, 3, 24, 16, true),
         (1, 3, 25, 16, true), (2, 4, 49, 16, true), (1, 4, 320, 12, true),
     ];
+    let special =
+        [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.5 / 255.0, 1.5 / 255.0, 254.5 / 255.0, -0.0, 0.0];
     with_poison_uninit(|| {
         for (n, oh, ow, o, silu) in cases {
             let ((h, w), ohw) = ((2 * oh, 2 * ow), oh * ow);
-            let hw = h * w;
             let (mut x_f32, wt, bias) = (
-                rand_f32(&mut rng, n * 3 * hw, -0.15, 1.15),
+                rand_f32(&mut rng, n * 3 * h * w, -0.15, 1.15),
                 rand_f32(&mut rng, o * 12, -0.6, 0.6),
                 rand_f32(&mut rng, o, -0.4, 0.4),
             );
-            let special = [
-                f32::NAN,
-                f32::NEG_INFINITY,
-                f32::INFINITY,
-                0.5 / 255.0,
-                1.5 / 255.0,
-                254.5 / 255.0,
-                -0.0,
-                0.0,
-            ];
             let k = special.len().min(x_f32.len());
             x_f32[..k].copy_from_slice(&special[..k]);
             let cv = QConv::new(&wt, &bias, (o, 12, 1), 1, 0, silu, &pixel_grids);
 
             let mut spd = vec![0u32; n * 3 * ohw + SLACK];
             pack_f32_to_spd12_c4(&x_f32, n, h, w, &mut spd[..n * 3 * ohw]);
-            let spd_view = c4(&spd, 0, 3 * ohw, 12, 0);
-            let pc_grids: Vec<Grid> =
-                (0..o).map(|i| Grid::from_range(-1.2 - 0.05 * i as f32, 3.0 + 0.1 * i as f32)).collect();
-            fn mk_out<'a>(pc: bool, data: &'a mut [u32], grids: &'a [Grid], grid: Grid) -> QOut<'a> {
-                if pc { QOut::U8PerChannel { data, grids } } else { QOut::U8 { data, grid } }
-            }
-            for pc in [false, true] {
-                let (mut got, mut want) = (alloc(n, o, ohw), alloc(n, o, ohw));
-                stem_spd12_f32(&x_f32, n, h, w, &cv, mk_out(pc, &mut got, &pc_grids, out_grid));
-                conv(&[spd_view], n, oh, ow, &cv, None, mk_out(pc, &mut want, &pc_grids, out_grid));
-                assert_eq!(
-                    &got[..n * (o / 4) * ohw],
-                    &want[..n * (o / 4) * ohw],
-                    "stem_spd12_f32 pc={pc} n={n} {oh}x{ow} o={o} silu={silu}"
-                );
-                if ow == 49 && !pc {
-                    let mut mt = alloc(n, o, ohw);
-                    with_threads(4, || {
-                        stem_spd12_f32(&x_f32, n, h, w, &cv, QOut::U8 { data: &mut mt, grid: out_grid })
-                    });
-                    assert_eq!(&mt[..n * (o / 4) * ohw], &want[..n * (o / 4) * ohw], "stem_spd12_f32 4t");
-                    recycle(mt);
-                }
-                recycle(got);
-                recycle(want);
-            }
-            let (mut got_f, mut want_f) = (vec![0.0f32; n * o * ohw], vec![0.0f32; n * o * ohw]);
-            stem_spd12_f32(&x_f32, n, h, w, &cv, QOut::F32 { data: &mut got_f });
-            conv(&[spd_view], n, oh, ow, &cv, None, QOut::F32 { data: &mut want_f });
-            assert_bits_eq(&got_f, &want_f, "stem_spd12_f32 F32");
+            check_stem_spd12_vs_conv(
+                (n, oh, ow, o, silu),
+                &spd,
+                &cv,
+                out_grid,
+                ow == 49,
+                "stem_spd12_f32",
+                |out| stem_spd12_f32(&x_f32, n, h, w, &cv, out),
+            );
         }
     });
 }

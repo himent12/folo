@@ -25,6 +25,24 @@ fn check_matmul(a: &Tensor, b: &Tensor) -> Result<(usize, usize, usize, Shape)> 
     Ok((m, k, n, batch))
 }
 
+fn matmul_saved<'a>(
+    lhs: &'a Tensor,
+    rhs: &'a Tensor,
+    (x_req, y_req): (bool, bool),
+    active: bool,
+) -> smallvec::SmallVec<[&'a Tensor; 2]> {
+    let mut saved = smallvec::SmallVec::new();
+    if active {
+        if x_req {
+            saved.push(rhs);
+        }
+        if y_req {
+            saved.push(lhs);
+        }
+    }
+    saved
+}
+
 fn matmul_shape(batch: &Shape, r: usize, c: usize) -> Shape {
     let mut d: DimVec = batch.dims().iter().copied().collect();
     d.extend([r, c]);
@@ -137,15 +155,7 @@ impl Tensor {
             return Ok(out);
         }
         let (x_req, y_req) = (self.requires_grad(), other.requires_grad());
-        let mut saved: smallvec::SmallVec<[&Tensor; 2]> = smallvec::SmallVec::new();
-        if alpha != 0.0 {
-            if x_req {
-                saved.push(other);
-            }
-            if y_req {
-                saved.push(self);
-            }
-        }
+        let saved = matmul_saved(self, other, (x_req, y_req), alpha != 0.0);
         Ok(out.maybe_track_only_saved(OP, &[self, other], &saved, || {
             let (in_dt, dev) = (self.dtype(), self.device());
             let (x_shape, y_shape, y_rank) = (self.shape().clone(), other.shape().clone(), other.rank());
@@ -208,13 +218,7 @@ impl Tensor {
             return Ok(out);
         }
         let (x_req, y_req) = (self.requires_grad(), other.requires_grad());
-        let mut saved: smallvec::SmallVec<[&Tensor; 2]> = smallvec::SmallVec::new();
-        if x_req {
-            saved.push(other);
-        }
-        if y_req {
-            saved.push(self);
-        }
+        let saved = matmul_saved(self, other, (x_req, y_req), true);
         Ok(out.maybe_track_only_saved("matmul", &[self, other], &saved, || {
             let (x_shape, y_shape, y_rank) = (self.shape().clone(), other.shape().clone(), other.rank());
             let sx = y_req.then(|| self.captured());
