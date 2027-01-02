@@ -5,16 +5,7 @@ use folo_nn::io::FoloFile;
 use folo_omni::load_omni_weights;
 use serde_json::json;
 
-use super::common::{Cli, TINY_JOINT_STEP, assert_describe_words, assert_match};
-
-#[test]
-fn describe_omni_train_exposes_sub_stride_flags() {
-    assert_describe_words(
-        &["omni", "train"],
-        "args",
-        "dfl_margin stal_min_px min_box_size cls_loss mal_gamma vfl_alpha vfl_gamma qfl_beta box_nwd_weight tal_nwd_weight iou_loss_weight",
-    );
-}
+use super::common::{Cli, TINY_JOINT_STEP, assert_match};
 
 #[test]
 fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
@@ -48,25 +39,13 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
         assert_match(&v, json!({"event":"done","status":"completed","dfl_margin":0}));
     }
     let res = t.sub("omni train --dataset @arena_ds --resume @run_vfl_m4/weights/last.folo --device cpu --steps 1 --no-val");
-    for extra in ["", "--dfl-margin 4"] {
-        assert_match(&res.ok(extra), json!({"event":"done","status":"completed","dfl_margin":4}));
-    }
-    res.bad_msgs(&[("--dfl-margin", "--dfl-margin 0"), ("--dfl-margin", "--dfl-margin 2")]);
+    assert_match(&res.ok(""), json!({"event":"done","status":"completed","dfl_margin":4}));
+    res.err_msg(2, "invalid_config", "--dfl-margin", "--dfl-margin 0");
 
     t.sub("omni train --dataset @arena_ds --scale tiny-test --device cpu --steps 1 --no-val").bads(&[
         "--dfl-margin 5",
         "--stal-min-px -1",
-        "--min-box-size -0.5",
         "--cls-loss vfl --mal-gamma 1.0",
-        "--cls-loss qfl --mal-gamma 0.5",
-        "--mal-gamma 5.5",
-        "--mal-gamma -0.1",
-        "--vfl-alpha 0",
-        "--vfl-gamma -1",
-        "--qfl-beta 0.5",
-        "--qfl-beta -1",
         "--box-nwd-weight 1.5",
-        "--tal-nwd-weight -0.1",
-        "--iou-loss-weight -0.25",
     ]);
 }

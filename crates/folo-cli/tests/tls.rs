@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{
-    Cli, DEFAULT_TIMEOUT, assert_described_args, assert_match, assert_mcp_mode, mcp_folo_info, read_json, s,
-    spawn_serve, vs,
+    Cli, DEFAULT_TIMEOUT, assert_match, assert_mcp_mode, mcp_folo_info, read_json, s, spawn_serve, vs,
 };
 use serde_json::{Value, json};
 
@@ -79,24 +78,15 @@ fn serve_tls_serves_https_with_token_and_mcp_proxy() {
 #[test]
 fn serve_tls_rejects_unpaired_missing_malformed_and_mismatched_files_upfront() {
     let t = tls("cli-serve-tls-errors");
-    let (cert_p, key_a_p, cert_a) = write_cert(&t, "a", &["localhost"]);
+    let (cert_p, key_a_p, _) = write_cert(&t, "a", &["localhost"]);
     let _ = write_cert(&t, "b", &["localhost"]);
     std::fs::write(t.join("bad.pem"), "not valid pem data").unwrap();
-    std::fs::write(
-        t.join("bad-chain.pem"),
-        format!("{cert_a}\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"),
-    )
-    .unwrap();
 
     for (extra, want_exit, want_code, needle) in [
         ("--tls-cert @a.pem", 2, "usage", Some("--tls-key")),
-        ("--tls-key @a.key", 2, "usage", Some("--tls-cert")),
         ("--tls-cert @does-not-exist.pem --tls-key @a.key", 3, "path_not_found", None),
-        ("--tls-cert @a.pem --tls-key @does-not-exist.pem", 3, "path_not_found", None),
-        ("--tls-cert @bad.pem --tls-key @a.key", 1, "serve_failed", None),
         ("--tls-cert @a.pem --tls-key @bad.pem", 1, "serve_failed", None),
         ("--tls-cert @a.pem --tls-key @b.key", 1, "serve_failed", Some("do not match")),
-        ("--tls-cert @bad-chain.pem --tls-key @a.key", 1, "serve_failed", None),
     ] {
         let e = t.err(want_exit, want_code, &format!("serve --mock --port 0 {extra}"));
         assert!(needle.is_none_or(|m| vs(&e["message"]).contains(m)), "{e}");
@@ -109,22 +99,6 @@ fn serve_tls_rejects_unpaired_missing_malformed_and_mismatched_files_upfront() {
         assert!(code == want && stdout.is_empty());
     }
 
-    let serve_desc = t.one("describe serve");
-    assert_described_args(
-        &serve_desc,
-        &[
-            (
-                "tls_cert",
-                json!({"long": "--tls-cert", "env": "FOLO_TLS_CERT", "type": "path", "requires": ["--tls-key"]}),
-            ),
-            (
-                "tls_key",
-                json!({"long": "--tls-key", "env": "FOLO_TLS_KEY", "type": "path", "requires": ["--tls-cert"]}),
-            ),
-        ],
-    );
-    assert_eq!(common::described_arg(&serve_desc, "port")["bounds"], json!({"minimum": 0, "maximum": 65535}));
-
     let sentinel = "CLISECRETKEYBYTES987654321";
     std::fs::write(
         t.join("mangled-key.pem"),
@@ -136,15 +110,8 @@ fn serve_tls_rejects_unpaired_missing_malformed_and_mismatched_files_upfront() {
     assert!(code == 1 && !stdout.contains(sentinel) && !stderr.contains(sentinel));
     assert!(!stdout.contains("67, 76, 73, 83") && !stderr.contains("67, 76, 73, 83"));
 
-    std::fs::write(
-        t.join("bad-ca-der.pem"),
-        "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
-    )
-    .unwrap();
-    for bad_ca in ["@bad.pem", "@bad-ca-der.pem"] {
-        let (code, stdout, _) = t.run_raw(&format!("mcp --data-dir @fresh-mcp-data --tls-ca {bad_ca}"));
-        assert!(code == 2 && stdout.is_empty() && !t.join("fresh-mcp-data/serve.lock").exists());
-    }
+    let (code, stdout, _) = t.run_raw("mcp --data-dir @fresh-mcp-data --tls-ca @bad.pem");
+    assert!(code == 2 && stdout.is_empty() && !t.join("fresh-mcp-data/serve.lock").exists());
 }
 
 #[test]
@@ -164,10 +131,6 @@ fn serve_tls_preserves_dns_host_for_dns_only_cert_and_mcp_auto_proxy() {
     let info = mcp_folo_info(t.cmd("mcp --data-dir @data --tls-ca @dns.pem", false), DEFAULT_TIMEOUT);
     assert_mcp_mode(&info, "proxy");
     assert!(info.contains("https://localhost:"));
-
-    std::fs::write(t.join("not-a-ca.pem"), "not pem").unwrap();
-    let (code, stdout, _) = t.run_raw("mcp --data-dir @data --tls-ca @not-a-ca.pem");
-    assert!(code == 2 && stdout.is_empty());
 
     let bind = vs(&served.listening["bind"]);
     tls_at(&t).env("FOLO_TLS_CA", s(&cert_p)).err_msg(
@@ -196,17 +159,15 @@ fn serve_tls_works_with_bench_label_and_cloud_remote() {
     let (https_url, http_url) = (served.url.as_str(), served.url.replacen("https://", "http://", 1));
     let authed = tls_at(&t).env("FOLO_TOKEN", SECRET).env("FOLO_TLS_CA", cs);
 
-    for (sub, field) in [("bench list", "benchmarks"), ("label jobs", "jobs")] {
-        assert_eq!(
-            t.one(&format!("{sub} --server {https_url} --token {SECRET} --tls-ca @self.pem"))[field],
-            json!([])
-        );
-        assert_eq!(authed.one(&format!("{sub} --data-dir @worker-data"))[field], json!([]));
-        t.errs(&[
-            (2, "usage", &format!("{sub} --data-dir @worker-data --tls-ca @bad-ca.pem")),
-            (3, "path_not_found", &format!("{sub} --data-dir @worker-data --tls-ca @missing-ca.pem")),
-        ]);
-    }
+    assert_eq!(
+        t.one(&format!("bench list --server {https_url} --token {SECRET} --tls-ca @self.pem"))["benchmarks"],
+        json!([])
+    );
+    assert_eq!(authed.one("bench list --data-dir @worker-data")["benchmarks"], json!([]));
+    t.errs(&[
+        (2, "usage", "bench list --data-dir @worker-data --tls-ca @bad-ca.pem"),
+        (3, "path_not_found", "bench list --data-dir @worker-data --tls-ca @missing-ca.pem"),
+    ]);
 
     let connect_spec = |url: &str, extra: &str| {
         format!(

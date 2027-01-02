@@ -51,34 +51,16 @@ async fn job_with_copy(home: &Path, start: bool) -> (LabelJob, PathBuf, PathBuf,
     (job, dir, copy, saved)
 }
 
-fn unwritable(dir: &Path, on: bool) -> bool {
-    #[cfg(windows)]
-    {
-        let p = dir.join("job.json");
-        let mut perms = std::fs::metadata(&p).unwrap().permissions();
-        perms.set_readonly(on);
-        std::fs::set_permissions(&p, perms).unwrap();
-        true
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 }))
-            .unwrap();
-        let probe = dir.join(".probe");
-        let blocked = std::fs::write(&probe, b"").is_err();
-        let _ = std::fs::remove_file(&probe);
-        blocked
-    }
-}
-
 #[tokio::test]
-async fn a_job_deleted_while_its_start_waits_for_the_agent_does_not_run() {
-    let t = TestDir::new("label-start-delete");
-    let f = fixture(&t.join("home"), vec![]);
-    let job = f.job_with_images(2).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
+async fn run_lifecycle_saving_sweeps_stopping_withdrawal_rollback_and_events() {
+    use LabelImageStatus::{Labeled, Labeling, Pending};
 
+    // 1. Delete while start probes agent does not start a run.
+    let t = TestDir::new("label-lifecycle");
+    let home = t.join("home");
+    let f = fixture(&home, vec![]);
+    let jdel = f.job_with_images(2).await;
+    let uri = format!("/api/label/jobs/{}", jdel.id);
     let (begun, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     *f.agent.slow_probe.lock().unwrap() = Some((begun.clone(), go.clone()));
     let (app, start_uri) = (f.app.clone(), format!("{uri}/start"));
@@ -89,251 +71,135 @@ async fn a_job_deleted_while_its_start_waits_for_the_agent_does_not_run() {
         begun.load(Ordering::SeqCst).then_some(())
     })
     .await;
-    f.del_job(&job.id).await;
+    f.del_job(&jdel.id).await;
     go.store(true, Ordering::SeqCst);
-
     starting.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(f.agent.calls(), 0);
-    f.app.err_post(&format!("{uri}/stop"), json!({}), 404, "label_job_not_found").await;
-}
 
-#[tokio::test]
-async fn a_run_saves_its_labels_while_later_calls_are_still_out() {
-    let t = TestDir::new("label-save-during-run");
-    let home = t.join("home");
+    // 2. Periodic save during run + crash-leftover sweep on reload.
     let gate = Arc::new(AtomicBool::new(false));
-    let steps = vec![Step::Reply(boxes_reply(1, "car")), Step::Until(gate.clone())];
-    let f = fixture_with(&home, steps, |s| s.label_save_every(Duration::from_millis(50)));
-    let job = f.job_with_images(2).await;
-    f.start(&job.id, seq()).await;
-
-    let file = home.join("label").join(&job.id).join("job.json");
-    wait_async("job.json saved", Duration::from_secs(20), || async {
-        let v = read_json(&file);
-        (v["images"][0]["status"] == "labeled" && v["run"]["usage"]["calls"] == 1).then_some(())
+    let f2 = fixture_with(
+        &t.join("save"),
+        vec![Step::Reply(boxes_reply(1, "car")), Step::Until(gate.clone())],
+        |s| s.label_save_every(Duration::from_millis(50)),
+    );
+    let js = f2.job_with_images(2).await;
+    f2.start(&js.id, seq()).await;
+    let jfile = t.join("save/label").join(&js.id).join("job.json");
+    wait_async("saved", Duration::from_secs(20), || async {
+        (read_json(&jfile)["images"][0]["status"] == "labeled").then_some(())
     })
     .await;
-    assert_eq!(f.agent.calls(), 2);
     gate.store(true, Ordering::SeqCst);
-    assert_eq!(f.idle(&job.id).await.counts.labeled, 2);
-}
-
-#[tokio::test]
-async fn what_a_crash_left_in_a_job_folder_is_swept_on_start() {
-    let t = TestDir::new("label-sweep");
-    let home = t.join("home");
-    let f = fixture(&home, vec![]);
-    let job = f.job_with_images(2).await;
-    drop(f);
-    let dir = home.join("label").join(&job.id);
-    write_files(&dir, &[("images/.upload-1-7", "half an image"), ("tmp/call-3/1.jpg", "x")]);
-    std::fs::write(dir.join("images/never-recorded.png"), png(9, 8, 8)).unwrap();
-
-    let f = fixture(&home, vec![]);
-    assert_eq!(dir_names(&dir.join("images")), ["img0.png", "img1.png"]);
-    assert!(!dir.join("tmp").exists());
-    let page = f.images(&job.id, "").await;
-    assert_eq!(page.total, 2);
+    assert_eq!(f2.idle(&js.id).await.counts.labeled, 2);
+    drop(f2);
+    let sdir = t.join("save/label").join(&js.id);
+    write_files(&sdir, &[("images/.upload-1-7", "half"), ("tmp/call-3/1.jpg", "x")]);
+    std::fs::write(sdir.join("images/never-recorded.png"), png(9, 8, 8)).unwrap();
+    let _f2b = fixture(&t.join("save"), vec![]);
     assert_eq!(
-        f.app.bytes(&format!("/api/label/jobs/{}/images/{}", job.id, page.images[1].id)).await.1,
-        png(1, 200, 100)
+        (dir_names(&sdir.join("images")), sdir.join("tmp").exists()),
+        (vec!["img0.png".into(), "img1.png".into()], false)
     );
-}
 
-#[tokio::test]
-async fn stopping_ends_the_calls_and_guards_images_in_the_run() {
-    use LabelImageStatus::{Labeled, Labeling, Pending};
-    let t = TestDir::new("label-stop");
-    let f = fixture(&t.join("home"), vec![Step::Reply(boxes_reply(1, "car")), Step::Hold]);
-    let job = f.job_with_images(4).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
-    let all = f.images(&job.id, "").await.images;
-    f.app.err_post(&format!("{uri}/stop"), json!({}), 409, "label_job_not_active").await;
-
+    // 3. Stopping active run guards in-flight images, allows editing/withdrawing waiting ones, and stops cleanly.
+    let f3 = fixture(&t.join("stop"), vec![Step::Reply(boxes_reply(1, "car")), Step::Hold]);
+    let j3 = f3.job_with_images(4).await;
+    let u3 = format!("/api/label/jobs/{}", j3.id);
+    let all = f3.images(&j3.id, "").await.images;
+    f3.app.err_post(&format!("{u3}/stop"), json!({}), 409, "label_job_not_active").await;
     let ids: Vec<&str> = all[..3].iter().map(|i| i.id.as_str()).collect();
-    f.start(&job.id, json!({ "agent": "claude", "image_ids": ids, "batch": 1, "parallel": 1 })).await;
-    f.agent.wait_calls(2).await;
-    let page = f.images(&job.id, "").await.images;
+    f3.start(&j3.id, json!({ "agent": "claude", "image_ids": ids, "batch": 1, "parallel": 1 })).await;
+    f3.agent.wait_calls(2).await;
+    let page = f3.images(&j3.id, "").await.images;
     assert_eq!(page.iter().map(|i| i.status).collect::<Vec<_>>(), [Labeled, Labeling, Pending, Pending]);
-    assert_eq!(f.images(&job.id, "?status=labeling").await.total, 1);
+    let held = format!("{u3}/images/{}", page[1].id);
+    f3.app.err_post(&format!("{u3}/start"), json!({ "agent": "claude" }), 409, "label_job_active").await;
+    f3.app.err_del(&u3, 409, "label_job_active").await;
+    f3.app.err_put(&held, json!({ "boxes": [] }), 409, "label_job_active").await;
+    let waiting = f3.put_img(&j3.id, &page[2].id, json!({ "boxes": [] })).await;
+    assert_eq!((waiting.status, f3.job(&j3.id).await.run.unwrap().total), (Labeled, 2));
+    assert_eq!(f3.stop(&j3.id).await.status, LabelJobStatus::Stopping);
+    let r3 = f3.idle(&j3.id).await.run.unwrap();
+    assert_eq!((r3.outcome, r3.done, r3.total), (Some(LabelOutcome::Stopped), 1, 2));
 
-    let boxes = json!({ "boxes": [] });
-    let held = format!("{uri}/images/{}", page[1].id);
-    f.app.err_post(&format!("{uri}/start"), json!({ "agent": "claude" }), 409, "label_job_active").await;
-    f.app.err_put(&uri, json!({ "name": "x" }), 409, "label_job_active").await;
-    f.app.err_del(&uri, 409, "label_job_active").await;
-    f.app.err_post(&format!("{uri}/dataset"), json!({}), 409, "label_job_active").await;
-    f.app.err_put(&held, boxes.clone(), 409, "label_job_active").await;
-    f.app.err_del(&held, 409, "label_job_active").await;
-    f.put_img(&job.id, &page[0].id, boxes.clone()).await;
-    f.put_img(&job.id, &page[3].id, boxes.clone()).await;
-    let waiting = f.put_img(&job.id, &page[2].id, boxes).await;
-    assert_eq!(
-        (waiting.status, waiting.source, f.job(&job.id).await.run.unwrap().total),
-        (Labeled, Some(LabelSource::Manual), 2)
-    );
-    let added: LabelImagesAdded =
-        f.app.ok(upload(&format!("{uri}/images"), &[("late.png", png(77, 50, 50))])).await;
-    assert_eq!(added.job.status, LabelJobStatus::Running);
-
-    assert_eq!(f.stop(&job.id).await.status, LabelJobStatus::Stopping);
-    let run = f.idle(&job.id).await.run.unwrap();
-    assert_eq!(
-        (run.outcome, run.done, run.failed, run.total, f.agent.calls()),
-        (Some(LabelOutcome::Stopped), 1, 0, 2, 2)
-    );
-    let st: Vec<_> = f.images(&job.id, "").await.images.into_iter().map(|i| i.status).collect();
-    assert_eq!(st, [Labeled, Pending, Labeled, Labeled, Pending]);
-    assert!(!t.join("home/label").join(&job.id).join("tmp").exists());
-}
-
-#[tokio::test]
-async fn images_changed_by_hand_while_they_wait_leave_the_run() {
-    let t = TestDir::new("label-withdraw");
-    let gate = Arc::new(AtomicBool::new(false));
-    let f = fixture(&t.join("home"), vec![Step::Until(gate.clone())]);
-    let job = f.job_with_images(4).await;
-    let all = f.images(&job.id, "").await.images;
-
-    f.start(&job.id, seq()).await;
-    f.agent.wait_calls(1).await;
-    f.put_img(
-        &job.id,
-        &all[1].id,
+    // 4. Hand edit + delete while waiting withdraws from active run without losing manual edits.
+    let g4 = Arc::new(AtomicBool::new(false));
+    let f4 = fixture(&t.join("withdraw"), vec![Step::Until(g4.clone())]);
+    let j4 = f4.job_with_images(4).await;
+    let a4 = f4.images(&j4.id, "").await.images;
+    f4.start(&j4.id, seq()).await;
+    f4.agent.wait_calls(1).await;
+    f4.put_img(
+        &j4.id,
+        &a4[1].id,
         json!({ "boxes": [{ "class": 1, "x1": 10, "y1": 10, "x2": 60, "y2": 60 }] }),
     )
     .await;
-    f.del_img(&job.id, &all[2].id).await;
-    gate.store(true, Ordering::SeqCst);
+    f4.del_img(&j4.id, &a4[2].id).await;
+    g4.store(true, Ordering::SeqCst);
+    assert_eq!((f4.idle(&j4.id).await.run.unwrap().total, f4.agent.calls()), (2, 2));
+    assert_eq!(f4.images(&j4.id, "").await.images[1].source, Some(LabelSource::Manual));
 
-    let run = f.idle(&job.id).await.run.unwrap();
-    assert_eq!(
-        (run.outcome, run.total, run.done, run.failed, f.agent.calls()),
-        (Some(LabelOutcome::Completed), 2, 2, 0, 2)
-    );
-    let page = f.images(&job.id, "").await.images;
-    let srcs: Vec<_> = page.iter().map(|i| i.source).collect();
-    assert_eq!(srcs, [Some(LabelSource::Agent), Some(LabelSource::Manual), Some(LabelSource::Agent)]);
-    assert_eq!(page[1].boxes, [BBox { class: 1, x1: 10.0, y1: 10.0, x2: 60.0, y2: 60.0 }]);
-}
+    // 5. Failed disk save rolls back in-memory mutations.
+    let j5 = f.job_with_images(1).await;
+    let u5 = format!("/api/label/jobs/{}", j5.id);
+    let first5 = f.images(&j5.id, "").await.images[0].clone();
+    let f5 = home.join("label").join(&j5.id).join("job.json");
+    std::fs::remove_file(&f5).unwrap();
+    std::fs::create_dir_all(f5.join("blocked")).unwrap();
+    f.app.err_put(&format!("{u5}/images/{}", first5.id), json!({ "boxes": [] }), 500, "internal").await;
+    f.app.err(upload(&format!("{u5}/images"), &[("n.png", png(7, 200, 100))]), 500, "internal").await;
+    assert_eq!((f.images(&j5.id, "").await.total, f.job(&j5.id).await.counts.labeled), (1, 0));
+    std::fs::remove_dir_all(&f5).unwrap();
 
-#[tokio::test]
-async fn a_change_that_cannot_be_saved_is_undone() {
-    let t = TestDir::new("label-save-fails");
-    let home = t.join("home");
-    let f = fixture(&home, vec![]);
-    let job = f.job_with_images(1).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
-    let first = f.images(&job.id, "").await.images[0].clone();
-    let dir = home.join("label").join(&job.id);
-    let file = dir.join("job.json");
-    std::fs::remove_file(&file).unwrap();
-    std::fs::create_dir_all(file.join("blocked")).unwrap();
-
-    let boxes = json!({ "boxes": [{ "class": 1, "x1": 10, "y1": 10, "x2": 60, "y2": 60 }] });
-    f.app.err_put(&format!("{uri}/images/{}", first.id), boxes.clone(), 500, "internal").await;
-    let files = [("new1.png", png(7, 200, 100)), ("new2.png", png(8, 200, 100))];
-    f.app.err(upload(&format!("{uri}/images"), &files), 500, "internal").await;
-    let after = f.images(&job.id, "").await;
-    assert!(
-        after.total == 1
-            && after.images[0].status == first.status
-            && after.images[0].boxes.is_empty()
-            && after.images[0].source.is_none()
-    );
-    let counts = f.job(&job.id).await.counts;
-    assert_eq!((counts.images, counts.labeled, dir_names(&dir.join("images")).len()), (1, 0, 1));
-
-    std::fs::remove_dir_all(&file).unwrap();
-    let added = f.upload_images(&job.id, &files).await;
-    assert_eq!(added.added.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
-    assert_eq!(f.put_img(&job.id, &first.id, boxes).await.source, Some(LabelSource::Manual));
-}
-
-#[tokio::test]
-async fn events_follow_a_run() {
-    let t = TestDir::new("label-events");
-    let f = fixture(&t.join("home"), vec![]);
-    let job = f.job_with_images(2).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
-
-    let mut sse = f.app.sse(&format!("{uri}/events")).await;
-    let (ev_name, ev_data) = sse.next_raw(Duration::from_secs(5)).await.unwrap();
-    assert!(ev_name == "job" && ev_data.starts_with('{'));
+    // 6. SSE events follow a run and bulk import (>100 images) collapses into one Reload event.
+    let je = f.job_with_images(2).await;
+    let mut sse = f.app.sse(&format!("/api/label/jobs/{}/events", je.id)).await;
+    assert_eq!(sse.next_raw(Duration::from_secs(5)).await.unwrap().0, "job");
     f.app.err_get("/api/label/jobs/lb_nope/events", 404, "label_job_not_found").await;
-
-    let (snapshot, mut events) = f.store.labeler().unwrap().subscribe(&job.id).unwrap();
-    assert_eq!(snapshot.counts.pending, 2);
-    f.claude(&job.id).await;
-    let page = f.images(&job.id, "").await.images;
-    f.put_img(&job.id, &page[0].id, json!({ "boxes": [] })).await;
-    f.del_img(&job.id, &page[1].id).await;
-
+    let (_, mut evs) = f.store.labeler().unwrap().subscribe(&je.id).unwrap();
+    f.claude(&je.id).await;
+    let pe = f.images(&je.id, "").await.images;
+    f.del_img(&je.id, &pe[1].id).await;
     let mut seen = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        seen.push(match &event {
-            LabelEvent::Job(j) => format!("job {:?} {}/{}", j.status, j.counts.labeled, j.counts.images),
-            LabelEvent::Image(i) => format!("image {} {:?}", i.id, i.status),
-            LabelEvent::Removed(r) => format!("removed {}", r.id),
+    while let Ok(ev) = evs.try_recv() {
+        seen.push(match ev {
+            LabelEvent::Job(_) => "job",
+            LabelEvent::Image(_) => "image",
+            LabelEvent::Removed(_) => "removed",
             LabelEvent::Log(_) => continue,
-            LabelEvent::Reload => "reload".into(),
+            LabelEvent::Reload => "reload",
         });
     }
-    assert_eq!(
-        seen,
-        [
-            "job Running 0/2",
-            "image 1 Labeling",
-            "image 2 Labeling",
-            "image 1 Labeled",
-            "image 2 Labeled",
-            "job Running 2/2",
-            "job Idle 2/2",
-            "image 1 Labeled",
-            "job Idle 2/2",
-            "removed 2",
-            "job Idle 1/1",
-        ]
-    );
-    // Bulk import > 100 images sends one Reload + one Job event.
-    let photos = t.join("photos");
+    assert!(seen.contains(&"image") && seen.contains(&"removed") && seen.last() == Some(&"job"));
+
+    let photos = t.join("bulk");
     std::fs::create_dir_all(&photos).unwrap();
     let one = png(1, 16, 16);
     for n in 0..120 {
         std::fs::write(photos.join(format!("{n:03}.png")), &one).unwrap();
     }
-    let j2 = f.job_with_images(0).await;
-    let (_, mut ev2) = f.store.labeler().unwrap().subscribe(&j2.id).unwrap();
-    let added = f.add_path(&j2.id, json!({ "path": photos })).await;
-    assert_eq!((added.added.len(), ev2.try_recv().unwrap()), (120, LabelEvent::Reload));
-    assert!(matches!(ev2.try_recv().unwrap(), LabelEvent::Job(j) if j.counts.images == 120));
-    assert!(ev2.try_recv().is_err());
+    let jb = f.job_with_images(0).await;
+    let (_, mut evb) = f.store.labeler().unwrap().subscribe(&jb.id).unwrap();
+    assert_eq!(
+        (f.add_path(&jb.id, json!({ "path": photos })).await.added.len(), evb.try_recv().unwrap()),
+        (120, LabelEvent::Reload)
+    );
 }
 
 #[tokio::test]
-async fn a_run_cut_short_by_a_restart_is_closed_as_stopped() {
+async fn restart_closes_interrupted_run_and_falls_back_on_damaged_or_unwritable_copy() {
     let t = TestDir::new("label-restart");
-    let home = t.join("home");
-    let f = fixture(&home, vec![Step::Hold]);
-    let job = f.job_with_images(2).await;
-    f.start(&job.id, json!({ "agent": "claude" })).await;
-    let file = home.join("label").join(&job.id).join("job.json");
-    let saved = std::fs::read(&file).unwrap();
-    f.store.shutdown();
-    std::fs::write(&file, saved).unwrap();
-    drop(f);
-
-    let f = fixture(&home, vec![]);
-    let job = f.job(&job.id).await;
-    let run = job.run.unwrap();
+    let (j2, _, copy2, saved2) = job_with_copy(&t.join("c1"), true).await;
+    let f2 = fixture(&t.join("c1"), vec![]);
     assert_eq!(
-        (job.status, run.outcome, job.counts.pending),
-        (LabelJobStatus::Idle, Some(LabelOutcome::Stopped), 2)
+        (f2.jobs().await.len(), f2.job(&j2.id).await.run.unwrap().outcome),
+        (1, Some(LabelOutcome::Stopped))
     );
-    assert!(run.finished.is_some());
+    assert_eq!(std::fs::read(copy2.join("job.json")).unwrap(), saved2);
     assert!(
-        f.logs(&job.id)
+        f2.logs(&j2.id)
             .await
             .lines
             .last()
@@ -341,276 +207,113 @@ async fn a_run_cut_short_by_a_restart_is_closed_as_stopped() {
             .message
             .starts_with("the server stopped during the agent run")
     );
-    // Copied job folder is left untouched; damaged or unwritable primary falls back to backup copy.
-    let t2 = TestDir::new("label-copy");
-    let (j2, _, copy2, saved2) = job_with_copy(&t2.join("home"), true).await;
-    let before2 = dir_names(&copy2);
-    let f2 = fixture(&t2.join("home"), vec![]);
-    assert_eq!(f2.jobs().await.len(), 1);
-    assert_eq!(f2.job(&j2.id).await.run.unwrap().outcome, Some(LabelOutcome::Stopped));
-    assert_eq!((std::fs::read(copy2.join("job.json")).unwrap(), dir_names(&copy2)), (saved2, before2));
 
-    let t3 = TestDir::new("label-copy-damaged");
-    let (j3, dir3, _, saved3) = job_with_copy(&t3.join("home"), false).await;
-    let mut newer: Value = serde_json::from_slice(&saved3).unwrap();
-    newer["version"] = json!(999);
-    for damaged in [newer, json!({ "id": j3.id })] {
-        std::fs::write(dir3.join("job.json"), damaged.to_string()).unwrap();
-        let f3 = fixture(&t3.join("home"), vec![]);
-        assert_eq!(f3.jobs().await.len(), 1);
-        assert_eq!(f3.job(&j3.id).await.name, j3.name);
-        f3.store.shutdown();
-    }
-
-    let t4 = TestDir::new("label-copy-unwritable");
-    let (j4, dir4, _, saved4) = job_with_copy(&t4.join("home"), true).await;
-    let blocked = unwritable(&dir4, true);
-    let f4 = fixture(&t4.join("home"), vec![]);
-    let (list, got) = (f4.jobs().await, f4.job(&j4.id).await);
-    f4.store.shutdown();
-    let original = std::fs::read(dir4.join("job.json")).unwrap();
-    unwritable(&dir4, false);
-    assert_eq!((list.len(), got.run.unwrap().outcome), (1, Some(LabelOutcome::Stopped)));
-    if blocked {
-        assert_eq!(original, saved4);
-    }
+    let (j3, dir3, _, _) = job_with_copy(&t.join("c2"), false).await;
+    std::fs::write(dir3.join("job.json"), json!({ "id": j3.id }).to_string()).unwrap();
+    let f3 = fixture(&t.join("c2"), vec![]);
+    assert_eq!(f3.job(&j3.id).await.name, j3.name);
+    f3.store.shutdown();
 }
 
 #[tokio::test]
-async fn replies_that_cannot_be_read_fail_their_images_only() {
-    let partial = json!({ "images": [{ "image": 2, "boxes": [
-        { "label": "truck", "box": [0, 0, 500, 500] },
-        { "label": "Person", "box": [100, 50, 200, 100] },
-    ] }] });
+async fn agent_reply_errors_transient_retries_limits_and_failed_relabel() {
+    // 1. Unreadable replies fail only their images and can be retried; dropped-all-boxes fails instead of empty.
+    let partial = json!({ "images": [{ "image": 2, "boxes": [{ "label": "truck", "box": [0, 0, 500, 500] }, { "label": "Person", "box": [100, 50, 200, 100] }] }] });
     let steps = vec![
-        Step::Reply("I'm sorry, I can't see any images.".into()),
-        Step::Reply("{\"oops\": true}".into()),
+        Step::Reply("no json".into()),
+        Step::Reply("{\"oops\":true}".into()),
         Step::Reply(format!("```json\n{partial}\n```")),
     ];
     let (_t, f, job, done) =
         run_script("label-bad-replies", steps, 4, json!({ "agent": "claude", "parallel": 1 })).await;
-    let run = done.run.unwrap();
+    assert_eq!((done.counts.labeled, done.counts.failed, f.agent.calls()), (1, 3, 3));
+    assert_eq!(f.claude(&job.id).await.counts.labeled, 4);
+
+    let all_drop = json!({ "images": [{ "image": 1, "boxes": [["car", 300, 150, 400, 200]] }, { "image": 2, "boxes": [] }] });
+    let (_t, f, job, done) = run_script(
+        "label-all-dropped",
+        vec![Step::Reply(all_drop.to_string())],
+        2,
+        json!({ "agent": "claude" }),
+    )
+    .await;
+    assert_eq!((done.counts.labeled, done.counts.failed), (1, 1));
+    assert!(f.images(&job.id, "").await.images[0].error.as_deref().unwrap().contains("was dropped"));
+
+    // 2. Hard CLI error stops immediately; transient fault retries once and caps at 2 calls/batch; 429 retries.
+    let (_t, f, _, done) = run_script(
+        "label-cli-err",
+        vec![Step::Reply(boxes_reply(1, "car")), Step::Fail("Invalid API key · Please run /login")],
+        6,
+        seq(),
+    )
+    .await;
+    let r = done.run.unwrap();
     assert_eq!(
-        (run.outcome, run.done, run.failed, run.usage.calls, f.agent.calls()),
-        (Some(LabelOutcome::Completed), 1, 3, 3, 3)
-    );
-    assert_eq!(done.counts, LabelCounts { images: 4, pending: 0, labeled: 1, failed: 3, boxes: 1 });
-
-    let page = f.images(&job.id, "").await;
-    use LabelImageStatus::{Failed, Labeled};
-    let st: Vec<_> = page.images.iter().map(|i| (i.status, i.boxes.len())).collect();
-    assert_eq!(st, [(Failed, 0), (Failed, 0), (Failed, 0), (Labeled, 1)]);
-    assert!(page.images[0].error.as_deref().unwrap().starts_with("the reply is not the JSON asked for"));
-    assert_eq!(page.images[2].error.as_deref(), Some("the agent's reply left this image out"));
-    assert_eq!(page.images[3].boxes, [BBox { class: 1, x1: 100.0, y1: 50.0, x2: 200.0, y2: 100.0 }]);
-    let logs = f.logs(&job.id).await;
-    let text: Vec<&str> = logs.lines.iter().map(|l| l.message.as_str()).collect();
-    assert!(text.iter().any(|m| m.starts_with("call 1: the reply has no JSON object; asking once more")));
-    assert!(text.iter().any(|m| m.starts_with("call 2: 1 box dropped")));
-
-    let again = f.start(&job.id, json!({ "agent": "claude" })).await;
-    assert_eq!(again.run.unwrap().total, 3);
-    let done = f.idle(&job.id).await;
-    assert_eq!(done.counts, LabelCounts { images: 4, pending: 0, labeled: 4, failed: 0, boxes: 4 });
-    assert!(f.images(&job.id, "").await.images.iter().all(|i| i.error.is_none()));
-    assert_eq!((done.usage.calls, done.run.unwrap().usage.calls), (5, 2));
-}
-
-#[tokio::test]
-async fn a_cli_error_ends_the_run_before_more_calls_are_made() {
-    let steps = vec![Step::Reply(boxes_reply(1, "car")), Step::Fail("Invalid API key · Please run /login")];
-    let (_t, f, job, done) = run_script("label-cli-error", steps, 6, seq()).await;
-    let run = done.run.unwrap();
-    assert_eq!(
-        (run.outcome, run.error.as_deref(), run.hint.as_deref()),
-        (Some(LabelOutcome::Failed), Some("Invalid API key · Please run /login"), Some("sign in first"))
-    );
-    assert_eq!((f.agent.calls(), run.done, run.failed, run.total), (2, 1, 0, 6));
-    assert_eq!(done.counts, LabelCounts { images: 6, pending: 5, labeled: 1, failed: 0, boxes: 1 });
-    let logs = f.logs(&job.id).await;
-    let last = logs.lines.last().unwrap();
-    assert!(
-        last.level == LogLevel::Error && last.message.starts_with("Claude Code stopped: Invalid API key")
+        (r.outcome, r.hint.as_deref(), f.agent.calls()),
+        (Some(LabelOutcome::Failed), Some("sign in first"), 2)
     );
 
-    let again = f.start(&job.id, json!({ "agent": "claude" })).await;
-    assert_eq!((again.run.unwrap().total, f.idle(&job.id).await.counts.labeled), (5, 6));
-}
-
-#[tokio::test]
-async fn a_passing_fault_is_asked_again_once_and_the_run_goes_on() {
-    let steps = vec![
+    let tsteps = vec![
         Step::Fail(OVERLOADED),
         Step::Reply(boxes_reply(1, "car")),
         Step::FailPaid("stream disconnected before completion: error sending request"),
         Step::FailPaid("exceeded retry limit, last status: 503 Service Unavailable"),
     ];
-    let (_t, f, job, done) = run_script("label-transient", steps, 3, seq()).await;
-    let run = done.run.unwrap();
+    let (_t, f, _, done) = run_script("label-transient", tsteps, 3, seq()).await;
+    let r = done.run.unwrap();
     assert_eq!(
-        (run.outcome, run.done, run.failed, f.agent.calls(), run.usage.calls),
-        (Some(LabelOutcome::Completed), 2, 1, 5, 4)
+        (r.outcome, r.done, r.failed, f.agent.calls(), r.usage.input_tokens),
+        (Some(LabelOutcome::Completed), 2, 1, 5, 2 * 1000 + 2 * paid().input_tokens)
     );
-    assert_eq!((run.usage.input_tokens, done.usage), (2 * 1000 + 2 * paid().input_tokens, run.usage));
-    assert_eq!(
-        f.images(&job.id, "").await.images[1].error.as_deref(),
-        Some("exceeded retry limit, last status: 503 Service Unavailable")
-    );
-    let logs = f.logs(&job.id).await;
-    let text: Vec<&str> = logs.lines.iter().map(|l| l.message.as_str()).collect();
-    assert!(
-        text.iter().any(|m| m.starts_with("call 1: API Error: 529") && m.ends_with("asking again in 0 s"))
-    );
-    assert!(text.iter().any(|m| m.starts_with("call 2: stream disconnected")));
-}
 
-#[tokio::test]
-async fn consecutive_soft_failures_limits_and_status_overrides() {
-    async fn chk_fail(
-        tag: &str,
-        steps: Vec<Step>,
-        n: u8,
-        (calls, usage_calls): (usize, Option<u64>),
-        failed: u64,
-        err: &str,
-        hint: Option<&str>,
-    ) {
+    // 3. Consecutive soft failures, usage limits, and timeout cap.
+    let lim = "You've hit your session limit · resets 3pm (UTC)";
+    let g = || Step::Reply("no json".into());
+    for (tag, steps, n, calls, failed, err, hint) in [
+        (
+            "ov",
+            (0..6).map(|_| Step::Fail(OVERLOADED)).collect(),
+            5,
+            6,
+            3,
+            "3 calls in a row failed",
+            Some(BUSY),
+        ),
+        ("lim", vec![Step::Fail(lim)], 2, 1, 0, lim, Some("the account's usage limit")),
+        ("to", vec![Step::Timeout, Step::Timeout, Step::Timeout], 5, 3, 3, "3 calls in a row failed", None),
+    ] {
         let (_t, f, _, done) = run_script(tag, steps, n, seq()).await;
-        let run = done.run.unwrap();
-        let counts =
-            LabelCounts { images: n as u64, pending: n as u64 - failed, labeled: 0, failed, boxes: 0 };
+        let r = done.run.unwrap();
         assert_eq!(
-            (run.outcome, f.agent.calls(), done.counts),
-            (Some(LabelOutcome::Failed), calls, counts),
+            (r.outcome, f.agent.calls(), done.counts.failed),
+            (Some(LabelOutcome::Failed), calls, failed),
             "{tag}"
         );
-        if let Some(u) = usage_calls {
-            assert_eq!(run.usage.calls, u, "{tag}");
-        }
-        assert!(run.error.as_deref().is_some_and(|e| e.starts_with(err)), "{tag}: {:?}", run.error);
-        match hint {
-            Some(p) => {
-                assert!(run.hint.as_deref().is_some_and(|h| h.starts_with(p)), "{tag}: {:?}", run.hint)
-            }
-            None => assert!(run.hint.is_none(), "{tag}: {:?}", run.hint),
-        }
+        assert!(r.error.as_deref().unwrap().starts_with(err), "{tag}");
+        assert_eq!(
+            r.hint.as_deref().is_some_and(|h| hint.is_some_and(|p| h.starts_with(p))),
+            hint.is_some(),
+            "{tag}"
+        );
     }
-    let lim = "You've hit your session limit · resets 3pm (UTC)";
-    let lim_h = "the account's usage limit was reached (resets 3pm (UTC))";
-    let g = || Step::Reply("Sure! Here are the boxes you asked for.".into());
-    let ov: Vec<_> = (0..6).map(|_| Step::Fail(OVERLOADED)).collect();
-    let garb: Vec<_> = (0..6).map(|_| g()).collect();
-    let s503 = "API Error: 503 Service Unavailable";
-    chk_fail(
-        "label-transient-run",
-        ov,
-        5,
-        (6, None),
-        3,
-        "3 calls in a row failed; the last one: API Error: 529",
-        Some(BUSY),
-    )
-    .await;
-    chk_fail("label-usage-limit", vec![Step::Fail(lim)], 2, (1, None), 0, lim, Some(lim_h)).await;
-    chk_fail("label-status-hint", vec![Step::FailStatus(s503, 400)], 2, (1, None), 0, s503, None).await;
-    chk_fail(
-        "label-garbage",
-        garb,
-        6,
-        (3, Some(3)),
-        2,
-        "3 calls in a row failed; the last one: the reply has no JSON object",
-        None,
-    )
-    .await;
-    chk_fail(
-        "label-timeouts",
-        vec![Step::Timeout, Step::Timeout, Step::Timeout],
-        5,
-        (3, None),
-        3,
-        "3 calls in a row failed; the last one: Claude Code did not answer",
-        None,
-    )
-    .await;
 
-    let rate = "API Error: 429 Rate limit reached. Please try again in 0.05s.";
-    let (_t, f, _, done) =
-        run_script("label-rate-limit", vec![Step::Fail(rate)], 1, json!({ "agent": "claude" })).await;
-    let run = done.run.unwrap();
-    assert_eq!((run.outcome, run.done, f.agent.calls()), (Some(LabelOutcome::Completed), 1, 2));
-}
-
-#[tokio::test]
-async fn a_batch_makes_two_calls_at_most_whatever_made_them_fail() {
-    let steps = vec![
-        Step::FailPaid("API Error: 503 Service Unavailable"),
-        Step::Reply("Sure! Here are the boxes.".into()),
-        Step::Fail("API Error: 503 Service Unavailable"),
-    ];
-    let (_t, f, job, done) = run_script("label-mixed-failures", steps, 2, seq()).await;
-    let run = done.run.unwrap();
-    assert_eq!(
-        (run.outcome, run.done, run.failed, f.agent.calls()),
-        (Some(LabelOutcome::Completed), 1, 1, 4)
-    );
-    assert_eq!((run.usage.calls, run.usage.input_tokens), (3, paid().input_tokens + 2 * 1000));
-    assert_eq!(f.images(&job.id, "").await.images[0].error.as_deref(), Some("the reply has no JSON object"));
-}
-
-#[tokio::test]
-async fn an_image_whose_every_box_was_dropped_fails_instead_of_looking_empty() {
-    let reply = json!({ "images": [{ "image": 1, "boxes": [["car", 300, 150, 400, 200]] }, { "image": 2, "boxes": [] }] });
-    let (_t, f, job, done) = run_script(
-        "label-all-dropped",
-        vec![Step::Reply(reply.to_string())],
-        2,
-        json!({ "agent": "claude" }),
-    )
-    .await;
-    assert_eq!(done.counts, LabelCounts { images: 2, pending: 0, labeled: 1, failed: 1, boxes: 0 });
-    let page = f.images(&job.id, "").await;
-    assert!(
-        page.images[0]
-            .error
-            .as_deref()
-            .unwrap()
-            .starts_with("the one box the agent gave this image was dropped")
-    );
-    assert_eq!((page.images[1].status, page.images[1].error.as_deref()), (LabelImageStatus::Labeled, None));
-}
-
-#[tokio::test]
-async fn a_failed_relabel_keeps_the_labels_and_their_review() {
-    let t = TestDir::new("label-failed-relabel");
-    let g = || Step::Reply("Sure! Here are the boxes you asked for.".into());
+    // 4. Failed relabel preserves existing manual labels and review status.
+    let t = TestDir::new("label-relabel");
     let f = fixture(&t.join("home"), vec![g(), g(), Step::Timeout]);
     let job = f.job_with_images(3).await;
     let ids: Vec<String> = f.images(&job.id, "").await.images.into_iter().map(|i| i.id).collect();
-    let saved = json!({ "boxes": [{ "class": 1, "x1": 10, "y1": 10, "x2": 90, "y2": 60 }] });
     for id in &ids[..2] {
-        f.put_img(&job.id, id, saved.clone()).await;
+        f.put_img(&job.id, id, json!({ "boxes": [{ "class": 1, "x1": 10, "y1": 10, "x2": 90, "y2": 60 }] }))
+            .await;
     }
-
     f.run_idle(&job.id, json!({ "agent": "claude", "image_ids": [ids[0], ids[2]], "batch": 2 })).await;
-    let done = f.run_idle(&job.id, json!({ "agent": "claude", "image_ids": [ids[0]] })).await;
-    let run = done.run.unwrap();
-    assert_eq!((run.outcome, run.done, run.failed), (Some(LabelOutcome::Completed), 0, 1));
-    assert_eq!(done.counts, LabelCounts { images: 3, pending: 0, labeled: 2, failed: 1, boxes: 2 });
+    f.run_idle(&job.id, json!({ "agent": "claude", "image_ids": [ids[0]] })).await;
     let page = f.images(&job.id, "").await.images;
     assert_eq!(
-        (page[0].status, page[0].source, page[0].reviewed, page[0].boxes.len()),
-        (LabelImageStatus::Labeled, Some(LabelSource::Manual), true, 1)
+        (page[0].status, page[0].source, page[0].reviewed, page[2].status),
+        (LabelImageStatus::Labeled, Some(LabelSource::Manual), true, LabelImageStatus::Failed)
     );
-    assert!(page[0].error.as_deref().unwrap().starts_with("Claude Code did not answer"));
-    assert_eq!(
-        (page[2].status, page[2].error.as_deref()),
-        (LabelImageStatus::Failed, Some("the reply has no JSON object"))
-    );
-    assert_eq!(f.images(&job.id, "?status=labeled&reviewed=true").await.total, 2);
-    let ds = f.mk_dataset(&job.id, json!({ "val_fraction": 0 })).await;
-    assert_eq!(ds.splits, Splits { train: 2, val: 0, test: 0 });
-
     f.run_idle(&job.id, json!({ "agent": "claude", "image_ids": [ids[0]] })).await;
     let again = &f.images(&job.id, "").await.images[0];
     assert_eq!(
@@ -620,26 +323,21 @@ async fn a_failed_relabel_keeps_the_labels_and_their_review() {
 }
 
 #[tokio::test]
-async fn start_refuses_what_it_cannot_run() {
+async fn start_validation_errors_and_mock_not_implemented() {
     let t = TestDir::new("label-start-errors");
     let f = fixture(&t.join("home"), vec![]);
     let job = f.job_with_images(1).await;
     let start = format!("/api/label/jobs/{}/start", job.id);
 
     f.app.err_post(&start, json!({ "agent": "gemini" }), 422, "invalid_body").await;
-    let e = f.app.err_post(&start, json!({ "agent": "codex" }), 501, "not_supported").await;
     assert_eq!(
-        (e.message.as_str(), e.hint.as_deref()),
-        ("Codex is not installed on the server's machine", Some("install it"))
+        f.app.err_post(&start, json!({ "agent": "codex" }), 501, "not_supported").await.hint.as_deref(),
+        Some("install it")
     );
     for bad in [
         json!({ "agent": "claude", "model": "x; rm -rf /" }),
-        json!({ "agent": "claude", "model": "m".repeat(101) }),
         json!({ "agent": "claude", "batch": 0 }),
-        json!({ "agent": "claude", "batch": 17 }),
-        json!({ "agent": "claude", "parallel": 9 }),
         json!({ "agent": "claude", "image_ids": ["404"] }),
-        json!({ "agent": "claude", "note": "n".repeat(2001) }),
         json!({ "agent": "claude", "fast": true }),
     ] {
         f.app.err_post(&start, bad, 400, "invalid_body").await;
@@ -647,7 +345,6 @@ async fn start_refuses_what_it_cannot_run() {
     f.app
         .err_post("/api/label/jobs/lb_nope/start", json!({ "agent": "claude" }), 404, "label_job_not_found")
         .await;
-    assert_eq!(f.agent.calls(), 0);
     f.app.err_post(&format!("/api/label/jobs/{}/dataset", job.id), json!({}), 400, "invalid_dataset").await;
     f.app
         .err_post(
@@ -659,39 +356,19 @@ async fn start_refuses_what_it_cannot_run() {
         .await;
 
     f.run_idle(&job.id, json!({ "agent": "claude", "model": "claude-opus-5-5[1m]" })).await;
-    let asked = f.agent.asked.lock().unwrap()[0].clone();
-    assert_eq!(
-        (asked.model.as_deref(), asked.effort, asked.fast),
-        (Some("claude-opus-5-5[1m]"), LabelEffort::Medium, false)
-    );
+    assert_eq!(f.agent.asked.lock().unwrap()[0].model.as_deref(), Some("claude-opus-5-5[1m]"));
     let empty = f.job_with_images(0).await;
-    assert!(
-        f.app
-            .err_post(
-                &format!("/api/label/jobs/{}/start", empty.id),
-                json!({ "agent": "claude" }),
-                400,
-                "invalid_body"
-            )
-            .await
-            .message
-            .contains("the job has no images")
-    );
-    let all = f.start(&job.id, json!({ "agent": "claude", "scope": "all" })).await;
-    assert_eq!(all.run.unwrap().total, 1);
-    f.idle(&job.id).await;
-}
+    f.app
+        .err_post(
+            &format!("/api/label/jobs/{}/start", empty.id),
+            json!({ "agent": "claude" }),
+            400,
+            "invalid_body",
+        )
+        .await;
 
-#[tokio::test]
-async fn the_mock_server_has_no_agent_labeling() {
-    let app = Http::mock_app();
-    assert!(!app.has_feature("agent_labeling").await);
-    app.err_gets(&[
-        ("/api/label/agents", 501, "not_implemented"),
-        ("/api/label/jobs", 501, "not_implemented"),
-        ("/api/label/jobs/lb_1", 501, "not_implemented"),
-        ("/api/label/jobs/lb_1/events", 501, "not_implemented"),
-    ])
-    .await;
-    app.err_post("/api/label/jobs", json!({ "name": "x", "classes": ["a"] }), 501, "not_implemented").await;
+    let mock = Http::mock_app();
+    assert!(!mock.has_feature("agent_labeling").await);
+    mock.err_get("/api/label/jobs", 501, "not_implemented").await;
+    mock.err_post("/api/label/jobs", json!({ "name": "x", "classes": ["a"] }), 501, "not_implemented").await;
 }

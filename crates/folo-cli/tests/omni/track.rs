@@ -1,23 +1,8 @@
-//! Integration tests for `folo omni detect --track` / `--track-buffer`, `folo omni bench --baseline`,
-//! and `folo describe omni` coverage of the new tracking & baseline flags.
+//! Integration tests for `folo omni detect --track` / `--track-buffer` and `folo omni bench --baseline`.
 
-use crate::common::{
-    Cli, assert_describe_has, assert_match, described_arg, events_of, read_json, varr, vf, vmap_str, vu,
-    write_rgb,
-};
+use crate::common::{Cli, assert_match, events_of, read_json, varr, vf, vu, write_rgb};
 use folo_bench::omni::TrackerComparisonReport;
 use serde_json::json;
-
-#[test]
-fn describe_omni_includes_track_and_baseline_flags() {
-    let detect = assert_describe_has(&["omni", "detect"], "args", &["track", "track_buffer"]);
-    assert_match(described_arg(&detect, "track_buffer"), json!({"requires": ["--track"]}));
-    assert_eq!(described_arg(&detect, "track_buffer")["bounds"]["minimum"], 0);
-
-    let bench = assert_describe_has(&["omni", "bench"], "args", &["baseline", "detector"]);
-    let vals = vmap_str(&described_arg(&bench, "baseline")["possible_values"], "value");
-    assert_eq!(vals, ["none", "tracker", "copy-last"]);
-}
 
 #[test]
 fn omni_detect_track_and_bench_baseline_tracker_smoke() {

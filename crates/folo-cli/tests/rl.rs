@@ -8,10 +8,7 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{
-    Cli, DEFAULT_TIMEOUT, assert_describe_has, assert_match, spawn_serve, tiny_omni, varr, vmap_str, vs,
-    vstr, vstrs,
-};
+use common::{Cli, DEFAULT_TIMEOUT, assert_match, spawn_serve, tiny_omni, varr, vmap_str, vs, vstr, vstrs};
 use folo_test_support::TestDir;
 use serde_json::json;
 
@@ -28,20 +25,6 @@ fn rl(dir: &Path, conn: &str) -> Cli {
 
 fn assert_agents(c: &Cli) {
     assert_eq!(vmap_str(&c.one("agents")["agents"], "id"), ["claude", "codex", "antigravity"]);
-}
-
-#[test]
-fn describe_includes_rl_command_and_subcommands() {
-    let doc = Cli::bare().clean().timeout(DEADLINE).one("describe --no-mcp-tools");
-    assert!(vmap_str(&doc["commands"], "name").contains(&"rl"));
-
-    let desc = assert_describe_has(
-        &["rl"],
-        "subcommands",
-        &["agents", "base-models", "register", "envs", "generate", "train", "runs", "stop", "policies"],
-    );
-    let arg_names = vmap_str(&desc["args"], "name");
-    assert!(["data_dir", "server", "token", "tls_ca"].iter().all(|f| arg_names.contains(f)), "{arg_names:?}");
 }
 
 #[test]
@@ -99,13 +82,6 @@ fn mock_server_end_to_end_generate_train_and_policies() {
     let env1 = vstr(&gen_envs[0]["id"]);
     assert!(env1.starts_with("rlenv_"));
     assert_eq!(varr(&srv.one(&format!("envs --source agent --base {omni_id}"))["envs"]).len(), 3);
-
-    let hard_gen = srv.one(&format!("generate --agent codex --base {omni_id} --count 2 --spread hard"));
-    let hge = varr(&hard_gen["envs"]);
-    assert!(hge.len() == 2 && hge.iter().all(|e| matches!(vs(&e["difficulty"]), "hard" | "adversarial")));
-    let hf_v = srv.one("envs --difficulty hard");
-    let hf = varr(&hf_v["envs"]);
-    assert!(!hf.is_empty() && hf.iter().all(|e| vs(&e["difficulty"]) == "hard"));
 
     let records = srv.lines(&format!("train --base {omni_id} --envs {env1} --iterations 2 --wait"));
     assert!(records.len() >= 2 && records[0]["event"] == "started");

@@ -21,27 +21,48 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TINY_JOINT_STEP: &str =
     "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema";
 
-pub fn s(p: &Path) -> &str {
-    p.to_str().unwrap()
+macro_rules! cli_fns {
+    () => {};
+    ($(#[$m:meta])* $v:vis fn $n:ident(&$this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v fn $n(&$this $(, $a: $t)*) $(-> $r)? { $b }
+        cli_fns! { $($rest)* }
+    };
+    ($(#[$m:meta])* $v:vis fn $n:ident(mut $this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v fn $n(mut $this $(, $a: $t)*) $(-> $r)? { $b }
+        cli_fns! { $($rest)* }
+    };
+    ($(#[$m:meta])* $v:vis fn $n:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v fn $n($($a: $t),*) $(-> $r)? { $b }
+        cli_fns! { $($rest)* }
+    };
 }
-pub fn vs(v: &Value) -> &str {
-    v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
+
+cli_fns! {
+    /// Converts a path to `&str`, panicking if non-UTF-8.
+    pub fn s(p: &Path) -> &str => p.to_str().unwrap();
+    /// Extracts a JSON string slice, panicking otherwise.
+    pub fn vs(v: &Value) -> &str => v.as_str().unwrap_or_else(|| panic!("not a string: {v}"));
+    /// Extracts an owned JSON string, panicking otherwise.
+    pub fn vstr(v: &Value) -> String => vs(v).to_string();
+    /// Extracts a JSON `u64`, panicking otherwise.
+    pub fn vu(v: &Value) -> u64 => v.as_u64().unwrap_or_else(|| panic!("not u64: {v}"));
+    /// Extracts a JSON `f64`, panicking otherwise.
+    pub fn vf(v: &Value) -> f64 => v.as_f64().unwrap_or_else(|| panic!("not f64: {v}"));
+    /// Extracts a JSON array slice, panicking otherwise.
+    pub fn varr(v: &Value) -> &[Value] => v.as_array().unwrap_or_else(|| panic!("not an array: {v}"));
+    /// Extracts a JSON array of strings as `Vec<&str>`.
+    pub fn vstrs(v: &Value) -> Vec<&str> => varr(v).iter().map(vs).collect();
+    /// Collect all records for the named event in emission order.
+    pub fn log_messages(lines: &[Value]) -> Vec<String> => events_of(lines, "log").into_iter().map(|v| vstr(&v["message"])).collect();
+    /// Collect the message text of every `"warn"`-level `"log"` record in emission order.
+    pub fn warn_messages(lines: &[Value]) -> Vec<String> => events_of(lines, "log").into_iter().filter(|v| v["level"] == "warn").map(|v| vstr(&v["message"])).collect();
+    /// Parses newline-delimited JSON records from stdout.
+    pub fn json_lines(stdout: &str) -> Vec<Value> => stdout.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON: {l}: {e}"))).collect();
+    /// Assert that detections have finite numeric scores sorted in non-increasing order.
+    #[track_caller] pub fn assert_scores_desc(dets: &[Value]) => assert!(dets.windows(2).all(|w| vf(&w[0]["score"]) >= vf(&w[1]["score"])));
 }
-pub fn vstr(v: &Value) -> String {
-    vs(v).to_string()
-}
-pub fn vu(v: &Value) -> u64 {
-    v.as_u64().unwrap_or_else(|| panic!("not u64: {v}"))
-}
-pub fn vf(v: &Value) -> f64 {
-    v.as_f64().unwrap_or_else(|| panic!("not f64: {v}"))
-}
-pub fn varr(v: &Value) -> &[Value] {
-    v.as_array().unwrap_or_else(|| panic!("not an array: {v}"))
-}
-pub fn vstrs(v: &Value) -> Vec<&str> {
-    varr(v).iter().map(vs).collect()
-}
+
+/// Extracts string field `key` from every element of a JSON array.
 pub fn vmap_str<'a>(v: &'a Value, key: &str) -> Vec<&'a str> {
     varr(v).iter().map(|e| vs(&e[key])).collect()
 }
@@ -54,20 +75,6 @@ pub fn events_of<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
 /// Return the first named event or fail with the complete output for diagnosis.
 pub fn first_event<'a>(lines: &'a [Value], event: &str) -> &'a Value {
     lines.iter().find(|v| v["event"] == event).unwrap_or_else(|| panic!("missing `{event}` in {lines:?}"))
-}
-
-/// Collect the message text of every `"log"` record in emission order.
-pub fn log_messages(lines: &[Value]) -> Vec<String> {
-    events_of(lines, "log").into_iter().map(|v| vstr(&v["message"])).collect()
-}
-
-/// Collect the message text of every `"warn"`-level `"log"` record in emission order.
-pub fn warn_messages(lines: &[Value]) -> Vec<String> {
-    events_of(lines, "log")
-        .into_iter()
-        .filter(|v| v["level"] == "warn")
-        .map(|v| vstr(&v["message"]))
-        .collect()
 }
 
 /// Read a JSON fixture or command output as the expected type.
@@ -136,23 +143,12 @@ pub fn assert_files(dir: &Path, rels: &[&str]) {
         assert!(dir.join(f).is_file(), "missing {f} in {}", dir.display());
     }
 }
-/// Assert that detections have finite numeric scores sorted in non-increasing order.
-#[track_caller]
-pub fn assert_scores_desc(dets: &[Value]) {
-    assert!(dets.windows(2).all(|w| vf(&w[0]["score"]) >= vf(&w[1]["score"])));
-}
 /// Assert that the saved annotated image has the same dimensions as the source and modified pixels.
 #[track_caller]
 pub fn assert_annotated(image: &Value) {
     let [source, copy] = ["file", "saved"].map(|k| folo_data::read_image(Path::new(vs(&image[k]))).unwrap());
     assert_eq!((source.width, source.height), (copy.width, copy.height));
     assert_ne!(source.data, copy.data, "the copy is annotated");
-}
-
-#[cfg(unix)]
-pub fn make_exec(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Write an executable script file, creating parent directories and setting `0o755` on Unix.
@@ -162,7 +158,10 @@ pub fn write_script(path: &Path, body: &str) -> PathBuf {
     }
     std::fs::write(path, body).unwrap();
     #[cfg(unix)]
-    make_exec(path);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     path.to_path_buf()
 }
 
@@ -203,62 +202,61 @@ impl std::ops::Deref for Cli {
 }
 
 impl Cli {
-    /// Creates a runner backed by a fresh [`TestDir`] named `tag`.
-    pub fn new(tag: &str) -> Self {
-        Self { dir: Some(CliRoot::Owned(TestDir::new(tag))), ..Self::default() }
-    }
-    /// Creates a runner rooted at an existing directory (not deleted on drop).
-    pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: Some(CliRoot::Borrowed(dir.into())), ..Self::default() }
-    }
-    /// Creates a runner with no root directory (only `{i}` placeholders or literal args).
-    pub fn bare() -> Self {
-        Self::default()
-    }
-    /// Creates a runner with a tiny seeded `FoloOmniModel` saved at `@<file>` for `env`.
-    pub fn omni(tag: &str, file: &str, env: &str) -> Self {
-        let t = Self::new(tag);
-        tiny_omni(&t.join(file), env, 7);
-        t
-    }
-    /// Registers positional `{0}`, `{1}`, ... path placeholders for command specs.
-    pub fn with(mut self, paths: &[&Path]) -> Self {
-        self.paths = paths.iter().map(|p| p.to_path_buf()).collect();
-        self
+    cli_fns! {
+        /// Creates a runner backed by a fresh [`TestDir`] named `tag`.
+        pub fn new(tag: &str) -> Self => Self { dir: Some(CliRoot::Owned(TestDir::new(tag))), ..Self::default() };
+        /// Creates a runner rooted at an existing directory (not deleted on drop).
+        pub fn at(dir: impl Into<PathBuf>) -> Self => Self { dir: Some(CliRoot::Borrowed(dir.into())), ..Self::default() };
+        /// Creates a runner with no root directory (only `{i}` placeholders or literal args).
+        pub fn bare() -> Self => Self::default();
+        /// Creates a runner with a tiny seeded `FoloOmniModel` saved at `@<file>` for `env`.
+        pub fn omni(tag: &str, file: &str, env: &str) -> Self => { let t = Self::new(tag); tiny_omni(&t.join(file), env, 7); t };
+        /// Registers positional `{0}`, `{1}`, ... path placeholders for command specs.
+        pub fn with(mut self, paths: &[&Path]) -> Self => { self.paths = paths.iter().map(|p| p.to_path_buf()).collect(); self };
+        /// Automatically appends `--device cpu` to engine subcommands when `--device` is omitted.
+        pub fn cpu(mut self) -> Self => { self.auto_cpu = true; self };
+        /// Clears ambient `FOLO_*` server/TLS/device environment variables before spawning.
+        pub fn clean(mut self) -> Self => { self.clean_env = true; self };
+        /// Sets the working directory for spawned commands.
+        pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self => { self.cwd = Some(dir.into()); self };
+        /// Prepends `s` before every command spec passed to this runner.
+        pub fn prefix(mut self, s: impl Into<String>) -> Self => { self.prefix = Some(s.into()); self };
+        /// Appends `s` after every command spec passed to this runner.
+        pub fn suffix(mut self, s: impl Into<String>) -> Self => { self.suffix = Some(s.into()); self };
+        /// Enforces a wall-clock timeout on commands executed by this runner.
+        pub fn timeout(mut self, d: Duration) -> Self => { self.timeout = Some(d); self };
+        /// Sets environment variable `k` to `v` for spawned commands.
+        pub fn env(mut self, k: &str, v: impl Into<String>) -> Self => { self.envs.push((k.into(), Some(v.into()))); self };
+        /// Removes environment variable `k` for spawned commands.
+        pub fn env_remove(mut self, k: &str) -> Self => { self.envs.push((k.into(), None)); self };
+        /// Builds a configured `folo` [`Command`] for `spec`, appending `--json` when `json` is true.
+        pub fn cmd(&self, spec: &str, json: bool) -> Command => self.build_cmd(folo_cmd(), spec, json);
+        /// Runs `spec` with `--json` and returns `(exit_code, parsed_json_lines, stderr)`.
+        pub fn run(&self, spec: &str) -> (i32, Vec<Value>, String) => self.run_as(folo_cmd(), spec);
+        /// Runs `spec` with `--json`, asserts exit code `0`, and returns all parsed stdout JSON lines.
+        #[track_caller] pub fn lines(&self, spec: &str) -> Vec<Value> => self.both(spec).0;
+        /// Runs `spec` with `--json`, asserts `(exit, error.code)`, and returns the `error` object.
+        #[track_caller] pub fn err(&self, exit: i32, want: &str, spec: &str) -> Value => self.err_extra(exit, want, spec, &[]);
+        /// Runs `spec` and asserts exit code `2` with error code `"invalid_config"`.
+        #[track_caller] pub fn bad(&self, spec: &str) -> Value => self.err(2, "invalid_config", spec);
+        /// Runs `spec` and asserts exit code `2` with error code `"usage"`.
+        #[track_caller] pub fn usage(&self, spec: &str) -> Value => self.err(2, "usage", spec);
+        /// Runs `spec` and asserts exit code `1` with error code `"output_exists"`.
+        #[track_caller] pub fn exists(&self, spec: &str) -> Value => self.err(1, "output_exists", spec);
+        /// Runs each `(exit, code, spec)` case through [`Cli::err`].
+        #[track_caller] pub fn errs(&self, cases: &[(i32, &str, &str)]) => for &(exit, code, spec) in cases { self.err(exit, code, spec); };
+        /// Runs each `spec` through [`Cli::bad`].
+        #[track_caller] pub fn bads(&self, cases: &[&str]) => for &spec in cases { self.bad(spec); };
+        /// Runs each `spec` through [`Cli::usage`].
+        #[track_caller] pub fn usages(&self, cases: &[&str]) => for &spec in cases { self.usage(spec); };
+        /// Runs each `(needle, spec)` case asserting exit `2`, `"invalid_config"`, and `needle` in message.
+        #[track_caller] pub fn bad_msgs(&self, cases: &[(&str, &str)]) => for &(n, spec) in cases { self.err_msg(2, "invalid_config", n, spec); };
+        /// Runs each `(needle, spec)` case asserting exit `2`, `"usage"`, and `needle` in message.
+        #[track_caller] pub fn usage_msgs(&self, cases: &[(&str, &str)]) => for &(n, spec) in cases { self.err_msg(2, "usage", n, spec); };
     }
     /// Retain a shared fixture guard (e.g. `Arc<TinyRun>`) for the lifetime of this runner.
     pub fn keep<T: Send + Sync + 'static>(mut self, guard: std::sync::Arc<T>) -> Self {
         self._guard = Some(guard);
-        self
-    }
-    /// Automatically appends `--device cpu` to engine subcommands when `--device` is omitted.
-    pub fn cpu(mut self) -> Self {
-        self.auto_cpu = true;
-        self
-    }
-    /// Clears ambient `FOLO_*` server/TLS/device environment variables before spawning.
-    pub fn clean(mut self) -> Self {
-        self.clean_env = true;
-        self
-    }
-    /// Sets the working directory for spawned commands.
-    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.cwd = Some(dir.into());
-        self
-    }
-    /// Prepends `s` before every command spec passed to this runner.
-    pub fn prefix(mut self, s: impl Into<String>) -> Self {
-        self.prefix = Some(s.into());
-        self
-    }
-    /// Appends `s` after every command spec passed to this runner.
-    pub fn suffix(mut self, s: impl Into<String>) -> Self {
-        self.suffix = Some(s.into());
-        self
-    }
-    /// Enforces a wall-clock timeout on commands executed by this runner.
-    pub fn timeout(mut self, d: Duration) -> Self {
-        self.timeout = Some(d);
         self
     }
     /// Borrowed child runner sharing root, paths, env, cwd, timeout, and flags with `prefix` appended.
@@ -281,16 +279,6 @@ impl Cli {
             _guard: self._guard.clone(),
         }
     }
-    /// Sets environment variable `k` to `v` for spawned commands.
-    pub fn env(mut self, k: &str, v: impl Into<String>) -> Self {
-        self.envs.push((k.into(), Some(v.into())));
-        self
-    }
-    /// Removes environment variable `k` for spawned commands.
-    pub fn env_remove(mut self, k: &str) -> Self {
-        self.envs.push((k.into(), None));
-        self
-    }
     /// Expands `@rel` and `{i}` tokens in `spec` into argv elements.
     pub fn args(&self, spec: &str) -> Vec<String> {
         let base = |rel: &str| {
@@ -309,24 +297,12 @@ impl Cli {
                 if let Some((k, rel)) = tok.split_once("=@") {
                     return format!("{k}={}", base(rel));
                 }
-                let mut out = tok.to_owned();
-                for (i, p) in self.paths.iter().enumerate() {
-                    let ph = format!("{{{i}}}");
-                    if out.contains(&ph) {
-                        out = out.replace(&ph, s(p));
-                    }
-                }
-                out
+                self.paths
+                    .iter()
+                    .enumerate()
+                    .fold(tok.to_owned(), |acc, (i, p)| acc.replace(&format!("{{{i}}}"), s(p)))
             })
             .collect()
-    }
-    /// Builds a configured `folo` [`Command`] for `spec`, appending `--json` when `json` is true.
-    pub fn cmd(&self, spec: &str, json: bool) -> Command {
-        self.build_cmd(folo_cmd(), spec, json)
-    }
-    /// Runs `spec` with `--json` and returns `(exit_code, parsed_json_lines, stderr)`.
-    pub fn run(&self, spec: &str) -> (i32, Vec<Value>, String) {
-        self.run_as(folo_cmd(), spec)
     }
     /// Runs `spec` without adding `--json` and returns `(exit_code, stdout, stderr)`.
     pub fn run_raw(&self, spec: &str) -> (i32, String, String) {
@@ -383,13 +359,11 @@ impl Cli {
         cmd
     }
     fn run_cmd_out(&self, mut cmd: Command) -> (i32, Vec<Value>, String) {
-        match self.timeout {
-            Some(d) => {
-                let (c, o, e) = run_cmd_timeout(cmd, d);
-                (c, json_lines(&o), e)
-            }
-            None => run_cmd_json(&mut cmd),
-        }
+        let (c, o, e) = match self.timeout {
+            Some(d) => run_cmd_timeout(cmd, d),
+            None => run_cmd(&mut cmd),
+        };
+        (c, json_lines(&o), e)
     }
     fn run_as(&self, cmd: Command, spec: &str) -> (i32, Vec<Value>, String) {
         self.run_cmd_out(self.build_cmd(cmd, spec, true))
@@ -414,11 +388,6 @@ impl Cli {
         assert_eq!(code, 0, "{spec}: {stderr}");
         (lines, stderr)
     }
-    /// Runs `spec` with `--json`, asserts exit code `0`, and returns all parsed stdout JSON lines.
-    #[track_caller]
-    pub fn lines(&self, spec: &str) -> Vec<Value> {
-        self.both(spec).0
-    }
     /// Runs `spec` with `--json`, asserts exit code `0` and exactly one stdout JSON record.
     #[track_caller]
     pub fn one(&self, spec: &str) -> Value {
@@ -441,11 +410,6 @@ impl Cli {
         assert_eq!(code, 0, "{spec}: {stderr}: {last}");
         last
     }
-    /// Runs `spec` with `--json`, asserts `(exit, error.code)`, and returns the `error` object.
-    #[track_caller]
-    pub fn err(&self, exit: i32, want: &str, spec: &str) -> Value {
-        self.err_extra(exit, want, spec, &[])
-    }
     /// Runs `spec` plus verbatim `extra` argv tokens (such as empty strings or values with spaces) with `--json`,
     /// asserts `(exit, error.code)`, and returns the `error` object.
     #[track_caller]
@@ -466,56 +430,6 @@ impl Cli {
         let e = self.err(exit, want, spec);
         assert!(vs(&e["message"]).contains(needle), "{spec}: want `{needle}` in {e}");
         e
-    }
-    /// Runs `spec` and asserts exit code `2` with error code `"invalid_config"`.
-    #[track_caller]
-    pub fn bad(&self, spec: &str) -> Value {
-        self.err(2, "invalid_config", spec)
-    }
-    /// Runs `spec` and asserts exit code `2` with error code `"usage"`.
-    #[track_caller]
-    pub fn usage(&self, spec: &str) -> Value {
-        self.err(2, "usage", spec)
-    }
-    /// Runs `spec` and asserts exit code `1` with error code `"output_exists"`.
-    #[track_caller]
-    pub fn exists(&self, spec: &str) -> Value {
-        self.err(1, "output_exists", spec)
-    }
-    /// Runs each `(exit, code, spec)` case through [`Cli::err`].
-    #[track_caller]
-    pub fn errs(&self, cases: &[(i32, &str, &str)]) {
-        for &(exit, code, spec) in cases {
-            self.err(exit, code, spec);
-        }
-    }
-    /// Runs each `spec` through [`Cli::bad`].
-    #[track_caller]
-    pub fn bads(&self, cases: &[&str]) {
-        for &spec in cases {
-            self.bad(spec);
-        }
-    }
-    /// Runs each `spec` through [`Cli::usage`].
-    #[track_caller]
-    pub fn usages(&self, cases: &[&str]) {
-        for &spec in cases {
-            self.usage(spec);
-        }
-    }
-    /// Runs each `(needle, spec)` case asserting exit `2`, `"invalid_config"`, and `needle` in message.
-    #[track_caller]
-    pub fn bad_msgs(&self, cases: &[(&str, &str)]) {
-        for &(needle, spec) in cases {
-            self.err_msg(2, "invalid_config", needle, spec);
-        }
-    }
-    /// Runs each `(needle, spec)` case asserting exit `2`, `"usage"`, and `needle` in message.
-    #[track_caller]
-    pub fn usage_msgs(&self, cases: &[(&str, &str)]) {
-        for &(needle, spec) in cases {
-            self.err_msg(2, "usage", needle, spec);
-        }
     }
 }
 
@@ -539,22 +453,13 @@ pub fn folo_cmd() -> Command {
     c
 }
 
-pub fn run_cmd(cmd: &mut Command) -> (i32, String, String) {
+fn run_cmd(cmd: &mut Command) -> (i32, String, String) {
     let out = cmd.output().expect("spawn folo");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8(out.stdout).unwrap(),
         String::from_utf8(out.stderr).unwrap(),
     )
-}
-
-pub fn json_lines(stdout: &str) -> Vec<Value> {
-    stdout.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON: {l}: {e}"))).collect()
-}
-
-pub fn run_cmd_json(cmd: &mut Command) -> (i32, Vec<Value>, String) {
-    let (code, stdout, stderr) = run_cmd(cmd);
-    (code, json_lines(&stdout), stderr)
 }
 
 fn kill_tree(child: &mut ChildGuard) {
@@ -566,7 +471,7 @@ fn kill_tree(child: &mut ChildGuard) {
     let _ = child.kill();
 }
 
-pub fn run_cmd_timeout(mut cmd: Command, deadline: Duration) -> (i32, String, String) {
+fn run_cmd_timeout(mut cmd: Command, deadline: Duration) -> (i32, String, String) {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = ChildGuard::new(cmd.spawn().unwrap());
     let pipe = |mut r: Box<dyn Read + Send>| {
@@ -881,39 +786,6 @@ pub fn spawn_http_once(path: &str, response: Vec<u8>) -> (String, std::thread::J
         }
     });
     (format!("http://{addr}{path}"), handle)
-}
-/// Look up a named argument in a command description.
-pub fn described_arg<'a>(doc: &'a Value, name: &str) -> &'a Value {
-    varr(&doc["args"])
-        .iter()
-        .find(|a| vs(&a["name"]) == name)
-        .unwrap_or_else(|| panic!("missing {name} in {doc}"))
-}
-/// Match the named arguments in a command description against their expected fields.
-#[track_caller]
-pub fn assert_described_args(doc: &Value, checks: &[(&str, Value)]) {
-    for (name, expected) in checks {
-        assert_match(described_arg(doc, name), expected.clone());
-    }
-}
-/// Check each name in a description field and return the document for further assertions.
-#[track_caller]
-pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value {
-    let desc = Cli::bare().ok(&format!("describe {}", path.join(" ")));
-    let got = vmap_str(&desc[field], "name");
-    for want in wants {
-        assert!(
-            got.contains(want),
-            "missing `{want}` in `folo describe {}` {field}: {got:?}",
-            path.join(" ")
-        );
-    }
-    desc
-}
-/// Check each word in a description field and return the document for further assertions.
-#[track_caller]
-pub fn assert_describe_words(path: &[&str], field: &str, words: &str) -> Value {
-    assert_describe_has(path, field, &words.split_whitespace().collect::<Vec<_>>())
 }
 /// The preset with the smallest measured median latency.
 pub fn fastest_preset(report: &Value) -> Option<&str> {

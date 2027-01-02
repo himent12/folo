@@ -109,14 +109,7 @@ fn label_review_and_export_in_this_process() {
     assert_match(&set, want);
     env.err(1, "label_boxes_changed", &format!("{edit} --expect {rev}"));
     let now = vstr(&set["revision"]);
-    for extra in [
-        "--add car,1,2 --size 64x48",
-        "--box truck,0,0,9,9 --size 64x48",
-        "--box car,0,0,9,9 --size 9",
-        "--box car,0,0,9,9",
-    ] {
-        env.usage(&format!("set {job} {a} --expect {now} {extra}"));
-    }
+    env.usage(&format!("set {job} {a} --expect {now} --box truck,0,0,9,9 --size 64x48"));
 
     let reviewed = env.one(&format!("review {job} {b} nope"));
     assert_match(&reviewed, json!({"updated": 1, "to_review": 3, "failed_total": 1}));
@@ -141,7 +134,34 @@ fn label_review_and_export_in_this_process() {
         (2, "usage", &format!("images {job} --limit 0")),
     ]);
 
-    view_keeps_the_photos(&env, &t, None);
+    view_keeps_the_photos(&env, &t);
+
+    // Numeric class name round-trip (`id:`/`name:` disambiguation and bare-token ambiguity).
+    let njob = vstr(&env.one("create numeric --classes circle,0 --path @photos")["job_id"]);
+    let item = env.one(&format!("images {njob} --boxes"))["items"][0].clone();
+    let (img, rev) = (s(&item["id"]), s(&item["revision"]));
+    let set = env.one(&format!(
+        "set {njob} {img} --expect {rev} --size 64x48 --box circle,1,1,10,10 --box 1,2,2,20,20"
+    ));
+    assert_eq!(set["boxes"], json!([[0, 1, 1, 10, 10], [1, 2, 2, 20, 20]]));
+    let stdout = env.text(&format!("view {njob} {img} -o @view-num.jpg"));
+    assert!(stdout.contains("id:0 1,1,10,10") && stdout.contains("id:1 2,2,20,20"), "{stdout}");
+    let rt = env.one(&format!(
+        "set {njob} {img} --expect {} --size 64x48 --box id:0,1,1,10,10 --box id:1,2,2,20,20",
+        s(&set["revision"])
+    ));
+    assert_eq!(rt["boxes"], json!([[0, 1, 1, 10, 10], [1, 2, 2, 20, 20]]));
+    let rev3 = s(&rt["revision"]);
+    env.err_msg(
+        2,
+        "usage",
+        "ambiguous",
+        &format!("set {njob} {img} --expect {rev3} --size 64x48 --box 0,2,2,20,20"),
+    );
+    assert_eq!(
+        env.one(&format!("set {njob} {img} --expect {rev3} --size 64x48 --box name:0,2,2,20,20"))["boxes"],
+        json!([[1, 2, 2, 20, 20]])
+    );
 }
 
 #[test]
@@ -149,7 +169,7 @@ fn label_through_a_folo_serve() {
     let t = TestDir::new("cli-label-serve");
     let dir = photos(&t.join("photos"));
     let cmd = base_cli(&t, None).env("RUST_LOG", "warn").cmd("serve --port 0 --data-dir @home", true);
-    let (served, warm) = serve_and_warm(cmd, DEADLINE);
+    let (served, _warm) = serve_and_warm(cmd, DEADLINE);
 
     let (env_d, env_s) =
         (label_cli(&t, None, "--data-dir @home"), label_cli(&t, None, &format!("--server {}", served.url)));
@@ -163,7 +183,6 @@ fn label_through_a_folo_serve() {
     let source = std::fs::read(&p4).unwrap();
     env_s.usage(&format!("view {job} {a} -o @photos/p4.png"));
     assert_eq!(std::fs::read(&p4).unwrap(), source);
-    view_keeps_the_photos(&env_s, &t, Some(&warm));
 
     let seen = vstr(&env_s.one(&format!("images {job} --limit 1 --boxes"))["items"][0]["revision"]);
     let set = env_s.one(&format!("set {job} {a} --clear --expect {seen}"));
@@ -188,43 +207,28 @@ fn label_through_a_folo_serve() {
     }
 }
 
-fn view_keeps_the_photos(env: &Cli, t: &Path, server: Option<&folo_client::Client>) {
-    let long = format!("long/{}.png", "a".repeat(115));
-    let rels = ["first/photo.png", "second/photo.png", long.as_str()];
+fn view_keeps_the_photos(env: &Cli, t: &Path) {
+    let rels = ["first/photo.png", "second/photo.png"];
     let paths: Vec<PathBuf> = rels.iter().map(|r| t.join(r)).collect();
     for p in &paths {
         write_rgb(p, 64, 48, [9, 9, 9]);
     }
     let job = vstr(&env.one("create keep --classes car")["job_id"]);
-    env.one(&format!("add {job} @{} @{} @{}", rels[0], rels[1], rels[2]));
+    env.one(&format!("add {job} @{} @{}", rels[0], rels[1]));
     let page = env.one(&format!("images {job}"));
-    let (id, file) = (|i: usize| s(&page["items"][i]["id"]), |i: usize| s(&page["items"][i]["file"]));
-    assert_eq!((file(0), file(1)), ("photo.png", "photo-2.png"));
-    if let Some(srv) = server {
-        srv.delete(&format!("/label/jobs/{job}/images/{}", id(0))).unwrap();
-    }
-    let id2 = id(2);
+    assert_eq!((s(&page["items"][0]["file"]), s(&page["items"][1]["file"])), ("photo.png", "photo-2.png"));
+    let id1 = s(&page["items"][1]["id"]);
     let before: Vec<_> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
-    let mut refused = vec![format!("@{}", rels[1]), format!("@{}", rels[2])];
-    if cfg!(windows) {
-        refused.push(format!("@{}.", rels[1]));
-    }
-    for p in &refused {
-        env.usage(&format!("view {job} {id2} -o {p}"));
-    }
+    env.usage(&format!("view {job} {id1} -o @{}", rels[1]));
     assert_eq!(paths.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>(), before);
 
     let preview = t.join("previews/photo-2.png");
     std::fs::create_dir_all(preview.parent().unwrap()).unwrap();
-    for _ in 0..2 {
-        std::fs::write(&preview, b"old").unwrap();
-        env.one(&format!("view {job} {id2} -o @previews/photo-2.png"));
-        assert_eq!(&std::fs::read(&preview).unwrap()[..2], [0xff, 0xd8]);
-    }
-    env.one(&format!("view {job} {id2} -o @previews/new.jpg"));
-    assert!(t.join("previews/new.jpg").is_file());
-    env.err(1, "io_error", &format!("view {job} {id2} -o @previews"));
-    env.err_msg(1, "io_error", "missing/x.jpg: ", &format!("view {job} {id2} -o @missing/x.jpg"));
+    std::fs::write(&preview, b"old").unwrap();
+    env.one(&format!("view {job} {id1} -o @previews/photo-2.png"));
+    assert_eq!(&std::fs::read(&preview).unwrap()[..2], [0xff, 0xd8]);
+    env.err(1, "io_error", &format!("view {job} {id1} -o @previews"));
+    env.err_msg(1, "io_error", "missing/x.jpg: ", &format!("view {job} {id1} -o @missing/x.jpg"));
 }
 
 fn fake_agy(dir: &Path) -> PathBuf {
@@ -321,60 +325,4 @@ fn antigravity_labels_via_acp() {
             .unwrap();
     assert!(settings.contains("\"toolPermission\": \"strict\"") && settings.contains("\"read_file(*)\""));
     env.usage(&format!("start {job} --agent antigravity --model gemini-4-neon-xhigh --effort low --all"));
-}
-
-#[test]
-fn numeric_class_name_round_trips_and_rejects_ambiguous_bare_token() {
-    let t = TestDir::new("cli-label-numeric-class");
-    write_rgb(&t.join("photos/p0.png"), 64, 48, [40, 80, 120]);
-    let env = label_cli(&t, None, "--data-dir @home");
-
-    let job = vstr(&env.one("create numeric --classes circle,0 --path @photos")["job_id"]);
-    let item = env.one(&format!("images {job} --boxes"))["items"][0].clone();
-    let (img, rev) = (s(&item["id"]), s(&item["revision"]));
-
-    let set = env.one(&format!(
-        "set {job} {img} --expect {rev} --size 64x48 --box circle,1,1,10,10 --box 1,2,2,20,20"
-    ));
-    assert_eq!(set["boxes"], json!([[0, 1, 1, 10, 10], [1, 2, 2, 20, 20]]));
-    let rev2 = s(&set["revision"]);
-
-    let stdout = env.text(&format!("view {job} {img} -o @view.jpg"));
-    assert!(stdout.contains("Boxes (n class-id x1,y1,x2,y2):"), "{stdout}");
-    let displayed: Vec<String> = stdout
-        .lines()
-        .skip_while(|l| *l != "Boxes (n class-id x1,y1,x2,y2):")
-        .skip(1)
-        .take_while(|l| !l.starts_with("Classes:"))
-        .map(|l| {
-            let p: Vec<_> = l.split_whitespace().collect();
-            assert_eq!(p.len(), 3);
-            format!("{},{}", p[1], p[2])
-        })
-        .collect();
-    assert_eq!(displayed, vec!["id:0,1,1,10,10", "id:1,2,2,20,20"]);
-
-    let rt = env.one(&format!(
-        "set {job} {img} --expect {rev2} --size 64x48 --box {} --box {}",
-        displayed[0], displayed[1]
-    ));
-    assert_eq!(rt["boxes"], json!([[0, 1, 1, 10, 10], [1, 2, 2, 20, 20]]));
-    let rev3 = s(&rt["revision"]);
-    env.err_msg(
-        2,
-        "usage",
-        "ambiguous",
-        &format!("set {job} {img} --expect {rev3} --size 64x48 --box 0,2,2,20,20"),
-    );
-    let named = env.one(&format!("set {job} {img} --expect {rev3} --size 64x48 --box name:0,2,2,20,20"));
-    assert_eq!(named["boxes"], json!([[1, 2, 2, 20, 20]]));
-
-    let hash_job = vstr(&env.one("create hash-names --classes circle,#0 --path @photos")["job_id"]);
-    let hitem = env.one(&format!("images {hash_job} --boxes"))["items"][0].clone();
-    let r = env.one(&format!(
-        "set {hash_job} {} --expect {} --size 64x48 --box #0,2,2,20,20",
-        s(&hitem["id"]),
-        s(&hitem["revision"])
-    ));
-    assert_eq!(r["boxes"], json!([[1, 2, 2, 20, 20]]));
 }

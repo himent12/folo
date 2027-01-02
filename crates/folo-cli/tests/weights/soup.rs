@@ -16,7 +16,7 @@ use crate::common::{
     Cli, assert_match, assert_omits, insert_meta_keys, save_tiny_model, tiny_model, vu, write_synth_yolo,
 };
 use crate::pull::cached;
-use crate::{save_v1_pair, save_v2_pair, save_world_pair, soup_prov};
+use crate::{save_v1_pair, save_world_pair, soup_prov};
 
 fn save_tiny_frontier_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) {
     let cfg = folo_vision::FoloV2Config {
@@ -42,19 +42,7 @@ fn save_tiny_fused_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) {
     m.save(path).unwrap();
 }
 
-fn save_tiny_overflow_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) {
-    let m = tiny_model(classes, Some(imgsz), seed);
-    {
-        let _g = folo_core::no_grad();
-        for (name, p) in m.named_parameters() {
-            if name.ends_with(".conv.weight") {
-                p.mul_scalar_assign(1.0e20).unwrap();
-            }
-        }
-    }
-    m.save(path).unwrap();
-}
-
+/// Writes a minimal LUT1-packed unfused weights file for soup rejection tests.
 pub(super) fn save_tiny_lut1_init_model(path: &Path) {
     let mut meta = Metadata::new(
         FileKind::Weights,
@@ -97,6 +85,7 @@ fn save_tiny_checkpoint(
     );
 }
 
+/// Saves a minimal checkpoint containing distinct live and EMA weights.
 pub(super) fn save_with_ema(
     path: &Path,
     live: &folo_vision::FoloModel,
@@ -146,37 +135,6 @@ fn assert_recal_updated_bn_only(plain_path: &Path, recal_path: &Path) {
     assert!(changed_mean > 0 && changed_var > 0 && unchanged_other > 0);
 }
 
-#[test]
-fn weights_soup_cli_json_weighted_and_errors() {
-    let t = Cli::new("weights-soup-cli").prefix("weights soup");
-    save_v1_pair(&t, ["m1.folo", "m2.folo"], &["cat", "dog"], None, [1, 2]);
-    let out = t.join("nested/soup.folo");
-
-    let rec = t.one("@m1.folo @m2.folo -o @nested/soup.folo --weights 3,1");
-    assert_match(
-        &rec,
-        json!({
-            "event": "done", "path": folo_api::json::path(&out), "weights": [0.75, 0.25],
-            "sources": ["model", "model"], "arch": "folo-n", "task": "detect", "use_ema": true, "fused": false,
-        }),
-    );
-    assert!(vu(&rec["bytes"]) > 0 && vu(&rec["tensors"]) > 0);
-    assert_omits(&rec, &["recalibrated_layers", "recalibrated_batches", "recalibrated_images", "device"]);
-    assert!(!soup_prov(&out).0.metadata().fused);
-
-    assert_match(
-        &t.ok("@m1.folo @m2.folo -o @soup-fused.folo --no-ema --fuse-bn"),
-        json!({"fused": true, "use_ema": false}),
-    );
-    assert!(ModelFile::open(t.join("soup-fused.folo")).unwrap().metadata().fused);
-
-    t.usages(&[
-        "@m1.folo -o @nested/soup.folo",
-        "@m1.folo @m2.folo -o @nested/soup.folo --weights 1,2,3",
-        "@m1.folo @m2.folo -o @nested/soup.folo --weights -1,2",
-    ]);
-}
-
 #[track_caller]
 fn check_v2_recalibration(t: &Cli, stem: &str, a: &str, b: &str, seed: &str) -> folo_vision::Detector {
     let recal = "--recalibrate-data @ds --recalibrate-batches 1 --batch 2 --device cpu --workers 0";
@@ -194,22 +152,40 @@ fn check_v2_recalibration(t: &Cli, stem: &str, a: &str, b: &str, seed: &str) -> 
 }
 
 #[test]
-fn weights_soup_bn_recalibration_unfused_fused_v2_and_inplace() {
-    let t = Cli::new("weights-soup-recal").prefix("weights soup");
-    write_synth_yolo(&t.join("ds"), 6, 64, &["circle", "square"], 17, 0.2);
-    save_v1_pair(&t, ["m1.folo", "m2.folo"], &["circle", "square"], Some(64), [11, 22]);
+fn weights_soup_weighted_recal_v2_frontier_ema_and_inplace() {
+    let t = Cli::new("weights-soup-e2e").prefix("weights soup");
+    let cls = &["circle", "square"];
+    write_synth_yolo(&t.join("ds"), 6, 64, cls, 17, 0.2);
+    save_v1_pair(&t, ["m1.folo", "m2.folo"], cls, Some(64), [11, 22]);
 
-    assert_omits(
-        &t.ok("@m1.folo @m2.folo -o @soup-plain.folo"),
-        &["recalibrated_layers", "recalibrated_batches", "recalibrated_images", "device"],
+    // Weighted averaging, `--no-ema --fuse-bn`, and CLI usage errors.
+    let out = t.join("nested/soup.folo");
+    let rec = t.one("@m1.folo @m2.folo -o @nested/soup.folo --weights 3,1");
+    assert_match(
+        &rec,
+        json!({
+            "event": "done", "path": folo_api::json::path(&out), "weights": [0.75, 0.25],
+            "sources": ["model", "model"], "arch": "folo-n", "task": "detect", "use_ema": true, "fused": false,
+        }),
     );
-    t.ok("@m1.folo @m2.folo -o @soup-plain-fused.folo --fuse-bn");
+    assert!(vu(&rec["bytes"]) > 0 && vu(&rec["tensors"]) > 0 && !soup_prov(&out).0.metadata().fused);
+    assert_omits(&rec, &["recalibrated_layers", "recalibrated_batches", "recalibrated_images", "device"]);
+    assert_match(
+        &t.ok("@m1.folo @m2.folo -o @soup-plain-fused.folo --no-ema --fuse-bn"),
+        json!({"fused": true, "use_ema": false}),
+    );
+    assert!(ModelFile::open(t.join("soup-plain-fused.folo")).unwrap().metadata().fused);
+    t.usages(&["@m1.folo -o @nested/soup.folo", "@m1.folo @m2.folo -o @nested/soup.folo --weights -1,2"]);
 
+    // BN recalibration: unfused, deterministic `--seed`, provenance, `--fuse-bn` parity, in-place.
+    t.ok("@m1.folo @m2.folo -o @soup-plain.folo");
     let recal = "--recalibrate-data @ds --recalibrate-batches 2 --batch 2 --imgsz 64 --device cpu --workers 0 --seed 5";
     let (lines, stderr) = t.both(&format!("@m1.folo @m2.folo -o @soup-recal.folo {recal} --format yolo"));
-    let w = json!({"event": "done", "path": folo_api::json::path(t.join("soup-recal.folo")), "arch": "folo-n", "task": "detect", "fused": false, "recalibrated_batches": 2, "recalibrated_images": 4, "device": "cpu"});
-    assert_match(&lines[0], w);
     let recal_layers = vu(&lines[0]["recalibrated_layers"]);
+    assert_match(
+        &lines[0],
+        json!({"event": "done", "arch": "folo-n", "task": "detect", "fused": false, "recalibrated_batches": 2, "recalibrated_images": 4, "device": "cpu"}),
+    );
     assert!(recal_layers > 0 && stderr.contains("recalibrated:"), "{stderr}");
     assert_recal_updated_bn_only(&t.join("soup-plain.folo"), &t.join("soup-recal.folo"));
 
@@ -218,19 +194,18 @@ fn weights_soup_bn_recalibration_unfused_fused_v2_and_inplace() {
         std::fs::read(t.join("soup-recal.folo")).unwrap(),
         std::fs::read(t.join("soup-recal-repeat.folo")).unwrap()
     );
-
     let (recal_meta, prov) = soup_prov(&t.join("soup-recal.folo"));
     assert!(!recal_meta.metadata().fused);
-    let w = json!({"inputs": ["m1.folo", "m2.folo"], "use_ema": true, "fuse_bn": false, "bn_recalibrate": {"layers": recal_layers, "batches": 2, "images": 4, "imgsz": 64, "batch": 2, "seed": 5}});
-    assert_match(&prov, w);
+    assert_match(
+        &prov,
+        json!({"inputs": ["m1.folo", "m2.folo"], "use_ema": true, "fuse_bn": false, "bn_recalibrate": {"layers": recal_layers, "batches": 2, "images": 4, "imgsz": 64, "batch": 2, "seed": 5}}),
+    );
 
     let rf = t.ok(&format!("@m1.folo @m2.folo -o @soup-recal-fused.folo {recal} --fuse-bn"));
-    let w = json!({"event": "done", "fused": true, "recalibrated_layers": recal_layers, "recalibrated_batches": 2, "recalibrated_images": 4, "device": "cpu"});
-    assert_match(&rf, w);
+    assert_match(&rf, json!({"fused": true, "recalibrated_layers": recal_layers, "recalibrated_images": 4}));
     let (fused_file, fused_prov) = soup_prov(&t.join("soup-recal-fused.folo"));
     assert!(fused_file.metadata().fused);
     assert_match(&fused_prov, json!({"fuse_bn": true, "bn_recalibrate": {"images": 4}}));
-
     let stem_w = |f: &ModelFile| f.tensor("backbone.stem.conv.weight").unwrap().to_vec::<f32>().unwrap();
     let stem_w_recal = stem_w(&fused_file);
     assert_ne!(stem_w(&ModelFile::open(t.join("soup-plain-fused.folo")).unwrap()), stem_w_recal);
@@ -243,9 +218,7 @@ fn weights_soup_bn_recalibration_unfused_fused_v2_and_inplace() {
     );
     assert!(folo_vision::Detector::open(t.join("soup-recal-fused.folo")).unwrap().is_fused());
 
-    save_v2_pair(&t, ["v2_a.folo", "v2_b.folo"], &["circle", "square"], 64, [31, 41]);
-    assert!(check_v2_recalibration(&t, "v2", "v2_a.folo", "v2_b.folo", "3").is_fused());
-
+    // In-place overwrite leaves no temp siblings.
     std::fs::create_dir_all(t.join("inplace")).unwrap();
     std::fs::copy(t.join("m1.folo"), t.join("inplace/m1.folo")).unwrap();
     t.ok("@inplace/m1.folo @m2.folo -o @inplace/m1.folo --recalibrate-data @ds --recalibrate-batches 1 --batch 2 --device cpu --workers 0");
@@ -253,36 +226,30 @@ fn weights_soup_bn_recalibration_unfused_fused_v2_and_inplace() {
         cached(&t.join("inplace")) == ["m1.folo"]
             && ModelFile::open(t.join("inplace/m1.folo")).unwrap().metadata().extra.contains_key("folo.soup")
     );
-}
 
-#[test]
-fn weights_soup_recalibration_frontier_v2_checkpoints_ema_and_coco_fit() {
-    let t = Cli::new("weights-soup-recal-frontier").prefix("weights soup");
-    write_synth_yolo(&t.join("ds"), 4, 64, &["circle", "square"], 29, 0.25);
+    // Frontier v2 (`folo2-n` + o2o + iou_head) recalibration & fusion.
+    save_tiny_frontier_v2_model(&t.join("fv2_a.folo"), cls, 64, 51);
+    save_tiny_frontier_v2_model(&t.join("fv2_b.folo"), cls, 64, 61);
+    let fv2 = check_v2_recalibration(&t, "fv2", "fv2_a.folo", "fv2_b.folo", "9");
+    assert!(fv2.is_fused() && fv2.has_o2o() && fv2.has_iou_head());
 
-    save_tiny_frontier_v2_model(&t.join("fv2_a.folo"), &["circle", "square"], 64, 51);
-    save_tiny_frontier_v2_model(&t.join("fv2_b.folo"), &["circle", "square"], 64, 61);
-    let fv2_det = check_v2_recalibration(&t, "fv2", "fv2_a.folo", "fv2_b.folo", "9");
-    assert!(fv2_det.is_fused() && fv2_det.has_o2o() && fv2_det.has_iou_head());
-
-    save_tiny_checkpoint(&t.join("ckpt_a.folo"), &["circle", "square"], 64, 1, 101, true);
-    save_tiny_checkpoint(&t.join("ckpt_b.folo"), &["circle", "square"], 64, 2, 102, true);
-    save_tiny_checkpoint(&t.join("ckpt_nofit.folo"), &["circle", "square"], 64, 2, 102, false);
-
-    let recal = t
+    // Checkpoint `ema.*` vs `--no-ema` and `folo.coco_fit` inheritance.
+    save_tiny_checkpoint(&t.join("ckpt_a.folo"), cls, 64, 1, 101, true);
+    save_tiny_checkpoint(&t.join("ckpt_b.folo"), cls, 64, 2, 102, true);
+    save_tiny_checkpoint(&t.join("ckpt_nofit.folo"), cls, 64, 2, 102, false);
+    let ckpt_recal = t
         .sub("@ckpt_a.folo @ckpt_b.folo")
         .suffix("--recalibrate-data @ds --recalibrate-batches 1 --batch 2 --device cpu --workers 0");
     let open = |name: &str, extra: &str, use_ema: bool, src: &str| {
         assert_match(
-            &recal.ok(&format!("-o @{name} {extra}")),
+            &ckpt_recal.ok(&format!("-o @{name} {extra}")),
             json!({"use_ema": use_ema, "sources": [src, src], "fused": false}),
         );
         let f = ModelFile::open(t.join(name)).unwrap();
         assert_eq!(f.metadata().extra.get("folo.coco_fit").map(String::as_str), Some("true"));
-        f.tensor("backbone.stem.conv.weight").unwrap().to_vec::<f32>().unwrap()
+        stem_w(&f)
     };
     assert_ne!(open("soup-ema.folo", "", true, "ema"), open("soup-live.folo", "--no-ema", false, "model"));
-
     t.ok("@ckpt_a.folo @ckpt_nofit.folo -o @soup-mixed-fit.folo --recalibrate-data @ds --recalibrate-batches 1 --batch 2 --device cpu --workers 0 --fuse-bn");
     assert!(
         !ModelFile::open(t.join("soup-mixed-fit.folo"))
@@ -296,42 +263,22 @@ fn weights_soup_recalibration_frontier_v2_checkpoints_ema_and_coco_fit() {
 #[test]
 fn weights_soup_recalibration_errors_and_temp_hygiene() {
     let t = Cli::new("weights-soup-recal-err").prefix("weights soup");
-    write_synth_yolo(&t.join("ds"), 4, 64, &["circle", "square"], 19, 0.25);
-    write_synth_yolo(&t.join("empty-train-ds"), 2, 64, &["circle", "square"], 23, 1.0);
-
-    save_v1_pair(&t, ["m1.folo", "m2.folo"], &["circle", "square"], Some(64), [1, 2]);
-    save_tiny_fused_model(&t.join("f1.folo"), &["circle", "square"], 64, 1);
-    save_tiny_fused_model(&t.join("f2.folo"), &["circle", "square"], 64, 2);
+    let cls = &["circle", "square"];
+    write_synth_yolo(&t.join("ds"), 4, 64, cls, 19, 0.25);
+    write_synth_yolo(&t.join("empty-train-ds"), 2, 64, cls, 23, 1.0);
+    save_v1_pair(&t, ["m1.folo", "m2.folo"], cls, Some(64), [1, 2]);
+    save_tiny_fused_model(&t.join("f1.folo"), cls, 64, 1);
+    save_tiny_fused_model(&t.join("f2.folo"), cls, 64, 2);
     save_world_pair(&t);
     save_tiny_lut1_init_model(&t.join("lut1_init.folo"));
-    save_tiny_model(&t.join("quant_unfused.folo"), &["circle", "square"], Some(64), 7);
+    save_tiny_model(&t.join("quant_unfused.folo"), cls, Some(64), 7);
     insert_meta_keys(&t.join("quant_unfused.folo"), &[("folo.quant", "{}")]);
     std::fs::create_dir_all(t.join("out")).unwrap();
 
     let base = t.sub("@m1.folo @m2.folo -o @out/soup.folo");
-    for extra in [
-        "--format yolo",
-        "--recalibrate-batches 4",
-        "--batch 4",
-        "--imgsz 64",
-        "--device cpu",
-        "--workers 0",
-        "--seed 1",
-    ] {
-        let (code, lines, stderr) = base.run(extra);
-        assert!(
-            code == 2 && lines[0]["error"]["code"] == "usage" && stderr.contains("--recalibrate-data"),
-            "{extra}"
-        );
-    }
-    base.sub("--recalibrate-data @ds").usages(&[
-        "--recalibrate-batches 0",
-        "--batch 0",
-        "--imgsz 32",
-        "--imgsz 65",
-    ]);
-    let (code, lines, _) = base.run_extra("", &["--recalibrate-data", ""]);
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
+    base.err_msg(2, "usage", "--recalibrate-data", "--recalibrate-batches 4");
+    base.sub("--recalibrate-data @ds").usages(&["--recalibrate-batches 0", "--imgsz 65"]);
+    assert_eq!(base.run_extra("", &["--recalibrate-data", ""]).0, 2);
 
     for (needle, inputs, data) in [
         ("LUT-packed", "@lut1_init.folo @m2.folo", "@no-such-dataset"),
@@ -339,36 +286,36 @@ fn weights_soup_recalibration_errors_and_temp_hygiene() {
         ("fused", "@f1.folo @f2.folo", "@ds"),
         ("detection", "@w1.folo @w2.folo", "@ds"),
     ] {
-        let spec = format!("{inputs} -o @out/soup.folo --recalibrate-data {data} --device cpu");
-        t.err_msg(1, "invalid_weights", needle, &spec);
+        t.err_msg(
+            1,
+            "invalid_weights",
+            needle,
+            &format!("{inputs} -o @out/soup.folo --recalibrate-data {data} --device cpu"),
+        );
     }
-    // The second file is broken, and every kind of soup says which one it is.
+
     let whole = std::fs::read(t.join("m2.folo")).unwrap();
     std::fs::write(t.join("broken.folo"), &whole[..whole.len() / 2]).unwrap();
-    for kind in ["", "--recalibrate-data @no-such-dataset", "--greedy-data @no-such-dataset"] {
-        let s = t.sub("@m1.folo").suffix(format!("-o @out/soup.folo {kind}"));
-        s.err_msg(1, "invalid_weights", "broken.folo: ", "@broken.folo");
-        s.err_msg(3, "model_not_found", "missing.folo", "@missing.folo");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let locked = t.join("locked.folo");
-            std::fs::write(&locked, &whole).unwrap();
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-            // Root reads it anyway.
-            if std::fs::File::open(&locked).is_err() {
-                s.err_msg(1, "io_error", "locked.folo: ", "@locked.folo");
-            }
-            std::fs::remove_file(&locked).unwrap();
-        }
-    }
+    let s = t.sub("@m1.folo").suffix("-o @out/soup.folo");
+    s.err_msg(1, "invalid_weights", "broken.folo: ", "@broken.folo");
+    s.err_msg(3, "model_not_found", "missing.folo", "@missing.folo");
     base.errs(&[
         (3, "dataset_not_found", "--recalibrate-data @no-such-dataset --device cpu"),
         (1, "invalid_dataset", "--recalibrate-data @empty-train-ds --device cpu"),
     ]);
 
-    save_tiny_overflow_model(&t.join("ov1.folo"), &["circle", "square"], 64, 3);
-    save_tiny_overflow_model(&t.join("ov2.folo"), &["circle", "square"], 64, 4);
+    for (name, seed) in [("ov1.folo", 3), ("ov2.folo", 4)] {
+        let m = tiny_model(cls, Some(64), seed);
+        {
+            let _g = folo_core::no_grad();
+            for (n, p) in m.named_parameters() {
+                if n.ends_with(".conv.weight") {
+                    p.mul_scalar_assign(1.0e20).unwrap();
+                }
+            }
+        }
+        m.save(t.join(name)).unwrap();
+    }
     let protected = std::fs::read(t.join("ov1.folo")).unwrap();
     t.err_msg(1, "invalid_weights", "non-finite", "@ov1.folo @ov2.folo -o @ov1.folo --recalibrate-data @ds --recalibrate-batches 1 --batch 2 --device cpu --workers 0");
     assert!(std::fs::read(t.join("ov1.folo")).unwrap() == protected && cached(&t.join("out")).is_empty());

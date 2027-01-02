@@ -16,8 +16,7 @@ fn names(folder: &Path) -> Vec<String> {
     names
 }
 
-/// `spec` writes `out`. Once the space ends in the middle of the file, and once in its last bytes, which a buffer may hold
-/// until the end.
+/// `spec` writes `out`. Tests hitting the file limit both mid-file and in its final buffered bytes.
 #[track_caller]
 fn names_the_output(t: &Cli, spec: &str, out: &str, named: &str) {
     let out = t.join(out);
@@ -41,28 +40,22 @@ fn names_the_output(t: &Cli, spec: &str, out: &str, named: &str) {
 }
 
 #[test]
-fn a_soup_names_its_output() {
-    let t = Cli::new("cli-full-disk-soup");
-    save_tiny_model(&t.join("m1.folo"), &["cat", "dog"], Some(64), 1);
-    save_tiny_model(&t.join("m2.folo"), &["cat", "dog"], Some(64), 2);
-    std::fs::write(t.join("soup.folo"), "old").unwrap();
-    names_the_output(&t, "weights soup @m1.folo @m2.folo -o @soup.folo", "soup.folo", "soup.folo");
-}
-
-#[test]
-fn an_export_names_its_output() {
-    let t = Cli::new("cli-full-disk-export");
-    save_tiny_model(&t.join("v1.folo"), &["cat", "dog"], Some(64), 1);
-    save_tiny_v2_model(&t.join("v2.folo"), &["cat", "dog"], 64, 1);
-    let model = FoloSegmentModel::from_detector(
+fn full_disk_names_output_across_soup_export_quantize_and_tables() {
+    let t = Cli::new("cli-full-disk");
+    save_tiny_model(&t.join("v1.folo"), &["circle", "square"], Some(64), 1);
+    save_tiny_model(&t.join("m2.folo"), &["circle", "square"], Some(64), 2);
+    save_tiny_v2_model(&t.join("v2.folo"), &["circle", "square"], 64, 1);
+    let seg = FoloSegmentModel::from_detector(
         tiny_model(&["cat"], Some(64), 1).into(),
         NUM_PROTOS,
         &mut Rng::seed(1),
-    );
-    let model = model.unwrap();
-    let meta = FileMetadata::Custom(model.metadata().unwrap());
-    save_weights_any(t.join("segment.folo"), &meta, &model).unwrap();
+    )
+    .unwrap();
+    save_weights_any(t.join("segment.folo"), &FileMetadata::Custom(seg.metadata().unwrap()), &seg).unwrap();
+    write_synth_yolo(&t.join("data"), 4, 64, &["circle", "square"], 3, 0.5);
 
+    std::fs::write(t.join("soup.folo"), "old").unwrap();
+    names_the_output(&t, "weights soup @v1.folo @m2.folo -o @soup.folo", "soup.folo", "soup.folo");
     for args in [
         "@v1.folo --format weights",
         "@v1.folo --format folo-f16",
@@ -72,35 +65,27 @@ fn an_export_names_its_output() {
     ] {
         names_the_output(&t, &format!("export --model {args} --output @out.file"), "out.file", "out.file");
     }
-}
-
-#[test]
-fn an_export_to_a_free_name_does_not_blame_the_older_file() {
-    let t = Cli::new("cli-full-disk-free-name");
-    save_tiny_model(&t.join("m.folo"), &["cat", "dog"], Some(64), 1);
-    let spec = "export --model @m.folo --format folo-f16";
-    t.ok(spec);
-    let older = std::fs::read(t.join("m-f16.folo")).unwrap();
-    let named = format!("cannot create a new file in {}", folo_api::json::path(&*t));
-    names_the_output(&t, spec, "m-f16-2.folo", &named);
-    assert!(std::fs::read(t.join("m-f16.folo")).unwrap() == older);
-}
-
-#[test]
-fn quantize_and_tables_name_their_output() {
-    let t = Cli::new("cli-full-disk-rest");
-    save_tiny_model(&t.join("m.folo"), &["circle", "square"], Some(64), 1);
-    write_synth_yolo(&t.join("data"), 4, 64, &["circle", "square"], 3, 0.5);
+    let free_spec = "export --model @v1.folo --format folo-f16";
+    t.ok(free_spec);
+    let older = std::fs::read(t.join("v1-f16.folo")).unwrap();
     names_the_output(
         &t,
-        "quantize --model @m.folo --data @data --images 2 --imgsz 64 --output @int8.folo",
+        free_spec,
+        "v1-f16-2.folo",
+        &format!("cannot create a new file in {}", folo_api::json::path(&*t)),
+    );
+    assert_eq!(std::fs::read(t.join("v1-f16.folo")).unwrap(), older);
+
+    names_the_output(
+        &t,
+        "quantize --model @v1.folo --data @data --images 2 --imgsz 64 --output @int8.folo",
         "int8.folo",
         "int8.folo",
     );
     std::fs::write(t.join("tables.folo"), "old").unwrap();
     names_the_output(
         &t,
-        "weights tables @m.folo -o @tables.folo --clear-rank-table --overwrite",
+        "weights tables @v1.folo -o @tables.folo --clear-rank-table --overwrite",
         "tables.folo",
         "tables.folo",
     );

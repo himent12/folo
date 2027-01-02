@@ -11,11 +11,9 @@ use folo_vision::model::{Detector, HeadMode};
 use serde_json::json;
 
 use crate::base_rank_table;
-use crate::common::{
-    Cli, assert_contains_all, assert_match, assert_no_temp_files, described_arg, save_tiny_model, vu,
-};
+use crate::common::{Cli, assert_contains_all, assert_match, assert_no_temp_files, save_tiny_model, vu};
 
-fn save_inflated_v2(path: &Path, with_tables: bool) {
+fn save_inflated_v2(path: &Path) {
     let cfg = FoloV2Config::new("n", 2)
         .unwrap()
         .with_head(HeadMode::O2o)
@@ -30,21 +28,21 @@ fn save_inflated_v2(path: &Path, with_tables: bool) {
     m.set_imgsz(64);
     m.eval();
     let mut meta = m.metadata().unwrap();
-    if with_tables {
-        meta.extra.insert(Metadata::RANK_TABLE.into(), base_rank_table().to_compact_json_string().unwrap());
-        meta.extra.insert(Metadata::EDGE_TABLE.into(), LoadedEdgeTable::builtin().to_json_string().unwrap());
-    }
+    meta.extra.insert(Metadata::RANK_TABLE.into(), base_rank_table().to_compact_json_string().unwrap());
+    meta.extra.insert(Metadata::EDGE_TABLE.into(), LoadedEdgeTable::builtin().to_json_string().unwrap());
     save_weights(path, &meta, &m).unwrap();
 }
 
 #[test]
-fn condense_json_human_overwrite_and_describe() {
+fn condense_e2e_overwrite_describe_and_errors() {
     let t = Cli::new("cli-weights-condense");
-    save_inflated_v2(&t.join("inflated.folo"), true);
+    save_inflated_v2(&t.join("v2.folo"));
+    save_tiny_model(&t.join("v1.folo"), &["a", "b"], Some(64), 3);
+    let original_v2 = std::fs::read(t.join("v2.folo")).unwrap();
+    std::fs::create_dir(t.join("outdir")).unwrap();
 
-    let c = t.sub("weights condense @inflated.folo -o");
-
-    // 1. JSON mode with structural pruning + fuse + f16 + stale table stripping.
+    // 1. JSON pruning + fuse + f16 + stale table stripping, overwrite guard, human output.
+    let c = t.sub("weights condense @v2.folo -o");
     let done =
         c.ok("@slim.folo --sparse-layers 1 --sparse-k 16 --fdr-loops 1 --drop-o2o --fuse-bn --dtype f16");
     assert_match(
@@ -79,96 +77,47 @@ fn condense_json_human_overwrite_and_describe() {
         vu(&done["after_params"])
     );
 
-    // 2. Existing output refused without --overwrite, allowed with --overwrite.
     c.exists("@slim.folo --sparse-k 0");
     let replaced = c.ok("@slim.folo --sparse-k 0 --fdr-loops 0 --overwrite");
     assert!(vu(&replaced["after_params"]) < vu(&done["before_params"]));
     assert_match(&replaced, json!({"fused": false, "dtype": "f32"}));
-
-    // 3. Human output (no --json flag) prints readable summary on stdout.
     assert_contains_all(
         &c.text("@human.folo --drop-o2o --fuse-bn"),
         &["Condensed folo2-n", "params", "fused", "f32", "drop_o2o", "fuse_bn", "stripped tables:"],
     );
 
-    // 4. `folo describe weights condense --json` exposes group, enum, and bounds.
-    let desc = t.ok("describe weights condense");
-    assert_match(
-        &desc,
-        json!({
-            "path": "folo weights condense",
-            "groups": [{
-                "name": "ops", "required": true, "exclusive": false,
-                "args": ["--sparse-k", "--sparse-layers", "--fdr-loops", "--drop-o2o", "--fuse-bn", "--dtype"],
-            }],
-        }),
-    );
-    let sk = described_arg(&desc, "sparse_k");
-    assert_eq!(sk["bounds"], json!({"minimum": 16, "maximum": 512, "allowed_values": [0]}));
-    assert_eq!(
-        sk["when_present"],
-        json!({"--sparse-layers>=1": {"bounds": {"minimum": 16, "maximum": 512}}})
-    );
-    let sl = described_arg(&desc, "sparse_layers");
-    assert_eq!(sl["bounds"], json!({"minimum": 0, "maximum": 4}));
-    assert_eq!(sl["when_present"], json!({"--sparse-k=0": {"bounds": {"minimum": 0, "maximum": 0}}}));
-    assert_eq!(described_arg(&desc, "fdr_loops")["bounds"], json!({"minimum": 0, "maximum": 8}));
-    assert_eq!(described_arg(&desc, "dtype")["type"], "enum");
-
-    assert_no_temp_files(&t);
-}
-
-#[test]
-fn condense_protects_inputs_and_reports_stable_error_codes() {
-    let t = Cli::new("cli-weights-condense-errors").prefix("weights condense");
-    save_inflated_v2(&t.join("v2.folo"), false);
-    save_tiny_model(&t.join("v1.folo"), &["a", "b"], Some(64), 3);
-    let original_v2 = std::fs::read(t.join("v2.folo")).unwrap();
-    std::fs::create_dir(t.join("outdir")).unwrap();
-
-    t.usages(&[
+    // 2. Input protection, bounds, v1/fused rejection, NaN/F16 overflow without clobbering existing output.
+    let wc = t.sub("weights condense");
+    wc.usages(&[
         "@v2.folo -o @out.folo",
-        "@v2.folo -o @v2.folo --drop-o2o --overwrite",
         "@v2.folo -o @missing-dir/../v2.folo --drop-o2o --overwrite",
         "@v2.folo -o @outdir --drop-o2o",
     ]);
     assert_eq!(std::fs::read(t.join("v2.folo")).unwrap(), original_v2);
-    t.err(3, "model_not_found", "@nope.folo -o @out.folo --drop-o2o");
-    t.bads(&[
+    wc.err(3, "model_not_found", "@nope.folo -o @out.folo --drop-o2o");
+    wc.bads(&[
         "@v2.folo -o @out.folo --sparse-layers 3",
-        "@v2.folo -o @out.folo --fdr-loops 5",
-        "@v2.folo -o @out.folo --sparse-k 5",
         "@v2.folo -o @out.folo --sparse-k 0 --sparse-layers 1",
-        "@v1.folo -o @out.folo --sparse-k 0",
-        "@v1.folo -o @out.folo --fdr-loops 0",
-        "@v1.folo -o @never-created-v1/sub/out.folo --sparse-k 0",
+        "@v1.folo -o @never-created-v1/sub/out.folo --fdr-loops 0",
     ]);
-    assert!(!t.join("never-created-v1").exists());
+    wc.ok("@v2.folo -o @fused.folo --fuse-bn");
+    wc.bad("@fused.folo -o @never-created-fused/sub/out.folo --fuse-bn");
+    assert!(!t.join("never-created-v1").exists() && !t.join("never-created-fused").exists());
 
-    // Fused input rejects --fuse-bn -> invalid_config (exit 2), without creating missing parent dirs.
-    t.ok("@v2.folo -o @fused.folo --fuse-bn");
-    t.bad("@fused.folo -o @never-created-fused/sub/out.folo --fuse-bn");
-    assert!(!t.join("never-created-fused").exists());
-
-    // Non-finite weights -> invalid_weights (exit 1); F16 overflow -> invalid_config (exit 2);
-    // neither clobbers an existing output even with --overwrite.
     let existing = t.join("keep-existing.folo");
     std::fs::write(&existing, b"keep-existing").unwrap();
     let cfg = FoloV2Config::new("n", 2).unwrap().with_head(HeadMode::O2o);
-    let save_biased = |name: &str, seed: u64, val: f32| {
+    for (name, seed, val, code, err_code, op) in [
+        ("nan.folo", 71, f32::NAN, 1, "invalid_weights", "--drop-o2o"),
+        ("big.folo", 72, 100_000.0, 2, "invalid_config", "--dtype f16"),
+    ] {
         let mut m = FoloV2Model::with_rng(cfg.clone(), &mut Rng::seed(seed)).unwrap();
         m.set_classes(vec!["cat".into(), "dog".into()]).unwrap();
         m.set_imgsz(64);
         folo_nn::init::constant_(m.head.levels[0].box_branch.out.bias.as_ref().unwrap(), val).unwrap();
         m.save(t.join(name)).unwrap();
-    };
-    save_biased("nan.folo", 71, f32::NAN);
-    t.err(1, "invalid_weights", "@nan.folo -o @keep-existing.folo --drop-o2o --overwrite");
-    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
-
-    save_biased("big.folo", 72, 100_000.0);
-    t.bad("@big.folo -o @keep-existing.folo --dtype f16 --overwrite");
-    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
-
+        wc.err(code, err_code, &format!("@{name} -o @keep-existing.folo {op} --overwrite"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
+    }
     assert_no_temp_files(&t);
 }

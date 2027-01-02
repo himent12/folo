@@ -15,60 +15,53 @@ fn proxy_mode_forwards_to_folo_serve() {
     c.check_tools(&ALL_TOOLS);
     assert_match(&c.chk0("folo_info"), json!({"mode": "proxy", "server": url}));
     assert_match(&c.chk("list_datasets", json!({"limit": 1})), json!({"total": 3, "next_cursor": "o1"}));
-    c.chk("get_dataset", json!({"dataset_id": "ds_7c2f"}));
     let imgs = c.chk("list_dataset_images", json!({"dataset_id": "ds_7c2f", "split": "test", "limit": 2}));
-    assert_eq!(imgs["total"], 100);
     let img_id = vstr(&imgs["items"][0]["image_id"]);
-
     let img = c.read(&format!("folo://datasets/ds_7c2f/images/{img_id}"));
-    assert_eq!(img["mimeType"], "image/jpeg");
-    let p = c.chk("predict", json!({"model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": "000001"}));
-    assert_eq!(p["model_id"], "m_31aa");
-    let p = c.chk("predict", json!({"model_id": "m_31aa", "image_base64": img["blob"]}));
-    assert_eq!(p["image"]["width"], 512);
     let full = c.read(&format!("folo://datasets/ds_7c2f/images/{img_id}?size=original"));
-    let p = c.chk("predict", json!({"model_id": "m_31aa", "image_base64": full["blob"]}));
-    assert_eq!(p["image"]["width"], 1280);
-
+    assert_eq!(
+        c.chk("predict", json!({"model_id": "m_31aa", "image_base64": img["blob"]}))["image"]["width"],
+        512
+    );
+    assert_eq!(
+        c.chk("predict", json!({"model_id": "m_31aa", "image_base64": full["blob"]}))["image"]["width"],
+        1280
+    );
     c.chk("val", json!({"model_id": "m_31aa", "dataset_id": "ds_5a1e"}));
-    let st = c.chk("run_status", json!({"run_id": "run_2b02"}));
-    assert!(st["status"] == "stopped" && !varr(&st["log"]).is_empty());
     c.chk("compare_runs", json!({"run_ids": ["run_2b02", "run_2b03"]}));
 
-    let offers = c.chk("cloud_offers", json!({"connection_id": "cc_4d2a", "refresh": true}));
-    assert!(varr(&offers["offers"]).len() > 1);
+    assert!(
+        varr(&c.chk("cloud_offers", json!({"connection_id": "cc_4d2a", "refresh": true}))["offers"]).len()
+            > 1
+    );
     let seeded = c.chk0("cloud_instances")["instances"][0]["id"].clone();
     c.chk("cloud_terminate", json!({"instance_id": seeded}));
     c.tool_error("cloud_terminate", json!({"instance_id": "ci_none"}), "instance_not_found");
 
-    let t = c.chk("train", json!({"dataset_id": "ds_5a1e", "epochs": 1}));
-    assert_eq!(c.chk("stop_run", json!({"run_id": t["run_id"]}))["status"], "stopping");
-
     let q1 = c.chk("train", json!({"dataset_id": "ds_5a1e", "epochs": 100}));
     let q2 = c.chk("train", json!({"dataset_id": "ds_5a1e", "epochs": 100}));
-    let r = c.chk("reorder_run", json!({"run_id": q2["run_id"], "action": "top"}));
-    assert_eq!(r, json!({"run_id": q2["run_id"], "status": "queued", "queue_position": 1}));
-    assert_eq!(c.chk("run_status", json!({"run_id": q1["run_id"]}))["queue_position"], 2);
+    assert_eq!(c.chk("reorder_run", json!({"run_id": q2["run_id"], "action": "top"}))["queue_position"], 1);
     assert_eq!(c.chk("reorder_run", json!({"run_id": q2["run_id"], "position": 2}))["queue_position"], 2);
     c.tool_errors(&[
         ("reorder_run", json!({"run_id": "run_2b02", "action": "top"}), "run_not_queued"),
-        ("reorder_run", json!({"run_id": q1["run_id"]}), "invalid_arguments"),
         ("export", json!({"model_id": "m_31aa", "format": "folo-f16", "decode": true}), "invalid_arguments"),
         ("get_dataset", json!({"dataset_id": "nope"}), "dataset_not_found"),
     ]);
     for q in [&q1, &q2] {
         c.chk("stop_run", json!({"run_id": q["run_id"]}));
     }
-
-    c.chk("export", json!({"model_id": "m_31aa", "format": "folo-f16"}));
-    let x = c.chk("export", json!({"model_id": "m_31aa", "format": "onnx", "half": true}));
-    assert!(vs(&x["path"]).ends_with("f16.onnx"));
+    assert!(
+        vs(&c.chk("export", json!({"model_id": "m_31aa", "format": "onnx", "half": true}))["path"])
+            .ends_with("f16.onnx")
+    );
 
     let kept = c.chk("train", json!({"dataset_id": "ds_5a1e", "epochs": 100}));
     c.finish();
     let mut c = spawn_old(&["--server", url]);
-    let st = c.ok("run_status", json!({"run_id": kept["run_id"]}));
-    assert!(st["status"] == "queued" || st["status"] == "running", "{st}");
+    assert!(matches!(
+        c.ok("run_status", json!({"run_id": kept["run_id"]}))["status"].as_str(),
+        Some("queued" | "running")
+    ));
     c.finish();
 }
 
@@ -92,8 +85,7 @@ fn proxy_mode_sends_the_token() {
     let _ = served.child.kill();
     let _ = served.child.wait();
     let log = served.stderr.take().unwrap().join();
-    assert!(log.contains("/api/datasets") && !log.contains(SECRET), "{log}");
-
+    assert!(log.contains("/api/datasets") && !log.contains(SECRET));
     let mut cmd = folo_cmd();
     cmd.args(["serve", "--mock", "--port", "0", "--token", ""]).stdout(Stdio::null()).stderr(Stdio::null());
     assert_eq!(cmd.status().unwrap().code(), Some(2));

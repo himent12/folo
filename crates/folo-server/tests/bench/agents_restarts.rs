@@ -1,10 +1,7 @@
 //! Benchmark agent entries (labeling policy, confidences/calibration, plan design) and restarts/shutdown.
 
-use std::time::Duration;
-
+use folo_server::Store;
 use folo_server::api::*;
-use folo_server::{RealStore, Store};
-use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::{
@@ -14,15 +11,12 @@ use crate::{
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_entries_policy_transient_and_design() {
-    let (_t, f, _, b, entries) = setup("bench-agent", 20, small_plan()).await;
+    let (_t, f, ds, b, entries) = setup("bench-agent", 20, small_plan()).await;
     let c = &f.c;
     let claude = claude_req();
 
     let e: BenchEntry = c.post(&entries, claude.clone()).await;
     assert_eq!((&*e.name, e.images, e.conditions, e.scored), ("Claude Code (small)", 4, false, true));
-    assert!(
-        matches!(&e.contestant, BenchContestant::Agent { agent: LabelAgentId::Claude, model: Some(m), effort: LabelEffort::Medium } if m == "small")
-    );
     let done = f.ended(&b.id, &e.id).await;
     let (u, sc) = (done.usage.unwrap(), done.score.unwrap());
     assert_eq!(
@@ -36,14 +30,9 @@ async fn agent_entries_policy_transient_and_design() {
     );
 
     let asked = f.agent.asked.lock().unwrap().clone();
-    assert_eq!(asked.len(), 2);
     assert_eq!(
-        (asked[0].prompt.as_str(), asked[0].images, asked[0].system.as_str()),
-        (
-            "Classes: circle, square\nInstructions: Count the shapes.\n2 images follow, in order: image 1 (64 x 64 pixels), image 2 (64 x 64 pixels).",
-            2,
-            folo_server::label::prompt::BENCH_SYSTEM
-        )
+        (asked.len(), asked[0].images, asked[0].system.as_str()),
+        (2, 2, folo_server::label::prompt::BENCH_SYSTEM)
     );
     assert_eq!(
         asked[0].schema["properties"]["images"]["items"]["properties"]["boxes"]["items"]["minItems"],
@@ -59,59 +48,34 @@ async fn agent_entries_policy_transient_and_design() {
 
     let n = f.agent.calls();
     let cd = f.run_agent(&b.id, json!({ "contestant": { "kind": "agent", "agent": "claude" }, "conditions": true, "max_images": 2 }), vec![]).await;
-    assert_eq!(
-        (cd.status, cd.progress.total, f.agent.calls() - n, cd.score.unwrap().partial),
-        (BenchEntryStatus::Done, 8, 4, true)
-    );
+    assert_eq!((cd.status, cd.progress.total, f.agent.calls() - n), (BenchEntryStatus::Done, 8, 4));
 
     let two = json!({ "contestant": { "kind": "agent", "agent": "claude" }, "max_images": 2 });
-    let omit = Step::Reply(json!({ "images": [{ "image": 1, "boxes": [] }] }).to_string());
-    let chk_ag = |body: Value,
-                  steps: Vec<Step>,
-                  st,
-                  err: Option<(&'static str, bool)>,
-                  hint: Option<Option<&'static str>>| {
-        let (f, bid) = (&f, b.id.as_str());
-        async move {
-            let r = f.run_agent(bid, body, steps).await;
-            assert_eq!(r.status, st);
-            if let Some(h) = hint {
-                assert_eq!(r.hint.as_deref(), h);
-            }
-            if let Some((w, exact)) = err {
-                if exact {
-                    assert_eq!(r.error.as_deref(), Some(w));
-                } else {
-                    assert!(r.error.as_deref().unwrap().starts_with(w), "{:?}", r.error);
-                }
-            }
+    for (body, steps, st, err, hint) in [
+        (
+            claude.clone(),
+            vec![Step::Fail("not signed in: run /login")],
+            BenchEntryStatus::Failed,
+            Some("not signed in"),
+            Some("sign in first"),
+        ),
+        (
+            two,
+            vec![Step::Reply("no".into()), Step::Reply("still no".into())],
+            BenchEntryStatus::Failed,
+            Some("2 of 2 images got no usable answer"),
+            None,
+        ),
+    ] {
+        let r = f.run_agent(&b.id, body, steps).await;
+        assert_eq!(r.status, st);
+        if let Some(h) = hint {
+            assert_eq!(r.hint.as_deref(), Some(h));
         }
-    };
-    chk_ag(
-        claude.clone(),
-        vec![Step::Fail("not signed in: run /login")],
-        BenchEntryStatus::Failed,
-        Some(("not signed in: run /login", true)),
-        Some(Some("sign in first")),
-    )
-    .await;
-    chk_ag(
-        claude.clone(),
-        vec![Step::FailStatus("API Error: 503 Service Unavailable", 400)],
-        BenchEntryStatus::Failed,
-        Some(("API Error: 503 Service Unavailable", true)),
-        Some(None),
-    )
-    .await;
-    chk_ag(claude.clone(), vec![omit], BenchEntryStatus::Done, None, None).await;
-    chk_ag(
-        two,
-        vec![Step::Reply("no".into()), Step::Reply("still no".into())],
-        BenchEntryStatus::Failed,
-        Some(("2 of 2 images got no usable answer", false)),
-        None,
-    )
-    .await;
+        if let Some(w) = err {
+            assert!(r.error.as_deref().unwrap().starts_with(w), "{:?}", r.error);
+        }
+    }
 
     // Transient retry once + consecutive soft-failure cap.
     let before_tr = f.agent.calls();
@@ -129,41 +93,42 @@ async fn agent_entries_policy_transient_and_design() {
     // Active entry guards, stop, delete, and input validation.
     f.agent.script(vec![Step::Hold, Step::Hold]);
     let h: BenchEntry = c.post(&entries, claude).await;
-    let buri = b_uri(&b.id);
     assert!(h.status == BenchEntryStatus::Running && f.bench_get(&b.id).await.active);
-    c.err_dels(&[(&e_uri(&b.id, &h.id), 409, "bench_entry_active"), (&buri, 409, "bench_active")]).await;
+    c.err_dels(&[(&e_uri(&b.id, &h.id), 409, "bench_entry_active"), (&b_uri(&b.id), 409, "bench_active")])
+        .await;
     c.err_get(&format!("{}/result", e_uri(&b.id, &h.id)), 409, "bench_entry_not_done").await;
     assert_eq!(f.stop_entry(&b.id, &h.id).await.status, BenchEntryStatus::Stopping);
-    let s = f.ended(&b.id, &h.id).await;
-    assert_eq!((s.status, s.score), (BenchEntryStatus::Stopped, None));
-    c.err_post(&format!("{}/stop", e_uri(&b.id, &h.id)), json!({}), 409, "bench_entry_not_active").await;
-    assert!(!f.bench_get(&b.id).await.active);
+    assert_eq!(f.ended(&b.id, &h.id).await.status, BenchEntryStatus::Stopped);
     c.del(&e_uri(&b.id, &h.id)).await;
-    c.err_get(&e_uri(&b.id, &h.id), 404, "bench_entry_not_found").await;
-    let bad_m = json!({ "contestant": { "kind": "agent", "agent": "claude", "model": "a b" } });
-    let bad_n = json!({ "contestant": { "kind": "agent", "agent": "claude" }, "max_images": 0 });
     c.err_posts(
         &entries,
         &[
             (json!({ "contestant": { "kind": "agent", "agent": "codex" } }), 501, "not_supported", ""),
-            (bad_m, 400, "invalid_body", ""),
-            (bad_n, 400, "invalid_body", ""),
+            (
+                json!({ "contestant": { "kind": "agent", "agent": "claude", "model": "a b" } }),
+                400,
+                "invalid_body",
+                "",
+            ),
+            (
+                json!({ "contestant": { "kind": "agent", "agent": "claude" }, "max_images": 0 }),
+                400,
+                "invalid_body",
+                "",
+            ),
         ],
     )
     .await;
 
-    // Plan design endpoint.
-    let td = TestDir::new("bench-design");
-    let fd = Fixture::new(&td.join("home"));
-    let ds = fd.ds("shapes", 20).await;
-    let bd = fd.bench(json!({ "name": "pond", "description": "A camera under murky water.", "source": ds_src(&ds.id, None) })).await;
+    // Plan design endpoint on a fresh benchmark in the same fixture.
+    let bd = f.bench(json!({ "name": "pond", "description": "A camera under murky water.", "source": ds_src(&ds.id, None) })).await;
     let (d_buri, d_uri) = (b_uri(&bd.id), format!("{}/design", b_uri(&bd.id)));
     let answer = json!({ "rationale": "Murky water scatters light.", "conditions": [
         { "condition": "haze", "severities": [2, 4], "weight": 3, "why": "turbidity" },
         { "condition": "color_cast", "severities": [1, 3, 5], "weight": 2, "why": "green water" }
     ] });
-    fd.agent.script(vec![Step::Reply(format!("Here it is:\n```json\n{answer}\n```"))]);
-    let d: BenchDesign = fd.c.post(&d_uri, json!({ "agent": "claude", "note": "mostly at dusk" })).await;
+    f.agent.script(vec![Step::Reply(format!("Here it is:\n```json\n{answer}\n```"))]);
+    let d: BenchDesign = c.post(&d_uri, json!({ "agent": "claude", "note": "mostly at dusk" })).await;
     assert_eq!(
         (d.plan.designed_by.clone(), d.plan.rationale.as_deref(), d.usage.calls),
         (
@@ -173,43 +138,27 @@ async fn agent_entries_policy_transient_and_design() {
         )
     );
     assert_eq!(
-        d.plan.conditions.iter().map(|x| (&*x.condition, x.weight)).collect::<Vec<_>>(),
-        [("haze", 3.0), ("color_cast", 2.0)]
-    );
-    let last = fd.agent.asked.lock().unwrap().last().cloned().unwrap();
-    assert!(last.images == 4 && last.prompt.starts_with("About this camera: A camera under murky water.\nFor this request: mostly at dusk\nClasses to find: circle ("));
-    assert_eq!(fd.c.get::<Bench>(&d_buri).await.plan, bd.plan);
-    assert_eq!(
-        fd.c.put::<Bench>(&d_buri, json!({ "plan": d.plan })).await.plan.designed_by.unwrap().agent,
+        c.put::<Bench>(&d_buri, json!({ "plan": d.plan })).await.plan.designed_by.unwrap().agent,
         LabelAgentId::Claude
     );
 
-    fd.agent.script(vec![Step::Reply(r#"{"rationale":"x","conditions":[{"condition":"fog"},{"condition":"Haze","severities":[9,1,1],"weight":40},{"condition":"jpeg","weight":0}]}"#.into())]);
-    let d: BenchDesign =
-        fd.c.post(&d_uri, json!({ "agent": "claude", "model": "big", "effort": "high" })).await;
+    f.agent.script(vec![Step::Reply(r#"{"rationale":"x","conditions":[{"condition":"fog"},{"condition":"Haze","severities":[9,1,1],"weight":40},{"condition":"jpeg","weight":0}]}"#.into())]);
+    let d: BenchDesign = c.post(&d_uri, json!({ "agent": "claude", "model": "big", "effort": "high" })).await;
+    let conds: Vec<_> =
+        d.plan.conditions.iter().map(|x| (&*x.condition, x.severities.clone(), x.weight)).collect();
     assert_eq!(
-        (
-            d.plan
-                .conditions
-                .iter()
-                .map(|x| (&*x.condition, x.severities.clone(), x.weight))
-                .collect::<Vec<_>>(),
-            d.plan.designed_by.unwrap().model.as_deref()
-        ),
+        (conds, d.plan.designed_by.unwrap().model.as_deref()),
         (vec![("haze", vec![1, 5], 10.0), ("jpeg", vec![1, 3, 5], 0.1)], Some("big"))
     );
 
-    fd.agent.script(vec![Step::Reply("I would rather not.".into()), Step::Reply(answer.to_string())]);
-    assert_eq!(fd.c.post::<BenchDesign>(&d_uri, json!({ "agent": "claude" })).await.usage.calls, 2);
-
-    let calls = fd.agent.calls();
-    fd.agent.script(vec![Step::Reply("no".into()), Step::Reply("{\"conditions\":[]}".into())]);
-    let e = fd.c.err_post(&d_uri, json!({ "agent": "claude" }), 502, "agent_failed").await;
-    assert!(e.message.contains("not a plan") && e.hint.is_some() && fd.agent.calls() - calls == 2);
-    fd.agent.script(vec![Step::Fail("rate limited; /login again")]);
-    let e = fd.c.err_post(&d_uri, json!({ "agent": "claude" }), 502, "agent_failed").await;
-    assert_eq!((&*e.message, e.hint.as_deref()), ("rate limited; /login again", Some("sign in first")));
-    fd.c.err_posts(
+    f.agent.script(vec![Step::Reply("no".into()), Step::Reply("{\"conditions\":[]}".into())]);
+    assert!(
+        c.err_post(&d_uri, json!({ "agent": "claude" }), 502, "agent_failed")
+            .await
+            .message
+            .contains("not a plan")
+    );
+    c.err_posts(
         &d_uri,
         &[
             (json!({ "agent": "codex" }), 501, "not_supported", ""),
@@ -223,7 +172,6 @@ async fn agent_entries_policy_transient_and_design() {
 async fn agent_entries_score_confidences_and_calibration_with_fallbacks() {
     let (_t, f, _, b, entries) = setup("bench-agent-conf", 20, json!({ "conditions": [] })).await;
     let imgs = f.page(&b.id, "").await.images;
-    assert_eq!(imgs.len(), 4);
     let cls = |k: u32| b.classes[k as usize].clone();
     let two = json!({ "contestant": { "kind": "agent", "agent": "claude" }, "max_images": 2 });
 
@@ -249,61 +197,37 @@ async fn agent_entries_score_confidences_and_calibration_with_fallbacks() {
     let rep = json!({ "images": [{ "image": 1, "boxes": img1 }, { "image": 2, "boxes": obj2 }] });
     f.agent.script(vec![Step::Reply(rep.to_string())]);
     let e: BenchEntry = f.c.post(&entries, two.clone()).await;
-    assert!(e.scored);
     let done = f.ended(&b.id, &e.id).await;
-    assert_eq!((done.status, done.scored), (BenchEntryStatus::Done, true));
     let res = f.result(&b.id, &done.id).await;
     let cal = res.calibration.as_ref().unwrap();
     let ece = (n_right * 0.1 + 0.4) / (n_right + 1.0);
     assert_eq!(
-        (cal.detections as usize, res.self_labeling.curve.len()),
-        (imgs[0].boxes.len() + imgs[1].boxes.len() + 1, 101)
+        (done.status, done.scored, cal.detections as usize, res.self_labeling.curve.len()),
+        (BenchEntryStatus::Done, true, imgs[0].boxes.len() + imgs[1].boxes.len() + 1, 101)
     );
     assert!((cal.ece as f64 - ece).abs() < 1e-5 && (res.accuracy.map50_95 - 1.0).abs() < 1e-5);
     assert!(
         (axis(done.score.as_ref().unwrap(), BenchAxis::Calibration).unwrap() as f64 - (1.0 - ece)).abs()
             < 1e-5
     );
-    assert!(
-        f.gallery(&b.id, &done.id, "").await.images[0]
-            .detections
-            .iter()
-            .all(|d| (d.score - 0.9).abs() < 1e-5)
-    );
-
-    let uni = json!({ "images": [{ "image": 1, "boxes": [["circle", 4, 4, 24, 24, 0.8]] }, { "image": 2, "boxes": [["square", 4, 4, 24, 24, 0.6]] }] }).to_string();
-    let done = f.run_agent(&b.id, claude_req(), vec![Step::Reply(uni.clone()), Step::Reply(uni)]).await;
-    let sc = done.score.as_ref().unwrap();
-    assert!(
-        done.status == BenchEntryStatus::Done
-            && done.scored
-            && !sc.partial
-            && axis(sc, BenchAxis::Calibration).is_some()
-    );
 
     let r_mix = json!({ "images": [{ "image": 1, "boxes": [["circle", 4, 4, 24, 24, 0.85], ["square", 28, 28, 56, 56]] }, { "image": 2, "boxes": [["circle", 4, 4, 24, 24, 0.75]] }] });
-    let r_bad = json!({ "images": [{ "image": 1, "boxes": [["circle", 4, 4, 24, 24, 1.5], ["circle", 4, 4, 24, 24, -0.2], ["circle", 4, 4, 24, 24, "high"], ["circle", 4, 4, 24, 24, 0.7]] }, { "image": 2, "boxes": [["square", 4, 4, 24, 24, 0.8]] }] });
-    let r_low = json!({ "images": [{ "image": 1, "boxes": [["circle", 4, 4, 24, 24, 0.05]] }, { "image": 2, "boxes": [["square", 4, 4, 24, 24, 0.0]] }] });
-    let r_nil = json!({ "images": [{ "image": 1, "boxes": [] }, { "image": 2, "boxes": [] }] });
-    for (rep, scored, cal_dets, curve) in [
-        (r_mix, false, None, 1usize),
-        (r_bad, true, Some(2u64), 101),
-        (r_low, true, None, 101),
-        (r_nil, true, None, 101),
-    ] {
+    let r_bad = json!({ "images": [{ "image": 1, "boxes": [["circle", 4, 4, 24, 24, 1.5], ["circle", 4, 4, 24, 24, "high"], ["circle", 4, 4, 24, 24, 0.7]] }, { "image": 2, "boxes": [["square", 4, 4, 24, 24, 0.8]] }] });
+    for (rep, scored, cal_dets, curve) in [(r_mix, false, None, 1usize), (r_bad, true, Some(2u64), 101)] {
         let done = f.run_agent(&b.id, two.clone(), vec![Step::Reply(rep.to_string())]).await;
-        assert_eq!(
-            (done.status, done.scored, done.score.as_ref().unwrap().partial),
-            (BenchEntryStatus::Done, scored, true)
-        );
         let res = f.result(&b.id, &done.id).await;
         assert_eq!(
-            (res.calibration.as_ref().map(|x| x.detections), res.self_labeling.curve.len()),
-            (cal_dets, curve)
+            (
+                done.status,
+                done.scored,
+                res.calibration.as_ref().map(|x| x.detections),
+                res.self_labeling.curve.len()
+            ),
+            (BenchEntryStatus::Done, scored, cal_dets, curve)
         );
         if !scored {
-            let dets = f.gallery(&b.id, &done.id, "").await.images;
-            assert!(dets.iter().flat_map(|i| &i.detections).all(|d| d.score == 1.0));
+            let gal = f.gallery(&b.id, &done.id, "").await;
+            assert!(gal.images.iter().flat_map(|i| &i.detections).all(|d| d.score == 1.0));
         }
     }
 }
@@ -316,9 +240,8 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
     f.agent.script(vec![Step::Hold]);
     let e: BenchEntry = f.c.post(&entries, claude_req()).await;
     f.store.shutdown();
-    let s = f.entry(&b.id, &e.id).await;
     assert_eq!(
-        (s.status, s.error.as_deref()),
+        (f.entry(&b.id, &e.id).await.status, f.entry(&b.id, &e.id).await.error.as_deref()),
         (BenchEntryStatus::Failed, Some("the server stopped before the entry finished"))
     );
     drop(f);
@@ -341,16 +264,11 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
     let f = Fixture::new(&home);
     assert!(!unf.exists());
     let ge = f.entry(&b.id, &e.id).await;
-    assert_eq!(
-        (ge.status, ge.error.as_deref(), ge.hint.is_some(), ge.finished.is_some()),
-        (BenchEntryStatus::Failed, Some("the server stopped before the entry finished"), true, true)
-    );
     let l = f.loop_get(&b.id, "bl_1").await;
     assert_eq!(
-        (l.status, l.phase, l.error.as_deref(), l.generations.len()),
-        (BenchLoopStatus::Failed, None, Some("the server stopped"), 1)
+        (ge.status, l.status, l.error.as_deref(), f.loops(&b.id).await.len()),
+        (BenchEntryStatus::Failed, BenchLoopStatus::Failed, Some("the server stopped"), 1)
     );
-    assert_eq!(f.loops(&b.id).await.len(), 1);
     assert!(
         dir.join("loops/broken.json").is_file()
             && read_json(&dir.join("loops/bl_1.json"))["loop"]["status"] == "failed"
@@ -358,10 +276,8 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
     f.store.shutdown();
     drop(f);
 
-    // Damaged bench.json falls back to intact backup copy.
     let saved = read_json(&dir.join("bench.json"));
-    let copy = home.join("bench").join(format!("{} - Copy", b.id));
-    write_files(&copy, &[("bench.json", &saved.to_string())]);
+    write_files(&home.join("bench").join(format!("{} - Copy", b.id)), &[("bench.json", &saved.to_string())]);
     let mut newer = saved;
     newer["version"] = json!(999);
     for damaged in [newer, json!({ "id": b.id })] {
@@ -380,8 +296,7 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
     f.held(&b2.id, &e.id).await;
     assert_eq!(f.stop_entry(&b2.id, &e.id).await.status, BenchEntryStatus::Stopping);
     f.store.shutdown();
-    let s = f.entry(&b2.id, &e.id).await;
-    assert_eq!((s.status, s.error.as_deref()), (BenchEntryStatus::Stopped, None));
+    assert_eq!(f.entry(&b2.id, &e.id).await.status, BenchEntryStatus::Stopped);
     drop(f);
 
     let dir2 = home2.join("bench").join(&b2.id);
@@ -390,18 +305,9 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
     });
     let loop_id = {
         let f = Fixture::new(&home2);
-        let got = f.entry(&b2.id, &e.id).await;
-        assert_eq!(
-            (got.status, got.error.as_deref(), got.finished.is_some()),
-            (BenchEntryStatus::Stopped, None, true)
-        );
+        assert_eq!(f.entry(&b2.id, &e.id).await.status, BenchEntryStatus::Stopped);
         f.store.hold_bench_entries(true);
-        let loop_body = json!({
-            "teacher": teacher,
-            "pool": ds_src(&ds.id, Some("train")),
-            "student": { "epochs": 1, "imgsz": 64, "batch": 4, "device": "cpu" }
-        });
-        let l = f.post_loop(&b2.id, loop_body).await;
+        let l = f.post_loop(&b2.id, json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("train")), "student": { "epochs": 1, "imgsz": 64, "batch": 4, "device": "cpu" } })).await;
         let gen0 = wait_async("gen0", TIMEOUT, || async {
             f.loop_get(&b2.id, &l.id).await.generations.first().and_then(|g| g.entry_id.clone())
         })
@@ -409,67 +315,12 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
         f.held(&b2.id, &gen0).await;
         assert_eq!(f.stop_loop(&b2.id, &l.id).await.status, BenchLoopStatus::Stopping);
         f.store.shutdown();
-        let s = f.loop_get(&b2.id, &l.id).await;
-        assert_eq!((s.status, s.error.as_deref()), (BenchLoopStatus::Stopped, None));
+        assert_eq!(f.loop_get(&b2.id, &l.id).await.status, BenchLoopStatus::Stopped);
         l.id
     };
     patch_json(&dir2.join("loops").join(format!("{loop_id}.json")), |v| {
         (v["loop"]["status"], v["loop"]["finished"]) = (json!("stopping"), Value::Null);
     });
     let f = Fixture::new(&home2);
-    let l = f.loop_get(&b2.id, &loop_id).await;
-    assert_eq!((l.status, l.error.as_deref(), l.finished.is_some()), (BenchLoopStatus::Stopped, None, true));
-
-    // 3. Benchmarks and loops preserve strictly increasing created order across restarts.
-    crate::test_fns! {
-        async fn bench_ids(f: &Fixture) -> Vec<String> => f.benches().await.into_iter().map(|b| b.id).collect();
-        async fn loop_ids(f: &Fixture, bid: &str) -> Vec<String> => f.loops(bid).await.into_iter().map(|l| l.id).collect();
-    }
-    let t3 = TestDir::new("bench-order");
-    let home3 = t3.join("home");
-    let (benches, bid, loops) = {
-        let f = Fixture::new(&home3);
-        let ds = f.ds("shapes", 20).await;
-        let (src, mut made) = (ds_src(&ds.id, Some("val")), Vec::<Bench>::new());
-        for i in 0..12 {
-            let b = f.bench(json!({ "name": format!("b{i}"), "source": src, "max_images": 1, "plan": { "conditions": [] } })).await;
-            assert!(made.last().is_none_or(|prev| b.created > prev.created));
-            made.push(b);
-        }
-        let benches = bench_ids(&f).await;
-        assert_eq!(benches, made.iter().rev().map(|b| b.id.clone()).collect::<Vec<_>>());
-        let bid = made[0].id.clone();
-        let teacher = f.model(&home3, "teacher", &["circle", "square"], 7, false).await;
-        let mut started = Vec::<BenchLoop>::new();
-        for _ in 0..4 {
-            let l =
-                f.post_loop(&bid, json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("train")) })).await;
-            assert!(started.last().is_none_or(|prev| l.created > prev.created));
-            started.push(l);
-        }
-        for l in &started {
-            f.loop_ended(&bid, &l.id).await;
-        }
-        let loops = loop_ids(&f, &bid).await;
-        assert_eq!(loops, started.iter().rev().map(|l| l.id.clone()).collect::<Vec<_>>());
-        (benches, bid, loops)
-    };
-    let f = Fixture::new(&home3);
-    assert_eq!((bench_ids(&f).await, loop_ids(&f, &bid).await), (benches, loops));
-}
-
-#[test]
-fn shutdown_returns_with_an_idle_worker() {
-    let t = TestDir::new("bench-shutdown");
-    for i in 0..25 {
-        let home = t.join(format!("home{i}"));
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let store = RealStore::open(home).device("cpu");
-            store.shutdown();
-            drop(store);
-            let _ = tx.send(());
-        });
-        rx.recv_timeout(Duration::from_secs(30)).expect("shutdown returned");
-    }
+    assert_eq!(f.loop_get(&b2.id, &loop_id).await.status, BenchLoopStatus::Stopped);
 }

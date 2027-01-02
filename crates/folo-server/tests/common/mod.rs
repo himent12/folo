@@ -110,43 +110,25 @@ impl Http {
         pub async fn ds_del(&self, id: &str) => self.del(&format!("/api/datasets/{id}")).await;
         /// DELETE `/api/runs/{id}`.
         pub async fn run_del(&self, id: &str) => self.del(&format!("/api/runs/{id}")).await;
+        /// Assert each `(uri, status, code)` GET error case.
+        pub async fn err_gets(&self, cases: &[(&str, u16, &str)]) => for &(uri, st, code) in cases { self.err_get(uri, st, code).await; };
+        /// Assert each `(uri, status, code)` DELETE error case.
+        pub async fn err_dels(&self, cases: &[(&str, u16, &str)]) => for &(uri, st, code) in cases { self.err_del(uri, st, code).await; };
+        /// Assert each `(body, status, code, needle)` POST error case on `uri`.
+        pub async fn err_posts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) => for (b, st, code, n) in cases { let e = self.err_post(uri, b.clone(), *st, code).await; assert!(e.message.contains(n), "{} / {n}", e.message); };
+        /// Assert each `(body, status, code, needle)` PUT error case on `uri`.
+        pub async fn err_puts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) => for (b, st, code, n) in cases { let e = self.err_put(uri, b.clone(), *st, code).await; assert!(e.message.contains(n), "{} / {n}", e.message); };
+        /// Sends a request through the router and collects `(status, headers, body)`.
+        pub async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) => { let (p, b) = self.0.clone().oneshot(req).await.unwrap().into_parts(); (p.status, p.headers, b.collect().await.unwrap().to_bytes().to_vec()) };
+        /// Sends `DELETE uri` and asserts `204 No Content`.
+        pub async fn del(&self, uri: &str) => { let (st, _, b) = self.send(empty_req("DELETE", uri)).await; assert_eq!(st, StatusCode::NO_CONTENT, "DELETE {uri}: {}", String::from_utf8_lossy(&b)); };
+        /// Sends `GET uri`, asserts `200 OK`, and returns `(headers, bytes)`.
+        pub async fn bytes(&self, uri: &str) -> (HeaderMap, Vec<u8>) => { let (st, h, b) = self.send(get_req(uri)).await; assert_eq!(st, StatusCode::OK, "GET {uri}: {}", String::from_utf8_lossy(&b)); (h, b) };
+        /// Opens an SSE stream on `GET uri` and asserts `200 OK` with `text/event-stream`.
+        pub async fn sse(&self, uri: &str) -> SseStream => { let res = self.0.clone().oneshot(get_req(uri)).await.unwrap(); assert_eq!((res.status(), hdr(res.headers(), header::CONTENT_TYPE)), (StatusCode::OK, "text/event-stream"), "SSE {uri}"); SseStream { body: res.into_body(), buf: String::new() } };
     }
 
-    /// Assert each `(uri, status, code)` GET error case.
-    pub async fn err_gets(&self, cases: &[(&str, u16, &str)]) {
-        for &(uri, st, code) in cases {
-            self.err_get(uri, st, code).await;
-        }
-    }
-
-    /// Assert each `(uri, status, code)` DELETE error case.
-    pub async fn err_dels(&self, cases: &[(&str, u16, &str)]) {
-        for &(uri, st, code) in cases {
-            self.err_del(uri, st, code).await;
-        }
-    }
-
-    /// Assert each `(body, status, code, needle)` POST error case on `uri`.
-    pub async fn err_posts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) {
-        for (b, st, code, n) in cases {
-            let e = self.err_post(uri, b.clone(), *st, code).await;
-            assert!(e.message.contains(n), "{} / {n}", e.message);
-        }
-    }
-
-    /// Assert each `(body, status, code, needle)` PUT error case on `uri`.
-    pub async fn err_puts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) {
-        for (b, st, code, n) in cases {
-            let e = self.err_put(uri, b.clone(), *st, code).await;
-            assert!(e.message.contains(n), "{} / {n}", e.message);
-        }
-    }
-
-    pub async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-        let (p, b) = self.0.clone().oneshot(req).await.unwrap().into_parts();
-        (p.status, p.headers, b.collect().await.unwrap().to_bytes().to_vec())
-    }
-
+    /// Sends a request through the router and collects body bytes plus per-frame lengths.
     pub async fn send_frames(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>, Vec<usize>) {
         let (p, mut b) = self.0.clone().oneshot(req).await.unwrap().into_parts();
         let (mut bytes, mut frames) = (Vec::new(), Vec::new());
@@ -159,6 +141,7 @@ impl Http {
         (p.status, p.headers, bytes, frames)
     }
 
+    /// Sends a request, asserts `want` (or any 2xx), and deserializes JSON.
     pub async fn json<T: DeserializeOwned>(&self, req: Request<Body>, want: Option<StatusCode>) -> T {
         let lbl = format!("{} {}", req.method(), req.uri());
         let (st, _, b) = self.send(req).await;
@@ -169,17 +152,7 @@ impl Http {
         serde_json::from_slice(&b).unwrap_or_else(|e| panic!("{lbl}: {e}: {}", String::from_utf8_lossy(&b)))
     }
 
-    pub async fn del(&self, uri: &str) {
-        let (st, _, b) = self.send(empty_req("DELETE", uri)).await;
-        assert_eq!(st, StatusCode::NO_CONTENT, "DELETE {uri}: {}", String::from_utf8_lossy(&b));
-    }
-
-    pub async fn bytes(&self, uri: &str) -> (HeaderMap, Vec<u8>) {
-        let (st, h, b) = self.send(get_req(uri)).await;
-        assert_eq!(st, StatusCode::OK, "GET {uri}: {}", String::from_utf8_lossy(&b));
-        (h, b)
-    }
-
+    /// Sends a request expecting `status` and JSON error `code`, returning the [`ApiError`].
     pub async fn err(&self, req: Request<Body>, status: u16, code: &str) -> ApiError {
         let lbl = format!("{} {}", req.method(), req.uri());
         let (got, h, b) = self.send(req).await;
@@ -191,6 +164,7 @@ impl Http {
         e.error
     }
 
+    /// Sends a conditional `GET` with `If-None-Match` and asserts `304 Not Modified`.
     pub async fn check_304(&self, uri: &str, etag: &str, gzip: bool) -> HeaderMap {
         let mut hs = vec![(header::IF_NONE_MATCH, etag)];
         if gzip {
@@ -203,16 +177,6 @@ impl Http {
             "{uri}"
         );
         h
-    }
-
-    pub async fn sse(&self, uri: &str) -> SseStream {
-        let res = self.0.clone().oneshot(get_req(uri)).await.unwrap();
-        assert_eq!(
-            (res.status(), hdr(res.headers(), header::CONTENT_TYPE)),
-            (StatusCode::OK, "text/event-stream"),
-            "SSE {uri}"
-        );
-        SseStream { body: res.into_body(), buf: String::new() }
     }
 
     /// Submit a fresh queue and verify admission order before the worker can start.
@@ -415,22 +379,33 @@ impl Agent for Scripted {
 }
 
 test_fns! {
+    /// Extracts a required UTF-8 header value from `h`.
     pub fn hdr(h: &HeaderMap, name: HeaderName) -> &str => h.get(&name).unwrap_or_else(|| panic!("missing header {name}")).to_str().unwrap();
+    /// Builds an HTTP request with an empty body.
     pub fn empty_req(method: &str, uri: &str) -> Request<Body> => req_h(method, uri, &[], Body::empty());
+    /// Builds a `GET` request with an empty body.
     pub fn get_req(uri: &str) -> Request<Body> => empty_req("GET", uri);
+    /// Builds a `GET` request with one header.
     pub fn get_h(uri: &str, k: HeaderName, v: &str) -> Request<Body> => req_h("GET", uri, &[(k, v)], Body::empty());
-    pub fn json_req(method: &str, uri: &str, v: Value) -> Request<Body> => req_h(method, uri, &[(header::CONTENT_TYPE, "application/json")], v.to_string());
+    fn json_req(method: &str, uri: &str, v: Value) -> Request<Body> => req_h(method, uri, &[(header::CONTENT_TYPE, "application/json")], v.to_string());
+    /// Builds a JSON `POST` request.
     pub fn post_req(uri: &str, v: Value) -> Request<Body> => json_req("POST", uri, v);
+    /// Builds an octet-stream `PUT` request.
     pub fn put_bytes_req(uri: &str, bytes: Vec<u8>) -> Request<Body> => req_h("PUT", uri, &[(header::CONTENT_TYPE, "application/octet-stream")], bytes);
+    /// Reads and parses a JSON file from disk.
     pub fn read_json(path: &Path) -> Value => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    /// Returns sorted entry names in `dir`.
     pub fn dir_names(dir: &Path) -> Vec<String> => read_dir_names(dir, std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())));
+    /// Encodes a deterministic solid-color PNG of `(width, height)`.
     pub fn png_bytes(n: u8, width: u32, height: u32) -> Vec<u8> => folo_data::encode(&folo_data::Image::new(width, height, [n.wrapping_mul(37), 120, 255 - n]), folo_data::ImageFormat::Png).unwrap();
-}
-
-/// Creates `dir` (and parents) with `images/` and `labels/` subdirectories.
-pub fn empty_yolo(dir: &Path) {
-    std::fs::create_dir_all(dir.join("images")).unwrap();
-    std::fs::create_dir_all(dir.join("labels")).unwrap();
+    /// Creates `dir` (and parents) with `images/` and `labels/` subdirectories.
+    pub fn empty_yolo(dir: &Path) => { std::fs::create_dir_all(dir.join("images")).unwrap(); std::fs::create_dir_all(dir.join("labels")).unwrap(); };
+    /// Merges JSON object fields from `extra` into `base`.
+    pub fn merge(base: Value, extra: Value) -> Value => { let (mut base, mut extra) = (base, extra); base.as_object_mut().unwrap().extend(std::mem::take(extra.as_object_mut().unwrap())); base };
+    /// Builds a synthetic detector model and saves it at `path`, creating parent directories.
+    pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) => { if let Some(p) = path.parent() { std::fs::create_dir_all(p).unwrap(); } build_model(size, classes, imgsz, seed).save(path).unwrap(); };
+    /// Generates a synthetic 64px YOLO PNG dataset in `dir`.
+    pub fn write_shapes(dir: &Path, images: usize, seed: u64) => { folo_data::synthetic::write_yolo(&folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() }, dir, folo_data::ImageFormat::Png).unwrap(); };
 }
 
 /// Writes `(rel_path, bytes)` entries under `root`, creating parent directories automatically.
@@ -444,31 +419,11 @@ pub fn write_files(root: &Path, files: &[(&str, impl AsRef<[u8]>)]) {
     }
 }
 
-/// Merges JSON object fields from `extra` into `base`.
-pub fn merge(mut base: Value, mut extra: Value) -> Value {
-    base.as_object_mut().unwrap().extend(std::mem::take(extra.as_object_mut().unwrap()));
-    base
-}
-
 /// Loads JSON from `path`, applies `f`, and writes it back.
 pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
     let mut v = read_json(path);
     f(&mut v);
     std::fs::write(path, v.to_string()).unwrap();
-}
-
-/// Builds a synthetic detector model and saves it at `path`, creating parent directories.
-pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).unwrap();
-    }
-    build_model(size, classes, imgsz, seed).save(path).unwrap();
-}
-
-/// Generates a synthetic 64px YOLO PNG dataset in `dir`.
-pub fn write_shapes(dir: &Path, images: usize, seed: u64) {
-    let cfg = folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() };
-    folo_data::synthetic::write_yolo(&cfg, dir, folo_data::ImageFormat::Png).unwrap();
 }
 
 pub fn req_h(
@@ -554,11 +509,13 @@ impl SseStream {
         }
     }
 
+    /// Reads the next SSE event and parses its `data:` payload as JSON.
     pub async fn next_json(&mut self, timeout: Duration) -> (String, Value) {
         let (n, d) = self.next_raw(timeout).await.expect("SSE event in time");
         (n, serde_json::from_str(&d).unwrap())
     }
 
+    /// Reads up to `n` SSE events within `timeout`.
     pub async fn read_n(&mut self, n: usize, timeout: Duration) -> Vec<(String, String)> {
         let (deadline, mut out) = (tokio::time::Instant::now() + timeout, Vec::with_capacity(n));
         while out.len() < n
@@ -578,6 +535,7 @@ impl SseStream {
         (n, serde_json::from_str(&d).unwrap())
     }
 
+    /// Consumes SSE events until `stop(event, data)` returns `true`.
     pub async fn until(&mut self, timeout: Duration, mut stop: impl FnMut(&str, &str) -> bool) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -588,6 +546,7 @@ impl SseStream {
         }
     }
 
+    /// Consumes JSON SSE events until a `"status"` event matches one of `statuses`.
     pub async fn until_status(&mut self, timeout: Duration, statuses: &[&str]) -> Vec<(String, Value)> {
         let (deadline, mut seen) = (tokio::time::Instant::now() + timeout, Vec::new());
         loop {
@@ -600,6 +559,7 @@ impl SseStream {
         }
     }
 
+    /// Consumes JSON SSE events until one named `event` arrives and returns its payload.
     pub async fn until_event(&mut self, timeout: Duration, event: &str) -> Value {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {

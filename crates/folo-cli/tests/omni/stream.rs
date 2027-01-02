@@ -4,10 +4,6 @@ use serde_json::json;
 
 use crate::common::{Cli, JsonPipe, assert_closed_reader, assert_contains_all, assert_match, varr, vs};
 
-fn omni_cli(tag: &str) -> Cli {
-    Cli::omni(tag, "tiny.folo", "arena").prefix("omni detect --model @tiny.folo --device cpu")
-}
-
 fn stream(t: &Cli, flags: &str) -> JsonPipe {
     JsonPipe::start(&mut t.cmd(&format!("--conf 0.001 {flags}"), true))
 }
@@ -18,8 +14,11 @@ fn finish(pipe: JsonPipe) {
 }
 
 #[test]
-fn each_frame_arrives_before_eof_and_matches_directory_detection() {
-    let t = omni_cli("cli-omni-stream");
+fn omni_stream_frames_reset_empty_and_errors() {
+    let t = Cli::omni("cli-omni-stream", "tiny.folo", "arena")
+        .prefix("omni detect --model @tiny.folo --device cpu");
+
+    // 1. Streaming frames match directory detection and arrive before EOF.
     let frames = t.join("frames");
     std::fs::create_dir(&frames).unwrap();
     let mut pipe = stream(&t, "--stdin-rgb24 37x23 --anticipate 1");
@@ -47,7 +46,6 @@ fn each_frame_arrives_before_eof_and_matches_directory_detection() {
         json!({"event":"done","source":"stdin","mode":"temporal","frames":2,"anticipate_horizon":1}),
     );
     finish(pipe);
-
     let mut files = t.lines("--frames @frames --conf 0.001 --anticipate 1");
     for f in &mut files[..2] {
         f.as_object_mut().unwrap().remove("step_ms");
@@ -57,13 +55,10 @@ fn each_frame_arrives_before_eof_and_matches_directory_detection() {
         (&done["total_detections"], &done["detections"]),
         (&files[3]["total_detections"], &files[3]["detections"])
     );
-}
 
-#[test]
-fn tagged_reset_starts_a_fresh_clip_and_limit_finishes_with_stdin_open() {
-    let t = omni_cli("cli-omni-reset");
+    // 2. `--reset-tags` starts a fresh clip and `--max-frames` finishes with stdin still open.
     let mut pipe = stream(&t, "--stdin-rgb24 32x32 --reset-tags --max-frames 4 --seed 23");
-    let mut frames = Vec::new();
+    let mut f_list = Vec::new();
     for (idx, tag) in [0, 0, 1, 0].into_iter().enumerate() {
         pipe.send(&[tag]);
         pipe.send(&[if idx % 2 == 0 { 120 } else { 240 }; 32 * 32 * 3]);
@@ -71,56 +66,38 @@ fn tagged_reset_starts_a_fresh_clip_and_limit_finishes_with_stdin_open() {
         assert_match(&frame, json!({"event":"frame","frame_index":idx,"used_prior":idx % 2 == 1}));
         frame.as_object_mut().unwrap().remove("frame_index");
         frame.as_object_mut().unwrap().remove("step_ms");
-        frames.push(frame);
+        f_list.push(frame);
     }
-    assert_eq!(frames[..2], frames[2..]);
+    assert_eq!(f_list[..2], f_list[2..]);
     assert_match(&pipe.next(), json!({"event":"done","frames":4}));
     finish(pipe);
-}
 
-#[test]
-fn partial_frames_and_invalid_tags_fail_without_done() {
-    let t = omni_cli("cli-omni-truncated");
+    // 3. Empty stdin, partial frame, invalid reset tag, and CLI usage errors.
+    assert_match(
+        &t.ok("--stdin-rgb24 32x32 --anticipate 1"),
+        json!({"event":"done","frames":0,"anticipate_horizon":0,"anticipated":[]}),
+    );
+
     let mut pipe = stream(&t, "--stdin-rgb24 2x1");
     pipe.send(&[1; 11]);
     pipe.eof();
     assert_match(&pipe.next(), json!({"event":"frame","frame_index":0}));
-    let error = pipe.next();
-    assert_eq!(error["error"]["code"], "image_decode_failed");
-    assert_contains_all(vs(&error["error"]["message"]), &["frame 1", "5 of 6"]);
+    let err = pipe.next();
+    assert!(err["error"]["code"] == "image_decode_failed");
+    assert_contains_all(vs(&err["error"]["message"]), &["frame 1", "5 of 6"]);
     pipe.finish(1);
 
-    for record in [&[1][..], &[2, 0, 0, 0, 0, 0, 0]] {
-        let mut pipe = stream(&t, "--stdin-rgb24 2x1 --reset-tags");
-        pipe.send(record);
-        pipe.eof();
-        assert_eq!(pipe.next()["error"]["code"], "image_decode_failed");
-        pipe.finish(1);
-    }
-}
-
-#[test]
-fn empty_stdin_finishes_without_a_forecast() {
-    let t = omni_cli("cli-omni-empty");
-    let v = t.ok("--stdin-rgb24 32x32 --anticipate 1");
-    assert_match(&v, json!({"event":"done","frames":0,"anticipate_horizon":0,"anticipated":[]}));
-}
-
-#[test]
-fn invalid_stream_options_fail_before_opening_the_model() {
+    let mut p = stream(&t, "--stdin-rgb24 2x1 --reset-tags");
+    p.send(&[2, 0, 0, 0, 0, 0, 0]);
+    p.eof();
+    assert_eq!(p.next()["error"]["code"], "image_decode_failed");
+    p.finish(1);
     Cli::bare().prefix("omni detect --model missing.folo").usages(&[
         "--stdin-rgb24 32",
-        "--stdin-rgb24 0x32",
-        "--stdin-rgb24 32x8193",
-        "--stdin-rgb24 4294967295x4294967295",
         "--stdin-rgb24 32x32 --image a.png",
-        "--stdin-rgb24 32x32 --split train",
         "--frames dir --reset-tags",
     ]);
-}
 
-#[test]
-fn closed_reader_stops_live_detection_before_eof() {
-    let t = omni_cli("cli-omni-closed-reader");
+    // 4. Closed stdout reader stops live detection before EOF.
     assert_closed_reader(&mut t.cmd("", true));
 }

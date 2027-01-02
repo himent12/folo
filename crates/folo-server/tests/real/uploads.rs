@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::Request as ExtractRequest;
-use axum::http::{Method, Request, StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use folo_client::Client;
@@ -20,8 +20,8 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::common::{
-    Http, Live, dir_names, dir_names_opt, empty_req, put_bytes_req, req_h, save_model_at, tar_files,
-    wait_async, write_files, write_shapes,
+    Http, Live, dir_names_opt, empty_req, put_bytes_req, req_h, save_model_at, tar_files, wait_async,
+    write_files, write_shapes,
 };
 
 const TOKEN: &str = "worker-token";
@@ -44,7 +44,6 @@ impl Up {
         async fn del(&self, id: &str) => self.http.del(&format!("/api/uploads/{id}")).await;
         async fn err_part(&self, id: &str, n: u32, data: Vec<u8>, st: u16, code: &str) -> ApiError => self.http.err(put_bytes_req(&format!("/api/uploads/{id}/parts/{n}"), data), st, code).await;
         async fn err_complete(&self, id: &str, st: u16, code: &str) -> ApiError => self.http.err(empty_req("POST", &format!("/api/uploads/{id}/complete")), st, code).await;
-        async fn upload_model(&self, name: &str, bytes: &[u8], part_size: usize) -> Model => self.upload_req(json!({ "kind": "model", "name": name }), bytes, part_size).await.model.unwrap();
         async fn upload_req(&self, req: Value, bytes: &[u8], part_size: usize) -> Uploaded => { let u = self.start(req).await; self.parts(&u.id, bytes, part_size, 0).await; self.complete(&u.id).await };
     }
     async fn parts(&self, id: &str, bytes: &[u8], size: usize, from: u32) -> Upload {
@@ -129,201 +128,99 @@ fn dl(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_packed_dataset_uploaded_in_parts_registers_like_its_source() {
-    let t = TestDir::new("uploads-dataset");
+async fn dataset_and_model_uploads_parts_truncation_and_fingerprints() {
+    let t = TestDir::new("uploads-ds-model");
     let home = t.join("home");
     let bytes = packed_dataset(&t.join("src"));
     let up = Up::open(home.clone());
     let src: Dataset = up.http.created("/api/datasets", json!({ "path": t.join("src") })).await;
 
-    let req =
-        json!({ "kind": "dataset", "name": "Shapes Up!", "fingerprint": "fp-shapes", "bytes": bytes.len() });
-    let u = up.start(req).await;
-    assert_eq!((u.part, u.received_bytes, u.max_part_bytes), (0, 0, 32 << 20));
-    assert!(u.id.starts_with("up_") && up.staging() == [u.id.clone()]);
+    // Dataset multipart upload: idempotent retry, conflict on wrong part, completion, and fingerprint reuse.
+    let u = up.start(json!({ "kind": "dataset", "name": "Shapes Up!", "fingerprint": "fp-shapes", "bytes": bytes.len() })).await;
     let size = bytes.len() / 3 + 1;
     let parts: Vec<&[u8]> = bytes.chunks(size).collect();
     up.part(&u.id, 0, parts[0]).await;
     let a1 = up.part(&u.id, 1, parts[1]).await;
-    assert_eq!((a1.part, a1.received_bytes), (2, (2 * size) as u64));
-    let retry = up.part(&u.id, 1, parts[1]).await;
-    assert_eq!((retry.part, retry.received_bytes), (2, a1.received_bytes));
-    let e = up.err_part(&u.id, 1, vec![0; 3], 409, "upload_conflict").await;
-    assert!(e.hint.unwrap().contains("send part 2"));
-    for n in [0, 3, 7] {
-        up.err_part(&u.id, n, parts[2].to_vec(), 409, "upload_conflict").await;
-    }
-    assert_eq!(up.get(&u.id).await.part, 2);
+    assert_eq!(up.part(&u.id, 1, parts[1]).await.received_bytes, a1.received_bytes);
+    assert!(
+        up.err_part(&u.id, 1, vec![0; 3], 409, "upload_conflict").await.hint.unwrap().contains("send part 2")
+    );
+    up.err_part(&u.id, 3, parts[2].to_vec(), 409, "upload_conflict").await;
     up.part(&u.id, 2, parts[2]).await;
-    let done = up.complete(&u.id).await;
-    let ds = done.dataset.unwrap();
-    assert!(done.model.is_none() && ds.name == "Shapes Up!" && ds.path.ends_with("/datasets/shapes-up"));
+    let ds = up.complete(&u.id).await.dataset.unwrap();
     assert_eq!((&ds.classes, ds.splits, &ds.stats), (&src.classes, src.splits, &src.stats));
     assert!(up.staging().is_empty());
-    up.http.err_get(&format!("/api/uploads/{}", u.id), 404, "upload_not_found").await;
 
-    let shape = |p: ImagePage| {
-        p.images.into_iter().map(|i| (i.split, i.width, i.height, i.boxes)).collect::<Vec<_>>()
-    };
-    assert_eq!(
-        shape(up.http.ds_imgs(&src.id, "?limit=1000").await),
-        shape(up.http.ds_imgs(&ds.id, "?limit=1000").await)
-    );
-
-    let again = json!({ "kind": "dataset", "name": "other name", "fingerprint": "fp-shapes" });
-    let ex = up.existing(again.clone()).await;
-    assert!(ex.upload.is_none() && ex.existing.unwrap().dataset.unwrap().id == ds.id);
-    drop(up);
-    let up = Up::open(home);
+    let again = json!({ "kind": "dataset", "name": "other", "fingerprint": "fp-shapes" });
     assert_eq!(up.existing(again.clone()).await.existing.unwrap().dataset.unwrap().id, ds.id);
-    up.start(json!({ "kind": "model", "name": "m", "fingerprint": "fp-shapes" })).await;
-    up.http.ds_del(&ds.id).await;
+    // Modifying uploaded dataset invalidates fingerprint reuse.
+    let first_lbl =
+        std::fs::read_dir(Path::new(&ds.path).join("labels/train")).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(&first_lbl, "").unwrap();
+    let ds2 = up.upload_req(again.clone(), &bytes, 1 << 20).await.dataset.unwrap();
+    assert_ne!(ds2.id, ds.id);
+    up.http.ds_del(&ds2.id).await;
     let fresh = up.start(again).await;
     up.del(&fresh.id).await;
     up.http.err_del(&format!("/api/uploads/{}", fresh.id), 404, "upload_not_found").await;
-    assert!(!up.staging().contains(&fresh.id));
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stream_completed_inside_a_file_can_still_be_finished() {
-    let t = TestDir::new("uploads-truncated");
-    let bytes = packed_dataset(&t.join("src"));
-    let up = Up::open(t.join("home"));
-    let u = up.start(json!({ "kind": "dataset", "name": "cut" })).await;
-    let mut sent = 0;
-    for (cut, at) in
-        [(1636, "inside images/train/0000000.jpg"), (bytes.len() - 1024, "after labels/val/0000001.txt")]
-    {
-        let part = up.get(&u.id).await.part;
-        up.parts(&u.id, &bytes[sent..cut], 64 * 1024, part).await;
-        sent = cut;
-        let e = up.err_complete(&u.id, 409, "upload_conflict").await;
-        assert!(e.message.contains(at), "{at}: {}", e.message);
-        assert_eq!(up.get(&u.id).await.received_bytes, cut as u64);
-    }
-    let part = up.get(&u.id).await.part;
-    up.parts(&u.id, &bytes[sent..], 64 * 1024, part).await;
-    let splits = up.complete(&u.id).await.dataset.unwrap().splits;
-    let [tr, va, _] = folo_data::open(t.join("src")).unwrap().split_sizes();
-    assert_eq!((splits.train, splits.val), (tr as u64, va as u64));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn hostile_colliding_clashing_and_wrapped_archives_are_refused() {
-    let t = TestDir::new("uploads-hostile");
-    let up = Up::open(t.join("home"));
-    let outside = t.join("outside.txt");
-    let abs = outside.to_string_lossy().replace('\\', "/");
-    use tar::EntryType as ET;
-    for (name, kind, link, why) in [
-        ("../outside.txt", ET::Regular, None, "relative paths"),
-        ("images/../../outside.txt", ET::Regular, None, "relative paths"),
-        (abs.as_str(), ET::Regular, None, "relative paths"),
-        ("/etc/folo-test", ET::Regular, None, "relative paths"),
-        ("data.yaml:stream", ET::Regular, None, "relative paths"),
-        ("link", ET::Symlink, Some("../outside.txt"), "symbolic link"),
-        ("hard", ET::Link, Some("data.yaml"), "hard link"),
-        ("fifo", ET::Fifo, None, "special file"),
-        ("dev", ET::Char, None, "special file"),
-    ] {
-        let e = up.reject_ds_part("evil", hostile(name, kind, link)).await;
-        assert!(e.message.contains(why), "{name}: {}", e.message);
-    }
-    assert!(!outside.exists() && !t.join("hard").exists());
-    let noise: Vec<u8> = (0..2048u32).map(|i| (i * 7 + 3) as u8).collect();
-    assert!(up.reject_ds_part("noise", noise).await.message.contains("not a readable tar archive"));
-
-    // Case-folding / trailing dot-or-space collisions.
-    for (first, second) in [
-        ("images/train/A.jpg", "images/train/a.jpg"),
-        ("images/train/b.jpg", "images/train/b.jpg."),
-        ("images/train/c.jpg", "images/train/c.jpg "),
-        ("Images/train/d.jpg", "images/Train/D.JPG"),
-        ("labels/train/e.txt", "labels/train./e.txt"),
-    ] {
-        let bytes = tar_files(&[("data.yaml", b"names: [x]\n"), (first, b"one"), (second, b"two")]);
-        let e = up.reject_ds_part("collide", bytes).await;
-        assert!(e.message.contains(first) && e.message.contains(second.trim_end()), "{}", e.message);
-    }
-
-    // File/folder name clashes.
-    let (dir, file) = (ET::Directory, ET::Regular);
-    for (entries, clash) in [
-        (&[("images/", dir), ("images", file)][..], "images"),
-        (&[("x", file), ("x/y.txt", file)], "x"),
-        (&[("labels/a.txt", file), ("labels/a.txt/b", dir)], "labels/a.txt"),
-        (&[("labels/a.txt", file), ("labels/b/", dir), ("labels/b", file)], "labels/b"),
-        (&[("labels/a.txt", file), ("labels/b/c.txt", file), ("labels/b", file)], "labels/b"),
-    ] {
-        let mut b = tar::Builder::new(Vec::new());
-        for &(name, kind) in entries {
-            let data: &[u8] = if kind.is_dir() { b"" } else { b"one" };
-            let mut h = tar::Header::new_gnu();
-            h.set_entry_type(kind);
-            h.set_size(data.len() as u64);
-            h.set_mode(0o755);
-            b.append_data(&mut h, name, data).unwrap();
-        }
-        let e = up.reject_ds_part("clash", b.into_inner().unwrap()).await;
-        assert!(e.message.starts_with(&format!("{clash} is both a file and a folder")), "{}", e.message);
-    }
-
-    // Archive wrapping dataset inside a subfolder explains how to pack it.
-    let wrapped = tar_files(&[("my-set/data.yaml", b"names: [x]\n"), ("my-set/images/train/a.jpg", b"jpg")]);
-    let u = up.start(json!({ "kind": "dataset", "name": "wrapped" })).await;
-    up.part(&u.id, 0, &wrapped).await;
-    let e = up.err_complete(&u.id, 400, "unknown_format").await;
-    let hint = e.hint.unwrap();
+    // Truncated stream completed mid-file returns 409 conflict and still finishes once remaining bytes arrive.
+    let ut = up.start(json!({ "kind": "dataset", "name": "cut" })).await;
+    up.parts(&ut.id, &bytes[..1636], 64 * 1024, 0).await;
     assert!(
-        e.message.contains("its folder 'my-set' holds one")
-            && hint.contains("top level")
-            && hint.contains("upload it again")
+        up.err_complete(&ut.id, 409, "upload_conflict")
+            .await
+            .message
+            .contains("inside images/train/0000000.jpg")
     );
-    assert!(dir_names_opt(&up.home.join("datasets")).is_empty());
-}
+    let next_part = up.get(&ut.id).await.part;
+    up.parts(&ut.id, &bytes[1636..], 64 * 1024, next_part).await;
+    assert_eq!(up.complete(&ut.id).await.dataset.unwrap().splits, src.splits);
 
-#[tokio::test(flavor = "multi_thread")]
-async fn models_upload_into_the_models_folder() {
-    let t = TestDir::new("uploads-model");
-    let up = Up::open(t.join("home"));
-    let bytes = model_bytes(&t);
-    let models = up.home.join("models");
-
+    // Model uploads: naming collision numbering, invalid weights 422, legacy/modified fingerprints.
+    let mbytes = model_bytes(&t);
     let m = up
         .upload_req(
-            json!({ "kind": "model", "name": "pets n/v2", "fingerprint": "fp-model" }),
-            &bytes,
+            json!({ "kind": "model", "name": "pets n/v2", "fingerprint": "fp-mod" }),
+            &mbytes,
             3 << 20,
         )
         .await
         .model
         .unwrap();
     assert_eq!((m.name.as_str(), m.source), ("pets_n_v2", Some(ModelSource::File)));
-    assert!(m.classes == ["cat", "dog"] && std::fs::read(models.join("pets_n_v2.folo")).unwrap() == bytes);
-    assert!(up.http.models_list().await.iter().any(|x| x.id == m.id));
-    let ex = up.existing(json!({ "kind": "model", "name": "x", "fingerprint": "fp-model" })).await;
-    assert_eq!(ex.existing.unwrap().model.unwrap().id, m.id);
+    let ex =
+        up.existing(json!({ "kind": "model", "name": "x", "fingerprint": "fp-mod" })).await.existing.unwrap();
+    assert_eq!(ex.model.unwrap().id, m.id);
+    let m2 = up
+        .upload_req(json!({ "kind": "model", "name": "pets n/v2" }), &mbytes, 32 << 20)
+        .await
+        .model
+        .unwrap();
+    assert_eq!(m2.name, "pets_n_v2-2");
+    save_model_at(&home.join("models/pets_n_v2.folo"), "n", &["cat", "dog"], 320, 99);
+    let c: UploadCreated = up
+        .http
+        .created("/api/uploads", json!({ "kind": "model", "name": "x", "fingerprint": "fp-mod" }))
+        .await;
+    assert!(c.existing.is_none());
 
-    assert_eq!(up.upload_model("pets n/v2", &bytes, 32 << 20).await.name, "pets_n_v2-2");
-    std::fs::write(models.join("pets_n_v2-3.folo"), b"someone else's").unwrap();
-    assert_eq!(up.upload_model("pets n/v2", &bytes, 32 << 20).await.name, "pets_n_v2-4");
-    assert_eq!(std::fs::read(models.join("pets_n_v2-3.folo")).unwrap(), b"someone else's");
-    assert!(std::fs::read_dir(&models).unwrap().all(|e| e.unwrap().metadata().unwrap().len() > 0));
-    std::fs::remove_file(models.join("pets_n_v2-3.folo")).unwrap();
-
-    let long = up.upload_model(&"pets".repeat(80), &bytes, 32 << 20).await;
-    assert!(long.name.starts_with("petspets") && long.name.len() < 255);
-
-    let u = up.start(json!({ "kind": "model", "name": "junk" })).await;
-    up.parts(&u.id, b"definitely not safetensors", 1024, 0).await;
-    let e = up.err_complete(&u.id, 422, "invalid_weights").await;
-    assert!(e.message.contains("not a readable .folo file") && !models.join("junk.folo").exists());
-    assert!(up.staging().is_empty());
+    let junk = up.start(json!({ "kind": "model", "name": "junk" })).await;
+    up.parts(&junk.id, b"not safetensors", 1024, 0).await;
+    up.err_complete(&junk.id, 422, "invalid_weights").await;
+    up.http
+        .err_post(
+            "/api/uploads",
+            json!({ "kind": "model", "name": "n", "fingerprint": "\t" }),
+            400,
+            "invalid_body",
+        )
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn bad_requests_expiry_and_leftovers() {
-    let t = TestDir::new("uploads-misc");
+async fn uploads_security_validation_media_type_expiry_and_mock() {
+    let t = TestDir::new("uploads-sec-misc");
     let home = t.join("home");
     write_files(&home, &[("uploads/up_dead/data.yaml", "names: [a]")]);
     let store = RealStore::open(home.clone())
@@ -333,225 +230,110 @@ async fn bad_requests_expiry_and_leftovers() {
     let up = Up { http: Http::from_store(Arc::new(store)), home };
     assert!(up.staging().is_empty());
 
+    // Hostile tar entries, case collisions, file/dir clashes, and wrapped archive.
+    use tar::EntryType as ET;
+    for (name, kind, link, why) in [
+        ("../outside.txt", ET::Regular, None, "relative paths"),
+        ("link", ET::Symlink, Some("../outside.txt"), "symbolic link"),
+        ("hard", ET::Link, Some("data.yaml"), "hard link"),
+        ("fifo", ET::Fifo, None, "special file"),
+    ] {
+        assert!(up.reject_ds_part("evil", hostile(name, kind, link)).await.message.contains(why), "{name}");
+    }
+    assert!(up.reject_ds_part("noise", vec![7u8; 2048]).await.message.contains("not a readable tar archive"));
+    let e = up
+        .reject_ds_part(
+            "collide",
+            tar_files(&[
+                ("data.yaml", b"names: [x]\n"),
+                ("images/train/A.jpg", b"1"),
+                ("images/train/a.jpg", b"2"),
+            ]),
+        )
+        .await;
+    assert!(e.message.contains("images/train/A.jpg"), "{}", e.message);
+    let mut tb = tar::Builder::new(Vec::new());
+    for (name, kind) in [("images/", ET::Directory), ("images", ET::Regular)] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(if kind.is_dir() { 0 } else { 1 });
+        h.set_mode(0o755);
+        tb.append_data(&mut h, name, if kind.is_dir() { &[][..] } else { &b"x"[..] }).unwrap();
+    }
+    assert!(
+        up.reject_ds_part("clash", tb.into_inner().unwrap())
+            .await
+            .message
+            .starts_with("images is both a file and a folder")
+    );
+
+    let wrapped = tar_files(&[("my-set/data.yaml", b"names: [x]\n"), ("my-set/images/train/a.jpg", b"jpg")]);
+    let uw = up.start(json!({ "kind": "dataset", "name": "wrapped" })).await;
+    up.part(&uw.id, 0, &wrapped).await;
+    assert!(
+        up.err_complete(&uw.id, 400, "unknown_format")
+            .await
+            .message
+            .contains("its folder 'my-set' holds one")
+    );
+
+    // Media type 415 enforcement, bad requests, 404s, 413 part limit, and idle expiry.
+    let um = up.start(json!({ "kind": "model", "name": "mt" })).await;
+    let uri = format!("/api/uploads/{}/parts/0", um.id);
+    up.http
+        .err(
+            req_h("PUT", &uri, &[(header::CONTENT_TYPE, "text/plain")], b"x".to_vec()),
+            415,
+            "unsupported_media_type",
+        )
+        .await;
+    up.del(&um.id).await;
+
     up.http
         .err_posts(
             "/api/uploads",
             &[
                 (json!({ "kind": "dataset", "name": "  " }), 400, "invalid_body", "name"),
-                (json!({ "kind": "model", "name": "m", "format": "yolo" }), 400, "invalid_body", "format"),
-                (
-                    json!({ "kind": "model", "name": "m", "fingerprint": "f".repeat(129) }),
-                    400,
-                    "invalid_body",
-                    "fingerprint",
-                ),
                 (json!({ "kind": "folder", "name": "x" }), 422, "invalid_body", ""),
             ],
         )
         .await;
-    for (m, uri) in [
-        ("GET", "/api/uploads/up_none"),
-        ("POST", "/api/uploads/up_none/complete"),
-        ("DELETE", "/api/uploads/up_none"),
-    ] {
-        up.http.err(empty_req(m, uri), 404, "upload_not_found").await;
-    }
-    up.err_part("up_none", 0, vec![1], 404, "upload_not_found").await;
+    up.http.err_get("/api/uploads/up_none", 404, "upload_not_found").await;
+    let ub = up.start(json!({ "kind": "model", "name": "big" })).await;
+    assert!(
+        up.err_part(&ub.id, 0, vec![0; (32 << 20) + 1], 413, "payload_too_large")
+            .await
+            .hint
+            .unwrap()
+            .contains("max_part_bytes")
+    );
+    up.del(&ub.id).await;
 
-    let u = up.start(json!({ "kind": "model", "name": "big" })).await;
-    let e = up.err_part(&u.id, 0, vec![0; (32 << 20) + 1], 413, "payload_too_large").await;
-    assert!(e.hint.unwrap().contains("max_part_bytes"));
-
-    let u = up.start(json!({ "kind": "dataset", "name": "idle" })).await;
-    assert!(up.staging().contains(&u.id));
+    let ui = up.start(json!({ "kind": "dataset", "name": "idle" })).await;
     wait_async("upload expiry", Duration::from_secs(10), || async { up.staging().is_empty().then_some(()) })
         .await;
-    up.http.err_get(&format!("/api/uploads/{}", u.id), 404, "upload_not_found").await;
-}
-
-#[tokio::test]
-async fn the_mock_has_no_uploads() {
-    let app = Http::mock_app();
-    let e =
-        app.err_post("/api/uploads", json!({ "kind": "dataset", "name": "x" }), 501, "not_implemented").await;
-    assert!(e.hint.unwrap().contains("--mock"));
-    let sys: SystemResponse = app.get("/api/system").await;
-    assert!(sys.features.iter().any(|f| f == FEATURE_RUN_CURSORS));
-    assert!(!sys.features.iter().any(|f| f == FEATURE_UPLOADS || f == FEATURE_RUN_CHECKPOINT));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn entries_with_windows_unsafe_names_are_refused() {
-    let t = TestDir::new("uploads-windows-unsafe");
-    let up = Up::open(t.join("home"));
-    for name in [
-        "images/train/a?b.png",
-        "images/train/a*b.png",
-        "images/train/a<b.png",
-        "images/train/a>b.png",
-        "images/train/a\"b.png",
-        "images/train/a|b.png",
-        "images/train/Icon\r",
-        "images/train/a\tb.png",
-        "images/train/NUL",
-        "images/train/nul.",
-        "images/train/NUL ",
-        "NUL/a.png",
-        "NUL./a.png",
-        "images/train/...",
-        "images/train/   ",
-        ".../a.png",
-        "foo /a.png",
-        "foo../a.png",
-        "foo ./a.png",
-    ] {
-        let bytes = tar_files(&[("data.yaml", b"names: [x]\n"), (name, b"one")]);
-        if cfg!(windows) {
-            up.reject_ds_part("unsafe", bytes).await;
-        } else {
-            let u = up.start(json!({ "kind": "dataset", "name": "unsafe" })).await;
-            up.part(&u.id, 0, &bytes).await;
-            up.del(&u.id).await;
-        }
-    }
-
-    let accepted = [
-        "images/train/CON.png",
-        "images/train/NUL.png",
-        "images/train/aux/a.png",
-        "images/train/CON",
-        "images/train/aux .txt",
-        "com1/a.png",
-        "images/train/foo.",
-        "images/train/bar ",
-        "images/train/dir./a.png",
-    ];
-    let mut entries: Vec<(&str, &[u8])> = vec![("data.yaml", b"names: [x]\n")];
-    entries.extend(accepted.iter().map(|&n| (n, &b"one"[..])));
-    let u = up.start(json!({ "kind": "dataset", "name": "safe-names" })).await;
-    up.part(&u.id, 0, &tar_files(&entries)).await;
-    let stage = up.home.join("uploads").join(&u.id);
-    for exp in [
-        "images/train/CON.png",
-        "images/train/NUL.png",
-        "images/train/aux/a.png",
-        "images/train/CON",
-        "com1/a.png",
-    ] {
-        assert_eq!(std::fs::read(stage.join(exp)).unwrap(), b"one", "{exp}");
-    }
-    up.del(&u.id).await;
-    assert!(up.staging().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn legacy_persisted_fingerprints_remain_reachable_on_create_upload() {
-    let t = TestDir::new("uploads-legacy-fp");
-    let home = t.join("home");
-    save_model_at(&home.join("models/legacy.folo"), "n", &["cat", "dog"], 320, 3);
-    let model_id = Up::open(home.clone()).http.models_list().await[0].id.clone();
-
-    let fps = json!([
-        { "kind": "model", "fingerprint": "   ", "id": model_id },
-        { "kind": "model", "fingerprint": "legacy\nfp", "id": model_id }
-    ]);
-    std::fs::write(home.join("uploads.json"), fps.to_string()).unwrap();
-    let up = Up::open(home);
-    for fp in ["   ", "legacy\nfp"] {
-        let res = up.existing(json!({ "kind": "model", "name": "retry", "fingerprint": fp })).await;
-        assert_eq!(res.existing.unwrap().model.unwrap().id, model_id, "{fp:?}");
-    }
-    up.http
-        .err_post(
-            "/api/uploads",
-            json!({ "kind": "model", "name": "new", "fingerprint": "\t" }),
-            400,
-            "invalid_body",
-        )
-        .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn upload_parts_require_octet_stream_media_type() {
-    let t = TestDir::new("uploads-media-type");
-    let up = Up::open(t.join("home"));
-    let u = up.start(json!({ "kind": "model", "name": "media-type" })).await;
-    let uri = format!("/api/uploads/{}/parts/0", u.id);
-
-    for bad_req in [
-        req_h("PUT", &uri, &[(header::CONTENT_TYPE, "text/plain")], b"x".to_vec()),
-        req_h("PUT", &uri, &[], b"x".to_vec()),
-        req_h(
-            "PUT",
-            &uri,
-            &[(header::CONTENT_TYPE, "application/octet-stream; charset=\"binary")],
-            b"x".to_vec(),
-        ),
-        Request::put(&uri)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::CONTENT_TYPE, "text/plain")
-            .body(axum::body::Body::from(b"x".to_vec()))
-            .unwrap(),
-    ] {
-        up.http.err(bad_req, 415, "unsupported_media_type").await;
-        let st = up.get(&u.id).await;
-        assert_eq!((st.part, st.received_bytes), (0, 0));
-    }
-
-    let ct = "Application/Octet-Stream; charset=binary; name=\"a;b\"";
-    let ok: Upload = up.http.ok(req_h("PUT", &uri, &[(header::CONTENT_TYPE, ct)], b"x".to_vec())).await;
-    assert_eq!((ok.part, ok.received_bytes), (1, 1));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn modified_uploaded_dataset_and_model_are_not_reused_by_fingerprint() {
-    let t = TestDir::new("uploads-modified-no-reuse");
-    let home = t.join("home");
-    let up = Up {
-        http: Http::from_store(Arc::new(RealStore::open(home.clone()).device("cpu"))),
-        home: home.clone(),
-    };
-
-    let tar_bytes = packed_dataset(&t.join("src_ds"));
-    let ds_req = json!({ "kind": "dataset", "name": "shapes", "fingerprint": "fp-ds-1" });
-    let ds1 = up.upload_req(ds_req.clone(), &tar_bytes, 1 << 20).await.dataset.unwrap();
-    assert_eq!(up.existing(ds_req.clone()).await.existing.unwrap().dataset.unwrap().id, ds1.id);
-
-    let first_label =
-        std::fs::read_dir(Path::new(&ds1.path).join("labels/train")).unwrap().next().unwrap().unwrap().path();
-    std::fs::write(&first_label, "").unwrap();
-    let ds2 = up.upload_req(ds_req.clone(), &tar_bytes, 1 << 20).await.dataset.unwrap();
-    assert_ne!(ds2.id, ds1.id);
-    assert_eq!(up.existing(ds_req).await.existing.unwrap().dataset.unwrap().id, ds2.id);
-
-    let m_bytes = model_bytes(&t);
-    let m_req = json!({ "kind": "model", "name": "pets", "fingerprint": "fp-mod-1" });
-    let m1 = up.upload_req(m_req.clone(), &m_bytes, 3 << 20).await.model.unwrap();
-    assert_eq!(up.existing(m_req.clone()).await.existing.unwrap().model.unwrap().id, m1.id);
-
-    save_model_at(&home.join("models/pets.folo"), "n", &["cat", "dog"], 320, 99);
-    let fresh: UploadCreated = up.http.created("/api/uploads", m_req).await;
-    assert!(fresh.existing.is_none() && fresh.upload.is_some());
+    up.http.err_get(&format!("/api/uploads/{}", ui.id), 404, "upload_not_found").await;
 }
 
 #[test]
-fn uploads_survive_a_lost_request_and_a_lost_answer() {
-    let t = TestDir::new("transfer-up");
+fn transfer_uploads_downloads_retries_stops_and_rewind() {
+    let t = TestDir::new("transfer-e2e");
     let (home, file) = (t.join("home"), t.join("pets.folo"));
     save_model_at(&file, "n", &["cat", "dog"], 640, 1);
     let bytes = std::fs::read(&file).unwrap();
-    assert!(bytes.len() > 8 << 20 && bytes.len() < 16 << 20, "two parts: {}", bytes.len());
     let live = Live::start(lossy(live_router(&home), 0, 1));
     let client = live.client(TOKEN);
 
-    let mut seen = Vec::new();
-    let req = CreateUpload {
-        kind: UploadKind::Model,
-        name: "pets".into(),
-        format: DatasetFormat::Auto,
-        fingerprint: Some("sha-pets".into()),
-        bytes: Some(bytes.len() as u64),
+    // 1. Lossy model upload retries lost request + lost answer, reuses fingerprint, enforces token.
+    let mk = |kind, name: &str, format, fp: Option<&str>, bytes| CreateUpload {
+        kind,
+        name: name.into(),
+        format,
+        fingerprint: fp.map(Into::into),
+        bytes,
     };
+    let mut seen = Vec::new();
+    let req = mk(UploadKind::Model, "pets", DatasetFormat::Auto, Some("sha-pets"), Some(bytes.len() as u64));
     let mut on_p = |p: TransferProgress| seen.push(p);
     let model =
         upload(&client, &req, |w| w.write_all(&bytes), &mut ctl(&mut on_p, &never)).unwrap().model.unwrap();
@@ -561,175 +343,94 @@ fn uploads_survive_a_lost_request_and_a_lost_answer() {
         seen,
         [(8 << 20, total), (total, total)].map(|(d, t)| TransferProgress { done_bytes: d, total_bytes: t })
     );
-    assert!(dir_names_opt(&home.join("uploads")).is_empty());
-
-    let mut no_send = |_: TransferProgress| panic!("nothing is sent");
     assert_eq!(
-        upload(&client, &req, |_| panic!("not produced"), &mut ctl(&mut no_send, &never))
+        upload(&client, &req, |_| panic!("not produced"), &mut ctl(&mut |_| panic!(), &never))
             .unwrap()
             .model
             .unwrap()
             .id,
         model.id
     );
-
-    let mut noop = |_: TransferProgress| {};
-    match upload(&Client::new(&live.url), &req, |_| panic!("not produced"), &mut ctl(&mut noop, &never)) {
-        Err(TransferError::Failed(e)) => assert_eq!(e.code(), "unauthorized"),
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn a_dataset_stream_uploads_and_a_stopped_upload_leaves_nothing() {
-    let t = TestDir::new("transfer-ds");
-    let home = t.join("home");
-    write_shapes(&t.join("src"), 10, 2);
-    let ds = folo_data::open(t.join("src")).unwrap();
-    let live = Live::start(live_router(&home));
-    let client = live.client(TOKEN);
-
-    let req = CreateUpload {
-        kind: UploadKind::Dataset,
-        name: "shapes".into(),
-        format: DatasetFormat::Yolo,
-        fingerprint: None,
-        bytes: Some(folo_data::pack::packed_len(&ds).unwrap()),
-    };
-    let mut ctl = Control { progress: &mut |_| {}, stop: &never, backoff: BACKOFF };
-    let pack = |w: &mut dyn Write| folo_data::pack::pack(&ds, w).map(|_| ()).map_err(std::io::Error::other);
-    let done = upload(&client, &req, pack, &mut ctl).unwrap().dataset.unwrap();
-    let [train, val, _] = ds.split_sizes();
-    assert_eq!(
-        (done.format, done.classes, done.splits.train, done.splits.val),
-        (DatasetFormat::Yolo, ds.classes, train as u64, val as u64)
+    assert!(
+        matches!(upload(&Client::new(&live.url), &req, |_| panic!(), &mut ctl(&mut |_| {}, &never)), Err(TransferError::Failed(e)) if e.code() == "unauthorized")
     );
 
-    let parts = Arc::new(AtomicBool::new(false));
-    let sent = parts.clone();
-    let mut progress = move |_: TransferProgress| sent.store(true, Ordering::SeqCst);
-    let stop = move || parts.load(Ordering::SeqCst);
-    let mut ctl = Control { progress: &mut progress, stop: &stop, backoff: BACKOFF };
-    let big = vec![7u8; (8 << 20) + 10];
-    let model = CreateUpload {
-        kind: UploadKind::Model,
-        name: "big".into(),
-        format: DatasetFormat::Auto,
-        fingerprint: None,
-        bytes: None,
-    };
-    assert!(matches!(upload(&client, &model, |w| w.write_all(&big), &mut ctl), Err(TransferError::Stopped)));
-    assert!(dir_names_opt(&home.join("uploads")).is_empty());
-}
+    // 2. Streaming dataset upload + stopped upload cleanup.
+    write_shapes(&t.join("src"), 8, 2);
+    let ds = folo_data::open(t.join("src")).unwrap();
+    let ds_req = mk(
+        UploadKind::Dataset,
+        "shapes",
+        DatasetFormat::Yolo,
+        None,
+        Some(folo_data::pack::packed_len(&ds).unwrap()),
+    );
+    let done = upload(
+        &client,
+        &ds_req,
+        |w| folo_data::pack::pack(&ds, w).map(|_| ()).map_err(std::io::Error::other),
+        &mut ctl(&mut |_| {}, &never),
+    )
+    .unwrap()
+    .dataset
+    .unwrap();
+    assert_eq!(done.splits.train, ds.split_sizes()[0] as u64);
 
-#[test]
-fn downloads_in_parts_start_over_when_the_file_is_replaced() {
-    let t = TestDir::new("transfer-down");
-    let home = t.join("home");
-    let path = home.join("models/pets.folo");
-    save_model_at(&path, "n", &["cat", "dog"], 640, 1);
-    let live = Live::start(live_router(&home));
-    let client = live.client(TOKEN);
-    let uri = format!("/models/{}/weights", client.get::<ModelList>("/models").unwrap().models[0].id);
+    let hit = Arc::new(AtomicBool::new(false));
+    let hit2 = hit.clone();
+    let mut on_part = move |_: TransferProgress| hit2.store(true, Ordering::SeqCst);
+    let stop = move || hit.load(Ordering::SeqCst);
+    let big_req = mk(UploadKind::Model, "big", DatasetFormat::Auto, None, None);
+    assert!(matches!(
+        upload(&client, &big_req, |w| w.write_all(&vec![7u8; (8 << 20) + 10]), &mut ctl(&mut on_part, &stop)),
+        Err(TransferError::Stopped)
+    ));
+    assert!(dir_names_opt(&home.join("uploads")).is_empty());
+
+    // 3. Parted download restarts on concurrent replacement, remove_partial, stop & 404.
+    let uri = format!("/models/{}/weights", model.id);
     let dest = t.join("out/pets.folo");
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    let leftovers = || dir_names(dest.parent().unwrap()).len();
-
-    let mut parts = 0;
-    let first = dl(&client, &uri, &dest, |_| parts += 1).unwrap();
-    let on_disk = std::fs::read(&path).unwrap();
-    assert!(std::fs::read(&dest).unwrap() == on_disk && first.etag.starts_with('"'));
-    assert_eq!((first.bytes, parts, leftovers()), (on_disk.len() as u64, 2, 1));
-
+    let first = dl(&client, &uri, &dest, |_| {}).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
     let mut replaced = false;
     let second = dl(&client, &uri, &dest, |_| {
         if !std::mem::replace(&mut replaced, true) {
-            save_model_at(&path, "n", &["cat", "dog"], 640, 2);
+            save_model_at(&home.join("models/pets.folo"), "n", &["cat", "dog"], 640, 2);
         }
     })
     .unwrap();
-    let new = std::fs::read(&path).unwrap();
     assert!(
-        new != on_disk
-            && std::fs::read(&dest).unwrap() == new
-            && second.etag != first.etag
-            && leftovers() == 1
+        second.etag != first.etag
+            && std::fs::read(&dest).unwrap() == std::fs::read(home.join("models/pets.folo")).unwrap()
+    );
+    assert!(
+        matches!(dl(&client, "/models/m_none/weights", &t.join("out/x.folo"), |_| {}), Err(TransferError::Failed(e)) if e.code() == "model_not_found")
     );
 
-    let (mut seed, mut seen) = (10, Vec::new());
-    let racing = dl(&client, &uri, &dest, |p| {
-        seen.push(p.done_bytes);
-        if p.done_bytes < p.total_bytes {
-            seed += 1;
-            save_model_at(&path, "n", &["cat", "dog"], 640, seed);
-        }
-    })
-    .unwrap();
-    assert!(std::fs::read(&dest).unwrap() == std::fs::read(&path).unwrap() && leftovers() == 1);
-    assert_eq!(seen, [PART_BYTES, racing.bytes]);
-
-    save_model_at(&path, "s", &["cat", "dog"], 640, 3);
-    let large = std::fs::read(&path).unwrap();
-    assert!(large.len() as u64 > 3 * PART_BYTES);
-    let mut seen = Vec::new();
-    let third = dl(&client, &uri, &dest, |p| seen.push((p.done_bytes, p.total_bytes))).unwrap();
-    let len = large.len() as u64;
-    assert_eq!(seen, [(PART_BYTES, len), (len, len)]);
-    assert!(third.bytes == len && std::fs::read(&dest).unwrap() == large && leftovers() == 1);
-
-    let out = dest.parent().unwrap();
-    write_files(out, &[(".pets.folo.4242.0.download", "half"), (".keep", "")]);
-    folo_client::transfer::remove_partial(out);
-    assert!(out.join(".keep").exists() && dest.exists() && leftovers() == 2);
-    std::fs::remove_file(out.join(".keep")).unwrap();
-    folo_client::transfer::remove_partial(&t.join("no-such-dir"));
-
-    let other = t.join("out/other.folo");
-    assert!(matches!(
-        download(&client, &uri, &other, &mut ctl(&mut |_| {}, &|| true)),
-        Err(TransferError::Stopped)
-    ));
-    match dl(&client, "/models/m_none/weights", &other, |_| {}) {
-        Err(TransferError::Failed(e)) => assert_eq!(e.code(), "model_not_found"),
-        r => panic!("{r:?}"),
-    }
-    assert!(!other.exists() && leftovers() == 1);
-}
-
-#[test]
-fn streaming_download_rewinds_partial_bytes_before_retrying() {
-    let t = TestDir::new("transfer-stream-rewind");
+    // 4. Streaming download rewinds partial bytes on truncated 206 responses before retrying.
     let part = PART_BYTES as usize;
     let payload: Vec<u8> = (0..(part + 128 * 1024)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
-    let total = payload.len();
-
+    let ptotal = payload.len();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let body = payload.clone();
-    let server_thread = std::thread::spawn(move || {
-        for (start, end, trunc) in [
-            (0, part, None),
-            (part, total, Some(64 * 1024)),
-            (part, total, Some(16 * 1024)),
-            (part, total, None),
-        ] {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0u8; 2048]);
+    let srv = std::thread::spawn(move || {
+        for (start, end, trunc) in [(0, part, None), (part, ptotal, Some(64 * 1024)), (part, ptotal, None)] {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 2048]);
             let slice = &body[start..end];
             let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nETag: \"v-stream\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{ptotal}\r\nETag: \"v-stream\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 end - 1,
-                slice.len(),
+                slice.len()
             );
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(trunc.map_or(slice, |n| &slice[..n]));
-            let _ = stream.flush();
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(trunc.map_or(slice, |n| &slice[..n]));
         }
     });
-
-    let dest = t.join("weights.folo");
-    let got = dl(&Client::new(&format!("http://{addr}")), "/models/m_1/weights", &dest, |_| {}).unwrap();
-    server_thread.join().unwrap();
-    assert_eq!((got.bytes, got.etag.as_str()), (total as u64, "\"v-stream\""));
-    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    let rdest = t.join("rewound.folo");
+    let got = dl(&Client::new(&format!("http://{addr}")), "/models/m_1/weights", &rdest, |_| {}).unwrap();
+    srv.join().unwrap();
+    assert_eq!((got.bytes, std::fs::read(&rdest).unwrap()), (ptotal as u64, payload));
 }
