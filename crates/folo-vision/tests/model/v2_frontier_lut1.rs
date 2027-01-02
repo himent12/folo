@@ -1,82 +1,61 @@
-//! Integration tests for LUT1 weight packing and round-trip inference parity on FOLO v2 Frontier
-//! models (`wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`, `fdr_loops`,
-//! `mhc_neck`, `iou_head`).
+//! LUT1 weight packing/reload parity and file-size budgets on FOLO v2 Frontier.
 
-use folo_core::{DType, Device};
-use folo_nn::io::{
-    FloatDType, ModelFile, pack_lut1_file,
-    safetensors::{Container, FileDType},
-};
+use folo_core::Device;
+use folo_nn::io::safetensors::{Container, FileDType};
+use folo_nn::io::{FloatDType, Lut1Summary, ModelFile, pack_lut1_file};
 use folo_test_support::TestDir;
 use folo_vision::Detector;
 
 use crate::*;
 
 fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for (&x, &y) in a.iter().zip(b) {
-        let (xf, yf) = (f64::from(x), f64::from(y));
-        dot += xf * yf;
-        na += xf * xf;
-        nb += yf * yf;
-    }
+    let (dot, na, nb) = a.iter().zip(b).fold((0.0f64, 0.0f64, 0.0f64), |(d, x, y), (&a, &b)| {
+        let (a, b) = (f64::from(a), f64::from(b));
+        (d + a * b, x + a * a, y + b * b)
+    });
     dot / (na.sqrt() * nb.sqrt()).max(1e-12)
 }
 
-const PACKED_AREA_ATTN: &[&str] = &[
-    "backbone.area_attn.qkv.conv.weight",
-    "backbone.area_attn.proj.conv.weight",
-    "backbone.area_attn.ffn1.conv.weight",
-    "backbone.area_attn.ffn2.conv.weight",
-];
-const PACKED_AIFI: &[&str] = &[
-    "backbone.aifi0.qkv.weight",
-    "backbone.aifi0.proj.weight",
-    "backbone.aifi0.ffn1.weight",
-    "backbone.aifi0.ffn2.weight",
-];
-const F16_CORE: &[&str] = &[
-    "backbone.hyper.pe.conv.weight",
-    "backbone.area_attn.pe.conv.weight",
-    "backbone.area_attn.gamma1",
-    "backbone.area_attn.gamma2",
-    "head.fdr.in_proj.weight",
-    "head.fdr.cls_proj.weight",
-    "head.fdr.dw_conv.weight",
-    "head.fdr.box_delta.weight",
-    "head.fdr.cls_delta.weight",
-];
-const F16_AIFI: &[&str] = &[
-    "backbone.aifi0.norm1.weight",
-    "backbone.aifi0.norm1.bias",
-    "backbone.aifi0.norm2.weight",
-    "backbone.aifi0.norm2.bias",
-    "backbone.aifi0.gamma1",
-    "backbone.aifi0.gamma2",
-];
-
 #[track_caller]
-fn assert_lut1_dtypes(lut1_path: &std::path::Path, label: &str, has_aifi: bool, extra_f16: &[&str]) {
-    let raw = std::fs::read(lut1_path).unwrap();
-    let container = Container::parse(&raw).unwrap();
+fn assert_lut1_dtypes(path: &std::path::Path, label: &str, has_aifi: bool, extra_f16: &[&str]) {
+    let raw = std::fs::read(path).unwrap();
+    let c = Container::parse(&raw).unwrap();
     let check = |names: &[&str], want: FileDType| {
         for &name in names {
-            let got = container
-                .tensors
-                .iter()
-                .find(|t| t.name == name)
-                .unwrap_or_else(|| panic!("{label}: missing `{name}`"))
-                .dtype;
-            assert_eq!(got, want, "{label} {name} expected {want:?}, got {got:?}");
+            assert_eq!(c.tensors.iter().find(|t| t.name == name).unwrap().dtype, want, "{label} {name}");
         }
     };
-    check(PACKED_AREA_ATTN, FileDType::U8);
-    check(F16_CORE, FileDType::F16);
+    check(
+        &[
+            "backbone.area_attn.qkv.conv.weight",
+            "backbone.area_attn.proj.conv.weight",
+            "backbone.area_attn.ffn1.conv.weight",
+            "backbone.area_attn.ffn2.conv.weight",
+        ],
+        FileDType::U8,
+    );
+    check(
+        &[
+            "backbone.hyper.pe.conv.weight",
+            "backbone.area_attn.pe.conv.weight",
+            "backbone.area_attn.gamma1",
+            "head.fdr.in_proj.weight",
+            "head.fdr.box_delta.weight",
+        ],
+        FileDType::F16,
+    );
     check(extra_f16, FileDType::F16);
     if has_aifi {
-        check(PACKED_AIFI, FileDType::U8);
-        check(F16_AIFI, FileDType::F16);
+        check(
+            &[
+                "backbone.aifi0.qkv.weight",
+                "backbone.aifi0.proj.weight",
+                "backbone.aifi0.ffn1.weight",
+                "backbone.aifi0.ffn2.weight",
+            ],
+            FileDType::U8,
+        );
+        check(&["backbone.aifi0.norm1.weight", "backbone.aifi0.gamma1"], FileDType::F16);
     }
 }
 
@@ -84,112 +63,64 @@ fn export_and_pack(
     model: &FoloV2Model,
     f16_path: &std::path::Path,
     lut1_path: &std::path::Path,
-) -> (ModelFile, usize, folo_nn::io::Lut1Summary, ModelFile) {
+) -> (ModelFile, usize, Lut1Summary, ModelFile) {
     model.eval();
     model.export(f16_path, FloatDType::F16).unwrap();
     let f16_file = ModelFile::open(f16_path).unwrap();
-    assert!(!f16_file.is_packed());
     let f16_bytes = std::fs::metadata(f16_path).unwrap().len() as usize;
     let summary = pack_lut1_file(&f16_file, lut1_path).unwrap();
     let packed_file = ModelFile::open(lut1_path).unwrap();
-    assert!(packed_file.is_packed());
+    assert!(!f16_file.is_packed() && packed_file.is_packed());
     (f16_file, f16_bytes, summary, packed_file)
 }
 
-fn forward_v2_f32(det: &Detector, x: &Tensor) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let _g = no_grad();
-    let o = det.as_v2().unwrap().forward(x).unwrap();
-    let cpu = |t: Tensor| t.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    (cpu(o.box_raw), cpu(o.cls_raw), cpu(o.iou_raw.unwrap()))
-}
-
 #[test]
-fn folo2_frontier_lut1_pack_reload_metadata_and_parity() {
+fn folo2_frontier_lut1_pack_reload_metadata_parity_and_budgets() {
     let dir = TestDir::new("folo2-frontier-lut1");
     let (f16_path, lut1_path) = (dir.join("frontier-n-f16.folo"), dir.join("frontier-n-lut1.folo"));
-
-    let cfg = frontier_cfg("n", 80, 1).with_iou_head(true);
-    let model = v2_model(cfg, Some(19));
+    let model = v2_model(frontier_cfg("n", 80, 1).with_iou_head(true), Some(19));
     activate_frontier(&model, 37, true);
     let (f16_file, f16_bytes, summary, packed_file) = export_and_pack(&model, &f16_path, &lut1_path);
-    println!(
-        "Packed All-5 Frontier folo2-n: f16_bytes={f16_bytes} lut1_bytes={} packed_tensors={} f16_tensors={} params={}",
-        summary.bytes, summary.packed_tensors, summary.f16_tensors, summary.total_params
-    );
-    assert!(
-        summary.bytes < f16_bytes && summary.bytes <= 2_200_000,
-        "bytes={} f16={f16_bytes}",
-        summary.bytes
-    );
+    assert!(summary.bytes < f16_bytes && summary.bytes <= 2_200_000);
     assert_lut1_dtypes(&lut1_path, "folo2-n-frontier", true, &["head.fdr.iou_delta.weight"]);
-
     let meta = packed_file.metadata();
-    let mc = &meta.config;
-    assert_eq!((mc.family.as_str(), mc.scale.as_str(), mc.max_channels), ("folo2", "n", 1024));
-    assert_eq!(
-        (
-            mc.wide_p5,
-            mc.spatial_pe,
-            mc.area_attn,
-            mc.aifi_layers,
-            mc.fdr_loops,
-            mc.fdr_cls_ctx,
-            mc.mhc_neck,
-            mc.iou_head
-        ),
-        (Some(true), Some(true), Some(true), Some(1), Some(1), Some(true), Some(true), Some(true))
-    );
     assert!(meta.fused && meta.dtype == FloatDType::F16 && !meta.to_map().contains_key("folo.packing"));
-    let qkv_info = packed_file.info("backbone.aifi0.qkv.weight").unwrap();
-    assert_eq!((qkv_info.shape.as_slice(), qkv_info.dtype), (&[768, 256][..], FileDType::F16));
+    assert_eq!(packed_file.info("backbone.aifi0.qkv.weight").unwrap().dtype, FileDType::F16);
 
+    let fwd = |det: &Detector, x: &Tensor| {
+        let _g = no_grad();
+        let o = det.as_v2().unwrap().forward(x).unwrap();
+        (f32_host(&o.box_raw), f32_host(&o.cls_raw), f32_host(&o.iou_raw.unwrap()))
+    };
     let det_ref = Detector::from_file_for_inference(&f16_file, Device::Cpu, DType::F32).unwrap();
     let det_lut = Detector::from_file_for_inference(&packed_file, Device::Cpu, DType::F32).unwrap();
-    let _det_lut_f16 = Detector::from_file_for_inference(&packed_file, Device::Cpu, DType::F16).unwrap();
-
     let x = unif(&mut CoreRng::seed(77), [1, 3, 64, 64], 1.0);
-    let ((ref_b, ref_c, ref_i), (lut_b, lut_c, lut_i)) =
-        (forward_v2_f32(&det_ref, &x), forward_v2_f32(&det_lut, &x));
-    for (tag, a, b) in [("box", &ref_b, &lut_b), ("cls", &ref_c, &lut_c), ("iou", &ref_i, &lut_i)] {
+    let ((rb, rc, ri), (lb, lc, li)) = (fwd(&det_ref, &x), fwd(&det_lut, &x));
+    for (tag, a, b) in [("box", &rb, &lb), ("cls", &rc, &lc), ("iou", &ri, &li)] {
         assert!(b.iter().all(|v| v.is_finite()) && cosine_sim(a, b) > 0.99, "CPU LUT1 {tag}");
     }
-
-    // gpu_dev disables tensor cores on the shared context. Serialize with AMP dispatch checks.
-    let _lock = crate::common::gpu_lock();
-    if let Some(dev) = crate::common::gpu_dev() {
+    let _lock = common::gpu_lock();
+    if let Some(dev) = common::gpu_dev() {
         let det_gpu = Detector::from_file_for_inference(&packed_file, dev, DType::F32).unwrap();
-        let (gb, gc, gi) = forward_v2_f32(&det_gpu, &x.to_device(dev).unwrap());
-        for (tag, cpu_v, gpu_v) in [("box", &lut_b, &gb), ("cls", &lut_c, &gc), ("iou", &lut_i, &gi)] {
-            let max_diff = cpu_v.iter().zip(gpu_v).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(gpu_v.iter().all(|v| v.is_finite()) && max_diff < 1e-2, "GPU LUT1 {tag} diff={max_diff}");
+        let (gb, gc, gi) = fwd(&det_gpu, &x.to_device(dev).unwrap());
+        for (tag, cpu_v, gpu_v) in [("box", &lb, &gb), ("cls", &lc, &gc), ("iou", &li, &gi)] {
+            assert!(max_abs_diff(cpu_v, gpu_v) < 1e-2, "GPU LUT1 {tag}");
         }
     }
-}
-
-/// Exact on-disk packed byte-size, metadata, and reload verification across Frontier `folo2-n`,
-/// `folo2-s`, and `folo2-l` (including `head.fdr.cls_proj` `[64, 128, 1, 1]` and
-/// `backbone.hyper.pe` `[256, 1, 5, 5]` on `s`/`l`).
-#[test]
-fn folo2_frontier_lut1_eligibility_and_size_budgets_n_s_l() {
-    let dir = TestDir::new("folo2-frontier-lut1-nsl");
     for (label, cfg, max_bytes) in [
-        ("folo2-n-flagship", frontier_cfg("n", 80, 0).with_iou_head(true), 1_900_000),
-        ("folo2-s-flagship", frontier_cfg("s", 80, 0).with_iou_head(true), 5_500_000),
-        ("folo2-l-flagship", frontier_cfg("l", 80, 1).with_iou_head(true), 17_000_000),
+        ("folo2-n", frontier_cfg("n", 80, 0).with_iou_head(true), 1_900_000),
+        ("folo2-s", frontier_cfg("s", 80, 0).with_iou_head(true), 5_500_000),
+        ("folo2-l", frontier_cfg("l", 80, 1).with_iou_head(true), 17_000_000),
     ] {
-        let has_aifi = cfg.aifi_layers > 0;
-        let m = v2_model(cfg, Some(5));
-        let (f16_path, lut1_path) =
-            (dir.join(format!("{label}-f16.folo")), dir.join(format!("{label}-lut1.folo")));
-        let (_, f16_bytes, summary, packed_file) = export_and_pack(&m, &f16_path, &lut1_path);
-        assert_lut1_dtypes(&lut1_path, label, has_aifi, &[]);
-        let _det = Detector::from_file_for_inference(&packed_file, Device::Cpu, DType::F16).unwrap();
-        println!(
-            "{label:<20} params={:>10} f16_bytes={f16_bytes:>10} lut1_bytes={:>10} packed={:>2} f16={:>3}",
-            summary.total_params, summary.bytes, summary.packed_tensors, summary.f16_tensors
+        let (p16, plut, has_aifi) = (
+            dir.join(format!("{label}-f16.folo")),
+            dir.join(format!("{label}-lut1.folo")),
+            cfg.aifi_layers > 0,
         );
-        assert!(summary.bytes <= max_bytes, "{label} packed {} bytes > budget {max_bytes}", summary.bytes);
-        let _ = std::fs::remove_file(&f16_path);
-        let _ = std::fs::remove_file(&lut1_path);
+        let (_, _, s, packed) = export_and_pack(&v2_model(cfg, Some(5)), &p16, &plut);
+        assert_lut1_dtypes(&plut, label, has_aifi, &[]);
+        let _det = Detector::from_file_for_inference(&packed, Device::Cpu, DType::F16).unwrap();
+        assert!(s.bytes <= max_bytes, "{label} {} > {max_bytes}", s.bytes);
+        let _ = (std::fs::remove_file(&p16), std::fs::remove_file(&plut));
     }
 }

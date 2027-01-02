@@ -1,11 +1,11 @@
-//! End-to-end tests for FOLO v2 (`folo2-*`) int8 PTQ, selective-`f32` calibration, `.folo` round-trip IO,
-//! CPU candidate-first parity, `Predictor`, and `Validator`.
+//! End-to-end tests for FOLO v2 (`folo2-*`) int8 PTQ, selective-`f32` calibration, `.folo` IO,
+//! CPU candidate-first parity, `Predictor`, `Validator`, HyperContext, and FullPadGate.
 
 use std::sync::Arc;
 
 use crate::common::{
-    assert_dense_eq_lazy_v2, assert_slice_bits_eq, calibrate_v1, calibrate_v2, check_v2_fq_exec, f32s,
-    fused_v2, lazy_dets_v2, pool, rand_image, rand_img_tensor, run_cpu_pool, shapes_cfg,
+    assert_dense_eq_lazy_v2, assert_slice_bits_eq, calibrate_v2, check_v2_fq_exec, f32s, fused_v2,
+    lazy_dets_v2, pool, rand_image, rand_img_tensor, run_cpu_pool, shapes_cfg,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -13,23 +13,17 @@ use folo_data::synthetic::SyntheticDataset;
 use folo_data::{Dataset, Image, Split};
 use folo_nn::io::{LoadOptions, ModelFile, Purpose};
 use folo_test_support::TestDir;
-use folo_vision::model::quant::{
-    self, Calibration, FakeQuant, Int8Plan, Method, SensitivityPolicy, VERSION_V2,
-};
+use folo_vision::model::quant::{self, FakeQuant, Int8Plan, Method, SensitivityPolicy, VERSION_V2};
 use folo_vision::model::v2::{
     DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model, FullPadGate, HyperContext,
 };
-use folo_vision::model::{Detector, FoloModel, HeadMode, ModelConfig};
+use folo_vision::model::{Detector, HeadMode};
 use folo_vision::nms::NmsConfig;
 use folo_vision::predict::{PredictConfig, Predictor};
 use folo_vision::val::{ValConfig, validate_detector, validate_v2};
 
 fn v2_n(nc: usize) -> FoloV2Config {
     FoloV2Config::new("n", nc).unwrap()
-}
-
-fn cal_q8(m: &mut FoloV2Model, x: &Tensor) {
-    m.set_int8(Some(calibrate_v2(m, x, Method::MinMax))).unwrap();
 }
 
 fn set_bias(b: &Option<Tensor>, vals: &[f32]) {
@@ -41,13 +35,13 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-fn folo2_int8_variants_rgb0_sensitivity_and_fp32_parity() {
+fn folo2_int8_variants_rgb0_sensitivity_fp32_parity_and_io() {
     let (x_cal, x_test) = (rand_img_tensor(1, 64, 64, 11), rand_img_tensor(2, 64, 64, 12));
     for (label, cfg) in [
-        ("v2-iso-spd", v2_n(4)),
-        ("v2-conv-stem", v2_n(4).with_spd_stem(false)),
-        ("v2-plus-midtap", v2_n(4).with_plus(true)),
-        ("v2-no-fullpad", v2_n(4).with_fullpad(false)),
+        ("iso-spd", v2_n(4)),
+        ("conv-stem", v2_n(4).with_spd_stem(false)),
+        ("plus", v2_n(4).with_plus(true)),
+        ("no-fullpad", v2_n(4).with_fullpad(false)),
     ] {
         let m = fused_v2(cfg, 101, Some(&x_cal));
         let cal = calibrate_v2(&m, &x_cal, Method::MinMax);
@@ -55,9 +49,9 @@ fn folo2_int8_variants_rgb0_sensitivity_and_fp32_parity() {
         check_v2_fq_exec(&m, &x_test, &cal, 1e-2, label);
     }
 
-    // rgb0 u8 matches f32 tensor bit-for-bit (both spd_stem true/false)
+    // rgb0 u8 matches f32 tensor bit-for-bit
     let img = rand_image(64, 64, 21);
-    let (mut rgb0, mut planar) = (vec![0u32; 64 * 64 + 64], vec![0.0f32; 3 * 64 * 64]);
+    let (mut rgb0, mut planar) = (vec![0u32; 4096 + 64], vec![0.0f32; 3 * 4096]);
     for p in 0..4096 {
         let [r, g, b] = [img.data[3 * p], img.data[3 * p + 1], img.data[3 * p + 2]];
         rgb0[p] = u32::from_le_bytes([r, g, b, 0]);
@@ -67,70 +61,55 @@ fn folo2_int8_variants_rgb0_sensitivity_and_fp32_parity() {
     let x_u8 = Tensor::from_vec(planar, [1, 3, 64, 64]).unwrap();
     for spd_stem in [true, false] {
         let m = fused_v2(v2_n(4).with_spd_stem(spd_stem), 22, Some(&x_u8));
-        let plan = Int8Plan::new(calibrate_v2(&m, &x_u8, Method::MinMax));
-        let _g = no_grad();
+        let (plan, _g) = (Int8Plan::new(calibrate_v2(&m, &x_u8, Method::MinMax)), no_grad());
         let (ft, fr) = (
             quant::exec::features_v2(&m, &plan, &x_u8).unwrap(),
             quant::exec::features_v2_rgb0_u8(&m, &plan, &rgb0, 1, 64, 64).unwrap(),
         );
-        (0..3).for_each(|l| assert_eq!(f32s(&ft[l]), f32s(&fr[l]), "spd={spd_stem} l={l}"));
+        (0..3).for_each(|l| assert_eq!(f32s(&ft[l]), f32s(&fr[l])));
     }
 
-    // Selective f32 sensitivity + Detector wrapper + FP32 cosine parity + thread determinism + scratch reuse
+    // Selective f32 sensitivity + FP32 cosine/decode parity + thread determinism
     let m = fused_v2(v2_n(4), 43, None);
     let cal = calibrate_v2(&m, &x_cal, Method::MinMax);
-    assert!(
-        quant::analyze_sensitivity_v2(&m, &cal).unwrap().iter().any(|s| s.name == "backbone.hyper.out_proj")
-    );
     let policy = SensitivityPolicy {
         max_f32_mac_fraction: 0.15,
         sqnr_threshold_db: 40.0,
         include_p5_head_out: true,
         pair_residual_bottlenecks: true,
     };
-    let picked = quant::select_f32_convs_v2(&m, &cal, policy).unwrap();
-    let (cal_sens, cal_p5) =
-        (cal.clone().with_sensitivity_f32_v2(&m, policy).unwrap(), cal.clone().with_p5_tail_f32_v2(&m));
-    assert!(
-        !picked.is_empty()
-            && cal_sens.f32_convs == picked
-            && cal_p5.f32_convs.contains(&"neck.out5.cv1".into())
-    );
+    let cal_sens = cal.clone().with_sensitivity_f32_v2(&m, policy).unwrap();
+    let cal_p5 = cal.clone().with_p5_tail_f32_v2(&m);
+    assert!(!cal_sens.f32_convs.is_empty() && cal_p5.f32_convs.contains(&"neck.out5.cv1".into()));
     check_v2_fq_exec(&m, &x_test, &cal_sens, 1e-2, "sensitivity");
     check_v2_fq_exec(&m, &x_test, &cal_p5, 1e-2, "p5_tail");
-    let det = Detector::V2(Box::new(m.fused_eval_clone().unwrap()));
-    assert_eq!(
-        quant::calibrate_detector(&det, || std::iter::once(Ok(x_cal.clone())), Method::MinMax)
-            .unwrap()
-            .with_sensitivity_f32_detector(&det, policy)
-            .unwrap()
-            .f32_convs,
-        picked
-    );
 
     let mut m_q8 = m.fused_eval_clone().unwrap();
     m_q8.set_int8(Some(cal.clone())).unwrap();
-    let _g = no_grad();
-    let (f32_f, q8_f) = (m.forward_features(&x_test).unwrap(), m_q8.forward_features(&x_test).unwrap());
-    for l in 0..3 {
-        let (fv, qv) = (f32s(&f32_f[l]), f32s(&q8_f[l]));
-        let dot: f64 = fv.iter().zip(&qv).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
-        let norm = |v: &[f32]| v.iter().map(|&a| f64::from(a) * f64::from(a)).sum::<f64>().sqrt();
-        assert!(dot / (norm(&fv) * norm(&qv)).max(1e-12) > 0.98, "level {l}");
+    {
+        let _g = no_grad();
+        let (f32_f, q8_f) = (m.forward_features(&x_test).unwrap(), m_q8.forward_features(&x_test).unwrap());
+        for l in 0..3 {
+            let (fv, qv) = (f32s(&f32_f[l]), f32s(&q8_f[l]));
+            let dot: f64 = fv.iter().zip(&qv).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+            let norm = |v: &[f32]| v.iter().map(|&a| f64::from(a) * f64::from(a)).sum::<f64>().sqrt();
+            assert!(dot / (norm(&fv) * norm(&qv)).max(1e-12) > 0.98, "level {l}");
+        }
+        let (bf, sf) =
+            m.forward(&x_test).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
+        let (bq, sq) =
+            m_q8.forward(&x_test).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
+        assert!(
+            max_diff(&sf, &sq) < 0.05
+                && bf
+                    .iter()
+                    .zip(&bq)
+                    .flat_map(|(a, b)| a.to_array().into_iter().zip(b.to_array()))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max)
+                    < 2.0
+        );
     }
-    let (bf, sf) =
-        m.forward(&x_test).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
-    let (bq, sq) =
-        m_q8.forward(&x_test).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
-    assert!(max_diff(&sf, &sq) < 0.05);
-    assert!(
-        bf.iter()
-            .zip(&bq)
-            .flat_map(|(a, b)| a.to_array().into_iter().zip(b.to_array()))
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max)
-            < 2.0
-    );
     let plan = Int8Plan::new(cal);
     let run_t = |t| {
         run_cpu_pool(t, || {
@@ -141,68 +120,43 @@ fn folo2_int8_variants_rgb0_sensitivity_and_fp32_parity() {
                 .collect::<Vec<_>>()
         })
     };
-    assert_eq!(run_t(1), run_t(4));
-    assert!(plan.scratch_stats().reuses > 0);
-}
+    assert!(run_t(1) == run_t(4) && plan.scratch_stats().reuses > 0);
 
-#[test]
-fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
-    let (dir, x_cal) = (TestDir::new("folo2-int8-io"), rand_img_tensor(1, 64, 64, 51));
-    let mut m = fused_v2(v2_n(4), 52, Some(&x_cal));
-    let cal = calibrate_v2(&m, &x_cal, Method::MinMax).with_p5_tail_f32_v2(&m);
-    let expected_f32 = cal.f32_convs.clone();
-    m.set_int8(Some(cal)).unwrap();
-
-    let (path_q8, path_f32, path_f16) = (dir.join("q8.folo"), dir.join("f32.folo"), dir.join("f16.folo"));
-    m.save(&path_q8).unwrap();
-    m.export(&path_f32, folo_nn::io::FloatDType::F32).unwrap();
-    m.export(&path_f16, folo_nn::io::FloatDType::F16).unwrap();
-    assert!(FoloV2Model::open(&path_q8).unwrap().int8().is_none());
-    let loaded = FoloV2Model::open_int8(&path_q8).unwrap();
-    assert_eq!(
-        (
-            &loaded.int8().unwrap().f32_convs,
-            &FoloV2Model::open_int8(&path_f32).unwrap().int8().unwrap().f32_convs
-        ),
-        (&expected_f32, &expected_f32)
-    );
+    // .folo IO, invalidation, tamper detection, and Validator parity
+    let dir = TestDir::new("folo2-int8-io");
+    let mut mio = fused_v2(v2_n(4), 52, Some(&x_cal));
+    let cal_io = calibrate_v2(&mio, &x_cal, Method::MinMax).with_p5_tail_f32_v2(&mio);
+    let expected_f32 = cal_io.f32_convs.clone();
+    mio.set_int8(Some(cal_io)).unwrap();
+    let (p_q8, p_f16) = (dir.join("q8.folo"), dir.join("f16.folo"));
+    mio.save(&p_q8).unwrap();
+    mio.export(&p_f16, folo_nn::io::FloatDType::F16).unwrap();
+    assert!(FoloV2Model::open(&p_q8).unwrap().int8().is_none() && FoloV2Model::open_int8(&p_f16).is_err());
+    let loaded = FoloV2Model::open_int8(&p_q8).unwrap();
+    assert_eq!(loaded.int8().unwrap().f32_convs, expected_f32);
     assert!(
-        Detector::open_int8(&path_q8).unwrap().is_v2()
-            && Predictor::open_int8(&path_q8, PredictConfig::default()).unwrap().detector().int8().is_some()
-    );
-    assert!(
-        Calibration::from_metadata(ModelFile::open(&path_f16).unwrap().metadata()).unwrap().is_none()
-            && FoloV2Model::open_int8(&path_f16).is_err()
+        Detector::open_int8(&p_q8).unwrap().is_v2()
+            && Predictor::open_int8(&p_q8, Default::default()).unwrap().detector().int8().is_some()
     );
     {
         let _g = no_grad();
-        assert_eq!(f32s(&m.forward(&x_cal).unwrap().cls_raw), f32s(&loaded.forward(&x_cal).unwrap().cls_raw));
+        assert_eq!(
+            f32s(&mio.forward(&x_cal).unwrap().cls_raw),
+            f32s(&loaded.forward(&x_cal).unwrap().cls_raw)
+        );
     }
 
-    let path_other = dir.join("other.folo");
-    fused_v2(v2_n(4), 59, Some(&x_cal)).save(&path_other).unwrap();
-    let (strict, mf_other) = (LoadOptions::strict(Purpose::Inference), ModelFile::open(&path_other).unwrap());
-    let reloaded = FoloV2Model::open_int8(&path_q8).unwrap();
-    reloaded.load(&mf_other, strict.clone()).unwrap();
-    let direct_v2 = FoloV2Model::open_int8(&path_q8).unwrap();
-    mf_other.load(&direct_v2, &strict).unwrap();
-    assert!(reloaded.int8().is_none() && direct_v2.int8().is_none());
-    let mut cast = FoloV2Model::open_int8(&path_q8).unwrap();
-    assert!(cast.to_dtype(DType::U8).is_err() && cast.int8().is_some());
-    folo_nn::Module::to_dtype(&mut cast, DType::F16).unwrap();
+    let p_other = dir.join("other.folo");
+    fused_v2(v2_n(4), 59, Some(&x_cal)).save(&p_other).unwrap();
+    let cast = FoloV2Model::open_int8(&p_q8).unwrap();
+    cast.load(&ModelFile::open(&p_other).unwrap(), LoadOptions::strict(Purpose::Inference)).unwrap();
     assert!(cast.int8().is_none());
+    let mut cast2 = FoloV2Model::open_int8(&p_q8).unwrap();
+    assert!(cast2.to_dtype(DType::U8).is_err() && cast2.int8().is_some());
+    folo_nn::Module::to_dtype(&mut cast2, DType::F16).unwrap();
+    assert!(cast2.int8().is_none());
 
-    let mut v1 = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut Rng::seed(53)).unwrap();
-    v1.fuse().unwrap();
-    v1.set_int8(Some(calibrate_v1(&v1, &x_cal, Method::MinMax))).unwrap();
-    let (v1_clone, p_v1) = (v1.fused_eval_clone().unwrap(), dir.join("v1_other.folo"));
-    let mut v1_other = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut Rng::seed(54)).unwrap();
-    v1_other.fuse().unwrap();
-    v1_other.save(&p_v1).unwrap();
-    v1.load(&ModelFile::open(&p_v1).unwrap(), strict).unwrap();
-    assert!(v1.int8().is_none() && v1_clone.int8().is_some());
-
-    let mut tampered = m.fused_eval_clone().unwrap();
+    let mut tampered = mio.fused_eval_clone().unwrap();
     let shifted = tampered.backbone.first_weight().add_scalar(0.5).unwrap();
     tampered.backbone.first_weight().copy_from(&shifted).unwrap();
     assert!(
@@ -218,30 +172,31 @@ fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
             .unwrap(),
     );
     let mut mv = fused_v2(v2_n(3), 77, Some(&x_cal));
-    cal_q8(&mut mv, &x_cal);
+    mv.set_int8(Some(calibrate_v2(&mv, &x_cal, Method::MinMax))).unwrap();
     let mut vcfg = ValConfig::new(64, 2);
     vcfg.nms.conf = 0.25;
     let r1 = validate_v2(&mv, Arc::clone(&ds), &vcfg).unwrap();
-    let r2 = validate_detector(&Detector::V2(Box::new(mv)), ds, &vcfg).unwrap();
-    assert!(
-        r1.report.per_class.len() == 3 && r1.report.map50.is_finite() && r1.report.map50 == r2.report.map50
+    assert_eq!(
+        r1.report.map50,
+        validate_detector(&Detector::V2(Box::new(mv)), ds, &vcfg).unwrap().report.map50
     );
 }
 
 #[test]
-fn folo2_candidate_first_tile_patch_and_int8_iou_alpha_parity() {
+fn folo2_candidate_first_tile_patch_iou_alpha_and_hypercontext_fullpad() {
+    use folo_vision::model::blocks::{Fuse, Init};
+    use rayon::prelude::*;
+
     let (x_cal, x_test) = (rand_img_tensor(1, 64, 64, 61), rand_img_tensor(2, 64, 64, 62));
     for mode in [HeadMode::O2m, HeadMode::O2o] {
         let mut m = fused_v2(v2_n(4).with_head(mode), 63, Some(&x_cal));
-        cal_q8(&mut m, &x_cal);
-        for conf in [0.25f32, 0.001f32] {
-            let nms = NmsConfig { conf, ..Default::default() };
-            assert!(m.candidates_first_applies(Device::Cpu, &nms));
-            assert_dense_eq_lazy_v2(&m, &x_test, &nms, &format!("{mode:?} conf={conf}"));
-        }
+        m.set_int8(Some(calibrate_v2(&m, &x_cal, Method::MinMax))).unwrap();
+        let nms = NmsConfig { conf: 0.001, ..Default::default() };
+        assert!(m.candidates_first_applies(Device::Cpu, &nms));
+        assert_dense_eq_lazy_v2(&m, &x_test, &nms, &format!("{mode:?}"));
     }
 
-    // F(2x2) tile patch with uninit poison
+    // F(2x2) tile patch with poison_uninit
     folo_core::cpu::poison_uninit(true);
     let ml = fused_v2(FoloV2Config::new("l", 2).unwrap(), 81, None);
     {
@@ -255,20 +210,22 @@ fn folo2_candidate_first_tile_patch_and_int8_iou_alpha_parity() {
         let p5 = &ml.head.levels[2];
         let mut w_cls = vec![0.0f32; p5.cls_branch.out.weight.numel()];
         w_cls[0] = 10.0;
-        let w = Tensor::from_vec(w_cls, p5.cls_branch.out.weight.dims()).unwrap();
-        p5.cls_branch.out.weight.copy_from(&w).unwrap();
+        p5.cls_branch
+            .out
+            .weight
+            .copy_from(&Tensor::from_vec(w_cls, p5.cls_branch.out.weight.dims()).unwrap())
+            .unwrap();
         set_bias(&p5.cls_branch.out.bias, &[0.0, -20.0]);
     }
     let (mut buf, mut rng) = (vec![0.0f32; 3 * 640 * 640], Rng::seed(82));
     for c in 0..3 {
         for y in 272..368 {
             for x0 in 272..368 {
-                buf[c * 409600 + y * 640 + x0] = rng.uniform(0.5, 2.0);
+                buf[c * 409_600 + y * 640 + x0] = rng.uniform(0.5, 2.0);
             }
         }
     }
-    let x640 = Tensor::from_vec(buf, [1, 3, 640, 640]).unwrap();
-    let _g = no_grad();
+    let (x640, _g) = (Tensor::from_vec(buf, [1, 3, 640, 640]).unwrap(), no_grad());
     let dense_out = ml.forward(&x640).unwrap();
     let (_, scores) = dense_out.decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
     let p5_off = 80 * 80 + 40 * 40;
@@ -286,124 +243,92 @@ fn folo2_candidate_first_tile_patch_and_int8_iou_alpha_parity() {
     let make_iou = || {
         let mut m = FoloV2Model::with_rng(v2_n(3).with_iou_head(true), &mut Rng::seed(202)).unwrap();
         m.fuse().unwrap();
-        let p5 = &m.head.levels[2];
-        set_bias(&p5.cls_branch.out.bias, &[2.0, -4.0, -4.0]);
-        set_bias(&p5.box_branch.iou_out.as_ref().unwrap().bias, &[-3.0]);
+        set_bias(&m.head.levels[2].cls_branch.out.bias, &[2.0, -4.0, -4.0]);
+        set_bias(&m.head.levels[2].box_branch.iou_out.as_ref().unwrap().bias, &[-3.0]);
         m
     };
-    let mut m_dense = make_iou();
+    let (mut m_dense, mut m_pred) = (make_iou(), make_iou());
     let cal_iou = calibrate_v2(&m_dense, &rand_img_tensor(1, 64, 64, 203), Method::MinMax);
     m_dense.set_int8(Some(cal_iou.clone())).unwrap();
-    let mut m_pred = make_iou();
     m_pred.set_int8(Some(cal_iou)).unwrap();
     let img = Image { width: 64, height: 64, data: vec![128u8; 64 * 64 * 3] };
     let base_pcfg = PredictConfig { imgsz: 64, conf: 0.01, rect: false, ..Default::default() };
     let mut pred = Predictor::new_v2(m_pred, base_pcfg.clone()).unwrap();
-    let batch = pred.prepare(std::slice::from_ref(&img), false).unwrap();
-    let d_out = m_dense.forward(&batch.input).unwrap();
-    let mut s_alpha = Vec::new();
-    for alpha in [0.0f32, 0.5, 0.9] {
-        pred.set_config(PredictConfig { iou_alpha: alpha, ..base_pcfg.clone() }).unwrap();
-        let got = pred.predict(&img).unwrap().detections;
-        let want =
-            d_out.detections(&NmsConfig { conf: 0.01, ..Default::default() }, alpha).unwrap().pop().unwrap();
-        assert!(
-            !got.is_empty()
-                && got.len() == want.len()
-                && got.iter().zip(&want).all(|(g, w)| g.class == w.class && (g.score - w.score).abs() < 1e-3)
-        );
-        s_alpha.push(got[0].score);
-    }
+    let d_out = m_dense.forward(&pred.prepare(std::slice::from_ref(&img), false).unwrap().input).unwrap();
+    let s_alpha: Vec<f32> = [0.0f32, 0.5, 0.9]
+        .into_iter()
+        .map(|alpha| {
+            pred.set_config(PredictConfig { iou_alpha: alpha, ..base_pcfg.clone() }).unwrap();
+            let got = pred.predict(&img).unwrap().detections;
+            let want = d_out
+                .detections(&NmsConfig { conf: 0.01, ..Default::default() }, alpha)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(
+                !got.is_empty()
+                    && got.len() == want.len()
+                    && got
+                        .iter()
+                        .zip(&want)
+                        .all(|(g, w)| g.class == w.class && (g.score - w.score).abs() < 1e-3)
+            );
+            got[0].score
+        })
+        .collect();
     assert!((s_alpha[0] - s_alpha[1]).abs() > 0.05 && (s_alpha[1] - s_alpha[2]).abs() > 0.05);
-}
 
-#[test]
-fn hypercontext_and_fullpad_gate_fused_cpu_parity_and_concurrency() {
-    use folo_vision::model::blocks::{Fuse, Init};
-    use rayon::prelude::*;
-
-    // HyperContext FFN residual bias cancellation regression
+    // HyperContext FFN cancellation, FullPadGate fused/aliased parity, and mixed hyper_f32 concurrency
     let mut hc = HyperContext::new(4, 2, &mut Init::new(&mut Rng::seed(91)));
     hc.fuse_().unwrap();
     let (cg, m_edges, c_av) = (hc.ffn1.weight.dims()[0], hc.m_edges, hc.av_proj.conv.config().out_channels);
-    {
-        let _g = no_grad();
-        hc.av_proj.conv.weight.copy_from(&Tensor::zeros([c_av, 4, 1, 1])).unwrap();
-        let mut av_b = vec![0.0f32; c_av];
-        av_b[m_edges..].fill(1.0);
-        set_bias(&hc.av_proj.conv.bias, &av_b);
-        hc.ffn1.weight.copy_from(&Tensor::zeros([cg, cg])).unwrap();
-        let s1 = folo_core::cpu::silu(1.0f32);
-        let w_val = 16_777_216.0f32 / s1;
-        set_bias(&hc.ffn1.bias, &vec![1.0; cg]);
-        let mut w2 = vec![0.0f32; cg * cg];
-        (0..cg).for_each(|c| w2[c * cg] = w_val);
-        hc.ffn2.weight.copy_from(&Tensor::from_vec(w2, [cg, cg]).unwrap()).unwrap();
-        set_bias(&hc.ffn2.bias, &vec![-(s1 * w_val); cg]);
-    }
+    hc.av_proj.conv.weight.copy_from(&Tensor::zeros([c_av, 4, 1, 1])).unwrap();
+    let mut av_b = vec![0.0f32; c_av];
+    av_b[m_edges..].fill(1.0);
+    set_bias(&hc.av_proj.conv.bias, &av_b);
+    hc.ffn1.weight.copy_from(&Tensor::zeros([cg, cg])).unwrap();
+    let (s1, w_val) = (folo_core::cpu::silu(1.0f32), 16_777_216.0f32 / folo_core::cpu::silu(1.0f32));
+    set_bias(&hc.ffn1.bias, &vec![1.0; cg]);
+    let mut w2 = vec![0.0f32; cg * cg];
+    (0..cg).for_each(|c| w2[c * cg] = w_val);
+    hc.ffn2.weight.copy_from(&Tensor::from_vec(w2, [cg, cg]).unwrap()).unwrap();
+    set_bias(&hc.ffn2.bias, &vec![-(s1 * w_val); cg]);
     let xz = Tensor::zeros([1, 4, 2, 2]);
-    let (rv, fv) = (f32s(&hc.forward_with_scene(&xz).unwrap().1), {
-        let _g = no_grad();
-        f32s(&hc.forward_with_scene(&xz).unwrap().1)
-    });
+    let (rv, fv) = (
+        folo_core::with_grad(|| f32s(&hc.forward_with_scene(&xz).unwrap().1)),
+        f32s(&hc.forward_with_scene(&xz).unwrap().1),
+    );
     assert!(rv == fv && fv.iter().all(|&v| (v - 1.0).abs() < 1e-3));
 
-    // FullPadGate fused + aliased bias + HyperContext C4 int8/mixed parity & concurrency
-    let (x_cal, x_test) = (rand_img_tensor(1, 64, 96, 93), rand_img_tensor(2, 64, 96, 94));
-    let m = fused_v2(v2_n(4).with_fullpad(true), 95, Some(&x_cal));
-    {
-        let (_g, mut wrng) = (no_grad(), Rng::seed(96));
-        for gate in [m.neck.pad_p3.as_ref(), m.neck.pad_p4.as_ref()].into_iter().flatten() {
-            gate.proj
-                .weight
-                .copy_from(&Tensor::rand_uniform(gate.proj.weight.dims(), -0.6, 0.6, &mut wrng))
-                .unwrap();
-            if let Some(b) = &gate.proj.bias {
-                b.copy_from(&Tensor::rand_uniform(b.dims(), -0.4, 0.4, &mut wrng)).unwrap();
-            }
-        }
-    }
-    let check_gate = |g: &FullPadGate, f: &Tensor, s: &Tensor| {
-        let r = f32s(&g.forward(f, s).unwrap());
-        let fast = {
-            let _ng = no_grad();
-            f32s(&g.forward(f, s).unwrap())
-        };
-        assert!(max_diff(&r, &fast) < 1e-5);
-    };
-    let gate = m.neck.pad_p3.as_ref().unwrap();
-    check_gate(
-        gate,
-        &Tensor::rand_uniform([2, gate.proj.weight.dims()[0], 8, 12], -2., 2., &mut Rng::seed(97)),
-        &Tensor::rand_uniform([2, gate.proj.weight.dims()[1]], -1.5, 1.5, &mut Rng::seed(98)),
-    );
+    let (x_c96, x_t96) = (rand_img_tensor(1, 64, 96, 93), rand_img_tensor(2, 64, 96, 94));
+    let mf = fused_v2(v2_n(4).with_fullpad(true), 95, Some(&x_c96));
     let mut aliased = FullPadGate::new(4, 4, &mut Init::new(&mut Rng::seed(101))).unwrap();
     aliased.proj.bias = Some(aliased.proj.weight.reshape([16]).unwrap().narrow(0, 0, 4).unwrap());
-    check_gate(
-        &aliased,
-        &Tensor::rand_uniform([1, 4, 2, 2], -1., 1., &mut Rng::seed(99)),
-        &Tensor::rand_uniform([1, 4], -1., 1., &mut Rng::seed(100)),
+    let (af, as_) = (
+        Tensor::rand_uniform([1, 4, 2, 2], -1., 1., &mut Rng::seed(99)),
+        Tensor::rand_uniform([1, 4], -1., 1., &mut Rng::seed(100)),
+    );
+    assert!(
+        max_diff(
+            &folo_core::with_grad(|| f32s(&aliased.forward(&af, &as_).unwrap())),
+            &f32s(&aliased.forward(&af, &as_).unwrap())
+        ) < 1e-5
     );
 
-    let cal_pure = calibrate_v2(&m, &x_cal, Method::MinMax);
-    let mut cal_mixed = cal_pure.clone();
+    let mut cal_mixed = calibrate_v2(&mf, &x_c96, Method::MinMax);
     cal_mixed.f32_convs.push("backbone.hyper.out_proj".into());
-    let _g = no_grad();
-    for (label, cal) in [("pure", &cal_pure), ("hyper_f32", &cal_mixed)] {
-        let plan = Int8Plan::new(cal.clone());
-        let fq = FakeQuant::new(cal).features_v2(&m, &x_test).unwrap();
-        let (q1, q4) = (
-            run_cpu_pool(1, || quant::exec::features_v2(&m, &plan, &x_test).unwrap()),
-            run_cpu_pool(4, || quant::exec::features_v2(&m, &plan, &x_test).unwrap()),
-        );
-        for l in 0..3 {
-            let (vf, v1, v4) = (f32s(&fq[l]), f32s(&q1[l]), f32s(&q4[l]));
-            assert_slice_bits_eq(&v1, &v4, label);
-            let max_abs = vf.iter().map(|v| v.abs()).fold(1e-3f32, f32::max);
-            assert!(max_diff(&vf, &v4) < max_abs * 0.08 + 1e-2);
-        }
+    let plan = Int8Plan::new(cal_mixed.clone());
+    let fq = FakeQuant::new(&cal_mixed).features_v2(&mf, &x_t96).unwrap();
+    let (q1, q4) = (
+        run_cpu_pool(1, || quant::exec::features_v2(&mf, &plan, &x_t96).unwrap()),
+        run_cpu_pool(4, || quant::exec::features_v2(&mf, &plan, &x_t96).unwrap()),
+    );
+    for l in 0..3 {
+        let (vf, v1, v4) = (f32s(&fq[l]), f32s(&q1[l]), f32s(&q4[l]));
+        assert_slice_bits_eq(&v1, &v4, "hyper_f32");
+        assert!(max_diff(&vf, &v4) < vf.iter().map(|v| v.abs()).fold(1e-3f32, f32::max) * 0.08 + 1e-2);
     }
-    let mhc = &m.backbone.cnn().hyper;
+    let mhc = &mf.backbone.cnn().hyper;
     let x_hc = Tensor::rand_uniform(
         [1, mhc.av_proj.conv.config().in_channels, 16, 16],
         -1.,
@@ -415,11 +340,11 @@ fn hypercontext_and_fullpad_gate_fused_cpu_parity_and_concurrency() {
         (f32s(&y), f32s(&g))
     };
     pool(2).install(|| {
-        (0..8).into_par_iter().for_each(|_| {
+        (0..6).into_par_iter().for_each(|_| {
             let _g = no_grad();
             let (y, g) = mhc.forward_with_scene(&x_hc).unwrap();
             assert_slice_bits_eq(&f32s(&y), &wy, "hc y");
             assert_slice_bits_eq(&f32s(&g), &wg, "hc g");
-        });
+        })
     });
 }

@@ -1,5 +1,5 @@
-//! End-to-end pipeline hardening tests (M4 resume, ONNX export, int8 edge cases, zero-GT, nc=1, extreme images,
-//! corrupted `.folo` files, and `GradScaler` overflow).
+//! Pipeline hardening: M4 resume, ONNX, int8, zero-GT, nc=1, extreme images, corrupted `.folo`,
+//! and `GradScaler` overflow tests.
 
 use std::sync::Arc;
 
@@ -30,7 +30,6 @@ fn tiny_data(train: usize, val: usize, nc: usize) -> TrainData {
 
 #[test]
 fn train_resume_m4_zero_gt_and_single_class_e2e() {
-    // M4 bit-exact resume: MuSGD + backbone freeze + Power EMA + WIoU-v3
     let data = tiny_data(4, 2, 2);
     let cfg = TrainConfig {
         optimizer: OptimizerChoice::Musgd,
@@ -43,25 +42,24 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
         ..cpu_tiny_train_cfg(2)
     };
     let (dir_full, dir_split) = (TestDir::new("harden-m4-full"), TestDir::new("harden-m4-split"));
-    let (log_full, log_split) =
-        run_and_assert_resume_bit_exact(cfg, &data, &dir_full, &dir_split, "m4 resume");
+    let (log_full, log_split) = run_and_assert_resume_bit_exact(cfg, &data, &dir_full, &dir_split, "m4");
     let (la, lb) = (&epochs_of(&log_full)[1].train_loss, &epochs_of(&log_split)[0].train_loss);
     assert_eq!(
         (la.total.to_bits(), la.box_.to_bits(), la.cls.to_bits()),
         (lb.total.to_bits(), lb.box_.to_bits(), lb.cls.to_bits())
     );
-    let (mf_full, mf_split) = (
+    let (mf_f, mf_s) = (
         ModelFile::open(dir_full.join("weights/last.folo")).unwrap(),
         ModelFile::open(dir_split.join("weights/last.folo")).unwrap(),
     );
     for purpose in [Purpose::Inference, Purpose::Training] {
         assert_eq!(
-            module_bits(&FoloModel::from_file(&mf_full, purpose).unwrap().0),
-            module_bits(&FoloModel::from_file(&mf_split, purpose).unwrap().0)
+            module_bits(&FoloModel::from_file(&mf_f, purpose).unwrap().0),
+            module_bits(&FoloModel::from_file(&mf_s, purpose).unwrap().0)
         );
     }
 
-    // Zero-GT dataset produces clean finite val, COCOeval, and train metrics
+    // Zero-GT val, COCOeval, and train
     let classes = vec!["obj".into(), "other".into()];
     let sample = |w, h, rgb, boxes| Sample { image: Image::new(w, h, rgb), boxes, weights: None };
     let empty_val = Arc::new(InMemoryDataset {
@@ -104,12 +102,11 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
 
     // Single-class (nc=1) O2O train -> ONNX -> int8 -> predict
     let nc1_dir = TestDir::new("harden-nc1");
-    let nc1_opts = TrainOptions { run_dir: Some(nc1_dir.to_path_buf()), ..Default::default() };
     assert_eq!(
         Trainer::new(
             TrainConfig { head: HeadMode::O2o, ..cpu_tiny_train_cfg(1) },
             tiny_data(4, 2, 1),
-            nc1_opts
+            TrainOptions { run_dir: Some(nc1_dir.to_path_buf()), ..Default::default() }
         )
         .unwrap()
         .run()
@@ -120,10 +117,14 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
     let mf1 = ModelFile::open(nc1_dir.join("weights/last.folo")).unwrap();
     let (mut m1, _) = FoloModel::from_file(&mf1, Purpose::Inference).unwrap();
     m1.fuse().unwrap();
-    let out_dim =
-        export_file(&mf1, &OnnxOptions { decode: true, ..OnnxOptions::new(64) }).unwrap().outputs[0].shape[2]
-            .clone();
-    assert_eq!(format!("{out_dim:?}"), "Value(6)");
+    assert_eq!(
+        format!(
+            "{:?}",
+            export_file(&mf1, &OnnxOptions { decode: true, ..OnnxOptions::new(64) }).unwrap().outputs[0]
+                .shape[2]
+        ),
+        "Value(6)"
+    );
     m1.set_int8(Some(calibrate_v1(&m1, &rand_img_tensor(1, 64, 64, 77), Method::Percentile { p: 1e-3 })))
         .unwrap();
     let out1 = Predictor::new(m1, pcfg(64, 0.01, 300))
@@ -135,7 +136,6 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
 
 #[test]
 fn onnx_extreme_images_corrupted_files_and_grad_scaler_hardening() {
-    // ONNX export across sizes/o2o/f16/quantized
     let dir = TestDir::new("harden-onnx");
     for (scale, head, nc) in [("n", HeadMode::O2o, 3), ("s", HeadMode::O2m, 1)] {
         let m = fused_v1(scale, nc, head, 41, true);
@@ -167,7 +167,6 @@ fn onnx_extreme_images_corrupted_files_and_grad_scaler_hardening() {
         "detections"
     );
 
-    // Tiny & extreme aspect images across f32/int8/rect/SEBF+DflCgr/DflRepulse
     let imgs = [
         Image::new(1, 1, [200, 100, 50]),
         Image::new(8, 8, [10, 200, 30]),
@@ -205,7 +204,6 @@ fn onnx_extreme_images_corrupted_files_and_grad_scaler_hardening() {
         pred_rep.predict(&imgs[1]).unwrap().detections
     );
 
-    // Corrupted/truncated .folo files + invalid calibration + GradScaler overflow backoff
     let good = dir.join("good.folo");
     mq.save(&good).unwrap();
     let raw = std::fs::read(&good).unwrap();
@@ -236,8 +234,8 @@ fn onnx_extreme_images_corrupted_files_and_grad_scaler_hardening() {
     let s0 = scaler.scale();
     scaler.update(true);
     assert_eq!((scaler.scale(), scaler.skipped_steps(), scaler.skip_streak()), (s0 * 0.5, 1, 1));
-    for _ in 0..200 {
+    (0..200).for_each(|_| {
         scaler.update(true);
-    }
+    });
     assert!(scaler.scale().is_finite() && scaler.scale() > 0.0 && scaler.inv_scale().is_finite());
 }

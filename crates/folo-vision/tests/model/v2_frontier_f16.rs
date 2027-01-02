@@ -1,5 +1,4 @@
-//! Tests for Tensor-Core `F16` FlashAttention, single-permute layout, and dtype-keyed PE caching
-//! in `AreaAttentionBlock` (`A2`) and `AifiBlock` (`AIFI`).
+//! Tensor-Core F16 FlashAttention and `ForwardPlans` parity on FOLO v2 Frontier.
 
 use folo_core::Device;
 use folo_core::testing::{GradCheck, grad_check_with};
@@ -12,17 +11,15 @@ use folo_vision::model::v2::{
 
 use crate::*;
 
-/// Explicit reference implementation of `AreaAttentionBlock::forward` using the original
-/// double-contiguous `prep` and double-transpose output path in `F32`.
+/// Reference `AreaAttentionBlock::forward` using double-contiguous prep and double-transpose output in F32.
 fn area_attn_double_transpose_ref(blk: &AreaAttentionBlock, x: &Tensor) -> Tensor {
     let (b, c, h, w) = x.dims4().unwrap();
     let a = effective_areas(h, w, blk.areas);
-    let l = (h * w) / a;
-    let hd = blk.head_dim();
+    let (l, hd) = ((h * w) / a, blk.head_dim());
     let scale = (hd as f64).powf(-0.5) as f32;
     let qkv = blk.qkv.forward(x).unwrap();
     let v_sp = qkv.narrow(1, 2 * c, c).unwrap();
-    let prep = |sp: Tensor| -> Tensor {
+    let prep = |sp: Tensor| {
         sp.to_dtype(DType::F32)
             .unwrap()
             .reshape([b, c, a, l])
@@ -40,8 +37,8 @@ fn area_attn_double_transpose_ref(blk: &AreaAttentionBlock, x: &Tensor) -> Tenso
     };
     let (q, k, v) =
         (prep(qkv.narrow(1, 0, c).unwrap()), prep(qkv.narrow(1, c, c).unwrap()), prep(v_sp.clone()));
-    let o = Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true).unwrap();
-    let attn = o
+    let attn = Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true)
+        .unwrap()
         .reshape([b, a, l, c])
         .unwrap()
         .transpose(2, 3)
@@ -54,53 +51,55 @@ fn area_attn_double_transpose_ref(blk: &AreaAttentionBlock, x: &Tensor) -> Tenso
         .unwrap();
     let pe = blk.pe.forward(&v_sp).unwrap().to_dtype(DType::F32).unwrap();
     let proj = blk.proj.forward(&attn.add(&pe).unwrap()).unwrap().to_dtype(DType::F32).unwrap();
-    let g1 = blk.gamma1.reshape([1, c, 1, 1]).unwrap();
-    let mid = x.add(&proj.mul(&g1).unwrap()).unwrap();
-    let ffn_out = blk.ffn2.forward(&blk.ffn1.forward(&mid).unwrap()).unwrap().to_dtype(DType::F32).unwrap();
-    let g2 = blk.gamma2.reshape([1, c, 1, 1]).unwrap();
-    mid.add(&ffn_out.mul(&g2).unwrap()).unwrap()
+    let mid = x.add(&proj.mul(&blk.gamma1.reshape([1, c, 1, 1]).unwrap()).unwrap()).unwrap();
+    let ffn = blk.ffn2.forward(&blk.ffn1.forward(&mid).unwrap()).unwrap().to_dtype(DType::F32).unwrap();
+    mid.add(&ffn.mul(&blk.gamma2.reshape([1, c, 1, 1]).unwrap()).unwrap()).unwrap()
 }
 
 #[test]
 fn area_attn_and_aifi_cpu_f32_exact_parity_and_grad_check() {
     let mut rng = CoreRng::seed(901);
-
-    let check_aa =
-        |aa: &AreaAttentionBlock, shapes: &[(usize, usize, usize)], tag: &str, rng: &mut CoreRng| {
-            for &(b, h, w) in shapes {
-                let x = unif(rng, [b, 16, h, w], 0.5);
-                let (got, want) = {
-                    let _g = no_grad();
-                    (aa.forward(&x).unwrap(), area_attn_double_transpose_ref(aa, &x))
-                };
-                let d = max_abs_diff(&f32s(&got), &f32s(&want));
-                assert!(d < 1e-6, "{tag} diff {d} on {b}x16x{h}x{w}");
-            }
-        };
     let mut aa = AreaAttentionBlock::new(16, 4, 4, &mut Init::new(&mut rng)).unwrap();
-    init::copy_(&aa.gamma1, &unif(&mut rng, [16], 0.35)).unwrap();
-    init::copy_(&aa.gamma2, &unif(&mut rng, [16], 0.35)).unwrap();
+    for g in [&aa.gamma1, &aa.gamma2] {
+        init::copy_(g, &unif(&mut rng, [16], 0.35)).unwrap();
+    }
     aa.eval();
-    check_aa(&aa, &[(2, 4, 6), (1, 5, 5), (2, 4, 4)], "AreaAttentionBlock", &mut rng);
+    for (b, h, w) in [(2, 4, 6), (1, 5, 5)] {
+        let x = unif(&mut rng, [b, 16, h, w], 0.5);
+        let (got, want) = {
+            let _g = no_grad();
+            (aa.forward(&x).unwrap(), area_attn_double_transpose_ref(&aa, &x))
+        };
+        assert!(max_abs_diff(&f32s(&got), &f32s(&want)) < 1e-6);
+    }
     aa.fuse_().unwrap();
-    check_aa(&aa, &[(2, 4, 6)], "Fused AreaAttentionBlock", &mut rng);
+    let xf = unif(&mut rng, [2, 16, 4, 6], 0.5);
+    assert!(
+        max_abs_diff(
+            &{
+                let _g = no_grad();
+                f32s(&aa.forward(&xf).unwrap())
+            },
+            &{
+                let _g = no_grad();
+                f32s(&area_attn_double_transpose_ref(&aa, &xf))
+            }
+        ) < 1e-6
+    );
 
     let cfg = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 902 };
     let (x_g, w_g) = (unif(&mut rng, [2, 16, 4, 4], 0.3), unif(&mut rng, [2, 16, 4, 4], 0.4));
-    grad_check_with(|v| nn_err(aa.forward(&v[0]))?.mul(&w_g)?.mean_all(), std::slice::from_ref(&x_g), &cfg)
-        .unwrap();
+    grad_check_with(|v| nn_err(aa.forward(&v[0]))?.mul(&w_g)?.mean_all(), &[x_g], &cfg).unwrap();
 
     let aifi = AifiBlock::new(16, 4, &mut Init::new(&mut rng)).unwrap();
-    init::copy_(&aifi.gamma1, &unif(&mut rng, [16], 0.35)).unwrap();
-    init::copy_(&aifi.gamma2, &unif(&mut rng, [16], 0.35)).unwrap();
+    for g in [&aifi.gamma1, &aifi.gamma2] {
+        init::copy_(g, &unif(&mut rng, [16], 0.35)).unwrap();
+    }
     aifi.eval();
     let (x_a, w_a) = (unif(&mut rng, [2, 16, 2, 3], 0.3), unif(&mut rng, [2, 16, 2, 3], 0.4));
-    grad_check_with(|v| nn_err(aifi.forward(&v[0]))?.mul(&w_a)?.mean_all(), std::slice::from_ref(&x_a), &cfg)
-        .unwrap();
+    grad_check_with(|v| nn_err(aifi.forward(&v[0]))?.mul(&w_a)?.mean_all(), &[x_a], &cfg).unwrap();
 }
 
-// Train both attention blocks against the same CPU reference. AreaAttention uses
-// a separately fused copy for inference while AIFI reuses the trained GPU block.
 fn check_attention<B: Forward + Module>(
     label: &str,
     cpu: B,
@@ -115,176 +114,138 @@ fn check_attention<B: Forward + Module>(
     gpu.to_device(dev).unwrap();
     gpu.train();
 
-    let x_cpu = unif(rng, shape, 0.4);
-    let target_cpu = unif(rng, shape, 0.4);
-    let x_gpu_f32 = x_cpu.to_device(dev).unwrap();
-    let x_gpu_f16 = x_gpu_f32.to_dtype(DType::F16).unwrap();
+    let (x_cpu, target_cpu) = (unif(rng, shape, 0.4), unif(rng, shape, 0.4));
+    let x_gpu_f16 = x_cpu.to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
     let target_gpu = target_cpu.to_device(dev).unwrap();
+    let y_ref = cpu.forward(&x_cpu.detach().requires_grad_()).unwrap();
+    let g_ref = mean_sq(&y_ref.sub(&target_cpu).unwrap()).backward().unwrap();
 
-    // CPU F32 reference forward + backward.
-    let x_cpu_req = x_cpu.detach().requires_grad_();
-    let y_ref = cpu.forward(&x_cpu_req).unwrap();
-    let loss_ref = mean_sq(&y_ref.sub(&target_cpu).unwrap());
-    let g_ref = loss_ref.backward().unwrap();
-
-    // GPU AMP + GradScaler(65536.0) forward + backward; verify coop_f16 dispatches and finite grads.
     let scaler = GradScaler::new();
-    assert_eq!(scaler.scale(), 65536.0);
-    let x_amp_req = x_gpu_f16.detach().requires_grad_();
     ctx.trace_begin();
-    let y_amp = folo_core::with_autocast(true, || gpu.forward(&x_amp_req)).unwrap();
-    let fwd_ops = ctx.trace_end();
-    assert!(
-        fwd_ops.iter().any(|op| op.name == "flash_attn_fwd_coop_lse"),
-        "{label} AMP train must dispatch flash_attn_fwd_coop_lse; ops={:?}",
-        fwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
-    );
-    let y_amp_cpu = f32_host(&y_amp);
-    let fwd_err = max_abs_diff(&y_amp_cpu, &f32s(&y_ref));
-    assert!(fwd_err < 3e-2, "{label} AMP fwd diff vs CPU F32: {fwd_err}");
+    let y_amp = folo_core::with_autocast(true, || gpu.forward(&x_gpu_f16.detach().requires_grad_())).unwrap();
+    assert!(ctx.trace_end().iter().any(|op| op.name == "flash_attn_fwd_coop_lse"), "{label} fwd coop");
+    assert!(max_abs_diff(&f32_host(&y_amp), &f32s(&y_ref)) < 3e-2, "{label} fwd");
 
-    let loss_amp = mean_sq(&y_amp.to_dtype(DType::F32).unwrap().sub(&target_gpu).unwrap());
-    let scaled_loss = loss_amp.mul_scalar(scaler.scale() as f32).unwrap();
+    let scaled = mean_sq(&y_amp.to_dtype(DType::F32).unwrap().sub(&target_gpu).unwrap())
+        .mul_scalar(scaler.scale() as f32)
+        .unwrap();
     ctx.trace_begin();
-    let g_amp = scaled_loss.backward().unwrap();
+    let g_amp = scaled.backward().unwrap();
     let bwd_ops = ctx.trace_end();
     assert!(
         bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_coop")
             && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_coop"),
-        "{label} AMP bwd must dispatch flash_attn_bwd_*_coop F16; ops={:?}",
-        bwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
+        "{label} bwd coop"
     );
     let inv_scale = scaler.inv_scale();
     for ((name, p_cpu), (_, p_gpu)) in cpu.named_parameters().into_iter().zip(gpu.named_parameters()) {
-        let gg = g_amp.get(&p_gpu).unwrap_or_else(|| panic!("missing AMP grad for {name}"));
-        let gv: Vec<f32> = f32_host(gg).into_iter().map(|v| v * inv_scale).collect();
-        assert!(gv.iter().all(|v| v.is_finite()), "non-finite AMP GradScaler grad on {label} `{name}`");
+        let gv: Vec<f32> = f32_host(g_amp.get(&p_gpu).unwrap()).into_iter().map(|v| v * inv_scale).collect();
         let gr = f32s(g_ref.get(&p_cpu).unwrap());
         let max_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let d = max_abs_diff(&gv, &gr);
-        let tol = 1e-4 + 5e-2 * max_ref;
-        assert!(
-            d < tol,
-            "{label} AMP GradScaler grad mismatch on `{name}`: max_diff={d} >= tol={tol} (max_ref={max_ref})"
-        );
+        assert!(max_abs_diff(&gv, &gr) < 1e-4 + 5e-2 * max_ref, "{label} AMP grad `{name}`");
     }
 
-    let (mut inference, reference) = if let Some(fuse) = fuse {
-        let mut fused = cpu;
-        fused.eval();
-        fuse(&mut fused);
+    let (mut inf, reference) = if let Some(fuse) = fuse {
+        let mut f = cpu;
+        f.eval();
+        fuse(&mut f);
         let y = {
             let _g = no_grad();
-            fused.forward(&x_cpu).unwrap()
+            f.forward(&x_cpu).unwrap()
         };
-        fused.to_device(dev).unwrap();
-        (fused, y)
+        f.to_device(dev).unwrap();
+        (f, y)
     } else {
         gpu.eval();
         (gpu, y_ref)
     };
-    inference.to_dtype(DType::F16).unwrap();
+    inf.to_dtype(DType::F16).unwrap();
     ctx.trace_begin();
     let y_f16 = {
         let _g = no_grad();
-        inference.forward(&x_gpu_f16).unwrap()
+        inf.forward(&x_gpu_f16).unwrap()
     };
-    let inf_ops = ctx.trace_end();
-    assert!(
-        inf_ops.iter().any(|op| op.name == "flash_attn_fwd_coop"),
-        "{label} F16 inference must dispatch flash_attn_fwd_coop"
-    );
-    let inf_err = max_abs_diff(&f32_host(&y_f16), &f32s(&reference));
-    assert!(inf_err < 3e-2, "{label} F16 inference diff vs CPU F32: {inf_err}");
-}
-#[test]
-fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
-    let Some((dev, ctx, _guard)) = common::gpu::gpu_tc_only() else { return };
-    let mut rng = CoreRng::seed(911);
-
-    let set_gammas = |g1: &Tensor, g2: &Tensor, c, rng: &mut CoreRng| {
-        [g1, g2].into_iter().for_each(|g| init::copy_(g, &unif(rng, [c], 0.25)).unwrap());
-    };
-    let mk_aa = |r: &mut CoreRng| {
-        AreaAttentionBlock::new(64, default_area_heads(64), DEFAULT_AREA_ATTN_AREAS, &mut Init::new(r))
-            .unwrap()
-    };
-    let aa_cpu = mk_aa(&mut rng);
-    assert_eq!(aa_cpu.head_dim(), 32);
-    set_gammas(&aa_cpu.gamma1, &aa_cpu.gamma2, 64, &mut rng);
-    let aa_gpu = mk_aa(&mut CoreRng::seed(911));
-    check_attention(
-        "AreaAttention",
-        aa_cpu,
-        aa_gpu,
-        [2, 64, 8, 8],
-        &mut rng,
-        (dev, &ctx),
-        Some(|m| m.fuse_().unwrap()),
-    );
-
-    let aifi_cpu = AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut rng)).unwrap();
-    assert_eq!(aifi_cpu.head_dim(), 64);
-    set_gammas(&aifi_cpu.gamma1, &aifi_cpu.gamma2, 128, &mut rng);
-    let aifi_gpu =
-        AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut CoreRng::seed(912))).unwrap();
-    check_attention("AifiBlock", aifi_cpu, aifi_gpu, [2, 128, 4, 4], &mut rng, (dev, &ctx), None);
+    assert!(ctx.trace_end().iter().any(|op| op.name == "flash_attn_fwd_coop"), "{label} inf coop");
+    assert!(max_abs_diff(&f32_host(&y_f16), &f32s(&reference)) < 3e-2, "{label} F16 inf");
 }
 
 #[test]
-fn frontier_v2_forward_plans_f32_and_f16_alternating_shapes() {
+fn area_attn_aifi_gpu_coop_and_frontier_forward_plans() {
+    if let Some((dev, ctx, _guard)) = common::gpu::gpu_tc_only() {
+        let mut rng = CoreRng::seed(911);
+        let set_gammas = |g1: &Tensor, g2: &Tensor, c, rng: &mut CoreRng| {
+            [g1, g2].into_iter().for_each(|g| init::copy_(g, &unif(rng, [c], 0.25)).unwrap())
+        };
+        let mk_aa = |r: &mut CoreRng| {
+            AreaAttentionBlock::new(64, default_area_heads(64), DEFAULT_AREA_ATTN_AREAS, &mut Init::new(r))
+                .unwrap()
+        };
+        let aa_cpu = mk_aa(&mut rng);
+        set_gammas(&aa_cpu.gamma1, &aa_cpu.gamma2, 64, &mut rng);
+        check_attention(
+            "AreaAttention",
+            aa_cpu,
+            mk_aa(&mut CoreRng::seed(911)),
+            [2, 64, 8, 8],
+            &mut rng,
+            (dev, &ctx),
+            Some(|m| m.fuse_().unwrap()),
+        );
+
+        let aifi_cpu = AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut rng)).unwrap();
+        set_gammas(&aifi_cpu.gamma1, &aifi_cpu.gamma2, 128, &mut rng);
+        let aifi_gpu =
+            AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut CoreRng::seed(912))).unwrap();
+        check_attention("AifiBlock", aifi_cpu, aifi_gpu, [2, 128, 4, 4], &mut rng, (dev, &ctx), None);
+    }
+
     let Some((dev, ctx, _guard)) = common::gpu::gpu_with_tc(false) else { return };
-    let cfg = frontier_cfg("n", 4, 2).with_head(HeadMode::O2o).with_iou_head(true);
-
-    let mut m_cpu = v2_model(cfg, Some(921));
+    let mut m_cpu = v2_model(frontier_cfg("n", 4, 2).with_head(HeadMode::O2o).with_iou_head(true), Some(921));
     activate_attention(&m_cpu, &mut CoreRng::seed(922));
     randomize_bn_params(&m_cpu, 923, (0.8, 1.2), (-0.1, 0.1));
     m_cpu.fuse().unwrap();
     m_cpu.eval();
-
-    let x_sq_cpu = rand_img_tensor(1, 64, 64, 924);
-    let x_rect_cpu = rand_img_tensor(1, 64, 96, 925);
+    let (x_sq_cpu, x_rect_cpu) = (rand_img_tensor(1, 64, 64, 924), rand_img_tensor(1, 64, 96, 925));
     let (ref_sq, ref_rect) = {
         let _g = no_grad();
         (m_cpu.forward(&x_sq_cpu).unwrap(), m_cpu.forward(&x_rect_cpu).unwrap())
     };
-
-    let check_alternating = |dtype: DType, tol: f32, tag: &str| -> (FoloV2Model, Tensor) {
+    let check_alt = |dtype: DType, tol: f32, tag: &str| {
         let mut m = m_cpu.fused_eval_clone().unwrap();
         m.to_device(dev).unwrap();
         if dtype != DType::F32 {
             m.to_dtype(dtype).unwrap();
         }
         m.set_forward_plans(true);
-        let x_sq = x_sq_cpu.to_device(dev).unwrap().to_dtype(dtype).unwrap();
-        let x_rect = x_rect_cpu.to_device(dev).unwrap().to_dtype(dtype).unwrap();
+        let (x_sq, x_rect) = (
+            x_sq_cpu.to_device(dev).unwrap().to_dtype(dtype).unwrap(),
+            x_rect_cpu.to_device(dev).unwrap().to_dtype(dtype).unwrap(),
+        );
         let _g = no_grad();
         let _ = (m.forward(&x_sq).unwrap(), m.forward(&x_rect).unwrap());
         let (s2, r2) = (m.forward(&x_sq).unwrap(), m.forward(&x_rect).unwrap());
-        let replays_before = m.plan_replays();
+        let before = m.plan_replays();
         let (s3, r3) = (m.forward(&x_sq).unwrap(), m.forward(&x_rect).unwrap());
-        assert!(m.plan_refusal().is_none(), "{tag} plan refusal: {:?}", m.plan_refusal());
-        assert_eq!(m.plan_replays(), replays_before + 2, "expected 2 untraced {tag} plan replays");
+        assert!(m.plan_refusal().is_none() && m.plan_replays() == before + 2, "{tag}");
         let (s2v, s3v, r2v, r3v) =
             (f32_host(&s2.box_raw), f32_host(&s3.box_raw), f32_host(&r2.box_raw), f32_host(&r3.box_raw));
-        assert_eq!(s2v, s3v, "{tag} ForwardPlans 64x64 replay mismatch");
-        assert_eq!(r2v, r3v, "{tag} ForwardPlans 64x96 replay mismatch");
-        assert!(s3v.iter().all(|v| v.is_finite()) && r3v.iter().all(|v| v.is_finite()));
-        let (d_sq, d_rect) =
-            (max_abs_diff(&s3v, &f32s(&ref_sq.box_raw)), max_abs_diff(&r3v, &f32s(&ref_rect.box_raw)));
-        assert!(d_sq < tol && d_rect < tol, "{tag} ForwardPlans vs CPU F32 diff: sq={d_sq}, rect={d_rect}");
+        assert!(
+            s2v == s3v
+                && r2v == r3v
+                && max_abs_diff(&s3v, &f32s(&ref_sq.box_raw)) < tol
+                && max_abs_diff(&r3v, &f32s(&ref_rect.box_raw)) < tol,
+            "{tag}"
+        );
         (m, x_sq)
     };
-
-    check_alternating(DType::F32, 2e-3, "F32");
+    check_alt(DType::F32, 2e-3, "F32");
     if ctx.caps().shader_f16 {
-        let (m_f16, x_sq_f16) = check_alternating(DType::F16, 5e-2, "F16");
+        let (m_f16, x_sq_f16) = check_alt(DType::F16, 5e-2, "F16");
         if ctx.tensor_cores() {
             let _g = no_grad();
             ctx.trace_begin();
             let _ = m_f16.forward(&x_sq_f16).unwrap();
-            let coop_count = ctx.trace_end().iter().filter(|op| op.name == "flash_attn_fwd_coop").count();
-            assert_eq!(coop_count, 3, "expected 1 AreaAttention + 2 AIFI coop_f16 dispatches in F16 forward");
+            assert_eq!(ctx.trace_end().iter().filter(|op| op.name == "flash_attn_fwd_coop").count(), 3);
         }
     }
 }

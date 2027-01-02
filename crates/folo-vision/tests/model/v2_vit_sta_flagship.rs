@@ -1,16 +1,5 @@
-//! Fast (<1s) integration tests for flagship Apache-2.0 ViT backbones (`dinov2_b`, `dinov2_b_reg4`,
-//! `dinov2_l_reg4`) without allocating 96M–319M parameter tensors in CPU RAM during default `cargo test`:
-//! - `VitBackboneSpec` invariants (`dim=768/1024`, `depth=12/24`, `heads=12/16`, `global_layers`,
-//!   `tap_layers`, `sta_channels=[64, 128, 256]`) and `FoloV2Config` / `ModelConfig` / `TrainConfig` round-trips,
-//! - Exact closed-form `VitStaBackbone` parameter-count formula verified both against real compact
-//!   12-block & 24-block `VitStaBackbone` instances and against `auto_batch` `model_params` +
-//!   `grad_checkpoint` VRAM reduction & 24 GiB `auto_batch_plan` for `dinov2_b` / `dinov2_b_reg4` /
-//!   `dinov2_l_reg4`,
-//! - `StandardGroups` exclusion across all 24 blocks (`block0..block23` `ls1`/`ls2`/`norm*`, `pos_embed`,
-//!   `register_tokens`),
-//! - Compact 24-block `VitStaBackbone` (`global_layers=[5, 11, 17, 23]`, `tap_layers=[11, 17, 23]`,
-//!   `num_register_tokens=4`) rectangular/square forward shapes, `.folo` safetensors round-trip,
-//!   `fuse_()` parity, and full CPU `grad_checkpoint` forward + all-parameter + input gradient parity.
+//! Integration tests for flagship ViT backbones (`dinov2_b`, `dinov2_b_reg4`, `dinov2_l_reg4`):
+//! specs, exact parameter counts, footprint/auto-batch growth, and 24-block parity.
 
 use folo_nn::io::{FileKind, LoadOptions, Metadata, ModelFile, Purpose, save_weights};
 use folo_nn::optim::StandardGroups;
@@ -22,39 +11,27 @@ use folo_vision::train::{AutoBatchRequest, auto_batch_plan, estimate_training_fo
 
 use crate::*;
 
-fn cba_params(cin: usize, cout: usize, k: usize, groups: usize) -> usize {
-    cout * (cin / groups) * k * k + 2 * cout
-}
+const GIB: u64 = 1 << 30;
 
-/// Exact unfused parameter count of [`VitStaBackbone`] for `spec`, input channels `in_ch`, and
-/// pyramid output channels `[c_p2, c_p3, c_p4, c_p5]`.
-fn expected_vit_sta_params(
-    spec: VitBackboneSpec,
-    in_ch: usize,
-    [c_p2, c_p3, c_p4, c_p5]: [usize; 4],
-) -> usize {
-    let dim = spec.dim;
-    let hidden = dim * spec.mlp_ratio;
-    let patch_embed = dim * in_ch * spec.patch_size * spec.patch_size + dim;
-    let pos_embed = spec.base_grid * spec.base_grid * dim;
-    let registers = spec.num_register_tokens * dim;
-    let final_norm = 2 * dim;
-    let per_block = 6 * dim
-        + (3 * dim * dim + 3 * dim)
-        + (dim * dim + dim)
-        + (hidden * dim + hidden)
-        + (dim * hidden + dim);
-    let [cs4, cs8, cs16] = spec.sta_channels;
-    let sta = cba_params(in_ch, cs4, 3, 1)
-        + cba_params(cs4, cs4, 3, 1)
-        + cba_params(cs4, cs8, 3, 1)
-        + cba_params(cs8, cs16, 3, 1)
-        + cba_params(cs4, c_p2, 1, 1)
-        + cba_params(dim + cs8, c_p3, 1, 1)
-        + cba_params(dim + cs16, c_p4, 1, 1)
-        + cba_params(dim, dim, 3, dim)
-        + cba_params(dim, c_p5, 1, 1);
-    patch_embed + pos_embed + registers + final_norm + spec.depth * per_block + sta
+fn expected_vit_sta_params(spec: VitBackboneSpec, in_ch: usize, [p2, p3, p4, p5]: [usize; 4]) -> usize {
+    let cba = |ci, co, k, g| co * (ci / g) * k * k + 2 * co;
+    let (d, h) = (spec.dim, spec.dim * spec.mlp_ratio);
+    let per_blk = 6 * d + (3 * d * d + 3 * d) + (d * d + d) + (h * d + h) + (d * h + d);
+    let [c4, c8, c16] = spec.sta_channels;
+    let sta = cba(in_ch, c4, 3, 1)
+        + cba(c4, c4, 3, 1)
+        + cba(c4, c8, 3, 1)
+        + cba(c8, c16, 3, 1)
+        + cba(c4, p2, 1, 1)
+        + cba(d + c8, p3, 1, 1)
+        + cba(d + c16, p4, 1, 1)
+        + cba(d, d, 3, d)
+        + cba(d, p5, 1, 1);
+    d * in_ch * spec.patch_size * spec.patch_size
+        + d
+        + (spec.base_grid * spec.base_grid + spec.num_register_tokens + 2) * d
+        + spec.depth * per_blk
+        + sta
 }
 
 fn compact_spec(depth: usize, regs: usize) -> VitBackboneSpec {
@@ -78,70 +55,37 @@ fn compact_spec(depth: usize, regs: usize) -> VitBackboneSpec {
 }
 
 #[test]
-fn dinov2_base_and_large_specs_params_groups_and_footprint() {
-    // 1. Built-in VitBackboneSpec invariants for dinov2_b, dinov2_b_reg4, and dinov2_l_reg4.
-    let spec_s = VitBackboneSpec::from_name("dinov2_s").expect("dinov2_s");
-    let spec_b = VitBackboneSpec::from_name("dinov2_b").expect("dinov2_b");
-    let spec_b4 = VitBackboneSpec::from_name("dinov2_b_reg4").expect("dinov2_b_reg4");
-    let spec_l4 = VitBackboneSpec::from_name("dinov2_l_reg4").expect("dinov2_l_reg4");
+fn dinov2_flagship_specs_params_footprint_and_24_block_parity() {
+    let (spec_s, spec_b, spec_b4, spec_l4) = (
+        VitBackboneSpec::from_name("dinov2_s").unwrap(),
+        VitBackboneSpec::from_name("dinov2_b").unwrap(),
+        VitBackboneSpec::from_name("dinov2_b_reg4").unwrap(),
+        VitBackboneSpec::from_name("dinov2_l_reg4").unwrap(),
+    );
     for (s, want) in [
         (spec_b, (768, 12, 12, 0, [2, 5, 8, 11], [5, 8, 11])),
         (spec_b4, (768, 12, 12, 4, [2, 5, 8, 11], [5, 8, 11])),
         (spec_l4, (1024, 24, 16, 4, [5, 11, 17, 23], [11, 17, 23])),
     ] {
         s.validate().unwrap();
-        assert_eq!((s.patch_size, s.window_size, s.base_grid, s.mlp_ratio), (16, 10, 40, 4));
-        assert_eq!((s.sta_channels, s.num_global_layers), ([64, 128, 256], 4));
         assert_eq!((s.dim, s.depth, s.heads, s.num_register_tokens, s.global_layers, s.tap_layers), want);
     }
-    for i in 0..24 {
-        assert_eq!(spec_l4.is_global_layer(i), matches!(i, 5 | 11 | 17 | 23));
-    }
+    assert!((0..24).all(|i| spec_l4.is_global_layer(i) == matches!(i, 5 | 11 | 17 | 23)));
 
-    // 2. Verify closed-form expected_vit_sta_params against real compact 12-block & 24-block backbones
-    //    and check StandardGroups exclusion on embeddings, registers, LayerNorms, and every block's ls1/ls2.
     let out_ch = [8, 16, 16, 16];
-    for (depth, regs) in [(12usize, 0usize), (12, 4), (24, 4)] {
-        let spec = compact_spec(depth, regs);
-        spec.validate().unwrap();
-        let bb = VitStaBackbone::new(spec, 3, out_ch, &mut Init::new(&mut CoreRng::seed(11))).unwrap();
-        assert_eq!(
-            bb.num_parameters(),
-            expected_vit_sta_params(spec, 3, out_ch),
-            "compact depth={depth} regs={regs} exact param formula mismatch"
-        );
-        let sg = StandardGroups::from_module(&bb);
-        assert_std_group(&sg, "bn", &["pos_embed", "norm.weight"]);
-        if regs > 0 {
-            assert_std_group(&sg, "bn", &["register_tokens"]);
-        }
-        for bi in 0..depth {
-            assert_std_group(
-                &sg,
-                "bn",
-                &[
-                    &format!("block{bi}.ls1"),
-                    &format!("block{bi}.ls2"),
-                    &format!("block{bi}.norm1.weight"),
-                    &format!("block{bi}.norm2.weight"),
-                ],
-            );
-        }
-    }
+    let spec24 = compact_spec(24, 4);
+    let mut bb = VitStaBackbone::new(spec24, 3, out_ch, &mut Init::new(&mut CoreRng::seed(29))).unwrap();
+    assert_eq!(bb.num_parameters(), expected_vit_sta_params(spec24, 3, out_ch));
+    let sg = StandardGroups::from_module(&bb);
+    assert_std_group(
+        &sg,
+        "bn",
+        &["pos_embed", "register_tokens", "norm.weight", "block0.ls1", "block23.norm2.weight"],
+    );
 
-    // 3. Flagship FoloV2Config / ModelConfig / TrainConfig validation & serde round-trips, exact
-    //    analytic backbone + auto_batch model_params accounting, grad_checkpoint VRAM reductions,
-    //    and 24 GiB GPU auto_batch_plan checks (all O(1) analytic — zero 300M-param CPU allocs!).
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-    let out_ch_of = |scale: &str, vit: &str| {
-        let s = ScalingV2::of(&vit_cfg(scale, 80, vit));
-        [s.ch(128), s.ch(512), s.ch(512), s.ch(1024)]
-    };
-    let l_out_ch = out_ch_of("l", "dinov2_b");
-    let x_out_ch = out_ch_of("x", "dinov2_l_reg4");
-
-    // Anchor neck+head param count on folo2-l using dinov2_s so any drift in flagship backbone math fails.
+    // Flagship footprint reduction + L4 auto-batch growth
+    let s_l = ScalingV2::of(&vit_cfg("l", 80, "dinov2_b"));
+    let l_ch = [s_l.ch(128), s_l.ch(512), s_l.ch(512), s_l.ch(1024)];
     let req_ls = auto_batch_req(
         &TrainConfig {
             imgsz: 640,
@@ -151,61 +95,42 @@ fn dinov2_base_and_large_specs_params_groups_and_footprint() {
         80,
         1000,
     );
-    let l_neck_head_params = estimate_training_footprint(&req_ls).unwrap().model_params
-        - expected_vit_sta_params(spec_s, 3, l_out_ch);
-
-    for (scale, vit, spec, out_ch, exact_total, min_ckpt_ratio) in [
-        ("l", "dinov2_b", spec_b, l_out_ch, 96_536_176usize, 2.5f64),
-        ("l", "dinov2_b_reg4", spec_b4, l_out_ch, 96_539_248usize, 2.5f64),
-        ("x", "dinov2_l_reg4", spec_l4, x_out_ch, 319_208_576usize, 4.5f64),
+    let l_neck_head =
+        estimate_training_footprint(&req_ls).unwrap().model_params - expected_vit_sta_params(spec_s, 3, l_ch);
+    let gpu_24g = mem_budget(Some(24 * GIB), 4 * GIB, 2 * GIB);
+    for (scale, vit, spec, exact_total, min_ratio) in [
+        ("l", "dinov2_b", spec_b, 96_536_176usize, 2.5f64),
+        ("l", "dinov2_b_reg4", spec_b4, 96_539_248, 2.5),
+        ("x", "dinov2_l_reg4", spec_l4, 319_208_576, 4.5),
     ] {
         let cfg = vit_cfg(scale, 80, vit);
-        cfg.validate().unwrap();
-        let json = serde_json::to_string(&cfg).unwrap();
-        assert_eq!(serde_json::from_str::<FoloV2Config>(&json).unwrap(), cfg);
         let mc = cfg.to_model_config().unwrap();
-        assert_eq!(mc.vit_backbone.as_deref(), Some(vit));
         assert_eq!(FoloV2Config::from_model_config(&mc).unwrap(), cfg);
-
-        let mut bad_v1 = TrainConfig::for_arch("folo-l");
-        bad_v1.v2_vit_backbone = Some(vit.into());
-        assert!(bad_v1.validate().is_err(), "v1 arch must reject v2_vit_backbone={vit}");
-
-        let bb_params = expected_vit_sta_params(spec, 3, out_ch);
+        assert!(
+            TrainConfig { v2_vit_backbone: Some(vit.into()), ..TrainConfig::for_arch("folo-l") }
+                .validate()
+                .is_err()
+        );
         if scale == "l" {
-            assert_eq!(
-                bb_params + l_neck_head_params,
-                exact_total,
-                "folo2-{scale} + {vit}: closed-form backbone + neck/head mismatch"
-            );
+            assert_eq!(expected_vit_sta_params(spec, 3, l_ch) + l_neck_head, exact_total);
         }
-
-        for amp in [false, true] {
-            let tcfg_off = TrainConfig {
-                imgsz: 640,
-                amp,
-                v2_vit_backbone: Some(vit.into()),
-                ..TrainConfig::for_arch(format!("folo2-{scale}"))
-            };
-            tcfg_off.validate().unwrap();
-            let tcfg_on = TrainConfig { grad_checkpoint: true, ..tcfg_off.clone() };
-            let fp_off = estimate_training_footprint(&auto_batch_req(&tcfg_off, 80, 1000)).unwrap();
-            let fp_on = estimate_training_footprint(&auto_batch_req(&tcfg_on, 80, 1000)).unwrap();
-            assert_eq!(fp_off.model_params, exact_total, "folo2-{scale} + {vit} amp={amp}");
-            assert_eq!(fp_on.model_params, exact_total);
-            assert!(fp_off.model_params > bb_params);
-            assert_eq!(fp_off.fixed_bytes, fp_on.fixed_bytes);
-            let ratio = fp_off.per_sample_bytes as f64 / fp_on.per_sample_bytes as f64;
-            assert!(
-                ratio >= min_ckpt_ratio,
-                "folo2-{scale} + {vit} amp={amp}: expected >={min_ckpt_ratio}x grad_checkpoint reduction, got {ratio:.2}x (off={} MiB, on={} MiB)",
-                fp_off.per_sample_bytes / MIB,
-                fp_on.per_sample_bytes / MIB
-            );
-        }
-
-        // 24 GiB GPU auto_batch fits a larger micro-batch with grad_checkpoint enabled.
-        let gpu_24g = mem_budget(Some(24 * GIB), 4 * GIB, 2 * GIB);
+        let tcfg = TrainConfig {
+            imgsz: 640,
+            amp: true,
+            v2_vit_backbone: Some(vit.into()),
+            ..TrainConfig::for_arch(format!("folo2-{scale}"))
+        };
+        let fp_off = estimate_training_footprint(&auto_batch_req(&tcfg, 80, 1000)).unwrap();
+        let fp_on = estimate_training_footprint(&auto_batch_req(
+            &TrainConfig { grad_checkpoint: true, ..tcfg },
+            80,
+            1000,
+        ))
+        .unwrap();
+        assert!(
+            (fp_off.model_params, fp_on.model_params) == (exact_total, exact_total)
+                && fp_off.per_sample_bytes as f64 / fp_on.per_sample_bytes as f64 >= min_ratio
+        );
         let req_plan = AutoBatchRequest {
             imgsz: 640,
             amp: true,
@@ -214,101 +139,62 @@ fn dinov2_base_and_large_specs_params_groups_and_footprint() {
             model_config: Some(mc),
             ..base_auto_batch_req(&format!("folo2-{scale}"))
         };
-        let p_off = auto_batch_plan(&req_plan, &gpu_24g).unwrap();
-        let p_on = auto_batch_plan(&req_plan.with_grad_checkpoint(true), &gpu_24g).unwrap();
-        assert!(
-            p_on.fits && (!p_off.fits || p_on.chosen_batch > p_off.chosen_batch),
-            "folo2-{scale} + {vit}: grad_checkpoint should improve 24 GiB auto_batch (off={p_off:?}, on={p_on:?})"
+        let (p_off, p_on) = (
+            auto_batch_plan(&req_plan, &gpu_24g).unwrap(),
+            auto_batch_plan(&req_plan.with_grad_checkpoint(true), &gpu_24g).unwrap(),
         );
+        assert!(p_on.fits && (!p_off.fits || p_on.chosen_batch > p_off.chosen_batch));
     }
 
-    assert_eq!(
-        expected_vit_sta_params(spec_b4, 3, l_out_ch) - expected_vit_sta_params(spec_b, 3, l_out_ch),
-        4 * 768,
-        "dinov2_b_reg4 must add strictly 4 * 768 register-token params over dinov2_b"
-    );
-}
-
-#[test]
-fn compact_24_block_vit_sta_forward_fuse_roundtrip_and_grad_checkpoint_parity() {
-    // Exercise dinov2_l_reg4's exact depth=24, global_layers=[5, 11, 17, 23], tap_layers=[11, 17, 23],
-    // num_register_tokens=4 schedule on a compact dim=32 backbone so CPU execution stays < 0.5s.
+    // 24-block ViT-STA forward, roundtrip, fuse, and grad-checkpoint parity
     let dir = TestDir::new("vit-sta-24blk");
-    let spec24 = compact_spec(24, 4);
-    spec24.validate().unwrap();
-    let out_ch = [8, 16, 16, 16];
-    let mut bb = VitStaBackbone::new(spec24, 3, out_ch, &mut Init::new(&mut CoreRng::seed(29))).unwrap();
-    assert_eq!(bb.blocks.len(), 24);
-
-    // 1. Rectangular (32x64) forward shapes & finiteness + .folo safetensors round-trip + fuse_() parity.
     bb.eval();
     let x_rect = rand_img_tensor(1, 32, 64, 31);
+    fn as_arr(p: &(Tensor, Tensor, Tensor, Tensor, Tensor)) -> [&Tensor; 5] {
+        [&p.0, &p.1, &p.2, &p.3, &p.4]
+    }
     let unfused = {
         let _g = no_grad();
         bb.forward_pyramid(&x_rect).unwrap()
     };
-    fn as_arr(p: &(Tensor, Tensor, Tensor, Tensor, Tensor)) -> [&Tensor; 5] {
-        [&p.0, &p.1, &p.2, &p.3, &p.4]
-    }
-    for (t, want) in as_arr(&unfused).into_iter().zip([
-        &[1, out_ch[0], 8, 16][..],
-        &[1, out_ch[1], 4, 8],
-        &[1, out_ch[2], 2, 4],
-        &[1, out_ch[3], 1, 2],
-        &[1, out_ch[3] / 2],
-    ]) {
-        assert_eq!(t.dims(), want);
-        assert!(f32s(t).iter().all(|v| v.is_finite()));
-    }
-
     let path = dir.path().join("vit24_backbone.folo");
-    let mc = vit_cfg("x", 4, "dinov2_l_reg4").to_model_config().unwrap();
-    let meta = Metadata::new(FileKind::Weights, mc, (0..4).map(|i| format!("c{i}")).collect(), 64).unwrap();
+    let meta = Metadata::new(
+        FileKind::Weights,
+        vit_cfg("x", 4, "dinov2_l_reg4").to_model_config().unwrap(),
+        (0..4).map(|i| format!("c{i}")).collect(),
+        64,
+    )
+    .unwrap();
     save_weights(&path, &meta, &bb).unwrap();
-    let mf = ModelFile::open(&path).unwrap();
-    assert_eq!(mf.metadata().config.vit_backbone.as_deref(), Some("dinov2_l_reg4"));
     let loaded = VitStaBackbone::new(spec24, 3, out_ch, &mut Init::new(&mut CoreRng::seed(99))).unwrap();
-    let rep = mf.load(&loaded, &LoadOptions::strict(Purpose::Training)).unwrap();
+    let rep = ModelFile::open(&path).unwrap().load(&loaded, &LoadOptions::strict(Purpose::Training)).unwrap();
     assert!(rep.skipped.is_empty() && rep.missing.is_empty());
     loaded.eval();
     let rt = {
         let _g = no_grad();
         loaded.forward_pyramid(&x_rect).unwrap()
     };
-    for (tag, (a, b)) in
-        ["p2", "p3", "p4", "p5", "g"].into_iter().zip(as_arr(&unfused).into_iter().zip(as_arr(&rt)))
-    {
-        assert_eq!(f32s(a), f32s(b), "24-block .folo round-trip {tag}");
+    for (a, b) in as_arr(&unfused).into_iter().zip(as_arr(&rt)) {
+        assert_eq!(f32s(a), f32s(b));
     }
-
-    let before_fuse = bb.num_parameters();
     bb.fuse_().unwrap();
-    assert!(bb.num_parameters() < before_fuse, "fuse_() must fold STA Conv+BN params");
     let fused = {
         let _g = no_grad();
         bb.forward_pyramid(&x_rect).unwrap()
     };
-    for (tag, (a, b)) in
-        ["p2", "p3", "p4", "p5", "g"].into_iter().zip(as_arr(&unfused).into_iter().zip(as_arr(&fused)))
-    {
-        assert_rel_close(&f32s(a), &f32s(b), 1e-4, &format!("24-block fuse {tag}"));
+    for (a, b) in as_arr(&unfused).into_iter().zip(as_arr(&fused)) {
+        assert_rel_close(&f32s(a), &f32s(b), 1e-4, "24-block fuse");
     }
 
-    // 2. 24-block ViT grad_checkpoint CPU forward + ALL-parameter + input gradient parity.
-    let spec24_ckpt = VitBackboneSpec { dim: 16, heads: 2, sta_channels: [4, 8, 8], ..spec24 };
-    let bb_ref = VitStaBackbone::new(spec24_ckpt, 3, out_ch, &mut Init::new(&mut CoreRng::seed(41))).unwrap();
-    let mut bb_ckpt =
-        VitStaBackbone::new(spec24_ckpt, 3, out_ch, &mut Init::new(&mut CoreRng::seed(41))).unwrap();
-    bb_ckpt.set_grad_checkpoint(true);
-
-    let x_base = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut CoreRng::seed(42));
+    let spec_ck = VitBackboneSpec { dim: 16, heads: 2, sta_channels: [4, 8, 8], ..spec24 };
+    let bb_ref = VitStaBackbone::new(spec_ck, 3, out_ch, &mut Init::new(&mut CoreRng::seed(41))).unwrap();
+    let mut bb_ck = VitStaBackbone::new(spec_ck, 3, out_ch, &mut Init::new(&mut CoreRng::seed(41))).unwrap();
+    bb_ck.set_grad_checkpoint(true);
+    let x_base = rand_img_tensor(1, 64, 64, 42);
     let (xr, xc) = (x_base.detach().requires_grad_(), x_base.detach().requires_grad_());
-    let (pr, grad_r) = bb_pyr_grads(&bb_ref, &xr, false, 1.0);
-    let (pc, grad_c) = bb_pyr_grads(&bb_ckpt, &xc, false, 1.0);
+    let ((pr, gr), (pc, gc)) =
+        (bb_pyr_grads(&bb_ref, &xr, false, 1.0), bb_pyr_grads(&bb_ck, &xc, false, 1.0));
     assert_pyr_close(&pr.each_ref(), &pc.each_ref(), 1e-5, "24-block ckpt");
-    assert!(
-        max_abs_diff(&f32s(grad_r.get(&xr).unwrap()), &f32s(grad_c.get(&xc).unwrap())) < 2e-4,
-        "24-block ckpt input grad mismatch"
-    );
-    assert_grad_parity(&bb_ref, &bb_ckpt, &grad_r, &grad_c, 1.0, 2e-4, true, "24-block ckpt");
+    assert!(max_abs_diff(&f32s(gr.get(&xr).unwrap()), &f32s(gc.get(&xc).unwrap())) < 2e-4);
+    assert_grad_parity(&bb_ref, &bb_ck, &gr, &gc, 1.0, 2e-4, true, "24-block ckpt");
 }

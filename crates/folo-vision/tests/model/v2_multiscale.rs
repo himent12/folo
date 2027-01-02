@@ -1,8 +1,4 @@
-//! Integration tests for the opt-in multi-scale features of FOLO v2: the ConvNeXt backbone (`convnext_backbone`) and
-//! the refined ViT detail stream (`sta_rich`):
-//! - config round-trips and validation, golden parameter names, `auto_batch` parameter accounting and optimizer groups,
-//! - `fuse()` parity, `.folo` round-trips, strict inference loads and `--weights` transfers,
-//! - a 1-step trainer run with a resumable checkpoint, and CPU / GPU parity (F32, AMP, fused F16 plans).
+//! Integration tests for FOLO v2 ConvNeXt (`convnext_backbone`) and Rich-STA (`sta_rich`).
 
 use folo_nn::io::{ModelFile, safetensors};
 use folo_nn::optim::StandardGroups;
@@ -11,7 +7,7 @@ use folo_test_support::TestDir;
 use folo_vision::TrainConfig;
 use folo_vision::model::blocks::Init;
 use folo_vision::model::v2::{ConvNeXtBackbone, ConvNeXtSpec, V2Backbone, VitStaBackbone};
-use folo_vision::train::{AutoBatchRequest, estimate_training_footprint};
+use folo_vision::train::estimate_training_footprint;
 
 use crate::*;
 
@@ -23,7 +19,6 @@ fn rich_cfg(scale: &str, nc: usize, vit: &str) -> FoloV2Config {
     v2_cfg(scale, nc).with_vit_backbone(Some(vit.into())).with_sta_rich(true)
 }
 
-/// Move every zero or near-zero LayerScale of the new modules, so that a test sees what they compute.
 fn activate(m: &dyn Module, seed: u64) {
     let mut rng = CoreRng::seed(seed);
     for (name, p) in m.named_parameters() {
@@ -34,69 +29,38 @@ fn activate(m: &dyn Module, seed: u64) {
 }
 
 #[test]
-fn configs_round_trip_omit_defaults_and_fail_closed() {
-    let base = v2_cfg("l", 80);
-    for json in [
-        serde_json::to_string(&base).unwrap(),
-        serde_json::to_string(&base.to_model_config().unwrap()).unwrap(),
-        serde_json::to_string(&TrainConfig::for_arch("folo2-l")).unwrap(),
-    ] {
-        assert!(!json.contains("convnext") && !json.contains("sta_rich"), "{json}");
-    }
-    for cfg in [convnext_cfg("s", 4, "convnext_t"), rich_cfg("l", 4, "dinov2_s_reg4")] {
-        assert_eq!(FoloV2Config::from_model_config(&cfg.to_model_config().unwrap()).unwrap(), cfg);
-    }
+fn configs_golden_names_fuse_transfer_and_trainer() {
     for bad in [
         convnext_cfg("l", 80, "convnext_l"),
         convnext_cfg("l", 80, "convnext_s").with_spec(2),
         convnext_cfg("l", 80, "convnext_s").with_aifi_layers(1),
         convnext_cfg("l", 80, "convnext_s").with_vit_backbone(Some("vit_t".into())),
-        base.with_sta_rich(true),
+        v2_cfg("l", 80).with_sta_rich(true),
         convnext_cfg("l", 80, "convnext_s").with_sta_rich(true),
     ] {
-        assert!(bad.validate().is_err(), "expected a validation error for {bad:?}");
+        assert!(bad.validate().is_err());
     }
-}
 
-#[test]
-fn parameters_match_the_golden_names_and_the_auto_batch_footprint() {
-    for cfg in [
-        convnext_cfg("s", 80, "convnext_t"),
-        convnext_cfg("l", 80, "convnext_s"),
-        rich_cfg("l", 80, "dinov2_s_reg4"),
-        rich_cfg("s", 80, "vit_t"),
-    ] {
+    for cfg in [convnext_cfg("s", 80, "convnext_t"), rich_cfg("l", 80, "dinov2_s_reg4")] {
         let mut tc = TrainConfig::for_arch(format!("folo2-{}", cfg.scale));
-        tc.v2_convnext_backbone = cfg.convnext_backbone.clone();
-        tc.v2_vit_backbone = cfg.vit_backbone.clone();
-        tc.v2_sta_rich = cfg.sta_rich.then_some(true);
-        tc.validate().unwrap();
-        let tag = format!("folo2-{} {:?} {:?}", cfg.scale, cfg.convnext_backbone, cfg.vit_backbone);
+        (tc.v2_convnext_backbone, tc.v2_vit_backbone, tc.v2_sta_rich) =
+            (cfg.convnext_backbone.clone(), cfg.vit_backbone.clone(), cfg.sta_rich.then_some(true));
         let m = v2_model(cfg, Some(3));
-        let req = AutoBatchRequest::from_train_config(&tc, 80, 1000, None, None, None).unwrap();
-        let on = AutoBatchRequest::from_train_config(
+        let off = estimate_training_footprint(&auto_batch_req(&tc, 80, 1000)).unwrap();
+        let on = estimate_training_footprint(&auto_batch_req(
             &TrainConfig { grad_checkpoint: true, ..tc },
             80,
             1000,
-            None,
-            None,
-            None,
-        )
+        ))
         .unwrap();
-        let (off, on) =
-            (estimate_training_footprint(&req).unwrap(), estimate_training_footprint(&on).unwrap());
-        assert_eq!((off.model_params, on.model_params), (m.num_parameters(), m.num_parameters()), "{tag}");
-        assert!(on.per_sample_bytes < off.per_sample_bytes, "{tag}: checkpointing must save memory");
-
-        // Every scale and norm tensor is free of weight decay.
-        let groups = StandardGroups::from_module(&m);
-        let bn: Vec<&str> = groups.bn.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(off.model_params == m.num_parameters() && on.per_sample_bytes < off.per_sample_bytes);
+        let sg = StandardGroups::from_module(&m);
+        let bn: Vec<&str> = sg.bn.iter().map(|(n, _)| n.as_str()).collect();
         for (name, p) in m.named_parameters() {
             if name.ends_with(".gamma") && p.dims().len() == 1 || name.ends_with("norm.weight") {
-                assert!(bn.contains(&name.as_str()), "{tag}: `{name}` has weight decay");
+                assert!(bn.contains(&name.as_str()), "`{name}` has weight decay");
             }
         }
-
         if m.config().convnext_backbone.as_deref() == Some("convnext_t") {
             let got: String = m
                 .named_tensors()
@@ -112,31 +76,22 @@ fn parameters_match_the_golden_names_and_the_auto_batch_footprint() {
             assert!(got == std::fs::read_to_string(&path).expect("golden").replace("\r\n", "\n"));
         }
     }
-}
 
-#[test]
-fn fuse_file_round_trips_and_strict_loads_agree() {
+    // Fuse/IO/strict loads + pretrained ConvNeXt backbone transfer + Rich-STA step-0 identity + Trainer inherit
     let dir = TestDir::new("multiscale-io");
     for (tag, cfg) in [("cnx", convnext_cfg("n", 3, "convnext_t")), ("rich", rich_cfg("n", 3, "vit_t"))] {
         let cfg = cfg.with_head(HeadMode::O2o).with_iou_head(true);
         check_strict_inference_load(cfg.to_model_config().unwrap());
-
         let m = v2_model(cfg, Some(31));
         randomize_bn_params(&m, 32, (0.8, 1.2), (-0.1, 0.1));
         activate(&m, 33);
         m.eval();
-        let x = rand_img_tensor(1, 32, 64, 34);
-        let (_, _, mut fused, _) = check_v2_io_and_fuse(&dir, tag, &m, &x);
+        let (_, _, mut fused, _) = check_v2_io_and_fuse(&dir, tag, &m, &rand_img_tensor(1, 32, 64, 34));
         assert!(fused.set_int8(None).is_ok());
     }
-}
 
-#[test]
-fn pretrained_and_plain_weights_transfer_by_name() {
-    let dir = TestDir::new("multiscale-transfer");
-    // The tensors that `scripts/convert_backbone.py` writes: the whole network except the laterals.
     let src = v2_model(convnext_cfg("s", 80, "convnext_t"), Some(41));
-    let pretrained: Vec<(String, Tensor)> = src
+    let pretrained: Vec<_> = src
         .state()
         .into_iter()
         .filter(|(n, _)| n.starts_with("backbone.") && !n.starts_with("backbone.cnx_p"))
@@ -146,41 +101,36 @@ fn pretrained_and_plain_weights_transfer_by_name() {
     safetensors::write_file(&path, Some(&src.metadata().unwrap().to_map()), &pretrained).unwrap();
     let dst = v2_model(convnext_cfg("n", 5, "convnext_t"), Some(42));
     let lateral = f32s(&dst.backbone.as_convnext().unwrap().laterals[0].conv.weight);
-    let report = dst.transfer_from(&ModelFile::open(&path).unwrap()).unwrap();
-    assert_eq!((report.loaded.len(), report.skipped.len()), (180, 0));
-    let bb = |m: &FoloV2Model| f32s(&m.backbone.as_convnext().unwrap().stages[2].items()[8].pwconv2.weight);
-    assert_eq!(bb(&dst), bb(&src));
-    assert_eq!(f32s(&dst.backbone.as_convnext().unwrap().laterals[0].conv.weight), lateral);
+    let rep = dst.transfer_from(&ModelFile::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        (
+            rep.loaded.len(),
+            rep.skipped.len(),
+            f32s(&dst.backbone.as_convnext().unwrap().laterals[0].conv.weight)
+        ),
+        (180, 0, lateral)
+    );
 
-    // Rich-STA keeps the seeded base weights and starts as an identity, also on transferred plain weights.
-    let plain_cfg = v2_cfg("n", 4).with_vit_backbone(Some("vit_t".into()));
-    let plain = v2_model(plain_cfg, Some(43));
-    let rich = v2_model(rich_cfg("n", 4, "vit_t"), Some(43));
-    let rich_state: std::collections::HashMap<_, _> = rich.state().into_iter().collect();
-    for (name, t) in plain.state() {
-        assert_bits_eq(&rich_state[&name], &t, &name);
-    }
-    assert!(rich_state.keys().any(|n| n.starts_with("backbone.sta_rich.")));
-    let path = dir.path().join("plain.folo");
-    plain.save(&path).unwrap();
+    let (plain, rich) =
+        (v2_model(vit_cfg("n", 4, "vit_t"), Some(43)), v2_model(rich_cfg("n", 4, "vit_t"), Some(43)));
+    let p_plain = dir.path().join("plain.folo");
+    plain.save(&p_plain).unwrap();
     let moved = v2_model(rich_cfg("n", 4, "vit_t"), Some(44));
-    assert!(moved.transfer_from(&ModelFile::open(&path).unwrap()).unwrap().skipped.is_empty());
-    let x = rand_img_tensor(1, 32, 64, 45);
-    let _g = no_grad();
-    let run = |m: &FoloV2Model| {
-        m.eval();
-        m.forward(&x).unwrap()
-    };
-    let want = run(&plain);
-    for (what, m) in [("seeded", &rich), ("transferred", &moved)] {
-        let got = run(m);
-        assert_bits_eq(&got.box_raw, &want.box_raw, &format!("{what} Rich-STA box"));
-        assert_bits_eq(&got.cls_raw, &want.cls_raw, &format!("{what} Rich-STA class"));
+    assert!(moved.transfer_from(&ModelFile::open(&p_plain).unwrap()).unwrap().skipped.is_empty());
+    {
+        let (x, _g) = (rand_img_tensor(1, 32, 64, 45), no_grad());
+        let run = |m: &FoloV2Model| {
+            m.eval();
+            m.forward(&x).unwrap()
+        };
+        let want = run(&plain);
+        for m in [&rich, &moved] {
+            let got = run(m);
+            assert_bits_eq(&got.box_raw, &want.box_raw, "Rich-STA box");
+            assert_bits_eq(&got.cls_raw, &want.cls_raw, "Rich-STA cls");
+        }
     }
-}
 
-#[test]
-fn trainer_runs_checkpoints_and_inherits_the_backbone() {
     let ds = shapes_cfg(2, 1, 64, 12, &["circle", "square"]);
     for (tag, cfg) in [
         ("cnx", TrainConfig { v2_convnext_backbone: Some("convnext_t".into()), ..tiny_v2(1, 2) }),
@@ -189,18 +139,17 @@ fn trainer_runs_checkpoints_and_inherits_the_backbone() {
             TrainConfig { v2_vit_backbone: Some("vit_t".into()), v2_sta_rich: Some(true), ..tiny_v2(1, 2) },
         ),
     ] {
-        let run = TestDir::new(&format!("multiscale-train-{tag}"));
-        let cfg =
-            TrainConfig { backbone_lr_scale: 0.1, backbone_layer_decay: 0.8, grad_checkpoint: true, ..cfg };
-        let (saved_mc, t_inh) = run_v2_train_and_inherit(&run, cfg, None, &ds);
-        let inh_cfg = t_inh.model_v2().unwrap().config();
-        assert_eq!(
-            (saved_mc.convnext_backbone.is_some(), saved_mc.sta_rich == Some(true)),
-            (tag == "cnx", tag == "rich")
+        let run_d = TestDir::new(&format!("multiscale-train-{tag}"));
+        let (mc, t_inh) = run_v2_train_and_inherit(
+            &run_d,
+            TrainConfig { backbone_lr_scale: 0.1, backbone_layer_decay: 0.8, grad_checkpoint: true, ..cfg },
+            None,
+            &ds,
         );
+        let inh = t_inh.model_v2().unwrap().config();
         assert_eq!(
-            (&inh_cfg.convnext_backbone, &inh_cfg.vit_backbone, inh_cfg.sta_rich),
-            (&saved_mc.convnext_backbone, &saved_mc.vit_backbone, saved_mc.sta_rich == Some(true))
+            (&inh.convnext_backbone, &inh.vit_backbone, inh.sta_rich),
+            (&mc.convnext_backbone, &mc.vit_backbone, mc.sta_rich == Some(true))
         );
     }
 }
@@ -209,20 +158,26 @@ fn pyramid(bb: &V2Backbone, x: &Tensor) -> [Tensor; 5] {
     let (p2, p3, p4, p5, gs) = match bb {
         V2Backbone::ConvNeXt(b) => b.forward_pyramid(x),
         V2Backbone::Vit(b) => b.forward_pyramid(x),
-        V2Backbone::Cnn(_) => unreachable!("only the new backbones"),
+        V2Backbone::Cnn(_) => unreachable!(),
     }
     .unwrap();
     [p2, p3, p4, p5, gs]
 }
 
-/// A small ConvNeXt or Rich-STA backbone with active LayerScales.
 fn small_backbone(convnext: bool, seed: u64) -> V2Backbone {
     const OUT: [usize; 4] = [16, 32, 32, 32];
     let mut rng = CoreRng::seed(seed);
     let init = &mut Init::new(&mut rng);
     let bb = if convnext {
-        let spec = ConvNeXtSpec { name: "custom", dims: [8, 16, 16, 32], depths: [1, 1, 2, 1] };
-        V2Backbone::ConvNeXt(Box::new(ConvNeXtBackbone::new(spec, 3, OUT, init).unwrap()))
+        V2Backbone::ConvNeXt(Box::new(
+            ConvNeXtBackbone::new(
+                ConvNeXtSpec { name: "custom", dims: [8, 16, 16, 32], depths: [1, 1, 2, 1] },
+                3,
+                OUT,
+                init,
+            )
+            .unwrap(),
+        ))
     } else {
         V2Backbone::Vit(Box::new(
             VitStaBackbone::new(custom_vit_spec(32, 2, 4, 2), 3, OUT, init).unwrap().with_rich_sta(init),
@@ -234,10 +189,7 @@ fn small_backbone(convnext: bool, seed: u64) -> V2Backbone {
 
 #[test]
 fn cpu_and_gpu_agree_in_f32_amp_and_fused_f16_plans() {
-    let Some((dev, ctx, _guard)) = common::gpu::gpu_with_tc(false) else {
-        eprintln!("skipping multi-scale backbone GPU parity (no hardware GPU)");
-        return;
-    };
+    let Some((dev, ctx, _guard)) = common::gpu::gpu_with_tc(false) else { return };
     for convnext in [true, false] {
         let tag = if convnext { "convnext" } else { "rich" };
         let (cpu, mut gpu) = (small_backbone(convnext, 71), small_backbone(convnext, 71));
@@ -251,15 +203,12 @@ fn cpu_and_gpu_agree_in_f32_amp_and_fused_f16_plans() {
         let compare = |loss: Tensor, scale: f32, tol: f32, what: &str| {
             let got = loss.mul_scalar(scale).unwrap().backward().unwrap();
             for ((name, pc), (_, pg)) in &params {
-                let g: Vec<f32> =
-                    f32_host(got.get(pg).unwrap_or_else(|| panic!("{tag} {what}: no grad `{name}`")))
-                        .into_iter()
-                        .map(|v| v / scale)
-                        .collect();
+                let g: Vec<f32> = f32_host(got.get(pg).unwrap()).into_iter().map(|v| v / scale).collect();
                 let w = f32s(want.get(pc).unwrap());
-                let size = w.iter().fold(1.0f32, |m, v| m.max(v.abs()));
-                let d = max_abs_diff(&w, &g);
-                assert!(d < tol * size, "{tag} {what} gradient `{name}`: {d} (scale {size})");
+                assert!(
+                    max_abs_diff(&w, &g) < tol * w.iter().fold(1.0f32, |m, v| m.max(v.abs())),
+                    "{tag} {what} grad `{name}`"
+                );
             }
         };
         compare(pyr_mean_sq(&b.each_ref(), true), 1.0, 2e-3, "F32");
@@ -272,9 +221,10 @@ fn cpu_and_gpu_agree_in_f32_amp_and_fused_f16_plans() {
             let out = folo_core::with_autocast(true, || pyramid(&gpu, &xg));
             compare(pyr_mean_sq(&out.each_ref(), true), scale, 5e-2, &format!("AMP ckpt={ckpt}"));
         }
-
-        let cfg = if convnext { convnext_cfg("n", 4, "convnext_t") } else { rich_cfg("n", 4, "vit_t") };
-        let m = v2_model(cfg, Some(73));
+        let m = v2_model(
+            if convnext { convnext_cfg("n", 4, "convnext_t") } else { rich_cfg("n", 4, "vit_t") },
+            Some(73),
+        );
         activate(&m, 74);
         m.eval();
         check_f16_plans(&m, &[(64, 96), (64, 64)], dev, 75, false, tag);

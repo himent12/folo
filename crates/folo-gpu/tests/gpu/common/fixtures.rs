@@ -106,13 +106,11 @@ pub(crate) fn check_conv_amp_scaler(
     tag: &str,
 ) {
     let xrs: Vec<_> = xs_c.iter().map(|t| rounded_leaf(t, DType::F16)).collect();
-    let xrp: Vec<_> = xrs.iter().collect();
     let (wr, br) = (rounded_leaf(w_c, DType::F16), rounded_leaf(b_c, DType::F16));
-    let gr_ref = ref_fn(&xrp, &wr, &br).backward_with(&quant_f16(go_c)).unwrap();
+    let gr_ref = ref_fn(&xrs.iter().collect::<Vec<_>>(), &wr, &br).backward_with(&quant_f16(go_c)).unwrap();
     let xgs: Vec<_> = xs_c.iter().map(|t| leaf(t, tc.dev_tc, DType::F32)).collect();
-    let xgp: Vec<_> = xgs.iter().collect();
     let (wg, bg, scale) = (leaf(w_c, tc.dev_tc, DType::F32), leaf(b_c, tc.dev_tc, DType::F32), 65536.0f32);
-    let y_amp = with_autocast(true, || gpu_fn(&xgp, &wg, &bg));
+    let y_amp = with_autocast(true, || gpu_fn(&xgs.iter().collect::<Vec<_>>(), &wg, &bg));
     assert_eq!(y_amp.dtype(), DType::F16);
     let g_amp =
         y_amp.backward_with(&to_dev(&go_c.mul_scalar(scale).unwrap(), tc.dev_tc, DType::F16)).unwrap();
@@ -134,8 +132,13 @@ pub(crate) fn check_conv_nan(
     let y_ref = ref_fn(xs_c, w_c);
     for (name, dev, dt, _, tol) in tc.parity_targets(1e-3, 4e-2) {
         let xs_g: Vec<_> = xs_c.iter().map(|t| to_dev(t, dev, dt)).collect();
-        let yg = gpu_fn(&xs_g, &to_dev(w_c, dev, dt));
-        assert_nan_pattern_matches(&yg, &y_ref, tol, tol, &format!("{tag} {name}"));
+        assert_nan_pattern_matches(
+            &gpu_fn(&xs_g, &to_dev(w_c, dev, dt)),
+            &y_ref,
+            tol,
+            tol,
+            &format!("{tag} {name}"),
+        );
     }
 }
 
@@ -208,7 +211,7 @@ pub(crate) fn sigmoid_cpu(x: f32) -> f32 {
     }
 }
 
-pub(crate) fn fuse_cls_iou_cpu(p_cls: f32, p_iou: f32, alpha: f32) -> f32 {
+fn fuse_cls_iou_cpu(p_cls: f32, p_iou: f32, alpha: f32) -> f32 {
     if alpha == 0.0 {
         return p_cls;
     }
@@ -264,22 +267,20 @@ pub(crate) fn expected_detect_winners(
     (conf, alpha): (f32, f32),
 ) -> Vec<(u32, u32, f32)> {
     let use_iou = iou_ref.is_some() && alpha > 0.0;
-    let mut out = Vec::new();
-    for an in 0..a {
-        let p_iou = if use_iou { sigmoid_cpu(iou_ref.unwrap()[img * a + an]) } else { 1.0 };
-        let (mut bc, mut bs) = (0u32, f32::NEG_INFINITY);
-        for c in 0..nc {
-            let p = sigmoid_cpu(cls_ref[(img * nc + c) * a + an]);
-            let sc = if use_iou { fuse_cls_iou_cpu(p, p_iou, alpha) } else { p };
-            if c == 0 || sc > bs {
-                (bc, bs) = (c as u32, sc);
+    (0..a)
+        .filter_map(|an| {
+            let p_iou = if use_iou { sigmoid_cpu(iou_ref.unwrap()[img * a + an]) } else { 1.0 };
+            let (mut bc, mut bs) = (0u32, f32::NEG_INFINITY);
+            for c in 0..nc {
+                let p = sigmoid_cpu(cls_ref[(img * nc + c) * a + an]);
+                let sc = if use_iou { fuse_cls_iou_cpu(p, p_iou, alpha) } else { p };
+                if c == 0 || sc > bs {
+                    (bc, bs) = (c as u32, sc);
+                }
             }
-        }
-        if bs.partial_cmp(&conf) == Some(Ordering::Greater) {
-            out.push((an as u32, bc, bs));
-        }
-    }
-    out
+            (bs.partial_cmp(&conf) == Some(Ordering::Greater)).then_some((an as u32, bc, bs))
+        })
+        .collect()
 }
 
 pub(crate) type SitePartOwned = (Tensor, Tensor, Tensor, usize, f32, usize);
@@ -321,17 +322,12 @@ pub(crate) fn gather_site_levels(
     (parts, iou_sites)
 }
 
-pub(crate) fn peaked_qkv_vecs(
-    nq: usize,
-    nkv: usize,
-    hd: usize,
-    go_val: f32,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+pub(crate) fn peaked_qkv_vecs(nq: usize, nkv: usize, hd: usize, go_val: f32) -> [Vec<f32>; 4] {
     let (mut q, mut go, mut k, mut v) =
         (vec![0.0f32; nq * hd], vec![0.0f32; nq * hd], vec![0.0f32; nkv * hd], vec![0.0f32; nkv * hd]);
     (0..nq).for_each(|i| (q[i * hd], go[i * hd]) = (1.0, go_val));
     (1..nkv).for_each(|j| (k[j * hd], v[j * hd]) = (-20.0, 1000.0));
-    (q, k, v, go)
+    [q, k, v, go]
 }
 
 pub(crate) fn flash_params(

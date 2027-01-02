@@ -1,5 +1,4 @@
-//! Consolidated model integration test binary: FOLO v1 (`folo-*`), FOLO v2-Iso (`folo2-*`),
-//! end-to-end `folo2` training/export/prediction, ONNX export, and NMS-free `o2o` head.
+//! Consolidated model integration test binary: FOLO v1, FOLO v2-Iso, e2e, ONNX, and O2O.
 
 mod class_transfer;
 #[path = "../common/mod.rs"]
@@ -29,24 +28,27 @@ pub(crate) use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 pub(crate) use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 pub(crate) use folo_vision::nms::NmsConfig;
 
+/// Build a default FOLO v1 detector for `scale` and `nc` classes.
 pub(crate) fn v1_model(scale: &str, nc: usize) -> FoloModel {
     FoloModel::new(ModelConfig::new(scale, nc).unwrap()).unwrap()
 }
 
+/// Build a FOLO v1 [`ModelConfig`] with an explicit head mode string (`"o2m"` / `"o2o"`).
 pub(crate) fn v1_head_cfg(scale: &str, nc: usize, head: &str) -> ModelConfig {
-    let mut c = ModelConfig::new(scale, nc).unwrap();
-    c.head = head.into();
-    c
+    ModelConfig { head: head.into(), ..ModelConfig::new(scale, nc).unwrap() }
 }
 
+/// Build a default [`FoloV2Config`] for `scale` and `nc` classes.
 pub(crate) fn v2_cfg(scale: &str, nc: usize) -> FoloV2Config {
     FoloV2Config::new(scale, nc).unwrap()
 }
 
+/// Build a [`FoloV2Config`] configured with a named ViT-STA backbone.
 pub(crate) fn vit_cfg(scale: &str, nc: usize, vit: &str) -> FoloV2Config {
     v2_cfg(scale, nc).with_vit_backbone(Some(vit.into()))
 }
 
+/// Build a compact 2-block custom `VitBackboneSpec` for fast unit/GPU parity tests.
 pub(crate) fn custom_vit_spec(
     dim: usize,
     window_size: usize,
@@ -70,6 +72,7 @@ pub(crate) fn custom_vit_spec(
     }
 }
 
+/// Build a weight-matched `(cpu, gpu)` pair of `VitStaBackbone`s on `dev`.
 pub(crate) fn vit_bb_pair(
     spec: folo_vision::model::v2::VitBackboneSpec,
     out_ch: [usize; 4],
@@ -84,12 +87,12 @@ pub(crate) fn vit_bb_pair(
     (cpu, gpu)
 }
 
-/// Mean-squared surrogate loss over a v2 head's box and class logits.
+/// Sum mean-squared `box_raw` and `cls_raw` outputs into a scalar loss for gradient parity tests.
 pub(crate) fn v2_loss(o: &folo_vision::model::v2::HeadOutputV2, cast_f32: bool) -> Tensor {
     pyr_mean_sq(&[&o.box_raw, &o.cls_raw], cast_f32)
 }
 
-/// Build an [`folo_vision::train::AutoBatchRequest`] from `cfg` with no optional teacher/VFM overrides.
+/// Convert a [`folo_vision::TrainConfig`] into an [`folo_vision::train::AutoBatchRequest`] for `nc` classes and `n` images.
 pub(crate) fn auto_batch_req(
     cfg: &folo_vision::TrainConfig,
     nc: usize,
@@ -98,7 +101,7 @@ pub(crate) fn auto_batch_req(
     folo_vision::train::AutoBatchRequest::from_train_config(cfg, nc, n, None, None, None).unwrap()
 }
 
-/// Run `bb.forward_pyramid(x)` (optionally under AMP) and return its 5 pyramid tensors plus backward grads.
+/// Run `VitStaBackbone::forward_pyramid` (optionally under AMP + loss scaling) and return outputs and backward grads.
 pub(crate) fn bb_pyr_grads(
     bb: &folo_vision::model::v2::VitStaBackbone,
     x: &Tensor,
@@ -113,8 +116,7 @@ pub(crate) fn bb_pyr_grads(
     ([p2, p3, p4, p5, gs], loss.backward().unwrap())
 }
 
-/// Check forward, optional input-gradient, and parameter-gradient parity between a reference and
-/// gradient-checkpointed [`FoloV2Model`].
+/// Verify forward, input-grad, and parameter-grad parity between uncheckpointed `m_ref` and checkpointed `m_ckpt`.
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 pub(crate) fn check_v2_ckpt_parity(
@@ -128,16 +130,15 @@ pub(crate) fn check_v2_ckpt_parity(
     backbone_only: bool,
     tag: &str,
 ) {
-    let strict_cpu_f32 = !amp && x_base.device().is_cpu();
-    let to_f32 = |t: &Tensor| if strict_cpu_f32 { f32s(t) } else { f32_host(t) };
+    let to_f32 = |t: &Tensor| if !amp && x_base.device().is_cpu() { f32s(t) } else { f32_host(t) };
     let scale = if amp { folo_nn::GradScaler::new().scale() as f32 } else { 1.0 };
     let (xr, xc) = (x_base.detach().requires_grad_(), x_base.detach().requires_grad_());
     let fwd = |m: &FoloV2Model, x: &Tensor| {
         if amp { folo_core::with_autocast(true, || m.forward(x)) } else { m.forward(x) }.unwrap()
     };
     let (or, oc) = (fwd(m_ref, &xr), fwd(m_ckpt, &xc));
-    assert!(max_abs_diff(&to_f32(&or.box_raw), &to_f32(&oc.box_raw)) < fwd_tol, "{tag} box_raw diff");
-    assert!(max_abs_diff(&to_f32(&or.cls_raw), &to_f32(&oc.cls_raw)) < fwd_tol, "{tag} cls_raw diff");
+    assert!(max_abs_diff(&to_f32(&or.box_raw), &to_f32(&oc.box_raw)) < fwd_tol, "{tag} box diff");
+    assert!(max_abs_diff(&to_f32(&or.cls_raw), &to_f32(&oc.cls_raw)) < fwd_tol, "{tag} cls diff");
     let bwd = |o: &folo_vision::model::v2::HeadOutputV2| {
         let l = v2_loss(o, amp);
         if scale == 1.0 { l } else { l.mul_scalar(scale).unwrap() }.backward().unwrap()
@@ -148,16 +149,14 @@ pub(crate) fn check_v2_ckpt_parity(
             let v = to_f32(t);
             if scale == 1.0 { v } else { v.into_iter().map(|x| x / scale).collect() }
         };
-        let d = max_abs_diff(&read(gr.get(&xr).unwrap()), &read(gc.get(&xc).unwrap()));
-        assert!(d < tol, "{tag} dx grad diff={d}");
+        assert!(max_abs_diff(&read(gr.get(&xr).unwrap()), &read(gc.get(&xc).unwrap())) < tol, "{tag} dx");
     }
-    if backbone_only {
-        assert_grad_parity(&m_ref.backbone, &m_ckpt.backbone, &gr, &gc, scale, grad_tol, true, tag);
-    } else {
-        assert_grad_parity(m_ref, m_ckpt, &gr, &gc, scale, grad_tol, true, tag);
-    }
+    let (a, b): (&dyn Module, &dyn Module) =
+        if backbone_only { (&m_ref.backbone, &m_ckpt.backbone) } else { (m_ref, m_ckpt) };
+    assert_grad_parity(a, b, &gr, &gc, scale, grad_tol, true, tag);
 }
 
+/// Verify `F16` `ForwardPlans` capture, replay determinism, and parity against `m_ref` across `shapes`.
 #[track_caller]
 pub(crate) fn check_f16_plans(
     m_ref: &FoloV2Model,
@@ -186,27 +185,22 @@ pub(crate) fn check_f16_plans(
         };
         let x_f16 = x_g.to_dtype(DType::F16).unwrap();
         let before = m_f16.plan_replays();
-        let (r0, r1, r2) =
-            (m_f16.forward(&x_f16).unwrap(), m_f16.forward(&x_f16).unwrap(), m_f16.forward(&x_f16).unwrap());
-        assert!(
-            m_f16.plan_replays() > before,
-            "{tag} {h}x{w} ForwardPlans refused: {:?}",
-            m_f16.plan_refusal()
-        );
+        let runs = [0, 1, 2].map(|_| m_f16.forward(&x_f16).unwrap());
+        assert!(m_f16.plan_replays() > before, "{tag} {h}x{w} refused: {:?}", m_f16.plan_refusal());
         let (ref_box, r0_box, r0_cls) =
-            (f32_host(&ref_out.box_raw), f32_host(&r0.box_raw), f32_host(&r0.cls_raw));
-        for (i, (r, rtag)) in [(&r0, "r0"), (&r1, "r1"), (&r2, "r2")].into_iter().enumerate() {
+            (f32_host(&ref_out.box_raw), f32_host(&runs[0].box_raw), f32_host(&runs[0].cls_raw));
+        for (i, r) in runs.iter().enumerate() {
             let (b, c) = (f32_host(&r.box_raw), f32_host(&r.cls_raw));
-            let d = max_abs_diff(&ref_box, &b);
-            assert!(d < 5e-2, "{tag} {h}x{w} {rtag} f16 vs ref box diff={d}");
+            assert!(max_abs_diff(&ref_box, &b) < 5e-2, "{tag} {h}x{w} r{i} f16 vs ref");
             if i > 0 {
-                assert_slice_bits_eq(&r0_box, &b, &format!("{tag} {h}x{w} {rtag} f16 plan box"));
-                assert_slice_bits_eq(&r0_cls, &c, &format!("{tag} {h}x{w} {rtag} f16 plan cls"));
+                assert_slice_bits_eq(&r0_box, &b, &format!("{tag} {h}x{w} r{i} box"));
+                assert_slice_bits_eq(&r0_cls, &c, &format!("{tag} {h}x{w} r{i} cls"));
             }
         }
     }
 }
 
+/// Sum the mean-squared values across a slice of pyramid feature tensors.
 pub(crate) fn pyr_mean_sq(tensors: &[&Tensor], cast_f32: bool) -> Tensor {
     tensors
         .iter()
@@ -215,6 +209,7 @@ pub(crate) fn pyr_mean_sq(tensors: &[&Tensor], cast_f32: bool) -> Tensor {
         .unwrap()
 }
 
+/// Copy all named tensors verbatim from `src` into `dst`, asserting matching tensor names.
 pub(crate) fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) {
     for (s, d) in src.named_tensors().into_iter().zip(dst.named_tensors()) {
         assert_eq!(s.name, d.name);
@@ -222,14 +217,15 @@ pub(crate) fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) {
     }
 }
 
+/// Assert all five pyramid outputs `(p2, p3, p4, p5, gs)` agree within `tol`.
 #[track_caller]
 pub(crate) fn assert_pyr_close(a: &[&Tensor; 5], b: &[&Tensor; 5], tol: f32, tag: &str) {
     for (lvl, (x, y)) in ["p2", "p3", "p4", "p5", "gs"].into_iter().zip(a.iter().zip(b)) {
-        let d = max_abs_diff(&f32_host(x), &f32_host(y));
-        assert!(d < tol, "{tag} {lvl} diff={d}");
+        assert!(max_abs_diff(&f32_host(x), &f32_host(y)) < tol, "{tag} {lvl}");
     }
 }
 
+/// Assert matching parameter gradients between `m_ref` and `m_cmp` after dividing by loss `scale`.
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 pub(crate) fn assert_grad_parity(
@@ -250,18 +246,15 @@ pub(crate) fn assert_grad_parity(
         match (g_ref.get(&pr), g_cmp.get(&pc)) {
             (Some(gr), Some(gc)) => {
                 let (dr, dc) = (read(gr), read(gc));
-                assert!(dc.iter().all(|v| v.is_finite()), "{tag} non-finite grad `{name}`");
-                let d = max_abs_diff(&dr, &dc);
-                assert!(d < tol, "{tag} grad diff `{name}`: {d}");
+                assert!(dc.iter().all(|v| v.is_finite()) && max_abs_diff(&dr, &dc) < tol, "{tag} `{name}`");
             }
             (None, None) if !require_all => {}
-            (a, b) => {
-                panic!("{tag} grad presence mismatch `{name}`: ref={} cmp={}", a.is_some(), b.is_some())
-            }
+            (a, b) => panic!("{tag} grad mismatch `{name}`: ref={} cmp={}", a.is_some(), b.is_some()),
         }
     }
 }
 
+/// Zero out class-branch output biases on both O2M and O2O heads of `m`.
 pub(crate) fn zero_v2_cls_bias(m: &FoloV2Model) {
     let zero = |b: &Option<Tensor>| {
         if let Some(b) = b {
@@ -272,24 +265,28 @@ pub(crate) fn zero_v2_cls_bias(m: &FoloV2Model) {
     m.head.o2o_cls.iter().flatten().for_each(|l| zero(&l.cls_branch.out.bias));
 }
 
+/// Assert every parameter name in `names` belongs exclusively to `StandardGroups::{target}`.
 #[track_caller]
 pub(crate) fn assert_std_group(sg: &folo_nn::optim::StandardGroups, target: &str, names: &[&str]) {
     for &want in names {
-        let (in_bn, in_bias, in_decay) = (
+        let (b, bi, d) = (
             sg.bn.iter().any(|(n, _)| n == want),
             sg.bias.iter().any(|(n, _)| n == want),
             sg.decay.iter().any(|(n, _)| n == want),
         );
-        let ok = match target {
-            "bn" => in_bn && !in_decay && !in_bias,
-            "bias" => in_bias && !in_decay && !in_bn,
-            "decay" => in_decay && !in_bn && !in_bias,
-            _ => unreachable!(),
-        };
-        assert!(ok, "expected `{want}` in StandardGroups::{target}");
+        assert!(
+            match target {
+                "bn" => b && !d && !bi,
+                "bias" => bi && !d && !b,
+                "decay" => d && !b && !bi,
+                _ => unreachable!(),
+            },
+            "expected `{want}` in StandardGroups::{target}"
+        );
     }
 }
 
+/// Build a [`FoloV2Model`] with optional deterministic RNG seeding.
 pub(crate) fn v2_model(cfg: FoloV2Config, seed: Option<u64>) -> FoloV2Model {
     match seed {
         Some(s) => FoloV2Model::with_rng(cfg, &mut CoreRng::seed(s)).unwrap(),
@@ -297,20 +294,24 @@ pub(crate) fn v2_model(cfg: FoloV2Config, seed: Option<u64>) -> FoloV2Model {
     }
 }
 
+/// Build and immediately fuse a [`FoloV2Model`].
 pub(crate) fn v2_fused(cfg: FoloV2Config) -> FoloV2Model {
     let mut m = v2_model(cfg, None);
     m.fuse().unwrap();
     m
 }
 
+/// Compute `mean(t * t)`.
 pub(crate) fn mean_sq(t: &Tensor) -> Tensor {
     t.square().unwrap().mean_all().unwrap()
 }
 
+/// Cast `t` to `F32` and compute `mean(t * t)`.
 pub(crate) fn mean_sq_f32(t: &Tensor) -> Tensor {
     mean_sq(&t.to_dtype(DType::F32).unwrap())
 }
 
+/// Draw a uniform random tensor in `[-lim, lim)`.
 pub(crate) fn unif(rng: &mut CoreRng, dims: impl Into<folo_core::Shape>, lim: f32) -> Tensor {
     Tensor::rand_uniform(dims, -lim, lim, rng)
 }
@@ -375,7 +376,7 @@ pub(crate) fn run_v2_both_heads(
     let _g = no_grad();
     let run = |mode| {
         let head = m.forward_head(x, mode).unwrap();
-        assert_eq!(head.iou_raw.is_some(), m.config().iou_head, "{mode:?}: unexpected IoU output");
+        assert_eq!(head.iou_raw.is_some(), m.config().iou_head);
         head
     };
     (run(HeadMode::O2m), run(HeadMode::O2o))
@@ -391,11 +392,11 @@ pub(crate) fn assert_v2_heads_close(
 ) {
     for (mode, lhs, rhs) in [("o2m", &a.0, &b.0), ("o2o", &a.1, &b.1)] {
         let check = |field, x, y| {
-            let (xv, yv, label) = (f32_host(x), f32_host(y), format!("{tag} {mode}.{field}"));
+            let (xv, yv, lbl) = (f32_host(x), f32_host(y), format!("{tag} {mode}.{field}"));
             if tol == 0.0 {
-                assert_slice_bits_eq(&xv, &yv, &label);
+                assert_slice_bits_eq(&xv, &yv, &lbl);
             } else {
-                assert_rel_close(&xv, &yv, tol, &label);
+                assert_rel_close(&xv, &yv, tol, &lbl);
             }
         };
         check("box", &lhs.box_raw, &rhs.box_raw);
@@ -403,7 +404,7 @@ pub(crate) fn assert_v2_heads_close(
         match (&lhs.iou_raw, &rhs.iou_raw) {
             (Some(x), Some(y)) => check("iou", x, y),
             (None, None) => {}
-            _ => panic!("{tag} {mode}: IoU head presence changed"),
+            _ => panic!("{tag} {mode}: IoU head mismatch"),
         }
     }
 }
@@ -419,18 +420,17 @@ pub(crate) fn check_v2_int8_fake_quant_parity(
 ) -> folo_vision::model::quant::Calibration {
     use folo_vision::model::quant::{FakeQuant, Method, calibrate_v2};
     let cal = calibrate_v2(m, || imgs.iter().cloned().map(Ok), Method::MinMax).unwrap();
-    let fq_feats = {
+    let fq = {
         let _g = no_grad();
         FakeQuant::new(&cal).features_v2(m, x).unwrap()
     };
     m.set_int8(Some(cal.clone())).unwrap();
-    let int8_feats = {
+    let q = {
         let _g = no_grad();
         m.forward_features(x).unwrap()
     };
-    for (lvl, (a, b)) in fq_feats.iter().zip(&int8_feats).enumerate() {
-        let d = max_abs_diff(&f32s(a), &f32s(b));
-        assert!(d < tol, "{tag} level {lvl} diff={d}");
+    for (lvl, (a, b)) in fq.iter().zip(&q).enumerate() {
+        assert!(max_abs_diff(&f32s(a), &f32s(b)) < tol, "{tag} level {lvl}");
     }
     cal
 }
@@ -463,9 +463,9 @@ pub(crate) fn check_v2_io_and_fuse(
     assert!(rep.skipped.is_empty() && rep.missing.is_empty() && reloaded.config() == m.config(), "{tag}");
     reloaded.eval();
     assert_v2_heads_close(&h0, &run_v2_both_heads(&reloaded, x), 0.0, &format!("{tag} reload"));
-    let opened_unfused = FoloV2Model::open(&unfused_path).unwrap();
-    assert_eq!(opened_unfused.config(), m.config(), "{tag} open unfused config");
-    assert_v2_heads_close(&h0, &run_v2_both_heads(&opened_unfused, x), 0.0, &format!("{tag} open unfused"));
+    let opened = FoloV2Model::open(&unfused_path).unwrap();
+    assert_eq!(opened.config(), m.config(), "{tag}");
+    assert_v2_heads_close(&h0, &run_v2_both_heads(&opened, x), 0.0, &format!("{tag} open"));
 
     let fused = m.fused_eval_clone().unwrap();
     let h1 = run_v2_both_heads(&fused, x);
@@ -498,13 +498,15 @@ pub(crate) fn run_v2_train_and_inherit(
     assert_eq!((trainer.run().unwrap().status, trainer.epochs_completed()), (RunStatus::Completed, 1));
     let last = dir.path().join("weights/last.folo");
     let saved_mc = ModelFile::open(&last).unwrap().metadata().config.clone();
-    let opened = FoloV2Model::open(&last).unwrap();
-    assert_eq!(opened.config(), &FoloV2Config::from_model_config(&saved_mc).unwrap());
+    assert_eq!(
+        FoloV2Model::open(&last).unwrap().config(),
+        &FoloV2Config::from_model_config(&saved_mc).unwrap()
+    );
     let opts = TrainOptions { weights: Some(inherit_from.unwrap_or(last)), ..Default::default() };
-    let t_inh = Trainer::new(tiny_v2(1, 2), synth_train_data(ds), opts).unwrap();
-    (saved_mc, t_inh)
+    (saved_mc, Trainer::new(tiny_v2(1, 2), synth_train_data(ds), opts).unwrap())
 }
 
+/// Save `legacy`, transfer weights into a fresh `target_cfg` model, and assert step-0 eval outputs match.
 #[track_caller]
 pub(crate) fn check_v2_step0_transfer(
     dir: &folo_test_support::TestDir,
@@ -515,11 +517,10 @@ pub(crate) fn check_v2_step0_transfer(
     x: &Tensor,
     tag: &str,
 ) {
-    use folo_nn::io::ModelFile;
     let path = dir.path().join(file_name);
     legacy.save(&path).unwrap();
     let tr = v2_model(target_cfg, Some(seed));
-    assert!(!tr.transfer_from(&ModelFile::open(&path).unwrap()).unwrap().loaded.is_empty());
+    assert!(!tr.transfer_from(&folo_nn::io::ModelFile::open(&path).unwrap()).unwrap().loaded.is_empty());
     tr.eval();
     let (o_leg, o_tr) = {
         let _g = no_grad();
@@ -533,11 +534,10 @@ fn assert_same_state(actual: &dyn Module, expected: &dyn Module) {
     let (actual, expected) = (actual.named_tensors(), expected.named_tensors());
     assert_eq!(actual.len(), expected.len());
     for (a, b) in actual.iter().zip(&expected) {
-        assert_eq!((&a.name, a.kind), (&b.name, b.kind));
         let (x, y) = (&a.tensor, &b.tensor);
         assert_eq!(
-            (x.dims(), x.dtype(), x.requires_grad()),
-            (y.dims(), y.dtype(), y.requires_grad()),
+            (&a.name, a.kind, x.dims(), x.dtype(), x.requires_grad()),
+            (&b.name, b.kind, y.dims(), y.dtype(), y.requires_grad()),
             "{}",
             a.name
         );
@@ -553,12 +553,10 @@ fn check_strict_inference_load(config: ModelConfig) {
     use folo_core::Device;
     use folo_nn::io::{LoadOptions, ModelFile, Purpose, Source, safetensors, write_weights};
     use folo_vision::Detector;
-
-    let _guard = no_grad();
+    let _g = no_grad();
     let mut source = Detector::from_model_config(&config, &mut CoreRng::seed(392)).unwrap();
     randomize_bn_params(&source, 393, (0.8, 1.2), (-0.1, 0.1));
     let x = rand_img_tensor(1, 64, 96, 394);
-
     for (fused, dtype) in [(false, DType::F32), (true, DType::F32), (true, DType::F16)] {
         let mut reference = Detector::new(&config).unwrap();
         let mut bytes = Vec::new();
@@ -568,7 +566,6 @@ fn check_strict_inference_load(config: ModelConfig) {
             write_weights(&mut bytes, &source.metadata().unwrap(), &source).unwrap();
             reference.fuse().unwrap();
         } else {
-            // Distinct live and EMA weights make namespace selection observable.
             let mut tensors: Vec<_> =
                 reference.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
             tensors.extend(source.named_tensors().into_iter().map(|t| (format!("ema.{}", t.name), t.tensor)));
@@ -589,72 +586,54 @@ fn check_strict_inference_load(config: ModelConfig) {
         assert_same_state(&loaded, &reference);
         let (a, b) = (loaded.forward(&x).unwrap(), reference.forward(&x).unwrap());
         assert_bits_eq(&a.head.box_raw, &b.head.box_raw, "box");
-        assert_bits_eq(&a.head.cls_raw, &b.head.cls_raw, "class");
+        assert_bits_eq(&a.head.cls_raw, &b.head.cls_raw, "cls");
         if let Some(iou) = b.iou_raw {
             assert_bits_eq(&a.iou_raw.unwrap(), &iou, "IoU");
         }
         if fused {
-            let native = Detector::from_file_for_inference(&file, Device::Cpu, dtype).unwrap();
-            assert_same_state(&native, &source);
+            assert_same_state(
+                &Detector::from_file_for_inference(&file, Device::Cpu, dtype).unwrap(),
+                &source,
+            );
         }
     }
 }
 
 #[test]
-fn folo_strict_inference_matches_seeded_load() {
-    let mut cfg = v1_head_cfg("n", 3, "o2o");
-    cfg.compact_box = true;
-    check_strict_inference_load(cfg);
-}
-
-#[test]
-fn folo2_strict_inference_matches_seeded_load() {
-    let cfg = v2_cfg("n", 3)
-        .with_head(HeadMode::O2o)
-        .with_iou_head(true)
-        .with_mhc_neck(true)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_spatial_pe(true)
-        .with_area_attn(true)
-        .with_aifi_layers(1);
-    check_strict_inference_load(cfg.to_model_config().unwrap());
-}
-
-#[test]
-fn folo2_legacy_strict_inference_matches_seeded_load() {
-    check_strict_inference_load(v2_cfg("n", 3).with_spec(2).to_model_config().unwrap());
-}
-
-#[test]
-fn folo2_strict_inference_requires_both_fused_rep_tensors() {
+fn strict_inference_matches_seeded_load_and_rejects_missing_fused_weights() {
     use folo_nn::io::{ModelFile, Purpose, safetensors};
+    let mut v1_cfg = v1_head_cfg("n", 3, "o2o");
+    v1_cfg.compact_box = true;
+    let frontier =
+        frontier_cfg("n", 3, 1).with_head(HeadMode::O2o).with_iou_head(true).to_model_config().unwrap();
+    for cfg in [v1_cfg, frontier, v2_cfg("n", 3).with_spec(2).to_model_config().unwrap()] {
+        check_strict_inference_load(cfg);
+    }
 
     let model = v2_fused(v2_cfg("n", 3));
     let meta = model.metadata().unwrap().to_map();
     for suffix in ["weight", "bias"] {
         let missing = format!("backbone.stage2.rep0.conv.{suffix}");
         let mut tensors = model.state();
-        tensors.retain(|(name, _)| name != &missing);
+        tensors.retain(|(n, _)| n != &missing);
         let mut bytes = Vec::new();
         safetensors::write(&mut bytes, Some(&meta), &tensors).unwrap();
         let file = ModelFile::from_bytes(bytes).unwrap();
-        assert!(matches!(FoloV2Model::from_file(&file, Purpose::Inference),
-            Err(folo_nn::Error::Load(msg)) if msg.contains(&missing)));
+        assert!(matches!(
+            FoloV2Model::from_file(&file, Purpose::Inference),
+            Err(folo_nn::Error::Load(msg)) if msg.contains(&missing)
+        ));
     }
-}
 
-#[test]
-fn strict_inference_rejects_an_unfilled_fused_weight() {
-    use folo_nn::io::{ModelFile, Purpose, safetensors};
-
-    let mut model = v1_model("n", 3);
-    model.fuse().unwrap();
-    let mut tensors = model.state();
+    let mut v1 = v1_model("n", 3);
+    v1.fuse().unwrap();
+    let mut tensors = v1.state();
     let (missing, _) = tensors.pop().unwrap();
     let mut bytes = Vec::new();
-    safetensors::write(&mut bytes, Some(&model.metadata().unwrap().to_map()), &tensors).unwrap();
+    safetensors::write(&mut bytes, Some(&v1.metadata().unwrap().to_map()), &tensors).unwrap();
     let file = ModelFile::from_bytes(bytes).unwrap();
-    assert!(matches!(FoloModel::from_file(&file, Purpose::Inference),
-        Err(folo_nn::Error::Load(msg)) if msg.contains(&missing)));
+    assert!(matches!(
+        FoloModel::from_file(&file, Purpose::Inference),
+        Err(folo_nn::Error::Load(msg)) if msg.contains(&missing)
+    ));
 }

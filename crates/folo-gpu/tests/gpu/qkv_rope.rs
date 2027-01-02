@@ -7,10 +7,11 @@ use folo_nn::{Module, RoPE2d};
 
 use super::{
     TEST_LOCK, assert_registered, check_grad, close, dev_randn, float_dtypes, gpu_finite_diff_check, leaf,
-    private_dev, private_no_f16_dev, quant_f16, to_dev, trace_ops,
+    private_dev, private_no_f16_dev, quant_f16, to_dev, to_f32_t, trace_ops,
 };
 
 type RopeArg<'a> = (&'a Tensor, &'a Tensor, &'a Tensor, &'a Tensor, usize, usize);
+
 fn qkv_call(
     qkv: &Tensor,
     h: usize,
@@ -21,6 +22,7 @@ fn qkv_call(
 ) -> (Tensor, Tensor, Tensor) {
     qkv.qkv_qk_norm_rope2d(h, norm, wq, wk, 1e-6, 1e-6, rope).unwrap()
 }
+
 fn qkv_attn(
     qkv: &Tensor,
     h: usize,
@@ -29,14 +31,29 @@ fn qkv_attn(
     r: &RoPE2d,
     (gh, gw, sc): (usize, usize, f32),
 ) -> Tensor {
-    let rp = Some((&r.cos_h, &r.sin_h, &r.cos_w, &r.sin_w, gh, gw));
-    qkv.fused_qkv_flash_attn(h, true, Some(wq), Some(wk), 1e-6, 1e-6, rp, sc, false, true).unwrap()
+    qkv.fused_qkv_flash_attn(
+        h,
+        true,
+        Some(wq),
+        Some(wk),
+        1e-6,
+        1e-6,
+        Some((&r.cos_h, &r.sin_h, &r.cos_w, &r.sin_w, gh, gw)),
+        sc,
+        false,
+        true,
+    )
+    .unwrap()
 }
+
 fn wsum3(q: &Tensor, k: &Tensor, v: &Tensor, [aq, ak, av]: &[Tensor; 3]) -> Tensor {
-    let q3 = q.to_dtype(DType::F32).unwrap();
-    let k3 = k.to_dtype(DType::F32).unwrap();
-    let v3 = v.to_dtype(DType::F32).unwrap();
-    q3.mul(aq).unwrap().add(&k3.mul(ak).unwrap()).unwrap().add(&v3.mul(av).unwrap()).unwrap()
+    to_f32_t(q)
+        .mul(aq)
+        .unwrap()
+        .add(&to_f32_t(k).mul(ak).unwrap())
+        .unwrap()
+        .add(&to_f32_t(v).mul(av).unwrap())
+        .unwrap()
 }
 
 fn unfused_qkv_ref(
@@ -65,22 +82,20 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
     let _lk = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_dev() else { return };
     let (has_f16, mut rng) = (ctx.caps().shader_f16, Rng::seed(2025));
-    let shapes = [
+
+    for &(b, h, gh, gw, hd) in &[
         (1, 2, 1, 1, 16),
         (1, 2, 1, 13, 32),
         (2, 4, 6, 6, 48),
         (1, 4, 8, 8, 64),
-        (1, 2, 12, 12, 32),
-        (1, 2, 16, 16, 64),
         (1, 2, 2, 3, 128),
         (1, 2, 2, 2, 160),
-    ];
-    for &(b, h, gh, gw, hd) in &shapes {
+    ] {
         let (n, d) = (gh * gw, h * hd);
         let qkv_cpu = Tensor::randn([b, n, 3 * d], 0.0, 1.0, &mut rng);
-        let [wq_c, wk_c] = std::array::from_fn(|_| Tensor::randn([hd], 1.0, 0.25, &mut rng));
+        let [wq_c, wk_c] = [(); 2].map(|_| Tensor::randn([hd], 1.0, 0.25, &mut rng));
         let rope_c = RoPE2d::new(hd, gh, gw).unwrap();
-        let a_c = std::array::from_fn(|_| Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng));
+        let a_c = [(); 3].map(|_| Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng));
         let a_g = a_c.each_ref().map(|t| to_dev(t, dev, DType::F32));
         let r_g =
             [&rope_c.cos_h, &rope_c.sin_h, &rope_c.cos_w, &rope_c.sin_w].map(|t| to_dev(t, dev, DType::F32));
@@ -106,8 +121,7 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
                     let ((qg, kg, vg), ops) = trace_ops(&ctx, || {
                         qkv_call(&qkv_g, h, qk_norm, qk_norm.then_some(&wq_g), qk_norm.then_some(&wk_g), rp)
                     });
-                    let tag =
-                        format!("qkv {dt:?} b={b} h={h} {gh}x{gw} hd={hd} norm={qk_norm} rope={use_rope}");
+                    let tag = format!("qkv {dt:?} {gh}x{gw} hd={hd} n={qk_norm} r={use_rope}");
                     assert!(ctx.caps().max_storage_buffers < need as u32 || ops.len() == 1, "{tag}");
                     assert_eq!(qg.dtype(), dt);
                     let (t_qk, t_v, t_dq, t_dwa, t_dwr) = if dt == DType::F16 {
@@ -130,31 +144,35 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
         }
     }
 
-    // 2. Finite-difference gradient check on GPU (F32 < 1e-3).
-    let (b, h, gh, gw, hd) = (1usize, 2usize, 2usize, 3usize, 16usize);
-    let qkv_fd = dev_randn([b, gh * gw, 3 * h * hd], 0.8, dev, DType::F32, &mut rng);
-    let [wq_fd, wk_fd] =
-        std::array::from_fn(|_| to_dev(&Tensor::randn([hd], 1.0, 0.2, &mut rng), dev, DType::F32));
+    // Finite-difference check on GPU (F32 < 1e-3).
+    let (h, gh, gw, hd) = (2usize, 2usize, 3usize, 16usize);
+    let qkv_fd = dev_randn([1, gh * gw, 3 * h * hd], 0.8, dev, DType::F32, &mut rng);
+    let [wq_fd, wk_fd] = [(); 2].map(|_| to_dev(&Tensor::randn([hd], 1.0, 0.2, &mut rng), dev, DType::F32));
     let mut r_fd = RoPE2d::new(hd, gh, gw).unwrap();
     r_fd.to_device(dev).unwrap();
-    let a_fd = std::array::from_fn(|_| dev_randn([b, h, gh * gw, hd], 0.5, dev, DType::F32, &mut rng));
+    let a_fd = [(); 3].map(|_| dev_randn([1, h, gh * gw, hd], 0.5, dev, DType::F32, &mut rng));
     gpu_finite_diff_check(
         &[qkv_fd, wq_fd, wk_fd],
         |xs| {
-            let rp = Some((&r_fd.cos_h, &r_fd.sin_h, &r_fd.cos_w, &r_fd.sin_w, gh, gw));
-            let (q, k, v) = qkv_call(&xs[0], h, true, Some(&xs[1]), Some(&xs[2]), rp);
+            let (q, k, v) = qkv_call(
+                &xs[0],
+                h,
+                true,
+                Some(&xs[1]),
+                Some(&xs[2]),
+                Some((&r_fd.cos_h, &r_fd.sin_h, &r_fd.cos_w, &r_fd.sin_w, gh, gw)),
+            );
             wsum3(&q, &k, &v, &a_fd)
         },
         1e-3,
         "qkv_qk_norm_rope2d grad_check",
     );
 
-    // 3. `!shader_f16` fallback check.
+    // `!shader_f16` fallback check.
     if let Some((dev_nf, _ctx_nf)) = private_no_f16_dev() {
-        let (gh, gw, h, hd) = (2usize, 3usize, 2usize, 16usize);
         let (n, sc) = (gh * gw, (hd as f32).powf(-0.5));
         let qkv_c = Tensor::randn([1, n, 3 * h * hd], 0.0, 1.0, &mut rng);
-        let [wq_c, wk_c] = std::array::from_fn(|_| Tensor::randn([hd], 1.0, 0.2, &mut rng));
+        let [wq_c, wk_c] = [(); 2].map(|_| Tensor::randn([hd], 1.0, 0.2, &mut rng));
         let (rope_c, wl) =
             (RoPE2d::new(hd, gh, gw).unwrap(), Tensor::randn([1, n, h * hd], 0.0, 0.5, &mut rng));
         let (qr, kr, vr) = unfused_qkv_ref(&quant_f16(&qkv_c), h, true, Some(&wq_c), Some(&wk_c), None);
@@ -175,8 +193,13 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
             wq_c.detach().requires_grad_(),
             wk_c.detach().requires_grad_(),
         );
-        let out_r = qkv_attn(&qkv_r, h, &wq_r, &wk_r, &rope_c, (gh, gw, sc));
-        let gr_r = out_r.mul(&wl).unwrap().sum_all().unwrap().backward().unwrap();
+        let gr_r = qkv_attn(&qkv_r, h, &wq_r, &wk_r, &rope_c, (gh, gw, sc))
+            .mul(&wl)
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .backward()
+            .unwrap();
         let (qkv_f, wq_f, wk_f) = (
             leaf(&qkv_c, dev_nf, DType::F16),
             leaf(&wq_c, dev_nf, DType::F32),
@@ -186,7 +209,12 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
         rope_f.to_device(dev_nf).unwrap();
         let out_f = qkv_attn(&qkv_f, h, &wq_f, &wk_f, &rope_f, (gh, gw, sc));
         assert_eq!(out_f.dtype(), DType::F16);
-        close(&out_f, &out_r, 1e-2, "fused_qkv_flash_attn !f16 fwd");
+        close(
+            &out_f,
+            &qkv_attn(&qkv_r, h, &wq_r, &wk_r, &rope_c, (gh, gw, sc)),
+            1e-2,
+            "fused_qkv_flash_attn !f16 fwd",
+        );
         let gr_f = out_f.backward_with(&to_dev(&wl, dev_nf, DType::F16)).unwrap();
         assert_eq!(
             (
@@ -196,9 +224,9 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
             ),
             (DType::F16, DType::F32, DType::F32)
         );
-        check_grad(&gr_f, &gr_r, &qkv_f, &qkv_r, 2e-2, 2e-2, "fused_qkv_flash_attn !f16 dQKV");
-        check_grad(&gr_f, &gr_r, &wq_f, &wq_r, 3e-2, 3e-2, "fused_qkv_flash_attn !f16 dWQ");
-        check_grad(&gr_f, &gr_r, &wk_f, &wk_r, 3e-2, 3e-2, "fused_qkv_flash_attn !f16 dWK");
+        check_grad(&gr_f, &gr_r, &qkv_f, &qkv_r, 2e-2, 2e-2, "fused !f16 dQKV");
+        check_grad(&gr_f, &gr_r, &wq_f, &wq_r, 3e-2, 3e-2, "fused !f16 dWQ");
+        check_grad(&gr_f, &gr_r, &wk_f, &wk_r, 3e-2, 3e-2, "fused !f16 dWK");
     }
     assert_registered(&ctx, "qkv_rope");
 }

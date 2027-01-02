@@ -1,4 +1,4 @@
-//! Deterministic analytic/mock tests and hardware-guarded live GPU tests for GPU auto-batch probing.
+//! Analytic/mock and hardware-guarded live GPU tests for GPU auto-batch probing.
 
 use crate::common::{
     base_auto_batch_req, cpu_tiny_train_cfg, gpu_dev, gpu_lock, mem_budget, shapes_cfg, synth_train_data,
@@ -24,15 +24,6 @@ const GIB: u64 = 1 << 30;
 fn tiny_data() -> TrainData {
     synth_train_data(&shapes_cfg(2, 2, 64, 7, &["circle", "square"]))
 }
-fn auto_train_cfg(device: &str) -> TrainConfig {
-    TrainConfig {
-        nbs: 4,
-        device: device.into(),
-        auto_batch: true,
-        auto_batch_target: 0.80,
-        ..cpu_tiny_train_cfg(1)
-    }
-}
 fn req_with(arch: &str, f: impl FnOnce(&mut AutoBatchRequest)) -> AutoBatchRequest {
     let mut r = base_auto_batch_req(arch);
     f(&mut r);
@@ -43,17 +34,15 @@ fn req_with(arch: &str, f: impl FnOnce(&mut AutoBatchRequest)) -> AutoBatchReque
 fn analytic_footprint_auto_batch_plans_limits_and_validation() {
     use BatchLimitFactor as L;
 
-    // Param count matches FoloModel across all scales & heads
     for scale in ["n", "s", "m", "l", "x"] {
         for (head, nc) in [(HeadMode::O2m, 80), (HeadMode::O2o, 4)] {
             let mut mconf = ModelConfig::new(scale, nc).unwrap();
             mconf.head = head.as_str().into();
-            let model = FoloModel::new(mconf).unwrap();
             let fp = estimate_training_footprint(&req_with(&format!("folo-{scale}"), |r| {
                 (r.num_classes, r.head) = (nc, head)
             }))
             .unwrap();
-            assert_eq!(fp.model_params, model.num_parameters(), "folo-{scale} {head:?}");
+            assert_eq!(fp.model_params, FoloModel::new(mconf).unwrap().num_parameters());
             assert!(
                 fp.fixed_bytes > (fp.model_params as u64) * 4
                     && fp.per_sample_bytes >= fp.max_single_tensor_per_sample
@@ -61,7 +50,6 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
         }
     }
 
-    // Monotonicity with AMP, EMA, optimizer, O2O, and teacher
     let fp = |f: fn(&mut AutoBatchRequest)| estimate_training_footprint(&req_with("folo-s", f)).unwrap();
     let f32_fp = fp(|_| {});
     assert!(fp(|r| r.amp = true).per_sample_bytes < f32_fp.per_sample_bytes);
@@ -76,11 +64,7 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
     });
     assert!(d_o2o.fixed_bytes > d_o2m.fixed_bytes && d_o2m.per_sample_bytes > f32_fp.per_sample_bytes);
 
-    // CWD distillation adds adapter fixed bytes and pyramid/F32 working memory, and propagates from TrainConfig.
-    let mut teacher = req_with("folo2-n", |r| {
-        r.teacher_arch = Some("folo2-l".into());
-        r.amp = true;
-    });
+    let mut teacher = req_with("folo2-n", |r| (r.teacher_arch, r.amp) = (Some("folo2-l".into()), true));
     let no_cwd = estimate_training_footprint(&teacher).unwrap();
     teacher.distill_cwd = true;
     let with_cwd = estimate_training_footprint(&teacher).unwrap();
@@ -89,15 +73,19 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
             && with_cwd.per_sample_bytes > no_cwd.per_sample_bytes
             && with_cwd.max_single_tensor_per_sample >= no_cwd.max_single_tensor_per_sample
     );
-    for (gain, expected) in [(1.0, true), (0.0, false)] {
-        let distill = DistillConfig { cwd_gain: gain, ..DistillConfig::new("t.folo") };
-        let cfg = TrainConfig { distill: Some(distill), ..TrainConfig::for_arch("folo2-n") };
-        let req =
-            AutoBatchRequest::from_train_config(&cfg, 80, 1000, Some("folo2-l".into()), None, None).unwrap();
-        assert_eq!(req.distill_cwd, expected, "cwd_gain={gain}");
+    for (gain, want) in [(1.0, true), (0.0, false)] {
+        let cfg = TrainConfig {
+            distill: Some(DistillConfig { cwd_gain: gain, ..DistillConfig::new("t.folo") }),
+            ..TrainConfig::for_arch("folo2-n")
+        };
+        assert_eq!(
+            AutoBatchRequest::from_train_config(&cfg, 80, 1000, Some("folo2-l".into()), None, None)
+                .unwrap()
+                .distill_cwd,
+            want
+        );
     }
 
-    // Standalone VFM P5/P4/P3/rel distillation add adapter fixed bytes & working memory without a teacher.
     let vfm = |p5, p4, p3, rel| {
         estimate_training_footprint(&req_with("folo2-l", |r| {
             (r.amp, r.distill_vfm_channels, r.distill_vfm_p4_channels) = (true, p5, p4);
@@ -105,35 +93,35 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
         }))
         .unwrap()
     };
-    let (no_vfm, with_vfm, with_vfm_p4, with_vfm_dual) = (
+    let (no_vfm, p5, p4, dual, p3, rel) = (
         vfm(None, None, None, None),
         vfm(Some(384), None, None, None),
         vfm(None, Some(384), None, None),
         vfm(Some(384), Some(384), None, None),
+        vfm(None, None, Some(384), None),
+        vfm(None, None, None, Some(384)),
     );
-    assert!(with_vfm.fixed_bytes > no_vfm.fixed_bytes && with_vfm.per_sample_bytes > no_vfm.per_sample_bytes);
+    assert!(p5.fixed_bytes > no_vfm.fixed_bytes && p5.per_sample_bytes > no_vfm.per_sample_bytes);
     assert!(
-        with_vfm_p4.fixed_bytes > no_vfm.fixed_bytes
-            && with_vfm_p4.per_sample_bytes > with_vfm.per_sample_bytes
-            && with_vfm_dual.fixed_bytes > with_vfm.fixed_bytes
-            && with_vfm_dual.per_sample_bytes > with_vfm_p4.per_sample_bytes
+        p4.fixed_bytes > no_vfm.fixed_bytes
+            && p4.per_sample_bytes > p5.per_sample_bytes
+            && dual.per_sample_bytes > p4.per_sample_bytes
     );
-    let (p3, rel) = (vfm(None, None, Some(384), None), vfm(None, None, None, Some(384)));
-    assert!(p3.per_sample_bytes > with_vfm_p4.per_sample_bytes && p3.fixed_bytes > no_vfm.fixed_bytes);
-    assert!(rel.per_sample_bytes > no_vfm.per_sample_bytes && rel.fixed_bytes == no_vfm.fixed_bytes);
+    assert!(
+        p3.per_sample_bytes > p4.per_sample_bytes
+            && p3.fixed_bytes > no_vfm.fixed_bytes
+            && rel.per_sample_bytes > no_vfm.per_sample_bytes
+            && rel.fixed_bytes == no_vfm.fixed_bytes
+    );
 
-    // AuxBackboneHead adds training-only fixed + per-sample memory without changing model_params (v1 & v2).
     for arch in ["folo2-n", "folo-n"] {
         let no_aux = estimate_training_footprint(&req_with(arch, |r| r.amp = true)).unwrap();
-        let with_aux = estimate_training_footprint(&req_with(arch, |r| {
-            r.amp = true;
-            r.aux_head = true;
-        }))
-        .unwrap();
-        assert_eq!(with_aux.model_params, no_aux.model_params, "{arch}");
+        let with_aux =
+            estimate_training_footprint(&req_with(arch, |r| (r.amp, r.aux_head) = (true, true))).unwrap();
         assert!(
-            with_aux.fixed_bytes > no_aux.fixed_bytes && with_aux.per_sample_bytes > no_aux.per_sample_bytes,
-            "{arch}"
+            with_aux.model_params == no_aux.model_params
+                && with_aux.fixed_bytes > no_aux.fixed_bytes
+                && with_aux.per_sample_bytes > no_aux.per_sample_bytes
         );
     }
     let mut aux_tcfg = TrainConfig::for_arch("folo2-n");
@@ -141,7 +129,6 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
     aux_tcfg.aux_head_gain = 0.3;
     assert!(AutoBatchRequest::from_train_config(&aux_tcfg, 80, 1000, None, None, None).unwrap().aux_head);
 
-    // Table-driven plan cases: VRAM, storage binding, max buffer, unbounded, max_batch cap, OOM, reclaim, AMP high-res, non-divisible nbs
     let req = base_auto_batch_req("folo-n");
     let nfp = estimate_training_footprint(&req).unwrap();
     let vram_for = |n: u64| {
@@ -165,7 +152,7 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
         ),
         (req.clone(), mem_budget(Some(vram_for(43)), 4 * GIB, 2 * GIB), (true, 32, 2, 64, L::VramBudget)),
         (hi.clone(), mem_budget(Some(64 * GIB), 4 * GIB, s_lim), (true, 4, 16, 64, L::StorageBindingLimit)),
-        (hi.clone(), mem_budget(Some(64 * GIB), b_lim, b_lim), (true, 2, 32, 64, L::MaxBufferSize)),
+        (hi, mem_budget(Some(64 * GIB), b_lim, b_lim), (true, 2, 32, 64, L::MaxBufferSize)),
         (req.clone(), mem_budget(None, 4 * GIB, 2 * GIB), (true, 16, 4, 64, L::DeviceUnbounded)),
         (
             AutoBatchRequest { max_batch: Some(8), ..req.clone() },
@@ -229,7 +216,6 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
         L::ConfigMaxBatch
     );
 
-    // Validation & legacy config serde
     let bad_edits: [fn(&mut AutoBatchRequest); 15] = [
         |r| r.arch = "folo-z".into(),
         |r| r.imgsz = 100,
@@ -260,12 +246,12 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
 }
 
 #[test]
-fn cross_kd_matching_widths_only_add_tail_work_and_can_reduce_batch() {
-    // Spec 3 Nano and Small share (32, 64), including their Plus variants.
+fn cross_kd_and_fdr_edge_footprint_accounting() {
+    // Matching widths only add tail work and can reduce batch size under tight VRAM.
     let mut cfg =
         TrainConfig { distill: Some(DistillConfig::new("teacher.folo")), ..TrainConfig::for_arch("folo2-n") };
-    let request = |cfg: &TrainConfig| {
-        AutoBatchRequest::from_train_config(cfg, 80, 8, Some("folo2-s".into()), None, None).unwrap()
+    let request = |c: &TrainConfig| {
+        AutoBatchRequest::from_train_config(c, 80, 8, Some("folo2-s".into()), None, None).unwrap()
     };
     let off = request(&cfg);
     let legacy = serde_json::to_value(&off).unwrap();
@@ -274,24 +260,26 @@ fn cross_kd_matching_widths_only_add_tail_work_and_can_reduce_batch() {
     cfg.distill.as_mut().unwrap().cross_kd_gain = 0.5;
     let on = request(&cfg);
     assert_eq!(on, off.clone().with_distill_cross_kd(true));
-    let base = estimate_training_footprint(&off).unwrap();
-    let cross = estimate_training_footprint(&on).unwrap();
-    assert_eq!(base.fixed_bytes, cross.fixed_bytes);
-    assert_eq!(base.model_params, cross.model_params);
-    assert!(cross.per_sample_bytes > base.per_sample_bytes);
-
+    let (base, cross) =
+        (estimate_training_footprint(&off).unwrap(), estimate_training_footprint(&on).unwrap());
+    assert!(
+        base.fixed_bytes == cross.fixed_bytes
+            && base.model_params == cross.model_params
+            && cross.per_sample_bytes > base.per_sample_bytes
+    );
     let peak =
         auto_batch_plan(&off, &mem_budget(Some(32 * GIB), 4 * GIB, 2 * GIB)).unwrap().estimated_peak_bytes;
     let tight = mem_budget(Some(peak * 5 / 4 + 1), 4 * GIB, 2 * GIB);
     assert_eq!(auto_batch_plan(&off, &tight).unwrap().chosen_batch, 8);
     let plan = auto_batch_plan(&on, &tight).unwrap();
-    assert!(plan.fits && plan.chosen_batch < 8);
-    assert_eq!(plan.limiting_factor, BatchLimitFactor::VramBudget);
-    assert_eq!(plan.effective_batch, cfg.nbs);
-}
+    assert!(
+        plan.fits
+            && plan.chosen_batch < 8
+            && plan.limiting_factor == BatchLimitFactor::VramBudget
+            && plan.effective_batch == cfg.nbs
+    );
 
-#[test]
-fn cross_kd_adapters_follow_student_taps_and_only_replay_the_frozen_tail() {
+    // CrossKD adapters follow student taps and replay only the frozen tail across v1/v2.
     let teacher = FoloV2Config::new("x", 80)
         .unwrap()
         .with_spec(3)
@@ -302,45 +290,43 @@ fn cross_kd_adapters_follow_student_taps_and_only_replay_the_frozen_tail() {
         .to_model_config()
         .unwrap();
     for (arch, widths) in [("folo-n", (24, 80)), ("folo2-s", (32, 64)), ("folo2-l", (64, 128))] {
-        let mut cfg = TrainConfig::for_arch(arch);
-        cfg.compact_box = (arch == "folo-n").then_some(true);
+        let mut tc = TrainConfig::for_arch(arch);
+        tc.compact_box = (arch == "folo-n").then_some(true);
         let mut req =
-            AutoBatchRequest::from_train_config(&cfg, 80, 1000, Some("folo2-x".into()), None, None).unwrap();
-        if cfg.is_v2() {
+            AutoBatchRequest::from_train_config(&tc, 80, 1000, Some("folo2-x".into()), None, None).unwrap();
+        if tc.is_v2() {
             req = req.with_model_config(
-                FoloV2Config::new(cfg.scale().unwrap(), 80)
+                FoloV2Config::new(tc.scale().unwrap(), 80)
                     .unwrap()
                     .with_plus(true)
                     .to_model_config()
                     .unwrap(),
             );
         }
-        // Large differs in class width alone. Both triples must still be trainable.
-        let adapters = DistillAdapters::from_seed(None, Some((widths, (64, 160))), 42).unwrap().unwrap();
-        let params = adapters.num_parameters() as u64;
+        let params = DistillAdapters::from_seed(None, Some((widths, (64, 160))), 42)
+            .unwrap()
+            .unwrap()
+            .num_parameters() as u64;
         let delta = |r: &AutoBatchRequest| {
-            let base = estimate_training_footprint(r).unwrap();
-            let cross = estimate_training_footprint(&r.clone().with_distill_cross_kd(true)).unwrap();
-            assert_eq!(cross.model_params, base.model_params);
-            (cross.fixed_bytes - base.fixed_bytes, cross.per_sample_bytes - base.per_sample_bytes)
+            let b = estimate_training_footprint(r).unwrap();
+            let c = estimate_training_footprint(&r.clone().with_distill_cross_kd(true)).unwrap();
+            assert_eq!(c.model_params, b.model_params);
+            (c.fixed_bytes - b.fixed_bytes, c.per_sample_bytes - b.per_sample_bytes)
         };
         req.optimizer = OptimKind::AdamW;
         let plain = delta(&req);
         req = req.with_teacher_config(teacher.clone()).with_distill_cwd(true);
-        assert_eq!(delta(&req), plain);
-        assert_eq!(plain.0, params * 16 * 5 / 4); // weights, gradients, two moments, pool overhead
+        assert_eq!((delta(&req), plain.0), (plain, params * 16 * 5 / 4));
         req.amp = true;
         let amp = delta(&req);
         assert!(amp.1 > 0 && amp.1 < plain.1);
         req.imgsz /= 2;
         assert_eq!(delta(&req), (amp.0, amp.1 / 4));
         req.optimizer = OptimKind::Sgd;
-        assert_eq!(delta(&req).0, params * (12 + 2) * 5 / 4); // SGD plus cached F16 parameters
+        assert_eq!(delta(&req).0, params * (12 + 2) * 5 / 4);
     }
-}
 
-#[test]
-fn cross_kd_primary_alone_supplies_the_forward_and_tail_shapes() {
+    // Primary teacher supplies forward/tail shapes even when largest teacher is v1.
     let primary = ModelConfig::new_v2("s", 80).unwrap();
     let mut req = base_auto_batch_req("folo2-n");
     for params in [None, Some(50_000_000)] {
@@ -355,40 +341,78 @@ fn cross_kd_primary_alone_supplies_the_forward_and_tail_shapes() {
         let base = estimate_training_footprint(&explicit).unwrap();
         let cross = estimate_training_footprint(&standalone.with_distill_cross_kd(true)).unwrap();
         assert_eq!(cross, estimate_training_footprint(&explicit.with_distill_cross_kd(true)).unwrap());
-        // 640px, F32, equal tap widths. Per anchor count 5 tap/tail maps, 5 logit/loss
-        // buffers and one GT verification weight, plus the planner's 25% pool allowance.
         let floats = 5 * (32 + 64) + 5 * (4 * 16 + 80) + 1;
         assert_eq!(cross.per_sample_bytes - base.per_sample_bytes, 8400 * floats * 4 * 5 / 4);
     }
-}
+    let mut v1_big = base_auto_batch_req("folo2-n").with_distill_cross_kd(true);
+    v1_big.teacher_params = Some(50_000_000);
+    assert!(estimate_training_footprint(&v1_big).is_err());
+    v1_big.teacher_arch = Some("folo-x".into());
+    assert!(estimate_training_footprint(&v1_big).is_err());
+    v1_big.cross_kd_teacher_config = Some(primary);
+    let (on, off) = (
+        estimate_training_footprint(&v1_big).unwrap(),
+        estimate_training_footprint(&v1_big.with_distill_cross_kd(false)).unwrap(),
+    );
+    assert!(on.fixed_bytes == off.fixed_bytes && on.per_sample_bytes > off.per_sample_bytes);
 
-#[test]
-fn cross_kd_uses_primary_teacher_even_when_the_largest_is_v1() {
-    let mut req = base_auto_batch_req("folo2-n").with_distill_cross_kd(true);
-    req.teacher_params = Some(50_000_000);
-    assert!(estimate_training_footprint(&req).is_err());
-    req.teacher_arch = Some("folo-x".into());
-    assert!(estimate_training_footprint(&req).is_err());
-    req.cross_kd_teacher_config = Some(ModelConfig::new_v2("s", 80).unwrap());
-    let on = estimate_training_footprint(&req).unwrap();
-    let off = estimate_training_footprint(&req.with_distill_cross_kd(false)).unwrap();
-    assert_eq!(on.fixed_bytes, off.fixed_bytes);
-    assert!(on.per_sample_bytes > off.per_sample_bytes);
+    // FDR edge-sample footprint accounts for O2M and O2O activations (1280 params, 72 ch/anchor).
+    let fp_edge = |head: HeadMode, edge: bool| {
+        let cfg = TrainConfig {
+            head,
+            amp: false,
+            v2_fdr_loops: Some(1),
+            v2_fdr_edge_sample: Some(edge),
+            ..TrainConfig::for_arch("folo2-n")
+        };
+        let mc = FoloV2Config::new("n", 80)
+            .unwrap()
+            .with_head(head)
+            .with_fdr_loops(1)
+            .with_fdr_edge_sample(edge)
+            .to_model_config()
+            .unwrap();
+        estimate_training_footprint(
+            &AutoBatchRequest::from_train_config(&cfg, 80, 1000, None, None, None)
+                .unwrap()
+                .with_model_config(mc),
+        )
+        .unwrap()
+    };
+    let ((m0, m1), (o0, o1)) = (
+        (fp_edge(HeadMode::O2m, false), fp_edge(HeadMode::O2m, true)),
+        (fp_edge(HeadMode::O2o, false), fp_edge(HeadMode::O2o, true)),
+    );
+    let want = 8400 * 72 * 4 * 5 / 4;
+    assert_eq!((m1.model_params - m0.model_params, o1.model_params - o0.model_params), (1_280, 1_280));
+    assert_eq!(
+        (m1.per_sample_bytes - m0.per_sample_bytes, o1.per_sample_bytes - o0.per_sample_bytes),
+        (want, 2 * want)
+    );
 }
 
 #[test]
 fn cpu_and_gpu_auto_batch_probe_and_trainer_resume_e2e() {
+    let auto_cfg = |device: &str| TrainConfig {
+        nbs: 4,
+        device: device.into(),
+        auto_batch: true,
+        auto_batch_target: 0.80,
+        ..cpu_tiny_train_cfg(1)
+    };
     assert!(probe_batch_size(Device::Cpu, &base_auto_batch_req("folo-n")).unwrap().is_none());
     let dir = TestDir::new("auto-batch-cpu");
     let mut tr = Trainer::new(
-        auto_train_cfg("cpu"),
+        auto_cfg("cpu"),
         tiny_data(),
         TrainOptions { run_dir: Some(dir.to_path_buf()), ..Default::default() },
     )
     .unwrap();
     assert!(tr.config().batch == 2 && tr.auto_batch_plan().is_none());
-    let sum = tr.run().unwrap();
-    assert_eq!(resume(sum.last.unwrap(), tiny_data(), TrainOptions::default()).config().batch, 2);
+    assert_eq!(
+        resume(tr.run().unwrap().last.unwrap(), tiny_data(), TrainOptions::default()).config().batch,
+        2
+    );
 
     let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
@@ -399,13 +423,17 @@ fn cpu_and_gpu_auto_batch_probe_and_trainer_resume_e2e() {
         }),
     )
     .unwrap()
-    .expect("GPU context");
+    .unwrap();
     assert!(plan.fits && plan.chosen_batch >= 1 && plan.per_sample_bytes > 0);
 
-    let gpu_cfg = auto_train_cfg(&dev.to_string());
-    let missing =
-        TrainConfig { distill: Some(DistillConfig::new("nonexistent-teacher.folo")), ..gpu_cfg.clone() };
-    let err = Trainer::new(missing, tiny_data(), TrainOptions::default()).err().expect("missing teacher");
+    let gpu_cfg = auto_cfg(&dev.to_string());
+    let err = Trainer::new(
+        TrainConfig { distill: Some(DistillConfig::new("nonexistent-teacher.folo")), ..gpu_cfg.clone() },
+        tiny_data(),
+        TrainOptions::default(),
+    )
+    .err()
+    .unwrap();
     assert!(err.to_string().contains("distill.teacher"), "{err}");
     let gdir = TestDir::new("auto-batch-gpu");
     let mut gtr = Trainer::new(
@@ -414,46 +442,15 @@ fn cpu_and_gpu_auto_batch_probe_and_trainer_resume_e2e() {
         TrainOptions { run_dir: Some(gdir.to_path_buf()), ..Default::default() },
     )
     .unwrap();
-    let tp = gtr.auto_batch_plan().cloned().expect("auto_batch_plan");
+    let tp = gtr.auto_batch_plan().cloned().unwrap();
     assert!(
         tp.fits
             && gtr.run_config().get("auto_batch").is_some()
             && (gtr.config().batch, gtr.config().val_batch) == (tp.chosen_batch, tp.chosen_val_batch)
     );
-    let gsum = gtr.run().unwrap();
-    let gr = resume(gsum.last.unwrap(), tiny_data(), TrainOptions::default());
+    let gr = resume(gtr.run().unwrap().last.unwrap(), tiny_data(), TrainOptions::default());
     assert_eq!(
         (gr.config().batch, gr.config().val_batch, gr.accumulate()),
         (tp.chosen_batch, tp.chosen_val_batch, tp.grad_accum)
     );
-}
-
-#[test]
-fn fdr_edge_sample_footprint_accounts_for_o2m_and_o2o_activations() {
-    let fp = |head: HeadMode, edge: bool| {
-        let mut cfg = TrainConfig::for_arch("folo2-n");
-        cfg.head = head;
-        cfg.amp = false;
-        cfg.v2_fdr_loops = Some(1);
-        cfg.v2_fdr_edge_sample = Some(edge);
-        let mc = FoloV2Config::new("n", 80)
-            .unwrap()
-            .with_head(head)
-            .with_fdr_loops(1)
-            .with_fdr_edge_sample(edge)
-            .to_model_config()
-            .unwrap();
-        let req = AutoBatchRequest::from_train_config(&cfg, 80, 1000, None, None, None)
-            .unwrap()
-            .with_model_config(mc);
-        estimate_training_footprint(&req).unwrap()
-    };
-    let (o2m_off, o2m_on) = (fp(HeadMode::O2m, false), fp(HeadMode::O2m, true));
-    let (o2o_off, o2o_on) = (fp(HeadMode::O2o, false), fp(HeadMode::O2o, true));
-    assert_eq!(o2m_on.model_params - o2m_off.model_params, 1_280);
-    assert_eq!(o2o_on.model_params - o2o_off.model_params, 1_280);
-    // c_edge=8, 4*c_edge=32, c_box=32 -> 72 ch/anchor * 8400 anchors * 4B * 5/4 pool allowance.
-    let want_o2m_delta = 8400 * 72 * 4 * 5 / 4;
-    assert_eq!(o2m_on.per_sample_bytes - o2m_off.per_sample_bytes, want_o2m_delta);
-    assert_eq!(o2o_on.per_sample_bytes - o2o_off.per_sample_bytes, 2 * want_o2m_delta);
 }

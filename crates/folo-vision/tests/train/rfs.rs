@@ -1,4 +1,4 @@
-//! End-to-end training & resume tests for opt-in Repeat-Factor Sampling (`TrainConfig::repeat_factor_t`).
+//! End-to-end training & resume tests for Repeat-Factor Sampling (`TrainConfig::repeat_factor_t`).
 
 use std::sync::Arc;
 
@@ -13,29 +13,31 @@ use super::common::{assert_ckpts_eq, epochs_of, log_messages, train_opts};
 use super::{opts_stop, read_json, resume};
 
 fn imbalanced_train_data() -> TrainData {
-    // N = 9 at imgsz = 64:
-    // - 6 images with common class 0 (f_0 = 6/9 > 0.5 => r_0 = 1.0)
-    // - 2 images with rare class 1 (f_1 = 2/9 => at t=0.5, r_1 = sqrt(2.25) = 1.5)
-    // - 1 image with ultra-rare class 2 (f_2 = 1/9 => at t=0.5, r_2 = sqrt(4.5) ~= 2.1213)
-    // Exact RFS epoch_len at t=0.5: base_total = 6 + 2 + 2 = 10, extra_count = floor(1.1213) = 1 => 11.
+    // 6 common (cls 0), 2 rare (cls 1), 1 ultra-rare (cls 2) -> at t=0.5, RFS epoch_len = 11.
     let classes: Vec<String> = ["common", "rare", "ultra"].map(String::from).into();
-    let mut train_samples = Vec::with_capacity(9);
-    for k in 0..9usize {
-        let mut data = vec![0u8; 64 * 64 * 3];
-        for (idx, px) in data.iter_mut().enumerate() {
-            *px = ((k * 37 + idx * 11) & 0xff) as u8;
-        }
-        let cls = match k {
-            0..=5 => 0,
-            6..=7 => 1,
-            _ => 2,
-        };
-        train_samples.push(Sample {
-            image: Image { width: 64, height: 64, data },
-            boxes: vec![BBox::new(cls, 0.5, 0.5, 0.35, 0.35)],
+    let train_samples: Vec<_> = (0..9usize)
+        .map(|k| Sample {
+            image: Image {
+                width: 64,
+                height: 64,
+                data: (0..64 * 64 * 3).map(|i| ((k * 37 + i * 11) & 0xff) as u8).collect(),
+            },
+            boxes: vec![BBox::new(
+                if k < 6 {
+                    0
+                } else if k < 8 {
+                    1
+                } else {
+                    2
+                },
+                0.5,
+                0.5,
+                0.35,
+                0.35,
+            )],
             weights: None,
-        });
-    }
+        })
+        .collect();
     let val_samples = vec![train_samples[0].clone(), train_samples[6].clone()];
     TrainData {
         train: Arc::new(InMemoryDataset {
@@ -59,13 +61,22 @@ fn rfs_cfg(epochs: u32, repeat_factor_t: f32) -> TrainConfig {
     }
 }
 
+fn pseudo_data(rare_score: f32) -> TrainData {
+    let mut data = imbalanced_train_data();
+    let mut samples: Vec<_> = (0..data.train.len()).map(|i| data.train.get(i).unwrap()).collect();
+    samples[6].weights = Some(vec![rare_score]);
+    samples[7].weights = Some(vec![0.2]);
+    samples[8].weights = Some(vec![0.15]);
+    data.train = Arc::new(InMemoryDataset { samples, classes: data.classes.clone(), split: Split::Train });
+    data
+}
+
 #[test]
-fn repeat_factor_sampling_trains_increases_batches_logs_and_resumes_bit_exactly() {
-    let dir = TestDir::new("train-rfs");
-    let data = imbalanced_train_data();
+fn repeat_factor_sampling_pseudo_masks_legacy_and_bit_exact_resume() {
+    let (dir, data) = (TestDir::new("train-rfs"), imbalanced_train_data());
     let (dir_off, dir_full, dir_res) = (dir.join("off"), dir.join("full"), dir.join("resumed"));
 
-    // 1. Disabled baseline (`repeat_factor_t = 0.0`): 9 images / batch 3 => 3 batches/epoch, 6 total iters.
+    // 1. Disabled baseline vs enabled RFS (9 -> 11 samples, 3 -> 4 batches/epoch) + resume
     let (opts_off, log_off) = train_opts(Some(&dir_off));
     let mut tr_off = Trainer::new(rfs_cfg(2, 0.0), data.clone(), opts_off).unwrap();
     assert_eq!(
@@ -76,19 +87,18 @@ fn repeat_factor_sampling_trains_increases_batches_logs_and_resumes_bit_exactly(
         ),
         (3, 3, 6)
     );
-    let sum_off = tr_off.run().unwrap();
-    assert_eq!((sum_off.status, sum_off.epochs_completed), (RunStatus::Completed, 2));
+    assert_eq!(tr_off.run().unwrap().epochs_completed, 2);
+    assert!(!log_messages(&log_off).iter().any(|m| m.contains("repeat-factor sampling")));
     assert!(
-        !log_messages(&log_off).iter().any(|m| m.contains("repeat-factor sampling")),
-        "disabled RFS must not emit RFS startup log"
-    );
-    let ckpt_off = ModelFile::open(dir_off.join("weights/last.folo")).unwrap();
-    assert!(
-        ckpt_off.checkpoint().unwrap().train.get("repeat_factor_t").is_none(),
-        "default repeat_factor_t=0.0 must be omitted from checkpoint folo.train"
+        ModelFile::open(dir_off.join("weights/last.folo"))
+            .unwrap()
+            .checkpoint()
+            .unwrap()
+            .train
+            .get("repeat_factor_t")
+            .is_none()
     );
 
-    // 2. Enabled RFS (`repeat_factor_t = 0.5`): 11 samples / batch 3 => 4 batches/epoch, 8 total iters.
     let (opts_full, log_full) = train_opts(Some(&dir_full));
     let mut tr_full = Trainer::new(rfs_cfg(2, 0.5), data.clone(), opts_full).unwrap();
     assert_eq!(
@@ -104,20 +114,15 @@ fn repeat_factor_sampling_trains_increases_batches_logs_and_resumes_bit_exactly(
         (sum_full.status, sum_full.epochs_completed, tr_full.schedule().step()),
         (RunStatus::Completed, 2, 8)
     );
-    let msgs = log_messages(&log_full);
-    assert!(
-        msgs.iter().any(|m| {
-            m.contains("repeat-factor sampling: t=0.5, epoch samples 9 -> 11 (1.22×, 4 batches/epoch)")
-        }),
-        "expected RFS startup log in {msgs:?}"
-    );
+    assert!(log_messages(&log_full).iter().any(|m| {
+        m.contains("repeat-factor sampling: t=0.5, epoch samples 9 -> 11 (1.22×, 4 batches/epoch)")
+    }));
     let cfg_json = read_json(dir_full.join("config.json"));
     assert_eq!(
         (&cfg_json["train_images"], &cfg_json["batches_per_epoch"], &cfg_json["total_iters"]),
         (&serde_json::json!(9), &serde_json::json!(4), &serde_json::json!(8))
     );
 
-    // 3. Pause after epoch 1 and `--resume`: must preserve repeat_factor_t, schedule contract, and match bit-for-bit.
     assert_eq!(
         Trainer::new(rfs_cfg(2, 0.5), data.clone(), opts_stop(&dir_res, 1))
             .unwrap()
@@ -128,50 +133,35 @@ fn repeat_factor_sampling_trains_increases_batches_logs_and_resumes_bit_exactly(
     );
     let (opts_res2, log_res2) = train_opts(Some(&dir_res));
     let mut resumed = resume(dir_res.join("weights/last.folo"), data, opts_res2);
-    assert_eq!(resumed.config().repeat_factor_t, 0.5);
     assert_eq!(
-        (resumed.batches_per_epoch(), resumed.schedule().step(), resumed.schedule().total_iters()),
-        (4, 4, 8)
+        (
+            resumed.config().repeat_factor_t,
+            resumed.batches_per_epoch(),
+            resumed.schedule().step(),
+            resumed.schedule().total_iters()
+        ),
+        (0.5, 4, 4, 8)
     );
     assert_eq!(resumed.run().unwrap().epochs_completed, 2);
-
-    let (ep_full, ep_res) = (&epochs_of(&log_full)[1], &epochs_of(&log_res2)[0]);
-    assert_eq!(
-        (ep_full.epoch, ep_full.train_loss, &ep_full.val),
-        (ep_res.epoch, ep_res.train_loss, &ep_res.val)
-    );
+    let (ep_f, ep_r) = (&epochs_of(&log_full)[1], &epochs_of(&log_res2)[0]);
+    assert_eq!((ep_f.epoch, ep_f.train_loss, &ep_f.val), (ep_r.epoch, ep_r.train_loss, &ep_r.val));
     assert_ckpts_eq(&dir_full.join("weights/last.folo"), &dir_res.join("weights/last.folo"), "rfs resume");
-}
 
-fn pseudo_data(rare_score: f32) -> TrainData {
-    let mut data = imbalanced_train_data();
-    let mut samples: Vec<_> = (0..data.train.len()).map(|i| data.train.get(i).unwrap()).collect();
-    samples[6].weights = Some(vec![rare_score]);
-    samples[7].weights = Some(vec![0.2]);
-    samples[8].weights = Some(vec![0.15]);
-    data.train = Arc::new(InMemoryDataset { samples, classes: data.classes.clone(), split: Split::Train });
-    data
-}
-
-#[test]
-fn rfs_pseudo_masks_change_epoch_length_and_resume_bit_exactly() {
-    let dir = TestDir::new("rfs-positives");
-    let mut cfg = TrainConfig { batch: 5, nbs: 5, ..rfs_cfg(2, 0.5) };
-    cfg.loss.pseudo_ignore_below = 0.3;
-    cfg.loss.pseudo_weight_gamma = 2.0;
-    // Of the three rare images only #6 is active. Its score equals the cutoff before
-    // gamma weighting. It gets two copies, for 10 samples instead of the legacy 11.
+    // 2. RFS with pseudo_ignore_below counts only active positives (10 samples) and validates on resume
+    let mut pcfg = TrainConfig { batch: 5, nbs: 5, ..rfs_cfg(2, 0.5) };
+    (pcfg.loss.pseudo_ignore_below, pcfg.loss.pseudo_weight_gamma) = (0.3, 2.0);
     let check = |t: &Trainer| {
-        assert_eq!(t.batches_per_epoch(), 2);
-        assert_eq!(t.schedule().contract().steps_per_epoch, 2);
-        assert_eq!(t.schedule().total_iters(), 4);
+        assert_eq!(
+            (t.batches_per_epoch(), t.schedule().contract().steps_per_epoch, t.schedule().total_iters()),
+            (2, 2, 4)
+        )
     };
-    let resumed = dir.join("resumed");
-    let (full, rest) = super::common::run_and_assert_resume_bit_exact_with(
-        cfg,
+    let p_res = dir.join("p-resumed");
+    let (pf, pr) = super::common::run_and_assert_resume_bit_exact_with(
+        pcfg,
         &pseudo_data(0.3),
-        &dir.join("full"),
-        &resumed,
+        &dir.join("p-full"),
+        &p_res,
         "RFS positives",
         check,
         |t| {
@@ -179,40 +169,37 @@ fn rfs_pseudo_masks_change_epoch_length_and_resume_bit_exactly() {
             assert_eq!(t.schedule().step(), 2);
         },
     );
-    assert_eq!((super::step_events(&full).len(), super::step_events(&rest).len()), (4, 2));
-    let path = resumed.join("weights/last.folo");
-    let file = ModelFile::open(&path).unwrap();
-    assert_eq!(file.checkpoint().unwrap().train["rfs_positive_epoch_len"], 10);
-
-    // Nine samples would also give two steps. Check the sample count before accepting a resume.
-    let err = Trainer::resume(&path, pseudo_data(0.29), train_opts(None).0, ResumeOverrides::default())
+    assert_eq!((super::step_events(&pf).len(), super::step_events(&pr).len()), (4, 2));
+    let p_last = p_res.join("weights/last.folo");
+    assert_eq!(ModelFile::open(&p_last).unwrap().checkpoint().unwrap().train["rfs_positive_epoch_len"], 10);
+    let err = Trainer::resume(&p_last, pseudo_data(0.29), train_opts(None).0, ResumeOverrides::default())
         .err()
-        .expect("changed sample count");
-    assert!(err.to_string().contains("10 repeat-factor samples per epoch, got 9"), "{err}");
-}
+        .unwrap();
+    assert!(err.to_string().contains("10 repeat-factor samples per epoch, got 9"));
 
-#[test]
-fn rfs_legacy_checkpoint_keeps_counting_masks_across_saves() {
-    let dir = TestDir::new("rfs-legacy");
-    let data = pseudo_data(0.3);
-    let cfg = TrainConfig { batch: 5, nbs: 5, ..rfs_cfg(2, 0.5) };
-    let seed = dir.join("seed.folo");
-    let legacy = dir.join("legacy.folo");
-    // Recreate a pre-change checkpoint before the first step. Its schedule counted
-    // all boxes even when the loss used ignore regions.
-    let t = Trainer::new(cfg, data.clone(), train_opts(None).0).unwrap();
-    t.save_checkpoint(&seed).unwrap();
-    super::patch_safetensors_meta(&seed, &legacy, |map| {
+    // 3. Legacy checkpoint without rfs_positive_epoch_len keeps counting masked boxes across saves
+    let pdata = pseudo_data(0.3);
+    let (seed_p, legacy_p, leg_dir) = (dir.join("seed.folo"), dir.join("legacy.folo"), dir.join("leg"));
+    Trainer::new(TrainConfig { batch: 5, nbs: 5, ..rfs_cfg(2, 0.5) }, pdata.clone(), train_opts(None).0)
+        .unwrap()
+        .save_checkpoint(&seed_p)
+        .unwrap();
+    super::patch_safetensors_meta(&seed_p, &legacy_p, |map| {
         let mut train: serde_json::Value = serde_json::from_str(&map["folo.train"]).unwrap();
         assert!(train.get("rfs_positive_epoch_len").is_none());
         train["loss"]["pseudo_ignore_below"] = serde_json::json!(0.3);
         map.insert("folo.train".into(), train.to_string());
     });
-    let mut first = resume(legacy, data.clone(), opts_stop(&dir, 1));
-    assert_eq!(first.config().loss.pseudo_ignore_below, 0.3);
-    assert_eq!(first.batches_per_epoch(), 3);
-    assert_eq!(first.run().unwrap().epochs_completed, 1);
-    let second = resume(dir.join("weights/last.folo"), data, train_opts(None).0);
+    let mut first = resume(legacy_p, pdata.clone(), opts_stop(&leg_dir, 1));
+    assert_eq!(
+        (
+            first.config().loss.pseudo_ignore_below,
+            first.batches_per_epoch(),
+            first.run().unwrap().epochs_completed
+        ),
+        (0.3, 3, 1)
+    );
+    let second = resume(leg_dir.join("weights/last.folo"), pdata, train_opts(None).0);
     assert_eq!(
         (second.batches_per_epoch(), second.schedule().step(), second.schedule().total_iters()),
         (3, 3, 6)

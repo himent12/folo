@@ -1,5 +1,5 @@
-//! Task-aligned assigner (`docs/MODEL.md` §7.3) and detection loss (`docs/MODEL.md` §7.4) tests against an
-//! independent `f64` reference, gradient checks, edge cases, and determinism.
+//! Task-aligned assigner and detection loss tests against an independent `f64` reference,
+//! finite-difference gradient checks, edge cases, and determinism.
 
 use crate::common::{Rng, bbox, f32s, jitter, targets, tensor_bits};
 use folo_core::Tensor;
@@ -52,11 +52,8 @@ fn random_targets(rng: &mut Rng, counts: &[usize], nc: usize, size: f32) -> Vec<
     targets(rng, counts.iter().copied(), nc, size, 0.1 * size, 0.6 * size)
 }
 
-// ---- Assigner rules (docs/MODEL.md §7.3 & §10.3) ----
-
 #[test]
 fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
-    // Rule 1: strict inside with eps, min_box_size enlargement (short side only), and grid/P3 candidates
     let gt16 = xy(0., 0., 16., 16.);
     let pts16 = [[0., 8.], [16., 8.], [8., 0.], [8., 16.], [8., 8.], [1e-3, 8.], [8., 15.999]];
     assert_eq!(pos(&asg(&[0.5; 7], 1, &[gt16; 7], &pts16, &[gt16], &[0])), vec![4, 5, 6]);
@@ -75,8 +72,17 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
     let no_enlarge = TalConfig { min_box_size: 0.0, ..Default::default() };
     assert_eq!(pos(&assign(&[0.5; 6], 1, &[gt_sm; 6], &pts_sm, &[gt_sm], &[0], &no_enlarge)), vec![0]);
     let gt_thin = xy(0., 17., 40., 23.);
-    let pts_thin = [[20., 13.], [20., 27.], [20., 11.], [-1., 20.], [41., 20.], [39., 20.]];
-    assert_eq!(pos(&asg(&[0.5; 6], 1, &[gt_thin; 6], &pts_thin, &[gt_thin], &[0])), vec![0, 1, 5]);
+    assert_eq!(
+        pos(&asg(
+            &[0.5; 6],
+            1,
+            &[gt_thin; 6],
+            &[[20., 13.], [20., 27.], [20., 11.], [-1., 20.], [41., 20.], [39., 20.]],
+            &[gt_thin],
+            &[0]
+        )),
+        vec![0, 1, 5]
+    );
 
     let (a64, gt_p3) = (anchors3(64), xy(28.5, 28.5, 34.5, 34.5));
     let ap3 = asg(&vec![0.5; a64.len()], 1, &vec![gt_p3; a64.len()], &a64.points_px(), &[gt_p3], &[0]);
@@ -87,7 +93,6 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
         ([0., 0., 0.8125, 0.8125], [0.9375, 0.9375, 0., 0.], [0., 0., 0.65625, 0.65625], [0.; 4])
     );
 
-    // 100px GT across all levels
     let (a256, gt100) = (anchors3(256), xy(50., 50., 150., 150.));
     let pts256 = a256.points_px();
     let preds256: Vec<_> = (0..a256.len()).map(|i| gt100.translate((i % 7) as f32, (i % 5) as f32)).collect();
@@ -102,7 +107,6 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
     );
     assert_eq!(asg(&vec![0.5; a256.len()], 1, &preds256, &pts256, &[gt100], &[0]).num_fg, 10);
 
-    // Rules 2 & 3: alignment, zero-metric eligibility, topk ordering & tie-break
     let gt20 = xy(0., 0., 20., 10.);
     let a2 = asg(
         &[0., 0.25, 0., 0.81, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
@@ -118,10 +122,12 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
             && close(a2.target_scores[1], 0.9 * (0.6f64 - 25. / 725.).powi(6) / 0.5, 1e-6)
             && close(a2.dense_scores(2)[1], 1.0, 1e-6)
     );
+
     let gts12: Vec<_> = (0..12).map(|i| xy(10. * i as f32, 0., 10. * i as f32 + 10., 10.)).collect();
     let pts12: Vec<_> = (0..12).map(|i| [10. * i as f32 + 5., 5.]).collect();
     let az = asg(&[0.9; 12], 1, &[xy(500., 500., 510., 510.); 12], &pts12, &gts12, &[0; 12]);
     assert!(az.num_fg == 12 && az.target_scores.iter().all(|&s| s == 0.0));
+
     let gt60 = xy(0., 0., 60., 20.);
     let pts6: Vec<_> = (0..6).map(|i| [5. + 10. * i as f32, 10.]).collect();
     let pick = |k| {
@@ -140,7 +146,6 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
         (vec![], vec![1], vec![1, 3, 4], vec![0, 1, 3, 4], vec![0, 1, 2, 3, 4, 5])
     );
 
-    // Rules 4 & 5: conflict resolution, tie-break to smaller GT, normalisation over final positives, separate m_max/u_max, no GTs
     let (ga, gb, gc) = (xy(0., 0., 40., 40.), xy(12., 0., 52., 40.), xy(5., 0., 45., 40.));
     let ac = assign(
         &[0.9, 0.01, 0.01, 0.9],
@@ -178,8 +183,6 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
     assert_eq!(asg(&[0.9; 6], 3, &[xy(0., 0., 1., 1.); 2], &[[0.5, 0.5]; 2], &[], &[]).num_fg, 0);
 }
 
-// ---- Independent f64 reference & detection loss tests (docs/MODEL.md §7.2 / §7.4) ----
-
 fn ciou_parts(a: [f64; 4], b: [f64; 4], alpha: Option<f64>) -> (f64, f64) {
     let eps = 1e-7;
     let ((w1, h1), (w2, h2)) = (
@@ -193,12 +196,6 @@ fn ciou_parts(a: [f64; 4], b: [f64; 4], alpha: Option<f64>) -> (f64, f64) {
     let v = 4.0 / std::f64::consts::PI.powi(2) * ((w2 / h2).atan() - (w1 / h1).atan()).powi(2);
     let alpha = alpha.unwrap_or(v / (1.0 - iou + v + eps).max(eps));
     (iou - (rho2 / (cw * cw + ch * ch + eps) + v * alpha), alpha)
-}
-
-fn log_softmax(x: &[f64]) -> Vec<f64> {
-    let m = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let lse = m + x.iter().map(|v| (v - m).exp()).sum::<f64>().ln();
-    x.iter().map(|v| v - lse).collect()
 }
 
 fn reference(
@@ -232,7 +229,9 @@ fn reference(
         let (mut d, mut dfl) = ([0f64; 4], 0.0);
         for side in 0..4 {
             let row: Vec<_> = (0..R).map(|j| reg[(i * 4 * R + side * R + j) * a + an] as f64).collect();
-            let lsm = log_softmax(&row);
+            let m = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let lse = m + row.iter().map(|v| (v - m).exp()).sum::<f64>().ln();
+            let lsm: Vec<_> = row.iter().map(|v| v - lse).collect();
             d[side] = lsm.iter().enumerate().map(|(j, l)| j as f64 * l.exp()).sum();
             let delta = ltrb[side].clamp(0.0, R as f64 - 1.01);
             let j = delta.floor() as usize;
@@ -329,11 +328,9 @@ fn ciou_values_and_gradients_with_alpha_constant() {
 
 #[test]
 fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
-    // Variable GT counts + 640x80 + per-image assign parity
-    let (mut rng, a128) = (Rng::new(11), anchors3(128));
+    let (mut rng, a128, a640) = (Rng::new(11), anchors3(128), anchors3(640));
     let (bx, cl) = random_head(&mut rng, 4, 4, a128.len(), (-4.0, 2.0));
     check_against_reference(&bx, &cl, &a128, &random_targets(&mut rng, &[0, 1, 5, 3], 4, 128.0));
-    let a640 = anchors3(640);
     let (bx6, cl6) = random_head(&mut rng, 2, 80, a640.len(), (-10.0, -2.0));
     check_against_reference(&bx6, &cl6, &a640, &random_targets(&mut rng, &[7, 2], 80, 640.0));
 
@@ -344,10 +341,11 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
     let (reg, cls, pts, a) = (f32s(&bx9), f32s(&cl9), a96.points_px(), a96.len());
     let mut k = 0;
     for (i, gt) in tgts9.iter().enumerate() {
-        let (reg, cls) = (&reg, &cls);
+        let (reg_ref, cls_ref) = (&reg, &cls);
         let reg_am: Vec<_> =
-            (0..a).flat_map(|an| (0..4 * R).map(move |c| reg[(i * 4 * R + c) * a + an])).collect();
-        let cls_am: Vec<_> = (0..a).flat_map(|an| (0..nc).map(move |c| cls[(i * nc + c) * a + an])).collect();
+            (0..a).flat_map(|an| (0..4 * R).map(move |c| reg_ref[(i * 4 * R + c) * a + an])).collect();
+        let cls_am: Vec<_> =
+            (0..a).flat_map(|an| (0..nc).map(move |c| cls_ref[(i * nc + c) * a + an])).collect();
         let want =
             asg(&sigmoid_all(&cls_am), nc, &decode_boxes(&reg_am, &a96, R), &pts, &gt.boxes, &gt.labels);
         for an in (0..a).filter(|&an| want.fg_mask[an]) {
@@ -361,7 +359,6 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
     }
     assert_eq!(k, asg_b.num_fg());
 
-    // No GTs -> cls-only loss & exact sigmoid gradient
     let a64 = anchors3(64);
     let (bx0, cl0) = random_head(&mut rng, 3, 5, a64.len(), (-6.0, 6.0));
     let (bx0, cl0) = (bx0.requires_grad_(), cl0.requires_grad_());
@@ -384,7 +381,6 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
             .all(|(&gv, &x)| (gv as f64 - 1.5 / (1.0 + (-x as f64).exp())).abs() < 1e-6 * 2.5)
     );
 
-    // Perfect prediction near-zero box/DFL + batch duplication scaling + hand-computed DFL
     let a128_8 = make_anchors(128, 128, &[8], 0.5);
     let gts_p = [xy(1.5, 1.5, 6.5, 7.5), xy(8.5, 3.5, 14.5, 13.5)];
     let mk_perf = |peak: f32| {
@@ -458,7 +454,6 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
         1e-5
     ));
 
-    // Full loss finite-difference grad check
     let a_gc = make_anchors(32, 32, &[8, 16], 0.5);
     let (gbx, gcl) = random_head(&mut Rng::new(31), 2, 3, a_gc.len(), (-2.0, 2.0));
     let gtgts = [

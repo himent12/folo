@@ -1,5 +1,5 @@
-//! GPU integration tests: forward/backward/f16/tensor-cores/in-place parity, recorded `ForwardPlans`,
-//! candidate-first GPU head (v1 & v2), GPU assigner & detection loss, GPU training & AMP, and GPU distillation.
+//! GPU integration tests: forward/backward/f16/TC/in-place parity, borrowed frames, fused eval clone,
+//! `ForwardPlans`, candidate-first head (v1 & v2), GPU assigner & loss, GPU training & AMP, and distillation.
 
 mod borrowed;
 #[path = "../common/mod.rs"]
@@ -15,6 +15,7 @@ mod stal;
 mod train_amp;
 mod v2_residual;
 
+use common::assert_bits_eq;
 use common::gpu::{
     assert_decode_gap, assert_f16_predictor_matches_f32, close_tensor, folo_model, noisy_image, on_dev,
     with_locked_gpu,
@@ -64,7 +65,6 @@ pub(crate) use {gpu, gpu_tc};
 fn spatial_pe_autocast_matches_f32_residual_dtype() {
     use folo_core::autocast;
     use folo_vision::model::{blocks::Init, v2::HyperContext};
-
     let (dev, _lock) = gpu16!();
     let mut rng = Rng::seed(61);
     let mut block = HyperContext::new_with_pe(16, 4, true, &mut Init::new(&mut rng));
@@ -73,12 +73,11 @@ fn spatial_pe_autocast_matches_f32_residual_dtype() {
     let input = Tensor::rand_uniform([1, 16, 4, 4], -0.5, 0.5, &mut rng).to_device(dev).unwrap();
     let (_ng, _amp) = (no_grad(), autocast());
     let (out, _) = block.forward_with_scene(&input).unwrap();
-    assert_eq!(out.dtype(), input.dtype());
-    assert_eq!(out.dims(), input.dims());
+    assert_eq!((out.dtype(), out.dims()), (input.dtype(), input.dims()));
 }
 
 #[test]
-fn gpu_eval_train_open_letterbox_and_in_place_concat_match_cpu() {
+fn gpu_eval_train_open_letterbox_borrowed_and_in_place_concat_match_cpu() {
     let (dev, _lock) = gpu!();
 
     // 1. Folded & fused eval forward + open_on parity
@@ -159,11 +158,11 @@ fn gpu_eval_train_open_letterbox_and_in_place_concat_match_cpu() {
         let imgs: Vec<_> =
             sizes.iter().enumerate().map(|(i, &(w, h))| noisy_image(w, h, (i + k) as u32)).collect();
         let boxes: Vec<_> = imgs.iter().map(|i| Letterbox::compute(i.width, i.height, s, s, opts)).collect();
-        let (want, got) = (
-            letterbox_on_host(&imgs, &boxes).unwrap(),
-            letterbox_on_device(&imgs, &boxes, dev).unwrap().expect("GPU letterbox"),
+        assert_bits_eq(
+            &letterbox_on_device(&imgs, &boxes, dev).unwrap().unwrap(),
+            &letterbox_on_host(&imgs, &boxes).unwrap(),
+            &format!("lb {k}"),
         );
-        common::assert_bits_eq(&got, &want, &format!("letterbox {k}"));
     }
     let (_g, mut mr) = (no_grad(), folo_model(2, "o2m", None));
     mr.to_device(dev).unwrap();
@@ -177,7 +176,7 @@ fn gpu_eval_train_open_letterbox_and_in_place_concat_match_cpu() {
     let out = pr.forward(&batch).unwrap();
     for (i, img) in rimgs.iter().enumerate() {
         let one = pr.prepare(std::slice::from_ref(img), true).unwrap();
-        common::assert_bits_eq(&batch.input.narrow(0, i, 1).unwrap(), &one.input, "rect batch");
+        assert_bits_eq(&batch.input.narrow(0, i, 1).unwrap(), &one.input, "rect batch");
         close_tensor(
             &out.cls_raw.narrow(0, i, 1).unwrap(),
             &pr.forward(&one).unwrap().cls_raw,
@@ -189,7 +188,7 @@ fn gpu_eval_train_open_letterbox_and_in_place_concat_match_cpu() {
 }
 
 #[test]
-fn fused_forward_reads_concatenations_in_place() {
+fn fused_forward_concat_in_place_and_upload_submissions() {
     with_locked_gpu(|dev, ctx| {
         let _g = no_grad();
         let mut m = FoloModel::new(ModelConfig::new("n", 4).unwrap()).unwrap();
@@ -203,10 +202,22 @@ fn fused_forward_reads_concatenations_in_place() {
         ctx.trace_begin();
         let got = m.forward(&xg).unwrap();
         let names: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
-        assert_eq!(names.iter().filter(|n| **n == "copy").count(), 0, "buffer copies: {names:?}");
-        assert!(names.iter().any(|n| n.ends_with("gemm_cat")), "no in-place concat: {names:?}");
+        assert!(names.iter().all(|n| *n != "copy") && names.iter().any(|n| n.ends_with("gemm_cat")));
         close_tensor(&got.box_raw, &want.box_raw, 2e-3, 2e-3, "box_raw");
         close_tensor(&got.cls_raw, &want.cls_raw, 2e-3, 2e-3, "cls_raw");
+
+        // Repeated detector loads submit weights in 1 submission without forward
+        let up_path = TestFile::new("f16-upload", "m.folo");
+        folo_model(3, "o2m", Some(0.0)).export(&up_path, FloatDType::F16).unwrap();
+        let file = ModelFile::open(&up_path).unwrap();
+        ctx.flush();
+        for dtype in [DType::F16, DType::F16, DType::F32] {
+            let before = ctx.work_stats().submissions;
+            let model = FoloModel::from_file_for_inference(&file, dev, dtype).unwrap();
+            assert_eq!(ctx.work_stats().submissions - before, 1);
+            drop(model);
+        }
+        ctx.sync().unwrap();
     });
 }
 
@@ -231,10 +242,10 @@ fn letterbox_on_device_splits_a_batch_above_the_buffer_limit() {
         .collect();
     let opts = LetterboxOptions::default();
     let boxes: Vec<_> = imgs.iter().map(|i| Letterbox::compute(i.width, i.height, 128, 128, &opts)).collect();
-    common::assert_bits_eq(
+    assert_bits_eq(
         &letterbox_on_device(&imgs, &boxes, dev).unwrap().unwrap(),
         &letterbox_on_host(&imgs, &boxes).unwrap(),
-        "split letterbox",
+        "split lb",
     );
 }
 
@@ -310,30 +321,19 @@ fn device_candidates_and_detections_match_cpu() {
         for fusion in [BoxFusion::None, BoxFusion::Dfl] {
             let nms = NmsConfig { conf, iou: 0.6, fusion, fusion_iou: 0.5, ..Default::default() };
             for (g, w) in gpu.detections(&nms).unwrap().iter().zip(cpu.detections(&nms).unwrap()) {
-                assert_eq!(g.len(), w.len());
-                assert!(g.iter().zip(&w).all(|(x, y)| x.class == y.class
-                    && (x.score - y.score).abs() <= 1e-6
-                    && x.bbox.to_array().iter().zip(y.bbox.to_array()).all(|(a, b)| (a - b).abs() <= 1e-2)));
+                assert!(
+                    g.len() == w.len()
+                        && g.iter().zip(&w).all(|(x, y)| x.class == y.class
+                            && (x.score - y.score).abs() <= 1e-6
+                            && x.bbox
+                                .to_array()
+                                .iter()
+                                .zip(y.bbox.to_array())
+                                .all(|(a, b)| (a - b).abs() <= 1e-2))
+                );
             }
         }
     }
-}
-
-#[test]
-fn repeated_detector_loads_submit_weights_without_a_forward() {
-    with_locked_gpu(|dev, ctx| {
-        let path = TestFile::new("f16-upload", "m.folo");
-        folo_model(3, "o2m", Some(0.0)).export(&path, FloatDType::F16).unwrap();
-        let file = ModelFile::open(&path).unwrap();
-        ctx.flush();
-        for dtype in [DType::F16, DType::F16, DType::F32] {
-            let before = ctx.work_stats().submissions;
-            let model = FoloModel::from_file_for_inference(&file, dev, dtype).unwrap();
-            assert_eq!(ctx.work_stats().submissions - before, 1);
-            drop(model);
-        }
-        ctx.sync().unwrap();
-    });
 }
 
 #[test]

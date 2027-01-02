@@ -46,21 +46,8 @@ fn unplanned(m: &FoloModel, x: &Tensor) -> Vec<u32> {
 #[track_caller]
 fn assert_replays<T: PartialEq + std::fmt::Debug>(m: &FoloModel, mut run: impl FnMut() -> T, want: &T) {
     let before = m.plan_replays();
-    for call in 0..3 {
-        assert_eq!(&run(), want, "call {call}");
-    }
+    (0..3).for_each(|c| assert_eq!(&run(), want, "call {c}"));
     assert!(m.plan_replays() > before, "no replay: {:?}", m.plan_refusal());
-}
-#[track_caller]
-fn until_replayed(m: &FoloModel, x: &Tensor, want: &[u32]) {
-    assert_replays(m, || bits(m, x), &want.to_vec());
-}
-#[track_caller]
-fn not_replayed(m: &FoloModel, x: &Tensor) -> Vec<u32> {
-    let before = m.plan_replays();
-    let b = bits(m, x);
-    assert_eq!(m.plan_replays(), before, "stale plan answered");
-    b
 }
 fn cand_bits(c: &[ImageCandidates]) -> Vec<Vec<u32>> {
     c.iter()
@@ -88,22 +75,37 @@ fn low_conf(conf: f32, fusion: BoxFusion) -> NmsConfig {
 }
 
 #[test]
-fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
+fn dense_and_candidate_first_forward_plans_retirement_threads_refusals_and_reregister() {
     with_locked_gpu(|dev, ctx| {
         let (_g, tc) = (no_grad(), ctx.tensor_cores());
-        // 1. Bit-identical across shapes, dtypes, and tensor cores
         for (dtype, cores) in gpu_modes(&ctx, Some(dev)) {
             ctx.set_tensor_cores(cores);
             let mut m = model(dev, 4, 0);
             m.to_dtype(dtype).unwrap();
             for dims in [[1, 3, 64, 96], [16, 3, 64, 64]] {
                 let x = rand_input(dims, 3, dev, dtype);
-                until_replayed(&m, &x, &unplanned(&m, &x));
+                assert_replays(&m, || bits(&m, &x), &unplanned(&m, &x));
             }
+            let (mut ms, mut rs) = (scored(model(dev, 4, 0)), scored(bare(dev, 4, 0)));
+            ms.to_dtype(dtype).unwrap();
+            rs.to_dtype(dtype).unwrap();
+            let xc = rand_input([2, 3, 96, 64], 12, dev, dtype);
+            for (fusion, score) in [
+                (BoxFusion::None, ScoreRule::None),
+                (BoxFusion::Dfl, ScoreRule::None),
+                (BoxFusion::Dfl, ScoreRule::DflRepulse),
+                (BoxFusion::Sebf, ScoreRule::DflCgr),
+            ] {
+                let nms = NmsConfig { score, ..low_conf(0.3, fusion) };
+                let want = cand_bits(&rs.predict_candidates(&xc, &nms).unwrap());
+                assert!(want.iter().all(|v| v.len() > 5));
+                assert_replays(&ms, || cand_bits(&ms.predict_candidates(&xc, &nms).unwrap()), &want);
+            }
+            assert_eq!(rs.plan_replays(), 0);
         }
         ctx.set_tensor_cores(tc);
 
-        // 2. Alternating shapes, models, and O2O/O2M head modes + held output safety
+        // Alternating shapes/models, held output safety, and O2O/O2M switching
         let (a, b) = (model(dev, 4, 0), model(dev, 4, 1));
         let xs =
             [rand_input([1, 3, 64, 64], 1, dev, DType::F32), rand_input([1, 3, 32, 96], 2, dev, DType::F32)];
@@ -128,9 +130,10 @@ fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
                 assert_eq!(bits(&a, &y), wy);
             }
         }
-        let held_bits: Vec<u32> =
-            f32s(&held.box_raw).into_iter().chain(f32s(&held.cls_raw)).map(f32::to_bits).collect();
-        assert_eq!(held_bits, want[0][0]);
+        assert_eq!(
+            f32s(&held.box_raw).into_iter().chain(f32s(&held.cls_raw)).map(f32::to_bits).collect::<Vec<_>>(),
+            want[0][0]
+        );
 
         let mut cfg = ModelConfig::new("n", 4).unwrap();
         cfg.head = "o2o".into();
@@ -149,16 +152,17 @@ fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
         }
         assert!(mo.plan_replays() >= 2);
 
-        // 3. Weight/device/dtype mutations and context switches/release retire plans
+        // Mutations, device round-trip, pool trim/release, global toggle, TC switch, and drop
         let (mut m, mut r) = (model(dev, 4, 0), bare(dev, 4, 0));
         let x7 = rand_input([1, 3, 64, 64], 7, dev, DType::F32);
         let mut prev = bits(&r, &x7);
-        until_replayed(&m, &x7, &prev);
+        assert_replays(&m, || bits(&m, &x7), &prev);
         let mut check_retire = |m: &mut FoloModel, r: &mut FoloModel, diff: bool| {
             let next = bits(r, &x7);
             assert!(!diff || next != prev);
-            assert_eq!(not_replayed(m, &x7), next);
-            until_replayed(m, &x7, &next);
+            let before = m.plan_replays();
+            assert_eq!((bits(m, &x7), m.plan_replays()), (next.clone(), before));
+            assert_replays(m, || bits(m, &x7), &next);
             prev = next;
         };
         for t in [&mut m, &mut r] {
@@ -179,21 +183,20 @@ fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
         assert!(bits(&m, &x7) == prev && m.plan_replays() > b0);
         ctx.release_memory().unwrap();
         assert_eq!(ctx.plan_stats(), (0, 0));
-        until_replayed(&m, &x7, &prev);
+        assert_replays(&m, || bits(&m, &x7), &prev);
         ctx.set_forward_plans(false);
         let b1 = m.plan_replays();
         (0..3).for_each(|_| assert_eq!(bits(&m, &x7), prev));
         assert_eq!(m.plan_replays(), b1);
         ctx.set_forward_plans(true);
-        let tc0 = ctx.tensor_cores();
-        ctx.set_tensor_cores(!tc0);
-        assert!(bits(&m, &x7).len() == prev.len());
-        ctx.set_tensor_cores(tc0);
-        let held = ctx.plan_stats().0;
+        ctx.set_tensor_cores(!tc);
+        assert_eq!(bits(&m, &x7).len(), prev.len());
+        ctx.set_tensor_cores(tc);
+        let held_n = ctx.plan_stats().0;
         drop(m);
-        assert!(ctx.plan_stats().0 < held || held == 0);
+        assert!(ctx.plan_stats().0 < held_n || held_n == 0);
 
-        // 4. Multi-threaded forwarding on one model + refusals (grad, train, trace) + Predictor opt-in
+        // Multi-threaded forwarding, refusals (train/trace/grad), and Predictor opt-in
         let mt = model(dev, 4, 0);
         let mxs: Vec<_> = (0..4).map(|i| rand_input([1, 3, 32, 64], 20 + i, dev, DType::F32)).collect();
         let mwant: Vec<_> = mxs.iter().map(|x| unplanned(&mt, x)).collect();
@@ -229,57 +232,29 @@ fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
             let _ = pred.model().forward(&x9).unwrap();
         });
         assert!(pred.model().plan_replays() > 0);
-    });
-}
 
-#[test]
-fn candidate_first_forward_plans_dfl_thresholds_overflow_and_reregister() {
-    with_locked_gpu(|dev, ctx| {
-        let (_g, tc) = (no_grad(), ctx.tensor_cores());
-        for (dtype, cores) in gpu_modes(&ctx, Some(dev)) {
-            ctx.set_tensor_cores(cores);
-            let (mut m, mut r) = (scored(model(dev, 4, 0)), scored(bare(dev, 4, 0)));
-            m.to_dtype(dtype).unwrap();
-            r.to_dtype(dtype).unwrap();
-            let x = rand_input([2, 3, 96, 64], 12, dev, dtype);
-            for (fusion, score) in [
-                (BoxFusion::None, ScoreRule::None),
-                (BoxFusion::Dfl, ScoreRule::None),
-                (BoxFusion::Dfl, ScoreRule::DflRepulse),
-                (BoxFusion::Sebf, ScoreRule::DflCgr),
-            ] {
-                let nms = NmsConfig { score, ..low_conf(0.3, fusion) };
-                let want = cand_bits(&r.predict_candidates(&x, &nms).unwrap());
-                assert!(want.iter().all(|v| v.len() > 5));
-                assert_replays(&m, || cand_bits(&m.predict_candidates(&x, &nms).unwrap()), &want);
-            }
-            assert_eq!(r.plan_replays(), 0);
-        }
-        ctx.set_tensor_cores(tc);
-
-        // Threshold change gets its own plan + overflow fallback to dense head
-        let (m, r) = (scored(model(dev, 4, 0)), scored(bare(dev, 4, 0)));
+        // Candidate-first threshold plans, overflow fallback, and re-registered context refresh
+        let (mc, rc) = (scored(model(dev, 4, 0)), scored(bare(dev, 4, 0)));
         let x13 = rand_input([1, 3, 64, 64], 13, dev, DType::F32);
         let (ca, cb) = (low_conf(0.45, BoxFusion::None), low_conf(0.5, BoxFusion::None));
         let (wa, wb) = (
-            cand_bits(&r.predict_candidates(&x13, &ca).unwrap()),
-            cand_bits(&r.predict_candidates(&x13, &cb).unwrap()),
+            cand_bits(&rc.predict_candidates(&x13, &ca).unwrap()),
+            cand_bits(&rc.predict_candidates(&x13, &cb).unwrap()),
         );
         assert_ne!(wa, wb);
-        assert_replays(&m, || cand_bits(&m.predict_candidates(&x13, &ca).unwrap()), &wa);
-        assert_replays(&m, || cand_bits(&m.predict_candidates(&x13, &cb).unwrap()), &wb);
-        let b0 = m.plan_replays();
-        assert_eq!((cand_bits(&m.predict_candidates(&x13, &ca).unwrap()), m.plan_replays()), (wa, b0 + 1));
+        assert_replays(&mc, || cand_bits(&mc.predict_candidates(&x13, &ca).unwrap()), &wa);
+        assert_replays(&mc, || cand_bits(&mc.predict_candidates(&x13, &cb).unwrap()), &wb);
+        let b2 = mc.plan_replays();
+        assert_eq!((cand_bits(&mc.predict_candidates(&x13, &ca).unwrap()), mc.plan_replays()), (wa, b2 + 1));
 
         let x320 = rand_input([1, 3, 320, 320], 14, dev, DType::F32);
         for fusion in [BoxFusion::None, BoxFusion::Dfl] {
             let nms = low_conf(0.0, fusion);
-            let got = r.predict_candidates(&x320, &nms).unwrap();
+            let got = rc.predict_candidates(&x320, &nms).unwrap();
             assert!(got[0].cands.iter().filter(|c| c.anchor < 1600).count() > 1024);
-            assert_replays(&m, || cand_bits(&m.predict_candidates(&x320, &nms).unwrap()), &cand_bits(&got));
+            assert_replays(&mc, || cand_bits(&mc.predict_candidates(&x320, &nms).unwrap()), &cand_bits(&got));
         }
 
-        // Re-registered context at same device slot refreshes DFL bin cache
         let (dev7, nms, mut first) = (Device::Gpu(7), low_conf(0.3, BoxFusion::Dfl), None);
         for _ in 0..2 {
             folo_gpu::register(GpuContext::new().unwrap(), dev7).unwrap();
