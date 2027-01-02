@@ -1,4 +1,4 @@
-// Shared UI/router/list plumbing for Studio routes: live-region announcer, Escape guard, timed flags, ?new=1, clocks, hub-reset, and URL list sync.
+// Shared UI/router/list plumbing for Studio routes: live-region announcer, Escape guard, timed flags, ?new=1, clocks, hub-reset, URL list sync, dialog form/confirm hooks, and cloud resources.
 import { computed, effect, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
