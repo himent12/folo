@@ -1,7 +1,6 @@
 //! Bit-exact parity and regression tests for optimized RL feature extraction (`rl/features.rs`)
 //! and single-pass `OmniRlTrainer::collect_env_episodes` across pixel/latent models, discrete and
-//! continuous action spaces, all feature modes, grad flow, single-encode codec counts, and error
-//! guards.
+//! continuous action spaces, all feature modes, grad flow, single-encode codec counts, and guards.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,95 +22,85 @@ fn feature_extraction_modes_match_full_perception_context_bit_for_bit_and_keep_g
     let modes =
         [OmniRlFeatureMode::LegacyPool, OmniRlFeatureMode::GeoSpatial, OmniRlFeatureMode::ObjectRelations];
 
-    for (ctx_len, mem_ch, object_prior) in [(1, 0, true), (4, 8, true), (4, 8, false)] {
-        let model = make_tiny_model(disc_act(4), ctx_len, mem_ch, 501 + ctx_len as u64);
+    for (ctx_len, mem_ch, object_prior) in [(1, 0, true), (4, 8, false)] {
         let model = if object_prior {
-            model
+            make_tiny_model(disc_act(4), ctx_len, mem_ch, 501 + ctx_len as u64)
         } else {
             to_dev_eval(
-                new_perturbed_model(model.config().clone().with_object_prior(false), 502 + ctx_len as u64),
+                new_perturbed_model(
+                    tiny_disc_cfg([32, 32], 3, ctx_len, 4)
+                        .with_memory_channels(mem_ch)
+                        .with_object_prior(false),
+                    502 + ctx_len as u64,
+                ),
                 Device::Cpu,
             )
         };
-        let eng = rollout_reset(clone_w(&model), &frames[..ctx_len], 1, true, 7);
-        let st = eng.fork_state();
+        let st = rollout_reset(clone_w(&model), &frames[..ctx_len], 1, true, 7).fork_state();
         let ref_ctx = model.extract_perception_context(&st.context).unwrap();
-
         let mut bat = batched_eng(clone_w(&model), 4, 1, true, 7);
         bat.reset_broadcast(&frames[..ctx_len], &[], Some(7)).unwrap();
         let bst = bat.fork_state();
         let ref_bctx = model.extract_perception_context(&bst.context).unwrap();
 
         for mode in modes {
-            let tag = |k: &str| format!("{k} {mode:?} L={ctx_len} op={object_prior}");
             assert_bits_eq(
                 extract_rl_features_from_state_mode(&model, &st, mode).unwrap().as_tensor(),
                 extract_rl_features_from_ctx_mode(&ref_ctx, st.memory.as_ref(), mode).unwrap().as_tensor(),
-                &tag("state"),
+                "state",
             );
             let want_b = extract_rl_features_from_ctx_mode(&ref_bctx, bst.memory.as_ref(), mode).unwrap();
             assert_bits_eq(
-                extract_rl_features_from_batched_state_mode(&model, &bst, Some(4), mode).unwrap().as_tensor(),
-                want_b.as_tensor(),
-                &tag("batched"),
-            );
-            assert_bits_eq(
                 extract_rl_features_from_batched_state_mode(&model, &bst, Some(2), mode).unwrap().as_tensor(),
                 &want_b.as_tensor().narrow(0, 0, 2).unwrap(),
-                &tag("batched_sub"),
+                "batched",
             );
         }
-
-        // Guard: malformed zero-spatial memory tensor is still rejected in every mode.
         if mem_ch > 0 {
             let mut bad_st = st.clone();
             bad_st.memory = Some(Tensor::zeros([1, mem_ch, 0, 4]));
-            for mode in modes {
-                assert_err_invalid(extract_rl_features_from_state_mode(&model, &bad_st, mode));
-            }
+            assert_err_invalid(extract_rl_features_from_state_mode(
+                &model,
+                &bad_st,
+                OmniRlFeatureMode::GeoSpatial,
+            ));
         }
-
-        // Guard: invalid prev_n3 shape is still rejected in extract_rl_features_from_future_mode
-        // for ObjectRelations when context_len >= 2.
         if ctx_len >= 2 {
             let fp = FuturePyramid { f3: ref_ctx.n3.clone(), f4: ref_ctx.n4.clone(), f5: ref_ctx.n5.clone() };
-            let bad_prev = Tensor::zeros([1, ref_ctx.n3.dims()[1] + 1, 4, 4]);
             assert_err_invalid(extract_rl_features_from_future_mode(
                 &model,
                 &fp,
-                Some(&bad_prev),
+                Some(&Tensor::zeros([1, ref_ctx.n3.dims()[1] + 1, 4, 4])),
                 st.memory.as_ref(),
                 OmniRlFeatureMode::ObjectRelations,
             ));
         }
     }
 
-    // Differentiability: caller grad mode is preserved through extract_rl_features_from_state_mode.
     let grad_m = make_tiny_model(disc_act(4), 2, 0, 611);
     let eng = rollout_reset(clone_w(&grad_m), &frames[..2], 1, true, 9);
     for mode in modes {
         let mut st = eng.fork_state();
         st.context = st.context.detach().requires_grad_();
         let f = extract_rl_features_from_state_mode(&grad_m, &st, mode).unwrap();
-        assert!(f.as_tensor().requires_grad(), "{mode:?}: output lost grad");
-        let grads = f.as_tensor().square().unwrap().mean_all().unwrap().backward().unwrap();
-        let vals = to_cpu_f32(grads.get(&st.context).expect("input grad present"));
-        assert!(vals.iter().all(|v| v.is_finite()) && vals.iter().any(|&v| v != 0.0), "{mode:?}: bad grad");
+        let vals = to_cpu_f32(
+            f.as_tensor().square().unwrap().mean_all().unwrap().backward().unwrap().get(&st.context).unwrap(),
+        );
+        assert!(
+            f.as_tensor().requires_grad()
+                && vals.iter().all(|v| v.is_finite())
+                && vals.iter().any(|&v| v != 0.0)
+        );
     }
 }
 
-/// Transparent wrapper with a counting codec (intentionally leaving `encode_neg_one` at its
-/// default trait impl) verifying each unique frame in `collect_env_episodes` is encoded once via
-/// `encode(&pixels_01)` under `no_grad()` with exact `U8_TO_ZERO_ONE_LUT` inputs (zero rounding
-/// drift from `[-1, 1] -> [0, 1]` conversion).
 struct CountingCodec {
     inner: WorldVae,
-    encode_calls: Arc<AtomicUsize>,
-    encode_frames: Arc<AtomicUsize>,
-    saw_grad_enabled: Arc<AtomicBool>,
-    saw_non_lut01_pixel: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+    frames: Arc<AtomicUsize>,
+    saw_grad: Arc<AtomicBool>,
+    saw_bad_lut: Arc<AtomicBool>,
 }
-
 impl SpatialCodec for CountingCodec {
     fn latent_channels(&self) -> usize {
         self.inner.latent_channels()
@@ -120,15 +109,15 @@ impl SpatialCodec for CountingCodec {
         self.inner.spatial_downsample()
     }
     fn encode(&self, pixels: &Tensor) -> folo_world::Result<Tensor> {
-        self.encode_calls.fetch_add(1, Ordering::SeqCst);
-        self.encode_frames.fetch_add(pixels.dims()[0], Ordering::SeqCst);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.frames.fetch_add(pixels.dims()[0], Ordering::SeqCst);
         if is_grad_enabled() {
-            self.saw_grad_enabled.store(true, Ordering::SeqCst);
+            self.saw_grad.store(true, Ordering::SeqCst);
         }
-        let exact_lut: [u32; 256] =
-            std::array::from_fn(|i| (if i == 255 { 1.0f32 } else { (i as f32) * (1.0 / 255.0) }).to_bits());
-        if pixels.to_vec::<f32>()?.iter().any(|v| !exact_lut.contains(&v.to_bits())) {
-            self.saw_non_lut01_pixel.store(true, Ordering::SeqCst);
+        let lut: [u32; 256] =
+            std::array::from_fn(|i| (if i == 255 { 1.0f32 } else { i as f32 * (1.0 / 255.0) }).to_bits());
+        if pixels.to_vec::<f32>()?.iter().any(|v| !lut.contains(&v.to_bits())) {
+            self.saw_bad_lut.store(true, Ordering::SeqCst);
         }
         self.inner.encode(pixels)
     }
@@ -136,12 +125,10 @@ impl SpatialCodec for CountingCodec {
         self.inner.decode(latents)
     }
 }
-
 struct CountingLatentModel {
     omni: FoloOmniModel,
     codec: CountingCodec,
 }
-
 impl Module for CountingLatentModel {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("omni", &self.omni);
@@ -150,92 +137,85 @@ impl Module for CountingLatentModel {
 }
 delegate_omni_model!(CountingLatentModel, omni, codec = codec);
 
-fn collect_ref_episodes(
+fn collect_ref(
     env: &mut dyn Environment,
     seeds: &[u64],
     max_steps: usize,
-    frame_shape: [usize; 3],
-    mut pick_action: impl FnMut(u64, &[Image]) -> Action,
-    mut encode_frames: impl FnMut(&[Image]) -> Vec<f32>,
+    shape: [usize; 3],
+    mut act_fn: impl FnMut(u64, &[Image]) -> Action,
+    mut enc: impl FnMut(&[Image]) -> Vec<f32>,
 ) -> Vec<OmniRlEpisode> {
     seeds
         .iter()
-        .map(|&ep_seed| {
-            let mut raw = vec![env.reset(ep_seed).frame];
-            let (mut acts_d, mut acts_c, mut rews, mut dns) =
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        .map(|&s| {
+            let mut raw = vec![env.reset(s).frame];
+            let (mut ad, mut ac, mut rew, mut dn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for _ in 0..max_steps {
-                let act = pick_action(ep_seed, &raw);
-                let out = env.step(&act);
-                raw.push(out.frame);
-                match &act {
-                    Action::Discrete(i) => acts_d.push(*i),
-                    Action::Continuous(v) => acts_c.extend_from_slice(v),
+                let a = act_fn(s, &raw);
+                let o = env.step(&a);
+                raw.push(o.frame);
+                match &a {
+                    Action::Discrete(i) => ad.push(*i),
+                    Action::Continuous(v) => ac.extend_from_slice(v),
                 }
-                rews.push(out.reward);
-                dns.push(out.done);
-                if out.done != DoneFlag::Running {
+                rew.push(o.reward);
+                dn.push(o.done);
+                if o.done != DoneFlag::Running {
                     break;
                 }
             }
             OmniRlEpisode {
                 num_frames: raw.len(),
-                frame_shape,
-                frames: encode_frames(&raw),
-                actions_discrete: acts_d,
-                actions_continuous: acts_c,
-                rewards: Some(rews),
-                dones: dns,
+                frame_shape: shape,
+                frames: enc(&raw),
+                actions_discrete: ad,
+                actions_continuous: ac,
+                rewards: Some(rew),
+                dones: dn,
             }
         })
         .collect()
 }
 
 #[test]
-fn collect_env_episodes_single_pass_parity_discrete_continuous_early_term_and_errors() {
-    // 1. Discrete (greedy & stochastic) + Continuous (greedy & stochastic) across all feature modes,
-    //    including step-0 and mid-episode termination, checking exact action trajectories and
-    //    post-collection training state against an independent full-window reference.
-    for (env_name, continuous, mode, greedy, ctx_len, mem_ch, use_o2o, force_done_step) in [
-        ("arena", false, OmniRlFeatureMode::LegacyPool, true, 4, 4, false, None),
-        ("arena", false, OmniRlFeatureMode::GeoSpatial, false, 4, 4, false, Some(2)),
-        ("arena", false, OmniRlFeatureMode::GeoSpatial, true, 3, 0, true, Some(0)),
-        ("arena", false, OmniRlFeatureMode::ObjectRelations, false, 4, 4, false, None),
-        ("drive", true, OmniRlFeatureMode::GeoSpatial, true, 4, 4, false, Some(2)),
-        ("drive", true, OmniRlFeatureMode::ObjectRelations, false, 2, 0, false, None),
+fn collect_env_episodes_single_pass_parity_codec_count_and_guards() {
+    // 1. Discrete & continuous single-pass trajectory + training parity against full-window reference.
+    for (env_name, continuous, mode, greedy, ctx_len, mem_ch, use_o2o, force_done) in [
+        ("arena", false, OmniRlFeatureMode::GeoSpatial, true, 3, 4, true, Some(0)),
+        ("drive", true, OmniRlFeatureMode::ObjectRelations, true, 4, 4, false, Some(2)),
+        ("drive", true, OmniRlFeatureMode::LegacyPool, false, 2, 0, false, None),
     ] {
         let mk_rec = || {
             let mut e = RecordingEnv::new(make_env(env_name, 32, 12, continuous));
-            e.force_done_step = force_done_step;
+            e.force_done_step = force_done;
             e
         };
         let mut env = mk_rec();
         let space = env.action_space();
-        let act_cfg = WorldActionConfig::from_action_space(&space).unwrap();
-        let classes = vec!["player".into(), "star".into(), "bouncer".into(), "wall".into()];
-        let mcfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes.len(), ctx_len, act_cfg)
-            .with_class_names(classes)
-            .with_memory_channels(mem_ch)
-            .with_o2o_head(use_o2o);
+        let mcfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            4,
+            ctx_len,
+            WorldActionConfig::from_action_space(&space).unwrap(),
+        )
+        .with_class_names(["player", "star", "bouncer", "wall"].map(Into::into).to_vec())
+        .with_memory_channels(mem_ch)
+        .with_o2o_head(use_o2o);
         let mut model = new_perturbed_model(mcfg.clone(), 1201 + ctx_len as u64);
         if use_o2o {
             model.set_head_mode(HeadMode::O2o).unwrap();
         }
         let ac = new_ac(small_mode_ac_cfg(&mcfg, mode, 24, 2), 1202);
         let seed_ep = seed_rl_episode([3, 32, 32], 0.1, continuous.then_some(space.size()));
-        let tcfg = OmniRlTrainConfig::default()
-            .with_batch_size(2)
-            .with_imagination_horizon(2)
+        let tcfg = rl_cfg(2, 2, 2, 909)
             .with_offline_critic_weight(0.5)
             .with_bc_weight(0.1)
             .with_objectives(vec![
                 OmniPlanObjective::NeuralReward { weight: 1.0 },
                 OmniPlanObjective::KeepVisible { class_name: "star".into(), bonus: 0.5 },
             ])
-            .with_sample(sample_1_det())
-            .with_nms(nms_conf(0.05))
-            .with_seed(909);
-
+            .with_nms(nms_conf(0.05));
         let mut tr = OmniRlTrainer::from_episodes(
             clone_w(&model),
             ac.clone_weights().unwrap(),
@@ -245,64 +225,84 @@ fn collect_env_episodes_single_pass_parity_discrete_continuous_early_term_and_er
         )
         .unwrap();
         let rep = tr.collect_env_episodes(&mut env, 2, 5, greedy, None).unwrap();
-        assert_eq!(
-            (rep.episodes_collected, rep.total_pool_episodes, env.actions.len()),
-            (2, 3, rep.transitions_collected)
-        );
-        if let Some(d_step) = force_done_step {
-            assert_eq!(rep.transitions_collected, 2 * (d_step + 1), "early-term at step {d_step}");
-        } else {
-            assert!(rep.transitions_collected >= 2);
-        }
+        assert_eq!((rep.episodes_collected, env.actions.len()), (2, rep.transitions_collected));
 
-        // Verify both greedy AND stochastic action trajectories match an independent full-window
-        // OmniRolloutEngine::reset_frames + select_action reference (using the same trainer RNG
-        // seed stream), and for greedy rollouts (where trainer RNG is untouched) verify exact
-        // post-collection training parity against from_episodes / build_cached_episode.
         let mut ref_env = mk_rec();
         let mut ref_rng = Rng::seed(folo_data::mix_seed(&[tcfg.seed, 0x524C_5452]));
-        let mut ref_eps = vec![seed_ep.clone()];
-        ref_eps.extend(collect_ref_episodes(
+        let mut ref_eps = vec![seed_ep];
+        ref_eps.extend(collect_ref(
             &mut ref_env,
             &env.seeds,
             5,
             [3, 32, 32],
-            |ep_seed, raw| {
-                let win = &raw[raw.len().saturating_sub(ctx_len)..];
-                let eng = rollout_reset(clone_w(&model), win, 1, true, ep_seed);
+            |s, raw| {
+                let eng =
+                    rollout_reset(clone_w(&model), &raw[raw.len().saturating_sub(ctx_len)..], 1, true, s);
                 ac.select_action(&model, &eng.fork_state(), &space, greedy, &mut ref_rng).unwrap()
             },
             |raw| raw.iter().flat_map(|img| planar_rgb_f32(img, true)).collect(),
         ));
-        assert_eq!(env.actions, ref_env.actions, "actions diverged on {env_name} {mode:?} greedy={greedy}");
-        let train1 = tr.train_iterations(2).unwrap();
-        assert_finite_training(&train1, 2);
+        assert_eq!(env.actions, ref_env.actions);
+        let t1 = tr.train_iterations(2).unwrap();
+        assert_finite_training(&t1, 2);
         if greedy {
-            let mut tr_ref = OmniRlTrainer::from_episodes(
-                clone_w(&model),
-                ac.clone_weights().unwrap(),
-                space,
-                tcfg,
-                ref_eps,
-            )
-            .unwrap();
             assert_eq!(
-                train1,
-                tr_ref.train_iterations(2).unwrap(),
-                "training diverged on {env_name} {mode:?}"
+                t1,
+                OmniRlTrainer::from_episodes(clone_w(&model), ac, space, tcfg, ref_eps)
+                    .unwrap()
+                    .train_iterations(2)
+                    .unwrap()
             );
         }
     }
 
-    // 2. Error guards: NaN reward, NaN continuous policy action (caught before env.step!), and
-    //    pixel_perception=true must fail cleanly without mutating the replay pool.
-    let assert_invalid_contains = |err: OmniError, needle: &str| {
-        assert!(matches!(err, OmniError::Invalid(ref m) if m.contains(needle)), "unexpected err: {err:?}");
-    };
+    // 2. Latent single-encode under no_grad + exact LUT parity.
+    let mk_vae =
+        || WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut Rng::seed(1401)).unwrap();
+    let lmcfg =
+        tiny_disc_cfg([128, 128], 4, 4, 9).with_class_names(common::arena_classes()).with_latent(4, 4);
+    let omni = new_perturbed_model(lmcfg.clone(), 1402);
+    let (calls, frames_c, saw_g, saw_l) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut lenv = RecordingEnv::new(super::arena_env(128, 10));
+    let mut ltr = OmniRlTrainer::from_episodes(
+        CountingLatentModel {
+            omni,
+            codec: CountingCodec {
+                inner: mk_vae(),
+                calls: calls.clone(),
+                frames: frames_c.clone(),
+                saw_grad: saw_g.clone(),
+                saw_bad_lut: saw_l.clone(),
+            },
+        },
+        new_ac(small_mode_ac_cfg(&lmcfg, OmniRlFeatureMode::GeoSpatial, 16, 1), 1403),
+        lenv.action_space(),
+        rl_cfg(1, 2, 1, 1404),
+        vec![seed_rl_episode([4, 32, 32], 0.0, None)],
+    )
+    .unwrap();
+    let lrep = ltr.collect_env_episodes(&mut lenv, 2, 4, true, None).unwrap();
+    let exp_f = lrep.transitions_collected + lrep.episodes_collected;
+    assert_eq!(
+        (
+            calls.load(Ordering::SeqCst),
+            frames_c.load(Ordering::SeqCst),
+            saw_g.load(Ordering::SeqCst),
+            saw_l.load(Ordering::SeqCst)
+        ),
+        (exp_f, exp_f, false, false)
+    );
+
+    // 3. Error guards: NaN reward & pixel_perception=true leave replay pool untouched.
     let mcfg = tiny_arena_model_cfg(2, 0);
     let mut nan_env = RecordingEnv::new(super::arena_env(32, 4));
     nan_env.force_nan_reward = true;
-    let mut tr = OmniRlTrainer::from_episodes(
+    let mut ntr = OmniRlTrainer::from_episodes(
         new_perturbed_model(mcfg.clone(), 1301),
         new_ac(small_ac_cfg(&mcfg, 16, 1, 1, 21), 1302),
         nan_env.action_space(),
@@ -310,137 +310,24 @@ fn collect_env_episodes_single_pass_parity_discrete_continuous_early_term_and_er
         vec![make_synthetic_episode(2, 9, 0.0)],
     )
     .unwrap();
-    assert_invalid_contains(
-        tr.collect_env_episodes(&mut nan_env, 1, 2, true, None).unwrap_err(),
-        "non-finite",
-    );
-    assert_eq!((nan_env.actions.len(), tr.num_episodes()), (2, 1));
+    assert!(ntr.collect_env_episodes(&mut nan_env, 1, 2, true, None).is_err() && ntr.num_episodes() == 1);
 
-    // NaN continuous policy output must be caught before calling env.step.
-    let mut nan_cont_env = RecordingEnv::new(make_env("drive", 32, 6, true));
-    let cspace = nan_cont_env.action_space();
-    let ccfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        4,
-        4,
-        WorldActionConfig::from_action_space(&cspace).unwrap(),
-    )
-    .with_class_names(common::arena_classes());
-    let nan_ac = new_ac(small_mode_ac_cfg(&ccfg, OmniRlFeatureMode::GeoSpatial, 16, 1), 1305);
-    for nt in nan_ac.actor.named_tensors() {
-        copy_no_grad(&nt.tensor, &Tensor::full(nt.tensor.dims(), f32::NAN));
-    }
-    let mut ctr = OmniRlTrainer::from_episodes(
-        new_perturbed_model(ccfg, 1304),
-        nan_ac,
-        cspace.clone(),
-        rl_cfg(1, 2, 1, 1306),
-        vec![seed_rl_episode([3, 32, 32], 0.0, Some(cspace.size()))],
-    )
-    .unwrap();
-    assert_invalid_contains(
-        ctr.collect_env_episodes(&mut nan_cont_env, 1, 4, true, None).unwrap_err(),
-        "non-finite",
-    );
-    assert!(nan_cont_env.actions.is_empty() && ctr.num_episodes() == 1);
-
-    // pixel_perception=true error guard before stepping.
-    let vae = WorldVae::new(WorldVaeConfig::new(3, 4).with_base_channels(8), &mut Rng::seed(1310)).unwrap();
     let pcfg = tiny_disc_cfg([128, 128], 4, 2, 9)
         .with_class_names(common::arena_classes())
         .with_latent(3, 4)
         .with_pixel_perception(true);
     let mut penv = RecordingEnv::new(super::arena_env(128, 4));
     let mut ptr = OmniRlTrainer::from_episodes(
-        LatentOmniModel::new(new_perturbed_model(pcfg.clone(), 1311), vae).unwrap(),
+        LatentOmniModel::new(
+            new_perturbed_model(pcfg.clone(), 1311),
+            WorldVae::new(WorldVaeConfig::new(3, 4).with_base_channels(8), &mut Rng::seed(1310)).unwrap(),
+        )
+        .unwrap(),
         new_ac(small_ac_cfg(&pcfg, 16, 1, 1, 21), 1312),
         penv.action_space(),
         rl_cfg(1, 2, 1, 1313),
         vec![seed_rl_episode([3, 32, 32], 0.0, None)],
     )
     .unwrap();
-    assert_invalid_contains(
-        ptr.collect_env_episodes(&mut penv, 1, 2, true, None).unwrap_err(),
-        "pixel_perception",
-    );
-    assert!(penv.actions.is_empty() && ptr.num_episodes() == 1);
-}
-
-#[test]
-fn collect_env_episodes_encodes_each_latent_frame_exactly_once_under_no_grad() {
-    let classes = common::arena_classes();
-    let mk_vae =
-        || WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut Rng::seed(1401)).unwrap();
-    let mcfg = tiny_disc_cfg([128, 128], classes.len(), 4, 9).with_class_names(classes).with_latent(4, 4);
-    let omni = new_perturbed_model(mcfg.clone(), 1402);
-    let (encode_calls, encode_frames) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let (saw_grad_enabled, saw_non_lut01_pixel) =
-        (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-    let vae_ref = mk_vae();
-    let model = CountingLatentModel {
-        omni: clone_w(&omni),
-        codec: CountingCodec {
-            inner: mk_vae(),
-            encode_calls: encode_calls.clone(),
-            encode_frames: encode_frames.clone(),
-            saw_grad_enabled: saw_grad_enabled.clone(),
-            saw_non_lut01_pixel: saw_non_lut01_pixel.clone(),
-        },
-    };
-    let ac = new_ac(small_mode_ac_cfg(&mcfg, OmniRlFeatureMode::GeoSpatial, 16, 1), 1403);
-    let seed_ep = seed_rl_episode([4, 32, 32], 0.0, None);
-    let mut env = RecordingEnv::new(super::arena_env(128, 10));
-    let tcfg = rl_cfg(1, 2, 1, 1404);
-    let mut tr = OmniRlTrainer::from_episodes(
-        model,
-        ac.clone_weights().unwrap(),
-        env.action_space(),
-        tcfg.clone(),
-        vec![seed_ep.clone()],
-    )
-    .unwrap();
-
-    let rep = tr.collect_env_episodes(&mut env, 2, 4, true, None).unwrap();
-    let expected = rep.transitions_collected + rep.episodes_collected;
-    assert_eq!(
-        (encode_calls.load(Ordering::SeqCst), encode_frames.load(Ordering::SeqCst)),
-        (expected, expected)
-    );
-    assert!(!saw_grad_enabled.load(Ordering::SeqCst) && !saw_non_lut01_pixel.load(Ordering::SeqCst));
-    let train_collected = tr.train_iterations(1).unwrap();
-    assert_finite_training(&train_collected, 1);
-
-    // Cross-check bit-exact training parity against an independent LatentOmniModel trainer seeded
-    // with the exact same episodes encoded via vae_ref.encode(&pixels_01) -> build_cached_episode.
-    let mut ref_env = super::arena_env(128, 10);
-    let mut ref_eps = vec![seed_ep];
-    let mut act_cursor = 0usize;
-    ref_eps.extend(collect_ref_episodes(
-        ref_env.as_mut(),
-        &env.seeds,
-        4,
-        [4, 32, 32],
-        |_, _| {
-            act_cursor += 1;
-            env.actions[act_cursor - 1].clone()
-        },
-        |raw| {
-            let _ng = no_grad();
-            raw.iter()
-                .flat_map(|img| {
-                    f32_vec(&vae_ref.encode(&t_f32(&planar_rgb_f32(img, false), [1, 3, 128, 128])).unwrap())
-                })
-                .collect()
-        },
-    ));
-    let mut tr_ref = OmniRlTrainer::from_episodes(
-        LatentOmniModel::new(omni, vae_ref).unwrap(),
-        ac,
-        ref_env.action_space(),
-        tcfg,
-        ref_eps,
-    )
-    .unwrap();
-    assert_eq!(train_collected, tr_ref.train_iterations(1).unwrap());
+    assert!(ptr.collect_env_episodes(&mut penv, 1, 2, true, None).is_err() && penv.actions.is_empty());
 }

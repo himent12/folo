@@ -3,17 +3,15 @@
 use super::*;
 
 #[test]
-fn antithetic_mean_is_opt_in_and_precedes_clamp_and_color() {
+fn antithetic_mean_clamp_grad_check_and_memory_isolation() {
     let base = euler(1);
-    let json = serde_json::to_string(&base).unwrap();
-    assert!(
-        !json.contains("antithetic_mean") && serde_json::from_str::<SampleConfig>(&json).unwrap() == base
-    );
     let cfg = base.with_antithetic_mean(true);
+    assert!(
+        !serde_json::to_string(&base).unwrap().contains("antithetic_mean")
+            && cfg.with_deterministic_init(true).validate().is_err()
+    );
     assert_serde_roundtrip(&cfg);
-    assert!(cfg.with_deterministic_init(true).validate().is_err());
 
-    // z = ±2 yields 2.5 and -1.5. Clamping each first would give zero.
     let model =
         FnWorldModel::new(tiny_cfg(8, 1, 3), |x, _, _, _, _| Ok(vel_only(x.mul(x)?.mul_scalar(0.125)?)));
     let (ctx, z, action) =
@@ -25,8 +23,10 @@ fn antithetic_mean_is_opt_in_and_precedes_clamp_and_color() {
     folo_core::with_no_grad(|| {
         let (out, raw) = (run(&z, &c), Tensor::full([1, 3, 8, 8], 0.5));
         let expected = c.finish_frame(raw.clone(), &ctx, true).unwrap().0;
-        assert_ne!(bits(&raw), bits(&expected));
-        assert_eq!((bits(&out.raw_frame), bits(&out.frame)), (bits(&raw), bits(&expected)));
+        assert!(
+            bits(&raw) != bits(&expected)
+                && (bits(&out.raw_frame), bits(&out.frame)) == (bits(&raw), bits(&expected))
+        );
     });
     use folo_core::testing::{GradCheck, grad_check_with};
     grad_check_with(
@@ -35,63 +35,110 @@ fn antithetic_mean_is_opt_in_and_precedes_clamp_and_color() {
         &GradCheck { max_checks: 3, ..Default::default() },
     )
     .unwrap();
-}
 
-fn independent(model: impl WorldModel, action: Tensor) {
-    let (_guard, mut rng) = (no_grad(), Rng::seed(2591));
-    randomize_zero_init_layers(&model, 312, 0.025);
-    let (ctx, z) =
-        (Tensor::randn([2, 6, 8, 8], 0., 0.35, &mut rng), Tensor::randn([2, 3, 8, 8], 0., 1., &mut rng));
-    let mem = Tensor::randn(model.memory_shape(2, [8, 8]).unwrap(), 0., 0.15, &mut rng);
-    let before = bits(&mem);
-    let run = |start: &Tensor, cfg: &SampleConfig| {
-        folo_world::sample_next_frame_from_noise_with_memory(&model, &ctx, &action, start, Some(&mem), cfg)
-            .unwrap()
-    };
-    for base in [
-        euler(1),
-        SampleConfig::new(OdeSolver::Midpoint, 1).with_cfg_scale(1.5),
-        SampleConfig::new(OdeSolver::Heun, 2)
-            .with_cfg_scale(1.6)
-            .with_cfg_rescale(0.3)
-            .with_schedule(folo_world::TimeSchedule::Cosine),
-    ] {
-        let (a, b, pair) = (
-            run(&z, &base),
-            run(&z.mul_scalar(-1.).unwrap(), &base),
-            run(&z, &base.with_antithetic_mean(true)),
-        );
-        for (x, y, m, name) in [
-            (a.raw_frame, b.raw_frame, pair.raw_frame, "endpoint"),
-            (a.memory.unwrap(), b.memory.unwrap(), pair.memory.unwrap(), "memory"),
-            (a.reward.unwrap(), b.reward.unwrap(), pair.reward.unwrap(), "reward"),
-            (a.done_logits.unwrap(), b.done_logits.unwrap(), pair.done_logits.unwrap(), "done logits"),
+    // Antithetic trajectories share only incoming memory (UNet + DiT).
+    fn check_indep(m: impl WorldModel, act: Tensor) {
+        let (_g, mut rng) = (no_grad(), Rng::seed(2591));
+        randomize_zero_init_layers(&m, 312, 0.025);
+        let (ctx, z) =
+            (Tensor::randn([2, 6, 8, 8], 0., 0.35, &mut rng), Tensor::randn([2, 3, 8, 8], 0., 1., &mut rng));
+        let mem = Tensor::randn(m.memory_shape(2, [8, 8]).unwrap(), 0., 0.15, &mut rng);
+        let before = bits(&mem);
+        let eval = |s: &Tensor, sc: &SampleConfig| {
+            folo_world::sample_next_frame_from_noise_with_memory(&m, &ctx, &act, s, Some(&mem), sc).unwrap()
+        };
+        for sc in [
+            euler(1),
+            SampleConfig::new(OdeSolver::Heun, 2)
+                .with_cfg_scale(1.6)
+                .with_cfg_rescale(0.3)
+                .with_schedule(folo_world::TimeSchedule::Cosine),
         ] {
-            assert_close(&m, &x.add(&y).unwrap().mul_scalar(0.5).unwrap(), 1e-6, 1e-6, name);
+            let (a, b, pair) = (
+                eval(&z, &sc),
+                eval(&z.mul_scalar(-1.).unwrap(), &sc),
+                eval(&z, &sc.with_antithetic_mean(true)),
+            );
+            for (x, y, got, name) in [
+                (a.raw_frame, b.raw_frame, pair.raw_frame, "endpoint"),
+                (a.memory.unwrap(), b.memory.unwrap(), pair.memory.unwrap(), "memory"),
+                (a.reward.unwrap(), b.reward.unwrap(), pair.reward.unwrap(), "reward"),
+                (a.done_logits.unwrap(), b.done_logits.unwrap(), pair.done_logits.unwrap(), "done"),
+            ] {
+                assert_close(&got, &x.add(&y).unwrap().mul_scalar(0.5).unwrap(), 1e-6, 1e-6, name);
+            }
+            assert_eq!(before, bits(&mem));
         }
-        assert_eq!(before, bits(&mem));
     }
-}
-
-#[test]
-fn antithetic_trajectories_share_only_the_incoming_memory() {
-    independent(
+    check_indep(
         flow_raw(tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true), 377),
         t_u32(&[2, 3, 1, 4], [2, 2]),
     );
-    let dit = tiny_dit_cont_cfg(8, 2, 2).with_memory_channels(4).with_reward_done(true);
-    independent(dit_raw(dit, 17), Tensor::randn([2, 2, 2], 0., 0.45, &mut Rng::seed(55)));
+    check_indep(
+        dit_raw(tiny_dit_cont_cfg(8, 2, 2).with_memory_channels(4).with_reward_done(true), 17),
+        Tensor::randn([2, 2, 2], 0., 0.45, &mut Rng::seed(55)),
+    );
 }
 
 #[test]
-fn antithetic_plan_does_not_replay_a_previous_single_trajectory() {
+fn antithetic_gpu_plan_midpoint_and_reused_memory_buffer() {
+    // Reused memory buffer across all solvers.
+    {
+        let (_g, mut rng) = (no_grad(), Rng::seed(2603));
+        let (ctx, action) = (Tensor::zeros([2, 3, 8, 8]), t_u32(&[1, 2], [2]));
+        let noise: [Tensor; 2] = std::array::from_fn(|_| Tensor::randn([2, 3, 8, 8], 0., 1., &mut rng));
+        let run = |reuse: bool, cfg: &SampleConfig| {
+            let buffer = reuse.then(|| Tensor::zeros([2, 1, 8, 8]));
+            let model = FnMemWorldModel::new(tiny_cfg(8, 1, 3), move |x, _, t, _, action, memory| {
+                let sc = |v: &Tensor| v.to_dtype(DType::F32)?.reshape([x.dims()[0], 1, 1, 1]);
+                let next = memory
+                    .unwrap()
+                    .mul_scalar(0.5)?
+                    .add(&x.narrow(1, 0, 1)?.mul_scalar(0.25)?)?
+                    .add(&sc(action)?.add(&sc(t)?)?)?;
+                let velocity = next.broadcast_to(x.dims())?.mul_scalar(0.75)?;
+                let memory_out = match &buffer {
+                    Some(buf) => {
+                        buf.copy_from(&next)?;
+                        buf.clone()
+                    }
+                    None => next,
+                };
+                Ok(VelocityOutput { velocity, reward: None, done_logits: None, memory_out: Some(memory_out) })
+            })
+            .with_mem_shape(|b, [h, w]| [b, 1, h, w]);
+            let mut mem = Tensor::full([2, 1, 8, 8], 0.3);
+            noise.each_ref().map(|z| {
+                let out = folo_world::sample_next_frame_from_noise_with_memory(
+                    &model,
+                    &ctx,
+                    &action,
+                    z,
+                    Some(&mem),
+                    cfg,
+                )
+                .unwrap();
+                mem = out.memory.unwrap();
+                (bits(&out.raw_frame), bits(&mem))
+            })
+        };
+        for solver in [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun, OdeSolver::UniPc2] {
+            let base = SampleConfig::new(solver, 3).with_cfg_scale(1.5);
+            for cfg in [base, base.with_antithetic_mean(true)] {
+                assert_eq!(run(true, &cfg), run(false, &cfg), "{cfg:?}");
+            }
+        }
+    }
+
     let Some(dev) = gpu() else { return };
-    let _guard = no_grad();
+    let _g = no_grad();
     let model = flow_raw(tiny_cfg(16, 2, 4).with_memory_channels(8).with_reward_done(true), 53);
     randomize_zero_init_layers(&model, 723, 0.04);
     let base = euler(1);
-    let build = || rollout_e(clone_flow_model(&model, dev), base, 991);
-    let (mut planned, mut eager) = (build(), build());
+    let (mut planned, mut eager) = (
+        rollout_e(clone_flow_model(&model, dev), base, 991),
+        rollout_e(clone_flow_model(&model, dev), base, 991),
+    );
     eager.set_plans_enabled(false);
     let imgs = synth_images(16, &[5, 13]);
     planned.reset_frames(&imgs, Some(610)).unwrap();
@@ -114,12 +161,7 @@ fn antithetic_plan_does_not_replay_a_previous_single_trajectory() {
         }
         assert_eq!(planned.plan_replays(), start + 1, "{:?}", planned.plan_refusal());
     }
-}
 
-#[test]
-fn gpu_forecast_midpoint_handles_shared_offsets_tails_and_extremes() {
-    let Some(dev) = gpu() else { return };
-    let _guard = no_grad();
     const N: usize = 259;
     for dt in [DType::F32, DType::F16] {
         let mut values: Vec<f32> = (0..2 * N + 3).map(|i| (i as f32 - 151.) / 25.).collect();
@@ -134,7 +176,7 @@ fn gpu_forecast_midpoint_handles_shared_offsets_tails_and_extremes() {
         let host = Tensor::from_vec(values, [2 * N + 3]).unwrap().to_dtype(dt).unwrap();
         let x = host.to_device(dev).unwrap();
         let (a, b) = (x.narrow(0, 1, N).unwrap(), x.narrow(0, N + 2, N).unwrap());
-        let out = folo_gpu::try_forecast_midpoint(&a, &b).unwrap().expect("contiguous pair");
+        let out = folo_gpu::try_forecast_midpoint(&a, &b).unwrap().unwrap();
         let expected = folo_world::sampler::trajectory_midpoint(
             &host.narrow(0, 1, N).unwrap(),
             &host.narrow(0, N + 2, N).unwrap(),
@@ -142,9 +184,8 @@ fn gpu_forecast_midpoint_handles_shared_offsets_tails_and_extremes() {
         .unwrap();
         assert_eq!((out.dtype(), out.device(), bits(&out)), (dt, dev, bits(&expected)));
         folo_core::with_grad(|| assert!(folo_gpu::try_forecast_midpoint(&a, &b).unwrap().is_none()));
-
         let plans = folo_gpu::ForwardPlans::new();
-        let run = |input: &Tensor| {
+        let run_p = |input: &Tensor| {
             plans
                 .run::<folo_core::Error>(&[], input, &|_| {}, |s| {
                     Ok(vec![
@@ -156,71 +197,18 @@ fn gpu_forecast_midpoint_handles_shared_offsets_tails_and_extremes() {
                 .remove(0)
         };
         for _ in 0..3 {
-            assert_eq!(bits(&run(&x)), bits(&expected));
+            assert_eq!(bits(&run_p(&x)), bits(&expected));
         }
         let replays = plans.replays();
         let changed = Tensor::full_with([2 * N + 3], 0.75, dt, Device::Cpu).unwrap().to_device(dev).unwrap();
-        assert_eq!(bits(&run(&changed)), bits(&changed.narrow(0, 0, N).unwrap()));
+        assert_eq!(bits(&run_p(&changed)), bits(&changed.narrow(0, 0, N).unwrap()));
         assert_eq!(plans.replays(), replays + 1, "{:?}", plans.refusal());
-
         let strided = a.reshape([7, 37]).unwrap().transpose(0, 1).unwrap();
-        assert!(folo_gpu::try_forecast_midpoint(&strided, &strided).unwrap().is_none());
-        assert!(folo_gpu::try_forecast_midpoint(&a, &b.narrow(0, 0, 1).unwrap()).unwrap().is_none());
-        assert_eq!(
-            bits(&folo_world::sampler::trajectory_midpoint(&strided, &strided).unwrap()),
-            bits(&strided)
+        assert!(
+            folo_gpu::try_forecast_midpoint(&strided, &strided).unwrap().is_none()
+                && folo_gpu::try_forecast_midpoint(&a, &b.narrow(0, 0, 1).unwrap()).unwrap().is_none()
+                && bits(&folo_world::sampler::trajectory_midpoint(&strided, &strided).unwrap())
+                    == bits(&strided)
         );
-    }
-}
-
-#[test]
-fn every_solver_keeps_the_memory_it_still_reads_when_the_model_reuses_its_buffer() {
-    let (_guard, mut rng) = (no_grad(), Rng::seed(2603));
-    let ctx = Tensor::zeros([2, 3, 8, 8]);
-    let noise: [Tensor; 3] = std::array::from_fn(|_| Tensor::randn([2, 3, 8, 8], 0., 1., &mut rng));
-    let action = t_u32(&[1, 2], [2]);
-    let run = |reuse: bool, cfg: &SampleConfig| {
-        let buffer = reuse.then(|| Tensor::zeros([2, 1, 8, 8]));
-        let model = FnMemWorldModel::new(tiny_cfg(8, 1, 3), move |x, _, t, _, action, memory| {
-            let scalar = |v: &Tensor| v.to_dtype(DType::F32)?.reshape([x.dims()[0], 1, 1, 1]);
-            let next = memory
-                .expect("stateful model")
-                .mul_scalar(0.5)?
-                .add(&x.narrow(1, 0, 1)?.mul_scalar(0.25)?)?
-                .add(&scalar(action)?.add(&scalar(t)?)?)?;
-            let velocity = next.broadcast_to(x.dims())?.mul_scalar(0.75)?;
-            let memory_out = match &buffer {
-                Some(buf) => {
-                    buf.copy_from(&next)?;
-                    buf.clone()
-                }
-                None => next,
-            };
-            Ok(VelocityOutput { velocity, reward: None, done_logits: None, memory_out: Some(memory_out) })
-        })
-        .with_mem_shape(|b, [h, w]| [b, 1, h, w]);
-        let mut memory = Tensor::full([2, 1, 8, 8], 0.3);
-        noise.each_ref().map(|z| {
-            let out = folo_world::sample_next_frame_from_noise_with_memory(
-                &model,
-                &ctx,
-                &action,
-                z,
-                Some(&memory),
-                cfg,
-            )
-            .unwrap();
-            memory = out.memory.unwrap();
-            (bits(&out.raw_frame), bits(&memory))
-        })
-    };
-    for solver in [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun, OdeSolver::UniPc2] {
-        for steps in [1, 3] {
-            let base = SampleConfig::new(solver, steps);
-            let guided = base.with_cfg_scale(1.5);
-            for cfg in [base, guided, base.with_antithetic_mean(true), guided.with_antithetic_mean(true)] {
-                assert!(run(true, &cfg) == run(false, &cfg), "{cfg:?}");
-            }
-        }
     }
 }

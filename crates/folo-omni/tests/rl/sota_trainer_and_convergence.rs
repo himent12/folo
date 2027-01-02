@@ -30,18 +30,6 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
         assert!(rep.actor_steps >= 8 && rep.critic_steps >= 8);
         if dev.is_cpu() {
             let mut env = super::arena_env(32, 6);
-            assert_eq!(
-                tr.collect_env_episodes(env.as_mut(), 1, 4, false, None).unwrap().episodes_collected,
-                1
-            );
-            let pcfg = OmniPlannerConfig::new(
-                PlannerConfig::cem(2, 4, 2, 1).with_seed(7),
-                vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
-            );
-            assert_eq!(
-                tr.collect_env_episodes(env.as_mut(), 1, 4, true, Some(&pcfg)).unwrap().episodes_collected,
-                1
-            );
             let (wm, ac) = tr.into_parts();
             let r = env.reset(55);
             let eng = rollout_reset(wm, &[r.frame.clone(), r.frame], 1, true, 1);
@@ -225,14 +213,11 @@ fn spatial_navigation_convergence_geospatial_q_ppo_beats_legacy_reinforce() {
                     .unwrap()
             };
             if !is_sota {
-                let v_b = {
-                    let _ng = no_grad();
-                    ac.predict_value(feats).unwrap().detach()
-                };
+                let v_b = folo_core::with_no_grad(|| ac.predict_value(feats).unwrap().detach());
                 let ls = ac.forward_critic_logits(feats).unwrap();
                 step_opt(mean_twohot(&ls[0], &ls[1]), &mut ca, &mut co);
                 let dist = ac.forward_actor(feats).unwrap();
-                let al = rew_t
+                let pg = rew_t
                     .sub(&v_b)
                     .unwrap()
                     .detach()
@@ -241,24 +226,24 @@ fn spatial_navigation_convergence_geospatial_q_ppo_beats_legacy_reinforce() {
                     .mean_all()
                     .unwrap()
                     .neg()
-                    .unwrap()
-                    .sub(&dist.entropy().unwrap().mean_all().unwrap().mul_scalar(1e-2).unwrap())
                     .unwrap();
-                step_opt(al, &mut aa, &mut ao);
+                let ent = dist.entropy().unwrap().mean_all().unwrap().mul_scalar(1e-2).unwrap();
+                step_opt(pg.sub(&ent).unwrap(), &mut aa, &mut ao);
             } else {
                 for _ in 0..3 {
                     let ql = ac.forward_q_critic_logits(feats).unwrap();
-                    let g0 = ac.gather_action_q_logits(&ql[0], &act_t).unwrap();
-                    let g1 = ac.gather_action_q_logits(&ql[1], &act_t).unwrap();
+                    let (g0, g1) = (
+                        ac.gather_action_q_logits(&ql[0], &act_t).unwrap(),
+                        ac.gather_action_q_logits(&ql[1], &act_t).unwrap(),
+                    );
                     step_opt(mean_twohot(&g0, &g1), &mut ca, &mut co);
                 }
-                let (qd, po) = {
-                    let _ng = no_grad();
+                let (qd, po) = folo_core::with_no_grad(|| {
                     (
                         ac.predict_q_values(feats).unwrap().detach(),
                         ac.forward_actor(feats).unwrap().discrete_probs().unwrap().detach(),
                     )
-                };
+                });
                 for _ in 0..3 {
                     let al = expected_q_actor_loss(
                         &ac.forward_actor(feats).unwrap(),

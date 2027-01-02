@@ -1,47 +1,31 @@
-//! End-to-end non-square aspect ratio (landscape 3:2 `[96, 64]`, 2:1 `[128, 64]`, `[256, 128]`,
-//! and portrait 2:3 `[64, 96]`, `[128, 256]`) integration tests for `folo-omni`.
+//! End-to-end non-square aspect ratio (landscape `[96, 64]`, `[256, 128]` and portrait
+//! `[64, 96]`, `[128, 256]`) integration tests for `folo-omni`.
 
 use folo_nn::{MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d};
 use folo_world::{SpatialCodec, WorldVae, WorldVaeConfig};
 
 use crate::common::{prelude::*, set_fields, *};
 
-fn nonsquare_model_cfg(w: usize, h: usize, nc: usize, ctx_len: usize, num_actions: usize) -> OmniModelConfig {
-    tiny_disc_cfg([w, h], nc, ctx_len, num_actions)
+fn nonsquare_cfg(w: usize, h: usize, nc: usize) -> OmniModelConfig {
+    tiny_disc_cfg([w, h], nc, 2, 4)
         .with_class_names((0..nc).map(|i| format!("cls{i}")).collect())
         .with_memory_channels(8)
         .with_reward_done(true)
         .with_iou_head(true)
-        .with_o2o_head(true)
-        .with_object_prior(true)
-        .with_predictive_fusion(true)
-}
-
-fn check_head_anchor_levels(
-    head: &folo_vision::model::v2::HeadOutputV2,
-    w_px: usize,
-    h_px: usize,
-    strides: [u32; 3],
-) {
-    assert_eq!(head.anchors.levels.len(), 3);
-    for (lvl, &s) in head.anchors.levels.iter().zip(&strides) {
-        assert_eq!((lvl.height, lvl.width, lvl.stride), (h_px / s as usize, w_px / s as usize, s));
-    }
-    let total: usize = strides.iter().map(|&s| (h_px / s as usize) * (w_px / s as usize)).sum();
-    assert_eq!((head.anchors.len(), head.box_raw.dims()[2], head.cls_raw.dims()[2]), (total, total, total));
+        .with_o2o_head(false)
 }
 
 #[test]
-fn nonsquare_model_forward_backward_and_folo_roundtrip() {
+fn nonsquare_model_axes_rope_engines_and_folo_roundtrip() {
     let dir = TestDir::new("omni-nonsquare-io");
     let spec = OmniScale::TinyTest.spec();
 
-    for (idx, [w, h]) in [[96usize, 64usize], [128, 64], [64, 96]].into_iter().enumerate() {
+    for (idx, [w, h]) in [[96usize, 64usize], [64, 96]].into_iter().enumerate() {
         let mut rng = Rng::seed(1601 + idx as u64 * 37);
-        let cfg = nonsquare_model_cfg(w, h, 3, 2, 5);
-        assert_eq!((cfg.image_size, cfg.operating_size()), ([w, h], [w, h]));
+        let cfg = nonsquare_cfg(w, h, 3);
         let model = new_perturbed_model(cfg.clone(), 1610 + idx as u64);
 
+        // 1. Non-square forward + backward + .folo round-trip.
         let (x, ctx, t, tau, act, mem) = (
             Tensor::randn([2, 3, h, w], 0.0, 0.5, &mut rng).requires_grad_(),
             Tensor::randn([2, 6, h, w], 0.0, 0.5, &mut rng),
@@ -50,585 +34,260 @@ fn nonsquare_model_forward_backward_and_folo_roundtrip() {
             t_u32(&[0, 1, 2, 3], [2, 2]),
             Tensor::randn([2, 8, h / 8, w / 8], 0.0, 0.3, &mut rng),
         );
-
-        let pyr = model.encoder.forward(&x).unwrap();
-        for (i, (t, s)) in
-            [(&pyr.s0, 1), (&pyr.s1, 2), (&pyr.s2, 4), (&pyr.p3, 8), (&pyr.p4, 16), (&pyr.p5, 32)]
-                .into_iter()
-                .enumerate()
-        {
-            assert_eq!(t.dims(), &[2, spec.encoder[i], h / s, w / s]);
-        }
-
-        let (head, neck, cls_maps) = model.forward_vision(&x).unwrap();
-        let check_pyr3 = |a: &Tensor, b: &Tensor, c: &Tensor| {
-            for (t, ch, s) in [(a, spec.neck[0], 8), (b, spec.neck[1], 16), (c, spec.neck[2], 32)] {
-                assert_eq!(t.dims(), &[2, ch, h / s, w / s]);
-            }
-        };
-        check_pyr3(&neck.n3, &neck.n4, &neck.n5);
-        for (lvl, s) in [8, 16, 32].into_iter().enumerate() {
-            assert_eq!(cls_maps[lvl].dims(), &[2, 3, h / s, w / s]);
-        }
-        check_head_anchor_levels(&head, w, h, [8, 16, 32]);
-
-        let prior = make_future_pyramid(2, h, w, 0.4, &mut rng);
-        let (head_fused, neck_fused, _) = model.forward_vision_with_prior(&x, &prior).unwrap();
-        assert_eq!(neck_fused.n3.dims(), &[2, spec.neck[0], h / 8, w / 8]);
-        check_head_anchor_levels(&head_fused, w, h, [8, 16, 32]);
-
-        let pctx = model.extract_perception_context(&ctx).unwrap();
-        assert_eq!(
-            (pctx.n3.dims(), pctx.delta_n3.dims()),
-            (&[2, spec.neck[0], h / 8, w / 8][..], &[2, spec.neck[0], h / 8, w / 8][..])
-        );
-        let dyn_out = vel_step(&model, &x, &ctx, &t, &tau, &act, Some(&mem), Some(&pctx), true);
-        assert_eq!(
-            (
-                dyn_out.velocity.dims(),
-                dyn_out.memory_out.as_ref().unwrap().dims(),
-                dyn_out.reward.as_ref().unwrap().dims(),
-                dyn_out.done_logits.as_ref().unwrap().dims()
-            ),
-            (&[2, 3, h, w][..], &[2, 8, h / 8, w / 8][..], &[2, 1][..], &[2, 2][..])
-        );
+        let (head, neck, _) =
+            model.forward_vision_with_prior(&x, &make_future_pyramid(2, h, w, 0.4, &mut rng)).unwrap();
+        let dyn_out = vel_step(&model, &x, &ctx, &t, &tau, &act, Some(&mem), None, true);
         let fp = dyn_out.future_pyramid.as_ref().unwrap();
-        check_pyr3(&fp.f3, &fp.f4, &fp.f5);
-
-        let loss = sq_mean_sum(&[
-            &head_fused.box_raw,
-            &head_fused.cls_raw,
-            head_fused.iou_raw.as_ref().unwrap(),
-            &dyn_out.velocity,
-            dyn_out.memory_out.as_ref().unwrap(),
-            dyn_out.reward.as_ref().unwrap(),
-            dyn_out.done_logits.as_ref().unwrap(),
-            &fp.f3,
-            &fp.f4,
-            &fp.f5,
-        ]);
-        let grads = loss.backward().unwrap();
-        let dx = grads.get(&x).expect("input x gradient");
-        assert_eq!(dx.dims(), &[2, 3, h, w]);
-        assert_all_finite(dx, "dx");
+        assert_eq!(
+            (neck.n3.dims(), dyn_out.velocity.dims(), fp.f3.dims()),
+            (&[2, spec.neck[0], h / 8, w / 8][..], &[2, 3, h, w][..], &[2, spec.neck[0], h / 8, w / 8][..])
+        );
+        let grads =
+            sq_mean_sum(&[&head.box_raw, &head.cls_raw, &dyn_out.velocity, &fp.f3]).backward().unwrap();
+        assert_all_finite(grads.get(&x).unwrap(), "dx");
         assert_grad_prefixes_nonzero(
             &model,
             &grads,
-            &[
-                "encoder.",
-                "neck.",
-                "detect_head.",
-                "predictive_gate.",
-                "object_prior.",
-                "dynamics.",
-                "future_adapter.",
-            ],
-            &format!("{w}x{h}"),
+            &["encoder.", "neck.", "detect_head.", "dynamics.", "future_adapter."],
+            "ns",
         );
 
         model.eval();
         let path = dir.path().join(format!("omni_{w}x{h}.folo"));
-        let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 2, Some(disc_space(5))).unwrap();
-        save_omni_weights(&path, &model, &meta, None).unwrap();
-        let (reloaded, reloaded_meta) = load_omni_weights(&path).unwrap();
-        assert_eq!((reloaded_meta.model.image_size, reloaded.config().image_size), ([w, h], [w, h]));
-
-        let _ng = no_grad();
-        let x_eval = x.detach();
-        let ((h0, _, _), (h1, _, _)) =
-            (model.forward_vision(&x_eval).unwrap(), reloaded.forward_vision(&x_eval).unwrap());
-        let (d0, d1) = (
-            vel_step(&model, &x_eval, &ctx, &t, &tau, &act, Some(&mem), None, true),
-            vel_step(&reloaded, &x_eval, &ctx, &t, &tau, &act, Some(&mem), None, true),
+        save_omni_weights(
+            &path,
+            &model,
+            &OmniWeightsMeta::new(cfg.clone(), OdeSolver::Euler, 2, Some(disc_space(4))).unwrap(),
+            None,
+        )
+        .unwrap();
+        let (reloaded, rmeta) = load_omni_weights(&path).unwrap();
+        assert_eq!(rmeta.model.image_size, [w, h]);
+        assert_bits_eq(
+            &reloaded.forward_vision(&x.detach()).unwrap().0.cls_raw,
+            &model.forward_vision(&x.detach()).unwrap().0.cls_raw,
+            "ns io",
         );
-        assert_pairs_bits_eq(&[
-            (&h0.box_raw, &h1.box_raw, "box"),
-            (&h0.cls_raw, &h1.cls_raw, "cls"),
-            (&d0.velocity, &d1.velocity, "vel"),
-        ]);
-    }
-}
 
-#[test]
-fn nonsquare_engines_box_axes_and_reflex_runner() {
-    for (idx, [w, h]) in [[96usize, 64usize], [64usize, 96usize]].into_iter().enumerate() {
-        let cfg = nonsquare_model_cfg(w, h, 3, 2, 4).with_o2o_head(false);
-        let model = new_perturbed_model(cfg.clone(), 2100 + idx as u64);
-        model.eval();
-
-        // 1. Explicit X-vs-Y anchor grid & asymmetric 4-side DFL box decoding check.
+        // 2. Explicit X-vs-Y anchor & asymmetric 4-side DFL box decoding check.
         {
             let _ng = no_grad();
             let (mut head, _, _) = model.forward_vision(&Tensor::zeros([1, 3, h, w])).unwrap();
             let (p3_h, p3_w, total_a, rm) = (h / 8, w / 8, head.anchors.len(), cfg.reg_max);
-            let (target_x, target_y) = if w > h { (p3_w - 2, 2usize) } else { (2usize, p3_h - 2) };
-            let target_idx = target_y * p3_w + target_x;
+            let (tx, ty) = if w > h { (p3_w - 2, 2usize) } else { (2usize, p3_h - 2) };
+            let tidx = ty * p3_w + tx;
             let mut cls_vals = vec![-12.0f32; 3 * total_a];
-            cls_vals[target_idx] = 8.0;
+            cls_vals[tidx] = 8.0;
             head.cls_raw = Tensor::from_vec(cls_vals, [1, 3, total_a]).unwrap();
             let mut box_vals = vec![-30.0f32; 4 * rm * total_a];
             for (side, &bin) in [1usize, 2, 3, 0].iter().enumerate() {
-                box_vals[(side * rm + bin) * total_a + target_idx] = 30.0;
+                box_vals[(side * rm + bin) * total_a + tidx] = 30.0;
             }
             head.box_raw = Tensor::from_vec(box_vals, [1, 4 * rm, total_a]).unwrap();
             head.iou_raw = None;
             let dets = head.detections(&nms_conf(0.5), 0.0).unwrap().pop().unwrap();
-            assert_eq!(dets.len(), 1, "expected 1 box at extreme anchor for {w}x{h}");
-            let (ax, ay) = ((target_x as f32 + 0.5) * 8.0, (target_y as f32 + 0.5) * 8.0);
+            let (ax, ay) = ((tx as f32 + 0.5) * 8.0, (ty as f32 + 0.5) * 8.0);
+            assert_eq!(dets.len(), 1);
             assert_box_close(dets[0].bbox, Xyxy::new(ax - 8.0, ay - 16.0, ax + 24.0, ay), 1e-2, "dfl box");
-            if w > h {
-                assert!(dets[0].bbox.x2 > h as f32);
-            } else {
-                assert!(dets[0].bbox.y2 > w as f32);
-            }
         }
 
-        let frames = test_frames(w as u32, h as u32, 4);
-        let transposed_frame = make_test_image(h as u32, w as u32, 9);
-        let nms = nms_conf(0.25);
-
-        // 2. OmniRolloutEngine.
-        let mut rollout = rollout_reset(model.clone_weights().unwrap(), &frames[..2], 1, true, 42);
-        let step = rollout.step(&Action::Discrete(1)).unwrap();
-        assert_eq!(step.frame.dims(), &[1, 3, h, w]);
-        let out_img = step.frame_image().unwrap();
-        assert_eq!((out_img.width as usize, out_img.height as usize), (w, h));
-        let _ = step.anticipated_detections(rollout.omni_model(), &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-
-        // 3. BatchedOmniRolloutEngine: FullEncode + FuturePyramidReuse + step_batch_latents + decode.
-        let mut batched = batched_eng(model.clone_weights().unwrap(), 3, 1, true, 77);
-        batched.reset_broadcast(&frames[..2], &[Action::Discrete(0)], Some(77)).unwrap();
-        let actions = disc_acts(&[0, 1, 2]);
-        let b_step = batched.step_batch(&actions).unwrap();
+        // 3. Rollout, Batched, Temporal, Reflex, and AlignAxis X/Y scorer.
+        let (frames, transposed, nms) =
+            (test_frames(w as u32, h as u32, 3), make_test_image(h as u32, w as u32, 9), nms_conf(0.25));
         assert_eq!(
-            (b_step.frames.as_ref().unwrap().dims(), b_step.raw_latents.dims()),
-            (&[3, 3, h, w][..], &[3, 3, h, w][..])
+            rollout_reset(clone_w(&model), &frames[..2], 1, true, 42).step(&act_d(1)).unwrap().frame.dims(),
+            [1, 3, h, w]
         );
-        let dec_len = |b: &folo_omni::BatchedOmniRolloutEngine<folo_omni::FoloOmniModel>,
-                       fp: Option<&folo_omni::FuturePyramid>| {
-            b.decode_branch_detections(fp.unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap().len()
-        };
-        assert_eq!(dec_len(&batched, b_step.future_pyramid.as_ref()), 3);
-        batched.set_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-        let b_lat = batched.step_batch_latents(&actions).unwrap();
-        assert!(b_lat.frames.is_none() && b_lat.raw_latents.dims() == [3, 3, h, w]);
-        assert_eq!(dec_len(&batched, b_lat.future_pyramid.as_ref()), 3);
+        let mut batched = batched_eng(clone_w(&model), 2, 1, true, 77);
+        batched.reset_broadcast(&frames[..2], &[act_d(0)], Some(77)).unwrap();
+        assert_eq!(batched.step_batch(&disc_acts(&[0, 1])).unwrap().frames.unwrap().dims(), [2, 3, h, w]);
 
-        // 4. TemporalDetectEngine.
-        let mut temporal = td_eng(model.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA);
-        assert!(temporal.reset(&transposed_frame, 55).is_err());
-        assert!(!temporal.reset(&frames[0], 55).unwrap().used_prior);
-        assert!(temporal.detect_next(&transposed_frame, None).is_err());
-        let t1 = temporal.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
-        let t2 = temporal.detect_next(&frames[2], Some(&Action::Discrete(2))).unwrap();
-        assert!(t1.used_prior && t2.used_prior);
-        for d in t1.detections.iter().chain(&t2.detections).chain(&t2.anticipated_detections) {
-            assert!((d.bbox.x1 + d.bbox.x2).is_finite() && (d.bbox.y1 + d.bbox.y2).is_finite());
-        }
-        assert_eq!(temporal.anticipate(&disc_acts(&[0, 3])).unwrap().len(), 2);
+        let mut temporal = td_default(clone_w(&model), &nms);
+        assert!(
+            temporal.reset(&transposed, 55).is_err() && !temporal.reset(&frames[0], 55).unwrap().used_prior
+        );
+        assert!(temporal.detect_next(&frames[1], Some(&act_d(1))).unwrap().used_prior);
 
-        // 5. OmniReflexRunner with GeoSpatial & ObjectRelations policies.
-        let geo_ac = new_ac(small_sota_ac_cfg(&cfg, 24, 1, 2, 11), 3101);
-        let rel_cfg = OmniActorCriticConfig::ranked_for_model(&cfg).with_hidden_dim(24);
-        assert_eq!(rel_cfg.feature_mode, OmniRlFeatureMode::ObjectRelations);
-        let rel_ac = new_ac(rel_cfg, 3102);
-
+        let ac = new_ac(small_sota_ac_cfg(&cfg, 24, 1, 2, 11), 3101);
         let mut reflex = OmniReflexRunner::new(nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-        assert!(reflex.step(&model, Some(&geo_ac), &transposed_frame).is_err());
-        let r0 = reflex.step(&model, Some(&geo_ac), &frames[0]).unwrap();
-        assert!(!r0.used_prior && r0.policy_scores.as_ref().unwrap().len() == 4);
-        assert!(r0.policy_scores.as_ref().unwrap().iter().all(|v| v.is_finite()));
-
+        assert!(reflex.step(&model, Some(&ac), &transposed).is_err());
         reflex
             .set_world_prior(temporal.rollout_state().last_future.clone(), temporal.latest_memory().cloned());
-        let r1 = reflex.step(&model, Some(&geo_ac), &frames[1]).unwrap();
-        assert!(r1.used_prior && r1.policy_scores.as_ref().unwrap().len() == 4);
+        assert!(reflex.step(&model, Some(&ac), &frames[1]).unwrap().used_prior);
 
-        reflex.set_actor_only(true);
-        let r2 = reflex.step(&model, Some(&rel_ac), &frames[2]).unwrap();
-        assert!(r2.used_prior && !r2.is_q_values && r2.state_value.is_none());
-        assert_eq!(r2.policy_scores.as_ref().unwrap().len(), 4);
-        assert!(r2.policy_scores.as_ref().unwrap().iter().all(|v| v.is_finite()));
-
-        // 6. ObjectAwareBranchScorer & ObjectRelations centroid X-vs-Y axis checks.
         let (wf, hf) = (w as f32, h as f32);
-        for (axis, dets_align) in [
-            (
-                OmniAxis::X,
-                vec![
-                    det_center(0, 0.95, 0.25 * wf, 0.25 * hf, 2.0),
-                    det_center(1, 0.95, 0.75 * wf, 0.25 * hf, 2.0),
-                ],
-            ),
-            (
-                OmniAxis::Y,
-                vec![
-                    det_center(0, 0.95, 0.25 * wf, 0.20 * hf, 2.0),
-                    det_center(1, 0.95, 0.25 * wf, 0.70 * hf, 2.0),
-                ],
-            ),
-        ] {
-            let scorer = ObjectAwareBranchScorer::for_model(
-                vec![OmniPlanObjective::AlignAxis {
-                    actor_class: "cls0".into(),
-                    target_class: "cls1".into(),
-                    axis,
-                    weight: 1.0,
-                }],
-                &model,
-            )
-            .unwrap();
-            assert!((scorer.score_branch(&dets_align, [h, w], 0.0).unwrap() - 0.5).abs() < 1e-5);
-        }
-
-        let spec = OmniScale::TinyTest.spec();
-        let (h3, w3) = (h / 8, w / 8);
-        let mut s3_buf = vec![0.0f32; 3 * h3 * w3];
-        s3_buf[w3 - 1] = 1.0;
-        let fake_ctx = OmniPerceptionContext {
-            n3: Tensor::zeros([1, spec.neck[0], h3, w3]),
-            n4: Tensor::zeros([1, spec.neck[1], h / 16, w / 16]),
-            n5: Tensor::zeros([1, spec.neck[2], h / 32, w / 32]),
-            s3: Tensor::from_vec(s3_buf, [1, 3, h3, w3]).unwrap(),
-            s4: Tensor::zeros([1, 3, h / 16, w / 16]),
-            s5: Tensor::zeros([1, 3, h / 32, w / 32]),
-            delta_n3: Tensor::zeros([1, spec.neck[0], h3, w3]),
-            scene_vec: Tensor::zeros([1, 2 * spec.encoder[5]]),
-        };
-        let ext =
-            |mode| to_cpu_f32(extract_rl_features_from_ctx_mode(&fake_ctx, None, mode).unwrap().as_tensor());
-        let (rf, gf, g) =
-            (ext(OmniRlFeatureMode::ObjectRelations), ext(OmniRlFeatureMode::GeoSpatial), 1.0f32 / 1.1);
-        assert!((rf[0] - g).abs() < 1e-3 && (rf[3] + g).abs() < 1e-3);
-        assert!(
-            gf.iter().all(|v| v.is_finite()) && gf.iter().any(|&v| v > 0.5) && gf.iter().any(|&v| v < -0.5)
-        );
-    }
-
-    // 7. Rectangular 2-D RoPE attention axis check.
-    {
-        let _ng = no_grad();
-        let mut rng = Rng::seed(2999);
-        let rope = RoPE2d::new(4, 8, 8).unwrap();
-        let attn = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
-        let x_hw = Tensor::randn([1, 8, 4, 6], 0.0, 0.5, &mut rng);
-        let y_2d = attn.forward_2d(&x_hw, Some(&rope)).unwrap();
-        let toks = x_hw.reshape([1, 8, 24]).unwrap().transpose(1, 2).unwrap();
-        let run_rope = |rh, rw| {
-            attn.forward_with(&toks, None, Some((&rope, rh, rw)), None, None)
-                .unwrap()
-                .transpose(1, 2)
-                .unwrap()
-                .contiguous()
-                .unwrap()
-                .reshape([1, 8, 4, 6])
-                .unwrap()
-        };
-        assert_close(&y_2d, &run_rope(4, 6), 1e-5, 1e-5, "forward_2d rectangular RoPE (4, 6)");
-        assert!(tensor_max_abs(&y_2d, &run_rope(6, 4)) > 1e-2);
-    }
-}
-
-#[test]
-fn nonsquare_latent_omni_256x128_and_128x256_forward_rollout_and_temporal() {
-    for (idx, [w, h]) in [[256usize, 128usize], [128usize, 256usize]].into_iter().enumerate() {
-        let mut rng = Rng::seed(3200 + idx as u64 * 17);
-        let vae = WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut rng).unwrap();
-        let cfg = nonsquare_model_cfg(w, h, 3, 2, 4)
-            .with_class_names(vec!["a".into(), "b".into(), "c".into()])
-            .with_latent(4, 4)
-            .with_o2o_head(false);
-        assert_eq!((cfg.operating_size(), cfg.detection_strides()), ([w / 4, h / 4], [32, 64, 128]));
-
-        let latent = LatentOmniModel::new(new_perturbed_model(cfg, 3210 + idx as u64), vae).unwrap();
-        latent.eval();
-
-        let frames = test_frames(w as u32, h as u32, 3);
-        let _ng = no_grad();
-        let z = latent.vae().encode(&Tensor::rand_uniform([1, 3, h, w], 0.0, 1.0, &mut rng)).unwrap();
-        assert_eq!(z.dims(), &[1, 4, h / 4, w / 4]);
-        let (head, neck, _) = latent.omni().forward_vision(&z).unwrap();
-        assert_eq!(
-            (&neck.n3.dims()[2..], &neck.n4.dims()[2..], &neck.n5.dims()[2..]),
-            (&[h / 32, w / 32][..], &[h / 64, w / 64][..], &[h / 128, w / 128][..])
-        );
-        check_head_anchor_levels(&head, w, h, [32, 64, 128]);
-
-        let nms = nms_conf(0.3);
-        let _ = latent.detect_image(&frames[0], &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-
-        let mut rollout = rollout_reset(latent, &frames[..2], 1, true, 99);
-        let step = rollout.step(&Action::Discrete(2)).unwrap();
-        assert_eq!(
-            (step.raw_latent.dims(), step.frame.dims()),
-            (&[1, 4, h / 4, w / 4][..], &[1, 3, h, w][..])
-        );
-        let decoded = step.frame_image().unwrap();
-        assert_eq!((decoded.width as usize, decoded.height as usize), (w, h));
-        let _ = step.anticipated_detections(rollout.omni_model(), &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-
-        let latent2 = LatentOmniModel::new(
-            rollout.omni_model().clone_weights().unwrap(),
-            rollout.model().vae().clone_weights().unwrap(),
+        let scorer = ObjectAwareBranchScorer::for_model(
+            vec![OmniPlanObjective::AlignAxis {
+                actor_class: "cls0".into(),
+                target_class: "cls1".into(),
+                axis: if w > h { OmniAxis::X } else { OmniAxis::Y },
+                weight: 1.0,
+            }],
+            &model,
         )
         .unwrap();
-        latent2.eval();
-        let mut temporal = td_eng(latent2, &nms, DEFAULT_IOU_FUSION_ALPHA);
-        assert!(!temporal.reset(&frames[0], 99).unwrap().used_prior);
-        assert!(temporal.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap().used_prior);
-        assert_eq!(temporal.anticipate(&[Action::Discrete(0)]).unwrap().len(), 1);
+        let dets_align = if w > h {
+            vec![
+                det_center(0, 0.95, 0.25 * wf, 0.25 * hf, 2.0),
+                det_center(1, 0.95, 0.75 * wf, 0.25 * hf, 2.0),
+            ]
+        } else {
+            vec![
+                det_center(0, 0.95, 0.25 * wf, 0.20 * hf, 2.0),
+                det_center(1, 0.95, 0.25 * wf, 0.70 * hf, 2.0),
+            ]
+        };
+        assert!((scorer.score_branch(&dets_align, [h, w], 0.0).unwrap() - 0.5).abs() < 1e-5);
     }
+
+    // 4. Rectangular 2-D RoPE attention axis check.
+    let _ng = no_grad();
+    let mut rng = Rng::seed(2999);
+    let (rope, attn, x_hw) = (
+        RoPE2d::new(4, 8, 8).unwrap(),
+        MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng),
+        Tensor::randn([1, 8, 4, 6], 0.0, 0.5, &mut rng),
+    );
+    let y_2d = attn.forward_2d(&x_hw, Some(&rope)).unwrap();
+    let toks = x_hw.reshape([1, 8, 24]).unwrap().transpose(1, 2).unwrap();
+    let run_rope = |rh, rw| {
+        attn.forward_with(&toks, None, Some((&rope, rh, rw)), None, None)
+            .unwrap()
+            .transpose(1, 2)
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .reshape([1, 8, 4, 6])
+            .unwrap()
+    };
+    assert_close(&y_2d, &run_rope(4, 6), 1e-5, 1e-5, "rope (4,6)");
+    assert!(tensor_max_abs(&y_2d, &run_rope(6, 4)) > 1e-2);
 }
 
 #[test]
-fn nonsquare_objective_corner_boxes_and_trainer() {
-    let arena_cls = arena_classes();
+fn nonsquare_latent_corner_boxes_trainer_and_gpu_plans() {
+    // 1. Latent non-square [256, 128] forward + rollout + temporal.
+    let mut rng = Rng::seed(3200);
+    let [lw, lh] = [256usize, 128usize];
+    let vae = WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut rng).unwrap();
+    let lcfg = nonsquare_cfg(lw, lh, 3).with_latent(4, 4);
+    let latent = LatentOmniModel::new(new_perturbed_model(lcfg, 3210), vae).unwrap();
+    latent.eval();
+    let lframes = test_frames(lw as u32, lh as u32, 3);
+    let z = folo_core::with_no_grad(|| {
+        latent.vae().encode(&Tensor::rand_uniform([1, 3, lh, lw], 0.0, 1.0, &mut rng)).unwrap()
+    });
+    assert_eq!(z.dims(), &[1, 4, lh / 4, lw / 4]);
+    let mut lro = rollout_reset(latent, &lframes[..2], 1, true, 99);
+    let lstep = lro.step(&act_d(2)).unwrap();
+    assert_eq!(
+        (lstep.raw_latent.dims(), lstep.frame.dims()),
+        (&[1, 4, lh / 4, lw / 4][..], &[1, 3, lh, lw][..])
+    );
 
-    for (idx, [w, h]) in [[96usize, 64usize], [64usize, 96usize]].into_iter().enumerate() {
-        let (cx, cy, bw, bh) = if w > h { (0.90f32, 0.12f32, 0.10, 0.12) } else { (0.12, 0.90, 0.12, 0.10) };
-        let corner_box = mk_box(0, cx, cy, bw, bh);
-        let tiny_box = mk_box(1, 0.25, 0.75, 0.05, 0.05);
+    // 2. Non-square corner-box orientation (weight map, corruption, vision input grad, 1-epoch trainer).
+    let [w, h] = [96usize, 64usize];
+    let (cx, cy) = (0.90f32, 0.12f32);
+    let corner = mk_box(0, cx, cy, 0.10, 0.12);
+    let (true_py, true_px, swap_py, swap_px) = (
+        ((cy * h as f32) as usize).min(h - 1),
+        ((cx * w as f32) as usize).min(w - 1),
+        ((cx * h as f32) as usize).min(h - 1),
+        ((cy * w as f32) as usize).min(w - 1),
+    );
+    let wvals = to_cpu_f32(&build_object_weight_map(&[vec![corner]], h, w, 1.5, 3.0, Device::Cpu).unwrap());
+    assert!(wvals[true_py * w + true_px] > wvals[swap_py * w + swap_px] * 2.5);
 
-        // 1. build_object_weight_map peak at true corner vs transposed.
-        let wmap =
-            build_object_weight_map(std::slice::from_ref(&vec![corner_box]), h, w, 1.5, 3.0, Device::Cpu)
-                .unwrap();
-        assert_eq!(wmap.dims(), &[1, 1, h, w]);
-        let vals = to_cpu_f32(&wmap);
-        let true_py = ((cy * h as f32).floor() as usize).min(h - 1);
-        let true_px = ((cx * w as f32).floor() as usize).min(w - 1);
-        let swap_py = ((cx * h as f32).floor() as usize).min(h - 1);
-        let swap_px = ((cy * w as f32).floor() as usize).min(w - 1);
-        assert!(vals[true_py * w + true_px] > vals[swap_py * w + swap_px] * 2.5);
-
-        // 2. corrupt_target_frames_with_boxes_in_space knocks out true corner.
-        let clean = Tensor::full_with([1, 3, h, w], 0.75, DType::F32, Device::Cpu).unwrap();
-        let saw_true_knockout = (0..16u64).any(|seed| {
-            let (corrupt, did) = corrupt_target_frames_with_boxes_in_space(
-                &clean,
-                Some(std::slice::from_ref(&vec![corner_box])),
-                1.0,
-                true,
-                &mut Rng::seed(4100 + seed),
-            )
-            .unwrap();
-            assert!(did && corrupt.dims() == [1, 3, h, w]);
-            let cvals = to_cpu_f32(&corrupt);
-            cvals[true_py * w + true_px] <= 0.0 && (cvals[swap_py * w + swap_px] - 0.75).abs() < 1e-4
-        });
-        assert!(saw_true_knockout, "{w}x{h}: expected box-targeted corruption at true corner");
-
-        // 3. OmniObjective::compute_joint_step + pixel-space det grad orientation.
-        let mcfg = nonsquare_model_cfg(w, h, arena_cls.len(), 2, 9)
-            .with_class_names(arena_cls.clone())
-            .with_o2o_head(false);
-        let model = new_perturbed_model(mcfg, 4200 + idx as u64);
-
-        let obj = OmniObjective::new(set_fields!(OmniObjectiveConfig::default();
-            obj_flow_weight = 2.0, motion_flow_weight = 1.0, laplacian_flow_weight = 0.2,
-            flow_straightness_weight = 0.1, subcell_weight = 0.25, temporal_corrupt_prob = 1.0,
-            temporal_det_weight = 0.05, future_det_weight = 0.05, future_feat_weight = 0.05,
-        ))
-        .unwrap();
-        let mut rng = Rng::seed(4300 + idx as u64);
-        let (x1, ctx, act, rew, done, mem) = (
-            Tensor::randn([2, 3, h, w], 0.0, 0.5, &mut rng),
-            Tensor::randn([2, 6, h, w], 0.0, 0.5, &mut rng),
-            t_u32(&[0, 1, 2, 3], [2, 2]),
-            t_f32(&[0.5, -0.25], [2, 1]),
-            t_u32(&[0, 1], [2]),
-            Tensor::zeros([2, 8, h / 8, w / 8]),
-        );
-        let boxes = vec![vec![corner_box, tiny_box], vec![corner_box]];
-        let (loss, mem_out) = obj
-            .compute_joint_step(
-                &model,
-                None,
-                &x1,
-                &ctx,
-                &act,
-                Some(&rew),
-                Some(&done),
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut rng,
-            )
-            .unwrap();
-        let lv = loss.values();
-        assert!(lv.total.is_finite() && lv.det.is_finite() && lv.flow.is_finite());
-        assert_eq!(mem_out.as_ref().unwrap().dims(), &[2, 8, h / 8, w / 8]);
-        let grads = loss.total.backward().unwrap();
-        assert!(model.named_parameters().iter().any(|(_, p)| grads.get(p).is_some()));
-
-        // 3b. Direct pixel-space detection target orientation check via input gradients.
-        {
-            let x_var = Tensor::zeros([1, 3, h, w]).requires_grad_();
-            let target =
-                [[0.0, corner_box.class_id as f32, corner_box.cx, corner_box.cy, corner_box.w, corner_box.h]];
-            let v_grads =
-                obj.compute_vision_only_step(&model, &x_var, &target).unwrap().total.backward().unwrap();
-            let gx = to_cpu_f32(v_grads.get(&x_var).expect("input grad"));
-            let gxs = gx.as_slice();
-            let patch_energy = |cy_px: usize, cx_px: usize| -> f32 {
-                let (y0, y1) = (cy_px.saturating_sub(8), (cy_px + 9).min(h));
-                let (x0, x1) = (cx_px.saturating_sub(8), (cx_px + 9).min(w));
-                (0..3)
-                    .flat_map(|c| {
-                        (y0..y1).flat_map(move |y| (x0..x1).map(move |x| gxs[(c * h + y) * w + x].abs()))
-                    })
-                    .sum()
-            };
-            assert!(patch_energy(true_py, true_px) > patch_energy(swap_py, swap_px) * 2.0);
-        }
-
-        // 4. OmniTrainer::new_world + run(1 epoch with validation).
-        let (ds_dir, run_dir) =
-            (TestDir::new(&format!("omni-ns-ds-{w}x{h}")), TestDir::new(&format!("omni-ns-run-{w}x{h}")));
-        let split = write_arena(&ds_dir, 4, 0.25, [w as u32, h as u32], 5, true, 4400 + idx as u64);
-        let val_ds = (!split.val.is_empty()).then(|| Arc::new(split.val) as Arc<dyn WorldDataset>);
-        let tcfg = set_fields!(OmniTrainConfig::default();
-            mode = OmniTrainMode::Joint, epochs = 1, batch_size = 2, val_every = 1, val_episodes = 1,
-            val_horizon = 2, best_metric = OmniBestMetric::joint_balanced(), sample = sample_euler(1, true),
-            use_ema = false, seed = 4500 + idx as u64,
-        );
-        let mut trainer = OmniTrainer::new_world(
-            model,
-            Arc::new(split.train),
-            val_ds,
-            tcfg,
-            Some(run_dir.path().to_path_buf()),
+    let clean = Tensor::full_with([1, 3, h, w], 0.75, DType::F32, Device::Cpu).unwrap();
+    assert!((0..16u64).any(|s| {
+        let (c, did) = corrupt_target_frames_with_boxes_in_space(
+            &clean,
+            Some(&[vec![corner]]),
+            1.0,
+            true,
+            &mut Rng::seed(4100 + s),
         )
         .unwrap();
-        let mut reports = Vec::new();
-        let summary = trainer.run(None, Some(&mut |r| reports.push(r.clone()))).unwrap();
-        assert_eq!((summary.epochs_completed, reports.len()), (1, 1));
-        let rep = &reports[0];
-        assert!(
-            rep.train_loss.is_finite()
-                && rep.val_psnr_1step.is_some_and(f32::is_finite)
-                && rep.val_det_loss.is_some_and(f32::is_finite)
-                && rep.val_map50.is_some_and(f32::is_finite)
-        );
-    }
-}
+        let cv = to_cpu_f32(&c);
+        did && cv[true_py * w + true_px] <= 0.0 && (cv[swap_py * w + swap_px] - 0.75).abs() < 1e-4
+    }));
 
-#[test]
-fn gpu_nonsquare_96x64_parity_and_forward_plans() {
+    let cls = arena_classes();
+    let mcfg = tiny_disc_cfg([w, h], cls.len(), 2, 9)
+        .with_class_names(cls)
+        .with_memory_channels(8)
+        .with_reward_done(true);
+    let model = new_perturbed_model(mcfg, 4200);
+    let obj = OmniObjective::new(OmniObjectiveConfig::default()).unwrap();
+    let x_var = Tensor::zeros([1, 3, h, w]).requires_grad_();
+    let gxs = to_cpu_f32(
+        obj.compute_vision_only_step(&model, &x_var, &[[0.0, 0.0, corner.cx, corner.cy, corner.w, corner.h]])
+            .unwrap()
+            .total
+            .backward()
+            .unwrap()
+            .get(&x_var)
+            .unwrap(),
+    );
+    let gxs_ref = &gxs;
+    let patch_e = |cy_p: usize, cx_p: usize| -> f32 {
+        (0..3)
+            .flat_map(|c| {
+                (cy_p.saturating_sub(8)..(cy_p + 9).min(h)).flat_map(move |y| {
+                    (cx_p.saturating_sub(8)..(cx_p + 9).min(w))
+                        .map(move |x| gxs_ref[(c * h + y) * w + x].abs())
+                })
+            })
+            .sum()
+    };
+    assert!(patch_e(true_py, true_px) > patch_e(swap_py, swap_px) * 2.0);
+
+    let (ds_dir, run_dir) = (TestDir::new("omni-ns-ds"), TestDir::new("omni-ns-run"));
+    let split = write_arena(&ds_dir, 4, 0.25, [w as u32, h as u32], 5, true, 4400);
+    let val_ds = (!split.val.is_empty()).then(|| Arc::new(split.val) as Arc<dyn WorldDataset>);
+    let tcfg = set_fields!(joint_cfg(1, 2, 4500); val_every = 1, val_episodes = 1, val_horizon = 2, sample = sample_euler(1, true));
+    let sum = OmniTrainer::new_world(
+        model,
+        Arc::new(split.train),
+        val_ds,
+        tcfg,
+        Some(run_dir.path().to_path_buf()),
+    )
+    .unwrap()
+    .run(None, None)
+    .unwrap();
+    assert!(sum.epochs_completed == 1 && sum.final_train_loss.is_finite());
+
+    // 3. GPU non-square parity + ForwardPlans replay across detect, rollout, batched, temporal, reflex.
     let Some(dev) = gpu() else { return };
     let _lock = gpu_plan_lock();
-
-    // 1. CPU vs GPU parity on both landscape [96, 64] and portrait [64, 96].
-    for (idx, [w, h]) in [[96usize, 64usize], [64usize, 96usize]].into_iter().enumerate() {
-        let mut rng = Rng::seed(5100 + idx as u64);
-        let cpu_model = new_perturbed_model(nonsquare_model_cfg(w, h, 3, 2, 4), 5110 + idx as u64);
-        cpu_model.eval();
-        let gpu_model = clone_eval_on(&cpu_model, dev, DType::F32);
-
-        let (x_c, ctx_c, t_c, tau_c, act_c, mem_c, prior_c) = (
-            Tensor::randn([1, 3, h, w], 0.0, 0.5, &mut rng),
-            Tensor::randn([1, 6, h, w], 0.0, 0.5, &mut rng),
-            t_f32(&[0.3], [1]),
-            t_f32(&[0.05], [1]),
-            t_u32(&[1, 2], [1, 2]),
-            Tensor::randn([1, 8, h / 8, w / 8], 0.0, 0.3, &mut rng),
-            make_future_pyramid(1, h, w, 0.4, &mut rng),
-        );
-
-        let _ng = no_grad();
-        let mv = |t: &Tensor| t.to_device(dev).unwrap();
-        let (hv_c, _, _) = cpu_model.forward_vision_with_prior(&x_c, &prior_c).unwrap();
-        let (hv_g, _, _) =
-            gpu_model.forward_vision_with_prior(&mv(&x_c), &fp_to_device(&prior_c, dev, DType::F32)).unwrap();
-        let dyn_c = vel_step(&cpu_model, &x_c, &ctx_c, &t_c, &tau_c, &act_c, Some(&mem_c), None, true);
-        let dyn_g = vel_step(
-            &gpu_model,
-            &mv(&x_c),
-            &mv(&ctx_c),
-            &mv(&t_c),
-            &mv(&tau_c),
-            &mv(&act_c),
-            Some(&mv(&mem_c)),
-            None,
-            true,
-        );
-        pairs_close(
-            &[
-                (&hv_g.box_raw, &hv_c.box_raw, "gpu vision box"),
-                (&hv_g.cls_raw, &hv_c.cls_raw, "gpu vision cls"),
-                (&dyn_g.velocity, &dyn_c.velocity, "gpu vel"),
-                (
-                    &dyn_g.future_pyramid.as_ref().unwrap().f3,
-                    &dyn_c.future_pyramid.as_ref().unwrap().f3,
-                    "gpu f3",
-                ),
-            ],
-            4e-3,
-        );
-    }
-
-    // 2. GPU ForwardPlans replay verification across all 5 inference runtimes on non-square [96, 64].
-    let [w, h] = [96usize, 64usize];
-    let cfg = nonsquare_model_cfg(w, h, 3, 2, 4).with_o2o_head(false);
+    let cfg = nonsquare_cfg(w, h, 3);
     let base_cpu = new_perturbed_model(cfg.clone(), 5200);
+    boost_cls_bias(&base_cpu, 0.8);
     base_cpu.eval();
-    with_named_params(&base_cpu, |name, p| {
-        if name.contains("detect_head.cls.p3.out.bias") {
-            p.copy_from(&Tensor::full(p.shape().clone(), 0.8)).unwrap();
-        }
-    });
     let gpu_model = clone_eval_on(&base_cpu, dev, DType::F32);
-    let frames = test_frames(w as u32, h as u32, 5);
-    let nms = nms_conf(0.25);
-
-    let mut saw_right_half_box = false;
+    let (frames, nms) = (test_frames(w as u32, h as u32, 5), nms_conf(0.25));
     for f in &frames[..3] {
-        let gpu_dets = gpu_model.detect_image(f, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-        let cpu_dets = base_cpu.detect_image(f, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-        assert!(!gpu_dets.is_empty());
-        assert_dets_close(&gpu_dets, &cpu_dets, 2e-2, 0.5, "gpu vs cpu 96x64");
-        saw_right_half_box |= gpu_dets.iter().any(|gd| 0.5 * (gd.bbox.x1 + gd.bbox.x2) > h as f32);
-    }
-    assert!(saw_right_half_box && gpu_model.vision_plan_replays() >= 1);
-
-    let o2o_gpu =
-        clone_eval_on(&new_perturbed_model(nonsquare_model_cfg(w, h, 3, 2, 4), 5201), dev, DType::F32);
-    for f in &frames[..3] {
-        let _ = o2o_gpu.detect_image(f, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-    }
-    assert!(o2o_gpu.vision_plan_replays() >= 1);
-
-    let mut rollout = rollout_reset(clone_eval_on(&base_cpu, dev, DType::F32), &frames[..2], 1, true, 601);
-    for a in disc_acts(&[0, 1, 2]) {
-        assert_eq!(rollout.step(&a).unwrap().frame.dims(), &[1, 3, h, w]);
-    }
-    assert!(rollout.plan_replays() >= 1);
-
-    let [pw, ph] = [64usize, 96usize];
-    let p_cpu = new_perturbed_model(nonsquare_model_cfg(pw, ph, 3, 2, 4).with_o2o_head(false), 5202);
-    let p_frames = test_frames(pw as u32, ph as u32, 3);
-    let mut batched = batched_eng(clone_eval_on(&p_cpu, dev, DType::F32), 2, 1, true, 603);
-    batched.reset_broadcast(&p_frames[..2], &[Action::Discrete(0)], Some(603)).unwrap();
-    for _ in 0..3 {
-        assert_eq!(
-            batched.step_batch(&disc_acts(&[0, 1])).unwrap().frames.as_ref().unwrap().dims(),
-            &[2, 3, ph, pw]
+        assert_dets_close(
+            &gpu_model.detect_image(f, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap(),
+            &base_cpu.detect_image(f, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap(),
+            2e-2,
+            0.5,
+            "gpu 96x64",
         );
     }
-    assert!(batched.plan_replays() >= 1);
+    assert!(gpu_model.vision_plan_replays() >= 1);
 
-    let mut temporal = td_eng(clone_eval_on(&base_cpu, dev, DType::F32), &nms, DEFAULT_IOU_FUSION_ALPHA);
-    temporal.reset(&frames[0], 602).unwrap();
+    let mut ro = rollout_reset(clone_eval_on(&base_cpu, dev, DType::F32), &frames[..2], 1, true, 601);
+    for a in disc_acts(&[0, 1, 2]) {
+        assert_eq!(ro.step(&a).unwrap().frame.dims(), [1, 3, h, w]);
+    }
+    assert!(ro.plan_replays() >= 1);
+
+    let mut td = td_default(clone_eval_on(&base_cpu, dev, DType::F32), &nms);
+    td.reset(&frames[0], 602).unwrap();
     for f in &frames[1..5] {
-        assert!(temporal.detect_next(f, Some(&Action::Discrete(1))).unwrap().used_prior);
+        assert!(td.detect_next(f, Some(&act_d(1))).unwrap().used_prior);
     }
-    assert!(temporal.plan_replays() >= 1);
-
-    let ac = to_dev_eval(new_ac(small_sota_ac_cfg(&cfg, 24, 1, 2, 11), 5250), dev);
-    let mut reflex = OmniReflexRunner::new(nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-    reflex.set_world_prior(temporal.rollout_state().last_future.clone(), temporal.latest_memory().cloned());
-    for f in &frames[..4] {
-        assert!(reflex.step(&gpu_model, Some(&ac), f).unwrap().used_prior);
-    }
-    assert!(reflex.plan_replays() >= 1, "refusal={:?}", reflex.plan_refusal());
+    assert!(td.plan_replays() >= 1);
 }

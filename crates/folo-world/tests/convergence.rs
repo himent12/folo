@@ -1,15 +1,12 @@
 //! Fast deterministic CPU CI convergence gate (< 5 s):
 //! Trains `TinyTest` on synthetic `arena` 32x32 episodes, verifies substantial flow loss drop,
-//! wraps `RolloutEngine<FlowWorldModel>` in `folo_bench::world::WorldEntry`, runs
-//! `folo_bench::world::evaluate_world_entry("arena", ...)`, and asserts:
-//! 1. Positive `mean_copy_last_delta_psnr > 0.0` (beats copy-last baseline).
-//! 2. `acs_accuracy >= Some(0.5)` AND `acs_divergence > 0.0` (action-conditioned physics).
+//! evaluates `RolloutEngine<FlowWorldModel>` via `folo_bench::world::evaluate_world_entry("arena", ...)`,
+//! and asserts positive `mean_copy_last_delta_psnr`, `acs_accuracy >= 0.5`, and `acs_divergence > 0.0`.
 
 #[path = "common/mod.rs"]
 mod common;
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use common::{
     euler, flow_clean, record_env_dataset_with, rollout_e, test_eval_cfg, tiny_cfg, tiny_train_cfg,
@@ -25,7 +22,6 @@ use folo_world::{
 };
 
 struct FlowWorldBenchEntry {
-    name: String,
     engine: RolloutEngine<FlowWorldModel>,
     seed: u64,
 }
@@ -36,7 +32,7 @@ fn bench_err(e: impl std::fmt::Display) -> WorldBenchError {
 
 impl WorldEntry for FlowWorldBenchEntry {
     fn name(&self) -> &str {
-        &self.name
+        "folo-world-tiny"
     }
     fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
         self.engine
@@ -59,7 +55,6 @@ impl WorldEntry for FlowWorldBenchEntry {
 
 #[test]
 fn cpu_arena_32_convergence_gate() {
-    let t0 = Instant::now();
     let train_ds = record_env_dataset_with(
         "arena",
         EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 16, continuous: Some(false) },
@@ -90,28 +85,24 @@ fn cpu_arena_32_convergence_gate() {
         seed: 7,
         ..tiny_train_cfg(32, 2, 9, 14)
     };
-
-    let first_epoch_loss = Arc::new(Mutex::new(None::<f32>));
-    let first_epoch_cb = first_epoch_loss.clone();
+    let first_loss = Arc::new(Mutex::new(None::<f32>));
+    let cb = first_loss.clone();
     let mut trainer = WorldTrainer::new(train_cfg, train_ds, None).unwrap().with_event_callback(move |ev| {
         if let folo_api::WorldEvent::Epoch(ep) = ev {
-            first_epoch_cb.lock().unwrap().get_or_insert(ep.train_loss.flow);
+            cb.lock().unwrap().get_or_insert(ep.train_loss.flow);
         }
     });
     let sum = trainer.train().unwrap();
-    let (initial_loss, final_loss) = (first_epoch_loss.lock().unwrap().unwrap(), sum.final_train_loss.flow);
-    let mut trained_engine = rollout_e(trainer.into_best_model(), eval_sample, 42);
-
+    let (init_l, final_l) = (first_loss.lock().unwrap().unwrap(), sum.final_train_loss.flow);
+    let mut eng = rollout_e(trainer.into_best_model(), eval_sample, 42);
     let env_cfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 32, continuous: Some(false) };
-    let eval_res = WorldEvaluator::evaluate_env(
-        &mut trained_engine,
-        "arena",
-        env_cfg,
-        &test_eval_cfg(eval_sample, 2, 1, 2, 2, 42),
-    )
-    .unwrap();
-    assert!(eval_res.report.psnr_1step.is_some());
-
+    assert!(
+        WorldEvaluator::evaluate_env(&mut eng, "arena", env_cfg, &test_eval_cfg(eval_sample, 2, 1, 2, 2, 42))
+            .unwrap()
+            .report
+            .psnr_1step
+            .is_some()
+    );
     let bench_cfg = WorldBenchConfig {
         envs: vec!["arena".into()],
         resolution: [32, 32],
@@ -125,20 +116,13 @@ fn cpu_arena_32_convergence_gate() {
         entity_color_tol: 36,
         continuous: Some(false),
     };
-    let mut trained_entry =
-        FlowWorldBenchEntry { name: "folo-world-tiny".into(), engine: trained_engine, seed: 42 };
-    let report = evaluate_world_entry("arena", &bench_cfg, &mut trained_entry).unwrap();
-    eprintln!(
-        "CPU arena 32x32 convergence gate ({:.2}s): flow {initial_loss:.4} -> {final_loss:.4}, delta_psnr={:+.2} dB, acs={:?}/{:.4}",
-        t0.elapsed().as_secs_f64(),
-        report.horizon.mean_copy_last_delta_psnr,
-        report.counterfactual.acs_accuracy,
-        report.counterfactual.acs_divergence
-    );
-    assert!(final_loss < initial_loss * 0.65);
-    assert!(report.horizon.mean_copy_last_delta_psnr > 0.0);
+    let report =
+        evaluate_world_entry("arena", &bench_cfg, &mut FlowWorldBenchEntry { engine: eng, seed: 42 })
+            .unwrap();
     assert!(
-        report.counterfactual.acs_accuracy.is_some_and(|a| a >= 0.5)
+        final_l < init_l * 0.65
+            && report.horizon.mean_copy_last_delta_psnr > 0.0
+            && report.counterfactual.acs_accuracy.is_some_and(|a| a >= 0.5)
             && report.counterfactual.acs_divergence > 0.0
     );
 }

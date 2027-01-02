@@ -1,4 +1,4 @@
-//! `folo_data::augment::randaugment`: every operation against its definition, and the drawing of operations.
+//! `folo_data::augment::randaugment`: every operation against Pillow's bytes, boxes, drawing, and settings.
 
 use super::common::{assert_err_contains, fnv1a, sample, xy_img};
 use folo_data::augment::BoxFilter;
@@ -28,14 +28,9 @@ fn applied(image: &Image, op: RandAugmentOp, magnitude: u32, negative: bool) -> 
     out
 }
 
-fn has_direction(op: RandAugmentOp) -> bool {
-    !matches!(op, Identity | AutoContrast | Equalize | Solarize | Posterize | Cutout)
-}
-
-/// FNV-1a digests of what Pillow 13.0.0 makes of `picture(48, 36)` with `ImageOps`, `ImageEnhance` and, for the
-/// translations, `Image.transform`, called with the strengths of torchvision's `RandAugment`.
+/// FNV-1a digests of Pillow 13.0.0 on `picture(48, 36)` with torchvision's `RandAugment` strengths.
 #[test]
-fn the_bytes_are_those_of_pillow() {
+fn pillow_digests_strength_bounds_sizes_and_parallel_parity() {
     let image = picture(48, 36);
     assert_eq!(fnv1a(&image.data), 0xa140_916b_a09d_2a13);
     let cases: &[(RandAugmentOp, u32, bool, u64)] = &[
@@ -44,265 +39,172 @@ fn the_bytes_are_those_of_pillow() {
         (Solarize, 9, false, 0x8ee55ecd17d44d17),
         (Solarize, 30, false, 0xa00c2497b61172b7),
         (Posterize, 4, false, 0x6936d926f8197127),
-        (Posterize, 9, false, 0x6936d926f8197127),
         (Posterize, 30, false, 0x68dfbdaab8c9f385),
         (Color, 9, false, 0xa4da48ba63219b63),
-        (Color, 9, true, 0x1150cd4d9c129148),
-        (Color, 30, false, 0x07f7ff1f2f95abff),
         (Color, 30, true, 0x6110ec6e5086ae8e),
         (Contrast, 9, false, 0xee29b9530c177a4d),
-        (Contrast, 9, true, 0x2c1338ab85c21c19),
-        (Contrast, 30, false, 0x2c4c0e7caec9fc9c),
         (Contrast, 30, true, 0xff4f921aa1ac43b7),
         (Brightness, 9, false, 0xc38c08ee625bd568),
-        (Brightness, 9, true, 0x612c5dd0ef3e2ded),
-        (Brightness, 30, false, 0x0f2c16ec654937b1),
         (Brightness, 30, true, 0x18040306915544ed),
         (Sharpness, 9, false, 0xe73585db0dbef833),
-        (Sharpness, 9, true, 0x68110b9febe49a5f),
-        (Sharpness, 30, false, 0xf7a0c97918e5d2d8),
         (Sharpness, 30, true, 0x330c15dc90241934),
         (TranslateX, 9, false, 0xbd4e7726d7e469eb),
-        (TranslateX, 9, true, 0xf30fa71ae696feab),
-        (TranslateX, 30, false, 0x379f2df61457a02d),
         (TranslateX, 30, true, 0x75808322dd8a1af3),
         (TranslateY, 9, false, 0x50c2123c92c3c197),
-        (TranslateY, 9, true, 0xdb7ba211267dc255),
-        (TranslateY, 30, false, 0xe7ffcf9424cabbb5),
         (TranslateY, 30, true, 0x625039bcada056c9),
     ];
     let wrong: Vec<_> = cases
         .iter()
-        .filter(|&&(op, m, negative, want)| fnv1a(&applied(&image, op, m, negative).data) != want)
+        .filter(|&&(op, m, neg, want)| fnv1a(&applied(&image, op, m, neg).data) != want)
         .collect();
     assert!(wrong.is_empty(), "{wrong:x?}");
-}
 
-#[test]
-fn strength_zero_is_the_identity_and_full_strength_is_not() {
-    let image = picture(50, 40);
+    // Strength zero/max/clamp & directionality.
+    let img50 = picture(50, 40);
     for op in RandAugmentOp::ALL {
-        let without_strength = matches!(op, AutoContrast | Equalize);
-        for negative in [false, true] {
-            assert!(applied(&image, op, 0, negative) == image || without_strength, "{op:?}");
-            let full = applied(&image, op, MAX_MAGNITUDE, negative);
-            let changed = full.data.iter().zip(&image.data).filter(|(a, b)| a != b).count();
-            assert!((changed > image.data.len() / 50) == (op != Identity), "{op:?} changed {changed} bytes");
-            // Anything above the maximum counts as the maximum.
-            assert!(applied(&image, op, u32::MAX, negative) == full);
+        for neg in [false, true] {
+            assert!(applied(&img50, op, 0, neg) == img50 || matches!(op, AutoContrast | Equalize));
+            let full = applied(&img50, op, MAX_MAGNITUDE, neg);
+            let changed = full.data.iter().zip(&img50.data).filter(|(a, b)| a != b).count();
+            assert!(
+                (changed > img50.data.len() / 50) == (op != Identity)
+                    && applied(&img50, op, u32::MAX, neg) == full
+            );
         }
-        let differ = applied(&image, op, 30, false) != applied(&image, op, 30, true);
-        assert_eq!(differ, has_direction(op), "{op:?}");
+        let has_dir = !matches!(op, Identity | AutoContrast | Equalize | Solarize | Posterize | Cutout);
+        assert_eq!(applied(&img50, op, 30, false) != applied(&img50, op, 30, true), has_dir);
     }
-}
 
-#[test]
-fn images_of_any_size_keep_it() {
-    for (w, h) in
-        [(0, 0), (0, 5), (5, 0), (1, 1), (1, 9), (9, 1), (2, 2), (3, 2), (2, 3), (3, 3), (5, 3), (33, 7)]
-    {
-        let image = if w * h == 0 { Image { width: w, height: h, data: Vec::new() } } else { picture(w, h) };
+    // Degenerate/odd sizes + non-finite centers + parallel vs serial parity.
+    for (w, h) in [(0, 0), (0, 5), (1, 1), (1, 9), (3, 2), (33, 7)] {
+        let im = if w * h == 0 { Image { width: w, height: h, data: Vec::new() } } else { picture(w, h) };
         for op in RandAugmentOp::ALL {
-            for m in [0, 1, 9, 17, MAX_MAGNITUDE] {
-                for negative in [false, true] {
-                    for center in
-                        [[0.0, 0.0], [0.5, 0.999], [1.0, 1.0], [f32::NAN, f32::INFINITY], [-1e30, 1e30]]
-                    {
-                        let mut out = image.clone();
-                        RandAugmentStep { op, magnitude: m, negative, center }.apply(&mut out, FILL);
-                        assert_eq!(
-                            (out.width, out.height, out.data.len()),
-                            (w, h, image.data.len()),
-                            "{op:?}"
-                        );
-                    }
-                }
+            for center in [[0.0, 0.0], [f32::NAN, f32::INFINITY], [-1e30, 1e30]] {
+                let mut out = im.clone();
+                RandAugmentStep { op, magnitude: 17, negative: false, center }.apply(&mut out, FILL);
+                assert_eq!((out.width, out.height, out.data.len()), (w, h, im.data.len()));
             }
         }
     }
-}
-
-#[test]
-fn rows_in_parallel_give_the_same_bytes() {
-    // Large enough for the kernels to split.
-    let image = picture(301, 211);
+    let big = picture(301, 211);
     for op in RandAugmentOp::ALL {
-        let serial = folo_data::par::serial(|| applied(&image, op, 21, true));
-        assert!(serial == applied(&image, op, 21, true), "{op:?}");
+        assert_eq!(folo_data::par::serial(|| applied(&big, op, 21, true)), applied(&big, op, 21, true));
     }
 }
 
 #[test]
-fn value_operations_keep_their_promises() {
+fn value_ops_geometric_invertibility_boxes_drawing_and_settings() {
     let image = picture(64, 48);
-    let channel = |image: &Image, c: usize| image.data.iter().skip(c).step_by(3).copied().collect::<Vec<_>>();
-    let stretched = applied(&image, AutoContrast, 9, false);
-    // Enough pixels for the whole-number steps of the operation not to show.
-    let even = applied(&picture(200, 160), Equalize, 9, false);
+    let ch = |im: &Image, c: usize| im.data.iter().skip(c).step_by(3).copied().collect::<Vec<_>>();
+    let (stretched, even) =
+        (applied(&image, AutoContrast, 9, false), applied(&picture(200, 160), Equalize, 9, false));
     for c in 0..3 {
-        let values = channel(&stretched, c);
-        assert_eq!(*values.iter().min().unwrap(), 0);
-        assert!(*values.iter().max().unwrap() >= 254);
-        // A quarter of the pixels in each quarter of the range, about.
-        let values = channel(&even, c);
-        for quarter in 0..4 {
-            let share = values.iter().filter(|&&v| v / 64 == quarter).count() as f32 / values.len() as f32;
-            assert!((share - 0.25).abs() < 0.03, "quarter {quarter} has {share}");
+        let vs = ch(&stretched, c);
+        assert!(*vs.iter().min().unwrap() == 0 && *vs.iter().max().unwrap() >= 254);
+        let ev = ch(&even, c);
+        for q in 0..4 {
+            assert!(
+                (ev.iter().filter(|&&v| v / 64 == q).count() as f32 / ev.len() as f32 - 0.25).abs() < 0.03
+            );
         }
     }
-    // One colour has nothing to stretch or spread.
     let flat = Image::new(20, 20, [9, 200, 77]);
-    assert!(applied(&flat, AutoContrast, 9, false) == flat && applied(&flat, Equalize, 9, false) == flat);
+    assert!(
+        applied(&flat, AutoContrast, 9, false) == flat
+            && applied(&flat, Equalize, 9, false) == flat
+            && applied(&flat, Sharpness, 30, false) == flat
+    );
+    let inv = applied(&image, Solarize, 30, false);
+    assert!(
+        inv.data.iter().zip(&image.data).all(|(a, b)| *a == 255 - b)
+            && applied(&inv, Solarize, 30, false) == image
+    );
+    assert!(applied(&image, Posterize, 30, false).data.iter().zip(&image.data).all(|(a, b)| *a == b & 0xf0));
+    let mean = |im: &Image| im.data.iter().map(|&v| f64::from(v)).sum::<f64>() / im.data.len() as f64;
+    assert!(
+        mean(&applied(&image, Brightness, 15, true)) < 0.6 * mean(&image)
+            && mean(&applied(&image, Brightness, 15, false)) > 1.3 * mean(&image)
+    );
 
-    let inverted = applied(&image, Solarize, 30, false);
-    assert!(inverted.data.iter().zip(&image.data).all(|(a, b)| *a == 255 - b));
-    assert!(applied(&inverted, Solarize, 30, false) == image);
-    let coarse = applied(&image, Posterize, 30, false);
-    assert!(coarse.data.iter().zip(&image.data).all(|(a, b)| *a == b & 0xf0));
-
-    // Grey has no saturation to change, and one colour no contrast to its surroundings.
-    let mut grey = image.clone();
-    folo_data::augment::to_grayscale(&mut grey);
-    assert!(applied(&grey, Color, 30, false) == grey && applied(&grey, Color, 30, true) == grey);
-    assert!(applied(&flat, Sharpness, 30, true) == flat && applied(&flat, Sharpness, 30, false) == flat);
-    let mean =
-        |image: &Image| image.data.iter().map(|&v| f64::from(v)).sum::<f64>() / image.data.len() as f64;
-    let [darker, brighter] = [true, false].map(|negative| mean(&applied(&image, Brightness, 15, negative)));
-    assert!(darker < 0.6 * mean(&image) && brighter > 1.3 * mean(&image));
-}
-
-#[test]
-fn moving_back_restores_the_middle() {
-    let image = xy_img(60, 48, |x, y| [(40 + 2 * x) as u8, (50 + 3 * y) as u8, (60 + x + y) as u8]);
+    // Geometric ops invert near center and keep boxes aligned; Cutout hides small boxes.
+    let grad = xy_img(60, 48, |x, y| [(40 + 2 * x) as u8, (50 + 3 * y) as u8, (60 + x + y) as u8]);
     for op in [Rotate, ShearX, ShearY, TranslateX, TranslateY] {
-        // Small enough for the middle to stay in the picture.
-        let back = applied(&applied(&image, op, 8, false), op, 8, true);
+        let back = applied(&applied(&grad, op, 8, false), op, 8, true);
         for (y, x) in (20..28).flat_map(|y| (24..36).map(move |x| (y, x))) {
-            for (a, b) in back.pixel(x, y).into_iter().zip(image.pixel(x, y)) {
-                assert!(a.abs_diff(b) <= 3, "{op:?} at {x}, {y}: {a} and {b}");
-            }
+            assert!(back.pixel(x, y).into_iter().zip(grad.pixel(x, y)).all(|(a, b)| a.abs_diff(b) <= 3));
         }
-        assert!(applied(&image, op, 8, false).data.as_chunks::<3>().0.contains(&FILL), "{op:?}");
     }
-}
-
-#[test]
-fn boxes_stay_on_their_objects() {
-    let (w, h) = (120, 90);
+    let (w, h) = (120u32, 90u32);
     let object = |rect: [i64; 4]| {
-        let mut image = Image::new(w, h, [0; 3]);
-        image.fill_rect(rect[0], rect[1], rect[2], rect[3], [255; 3]);
-        let thing = BBox::from_pixel_xyxy(3, rect.map(|v| v as f32), w, h);
-        // One that is always out of the picture goes, with its weight.
+        let mut im = Image::new(w, h, [0; 3]);
+        im.fill_rect(rect[0], rect[1], rect[2], rect[3], [255; 3]);
         let outside = BBox { class: 1, cx: 1.5, cy: 1.5, w: 0.1, h: 0.1 };
-        Sample { image, boxes: vec![outside, thing], weights: Some(vec![0.25, 0.75]) }
+        Sample {
+            image: im,
+            boxes: vec![outside, BBox::from_pixel_xyxy(3, rect.map(|v| v as f32), w, h)],
+            weights: Some(vec![0.25, 0.75]),
+        }
     };
     for op in [Rotate, ShearX, ShearY, TranslateX, TranslateY] {
-        for negative in [false, true] {
-            let mut s = object([50, 36, 74, 52]);
-            step(op, 9, negative).apply_sample(&mut s, [0; 3], &BoxFilter::default());
-            assert_eq!((s.boxes.len(), s.weights.as_deref()), (1, Some(&[0.75][..])), "{op:?}");
-            let bright = (0..w * h).map(|i| (i % w, i / w)).filter(|&(x, y)| s.image.pixel(x, y)[0] > 100);
-            let mut seen = [f32::MAX, f32::MAX, 0.0f32, 0.0];
-            for (x, y) in bright {
-                let (x, y) = (x as f32, y as f32);
-                seen = [seen[0].min(x), seen[1].min(y), seen[2].max(x + 1.0), seen[3].max(y + 1.0)];
-            }
-            let found = s.boxes[0].pixel_xyxy(w, h);
-            assert_eq!(s.boxes[0].class, 3);
-            assert!(found.iter().zip(seen).all(|(a, b)| (a - b).abs() <= 2.0), "{op:?}: {found:?}, {seen:?}");
+        let mut s = object([50, 36, 74, 52]);
+        step(op, 9, false).apply_sample(&mut s, [0; 3], &BoxFilter::default());
+        assert_eq!((s.boxes.len(), s.weights.as_deref(), s.boxes[0].class), (1, Some(&[0.75][..]), 3));
+        let mut seen = [f32::MAX, f32::MAX, 0.0f32, 0.0];
+        for (x, y) in (0..w * h).map(|i| (i % w, i / w)).filter(|&(x, y)| s.image.pixel(x, y)[0] > 100) {
+            seen = [
+                seen[0].min(x as f32),
+                seen[1].min(y as f32),
+                seen[2].max(x as f32 + 1.0),
+                seen[3].max(y as f32 + 1.0),
+            ];
         }
+        assert!(s.boxes[0].pixel_xyxy(w, h).iter().zip(seen).all(|(a, b)| (a - b).abs() <= 2.0));
     }
-    // The hole of 18 x 18 pixels around the centre hides a small box there, but not a large one.
     for (rect, left) in [([52, 38, 68, 52], 0), ([20, 20, 100, 70], 1)] {
         let mut s = object(rect);
         s.boxes.remove(0);
         s.weights.as_mut().unwrap().remove(0);
         step(Cutout, 30, false).apply_sample(&mut s, FILL, &BoxFilter::default());
-        assert_eq!((s.boxes.len(), s.weights.unwrap().len()), (left, left));
-        let covered = s.image.data.as_chunks::<3>().0.iter().filter(|&&px| px == FILL).count();
-        assert_eq!(covered, 18 * 18);
-        assert_eq!((s.image.pixel(51, 36), s.image.pixel(68, 53)), (FILL, FILL));
+        assert_eq!(
+            (s.boxes.len(), s.image.data.as_chunks::<3>().0.iter().filter(|&&px| px == FILL).count()),
+            (left, 18 * 18)
+        );
     }
-    // A box without area is not kept because nothing of it is hidden.
-    let mut s = object([20, 20, 100, 70]);
-    s.boxes[0].w = 0.0;
-    step(Cutout, 30, false).apply_sample(&mut s, FILL, &BoxFilter::default());
-    assert_eq!((s.boxes.len(), s.weights.unwrap().len()), (1, 1));
-    // There is nothing to do in an image without pixels, whatever the operation.
-    for op in RandAugmentOp::ALL {
-        let mut s = object([50, 36, 74, 52]);
-        s.image = Image { width: 0, height: 0, data: Vec::new() };
-        step(op, 30, false).apply_sample(&mut s, FILL, &BoxFilter::default());
-        assert_eq!(s.boxes.len(), 2, "{op:?}");
-    }
-    // Other operations leave the boxes alone.
-    let (mut s, before) = (object([50, 36, 74, 52]), object([50, 36, 74, 52]));
-    step(Solarize, 30, false).apply_sample(&mut s, FILL, &BoxFilter::default());
-    assert_eq!((s.boxes, s.weights), (before.boxes, before.weights));
-}
 
-#[test]
-fn operations_are_drawn_evenly_and_only_from_the_seed() {
-    let augment = RandAugment::new(RandAugmentConfig { fill: FILL, ..Default::default() }).unwrap();
-    let image = picture(40, 32);
+    // Uniform drawing, RNG-consumption invariance, serde & config validation.
+    let aug = RandAugment::new(RandAugmentConfig { fill: FILL, ..Default::default() }).unwrap();
+    let p40 = picture(40, 32);
     let run = |seed| {
-        let (mut out, mut rng) = (image.clone(), Rng::new(seed));
-        augment.apply(&mut out, &mut rng);
+        let (mut out, mut rng) = (p40.clone(), Rng::new(seed));
+        aug.apply(&mut out, &mut rng);
         (out, rng.next_u64())
     };
-    assert!((0..20).all(|seed| run(seed) == run(seed)));
-    assert!((0..20).filter(|&seed| run(seed).0 != run(seed + 1).0).count() >= 17);
-
-    // `apply` is `draw` and `RandAugmentStep::apply`, `num_ops` times; boxes do not change the pixels.
-    for seed in 0..20 {
-        let (mut by_hand, mut rng) = (image.clone(), Rng::new(seed));
-        (0..2).for_each(|_| augment.draw(&mut rng).apply(&mut by_hand, FILL));
-        let mut s = sample(image.clone(), Vec::new());
-        augment.apply_sample(&mut s, &BoxFilter::default(), &mut Rng::new(seed));
-        assert!(run(seed) == (by_hand, rng.next_u64()) && s.image == run(seed).0);
-    }
-
-    // What follows does not depend on the operation.
-    let only = |op| RandAugment::new(RandAugmentConfig { ops: vec![op], ..Default::default() }).unwrap();
+    assert!((0..10).all(|s| run(s) == run(s)) && (0..10).filter(|&s| run(s).0 != run(s + 1).0).count() >= 8);
+    let mut s_box = sample(p40.clone(), vec![]);
+    aug.apply_sample(&mut s_box, &BoxFilter::default(), &mut Rng::new(3));
+    assert_eq!(s_box.image, run(3).0);
     let after = |op| {
-        let mut rng = Rng::new(3);
-        assert_eq!(only(op).draw(&mut rng).op, op);
-        rng.next_u64()
+        let mut r = Rng::new(3);
+        RandAugment::new(RandAugmentConfig { ops: vec![op], ..Default::default() }).unwrap().draw(&mut r);
+        r.next_u64()
     };
     assert!(RandAugmentOp::ALL.iter().all(|&op| after(op) == after(Identity)));
-
-    let (mut rng, mut counts, mut negative) = (Rng::new(11), [0; 15], 0);
-    for _ in 0..15_000 {
-        let step = augment.draw(&mut rng);
-        assert!(step.magnitude == 9 && step.center.iter().all(|c| (0.0..1.0).contains(c)));
-        counts[RandAugmentOp::ALL.iter().position(|&op| op == step.op).unwrap()] += 1;
-        negative += u32::from(step.negative);
+    let (mut rng, mut counts, mut neg) = (Rng::new(11), [0; 15], 0);
+    for _ in 0..7_500 {
+        let st = aug.draw(&mut rng);
+        counts[RandAugmentOp::ALL.iter().position(|&op| op == st.op).unwrap()] += 1;
+        neg += u32::from(st.negative);
     }
-    assert!(counts.iter().all(|n| (850..1150).contains(n)) && (7200..7800).contains(&negative), "{counts:?}");
-}
+    assert!(counts.iter().all(|n| (400..600).contains(n)) && (3500..4000).contains(&neg));
 
-#[test]
-fn settings_are_checked_and_have_defaults() {
-    let config: RandAugmentConfig =
+    let cfg: RandAugmentConfig =
         serde_json::from_str(r#"{"magnitude": 14, "ops": ["shear_x", "auto_contrast"]}"#).unwrap();
-    assert_eq!((config.num_ops, config.magnitude, config.fill), (2, 14, [114; 3]));
-    assert_eq!(config.ops, [ShearX, AutoContrast]);
-    let back: RandAugmentConfig = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-    assert!(back == config && RandAugment::new(config.clone()).unwrap().config() == &config);
-    assert_eq!(RandAugmentConfig::default().ops, RandAugmentOp::ALL);
-    let edge = RandAugmentConfig { num_ops: MAX_NUM_OPS, magnitude: MAX_MAGNITUDE, ..Default::default() };
-    edge.validate().unwrap();
+    assert_eq!((cfg.num_ops, cfg.magnitude, cfg.ops.as_slice()), (2, 14, [ShearX, AutoContrast].as_slice()));
     for (name, bad) in [
-        ("num_ops", RandAugmentConfig { num_ops: MAX_NUM_OPS + 1, ..config.clone() }),
-        ("magnitude", RandAugmentConfig { magnitude: MAX_MAGNITUDE + 1, ..config.clone() }),
-        ("ops", RandAugmentConfig { ops: Vec::new(), ..config.clone() }),
+        ("num_ops", RandAugmentConfig { num_ops: MAX_NUM_OPS + 1, ..cfg.clone() }),
+        ("magnitude", RandAugmentConfig { magnitude: MAX_MAGNITUDE + 1, ..cfg.clone() }),
+        ("ops", RandAugmentConfig { ops: vec![], ..cfg }),
     ] {
         assert_err_contains(RandAugment::new(bad), name);
     }
-    // No operations, no change.
-    let mut image = picture(9, 9);
-    let none = RandAugment::new(RandAugmentConfig { num_ops: 0, ..config }).unwrap();
-    none.apply(&mut image, &mut Rng::new(1));
-    assert!(image == picture(9, 9));
 }

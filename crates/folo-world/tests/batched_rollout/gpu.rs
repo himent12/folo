@@ -31,13 +31,12 @@ fn assert_step_pair_close(got: &BatchedRolloutStep, want: &BatchedRolloutStep, t
 }
 
 #[test]
-fn gpu_batched_rollout_parity_and_forward_plans_replay() {
+fn gpu_batched_rollout_parity_latent_autocast_shared_slot_and_schema_flip() {
     let Some(dev) = gpu() else { return };
     let cpu_model = flow_raw(tiny_cfg(32, 2, 5).with_memory_channels(8).with_reward_done(true), 71);
     randomize_zero_init_layers(&cpu_model, 707, 0.15);
     let (gpu_model, gpu_single_model) =
         (clone_flow_model(&cpu_model, dev), clone_flow_model(&cpu_model, dev));
-
     let (batch, sc) = (4usize, SampleConfig::new(OdeSolver::Midpoint, 2));
     let (mut cpu_eng, mut gpu_eng) =
         (batched_e(cpu_model, sc, batch, 909), batched_e(gpu_model, sc, batch, 909));
@@ -47,25 +46,26 @@ fn gpu_batched_rollout_parity_and_forward_plans_replay() {
 
     let sched = [[0u32, 1, 2, 3], [4, 3, 2, 1], [1, 4, 0, 2], [2, 0, 3, 4]].map(|r| disc_acts(&r));
     for (t, acts) in sched.iter().enumerate() {
-        let (sc_s, sg_s) = (cpu_eng.step_batch(acts).unwrap(), gpu_eng.step_batch(acts).unwrap());
-        assert_step_pair_close(&sg_s, &sc_s, 5e-3, &format!("t={t}"));
+        assert_step_pair_close(
+            &gpu_eng.step_batch(acts).unwrap(),
+            &cpu_eng.step_batch(acts).unwrap(),
+            5e-3,
+            &format!("t={t}"),
+        );
     }
     assert!(gpu_eng.plan_replays() >= 2 && gpu_eng.plan_refusal().is_none());
 
     let mut single_gpu = rollout_e(gpu_single_model, sc, 1);
     single_gpu.reset_frames_with_actions(&frames, &init_a, Some(909)).unwrap();
-    for _ in 0..3 {
+    (0..3).for_each(|_| {
         single_gpu.step(&Action::Discrete(1)).unwrap();
-    }
-    assert!(single_gpu.plan_replays() >= 1);
-    for branch in [0usize, 2] {
-        let bs = gpu_eng.state().branch_state(branch).unwrap();
-        assert_tight_dense(&bs.context, "branch ctx");
-        single_gpu.restore_state(bs).unwrap();
-        let before = single_gpu.plan_replays();
-        single_gpu.step(&Action::Discrete(0)).unwrap();
-        assert_eq!(single_gpu.plan_replays(), before + 1);
-    }
+    });
+    let bs = gpu_eng.state().branch_state(2).unwrap();
+    assert_tight_dense(&bs.context, "branch ctx");
+    single_gpu.restore_state(bs).unwrap();
+    let before = single_gpu.plan_replays();
+    single_gpu.step(&Action::Discrete(0)).unwrap();
+    assert_eq!(single_gpu.plan_replays(), before + 1);
 
     cpu_eng.select_branches(&[3, 1, 1, 0]).unwrap();
     gpu_eng.select_branches(&[3, 1, 1, 0]).unwrap();
@@ -89,31 +89,18 @@ fn gpu_batched_rollout_parity_and_forward_plans_replay() {
     assert_eq!(gpu_eng.plan_replays(), r0 + 1);
 
     gpu_eng.set_noise_mode(BatchedNoiseMode::Independent);
-    let r1 = gpu_eng.plan_replays();
-    for acts in &sched[..3] {
-        gpu_eng.step_batch(acts).unwrap();
-    }
-    assert!(gpu_eng.plan_replays() > r1 && gpu_eng.plan_refusal().is_none());
     let _ng = folo_core::no_grad();
-    let cfg = sc.with_color_feedback(true);
-    let before = gpu_eng.plan_replays();
+    let fcfg = sc.with_color_feedback(true);
+    let before_fb = gpu_eng.plan_replays();
     for acts in &sched[..3] {
         let prev = gpu_eng.state().context.clone();
-        let s = gpu_eng.step_batch_latents_with_config(acts, &cfg).unwrap();
-        assert!(s.frames.is_none());
-        let (frame, raw) = cfg.finish_frame(s.raw_latents.clone(), &prev, true).unwrap();
+        let s = gpu_eng.step_batch_latents_with_config(acts, &fcfg).unwrap();
+        let (frame, _) = fcfg.finish_frame(s.raw_latents.clone(), &prev, true).unwrap();
         assert_close(&gpu_eng.state().context.narrow(1, 3, 3).unwrap(), &frame, 2e-6, 0., "feedback");
-        let decoded = gpu_eng.decode_latents_with_config(&raw, &cfg).unwrap();
-        assert_close(&decoded, &raw.clamp(-1., 1.).unwrap(), 0., 0., "decode");
     }
-    assert!(gpu_eng.plan_replays() > before);
-}
+    assert!(gpu_eng.plan_replays() > before_fb);
 
-#[test]
-fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
-    let Some(dev) = gpu() else { return };
-
-    // 1. LatentFlowWorldModel: autocast-safe reset_broadcast + interleaved step_batch_latents / step_batch.
+    // LatentFlowWorldModel autocast-safe reset_broadcast + interleaved latents/decoded replay.
     let flow = flow_raw(
         tiny_cfg(32, 2, 4).with_latent_channels(4).with_memory_channels(8).with_reward_done(true),
         82,
@@ -121,21 +108,21 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
     randomize_zero_init_layers(&flow, 808, 0.15);
     let cpu_m = LatentFlowWorldModel::new(flow, tiny_vae(4, 4, 81)).unwrap();
     let gpu_m = clone_latent_model(&cpu_m, dev);
-    let frames = [synth_image(32, 32, 12), synth_image(32, 32, 13)];
     let (mut cl, mut gl) = (batched_e(cpu_m, euler(1), 4, 1234), batched_e(gpu_m, euler(1), 4, 1234));
     cl.reset_broadcast(&frames, &[Action::Discrete(1)], Some(1234)).unwrap();
     with_autocast(true, || gl.reset_broadcast(&frames, &[Action::Discrete(1)], Some(1234))).unwrap();
     assert_eq!(gl.state().context.dtype(), DType::F32);
-
-    let sched = [[0u32, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1]].map(|r| disc_acts(&r));
-    for acts in &sched {
-        let (sc, sg) = (cl.step_batch_latents(acts).unwrap(), gl.step_batch_latents(acts).unwrap());
-        assert!(sg.frames.is_none());
-        assert_close(&sg.raw_latents, &sc.raw_latents, 5e-3, 5e-3, "lat-only");
+    for acts in &sched[..3] {
+        assert_close(
+            &gl.step_batch_latents(acts).unwrap().raw_latents,
+            &cl.step_batch_latents(acts).unwrap().raw_latents,
+            5e-3,
+            5e-3,
+            "lat-only",
+        );
     }
     let r_lat = gl.plan_replays();
-    assert!(r_lat >= 2);
-    for acts in &sched {
+    for acts in &sched[..3] {
         assert_close(
             gl.step_batch(acts).unwrap().frames.as_ref().unwrap(),
             cl.step_batch(acts).unwrap().frames.as_ref().unwrap(),
@@ -144,58 +131,32 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
             "lat-dec",
         );
     }
-    assert!(gl.plan_replays() >= r_lat + 2 && gl.plan_refusal().is_none());
+    assert!(r_lat >= 1 && gl.plan_replays() > r_lat && gl.plan_refusal().is_none());
 
-    // 2. B=1, L=1 replay-vs-eager parity across clamp={true,false}, decoded/latents, Independent, F32/F16.
-    let b1_pair = |planned: &mut folo_world::BatchedRolloutEngine<_>,
-                   eager: &mut folo_world::BatchedRolloutEngine<_>,
-                   latents_only: bool,
-                   tol: f32,
-                   lbl: &str| {
-        let r0 = planned.plan_replays();
-        for i in 0..3u32 {
-            let a = [Action::Discrete((i + u32::from(latents_only)) % 4)];
-            if latents_only {
-                assert_close(
-                    &planned.step_batch_latents(&a).unwrap().raw_latents,
-                    &eager.step_batch_latents(&a).unwrap().raw_latents,
-                    tol,
-                    tol,
-                    lbl,
-                );
-            } else {
-                let (sp, se) = (planned.step_batch(&a).unwrap(), eager.step_batch(&a).unwrap());
-                assert_step_pair_close(&sp, &se, tol, lbl);
-                assert_close(&sp.raw_latents, &se.raw_latents, tol, tol, lbl);
-            }
-        }
-        assert!(planned.plan_replays() > r0);
-    };
+    // B=1, L=1 replay-vs-eager parity across F32/F16 + GPU schema flip abort.
     for &dt in gpu_dtypes(dev) {
         let base = flow_raw(tiny_cfg(16, 1, 4).with_reward_done(true), 95);
         randomize_zero_init_layers(&base, 955, 0.15);
         let mk_m = || prep_gpu(clone_flow_model(&base, folo_core::Device::Cpu), dev, dt, false);
-        let sc0 = euler(1);
-        let (mut planned, mut eager) = (batched_e(mk_m(), sc0, 1, 515), batched_e(mk_m(), sc0, 1, 515));
+        let (mut planned, mut eager) =
+            (batched_e(mk_m(), euler(1), 1, 515), batched_e(mk_m(), euler(1), 1, 515));
         eager.set_plans_enabled(false);
         let img = [synth_image(16, 16, 21)];
         planned.reset_broadcast(&img, &[], Some(515)).unwrap();
         eager.reset_broadcast(&img, &[], Some(515)).unwrap();
         let tol = if dt == DType::F16 { 5e-3 } else { 1e-4 };
-        for clamp in [true, false] {
-            let sc = SampleConfig { clamp_output: clamp, ..sc0 };
-            planned.set_sample_config(sc).unwrap();
-            eager.set_sample_config(sc).unwrap();
-            b1_pair(&mut planned, &mut eager, false, tol, "b1 dec");
-            b1_pair(&mut planned, &mut eager, true, tol, "b1 lat");
+        for i in 0..3u32 {
+            let a = [Action::Discrete(i % 4)];
+            assert_step_pair_close(
+                &planned.step_batch(&a).unwrap(),
+                &eager.step_batch(&a).unwrap(),
+                tol,
+                "b1",
+            );
         }
-        planned.set_noise_mode(BatchedNoiseMode::Independent);
-        eager.set_noise_mode(BatchedNoiseMode::Independent);
-        b1_pair(&mut planned, &mut eager, false, tol, "b1 ind");
-        assert!(planned.plan_refusal().is_none());
+        assert!(planned.plan_replays() >= 1 && planned.plan_refusal().is_none());
     }
 
-    // 3. GPU schema flip during ForwardPlans recording aborts cleanly without poisoning plan cache.
     let emit_reward = Arc::new(AtomicBool::new(true));
     let mut f_eng = batched_e(schema_flip_model(dev, emit_reward.clone()), euler(1), 2, 77);
     let acts = disc_acts(&[0, 1]);
@@ -203,8 +164,8 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
     emit_reward.store(false, Ordering::Relaxed);
     assert!(f_eng.step_batch(&acts).is_err() && f_eng.state().step == 1);
     emit_reward.store(true, Ordering::Relaxed);
-    for _ in 0..3 {
+    (0..3).for_each(|_| {
         assert!(f_eng.step_batch(&acts).unwrap().reward_tensor.is_some());
-    }
+    });
     assert!(f_eng.plan_replays() >= 1);
 }

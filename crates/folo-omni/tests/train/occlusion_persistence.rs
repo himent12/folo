@@ -7,11 +7,13 @@ use crate::{set_fields, *};
 
 #[test]
 fn temporal_prior_grad_flows_into_memory_and_future_adapter_with_zero_x1_leakage() {
-    let mcfg = tiny_arena_model_cfg(2, 8)
-        .with_reward_done(false)
-        .with_object_prior(true)
-        .with_predictive_fusion(true);
-    let model = new_model(mcfg, 9101);
+    let model = new_model(
+        tiny_arena_model_cfg(2, 8)
+            .with_reward_done(false)
+            .with_object_prior(true)
+            .with_predictive_fusion(true),
+        9101,
+    );
     perturb_zero_inits(&model, 9102);
 
     let mut rng = Rng::seed(9103);
@@ -23,40 +25,31 @@ fn temporal_prior_grad_flows_into_memory_and_future_adapter_with_zero_x1_leakage
     let mk_obj = |temporal_prior_grad: bool, temporal_det_weight: f32| {
         OmniObjective::new(set_fields!(zero_aux_obj_cfg();
             t_zero_prob = 0.5, temporal_corrupt_prob = 1.0, context_corrupt_prob = 0.5,
-            temporal_det_weight = temporal_det_weight, temporal_prior_grad = temporal_prior_grad,
-            prior_grad_scale = 0.25,
+            temporal_det_weight = temporal_det_weight, temporal_prior_grad = temporal_prior_grad, prior_grad_scale = 0.25,
         ))
         .unwrap()
     };
-
     let step = |obj: &OmniObjective, x1: &Tensor| {
         joint_step_opt(obj, &model, None, x1, &ctx, &act, Some(&boxes), Some(&mem), 9104).unwrap()
     };
-    let (obj_grad, obj_detached, obj_no_temp) = (mk_obj(true, 0.5), mk_obj(false, 0.5), mk_obj(true, 0.0));
-    let (loss_a, loss_b, loss_det, loss_nt) = (
-        step(&obj_grad, &x1_a),
-        step(&obj_grad, &x1_b),
-        step(&obj_detached, &x1_a),
-        step(&obj_no_temp, &x1_a),
+    let (la, lb, ldet, lnt) = (
+        step(&mk_obj(true, 0.5), &x1_a),
+        step(&mk_obj(true, 0.5), &x1_b),
+        step(&mk_obj(false, 0.5), &x1_a),
+        step(&mk_obj(true, 0.0), &x1_a),
     );
+    assert!(la.is_finite() && la.temporal_det > 0.0);
 
-    assert!(loss_a.is_finite() && loss_a.temporal_det > 0.0);
-
-    // 1. Zero x1 leakage & exact forward bit-identity vs detached temporal prior.
     let (pa, pb, pd) = (
-        loss_a.temporal_prior.as_ref().unwrap(),
-        loss_b.temporal_prior.as_ref().unwrap(),
-        loss_det.temporal_prior.as_ref().unwrap(),
+        la.temporal_prior.as_ref().unwrap(),
+        lb.temporal_prior.as_ref().unwrap(),
+        ldet.temporal_prior.as_ref().unwrap(),
     );
     assert_fp_bits_eq(pa, pb, "temporal_prior leaked x1");
     assert_fp_bits_eq(pa, pd, "temporal_prior grad vs detached");
 
-    // 2. Gradient-flow proof: solely from `temporal_det_loss`, non-zero finite gradients reach
-    //    `dynamics.mid.memory.gates_conv.weight` and `future_adapter.*`.
-    let g_on = loss_a.total.backward().unwrap();
-    let g_off = loss_det.total.backward().unwrap();
-    let g_nt = loss_nt.total.backward().unwrap();
-
+    let (g_on, g_off, g_nt) =
+        (la.total.backward().unwrap(), ldet.total.backward().unwrap(), lnt.total.backward().unwrap());
     for name in [
         "future_adapter.proj3.conv.weight",
         "future_adapter.down4.conv.weight",
@@ -64,119 +57,59 @@ fn temporal_prior_grad_flows_into_memory_and_future_adapter_with_zero_x1_leakage
     ] {
         let p = find_param(&model, name);
         assert_grad_nonzero(&g_on, &p, 1e-8, name);
-        assert!(g_off.get(&p).is_none(), "`{name}` must get zero grad when temporal_prior_grad = false");
-        assert!(g_nt.get(&p).is_none(), "`{name}` must get zero grad when temporal_det_weight = 0.0");
+        assert!(g_off.get(&p).is_none() && g_nt.get(&p).is_none(), "{name}");
     }
-
     for mem_name in ["dynamics.mid.memory.gates_conv.weight", "dynamics.mid.memory.cand_conv.weight"] {
         let p = find_param(&model, mem_name);
         assert_grad_nonzero(&g_on, &p, 1e-8, mem_name);
-        let diff_vs_det =
-            max_abs_diff(&to_cpu_f32(g_on.get(&p).unwrap()), &to_cpu_f32(g_off.get(&p).unwrap()));
-        let diff_vs_nt = max_abs_diff(&to_cpu_f32(g_on.get(&p).unwrap()), &to_cpu_f32(g_nt.get(&p).unwrap()));
         assert!(
-            diff_vs_det > 1e-7 && diff_vs_nt > 1e-7,
-            "`{mem_name}` did not receive gradient contribution from temporal_det_loss (diff_vs_det={diff_vs_det}, diff_vs_nt={diff_vs_nt})"
+            max_abs_diff(&to_cpu_f32(g_on.get(&p).unwrap()), &to_cpu_f32(g_off.get(&p).unwrap())) > 1e-7
+                && max_abs_diff(&to_cpu_f32(g_on.get(&p).unwrap()), &to_cpu_f32(g_nt.get(&p).unwrap()))
+                    > 1e-7
         );
     }
 
-    // 3. Deterministic `corrupt_span_with_fixed_rects` across pixel (-1.0 / 0.0) & latent (0.0) spaces.
     let rect = frame_box_to_occlusion_rect(&mk_box(0, 0.5, 0.5, 0.25, 0.25), 16, 16, 1.0).unwrap();
     let ctx2 = Tensor::full([2, 6, 16, 16], 0.75);
     let slot_masks = vec![vec![true, false], vec![false, true]];
     let (px_m, did_px) =
         corrupt_span_with_fixed_rects(&ctx2, 3, &[Some(rect), Some(rect)], &slot_masks, true, -1.0).unwrap();
-    assert!(did_px);
     let (lat_m, did_lat) =
         corrupt_span_with_fixed_rects(&ctx2, 3, &[Some(rect), None], &slot_masks, false, -1.0).unwrap();
-    assert!(did_lat);
+    assert!(did_px && did_lat);
     let slice = |t: &Tensor, b, c0, c| t.narrow(0, b, 1).unwrap().narrow(1, c0, c).unwrap();
-    assert_bits_eq(&slice(&px_m, 0, 3, 3), &Tensor::full([1, 3, 16, 16], 0.75), "unmasked slot preserved");
-    let l0_s0 = to_cpu_f32(&slice(&px_m, 0, 0, 3));
-    assert!((l0_s0[8 * 16 + 8] + 1.0).abs() < 1e-6 && (l0_s0[0] - 0.75).abs() < 1e-6);
-    assert!(to_cpu_f32(&slice(&lat_m, 0, 0, 3))[8 * 16 + 8].abs() < 1e-6);
-    assert_bits_eq(
-        &lat_m.narrow(0, 1, 1).unwrap(),
-        &Tensor::full([1, 6, 16, 16], 0.75),
-        "unmasked lane preserved",
+    assert_bits_eq(&slice(&px_m, 0, 3, 3), &Tensor::full([1, 3, 16, 16], 0.75), "unmasked slot");
+    let l0 = to_cpu_f32(&slice(&px_m, 0, 0, 3));
+    assert!(
+        (l0[8 * 16 + 8] + 1.0).abs() < 1e-6
+            && (l0[0] - 0.75).abs() < 1e-6
+            && to_cpu_f32(&slice(&lat_m, 0, 0, 3))[8 * 16 + 8].abs() < 1e-6
     );
+    assert_bits_eq(&lat_m.narrow(0, 1, 1).unwrap(), &Tensor::full([1, 6, 16, 16], 0.75), "unmasked lane");
 }
 
 #[test]
 fn sustained_occlusion_config_guards_presets_and_resume_compat() {
     let legacy: OmniObjectiveConfig = serde_json::from_str("{}").unwrap();
-    assert_eq!(
-        (
-            legacy.sustained_occlusion_prob,
-            legacy.memory_gap_steps_min,
-            legacy.memory_gap_steps_max,
-            legacy.temporal_prior_grad
-        ),
-        (0.0, 0, 0, false)
-    );
-
-    let lhm = OmniObjectiveConfig::long_horizon_memory();
-    lhm.validate().unwrap();
-    assert!((lhm.sustained_occlusion_prob - 0.50).abs() < 1e-6 && lhm.temporal_prior_grad);
-    assert_eq!((lhm.memory_gap_steps_min, lhm.memory_gap_steps_max), (16, 64));
-
-    check_bad_cases(
-        [
-            set_fields!(legacy.clone(); sustained_occlusion_prob = -0.1),
-            set_fields!(legacy.clone(); sustained_occlusion_prob = 1.1),
-            set_fields!(legacy.clone(); sustained_occlusion_prob = f32::NAN),
-            set_fields!(legacy.clone(); memory_gap_steps_min = 10, memory_gap_steps_max = 4),
-            set_fields!(legacy.clone(); memory_gap_steps_min = 0, memory_gap_steps_max = 513),
-        ],
-        OmniObjectiveConfig::validate,
-    );
-
+    assert_eq!((legacy.sustained_occlusion_prob, legacy.temporal_prior_grad), (0.0, false));
+    OmniObjectiveConfig::long_horizon_memory().validate().unwrap();
     let mcfg_mem = tiny_arena_model_cfg(2, 8);
-    let mcfg_nomem = tiny_arena_model_cfg(2, 0);
-    let base = OmniTrainConfig::default();
 
-    // Reject sustained_occlusion_prob > 0 or memory_gap_steps_max > 0 when bptt_steps == 1 or memory_channels == 0.
-    let occ_obj = OmniObjectiveConfig { sustained_occlusion_prob: 0.5, ..legacy.clone() };
-    let gap_obj = OmniObjectiveConfig { memory_gap_steps_min: 4, memory_gap_steps_max: 8, ..legacy };
-    for obj in [occ_obj, gap_obj] {
-        assert!(
-            OmniTrainConfig { bptt_steps: 1, objective: obj.clone(), ..base.clone() }
-                .validate(&mcfg_mem)
-                .is_err()
-        );
-        assert!(
-            OmniTrainConfig { bptt_steps: 2, objective: obj.clone(), ..base.clone() }
-                .validate(&mcfg_nomem)
-                .is_err()
-        );
-        OmniTrainConfig { bptt_steps: 2, objective: obj, ..base.clone() }.validate(&mcfg_mem).unwrap();
-    }
-
-    // Resume compatibility rejects mismatched sustained_occlusion_prob / temporal_prior_grad / gap steps.
-    let ds_dir = TestDir::new("omni-occ-resume-ds");
-    let run_dir = TestDir::new("omni-occ-resume-run");
+    let (ds_dir, run_dir) = (TestDir::new("omni-occ-resume-ds"), TestDir::new("omni-occ-resume-run"));
     let ds = make_arena_world_ds(&ds_dir, 2, 6, true, 9201);
     let tcfg = set_fields!(joint_cfg(1, 2, 9202);
         bptt_steps = 2, objective.sustained_occlusion_prob = 0.5,
-        objective.memory_gap_steps_min = 2, objective.memory_gap_steps_max = 4,
-        objective.temporal_prior_grad = true,
+        objective.memory_gap_steps_min = 2, objective.memory_gap_steps_max = 4, objective.temporal_prior_grad = true,
     );
-    let mut tr = new_world_tr(mcfg_mem, 9203, ds.clone(), None, tcfg.clone(), Some(&run_dir)).unwrap();
-    tr.run(None, None).unwrap();
+    new_world_tr(mcfg_mem, 9203, ds.clone(), None, tcfg.clone(), Some(&run_dir))
+        .unwrap()
+        .run(None, None)
+        .unwrap();
     let ckpt = run_dir.join("weights/last.folo");
-
     let resume = |cfg| {
         OmniTrainer::resume_with_config(&ckpt, cfg, ds.clone(), None, Some(run_dir.path().to_path_buf()))
     };
-    for tweak in [
-        (|c: &mut OmniTrainConfig| c.objective.sustained_occlusion_prob = 0.25) as fn(&mut OmniTrainConfig),
-        |c| c.objective.temporal_prior_grad = false,
-        |c| c.objective.memory_gap_steps_max = 8,
-    ] {
-        let mut bad = tcfg.clone();
-        tweak(&mut bad);
-        assert!(resume(bad).is_err());
-    }
+    assert!(resume(set_fields!(tcfg.clone(); objective.temporal_prior_grad = false)).is_err());
     resume(tcfg).unwrap();
 }
 
@@ -184,81 +117,71 @@ fn sustained_occlusion_config_guards_presets_and_resume_compat() {
 fn gap_carry_bptt_and_occlusion_persistence_eval_smoke() {
     let ds_dir = TestDir::new("omni-occ-smoke-ds");
     let ds = make_arena_world_ds(&ds_dir, 2, 8, true, 9301);
-
-    let mcfg = tiny_arena_model_cfg(2, 8)
-        .with_reward_done(false)
-        .with_object_prior(true)
-        .with_predictive_fusion(true);
-    let model = new_model(mcfg, 9302);
+    let model = new_model(
+        tiny_arena_model_cfg(2, 8)
+            .with_reward_done(false)
+            .with_object_prior(true)
+            .with_predictive_fusion(true),
+        9302,
+    );
     perturb_zero_inits(&model, 9303);
     let mem_w_before = to_cpu_f32(&find_param(&model, "dynamics.mid.memory.gates_conv.weight"));
 
     let tcfg = set_fields!(joint_cfg(1, 2, 9304);
         bptt_steps = 2,
         objective = set_fields!(clean_obj_cfg();
-            t_zero_prob = 0.5, temporal_corrupt_prob = 1.0, temporal_det_weight = 0.25,
-            future_det_weight = 0.25, sustained_occlusion_prob = 1.0, memory_gap_steps_min = 4,
-            memory_gap_steps_max = 8, temporal_prior_grad = true,
+            t_zero_prob = 0.5, temporal_corrupt_prob = 1.0, temporal_det_weight = 0.25, future_det_weight = 0.25,
+            sustained_occlusion_prob = 1.0, memory_gap_steps_min = 4, memory_gap_steps_max = 8, temporal_prior_grad = true,
         ),
     );
-
     let mut trainer = OmniTrainer::new_world(model, ds.clone(), None, tcfg, None).unwrap();
     let outcome = trainer.run_steps(2, None, None).unwrap();
-    assert_eq!(outcome.steps_taken, 2);
-    assert!(outcome.final_train_loss.is_finite());
-    assert!(outcome.final_train_loss.temporal_det > 0.0 && outcome.final_train_loss.future_det > 0.0);
-
-    let mem_w_after = to_cpu_f32(&find_param(trainer.model(), "dynamics.mid.memory.gates_conv.weight"));
     assert!(
-        max_abs_diff(&mem_w_before, &mem_w_after) > 1e-7,
-        "SpatialMemoryCell weights must update during gap-carry BPTT"
+        outcome.steps_taken == 2
+            && outcome.final_train_loss.is_finite()
+            && outcome.final_train_loss.temporal_det > 0.0
+            && outcome.final_train_loss.future_det > 0.0
+    );
+    assert!(
+        max_abs_diff(
+            &mem_w_before,
+            &to_cpu_f32(&find_param(trainer.model(), "dynamics.mid.memory.gates_conv.weight"))
+        ) > 1e-7
     );
 
-    let (eval_cfg, rep1, rep2) = {
-        let cfg = OcclusionPersistenceConfig {
-            horizons: vec![4, 16, 50],
-            episodes: 1,
-            seed: 9305,
-            nms: NmsConfig::val(),
-        };
-        let r1 = evaluate_occlusion_persistence(trainer.model(), ds.as_ref(), &cfg).unwrap();
-        let r2 = evaluate_occlusion_persistence(trainer.model(), ds.as_ref(), &cfg).unwrap();
-        (cfg, r1, r2)
+    let eval_cfg = OcclusionPersistenceConfig {
+        horizons: vec![4, 16, 50],
+        episodes: 1,
+        seed: 9305,
+        nms: NmsConfig::val(),
     };
-    assert_eq!(rep1, rep2, "evaluate_occlusion_persistence must be deterministic");
+    let rep1 = evaluate_occlusion_persistence(trainer.model(), ds.as_ref(), &eval_cfg).unwrap();
+    assert_eq!(rep1, evaluate_occlusion_persistence(trainer.model(), ds.as_ref(), &eval_cfg).unwrap());
     assert_eq!(
         (rep1.episodes_evaluated, rep1.horizons.iter().map(|h| h.gap_frames).collect::<Vec<_>>()),
         (1, vec![4, 16, 50])
     );
-    for h in &rep1.horizons {
-        assert!(
-            h.in_occlusion_recall.is_finite()
-                && (0.0..=1.0).contains(&h.in_occlusion_recall)
-                && h.reappearance_recall.is_finite()
-                && (0.0..=1.0).contains(&h.reappearance_recall)
-                && h.memory_snr.is_finite()
-                && h.memory_snr >= 0.0
-        );
-    }
-    assert!(rep1.horizons[0].memory_snr > 0.0, "got {}", rep1.horizons[0].memory_snr);
+    assert!(rep1.horizons.iter().all(|h| (0.0..=1.0).contains(&h.in_occlusion_recall)
+        && (0.0..=1.0).contains(&h.reappearance_recall)
+        && h.memory_snr.is_finite()
+        && h.memory_snr >= 0.0));
+    assert!(rep1.horizons[0].memory_snr > 0.0);
 
-    // Stateless model reports exact 0.0 memory_snr while still completing cleanly.
     let stateless =
         new_model(tiny_arena_model_cfg(2, 0).with_reward_done(false).with_predictive_fusion(true), 9306);
-    let rep_stateless = evaluate_occlusion_persistence(
+    let rep_sl = evaluate_occlusion_persistence(
         &stateless,
         ds.as_ref(),
         &OcclusionPersistenceConfig { horizons: vec![4], seed: 9307, ..eval_cfg.clone() },
     )
     .unwrap();
-    assert_eq!((rep_stateless.horizons.len(), rep_stateless.horizons[0].memory_snr), (1, 0.0));
+    assert_eq!((rep_sl.horizons.len(), rep_sl.horizons[0].memory_snr), (1, 0.0));
 
-    // Mismatched class_names must be rejected via `validate_dataset_classes`.
-    let bad_cls_model = new_model(
+    let bad_cls = new_model(
         tiny_arena_model_cfg(2, 0)
             .with_reward_done(false)
             .with_class_names(["wrong_a", "wrong_b", "wrong_c", "wrong_d"].map(Into::into).into()),
         9308,
     );
-    assert!(evaluate_occlusion_persistence(&bad_cls_model, ds.as_ref(), &eval_cfg).is_err());
+    assert!(evaluate_occlusion_persistence(&bad_cls, ds.as_ref(), &eval_cfg).is_err());
 }

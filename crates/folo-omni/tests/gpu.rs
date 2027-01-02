@@ -34,94 +34,79 @@ fn vel_loss(y: &OmniVelocityOutput) -> Tensor {
 }
 
 #[test]
-fn gpu_omni_vision_and_prior_fusion_parity() {
+fn gpu_omni_vision_prior_dynamics_rollout_and_backward_parity() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(701);
-    let cpu_model = new_model(tiny_cfg(32, 32, 3, 2).with_o2o_head(true), 702);
-    perturb_zero_inits(&cpu_model, &mut rng);
-    cpu_model.eval();
-
+    let vis_cpu = new_model(tiny_cfg(32, 32, 3, 2).with_o2o_head(true), 702);
+    perturb_zero_inits(&vis_cpu, &mut rng);
+    vis_cpu.eval();
     let x_cpu = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng);
     let prior_cpu = make_future_pyramid(2, 32, 32, 0.5, &mut rng);
-    let _g = no_grad();
-    let (hv_cpu, _, _) = cpu_model.forward_vision(&x_cpu).unwrap();
-    let (hp_cpu, _, _) = cpu_model.forward_vision_with_prior(&x_cpu, &prior_cpu).unwrap();
-
-    for dt in gpu_dtypes(dev) {
-        let gpu_model = clone_eval_on(&cpu_model, dev, dt);
-        let x_g = x_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
-        let prior_g = fp_to_device(&prior_cpu, dev, dt);
-        let (hv_g, _, _) = gpu_model.forward_vision(&x_g).unwrap();
-        let (hp_g, _, _) = gpu_model.forward_vision_with_prior(&x_g, &prior_g).unwrap();
-        let (atol, rtol) = if dt == DType::F16 { (8e-2, 5e-2) } else { (3e-3, 3e-3) };
-        assert_pairs_close(
-            &[
-                (&hv_g.box_raw, &hv_cpu.box_raw, "vision box"),
-                (&hv_g.cls_raw, &hv_cpu.cls_raw, "vision cls"),
-                (hv_g.iou_raw.as_ref().unwrap(), hv_cpu.iou_raw.as_ref().unwrap(), "vision iou"),
-                (&hp_g.box_raw, &hp_cpu.box_raw, "prior box"),
-                (&hp_g.cls_raw, &hp_cpu.cls_raw, "prior cls"),
-            ],
-            atol,
-            rtol,
-        );
+    {
+        let _g = no_grad();
+        let (hv_cpu, _, _) = vis_cpu.forward_vision(&x_cpu).unwrap();
+        let (hp_cpu, _, _) = vis_cpu.forward_vision_with_prior(&x_cpu, &prior_cpu).unwrap();
+        for dt in gpu_dtypes(dev) {
+            let gm = clone_eval_on(&vis_cpu, dev, dt);
+            let x_g = x_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
+            let (hv_g, _, _) = gm.forward_vision(&x_g).unwrap();
+            let (hp_g, _, _) =
+                gm.forward_vision_with_prior(&x_g, &fp_to_device(&prior_cpu, dev, dt)).unwrap();
+            let (atol, rtol) = if dt == DType::F16 { (8e-2, 5e-2) } else { (3e-3, 3e-3) };
+            assert_pairs_close(
+                &[
+                    (&hv_g.box_raw, &hv_cpu.box_raw, "vision box"),
+                    (&hv_g.cls_raw, &hv_cpu.cls_raw, "vision cls"),
+                    (hv_g.iou_raw.as_ref().unwrap(), hv_cpu.iou_raw.as_ref().unwrap(), "vision iou"),
+                    (&hp_g.box_raw, &hp_cpu.box_raw, "prior box"),
+                    (&hp_g.cls_raw, &hp_cpu.cls_raw, "prior cls"),
+                ],
+                atol,
+                rtol,
+            );
+        }
     }
-}
 
-#[test]
-fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
-    let Some(dev) = gpu() else { return };
-    let mut rng = Rng::seed(801);
     let cpu_model = new_model(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), 802);
     perturb_zero_inits(&cpu_model, &mut rng);
     let mut gpu_model = cpu_model.clone_weights().unwrap();
     gpu_model.to_device(dev).unwrap();
 
     let din = dyn_inputs(&mut rng);
-    let x_cpu = din.0.clone().requires_grad_();
-    let (ctx_cpu, t_cpu, tau_cpu, act_cpu) = (&din.1, &din.2, &din.3, &din.4);
-    let (x_gpu, ctx_gpu, t_gpu, tau_gpu, act_gpu) = dyn_to_dev(&din, dev);
-    let x_gpu = x_gpu.requires_grad_();
+    let x_c = din.0.clone().requires_grad_();
+    let (ctx_c, t_c, tau_c, act_c) = (&din.1, &din.2, &din.3, &din.4);
+    let (x_g, ctx_g, t_g, tau_g, act_g) = dyn_to_dev(&din, dev);
+    let x_g = x_g.requires_grad_();
 
-    let y_cpu = vel_step(&cpu_model, &x_cpu, ctx_cpu, t_cpu, tau_cpu, act_cpu, None, None, true);
-    let y_gpu = vel_step(&gpu_model, &x_gpu, &ctx_gpu, &t_gpu, &tau_gpu, &act_gpu, None, None, true);
-    let (fp_c, fp_g) = (y_cpu.future_pyramid.as_ref().unwrap(), y_gpu.future_pyramid.as_ref().unwrap());
+    let y_c = vel_step(&cpu_model, &x_c, ctx_c, t_c, tau_c, act_c, None, None, true);
+    let y_g = vel_step(&gpu_model, &x_g, &ctx_g, &t_g, &tau_g, &act_g, None, None, true);
+    let (fp_c, fp_g) = (y_c.future_pyramid.as_ref().unwrap(), y_g.future_pyramid.as_ref().unwrap());
     pairs_close(
         &[
-            (&y_gpu.velocity, &y_cpu.velocity, "vel"),
-            (y_gpu.reward.as_ref().unwrap(), y_cpu.reward.as_ref().unwrap(), "rew"),
-            (y_gpu.done_logits.as_ref().unwrap(), y_cpu.done_logits.as_ref().unwrap(), "done"),
-            (y_gpu.memory_out.as_ref().unwrap(), y_cpu.memory_out.as_ref().unwrap(), "mem"),
+            (&y_g.velocity, &y_c.velocity, "vel"),
+            (y_g.reward.as_ref().unwrap(), y_c.reward.as_ref().unwrap(), "rew"),
+            (y_g.done_logits.as_ref().unwrap(), y_c.done_logits.as_ref().unwrap(), "done"),
+            (y_g.memory_out.as_ref().unwrap(), y_c.memory_out.as_ref().unwrap(), "mem"),
             (&fp_g.f3, &fp_c.f3, "f3"),
             (&fp_g.f4, &fp_c.f4, "f4"),
             (&fp_g.f5, &fp_c.f5, "f5"),
         ],
         3e-3,
     );
-
-    let (g_cpu, g_gpu) = (vel_loss(&y_cpu).backward().unwrap(), vel_loss(&y_gpu).backward().unwrap());
-    close(g_gpu.get(&x_gpu).unwrap(), g_cpu.get(&x_cpu).unwrap(), 6e-3, "gpu dx");
+    let (g_cpu, g_gpu) = (vel_loss(&y_c).backward().unwrap(), vel_loss(&y_g).backward().unwrap());
+    close(g_gpu.get(&x_g).unwrap(), g_cpu.get(&x_c).unwrap(), 6e-3, "gpu dx");
     assert_grads_close(&gpu_model, &g_gpu, &cpu_model, &g_cpu, 8e-3, 8e-3, "gpu");
 
     if folo_core::backend::computes_f16(dev) {
-        let f16_model = clone_eval_on(&cpu_model, dev, DType::F16);
+        let f16_m = clone_eval_on(&cpu_model, dev, DType::F16);
         let _g = no_grad();
         let to16 = |t: &Tensor| to_dev_dt(t, dev, DType::F16);
-        let y_f16 = vel_step(
-            &f16_model,
-            &to16(&x_cpu),
-            &to16(ctx_cpu),
-            &to16(t_cpu),
-            &to16(tau_cpu),
-            &act_gpu,
-            None,
-            None,
-            true,
-        );
+        let y_f16 =
+            vel_step(&f16_m, &to16(&x_c), &to16(ctx_c), &to16(t_c), &to16(tau_c), &act_g, None, None, true);
         assert_eq!(y_f16.velocity.dtype(), DType::F16);
         assert_pairs_close(
             &[
-                (&y_f16.velocity, &y_cpu.velocity, "f16 vel"),
+                (&y_f16.velocity, &y_c.velocity, "f16 vel"),
                 (&y_f16.future_pyramid.unwrap().f3, &fp_c.f3, "f16 f3"),
             ],
             8e-2,
@@ -137,23 +122,50 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
     for a in disc_acts(&[1, 2, 3, 0]) {
         close(&gpu_eng.step(&a).unwrap().frame, &cpu_eng.step(&a).unwrap().frame, 6e-3, "rollout");
     }
-    assert!(gpu_eng.plan_replays() >= 1, "expected plan replays >= 1 (refusal={:?})", gpu_eng.plan_refusal());
+    assert!(gpu_eng.plan_replays() >= 1, "refusal={:?}", gpu_eng.plan_refusal());
 }
 
 #[test]
-fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
+fn gpu_omni_up2x_add_cat_dispatch_trace_and_backward_consuming_parity() {
+    let mut rng = Rng::seed(920);
+    let cpu_model = new_model(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), 921);
+    perturb_zero_inits(&cpu_model, &mut rng);
+    let din = dyn_inputs(&mut rng);
+    let check_consuming = |m: &FoloOmniModel, dev: Device, amp: bool, label: &str| {
+        let eval = || {
+            let (x, ctx, t, tau, act) = dyn_to_dev(&din, dev);
+            folo_core::with_autocast(amp, || {
+                vel_loss(&vel_step(m, &x, &ctx, &t, &tau, &act, None, None, true))
+            })
+        };
+        let (g_std, g_con) = (eval().backward().unwrap(), eval().backward_consuming().unwrap());
+        for (name, p) in m.named_parameters() {
+            match (g_std.get(&p), g_con.get(&p)) {
+                (Some(a), Some(b)) => assert_bits_eq(a, b, &format!("{label} {name}")),
+                (None, None) => {}
+                _ => panic!("{label}: grad presence mismatch on {name}"),
+            }
+        }
+    };
+    check_consuming(&cpu_model, Device::Cpu, false, "cpu f32");
+    if let Some(dev) = gpu() {
+        let mut gm = cpu_model.clone_weights().unwrap();
+        gm.to_device(dev).unwrap();
+        check_consuming(&gm, dev, false, "gpu f32");
+        if folo_core::backend::computes_f16(dev) {
+            check_consuming(&gm, dev, true, "gpu amp");
+        }
+    }
+
     let Some((dev, ctx)) = private_gpu(32) else { return };
-    let mut rng = Rng::seed(910);
     let mut model = new_model(tiny_cfg(32, 32, 3, 2).with_memory_channels(8).with_object_prior(false), 911);
     perturb_zero_inits(&model, &mut rng);
-
     let up_weights: Vec<_> =
         model.named_parameters().into_iter().filter(|(n, _)| n.contains(".up.conv.weight")).collect();
     assert!(
         up_weights.len() >= 2
             && up_weights.iter().all(|(_, p)| p.dims().len() == 4 && p.dims()[2..4] == [3, 3])
     );
-
     model.to_device(dev).unwrap();
     let (x, ctx_t, t, tau, act) = dyn_to_dev(&dyn_inputs(&mut rng), dev);
     folo_core::with_no_grad(|| vel_step(&model, &x, &ctx_t, &t, &tau, &act, None, None, true));
@@ -188,43 +200,7 @@ fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
         assert!(
             ctx.trace_end()
                 .iter()
-                .filter(|o| matches!(o.name, "gemm_res" | "coop_gemm_res" | "conv_split_finish_res"))
-                .count()
-                >= 1
+                .any(|o| matches!(o.name, "gemm_res" | "coop_gemm_res" | "conv_split_finish_res"))
         );
-    }
-}
-
-#[test]
-fn omni_backward_consuming_bit_exact_parity_cpu_and_gpu() {
-    let mut rng = Rng::seed(920);
-    let cpu_model = new_model(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), 921);
-    perturb_zero_inits(&cpu_model, &mut rng);
-    let din = dyn_inputs(&mut rng);
-
-    let check = |m: &FoloOmniModel, dev: Device, amp: bool, label: &str| {
-        let eval = || {
-            let (x, ctx, t, tau, act) = dyn_to_dev(&din, dev);
-            folo_core::with_autocast(amp, || {
-                vel_loss(&vel_step(m, &x, &ctx, &t, &tau, &act, None, None, true))
-            })
-        };
-        let (g_std, g_con) = (eval().backward().unwrap(), eval().backward_consuming().unwrap());
-        for (name, p) in m.named_parameters() {
-            match (g_std.get(&p), g_con.get(&p)) {
-                (Some(a), Some(b)) => assert_bits_eq(a, b, &format!("{label} {name}")),
-                (None, None) => {}
-                _ => panic!("{label}: grad presence mismatch on {name}"),
-            }
-        }
-    };
-    check(&cpu_model, Device::Cpu, false, "cpu f32");
-    if let Some(dev) = gpu() {
-        let mut gm = cpu_model.clone_weights().unwrap();
-        gm.to_device(dev).unwrap();
-        check(&gm, dev, false, "gpu f32");
-        if folo_core::backend::computes_f16(dev) {
-            check(&gm, dev, true, "gpu amp");
-        }
     }
 }

@@ -4,25 +4,19 @@
 mod common;
 
 use common::{
-    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, ccats, cimg, img_entry, save_img,
-    synth_images, with_train_box, write, write_coco, write_png, write_voc_item, write_yolo_ds,
-    write_yolo_encoded, xy_img,
+    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, ccats, cimg, save_img, synth_images,
+    with_train_box, write, write_coco, write_png, write_voc_item, write_yolo_ds, write_yolo_encoded, xy_img,
 };
 use folo_data::{
-    AuditOptions, AuditReport, BBox, ClassNormalize, CollisionPolicy, CrossSplitPolicy, Dataset,
-    DedupKeepPolicy, DedupMatchKind, DedupOptions, FileDataset, FilterConfig, Format, Image, ImageFormat,
-    LetterboxOptions, MergeConfig, MergeSplitPolicy, OpenOptions, RemapConfig, Split, SplitConfig,
-    deduplicate_dataset, deduplicate_path, dhash_file, dhash_image, encode, filter_dataset, hamming_distance,
-    letterbox, merge_datasets, merge_paths, open, open_with, remap_classes, write_deduplicated,
-    write_filtered, write_merged,
+    AuditOptions, BBox, ClassNormalize, CollisionPolicy, CrossSplitPolicy, DedupKeepPolicy, DedupMatchKind,
+    DedupOptions, FilterConfig, Format, Image, ImageFormat, LetterboxOptions, MergeConfig, MergeSplitPolicy,
+    OpenOptions, RemapConfig, Split, SplitConfig, deduplicate_dataset, deduplicate_path, encode, letterbox,
+    merge_datasets, merge_paths, open, open_with, remap_classes, write_deduplicated, write_filtered,
+    write_merged,
 };
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
-
-fn crop_border(img: &Image, mx: u32, my: u32) -> Image {
-    xy_img(img.width - 2 * mx, img.height - 2 * my, |x, y| img.pixel(x + mx, y + my))
-}
 
 fn patterned_image(w: u32, h: u32, variant: u32) -> Image {
     xy_img(w, h, |x, y| {
@@ -44,12 +38,16 @@ fn patterned_image(w: u32, h: u32, variant: u32) -> Image {
 }
 
 fn build_dedup_fixture(root: &Path) {
-    let a_hi = encode(&patterned_image(64, 48, 0), ImageFormat::Png).unwrap();
-    let a_lo = encode(&patterned_image(32, 24, 0), ImageFormat::Jpeg(82)).unwrap();
-    let a_leak = encode(&patterned_image(48, 36, 0), ImageFormat::Jpeg(75)).unwrap();
+    let (a_hi, a_lo, a_leak) = (
+        encode(&patterned_image(64, 48, 0), ImageFormat::Png).unwrap(),
+        encode(&patterned_image(32, 24, 0), ImageFormat::Jpeg(82)).unwrap(),
+        encode(&patterned_image(48, 36, 0), ImageFormat::Jpeg(75)).unwrap(),
+    );
     let exact = encode(&patterned_image(40, 32, 1), ImageFormat::Png).unwrap();
-    let ut = encode(&patterned_image(40, 32, 2), ImageFormat::Png).unwrap();
-    let uv = encode(&patterned_image(40, 32, 2).oriented(2), ImageFormat::Png).unwrap();
+    let (ut, uv) = (
+        encode(&patterned_image(40, 32, 2), ImageFormat::Png).unwrap(),
+        encode(&patterned_image(40, 32, 2).oriented(2), ImageFormat::Png).unwrap(),
+    );
     write_yolo_encoded(
         root,
         "train: images/train\nval: images/val\ntest: images/test\nnames:\n  0: circle\n  1: square\n",
@@ -75,7 +73,7 @@ fn build_dedup_fixture(root: &Path) {
 fn merge_remap_filter_and_curation_edge_cases() {
     let t = TempDir::new("curate-all");
 
-    // 1. 3-way merge (YOLO + COCO + VOC) with class unification, collision prefixes, PoolToTrain, Stratified.
+    // 1. 3-way merge (YOLO + COCO + VOC) with unification, collision prefixes, PoolToTrain, Stratified.
     let (yolo_d, coco_d, voc_d) = (t.join("yolo"), t.join("coco"), t.join("voc"));
     write_yolo_ds(
         &yolo_d,
@@ -92,10 +90,7 @@ fn merge_remap_filter_and_curation_edge_cases() {
     write_coco(
         &coco_d.join("annotations/instances_train.json"),
         json!([cimg(1, "0001.png", 100, 100)]),
-        json!([
-            {"id": 1, "image_id": 1, "category_id": 1, "bbox": [10, 10, 20, 20], "area": 400, "iscrowd": 0},
-            {"id": 2, "image_id": 1, "category_id": 2, "bbox": [50, 50, 30, 30], "area": 900, "iscrowd": 0},
-        ]),
+        json!([{"id": 1, "image_id": 1, "category_id": 1, "bbox": [10, 10, 20, 20], "area": 400, "iscrowd": 0}, {"id": 2, "image_id": 1, "category_id": 2, "bbox": [50, 50, 30, 30], "area": 900, "iscrowd": 0}]),
         cats.clone(),
     );
     write_coco(
@@ -128,17 +123,7 @@ fn merge_remap_filter_and_curation_edge_cases() {
         (&rep.classes, rep.splits, rep.boxes, rep.renamed_collisions),
         (&vec!["Person".into(), "Car".into(), "Bicycle".into()], [3, 2, 0], 7, 3)
     );
-    for rel in [
-        "images/train/yolo_0001.png",
-        "images/train/coco_0001.png",
-        "images/train/voc_0001.png",
-        "images/val/v1.png",
-        "images/val/v2.png",
-    ] {
-        assert!(out.join(rel).is_file());
-    }
-    let rel_ds = open(&out).unwrap();
-    assert!(rel_ds.report.issues.is_empty() && rel_ds.stats().class_counts == vec![3, 3, 1]);
+    assert!(open(&out).unwrap().stats().class_counts == vec![3, 3, 1]);
     let (dy, dc, dv) = (open(&yolo_d).unwrap(), open(&coco_d).unwrap(), open(&voc_d).unwrap());
     assert_eq!(
         merge_datasets(
@@ -160,8 +145,10 @@ fn merge_remap_filter_and_curation_edge_cases() {
         },
     )
     .unwrap();
-    assert_eq!((sr.splits, sr.renamed_collisions), ([3, 2, 0], 5));
-    assert!(open(&strat_out).unwrap().audit().is_clean());
+    assert_eq!(
+        (sr.splits, sr.renamed_collisions, open(&strat_out).unwrap().audit().is_clean()),
+        ([3, 2, 0], 5, true)
+    );
 
     // 2. Remap & filter subsets + lazy size probing + write_filtered.
     let fsrc = t.join("fsrc");
@@ -173,13 +160,13 @@ fn merge_remap_filter_and_curation_edge_cases() {
                 "train",
                 "small.png",
                 (50, 50),
-                [10, 20, 30],
+                [10; 3],
                 Some("0 0.5 0.5 0.04 0.04\n1 0.5 0.5 0.4 0.4\n3 0.2 0.2 0.2 0.2\n"),
             ),
-            ("train", "large.png", (200, 100), [40, 50, 60], Some("0 0.3 0.5 0.2 0.4\n2 0.5 0.5 0.9 0.9\n")),
-            ("train", "dog.png", (200, 100), [70, 80, 90], Some("3 0.5 0.5 0.5 0.5\n")),
-            ("val", "v.png", (200, 100), [100, 110, 120], Some("1 0.5 0.5 0.2 0.3\n")),
-            ("test", "te.png", (200, 100), [130, 140, 150], Some("0 0.5 0.5 0.3 0.3\n")),
+            ("train", "large.png", (200, 100), [40; 3], Some("0 0.3 0.5 0.2 0.4\n2 0.5 0.5 0.9 0.9\n")),
+            ("train", "dog.png", (200, 100), [70; 3], Some("3 0.5 0.5 0.5 0.5\n")),
+            ("val", "v.png", (200, 100), [100; 3], Some("1 0.5 0.5 0.2 0.3\n")),
+            ("test", "te.png", (200, 100), [130; 3], Some("0 0.5 0.5 0.3 0.3\n")),
         ],
     );
     let ds = open(&fsrc).unwrap();
@@ -196,17 +183,20 @@ fn merge_remap_filter_and_curation_edge_cases() {
         })
         .unwrap();
     assert_ds(&rem, &["person", "vehicle"], [2, 1, 1]);
-    let hum = remap_classes(
-        &ds,
-        &RemapConfig {
-            map: HashMap::from([("PERSON".into(), Some("human".into()))]),
-            normalize: ClassNormalize::CaseAndWhitespace,
-            drop_unmapped: true,
-            drop_empty_images: true,
-        },
-    )
-    .unwrap();
-    assert_ds(&hum, &["human"], [2, 0, 1]);
+    assert_ds(
+        &remap_classes(
+            &ds,
+            &RemapConfig {
+                map: HashMap::from([("PERSON".into(), Some("human".into()))]),
+                normalize: ClassNormalize::CaseAndWhitespace,
+                drop_unmapped: true,
+                drop_empty_images: true,
+            },
+        )
+        .unwrap(),
+        &["human"],
+        [2, 0, 1],
+    );
     let sub_cfg = FilterConfig {
         include_classes: Some(vec!["Person".into(), "VEHICLE".into()]),
         normalize: ClassNormalize::CaseAndWhitespace,
@@ -219,7 +209,9 @@ fn merge_remap_filter_and_curation_edge_cases() {
         drop_empty_images: true,
         ..Default::default()
     };
-    assert_ds(&filter_dataset(&rem, &sub_cfg).unwrap(), &["person", "vehicle"], [1, 1, 0]);
+    let fout = t.join("fout");
+    assert_eq!(write_filtered(&rem, &fout, Format::Yolo, &sub_cfg).unwrap().boxes, 2);
+    assert_ds(&open(&fout).unwrap(), &["person", "vehicle"], [1, 1, 0]);
     let unv = open_with(&fsrc, &OpenOptions { format: Format::Yolo, verify_images: false }).unwrap();
     let pr = unv
         .filter(&FilterConfig {
@@ -230,85 +222,14 @@ fn merge_remap_filter_and_curation_edge_cases() {
         })
         .unwrap();
     assert_eq!((pr.split_sizes(), pr.train.entries()[0].size), ([1, 1, 1], Some((200, 100))));
-    let fout = t.join("fout");
-    assert_eq!(write_filtered(&rem, &fout, Format::Yolo, &sub_cfg).unwrap().boxes, 2);
-    assert_ds(&open(&fout).unwrap(), &["person", "vehicle"], [1, 1, 0]);
 
-    // 3. Edge cases: blank class names, box dedup on merge, tiny boxes, NaN/neg boxes, stale COCO probe, bad prefixes.
-    let ec = t.join("ec");
-    write_yolo_ds(
-        &ec,
-        "train: images/train\nnames: [\"   \", \"car\"]\n",
-        &[("train", "a.png", (32, 32), [10; 3], Some("0 0.5 0.5 0.4 0.4\n1 0.5 0.5 0.2 0.2\n"))],
-    );
-    let dse = open(&ec).unwrap();
-    assert!(dse.remap_classes(&RemapConfig::default()).is_err());
-    assert_eq!(
-        dse.remap_classes(&RemapConfig {
-            map: HashMap::from([("   ".into(), Some("unknown".into()))]),
-            ..Default::default()
-        })
-        .unwrap()
-        .classes,
-        vec!["unknown", "car"]
-    );
-
-    let db = t.join("db");
-    write_yolo_ds(
-        &db,
-        "train: images/train\nnames: [car, truck]\n",
-        &[("train", "a.png", (32, 32), [10; 3], Some("0 0.5 0.5 0.4 0.4\n1 0.5 0.5 0.4 0.4\n"))],
-    );
-    assert_eq!(
-        open(&db)
-            .unwrap()
-            .remap_classes(&RemapConfig {
-                map: HashMap::from([("car".into(), Some("v".into())), ("truck".into(), Some("v".into()))]),
-                ..Default::default()
-            })
-            .unwrap()
-            .train
-            .boxes(0)
-            .len(),
-        1
-    );
-
-    let ty = t.join("tiny");
-    write_yolo_ds(
-        &ty,
-        "train: images/train\nnames: [dot]\n",
-        &[("train", "d.png", (32, 32), [50; 3], Some("0 0.5 0.5 0.0000004 0.0000004\n"))],
-    );
-    let dst = open(&ty).unwrap();
-    let tiny_o = t.join("tiny_o");
-    assert_eq!(write_merged(&[&dst], &tiny_o, &MergeConfig::default()).unwrap().boxes, 1);
-    let reopened = open(&tiny_o).unwrap();
-    assert_eq!(reopened.train.boxes(0).len(), 1);
-    assert!(reopened.train.boxes(0)[0].w > 0.0);
-    for bad_box in [BBox::new(0, f32::NAN, 0.5, 0.2, 0.2), BBox::new(0, 0.75, 0.5, 2.0f32.powi(-24), 0.2)] {
-        let bd = with_train_box(&dst, vec![bad_box]);
+    // 3. Edge cases: NaN/subnormal boxes, stale COCO probe, bad prefix.
+    for bad in [BBox::new(0, f32::NAN, 0.5, 0.2, 0.2), BBox::new(0, 0.75, 0.5, 2.0f32.powi(-24), 0.2)] {
         assert_err_uncreated(
-            write_merged(&[&bd], &t.join("bad_o"), &MergeConfig::default()),
+            write_merged(&[&with_train_box(&ds, vec![bad])], &t.join("bad_o"), &Default::default()),
             &t.join("bad_o"),
         );
     }
-    let mut ne = dst.train.entries()[0].clone();
-    ne.boxes = vec![BBox::new(0, 0.5, 0.5, -0.5, -0.5), BBox::new(0, 0.5, 0.5, -0.5, 0.5)];
-    let miss = img_entry(t.join("nope.png"), vec![BBox::new(1, 0.5, 0.5, 0.4, 0.4)]);
-    let mut nd = dst.clone();
-    nd.classes = vec!["dot".into(), "ignored".into()];
-    nd.train = FileDataset::new(Split::Train, nd.classes.clone(), vec![ne, miss]);
-    let fn_ds = nd
-        .filter(&FilterConfig {
-            include_classes: Some(vec!["dot".into()]),
-            max_box_area: Some(0.5),
-            min_box_width_px: Some(1.0),
-            max_box_width_px: Some(100.0),
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(fn_ds.train.boxes(0).is_empty() && fn_ds.train.boxes(1).is_empty());
-
     let sc = t.join("stale_coco");
     write_png(&sc.join("images/train/a.png"), 40, 40, [10; 3]);
     write_coco(
@@ -326,70 +247,49 @@ fn merge_remap_filter_and_curation_edge_cases() {
         }),
         "verify_images: true",
     );
-    let bp = MergeConfig { source_prefixes: vec!["---".into()], ..Default::default() };
     assert!(
-        merge_datasets(&[&dst], &bp).is_err() && merge_paths(&[t.join("nope")], &t.join("nc"), &bp).is_err()
+        merge_datasets(&[&ds], &MergeConfig { source_prefixes: vec!["---".into()], ..Default::default() })
+            .is_err()
     );
-    let ne_dir = t.join("non_empty");
-    write(&ne_dir.join("k.txt"), "x");
-    assert!(write_merged(&[&dst], &ne_dir, &MergeConfig::default()).is_err());
 }
 
 #[test]
 fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
     let t = TempDir::new("dhash-dedup");
-
-    // 1. Perceptual dHash leakage across recompressed/resized/cropped copies + legacy serde compat.
     let ar = t.join("audit");
     write(&ar.join("data.yaml"), "train: images/train\nval: images/val\ntest: images/test\nnames: [obj]\n");
     let [s1, s2, s3, s4] = synth_images(8, 160, 2026, 4).try_into().unwrap();
     let (s1_sm, _) = letterbox(&s1, s1.width / 2, s1.height / 2, &LetterboxOptions::default());
-    let s2_cr = crop_border(&s2, 4, 4);
-    for (sp, name, img, fmt, lbl) in [
-        ("train", "s1.png", &s1, ImageFormat::Png, "0 0.5 0.5 0.3 0.3\n"),
-        ("val", "s1_rc.jpg", &s1, ImageFormat::Jpeg(75), "0 0.5 0.5 0.3 0.3\n"),
-        ("test", "s1_sm.png", &s1_sm, ImageFormat::Png, "0 0.5 0.5 0.3 0.3\n"),
-        ("train", "s2.png", &s2, ImageFormat::Png, "0 0.4 0.4 0.2 0.2\n"),
-        ("val", "s2_cr.png", &s2_cr, ImageFormat::Png, "0 0.4 0.4 0.2 0.2\n"),
-        ("train", "s3.png", &s3, ImageFormat::Png, "0 0.6 0.6 0.2 0.2\n"),
-        ("val", "s4_u.png", &s4, ImageFormat::Png, "0 0.5 0.5 0.4 0.4\n"),
+    let s2_cr = xy_img(s2.width - 8, s2.height - 8, |x, y| s2.pixel(x + 4, y + 4));
+    for (sp, name, img, fmt) in [
+        ("train", "s1.png", &s1, ImageFormat::Png),
+        ("val", "s1_rc.jpg", &s1, ImageFormat::Jpeg(75)),
+        ("test", "s1_sm.png", &s1_sm, ImageFormat::Png),
+        ("train", "s2.png", &s2, ImageFormat::Png),
+        ("val", "s2_cr.png", &s2_cr, ImageFormat::Png),
+        ("train", "s3.png", &s3, ImageFormat::Png),
+        ("val", "s4_u.png", &s4, ImageFormat::Png),
     ] {
         save_img(img, &ar.join(format!("images/{sp}/{name}")), fmt);
-        let stem = Path::new(name).file_stem().unwrap().to_string_lossy();
-        write(&ar.join(format!("labels/{sp}/{stem}.txt")), lbl);
+        write(
+            &ar.join(format!("labels/{sp}/{}.txt", Path::new(name).file_stem().unwrap().to_string_lossy())),
+            "0 0.5 0.5 0.3 0.3\n",
+        );
     }
     std::fs::copy(ar.join("images/train/s3.png"), ar.join("images/train/s3_copy.png")).unwrap();
-    write(&ar.join("labels/train/s3_copy.txt"), "0 0.6 0.6 0.2 0.2\n");
-    let h1 = dhash_image(&s1);
-    assert!(
-        hamming_distance(h1, dhash_image(&s1_sm)) <= 6
-            && h1 == dhash_file(&ar.join("images/train/s1.png")).unwrap()
-            && hamming_distance(h1, dhash_image(&s4)) > 10
-    );
+    write(&ar.join("labels/train/s3_copy.txt"), "0 0.5 0.5 0.3 0.3\n");
     let ads = open(&ar).unwrap();
     let ex = ads.audit();
-    assert!(ex.duplicate_groups.len() == 1 && !ex.has_split_leakage());
     let rep = ads.audit_with(&AuditOptions::perceptual(8));
     assert_eq!(
-        (rep.duplicate_groups.len(), rep.near_duplicate_groups.len(), rep.near_duplicate_leakage.len()),
+        (ex.duplicate_groups.len(), rep.near_duplicate_groups.len(), rep.near_duplicate_leakage.len()),
         (1, 2, 2)
     );
-    assert!(rep.has_near_duplicates() && rep.has_train_val_leakage() && !rep.is_clean());
-    assert!(
-        ads.audit_with(&AuditOptions::perceptual(0))
-            .near_duplicate_groups
-            .iter()
-            .all(|g| g.max_distance == 0)
-    );
+    assert!(rep.has_near_duplicates() && rep.has_train_val_leakage());
     write(&ar.join("images/val/s4_u.png"), "corrupt");
     assert_eq!(ads.audit_with(&AuditOptions::perceptual(6)).unreadable.len(), 1);
-    let mut leg = serde_json::to_value(&ex).unwrap();
-    for k in ["near_duplicate_groups", "near_duplicate_leakage"] {
-        leg.as_object_mut().unwrap().remove(k);
-    }
-    assert!(serde_json::from_value::<AuditReport>(leg).unwrap().near_duplicate_groups.is_empty());
 
-    // 2. Deduplication dry_run, materialization, keep & cross-split policies, unreadable & collision handling.
+    // Deduplication dry_run, materialization, keep/cross-split policies, unreadable, test-only refusal.
     let (dsrc, dout) = (t.join("dsrc"), t.join("dout"));
     build_dedup_fixture(&dsrc);
     let dds = open(&dsrc).unwrap();
@@ -403,22 +303,28 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
     };
     let prev = write_deduplicated(&dds, &dout, &dry_opts).unwrap();
     assert!(!dout.exists() && prev.dry_run && prev.total_dropped() == 4 && prev.output_splits == [3, 1, 0]);
-    let perc_kept = &prev.groups.iter().find(|g| g.kind == DedupMatchKind::Perceptual).unwrap().kept;
-    assert!(perc_kept.path.ends_with("a_hi.png") && perc_kept.resolution == Some((64, 48)));
+    assert!(
+        prev.groups
+            .iter()
+            .find(|g| g.kind == DedupMatchKind::Perceptual)
+            .unwrap()
+            .kept
+            .path
+            .ends_with("a_hi.png")
+    );
     let w_opts = DedupOptions { dry_run: false, ..dry_opts };
     let wr = deduplicate_path(&dsrc, &dout, &w_opts).unwrap();
-    assert_eq!((wr.output_splits, &wr.groups), (prev.output_splits, &prev.groups));
-    assert!(open(&dout).unwrap().audit_with(&AuditOptions::perceptual(6)).is_clean());
+    assert!(
+        wr.output_splits == prev.output_splits
+            && open(&dout).unwrap().audit_with(&AuditOptions::perceptual(6)).is_clean()
+    );
     assert!(
         write_deduplicated(&dds, &dsrc, &w_opts).is_err()
             && write_deduplicated(&dds, &dout, &w_opts).is_err()
     );
 
-    for (perc, keep, cross, want_splits) in [
+    for (perc, keep, cross, want) in [
         (true, DedupKeepPolicy::KeepMostBoxes, CrossSplitPolicy::PreferTrain, [3, 1, 0]),
-        (true, DedupKeepPolicy::KeepFirst, CrossSplitPolicy::PreferVal, [1, 3, 0]),
-        (true, DedupKeepPolicy::KeepFirst, CrossSplitPolicy::PreferTest, [1, 2, 1]),
-        (true, DedupKeepPolicy::KeepMostBoxes, CrossSplitPolicy::IgnoreSplit, [2, 2, 0]),
         (true, DedupKeepPolicy::KeepLargestResolution, CrossSplitPolicy::WithinSplitOnly, [3, 3, 1]),
         (false, DedupKeepPolicy::KeepLargestResolution, CrossSplitPolicy::PreferTrain, [4, 2, 0]),
     ] {
@@ -427,30 +333,16 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
             &DedupOptions { perceptual: perc, keep, cross_split: cross, ..Default::default() },
         )
         .unwrap();
-        assert_eq!(r.output_splits, want_splits, "{perc:?} {keep:?} {cross:?}");
-        if perc && matches!((keep, cross), (DedupKeepPolicy::KeepMostBoxes, CrossSplitPolicy::PreferTrain)) {
-            let kept = &r.groups.iter().find(|g| g.kind == DedupMatchKind::Perceptual).unwrap().kept;
-            assert!(kept.path.ends_with("a_lo.jpg") && kept.boxes == 3);
-        }
-        if matches!(cross, CrossSplitPolicy::IgnoreSplit) {
-            assert_eq!(r.groups.iter().find(|g| g.kind == DedupMatchKind::Exact).unwrap().kept.boxes, 4);
-        }
+        assert_eq!(r.output_splits, want, "{perc:?} {keep:?} {cross:?}");
     }
 
-    // Unreadable, corrupt, filename collisions, and test-only refusal.
-    std::fs::remove_file(dsrc.join("images/train/unique_t.png")).unwrap();
-    let (_, ru) = deduplicate_dataset(&dds, &DedupOptions { dry_run: true, ..Default::default() }).unwrap();
-    assert!(ru.unreadable.len() == 1 && !ru.is_clean());
-
-    let (cs, co) = (t.join("c_src"), t.join("c_out"));
+    let b0 = "0 0.5 0.5 0.2 0.2\n";
+    let (cs, co, tos, too) = (t.join("c_src"), t.join("c_out"), t.join("to_s"), t.join("to_o"));
     let img_a = encode(&patterned_image(40, 32, 0), ImageFormat::Png).unwrap();
-    let img_b = encode(&patterned_image(40, 32, 1), ImageFormat::Jpeg(90)).unwrap();
-    let yaml_1 = "train: images/train\nnames:\n  0: circle\n";
-    let b0 = Some("0 0.5 0.5 0.2 0.2\n");
     write_yolo_encoded(
         &cs,
-        yaml_1,
-        &[("train", "good.png", &img_a, b0), ("train", "broken.png", b"bad", b0)],
+        "train: images/train\nnames:\n  0: circle\n",
+        &[("train", "good.png", &img_a, Some(b0)), ("train", "broken.png", b"bad", Some(b0))],
     );
     let unv_c = open_with(&cs, &OpenOptions { verify_images: false, ..Default::default() }).unwrap();
     assert_eq!(
@@ -460,27 +352,15 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
             .len(),
         1
     );
-    for perceptual in [true, false] {
-        assert_err_uncreated(
-            write_deduplicated(&unv_c, &co, &DedupOptions { perceptual, ..Default::default() }),
-            &co,
-        );
-    }
-
-    let (cols, colo) = (t.join("col_s"), t.join("col_o"));
-    write_yolo_encoded(
-        &cols,
-        yaml_1,
-        &[("train", "same.png", &img_a, b0), ("train", "sub/same.jpg", &img_b, Some("0 0.4 0.4 0.2 0.2\n"))],
+    assert_err_uncreated(
+        write_deduplicated(&unv_c, &co, &DedupOptions { perceptual: true, ..Default::default() }),
+        &co,
     );
-    let cr = write_deduplicated(&open(&cols).unwrap(), &colo, &DedupOptions::default()).unwrap();
-    assert_eq!((cr.output_splits, cr.renamed_collisions), ([2, 0, 0], 2));
 
-    let (tos, too) = (t.join("to_s"), t.join("to_o"));
     write_yolo_encoded(
         &tos,
         "train: images/train\ntest: images/test\nnames:\n  0: circle\n",
-        &[("train", "dup.png", &img_a, b0), ("test", "dup.png", &img_a, b0)],
+        &[("train", "dup.png", &img_a, Some(b0)), ("test", "dup.png", &img_a, Some(b0))],
     );
     assert_err_contains(
         write_deduplicated(

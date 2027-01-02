@@ -36,7 +36,7 @@ pub fn write_arena(
     include_boxes: bool,
     seed: u64,
 ) -> LoadedWorldDataset {
-    let synth_cfg = WorldSynthConfig {
+    let cfg = WorldSynthConfig {
         environment: "arena".into(),
         episodes,
         val_fraction,
@@ -46,10 +46,11 @@ pub fn write_arena(
         include_boxes,
         ..WorldSynthConfig::default()
     };
-    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena dataset");
+    write_world_synth(&cfg, dir.path()).expect("write synthetic arena dataset");
     open_world(dir.path()).expect("open synthetic arena dataset")
 }
 
+/// Build an in-memory 32x32 synthetic arena world training dataset.
 pub fn make_arena_world_ds(
     dir: &TestDir,
     episodes: usize,
@@ -60,6 +61,7 @@ pub fn make_arena_world_ds(
     Arc::new(write_arena(dir, episodes, 0.0, [32, 32], max_steps, include_boxes, seed).train)
 }
 
+/// Build a 50/50 32x32 synthetic arena train/val dataset pair.
 pub fn make_arena_train_val_ds(
     dir: &TestDir,
     episodes: usize,
@@ -71,6 +73,7 @@ pub fn make_arena_train_val_ds(
     (Arc::new(loaded.train), Arc::new(loaded.val))
 }
 
+/// Build an in-memory 128x128 synthetic arena world training dataset.
 pub fn make_arena_128_ds(
     dir: &TestDir,
     episodes: usize,
@@ -81,6 +84,7 @@ pub fn make_arena_128_ds(
     Arc::new(write_arena(dir, episodes, 0.0, [128, 128], max_steps, include_boxes, seed).train)
 }
 
+/// Write a tiny synthetic YOLO vision dataset and return `(train, val, model_cfg)`.
 pub fn make_tiny_vision_ds(
     dir: &TestDir,
     images: usize,

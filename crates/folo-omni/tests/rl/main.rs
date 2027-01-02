@@ -37,7 +37,6 @@ pub fn make_drive_ds(dir: &TestDir, seed: u64) -> LoadedWorldDataset {
 }
 
 fn make_ep(frames: usize, val: f32, acts: Vec<u32>, rewards: Option<Vec<f32>>) -> OmniRlEpisode {
-    let t = frames - 1;
     OmniRlEpisode {
         num_frames: frames,
         frame_shape: [3, 32, 32],
@@ -45,7 +44,7 @@ fn make_ep(frames: usize, val: f32, acts: Vec<u32>, rewards: Option<Vec<f32>>) -
         actions_discrete: acts,
         actions_continuous: Vec::new(),
         rewards,
-        dones: vec![DoneFlag::Running; t],
+        dones: vec![DoneFlag::Running; frames - 1],
     }
 }
 
@@ -67,12 +66,12 @@ pub fn wire_reward_favors_action_2(model: &FoloOmniModel) {
         }
     };
     write("dynamics.reward_done_head.fc1.weight", &|_, n| {
-        let mut w = vec![0.0f32; n];
+        let mut w = vec![0.0; n];
         w[cond_off] = 1.0;
         w
     });
     write("dynamics.reward_done_head.reward_out.weight", &|_, n| {
-        let mut w = vec![0.0f32; n];
+        let mut w = vec![0.0; n];
         w[0] = 3.0;
         w
     });

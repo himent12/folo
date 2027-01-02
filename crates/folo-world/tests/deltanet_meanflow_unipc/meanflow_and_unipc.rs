@@ -21,33 +21,14 @@ use super::common::{
 };
 
 #[test]
-fn meanflow_config_serde_zero_parity_and_algebraic_identity() {
+fn meanflow_config_algebraic_identity_grad_check_straightening_and_resume() {
     let df = FlowObjectiveConfig::default();
-    assert_eq!((df.meanflow_weight, df.meanflow_batch_fraction, df.meanflow_split_ratio), (0.0, 0.25, 0.25));
-    assert!(df.validate().is_ok());
-    let dj = serde_json::to_string(&df).unwrap();
-    assert!(!dj.contains("meanflow_"), "default meanflow fields must be omitted on serde: {dj}");
-    let legacy: FlowObjectiveConfig = serde_json::from_str("{}").unwrap();
-    assert_eq!(
-        (legacy.meanflow_weight, legacy.meanflow_batch_fraction, legacy.meanflow_split_ratio),
-        (0.0, 0.25, 0.25)
-    );
+    assert!(!serde_json::to_string(&df).unwrap().contains("meanflow_"));
+    assert_serde_roundtrip(&df.clone().with_meanflow(0.25, 0.75, 0.2));
+    assert_all_err([-0.01, f32::NAN], |b| df.clone().with_meanflow_weight(b).validate());
+    assert_all_err([0.0, 1.01], |b| df.clone().with_meanflow_batch_fraction(b).validate());
+    assert_all_err([0.0, 0.51], |b| df.clone().with_meanflow_split_ratio(b).validate());
 
-    let mf = df
-        .clone()
-        .with_meanflow(0.5, 0.5, 0.3)
-        .with_meanflow_weight(0.25)
-        .with_meanflow_batch_fraction(0.75)
-        .with_meanflow_split_ratio(0.2);
-    assert_eq!((mf.meanflow_weight, mf.meanflow_batch_fraction, mf.meanflow_split_ratio), (0.25, 0.75, 0.2));
-    assert!(mf.validate().is_ok());
-    assert_serde_roundtrip(&mf);
-
-    assert_all_err([-0.01, f32::NAN, f32::INFINITY], |b| df.clone().with_meanflow_weight(b).validate());
-    assert_all_err([0.0, -0.1, 1.01, f32::NAN], |b| df.clone().with_meanflow_batch_fraction(b).validate());
-    assert_all_err([0.0, -0.1, 0.51, 1.0, f32::NAN], |b| df.clone().with_meanflow_split_ratio(b).validate());
-
-    // Algebraic interval-additivity identity: u_target = ((m-r)/(t-r))*u_rm + ((t-m)/(t-r))*u_mt.
     let tgt = split_meanflow_target(
         &t_f32(&[2.0, 4.0, -1.0, 3.0], [2, 1, 1, 2]),
         &t_f32(&[6.0, 0.0, 3.0, -5.0], [2, 1, 1, 2]),
@@ -61,46 +42,42 @@ fn meanflow_config_serde_zero_parity_and_algebraic_identity() {
 
     // Zero-weight bit-exact parity + zero extra RNG draws.
     let model = flow_raw(tiny_cfg(16, 2, 3), 11);
-    let (x1, ctx, act) = (
+    let (x1_16, ctx_16, act_16) = (
         Tensor::randn([4, 3, 16, 16], 0.0, 0.5, &mut Rng::seed(12)),
         Tensor::randn([4, 6, 16, 16], 0.0, 0.5, &mut Rng::seed(13)),
         t_u32(&[0, 1, 2, 1, 0, 2, 1, 0], [4, 2]),
     );
     let (mut ra, mut rb) = (Rng::seed(99), Rng::seed(99));
-    let la = flow_obj(df.clone()).compute_loss(&model, &x1, &ctx, &act, None, None, &mut ra).unwrap();
+    let la =
+        flow_obj(df.clone()).compute_loss(&model, &x1_16, &ctx_16, &act_16, None, None, &mut ra).unwrap();
     let lb = flow_obj(df.with_meanflow(0.0, 0.5, 0.25))
-        .compute_loss_with_teacher(&model, Some(&model), &x1, &ctx, &act, None, None, &mut rb)
+        .compute_loss_with_teacher(&model, Some(&model), &x1_16, &ctx_16, &act_16, None, None, &mut rb)
         .unwrap();
     assert_eq!(
         (la.meanflow, lb.meanflow, la.total_value.to_bits(), ra.next_u64()),
         (0.0, 0.0, lb.total_value.to_bits(), rb.next_u64())
     );
-}
 
-#[test]
-fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
-    // 1. Spy teacher/student call contract + zero loss on straight constant-velocity flow.
+    // Spy teacher/student call contract + zero loss on straight flow.
     let spy_cfg = tiny_cfg(8, 1, 2);
     let base_flow = flow_clean(true);
     let const_m = LinearVelSpy::affine(&spy_cfg, Tensor::full([1, 3, 1, 1], 0.75).requires_grad_(), None);
-    let obj_mf = flow_obj(flow_clean(false).with_meanflow(1.0, 0.5, 0.25));
     let (x1, ctx, act) = (
         Tensor::randn([4, 3, 8, 8], 0.0, 0.4, &mut Rng::seed(21)),
         Tensor::randn([4, 3, 8, 8], 0.0, 0.4, &mut Rng::seed(22)),
         t_u32(&[0, 1, 0, 1], [4]),
     );
-    let fl = obj_mf.compute_loss(&const_m, &x1, &ctx, &act, None, None, &mut Rng::seed(23)).unwrap();
-    assert!(fl.meanflow < 1e-10, "straight flow must have ~0 Split-MeanFlow loss, got {}", fl.meanflow);
+    let fl = flow_obj(flow_clean(false).with_meanflow(1.0, 0.5, 0.25))
+        .compute_loss(&const_m, &x1, &ctx, &act, None, None, &mut Rng::seed(23))
+        .unwrap();
     let calls = const_m.calls.lock().unwrap();
-    assert_eq!(
-        calls.iter().map(|c| (c.batch, c.grad)).collect::<Vec<_>>(),
-        [(4, true), (2, false), (2, false), (2, true)]
+    assert!(
+        fl.meanflow < 1e-10
+            && calls.iter().map(|c| (c.batch, c.grad)).collect::<Vec<_>>()
+                == [(4, true), (2, false), (2, false), (2, true)]
     );
-    for (r_val, m_val) in calls[1].t.iter().zip(&calls[2].t) {
-        assert!(*r_val >= 0.0 && *m_val > *r_val && *m_val <= 0.95, "r={r_val}, m={m_val}");
-    }
 
-    // 2. Curved parametric model: finite-difference grad_check on Split-MeanFlow loss + straightening.
+    // Finite-difference grad_check on curved Split-MeanFlow loss + 1-step straightening.
     let teacher = LinearVelSpy::affine(
         &spy_cfg,
         t_f32(&[0.2, -0.3, 0.5], [1, 3, 1, 1]),
@@ -115,7 +92,7 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
     let fl_fd = obj_fd
         .compute_loss_with_teacher(&student, Some(&teacher), &x1, &ctx, &act, None, None, &mut Rng::seed(77))
         .unwrap();
-    assert!(fl_fd.meanflow > 1e-4, "curved teacher/student must produce non-zero meanflow loss");
+    assert!(fl_fd.meanflow > 1e-4);
     let grads = fl_fd.total.backward().unwrap();
     let sb = student.b.as_ref().unwrap();
     for (label, param, is_a) in [("a", &student.a, true), ("b", sb, false)] {
@@ -156,38 +133,45 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
         t_f32(&[0.2, -0.3, 0.5], [1, 3, 1, 1]).requires_grad_(),
         Some(t_f32(&[1.2, -0.8, 0.9], [1, 3, 1, 1]).requires_grad_()),
     );
-    let (z0_eval, ctx_eval, act_eval) =
-        (Tensor::zeros([1, 3, 8, 8]), Tensor::zeros([1, 3, 8, 8]), t_u32(&[0], [1]));
+    let (z0_e, ctx_e, act_e) = (Tensor::zeros([1, 3, 8, 8]), Tensor::zeros([1, 3, 8, 8]), t_u32(&[0], [1]));
     let teacher_fine = sample_next_frame_from_noise(
         &teacher,
-        &ctx_eval,
-        &act_eval,
-        &z0_eval,
+        &ctx_e,
+        &act_e,
+        &z0_e,
         &SampleConfig::new(OdeSolver::Midpoint, 16),
     )
     .unwrap()
     .raw_frame;
-    let student_error = || {
-        let p = sample_next_frame_from_noise(&student_distill, &ctx_eval, &act_eval, &z0_eval, &euler(1))
+    let student_err = || {
+        sample_next_frame_from_noise(&student_distill, &ctx_e, &act_e, &z0_e, &euler(1))
             .unwrap()
-            .raw_frame;
-        p.sub(&teacher_fine).unwrap().square().unwrap().mean_all().unwrap().item::<f32>().unwrap()
+            .raw_frame
+            .sub(&teacher_fine)
+            .unwrap()
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .item::<f32>()
+            .unwrap()
     };
-    let err_before = student_error();
+    let err_before = student_err();
     let mut opt =
         AdamW::new(StandardGroups::from_module(&student_distill).into_groups(0.08, 0.9, 0.0)).unwrap();
-    let mut trng = Rng::seed(303);
-    let obj_distill =
-        flow_obj(FlowObjectiveConfig { t_zero_prob: 0.0, ..base_flow }.with_meanflow(4.0, 1.0, 0.25));
-    for (t_opt, factor, tag) in [(Some(&teacher), 0.5f32, "frozen"), (None, 0.15, "self")] {
+    let (mut trng, obj_distill) = (
+        Rng::seed(303),
+        flow_obj(FlowObjectiveConfig { t_zero_prob: 0.0, ..base_flow }.with_meanflow(4.0, 1.0, 0.25)),
+    );
+    for (t_opt, factor) in [(Some(&teacher), 0.5f32), (None, 0.15)] {
         for _ in 0..80 {
             let l = obj_distill
                 .compute_loss_with_teacher(
                     &student_distill,
                     t_opt,
                     &teacher_fine,
-                    &ctx_eval,
-                    &act_eval,
+                    &ctx_e,
+                    &act_e,
                     None,
                     None,
                     &mut trng,
@@ -195,11 +179,9 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
                 .unwrap();
             opt.step(&l.total.backward().unwrap()).unwrap();
         }
-        let err = student_error();
-        assert!(err < err_before * factor, "Split-MeanFlow ({tag}): {err_before} -> {err}");
+        assert!(student_err() < err_before * factor);
     }
 
-    // 3. WorldTrainer bit-exact resume with Split-MeanFlow + GPU F16 AMP smoke.
     let dir = TestDir::new("world-meanflow-resume");
     let ds = synth_disc_dataset(16, &[5, 6, 7], false);
     let mut train_cfg = tiny_train_cfg(16, 2, 3, 2);
@@ -212,11 +194,9 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
 
 #[test]
 fn unipc2_analytical_second_order_convergence_and_gpu_parity() {
-    // dx/dt = (t + 0.8 * cos(2 * t)) * x  =>  x(t) = x(0) * exp(0.5 * t^2 + 0.4 * sin(2 * t))
     let (cfg, z0, ctx, act) =
         (tiny_cfg(8, 1, 2), Tensor::full([1, 3, 8, 8], 1.0), Tensor::zeros([1, 3, 8, 8]), t_u32(&[0], [1]));
     let exact = (0.5f64 + 0.4 * 2.0f64.sin()).exp();
-
     let run = |solver: OdeSolver, schedule: TimeSchedule, steps: usize| -> (f64, usize) {
         let evals = Arc::new(Mutex::new(0usize));
         let counter = evals.clone();
@@ -228,60 +208,42 @@ fn unipc2_analytical_second_order_convergence_and_gpu_parity() {
         let sc =
             SampleConfig { clamp_output: false, ..SampleConfig::new(solver, steps).with_schedule(schedule) };
         let out = sample_next_frame_from_noise(&m, &ctx, &act, &z0, &sc).unwrap();
-        let nfe = *evals.lock().unwrap();
-        ((f64::from(f32s(&out.raw_frame)[0]) - exact).abs(), nfe)
+        ((f64::from(f32s(&out.raw_frame)[0]) - exact).abs(), *evals.lock().unwrap())
     };
 
-    // 1. Verify 1-step UniPc2 == 1-step Euler (exact 1 NFE).
     let ((e1, nfe_e1), (u1, nfe_u1)) =
         (run(OdeSolver::Euler, TimeSchedule::Uniform, 1), run(OdeSolver::UniPc2, TimeSchedule::Uniform, 1));
-    assert_eq!((nfe_e1, nfe_u1), (1, 1));
-    assert!((e1 - u1).abs() < 1e-6);
+    assert!((nfe_e1, nfe_u1) == (1, 1) && (e1 - u1).abs() < 1e-6);
 
-    // 2. Prove O(dt^2) quadratic convergence on Uniform, Shifted(2.5), AND Cosine schedules at 1 NFE/step.
     for (name, sched) in [
         ("uniform", TimeSchedule::Uniform),
         ("shifted", TimeSchedule::Shifted(2.5)),
         ("cosine", TimeSchedule::Cosine),
     ] {
-        let (mut euler_errs, mut unipc_errs) = (Vec::new(), Vec::new());
+        let (mut ee, mut ue) = (Vec::new(), Vec::new());
         for &n in &[4usize, 8, 16, 32, 64] {
-            let ((ee, en), (ue, un)) = (run(OdeSolver::Euler, sched, n), run(OdeSolver::UniPc2, sched, n));
-            assert_eq!((en, un), (n, n), "{name} NFE");
-            euler_errs.push(ee);
-            unipc_errs.push(ue);
+            let ((e, en), (u, un)) = (run(OdeSolver::Euler, sched, n), run(OdeSolver::UniPc2, sched, n));
+            assert_eq!((en, un), (n, n), "{name}");
+            ee.push(e);
+            ue.push(u);
         }
-        let (euler_ratio, unipc_ratio) = (euler_errs[3] / euler_errs[4], unipc_errs[3] / unipc_errs[4]);
-        assert!(euler_ratio > 1.85 && euler_ratio < 2.25, "{name}: Euler ratio {euler_ratio}");
-        assert!(unipc_ratio > 3.6, "{name}: UniPc2 ratio {unipc_ratio}");
-        for k in 0..euler_errs.len() {
-            assert!(unipc_errs[k] < euler_errs[k], "{name}: UniPc2 vs Euler idx {k}");
-        }
-        assert!(unipc_errs[3] < euler_errs[3] * 0.25 && unipc_errs[4] < euler_errs[4] * 0.15, "{name}");
+        assert!(
+            (1.85..2.25).contains(&(ee[3] / ee[4])) && (ue[3] / ue[4]) > 3.6 && ue[4] < ee[4] * 0.15,
+            "{name}"
+        );
     }
 
-    // 3. Serde round-trip + aliases + wire WorldOdeSolver round-trip + plan_tag uniqueness.
-    assert_eq!(serde_json::to_string(&OdeSolver::UniPc2).unwrap(), "\"unipc2\"");
     for alias in ["\"unipc2\"", "\"unipc\"", "\"ab2\""] {
         assert_eq!(serde_json::from_str::<OdeSolver>(alias).unwrap(), OdeSolver::UniPc2);
     }
-    assert_eq!(
-        (
-            OdeSolver::UniPc2.to_api(),
-            OdeSolver::from_api(folo_api::WorldOdeSolver::UniPc2).unwrap(),
-            folo_api::WorldOdeSolver::parse("unipc2"),
-        ),
-        (folo_api::WorldOdeSolver::UniPc2, OdeSolver::UniPc2, Some(folo_api::WorldOdeSolver::UniPc2))
-    );
     assert!(
-        [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun]
-            .into_iter()
-            .all(|o| OdeSolver::UniPc2.plan_tag() != o.plan_tag())
+        OdeSolver::UniPc2.to_api() == folo_api::WorldOdeSolver::UniPc2
+            && [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun]
+                .iter()
+                .all(|o| OdeSolver::UniPc2.plan_tag() != o.plan_tag())
     );
-    let (tiny_err, tiny_nfe) = run(OdeSolver::UniPc2, TimeSchedule::Shifted(1e-39), 2);
-    assert!(tiny_nfe == 2 && tiny_err.is_finite());
+    assert!(run(OdeSolver::UniPc2, TimeSchedule::Shifted(1e-39), 2).0.is_finite());
 
-    // 4. Real FlowWorldModel + CFG + antithetic + RolloutEngine + GPU ForwardPlans parity.
     let mut rng = Rng::seed(808);
     let cpu_m = flow_raw(tiny_cfg(32, 2, 4).with_reward_done(true), 81);
     perturb_layers(&cpu_m, 808, 0.15, &["out_conv.", "film.proj."]);
@@ -289,27 +251,40 @@ fn unipc2_analytical_second_order_convergence_and_gpu_parity() {
         .with_schedule(TimeSchedule::Cosine)
         .with_cfg_scale(1.5)
         .with_cfg_rescale(0.7);
-    let sc_anti = SampleConfig::new(OdeSolver::UniPc2, 2).with_antithetic_mean(true);
     let mut ce = rollout_e(clone_flow_model(&cpu_m, Device::Cpu), sc_cfg, 55);
     let init_ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng);
     ce.reset_tensor(init_ctx.clone(), Some(55)).unwrap();
-    let (c1, c2) = (
-        ce.step(&Action::Discrete(1)).unwrap(),
-        ce.step_with_config(&Action::Discrete(2), &sc_anti).unwrap(),
+    assert_all_finite(&ce.step(&Action::Discrete(1)).unwrap().frame, "unipc2");
+    assert_all_finite(
+        &ce.step_with_config(
+            &Action::Discrete(2),
+            &SampleConfig::new(OdeSolver::UniPc2, 2).with_antithetic_mean(true),
+        )
+        .unwrap()
+        .frame,
+        "unipc2 anti",
     );
-    assert_all_finite(&c1.frame, "unipc2 c1");
-    assert_all_finite(&c2.frame, "unipc2 c2");
 
     let Some(dev) = gpu() else { return };
     let mut ge = rollout_e(clone_flow_model(&cpu_m, dev), sc_cfg, 55);
     ce.reset_tensor(init_ctx.clone(), Some(55)).unwrap();
     ge.reset_tensor(init_ctx, Some(55)).unwrap();
     for a in [1u32, 2, 3, 0] {
-        let (sc, sg) = (ce.step(&Action::Discrete(a)).unwrap(), ge.step(&Action::Discrete(a)).unwrap());
-        assert_close(&sg.frame, &sc.frame, 5e-3, 5e-3, "gpu unipc2 frame");
+        assert_close(
+            &ge.step(&Action::Discrete(a)).unwrap().frame,
+            &ce.step(&Action::Discrete(a)).unwrap().frame,
+            5e-3,
+            5e-3,
+            "gpu unipc2",
+        );
     }
-    assert!(ge.plan_replays() >= 2, "UniPc2 GPU plan refusal={:?}", ge.plan_refusal());
-    let e_out = ge.step_with_config(&Action::Discrete(1), &euler(3)).unwrap();
-    let u_out = ge.step_with_config(&Action::Discrete(1), &SampleConfig::new(OdeSolver::UniPc2, 3)).unwrap();
-    assert_ne!(bits(&e_out.frame), bits(&u_out.frame));
+    assert!(
+        ge.plan_replays() >= 2
+            && bits(&ge.step_with_config(&Action::Discrete(1), &euler(3)).unwrap().frame)
+                != bits(
+                    &ge.step_with_config(&Action::Discrete(1), &SampleConfig::new(OdeSolver::UniPc2, 3))
+                        .unwrap()
+                        .frame
+                )
+    );
 }

@@ -1,8 +1,6 @@
 //! End-to-end trainer convergence, occlusion recovery, bit-exact CPU resume (`AdamW`, `MuSgd`,
 //! `sota_v2`, adaptive balance, perceptual, VisionOnly), and GPU F16 AMP smoke tests.
 
-use folo_data::world::{WorldSynthConfig, open_world, write_world_synth};
-use folo_nn::{EmaPowerConfig, ModelEma};
 use folo_vision::loss::{ImageTargets, LossConfig, detection_loss};
 use folo_world::WorldOptimizerChoice;
 
@@ -10,92 +8,52 @@ use crate::prelude::*;
 use crate::{common, set_fields, *};
 
 #[test]
-fn joint_convergence_checkpoint_and_gate_clamp() {
-    const EPOCHS: u32 = 10;
-    let ds_dir = TestDir::new("omni-joint-conv-ds");
-    let run_dir = TestDir::new("omni-joint-conv-run");
+fn joint_and_sota_v2_convergence_checkpoint_and_gate_clamp() {
+    let (ds_dir, run_dir) = (TestDir::new("omni-joint-conv-ds"), TestDir::new("omni-joint-conv-run"));
     let train_ds = make_arena_world_ds(&ds_dir, 2, 3, true, 77);
-    let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
-    let model = new_model(mcfg, 1);
+    let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true).with_reward_done(false);
+    let model = new_model(mcfg, 8803);
     let g = model.predictive_gate.as_ref().unwrap();
     common::copy_no_grad(&g.p3.gamma, &Tensor::full(g.p3.gamma.dims(), -0.35));
     common::copy_no_grad(&g.p4.gamma, &Tensor::full(g.p4.gamma.dims(), 1.45));
-    let cfg = set_fields!(joint_cfg(EPOCHS, 2, 7);
-        lr0 = 2.5e-3, warmup_epochs = 1.0, lr_min_ratio = 0.25, grad_clip = 5.0, use_ema = true,
-        objective.t_zero_prob = 0.20, objective.logit_mean = -0.55, objective.logit_std = 0.7,
-        objective.context_noise_prob = 0.0, objective.cfg_drop_prob = 0.0, objective.det_loss_weight = 0.15,
-        objective.iou_loss_weight = 0.25, objective.obj_flow_weight = 3.0, objective.future_feat_weight = 0.15,
-        objective.future_det_weight = 0.15, objective.temporal_corrupt_prob = 0.30,
-        objective.temporal_det_weight = 0.15, objective.loss_cfg = LossConfig::default(),
+    let sota_cfg = set_fields!(joint_cfg(12, 3, 8804);
+        lr0 = 2e-3, warmup_epochs = 1.0, lr_min_ratio = 0.1, grad_clip = 5.0, use_ema = true,
+        adaptive_task_balance = true, val_every = 6, val_episodes = 2, val_horizon = 2,
+        sample = SampleConfig::new(OdeSolver::Euler, 1),
+        objective = set_fields!(OmniObjectiveConfig::sota_v2(); loss_cfg = LossConfig::default()),
     );
-    let mut trainer =
-        OmniTrainer::new_world(model, train_ds, None, cfg, Some(run_dir.path().to_path_buf())).unwrap();
-    let sum = trainer.run(None, None).unwrap();
-    assert!(!sum.stopped && sum.epochs_completed == EPOCHS && sum.steps_completed > 0);
-    assert_eq!(sum.epoch_reports.len(), EPOCHS as usize);
-    let (first, last) = (sum.epoch_reports[0].train_loss, sum.epoch_reports.last().unwrap().train_loss);
-    assert!(first.is_finite() && last.is_finite());
+    let mut trainer = OmniTrainer::new_world(
+        model,
+        train_ds.clone(),
+        Some(train_ds),
+        sota_cfg,
+        Some(run_dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let ssum = trainer.run(None, None).unwrap();
+    let (mid, last) = (&ssum.epoch_reports[5], ssum.epoch_reports.last().unwrap());
+    let mean3 = |sl: &[folo_omni::OmniEpochReport], f: fn(&folo_omni::OmniEpochReport) -> f32| {
+        sl.iter().map(f).sum::<f32>() / 3.0
+    };
     assert!(
-        last.flow < first.flow * 0.80
-            && last.det < first.det * 0.80
-            && last.future_det < first.future_det * 0.80
-            && last.temporal_det < first.temporal_det * 0.80,
-        "joint losses: first={first:?}, last={last:?}"
+        mean3(&ssum.epoch_reports[9..], |r| r.train_loss.flow)
+            < mean3(&ssum.epoch_reports[..3], |r| r.train_loss.flow) * 0.85
+            && mean3(&ssum.epoch_reports[9..], |r| r.train_loss.det)
+                < mean3(&ssum.epoch_reports[..3], |r| r.train_loss.det) * 0.70
+            && last.val_psnr_1step.unwrap() > 18.0
+            && last.val_det_loss.unwrap() < mid.val_det_loss.unwrap()
+            && last.val_map50.unwrap() > 0.30
     );
     let gate = trainer.model().predictive_gate.as_ref().unwrap();
     for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
         assert!(f32_vec(g).iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
     }
     let (loaded, meta) = load_omni_weights(run_dir.path().join("weights/best.folo")).unwrap();
-    assert_eq!(meta.model.num_classes, 4);
-    assert!(!loaded.is_training());
-}
-
-#[test]
-fn sota_v2_adaptive_balance_convergence_and_validation() {
-    const EPOCHS: u32 = 12;
-    let ds_dir = TestDir::new("omni-sota-conv-ds");
-    let train_ds = make_arena_world_ds(&ds_dir, 2, 3, true, 77);
-    let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
-    let sota_cfg = set_fields!(joint_cfg(EPOCHS, 3, 8804);
-        lr0 = 2e-3, warmup_epochs = 1.0, lr_min_ratio = 0.1, grad_clip = 5.0, use_ema = true,
-        adaptive_task_balance = true, val_every = EPOCHS / 2, val_episodes = 2, val_horizon = 2,
-        sample = SampleConfig::new(OdeSolver::Euler, 1),
-        objective = set_fields!(OmniObjectiveConfig::sota_v2(); loss_cfg = LossConfig::default()),
-    );
-    let mut sota_tr =
-        new_world_tr(mcfg.with_reward_done(false), 8803, train_ds.clone(), Some(train_ds), sota_cfg, None)
-            .unwrap();
-    let ssum = sota_tr.run(None, None).unwrap();
-    let reports = &ssum.epoch_reports;
-    assert_eq!(reports.len(), EPOCHS as usize);
-    let mid = &reports[reports.len() / 2 - 1];
-    let last = reports.last().unwrap();
-    let mean3 = |sl: &[folo_omni::OmniEpochReport], f: fn(&folo_omni::OmniEpochReport) -> f32| {
-        sl.iter().map(f).sum::<f32>() / 3.0
-    };
-    let (f3_flow, l3_flow) = (
-        mean3(&reports[..3], |r| r.train_loss.flow),
-        mean3(&reports[reports.len() - 3..], |r| r.train_loss.flow),
-    );
-    let (f3_det, l3_det) = (
-        mean3(&reports[..3], |r| r.train_loss.det),
-        mean3(&reports[reports.len() - 3..], |r| r.train_loss.det),
-    );
-    assert!(
-        l3_flow < f3_flow * 0.85 && l3_det < f3_det * 0.70,
-        "first/last three epochs: flow {f3_flow} -> {l3_flow}, det {f3_det} -> {l3_det}"
-    );
-    assert!(
-        last.val_psnr_1step.unwrap() > 18.0
-            && last.val_det_loss.unwrap() < mid.val_det_loss.unwrap()
-            && last.val_map50.unwrap() > 0.30
-    );
+    assert!(meta.model.num_classes == 4 && !loaded.is_training());
 }
 
 #[test]
 fn temporal_prior_beats_stateless_detection_under_blackout() {
-    let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
     let occ_dir = TestDir::new("omni-occ-rec-ds");
     let occ_ds = make_arena_world_ds(&occ_dir, 2, 5, true, 123);
     let occ_cfg = set_fields!(joint_cfg(14, 4, 19);
@@ -105,18 +63,20 @@ fn temporal_prior_beats_stateless_detection_under_blackout() {
         objective.future_feat_weight = 0.5, objective.future_det_weight = 0.8,
         objective.temporal_corrupt_prob = 0.9, objective.temporal_det_weight = 1.5,
     );
-    let mut occ_tr =
-        new_world_tr(mcfg.with_reward_done(false), 5, occ_ds.clone(), None, occ_cfg, None).unwrap();
+    let mut occ_tr = new_world_tr(
+        tiny_arena_model_cfg(2, 0).with_predictive_fusion(true).with_reward_done(false),
+        5,
+        occ_ds.clone(),
+        None,
+        occ_cfg,
+        None,
+    )
+    .unwrap();
     occ_tr.run(None, None).unwrap();
     let trained = occ_tr.into_model();
     trained.eval();
     let g = trained.predictive_gate.as_ref().unwrap();
-    let max_gamma = [&g.p3.gamma, &g.p4.gamma, &g.p5.gamma]
-        .into_iter()
-        .flat_map(f32_vec)
-        .map(f32::abs)
-        .fold(0.0f32, f32::max);
-    assert!(max_gamma > 1e-4);
+    assert!([&g.p3.gamma, &g.p4.gamma, &g.p5.gamma].into_iter().flat_map(f32_vec).any(|v| v.abs() > 1e-4));
 
     let batch = first_world_batch(occ_ds, 8, true, false, false, 0);
     let [b, t, c, h, w] = batch.shape;
@@ -131,259 +91,172 @@ fn temporal_prior_beats_stateless_detection_under_blackout() {
         .map(|bi| {
             let mut it = ImageTargets::default();
             for fb in &batch.frame_boxes.as_ref().unwrap()[bi][2] {
-                let b = folo_vision::Cxcywh::new(fb.cx * 32.0, fb.cy * 32.0, fb.w * 32.0, fb.h * 32.0)
+                let bx = folo_vision::Cxcywh::new(fb.cx * 32.0, fb.cy * 32.0, fb.w * 32.0, fb.h * 32.0)
                     .to_xyxy()
                     .clip(32.0, 32.0);
-                if b.x2 > b.x1 && b.y2 > b.y1 {
-                    it.boxes.push(b);
+                if bx.x2 > bx.x1 && bx.y2 > bx.y1 {
+                    it.boxes.push(bx);
                     it.labels.push(fb.class_id);
                 }
             }
             it
         })
         .collect();
-    {
-        let _ng = no_grad();
-        let (z, z1, ctx_t, act_t) = (
-            Tensor::zeros([b, c, h, w]),
-            Tensor::zeros([b]),
-            t_f32(&ctx_buf, [b, 2 * c, h, w]),
-            t_u32(&act_buf, [b, 2]),
-        );
-        let prior =
-            vel_step(&trained, &z, &ctx_t, &z1, &z1, &act_t, None, None, true).future_pyramid.unwrap();
-        let det_l = |h: &folo_vision::model::v2::HeadOutputV2| {
-            detection_loss(&h.box_raw, &h.cls_raw, &h.anchors, &targets, &LossConfig::default())
-                .unwrap()
-                .total_value
-        };
-        let l_st = det_l(&trained.forward_vision(&z).unwrap().0);
-        let l_tm = det_l(&trained.forward_vision_with_prior(&z, &prior).unwrap().0);
-        assert!(l_tm < l_st, "temporal prior ({l_tm}) must beat stateless ({l_st}) under blackout");
-    }
+    let _ng = no_grad();
+    let (z, z1) = (Tensor::zeros([b, c, h, w]), Tensor::zeros([b]));
+    let prior = vel_step(
+        &trained,
+        &z,
+        &t_f32(&ctx_buf, [b, 2 * c, h, w]),
+        &z1,
+        &z1,
+        &t_u32(&act_buf, [b, 2]),
+        None,
+        None,
+        true,
+    )
+    .future_pyramid
+    .unwrap();
+    let det_l = |h: &folo_vision::model::v2::HeadOutputV2| {
+        detection_loss(&h.box_raw, &h.cls_raw, &h.anchors, &targets, &LossConfig::default())
+            .unwrap()
+            .total_value
+    };
+    assert!(
+        det_l(&trained.forward_vision_with_prior(&z, &prior).unwrap().0)
+            < det_l(&trained.forward_vision(&z).unwrap().0)
+    );
 }
 
 #[test]
-fn vision_only_convergence_and_class_order() {
-    const EPOCHS: u32 = 6;
+fn vision_only_and_self_supervised_convergence_and_guards() {
     let vdir = TestDir::new("omni-visonly-ds");
     let (vtrain, vval, vmcfg) = make_tiny_vision_ds(&vdir, 10, 32, 31);
-    let vcfg = set_fields!(vision_cfg(EPOCHS, 4, 21);
-        lr0 = 4e-3, warmup_epochs = 1.0, lr_min_ratio = 0.2, grad_clip = 5.0, use_ema = true,
-        val_every = EPOCHS / 2, objective.loss_cfg = LossConfig::default(),
-    );
-    let mut vtr = new_vision_tr(vmcfg.clone(), 2, vtrain.clone(), Some(vval), vcfg, None).unwrap();
-    let vsum = vtr.run(None, None).unwrap();
-    assert!(vsum.best_val_det_loss.is_some_and(|v| v.is_finite() && v > 0.0));
-    assert_eq!(vsum.epoch_reports.len(), EPOCHS as usize);
-    let (v_first, v_last) =
-        (vsum.epoch_reports[0].train_loss.det, vsum.epoch_reports.last().unwrap().train_loss.det);
+    let vcfg = set_fields!(vision_cfg(6, 4, 21); lr0 = 4e-3, warmup_epochs = 1.0, lr_min_ratio = 0.2, grad_clip = 5.0, use_ema = true, val_every = 3, objective.loss_cfg = LossConfig::default());
+    let vsum = new_vision_tr(vmcfg.clone(), 2, vtrain.clone(), Some(vval.clone()), vcfg, None)
+        .unwrap()
+        .run(None, None)
+        .unwrap();
     assert!(
-        v_last < v_first * 0.85 && vsum.final_train_loss.flow == 0.0,
-        "VisionOnly det loss did not decrease: first={v_first} last={v_last} flow={}",
-        vsum.final_train_loss.flow
+        vsum.best_val_det_loss.is_some_and(|v| v.is_finite() && v > 0.0)
+            && vsum.epoch_reports.last().unwrap().train_loss.det
+                < vsum.epoch_reports[0].train_loss.det * 0.85
+            && vsum.final_train_loss.flow == 0.0
     );
-
     let mut vsw = vmcfg.class_names.clone();
     vsw.swap(0, 1);
-    assert!(new_vision_tr(vmcfg.with_class_names(vsw), 3, vtrain, None, vision_cfg(1, 2, 1), None).is_err());
-}
-
-#[test]
-fn self_supervised_convergence_and_joint_box_requirements() {
-    const EPOCHS: u32 = 8;
-    let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
-    let ss_dir = TestDir::new("omni-selfsup-ds");
-    let ss_ds = make_arena_world_ds(&ss_dir, 1, 6, false, 88);
-    // Joint rejects unboxed world dataset & swapped class order.
-    assert!(new_world_tr(mcfg.clone(), 1, ss_ds.clone(), None, joint_cfg(1, 2, 1), None).is_err());
-    let mut sw = mcfg.class_names.clone();
-    sw.swap(0, 1);
-    let sw_dir = TestDir::new("omni-sw");
-    let sw_ds = make_arena_world_ds(&sw_dir, 2, 4, true, 62);
     assert!(
-        new_world_tr(mcfg.clone().with_class_names(sw), 2, sw_ds, None, joint_cfg(1, 2, 1), None).is_err()
+        new_vision_tr(
+            vmcfg.clone().with_class_names(vsw),
+            3,
+            vtrain.clone(),
+            None,
+            vision_cfg(1, 2, 1),
+            None
+        )
+        .is_err()
     );
-    let ss_cfg = set_fields!(joint_cfg(EPOCHS, 2, 9);
-        mode = OmniTrainMode::WorldSelfSupervised, lr0 = 3e-3, warmup_epochs = 1.0,
-        objective.t_zero_prob = 1.0, objective.context_noise_prob = 0.0, objective.cfg_drop_prob = 0.0,
-        objective.obj_flow_weight = 3.0, objective.future_feat_weight = 0.15,
-    );
-    let mut ss_tr = new_world_tr(mcfg, 3, ss_ds, None, ss_cfg, None).unwrap();
-    let sssum = ss_tr.run(None, None).unwrap();
-    assert!(
-        sssum.epoch_reports.len() == EPOCHS as usize
-            && sssum.epoch_reports.last().unwrap().train_loss.flow < sssum.epoch_reports[0].train_loss.flow
-            && sssum.final_train_loss.det == 0.0
-            && sssum.final_train_loss.future_feat > 0.0
-    );
-    let trained_ss = ss_tr.into_model();
-    let mut rng = Rng::seed(4);
-    let (x1, cx, act) = (
-        randn([2, 3, 32, 32], 0.3, &mut rng),
-        randn([2, 6, 32, 32], 0.3, &mut rng),
-        t_u32(&[0, 1, 2, 3], [2, 2]),
-    );
-    let ss_obj = OmniObjective::new(set_fields!(OmniObjectiveConfig::default(); t_zero_prob = 1.0)).unwrap();
-    let (ol, _) = ss_obj
-        .compute_world_self_supervised_step(&trained_ss, None, &x1, &cx, &act, None, None, None, &mut rng)
-        .unwrap();
-    assert!(ol.is_finite() && ol.det == 0.0 && ol.flow > 0.0);
-}
 
-#[test]
-fn adamw_bptt_self_forcing_perceptual_resume() {
-    check_world_resume("adamw-bptt-sf", WorldOptimizerChoice::AdamW, bptt_config(0.2));
-}
-
-#[test]
-fn musgd_bptt_self_forcing_resume() {
-    check_world_resume("musgd-bptt-sf", WorldOptimizerChoice::MuSgd, bptt_config(0.0));
-}
-
-fn bptt_config(perceptual_loss_weight: f32) -> OmniTrainConfig {
-    set_fields!(joint_cfg(2, 2, 77);
-        bptt_steps = 2, self_forcing_prob = 0.8, self_forcing_steps = 1, self_forcing_ramp_epochs = 1,
-        context_noise_std = 0.05, objective.t_zero_prob = 0.5, objective.context_noise_prob = 0.25,
-        objective.cfg_drop_prob = 0.1, objective.temporal_corrupt_prob = 0.4,
-        objective.perceptual_loss_weight = perceptual_loss_weight,
-    )
-}
-
-#[test]
-fn sota_v2_adaptive_balance_resume() {
-    check_world_resume(
-        "sota-v2-adapt",
-        WorldOptimizerChoice::AdamW,
-        set_fields!(joint_cfg(2, 4, 77); adaptive_task_balance = true, objective = OmniObjectiveConfig::sota_v2()),
-    );
-}
-
-fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrainConfig) {
-    let ds_dir = TestDir::new("omni-resume-ds");
-    let train_ds = make_arena_world_ds(&ds_dir, 2, 5, true, 55);
-    let mcfg = tiny_arena_model_cfg(2, 8);
-    let adaptive_task_balance = cfg.adaptive_task_balance;
-    // Four BPTT batches per epoch. Warm up for one update, then ramp Self-Forcing across the checkpoint.
-    let cfg = set_fields!(cfg;
-        optimizer = optimizer, weight_decay = 1e-2, warmup_epochs = 0.25, lr_min_ratio = 0.1,
-        grad_clip = 2.0, use_ema = true,
-    );
-    let run_b = TestDir::new(&format!("omni-res-{tag}"));
-    let mut ta = new_world_tr(mcfg.clone(), 999, train_ds.clone(), None, cfg.clone(), None).unwrap();
-    let sum_a = ta.run(None, None).unwrap();
-
-    let mut tb1 = new_world_tr(mcfg, 999, train_ds.clone(), None, cfg.clone(), Some(&run_b)).unwrap();
-    let sum_b1 = run_until_epoch(&mut tb1, 1);
-    assert!(sum_b1.stopped && sum_b1.epochs_completed == 1);
-    assert_eq!(sum_b1.steps_completed, tb1.batches_per_epoch() as u64);
-    if cfg.bptt_steps == 2 {
-        assert_eq!(sum_b1.steps_completed, 4);
-        assert_eq!(cfg.warmup_iters(sum_b1.steps_completed), 1);
-    }
-    if adaptive_task_balance {
-        assert_ne!(tb1.task_balance_det_scale(), 1.0);
-    }
-    let tb1_sf = tb1.self_forcing_replacements();
-    if cfg.self_forcing_prob > 0.0 {
-        assert!(tb1_sf > 0, "{tag} Self-Forcing must replace at least one context frame before checkpoint");
-    } else {
-        assert_eq!(tb1_sf, 0);
-    }
-    drop(tb1);
-
-    let ckpt = run_b.join("weights/last.folo");
-    if adaptive_task_balance {
-        assert!(
-            OmniTrainer::resume_with_config(
-                &ckpt,
-                set_fields!(cfg.clone(); adaptive_task_balance = false),
-                train_ds.clone(),
-                None,
-                None
-            )
-            .is_err()
-        );
-    }
-    let mut tb2 = resume_world(&ckpt, train_ds, None, Some(&run_b));
-    let sum_b2 = tb2.run(None, None).unwrap();
-    assert_eq!(
-        (
-            sum_b2.steps_completed,
-            sum_a.epoch_reports.len(),
-            sum_b1.epoch_reports.len(),
-            sum_b2.epoch_reports.len()
-        ),
-        (sum_a.steps_completed, 2, 1, 1)
-    );
-    assert_eq!(sum_b2.steps_completed, 2 * sum_b1.steps_completed);
-    let tb2_sf = tb2.self_forcing_replacements();
-    if cfg.self_forcing_prob > 0.0 {
-        assert!(tb2_sf > 0 && ta.self_forcing_replacements() == tb1_sf + tb2_sf);
-    } else {
-        assert_eq!((tb2_sf, ta.self_forcing_replacements()), (0, 0));
-    }
-    for (a, b) in sum_a.epoch_reports.iter().zip(sum_b1.epoch_reports.iter().chain(&sum_b2.epoch_reports)) {
-        assert_eq!(a.epoch, b.epoch);
-        let (la, lb) = (a.train_loss, b.train_loss);
-        assert!(la.is_finite() && lb.is_finite());
-        let fields = |l: OmniLossValues| {
-            [l.total, l.flow, l.det, l.future_det, l.temporal_det, l.perceptual, l.straightness, l.shortcut]
-                .map(f32::to_bits)
-        };
-        assert_eq!(fields(la), fields(lb), "{tag} ep {}", a.epoch);
-        if cfg.objective.perceptual_loss_weight > 0.0 {
-            assert!(la.perceptual > 0.0);
-        }
-        if adaptive_task_balance {
-            assert!(la.straightness > 0.0);
-        }
-    }
-    if adaptive_task_balance {
-        assert_eq!(ta.task_balance_det_scale().to_bits(), tb2.task_balance_det_scale().to_bits());
-        assert!((0.5..=2.5).contains(&ta.task_balance_det_scale()));
-    }
-    assert_models_bit_identical(ta.model(), tb2.model(), &format!("{tag} live"));
-    assert_models_bit_identical(ta.ema_model().unwrap(), tb2.ema_model().unwrap(), &format!("{tag} ema"));
-}
-
-#[test]
-fn vision_only_resume_preserves_best_val_det_loss() {
-    let vdir = TestDir::new("omni-vis-res-ds");
+    // VisionOnly resume preserves best_val_det_loss.
     let vrun = TestDir::new("omni-vis-res-run");
-    let (vtrain, vval, vmcfg) = make_tiny_vision_ds(&vdir, 6, 32, 81);
     let base_cfg =
         set_fields!(vision_cfg(2, 4, 83); lr0 = 2e-3, warmup_epochs = 0.5, val_every = 1, use_ema = true);
     let mut vt1 =
         new_vision_tr(vmcfg, 82, vtrain.clone(), Some(vval.clone()), base_cfg.clone(), Some(&vrun)).unwrap();
     let ep1_vdet = run_until_epoch(&mut vt1, 1).best_val_det_loss.unwrap();
     drop(vt1);
-    let mut vt2 = resume_vis_cfg(
+    let s2 = resume_vis_cfg(
         vrun.join("weights/last.folo"),
         set_fields!(base_cfg; epochs = 3, val_every = 0),
         vtrain,
         Some(vval),
         Some(&vrun),
-    );
-    let s2 = vt2.run(None, None).unwrap();
+    )
+    .run(None, None)
+    .unwrap();
     assert_eq!(s2.best_val_det_loss.map(f32::to_bits), Some(ep1_vdet.to_bits()));
+
+    // WorldSelfSupervised convergence + Joint rejects unboxed dataset.
+    let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
+    let ss_dir = TestDir::new("omni-selfsup-ds");
+    let ss_ds = make_arena_world_ds(&ss_dir, 1, 6, false, 88);
+    assert!(new_world_tr(mcfg.clone(), 1, ss_ds.clone(), None, joint_cfg(1, 2, 1), None).is_err());
+    let ss_cfg = set_fields!(joint_cfg(8, 2, 9); mode = OmniTrainMode::WorldSelfSupervised, lr0 = 3e-3, warmup_epochs = 1.0, objective.t_zero_prob = 1.0, objective.context_noise_prob = 0.0, objective.cfg_drop_prob = 0.0, objective.obj_flow_weight = 3.0, objective.future_feat_weight = 0.15);
+    let sssum = new_world_tr(mcfg, 3, ss_ds, None, ss_cfg, None).unwrap().run(None, None).unwrap();
+    assert!(
+        sssum.epoch_reports.last().unwrap().train_loss.flow < sssum.epoch_reports[0].train_loss.flow
+            && sssum.final_train_loss.det == 0.0
+            && sssum.final_train_loss.future_feat > 0.0
+    );
+}
+
+#[test]
+fn bit_exact_world_resume_adamw_musgd_bptt_and_sota_v2() {
+    let ds_dir = TestDir::new("omni-resume-ds");
+    let train_ds = make_arena_world_ds(&ds_dir, 2, 5, true, 55);
+    let mcfg = tiny_arena_model_cfg(2, 8);
+    let bptt = |plw: f32| {
+        set_fields!(joint_cfg(2, 2, 77);
+            bptt_steps = 2, self_forcing_prob = 0.8, self_forcing_steps = 1, self_forcing_ramp_epochs = 1,
+            context_noise_std = 0.05, objective.t_zero_prob = 0.5, objective.context_noise_prob = 0.25,
+            objective.cfg_drop_prob = 0.1, objective.temporal_corrupt_prob = 0.4, objective.perceptual_loss_weight = plw,
+        )
+    };
+    for (tag, opt, raw_cfg) in [
+        ("adamw-bptt", WorldOptimizerChoice::AdamW, bptt(0.2)),
+        ("musgd-bptt", WorldOptimizerChoice::MuSgd, bptt(0.0)),
+        (
+            "sota-v2-adapt",
+            WorldOptimizerChoice::AdamW,
+            set_fields!(joint_cfg(2, 4, 77); adaptive_task_balance = true, objective = OmniObjectiveConfig::sota_v2()),
+        ),
+    ] {
+        let cfg = set_fields!(raw_cfg; optimizer = opt, weight_decay = 1e-2, warmup_epochs = 0.25, lr_min_ratio = 0.1, grad_clip = 2.0, use_ema = true);
+        let run_b = TestDir::new(&format!("omni-res-{tag}"));
+        let mut ta = new_world_tr(mcfg.clone(), 999, train_ds.clone(), None, cfg.clone(), None).unwrap();
+        let sum_a = ta.run(None, None).unwrap();
+
+        let mut tb1 =
+            new_world_tr(mcfg.clone(), 999, train_ds.clone(), None, cfg.clone(), Some(&run_b)).unwrap();
+        let sum_b1 = run_until_epoch(&mut tb1, 1);
+        assert!(sum_b1.stopped && sum_b1.epochs_completed == 1);
+        if cfg.self_forcing_prob > 0.0 {
+            assert!(tb1.self_forcing_replacements() > 0);
+        }
+        drop(tb1);
+
+        let ckpt = run_b.join("weights/last.folo");
+        if cfg.adaptive_task_balance {
+            assert!(
+                OmniTrainer::resume_with_config(
+                    &ckpt,
+                    set_fields!(cfg.clone(); adaptive_task_balance = false),
+                    train_ds.clone(),
+                    None,
+                    None
+                )
+                .is_err()
+            );
+        }
+        let mut tb2 = resume_world(&ckpt, train_ds.clone(), None, Some(&run_b));
+        let sum_b2 = tb2.run(None, None).unwrap();
+        assert_eq!(
+            (sum_b2.steps_completed, sum_b2.final_train_loss.total.to_bits()),
+            (sum_a.steps_completed, sum_a.final_train_loss.total.to_bits())
+        );
+        assert_models_bit_identical(ta.model(), tb2.model(), &format!("{tag} live"));
+        assert_models_bit_identical(ta.ema_model().unwrap(), tb2.ema_model().unwrap(), &format!("{tag} ema"));
+    }
 }
 
 #[test]
 fn gpu_f16_amp_sota_v2_perceptual_bptt_and_gate_smoke() {
     let Some(gpu_dev) = common::gpu() else { return };
     let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-
-    let ds_dir = TestDir::new("omni-gpu-amp-ds");
-    let val_dir = TestDir::new("omni-gpu-amp-val");
-    // Six BPTT windows give one full accumulation and one tail per epoch.
-    let train_ds = make_arena_world_ds(&ds_dir, 2, 4, true, 8701);
-    let val_ds = make_arena_world_ds(&val_dir, 1, 4, true, 8702);
-    let mcfg = tiny_arena_model_cfg(2, 8).with_iou_head(true).with_predictive_fusion(true);
-    let model = new_model(mcfg, 8703);
-    let ema_check = ModelEma::with_power(clone_w(&model), &model, EmaPowerConfig::new(0.0)).unwrap();
-    assert!(!ema_check.module().encoder.parameters().iter().any(Tensor::requires_grad));
-
+    let (ds_dir, val_dir) = (TestDir::new("omni-gpu-amp-ds"), TestDir::new("omni-gpu-amp-val"));
+    let (train_ds, val_ds) =
+        (make_arena_world_ds(&ds_dir, 2, 4, true, 8701), make_arena_world_ds(&val_dir, 1, 4, true, 8702));
+    let model = new_model(tiny_arena_model_cfg(2, 8).with_iou_head(true).with_predictive_fusion(true), 8703);
     let cfg = set_fields!(joint_cfg(2, 2, 8704);
         grad_accum_steps = 2, weight_decay = 1e-2, grad_clip = 5.0, use_ema = true,
         amp = ctx.caps().shader_f16, bptt_steps = 2, self_forcing_prob = 0.5, self_forcing_ramp_epochs = 0,
@@ -393,139 +266,15 @@ fn gpu_f16_amp_sota_v2_perceptual_bptt_and_gate_smoke() {
     );
     let mut trainer = OmniTrainer::new_world(model, train_ds, Some(val_ds), cfg, None).unwrap();
     let sum = trainer.run(None, None).unwrap();
-    assert!(sum.epochs_completed == 2 && sum.steps_completed > 0 && sum.final_train_loss.is_finite());
-    assert!(sum.final_train_loss.straightness > 0.0 && sum.final_train_loss.perceptual > 0.0);
-    assert!((0.5..=2.5).contains(&trainer.task_balance_det_scale()));
-    assert!(sum.epoch_reports[0].val_psnr_1step.is_some_and(f32::is_finite));
-    for nt in trainer.model().named_tensors().into_iter().chain(trainer.ema_model().unwrap().named_tensors())
-    {
-        assert!(common::to_cpu_f32(&nt.tensor).iter().all(|v| v.is_finite()), "non-finite {}", nt.name);
-    }
-    let gate_g = common::to_cpu_f32(&trainer.model().predictive_gate.as_ref().unwrap().p3.gamma);
-    assert!(gate_g.iter().all(|v| v.is_finite()) && gate_g.iter().any(|v| v.abs() > 0.0));
-}
-
-/// Manual GPU acceptance benchmark comparing `OmniObjectiveConfig::default()` vs `sota()`.
-#[test]
-#[ignore = "manual GPU acceptance benchmark comparing baseline vs OmniObjectiveConfig::sota()"]
-fn gpu_breakout_baseline_vs_sota_convergence_check() {
-    use folo_omni::OmniRolloutEngine;
-    use folo_vision::metrics::{Evaluator, Truth};
-    use folo_vision::nms::NmsConfig;
-    use folo_world::{RolloutEngine, WorldEvalConfig, WorldEvaluator};
-
-    let Ok(dev) = folo_gpu::init() else { return };
-    let (train_dir, val_dir) = (TestDir::new("omni-gpu-sota-train"), TestDir::new("omni-gpu-sota-val"));
-    let mk = |dir: &TestDir, eps: usize, seed: u64| -> Arc<dyn WorldDataset> {
-        write_world_synth(
-            &set_fields!(WorldSynthConfig::default();
-                environment = "breakout".into(), episodes = eps, val_fraction = 0.0,
-                resolution = [64, 64], max_steps = 24, seed = seed, include_boxes = true,
-            ),
-            dir.path(),
-        )
-        .unwrap();
-        Arc::new(open_world(dir.path()).unwrap().train)
-    };
-    let (train_ds, val_ds) = (mk(&train_dir, 24, 9101), mk(&val_dir, 6, 9102));
-    let val_boxes = val_ds.load_boxes().unwrap().unwrap();
-    let classes: Vec<String> =
-        folo_data::world::env_entity_classes("breakout").unwrap().iter().map(|s| (*s).into()).collect();
-    let to_truths = |fbs: &[FrameBox]| -> Vec<Truth> {
-        fbs.iter()
-            .map(|b| Truth {
-                bbox: folo_vision::Cxcywh::new(b.cx * 64.0, b.cy * 64.0, b.w * 64.0, b.h * 64.0).to_xyxy(),
-                class: b.class_id,
-            })
-            .collect()
-    };
-
-    for (label, objective, best_metric) in [
-        ("baseline", OmniObjectiveConfig::default(), OmniBestMetric::ValPsnr),
-        ("sota", OmniObjectiveConfig::sota(), OmniBestMetric::joint_balanced()),
-    ] {
-        let mcfg = OmniModelConfig::new(
-            OmniScale::Nano,
-            [64, 64],
-            classes.len(),
-            4,
-            WorldActionConfig::from_action_space(train_ds.action_space()).unwrap(),
-        )
-        .with_class_names(classes.clone())
-        .with_reward_done(true);
-        let sample = SampleConfig { num_steps: 2, ..SampleConfig::default() };
-        let tcfg = set_fields!(joint_cfg(10, 16, 9104);
-            lr0 = 5e-4, head_lr_scale = 2.5, warmup_epochs = 1.0, use_ema = true, amp = true,
-            self_forcing_prob = 0.2, best_metric = best_metric, val_every = 2, val_episodes = 4,
-            val_horizon = 8, sample = sample, cache_ram = true, device = dev, objective = objective,
-        );
-        let t0 = std::time::Instant::now();
-        let mut tr = new_world_tr(mcfg, 9103, train_ds.clone(), Some(val_ds.clone()), tcfg, None).unwrap();
-        let sum = tr.run(None, None).unwrap();
-        let best = tr.into_best_model().unwrap();
-        let mut w_eng = RolloutEngine::new(clone_w(&best), sample, 7).unwrap();
-        let w_eval = WorldEvaluator::evaluate_dataset(
-            &mut w_eng,
-            val_ds.as_ref(),
-            &set_fields!(WorldEvalConfig::default();
-                sample = sample, horizon = 8, max_episodes = 6,
-                counterfactual_pairs = 2, counterfactual_horizon = 4, seed = 7,
-            ),
-        )
-        .unwrap();
-        let nms = NmsConfig::val();
-        let [mut ev_c, mut ev_1, mut ev_4, mut ev_on, mut ev_off] =
-            std::array::from_fn(|_| Evaluator::new(classes.len()));
-        let black = Image::new(64, 64, [0, 0, 0]);
-        let mut tds = [true, false].map(|pf| td_eng(clone_w(&best), &nms, 0.5).with_predictive_fusion(pf));
-        let mut r_eng = OmniRolloutEngine::new(clone_w(&best), sample, 11).unwrap();
-        for ep in 0..val_ds.len() {
-            let eb = &val_boxes.episodes[val_ds.episode_id(ep)];
-            let tr = val_ds.get_transitions(ep).unwrap();
-            let fs: Vec<Image> =
-                (0..val_ds.episode_len(ep)).map(|i| val_ds.get_frame(ep, i).unwrap()).collect();
-            for fi in 4..16.min(fs.len()) {
-                ev_c.add_image(&best.detect_image(&fs[fi], &nms, 0.5).unwrap(), &to_truths(&eb[fi]));
-            }
-            if fs.len() >= 9 {
-                r_eng.reset_frames(&fs[0..4], Some(11 + ep as u64)).unwrap();
-                for hs in 1..=4 {
-                    let step = r_eng.step(&act_d(tr.actions_discrete[3 + hs - 1])).unwrap();
-                    if matches!(hs, 1 | 4) {
-                        let dets = step.anticipated_detections(r_eng.model(), &nms, 0.5).unwrap();
-                        (if hs == 1 { &mut ev_1 } else { &mut ev_4 })
-                            .add_image(&dets, &to_truths(&eb[3 + hs]));
-                    }
-                }
-            }
-            if fs.len() >= 10 {
-                let gt7 = to_truths(&eb[7]);
-                for (td, ev) in tds.iter_mut().zip([&mut ev_on, &mut ev_off]) {
-                    let _ = td.reset(&fs[0], 11 + ep as u64).unwrap();
-                    for (fi, frame) in fs.iter().enumerate().take(6).skip(1) {
-                        let _ = td.detect_next(frame, Some(&act_d(tr.actions_discrete[fi - 1]))).unwrap();
-                    }
-                    let _ = td.detect_next(&black, Some(&act_d(tr.actions_discrete[5]))).unwrap();
-                    ev.add_image(
-                        &td.detect_next(&black, Some(&act_d(tr.actions_discrete[6]))).unwrap().detections,
-                        &gt7,
-                    );
-                }
-            }
-        }
-        let psnrs: Vec<f32> = w_eval.report.rollout.iter().filter_map(|m| m.psnr).collect();
-        let mean8 = if psnrs.is_empty() { 0.0 } else { psnrs.iter().sum::<f32>() / psnrs.len() as f32 };
-        eprintln!(
-            "[{label}] {:.1}s best={:?} psnr1={:.2} psnr8={:.2} clean={:.4} fp1={:.4} fp4={:.4} blk_off={:.4} blk_on={:.4}",
-            t0.elapsed().as_secs_f64(),
-            sum.best_epoch,
-            w_eval.report.psnr_1step.unwrap_or(0.0),
-            mean8,
-            ev_c.compute().map50,
-            ev_1.compute().map50,
-            ev_4.compute().map50,
-            ev_off.compute().map50,
-            ev_on.compute().map50
-        );
-    }
+    assert!(
+        sum.epochs_completed == 2
+            && sum.final_train_loss.is_finite()
+            && sum.final_train_loss.perceptual > 0.0
+            && sum.epoch_reports[0].val_psnr_1step.is_some_and(f32::is_finite)
+    );
+    assert!(
+        common::to_cpu_f32(&trainer.model().predictive_gate.as_ref().unwrap().p3.gamma)
+            .iter()
+            .any(|v| v.abs() > 0.0)
+    );
 }

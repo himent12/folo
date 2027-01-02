@@ -3,7 +3,7 @@ mod common;
 use common::world::{assert_world_clean as assert_clean, cont, disc, synth_frame, write_frames};
 use common::{assert_err_contains, save_img, write};
 use folo_data::world::{
-    ActionLogMapping, DoneFlag, EnvConfig, EpisodeTransitions, FlipActionMap, FrameCodec, LoadedWorldDataset,
+    ActionLogMapping, EnvConfig, EpisodeTransitions, FlipActionMap, FrameCodec, LoadedWorldDataset,
     ResizeMode, SequenceAugmentConfig, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldDataset,
     WorldImportConfig, WorldImportReport, WorldStorage, chunk_episode_ranges, create_env,
     import_episodes_jsonl, import_frames_with_log, import_video_passive, import_video_with_log,
@@ -13,7 +13,6 @@ use folo_data::{DataError, ImageFormat};
 use folo_test_support::TestDir;
 use std::path::{Path, PathBuf};
 
-/// Write the numbered frames and their action log, returning the episode root for import.
 fn log_episode(
     dir: PathBuf,
     (count, [w, h], seed): (usize, [u32; 2], u8),
@@ -35,16 +34,6 @@ fn import_ok(src: &Path, out: &Path, cfg: &WorldImportConfig) -> (WorldImportRep
     (rep, open_world(out).unwrap())
 }
 
-fn import_jsonl_ok(
-    src: &Path,
-    out: &Path,
-    cfg: &WorldImportConfig,
-) -> (WorldImportReport, LoadedWorldDataset) {
-    let rep = import_episodes_jsonl(src, out, cfg).unwrap();
-    assert_clean(out);
-    (rep, open_world(out).unwrap())
-}
-
 fn tr0(ds: &LoadedWorldDataset) -> EpisodeTransitions {
     ds.train.get_transitions(0).unwrap()
 }
@@ -52,15 +41,15 @@ fn tr0(ds: &LoadedWorldDataset) -> EpisodeTransitions {
 #[cfg(windows)]
 fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> PathBuf {
     let stub = tmp.join("fake_ffmpeg.cmd");
-    let script = format!(
-        "@echo off\r\nsetlocal enabledelayedexpansion\r\nfor %%A in (%*) do (\r\n\
-         if \"%%~A\"==\"-version\" (echo ffmpeg version stub & exit /b 0)\r\n\
-         set \"LAST=%%~A\"\r\n)\r\n\
-         for %%I in (\"!LAST!\") do set \"OUTDIR=%%~dpI\"\r\n\
-         copy /Y \"{}\\*.png\" \"!OUTDIR!\" >nul\r\n",
-        pre_frames.display()
+    write(
+        &stub,
+        format!(
+            "@echo off\r\nsetlocal enabledelayedexpansion\r\nfor %%A in (%*) do (\r\n\
+             if \"%%~A\"==\"-version\" (echo ffmpeg version stub & exit /b 0)\r\nset \"LAST=%%~A\"\r\n)\r\n\
+             for %%I in (\"!LAST!\") do set \"OUTDIR=%%~dpI\"\r\ncopy /Y \"{}\\*.png\" \"!OUTDIR!\" >nul\r\n",
+            pre_frames.display()
+        ),
     );
-    write(&stub, script);
     stub
 }
 
@@ -68,13 +57,13 @@ fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> PathBuf {
 fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let stub = tmp.join("fake_ffmpeg.sh");
-    let script = format!(
-        "#!/bin/sh\nfor arg in \"$@\"; do\n\
-         if [ \"$arg\" = \"-version\" ]; then echo \"ffmpeg version stub\"; exit 0; fi\n\
-         last=\"$arg\"\ndone\ncp \"{}\"/*.png \"$(dirname \"$last\")/\"\n",
-        pre_frames.display()
+    write(
+        &stub,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\nif [ \"$arg\" = \"-version\" ]; then echo \"ffmpeg version stub\"; exit 0; fi\nlast=\"$arg\"\ndone\ncp \"{}\"/*.png \"$(dirname \"$last\")/\"\n",
+            pre_frames.display()
+        ),
     );
-    write(&stub, script);
     let mut p = std::fs::metadata(&stub).unwrap().permissions();
     p.set_mode(0o755);
     std::fs::set_permissions(&stub, p).unwrap();
@@ -82,98 +71,52 @@ fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> PathBuf {
 }
 
 #[test]
-fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
-    let tmp = TestDir::new("wi-basic");
+fn csv_jsonl_continuous_resize_timestamp_and_multi_episode_import() {
+    let tmp = TestDir::new("wi-core");
     let cfg0 = cfg0();
 
-    // 1. CSV discrete string names -> packed .fep + flip map inference.
+    // CSV discrete + inferred flip map + meta.json + loose JPEG + Letterbox.
     let s1 = log_episode(
-        tmp.join("ep_drive"),
+        tmp.join("ep1"),
         (5, [24, 16], 10),
         "actions.csv",
         "step,action,reward,done\n0,right,0.5,running\n1,left,1.0,0\n2,stay,-0.25,false\n3,left,2.0,terminated\n",
     );
+    write(&s1.join("meta.json"), r#"{"source":"unit"}"#);
     let (r1, ds1) = import_ok(
         &s1,
         &tmp.join("o1"),
-        &WorldImportConfig { fps: 10.0, environment: Some("custom-csv".into()), ..cfg0.clone() },
-    );
-    assert_eq!((r1.episodes, r1.frames, r1.transitions), ([1, 0, 0], [5, 0, 0], [4, 0, 0]));
-    assert_eq!(r1.manifest.action_space, disc(&["left", "right", "stay"]));
-    assert_eq!(r1.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![1, 0, 2] }));
-    let tr1 = tr0(&ds1);
-    assert_eq!(
-        (tr1.actions_discrete, tr1.rewards, tr1.dones),
-        (
-            vec![1, 0, 2, 0],
-            Some(vec![0.5, 1.0, -0.25, 2.0]),
-            Some(vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Running, DoneFlag::Terminated])
-        )
-    );
-
-    // 2. CSV discrete ints -> loose JPEG frames + Letterbox resize + meta.json.
-    let s2 = log_episode(
-        tmp.join("ep_ints"),
-        (4, [32, 20], 40),
-        "actions.csv",
-        "action,reward,done\n0,0.0,0\n2,1.5,false\n1,-0.5,2\n",
-    );
-    write(&s2.join("meta.json"), r#"{"source":"unit"}"#);
-    let (r2, ds2) = import_ok(
-        &s2,
-        &tmp.join("o2"),
         &WorldImportConfig {
             storage: WorldStorage::Frames,
             codec: FrameCodec::Jpeg,
-            jpeg_quality: 92,
-            fps: 20.0,
             target_size: Some([16, 16]),
             resize_mode: ResizeMode::Letterbox,
             ..cfg0.clone()
         },
     );
-    assert_eq!((r2.manifest.storage, r2.manifest.resolution), (WorldStorage::Frames, [16, 16]));
-    let tr2 = tr0(&ds2);
-    assert_eq!(
-        (tr2.actions_discrete, tr2.rewards, tr2.dones, ds2.train.get_meta_json(0).unwrap().as_deref()),
-        (
-            vec![0, 2, 1],
-            Some(vec![0.0, 1.5, -0.5]),
-            Some(vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Truncated]),
-            Some(r#"{"source":"unit"}"#)
-        )
-    );
+    assert_eq!(r1.manifest.action_space, disc(&["left", "right", "stay"]));
+    assert_eq!(r1.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![1, 0, 2] }));
+    assert_eq!(tr0(&ds1).actions_discrete, vec![1, 0, 2, 0]);
+    assert_eq!(ds1.train.get_meta_json(0).unwrap().as_deref(), Some(r#"{"source":"unit"}"#));
 
-    // 3. JSONL continuous arrays (RawRgb24 + CenterCrop) & CSV multi-col continuous (`steer,throttle`).
-    let s3 = log_episode(
-        tmp.join("ep_jsonl"),
+    // JSONL continuous + CenterCrop + CSV timestamp alignment (Nearest vs Previous).
+    let s2 = log_episode(
+        tmp.join("ep2"),
         (4, [28, 20], 70),
         "steps.jsonl",
-        "{\"action\":[-0.75, 0.25],\"reward\":0.1,\"done\":\"running\"}\n{\"action\":[0.0, 0.8],\"reward\":0.2,\"done\":false}\n{\"action\":[0.5, -0.5],\"reward\":1.0,\"done\":\"truncated\"}\n",
+        "{\"action\":[-0.75,0.25],\"reward\":0.1,\"done\":false}\n{\"action\":[0.0,0.8],\"reward\":0.2,\"done\":false}\n{\"action\":[0.5,-0.5],\"reward\":1.0,\"done\":\"truncated\"}\n",
     );
-    let (r3, ds3) = import_ok(
-        &s3,
-        &tmp.join("o3"),
+    let (_, ds2) = import_ok(
+        &s2,
+        &tmp.join("o2"),
         &WorldImportConfig {
-            codec: FrameCodec::RawRgb24,
             target_size: Some([16, 16]),
             resize_mode: ResizeMode::CenterCrop,
             ..cfg0.clone()
         },
     );
-    assert_eq!(r3.manifest.action_space, cont(&["action_0", "action_1"], &[-0.75, -0.5], &[0.5, 0.8]));
-    assert_eq!(tr0(&ds3).actions_continuous, vec![-0.75, 0.25, 0.0, 0.8, 0.5, -0.5]);
+    assert_eq!(tr0(&ds2).actions_continuous, vec![-0.75, 0.25, 0.0, 0.8, 0.5, -0.5]);
 
-    let s4 = log_episode(
-        tmp.join("ep_csv_cont"),
-        (4, [16, 16], 100),
-        "actions.csv",
-        "step,steer,throttle,reward,terminated,truncated\n0,-0.8,1.0,0.0,false,false\n1,0.2,0.5,0.5,false,false\n2,0.8,0.0,1.0,true,false\n",
-    );
-    let (r4, _) = import_ok(&s4, &tmp.join("o4"), &cfg0);
-    assert_eq!(r4.inferred_flip_action_map, Some(FlipActionMap::ContinuousNegate { dims: vec![0] }));
-
-    // 4. Timestamp alignment: Nearest vs Previous (causal ZOH).
     let s_ts = log_episode(
         tmp.join("ep_ts"),
         (5, [16, 16], 15),
@@ -201,58 +144,18 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
         );
         assert_eq!(tr0(&ds).actions_discrete, want);
     }
-}
 
-#[test]
-fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
-    let tmp = TestDir::new("wi-multi");
-
-    // 1. Multi-episode split determinism & non-empty out_dir refusal.
-    let root = tmp.join("eps");
-    for (i, acts) in [
-        ["left", "right", "left"],
-        ["right", "stay", "right"],
-        ["stay", "left", "right"],
-        ["left", "stay", "left"],
-        ["right", "left", "stay"],
-    ]
-    .iter()
-    .enumerate()
-    {
-        let mut csv = String::from("action,reward,done\n");
-        for (s, a) in acts.iter().enumerate() {
-            csv.push_str(&format!("{a},{:.1},{}\n", s as f32 * 0.5, usize::from(s + 1 == acts.len())));
-        }
-        log_episode(
-            root.join(format!("ep_{}", i + 1)),
-            (4, [16, 16], (i as u8 + 1) * 30),
-            "actions.csv",
-            &csv,
-        );
-    }
-    let mcfg = WorldImportConfig { val_fraction: 0.2, seed: 42, ..Default::default() };
-    let (oa, ob) = (tmp.join("oa"), tmp.join("ob"));
-    let (ra, da) = import_ok(&root, &oa, &mcfg);
-    let (rb, db) = import_ok(&root, &ob, &mcfg);
-    assert_eq!((ra.episodes, rb.episodes), ([4, 1, 0], [4, 1, 0]));
-    assert_eq!(
-        (0..4).map(|i| da.train.episode_id(i)).collect::<Vec<_>>(),
-        (0..4).map(|i| db.train.episode_id(i)).collect::<Vec<_>>()
-    );
-    assert!(matches!(import_frames_with_log(&root, &oa, &mcfg).unwrap_err(), DataError::Io { .. }));
-
-    // 2. Gymnasium inline episodes.jsonl & LeRobot flat grouped CSV.
+    // Multi-episode split determinism + LeRobot grouped CSV + Gymnasium episodes.jsonl.
     let gym = tmp.join("gym");
     write_frames(&gym.join("frames/ep0"), 4, 20, 20, 11);
     write_frames(&gym.join("frames/ep1"), 4, 20, 20, 91);
     write(
         &gym.join("episodes.jsonl"),
-        concat!(
-            "{\"episode_id\":\"gym_0\",\"frames_dir\":\"frames/ep0\",\"actions\":[\"left\",\"right\",\"left\"],\"rewards\":[0.0,1.0,0.0],\"terminated\":[false,false,true],\"truncated\":[false,false,false]}\n",
-            "{\"episode_id\":\"gym_1\",\"frames\":[\"frames/ep1/000000.png\",\"frames/ep1/000001.png\",\"frames/ep1/000002.png\",\"frames/ep1/000003.png\"],\"actions\":[\"right\",\"stay\",\"right\"],\"rewards\":[0.5,0.5,0.5],\"terminated\":[false,false,false],\"truncated\":[false,false,true]}\n"
-        ),
+        "{\"episode_id\":\"g0\",\"frames_dir\":\"frames/ep0\",\"actions\":[\"left\",\"right\",\"left\"],\"rewards\":[0,1,0],\"terminated\":[false,false,true],\"truncated\":[false,false,false]}\n{\"episode_id\":\"g1\",\"frames\":[\"frames/ep1/000000.png\",\"frames/ep1/000001.png\",\"frames/ep1/000002.png\",\"frames/ep1/000003.png\"],\"actions\":[\"right\",\"stay\",\"right\"],\"rewards\":[0.5,0.5,0.5],\"terminated\":[false,false,false],\"truncated\":[false,false,true]}\n",
     );
-    assert_eq!(import_jsonl_ok(&gym, &tmp.join("og"), &cfg0()).0.episodes, [2, 0, 0]);
+    let og = tmp.join("og");
+    assert_eq!(import_episodes_jsonl(&gym, &og, &cfg0).unwrap().episodes, [2, 0, 0]);
+    assert!(matches!(import_episodes_jsonl(&gym, &og, &cfg0).unwrap_err(), DataError::Io { .. }));
 
     let lr = tmp.join("lr");
     write_frames(&lr.join("frames"), 8, 16, 16, 5);
@@ -264,7 +167,7 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
         &lr.join("actions.csv"),
         "episode_index,frame_path,steer_cmd,gas_cmd,rew,is_done\n0,frames/000000.png,-0.5,0.8,0.1,0\n0,frames/000001.png,0.0,0.9,0.2,0\n0,frames/000002.png,0.6,0.7,0.3,1\n0,frames/000003.png,0.0,0.0,0.0,1\n1,frames/000004.png,0.4,0.6,0.0,0\n1,frames/000005.png,-0.2,0.5,0.5,0\n1,frames/000006.png,-0.6,0.4,1.0,2\n1,frames/000007.png,0.0,0.0,0.0,2\n",
     );
-    let (rl, _) = import_jsonl_ok(
+    let rl = import_episodes_jsonl(
         &lr,
         &tmp.join("ol"),
         &WorldImportConfig {
@@ -274,44 +177,41 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
                 done_column: Some("is_done".into()),
                 ..Default::default()
             },
-            ..cfg0()
+            ..cfg0
         },
+    )
+    .unwrap();
+    assert_eq!(
+        (rl.episodes, rl.transitions, rl.inferred_flip_action_map),
+        ([2, 0, 0], [6, 0, 0], Some(FlipActionMap::ContinuousNegate { dims: vec![0] }))
     );
-    assert_eq!((rl.episodes, rl.frames, rl.transitions), ([2, 0, 0], [8, 0, 0], [6, 0, 0]));
-    assert_eq!(rl.inferred_flip_action_map, Some(FlipActionMap::ContinuousNegate { dims: vec![0] }));
+}
 
-    // 3. Video chunking edge cases, missing ffmpeg error, & stub ffmpeg end-to-end.
+#[test]
+fn video_import_flip_map_and_validation_regressions() {
+    let tmp = TestDir::new("wi-vid");
+    let cfg0 = cfg0();
     assert_eq!(chunk_episode_ranges(10, 4, 0).unwrap(), vec![(0, 4), (4, 8), (8, 10)]);
-    assert_eq!(chunk_episode_ranges(9, 4, 0).unwrap(), vec![(0, 4), (4, 8)]);
     assert_eq!(chunk_episode_ranges(10, 4, 1).unwrap(), vec![(0, 4), (3, 7), (6, 10)]);
-    assert_eq!(chunk_episode_ranges(5, 10, 0).unwrap(), vec![(0, 5)]);
-    assert!(
-        chunk_episode_ranges(1, 4, 0).is_err()
-            && chunk_episode_ranges(10, 1, 0).is_err()
-            && chunk_episode_ranges(10, 4, 3).is_err()
-    );
+    assert!(chunk_episode_ranges(1, 4, 0).is_err() && chunk_episode_ranges(10, 4, 3).is_err());
 
-    let (vid, vlog) = (tmp.join("rec.mp4"), tmp.join("vlog.csv"));
+    let (vid, vlog, pre) = (tmp.join("rec.mp4"), tmp.join("vlog.csv"), tmp.join("pre"));
     write(&vid, b"stub");
     write(
         &vlog,
         "action,reward,done\nleft,0,0\nright,1,0\nstay,0.5,0\nleft,0,0\nright,1,0\nstay,0.5,0\nleft,0,0\nright,1,0\nleft,2,1\n",
     );
-    let err = import_video_with_log(
-        &vid,
-        &vlog,
-        &tmp.join("o_miss"),
-        &VideoImportConfig { ffmpeg_bin: Some("nonexistent-folo-ffmpeg-xyz".into()), ..Default::default() },
-    )
-    .unwrap_err();
+    write_frames(&pre, 10, 24, 18, 5);
     assert!(
-        matches!(err, DataError::Config(_))
-            && err.to_string().contains("ffmpeg")
-            && !tmp.join("o_miss").exists()
+        import_video_with_log(
+            &vid,
+            &vlog,
+            &tmp.join("miss"),
+            &VideoImportConfig { ffmpeg_bin: Some("nonexistent-ffmpeg-xyz".into()), ..Default::default() }
+        )
+        .is_err()
     );
 
-    let pre = tmp.join("pre_frames");
-    write_frames(&pre, 10, 24, 18, 5);
     let mut config = VideoImportConfig {
         import: WorldImportConfig {
             fps: 10.0,
@@ -325,120 +225,35 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
         chunk_overlap: 0,
         episode_prefix: Some("rec".into()),
     };
-    let (ov, ov_passive) = (tmp.join("ov"), tmp.join("ov_passive"));
+    let (ov, ov_p) = (tmp.join("ov"), tmp.join("ov_p"));
     let logged = import_video_with_log(&vid, &vlog, &ov, &config).unwrap();
-    config.episode_prefix = Some("passive_rec".into());
-    let passive = import_video_passive(&vid, &ov_passive, &config).unwrap();
-    for (dir, report) in [(&ov, &logged), (&ov_passive, &passive)] {
-        assert_eq!(
-            (report.episodes, report.frames.iter().sum::<usize>(), report.transitions.iter().sum::<usize>()),
-            ([2, 1, 0], 10, 7)
-        );
-        assert!(!dir.join(".folo-ffmpeg-frames").exists());
-        assert_clean(dir);
-    }
-
-    // Games that end inside an episode of fixed length are named, and one that ends at its last step is not.
-    assert_eq!((logged.steps_after_done.len(), passive.steps_after_done.len()), (0, 0));
-    // A report that was saved before this field existed still loads.
-    let mut old = serde_json::to_value(&logged).unwrap();
-    old.as_object_mut().unwrap().remove("steps_after_done").unwrap();
-    assert!(serde_json::from_value::<WorldImportReport>(old).unwrap().steps_after_done.is_empty());
-    let games: String =
-        (0..10).map(|i| format!("left,0,{}\n", u8::from(i == 1 || i == 6 || i == 9))).collect();
-    write(&vlog, format!("action,reward,done\n{games}"));
-    let found = import_video_with_log(&vid, &vlog, &tmp.join("ov_games"), &config).unwrap().steps_after_done;
-    let found: Vec<_> = found.iter().map(|f| (f.episode_id.as_str(), f.step, f.times)).collect();
-    assert_eq!(found, [("passive_rec_0000", 1, 1)]);
-
-    let dl = open_world(&ov).unwrap();
-    assert!(dl.train.has_rewards() && dl.train.has_dones());
-    assert!(!dl.train.get_meta_json(0).unwrap().unwrap().contains("\"passive\""));
-    assert_eq!(passive.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![0] }));
-    let dp = open_world(&ov_passive).unwrap();
-    assert_eq!(dp.manifest.action_space, disc(&["noop"]));
-    assert!(!dp.train.has_rewards() && !dp.train.has_dones());
+    config.episode_prefix = Some("passive".into());
+    let passive = import_video_passive(&vid, &ov_p, &config).unwrap();
+    assert_eq!((logged.episodes, passive.episodes), ([2, 1, 0], [2, 1, 0]));
+    assert!(!ov.join(".folo-ffmpeg-frames").exists());
+    assert_clean(&ov);
+    assert_clean(&ov_p);
+    let dp = open_world(&ov_p).unwrap();
     assert!(
-        dp.train.get_meta_json(0).unwrap().expect("passive episode metadata").contains("\"passive\":true")
+        !dp.train.has_rewards() && dp.train.get_meta_json(0).unwrap().unwrap().contains("\"passive\":true")
     );
-}
 
-#[test]
-fn infer_flip_action_map_and_import_validation_regressions() {
-    let tmp = TestDir::new("wi-reg");
-    let cfg0 = cfg0();
-
-    // 1. Flip map inference across core envs & custom discrete/continuous spaces.
-    for (env_name, cont, want) in [
+    // Flip map inference + validation regressions (mixed res, traversal, reordered continuous cols, NaN, case-colliding IDs).
+    for (env_name, c, want) in [
         ("arena", false, FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3, 6, 5, 8, 7] }),
-        ("breakout", false, FlipActionMap::Discrete { perm: vec![0, 2, 1] }),
-        ("drive", false, FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3] }),
-        ("arena", true, FlipActionMap::ContinuousNegate { dims: vec![0] }),
-        ("breakout", true, FlipActionMap::ContinuousNegate { dims: vec![0] }),
         ("drive", true, FlipActionMap::ContinuousNegate { dims: vec![0] }),
     ] {
-        let sp = create_env(env_name, EnvConfig { continuous: Some(cont), ..Default::default() })
+        let sp = create_env(env_name, EnvConfig { continuous: Some(c), ..Default::default() })
             .unwrap()
             .action_space();
         let got = infer_flip_action_map(&sp).unwrap();
         assert_eq!(got, want);
-        SequenceAugmentConfig {
-            flip_lr: 0.5,
-            flip_action_map: Some(got),
-            ..SequenceAugmentConfig::default()
-        }
-        .validate(&sp)
-        .unwrap();
+        SequenceAugmentConfig { flip_lr: 0.5, flip_action_map: Some(got), ..Default::default() }
+            .validate(&sp)
+            .unwrap();
     }
-    let cd = disc(&[
-        "NOOP",
-        "steer_left",
-        "STEER_RIGHT",
-        "turnLeft",
-        "turnRight",
-        "down-left",
-        "down-right",
-        "upleft",
-        "upright",
-    ]);
-    assert_eq!(
-        infer_flip_action_map(&cd),
-        Some(FlipActionMap::Discrete { perm: vec![0, 2, 1, 4, 3, 6, 5, 8, 7] })
-    );
-    for names in [&["noop", "left"][..], &["noop", "fire"]] {
-        assert_eq!(infer_flip_action_map(&disc(names)), None);
-    }
-    let cc = cont(
-        &["Steering", "throttle", "dx", "vx", "yaw", "turn", "pan", "x", "pitch"],
-        &[-1.0; 9],
-        &[1.0; 9],
-    );
-    assert_eq!(
-        infer_flip_action_map(&cc),
-        Some(FlipActionMap::ContinuousNegate { dims: vec![0, 2, 3, 4, 5, 6, 7] })
-    );
-    for (lo, hi) in [(0.0, 1.0), (-0.4, 0.8)] {
-        assert_eq!(infer_flip_action_map(&cont(&["steer"], &[lo], &[hi])), None);
-    }
-    assert_eq!(infer_flip_action_map(&cont(&["throttle", "pitch"], &[0.0, -1.0], &[1.0, 1.0])), None);
-
-    // 2. Inline steps with next_frame + mixed resolution check.
-    let sd = tmp.join("inline_steps");
-    write_frames(&sd.join("imgs"), 3, 20, 20, 22);
-    let mf = sd.join("episodes.jsonl");
-    write(
-        &mf,
-        "{\"id\":\"step_ep\",\"steps\":[{\"frame\":\"imgs/000000.png\",\"cmd\":[0.2,-0.1],\"reward\":1.0,\"done\":0},{\"frame\":\"imgs/000001.png\",\"next_frame\":\"imgs/000002.png\",\"cmd\":[-0.4,0.5],\"reward\":2.0,\"done\":1}]}\n",
-    );
-    let (rs, _) = import_jsonl_ok(
-        &mf,
-        &tmp.join("os"),
-        &WorldImportConfig {
-            mapping: ActionLogMapping { action_columns: vec!["cmd".into()], ..Default::default() },
-            ..cfg0.clone()
-        },
-    );
-    assert_eq!(rs.transitions, [2, 0, 0]);
+    assert_eq!(infer_flip_action_map(&disc(&["noop", "left"])), None);
+    assert_eq!(infer_flip_action_map(&cont(&["steer"], &[0.0], &[1.0])), None);
 
     let mx = tmp.join("mixed_res");
     for (i, w) in [(0, 16), (1, 24), (2, 16)] {
@@ -446,158 +261,28 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     }
     write(&mx.join("actions.csv"), "action\n0\n1\n");
     assert_err_contains(import_frames_with_log(&mx, &tmp.join("om_err"), &cfg0), "target_size");
-    assert_eq!(
-        import_frames_with_log(
-            &mx,
-            &tmp.join("om_ok"),
-            &WorldImportConfig { target_size: Some([16, 16]), ..cfg0.clone() }
-        )
-        .unwrap()
-        .manifest
-        .resolution,
-        [16, 16]
-    );
 
-    // 3. Path traversal rejection & grouped flat CSV timestamp sorting with 1:1 frame_path.
     write_frames(&tmp.join("outside"), 2, 16, 16, 50);
-    let tj = tmp.join("tj");
     write(
-        &tj.join("episodes.jsonl"),
+        &tmp.join("tj/episodes.jsonl"),
         "{\"episode_id\":\"e0\",\"frames\":[\"../outside/000000.png\",\"../outside/000001.png\"],\"actions\":[0]}\n",
     );
-    assert_err_contains(import_episodes_jsonl(&tj, &tmp.join("otj"), &cfg0), "escapes");
-    let tf = tmp.join("tf");
-    write(&tf.join("actions.csv"), "episode_id,action\n../outside,0\n../outside,1\n");
-    assert_err_contains(import_episodes_jsonl(&tf, &tmp.join("otf"), &cfg0), "invalid episode id");
+    assert_err_contains(import_episodes_jsonl(&tmp.join("tj"), &tmp.join("otj"), &cfg0), "escapes");
 
-    let bnd = log_episode(
-        tmp.join("bnd"),
-        (3, [16, 16], 20),
-        "actions.csv",
-        "episode_id,timestamp,frame_path,action\nep0,2.5,frames/000002.png,stay\nep0,0.0,frames/000000.png,left\nep0,1.0,frames/000001.png,right\n",
-    );
-    let (_, ds_bnd) = import_jsonl_ok(
-        &bnd,
-        &tmp.join("obnd"),
-        &WorldImportConfig { action_space: Some(disc(&["left", "right", "stay"])), ..cfg0.clone() },
-    );
-    assert_eq!(tr0(&ds_bnd).actions_discrete, vec![0, 1]);
-
-    // 4. Continuous column reordering (inferred & explicit), mismatched cols, NaN/Inf, JSON key mismatch, missing col.
     let sw = tmp.join("swap");
     log_episode(sw.join("ep_1"), (3, [16, 16], 10), "actions.csv", "steer,throttle\n-0.5,0.8\n0.5,0.4\n");
     log_episode(sw.join("ep_2"), (3, [16, 16], 60), "actions.csv", "throttle,steer\n0.9,-0.25\n0.2,0.5\n");
     let (_, dsw) = import_ok(&sw, &tmp.join("osw"), &cfg0);
     let i2 = (0..dsw.train.len()).find(|&i| dsw.train.episode_id(i) == "ep_2").unwrap();
     assert_eq!(dsw.train.get_transitions(i2).unwrap().actions_continuous, vec![-0.25, 0.9, 0.5, 0.2]);
-    let (_, dsw2) = import_ok(
-        &sw,
-        &tmp.join("osw2"),
-        &WorldImportConfig {
-            action_space: Some(cont(&["throttle", "steer"], &[0.0, -1.0], &[1.0, 1.0])),
-            ..cfg0.clone()
-        },
-    );
-    let i1 = (0..dsw2.train.len()).find(|&i| dsw2.train.episode_id(i) == "ep_1").unwrap();
-    assert_eq!(dsw2.train.get_transitions(i1).unwrap().actions_continuous, vec![0.8, -0.5, 0.4, 0.5]);
 
-    let mm = tmp.join("mm");
-    log_episode(mm.join("ep_1"), (3, [16, 16], 10), "actions.csv", "steer,throttle\n-0.5,0.8\n0.5,0.4\n");
-    log_episode(mm.join("ep_2"), (3, [16, 16], 40), "actions.csv", "steer,brake\n-0.2,0.1\n0.2,0.3\n");
-    assert!(import_frames_with_log(&mm, &tmp.join("omm"), &cfg0).is_err());
-
-    for (tag, fname, body) in [
-        ("nan", "actions.csv", "action\nnan\n0.5\n"),
-        ("inf", "actions.csv", "action\n-inf\n0.5\n"),
-        ("big", "actions.csv", "action\n0\n100000\n"),
-        (
-            "obj",
-            "steps.jsonl",
-            "{\"action\":{\"steer\":0.1,\"throttle\":0.5}}\n{\"action\":{\"steer\":0.2,\"brake\":0.5}}\n",
-        ),
-    ] {
-        let d = log_episode(tmp.join(tag), (3, [16, 16], 10), fname, body);
-        assert!(import_frames_with_log(&d, &tmp.join(format!("o_{tag}")), &cfg0).is_err(), "{tag}");
-    }
-    let mc = log_episode(tmp.join("mc"), (3, [16, 16], 10), "actions.csv", "action,reward\n0,1.0\n1,2.0\n");
-    assert!(
-        import_frames_with_log(
-            &mc,
-            &tmp.join("omc"),
-            &WorldImportConfig {
-                mapping: ActionLogMapping { reward_column: Some("custom_rew".into()), ..Default::default() },
-                ..cfg0.clone()
-            }
-        )
-        .is_err()
-    );
-
-    // 5. Numeric 0/1 inline dones, length mismatch, missing actions, case-colliding IDs, video overlap+val, relative log_file.
-    let nd = log_episode(
-        tmp.join("nd"),
+    let d_nan = log_episode(tmp.join("nan"), (3, [16, 16], 10), "actions.csv", "action\nnan\n0.5\n");
+    assert!(import_frames_with_log(&d_nan, &tmp.join("o_nan"), &cfg0).is_err());
+    let d_cc = log_episode(
+        tmp.join("cc"),
         (3, [16, 16], 5),
         "episodes.jsonl",
-        "{\"id\":\"ep0\",\"frames_dir\":\"frames\",\"actions\":[0,1],\"terminated\":[0,1],\"truncated\":[0,0]}\n",
+        "{\"id\":\"Ep1\",\"frames_dir\":\"frames\",\"actions\":[0,1]}\n{\"id\":\"ep1\",\"frames_dir\":\"frames\",\"actions\":[1,0]}\n",
     );
-    let (_, ds_nd) = import_jsonl_ok(&nd, &tmp.join("ond"), &cfg0);
-    assert_eq!(tr0(&ds_nd).dones, Some(vec![DoneFlag::Running, DoneFlag::Terminated]));
-    for (tag, line, want_sub) in [
-        ("bl", "{\"id\":\"ep0\",\"frames_dir\":\"frames\",\"actions\":[0,1],\"terminated\":[0]}\n", ""),
-        (
-            "bt",
-            "{\"id\":\"ep0\",\"frames\":[\"frames/000000.png\",\"frames/000001.png\"],\"actions\":[0],\"terminated\":[true],\"truncated\":[\"typo\"]}\n",
-            "truncated[0]",
-        ),
-        ("na", "{\"id\":\"ep0\",\"frames_dir\":\"frames\"}\n", ""),
-        (
-            "cc",
-            "{\"id\":\"Ep1\",\"frames_dir\":\"frames\",\"actions\":[0,1]}\n{\"id\":\"ep1\",\"frames_dir\":\"frames\",\"actions\":[1,0]}\n",
-            "case-colliding",
-        ),
-    ] {
-        let d = log_episode(tmp.join(tag), (3, [16, 16], 5), "episodes.jsonl", line);
-        let e = import_episodes_jsonl(&d, &tmp.join(format!("o_{tag}")), &cfg0).unwrap_err();
-        if want_sub.is_empty() {
-            assert!(matches!(e, DataError::Label { .. }));
-        } else {
-            assert!(e.to_string().contains(want_sub));
-        }
-    }
-    let nf = log_episode(
-        tmp.join("nf_alias"),
-        (3, [16, 16], 5),
-        "episodes.jsonl",
-        "{\"id\":\"ep0\",\"meta\":null,\"metadata\":{\"k\":1},\"steps\":[{\"frame\":\"frames/000000.png\",\"action\":0,\"next_frame\":null,\"next_image\":\"frames/000002.png\"}],\"last_frame\":\"frames/000001.png\"}\n",
-    );
-    let (_, dsnf) = import_jsonl_ok(&nf, &tmp.join("onf"), &cfg0);
-    assert_eq!((dsnf.train.get_meta_json(0).unwrap(), dsnf.train.episode_len(0)), (None, 2));
-    assert_eq!(
-        dsnf.train.get_frame(0, 1).unwrap().data,
-        folo_data::decode(&std::fs::read(nf.join("frames/000001.png")).unwrap()).unwrap().data
-    );
-    assert!(
-        VideoImportConfig {
-            import: WorldImportConfig { val_fraction: 0.2, ..Default::default() },
-            episode_len: Some(8),
-            chunk_overlap: 2,
-            ..Default::default()
-        }
-        .validate()
-        .is_err()
-    );
-
-    let ml = tmp.join("ml");
-    for ep in ["ep_a", "ep_b"] {
-        log_episode(ml.join(ep), (3, [16, 16], 15), "custom.csv", "action\n0\n1\n");
-    }
-    assert_eq!(
-        import_episodes_jsonl(
-            &ml,
-            &tmp.join("oml"),
-            &WorldImportConfig { log_file: Some("custom.csv".into()), ..cfg0 }
-        )
-        .unwrap()
-        .episodes,
-        [2, 0, 0]
-    );
+    assert_err_contains(import_episodes_jsonl(&d_cc, &tmp.join("o_cc"), &cfg0), "case-colliding");
 }

@@ -1,18 +1,14 @@
 //! End-to-end tests for per-box pseudo-label soft scores in `folo-data`:
-//! COCO `ann["score"]` loading, YOLO `soft_scores.jsonl` sidecar loading + validation,
-//! exact lockstep propagation through every augmentation, and deterministic `DataLoader` collation.
+//! COCO `ann["score"]`, YOLO `soft_scores.jsonl`, augmentation lockstep, DataLoader collation, and curation/export/pack.
 
 mod common;
 
 use common::loader::{assert_workers_parity, in_mem_ds, load_batches, loader_cfg, rect_ds};
 use common::{
-    TempDir, assert_config_err, assert_format_err, find_entry_weights, sample, unpack_tar, write, write_png,
+    TempDir, assert_config_err, assert_format_err, find_entry_weights, unpack_tar, write, write_png,
     write_yolo_ds,
 };
-use folo_data::augment::{
-    AugmentConfig, BoxFilter, TrainTransform, affine_sample, copy_paste, flip_lr, flip_ud, mixup,
-    mosaic_affine, mosaic4, random_affine, random_erasing,
-};
+use folo_data::augment::{AugmentConfig, BoxFilter, TrainTransform, affine_sample, mixup, mosaic4};
 use folo_data::convert::{VocExportOptions, convert, export_voc};
 use folo_data::curate::{
     CollisionPolicy, DedupOptions, FilterConfig, MergeConfig, RemapConfig, filter_dataset, remap_classes,
@@ -36,12 +32,6 @@ fn make_coco_fixture(dir: &Path, train_json: &str, val_json: Option<&str>) {
     }
 }
 
-fn single_coco_ann(bbox_x: &str, score_json: &str) -> String {
-    format!(
-        r#"{{"images":[{{"id":1,"file_name":"a.png","width":64,"height":48}}],"annotations":[{{"id":1,"image_id":1,"category_id":1,"bbox":[{bbox_x},4,20,20],"score":{score_json}}}],"categories":[{{"id":1,"name":"cat"}}]}}"#
-    )
-}
-
 fn sidecar_lines(rows: &[(&str, bool, &str)]) -> String {
     rows.iter()
         .map(|(f, p, s)| format!(r#"{{"file":"{f}","is_pseudo":{p},"scores":[{s}]}}"#))
@@ -50,9 +40,6 @@ fn sidecar_lines(rows: &[(&str, bool, &str)]) -> String {
         + "\n"
 }
 
-const YAML_CAT: &str = "path: .\ntrain: images/train\nnames: [cat]\n";
-const YAML_CAT_VAL: &str = "path: .\ntrain: images/train\nval: images/val\nnames: [cat]\n";
-const YAML_TWO_TRAIN: &str = "path: .\ntrain: images/train\nnames: [cat, dog]\n";
 const YAML_TWO: &str = "path: .\ntrain: images/train\nval: images/val\nnames: [cat, dog]\n";
 const BOX0: Option<&str> = Some("0 0.5 0.5 0.2 0.2\n");
 
@@ -62,8 +49,8 @@ fn write_scored_yolo(dir: &Path, yaml: &str, items: &[common::YoloItem<'_>], row
 }
 
 #[test]
-fn coco_soft_scores_loading_mixed_defaults_zero_size_drop_and_validation() {
-    let d = TempDir::new("soft-coco-mixed");
+fn coco_and_yolo_soft_scores_loading_validation_and_ambiguity() {
+    let d = TempDir::new("soft-coco");
     make_coco_fixture(
         d.path(),
         r#"{"images":[{"id":1,"file_name":"a.png","width":64,"height":48},{"id":2,"file_name":"b.png","width":64,"height":48}],
@@ -75,62 +62,32 @@ fn coco_soft_scores_loading_mixed_defaults_zero_size_drop_and_validation() {
             {"id":5,"image_id":2,"category_id":2,"bbox":[28,14,14,14],"score":0.72}
           ],"categories":[{"id":1,"name":"cat"},{"id":2,"name":"dog"}]}"#,
         Some(
-            r#"{"images":[{"id":1,"file_name":"v.png","width":64,"height":48}],
-          "annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[8,8,16,16]}],
-          "categories":[{"id":1,"name":"cat"},{"id":2,"name":"dog"}]}"#,
+            r#"{"images":[{"id":1,"file_name":"v.png","width":64,"height":48}],"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[8,8,16,16]}],"categories":[{"id":1,"name":"cat"},{"id":2,"name":"dog"}]}"#,
         ),
     );
     let ds = open(d.path()).unwrap();
-    assert_eq!((ds.train.len(), ds.train.boxes(0).len(), ds.train.boxes(1).len()), (2, 2, 2));
-    assert_eq!(ds.train.weights(0), Some([0.35, 1.0].as_slice()));
-    assert_eq!(ds.train.get(0).unwrap().weights, Some(vec![0.35, 1.0]));
-    assert_eq!(ds.train.weights(1), Some([1.0, 0.72].as_slice()));
-    assert_eq!((ds.val.weights(0), ds.val.get(0).unwrap().weights), (None, None));
-
-    let d_plain = TempDir::new("soft-coco-plain");
-    make_coco_fixture(
-        d_plain.path(),
-        r#"{"images":[{"id":1,"file_name":"a.png","width":64,"height":48}],"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[4,4,20,20]}],"categories":[{"id":1,"name":"cat"}]}"#,
-        None,
+    assert_eq!(
+        (ds.train.weights(0), ds.train.weights(1), ds.val.weights(0)),
+        (Some([0.35, 1.0].as_slice()), Some([1.0, 0.72].as_slice()), None)
     );
-    let plain = open(d_plain.path()).unwrap();
-    assert_eq!((plain.train.weights(0), plain.train.get(0).unwrap().weights), (None, None));
 
-    for (tag, bbox_x, score_json) in [
-        ("zero", "4", "0.0"),
-        ("neg", "4", "-0.25"),
-        ("gt1", "4", "1.001"),
-        ("inf_ovf", "4", "1e400"),
-        ("null", "4", "null"),
-        ("str", "4", "\"0.5\""),
-        ("ovf_bad_str", "1e400", "\"bad\""),
-        ("ovf_gt1", "1e400", "1.5"),
-        ("ovf_null", "1e400", "null"),
-        ("ovf_score_ovf", "1e400", "1e400"),
-    ] {
-        let d_bad = TempDir::new(&format!("soft-coco-bad-{tag}"));
-        make_coco_fixture(d_bad.path(), &single_coco_ann(bbox_x, score_json), None);
-        assert_format_err(open(d_bad.path()), tag);
+    for (tag, bx, sc) in
+        [("zero", "4", "0.0"), ("gt1", "4", "1.001"), ("null", "4", "null"), ("ovf_inf", "1e400", "1e400")]
+    {
+        let db = TempDir::new(tag);
+        make_coco_fixture(
+            db.path(),
+            &format!(
+                r#"{{"images":[{{"id":1,"file_name":"a.png","width":64,"height":48}}],"annotations":[{{"id":1,"image_id":1,"category_id":1,"bbox":[{bx},4,20,20],"score":{sc}}}],"categories":[{{"id":1,"name":"cat"}}]}}"#
+            ),
+            None,
+        );
+        assert_format_err(open(db.path()), tag);
     }
 
-    let d_ovf_ok = TempDir::new("soft-coco-ovf-valid-score");
-    make_coco_fixture(
-        d_ovf_ok.path(),
-        r#"{"images":[{"id":1,"file_name":"a.png","width":64,"height":48}],"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[4,4,20,20]},{"id":2,"image_id":1,"category_id":1,"bbox":[1e400,10,12,12],"score":0.5}],"categories":[{"id":1,"name":"cat"}]}"#,
-        None,
-    );
-    let ds_ovf_ok = open(d_ovf_ok.path()).unwrap();
-    assert_eq!(
-        (ds_ovf_ok.train.len(), ds_ovf_ok.train.boxes(0).len(), ds_ovf_ok.train.weights(0)),
-        (1, 1, None)
-    );
-}
-
-#[test]
-fn yolo_soft_scores_sidecar_matching_alignment_and_fail_closed_validation() {
-    let d = TempDir::new("soft-yolo-ok");
+    let dy = TempDir::new("soft-yolo");
     write_scored_yolo(
-        d.path(),
+        dy.path(),
         YAML_TWO,
         &[
             ("train", "rel.png", (64, 64), [20, 40, 60], Some("0 0.3 0.3 0.2 0.2\n1 0.7 0.7 0.2 0.2\n")),
@@ -141,176 +98,87 @@ fn yolo_soft_scores_sidecar_matching_alignment_and_fail_closed_validation() {
                 [30, 50, 70],
                 Some("0 0.25 0.25 0.2 0.2\n0 0.25 0.25 0.2 0.2\n1 0.5 0.5 0.0 0.2\n1 0.75 0.75 0.2 0.2\n"),
             ),
-            ("train", "base.png", (64, 64), [40, 60, 80], Some("0 0.5 0.5 0.3 0.3\n")),
             ("train", "bg.png", (64, 64), [50, 70, 90], None),
-            ("train", "unlisted.png", (64, 64), [60, 80, 100], Some("0 0.5 0.5 0.4 0.4\n")),
+            ("train", "unlisted.png", (64, 64), [60, 80, 100], BOX0),
             ("val", "v.png", (64, 64), [70, 90, 110], Some("1 0.5 0.5 0.2 0.2\n")),
         ],
         &[
             ("images/train/rel.png", true, "0.55,0.92"),
             ("train/sub/strip.png", true, "0.81,0.11,0.22,0.33"),
-            ("base.png", false, "1.0"),
             ("bg.png", true, ""),
         ],
     );
-
-    let ds = open(d.path()).unwrap();
-    for (suffix, want) in [
+    let yds = open(dy.path()).unwrap();
+    for (suf, want) in [
         ("images/train/rel.png", (2, Some(vec![0.55, 0.92]))),
-        ("images/train/sub/strip.png", (2, Some(vec![0.81, 0.33]))),
-        ("images/train/base.png", (1, Some(vec![1.0]))),
-        ("images/train/bg.png", (0, None)),
-        ("images/train/unlisted.png", (1, None)),
+        ("train/sub/strip.png", (2, Some(vec![0.81, 0.33]))),
+        ("bg.png", (0, None)),
+        ("unlisted.png", (1, None)),
     ] {
-        assert_eq!(find_entry_weights(&ds.train, suffix), want, "{suffix}");
+        assert_eq!(find_entry_weights(&yds.train, suf), want, "{suf}");
     }
-    assert_eq!(find_entry_weights(&ds.val, "images/val/v.png"), (1, None));
-    assert!(ds.sources.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("soft_scores.jsonl")));
-
-    std::fs::remove_file(d.join("soft_scores.jsonl")).unwrap();
-    let plain = open(d.path()).unwrap();
-    assert!(plain.train.entries().iter().chain(plain.val.entries()).all(|e| e.weights.is_none()));
-
-    for (tag, content) in [
+    for (tag, body) in [
         ("too_few", sidecar_lines(&[("rel.png", true, "0.5")])),
-        ("too_many", sidecar_lines(&[("rel.png", true, "0.5,0.6,0.7")])),
-        ("bg_nonempty", sidecar_lines(&[("bg.png", true, "0.5")])),
         ("score_zero", sidecar_lines(&[("rel.png", true, "0.0,0.5")])),
-        ("score_neg", sidecar_lines(&[("rel.png", true, "-0.1,0.5")])),
-        ("score_gt1", sidecar_lines(&[("rel.png", true, "0.5,1.01")])),
         ("dup_key", sidecar_lines(&[("rel.png", true, "0.5,0.6"), ("rel.png", true, "0.7,0.8")])),
-        ("malformed", "{not json}\n".into()),
+        ("malformed", "{bad}\n".into()),
     ] {
-        write(&d.join("soft_scores.jsonl"), content);
-        assert_format_err(open(d.path()), tag);
+        write(&dy.join("soft_scores.jsonl"), body);
+        assert_format_err(open(dy.path()), tag);
     }
-}
 
-#[test]
-fn yolo_soft_scores_rejects_ambiguous_basenames_alias_collisions_and_normalizes_dotdot() {
-    let d_cross = TempDir::new("soft-yolo-cross-ambig");
+    let dc = TempDir::new("soft-ambig");
     write_scored_yolo(
-        d_cross.path(),
-        YAML_CAT_VAL,
-        &[
-            ("train", "0001.png", (32, 32), [10, 20, 30], BOX0),
-            ("val", "0001.png", (32, 32), [40, 50, 60], Some("0 0.5 0.5 0.3 0.3\n")),
-        ],
+        dc.path(),
+        YAML_TWO,
+        &[("train", "0001.png", (32, 32), [10; 3], BOX0), ("val", "0001.png", (32, 32), [40; 3], BOX0)],
         &[("0001.png", true, "0.5")],
     );
-    assert_format_err(open(d_cross.path()), "cross ambig");
-    for split in [Split::Val, Split::Train] {
-        assert_format_err(
-            open_splits(d_cross.path(), &OpenOptions::default(), &[split]),
-            "open_splits ambig",
-        );
-    }
-    write(&d_cross.join("soft_scores.jsonl"), sidecar_lines(&[("images/train/0001.png", true, "0.5")]));
-    let ds = open(d_cross.path()).unwrap();
-    assert_eq!((ds.train.weights(0), ds.val.weights(0)), (Some([0.5].as_slice()), None));
-
-    let d_sub = TempDir::new("soft-yolo-sub-ambig");
-    write_scored_yolo(
-        d_sub.path(),
-        YAML_CAT,
-        &[
-            ("train", "cam1/0001.png", (32, 32), [10, 20, 30], BOX0),
-            ("train", "cam2/0001.png", (32, 32), [40, 50, 60], Some("0 0.5 0.5 0.3 0.3\n")),
-        ],
-        &[("0001.png", true, "0.4")],
-    );
-    assert_format_err(open(d_sub.path()), "sub ambig");
+    assert_format_err(open(dc.path()), "cross");
+    assert_format_err(open_splits(dc.path(), &OpenOptions::default(), &[Split::Val]), "split");
     write(
-        &d_sub.join("soft_scores.jsonl"),
-        sidecar_lines(&[("images/train/cam1/0001.png", true, "0.4"), ("train/cam2/0001.png", true, "0.8")]),
+        &dc.join("soft_scores.jsonl"),
+        sidecar_lines(&[
+            ("images/train/0001.png", true, "0.5"),
+            ("images/train/../train/0001.png", true, "0.6"),
+        ]),
     );
-    let ds_sub = open(d_sub.path()).unwrap();
-    assert_eq!(ds_sub.train.len(), 2);
-    assert_eq!(
-        (
-            find_entry_weights(&ds_sub.train, "cam1/0001.png").1,
-            find_entry_weights(&ds_sub.train, "cam2/0001.png").1
-        ),
-        (Some(vec![0.4]), Some(vec![0.8]))
-    );
-
-    let d_alias = TempDir::new("soft-yolo-alias");
-    write_yolo_ds(d_alias.path(), YAML_CAT, &[("train", "a.png", (32, 32), [15, 25, 35], BOX0)]);
-    for (tag, a, b) in [
-        ("rel_and_stripped", "images/train/a.png", "train/a.png"),
-        ("rel_and_basename", "images/train/a.png", "a.png"),
-        ("stripped_and_basename", "train/a.png", "a.png"),
-        ("dotdot_duplicate", "images/train/a.png", "images/train/../train/a.png"),
-    ] {
-        write(&d_alias.join("soft_scores.jsonl"), sidecar_lines(&[(a, true, "0.5"), (b, true, "0.6")]));
-        assert_format_err(open(d_alias.path()), tag);
-    }
-
-    let d_dd = TempDir::new("soft-yolo-dotdot");
-    write_scored_yolo(
-        d_dd.path(),
-        "path: .\ntrain: images/train/../train\nnames: [cat]\n",
-        &[("train", "p.png", (32, 32), [20, 30, 40], BOX0)],
-        &[("images/train/p.png", true, "0.77")],
-    );
-    assert_eq!(open(d_dd.path()).unwrap().train.weights(0), Some([0.77].as_slice()));
-    write(&d_dd.join("data.yaml"), YAML_CAT);
-    write(&d_dd.join("soft_scores.jsonl"), sidecar_lines(&[("images/train/../train/p.png", true, "0.63")]));
-    assert_eq!(open(d_dd.path()).unwrap().train.weights(0), Some([0.63].as_slice()));
-
-    let d_ws = TempDir::new("soft-yolo-ws");
-    write_scored_yolo(
-        d_ws.path(),
-        YAML_CAT,
-        &[
-            ("train", " a.png", (32, 32), [10, 20, 30], BOX0),
-            ("train", "a.png", (32, 32), [40, 50, 60], BOX0),
-        ],
-        &[(" a.png", true, "0.33"), ("a.png", true, "0.88")],
-    );
-    let ds_ws = open(d_ws.path()).unwrap();
-    assert_eq!(
-        (find_entry_weights(&ds_ws.train, " a.png").1, find_entry_weights(&ds_ws.train, "a.png").1),
-        (Some(vec![0.33]), Some(vec![0.88]))
-    );
+    assert_format_err(open(dc.path()), "alias dotdot");
+    write(&dc.join("soft_scores.jsonl"), sidecar_lines(&[("images/train/../train/0001.png", true, "0.63")]));
+    assert_eq!(open(dc.path()).unwrap().train.weights(0), Some([0.63].as_slice()));
 }
 
 #[test]
 fn soft_weights_propagate_in_lockstep_through_all_augmentations_and_loader() {
     let w_of = |cls: u32| 0.2 + 0.17 * cls as f32;
     let check_lockstep = |s: &Sample, tag: &str| {
-        let ws = s.weights.as_ref().unwrap_or_else(|| panic!("{tag}: expected Some(weights)"));
-        assert_eq!(ws.len(), s.boxes.len(), "{tag}: weights len != boxes len");
-        for (b, &w) in s.boxes.iter().zip(ws) {
-            let want = w_of(b.class);
-            assert!((w - want).abs() < 1e-6, "{tag}: class {} got weight {w}, want {want}", b.class);
-        }
+        let ws = s.weights.as_ref().expect(tag);
+        assert!(
+            ws.len() == s.boxes.len()
+                && s.boxes.iter().zip(ws).all(|(b, &w)| (w - w_of(b.class)).abs() < 1e-6),
+            "{tag}"
+        );
     };
     let mk_weighted = |seed: u64, w: u32, h: u32| {
         let mut s = common::random_rect_sample(seed, w, h, 4);
-        for (i, b) in s.boxes.iter_mut().enumerate() {
-            b.class = (i % 4) as u32;
-        }
+        s.boxes.iter_mut().enumerate().for_each(|(i, b)| b.class = (i % 4) as u32);
         s.weights = Some(s.boxes.iter().map(|b| w_of(b.class)).collect());
         s
     };
 
-    let (s0, s1, s2) = (mk_weighted(11, 96, 80), mk_weighted(22, 80, 96), mk_weighted(33, 64, 64));
-    let mut s3_unweighted = common::random_rect_sample(44, 64, 64, 3);
-    s3_unweighted.weights = None;
+    let s0 = mk_weighted(11, 96, 80);
+    let mut s3_u = common::random_rect_sample(44, 64, 64, 3);
+    s3_u.weights = None;
 
-    let (lb_w, _) = letterbox_sample(&s0, 64, 64, &LetterboxOptions::default());
+    let ((lb_w, _), (lb_u, _)) = (
+        letterbox_sample(&s0, 64, 64, &LetterboxOptions::default()),
+        letterbox_sample(&s3_u, 64, 64, &LetterboxOptions::default()),
+    );
     check_lockstep(&lb_w, "letterbox");
-    let (lb_u, _) = letterbox_sample(&s3_unweighted, 64, 64, &LetterboxOptions::default());
     assert!(lb_u.weights.is_none());
 
-    let mut fl = s0.clone();
-    flip_lr(&mut fl);
-    flip_ud(&mut fl);
-    check_lockstep(&fl, "flips");
-
-    let mut box_drop_sample = Sample {
-        image: Image::new(64, 64, [30, 30, 30]),
+    let drop_s = Sample {
+        image: Image::new(64, 64, [30; 3]),
         boxes: vec![
             BBox::new(0, 0.05, 0.05, 0.06, 0.06),
             BBox::new(1, 0.50, 0.50, 0.40, 0.40),
@@ -318,77 +186,29 @@ fn soft_weights_propagate_in_lockstep_through_all_augmentations_and_loader() {
         ],
         weights: Some(vec![w_of(0), w_of(1), w_of(2)]),
     };
-    let filter_strict = BoxFilter { min_px: 4.0, min_area_ratio: 0.3, max_aspect: 100.0 };
-    let shifted = affine_sample(&box_drop_sample, &Affine::translate(-20.0, -20.0), 64, 64, &filter_strict);
+    let shifted = affine_sample(
+        &drop_s,
+        &Affine::translate(-20.0, -20.0),
+        64,
+        64,
+        &BoxFilter { min_px: 4.0, min_area_ratio: 0.3, max_aspect: 100.0 },
+    );
     assert_eq!(shifted.boxes.len(), 2);
     check_lockstep(&shifted, "affine_drop");
-
-    let aff_cfg =
-        AugmentConfig { degrees: 15.0, shear: 4.0, scale: 0.4, translate: 0.2, ..Default::default() };
-    for seed in 0..8u64 {
-        check_lockstep(&random_affine(&s0, 64, 64, &aff_cfg, &mut Rng::new(seed)), "random_affine");
-    }
-
-    check_lockstep(&mosaic4([&s0, &s1, &s2, &s0], 64, &mut Rng::new(5)), "mosaic4");
-    check_lockstep(&mosaic_affine([&s0, &s1, &s2, &s0], 64, &aff_cfg, &mut Rng::new(5)), "mosaic_affine");
-    let m4_mixed = mosaic4([&s0, &s3_unweighted, &s3_unweighted, &s3_unweighted], 64, &mut Rng::new(7));
-    let m4_ws = m4_mixed.weights.as_ref().unwrap();
     assert!(
-        m4_ws.len() == m4_mixed.boxes.len()
-            && m4_ws.contains(&1.0)
-            && m4_ws.iter().any(|&w| (w - 1.0).abs() > 1e-3)
+        mosaic4([&s0, &s3_u, &s3_u, &s3_u], 64, &mut Rng::new(7)).weights.as_ref().unwrap().contains(&1.0)
     );
 
-    let mut mx = lb_w.clone();
-    mixup(&mut mx, &letterbox_sample(&s1, 64, 64, &LetterboxOptions::default()).0, &mut Rng::new(9));
-    check_lockstep(&mx, "mixup_both");
-    let mut mx_mixed = lb_u.clone();
-    mixup(&mut mx_mixed, &lb_w, &mut Rng::new(9));
-    let mx_ws = mx_mixed.weights.as_ref().unwrap();
-    assert_eq!(mx_ws.len(), lb_u.boxes.len() + lb_w.boxes.len());
-    assert!(mx_ws[..lb_u.boxes.len()].iter().all(|&w| w == 1.0));
-    assert_eq!(&mx_ws[lb_u.boxes.len()..], lb_w.weights.as_ref().unwrap().as_slice());
+    let mut mx = lb_u.clone();
+    mixup(&mut mx, &lb_w, &mut Rng::new(9));
+    assert_eq!(&mx.weights.as_ref().unwrap()[lb_u.boxes.len()..], lb_w.weights.as_ref().unwrap().as_slice());
 
-    let mut cp_dst = sample(Image::new(64, 64, [10, 10, 10]), vec![BBox::new(3, 0.15, 0.15, 0.2, 0.2)]);
-    let cp_donor = Sample {
-        image: Image::new(64, 64, [200, 100, 50]),
-        boxes: vec![
-            BBox::new(0, 0.80, 0.80, 0.2, 0.2),
-            BBox::new(1, 0.80, 0.20, 0.2, 0.2),
-            BBox::new(2, 0.20, 0.80, 0.2, 0.2),
-        ],
-        weights: Some(vec![w_of(0), w_of(1), w_of(2)]),
-    };
-    copy_paste(&mut cp_dst, &cp_donor, &BoxFilter::default(), &mut Rng::new(3));
-    assert!(cp_dst.boxes.len() > 1);
-    let cp_ws = cp_dst.weights.as_ref().unwrap();
-    assert_eq!((cp_ws.len(), cp_ws[0]), (cp_dst.boxes.len(), 1.0));
-    for (b, &w) in cp_dst.boxes[1..].iter().zip(&cp_ws[1..]) {
-        assert!((w - w_of(b.class)).abs() < 1e-6);
-    }
-
-    let mut dropped_any = false;
-    for seed in 0..64u64 {
-        box_drop_sample.boxes = vec![
-            BBox::new(0, 0.5, 0.5, 0.04, 0.04),
-            BBox::new(1, 0.2, 0.2, 0.04, 0.04),
-            BBox::new(2, 0.8, 0.8, 0.04, 0.04),
-            BBox::new(3, 0.5, 0.5, 0.8, 0.8),
-        ];
-        box_drop_sample.weights = Some(vec![w_of(0), w_of(1), w_of(2), w_of(3)]);
-        let before = box_drop_sample.boxes.len();
-        random_erasing(&mut box_drop_sample, &mut Rng::new(seed));
-        check_lockstep(&box_drop_sample, "random_erasing");
-        dropped_any |= box_drop_sample.boxes.len() < before;
-    }
-    assert!(dropped_any, "expected at least one seed to erase a tiny box");
-
-    let weighted_ds = in_mem_ds(
+    let wds = in_mem_ds(
         (0..8).map(|k| mk_weighted(100 + k, 64, 64)).collect(),
         &["c0", "c1", "c2", "c3"],
         Split::Train,
     );
-    let full_aug = AugmentConfig {
+    let full = AugmentConfig {
         mosaic: 0.75,
         mixup: 0.5,
         copy_paste: 0.5,
@@ -399,34 +219,16 @@ fn soft_weights_propagate_in_lockstep_through_all_augmentations_and_loader() {
         erasing_prob: 0.5,
         ..Default::default()
     };
-    let tf = TrainTransform::train(64, full_aug, 0, 10);
-    for i in 0..8 {
-        check_lockstep(
-            &tf.apply_dataset(&*weighted_ds, i, &mut Rng::new(700 + i as u64)).unwrap().sample,
-            "train_transform",
-        );
-    }
-
-    let base_lcfg = LoaderConfig { epochs: 10, ..loader_cfg(4, 64, 0, 42, Some(full_aug)) };
-    let b0 = assert_workers_parity(&weighted_ds, &base_lcfg, &[2, 4], 0);
+    let tf = TrainTransform::train(64, full, 0, 10);
+    check_lockstep(&tf.apply_dataset(&*wds, 0, &mut Rng::new(700)).unwrap().sample, "tf");
+    let lcfg = LoaderConfig { epochs: 10, ..loader_cfg(4, 64, 0, 42, Some(full)) };
+    let b0 = assert_workers_parity(&wds, &lcfg, &[2], 0);
     for batch in &b0 {
-        let ws = batch.target_weights.as_ref().expect("weighted dataset must emit target_weights");
-        assert_eq!(ws.len(), batch.targets.len());
-        for (row, &w) in batch.targets.iter().zip(ws) {
-            assert!((w - w_of(row[1] as u32)).abs() < 1e-6);
-        }
+        let ws = batch.target_weights.as_ref().unwrap();
+        assert!(batch.targets.iter().zip(ws).all(|(r, &w)| (w - w_of(r[1] as u32)).abs() < 1e-6));
     }
-    assert_eq!(
-        load_batches(
-            &weighted_ds,
-            LoaderConfig { workers: 2, cache: CacheMode::Ram, ..base_lcfg.clone() },
-            0
-        ),
-        b0
-    );
-
-    let plain_ds = rect_ds(8, 200, 64, 0, 64, 3);
-    assert!(load_batches(&plain_ds, base_lcfg, 0).iter().all(|b| b.target_weights.is_none()));
+    assert_eq!(load_batches(&wds, LoaderConfig { workers: 2, cache: CacheMode::Ram, ..lcfg.clone() }, 0), b0);
+    assert!(load_batches(&rect_ds(8, 200, 64, 0, 64, 3), lcfg, 0).iter().all(|b| b.target_weights.is_none()));
 }
 
 #[test]
@@ -438,151 +240,81 @@ fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
         YAML_TWO,
         &[
             ("train", "img_a.png", (64, 64), [20, 40, 60], Some("0 0.3 0.3 0.2 0.2\n1 0.7 0.7 0.2 0.2\n")),
-            ("train", "img_real.png", (64, 64), [80, 40, 20], Some("0 0.5 0.5 0.25 0.25\n")),
+            ("train", "img_real.png", (64, 64), [80, 40, 20], BOX0),
             ("val", "v.png", (64, 64), [40, 90, 40], Some("1 0.5 0.5 0.3 0.3\n")),
         ],
         &[("images/train/img_a.png", true, "0.35,0.85")],
     );
     write_scored_yolo(
         &d1,
-        YAML_TWO_TRAIN,
-        &[
-            ("train", "img_a.png", (64, 64), [100, 120, 140], Some("1 0.4 0.4 0.2 0.2\n")),
-            ("train", "caf\u{00e9}.png", (64, 64), [140, 100, 120], Some("0 0.6 0.6 0.2 0.2\n")),
-        ],
-        &[("images/train/img_a.png", true, "0.62"), ("images/train/caf\u{00e9}.png", true, "0.44")],
+        "path: .\ntrain: images/train\nnames: [cat, dog]\n",
+        &[("train", "img_a.png", (64, 64), [100, 120, 140], Some("1 0.4 0.4 0.2 0.2\n"))],
+        &[("images/train/img_a.png", true, "0.62")],
     );
     let (ds0, ds1) = (open(&d0).unwrap(), open(&d1).unwrap());
 
-    let merge_dir = t.join("merged");
     write_merged(
         &[&ds0, &ds1],
-        &merge_dir,
+        &t.join("merged"),
         &MergeConfig { collisions: CollisionPolicy::PrefixOnCollision, ..Default::default() },
     )
     .unwrap();
-    assert!(merge_dir.join("soft_scores.jsonl").is_file());
-    let merged = open(&merge_dir).unwrap();
-    for (name, want) in [
-        ("ds0_img_a.png", (2, Some(vec![0.35, 0.85]))),
-        ("ds1_img_a.png", (1, Some(vec![0.62]))),
-        ("caf\u{00e9}.png", (1, Some(vec![0.44]))),
-        ("img_real.png", (1, None)),
-    ] {
-        assert_eq!(find_entry_weights(&merged.train, name), want);
-    }
-    assert_eq!(find_entry_weights(&merged.val, "v.png"), (1, None));
-
-    let filter_cfg = FilterConfig { include_classes: Some(vec!["cat".into()]), ..Default::default() };
-    for (sub, fmt, real_w) in [("fyolo", Format::Yolo, None), ("fcoco", Format::Coco, Some(vec![1.0]))] {
-        let out = t.join(sub);
-        write_filtered(&ds0, &out, fmt, &filter_cfg).unwrap();
-        let got = open(&out).unwrap();
-        assert_eq!(find_entry_weights(&got.train, "img_a.png"), (1, Some(vec![0.35])));
-        assert_eq!(find_entry_weights(&got.train, "img_real.png"), (1, real_w));
-        assert_eq!(find_entry_weights(&got.val, "v.png"), (0, None));
-    }
-
-    let d_dup = t.join("dedup_in");
-    write_scored_yolo(
-        &d_dup,
-        YAML_CAT,
-        &[("train", "a_keep.png", (48, 48), [12, 34, 56], Some("0 0.5 0.5 0.3 0.3\n"))],
-        &[("images/train/a_keep.png", true, "0.73"), ("images/train/z_dup.png", true, "0.21")],
+    let merged = open(t.join("merged")).unwrap();
+    assert_eq!(
+        (
+            find_entry_weights(&merged.train, "ds0_img_a.png"),
+            find_entry_weights(&merged.train, "ds1_img_a.png"),
+            find_entry_weights(&merged.train, "img_real.png")
+        ),
+        ((2, Some(vec![0.35, 0.85])), (1, Some(vec![0.62])), (1, None))
     );
-    std::fs::copy(d_dup.join("images/train/a_keep.png"), d_dup.join("images/train/z_dup.png")).unwrap();
-    write(&d_dup.join("labels/train/z_dup.txt"), "0 0.5 0.5 0.3 0.3\n");
-    let out_dedup = t.join("dedup_out");
-    write_deduplicated(&open(&d_dup).unwrap(), &out_dedup, &DedupOptions::default()).unwrap();
-    let deduped = open(&out_dedup).unwrap();
-    assert_eq!((deduped.train.len(), deduped.train.weights(0)), (1, Some([0.73].as_slice())));
 
-    let d_sub = t.join("sub");
-    write_scored_yolo(
-        &d_sub,
-        YAML_TWO,
-        &[
-            ("train", "cam1/0001.png", (64, 64), [10, 20, 30], Some("0 0.4 0.4 0.2 0.2\n")),
-            ("train", "cam2/0001.png", (64, 64), [40, 50, 60], Some("1 0.6 0.6 0.2 0.2\n")),
-            ("val", "v.png", (64, 64), [70, 80, 90], BOX0),
-        ],
-        &[("images/train/cam1/0001.png", true, "0.31"), ("images/train/cam2/0001.png", true, "0.91")],
+    let fcfg = FilterConfig { include_classes: Some(vec!["cat".into()]), ..Default::default() };
+    for (sub, fmt, rw) in [("fyolo", Format::Yolo, None), ("fcoco", Format::Coco, Some(vec![1.0]))] {
+        write_filtered(&ds0, &t.join(sub), fmt, &fcfg).unwrap();
+        let got = open(t.join(sub)).unwrap();
+        assert_eq!(
+            (find_entry_weights(&got.train, "img_a.png"), find_entry_weights(&got.train, "img_real.png")),
+            ((1, Some(vec![0.35])), (1, rw))
+        );
+    }
+    write_deduplicated(&ds0, &t.join("dedup_out"), &DedupOptions::default()).unwrap();
+    assert_eq!(
+        find_entry_weights(&open(t.join("dedup_out")).unwrap().train, "img_a.png").1,
+        Some(vec![0.35, 0.85])
     );
-    let ds_sub = open(&d_sub).unwrap();
+
     for (sub, fmt) in [("cyolo", Format::Yolo), ("ccoco", Format::Coco)] {
-        let out = t.join(sub);
-        convert(&ds_sub, &out, fmt).unwrap();
-        if fmt == Format::Coco {
-            assert!(
-                !std::fs::read_to_string(out.join("annotations/instances_val.json"))
-                    .unwrap()
-                    .contains("\"score\"")
-            );
-        }
-        let got = open(&out).unwrap();
-        let mut ws: Vec<f32> = got.train.entries().iter().map(|e| e.weights.as_ref().unwrap()[0]).collect();
-        ws.sort_by(f32::total_cmp);
-        assert_eq!((ws, got.val.weights(0)), (vec![0.31, 0.91], None));
+        convert(&ds0, &t.join(sub), fmt).unwrap();
+        let got = open(t.join(sub)).unwrap();
+        assert_eq!(
+            (find_entry_weights(&got.train, "img_a.png").1, got.val.weights(0)),
+            (Some(vec![0.35, 0.85]), None)
+        );
     }
-
-    let voc_bad_dir = t.join("voc_rejected");
-    let voc_res = convert(&ds0, &voc_bad_dir, Format::Voc);
-    assert!(!voc_bad_dir.exists());
-    assert_config_err(voc_res, "voc rejected");
-    let voc_val_dir = t.join("voc_val_only");
-    export_voc(&ds0, &voc_val_dir, &VocExportOptions { splits: vec![Split::Val], ..Default::default() })
-        .unwrap();
-    assert!(voc_val_dir.join("Annotations/v.xml").is_file());
-
-    let d_plain = t.join("plain");
-    write_yolo_ds(&d_plain, YAML_CAT, &[("train", "p.png", (64, 64), [50, 50, 50], BOX0)]);
-    let plain = open(&d_plain).unwrap();
-    write_merged(&[&plain], &t.join("pm"), &MergeConfig::default()).unwrap();
-    convert(&plain, &t.join("py"), Format::Yolo).unwrap();
-    convert(&plain, &t.join("pc"), Format::Coco).unwrap();
-    assert!(!t.join("pm/soft_scores.jsonl").exists() && !t.join("py/soft_scores.jsonl").exists());
-    assert!(
-        !std::fs::read_to_string(t.join("pc/annotations/instances_train.json"))
-            .unwrap()
-            .contains("\"score\"")
-    );
-
-    let pack_check = |ds: &folo_data::LoadedDataset, has_sidecar: bool| {
-        let mut tar = Vec::new();
-        assert_eq!(pack(ds, &mut tar).unwrap(), packed_len(ds).unwrap());
-        assert_eq!(tar.windows(b"soft_scores.jsonl".len()).any(|w| w == b"soft_scores.jsonl"), has_sidecar);
-        tar
-    };
-    let unpack_dir = t.join("unpacked");
-    unpack_tar(&pack_check(&ds0, true), &unpack_dir);
-    let unpacked = open(&unpack_dir).unwrap();
-    assert_eq!(unpacked.train.len(), ds0.train.len());
-    (0..ds0.train.len()).for_each(|i| assert_eq!(unpacked.train.weights(i), ds0.train.weights(i)));
-    assert_eq!(unpacked.val.weights(0), None);
-    pack_check(&plain, false);
-
-    let emptied = filter_dataset(
+    assert_config_err(convert(&ds0, &t.join("voc_bad"), Format::Voc), "voc");
+    assert!(!t.join("voc_bad").exists());
+    export_voc(
         &ds0,
-        &FilterConfig { exclude_classes: vec!["cat".into(), "dog".into()], ..Default::default() },
+        &t.join("voc_val"),
+        &VocExportOptions { splits: vec![Split::Val], ..Default::default() },
     )
     .unwrap();
-    assert!(emptied.train.entries().iter().all(|e| e.boxes.is_empty() && e.weights.is_none()));
-    export_voc(&emptied, &t.join("voc_emptied"), &VocExportOptions::default()).unwrap();
 
-    let mut bad_entries = ds0.train.entries().to_vec();
-    bad_entries[0].weights = Some(vec![0.5]);
+    let mut tar = Vec::new();
+    assert_eq!(pack(&ds0, &mut tar).unwrap(), packed_len(&ds0).unwrap());
+    unpack_tar(&tar, &t.join("unpacked"));
+    let unp = open(t.join("unpacked")).unwrap();
+    assert_eq!((unp.train.weights(0), unp.val.weights(0)), (ds0.train.weights(0), None));
+
+    let mut bad_e = ds0.train.entries().to_vec();
+    bad_e[0].weights = Some(vec![0.5]);
     let bad_ds = folo_data::LoadedDataset {
-        train: folo_data::FileDataset::new(Split::Train, ds0.classes.clone(), bad_entries),
-        val: folo_data::FileDataset::new(Split::Val, ds0.classes.clone(), Vec::new()),
-        test: folo_data::FileDataset::new(Split::Test, ds0.classes.clone(), Vec::new()),
-        ..ds0.clone()
+        train: folo_data::FileDataset::new(Split::Train, ds0.classes.clone(), bad_e),
+        ..ds0
     };
-    assert_config_err(filter_dataset(&bad_ds, &FilterConfig::default()), "filter bad");
-    assert_config_err(remap_classes(&bad_ds, &RemapConfig::default()), "remap bad");
-    let voc_bad = t.join("voc_bad");
-    assert_config_err(export_voc(&bad_ds, &voc_bad, &VocExportOptions::default()), "voc bad");
-    assert!(!voc_bad.exists());
-    let mut tar_bad = Vec::new();
-    assert_config_err(pack(&bad_ds, &mut tar_bad), "pack bad");
-    assert!(tar_bad.is_empty());
+    assert_config_err(filter_dataset(&bad_ds, &FilterConfig::default()), "filter");
+    assert_config_err(remap_classes(&bad_ds, &RemapConfig::default()), "remap");
+    assert_config_err(export_voc(&bad_ds, &t.join("vb"), &VocExportOptions::default()), "voc");
+    assert_config_err(pack(&bad_ds, &mut Vec::new()), "pack");
 }

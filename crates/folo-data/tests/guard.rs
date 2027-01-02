@@ -4,21 +4,23 @@
 mod common;
 
 use common::{TempDir, age_hours, assert_err_contains, img_entry, write, write_png};
+use folo_data::disk_cache::{DiskCacheOptions, DiskImageCache};
+use folo_data::world::{WorldCheckKind, check_world, open_world};
 use folo_data::{FileDataset, Format, ImageEntry, LoadedDataset, OpenOptions, Split, open, open_with};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// One more path to refuse, known only later.
 static DENIED_ENTRY: OnceLock<PathBuf> = OnceLock::new();
 
 #[test]
 fn refused_reads_are_reported_and_not_descended() {
-    assert!(folo_data::guard::install(|p: &Path| {
-        !p.components().any(|c| c.as_os_str() == "forbidden")
-            && DENIED_ENTRY.get().is_none_or(|entry| p != entry)
-            && p.file_name().is_none_or(|n| n != "classes.txt" && n != "denied.png")
-    }));
-    assert!(folo_data::guard::installed());
+    assert!(
+        folo_data::guard::install(|p: &Path| {
+            !p.components().any(|c| c.as_os_str() == "forbidden")
+                && DENIED_ENTRY.get().is_none_or(|entry| p != entry)
+                && p.file_name().is_none_or(|n| n != "classes.txt" && n != "denied.png")
+        }) && folo_data::guard::installed()
+    );
     let root = TempDir::new("guard-walk");
     write_png(&root.join("images/train/ok.png"), 16, 12, [200, 10, 10]);
     write(&root.join("labels/train/ok.txt"), "0 0.5 0.5 0.2 0.2\n");
@@ -28,13 +30,16 @@ fn refused_reads_are_reported_and_not_descended() {
     write(&root.join("classes.txt"), "secret\n");
 
     let ds = open(root.path()).unwrap();
-    assert_eq!(ds.train.entries().len(), 1);
     let msgs: Vec<&str> = ds.report.issues.iter().map(|i| i.message.as_str()).collect();
-    assert_eq!(msgs.iter().filter(|m| m.starts_with("cannot read folder")).count(), 1, "{msgs:?}");
-    assert!(!msgs.iter().any(|m| m.starts_with("cannot read image:")), "{msgs:?}");
-    assert!(msgs.iter().any(|m| m.starts_with("cannot read class names")), "{msgs:?}");
-    assert!(msgs.iter().all(|m| !m.contains("secret")) && !ds.classes.contains(&"secret".to_string()));
-    assert!(msgs.iter().filter(|m| m.starts_with("cannot")).all(|m| m.contains(folo_data::guard::DENIED)));
+    assert!(
+        ds.train.entries().len() == 1
+            && msgs.iter().filter(|m| m.starts_with("cannot read folder")).count() == 1
+            && !msgs.iter().any(|m| m.starts_with("cannot read image:"))
+            && msgs.iter().any(|m| m.starts_with("cannot read class names"))
+            && msgs.iter().all(|m| !m.contains("secret"))
+            && !ds.classes.contains(&"secret".to_string())
+            && msgs.iter().filter(|m| m.starts_with("cannot")).all(|m| m.contains(folo_data::guard::DENIED))
+    );
     assert_err_contains(
         folo_data::read_image(&root.join("images/train/forbidden/deep/0.png")),
         folo_data::guard::DENIED,
@@ -50,8 +55,10 @@ fn refused_reads_are_reported_and_not_descended() {
     folo_data::set_scan_cache_dir(Some(cache.path().to_path_buf()));
     let ds = open(big.path()).unwrap();
     folo_data::set_scan_cache_dir(None);
-    assert_eq!(ds.train.entries().len(), folo_data::SCAN_CACHE_MIN_FILES + 4);
-    assert_eq!(std::fs::read_dir(cache.path()).map(|r| r.count()).unwrap_or(0), 0);
+    assert_eq!(
+        (ds.train.entries().len(), std::fs::read_dir(cache.path()).map(|r| r.count()).unwrap_or(0)),
+        (folo_data::SCAN_CACHE_MIN_FILES + 4, 0)
+    );
 
     let voc = TempDir::new("guard-voc");
     write_png(&voc.join("JPEGImages/ok.png"), 16, 12, [200, 10, 10]);
@@ -66,10 +73,15 @@ fn refused_reads_are_reported_and_not_descended() {
         format!("<annotation><folder>forbidden</folder><filename>secret.png</filename>{obj}</annotation>"),
     );
     for verify_images in [true, false] {
-        let ds = open_with(voc.path(), &OpenOptions { format: Format::Voc, verify_images }).unwrap();
-        assert_eq!(ds.train.entries().len(), 1, "verify={verify_images}");
+        assert_eq!(
+            open_with(voc.path(), &OpenOptions { format: Format::Voc, verify_images })
+                .unwrap()
+                .train
+                .entries()
+                .len(),
+            1
+        );
     }
-
     let cls = vec!["x".into()];
     let entry = ImageEntry { size: Some((16, 12)), ..img_entry(voc.join("forbidden/secret.png"), vec![]) };
     let forbidden_ds = LoadedDataset {
@@ -88,55 +100,41 @@ fn refused_reads_are_reported_and_not_descended() {
         folo_data::guard::DENIED,
     );
 
-    check_denied_world_frame();
-    check_denied_disk_cache();
-}
+    // Denied world frame.
+    let wroot = TempDir::new("guard-world");
+    common::world::write_loose_train_manifest(wroot.path(), [16, 16], &["noop"], false, "episode");
+    let denied = wroot.join("episode/frames/denied.png");
+    write_png(&wroot.join("episode/frames/a.png"), 16, 16, [1, 2, 3]);
+    write_png(&denied, 16, 16, [4, 5, 6]);
+    let steps = wroot.join("episode/steps.jsonl");
+    write(&steps, "");
+    assert_err_contains(open_world(wroot.path()), "expected 1 transitions for 2 frames");
+    write(&steps, r#"{"action":0}"#);
+    assert_err_contains(open_world(wroot.path()), folo_data::guard::DENIED);
+    let rep = check_world(wroot.path(), &Default::default()).unwrap();
+    assert!(
+        (rep.frames_checked, rep.error_count()) == (2, 1)
+            && (rep.issues[0].kind, &rep.issues[0].file) == (WorldCheckKind::CorruptFrame, &denied)
+            && rep.issues[0].message.contains(folo_data::guard::DENIED)
+    );
 
-/// A disk cache is not opened in a refused folder, nor is the folder made. A refused entry in an allowed folder is not
-/// read, and looking for it leaves it there. (The size limit and `clear` do delete it: the guard is about reading.)
-fn check_denied_disk_cache() {
-    use folo_data::disk_cache::{DiskCacheOptions, DiskImageCache};
-
-    let root = TempDir::new("guard-disk-cache");
-    let image = root.join("a.png");
+    // Denied disk cache dir and entry.
+    let droot = TempDir::new("guard-disk-cache");
+    let image = droot.join("a.png");
     write_png(&image, 16, 12, [200, 10, 10]);
     age_hours(&image, 1);
     assert_err_contains(
-        DiskImageCache::open(root.join("forbidden"), DiskCacheOptions::default()),
+        DiskImageCache::open(droot.join("forbidden"), DiskCacheOptions::default()),
         folo_data::guard::DENIED,
     );
-    assert!(!root.join("forbidden").exists());
-
-    let cache = DiskImageCache::open(root.join("cache"), DiskCacheOptions::default()).unwrap();
-    let first = cache.get_or_decode(&image).unwrap();
-    assert_eq!((cache.get_or_decode(&image).unwrap(), cache.stats().hits), (first.clone(), 1));
-    let entry = std::fs::read_dir(cache.dir()).unwrap().next().unwrap().unwrap().path();
-    DENIED_ENTRY.set(entry.clone()).unwrap();
-    assert_eq!(cache.get_or_decode(&image).unwrap(), first);
-    assert_eq!((cache.stats().hits, cache.stats().misses), (1, 2));
-    assert!(entry.exists());
-    cache.clear().unwrap();
-    assert!(!entry.exists());
-}
-
-fn check_denied_world_frame() {
-    use common::world::write_loose_train_manifest;
-    use folo_data::world::{WorldCheckKind, check_world, open_world};
-
-    let root = TempDir::new("guard-world");
-    write_loose_train_manifest(root.path(), [16, 16], &["noop"], false, "episode");
-    let denied = root.join("episode/frames/denied.png");
-    write_png(&root.join("episode/frames/a.png"), 16, 16, [1, 2, 3]);
-    write_png(&denied, 16, 16, [4, 5, 6]);
-    let steps = root.join("episode/steps.jsonl");
-    write(&steps, "");
-    assert_err_contains(open_world(root.path()), "expected 1 transitions for 2 frames");
-
-    write(&steps, r#"{"action":0}"#);
-    assert_err_contains(open_world(root.path()), folo_data::guard::DENIED);
-    let report = check_world(root.path(), &Default::default()).unwrap();
-    assert_eq!((report.frames_checked, report.error_count()), (2, 1));
-    let issue = &report.issues[0];
-    assert_eq!((issue.kind, &issue.file), (WorldCheckKind::CorruptFrame, &denied));
-    assert!(issue.message.contains(folo_data::guard::DENIED), "{issue:?}");
+    assert!(!droot.join("forbidden").exists());
+    let dc = DiskImageCache::open(droot.join("cache"), DiskCacheOptions::default()).unwrap();
+    let first = dc.get_or_decode(&image).unwrap();
+    assert_eq!((dc.get_or_decode(&image).unwrap(), dc.stats().hits), (first.clone(), 1));
+    let centry = std::fs::read_dir(dc.dir()).unwrap().next().unwrap().unwrap().path();
+    DENIED_ENTRY.set(centry.clone()).unwrap();
+    assert_eq!((dc.get_or_decode(&image).unwrap(), dc.stats().hits, dc.stats().misses), (first, 1, 2));
+    assert!(centry.exists());
+    dc.clear().unwrap();
+    assert!(!centry.exists());
 }
