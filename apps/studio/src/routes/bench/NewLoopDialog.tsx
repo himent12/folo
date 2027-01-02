@@ -263,7 +263,6 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
 }
 
 css`
-  .form { display: grid; gap: var(--space-4); }
   .group legend { margin-bottom: var(--space-2); padding: 0; }
   .group, .conf { display: grid; gap: var(--space-3); min-width: 0; margin: 0; padding: 0; border: 0; }
   .group :global(.seg) { justify-self: start; }

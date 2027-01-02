@@ -191,7 +191,7 @@ describe('handshake, reachability, mid-session refusals, features & ?mock=1 lazy
 
   it('handles offline banner, Resource recovery, weights/500 probes, mid-session 401/403/SSE wake, and feature/serverMock outages', async () => {
     let [up, lists, breakBody] = [true, 0, false];
-    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    const stubWeightsFetch = () => vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       if (!up) throw new TypeError('Failed to fetch');
       if (url.endsWith('/api/health')) return healthy();
       if (url.endsWith('/api/runs') && init?.method === 'HEAD') return opens();
@@ -199,6 +199,7 @@ describe('handshake, reachability, mid-session refusals, features & ?mock=1 lazy
       if (url.includes('/weights')) { const r = new Response(new Uint8Array([1, 2, 3]), { status: 200 }); if (breakBody) { up = false; vi.spyOn(r, 'arrayBuffer').mockRejectedValue(new TypeError('network reset')); } return r; }
       return (lists++, jsonRes({ datasets: [] }));
     });
+    stubWeightsFetch();
     await hub.connect();
     const { el, unmount: u1 } = mountShell(() => (<><ConnectionStatus collapsed={false} /><Topbar onsearch={() => {}} /><StatusBadge run={{ status: 'running' }} plain /><StatusBadge run={{ status: 'completed' }} plain /></>));
     const said = (rootEl = el) => (flush(), [rootEl.querySelector('.conn .label')!.textContent!.trim(), rootEl.querySelector('.topbar [role=status] .long')?.textContent?.trim() ?? '']);
@@ -220,14 +221,7 @@ describe('handshake, reachability, mid-session refusals, features & ?mock=1 lazy
     await expect(hub.api.datasets()).rejects.toMatchObject({ status: 500 });
     await tick(); expect([hub.offline, probeAborted]).toEqual([false, false]);
 
-    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      if (!up) throw new TypeError('Failed to fetch');
-      if (url.endsWith('/api/health')) return healthy();
-      if (url.includes('/weights') && init?.method === 'HEAD') return new Response(null, { status: 200, headers: { etag: '"v1"' } });
-      const res = new Response(new Uint8Array([1, 2, 3]), { status: 200 });
-      if (breakBody) { up = false; vi.spyOn(res, 'arrayBuffer').mockRejectedValue(new TypeError('network reset')); }
-      return res;
-    });
+    stubWeightsFetch();
     breakBody = true; await expect(hub.api.modelWeights('m1')).rejects.toMatchObject({ status: 0, code: 'network' });
     await tick(); expect(hub.offline).toBe(true);
     up = true; expect(await hub.api.modelWeightsTag('m1')).toBe('"v1"'); expect(hub.offline).toBe(false); u1();

@@ -1,5 +1,5 @@
 // Cloud compute wording and rules (docs/CLOUD.md) shared across Settings, New run, and the Run page.
-import type { CloudAvailability, CloudInstanceStatus, CloudOffer, CloudPhase, CloudProvider, Run, RunCloud, SystemInfo, TransferProgress } from './api/types';
+import type { CloudAvailability, CloudConnection, CloudInstanceStatus, CloudOffer, CloudPhase, CloudProvider, Run, RunCloud, SystemInfo, TransferProgress } from './api/types';
 import { bytes, deviceName, hoursText, pct, pricePerHour, usd } from './format';
 
 export const COLAB_SWARM_FEATURE = 'colab_swarm', MAX_SWARM_SIZE = 8;
@@ -116,3 +116,19 @@ export const stopAfterHint = (provisions: boolean, estimate: number | null): str
     : `At this limit, FOLO requests shutdown and release${estimate === null ? '' : ` (estimated cost ${usd(estimate)})`}. Billing can continue until release is confirmed.`;
 export const limitText = (price: number | null, hours: number): string => { const most = maxCost(price, hours); return most === null ? hoursText(hours) : `${usd(most)} at ${hoursText(hours)}`; };
 export const isAlive = (s: CloudInstanceStatus): boolean => s !== 'terminated' && s !== 'lost';
+/** Builds select options for choosing local vs connected cloud compute targets. */
+export const runOnOptions = (connections: readonly CloudConnection[] | null | undefined, local = 'local') => [
+  { value: local, label: 'This machine' },
+  ...(connections ?? []).map((c) => ({
+    value: c.id, short: c.name, disabled: c.status === 'error', title: c.error ?? undefined,
+    label: c.status === 'error' ? `${c.name} · ${c.error ?? 'check failed'}` : c.account ? `${c.name} · ${c.account}` : c.name,
+  })),
+];
+/** Builds select options for cloud GPU offers with pricing and availability notes. */
+export const offerOptions = (offers: readonly CloudOffer[] | null | undefined, currentId: string | null, units: 'binary' | 'metric' = 'binary') =>
+  offers
+    ? menuOrder(offers).map((o) => ({
+        value: o.id, short: offerLine({ ...o, detail: null }, units), disabled: o.availability === 'none',
+        label: [offerLine(o, units), pricePerHour(o.price_per_hour), availabilityNote(o.availability)].filter(Boolean).join(' · '),
+      }))
+    : [{ value: currentId ?? '', label: 'Loading offers…' }];

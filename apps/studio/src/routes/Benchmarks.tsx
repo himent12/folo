@@ -251,7 +251,7 @@ css`
     .rows .name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
     .rows li > a, .row-sk { display: flex; align-items: baseline; gap: var(--space-3); min-height: 64px; padding: var(--space-3) var(--space-4); }
     .rows li > a:active { background: var(--bg-hover); }
-    .m-main { flex: 1; min-width: 0; display: grid; gap: var(--space-1); }
+    .m-main { gap: var(--space-1); }
     .row-sk .m-main { gap: var(--space-2); }
     .m-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
     .m-meta .m-source { white-space: normal; overflow-wrap: anywhere; }

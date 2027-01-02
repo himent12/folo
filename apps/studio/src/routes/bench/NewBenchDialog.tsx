@@ -278,7 +278,6 @@ export function EditBenchDialog(props: EditBenchDialogProps) {
 }
 
 css`
-  .form { display: grid; gap: var(--space-4); }
   .source { min-width: 0; padding-top: var(--space-4); border-top: 1px solid var(--line-subtle); }
   .pair { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-4); align-items: start; }
   .pair :global(.field:last-child .msg) { width: 0; min-width: 100%; }

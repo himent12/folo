@@ -7,7 +7,7 @@ import type { EvalSource } from '$lib/evaluated';
 import { withoutInexactSeed } from '$lib/seed';
 import { copyText, type PageCommand } from '$lib/shell/pageCommands';
 import { exportTableCsv, exportTableJson, type CsvCell } from '$lib/tableExport';
-import { quote, weightsRef } from '$lib/trainCli';
+import { flagArg, weightsRef } from '$lib/trainCli';
 import type { MenuItem } from '$lib/ui/Menu';
 
 interface RunPerClassExportRow { class: number; name: string; map50_95: number; map50: number; precision: number; recall: number; delta_prev: number | null; }
@@ -73,8 +73,6 @@ export const downloadRunMetricsJson = (run: Run, epochs: readonly Epoch[], class
 
 export type CheckpointCliMode = 'val' | 'predict';
 export interface CheckpointCliBundle { val: string; valThresholds: string; predict: string; predictThresholds: string; modelPlaceholder: string | null; dataPlaceholder: string | null; }
-
-const flagArg = (flag: string, value: string) => (value.startsWith('-') ? quote(`${flag}=${value}`) : `${flag} ${quote(value)}`);
 
 /** Builds `folo val` / `folo predict` checkpoint commands, or null when the run has no saved model. */
 export function buildCheckpointCli(run: Run, model: Model | undefined, dataset: Dataset | undefined, evalOn: EvalSource | null = null): CheckpointCliBundle | null {

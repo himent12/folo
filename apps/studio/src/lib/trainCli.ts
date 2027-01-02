@@ -52,6 +52,8 @@ export const SHELL = 'PowerShell', AUTO_BATCH_FLAG = '--set auto_batch=true';
 const SINGLE_QUOTE = /['‘’‚‛]/;
 export const quote = (word: string): string =>
   /^[\w%+=:./\\-]+$/.test(word) && word !== '--%' ? word : `'${word.replace(/['‘’‚‛]/g, '$&$&')}'`;
+/** Formats a CLI `--flag value` pair safely, joining negative values with `=`. */
+export const flagArg = (flag: string, value: string): string => (value.startsWith('-') ? quote(`${flag}=${value}`) : `${flag} ${quote(value)}`);
 
 export function splitCliFlags(line: string): string[] {
   const parts: string[] = [];

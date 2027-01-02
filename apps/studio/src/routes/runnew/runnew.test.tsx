@@ -7,7 +7,7 @@ import { HttpApi } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import { closeMosaicEpochs } from '$lib/api/progress';
-import { healthy, jsonRes, stubFetchCalls } from '$lib/api/testHelpers.testing';
+import { healthy, jsonRes, makeConfig, makeModel, makeRun as baseRun, stubFetchCalls } from '$lib/api/testHelpers.testing';
 import type { Resource } from '$lib/api/resource';
 import type { Arch, Dataset, Model, Run, SystemInfo, ThroughputTable, TrainConfig } from '$lib/api/types';
 import { archFamily, archFromCli, archNameSuffix, archWithFamily, FOLO2_FEATURE, isArch, isFolo2Arch, smallerArchInFamily, V2_ARCHES } from '$lib/arch';
@@ -50,19 +50,8 @@ const makeDraft = (o: Partial<Draft> = {}): Draft => ({
   augment: { ...DEFAULT_AUGMENT, hsv: [...DEFAULT_AUGMENT.hsv] },
   cloud: { target: 'local', offerId: null, offerChosen: false, hours: null, hoursEdited: false }, ...o,
 });
-const makeCfg = (o: Partial<TrainConfig> = {}): TrainConfig => ({
-  name: 'run-alpha', dataset_id: 'ds_shapes', arch: 'folo-s', epochs: 100, batch: 16, imgsz: 640, device: 'auto',
-  optimizer: 'auto', lr0: 0.01, weights: null, seed: 0, augment: { ...DEFAULT_AUGMENT, hsv: [...DEFAULT_AUGMENT.hsv] }, ...o,
-});
-const makeModel = (o: Partial<Model> = {}): Model => ({
-  id: 'm_1', name: 'shapes-folo-s-best', arch: 'folo-s', imgsz: 640, classes: ['circle'], params: 7_179_024,
-  flops_g: 18.2, bytes: 14_400_000, created: '2026-11-27T00:00:00Z', run_id: null, metrics: null, ...o,
-});
-const makeRun = (o: Partial<Run> = {}, cfg: Partial<TrainConfig> = {}): Run => ({
-  id: 'run_1', name: 'shapes-folo-s', status: 'completed', device: 'cpu', epoch: 1, epochs: 1, step: 1, steps_per_epoch: 1,
-  eta_s: 0, model_id: null, created: '2026-11-27T00:00:00Z', started: '2026-11-27T00:00:01Z', finished: '2026-11-27T00:00:02Z',
-  error: null, best: null, config: makeCfg({ name: o.name ?? 'shapes-folo-s', ...cfg }), ...o,
-});
+const makeCfg = (o: Partial<TrainConfig> = {}): TrainConfig => makeConfig({ name: 'run-alpha', dataset_id: 'ds_shapes', device: 'auto', ...o });
+const makeRun = (o: Partial<Omit<Run, 'config'>> & { config?: Partial<TrainConfig> } = {}, cfg: Partial<TrainConfig> = {}): Run => baseRun({ ...o, config: { ...o.config, ...cfg } });
 
 function memoryStorage() {
   const map = new Map<string, string>();

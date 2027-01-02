@@ -412,7 +412,7 @@ css`
   .well { fill: var(--bg-inset); }
   .future { fill: var(--bg-hover); }
   .future-rule { stroke: var(--line-default); stroke-width: 1; shape-rendering: crispEdges; }
-  .ticks .x-label { fill: var(--text-tertiary); font-size: var(--type-sm-size); }
+  .ticks .x-label, .mark-label { fill: var(--text-tertiary); font-size: var(--type-sm-size); }
   .plot { position: relative; width: 100%; }
   .plot > svg { display: block; overflow: visible; touch-action: pan-y; user-select: none; }
   .plot > svg.picking { cursor: pointer; }
@@ -421,7 +421,6 @@ css`
   .axis { stroke: var(--chart-axis); shape-rendering: crispEdges; }
   .mark-line { stroke: var(--chart-axis); stroke-width: 1; shape-rendering: crispEdges; }
   .hatch { stroke: var(--line-strong); stroke-width: 1.5; }
-  .mark-label { fill: var(--text-tertiary); font-size: var(--type-sm-size); }
   .ticks text {
     fill: var(--chart-label);
     font-size: var(--type-xs-size); /* small: chart tick */
@@ -457,9 +456,9 @@ css`
   .end-label { font-size: var(--type-sm-size); font-weight: var(--weight-medium); paint-order: stroke; stroke: var(--plot-bg, var(--bg-panel)); stroke-width: 3px; }
   .end-label.hl { font-weight: var(--weight-semibold); }
   .end-label.more { fill: var(--text-tertiary); font-weight: var(--weight-regular); }
-  .end-key { stroke-width: 2; stroke-linecap: round; }
+  .end-key, .swatch line { stroke-width: 2; stroke-linecap: round; }
   .leader { stroke-width: 1; stroke-linecap: round; }
-  .marker .ring { fill: none; stroke: var(--text-primary); stroke-width: 1.5; }
+  .marker .ring, .ring circle { fill: none; stroke: var(--text-primary); stroke-width: 1.5; }
   .marker:not([data-merged]) .ring { fill: var(--plot-bg, var(--bg-panel)); }
   .marker .pulse { fill: none; stroke: var(--text-primary); stroke-width: 1.5; opacity: 0; transform-origin: 0 0; animation: best-pulse var(--dur-chart) var(--ease-out); }
   @keyframes best-pulse { from { opacity: 0.9; transform: scale(1); } to { opacity: 0; transform: scale(2.4); } }
@@ -468,16 +467,13 @@ css`
   @media (prefers-reduced-motion: reduce) { .marker .pulse, .marker .focus { display: none; } }
   .marker text { fill: var(--text-secondary); font-size: var(--type-sm-size); font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--plot-bg, var(--bg-panel)); stroke-width: 3px; }
   .swatch { display: block; flex-shrink: 0; overflow: visible; touch-action: pan-y; }
-  .swatch line { stroke-width: 2; stroke-linecap: round; }
   .legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .legend.wrapped { display: grid; grid-template-columns: repeat(var(--legend-cols), max-content); }
   .legend.wrapped .note { grid-column: 1 / -1; }
   .legend li { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .legend .note { min-width: min(6.5em, 100%); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
-  .legend .note.at { color: var(--text-secondary); }
+  .legend .note.at, .name { color: var(--text-secondary); }
   .legend .note.hint { min-width: 0; color: var(--text-secondary); }
-  .name { color: var(--text-secondary); }
-  .ring circle { fill: none; stroke: var(--text-primary); stroke-width: 1.5; }
   .val { color: var(--text-primary); font-variant-numeric: tabular-nums; }
   .tip { position: absolute; top: 0; left: var(--x); transform: translateX(12px); min-width: 140px; padding: 6px 8px; border-radius: var(--radius-md); background: var(--bg-overlay); box-shadow: var(--shadow-md); pointer-events: none; font-size: var(--type-sm-size); line-height: var(--type-sm-line); z-index: 2; white-space: nowrap; }
   .tip.left { transform: translateX(calc(-100% - 12px)); }

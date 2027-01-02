@@ -12,6 +12,7 @@ import Unplug from '$icons/unplug';
 import { bindable, computed, createUniqueId, css, effect, For, onCleanup, ReactiveSet, signal, tick, untrack, type Signal } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
+import { isActiveRunStatus } from '$lib/api/progress';
 import { Resource } from '$lib/api/resource';
 import { pollTogether } from '$lib/api/share';
 import type { CloudConnection, CloudField, CloudInstance, CloudProvider } from '$lib/api/types';
@@ -36,7 +37,7 @@ import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import { toast } from '$lib/ui/toast';
 import Callout from '../run/Callout';
-import { isHubConnecting, watchHubReset } from '../routeUi';
+import { isHubConnecting, useDialogForm, watchHubReset } from '../routeUi';
 
 const TWO = [0, 1];
 const lowerLabel = (label: string) => (/^[A-Z]{2}/.test(label) ? label : label.charAt(0).toLowerCase() + label.slice(1));
@@ -46,9 +47,8 @@ const noun = (f: CloudField) => f.label.toLowerCase().replace(/^api /, '');
 export const fieldMessage = (f: CloudField, message: string) => sentence(message.replace(`\`${f.key}\``, `the ${lowerLabel(f.label)}`), true);
 
 function ConnectDialog(props: { open?: boolean; providers: CloudProvider[]; onconnected: (c: CloudConnection) => void }) {
-  const open = bindable(props, 'open', false), uid = createUniqueId();
-  const providerId = signal(''), name = signal(''), busy = signal(false), failure = signal<unknown>(undefined);
-  const values = signal<Record<string, string>>({}), fieldErrors = signal<Record<string, string>>({});
+  const open = bindable(props, 'open', false), uid = createUniqueId(), form = useDialogForm();
+  const providerId = signal(''), name = signal(''), values = signal<Record<string, string>>({}), fieldErrors = signal<Record<string, string>>({});
   const provider = computed(() => props.providers.find((p) => p.id === providerId.get())), firstSecret = computed(() => provider.get()?.fields.find((f) => f.secret));
   effect(() => { if (!provider.get() && props.providers[0]) providerId.set(props.providers[0].id); });
 
@@ -57,43 +57,40 @@ function ConnectDialog(props: { open?: boolean; providers: CloudProvider[]; onco
     set: (v) => values.set({ ...values.peek(), [key]: (typeof v === 'function' ? v(values.peek()[key]) : v) as string }),
   });
 
-  let alive = true, submitSeq = 0;
-  onCleanup(() => { alive = false; submitSeq++; });
-  const reset = () => { submitSeq++; values.set({}); name.set(''); fieldErrors.set({}); failure.set(undefined); busy.set(false); };
+  const reset = () => { form.reset(); values.set({}); name.set(''); fieldErrors.set({}); };
   effect(() => { if (!open.get()) untrack(reset); });
-  const focusField = (key: string) => void tick().then(() => alive && document.getElementById(`${uid}-${key}`)?.focus());
+  const focusField = (key: string) => void tick().then(() => form.isAlive() && document.getElementById(`${uid}-${key}`)?.focus());
   effect(() => { if (open.get()) untrack(() => provider.get()?.fields[0] && focusField(provider.get()!.fields[0]!.key)); });
   const showErrors = (errs: Record<string, string>) => { fieldErrors.set(errs); const first = provider.peek()?.fields.find((f) => f.key in errs); if (first) focusField(first.key); };
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     const p = provider.peek();
-    if (!p || busy.peek() || isHubConnecting()) return;
-    failure.set(undefined);
+    if (!p || form.busy.peek() || isHubConnecting()) return;
+    form.error.set(undefined);
     const typed = values.peek(), missing = Object.fromEntries(p.fields.filter((f) => f.required && !typed[f.key]?.trim()).map((f) => [f.key, `Enter the ${lowerLabel(f.label)}.`]));
     showErrors(missing);
     if (Object.keys(missing).length) return;
-    const seq = ++submitSeq, epoch = hub.epoch;
-    busy.set(true);
-    try {
-      const conn = await hub.api.connectCloud({ provider: p.id, name: name.peek().trim(), values: Object.fromEntries(p.fields.map((f) => [f.key, typed[f.key]?.trim() ?? ''])) });
-      if (!alive || isHubConnecting() || hub.epoch !== epoch) return;
-      if (seq === submitSeq) open.set(false);
-      toast.success(`Connected ${p.name}`); props.onconnected(conn);
-    } catch (err) {
-      if (!alive || seq !== submitSeq || isHubConnecting() || hub.epoch !== epoch) return;
-      const field = err instanceof ApiError && err.code === 'invalid_body' ? p.fields.find((f) => err.message.includes(`\`${f.key}\``)) : undefined;
-      const secret = firstSecret.peek();
-      if (err instanceof ApiError && err.code === 'cloud_auth_failed' && secret)
-        showErrors({ [secret.key]: typed[secret.key]?.trim() ? `${p.name} rejected this ${noun(secret)}.` : fieldMessage(secret, err.message) });
-      else if (field && err instanceof ApiError) showErrors({ [field.key]: fieldMessage(field, err.message) });
-      else failure.set(err);
-    } finally { if (alive && seq === submitSeq) busy.set(false); }
+    await form.run(
+      () => hub.api.connectCloud({ provider: p.id, name: name.peek().trim(), values: Object.fromEntries(p.fields.map((f) => [f.key, typed[f.key]?.trim() ?? ''])) }),
+      {
+        guard: () => form.isAlive() && !isHubConnecting(),
+        onSuccess: (conn, current) => { if (current) open.set(false); toast.success(`Connected ${p.name}`); props.onconnected(conn); },
+        onError: (err) => {
+          const field = err instanceof ApiError && err.code === 'invalid_body' ? p.fields.find((f) => err.message.includes(`\`${f.key}\``)) : undefined;
+          const secret = firstSecret.peek();
+          if (err instanceof ApiError && err.code === 'cloud_auth_failed' && secret)
+            showErrors({ [secret.key]: typed[secret.key]?.trim() ? `${p.name} rejected this ${noun(secret)}.` : fieldMessage(secret, err.message) });
+          else if (field && err instanceof ApiError) showErrors({ [field.key]: fieldMessage(field, err.message) });
+          else form.error.set(err);
+        },
+      },
+    );
   }
 
   return (
     <Dialog bind:open={open} title="Connect a cloud" description="Train on a rented GPU, or on another FOLO server of yours." footer={() => (
-      <><Button variant="ghost" onclick={() => open.set(false)}>Cancel</Button><Button variant="primary" type="submit" form={`${uid}-form`} icon={PlugZap} loading={busy.get()} disabled={isHubConnecting()}>Connect</Button></>
+      <><Button variant="ghost" onclick={() => open.set(false)}>Cancel</Button><Button variant="primary" type="submit" form={`${uid}-form`} icon={PlugZap} loading={form.busy.get()} disabled={isHubConnecting()}>Connect</Button></>
     )}>
       {provider.get() ? (
         <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate autocomplete="off">
@@ -111,7 +108,7 @@ function ConnectDialog(props: { open?: boolean; providers: CloudProvider[]; onco
             )}
           </For>
           <Field label="Name" for={`${uid}-name`} optional hint="How Settings and New run list this connection."><Input id={`${uid}-name`} bind:value={name} placeholder={provider.get()?.name} autocomplete="off" spellcheck={false} /></Field>
-          {failure.get() ? <ErrorState error={failure.get()} title="Could not connect" compact /> : null}
+          {form.error.get() ? <ErrorState error={form.error.get()} title="Could not connect" compact /> : null}
         </form>
       ) : null}
     </Dialog>
@@ -192,7 +189,7 @@ export default function Cloud() {
   });
   const disconnect = () => leave.run((c) => hub.api.disconnectCloud(c.id), (c) => (connections.set((connections.data ?? []).filter((x) => x.id !== c.id)), ['success', `Disconnected ${c.name}`]), (c) => `Could not disconnect ${c.name}`, (c, cur) => cur?.id === c.id);
 
-  const activeRunName = (id: string | null) => { const r = id ? runs.data?.find((x) => x.id === id) : undefined; return r && (r.status === 'running' || r.status === 'queued' || r.status === 'stopping') ? r.name : undefined; };
+  const activeRunName = (id: string | null) => { const r = id ? runs.data?.find((x) => x.id === id) : undefined; return r && isActiveRunStatus(r.status) ? r.name : undefined; };
   const endText = computed(() => {
     const i = end.item.get();
     if (!i) return '';
@@ -323,10 +320,8 @@ export default function Cloud() {
 }
 
 css`
-  .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; }
+  .form { grid-template-columns: minmax(0, 1fr); min-width: 0; }
   .about { max-inline-size: var(--measure); color: var(--text-secondary); overflow-wrap: anywhere; }
-  .form :global(.mono-input input) { font-family: var(--font-mono); font-size: var(--type-sm-size); }
-  .form :global(.mono-input input::placeholder) { font-family: var(--font-sans); font-size: var(--type-base-size); }
   .docs { display: inline-flex; align-items: center; gap: var(--space-1); white-space: nowrap; color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .docs:hover { text-decoration-color: var(--text-secondary); }
   .state { padding: 0 var(--space-4); }

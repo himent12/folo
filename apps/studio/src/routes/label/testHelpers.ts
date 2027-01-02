@@ -5,10 +5,9 @@ import type { Api, LabelEventHandlers } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
 import type { LabelImage } from '$lib/api/types';
-import { parse, router } from '$lib/router';
 import {
   button, chooseOpt, click as baseClick, deferred, hoverTooltip, pressKey as basePressKey, qa, qMust as q,
-  stubClientSize as baseStubClientSize, stubMatchMedia, submitBtn, submitFormSync, text, typeIn as typeInput, until, useRouteDom, why,
+  setHashRoute, stubClientSize as baseStubClientSize, stubMatchMedia, submitBtn, submitFormSync, text, typeIn as typeInput, until, useRouteDom, why,
 } from '../routeTestHarness.testing';
 import LabelJobPage from '../LabelJob';
 
@@ -51,16 +50,14 @@ export async function loadEditorImage() {
   img.dispatchEvent(new Event('load')); flushSync();
 }
 export async function openEditor(env: LabelDomEnv, image = '1', job = 'lb_7c21', extraQuery = '') {
-  const at = `#/datasets/label/${job}?image=${image}${extraQuery}`;
-  history.replaceState(history.state, '', at); router.route = parse(at);
+  setHashRoute(`/datasets/label/${job}?image=${image}${extraQuery}`);
   env.open(LabelJobPage);
   await until(() => editor()?.open && editor()?.querySelector('.ed'), 'editor open');
   await loadEditorImage();
 }
 export async function openJobPage(env: LabelDomEnv, path: string, scenario?: Scenario): Promise<MockApi> {
   if (scenario) env.setApi(new MockApi(scenario, 0));
-  const at = `#${path}`;
-  history.replaceState(history.state, '', at); router.route = parse(at);
+  setHashRoute(path);
   env.open(LabelJobPage);
   await until(() => document.querySelector('h1') && !document.querySelector('[aria-busy="true"][aria-label="Loading labeling job"]'), 'job page ready');
   return env.api;

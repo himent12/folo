@@ -3,10 +3,9 @@ import ChevronRight from '$icons/chevron-right';
 import RotateCcw from '$icons/rotate-ccw';
 import { computed, css, effect, For, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
-import { Resource } from '$lib/api/resource';
-import type { CloudConnection, CloudProvider, Compute, CreateWorldRun, SystemInfo, WorldArch, WorldDataset, WorldModel, WorldOdeSolver, WorldRun } from '$lib/api/types';
-import { availabilityNote, DEFAULT_HOURS, hasCloud, MAX_HOURS, maxCost, menuOrder, MIN_HOURS, offerLine, pickOffer, providerName, stopAfterHint, validHours } from '$lib/cloud';
-import { pricePerHour, sentence, usd } from '$lib/format';
+import type { Compute, CreateWorldRun, SystemInfo, WorldArch, WorldDataset, WorldModel, WorldOdeSolver, WorldRun } from '$lib/api/types';
+import { DEFAULT_HOURS, hasCloud, MAX_HOURS, maxCost, MIN_HOURS, offerOptions, pickOffer, runOnOptions, stopAfterHint, validHours } from '$lib/cloud';
+import { sentence, usd } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import { href } from '$lib/router';
 import Button from '$lib/ui/Button';
@@ -18,7 +17,7 @@ import Meta from '$lib/ui/Meta';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import Switch from '$lib/ui/Switch';
-import { onInput } from '../routeUi';
+import { onInput, useCloudResources } from '../routeUi';
 import { errMsg, parseWholeInt, SOLVER_OPTIONS } from './worldCanvas';
 
 interface NewWorldRunDialogProps {
@@ -44,24 +43,13 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
   const cloudTarget = signal(LOCAL), cloudOfferId = signal<string | null>(null), cloudOfferChosen = signal(false), cloudHours = signal(String(DEFAULT_HOURS));
   const createBusy = signal(false);
   const status = new DialogStatus();
-  let refreshOffers = false;
 
   const cloudOn = computed(() => hasCloud(props.system));
   const onCloud = computed(() => cloudOn.get() && cloudTarget.get() !== LOCAL);
-  const connections = new Resource<CloudConnection[] | null>((s) => (cloudOn.get() ? hub.api.cloudConnections(s) : Promise.resolve(null)));
-  const providers = new Resource<CloudProvider[] | null>((s) => (cloudOn.get() ? hub.api.cloudProviders(s) : Promise.resolve(null)));
-  const offers = new Resource(async (s) => {
-    const id = cloudTarget.get();
-    if (!cloudOn.get() || id === LOCAL) return null;
-    const fresh = refreshOffers; refreshOffers = false;
-    return { id, ...(await hub.api.cloudOffers(id, s, fresh)) };
-  });
-
-  const selectedConn = computed(() => (cloudTarget.get() === LOCAL ? undefined : connections.data?.find((c) => c.id === cloudTarget.get())));
-  const offerList = computed(() => (offers.data?.id === cloudTarget.get() ? offers.data.offers : null));
-  const selectedOffer = computed(() => offerList.get()?.find((o) => o.id === cloudOfferId.get()));
-  const selectedProvider = computed(() => { const c = selectedConn.get(); return c ? providerName(c.provider, providers.data ?? undefined) : ''; });
-  const selectedProvisions = computed(() => { const c = selectedConn.get(); return !!c && !!providers.data?.find((p) => p.id === c.provider)?.provisions; });
+  const {
+    connections, offers, connection: selectedConn, offerList, offer: selectedOffer,
+    provider: selectedProvider, provisions: selectedProvisions, retryOffers,
+  } = useCloudResources(() => cloudOn.get(), cloudTarget, cloudOfferId, LOCAL);
 
   effect(() => {
     const cur = untrack(() => formDatasetId.get());
@@ -75,28 +63,14 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
 
   const datasetOptions = computed(() => props.datasets.map((d) => ({ value: d.id, label: d.name })));
   const vaeSuggestions = computed(() => props.models.filter((m) => m.imgsz === 0 || m.id.startsWith('wvae_')));
-  const runOnOptions = computed(() => [
-    { value: LOCAL, label: 'This machine' },
-    ...(connections.data ?? []).map((c) => ({
-      value: c.id, short: c.name, disabled: c.status === 'error', title: c.error ?? undefined,
-      label: c.status === 'error' ? `${c.name} · ${c.error ?? 'check failed'}` : c.account ? `${c.name} · ${c.account}` : c.name,
-    })),
-  ]);
-  const offerOptions = computed(() => {
-    const list = offerList.get();
-    if (!list) return [{ value: cloudOfferId.get() ?? '', label: 'Loading offers…' }];
-    return menuOrder(list).map((o) => ({
-      value: o.id, short: offerLine({ ...o, detail: null }, prefs.units), disabled: o.availability === 'none',
-      label: [offerLine(o, prefs.units), pricePerHour(o.price_per_hour), availabilityNote(o.availability)].filter(Boolean).join(' · '),
-    }));
-  });
+  const runOnOpts = computed(() => runOnOptions(connections.data, LOCAL));
+  const offerOpts = computed(() => offerOptions(offerList.get(), cloudOfferId.get(), prefs.units));
   const maxCostUsd = computed(() => {
     const o = selectedOffer.get(), h = Number(cloudHours.get());
     return o && Number.isFinite(h) && validHours(h) ? maxCost(o.price_per_hour, h) : null;
   });
 
   const chooseTarget = (next: string) => { cloudTarget.set(next); cloudOfferId.set(null); cloudOfferChosen.set(false); };
-  const retryOffers = () => { refreshOffers = true; void offers.refresh(); };
   const fail = (msg: string, adv = false) => { status.show('error', msg); if (adv) advancedOpen.set(true); return null; };
   const checkInt = (raw: string, min: number, max: number, msg: string, step = 1, adv = false) => {
     const v = parseWholeInt(raw);
@@ -199,7 +173,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
 
         {cloudOn.get() ? (
           <div class="cloud-box">
-            <Field label="Run on" for="wrun-runon"><Select id="wrun-runon" label="Run on" value={cloudTarget.get()} options={runOnOptions.get()} onchange={chooseTarget} /></Field>
+            <Field label="Run on" for="wrun-runon"><Select id="wrun-runon" label="Run on" value={cloudTarget.get()} options={runOnOpts.get()} onchange={chooseTarget} /></Field>
             {selectedConn.get() ? (
               <p class="cloud-hint num"><Meta>{selectedConn.get()!.name !== selectedProvider.get() ? <span>{selectedProvider.get()}</span> : null}{selectedConn.get()!.account ? <span>{selectedConn.get()!.account}</span> : null}{selectedConn.get()!.balance_usd !== null ? <span>{`Balance ${usd(selectedConn.get()!.balance_usd)}`}</span> : null}</Meta></p>
             ) : connections.data && !connections.data.length ? (
@@ -212,7 +186,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                   {offers.error && !offerList.get() ? (
                     <div class="offer-err"><span class="err-inline">{sentence(errMsg(offers.error), true)}</span><Button size="sm" icon={RotateCcw} onclick={retryOffers}>Retry</Button></div>
                   ) : (
-                    <Select id="wrun-offer" label="Cloud GPU" value={cloudOfferId.get() ?? ''} options={offerOptions.get()} disabled={!offerList.get()} onchange={(v) => { cloudOfferId.set(v); cloudOfferChosen.set(true); }} />
+                    <Select id="wrun-offer" label="Cloud GPU" value={cloudOfferId.get() ?? ''} options={offerOpts.get()} disabled={!offerList.get()} onchange={(v) => { cloudOfferId.set(v); cloudOfferChosen.set(true); }} />
                   )}
                 </Field>
                 {numField('Stop after', 'wrun-hours', cloudHours, { min: MIN_HOURS, max: MAX_HOURS, step: 0.25, suffix: 'hours', hint: () => stopAfterHint(selectedProvisions.get(), maxCostUsd.get()) })}
@@ -253,7 +227,6 @@ css`
   h3 { font-size: var(--type-md-size); font-weight: var(--weight-semibold); }
   .dialog-form :global(.seg) { width: 100%; }
   .dialog-form :global(.seg button) { flex: 1; }
-  .two-col { display: grid; align-items: start; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
   .res-stack { display: flex; flex-direction: column; gap: var(--space-2); container-type: inline-size; }
   .preset-row { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   @container (max-width: 379px) { .preset-row .preset-chip { flex-basis: 27%; } }

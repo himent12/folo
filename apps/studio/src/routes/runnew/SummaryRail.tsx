@@ -259,26 +259,21 @@ css`
   .why { display: flex; align-items: flex-start; gap: var(--space-2); margin-top: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
   .why > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--danger-solid); }
   .why-go { display: inline; min-width: 0; color: inherit; text-align: left; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 3px; border-radius: var(--radius-xs); }
-  .why-go:hover { text-decoration-color: currentColor; }
   .why-go :global(svg) { display: inline; margin-left: var(--space-1); vertical-align: -1px; color: var(--text-tertiary); }
-  .why-more, .dock-est .stale { color: var(--text-tertiary); }
   .dock-spin { display: inline-flex; margin-right: var(--space-1); vertical-align: -2px; }
   .dock, .dock-est .faint { display: none; }
   .est { padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); display: grid; grid-template-columns: auto 1fr; gap: 6px var(--space-3); font-size: var(--type-sm-size); }
-  .est dt, .how-list dt { color: var(--text-tertiary); }
   .est dd { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .est dd.cost-note, .est dd.sched-acc, .est dd.steps-why, .est dd.basis { grid-column: 1 / -1; margin-top: -2px; white-space: normal; }
   .est dd.cost-note, .est dd.sched-acc, .est dd.steps-why { text-align: left; }
-  .est dd.rough, .est dd.steps-why { color: var(--text-secondary); }
-  .est dd.cost-note, .est dd.sched-acc, .est dd.stale, .est-how.stale .how-list dd { color: var(--text-tertiary); }
+  .est dd.rough, .est dd.steps-why, .est-how summary:hover { color: var(--text-secondary); }
+  .why-more, .dock-est .stale, .est dt, .how-list dt, .est dd.cost-note, .est dd.sched-acc, .est dd.stale, .est-how.stale .how-list dd { color: var(--text-tertiary); }
   .est dd.steps-why { text-wrap: pretty; }
   .est dd.basis, .est dd.sched { overflow: visible; }
   .updating { display: inline-flex; align-items: center; gap: var(--space-1); }
   .est-how summary { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; border-radius: var(--radius-xs); color: var(--text-tertiary); cursor: pointer; list-style: none; }
   .est-how summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .est-how summary :global(svg) { flex-shrink: 0; transition: transform var(--dur-fast) var(--ease-standard); }
-  .est-how[open] summary :global(svg) { transform: rotate(90deg); }
-  .est-how summary:hover { color: var(--text-secondary); }
   .how-list { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px var(--space-3); margin-top: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); text-align: left; }
   .how-list > div { display: contents; }
   .how-list dd { align-self: start; color: var(--text-secondary); text-align: right; white-space: nowrap; }
@@ -297,12 +292,12 @@ css`
   .more, .fix { color: var(--text-primary); text-decoration: underline; text-underline-offset: 3px; border-radius: var(--radius-xs); }
   .more { flex-shrink: 0; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); }
   .fix { font-weight: var(--weight-medium); text-align: left; text-decoration-color: var(--line-strong); }
-  .more:hover, .fix:hover { text-decoration-color: currentColor; }
+  .why-go:hover, .more:hover, .fix:hover { text-decoration-color: currentColor; }
   .calib { margin-top: calc(-1 * var(--space-1)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .cli { margin-top: calc(-1 * var(--space-1)); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
   .cli summary { display: flex; align-items: center; gap: var(--space-2); height: var(--control-md); color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); cursor: pointer; list-style: none; border-radius: var(--radius-sm); }
   .cli summary :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
-  .cli[open] summary :global(svg) { transform: rotate(90deg); }
+  .est-how[open] summary :global(svg), .cli[open] summary :global(svg) { transform: rotate(90deg); }
   .cli summary:hover { color: var(--text-primary); }
   .cli summary .faint { font-weight: var(--weight-regular); }
   .cli-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-2); }

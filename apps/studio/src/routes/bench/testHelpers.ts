@@ -4,12 +4,11 @@ import { expect, vi } from 'vitest';
 import { hub } from '$lib/api/index';
 import type { Scenario } from '$lib/api/mock';
 import type { Bench, BenchAccuracy, BenchEntry, BenchEntryImage, BenchImagePage, BenchResult, Model } from '$lib/api/types';
-import { parse, router } from '$lib/router';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import { AgentChoice } from '../label/agentChoice';
 import {
   button, captureDownloads as baseCaptureDownloads, chooseOpt, click, clickBtn, deferred, dlg, goRoute, hoverTooltip,
-  onTeardown, pressKey, qa, qMust as q, selectFiles, settle as settleRounds, stubClientSize, stubClipboard as stubClip,
+  onTeardown, pressKey, qa, qMust as q, selectFiles, setHashRoute, settle as settleRounds, stubClientSize, stubClipboard as stubClip,
   stubRouterGo, submitBtn, submitFormSync as submitForm, text, typeIn as typeInput, until, useRouteDom, why, withClientWidth,
 } from '../routeTestHarness.testing';
 import AddEntryDialog from './AddEntryDialog';
@@ -27,12 +26,7 @@ export function useBenchDom(opts: { scenario?: Scenario; latency?: number } = {}
     keyPrefs.singleKeys = true;
     onTeardown(() => { keyPrefs.singleKeys = true; });
   });
-  function route<P extends object>(comp: Component<P>, path: string, props = {} as P) {
-    const hash = path.startsWith('#') ? path : `#${path}`;
-    history.replaceState(history.state, '', hash);
-    router.route = parse(hash);
-    env.open(comp, props);
-  }
+  function route<P extends object>(comp: Component<P>, path: string, props = {} as P) { setHashRoute(path); env.open(comp, props); }
   return Object.assign(env, {
     route,
     async page<P extends object>(comp: Component<P>, path: string, rounds = 20) { route(comp, path); await settle(rounds); },

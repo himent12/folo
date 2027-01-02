@@ -215,7 +215,6 @@ css`
   .board td.lead, .state-cell { max-width: 0; }
   .board tbody td.lead { padding-block: var(--space-2); }
   .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .board tr.faded .name, .rows li.faded .name { color: var(--text-secondary); }
   .hit { position: absolute; inset: 0; display: flex; align-items: center; padding-left: var(--space-3); cursor: pointer; }
   .hit:has(> input:disabled), .m-check:has(> input:disabled) { cursor: not-allowed; }
   .board input[type='checkbox'], .m-check input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
@@ -242,7 +241,7 @@ css`
   .map-v { text-align: right; color: var(--text-secondary); }
   .plot { position: relative; display: block; align-self: stretch; min-width: 0; }
   .plot :global(.iv-plot-svg) { position: absolute; inset: 0; height: 100%; }
-  .ran, .cost, .fail-why { color: var(--text-secondary); }
+  .board tr.faded .name, .rows li.faded .name, .ran, .cost, .fail-why { color: var(--text-secondary); }
   .prog { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .prog-text, .m-meta, .m-cause { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .prog-text :global(.ui-meta) > span { white-space: normal; overflow-wrap: anywhere; }

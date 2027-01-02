@@ -7,7 +7,7 @@ import { computed, css, For, Index, signal } from 'fw';
 import { rng } from '$lib/api/mock/rng';
 import type { Augment, DatasetImage as Img } from '$lib/api/types';
 import { isFolo2Arch } from '$lib/arch';
-import { MAX_SWARM_SIZE, availabilityNote, maxCost, menuOrder, offerLine, stopAfterHint, validHours } from '$lib/cloud';
+import { MAX_SWARM_SIZE, availabilityNote, maxCost, offerOptions, runOnOptions, stopAfterHint, validHours } from '$lib/cloud';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { deviceName, num, pricePerHour, sentence, usd } from '$lib/format';
 import { prefs } from '$lib/prefs';
@@ -70,7 +70,7 @@ export default function TrainingSection(props: { s: RunNewState }) {
             <div class="field runon" class:invalid={!!err().runon}>
               <div class="dev-top"><label for="runon">Run on</label></div>
               <Select id="runon" bind:value={cp.target} onchange={(v) => cp.choose(v)} invalid={!!err().runon} describedby={err().runon ? 'runon-error' : 'runon-hint'}
-                options={[{ value: LOCAL, label: 'This machine' }, ...(cp.connections.data ?? []).map((c) => ({ value: c.id, label: c.status === 'error' ? `${c.name} · ${c.error ?? 'check failed'}` : c.account ? `${c.name} · ${c.account}` : c.name, short: c.name, disabled: c.status === 'error', title: c.error ?? undefined }))]} />
+                options={runOnOptions(cp.connections.data, LOCAL)} />
               {err().runon ? (
                 <div class="dev-line">
                   <AlertLine id="runon-error" text={err().runon!} />
@@ -95,7 +95,7 @@ export default function TrainingSection(props: { s: RunNewState }) {
                   ) : (
                     <>
                       <Select id="offer" value={cp.offerId.get() ?? ''} onchange={(v) => (cp.offerId.set(v), cp.offerChosen.set(true))} disabled={!offers()} invalid={!!err().offer} describedby={err().offer ? 'offer-error' : 'offer-hint'}
-                        options={offers() ? menuOrder(offers()!).map((o) => ({ value: o.id, label: [offerLine(o, prefs.units), pricePerHour(o.price_per_hour), availabilityNote(o.availability)].filter(Boolean).join(' · '), short: offerLine({ ...o, detail: null }, prefs.units), disabled: o.availability === 'none' })) : [{ value: cp.offerId.get() ?? '', label: 'Loading offers…' }]} />
+                        options={offerOptions(offers(), cp.offerId.get(), prefs.units)} />
                       {err().offer ? <AlertLine id="offer-error" text={err().offer!} />
                         : chosen() ? (
                           <p class="dev-hint num" id="offer-hint"><Meta><span class="price">{cp.connection.get()?.provider === 'colab' ? 'Colab compute units' : chosen()!.price_per_hour === null ? 'Not billed' : pricePerHour(chosen()!.price_per_hour)}</span>{chosen()!.detail ? <span>{chosen()!.detail}</span> : null}{chosen()!.region ? <span>{chosen()!.region}</span> : null}{availabilityNote(chosen()!.availability) ? <span>{availabilityNote(chosen()!.availability)}</span> : null}</Meta></p>
@@ -355,12 +355,11 @@ css`
   @media (pointer: coarse) { .dev-detail summary, .sw-field :global(.switch) { min-height: 44px; } .advanced summary { height: 44px; } }
   @media (max-width: 1279px) { .aug { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: var(--space-4); } }
   @media (max-width: 767px) {
-    .fields { grid-template-columns: minmax(0, 1fr); }
+    .fields, .aug { grid-template-columns: minmax(0, 1fr); }
     .fields > .sw-field { grid-row: auto; grid-template-rows: none; }
     .aug-line.wide-only { display: none; }
     .aug-line.phone-only { display: block; padding-block: var(--space-2); white-space: normal; }
     .aug-line.phone-only > span { white-space: nowrap; }
-    .aug { grid-template-columns: minmax(0, 1fr); }
     .aug-preview { position: static; order: -1; }
   }
 `;

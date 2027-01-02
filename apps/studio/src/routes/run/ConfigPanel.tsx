@@ -271,16 +271,14 @@ css`
   :global(.ident.run-id) { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .act-tip { display: inline-flex; }
   .cli { display: grid; gap: var(--space-1); margin-top: var(--space-4); min-width: 0; }
-  .cli :global(.callout) { margin-top: var(--space-1); }
   .cli :global(.c-title), .cli :global(.c-msg) { display: block; overflow-wrap: anywhere; }
-  .shell { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-6); }
   .col { display: grid; gap: var(--space-4); align-content: start; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 0; align-content: start; container-type: inline-size; }
   .group { grid-column: 1 / -1; margin-bottom: var(--space-1); }
   dt, dd { padding: 4px 0; border-bottom: 1px solid var(--line-subtle); }
   details { margin-top: var(--space-3); }
-  details + details { margin-top: var(--space-1); }
+  .cli :global(.callout), details + details { margin-top: var(--space-1); }
   summary { display: flex; align-items: center; gap: var(--space-2); height: 28px; font-size: var(--type-sm-size); color: var(--text-secondary); cursor: pointer; list-style: none; }
   @media (pointer: coarse) { summary { height: 44px; } }
   summary::before { content: ''; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
@@ -300,7 +298,6 @@ css`
   td.c-name { width: 60%; max-width: 0; }
   .sw { box-shadow: 0 0 0 1px var(--class-halo); }
   .delta { font-size: var(--type-sm-size); white-space: nowrap; }
-  .delta.up { color: var(--text-secondary); }
   .bar-col { width: 20%; min-width: 40px; }
   .bar { display: block; height: 4px; border-radius: 2px; background: var(--bg-active); overflow: hidden; }
   th.delta-h { white-space: nowrap; }
@@ -314,12 +311,12 @@ css`
   .ckpt-meta { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .ckpt-body { display: grid; gap: var(--space-2); padding-top: var(--space-1); min-width: 0; }
   .ckpt-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
-  .ckpt-shell, .ckpt-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .shell, .ckpt-shell, .ckpt-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .ckpt-check { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); cursor: pointer; width: fit-content; }
   .ckpt-check input { position: absolute; opacity: 0; width: 1px; height: 1px; }
   .cbox { display: grid; place-items: center; width: 14px; height: 14px; border-radius: var(--radius-xs); border: 1px solid var(--line-control); background: var(--bg-inset); color: transparent; flex-shrink: 0; }
   .ckpt-check input:checked + .cbox { border-color: var(--text-primary); background: var(--text-primary); color: var(--bg-panel); }
   .ckpt-check input:focus-visible + .cbox { outline: var(--size-focus-ring) solid var(--focus); outline-offset: 2px; }
-  .ckpt-hint .mono, .ckpt-check .mono { color: var(--text-secondary); }
+  .delta.up, .ckpt-hint .mono, .ckpt-check .mono { color: var(--text-secondary); }
   @media (pointer: coarse) { .ckpt-toggle { min-height: 44px; } }
 `;

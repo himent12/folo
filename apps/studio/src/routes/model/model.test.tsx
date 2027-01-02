@@ -7,6 +7,7 @@ import { fromModelEval, type Evaluation } from '$lib/api/evaluation';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import { modelsChanged } from '$lib/api/models';
+import { makeModel as baseModel } from '$lib/api/testHelpers.testing';
 import type { Model, ModelEval, ThresholdCalibration } from '$lib/api/types';
 import { comparable, unlike, unlikeCondition, versusYolo26n } from '$lib/benchmarks';
 import { metric } from '$lib/format';
@@ -34,10 +35,7 @@ import {
 import PrCurves from './PrCurves';
 
 const SYS = { cpu: { name: 'cpu', threads: 1, util: 0 }, memory: { used_bytes: 0, total_bytes: 1 }, gpus: [] };
-const makeModel = (over: Partial<Model> = {}): Model => ({
-  id: 'm_x', name: 'shapes-n-best', arch: 'folo-n', imgsz: 640, classes: ['a'],
-  params: 2_624_064, flops_g: 6.5, bytes: 5_400_000, created: '2026-11-01T00:00:00Z', run_id: null, metrics: null, ...over,
-});
+const makeModel = (over: Partial<Model> = {}): Model => baseModel({ id: 'm_x', name: 'shapes-n-best', arch: 'folo-n', classes: ['a'], params: 2_624_064, flops_g: 6.5, bytes: 5_400_000, created: '2026-11-01T00:00:00Z', ...over });
 const asServer = (api: MockApi) => Object.defineProperty(api, 'mock', { value: false }) as MockApi;
 const mkApi = (patch?: (a: MockApi) => void) => { const a = new MockApi('normal', 0); patch?.(a); return a; };
 const radio = (label: string, root: ParentNode = document) => findRadio(label, root)!;
