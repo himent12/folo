@@ -69,6 +69,27 @@ pub(crate) fn check_resume_vae(kind: &str, latent: bool, vae: Option<&Path>) -> 
     }
 }
 
+/// Rejects a validation split whose longest episode is shorter than `context_len + horizon`.
+pub(crate) fn check_val_episode_lengths(
+    val_ds: Option<&dyn WorldDataset>,
+    eval_every: u32,
+    context_len: usize,
+    horizon: usize,
+    horizon_name: &str,
+    hint: impl FnOnce(usize) -> String,
+) -> Result<(), CliError> {
+    let Some(val_ds) = val_ds.filter(|_| eval_every > 0) else { return Ok(()) };
+    let needed = context_len.saturating_add(horizon);
+    let longest = (0..val_ds.len()).map(|i| val_ds.episode_len(i)).max().unwrap_or(0);
+    if longest < needed {
+        return Err(invalid_config(format!(
+            "validation split longest episode has {longest} frames, but context ({context_len}) + {horizon_name} ({horizon}) requires at least {needed}"
+        ))
+        .hint(hint(longest)));
+    }
+    Ok(())
+}
+
 /// Tensor-core requests precede device initialization. Check AMP support only once placement succeeds.
 pub(crate) fn training_device(
     command: &str,
@@ -123,22 +144,19 @@ pub(super) fn train(mut args: WorldTrainArgs, out: Out) -> Result<(), CliError> 
 
     // Preflight validation split length against context_len + eval_horizon before training begins
     // so short auto-detected validation episodes do not fail after burning an epoch.
-    if let Some(ref vds) = val_ds
-        && cfg.eval_every > 0
-    {
-        let needed = cfg.model.context_len + cfg.eval_horizon;
-        let longest = (0..vds.len()).map(|i| vds.episode_len(i)).max().unwrap_or(0);
-        if longest < needed {
-            return Err(invalid_config(format!(
-                "validation split longest episode has {longest} frames, but context ({}) + eval_horizon ({}) requires at least {needed}",
-                cfg.model.context_len, cfg.eval_horizon
-            ))
-            .hint(format!(
+    check_val_episode_lengths(
+        val_ds.as_deref(),
+        cfg.eval_every,
+        cfg.model.context_len,
+        cfg.eval_horizon,
+        "eval_horizon",
+        |longest| {
+            format!(
                 "lower `--eval-horizon` to at most {}, pass `--no-val` / `--eval-every 0`, or generate longer episodes",
                 longest.saturating_sub(cfg.model.context_len).max(1)
-            )));
-        }
-    }
+            )
+        },
+    )?;
 
     // Reserve/check `--out` before claiming so fresh runs never overwrite an unrelated run's weights.
     let claim = claim_output(args.out.as_deref(), args.resume.as_deref())?;

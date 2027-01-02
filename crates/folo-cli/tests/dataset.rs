@@ -9,8 +9,7 @@ mod dataset_split_voc;
 use std::path::PathBuf;
 
 use common::{
-    Cli, DirLink, assert_contains_all, assert_match, run_cmd_json, s, try_file_symlink, varr, vs, vu,
-    write_files,
+    Cli, DirLink, assert_contains_all, assert_match, s, try_file_symlink, varr, vs, vu, write_files,
 };
 use serde_json::{Value, json};
 
@@ -443,10 +442,7 @@ fn check_flags_dangling_symlinks_portably() {
         assert!(!issues.iter().any(|i| i["kind"] == "empty_image" && i["file"] == "images/train/000000.jpg"));
     }
 
-    let (code, lines, _) = run_cmd_json(
-        Cli::at(&ds).cwd(&ds).cmd("dataset synth", true).args(["", "--images", "2", "--imgsz", "32"]),
-    );
-    assert!(code == 2 && lines.last().unwrap()["error"]["code"] == "usage");
+    Cli::at(&ds).cwd(&ds).err_extra(2, "usage", "dataset synth", &["", "--images", "2", "--imgsz", "32"]);
     assert!(ds.join("data.yaml").is_file() && ds.join("images/train").is_dir());
 }
 

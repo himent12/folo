@@ -6,8 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{
-    Cli, Served, assert_match, json_lines, run_cmd_timeout, s as ps, save_tiny_model, spawn_serve, varr,
-    vs as s, vstr,
+    Cli, Served, assert_match, json_lines, s as ps, save_tiny_model, serve_and_warm, varr, vs as s, vstr,
 };
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
@@ -40,10 +39,7 @@ fn serve(t: &Path, extra: &str) -> (Served, folo_client::Client) {
     let c = base(Some(t))
         .env("RUST_LOG", "warn")
         .cmd(&format!("serve --port 0 --device cpu --data-dir @home {extra}"), true);
-    let served = spawn_serve(c, DEADLINE, false);
-    let client = folo_client::Client::with_timeouts(&served.url, Duration::from_secs(5), DEADLINE);
-    client.get::<Value>("/system").expect("folo serve answers /api/system");
-    (served, client)
+    serve_and_warm(c, DEADLINE)
 }
 
 #[test]
@@ -170,23 +166,10 @@ fn concurrent_bench_create_keeps_successful_source_registered() {
             let (data, url) = (data.clone(), served.url.clone());
             std::thread::spawn(move || {
                 b.wait();
-                let mut cmd = base(None).cmd("", false);
-                cmd.args([
-                    "bench",
-                    "create",
-                    &name,
-                    "--data",
-                    ps(&data),
-                    "--split",
-                    split,
-                    "--plan",
-                    PLAN,
-                    "--server",
-                    &url,
-                    "--json",
-                ]);
-                let (c, o, e) = run_cmd_timeout(cmd, DEADLINE);
-                (c, json_lines(&o), e)
+                base(None).run_extra(
+                    "bench create",
+                    &[&name, "--data", ps(&data), "--split", split, "--plan", PLAN, "--server", &url],
+                )
             })
         };
         let (h_test, h_val) = (

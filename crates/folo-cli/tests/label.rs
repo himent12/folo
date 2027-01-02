@@ -6,22 +6,12 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{Cli, assert_match, s as ps, spawn_serve, varr, vs as s, vstr, write_rgb};
+use common::{Cli, assert_match, s as ps, serve_and_warm, varr, vs as s, vstr, write_rgb, write_script};
 use folo_test_support::TestDir;
-use serde_json::{Value, json};
+use serde_json::json;
 
 const DEADLINE: Duration = Duration::from_secs(60);
 const REPLY: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"{\"images\":[{\"image\":1,\"boxes\":[[\"car\",16,4.8,48,28.8]]}]}","usage":{"input_tokens":600,"output_tokens":40},"total_cost_usd":0.001}"#;
-
-fn write_script(path: &Path, body: &str) -> PathBuf {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).unwrap();
-    }
-    std::fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    common::make_exec(path);
-    path.to_path_buf()
-}
 
 fn fake_claude(dir: &Path) -> PathBuf {
     if cfg!(windows) {
@@ -159,9 +149,7 @@ fn label_through_a_folo_serve() {
     let t = TestDir::new("cli-label-serve");
     let dir = photos(&t.join("photos"));
     let cmd = base_cli(&t, None).env("RUST_LOG", "warn").cmd("serve --port 0 --data-dir @home", true);
-    let served = spawn_serve(cmd, DEADLINE, false);
-    let warm = folo_client::Client::with_timeouts(&served.url, Duration::from_secs(5), DEADLINE);
-    warm.get::<Value>("/system").expect("folo serve answers /api/system");
+    let (served, warm) = serve_and_warm(cmd, DEADLINE);
 
     let (env_d, env_s) =
         (label_cli(&t, None, "--data-dir @home"), label_cli(&t, None, &format!("--server {}", served.url)));

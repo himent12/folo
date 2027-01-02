@@ -9,11 +9,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{
-    Cli, DEFAULT_TIMEOUT, assert_describe_has, assert_match, json_lines, run_cmd_timeout, spawn_serve,
-    tiny_omni, varr, vmap_str, vs, vstr, vstrs,
+    Cli, DEFAULT_TIMEOUT, assert_describe_has, assert_match, spawn_serve, tiny_omni, varr, vmap_str, vs,
+    vstr, vstrs,
 };
 use folo_test_support::TestDir;
-use serde_json::{Value, json};
+use serde_json::json;
 
 const DEADLINE: Duration = Duration::from_secs(60);
 
@@ -78,14 +78,7 @@ fn mock_server_end_to_end_generate_train_and_policies() {
         .cmd("serve --mock --port 0 --web-dir @no-web", true);
     let served = spawn_serve(serve_cmd, DEFAULT_TIMEOUT, false);
     let srv = rl(&dir, &format!("--server {}", served.url));
-    let with_goal = |spec: &str, goal: &str| -> Vec<Value> {
-        let mut cmd = srv.cmd(spec, true);
-        cmd.args(["--goal", goal]);
-        let (code, stdout, stderr) = run_cmd_timeout(cmd, DEADLINE);
-        let recs = json_lines(&stdout);
-        assert_eq!(code, 0, "{spec}: {stderr}\n{recs:?}");
-        recs
-    };
+    let with_goal = |spec: &str, goal: &str| srv.lines_extra(spec, &["--goal", goal]);
     assert_agents(&srv);
 
     let bases_v = srv.one("base-models");

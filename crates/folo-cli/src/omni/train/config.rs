@@ -325,22 +325,6 @@ pub(super) fn apply_resume_overrides(
     Ok(saved)
 }
 
-pub(super) fn check_val_episode_lengths(
-    val_ds: &dyn WorldDataset,
-    context_len: usize,
-    val_horizon: usize,
-) -> Result<(), CliError> {
-    let needed = context_len.saturating_add(val_horizon);
-    let longest = (0..val_ds.len()).map(|i| val_ds.episode_len(i)).max().unwrap_or(0);
-    if longest < needed {
-        return Err(invalid_config(format!(
-            "validation split longest episode has {longest} frames, but context ({context_len}) + val_horizon ({val_horizon}) requires at least {needed}"
-        ))
-        .hint("pass `--no-val` or `--val-every 0`, lower `--context`, or generate longer episodes"));
-    }
-    Ok(())
-}
-
 pub(super) fn derive_step_budget_epochs(max_steps: u64, steps_per_epoch: u64) -> u32 {
     max_steps.div_ceil(steps_per_epoch.max(1)).clamp(1, u64::from(u32::MAX)) as u32
 }

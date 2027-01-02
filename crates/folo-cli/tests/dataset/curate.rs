@@ -1,7 +1,7 @@
 //! Integration tests for `folo dataset merge`, `folo dataset filter`, `folo dataset export`,
 //! and `folo dataset check --perceptual` (64-bit `dHash` near-duplicate and cross-split leakage detection).
 
-use crate::common::{Cli, assert_match, run_cmd_json, varr, vs, vu, write_files};
+use crate::common::{Cli, assert_match, varr, vs, vu, write_files};
 use serde_json::{Value, json};
 
 fn textured_image(seed: u8) -> image::RgbImage {
@@ -111,12 +111,13 @@ fn dataset_export_coco_modes_splits_and_errors() {
     let t = Cli::new("cli-dataset-export-coco");
     t.ok("dataset synth @src --images 10 --imgsz 64 --classes circle,square --seed 13");
 
-    let (rc, lines, err) = run_cmd_json(
-        t.cmd("dataset export @src --out @coco_copy --format coco --pretty", true)
-            .args(["--description", "sprint 14 export"]),
-    );
-    assert_eq!(rc, 0, "{err}");
-    let rec = lines.into_iter().last().unwrap();
+    let rec = t
+        .lines_extra(
+            "dataset export @src --out @coco_copy --format coco --pretty",
+            &["--description", "sprint 14 export"],
+        )
+        .pop()
+        .unwrap();
     let exp = json!({"from": "yolo", "format": "coco", "images": "copy", "pretty": true, "categories": 2});
     assert_match(&rec, exp);
     assert_eq!(vu(&rec["splits"]["train"]) + vu(&rec["splits"]["val"]), 10);

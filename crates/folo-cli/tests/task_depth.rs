@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use common::{
     Cli, assert_annotated, assert_contains_all, assert_files, assert_match, assert_no_temp_files,
-    assert_omits, events_of, read_json, save_tiny_model, vf, vmap_str, vs, vu,
+    assert_omits, events_of, log_messages as said, read_json, save_tiny_model, vf, vmap_str, vs, vu,
 };
 use folo_core::Tensor;
 use folo_core::rng::Rng;
@@ -239,11 +239,6 @@ fn a_depth_model_is_exported_and_runs_on() {
         (&wide["inputs"][0]["shape"], &wide["outputs"][0]["shape"]),
         (&json!([1, 3, 32, 64]), &json!([1, 1, 8, 16]))
     );
-}
-
-/// The messages of the log lines of a run.
-fn said(lines: &[Value]) -> Vec<String> {
-    events_of(lines, "log").iter().map(|l| vs(&l["message"]).to_string()).collect()
 }
 
 /// The smallest size, so that a run is short.

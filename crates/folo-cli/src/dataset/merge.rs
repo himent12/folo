@@ -13,7 +13,7 @@ use crate::output::{CliError, Out};
 
 use super::{
     check_convert_output_outside, check_split_manifests, ensure_empty_output, invalid_ds, open,
-    output_data_error, split::split_config, splits_json,
+    output_data_error, split::split_config, splits_json, unmatched_class_names,
 };
 
 fn invalid_merge(message: impl Into<String>) -> CliError {
@@ -107,20 +107,13 @@ fn find_unmatched_rules(
 ) -> (Vec<String>, Vec<String>) {
     let known: HashSet<String> =
         datasets.iter().flat_map(|ds| ds.classes.iter()).map(|c| normalize.key(c)).collect();
-    let collect = |items: Vec<&str>| {
-        let mut seen = HashSet::new();
-        items
-            .into_iter()
-            .filter(|s| {
-                let key = normalize.key(s);
-                !known.contains(&key) && seen.insert(key)
-            })
-            .map(str::to_string)
-            .collect()
-    };
     (
-        collect(remap.iter().filter_map(|s| s.split_once('=').map(|(src, _)| src)).collect()),
-        collect(drop_class.iter().map(String::as_str).collect()),
+        unmatched_class_names(
+            &known,
+            remap.iter().filter_map(|s| s.split_once('=').map(|(src, _)| src)),
+            normalize,
+        ),
+        unmatched_class_names(&known, drop_class.iter().map(String::as_str), normalize),
     )
 }
 

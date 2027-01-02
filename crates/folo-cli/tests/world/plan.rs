@@ -2,8 +2,8 @@
 //! `--frames`, synthetic initial state, `--compare-random`, `--json` schema, `describe`, and error codes).
 
 use crate::common::{
-    Cli, assert_contains_all, assert_describe_words, assert_match, events_of, folo_cmd, run_cmd,
-    save_tiny_vae, save_tiny_world, varr, vf, write_frames,
+    Cli, assert_contains_all, assert_describe_words, assert_match, events_of, save_tiny_vae, save_tiny_world,
+    varr, vf, write_frames,
 };
 use serde_json::json;
 
@@ -33,9 +33,10 @@ fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
     assert!(varr(&d["episode_returns"]).len() == 2 && varr(&d["random_episode_returns"]).len() == 2);
 
     save_tiny_world(&t.join("pong_tiny.folo"), "pong", false, None, true, 13);
-    let args = t.args("world plan --model @pong_tiny.folo --env pong --planner exhaustive --horizon 2 --branches 16 --steps 2 --episodes 1 --compare-random --device cpu --seed 3");
-    let (code, stdout, stderr) = run_cmd(folo_cmd().args(args));
-    assert_eq!(code, 0, "{stderr}");
+    let stdout = t.text(
+        "world plan --model @pong_tiny.folo --env pong --planner exhaustive --horizon 2 --branches 16 \
+         --steps 2 --episodes 1 --compare-random --device cpu --seed 3",
+    );
     assert_contains_all(&stdout, &["mpc (exhaustive)", "random", "return_gain"]);
 
     write_frames(

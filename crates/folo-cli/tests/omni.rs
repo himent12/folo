@@ -25,8 +25,8 @@ mod temporal_confidence;
 
 use common::{
     Cli, OmniOptions, assert_describe_words, assert_described_args, assert_files, assert_match, assert_near,
-    assert_omits, assert_scores_desc, described_arg, events_of, first_event, read_json, save_tiny_omni,
-    tiny_omni, varr, vf, vs, vu, write_rgb,
+    assert_omits, assert_scores_desc, described_arg, events_of, first_event, log_messages, read_json,
+    save_tiny_omni, tiny_omni, varr, vf, vu, write_rgb,
 };
 use folo_api::{OmniEvalReport, OmniRealWorldScorecard};
 use folo_core::rng::Rng;
@@ -182,12 +182,11 @@ fn omni_train_steps_resume_past_the_schedule() {
     t.ok("omni train --dataset @ds --output @run --scale tiny-test --mode joint --device cpu --steps 2 --batch 4 --context 2 --no-ema");
     for (extra, done, past) in [("--steps 2", 4, Some(2)), ("--steps 2", 6, Some(4)), ("--epochs 4", 8, None)]
     {
-        let (code, lines, err) =
-            t.run(&format!("omni train --dataset @ds --output @run --resume @run --device cpu {extra}"));
-        assert_eq!(code, 0, "{extra}: {err}");
+        let (lines, err) =
+            t.both(&format!("omni train --dataset @ds --output @run --resume @run --device cpu {extra}"));
         assert_match(lines.last().unwrap(), json!({"event": "done", "steps_completed": done}));
         // Said once, as text and as a log record.
-        let logs = events_of(&lines, "log");
+        let logs = log_messages(&lines);
         assert_eq!(
             (logs.len(), err.matches("schedule ended").count()),
             (past.iter().len(), past.iter().len())
@@ -196,7 +195,7 @@ fn omni_train_steps_resume_past_the_schedule() {
             let want = format!(
                 "ended at step 2; training continues from step {step} at a constant base rate of 3.00e-4"
             );
-            assert!(vs(&logs[0]["message"]).contains(&want) && err.contains(&want), "{extra}: {err}");
+            assert!(logs[0].contains(&want) && err.contains(&want), "{extra}: {err}");
         }
     }
 }

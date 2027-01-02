@@ -9,7 +9,7 @@ use std::path::Path;
 
 use common::{
     Cli, assert_annotated, assert_files, assert_match, assert_no_temp_files, assert_omits,
-    assert_scores_desc, events_of, read_json, save_tiny_model, varr, vf, vmap_str, vs, vu,
+    assert_scores_desc, events_of, log_messages, read_json, save_tiny_model, varr, vf, vmap_str, vs, vu,
 };
 use folo_data::ImageFormat;
 use folo_data::dataset::classify::{SyntheticClassifyConfig, write_synthetic_image_folder};
@@ -30,7 +30,7 @@ fn trained(t: &Cli, task: &str, flags: &str, terms: &[&str], fitness: &str, logs
     let run = t.join(format!("runs/data-n-{task}"));
     let status: Vec<_> = events_of(&lines, "status").iter().map(|s| vs(&s["status"])).collect();
     assert_eq!(status, ["running", "completed"]);
-    let said: Vec<_> = events_of(&lines, "log").iter().map(|l| vs(&l["message"]).to_string()).collect();
+    let said = log_messages(&lines);
     assert!(said.len() == logs.len() && said.iter().zip(logs).all(|(a, b)| a.contains(b)), "{said:?}");
     let epochs = events_of(&lines, "epoch");
     assert_eq!(epochs.iter().map(|e| vu(&e["epoch"])).collect::<Vec<_>>(), [1]);

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::common::{
-    Cli, DirLink, assert_match, assert_omits, events_of, insert_meta_keys, read_json, run_cmd_json, varr, vf,
-    vs, vu, write_synth_yolo,
+    Cli, DirLink, assert_match, assert_omits, events_of, insert_meta_keys, read_json, varr, vf, vs, vu,
+    write_synth_yolo,
 };
 use super::{first_file, tiny_run};
 
@@ -518,9 +518,8 @@ fn predict_val_and_export_reject_invalid_args_before_opening_model() {
 
     std::fs::write(t.join("existing.png"), b"x").unwrap();
     t.err_msg(2, "usage", "--save", "predict --model none.folo a.jpg --save @existing.png");
-    let (code, lines, _) = run_cmd_json(t.cmd("predict --model none.folo a.jpg", true).args(["--save", ""]));
-    let e = &lines.last().unwrap()["error"];
-    assert!(code == 2 && e["code"] == "usage" && vs(&e["message"]).contains("--save"), "{e}");
+    let e = t.err_extra(2, "usage", "predict --model none.folo a.jpg", &["--save", ""]);
+    assert!(vs(&e["message"]).contains("--save"), "{e}");
 
     let exp = t.sub("export --model none.folo");
     exp.usages(&["--format onnx --project-neck --half", "--format folo --project-neck"]);

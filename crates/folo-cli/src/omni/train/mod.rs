@@ -27,7 +27,9 @@ use crate::cli::OmniTrainArgs;
 use crate::output::{CliError, Out};
 use crate::output_file::require_model_exists;
 use crate::train::{RUN_LOCK, RUN_MARKER};
-use crate::world::train::{check_out_dir_safety, check_resume_vae, claim_run_dir, training_device};
+use crate::world::train::{
+    check_out_dir_safety, check_resume_vae, check_val_episode_lengths, claim_run_dir, training_device,
+};
 use crate::world::vae::load_world_vae_model;
 use crate::world::{
     device_label, invalid_config, open_training_dataset, parse_size, run_weights_json, watch_run_stop,
@@ -36,8 +38,8 @@ use crate::world::{
 use super::omni_error;
 use config::{
     MAX_OMNI_TRAIN_SIZE, ResumeCheckpointInfo, apply_resume_overrides, build_fresh_train_config,
-    check_val_episode_lengths, derive_step_budget_epochs, estimate_world_steps_per_epoch, is_sota_objective,
-    is_sota_v2_objective, read_resume_checkpoint, validate_train_args,
+    derive_step_budget_epochs, estimate_world_steps_per_epoch, is_sota_objective, is_sota_v2_objective,
+    read_resume_checkpoint, validate_train_args,
 };
 
 pub(super) fn train(mut args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
@@ -285,13 +287,14 @@ fn build_world_trainer(
     let train_ds: Arc<dyn WorldDataset> = Arc::new(loaded.train);
     let vae = args.vae.as_deref().map(|path| load_world_vae_model(path, device).map(|v| v.0)).transpose()?;
 
+    let check_val = |every, ctx, horizon| {
+        check_val_episode_lengths(val_ds.as_deref(), every, ctx, horizon, "val_horizon", |_| {
+            "pass `--no-val` or `--val-every 0`, lower `--context`, or generate longer episodes".into()
+        })
+    };
     let (mut trainer, transfer) = if let Some(info) = resume_info {
         let cfg = apply_resume_overrides(args, info.train_cfg, &info.meta.model, device)?;
-        if let Some(ref vds) = val_ds
-            && cfg.val_every > 0
-        {
-            check_val_episode_lengths(vds.as_ref(), info.meta.model.context_len, cfg.val_horizon)?;
-        }
+        check_val(cfg.val_every, info.meta.model.context_len, cfg.val_horizon)?;
         let ckpt = args.resume.as_deref().expect("checked");
         let trainer = match vae {
             Some(vae) => {
@@ -376,11 +379,7 @@ fn build_world_trainer(
                 estimate_world_steps_per_epoch(Arc::clone(&train_ds), &model_cfg, &train_cfg, &args.dataset)?;
             train_cfg.epochs = derive_step_budget_epochs(max_steps, steps_per_epoch);
         }
-        if let Some(ref vds) = val_ds
-            && train_cfg.val_every > 0
-        {
-            check_val_episode_lengths(vds.as_ref(), model_cfg.context_len, train_cfg.val_horizon)?;
-        }
+        check_val(train_cfg.val_every, model_cfg.context_len, train_cfg.val_horizon)?;
         let (model, transfer) = init_model(args, model_cfg)?;
         let trainer = match vae {
             Some(vae) => {

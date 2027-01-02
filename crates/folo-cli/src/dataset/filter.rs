@@ -12,8 +12,8 @@ use crate::cli::{FilterArgs, bounds};
 use crate::output::{CliError, Out};
 
 use super::{
-    format_name, invalid_ds, open_for_write, output_data_error, target_format_of, warn_skipped,
-    write_dataset_error, write_dataset_record,
+    format_name, invalid_ds, open_for_write, output_data_error, target_format_of, unmatched_class_names,
+    warn_skipped, write_dataset_error, write_dataset_record,
 };
 
 fn invalid_filter(message: impl Into<String>) -> CliError {
@@ -88,17 +88,11 @@ fn build_filter_config(args: &FilterArgs) -> Result<FilterConfig, CliError> {
 
 fn find_unmatched_classes(ds_classes: &[String], cfg: &FilterConfig) -> Vec<String> {
     let known: HashSet<String> = ds_classes.iter().map(|c| cfg.normalize.key(c)).collect();
-    let mut seen = HashSet::new();
-    cfg.include_classes
-        .iter()
-        .flatten()
-        .chain(&cfg.exclude_classes)
-        .filter(|name| {
-            let key = cfg.normalize.key(name);
-            !known.contains(&key) && seen.insert(key)
-        })
-        .cloned()
-        .collect()
+    unmatched_class_names(
+        &known,
+        cfg.include_classes.iter().flatten().chain(&cfg.exclude_classes).map(String::as_str),
+        cfg.normalize,
+    )
 }
 
 fn total_images(ds: &LoadedDataset) -> usize {

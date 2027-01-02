@@ -3,8 +3,8 @@
 //! `pack`/`split`/`import`, and SOTA ODE/self-forcing/shortcut/context-noise flags.
 
 use crate::common::{
-    Cli, assert_contains_all, assert_describe_has, assert_match, assert_near, events_of, folo_cmd, run_cmd,
-    run_cmd_json, s, save_tiny_model, varr, vf, vs, vu, write_frames,
+    Cli, assert_contains_all, assert_describe_has, assert_match, assert_near, events_of, s, save_tiny_model,
+    varr, vf, vs, vu, write_frames,
 };
 use serde_json::{Value, json};
 
@@ -197,15 +197,12 @@ fn world_recordings_that_go_on_after_done(t: &Cli) {
             std::fs::write(dir.join("actions.csv"), csv).unwrap();
         }
         for (args, list) in [
-            (
-                format!("world import --json --src @{src} --out @{src}_ds --val-fraction 0.0"),
-                "steps_after_done",
-            ),
-            (format!("world check --json @{src}_ds"), "issues"),
+            (format!("world import --src @{src} --out @{src}_ds --val-fraction 0.0"), "steps_after_done"),
+            (format!("world check @{src}_ds"), "issues"),
         ] {
-            let (rc, lines, text) = run_cmd_json(folo_cmd().args(t.args(&args)));
+            let (lines, text) = t.both(&args);
             let found = lines.last().unwrap()[list].as_array().unwrap();
-            assert_eq!((rc, found.len()), (0, mixed), "{text}");
+            assert_eq!(found.len(), mixed, "{text}");
             assert!(found.iter().all(|i| i["episode_id"] != format!("ep_{mixed}")), "{found:?}");
             assert_eq!(text.matches("goes on after done at step 1").count(), 3, "{text}");
             assert!(text.contains(more), "{text}");
@@ -239,10 +236,10 @@ fn world_import_grouped_csv_cwd_isolation_and_validation() {
     let ep0 = t.join("rec_with_custom_log/ep_00");
     write_frames(&ep0, 3, 32, 32, |f| format!("frames/{f:04}.png"), |_| [30, 120, 40]);
     std::fs::write(ep0.join("custom.csv"), "frame,action\n0,left\n1,right\n").unwrap();
-    let args = t.args("world import --json --src @rec_with_custom_log --out @rec_ds --mode auto --log custom.csv --val-fraction 0.0");
-    let (rc, lines, stderr) = run_cmd_json(folo_cmd().current_dir(&poison).args(args));
-    assert_eq!(rc, 0, "{stderr}");
-    assert_match(lines.last().unwrap(), json!({"mode": "frames", "episodes": {"total": 1}}));
+    let rec = Cli::at(&*t).cwd(&poison).ok(
+        "world import --src @rec_with_custom_log --out @rec_ds --mode auto --log custom.csv --val-fraction 0.0",
+    );
+    assert_match(&rec, json!({"mode": "frames", "episodes": {"total": 1}}));
 
     std::fs::write(t.join("not_a_dir.mp4"), b"bytes").unwrap();
     t.errs(&[
@@ -286,9 +283,10 @@ fn world_vae_train_progress_events_calibrated_scale_and_cache_ram() {
     assert!((0.05..=20.0).contains(&done_scale) && (done_scale - 1.0).abs() > 1e-3);
     assert_near(&t.ok("world vae inspect @vae_json/weights/best.folo")["latent_scale"], done_scale, 1e-6);
 
-    let hargs = t.args("world vae train --data @arena_ds --out @vae_human --downsample 4 --latent-channels 4 --base-channels 8 --groups 4 --size 32 --epochs 1 --batch 8 --cache ram --device cpu --seed 5");
-    let (hrc, hstdout, hstderr) = run_cmd(folo_cmd().args(hargs));
-    assert_eq!(hrc, 0, "{hstderr}");
+    let hstdout = t.text(
+        "world vae train --data @arena_ds --out @vae_human --downsample 4 --latent-channels 4 \
+         --base-channels 8 --groups 4 --size 32 --epochs 1 --batch 8 --cache ram --device cpu --seed 5",
+    );
     assert_contains_all(&hstdout, &["epoch 1/1", "val_psnr=", "latent_scale "]);
 }
 

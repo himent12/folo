@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{
-    Cli, DEFAULT_TIMEOUT, assert_described_args, assert_match, assert_mcp_mode, mcp_folo_info, read_json,
-    run_cmd_json, s, spawn_serve, vs,
+    Cli, DEFAULT_TIMEOUT, assert_described_args, assert_match, assert_mcp_mode, mcp_folo_info, read_json, s,
+    spawn_serve, vs,
 };
 use serde_json::{Value, json};
 
@@ -102,9 +102,7 @@ fn serve_tls_rejects_unpaired_missing_malformed_and_mismatched_files_upfront() {
         assert!(needle.is_none_or(|m| vs(&e["message"]).contains(m)), "{e}");
     }
     tls_at(&t).env("FOLO_TLS_CERT", s(&cert_p)).usage("serve --mock --port 0");
-    let (code, recs, _) =
-        run_cmd_json(t.cmd("serve --mock --port 0", true).args(["--tls-cert", "", "--tls-key", s(&key_a_p)]));
-    assert_eq!((code, recs.last().unwrap()["error"]["code"].as_str()), (2, Some("usage")));
+    t.err_extra(2, "usage", "serve --mock --port 0", &["--tls-cert", "", "--tls-key", s(&key_a_p)]);
 
     for (ca, want) in [("@does-not-exist.pem", 3), ("@bad.pem", 2)] {
         let (code, stdout, _) = t.run_raw(&format!("mcp --server https://127.0.0.1:1 --tls-ca {ca}"));

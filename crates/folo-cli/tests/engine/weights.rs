@@ -101,9 +101,7 @@ fn describe_and_val_say_how_far_the_run_of_a_checkpoint_got() {
     let tiny = tiny_run();
     let t = Cli::new("cli-epochs").cpu().with(&[&tiny.run.join("weights"), &tiny.data]);
     let val = |args: &str| {
-        let (code, mut lines, stderr) =
-            t.run(&format!("val --data {{1}} --imgsz 64 --batch 4 --model {args}"));
-        assert_eq!(code, 0, "{args}: {stderr}");
+        let (mut lines, stderr) = t.both(&format!("val --data {{1}} --imgsz 64 --batch 4 --model {args}"));
         (lines.pop().unwrap(), stderr)
     };
 

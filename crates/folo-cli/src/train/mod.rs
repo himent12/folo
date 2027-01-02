@@ -160,20 +160,28 @@ fn open_detector(path: &Path) -> Result<folo_nn::io::ModelFile, CliError> {
     folo_nn::io::ModelFile::open(path).map_err(|e| weights_error("train", path, e))
 }
 
+/// Reads a field from `folo.train` in a checkpoint header without loading tensors.
+fn checkpoint_train_field<T>(ckpt: &Path, read: impl FnOnce(&serde_json::Value) -> Option<T>) -> Option<T> {
+    folo_nn::io::ModelFile::open(ckpt).ok().and_then(|f| read(&f.checkpoint()?.train))
+}
+
 /// Whether `ckpt` belongs to a mixed-precision run (`folo.train.amp == true`).
 fn checkpoint_uses_amp(ckpt: &Path) -> bool {
-    folo_nn::io::ModelFile::open(ckpt)
-        .ok()
-        .and_then(|f| f.checkpoint().and_then(|c| c.train.get("amp")?.as_bool()))
-        == Some(true)
+    checkpoint_train_field(ckpt, |t| t.get("amp")?.as_bool()) == Some(true)
 }
 
 /// Stored `folo.train.device` of `ckpt`, used to initialize multi-GPU backends when `--resume`
 /// omits `--device`.
 fn checkpoint_device(ckpt: &Path) -> Option<String> {
-    folo_nn::io::ModelFile::open(ckpt)
-        .ok()
-        .and_then(|f| f.checkpoint().and_then(|c| c.train.get("device")?.as_str().map(str::to_string)))
+    checkpoint_train_field(ckpt, |t| t.get("device")?.as_str().map(str::to_string))
+}
+
+/// Returns `init_devices` when `spec` asks for all GPUs and initialization discovered at least one.
+pub(super) fn init_all_gpus<'a>(
+    spec: &str,
+    init_devices: Option<&'a [folo_core::Device]>,
+) -> Option<&'a [folo_core::Device]> {
+    init_devices.filter(|devs| !devs.is_empty() && folo_vision::train::is_all_gpus_spec(spec))
 }
 
 /// Removes the folder of a new run that failed before writing any checkpoint or step snapshot.
@@ -291,10 +299,7 @@ fn start(
             .hint("pass `--batch auto` alongside `--auto-batch-target`"));
         }
     }
-    if folo_vision::train::is_all_gpus_spec(&cfg.device)
-        && let Some(devs) = init_devices
-        && !devs.is_empty()
-    {
+    if let Some(devs) = init_all_gpus(&cfg.device, init_devices) {
         cfg.device = folo_vision::train::format_device_list(devs);
     }
     cfg.validate().map_err(|e| engine_error("train", e))?;

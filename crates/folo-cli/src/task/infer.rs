@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{Evaluation, Measured, Task, TaskFile, check_flags};
 use crate::bench::usage_err;
-use crate::cli::{ExportArgs, ExportFormatArg, InferRuntimeArgs, PrecisionArg, SplitArg, ValArgs, bounds};
+use crate::cli::{ExportArgs, ExportFormatArg, InferRuntimeArgs, PrecisionArg, ValArgs, bounds};
 use crate::engine::engine_error;
 use crate::infer::{
     ExportSource, ExportTarget, check_infer_args, check_infer_imgsz_usage, class_name, fused_source_error,
@@ -77,11 +77,7 @@ pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<
     let Measured { images, objects, mut metrics, columns, overall, per_class, notes, warnings, .. } =
         T::evaluate(&model, &on)?;
     let seconds = started.elapsed().as_secs_f64();
-    let split = match args.split {
-        SplitArg::Train => "train",
-        SplitArg::Val => "val",
-        SplitArg::Test => "test",
-    };
+    let split = args.split.as_str();
     for warning in warnings {
         out.human(format!("warning: {warning}"));
     }

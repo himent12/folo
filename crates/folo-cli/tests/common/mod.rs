@@ -56,6 +56,20 @@ pub fn first_event<'a>(lines: &'a [Value], event: &str) -> &'a Value {
     lines.iter().find(|v| v["event"] == event).unwrap_or_else(|| panic!("missing `{event}` in {lines:?}"))
 }
 
+/// Collect the message text of every `"log"` record in emission order.
+pub fn log_messages(lines: &[Value]) -> Vec<String> {
+    events_of(lines, "log").into_iter().map(|v| vstr(&v["message"])).collect()
+}
+
+/// Collect the message text of every `"warn"`-level `"log"` record in emission order.
+pub fn warn_messages(lines: &[Value]) -> Vec<String> {
+    events_of(lines, "log")
+        .into_iter()
+        .filter(|v| v["level"] == "warn")
+        .map(|v| vstr(&v["message"]))
+        .collect()
+}
+
 /// Read a JSON fixture or command output as the expected type.
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
@@ -139,6 +153,17 @@ pub fn assert_annotated(image: &Value) {
 pub fn make_exec(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Write an executable script file, creating parent directories and setting `0o755` on Unix.
+pub fn write_script(path: &Path, body: &str) -> PathBuf {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    make_exec(path);
+    path.to_path_buf()
 }
 
 enum CliRoot {
@@ -357,8 +382,7 @@ impl Cli {
         }
         cmd
     }
-    fn run_as(&self, cmd: Command, spec: &str) -> (i32, Vec<Value>, String) {
-        let mut cmd = self.build_cmd(cmd, spec, true);
+    fn run_cmd_out(&self, mut cmd: Command) -> (i32, Vec<Value>, String) {
         match self.timeout {
             Some(d) => {
                 let (c, o, e) = run_cmd_timeout(cmd, d);
@@ -366,6 +390,22 @@ impl Cli {
             }
             None => run_cmd_json(&mut cmd),
         }
+    }
+    fn run_as(&self, cmd: Command, spec: &str) -> (i32, Vec<Value>, String) {
+        self.run_cmd_out(self.build_cmd(cmd, spec, true))
+    }
+    /// Runs `spec` plus verbatim `extra` argv tokens (such as empty strings or values with spaces) with `--json`.
+    pub fn run_extra(&self, spec: &str, extra: &[&str]) -> (i32, Vec<Value>, String) {
+        let mut cmd = self.cmd(spec, true);
+        cmd.args(extra);
+        self.run_cmd_out(cmd)
+    }
+    /// Runs `spec` plus verbatim `extra` argv tokens with `--json`, asserts exit code `0`, and returns all stdout JSON lines.
+    #[track_caller]
+    pub fn lines_extra(&self, spec: &str, extra: &[&str]) -> Vec<Value> {
+        let (code, lines, stderr) = self.run_extra(spec, extra);
+        assert_eq!(code, 0, "{spec} {extra:?}: {stderr}");
+        lines
     }
     /// Runs `spec` with `--json`, asserts exit code `0`, and returns `(json_lines, stderr)`.
     #[track_caller]
@@ -404,9 +444,20 @@ impl Cli {
     /// Runs `spec` with `--json`, asserts `(exit, error.code)`, and returns the `error` object.
     #[track_caller]
     pub fn err(&self, exit: i32, want: &str, spec: &str) -> Value {
-        let (code, lines, stderr) = self.run(spec);
-        let v = lines.into_iter().last().unwrap_or_else(|| panic!("empty stdout for {spec}\n{stderr}"));
-        assert_eq!((code, v["error"]["code"].as_str()), (exit, Some(want)), "{spec}: {stderr}: {v}");
+        self.err_extra(exit, want, spec, &[])
+    }
+    /// Runs `spec` plus verbatim `extra` argv tokens (such as empty strings or values with spaces) with `--json`,
+    /// asserts `(exit, error.code)`, and returns the `error` object.
+    #[track_caller]
+    pub fn err_extra(&self, exit: i32, want: &str, spec: &str, extra: &[&str]) -> Value {
+        let (code, lines, stderr) = self.run_extra(spec, extra);
+        let v =
+            lines.into_iter().last().unwrap_or_else(|| panic!("empty stdout for {spec} {extra:?}\n{stderr}"));
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (exit, Some(want)),
+            "{spec} {extra:?}: {stderr}: {v}"
+        );
         v["error"].clone()
     }
     /// Like [`Cli::err`], also asserting that `error.message` contains `needle`.
@@ -714,6 +765,14 @@ pub fn spawn_serve(mut cmd: Command, timeout: Duration, capture_stderr: bool) ->
     assert_eq!(listening["event"], "listening", "{listening}");
     let url = vstr(&listening["url"]);
     Served { child, listening, url, first_line, stderr }
+}
+
+/// Spawn `folo serve` and verify it answers `/api/system` before returning the server and client.
+pub fn serve_and_warm(cmd: Command, timeout: Duration) -> (Served, folo_client::Client) {
+    let served = spawn_serve(cmd, timeout, false);
+    let client = folo_client::Client::with_timeouts(&served.url, Duration::from_secs(5), timeout);
+    client.get::<Value>("/system").expect("folo serve answers /api/system");
+    (served, client)
 }
 
 pub fn serve_cmd(

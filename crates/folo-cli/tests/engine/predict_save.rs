@@ -20,9 +20,8 @@ fn predict_save_overlaps_copies_and_keeps_records_in_order() {
     std::fs::write(t.join("out/b.jpg"), b"replaced").unwrap();
     let options = "--conf 0 --max-det 3";
     for batch in [1, 3] {
-        let (code, lines, human) =
-            t.run(&format!("predict --model @model.folo @in {options} --batch {batch} --save @out"));
-        assert_eq!(code, 0, "{human}");
+        let lines =
+            t.lines(&format!("predict --model @model.folo @in {options} --batch {batch} --save @out"));
         assert_eq!(lines.len(), names.len() + 1);
         for (line, name) in lines.iter().zip(names) {
             assert!(vs(&line["file"]).ends_with(name), "{name}: {line}");
@@ -66,7 +65,7 @@ fn predict_save_keeps_earlier_copies_when_planning_rejected_a_later_name() {
 #[cfg(unix)]
 #[test]
 fn predict_save_publishes_earlier_images_before_waiting_for_a_fifo() {
-    use super::common::{JsonPipe, folo_cmd, s};
+    use super::common::JsonPipe;
 
     let t = save_fixture("cli-predict-save-fifo");
     let image = std::fs::read(t.join("in/a/same.png")).unwrap();
@@ -78,12 +77,10 @@ fn predict_save_publishes_earlier_images_before_waiting_for_a_fifo() {
     assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
     for batch in ["1", "2"] {
         // In batches of two, the first batch holds the FIFO itself.
-        let (model, out) = (t.join("model.folo"), t.join("out").join(batch));
-        let run = JsonPipe::start(
-            folo_cmd()
-                .args(["predict", "--model", s(&model), s(&input), "--save", s(&out), "--batch", batch])
-                .args(["--device", "cpu", "--conf", "0", "--max-det", "1", "--json"]),
+        let spec = format!(
+            "predict --model @model.folo @frames --save @out/{batch} --batch {batch} --conf 0 --max-det 1"
         );
+        let run = JsonPipe::start(&mut t.cmd(&spec, true));
         if batch == "1" {
             // Nothing writes to the FIFO yet, so this record can only come before the wait for it.
             let first = run.next();

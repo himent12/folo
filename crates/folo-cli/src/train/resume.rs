@@ -18,7 +18,7 @@ use super::progress::progress_sink;
 use super::stop::RunClaim;
 use super::{
     ActiveTrainer, apply_distill_cli_flags, check_auto_batch_target, config::max_time_secs,
-    finalize_distill_after_sets, invalid_config, open_data, train_data,
+    finalize_distill_after_sets, init_all_gpus, invalid_config, open_data, train_data,
 };
 
 /// Makes `--resume` name the checkpoint itself, before a command reads anything from it: a run folder stands for the
@@ -113,14 +113,7 @@ pub(super) fn resume(
     }
     let device_explicit = args.explicit.iter().any(|f| f == "device");
     let device_spec = if device_explicit { args.device.as_str() } else { stored.device.as_str() };
-    let normalized_all = if folo_vision::train::is_all_gpus_spec(device_spec)
-        && let Some(devs) = init_devices
-        && !devs.is_empty()
-    {
-        Some(devs.to_vec())
-    } else {
-        None
-    };
+    let normalized_all = init_all_gpus(device_spec, init_devices).map(<[_]>::to_vec);
     let mut devices = match &normalized_all {
         Some(devs) => devs.clone(),
         None => folo_vision::train::resolve_devices(device_spec).map_err(|e| engine_error("train", e))?,

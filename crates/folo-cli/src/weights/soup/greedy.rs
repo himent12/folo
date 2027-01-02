@@ -25,8 +25,7 @@ use serde_json::{Value, json};
 
 use super::{
     RecalInfo, RecalProvenance, check_soup_imgsz, empty_split_err, finalize_and_save_detector,
-    open_non_empty_split, precheck_detectors, recalibrate_on_device, resolve_soup_device, soup_nn_err,
-    soup_to_detector,
+    open_non_empty_split, precheck_detectors, recalibrate_on_device, soup_nn_err, soup_to_detector,
 };
 use crate::bench::rt_err;
 use crate::cli::FormatArg;
@@ -307,7 +306,7 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
     }
 
     let val_images = val_part.len();
-    let device = resolve_soup_device(cfg.device_spec)?;
+    let device = crate::world::resolve_world_device("weights soup", cfg.device_spec)?;
     let half_fallback = cfg.half.then(|| f16_unavailable(device)).flatten();
     if let Some(why) = &half_fallback {
         eprintln!("note: --half: {why}");
