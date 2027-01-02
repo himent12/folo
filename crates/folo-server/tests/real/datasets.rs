@@ -12,36 +12,16 @@ use folo_test_support::TestDir;
 use serde_json::json;
 
 use crate::common::{
-    Http, create_dangling_link, dir_names, dir_names_opt, get_h, patch_json, read_json, write_shapes,
+    Http, create_dangling_link, dir_names, dir_names_opt, get_h, patch_json, read_json, write_files,
+    write_shapes,
 };
 
-fn write_coco(yolo: &Path, coco: &Path, images: usize) {
-    write_shapes(yolo, images, 5);
-    folo_data::convert::convert(&folo_data::open(yolo).unwrap(), coco, folo_data::Format::Coco).unwrap();
-}
-
-fn write_run(home: &Path, id: &str, ds: &Dataset) {
-    let dir = home.join("runs").join(id);
-    std::fs::create_dir_all(&dir).unwrap();
-    let run = json!({
-        "run": { "id": id, "name": id, "status": "completed", "config": { "dataset_id": ds.id },
-                 "created": "2026-11-01T00:00:00Z", "epoch": 1, "epochs": 1, "step": 1, "steps_per_epoch": 1,
-                 "device": "cpu" },
-        "dataset": { "id": ds.id, "name": ds.name, "path": ds.path, "format": ds.format },
-    });
-    std::fs::write(dir.join("run.json"), run.to_string()).unwrap();
-}
-
-fn count_kind(page: &IssuePage, kind: &str) -> usize {
-    page.issues.iter().filter(|i| i.kind == kind).count()
-}
-
-async fn issues(app: &Http, id: &str, q: &str) -> IssuePage {
-    app.get(&format!("/api/datasets/{id}/issues{q}")).await
-}
-
-fn has_issue(p: &IssuePage, kind: &str, needle: &str) -> bool {
-    p.issues.iter().any(|i| i.kind == kind && i.message.contains(needle))
+crate::test_fns! {
+    fn write_coco(yolo: &Path, coco: &Path, images: usize) => { write_shapes(yolo, images, 5); folo_data::convert::convert(&folo_data::open(yolo).unwrap(), coco, folo_data::Format::Coco).unwrap(); };
+    fn write_run(home: &Path, id: &str, ds: &Dataset) => write_files(&home.join("runs").join(id), &[("run.json", &json!({ "run": { "id": id, "name": id, "status": "completed", "config": { "dataset_id": ds.id }, "created": "2026-11-01T00:00:00Z", "epoch": 1, "epochs": 1, "step": 1, "steps_per_epoch": 1, "device": "cpu" }, "dataset": { "id": ds.id, "name": ds.name, "path": ds.path, "format": ds.format } }).to_string())]);
+    fn count_kind(page: &IssuePage, kind: &str) -> usize => page.issues.iter().filter(|i| i.kind == kind).count();
+    async fn issues(app: &Http, id: &str, q: &str) -> IssuePage => app.get(&format!("/api/datasets/{id}/issues{q}")).await;
+    fn has_issue(p: &IssuePage, kind: &str, needle: &str) -> bool => p.issues.iter().any(|i| i.kind == kind && i.message.contains(needle));
 }
 
 #[tokio::test]
@@ -169,7 +149,7 @@ async fn registry_and_index_cache_survive_restarts_and_track_changes() {
     assert_eq!(app3.ds_get(&ds.id).await.splits, Splits { train: 8, val: 1, test: 0 });
     assert_eq!(app3.ds_imgs(&ds.id, "?split=val").await.total, 1);
 
-    app3.del(&format!("/api/datasets/{}", ds.id)).await;
+    app3.ds_del(&ds.id).await;
     assert!(!cache.exists() && data.join("images/train/000000.png").is_file());
     assert!(Http::real_recheck(&home).ds_list().await.is_empty());
     assert!(dir_names(&home).iter().all(|n| !n.ends_with(".tmp")));
@@ -254,15 +234,16 @@ async fn external_sources_lists_deferred_roots_and_nested_data_dir_are_watched()
 
     // 1. External split directory + label edit tracking.
     let ext_ds = t.join("ext");
-    std::fs::create_dir_all(&ext_ds).unwrap();
-    std::fs::write(
-        ext_ds.join("data.yaml"),
-        format!(
-            "train: {}\nnames: [circle, square, triangle, star, ring, cross]\n",
-            q(shared.join("images/train"))
-        ),
-    )
-    .unwrap();
+    write_files(
+        &ext_ds,
+        &[(
+            "data.yaml",
+            &format!(
+                "train: {}\nnames: [circle, square, triangle, star, ring, cross]\n",
+                q(shared.join("images/train"))
+            ),
+        )],
+    );
     let ds = app.reg_ds(&ext_ds).await;
     let boxes = ds.stats.unwrap().boxes;
     assert_eq!(ds.splits.train, 8);
@@ -279,21 +260,22 @@ async fn external_sources_lists_deferred_roots_and_nested_data_dir_are_watched()
 
     // 2. Text list, recursive subdir, and rejected-then-fixed image watching.
     let src_ds = t.join("src");
-    std::fs::create_dir_all(&src_ds).unwrap();
     let list = shared.join("train.txt");
     let first: Vec<String> = (0..4)
         .map(|i| shared.join(format!("images/train/{i:06}.png")).to_string_lossy().into_owned())
         .collect();
     std::fs::write(&list, first.join("\n")).unwrap();
-    std::fs::write(
-        src_ds.join("data.yaml"),
-        format!(
-            "train: {}\nval: {}\nnames: [circle, square, triangle, star, ring, cross]\n",
-            q(list.clone()),
-            q(shared.join("images/val"))
-        ),
-    )
-    .unwrap();
+    write_files(
+        &src_ds,
+        &[(
+            "data.yaml",
+            &format!(
+                "train: {}\nval: {}\nnames: [circle, square, triangle, star, ring, cross]\n",
+                q(list.clone()),
+                q(shared.join("images/val"))
+            ),
+        )],
+    );
     let id = app.reg_ds(&src_ds).await.id;
     assert_eq!(app.ds_get(&id).await.splits, Splits { train: 4, val: 2, test: 0 });
     let mut more = first;
@@ -303,8 +285,7 @@ async fn external_sources_lists_deferred_roots_and_nested_data_dir_are_watched()
     std::fs::create_dir_all(shared.join("images/val/extra")).unwrap();
     std::fs::copy(shared.join("images/train/000005.png"), shared.join("images/val/extra/x.png")).unwrap();
     assert_eq!(app.ds_get(&id).await.splits.val, 3);
-    std::fs::create_dir_all(shared.join("images/val/broken")).unwrap();
-    std::fs::write(shared.join("images/val/broken/y.png"), b"not a png").unwrap();
+    write_files(&shared, &[("images/val/broken/y.png", "not a png")]);
     assert_eq!(app.ds_get(&id).await.splits.val, 3);
     std::fs::copy(shared.join("images/train/000006.png"), shared.join("images/val/broken/y.png")).unwrap();
     assert_eq!(app.ds_get(&id).await.splits.val, 4);
@@ -391,7 +372,7 @@ async fn registering_a_folder_again_returns_the_same_dataset() {
     drop(a);
     write_run(&home, "run_0001", &again);
     let a = Http::real_recheck(&home);
-    a.del(&format!("/api/datasets/{}", again.id)).await;
+    a.ds_del(&again.id).await;
     assert_eq!(a.reg_ds(&data.join("../shapes")).await.id, ids[0].id);
 }
 
@@ -413,7 +394,7 @@ async fn a_missing_folder_stays_listed_and_can_be_unregistered() {
     assert_eq!(app.ds_get(&ds.id).await.splits, ds.splits);
     std::fs::rename(&data, &moved).unwrap();
     let app2 = Http::real_recheck(&home);
-    app2.del(&format!("/api/datasets/{}", ds.id)).await;
+    app2.ds_del(&ds.id).await;
     assert!(app2.ds_list().await.is_empty());
 }
 
@@ -455,16 +436,15 @@ async fn a_registry_from_before_tombstones_loads_and_reconnects() {
     let t = TestDir::new("real-legacy-registry");
     let (home, data) = (t.join("home"), t.join("shapes"));
     write_shapes(&data, 6, 5);
-    std::fs::create_dir_all(&home).unwrap();
     let legacy = json!([{ "id": "ds_0bad", "name": "old", "path": data, "format": "yolo", "created": "2026-10-01T00:00:00Z" }]);
-    std::fs::write(home.join("datasets.json"), legacy.to_string()).unwrap();
+    write_files(&home, &[("datasets.json", &legacy.to_string())]);
     let app = Http::real_recheck(&home);
     let ds = app.ds_get("ds_0bad").await;
     assert_eq!((ds.name.as_str(), ds.splits.train + ds.splits.val), ("old", 6));
     drop(app);
     write_run(&home, "run_0002", &ds);
     let app = Http::real_recheck(&home);
-    app.del("/api/datasets/ds_0bad").await;
+    app.ds_del("ds_0bad").await;
     assert_eq!(read_json(&home.join("datasets.removed.json"))[0]["id"], "ds_0bad");
     assert_eq!(app.reg_ds(&data).await.id, "ds_0bad");
 }
@@ -703,14 +683,10 @@ async fn real_issues_report_and_refresh_dangling_links() {
     let reg_ext = |sub: &str, val: &str| {
         let dir = t.join(sub);
         write_shapes(&dir.join("data"), 10, 2);
-        std::fs::create_dir_all(dir.join("cfg/nested")).unwrap();
-        let yaml = dir.join("cfg/nested/data.yaml");
-        std::fs::write(
-            &yaml,
-            format!("path: ../../data\ntrain: images/train\nval: {val}\nnames: [circle, square, triangle]\n"),
-        )
-        .unwrap();
-        yaml
+        let yaml =
+            format!("path: ../../data\ntrain: images/train\nval: {val}\nnames: [circle, square, triangle]\n");
+        write_files(&dir, &[("cfg/nested/data.yaml", &yaml)]);
+        dir.join("cfg/nested/data.yaml")
     };
     let dead_val = t.join("ext_split/cfg/external/val_dead");
     std::fs::create_dir_all(dead_val.parent().unwrap()).unwrap();

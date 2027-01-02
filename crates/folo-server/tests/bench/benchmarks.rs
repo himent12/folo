@@ -36,7 +36,7 @@ async fn benchmarks_from_a_dataset_split_their_images_and_plans() {
         (json!({ "name": "b", "source": ds_src("ds_none", None) }), 404, "dataset_not_found", ""),
         (json!({ "name": "b", "source": { "kind": "label_job", "job_id": "lb_none" } }), 404, "label_job_not_found", ""),
     ]).await;
-    assert!(c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks.is_empty());
+    assert!(f.benches().await.is_empty());
 
     let val = c.ds_imgs(&ds.id, "?split=val").await;
     let b =
@@ -68,14 +68,7 @@ async fn benchmarks_from_a_dataset_split_their_images_and_plans() {
     let ten = f.bench(json!({ "name": "ten", "source": train, "max_images": 10, "seed": 9 })).await;
     let five = f.bench(json!({ "name": "five", "source": train, "max_images": 5, "seed": 9 })).await;
     let files = |p: BenchImagePage| p.images.into_iter().map(|i| i.file).collect::<Vec<_>>();
-    assert_eq!(
-        (
-            ten.images,
-            five.images,
-            c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks[0].id.as_str()
-        ),
-        (10, 5, five.id.as_str())
-    );
+    assert_eq!((ten.images, five.images, f.benches().await[0].id.as_str()), (10, 5, five.id.as_str()));
     assert_eq!(files(f.page(&ten.id, "").await)[..5], files(f.page(&five.id, "").await));
 
     let uri = b_uri(&b.id);
@@ -86,9 +79,9 @@ async fn benchmarks_from_a_dataset_split_their_images_and_plans() {
         "invalid_body",
     )
     .await;
-    let ren: Bench = c.put(&uri, json!({ "name": "renamed", "description": "a pond" })).await;
+    let ren = f.bench_put(&b.id, json!({ "name": "renamed", "description": "a pond" })).await;
     assert_eq!((&*ren.name, &*ren.fingerprint), ("renamed", &*b.fingerprint));
-    let planned: Bench = c.put(&uri, json!({ "plan": small_plan() })).await;
+    let planned = f.bench_put(&b.id, json!({ "plan": small_plan() })).await;
     assert!(planned.fingerprint != b.fingerprint && planned.plan.conditions.len() == 2);
 
     let truth = f.page(&b.id, "").await;
@@ -201,12 +194,7 @@ async fn label_job_source_events_lag_and_integrity() {
     let mut ev = f.events(&b.id).await;
     let (n, d) = ev.next_json(TIMEOUT).await;
     assert_eq!((&*n, d["id"].as_str()), ("bench", Some(&*b.id)));
-    let e: BenchEntry = c
-        .post(
-            &format!("{}/entries", b_uri(&b.id)),
-            external("truth", true, truth_predictions(&truth.images, None, 0.9)),
-        )
-        .await;
+    let e = f.post_entry(&b.id, external("truth", true, truth_predictions(&truth.images, None, 0.9))).await;
     let (n1, d1) = ev.next_json(TIMEOUT).await;
     assert_eq!((&*n1, d1["id"].as_str(), d1["status"].as_str()), ("entry", Some(&*e.id), Some("done")));
     let (n2, d2) = ev.next_json(TIMEOUT).await;
@@ -214,7 +202,7 @@ async fn label_job_source_events_lag_and_integrity() {
         (&*n2, d2["entries"].as_u64(), d2["best"]["entry_id"].as_str()),
         ("bench", Some(1), Some(&*e.id))
     );
-    let _: Bench = c.put(&b_uri(&b.id), json!({ "name": "pond 2" })).await;
+    f.bench_put(&b.id, json!({ "name": "pond 2" })).await;
     let (n3, d3) = ev.next_json(TIMEOUT).await;
     assert_eq!((&*n3, d3["name"].as_str()), ("bench", Some("pond 2")));
     c.del(&e_uri(&b.id, &e.id)).await;
@@ -226,7 +214,7 @@ async fn label_job_source_events_lag_and_integrity() {
     );
 
     for i in 0..1100 {
-        let _: Bench = c.put(&b_uri(&b.id), json!({ "name": format!("name {i}") })).await;
+        f.bench_put(&b.id, json!({ "name": format!("name {i}") })).await;
     }
     let (name, data) = ev.next_json(TIMEOUT).await;
     assert_eq!((&*name, data["name"].as_str()), ("bench", Some("name 1099")));
@@ -270,10 +258,7 @@ async fn label_job_source_events_lag_and_integrity() {
     chk(422, "image_decode_failed", "").await;
     std::fs::remove_file(&img).unwrap();
     chk(404, "image_not_found", "").await;
-    assert!(
-        f2.c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks.is_empty()
-            && dir_names_opt(&home2.join("bench")).is_empty()
-    );
+    assert!(f2.benches().await.is_empty() && dir_names_opt(&home2.join("bench")).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -296,10 +281,10 @@ async fn plans_seeds_and_the_leaderboard() {
         .bench(json!({ "name": "b", "source": src, "seed": 9_007_199_254_740_991u64, "plan": small_plan() }))
         .await;
     assert!(b.id.len() > 12);
-    let (uri, entries) = (b_uri(&b.id), format!("{}/entries", b_uri(&b.id)));
+    let uri = b_uri(&b.id);
     let images = f.page(&b.id, "").await.images;
 
-    let open: BenchEntry = c.post(&entries, open_entry("open", vec![])).await;
+    let open = f.post_entry(&b.id, open_entry("open", vec![])).await;
     assert!(
         c.err_put(&uri, json!({ "plan": { "conditions": [] } }), 409, "bench_frozen")
             .await
@@ -307,7 +292,7 @@ async fn plans_seeds_and_the_leaderboard() {
             .contains("running entry ('open')")
     );
     f.stop_entry(&b.id, &open.id).await;
-    let _: Bench = c.put(&uri, json!({ "plan": small_plan() })).await;
+    f.bench_put(&b.id, json!({ "plan": small_plan() })).await;
 
     let shifted: Vec<Value> = f
         .small_plan_truth(&b.id, 1.0, 0.6)
@@ -321,20 +306,17 @@ async fn plans_seeds_and_the_leaderboard() {
             r
         })
         .collect();
-    let complete: BenchEntry = c.post(&entries, external("complete", true, shifted)).await;
-    let pa: BenchEntry =
-        c.post(&entries, external("partial a", true, truth_predictions(&images, None, 1.0))).await;
-    let pb: BenchEntry =
-        c.post(&entries, external("partial b", true, truth_predictions(&images, None, 1.0))).await;
+    let complete = f.post_entry(&b.id, external("complete", true, shifted)).await;
+    let pa = f.post_entry(&b.id, external("partial a", true, truth_predictions(&images, None, 1.0))).await;
+    let pb = f.post_entry(&b.id, external("partial b", true, truth_predictions(&images, None, 1.0))).await;
     let (cs, ps) = (complete.score.clone().unwrap(), pa.score.clone().unwrap());
     assert!(!cs.partial && ps.partial && ps.total > cs.total && pb.score.unwrap().total == ps.total);
-    let running: BenchEntry = c.post(&entries, open_entry("running", vec![])).await;
-    let board: BenchEntryList = c.get(&entries).await;
+    let running = f.post_entry(&b.id, open_entry("running", vec![])).await;
     assert_eq!(
-        board.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        f.entries(&b.id).await.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
         ["complete", "partial a", "partial b", "running", "open"]
     );
-    let best = c.get::<Bench>(&uri).await.best.unwrap();
+    let best = f.bench_get(&b.id).await.best.unwrap();
     assert_eq!((best.entry_id, best.partial), (complete.id, false));
     f.stop_entry(&b.id, &running.id).await;
     c.err_put(&uri, json!({ "plan": { "conditions": [] } }), 409, "bench_frozen").await;
@@ -428,9 +410,8 @@ async fn model_entries_run_on_the_queue_and_agree_with_validation() {
                 && im.detections.len() as u32 - im.wrong + im.missed == im.image.boxes.len() as u32
         );
     }
-    let v: ValReport = c
-        .post("/api/val", json!({ "model_id": m, "dataset_id": ds.id, "split": "val", "preset": "fast" }))
-        .await;
+    let v =
+        c.val_report(json!({ "model_id": m, "dataset_id": ds.id, "split": "val", "preset": "fast" })).await;
     assert!(
         v.images == n
             && v.val.map50 > 0.0

@@ -96,8 +96,13 @@ test_fns! {
 impl Http {
     test_fns! {
         async fn register_base(&self, name: &str, path: &Path) -> RlBaseModel => self.created("/api/rl/base-models", json!({ "name": name, "path": path })).await;
+        async fn rl_bases(&self) -> Vec<RlBaseModel> => self.get::<RlBaseModelList>("/api/rl/base-models").await.models;
+        async fn rl_envs(&self, q: &str) -> Vec<RlEnv> => self.get::<RlEnvList>(&format!("/api/rl/envs{q}")).await.envs;
         async fn generate_envs(&self, agent: &str, base: &str, goal: &str, count: usize) -> GenerateRlEnvsResponse => self.created("/api/rl/envs/generate", generation(agent, base, goal, count)).await;
         async fn start_rl(&self, base: &str, envs: &[&str], extra: Value) -> RlRun => self.created("/api/rl/runs", tiny_rl_run(base, envs, extra)).await;
+        async fn rl_metrics(&self, id: &str) -> RlRunMetrics => self.get(&format!("/api/rl/runs/{id}/metrics")).await;
+        async fn rl_sse(&self, id: &str) -> common::SseStream => self.sse(&format!("/api/rl/runs/{id}/events")).await;
+        async fn rl_policies(&self) -> Vec<RlPolicy> => self.get::<RlPolicyList>("/api/rl/policies").await.policies;
     }
 }
 
@@ -115,7 +120,7 @@ async fn mock_rl_end_to_end_agents_base_models_generate_preview_and_run_sse() {
     let c = Http::mock_app();
 
     assert!(c.get::<Health>("/api/health").await.features.iter().any(|f| f == FEATURE_RL));
-    assert!(c.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_RL));
+    assert!(c.has_feature(FEATURE_RL).await);
 
     let agents: LabelAgentList = c.get("/api/rl/agents").await;
     assert!(agents.agents.len() == 3 && agents.agents.iter().all(|a| a.available));
@@ -124,15 +129,15 @@ async fn mock_rl_end_to_end_agents_base_models_generate_preview_and_run_sse() {
         [LabelAgentId::Claude, LabelAgentId::Codex, LabelAgentId::Antigravity]
     );
 
-    let bases: RlBaseModelList = c.get("/api/rl/base-models").await;
+    let bases = c.rl_bases().await;
     for kind in [RlBaseModelKind::Omni, RlBaseModelKind::World, RlBaseModelKind::Detect] {
-        assert!(bases.models.iter().any(|m| m.kind == kind));
+        assert!(bases.iter().any(|m| m.kind == kind));
     }
 
-    assert_eq!(c.get::<RlEnvList>("/api/rl/envs").await.envs.len(), 10);
+    assert_eq!(c.rl_envs("").await.len(), 10);
     c.err_del("/api/rl/envs/builtin:arena", 400, "invalid_body").await;
 
-    let omni_base = bases.models.iter().find(|m| m.kind == RlBaseModelKind::Omni).unwrap();
+    let omni_base = bases.iter().find(|m| m.kind == RlBaseModelKind::Omni).unwrap();
     let generated =
         c.generate_envs("codex", &omni_base.id, "Evade hazards while reaching glowing beacons", 3).await;
     assert!(generated.envs.len() == 3 && generated.rationale.is_some() && generated.usage.calls >= 1);
@@ -146,7 +151,7 @@ async fn mock_rl_end_to_end_agents_base_models_generate_preview_and_run_sse() {
         .start_rl(&omni_base.id, &envs, json!({ "iterations": 3, "episodes_per_env": 2, "dyna_rounds": 2 }))
         .await;
 
-    let mut sse = c.sse(&format!("/api/rl/runs/{}/events", run.id)).await;
+    let mut sse = c.rl_sse(&run.id).await;
     let events = sse.until_status(TIMEOUT, &["completed", "failed", "stopped"]).await;
     assert_eq!(events.last().unwrap().1["status"].as_str(), Some("completed"), "events: {events:?}");
 
@@ -154,9 +159,9 @@ async fn mock_rl_end_to_end_agents_base_models_generate_preview_and_run_sse() {
     assert_eq!((done.status, done.env_scores.len()), (RlRunStatus::Done, 2));
     let policy_id = done.policy_id.expect("policy created");
 
-    let metrics: RlRunMetrics = c.get(&format!("/api/rl/runs/{}/metrics", run.id)).await;
+    let metrics = c.rl_metrics(&run.id).await;
     assert_eq!((metrics.iterations.len(), metrics.env_scores.len()), (3, 2));
-    assert!(c.get::<RlPolicyList>("/api/rl/policies").await.policies.iter().any(|p| p.id == policy_id));
+    assert!(c.rl_policies().await.iter().any(|p| p.id == policy_id));
 
     let (_wh, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
     let _ = load_omni_actor_critic_from_bytes(bytes, folo_core::Device::Cpu).unwrap();
@@ -186,19 +191,18 @@ async fn real_agent_env_generation_claude_codex_antigravity_retry_and_failure() 
     );
     let c = Http::from_store(store.clone() as Arc<dyn Store>);
 
-    assert!(c.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_RL));
+    assert!(c.has_feature(FEATURE_RL).await);
     let agents: LabelAgentList = c.get("/api/rl/agents").await;
     assert_eq!(agents.agents.len(), 3);
 
     // 1. Real Vision detector (`detect`) base model
     common::save_model(dir.path(), "bot-detector", &["robot", "beacon", "mine"], 64, 11, false);
-    let bases: RlBaseModelList = c.get("/api/rl/base-models").await;
-    let det_base = bases
-        .models
-        .iter()
+    let det_base = c
+        .rl_bases()
+        .await
+        .into_iter()
         .find(|m| m.kind == RlBaseModelKind::Detect && m.name == "bot-detector")
-        .expect("detect model listed")
-        .clone();
+        .expect("detect model listed");
     assert!(!det_base.ready_for_direct_rl && det_base.classes == ["robot", "beacon", "mine"]);
 
     // Claude generates 3 environments tailored to the vision detector
@@ -246,23 +250,18 @@ async fn real_agent_env_generation_claude_codex_antigravity_retry_and_failure() 
     );
 
     // 4. Server-side GET /api/rl/envs query filtering (?source=, ?base_model_id=, ?difficulty=)
-    let filtered_det: RlEnvList =
-        c.get(&format!("/api/rl/envs?source=agent&base_model_id={}&difficulty=medium", det_base.id)).await;
-    assert_eq!(filtered_det.envs.len(), 1);
+    let filtered_det =
+        c.rl_envs(&format!("?source=agent&base_model_id={}&difficulty=medium", det_base.id)).await;
+    assert_eq!(filtered_det.len(), 1);
     assert_eq!(
-        (
-            filtered_det.envs[0].source,
-            filtered_det.envs[0].base_model_id.as_deref(),
-            filtered_det.envs[0].difficulty
-        ),
+        (filtered_det[0].source, filtered_det[0].base_model_id.as_deref(), filtered_det[0].difficulty),
         (RlEnvSource::Agent, Some(det_base.id.as_str()), RlEnvDifficulty::Medium)
     );
 
-    let filtered_builtin: RlEnvList = c.get("/api/rl/envs?source=builtin&difficulty=easy").await;
+    let filtered_builtin = c.rl_envs("?source=builtin&difficulty=easy").await;
     assert!(
-        !filtered_builtin.envs.is_empty()
+        !filtered_builtin.is_empty()
             && filtered_builtin
-                .envs
                 .iter()
                 .all(|e| e.source == RlEnvSource::Builtin && e.difficulty == RlEnvDifficulty::Easy)
     );

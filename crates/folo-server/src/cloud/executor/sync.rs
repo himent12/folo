@@ -10,7 +10,7 @@ use folo_client::Client;
 use folo_client::transfer::{self, Control, TransferError};
 use folo_data::{Dataset as _, LoadedDataset};
 
-use super::{ATTEMPTS, Exec, Halt, Synced, TRANSFER_LOG_EVERY, failed, file_fingerprint, size};
+use super::{Exec, Halt, Synced, TRANSFER_LOG_EVERY, failed, file_fingerprint, retry_worker, size};
 
 impl Exec {
     pub(super) fn sync(&mut self, client: &Client, ds: &LoadedDataset) -> std::result::Result<Synced, Halt> {
@@ -179,32 +179,10 @@ impl Exec {
         &self,
         what: &str,
         check_interrupted: bool,
-        mut call: impl FnMut() -> folo_client::Result<T>,
-        mut recover: impl FnMut() -> std::result::Result<Option<T>, Halt>,
+        call: impl FnMut() -> folo_client::Result<T>,
+        recover: impl FnMut() -> std::result::Result<Option<T>, Halt>,
     ) -> std::result::Result<T, Halt> {
-        let mut attempt = 1;
-        loop {
-            if check_interrupted {
-                self.interrupted()?;
-            }
-            match call() {
-                Ok(v) => return Ok(v),
-                Err(e) if e.is_transient() => {
-                    if let Some(v) = recover()? {
-                        return Ok(v);
-                    }
-                    if attempt >= ATTEMPTS {
-                        return Err(self.sync_or_preempted(format!("{what}: {e}")));
-                    }
-                    if check_interrupted {
-                        self.interrupted()?;
-                    }
-                    attempt += 1;
-                    self.wait(self.core.tuning.poll)?;
-                }
-                Err(e) => return Err(failed(e.code(), format!("{what}: {e}"))),
-            }
-        }
+        retry_worker(self, what, check_interrupted, call, recover, |m| self.sync_or_preempted(m))
     }
 }
 

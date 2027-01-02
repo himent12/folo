@@ -110,14 +110,17 @@ impl Runs {
         })
     }
 
-    /// Monotonic counter bumped whenever the worker starts or finishes a run.
-    pub fn activity(&self) -> u64 {
-        self.activity.load(Ordering::SeqCst)
-    }
-
-    /// True while any run is queued, training, or stopping.
-    pub fn busy(&self) -> bool {
-        !self.queue.lock().unwrap().runs.is_empty() || self.active.lock().unwrap().is_some()
+    crate::util::delegate_methods! {
+        /// Monotonic counter bumped whenever the worker starts or finishes a run.
+        pub fn activity(&self) -> u64 => self.activity.load(Ordering::SeqCst);
+        /// True while any run is queued, training, or stopping.
+        pub fn busy(&self) -> bool => !self.queue.lock().unwrap().runs.is_empty() || self.active.lock().unwrap().is_some();
+        /// Looks up a run entry by `id`.
+        pub fn get(&self, id: &str) -> Result<Arc<RunEntry>> => self.list.read().unwrap().iter().find(|e| e.id == id).cloned().ok_or_else(|| Error::not_found("run", id));
+        /// Returns run `id` with its current queue position.
+        pub fn snapshot(&self, id: &str) -> Result<Run> => { let e = self.get(id)?; self.record(&e) };
+        pub(super) fn record(&self, e: &RunEntry) -> Result<Run> => { let st = e.lock_live()?; Ok(Run { queue_position: self.queue.lock().unwrap().position(&e.id), ..st.file.shown() }) };
+        pub(super) fn position(&self, id: &str) -> Option<u32> => self.queue.lock().unwrap().position(id);
     }
 
     /// Acquires exclusive device access for a benchmark probe (`409 run_active` if busy).
@@ -147,17 +150,6 @@ impl Runs {
         Ok(guard)
     }
 
-    /// Looks up a run entry by `id`.
-    pub fn get(&self, id: &str) -> Result<Arc<RunEntry>> {
-        self.list
-            .read()
-            .unwrap()
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-            .ok_or_else(|| Error::not_found("run", id))
-    }
-
     /// Lists all run entries, newest first.
     pub fn entries(&self) -> Vec<Arc<RunEntry>> {
         let list = self.list.read().unwrap();
@@ -181,22 +173,6 @@ impl Runs {
             .filter(|(_, st)| !st.deleted)
             .map(|(e, st)| Run { queue_position: q.position(&e.id), ..st.file.shown() })
             .collect()
-    }
-
-    /// Returns run `id` with its current queue position.
-    pub fn snapshot(&self, id: &str) -> Result<Run> {
-        let e = self.get(id)?;
-        self.record(&e)
-    }
-
-    pub(super) fn record(&self, e: &RunEntry) -> Result<Run> {
-        let st = e.lock_live()?;
-        let q = self.queue.lock().unwrap();
-        Ok(Run { queue_position: q.position(&e.id), ..st.file.shown() })
-    }
-
-    pub(super) fn position(&self, id: &str) -> Option<u32> {
-        self.queue.lock().unwrap().position(id)
     }
 
     /// Deletes a finished run or never-started queued local run and removes its folder.

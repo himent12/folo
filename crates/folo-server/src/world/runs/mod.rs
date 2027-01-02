@@ -36,10 +36,6 @@ use queue::QueuedWorldRun;
 pub(super) const EVENT_BUFFER: usize = 1024;
 pub(super) const INTERRUPTED: &str = "interrupted";
 
-fn err_epoch_missing(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg)
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct WorldRunFile {
     pub(super) run: WorldRun,
@@ -97,17 +93,12 @@ impl WorldRunEntry {
         pub(super) fn persist(&self, st: &RunState) => write_pretty_warn(&self.dir.join("run.json"), &st.file);
         pub(super) fn broadcast(&self, ev: &WorldEvent) => if self.sse_tx.receiver_count() > 0 { let _ = self.sse_tx.send(SseFrame::world(ev)); };
         pub(super) fn status_event(r: &WorldRun) -> StatusEvent => StatusEvent::new(r.status, r.error.clone()).with_length(r.epochs, r.steps_per_epoch).with_error_code(r.error_code.clone());
-    }
-
-    fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> {
-        let st = self.lock();
-        if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) }
-    }
-
-    pub(crate) fn run(&self) -> WorldRun {
-        let mut r = self.lock().file.run.clone();
-        refresh_checkpoint_flags(&self.dir, &mut r);
-        r
+        fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> => { let st = self.lock(); if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) } };
+        pub(crate) fn run(&self) -> WorldRun => { let mut r = self.lock().file.run.clone(); refresh_checkpoint_flags(&self.dir, &mut r); r };
+        fn read_manifest(&self, epoch: u32) -> (PathBuf, Option<WorldRunSamples>) => { let path = self.dir.join("samples").join(format!("epoch_{epoch:03}.json")); let m = read_json(&path); (path, m) };
+        pub(crate) fn has_sample(&self, epoch: u32, sample_id: &str) -> bool => is_valid_sample_id(sample_id) && self.read_manifest(epoch).1.is_some_and(|m| m.samples.iter().any(|s| s.sample_id == sample_id));
+        pub(crate) fn record_log(&self, line: LogLine) => { if let Ok(text) = serde_json::to_string(&line) { append_line(&self.dir.join("log.jsonl"), &text); } self.broadcast(&WorldEvent::Log(line)); };
+        pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) => self.record_log(LogLine { t: now(), level, message: message.into() });
     }
 
     pub(crate) fn update_cloud(&self, f: impl FnOnce(&mut RunCloud)) {
@@ -195,17 +186,6 @@ impl WorldRunEntry {
         self.broadcast(&WorldEvent::Epoch(e));
     }
 
-    fn read_manifest(&self, epoch: u32) -> (PathBuf, Option<WorldRunSamples>) {
-        let path = self.dir.join("samples").join(format!("epoch_{epoch:03}.json"));
-        let manifest = read_json(&path);
-        (path, manifest)
-    }
-
-    pub(crate) fn has_sample(&self, epoch: u32, sample_id: &str) -> bool {
-        is_valid_sample_id(sample_id)
-            && self.read_manifest(epoch).1.is_some_and(|m| m.samples.iter().any(|s| s.sample_id == sample_id))
-    }
-
     pub(crate) fn record_sample(&self, mut sample: WorldSample, png: &[u8]) -> Result<()> {
         if !is_valid_sample_id(&sample.sample_id) {
             return Err(Error::invalid_body(format!("invalid sample_id '{}'", sample.sample_id)));
@@ -223,17 +203,6 @@ impl WorldRunEntry {
         write_pretty(&manifest_path, &manifest)?;
         self.broadcast(&WorldEvent::Sample(sample));
         Ok(())
-    }
-
-    pub(crate) fn record_log(&self, line: LogLine) {
-        if let Ok(text) = serde_json::to_string(&line) {
-            append_line(&self.dir.join("log.jsonl"), &text);
-        }
-        self.broadcast(&WorldEvent::Log(line));
-    }
-
-    pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) {
-        self.record_log(LogLine { t: now(), level, message: message.into() });
     }
 
     pub(super) fn finish(
@@ -445,11 +414,14 @@ fn latest_sample_epoch(dir: &Path) -> Option<u32> {
         .max()
 }
 
-/// Returns `true` when `s` is a safe sample identifier (`1..=128` ASCII alphanumerics, `_`, or `-`).
-pub fn is_valid_sample_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+delegate_methods! {
+    fn err_epoch_missing(msg: impl Into<String>) -> Error => Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg);
+    /// Returns `true` when `s` is a safe sample identifier (`1..=128` ASCII alphanumerics, `_`, or `-`).
+    pub fn is_valid_sample_id(s: &str) -> bool => !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    /// Returns `wm_<suffix>` for a world run's `best.folo`, or `wm_<suffix>-last` for `last.folo`.
+    pub fn world_run_model_id(run_id: &str, last: bool) -> String => { let suffix = run_id.strip_prefix("wrun_").unwrap_or(run_id); if last { format!("wm_{suffix}-last") } else { format!("wm_{suffix}") } };
+    pub(crate) fn world_run_model_id_on_disk(run_id: &str, dir: &Path) -> Option<String> => { let w = dir.join("weights"); if w.join("best.folo").is_file() { Some(world_run_model_id(run_id, false)) } else if w.join("last.folo").is_file() { Some(world_run_model_id(run_id, true)) } else { None } };
+    fn refresh_checkpoint_flags(dir: &Path, run: &mut WorldRun) => { let w = dir.join("weights"); run.has_best = w.join("best.folo").is_file(); run.has_checkpoint = run.has_best || w.join("last.folo").is_file(); };
 }
 
 /// Constructs an initial queued [`WorldRun`] record shared by real and mock world runs.
@@ -485,29 +457,6 @@ pub(crate) fn queued_world_run(
         has_checkpoint: false,
         has_best: false,
     }
-}
-
-/// Returns `wm_<suffix>` for a world run's `best.folo`, or `wm_<suffix>-last` for `last.folo`.
-pub fn world_run_model_id(run_id: &str, last: bool) -> String {
-    let suffix = run_id.strip_prefix("wrun_").unwrap_or(run_id);
-    if last { format!("wm_{suffix}-last") } else { format!("wm_{suffix}") }
-}
-
-pub(crate) fn world_run_model_id_on_disk(run_id: &str, dir: &Path) -> Option<String> {
-    let w = dir.join("weights");
-    if w.join("best.folo").is_file() {
-        Some(world_run_model_id(run_id, false))
-    } else if w.join("last.folo").is_file() {
-        Some(world_run_model_id(run_id, true))
-    } else {
-        None
-    }
-}
-
-fn refresh_checkpoint_flags(dir: &Path, run: &mut WorldRun) {
-    let wdir = dir.join("weights");
-    run.has_best = wdir.join("best.folo").is_file();
-    run.has_checkpoint = run.has_best || wdir.join("last.folo").is_file();
 }
 
 #[cfg(test)]

@@ -8,8 +8,8 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::{
-    Fixture, Step, TIMEOUT, axis, b_uri, claude_req, ds_src, e_uri, l_uri, model_req, paid, patch_json,
-    read_json, setup, small_plan, wait_async,
+    Fixture, Step, TIMEOUT, axis, b_uri, claude_req, ds_src, e_uri, model_req, paid, patch_json, read_json,
+    setup, small_plan, wait_async, write_files,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -130,15 +130,14 @@ async fn agent_entries_policy_transient_and_design() {
     f.agent.script(vec![Step::Hold, Step::Hold]);
     let h: BenchEntry = c.post(&entries, claude).await;
     let buri = b_uri(&b.id);
-    assert!(h.status == BenchEntryStatus::Running && c.get::<Bench>(&buri).await.active);
-    c.err_del(&e_uri(&b.id, &h.id), 409, "bench_entry_active").await;
-    c.err_del(&buri, 409, "bench_active").await;
+    assert!(h.status == BenchEntryStatus::Running && f.bench_get(&b.id).await.active);
+    c.err_dels(&[(&e_uri(&b.id, &h.id), 409, "bench_entry_active"), (&buri, 409, "bench_active")]).await;
     c.err_get(&format!("{}/result", e_uri(&b.id, &h.id)), 409, "bench_entry_not_done").await;
     assert_eq!(f.stop_entry(&b.id, &h.id).await.status, BenchEntryStatus::Stopping);
     let s = f.ended(&b.id, &h.id).await;
     assert_eq!((s.status, s.score), (BenchEntryStatus::Stopped, None));
     c.err_post(&format!("{}/stop", e_uri(&b.id, &h.id)), json!({}), 409, "bench_entry_not_active").await;
-    assert!(!c.get::<Bench>(&buri).await.active);
+    assert!(!f.bench_get(&b.id).await.active);
     c.del(&e_uri(&b.id, &h.id)).await;
     c.err_get(&e_uri(&b.id, &h.id), 404, "bench_entry_not_found").await;
     let bad_m = json!({ "contestant": { "kind": "agent", "agent": "claude", "model": "a b" } });
@@ -335,12 +334,9 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
         "config": { "teacher": "m_1", "pool": { "kind": "label_job", "job_id": "lb_1" } },
         "generations": [{ "generation": 0, "labels": null, "run_id": null, "model_id": "m_1", "model_name": "t", "entry_id": e.id, "score": 40.0, "map50_95": 0.3, "ci95": [0.2, 0.4] }],
         "verdict": null, "error": null } });
-    std::fs::create_dir_all(dir.join("loops")).unwrap();
-    std::fs::write(dir.join("loops/bl_1.json"), lp.to_string()).unwrap();
-    std::fs::write(dir.join("loops/broken.json"), "{").unwrap();
+    write_files(&dir, &[("loops/bl_1.json", lp.to_string().as_str()), ("loops/broken.json", "{")]);
     let unf = home.join("bench/bn_unfinished");
-    std::fs::create_dir_all(unf.join("images")).unwrap();
-    std::fs::write(unf.join("images/a.jpg"), b"x").unwrap();
+    write_files(&unf, &[("images/a.jpg", "x")]);
 
     let f = Fixture::new(&home);
     assert!(!unf.exists());
@@ -349,12 +345,12 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
         (ge.status, ge.error.as_deref(), ge.hint.is_some(), ge.finished.is_some()),
         (BenchEntryStatus::Failed, Some("the server stopped before the entry finished"), true, true)
     );
-    let l: BenchLoop = f.c.get(&l_uri(&b.id, "bl_1")).await;
+    let l = f.loop_get(&b.id, "bl_1").await;
     assert_eq!(
         (l.status, l.phase, l.error.as_deref(), l.generations.len()),
         (BenchLoopStatus::Failed, None, Some("the server stopped"), 1)
     );
-    assert_eq!(f.c.get::<BenchLoopList>(&format!("{}/loops", b_uri(&b.id))).await.loops.len(), 1);
+    assert_eq!(f.loops(&b.id).await.len(), 1);
     assert!(
         dir.join("loops/broken.json").is_file()
             && read_json(&dir.join("loops/bl_1.json"))["loop"]["status"] == "failed"
@@ -365,29 +361,22 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
     // Damaged bench.json falls back to intact backup copy.
     let saved = read_json(&dir.join("bench.json"));
     let copy = home.join("bench").join(format!("{} - Copy", b.id));
-    std::fs::create_dir_all(&copy).unwrap();
-    std::fs::write(copy.join("bench.json"), saved.to_string()).unwrap();
+    write_files(&copy, &[("bench.json", &saved.to_string())]);
     let mut newer = saved;
     newer["version"] = json!(999);
     for damaged in [newer, json!({ "id": b.id })] {
         std::fs::write(dir.join("bench.json"), damaged.to_string()).unwrap();
         let f = Fixture::new(&home);
-        assert_eq!(
-            (
-                f.c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks.len(),
-                f.c.get::<Bench>(&b_uri(&b.id)).await.name.as_str()
-            ),
-            (1, "b")
-        );
+        assert_eq!((f.benches().await.len(), f.bench_get(&b.id).await.name.as_str()), (1, "b"));
         f.store.shutdown();
     }
 
     // 2. Accepted stop survives shutdown and restart for both entries and loops.
-    let (t2, f, ds, b2, entries2) = setup("bench-stopping", 20, small_plan()).await;
+    let (t2, f, ds, b2, _) = setup("bench-stopping", 20, small_plan()).await;
     let home2 = t2.join("home");
     let teacher = f.model(&home2, "teacher", &["circle", "square"], 7, false).await;
     f.store.hold_bench_entries(true);
-    let e: BenchEntry = f.c.post(&entries2, model_req(&teacher)).await;
+    let e = f.post_entry(&b2.id, model_req(&teacher)).await;
     f.held(&b2.id, &e.id).await;
     assert_eq!(f.stop_entry(&b2.id, &e.id).await.status, BenchEntryStatus::Stopping);
     f.store.shutdown();
@@ -407,23 +396,15 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
             (BenchEntryStatus::Stopped, None, true)
         );
         f.store.hold_bench_entries(true);
-        let loops = format!("{}/loops", b_uri(&b2.id));
-        let l: BenchLoop = f.c.post(&loops, json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("train")), "student": { "epochs": 1, "imgsz": 64, "batch": 4, "device": "cpu" } })).await;
+        let l = f.post_loop(&b2.id, json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("train")), "student": { "epochs": 1, "imgsz": 64, "batch": 4, "device": "cpu" } })).await;
         let gen0 = wait_async("gen0", TIMEOUT, || async {
-            f.c.get::<BenchLoop>(&l_uri(&b2.id, &l.id))
-                .await
-                .generations
-                .first()
-                .and_then(|g| g.entry_id.clone())
+            f.loop_get(&b2.id, &l.id).await.generations.first().and_then(|g| g.entry_id.clone())
         })
         .await;
         f.held(&b2.id, &gen0).await;
-        assert_eq!(
-            f.c.post::<BenchLoop>(&format!("{}/stop", l_uri(&b2.id, &l.id)), json!({})).await.status,
-            BenchLoopStatus::Stopping
-        );
+        assert_eq!(f.stop_loop(&b2.id, &l.id).await.status, BenchLoopStatus::Stopping);
         f.store.shutdown();
-        let s: BenchLoop = f.c.get(&l_uri(&b2.id, &l.id)).await;
+        let s = f.loop_get(&b2.id, &l.id).await;
         assert_eq!((s.status, s.error.as_deref()), (BenchLoopStatus::Stopped, None));
         l.id
     };
@@ -431,20 +412,13 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
         (v["loop"]["status"], v["loop"]["finished"]) = (json!("stopping"), Value::Null);
     });
     let f = Fixture::new(&home2);
-    let l: BenchLoop = f.c.get(&l_uri(&b2.id, &loop_id)).await;
+    let l = f.loop_get(&b2.id, &loop_id).await;
     assert_eq!((l.status, l.error.as_deref(), l.finished.is_some()), (BenchLoopStatus::Stopped, None, true));
 
     // 3. Benchmarks and loops preserve strictly increasing created order across restarts.
-    async fn bench_ids(f: &Fixture) -> Vec<String> {
-        f.c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks.into_iter().map(|b| b.id).collect()
-    }
-    async fn loop_ids(f: &Fixture, bid: &str) -> Vec<String> {
-        f.c.get::<BenchLoopList>(&format!("{}/loops", b_uri(bid)))
-            .await
-            .loops
-            .into_iter()
-            .map(|l| l.id)
-            .collect()
+    crate::test_fns! {
+        async fn bench_ids(f: &Fixture) -> Vec<String> => f.benches().await.into_iter().map(|b| b.id).collect();
+        async fn loop_ids(f: &Fixture, bid: &str) -> Vec<String> => f.loops(bid).await.into_iter().map(|l| l.id).collect();
     }
     let t3 = TestDir::new("bench-order");
     let home3 = t3.join("home");
@@ -461,10 +435,10 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
         assert_eq!(benches, made.iter().rev().map(|b| b.id.clone()).collect::<Vec<_>>());
         let bid = made[0].id.clone();
         let teacher = f.model(&home3, "teacher", &["circle", "square"], 7, false).await;
-        let (luri, mut started) = (format!("{}/loops", b_uri(&bid)), Vec::<BenchLoop>::new());
+        let mut started = Vec::<BenchLoop>::new();
         for _ in 0..4 {
-            let l: BenchLoop =
-                f.c.post(&luri, json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("train")) })).await;
+            let l =
+                f.post_loop(&bid, json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("train")) })).await;
             assert!(started.last().is_none_or(|prev| l.created > prev.created));
             started.push(l);
         }

@@ -24,22 +24,10 @@ pub(super) struct UnpackGuard {
 }
 
 impl UnpackGuard {
-    pub(super) fn new(pipe: Arc<Pipe>) -> UnpackGuard {
-        UnpackGuard { pipe, completed: false }
-    }
-
-    pub(super) fn complete(mut self, outcome: Result<()>) {
-        self.completed = true;
-        self.finish(outcome);
-    }
-
-    fn finish(&self, outcome: Result<()>) {
-        let mut f = self.pipe.lock();
-        f.reading = None;
-        if f.outcome.is_none() {
-            f.outcome = Some(outcome);
-        }
-        self.pipe.changed.notify_all();
+    crate::util::delegate_methods! {
+        pub(super) fn new(pipe: Arc<Pipe>) -> UnpackGuard => UnpackGuard { pipe, completed: false };
+        pub(super) fn complete(mut self, outcome: Result<()>) => { self.completed = true; self.finish(outcome); };
+        fn finish(&self, outcome: Result<()>) => { let mut f = self.pipe.lock(); f.reading = None; if f.outcome.is_none() { f.outcome = Some(outcome); } self.pipe.changed.notify_all(); };
     }
 }
 

@@ -75,21 +75,14 @@ impl RunEntry {
         pub(crate) fn stop_requested(&self) -> bool => self.stop.load(Ordering::Relaxed);
         pub(crate) fn id(&self) -> &str => &self.id;
         pub(crate) fn metrics_path(&self) -> PathBuf => self.dir.join("metrics.jsonl");
-    }
-
-    pub(super) fn send(&self, ev: RunEvent) {
-        if self.sse_tx.receiver_count() > 0 {
-            let _ = self.sse_tx.send(SseFrame::run(&ev));
-        }
-        if self.tx.receiver_count() > 0 {
-            let _ = self.tx.send(ev);
-        }
-    }
-
-    pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) {
-        let line = LogLine { t: now(), level, message: message.into() };
-        self.write_log(&line);
-        self.send(RunEvent::Log(line));
+        pub(super) fn send(&self, ev: RunEvent) => {
+            if self.sse_tx.receiver_count() > 0 { let _ = self.sse_tx.send(SseFrame::run(&ev)); }
+            if self.tx.receiver_count() > 0 { let _ = self.tx.send(ev); }
+        };
+        pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) => { let line = LogLine { t: now(), level, message: message.into() }; self.write_log(&line); self.send(RunEvent::Log(line)); };
+        pub(crate) fn follow(&self) -> bool => { let mut st = self.state.lock().unwrap(); st.claimed = !st.deleted; st.claimed };
+        pub(crate) fn update(&self, change: impl FnOnce(&mut Run)) => { let mut st = self.state.lock().unwrap(); change(&mut st.file.run); self.persist(&st); };
+        pub(super) fn lock_live(&self) -> crate::error::Result<std::sync::MutexGuard<'_, RunState>> => { let st = self.state.lock().unwrap(); if st.deleted { Err(crate::error::Error::not_found("run", &self.id)) } else { Ok(st) } };
     }
 
     pub(super) fn finish_with_code(
@@ -202,12 +195,6 @@ impl RunEntry {
         true
     }
 
-    pub(crate) fn follow(&self) -> bool {
-        let mut st = self.state.lock().unwrap();
-        st.claimed = !st.deleted;
-        st.claimed
-    }
-
     pub(crate) fn execute(&self, execute: impl FnOnce() -> Ended) {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute));
         *self.measure.lock().unwrap() = None;
@@ -239,12 +226,6 @@ impl RunEntry {
         self.finish_with_code(&mut st, status, error, code);
     }
 
-    pub(crate) fn update(&self, change: impl FnOnce(&mut Run)) {
-        let mut st = self.state.lock().unwrap();
-        change(&mut st.file.run);
-        self.persist(&st);
-    }
-
     pub(crate) fn update_cloud(&self, change: impl FnOnce(&mut RunCloud)) {
         let mut st = self.state.lock().unwrap();
         let Some(cloud) = st.file.run.cloud.as_mut() else { return };
@@ -252,14 +233,6 @@ impl RunEntry {
         let event = RunEvent::Cloud(Box::new(cloud.clone()));
         self.persist(&st);
         self.send(event);
-    }
-
-    pub(super) fn lock_live(&self) -> crate::error::Result<std::sync::MutexGuard<'_, RunState>> {
-        let st = self.state.lock().unwrap();
-        if st.deleted {
-            return Err(crate::error::Error::not_found("run", &self.id));
-        }
-        Ok(st)
     }
 }
 
@@ -270,45 +243,11 @@ pub(crate) enum Ended {
     LetGo,
 }
 
-pub(super) fn epoch_line(e: &folo_api::Epoch, epochs: u32) -> String {
-    format!(
-        "epoch {}/{epochs}: loss {:.3}, mAP50-95 {:.3}, {:.1} s",
-        e.epoch, e.train_loss.total, e.val.map50_95, e.duration_s
-    )
-}
-
-pub(super) fn model_metrics(v: &folo_api::ValMetrics) -> ModelMetrics {
-    ModelMetrics {
-        map50: v.map50,
-        map50_95: v.map50_95,
-        precision: v.precision,
-        recall: v.recall,
-        best_f1_conf: v.best_f1_conf,
-    }
-}
-
-pub(super) fn status_event(r: &Run) -> StatusEvent {
-    StatusEvent::new(r.status, r.error.clone())
-        .with_length(r.epochs, r.steps_per_epoch)
-        .with_error_code(r.error_code.clone())
-}
-
-fn model_id_of(run_id: &str, dir: &Path, status: RunStatus) -> Option<String> {
-    if !matches!(status, RunStatus::Completed | RunStatus::Stopped) {
-        return None;
-    }
-    let w = dir.join("weights");
-    if w.join("best.folo").is_file() {
-        Some(run_model_id(run_id, false))
-    } else if w.join("last.folo").is_file() {
-        Some(run_model_id(run_id, true))
-    } else {
-        None
-    }
-}
-
-/// Returns `m_<suffix>` for a run's best weights or `m_<suffix>-last` for its last weights.
-pub fn run_model_id(run_id: &str, last: bool) -> String {
-    let suffix = run_id.strip_prefix("run_").unwrap_or(run_id);
-    if last { format!("m_{suffix}-last") } else { format!("m_{suffix}") }
+crate::util::delegate_methods! {
+    pub(super) fn epoch_line(e: &folo_api::Epoch, epochs: u32) -> String => format!("epoch {}/{epochs}: loss {:.3}, mAP50-95 {:.3}, {:.1} s", e.epoch, e.train_loss.total, e.val.map50_95, e.duration_s);
+    pub(super) fn model_metrics(v: &folo_api::ValMetrics) -> ModelMetrics => ModelMetrics { map50: v.map50, map50_95: v.map50_95, precision: v.precision, recall: v.recall, best_f1_conf: v.best_f1_conf };
+    pub(super) fn status_event(r: &Run) -> StatusEvent => StatusEvent::new(r.status, r.error.clone()).with_length(r.epochs, r.steps_per_epoch).with_error_code(r.error_code.clone());
+    /// Returns `m_<suffix>` for a run's best weights or `m_<suffix>-last` for its last weights.
+    pub fn run_model_id(run_id: &str, last: bool) -> String => { let suffix = run_id.strip_prefix("run_").unwrap_or(run_id); if last { format!("m_{suffix}-last") } else { format!("m_{suffix}") } };
+    fn model_id_of(run_id: &str, dir: &Path, status: RunStatus) -> Option<String> => matches!(status, RunStatus::Completed | RunStatus::Stopped).then(|| { let w = dir.join("weights"); if w.join("best.folo").is_file() { Some(run_model_id(run_id, false)) } else if w.join("last.folo").is_file() { Some(run_model_id(run_id, true)) } else { None } }).flatten();
 }

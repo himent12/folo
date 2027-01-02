@@ -62,16 +62,11 @@ async fn scrape(c: &Http) -> BTreeMap<String, f64> {
     samples
 }
 
-fn requests(method: &str, route: &str, status: u16) -> String {
-    format!(r#"folo_http_requests_total{{method="{method}",route="{route}",status="{status}"}}"#)
-}
-
-fn duration(part: &str, method: &str, route: &str) -> String {
-    format!(r#"folo_http_request_duration_seconds_{part}{{method="{method}",route="{route}"}}"#)
-}
-
-fn inference(endpoint: &str, outcome: &str) -> String {
-    format!(r#"folo_inference_requests_total{{endpoint="{endpoint}",outcome="{outcome}"}}"#)
+crate::test_fns! {
+    fn requests(method: &str, route: &str, status: u16) -> String => format!(r#"folo_http_requests_total{{method="{method}",route="{route}",status="{status}"}}"#);
+    fn duration(part: &str, method: &str, route: &str) -> String => format!(r#"folo_http_request_duration_seconds_{part}{{method="{method}",route="{route}"}}"#);
+    fn inference(endpoint: &str, outcome: &str) -> String => format!(r#"folo_inference_requests_total{{endpoint="{endpoint}",outcome="{outcome}"}}"#);
+    fn id(h: &HeaderMap) -> String => { let mut all = h.get_all(REQUEST_ID).iter(); let id = all.next().expect("x-request-id").to_str().unwrap().to_string(); assert!(all.next().is_none(), "one id per response"); id };
 }
 
 #[tokio::test]
@@ -85,8 +80,8 @@ async fn metrics_count_requests_by_route_template_and_status() {
         assert_eq!((first[&inference(endpoint, "ok")], first[&inference(endpoint, "error")]), (0.0, 0.0));
     }
 
-    let runs = c.get::<RunList>("/api/runs").await.runs;
-    let model = c.get::<ModelList>("/api/models").await.models.remove(0).id;
+    let runs = c.runs_list().await;
+    let model = c.models_list().await.remove(0).id;
     for run in &runs[..3] {
         c.run_get(&run.id).await;
     }
@@ -141,7 +136,7 @@ async fn metrics_report_unfinished_runs_of_the_services_there_are() {
     let c = Http::mock_app();
     // The mock's runs move on with the clock, so read them again if one changed around the scrape.
     let states = || async {
-        let all = c.get::<RunList>("/api/runs").await.runs;
+        let all = c.runs_list().await;
         let count = |of: &[RunStatus]| all.iter().filter(|r| of.contains(&r.status)).count() as f64;
         (count(&[RunStatus::Queued]), count(&[RunStatus::Running, RunStatus::Stopping]))
     };
@@ -250,13 +245,6 @@ async fn the_token_covers_metrics_but_not_the_probes() {
     assert!(s == StatusCode::OK && hdr(&h, header::CONTENT_TYPE).starts_with("text/plain"));
     assert!(text.contains(&format!("{} 1\n", requests("GET", "/metrics", 401))), "{text}");
     assert!(!text.contains(SECRET));
-}
-
-fn id(h: &HeaderMap) -> String {
-    let mut all = h.get_all(REQUEST_ID).iter();
-    let id = all.next().expect("x-request-id").to_str().unwrap().to_string();
-    assert!(all.next().is_none(), "one id per response");
-    id
 }
 
 #[tokio::test]

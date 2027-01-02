@@ -484,52 +484,11 @@ pub(super) mod test_util {
 
     use super::*;
 
-    pub(in crate::bench) fn plan_cond(c: &str, sevs: &[u8]) -> BenchPlanCondition {
-        BenchPlanCondition { condition: c.into(), severities: sevs.to_vec(), weight: 1.0, why: None }
-    }
-
-    pub(in crate::bench) fn image_rec(id: &str, side: u32, boxes: Vec<BBox>) -> ImageRecord {
-        ImageRecord {
-            id: id.into(),
-            file: format!("{id}.jpg"),
-            width: side,
-            height: side,
-            bytes: 1,
-            sha256: id.into(),
-            boxes,
-        }
-    }
-
-    pub(in crate::bench) fn bench_file(id: &str, classes: &[&str], images: Vec<ImageRecord>) -> BenchFile {
-        BenchFile {
-            version: VERSION,
-            id: id.into(),
-            name: "b".into(),
-            description: String::new(),
-            classes: classes.iter().map(|c| (*c).into()).collect(),
-            created: "2026-11-09T00:00:00Z".into(),
-            source: BenchSource::LabelJob { job_id: "lb_1".into() },
-            source_name: "src".into(),
-            seed: 0,
-            plan: BenchPlan::default(),
-            images,
-        }
-    }
-
-    pub(in crate::bench) fn bench_entry(
-        id: &str,
-        status: BenchEntryStatus,
-        score: Option<(f32, bool)>,
-    ) -> BenchEntry {
-        let mut e: BenchEntry = serde_json::from_value(serde_json::json!({
-            "id": id, "bench_id": "bn_1", "name": id, "contestant": { "kind": "external" },
-            "status": status, "created": "2026-11-09T00:00:00Z", "images": 1, "conditions": false,
-            "scored": true, "fingerprint": "", "missing_classes": [], "conditions_run": 0,
-            "progress": { "done": 0, "total": 0 }
-        }))
-        .unwrap();
-        e.score = score.map(|(total, partial)| BenchScore { total, partial, axes: vec![] });
-        e
+    crate::util::delegate_methods! {
+        pub(in crate::bench) fn plan_cond(c: &str, sevs: &[u8]) -> BenchPlanCondition => BenchPlanCondition { condition: c.into(), severities: sevs.to_vec(), weight: 1.0, why: None };
+        pub(in crate::bench) fn image_rec(id: &str, side: u32, boxes: Vec<BBox>) -> ImageRecord => ImageRecord { id: id.into(), file: format!("{id}.jpg"), width: side, height: side, bytes: 1, sha256: id.into(), boxes };
+        pub(in crate::bench) fn bench_file(id: &str, classes: &[&str], images: Vec<ImageRecord>) -> BenchFile => BenchFile { version: VERSION, id: id.into(), name: "b".into(), description: String::new(), classes: classes.iter().map(|c| (*c).into()).collect(), created: "2026-11-09T00:00:00Z".into(), source: BenchSource::LabelJob { job_id: "lb_1".into() }, source_name: "src".into(), seed: 0, plan: BenchPlan::default(), images };
+        pub(in crate::bench) fn bench_entry(id: &str, status: BenchEntryStatus, score: Option<(f32, bool)>) -> BenchEntry => { let mut e: BenchEntry = serde_json::from_value(serde_json::json!({ "id": id, "bench_id": "bn_1", "name": id, "contestant": { "kind": "external" }, "status": status, "created": "2026-11-09T00:00:00Z", "images": 1, "conditions": false, "scored": true, "fingerprint": "", "missing_classes": [], "conditions_run": 0, "progress": { "done": 0, "total": 0 } })).unwrap(); e.score = score.map(|(total, partial)| BenchScore { total, partial, axes: vec![] }); e };
     }
 }
 
@@ -539,15 +498,8 @@ mod tests {
     use super::*;
     use BenchEntryStatus as S;
 
-    fn file() -> BenchFile {
-        let bx = vec![BBox { class: 1, x1: 0.0, y1: 0.0, x2: 5.0, y2: 5.0 }];
-        let img =
-            ImageRecord { file: "a.jpg".into(), bytes: 3, sha256: "ab".into(), ..image_rec("1", 10, bx) };
-        BenchFile {
-            name: "pond".into(),
-            source_name: "pond".into(),
-            ..bench_file("bn_1", &["fish", "frog"], vec![img])
-        }
+    crate::util::delegate_methods! {
+        fn file() -> BenchFile => BenchFile { name: "pond".into(), source_name: "pond".into(), ..bench_file("bn_1", &["fish", "frog"], vec![ImageRecord { file: "a.jpg".into(), bytes: 3, sha256: "ab".into(), ..image_rec("1", 10, vec![BBox { class: 1, x1: 0.0, y1: 0.0, x2: 5.0, y2: 5.0 }]) }]) };
     }
 
     fn ids<'a>(rs: &[&'a BenchEntry]) -> Vec<&'a str> {

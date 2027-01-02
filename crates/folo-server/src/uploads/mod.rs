@@ -312,20 +312,13 @@ impl Uploads {
         })
     }
 
-    /// Aborts session `id` and removes its staging folder.
-    pub fn delete(&self, id: &str) -> Result<()> {
-        let session = lock_m(&self.sessions).remove(id).ok_or_else(|| not_found(id))?;
-        session.close(&mut lock_m(&session.state));
-        Ok(())
-    }
-
-    /// Stops the sweeper and closes every open session.
-    pub fn shutdown(&self) {
-        self.stop_sweeper();
-        let sessions: Vec<_> = lock_m(&self.sessions).drain().map(|(_, s)| s).collect();
-        for s in sessions {
-            s.close(&mut lock_m(&s.state));
-        }
+    crate::util::delegate_methods! {
+        /// Aborts session `id` and removes its staging folder.
+        pub fn delete(&self, id: &str) -> Result<()> => { let s = lock_m(&self.sessions).remove(id).ok_or_else(|| not_found(id))?; s.close(&mut lock_m(&s.state)); Ok(()) };
+        /// Stops the sweeper and closes every open session.
+        pub fn shutdown(&self) => { self.stop_sweeper(); for (_, s) in lock_m(&self.sessions).drain().collect::<Vec<_>>() { s.close(&mut lock_m(&s.state)); } };
+        fn drop_session(&self, session: &Arc<Session>, st: &mut Progress) => { session.close(st); self.forget(session); };
+        fn forget(&self, session: &Arc<Session>) -> Option<Arc<Session>> => { let mut sessions = lock_m(&self.sessions); sessions.get(&session.id).is_some_and(|s| Arc::ptr_eq(s, session)).then(|| sessions.remove(&session.id))? };
     }
 
     fn stop_sweeper(&self) {
@@ -361,19 +354,6 @@ impl Uploads {
             return Err(not_found(id));
         }
         f(&session, &mut st)
-    }
-
-    fn drop_session(&self, session: &Arc<Session>, st: &mut Progress) {
-        session.close(st);
-        self.forget(session);
-    }
-
-    fn forget(&self, session: &Arc<Session>) -> Option<Arc<Session>> {
-        let mut sessions = lock_m(&self.sessions);
-        sessions
-            .get(&session.id)
-            .is_some_and(|s| Arc::ptr_eq(s, session))
-            .then(|| sessions.remove(&session.id))?
     }
 }
 

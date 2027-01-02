@@ -114,21 +114,10 @@ impl Entry {
         }
     }
 
-    fn write_cache(&self, write: impl FnOnce()) {
-        let deleted = lock_m(&self.deleted);
-        if !*deleted {
-            write();
-        }
-    }
-
-    fn reg(&self) -> Registration {
-        lock_m(&self.reg).clone()
-    }
-
-    fn set(&self, state: State) {
-        let mut slot = lock_m(&self.slot);
-        (slot.state, slot.checked, slot.checking) = (state, Instant::now(), false);
-        self.ready.notify_all();
+    crate::util::delegate_methods! {
+        fn write_cache(&self, write: impl FnOnce()) => if !*lock_m(&self.deleted) { write(); };
+        fn reg(&self) -> Registration => lock_m(&self.reg).clone();
+        fn set(&self, state: State) => { let mut slot = lock_m(&self.slot); (slot.state, slot.checked, slot.checking) = (state, Instant::now(), false); self.ready.notify_all(); };
     }
 
     fn current(&self) -> Result<Arc<Index>> {
@@ -150,21 +139,11 @@ struct EntryTable {
 }
 
 impl EntryTable {
-    fn from_entries(list: Vec<Arc<Entry>>) -> Self {
-        let by_id = list.iter().map(|e| (e.id.clone(), e.clone())).collect();
-        Self { list, by_id }
-    }
-    fn get(&self, id: &str) -> Option<Arc<Entry>> {
-        self.by_id.get(id).cloned()
-    }
-    fn insert(&mut self, entry: Arc<Entry>) {
-        self.by_id.insert(entry.id.clone(), entry.clone());
-        self.list.push(entry);
-    }
-    fn remove(&mut self, id: &str) -> Option<Arc<Entry>> {
-        let removed = self.by_id.remove(id)?;
-        self.list.retain(|e| e.id != id);
-        Some(removed)
+    crate::util::delegate_methods! {
+        fn from_entries(list: Vec<Arc<Entry>>) -> Self => Self { by_id: list.iter().map(|e| (e.id.clone(), e.clone())).collect(), list };
+        fn get(&self, id: &str) -> Option<Arc<Entry>> => self.by_id.get(id).cloned();
+        fn insert(&mut self, entry: Arc<Entry>) => { self.by_id.insert(entry.id.clone(), entry.clone()); self.list.push(entry); };
+        fn remove(&mut self, id: &str) -> Option<Arc<Entry>> => { let removed = self.by_id.remove(id)?; self.list.retain(|e| e.id != id); Some(removed) };
     }
 }
 
@@ -216,28 +195,15 @@ impl RealStore {
         Ok(())
     }
 
-    /// Opens the store rooted at `data_dir` with FOLO's default cloud providers.
-    pub fn open(data_dir: PathBuf) -> RealStore {
-        Self::open_inner(data_dir, folo_cloud::providers(), cloud::Tuning::default(), true)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn runs_for_test(&self) -> &Arc<Runs> {
-        &self.runs
-    }
-
-    /// Opens the store without vision benchmarks (`folo mcp --confine`).
-    pub fn open_without_benches(data_dir: PathBuf) -> RealStore {
-        Self::open_inner(data_dir, folo_cloud::providers(), cloud::Tuning::default(), false)
-    }
-
-    /// Opens the store with custom cloud providers and timings.
-    pub fn open_with_cloud(
-        data_dir: PathBuf,
-        providers: Vec<Arc<dyn folo_cloud::Provider>>,
-        tuning: cloud::Tuning,
-    ) -> RealStore {
-        Self::open_inner(data_dir, providers, tuning, true)
+    crate::util::delegate_methods! {
+        /// Opens the store rooted at `data_dir` with FOLO's default cloud providers.
+        pub fn open(data_dir: PathBuf) -> RealStore => Self::open_inner(data_dir, folo_cloud::providers(), cloud::Tuning::default(), true);
+        #[cfg(test)]
+        pub(crate) fn runs_for_test(&self) -> &Arc<Runs> => &self.runs;
+        /// Opens the store without vision benchmarks (`folo mcp --confine`).
+        pub fn open_without_benches(data_dir: PathBuf) -> RealStore => Self::open_inner(data_dir, folo_cloud::providers(), cloud::Tuning::default(), false);
+        /// Opens the store with custom cloud providers and timings.
+        pub fn open_with_cloud(data_dir: PathBuf, providers: Vec<Arc<dyn folo_cloud::Provider>>, tuning: cloud::Tuning) -> RealStore => Self::open_inner(data_dir, providers, tuning, true);
     }
 
     fn open_inner(

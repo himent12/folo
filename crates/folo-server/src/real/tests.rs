@@ -12,57 +12,15 @@ use super::RealStore;
 use crate::error::Error;
 use crate::store::Store;
 
-fn reg_req(path: &Path) -> RegisterDataset {
-    RegisterDataset { name: None, path: path.to_string_lossy().into_owned(), format: DatasetFormat::Auto }
-}
-
-fn register(store: &RealStore, path: &Path) -> Dataset {
-    store.register_dataset(reg_req(path)).unwrap()
-}
-
-fn synthetic(store: &RealStore, name: &str) -> Dataset {
-    store
-        .create_synthetic(
-            serde_json::from_value::<SyntheticDataset>(json!({ "name": name, "images": 6, "imgsz": 64 }))
-                .unwrap(),
-        )
-        .unwrap()
-}
-
-fn run_on(store: &RealStore, id: &str, name: &str) -> String {
-    let e = store.entry(id).unwrap();
-    let cfg: TrainConfig = serde_json::from_value(json!({ "dataset_id": id, "name": name })).unwrap();
-    store
-        .runs
-        .register(cfg, store.dataset_ref(&e), None, None, 0, "cpu".into(), None)
-        .unwrap()
-        .id()
-        .to_string()
-}
-
-fn write_synth_yolo(dir: &Path, seed: u64) {
-    let cfg = folo_data::synthetic::SyntheticConfig { images: 4, imgsz: 64, seed, ..Default::default() };
-    folo_data::synthetic::write_yolo(&cfg, dir, folo_data::ImageFormat::Png).unwrap();
-}
-
-fn write_single_yolo(data: &Path) {
-    std::fs::create_dir_all(data.join("images/train")).unwrap();
-    std::fs::create_dir_all(data.join("labels/train")).unwrap();
-    image::RgbImage::from_pixel(32, 32, image::Rgb([100, 150, 200]))
-        .save(data.join("images/train/a.png"))
-        .unwrap();
-    std::fs::write(data.join("labels/train/a.txt"), "0 0.5 0.5 0.4 0.4\n").unwrap();
-}
-
-fn assert_err(err: Error, status: u16, code: &str) -> Error {
-    assert_eq!((err.status.as_u16(), err.body.code.as_str()), (status, code), "{err}");
-    err
-}
-
-fn read_ids(path: &Path) -> Vec<String> {
-    let v: Vec<Value> =
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_default()).unwrap_or_default();
-    v.into_iter().map(|x| x["id"].as_str().unwrap().to_string()).collect()
+crate::util::delegate_methods! {
+    fn reg_req(path: &Path) -> RegisterDataset => RegisterDataset { name: None, path: path.to_string_lossy().into_owned(), format: DatasetFormat::Auto };
+    fn register(store: &RealStore, path: &Path) -> Dataset => store.register_dataset(reg_req(path)).unwrap();
+    fn synthetic(store: &RealStore, name: &str) -> Dataset => store.create_synthetic(serde_json::from_value::<SyntheticDataset>(json!({ "name": name, "images": 6, "imgsz": 64 })).unwrap()).unwrap();
+    fn run_on(store: &RealStore, id: &str, name: &str) -> String => { let e = store.entry(id).unwrap(); let cfg: TrainConfig = serde_json::from_value(json!({ "dataset_id": id, "name": name })).unwrap(); store.runs.register(cfg, store.dataset_ref(&e), None, None, 0, "cpu".into(), None).unwrap().id().to_string() };
+    fn write_synth_yolo(dir: &Path, seed: u64) => { let _ = folo_data::synthetic::write_yolo(&folo_data::synthetic::SyntheticConfig { images: 4, imgsz: 64, seed, ..Default::default() }, dir, folo_data::ImageFormat::Png).unwrap(); };
+    fn write_single_yolo(data: &Path) => { std::fs::create_dir_all(data.join("images/train")).unwrap(); std::fs::create_dir_all(data.join("labels/train")).unwrap(); image::RgbImage::from_pixel(32, 32, image::Rgb([100, 150, 200])).save(data.join("images/train/a.png")).unwrap(); std::fs::write(data.join("labels/train/a.txt"), "0 0.5 0.5 0.4 0.4\n").unwrap(); };
+    fn assert_err(err: Error, status: u16, code: &str) -> Error => { assert_eq!((err.status.as_u16(), err.body.code.as_str()), (status, code), "{err}"); err };
+    fn read_ids(path: &Path) -> Vec<String> => serde_json::from_str::<Vec<Value>>(&std::fs::read_to_string(path).unwrap_or_default()).unwrap_or_default().into_iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
 }
 
 fn dir_link(target: &Path, link: &Path) -> Result<(), String> {

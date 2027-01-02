@@ -108,7 +108,7 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
             && (stepped.frame.width, stepped.frame.height) == (40, 24)
             && stepped.frame.png_base64.is_some()
     );
-    c.del(&format!("/api/world/sessions/{}", last_sess.id)).await;
+    c.del_session(&last_sess.id).await;
 
     let done = wait_wrun_done(&c, &run.id).await;
     assert!(
@@ -117,7 +117,7 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
         done.error
     );
     let model_id = done.model_id.expect("completed run must have model_id");
-    let model: WorldModel = c.get(&format!("/api/world/models/{model_id}")).await;
+    let model = c.wmodel_get(&model_id).await;
     assert_eq!(
         (model.width, model.height, model.imgsz, model.memory_channels, model.latent_space),
         (Some(40), Some(24), 40, 8, false)
@@ -128,13 +128,12 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
         (best_sess.model_id.as_str(), best_sess.width, best_sess.height),
         (model_id.as_str(), Some(40), Some(24))
     );
-    c.del(&format!("/api/world/sessions/{}", best_sess.id)).await;
+    c.del_session(&best_sess.id).await;
 
-    c.del(&format!("/api/world/models/{model_id}")).await;
+    c.wmodel_del(&model_id).await;
     c.err_get(&format!("/api/world/models/{model_id}-last"), 404, "world_model_not_found").await;
-    let remaining: WorldModelList = c.get("/api/world/models").await;
-    assert!(!remaining.models.iter().any(|m| m.run_id.as_deref() == Some(run.id.as_str())));
-    let after_del: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    assert!(!c.wmodels().await.iter().any(|m| m.run_id.as_deref() == Some(run.id.as_str())));
+    let after_del = c.wrun_get(&run.id).await;
     assert!(!after_del.has_best && !after_del.has_checkpoint);
     c.err_post(
         "/api/world/sessions",
@@ -185,14 +184,14 @@ async fn cloud_world_training_uploads_dataset_mirrors_sse_and_collects_weights()
         .await;
     assert!(run.cloud.is_some() && run.queue_position.is_none());
 
-    let mut sse = c.sse(&format!("/api/world/runs/{}/events", run.id)).await;
+    let mut sse = c.wrun_sse(&run.id).await;
     let events = sse.until_status(Duration::from_secs(60), &["completed", "failed", "stopped"]).await;
     assert_eq!(events.last().unwrap().1["status"].as_str(), Some("completed"), "SSE events: {events:?}");
     for kind in ["cloud", "step", "epoch"] {
         assert!(events.iter().any(|(n, _)| n == kind), "missing {kind} SSE event");
     }
 
-    let done: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    let done = c.wrun_get(&run.id).await;
     assert!(
         done.status == RunStatus::Completed && done.has_checkpoint && done.has_best,
         "error: {:?}",
@@ -201,13 +200,13 @@ async fn cloud_world_training_uploads_dataset_mirrors_sse_and_collects_weights()
     let cl = done.cloud.as_ref().expect("cloud run info");
     assert!(cl.phase == CloudPhase::Released && cl.synced.is_some());
 
-    let metrics: WorldRunMetrics = c.get(&format!("/api/world/runs/{}/metrics", run.id)).await;
+    let metrics = c.wrun_metrics(&run.id).await;
     assert!(!metrics.steps.is_empty() && metrics.epochs.len() == 1);
     let weights_dir = dir.join("home/world/runs").join(&run.id).join("weights");
     assert!(weights_dir.join("best.folo").is_file() && weights_dir.join("last.folo").is_file());
 
     let model_id = done.model_id.expect("cloud world run must register local model_id");
-    let model: WorldModel = c.get(&format!("/api/world/models/{model_id}")).await;
+    let model = c.wmodel_get(&model_id).await;
     assert_eq!((model.width, model.height, model.memory_channels), (Some(32), Some(24), 8));
 
     let sess = c
@@ -217,7 +216,7 @@ async fn cloud_world_training_uploads_dataset_mirrors_sse_and_collects_weights()
     let step =
         c.step(&sess, json!({ "action": 2, "steps": 1, "denoise_steps": 1, "format": "base64" })).await;
     assert_eq!((step.step, step.frame.width, step.frame.height), (1, 32, 24));
-    c.del(&format!("/api/world/sessions/{}", sess.id)).await;
+    c.del_session(&sess.id).await;
 
     let worker_runs = worker_store.worlds().unwrap().list_runs().unwrap();
     assert_eq!((worker_store.worlds().unwrap().list_datasets().unwrap().len(), worker_runs.len()), (1, 1));
@@ -376,54 +375,14 @@ struct FakeProvisioningProvider {
 }
 
 impl folo_cloud::Provider for FakeProvisioningProvider {
-    fn info(&self) -> CloudProvider {
-        CloudProvider {
-            id: "fakeprov".into(),
-            name: "FakeProv".into(),
-            about: "test".into(),
-            docs_url: None,
-            fields: vec![CloudField {
-                key: "api_key".into(),
-                label: "API key".into(),
-                secret: true,
-                required: true,
-                placeholder: None,
-                help: None,
-            }],
-            provisions: true,
-            self_terminates: false,
-        }
-    }
-    fn check(&self, _: &folo_cloud::Values) -> folo_cloud::Result<folo_cloud::Account> {
-        Ok(Default::default())
-    }
-    fn offers(&self, _: &folo_cloud::Values) -> folo_cloud::Result<Vec<CloudOffer>> {
-        Ok(vec![CloudOffer {
-            id: "fake-gpu".into(),
-            gpu: "Fake GPU".into(),
-            gpu_count: 1,
-            vram_bytes: 0,
-            price_per_hour: Some(0.5),
-            region: None,
-            detail: None,
-            availability: CloudAvailability::High,
-        }])
-    }
-    fn launch(&self, _: &folo_cloud::Values, _: &folo_cloud::LaunchSpec) -> folo_cloud::Result<String> {
-        Ok("pod-world-1".into())
-    }
-    fn state(&self, _: &folo_cloud::Values, _: &str) -> folo_cloud::Result<folo_cloud::InstanceState> {
-        Ok(folo_cloud::InstanceState::running(self.worker_url.clone()))
-    }
-    fn find(&self, _: &folo_cloud::Values, _: &str) -> folo_cloud::Result<Vec<String>> {
-        Ok(vec!["pod-world-1".into()])
-    }
-    fn terminate(&self, _: &folo_cloud::Values, _: &str) -> folo_cloud::Result<()> {
-        self.terminations.fetch_add(1, Ordering::SeqCst);
-        if self.live_flag.load(Ordering::SeqCst) {
-            self.live_terminations.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok(())
+    crate::test_fns! {
+        fn info(&self) -> CloudProvider => CloudProvider { id: "fakeprov".into(), name: "FakeProv".into(), about: "test".into(), docs_url: None, fields: vec![CloudField { key: "api_key".into(), label: "API key".into(), secret: true, required: true, placeholder: None, help: None }], provisions: true, self_terminates: false };
+        fn check(&self, _v: &folo_cloud::Values) -> folo_cloud::Result<folo_cloud::Account> => Ok(Default::default());
+        fn offers(&self, _v: &folo_cloud::Values) -> folo_cloud::Result<Vec<CloudOffer>> => Ok(vec![CloudOffer { id: "fake-gpu".into(), gpu: "Fake GPU".into(), gpu_count: 1, vram_bytes: 0, price_per_hour: Some(0.5), region: None, detail: None, availability: CloudAvailability::High }]);
+        fn launch(&self, _v: &folo_cloud::Values, _s: &folo_cloud::LaunchSpec) -> folo_cloud::Result<String> => Ok("pod-world-1".into());
+        fn state(&self, _v: &folo_cloud::Values, _id: &str) -> folo_cloud::Result<folo_cloud::InstanceState> => Ok(folo_cloud::InstanceState::running(self.worker_url.clone()));
+        fn find(&self, _v: &folo_cloud::Values, _p: &str) -> folo_cloud::Result<Vec<String>> => Ok(vec!["pod-world-1".into()]);
+        fn terminate(&self, _v: &folo_cloud::Values, _id: &str) -> folo_cloud::Result<()> => { self.terminations.fetch_add(1, Ordering::SeqCst); if self.live_flag.load(Ordering::SeqCst) { self.live_terminations.fetch_add(1, Ordering::SeqCst); } Ok(()) };
     }
 }
 
@@ -517,7 +476,7 @@ async fn cloud_world_rejects_path_traversal_sample_id_and_handles_stop_timeout()
         r.cloud.as_ref().is_some_and(|cl| cl.phase == CloudPhase::Training)
     })
     .await;
-    let _: WorldRun = c2.post_empty(&format!("/api/world/runs/{}/stop", r2.id)).await;
+    c2.wrun_stop(&r2.id).await;
     let done2 = wait_wrun_done(&c2, &r2.id).await;
     assert_eq!((done2.status, done2.error_code.as_deref()), (RunStatus::Failed, Some("cloud_instance_lost")));
     assert!(done2.error.as_deref().is_some_and(|m| m.contains("did not stop in time")));

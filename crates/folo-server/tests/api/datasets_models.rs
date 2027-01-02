@@ -9,13 +9,9 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use super::common::{
-    Http, empty_req, get_h, get_req, hdr, multipart, png_bytes, post_req, req_h, save_model,
+    Http, empty_req, empty_yolo, get_h, get_req, hdr, multipart, png_bytes, post_req, req_h, save_model,
+    write_files,
 };
-
-fn empty_yolo(dir: &std::path::Path) {
-    std::fs::create_dir_all(dir.join("images")).unwrap();
-    std::fs::create_dir_all(dir.join("labels")).unwrap();
-}
 
 // --- Datasets ---
 
@@ -116,7 +112,7 @@ async fn datasets_and_images() {
         "'bccd' is not a full path"
     );
 
-    c.del(&format!("/api/datasets/{}", syn.id)).await;
+    c.ds_del(&syn.id).await;
     assert_eq!(c.ds_list().await.len(), 3);
     c.err_del(&format!("/api/datasets/{}", syn.id), 404, "dataset_not_found").await;
 }
@@ -125,13 +121,17 @@ async fn datasets_and_images() {
 async fn real_store_disk_dataset_and_engine_checks() {
     let root = TestDir::new("real-store");
     let ds_dir = root.join("ds");
+    write_files(
+        &ds_dir,
+        &[
+            ("data.yaml", "names:\n  0: bolt\n  1: nut\n"),
+            ("labels/train/x.txt", "0 0.5 0.5 0.5 0.5\n1 0.5 0.25 0.1 0.1\n"),
+        ],
+    );
     std::fs::create_dir_all(ds_dir.join("images/train")).unwrap();
-    std::fs::create_dir_all(ds_dir.join("labels/train")).unwrap();
-    std::fs::write(ds_dir.join("data.yaml"), "names:\n  0: bolt\n  1: nut\n").unwrap();
     image::RgbImage::from_pixel(64, 32, image::Rgb([1, 2, 3]))
         .save(ds_dir.join("images/train/x.png"))
         .unwrap();
-    std::fs::write(ds_dir.join("labels/train/x.txt"), "0 0.5 0.5 0.5 0.5\n1 0.5 0.25 0.1 0.1\n").unwrap();
 
     let home = root.join("home");
     let (c, _) = Http::real(home.clone());
@@ -175,16 +175,16 @@ async fn real_store_disk_dataset_and_engine_checks() {
     assert!(c.runs_list().await.is_empty() && c.models_list().await.is_empty());
     let sys: SystemInfo = c.get("/api/system").await;
     assert!(sys.gpus.iter().enumerate().all(|(i, g)| g.ordinal == i as u32 && !g.name.is_empty()));
-    c.del(&format!("/api/datasets/{}", ds.id)).await;
+    c.ds_del(&ds.id).await;
     assert!(c.ds_list().await.is_empty() && ds_dir.join("images/train/x.png").exists());
 
     // Malformed registry is never overwritten.
     let bad = root.join("bad-home");
     empty_yolo(&root.join("bad-ds"));
-    std::fs::create_dir_all(&bad).unwrap();
-    std::fs::write(bad.join("datasets.json"), "{ not json").unwrap();
-    let (bc, _) = Http::real(bad.clone());
-    bc.err_post("/api/datasets", json!({ "path": root.join("bad-ds").to_str().unwrap() }), 500, "internal")
+    write_files(&bad, &[("datasets.json", b"{ not json")]);
+    Http::real(bad.clone())
+        .0
+        .err_post("/api/datasets", json!({ "path": root.join("bad-ds").to_str().unwrap() }), 500, "internal")
         .await;
     assert_eq!(std::fs::read_to_string(bad.join("datasets.json")).unwrap(), "{ not json");
 }
@@ -211,7 +211,7 @@ async fn mock_dataset_registration_naming_tombstones_and_deletion_rules() {
     );
     c.err_del(&format!("/api/datasets/{}?files=true", a.id), 400, "invalid_query").await;
     assert!(dir.join("a/images").is_dir());
-    c.del(&format!("/api/datasets/{}", a.id)).await;
+    c.ds_del(&a.id).await;
     assert_ne!(c.reg_ds(&dir.join("b")).await.id, a.id);
     assert_eq!(c.reg_ds(&dir.join("a")).await.id, a.id);
 
@@ -229,36 +229,36 @@ async fn mock_dataset_registration_naming_tombstones_and_deletion_rules() {
 #[tokio::test]
 async fn models() {
     let c = Http::mock_app();
-    let list: ModelList = c.get("/api/models").await;
-    assert!((5..=6).contains(&list.models.len()));
-    let created: Vec<_> = list.models.iter().map(|m| m.created.clone()).collect();
+    let list = c.models_list().await;
+    assert!((5..=6).contains(&list.len()));
+    let created: Vec<_> = list.iter().map(|m| m.created.clone()).collect();
     let mut sorted = created.clone();
     sorted.sort_by(|a, b| b.cmp(a));
     assert_eq!(created, sorted);
 
-    let m = &list.models[0];
-    assert_eq!(&c.get::<Model>(&format!("/api/models/{}", m.id)).await, m);
-    let ex: ExportResult = c.post(&format!("/api/models/{}/export", m.id), json!({ "format": "onnx" })).await;
+    let m = &list[0];
+    assert_eq!(&c.model_get(&m.id).await, m);
+    let ex = c.model_export(&m.id, json!({ "format": "onnx" })).await;
     assert!(ex.path.ends_with(".onnx") && ex.bytes > 0);
     c.err_post(&format!("/api/models/{}/export", m.id), json!({ "format": "tflite" }), 422, "invalid_body")
         .await;
     c.err_get("/api/models/m_none", 404, "model_not_found").await;
 
-    let by = |id: &str| list.models.iter().find(|m| m.id == id).unwrap();
+    let by = |id: &str| list.iter().find(|m| m.id == id).unwrap();
     assert_eq!(by("m_31ab").head, Head::O2o);
     assert_eq!(by("m_53d1").trained_with, Some(TrainedWith { amp: true, imgsz: 640, epochs: 80 }));
     assert_eq!(
         (by("m_53d2").head, by("m_53d2").trained_with, by("m_53d2").precision, by("m_53d2").fused),
         (Head::O2m, None, Some(ModelPrecision::F16), Some(true))
     );
-    for m in list.models.iter().filter(|m| m.trained_with.is_some()) {
+    for m in list.iter().filter(|m| m.trained_with.is_some()) {
         let (r, t) = (c.run_get(m.run_id.as_deref().unwrap()).await, m.trained_with.unwrap());
         assert_eq!(
             (m.head, t.amp, t.imgsz, t.epochs),
             (r.config.head, r.config.amp, r.config.imgsz, r.epochs)
         );
     }
-    for m in list.models.iter().filter(|m| m.id != "m_53d2") {
+    for m in list.iter().filter(|m| m.id != "m_53d2") {
         assert_eq!((m.precision, m.fused), (Some(ModelPrecision::F32), Some(false)));
     }
     let raw: Value = c.get("/api/models/m_53d2").await;
@@ -272,14 +272,14 @@ async fn predict_json_and_multipart() {
     let traffic = c.ds_list().await.into_iter().find(|d| d.name == "traffic-cams").unwrap();
 
     let req = json!({ "model_id": model_id, "dataset_id": traffic.id, "image_id": "000010", "conf": 0.3 });
-    let p: PredictResponse = c.post("/api/predict", req.clone()).await;
+    let p = c.predict(req.clone()).await;
     assert_eq!((p.image.width, p.image.height), (1280, 720));
     assert!(
         p.boxes.iter().all(|b| b.score >= 0.3 && b.x1 <= b.x2 && b.y1 <= b.y2)
             && p.boxes.windows(2).all(|w| w[0].score >= w[1].score)
             && p.timing.total_ms > 0.0
     );
-    assert_eq!(c.post::<PredictResponse>("/api/predict", req).await, p);
+    assert_eq!(c.predict(req).await, p);
 
     let (_, jpg) = c.bytes(&format!("/api/datasets/{}/images/000003", traffic.id)).await;
     let mp = |bytes: &[u8], max_det: &str| {
@@ -329,16 +329,16 @@ async fn predict_json_and_multipart() {
     }
 
     // Predictions stay within the model's classes across mismatched datasets.
-    let m3: Model = c.get("/api/models/m_31aa").await;
+    let m3 = c.model_get("m_31aa").await;
     assert_eq!(m3.classes.len(), 3);
     for i in 0..20 {
         let req = json!({ "model_id": "m_31aa", "dataset_id": "ds_7c2f", "image_id": format!("{i:06}"), "conf": 0.0 });
-        for b in c.post::<PredictResponse>("/api/predict", req).await.boxes {
+        for b in c.predict(req).await.boxes {
             assert!((b.class as usize) < m3.classes.len() && b.name == m3.classes[b.class as usize]);
         }
     }
     let req = json!({ "model_id": "m_53d1", "dataset_id": "ds_3b9d", "image_id": "000700", "conf": 0.0 });
-    assert!(c.post::<PredictResponse>("/api/predict", req).await.boxes.iter().any(|b| b.name == "bolt"));
+    assert!(c.predict(req).await.boxes.iter().any(|b| b.name == "bolt"));
 }
 
 #[tokio::test]
@@ -377,8 +377,7 @@ async fn mock_agnostic_nms_drops_overlapping_boxes_of_other_classes() {
 async fn model_eval_curves_and_confusion() {
     let c = Http::mock_app();
     for m in c.models_list().await {
-        let (ev, n): (ModelEval, usize) =
-            (c.get(&format!("/api/models/{}/eval", m.id)).await, m.classes.len());
+        let (ev, n) = (c.model_eval(&m.id).await, m.classes.len());
         assert!(ev.images > 0 && ev.pr.len() == n && ev.per_class.len() == n);
         for (i, curve) in ev.pr.iter().enumerate() {
             assert_eq!(
@@ -414,7 +413,7 @@ async fn model_eval_curves_and_confusion() {
         for (i, row) in ev.confusion.iter().enumerate().take(n) {
             assert!((0..n).filter(|&j| j != i).all(|j| row[i] >= row[j]));
         }
-        assert_eq!(c.get::<ModelEval>(&format!("/api/models/{}/eval", m.id)).await, ev);
+        assert_eq!(c.model_eval(&m.id).await, ev);
     }
     c.err_get("/api/models/m_none/eval", 404, "model_not_found").await;
 }
@@ -423,19 +422,14 @@ async fn model_eval_curves_and_confusion() {
 async fn val_endpoint() {
     let c = Http::mock_app();
     let req = json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e" });
-    let r: ValReport = c.post("/api/val", req.clone()).await;
+    let r = c.val_report(req.clone()).await;
     assert_eq!((r.split, r.images, r.imgsz, r.val.per_class.len()), (Split::Val, 200, 640, 3));
     assert!(
         r.val.map50 > 0.0 && r.val.map50 <= 1.0 && r.val.map50_95 <= r.val.map50 && r.timing.total_s > 0.0
     );
-    assert_eq!(c.post::<ValReport>("/api/val", req).await, r);
+    assert_eq!(c.val_report(req).await, r);
     assert_eq!(
-        c.post::<ValReport>(
-            "/api/val",
-            json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "split": "train" })
-        )
-        .await
-        .images,
+        c.val_report(json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "split": "train" })).await.images,
         800
     );
     c.err_posts(
@@ -575,11 +569,7 @@ async fn mock_model_and_run_metrics_consistency() {
         let metrics = m.metrics.unwrap();
         assert!(conf_ok(metrics.best_f1_conf), "{}: {metrics:?}", m.id);
         let rid = m.run_id.as_deref().unwrap();
-        let (run, hist, ev) = (
-            c.run_get(rid).await,
-            c.run_metrics(rid).await,
-            c.get::<ModelEval>(&format!("/api/models/{}/eval", m.id)).await,
-        );
+        let (run, hist, ev) = (c.run_get(rid).await, c.run_metrics(rid).await, c.model_eval(&m.id).await);
         let ds = c.ds_get(&run.config.dataset_id).await;
         assert_eq!(
             (
@@ -649,8 +639,7 @@ async fn mock_model_and_run_metrics_consistency() {
         serde_json::to_value(&c.run_metrics("run_1a01").await.epochs[0]).unwrap()["val"]["best_f1_conf"]
             .is_number()
     );
-    let r: ValReport =
-        c.post("/api/val", json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "conf": 0.6 })).await;
+    let r = c.val_report(json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "conf": 0.6 })).await;
     assert!(r.val.best_f1_conf.unwrap() >= 0.6 && r.dataset_name.as_deref() == Some("shapes-1k"));
 }
 
@@ -814,11 +803,11 @@ async fn mock_run_estimates() {
     assert_eq!(c.runs_list().await.len(), 7);
 
     let run: Run = c.post("/api/runs", json!({ "dataset_id": "ds_5a1e", "epochs": 3, "name": "a b" })).await;
-    let cmd: CliCommand = c.get(&format!("/api/runs/{}/cli", run.id)).await;
+    let cmd = c.run_cli(&run.id).await;
     assert_eq!(&cmd.argv[..2], ["folo", "train"]);
     assert!(cmd.cli.ends_with("--name 'a b' --epochs 3"));
     c.err_get("/api/runs/run_nope/cli", 404, "run_not_found").await;
-    assert!(c.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_RUN_CLI));
+    assert!(c.has_feature(FEATURE_RUN_CLI).await);
 }
 
 #[tokio::test]

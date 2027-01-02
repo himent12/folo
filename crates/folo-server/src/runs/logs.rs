@@ -170,21 +170,11 @@ mod tests {
     use folo_test_support::TestDir;
     use std::io::Write;
 
-    /// What `/logs` answers by its definition: parse the whole file, then select.
-    fn whole_file(path: &Path, q: &LogsQuery) -> RunLogs {
-        let bytes = std::fs::read(path).unwrap_or_default();
-        q.select(
-            bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(trim_line(l)).ok()).collect(),
-        )
-    }
-
-    fn line(i: u64) -> String {
-        format!(r#"{{"t":"2026-01-01T00:00:00Z","level":"info","message":"line \"{i}\""}}"#)
-    }
-
-    fn append(path: &Path, text: &str) {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-        f.write_all(text.as_bytes()).unwrap();
+    crate::util::delegate_methods! {
+        /// What `/logs` answers by its definition: parse the whole file, then select.
+        fn whole_file(path: &Path, q: &LogsQuery) -> RunLogs => q.select(std::fs::read(path).unwrap_or_default().split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(trim_line(l)).ok()).collect());
+        fn line(i: u64) -> String => format!(r#"{{"t":"2026-01-01T00:00:00Z","level":"info","message":"line \"{i}\""}}"#);
+        fn append(path: &Path, text: &str) => std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
     }
 
     #[test]

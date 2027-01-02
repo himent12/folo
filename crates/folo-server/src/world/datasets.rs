@@ -123,25 +123,15 @@ pub struct WorldDatasets {
 }
 
 impl WorldDatasets {
-    /// Loads `<world_root>/datasets.json` if it exists.
-    pub fn open(world_root: PathBuf) -> Self {
-        let reg_path = world_root.join(REGISTRY_FILE);
-        let records = crate::util::read_catalog::<RegistryFile>(&reg_path).datasets;
-        Self {
-            root: world_root,
-            records: RwLock::new(records),
-            cache: Mutex::default(),
-            synth_gate: SynthGate::new(MAX_CONCURRENT_SYNTH),
-        }
-    }
-
-    fn persist(&self, records: &[DatasetRecord]) -> Result<()> {
-        write_pretty(&self.root.join(REGISTRY_FILE), &RegistryFile { datasets: records.to_vec() })
-    }
-
-    /// Lists all registered world datasets, oldest first, without `stats`.
-    pub fn list(&self) -> Result<Vec<WorldDataset>> {
-        Ok(read_rw(&self.records).iter().map(|r| r.to_api(None)).collect())
+    crate::util::delegate_methods! {
+        /// Loads `<world_root>/datasets.json` if it exists.
+        pub fn open(world_root: PathBuf) -> Self => { let records = crate::util::read_catalog::<RegistryFile>(&world_root.join(REGISTRY_FILE)).datasets; Self { root: world_root, records: RwLock::new(records), cache: Mutex::default(), synth_gate: SynthGate::new(MAX_CONCURRENT_SYNTH) } };
+        fn persist(&self, records: &[DatasetRecord]) -> Result<()> => write_pretty(&self.root.join(REGISTRY_FILE), &RegistryFile { datasets: records.to_vec() });
+        /// Lists all registered world datasets, oldest first, without `stats`.
+        pub fn list(&self) -> Result<Vec<WorldDataset>> => Ok(read_rw(&self.records).iter().map(|r| r.to_api(None)).collect());
+        /// Returns one world dataset with freshly computed stats.
+        pub fn get(&self, id: &str) -> Result<WorldDataset> => { let (rec, loaded) = self.open_loaded(id)?; Ok(rec.to_api(Some(build_api_stats(&loaded)?))) };
+        pub(crate) fn open_dataset(&self, id: &str) -> Result<(WorldDataset, Arc<LoadedWorldDataset>)> => { let (rec, loaded) = self.open_loaded(id)?; Ok((rec.to_api(None), loaded)) };
     }
 
     /// Registers an existing world dataset directory (or `world.yaml` file) on disk.
@@ -229,12 +219,6 @@ impl WorldDatasets {
         Ok(rec.to_api(Some(stats)))
     }
 
-    /// Returns one world dataset with freshly computed stats.
-    pub fn get(&self, id: &str) -> Result<WorldDataset> {
-        let (rec, loaded) = self.open_loaded(id)?;
-        Ok(rec.to_api(Some(build_api_stats(&loaded)?)))
-    }
-
     /// Unregisters a world dataset (does not delete external user folders).
     pub fn delete(&self, id: &str) -> Result<()> {
         let mut recs = write_rw(&self.records);
@@ -301,11 +285,6 @@ impl WorldDatasets {
         }
         let img = ds.get_frame(ep_idx, frame as usize).map_err(|e| data_error(e, id))?;
         Ok(ImageData { content_type: "image/png", bytes: encode_png(&img)?, immutable: true })
-    }
-
-    pub(crate) fn open_dataset(&self, id: &str) -> Result<(WorldDataset, Arc<LoadedWorldDataset>)> {
-        let (rec, loaded) = self.open_loaded(id)?;
-        Ok((rec.to_api(None), loaded))
     }
 
     pub(crate) fn find_matching_action_space(

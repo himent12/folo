@@ -37,20 +37,9 @@ pub(super) struct Tombstone {
 }
 
 impl Tombstone {
-    pub fn of(reg: &Registration, removed: String) -> Tombstone {
-        Tombstone {
-            id: reg.id.clone(),
-            path: reg.path.clone(),
-            canonical: std::fs::canonicalize(&reg.path).ok(),
-            format: reg.format,
-            removed,
-        }
-    }
-
-    pub fn is(&self, canonical: &Path, format: DatasetFormat) -> bool {
-        self.format == format
-            && (self.canonical.as_deref() == Some(canonical)
-                || std::fs::canonicalize(&self.path).is_ok_and(|p| p == canonical))
+    crate::util::delegate_methods! {
+        pub fn of(reg: &Registration, removed: String) -> Tombstone => Tombstone { id: reg.id.clone(), path: reg.path.clone(), canonical: std::fs::canonicalize(&reg.path).ok(), format: reg.format, removed };
+        pub fn is(&self, canonical: &Path, format: DatasetFormat) -> bool => self.format == format && (self.canonical.as_deref() == Some(canonical) || std::fs::canonicalize(&self.path).is_ok_and(|p| p == canonical));
     }
 }
 

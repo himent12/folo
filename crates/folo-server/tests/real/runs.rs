@@ -12,21 +12,15 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::common::{Http, dir_names, merge, multipart, patch_folo_header, save_model_at};
+use crate::common::{Http, dir_names, merge, multipart, patch_folo_header, save_model_at, write_files};
 use crate::{TIMEOUT, tiny};
 
-fn count_ev(events: &[(String, Value)], name: &str) -> usize {
-    events.iter().filter(|(n, _)| n == name).count()
-}
-
-fn with_metadata(bytes: &[u8], key: &str, value: Option<&str>) -> Vec<u8> {
-    patch_folo_header(bytes, |header| {
-        let meta = header["__metadata__"].as_object_mut().unwrap();
-        match value {
-            Some(v) => meta.insert(key.into(), v.into()),
-            None => meta.remove(key),
-        };
-    })
+crate::test_fns! {
+    fn count_ev(events: &[(String, Value)], name: &str) -> usize => events.iter().filter(|(n, _)| n == name).count();
+    fn with_metadata(bytes: &[u8], key: &str, value: Option<&str>) -> Vec<u8> => patch_folo_header(bytes, |h| { let m = h["__metadata__"].as_object_mut().unwrap(); match value { Some(v) => m.insert(key.into(), v.into()), None => m.remove(key) }; });
+    fn write_run(home: &Path, id: &str, data: &Path, weights: Option<&str>, train: Option<&Value>) -> PathBuf => write_run_with(home, id, data, json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64, "weights": weights }), None, None, train);
+    fn write_checkpoint(path: &Path, train: &Value) => { let meta = BTreeMap::from([("folo.train".to_string(), train.to_string())]); folo_nn::io::safetensors::write_file(path, Some(&meta), &[("w".into(), folo_core::Tensor::from_vec(vec![0f32], [1]).unwrap())]).unwrap(); };
+    fn sets(c: &CliCommand) -> Vec<String> => c.argv.windows(2).filter(|w| w[0] == "--set").map(|w| w[1].clone()).collect();
 }
 
 fn write_run_with(
@@ -62,25 +56,6 @@ fn write_run_with(
     dir
 }
 
-fn write_run(home: &Path, id: &str, data: &Path, weights: Option<&str>, train: Option<&Value>) -> PathBuf {
-    let cfg = json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64, "weights": weights });
-    write_run_with(home, id, data, cfg, None, None, train)
-}
-
-fn write_checkpoint(path: &Path, train: &Value) {
-    let meta = BTreeMap::from([("folo.train".to_string(), train.to_string())]);
-    let t = folo_core::Tensor::from_vec(vec![0f32], [1]).unwrap();
-    folo_nn::io::safetensors::write_file(path, Some(&meta), &[("w".into(), t)]).unwrap();
-}
-
-async fn cli(app: &Http, id: &str) -> CliCommand {
-    app.get(&format!("/api/runs/{id}/cli")).await
-}
-
-fn sets(c: &CliCommand) -> Vec<String> {
-    c.argv.windows(2).filter(|w| w[0] == "--set").map(|w| w[1].clone()).collect()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn train_evaluate_predict_and_reload() {
     let t = TestDir::new("runs-train");
@@ -101,7 +76,7 @@ async fn train_evaluate_predict_and_reload() {
         ],
     )
     .await;
-    assert!(app.get::<RunList>("/api/runs").await.runs.is_empty());
+    assert!(app.runs_list().await.is_empty());
 
     let run: Run = app.created("/api/runs", tiny(&ds.id, 2)).await;
     assert_eq!(
@@ -164,7 +139,7 @@ async fn train_evaluate_predict_and_reload() {
     let two: RunLogs = app.get(&format!("/api/runs/{}/logs?limit=2", run.id)).await;
     assert_eq!((two.lines.len(), &two.lines[1]), (2, logs.lines.last().unwrap()));
 
-    let samples: RunSamples = app.get(&format!("/api/runs/{}/samples", run.id)).await;
+    let samples = app.run_samples(&run.id, "").await;
     assert_eq!((samples.epoch, samples.samples.len()), (2, 1));
     let val = app.ds_imgs(&ds.id, "?split=val").await;
     assert_eq!(samples.samples.len(), val.images.len());
@@ -175,13 +150,13 @@ async fn train_evaluate_predict_and_reload() {
                 && sa.pred.iter().all(|p| p.score >= 0.25)
         );
     }
-    assert_eq!(app.get::<RunSamples>(&format!("/api/runs/{}/samples?epoch=1", run.id)).await.epoch, 1);
+    assert_eq!(app.run_samples(&run.id, "?epoch=1").await.epoch, 1);
     app.err_get(&format!("/api/runs/{}/samples?epoch=3", run.id), 404, "epoch_not_available").await;
 
-    let models: ModelList = app.get("/api/models").await;
-    let ids: Vec<&str> = models.models.iter().map(|m| m.id.as_str()).collect();
+    let models = app.models_list().await;
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     assert!(ids.contains(&model_id.as_str()) && ids.contains(&format!("{model_id}-last").as_str()));
-    let model: Model = app.get(&format!("/api/models/{model_id}")).await;
+    let model = app.model_get(&model_id).await;
     let trained = TrainedWith { amp: false, imgsz: 64, epochs: 2 };
     assert_eq!((model.arch, model.imgsz, model.name.as_str()), (Arch::N, 64, "tiny-n-best"));
     assert_eq!(
@@ -198,7 +173,7 @@ async fn train_evaluate_predict_and_reload() {
     assert_eq!((mm.map50_95, mm.best_f1_conf), (best.map50_95, best_epoch.val.best_f1_conf));
     let resolved = done.resolved.clone().unwrap();
     assert_eq!((resolved.optimizer, resolved.accumulate), (ResolvedOptimizer::Musgd, 16));
-    let last: Model = app.get(&format!("/api/models/{model_id}-last")).await;
+    let last = app.model_get(&format!("{model_id}-last")).await;
     assert_eq!(
         (last.metrics.unwrap().map50_95, last.head, last.trained_with),
         (m.epochs[1].val.map50_95, Head::O2m, Some(trained))
@@ -230,8 +205,8 @@ async fn train_evaluate_predict_and_reload() {
     ] {
         std::fs::write(zoo.join(format!("{name}.folo")), with_metadata(&weights, key, val)).unwrap();
     }
-    let listed: ModelList = app.get("/api/models").await;
-    let by_name = |n: &str| listed.models.iter().find(|m| m.name == n).unwrap_or_else(|| panic!("{n}"));
+    let listed = app.models_list().await;
+    let by_name = |n: &str| listed.iter().find(|m| m.name == n).unwrap_or_else(|| panic!("{n}"));
     let copied = by_name("copied");
     assert_eq!(
         (copied.head, copied.trained_with, copied.run_id.as_deref()),
@@ -272,7 +247,7 @@ async fn train_evaluate_predict_and_reload() {
     assert_eq!(cached(&format!("{model_id}.")), 1);
 
     let eval_uri = format!("/api/models/{model_id}/eval");
-    let eval: ModelEval = app.get(&eval_uri).await;
+    let eval = app.model_eval(&model_id).await;
     assert_eq!(
         (eval.images, eval.dataset_id.as_deref(), eval.dataset_name.as_deref()),
         (1, Some(ds.id.as_str()), Some("tiny"))
@@ -289,22 +264,20 @@ async fn train_evaluate_predict_and_reload() {
             (c.recall.len(), c.precision.len()) == (101, 101) && c.precision.windows(2).all(|w| w[0] >= w[1])
         );
     }
-    assert_eq!(app.get::<ModelEval>(&eval_uri).await, eval);
+    assert_eq!(app.model_eval(&model_id).await, eval);
     assert!(home.join("cache/eval").join(format!("{model_id}.json")).is_file());
 
-    let v: ValReport =
-        app.post("/api/val", json!({ "model_id": model_id, "dataset_id": ds.id, "preset": "fast" })).await;
+    let v = app.val_report(json!({ "model_id": model_id, "dataset_id": ds.id, "preset": "fast" })).await;
     assert_eq!((v.split, v.images, v.imgsz), (Split::Val, 1, 64));
     assert_eq!((v.dataset_id.as_str(), v.dataset_name.as_deref()), (ds.id.as_str(), Some("tiny")));
     assert_eq!((v.val.per_class, v.val.best_f1_conf), (eval.per_class.clone(), eval.best_f1_conf));
     assert_eq!(v.effective.as_ref().and_then(|e| e.preset), Some(InferencePreset::Fast));
-    let v_def: ValReport = app.post("/api/val", json!({ "model_id": model_id, "dataset_id": ds.id })).await;
+    let v_def = app.val_report(json!({ "model_id": model_id, "dataset_id": ds.id })).await;
     assert_eq!(v_def.effective.as_ref().and_then(|e| e.preset), Some(InferencePreset::Balanced));
     assert!(eval.best_f1_conf.is_some_and(|c| (0.0..=1.0).contains(&c)));
     assert!(v.timing.total_s > 0.0 && v.timing.per_image_ms > 0.0);
-    let tr: ValReport = app
-        .post(
-            "/api/val",
+    let tr = app
+        .val_report(
             json!({ "model_id": model_id, "dataset_id": ds.id, "split": "train", "imgsz": 96, "conf": 0.25 }),
         )
         .await;
@@ -326,12 +299,11 @@ async fn train_evaluate_predict_and_reload() {
     )
     .await;
 
-    let exp_uri = format!("/api/models/{model_id}/export");
-    let x: ExportResult = app.post(&exp_uri, json!({ "format": "folo-f16" })).await;
+    let x = app.model_export(&model_id, json!({ "format": "folo-f16" })).await;
     assert_eq!(Path::new(&x.path), home.join("exports/tiny-n-best-f16.folo"));
     assert_eq!(std::fs::metadata(&x.path).unwrap().len(), x.bytes);
-    assert_ne!(app.post::<ExportResult>(&exp_uri, json!({ "format": "folo-f16" })).await.path, x.path);
-    let onnx: ExportResult = app.post(&exp_uri, json!({ "format": "onnx" })).await;
+    assert_ne!(app.model_export(&model_id, json!({ "format": "folo-f16" })).await.path, x.path);
+    let onnx = app.model_export(&model_id, json!({ "format": "onnx" })).await;
     let bytes = std::fs::read(&onnx.path).unwrap();
     assert_eq!(
         (Path::new(&onnx.path), bytes.len() as u64),
@@ -340,7 +312,7 @@ async fn train_evaluate_predict_and_reload() {
     assert_eq!(&bytes[..2], &[0x08, 8]);
 
     let p = json!({ "model_id": model_id, "dataset_id": ds.id, "image_id": "0", "conf": 0.001 });
-    let r: PredictResponse = app.post("/api/predict", p.clone()).await;
+    let r = app.predict(p.clone()).await;
     assert_eq!(
         (r.model_id.as_str(), r.image.width, r.image.height, r.device.as_str()),
         (model_id.as_str(), 64, 64, "cpu")
@@ -376,11 +348,8 @@ async fn train_evaluate_predict_and_reload() {
     let tuned: Run = app.post("/api/runs", ft).await;
     assert_eq!(app.wait_run_status(&tuned.id, TIMEOUT, &["completed", "failed"]).await, "completed");
     assert!(app.run_logs(&tuned.id).await.lines.iter().any(|l| l.message.starts_with("transferred")));
-    let runs: RunList = app.get("/api/runs").await;
-    assert_eq!(
-        runs.runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-        [tuned.id.as_str(), run.id.as_str()]
-    );
+    let runs = app.runs_list().await;
+    assert_eq!(runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [tuned.id.as_str(), run.id.as_str()]);
 
     let system: SystemInfo = app.get("/api/system").await;
     drop((sse, app));
@@ -388,26 +357,26 @@ async fn train_evaluate_predict_and_reload() {
     drop(s);
     let (app, _) = Http::real_cpu(&home);
     assert_eq!((app.run_get(&run.id).await, app.run_metrics(&run.id).await), (done, m));
-    assert_eq!(app.models_list().await.len(), models.models.len() + 2);
-    assert_eq!(app.get::<ModelEval>(&eval_uri).await, eval);
-    assert_eq!(app.post::<PredictResponse>("/api/predict", p).await.boxes, r.boxes);
+    assert_eq!(app.models_list().await.len(), models.len() + 2);
+    assert_eq!(app.model_eval(&model_id).await, eval);
+    assert_eq!(app.predict(p).await.boxes, r.boxes);
     assert_eq!(app.get::<SystemInfo>("/api/system").await.gpus, system.gpus);
 
     let tuned_model = format!("m_{}", tuned.id.trim_start_matches("run_"));
     app.bytes(&format!("/api/models/{tuned_model}/weights?format=f16")).await;
     assert_eq!(cached(&format!("{tuned_model}.")), 1);
-    app.del(&format!("/api/runs/{}", tuned.id)).await;
+    app.run_del(&tuned.id).await;
     assert!(!home.join("runs").join(&tuned.id).exists());
     app.err_get(&format!("/api/runs/{}", tuned.id), 404, "run_not_found").await;
     app.err_post("/api/runs", json!({ "resume_run_id": tuned.id }), 404, "run_not_found").await;
-    assert_eq!((app.models_list().await.len(), cached(&format!("{tuned_model}."))), (models.models.len(), 0));
+    assert_eq!((app.models_list().await.len(), cached(&format!("{tuned_model}."))), (models.len(), 0));
     app.err_get(&format!("/api/models/{tuned_model}/weights"), 404, "model_not_found").await;
 
     let yaml = home.join("datasets/tiny/data.yaml");
     let text = std::fs::read_to_string(&yaml).unwrap();
     std::fs::create_dir_all(home.join("datasets/tiny/images/none")).unwrap();
     std::fs::write(&yaml, text.replace("val: images/val", "val: images/none")).unwrap();
-    let fell: ModelEval = app.get(&eval_uri).await;
+    let fell = app.model_eval(&model_id).await;
     let fb = fell.split_fallback.unwrap();
     assert_eq!(
         (fell.split, fell.images, fb.requested, fb.reason.as_str()),
@@ -415,7 +384,7 @@ async fn train_evaluate_predict_and_reload() {
     );
     assert!(fb.message.contains("'tiny' has no val images") && fb.message.contains("training-set"));
     std::fs::write(&yaml, &text).unwrap();
-    let back: ModelEval = app.get(&eval_uri).await;
+    let back = app.model_eval(&model_id).await;
     assert_eq!((back.split, back.split_fallback), (Some(Split::Val), None));
 
     let swapped = text
@@ -433,14 +402,14 @@ async fn train_evaluate_predict_and_reload() {
         e.message.starts_with("the folder of dataset 'tiny' is gone")
             && e.hint.unwrap().contains("move the folder back")
     );
-    app.del(&format!("/api/datasets/{}", ds.id)).await;
+    app.ds_del(&ds.id).await;
     let e = app.err_get(&eval_uri, 404, "path_not_found").await;
     assert!(
         e.message.starts_with("the folder of dataset 'tiny' this model trained on is gone")
             && !e.hint.unwrap().contains("dataset root")
     );
     std::fs::rename(&moved, &tiny_dir).unwrap();
-    assert_eq!(app.get::<ModelEval>(&eval_uri).await.images, eval.images);
+    assert_eq!(app.model_eval(&model_id).await.images, eval.images);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -486,7 +455,7 @@ async fn published_weights_list_as_models_and_fine_tune_by_name() {
     assert_eq!((p.id.as_str(), p.name.as_str(), p.arch), ("folo-n", "folo-n", Arch::N));
     assert!(p.about.as_deref().is_some_and(|a| a.contains("COCO")) && p.run_id.is_none());
     assert_eq!(p.path.as_deref(), Some(folo_api::json::path(cache.join("folo-n.folo")).as_str()));
-    assert_eq!(app.get::<Model>("/api/models/folo-n").await, *p);
+    assert_eq!(app.model_get("folo-n").await, *p);
     let e = app.err_get("/api/models/folo-s", 404, "model_not_found").await;
     assert!(e.message.contains("not downloaded") && e.hint.unwrap().contains("folo weights pull folo-s"));
 
@@ -497,20 +466,14 @@ async fn published_weights_list_as_models_and_fine_tune_by_name() {
     assert!(cmd.contains(" --weights folo-n ") && !cmd.contains("--model") && est.close_mosaic == 0);
     let run: Run = app.post("/api/runs", cfg).await;
     assert_eq!((run.config.arch, run.config.weights.as_deref()), (Arch::N, Some("folo-n")));
-    let c = cli(&app, &run.id).await;
+    let c = app.run_cli(&run.id).await;
     let at = |flag: &str| c.argv.iter().position(|a| a == flag).map(|i| c.argv[i + 1].as_str());
     assert_eq!((at("--weights"), at("--head")), (Some("folo-n"), Some("o2m")));
     assert!(at("--data").is_some_and(|d| Path::new(d).is_dir()));
     assert_eq!(app.wait_run_status(&run.id, TIMEOUT, &["completed", "failed"]).await, "completed");
     let done = app.run_get(&run.id).await;
     assert_eq!(done.resolved.unwrap().close_mosaic, Some(0));
-    assert!(
-        app.get::<Model>(&format!("/api/models/{}", done.model_id.unwrap()))
-            .await
-            .path
-            .unwrap()
-            .ends_with("/weights/best.folo")
-    );
+    assert!(app.model_get(&done.model_id.unwrap()).await.path.unwrap().ends_with("/weights/best.folo"));
     assert!(
         app.run_logs(&run.id)
             .await
@@ -636,30 +599,30 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
     ];
     let mut want_legacy = legacy_recipe.to_vec();
     want_legacy.extend(["auto_rule=3", "warmup_floor=100"]);
-    assert_eq!(sets(&cli(&app, "run_legacy").await), want_legacy);
+    assert_eq!(sets(&app.run_cli("run_legacy").await), want_legacy);
     let mut want_cloud = legacy_recipe.to_vec();
     want_cloud.push("auto_rule=1");
-    assert_eq!(sets(&cli(&app, "run_cloud").await), want_cloud);
+    assert_eq!(sets(&app.run_cli("run_cloud").await), want_cloud);
 
-    let c_old = cli(&app, "run_old_ft").await;
+    let c_old = app.run_cli("run_old_ft").await;
     assert!(
         c_old.argv.iter().any(|a| a == "--weights") && sets(&c_old).iter().any(|s| s == "ema_run_fraction=0")
     );
-    assert!(sets(&cli(&app, "run_new_ft").await).is_empty());
+    assert!(sets(&app.run_cli("run_new_ft").await).is_empty());
 
     // Their `musgd` has no `ortho`: they trained before it existed, with `ns5`.
-    assert_eq!(sets(&cli(&app, "run_tuned").await), ["musgd.ortho=ns5", "auto_rule=4"]);
+    assert_eq!(sets(&app.run_cli("run_tuned").await), ["musgd.ortho=ns5", "auto_rule=4"]);
     assert_eq!(
-        sets(&cli(&app, "run_custom").await),
+        sets(&app.run_cli("run_custom").await),
         ["musgd.ortho=ns5", "auto_rule=4", "musgd.muon=0.3", "musgd.sgd=0.7"]
     );
-    assert_eq!(sets(&cli(&app, "run_scratch").await), ["musgd.ortho=ns5"]);
-    let c0 = cli(&app, "run_continued").await;
+    assert_eq!(sets(&app.run_cli("run_scratch").await), ["musgd.ortho=ns5"]);
+    let c0 = app.run_cli("run_continued").await;
     assert_eq!(sets(&c0), ["nbs=16", "clip_grad_norm=1", "augment.degrees=5", "loss.cls_gain=0.7"]);
     assert!(c0.cli.contains(" --model folo-s --epochs 3 --batch 8 --seed 42 --set "), "{}", c0.cli);
     app.err_get("/api/runs/run_lora/cli", 400, "invalid_config").await;
 
-    let c1 = cli(&app, "run_v2_legacy_scratch").await;
+    let c1 = app.run_cli("run_v2_legacy_scratch").await;
     let s1 = sets(&c1);
     assert!(c1.cli.contains("--model folo2-n"));
     for needle in [
@@ -674,21 +637,21 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
     ] {
         assert!(s1.iter().any(|x| x == needle), "missing {needle} in {s1:?}");
     }
-    let c2 = cli(&app, "run_v2_legacy_ft").await;
+    let c2 = app.run_cli("run_v2_legacy_ft").await;
     let s2 = sets(&c2);
     assert!(c2.argv.iter().any(|a| a == "--weights") && !c2.argv.iter().any(|a| a == "--model"));
     assert!(s2.iter().any(|x| x == "auto_rule=5") && s2.iter().any(|x| x == "loss.box_loss=ciou"));
-    let s3 = sets(&cli(&app, "run_v2_legacy_transfer").await);
+    let s3 = sets(&app.run_cli("run_v2_legacy_transfer").await);
     assert!(
         s3.iter().filter(|x| x.starts_with("auto_rule=")).count() == 1
             && s3.iter().any(|x| x == "auto_rule=4")
     );
-    let c4 = cli(&app, "run_v2_new").await;
+    let c4 = app.run_cli("run_v2_new").await;
     assert!(c4.cli.contains("--model folo2-n") && sets(&c4).is_empty());
-    let c5 = cli(&app, "run_v2_cont_opt_mismatch").await;
+    let c5 = app.run_cli("run_v2_cont_opt_mismatch").await;
     assert!(!c5.cli.contains("--optimizer adamw") && sets(&c5).is_empty());
-    assert_eq!(sets(&cli(&app, "run_v2_wd_eff").await), ["weight_decay=0.0005", "wd_eff=0.006"]);
-    let c7 = cli(&app, "run_v2_cont_named_lr").await;
+    assert_eq!(sets(&app.run_cli("run_v2_wd_eff").await), ["weight_decay=0.0005", "wd_eff=0.006"]);
+    let c7 = app.run_cli("run_v2_cont_named_lr").await;
     assert!(c7.cli.contains("--optimizer adamw") && c7.cli.contains("--lr0 0.001") && sets(&c7).is_empty());
 }
 
@@ -701,8 +664,7 @@ async fn the_command_of_a_run_says_when_it_loads_another_weights_file() {
     }
     let sha = |bytes: &str| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
     let (start, teacher) = (t.join("start.folo"), t.join("teacher.folo"));
-    std::fs::write(&start, "start").unwrap();
-    std::fs::write(&teacher, "teacher").unwrap();
+    write_files(&t, &[("start.folo", "start"), ("teacher.folo", "teacher")]);
     let (start_name, teacher_name) = (folo_api::json::path(&start), folo_api::json::path(&teacher));
     let published = folo_api::weights::find("folo-n").unwrap().sha256;
     let (old, both) = (sha("old"), format!("folo-n, {teacher_name}"));
@@ -797,17 +759,17 @@ async fn the_command_of_a_run_says_when_it_loads_another_weights_file() {
     }
     let app = Http::from_store(Arc::new(RealStore::open(home).device("cpu").published_weights(&cache)));
     for (id, .., want) in &cases {
-        assert_eq!(&cli(&app, id).await.warning, want, "{id}");
+        assert_eq!(&app.run_cli(id).await.warning, want, "{id}");
     }
 
     // Files that change while the server runs: a start file, and published weights that are downloaded now.
     std::fs::write(&start, "another start").unwrap();
     std::fs::write(cache.join("folo-n.folo"), "a mirror").unwrap();
     for (id, name) in [("run_same", start_name.as_str()), ("run_published", "folo-n")] {
-        let warning = cli(&app, id).await.warning.unwrap_or_default();
+        let warning = app.run_cli(id).await.warning.unwrap_or_default();
         assert!(warning.starts_with(&format!("{name} is not the file this run used")), "{id}: {warning}");
     }
     // A missing file stops the command, which says so itself.
     std::fs::remove_file(&start).unwrap();
-    assert_eq!(cli(&app, "run_same").await.warning, None);
+    assert_eq!(app.run_cli("run_same").await.warning, None);
 }

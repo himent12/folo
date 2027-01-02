@@ -38,8 +38,12 @@ fn gpu_acceptance() -> bool {
     })
 }
 
-pub(super) fn no_gpu() {
-    gpu_acceptance();
+crate::test_fns! {
+    pub(super) fn no_gpu() => { gpu_acceptance(); };
+    pub(super) fn plane(home: &Path, cloud: &Arc<TestCloud>, tuning: Tuning) -> Arc<RealStore> => Arc::new(RealStore::open_with_cloud(home.to_path_buf(), vec![cloud.clone() as Arc<dyn Provider>], tuning).recheck_every(Duration::ZERO));
+    pub(super) fn dataset(store: &RealStore) -> Dataset => store.create_synthetic(SyntheticDataset { name: "tiny".into(), images: 5, classes: vec!["circle".into(), "square".into()], imgsz: 64, seed: 5 }).unwrap();
+    pub(super) fn connect(store: &RealStore) -> CloudConnection => store.connect_cloud(ConnectCloud { provider: "test".into(), name: String::new(), values: BTreeMap::from([("api_key".into(), SECRET.into())]) }).unwrap();
+    pub(super) fn cloud_run(ds: &Dataset, conn: &str, epochs: u32) -> TrainConfig => serde_json::from_value(json!({ "dataset_id": ds.id, "epochs": epochs, "batch": 2, "imgsz": 64, "augment": { "close_mosaic": 1 }, "compute": { "connection_id": conn, "offer_id": "cpu@test" } })).unwrap();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -427,38 +431,6 @@ pub(super) fn fast() -> Tuning {
     }
 }
 
-pub(super) fn plane(home: &Path, cloud: &Arc<TestCloud>, tuning: Tuning) -> Arc<RealStore> {
-    Arc::new(
-        RealStore::open_with_cloud(home.to_path_buf(), vec![cloud.clone() as Arc<dyn Provider>], tuning)
-            .recheck_every(Duration::ZERO),
-    )
-}
-
-pub(super) fn dataset(store: &RealStore) -> Dataset {
-    store
-        .create_synthetic(SyntheticDataset {
-            name: "tiny".into(),
-            images: 5,
-            classes: vec!["circle".into(), "square".into()],
-            imgsz: 64,
-            seed: 5,
-        })
-        .unwrap()
-}
-
-pub(super) fn connect(store: &RealStore) -> CloudConnection {
-    let values = BTreeMap::from([("api_key".into(), SECRET.into())]);
-    store.connect_cloud(ConnectCloud { provider: "test".into(), name: String::new(), values }).unwrap()
-}
-
-pub(super) fn cloud_run(ds: &Dataset, conn: &str, epochs: u32) -> TrainConfig {
-    serde_json::from_value(json!({
-        "dataset_id": ds.id, "epochs": epochs, "batch": 2, "imgsz": 64, "augment": { "close_mosaic": 1 },
-        "compute": { "connection_id": conn, "offer_id": "cpu@test" }
-    }))
-    .unwrap()
-}
-
 async fn remote_gate(
     State((gates, worker)): State<(Arc<RemoteGates>, Arc<RealStore>)>,
     req: Request,
@@ -499,8 +471,10 @@ pub(super) struct RemoteEnv {
 }
 
 impl RemoteEnv {
-    pub(super) fn new(tag: &str) -> Self {
-        Self::open(tag, "remote-token-0123456789", false)
+    crate::test_fns! {
+        pub(super) fn new(tag: &str) -> Self => Self::open(tag, "remote-token-0123456789", false);
+        pub(super) fn remote_compute(&self) -> Value => json!({ "connection_id": self.conn.id, "offer_id": "cpu" });
+        pub(super) fn config(&self, epochs: u32, batch: u32, weights: Option<&str>) -> TrainConfig => serde_json::from_value(json!({ "dataset_id": self.ds.id, "epochs": epochs, "batch": batch, "imgsz": 64, "augment": { "close_mosaic": 1 }, "weights": weights, "compute": self.remote_compute() })).unwrap();
     }
 
     pub(super) fn open(tag: &str, token: &str, no_folo2: bool) -> Self {
@@ -525,19 +499,6 @@ impl RemoteEnv {
             .connect_cloud(ConnectCloud { provider: "remote".into(), name: String::new(), values })
             .unwrap();
         Self { store, worker, gates, ds, conn, home, _live: live, _dir: dir }
-    }
-
-    pub(super) fn remote_compute(&self) -> Value {
-        json!({ "connection_id": self.conn.id, "offer_id": "cpu" })
-    }
-
-    pub(super) fn config(&self, epochs: u32, batch: u32, weights: Option<&str>) -> TrainConfig {
-        serde_json::from_value(json!({
-            "dataset_id": self.ds.id, "epochs": epochs, "batch": batch, "imgsz": 64,
-            "augment": { "close_mosaic": 1 }, "weights": weights,
-            "compute": self.remote_compute()
-        }))
-        .unwrap()
     }
 }
 

@@ -11,27 +11,15 @@ use folo_server::label::agent::BUSY;
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use crate::common::{dir_names, read_json};
+use crate::common::{dir_names, read_json, write_files};
 use crate::{Fixture, Http, Step, boxes_reply, fixture, fixture_with, paid, png, upload, wait_async};
 
 const OVERLOADED: &str =
     r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
 
-fn seq() -> Value {
-    json!({ "agent": "claude", "batch": 1, "parallel": 1 })
-}
-
-async fn run_script(
-    tag: &str,
-    steps: Vec<Step>,
-    n: u8,
-    body: Value,
-) -> (TestDir, Fixture, LabelJob, LabelJob) {
-    let t = TestDir::new(tag);
-    let f = fixture(&t.join("home"), steps);
-    let job = f.job_with_images(n).await;
-    let done = f.run_idle(&job.id, body).await;
-    (t, f, job, done)
+crate::test_fns! {
+    fn seq() -> Value => json!({ "agent": "claude", "batch": 1, "parallel": 1 });
+    async fn run_script(tag: &str, steps: Vec<Step>, n: u8, body: Value) -> (TestDir, Fixture, LabelJob, LabelJob) => { let t = TestDir::new(tag); let f = fixture(&t.join("home"), steps); let job = f.job_with_images(n).await; let done = f.run_idle(&job.id, body).await; (t, f, job, done) };
 }
 
 async fn job_with_copy(home: &Path, start: bool) -> (LabelJob, PathBuf, PathBuf, Vec<u8>) {
@@ -89,7 +77,7 @@ async fn a_job_deleted_while_its_start_waits_for_the_agent_does_not_run() {
         begun.load(Ordering::SeqCst).then_some(())
     })
     .await;
-    f.app.del(&uri).await;
+    f.del_job(&job.id).await;
     go.store(true, Ordering::SeqCst);
 
     starting.await.unwrap();
@@ -127,10 +115,8 @@ async fn what_a_crash_left_in_a_job_folder_is_swept_on_start() {
     let job = f.job_with_images(2).await;
     drop(f);
     let dir = home.join("label").join(&job.id);
-    std::fs::write(dir.join("images/.upload-1-7"), b"half an image").unwrap();
+    write_files(&dir, &[("images/.upload-1-7", "half an image"), ("tmp/call-3/1.jpg", "x")]);
     std::fs::write(dir.join("images/never-recorded.png"), png(9, 8, 8)).unwrap();
-    std::fs::create_dir_all(dir.join("tmp/call-3")).unwrap();
-    std::fs::write(dir.join("tmp/call-3/1.jpg"), b"x").unwrap();
 
     let f = fixture(&home, vec![]);
     assert_eq!(dir_names(&dir.join("images")), ["img0.png", "img1.png"]);
@@ -179,10 +165,7 @@ async fn stopping_ends_the_calls_and_guards_images_in_the_run() {
         f.app.ok(upload(&format!("{uri}/images"), &[("late.png", png(77, 50, 50))])).await;
     assert_eq!(added.job.status, LabelJobStatus::Running);
 
-    assert_eq!(
-        f.app.post::<LabelJob>(&format!("{uri}/stop"), json!({})).await.status,
-        LabelJobStatus::Stopping
-    );
+    assert_eq!(f.stop(&job.id).await.status, LabelJobStatus::Stopping);
     let run = f.idle(&job.id).await.run.unwrap();
     assert_eq!(
         (run.outcome, run.done, run.failed, run.total, f.agent.calls()),
@@ -209,7 +192,7 @@ async fn images_changed_by_hand_while_they_wait_leave_the_run() {
         json!({ "boxes": [{ "class": 1, "x1": 10, "y1": 10, "x2": 60, "y2": 60 }] }),
     )
     .await;
-    f.app.del(&format!("/api/label/jobs/{}/images/{}", job.id, all[2].id)).await;
+    f.del_img(&job.id, &all[2].id).await;
     gate.store(true, Ordering::SeqCst);
 
     let run = f.idle(&job.id).await.run.unwrap();
@@ -273,7 +256,7 @@ async fn events_follow_a_run() {
     f.claude(&job.id).await;
     let page = f.images(&job.id, "").await.images;
     f.put_img(&job.id, &page[0].id, json!({ "boxes": [] })).await;
-    f.app.del(&format!("{uri}/images/{}", page[1].id)).await;
+    f.del_img(&job.id, &page[1].id).await;
 
     let mut seen = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -310,8 +293,7 @@ async fn events_follow_a_run() {
     }
     let j2 = f.job_with_images(0).await;
     let (_, mut ev2) = f.store.labeler().unwrap().subscribe(&j2.id).unwrap();
-    let added: LabelImagesAdded =
-        f.app.post(&format!("/api/label/jobs/{}/images", j2.id), json!({ "path": photos })).await;
+    let added = f.add_path(&j2.id, json!({ "path": photos })).await;
     assert_eq!((added.added.len(), ev2.try_recv().unwrap()), (120, LabelEvent::Reload));
     assert!(matches!(ev2.try_recv().unwrap(), LabelEvent::Job(j) if j.counts.images == 120));
     assert!(ev2.try_recv().is_err());
@@ -352,7 +334,7 @@ async fn a_run_cut_short_by_a_restart_is_closed_as_stopped() {
     let (j2, _, copy2, saved2) = job_with_copy(&t2.join("home"), true).await;
     let before2 = dir_names(&copy2);
     let f2 = fixture(&t2.join("home"), vec![]);
-    assert_eq!(f2.app.get::<LabelJobList>("/api/label/jobs").await.jobs.len(), 1);
+    assert_eq!(f2.jobs().await.len(), 1);
     assert_eq!(f2.job(&j2.id).await.run.unwrap().outcome, Some(LabelOutcome::Stopped));
     assert_eq!((std::fs::read(copy2.join("job.json")).unwrap(), dir_names(&copy2)), (saved2, before2));
 
@@ -363,7 +345,7 @@ async fn a_run_cut_short_by_a_restart_is_closed_as_stopped() {
     for damaged in [newer, json!({ "id": j3.id })] {
         std::fs::write(dir3.join("job.json"), damaged.to_string()).unwrap();
         let f3 = fixture(&t3.join("home"), vec![]);
-        assert_eq!(f3.app.get::<LabelJobList>("/api/label/jobs").await.jobs.len(), 1);
+        assert_eq!(f3.jobs().await.len(), 1);
         assert_eq!(f3.job(&j3.id).await.name, j3.name);
         f3.store.shutdown();
     }
@@ -372,11 +354,11 @@ async fn a_run_cut_short_by_a_restart_is_closed_as_stopped() {
     let (j4, dir4, _, saved4) = job_with_copy(&t4.join("home"), true).await;
     let blocked = unwritable(&dir4, true);
     let f4 = fixture(&t4.join("home"), vec![]);
-    let (list, got) = (f4.app.get::<LabelJobList>("/api/label/jobs").await, f4.job(&j4.id).await);
+    let (list, got) = (f4.jobs().await, f4.job(&j4.id).await);
     f4.store.shutdown();
     let original = std::fs::read(dir4.join("job.json")).unwrap();
     unwritable(&dir4, false);
-    assert_eq!((list.jobs.len(), got.run.unwrap().outcome), (1, Some(LabelOutcome::Stopped)));
+    assert_eq!((list.len(), got.run.unwrap().outcome), (1, Some(LabelOutcome::Stopped)));
     if blocked {
         assert_eq!(original, saved4);
     }
@@ -614,8 +596,7 @@ async fn a_failed_relabel_keeps_the_labels_and_their_review() {
         (LabelImageStatus::Failed, Some("the reply has no JSON object"))
     );
     assert_eq!(f.images(&job.id, "?status=labeled&reviewed=true").await.total, 2);
-    let ds: Dataset =
-        f.app.created(&format!("/api/label/jobs/{}/dataset", job.id), json!({ "val_fraction": 0 })).await;
+    let ds = f.mk_dataset(&job.id, json!({ "val_fraction": 0 })).await;
     assert_eq!(ds.splits, Splits { train: 2, val: 0, test: 0 });
 
     f.run_idle(&job.id, json!({ "agent": "claude", "image_ids": [ids[0]] })).await;

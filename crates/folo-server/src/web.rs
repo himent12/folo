@@ -31,14 +31,15 @@ pub fn embedded() -> Option<&'static [EmbeddedFile]> {
 /// Relative paths of the `folo-wasm` bundle inside a Studio dist folder.
 pub const FOLO_WASM_FILES: [&str; 2] = ["folo-wasm/folo_wasm.js", "folo-wasm/folo_wasm_bg.wasm"];
 
-/// Whether `files` (sorted by path) include `folo-wasm`.
-pub fn has_folo_wasm(files: &[EmbeddedFile]) -> bool {
-    FOLO_WASM_FILES.iter().all(|p| find(files, p).is_some())
-}
-
-/// Whether `dir` includes `folo-wasm`.
-pub fn dir_has_folo_wasm(dir: &Path) -> bool {
-    FOLO_WASM_FILES.iter().all(|p| dir.join(p).is_file())
+crate::util::delegate_methods! {
+    /// Whether `files` (sorted by path) include `folo-wasm`.
+    pub fn has_folo_wasm(files: &[EmbeddedFile]) -> bool => FOLO_WASM_FILES.iter().all(|p| find(files, p).is_some());
+    /// Whether `dir` includes `folo-wasm`.
+    pub fn dir_has_folo_wasm(dir: &Path) -> bool => FOLO_WASM_FILES.iter().all(|p| dir.join(p).is_file());
+    pub(crate) fn cache_control(path: &str) -> &'static str => if path.starts_with("assets/") && !path.get(path.len().saturating_sub(4)..).is_some_and(|e| e.eq_ignore_ascii_case(".map")) { "public, max-age=31536000, immutable" } else { "no-cache" };
+    fn is_quoted_tag(t: &[u8]) -> bool => t.len() >= 2 && t.starts_with(b"\"") && t.ends_with(b"\"");
+    fn opaque_tag(t: &[u8]) -> &[u8] => t.strip_prefix(b"W/").unwrap_or(t);
+    fn trim_http_ws(s: &[u8]) -> &[u8] => { let mut s = s; while let Some((&b, r)) = s.split_first() { if matches!(b, b' ' | b'\t') { s = r; } else { break; } } while let Some((&b, r)) = s.split_last() { if matches!(b, b' ' | b'\t') { s = r; } else { break; } } s };
 }
 
 pub(crate) fn content_type(path: &str) -> &'static str {
@@ -64,11 +65,6 @@ pub(crate) fn content_type(path: &str) -> &'static str {
         "xml" => "application/xml",
         _ => "application/octet-stream",
     }
-}
-
-pub(crate) fn cache_control(path: &str) -> &'static str {
-    let map = path.get(path.len().saturating_sub(4)..).is_some_and(|e| e.eq_ignore_ascii_case(".map"));
-    if path.starts_with("assets/") && !map { "public, max-age=31536000, immutable" } else { "no-cache" }
 }
 
 /// Prefix of `index.html` scanned to detect a Vite build.
@@ -100,24 +96,6 @@ pub(crate) async fn dir_is_vite_build(dir: &Path) -> bool {
         && is_vite_page(&String::from_utf8_lossy(&head))
 }
 
-fn trim_http_ws(mut s: &[u8]) -> &[u8] {
-    while let Some((&b, rest)) = s.split_first() {
-        if matches!(b, b' ' | b'\t') {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&b, rest)) = s.split_last() {
-        if matches!(b, b' ' | b'\t') {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
-}
-
 fn etag_list(raw: &[u8]) -> Vec<&[u8]> {
     let (mut out, mut start, mut in_quotes) = (Vec::new(), 0, false);
     for (i, &b) in raw.iter().enumerate() {
@@ -138,14 +116,6 @@ fn etag_list(raw: &[u8]) -> Vec<&[u8]> {
         out.push(tail);
     }
     out
-}
-
-fn is_quoted_tag(t: &[u8]) -> bool {
-    t.len() >= 2 && t.starts_with(b"\"") && t.ends_with(b"\"")
-}
-
-fn opaque_tag(t: &[u8]) -> &[u8] {
-    t.strip_prefix(b"W/").unwrap_or(t)
 }
 
 pub(crate) fn if_none_match(headers: &HeaderMap, etag: &str) -> Option<bool> {
@@ -236,22 +206,33 @@ mod tests {
 
     #[tokio::test]
     async fn serves_files_spa_fallback_etag_head_and_methods() {
+        let hdr = |r: &Response, k: header::HeaderName| r.headers()[k].to_str().unwrap().to_string();
         let res = get("/assets/app-1a2b.js?v=1", &[]);
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.headers()[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
-        assert_eq!(res.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
-        assert_eq!(res.headers()[header::VARY], "accept-encoding");
+        assert_eq!(
+            (
+                res.status(),
+                hdr(&res, header::CONTENT_TYPE),
+                hdr(&res, header::CACHE_CONTROL),
+                hdr(&res, header::VARY)
+            ),
+            (
+                StatusCode::OK,
+                "text/javascript; charset=utf-8".into(),
+                "public, max-age=31536000, immutable".into(),
+                "accept-encoding".into()
+            )
+        );
         assert_eq!(body(res).await, b"console.log(1)");
 
         let res = get("/", &[]);
-        assert_eq!(res.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
-        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-cache");
-        assert_eq!(res.headers()[header::ETAG], "W/\"i1\"");
+        assert_eq!(
+            (hdr(&res, header::CONTENT_TYPE), hdr(&res, header::CACHE_CONTROL), hdr(&res, header::ETAG)),
+            ("text/html; charset=utf-8".into(), "no-cache".into(), "W/\"i1\"".into())
+        );
         assert_eq!(body(res).await, b"<!doctype html>Studio");
 
         let res = get("/runs/run_1a01", &[]);
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(body(res).await, b"<!doctype html>Studio");
+        assert_eq!((res.status(), body(res).await), (StatusCode::OK, b"<!doctype html>Studio".to_vec()));
 
         for tag in ["\"x\", W/\"f1\"", "\"f1\"", "*"] {
             assert_eq!(
@@ -260,21 +241,23 @@ mod tests {
             );
         }
         let res = get("/favicon.svg", &[(header::IF_NONE_MATCH, "W/\"f1\"")]);
-        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
-        assert_eq!(res.headers()[header::ETAG], "W/\"f1\"");
-        assert_eq!(res.headers()[header::VARY], "accept-encoding");
+        assert_eq!(
+            (res.status(), hdr(&res, header::ETAG), hdr(&res, header::VARY)),
+            (StatusCode::NOT_MODIFIED, "W/\"f1\"".into(), "accept-encoding".into())
+        );
         assert!(body(res).await.is_empty());
         assert_eq!(get("/favicon.svg", &[(header::IF_NONE_MATCH, "\"old\"")]).status(), StatusCode::OK);
 
         let uri: Uri = "/favicon.svg".parse().unwrap();
         let res = respond(FILES, &Method::HEAD, &uri, &HeaderMap::new());
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        assert_eq!((res.status(), hdr(&res, header::CONTENT_TYPE)), (StatusCode::OK, "image/svg+xml".into()));
         assert_eq!(body(res).await, b"<svg/>");
 
         let res = respond(FILES, &Method::POST, &uri, &HeaderMap::new());
-        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(res.headers()[header::ALLOW], "GET, HEAD");
+        assert_eq!(
+            (res.status(), hdr(&res, header::ALLOW)),
+            (StatusCode::METHOD_NOT_ALLOWED, "GET, HEAD".into())
+        );
     }
 
     #[test]

@@ -17,19 +17,9 @@ use super::common::{Http, empty_req, merge, patch_folo_header, wait_async};
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
-async fn assert_arch(c: &Http, id: &str, arch: &str) -> Value {
-    let (h, b) = c.bytes(&format!("/api/models/{id}")).await;
-    assert_eq!(h.get("x-folo-arch").and_then(|v| v.to_str().ok()), Some(arch));
-    serde_json::from_slice(&b).unwrap()
-}
-
-async fn run_cli(c: &Http, id: &str) -> String {
-    c.get::<Value>(&format!("/api/runs/{id}/cli")).await["cli"].as_str().unwrap().to_string()
-}
-
-fn mock_cloud(cloud: MockCloud) -> (Arc<MockStore>, Http) {
-    let store = Arc::new(MockStore::with_cloud(cloud));
-    (store.clone(), Http::from_store(store))
+crate::test_fns! {
+    async fn assert_arch(c: &Http, id: &str, arch: &str) -> Value => { let (h, b) = c.bytes(&format!("/api/models/{id}")).await; assert_eq!(h.get("x-folo-arch").and_then(|v| v.to_str().ok()), Some(arch)); serde_json::from_slice(&b).unwrap() };
+    fn mock_cloud(cloud: MockCloud) -> (Arc<MockStore>, Http) => { let store = Arc::new(MockStore::with_cloud(cloud)); (store.clone(), Http::from_store(store)) };
 }
 
 #[tokio::test]
@@ -54,10 +44,10 @@ async fn runs_lifecycle() {
     assert_eq!(thin.steps.last().unwrap().step, done.step);
     assert!(thin.steps.len() as u64 <= done.step / 100 + 1);
 
-    let s: RunSamples = c.get(&format!("/api/runs/{}/samples?epoch=5", done.id)).await;
+    let s = c.run_samples(&done.id, "?epoch=5").await;
     assert_eq!((s.epoch, s.samples.len()), (5, 16));
     assert!(s.samples.iter().all(|x| x.pred.iter().all(|p| p.score >= 0.25)));
-    assert_eq!(c.get::<RunSamples>(&format!("/api/runs/{}/samples", done.id)).await.epoch, done.epochs);
+    assert_eq!(c.run_samples(&done.id, "").await.epoch, done.epochs);
     c.err_get(&format!("/api/runs/{}/samples?epoch=9999", done.id), 404, "epoch_not_available").await;
 
     let ds = c.ds_list().await[0].id.clone();
@@ -67,7 +57,7 @@ async fn runs_lifecycle() {
         (run.status, &*run.name, run.config.batch, c.runs_list().await[0].id.as_str()),
         (RunStatus::Queued, "shapes-1k-s", 16, run.id.as_str())
     );
-    c.del(&format!("/api/runs/{}", run.id)).await;
+    c.run_del(&run.id).await;
     c.err_get(&format!("/api/runs/{}", run.id), 404, "run_not_found").await;
 
     let run: Run = c.post("/api/runs", cfg).await;
@@ -78,7 +68,7 @@ async fn runs_lifecycle() {
     c.err(empty_req("POST", &format!("/api/runs/{}/stop", done.id)), 409, "run_not_active").await;
     store.pass_time(Duration::from_secs(2));
     assert_eq!(c.run_get(&run.id).await.status, RunStatus::Stopped);
-    c.del(&format!("/api/runs/{}", run.id)).await;
+    c.run_del(&run.id).await;
     c.err_get(&format!("/api/runs/{}", run.id), 404, "run_not_found").await;
 
     assert_eq!(
@@ -374,7 +364,7 @@ async fn mock_queue_control() {
 async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
     let (c, _server, store) = Http::mock();
     assert!(c.get::<Health>("/api/health").await.features.iter().any(|f| f == FEATURE_FOLO2_ARCH));
-    assert!(c.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_FOLO2_ARCH));
+    assert!(c.has_feature(FEATURE_FOLO2_ARCH).await);
     let ds = c.ds_list().await[0].id.clone();
 
     assert!(
@@ -422,7 +412,7 @@ async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
             && (cloud_res.lrf - 0.05).abs() < 1e-9
             && (cloud_res.warmup_epochs - 1.5).abs() < 1e-9
     );
-    let cloud_cli = run_cli(&c, &cloud_run.id).await;
+    let cloud_cli = c.run_cli(&cloud_run.id).await.cli;
     for flag in ["--model folo2-n", "--cos-lr", "--lrf 0.05", "--warmup-epochs 1.5", "--patience 25"] {
         assert!(cloud_cli.contains(flag), "missing `{flag}` in {cloud_cli}");
     }
@@ -433,7 +423,7 @@ async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
             json!({ "dataset_id": ds, "name": "mock-v2", "arch": "folo2-n", "epochs": 1, "batch": 4 }),
         )
         .await;
-    assert!(run_cli(&c, &run.id).await.contains("--model folo2-n"));
+    assert!(c.run_cli(&run.id).await.cli.contains("--model folo2-n"));
 
     store.pass_time(Duration::from_secs(60));
     let done = c.run_get(&run.id).await;
@@ -493,7 +483,7 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
     let ds: Dataset = c.post("/api/datasets/synthetic", json!({ "name": "v2-shapes", "images": 8, "imgsz": 64, "classes": ["circle", "square"], "seed": 14 })).await;
     let run_cfg = |name: &str, epochs: u32| json!({ "dataset_id": ds.id, "name": name, "arch": "folo2-n", "epochs": epochs, "batch": 4, "imgsz": 64, "device": "cpu", "augment": { "close_mosaic": 1 } });
     let created: Run = c.post("/api/runs", run_cfg("real-v2", 1)).await;
-    assert!(run_cli(&c, &created.id).await.contains("--model folo2-n"));
+    assert!(c.run_cli(&created.id).await.cli.contains("--model folo2-n"));
 
     let done = c
         .wait_run(&created.id, RUN_TIMEOUT, |r| !matches!(r.status, RunStatus::Queued | RunStatus::Running))
@@ -537,18 +527,14 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
         json!({ "tta": tta }),
         json!({ "fusion": "sebf", "score": "dfl-cgr-diou", "fusion_iou": 0.78, "nms_kind": "diou", "iou_alpha": 0.25 }),
     ] {
-        let request = predict(merge(json!({ "conf": 0.01 }), extra));
-        let p: PredictResponse = c.post("/api/predict", request).await;
+        let p = c.predict(predict(merge(json!({ "conf": 0.01 }), extra))).await;
         assert_eq!((p.image.width, p.image.height), (64, 64));
     }
     let conflict = predict(json!({ "nms_kind": "soft_linear", "score": "dfl-cgr" }));
     c.err_post("/api/predict", conflict, 400, "invalid_body").await;
 
-    let ex_f16: ExportResult =
-        c.post(&format!("/api/models/{mid}/export"), json!({ "format": "folo-f16" })).await;
-    let ex_onnx: ExportResult = c
-        .post(&format!("/api/models/{mid}/export"), json!({ "format": "onnx", "dynamic_batch": true }))
-        .await;
+    let ex_f16 = c.model_export(&mid, json!({ "format": "folo-f16" })).await;
+    let ex_onnx = c.model_export(&mid, json!({ "format": "onnx", "dynamic_batch": true })).await;
     assert!(
         std::path::Path::new(&ex_f16.path).is_file()
             && ex_f16.bytes > 0
@@ -564,7 +550,7 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
         let (_, b) = c.bytes(&format!("/api/models/{mid}/weights?format={fmt}")).await;
         assert!(!b.is_empty() && (fmt != "onnx" || has_names(&b)));
     }
-    assert!(c.get::<ModelEval>(&format!("/api/models/{mid}/eval")).await.images >= 1);
+    assert!(c.model_eval(&mid).await.images >= 1);
     let tp: ThroughputTable = c.get("/api/system/throughput").await;
     assert!(
         tp.training.iter().all(|r| r.source != ThroughputSource::Measured)

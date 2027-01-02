@@ -144,6 +144,41 @@ pub(crate) trait CloudHost {
     fn fail(&self, code: &str, msg: String) -> Self::Halt;
 }
 
+/// Retries a transient worker HTTP call up to [`ATTEMPTS`] times, allowing `recover` to find an
+/// already-applied mutation and `on_exhausted` to classify the final transient failure.
+pub(crate) fn retry_worker<H: CloudHost, T>(
+    host: &H,
+    what: &str,
+    check_interrupted: bool,
+    mut call: impl FnMut() -> folo_client::Result<T>,
+    mut recover: impl FnMut() -> std::result::Result<Option<T>, H::Halt>,
+    on_exhausted: impl FnOnce(String) -> H::Halt,
+) -> std::result::Result<T, H::Halt> {
+    let mut attempt = 1;
+    loop {
+        if check_interrupted {
+            host.interrupted()?;
+        }
+        match call() {
+            Ok(v) => return Ok(v),
+            Err(e) if e.is_transient() => {
+                if let Some(v) = recover()? {
+                    return Ok(v);
+                }
+                if attempt >= ATTEMPTS {
+                    return Err(on_exhausted(format!("{what}: {e}")));
+                }
+                if check_interrupted {
+                    host.interrupted()?;
+                }
+                attempt += 1;
+                host.wait(host.core().tuning.poll)?;
+            }
+            Err(e) => return Err(host.fail(e.code(), format!("{what}: {e}"))),
+        }
+    }
+}
+
 /// Records an unreachable worker poll, backs off `wait`, and returns `true` once the worker/instance is lost.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn track_worker_unreachable(

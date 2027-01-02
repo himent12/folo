@@ -290,22 +290,22 @@ impl WorldModels {
             .flatten();
         let (out_path, ()) = self.publish_staged(&base_stem, |tmp| {
             let bytes = read_model_bytes(&mref.path, id)?;
-            match &mref.kind {
-                WorldWeightsKind::Flow(_) => {
+            match (&mref.kind, f16) {
+                (WorldWeightsKind::Flow(_), true) => {
                     let (m, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
-                    if f16 {
-                        export_world_f16(tmp, &m, &meta, None)
-                    } else {
-                        save_world_weights(tmp, &m, &meta, None)
-                    }
+                    export_world_f16(tmp, &m, &meta, None)
                 }
-                WorldWeightsKind::Vae => {
+                (WorldWeightsKind::Flow(_), false) => {
+                    let (m, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
+                    save_world_weights(tmp, &m, &meta, None)
+                }
+                (WorldWeightsKind::Vae, true) => {
                     let (v, meta) = load_world_vae_from_bytes(bytes).map_err(world_error)?;
-                    if f16 {
-                        export_world_vae_f16(tmp, &v, &meta, None)
-                    } else {
-                        save_world_vae(tmp, &v, &meta, None)
-                    }
+                    export_world_vae_f16(tmp, &v, &meta, None)
+                }
+                (WorldWeightsKind::Vae, false) => {
+                    let (v, meta) = load_world_vae_from_bytes(bytes).map_err(world_error)?;
+                    save_world_vae(tmp, &v, &meta, None)
                 }
             }
             .map_err(world_error)
@@ -346,18 +346,15 @@ impl WorldModels {
             }
         }
         let mref = self.resolve(id)?;
-        let owning_entry = match mref.model.run_id.as_ref() {
-            Some(run_id) => match self.runs.get_entry(run_id) {
-                Ok(entry) => {
-                    if entry.run().status.is_active() {
-                        return Err(err_run_active(run_id));
-                    }
-                    Some((run_id.clone(), entry))
-                }
-                Err(_) => None,
-            },
-            None => None,
-        };
+        let mut owning_entry = None;
+        if let Some(run_id) = &mref.model.run_id
+            && let Ok(entry) = self.runs.get_entry(run_id)
+        {
+            if entry.run().status.is_active() {
+                return Err(err_run_active(run_id));
+            }
+            owning_entry = Some((run_id.clone(), entry));
+        }
 
         if let Some((run_id, entry)) = owning_entry {
             let wdir = entry.dir().join("weights");
@@ -431,9 +428,6 @@ impl WorldModels {
                     id.clone(),
                     stem.to_string(),
                     None,
-                    None,
-                    false,
-                    false,
                     vae_links.get(fname).cloned(),
                     vae_path,
                 ) {
@@ -454,30 +448,22 @@ impl WorldModels {
         wdir: &Path,
     ) -> Option<WorldModelRef> {
         let vae_snap = wdir.join("vae.folo");
-        let vae_path = is_regular_file(&vae_snap).then_some(vae_snap);
         self.inspect_file(
             path,
             id,
             name,
-            Some(run.id.clone()),
-            Some(run.config.dataset_id.clone()),
-            run.config.predict_reward,
-            run.config.predict_done,
+            Some(run),
             run.config.vae_id.clone(),
-            vae_path,
+            is_regular_file(&vae_snap).then_some(vae_snap),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn inspect_file(
         &self,
         path: &Path,
         id: String,
         name: String,
-        run_id: Option<String>,
-        dataset_id: Option<String>,
-        run_predict_reward: bool,
-        run_predict_done: bool,
+        run: Option<&WorldRun>,
         vae_id: Option<String>,
         vae_path: Option<PathBuf>,
     ) -> Option<WorldModelRef> {
@@ -490,13 +476,11 @@ impl WorldModels {
         }
         let cfg_str = map.get("folo.config")?;
         let fs = std::fs::metadata(path).ok()?;
-        let stamp = file_stamp(&fs);
-        let created = rfc3339(mtime_secs(&fs));
-        let path_str = Some(folo_api::json::path(path));
+        let (stamp, created, path_str) =
+            (file_stamp(&fs), rfc3339(mtime_secs(&fs)), Some(folo_api::json::path(path)));
 
         if task == WORLD_VAE_TASK {
-            let vae_meta: WorldVaeMeta = serde_json::from_str(cfg_str).ok()?;
-            vae_meta.validate().ok()?;
+            serde_json::from_str::<WorldVaeMeta>(cfg_str).ok()?.validate().ok()?;
             return Some(WorldModelRef {
                 model: build_vae_model(id, name, params, fs.len(), created, precision, path_str),
                 path: path.to_path_buf(),
@@ -508,8 +492,8 @@ impl WorldModels {
 
         let meta: WorldWeightsMeta = serde_json::from_str(cfg_str).ok()?;
         meta.validate().ok()?;
-        let predict_reward = meta.model.predict_reward_done && (run_id.is_none() || run_predict_reward);
-        let predict_done = meta.model.predict_reward_done && (run_id.is_none() || run_predict_done);
+        let predict_reward = meta.model.predict_reward_done && run.is_none_or(|r| r.config.predict_reward);
+        let predict_done = meta.model.predict_reward_done && run.is_none_or(|r| r.config.predict_done);
         let eval = self.read_cached_eval(&id, stamp);
         let model = build_flow_model(
             &meta,
@@ -520,8 +504,8 @@ impl WorldModels {
             params,
             fs.len(),
             created,
-            run_id,
-            dataset_id,
+            run.map(|r| r.id.clone()),
+            run.map(|r| r.config.dataset_id.clone()),
             eval,
             precision,
             path_str,
@@ -535,16 +519,9 @@ impl WorldModels {
         })
     }
 
-    fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> {
-        let cached: CachedEval = read_json(&self.eval_dir.join(format!("{id}.json")))?;
-        ((cached.bytes, cached.mtime_ns) == stamp).then_some(cached.report)
-    }
-
-    fn write_cached_eval(&self, id: &str, stamp: (u64, u128), report: &WorldEvalReport) {
-        write_pretty_warn(
-            &self.eval_dir.join(format!("{id}.json")),
-            &CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() },
-        );
+    crate::util::delegate_methods! {
+        fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> => read_json::<CachedEval>(&self.eval_dir.join(format!("{id}.json"))).filter(|c| (c.bytes, c.mtime_ns) == stamp).map(|c| c.report);
+        fn write_cached_eval(&self, id: &str, stamp: (u64, u128), report: &WorldEvalReport) => write_pretty_warn(&self.eval_dir.join(format!("{id}.json")), &CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() });
     }
 
     fn set_vae_link(&self, fname: &str, vae_id: &str) -> Result<()> {

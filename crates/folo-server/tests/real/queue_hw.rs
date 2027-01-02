@@ -48,11 +48,11 @@ async fn queue_stop_resume_and_restart() {
     let (c, d): (Run, Run) =
         (app.post("/api/runs", tiny(&ds.id, 2)).await, app.post("/api/runs", tiny(&ds.id, 2)).await);
     assert_eq!((c.queue_position, d.queue_position), (Some(1), Some(2)));
-    app.del(&format!("/api/runs/{}", c.id)).await;
+    app.run_del(&c.id).await;
     app.err_get(&format!("/api/runs/{}", c.id), 404, "run_not_found").await;
     assert!(!home.join("runs").join(&c.id).exists());
     assert_eq!(app.run_get(&d.id).await.queue_position, Some(1));
-    app.del(&format!("/api/runs/{}", d.id)).await;
+    app.run_del(&d.id).await;
 
     app.err_del(&format!("/api/runs/{}", a.id), 409, "run_active").await;
     let stopping = app.run_stop(&a.id).await;
@@ -138,17 +138,17 @@ async fn queue_stop_resume_and_restart() {
     );
     assert!(b2.finished.is_some() && b2.best.is_some());
     let b_last = format!("{}-last", b2.model_id.clone().unwrap().trim_end_matches("-last"));
-    assert_eq!(app.get::<Model>(&format!("/api/models/{b_last}")).await.metrics, None);
+    assert_eq!(app.model_get(&b_last).await.metrics, None);
     let line = app.run_logs(&b.id).await.lines.pop().unwrap().message;
     assert!(line.contains("server stopped during training") && !line.contains("POST /api"));
-    assert_eq!(app.get::<RunList>("/api/runs").await.runs.len(), 2);
+    assert_eq!(app.runs_list().await.len(), 2);
     assert_eq!(
         app.post_ok::<Run>("/api/runs", json!({ "resume_run_id": b.id })).await.status,
         RunStatus::Queued
     );
     assert_eq!(app.wait_run_status(&b.id, TIMEOUT, &["completed", "failed"]).await, "completed");
     assert_eq!(app.run_get(&b.id).await.epoch, 2);
-    assert!(app.get::<Model>(&format!("/api/models/{b_last}")).await.metrics.is_some());
+    assert!(app.model_get(&b_last).await.metrics.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -181,8 +181,8 @@ async fn queue_moves_and_resolved_config() {
 
     assert_eq!(app.run_queue(&d, json!({ "action": "top" })).await.queue_position, Some(1));
     until_queue(&mut sse_b, json!({ "position": 2, "waiting": 3 })).await;
-    let list: RunList = app.get("/api/runs").await;
-    let place = |id: &str| list.runs.iter().find(|r| r.id == id).unwrap().queue_position;
+    let list = app.runs_list().await;
+    let place = |id: &str| list.iter().find(|r| r.id == id).unwrap().queue_position;
     assert_eq!((place(&d), place(&b), place(&c), place(&a.id)), (Some(1), Some(2), Some(3), None));
     assert_eq!(app.run_queue(&b, json!({ "position": 3 })).await.queue_position, Some(3));
     until_queue(&mut sse_b, json!({ "position": 3, "waiting": 3 })).await;
@@ -291,8 +291,8 @@ async fn auto_trains_and_predicts_on_the_gpu() {
 
     let seed_path = home.join("models/seed.folo");
     save_model_at(&seed_path, "n", &["circle", "square"], 640, 4);
-    let models = app.get::<ModelList>("/api/models").await.models;
-    let seed_id = models.iter().find(|m| m.source == Some(ModelSource::File)).unwrap().id.clone();
+    let seed_id =
+        app.models_list().await.iter().find(|m| m.source == Some(ModelSource::File)).unwrap().id.clone();
     let doomed: Run =
         app.post("/api/runs", merge(tiny(&ds.id, 1), json!({ "device": "auto", "weights": seed_id }))).await;
     assert_eq!(doomed.status, RunStatus::Queued);
@@ -310,11 +310,8 @@ async fn auto_trains_and_predicts_on_the_gpu() {
     assert!(pool.peak_live_bytes > pool.live_bytes);
 
     let model_id = app.run_get(&run.id).await.model_id.unwrap();
-    let r: PredictResponse = app
-        .post(
-            "/api/predict",
-            json!({ "model_id": model_id, "dataset_id": ds.id, "image_id": "0", "conf": 0.001 }),
-        )
+    let r = app
+        .predict(json!({ "model_id": model_id, "dataset_id": ds.id, "image_id": "0", "conf": 0.001 }))
         .await;
     assert!(r.device == "gpu:0" && !r.boxes.is_empty());
     let busy = app.get::<SystemResponse>("/api/system").await.gpu_pool.unwrap();
@@ -417,9 +414,7 @@ async fn throughput_from_runs_predictions_and_a_probe() {
     assert_eq!(app.wait_run_status(&run.id, TIMEOUT, &["completed", "failed"]).await, "completed");
     let model = app.run_get(&run.id).await.model_id.unwrap();
     for _ in 0..2 {
-        let _: PredictResponse = app
-            .post("/api/predict", json!({ "model_id": model, "dataset_id": ds.id, "image_id": "0" }))
-            .await;
+        app.predict(json!({ "model_id": model, "dataset_id": ds.id, "image_id": "0" })).await;
     }
 
     let table: ThroughputTable = app.get("/api/system/throughput").await;

@@ -54,17 +54,18 @@ fn a_lost_machine_is_not_replaced_for_a_damaged_checkpoint() {
     assert_eq!(lost.epoch, 1);
 }
 
-fn zero_second_half(part: &mut [u8]) {
-    let half = part.len() / 2;
-    part[half..].fill(0);
-}
-
-/// The step counters are the first tensors. With zeros there, the file is refused before its checksum is compared.
-fn zero_step_counters(part: &mut [u8]) {
-    if part.get(8..).is_some_and(|p| p.starts_with(br#"{"__metadata__""#)) {
-        let data = 8 + u64::from_le_bytes(part[..8].try_into().unwrap()) as usize;
-        part[data..data + 16].fill(0);
-    }
+crate::test_fns! {
+    fn zero_second_half(part: &mut [u8]) => { let half = part.len() / 2; part[half..].fill(0); };
+    /// The step counters are the first tensors. With zeros there, the file is refused before its checksum is compared.
+    fn zero_step_counters(part: &mut [u8]) => if part.get(8..).is_some_and(|p| p.starts_with(br#"{"__metadata__""#)) { let data = 8 + u64::from_le_bytes(part[..8].try_into().unwrap()) as usize; part[data..data + 16].fill(0); };
+    /// Every `best.folo` from a worker arrives damaged, and `last.folo` intact.
+    pub(super) fn damage_best(e: &Env) => { e.cloud.gates.best_only.store(true, Ordering::SeqCst); *e.cloud.gates.damage.lock().unwrap() = Some(zero_second_half); };
+    /// A finished run of 2 epochs whose `last.folo` is here, and whose `best.folo` is not sent before `weights` opens.
+    fn held_at_best(e: &Env) -> String => { let gates = &e.cloud.gates; gates.best_only.store(true, Ordering::SeqCst); gates.weights.store(true, Ordering::SeqCst); let id = e.start(2).id; until("the copy of best.folo", || (gates.weights_held.load(Ordering::SeqCst) > 0).then_some(())); id };
+    fn open_weights(e: &Env) => e.cloud.gates.weights.store(false, Ordering::SeqCst);
+    fn worker_weights(e: &Env) -> PathBuf => { let run = e.cloud.worker(0).list_runs().unwrap().remove(0).id; e.dir.join("workers/pod-1/runs").join(run).join("weights") };
+    fn last_epoch(e: &Env, id: &str) -> u64 => folo_vision::train::open_checkpoint(&e.weights(id).join("last.folo")).unwrap().checkpoint().unwrap().epoch;
+    fn assert_sync_failed(e: &Env, id: &str, why: &[&str]) => { let run = e.finish(id); assert_eq!((run.status, run.error_code.as_deref()), (RunStatus::Failed, Some("cloud_sync_failed"))); assert!(run.error.as_deref().unwrap().starts_with(&why.join("; ")), "{:?}", run.error); assert_eq!(e.cloud.live(), 0); };
 }
 
 #[test]
@@ -105,36 +106,6 @@ fn a_damaged_copy_never_replaces_the_last_good_checkpoint() {
     assert_eq!(kept, ["best.folo", "last.folo"]);
 }
 
-/// Every `best.folo` from a worker arrives damaged, and `last.folo` intact.
-pub(super) fn damage_best(e: &Env) {
-    e.cloud.gates.best_only.store(true, Ordering::SeqCst);
-    *e.cloud.gates.damage.lock().unwrap() = Some(zero_second_half);
-}
-
-/// A finished run of 2 epochs whose `last.folo` is here, and whose `best.folo` is not sent before `weights` opens.
-fn held_at_best(e: &Env) -> String {
-    let gates = &e.cloud.gates;
-    gates.best_only.store(true, Ordering::SeqCst);
-    gates.weights.store(true, Ordering::SeqCst);
-    let id = e.start(2).id;
-    until("the copy of best.folo", || (gates.weights_held.load(Ordering::SeqCst) > 0).then_some(()));
-    id
-}
-
-fn open_weights(e: &Env) {
-    e.cloud.gates.weights.store(false, Ordering::SeqCst);
-}
-
-fn worker_weights(e: &Env) -> PathBuf {
-    let run = e.cloud.worker(0).list_runs().unwrap().remove(0).id;
-    e.dir.join("workers/pod-1/runs").join(run).join("weights")
-}
-
-fn last_epoch(e: &Env, id: &str) -> u64 {
-    let last = folo_vision::train::open_checkpoint(&e.weights(id).join("last.folo")).unwrap();
-    last.checkpoint().unwrap().epoch
-}
-
 /// The run has a model although `best.folo` was lost, and its log says why it is `last.folo`.
 pub(super) fn assert_last_is_the_model(e: &Env, id: &str, lost: &str) -> (Run, Model) {
     let run = e.finish(id);
@@ -149,13 +120,6 @@ pub(super) fn assert_last_is_the_model(e: &Env, id: &str, lost: &str) -> (Run, M
     assert!(said.contains(&format!("its model is weights/last.folo from its last epoch, {}", run.epoch)));
     assert_eq!(e.cloud.live(), 0);
     (run, model)
-}
-
-fn assert_sync_failed(e: &Env, id: &str, why: &[&str]) {
-    let run = e.finish(id);
-    assert_eq!((run.status, run.error_code.as_deref()), (RunStatus::Failed, Some("cloud_sync_failed")));
-    assert!(run.error.as_deref().unwrap().starts_with(&why.join("; ")), "{:?}", run.error);
-    assert_eq!(e.cloud.live(), 0);
 }
 
 const BEST_DAMAGED: &str = "copying weights/best.folo: the copy arrived damaged";

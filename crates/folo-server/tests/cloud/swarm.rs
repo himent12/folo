@@ -11,19 +11,9 @@ use folo_server::store::RunOptions;
 use super::damaged::{assert_last_is_the_model, damage_best};
 use super::harness::{Call, Env, Fault, cloud_run, epochs, log_of, phase, until};
 
-fn config(e: &Env, size: u32) -> TrainConfig {
-    let mut c = cloud_run(&e.ds, &e.conn.id, 1);
-    c.compute.as_mut().unwrap().swarm_size = size;
-    c
-}
-
-fn follower_of(e: &Env, id: &str) -> (String, usize) {
-    let lead = e.run(id).cloud.unwrap().instance_id.unwrap();
-    let insts = e.instances();
-    assert_eq!(insts.iter().filter(|i| i.id == lead).count(), 1, "leader {lead} in {insts:?}");
-    let f = insts.into_iter().find(|i| i.id != lead).unwrap();
-    let idx = f.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap() - 1;
-    (f.id, idx)
+crate::test_fns! {
+    fn config(e: &Env, size: u32) -> TrainConfig => { let mut c = cloud_run(&e.ds, &e.conn.id, 1); c.compute.as_mut().unwrap().swarm_size = size; c };
+    fn follower_of(e: &Env, id: &str) -> (String, usize) => { let lead = e.run(id).cloud.unwrap().instance_id.unwrap(); let insts = e.instances(); assert_eq!(insts.iter().filter(|i| i.id == lead).count(), 1, "leader {lead} in {insts:?}"); let f = insts.into_iter().find(|i| i.id != lead).unwrap(); let idx = f.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap() - 1; (f.id, idx) };
 }
 
 #[test]

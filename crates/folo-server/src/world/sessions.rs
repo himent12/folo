@@ -177,9 +177,11 @@ impl SessionHeader {
     }
 }
 
-/// Treat termination and truncation as the end of an episode.
-pub(crate) fn is_terminal_done(d: DoneFlag) -> bool {
-    matches!(d, DoneFlag::Terminated | DoneFlag::Truncated)
+crate::util::delegate_methods! {
+    pub(crate) fn is_terminal_done(d: DoneFlag) -> bool => matches!(d, DoneFlag::Terminated | DoneFlag::Truncated);
+    pub(crate) fn validate_step_repeat(steps: u32) -> Result<()> => if (1..=MAX_STEP_REPEAT).contains(&steps) { Ok(()) } else { Err(Error::invalid_body(format!("steps must be in 1..={MAX_STEP_REPEAT}"))) };
+    pub(crate) fn validate_rollout_actions(space: &ActionSpace, branches: &[Vec<WorldAction>]) -> Result<Vec<Vec<Action>>> => branches.iter().map(|b| b.iter().map(|a| validate_action(space, a)).collect::<Result<Vec<_>>>()).collect();
+    pub(crate) fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image => if [img.width, img.height] == target_size { img } else { resize_frame(&img, target_size, ResizeMode::default()) };
 }
 
 struct PoolInner<S> {
@@ -267,17 +269,11 @@ pub(crate) struct SessionFrames {
 }
 
 impl SessionFrames {
-    pub(crate) fn new(initial_png: Vec<u8>) -> Self {
-        let mut cache = VecDeque::with_capacity(16);
-        cache.push_back(("0".to_string(), initial_png.clone()));
-        Self { seq: 0, current_key: "0".to_string(), current_png: initial_png, cache }
-    }
-
-    fn cache_frame(&mut self, key: String, png: Vec<u8>) {
-        if self.cache.len() >= SESSION_FRAME_CACHE {
-            self.cache.pop_front();
-        }
-        self.cache.push_back((key, png));
+    crate::util::delegate_methods! {
+        pub(crate) fn new(initial_png: Vec<u8>) -> Self => Self { seq: 0, current_key: "0".into(), cache: VecDeque::from([("0".into(), initial_png.clone())]), current_png: initial_png };
+        fn cache_frame(&mut self, key: String, png: Vec<u8>) => { if self.cache.len() >= SESSION_FRAME_CACHE { self.cache.pop_front(); } self.cache.push_back((key, png)); };
+        pub(crate) fn current_frame(&self, session_id: &str, size: [u32; 2], step: u64, format: WorldStepFormat) -> WorldStepFrame => format_session_frame(session_id, size, step, &self.current_key, &self.current_png, format);
+        pub(crate) fn commit_staged(&mut self, next_seq: u64, staged: Vec<(String, Vec<u8>)>) => { self.seq = next_seq; for (k, png) in staged { self.cache_frame(k, png); } };
     }
 
     pub(crate) fn push_current(&mut self, png: Vec<u8>) -> String {
@@ -287,16 +283,6 @@ impl SessionFrames {
         self.current_key = key.clone();
         self.current_png = png;
         key
-    }
-
-    pub(crate) fn current_frame(
-        &self,
-        session_id: &str,
-        size: [u32; 2],
-        step: u64,
-        format: WorldStepFormat,
-    ) -> WorldStepFrame {
-        format_session_frame(session_id, size, step, &self.current_key, &self.current_png, format)
     }
 
     pub(crate) fn get(&self, session_id: &str, key: &str) -> Result<ImageData> {
@@ -312,13 +298,6 @@ impl SessionFrames {
             })?
         };
         Ok(ImageData { content_type: "image/png", bytes, immutable: true })
-    }
-
-    pub(crate) fn commit_staged(&mut self, next_seq: u64, staged: Vec<(String, Vec<u8>)>) {
-        self.seq = next_seq;
-        for (k, png) in staged {
-            self.cache_frame(k, png);
-        }
     }
 }
 
@@ -349,20 +328,6 @@ pub(crate) fn parse_session_target(req: &CreateWorldSession) -> Result<SessionTa
         Some(id) => SessionTarget::Run { id, checkpoint: req.checkpoint.as_deref() },
         None => SessionTarget::Model(model_id),
     })
-}
-
-pub(crate) fn validate_step_repeat(steps: u32) -> Result<()> {
-    if !(1..=MAX_STEP_REPEAT).contains(&steps) {
-        return Err(Error::invalid_body(format!("steps must be in 1..={MAX_STEP_REPEAT}")));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_rollout_actions(
-    space: &ActionSpace,
-    branches: &[Vec<WorldAction>],
-) -> Result<Vec<Vec<Action>>> {
-    branches.iter().map(|b| b.iter().map(|a| validate_action(space, a)).collect::<Result<Vec<_>>>()).collect()
 }
 
 pub(crate) struct RolloutSpec<'a> {
@@ -863,15 +828,6 @@ pub fn decode_init_base64(png_base64: &str, target_size: [u32; 2]) -> Result<Ima
     let rgb = image::DynamicImage::from_decoder(dec).map_err(bad_png)?.into_rgb8();
     let (width, height) = rgb.dimensions();
     Ok(resize_if_needed(Image { width, height, data: rgb.into_raw() }, target_size))
-}
-
-/// Reuse the frame when its dimensions already match the target.
-pub(crate) fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image {
-    if [img.width, img.height] == target_size {
-        img
-    } else {
-        resize_frame(&img, target_size, ResizeMode::default())
-    }
 }
 
 fn resolve_init_frames(

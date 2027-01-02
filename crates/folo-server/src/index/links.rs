@@ -9,8 +9,10 @@ use folo_data::check::{CheckIssue, CheckKind, CheckReport};
 const FIX_LINK: &str = "fix the symlink target or remove the broken symlink";
 const FIX_LABEL_LINK: &str = "fix the symlink target or delete the broken label symlink";
 
-fn has_ext(p: &Path, ext: &str) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+crate::util::delegate_methods! {
+    fn has_ext(p: &Path, ext: &str) -> bool => p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    fn classify_dir(p: PathBuf, dirs: &mut BTreeSet<PathBuf>, extra_links: &mut BTreeSet<PathBuf>) => if dangling_link_message(&p).is_some() { extra_links.insert(p); } else if guard_allows_probe(&p) && p.is_dir() { dirs.insert(p); };
+    fn file_name_str(p: &Path) -> &str => p.file_name().and_then(|n| n.to_str()).unwrap_or("");
 }
 
 fn maybe_link(meta: &std::fs::Metadata) -> bool {
@@ -94,14 +96,6 @@ fn push_dangling(
         if reported.insert(folo_data::paths::normalize(&file)) {
             report.issues.push(CheckIssue { kind, file, line: None, message, fix: Some(fix.into()) });
         }
-    }
-}
-
-fn classify_dir(p: PathBuf, dirs: &mut BTreeSet<PathBuf>, extra_links: &mut BTreeSet<PathBuf>) {
-    if dangling_link_message(&p).is_some() {
-        extra_links.insert(p);
-    } else if guard_allows_probe(&p) && p.is_dir() {
-        dirs.insert(p);
     }
 }
 
@@ -248,10 +242,6 @@ fn scan_coco_json_dir<F: Fn(&Path) -> bool>(
             found.push((p, msg));
         }
     }
-}
-
-fn file_name_str(p: &Path) -> &str {
-    p.file_name().and_then(|n| n.to_str()).unwrap_or("")
 }
 
 /// Returns every dangling symlink/junction for COCO annotation files or directories under `root`.

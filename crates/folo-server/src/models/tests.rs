@@ -8,15 +8,12 @@ use super::weights::DerivedLocks;
 use super::*;
 use crate::util::{run_single_flight_pair, run_single_flight_parallel, with_captured_logs};
 
-fn write_tiny_model(path: &Path, seed: u64) {
-    let mut m = folo_vision::FoloModel::with_rng(
-        folo_nn::io::ModelConfig::new("n", 1).unwrap(),
-        &mut folo_core::rng::Rng::seed(seed),
-    )
-    .unwrap();
-    m.set_classes(vec!["cat".into()]).unwrap();
-    m.set_imgsz(64);
-    m.save(path).unwrap();
+crate::util::delegate_methods! {
+    fn write_tiny_model(path: &Path, seed: u64) => { let mut m = folo_vision::FoloModel::with_rng(folo_nn::io::ModelConfig::new("n", 1).unwrap(), &mut folo_core::rng::Rng::seed(seed)).unwrap(); m.set_classes(vec!["cat".into()]).unwrap(); m.set_imgsz(64); m.save(path).unwrap(); };
+    /// Flips a bit in the middle of the file.
+    fn damage(path: &Path) => { let mut b = std::fs::read(path).unwrap(); let i = b.len() / 2; b[i] ^= 1; std::fs::write(path, b).unwrap(); };
+    fn sample_eval(images: u32) -> ModelEval => ModelEval { pr: Vec::new(), confusion: Vec::new(), per_class: Vec::new(), images, best_f1_conf: None, dataset_id: None, dataset_name: None, split: None, split_fallback: None, confusion_conf: None, confusion_iou: None };
+    fn is_waiter_parked(models: &Models, id: &str, key: &str) -> bool => models.evals.lock().unwrap().in_flight[&(id.to_string(), key.to_string())].waiters() >= 1;
 }
 
 /// Writes a checkpoint without averaged weights, with its checksum.
@@ -44,34 +41,6 @@ fn write_checkpoint(path: &Path) {
         train_config: &serde_json::json!({}),
     };
     save_checkpoint(path, &meta, &parts).unwrap();
-}
-
-/// Flips a bit in the middle of the file.
-fn damage(path: &Path) {
-    let mut bytes = std::fs::read(path).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 1;
-    std::fs::write(path, bytes).unwrap();
-}
-
-fn sample_eval(images: u32) -> ModelEval {
-    ModelEval {
-        pr: Vec::new(),
-        confusion: Vec::new(),
-        per_class: Vec::new(),
-        images,
-        best_f1_conf: None,
-        dataset_id: None,
-        dataset_name: None,
-        split: None,
-        split_fallback: None,
-        confusion_conf: None,
-        confusion_iou: None,
-    }
-}
-
-fn is_waiter_parked(models: &Models, id: &str, key: &str) -> bool {
-    models.evals.lock().unwrap().in_flight[&(id.to_string(), key.to_string())].waiters() >= 1
 }
 
 #[test]

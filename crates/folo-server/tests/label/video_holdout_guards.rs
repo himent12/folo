@@ -11,17 +11,10 @@ use serde_json::json;
 use crate::video_splits::{frame_meta, patterned_png, reviewed_temporal};
 use crate::{common, fixture};
 
-fn named(split: &serde_json::Value, name: &str) -> serde_json::Value {
-    common::merge(split.clone(), json!({ "name": name }))
-}
-
-#[track_caller]
-fn assert_holdout(summary: &LabelSplitSummary) {
-    assert_eq!(
-        (summary.train_images, summary.val_images, summary.test_images, summary.excluded_near_duplicates),
-        (1, 0, 1, 1)
-    );
-    assert_eq!(summary.test_clips, ["holdout.mp4"]);
+crate::test_fns! {
+    fn named(split: &serde_json::Value, name: &str) -> serde_json::Value => common::merge(split.clone(), json!({ "name": name }));
+    #[track_caller]
+    fn assert_holdout(s: &LabelSplitSummary) => { assert_eq!((s.train_images, s.val_images, s.test_images, s.excluded_near_duplicates), (1, 0, 1, 1)); assert_eq!(s.test_clips, ["holdout.mp4"]); };
 }
 
 #[tokio::test]

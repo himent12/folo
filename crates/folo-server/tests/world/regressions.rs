@@ -36,7 +36,7 @@ async fn concurrent_list_runs_stop_runs_and_dataset_unregister_while_queued() {
     }
 
     // Unregistering while runs are queued must not break already-accepted runs.
-    c.del(&format!("/api/world/datasets/{}", ds.id)).await;
+    c.wds_del(&ds.id).await;
 
     let list_c = c.clone();
     let lister = tokio::spawn(async move {
@@ -165,7 +165,7 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
     assert_ne!(c.bytes(reset_b.frame.url.as_deref().unwrap()).await.1, orig_png);
     let reset_orig = c.reset(&sess, json!({ "format": "url" })).await;
     assert_eq!(c.bytes(reset_orig.frame.url.as_deref().unwrap()).await.1, orig_png);
-    c.del(&format!("/api/world/sessions/{}", sess.id)).await;
+    c.del_session(&sess.id).await;
 
     // Concurrent 24-request burst must never exceed 16 slots.
     let handles: Vec<_> = (0..24u64)
@@ -191,7 +191,7 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
     }
     assert_eq!((created_ids.len(), limited), (16, 8));
     for id in created_ids {
-        c.del(&format!("/api/world/sessions/{id}")).await;
+        c.del_session(&id).await;
     }
 }
 
@@ -220,7 +220,7 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
         .await;
     let active_mock_mid = format!("wm_{}", active_mock.id.strip_prefix("wrun_").unwrap());
     mock.err_del(&format!("/api/world/models/{active_mock_mid}"), 409, "world_run_active").await;
-    let _: WorldRun = mock.post_empty(&format!("/api/world/runs/{}/stop", active_mock.id)).await;
+    mock.wrun_stop(&active_mock.id).await;
 
     let (dir, store, c) = real_world("world-model-regressions");
     let ds = synth_world(
@@ -256,10 +256,8 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
     assert_eq!(eval_ok.rollout.len(), 1);
 
     // Export twice -> two distinct `.folo` files.
-    let exp1: WorldExportResult =
-        c.post_ok(&format!("/api/world/models/{model_id}/export"), json!({ "format": "folo-f16" })).await;
-    let exp2: WorldExportResult =
-        c.post_ok(&format!("/api/world/models/{model_id}/export"), json!({ "format": "folo-f16" })).await;
+    let (exp1, exp2) =
+        (c.wmodel_export(&model_id, "folo-f16").await, c.wmodel_export(&model_id, "folo-f16").await);
     assert_ne!(exp1.path, exp2.path);
     assert!(std::path::Path::new(&exp1.path).is_file() && std::path::Path::new(&exp2.path).is_file());
 
@@ -280,35 +278,29 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
     .await;
     let active_mid = format!("wm_{}", active_run.id.strip_prefix("wrun_").unwrap());
     c.err_del(&format!("/api/world/models/{active_mid}"), 409, "world_run_active").await;
-    let _: WorldRun = c.post_empty(&format!("/api/world/runs/{}/stop", active_run.id)).await;
+    c.wrun_stop(&active_run.id).await;
     wait_wrun_done(&c, &active_run.id).await;
 
     // Deleting `-last` while `best.folo` exists removes ONLY `last.folo` and preserves `best.folo` & `run.model_id`.
     let last_id = format!("{model_id}-last");
     let wdir = dir.join("world/runs").join(&run.id).join("weights");
     assert!(wdir.join("best.folo").is_file() && wdir.join("last.folo").is_file());
-    let _: WorldModel = c.get(&format!("/api/world/models/{last_id}")).await;
-    c.del(&format!("/api/world/models/{last_id}")).await;
+    c.wmodel_get(&last_id).await;
+    c.wmodel_del(&last_id).await;
     assert!(!wdir.join("last.folo").exists() && wdir.join("best.folo").is_file());
     c.err_get(&format!("/api/world/models/{last_id}"), 404, "world_model_not_found").await;
-    let after_last: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    let after_last = c.wrun_get(&run.id).await;
     assert_eq!(
         (after_last.model_id.as_deref(), after_last.has_best, after_last.has_checkpoint),
         (Some(model_id.as_str()), true, true)
     );
 
     // Deleting the primary model removes `best.folo`, clears `run.model_id`, and removes it from `/models`.
-    c.del(&format!("/api/world/models/{model_id}")).await;
+    c.wmodel_del(&model_id).await;
     assert!(!wdir.join("best.folo").exists());
     c.err_get(&format!("/api/world/models/{model_id}"), 404, "world_model_not_found").await;
-    let run_after: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    let run_after = c.wrun_get(&run.id).await;
     assert_eq!((run_after.model_id, run_after.has_best, run_after.has_checkpoint), (None, false, false));
-    assert!(
-        !c.get::<WorldModelList>("/api/world/models")
-            .await
-            .models
-            .iter()
-            .any(|m| m.run_id.as_deref() == Some(run.id.as_str()))
-    );
+    assert!(!c.wmodels().await.iter().any(|m| m.run_id.as_deref() == Some(run.id.as_str())));
     drop(store);
 }

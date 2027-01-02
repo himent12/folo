@@ -18,10 +18,7 @@ use serde_json::{Value, json};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(300);
 
-pub(crate) fn tiny_b(ds: &str, epochs: u32, batch: u32) -> Value {
-    json!({ "dataset_id": ds, "epochs": epochs, "batch": batch, "imgsz": 64, "device": "cpu", "augment": { "close_mosaic": 1 } })
-}
-
-pub(crate) fn tiny(ds: &str, epochs: u32) -> Value {
-    tiny_b(ds, epochs, 4)
+test_fns! {
+    pub(crate) fn tiny_b(ds: &str, epochs: u32, batch: u32) -> Value => json!({ "dataset_id": ds, "epochs": epochs, "batch": batch, "imgsz": 64, "device": "cpu", "augment": { "close_mosaic": 1 } });
+    pub(crate) fn tiny(ds: &str, epochs: u32) -> Value => tiny_b(ds, epochs, 4);
 }

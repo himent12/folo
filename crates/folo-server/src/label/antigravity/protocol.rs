@@ -286,52 +286,13 @@ pub(super) struct UsageTracker {
 }
 
 impl UsageTracker {
-    pub(super) fn seen(&self) -> bool {
-        self.tokens[..4].iter().any(Option::is_some) || self.cost_usd.is_some()
-    }
-
-    pub(super) fn observe_usage_update(&mut self, u: &Value) {
-        self.observe_cost(&u["cost"]);
-        self.observe_obj(u);
-        if let Some(meta) = u.get("_meta") {
-            self.observe_obj(meta);
-            self.observe_meta_usage(meta);
-        }
-    }
-
-    pub(super) fn observe_prompt_result(&mut self, res: &Value) {
-        if let Some(u) = res.get("usage") {
-            self.observe_obj(u);
-        }
-        self.observe_cost(&res["cost"]);
-        if let Some(meta) = res.get("_meta") {
-            self.observe_meta_usage(meta);
-            self.observe_cost(&meta["cost"]);
-        }
-    }
-
-    fn observe_meta_usage(&mut self, meta: &Value) {
-        for obj in
-            [meta.get("usage"), meta.get("antigravity").and_then(|a| a.get("usage"))].into_iter().flatten()
-        {
-            self.observe_obj(obj);
-        }
-    }
-
-    fn observe_cost(&mut self, cost: &Value) {
-        if cost["currency"].as_str().is_some_and(|c| c.eq_ignore_ascii_case("USD"))
-            && let Some(a) = cost["amount"].as_f64().filter(|a| a.is_finite() && *a >= 0.0)
-        {
-            self.cost_usd = Some(a);
-        }
-    }
-
-    fn observe_obj(&mut self, obj: &Value) {
-        for (slot, keys) in self.tokens.iter_mut().zip(TOKEN_KEYS) {
-            if let Some(v) = keys.iter().find_map(|k| obj[*k].as_u64()) {
-                *slot = Some(v);
-            }
-        }
+    crate::util::delegate_methods! {
+        pub(super) fn seen(&self) -> bool => self.tokens[..4].iter().any(Option::is_some) || self.cost_usd.is_some();
+        pub(super) fn observe_usage_update(&mut self, u: &Value) => { self.observe_cost(&u["cost"]); self.observe_obj(u); if let Some(m) = u.get("_meta") { self.observe_obj(m); self.observe_meta_usage(m); } };
+        pub(super) fn observe_prompt_result(&mut self, res: &Value) => { if let Some(u) = res.get("usage") { self.observe_obj(u); } self.observe_cost(&res["cost"]); if let Some(m) = res.get("_meta") { self.observe_meta_usage(m); self.observe_cost(&m["cost"]); } };
+        fn observe_meta_usage(&mut self, meta: &Value) => for obj in [meta.get("usage"), meta.get("antigravity").and_then(|a| a.get("usage"))].into_iter().flatten() { self.observe_obj(obj); };
+        fn observe_cost(&mut self, cost: &Value) => if cost["currency"].as_str().is_some_and(|c| c.eq_ignore_ascii_case("USD")) && let Some(a) = cost["amount"].as_f64().filter(|a| a.is_finite() && *a >= 0.0) { self.cost_usd = Some(a); };
+        fn observe_obj(&mut self, obj: &Value) => for (slot, keys) in self.tokens.iter_mut().zip(TOKEN_KEYS) { if let Some(v) = keys.iter().find_map(|k| obj[*k].as_u64()) { *slot = Some(v); } };
     }
 
     pub(super) fn to_usage(&self, calls: u64) -> LabelUsage {

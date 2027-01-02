@@ -27,11 +27,9 @@ pub(super) fn arch_spec_name(arch_name: &str, fallback: Arch) -> (u64, f64, f32,
     }
 }
 
-pub(super) fn r3(v: f32) -> f32 {
-    (v * 1000.0).round() / 1000.0
-}
-pub(super) fn r4(v: f32) -> f32 {
-    (v * 10_000.0).round() / 10_000.0
+crate::util::delegate_methods! {
+    pub(super) fn r3(v: f32) -> f32 => (v * 1000.0).round() / 1000.0;
+    pub(super) fn r4(v: f32) -> f32 => (v * 10_000.0).round() / 10_000.0;
 }
 
 /// Deterministic metric curves of one run.
@@ -71,8 +69,10 @@ impl Curve {
         }
     }
 
-    pub(super) fn total_steps(&self) -> u64 {
-        self.epochs as u64 * self.spe
+    crate::util::delegate_methods! {
+        pub(super) fn total_steps(&self) -> u64 => self.epochs as u64 * self.spe;
+        pub(super) fn real_epoch_s(&self) -> f64 => self.spe as f64 * self.batch as f64 / self.ips as f64 * 1.12;
+        pub(super) fn best(&self, done: u32) -> Option<BestEpoch> => (1..=done).map(|e| BestEpoch { epoch: e, map50_95: self.map50_95(e) }).max_by(|a, b| a.map50_95.total_cmp(&b.map50_95).then(b.epoch.cmp(&a.epoch)));
     }
 
     pub(super) fn lr(&self, step: u64) -> f32 {
@@ -117,10 +117,6 @@ impl Curve {
             steps_per_epoch: self.spe,
             epochs: self.epochs,
         }
-    }
-
-    pub(super) fn real_epoch_s(&self) -> f64 {
-        self.spe as f64 * self.batch as f64 / self.ips as f64 * 1.12
     }
 
     fn map50_95(&self, e: u32) -> f32 {
@@ -192,12 +188,6 @@ impl Curve {
         }
         let train_loss = Loss { box_: r4(s.box_), cls: r4(s.cls), dfl: r4(s.dfl), total: r4(s.total) };
         Epoch { epoch: e, train_loss, val: self.val(e), duration_s }
-    }
-
-    pub(super) fn best(&self, done: u32) -> Option<BestEpoch> {
-        (1..=done)
-            .map(|e| BestEpoch { epoch: e, map50_95: self.map50_95(e) })
-            .max_by(|a, b| a.map50_95.total_cmp(&b.map50_95).then(b.epoch.cmp(&a.epoch)))
     }
 }
 
