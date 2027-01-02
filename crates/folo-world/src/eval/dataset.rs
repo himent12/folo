@@ -9,7 +9,6 @@ use folo_data::world::{
 use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer};
 use super::batched::{DatasetAccum, evaluate_dataset_episodes};
 use super::{WorldEvalConfig, WorldEvalResult};
-use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 use crate::rollout::RolloutEngine;
@@ -55,12 +54,7 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
     let ctx_len = engine.model().config().context_len;
     let h_steps = cfg.horizon;
     let space = ds.action_space();
-    let ds_act = WorldActionConfig::from_action_space(space)?;
-    invalid_if!(
-        ds_act != engine.model().config().action,
-        "evaluate_dataset: dataset action config {ds_act:?} does not match model {:?}",
-        engine.model().config().action
-    );
+    engine.model().config().action.check_matches_space(space, "evaluate_dataset")?;
 
     let mut out = DatasetAccum {
         acc: HorizonAccum::new(h_steps),

@@ -18,13 +18,13 @@ use folo_nn::Module;
 use folo_nn::io::{FoloFile, ModelFile};
 use folo_test_support::TestDir;
 use folo_world::{
-    FlowObjective, FlowObjectiveConfig, FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine,
-    SampleConfig, SpatialCodec, VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC,
-    WorldActionConfig, WorldModelConfig, WorldScale, WorldTrainConfig, WorldTrainer, WorldVae,
-    WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer, WorldWeightsMeta,
-    export_world_vae_f16, inspect_world_vae_meta, load_world_vae, load_world_vae_from_bytes,
-    load_world_weights, load_world_weights_from_bytes, sample_next_frame_from_noise, save_world_vae,
-    save_world_weights, world_vae_task_kind, write_world_vae_to_bytes, write_world_weights_to_bytes,
+    FlowObjectiveConfig, FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SpatialCodec,
+    VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC, WorldActionConfig, WorldModelConfig,
+    WorldScale, WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig,
+    WorldVaeTrainer, WorldWeightsMeta, export_world_vae_f16, inspect_world_vae_meta, load_world_vae,
+    load_world_vae_from_bytes, load_world_weights, load_world_weights_from_bytes,
+    sample_next_frame_from_noise, save_world_vae, save_world_weights, world_vae_task_kind,
+    write_world_vae_to_bytes, write_world_weights_to_bytes,
 };
 
 pub(crate) fn train_vae(
@@ -99,7 +99,7 @@ pub(crate) fn check_latent_gpu_plans(
         prep_gpu(LatentFlowWorldModel::new(flow_raw(fcfg.clone(), 13), vae).unwrap(), dev, dt, true),
         prep_gpu(LatentFlowWorldModel::new(flow_raw(fcfg.clone(), 13), e_vae).unwrap(), dev, dt, true),
     );
-    let mut scfg = SampleConfig::new(OdeSolver::Euler, 1);
+    let mut scfg = euler(1);
     scfg.clamp_output = clamp;
     let (mut ep, mut ee) = (rollout_e(p, scfg, 1234), rollout_e(e, scfg, 1234));
     ee.set_plans_enabled(false);
@@ -191,20 +191,21 @@ fn vae_config_shapes_autograd_and_folo_io_roundtrip() {
 
     let def = WorldVaeConfig::default();
     def.validate().unwrap();
-    for bad in [
-        WorldVaeConfig { downsample: 2, ..def.clone() },
-        WorldVaeConfig { downsample: 16, ..def.clone() },
-        WorldVaeConfig { latent_channels: 0, ..def.clone() },
-        WorldVaeConfig { base_channels: 30, groups: 8, ..def.clone() },
-        WorldVaeConfig { groups: 0, ..def.clone() },
-        WorldVaeConfig { latent_scale: 0.0, ..def.clone() },
-        WorldVaeConfig { latent_scale: -1.0, ..def.clone() },
-        WorldVaeConfig { latent_scale: f32::NAN, ..def.clone() },
-        WorldVaeConfig::new(usize::MAX / 2 + 1, 8),
-        WorldVaeConfig::new(8, 8).with_base_channels(2048).with_groups(8),
-    ] {
-        assert!(bad.validate().is_err());
-    }
+    assert_all_err(
+        [
+            WorldVaeConfig { downsample: 2, ..def.clone() },
+            WorldVaeConfig { downsample: 16, ..def.clone() },
+            WorldVaeConfig { latent_channels: 0, ..def.clone() },
+            WorldVaeConfig { base_channels: 30, groups: 8, ..def.clone() },
+            WorldVaeConfig { groups: 0, ..def.clone() },
+            WorldVaeConfig { latent_scale: 0.0, ..def.clone() },
+            WorldVaeConfig { latent_scale: -1.0, ..def.clone() },
+            WorldVaeConfig { latent_scale: f32::NAN, ..def.clone() },
+            WorldVaeConfig::new(usize::MAX / 2 + 1, 8),
+            WorldVaeConfig::new(8, 8).with_base_channels(2048).with_groups(8),
+        ],
+        |c| c.validate(),
+    );
 
     let mut rng = Rng::seed(101);
     for (ds, c_z) in [(4usize, 4usize), (8, 8)] {
@@ -296,25 +297,17 @@ fn cpu_vae_trainer_converges_and_latent_flow_model_contracts() {
 
     let (mut rng, vae_c8, fcfg_8) =
         (Rng::seed(314), tiny_vae(8, 8, 314), tiny_cfg(64, 2, 5).with_latent_channels(8));
-    for bad_c in [tiny_cfg(64, 2, 5), tiny_cfg(32, 2, 5).with_latent_channels(8)] {
-        assert!(LatentFlowWorldModel::new(flow_raw(bad_c, 314), vae_c8.clone_weights().unwrap()).is_err());
-    }
-    for c in [fcfg_8.clone(), tiny_cfg(64, 2, 5).with_latent_channels(3)] {
-        assert!(RolloutEngine::new(flow_raw(c, 314), SampleConfig::new(OdeSolver::Euler, 1), 1).is_err());
-    }
+    assert_all_err([tiny_cfg(64, 2, 5), tiny_cfg(32, 2, 5).with_latent_channels(8)], |c| {
+        LatentFlowWorldModel::new(flow_raw(c, 314), vae_c8.clone_weights().unwrap())
+    });
+    assert_all_err([fcfg_8.clone(), tiny_cfg(64, 2, 5).with_latent_channels(3)], |c| {
+        RolloutEngine::new(flow_raw(c, 314), euler(1), 1)
+    });
 
     let flow_8 = FlowWorldModel::new(fcfg_8.clone(), &mut rng).unwrap();
-    let fl = FlowObjective::new(FlowObjectiveConfig::default())
-        .unwrap()
-        .compute_loss(
-            &flow_8,
-            &Tensor::randn([2, 8, 8, 8], 0.0, 1.0, &mut rng),
-            &Tensor::randn([2, 16, 8, 8], 0.0, 1.0, &mut rng),
-            &t_u32(&[1, 2, 3, 4], [2, 2]),
-            None,
-            None,
-            &mut rng,
-        )
+    let (x8, c8) = rand_x_ctx(2, 8, 2, 8, 8, 1.0, &mut rng);
+    let fl = flow_obj(FlowObjectiveConfig::default())
+        .compute_loss(&flow_8, &x8, &c8, &t_u32(&[1, 2, 3, 4], [2, 2]), None, None, &mut rng)
         .unwrap();
     assert!(fl.total_value.is_finite() && !fl.total.backward().unwrap().is_empty());
     let (lf8, lm8) = load_world_weights_from_bytes(
@@ -329,7 +322,7 @@ fn cpu_vae_trainer_converges_and_latent_flow_model_contracts() {
     assert!(
         lm8.model.latent_channels == 8
             && lm8.model.latent_space
-            && RolloutEngine::new(lf8, SampleConfig::new(OdeSolver::Euler, 1), 1).is_err()
+            && RolloutEngine::new(lf8, euler(1), 1).is_err()
     );
 
     let ds2 = arena_ds(1, 1, 32, 33);
@@ -375,7 +368,7 @@ fn cpu_vae_trainer_converges_and_latent_flow_model_contracts() {
                 &Tensor::full([1, c_z * 2, hz, wz], 2.5),
                 &t_u32(&[1], [1]),
                 &Tensor::zeros([1, c_z, hz, wz]),
-                &SampleConfig::new(OdeSolver::Euler, 1),
+                &euler(1),
             )
             .unwrap();
             let v = f32s(&sampled.frame);
@@ -383,7 +376,7 @@ fn cpu_vae_trainer_converges_and_latent_flow_model_contracts() {
                 v.iter().all(|x| x.is_finite()) && v.into_iter().fold(f32::NEG_INFINITY, max_or_nan) > 2.0
             );
         });
-        let mut eng = RolloutEngine::new(latent, SampleConfig::new(OdeSolver::Euler, 2), 77).unwrap();
+        let mut eng = rollout_e(latent, euler(2), 77);
         eng.reset_frames(&arena_ds(1, 3, 64, 11).episodes[0].frames[..2], Some(77)).unwrap();
         assert_eq!(eng.state().context.dims(), &[1, c_z * 2, hz, wz]);
         let s1 = eng.step(&Action::Discrete(1)).unwrap();
@@ -394,14 +387,7 @@ fn cpu_vae_trainer_converges_and_latent_flow_model_contracts() {
                 && s1.reward().unwrap().is_some()
                 && s1.done().unwrap().is_some()
         );
-        let snap = eng.fork_state();
-        let (a2, a3) = (eng.step(&Action::Discrete(3)).unwrap(), eng.step(&Action::Discrete(4)).unwrap());
-        eng.restore_state(snap).unwrap();
-        let (b2, b3) = (eng.step(&Action::Discrete(3)).unwrap(), eng.step(&Action::Discrete(4)).unwrap());
-        assert_eq!(
-            (bits(&a2.frame), bits(&a3.frame), bits(&a3.raw_latent)),
-            (bits(&b2.frame), bits(&b3.frame), bits(&b3.raw_latent))
-        );
+        assert_fork_restore_exact(&mut eng, &disc_acts(&[3, 4]));
     }
 }
 
@@ -411,24 +397,12 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
     let mut rng = Rng::seed(2027);
     let (cpu_vae, gpu_vae) = check_vae_cpu_gpu_parity(&tiny_vae_cfg(8, 8), dev, 55, 3e-3, 1e-2, &mut rng);
 
-    let cpu_flow = FlowWorldModel::new(
-        tiny_cfg(64, 2, 5).with_latent_channels(8).with_reward_done(true),
-        &mut Rng::seed(88),
-    )
-    .unwrap();
+    let cpu_flow = flow_raw(tiny_cfg(64, 2, 5).with_latent_channels(8).with_reward_done(true), 88);
     perturb_layers(&cpu_flow, 2027, 0.1, &["out_conv.", "film.proj."]);
     let gpu_flow = clone_flow_model(&cpu_flow, dev);
     let init_ctx = Tensor::randn([1, 16, 8, 8], 0.0, 0.5, &mut rng);
-    let mut ce = rollout_e(
-        LatentFlowWorldModel::new(cpu_flow, cpu_vae).unwrap(),
-        SampleConfig::new(OdeSolver::Euler, 2),
-        900,
-    );
-    let mut ge = rollout_e(
-        LatentFlowWorldModel::new(gpu_flow, gpu_vae).unwrap(),
-        SampleConfig::new(OdeSolver::Euler, 2),
-        900,
-    );
+    let mut ce = rollout_e(LatentFlowWorldModel::new(cpu_flow, cpu_vae).unwrap(), euler(2), 900);
+    let mut ge = rollout_e(LatentFlowWorldModel::new(gpu_flow, gpu_vae).unwrap(), euler(2), 900);
     ce.reset_tensor(init_ctx.clone(), Some(900)).unwrap();
     ge.reset_tensor(init_ctx, Some(900)).unwrap();
     for a in disc_acts(&[1, 2, 3, 4]) {

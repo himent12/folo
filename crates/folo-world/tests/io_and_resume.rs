@@ -9,11 +9,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::{
-    continuous_space, flow_raw, perturb_layers, record_env_dataset, rollout_e, seq_loader, state_bits, t_f32,
-    t_u32, tiny_cfg, tiny_cont_cfg, tiny_train_cfg, verify_bit_exact_resume, verify_world_io_and_f16,
+    assert_all_err, build_dataset, continuous_space, euler, flow_raw, perturb_layers, rand_x_ctx,
+    record_env_dataset, rollout_e, seq_loader, state_bits, t_f32, t_u32, tiny_cfg, tiny_cont_cfg,
+    tiny_train_cfg, verify_bit_exact_resume, verify_world_io_and_f16,
 };
+use folo_core::no_grad;
 use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
 use folo_data::Split;
 use folo_data::world::{Action, ActionSpace, InMemoryWorldDataset};
 use folo_nn::Module;
@@ -85,10 +86,7 @@ fn folo_world_weights_from_bytes_and_f16_export() {
     perturb_layers(&src, 11, 0.1, &["out_conv."]);
     let meta = WorldWeightsMeta::new(cfg, OdeSolver::Midpoint, 2, None).unwrap();
     let _g = no_grad();
-    let (x, ctx) = (
-        Tensor::randn([1, 3, 32, 32], 0.0, 1.0, &mut rng),
-        Tensor::randn([1, 6, 32, 32], 0.0, 1.0, &mut rng),
-    );
+    let (x, ctx) = rand_x_ctx(1, 3, 2, 32, 32, 1.0, &mut rng);
     verify_world_io_and_f16(
         dir.path(),
         "world",
@@ -116,7 +114,7 @@ fn trainer_checkpoint_bit_exact_resume_and_events() {
     for opt in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
         let base_cfg = WorldTrainConfig {
             flow: FlowObjectiveConfig { context_noise_prob: 0.5, cfg_drop_prob: 0.1, ..Default::default() },
-            sample: SampleConfig::new(OdeSolver::Euler, 2),
+            sample: euler(2),
             optimizer: opt,
             lr0: 1e-3,
             warmup_iters: 2,
@@ -212,13 +210,14 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
 
     // Resume rejects mismatched seed/batch_size/amp; accepts grad_checkpoint/sample/extended epochs/new save_dir.
     let ckpt = dir.join("resize-run/weights/last.folo");
-    for bad in [
-        WorldTrainConfig { seed: 999, ..train_cfg.clone() },
-        WorldTrainConfig { batch_size: 2, ..train_cfg.clone() },
-        WorldTrainConfig { amp: true, ..train_cfg.clone() },
-    ] {
-        assert!(WorldTrainer::resume(&ckpt, bad, ds64.clone(), None).is_err());
-    }
+    assert_all_err(
+        [
+            WorldTrainConfig { seed: 999, ..train_cfg.clone() },
+            WorldTrainConfig { batch_size: 2, ..train_cfg.clone() },
+            WorldTrainConfig { amp: true, ..train_cfg.clone() },
+        ],
+        |bad| WorldTrainer::resume(&ckpt, bad, ds64.clone(), None),
+    );
 
     let mut ext_cfg = WorldTrainConfig {
         sample: SampleConfig::new(OdeSolver::Midpoint, 2),
@@ -249,15 +248,7 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     );
 
     // Eager val_ds & resume action-space mismatch rejection (wrong kind & reordered discrete names).
-    let bad_val = Arc::new(InMemoryWorldDataset {
-        split: Split::Val,
-        action_space: continuous_space(2),
-        fps: 15.0,
-        resolution: [32, 32],
-        has_rewards: false,
-        has_dones: false,
-        episodes: Vec::new(),
-    });
+    let bad_val = Arc::new(build_dataset(Split::Val, continuous_space(2), 32, Vec::new()));
     assert!(WorldTrainer::new(train_cfg.clone(), ds64.clone(), Some(bad_val)).is_err());
     let mut names = match &ds64.action_space {
         ActionSpace::Discrete { names } => names.clone(),
@@ -319,7 +310,7 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
         let (loaded, lmeta) =
             load_world_weights_from_bytes(write_world_weights_to_bytes(&m, &meta, None).unwrap()).unwrap();
         assert_eq!((lmeta.spec, loaded.format_spec(), state_bits(&loaded)), (spec, spec, state_bits(&m)));
-        let mut eng = rollout_e(loaded, SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(1.5), 11);
+        let mut eng = rollout_e(loaded, euler(1).with_cfg_scale(1.5), 11);
         let (f0, f1) =
             (folo_data::Image::new(32, 32, [30, 60, 90]), folo_data::Image::new(32, 32, [40, 70, 100]));
         if has_proj {
@@ -345,7 +336,7 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
     .unwrap();
     let (lc, lcm) = load_world_weights(&cp).unwrap();
     assert_eq!(lcm.spec, WORLD_FORMAT_SPEC_V1);
-    let mut ce = rollout_e(lc, SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(1.5), 3);
+    let mut ce = rollout_e(lc, euler(1).with_cfg_scale(1.5), 3);
     ce.reset_frames(&[folo_data::Image::new(16, 16, [10, 20, 30])], Some(3)).unwrap();
     assert!(ce.step(&Action::Continuous(vec![0.25, -0.5])).is_ok());
     assert!(WorldWeightsMeta::new_with_spec(nano_cfg, 99, OdeSolver::Euler, 1, None).is_err());
@@ -396,12 +387,13 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
         let p = dir.join(format!("v{spec}-ckpt.folo"));
         save_legacy_ckpt(&p, spec, &v1_cfg, &ds);
         if spec == WORLD_FORMAT_SPEC_V2 {
-            for bad in [
-                WorldTrainConfig { terminal_oversample: 4, ..v1_cfg.clone() },
-                WorldTrainConfig { self_forcing_prob: 0.2, ..v1_cfg.clone() },
-            ] {
-                assert!(WorldTrainer::resume(&p, bad, ds.clone(), None).is_err());
-            }
+            assert_all_err(
+                [
+                    WorldTrainConfig { terminal_oversample: 4, ..v1_cfg.clone() },
+                    WorldTrainConfig { self_forcing_prob: 0.2, ..v1_cfg.clone() },
+                ],
+                |bad| WorldTrainer::resume(&p, bad, ds.clone(), None),
+            );
         }
         let mut r = WorldTrainer::resume(&p, v1_cfg.clone(), ds.clone(), None).unwrap();
         assert_eq!(r.model().format_spec(), spec);

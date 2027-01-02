@@ -18,7 +18,8 @@ use crate::rollout::RolloutEngine;
 use crate::train::batch::{apply_self_forcing, unpack_batch};
 use crate::train::memory::{BpttOptions, compute_bptt_microbatch};
 use crate::train::{
-    accumulate_loss, effective_self_forcing_prob, is_better_fitness, should_run_eval, unscale_and_step,
+    accumulate_loss, effective_self_forcing_prob, ensure_weights_dir, is_better_fitness, should_run_eval,
+    unscale_and_step,
 };
 
 /// Losses of one microbatch: `[total, velocity, reward, done, shortcut, meanflow]`.
@@ -95,9 +96,7 @@ impl WorldTrainer {
         let mut epochs_done = self.start_epoch;
         let mut stopped = false;
 
-        if let Some(ref dir) = self.cfg.save_dir {
-            std::fs::create_dir_all(dir.join("weights"))?;
-        }
+        ensure_weights_dir(&self.cfg.save_dir)?;
 
         for epoch in self.start_epoch..total_epochs {
             if self.is_stopped() {

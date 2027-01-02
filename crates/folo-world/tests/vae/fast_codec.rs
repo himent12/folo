@@ -10,8 +10,8 @@ use folo_world::vae::VaeUpsample;
 use folo_world::{PIXEL_IDENTITY_CODEC, Result, SpatialCodec, WorldVae, WorldVaeConfig};
 
 use super::common::{
-    assert_close, assert_finite_diff_1d_vs_fd, assert_finite_diff_param, f32s, gpu, gpu_dtypes, prep_gpu,
-    private_gpu_ctx, rand_rgb, tiny_vae_cfg,
+    assert_all_err, assert_all_finite, assert_close, assert_finite_diff_1d_vs_fd, assert_finite_diff_param,
+    f32s, gpu, gpu_dtypes, prep_gpu, private_gpu_ctx, rand_rgb, tiny_vae_cfg, trace_op_names,
 };
 
 /// Minimal custom [`SpatialCodec`] relying on the defaulted `encode_neg_one` / `decode_neg_one`.
@@ -62,11 +62,11 @@ fn spatial_codec_neg_one_default_and_identity_parity() {
     let id_dec = PIXEL_IDENTITY_CODEC.decode_neg_one(&wide).unwrap();
     let id_ref = wide.clamp(-1.0, 1.0).unwrap();
     assert_close(&id_dec, &id_ref, 0.0, 0.0, "identity decode_neg_one clamp");
-    assert!(PIXEL_IDENTITY_CODEC.encode_neg_one(&Tensor::zeros([1, 4, 4, 4])).is_err());
-    assert!(PIXEL_IDENTITY_CODEC.decode_neg_one(&Tensor::zeros([1, 2, 4, 4])).is_err());
     let u8_rgb = Tensor::zeros_with([1, 3, 4, 4], DType::U8, folo_core::Device::Cpu).unwrap();
-    assert!(PIXEL_IDENTITY_CODEC.encode_neg_one(&u8_rgb).is_err());
-    assert!(PIXEL_IDENTITY_CODEC.decode_neg_one(&u8_rgb).is_err());
+    assert_all_err([Tensor::zeros([1, 4, 4, 4]), u8_rgb.clone()], |t| {
+        PIXEL_IDENTITY_CODEC.encode_neg_one(&t)
+    });
+    assert_all_err([Tensor::zeros([1, 2, 4, 4]), u8_rgb], |t| PIXEL_IDENTITY_CODEC.decode_neg_one(&t));
 }
 
 #[test]
@@ -109,13 +109,12 @@ fn world_vae_inference_fast_path_matches_training_and_scales() {
     }
 
     let vae = WorldVae::new(tiny_vae_cfg(4, 4), &mut Rng::seed(9)).unwrap();
-    assert!(vae.encode_neg_one(&Tensor::zeros([1, 4, 8, 8])).is_err());
-    assert!(vae.encode_neg_one(&Tensor::zeros([1, 3, 6, 8])).is_err());
-    assert!(vae.decode_neg_one(&Tensor::zeros([1, 3, 2, 2])).is_err());
     let u8_rgb = Tensor::zeros_with([1, 3, 8, 8], DType::U8, folo_core::Device::Cpu).unwrap();
     let u8_lat = Tensor::zeros_with([1, 4, 2, 2], DType::U8, folo_core::Device::Cpu).unwrap();
-    assert!(vae.encode_neg_one(&u8_rgb).is_err());
-    assert!(vae.decode_neg_one(&u8_lat).is_err());
+    assert_all_err([Tensor::zeros([1, 4, 8, 8]), Tensor::zeros([1, 3, 6, 8]), u8_rgb], |t| {
+        vae.encode_neg_one(&t)
+    });
+    assert_all_err([Tensor::zeros([1, 3, 2, 2]), u8_lat], |t| vae.decode_neg_one(&t));
 }
 
 #[test]
@@ -258,15 +257,12 @@ fn gpu_world_vae_halo_up2x_out3_parity_dispatch_trace_and_plans() {
             let z = Tensor::randn([1, 8, 32, 32], 0.0, 0.4, &mut rng).to_device(pdev).unwrap();
             let _ng = no_grad();
             let (_, _) = (vae.decode_neg_one(&z).unwrap(), vae.decode(&z).unwrap());
-            let trace = |op: fn(&WorldVae, &Tensor) -> Result<Tensor>| {
-                pctx.trace_begin();
-                let y = op(&vae, &z).unwrap();
-                (y, pctx.trace_end().into_iter().map(|o| o.name).collect::<Vec<_>>())
-            };
-            let ((y_neg1, names_neg1), (_, names_01)) =
-                (trace(WorldVae::decode_neg_one), trace(WorldVae::decode));
+            let ((y_neg1, names_neg1), (_, names_01)) = (
+                trace_op_names(&pctx, || vae.decode_neg_one(&z).unwrap()),
+                trace_op_names(&pctx, || vae.decode(&z).unwrap()),
+            );
 
-            assert!(y_neg1.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+            assert_all_finite(&y_neg1, "y_neg1");
             assert!(
                 names_neg1.len() + 2 <= names_01.len(),
                 "{upsample:?}: {} vs {}",

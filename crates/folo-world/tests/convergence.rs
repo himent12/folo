@@ -11,7 +11,9 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use common::{record_env_dataset_with, test_eval_cfg, tiny_cfg, tiny_train_cfg};
+use common::{
+    euler, flow_clean, record_env_dataset_with, rollout_e, test_eval_cfg, tiny_cfg, tiny_train_cfg,
+};
 use folo_bench::world::{
     WorldBenchConfig, WorldBenchError, WorldEntry, WorldRolloutContext, WorldStepPrediction,
     evaluate_world_entry,
@@ -19,8 +21,7 @@ use folo_bench::world::{
 use folo_data::Split;
 use folo_data::world::{Action, EnvConfig, PolicyKind};
 use folo_world::{
-    FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldEvaluator,
-    WorldTrainConfig, WorldTrainer,
+    FlowObjectiveConfig, FlowWorldModel, RolloutEngine, WorldEvaluator, WorldTrainConfig, WorldTrainer,
 };
 
 struct FlowWorldBenchEntry {
@@ -70,16 +71,14 @@ fn cpu_arena_32_convergence_gate() {
         false,
         Split::Train,
     );
-    let eval_sample = SampleConfig::new(OdeSolver::Euler, 2);
+    let eval_sample = euler(2);
     let train_cfg = WorldTrainConfig {
         model: tiny_cfg(32, 2, 9),
         flow: FlowObjectiveConfig {
             logit_normal_mean: -0.6,
             logit_normal_std: 0.7,
-            context_noise_prob: 0.0,
             max_context_noise: 0.0,
-            cfg_drop_prob: 0.0,
-            ..Default::default()
+            ..flow_clean(false)
         },
         sample: eval_sample,
         batch_size: 8,
@@ -96,15 +95,12 @@ fn cpu_arena_32_convergence_gate() {
     let first_epoch_cb = first_epoch_loss.clone();
     let mut trainer = WorldTrainer::new(train_cfg, train_ds, None).unwrap().with_event_callback(move |ev| {
         if let folo_api::WorldEvent::Epoch(ep) = ev {
-            let mut guard = first_epoch_cb.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(ep.train_loss.flow);
-            }
+            first_epoch_cb.lock().unwrap().get_or_insert(ep.train_loss.flow);
         }
     });
     let sum = trainer.train().unwrap();
     let (initial_loss, final_loss) = (first_epoch_loss.lock().unwrap().unwrap(), sum.final_train_loss.flow);
-    let mut trained_engine = RolloutEngine::new(trainer.into_best_model(), eval_sample, 42).unwrap();
+    let mut trained_engine = rollout_e(trainer.into_best_model(), eval_sample, 42);
 
     let env_cfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 32, continuous: Some(false) };
     let eval_res = WorldEvaluator::evaluate_env(

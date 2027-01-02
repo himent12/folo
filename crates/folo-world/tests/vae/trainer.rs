@@ -146,10 +146,11 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
                 && (rt.duration_s - ev.duration_s).abs() <= 1e-12
         );
     }
-    assert!((0.05..=20.0).contains(&su.latent_scale) && (su.latent_scale - 1.0).abs() > 1e-3);
-    assert_eq!(
-        tr_u.meta().vae.latent_scale.to_bits(),
-        tr_u.ema_model().unwrap().config().latent_scale.to_bits()
+    assert!(
+        (0.05..=20.0).contains(&su.latent_scale)
+            && (su.latent_scale - 1.0).abs() > 1e-3
+            && tr_u.meta().vae.latent_scale.to_bits()
+                == tr_u.ema_model().unwrap().config().latent_scale.to_bits()
     );
 
     let ((bl, bm), (ll, lm)) = load_pair(&dir.join("uncached"));
@@ -218,10 +219,7 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
         }
     });
     assert_eq!(tc.calibrate_latent_scale().unwrap(), 0.05);
-    folo_core::with_no_grad(|| {
-        let w = enc_w(&tc);
-        w.copy_from(&Tensor::full(w.dims(), f32::NAN)).unwrap();
-    });
+    folo_core::with_no_grad(|| enc_w(&tc).copy_from(&Tensor::full(enc_w(&tc).dims(), f32::NAN)).unwrap());
     assert_eq!(tc.calibrate_latent_scale().unwrap(), 0.05);
 }
 

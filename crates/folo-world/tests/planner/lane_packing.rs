@@ -6,45 +6,29 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{
-    BatchedNoiseMode, MemoryKind, OdeSolver, PlanResult, PlannerConfig, Result, SampleConfig, VelocityOutput,
-    WorldError, WorldModel, WorldModelConfig, WorldPlanner,
+    BatchedNoiseMode, MemoryKind, PlanResult, PlannerConfig, SampleConfig, VelocityOutput, WorldError,
+    WorldModel, WorldModelConfig, WorldPlanner,
 };
 
 use super::common::*;
 use super::edge_cases::Immediate;
+use super::from_batched;
 
 /// Records the batch size of every call and fails call `fail_at`. Its scores depend on noise, context and action.
-struct Recorder {
-    cfg: WorldModelConfig,
+fn recorder(
+    cfg: &WorldModelConfig,
     packs: bool,
     fail_at: Option<usize>,
     calls: Arc<Mutex<Vec<usize>>>,
-}
-
-impl folo_nn::Module for Recorder {}
-
-impl WorldModel for Recorder {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn supports_variable_batch(&self) -> bool {
-        self.packs
-    }
-    fn predict_velocity(
-        &self,
-        x: &Tensor,
-        context: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
+) -> impl WorldModel {
+    FnMemWorldModel::new(cfg.clone(), move |x, context, _, _, action, _| {
         let b = x.dims()[0];
         let call = {
-            let mut calls = self.calls.lock().unwrap();
+            let mut calls = calls.lock().unwrap();
             calls.push(b);
             calls.len()
         };
-        if self.fail_at == Some(call) {
+        if fail_at == Some(call) {
             return Err(WorldError::Invalid("model failed".into()));
         }
         let (xs, cs) = (f32s(x), f32s(context));
@@ -66,7 +50,8 @@ impl WorldModel for Recorder {
             done_logits: Some(Tensor::from_vec(done, [b, 2])?),
             memory_out: None,
         })
-    }
+    })
+    .with_variable_batch(packs)
 }
 
 type State = (Vec<u32>, Vec<u32>, usize, u64);
@@ -77,7 +62,7 @@ fn engine_state<W: WorldModel>(planner: &WorldPlanner<W>) -> State {
 }
 
 fn root_of<W: WorldModel>(model: W, context: Tensor) -> folo_world::RolloutState {
-    let mut engine = rollout_e(model, SampleConfig::new(OdeSolver::Euler, 1), 3);
+    let mut engine = rollout_e(model, euler(1), 3);
     engine.reset_tensor(context, Some(3)).unwrap();
     engine.fork_state()
 }
@@ -86,10 +71,9 @@ fn root_of<W: WorldModel>(model: W, context: Tensor) -> folo_world::RolloutState
 fn planners_run_each_distinct_state_once_and_return_to_the_full_batch() {
     let run = |cfg: &WorldModelConfig, space: &ActionSpace, plan: &PlannerConfig, batch, packs, fail_at| {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let make = |fail_at| Recorder { cfg: cfg.clone(), packs, fail_at, calls: calls.clone() };
+        let make = |fail_at| recorder(cfg, packs, fail_at, calls.clone());
         let root = root_of(make(None), Tensor::randn([1, 3, 8, 8], 0.0, 0.5, &mut Rng::seed(4)));
-        let engine = batched_e(make(fail_at), SampleConfig::new(OdeSolver::Euler, 1), batch, 0);
-        let mut planner = WorldPlanner::from_engine(engine, space.clone(), plan.clone()).unwrap();
+        let mut planner = from_batched(make(fail_at), batch, 0, space, plan.clone());
         let before = engine_state(&planner);
         calls.lock().unwrap().clear();
         let result = planner.plan_from_state(&root);
@@ -143,11 +127,9 @@ fn planners_run_each_distinct_state_once_and_return_to_the_full_batch() {
 #[test]
 fn failed_plans_return_to_the_full_batch_when_the_previous_state_is_invalid() {
     let cfg = tiny_cfg(8, 1, 3).with_reward_done(true);
-    let make = |fail_at| Recorder { cfg: cfg.clone(), packs: true, fail_at, calls: Arc::default() };
+    let make = |fail_at| recorder(&cfg, true, fail_at, Arc::default());
     let root = root_of(make(None), Tensor::randn([1, 3, 8, 8], 0.0, 0.5, &mut Rng::seed(4)));
-    let engine = batched_e(make(Some(1)), SampleConfig::new(OdeSolver::Euler, 1), 6, 0);
-    let mut planner =
-        WorldPlanner::from_engine(engine, discrete_space(3), PlannerConfig::beam_search(3, 2)).unwrap();
+    let mut planner = from_batched(make(Some(1)), 6, 0, &discrete_space(3), PlannerConfig::beam_search(3, 2));
     // A fork shares its tensors with the engine, so `restore_state` would now refuse the engine's own state.
     planner.engine().fork_state().context.to_dtype_(DType::F16).unwrap();
     let before = engine_state(&planner);
@@ -211,39 +193,32 @@ fn assert_packing_keeps_plans<W: WorldModel>(
     }
 }
 
+fn prep_perturbed<M: folo_nn::Module>(model: M, dev: Device, dtype: DType) -> M {
+    randomize_zero_init_layers(&model, 7, 0.05);
+    // Keep rewards far enough apart that rounding cannot change the best sequence.
+    perturb_layers(&model, 8, 0.5, &["reward_out"]);
+    prep_gpu(model, dev, dtype, true)
+}
+
 fn check_models(dev: Device, dtype: DType, tolerance: f64) {
-    let euler = SampleConfig::new(OdeSolver::Euler, 2);
+    let sc = euler(2);
     let space = discrete_space(3);
     let cfg = tiny_cfg(8, 2, 3).with_reward_done(true);
-    let flow = |cfg: &WorldModelConfig| {
-        let model = flow_raw(cfg.clone(), 42);
-        randomize_zero_init_layers(&model, 7, 0.05);
-        // Keep rewards far enough apart that rounding cannot change the best sequence.
-        perturb_layers(&model, 8, 0.5, &["reward_out"]);
-        prep_gpu(model, dev, dtype, true)
-    };
-    assert_packing_keeps_plans("unet cfg", || flow(&cfg), &space, euler.with_cfg_scale(1.5), tolerance);
+    let flow = |cfg: &WorldModelConfig| prep_perturbed(flow_raw(cfg.clone(), 42), dev, dtype);
+    assert_packing_keeps_plans("unet cfg", || flow(&cfg), &space, sc.with_cfg_scale(1.5), tolerance);
     // One recurrent cell is enough for the GPU kernels.
     let kinds = [MemoryKind::ConvGru, MemoryKind::DeltaNet];
     for &kind in &kinds[..if dev.is_gpu() { 1 } else { 2 }] {
         let cfg = cfg.clone().with_memory_channels(8).with_memory_kind(kind);
-        assert_packing_keeps_plans(&format!("{kind:?}"), || flow(&cfg), &space, euler, tolerance);
+        assert_packing_keeps_plans(&format!("{kind:?}"), || flow(&cfg), &space, sc, tolerance);
     }
     let cont = tiny_cont_cfg(8, 2, 2).with_reward_done(true);
-    assert_packing_keeps_plans("continuous", || flow(&cont), &continuous_space(2), euler, tolerance);
-    let dit = || {
-        let model = dit_raw(tiny_dit_cfg(8, 2, 3).with_reward_done(true), 42);
-        randomize_zero_init_layers(&model, 7, 0.05);
-        // Keep rewards far enough apart that rounding cannot change the best sequence.
-        perturb_layers(&model, 8, 0.5, &["reward_out"]);
-        prep_gpu(model, dev, dtype, true)
-    };
+    assert_packing_keeps_plans("continuous", || flow(&cont), &continuous_space(2), sc, tolerance);
+    let dit = || prep_perturbed(dit_raw(tiny_dit_cfg(8, 2, 3).with_reward_done(true), 42), dev, dtype);
     // On the GPU a single lane pairs its guided or opposite evaluations, which wider batches do not.
-    for (label, sample) in [
-        ("dit", euler),
-        ("dit cfg", euler.with_cfg_scale(1.5)),
-        ("dit antithetic", euler.with_antithetic_mean(true)),
-    ] {
+    for (label, sample) in
+        [("dit", sc), ("dit cfg", sc.with_cfg_scale(1.5)), ("dit antithetic", sc.with_antithetic_mean(true))]
+    {
         assert_packing_keeps_plans(label, dit, &space, sample, tolerance);
     }
 }

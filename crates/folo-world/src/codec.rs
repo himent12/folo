@@ -456,12 +456,6 @@ fn pack_episode_context(
     branch_idx: Option<usize>,
     ep_dst: &mut [f32],
 ) -> Result<()> {
-    if frames.is_empty() {
-        return Err(WorldError::Invalid(match branch_idx {
-            Some(i) => format!("context frames for branch {i} cannot be empty"),
-            None => "context frames cannot be empty".into(),
-        }));
-    }
     let [ew, eh] = expected_size;
     let plane = (ew as usize) * (eh as usize);
     let frame_elems = 3 * plane;

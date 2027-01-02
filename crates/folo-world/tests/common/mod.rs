@@ -138,3 +138,100 @@ where
 pub fn vel_only(velocity: Tensor) -> VelocityOutput {
     VelocityOutput { velocity, reward: None, done_logits: None, memory_out: None }
 }
+
+/// Callback computing recurrent memory shape `[B, C_m, H_m, W_m]` from `(batch, hw)`.
+pub type MemShapeFn = fn(usize, [usize; 2]) -> [usize; 4];
+
+/// Flexible closure-backed [`WorldModel`] supporting optional recurrent memory, action history,
+/// target device, and variable batch sizes.
+pub struct FnMemWorldModel<F> {
+    cfg: WorldModelConfig,
+    mem_shape: Option<MemShapeFn>,
+    /// Value returned by [`WorldModel::supports_action_history`].
+    pub action_history: bool,
+    variable_batch: bool,
+    device: folo_core::Device,
+    f: F,
+}
+
+impl<F> FnMemWorldModel<F>
+where
+    F: Fn(&Tensor, &Tensor, &Tensor, &Tensor, &Tensor, Option<&Tensor>) -> Result<VelocityOutput>
+        + Send
+        + Sync
+        + 'static,
+{
+    /// Construct a [`FnMemWorldModel`] with default CPU device and no recurrent memory.
+    pub fn new(cfg: WorldModelConfig, f: F) -> Self {
+        Self {
+            cfg,
+            mem_shape: None,
+            action_history: false,
+            variable_batch: false,
+            device: folo_core::Device::Cpu,
+            f,
+        }
+    }
+    /// Configure the recurrent memory shape callback.
+    pub fn with_mem_shape(mut self, mem_shape: MemShapeFn) -> Self {
+        self.mem_shape = Some(mem_shape);
+        self
+    }
+    /// Configure the model device reported by [`WorldModel::device`].
+    pub fn with_device(mut self, device: folo_core::Device) -> Self {
+        self.device = device;
+        self
+    }
+    /// Configure whether variable batch packing is advertised.
+    pub fn with_variable_batch(mut self, variable_batch: bool) -> Self {
+        self.variable_batch = variable_batch;
+        self
+    }
+}
+
+impl<F: Send + Sync + 'static> Module for FnMemWorldModel<F> {}
+
+impl<F> WorldModel for FnMemWorldModel<F>
+where
+    F: Fn(&Tensor, &Tensor, &Tensor, &Tensor, &Tensor, Option<&Tensor>) -> Result<VelocityOutput>
+        + Send
+        + Sync
+        + 'static,
+{
+    fn config(&self) -> &WorldModelConfig {
+        &self.cfg
+    }
+    fn device(&self) -> folo_core::Device {
+        self.device
+    }
+    fn supports_action_history(&self) -> bool {
+        self.action_history
+    }
+    fn supports_variable_batch(&self) -> bool {
+        self.variable_batch
+    }
+    fn memory_shape(&self, batch: usize, hw: [usize; 2]) -> Option<[usize; 4]> {
+        self.mem_shape.map(|s| s(batch, hw))
+    }
+    fn predict_velocity(
+        &self,
+        x: &Tensor,
+        c: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        a: &Tensor,
+    ) -> Result<VelocityOutput> {
+        (self.f)(x, c, t, tau, a, None)
+    }
+    fn predict_velocity_with_memory(
+        &self,
+        x: &Tensor,
+        c: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        a: &Tensor,
+        mem: Option<&Tensor>,
+    ) -> Result<VelocityOutput> {
+        (self.f)(x, c, t, tau, a, mem)
+    }
+}

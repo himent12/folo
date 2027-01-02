@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use folo_core::Device;
-use folo_data::world::{ActionSpace, FlipActionMap, SequenceAugmentConfig};
+use folo_data::world::{FlipActionMap, SequenceAugmentConfig};
 use folo_nn::optim::{AdamW, MuSgd, Optimizer, StandardGroups};
 use folo_nn::{EmaPowerConfig, LrSchedule, WsdTail};
 use serde::{Deserialize, Serialize};
@@ -243,11 +243,6 @@ impl_with_setters!(WorldTrainConfig {
     with_context_noise_std(std: f32) => context_noise_std,
 });
 
-/// True if `aug` enables any pixel-space or horizontal flip augmentation.
-pub(super) fn is_augment_active(aug: &SequenceAugmentConfig) -> bool {
-    aug.is_active()
-}
-
 fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldActionConfig) -> Result<()> {
     aug.validate_params().map_err(|e| WorldError::Invalid(e.to_string()))?;
     if let Some(map) = &aug.flip_action_map {
@@ -278,18 +273,6 @@ fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldAction
             }
         }
     }
-    Ok(())
-}
-
-pub(super) fn validate_dataset_action_compat(
-    model_act: &WorldActionConfig,
-    ds_space: &ActionSpace,
-) -> Result<()> {
-    let ds_act = WorldActionConfig::from_action_space(ds_space)?;
-    invalid_if!(
-        model_act != &ds_act,
-        "model action config {model_act:?} does not match dataset action space {ds_act:?}"
-    );
     Ok(())
 }
 

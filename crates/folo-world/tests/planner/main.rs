@@ -13,8 +13,8 @@ use folo_data::Image;
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{
-    BatchedNoiseMode, BranchScoreContext, LatentFlowWorldModel, OdeSolver, PlanResult, PlannerConfig, Result,
-    SampleConfig, TrajectoryAccumulator, WorldModel, WorldPlanner, WorldVae, WorldVaeConfig, symlog_f32,
+    BatchedNoiseMode, BranchScoreContext, LatentFlowWorldModel, PlanResult, PlannerConfig, Result,
+    TrajectoryAccumulator, WorldModel, WorldPlanner, WorldVae, WorldVaeConfig, symlog_f32,
 };
 
 /// Optimal discrete combo `[2, 1, 3]` (`+2 -> +4 -> +8`); action `0` at step 0 is a deadly trap.
@@ -82,9 +82,7 @@ fn continuous_world() -> impl WorldModel {
 }
 
 pub(crate) fn zero_rollout_state<W: WorldModel>(model: W) -> folo_world::RolloutState {
-    let mut eng = rollout_e(model, SampleConfig::new(OdeSolver::Euler, 1), 42);
-    eng.reset_tensor(Tensor::zeros([1, 3, 8, 8]), Some(42)).unwrap();
-    eng.fork_state()
+    zero_rollout_state_for(model, 8, 42)
 }
 
 pub(crate) fn mk_planner<W: WorldModel>(
@@ -92,7 +90,17 @@ pub(crate) fn mk_planner<W: WorldModel>(
     space: &folo_data::world::ActionSpace,
     cfg: PlannerConfig,
 ) -> WorldPlanner<W> {
-    WorldPlanner::new(model, SampleConfig::new(OdeSolver::Euler, 1), space.clone(), cfg).unwrap()
+    WorldPlanner::new(model, euler(1), space.clone(), cfg).unwrap()
+}
+
+pub(crate) fn from_batched<W: WorldModel>(
+    model: W,
+    batch: usize,
+    seed: u64,
+    space: &folo_data::world::ActionSpace,
+    cfg: PlannerConfig,
+) -> WorldPlanner<W> {
+    WorldPlanner::from_engine(batched_e(model, euler(1), batch, seed), space.clone(), cfg).unwrap()
 }
 
 pub(crate) fn plan_state<W: WorldModel>(
@@ -110,7 +118,7 @@ fn random_baseline<W: WorldModel>(
     seed: u64,
     mut sample_act: impl FnMut(&mut Rng) -> Action,
 ) -> f32 {
-    let mut eng = batched_e(model, SampleConfig::new(OdeSolver::Euler, 1), 64, 99);
+    let mut eng = batched_e(model, euler(1), 64, 99);
     eng.reset_from_rollout_state(root).unwrap();
     let (mut rng, mut acc) = (Rng::seed(seed), TrajectoryAccumulator::new(64, 0.95, 10.0, true));
     for t in 0..3 {
@@ -124,7 +132,7 @@ fn random_baseline<W: WorldModel>(
 
 #[test]
 fn config_validation_and_survival_weighted_scoring() {
-    let (disc, cont) = (discrete_space(4), continuous_space_range(2, -1.0, 1.0));
+    let (disc, cont) = (discrete_space(4), continuous_space(2));
     for cfg in [
         PlannerConfig::exhaustive(3),
         PlannerConfig::beam_search(4, 4),
@@ -139,47 +147,37 @@ fn config_validation_and_survival_weighted_scoring() {
         cfg.validate(&cont).unwrap();
     }
     let cem = || PlannerConfig::cem(3, 8, 4, 2);
-    for cfg in [
-        PlannerConfig::cem(0, 16, 4, 2),
-        cem().with_action_repeat(0),
-        PlannerConfig::cem(3, 8, 9, 2),
-        PlannerConfig::cem(3, 8, 0, 2),
-        PlannerConfig::cem(3, 0, 1, 2),
-        PlannerConfig::cem(3, 8, 4, 0),
-        PlannerConfig::beam_search(3, 0),
-        PlannerConfig::exhaustive(4).with_max_branches(64),
-    ] {
-        assert!(cfg.validate(&disc).is_err());
-    }
-    for g in [0.0, -0.5, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(cem().with_discount(g).validate(&disc).is_err());
-    }
-    for p in [-0.1, f32::NAN, f32::INFINITY] {
-        assert!(cem().with_terminal_penalty(p).validate(&disc).is_err());
-    }
-    for t in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-        assert!(PlannerConfig::mppi(3, 16, t).validate(&disc).is_err());
-    }
-    for cfg in [
-        PlannerConfig::exhaustive(2),
-        cem().with_std(0.0, 0.0),
-        cem().with_std(0.2, 0.5),
-        cem().with_std(f32::NAN, 0.05),
-        cem().with_momentum(-0.1),
-        cem().with_momentum(1.0),
-        cem().with_momentum(f32::NAN),
-    ] {
-        assert!(cfg.validate(&cont).is_err());
-    }
-    assert!(
-        WorldPlanner::new(
-            discrete_world(true),
-            SampleConfig::new(OdeSolver::Euler, 1),
-            cont,
-            PlannerConfig::cem(2, 8, 2, 1)
-        )
-        .is_err()
+    assert_all_err(
+        [
+            PlannerConfig::cem(0, 16, 4, 2),
+            cem().with_action_repeat(0),
+            PlannerConfig::cem(3, 8, 9, 2),
+            PlannerConfig::cem(3, 8, 0, 2),
+            PlannerConfig::cem(3, 0, 1, 2),
+            PlannerConfig::cem(3, 8, 4, 0),
+            PlannerConfig::beam_search(3, 0),
+            PlannerConfig::exhaustive(4).with_max_branches(64),
+        ],
+        |c| c.validate(&disc),
     );
+    assert_all_err([0.0, -0.5, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY], |g| {
+        cem().with_discount(g).validate(&disc)
+    });
+    assert_all_err([-0.1, f32::NAN, f32::INFINITY], |p| cem().with_terminal_penalty(p).validate(&disc));
+    assert_all_err([0.0, -1.0, f32::NAN, f32::INFINITY], |t| PlannerConfig::mppi(3, 16, t).validate(&disc));
+    assert_all_err(
+        [
+            PlannerConfig::exhaustive(2),
+            cem().with_std(0.0, 0.0),
+            cem().with_std(0.2, 0.5),
+            cem().with_std(f32::NAN, 0.05),
+            cem().with_momentum(-0.1),
+            cem().with_momentum(1.0),
+            cem().with_momentum(f32::NAN),
+        ],
+        |c| c.validate(&cont),
+    );
+    assert!(WorldPlanner::new(discrete_world(true), euler(1), cont, PlannerConfig::cem(2, 8, 2, 1)).is_err());
     assert_serde_roundtrip(
         &PlannerConfig::mppi(5, 24, 0.75)
             .with_discount(0.95)
@@ -206,7 +204,7 @@ fn config_validation_and_survival_weighted_scoring() {
 
 #[test]
 fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn() {
-    let (d_space, c_space) = (discrete_space(4), continuous_space_range(2, -1.0, 1.0));
+    let (d_space, c_space) = (discrete_space(4), continuous_space(2));
     let root_d = zero_rollout_state(discrete_world(true));
     let (expected_opt, expected_opt_ret) = (disc_acts(&[2, 1, 3]), 2.0 + 0.95 * 4.0 + 0.95 * 0.95 * 8.0);
     let rand_d =
@@ -237,12 +235,7 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
 
     let beam_cfg = tune(PlannerConfig::beam_search(3, 4), 7);
     let fast_beam = plan_state(discrete_world(true), &d_space, beam_cfg.clone(), &root_d);
-    let mut chunked_beam = WorldPlanner::from_engine(
-        batched_e(discrete_world(true), SampleConfig::new(OdeSolver::Euler, 1), 2, 7),
-        d_space,
-        beam_cfg,
-    )
-    .unwrap();
+    let mut chunked_beam = from_batched(discrete_world(true), 2, 7, &d_space, beam_cfg);
     assert_eq!(fast_beam, chunked_beam.plan_from_state(&root_d).unwrap());
 
     let root_c = zero_rollout_state(continuous_world());
@@ -274,7 +267,7 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
 
 #[test]
 fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
-    let (d_space, c_space) = (discrete_space(4), continuous_space_range(2, -1.0, 1.0));
+    let (d_space, c_space) = (discrete_space(4), continuous_space(2));
     let (root_d, root_c) = (zero_rollout_state(discrete_world(true)), zero_rollout_state(continuous_world()));
     for cfg in [
         PlannerConfig::exhaustive(2).with_seed(777),

@@ -19,9 +19,10 @@ use folo_world::{
 };
 
 use super::common::{
-    assert_close, batched_e, bits, clone_flow_model, disc_acts, dit_raw, f32s, flow_raw, gpu, gpu_f16,
-    perturb_layers, rollout_e, t_f32, t_u32, tiny_cfg, tiny_dit_cfg, tiny_train_cfg, verify_bit_exact_resume,
-    verify_world_io_and_f16,
+    assert_all_err, assert_all_finite, assert_close, assert_fork_restore_exact, assert_serde_roundtrip,
+    batched_e, bits, clone_flow_model, disc_acts, dit_raw, f32s, flow_raw, gpu, gpu_f16, perturb_layers,
+    rand_x_ctx, rollout_e, row, t_f32, t_u32, tiny_cfg, tiny_dit_cfg, tiny_train_cfg, to_dev,
+    verify_bit_exact_resume, verify_world_io_and_f16,
 };
 
 #[test]
@@ -40,18 +41,17 @@ fn config_memory_kind_serde_compat_and_validation() {
     let gru_cfg = base.with_memory_channels(32).with_memory_kind(MemoryKind::ConvGru);
     assert!(delta_cfg.validate().is_ok() && !delta_cfg.same_architecture(&gru_cfg));
     let dj = serde_json::to_string(&delta_cfg).unwrap();
-    assert!(
-        dj.contains("\"memory_kind\":\"delta_net\"")
-            && serde_json::from_str::<WorldModelConfig>(&dj).unwrap() == delta_cfg
-    );
+    assert!(dj.contains("\"memory_kind\":\"delta_net\""));
+    assert_serde_roundtrip(&delta_cfg);
 
     for c in [4usize, 8, 12, 16, 24, 32, 64, 128, 256, 512] {
         let h = default_delta_heads(c);
         assert!(h >= 1 && c.is_multiple_of(h) && c / h >= 4, "c={c} h={h}");
     }
-    for (ic, mc, nh) in [(0, 16, 4), (16, 0, 1), (16, 520, 4), (16, 16, 0), (16, 16, 3), (16, 4, 4)] {
-        assert!(DeltaMemoryCell::new_with_heads(ic, mc, nh, &mut Rng::seed(1)).is_err());
-    }
+    assert_all_err(
+        [(0, 16, 4), (16, 0, 1), (16, 520, 4), (16, 16, 0), (16, 16, 3), (16, 4, 4)],
+        |(i, m, h)| DeltaMemoryCell::new_with_heads(i, m, h, &mut Rng::seed(1)),
+    );
 }
 
 #[test]
@@ -134,12 +134,8 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
     // 1. .folo bytes + file + F16 export round-trip.
     let dir = TestDir::new("world-delta-io");
     let meta = WorldWeightsMeta::new(cfg, OdeSolver::UniPc2, 2, None).unwrap();
-    let (x_chk, c_chk, a_chk, s_chk) = (
-        Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng),
-        t_u32(&[1, 2], [1, 2]),
-        Tensor::randn([1, 16, 4, 1], 0.0, 0.3, &mut rng),
-    );
+    let (x_chk, c_chk) = rand_x_ctx(1, 3, 2, 32, 32, 0.5, &mut rng);
+    let (a_chk, s_chk) = (t_u32(&[1, 2], [1, 2]), Tensor::randn([1, 16, 4, 1], 0.0, 0.3, &mut rng));
     verify_world_io_and_f16(
         dir.path(),
         "delta",
@@ -158,10 +154,11 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
     let dit =
         dit_raw(tiny_dit_cfg(16, 2, 4).with_memory_channels(16).with_memory_kind(MemoryKind::DeltaNet), 42);
     assert_eq!(dit.memory_shape(2, [16, 16]), Some([2, 16, 4, 1]));
+    let (x_d, c_d) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
     let out_dit = dit
         .predict_velocity_with_memory(
-            &Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-            &Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
+            &x_d,
+            &c_d,
             &Tensor::zeros([2]),
             &Tensor::zeros([2]),
             &t_u32(&[0, 1, 2, 3], [2, 2]),
@@ -179,11 +176,8 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
     beng.reset_from_rollout_state(eng.state()).unwrap();
     let s1 = eng.step(&Action::Discrete(1)).unwrap();
     let bs1 = beng.step_batch(&disc_acts(&[1, 2])).unwrap();
-    assert_close(&bs1.frames.as_ref().unwrap().narrow(0, 0, 1).unwrap(), &s1.frame, 1e-5, 1e-5, "batched b0");
-    let snap = eng.fork_state();
-    let s2a = eng.step(&Action::Discrete(2)).unwrap();
-    eng.restore_state(snap).unwrap();
-    assert_eq!(bits(&s2a.frame), bits(&eng.step(&Action::Discrete(2)).unwrap().frame));
+    assert_close(&row(bs1.frames.as_ref().unwrap(), 0), &s1.frame, 1e-5, 1e-5, "batched b0");
+    assert_fork_restore_exact(&mut eng, &[Action::Discrete(2)]);
 
     // 4. Bit-exact CPU BPTT checkpoint resume with DeltaNet.
     let (ds, _, _, _) = delayed_cue_dataset(16, "reveal");
@@ -191,7 +185,6 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
         model: tiny_cfg(16, 2, 2).with_memory_channels(8).with_memory_kind(MemoryKind::DeltaNet),
         batch_size: 2,
         bptt_steps: 3,
-        use_ema: true,
         ..tiny_train_cfg(16, 2, 2, 2)
     };
     verify_bit_exact_resume(&dir.join("resume"), train_cfg, ds, None);
@@ -211,9 +204,9 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
                 .objective
                 .compute_loss_with_memory(
                     &amp_m,
-                    &batch.frames[0].to_device(f16_dev).unwrap(),
-                    &batch.contexts[0].to_device(f16_dev).unwrap(),
-                    &batch.actions[0].to_device(f16_dev).unwrap(),
+                    &to_dev(&batch.frames[0], f16_dev),
+                    &to_dev(&batch.contexts[0], f16_dev),
+                    &to_dev(&batch.actions[0], f16_dev),
                     None,
                     None,
                     None,
@@ -231,7 +224,7 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
                 let snap = eng_f16.state().clone();
                 eng_f16.restore_state(snap).unwrap();
             }
-            assert!(f32s(&eng_f16.step(&Action::Discrete(a)).unwrap().frame).iter().all(|v| v.is_finite()));
+            assert_all_finite(&eng_f16.step(&Action::Discrete(a)).unwrap().frame, "f16 delta");
         }
         assert_eq!(eng_f16.state().memory.as_ref().unwrap().dtype(), DType::F32);
     }

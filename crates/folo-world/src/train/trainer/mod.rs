@@ -18,7 +18,7 @@ use folo_nn::io::{BestState, RngState};
 use folo_nn::optim::{GradAccumulator, Optimizer};
 use folo_nn::{LrSchedule, ModelEma, Module};
 
-use super::config::{WorldTrainConfig, validate_dataset_action_compat};
+use super::config::WorldTrainConfig;
 use super::latent::{
     LatentEpisodeCache, auto_latent_encode_batch, validate_latent_cache_compat, validate_latent_vae_compat,
 };
@@ -119,7 +119,7 @@ impl WorldTrainer {
         val_ds: Option<&dyn WorldDataset>,
     ) -> Result<()> {
         cfg.validate()?;
-        validate_dataset_action_compat(&cfg.model.action, action_space)?;
+        cfg.model.action.check_matches_space(action_space, "WorldTrainer")?;
         cfg.augment.validate(action_space)?;
         validate_val_dataset(cfg, action_space, val_ds)
     }
@@ -235,13 +235,9 @@ impl WorldTrainer {
         let mut model = FlowWorldModel::new_for_spec(cfg.model.clone(), format_spec, &mut init_rng)?;
         crate::train::prepare_train_model(&mut model, cfg.device)?;
 
-        let ema = cfg
-            .use_ema
-            .then(|| {
-                let shadow = model.clone_structure(cfg.seed.wrapping_add(1))?;
-                Ok::<_, WorldError>(ModelEma::with_power(shadow, &model, cfg.ema_power)?)
-            })
-            .transpose()?;
+        let ema = crate::train::init_model_ema(cfg.use_ema, cfg.ema_power, &model, || {
+            model.clone_structure(cfg.seed.wrapping_add(1))
+        })?;
 
         let optimizer = cfg.build_optimizer(&model)?;
         let schedule = cfg.build_schedule(steps_per_epoch)?;

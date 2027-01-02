@@ -6,8 +6,8 @@ use folo_test_support::TestDir;
 use folo_world::{FlowObjectiveConfig, WorldTrainConfig, WorldTrainer};
 
 use super::common::{
-    assert_trainer_smoke, assert_warmup_gates_sf, gpu_f16, make_world_trainer, rewrite_ckpt_train_json,
-    state_bits, stop_after_epoch, synth_disc_dataset, tiny_cfg, tiny_train_cfg, tiny_vae_eval,
+    assert_trainer_smoke, assert_warmup_gates_sf, gpu_f16, rewrite_ckpt_train_json, state_bits,
+    stop_after_epoch, synth_disc_dataset, tiny_cfg, tiny_train_cfg, tiny_vae_eval, train_state_bits,
     verify_bit_exact_resume,
 };
 
@@ -58,9 +58,7 @@ fn bptt_self_forcing_warmup_gate_pixel_and_latent_bit_exact_resume() {
             latent.then_some(&vae),
         );
         if !amp {
-            let mut off = make_world_trainer(cfg_off, ds, latent.then_some(&vae));
-            off.train().unwrap();
-            assert_ne!(fl, state_bits(off.model()), "{tag}");
+            assert_ne!(fl, train_state_bits(cfg_off, ds, latent.then_some(&vae)), "{tag}");
         }
     }
 }
@@ -82,20 +80,13 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
     let (wl, we) = (state_bits(ref_tf.model()), state_bits(ref_tf.ema_model().unwrap()));
 
     let (ep1_dir, ep2_dir, leg_ckpt) = (dir.join("ep1"), dir.join("ep2"), dir.join("legacy.folo"));
-    assert_eq!(
-        stop_after_epoch(
-            WorldTrainer::new(
-                WorldTrainConfig { save_dir: Some(ep1_dir.clone()), ..tf_cfg.clone() },
-                ds.clone(),
-                None
-            )
-            .unwrap(),
-            1
-        )
-        .0
-        .epochs_completed,
-        1
-    );
+    let ep1 = WorldTrainer::new(
+        WorldTrainConfig { save_dir: Some(ep1_dir.clone()), ..tf_cfg.clone() },
+        ds.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(stop_after_epoch(ep1, 1).0.epochs_completed, 1);
     rewrite_ckpt_train_json(&ep1_dir.join("weights/last.folo"), &leg_ckpt, &tf_cfg, |j| {
         let obj = j.as_object_mut().unwrap();
         obj.remove("bptt_self_forcing");
@@ -103,21 +94,14 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
     });
 
     let lcfg = WorldTrainConfig { self_forcing_prob: 0.75, ..tf_cfg };
-    assert_eq!(
-        stop_after_epoch(
-            WorldTrainer::resume(
-                &leg_ckpt,
-                WorldTrainConfig { save_dir: Some(ep2_dir.clone()), ..lcfg.clone() },
-                ds.clone(),
-                None
-            )
-            .unwrap(),
-            2
-        )
-        .0
-        .epochs_completed,
-        2
-    );
+    let ep2 = WorldTrainer::resume(
+        &leg_ckpt,
+        WorldTrainConfig { save_dir: Some(ep2_dir.clone()), ..lcfg.clone() },
+        ds.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(stop_after_epoch(ep2, 2).0.epochs_completed, 2);
     let mut p3 = WorldTrainer::resume(ep2_dir.join("weights/last.folo"), lcfg, ds, None).unwrap();
     assert_eq!(
         (

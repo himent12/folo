@@ -2,6 +2,7 @@
 //! `branch_state` / `narrow()` slice replays, `B = 1, L = 1` shared-slot modes, `Independent`
 //! noise, and `F16` tests for [`BatchedRolloutEngine`].
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::rng::Rng;
@@ -9,12 +10,12 @@ use folo_core::{DType, Tensor, with_autocast};
 use folo_data::world::Action;
 use folo_world::{BatchedNoiseMode, BatchedRolloutStep, LatentFlowWorldModel, OdeSolver, SampleConfig};
 
-use super::SchemaFlipWorldModel;
 use super::common::{
     assert_close, assert_slice_close, assert_tight_dense, batched_e, clone_flow_model, clone_latent_model,
-    disc_acts, flow_raw, gpu, gpu_dtypes, prep_gpu, randomize_zero_init_layers, rollout_e, synth_image,
-    tiny_cfg, tiny_vae,
+    disc_acts, euler, flow_raw, gpu, gpu_dtypes, prep_gpu, randomize_zero_init_layers, rollout_e,
+    synth_image, tiny_cfg, tiny_vae,
 };
+use super::schema_flip_model;
 
 #[track_caller]
 fn assert_step_pair_close(got: &BatchedRolloutStep, want: &BatchedRolloutStep, tol: f32, lbl: &str) {
@@ -121,10 +122,7 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
     let cpu_m = LatentFlowWorldModel::new(flow, tiny_vae(4, 4, 81)).unwrap();
     let gpu_m = clone_latent_model(&cpu_m, dev);
     let frames = [synth_image(32, 32, 12), synth_image(32, 32, 13)];
-    let (mut cl, mut gl) = (
-        batched_e(cpu_m, SampleConfig::new(OdeSolver::Euler, 1), 4, 1234),
-        batched_e(gpu_m, SampleConfig::new(OdeSolver::Euler, 1), 4, 1234),
-    );
+    let (mut cl, mut gl) = (batched_e(cpu_m, euler(1), 4, 1234), batched_e(gpu_m, euler(1), 4, 1234));
     cl.reset_broadcast(&frames, &[Action::Discrete(1)], Some(1234)).unwrap();
     with_autocast(true, || gl.reset_broadcast(&frames, &[Action::Discrete(1)], Some(1234))).unwrap();
     assert_eq!(gl.state().context.dtype(), DType::F32);
@@ -149,11 +147,35 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
     assert!(gl.plan_replays() >= r_lat + 2 && gl.plan_refusal().is_none());
 
     // 2. B=1, L=1 replay-vs-eager parity across clamp={true,false}, decoded/latents, Independent, F32/F16.
+    let b1_pair = |planned: &mut folo_world::BatchedRolloutEngine<_>,
+                   eager: &mut folo_world::BatchedRolloutEngine<_>,
+                   latents_only: bool,
+                   tol: f32,
+                   lbl: &str| {
+        let r0 = planned.plan_replays();
+        for i in 0..3u32 {
+            let a = [Action::Discrete((i + u32::from(latents_only)) % 4)];
+            if latents_only {
+                assert_close(
+                    &planned.step_batch_latents(&a).unwrap().raw_latents,
+                    &eager.step_batch_latents(&a).unwrap().raw_latents,
+                    tol,
+                    tol,
+                    lbl,
+                );
+            } else {
+                let (sp, se) = (planned.step_batch(&a).unwrap(), eager.step_batch(&a).unwrap());
+                assert_step_pair_close(&sp, &se, tol, lbl);
+                assert_close(&sp.raw_latents, &se.raw_latents, tol, tol, lbl);
+            }
+        }
+        assert!(planned.plan_replays() > r0);
+    };
     for &dt in gpu_dtypes(dev) {
         let base = flow_raw(tiny_cfg(16, 1, 4).with_reward_done(true), 95);
         randomize_zero_init_layers(&base, 955, 0.15);
         let mk_m = || prep_gpu(clone_flow_model(&base, folo_core::Device::Cpu), dev, dt, false);
-        let sc0 = SampleConfig::new(OdeSolver::Euler, 1);
+        let sc0 = euler(1);
         let (mut planned, mut eager) = (batched_e(mk_m(), sc0, 1, 515), batched_e(mk_m(), sc0, 1, 515));
         eager.set_plans_enabled(false);
         let img = [synth_image(16, 16, 21)];
@@ -164,58 +186,23 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
             let sc = SampleConfig { clamp_output: clamp, ..sc0 };
             planned.set_sample_config(sc).unwrap();
             eager.set_sample_config(sc).unwrap();
-            let r0 = planned.plan_replays();
-            for i in 0..3u32 {
-                let a = [Action::Discrete(i % 4)];
-                let (sp, se) = (planned.step_batch(&a).unwrap(), eager.step_batch(&a).unwrap());
-                assert_close(sp.frames.as_ref().unwrap(), se.frames.as_ref().unwrap(), tol, tol, "b1 dec");
-                assert_close(&sp.raw_latents, &se.raw_latents, tol, tol, "b1 raw");
-            }
-            let r1 = planned.plan_replays();
-            assert!(r1 > r0);
-            for i in 0..3u32 {
-                let a = [Action::Discrete((i + 1) % 4)];
-                assert_close(
-                    &planned.step_batch_latents(&a).unwrap().raw_latents,
-                    &eager.step_batch_latents(&a).unwrap().raw_latents,
-                    tol,
-                    tol,
-                    "b1 lat",
-                );
-            }
-            assert!(planned.plan_replays() > r1);
+            b1_pair(&mut planned, &mut eager, false, tol, "b1 dec");
+            b1_pair(&mut planned, &mut eager, true, tol, "b1 lat");
         }
         planned.set_noise_mode(BatchedNoiseMode::Independent);
         eager.set_noise_mode(BatchedNoiseMode::Independent);
-        let r2 = planned.plan_replays();
-        for i in 0..3u32 {
-            let a = [Action::Discrete(i % 4)];
-            assert_step_pair_close(
-                &planned.step_batch(&a).unwrap(),
-                &eager.step_batch(&a).unwrap(),
-                tol,
-                "b1 ind",
-            );
-        }
-        assert!(planned.plan_replays() > r2 && planned.plan_refusal().is_none());
+        b1_pair(&mut planned, &mut eager, false, tol, "b1 ind");
+        assert!(planned.plan_refusal().is_none());
     }
 
     // 3. GPU schema flip during ForwardPlans recording aborts cleanly without poisoning plan cache.
-    let mut f_eng = batched_e(
-        SchemaFlipWorldModel {
-            cfg: tiny_cfg(8, 1, 2).with_reward_done(true),
-            dev,
-            emit_reward: AtomicBool::new(true),
-        },
-        SampleConfig::new(OdeSolver::Euler, 1),
-        2,
-        77,
-    );
+    let emit_reward = Arc::new(AtomicBool::new(true));
+    let mut f_eng = batched_e(schema_flip_model(dev, emit_reward.clone()), euler(1), 2, 77);
     let acts = disc_acts(&[0, 1]);
     assert!(f_eng.step_batch(&acts).unwrap().reward_tensor.is_some());
-    f_eng.model().emit_reward.store(false, Ordering::Relaxed);
+    emit_reward.store(false, Ordering::Relaxed);
     assert!(f_eng.step_batch(&acts).is_err() && f_eng.state().step == 1);
-    f_eng.model().emit_reward.store(true, Ordering::Relaxed);
+    emit_reward.store(true, Ordering::Relaxed);
     for _ in 0..3 {
         assert!(f_eng.step_batch(&acts).unwrap().reward_tensor.is_some());
     }

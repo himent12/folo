@@ -6,14 +6,15 @@
 mod common;
 
 use common::{
-    LinearVelSpy, assert_trainer_smoke, copy_module_tensors, dit_raw, flow_raw, gpu_f16, prep_gpu,
-    run_adamw_steps, state_bits, synth_disc_dataset, t_f32, t_u8, t_u32, tiny_cfg, tiny_dit_cfg,
-    tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume, verify_legacy_ckpt_compat,
+    LinearVelSpy, assert_all_err, assert_in_range, assert_trainer_smoke, copy_module_tensors, dit_raw, f32s,
+    flow_clean, flow_obj, flow_raw, gpu_f16, prep_gpu, rand_x_ctx, run_adamw_steps, state_bits,
+    synth_disc_dataset, t_f32, t_u8, t_u32, tiny_cfg, tiny_dit_cfg, tiny_train_cfg, tiny_vae_eval,
+    verify_bit_exact_resume, verify_legacy_ckpt_compat,
 };
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Tensor};
 use folo_test_support::TestDir;
-use folo_world::{FlowObjective, FlowObjectiveConfig, WorldTrainConfig, WorldTrainer, apply_context_noise};
+use folo_world::{FlowObjectiveConfig, WorldTrainConfig, WorldTrainer, apply_context_noise};
 
 fn base_pixel_cfg(context_len: usize) -> WorldTrainConfig {
     WorldTrainConfig { self_forcing_prob: 0.5, seed: 73, ..tiny_train_cfg(16, context_len, 3, 2) }
@@ -52,16 +53,18 @@ fn config_validation_zero_parity_and_legacy_checkpoint_compat() {
         (bf.shortcut_consistency_weight, bf.shortcut_dt, bf.shortcut_batch_fraction) == (0.25, 0.125, 0.5)
             && bf.validate().is_ok()
     );
-    for bad in [-0.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(FlowObjectiveConfig::default().with_shortcut_consistency_weight(bad).validate().is_err());
-        assert!(WorldTrainConfig::default().with_context_noise_std(bad).validate().is_err());
-    }
-    for bad in [0.0, -0.25, 0.5001, 1.0, f32::NAN, f32::INFINITY] {
-        assert!(FlowObjectiveConfig::default().with_shortcut_dt(bad).validate().is_err());
-    }
-    for bad in [0.0, -0.1, 1.0001, f32::NAN, f32::INFINITY] {
-        assert!(FlowObjectiveConfig::default().with_shortcut_batch_fraction(bad).validate().is_err());
-    }
+    assert_all_err([-0.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY], |bad| {
+        FlowObjectiveConfig::default().with_shortcut_consistency_weight(bad).validate()
+    });
+    assert_all_err([-0.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY], |bad| {
+        WorldTrainConfig::default().with_context_noise_std(bad).validate()
+    });
+    assert_all_err([0.0, -0.25, 0.5001, 1.0, f32::NAN, f32::INFINITY], |bad| {
+        FlowObjectiveConfig::default().with_shortcut_dt(bad).validate()
+    });
+    assert_all_err([0.0, -0.1, 1.0001, f32::NAN, f32::INFINITY], |bad| {
+        FlowObjectiveConfig::default().with_shortcut_batch_fraction(bad).validate()
+    });
     assert!(WorldTrainConfig::default().with_context_noise_std(0.15).validate().is_ok());
     let lf: FlowObjectiveConfig = serde_json::from_str("{}").unwrap();
     let af: FlowObjectiveConfig = serde_json::from_str(r#"{"shortcut_fraction":0.5}"#).unwrap();
@@ -78,9 +81,9 @@ fn config_validation_zero_parity_and_legacy_checkpoint_compat() {
     );
 
     let (ctx, mut rng) = (Tensor::zeros([2, 6, 8, 8]), Rng::seed(1));
-    for (l, c, std) in [(2, 3, -0.1), (2, 3, f32::NAN), (0, 3, 0.1), (2, 0, 0.1), (3, 3, 0.1)] {
-        assert!(apply_context_noise(&ctx, l, c, std, false, &mut rng).is_err());
-    }
+    assert_all_err([(2, 3, -0.1), (2, 3, f32::NAN), (0, 3, 0.1), (2, 0, 0.1), (3, 3, 0.1)], |(l, c, std)| {
+        apply_context_noise(&ctx, l, c, std, false, &mut rng)
+    });
 
     // Zero-weight FlowObjective & zero-noise apply_context_noise bit-exact parity + zero extra RNG.
     let model = flow_raw(tiny_cfg(16, 2, 3).with_reward_done(true), 11);
@@ -92,12 +95,10 @@ fn config_validation_zero_parity_and_legacy_checkpoint_compat() {
         t_u8(&[0, 0, 0, 1], [4]),
     );
     let (mut ra, mut rb) = (Rng::seed(99), Rng::seed(99));
-    let la = FlowObjective::new(FlowObjectiveConfig::default())
-        .unwrap()
+    let la = flow_obj(FlowObjectiveConfig::default())
         .compute_loss(&model, &x1, &ctx4, &act, Some(&rew), Some(&done), &mut ra)
         .unwrap();
-    let lb = FlowObjective::new(FlowObjectiveConfig::default().with_shortcut_consistency(0.0, 0.5, 1.0))
-        .unwrap()
+    let lb = flow_obj(FlowObjectiveConfig::default().with_shortcut_consistency(0.0, 0.5, 1.0))
         .compute_loss_with_teacher(&model, Some(&model), &x1, &ctx4, &act, Some(&rew), Some(&done), &mut rb)
         .unwrap();
     assert_eq!(
@@ -105,10 +106,7 @@ fn config_validation_zero_parity_and_legacy_checkpoint_compat() {
         (0.0, 0.0, lb.total_value.to_bits(), rb.next_u64())
     );
     let (mut rc, mut rd) = (Rng::seed(101), Rng::seed(101));
-    assert_eq!(
-        apply_context_noise(&ctx4, 2, 3, 0.0, false, &mut rc).unwrap().to_vec::<f32>().unwrap(),
-        ctx4.to_vec::<f32>().unwrap()
-    );
+    assert_eq!(f32s(&apply_context_noise(&ctx4, 2, 3, 0.0, false, &mut rc).unwrap()), f32s(&ctx4));
     assert_eq!(rc.next_u64(), rd.next_u64());
 
     // WorldTrainer zero-parity & legacy checkpoint compat.
@@ -162,20 +160,12 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
     let cfg = tiny_cfg(8, 2, 2).with_reward_done(false);
     let (x1, ctx, act) =
         (Tensor::zeros([4, 3, 8, 8]), Tensor::zeros([4, 6, 8, 8]), t_u32(&[0, 1, 0, 1], [4]));
-    let clean_flow = FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        x1_loss_weighting: false,
-        l1_loss_weight: 0.0,
-        edge_loss_weight: 0.0,
-        ..Default::default()
-    };
+    let clean_flow = FlowObjectiveConfig { x1_loss_weighting: false, ..flow_clean(true) };
 
     // 1. Straight flow -> 0 shortcut loss, detached teacher on k=1, zero teacher grad.
     let (st, tc) =
         (LinearVelSpy::scalar(&cfg, 0.75, 0.0, 0.0, true), LinearVelSpy::scalar(&cfg, 0.75, 0.0, 0.0, true));
-    let fl = FlowObjective::new(clean_flow.clone().with_shortcut_consistency(1.0, 0.25, 0.25))
-        .unwrap()
+    let fl = flow_obj(clean_flow.clone().with_shortcut_consistency(1.0, 0.25, 0.25))
         .compute_loss_with_teacher(&st, Some(&tc), &x1, &ctx, &act, None, None, &mut Rng::seed(1))
         .unwrap();
     let (tcalls, scalls) = (tc.calls.lock().unwrap().clone(), st.calls.lock().unwrap().clone());
@@ -193,8 +183,7 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
 
     // 2. State-dependent midpoint x_mid = x_t + dt*v_1 + small dt t_mid <= 0.95 cap.
     let sspy = LinearVelSpy::scalar(&cfg, 0.4, 1.5, 0.0, true);
-    let fl_s = FlowObjective::new(clean_flow.clone().with_shortcut_consistency(1.0, 0.25, 0.5))
-        .unwrap()
+    let fl_s = flow_obj(clean_flow.clone().with_shortcut_consistency(1.0, 0.25, 0.5))
         .compute_loss(&sspy, &x1, &ctx, &act, None, None, &mut Rng::seed(3))
         .unwrap();
     let stc = sspy.calls.lock().unwrap().clone();
@@ -207,20 +196,18 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
     }
     assert!((fl_s.shortcut as f64 - want_mse / stc[1].x.len() as f64).abs() < 1e-4);
     let small_spy = LinearVelSpy::scalar(&cfg, 0.4, 0.0, 0.0, true);
-    FlowObjective::new(clean_flow.clone().with_shortcut_consistency(1.0, 0.01, 1.0))
-        .unwrap()
+    flow_obj(clean_flow.clone().with_shortcut_consistency(1.0, 0.01, 1.0))
         .compute_loss(&small_spy, &x1, &ctx, &act, None, None, &mut Rng::seed(23))
         .unwrap();
     let tms = &small_spy.calls.lock().unwrap()[2].t;
     assert!(tms.iter().all(|&tm| tm <= 0.95 + 1e-6) && tms.iter().any(|&tm| tm > 0.90));
 
     // 3. Self-teacher detachment analytic gradient (-0.5 * curve) + curved->straight distillation >10x error drop.
-    let obj05 = FlowObjective::new(
+    let obj05 = flow_obj(
         FlowObjectiveConfig { t_zero_prob: 1.0, ..clean_flow.clone() }
             .with_shortcut_consistency(1.0, 0.5, 1.0),
-    )
-    .unwrap();
-    let obj00 = FlowObjective::new(obj05.config().clone().with_shortcut_consistency_weight(0.0)).unwrap();
+    );
+    let obj00 = flow_obj(obj05.config().clone().with_shortcut_consistency_weight(0.0));
     let (w0, w1) =
         (LinearVelSpy::scalar(&cfg, 0.3, 0.0, 2.0, true), LinearVelSpy::scalar(&cfg, 0.3, 0.0, 2.0, true));
     let (l0, l1) = (
@@ -228,8 +215,8 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
         obj05.compute_loss(&w1, &x1, &ctx, &act, None, None, &mut Rng::seed(7)).unwrap(),
     );
     assert!((l1.shortcut - 0.25).abs() < 1e-5);
-    let g0 = l0.total.backward().unwrap().get(&w0.a).unwrap().to_vec::<f32>().unwrap()[0];
-    let g1 = l1.total.backward().unwrap().get(&w1.a).unwrap().to_vec::<f32>().unwrap()[0];
+    let g0 = f32s(l0.total.backward().unwrap().get(&w0.a).unwrap())[0];
+    let g1 = f32s(l1.total.backward().unwrap().get(&w1.a).unwrap())[0];
     assert!(((g1 - g0) - (-1.0)).abs() < 1e-4);
 
     for (dt, s_big, s_t) in [(0.5f32, 1usize, 2usize), (0.25, 2, 4)] {
@@ -238,13 +225,13 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
             LinearVelSpy::scalar(&cfg, 0.5, 0.0, 0.0, true),
         );
         let end = |m: &LinearVelSpy, n: usize| {
-            let (p, h) = (m.a.detach().to_vec::<f32>().unwrap()[0], 1.0 / n as f32);
+            let (p, h) = (f32s(&m.a)[0], 1.0 / n as f32);
             (0..n).map(|s| h * (p + m.curve * s as f32 * h)).sum::<f32>()
         };
         let (tgt, mut rng) = (end(&teacher, s_t), Rng::seed(23));
         let err0 = (end(&student, s_big) - tgt).abs();
-        let obj = FlowObjective::new(clean_flow.clone().with_shortcut_consistency(10.0, dt, 1.0)).unwrap();
-        let xt = Tensor::full_with([4, 3, 8, 8], tgt as f64, DType::F32, Device::Cpu).unwrap();
+        let obj = flow_obj(clean_flow.clone().with_shortcut_consistency(10.0, dt, 1.0));
+        let xt = Tensor::full([4, 3, 8, 8], tgt);
         run_adamw_steps(&student, 80, 0.05, 0.0, None, |_| {
             let fl = obj
                 .compute_loss_with_teacher(&student, Some(&teacher), &xt, &ctx, &act, None, None, &mut rng)
@@ -259,14 +246,11 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
         Tensor::from_vec([vec![0.95f32; 4 * 3 * 256], vec![-0.95f32; 4 * 3 * 256]].concat(), [2, 12, 16, 16])
             .unwrap();
     let px_n = apply_context_noise(&px_ctx, 4, 3, 0.6, false, &mut Rng::seed(31)).unwrap();
-    assert!(
-        !px_n.requires_grad()
-            && px_n.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+    assert!(!px_n.requires_grad());
+    assert_in_range(&px_n, -1.0, 1.0, "px_n");
+    let zv = f32s(
+        &apply_context_noise(&Tensor::zeros([1, 12, 32, 32]), 4, 3, 0.25, false, &mut Rng::seed(33)).unwrap(),
     );
-    let zv = apply_context_noise(&Tensor::zeros([1, 12, 32, 32]), 4, 3, 0.25, false, &mut Rng::seed(33))
-        .unwrap()
-        .to_vec::<f32>()
-        .unwrap();
     let stds: Vec<f32> = (0..4)
         .map(|k| (zv[k * 3072..(k + 1) * 3072].iter().map(|&v| v * v).sum::<f32>() / 3072.0).sqrt())
         .collect();
@@ -274,33 +258,19 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
         stds.iter().copied().fold(0.0f32, f32::max) - stds.iter().copied().fold(f32::INFINITY, f32::min)
             > 0.03
     );
-    let lat_n = apply_context_noise(
-        &Tensor::full_with([2, 12, 8, 8], 2.5, DType::F32, Device::Cpu).unwrap(),
-        3,
-        4,
-        0.5,
-        true,
-        &mut Rng::seed(35),
-    )
-    .unwrap();
-    assert!(
-        !lat_n.requires_grad()
-            && lat_n.to_vec::<f32>().unwrap().into_iter().fold(f32::NEG_INFINITY, f32::max) > 2.6
-    );
+    let lat_n =
+        apply_context_noise(&Tensor::full([2, 12, 8, 8], 2.5), 3, 4, 0.5, true, &mut Rng::seed(35)).unwrap();
+    assert!(!lat_n.requires_grad() && f32s(&lat_n).into_iter().fold(f32::NEG_INFINITY, f32::max) > 2.6);
 }
 
 #[test]
 fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
     // 1. FlowWorldModel & DiTWorldModel converge with shortcut + DF context noise.
     let mut rng = Rng::seed(55);
-    let (x1, ctx, act) = (
-        Tensor::randn([4, 3, 16, 16], 0.0, 0.3, &mut rng),
-        Tensor::randn([4, 6, 16, 16], 0.0, 0.3, &mut rng),
-        t_u32(&[0, 1, 2, 0, 1, 2, 0, 1], [4, 2]),
-    );
-    let no_drop = FlowObjectiveConfig { context_noise_prob: 0.0, cfg_drop_prob: 0.0, ..Default::default() };
+    let ((x1, ctx), act) =
+        (rand_x_ctx(4, 3, 2, 16, 16, 0.3, &mut rng), t_u32(&[0, 1, 2, 0, 1, 2, 0, 1], [4, 2]));
     let unet = flow_raw(tiny_cfg(16, 2, 3).with_reward_done(false), 56);
-    let obj_u = FlowObjective::new(no_drop.clone().with_shortcut_consistency(0.5, 0.25, 0.5)).unwrap();
+    let obj_u = flow_obj(flow_clean(false).with_shortcut_consistency(0.5, 0.25, 0.5));
     let (mut sr, mut saw_sc) = (Rng::seed(57), false);
     let u_losses = run_adamw_steps(&unet, 8, 3e-3, 0.0, None, |_| {
         let c = apply_context_noise(&ctx, 2, 3, 0.05, false, &mut sr).unwrap();
@@ -313,7 +283,7 @@ fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
     let dit_cfg = tiny_dit_cfg(16, 2, 3).with_reward_done(false);
     let dit = dit_raw(dit_cfg.clone(), 58);
     let (dit_t, dit_b) = (dit.clone_structure(59).unwrap(), state_bits(&dit));
-    let obj_d = FlowObjective::new(no_drop.with_shortcut_consistency(0.5, 0.5, 0.5)).unwrap();
+    let obj_d = flow_obj(flow_clean(false).with_shortcut_consistency(0.5, 0.5, 0.5));
     run_adamw_steps(&dit, 6, 3e-3, 0.0, None, |_| {
         let c = apply_context_noise(&ctx, 2, 3, 0.05, false, &mut sr).unwrap();
         let fl =
@@ -368,11 +338,9 @@ fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
     run_adamw_steps(&gdit, 1, 1e-3, 0.0, None, |_| {
         let _amp = folo_core::autocast();
         let c = apply_context_noise(&gctx, 2, 3, 0.15, false, &mut gr).unwrap();
-        let gfl =
-            FlowObjective::new(FlowObjectiveConfig::default().with_shortcut_consistency(0.5, 0.25, 0.5))
-                .unwrap()
-                .compute_loss_with_teacher(&gdit, Some(&gdit_t), &gx1, &c, &gact, None, None, &mut gr)
-                .unwrap();
+        let gfl = flow_obj(FlowObjectiveConfig::default().with_shortcut_consistency(0.5, 0.25, 0.5))
+            .compute_loss_with_teacher(&gdit, Some(&gdit_t), &gx1, &c, &gact, None, None, &mut gr)
+            .unwrap();
         assert!(gfl.shortcut.is_finite());
         (gfl.total, gfl.total_value)
     });

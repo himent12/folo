@@ -9,14 +9,15 @@ use folo_data::world::Action;
 use folo_nn::optim::{AdamW, Optimizer, StandardGroups};
 use folo_test_support::TestDir;
 use folo_world::{
-    FlowObjective, FlowObjectiveConfig, OdeSolver, SampleConfig, TimeSchedule, WorldTrainConfig,
-    WorldTrainer, sample_next_frame_from_noise, split_meanflow_target,
+    FlowObjectiveConfig, OdeSolver, SampleConfig, TimeSchedule, WorldTrainConfig,
+    sample_next_frame_from_noise, split_meanflow_target,
 };
 
 use super::common::{
-    FnWorldModel, LinearVelSpy, assert_close, assert_finite_diff_1d, assert_serde_roundtrip, bits,
-    clone_flow_model, f32s, flow_raw, gpu, gpu_f16, perturb_layers, rollout_e, synth_disc_dataset, t_f32,
-    t_u32, tiny_cfg, tiny_train_cfg, vel_only, verify_bit_exact_resume,
+    FnWorldModel, LinearVelSpy, assert_all_err, assert_all_finite, assert_close, assert_finite_diff_1d,
+    assert_serde_roundtrip, assert_trainer_smoke, bits, clone_flow_model, euler, f32s, flow_clean, flow_obj,
+    flow_raw, gpu, gpu_f16, perturb_layers, rollout_e, synth_disc_dataset, t_f32, t_u32, tiny_cfg,
+    tiny_train_cfg, vel_only, verify_bit_exact_resume,
 };
 
 #[test]
@@ -32,7 +33,8 @@ fn meanflow_config_serde_zero_parity_and_algebraic_identity() {
         (0.0, 0.25, 0.25)
     );
 
-    let mf = FlowObjectiveConfig::default()
+    let mf = df
+        .clone()
         .with_meanflow(0.5, 0.5, 0.3)
         .with_meanflow_weight(0.25)
         .with_meanflow_batch_fraction(0.75)
@@ -41,15 +43,9 @@ fn meanflow_config_serde_zero_parity_and_algebraic_identity() {
     assert!(mf.validate().is_ok());
     assert_serde_roundtrip(&mf);
 
-    for bad in [-0.01, f32::NAN, f32::INFINITY] {
-        assert!(FlowObjectiveConfig::default().with_meanflow_weight(bad).validate().is_err());
-    }
-    for bad in [0.0, -0.1, 1.01, f32::NAN] {
-        assert!(FlowObjectiveConfig::default().with_meanflow_batch_fraction(bad).validate().is_err());
-    }
-    for bad in [0.0, -0.1, 0.51, 1.0, f32::NAN] {
-        assert!(FlowObjectiveConfig::default().with_meanflow_split_ratio(bad).validate().is_err());
-    }
+    assert_all_err([-0.01, f32::NAN, f32::INFINITY], |b| df.clone().with_meanflow_weight(b).validate());
+    assert_all_err([0.0, -0.1, 1.01, f32::NAN], |b| df.clone().with_meanflow_batch_fraction(b).validate());
+    assert_all_err([0.0, -0.1, 0.51, 1.0, f32::NAN], |b| df.clone().with_meanflow_split_ratio(b).validate());
 
     // Algebraic interval-additivity identity: u_target = ((m-r)/(t-r))*u_rm + ((t-m)/(t-r))*u_mt.
     let tgt = split_meanflow_target(
@@ -71,12 +67,8 @@ fn meanflow_config_serde_zero_parity_and_algebraic_identity() {
         t_u32(&[0, 1, 2, 1, 0, 2, 1, 0], [4, 2]),
     );
     let (mut ra, mut rb) = (Rng::seed(99), Rng::seed(99));
-    let la = FlowObjective::new(FlowObjectiveConfig::default())
-        .unwrap()
-        .compute_loss(&model, &x1, &ctx, &act, None, None, &mut ra)
-        .unwrap();
-    let lb = FlowObjective::new(FlowObjectiveConfig::default().with_meanflow(0.0, 0.5, 0.25))
-        .unwrap()
+    let la = flow_obj(df.clone()).compute_loss(&model, &x1, &ctx, &act, None, None, &mut ra).unwrap();
+    let lb = flow_obj(df.with_meanflow(0.0, 0.5, 0.25))
         .compute_loss_with_teacher(&model, Some(&model), &x1, &ctx, &act, None, None, &mut rb)
         .unwrap();
     assert_eq!(
@@ -89,19 +81,9 @@ fn meanflow_config_serde_zero_parity_and_algebraic_identity() {
 fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
     // 1. Spy teacher/student call contract + zero loss on straight constant-velocity flow.
     let spy_cfg = tiny_cfg(8, 1, 2);
-    let base_flow = FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        l1_loss_weight: 0.0,
-        edge_loss_weight: 0.0,
-        ..Default::default()
-    };
+    let base_flow = flow_clean(true);
     let const_m = LinearVelSpy::affine(&spy_cfg, Tensor::full([1, 3, 1, 1], 0.75).requires_grad_(), None);
-    let obj_mf = FlowObjective::new(
-        FlowObjectiveConfig { context_noise_prob: 0.0, cfg_drop_prob: 0.0, ..Default::default() }
-            .with_meanflow(1.0, 0.5, 0.25),
-    )
-    .unwrap();
+    let obj_mf = flow_obj(flow_clean(false).with_meanflow(1.0, 0.5, 0.25));
     let (x1, ctx, act) = (
         Tensor::randn([4, 3, 8, 8], 0.0, 0.4, &mut Rng::seed(21)),
         Tensor::randn([4, 3, 8, 8], 0.0, 0.4, &mut Rng::seed(22)),
@@ -129,7 +111,7 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
         t_f32(&[0.1, -0.1, 0.2], [1, 3, 1, 1]).requires_grad_(),
         Some(t_f32(&[0.7, -0.5, 0.4], [1, 3, 1, 1]).requires_grad_()),
     );
-    let obj_fd = FlowObjective::new(base_flow.clone().with_meanflow(0.75, 1.0, 0.25)).unwrap();
+    let obj_fd = flow_obj(base_flow.clone().with_meanflow(0.75, 1.0, 0.25));
     let fl_fd = obj_fd
         .compute_loss_with_teacher(&student, Some(&teacher), &x1, &ctx, &act, None, None, &mut Rng::seed(77))
         .unwrap();
@@ -186,28 +168,20 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
     .unwrap()
     .raw_frame;
     let student_error = || {
-        let p = sample_next_frame_from_noise(
-            &student_distill,
-            &ctx_eval,
-            &act_eval,
-            &z0_eval,
-            &SampleConfig::new(OdeSolver::Euler, 1),
-        )
-        .unwrap()
-        .raw_frame;
+        let p = sample_next_frame_from_noise(&student_distill, &ctx_eval, &act_eval, &z0_eval, &euler(1))
+            .unwrap()
+            .raw_frame;
         p.sub(&teacher_fine).unwrap().square().unwrap().mean_all().unwrap().item::<f32>().unwrap()
     };
     let err_before = student_error();
     let mut opt =
         AdamW::new(StandardGroups::from_module(&student_distill).into_groups(0.08, 0.9, 0.0)).unwrap();
     let mut trng = Rng::seed(303);
-    let obj_distill = FlowObjective::new(
-        FlowObjectiveConfig { t_zero_prob: 0.0, ..base_flow }.with_meanflow(4.0, 1.0, 0.25),
-    )
-    .unwrap();
+    let obj_distill =
+        flow_obj(FlowObjectiveConfig { t_zero_prob: 0.0, ..base_flow }.with_meanflow(4.0, 1.0, 0.25));
     for (t_opt, factor, tag) in [(Some(&teacher), 0.5f32, "frozen"), (None, 0.15, "self")] {
         for _ in 0..80 {
-            let loss = obj_distill
+            let l = obj_distill
                 .compute_loss_with_teacher(
                     &student_distill,
                     t_opt,
@@ -219,7 +193,7 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
                     &mut trng,
                 )
                 .unwrap();
-            opt.step(&loss.total.backward().unwrap()).unwrap();
+            opt.step(&l.total.backward().unwrap()).unwrap();
         }
         let err = student_error();
         assert!(err < err_before * factor, "Split-MeanFlow ({tag}): {err_before} -> {err}");
@@ -228,20 +202,11 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
     // 3. WorldTrainer bit-exact resume with Split-MeanFlow + GPU F16 AMP smoke.
     let dir = TestDir::new("world-meanflow-resume");
     let ds = synth_disc_dataset(16, &[5, 6, 7], false);
-    let train_cfg = WorldTrainConfig {
-        flow: FlowObjectiveConfig { context_noise_prob: 0.1, cfg_drop_prob: 0.1, ..Default::default() }
-            .with_meanflow(0.3, 0.5, 0.25),
-        use_ema: true,
-        ..tiny_train_cfg(16, 2, 3, 2)
-    };
+    let mut train_cfg = tiny_train_cfg(16, 2, 3, 2);
+    train_cfg.flow = train_cfg.flow.with_meanflow(0.3, 0.5, 0.25);
     verify_bit_exact_resume(&dir, train_cfg.clone(), ds.clone(), None);
     if let Some(dev) = gpu_f16() {
-        let sum =
-            WorldTrainer::new(WorldTrainConfig { device: dev, amp: true, epochs: 1, ..train_cfg }, ds, None)
-                .unwrap()
-                .train()
-                .unwrap();
-        assert!(sum.final_train_loss.total.is_finite());
+        assert_trainer_smoke(WorldTrainConfig { device: dev, amp: true, epochs: 1, ..train_cfg }, ds, None);
     }
 }
 
@@ -332,7 +297,8 @@ fn unipc2_analytical_second_order_convergence_and_gpu_parity() {
         ce.step(&Action::Discrete(1)).unwrap(),
         ce.step_with_config(&Action::Discrete(2), &sc_anti).unwrap(),
     );
-    assert!(f32s(&c1.frame).iter().all(|v| v.is_finite()) && f32s(&c2.frame).iter().all(|v| v.is_finite()));
+    assert_all_finite(&c1.frame, "unipc2 c1");
+    assert_all_finite(&c2.frame, "unipc2 c2");
 
     let Some(dev) = gpu() else { return };
     let mut ge = rollout_e(clone_flow_model(&cpu_m, dev), sc_cfg, 55);
@@ -343,7 +309,7 @@ fn unipc2_analytical_second_order_convergence_and_gpu_parity() {
         assert_close(&sg.frame, &sc.frame, 5e-3, 5e-3, "gpu unipc2 frame");
     }
     assert!(ge.plan_replays() >= 2, "UniPc2 GPU plan refusal={:?}", ge.plan_refusal());
-    let e_out = ge.step_with_config(&Action::Discrete(1), &SampleConfig::new(OdeSolver::Euler, 3)).unwrap();
+    let e_out = ge.step_with_config(&Action::Discrete(1), &euler(3)).unwrap();
     let u_out = ge.step_with_config(&Action::Discrete(1), &SampleConfig::new(OdeSolver::UniPc2, 3)).unwrap();
     assert_ne!(bits(&e_out.frame), bits(&u_out.frame));
 }

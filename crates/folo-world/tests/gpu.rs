@@ -9,8 +9,8 @@ use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
 use folo_nn::{AdaLNZero, Forward, RoPE2d};
 use folo_world::{
-    AdaGnResBlock, DiTBlock, LatentEpisodeCache, OdeSolver, SampleConfig, SpatialCodec, WorldModel,
-    WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig,
+    AdaGnResBlock, DiTBlock, LatentEpisodeCache, SampleConfig, SpatialCodec, WorldModel, WorldTrainConfig,
+    WorldTrainer, WorldVae, WorldVaeConfig,
 };
 
 #[test]
@@ -51,8 +51,7 @@ fn color_feedback_plans_separate_modes_and_replay_the_latest_context() {
 fn check_feedback_replay(dev: Device, dt: DType, history: usize) {
     let _guard = no_grad();
     let model = prep_gpu(flow_raw(tiny_cfg(32, history, 5), 72), dev, dt, true);
-    let base =
-        SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_deterministic_init(true);
+    let base = euler(1).with_context_noise_level(0.5).with_deterministic_init(true);
     let mut engine = rollout_e(model, base, 88);
     let (mut changed, tol) = ([false; 2], if dt == DType::F16 { 6.2e-5 } else { 2e-6 });
     let options = [base.with_color_feedback(true), base.with_motion_feedback(true)];
@@ -149,17 +148,14 @@ fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
 
     let mut ge = assert_rollout_gpu_parity(cpu_model, gpu_model, 32, 555, &mut rng);
     let before = ge.plan_replays();
-    ge.set_sample_config(SampleConfig::new(OdeSolver::Euler, 3)).unwrap();
+    ge.set_sample_config(euler(3)).unwrap();
     for a in disc_acts(&[1, 2, 3, 0]) {
         ge.step(&a).unwrap();
     }
     assert!(ge.plan_replays() > before);
 
-    let mut eng_l1 = rollout_e(
-        prep_gpu(flow_raw(tiny_cfg(32, 1, 4), 29), dev, DType::F32, false),
-        SampleConfig::new(OdeSolver::Euler, 1),
-        99,
-    );
+    let mut eng_l1 =
+        rollout_e(prep_gpu(flow_raw(tiny_cfg(32, 1, 4), 29), dev, DType::F32, false), euler(1), 99);
     eng_l1.reset_tensor(Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng), Some(99)).unwrap();
     for _ in 0..4 {
         eng_l1.step(&Action::Discrete(2)).unwrap();
@@ -181,7 +177,7 @@ fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
 fn gpu_plans_replay_guided_solves_of_a_custom_recurrent_model() {
     let Some(dev) = gpu() else { return };
     let cfg = tiny_cfg(32, 2, 5).with_memory_channels(8).with_reward_done(true);
-    let sample = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5);
+    let sample = euler(2).with_cfg_scale(1.5);
     let run = |planned: bool| {
         let mut engine = rollout_e(FullForward(make_flow(cfg.clone(), 61, dev)), sample, 7);
         engine.set_plans_enabled(planned);
@@ -380,14 +376,10 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
 
         let (xg, cg, gog) =
             (to_gpu_dt(&xc, dev, dt, true), to_gpu_dt(&cc, dev, dt, true), to_gpu_dt(&goc, dev, dt, false));
-        let (yg, gg) = {
-            let yg = blk.forward(&xg, &cg, &rope_g, 4, 4).unwrap();
-            assert_eq!(yg.dtype(), dt);
-            assert_close(&yg, &y_ref, atol, atol, &format!("dit_blk fwd {dt}"));
-            let gg = yg.backward_with(&gog).unwrap();
-            (yg, gg)
-        };
-        let _ = yg;
+        let yg = blk.forward(&xg, &cg, &rope_g, 4, 4).unwrap();
+        assert_eq!(yg.dtype(), dt);
+        assert_close(&yg, &y_ref, atol, atol, &format!("dit_blk fwd {dt}"));
+        let gg = yg.backward_with(&gog).unwrap();
         assert_close(
             gg.get(&xg).unwrap(),
             g_ref.get(&xc).unwrap(),
@@ -410,10 +402,8 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     let cpu_dit = dit_raw(dcfg.clone(), 95);
     perturb_layers(&cpu_dit, 2028, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj."]);
 
-    let (xc, ctxc) = (
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).requires_grad_(),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-    );
+    let (xc, ctxc) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
+    let xc = xc.requires_grad_();
     let (tc, tauc, actc) = (t_f32(&[0.25, 0.75], [2]), t_f32(&[0.0, 0.3], [2]), t_u32(&[1, 4], [2]));
     let yc = cpu_dit.predict_velocity(&xc, &ctxc, &tc, &tauc, &actc).unwrap();
     let gc = sq_mean_sum(&[&yc.velocity, yc.reward.as_ref().unwrap()]).backward().unwrap();
@@ -441,11 +431,10 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     folo_world::model::set_fused_world_ops_override(Some(true));
     let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
     let actp = to_dev(&t_u32(&[2], [1]), pdev);
-    pctx.trace_begin();
-    let _ = trace_dit.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap();
-    let ops = pctx.trace_end();
-    let adaln_n = ops.iter().filter(|o| o.name == "norm_adaln_fwd").count();
-    let res_adaln_n = ops.iter().filter(|o| o.name == "norm_res_fwd").count();
+    let (_, ops) =
+        trace_op_names(&pctx, || trace_dit.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap());
+    let adaln_n = ops.iter().filter(|&&o| o == "norm_adaln_fwd").count();
+    let res_adaln_n = ops.iter().filter(|&&o| o == "norm_res_fwd").count();
     if pctx.caps().max_storage_buffers >= 8 {
         assert_eq!(adaln_n, 1, "only block 0 norm1 uses standalone norm_adaln_fwd");
         assert_eq!(res_adaln_n, 2 * depth, "subsequent gated-residual + AdaLN steps fuse into norm_res_fwd");
@@ -453,7 +442,7 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
         assert_eq!(adaln_n, 2 * depth + 1);
         assert_eq!(res_adaln_n, 0);
     }
-    assert_eq!(ops.iter().filter(|o| o.name == "swiglu_split_fwd").count(), depth);
+    assert_eq!(ops.iter().filter(|&&o| o == "swiglu_split_fwd").count(), depth);
     assert!(pctx.kernels_without_registry().is_empty());
     assert_velocity_plan_replay(&trace_dit, [&xp, &ctxp, &tp, &taup, &actp], "dit_plan");
 }

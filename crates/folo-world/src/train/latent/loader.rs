@@ -385,8 +385,7 @@ mod tests {
             EnvConfig { resolution: [32, 32], max_steps: 6, continuous: Some(true), ..Default::default() },
         )
         .unwrap();
-        let mut frames = vec![env.reset(7).frame];
-        let mut actions_continuous = Vec::new();
+        let (mut frames, mut actions_continuous) = (vec![env.reset(7).frame], Vec::new());
         for step in 0..5 {
             let a = [0.6f32, 0.25f32 + step as f32 * 0.05];
             frames.push(env.step(&Action::Continuous(a.to_vec())).frame);
@@ -428,18 +427,18 @@ mod tests {
             },
             seed: 123,
         };
-        let first_batch = |c: Arc<LatentEpisodeCache>, lc, sc: Option<&WorldBoxSidecar>, tag| {
+        let first_batch = |c, lc, sc: Option<&WorldBoxSidecar>, tag| {
             LatentSequenceLoader::new(c, lc, sc, tag).unwrap().epoch(0).next().unwrap().unwrap()
         };
         let batch = first_batch(cache.clone(), cfg.clone(), None, "LatentSequenceLoader");
         let (frame_elems, m0) = (cache.frame_elems(), &batch.meta[0]);
-        let slot_offset = m0.padded_prefix * frame_elems;
+        let off = m0.padded_prefix * frame_elems;
         assert_eq!(
-            &batch.frames[slot_offset..slot_offset + frame_elems],
+            &batch.frames[off..off + frame_elems],
             cache.flipped_frame_slice(m0.episode_index, m0.start_frame).unwrap()
         );
-        let act_base = m0.padded_prefix * 2;
-        assert!(batch.actions_continuous[act_base] < 0.0 && batch.actions_continuous[act_base + 1] > 0.0);
+        let ab = m0.padded_prefix * 2;
+        assert!(batch.actions_continuous[ab] < 0.0 && batch.actions_continuous[ab + 1] > 0.0);
         assert!(batch.frame_boxes.is_none());
 
         // Only frame zero has the rare class -> repeats 3x; padded slot repeats flipped box without transition.

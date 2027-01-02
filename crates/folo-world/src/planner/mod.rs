@@ -38,7 +38,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::batched_rollout::helpers::own_memory;
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
-use crate::config::WorldActionConfig;
 use crate::error::{
     Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32, check_half_open_f32, check_pos_usize,
 };
@@ -490,7 +489,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         config: PlannerConfig,
     ) -> Result<Self> {
         let batch_size = Self::recommended_batch_size(&config, &action_space)?;
-        validate_action_space_matches_model(&action_space, &model.config().action)?;
+        model.config().action.check_matches_space(&action_space, "WorldPlanner")?;
         let engine = BatchedRolloutEngine::new(model, sample_cfg, batch_size, config.seed)?;
         Self::from_engine(engine, action_space, config)
     }
@@ -503,7 +502,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         config: PlannerConfig,
     ) -> Result<Self> {
         config.validate(&action_space)?;
-        validate_action_space_matches_model(&action_space, &engine.model().config().action)?;
+        engine.model().config().action.check_matches_space(&action_space, "WorldPlanner")?;
         engine.set_noise_mode(config.noise_mode);
         Ok(Self { engine, action_space, config, ws: WarmStartTracker::default() })
     }
@@ -694,18 +693,6 @@ fn snapshot_state<W: WorldModel>(engine: &BatchedRolloutEngine<W>) -> Result<Bat
     let mut state = engine.fork_state();
     own_memory(&mut state.memory)?;
     Ok(state)
-}
-
-pub(crate) fn validate_action_space_matches_model(
-    space: &ActionSpace,
-    model_action: &WorldActionConfig,
-) -> Result<()> {
-    let space_cfg = WorldActionConfig::from_action_space(space)?;
-    invalid_if!(
-        space_cfg != *model_action,
-        "WorldPlanner: ActionSpace {space:?} does not match model WorldActionConfig {model_action:?}"
-    );
-    Ok(())
 }
 
 pub(crate) fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {

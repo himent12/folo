@@ -87,17 +87,16 @@ fn vae_augment_config_validation_serde_and_inactive_noop() {
         (state_before, bits(&x), bits(&x), bits(&x))
     );
 
-    for bad_cfg in [&bad_configs[0], &bad_configs[2]] {
-        assert!(augment_vae_batch(&x, bad_cfg, &mut rng).is_err());
-    }
-    for bad_t in [
-        Tensor::zeros([0, 3, 8, 8]),
-        Tensor::zeros([2, 4, 8, 8]),
-        Tensor::zeros([3, 8, 8]),
-        Tensor::from_vec(vec![128u8; 3 * 4 * 4], [1, 3, 4, 4]).unwrap(),
-    ] {
-        assert!(augment_vae_batch(&bad_t, &preset, &mut rng).is_err());
-    }
+    assert_all_err([&bad_configs[0], &bad_configs[2]], |c| augment_vae_batch(&x, c, &mut rng));
+    assert_all_err(
+        [
+            Tensor::zeros([0, 3, 8, 8]),
+            Tensor::zeros([2, 4, 8, 8]),
+            Tensor::zeros([3, 8, 8]),
+            Tensor::from_vec(vec![128u8; 3 * 4 * 4], [1, 3, 4, 4]).unwrap(),
+        ],
+        |t| augment_vae_batch(&t, &preset, &mut rng),
+    );
 
     let x_f16 = x.to_dtype(DType::F16).unwrap();
     for cfg in [&def, &preset] {
@@ -249,29 +248,25 @@ fn vae_trainer_domain_augmentation_smoke_and_default_bit_identity() {
         (s.final_train_loss.to_bits(), s.latent_scale.to_bits(), s.best_val_psnr.map(f32::to_bits))
     };
     let mk_tr = |cfg| WorldVaeTrainer::new(cfg, train_ds.clone(), Some(val_ds.clone())).unwrap();
+    let with_dir = |c: &WorldVaeTrainConfig, sub: Option<&str>| WorldVaeTrainConfig {
+        save_dir: sub.map(|s| dir.join(s)),
+        ..c.clone()
+    };
     let (mut tr_base_a, mut tr_base_b) = (
         mk_tr(base_cfg.clone()),
         mk_tr(WorldVaeTrainConfig {
             augment: serde_json::from_str("{}").unwrap(),
-            save_dir: Some(dir.join("base_b")),
-            ..base_cfg.clone()
+            ..with_dir(&base_cfg, Some("base_b"))
         }),
     );
     assert_eq!(sum_key(&tr_base_a.train().unwrap()), sum_key(&tr_base_b.train().unwrap()));
     assert_eq!(state_bits(&tr_base_a.into_best_model()), state_bits(&tr_base_b.into_best_model()));
 
-    let aug_cfg_a = WorldVaeTrainConfig {
-        save_dir: Some(dir.join("aug_a")),
-        ..base_cfg.clone().with_augment(VaeAugmentConfig::domain_generalization())
-    };
-    let (mut tr_aug_a, mut tr_aug_b) = (
-        mk_tr(aug_cfg_a.clone()),
-        mk_tr(WorldVaeTrainConfig { save_dir: Some(dir.join("aug_b")), ..aug_cfg_a.clone() }),
-    );
-    let (mut tr_pre_aug, mut tr_pre_base) = (
-        mk_tr(WorldVaeTrainConfig { save_dir: None, ..aug_cfg_a }),
-        mk_tr(WorldVaeTrainConfig { save_dir: None, ..base_cfg }),
-    );
+    let aug_cfg_a =
+        with_dir(&base_cfg.clone().with_augment(VaeAugmentConfig::domain_generalization()), Some("aug_a"));
+    let (mut tr_aug_a, mut tr_aug_b) = (mk_tr(aug_cfg_a.clone()), mk_tr(with_dir(&aug_cfg_a, Some("aug_b"))));
+    let (mut tr_pre_aug, mut tr_pre_base) =
+        (mk_tr(with_dir(&aug_cfg_a, None)), mk_tr(with_dir(&base_cfg, None)));
     assert_eq!(
         tr_pre_aug.evaluate(&val_ds).unwrap().to_bits(),
         tr_pre_base.evaluate(&val_ds).unwrap().to_bits()
@@ -290,12 +285,10 @@ fn vae_trainer_domain_augmentation_smoke_and_default_bit_identity() {
     );
     assert_eq!(sum_key(&sa), sum_key(&sb));
     assert_eq!(tr_aug_a.evaluate(&val_ds).unwrap().to_bits(), tr_aug_a.evaluate(&val_ds).unwrap().to_bits());
-    let (m_aug_a, m_aug_b, m_base) = (
-        load_world_vae(dir.join("aug_a/weights/vae_best.folo")).unwrap().0,
-        load_world_vae(dir.join("aug_b/weights/vae_best.folo")).unwrap().0,
-        load_world_vae(dir.join("base_a/weights/vae_best.folo")).unwrap().0,
-    );
-    assert!(state_bits(&m_aug_a) == state_bits(&m_aug_b) && state_bits(&m_aug_a) != state_bits(&m_base));
+    let load_best =
+        |s: &str| state_bits(&load_world_vae(dir.join(format!("{s}/weights/vae_best.folo"))).unwrap().0);
+    let (b_aug_a, b_aug_b, b_base) = (load_best("aug_a"), load_best("aug_b"), load_best("base_a"));
+    assert!(b_aug_a == b_aug_b && b_aug_a != b_base);
 }
 
 #[test]
@@ -339,20 +332,21 @@ fn vae_domain_shift_eval_determinism_bounds_and_errors() {
     cpu_f16_vae.to_dtype(DType::F16).unwrap();
     assert!(evaluate_vae_domain_shift(&cpu_f16_vae, &frames).unwrap_err().to_string().contains("F32"));
 
-    for bad_t in [
-        Tensor::zeros([1, 3, 10, 10]),
-        Tensor::zeros([1, 4, 16, 16]),
-        Tensor::zeros([0, 3, 16, 16]),
-        Tensor::zeros([3, 16, 16]),
-        Tensor::from_vec(vec![128u8; 3 * 16 * 16], [1, 3, 16, 16]).unwrap(),
-    ] {
-        assert!(evaluate_vae_domain_shift(&vae, &bad_t).is_err());
-    }
-    for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25, 1.25] {
+    assert_all_err(
+        [
+            Tensor::zeros([1, 3, 10, 10]),
+            Tensor::zeros([1, 4, 16, 16]),
+            Tensor::zeros([0, 3, 16, 16]),
+            Tensor::zeros([3, 16, 16]),
+            Tensor::from_vec(vec![128u8; 3 * 16 * 16], [1, 3, 16, 16]).unwrap(),
+        ],
+        |t| evaluate_vae_domain_shift(&vae, &t),
+    );
+    assert_all_err([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25, 1.25], |v| {
         let mut bad_v = f32s(&frames);
-        bad_v[0] = bad_val;
-        assert!(evaluate_vae_domain_shift(&vae, &Tensor::from_vec(bad_v, [3, 3, 16, 16]).unwrap()).is_err());
-    }
+        bad_v[0] = v;
+        evaluate_vae_domain_shift(&vae, &Tensor::from_vec(bad_v, [3, 3, 16, 16]).unwrap())
+    });
 }
 
 #[test]

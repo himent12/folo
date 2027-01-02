@@ -10,6 +10,8 @@ use folo_world::{BatchedRolloutEngine, RolloutEngine, WorldModel};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::builders::row;
+
 pub fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
 }
@@ -246,6 +248,42 @@ pub fn zero_init_expected_velocity(x_t: &Tensor, ctx: &Tensor, t: &Tensor, tau: 
         .unwrap()
 }
 
+/// Assert that forking `eng`, stepping through `actions`, restoring the fork, and re-stepping
+/// yields bit-identical frames, raw latents, and recurrent memory (when present).
+#[track_caller]
+pub fn assert_fork_restore_exact<W: WorldModel>(
+    eng: &mut RolloutEngine<W>,
+    actions: &[Action],
+) -> Vec<folo_world::RolloutStep> {
+    let snap = eng.fork_state();
+    let first: Vec<_> = actions.iter().map(|a| eng.step(a).unwrap()).collect();
+    let mem_first = eng.state().memory.as_ref().map(bits);
+    eng.restore_state(snap).unwrap();
+    let second: Vec<_> = actions.iter().map(|a| eng.step(a).unwrap()).collect();
+    let mem_second = eng.state().memory.as_ref().map(bits);
+    for (i, (a, b)) in first.iter().zip(&second).enumerate() {
+        assert_eq!(
+            (bits(&a.frame), bits(&a.raw_latent)),
+            (bits(&b.frame), bits(&b.raw_latent)),
+            "fork/restore step {i}"
+        );
+    }
+    assert_eq!(mem_first, mem_second, "fork/restore memory");
+    first
+}
+
+/// Assert that every item in `items` produces `Err` under `check`.
+#[track_caller]
+pub fn assert_all_err<T: Debug, U, E>(
+    items: impl IntoIterator<Item = T>,
+    mut check: impl FnMut(T) -> std::result::Result<U, E>,
+) {
+    for item in items {
+        let dbg = format!("{item:?}");
+        assert!(check(item).is_err(), "expected error for {dbg}");
+    }
+}
+
 #[track_caller]
 pub fn assert_batched_vs_singles<W: WorldModel>(
     batched: &mut BatchedRolloutEngine<W>,
@@ -261,11 +299,11 @@ pub fn assert_batched_vs_singles<W: WorldModel>(
         for (bi, (eng, act)) in singles.iter_mut().zip(acts.iter()).enumerate() {
             let ss = eng.step(act).unwrap();
             let tag = format!("{label} t={t} b={bi}");
-            assert_close(&bs.frames.as_ref().unwrap().narrow(0, bi, 1).unwrap(), &ss.frame, tol, tol, &tag);
-            assert_close(&bs.raw_latents.narrow(0, bi, 1).unwrap(), &ss.raw_latent, tol, tol, &tag);
+            assert_close(&row(bs.frames.as_ref().unwrap(), bi), &ss.frame, tol, tol, &tag);
+            assert_close(&row(&bs.raw_latents, bi), &ss.raw_latent, tol, tol, &tag);
             if let Some(ref brew) = brew {
                 assert_close(
-                    &bs.reward_tensor.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
+                    &row(bs.reward_tensor.as_ref().unwrap(), bi),
                     ss.reward_tensor.as_ref().unwrap(),
                     tol,
                     tol,
@@ -273,7 +311,7 @@ pub fn assert_batched_vs_singles<W: WorldModel>(
                 );
                 assert_abs_lt(brew[bi], ss.reward().unwrap().unwrap(), tol, &format!("{tag} rew_decoded"));
                 assert_close(
-                    &bs.done_logits.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
+                    &row(bs.done_logits.as_ref().unwrap(), bi),
                     ss.done_logits.as_ref().unwrap(),
                     tol,
                     tol,

@@ -5,7 +5,6 @@ use folo_data::world::{EnvConfig, create_env};
 use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer};
 use super::batched::{BatchedCorePool, EnvBatchAccum, evaluate_env_counterfactuals, evaluate_env_episodes};
 use super::{WorldEvalConfig, WorldEvalResult};
-use crate::config::WorldActionConfig;
 use crate::error::Result;
 use crate::model::WorldModel;
 use crate::rollout::RolloutEngine;
@@ -19,12 +18,7 @@ pub(super) fn evaluate_env<W: WorldModel>(
     cfg.validate()?;
     env_cfg.validate()?;
     let probe_env = create_env(env_name, env_cfg.clone())?;
-    let env_act = WorldActionConfig::from_action_space(&probe_env.action_space())?;
-    invalid_if!(
-        env_act != engine.model().config().action,
-        "evaluate_env: environment `{env_name}` action config {env_act:?} does not match model {:?}",
-        engine.model().config().action
-    );
+    engine.model().config().action.check_matches_space(&probe_env.action_space(), "evaluate_env")?;
     drop(probe_env);
 
     let mut acc = HorizonAccum::new(cfg.horizon);

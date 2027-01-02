@@ -43,7 +43,7 @@ fn dit_frontier_config_serde_backward_compat_and_validation() {
     for k in ["diff_attn", "mhc_streams", "loop_steps"] {
         assert!(!json.contains(k), "default JSON leaked {k}: {json}");
     }
-    assert_eq!(serde_json::from_str::<DiTWorldConfig>(&json).unwrap(), base);
+    assert_serde_roundtrip(&base);
 
     let frontier = base.clone().with_diff_attn(true).with_mhc_streams(4).with_loop_steps(3);
     frontier.validate().unwrap();
@@ -51,7 +51,7 @@ fn dit_frontier_config_serde_backward_compat_and_validation() {
     for needle in ["\"diff_attn\":true", "\"mhc_streams\":4", "\"loop_steps\":3"] {
         assert!(fjson.contains(needle));
     }
-    assert_eq!(serde_json::from_str::<DiTWorldConfig>(&fjson).unwrap(), frontier);
+    assert_serde_roundtrip(&frontier);
     assert!(
         !base.same_architecture(&base.clone().with_diff_attn(true))
             && !base.same_architecture(&base.clone().with_mhc_streams(2))
@@ -63,16 +63,17 @@ fn dit_frontier_config_serde_backward_compat_and_validation() {
     let bad_zero_rt: DiTWorldConfig = serde_json::from_str(&bad_zero_json).unwrap();
     assert!(bad_zero_rt.loop_steps == 0 && bad_zero_rt.validate().is_err());
 
-    for bad in [
-        base.clone().with_mhc_streams(1),
-        base.clone().with_mhc_streams(9),
-        base.clone().with_loop_steps(0),
-        base.clone().with_loop_steps(9),
-        tiny_dit_cfg(16, 2, 4).with_dims(16, 2, 4).with_diff_attn(true),
-        tiny_dit_cfg(16, 2, 4).with_dims(24, 2, 2).with_diff_attn(true),
-    ] {
-        assert!(bad.validate().is_err(), "expected validation error for {bad:?}");
-    }
+    assert_all_err(
+        [
+            base.clone().with_mhc_streams(1),
+            base.clone().with_mhc_streams(9),
+            base.clone().with_loop_steps(0),
+            base.clone().with_loop_steps(9),
+            tiny_dit_cfg(16, 2, 4).with_dims(16, 2, 4).with_diff_attn(true),
+            tiny_dit_cfg(16, 2, 4).with_dims(24, 2, 2).with_diff_attn(true),
+        ],
+        |c| c.validate(),
+    );
     for ok in [
         tiny_dit_cfg(16, 2, 4).with_dims(32, 2, 4).with_diff_attn(true),
         base.clone().with_mhc_streams(2),
@@ -83,9 +84,8 @@ fn dit_frontier_config_serde_backward_compat_and_validation() {
         ok.validate().unwrap();
     }
 
-    let m_default = DiTWorldModel::new(tiny_dit_cfg(16, 2, 4), &mut Rng::seed(1)).unwrap();
     assert!(
-        !m_default
+        !dit_raw(tiny_dit_cfg(16, 2, 4), 1)
             .named_parameters()
             .into_iter()
             .any(|(n, _)| n.contains("loop_mod") || n.contains("mhc_") || n.contains("lambda_"))
@@ -110,15 +110,12 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
                 .with_reward_done(true),
         ),
     ];
-    let (x_t, ctx) = (
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-    );
+    let (x_t, ctx) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
     let (t, tau, act) = (t_f32(&[0.25, 0.8], [2]), t_f32(&[0.0, 0.2], [2]), t_u32(&[1, 3, 2, 4], [2, 2]));
     let want_v = zero_init_expected_velocity(&x_t, &ctx, &t, &tau);
 
     for (label, cfg) in &cases {
-        let model = DiTWorldModel::new(cfg.clone(), &mut Rng::seed(7)).unwrap();
+        let model = dit_raw(cfg.clone(), 7);
         let _ng = no_grad();
         assert_close(
             &model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap().velocity,
@@ -146,7 +143,7 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
     });
 
     let cfg = cases[3].1.clone();
-    let model = DiTWorldModel::new(cfg.clone(), &mut Rng::seed(15)).unwrap();
+    let model = dit_raw(cfg.clone(), 15);
     perturb_layers(
         &model,
         101,
@@ -189,10 +186,7 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
     musgd.step(&acc).unwrap();
     assert_eq!(musgd.step_count(), 1);
     for (name, p) in model.named_parameters() {
-        assert!(
-            p.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()),
-            "non-finite param `{name}` after MuSgd"
-        );
+        assert_all_finite(&p, &format!("after MuSgd `{name}`"));
     }
 
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -259,23 +253,23 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
         .with_loop_steps(2)
         .with_memory_channels(8)
         .with_reward_done(true);
-    let mut model = DiTWorldModel::new(cfg, &mut Rng::seed(44)).unwrap();
+    let mut model = dit_raw(cfg, 44);
     perturb_layers(
         &model,
         45,
         0.15,
         &["adaln.proj.", "final_film.proj.", "final_proj.", "loop_mod.proj.", "dyn.alpha_", "fuse_out."],
     );
-    let (x_t, ctx) = (
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).requires_grad_(),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
+    let (x_raw, ctx) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
+    let (x_t, t, tau, act) = (
+        x_raw.requires_grad_(),
+        t_f32(&[0.3, 0.7], [2]),
+        t_f32(&[0.0, 0.1], [2]),
+        t_u32(&[0, 1, 2, 3], [2, 2]),
     );
-    let (t, tau, act) = (t_f32(&[0.3, 0.7], [2]), t_f32(&[0.0, 0.1], [2]), t_u32(&[0, 1, 2, 3], [2, 2]));
-
     let y_plain = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
     let g_plain = all_head_loss(&y_plain).backward().unwrap();
     assert_all_grads_finite(&model, &g_plain, Some(0.0), "frontier plain");
-
     model.set_grad_checkpoint(true);
     let y_ckpt = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
     let g_ckpt = all_head_loss(&y_ckpt).backward().unwrap();
@@ -292,11 +286,7 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
         55,
     );
     let obj = flow_without_cfg_dropout(0.0);
-    let (x1, c_train, a_train) = (
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-        t_u32(&[0, 1, 2, 3], [2, 2]),
-    );
+    let ((x1, c_train), a_train) = (rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng), t_u32(&[0, 1, 2, 3], [2, 2]));
     let losses = run_adamw_steps(&train_model, 8, 3e-3, 1e-4, None, |_| {
         let fl =
             obj.compute_loss(&train_model, &x1, &c_train, &a_train, None, None, &mut Rng::seed(77)).unwrap();

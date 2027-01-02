@@ -8,12 +8,13 @@ use folo_data::world::{Action, ActionSpace};
 use folo_nn::Module;
 use folo_world::{
     BatchedRolloutEngine, DiTScale, DiTWorldConfig, DiTWorldModel, FlowObjective, FlowObjectiveConfig,
-    FlowWorldModel, LatentFlowWorldModel, RolloutEngine, SampleConfig, VelocityOutput, WorldActionConfig,
-    WorldEvalConfig, WorldModel, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig,
-    WorldValueHeadConfig,
+    FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, RolloutState, SampleConfig,
+    VelocityOutput, WorldActionConfig, WorldEvalConfig, WorldModel, WorldModelConfig, WorldScale, WorldVae,
+    WorldVaeConfig, WorldValueHead, WorldValueHeadConfig,
 };
 
 use super::asserts::f32s;
+use super::gpu::prep_gpu;
 
 pub fn t_f32(vals: &[f32], shape: impl Into<Shape>) -> Tensor {
     Tensor::from_slice(vals, shape).unwrap()
@@ -91,12 +92,9 @@ pub fn copy_module_tensors(dst: &impl Module, src: &impl Module) {
     }
 }
 
-fn finish_clone<M: Module>(mut dst: M, src: &M, dev: Device) -> M {
+fn finish_clone<M: Module>(dst: M, src: &M, dev: Device) -> M {
     copy_module_tensors(&dst, src);
-    if !dev.is_cpu() {
-        dst.to_device(dev).unwrap();
-    }
-    dst
+    prep_gpu(dst, dev, DType::F32, false)
 }
 
 pub fn clone_flow_model(src: &FlowWorldModel, dev: Device) -> FlowWorldModel {
@@ -107,15 +105,12 @@ pub fn clone_dit_model(src: &DiTWorldModel, dev: Device) -> DiTWorldModel {
 }
 
 pub fn clone_latent_model(src: &LatentFlowWorldModel, dev: Device) -> LatentFlowWorldModel {
-    let mut dst = LatentFlowWorldModel::new(
+    let dst = LatentFlowWorldModel::new(
         clone_flow_model(src.flow(), Device::Cpu),
         src.vae().clone_weights().unwrap(),
     )
     .unwrap();
-    if !dev.is_cpu() {
-        dst.to_device(dev).unwrap();
-    }
-    dst
+    prep_gpu(dst, dev, DType::F32, false)
 }
 
 pub fn perturb_layers(model: &impl Module, seed: u64, std: f32, patterns: &[&str]) {
@@ -209,28 +204,19 @@ pub fn test_eval_cfg(
 }
 
 pub fn make_flow(cfg: WorldModelConfig, seed: u64, dev: Device) -> FlowWorldModel {
-    let mut m = flow_raw(cfg, seed);
+    let m = flow_raw(cfg, seed);
     randomize_zero_init_layers(&m, seed ^ 0xA5A5, 0.15);
-    if !dev.is_cpu() {
-        m.to_device(dev).unwrap();
-    }
-    m.eval();
-    m
+    prep_gpu(m, dev, DType::F32, true)
 }
 
 pub fn make_latent(fcfg: WorldModelConfig, seed: u64, dev: Device) -> LatentFlowWorldModel {
-    let mut m =
+    let m =
         LatentFlowWorldModel::new(make_flow(fcfg, seed, Device::Cpu), tiny_vae(4, 4, seed ^ 0x5A5A)).unwrap();
-    if !dev.is_cpu() {
-        m.to_device(dev).unwrap();
-    }
-    m.eval();
-    m
+    prep_gpu(m, dev, DType::F32, true)
 }
 
 pub fn flow_without_cfg_dropout(context_noise_prob: f32) -> FlowObjective {
-    FlowObjective::new(FlowObjectiveConfig { context_noise_prob, cfg_drop_prob: 0.0, ..Default::default() })
-        .unwrap()
+    flow_obj(FlowObjectiveConfig { context_noise_prob, cfg_drop_prob: 0.0, ..Default::default() })
 }
 
 pub fn sq_mean_sum(tensors: &[&Tensor]) -> Tensor {
@@ -306,10 +292,79 @@ pub fn step_world_velocity(
     rewards: Option<Vec<f32>>,
     done_logits: Option<Vec<f32>>,
 ) -> folo_world::Result<VelocityOutput> {
+    let dev = x_t.device();
+    let mv = |t: Tensor| if dev.is_cpu() { Ok(t) } else { t.to_device(dev) };
     Ok(VelocityOutput {
-        velocity: Tensor::from_vec(next_frames, [b, c, h, w])?.sub(x_t)?,
-        reward: rewards.map(|r| Tensor::from_vec(r, [b, 1])).transpose()?,
-        done_logits: done_logits.map(|d| Tensor::from_vec(d, [b, 2])).transpose()?,
+        velocity: mv(Tensor::from_vec(next_frames, [b, c, h, w])?)?.sub(x_t)?,
+        reward: rewards.map(|r| mv(Tensor::from_vec(r, [b, 1])?)).transpose()?,
+        done_logits: done_logits.map(|d| mv(Tensor::from_vec(d, [b, 2])?)).transpose()?,
         memory_out: None,
     })
+}
+
+/// Build an Euler [`SampleConfig`] with `steps` denoising steps.
+pub fn euler(steps: usize) -> SampleConfig {
+    SampleConfig::new(OdeSolver::Euler, steps)
+}
+
+/// Construct a tiny [`DiTWorldConfig`] with continuous actions of dimension `dim`.
+pub fn tiny_dit_cont_cfg(size: u32, ctx_len: usize, dim: usize) -> DiTWorldConfig {
+    DiTWorldConfig::from_scale(
+        DiTScale::TinyTest,
+        [size, size],
+        ctx_len,
+        WorldActionConfig::Continuous { dim },
+    )
+}
+
+/// Sample a random `(x, ctx)` pair `[b, c, h, w]` and `[b, c * ctx_len, h, w]` with standard deviation `std`.
+pub fn rand_x_ctx(
+    b: usize,
+    c: usize,
+    ctx_len: usize,
+    h: usize,
+    w: usize,
+    std: f32,
+    rng: &mut Rng,
+) -> (Tensor, Tensor) {
+    (Tensor::randn([b, c, h, w], 0.0, std, rng), Tensor::randn([b, c * ctx_len, h, w], 0.0, std, rng))
+}
+
+/// Extract batch row `idx` as a `[1, ..]` slice.
+pub fn row(t: &Tensor, idx: usize) -> Tensor {
+    t.narrow(0, idx, 1).unwrap()
+}
+
+/// Construct a [`WorldValueHead`], optionally perturbing `out.` weights and switching to eval mode.
+pub fn make_value_head(cfg: WorldValueHeadConfig, seed: u64, out_std: f32, eval: bool) -> WorldValueHead {
+    let head = WorldValueHead::new(cfg, &mut Rng::seed(seed)).unwrap();
+    if out_std > 0.0 {
+        perturb_layers(&head, seed ^ 0xBEEF, out_std, &["out."]);
+    }
+    if eval {
+        head.eval();
+    }
+    head
+}
+
+/// Build a [`FlowObjectiveConfig`] with context noise and CFG dropout disabled, optionally zeroing L1/edge losses.
+pub fn flow_clean(mse_only: bool) -> FlowObjectiveConfig {
+    let mut c = FlowObjectiveConfig { context_noise_prob: 0.0, cfg_drop_prob: 0.0, ..Default::default() };
+    if mse_only {
+        (c.l1_loss_weight, c.edge_loss_weight) = (0.0, 0.0);
+    }
+    c
+}
+
+/// Construct a validated [`FlowObjective`] from `cfg`.
+pub fn flow_obj(cfg: FlowObjectiveConfig) -> FlowObjective {
+    FlowObjective::new(cfg).unwrap()
+}
+
+/// Build a [`RolloutState`] initialized with a zero context tensor of shape `[1, C_z * L, size, size]`.
+pub fn zero_rollout_state_for<W: WorldModel>(model: W, size: usize, seed: u64) -> RolloutState {
+    let ch = model.config().context_channels();
+    let mut eng = rollout_e(model, euler(1), seed);
+    eng.reset_tensor(Tensor::zeros([1, ch, size, size]), Some(seed)).unwrap();
+    eng.fork_state()
 }

@@ -27,8 +27,8 @@ use crate::codec::{
 };
 use crate::error::Result;
 use crate::train::{
-    backward_and_step, build_wsd_schedule, init_adamw, is_better_fitness, is_stop_requested,
-    prepare_train_model, should_run_eval, shuffle_slice,
+    backward_and_step, build_wsd_schedule, ensure_weights_dir, init_adamw, init_model_ema, is_better_fitness,
+    is_stop_requested, prepare_train_model, should_run_eval, shuffle_slice,
 };
 
 /// Lower clamp on calibrated `latent_scale = 1.0 / std(mu)`.
@@ -185,13 +185,9 @@ impl WorldVaeTrainer {
         let mut model = WorldVae::new(cfg.vae.clone(), &mut init_rng)?;
         prepare_train_model(&mut model, cfg.device)?;
 
-        let ema = cfg
-            .use_ema
-            .then(|| {
-                let shadow = model.clone_structure(cfg.seed.wrapping_add(1))?;
-                Ok::<_, crate::error::WorldError>(ModelEma::with_power(shadow, &model, cfg.ema_power)?)
-            })
-            .transpose()?;
+        let ema = init_model_ema(cfg.use_ema, cfg.ema_power, &model, || {
+            model.clone_structure(cfg.seed.wrapping_add(1))
+        })?;
 
         let optimizer = init_adamw(&model, cfg.lr0, cfg.weight_decay)?;
         let schedule = build_wsd_schedule(
@@ -395,9 +391,7 @@ impl WorldVaeTrainer {
 
     /// Run `cfg.epochs` epochs of VAE training and return [`WorldVaeTrainSummary`].
     pub fn train(&mut self) -> Result<WorldVaeTrainSummary> {
-        if let Some(ref dir) = self.cfg.save_dir {
-            std::fs::create_dir_all(dir.join("weights"))?;
-        }
+        ensure_weights_dir(&self.cfg.save_dir)?;
 
         let (mut initial_loss, mut initial_psnr) = (None, None);
         let (mut final_loss, mut final_psnr) = (0.0f32, 0.0f32);
@@ -455,8 +449,7 @@ impl WorldVaeTrainer {
             let should_eval =
                 should_run_eval(self.val_ds.is_some(), self.cfg.eval_every, epochs_done, self.cfg.epochs);
             let val_psnr = if should_eval {
-                let vds = self.val_ds.as_ref().expect("checked").clone();
-                let p = self.evaluate(&vds)?;
+                let p = self.evaluate(self.val_ds.as_ref().expect("checked"))?;
                 p.is_finite().then_some(p)
             } else {
                 None
@@ -558,22 +551,19 @@ impl WorldVaeTrainer {
         let earlier_best = if let Some(ref dir) = self.cfg.save_dir
             && best_epoch.is_some()
             && best_epoch != Some(epochs_done)
+            && let best_path = dir.join("weights").join("vae_best.folo")
+            && best_path.is_file()
         {
-            let best_path = dir.join("weights").join("vae_best.folo");
-            if best_path.is_file() {
-                let (mut best_vae, _) = load_world_vae(&best_path)?;
-                if !self.cfg.device.is_cpu() {
-                    best_vae.to_device(self.cfg.device)?;
-                }
-                best_vae.eval();
-                let est = self.estimate_latent_scale(&best_vae, true)?;
-                if matches!(est, ScaleEstimate::Stopped) {
-                    return Ok((existing_scale, true));
-                }
-                Some((best_path, best_vae, est))
-            } else {
-                None
+            let (mut best_vae, _) = load_world_vae(&best_path)?;
+            if !self.cfg.device.is_cpu() {
+                best_vae.to_device(self.cfg.device)?;
             }
+            best_vae.eval();
+            let est = self.estimate_latent_scale(&best_vae, true)?;
+            if matches!(est, ScaleEstimate::Stopped) {
+                return Ok((existing_scale, true));
+            }
+            Some((best_path, best_vae, est))
         } else {
             None
         };

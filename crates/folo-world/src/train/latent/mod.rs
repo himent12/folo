@@ -121,23 +121,24 @@ pub(super) fn validate_latent_cache_compat(
     cache: &LatentEpisodeCache,
     need_flipped: bool,
 ) -> Result<()> {
-    invalid_if!(cache.is_empty(), "LatentEpisodeCache has zero episodes");
-    invalid_if!(
-        cache.image_size() != model_cfg.image_size,
-        "LatentEpisodeCache image_size != model.image_size"
-    );
-    invalid_if!(
-        cache.latent_channels() != vae.latent_channels(),
-        "LatentEpisodeCache latent_channels != WorldVae latent_channels"
-    );
-    invalid_if!(
-        cache.downsample() != vae.spatial_downsample(),
-        "LatentEpisodeCache downsample != WorldVae downsample"
-    );
-    invalid_if!(
-        cache.latent_scale().to_bits() != vae.config().latent_scale.to_bits(),
-        "LatentEpisodeCache latent_scale != WorldVae latent_scale"
-    );
+    for (bad, msg) in [
+        (cache.is_empty(), "LatentEpisodeCache has zero episodes"),
+        (cache.image_size() != model_cfg.image_size, "LatentEpisodeCache image_size != model.image_size"),
+        (
+            cache.latent_channels() != vae.latent_channels(),
+            "LatentEpisodeCache latent_channels != WorldVae latent_channels",
+        ),
+        (
+            cache.downsample() != vae.spatial_downsample(),
+            "LatentEpisodeCache downsample != WorldVae downsample",
+        ),
+        (
+            cache.latent_scale().to_bits() != vae.config().latent_scale.to_bits(),
+            "LatentEpisodeCache latent_scale != WorldVae latent_scale",
+        ),
+    ] {
+        invalid_if!(bad, "{msg}");
+    }
     invalid_if!(
         cache.vae_fingerprint() != vae_fingerprint(vae)?,
         "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
@@ -153,15 +154,12 @@ pub(super) fn validate_latent_cache_compat(
 mod tests {
     use super::*;
     use crate::codec::tensor_to_cpu_f32;
+    use crate::test_util::test_devices;
     use crate::vae::WorldVaeConfig;
-    use folo_core::{DType, Device, rng::Rng};
+    use folo_core::{DType, rng::Rng};
 
     #[test]
     fn fingerprint_covers_every_value_in_order_on_every_device() {
-        let gpu = folo_gpu::GpuContext::shared()
-            .ok()
-            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            .and_then(|_| folo_gpu::init().ok());
         let cfg = WorldVaeConfig::new(4, 4).with_base_channels(8);
         for dtype in [DType::F32, DType::F16] {
             let mut vae = WorldVae::new(cfg.clone(), &mut Rng::seed(3)).unwrap();
@@ -183,7 +181,7 @@ mod tests {
             let want = stream.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
                 (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
             });
-            for dev in std::iter::once(Device::Cpu).chain(gpu) {
+            for dev in test_devices() {
                 vae.to_device(dev).unwrap();
                 assert_eq!(vae_fingerprint(&vae).unwrap(), want, "{dtype} {dev:?}");
             }

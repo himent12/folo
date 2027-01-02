@@ -2,9 +2,9 @@
 //! depth-1 F16), and real F16 AMP `grad_checkpoint` parity tests for [`DiTWorldModel`].
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, with_autocast};
+use folo_core::{DType, with_autocast};
 use folo_data::world::Action;
-use folo_world::{OdeSolver, SampleConfig, WorldModel};
+use folo_world::WorldModel;
 
 use crate::common::*;
 
@@ -15,10 +15,8 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
     let cfg = tiny_dit_cfg(16, 2, 5).with_patch_size(2).with_reward_done(true).with_memory_channels(8);
     let cpu_model = dit_raw(cfg, 12);
     randomize_zero_init_layers(&cpu_model, 73, 0.1);
-    let gpu_model = clone_dit_model(&cpu_model, dev);
-    let gbm = clone_dit_model(&cpu_model, dev);
+    let (gpu_model, gbm) = (clone_dit_model(&cpu_model, dev), clone_dit_model(&cpu_model, dev));
 
-    // 1. Forward & backward parity on GPU vs CPU (velocity, reward, done, recurrent memory).
     assert_gpu_world_model_parity(
         &cpu_model,
         &gpu_model,
@@ -30,19 +28,15 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         8e-3,
         &mut rng,
     );
-
-    // 2. RolloutEngine GPU-vs-CPU parity & ForwardPlans replay.
     let _ = assert_rollout_gpu_parity(cpu_model, gpu_model, 16, 555, &mut rng);
 
-    // 3. BatchedRolloutEngine ForwardPlans replay on GPU.
-    let mut be = batched_e(gbm, SampleConfig::new(OdeSolver::Euler, 2), 2, 77);
+    let mut be = batched_e(gbm, euler(2), 2, 77);
     be.reset_broadcast(&synth_images(16, &[5, 6]), &[Action::Discrete(0)], Some(77)).unwrap();
-    for _ in 0..3 {
+    (0..3).for_each(|_| {
         be.step_batch(&disc_acts(&[1, 4])).unwrap();
-    }
+    });
     assert!(be.plan_replays() >= 1, "refusal={:?}", be.plan_refusal());
 
-    // 4. Depth-1 F16 rollout replay + GPU AMP grad_checkpoint parity.
     let Some(_) = gpu_f16() else { return };
     let cfg_d1 = tiny_dit_cfg(16, 2, 4)
         .with_patch_size(2)
@@ -53,7 +47,7 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
     randomize_zero_init_layers(&gf16, 82, 0.08);
     assert_rollout_plan_replays(
         prep_gpu(gf16, dev, DType::F16, false),
-        SampleConfig::new(OdeSolver::Euler, 2),
+        euler(2),
         &synth_images(16, &[1, 2]),
         &[0, 1, 2],
         83,
@@ -65,9 +59,10 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
     randomize_zero_init_layers(&gamp, 85, 0.08);
     gamp = prep_gpu(gamp, dev, DType::F32, false);
     let obj = flow_without_cfg_dropout(0.0);
+    let (xa_c, ca_c) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
     let (xa, ca, aa, ra, da, t_g, tau_g) = (
-        to_dev(&Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng), dev),
-        to_dev(&Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng), dev),
+        to_dev(&xa_c, dev),
+        to_dev(&ca_c, dev),
         to_dev(&t_u32(&[0, 1, 2, 3], [2, 2]), dev),
         to_dev(&t_f32(&[0.5, -0.5], [2]), dev),
         to_dev(&t_u8(&[0, 1], [2]), dev),

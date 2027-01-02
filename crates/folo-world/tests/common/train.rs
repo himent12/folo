@@ -220,6 +220,18 @@ pub fn verify_legacy_ckpt_compat(
     (want_bits, fl, fe)
 }
 
+/// Build a [`WorldTrainer`], run `train()`, assert finite final loss, and return its model's `state_bits`.
+#[track_caller]
+pub fn train_state_bits(
+    cfg: WorldTrainConfig,
+    ds: Arc<InMemoryWorldDataset>,
+    vae: Option<&WorldVae>,
+) -> StateBits {
+    let mut tr = make_world_trainer(cfg, ds, vae);
+    assert!(tr.train().unwrap().final_train_loss.total.is_finite());
+    state_bits(tr.model())
+}
+
 #[track_caller]
 pub fn assert_trainer_smoke(cfg: WorldTrainConfig, ds: Arc<InMemoryWorldDataset>, vae: Option<&WorldVae>) {
     let mut tr = make_world_trainer(cfg, ds, vae);
