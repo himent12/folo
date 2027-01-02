@@ -1,7 +1,9 @@
 mod common;
 
 use common::world::{synth_frame, train_splits, write_discrete_world_manifest, write_fep_ep, write_loose_ep};
-use common::{fep_header, unpack_tar, world_manifest, write, write_png};
+use common::{
+    assert_err_contains, fep_header, fnv1a, try_symlink_file, unpack_tar, world_manifest, write, write_png,
+};
 use folo_data::world::{
     DoneFlag, EpisodeWrite, FepShard, FepWriter, FrameCodec, WORLD_MANIFEST_FILE, WorldCheckKind,
     WorldCheckOptions, WorldDataset, WorldSplits, WorldStorage, check_world, encode_frame, open_world,
@@ -208,25 +210,14 @@ fn loose_frame_bytes_follow_changes_through_another_hard_link() {
 
 #[test]
 fn loose_frame_links_use_target_sizes_and_ignore_dangling_links() {
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink as symlink_file;
-    #[cfg(windows)]
-    use std::os::windows::fs::symlink_file;
-
     let root = TestDir::new("world-frame-links");
     let ep = root.join("episode");
     let frames = ep.join("frames");
     write_png(&ep.join("target.png"), 16, 16, [1, 2, 3]);
-    std::fs::create_dir_all(&frames).unwrap();
-    let target = std::path::Path::new("..").join("target.png");
-    if let Err(err) = symlink_file(target, frames.join("2.png")) {
-        #[cfg(windows)]
-        if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32) {
-            return;
-        }
-        panic!("failed to create a frame symlink: {err}");
+    if !try_symlink_file("../target.png", &frames.join("2.png")) {
+        return;
     }
-    symlink_file("missing.png", frames.join("0.png")).unwrap();
+    assert!(try_symlink_file("missing.png", &frames.join("0.png")));
     write_png(&frames.join("1.png"), 16, 16, [4, 5, 6]);
     write(&ep.join("steps.jsonl"), r#"{"action":0}"#);
     write_discrete_world_manifest(
@@ -335,10 +326,7 @@ fn a_large_shard_has_the_byte_by_byte_digest_and_loads_exactly() {
 
     let mut bytes = std::fs::read(&path).unwrap();
     assert!(bytes.len() > 16 << 20);
-    let digest = bytes[64..]
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    assert_eq!(header.payload_hash, digest);
+    assert_eq!(header.payload_hash, fnv1a(&bytes[64..]));
     let shard = FepShard::open(&path).unwrap();
     shard.verify_digest().unwrap();
     for (i, want) in frames.iter().enumerate() {
@@ -370,8 +358,7 @@ fn bad_frames_are_reported_in_order_although_frames_are_decoded_in_parallel() {
     let out = TestDir::new("world-bad-frames-out");
     for codec in [FrameCodec::RawRgb24, FrameCodec::Jpeg] {
         let to = out.join(format!("{codec:?}"));
-        let err = pack_frames_to_fep(root.path(), &to, codec, 90, None).unwrap_err().to_string();
-        assert!(err.contains("000007.png"), "{err}");
+        assert_err_contains(pack_frames_to_fep(root.path(), &to, codec, 90, None), "000007.png");
     }
     let report = check_world(root.path(), &WorldCheckOptions::default()).unwrap();
     let found: Vec<String> = report

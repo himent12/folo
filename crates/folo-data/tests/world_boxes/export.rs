@@ -71,7 +71,7 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     assert!(exp(lw.path(), "test", d_et.path(), 1).is_err());
     common::write(&d_et.path().join("images/train/README.txt"), "x");
     assert!(exp(lw.path(), "test", d_et.path(), 1).is_err());
-    common::save_img(&Image::new(16, 16, [80; 3]), &d_et.path().join("images/train/a.png"), ImageFormat::Png);
+    common::write_png(&d_et.path().join("images/train/a.png"), 16, 16, [80; 3]);
     assert_eq!(exp(lw.path(), "test", d_et.path(), 1).unwrap(), 2);
 
     // Lockfile enforcement & multi-thread race.
@@ -83,16 +83,17 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     assert_err_contains(exp(lw.path(), "val", d_lk.path(), 1), ".folo-export.lock");
     assert!(lock.exists());
     std::fs::remove_file(&lock).unwrap();
-    let bar = Arc::new(std::sync::Barrier::new(2));
-    let spawn = |split: &'static str, b: Arc<std::sync::Barrier>| {
-        let (src, dst) = (lw.path().to_path_buf(), d_lk.path().to_path_buf());
-        std::thread::spawn(move || {
-            b.wait();
-            export_world_split_to_yolo(&src, split, &dst, 1)
-        })
-    };
-    let (h1, h2) = (spawn("val", bar.clone()), spawn("test", bar));
-    let (r1, r2) = (h1.join().unwrap(), h2.join().unwrap());
+    let (bar, src, dst) = (&std::sync::Barrier::new(2), lw.path(), d_lk.path());
+    let (r1, r2) = std::thread::scope(|s| {
+        let run = |sp| {
+            s.spawn(move || {
+                bar.wait();
+                exp(src, sp, dst, 1)
+            })
+        };
+        let (h1, h2) = (run("val"), run("test"));
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
     assert!((r1.is_ok() || r2.is_ok()) && !lock.exists());
     common::assert_check_clean(d_lk.path());
 

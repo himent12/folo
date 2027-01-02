@@ -1,5 +1,6 @@
 //! `folo_data::augment::randaugment`: every operation against its definition, and the drawing of operations.
 
+use super::common::{assert_err_contains, fnv1a, sample, xy_img};
 use folo_data::augment::BoxFilter;
 use folo_data::augment::randaugment::RandAugmentOp::{self, *};
 use folo_data::augment::randaugment::{
@@ -17,13 +18,6 @@ fn picture(w: u32, h: u32) -> Image {
     Image { width: w, height: h, data: (0..w * h * 3).map(at).collect() }
 }
 
-/// Colours that change slowly, so that interpolating twice hardly blurs them.
-fn smooth(w: u32, h: u32) -> Image {
-    let data =
-        (0..h).flat_map(|y| (0..w).flat_map(move |x| [40 + 2 * x, 50 + 3 * y, 60 + x + y])).map(|v| v as u8);
-    Image { width: w, height: h, data: data.collect() }
-}
-
 fn step(op: RandAugmentOp, magnitude: u32, negative: bool) -> RandAugmentStep {
     RandAugmentStep { op, magnitude, negative, center: [0.5, 0.5] }
 }
@@ -38,16 +32,12 @@ fn has_direction(op: RandAugmentOp) -> bool {
     !matches!(op, Identity | AutoContrast | Equalize | Solarize | Posterize | Cutout)
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-}
-
 /// FNV-1a digests of what Pillow 13.0.0 makes of `picture(48, 36)` with `ImageOps`, `ImageEnhance` and, for the
 /// translations, `Image.transform`, called with the strengths of torchvision's `RandAugment`.
 #[test]
 fn the_bytes_are_those_of_pillow() {
     let image = picture(48, 36);
-    assert_eq!(fnv(&image.data), 0xa140_916b_a09d_2a13);
+    assert_eq!(fnv1a(&image.data), 0xa140_916b_a09d_2a13);
     let cases: &[(RandAugmentOp, u32, bool, u64)] = &[
         (AutoContrast, 9, false, 0xb506a07e093edffe),
         (Equalize, 9, false, 0x305a814019231507),
@@ -83,7 +73,7 @@ fn the_bytes_are_those_of_pillow() {
     ];
     let wrong: Vec<_> = cases
         .iter()
-        .filter(|&&(op, m, negative, want)| fnv(&applied(&image, op, m, negative).data) != want)
+        .filter(|&&(op, m, negative, want)| fnv1a(&applied(&image, op, m, negative).data) != want)
         .collect();
     assert!(wrong.is_empty(), "{wrong:x?}");
 }
@@ -183,7 +173,7 @@ fn value_operations_keep_their_promises() {
 
 #[test]
 fn moving_back_restores_the_middle() {
-    let image = smooth(60, 48);
+    let image = xy_img(60, 48, |x, y| [(40 + 2 * x) as u8, (50 + 3 * y) as u8, (60 + x + y) as u8]);
     for op in [Rotate, ShearX, ShearY, TranslateX, TranslateY] {
         // Small enough for the middle to stay in the picture.
         let back = applied(&applied(&image, op, 8, false), op, 8, true);
@@ -268,7 +258,7 @@ fn operations_are_drawn_evenly_and_only_from_the_seed() {
     for seed in 0..20 {
         let (mut by_hand, mut rng) = (image.clone(), Rng::new(seed));
         (0..2).for_each(|_| augment.draw(&mut rng).apply(&mut by_hand, FILL));
-        let mut s = Sample { image: image.clone(), boxes: Vec::new(), weights: None };
+        let mut s = sample(image.clone(), Vec::new());
         augment.apply_sample(&mut s, &BoxFilter::default(), &mut Rng::new(seed));
         assert!(run(seed) == (by_hand, rng.next_u64()) && s.image == run(seed).0);
     }
@@ -308,7 +298,7 @@ fn settings_are_checked_and_have_defaults() {
         ("magnitude", RandAugmentConfig { magnitude: MAX_MAGNITUDE + 1, ..config.clone() }),
         ("ops", RandAugmentConfig { ops: Vec::new(), ..config.clone() }),
     ] {
-        assert!(RandAugment::new(bad).unwrap_err().to_string().contains(name));
+        assert_err_contains(RandAugment::new(bad).map(|_| ()), name);
     }
     // No operations, no change.
     let mut image = picture(9, 9);

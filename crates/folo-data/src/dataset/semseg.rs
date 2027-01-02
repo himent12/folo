@@ -3,16 +3,17 @@
 //! The mask of `images/train/a.jpg` is `masks/train/a.png`: one channel, as large as the image, with
 //! [`IGNORE_INDEX`] where no class is given. `data.yaml` can set `masks_dir`, `ignore_index` and `label_mapping`.
 
-use super::task::{Problem, TaskLoaderConfig, Unreadable, epoch_samples, letterbox_all, probe_entry};
+use super::task::{
+    Problem, TaskLoaderConfig, Unreadable, collect_probed, epoch_samples, letterbox_all, probe_entry,
+};
 use super::{IssueKind, LoadReport, Split, read_classes_file, yolo};
 use crate::convert::{format_yolo_yaml, mkdir};
-use crate::error::{DataError, Result, bail_cfg, bail_fmt, read_guarded, read_string_guarded, write_io};
+use crate::error::{DataError, Result, bail_cfg, bail_fmt, read_guarded, write_io};
 use crate::image::{Image, ImageFormat, header_reader, read_image, write_image};
 use crate::letterbox::Letterbox;
 use crate::synthetic::{SyntheticConfig, polygons::generate_seg};
 use rayon::prelude::*;
 use serde_yaml::Value;
-use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -214,13 +215,49 @@ impl PngHeader {
     }
 }
 
-/// An image and the class of each of its pixels.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SemSegSample {
-    /// The picture.
-    pub image: Image,
-    /// Its classes. As large as the image.
-    pub mask: ClassMask,
+crate::data_structs! {
+    /// An image and the class of each of its pixels.
+    @plain Clone, Debug, PartialEq SemSegSample {
+        pub image: Image => "The picture.",
+        pub mask: ClassMask => "Its classes. As large as the image.",
+    }
+    /// One image file and its mask.
+    @plain Clone, Debug, PartialEq, Eq SemSegEntry {
+        pub image: PathBuf => "Image file.",
+        pub mask: PathBuf => "Mask file.",
+        pub size: (u32, u32) => "`(width, height)` of both, after EXIF orientation of the image.",
+    }
+    /// One split of an on-disk dataset. Images and masks are decoded on [`SemSegDataset::get`].
+    @plain Clone, Debug SemSegFiles {
+        ids: ClassIds,
+        entries: Vec<SemSegEntry>,
+    }
+    /// An opened dataset: its splits, class names and the problems found while loading.
+    @plain Clone, Debug LoadedSemSeg {
+        pub root: PathBuf => "Dataset root directory.",
+        pub classes: Vec<String> => "Class names.",
+        pub ignore_index: u8 => "The mask value of pixels without a class.",
+        pub train: SemSegFiles => "Training split.",
+        pub val: SemSegFiles => "Validation split.",
+        pub test: SemSegFiles => "Test split (often empty).",
+        pub report: LoadReport => "Problems found. Images that cannot be read or have no usable mask are left out.",
+    }
+    /// A batch ready for the network.
+    @plain Clone, Debug SemSegBatch {
+        pub images: Vec<f32> => "`[B, 3, imgsz, imgsz]` RGB values in `0..=1`.",
+        pub shape: [usize; 4] => "The shape of `images`.",
+        pub masks: Vec<u8> => "`[B, imgsz, imgsz]` classes. The padding has [`SemSegBatch::ignore_index`].",
+        pub ignore_index: u8 => "The value of pixels without a class.",
+        pub letterboxes: Vec<Letterbox> => "Per image, how it was fitted into the input. Maps predictions back to the original image.",
+        pub unreadable: Vec<Unreadable> => "Images that should be in this batch but could not be read. Others took their places.",
+    }
+    /// The synthetic shapes of [`crate::synthetic`] with a class mask. Class 0 is the background and class `i + 1` the
+    /// shape `i`. Images are drawn on demand, and the same config always gives the same ones.
+    @plain Clone, Debug SyntheticSemSeg {
+        cfg: SyntheticConfig,
+        classes: Vec<String>,
+        indices: std::ops::Range<usize>,
+    }
 }
 
 impl SemSegSample {
@@ -247,17 +284,6 @@ pub trait SemSegDataset: Send + Sync {
     fn ignore_index(&self) -> u8 {
         IGNORE_INDEX
     }
-}
-
-/// One image file and its mask.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SemSegEntry {
-    /// Image file.
-    pub image: PathBuf,
-    /// Mask file.
-    pub mask: PathBuf,
-    /// `(width, height)` of both, after EXIF orientation of the image.
-    pub size: (u32, u32),
 }
 
 /// What the values in mask files mean.
@@ -287,13 +313,6 @@ impl ClassIds {
             )),
         }
     }
-}
-
-/// One split of an on-disk dataset. Images and masks are decoded on [`SemSegDataset::get`].
-#[derive(Clone, Debug)]
-pub struct SemSegFiles {
-    ids: ClassIds,
-    entries: Vec<SemSegEntry>,
 }
 
 impl SemSegFiles {
@@ -335,25 +354,6 @@ fn same_size(image: (u32, u32), mask: (u32, u32)) -> Result<(), String> {
 fn nearest(i: usize, from: usize, to: usize) -> usize {
     // Wide enough for every size of an image, also where `usize` has 32 bits.
     ((2 * i as u128 + 1) * from as u128 / (2 * to as u128)) as usize
-}
-
-/// An opened dataset: its splits, class names and the problems found while loading.
-#[derive(Clone, Debug)]
-pub struct LoadedSemSeg {
-    /// Dataset root directory.
-    pub root: PathBuf,
-    /// Class names.
-    pub classes: Vec<String>,
-    /// The mask value of pixels without a class.
-    pub ignore_index: u8,
-    /// Training split.
-    pub train: SemSegFiles,
-    /// Validation split.
-    pub val: SemSegFiles,
-    /// Test split (often empty).
-    pub test: SemSegFiles,
-    /// Problems found. Images that cannot be read or have no usable mask are left out.
-    pub report: LoadReport,
 }
 
 /// The keys of `data.yaml` about masks.
@@ -403,22 +403,9 @@ impl MaskKeys {
     }
 }
 
-/// The mask of an image: its last `images` folder becomes `masks_dir` and the extension `.png`. `None` when the image
-/// is not in such a folder.
-fn mask_path_for(image: &Path, masks_dir: &Path) -> Option<PathBuf> {
-    let parts: Vec<_> = image.components().collect();
-    let at =
-        parts[..parts.len().checked_sub(1)?].iter().rposition(|c| c.as_os_str() == OsStr::new("images"))?;
-    let mut mask: PathBuf = parts[..at].iter().collect();
-    mask.push(masks_dir);
-    mask.extend(&parts[at + 1..]);
-    mask.set_extension("png");
-    Some(mask)
-}
-
 fn read_entry(image: PathBuf, masks_dir: &Path) -> Result<SemSegEntry, Problem> {
     let size = probe_entry(&image)?;
-    let Some(mask) = mask_path_for(&image, masks_dir) else {
+    let Some(mask) = yolo::sibling_path_for(&image, masks_dir, "png") else {
         let m = "the image is not in an `images` folder, so it has no mask".into();
         return Err((IssueKind::BrokenLabel, image, m));
     };
@@ -461,17 +448,14 @@ pub fn open_semseg_splits(path: impl AsRef<Path>, wanted: &[Split]) -> Result<Lo
     } else {
         Some(path.to_path_buf())
     };
-    let (scan, keys) = match &yaml {
+    let scan = match &yaml {
         Some(file) => {
-            let text = read_string_guarded(file)?;
             crate::unfinished::check(crate::paths::parent_dir(file))?;
-            let keys = serde_yaml::from_str(super::labels::strip_bom(&text))
-                .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
-            (yolo::scan_yaml(file)?, keys)
+            yolo::scan_yaml(file)?
         }
-        None => (yolo::scan_dir(path), Value::Null),
+        None => yolo::scan_dir(path),
     };
-    let keys = MaskKeys::parse(&keys).map_err(|m| DataError::Format(format!("{shown}: {m}")))?;
+    let keys = MaskKeys::parse(&scan.yaml).map_err(|m| DataError::Format(format!("{shown}: {m}")))?;
     let yolo::YoloScan { root, names, mut splits, mut report, .. } = scan;
     let from_file = || {
         let file = root.join("classes.txt");
@@ -503,18 +487,7 @@ pub fn open_semseg_splits(path: impl AsRef<Path>, wanted: &[Split]) -> Result<Lo
         let images = splits.remove(&split).unwrap_or_default();
         found += images.len();
         let read: Vec<_> = images.into_par_iter().map(|image| read_entry(image, &keys.dir)).collect();
-        let mut entries = Vec::with_capacity(read.len());
-        for entry in read {
-            match entry {
-                Ok(entry) => entries.push(entry),
-                Err((kind, file, message)) => {
-                    if kind == IssueKind::BrokenLabel {
-                        report.record_skipped_label_image();
-                    }
-                    report.push(kind, file, message);
-                }
-            }
-        }
+        let entries = collect_probed(read, &mut report);
         kept += entries.len();
         SemSegFiles { ids: ids.clone(), entries }
     });
@@ -525,23 +498,6 @@ pub fn open_semseg_splits(path: impl AsRef<Path>, wanted: &[Split]) -> Result<Lo
         bail_fmt!("{shown}: none of {found} images has a usable mask{}", example.unwrap_or_default());
     }
     Ok(LoadedSemSeg { root, classes: ids.names, ignore_index: ids.ignore, train, val, test, report })
-}
-
-/// A batch ready for the network.
-#[derive(Clone, Debug)]
-pub struct SemSegBatch {
-    /// `[B, 3, imgsz, imgsz]` RGB values in `0..=1`.
-    pub images: Vec<f32>,
-    /// The shape of `images`.
-    pub shape: [usize; 4],
-    /// `[B, imgsz, imgsz]` classes. The padding has [`SemSegBatch::ignore_index`].
-    pub masks: Vec<u8>,
-    /// The value of pixels without a class.
-    pub ignore_index: u8,
-    /// Per image, how it was fitted into the input. Maps predictions back to the original image.
-    pub letterboxes: Vec<Letterbox>,
-    /// Images that should be in this batch but could not be read. Others took their places.
-    pub unreadable: Vec<Unreadable>,
 }
 
 /// Letterboxes samples into one square batch.
@@ -573,15 +529,6 @@ pub fn epoch_batches<'a>(
         let (samples, unreadable) = batch?;
         Ok(SemSegBatch { unreadable, ..collate(samples, imgsz, dataset.ignore_index())? })
     }))
-}
-
-/// The synthetic shapes of [`crate::synthetic`] with a class mask. Class 0 is the background and class `i + 1` the
-/// shape `i`. Images are drawn on demand, and the same config always gives the same ones.
-#[derive(Clone, Debug)]
-pub struct SyntheticSemSeg {
-    cfg: SyntheticConfig,
-    classes: Vec<String>,
-    indices: std::ops::Range<usize>,
 }
 
 impl SyntheticSemSeg {

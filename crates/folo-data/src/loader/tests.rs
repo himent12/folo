@@ -1,6 +1,7 @@
 use super::*;
 use crate::dataset::{InMemoryDataset, Split};
 use crate::image::{Image, Sample};
+use crate::test_util::{HookDataset, assert_err_contains, collect_batches, load_batches, strings};
 
 fn tiny_ds(n: usize) -> Arc<dyn Dataset> {
     let samples = (0..n)
@@ -10,7 +11,7 @@ fn tiny_ds(n: usize) -> Arc<dyn Dataset> {
             weights: None,
         })
         .collect();
-    Arc::new(InMemoryDataset { samples, classes: vec!["obj".into()], split: Split::Train })
+    Arc::new(InMemoryDataset { samples, classes: strings(&["obj"]), split: Split::Train })
 }
 
 fn lcfg(
@@ -21,10 +22,6 @@ fn lcfg(
     augment: Option<crate::augment::AugmentConfig>,
 ) -> LoaderConfig {
     LoaderConfig { batch_size, imgsz, workers, seed, augment, ..Default::default() }
-}
-
-fn collect_epoch(ds: &Arc<dyn Dataset>, cfg: LoaderConfig, epoch: u32) -> Vec<Batch> {
-    DataLoader::new(ds.clone(), cfg).unwrap().epoch(epoch).map(Result::unwrap).collect()
 }
 
 #[test]
@@ -38,7 +35,7 @@ fn multi_scale_interval_holds_constant_and_is_worker_deterministic() {
         DataLoader::new(ds.clone(), LoaderConfig { multi_scale_interval: 0, ..Default::default() }).is_err()
     );
     let base = LoaderConfig { multi_scale: 0.5, multi_scale_interval: 4, ..lcfg(2, 128, 0, 42, None) };
-    let sync_batches = collect_epoch(&ds, base.clone(), 0);
+    let sync_batches = load_batches(&ds, base.clone(), 0);
     assert_eq!(sync_batches.len(), 12);
     for (b_idx, batch) in sync_batches.iter().enumerate() {
         let want = multi_scale_imgsz_at(128, 0.5, 4, 42, 0, b_idx) as usize;
@@ -51,7 +48,7 @@ fn multi_scale_interval_holds_constant_and_is_worker_deterministic() {
     assert!(distinct.len() >= 2, "expected multiple scale buckets across blocks, got {distinct:?}");
     for workers in [1, 2, 4] {
         assert_eq!(
-            collect_epoch(&ds, LoaderConfig { workers, ..base.clone() }, 0),
+            load_batches(&ds, LoaderConfig { workers, ..base.clone() }, 0),
             sync_batches,
             "workers={workers}"
         );
@@ -94,15 +91,15 @@ fn rfs_disabled_parity_validation_and_val_canvas_rejection() {
     assert_eq!((a.epoch_len(), a.batches_per_epoch(), b.epoch_len(), b.batches_per_epoch()), (36, 9, 36, 9));
     (0..3).for_each(|e| assert_eq!(a.order(e), b.order(e)));
     assert_eq!(
-        collect_epoch(&ds, default_cfg.clone(), 0),
-        collect_epoch(&ds, LoaderConfig { repeat_factor_t: 0.0, ..default_cfg.clone() }, 0)
+        load_batches(&ds, default_cfg.clone(), 0),
+        load_batches(&ds, LoaderConfig { repeat_factor_t: 0.0, ..default_cfg.clone() }, 0)
     );
 
     for bad in [-0.001_f32, -1.0, 1.001, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let err = DataLoader::new(ds.clone(), LoaderConfig { repeat_factor_t: bad, ..default_cfg.clone() })
-            .err()
-            .expect("invalid repeat_factor_t must fail");
-        assert!(err.to_string().contains("repeat_factor_t"), "bad={bad}: {err}");
+        assert_err_contains(
+            DataLoader::new(ds.clone(), LoaderConfig { repeat_factor_t: bad, ..default_cfg.clone() }),
+            "repeat_factor_t",
+        );
     }
 
     let val_rfs = LoaderConfig { repeat_factor_t: 0.01, ..LoaderConfig::val(2, 64) };
@@ -164,14 +161,14 @@ fn rfs_constant_epoch_distinct_duplicate_aug_worker_and_shard_parity() {
     );
 
     let loader_par = DataLoader::new(ds.clone(), LoaderConfig { workers: 4, ..base.clone() }).unwrap();
-    assert_eq!(loader_par.epoch(0).map(Result::unwrap).collect::<Vec<_>>(), e0_sync);
+    assert_eq!(collect_batches(&loader_par, 0), e0_sync);
     assert_eq!(
-        collect_epoch(&ds, LoaderConfig { workers: 4, cache: CacheMode::Ram, ..base.clone() }, 0),
+        load_batches(&ds, LoaderConfig { workers: 4, cache: CacheMode::Ram, ..base.clone() }, 0),
         e0_sync
     );
     assert_eq!(
-        collect_epoch(&ds, LoaderConfig { u8_images: true, ..base.clone() }, 1),
-        collect_epoch(&ds, LoaderConfig { workers: 4, u8_images: true, ..base }, 1)
+        load_batches(&ds, LoaderConfig { u8_images: true, ..base.clone() }, 1),
+        load_batches(&ds, LoaderConfig { workers: 4, u8_images: true, ..base }, 1)
     );
 
     let flat = |batches: Vec<Batch>| {
@@ -281,7 +278,7 @@ fn rfs_composes_with_vfm_pyramid_target_weights_multi_scale_and_drop_last() {
             assert!(tw.iter().all(|&w| w > 0.0 && w <= 1.0));
         }
     }
-    let b4 = collect_epoch(&ds, LoaderConfig { workers: 4, ..base }, 0);
+    let b4 = load_batches(&ds, LoaderConfig { workers: 4, ..base }, 0);
     assert_eq!(b0, b4);
 }
 
@@ -346,29 +343,15 @@ fn persistent_pool_lsj_multiscale_panic_and_concurrent_epochs_parity() {
     }
 
     // Panic in Dataset::get turns into an Err batch consistently across worker counts and leaves pool healthy.
-    struct PanickingDs {
-        inner: Arc<dyn Dataset>,
-        panic_idx: usize,
-    }
-    impl Dataset for PanickingDs {
-        fn len(&self) -> usize {
-            self.inner.len()
-        }
-        fn get(&self, index: usize) -> Result<Sample> {
-            assert!(index != self.panic_idx, "synthetic dataset panic at {index}");
-            self.inner.get(index)
-        }
-        fn boxes(&self, index: usize) -> &[crate::BBox] {
-            self.inner.boxes(index)
-        }
-        fn class_names(&self) -> &[String] {
-            self.inner.class_names()
-        }
-        fn split(&self) -> Split {
-            self.inner.split()
-        }
-    }
-    let bad_ds: Arc<dyn Dataset> = Arc::new(PanickingDs { inner: tiny_ds(8), panic_idx: 3 });
+    let inner = tiny_ds(8);
+    let inner_get = inner.clone();
+    let bad_ds: Arc<dyn Dataset> = Arc::new(HookDataset {
+        inner,
+        on_get: move |index| {
+            assert!(index != 3, "synthetic dataset panic at {index}");
+            inner_get.get(index)
+        },
+    });
     let p_cfg = LoaderConfig {
         batch_size: 4,
         imgsz: 32,

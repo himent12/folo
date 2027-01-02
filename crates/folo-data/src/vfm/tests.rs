@@ -4,7 +4,6 @@
 use super::*;
 use crate::test_util::write_vfm_bank as write_bank;
 use folo_test_support::TestDir;
-use std::sync::Arc;
 
 #[test]
 fn store_validation_lookup_multi_dir_and_concurrent_reads() {
@@ -21,7 +20,7 @@ fn store_validation_lookup_multi_dir_and_concurrent_reads() {
         write_bank(dir, gh, gw, c, &refs);
     }
 
-    let store = Arc::new(VfmStore::open_spec(&format!("{}, {}", b1.display(), b2.display())).unwrap());
+    let store = VfmStore::open_spec(&format!("{}, {}", b1.display(), b2.display())).unwrap();
     assert_eq!((store.grid_h(), store.grid_w(), store.channels(), store.len()), (gh, gw, c, 24));
     for (p, want) in [
         ("/data/coco/train2017/000000000003.jpg", Some(VfmLoc { bank: 0, slot: 3 })),
@@ -33,29 +32,25 @@ fn store_validation_lookup_multi_dir_and_concurrent_reads() {
     }
 
     // Concurrent multi-threaded reads across 8 threads must match exact records.
-    let mut threads = Vec::new();
-    for tid in 0..8 {
-        let st = store.clone();
-        let e1 = recs1.clone();
-        let e2 = recs2.clone();
-        threads.push(std::thread::spawn(move || {
-            let mut buf = vec![0u8; st.record_bytes()];
-            for iter in 0..64 {
-                let idx = (tid * 13 + iter) % 24;
-                let (loc, want_scale, want_q) = if idx < 16 {
-                    (VfmLoc { bank: 0, slot: idx }, e1[idx].1, &e1[idx].2)
-                } else {
-                    (VfmLoc { bank: 1, slot: idx - 16 }, e2[idx - 16].1, &e2[idx - 16].2)
-                };
-                let got_scale = st.read_record_raw(loc, &mut buf).unwrap();
-                assert_eq!(got_scale.to_bits(), want_scale.to_bits());
-                assert!(buf[4..].iter().zip(want_q).all(|(&b, &w)| (b as i8) == w));
-            }
-        }));
-    }
-    for t in threads {
-        t.join().unwrap();
-    }
+    std::thread::scope(|s| {
+        for tid in 0..8 {
+            let (st, e1, e2) = (&store, &recs1, &recs2);
+            s.spawn(move || {
+                let mut buf = vec![0u8; st.record_bytes()];
+                for iter in 0..64 {
+                    let idx = (tid * 13 + iter) % 24;
+                    let (loc, want_scale, want_q) = if idx < 16 {
+                        (VfmLoc { bank: 0, slot: idx }, e1[idx].1, &e1[idx].2)
+                    } else {
+                        (VfmLoc { bank: 1, slot: idx - 16 }, e2[idx - 16].1, &e2[idx - 16].2)
+                    };
+                    let got_scale = st.read_record_raw(loc, &mut buf).unwrap();
+                    assert_eq!(got_scale.to_bits(), want_scale.to_bits());
+                    assert!(buf[4..].iter().zip(want_q).all(|(&b, &w)| (b as i8) == w));
+                }
+            });
+        }
+    });
 
     // Validation failures: shape mismatch between dirs, truncated bin, oversized bin, bad scale.
     let mk_bad = |name, ch, scale| {

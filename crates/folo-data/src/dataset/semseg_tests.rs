@@ -3,7 +3,7 @@
 use super::*;
 use crate::letterbox::LetterboxOptions;
 use crate::rng::Rng;
-use crate::test_util::noisy_bytes;
+use crate::test_util::{assert_err_contains, noisy_bytes, write_file, write_png};
 use folo_test_support::TestDir;
 
 fn config() -> SyntheticConfig {
@@ -73,15 +73,18 @@ fn masks_round_trip_and_refuse_other_images() {
     assert_eq!((mask.get(16, 8), mask.clone().into_data().len()), (mask.data()[17 * 9 - 1], 17 * 9));
     assert!(ClassMask::from_raw(4, 4, vec![0; 15]).is_err());
 
-    let error = |bytes: &[u8]| ClassMask::decode_png(bytes).unwrap_err().to_string();
     let rgb = crate::image::encode(&Image::new(4, 4, [1; 3]), ImageFormat::Png).unwrap();
-    assert!(error(&rgb).contains("color or alpha channels"), "{}", error(&rgb));
-    assert!(error(&png([1, 1], 16, 0, &[], &[0, 0, 7])).contains("16 bits"));
-    assert!(error(&png([0, 1], 8, 0, &[], &[0])).contains("zero size"));
-    assert!(error(b"\xff\xd8\xff\xe0 a JPEG").contains("must be PNG"));
     let mut corrupt = bytes.clone();
     corrupt[18] ^= 1;
-    assert!(error(&corrupt).contains("header is corrupt"));
+    for (buf, part) in [
+        (rgb.as_slice(), "color or alpha channels"),
+        (&png([1, 1], 16, 0, &[], &[0, 0, 7]), "16 bits"),
+        (&png([0, 1], 8, 0, &[], &[0]), "zero size"),
+        (b"\xff\xd8\xff\xe0 a JPEG".as_slice(), "must be PNG"),
+        (&corrupt, "header is corrupt"),
+    ] {
+        assert_err_contains(ClassMask::decode_png(buf), part);
+    }
     // Files that end early are errors, not masks with made-up rows.
     for cut in [0, 20, PNG_HEADER_LEN, PNG_HEADER_LEN + 2, bytes.len() / 2, bytes.len() - 20] {
         assert!(ClassMask::decode_png(&bytes[..cut]).is_err(), "{cut} of {} bytes", bytes.len());
@@ -180,15 +183,14 @@ fn written_datasets_open_with_the_same_images_and_masks() {
 
 /// A dataset of 4x2 images whose masks hold `values[i]` everywhere, with `keys` in its YAML.
 fn small(dir: &Path, masks_dir: &str, values: &[u8], keys: &str) -> PathBuf {
-    let [images, masks] = [dir.join("images/train"), dir.join(masks_dir).join("train")];
-    [&images, &masks].into_iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+    let masks = dir.join(masks_dir).join("train");
+    std::fs::create_dir_all(&masks).unwrap();
     for (i, &v) in values.iter().enumerate() {
-        let image = Image::new(4, 2, [v; 3]);
-        write_image(&image, &images.join(format!("{i}.png")), ImageFormat::Png).unwrap();
+        write_png(&dir.join(format!("images/train/{i}.png")), 4, 2, [v; 3]);
         ClassMask::new(4, 2, v).write_png(&masks.join(format!("{i}.png"))).unwrap();
     }
     let yaml = dir.join("data.yaml");
-    std::fs::write(&yaml, format!("train: images/train\nval: images/train\n{keys}")).unwrap();
+    write_file(&yaml, format!("train: images/train\nval: images/train\n{keys}"));
     yaml
 }
 
@@ -234,8 +236,7 @@ fn yaml_keys_place_and_remap_the_masks() {
     .into_iter()
     .enumerate()
     {
-        let error = open_semseg(small(&tmp.join(format!("bad{i}")), "masks", &[0], keys)).unwrap_err();
-        assert!(error.to_string().contains(why), "{keys:?}: {error}");
+        assert_err_contains(open_semseg(small(&tmp.join(format!("bad{i}")), "masks", &[0], keys)), why);
     }
 }
 

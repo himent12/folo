@@ -626,13 +626,7 @@ mod tests {
     use crate::test_util::pattern_img;
 
     fn grid() -> Image {
-        let mut img = Image::new(3, 2, [0; 3]);
-        for y in 0..2 {
-            for x in 0..3 {
-                img.set_pixel(x, y, [x as u8 * 10, y as u8 * 10, 1]);
-            }
-        }
-        img
+        crate::test_util::xy_img(3, 2, |x, y| [x as u8 * 10, y as u8 * 10, 1])
     }
 
     fn generic_decode(bytes: &[u8]) -> image::ImageResult<(u32, u32, Vec<u8>)> {

@@ -62,27 +62,14 @@ impl SyntheticConfig {
         if self.min_objects > self.max_objects {
             bail_cfg!("min_objects must not exceed max_objects");
         }
-        for (name, f) in [
+        check_unit_fractions(&[
             ("empty_fraction", self.empty_fraction),
             ("small_fraction", self.small_fraction),
             ("max_occlusion", self.max_occlusion),
             ("edge_fraction", self.edge_fraction),
             ("val_fraction", self.val_fraction),
-        ] {
-            if !(0.0..=1.0).contains(&f) {
-                bail_cfg!("{name} must be in [0, 1], got {f}");
-            }
-        }
-        let mut kinds = Vec::with_capacity(self.classes.len());
-        for c in &self.classes {
-            let k = SHAPES.iter().position(|s| s.eq_ignore_ascii_case(c)).ok_or_else(|| {
-                DataError::Config(format!("unknown synthetic class {c:?}; available: {}", SHAPES.join(", ")))
-            })?;
-            if kinds.contains(&k) {
-                bail_cfg!("class {c:?} is listed twice");
-            }
-            kinds.push(k);
-        }
+        ])?;
+        let kinds = resolve_shape_kinds(&self.classes, &SHAPES, "synthetic class", true)?;
         if !self.names.is_empty() {
             if self.names.len() != self.classes.len() {
                 bail_cfg!("{} names for {} classes", self.names.len(), self.classes.len());
@@ -99,18 +86,55 @@ impl SyntheticConfig {
 
     /// Number of training images; the rest are validation.
     pub fn train_count(&self) -> usize {
-        let val = (self.images as f64 * self.val_fraction as f64).round() as usize;
-        self.images - val.min(self.images)
+        train_count(self.images, self.val_fraction)
     }
 
     /// The global image indices of a split.
     pub fn split_range(&self, split: Split) -> std::ops::Range<usize> {
-        match split {
-            Split::Train => 0..self.train_count(),
-            Split::Val => self.train_count()..self.images,
-            Split::Test => self.images..self.images,
+        split_range(self.images, self.val_fraction, split)
+    }
+}
+
+pub(crate) fn train_count(images: usize, val_fraction: f32) -> usize {
+    let val = (images as f64 * f64::from(val_fraction)).round() as usize;
+    images - val.min(images)
+}
+
+pub(crate) fn split_range(images: usize, val_fraction: f32, split: Split) -> std::ops::Range<usize> {
+    let train = train_count(images, val_fraction);
+    match split {
+        Split::Train => 0..train,
+        Split::Val => train..images,
+        Split::Test => images..images,
+    }
+}
+
+pub(crate) fn check_unit_fractions(fields: &[(&str, f32)]) -> Result<()> {
+    for &(name, f) in fields {
+        if !(0.0..=1.0).contains(&f) {
+            bail_cfg!("{name} must be in [0, 1], got {f}");
         }
     }
+    Ok(())
+}
+
+pub(crate) fn resolve_shape_kinds(
+    classes: &[String],
+    known: &[&str],
+    kind_label: &str,
+    dedup_kinds: bool,
+) -> Result<Vec<usize>> {
+    let mut kinds = Vec::with_capacity(classes.len());
+    for c in classes {
+        let k = known.iter().position(|s| s.eq_ignore_ascii_case(c)).ok_or_else(|| {
+            DataError::Config(format!("unknown {kind_label} {c:?}; available: {}", known.join(", ")))
+        })?;
+        if dedup_kinds && kinds.contains(&k) {
+            bail_cfg!("class {c:?} is listed twice");
+        }
+        kinds.push(k);
+    }
+    Ok(kinds)
 }
 
 pub(crate) fn check_names(names: &[impl AsRef<str>]) -> Result<()> {

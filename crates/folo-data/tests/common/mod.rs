@@ -267,6 +267,38 @@ pub fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// One-shot 64-bit FNV-1a hash of `bytes`.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    fnv1a_step(0xCBF2_9CE4_8422_2325, bytes)
+}
+
+/// Sets the modification time of an existing file.
+pub fn set_mtime(path: &Path, time: std::time::SystemTime) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+}
+
+/// Sets the modification time of an existing file to `hours` ago.
+pub fn age_hours(path: &Path, hours: u64) {
+    set_mtime(path, std::time::SystemTime::now() - std::time::Duration::from_secs(3600 * hours));
+}
+
+/// Builds a `w x h` RGB image by evaluating `f(x, y)` at each pixel.
+pub fn xy_img(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Image {
+    let mut img = Image::new(w, h, [0; 3]);
+    for y in 0..h {
+        for x in 0..w {
+            img.set_pixel(x, y, f(x, y));
+        }
+    }
+    img
+}
+
+/// Builds a deterministic pseudo-random `w x h` RGB image from `seed`.
+pub fn noisy_img(w: u32, h: u32, seed: u64) -> Image {
+    let mut rng = folo_data::Rng::new(seed);
+    Image { width: w, height: h, data: (0..w * h * 3).map(|_| rng.below(256) as u8).collect() }
+}
+
 /// Creates a directory symlink (Unix) or NTFS junction (Windows).
 #[cfg(windows)]
 pub fn link_folder(link: &Path, target: &Path) -> Result<(), String> {

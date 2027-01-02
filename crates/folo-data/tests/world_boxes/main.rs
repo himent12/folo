@@ -17,7 +17,7 @@ use folo_data::world::{
     pack_frames_to_fep, pack_world, packed_world_len, render_object_mask, save_world_boxes,
     split_world_dataset, world_boxes_path, write_world_synth,
 };
-use folo_data::{CacheMode, Image, ImageFormat, Rng, Split, open};
+use folo_data::{CacheMode, Image, Rng, Split, open};
 use folo_test_support::TestDir;
 use std::collections::BTreeSet;
 use std::path::Path;

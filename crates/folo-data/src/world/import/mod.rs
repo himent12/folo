@@ -79,11 +79,10 @@ impl WorldImportConfig {
         {
             bail_cfg!("target_size must be non-zero, got [{w}, {h}]");
         }
-        for (name, v) in [("val_fraction", self.val_fraction), ("test_fraction", self.test_fraction)] {
-            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                bail_cfg!("{name} must be in [0, 1], got {v}");
-            }
-        }
+        crate::synthetic::check_unit_fractions(&[
+            ("val_fraction", self.val_fraction),
+            ("test_fraction", self.test_fraction),
+        ])?;
         if self.val_fraction + self.test_fraction > 1.0 + 1e-5 {
             bail_cfg!(
                 "val_fraction ({}) + test_fraction ({}) must be <= 1.0",

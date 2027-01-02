@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{TempDir, write, write_png};
+use common::{TempDir, age_hours, assert_err_contains, write, write_png};
 use folo_data::{FileDataset, Format, ImageEntry, LoadedDataset, OpenOptions, Split, open, open_with};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -35,19 +35,16 @@ fn refused_reads_are_reported_and_not_descended() {
     assert!(msgs.iter().any(|m| m.starts_with("cannot read class names")), "{msgs:?}");
     assert!(msgs.iter().all(|m| !m.contains("secret")) && !ds.classes.contains(&"secret".to_string()));
     assert!(msgs.iter().filter(|m| m.starts_with("cannot")).all(|m| m.contains(folo_data::guard::DENIED)));
-    let e = folo_data::read_image(&root.join("images/train/forbidden/deep/0.png")).unwrap_err();
-    assert!(e.to_string().contains(folo_data::guard::DENIED), "{e}");
+    assert_err_contains(
+        folo_data::read_image(&root.join("images/train/forbidden/deep/0.png")),
+        folo_data::guard::DENIED,
+    );
 
     let (big, cache) = (TempDir::new("guard-cache"), TempDir::new("guard-cache-dir"));
     for i in 0..folo_data::SCAN_CACHE_MIN_FILES + 4 {
         let p = big.join(format!("images/train/{i}.png"));
         write_png(&p, 16, 12, [200, 10, 10]);
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
-            .unwrap();
+        age_hours(&p, 1);
     }
     std::fs::create_dir_all(big.join("labels/train")).unwrap();
     folo_data::set_scan_cache_dir(Some(cache.path().to_path_buf()));
@@ -92,8 +89,10 @@ fn refused_reads_are_reported_and_not_descended() {
         sources: vec![],
     };
     let out = TempDir::new("guard-voc-out");
-    let err = folo_data::convert::convert(&forbidden_ds, out.path(), Format::Yolo).unwrap_err();
-    assert!(err.to_string().contains(folo_data::guard::DENIED), "{err}");
+    assert_err_contains(
+        folo_data::convert::convert(&forbidden_ds, out.path(), Format::Yolo),
+        folo_data::guard::DENIED,
+    );
 
     check_denied_world_frame();
     check_denied_disk_cache();
@@ -107,10 +106,11 @@ fn check_denied_disk_cache() {
     let root = TempDir::new("guard-disk-cache");
     let image = root.join("a.png");
     write_png(&image, 16, 12, [200, 10, 10]);
-    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    std::fs::File::options().write(true).open(&image).unwrap().set_modified(hour_ago).unwrap();
-    let err = DiskImageCache::open(root.join("forbidden"), DiskCacheOptions::default()).unwrap_err();
-    assert!(err.to_string().contains(folo_data::guard::DENIED), "{err}");
+    age_hours(&image, 1);
+    assert_err_contains(
+        DiskImageCache::open(root.join("forbidden"), DiskCacheOptions::default()),
+        folo_data::guard::DENIED,
+    );
     assert!(!root.join("forbidden").exists());
 
     let cache = DiskImageCache::open(root.join("cache"), DiskCacheOptions::default()).unwrap();
@@ -144,12 +144,10 @@ fn check_denied_world_frame() {
     write_png(&denied, 16, 16, [4, 5, 6]);
     let steps = root.join("episode/steps.jsonl");
     write(&steps, "");
-    let err = open_world(root.path()).err().unwrap();
-    assert!(err.to_string().contains("expected 1 transitions for 2 frames"), "{err}");
+    assert_err_contains(open_world(root.path()).map(|_| ()), "expected 1 transitions for 2 frames");
 
     write(&steps, r#"{"action":0}"#);
-    let err = open_world(root.path()).err().unwrap();
-    assert!(err.to_string().contains(folo_data::guard::DENIED), "{err}");
+    assert_err_contains(open_world(root.path()).map(|_| ()), folo_data::guard::DENIED);
     let report = check_world(root.path(), &Default::default()).unwrap();
     assert_eq!((report.frames_checked, report.error_count()), (2, 1));
     let issue = &report.issues[0];

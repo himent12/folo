@@ -11,7 +11,6 @@ use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
 use crate::loader::MAX_SUBSTITUTES;
 use crate::rng::Rng;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The label of one object in a task that needs more than a box.
@@ -222,18 +221,12 @@ pub(super) fn open_task<L: TaskLabel>(
     layout_of: impl FnOnce(&serde_yaml::Value, &str) -> Result<L::Layout>,
     parse_line: impl Fn(&str, Option<usize>, &L::Layout) -> Result<TaskLine<L>, String> + Sync,
 ) -> Result<LoadedTask<L>> {
-    let (scan, yaml) = match detect(path, Format::Yolo)? {
-        Source::Yaml(file) => {
-            let scan = yolo::scan_yaml(&file)?;
-            let yaml = serde_yaml::from_str(strip_bom(&read_string_guarded(&file)?)).map_err(|e| {
-                DataError::Format(format!("{}: invalid YAML: {e}", crate::paths::shown(&file)))
-            })?;
-            (scan, yaml)
-        }
-        Source::YoloDir(root) => (yolo::scan_dir(&root), serde_yaml::Value::Null),
+    let scan = match detect(path, Format::Yolo)? {
+        Source::Yaml(file) => yolo::scan_yaml(&file)?,
+        Source::YoloDir(root) => yolo::scan_dir(&root),
         Source::Coco { .. } | Source::Voc { .. } => unreachable!("only YOLO layouts were asked for"),
     };
-    let layout = layout_of(&yaml, &crate::paths::shown(path))?;
+    let layout = layout_of(&scan.yaml, &crate::paths::shown(path))?;
     let yolo::YoloScan { root, names, mut splits, mut report, .. } = scan;
     let label_paths = yolo::LabelPaths::new(&root);
     let nc = names.as_ref().map(Vec::len);
@@ -248,11 +241,8 @@ pub(super) fn open_task<L: TaskLabel>(
             .collect();
         let mut kept = Vec::with_capacity(entries.len());
         for (entry, issues) in entries {
-            for (kind, file, message) in issues {
-                if kind == IssueKind::BrokenLabel {
-                    report.record_skipped_label_image();
-                }
-                report.push(kind, file, message);
+            for problem in issues {
+                record_problem(&mut report, problem);
             }
             kept.extend(entry);
         }
@@ -269,6 +259,34 @@ pub(super) fn open_task<L: TaskLabel>(
 }
 
 pub(super) type Problem = (IssueKind, PathBuf, String);
+
+/// Maps a normalised `[x, y]` coordinate through `lb` into normalised output coordinates.
+pub(super) fn map_norm_point(lb: &Letterbox, [x, y]: [f32; 2]) -> [f32; 2] {
+    [
+        (x * lb.orig[0] as f32 * lb.ratio[0] + lb.pad[0]) / lb.out[0] as f32,
+        (y * lb.orig[1] as f32 * lb.ratio[1] + lb.pad[1]) / lb.out[1] as f32,
+    ]
+}
+
+/// Records a skipped-image or warning problem on `report`, counting skipped broken-label images.
+pub(super) fn record_problem(report: &mut LoadReport, (kind, file, message): Problem) {
+    if kind == IssueKind::BrokenLabel {
+        report.record_skipped_label_image();
+    }
+    report.push(kind, file, message);
+}
+
+/// Partitions parallel probe results into kept entries and recorded problems.
+pub(super) fn collect_probed<T>(probed: Vec<Result<T, Problem>>, report: &mut LoadReport) -> Vec<T> {
+    let mut entries = Vec::with_capacity(probed.len());
+    for item in probed {
+        match item {
+            Ok(entry) => entries.push(entry),
+            Err(problem) => record_problem(report, problem),
+        }
+    }
+    entries
+}
 
 /// `(width, height)` of an image file, or why it is left out of the dataset.
 pub(super) fn probe_entry(image: &Path) -> Result<(u32, u32), Problem> {
@@ -341,13 +359,12 @@ pub(crate) fn write_task<L: TaskLabel>(
     Ok(yaml)
 }
 
-/// An image that could not be read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Unreadable {
-    /// Its index in the dataset.
-    pub index: usize,
-    /// What went wrong.
-    pub reason: String,
+crate::data_structs! {
+    /// An image that could not be read.
+    [Eq] Unreadable {
+        pub index: usize => "Its index in the dataset.",
+        pub reason: String => "What went wrong.",
+    }
 }
 
 /// A batch ready for the network.
@@ -409,24 +426,14 @@ pub fn collate<L: TaskLabel>(samples: Vec<TaskSample<L>>, imgsz: u32) -> Result<
     Ok(TaskBatch { images, shape, labels, letterboxes, unreadable: Vec::new() })
 }
 
-/// How [`epoch_batches`] orders and changes the samples of an epoch.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TaskLoaderConfig {
-    /// Images per batch.
-    pub batch_size: usize,
-    /// Square input size in pixels.
-    pub imgsz: u32,
-    /// Seed of the shuffle and the flips.
-    pub seed: u64,
-    /// Whether to shuffle the images of each epoch.
-    pub shuffle: bool,
-    /// Probability of mirroring an image. Ignored for labels that cannot be mirrored.
-    pub flip_lr: f32,
-}
-
-impl Default for TaskLoaderConfig {
-    fn default() -> Self {
-        TaskLoaderConfig { batch_size: 16, imgsz: 640, seed: 0, shuffle: true, flip_lr: 0.5 }
+crate::data_structs! {
+    /// How [`epoch_batches`] orders and changes the samples of an epoch.
+    @default @plain Clone, Copy, Debug, PartialEq TaskLoaderConfig {
+        pub batch_size: usize = 16 => "Images per batch.",
+        pub imgsz: u32 = 640 => "Square input size in pixels.",
+        pub seed: u64 => "Seed of the shuffle and the flips.",
+        pub shuffle: bool = true => "Whether to shuffle the images of each epoch.",
+        pub flip_lr: f32 = 0.5 => "Probability of mirroring an image. Ignored for labels that cannot be mirrored.",
     }
 }
 

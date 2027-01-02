@@ -1,6 +1,7 @@
 //! Tests of depth maps, their files, batches and synthetic scenes.
 
 use super::*;
+use crate::test_util::{assert_err_contains, write_file, write_png};
 use folo_test_support::TestDir;
 
 fn map(width: u32, height: u32, f: impl Fn(u32, u32) -> f32) -> DepthMap {
@@ -44,8 +45,7 @@ fn pngs_hold_metres_in_16_bits_and_normalised_depth_in_8() {
         (encode_depth(&want, 1001.0).map(|_| want.clone()), "smaller"),
         (DepthMap::new(2, 2, vec![1.0; 3]), "values"),
     ] {
-        let e = result.unwrap_err().to_string();
-        assert!(e.contains(part), "{part}: {e}");
+        assert_err_contains(result, part);
     }
 }
 
@@ -176,7 +176,7 @@ fn synthetic_scenes_are_the_same_everywhere() {
         (SyntheticDepthConfig { dropout: 1.5, ..small(1) }, "dropout"),
         (SyntheticDepthConfig { val_fraction: f32::NAN, ..small(1) }, "val_fraction"),
     ] {
-        assert!(SyntheticDepth::new(cfg, Split::Train).unwrap_err().to_string().contains(part));
+        assert_err_contains(SyntheticDepth::new(cfg, Split::Train), part);
     }
 }
 
@@ -200,9 +200,10 @@ fn pngs_with_fewer_than_8_bits_are_refused() {
     // 2x1 pixels with 1 bit each: black, white.
     let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x01\x01\0\0\0\0\xdcYB'";
     let pixels = b"\0\0\0\nIDATx\xdacp\0\0\0B\0A\x84\xbf\x8eb\0\0\0\0IEND\xaeB`\x82";
-    let e =
-        decode_depth(&[&header[..], &pixels[..]].concat(), &DepthUnits::default()).unwrap_err().to_string();
-    assert!(e.contains("8 or 16 bits per pixel, this one has 1"), "{e}");
+    assert_err_contains(
+        decode_depth(&[&header[..], &pixels[..]].concat(), &DepthUnits::default()),
+        "8 or 16 bits per pixel, this one has 1",
+    );
 }
 
 #[test]
@@ -259,21 +260,14 @@ fn maps_with_8_bits_are_marked() {
 fn unusable_files_are_left_out_and_reported() {
     let dir = TestDir::new("depth-broken");
     let units = DepthUnits::default();
-    let error = |path: &Path| open_depth(path, &units).unwrap_err().to_string();
-    assert!(error(&dir.join("nowhere")).contains("not found"));
-    assert!(error(dir.path()).contains("no images"));
-    for sub in ["images/train/a", "depths/train/a", "images/val", "depths/val"] {
-        std::fs::create_dir_all(dir.join(sub)).unwrap();
-    }
-    let image = |name: &str, w, h| {
-        write_image(&Image::new(w, h, [80; 3]), &dir.join("images").join(name), ImageFormat::Png).unwrap();
-    };
+    assert_err_contains(open_depth(dir.join("nowhere"), &units), "not found");
+    assert_err_contains(open_depth(dir.path(), &units), "no images");
+    let image = |name: &str, w, h| write_png(&dir.join("images").join(name), w, h, [80; 3]);
     let depth = |name: &str, w, h| {
-        let bytes = encode_depth(&map(w, h, |_, _| 2.0), 1000.0).unwrap();
-        std::fs::write(dir.join("depths").join(name), bytes).unwrap();
+        write_file(&dir.join("depths").join(name), encode_depth(&map(w, h, |_, _| 2.0), 1000.0).unwrap());
     };
     image("train/no-depth.png", 8, 6);
-    let e = error(dir.path());
+    let e = open_depth(dir.path(), &units).unwrap_err().to_string();
     assert!(e.contains("no image has a usable depth map") && e.contains("no-depth.png"), "{e}");
 
     image("train/a/good.png", 8, 6);
@@ -283,9 +277,8 @@ fn unusable_files_are_left_out_and_reported() {
     image("val/turned.png", 80, 60);
     depth("val/turned.png", 60, 80);
     image("val/color.png", 8, 6);
-    std::fs::write(dir.join("depths/val/color.png"), png_of(&[9; 144], 8, 6, ExtendedColorType::Rgb8))
-        .unwrap();
-    std::fs::write(dir.join("images/val/broken.jpg"), b"nope").unwrap();
+    write_file(&dir.join("depths/val/color.png"), png_of(&[9; 144], 8, 6, ExtendedColorType::Rgb8));
+    write_file(&dir.join("images/val/broken.jpg"), b"nope");
     let ds = open_depth(dir.path(), &units).unwrap();
     let names = |s: &DepthFiles| -> Vec<_> {
         s.entries().iter().map(|e| e.depth.file_name().unwrap().to_str().unwrap().to_string()).collect()
@@ -367,6 +360,6 @@ fn batches_depend_on_seed_and_epoch_only() {
         (DepthLoaderConfig { stride: 0, ..cfg }, "multiple"),
         (DepthLoaderConfig { flip_lr: 2.0, ..cfg }, "flip_lr"),
     ] {
-        assert!(epoch_batches(&data, &cfg, 0).err().unwrap().to_string().contains(part), "{part}");
+        assert_err_contains(epoch_batches(&data, &cfg, 0), part);
     }
 }
