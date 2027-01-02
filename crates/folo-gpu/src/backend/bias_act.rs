@@ -10,7 +10,7 @@
 use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::convert::{Core, kdt};
-use super::storage::{OwnedDense, alloc_poison_min4, owned_dense_tensor};
+use super::storage::{OwnedDense, alloc_poison_min4, alloc_poison_opt, owned_dense_tensor, wrap_opt};
 use super::tensor_from_buffer;
 use super::validate::{
     all_storage_fit, ctx_ready, is_gpu_float, prep_bwd_grad, split_part_fits, storage_bytes_fit,
@@ -129,8 +129,8 @@ pub fn try_bias_act(
     Tensor::custom_op_only_saved(OP_NODE, &inputs, &saved, out, move |g| {
         let g_work = prep_bwd_grad(&ctx_bwd, g, dev, x_shape.dims(), OP_BWD)?;
         let g_dt = g_work.dtype();
-        let dx_buf = need_x.then(|| alloc_poison_min4(&ctx_bwd, x_dt, total)).transpose()?;
-        let db_buf = need_b.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, d)).transpose()?;
+        let dx_buf = alloc_poison_opt(&ctx_bwd, need_x, x_dt, total)?;
+        let db_buf = alloc_poison_opt(&ctx_bwd, need_b, CoreDType::F32, d)?;
         let _p = profile::scope(|| format!("bias_act_bwd {act:?} {outer}x{d} {g_dt:?}->{x_dt:?}"));
         let gd = owned_dense_tensor(&ctx_bwd, &g_work, OP_BWD)?;
         let xd = owned_dense_tensor(&ctx_bwd, &x_saved, OP_BWD)?;
@@ -148,7 +148,7 @@ pub fn try_bias_act(
         .core()?;
 
         let mut grads = Vec::with_capacity(1 + usize::from(has_b));
-        grads.push(dx_buf.map(|b| tensor_from_buffer(dev, x_dt, x_shape.clone(), b)).transpose()?);
+        grads.push(wrap_opt(dev, x_dt, x_shape.clone(), dx_buf)?);
         if has_b {
             grads.push(db_buf.map(|b| wrap_param_grad(dev, d, b_dt.unwrap(), b)).transpose()?);
         }

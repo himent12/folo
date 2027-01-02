@@ -1,37 +1,21 @@
 // Task-aligned assigner, steps 1-3 (docs/MODEL.md §7.3): one WG per (gt g, image b).
-// Spec: K, WG, ALPHA_SQRT, BETA_INT (0 = pow), HAS_STAL (optional bool), CLS_F16 (optional bool, logit type `TC`).
-// Params: 0=A, 1=NC, 2=G, 3=gt off, 4=label off, 5=count off, 6=eps, 7=min box, 8=alpha, 9=beta, 10=nwd_w [, 11=stal_min_px, 12=stal_min_k].
 @group(0) @binding(1) var<storage, read> PD: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> CLS: array<TC>;
 @group(0) @binding(3) var<storage, read> META: array<u32>;
 @group(0) @binding(4) var<storage, read_write> PICK: array<u32>;
-
 // @if HAS_STAL
 var<workgroup> LM: array<u32, WG * K>;
 // @else
 var<workgroup> LM: array<f32, WG * K>;
 // @endif
-var<workgroup> LA: array<u32, WG * K>;
-var<workgroup> LU: array<f32, WG * K>;
-var<workgroup> LEN: array<u32, WG>;
-var<workgroup> HEAD: array<u32, WG>;
-var<workgroup> BEST: array<u32, WG>;
+var<workgroup> LA: array<u32, WG * K>; var<workgroup> LU: array<f32, WG * K>;
+var<workgroup> LEN: array<u32, WG>; var<workgroup> HEAD: array<u32, WG>; var<workgroup> BEST: array<u32, WG>;
 // @if HAS_STAL
-var<workgroup> ND: array<f32, WG>;
-var<workgroup> NA: array<u32, WG>;
+var<workgroup> ND: array<f32, WG>; var<workgroup> NA: array<u32, WG>;
 // @endif
-
-fn pow_c(x: f32, y: f32) -> f32 {
-    if (y == 0.0) { return 1.0; } if (x == 0.0) { return select(inf_f(), 0.0, y > 0.0); } return pow(x, y);
-}
+fn pow_c(x: f32, y: f32) -> f32 { if (y == 0.0) { return 1.0; } if (x == 0.0) { return select(inf_f(), 0.0, y > 0.0); } return pow(x, y); }
 fn pow_alpha(x: f32) -> f32 { if (ALPHA_SQRT) { return sqrt(x); } return pow_c(x, pf(8u)); }
-fn pow_beta(x: f32) -> f32 {
-    if (BETA_INT == 0u) { return pow_c(x, pf(9u)); }
-    var r = 1.0; var base = x; var e = BETA_INT;
-    while (e > 0u) { if ((e & 1u) == 1u) { r = r * base; } base = base * base; e = e >> 1u; }
-    return r;
-}
-
+fn pow_beta(x: f32) -> f32 { if (BETA_INT == 0u) { return pow_c(x, pf(9u)); } var r = 1.0; var base = x; var e = BETA_INT; while (e > 0u) { if ((e & 1u) == 1u) { r = r * base; } base = base * base; e = e >> 1u; } return r; }
 // @if HAS_STAL
 fn eval_m_bits(score: f32, u: f32) -> u32 {
     let pa = pow_alpha(score); let pb = pow_beta(u); let m = pa * pb;
@@ -42,34 +26,21 @@ fn eval_m_bits(score: f32, u: f32) -> u32 {
     if (sa_bits == 0u && score > 0.0) { let s_sp = norm_f32(score); sa_bits = pack_pos_f32_bits(select(pow_gen_split(s_sp, a_exp), sqrt_split(s_sp), ALPHA_SQRT)); }
     if (sa_bits == 0u) { return 0u; }
     var ub_bits = bitcast<u32>(pb);
-    if (ub_bits == 0u && u > 0.0) {
-        let u_sp = norm_f32(u); var ub_sp: vec2<f32>;
-        if (BETA_INT == 0u) { ub_sp = pow_gen_split(u_sp, b_exp); } else { ub_sp = pow_int_split(u_sp, BETA_INT); }
-        ub_bits = pack_pos_f32_bits(ub_sp);
-    }
+    if (ub_bits == 0u && u > 0.0) { let u_sp = norm_f32(u); var ub_sp: vec2<f32>; if (BETA_INT == 0u) { ub_sp = pow_gen_split(u_sp, b_exp); } else { ub_sp = pow_int_split(u_sp, BETA_INT); } ub_bits = pack_pos_f32_bits(ub_sp); }
     if (ub_bits == 0u) { return 0u; }
     return pack_pos_f32_bits(mul_split(norm_f32_bits(sa_bits), norm_f32_bits(ub_bits)));
 }
 // @endif
-
-fn anchor_u(gt: vec4<f32>, pd_a: vec4<f32>, nwd_w: f32, lam: f32) -> f32 {
-    if (nwd_w > 0.0) { return (1.0 - lam) * iou_plain(gt, pd_a) + lam * nwd_box(gt, pd_a, 12.8); }
-    let c = ciou_eps(gt, pd_a); return select(0.0, c, c > 0.0);
-}
-
+fn anchor_u(gt: vec4<f32>, pd_a: vec4<f32>, nwd_w: f32, lam: f32) -> f32 { if (nwd_w > 0.0) { return (1.0 - lam) * iou_plain(gt, pd_a) + lam * nwd_box(gt, pd_a, 12.8); } let c = ciou_eps(gt, pd_a); return select(0.0, c, c > 0.0); }
 // @if HAS_STAL
 fn wg_reduce_min_nd(lid: u32, track_best: bool) {
     workgroupBarrier();
     for (var step = WG / 2u; step > 0u; step = step >> 1u) {
-        if (lid < step) {
-            let o = lid + step;
-            if (dist_before(ND[o], NA[o], ND[lid], NA[lid])) { ND[lid] = ND[o]; NA[lid] = NA[o]; if (track_best) { BEST[lid] = BEST[o]; } }
-        }
+        if (lid < step) { let o = lid + step; if (dist_before(ND[o], NA[o], ND[lid], NA[lid])) { ND[lid] = ND[o]; NA[lid] = NA[o]; if (track_best) { BEST[lid] = BEST[o]; } } }
         workgroupBarrier();
     }
 }
 // @endif
-
 fn before(i: u32, j: u32) -> bool { if (LM[i] != LM[j]) { return LM[i] > LM[j]; } return LA[i] < LA[j]; }
 fn head_of(t: u32) -> u32 { if (t == DET_NONE || HEAD[t] >= LEN[t]) { return DET_NONE; } return t * K + HEAD[t]; }
 

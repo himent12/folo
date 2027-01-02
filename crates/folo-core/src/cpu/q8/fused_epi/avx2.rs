@@ -218,8 +218,8 @@ unsafe fn apply_epi_256_row3_silu<const OUT_U8: bool, const FROM_F32: bool, cons
         tmp.0[0] = quant_row(0);
         let q1 = quant_row(1);
         let z01 = _mm256_broadcastsi128_si256(_mm_loadu_si128(ge.z01.as_ptr() as *const __m128i));
-        for k in 0..3 {
-            tmp.0[0][k] = _mm256_adds_epi16(_mm256_packs_epi32(tmp.0[0][k], q1[k]), z01);
+        for (dst, &q) in tmp.0[0].iter_mut().zip(&q1) {
+            *dst = _mm256_adds_epi16(_mm256_packs_epi32(*dst, q), z01);
         }
         tmp.0[1] = quant_row(2);
         let q3 = quant_row(3);
@@ -227,11 +227,11 @@ unsafe fn apply_epi_256_row3_silu<const OUT_U8: bool, const FROM_F32: bool, cons
             _mm256_broadcastsi128_si256(_mm_loadu_si128(ge.z23.as_ptr() as *const __m128i)),
             c4_transpose_mask(),
         );
-        for k in 0..3 {
-            let p23 = _mm256_adds_epi16(_mm256_packs_epi32(tmp.0[1][k], q3[k]), z23);
+        for (k, ((&a, &b), &q)) in tmp.0[0].iter().zip(&tmp.0[1]).zip(&q3).enumerate() {
+            let p23 = _mm256_adds_epi16(_mm256_packs_epi32(b, q), z23);
             _mm256_storeu_si256(
                 q_dst.add(8 * k) as *mut __m256i,
-                _mm256_shuffle_epi8(_mm256_packus_epi16(tmp.0[0][k], p23), transpose),
+                _mm256_shuffle_epi8(_mm256_packus_epi16(a, p23), transpose),
             );
         }
     }

@@ -94,14 +94,8 @@ impl Bufs {
                 return ctx.alloc(dtype.bytes(len)).unwrap();
             }
             let block: Vec<f32> = (0..65_521.min(len)).map(|_| rng.range(-0.7, 0.7)).collect();
-            let data = block.iter().copied().cycle().take(len);
-            match dtype {
-                DType::F32 => ctx.upload(bytemuck::cast_slice(&data.collect::<Vec<f32>>())),
-                DType::F16 => {
-                    ctx.upload(&data.flat_map(|v| half::f16::from_f32(v).to_le_bytes()).collect::<Vec<u8>>())
-                }
-            }
-            .unwrap()
+            let data: Vec<f32> = block.iter().copied().cycle().take(len).collect();
+            common::upload_f32_as(ctx, &data, dtype)
         });
         let mask = match case.mask {
             Mask::None => None,

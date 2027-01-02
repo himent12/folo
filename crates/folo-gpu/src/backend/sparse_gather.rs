@@ -4,11 +4,11 @@
 use folo_core::{DType as CoreDType, Error, Result, Tensor};
 
 use super::convert::{Core, elem};
-use super::storage::{alloc_poison_min4, dense_raw_view};
+use super::storage::{alloc_poison_min4, dense_raw_views};
 use super::tensor_from_buffer;
 use super::validate::{
-    check_device_eq, check_empty_views, check_gen, check_views_dev_dt, ctx_ready, prep_f32_grad,
-    storage_bytes_fit,
+    check_device_eq, check_empty_views, check_gen, check_views_dev_dt, checked_shape_numel, ctx_ready,
+    prep_f32_grad, storage_bytes_fit,
 };
 use crate::kernels::strided;
 use crate::profile;
@@ -45,17 +45,9 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
     let track = folo_core::is_grad_enabled() && x.requires_grad();
     let Some(ctx) = ctx_ready(dev, if track { 4 } else { 3 }, false) else { return Ok(None) };
 
-    // Check both left-to-right (`Shape::numel`) and right-to-left (`Shape::contiguous_strides`)
-    // subproducts so zero-dim shapes like `[2, usize::MAX, 0]` or `[0, usize::MAX, 2]` cannot panic.
-    let (Some(bd), Some(x_inner), Some(y_inner)) = (b.checked_mul(d), d.checked_mul(hw), d.checked_mul(e))
+    let (Some(x_elems), Some(y_elems), Some(idx_elems)) =
+        (checked_shape_numel(&[b, d, hw]), checked_shape_numel(&[b, d, e]), b.checked_mul(e))
     else {
-        return Ok(None);
-    };
-    let (Some(x_elems), Some(y_elems), Some(idx_elems)) = (
-        bd.checked_mul(hw).filter(|&n| b.checked_mul(x_inner) == Some(n)),
-        bd.checked_mul(e).filter(|&n| b.checked_mul(y_inner) == Some(n)),
-        b.checked_mul(e),
-    ) else {
         return Ok(None);
     };
     if x_elems.max(y_elems).max(idx_elems) > u32::MAX as usize {
@@ -73,9 +65,6 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
         return Ok(None);
     }
 
-    // Keep the caller's detached `idx` view (preserving its original `StorageCell` even for
-    // `narrow`/strided views) and hold deduplicated read locks across both forward and backward
-    // dispatches while verifying `storage_write_generation()` under the guard.
     let idx_saved = idx.detach();
     let _p = profile::scope(|| format!("gather_last_shared {b}x{d}x{hw} e={e}"));
     let out_buf = alloc_poison_min4(&ctx, CoreDType::F32, y_elems)?;
@@ -88,8 +77,7 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
                 ctx.clear(out_buf.raw(), y_bytes);
             }
         } else {
-            let xd = dense_raw_view(&ctx, &views[0], OP)?;
-            let id = dense_raw_view(&ctx, &views[1], OP)?;
+            let [xd, id] = dense_raw_views(&ctx, views, OP)?;
             strided::gather_last_shared(&ctx, xd.raw(), id.raw(), (b, d, hw, e), out_buf.raw()).core()?;
         }
         Ok(write_gen)
@@ -113,8 +101,7 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
                 Tensor::with_views(&[&g_f32, &idx_saved], |views| -> Result<()> {
                     check_views_dev_dt(OP_BWD, dev, views, &[CoreDType::F32, CoreDType::U32])?;
                     check_gen(OP_NODE, &idx_saved, idx_gen)?;
-                    let gd = dense_raw_view(&ctx_bwd, &views[0], OP_BWD)?;
-                    let id = dense_raw_view(&ctx_bwd, &views[1], OP_BWD)?;
+                    let [gd, id] = dense_raw_views(&ctx_bwd, views, OP_BWD)?;
                     let _p = profile::scope(|| format!("gather_last_shared_bwd {b}x{d}x{hw} e={e}"));
                     strided::gather_last_shared_backward(
                         &ctx_bwd,

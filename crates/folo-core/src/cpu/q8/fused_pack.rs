@@ -97,70 +97,80 @@ pub(super) fn bmode_parts<'a>(
     }
 }
 
-/// Pack `count` full `NR`-word chunks from every `(base, g_cnt)` part into 32-byte aligned `dst`.
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn pack_chunks_24(
-    parts: impl Iterator<Item = (*const u32, usize)>,
-    total_ks: usize,
-    hw: usize,
-    col0: usize,
-    count: usize,
-    dst: *mut u32,
-) {
-    let (stride, mut pg) = (total_ks * NR, 0usize);
-    // SAFETY: pointer bounds and 32-byte alignment of `dst` guaranteed by caller.
-    unsafe {
-        for (base, g_cnt) in parts {
-            if g_cnt == 0 {
-                continue;
-            }
-            let mut src_p = base.add(col0);
-            for _ in 0..g_cnt {
-                let (mut sp, mut dp) = (src_p, dst.add(pg * NR));
-                for _ in 0..count {
-                    for v in 0..3 {
-                        _mm256_store_si256(
-                            dp.add(8 * v) as *mut __m256i,
-                            _mm256_loadu_si256(sp.add(8 * v) as *const __m256i),
-                        );
+/// Shared `pack_chunks` and `pack_tail` generators for 256-bit (`NR = 24`) and 512-bit (`NR512 = 48`) panels.
+macro_rules! define_pack_panel_fns {
+    ($chunks_fn:ident, $tail_fn:ident, $feat:literal, $nr:expr, $lanes:literal, $vty:ty, $ld:ident, $st:ident) => {
+        #[target_feature(enable = $feat)]
+        #[inline]
+        unsafe fn $chunks_fn(
+            parts: impl Iterator<Item = (*const u32, usize)>,
+            total_ks: usize,
+            hw: usize,
+            col0: usize,
+            count: usize,
+            dst: *mut u32,
+        ) {
+            let (stride, mut pg) = (total_ks * $nr, 0usize);
+            // SAFETY: pointer bounds and vector alignment of `dst` guaranteed by caller.
+            unsafe {
+                for (base, g_cnt) in parts {
+                    if g_cnt == 0 {
+                        continue;
                     }
-                    (sp, dp) = (sp.add(NR), dp.wrapping_add(stride));
+                    let mut src_p = base.add(col0);
+                    for _ in 0..g_cnt {
+                        let (mut sp, mut dp) = (src_p, dst.add(pg * $nr));
+                        for _ in 0..count {
+                            for v in 0..3 {
+                                $st(dp.add($lanes * v) as *mut $vty, $ld(sp.add($lanes * v) as *const $vty));
+                            }
+                            (sp, dp) = (sp.wrapping_add($nr), dp.wrapping_add(stride));
+                        }
+                        (src_p, pg) = (src_p.wrapping_add(hw), pg + 1);
+                    }
                 }
-                (src_p, pg) = (src_p.wrapping_add(hw), pg + 1);
             }
         }
-    }
-}
 
-/// Pack one tail chunk (`VECS * 8` readable words at `col`) from every `(base, g_cnt)` part into `dp`.
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn pack_tail_vecs<const VECS: usize>(
-    parts: impl Iterator<Item = (*const u32, usize)>,
-    hw: usize,
-    col: usize,
-    mut dp: *mut u32,
-) {
-    // SAFETY: pointer bounds and 32-byte alignment of `dp` guaranteed by caller.
-    unsafe {
-        for (base, g_cnt) in parts {
-            if g_cnt == 0 {
-                continue;
-            }
-            let mut sp = base.add(col);
-            for _ in 0..g_cnt {
-                for v in 0..VECS {
-                    _mm256_store_si256(
-                        dp.add(8 * v) as *mut __m256i,
-                        _mm256_loadu_si256(sp.add(8 * v) as *const __m256i),
-                    );
+        #[target_feature(enable = $feat)]
+        #[inline]
+        pub(super) unsafe fn $tail_fn<const VECS: usize>(
+            parts: impl Iterator<Item = (*const u32, usize)>,
+            hw: usize,
+            col: usize,
+            mut dp: *mut u32,
+            dst_stride: usize,
+        ) {
+            // SAFETY: pointer bounds and vector alignment of `dp` guaranteed by caller.
+            unsafe {
+                for (base, g_cnt) in parts {
+                    if g_cnt == 0 {
+                        continue;
+                    }
+                    let mut sp = base.add(col);
+                    for _ in 0..g_cnt {
+                        for v in 0..VECS {
+                            $st(dp.add($lanes * v) as *mut $vty, $ld(sp.add($lanes * v) as *const $vty));
+                        }
+                        (sp, dp) = (sp.wrapping_add(hw), dp.wrapping_add(dst_stride));
+                    }
                 }
-                (sp, dp) = (sp.wrapping_add(hw), dp.wrapping_add(NR));
             }
         }
-    }
+    };
 }
+pub(super) use define_pack_panel_fns;
+
+define_pack_panel_fns!(
+    pack_chunks_24,
+    pack_tail_vecs,
+    "avx2",
+    NR,
+    8,
+    __m256i,
+    _mm256_loadu_si256,
+    _mm256_store_si256
+);
 
 macro_rules! define_packed_1x1_isa {
     (mod $mod_name:ident, feature = $feat:literal, dp_mode = $dp_mode:ident, unroll4 = $unroll4:literal) => {
@@ -237,7 +247,7 @@ macro_rules! define_packed_1x1_isa {
                         let cols = NR.min($tc.r_n - col);
                         macro_rules! tail {
                             ($v:literal) => {{
-                                pack_tail_vecs::<$v>($parts_iter, $hw, col, packed.as_mut_ptr());
+                                pack_tail_vecs::<$v>($parts_iter, $hw, col, packed.as_mut_ptr(), NR);
                                 for g in $tc.ob_start..$tc.ob_end {
                                     let grp = $prep_g!(g);
                                     $run_tile!($v, g, &grp, packed.as_ptr(), col, cols);

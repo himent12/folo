@@ -88,6 +88,24 @@ fn checked_leading_and_total(dims: &[usize], last: usize) -> Option<(usize, usiz
     (total == rev).then_some((lead, total))
 }
 
+fn check_nonneg_finite(op: &'static str, name: &str, v: f32) -> Result<()> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(inv_arg(op, format!("{name} must be finite and >= 0, got {v}")));
+    }
+    Ok(())
+}
+
+fn check_pos_finite(op: &'static str, name: &str, v: f32) -> Result<()> {
+    if !v.is_finite() || v <= 0.0 {
+        return Err(inv_arg(op, format!("{name} must be finite and > 0, got {v}")));
+    }
+    Ok(())
+}
+
+fn check_f32_all(ts: &[&Tensor]) -> bool {
+    ts.iter().all(|t| t.dtype() == CoreDType::F32)
+}
+
 fn slice_of<'a>((d, off): &'a (Dense<'a>, usize)) -> BufSlice<'a> {
     BufSlice::new(d.raw(), *off)
 }
@@ -215,47 +233,27 @@ pub fn try_sparse_cdn_box_loss(
     const OP_DEC_NODE: &str = "sparse_cdn_decode_gpu";
 
     let dev = d_box.device();
-    check_device_eq(OP, dev, dn_box_base.device())?;
-    check_device_eq(OP, dev, anchors_and_weight.device())?;
-    check_device_eq(OP, dev, gt_boxes.device())?;
-    if let Some(di) = d_iou {
-        check_device_eq(OP, dev, di.device())?;
+    for t in [dn_box_base, anchors_and_weight, gt_boxes].into_iter().chain(d_iou) {
+        check_device_eq(OP, dev, t.device())?;
     }
     if cfg.reg_max < 2 {
         return Err(inv_arg(OP, format!("reg_max must be >= 2, got {}", cfg.reg_max)));
     }
-    if !cfg.img_w.is_finite() || cfg.img_w <= 0.0 || !cfg.img_h.is_finite() || cfg.img_h <= 0.0 {
-        return Err(inv_arg(
-            OP,
-            format!("img_w/img_h must be finite and > 0, got ({}, {})", cfg.img_w, cfg.img_h),
-        ));
-    }
-    if !cfg.box_scale.is_finite() || cfg.box_scale < 0.0 || !cfg.iou_scale.is_finite() || cfg.iou_scale < 0.0
-    {
-        return Err(inv_arg(
-            OP,
-            format!(
-                "box_scale/iou_scale must be finite and >= 0, got ({}, {})",
-                cfg.box_scale, cfg.iou_scale
-            ),
-        ));
-    }
+    check_pos_finite(OP, "img_w", cfg.img_w)?;
+    check_pos_finite(OP, "img_h", cfg.img_h)?;
+    check_nonneg_finite(OP, "box_scale", cfg.box_scale)?;
+    check_nonneg_finite(OP, "iou_scale", cfg.iou_scale)?;
     if dev.is_cpu() {
         return Ok(None);
     }
 
     let grad_on = folo_core::is_grad_enabled();
-    if grad_on
-        && (dn_box_base.requires_grad() || anchors_and_weight.requires_grad() || gt_boxes.requires_grad())
-    {
+    if grad_on && [dn_box_base, anchors_and_weight, gt_boxes].iter().any(|t| t.requires_grad()) {
         return Ok(None);
     }
-    let has_iou = d_iou.is_some() && cfg.iou_scale > 0.0;
-    let active_iou = has_iou.then(|| d_iou.expect("has_iou"));
-    if dn_box_base.dtype() != CoreDType::F32
-        || d_box.dtype() != CoreDType::F32
-        || anchors_and_weight.dtype() != CoreDType::F32
-        || gt_boxes.dtype() != CoreDType::F32
+    let active_iou = d_iou.filter(|_| cfg.iou_scale > 0.0);
+    let has_iou = active_iou.is_some();
+    if !check_f32_all(&[dn_box_base, d_box, anchors_and_weight, gt_boxes])
         || active_iou.is_some_and(|t| t.dtype() != CoreDType::F32)
     {
         return Ok(None);
@@ -513,28 +511,14 @@ pub fn try_sparse_cdn_cls_loss(
     for other in [dn_cls_base, pos_onehot, pos_weight, active_mask, iou_det] {
         check_device_eq(OP, dev, other.device())?;
     }
-    if !cfg.cls_scale.is_finite() || cfg.cls_scale < 0.0 {
-        return Err(inv_arg(OP, format!("cls_scale must be finite and >= 0, got {}", cfg.cls_scale)));
-    }
+    check_nonneg_finite(OP, "cls_scale", cfg.cls_scale)?;
     match cfg.cls_loss {
-        ClsLossKind::Bce if !cfg.mal_gamma.is_finite() || cfg.mal_gamma < 0.0 => {
-            return Err(inv_arg(OP, format!("mal_gamma must be finite and >= 0, got {}", cfg.mal_gamma)));
+        ClsLossKind::Bce => check_nonneg_finite(OP, "mal_gamma", cfg.mal_gamma)?,
+        ClsLossKind::Vfl => {
+            check_nonneg_finite(OP, "vfl_alpha", cfg.vfl_alpha)?;
+            check_nonneg_finite(OP, "vfl_gamma", cfg.vfl_gamma)?;
         }
-        ClsLossKind::Vfl
-            if !cfg.vfl_alpha.is_finite()
-                || cfg.vfl_alpha < 0.0
-                || !cfg.vfl_gamma.is_finite()
-                || cfg.vfl_gamma < 0.0 =>
-        {
-            return Err(inv_arg(
-                OP,
-                format!("invalid vfl_alpha={} / vfl_gamma={}", cfg.vfl_alpha, cfg.vfl_gamma),
-            ));
-        }
-        ClsLossKind::Qfl if !cfg.qfl_beta.is_finite() || cfg.qfl_beta < 0.0 => {
-            return Err(inv_arg(OP, format!("qfl_beta must be finite and >= 0, got {}", cfg.qfl_beta)));
-        }
-        _ => {}
+        ClsLossKind::Qfl => check_nonneg_finite(OP, "qfl_beta", cfg.qfl_beta)?,
     }
     if dev.is_cpu() {
         return Ok(None);
@@ -542,18 +526,11 @@ pub fn try_sparse_cdn_cls_loss(
 
     let grad_on = folo_core::is_grad_enabled();
     if grad_on
-        && (dn_cls_base.requires_grad()
-            || pos_onehot.requires_grad()
-            || pos_weight.requires_grad()
-            || active_mask.requires_grad()
-            || iou_det.requires_grad())
+        && [dn_cls_base, pos_onehot, pos_weight, active_mask, iou_det].iter().any(|t| t.requires_grad())
     {
         return Ok(None);
     }
-    if [dn_cls_base, d_cls, pos_onehot, pos_weight, active_mask, iou_det]
-        .iter()
-        .any(|t| t.dtype() != CoreDType::F32)
-    {
+    if !check_f32_all(&[dn_cls_base, d_cls, pos_onehot, pos_weight, active_mask, iou_det]) {
         return Ok(None);
     }
     if dn_cls_base.dims() != d_cls.dims() || d_cls.rank() < 2 {

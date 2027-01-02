@@ -4,9 +4,9 @@
 use folo_core::{DType, Grads, NormAct, Result, Tensor};
 
 use super::fixtures::{
-    assert_close_t, assert_registered, assert_traced_ops, check, check_modulated_norm,
+    assert_close_t, assert_f16_ov4, assert_registered, assert_traced_ops, check, check_modulated_norm,
     check_plans_replay_many, check_selective_grads, dev, f16_dtypes, f16_randn, f16_round, f32_t, f32_v,
-    force_no_subgroups, lift, randn, randn_s, randn_w, to_dev,
+    for_portable, g_slice, lift, randn, randn_s, randn_w, to_dev, to_dev_all,
 };
 use crate::tests::{alloc_private_dev, trace_with};
 
@@ -34,11 +34,10 @@ fn layer_norm_adaln_matches_cpu_all_paths() {
         );
         let big = shape.iter().product::<usize>() >= 8192;
         let tol = if big { 3e-3 } else { 3e-4 };
-        for portable in [false, true] {
+        for_portable(|portable| {
             if big && portable {
-                continue;
+                return;
             }
-            let _fg = force_no_subgroups(portable);
             check(
                 dev,
                 &[x.clone(), sc.clone(), sh.clone()],
@@ -55,7 +54,7 @@ fn layer_norm_adaln_matches_cpu_all_paths() {
                 &format!("adaln af {label} p={portable}"),
                 |v| v[0].layer_norm_adaln(Some(&v[1]), Some(&v[2]), Some(&v[3]), Some(&v[4]), 1e-5),
             );
-        }
+        });
     }
 
     let (x, w, b) = (randn(&[3, 8, 16], 5201), randn_w(&[16], 5202), randn(&[16], 5203));
@@ -242,30 +241,21 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
             .all(|v| (v - 280_000.0).abs() < 1e2)
         );
 
-        let sh_ov = Tensor::from_slice(&[65_520.0f32, 65_519.0, f32::NAN, 1.0], [1, 4])
-            .unwrap()
-            .to_device(dev)
-            .unwrap();
-        let y_ov = f32_v(
+        let sh_ov = g_slice(&[65_520.0f32, 65_519.0, f32::NAN, 1.0], [1, 4], dev);
+        assert_f16_ov4(&f32_v(
             &to_dev(&Tensor::ones([1, 2, 4]), dev, DType::F16)
                 .layer_norm_adaln(None, None, None, Some(&sh_ov), 1.0)
                 .unwrap(),
+        ));
+        let [sw_a, sw_b] = to_dev_all(
+            [
+                &Tensor::from_slice(&[20.0f32, 10.0, f32::NAN, 2.0], [4]).unwrap(),
+                &Tensor::from_slice(&[3_276.0f32, 6_552.0, 1.0, 2.0], [4]).unwrap(),
+            ],
+            dev,
+            DType::F16,
         );
-        assert!(
-            y_ov[0] == f32::INFINITY
-                && (y_ov[1] - 65_504.0).abs() < 1.0
-                && y_ov[2].is_nan()
-                && (y_ov[3] - 1.0).abs() < 1e-2
-        );
-        let ys_ov = f32_v(
-            &to_dev(&Tensor::from_slice(&[20.0f32, 10.0, f32::NAN, 2.0], [4]).unwrap(), dev, DType::F16)
-                .swiglu(&to_dev(
-                    &Tensor::from_slice(&[3_276.0f32, 6_552.0, 1.0, 2.0], [4]).unwrap(),
-                    dev,
-                    DType::F16,
-                ))
-                .unwrap(),
-        );
+        let ys_ov = f32_v(&sw_a.swiglu(&sw_b).unwrap());
         assert!(
             ys_ov[0] == f32::INFINITY
                 && (ys_ov[1] - 65_504.0).abs() < 1.0

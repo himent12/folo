@@ -4,7 +4,9 @@
 use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::convert::{Core, kdt};
-use super::storage::{Dense, alloc_min4, alloc_opt_min4, dense_raw_view, detached_dense_tensor};
+use super::storage::{
+    Dense, alloc_min4, alloc_opt_min4, dense_raw_view, dense_raw_views, detached_dense_tensor,
+};
 use super::tensor_from_buffer;
 use super::validate::{
     align_grad, check_device_eq, check_dtype_eq, check_shape_eq, ctx_ready, inv_shape, is_gpu_float,
@@ -74,7 +76,8 @@ pub fn try_ws_repconv_fold(
 
     let _p = profile::scope(|| format!("ws_repconv_fold_fwd {co}x{ci} gid={} {dt:?}", has_gamma_id as u8));
     let out_buf = Tensor::with_views(inputs, |views| -> Result<GpuBuffer> {
-        let bufs = views.iter().map(|v| dense_raw_view(&ctx, v, OP)).collect::<Result<Vec<_>>>()?;
+        let bufs: [Dense<'_>; 4] = dense_raw_views(&ctx, views, OP)?;
+        let gid = views.get(4).map(|v| dense_raw_view(&ctx, v, OP)).transpose()?;
         let out = ctx.alloc(out_bytes.max(4)).core()?;
         if pairs > 0 {
             vision::ws_repconv_fold_fwd(
@@ -83,7 +86,7 @@ pub fn try_ws_repconv_fold(
                 bufs[1].raw(),
                 bufs[2].raw(),
                 bufs[3].raw(),
-                bufs.get(4).map(Dense::raw),
+                gid.as_ref().map(Dense::raw),
                 out.raw(),
                 [co, ci],
                 k_dtype,

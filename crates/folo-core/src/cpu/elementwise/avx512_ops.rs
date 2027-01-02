@@ -29,95 +29,36 @@ pub(crate) fn has_avx512f() -> bool {
 // Pure AVX-512F op table for shared transcendental macros
 // ---------------------------------------------------------------------------
 
+#[rustfmt::skip]
 macro_rules! avx512_v {
-    (ty) => {
-        __m512
-    };
-    (splat $x:expr) => {
-        _mm512_set1_ps($x)
-    };
-    (isplat $x:expr) => {
-        _mm512_set1_epi32($x)
-    };
-    (add $a:expr, $b:expr) => {
-        _mm512_add_ps($a, $b)
-    };
-    (sub $a:expr, $b:expr) => {
-        _mm512_sub_ps($a, $b)
-    };
-    (mul $a:expr, $b:expr) => {
-        _mm512_mul_ps($a, $b)
-    };
-    (div $a:expr, $b:expr) => {
-        _mm512_div_ps($a, $b)
-    };
-    (abs $a:expr) => {
-        _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(0x7FFF_FFFF)))
-    };
-    (neg_abs $a:expr) => {
-        _mm512_castsi512_ps(_mm512_or_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(i32::MIN)))
-    };
-    (select_sign $pos:expr, $neg:expr, $x:expr) => {
-        _mm512_mask_blend_ps(
-            _mm512_cmpgt_epi32_mask(_mm512_setzero_si512(), _mm512_castps_si512($x)),
-            $pos,
-            $neg,
-        )
-    };
-    (sign $a:expr) => {
-        _mm512_and_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(i32::MIN))
-    };
-    (or_sign $a:expr, $s:expr) => {
-        _mm512_castsi512_ps(_mm512_or_epi32(_mm512_castps_si512($a), $s))
-    };
-    (max_b $a:expr, $b:expr) => {
-        _mm512_max_ps($a, $b)
-    };
-    (min_b $a:expr, $b:expr) => {
-        _mm512_min_ps($a, $b)
-    };
-    (ge $a:expr, $b:expr) => {
-        _mm512_cmp_ps_mask::<_CMP_GE_OQ>($a, $b)
-    };
-    (lt $a:expr, $b:expr) => {
-        _mm512_cmp_ps_mask::<_CMP_LT_OQ>($a, $b)
-    };
-    (eq $a:expr, $b:expr) => {
-        _mm512_cmp_ps_mask::<_CMP_EQ_OQ>($a, $b)
-    };
-    (is_nan $a:expr) => {
-        _mm512_cmp_ps_mask::<_CMP_UNORD_Q>($a, $a)
-    };
-    (select $m:expr, $t:expr, $f:expr) => {
-        _mm512_mask_blend_ps($m, $f, $t)
-    };
-    (cast_i $a:expr) => {
-        _mm512_castps_si512($a)
-    };
-    (cast_f $a:expr) => {
-        _mm512_castsi512_ps($a)
-    };
-    (iadd $a:expr, $b:expr) => {
-        _mm512_add_epi32($a, $b)
-    };
-    (isub $a:expr, $b:expr) => {
-        _mm512_sub_epi32($a, $b)
-    };
-    (iand $a:expr, $b:expr) => {
-        _mm512_and_epi32($a, $b)
-    };
-    (ishr $a:expr, $k:literal) => {
-        _mm512_srai_epi32::<$k>($a)
-    };
-    (ishl $a:expr, $k:literal) => {
-        _mm512_slli_epi32::<$k>($a)
-    };
-    (itof $a:expr) => {
-        _mm512_cvtepi32_ps($a)
-    };
-    (mask_i $m:expr, $val:expr) => {
-        _mm512_maskz_mov_epi32($m, _mm512_set1_epi32($val))
-    };
+    (ty) => { __m512 };
+    (splat $x:expr) => { _mm512_set1_ps($x) };
+    (isplat $x:expr) => { _mm512_set1_epi32($x) };
+    (add $a:expr, $b:expr) => { _mm512_add_ps($a, $b) };
+    (sub $a:expr, $b:expr) => { _mm512_sub_ps($a, $b) };
+    (mul $a:expr, $b:expr) => { _mm512_mul_ps($a, $b) };
+    (div $a:expr, $b:expr) => { _mm512_div_ps($a, $b) };
+    (abs $a:expr) => { _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(0x7FFF_FFFF))) };
+    (neg_abs $a:expr) => { _mm512_castsi512_ps(_mm512_or_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(i32::MIN))) };
+    (select_sign $pos:expr, $neg:expr, $x:expr) => { _mm512_mask_blend_ps(_mm512_cmpgt_epi32_mask(_mm512_setzero_si512(), _mm512_castps_si512($x)), $pos, $neg) };
+    (sign $a:expr) => { _mm512_and_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(i32::MIN)) };
+    (or_sign $a:expr, $s:expr) => { _mm512_castsi512_ps(_mm512_or_epi32(_mm512_castps_si512($a), $s)) };
+    (max_b $a:expr, $b:expr) => { _mm512_max_ps($a, $b) };
+    (min_b $a:expr, $b:expr) => { _mm512_min_ps($a, $b) };
+    (ge $a:expr, $b:expr) => { _mm512_cmp_ps_mask::<_CMP_GE_OQ>($a, $b) };
+    (lt $a:expr, $b:expr) => { _mm512_cmp_ps_mask::<_CMP_LT_OQ>($a, $b) };
+    (eq $a:expr, $b:expr) => { _mm512_cmp_ps_mask::<_CMP_EQ_OQ>($a, $b) };
+    (is_nan $a:expr) => { _mm512_cmp_ps_mask::<_CMP_UNORD_Q>($a, $a) };
+    (select $m:expr, $t:expr, $f:expr) => { _mm512_mask_blend_ps($m, $f, $t) };
+    (cast_i $a:expr) => { _mm512_castps_si512($a) };
+    (cast_f $a:expr) => { _mm512_castsi512_ps($a) };
+    (iadd $a:expr, $b:expr) => { _mm512_add_epi32($a, $b) };
+    (isub $a:expr, $b:expr) => { _mm512_sub_epi32($a, $b) };
+    (iand $a:expr, $b:expr) => { _mm512_and_epi32($a, $b) };
+    (ishr $a:expr, $k:literal) => { _mm512_srai_epi32::<$k>($a) };
+    (ishl $a:expr, $k:literal) => { _mm512_slli_epi32::<$k>($a) };
+    (itof $a:expr) => { _mm512_cvtepi32_ps($a) };
+    (mask_i $m:expr, $val:expr) => { _mm512_maskz_mov_epi32($m, _mm512_set1_epi32($val)) };
 }
 
 define_exp_silu!(

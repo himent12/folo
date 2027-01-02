@@ -53,124 +53,55 @@ pub struct MaskBuf<'a> {
 }
 
 const ONLINE_HELPERS: &str = "\
-fn online_step(st: vec2<f32>, x: f32, neg_inf: f32) -> vec2<f32> {\n\
-  let m = st.x; var d = st.y;\n\
-  if (x > m) { if (d == 0.0) { return vec2<f32>(x, 1.0); } return vec2<f32>(x, d * exp(m - x) + 1.0); }\n\
-  if (x == m) { if (x != neg_inf) { d += 1.0; } return vec2<f32>(m, d); }\n\
-  return vec2<f32>(m, d + exp(x - m));\n\
-}\n\
-fn online_merge(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {\n\
-  if (a.y == 0.0) { return b; }\n\
-  if (b.y == 0.0) { return a; }\n\
-  if (a.x > b.x) { return vec2<f32>(a.x, a.y + b.y * exp(b.x - a.x)); }\n\
-  if (b.x > a.x) { return vec2<f32>(b.x, b.y + a.y * exp(a.x - b.x)); }\n\
-  return vec2<f32>(a.x, a.y + b.y);\n\
-}\n\
-fn softmax_norm_ms(st: vec2<f32>) -> vec2<f32> {\n\
-  var m = st.x; var s = st.y;\n\
-  if ((bitcast<u32>(m) & 0x7fffffffu) >= 0x7f800000u) { if (m > 0.0) { s = s + m; } m = 0.0; }\n\
-  return vec2<f32>(m, s);\n\
-}\n\
+fn online_step(st: vec2<f32>, x: f32, neg_inf: f32) -> vec2<f32> { let m = st.x; var d = st.y; if (x > m) { if (d == 0.0) { return vec2<f32>(x, 1.0); } return vec2<f32>(x, d * exp(m - x) + 1.0); } if (x == m) { if (x != neg_inf) { d += 1.0; } return vec2<f32>(m, d); } return vec2<f32>(m, d + exp(x - m)); }\n\
+fn online_merge(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> { if (a.y == 0.0) { return b; } if (b.y == 0.0) { return a; } if (a.x > b.x) { return vec2<f32>(a.x, a.y + b.y * exp(b.x - a.x)); } if (b.x > a.x) { return vec2<f32>(b.x, b.y + a.y * exp(a.x - b.x)); } return vec2<f32>(a.x, a.y + b.y); }\n\
+fn softmax_norm_ms(st: vec2<f32>) -> vec2<f32> { var m = st.x; var s = st.y; if ((bitcast<u32>(m) & 0x7fffffffu) >= 0x7f800000u) { if (m > 0.0) { s = s + m; } m = 0.0; } return vec2<f32>(m, s); }\n\
 fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }\n";
 
-const SBM_FINISH: &str = "\
-  if (!valid) { return; }\n\
-  let ms = softmax_norm_ms(st); let m = ms.x;\n\
-  let zero_den = ms.y == 0.0;\n\
-  let k = select(1.0 / ms.y, 0.0, zero_den);\n\
-  let qnan = V(qnan_f());\n";
+const SBM_FINISH: &str = "  if (!valid) { return; } let ms = softmax_norm_ms(st); let m = ms.x; let zero_den = ms.y == 0.0; let k = select(1.0 / ms.y, 0.0, zero_den); let qnan = V(qnan_f());\n";
 
 fn emit_cached_4(idx: &str, step: u32, reduce: &str) -> String {
     let (s1, s2, s3) = (step, step * 2, step * 3);
     format!(
-        "  let u0 = {idx}; let u1 = {idx} + {s1}u; let u2 = {idx} + {s2}u; let u3 = {idx} + {s3}u;\n\
-         \x20 var v0 = V(0.0); var v1 = V(0.0); var v2 = V(0.0); var v3 = V(0.0);\n\
-         \x20 if (valid) {{\n\
-         \x20   if (u0 < units) {{ v0 = load_logit(base, mbase, u0); st = online_step_v(st, v0, neg_inf); }}\n\
-         \x20   if (u1 < units) {{ v1 = load_logit(base, mbase, u1); st = online_step_v(st, v1, neg_inf); }}\n\
-         \x20   if (u2 < units) {{ v2 = load_logit(base, mbase, u2); st = online_step_v(st, v2, neg_inf); }}\n\
-         \x20   if (u3 < units) {{ v3 = load_logit(base, mbase, u3); st = online_step_v(st, v3, neg_inf); }}\n\
-         \x20 }}\n\
+        "  let u0 = {idx}; let u1 = {idx} + {s1}u; let u2 = {idx} + {s2}u; let u3 = {idx} + {s3}u; var v0 = V(0.0); var v1 = V(0.0); var v2 = V(0.0); var v3 = V(0.0);\n\
+         \x20 if (valid) {{ if (u0 < units) {{ v0 = load_logit(base, mbase, u0); st = online_step_v(st, v0, neg_inf); }} if (u1 < units) {{ v1 = load_logit(base, mbase, u1); st = online_step_v(st, v1, neg_inf); }} if (u2 < units) {{ v2 = load_logit(base, mbase, u2); st = online_step_v(st, v2, neg_inf); }} if (u3 < units) {{ v3 = load_logit(base, mbase, u3); st = online_step_v(st, v3, neg_inf); }} }}\n\
          \x20 st = {reduce};\n{SBM_FINISH}\
-         \x20 if (u0 < units) {{ Y[base + u0] = softmax_out(v0, m, k, zero_den, qnan); }}\n\
-         \x20 if (u1 < units) {{ Y[base + u1] = softmax_out(v1, m, k, zero_den, qnan); }}\n\
-         \x20 if (u2 < units) {{ Y[base + u2] = softmax_out(v2, m, k, zero_den, qnan); }}\n\
-         \x20 if (u3 < units) {{ Y[base + u3] = softmax_out(v3, m, k, zero_den, qnan); }}\n"
+         \x20 if (u0 < units) {{ Y[base + u0] = softmax_out(v0, m, k, zero_den, qnan); }} if (u1 < units) {{ Y[base + u1] = softmax_out(v1, m, k, zero_den, qnan); }} if (u2 < units) {{ Y[base + u2] = softmax_out(v2, m, k, zero_den, qnan); }} if (u3 < units) {{ Y[base + u3] = softmax_out(v3, m, k, zero_den, qnan); }}\n"
     )
 }
 
 fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
-    let vec = s.get_bool("VEC4");
-    let warp = s.get_bool("WARP_ROW");
-    let sg = s.is_subgroups();
+    let (vec, warp, sg) = (s.get_bool("VEC4"), s.get_bool("WARP_ROW"), s.is_subgroups());
     let v_ty = if vec { "vec4<f32>" } else { "f32" };
     let step_v = if vec {
-        "fn online_step_v(st: vec2<f32>, v: vec4<f32>, neg_inf: f32) -> vec2<f32> {\n\
-           var s = online_step(st, v.x, neg_inf);\n\
-           s = online_step(s, v.y, neg_inf);\n\
-           s = online_step(s, v.z, neg_inf);\n\
-           return online_step(s, v.w, neg_inf);\n\
-         }\n"
+        "fn online_step_v(st: vec2<f32>, v: vec4<f32>, neg_inf: f32) -> vec2<f32> { return online_step(online_step(online_step(online_step(st, v.x, neg_inf), v.y, neg_inf), v.z, neg_inf), v.w, neg_inf); }\n"
     } else {
         "fn online_step_v(st: vec2<f32>, v: f32, neg_inf: f32) -> vec2<f32> { return online_step(st, v, neg_inf); }\n"
     };
     let binds = emit_binds(&[("SCORES", "V"), ("BIAS", "V"), ("MASK", "V")], &[("Y", "V")]);
     let common = format!(
         "alias V = {v_ty};\n{binds}{ONLINE_HELPERS}{step_v}\
-         fn mask_row_base(row: u32) -> u32 {{\n\
-           if (!HAS_MASK) {{ return 0u; }}\n\
-           let h = pu(3u); let m = pu(4u);\n\
-           let mi = row % m; let rem = row / m; let hi = rem % h; let bi = rem / h;\n\
-           return bi * pu(5u) + hi * pu(6u) + mi * pu(7u);\n\
-         }}\n\
-         fn load_logit(base: u32, mbase: u32, u: u32) -> V {{\n\
-           var v = SCORES[base + u] + BIAS[base + u];\n\
-           if (HAS_MASK) {{ v += MASK[mbase + u]; }}\n\
-           return v;\n\
-         }}\n\
-         fn softmax_out(v: V, m: f32, inv_s: f32, zero_den: bool, qnan: V) -> V {{\n\
-           return select(exp(v - V(m)) * inv_s, qnan, zero_den);\n\
-         }}\n"
+         fn mask_row_base(row: u32) -> u32 {{ if (!HAS_MASK) {{ return 0u; }} let h = pu(3u); let m = pu(4u); let mi = row % m; let rem = row / m; return (rem / h) * pu(5u) + (rem % h) * pu(6u) + mi * pu(7u); }}\n\
+         fn load_logit(base: u32, mbase: u32, u: u32) -> V {{ var v = SCORES[base + u] + BIAS[base + u]; if (HAS_MASK) {{ v += MASK[mbase + u]; }} return v; }}\n\
+         fn softmax_out(v: V, m: f32, inv_s: f32, zero_den: bool, qnan: V) -> V {{ return select(exp(v - V(m)) * inv_s, qnan, zero_den); }}\n"
     );
-    let row_setup = "\
-      let rows = pu(0u); let units = pu(1u); let neg_inf = pf(2u);\n\
-      let valid = row < rows; let base = row * units;\n\
-      let mbase = select(0u, mask_row_base(row), valid);\n\
-      var st = vec2<f32>(neg_inf, 0.0);\n";
+    let row_setup = "  let rows = pu(0u); let units = pu(1u); let neg_inf = pf(2u); let valid = row < rows; let base = row * units; let mbase = select(0u, mask_row_base(row), valid); var st = vec2<f32>(neg_inf, 0.0);\n";
     if warp {
         format!(
             "{common}\
-             fn reduce_online_warp(lane: u32, v: vec2<f32>) -> vec2<f32> {{\n\
-               var st = v;\n\
-               for (var off = 16u; off > 0u; off >>= 1u) {{\n\
-                 let om = subgroupShuffleDown(st.x, off);\n\
-                 let od = subgroupShuffleDown(st.y, off);\n\
-                 if (lane < off) {{ st = online_merge(st, vec2<f32>(om, od)); }}\n\
-               }}\n\
-               return vec2<f32>(subgroupBroadcastFirst(st.x), subgroupBroadcastFirst(st.y));\n\
-             }}\n\
-             fn sbm_warp_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-               let row = (wid.y * nwg.x + wid.x) * 2u + min(sgid, 1u);\n{row_setup}{}\
-             }}\n{}",
+             fn reduce_online_warp(lane: u32, v: vec2<f32>) -> vec2<f32> {{ var st = v; for (var off = 16u; off > 0u; off >>= 1u) {{ let om = subgroupShuffleDown(st.x, off); let od = subgroupShuffleDown(st.y, off); if (lane < off) {{ st = online_merge(st, vec2<f32>(om, od)); }} }} return vec2<f32>(subgroupBroadcastFirst(st.x), subgroupBroadcastFirst(st.y)); }}\n\
+             fn sbm_warp_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{ let row = (wid.y * nwg.x + wid.x) * 2u + min(sgid, 1u);\n{row_setup}{}}}\n{}",
             emit_cached_4("lane", 32, "reduce_online_warp(lane, st)"),
             wg_entry(64, "sbm_warp_run", true),
         )
     } else {
         format!(
             "const CACHE_ROW: bool = {};\n{common}{}\
-             fn sbm_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-               let row = wid.y * nwg.x + wid.x;\n{row_setup}\
-               if (CACHE_ROW) {{\n{}  return;\n}}\n\
-               if (valid) {{\n\
-                 for (var i = lid; i < units; i += 256u) {{\n\
-                   st = online_step_v(st, load_logit(base, mbase, i), neg_inf);\n\
-                 }}\n\
-               }}\n\
-               st = reduce_online(lid, sgid, lane, st);\n{SBM_FINISH}\
-               for (var i = lid; i < units; i += 256u) {{\n\
-                 Y[base + i] = softmax_out(load_logit(base, mbase, i), m, k, zero_den, qnan);\n\
-               }}\n\
-             }}\n{}",
+             fn sbm_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{ let row = wid.y * nwg.x + wid.x;\n{row_setup}\
+             if (CACHE_ROW) {{\n{}  return; }}\n\
+             if (valid) {{ for (var i = lid; i < units; i += 256u) {{ st = online_step_v(st, load_logit(base, mbase, i), neg_inf); }} }}\n\
+             st = reduce_online(lid, sgid, lane, st);\n{SBM_FINISH}\
+             for (var i = lid; i < units; i += 256u) {{ Y[base + i] = softmax_out(load_logit(base, mbase, i), m, k, zero_den, qnan); }} }}\n{}",
             s.get_bool("CACHE"),
             gen_softmax_reduce(sg),
             emit_cached_4("lid", 256, "reduce_online(lid, sgid, lane, st)"),
@@ -192,17 +123,13 @@ pub fn softmax_bias_mask_forward(
     check_storage_slots(ctx, 4, OP)?;
     let rows = prod(&[cfg.b, cfg.h, cfg.m])?;
     let total = prod(&[rows, cfg.n])?;
-    check_storage_buf(scores, total, DType::F32, OP)?;
-    check_storage_buf(bias, total, DType::F32, OP)?;
-    check_storage_buf(y, total, DType::F32, OP)?;
-    let vec4 = cfg.n.is_multiple_of(4);
-    let div = if vec4 { 4 } else { 1 };
+    for buf in [scores, bias, y] {
+        check_storage_buf(buf, total, DType::F32, OP)?;
+    }
+    let (vec4, div) = (cfg.n.is_multiple_of(4), if cfg.n.is_multiple_of(4) { 4 } else { 1 });
     let (mask_buf, sb_u, sh_u, sm_u) = if let Some(mk) = mask {
-        if vec4
-            && (!mk.b_stride.is_multiple_of(4)
-                || !mk.h_stride.is_multiple_of(4)
-                || !mk.m_stride.is_multiple_of(4))
-        {
+        let strides = [mk.b_stride, mk.h_stride, mk.m_stride];
+        if vec4 && strides.iter().any(|s| !s.is_multiple_of(4)) {
             return Err(GpuError::Shape(format!(
                 "{OP}: mask strides ({}, {}, {}) must be multiples of 4 when n ({}) % 4 == 0",
                 mk.b_stride, mk.h_stride, mk.m_stride, cfg.n
@@ -211,11 +138,9 @@ pub fn softmax_bias_mask_forward(
         let need_elems = if total == 0 {
             0
         } else {
-            (cfg.b - 1)
-                .checked_mul(mk.b_stride)
-                .and_then(|s| (cfg.h - 1).checked_mul(mk.h_stride).and_then(|t| s.checked_add(t)))
-                .and_then(|s| (cfg.m - 1).checked_mul(mk.m_stride).and_then(|t| s.checked_add(t)))
-                .and_then(|s| s.checked_add(cfg.n))
+            [(cfg.b - 1, mk.b_stride), (cfg.h - 1, mk.h_stride), (cfg.m - 1, mk.m_stride)]
+                .into_iter()
+                .try_fold(cfg.n, |acc, (d, s)| d.checked_mul(s).and_then(|t| acc.checked_add(t)))
                 .ok_or_else(|| GpuError::Limit(format!("{OP}: mask span overflows")))?
         };
         check_u32_span(need_elems / div, OP)?;
@@ -261,15 +186,10 @@ mod tests {
 
     #[test]
     fn softmax_bias_mask_portable_emits_no_subgroup_tokens() {
-        for has_mask in [false, true] {
-            for vec4 in [false, true] {
-                for cache in [false, true] {
-                    let _ = crate::pipeline::portable_wgsl(
-                        &SOFTMAX_BIAS_MASK_FWD,
-                        Spec::new().bool("HAS_MASK", has_mask).bool("VEC4", vec4).bool("CACHE", cache),
-                    );
-                }
-            }
+        for m in 0..8u8 {
+            let spec =
+                Spec::new().bool("HAS_MASK", m & 1 != 0).bool("VEC4", m & 2 != 0).bool("CACHE", m & 4 != 0);
+            let _ = crate::pipeline::portable_wgsl(&SOFTMAX_BIAS_MASK_FWD, spec);
         }
     }
 

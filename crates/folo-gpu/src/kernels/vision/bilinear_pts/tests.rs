@@ -31,15 +31,11 @@ fn bilinear_pts_wgsl_is_portable_and_clean() {
                 && !sm.contains("atomicCompareExchangeWeak")
         );
         assert_no_const_nonfinite(&sm, "bilinear_pts_bwd_mark");
-        for c4 in [false, true] {
-            if c4 && !direct {
-                continue;
-            }
+        for c4 in if direct { &[false, true][..] } else { &[false] } {
             for gf in [false, true] {
                 let s =
-                    spec_f16_flags(Spec::new().bool("DIRECT", direct).bool("C4", c4), &[("GRAD_F16", gf)]);
-                let sa = portable_wgsl(&BILINEAR_PTS_BWD_ACCUM, s.clone());
-                assert!(sa.contains("countTrailingZeros"));
+                    spec_f16_flags(Spec::new().bool("DIRECT", direct).bool("C4", *c4), &[("GRAD_F16", gf)]);
+                assert!(portable_wgsl(&BILINEAR_PTS_BWD_ACCUM, s.clone()).contains("countTrailingZeros"));
                 assert_clean_portable_wgsl(&BILINEAR_PTS_BWD_ACCUM, s, gf, &["workgroupBarrier"]);
             }
         }
@@ -57,47 +53,37 @@ fn cpu_ref(
     pts: usize,
     stride: f32,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
-    let hw = h * w;
-    let m_len = k * pts;
-    let mut out = vec![0.0f32; b * k * c * pts];
-    let mut df = vec![0.0f64; b * c * hw];
-    let mut dpx = vec![0.0f32; b * m_len];
-    let mut dpy = vec![0.0f32; b * m_len];
-    let max_x = (w - 1) as f32;
-    let max_y = (h - 1) as f32;
+    let (hw, m_len, max_x, max_y) = (h * w, k * pts, (w - 1) as f32, (h - 1) as f32);
+    let (mut out, mut df, mut dpx, mut dpy) = (
+        vec![0.0f32; b * k * c * pts],
+        vec![0.0f64; b * c * hw],
+        vec![0.0f32; b * m_len],
+        vec![0.0f32; b * m_len],
+    );
     for bi in 0..b {
         for m in 0..m_len {
-            let ki = m / pts;
-            let pi = m % pts;
-            let px_v = px[bi * m_len + m];
-            let py_v = py[bi * m_len + m];
-            let raw_x = px_v / stride - 0.5;
-            let raw_y = py_v / stride - 0.5;
-            let gx = raw_x.max(0.0).min(max_x);
-            let gy = raw_y.max(0.0).min(max_y);
-            let x0 = (gx.floor() as usize).min(w - 1);
-            let y0 = (gy.floor() as usize).min(h - 1);
-            let x1 = (x0 + 1).min(w - 1);
-            let y1 = (y0 + 1).min(h - 1);
-            let wx1 = gx - x0 as f32;
-            let wy1 = gy - y0 as f32;
-            let wx0 = 1.0 - wx1;
-            let wy0 = 1.0 - wy1;
-            let (p00, p01, p10, p11) = (y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1);
-            let in_x = !raw_x.is_nan() && raw_x >= 0.0 && raw_x <= max_x;
-            let in_y = !raw_y.is_nan() && raw_y >= 0.0 && raw_y <= max_y;
-            let mut ax = 0.0f64;
-            let mut ay = 0.0f64;
+            let (ki, pi, idx) = (m / pts, m % pts, bi * m_len + m);
+            let (raw_x, raw_y) = (px[idx] / stride - 0.5, py[idx] / stride - 0.5);
+            let (gx, gy) = (raw_x.max(0.0).min(max_x), raw_y.max(0.0).min(max_y));
+            let (x0, y0) = ((gx.floor() as usize).min(w - 1), (gy.floor() as usize).min(h - 1));
+            let (x1, y1, wx1, wy1) =
+                ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1), gx - x0 as f32, gy - y0 as f32);
+            let (wx0, wy0, (p00, p01, p10, p11)) =
+                (1.0 - wx1, 1.0 - wy1, (y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1));
+            let (in_x, in_y, mut ax, mut ay) = (
+                !raw_x.is_nan() && raw_x >= 0.0 && raw_x <= max_x,
+                !raw_y.is_nan() && raw_y >= 0.0 && raw_y <= max_y,
+                0.0f64,
+                0.0f64,
+            );
             for ci in 0..c {
-                let fc = (bi * c + ci) * hw;
-                let oi = ((bi * k + ki) * c + ci) * pts + pi;
-                let (f00, f01, f10, f11) = (feat[fc + p00], feat[fc + p01], feat[fc + p10], feat[fc + p11]);
+                let (fc, oi) = ((bi * c + ci) * hw, ((bi * k + ki) * c + ci) * pts + pi);
+                let (f00, f01, f10, f11, g) =
+                    (feat[fc + p00], feat[fc + p01], feat[fc + p10], feat[fc + p11], grad_out[oi]);
                 out[oi] = (wy0 * wx0) * f00 + (wy0 * wx1) * f01 + (wy1 * wx0) * f10 + (wy1 * wx1) * f11;
-                let g = grad_out[oi];
-                df[fc + p00] += f64::from(g * (wy0 * wx0));
-                df[fc + p01] += f64::from(g * (wy0 * wx1));
-                df[fc + p10] += f64::from(g * (wy1 * wx0));
-                df[fc + p11] += f64::from(g * (wy1 * wx1));
+                for (p, wt) in [(p00, wy0 * wx0), (p01, wy0 * wx1), (p10, wy1 * wx0), (p11, wy1 * wx1)] {
+                    df[fc + p] += f64::from(g * wt);
+                }
                 if in_x {
                     ax += f64::from(g) * f64::from(wy0 * (f01 - f00) + wy1 * (f11 - f10));
                 }
@@ -105,8 +91,8 @@ fn cpu_ref(
                     ay += f64::from(g) * f64::from(wx0 * (f10 - f00) + wx1 * (f11 - f01));
                 }
             }
-            dpx[bi * m_len + m] = if in_x { (ax / f64::from(stride)) as f32 } else { 0.0 };
-            dpy[bi * m_len + m] = if in_y { (ay / f64::from(stride)) as f32 } else { 0.0 };
+            dpx[idx] = if in_x { (ax / f64::from(stride)) as f32 } else { 0.0 };
+            dpy[idx] = if in_y { (ay / f64::from(stride)) as f32 } else { 0.0 };
         }
     }
     (out, df.into_iter().map(|v| v as f32).collect(), dpx, dpy)
@@ -114,23 +100,22 @@ fn cpu_ref(
 
 #[test]
 fn bilinear_pts_raw_kernels_match_cpu_f32_and_f16() {
-    let Some(ctx) = ctx() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some(ctx) = ctx().filter(|c| c.caps().max_storage_buffers >= 6) else { return };
     let mut rng = Rng::seed(5501);
     for &(b, c, h, w, k, pts, stride) in &[
         (2usize, 8usize, 6usize, 7usize, 5usize, 9usize, 8.0f32),
-        (2, 16, 40, 40, 17, 9, 16.0), // DIRECT + C4 eligible (HW=1600)
-        (1, 8, 60, 60, 12, 9, 8.0),   // BUCKETED (HW=3600 > 2048)
-        (1, 4, 1, 1, 4, 9, 32.0),     // 1x1 heavy collision
-        (2, 6, 5, 4, 13, 1, 1.0),     // general pts=1 ([B, M, C])
+        (2, 16, 40, 40, 17, 9, 16.0),
+        (1, 8, 60, 60, 12, 9, 8.0),
+        (1, 4, 1, 1, 4, 9, 32.0),
+        (2, 6, 5, 4, 13, 1, 1.0),
     ] {
         let (hw, m) = (h * w, k * pts);
-        let feat = unif_vec(&mut rng, b * c * hw, -2.0, 2.0);
-        let px = unif_vec(&mut rng, b * m, -4.0, (w as f32 + 1.0) * stride);
-        let py = unif_vec(&mut rng, b * m, -4.0, (h as f32 + 1.0) * stride);
-        let grad = unif_vec(&mut rng, b * k * c * pts, -1.0, 1.0);
+        let (feat, px, py, grad) = (
+            unif_vec(&mut rng, b * c * hw, -2.0, 2.0),
+            unif_vec(&mut rng, b * m, -4.0, (w as f32 + 1.0) * stride),
+            unif_vec(&mut rng, b * m, -4.0, (h as f32 + 1.0) * stride),
+            unif_vec(&mut rng, b * k * c * pts, -1.0, 1.0),
+        );
         let (pxb, pyb) = (upload_pod(&ctx, &px), upload_pod(&ctx, &py));
         let (out_b, df_b, dpx_b, dpy_b) = (
             alloc_f32(&ctx, b * k * c * pts),
@@ -138,19 +123,15 @@ fn bilinear_pts_raw_kernels_match_cpu_f32_and_f16() {
             alloc_f32(&ctx, px.len()),
             alloc_f32(&ctx, py.len()),
         );
-
         let dts: &[DType] = if ctx.caps().shader_f16 && h > 1 && hw <= 1600 {
             &[DType::F32, DType::F16]
         } else {
             &[DType::F32]
         };
         for &dt in dts {
-            let (f_ref, g_ref) = if dt == DType::F16 {
-                (f16_round(&feat), f16_round(&grad))
-            } else {
-                (feat.clone(), grad.clone())
-            };
-            let (w_out, w_df, w_dpx, w_dpy) = cpu_ref(&f_ref, &px, &py, &g_ref, [b, c, h, w], k, pts, stride);
+            let rnd = |v: &[f32]| if dt == DType::F16 { f16_round(v) } else { v.to_vec() };
+            let (w_out, w_df, w_dpx, w_dpy) =
+                cpu_ref(&rnd(&feat), &px, &py, &rnd(&grad), [b, c, h, w], k, pts, stride);
             let (fb, gb) = (upload_dtype(&ctx, &feat, dt), upload_dtype(&ctx, &grad, dt));
             bilinear_pts_fwd(
                 &ctx,
@@ -195,10 +176,10 @@ fn bilinear_pts_raw_kernels_match_cpu_f32_and_f16() {
             .unwrap();
             let (ft, dft, dct) = if dt == DType::F16 { (2e-5, 1e-4, 1e-4) } else { (1e-5, 5e-5, 3e-5) };
             for (buf, want, tol, lbl) in [
-                (out_b.raw(), &w_out[..], ft, "bpts fwd"),
-                (df_b.raw(), &w_df[..], dft, "bpts d_feat"),
-                (dpx_b.raw(), &w_dpx[..], dct, "bpts d_px"),
-                (dpy_b.raw(), &w_dpy[..], dct, "bpts d_py"),
+                (out_b.raw(), &w_out[..], ft, "fwd"),
+                (df_b.raw(), &w_df[..], dft, "d_feat"),
+                (dpx_b.raw(), &w_dpx[..], dct, "d_px"),
+                (dpy_b.raw(), &w_dpy[..], dct, "d_py"),
             ] {
                 assert_close_slice(&read_pod(&ctx, buf, want.len()), want, ..=tol, lbl);
             }
@@ -208,13 +189,9 @@ fn bilinear_pts_raw_kernels_match_cpu_f32_and_f16() {
 
 #[test]
 fn bilinear_pts_raw_kernels_reject_aliasing_and_match_forced_bucket_collisions() {
-    let Some(ctx) = ctx() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
-    // 1. Writable output aliasing checks reject before clearing or dispatching.
-    let [b1, b2, b3, b4, d_out] = [(); 5].map(|()| ctx.alloc(256).unwrap());
-    let (b1, b2, b3, b4, d_out) = (b1.raw(), b2.raw(), b3.raw(), b4.raw(), d_out.raw());
+    let Some(ctx) = ctx().filter(|c| c.caps().max_storage_buffers >= 6) else { return };
+    let bufs = [(); 5].map(|()| ctx.alloc(256).unwrap());
+    let [b1, b2, b3, b4, d_out] = bufs.each_ref().map(|x| x.raw());
     let d1 = [1, 2, 2, 2];
     for out in [b1, b2] {
         assert!(matches!(
@@ -232,13 +209,14 @@ fn bilinear_pts_raw_kernels_reject_aliasing_and_match_forced_bucket_collisions()
         bilinear_pts_bwd_feat(&ctx, b1, b2, b3, b3, d1, 1, 1, 1.0, DType::F32),
         Err(GpuError::Shape(_))
     ));
-
-    // 2. Forced bucket collisions (R=4 < HW=16) match DIRECT (R=16) and CPU reference.
-    let mut rng = Rng::seed(5599);
-    let (b, c, h, w, k, pts, stride) = (2usize, 8usize, 4usize, 4usize, 7usize, 9usize, 8.0f32);
-    let feat = unif_vec(&mut rng, b * c * h * w, -1.5, 1.5);
-    let (px, py) = (unif_vec(&mut rng, b * k * pts, -2.0, 36.0), unif_vec(&mut rng, b * k * pts, -2.0, 36.0));
-    let grad = unif_vec(&mut rng, b * k * c * pts, -1.0, 1.0);
+    let (mut rng, (b, c, h, w, k, pts, stride)) =
+        (Rng::seed(5599), (2usize, 8usize, 4usize, 4usize, 7usize, 9usize, 8.0f32));
+    let (feat, px, py, grad) = (
+        unif_vec(&mut rng, b * c * h * w, -1.5, 1.5),
+        unif_vec(&mut rng, b * k * pts, -2.0, 36.0),
+        unif_vec(&mut rng, b * k * pts, -2.0, 36.0),
+        unif_vec(&mut rng, b * k * c * pts, -1.0, 1.0),
+    );
     let (_, want_df, _, _) = cpu_ref(&feat, &px, &py, &grad, [b, c, h, w], k, pts, stride);
     let (pxb, pyb, gb) = (upload_pod(&ctx, &px), upload_pod(&ctx, &py), upload_pod(&ctx, &grad));
     for (buckets, lbl) in [(16, "direct df"), (4, "forced bucket R=4 df")] {

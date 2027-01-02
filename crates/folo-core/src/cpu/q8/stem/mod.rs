@@ -125,16 +125,11 @@ pub fn pack_f32_to_rgb0_u8(x: &[f32], n: usize, h: usize, w: usize, out: &mut [u
 fn pack_rgb0_slice(r: &[f32], g: &[f32], b: &[f32], out: &mut [u32]) {
     let len = out.len();
     assert!(r.len() >= len && g.len() >= len && b.len() >= len, "pack_rgb0_slice: input too short");
-    #[cfg(target_arch = "x86_64")]
-    if super::kernel::uses_avx2() {
-        // SAFETY: AVX2 and FMA were detected; slice lengths asserted above.
-        return unsafe { pack_rgb0_slice_avx2(r, g, b, out) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if super::kernel::uses_wasm_simd() {
-        return super::wasm_simd::pack_rgb0_slice_wasm(r, g, b, out);
-    }
-    pack_rgb0_tail(r, g, b, out, 0);
+    super::q8_dispatch!(
+        avx2: pack_rgb0_slice_avx2(r, g, b, out),
+        wasm: super::wasm_simd::pack_rgb0_slice_wasm(r, g, b, out),
+        scalar: pack_rgb0_tail(r, g, b, out, 0)
+    );
 }
 
 /// Pack the remaining scalar pixels after any SIMD prefix.
@@ -458,15 +453,15 @@ fn stem_run_bands(
     label: &str,
     body: impl Fn(usize, usize, usize, usize, &StemDispatch<'_>) + Sync,
 ) {
-    let hw = h.checked_mul(w).unwrap_or_else(|| panic!("{label}: h * w overflow"));
-    let n_hw = n.checked_mul(hw).unwrap_or_else(|| panic!("{label}: n * h * w overflow"));
-    let x_need = n_hw.checked_mul(in_mul).unwrap_or_else(|| panic!("{label}: input size overflow"));
+    let cmul = |a: usize, b: usize, what: &str| {
+        a.checked_mul(b).unwrap_or_else(|| panic!("{label}: {what} overflow"))
+    };
+    let hw = cmul(h, w, "h * w");
+    let x_need = cmul(cmul(n, hw, "n * h * w"), in_mul, "input size");
     assert!(x_len >= x_need, "{label}: input too short");
-    let ohw = oh.checked_mul(ow).unwrap_or_else(|| panic!("{label}: oh * ow overflow"));
-    let og = o / 4;
-    let n_ohw = n.checked_mul(ohw).unwrap_or_else(|| panic!("{label}: n * oh * ow overflow"));
-    let u8_need = n_ohw.checked_mul(og).unwrap_or_else(|| panic!("{label}: u8 output size overflow"));
-    let f32_need = n_ohw.checked_mul(o).unwrap_or_else(|| panic!("{label}: f32 output size overflow"));
+    let (ohw, og) = (cmul(oh, ow, "oh * ow"), o / 4);
+    let n_ohw = cmul(n, ohw, "n * oh * ow");
+    let (u8_need, f32_need) = (cmul(n_ohw, og, "u8 output size"), cmul(n_ohw, o, "f32 output size"));
     let (qptr, fptr, is_u8, group_out_buf) = prepare_qout(out, o, u8_need, f32_need, label);
     let group_out = group_out_buf.as_slice();
     if n_ohw == 0 {
@@ -474,8 +469,7 @@ fn stem_run_bands(
     }
     let (kern, strip_w) =
         (kernel(), ow.checked_next_multiple_of(NR).unwrap_or_else(|| panic!("{label}: strip_w overflow")));
-    let threads = rayon::current_num_threads();
-    let total_rows = n.checked_mul(oh).unwrap_or_else(|| panic!("{label}: n * oh overflow"));
+    let (threads, total_rows) = (rayon::current_num_threads(), cmul(n, oh, "n * oh"));
     let band = (total_rows / (2 * threads).max(1)).max(4);
     let dispatch = |allow_fused: bool,
                     row_ptrs: &[*const u32],
@@ -659,20 +653,17 @@ pub fn stem_spd12_f32_tensor(x: &crate::Tensor, cv: &QConv, mut out: QOut<'_>) -
                 if raced.load(Ordering::Relaxed) {
                     return;
                 }
-                let Some(guard) = x.cell().try_read().filter(|_| x.cell().write_generation() == generation)
-                else {
+                if let Some(guard) = x.cell().try_read()
+                    && x.cell().write_generation() == generation
+                    && let Ok(xs) = guard.as_cpu(OP).and_then(|c| c.as_f32(OP))
+                    && let Some(src) = xs.get(range.clone())
+                {
+                    run_spd12_band((r0, r1, oh, ow, strip_w), winfo, dispatch, |img, oy, outs| {
+                        pack_f32_to_spd12_row(src, img, hw, w, oy, outs, ow);
+                    });
+                } else {
                     raced.store(true, Ordering::Relaxed);
-                    return;
-                };
-                let Some(src) =
-                    guard.as_cpu(OP).and_then(|c| c.as_f32(OP)).ok().and_then(|xs| xs.get(range.clone()))
-                else {
-                    raced.store(true, Ordering::Relaxed);
-                    return;
-                };
-                run_spd12_band((r0, r1, oh, ow, strip_w), winfo, dispatch, |img, oy, outs| {
-                    pack_f32_to_spd12_row(src, img, hw, w, oy, outs, ow);
-                });
+                }
             },
         );
         if !raced.load(Ordering::Relaxed) && x.cell().write_generation() == generation {

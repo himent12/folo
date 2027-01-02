@@ -103,6 +103,10 @@ fn modulated_norm(
     }))
 }
 
+fn promote_opt_f32(p: Option<&Tensor>) -> Result<Option<Tensor>> {
+    p.map(|t| t.to_dtype(DType::F32)).transpose()
+}
+
 /// Compose the same operation when the backend lacks the fused kernel.
 fn modulated_fallback(
     x: &Tensor,
@@ -112,8 +116,8 @@ fn modulated_fallback(
 ) -> Result<Tensor> {
     if x.dtype() == DType::F16 {
         let x = x.to_dtype(DType::F32)?;
-        let promote = |p: Option<&Tensor>| p.map(|t| t.to_dtype(DType::F32)).transpose();
-        let params = [promote(w)?, promote(b)?, promote(scale)?, promote(shift)?];
+        let params =
+            [promote_opt_f32(w)?, promote_opt_f32(b)?, promote_opt_f32(scale)?, promote_opt_f32(shift)?];
         return modulated_fallback(&x, params.each_ref().map(Option::as_ref), eps, kind)?
             .to_dtype(DType::F16);
     }
@@ -170,6 +174,26 @@ fn modulated_grads(
     Ok(out)
 }
 
+fn check_eps_and_affine(
+    x: &Tensor,
+    len: usize,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f32,
+    op: &'static str,
+) -> Result<()> {
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
+    }
+    for param in [weight, bias].into_iter().flatten() {
+        check_f16_or_same(x, param, op)?;
+        if param.dims() != [len] {
+            return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[len]), rhs: param.shape().clone() });
+        }
+    }
+    Ok(())
+}
+
 fn check_norm_args(
     x: &Tensor,
     weight: Option<&Tensor>,
@@ -185,15 +209,7 @@ fn check_norm_args(
     if d == 0 {
         return Err(Error::invalid_shape(op, x.shape(), "last dimension must be non-zero"));
     }
-    if !eps.is_finite() || eps < 0.0 {
-        return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
-    }
-    for param in [weight, bias].into_iter().flatten() {
-        check_f16_or_same(x, param, op)?;
-        if param.dims() != [d] {
-            return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[d]), rhs: param.shape().clone() });
-        }
-    }
+    check_eps_and_affine(x, d, weight, bias, eps, op)?;
     Ok((x.numel() / d, d))
 }
 
@@ -225,15 +241,7 @@ pub(super) fn check_group_norm_base(
     if h == 0 || w == 0 {
         return Err(Error::invalid_shape(op, x.shape(), "spatial dimensions must be non-zero"));
     }
-    if !eps.is_finite() || eps < 0.0 {
-        return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
-    }
-    for param in [weight, bias].into_iter().flatten() {
-        check_f16_or_same(x, param, op)?;
-        if param.dims() != [c] {
-            return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[c]), rhs: param.shape().clone() });
-        }
-    }
+    check_eps_and_affine(x, c, weight, bias, eps, op)?;
     Ok((n, c, h, w))
 }
 
@@ -308,11 +316,8 @@ impl Tensor {
         )?;
         let Some((ys, ss)) = fused else {
             if self.dtype() == DType::F16 {
-                let (x32, w32, b32) = (
-                    self.to_dtype(DType::F32)?,
-                    weight.map(|t| t.to_dtype(DType::F32)).transpose()?,
-                    bias.map(|t| t.to_dtype(DType::F32)).transpose()?,
-                );
+                let (x32, w32, b32) =
+                    (self.to_dtype(DType::F32)?, promote_opt_f32(weight)?, promote_opt_f32(bias)?);
                 return x32.group_norm(num_groups, w32.as_ref(), b32.as_ref(), eps)?.to_dtype(DType::F16);
             }
             let y = self
@@ -405,11 +410,8 @@ impl Tensor {
         )?;
         let Some((ys, ms, rs)) = fused else {
             if self.dtype() == DType::F16 {
-                let (x32, w32, b32) = (
-                    self.to_dtype(DType::F32)?,
-                    weight.map(|w| w.to_dtype(DType::F32)).transpose()?,
-                    bias.map(|b| b.to_dtype(DType::F32)).transpose()?,
-                );
+                let (x32, w32, b32) =
+                    (self.to_dtype(DType::F32)?, promote_opt_f32(weight)?, promote_opt_f32(bias)?);
                 return x32.norm_impl(w32.as_ref(), b32.as_ref(), eps, is_layer)?.to_dtype(DType::F16);
             }
             let u = if is_layer { self.sub(&self.mean(-1, true)?)? } else { self.clone() };

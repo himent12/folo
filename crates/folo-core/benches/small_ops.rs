@@ -251,11 +251,6 @@ fn bits(params: &[Tensor], loss: &Tensor, grads: &Grads) -> u64 {
     params.iter().filter_map(|p| grads.get(p)).fold(start, |h, g| fnv(h, &g.to_vec::<f32>().expect("grad")))
 }
 
-fn quartile(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 4]
-}
-
 fn run(name: &str, c: &Ctx, forward: &dyn Fn() -> Result<Tensor>) {
     let device = if c.dev.is_cpu() { "cpu" } else { "null" };
     let (name, (filter, steps)) = (format!("{device}/{name}"), null_backend::args());
@@ -283,9 +278,9 @@ fn run(name: &str, c: &Ctx, forward: &dyn Fn() -> Result<Tensor>) {
     println!(
         "{name:<12} forward {:8.1} us  backward {:8.1} us  no_grad {:8.1} us  {allocs:>6} allocs {:6.0} KiB  \
          bits {hash:016x}",
-        quartile(fwd),
-        quartile(bwd),
-        quartile(free),
+        common::quartile(fwd),
+        common::quartile(bwd),
+        common::quartile(free),
         bytes as f64 / 1024.0
     );
 }

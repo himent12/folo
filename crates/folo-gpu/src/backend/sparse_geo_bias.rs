@@ -5,11 +5,11 @@ use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::bilinear_pts::try_with_views_bounded;
 use super::convert::{Core, kdt};
-use super::storage::{alloc_poison_min4, dense_raw_view};
+use super::storage::{alloc_poison_min4, alloc_poison_opt, dense_raw_views, wrap_opt};
 use super::tensor_from_buffer;
 use super::validate::{
-    all_storage_fit, check_device_eq, check_empty_views, check_gens, check_views_dev_dt, clear_opt_buf,
-    ctx_ready, is_gpu_float, prep_bwd_grad,
+    all_storage_fit, check_devices_eq, check_empty_views, check_gens, check_views_dev_dt,
+    checked_shape_numel, clear_opt_buf, ctx_ready, is_gpu_float, prep_bwd_grad, work_float_dt,
 };
 use crate::DType;
 use crate::kernels::vision::{
@@ -43,15 +43,10 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
     const OP_NODE: &str = "sparse_geo_bias_gpu";
 
     let dev = boxes.device();
-    check_device_eq(OP, dev, w1.device())?;
-    check_device_eq(OP, dev, b1.device())?;
-    check_device_eq(OP, dev, w2.device())?;
-    if dev.is_cpu() {
-        return Ok(None);
-    }
-
+    check_devices_eq(OP, dev, &[w1.device(), b1.device(), w2.device()])?;
     let (w1_dt, b1_dt, w2_dt) = (w1.dtype(), b1.dtype(), w2.dtype());
-    if boxes.dtype() != CoreDType::F32 || [w1_dt, b1_dt, w2_dt].iter().any(|&dt| !is_gpu_float(dt)) {
+    if dev.is_cpu() || boxes.dtype() != CoreDType::F32 || ![w1_dt, b1_dt, w2_dt].into_iter().all(is_gpu_float)
+    {
         return Ok(None);
     }
     let (Ok((b, n, c4)), Ok((h_geo, c5)), &[h_b1], Ok((heads, h_w2))) =
@@ -63,33 +58,21 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
         || c5 != 5
         || h_b1 != h_geo
         || h_w2 != h_geo
-        || h_geo == 0
-        || h_geo > SPARSE_GEO_BIAS_MAX_HIDDEN
-        || heads == 0
-        || heads > SPARSE_GEO_BIAS_MAX_HEADS
+        || !(1..=SPARSE_GEO_BIAS_MAX_HIDDEN).contains(&h_geo)
+        || !(1..=SPARSE_GEO_BIAS_MAX_HEADS).contains(&heads)
     {
         return Ok(None);
     }
 
-    // Check both left-to-right and right-to-left subproducts so zero-dim shapes cannot overflow.
-    let (Some(bn), Some(n4), Some(nn), Some(bh)) =
-        (b.checked_mul(n), n.checked_mul(4), n.checked_mul(n), b.checked_mul(heads))
-    else {
-        return Ok(None);
-    };
-    let Some(h_nn) = heads.checked_mul(nn) else { return Ok(None) };
-    let (Some(boxes_elems), Some(out_elems)) = (
-        bn.checked_mul(4).filter(|&e| b.checked_mul(n4) == Some(e)),
-        bh.checked_mul(nn).filter(|&e| b.checked_mul(h_nn) == Some(e)),
+    let (Some(bn), Some(boxes_elems), Some(out_elems), Some(fwd_wgs)) = (
+        b.checked_mul(n),
+        checked_shape_numel(&[b, n, 4]),
+        checked_shape_numel(&[b, heads, n, n]),
+        b.checked_mul(n.div_ceil(8)).and_then(|v| v.checked_mul(n.div_ceil(32))),
     ) else {
         return Ok(None);
     };
     let (w1_elems, b1_elems, w2_elems) = (h_geo * 5, h_geo, heads * h_geo);
-    let tiles_i_fwd = n.div_ceil(8);
-    let tiles_j = n.div_ceil(32);
-    let Some(fwd_wgs) = b.checked_mul(tiles_i_fwd).and_then(|v| v.checked_mul(tiles_j)) else {
-        return Ok(None);
-    };
     if boxes_elems.max(out_elems).max(fwd_wgs).max(bn) > u32::MAX as usize {
         return Ok(None);
     }
@@ -101,13 +84,11 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
     };
     let need_params = need_w1 || need_b1 || need_w2;
     let track = need_boxes || need_params;
-    let min_slots = if track { 6 } else { 5 };
-    let Some(ctx) = ctx_ready(dev, min_slots, false) else { return Ok(None) };
+    let Some(ctx) = ctx_ready(dev, if track { 6 } else { 5 }, false) else { return Ok(None) };
 
     let has_f16 = ctx.caps().shader_f16;
-    let work_dt = |dt: CoreDType| if dt == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { dt };
-    let (work_w1_dt, work_b1_dt, work_w2_dt) = (work_dt(w1_dt), work_dt(b1_dt), work_dt(w2_dt));
-
+    let (work_w1_dt, work_b1_dt, work_w2_dt) =
+        (work_float_dt(has_f16, w1_dt), work_float_dt(has_f16, b1_dt), work_float_dt(has_f16, w2_dt));
     if !all_storage_fit(
         &ctx,
         &[
@@ -117,10 +98,10 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
             (work_w2_dt, w2_elems),
             (CoreDType::F32, out_elems),
         ],
-    ) {
-        return Ok(None);
-    }
-    if need_params && out_elems > 0 && sparse_geo_bias_bwd_param_splits(&ctx, b, n, h_geo, heads).is_none() {
+    ) || (need_params
+        && out_elems > 0
+        && sparse_geo_bias_bwd_param_splits(&ctx, b, n, h_geo, heads).is_none())
+    {
         return Ok(None);
     }
 
@@ -152,10 +133,7 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
             if out_elems == 0 {
                 check_empty_views(OP, views)?;
             } else {
-                let bd = dense_raw_view(&ctx, &views[0], OP)?;
-                let w1d = dense_raw_view(&ctx, &views[1], OP)?;
-                let b1d = dense_raw_view(&ctx, &views[2], OP)?;
-                let w2d = dense_raw_view(&ctx, &views[3], OP)?;
+                let [bd, w1d, b1d, w2d] = dense_raw_views(&ctx, views, OP)?;
                 vision::sparse_geo_bias_fwd(
                     &ctx,
                     bd.raw(),
@@ -182,18 +160,13 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
     Tensor::custom_op_only_saved(OP_NODE, &inputs, &inputs, out, move |g| {
         let g_work = prep_bwd_grad(&ctx_bwd, g, dev, &[b, heads, n, n], OP_BWD)?;
         let g_dt = g_work.dtype();
-
-        let dboxes_buf =
-            need_boxes.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, boxes_elems)).transpose()?;
-        let dw1_buf = need_w1.then(|| alloc_poison_min4(&ctx_bwd, work_w1_dt, w1_elems)).transpose()?;
-        let db1_buf = need_b1.then(|| alloc_poison_min4(&ctx_bwd, work_b1_dt, b1_elems)).transpose()?;
-        let dw2_buf = need_w2.then(|| alloc_poison_min4(&ctx_bwd, work_w2_dt, w2_elems)).transpose()?;
+        let dboxes_buf = alloc_poison_opt(&ctx_bwd, need_boxes, CoreDType::F32, boxes_elems)?;
+        let dw1_buf = alloc_poison_opt(&ctx_bwd, need_w1, work_w1_dt, w1_elems)?;
+        let db1_buf = alloc_poison_opt(&ctx_bwd, need_b1, work_b1_dt, b1_elems)?;
+        let dw2_buf = alloc_poison_opt(&ctx_bwd, need_w2, work_w2_dt, w2_elems)?;
 
         let gen_pairs = [
-            (&boxes_saved, boxes_gen),
-            (&w1_saved, w1_gen),
-            (&b1_saved, b1_gen),
-            (&w2_saved, w2_gen),
+            (&boxes_saved, boxes_gen), (&w1_saved, w1_gen), (&b1_saved, b1_gen), (&w2_saved, w2_gen),
         ];
         if out_elems == 0 {
             check_gens(OP_NODE, &gen_pairs)?;
@@ -206,21 +179,10 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
                 OP_BWD,
                 &[&g_work, &boxes_saved, &w1_saved, &b1_saved, &w2_saved],
                 |views| -> Result<()> {
-                    check_views_dev_dt(
-                        OP_BWD,
-                        dev,
-                        views,
-                        &[g_dt, CoreDType::F32, work_w1_dt, work_b1_dt, work_w2_dt],
-                    )?;
+                    check_views_dev_dt(OP_BWD, dev, views, &[g_dt, CoreDType::F32, work_w1_dt, work_b1_dt, work_w2_dt])?;
                     check_gens(OP_NODE, &gen_pairs)?;
-
-                    let gd = dense_raw_view(&ctx_bwd, &views[0], OP_BWD)?;
-                    let bd = dense_raw_view(&ctx_bwd, &views[1], OP_BWD)?;
-                    let w1d = dense_raw_view(&ctx_bwd, &views[2], OP_BWD)?;
-                    let b1d = dense_raw_view(&ctx_bwd, &views[3], OP_BWD)?;
-                    let w2d = dense_raw_view(&ctx_bwd, &views[4], OP_BWD)?;
+                    let [gd, bd, w1d, b1d, w2d] = dense_raw_views(&ctx_bwd, views, OP_BWD)?;
                     let dts = [kdt(work_w1_dt), kdt(work_b1_dt), kdt(work_w2_dt), kdt(g_dt)];
-
                     let _p = profile::scope(|| {
                         format!(
                             "sparse_geo_bias_bwd {b}x{n} h={h_geo} p={heads} {work_w1_dt:?}/{work_b1_dt:?}/{work_w2_dt:?}<-{g_dt:?}"
@@ -228,31 +190,15 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
                     });
                     if let Some(db) = &dboxes_buf {
                         vision::sparse_geo_bias_bwd_boxes(
-                            &ctx_bwd,
-                            bd.raw(),
-                            w1d.raw(),
-                            b1d.raw(),
-                            w2d.raw(),
-                            gd.raw(),
-                            db.raw(),
-                            [b, n, h_geo, heads],
-                            dts,
+                            &ctx_bwd, bd.raw(), w1d.raw(), b1d.raw(), w2d.raw(), gd.raw(), db.raw(), [b, n, h_geo, heads], dts,
                         )
                         .core()?;
                     }
                     if need_params {
                         vision::sparse_geo_bias_bwd_params(
-                            &ctx_bwd,
-                            bd.raw(),
-                            w1d.raw(),
-                            b1d.raw(),
-                            w2d.raw(),
-                            gd.raw(),
-                            dw1_buf.as_ref().map(GpuBuffer::raw),
-                            db1_buf.as_ref().map(GpuBuffer::raw),
-                            dw2_buf.as_ref().map(GpuBuffer::raw),
-                            [b, n, h_geo, heads],
-                            dts,
+                            &ctx_bwd, bd.raw(), w1d.raw(), b1d.raw(), w2d.raw(), gd.raw(),
+                            dw1_buf.as_ref().map(GpuBuffer::raw), db1_buf.as_ref().map(GpuBuffer::raw),
+                            dw2_buf.as_ref().map(GpuBuffer::raw), [b, n, h_geo, heads], dts,
                         )
                         .core()?;
                     }
@@ -261,14 +207,12 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
             )?;
         }
 
-        let d_boxes =
-            dboxes_buf.map(|buf| tensor_from_buffer(dev, CoreDType::F32, [b, n, 4], buf)).transpose()?;
-        let d_w1 =
-            dw1_buf.map(|buf| tensor_from_buffer(dev, work_w1_dt, [h_geo, 5], buf)).transpose()?;
-        let d_b1 = db1_buf.map(|buf| tensor_from_buffer(dev, work_b1_dt, [h_geo], buf)).transpose()?;
-        let d_w2 =
-            dw2_buf.map(|buf| tensor_from_buffer(dev, work_w2_dt, [heads, h_geo], buf)).transpose()?;
-        Ok(vec![d_boxes, d_w1, d_b1, d_w2])
+        Ok(vec![
+            wrap_opt(dev, CoreDType::F32, [b, n, 4], dboxes_buf)?,
+            wrap_opt(dev, work_w1_dt, [h_geo, 5], dw1_buf)?,
+            wrap_opt(dev, work_b1_dt, [h_geo], db1_buf)?,
+            wrap_opt(dev, work_w2_dt, [heads, h_geo], dw2_buf)?,
+        ])
     })
     .map(Some)
 }

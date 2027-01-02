@@ -11,33 +11,18 @@ use crate::kernels::{
 };
 use crate::pipeline::Spec;
 
-const LANE_AMAX_SAFE: &str = "
-fn lane_amax_safe(v: vec4<f32>) -> f32 {
-    let s = bitcast<vec4<f32>>(min(bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu), vec4<u32>(0x7f800000u)));
-    if (VEC) { return max(max(s.x, s.y), max(s.z, s.w)); }
-    return s.x;
-}
-";
+const LANE_AMAX_SAFE: &str = "\nfn lane_amax_safe(v: vec4<f32>) -> f32 { let s = bitcast<vec4<f32>>(min(bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu), vec4<u32>(0x7f800000u))); if (VEC) { return max(max(s.x, s.y), max(s.z, s.w)); } return s.x; }\n";
 
 fn gen_reduce_max_uniform(sg: bool, f32_scale: bool) -> &'static str {
     if !f32_scale {
         return "fn reduce_max_uniform(lid: u32, sgid: u32, lane: u32, am: f32) -> f32 { return 0.0; }\n";
     }
     if sg {
-        "var<workgroup> sh_am: array<f32, 8>;\nvar<workgroup> sh_u_am: f32;\n\
-         fn reduce_max_uniform(lid: u32, sgid: u32, lane: u32, am: f32) -> f32 {\n\
-             let rm = subgroupMax(am); let sg = min(sgid, 7u);\n\
-             if (lane == 0u) { sh_am[sg] = rm; }\n\
-             workgroupBarrier();\n\
-             if (lid == 0u) { sh_u_am = max(max(max(sh_am[0], sh_am[1]), max(sh_am[2], sh_am[3])), max(max(sh_am[4], sh_am[5]), max(sh_am[6], sh_am[7]))); }\n\
-             return workgroupUniformLoad(&sh_u_am);\n}\n"
+        "var<workgroup> sh_am: array<f32, 8>; var<workgroup> sh_u_am: f32;
+fn reduce_max_uniform(lid: u32, sgid: u32, lane: u32, am: f32) -> f32 { let rm = subgroupMax(am); let sg = min(sgid, 7u); if (lane == 0u) { sh_am[sg] = rm; } workgroupBarrier(); if (lid == 0u) { sh_u_am = max(max(max(sh_am[0], sh_am[1]), max(sh_am[2], sh_am[3])), max(max(sh_am[4], sh_am[5]), max(sh_am[6], sh_am[7]))); } return workgroupUniformLoad(&sh_u_am); }\n"
     } else {
-        "var<workgroup> sh_am: array<f32, 256>;\nvar<workgroup> sh_u_am: f32;\n\
-         fn reduce_max_uniform(lid: u32, sgid: u32, lane: u32, am: f32) -> f32 {\n\
-             sh_am[lid] = am; workgroupBarrier();\n\
-             for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { sh_am[lid] = max(sh_am[lid], sh_am[lid + step]); } workgroupBarrier(); }\n\
-             if (lid == 0u) { sh_u_am = sh_am[0]; }\n\
-             return workgroupUniformLoad(&sh_u_am);\n}\n"
+        "var<workgroup> sh_am: array<f32, 256>; var<workgroup> sh_u_am: f32;
+fn reduce_max_uniform(lid: u32, sgid: u32, lane: u32, am: f32) -> f32 { sh_am[lid] = am; workgroupBarrier(); for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { sh_am[lid] = max(sh_am[lid], sh_am[lid + step]); } workgroupBarrier(); } if (lid == 0u) { sh_u_am = sh_am[0]; } return workgroupUniformLoad(&sh_u_am); }\n"
     }
 }
 
@@ -77,25 +62,15 @@ fn gen_apply_affine_c(has_film: bool) -> String {
     )
 }
 
-const RESCALE_LOOP: &str = "
-        var min_sh = 127i;
-        for (var s = 0u; s < splits; s += 1u) {
-            let p = PART[pbase + s];
-            if (p.x > 0.0 && (p.y != 0.0 || p.z != 0.0 || p.w != 0.0)) { min_sh = min(min_sh, i32(p.w)); }
-        }
-        target_shift = select(min_sh, 0i, min_sh == 127i);
-        acc = vec3<f32>(0.0);
-        for (var s = 0u; s < splits; s += 1u) {
-            let p = PART[pbase + s];
-            if (p.x <= 0.0) { continue; }
-            let sh_s = i32(p.w); var mp = p.y; var qp = p.z; let dsh = target_shift - sh_s;
-            if (dsh < 0i && (mp != 0.0 || qp != 0.0) && is_finite1(mp) && is_finite1(qp)) {
-                if (dsh >= -96i) { mp = ldexp(mp, dsh); qp = ldexp(ldexp(qp, dsh), dsh); }
-                else { let h1 = dsh / 2i; let h2 = dsh - h1; mp = ldexp(ldexp(mp, h1), h2); qp = ldexp(ldexp(ldexp(ldexp(qp, h1), h2), h1), h2); }
-            }
-            acc = chan_merge(acc.x, acc.y, acc.z, p.x, mp, qp);
-        }
-";
+const RESCALE_LOOP: &str = " var min_sh = 127i;
+  for (var s = 0u; s < splits; s += 1u) { let p = PART[pbase + s]; if (p.x > 0.0 && (p.y != 0.0 || p.z != 0.0 || p.w != 0.0)) { min_sh = min(min_sh, i32(p.w)); } }
+  target_shift = select(min_sh, 0i, min_sh == 127i); acc = vec3<f32>(0.0);
+  for (var s = 0u; s < splits; s += 1u) {
+    let p = PART[pbase + s]; if (p.x <= 0.0) { continue; }
+    let sh_s = i32(p.w); var mp = p.y; var qp = p.z; let dsh = target_shift - sh_s;
+    if (dsh < 0i && (mp != 0.0 || qp != 0.0) && is_finite1(mp) && is_finite1(qp)) { if (dsh >= -96i) { mp = ldexp(mp, dsh); qp = ldexp(ldexp(qp, dsh), dsh); } else { let h1 = dsh / 2i; let h2 = dsh - h1; mp = ldexp(ldexp(mp, h1), h2); qp = ldexp(ldexp(ldexp(ldexp(qp, h1), h2), h1), h2); } }
+    acc = chan_merge(acc.x, acc.y, acc.z, p.x, mp, qp);
+  }\n";
 
 fn gen_merge_part_stats(sg: bool, f32_scale: bool) -> String {
     let (sh_decl, sh_chk) =
@@ -248,40 +223,22 @@ pub(super) fn gen_gn_bwd_dx_split(s: &Spec, has_b: bool, has_film: bool, is_appl
     };
     format!(
         "{}{}const HAS_FILM: bool = {has_film};\n{}{extra_wgsl}{GN_XH_HELPER}{}{load_b}{}{}{}{sum_fn}\
-         fn {entry}(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-         \x20   let s_idx = wid.x; let row = wid.y;\n\
-         \x20   let units = pu(0u); let splits = pu(1u); let chunk = pu(2u); let cpg = pu(3u); let hw_or_hwu = pu(4u);\n\
-         \x20   let num_groups = pu(5u); let step_c = pu({step_p}u); let step_s = pu({}u);\n\
-         \x20   let base = row * units; let start = s_idx * chunk; let end = min(start + chunk, units);\n\
-         \x20   let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg;\n\
-         \x20   var fs_base = 0u; var fb_base = 0u;\n\
-         \x20   if (HAS_FILM) {{ fs_base = pu({film_p}u) + n_idx * pu({}u); fb_base = pu({}u) + n_idx * pu({}u); }}\n\
-         \x20   {pre}\
-         \x20   if (!VEC || HW_VEC4) {{\n\
-         \x20       var i = start + lid;\n\
-         \x20       if (i < end) {{\n\
-         \x20           var cg = i / hw_or_hwu; var si = i - cg * hw_or_hwu; var last_cg = 0xffffffffu;\n\
-         \x20           var wc = 1.0; var bc = 0.0; var s_eff = 1.0; var fbc = 0.0;\n\
-         \x20           loop {{\n\
-         \x20               if (cg != last_cg) {{\n\
-         \x20                   last_cg = cg; let c = g_base_c + cg;\n\
-         \x20                   if (HAS_W) {{ wc = PWS(W[c]); }} bc = load_b(c);\n\
-         \x20                   if (HAS_FILM) {{ s_eff = load_fs(fs_base + c); fbc = load_fb(fb_base + c); }}\n\
-         \x20               }}\n\
-         \x20               let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale);\n\
-         \x20               let gw = eval_gw_c(xh, V4(G[base + i]), wc, bc, s_eff, fbc);\n\
-         \x20               {step}\n\
-         \x20               i += 256u; if (i >= end) {{ break; }}\n\
-         \x20               cg += step_c; si += step_s; if (si >= hw_or_hwu) {{ si -= hw_or_hwu; cg += 1u; }}\n\
-         \x20           }}\n\
-         \x20       }}\n\
-         \x20   }} else {{\n\
-         \x20       for (var i = start + lid; i < end; i += 256u) {{\n\
-         \x20           let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale);\n\
-         \x20           let gw = eval_gw(xh, V4(G[base + i]), g_base_c, fs_base, fb_base, i, hw_or_hwu);\n\
-         \x20           {step}\n\
-         \x20       }}\n\
-         \x20   }}\n{tail}}}\n{}",
+fn {entry}(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{
+  let s_idx = wid.x; let row = wid.y; let units = pu(0u); let splits = pu(1u); let chunk = pu(2u); let cpg = pu(3u); let hw_or_hwu = pu(4u); let num_groups = pu(5u); let step_c = pu({step_p}u); let step_s = pu({}u);
+  let base = row * units; let start = s_idx * chunk; let end = min(start + chunk, units); let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg;
+  var fs_base = 0u; var fb_base = 0u; if (HAS_FILM) {{ fs_base = pu({film_p}u) + n_idx * pu({}u); fb_base = pu({}u) + n_idx * pu({}u); }}
+  {pre}  if (!VEC || HW_VEC4) {{
+    var i = start + lid;
+    if (i < end) {{
+      var cg = i / hw_or_hwu; var si = i - cg * hw_or_hwu; var last_cg = 0xffffffffu; var wc = 1.0; var bc = 0.0; var s_eff = 1.0; var fbc = 0.0;
+      loop {{
+        if (cg != last_cg) {{ last_cg = cg; let c = g_base_c + cg; if (HAS_W) {{ wc = PWS(W[c]); }} bc = load_b(c); if (HAS_FILM) {{ s_eff = load_fs(fs_base + c); fbc = load_fb(fb_base + c); }} }}
+        let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale); let gw = eval_gw_c(xh, V4(G[base + i]), wc, bc, s_eff, fbc); {step}
+        i += 256u; if (i >= end) {{ break; }} cg += step_c; si += step_s; if (si >= hw_or_hwu) {{ si -= hw_or_hwu; cg += 1u; }}
+      }}
+    }}
+  }} else {{ for (var i = start + lid; i < end; i += 256u) {{ let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale); let gw = eval_gw(xh, V4(G[base + i]), g_base_c, fs_base, fb_base, i, hw_or_hwu); {step} }} }}
+{tail}}}\n{}",
         vec_prelude_for(s),
         gn_param_preludes(s, has_b, has_film),
         act_prelude(act, true),

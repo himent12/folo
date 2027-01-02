@@ -120,12 +120,9 @@ fn each_kernel_set(
     Ok(())
 }
 
-/// One visible key has weight 1 whatever the scores are, so the output is its value: nothing flows to `q` and `k`,
-/// and `dV` is the output gradient.
 #[test]
-fn a_lone_key_takes_the_whole_gradient_exactly() -> Result<()> {
+fn lone_and_dominant_keys_take_the_whole_gradient_exactly() -> Result<()> {
     let one = |_: usize, _: usize| 1.0;
-    // Sums over the features that cancel only if they are added in the same order everywhere.
     let cancel = |at: [usize; 3]| {
         move |_: usize, i: usize| match at.map(|x| x == i) {
             [true, ..] => 1e8,
@@ -139,36 +136,33 @@ fn a_lone_key_takes_the_whole_gradient_exactly() -> Result<()> {
             assert!(dq.iter().chain(&dk).all(|&x| x == 0.0), "{ctx}: {:?}", &dq[..4]);
             assert!(dv.iter().all(|&x| x == nq as f32), "{ctx}: {:?}", &dv[..4]);
         };
-        // Scores and values that span two depth blocks of the GEMM, and values that span two vectors.
         each_kernel_set([nq, 1, 258], None, [&one, &cancel([0, 256, 257]), &one, &one], exact)?;
         each_kernel_set([nq, 1, 258], None, [&one, &one, &cancel([0, 256, 257]), &one], exact)?;
         each_kernel_set([nq, 1, 17], None, [&one, &one, &cancel([0, 1, 16]), &one], exact)?;
-        // A score of -3.4e37 is low but finite, so the query is not empty.
         each_kernel_set([nq, 1, 17], None, [&one, &|_, _| -2e36, &one, &one], exact)?;
     }
-    // The first row of a causal mask, with an output gradient for that row alone.
-    let noise = |seed: usize| move |n: usize, i: usize| (((n * 977 + i) * 7919 + seed) % 1013) as f32 - 506.0;
+    let noise = |seed: usize, scale: f32| {
+        move |n: usize, i: usize| (((n * 977 + i) * 7919 + seed) % 1013) as f32 * scale - 506.0 * scale
+    };
     for d in [17, 300] {
-        let g = |n: usize, i: usize| if n == 0 { noise(3)(n, i) } else { 0.0 };
-        each_kernel_set([40, 40, d], Some(0), [&noise(0), &noise(1), &noise(2), &g], |[dq, dk, dv], ctx| {
-            assert!(dq.iter().chain(&dk).all(|&x| x == 0.0), "{ctx}");
-            assert!(dv.iter().enumerate().all(|(i, &x)| x == g(i / d, i % d)), "{ctx}");
-        })?;
+        let g = |n: usize, i: usize| if n == 0 { noise(3, 1.0)(n, i) } else { 0.0 };
+        each_kernel_set(
+            [40, 40, d],
+            Some(0),
+            [&noise(0, 1.0), &noise(1, 1.0), &noise(2, 1.0), &g],
+            |[dq, dk, dv], ctx| {
+                assert!(dq.iter().chain(&dk).all(|&x| x == 0.0), "{ctx}");
+                assert!(dv.iter().enumerate().all(|(i, &x)| x == g(i / d, i % d)), "{ctx}");
+            },
+        )?;
     }
-    Ok(())
-}
-
-#[test]
-fn a_dominant_key_takes_the_whole_gradient_exactly() -> Result<()> {
-    let noise =
-        |seed: usize| move |n: usize, i: usize| (((n * 977 + i) * 7919 + seed) % 1013) as f32 / 506.5 - 1.0;
-    let (nq, nkv, chosen) = (9, 20, 13);
+    let (nq, nkv, chosen, inv) = (9, 20, 13, 1.0 / 506.5);
     for d in [255, 300, 512, 1024] {
-        // Every query is a noisy copy of one direction, and one key is that direction, much larger.
-        let q = |n: usize, i: usize| noise(5)(0, i) + 0.01 * noise(6)(n, i);
-        let k = |n: usize, i: usize| if n == chosen { 1e4 * noise(5)(0, i) } else { noise(7)(n, i) };
-        let g = noise(8);
-        each_kernel_set([nq, nkv, d], None, [&q, &k, &noise(9), &g], |[dq, dk, dv], ctx| {
+        let q = |n: usize, i: usize| noise(5, inv)(0, i) + 0.01 * noise(6, inv)(n, i);
+        let k =
+            |n: usize, i: usize| if n == chosen { 1e4 * noise(5, inv)(0, i) } else { noise(7, inv)(n, i) };
+        let g = noise(8, inv);
+        each_kernel_set([nq, nkv, d], None, [&q, &k, &noise(9, inv), &g], |[dq, dk, dv], ctx| {
             assert!(dq.iter().chain(&dk).all(|&x| x == 0.0), "{ctx}");
             for (i, &x) in dv.iter().enumerate() {
                 let want = if i / d == chosen { (0..nq).map(|n| f64::from(g(n, i % d))).sum() } else { 0.0 };
@@ -180,7 +174,7 @@ fn a_dominant_key_takes_the_whole_gradient_exactly() -> Result<()> {
 }
 
 #[test]
-fn half_precision_gradients_match_the_f64_reference() -> Result<()> {
+fn half_strided_and_empty_gradients() -> Result<()> {
     use crate::DType::{F16, F32};
     let mut rng = Rng::seed(47);
     for case in [(1, 2, 70, 101, 20, None), (2, 1, 33, 40, 64, Some(7))] {
@@ -194,17 +188,11 @@ fn half_precision_gradients_match_the_f64_reference() -> Result<()> {
         for ((x, want), name) in x.iter().zip(&want.grads).zip(["dq", "dk", "dv"]) {
             let got = grads.get(x).unwrap();
             assert_eq!(got.dtype(), F16);
-            // The saved output is rounded to eleven bits.
             assert_near(&to_f32(&got.to_dtype(F32)?), want, 2e-3, &format!("{case:?} {name}"));
         }
     }
-    Ok(())
-}
 
-#[test]
-fn strided_inputs_and_gradients_match_contiguous_copies() -> Result<()> {
-    let mut rng = Rng::seed(44);
-    let t = Tensor::randn([1, 60, 3, 4 * 24], 0., 0.8, &mut rng).transpose(1, 2)?;
+    let t = Tensor::randn([1, 60, 3, 4 * 24], 0., 0.8, &mut Rng::seed(44)).transpose(1, 2)?;
     let [q, k, v, g] = [0, 1, 2, 3].map(|i| t.narrow(3, i * 24, 24).unwrap());
     let (p, copies) = (params(0.2, None, false), [&q, &k, &v, &g].map(|x| x.contiguous().unwrap()));
     let want = gradients([&copies[0], &copies[1], &copies[2]], &copies[3], p, ALL, has_simd())?;
@@ -212,11 +200,18 @@ fn strided_inputs_and_gradients_match_contiguous_copies() -> Result<()> {
     for (got, want) in got.iter().zip(&want) {
         assert_tensor_bits_eq(got.as_ref().unwrap(), want.as_ref().unwrap(), "strided");
     }
+
+    for dims in [[0, 1, 4, 4], [1, 0, 4, 4], [1, 1, 4, 0]] {
+        let (x, p) = (Tensor::zeros(dims), params(1.0, None, false));
+        let grads = gradients([&x; 3], &x, p, [true, false, true], has_simd())?;
+        assert!(grads[1].is_none());
+        assert!([&grads[0], &grads[2]].into_iter().flatten().all(|g| g.dims() == dims));
+    }
     Ok(())
 }
 
 #[test]
-fn hidden_keys_and_dominant_logits_do_not_poison_gradients() -> Result<()> {
+fn poisoned_and_empty_query_gradients() -> Result<()> {
     let (mut rng, inf) = (Rng::seed(45), f32::INFINITY);
     let (nq, nkv, d) = (40, 45, 6);
     let edit = |x: &Tensor, edits: &[(usize, f32)]| {
@@ -225,32 +220,23 @@ fn hidden_keys_and_dominant_logits_do_not_poison_gradients() -> Result<()> {
         Tensor::from_vec(data, x.shape()).unwrap()
     };
     let case = (1, 1, nq, nkv, d, Some(2));
-    let [q, k, v] = inputs(case, &mut rng);
-    let g = output_gradient(case, false, &mut rng);
-    let p = params(0.5, case.5, false);
-    // Key 30 and value 35 are visible from queries 28 and 33 on. Queries 3 and 38 are poisoned themselves.
+    let ([q, k, v], g, p) =
+        (inputs(case, &mut rng), output_gradient(case, false, &mut rng), params(0.5, case.5, false));
     let q = edit(&q, &[(3 * d, f32::NAN), (38 * d + 1, inf), (5 * d, 1e12), (6 * d, -1e12)]);
     let (k, v) = (edit(&k, &[(30 * d, inf)]), edit(&v, &[(35 * d + 2, f32::NAN), (35 * d + 3, inf)]));
     let g = edit(&g, &[(20 * d, inf)]);
     let want = reference([&q, &k, &v], Some(&g), p);
     let finite = |x: &[f64]| x.chunks(d).filter(|row| row.iter().all(|x| x.is_finite())).count();
     assert_eq!((finite(&want.grads[0]), finite(&want.grads[1])), (26, 3));
-    let got = gradients([&q, &k, &v], &g, p, ALL, has_simd())?;
-    assert_matches(&got, &want, 3e-6, "poisoned");
-    Ok(())
-}
+    assert_matches(&gradients([&q, &k, &v], &g, p, ALL, has_simd())?, &want, 3e-6, "poisoned");
 
-#[test]
-fn queries_that_saw_no_key_have_no_gradient() -> Result<()> {
-    let mut rng = Rng::seed(46);
-    let case = (1, 1, 34, 50, 8, Some(1));
-    let [q, k, v] = inputs(case, &mut rng);
-    let (p, g) = (params(0.4, case.5, false), output_gradient(case, false, &mut rng));
+    let mut r2 = Rng::seed(46);
+    let c2 = (1, 1, 34, 50, 8, Some(1));
+    let ([q, k, v], g, p) =
+        (inputs(c2, &mut r2), output_gradient(c2, false, &mut r2), params(0.4, c2.5, false));
     let (o, lse) = forward([&q, &k, &v], p)?;
-    let dead = [0usize, 9, 33];
-    // Marking queries as empty is the same as giving them no output gradient, even if they hold NaN.
     let (mut lse, mut q_nan, mut g_zero) = (to_f32(&lse.unwrap()), to_f32(&q), to_f32(&g));
-    for r in dead {
+    for r in [0usize, 9, 33] {
         lse[r] = f32::NEG_INFINITY;
         q_nan[r * 8..][..8].fill(f32::NAN);
         g_zero[r * 8..][..8].fill(0.0);
@@ -261,17 +247,6 @@ fn queries_that_saw_no_key_have_no_gradient() -> Result<()> {
     for (got, want) in got.iter().zip(&want) {
         let want: Vec<f64> = to_f32(want.as_ref().unwrap()).into_iter().map(f64::from).collect();
         assert_near(&to_f32(got.as_ref().unwrap()), &want, 1e-7, "empty queries");
-    }
-    Ok(())
-}
-
-#[test]
-fn empty_shapes_have_zero_gradients() -> Result<()> {
-    for dims in [[0, 1, 4, 4], [1, 0, 4, 4], [1, 1, 4, 0]] {
-        let (x, p) = (Tensor::zeros(dims), params(1.0, None, false));
-        let grads = gradients([&x; 3], &x, p, [true, false, true], has_simd())?;
-        assert!(grads[1].is_none());
-        assert!([&grads[0], &grads[2]].into_iter().flatten().all(|g| g.dims() == dims));
     }
     Ok(())
 }

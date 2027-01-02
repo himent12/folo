@@ -94,7 +94,7 @@ fn check_stem_spd12_vs_conv(
 }
 
 #[test]
-fn stem_spd12_u8_matches_pack_plus_conv_bit_exact() {
+fn stem_spd12_u8_and_f32_match_pack_plus_conv_bit_exact() {
     let mut rng = Rng::seed(0x5BD1_2002);
     let (pixel_grids, out_grid) = ([Grid { scale: PIXEL_SCALE, zero: 0 }; 12], Grid::from_range(-1.5, 4.5));
     #[rustfmt::skip]
@@ -104,65 +104,32 @@ fn stem_spd12_u8_matches_pack_plus_conv_bit_exact() {
         (1, 3, 24, 16, false), (1, 3, 25, 16, true), (2, 4, 49, 16, true), (1, 6, 160, 16, true),
         (1, 4, 320, 12, true),
     ];
-    for (n, oh, ow, o, silu) in cases {
-        let ((h, w), ohw) = ((2 * oh, 2 * ow), oh * ow);
-        let hw = h * w;
-        let (x_rgb0, wt, bias) = (
-            rand_rgb0(&mut rng, n * hw),
-            rand_f32(&mut rng, o * 12, -0.6, 0.6),
-            rand_f32(&mut rng, o, -0.4, 0.4),
-        );
-        let cv = QConv::new(&wt, &bias, (o, 12, 1), 1, 0, silu, &pixel_grids);
-
-        // Reference: pack `x_rgb0` into `[n, 3, oh, ow]` C4 words, then run `q8::conv`.
-        let mut spd = vec![0u32; n * 3 * ohw + SLACK];
-        for img in 0..n {
-            let src = &x_rgb0[img * hw..(img + 1) * hw];
-            let (g0, rest) = spd[img * 3 * ohw..(img + 1) * 3 * ohw].split_at_mut(ohw);
-            let (g1, g2) = rest.split_at_mut(ohw);
-            for oy in 0..oh {
-                pack_rgb0_to_spd12_tail(
-                    &src[(2 * oy) * w..(2 * oy + 1) * w],
-                    &src[(2 * oy + 1) * w..(2 * oy + 2) * w],
-                    &mut g0[oy * ow..(oy + 1) * ow],
-                    &mut g1[oy * ow..(oy + 1) * ow],
-                    &mut g2[oy * ow..(oy + 1) * ow],
-                    0,
-                    ow,
-                );
-            }
-        }
-        check_stem_spd12_vs_conv((n, oh, ow, o, silu), &spd, &cv, out_grid, false, "stem_spd12_u8", |out| {
-            stem_spd12_u8(&x_rgb0, n, h, w, &cv, out);
-        });
-    }
-}
-
-#[test]
-fn stem_spd12_f32_matches_pack_plus_conv_bit_exact() {
-    let mut rng = Rng::seed(0x5BD1_2003);
-    let (pixel_grids, out_grid) = ([Grid { scale: PIXEL_SCALE, zero: 0 }; 12], Grid::from_range(-1.5, 4.5));
-    #[rustfmt::skip]
-    let cases = [
-        (1usize, 3usize, 1usize, 8usize, true), (1, 3, 7, 8, false), (1, 3, 8, 12, true),
-        (1, 3, 9, 12, false), (1, 3, 15, 16, true), (1, 3, 16, 16, false), (1, 3, 24, 16, true),
-        (1, 3, 25, 16, true), (2, 4, 49, 16, true), (1, 4, 320, 12, true),
-    ];
     let special =
         [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.5 / 255.0, 1.5 / 255.0, 254.5 / 255.0, -0.0, 0.0];
     with_poison_uninit(|| {
         for (n, oh, ow, o, silu) in cases {
             let ((h, w), ohw) = ((2 * oh, 2 * ow), oh * ow);
-            let (mut x_f32, wt, bias) = (
-                rand_f32(&mut rng, n * 3 * h * w, -0.15, 1.15),
-                rand_f32(&mut rng, o * 12, -0.6, 0.6),
-                rand_f32(&mut rng, o, -0.4, 0.4),
-            );
-            let k = special.len().min(x_f32.len());
-            x_f32[..k].copy_from_slice(&special[..k]);
+            let (wt, bias) = (rand_f32(&mut rng, o * 12, -0.6, 0.6), rand_f32(&mut rng, o, -0.4, 0.4));
             let cv = QConv::new(&wt, &bias, (o, 12, 1), 1, 0, silu, &pixel_grids);
 
+            let x_rgb0 = rand_rgb0(&mut rng, n * h * w);
             let mut spd = vec![0u32; n * 3 * ohw + SLACK];
+            pack_rgb0_to_spd12_c4(&x_rgb0, n, h, w, &mut spd[..n * 3 * ohw]);
+            check_stem_spd12_vs_conv(
+                (n, oh, ow, o, silu),
+                &spd,
+                &cv,
+                out_grid,
+                false,
+                "stem_spd12_u8",
+                |out| {
+                    stem_spd12_u8(&x_rgb0, n, h, w, &cv, out);
+                },
+            );
+
+            let mut x_f32 = rand_f32(&mut rng, n * 3 * h * w, -0.15, 1.15);
+            let k = special.len().min(x_f32.len());
+            x_f32[..k].copy_from_slice(&special[..k]);
             pack_f32_to_spd12_c4(&x_f32, n, h, w, &mut spd[..n * 3 * ohw]);
             check_stem_spd12_vs_conv(
                 (n, oh, ow, o, silu),
@@ -236,24 +203,18 @@ fn stem_spd12_f32_tensor_handles_non_contiguous_errors_and_queued_writer_without
 
         #[allow(deprecated)]
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).breadth_first().build().unwrap();
-        let mut want_a = alloc(n, o, ohw);
-        let mut want_b = alloc(n, o, ohw);
-        stem_spd12_f32(
-            &vec![0.1f32; n * 3 * h * w],
-            n,
-            h,
-            w,
-            &cv,
-            QOut::U8 { data: &mut want_a, grid: out_grid },
-        );
-        stem_spd12_f32(
-            &vec![0.85f32; n * 3 * h * w],
-            n,
-            h,
-            w,
-            &cv,
-            QOut::U8 { data: &mut want_b, grid: out_grid },
-        );
+        let [want_a, want_b] = [0.1f32, 0.85].map(|v| {
+            let mut buf = alloc(n, o, ohw);
+            stem_spd12_f32(
+                &vec![v; n * 3 * h * w],
+                n,
+                h,
+                w,
+                &cv,
+                QOut::U8 { data: &mut buf, grid: out_grid },
+            );
+            buf
+        });
 
         let cv_arc = std::sync::Arc::new(cv);
         for iter in 0..8 {

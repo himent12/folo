@@ -59,7 +59,7 @@ pub(crate) use snapshot::snapshots_f32;
 pub(crate) use conv::try_conv2d_act_cat_polyphase;
 #[cfg(target_arch = "x86_64")]
 pub use conv::{try_downsample_silu, try_project_spd2x_silu};
-/// The fused P2 projection requires AVX2 and FMA.
+/// The fused P2 projection and stride-two SiLU fast paths require AVX2 and FMA.
 #[cfg(not(target_arch = "x86_64"))]
 pub fn try_project_spd2x_silu(
     _: &crate::Tensor,
@@ -476,13 +476,13 @@ fn check_norm_views(
     params: [Option<&View<'_>>; 2],
     stats: [Option<&View<'_>>; 2],
 ) -> Result<(usize, usize)> {
-    fn check_fits(op: &'static str, v: &View<'_>) -> Result<()> {
+    let fits = |v: &View<'_>| {
         if !v.layout.fits(f32s(v, op)?.len()) {
             return Err(Error::invalid_shape(op, v.shape(), "layout reaches outside its storage"));
         }
         Ok(())
-    }
-    check_fits(op, x)?;
+    };
+    fits(x)?;
     let Some(&d) = x.shape().dims().last() else {
         return Err(Error::invalid_shape(op, x.shape(), "needs rank >= 1"));
     };
@@ -491,7 +491,7 @@ fn check_norm_views(
     }
     let outer = x.layout.numel() / d;
     if let Some(g) = grad {
-        check_fits(op, g)?;
+        fits(g)?;
         if g.shape() != x.shape() {
             return Err(Error::ShapeMismatch { op, lhs: x.shape().clone(), rhs: g.shape().clone() });
         }
@@ -502,11 +502,8 @@ fn check_norm_views(
         .map(|v| (v, None))
         .chain(stats.into_iter().flatten().map(|v| (v, Some(outer))))
     {
-        check_fits(op, v)?;
-        let ok = match expected_len {
-            None => v.shape().dims() == [d],
-            Some(o) => v.layout.numel() == o,
-        };
+        fits(v)?;
+        let ok = expected_len.map_or_else(|| v.shape().dims() == [d], |o| v.layout.numel() == o);
         if !ok {
             return Err(Error::ShapeMismatch {
                 op,
@@ -647,6 +644,16 @@ fn pool_fwd(
     Ok(f32_storage(f(&xd, pl, p, pool_hw(p, pl, op))))
 }
 
+fn pool_bwd(
+    op: &'static str,
+    grad: View<'_>,
+    input_shape: &Shape,
+    f: impl FnOnce(&[f32], (usize, usize, usize), [usize; 2]) -> Vec<f32>,
+) -> Result<Storage> {
+    let (gd, (_, _, oh, ow)) = (contiguous_f32(&grad, op)?, nchw(grad.shape()));
+    Ok(f32_storage(f(&gd, planes(input_shape), [oh, ow])))
+}
+
 fn index_read(
     op: &'static str,
     x: View<'_>,
@@ -773,15 +780,13 @@ impl Backend for CpuBackend {
         }
         fn avg_pool2d(&self, x: View<'_>, p: &Pool2dParams) -> Result<Storage> { pool_fwd("avg_pool2d", x, p, pool::avg_pool2d) }
         fn avg_pool2d_backward(&self, grad: View<'_>, input_shape: &Shape, p: &Pool2dParams) -> Result<Storage> {
-            let (gd, (_, _, oh, ow)) = (contiguous_f32(&grad, "avg_pool2d_backward")?, nchw(grad.shape()));
-            Ok(f32_storage(pool::avg_pool2d_backward(&gd, planes(input_shape), p, [oh, ow])))
+            pool_bwd("avg_pool2d_backward", grad, input_shape, |gd, pl, hw| pool::avg_pool2d_backward(gd, pl, p, hw))
         }
         fn adaptive_avg_pool2d(&self, x: View<'_>, out_hw: [usize; 2]) -> Result<Storage> {
             Ok(f32_storage(pool::adaptive_avg_pool2d(&contiguous_f32(&x, "adaptive_avg_pool2d")?, planes(x.shape()), out_hw)))
         }
         fn adaptive_avg_pool2d_backward(&self, grad: View<'_>, input_shape: &Shape) -> Result<Storage> {
-            let (gd, (_, _, oh, ow)) = (contiguous_f32(&grad, "adaptive_avg_pool2d_backward")?, nchw(grad.shape()));
-            Ok(f32_storage(pool::adaptive_avg_pool2d_backward(&gd, planes(input_shape), [oh, ow])))
+            pool_bwd("adaptive_avg_pool2d_backward", grad, input_shape, pool::adaptive_avg_pool2d_backward)
         }
         fn upsample_nearest2d(&self, x: View<'_>, scale: [usize; 2]) -> Result<Storage> {
             Ok(f32_storage(pool::upsample_nearest2d(&contiguous_f32(&x, "upsample_nearest2d")?, planes(x.shape()), scale)))
@@ -826,27 +831,19 @@ impl Backend for CpuBackend {
     }
 
     fn copy_into(&self, dst: &mut Storage, dst_layout: &Layout, src: View<'_>) -> Result<()> {
-        let (s, d) = (cpu(&src, "copy_into")?, dst.as_cpu_mut("copy_into")?);
+        let (op, s, d) = ("copy_into", cpu(&src, "copy_into")?, dst.as_cpu_mut("copy_into")?);
         if dst_layout.shape() != src.shape() {
             return Err(Error::ShapeMismatch {
-                op: "copy_into",
+                op,
                 lhs: dst_layout.shape().clone(),
                 rhs: src.shape().clone(),
             });
         }
         if !dst_layout.fits(d.len()) || !src.layout.fits(s.len()) {
-            return Err(Error::invalid_shape(
-                "copy_into",
-                dst_layout.shape(),
-                "layout reaches outside its storage",
-            ));
+            return Err(Error::invalid_shape(op, dst_layout.shape(), "layout reaches outside its storage"));
         }
         if !dst_layout.is_non_overlapping() {
-            return Err(Error::invalid_shape(
-                "copy_into",
-                dst_layout.shape(),
-                "destination layout overlaps itself",
-            ));
+            return Err(Error::invalid_shape(op, dst_layout.shape(), "destination layout overlaps itself"));
         }
         if let (CpuStorage::F32(d), CpuStorage::F32(s)) = (&mut *d, s)
             && dst_layout.numel() > 0
@@ -858,7 +855,7 @@ impl Backend for CpuBackend {
         macro_rules! go {
             ($($v:ident),*) => (match (d, s) {
                 $((CpuStorage::$v(d), CpuStorage::$v(s)) => elementwise::copy_into(d, dst_layout, s, src.layout),)*
-                (d, s) => return Err(Error::DTypeMismatch { op: "copy_into", expected: d.dtype(), got: s.dtype() }),
+                (d, s) => return Err(Error::DTypeMismatch { op, expected: d.dtype(), got: s.dtype() }),
             });
         }
         go!(F32, F16, U8, U32, I64);

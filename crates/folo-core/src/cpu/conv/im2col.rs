@@ -36,23 +36,19 @@ fn copy_stride2(src: &[f32], dst: &mut [f32]) {
         return;
     }
     debug_assert!(src.len() >= 2 * n - 1);
-    #[cfg(target_arch = "x86_64")]
-    if n >= 8 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 detected above; `n >= 8`.
-        return unsafe { copy_stride2_avx2(src, dst) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if n >= 4 {
-        return copy_stride2_wasm(src, dst);
-    }
-    dst.iter_mut().enumerate().for_each(|(t, d)| *d = src[2 * t]);
+    // SAFETY: AVX2 detected when selected; `vec_end` bounds both `src` and `dst`.
+    let done = crate::cpu::simd_done!(
+        x86: n >= 8 && crate::cpu::has_avx2() => unsafe { copy_stride2_avx2(src, dst) },
+        wasm: n >= 4 => copy_stride2_wasm(src, dst),
+    );
+    (done..n).for_each(|t| dst[t] = src[2 * t]);
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn copy_stride2_wasm(src: &[f32], dst: &mut [f32]) {
+fn copy_stride2_wasm(src: &[f32], dst: &mut [f32]) -> usize {
     use std::arch::wasm32::*;
-    let (n, vec_end) = (dst.len(), (src.len() / 8).min(dst.len() / 4) * 4);
-    // SAFETY: `2 * t + 8 <= src.len()` and `t + 4 <= n`.
+    let vec_end = (src.len() / 8).min(dst.len() / 4) * 4;
+    // SAFETY: `2 * t + 8 <= src.len()` and `t + 4 <= dst.len()`.
     unsafe {
         for t in (0..vec_end).step_by(4) {
             let p = src.as_ptr().add(2 * t);
@@ -60,21 +56,21 @@ fn copy_stride2_wasm(src: &[f32], dst: &mut [f32]) {
             v128_store(dst.as_mut_ptr().add(t) as *mut v128, i32x4_shuffle::<0, 2, 4, 6>(lo, hi));
         }
     }
-    (vec_end..n).for_each(|tt| dst[tt] = src[2 * tt]);
+    vec_end
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn copy_stride2_avx2(src: &[f32], dst: &mut [f32]) {
-    let (n, vec_end) = (dst.len(), (src.len() / 16).min(dst.len() / 8) * 8);
-    // SAFETY: `2 * t + 16 <= src.len()` and `t + 8 <= n`.
+unsafe fn copy_stride2_avx2(src: &[f32], dst: &mut [f32]) -> usize {
+    let vec_end = (src.len() / 16).min(dst.len() / 8) * 8;
+    // SAFETY: `2 * t + 16 <= src.len()` and `t + 8 <= dst.len()`.
     unsafe {
         for t in (0..vec_end).step_by(8) {
             let (even, _) = super::shifted::deint8_even_odd(src.as_ptr().add(2 * t));
             std::arch::x86_64::_mm256_storeu_ps(dst.as_mut_ptr().add(t), even);
         }
     }
-    (vec_end..n).for_each(|tt| dst[tt] = src[2 * tt]);
+    vec_end
 }
 
 /// B operand of the forward GEMM: unfolded input `col[kk][j]` of one image and group.

@@ -35,28 +35,22 @@ use shader::{
 
 /// Maximum supported hidden width `H_geo` for the fused pairwise geometric bias MLP.
 pub const SPARSE_GEO_BIAS_MAX_HIDDEN: usize = 32;
-
 /// Maximum supported attention head count `heads` for the fused pairwise geometric bias MLP.
 pub const SPARSE_GEO_BIAS_MAX_HEADS: usize = 32;
-
-/// Maximum split-K partial-sum workgroups for parameter backward reductions.
 const SPARSE_GEO_BIAS_MAX_PARAM_SPLITS: usize = 512;
 
 /// Kernel definition for `sparse_geo_bias_fwd`.
 pub(in crate::kernels::vision) static SPARSE_GEO_BIAS_FWD: KernelDef =
     KernelDef::generated("sparse_geo_bias_fwd", &[R, R, R, R, RW], gen_sparse_geo_bias_fwd);
-
 /// Kernel definition for `sparse_geo_bias_bwd_boxes`.
 pub(in crate::kernels::vision) static SPARSE_GEO_BIAS_BWD_BOXES: KernelDef =
     KernelDef::generated("sparse_geo_bias_bwd_boxes", &[R, R, R, R, R, RW], gen_sparse_geo_bias_bwd_boxes);
-
 /// Kernel definition for `sparse_geo_bias_bwd_params_part`.
 pub(in crate::kernels::vision) static SPARSE_GEO_BIAS_BWD_PARAMS_PART: KernelDef = KernelDef::generated(
     "sparse_geo_bias_bwd_params_part",
     &[R, R, R, R, R, RW],
     gen_sparse_geo_bias_bwd_params_part,
 );
-
 /// Kernel definition for `sparse_geo_bias_bwd_params_reduce`.
 pub(in crate::kernels::vision) static SPARSE_GEO_BIAS_BWD_PARAMS_REDUCE: KernelDef = KernelDef::generated(
     "sparse_geo_bias_bwd_params_reduce",
@@ -75,11 +69,6 @@ fn p_mode_for(heads: usize) -> u32 {
     }
 }
 
-#[inline]
-fn param_tile_i(heads: usize) -> usize {
-    if heads <= 8 { 4 } else { 2 }
-}
-
 /// Computes `(splits, total_tiles, tiles_per_split, tiles_i, tiles_j, part_bytes)` for
 /// [`sparse_geo_bias_bwd_params`], capping `splits` so the `F32` partials buffer fits within `ctx`'s
 /// effective storage binding limit, or returning `None` if even `splits == 1` exceeds device limits.
@@ -90,35 +79,32 @@ pub fn sparse_geo_bias_bwd_param_splits(
     h_geo: usize,
     heads: usize,
 ) -> Option<(usize, usize, usize, usize, usize, u64)> {
-    if b == 0 || n == 0 || h_geo == 0 || heads == 0 {
+    if b == 0
+        || n == 0
+        || h_geo == 0
+        || heads == 0
+        || h_geo > SPARSE_GEO_BIAS_MAX_HIDDEN
+        || heads > SPARSE_GEO_BIAS_MAX_HEADS
+    {
         return None;
     }
-    if h_geo > SPARSE_GEO_BIAS_MAX_HIDDEN || heads > SPARSE_GEO_BIAS_MAX_HEADS {
-        return None;
-    }
-    let tile_i = param_tile_i(heads);
-    let tiles_i = n.div_ceil(tile_i);
-    let tiles_j = n.div_ceil(32);
+    let (tiles_i, tiles_j) = (n.div_ceil(if heads <= 8 { 4 } else { 2 }), n.div_ceil(32));
     let total_tiles = b.checked_mul(tiles_i)?.checked_mul(tiles_j)?;
     if total_tiles > u32::MAX as usize {
         return None;
     }
     let total_params = h_geo.checked_mul(6usize.checked_add(heads)?)?;
     let limit = ctx_storage_limit(ctx);
-    let max_by_limit = (limit / 4) / (total_params as u64);
     let max_splits = SPARSE_GEO_BIAS_MAX_PARAM_SPLITS
         .min(total_tiles)
-        .min(usize::try_from(max_by_limit).unwrap_or(usize::MAX));
+        .min(usize::try_from((limit / 4) / (total_params as u64)).unwrap_or(usize::MAX));
     if max_splits == 0 {
         return None;
     }
     let tiles_per_split = total_tiles.div_ceil(max_splits);
     let splits = total_tiles.div_ceil(tiles_per_split);
     let part_elems = total_params.checked_mul(splits)?;
-    if part_elems > u32::MAX as usize {
-        return None;
-    }
-    let part_bytes = (part_elems as u64).checked_mul(4)?;
+    let part_bytes = (part_elems <= u32::MAX as usize).then(|| (part_elems as u64).checked_mul(4))??;
     storage_fits_limit(limit, part_bytes).then_some((
         splits,
         total_tiles,
@@ -137,7 +123,14 @@ struct GeoDims {
     out_elems: usize,
 }
 
-fn check_geo_dims([b, n, h_geo, heads]: [usize; 4], op: &'static str) -> Result<GeoDims> {
+#[allow(clippy::too_many_arguments)]
+fn check_geo_common(
+    ctx: &GpuContext,
+    [boxes, w1, b1, w2]: [&wgpu::Buffer; 4],
+    [b, n, h_geo, heads]: [usize; 4],
+    [w1_dt, b1_dt, w2_dt]: [DType; 3],
+    op: &'static str,
+) -> Result<GeoDims> {
     shape_error_if!(
         h_geo == 0 || h_geo > SPARSE_GEO_BIAS_MAX_HIDDEN,
         format!("{op}: h_geo must be in 1..={SPARSE_GEO_BIAS_MAX_HIDDEN}, got {h_geo}")
@@ -146,31 +139,34 @@ fn check_geo_dims([b, n, h_geo, heads]: [usize; 4], op: &'static str) -> Result<
         heads == 0 || heads > SPARSE_GEO_BIAS_MAX_HEADS,
         format!("{op}: heads must be in 1..={SPARSE_GEO_BIAS_MAX_HEADS}, got {heads}")
     );
-    let boxes_elems = prod(&[b, n, 4])?;
-    let w1_elems = prod(&[h_geo, 5])?;
-    let b1_elems = h_geo;
-    let w2_elems = prod(&[heads, h_geo])?;
-    let out_elems = prod(&[b, heads, n, n])?;
-    Ok(GeoDims { boxes_elems, w1_elems, b1_elems, w2_elems, out_elems })
+    let d = GeoDims {
+        boxes_elems: prod(&[b, n, 4])?,
+        w1_elems: prod(&[h_geo, 5])?,
+        b1_elems: h_geo,
+        w2_elems: prod(&[heads, h_geo])?,
+        out_elems: prod(&[b, heads, n, n])?,
+    };
+    for (buf, elems, dt, name) in [
+        (boxes, d.boxes_elems, DType::F32, "boxes"),
+        (w1, d.w1_elems, w1_dt, "w1"),
+        (b1, d.b1_elems, b1_dt, "b1"),
+        (w2, d.w2_elems, w2_dt, "w2"),
+    ] {
+        check_aligned_storage_fit(ctx, buf, elems, dt, name)?;
+    }
+    Ok(d)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_geo_common(
-    ctx: &GpuContext,
-    boxes: &wgpu::Buffer,
-    w1: &wgpu::Buffer,
-    b1: &wgpu::Buffer,
-    w2: &wgpu::Buffer,
-    dims: [usize; 4],
-    [w1_dt, b1_dt, w2_dt]: [DType; 3],
-    op: &'static str,
-) -> Result<GeoDims> {
-    let d = check_geo_dims(dims, op)?;
-    check_aligned_storage_fit(ctx, boxes, d.boxes_elems, DType::F32, "boxes")?;
-    check_aligned_storage_fit(ctx, w1, d.w1_elems, w1_dt, "w1")?;
-    check_aligned_storage_fit(ctx, b1, d.b1_elems, b1_dt, "b1")?;
-    check_aligned_storage_fit(ctx, w2, d.w2_elems, w2_dt, "w2")?;
-    Ok(d)
+fn geo_bwd_spec(base: Spec, [w1_dt, b1_dt, w2_dt, grad_dt]: [DType; 4]) -> Spec {
+    spec_f16_flags(
+        base,
+        &[
+            ("W1_F16", w1_dt == DType::F16),
+            ("B1_F16", b1_dt == DType::F16),
+            ("W2_F16", w2_dt == DType::F16),
+            ("GRAD_F16", grad_dt == DType::F16),
+        ],
+    )
 }
 
 /// Single-dispatch WebGPU-portable fused pairwise geometric relation bias forward:
@@ -185,22 +181,20 @@ pub fn sparse_geo_bias_fwd(
     w2: &wgpu::Buffer,
     out: &wgpu::Buffer,
     [b, n, h_geo, heads]: [usize; 4],
-    [w1_dt, b1_dt, w2_dt]: [DType; 3],
+    dts @ [w1_dt, b1_dt, w2_dt]: [DType; 3],
 ) -> Result<()> {
     const OP: &str = "sparse_geo_bias_fwd";
     check_storage_slots(ctx, 5, OP)?;
-    check_dtypes(ctx, &[w1_dt, b1_dt, w2_dt], OP)?;
-    let d = check_geo_common(ctx, boxes, w1, b1, w2, [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
+    check_dtypes(ctx, &dts, OP)?;
+    let d = check_geo_common(ctx, [boxes, w1, b1, w2], [b, n, h_geo, heads], dts, OP)?;
     check_aligned_storage_fit(ctx, out, d.out_elems, DType::F32, "sparse_geo_bias_fwd out")?;
     check_no_rw_alias(&[boxes, w1, b1, w2], &[out], OP)?;
     if d.out_elems == 0 {
         return Ok(());
     }
-    let tiles_i = n.div_ceil(8);
-    let tiles_j = n.div_ceil(32);
+    let (tiles_i, tiles_j) = (n.div_ceil(8), n.div_ceil(32));
     let total_wgs = prod(&[b, tiles_i, tiles_j])?;
     check_u32_len(d.boxes_elems.max(d.out_elems).max(total_wgs), OP)?;
-
     let spec = spec_f16_flags(
         Spec::new().u32("P_MODE", p_mode_for(heads)),
         &[("W1_F16", w1_dt == DType::F16), ("B1_F16", b1_dt == DType::F16), ("W2_F16", w2_dt == DType::F16)],
@@ -222,12 +216,12 @@ pub fn sparse_geo_bias_bwd_boxes(
     grad_out: &wgpu::Buffer,
     d_boxes: &wgpu::Buffer,
     [b, n, h_geo, heads]: [usize; 4],
-    [w1_dt, b1_dt, w2_dt, grad_dt]: [DType; 4],
+    dts @ [w1_dt, b1_dt, w2_dt, grad_dt]: [DType; 4],
 ) -> Result<()> {
     const OP: &str = "sparse_geo_bias_bwd_boxes";
     check_storage_slots(ctx, 6, OP)?;
-    check_dtypes(ctx, &[w1_dt, b1_dt, w2_dt, grad_dt], OP)?;
-    let d = check_geo_common(ctx, boxes, w1, b1, w2, [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
+    check_dtypes(ctx, &dts, OP)?;
+    let d = check_geo_common(ctx, [boxes, w1, b1, w2], [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
     check_aligned_storage_fit(ctx, grad_out, d.out_elems, grad_dt, "sparse_geo_bias_bwd_boxes grad_out")?;
     check_aligned_storage_fit(ctx, d_boxes, d.boxes_elems, DType::F32, "sparse_geo_bias_bwd_boxes d_boxes")?;
     check_no_rw_alias(&[boxes, w1, b1, w2, grad_out], &[d_boxes], OP)?;
@@ -236,17 +230,10 @@ pub fn sparse_geo_bias_bwd_boxes(
     }
     let bn = prod(&[b, n])?;
     check_u32_len(d.boxes_elems.max(d.out_elems).max(bn), OP)?;
-
-    let spec = spec_f16_flags(
-        Spec::new().u32("P_MODE", p_mode_for(heads)),
-        &[
-            ("W1_F16", w1_dt == DType::F16),
-            ("B1_F16", b1_dt == DType::F16),
-            ("W2_F16", w2_dt == DType::F16),
-            ("GRAD_F16", grad_dt == DType::F16),
-        ],
-    );
-    let kern = ctx.kernel(&SPARSE_GEO_BIAS_BWD_BOXES, spec)?;
+    let kern = ctx.kernel(
+        &SPARSE_GEO_BIAS_BWD_BOXES,
+        geo_bwd_spec(Spec::new().u32("P_MODE", p_mode_for(heads)), dts),
+    )?;
     let p = push_uz(Params::new(), &[bn, n, h_geo, heads])?;
     ctx.dispatch(&kern, &[boxes, w1, b1, w2, grad_out, d_boxes], &p, ctx.grid_1d(bn as u64 * 64, 64)?)
 }
@@ -265,18 +252,18 @@ pub fn sparse_geo_bias_bwd_params(
     d_b1: Option<&wgpu::Buffer>,
     d_w2: Option<&wgpu::Buffer>,
     [b, n, h_geo, heads]: [usize; 4],
-    [w1_dt, b1_dt, w2_dt, grad_dt]: [DType; 4],
+    dts @ [w1_dt, b1_dt, w2_dt, grad_dt]: [DType; 4],
 ) -> Result<()> {
     const OP: &str = "sparse_geo_bias_bwd_params";
     let (need_w1, need_b1, need_w2) = (d_w1.is_some(), d_b1.is_some(), d_w2.is_some());
     check_storage_slots(ctx, 6, OP)?;
-    check_dtypes(ctx, &[w1_dt, b1_dt, w2_dt, grad_dt], OP)?;
-    let d = check_geo_common(ctx, boxes, w1, b1, w2, [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
+    check_dtypes(ctx, &dts, OP)?;
+    let d = check_geo_common(ctx, [boxes, w1, b1, w2], [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
     check_aligned_storage_fit(ctx, grad_out, d.out_elems, grad_dt, "sparse_geo_bias_bwd_params grad_out")?;
     let outs = [
-        (d_w1, d.w1_elems, w1_dt, "sparse_geo_bias_bwd_params d_w1"),
-        (d_b1, d.b1_elems, b1_dt, "sparse_geo_bias_bwd_params d_b1"),
-        (d_w2, d.w2_elems, w2_dt, "sparse_geo_bias_bwd_params d_w2"),
+        (d_w1, d.w1_elems, w1_dt, "d_w1"),
+        (d_b1, d.b1_elems, b1_dt, "d_b1"),
+        (d_w2, d.w2_elems, w2_dt, "d_w2"),
     ];
     for &(opt, elems, dt, name) in &outs {
         if let Some(buf) = opt {
@@ -300,7 +287,6 @@ pub fn sparse_geo_bias_bwd_params(
         return Ok(());
     }
     check_u32_len(d.boxes_elems.max(d.out_elems), OP)?;
-
     let Some((splits, total_tiles, tiles_per_split, tiles_i, tiles_j, part_bytes)) =
         sparse_geo_bias_bwd_param_splits(ctx, b, n, h_geo, heads)
     else {
@@ -308,21 +294,12 @@ pub fn sparse_geo_bias_bwd_params(
             "{OP}: partials buffer for ({b}, {n}, {h_geo}, {heads}) exceeds storage buffer limits"
         )));
     };
-    let part = ctx.alloc(part_bytes.max(4))?;
-    let p_mode = p_mode_for(heads);
-    let h_wide = h_geo > 16;
+    let (part, p_mode) = (ctx.alloc(part_bytes.max(4))?, p_mode_for(heads));
     let part_wg: u64 = if p_mode == 2 { 64 } else { 128 };
-
-    let part_spec = spec_f16_flags(
-        Spec::new().u32("P_MODE", p_mode).bool("H_WIDE", h_wide),
-        &[
-            ("W1_F16", w1_dt == DType::F16),
-            ("B1_F16", b1_dt == DType::F16),
-            ("W2_F16", w2_dt == DType::F16),
-            ("GRAD_F16", grad_dt == DType::F16),
-        ],
-    );
-    let part_k = ctx.kernel(&SPARSE_GEO_BIAS_BWD_PARAMS_PART, part_spec)?;
+    let part_k = ctx.kernel(
+        &SPARSE_GEO_BIAS_BWD_PARAMS_PART,
+        geo_bwd_spec(Spec::new().u32("P_MODE", p_mode).bool("H_WIDE", h_geo > 16), dts),
+    )?;
     let part_p =
         push_uz(Params::new(), &[splits, total_tiles, tiles_per_split, n, h_geo, heads, tiles_i, tiles_j])?;
     ctx.dispatch(
@@ -342,7 +319,6 @@ pub fn sparse_geo_bias_bwd_params(
         ],
     );
     let red_k = ctx.kernel(&SPARSE_GEO_BIAS_BWD_PARAMS_REDUCE, red_spec)?;
-    let red_p = push_uz(Params::new(), &[total_params, splits, h_geo])?;
     let [s0, s1, s2] = [d_w1, d_b1, d_w2].map(|o| o.is_none().then(|| ctx.alloc(4)).transpose());
     let (s0, s1, s2) = (s0?, s1?, s2?);
     fn pick<'a>(o: Option<&'a wgpu::Buffer>, s: &'a Option<crate::GpuBuffer>) -> &'a wgpu::Buffer {
@@ -351,7 +327,7 @@ pub fn sparse_geo_bias_bwd_params(
     ctx.dispatch(
         &red_k,
         &[part.raw(), pick(d_w1, &s0), pick(d_b1, &s1), pick(d_w2, &s2)],
-        &red_p,
+        &push_uz(Params::new(), &[total_params, splits, h_geo])?,
         ctx.grid_1d(total_params as u64 * 64, 64)?,
     )
 }

@@ -230,22 +230,16 @@ define_kernel_256!(kernel_avx2, kernel_avx2_entry, "avx2", avx2, false);
 /// Fold one part's finished `i32` tile into `dst`: `dst[r][j] = (acc[r][j] - corr[r]) * scale[r] + dst[r][j]`.
 /// Scalar, AVX2, and Wasm SIMD128 execute the exact same operations in the same order.
 pub(crate) fn accumulate_part_f32(acc: &Tile, corr: &[i32; MR], scale: &[f32; MR], dst: &mut TileF32) {
-    #[cfg(target_arch = "x86_64")]
-    if uses_avx2() {
-        // SAFETY: AVX2 and FMA were detected.
-        return unsafe { accumulate_part_f32_avx2(acc, corr, scale, dst) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if uses_wasm_simd() {
-        super::wasm_simd::accumulate_part_f32_wasm(acc, corr, scale, dst);
-        return;
-    }
-    for r in 0..MR {
-        let (cr, sr) = (corr[r], scale[r]);
-        for j in 0..NR {
-            dst[r][j] = super::silu::fmadd(acc[r][j].wrapping_sub(cr) as f32, sr, dst[r][j]);
+    super::q8_dispatch!(
+        avx2: accumulate_part_f32_avx2(acc, corr, scale, dst),
+        wasm: super::wasm_simd::accumulate_part_f32_wasm(acc, corr, scale, dst),
+        scalar: for r in 0..MR {
+            let (cr, sr) = (corr[r], scale[r]);
+            for j in 0..NR {
+                dst[r][j] = super::silu::fmadd(acc[r][j].wrapping_sub(cr) as f32, sr, dst[r][j]);
+            }
         }
-    }
+    );
 }
 
 #[cfg(target_arch = "x86_64")]

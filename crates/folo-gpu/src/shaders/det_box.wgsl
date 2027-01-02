@@ -1,9 +1,4 @@
-// Detection loss, box + DFL terms (docs/MODEL.md §7.4) per pick slot; specialized by `kernels/detect.rs` (`gen_box`),
-// which also emits the logit type `TB` (f32 or f16) with its load `LB` and gradient store `SB`.
-// MODE 0 writes OUT[5s..5s+5] = (box, DFL CE, OT-DFL split (m, e), CRPS-DFL), one thread per slot.
-// MODE 1 writes d(loss)/d(box_raw), one thread per slot and side.
-// Params: 0 = slots, 1 = A, 2 = G, 3 = gt box off, 4 = top clamp, 5 = nwd_w, 6 = box_kind,
-//         7 = rpiou_beta, 8 = rpiou_kappa, 9 = rpiou_delta, 10 = dfl_ot_w, 11 = box_gain, 12 = dfl_gain, 13 = dfl_crps_w.
+// Detection loss, box + DFL terms (docs/MODEL.md §7.4) per pick slot; specialized by `kernels/detect.rs` (`gen_box`).
 @group(0) @binding(1) var<storage, read> BOX: array<TB>;
 @group(0) @binding(2) var<storage, read> META: array<u32>;
 @group(0) @binding(3) var<storage, read> PICK: array<u32>;
@@ -15,26 +10,17 @@
 // @endif
 @group(0) @binding(6) var<storage, read> STATS: array<f32>;
 @group(0) @binding(7) var<storage, read> GRAD: array<f32>;
-
 // @if NEED_SPLIT_HELPERS
-const OT_SHIFT: f32 = 5.960464477539063e-8; // 2^-24
-fn safe_exp_diff(a: f32, b: f32) -> f32 {
-    if (a * OT_SHIFT - b * OT_SHIFT <= -100.0 * OT_SHIFT) { return 0.0; }
-    return fexp(a - b);
-}
-fn exp_diff_split(a: f32, b: f32) -> vec2<f32> {
-    if (a * OT_SHIFT - b * OT_SHIFT <= -700.0 * OT_SHIFT) { return vec2<f32>(0.0); }
-    return exp_split_neg(a - b);
-}
+const OT_SHIFT: f32 = 5.960464477539063e-8;
+fn safe_exp_diff(a: f32, b: f32) -> f32 { if (a * OT_SHIFT - b * OT_SHIFT <= -100.0 * OT_SHIFT) { return 0.0; } return fexp(a - b); }
+fn exp_diff_split(a: f32, b: f32) -> vec2<f32> { if (a * OT_SHIFT - b * OT_SHIFT <= -700.0 * OT_SHIFT) { return vec2<f32>(0.0); } return exp_split_neg(a - b); }
 fn safe_exp_neg(d: f32) -> f32 { return select(0.0, fexp(d), d > -100.0); }
 // @endif
-
 // @if OT
 fn lse_push(s: vec2<f32>, x: f32) -> vec2<f32> {
     if (x > s.x) { return vec2<f32>(x, s.y * safe_exp_diff(s.x, x) + 1.0); }
     return vec2<f32>(s.x, s.y + safe_exp_diff(x, s.x));
 }
-// Per cut c (bins 0..=c | c+1..R): running log-sum-exp states (max, scaled sum) of both parts, one scan each.
 fn ot_cut_states(base: u32, sb: u32, na: u32, pre: ptr<function, array<vec2<f32>, R>>, suf: ptr<function, array<vec2<f32>, R>>) {
     var st = vec2<f32>(LB(BOX[base + sb * na]), 1.0); (*pre)[0] = st;
     for (var c = 1u; c + 1u < R; c++) { st = lse_push(st, LB(BOX[base + (sb + c) * na])); (*pre)[c] = st; }
@@ -43,12 +29,10 @@ fn ot_cut_states(base: u32, sb: u32, na: u32, pre: ptr<function, array<vec2<f32>
 }
 fn ot_prefix_suffix(p: ptr<function, array<f32, R>>, out: ptr<function, array<f32, R>>, ju: u32) -> f32 {
     var f_acc = 0.0; for (var k = 0u; k < ju; k++) { f_acc = f_acc + (*p)[k]; (*out)[k] = f_acc; }
-    var s_acc = 0.0; var kr = R - 1u;
-    while (kr > ju) { s_acc = s_acc + (*p)[kr]; kr = kr - 1u; (*out)[kr] = s_acc; }
+    var s_acc = 0.0; var kr = R - 1u; while (kr > ju) { s_acc = s_acc + (*p)[kr]; kr = kr - 1u; (*out)[kr] = s_acc; }
     return f_acc;
 }
 // @endif
-
 // @if OT_FWD
 fn ot_softplus_split(m_e: f32, a_e: f32, m_r: f32, a_r: f32) -> vec2<f32> {
     let dm_s = m_e * OT_SHIFT - m_r * OT_SHIFT; let dl = log_ge1(a_e) - log_ge1(a_r);
@@ -60,7 +44,6 @@ fn ot_softplus_split(m_e: f32, a_e: f32, m_r: f32, a_r: f32) -> vec2<f32> {
     return exp_split_neg(delta);
 }
 // @endif
-
 // @if OT_BWD
 fn ot_sigmoid_split(m_e: f32, a_e: f32, m_r: f32, a_r: f32) -> vec2<f32> {
     let dm_s = m_e * OT_SHIFT - m_r * OT_SHIFT;
@@ -72,17 +55,14 @@ fn ot_sigmoid_split(m_e: f32, a_e: f32, m_r: f32, a_r: f32) -> vec2<f32> {
     return exp_split_neg(delta);
 }
 // @endif
-
 // @if RPIOU_BWD_SPLIT
 fn rpiou_edge_split(sign_s: f32, u: f32, denom: f32, in1: vec2<f32>, q_m: f32, e_q: i32, gn: vec2<f32>) -> vec2<f32> {
     if (u == 0.0 || gn.x == 0.0) { return vec2<f32>(0.0); }
     let qn = norm_f32(q_m);
     let base = mul_split(mul_split(norm_f32(u / denom), mul_split(in1, in1)), vec2<f32>(qn.x, qn.y + f32(e_q)));
-    let res = mul_split(base, gn);
-    return vec2<f32>(sign_s * res.x, res.y);
+    let res = mul_split(base, gn); return vec2<f32>(sign_s * res.x, res.y);
 }
 // @endif
-
 // @if BWD
 fn w_min(a: f32, b: f32) -> f32 { return select(select(0.0, 0.5, a == b), 1.0, a < b); }
 fn w_max(a: f32, b: f32) -> f32 { return select(select(0.0, 0.5, a == b), 1.0, a > b); }
@@ -95,23 +75,15 @@ fn focal_iou_grad(pd: vec4<f32>, tb: vec4<f32>, beta: f32, inv_sx: f32, inv_sy: 
     let area1 = w1s * h1s; let area2 = w2s * h2s; let inter = iws * ihs;
     let inv_uni = 1.0 / (area1 + area2 - inter + eps_eff);
     let deficit = max(area1 - inter, 0.0) + max(area2 - inter, 0.0) + eps_eff;
-    let g_u = -(1.0 - beta + 2.0 * beta * (inter * inv_uni)) * inv_uni;
-    let gx = g_u * inv_sx; let gy = g_u * inv_sy;
+    let g_u = -(1.0 - beta + 2.0 * beta * (inter * inv_uni)) * inv_uni; let gx = g_u * inv_sx; let gy = g_u * inv_sy;
     let h1_a = select(0.0, h1s, pd.z > pd.x); let w1_a = select(0.0, w1s, pd.w > pd.y);
     let cx1 = select(0.0, w_max(pd.x, tb.x), ix > 0.0); let cx2 = select(0.0, w_min(pd.z, tb.z), ix > 0.0);
     let cy1 = select(0.0, w_max(pd.y, tb.y), iy > 0.0); let cy2 = select(0.0, w_min(pd.w, tb.w), iy > 0.0);
-    return vec4<f32>(
-        gx * ((inter * (2.0 * cx1 * ihs - h1_a) + deficit * (cx1 * ihs)) * inv_uni),
-        gy * ((inter * (2.0 * cy1 * iws - w1_a) + deficit * (cy1 * iws)) * inv_uni),
-        gx * ((inter * (2.0 * cx2 * ihs - h1_a) + deficit * (cx2 * ihs)) * inv_uni),
-        gy * ((inter * (2.0 * cy2 * iws - w1_a) + deficit * (cy2 * iws)) * inv_uni),
-    );
+    return vec4<f32>(gx * ((inter * (2.0 * cx1 * ihs - h1_a) + deficit * (cx1 * ihs)) * inv_uni), gy * ((inter * (2.0 * cy1 * iws - w1_a) + deficit * (cy1 * iws)) * inv_uni), gx * ((inter * (2.0 * cx2 * ihs - h1_a) + deficit * (cx2 * ihs)) * inv_uni), gy * ((inter * (2.0 * cy2 * iws - w1_a) + deficit * (cy2 * iws)) * inv_uni));
 }
 // @if SAFE_SPLIT
 fn safe_prob_split(x: f32, m: f32, inv_z: f32, z_sp: vec2<f32>) -> vec2<f32> {
-    let q = fexp(x - m) * inv_z;
-    if (q < 1e-30) { return div_split(exp_diff_split(x, m), z_sp); }
-    return norm_f32(q);
+    let q = fexp(x - m) * inv_z; if (q < 1e-30) { return div_split(exp_diff_split(x, m), z_sp); } return norm_f32(q);
 }
 // @endif
 // @endif
@@ -181,12 +153,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         dfl = dfl + lp_l * (l * wt) + lp_r * ((1.0 - l) * wt);
 // @if CRPS
         {
-            var f_mass = 0.0; var crps_side = 0.0;
-            for (var k = 0u; k <= ju; k++) { f_mass = f_mass + p_side[k]; if (k < ju) { crps_side = crps_side + f_mass * f_mass; } }
-            var s_mass = 0.0; var k_rev = R - 1u;
-            while (k_rev > ju) { s_mass = s_mass + p_side[k_rev]; k_rev = k_rev - 1u; if (k_rev > ju) { crps_side = crps_side + s_mass * s_mass; } }
-            let e_j = select(f_mass - l, (1.0 - l) - s_mass, l > 0.5);
-            crps_sum = crps_sum + wt * (crps_side + e_j * e_j);
+            var f_mass = 0.0; var crps_side = 0.0; for (var k = 0u; k <= ju; k++) { f_mass = f_mass + p_side[k]; if (k < ju) { crps_side = crps_side + f_mass * f_mass; } }
+            var s_mass = 0.0; var k_rev = R - 1u; while (k_rev > ju) { s_mass = s_mass + p_side[k_rev]; k_rev = k_rev - 1u; if (k_rev > ju) { crps_side = crps_side + s_mass * s_mass; } }
+            let e_j = select(f_mass - l, (1.0 - l) - s_mass, l > 0.5); crps_sum = crps_sum + wt * (crps_side + e_j * e_j);
         }
 // @endif
 // @if OT
@@ -194,18 +163,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             let f_acc = ot_prefix_suffix(&p_side, &ot_tmp, ju); var l_tail_f = 0.0;
             if (ju > 0u) {
                 var s_c = ot_tmp[ju] + p_side[ju]; var c = ju;
-                while (c > 0u) {
-                    c = c - 1u; let ratio = ot_tmp[c] / s_c;
-                    l_tail_f = l_tail_f + select(log_ge1(1.0 + ratio), log1p_unit(ratio), ratio <= 1.0);
-                    if (c > 0u) { s_c = s_c + p_side[c]; }
-                }
+                while (c > 0u) { c = c - 1u; let ratio = ot_tmp[c] / s_c; l_tail_f = l_tail_f + select(log_ge1(1.0 + ratio), log1p_unit(ratio), ratio <= 1.0); if (c > 0u) { s_c = s_c + p_side[c]; } }
             }
             if (ju + 2u < R) {
                 var f_c = f_acc + p_side[ju];
-                for (var c = ju + 1u; c + 1u < R; c++) {
-                    f_c = f_c + p_side[c]; let ratio = ot_tmp[c] / f_c;
-                    l_tail_f = l_tail_f + select(log_ge1(1.0 + ratio), log1p_unit(ratio), ratio <= 1.0);
-                }
+                for (var c = ju + 1u; c + 1u < R; c++) { f_c = f_c + p_side[c]; let ratio = ot_tmp[c] / f_c; l_tail_f = l_tail_f + select(log_ge1(1.0 + ratio), log1p_unit(ratio), ratio <= 1.0); }
             }
             ot_sum_f = ot_sum_f + l_tail_f;
         } else {
@@ -214,8 +176,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             for (var cut = 0u; cut + 1u < R; cut++) {
                 if (cut == ju) { continue; }
                 let pst = ot_pre[cut]; let sst = ot_suf[cut];
-                if (cut < ju) { l_tail = add_split(l_tail, ot_softplus_split(pst.x, pst.y, sst.x, sst.y)); }
-                else { l_tail = add_split(l_tail, ot_softplus_split(sst.x, sst.y, pst.x, pst.y)); }
+                if (cut < ju) { l_tail = add_split(l_tail, ot_softplus_split(pst.x, pst.y, sst.x, sst.y)); } else { l_tail = add_split(l_tail, ot_softplus_split(sst.x, sst.y, pst.x, pst.y)); }
             }
             ot_sum = add_split(ot_sum, mul_split(norm_f32(wt), l_tail));
         }
@@ -321,10 +282,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @if SPLIT_JAC
     let rpiou_beta = pf(7u); let rpiou_kappa = pf(8u); let rpiou_delta = pf(9u); var fiou_d = vec4<f32>(0.0);
 // @if SAFE_SPLIT
-    let g_base_sp = div_split(
-        mul_split(mul_split(mul_split(norm_f32(t), norm_f32(STATS[11])), mul_split(norm_f32(pf(11u)), norm_f32(g))), norm_f32(one_m_lam)),
-        norm_f32(STATS[7]),
-    );
+    let g_base_sp = div_split(mul_split(mul_split(mul_split(norm_f32(t), norm_f32(STATS[11])), mul_split(norm_f32(pf(11u)), norm_f32(g))), norm_f32(one_m_lam)), norm_f32(STATS[7]));
     var edge_m = vec4<f32>(0.0); var edge_e = vec4<f32>(0.0);
 // @else
     var edge_d = vec4<f32>(0.0);
@@ -410,12 +368,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         let g_ix = select(0.0, g_inter * ih, ix > 0.0); let g_iy = select(0.0, g_inter * iw, iy > 0.0);
         let g_cw = select(0.0, g_c2 * 2.0 * cw, cw_raw >= 0.0); let g_ch = select(0.0, g_c2 * 2.0 * ch, ch_raw >= 0.0);
         let g_dx = g_rho2 * 0.5 * dx; let g_dy = g_rho2 * 0.5 * dy;
-        gbox = vec4<f32>(
-            -g_w1 - g_ix * w_max(pd.x, tb.x) - g_cw * w_min(pd.x, tb.x) - g_dx,
-            -g_h1 - g_iy * w_max(pd.y, tb.y) - g_ch * w_min(pd.y, tb.y) - g_dy,
-            g_w1 + g_ix * w_min(pd.z, tb.z) + g_cw * w_max(pd.z, tb.z) - g_dx,
-            g_h1 + g_iy * w_min(pd.w, tb.w) + g_ch * w_max(pd.w, tb.w) - g_dy,
-        );
+        gbox = vec4<f32>(-g_w1 - g_ix * w_max(pd.x, tb.x) - g_cw * w_min(pd.x, tb.x) - g_dx, -g_h1 - g_iy * w_max(pd.y, tb.y) - g_ch * w_min(pd.y, tb.y) - g_dy, g_w1 + g_ix * w_min(pd.z, tb.z) + g_cw * w_max(pd.z, tb.z) - g_dx, g_h1 + g_iy * w_min(pd.w, tb.w) + g_ch * w_max(pd.w, tb.w) - g_dy);
     }
 // @endif
 // @if NWD
@@ -443,10 +396,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @if SAFE_SPLIT
     let ot_scale_ok = false;
 // @else
-    let ot_scale_ok = is_finite_f(g) && is_finite_f(tss_d) && is_finite_f(ot_scale_f)
-        && abs(dfl_ot_w) <= 1e10 && abs(dfl_ot_w) >= 1e-10 && abs(dfl_gain) <= 1e10 && (dfl_gain == 0.0 || abs(dfl_gain) >= 1e-10)
-        && abs(nb_d) <= 1e10 && wt >= 1e-10 && abs(g) <= 1e10 && (g == 0.0 || abs(g) >= 1e-10)
-        && tss_d >= 1e-10 && tss_d <= 1e10 && (ot_scale_f == 0.0 || (abs(ot_scale_f) >= 1e-30 && abs(ot_scale_f) <= 1e30));
+    let ot_scale_ok = is_finite_f(g) && is_finite_f(tss_d) && is_finite_f(ot_scale_f) && abs(dfl_ot_w) <= 1e10 && abs(dfl_ot_w) >= 1e-10 && abs(dfl_gain) <= 1e10 && (dfl_gain == 0.0 || abs(dfl_gain) >= 1e-10) && abs(nb_d) <= 1e10 && wt >= 1e-10 && abs(g) <= 1e10 && (g == 0.0 || abs(g) >= 1e-10) && tss_d >= 1e-10 && tss_d <= 1e10 && (ot_scale_f == 0.0 || (abs(ot_scale_f) >= 1e-30 && abs(ot_scale_f) <= 1e30));
 // @endif
 // @endif
 // @if CRPS

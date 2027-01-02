@@ -9,7 +9,8 @@ use smallvec::SmallVec;
 
 use super::super::winograd::TileBlock;
 use super::{
-    Grid, MAX_CH, MAX_TILES, PlanesSrc, PolyphaseFilter, STAGES, WeightsSrc, plane_stride, with_locked_cells,
+    Grid, MAX_CH, MAX_TILES, PlanesSrc, PolyphaseFilter, STAGES, WeightsSrc, collect_locked_planes,
+    plane_stride, with_locked_cells,
 };
 use crate::cpu::gemm::{KC, MR, gemm_packed_a_strided_b_serial};
 use crate::storage::StorageCell;
@@ -45,16 +46,7 @@ impl Direct<'_> {
                 cells.push((w.cell(), wg));
                 with_locked_cells(&cells, |slices| {
                     let wd = slices[parts.len()].get(ws..we)?;
-                    // Nano's down2 may repair hundreds of tiles. Initialize
-                    // only the 16 plane pointers it needs on each repair.
-                    let mut planes = SmallVec::<[&[f32]; MAX_CH]>::new();
-                    for (p, &data) in parts.iter().zip(&slices[..parts.len()]) {
-                        let start = p.offset.checked_add(img.checked_mul(p.img_stride)?)?;
-                        let end = start.checked_add(p.c.checked_mul(hw)?)?;
-                        let slice = data.get(start..end)?;
-                        planes.extend(slice.chunks_exact(hw));
-                    }
-                    debug_assert_eq!(planes.len(), c);
+                    let planes = collect_locked_planes(parts, &slices[..parts.len()], img, c, hw)?;
                     // SAFETY: `Direct::tile` is only called from AVX2+FMA `Grid::output`.
                     Some(unsafe { self.tile_slices(&planes[..c], wd, o, t, bias) })
                 })
@@ -249,6 +241,7 @@ impl Grid {
                         _mm256_set1_epi32(len as i32),
                         _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
                     );
+                    #[allow(clippy::needless_range_loop)]
                     for i in 0..5 {
                         let mid = rows[2][i];
                         let col_v = [

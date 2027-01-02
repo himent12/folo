@@ -44,12 +44,13 @@ fn select_cwd_cache_n(units: usize) -> u32 {
 // ---------------------------------------------------------------------------
 
 const CWD_ONLINE_HELPERS: &str = "\
-fn online_merge(a: vec2<f32>, b: vec2<f32>, inv_t: f32) -> vec2<f32> {\n\
-  if (isnan1(a.x) || isnan1(a.y) || isnan1(b.x) || isnan1(b.y)) { return vec2<f32>(0.0, qnan_f()); }\n\
-  if (a.y == 0.0) { return b; } if (b.y == 0.0) { return a; }\n\
-  if (a.x > b.x) { let d = (b.x - a.x) * inv_t; return vec2<f32>(a.x, a.y + b.y * select(0.0, exp(d), d > -104.0)); }\n\
-  if (b.x > a.x) { let d = (a.x - b.x) * inv_t; return vec2<f32>(b.x, b.y + a.y * select(0.0, exp(d), d > -104.0)); }\n\
-  return vec2<f32>(a.x, a.y + b.y);\n}\n";
+fn online_merge(a: vec2<f32>, b: vec2<f32>, inv_t: f32) -> vec2<f32> {
+  if (isnan1(a.x) || isnan1(a.y) || isnan1(b.x) || isnan1(b.y)) { return vec2<f32>(0.0, qnan_f()); }
+  if (a.y == 0.0) { return b; } if (b.y == 0.0) { return a; }
+  if (a.x > b.x) { let d = (b.x - a.x) * inv_t; return vec2<f32>(a.x, a.y + b.y * select(0.0, exp(d), d > -104.0)); }
+  if (b.x > a.x) { let d = (a.x - b.x) * inv_t; return vec2<f32>(b.x, b.y + a.y * select(0.0, exp(d), d > -104.0)); }
+  return vec2<f32>(a.x, a.y + b.y);
+}\n";
 
 fn gen_cwd_step(vec4: bool) -> String {
     let (ty, z, c104, splat_s, splat_t, kl_fin, step_fn) = if vec4 {
@@ -60,11 +61,7 @@ fn gen_cwd_step(vec4: bool) -> String {
             "vec4<f32>(ms)",
             "vec4<f32>(mt)",
             "let term = select(vec4<f32>(0.0), pt * ((ut - us) + vec4<f32>(log_ds - log_dt)), pt > vec4<f32>(0.0)); return (term.x + term.y) + (term.z + term.w);",
-            "fn online_step(st: vec2<f32>, v: vec4<f32>, inv_t: f32) -> vec2<f32> {\n\
-             \x20 if (any(isnan4(v))) { return vec2<f32>(0.0, qnan_f()); }\n\
-             \x20 let m4 = max(max(v.x, v.y), max(v.z, v.w)); if (!is_finite_f(m4)) { if (m4 > 0.0) { return vec2<f32>(0.0, qnan_f()); } return st; }\n\
-             \x20 let u4 = (v - vec4<f32>(m4)) * inv_t; let d4 = select(vec4<f32>(0.0), exp(u4), u4 > vec4<f32>(-104.0));\n\
-             \x20 return online_merge(st, vec2<f32>(m4, (d4.x + d4.y) + (d4.z + d4.w)), inv_t);\n}\n",
+            "fn online_step(st: vec2<f32>, v: vec4<f32>, inv_t: f32) -> vec2<f32> { if (any(isnan4(v))) { return vec2<f32>(0.0, qnan_f()); } let m4 = max(max(v.x, v.y), max(v.z, v.w)); if (!is_finite_f(m4)) { if (m4 > 0.0) { return vec2<f32>(0.0, qnan_f()); } return st; } let u4 = (v - vec4<f32>(m4)) * inv_t; let d4 = select(vec4<f32>(0.0), exp(u4), u4 > vec4<f32>(-104.0)); return online_merge(st, vec2<f32>(m4, (d4.x + d4.y) + (d4.z + d4.w)), inv_t); }\n",
         )
     } else {
         (
@@ -74,46 +71,32 @@ fn gen_cwd_step(vec4: bool) -> String {
             "ms",
             "mt",
             "return select(0.0, pt * ((ut - us) + (log_ds - log_dt)), pt > 0.0);",
-            "fn online_step(st: vec2<f32>, x: f32, inv_t: f32) -> vec2<f32> {\n\
-             \x20 if (isnan1(x)) { return vec2<f32>(0.0, qnan_f()); }\n\
-             \x20 if (!is_finite_f(x)) { if (x > 0.0) { return vec2<f32>(0.0, qnan_f()); } return st; }\n\
-             \x20 return online_merge(st, vec2<f32>(x, 1.0), inv_t);\n}\n",
+            "fn online_step(st: vec2<f32>, x: f32, inv_t: f32) -> vec2<f32> { if (isnan1(x)) { return vec2<f32>(0.0, qnan_f()); } if (!is_finite_f(x)) { if (x > 0.0) { return vec2<f32>(0.0, qnan_f()); } return st; } return online_merge(st, vec2<f32>(x, 1.0), inv_t); }\n",
         )
     };
     format!(
-        "{step_fn}\
-         fn kl_elem(s: {ty}, t: {ty}, ms: f32, log_ds: f32, mt: f32, log_dt: f32, inv_dt: f32, inv_t: f32) -> f32 {{\n\
-         \x20 let ut = (t - {splat_t}) * inv_t; let us = (s - {splat_s}) * inv_t; let pt = select({z}, exp(ut), ut > {c104}) * inv_dt; {kl_fin}\n}}\n\
-         fn grad_elem(s: {ty}, t: {ty}, ms: f32, inv_ds: f32, mt: f32, inv_dt: f32, inv_t: f32, scale: f32) -> {ty} {{\n\
-         \x20 let us = (s - {splat_s}) * inv_t; let ut = (t - {splat_t}) * inv_t;\n\
-         \x20 return scale * (select({z}, exp(us), us > {c104}) * inv_ds - select({z}, exp(ut), ut > {c104}) * inv_dt);\n}}\n"
+        "{step_fn}fn kl_elem(s: {ty}, t: {ty}, ms: f32, log_ds: f32, mt: f32, log_dt: f32, inv_dt: f32, inv_t: f32) -> f32 {{ let ut = (t - {splat_t}) * inv_t; let us = (s - {splat_s}) * inv_t; let pt = select({z}, exp(ut), ut > {c104}) * inv_dt; {kl_fin} }}\nfn grad_elem(s: {ty}, t: {ty}, ms: f32, inv_ds: f32, mt: f32, inv_dt: f32, inv_t: f32, scale: f32) -> {ty} {{ let us = (s - {splat_s}) * inv_t; let ut = (t - {splat_t}) * inv_t; return scale * (select({z}, exp(us), us > {c104}) * inv_ds - select({z}, exp(ut), ut > {c104}) * inv_dt); }}\n"
     )
 }
 
 fn gen_cwd_reduce_pair(sg: bool) -> &'static str {
     if sg {
-        "var<workgroup> sh_s: array<vec2<f32>, 8>; var<workgroup> sh_t: array<vec2<f32>, 8>;\n\
-         fn reduce_online_pair(lid: u32, sgid: u32, lane: u32, ss_in: vec2<f32>, st_in: vec2<f32>, inv_t: f32) -> vec4<f32> {\n\
-           var ss = ss_in; var st = st_in;\n\
-           for (var off = 16u; off > 0u; off >>= 1u) {\n\
-             let o = vec4<f32>(subgroupShuffleDown(ss.x, off), subgroupShuffleDown(ss.y, off), subgroupShuffleDown(st.x, off), subgroupShuffleDown(st.y, off));\n\
-             if (lane < off) { ss = online_merge(ss, o.xy, inv_t); st = online_merge(st, o.zw, inv_t); }\n\
-           }\n\
-           let sg = min(sgid, 7u); if (lane == 0u) { sh_s[sg] = ss; sh_t[sg] = st; } workgroupBarrier();\n\
-           var rs = sh_s[lane & 7u]; var rt = sh_t[lane & 7u];\n\
-           for (var m = 4u; m > 0u; m >>= 1u) {\n\
-             let o = vec4<f32>(subgroupShuffleXor(rs.x, m), subgroupShuffleXor(rs.y, m), subgroupShuffleXor(rt.x, m), subgroupShuffleXor(rt.y, m));\n\
-             rs = online_merge(rs, o.xy, inv_t); rt = online_merge(rt, o.zw, inv_t);\n\
-           }\n\
-           return vec4<f32>(rs.x, rs.y, rt.x, rt.y);\n}\n"
+        "var<workgroup> sh_s: array<vec2<f32>, 8>; var<workgroup> sh_t: array<vec2<f32>, 8>;
+fn reduce_online_pair(lid: u32, sgid: u32, lane: u32, ss_in: vec2<f32>, st_in: vec2<f32>, inv_t: f32) -> vec4<f32> {
+  var ss = ss_in; var st = st_in;
+  for (var off = 16u; off > 0u; off >>= 1u) { let o = vec4<f32>(subgroupShuffleDown(ss.x, off), subgroupShuffleDown(ss.y, off), subgroupShuffleDown(st.x, off), subgroupShuffleDown(st.y, off)); if (lane < off) { ss = online_merge(ss, o.xy, inv_t); st = online_merge(st, o.zw, inv_t); } }
+  let sg = min(sgid, 7u); if (lane == 0u) { sh_s[sg] = ss; sh_t[sg] = st; } workgroupBarrier();
+  var rs = sh_s[lane & 7u]; var rt = sh_t[lane & 7u];
+  for (var m = 4u; m > 0u; m >>= 1u) { let o = vec4<f32>(subgroupShuffleXor(rs.x, m), subgroupShuffleXor(rs.y, m), subgroupShuffleXor(rt.x, m), subgroupShuffleXor(rt.y, m)); rs = online_merge(rs, o.xy, inv_t); rt = online_merge(rt, o.zw, inv_t); }
+  return vec4<f32>(rs.x, rs.y, rt.x, rt.y);
+}\n"
     } else {
-        "var<workgroup> sh_s: array<vec2<f32>, 256>; var<workgroup> sh_t: array<vec2<f32>, 256>;\n\
-         fn reduce_online_pair(lid: u32, _sgid: u32, _lane: u32, ss_in: vec2<f32>, st_in: vec2<f32>, inv_t: f32) -> vec4<f32> {\n\
-           sh_s[lid] = ss_in; sh_t[lid] = st_in; workgroupBarrier();\n\
-           for (var step = 128u; step > 0u; step >>= 1u) {\n\
-             if (lid < step) { sh_s[lid] = online_merge(sh_s[lid], sh_s[lid + step], inv_t); sh_t[lid] = online_merge(sh_t[lid], sh_t[lid + step], inv_t); }\n\
-             workgroupBarrier();\n           }\n\
-           return vec4<f32>(sh_s[0].x, sh_s[0].y, sh_t[0].x, sh_t[0].y);\n}\n"
+        "var<workgroup> sh_s: array<vec2<f32>, 256>; var<workgroup> sh_t: array<vec2<f32>, 256>;
+fn reduce_online_pair(lid: u32, _sgid: u32, _lane: u32, ss_in: vec2<f32>, st_in: vec2<f32>, inv_t: f32) -> vec4<f32> {
+  sh_s[lid] = ss_in; sh_t[lid] = st_in; workgroupBarrier();
+  for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { sh_s[lid] = online_merge(sh_s[lid], sh_s[lid + step], inv_t); sh_t[lid] = online_merge(sh_t[lid], sh_t[lid + step], inv_t); } workgroupBarrier(); }
+  return vec4<f32>(sh_s[0].x, sh_s[0].y, sh_t[0].x, sh_t[0].y);
+}\n"
     }
 }
 
@@ -677,9 +660,9 @@ mod tests {
 
     #[test]
     fn distill_feat_wgsl_portable_and_no_const_nonfinite() {
-        for &vec4 in &[false, true] {
-            for &cache_n in &CWD_CACHE_NS {
-                for &sg in &[false, true] {
+        for vec4 in [false, true] {
+            for cache_n in CWD_CACHE_NS {
+                for sg in [false, true] {
                     let s = Spec::new()
                         .flags(&["S_F16", "T_F16"], false)
                         .bool("VEC4", vec4)
@@ -687,26 +670,26 @@ mod tests {
                         .subgroups(sg);
                     for def in [&CWD_FWD, &CWD_BWD] {
                         let wgsl = render(def, &s);
-                        if !sg {
-                            assert!(!wgsl.contains("subgroup"), "{} portable:\n{wgsl}", def.name);
-                        }
-                        assert!(!wgsl.contains("0xff800000u"), "{} -Inf sentinel", def.name);
+                        assert!(
+                            (sg || !wgsl.contains("subgroup")) && !wgsl.contains("0xff800000u"),
+                            "{}",
+                            def.name
+                        );
                     }
                 }
             }
-            for &sg in &[false, true] {
+            for sg in [false, true] {
                 let s =
                     Spec::new().flags(&["P_F16", "T_F16", "M_F16"], false).bool("VEC4", vec4).subgroups(sg);
-                let wgsl = render(&VFM_FWD, &s);
-                if !sg {
-                    assert!(!wgsl.contains("subgroup"), "vfm_fwd portable:\n{wgsl}");
-                }
+                assert!(sg || !render(&VFM_FWD, &s).contains("subgroup"));
             }
-            let wgsl_bwd = portable_wgsl(
-                &VFM_BWD,
-                Spec::new().flags(&["P_F16", "T_F16", "M_F16"], false).bool("VEC4", vec4),
+            assert!(
+                !portable_wgsl(
+                    &VFM_BWD,
+                    Spec::new().flags(&["P_F16", "T_F16", "M_F16"], false).bool("VEC4", vec4)
+                )
+                .contains("workgroupBarrier")
             );
-            assert!(!wgsl_bwd.contains("workgroupBarrier"));
         }
         for def in [&CWD_COMBINE, &VFM_COMBINE] {
             portable_wgsl(def, Spec::new());
@@ -721,15 +704,13 @@ mod tests {
         }
         let mut rng = Rng::seed(3131);
         let up = |n: usize, lo: f32, hi: f32, rng: &mut Rng| {
-            let v: Vec<f32> = (0..n).map(|_| rng.uniform(lo, hi)).collect();
-            upload_pod(&ctx, &v)
+            upload_pod(&ctx, &(0..n).map(|_| rng.uniform(lo, hi)).collect::<Vec<_>>())
         };
-        // Test CWD across all cache tiers (CACHE_N = 1, 2, 4, 0) + scalar odd hw + cwd_combine.
         for &(b, c, h, w) in &[(2usize, 4, 4, 4), (1, 3, 5, 5), (1, 2, 40, 40), (1, 2, 80, 80)] {
             let (n, dims) = (b * c * h * w, [b, c, h, w]);
             let (sb, tb, gb) =
                 (up(n, -3.0, 3.0, &mut rng), up(n, -3.0, 3.0, &mut rng), upload_pod(&ctx, &[1.75f32]));
-            let run_cwd = |portable: bool| {
+            let run = |portable| {
                 let _g = sg_guard(portable);
                 let (kl, tot, ds) = (
                     ctx.alloc(DType::F32.bytes(b * c)).unwrap(),
@@ -747,19 +728,19 @@ mod tests {
                     read_pod::<f32>(&ctx, ds.raw(), n),
                 )
             };
-            let ((kl_sg, tot_sg, ds_sg), (kl_pt, tot_pt, ds_pt)) = (run_cwd(false), run_cwd(true));
+            let ((kl_sg, tot_sg, ds_sg), (kl_pt, tot_pt, ds_pt)) = (run(false), run(true));
             assert_close(&kl_pt, &kl_sg, 1e-4, 1e-5, &format!("cwd kl {b}x{c}x{h}x{w}"));
-            assert!((tot_pt - tot_sg).abs() < 1e-4, "cwd combine {b}x{c}x{h}x{w}: {tot_pt} vs {tot_sg}");
+            assert!((tot_pt - tot_sg).abs() < 1e-4);
             assert_close(&ds_pt, &ds_sg, 1e-5, 1e-5, &format!("cwd ds {b}x{c}x{h}x{w}"));
         }
-
-        // Test VFM across vec4 and scalar odd hw.
         for &(b, c, h, w) in &[(2usize, 32, 4, 4), (2, 19, 5, 5)] {
-            let (n, cells, dims) = (b * c * h * w, b * h * w, [b, c, h, w]);
+            let (n, dims) = (b * c * h * w, [b, c, h, w]);
             let (pb, tb) = (up(n, -2.0, 2.0, &mut rng), up(n, -2.0, 2.0, &mut rng));
-            let mv: Vec<f32> = (0..cells).map(|i| if i % 3 == 0 { 0.0 } else { 1.0 }).collect();
-            let mb = upload_pod(&ctx, &mv);
-            let run_vfm = |portable: bool| {
+            let mb = upload_pod(
+                &ctx,
+                &(0..b * h * w).map(|i| if i % 3 == 0 { 0.0f32 } else { 1.0 }).collect::<Vec<_>>(),
+            );
+            let run = |portable| {
                 let _g = sg_guard(portable);
                 let (den, tot) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap());
                 vfm_cosine_forward(
@@ -776,11 +757,8 @@ mod tests {
                 .unwrap();
                 (read_pod::<f32>(&ctx, den.raw(), 1)[0], read_pod::<f32>(&ctx, tot.raw(), 1)[0])
             };
-            let ((d_sg, t_sg), (d_pt, t_pt)) = (run_vfm(false), run_vfm(true));
-            assert!(
-                (d_pt - d_sg).abs() < 1e-5 && (t_pt - t_sg).abs() < 1e-5,
-                "vfm {b}x{c}x{h}x{w}: d_sg={d_sg} d_pt={d_pt} t_sg={t_sg} t_pt={t_pt}"
-            );
+            let ((d_sg, t_sg), (d_pt, t_pt)) = (run(false), run(true));
+            assert!((d_pt - d_sg).abs() < 1e-5 && (t_pt - t_sg).abs() < 1e-5);
         }
     }
 }

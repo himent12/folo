@@ -31,26 +31,19 @@ pub(super) static NORM_SCALED_CLIP: KernelDef = KernelDef::generated(
 );
 
 const WGSL_SCALED_MERGE: &str = "\
-fn is_nan_f32(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }\n\
-fn is_nonfinite_f32(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u; }\n\
-fn merge_scaled(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {\n\
-  if (is_nan_f32(a.x) || is_nan_f32(a.y)) { let n = select(a.y, a.x, is_nan_f32(a.x)); return vec2<f32>(n, n); }\n\
-  if (is_nan_f32(b.x) || is_nan_f32(b.y)) { let n = select(b.y, b.x, is_nan_f32(b.x)); return vec2<f32>(n, n); }\n\
-  if (is_nonfinite_f32(a.x) || is_nonfinite_f32(a.y)) { let inf = select(a.y, a.x, is_nonfinite_f32(a.x)); return vec2<f32>(inf, inf); }\n\
-  if (is_nonfinite_f32(b.x) || is_nonfinite_f32(b.y)) { let inf = select(b.y, b.x, is_nonfinite_f32(b.x)); return vec2<f32>(inf, inf); }\n\
-  if (a.x == 0.0) { return b; }\n\
-  if (b.x == 0.0) { return a; }\n\
-  if (a.x >= b.x) { let r = b.x / a.x; return vec2<f32>(a.x, a.y + b.y * (r * r)); }\n\
-  let r = a.x / b.x;\n\
-  return vec2<f32>(b.x, b.y + a.y * (r * r));\n\
+fn is_nan_f32(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
+fn is_nonfinite_f32(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u; }
+fn merge_scaled(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+  if (is_nan_f32(a.x) || is_nan_f32(a.y)) { let n = select(a.y, a.x, is_nan_f32(a.x)); return vec2<f32>(n, n); }
+  if (is_nan_f32(b.x) || is_nan_f32(b.y)) { let n = select(b.y, b.x, is_nan_f32(b.x)); return vec2<f32>(n, n); }
+  if (is_nonfinite_f32(a.x) || is_nonfinite_f32(a.y)) { let inf = select(a.y, a.x, is_nonfinite_f32(a.x)); return vec2<f32>(inf, inf); }
+  if (is_nonfinite_f32(b.x) || is_nonfinite_f32(b.y)) { let inf = select(b.y, b.x, is_nonfinite_f32(b.x)); return vec2<f32>(inf, inf); }
+  if (a.x == 0.0) { return b; } if (b.x == 0.0) { return a; }
+  if (a.x >= b.x) { let r = b.x / a.x; return vec2<f32>(a.x, a.y + b.y * (r * r)); }
+  let r = a.x / b.x; return vec2<f32>(b.x, b.y + a.y * (r * r));
 }\n";
 
-const WGSL_NMAX: &str = "\
-fn nmax(a: f32, b: f32) -> f32 {\n\
-  if ((bitcast<u32>(a) & 0x7fffffffu) > 0x7f800000u) { return a; }\n\
-  if ((bitcast<u32>(b) & 0x7fffffffu) > 0x7f800000u) { return b; }\n\
-  return max(a, b);\n\
-}\n";
+const WGSL_NMAX: &str = "fn nmax(a: f32, b: f32) -> f32 { if ((bitcast<u32>(a) & 0x7fffffffu) > 0x7f800000u) { return a; } if ((bitcast<u32>(b) & 0x7fffffffu) > 0x7f800000u) { return b; } return max(a, b); }\n";
 
 pub(super) fn unscale_many_def(j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<usize> = LayoutCache::new();
@@ -306,24 +299,12 @@ fn gen_unscale_check_and_norm_many(spec: &Spec) -> String {
     };
     let _ = writeln!(
         s,
-        "  let w_max = {w_max_expr};\n\
-         \x20 let w_bits = bitcast<u32>(w_max) & 0x7fffffffu;\n\
-         \x20 let w_nf = w_bits >= 0x7f800000u;\n\
-         \x20 let w_zero = w_bits == 0u;\n\
-         \x20 let b_exp = clamp(w_bits >> 23u, 1u, 253u);\n\
-         \x20 let scale_w = bitcast<f32>(b_exp << 23u);\n\
-         \x20 let inv_s = select(bitcast<f32>((254u - b_exp) << 23u), 0.0, w_nf || w_zero);\n\
-         \x20 {sq_stmt}"
+        "  let w_max = {w_max_expr}; let w_bits = bitcast<u32>(w_max) & 0x7fffffffu; let w_nf = w_bits >= 0x7f800000u; let w_zero = w_bits == 0u; let b_exp = clamp(w_bits >> 23u, 1u, 253u); let scale_w = bitcast<f32>(b_exp << 23u); let inv_s = select(bitcast<f32>((254u - b_exp) << 23u), 0.0, w_nf || w_zero); {sq_stmt}"
     );
-    // Reduction 2: workgroup squared sum into separate sh_sum (no extra barrier vs sh_max).
     let sum_expr = emit_wg_reduce(&mut s, sg, vec4, true, "sh_sum", "sq", wg);
     let _ = write!(
         s,
-        "  if (lid == 0u) {{\n\
-         \x20   if (w_nf) {{ PART[pu(2u) + w] = vec2<f32>(w_max, w_max);{flag_stmt} }}\n\
-         \x20   else if (w_zero) {{ PART[pu(2u) + w] = vec2<f32>(0.0, 0.0); }}\n\
-         \x20   else {{ PART[pu(2u) + w] = vec2<f32>(scale_w, {sum_expr}); }}\n\
-         \x20 }}\n}}\n"
+        "  if (lid == 0u) {{ if (w_nf) {{ PART[pu(2u) + w] = vec2<f32>(w_max, w_max);{flag_stmt} }} else if (w_zero) {{ PART[pu(2u) + w] = vec2<f32>(0.0, 0.0); }} else {{ PART[pu(2u) + w] = vec2<f32>(scale_w, {sum_expr}); }} }}\n}}\n"
     );
     s
 }
@@ -341,71 +322,41 @@ fn gen_norm_scaled_reduce(spec: &Spec, clip: bool) -> String {
     let loop_hdr = if clip {
         "  for (var i = lid; i < pu(0u); i += 256u) { acc = merge_scaled(acc, PART[i]); }\n"
     } else {
-        "  let stride = pu(1u) * 256u;\n  for (var i = wid.x * 256u + lid; i < pu(0u); i += stride) { acc = merge_scaled(acc, PART[i]); }\n"
+        "  let stride = pu(1u) * 256u; for (var i = wid.x * 256u + lid; i < pu(0u); i += stride) { acc = merge_scaled(acc, PART[i]); }\n"
     };
     let finish = if clip {
-        "    let sc = res.x;\n\
-         \x20   let sq = res.y;\n\
-         \x20   if (is_nonfinite_f32(sc) || is_nonfinite_f32(sq)) {\n\
-         \x20     FINITE[0] = select(sq, sc, is_nonfinite_f32(sc));\n\
-         \x20     F1[0] = 1.0; F2[0] = 1.0;\n\
-         \x20   } else if (sc == 0.0 || sq == 0.0) {\n\
-         \x20     FINITE[0] = 0.0; F1[0] = 1.0; F2[0] = 1.0;\n\
-         \x20   } else {\n\
-         \x20     let sc_exp = i32(bitcast<u32>(sc) >> 23u) - 127;\n\
-         \x20     let inv_sc = bitcast<f32>(u32(127 - sc_exp) << 23u);\n\
-         \x20     let r = sqrt(sq);\n\
-         \x20     let max_n = pf(1u);\n\
-         \x20     let do_clip = r > (max_n * inv_sc);\n\
-         \x20     let denom = r + inv_sc * 1e-6;\n\
-         \x20     let e_max = i32(max((bitcast<u32>(max_n) >> 23u) & 0xffu, 1u)) - 127;\n\
-         \x20     let e_den = i32(max((bitcast<u32>(denom) >> 23u) & 0xffu, 1u)) - 127;\n\
-         \x20     let e_c = e_max - e_den - sc_exp;\n\
-         \x20     let e1 = clamp(e_c / 2, -126, 0);\n\
-         \x20     let shift = -(sc_exp + e1);\n\
-         \x20     let s_num = clamp(shift, -126, 126);\n\
-         \x20     let s_den = clamp(s_num - shift, -126, 0);\n\
-         \x20     let f1 = bitcast<f32>(u32(e1 + 127) << 23u);\n\
-         \x20     let f2 = (max_n * bitcast<f32>(u32(s_num + 127) << 23u)) / (denom * bitcast<f32>(u32(s_den + 127) << 23u));\n\
-         \x20     FINITE[0] = r;\n\
-         \x20     F1[0] = select(1.0, f1, do_clip);\n\
-         \x20     F2[0] = select(1.0, f2, do_clip);\n\
-         \x20   }\n"
+        "    let sc = res.x; let sq = res.y;
+    if (is_nonfinite_f32(sc) || is_nonfinite_f32(sq)) { FINITE[0] = select(sq, sc, is_nonfinite_f32(sc)); F1[0] = 1.0; F2[0] = 1.0; }
+    else if (sc == 0.0 || sq == 0.0) { FINITE[0] = 0.0; F1[0] = 1.0; F2[0] = 1.0; }
+    else {
+      let sc_exp = i32(bitcast<u32>(sc) >> 23u) - 127; let inv_sc = bitcast<f32>(u32(127 - sc_exp) << 23u);
+      let r = sqrt(sq); let max_n = pf(1u); let do_clip = r > (max_n * inv_sc); let denom = r + inv_sc * 1e-6;
+      let e_max = i32(max((bitcast<u32>(max_n) >> 23u) & 0xffu, 1u)) - 127; let e_den = i32(max((bitcast<u32>(denom) >> 23u) & 0xffu, 1u)) - 127;
+      let e_c = e_max - e_den - sc_exp; let e1 = clamp(e_c / 2, -126, 0); let shift = -(sc_exp + e1);
+      let s_num = clamp(shift, -126, 126); let s_den = clamp(s_num - shift, -126, 0);
+      let f1 = bitcast<f32>(u32(e1 + 127) << 23u);
+      let f2 = (max_n * bitcast<f32>(u32(s_num + 127) << 23u)) / (denom * bitcast<f32>(u32(s_den + 127) << 23u));
+      FINITE[0] = r; F1[0] = select(1.0, f1, do_clip); F2[0] = select(1.0, f2, do_clip);
+    }\n"
     } else {
         "    OUT[wid.x] = res;\n"
     };
     let red = if sg {
         format!(
-            "  for (var off = 16u; off > 0u; off >>= 1u) {{\n\
-             \x20   let bx = subgroupShuffleDown(acc.x, off);\n\
-             \x20   let by = subgroupShuffleDown(acc.y, off);\n\
-             \x20   if (lane < off) {{ acc = merge_scaled(acc, vec2<f32>(bx, by)); }}\n\
-             \x20 }}\n\
-             \x20 if (lane == 0u) {{ sh[min(sgid, 7u)] = acc; }}\n\
-             \x20 workgroupBarrier();\n\
-             \x20 if (lid == 0u) {{\n\
-             \x20   var res = sh[0];\n\
-             \x20   for (var k = 1u; k < 8u; k += 1u) {{ res = merge_scaled(res, sh[k]); }}\n\
-             {finish}  }}\n"
+            "  for (var off = 16u; off > 0u; off >>= 1u) {{ let bx = subgroupShuffleDown(acc.x, off); let by = subgroupShuffleDown(acc.y, off); if (lane < off) {{ acc = merge_scaled(acc, vec2<f32>(bx, by)); }} }}\n\
+             \x20 if (lane == 0u) {{ sh[min(sgid, 7u)] = acc; }} workgroupBarrier();\n\
+             \x20 if (lid == 0u) {{ var res = sh[0]; for (var k = 1u; k < 8u; k += 1u) {{ res = merge_scaled(res, sh[k]); }}\n{finish}  }}\n"
         )
     } else {
         format!(
-            "  sh[lid] = acc;\n\
-             \x20 workgroupBarrier();\n\
-             \x20 for (var step = 128u; step > 0u; step >>= 1u) {{\n\
-             \x20   if (lid < step) {{ sh[lid] = merge_scaled(sh[lid], sh[lid + step]); }}\n\
-             \x20   workgroupBarrier();\n\
-             \x20 }}\n\
+            "  sh[lid] = acc; workgroupBarrier();\n\
+             \x20 for (var step = 128u; step > 0u; step >>= 1u) {{ if (lid < step) {{ sh[lid] = merge_scaled(sh[lid], sh[lid + step]); }} workgroupBarrier(); }}\n\
              \x20 if (lid == 0u) {{ let res = sh[0];\n{finish}  }}\n"
         )
     };
     format!(
-        "{binds}{WGSL_SCALED_MERGE}\
-         var<workgroup> sh: array<vec2<f32>, {red_len}>;\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{\n\
-         \x20 var acc = vec2<f32>(0.0, 0.0);\n\
-         {loop_hdr}{red}}}\n"
+        "{binds}{WGSL_SCALED_MERGE}var<workgroup> sh: array<vec2<f32>, {red_len}>;\n\
+         @compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{\n  var acc = vec2<f32>(0.0, 0.0);\n{loop_hdr}{red}}}\n"
     )
 }
 
@@ -610,33 +561,42 @@ pub fn unscale_check_and_norm_many(
     )
 }
 
-fn dispatch_scaled_norm_stage1(
+fn run_scaled_reduce(
     ctx: &GpuContext,
     part: &wgpu::Buffer,
     n_partials: usize,
-    k_part: Option<&crate::pipeline::Kernel>,
-    sg: bool,
-) -> Result<Option<(crate::pool::GpuBuffer, usize)>> {
-    if n_partials <= 1024 {
-        return Ok(None);
+    outs: &[(&wgpu::Buffer, usize, &str)],
+    def: &'static KernelDef,
+    second_word: u32,
+    what: &str,
+) -> Result<()> {
+    check_buf(part, n_partials.max(1) * 2, DType::F32, format!("{what} part"))?;
+    for &(b, n, w) in outs {
+        check_buf(b, n, DType::F32, w)?;
     }
-    let stage1_wgs = n_partials.div_ceil(1024).min(256);
-    let tmp = ctx.alloc(DType::F32.bytes(stage1_wgs * 2))?;
-    let owned_k;
-    let k = match k_part {
-        Some(k) => k,
-        None => {
-            owned_k = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
-            &owned_k
-        }
+    check_no_rw_alias(outs.iter().map(|o| o.0), [part], what)?;
+    let sg = use_subgroups(ctx);
+    let k_part = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
+    let stage1 = if n_partials > 1024 {
+        let wgs = n_partials.div_ceil(1024).min(256);
+        let tmp = ctx.alloc(DType::F32.bytes(wgs * 2))?;
+        ctx.dispatch(
+            &k_part,
+            &[part, tmp.raw()],
+            &Params::new().uz(n_partials)?.uz(wgs)?,
+            [wgs as u32, 1, 1],
+        )?;
+        Some((tmp, wgs))
+    } else {
+        None
     };
-    ctx.dispatch(
-        k,
-        &[part, tmp.raw()],
-        &Params::new().uz(n_partials)?.uz(stage1_wgs)?,
-        [stage1_wgs as u32, 1, 1],
-    )?;
-    Ok(Some((tmp, stage1_wgs)))
+    let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
+    let k =
+        if def.name == NORM_SCALED_PART.name { k_part } else { ctx.kernel(def, Spec::new().subgroups(sg))? };
+    let mut bufs = Vec::with_capacity(1 + outs.len());
+    bufs.push(src);
+    bufs.extend(outs.iter().map(|o| o.0));
+    ctx.dispatch(&k, &bufs, &Params::new().uz(count)?.u(second_word), [1, 1, 1])
 }
 
 /// Reduces `n_partials` `vec2<f32>(scale, sum_sq)` entries produced by [`unscale_check_and_norm_many`] into a
@@ -647,14 +607,15 @@ pub fn reduce_scaled_norm(
     n_partials: usize,
     out_scale_sq: &wgpu::Buffer,
 ) -> Result<()> {
-    check_buf(part, n_partials.max(1) * 2, DType::F32, "reduce_scaled_norm part")?;
-    check_buf(out_scale_sq, 2, DType::F32, "reduce_scaled_norm out")?;
-    check_no_rw_alias([out_scale_sq], [part], "reduce_scaled_norm")?;
-    let sg = use_subgroups(ctx);
-    let k = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
-    let stage1 = dispatch_scaled_norm_stage1(ctx, part, n_partials, Some(&k), sg)?;
-    let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
-    ctx.dispatch(&k, &[src, out_scale_sq], &Params::new().uz(count)?.u(1), [1, 1, 1])
+    run_scaled_reduce(
+        ctx,
+        part,
+        n_partials,
+        &[(out_scale_sq, 2, "reduce_scaled_norm out")],
+        &NORM_SCALED_PART,
+        1,
+        "reduce_scaled_norm",
+    )
 }
 
 /// Reduces `n_partials` `vec2<f32>(scale, sum_sq)` entries into `(out_finite, out_f1, out_f2)` (one `f32` each)
@@ -672,20 +633,14 @@ pub fn reduce_scaled_norm_clip(
     out_f1: &wgpu::Buffer,
     out_f2: &wgpu::Buffer,
 ) -> Result<()> {
-    check_buf(part, n_partials.max(1) * 2, DType::F32, "reduce_scaled_norm_clip part")?;
-    for (b, w) in [(out_finite, "out_finite"), (out_f1, "out_f1"), (out_f2, "out_f2")] {
-        check_buf(b, 1, DType::F32, w)?;
-    }
-    check_no_rw_alias([out_finite, out_f1, out_f2], [part], "reduce_scaled_norm_clip")?;
-    let sg = use_subgroups(ctx);
-    let stage1 = dispatch_scaled_norm_stage1(ctx, part, n_partials, None, sg)?;
-    let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
-    let k_clip = ctx.kernel(&NORM_SCALED_CLIP, Spec::new().subgroups(sg))?;
-    ctx.dispatch(
-        &k_clip,
-        &[src, out_finite, out_f1, out_f2],
-        &Params::new().uz(count)?.f(max_norm),
-        [1, 1, 1],
+    run_scaled_reduce(
+        ctx,
+        part,
+        n_partials,
+        &[(out_finite, 1, "out_finite"), (out_f1, 1, "out_f1"), (out_f2, 1, "out_f2")],
+        &NORM_SCALED_CLIP,
+        max_norm.to_bits(),
+        "reduce_scaled_norm_clip",
     )
 }
 

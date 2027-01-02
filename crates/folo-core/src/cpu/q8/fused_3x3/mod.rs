@@ -459,11 +459,6 @@ mod tests {
             (5usize, 7usize, 8usize, 8usize, 1usize), (5, 16, 8, 8, 1), (5, 25, 8, 12, 1), (10, 160, 16, 12, 1),
             (9, 161, 12, 8, 1), (16, 320, 8, 12, 2), (12, 322, 8, 8, 2), (6, 320, 8, 8, 1),
         ];
-        #[rustfmt::skip]
-        let all_modes: [(bool, bool, bool); 8] = [
-            (true, false, true), (false, false, true), (true, true, true), (false, true, true),
-            (true, false, false), (false, false, false), (true, true, false), (false, true, false),
-        ];
         for (h, w, c, o, stride) in shapes {
             let (oh, ow) = crate::cpu::q8::out_size(h, w, 3, stride, 1).unwrap();
             let (hw, ohw) = (h * w, oh * ow);
@@ -472,10 +467,11 @@ mod tests {
             let (wt, bias) = (rand_f32(&mut rng, o * c * 9, -0.4, 0.4), rand_f32(&mut rng, o, -0.5, 0.5));
             let (xv, rv) =
                 (c4(&x, 0, (c / 4) * hw, c, gin.zero), c4(&res_buf, 0, (o / 4) * ohw, o, gres.zero));
+            let all: Vec<_> = (0..8).map(|m| (m & 1 != 0, m & 2 != 0, m & 4 != 0)).collect();
             let modes: &[(bool, bool, bool)] = if ow >= 160 {
                 &[(true, false, true), (false, true, true), (true, true, false), (false, false, false)]
             } else {
-                &all_modes
+                &all
             };
             for &(silu, has_res, is_u8) in modes {
                 let cv = QConv::new(&wt, &bias, (o, c, 3), stride, 1, silu, &vec![gin; c]);

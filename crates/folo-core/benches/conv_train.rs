@@ -46,7 +46,7 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let filter = common::filter_arg();
     let (budget, totals_only) = (common::budget(40), common::env_u64("FOLO_BENCH_TOTALS", 0) != 0);
     println!(
         "conv_train: folo-n convs, 320 px, batch {BATCH}, {} threads, best ms (GFLOP/s)",

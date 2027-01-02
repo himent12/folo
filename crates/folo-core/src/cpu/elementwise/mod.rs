@@ -526,20 +526,32 @@ pub(crate) fn erf(x: f32) -> f32 {
     if x.is_nan() { x } else { (r as f32).copysign(x) }
 }
 
+macro_rules! try_simd_opt {
+    ($(avx512: $a512:expr,)? avx2: $a2:expr, wasm: $w:expr) => {
+        $(
+            #[cfg(target_arch = "x86_64")]
+            if let Some(out) = $a512 {
+                return out;
+            }
+        )?
+        #[cfg(target_arch = "x86_64")]
+        if let Some(out) = $a2 {
+            return out;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some(out) = $w {
+            return out;
+        }
+    };
+}
+
 /// Apply a unary op.
 pub(crate) fn unary(op: UnaryOp, x: &[f32], lx: &Layout) -> Vec<f32> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(out) = avx512_ops::try_unary_avx512(op, x, lx) {
-        return out;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(out) = simd_ops::try_unary_avx2(op, x, lx) {
-        return out;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let Some(out) = wasm_ops::try_unary_wasm(op, x, lx) {
-        return out;
-    }
+    try_simd_opt!(
+        avx512: avx512_ops::try_unary_avx512(op, x, lx),
+        avx2: simd_ops::try_unary_avx2(op, x, lx),
+        wasm: wasm_ops::try_unary_wasm(op, x, lx)
+    );
     use UnaryOp::*;
     macro_rules! u {
         ($($p:pat => $f:expr),+ $(,)?) => { match op { $($p => map1(x, lx, $f)),+, _ => unreachable!() } };
@@ -574,14 +586,10 @@ pub(crate) fn unary(op: UnaryOp, x: &[f32], lx: &Layout) -> Vec<f32> {
 
 /// `grad * op'(x)`.
 pub(crate) fn unary_backward(op: UnaryOp, x: &[f32], lx: &Layout, g: &[f32], lg: &Layout) -> Vec<f32> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(out) = simd_ops::try_unary_backward_avx2(op, x, lx, g, lg) {
-        return out;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let Some(out) = wasm_ops::try_unary_backward_wasm(op, x, lx, g, lg) {
-        return out;
-    }
+    try_simd_opt!(
+        avx2: simd_ops::try_unary_backward_avx2(op, x, lx, g, lg),
+        wasm: wasm_ops::try_unary_backward_wasm(op, x, lx, g, lg)
+    );
     macro_rules! bwd_s {
         ($sl:path, $bc:path, $d:path) => {
             return map2_with(
@@ -653,33 +661,17 @@ pub(crate) fn unary_backward(op: UnaryOp, x: &[f32], lx: &Layout, g: &[f32], lg:
 
 /// Apply a binary op to two operands already broadcast to the output shape.
 pub(crate) fn binary(op: BinaryOp, a: &[f32], la: &Layout, b: &[f32], lb: &Layout) -> Vec<f32> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(out) = avx512_ops::try_binary_avx512(op, a, la, b, lb) {
-        return out;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(out) = simd_binary::try_binary_avx2(op, a, la, b, lb) {
-        return out;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let Some(out) = wasm_simd::try_binary_wasm(op, a, la, b, lb) {
-        return out;
-    }
+    try_simd_opt!(
+        avx512: avx512_ops::try_binary_avx512(op, a, la, b, lb),
+        avx2: simd_binary::try_binary_avx2(op, a, la, b, lb),
+        wasm: wasm_simd::try_binary_wasm(op, a, la, b, lb)
+    );
+    macro_rules! b2 { ($($p:pat => $f:expr),+ $(,)?) => { match op { $($p => map2(a, la, b, lb, $f)),+ } }; }
     use BinaryOp::*;
-    match op {
-        Add => map2(a, la, b, lb, |a, b| a + b),
-        Sub => map2(a, la, b, lb, |a, b| a - b),
-        Mul => map2(a, la, b, lb, |a, b| a * b),
-        Div => map2(a, la, b, lb, |a, b| a / b),
-        Pow => map2(a, la, b, lb, f32::powf),
-        Maximum => map2(a, la, b, lb, max_num),
-        Minimum => map2(a, la, b, lb, min_num),
-        Atan2 => map2(a, la, b, lb, f32::atan2),
-        Eq => map2(a, la, b, lb, |a, b| mask(a == b)),
-        Ne => map2(a, la, b, lb, |a, b| mask(a != b)),
-        Gt => map2(a, la, b, lb, |a, b| mask(a > b)),
-        Ge => map2(a, la, b, lb, |a, b| mask(a >= b)),
-        Lt => map2(a, la, b, lb, |a, b| mask(a < b)),
-        Le => map2(a, la, b, lb, |a, b| mask(a <= b)),
-    }
+    b2!(
+        Add => |a, b| a + b, Sub => |a, b| a - b, Mul => |a, b| a * b, Div => |a, b| a / b,
+        Pow => f32::powf, Maximum => max_num, Minimum => min_num, Atan2 => f32::atan2,
+        Eq => |a, b| mask(a == b), Ne => |a, b| mask(a != b), Gt => |a, b| mask(a > b),
+        Ge => |a, b| mask(a >= b), Lt => |a, b| mask(a < b), Le => |a, b| mask(a <= b),
+    )
 }

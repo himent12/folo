@@ -4,7 +4,7 @@
 use super::kernel::{Kernel, kernel, kernel_generic};
 use super::*;
 use crate::cpu::test_support::{
-    assert_bits_eq, assert_close_rel, assert_same_slice, bits, hash_data, with_threads,
+    assert_bits_eq, assert_close_rel, assert_panics_with, assert_same_slice, bits, hash_data, with_threads,
 };
 
 const FUSED_ACTS: [Option<UnaryOp>; 5] =
@@ -49,17 +49,14 @@ fn single_panel_gemm_ex(
 }
 
 #[test]
-fn large_work_estimates_still_plan_parallel_tiles() {
+fn planning_odd_sizes_and_overflow_bounds() {
     let expected = usize::try_from(4_295_225_344u64).unwrap_or(usize::MAX);
     assert_eq!(gemm_flops(128, 132_112, 127), expected);
-    let k = usize::MAX / (2 * 256 * 512) + 1;
-    assert_eq!(gemm_flops(256, 512, k), usize::MAX);
-    let (rows, cols) = blocked::plan_tiles(256, 512, k, 4).tiles();
+    let k_big = usize::MAX / (2 * 256 * 512) + 1;
+    assert_eq!(gemm_flops(256, 512, k_big), usize::MAX);
+    let (rows, cols) = blocked::plan_tiles(256, 512, k_big, 4).tiles();
     assert!(rows * cols > 1);
-}
 
-#[test]
-fn matches_naive_on_odd_sizes() {
     for &(m, n, k) in &[(1, 1, 1), (7, 17, 5), (13, 33, 300), (64, 64, 64), (100, 37, 520), (5, 300, 3000)] {
         let (a, b) = (hash_data(m * k, 1), hash_data(k * n, 2));
         let (want, at, bt) = (naive(m, n, k, &a, &b), transpose(&a, m, k), transpose(&b, k, n));
@@ -69,24 +66,29 @@ fn matches_naive_on_odd_sizes() {
             assert_close_rel(&c, &want, 1e-3, &format!("{m}x{n}x{k}"));
         }
     }
+
+    assert_panics_with("C buffer too small", || {
+        let (a, b, mut c) = ([1f32], [1f32], [0f32]);
+        let (lhs, rhs) = (Strided::lhs(&a, 0, 0, 0), Strided::rhs(&b, 0, 0, 0));
+        gemm(3, 1, 1, &lhs, &rhs, &mut c, 1usize << (usize::BITS - 1), false, false);
+    });
+    assert_panics_with("A buffer too small", || {
+        sgemm(2, 1, 2, &[1.0], usize::MAX, 1, &[1.0, 1.0], 1, 1, &mut [0f32; 2], 1);
+    });
+    assert_panics_with("gemm_arows: B too small", || {
+        let dummy = [0.0f32; 6];
+        let a_ptrs = [dummy.as_ptr(); 6];
+        let mut c = vec![0.0f32; 6 * 32];
+        gemm_arows(6, 32, 1usize << 60, &a_ptrs, 0, &[], 0, &mut c, 32, false);
+    });
 }
 
 #[test]
-#[should_panic(expected = "C buffer too small")]
-fn rejects_overflowing_ldc() {
-    let (a, b, mut c) = ([1f32], [1f32], [0f32]);
-    let (lhs, rhs) = (Strided::lhs(&a, 0, 0, 0), Strided::rhs(&b, 0, 0, 0));
-    gemm(3, 1, 1, &lhs, &rhs, &mut c, 1usize << (usize::BITS - 1), false, false);
-}
+fn microkernels_epilogue_arows_and_strided_b_parity() {
+    use super::arows::{ARowsKernel, arows_kernel, arows_kernel_generic};
+    use super::kernel::{StridedBKernel, strided_b_kernel, strided_b_kernel_generic};
+    use super::rows::{RowsAKernel, rows_a_kernel, rows_a_kernel_generic};
 
-#[test]
-#[should_panic(expected = "A buffer too small")]
-fn rejects_overflowing_a_row_stride() {
-    sgemm(2, 1, 2, &[1.0], usize::MAX, 1, &[1.0, 1.0], 1, 1, &mut [0f32; 2], 1);
-}
-
-#[test]
-fn generic_kernel_matches() {
     let ((a, b), (mut c1, mut c2)) =
         ((hash_data(9 * MR, 3), hash_data(9 * NR, 4)), (vec![1f32; MR * NR], vec![1f32; MR * NR]));
     // SAFETY: buffers sized as the kernels require.
@@ -95,12 +97,9 @@ fn generic_kernel_matches() {
         kernel()(9, a.as_ptr(), b.as_ptr(), c2.as_mut_ptr(), NR, MR, NR, true, None);
     }
     assert!(c1.iter().zip(&c2).all(|(x, y)| (x - y).abs() < 1e-4));
-}
 
-#[test]
-fn kernel_epilogue_is_bitwise_the_row_pass() {
-    let (kc, bias) = (37, [0.0f32, -0.75, 1.5, 0.0, -2.0, 0.25]);
-    let (a, b, mut prior) = (hash_data(kc * MR, 5), hash_data(kc * NR, 6), hash_data(MR * NR, 7));
+    let (kc_epi, bias) = (37, [0.0f32, -0.75, 1.5, 0.0, -2.0, 0.25]);
+    let (ae, be, mut prior) = (hash_data(kc_epi * MR, 5), hash_data(kc_epi * NR, 6), hash_data(MR * NR, 7));
     prior[..7].copy_from_slice(&[-0.0, 0.0, -3.0, 3.0, -10.0, 10.0, f32::NAN]);
     for kern in [kernel_generic as Kernel, kernel()] {
         for (mr, nr) in [(MR, NR), (5, NR), (4, NR), (3, 11), (2, NR), (1, 3)] {
@@ -112,8 +111,18 @@ fn kernel_epilogue_is_bitwise_the_row_pass() {
                             (prior.clone(), prior.clone(), epi.kernel_rows(0, mr));
                         // SAFETY: panels and blocks are sized as required.
                         unsafe {
-                            kern(kc, a.as_ptr(), b.as_ptr(), fused.as_mut_ptr(), NR, mr, nr, acc, Some(&re));
-                            kern(kc, a.as_ptr(), b.as_ptr(), want.as_mut_ptr(), NR, mr, nr, acc, None);
+                            kern(
+                                kc_epi,
+                                ae.as_ptr(),
+                                be.as_ptr(),
+                                fused.as_mut_ptr(),
+                                NR,
+                                mr,
+                                nr,
+                                acc,
+                                Some(&re),
+                            );
+                            kern(kc_epi, ae.as_ptr(), be.as_ptr(), want.as_mut_ptr(), NR, mr, nr, acc, None);
                         }
                         (0..mr).for_each(|i| epi.apply(i, &mut want[i * NR..i * NR + nr]));
                         assert_same_slice(
@@ -126,11 +135,61 @@ fn kernel_epilogue_is_bitwise_the_row_pass() {
             }
         }
     }
-}
 
-#[test]
-fn a_in_place_is_bitwise_the_packed_path() {
-    let (bias, split) = (hash_data(64, 9), [(16, 16, 4096), (8, 64, 4096)]);
+    let b_arows = [0.5f32, -1.0, 0.0, 2.0, -0.25, 1.0];
+    let suites: [(Kernel, RowsAKernel, ARowsKernel, StridedBKernel); 2] = [
+        (kernel_generic, rows_a_kernel_generic, arows_kernel_generic, strided_b_kernel_generic),
+        (kernel(), rows_a_kernel(), arows_kernel(), strided_b_kernel()),
+    ];
+    for (kern, rakern, akern, sbkern) in suites {
+        for kc in [0, 1, 2, 3, 4, 5, 41] {
+            let (arows, bp, ldb) = (hash_data(MR * kc, 11), hash_data(kc * NR, 12), 3 * NR);
+            let brows = row_ptrs(&bp, kc, 0, NR);
+            let mut b_strided = vec![f32::NAN; kc * ldb];
+            (0..kc).for_each(|p| {
+                b_strided[p * ldb + NR..p * ldb + 2 * NR].copy_from_slice(&bp[p * NR..(p + 1) * NR]);
+            });
+            for mr in 1..=MR {
+                let pa = pack_a_panels(&arows, 0, mr, kc);
+                let ap: [*const f32; MR] =
+                    std::array::from_fn(|i| arows[if i < mr { i } else { 0 } * kc..].as_ptr());
+                for act in FUSED_ACTS {
+                    let (re, p0) = (RegEpi { bias: b_arows, act }, hash_data(MR * NR, 13));
+                    let [mut want, mut got_r, mut got_a] = [p0.clone(), p0.clone(), p0];
+                    // SAFETY: panels, row pointers and blocks are sized as required.
+                    unsafe {
+                        kern(kc, pa.as_ptr(), bp.as_ptr(), want.as_mut_ptr(), NR, mr, NR, true, Some(&re));
+                        rakern(kc, &ap, brows.as_ptr(), 0, got_r.as_mut_ptr(), NR, mr, true, Some(&re));
+                        akern(kc, &ap, bp.as_ptr(), got_a.as_mut_ptr(), NR, mr, NR, true, Some(&re));
+                    }
+                    assert_bits_eq(&got_r, &want, &format!("rows kc={kc} mr={mr} {act:?}"));
+                    assert_bits_eq(&got_a, &want, &format!("arows kc={kc} mr={mr} {act:?}"));
+                }
+                for acc in [false, true] {
+                    let p0 = hash_data(MR * NR, 23);
+                    let (mut want, mut got) = (p0.clone(), p0);
+                    // SAFETY: panels and strided B block are sized as required.
+                    unsafe {
+                        kern(kc, pa.as_ptr(), bp.as_ptr(), want.as_mut_ptr(), NR, mr, NR, acc, None);
+                        let b_ptr = if kc == 0 { b_strided.as_ptr() } else { b_strided.as_ptr().add(NR) };
+                        sbkern(kc, pa.as_ptr(), b_ptr, ldb, got.as_mut_ptr(), NR, mr, acc);
+                    }
+                    assert_bits_eq(&got, &want, &format!("strided-B kc={kc} mr={mr} acc={acc}"));
+                }
+            }
+        }
+    }
+
+    for &(m, n, k) in &[(1, 16, 0), (1, 16, 17), (5, 16, 300), (13, 32, 300), (18, 64, 64)] {
+        let (a, b) = (hash_data(m * k, 31), hash_data(k * n, 32));
+        let a_packed = pack_a_panels(&a, 0, m, k);
+        let [mut got, mut want] = [vec![f32::NAN; m * n], vec![f32::NAN; m * n]];
+        gemm_packed_a_strided_b_serial(m, n, k, &a_packed, &b, n, &mut got, n);
+        sgemm(m, n, k, &a, k, 1, &b, n, 1, &mut want, n);
+        assert_bits_eq(&got, &want, &format!("gemm_packed_a_strided_b_serial {m}x{n}x{k}"));
+    }
+
+    let (bias_ip, split) = (hash_data(64, 9), [(16, 16, 4096), (8, 64, 4096)]);
     assert!(split.iter().all(|&(m, n, k)| super::blocked::k_split_parts(m, n, k) > 1));
     for &(m, n, k) in [(13, 37, 5), (6, 16, 256), (13, 37, 300), (64, 50, 600)].iter().chain(&split) {
         let (a, b) = (hash_data(m * k, 1), hash_data(k * n, 2));
@@ -141,7 +200,7 @@ fn a_in_place_is_bitwise_the_packed_path() {
         let (rhs, bp, map) =
             (Strided::rhs(&b, 0, n, 1), RowPtrs { rows: &rows, n, pack: false }, ColumnMap { wp: n, ow: n });
         for act in FUSED_ACTS {
-            let epi = Some(BiasAct { bias: Some(&bias[..m]), act });
+            let epi = Some(BiasAct { bias: Some(&bias_ip[..m]), act });
             for threads in [1, 8] {
                 let [mut c1, mut c2, mut r1, mut r2] = std::array::from_fn(|_| vec![0f32; m * n]);
                 gemm_ex(m, n, k, &rowmaj, &rhs, &mut c1, n, false, threads, epi);
@@ -157,78 +216,6 @@ fn a_in_place_is_bitwise_the_packed_path() {
                 }
             }
         }
-    }
-}
-
-#[test]
-fn a_rows_kernels_are_bitwise_the_packed_kernel() {
-    use super::arows::{ARowsKernel, arows_kernel, arows_kernel_generic};
-    use super::rows::{RowsAKernel, rows_a_kernel, rows_a_kernel_generic};
-    let bias = [0.5f32, -1.0, 0.0, 2.0, -0.25, 1.0];
-    let pairs: [(Kernel, RowsAKernel, ARowsKernel); 2] = [
-        (kernel_generic, rows_a_kernel_generic, arows_kernel_generic),
-        (kernel(), rows_a_kernel(), arows_kernel()),
-    ];
-    for (kern, rakern, akern) in pairs {
-        for kc in [0, 1, 2, 3, 4, 5, 41] {
-            let (arows, b) = (hash_data(MR * kc, 11), hash_data(kc * NR, 12));
-            let brows = row_ptrs(&b, kc, 0, NR);
-            for mr in 1..=MR {
-                let pa = pack_a_panels(&arows, 0, mr, kc);
-                let ap: [*const f32; MR] =
-                    std::array::from_fn(|i| arows[if i < mr { i } else { 0 } * kc..].as_ptr());
-                for act in FUSED_ACTS {
-                    let (re, prior) = (RegEpi { bias, act }, hash_data(MR * NR, 13));
-                    let (mut want, mut got_r, mut got_a) = (prior.clone(), prior.clone(), prior);
-                    // SAFETY: panels, row pointers and blocks are sized as required.
-                    unsafe {
-                        kern(kc, pa.as_ptr(), b.as_ptr(), want.as_mut_ptr(), NR, mr, NR, true, Some(&re));
-                        rakern(kc, &ap, brows.as_ptr(), 0, got_r.as_mut_ptr(), NR, mr, true, Some(&re));
-                        akern(kc, &ap, b.as_ptr(), got_a.as_mut_ptr(), NR, mr, NR, true, Some(&re));
-                    }
-                    assert_bits_eq(&got_r, &want, &format!("rows kc={kc} mr={mr} {act:?}"));
-                    assert_bits_eq(&got_a, &want, &format!("arows kc={kc} mr={mr} {act:?}"));
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn packed_a_strided_b_matches_packed_kernel_bitwise() {
-    use super::kernel::{StridedBKernel, strided_b_kernel, strided_b_kernel_generic};
-    for (kern, sbkern) in [
-        (kernel_generic as Kernel, strided_b_kernel_generic as StridedBKernel),
-        (kernel(), strided_b_kernel()),
-    ] {
-        for kc in [0, 1, 2, 3, 4, 5, 41] {
-            let (pa, b_packed, ldb) = (hash_data(kc * MR, 21), hash_data(kc * NR, 22), 3 * NR);
-            let mut b_strided = vec![f32::NAN; kc * ldb];
-            (0..kc).for_each(|p| {
-                b_strided[p * ldb + NR..p * ldb + 2 * NR].copy_from_slice(&b_packed[p * NR..(p + 1) * NR])
-            });
-            for mr in 1..=MR {
-                for acc in [false, true] {
-                    let prior = hash_data(MR * NR, 23);
-                    let (mut want, mut got) = (prior.clone(), prior);
-                    // SAFETY: panels and strided B block are sized as required.
-                    unsafe {
-                        kern(kc, pa.as_ptr(), b_packed.as_ptr(), want.as_mut_ptr(), NR, mr, NR, acc, None);
-                        let b_ptr = if kc == 0 { b_strided.as_ptr() } else { b_strided.as_ptr().add(NR) };
-                        sbkern(kc, pa.as_ptr(), b_ptr, ldb, got.as_mut_ptr(), NR, mr, acc);
-                    }
-                    assert_bits_eq(&got, &want, &format!("strided-B kc={kc} mr={mr} acc={acc}"));
-                }
-            }
-        }
-    }
-    for &(m, n, k) in &[(1, 16, 0), (1, 16, 17), (5, 16, 300), (13, 32, 300), (18, 64, 64)] {
-        let (a, b) = (hash_data(m * k, 31), hash_data(k * n, 32));
-        let a_packed = pack_a_panels(&a, 0, m, k);
-        let (mut got, mut want) = (vec![f32::NAN; m * n], vec![f32::NAN; m * n]);
-        gemm_packed_a_strided_b_serial(m, n, k, &a_packed, &b, n, &mut got, n);
-        sgemm(m, n, k, &a, k, 1, &b, n, 1, &mut want, n);
-        assert_bits_eq(&got, &want, &format!("gemm_packed_a_strided_b_serial {m}x{n}x{k}"));
     }
 }
 
@@ -314,26 +301,6 @@ fn paired_panels_threshold_and_direct_kernel_parity() {
             }
         }
     };
-    unsafe fn run_pair<const STEP: usize, const SEED: bool>(
-        (kc, m, ldc, acc): (usize, usize, usize, bool),
-        epi: Option<BiasAct<'_>>,
-        (b0, b1): (&[f32], &[f32]),
-        dst: &mut [f32],
-        ap: impl Fn(usize, usize) -> [*const f32; MR],
-    ) {
-        unsafe {
-            pair::run::<STEP, SEED>(
-                kc,
-                ap,
-                0..m,
-                |p| (b0.as_ptr().add(p * NR), b1.as_ptr().add(p * NR)),
-                dst.as_mut_ptr(),
-                ldc,
-                acc,
-                epi,
-            );
-        }
-    }
     for kc in [0, 1, 2, 3, 4, 5, 32, 33, 37] {
         for m in [1, 2, 5, MR, MR + 1, MR + 5] {
             let ldc = 2 * NR + 3;
@@ -344,6 +311,12 @@ fn paired_panels_threshold_and_direct_kernel_parity() {
                 hash_data(kc * NR, 61 + m as u32),
                 hash_data(m * ldc, 71),
             );
+            let b_pair = |p: usize| unsafe { (b0.as_ptr().add(p * NR), b1.as_ptr().add(p * NR)) };
+            let r_ap = |i: usize, mr: usize| row_ap(&a_row, kc, i, mr);
+            let p_ap = |i: usize, _: usize| unsafe {
+                let s = a_pack.as_ptr().add((i / MR) * kc * MR);
+                std::array::from_fn(|r| s.add(r))
+            };
             for acc in [false, true] {
                 for act in FUSED_ACTS {
                     for with_bias in [false, true] {
@@ -353,24 +326,11 @@ fn paired_panels_threshold_and_direct_kernel_parity() {
                         run_ref(akern, (kc, m, ldc, acc), epi, &a_row, (&b0, &b1), &mut want);
                         // SAFETY: buffers sized for `m x (2 * NR)` with stride `ldc` and depth `kc`; AVX-512F verified.
                         unsafe {
-                            run_pair::<1, false>((kc, m, ldc, acc), epi, (&b0, &b1), &mut got_r, |i, mr| {
-                                row_ap(&a_row, kc, i, mr)
-                            });
-                            run_pair::<MR, false>((kc, m, ldc, acc), epi, (&b0, &b1), &mut got_p, |i, _| {
-                                let s = a_pack.as_ptr().add((i / MR) * kc * MR);
-                                std::array::from_fn(|r| s.add(r))
-                            });
+                            pair::run::<1, false>(kc, r_ap, 0..m, b_pair, got_r.as_mut_ptr(), ldc, acc, epi);
+                            pair::run::<MR, false>(kc, p_ap, 0..m, b_pair, got_p.as_mut_ptr(), ldc, acc, epi);
                         }
-                        assert_bits_eq(
-                            &got_r,
-                            &want,
-                            &format!("pair STEP=1 kc={kc} m={m} acc={acc} {act:?}"),
-                        );
-                        assert_bits_eq(
-                            &got_p,
-                            &want,
-                            &format!("pair STEP=MR kc={kc} m={m} acc={acc} {act:?}"),
-                        );
+                        assert_bits_eq(&got_r, &want, &format!("STEP=1 kc={kc} m={m} {acc} {act:?}"));
+                        assert_bits_eq(&got_p, &want, &format!("STEP=MR kc={kc} m={m} {acc} {act:?}"));
                     }
                 }
             }
@@ -378,18 +338,14 @@ fn paired_panels_threshold_and_direct_kernel_parity() {
             let (mut want_s, mut got_s) = (prior.clone(), prior);
             run_ref(ckern, (kc, m, ldc, false), epi, &a_row, (&b0, &b1), &mut want_s);
             // SAFETY: `prior` is initialized across `m x ldc`, and AVX-512F is confirmed above.
-            unsafe {
-                run_pair::<1, true>((kc, m, ldc, false), epi, (&b0, &b1), &mut got_s, |i, mr| {
-                    row_ap(&a_row, kc, i, mr)
-                })
-            };
+            unsafe { pair::run::<1, true>(kc, r_ap, 0..m, b_pair, got_s.as_mut_ptr(), ldc, false, epi) };
             assert_bits_eq(&got_s, &want_s, &format!("pair SEED=true kc={kc} m={m}"));
         }
     }
 }
 
 #[test]
-fn serial_product_pairs_keep_padding_and_unpaired_panel() {
+fn paired_serial_arows_continue_threads_and_ieee() {
     for k in [KC + 33, KC + 34] {
         let ((m, n), (ldb, ldc)) = ((MR + 1, 5 * NR), (5 * NR + 11, 5 * NR + 7));
         let (a, b) = (hash_data(m.div_ceil(MR) * MR * k, 193 + k as u32), hash_data(3 + k * ldb, 83));
@@ -398,12 +354,9 @@ fn serial_product_pairs_keep_padding_and_unpaired_panel() {
             gemm_packed_a_strided_b_serial(m, NR, k, &a, &b[3 + col..], ldb, &mut expected[2 + col..], ldc);
         }
         gemm_packed_a_strided_b_serial(m, n, k, &a, &b[3..], ldb, &mut got[2..], ldc);
-        assert_bits_eq(&got, &expected, &format!("k={k}"));
+        assert_bits_eq(&got, &expected, &format!("serial k={k}"));
     }
-}
 
-#[test]
-fn arows_pairs_match_single_panel_bitwise() {
     for k in [KC + 33, KC + 64] {
         let ((m, n), (a_off, a_stride, ldc)) = ((13, 5 * NR + 2), (3, k + 5, 5 * NR + 6));
         let a_buf = hash_data(m * a_stride + a_off, 101 + k as u32);
@@ -414,35 +367,20 @@ fn arows_pairs_match_single_panel_bitwise() {
             let (mut got, mut expected) = (hash_data(m * ldc, 303), hash_data(m * ldc, 303));
             for q in 0..panels {
                 let (col, nr) = (q * NR, NR.min(n - q * NR));
-                gemm_arows(
-                    m,
-                    nr,
-                    k,
-                    &a_ptrs,
-                    a_off,
-                    &b[q * b_stride..],
-                    b_stride,
-                    &mut expected[col..],
-                    ldc,
-                    acc,
-                );
+                let bs = &b[q * b_stride..];
+                gemm_arows(m, nr, k, &a_ptrs, a_off, bs, b_stride, &mut expected[col..], ldc, acc);
             }
             gemm_arows(m, n, k, &a_ptrs, a_off, &b, b_stride, &mut got, ldc, acc);
             assert_bits_eq(&got, &expected, &format!("gemm_arows k={k} acc={acc}"));
         }
     }
-}
 
-#[test]
-fn continue_pairs_seed_before_first_fma_bitwise() {
     for k in [33usize, 64] {
         let (m, n) = (13, 4 * NR);
         let mut a = vec![0f32; m * k];
         for i in 0..m {
             (a[i * k], a[i * k + 1]) = (-1e8, 1.0 + i as f32 * 0.25);
-            for p in 2..k {
-                a[i * k + p] = ((i * 7 + p) % 5) as f32 * 0.125;
-            }
+            (2..k).for_each(|p| a[i * k + p] = ((i * 7 + p) % 5) as f32 * 0.125);
         }
         let (b, bias) = (vec![1f32; k * n], hash_data(m, 99));
         let (epi, lhs, rhs) = (
@@ -455,25 +393,11 @@ fn continue_pairs_seed_before_first_fma_bitwise() {
         for col in (0..n).step_by(NR) {
             let mut c_col = vec![1e8f32; m * NR];
             gemm_continue(m, NR, k, &lhs, &Strided::rhs(&b, col, n, 1), &mut c_col, 1, epi);
-            for i in 0..m {
-                want[i * n + col..i * n + col + NR].copy_from_slice(&c_col[i * NR..(i + 1) * NR]);
-            }
+            (0..m).for_each(|i| want[i * n + col..][..NR].copy_from_slice(&c_col[i * NR..][..NR]));
         }
         assert_bits_eq(&got, &want, &format!("gemm_continue k={k}"));
     }
-}
 
-#[test]
-#[should_panic(expected = "gemm_arows: B too small")]
-fn gemm_arows_rejects_wrapping_b_length() {
-    let dummy = [0.0f32; 6];
-    let a_ptrs = [dummy.as_ptr(); 6];
-    let mut c = vec![0.0f32; 6 * 32];
-    gemm_arows(6, 32, 1usize << 60, &a_ptrs, 0, &[], 0, &mut c, 32, false);
-}
-
-#[test]
-fn paired_panels_match_across_thread_budgets_and_special_ieee() {
     let (m, n, k) = (65usize, 32usize, 513usize);
     let (a, b, bias) = (hash_data(m * k, 701), hash_data(k * n, 702), hash_data(m, 703));
     let (lhs, rhs, epi) = (
@@ -578,14 +502,18 @@ fn shared_b_pack_packed_a_direct_rows_and_mr1_are_bitwise_deterministic() {
 }
 
 #[test]
-fn rows_of_a_tall_tile_do_not_depend_on_the_rows_beside_them() {
-    // 6 rows alone are one block; together they are many, of A in place, packed here or packed before. The last depth
-    // block of the first two is too shallow to cut, and so is all of the third. The last has one row more than eleven
-    // full blocks, and two full panels of columns.
+fn tall_tile_row_blocks_and_invariance() {
+    for rows in 1..3000 {
+        let blocks: Vec<_> = blocked::row_blocks(rows).collect();
+        assert!(blocks[0].start == 0 && blocks[blocks.len() - 1].end == rows);
+        assert!(blocks.windows(2).all(|b| b[0].end == b[1].start && b[1].start.is_multiple_of(MR)), "{rows}");
+        let least = if rows > 512 { 37 } else { 1 };
+        assert!(blocks.iter().all(|b| (least..=48).contains(&b.len())), "{rows}: {blocks:?}");
+    }
+
     for (m, n, k, ldc) in [(611, 37, 300, 40), (1030, 17, 257, 17), (97, 64, 40, 64), (529, 37, 256, 40)] {
         let (a, b, bias) = (hash_data(m * k, 51), hash_data(k * n, 52), hash_data(m, 53));
-        let (at, init) = (transpose(&a, m, k), hash_data(m * ldc, 54));
-        let rhs = Strided::rhs(&b, 0, n, 1);
+        let (at, init, rhs) = (transpose(&a, m, k), hash_data(m * ldc, 54), Strided::rhs(&b, 0, n, 1));
         let packed = pack_a_panels(&a, 0, m, k);
         for (acc, act) in [
             (false, None),
@@ -596,13 +524,12 @@ fn rows_of_a_tall_tile_do_not_depend_on_the_rows_beside_them() {
             let epi = BiasAct { bias: Some(&bias), act };
             let mut want = init.clone();
             for i in (0..m).step_by(MR) {
-                let (rows, bias) = (MR.min(m - i), &bias[i..]);
-                let lhs = Strided::lhs(&a, i * k, k, 1);
-                let epi = Some(BiasAct { bias: Some(bias), act });
-                gemm_ex(rows, n, k, &lhs, &rhs, &mut want[i * ldc..], ldc, acc, 1, epi);
+                let (rows, lhs) = (MR.min(m - i), Strided::lhs(&a, i * k, k, 1));
+                let ep = Some(BiasAct { bias: Some(&bias[i..]), act });
+                gemm_ex(rows, n, k, &lhs, &rhs, &mut want[i * ldc..], ldc, acc, 1, ep);
             }
             for threads in [1, 4] {
-                let what = format!("{m}x{n}x{k}, add {acc}, {act:?}, {threads} threads");
+                let what = format!("{m}x{n}x{k} {acc} {act:?} t={threads}");
                 for (lhs, how) in
                     [(Strided::lhs(&a, 0, k, 1), "in place"), (Strided::lhs(&at, 0, 1, m), "packed")]
                 {
@@ -610,32 +537,17 @@ fn rows_of_a_tall_tile_do_not_depend_on_the_rows_beside_them() {
                     with_threads(threads, || {
                         gemm_ex(m, n, k, &lhs, &rhs, &mut got, ldc, acc, threads, Some(epi))
                     });
-                    assert_bits_eq(&got, &want, &format!("{what}, A {how}"));
+                    assert_bits_eq(&got, &want, &format!("{what} {how}"));
                 }
                 let mut got = init.clone();
                 with_threads(threads, || {
                     gemm_ex_packed_a(m, n, k, &packed, &rhs, &mut got, ldc, acc, threads, Some(epi))
                 });
-                assert_bits_eq(&got, &want, &format!("{what}, A packed before"));
+                assert_bits_eq(&got, &want, &format!("{what} prepacked"));
             }
         }
     }
-}
 
-#[test]
-fn blocks_of_a_tall_tile_are_balanced_panels() {
-    for rows in 1..3000 {
-        let blocks: Vec<_> = blocked::row_blocks(rows).collect();
-        assert!(blocks[0].start == 0 && blocks[blocks.len() - 1].end == rows);
-        assert!(blocks.windows(2).all(|b| b[0].end == b[1].start && b[1].start.is_multiple_of(MR)), "{rows}");
-        // `run_tile_kb` cuts tiles of more than 512 rows.
-        let least = if rows > 512 { 37 } else { 1 };
-        assert!(blocks.iter().all(|b| (least..=48).contains(&b.len())), "{rows}: {blocks:?}");
-    }
-}
-
-#[test]
-fn a_continued_tall_product_does_not_depend_on_its_row_blocks() {
     let (m, n, k) = (529, 2 * NR, KC);
     let (a, b, bias) = (hash_data(m * k, 61), hash_data(k * n, 62), hash_data(m, 63));
     let (init, rhs) = (hash_data(m * n, 64), Strided::rhs(&b, 0, n, 1));
@@ -651,6 +563,6 @@ fn a_continued_tall_product_does_not_depend_on_its_row_blocks() {
         with_threads(threads, || {
             gemm_continue(m, n, k, &Strided::lhs(&a, 0, k, 1), &rhs, &mut got, threads, epi(0));
         });
-        assert_bits_eq(&got, &want, &format!("{threads} threads"));
+        assert_bits_eq(&got, &want, &format!("continue t={threads}"));
     }
 }

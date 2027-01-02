@@ -46,22 +46,17 @@ impl SgTile {
         }
     }
 
-    /// `vec4`s per staged row.
     fn sh_d(&self) -> u32 {
         self.regs * TP
     }
-
     fn threads(&self) -> u32 {
         self.br / self.rr * TP
     }
-
-    /// `(row, register)` pairs a thread holds.
     fn cells(&self) -> impl Iterator<Item = (u32, u32)> + use<> {
         let (rr, regs) = (self.rr, self.regs);
         (0..rr).flat_map(move |r| (0..regs).map(move |u| (r, u)))
     }
 
-    /// Prelude, bindings and the two shared arrays of a tile.
     fn emit_prelude(&self, reads: &[(&str, &str)], rws: &[(&str, &str)], arrays: [&str; 2]) -> String {
         let mut s = String::with_capacity(8192);
         s.push_str(&vec4_x_prelude(self.x_f16));
@@ -74,10 +69,7 @@ impl SgTile {
         s
     }
 
-    /// Entry point; thread `tp` of its row group holds rows `row_{r}` of the block that starts at `first`.
-    ///
-    /// Shuffles and ballots address threads by subgroup invocation ID. Nothing ties that to the local invocation
-    /// index, so rows and columns follow the former, and `tid` only spreads the loads of shared rows.
+    // Shuffles/ballots use subgroup invocation ID, so rows/cols follow sgid+lane; tid spreads tile loads.
     fn emit_main(&self, s: &mut String, first: &str) {
         let mask = if self.key_mask {
             "\n  let num_win = pu(6u); let mask_base = (bi % num_win) * n_kv;"
@@ -103,7 +95,6 @@ impl SgTile {
         }
     }
 
-    /// Declare zeroed registers `{name}_{r}_{u}`.
     fn emit_zeros(&self, s: &mut String, names: &[&str]) {
         for (r, u) in self.cells() {
             s.push_str("  ");
@@ -114,7 +105,6 @@ impl SgTile {
         }
     }
 
-    /// Fill registers `{name}_{r}_{u}` of row `r` from `buf[row offset + column]` when `ok(r)` holds.
     fn emit_row_loads(&self, s: &mut String, ok: impl Fn(u32) -> String, srcs: &[(&str, &str, String)]) {
         for (r, u) in self.cells() {
             let _ = write!(s, "  if ({} && tp + {}u < d4) {{", ok(r), u * TP);
@@ -126,24 +116,23 @@ impl SgTile {
         }
     }
 
-    /// Store registers of row `r` when `row_{r} < limit`.
     fn emit_row_stores(&self, s: &mut String, limit: &str, dsts: &[(&str, &str, String)]) {
         for (r, u) in self.cells() {
             let _ = write!(s, "  if (row_{r} < {limit} && tp + {}u < d4) {{", u * TP);
             for (value, buf, off) in dsts {
-                let (value, off) = (value.replace("{r}", &r.to_string()), off.replace("{r}", &r.to_string()));
+                let (rs, us) = (r.to_string(), u.to_string());
                 let _ = write!(
                     s,
-                    " {buf}[{off} + tp + {}u] = XVOUT({});",
+                    " {buf}[{} + tp + {}u] = XVOUT({});",
+                    off.replace("{r}", &rs),
                     u * TP,
-                    value.replace("{u}", &u.to_string())
+                    value.replace("{r}", &rs).replace("{u}", &us),
                 );
             }
             s.push_str(" }\n");
         }
     }
 
-    /// Emit `{sum}_{r} = dot({reg}_{r}, row)` over the staged row in registers `{staged}_{u}`.
     fn emit_dot(&self, s: &mut String, sum: &str, reg: &str, staged: &str) {
         for r in 0..self.rr {
             let terms: Vec<_> = (0..self.regs).map(|u| format!("dot({reg}_{r}_{u}, {staged}_{u})")).collect();
@@ -157,20 +146,17 @@ impl SgTile {
         }
     }
 
-    /// Read the staged row at `base` of `array` into registers `{name}_{u}`.
     fn emit_staged(&self, s: &mut String, name: &str, array: &str, base: &str) {
         for u in 0..self.regs {
             let _ = writeln!(s, "      let {name}_{u} = XVL({array}[{base} + {}u]);", u * TP);
         }
     }
 
-    /// Emit ` {acc}_{r} += {weight}_{r} * row` for one row `r` of a thread.
     fn axpy(&self, r: u32, (acc, weight, staged): (&str, &str, &str)) -> String {
         (0..self.regs).map(|u| format!(" {acc}_{r}_{u} += {weight}_{r} * {staged}_{u};")).collect()
     }
 
-    /// Emit `body(r)` for every row `r` that tile row `c` counts for. A row it does not count for must not touch the
-    /// staged row, which may hold `Inf` or `NaN`. The common case that it counts for all rows costs one branch.
+    // Emit `body(r)` only for active rows so masked rows never touch Inf/NaN staged data.
     fn emit_guarded(&self, s: &mut String, body: impl Fn(u32) -> String) {
         let bit = |bits: &str| format!("((({bits}) >> c) & 1u) != 0u");
         let each: String = (0..self.rr)
@@ -185,14 +171,12 @@ impl SgTile {
             writeln!(s, "      if ({}) {{{plain}\n      }} else {{\n{each}      }}", bit(&all.join(" & ")));
     }
 
-    /// Start the loop over key tiles, and load `K` and `V`. Tiles without a visible key are skipped.
     fn emit_key_tiles(&self, s: &mut String) {
         let (br, bc) = (self.br, self.bc);
         let max_k =
             if self.causal { format!("min(n_kv, past + min(q0 + {br}u, n_q))") } else { "n_kv".into() };
         let _ = writeln!(s, "  let max_k = {max_k};\n  for (var k0 = 0u; k0 < max_k; k0 += {bc}u) {{");
         if self.key_mask {
-            // Both subgroups read the same keys, so the skip is uniform across the workgroup.
             let _ = writeln!(
                 s,
                 "    let kl = k0 + lane;\n\
@@ -208,16 +192,11 @@ impl SgTile {
         let src = |buf: &str| format!("{buf}[kv_base + g * d4 + d]");
         emit_scalar_tile_load(s, tile, &[("Ks", &src("K")), ("Vs", &src("V"))], "");
         for r in 0..self.rr {
-            // One bit per tile key that counts for row `r`.
-            let _ = writeln!(
-                s,
-                "    let ok_{r} = {}bits_below(sat_sub(k_end_{r}, k0));",
-                if self.key_mask { "km & " } else { "" }
-            );
+            let km = if self.key_mask { "km & " } else { "" };
+            let _ = writeln!(s, "    let ok_{r} = {km}bits_below(sat_sub(k_end_{r}, k0));");
         }
     }
 
-    /// Emit `k_end_{r}`: the keys below it may count for row `r`, and none do unless `live(r)`.
     fn emit_key_ends(&self, s: &mut String, live: impl Fn(u32) -> String) {
         for r in 0..self.rr {
             let end = if self.causal { format!("min(n_kv, past + row_{r} + 1u)") } else { "n_kv".into() };
@@ -226,12 +205,8 @@ impl SgTile {
     }
 }
 
-/// Rows of `A` per thread of a subgroup tile.
 fn clamp_rows(spec: &Spec) -> u32 {
-    match spec.get_u32("RR", 1) {
-        2 => 2,
-        _ => 1,
-    }
+    if spec.get_u32("RR", 1) == 2 { 2 } else { 1 }
 }
 
 /// Emit the running softmax over a staged tile, `FWD_CHUNK` keys per step.
@@ -255,32 +230,30 @@ fn emit_fwd_chunks(s: &mut String, t: &SgTile) {
         }
     }
     let bits: Vec<_> = (0..t.rr).map(|r| format!("ok_{r}")).collect();
-    // The sum is finite only if every term is; one that overflows merely takes the exact path.
     let sum: Vec<_> = (0..t.rr).flat_map(|r| chunk().map(move |k| format!("s{k}_{r}"))).collect();
     let maxs: Vec<_> = (0..t.rr).map(|r| format!("m_{r}")).collect();
+    let mask = (1u32 << FWD_CHUNK) - 1;
     let _ = writeln!(
         s,
         "      let probe = {} + {};\n\
-         \x20     if (((({}) >> c0) & {}u) == {}u && (bitcast<u32>(probe) & 0x7fffffffu) < 0x7f800000u) {{",
+         \x20     if (((({}) >> c0) & {mask}u) == {mask}u && (bitcast<u32>(probe) & 0x7fffffffu) < 0x7f800000u) {{",
         maxs.join(" * 0.25 + ") + " * 0.25",
         sum.join(" + "),
         bits.join(" & "),
-        (1u32 << FWD_CHUNK) - 1,
-        (1u32 << FWD_CHUNK) - 1,
     );
     for exact in [false, true] {
         if exact {
             s.push_str("      } else {\n");
         }
-        let visible = |k: u32, r: u32| format!("((ok_{r} >> (c0 + {k}u)) & 1u) != 0u");
+        let vis = |k: u32, r: u32| format!("((ok_{r} >> (c0 + {k}u)) & 1u) != 0u");
         for r in 0..t.rr {
             let _ = writeln!(s, "        var mn_{r} = m_{r};");
             for k in chunk() {
-                let max = format!("mn_{r} = max(mn_{r}, s{k}_{r});");
+                let step = format!("mn_{r} = max(mn_{r}, s{k}_{r});");
                 let _ = if exact {
-                    writeln!(s, "        if ({}) {{ {max} }}", visible(k, r))
+                    writeln!(s, "        if ({}) {{ {step} }}", vis(k, r))
                 } else {
-                    writeln!(s, "        {max}")
+                    writeln!(s, "        {step}")
                 };
             }
             let _ = writeln!(s, "        let al_{r} = exp(m_{r} - mn_{r}); m_{r} = mn_{r}; l_{r} *= al_{r};");
@@ -297,8 +270,11 @@ fn emit_fwd_chunks(s: &mut String, t: &SgTile) {
                     t.axpy(r, ("o", "p", "v"))
                 );
                 let _ = if exact {
-                    let on = format!("{} && bitcast<u32>(s{k}_{r}) != 0xff800000u", visible(k, r));
-                    writeln!(s, "          if ({on}) {{ {add} }}")
+                    writeln!(
+                        s,
+                        "          if ({} && bitcast<u32>(s{k}_{r}) != 0xff800000u) {{ {add} }}",
+                        vis(k, r)
+                    )
                 } else {
                     writeln!(s, "          {add}")
                 };
@@ -309,7 +285,6 @@ fn emit_fwd_chunks(s: &mut String, t: &SgTile) {
     let _ = writeln!(s, "      }}\n    }}\n    workgroupBarrier();\n  }}");
 }
 
-/// Forward pass: `O = softmax(Q K^T scale) V`, with a running maximum `m` and sum `l` per row.
 pub(super) fn gen_fwd(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     let t = SgTile::new(spec, has_key_mask);
     let mut reads = vec![("Q", "XV"), ("K", "XV"), ("V", "XV")];
@@ -322,13 +297,11 @@ pub(super) fn gen_fwd(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String
     t.emit_zeros(&mut s, &["q", "o"]);
     t.emit_row_loads(&mut s, |r| format!("row_{r} < n_q"), &[("q", "Q", "q_base + row_{r} * d4".into())]);
     for r in 0..t.rr {
-        // `-F32::MAX` stands for "no key yet": the first finite maximum scales the empty sums by `exp(-MAX) = 0`.
         let _ = writeln!(s, "  var m_{r} = -3.4028234663852886e38; var l_{r} = 0.0;");
     }
     t.emit_key_ends(&mut s, |r| format!("row_{r} < n_q"));
     t.emit_key_tiles(&mut s);
     emit_fwd_chunks(&mut s, &t);
-
     for r in 0..t.rr {
         let _ = writeln!(
             s,
@@ -349,7 +322,6 @@ pub(super) fn gen_fwd(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String
     s
 }
 
-/// `dQ = dS K`, where `dS = P * (dO V^T - D) * scale`.
 pub(super) fn gen_dq(spec: &Spec) -> String {
     let t = SgTile::new(spec, spec.get_bool("HAS_KEY_MASK"));
     let mut s = t.emit_prelude(&bwd_reads("XV", t.key_mask), &[("DQ", "XV")], ["Ks", "Vs"]);
@@ -387,16 +359,13 @@ pub(super) fn gen_dq(spec: &Spec) -> String {
     s
 }
 
-/// `dK = dS^T Q` and `dV = P^T dO`; a workgroup owns rows of `K` and `V`, and streams `Q` and `dO`.
 pub(super) fn gen_dkv(spec: &Spec) -> String {
     let t = SgTile::new(spec, spec.get_bool("HAS_KEY_MASK"));
-    let (need_dk, need_dv) = (spec.get_bool("NEED_DK"), spec.get_bool("NEED_DV"));
-    let (br, bq) = (t.br, t.bc);
+    let (need_dk, need_dv, br, bq) = (spec.get_bool("NEED_DK"), spec.get_bool("NEED_DV"), t.br, t.bc);
     let mut s = t.emit_prelude(&bwd_reads("XV", t.key_mask), &[("DK", "XV"), ("DV", "XV")], ["Qs", "dOs"]);
     let _ = writeln!(s, "var<workgroup> Ls: array<f32, {bq}>;\nvar<workgroup> Ds: array<f32, {bq}>;");
     t.emit_main(&mut s, "k0");
     if t.key_mask {
-        // Both subgroups read all `BR` keys, so a group without a visible key runs no tile in either.
         let _ = writeln!(
             s,
             "  let kl = k0 + lane;\n\
@@ -419,7 +388,6 @@ pub(super) fn gen_dkv(spec: &Spec) -> String {
     let mut srcs = vec![("k", "K", "kv_base + row_{r} * d4".to_string())];
     srcs.extend(need_dk.then(|| ("v", "V", "kv_base + row_{r} * d4".to_string())));
     t.emit_row_loads(&mut s, |r| format!("live_{r}"), &srcs);
-
     let q_start = if t.causal { "select(0u, k0 - past, k0 > past)" } else { "0u" };
     let _ = writeln!(s, "  for (var q0 = {q_start}; q0 < q_end; q0 += {bq}u) {{");
     emit_scalar_tile_load(
@@ -428,7 +396,6 @@ pub(super) fn gen_dkv(spec: &Spec) -> String {
         &[("Qs", "Q[q_base + g * d4 + d]"), ("dOs", &format!("DO[{} + d]", bnhd_off(t.out_bnhd, "g", "d4")))],
         &emit_load_ls_ds(bq, t.key_mask),
     );
-    // One bit per tile query that counts at all, and from it one per query that counts for row `r`.
     let _ = writeln!(
         s,
         "    let ql = min(lane, {}u);\n\

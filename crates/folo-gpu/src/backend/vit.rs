@@ -8,23 +8,20 @@ use super::convert::{Core, kdt};
 use super::storage::{alloc_poison_min4, owned_dense_tensor};
 use super::tensor_from_buffer;
 use super::validate::{
-    align_grad, all_storage_fit, check_device_eq, check_shape_eq, ctx_ready, inv_arg, is_gpu_float,
-    prep_bwd_grad, storage_bytes_fit, wrap_param_grad,
+    align_grad, all_storage_fit, cast_grad_owned, check_device_eq, check_shape_eq, ctx_ready, inv_arg,
+    is_gpu_float, prep_bwd_grad, storage_bytes_fit, wrap_param_grad,
 };
+use crate::context::GpuContext;
 use crate::kernels::flash_attn::{self, FlashAttnConfig, FlashAttnGradOut};
 use crate::kernels::vit::{
     VitQkvConfig, VitWinUnpartConfig, VitWindowSpec, vit_qkv_pack_bias_bwd, vit_qkv_pack_bwd,
     vit_qkv_split_bias_fwd, vit_qkv_split_fwd, vit_win_unpart_bwd, vit_win_unpart_fwd,
 };
+use crate::pool::GpuBuffer;
 use crate::profile;
 
 /// Whether the fused QKV kernels can take `bias` for a `[.., c3]` input on `dev`.
-pub(super) fn qkv_bias_fits(
-    ctx: &crate::context::GpuContext,
-    bias: &Tensor,
-    dev: folo_core::Device,
-    c3: usize,
-) -> bool {
+pub(super) fn qkv_bias_fits(ctx: &GpuContext, bias: &Tensor, dev: folo_core::Device, c3: usize) -> bool {
     bias.device() == dev
         && is_gpu_float(bias.dtype())
         && (bias.dtype() == CoreDType::F32 || ctx.caps().shader_f16)
@@ -33,7 +30,7 @@ pub(super) fn qkv_bias_fits(
 }
 
 pub(super) fn dispatch_qkv_split(
-    ctx: &crate::context::GpuContext,
+    ctx: &GpuContext,
     qkv: &Tensor,
     bias: Option<&Tensor>,
     outs: [&wgpu::Buffer; 3],
@@ -47,6 +44,104 @@ pub(super) fn dispatch_qkv_split(
     } else {
         vit_qkv_split_fwd(ctx, qkv_d.raw(), outs[0], outs[1], outs[2], cfg).core()
     }
+}
+
+pub(super) fn alloc3(ctx: &GpuContext, dt: CoreDType, elems: usize) -> Result<[GpuBuffer; 3]> {
+    Ok([
+        alloc_poison_min4(ctx, dt, elems)?,
+        alloc_poison_min4(ctx, dt, elems)?,
+        alloc_poison_min4(ctx, dt, elems)?,
+    ])
+}
+
+pub(super) fn make_vit_fa_cfg(
+    b: usize,
+    heads: usize,
+    seq: usize,
+    head_dim: usize,
+    scale: f32,
+    dt: CoreDType,
+) -> FlashAttnConfig {
+    FlashAttnConfig {
+        b,
+        heads,
+        n_q: seq,
+        n_kv: seq,
+        head_dim,
+        scale,
+        causal: false,
+        past_len: 0,
+        out_bnhd: true,
+        dtype: kdt(dt),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn empty_qkv_attn_out(
+    ctx: &GpuContext,
+    dev: folo_core::Device,
+    dt: CoreDType,
+    qkv: &Tensor,
+    [b, n, c]: [usize; 3],
+    out_elems: usize,
+    qkv_elems: usize,
+    track: bool,
+    op: &'static str,
+    op_bwd: &'static str,
+) -> Result<Tensor> {
+    let out = tensor_from_buffer(dev, dt, [b, n, c], alloc_poison_min4(ctx, dt, out_elems)?)?;
+    if !track {
+        return Ok(out);
+    }
+    let ctx_bwd = ctx.clone();
+    Tensor::custom_op_no_saved(op, &[qkv], out, move |g| {
+        check_device_eq(op_bwd, dev, g.device())?;
+        check_shape_eq(op_bwd, &[b, n, c], g.shape())?;
+        let dqkv = alloc_poison_min4(&ctx_bwd, dt, qkv_elems)?;
+        Ok(vec![Some(tensor_from_buffer(dev, dt, [b, n, 3 * c], dqkv)?)])
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_qkv_bwd_grads(
+    ctx: &GpuContext,
+    dev: folo_core::Device,
+    [dq_buf, dk_buf, dv_buf]: [GpuBuffer; 3],
+    bwd_dt: CoreDType,
+    dt: CoreDType,
+    qkv_cfg: VitQkvConfig,
+    qkv_elems: usize,
+    [need_qkv, need_b]: [bool; 2],
+    bias_dt: Option<CoreDType>,
+    op_bwd: &'static str,
+) -> Result<Vec<Option<Tensor>>> {
+    let (b, n, c3) = (qkv_cfg.b, qkv_cfg.n, 3 * qkv_cfg.heads * qkv_cfg.head_dim);
+    let dqkv_buf = alloc_poison_min4(ctx, dt, qkv_elems)?;
+    let d_bias = if need_b {
+        let db_buf = alloc_poison_min4(ctx, CoreDType::F32, c3)?;
+        let grads = ([dq_buf.raw(), dk_buf.raw(), dv_buf.raw()], kdt(bwd_dt));
+        vit_qkv_pack_bias_bwd(ctx, grads, dqkv_buf.raw(), db_buf.raw(), qkv_cfg).core()?;
+        Some(wrap_param_grad(dev, c3, bias_dt.expect("need_b => bias"), db_buf)?)
+    } else if bwd_dt != dt {
+        let narrow = |buf: GpuBuffer| {
+            let t = tensor_from_buffer(dev, bwd_dt, [b, qkv_cfg.heads, n, qkv_cfg.head_dim], buf)?;
+            owned_dense_tensor(ctx, &cast_grad_owned(t, dt)?, op_bwd)
+        };
+        let (dq, dk, dv) = (narrow(dq_buf)?, narrow(dk_buf)?, narrow(dv_buf)?);
+        vit_qkv_pack_bwd(ctx, Some(dq.raw()), Some(dk.raw()), Some(dv.raw()), dqkv_buf.raw(), qkv_cfg)
+            .core()?;
+        None
+    } else {
+        let (dq, dk, dv) = (Some(dq_buf.raw()), Some(dk_buf.raw()), Some(dv_buf.raw()));
+        vit_qkv_pack_bwd(ctx, dq, dk, dv, dqkv_buf.raw(), qkv_cfg).core()?;
+        None
+    };
+    let dqkv = tensor_from_buffer(dev, dt, [b, n, c3], dqkv_buf)?;
+    let mut grads = vec![need_qkv.then_some(dqkv)];
+    if bias_dt.is_some() {
+        grads.push(d_bias);
+    }
+    Ok(grads)
 }
 
 struct SplitMeta {
@@ -132,16 +227,17 @@ fn try_qkv_split_impl(
     let _p = profile::scope(|| {
         format!("vit_qkv_split win={} {}x{}x{} h={} {dt:?}", window.is_some() as u8, m.b, m.n, m.c, m.heads)
     });
-    let q_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
-    let k_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
-    let v_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
+    let [q_buf, k_buf, v_buf] = alloc3(&ctx, dt, m.out_elems)?;
     if m.out_elems > 0 {
         let qkv_d = owned_dense_tensor(&ctx, qkv, OP)?;
         vit_qkv_split_fwd(&ctx, qkv_d.raw(), q_buf.raw(), k_buf.raw(), v_buf.raw(), m.cfg).core()?;
     }
-    let mut q = tensor_from_buffer(dev, dt, out_shape, q_buf)?;
-    let mut k = tensor_from_buffer(dev, dt, out_shape, k_buf)?;
-    let mut v = tensor_from_buffer(dev, dt, out_shape, v_buf)?;
+    let [mut q, mut k, mut v] = [q_buf, k_buf, v_buf]
+        .into_iter()
+        .map(|b| tensor_from_buffer(dev, dt, out_shape, b))
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .unwrap();
 
     if folo_core::is_grad_enabled() && qkv.requires_grad() {
         let attach = |out: Tensor, slot: usize| -> Result<Tensor> {
@@ -335,18 +431,7 @@ pub fn try_vit_qkv_bias_flash_attn(
         }
     }
 
-    let fa_cfg = FlashAttnConfig {
-        b: bw,
-        heads: m.heads,
-        n_q: m.seq_w,
-        n_kv: m.seq_w,
-        head_dim: m.head_dim,
-        scale,
-        causal: false,
-        past_len: 0,
-        out_bnhd: true,
-        dtype: kdt(dt),
-    };
+    let fa_cfg = make_vit_fa_cfg(bw, m.heads, m.seq_w, m.head_dim, scale, dt);
     let _p = profile::scope(|| {
         format!(
             "vit_qkv_flash_attn win={} {}x{}x{} h={} {dt:?}",
@@ -359,25 +444,22 @@ pub fn try_vit_qkv_bias_flash_attn(
     });
 
     if m.out_elems == 0 {
-        let out_buf = alloc_poison_min4(&ctx, dt, out_t_elems)?;
-        let out = tensor_from_buffer(dev, dt, [m.b, m.n, m.c], out_buf)?;
-        if !track {
-            return Ok(Some(out));
-        }
-        let ctx_bwd = ctx.clone();
-        let (b, n, c3, qkv_elems) = (m.b, m.n, 3 * m.c, m.qkv_elems);
-        return Tensor::custom_op_no_saved(OP, &[qkv], out, move |g| {
-            check_device_eq(OP_BWD, dev, g.device())?;
-            check_shape_eq(OP_BWD, &[b, n, c3 / 3], g.shape())?;
-            let dqkv_buf = alloc_poison_min4(&ctx_bwd, dt, qkv_elems)?;
-            Ok(vec![Some(tensor_from_buffer(dev, dt, [b, n, c3], dqkv_buf)?)])
-        })
+        return empty_qkv_attn_out(
+            &ctx,
+            dev,
+            dt,
+            qkv,
+            [m.b, m.n, m.c],
+            out_t_elems,
+            m.qkv_elems,
+            track,
+            OP,
+            OP_BWD,
+        )
         .map(Some);
     }
 
-    let q_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
-    let k_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
-    let v_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
+    let [q_buf, k_buf, v_buf] = alloc3(&ctx, dt, m.out_elems)?;
     let ow_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
     let lse_buf = track.then(|| alloc_poison_min4(&ctx, CoreDType::F32, lse_elems)).transpose()?;
     dispatch_qkv_split(&ctx, qkv, bias, [q_buf.raw(), k_buf.raw(), v_buf.raw()], m.cfg, OP)?;
@@ -410,9 +492,12 @@ pub fn try_vit_qkv_bias_flash_attn(
         return Ok(Some(out));
     }
 
-    let q_t = tensor_from_buffer(dev, dt, [bw, m.heads, m.seq_w, m.head_dim], q_buf)?;
-    let k_t = tensor_from_buffer(dev, dt, [bw, m.heads, m.seq_w, m.head_dim], k_buf)?;
-    let v_t = tensor_from_buffer(dev, dt, [bw, m.heads, m.seq_w, m.head_dim], v_buf)?;
+    let head_shape = [bw, m.heads, m.seq_w, m.head_dim];
+    let (q_t, k_t, v_t) = (
+        tensor_from_buffer(dev, dt, head_shape, q_buf)?,
+        tensor_from_buffer(dev, dt, head_shape, k_buf)?,
+        tensor_from_buffer(dev, dt, head_shape, v_buf)?,
+    );
     let lse_t = tensor_from_buffer(dev, CoreDType::F32, [bw, m.heads, m.seq_w], lse_buf.unwrap())?;
     let ow_t = ow_t.expect("track => ow_t");
     // In the global path, `ow_t` aliases `out`'s `StorageCell`, so passing `&ow_t` in `saved` also
@@ -456,22 +541,20 @@ pub fn try_vit_qkv_bias_flash_attn(
             g_dense = owned_dense_tensor(&ctx_bwd, &g_work, OP_BWD)?;
             g_dense.raw()
         };
-        let (q_w, k_w, v_w, o_w) = (
+        let [q_w, k_w, v_w, o_w] = [
             align_grad(&q_s, bwd_dt)?,
             align_grad(&k_s, bwd_dt)?,
             align_grad(&v_s, bwd_dt)?,
             align_grad(&ow_s, bwd_dt)?,
-        );
-        let (qd, kd, vd, od, ld) = (
+        ];
+        let [qd, kd, vd, od, ld] = [
             owned_dense_tensor(&ctx_bwd, &q_w, OP_BWD)?,
             owned_dense_tensor(&ctx_bwd, &k_w, OP_BWD)?,
             owned_dense_tensor(&ctx_bwd, &v_w, OP_BWD)?,
             owned_dense_tensor(&ctx_bwd, &o_w, OP_BWD)?,
             owned_dense_tensor(&ctx_bwd, &lse_s, OP_BWD)?,
-        );
-        let dq_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
-        let dk_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
-        let dv_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
+        ];
+        let d_bufs = alloc3(&ctx_bwd, bwd_dt, out_elems)?;
         flash_attn::flash_attn_backward(
             &ctx_bwd,
             qd.raw(),
@@ -480,27 +563,26 @@ pub fn try_vit_qkv_bias_flash_attn(
             od.raw(),
             grad_fa_buf,
             ld.raw(),
-            FlashAttnGradOut { dq: Some(dq_buf.raw()), dk: Some(dk_buf.raw()), dv: Some(dv_buf.raw()) },
+            FlashAttnGradOut {
+                dq: Some(d_bufs[0].raw()),
+                dk: Some(d_bufs[1].raw()),
+                dv: Some(d_bufs[2].raw()),
+            },
             FlashAttnConfig { dtype: kdt(bwd_dt), ..fa_cfg },
         )
         .core()?;
-        let dqkv_buf = alloc_poison_min4(&ctx_bwd, dt, qkv_elems)?;
-        let d_bias = if need_b {
-            let db_buf = alloc_poison_min4(&ctx_bwd, CoreDType::F32, 3 * c)?;
-            let grads = ([dq_buf.raw(), dk_buf.raw(), dv_buf.raw()], kdt(bwd_dt));
-            vit_qkv_pack_bias_bwd(&ctx_bwd, grads, dqkv_buf.raw(), db_buf.raw(), qkv_cfg).core()?;
-            Some(wrap_param_grad(dev, 3 * c, bias_dt.expect("need_b => bias"), db_buf)?)
-        } else {
-            let (dq, dk, dv) = (Some(dq_buf.raw()), Some(dk_buf.raw()), Some(dv_buf.raw()));
-            vit_qkv_pack_bwd(&ctx_bwd, dq, dk, dv, dqkv_buf.raw(), qkv_cfg).core()?;
-            None
-        };
-        let dqkv = tensor_from_buffer(dev, dt, [b, n, 3 * c], dqkv_buf)?;
-        let mut grads = vec![need_qkv.then_some(dqkv)];
-        if bias_dt.is_some() {
-            grads.push(d_bias);
-        }
-        Ok(grads)
+        pack_qkv_bwd_grads(
+            &ctx_bwd,
+            dev,
+            d_bufs,
+            bwd_dt,
+            dt,
+            qkv_cfg,
+            qkv_elems,
+            [need_qkv, need_b],
+            bias_dt,
+            OP_BWD,
+        )
     })
     .map(Some)
 }

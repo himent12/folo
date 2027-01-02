@@ -26,42 +26,34 @@ const BAD_STATS_EXPR: &str = "STATS[6u] != 0.0 || !is_finite_f(tss) || !(tss > 0
 
 // `d` is an array: DX12's FXC must unroll a loop that writes a dynamically indexed vector component, and cannot here.
 const DECODE_TARGET_IOU: &str = "\
-fn decode_target_iou(b: u32, gi: u32, a: u32, na: u32, gt_off: u32) -> f32 {\n\
-  let ax = bitcast<f32>(META[3u * a]); let ay = bitcast<f32>(META[3u * a + 1u]); let stride = bitcast<f32>(META[3u * a + 2u]);\n\
-  if (!is_finite_f(stride) || !(stride > 0.0)) { return qnan_f(); }\n\
-  let inv = 1.0 / stride; let o = gt_off + 4u * gi;\n\
-  let tb = vec4<f32>(bitcast<f32>(META[o]), bitcast<f32>(META[o + 1u]), bitcast<f32>(META[o + 2u]), bitcast<f32>(META[o + 3u])) * inv;\n\
-  let base = b * 4u * R * na + a; var d: array<f32, 4>; var x_arr: array<f32, R>;\n\
-  for (var side = 0u; side < 4u; side++) {\n\
-    let sb = side * R; var m = -3.4028234663852886e38; var live = false;\n\
-    for (var r = 0u; r < R; r++) {\n\
-      let x = BL(BOX[base + (sb + r) * na]); x_arr[r] = x;\n\
-      if (is_nan_f(x) || (!is_finite_f(x) && x > 0.0)) { return qnan_f(); }\n\
-      if (is_finite_f(x)) { if (!live || x > m) { m = x; } live = true; }\n\
-    }\n\
-    if (!live) { return qnan_f(); }\n\
-    var zs = 0.0; var dist_num = 0.0;\n\
-    for (var r = 0u; r < R; r++) {\n\
-      let x = x_arr[r]; let diff = x - m;\n\
-      let e = select(0.0, fexp(diff), is_finite_f(x) && is_finite_f(diff) && diff > -104.0);\n\
-      zs = zs + e; dist_num = fma(e, f32(r), dist_num);\n\
-    }\n\
-    if (!is_finite_f(zs) || !(zs > 0.0)) { return qnan_f(); }\n\
-    d[side] = dist_num / zs;\n\
-  }\n\
-  let pd = vec4<f32>(ax - d[0], ay - d[1], ax + d[2], ay + d[3]);\n\
-  let inter = max(min(pd.z, tb.z) - max(pd.x, tb.x), 0.0) * max(min(pd.w, tb.w) - max(pd.y, tb.y), 0.0);\n\
-  let area_pd = max(pd.z - pd.x, 0.0) * max(pd.w - pd.y, 0.0); let area_gt = max(tb.z - tb.x, 0.0) * max(tb.w - tb.y, 0.0);\n\
-  return clamp(inter / (max(area_pd + area_gt - inter, 0.0) + 1e-7), 0.0, 1.0);\n\
+fn decode_target_iou(b: u32, gi: u32, a: u32, na: u32, gt_off: u32) -> f32 {
+  let ax = bitcast<f32>(META[3u * a]); let ay = bitcast<f32>(META[3u * a + 1u]); let stride = bitcast<f32>(META[3u * a + 2u]);
+  if (!is_finite_f(stride) || !(stride > 0.0)) { return qnan_f(); }
+  let inv = 1.0 / stride; let o = gt_off + 4u * gi;
+  let tb = vec4<f32>(bitcast<f32>(META[o]), bitcast<f32>(META[o + 1u]), bitcast<f32>(META[o + 2u]), bitcast<f32>(META[o + 3u])) * inv;
+  let base = b * 4u * R * na + a; var d: array<f32, 4>; var x_arr: array<f32, R>;
+  for (var side = 0u; side < 4u; side++) {
+    let sb = side * R; var m = -3.4028234663852886e38; var live = false;
+    for (var r = 0u; r < R; r++) {
+      let x = BL(BOX[base + (sb + r) * na]); x_arr[r] = x;
+      if (is_nan_f(x) || (!is_finite_f(x) && x > 0.0)) { return qnan_f(); }
+      if (is_finite_f(x)) { if (!live || x > m) { m = x; } live = true; }
+    }
+    if (!live) { return qnan_f(); }
+    var zs = 0.0; var dist_num = 0.0;
+    for (var r = 0u; r < R; r++) { let x = x_arr[r]; let diff = x - m; let e = select(0.0, fexp(diff), is_finite_f(x) && is_finite_f(diff) && diff > -104.0); zs = zs + e; dist_num = fma(e, f32(r), dist_num); }
+    if (!is_finite_f(zs) || !(zs > 0.0)) { return qnan_f(); }
+    d[side] = dist_num / zs;
+  }
+  let pd = vec4<f32>(ax - d[0], ay - d[1], ax + d[2], ay + d[3]);
+  let inter = max(min(pd.z, tb.z) - max(pd.x, tb.x), 0.0) * max(min(pd.w, tb.w) - max(pd.y, tb.y), 0.0);
+  let area_pd = max(pd.z - pd.x, 0.0) * max(pd.w - pd.y, 0.0); let area_gt = max(tb.z - tb.x, 0.0) * max(tb.w - tb.y, 0.0);
+  return clamp(inter / (max(area_pd + area_gt - inter, 0.0) + 1e-7), 0.0, 1.0);
 }\n";
 
 fn slot_decode_head(id_line: &str, on_inactive: &str, on_oob_a: &str) -> String {
     format!(
-        "{id_line}\
-         \x20   if (SLOT[2u * s + 1u] != 1u) {{ {on_inactive}return; }}\n\
-         \x20   let na = pu(1u); let gi = s / K; let b = gi / pu(2u); let a = PICK[3u * s];\n\
-         \x20   if (a >= na) {{ {on_oob_a}return; }}\n\
-         \x20   let w = bitcast<f32>(SLOT[2u * s]);\n"
+        "{id_line}  if (SLOT[2u * s + 1u] != 1u) {{ {on_inactive}return; }}\n  let na = pu(1u); let gi = s / K; let b = gi / pu(2u); let a = PICK[3u * s]; if (a >= na) {{ {on_oob_a}return; }}\n  let w = bitcast<f32>(SLOT[2u * s]);\n"
     )
 }
 
@@ -125,21 +117,14 @@ fn gen_iou(spec: &Spec, backward: bool) -> String {
     s
 }
 
-fn golsd_side_softmax(ind: &str, idx_expr: &str, track_es: bool, on_bad_1: &str, on_bad_2: &str) -> String {
+fn golsd_side_softmax(idx_expr: &str, track_es: bool, on_bad_1: &str, on_bad_2: &str) -> String {
     let store_es = if track_es { " es[r] = e_s;" } else { "" };
     format!(
-        "{ind}var mt = -3.4028234663852886e38; var ms = -3.4028234663852886e38; var live_t = false; var live_s = false;\n\
-         {ind}for (var r = 0u; r < R; r++) {{\n\
-         {ind}  let idx = {idx_expr}; let zt = FL(FINAL[idx]); let zs = EL(EARLY[idx]); let qt = zt * inv_t; let qs = zs * inv_t; vt[r] = qt; vs[r] = qs;\n\
-         {ind}  if (is_nan_f(zt) || is_nan_f(qt) || (!is_finite_f(qt) && qt > 0.0) || is_nan_f(zs) || is_nan_f(qs) || (!is_finite_f(qs) && qs > 0.0)) {{ bad = true; }}\n\
-         {ind}  if (is_finite_f(qt)) {{ if (!live_t || qt > mt) {{ mt = qt; }} live_t = true; }} if (is_finite_f(qs)) {{ if (!live_s || qs > ms) {{ ms = qs; }} live_s = true; }}\n\
-         {ind}}}\n{ind}{on_bad_1}\n{ind}var st = 0.0; var ss = 0.0;\n\
-         {ind}for (var r = 0u; r < R; r++) {{\n\
-         {ind}  let dt = vt[r] - mt; let ds = vs[r] - ms;\n\
-         {ind}  let e_t = select(0.0, fexp(dt), is_finite_f(vt[r]) && is_finite_f(dt) && dt > -104.0);\n\
-         {ind}  let e_s = select(0.0, fexp(ds), is_finite_f(vs[r]) && is_finite_f(ds) && ds > -104.0);\n\
-         {ind}  et[r] = e_t;{store_es} st = st + e_t; ss = ss + e_s;\n\
-         {ind}}}\n{ind}{on_bad_2}\n"
+        "  var mt = -3.4028234663852886e38; var ms = -3.4028234663852886e38; var live_t = false; var live_s = false;
+  for (var r = 0u; r < R; r++) {{ let idx = {idx_expr}; let zt = FL(FINAL[idx]); let zs = EL(EARLY[idx]); let qt = zt * inv_t; let qs = zs * inv_t; vt[r] = qt; vs[r] = qs; if (is_nan_f(zt) || is_nan_f(qt) || (!is_finite_f(qt) && qt > 0.0) || is_nan_f(zs) || is_nan_f(qs) || (!is_finite_f(qs) && qs > 0.0)) {{ bad = true; }} if (is_finite_f(qt)) {{ if (!live_t || qt > mt) {{ mt = qt; }} live_t = true; }} if (is_finite_f(qs)) {{ if (!live_s || qs > ms) {{ ms = qs; }} live_s = true; }} }}
+  {on_bad_1} var st = 0.0; var ss = 0.0;
+  for (var r = 0u; r < R; r++) {{ let dt = vt[r] - mt; let ds = vs[r] - ms; let e_t = select(0.0, fexp(dt), is_finite_f(vt[r]) && is_finite_f(dt) && dt > -104.0); let e_s = select(0.0, fexp(ds), is_finite_f(vs[r]) && is_finite_f(ds) && ds > -104.0); et[r] = e_t;{store_es} st = st + e_t; ss = ss + e_s; }}
+  {on_bad_2}\n"
     )
 }
 
@@ -155,7 +140,7 @@ fn gen_golsd(spec: &Spec, backward: bool) -> String {
     s.push_str(WGSL_MAIN_64);
     if backward {
         s.push_str(&slot_decode_head(
-            "    let tid = linear_id(wid, nwg, lid, 64u); if (tid >= pu(0u)) { return; }\n    let s = tid >> 2u; let side = tid & 3u;\n",
+            "  let tid = linear_id(wid, nwg, lid, 64u); if (tid >= pu(0u)) { return; } let s = tid >> 2u; let side = tid & 3u;\n",
             "",
             "",
         ));
@@ -163,46 +148,33 @@ fn gen_golsd(spec: &Spec, backward: bool) -> String {
             "let qn = EOUT(qnan_f()); for (var r = 0u; r < R; r++) { D_EARLY[base + r * na] = qn; } return;";
         let _ = write!(
             s,
-            "    let base = (b * 4u + side) * R * na + a;\n\
-             \x20   let tss = STATS[7u];\n\
-             \x20   if ({BAD_STATS_EXPR} || is_nan_f(w)) {{ {write_nan} }}\n\
-             \x20   let inv_t = pf(3u); var bad = false;\n\
-             \x20   var vt: array<f32, R>; var vs: array<f32, R>; var et: array<f32, R>; var es: array<f32, R>;\n\
-             {}\
-             \x20   let inv_st = 1.0 / st; let inv_ss = 1.0 / ss; let scale = GRAD[0u] * (pf(4u) / tss) * w;\n\
-             \x20   for (var r = 0u; r < R; r++) {{ D_EARLY[base + r * na] = EOUT(scale * (es[r] * inv_ss - et[r] * inv_st)); }}\n}}\n",
+            "  let base = (b * 4u + side) * R * na + a; let tss = STATS[7u]; if ({BAD_STATS_EXPR} || is_nan_f(w)) {{ {write_nan} }}
+  let inv_t = pf(3u); var bad = false; var vt: array<f32, R>; var vs: array<f32, R>; var et: array<f32, R>; var es: array<f32, R>;
+{}  let inv_st = 1.0 / st; let inv_ss = 1.0 / ss; let scale = GRAD[0u] * (pf(4u) / tss) * w;
+  for (var r = 0u; r < R; r++) {{ D_EARLY[base + r * na] = EOUT(scale * (es[r] * inv_ss - et[r] * inv_st)); }}\n}}\n",
             golsd_side_softmax(
-                "    ",
                 "base + r * na",
                 true,
                 &format!("if (!live_t || !live_s || bad) {{ {write_nan} }}"),
-                &format!(
-                    "if (!is_finite_f(st) || !(st > 0.0) || !is_finite_f(ss) || !(ss > 0.0)) {{ {write_nan} }}"
-                ),
+                &format!("if (!is_finite_f(st) || !(st > 0.0) || !is_finite_f(ss) || !(ss > 0.0)) {{ {write_nan} }}"),
             ),
         );
     } else {
         s.push_str(&slot_decode_head(
-            "    let s = linear_id(wid, nwg, lid, 64u); if (s >= pu(0u)) { return; }\n",
+            "  let s = linear_id(wid, nwg, lid, 64u); if (s >= pu(0u)) { return; }\n",
             "TERMS[s] = 0.0; ",
             "TERMS[s] = qnan_f(); ",
         ));
         let _ = write!(
             s,
-            "    if (is_nan_f(w)) {{ TERMS[s] = qnan_f(); return; }}\n\
-             \x20   let inv_t = pf(3u); let base = b * 4u * R * na + a;\n\
-             \x20   var kl = 0.0; var bad = false;\n\
-             \x20   var vt: array<f32, R>; var vs: array<f32, R>; var et: array<f32, R>;\n\
-             \x20   for (var side = 0u; side < 4u; side++) {{\n\
-             \x20       let sb = side * R;\n\
-             {}\
-             \x20       let lt = log_ge1(st); let ls = log_ge1(ss); let inv_st = 1.0 / st;\n\
-             \x20       for (var r = 0u; r < R; r++) {{ let pt = et[r] * inv_st; if (pt > 0.0) {{\n\
-             \x20           kl = kl + select(pt * (((vt[r] - mt) - lt) - ((vs[r] - ms) - ls)), inf_f(), !is_finite_f(vs[r]));\n\
-             \x20       }} }}\n    }}\n\
-             \x20   TERMS[s] = select(w * kl, qnan_f(), bad);\n}}\n",
+            "  if (is_nan_f(w)) {{ TERMS[s] = qnan_f(); return; }} let inv_t = pf(3u); let base = b * 4u * R * na + a;
+  var kl = 0.0; var bad = false; var vt: array<f32, R>; var vs: array<f32, R>; var et: array<f32, R>;
+  for (var side = 0u; side < 4u; side++) {{ let sb = side * R;
+{}    let lt = log_ge1(st); let ls = log_ge1(ss); let inv_st = 1.0 / st;
+    for (var r = 0u; r < R; r++) {{ let pt = et[r] * inv_st; if (pt > 0.0) {{ kl = kl + select(pt * (((vt[r] - mt) - lt) - ((vs[r] - ms) - ls)), inf_f(), !is_finite_f(vs[r])); }} }}
+  }}
+  TERMS[s] = select(w * kl, qnan_f(), bad);\n}}\n",
             golsd_side_softmax(
-                "        ",
                 "base + (sb + r) * na",
                 false,
                 "if (!live_t || !live_s) { bad = true; continue; }",

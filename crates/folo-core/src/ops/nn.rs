@@ -167,41 +167,31 @@ impl Tensor {
                     let gb = y_req.then(|| Tensor::zeros_with(&y_shape, in_dt, dev)).transpose()?;
                     return Ok(grads![ga, gb]);
                 }
-                if in_dt == DType::F16 && !crate::backend::computes_f16(dev) {
-                    let g32 = cast_dtype(g.clone(), DType::F32)?;
-                    let ga = sy
-                        .as_ref()
-                        .map(|y| {
-                            let y32 = y.to_dtype(DType::F32)?;
-                            g32.matmul_scaled_as(&y32.t()?, alpha, DType::F32)?
-                                .sum_to(&x_shape)?
-                                .to_dtype(DType::F16)
-                        })
-                        .transpose()?;
-                    let gb = sx
-                        .as_ref()
-                        .map(|x| {
-                            let x32 = x.to_dtype(DType::F32)?;
-                            matmul_rhs_grad(&x32, &g32, &y_shape, y_rank, k, n, alpha, DType::F32)?
-                                .to_dtype(DType::F16)
-                        })
-                        .transpose()?;
-                    return Ok(grads![ga, gb]);
-                }
-                let (g_in, bwd_alpha) = if g.dtype() == in_dt {
-                    (g.clone(), alpha)
-                } else if g.dtype() == DType::F32 && in_dt == DType::F16 && alpha != 1.0 {
-                    (g.mul_scalar(alpha)?.to_dtype(in_dt)?, 1.0)
-                } else {
-                    (g.to_dtype(in_dt)?, alpha)
-                };
+                let (g_in, bwd_alpha, work_dt, cast_out) =
+                    if in_dt == DType::F16 && !crate::backend::computes_f16(dev) {
+                        (cast_dtype(g.clone(), DType::F32)?, alpha, DType::F32, true)
+                    } else if g.dtype() == in_dt {
+                        (g.clone(), alpha, in_dt, false)
+                    } else if g.dtype() == DType::F32 && in_dt == DType::F16 && alpha != 1.0 {
+                        (g.mul_scalar(alpha)?.to_dtype(in_dt)?, 1.0, in_dt, false)
+                    } else {
+                        (g.to_dtype(in_dt)?, alpha, in_dt, false)
+                    };
                 let ga = sy
                     .as_ref()
-                    .map(|y| g_in.matmul_scaled_as(&y.t()?, bwd_alpha, in_dt)?.sum_to(&x_shape))
+                    .map(|y| {
+                        let y = cast_dtype(y.clone(), work_dt)?;
+                        let r = g_in.matmul_scaled_as(&y.t()?, bwd_alpha, work_dt)?.sum_to(&x_shape)?;
+                        if cast_out { r.to_dtype(in_dt) } else { Ok(r) }
+                    })
                     .transpose()?;
                 let gb = sx
                     .as_ref()
-                    .map(|x| matmul_rhs_grad(x, &g_in, &y_shape, y_rank, k, n, bwd_alpha, in_dt))
+                    .map(|x| {
+                        let x = cast_dtype(x.clone(), work_dt)?;
+                        let r = matmul_rhs_grad(&x, &g_in, &y_shape, y_rank, k, n, bwd_alpha, work_dt)?;
+                        if cast_out { r.to_dtype(in_dt) } else { Ok(r) }
+                    })
                     .transpose()?;
                 Ok(grads![ga, gb])
             }

@@ -71,16 +71,18 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
     let mut s = String::with_capacity(6144);
     s.push_str(&vec4_x_prelude(x_f16));
     s.push_str(WGSL_FLASH_HELPERS);
-    let do_off = bnhd_off(out_bnhd, "q_row", "d4");
-    let max_k = if causal { format!("min(n_kv, past + min(q0 + {br}u, n_q))") } else { "n_kv".into() };
-    let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
-    let km_load = if has_key_mask { "key_valid(KEY_MASK[mask_base + g])" } else { "" };
-    let km_kcol = if has_key_mask { " && key_valid(KEY_MASK[mask_base + k_col])" } else { "" };
+    let (do_off, max_k, causal_cond, km_load, km_kcol) = (
+        bnhd_off(out_bnhd, "q_row", "d4"),
+        if causal { format!("min(n_kv, past + min(q0 + {br}u, n_q))") } else { "n_kv".into() },
+        if causal { " && (k_col <= past + q_row)" } else { "" },
+        if has_key_mask { "key_valid(KEY_MASK[mask_base + g])" } else { "" },
+        if has_key_mask { " && key_valid(KEY_MASK[mask_base + k_col])" } else { "" },
+    );
     s.push_str(&emit_binds(&bwd_reads("XV", has_key_mask), &[("DQ", "XV")]));
-    let dot_len = br * bc * TP;
     let _ = writeln!(
         s,
-        "var<workgroup> KVs: array<XV, {kv_len}>;\nvar<workgroup> sh_dot: array<f32, {dot_len}>;"
+        "var<workgroup> KVs: array<XV, {kv_len}>; var<workgroup> sh_dot: array<f32, {}>;",
+        br * bc * TP
     );
     emit_scalar_main_hdr(
         &mut s,
@@ -92,13 +94,10 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
         &format!(" let do_row = {do_off};"),
     );
     for u in 0..regs {
+        let off = u * TP;
         let _ = writeln!(
             s,
-            "  var q_{u} = vec4<f32>(0.0); var do_{u} = vec4<f32>(0.0); var dq_{u} = vec4<f32>(0.0);\n\
-             \x20 if (q_row < n_q && tp + {}u < d4) {{ q_{u} = XVL(Q[q_base + q_row * d4 + tp + {}u]); do_{u} = XVL(DO[do_row + tp + {}u]); }}",
-            u * TP,
-            u * TP,
-            u * TP
+            "  var q_{u} = vec4<f32>(0.0); var do_{u} = vec4<f32>(0.0); var dq_{u} = vec4<f32>(0.0); if (q_row < n_q && tp + {off}u < d4) {{ q_{u} = XVL(Q[q_base + q_row * d4 + tp + {off}u]); do_{u} = XVL(DO[do_row + tp + {off}u]); }}"
         );
     }
     let ld_load = if has_key_mask {
@@ -108,49 +107,34 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
     };
     let _ = writeln!(
         s,
-        "  var l_i = neg_inf_f(); var d_i = 0.0;\n\
-         \x20 if (q_row < n_q) {{ {ld_load} }}\n\
-         \x20 let row_ok = (q_row < n_q) && lse_valid(l_i);\n\
-         \x20 let max_k = {max_k};\n\
-         \x20 for (var k0 = 0u; k0 < max_k; k0 += {bc}u) {{"
+        "  var l_i = neg_inf_f(); var d_i = 0.0; if (q_row < n_q) {{ {ld_load} }} let row_ok = (q_row < n_q) && lse_valid(l_i); let max_k = {max_k};\n  for (var k0 = 0u; k0 < max_k; k0 += {bc}u) {{"
     );
 
     let tile = ScalarTile { size: (kv_len, threads, sh_d), rows: ("k0", "n_kv"), visible: km_load };
-    let (k_src, v_src) = ("K[kv_base + g * d4 + d]", "V[kv_base + g * d4 + d]");
-    emit_scalar_tile_load(&mut s, tile, &[("KVs", v_src)], "");
+    emit_scalar_tile_load(&mut s, tile, &[("KVs", "V[kv_base + g * d4 + d]")], "");
     emit_scalar_sh_dot(&mut s, bc, sh_d, regs, "do", "KVs");
     let _ = writeln!(
         s,
-        "    var dp_reg: array<f32, {bc}>;\n\
-         \x20   for (var c = 0u; c < {bc}u; c += 1u) {{ let db = (r * {bc}u + c) * {TP}u; dp_reg[c] = {SH_DOT4}; }}\n\
-         \x20   workgroupBarrier();"
+        "    var dp_reg: array<f32, {bc}>; for (var c = 0u; c < {bc}u; c += 1u) {{ let db = (r * {bc}u + c) * {TP}u; dp_reg[c] = {SH_DOT4}; }} workgroupBarrier();"
     );
-    emit_scalar_tile_load(&mut s, tile, &[("KVs", k_src)], "");
+    emit_scalar_tile_load(&mut s, tile, &[("KVs", "K[kv_base + g * d4 + d]")], "");
     emit_scalar_sh_dot(&mut s, bc, sh_d, regs, "q", "KVs");
     let _ = writeln!(
         s,
-        "    for (var c = 0u; c < {bc}u; c += 1u) {{\n\
-         \x20     let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond}{km_kcol};\n\
-         \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = logit({SH_DOT4}, scale);\n\
-         \x20     let p = select(0.0, exp(s_v - l_i), ok);\n\
-         \x20     let ds = select(0.0, p * (dp_reg[c] - d_i) * scale, ok); let kb = c * {sh_d}u + tp;\n\
-         \x20     if (ok) {{"
+        "    for (var c = 0u; c < {bc}u; c += 1u) {{\n      let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond}{km_kcol}; let db = (r * {bc}u + c) * {TP}u;\n      let p = select(0.0, exp(logit({SH_DOT4}, scale) - l_i), ok); let ds = select(0.0, p * (dp_reg[c] - d_i) * scale, ok); let kb = c * {sh_d}u + tp;\n      if (ok) {{"
     );
     for u in 0..regs {
         let _ = writeln!(s, "        dq_{u} += ds * XVL(KVs[kb + {}u]);", u * TP);
     }
-    let _ = writeln!(s, "      }}\n    }}\n    workgroupBarrier();\n  }}");
-
-    let _ = writeln!(s, "  if (q_row < n_q) {{");
+    let _ = writeln!(s, "      }}\n    }}\n    workgroupBarrier();\n  }}\n  if (q_row < n_q) {{");
     for u in 0..regs {
+        let off = u * TP;
         let _ = writeln!(
             s,
-            "    if (tp + {}u < d4) {{ DQ[q_base + q_row * d4 + tp + {}u] = XVOUT(dq_{u}); }}",
-            u * TP,
-            u * TP
+            "    if (tp + {off}u < d4) {{ DQ[q_base + q_row * d4 + tp + {off}u] = XVOUT(dq_{u}); }}"
         );
     }
-    let _ = writeln!(s, "  }}\n}}");
+    s.push_str("  }\n}\n");
     s
 }
 
@@ -172,27 +156,20 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
     s.push_str(&emit_binds(&bwd_reads("XV", has_key_mask), &[("DK", "XV"), ("DV", "XV")]));
     let _ = writeln!(
         s,
-        "var<workgroup> Qs: array<XV, {q_len}>;\n\
-         var<workgroup> dOs: array<XV, {q_len}>;\n\
-         var<workgroup> Ls: array<f32, {bq}>;\n\
-         var<workgroup> Ds: array<f32, {bq}>;"
+        "var<workgroup> Qs: array<XV, {q_len}>; var<workgroup> dOs: array<XV, {q_len}>; var<workgroup> Ls: array<f32, {bq}>; var<workgroup> Ds: array<f32, {bq}>; var<workgroup> sh_dot: array<f32, {}>;",
+        br * bq * TP
     );
-    let _ = writeln!(s, "var<workgroup> sh_dot: array<f32, {}>;", br * bq * TP);
     emit_scalar_main_hdr(&mut s, threads, br, has_key_mask, "k0", "k_row", "");
-    let k_ok_decl = if has_key_mask {
-        "  let k_ok = (k_row < n_kv) && key_valid(KEY_MASK[mask_base + k_row]);"
+    s.push_str(if has_key_mask {
+        "  let k_ok = (k_row < n_kv) && key_valid(KEY_MASK[mask_base + k_row]);\n"
     } else {
-        "  let k_ok = k_row < n_kv;"
-    };
-    let _ = writeln!(s, "{k_ok_decl}");
+        "  let k_ok = k_row < n_kv;\n"
+    });
     for u in 0..regs {
+        let off = u * TP;
         let _ = writeln!(
             s,
-            "  var k_{u} = vec4<f32>(0.0); var v_{u} = vec4<f32>(0.0);\n\
-             \x20 var dk_{u} = vec4<f32>(0.0); var dv_{u} = vec4<f32>(0.0);\n\
-             \x20 if (k_ok && tp + {}u < d4) {{ let off = kv_base + k_row * d4 + tp + {}u; k_{u} = XVL(K[off]); v_{u} = XVL(V[off]); }}",
-            u * TP,
-            u * TP
+            "  var k_{u} = vec4<f32>(0.0); var v_{u} = vec4<f32>(0.0); var dk_{u} = vec4<f32>(0.0); var dv_{u} = vec4<f32>(0.0); if (k_ok && tp + {off}u < d4) {{ let off = kv_base + k_row * d4 + tp + {off}u; k_{u} = XVL(K[off]); v_{u} = XVL(V[off]); }}"
         );
     }
     let _ = writeln!(s, "  let q0_start = {q0_start};\n  for (var q0 = q0_start; q0 < n_q; q0 += {bq}u) {{");
@@ -209,52 +186,43 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
     emit_scalar_sh_dot(&mut s, bq, sh_d, regs, "k", "Qs");
     let _ = writeln!(
         s,
-        "    var p_reg: array<f32, {bq}>;\n\
-         \x20   for (var c = 0u; c < {bq}u; c += 1u) {{\n\
-         \x20     {ok_hdr} let db = (r * {bq}u + c) * {TP}u; let s_v = logit({SH_DOT4}, scale);\n\
-         \x20     p_reg[c] = select(0.0, exp(s_v - l_q), ok);\n    }}"
+        "    var p_reg: array<f32, {bq}>; for (var c = 0u; c < {bq}u; c += 1u) {{ {ok_hdr} let db = (r * {bq}u + c) * {TP}u; p_reg[c] = select(0.0, exp(logit({SH_DOT4}, scale) - l_q), ok); }}"
     );
     if need_dv {
         let _ = writeln!(
             s,
-            "    for (var c = 0u; c < {bq}u; c += 1u) {{\n\
-             \x20     {ok_hdr}\n\
-             \x20     if (ok) {{ let p = p_reg[c]; let qb = c * {sh_d}u + tp;"
+            "    for (var c = 0u; c < {bq}u; c += 1u) {{ {ok_hdr} if (ok) {{ let p = p_reg[c]; let qb = c * {sh_d}u + tp;"
         );
         for u in 0..regs {
-            let _ = writeln!(s, "        dv_{u} += p * XVL(dOs[qb + {}u]);", u * TP);
+            let _ = writeln!(s, "      dv_{u} += p * XVL(dOs[qb + {}u]);", u * TP);
         }
-        let _ = writeln!(s, "      }}\n    }}");
+        s.push_str("    } }\n");
     }
     if need_dk {
-        let _ = writeln!(s, "    workgroupBarrier();");
+        s.push_str("    workgroupBarrier();\n");
         emit_scalar_sh_dot(&mut s, bq, sh_d, regs, "v", "dOs");
         let _ = writeln!(
             s,
-            "    for (var c = 0u; c < {bq}u; c += 1u) {{\n\
-             \x20     {ok_hdr} let db = (r * {bq}u + c) * {TP}u; let dp = {SH_DOT4};\n\
-             \x20     let ds = select(0.0, p_reg[c] * (dp - Ds[c]) * scale, ok); let qb = c * {sh_d}u + tp;\n\
-             \x20     if (ok) {{"
+            "    for (var c = 0u; c < {bq}u; c += 1u) {{ {ok_hdr} let db = (r * {bq}u + c) * {TP}u; let ds = select(0.0, p_reg[c] * ({SH_DOT4} - Ds[c]) * scale, ok); let qb = c * {sh_d}u + tp; if (ok) {{"
         );
         for u in 0..regs {
-            let _ = writeln!(s, "        dk_{u} += ds * XVL(Qs[qb + {}u]);", u * TP);
+            let _ = writeln!(s, "      dk_{u} += ds * XVL(Qs[qb + {}u]);", u * TP);
         }
-        let _ = writeln!(s, "      }}\n    }}");
+        s.push_str("    } }\n");
     }
-    let _ = writeln!(s, "    workgroupBarrier();\n  }}");
-
-    let _ = writeln!(s, "  if (k_row < n_kv) {{");
+    s.push_str("    workgroupBarrier();\n  }\n  if (k_row < n_kv) {\n");
     for u in 0..regs {
-        let _ = writeln!(s, "    if (tp + {}u < d4) {{", u * TP);
+        let off = u * TP;
+        let _ = write!(s, "    if (tp + {off}u < d4) {{");
         if need_dk {
-            let _ = writeln!(s, "      DK[kv_base + k_row * d4 + tp + {}u] = XVOUT(dk_{u});", u * TP);
+            let _ = write!(s, " DK[kv_base + k_row * d4 + tp + {off}u] = XVOUT(dk_{u});");
         }
         if need_dv {
-            let _ = writeln!(s, "      DV[kv_base + k_row * d4 + tp + {}u] = XVOUT(dv_{u});", u * TP);
+            let _ = write!(s, " DV[kv_base + k_row * d4 + tp + {off}u] = XVOUT(dv_{u});");
         }
-        let _ = writeln!(s, "    }}");
+        s.push_str(" }\n");
     }
-    let _ = writeln!(s, "  }}\n}}");
+    s.push_str("  }\n}\n");
     s
 }
 

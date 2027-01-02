@@ -29,6 +29,20 @@ thread_local! {
     static DW_PAD_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
+fn with_dw_pad(len: usize, f: impl FnOnce(&mut Vec<f32>)) {
+    let run = |pad: &mut Vec<f32>| {
+        if len > 0 {
+            pad.clear();
+            pad.resize(len, 0.0);
+        }
+        f(pad);
+    };
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    super::with_tls_scratch(&DW_PAD_TLS, DW_TLS_CAP, run);
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+    run(&mut Vec::new());
+}
+
 /// Overflow-safe vertical input row `oy * sh + ky * dh - ph`, or `None` if outside `0..h`.
 #[inline(always)]
 pub(in super::super) fn dw_iy(
@@ -180,14 +194,13 @@ pub(in super::super) fn depthwise_forward(
     let total = g.n * g.o;
     let work = total.saturating_mul(ohw).saturating_mul(khw);
     let per_task = planes_per_task(total, ohw);
+    #[cfg(target_arch = "x86_64")]
+    let pad_len = bands.as_ref().map_or(0, |b| b.len);
+    #[cfg(not(target_arch = "x86_64"))]
+    let pad_len = 0;
     run_dw_tasks(out, ohw, total, work, per_task, &|t, ops| {
-        let run_planes = |ops: &mut [f32], pad: &mut Vec<f32>| {
+        with_dw_pad(pad_len, |pad| {
             let _ = &pad;
-            #[cfg(target_arch = "x86_64")]
-            if let Some(bands) = &bands {
-                pad.clear();
-                pad.resize(bands.len, 0.0);
-            }
             for (p, op) in ops.chunks_mut(ohw).enumerate() {
                 let (img, oc) = ((t * per_task + p) / g.o, (t * per_task + p) % g.o);
                 let (xp, wk) = (input_plane(x, img, oc / mult, hw), &wt[oc * khw..(oc + 1) * khw]);
@@ -220,11 +233,7 @@ pub(in super::super) fn depthwise_forward(
                     e.apply(oc, op);
                 }
             }
-        };
-        #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-        super::with_tls_scratch(&DW_PAD_TLS, DW_TLS_CAP, |pad| run_planes(ops, pad));
-        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
-        run_planes(ops, &mut Vec::new());
+        });
     });
 }
 
@@ -251,15 +260,13 @@ pub(in super::super) fn depthwise_forward_scalar(
 }
 
 #[inline(always)]
-fn has_avx2() -> bool {
+fn dw_has_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::is_x86_feature_detected!("avx2")
+        crate::cpu::has_avx2()
     }
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    false
 }
 
 #[inline(always)]
@@ -366,19 +373,18 @@ pub(in super::super) fn depthwise_backward_input(gy: &[f32], wt: &[f32], gx: &mu
     }
     let mult = g.o / g.c;
     let ([sh, sw], [ph, _], [dh, _]) = (g.p.stride, g.p.padding, g.p.dilation);
-    let (kx_cols, avx2, total) = (precompute_kx_cols(g), has_avx2(), g.n * g.c);
+    let (kx_cols, avx2, total) = (precompute_kx_cols(g), dw_has_avx2(), g.n * g.c);
     let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
     let per_task = planes_per_task(total, hw);
     #[cfg(target_arch = "x86_64")]
     let grad = crate::cpu::has_avx2_fma().then(|| taps::InputGrad::new(g)).flatten();
+    #[cfg(target_arch = "x86_64")]
+    let pad_len = grad.as_ref().map_or(0, |gr| gr.len);
+    #[cfg(not(target_arch = "x86_64"))]
+    let pad_len = 0;
     run_dw_tasks(gx, hw, total, work, per_task, &|t, gxps| {
-        let run = |gxps: &mut [f32], pad: &mut Vec<f32>| {
+        with_dw_pad(pad_len, |pad| {
             let _ = &pad;
-            #[cfg(target_arch = "x86_64")]
-            if let Some(grad) = &grad {
-                pad.clear();
-                pad.resize(grad.len, 0.0);
-            }
             for (p, gxp) in gxps.chunks_mut(hw).enumerate() {
                 let (img, ic) = ((t * per_task + p) / g.c, (t * per_task + p) % g.c);
                 let gy = &gy[(img * g.o + ic * mult) * ohw..][..mult * ohw];
@@ -407,11 +413,7 @@ pub(in super::super) fn depthwise_backward_input(gy: &[f32], wt: &[f32], gx: &mu
                     }
                 }
             }
-        };
-        #[cfg(target_arch = "x86_64")]
-        super::with_tls_scratch(&DW_PAD_TLS, DW_TLS_CAP, |pad| run(gxps, pad));
-        #[cfg(not(target_arch = "x86_64"))]
-        run(gxps, &mut Vec::new());
+        });
     });
 }
 
@@ -430,7 +432,7 @@ impl<'a> PlaneWgrad<'a> {
         PlaneWgrad {
             g,
             kx_cols: precompute_kx_cols(g),
-            avx2: has_avx2(),
+            avx2: dw_has_avx2(),
             #[cfg(target_arch = "x86_64")]
             k3_avx2: crate::cpu::has_avx2_fma()
                 && (g.kh, g.kw) == (3, 3)
@@ -474,14 +476,13 @@ pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mu
     let per_task = planes_per_task(g.o, g.n * ohw);
     #[cfg(target_arch = "x86_64")]
     let bands = crate::cpu::has_avx2_fma().then(|| taps::Bands::new(g)).flatten();
+    #[cfg(target_arch = "x86_64")]
+    let pad_len = bands.as_ref().map_or(0, |b| b.len);
+    #[cfg(not(target_arch = "x86_64"))]
+    let pad_len = 0;
     run_dw_tasks(gw, khw, g.o, work, per_task, &|t, gks| {
-        let run = |gks: &mut [f32], pad: &mut Vec<f32>| {
+        with_dw_pad(pad_len, |pad| {
             let _ = &pad;
-            #[cfg(target_arch = "x86_64")]
-            if let Some(bands) = &bands {
-                pad.clear();
-                pad.resize(bands.len, 0.0);
-            }
             for (p, gk) in gks.chunks_mut(khw).enumerate() {
                 let oc = t * per_task + p;
                 let images = (0..g.n).map(|img| {
@@ -499,11 +500,7 @@ pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mu
                 gk.fill(0.0);
                 images.for_each(|(xp, gp)| plane.add(xp, gp, gk));
             }
-        };
-        #[cfg(target_arch = "x86_64")]
-        super::with_tls_scratch(&DW_PAD_TLS, DW_TLS_CAP, |pad| run(gks, pad));
-        #[cfg(not(target_arch = "x86_64"))]
-        run(gks, &mut Vec::new());
+        });
     });
 }
 

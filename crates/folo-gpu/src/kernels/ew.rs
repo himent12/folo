@@ -156,17 +156,12 @@ const HELPERS: &[(u16, &str)] = &[
 pub(crate) fn wgsl_pow1(nan_p: u32, inf_p: u32) -> String {
     format!(
         "fn pow1(x: f32, y: f32) -> f32 {{\n\
-         \x20 let bx = bitcast<u32>(x); let ax = bx & 0x7fffffffu; let ay = bitcast<u32>(y) & 0x7fffffffu;\n\
-         \x20 let nan = pf({nan_p}u); let inf = pf({inf_p}u);\n\
-         \x20 if (ay == 0u || bx == 0x3f800000u) {{ return 1.0; }}\n\
-         \x20 if (ax > 0x7f800000u || ay > 0x7f800000u) {{ return nan; }}\n\
+         \x20 let bx = bitcast<u32>(x); let ax = bx & 0x7fffffffu; let ay = bitcast<u32>(y) & 0x7fffffffu; let nan = pf({nan_p}u); let inf = pf({inf_p}u);\n\
+         \x20 if (ay == 0u || bx == 0x3f800000u) {{ return 1.0; }} if (ax > 0x7f800000u || ay > 0x7f800000u) {{ return nan; }}\n\
          \x20 if (ay == 0x7f800000u) {{ if (ax == 0x3f800000u) {{ return 1.0; }} return select(0.0, inf, (ax > 0x3f800000u) == (y > 0.0)); }}\n\
-         \x20 let yi = round(y); let is_int = yi == y;\n\
-         \x20 let negate = (bx >> 31u) == 1u && is_int && abs(yi - 2.0 * floor(yi * 0.5)) == 1.0;\n\
+         \x20 let yi = round(y); let is_int = yi == y; let negate = (bx >> 31u) == 1u && is_int && abs(yi - 2.0 * floor(yi * 0.5)) == 1.0;\n\
          \x20 if (ax == 0u || ax == 0x7f800000u) {{ let r = select(0.0, inf, (ax == 0u) == (y < 0.0)); return select(r, -r, negate); }}\n\
-         \x20 if ((bx >> 31u) == 1u && !is_int) {{ return nan; }}\n\
-         \x20 let r = exp2(y * log2(bitcast<f32>(ax))); return select(r, -r, negate);\n\
-         }}\n"
+         \x20 if ((bx >> 31u) == 1u && !is_int) {{ return nan; }} let r = exp2(y * log2(bitcast<f32>(ax))); return select(r, -r, negate);\n}}\n"
     )
 }
 
@@ -212,11 +207,7 @@ fn push_ew_op(s: &mut String, kind: u32, op: u32, vec: bool) {
             29 => (H_SGN, "return sgn(x);"),
             30 => (
                 H_ISNAN | H_TANH,
-                "let xc = clamp(x, V(-10.0), V(10.0));\n    \
-                 let u = V(0.7978845608028654) * (xc + V(0.044715) * xc * xc * xc);\n    \
-                 let raw = V(0.5) * xc * (V(1.0) + tanhv(u));\n    \
-                 let sat = select(V(0.0), x, x >= V(0.0));\n    \
-                 return select(select(raw, sat, abs(x) >= V(10.0)), x, isnanv(x));",
+                "let xc = clamp(x, V(-10.0), V(10.0)); let u = V(0.7978845608028654) * (xc + V(0.044715) * xc * xc * xc); let raw = V(0.5) * xc * (V(1.0) + tanhv(u)); return select(select(raw, select(V(0.0), x, x >= V(0.0)), abs(x) >= V(10.0)), x, isnanv(x));",
             ),
             _ => (H_SGN, "return sgn(x);"),
         },
@@ -252,18 +243,7 @@ fn push_ew_op(s: &mut String, kind: u32, op: u32, vec: bool) {
             25 => (0, "return select(V(0.0), g, x <= V(a));"),
             30 => (
                 H_ISNAN | H_TANH,
-                "let xc = clamp(x, V(-10.0), V(10.0));\n    \
-                 let x2 = xc * xc;\n    \
-                 let u = V(0.7978845608028654) * (xc + V(0.044715) * x2 * xc);\n    \
-                 let t = tanhv(u);\n    \
-                 let e = exp(max(V(-2.0) * abs(u), V(-104.0)));\n    \
-                 let r = V(1.0) / (V(1.0) + e);\n    \
-                 let sech2 = min(V(4.0) * e * r * r, V(1.0));\n    \
-                 let du = V(0.7978845608028654) * (V(1.0) + V(0.134145) * x2);\n    \
-                 let raw = V(0.5) * (V(1.0) + t + xc * sech2 * du);\n    \
-                 let sat = select(V(0.0), V(1.0), x >= V(0.0));\n    \
-                 let d = select(select(raw, sat, abs(x) >= V(10.0)), x, isnanv(x));\n    \
-                 return g * d;",
+                "let xc = clamp(x, V(-10.0), V(10.0)); let x2 = xc * xc; let u = V(0.7978845608028654) * (xc + V(0.044715) * x2 * xc); let t = tanhv(u); let e = exp(max(V(-2.0) * abs(u), V(-104.0))); let r = V(1.0) / (V(1.0) + e); let sech2 = min(V(4.0) * e * r * r, V(1.0)); let du = V(0.7978845608028654) * (V(1.0) + V(0.134145) * x2); let raw = V(0.5) * (V(1.0) + t + xc * sech2 * du); return g * select(select(raw, select(V(0.0), V(1.0), x >= V(0.0)), abs(x) >= V(10.0)), x, isnanv(x));",
             ),
             _ => (0, "return V(0.0);"),
         },

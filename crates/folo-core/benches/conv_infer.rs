@@ -103,7 +103,7 @@ fn main() {
 }
 
 fn run() {
-    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let filter = common::filter_arg();
     if filter.as_deref() == Some("flow") {
         return flow().unwrap();
     }

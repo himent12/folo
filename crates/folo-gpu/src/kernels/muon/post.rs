@@ -50,27 +50,22 @@ pub(super) fn many_spec(name: &'static str, j: usize) -> (Vec<Access>, fn(&Spec)
 
 fn gen_normuon_rowsq(_: &Spec) -> String {
     format!(
-        "{}var<workgroup> red: array<f32, 256>; var<workgroup> wg_info: array<u32, 2>;\n\
-         {WGSL_MAIN_1D}\
-         \x20 let w = wid.y * nwg.x + wid.x; if (w >= pu(1u)) {{ return; }}\n\
-         \x20 let count = pu(0u);\n\
-         \x20 if (lid == 0u) {{ var lo = 0u; var hi = count; loop {{ if (lo + 1u >= hi) {{ break; }} let mid = (lo + hi) / 2u; if (TBL[count * 12u + mid] <= w) {{ lo = mid; }} else {{ hi = mid; }} }} wg_info = array<u32, 2>(lo, TBL[lo * {STRIDE}u + 2u]); }}\n\
-         \x20 let m_u = workgroupUniformLoad(&wg_info); let i = m_u[0]; let is_trans = m_u[1] != 0u;\n\
-         \x20 let q = i * {STRIDE}u; let r = TBL[q]; let c = TBL[q + 1u]; let off = TBL[q + 3u];\n\
-         \x20 let ld_c = (c + 3u) & 0xfffffffcu; let sc = bitcast<f32>(TBL[count * 8u + i]);\n\
-         \x20 let v_off = TBL[count * 11u + i]; let lw = w - TBL[count * 12u + i];\n\
-         \x20 if (!is_trans) {{\n\
-         \x20   let row_base = off + lw * ld_c; let c4 = c >> 2u; var acc = 0.0;\n\
-         \x20   for (var k = lid; k < c4; k += 256u) {{ let b = row_base + (k << 2u); var v0 = X[b]; var v1 = X[b + 1u]; var v2 = X[b + 2u]; var v3 = X[b + 3u]; if (sc != 1.0) {{ v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc; }} acc += (v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3); }}\n\
-         \x20   let tail = c4 << 2u; if (tail + lid < c) {{ var v = X[row_base + tail + lid]; if (sc != 1.0) {{ v *= sc; }} acc += v * v; }}\n\
-         \x20   red[lid] = acc;\n\
-         {}\
-         \x20   if (lid == 0u) {{ RSQ[v_off + lw] = red[0]; }}\n\
-         \x20 }} else {{\n\
-         \x20   let row = lw * 256u + lid;\n\
-         \x20   if (row < c) {{ var acc = 0.0; for (var col = 0u; col < r; col++) {{ var v = X[off + col * ld_c + row]; if (sc != 1.0) {{ v *= sc; }} acc += v * v; }} RSQ[v_off + row] = acc; }}\n\
-         \x20 }}\n\
-         }}\n",
+        "{}var<workgroup> red: array<f32, 256>; var<workgroup> wg_info: array<u32, 2>;
+{WGSL_MAIN_1D}  let w = wid.y * nwg.x + wid.x; if (w >= pu(1u)) {{ return; }} let count = pu(0u);
+  if (lid == 0u) {{ var lo = 0u; var hi = count; loop {{ if (lo + 1u >= hi) {{ break; }} let mid = (lo + hi) / 2u; if (TBL[count * 12u + mid] <= w) {{ lo = mid; }} else {{ hi = mid; }} }} wg_info = array<u32, 2>(lo, TBL[lo * {STRIDE}u + 2u]); }}
+  let m_u = workgroupUniformLoad(&wg_info); let i = m_u[0]; let is_trans = m_u[1] != 0u;
+  let q = i * {STRIDE}u; let r = TBL[q]; let c = TBL[q + 1u]; let off = TBL[q + 3u]; let ld_c = (c + 3u) & 0xfffffffcu;
+  let sc = bitcast<f32>(TBL[count * 8u + i]); let v_off = TBL[count * 11u + i]; let lw = w - TBL[count * 12u + i];
+  if (!is_trans) {{
+    let row_base = off + lw * ld_c; let c4 = c >> 2u; var acc = 0.0;
+    for (var k = lid; k < c4; k += 256u) {{ let b = row_base + (k << 2u); var v0 = X[b]; var v1 = X[b + 1u]; var v2 = X[b + 2u]; var v3 = X[b + 3u]; if (sc != 1.0) {{ v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc; }} acc += (v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3); }}
+    let tail = c4 << 2u; if (tail + lid < c) {{ var v = X[row_base + tail + lid]; if (sc != 1.0) {{ v *= sc; }} acc += v * v; }}
+    red[lid] = acc;\n{}    if (lid == 0u) {{ RSQ[v_off + lw] = red[0]; }}
+  }} else {{
+    let row = lw * 256u + lid;
+    if (row < c) {{ var acc = 0.0; for (var col = 0u; col < r; col++) {{ var v = X[off + col * ld_c + row]; if (sc != 1.0) {{ v *= sc; }} acc += v * v; }} RSQ[v_off + row] = acc; }}
+  }}
+}}\n",
         mbinds(&[("X", false, "f32"), ("RSQ", true, "f32"), ("TBL", false, "u32")]),
         wgsl_tree256_sum("red"),
     )
@@ -78,10 +73,9 @@ fn gen_normuon_rowsq(_: &Spec) -> String {
 
 fn red_frob_scale(eps: &str) -> String {
     format!(
-        "  red_a[lid] = acc_orig; red_b[lid] = acc_hat;\n\
-         \x20 workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) {{ if (lid < h) {{ red_a[lid] += red_a[lid + h]; red_b[lid] += red_b[lid + h]; }} workgroupBarrier(); }}\n\
-         \x20 if (lid == 0u) {{ red_a[0] = sqrt(red_a[0]) / (sqrt(red_b[0]) + {eps}); }}\n\
-         \x20 workgroupBarrier(); let frob_scale = red_a[0];\n"
+        "  red_a[lid] = acc_orig; red_b[lid] = acc_hat; workgroupBarrier();
+  for (var h = 128u; h > 0u; h >>= 1u) {{ if (lid < h) {{ red_a[lid] += red_a[lid + h]; red_b[lid] += red_b[lid + h]; }} workgroupBarrier(); }}
+  if (lid == 0u) {{ red_a[0] = sqrt(red_a[0]) / (sqrt(red_b[0]) + {eps}); }} workgroupBarrier(); let frob_scale = red_a[0];\n"
     )
 }
 

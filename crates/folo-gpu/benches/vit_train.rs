@@ -62,42 +62,36 @@ impl BenchVitBlock {
         }
     }
 
-    fn shallow_clone(&self) -> Self {
-        let lin = |l: &Linear| Linear { weight: l.weight.clone(), bias: l.bias.clone() };
+    fn map_clone(&self, map: impl Fn(&Tensor) -> Tensor, ls_map: impl Fn(&Tensor) -> Tensor) -> Self {
+        let lin = |l: &Linear| Linear { weight: map(&l.weight), bias: l.bias.as_ref().map(&map) };
         let ln = |n: &LayerNorm| {
-            LayerNorm::from_tensors(n.dim(), n.weight.clone(), n.bias.clone(), n.epsilon()).unwrap()
+            LayerNorm::from_tensors(
+                n.dim(),
+                n.weight.as_ref().map(&map),
+                n.bias.as_ref().map(&map),
+                n.epsilon(),
+            )
+            .unwrap()
         };
         Self {
             norm1: ln(&self.norm1),
             qkv: lin(&self.qkv),
             proj: lin(&self.proj),
-            ls1: self.ls1.clone(),
+            ls1: ls_map(&self.ls1),
             norm2: ln(&self.norm2),
             fc1: lin(&self.fc1),
             fc2: lin(&self.fc2),
-            ls2: self.ls2.clone(),
+            ls2: ls_map(&self.ls2),
             is_global: self.is_global,
         }
     }
 
+    fn shallow_clone(&self) -> Self {
+        self.map_clone(Tensor::clone, Tensor::clone)
+    }
+
     fn to_dtype_clone(&self, dt: DType) -> Self {
-        let c = |t: &Tensor| if t.dtype() == dt { t.detach() } else { t.detach().to_dtype(dt).unwrap() };
-        let lin = |l: &Linear| Linear { weight: c(&l.weight), bias: l.bias.as_ref().map(c) };
-        let ln = |n: &LayerNorm| {
-            LayerNorm::from_tensors(n.dim(), n.weight.as_ref().map(c), n.bias.as_ref().map(c), n.epsilon())
-                .unwrap()
-        };
-        Self {
-            norm1: ln(&self.norm1),
-            qkv: lin(&self.qkv),
-            proj: lin(&self.proj),
-            ls1: self.ls1.detach(),
-            norm2: ln(&self.norm2),
-            fc1: lin(&self.fc1),
-            fc2: lin(&self.fc2),
-            ls2: self.ls2.detach(),
-            is_global: self.is_global,
-        }
+        self.map_clone(|t| common::to_dt(t.detach(), dt), Tensor::detach)
     }
 
     fn forward_impl(&self, x: &Tensor, attn_dt: DType, fused: bool) -> Tensor {
@@ -114,7 +108,6 @@ impl BenchVitBlock {
         let align = |t: &Tensor, target: DType| -> Tensor {
             if t.dtype() != target && !active_ac { t.to_dtype(target).unwrap() } else { t.clone() }
         };
-        let to_dt = |t: Tensor, dt: DType| if t.dtype() == dt { t } else { t.to_dtype(dt).unwrap() };
         let res_scale = |base: &Tensor, delta: &Tensor, ls: &Tensor| -> Tensor {
             with_autocast(false, || base.add(&delta.mul(&ls.reshape([1, 1, c]).unwrap()).unwrap()).unwrap())
         };
@@ -127,7 +120,7 @@ impl BenchVitBlock {
         } else {
             (self.qkv.forward(&qkv_in).unwrap(), None)
         };
-        let qkv = to_dt(qkv, attn_dt);
+        let qkv = common::to_dt(qkv, attn_dt);
 
         let win = (!self.is_global).then_some((GH, GW, WS, WS, NUM_REG));
         let attn = with_autocast(false, || {
@@ -166,7 +159,7 @@ impl BenchVitBlock {
             let (fc1_d, fc1_b) = common::linear_no_bias(&self.fc1, &fc1_in);
             try_bias_act(&fc1_d, Some(fc1_b), BiasAct::Gelu, attn_dt).unwrap().unwrap()
         } else {
-            to_dt(self.fc1.forward(&fc1_in).unwrap(), attn_dt).gelu().unwrap()
+            common::to_dt(self.fc1.forward(&fc1_in).unwrap(), attn_dt).gelu().unwrap()
         };
         if fused {
             let (fc2_d, fc2_b) = common::linear_no_bias(&self.fc2, &align(&h, self.fc2.weight.dtype()));
@@ -237,39 +230,14 @@ fn unfused_vit_attn(
     let Some((gh, gw, wh, ww, nr)) = win else { return run_fa(qkv, b, n) };
     let (nw_h, nw_w) = (gh / wh, gw / ww);
     let (nw, wt, c3) = (nw_h * nw_w, wh * ww, 3 * DIM);
-    let qr = qkv
-        .narrow(1, 0, nr)
-        .unwrap()
-        .unsqueeze(1)
-        .unwrap()
-        .repeat(&[1, nw, 1, 1])
-        .unwrap()
-        .reshape([b * nw, nr, c3])
-        .unwrap();
-    let qs = qkv
-        .narrow(1, nr, gh * gw)
-        .unwrap()
-        .reshape([b * nw_h, wh, nw_w, ww * c3])
-        .unwrap()
-        .transpose(1, 2)
-        .unwrap()
-        .contiguous()
-        .unwrap()
-        .reshape([b * nw, wt, c3])
-        .unwrap();
+    let qr = qkv.narrow(1, 0, nr).unwrap().unsqueeze(1).unwrap().repeat(&[1, nw, 1, 1]).unwrap();
+    let qr = qr.reshape([b * nw, nr, c3]).unwrap();
+    let qs = qkv.narrow(1, nr, gh * gw).unwrap().reshape([b * nw_h, wh, nw_w, ww * c3]).unwrap();
+    let qs = qs.transpose(1, 2).unwrap().contiguous().unwrap().reshape([b * nw, wt, c3]).unwrap();
     let ow = run_fa(&Tensor::cat(&[&qr, &qs], 1).unwrap(), b * nw, nr + wt);
     let or = ow.narrow(1, 0, nr).unwrap().reshape([b, nw, nr, DIM]).unwrap().mean(1, false).unwrap();
-    let os = ow
-        .narrow(1, nr, wt)
-        .unwrap()
-        .reshape([b * nw_h, nw_w, wh, ww * DIM])
-        .unwrap()
-        .transpose(1, 2)
-        .unwrap()
-        .contiguous()
-        .unwrap()
-        .reshape([b, gh * gw, DIM])
-        .unwrap();
+    let os = ow.narrow(1, nr, wt).unwrap().reshape([b * nw_h, nw_w, wh, ww * DIM]).unwrap();
+    let os = os.transpose(1, 2).unwrap().contiguous().unwrap().reshape([b, gh * gw, DIM]).unwrap();
     Tensor::cat(&[&or, &os], 1).unwrap()
 }
 
@@ -308,12 +276,7 @@ fn bench_qkv_bias(ctx: &GpuContext, dev: Device, rng: &mut Rng) {
 
 fn main() {
     let Some((dev, ctx)) = common::init_with_buffers("vit_train", 9) else { return };
-    println!(
-        "tensor_cores: {} ({}), shader_f16: {}",
-        ctx.tensor_cores(),
-        ctx.tensor_cores_status(),
-        ctx.caps().shader_f16
-    );
+    common::print_tc_caps(&ctx);
     let has_f16 = folo_core::backend::computes_f16(dev);
     let mut rng = Rng::seed(2026);
 
@@ -322,17 +285,7 @@ fn main() {
         println!(
             "\n=== 1. Standalone ViT Training Op Micro-Benchmarks (DINOv2-S reg4, B=16, 1604x384, F16 AMP fwd+bwd) ==="
         );
-        println!(
-            "{:<44} {:>8} {:>8} {:>8} {:>6} {:>11} {:>15} {:>8}",
-            "op (B=16, 1604x384)",
-            "unfus_ms",
-            "fused_ms",
-            "speedup",
-            "wins",
-            "dispatches",
-            "peak_vram",
-            "max_err"
-        );
+        common::print_train_pair_header(44, 15, "op (B=16, 1604x384)", ("unfus_ms", "fused_ms", "speedup"));
         let b = 16usize;
         let qkv_base = common::dev_randn(dev, &[b, TOTAL_N, 3 * DIM], 0.0, 0.3, DType::F16, &mut rng);
         let go_attn = common::dev_randn(dev, &[b, TOTAL_N, DIM], 0.0, 0.3, DType::F16, &mut rng);
@@ -372,14 +325,8 @@ fn main() {
             2,
             4,
             |fused| {
-                let (x, dl, db, ls, w, bi) = (
-                    x32.detach().requires_grad_(),
-                    dl16.detach().requires_grad_(),
-                    db32.detach().requires_grad_(),
-                    ls32.detach().requires_grad_(),
-                    w32.detach().requires_grad_(),
-                    b32.detach().requires_grad_(),
-                );
+                let [x, dl, db, ls, w, bi] =
+                    [&x32, &dl16, &db32, &ls32, &w32, &b32].map(|t| t.detach().requires_grad_());
                 let n2 = if fused {
                     try_norm_residual_affine(
                         &x,
@@ -414,12 +361,7 @@ fn main() {
             2,
             4,
             |fused| {
-                let (x, dl, db, ls) = (
-                    x32.detach().requires_grad_(),
-                    dl16.detach().requires_grad_(),
-                    db32.detach().requires_grad_(),
-                    ls32.detach().requires_grad_(),
-                );
+                let [x, dl, db, ls] = [&x32, &dl16, &db32, &ls32].map(|t| t.detach().requires_grad_());
                 let y = if fused {
                     try_gated_residual_add(&x, &dl, Some(&db), Some(&ls), DType::F32).unwrap().unwrap()
                 } else {
@@ -460,17 +402,7 @@ fn main() {
     println!(
         "\n=== 2. Full 12-Block DINOv2-S reg4 (dim=384, h=6, ws=10, 40x40+4=1604 tok) Fused vs Unfused ==="
     );
-    println!(
-        "{:<44} {:>8} {:>8} {:>8} {:>6} {:>11} {:>15} {:>8}",
-        "workload (12 blocks)",
-        "unfus_ms",
-        "fused_ms",
-        "speedup",
-        "wins",
-        "dispatches",
-        "peak_vram",
-        "max_err"
-    );
+    common::print_train_pair_header(44, 15, "workload (12 blocks)", ("unfus_ms", "fused_ms", "speedup"));
     let blocks: Vec<BenchVitBlock> =
         (0..DEPTH).map(|i| BenchVitBlock::new(dev, GLOBAL_LAYERS.contains(&i), &mut rng)).collect();
 

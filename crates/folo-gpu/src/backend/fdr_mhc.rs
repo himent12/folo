@@ -4,8 +4,11 @@
 use folo_core::{DType as CoreDType, Error, Result, Tensor, no_grad};
 
 use super::convert::{Core, elem, kdt};
-use super::storage::{alloc_opt_min4, detached_dense_tensor, require_dense_buf};
-use super::validate::{check_device_eq, ctx_ready, is_gpu_float, prep_bwd_grad, storage_bytes_fit};
+use super::storage::{alloc_opt_min4, detached_dense_tensor, require_dense_buf, wrap_opt};
+use super::validate::{
+    all_storage_fit, check_devices_eq, ctx_ready, is_gpu_float, prep_bwd_grad, storage_bytes_fit,
+    work_float_dt,
+};
 use super::vision::storage_fits;
 use super::{raw_storage_buf, tensor_from_buffer};
 use crate::context::GpuContext;
@@ -148,7 +151,7 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
 
     let has_f16 = ctx.caps().shader_f16;
     let work_in_dt = if track && !has_f16 { CoreDType::F32 } else { in_dt };
-    let kernel_out_dt = if out_dtype == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { out_dtype };
+    let kernel_out_dt = work_float_dt(has_f16, out_dtype);
     let (Some(_), Some(out_bytes)) =
         (storage_bytes_fit(&ctx, work_in_dt, in_elems), storage_bytes_fit(&ctx, kernel_out_dt, out_elems))
     else {
@@ -207,10 +210,9 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     if dev.is_cpu() {
         return Ok(None);
     }
-    check_device_eq(OP, dev, step_gamma.device())?;
-    check_device_eq(OP, dev, bias.device())?;
+    check_devices_eq(OP, dev, &[step_gamma.device(), bias.device()])?;
     let (h_dt, g_dt, b_dt) = (h.dtype(), step_gamma.dtype(), bias.dtype());
-    if [h_dt, g_dt, b_dt].iter().any(|&dt| !is_gpu_float(dt)) {
+    if ![h_dt, g_dt, b_dt].into_iter().all(is_gpu_float) {
         return Ok(None);
     }
     let Ok((b, c, hh, ww)) = h.dims4() else { return Ok(None) };
@@ -227,13 +229,10 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     else {
         return Ok(None);
     };
-    let (Some(h_bytes), Some(_), Some(_)) = (
-        storage_bytes_fit(&ctx, h_dt, total),
-        storage_bytes_fit(&ctx, g_dt, c),
-        storage_bytes_fit(&ctx, b_dt, c),
-    ) else {
+    let Some(h_bytes) = storage_bytes_fit(&ctx, h_dt, total) else { return Ok(None) };
+    if !all_storage_fit(&ctx, &[(g_dt, c), (b_dt, c)]) {
         return Ok(None);
-    };
+    }
     if track && total > 0 {
         let plane_u = if hw.is_multiple_of(4) { hw / 4 } else { hw };
         let Some(part_bytes) = b
@@ -302,9 +301,9 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
         )
         .core()?;
         Ok(vec![
-            dh_buf.map(|buf| tensor_from_buffer(dev, h_dt, [b, c, hh, ww], buf)).transpose()?,
-            dg_buf.map(|buf| tensor_from_buffer(dev, g_dt, [c], buf)).transpose()?,
-            db_buf.map(|buf| tensor_from_buffer(dev, b_dt, [c], buf)).transpose()?,
+            wrap_opt(dev, h_dt, [b, c, hh, ww], dh_buf)?,
+            wrap_opt(dev, g_dt, [c], dg_buf)?,
+            wrap_opt(dev, b_dt, [c], db_buf)?,
         ])
     })
     .map(Some)

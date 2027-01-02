@@ -44,6 +44,13 @@ fn compare_pair(
     );
 }
 
+fn print_hdr(col0: &str) {
+    println!(
+        "{col0:<44} {:<8} {:>9} {:>9} {:>8} {:>8} {:>8} {:>9}",
+        "dt", "unfus_us", "fused_us", "speedup", "wins", "disp", "max_err"
+    );
+}
+
 fn main() {
     let Some((dev, ctx)) = common::init_with_buffers("norm_residual", 8) else { return };
     let has_f16 = folo_core::backend::computes_f16(dev);
@@ -51,10 +58,7 @@ fn main() {
     let mut rng = Rng::seed(2026);
 
     println!("\n=== 1. Fused Gated-Residual + AdaLN (`norm_res_fwd`) vs Unfused DiT Composite ===");
-    println!(
-        "{:<44} {:<8} {:>9} {:>9} {:>8} {:>8} {:>8} {:>9}",
-        "shape (DiT / Transformer)", "dt", "unfus_us", "fused_us", "speedup", "wins", "disp", "max_err"
-    );
+    print_hdr("shape (DiT / Transformer)");
     let adaln_cases: &[(&str, usize, usize, usize, bool, bool, usize)] = &[
         ("DiT-N B=1 [1,256,256] +bias write_x", 1, 256, 256, true, true, 128),
         ("DiT-N B=1 [1,256,256] final write_x=0", 1, 256, 256, false, false, 128),
@@ -85,10 +89,7 @@ fn main() {
                 common::dt_label(dt),
                 repeats,
                 || {
-                    let d_eff = match db_opt {
-                        Some(b) => delta.add(b).unwrap(),
-                        None => delta.clone(),
-                    };
+                    let d_eff = db_opt.map_or_else(|| delta.clone(), |b| delta.add(b).unwrap());
                     let x1 = x.add(&gate.mul(&d_eff).unwrap()).unwrap();
                     x1.layer_norm_adaln(None, None, Some(&scale), Some(&shift), 1e-6).unwrap()
                 },
@@ -113,10 +114,7 @@ fn main() {
     }
 
     println!("\n=== 2. Fused Mixed-Precision Affine Residual + LayerNorm (`norm_res_fwd` AIFI / ViT) ===");
-    println!(
-        "{:<44} {:<8} {:>9} {:>9} {:>8} {:>8} {:>8} {:>9}",
-        "shape (AIFI / ViT)", "dt", "unfus_us", "fused_us", "speedup", "wins", "disp", "max_err"
-    );
+    print_hdr("shape (AIFI / ViT)");
     let affine_cases: &[(&str, usize, usize, usize, usize)] = &[
         ("AIFI 640p P5 [1,400,256]", 1, 400, 256, 96),
         ("ViT-T 640p [1,1600,192]", 1, 1600, 192, 64),
@@ -131,12 +129,7 @@ fn main() {
         let b32 = common::dev_randn(dev, &[d], 0.0, 0.1, DType::F32, &mut rng);
         let g3d = g32.reshape([1, 1, d]).unwrap();
         for &dt in dtypes {
-            let (di, dbi, wi, bi) = (
-                d32.to_dtype(dt).unwrap(),
-                db32.to_dtype(dt).unwrap(),
-                w32.to_dtype(dt).unwrap(),
-                b32.to_dtype(dt).unwrap(),
-            );
+            let [di, dbi, wi, bi] = [&d32, &db32, &w32, &b32].map(|t| t.to_dtype(dt).unwrap());
             let mode = if dt == DType::F16 { "F32/F16" } else { "F32" };
             compare_pair(
                 &ctx,
@@ -146,8 +139,7 @@ fn main() {
                 || {
                     let df = di.add(&dbi).unwrap().to_dtype(DType::F32).unwrap();
                     let x1 = x32.add(&df.mul(&g3d).unwrap()).unwrap();
-                    let y = x1.layer_norm(Some(&w32), Some(&b32), 1e-6).unwrap();
-                    if dt == DType::F16 { y.to_dtype(DType::F16).unwrap() } else { y }
+                    common::to_dt(x1.layer_norm(Some(&w32), Some(&b32), 1e-6).unwrap(), dt)
                 },
                 || {
                     try_norm_residual_affine(
@@ -170,10 +162,7 @@ fn main() {
     }
 
     println!("\n=== 3. Fused Standalone Gated-Residual Add (`gated_res_add`, Token & NCHW) ===");
-    println!(
-        "{:<44} {:<8} {:>9} {:>9} {:>8} {:>8} {:>8} {:>9}",
-        "shape (Token / AreaAttn NCHW)", "dt", "unfus_us", "fused_us", "speedup", "wins", "disp", "max_err"
-    );
+    print_hdr("shape (Token / AreaAttn NCHW)");
     for &(label, b, s, d, repeats) in &[
         ("Token DiT-N B=1 [1,256,256]", 1usize, 256usize, 256usize, 128usize),
         ("Token DiT-S B=16 [16,256,384]", 16, 256, 384, 64),
@@ -218,7 +207,7 @@ fn main() {
                         .unwrap()
                         .add(&dl.to_dtype(DType::F32).unwrap().mul(&g4).unwrap())
                         .unwrap();
-                    if dt == DType::F16 { y.to_dtype(DType::F16).unwrap() } else { y }
+                    common::to_dt(y, dt)
                 },
                 || try_gated_residual_add_nchw(&x, &dl, None, Some(&g32), dt).unwrap().unwrap(),
             );

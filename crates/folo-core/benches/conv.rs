@@ -8,7 +8,7 @@ use folo_core::{Result, Tensor, no_grad};
 mod common;
 
 fn main() -> Result<()> {
-    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let filter = common::filter_arg();
     // (name, n, c, o, hw, k, stride, groups)
     #[rustfmt::skip]
     let cases = [

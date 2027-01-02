@@ -6,12 +6,11 @@
 //! and unaligned tensors so 4-aligned weights stay on the 16-byte `vec4<u32> -> vec2<u32>` fast path,
 //! matching [`crate::kernels::strided::cast`] and `half::f16::from_f32` bit for bit.
 
-use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
-use crate::context::binds::FxMap;
-use crate::context::{GpuContext, buffer_id};
-use crate::error::{GpuError, Result, shape_err};
+use crate::context::GpuContext;
+use crate::error::{GpuError, Result};
+use crate::kernels::optim::{check_no_rw_alias, max_total_wgs};
 use crate::kernels::strided::{self, Elem};
 use crate::kernels::{LayoutCache, cached_layout};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
@@ -78,12 +77,7 @@ fn gen_cast_many(spec: &Spec) -> String {
         );
     }
     s.push_str(
-        "@compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {\n\
-         \x20 let w = wid.y * nwg.x + wid.x;\n\
-         \x20 if (w >= pu(32u)) { return; }\n\
-         \x20 var j = 0u;\n",
+        "@compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n  let w = wid.y * nwg.x + wid.x; if (w >= pu(32u)) { return; } var j = 0u;\n",
     );
     for t in 1..j {
         let _ = writeln!(s, "  if (w >= pu({t}u)) {{ j = {t}u; }}");
@@ -99,13 +93,7 @@ fn gen_cast_many(spec: &Spec) -> String {
         } else {
             let _ = writeln!(
                 s,
-                "  case {t}u: {{\n\
-                 \x20   let n = pu({}u); let e0 = 2u * i;\n\
-                 \x20   if (e0 < n) {{\n\
-                 \x20     let lo = f16bits_u32(X{t}[e0]);\n\
-                 \x20     var hi = 0u; if (e0 + 1u < n) {{ hi = f16bits_u32(X{t}[e0 + 1u]); }}\n\
-                 \x20     Y{t}[i] = lo | (hi << 16u);\n\
-                 \x20   }}\n  }}",
+                "  case {t}u: {{ let n = pu({}u); let e0 = 2u * i; if (e0 < n) {{ let lo = f16bits_u32(X{t}[e0]); var hi = 0u; if (e0 + 1u < n) {{ hi = f16bits_u32(X{t}[e0 + 1u]); }} Y{t}[i] = lo | (hi << 16u); }} }}",
                 16 + t
             );
         }
@@ -124,35 +112,6 @@ fn check_pair_bufs(it: &CastPair<'_>) -> Result<()> {
                 buf.size()
             )
         );
-    }
-    Ok(())
-}
-
-fn check_no_dst_alias(items: &[CastPair<'_>]) -> Result<()> {
-    let mut dsts: FxMap<&wgpu::Buffer> = FxMap::with_capacity_and_hasher(items.len(), Default::default());
-    let mut extra: Vec<&wgpu::Buffer> = Vec::new();
-    for it in items.iter().filter(|it| it.n > 0) {
-        match dsts.entry(buffer_id(it.dst)) {
-            Entry::Vacant(v) => {
-                v.insert(it.dst);
-            }
-            Entry::Occupied(o) => {
-                shape_error_if!(
-                    *o.get() == it.dst || extra.contains(&it.dst),
-                    "cast_many_f32_to_f16: destination buffer aliases another destination in the same batch",
-                );
-                extra.push(it.dst);
-            }
-        }
-    }
-    for it in items.iter().filter(|it| it.n > 0) {
-        if dsts.get(&buffer_id(it.src)).is_some_and(|&d| d == it.src)
-            || (!extra.is_empty() && extra.contains(&it.src))
-        {
-            return Err(shape_err(
-                "cast_many_f32_to_f16: destination buffer aliases a source buffer in the same batch",
-            ));
-        }
     }
     Ok(())
 }
@@ -210,7 +169,11 @@ pub fn cast_many_f32_to_f16_capped(ctx: &GpuContext, items: &[CastPair<'_>], max
     for it in items {
         check_pair_bufs(it)?;
     }
-    check_no_dst_alias(items)?;
+    check_no_rw_alias(
+        items.iter().filter(|it| it.n > 0).map(|it| it.dst),
+        items.iter().filter(|it| it.n > 0).map(|it| it.src),
+        "cast_many_f32_to_f16",
+    )?;
     let j_max = max_pairs.min(MAX_PAIRS).min(ctx.caps().max_storage_buffers as usize / 2);
     if j_max < 2 {
         for it in items.iter().filter(|it| it.n > 0) {
@@ -218,12 +181,7 @@ pub fn cast_many_f32_to_f16_capped(ctx: &GpuContext, items: &[CastPair<'_>], max
         }
         return Ok(());
     }
-    let max_wg = ctx.caps().max_workgroups_per_dim as u64;
-    let max_total_wgs = if max_wg > 65535 && max_wg < u32::MAX as u64 {
-        (u32::MAX as u64 / max_wg) * max_wg
-    } else {
-        max_wg.saturating_mul(max_wg).min(u32::MAX as u64)
-    };
+    let max_total_wgs = max_total_wgs(ctx);
 
     let (mut aligned, mut unaligned) = (Vec::new(), Vec::new());
     for &it in items.iter().filter(|it| it.n > 0) {

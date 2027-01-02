@@ -73,17 +73,13 @@ fn emit_masked4(s: &mut String, x: &str, value: impl Fn(u32) -> String) {
 fn emit_scale_to_ps(s: &mut String, v: &str, out_scale: &str) {
     let _ = writeln!(
         s,
-        "    var {out_scale}: f32;\n    {{\n\
-         \x20     let mx = max(max(mag4({v}_0), mag4({v}_1)), max(mag4({v}_2), mag4({v}_3)));\n\
-         \x20     let gm = mag_f32(subgroupMax({})); let use_sc = gm > 1e-35; let hi_sc = gm > 1e-30;\n\
-         \x20     let inv_sc = select(1.0, select(1.0 / gm, 16384.0 / gm, hi_sc), use_sc);\n\
-         \x20     {out_scale} = select(1.0, select(gm, gm * (1.0 / 16384.0), hi_sc), use_sc);",
+        "    var {out_scale}: f32; {{ let mx = max(max(mag4({v}_0), mag4({v}_1)), max(mag4({v}_2), mag4({v}_3))); let gm = mag_f32(subgroupMax({})); let use_sc = gm > 1e-35; let hi_sc = gm > 1e-30; let inv_sc = select(1.0, select(1.0 / gm, 16384.0 / gm, hi_sc), use_sc); {out_scale} = select(1.0, select(gm, gm * (1.0 / 16384.0), hi_sc), use_sc);",
         reduce4("max", "mx"),
     );
     for g in 0..4 {
         let _ = writeln!(s, "      Ps[p_row + {g}u] = vec4<f16>({v}_{g} * inv_sc);");
     }
-    let _ = writeln!(s, "    }}\n    subgroupBarrier();");
+    s.push_str("    }\n    subgroupBarrier();\n");
 }
 
 /// Emit `{acc}_dt += (Ps @ Buf[b_off..]) * scale_var` on the cooperative accumulators.
@@ -192,10 +188,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     };
     let _ = writeln!(
         s,
-        "  var l_i = neg_inf_f(); var d_i = 0.0;\n\
-         \x20 if (q_row < n_q) {{ {ld_load} }}\n\
-         \x20 let row_ok = (q_row < n_q) && lse_valid(l_i);\n\
-         \x20 let max_k = {max_k}; let row_k = select(0u, {row_k}, row_ok);"
+        "  var l_i = neg_inf_f(); var d_i = 0.0; if (q_row < n_q) {{ {ld_load} }} let row_ok = (q_row < n_q) && lse_valid(l_i); let max_k = {max_k}; let row_k = select(0u, {row_k}, row_ok);"
     );
     emit_accs(&mut s, t, "dq");
     if causal {
@@ -204,13 +197,12 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     if has_key_mask {
         emit_key_ballot(&mut s, "  ", "var ", 1, "lane");
     }
-
     let _ = writeln!(s, "  for (var k0 = 0u; k0 < max_k; k0 += {INNER}u) {{");
     if has_key_mask {
         emit_next_keys(&mut s, INNER, 1);
     }
     if causal {
-        let _ = writeln!(s, "    let tri = k0 >= nf0;");
+        s.push_str("    let tri = k0 >= nf0;\n");
     }
     let isolate = if causal { &["va"][..] } else { &[] };
     t.emit_load(&mut s, "    ", INNER, true, "k0", "n_kv", isolate, |r, g, c, u| {
@@ -219,17 +211,14 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     });
     let _ = writeln!(
         s,
-        "    workgroupBarrier();\n\
-         \x20   let okb = bits_below(sat_sub(row_k, k0)){}{}; let full = subgroupAll(okb == 0xffffffffu);",
+        "    workgroupBarrier(); let okb = bits_below(sat_sub(row_k, k0)){}{}; let full = subgroupAll(okb == 0xffffffffu);",
         if has_key_mask { " & km_0" } else { "" },
         if causal { " & ~tile_flags(tri, k0 - nf0)" } else { "" }
     );
-
-    // P = exp(Q @ K^T * scale - LSE), then dS = P * (dO @ V^T - D) and dQ += dS @ K.
     t.emit_matmul_t(&mut s, "fq", 0);
     t.emit_logits(&mut s, 0);
     emit_masked4(&mut s, "p", |g| format!("exp(sv_{g} - l_i)"));
-    let _ = writeln!(s, "    subgroupBarrier();");
+    s.push_str("    subgroupBarrier();\n");
     t.emit_matmul_t(&mut s, "fdo", t.half_buf());
     emit_masked4(&mut s, "ds", |g| format!("p_{g} * (Ss[s_row + {g}u] - d_i)"));
     emit_scale_to_ps(&mut s, "ds", "ds_scale");
@@ -237,7 +226,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     if has_key_mask {
         emit_key_ballot(&mut s, "    ", "", 1, "");
     }
-    let _ = writeln!(s, "    workgroupBarrier();\n  }}");
+    s.push_str("    workgroupBarrier();\n  }\n");
 
     emit_epilogue(&mut s, t, "dq", ("DQ", "q_base4", "q_row", "n_q"), " * scale", "row_ok");
     if causal {
@@ -255,11 +244,7 @@ fn emit_zero_dead_queries(s: &mut String, t: CoopTile) {
     let (d4, zero) = (t.d4(), "vec4<f16>(f16(0.0))");
     let _ = writeln!(
         s,
-        "    let dead = ~qm & bits_below(sat_sub(n_q, q0));\n\
-         \x20   if (dead != 0u) {{\n\
-         \x20     for (var i = tid; i < {}u; i += {}u) {{ let r = i / {d4}u; let at = r * {}u + (i - r * {d4}u);\n\
-         \x20       if (((dead >> r) & 1u) != 0u) {{ Buf[at] = {zero}; Buf[at + {}u] = {zero}; }}\n      }}\n\
-         \x20     workgroupBarrier();\n    }}",
+        "    let dead = ~qm & bits_below(sat_sub(n_q, q0)); if (dead != 0u) {{ for (var i = tid; i < {}u; i += {}u) {{ let r = i / {d4}u; let at = r * {}u + (i - r * {d4}u); if (((dead >> r) & 1u) != 0u) {{ Buf[at] = {zero}; Buf[at + {}u] = {zero}; }} }} workgroupBarrier(); }}",
         INNER * d4,
         t.threads(),
         t.stride_d() / 4,

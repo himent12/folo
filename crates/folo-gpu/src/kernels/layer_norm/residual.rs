@@ -116,20 +116,18 @@ fn gen_norm_res_fwd(s: &Spec, write_stats: bool) -> String {
             "fn XOUT_R(v: vec4<f32>) -> EX { return f16(v.x); }\n"
         };
         format!(
-            "fn XROUND(v: vec4<f32>) -> vec4<f32> {{\n\
-             \x20 let b = bitcast<vec4<u32>>(v); let a = b & vec4<u32>(0x7fffffffu);\n\
-             \x20 let norm_r = bitcast<vec4<f32>>((b + vec4<u32>(0x0fffu) + ((b >> vec4<u32>(13u)) & vec4<u32>(1u))) & vec4<u32>(0xffffe000u));\n\
-             \x20 if (all(((a == vec4<u32>(0u)) | (a >= vec4<u32>(0x38800000u))) & (a < vec4<u32>(0x477ff000u)))) {{ return norm_r; }}\n\
-             \x20 let sign = b & vec4<u32>(0x80000000u);\n\
-             \x20 let inf = bitcast<vec4<f32>>(sign | vec4<u32>(0x7f800000u));\n\
-             \x20 let sh = clamp(vec4<u32>(126u) - min(a >> vec4<u32>(23u), vec4<u32>(112u)), vec4<u32>(14u), vec4<u32>(24u));\n\
-             \x20 let mant = (a & vec4<u32>(0x007fffffu)) | vec4<u32>(0x00800000u);\n\
-             \x20 let half_m = (vec4<u32>(1u) << (sh - vec4<u32>(1u))) - vec4<u32>(1u);\n\
-             \x20 let q = select(vec4<u32>(0u), (mant + half_m + ((mant >> sh) & vec4<u32>(1u))) >> sh, a >= vec4<u32>(0x33000000u));\n\
-             \x20 let sub_r = bitcast<vec4<f32>>(sign | bitcast<vec4<u32>>(ldexp(vec4<f32>(q), vec4<i32>(-24))));\n\
-             \x20 let fin = select(sub_r, norm_r, a >= vec4<u32>(0x38800000u));\n\
-             \x20 return select(select(fin, inf, a >= vec4<u32>(0x477ff000u)), v, a > vec4<u32>(0x7f800000u));\n\
-             }}\n{store_r}"
+            "fn XROUND(v: vec4<f32>) -> vec4<f32> {{
+  let b = bitcast<vec4<u32>>(v); let a = b & vec4<u32>(0x7fffffffu);
+  let norm_r = bitcast<vec4<f32>>((b + vec4<u32>(0x0fffu) + ((b >> vec4<u32>(13u)) & vec4<u32>(1u))) & vec4<u32>(0xffffe000u));
+  if (all(((a == vec4<u32>(0u)) | (a >= vec4<u32>(0x38800000u))) & (a < vec4<u32>(0x477ff000u)))) {{ return norm_r; }}
+  let sign = b & vec4<u32>(0x80000000u); let inf = bitcast<vec4<f32>>(sign | vec4<u32>(0x7f800000u));
+  let sh = clamp(vec4<u32>(126u) - min(a >> vec4<u32>(23u), vec4<u32>(112u)), vec4<u32>(14u), vec4<u32>(24u));
+  let mant = (a & vec4<u32>(0x007fffffu)) | vec4<u32>(0x00800000u); let half_m = (vec4<u32>(1u) << (sh - vec4<u32>(1u))) - vec4<u32>(1u);
+  let q = select(vec4<u32>(0u), (mant + half_m + ((mant >> sh) & vec4<u32>(1u))) >> sh, a >= vec4<u32>(0x33000000u));
+  let sub_r = bitcast<vec4<f32>>(sign | bitcast<vec4<u32>>(ldexp(vec4<f32>(q), vec4<i32>(-24))));
+  let fin = select(sub_r, norm_r, a >= vec4<u32>(0x38800000u));
+  return select(select(fin, inf, a >= vec4<u32>(0x477ff000u)), v, a > vec4<u32>(0x7f800000u));
+}}\n{store_r}"
         )
     } else {
         let store_r = if vec {
@@ -165,29 +163,12 @@ fn gen_norm_res_fwd(s: &Spec, write_stats: bool) -> String {
         ""
     };
     let hooks = format!(
-        "{binds}struct NormFwdRow {{ inv_m: f32, eps: f32, eps_sqrt: f32, g: u32, sc: u32, sh: u32 }};\n\
-         fn norm_fwd_row(row: u32) -> NormFwdRow {{\n\
-           let b = row / pu(5u);\n\
-           return NormFwdRow(pf(2u), pf(3u), pf(4u), pu(6u) + b * pu(7u), pu(8u) + b * pu(9u), pu(10u) + b * pu(11u));\n\
-         }}\n\
-         fn norm_load_in_nowrite(idx: u32, u: u32, r: NormFwdRow) -> vec4<f32> {{\n\
-           var d = VD(DELTA[idx]);\n\
-           if (HAS_DB) {{ d += VDB(DB[u]); }}\n\
-           if (HAS_GATE) {{ d *= VG(GATE[r.g + u]); }}\n\
-           return XROUND(VX(X[idx]) + d);\n\
-         }}\n\
-         fn norm_load_in_write(idx: u32, u: u32, r: NormFwdRow) -> vec4<f32> {{\n\
-           let vr = norm_load_in_nowrite(idx, u, r);\n\
-           if (WRITE_X) {{ X_OUT[idx] = XOUT_R(vr); }}\n\
-           return vr;\n\
-         }}\n\
-         fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{ {write_stats_body} }}\n\
-         fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> EY {{\n\
-           var v = xh;\n\
-           if (HAS_SC) {{ v *= {sc_expr}; }}\n\
-           if (HAS_SH) {{ v += VSH(SH[r.sh + idx]); }}\n\
-           return YOUT(v);\n\
-         }}\n"
+        "{binds}struct NormFwdRow {{ inv_m: f32, eps: f32, eps_sqrt: f32, g: u32, sc: u32, sh: u32 }};
+fn norm_fwd_row(row: u32) -> NormFwdRow {{ let b = row / pu(5u); return NormFwdRow(pf(2u), pf(3u), pf(4u), pu(6u) + b * pu(7u), pu(8u) + b * pu(9u), pu(10u) + b * pu(11u)); }}
+fn norm_load_in_nowrite(idx: u32, u: u32, r: NormFwdRow) -> vec4<f32> {{ var d = VD(DELTA[idx]); if (HAS_DB) {{ d += VDB(DB[u]); }} if (HAS_GATE) {{ d *= VG(GATE[r.g + u]); }} return XROUND(VX(X[idx]) + d); }}
+fn norm_load_in_write(idx: u32, u: u32, r: NormFwdRow) -> vec4<f32> {{ let vr = norm_load_in_nowrite(idx, u, r); if (WRITE_X) {{ X_OUT[idx] = XOUT_R(vr); }} return vr; }}
+fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{ {write_stats_body} }}
+fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> EY {{ var v = xh; if (HAS_SC) {{ v *= {sc_expr}; }} if (HAS_SH) {{ v += VSH(SH[r.sh + idx]); }} return YOUT(v); }}\n"
     );
     if warp {
         let warp_hooks = format!(
@@ -241,17 +222,9 @@ fn gen_gated_res_add(s: &Spec) -> String {
         ("    let row = gid / units;\n    let u = gid - row * units;\n    let b = row / mid;\n", "u", "")
     };
     format!(
-        "{io_pre}{binds}{WGSL_MAIN_1D}\
-         \x20   let gid = (wid.y * nwg.x + wid.x) * 256u + lid;\n\
-         \x20   let total = pu(0u);\n\
-         \x20   if (gid >= total) {{ return; }}\n\
-         \x20   let units = pu(1u); let mid = pu(2u); let g_off = pu(3u); let g_stride = pu(4u);\n\
-         {idx_hdr}\
-         \x20   var d = VD(DELTA[gid]);\n\
-         \x20   if (HAS_DB) {{ d += {wrap}(VDB(DB[{idx_var}])); }}\n\
-         \x20   if (HAS_GATE) {{ d *= {wrap}(VG(GATE[g_off + b * g_stride + {idx_var}])); }}\n\
-         \x20   Y[gid] = YOUT(VX(X[gid]) + d);\n\
-         }}\n"
+        "{io_pre}{binds}{WGSL_MAIN_1D}  let gid = (wid.y * nwg.x + wid.x) * 256u + lid; let total = pu(0u); if (gid >= total) {{ return; }}
+  let units = pu(1u); let mid = pu(2u); let g_off = pu(3u); let g_stride = pu(4u);
+{idx_hdr}  var d = VD(DELTA[gid]); if (HAS_DB) {{ d += {wrap}(VDB(DB[{idx_var}])); }} if (HAS_GATE) {{ d *= {wrap}(VG(GATE[g_off + b * g_stride + {idx_var}])); }} Y[gid] = YOUT(VX(X[gid]) + d);\n}}\n"
     )
 }
 

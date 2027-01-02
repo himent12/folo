@@ -18,8 +18,8 @@ use crate::{Result, Shape, Tensor};
 
 use super::kernels::{QkvKernelCfg, qkv_bwd_block};
 use super::{
-    FlatBuf, ParInput, ParPrealloc, QkvCpuParams, SerialPrep, TableLayout, checked_f32_len,
-    gather_float_into, with_views_deadlock_free, wrap_f32_cast,
+    FlatBuf, ParInput, ParPrealloc, QkvCpuParams, TableLayout, checked_f32_len, gather_float_into,
+    with_serial_slices, with_views_deadlock_free, wrap_f32_cast,
 };
 
 fn tree_sum_vecs(parts: Vec<Vec<f32>>) -> Vec<f32> {
@@ -147,14 +147,8 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
     if !parallel {
         let mut all_lens: SmallVec<[usize; 11]> = primary_lens.iter().copied().collect();
         tlayout.push_lens(hd, &mut all_lens);
-        let mut preps: SmallVec<[SerialPrep; 11]> =
-            ts.iter().zip(all_lens).map(|(t, len)| SerialPrep::new(t, len)).collect();
-        with_views_deadlock_free(&ts, |vs| -> Result<()> {
-            let mut slices: SmallVec<[&[f32]; 11]> = SmallVec::with_capacity(vs.len());
-            for (prep, v) in preps.iter_mut().zip(vs) {
-                slices.push(prep.as_slice(v, OP)?);
-            }
-            let cfg = tlayout.as_cfg_from_slices(p, &slices);
+        with_serial_slices(&ts, &all_lens, OP, |slices| {
+            let cfg = tlayout.as_cfg_from_slices(p, slices);
             run_serial(
                 slices[0],
                 g_idx.map(|o| o.map(|i| slices[i])),
@@ -165,24 +159,20 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
                 &mut dwk_parts,
                 &mut serial_gp,
             );
-            Ok(())
         })?;
     } else {
-        // Pre-allocate flat table buffer + strided/F16 primary scratch + per-block large-head scratch BEFORE locking.
         let mut tab_buf = FlatBuf::alloc(tlayout.total_len);
         let mut preallocs: SmallVec<[ParPrealloc; 5]> =
             (0..n_primary).map(|i| ParInput::prealloc(ts[i], primary_lens[i])).collect();
         let mut par_gp: Vec<Vec<f32>> =
             if need_gp_scratch { (0..n_blocks).map(|_| vec![0.0f32; hd]).collect() } else { Vec::new() };
-
-        // Gather ALL tables and prepare ALL primary inputs together under ONE deduplicated deadlock-free guard.
         let primary_ins: SmallVec<[ParInput<'_>; 5]> = with_views_deadlock_free(&ts, |vs| -> Result<_> {
             tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)?;
-            let mut out = SmallVec::with_capacity(n_primary);
-            for (i, (range, scratch)) in preallocs.drain(..).enumerate() {
-                out.push(ParInput::finalize_under_lock(ts[i], &vs[i], range, scratch, OP)?);
-            }
-            Ok(out)
+            preallocs
+                .drain(..)
+                .enumerate()
+                .map(|(i, (range, scratch))| ParInput::finalize_under_lock(ts[i], &vs[i], range, scratch, OP))
+                .collect()
         })?;
 
         let mut locked_ts: SmallVec<[&Tensor; 5]> = SmallVec::new();
@@ -190,31 +180,30 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
         let mut locked_gens: SmallVec<[u64; 5]> = SmallVec::new();
         let mut primary_li: SmallVec<[Option<usize>; 5]> = SmallVec::with_capacity(n_primary);
         for inp in &primary_ins {
-            match inp {
+            primary_li.push(match inp {
                 ParInput::Locked(t, r, g) => {
-                    primary_li.push(Some(locked_ts.len()));
+                    let li = locked_ts.len();
                     locked_ts.push(*t);
                     locked_ranges.push(r.clone());
                     locked_gens.push(*g);
+                    Some(li)
                 }
-                ParInput::Owned(_) => primary_li.push(None),
-            }
+                ParInput::Owned(_) => None,
+            });
         }
 
-        let dqkv_ptr = SendPtr(dqkv_vec.as_mut_ptr());
-        let dwq_ptrs: Vec<SendPtr<f32>> = dwq_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
-        let dwk_ptrs: Vec<SendPtr<f32>> = dwk_parts.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
-        let gp_ptrs: Vec<SendPtr<f32>> = par_gp.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
-        let ok = AtomicBool::new(true);
-
+        let (dqkv_ptr, ok) = (SendPtr(dqkv_vec.as_mut_ptr()), AtomicBool::new(true));
+        let to_ptrs =
+            |ps: &mut [Vec<f32>]| ps.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect::<Vec<_>>();
+        let (dwq_ptrs, dwk_ptrs, gp_ptrs) =
+            (to_ptrs(&mut dwq_parts), to_ptrs(&mut dwk_parts), to_ptrs(&mut par_gp));
         {
             let cfg = tlayout.as_cfg(p, tab_buf.as_slice());
             run_par(n_blocks, true, |blk| {
                 if !ok.load(Ordering::Relaxed) {
                     return;
                 }
-                let tok0 = blk * toks_per_block;
-                let tok1 = (tok0 + toks_per_block).min(total_tokens);
+                let (tok0, tok1) = (blk * toks_per_block, ((blk + 1) * toks_per_block).min(total_tokens));
                 // SAFETY: block `blk` owns disjoint `dqkv` rows `tok0..tok1`, distinct `dw*_parts[blk]`,
                 // and distinct `par_gp[blk]`; all sizes validated <= `isize::MAX`.
                 let dqkv_blk = need_dqkv.then(|| unsafe {
@@ -232,31 +221,22 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
                 } else {
                     &mut []
                 };
-
                 let run_with = |qkv_s: &[f32], gs: [Option<&[f32]>; 3], r_s: Option<&[f32]>| {
                     qkv_bwd_block(
                         qkv_s, gs, r_s, &cfg, dqkv_blk, dwq_blk, dwk_blk, gp_blk, tok0, tok1, b, n, h, hd,
                     );
                 };
-
                 if locked_ts.is_empty() {
-                    let slice_owned = |pi: usize| -> &[f32] {
-                        match &primary_ins[pi] {
-                            ParInput::Owned(s) => &s[..],
-                            ParInput::Locked(..) => unreachable!(),
-                        }
+                    let owned = |pi: usize| match &primary_ins[pi] {
+                        ParInput::Owned(s) => &s[..],
+                        ParInput::Locked(..) => unreachable!(),
                     };
-                    run_with(
-                        slice_owned(0),
-                        [g_idx[0].map(slice_owned), g_idx[1].map(slice_owned), g_idx[2].map(slice_owned)],
-                        r_idx.map(slice_owned),
-                    );
+                    run_with(owned(0), g_idx.map(|o| o.map(owned)), r_idx.map(owned));
                 } else {
                     let done = try_with_views_dyn(&locked_ts, |vs| {
-                        for (i, t) in locked_ts.iter().enumerate() {
-                            if t.storage_write_generation() != locked_gens[i] {
-                                return false;
-                            }
+                        if locked_ts.iter().zip(&locked_gens).any(|(t, &g)| t.storage_write_generation() != g)
+                        {
+                            return false;
                         }
                         let resolve = |pi: usize| -> Option<&[f32]> {
                             match (&primary_ins[pi], primary_li[pi]) {
@@ -266,11 +246,11 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
                             }
                         };
                         let Some(qkv_s) = resolve(0) else { return false };
-                        let mut gs: [Option<&[f32]>; 3] = [None; 3];
+                        let (mut gs, mut ok_g) = ([None; 3], true);
                         for k in 0..3 {
                             if let Some(pi) = g_idx[k] {
-                                let Some(s) = resolve(pi) else { return false };
-                                gs[k] = Some(s);
+                                gs[k] = resolve(pi);
+                                ok_g &= gs[k].is_some();
                             }
                         }
                         let r_s = match r_idx {
@@ -280,6 +260,9 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
                                 Some(s)
                             }
                         };
+                        if !ok_g {
+                            return false;
+                        }
                         run_with(qkv_s, gs, r_s);
                         true
                     })
@@ -291,10 +274,7 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
             });
         }
 
-        let all_ok = ok.load(Ordering::Acquire) && primary_ins.iter().all(ParInput::check_gen);
-        if !all_ok {
-            // Concurrent writer intervened: re-snapshot EVERY primary operand AND ALL tables together under
-            // ONE deduplicated lock so aliased storage can never produce a torn mix.
+        if !(ok.load(Ordering::Acquire) && primary_ins.iter().all(ParInput::check_gen)) {
             let mut bufs: SmallVec<[PooledSlice<'static>; 5]> =
                 primary_lens.iter().map(|&len| PooledSlice::Owned(alloc_uninit(len))).collect();
             with_views_deadlock_free(&ts, |vs| -> Result<()> {
@@ -302,15 +282,13 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
                     let PooledSlice::Owned(out) = b else { unreachable!() };
                     gather_float_into(&vs[i], out, OP)?;
                 }
-                tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)?;
-                Ok(())
+                tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)
             })?;
-            let cfg = tlayout.as_cfg(p, tab_buf.as_slice());
             run_serial(
                 &bufs[0],
                 g_idx.map(|o| o.map(|i| &bufs[i][..])),
                 r_idx.map(|i| &bufs[i][..]),
-                &cfg,
+                &tlayout.as_cfg(p, tab_buf.as_slice()),
                 &mut dqkv_vec,
                 &mut dwq_parts,
                 &mut dwk_parts,

@@ -63,6 +63,14 @@ impl OptBuf {
     }
 }
 
+fn fill_poison(ctx: &GpuContext, buf: &wgpu::Buffer, dt: CoreDType, bytes: u64) -> Result<()> {
+    if POISON.load(Ordering::Relaxed) && bytes >= 4 {
+        let nan = if elem(dt).bytes() == 2 { 0x7e00_7e00 } else { 0x7fc0_0000 };
+        strided::fill_words(ctx, buf, bytes as usize / 4, nan, nan).core()?;
+    }
+    Ok(())
+}
+
 pub(super) fn alloc_min4(ctx: &GpuContext, dt: CoreDType, len: usize) -> Result<GpuBuffer> {
     ctx.alloc(elem(dt).buffer_bytes(len).core()?.max(4)).core()
 }
@@ -70,11 +78,17 @@ pub(super) fn alloc_min4(ctx: &GpuContext, dt: CoreDType, len: usize) -> Result<
 pub(super) fn alloc_poison_min4(ctx: &GpuContext, dt: CoreDType, len: usize) -> Result<GpuBuffer> {
     let bytes = elem(dt).buffer_bytes(len).core()?;
     let buf = ctx.alloc(bytes.max(4)).core()?;
-    if POISON.load(Ordering::Relaxed) && bytes >= 4 {
-        let nan = if elem(dt).bytes() == 2 { 0x7e00_7e00 } else { 0x7fc0_0000 };
-        strided::fill_words(ctx, buf.raw(), bytes as usize / 4, nan, nan).core()?;
-    }
+    fill_poison(ctx, buf.raw(), dt, bytes)?;
     Ok(buf)
+}
+
+pub(super) fn alloc_poison_opt(
+    ctx: &GpuContext,
+    cond: bool,
+    dt: CoreDType,
+    len: usize,
+) -> Result<Option<GpuBuffer>> {
+    cond.then(|| alloc_poison_min4(ctx, dt, len)).transpose()
 }
 
 pub(super) fn alloc_opt_min4(
@@ -84,6 +98,27 @@ pub(super) fn alloc_opt_min4(
     len: usize,
 ) -> Result<Option<GpuBuffer>> {
     cond.then(|| alloc_min4(ctx, dt, len)).transpose()
+}
+
+pub(super) fn wrap_opt(
+    dev: Device,
+    dt: CoreDType,
+    shape: impl Into<Shape>,
+    buf: Option<GpuBuffer>,
+) -> Result<Option<Tensor>> {
+    buf.map(|b| tensor_from_buffer(dev, dt, shape, b)).transpose()
+}
+
+pub(super) fn dense_raw_views<'a, const N: usize>(
+    ctx: &GpuContext,
+    views: &[View<'a>],
+    op: &'static str,
+) -> Result<[Dense<'a>; N]> {
+    let mut out = Vec::with_capacity(N);
+    for v in &views[..N] {
+        out.push(dense_raw_view(ctx, v, op)?);
+    }
+    Ok(out.try_into().unwrap_or_else(|_| unreachable!()))
 }
 
 pub(super) fn dense_raw_view<'a>(ctx: &GpuContext, v: &View<'a>, op: &'static str) -> Result<Dense<'a>> {
@@ -202,10 +237,7 @@ impl GpuBackend {
     pub(super) fn alloc(&self, dtype: CoreDType, len: usize) -> Result<GpuBuffer> {
         let bytes = elem(dtype).buffer_bytes(len).core()?;
         let b = self.ctx.alloc(bytes).core()?;
-        if POISON.load(Ordering::Relaxed) {
-            let nan = if elem(dtype).bytes() == 2 { 0x7e00_7e00 } else { 0x7fc0_0000 };
-            strided::fill_words(&self.ctx, b.raw(), bytes as usize / 4, nan, nan).core()?;
-        }
+        fill_poison(&self.ctx, b.raw(), dtype, bytes)?;
         Ok(b)
     }
 

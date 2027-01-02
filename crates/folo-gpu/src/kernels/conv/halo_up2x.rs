@@ -50,115 +50,61 @@ fn emit_fetch(src: &mut String, size: usize, name: &str, args: &str) {
 fn gen_halo_up2x() -> String {
     let area = ROWS * VECTORS;
     let mut src = format!(
-        r#"@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;
-@group(0) @binding(2) var<storage, read> W: array<vec4<T>>;
-@group(0) @binding(3) var<storage, read> B: array<T>;
-@group(0) @binding(4) var<storage, read_write> Y: array<vec4<T>>;
-var<workgroup> filter_tile: array<vec4<f32>, {PANEL_LEN}>;
-var<workgroup> strip: array<vec4<f32>, {STRIP_LEN}>;
-
-fn load_filter(i: u32, m0: u32, packets: u32, p: u32) {{
-    filter_tile[i] = vec4<f32>(W[((m0 + i / 9u) * packets + p) * 9u + i % 9u]);
-}}
-
-fn load_strip(i: u32, x0: u32, y0: u32, p: u32, h: u32, w4: u32, offset: u32) {{
-    let y = y0 + (i / {PITCH}u) % {HEIGHT}u - 1u;
-    let x = x0 + i % {PITCH}u - 1u;
-    var v = vec4<f32>(0.);
-    if (x < w4 && y < h) {{
-        v = vec4<f32>(X[offset + ((4u * p + i / {PLANE}u) * h + y) * w4 + x]);
-    }}
-    strip[i] = v;
-}}
-
-@compute @workgroup_size({THREADS})
-fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{
-    let h = pu(0u); let w4 = pu(1u);
-    let m_tiles = pu(4u);
-    let b = group.z / m_tiles;
-    let m0 = (group.z % m_tiles) * {CHANNELS}u;
-    let offset = pu(2u) + b * pu(5u);
-    let y_off = b * pu(6u);
-    let packets = pu(3u);
-    let x0 = group.x * {VECTORS}u; let y0 = group.y * {ROWS}u;
-    let oc = lid / {area}u; let row = (lid / {VECTORS}u) % {ROWS}u; let col = lid % {VECTORS}u;
-    let first = row * {PITCH}u + col;
-"#
+        "@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;\n\
+         @group(0) @binding(2) var<storage, read> W: array<vec4<T>>;\n\
+         @group(0) @binding(3) var<storage, read> B: array<T>;\n\
+         @group(0) @binding(4) var<storage, read_write> Y: array<vec4<T>>;\n\
+         var<workgroup> filter_tile: array<vec4<f32>, {PANEL_LEN}>; var<workgroup> strip: array<vec4<f32>, {STRIP_LEN}>;\n\
+         fn load_filter(i: u32, m0: u32, packets: u32, p: u32) {{ filter_tile[i] = vec4<f32>(W[((m0 + i / 9u) * packets + p) * 9u + i % 9u]); }}\n\
+         fn load_strip(i: u32, x0: u32, y0: u32, p: u32, h: u32, w4: u32, offset: u32) {{ let y = y0 + (i / {PITCH}u) % {HEIGHT}u - 1u; let x = x0 + i % {PITCH}u - 1u; var v = vec4<f32>(0.); if (x < w4 && y < h) {{ v = vec4<f32>(X[offset + ((4u * p + i / {PLANE}u) * h + y) * w4 + x]); }} strip[i] = v; }}\n\
+         @compute @workgroup_size({THREADS}) fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20 let h = pu(0u); let w4 = pu(1u); let m_tiles = pu(4u); let b = group.z / m_tiles; let m0 = (group.z % m_tiles) * {CHANNELS}u; let offset = pu(2u) + b * pu(5u); let y_off = b * pu(6u); let packets = pu(3u); let x0 = group.x * {VECTORS}u; let y0 = group.y * {ROWS}u; let oc = lid / {area}u; let row = (lid / {VECTORS}u) % {ROWS}u; let col = lid % {VECTORS}u; let first = row * {PITCH}u + col;\n"
     );
     for l in 0..LANES {
         let _ = writeln!(
             src,
-            "    var q00_{l} = vec4<f32>(0.); var q01_{l} = vec4<f32>(0.);\n\
-             \x20   var q10_{l} = vec4<f32>(0.); var q11_{l} = vec4<f32>(0.);"
+            "  var q00_{l} = vec4<f32>(0.); var q01_{l} = vec4<f32>(0.); var q10_{l} = vec4<f32>(0.); var q11_{l} = vec4<f32>(0.);"
         );
     }
-    src.push_str("    for (var p = 0u; p < packets; p++) {\n");
+    src.push_str("  for (var p = 0u; p < packets; p++) {\n");
     emit_fetch(&mut src, PANEL_LEN, "load_filter", "m0, packets, p");
     emit_fetch(&mut src, STRIP_LEN, "load_strip", "x0, y0, p, h, w4, offset");
-    src.push_str("        workgroupBarrier();\n");
+    src.push_str("    workgroupBarrier();\n");
     for ic in 0..4usize {
         let cbase = ic * PLANE;
         let _ = writeln!(
             src,
-            "        {{\n\
-             \x20           let b0 = first + {cbase}u; let b1 = b0 + {PITCH}u; let b2 = b0 + {}u;\n\
-             \x20           let tm = strip[b0 + 1u]; let tl = vec4<f32>(strip[b0].w, tm.xyz); let tr = vec4<f32>(tm.yzw, strip[b0 + 2u].x);\n\
-             \x20           let mm = strip[b1 + 1u]; let ml = vec4<f32>(strip[b1].w, mm.xyz); let mr = vec4<f32>(mm.yzw, strip[b1 + 2u].x);\n\
-             \x20           let bm = strip[b2 + 1u]; let bl = vec4<f32>(strip[b2].w, bm.xyz); let br = vec4<f32>(bm.yzw, strip[b2 + 2u].x);",
+            "    {{ let b0 = first + {cbase}u; let b1 = b0 + {PITCH}u; let b2 = b0 + {}u; let tm = strip[b0 + 1u]; let tl = vec4<f32>(strip[b0].w, tm.xyz); let tr = vec4<f32>(tm.yzw, strip[b0 + 2u].x); let mm = strip[b1 + 1u]; let ml = vec4<f32>(strip[b1].w, mm.xyz); let mr = vec4<f32>(mm.yzw, strip[b1 + 2u].x); let bm = strip[b2 + 1u]; let bl = vec4<f32>(strip[b2].w, bm.xyz); let br = vec4<f32>(bm.yzw, strip[b2 + 2u].x);",
             2 * PITCH
         );
         for l in 0..LANES {
             let fbase = l * STEP * 9;
-            let tap = |t: usize| {
-                let idx = ic * 9 + t;
-                format!("filter_tile[oc * 9u + {}u][{}]", fbase + idx / 4, idx % 4)
+            let t = |k: usize| {
+                format!("filter_tile[oc * 9u + {}u][{}]", fbase + (ic * 9 + k) / 4, (ic * 9 + k) % 4)
             };
             let _ = writeln!(
                 src,
-                "            {{\n\
-                 \x20               let w00 = {w00}; let w01 = {w01}; let w02 = {w02};\n\
-                 \x20               let w10 = {w10}; let w11 = {w11}; let w12 = {w12};\n\
-                 \x20               let w20 = {w20}; let w21 = {w21}; let w22 = {w22};\n\
-                 \x20               let w01_02 = w01 + w02; let w00_01 = w00 + w01;\n\
-                 \x20               let w10_20 = w10 + w20; let w12_22 = w12 + w22;\n\
-                 \x20               let w11_12 = w11 + w12; let w21_22 = w21 + w22;\n\
-                 \x20               let w10_11 = w10 + w11; let w20_21 = w20 + w21;\n\
-                 \x20               let w00_10 = w00 + w10; let w02_12 = w02 + w12;\n\
-                 \x20               q00_{l} = fma(vec4<f32>(w00), tl, fma(vec4<f32>(w01_02), tm, fma(vec4<f32>(w10_20), ml, fma(vec4<f32>(w11_12 + w21_22), mm, q00_{l}))));\n\
-                 \x20               q01_{l} = fma(vec4<f32>(w00_01), tm, fma(vec4<f32>(w02), tr, fma(vec4<f32>(w10_11 + w20_21), mm, fma(vec4<f32>(w12_22), mr, q01_{l}))));\n\
-                 \x20               q10_{l} = fma(vec4<f32>(w00_10), ml, fma(vec4<f32>(w01_02 + w11_12), mm, fma(vec4<f32>(w20), bl, fma(vec4<f32>(w21_22), bm, q10_{l}))));\n\
-                 \x20               q11_{l} = fma(vec4<f32>(w00_01 + w10_11), mm, fma(vec4<f32>(w02_12), mr, fma(vec4<f32>(w20_21), bm, fma(vec4<f32>(w22), br, q11_{l}))));\n\
-                 \x20           }}",
-                w00 = tap(0),
-                w01 = tap(1),
-                w02 = tap(2),
-                w10 = tap(3),
-                w11 = tap(4),
-                w12 = tap(5),
-                w20 = tap(6),
-                w21 = tap(7),
-                w22 = tap(8),
+                "      {{ let w00 = {}; let w01 = {}; let w02 = {}; let w10 = {}; let w11 = {}; let w12 = {}; let w20 = {}; let w21 = {}; let w22 = {}; let w01_02 = w01 + w02; let w00_01 = w00 + w01; let w10_20 = w10 + w20; let w12_22 = w12 + w22; let w11_12 = w11 + w12; let w21_22 = w21 + w22; let w10_11 = w10 + w11; let w20_21 = w20 + w21; let w00_10 = w00 + w10; let w02_12 = w02 + w12;\n\
+                 \x20       q00_{l} = fma(vec4<f32>(w00), tl, fma(vec4<f32>(w01_02), tm, fma(vec4<f32>(w10_20), ml, fma(vec4<f32>(w11_12 + w21_22), mm, q00_{l})))); q01_{l} = fma(vec4<f32>(w00_01), tm, fma(vec4<f32>(w02), tr, fma(vec4<f32>(w10_11 + w20_21), mm, fma(vec4<f32>(w12_22), mr, q01_{l})))); q10_{l} = fma(vec4<f32>(w00_10), ml, fma(vec4<f32>(w01_02 + w11_12), mm, fma(vec4<f32>(w20), bl, fma(vec4<f32>(w21_22), bm, q10_{l})))); q11_{l} = fma(vec4<f32>(w00_01 + w10_11), mm, fma(vec4<f32>(w02_12), mr, fma(vec4<f32>(w20_21), bm, fma(vec4<f32>(w22), br, q11_{l})))); }}",
+                t(0),
+                t(1),
+                t(2),
+                t(3),
+                t(4),
+                t(5),
+                t(6),
+                t(7),
+                t(8),
             );
         }
-        src.push_str("        }\n");
+        src.push_str("    }\n");
     }
-    src.push_str("        workgroupBarrier();\n    }\n    let oh = h * 2u; let ow4 = w4 * 2u;\n");
+    src.push_str("    workgroupBarrier();\n  }\n  let oh = h * 2u; let ow4 = w4 * 2u;\n");
     for l in 0..LANES {
         let ch_off = l * STEP;
         let _ = writeln!(
             src,
-            "    {{\n\
-             \x20       let m = m0 + oc + {ch_off}u;\n\
-             \x20       if (HAS_BIAS) {{\n\
-             \x20           let bv = vec4<f32>(f32(B[m]));\n\
-             \x20           q00_{l} += bv; q01_{l} += bv; q10_{l} += bv; q11_{l} += bv;\n\
-             \x20       }}\n\
-             \x20       let j0 = y_off + (m * oh + (y0 + row) * 2u) * ow4 + (x0 + col) * 2u;\n\
-             \x20       Y[j0]            = vec4<T>(vec4<f32>(q00_{l}.x, q01_{l}.x, q00_{l}.y, q01_{l}.y));\n\
-             \x20       Y[j0 + 1u]       = vec4<T>(vec4<f32>(q00_{l}.z, q01_{l}.z, q00_{l}.w, q01_{l}.w));\n\
-             \x20       Y[j0 + ow4]      = vec4<T>(vec4<f32>(q10_{l}.x, q11_{l}.x, q10_{l}.y, q11_{l}.y));\n\
-             \x20       Y[j0 + ow4 + 1u] = vec4<T>(vec4<f32>(q10_{l}.z, q11_{l}.z, q10_{l}.w, q11_{l}.w));\n\
-             \x20   }}"
+            "  {{ let m = m0 + oc + {ch_off}u; if (HAS_BIAS) {{ let bv = vec4<f32>(f32(B[m])); q00_{l} += bv; q01_{l} += bv; q10_{l} += bv; q11_{l} += bv; }} let j0 = y_off + (m * oh + (y0 + row) * 2u) * ow4 + (x0 + col) * 2u; Y[j0] = vec4<T>(vec4<f32>(q00_{l}.x, q01_{l}.x, q00_{l}.y, q01_{l}.y)); Y[j0 + 1u] = vec4<T>(vec4<f32>(q00_{l}.z, q01_{l}.z, q00_{l}.w, q01_{l}.w)); Y[j0 + ow4] = vec4<T>(vec4<f32>(q10_{l}.x, q11_{l}.x, q10_{l}.y, q11_{l}.y)); Y[j0 + ow4 + 1u] = vec4<T>(vec4<f32>(q10_{l}.z, q11_{l}.z, q10_{l}.w, q11_{l}.w)); }}"
         );
     }
     src.push_str("}\n");

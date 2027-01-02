@@ -113,34 +113,49 @@ pub(crate) fn where3<C: Copy + Send + Sync>(
     )
 }
 
-/// `cond != 0.0 ? a : b` for `F32` conditions, using AVX2 on `x86_64` or Wasm SIMD128 on `wasm32`.
-pub(crate) fn where3_f32(c: &[f32], lc: &Layout, a: &[f32], la: &Layout, b: &[f32], lb: &Layout) -> Vec<f32> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        super::simd_binary::where3_f32_avx2(c, lc, a, la, b, lb)
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        super::wasm_ops::where3_f32_wasm(c, lc, a, la, b, lb)
-    }
-    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
-    {
-        where3(c, lc, a, la, b, lb, |v| v != 0.0)
-    }
+macro_rules! dispatch_where3 {
+    ($fn_name:ident, $c_ty:ty, $avx2:ident, $wasm:ident, $truthy:expr, $doc:literal) => {
+        #[doc = $doc]
+        pub(crate) fn $fn_name(
+            c: &[$c_ty],
+            lc: &Layout,
+            a: &[f32],
+            la: &Layout,
+            b: &[f32],
+            lb: &Layout,
+        ) -> Vec<f32> {
+            #[cfg(target_arch = "x86_64")]
+            {
+                super::simd_binary::$avx2(c, lc, a, la, b, lb)
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                super::wasm_ops::$wasm(c, lc, a, la, b, lb)
+            }
+            #[cfg(not(any(
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
+            {
+                where3(c, lc, a, la, b, lb, $truthy)
+            }
+        }
+    };
 }
 
-/// `cond != 0 ? a : b` for `U8` conditions, using AVX2 on `x86_64` or Wasm SIMD128 on `wasm32`.
-pub(crate) fn where3_u8(c: &[u8], lc: &Layout, a: &[f32], la: &Layout, b: &[f32], lb: &Layout) -> Vec<f32> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        super::simd_binary::where3_u8_avx2(c, lc, a, la, b, lb)
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        super::wasm_ops::where3_u8_wasm(c, lc, a, la, b, lb)
-    }
-    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
-    {
-        where3(c, lc, a, la, b, lb, |v| v != 0)
-    }
-}
+dispatch_where3!(
+    where3_f32,
+    f32,
+    where3_f32_avx2,
+    where3_f32_wasm,
+    |v| v != 0.0,
+    "`cond != 0.0 ? a : b` for `F32` conditions, using AVX2 on `x86_64` or Wasm SIMD128 on `wasm32`."
+);
+dispatch_where3!(
+    where3_u8,
+    u8,
+    where3_u8_avx2,
+    where3_u8_wasm,
+    |v| v != 0,
+    "`cond != 0 ? a : b` for `U8` conditions, using AVX2 on `x86_64` or Wasm SIMD128 on `wasm32`."
+);

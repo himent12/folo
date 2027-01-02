@@ -1,12 +1,14 @@
 //! Differentiable GPU 4-edge 1-D linear feature sampling wrapper ([`try_fdr_edge_sample`]) for FOLO v2
 //! `LoopedFdrHead`.
 
-use folo_core::{DType as CoreDType, Result, Tensor};
+use folo_core::{Result, Tensor};
 
 use super::convert::{Core, kdt};
-use super::storage::{alloc_opt_min4, detached_dense_tensor, require_dense_buf};
+use super::storage::{alloc_min4, alloc_opt_min4, detached_dense_tensor, require_dense_buf, wrap_opt};
 use super::tensor_from_buffer;
-use super::validate::{check_device_eq, ctx_ready, inv_arg, is_gpu_float, prep_bwd_grad, storage_bytes_fit};
+use super::validate::{
+    all_storage_fit, check_device_eq, ctx_ready, inv_arg, is_gpu_float, prep_bwd_grad, work_float_dt,
+};
 use crate::kernels::vision;
 use crate::pool::GpuBuffer;
 use crate::profile;
@@ -51,8 +53,7 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
     let Some(ctx) = ctx_ready(dev, if track { 4 } else { 3 }, false) else { return Ok(None) };
 
     let has_f16 = ctx.caps().shader_f16;
-    let work_feat_dt = if feat_dt == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { feat_dt };
-    let work_off_dt = if off_dt == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { off_dt };
+    let (work_feat_dt, work_off_dt) = (work_float_dt(has_f16, feat_dt), work_float_dt(has_f16, off_dt));
 
     let Some(hw) = h.checked_mul(w) else { return Ok(None) };
     let (Some(pixels4), Some(feat_elems), Some(off_elems), Some(out_elems)) = (
@@ -63,16 +64,14 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
     ) else {
         return Ok(None);
     };
-    if pixels4.max(feat_elems).max(off_elems).max(out_elems) > u32::MAX as usize {
+    if pixels4.max(feat_elems).max(off_elems).max(out_elems) > u32::MAX as usize
+        || !all_storage_fit(
+            &ctx,
+            &[(work_feat_dt, feat_elems), (work_off_dt, off_elems), (work_feat_dt, out_elems)],
+        )
+    {
         return Ok(None);
     }
-    let (Some(_), Some(_), Some(out_bytes)) = (
-        storage_bytes_fit(&ctx, work_feat_dt, feat_elems),
-        storage_bytes_fit(&ctx, work_off_dt, off_elems),
-        storage_bytes_fit(&ctx, work_feat_dt, out_elems),
-    ) else {
-        return Ok(None);
-    };
 
     let feat_cast = (work_feat_dt != feat_dt).then(|| feat.to_dtype(work_feat_dt)).transpose()?;
     let off_cast = (work_off_dt != off_dt).then(|| offsets.to_dtype(work_off_dt)).transpose()?;
@@ -84,7 +83,7 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
     let _p = profile::scope(|| {
         format!("fdr_edge_sample_fwd {b}x{c_e}x{h}x{w} c_off={c_off} {work_feat_dt:?}/{work_off_dt:?}")
     });
-    let out_buf = ctx.alloc(out_bytes.max(4)).core()?;
+    let out_buf = alloc_min4(&ctx, work_feat_dt, out_elems)?;
     if out_elems > 0 {
         vision::fdr_edge_sample_fwd(
             &ctx,
@@ -129,11 +128,10 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
                 [kdt(work_feat_dt), kdt(work_off_dt), kdt(g_dt)],
             )
             .core()?;
-            let d_feat =
-                df_buf.map(|buf| tensor_from_buffer(dev, work_feat_dt, [b, c_e, h, w], buf)).transpose()?;
-            let d_off =
-                do_buf.map(|buf| tensor_from_buffer(dev, work_off_dt, [b, c_off, h, w], buf)).transpose()?;
-            Ok(vec![d_feat, d_off])
+            Ok(vec![
+                wrap_opt(dev, work_feat_dt, [b, c_e, h, w], df_buf)?,
+                wrap_opt(dev, work_off_dt, [b, c_off, h, w], do_buf)?,
+            ])
         })?;
     }
     Ok(Some(if work_feat_dt == feat_dt { out } else { out.to_dtype(feat_dt)? }))

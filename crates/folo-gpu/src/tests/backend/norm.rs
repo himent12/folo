@@ -5,7 +5,7 @@ use folo_core::{DType, Tensor};
 
 use super::fixtures::{
     assert_close_t, assert_registered, check, check_norm_mixed_params, check_one, check_selective_grads,
-    close_t, dev, f16_randn, f16_round, f32_t, f32_v, force_no_subgroups, g_full, g_slice, lift, randn,
+    close_t, dev, f16_randn, f16_round, f32_t, f32_v, for_portable, g_full, g_slice, lift, lift_all, randn,
     randn_w, to_dev,
 };
 
@@ -29,8 +29,7 @@ fn layer_norm_and_rms_norm_match_cpu() {
         let (d, s) = (*shape.last().unwrap(), 300 + idx as u64 * 3);
         let (x, w, b) = (randn(shape, s), randn_w(&[d], s + 1), randn(&[d], s + 2));
         let tol = if d > 1000 || shape[0] >= 256 { 2e-3 } else { 2e-4 };
-        for portable in [false, true] {
-            let _g = force_no_subgroups(portable);
+        for_portable(|portable| {
             let ins = [x.clone(), w.clone(), b.clone()];
             check(dev, &ins, tol, 2e-4, &format!("ln {label} p={portable}"), |v| {
                 v[0].layer_norm(Some(&v[1]), Some(&v[2]), 1e-5)
@@ -38,7 +37,7 @@ fn layer_norm_and_rms_norm_match_cpu() {
             check(dev, &ins[..2], tol, 2e-4, &format!("rms {label} p={portable}"), |v| {
                 v[0].rms_norm(Some(&v[1]), 1e-5)
             });
-        }
+        });
     }
 
     let (x, w, b) = (randn(&[5, 12], 401), randn_w(&[12], 402), randn(&[12], 403));
@@ -85,8 +84,7 @@ fn layer_norm_and_rms_norm_edge_cases() {
     assert!((dx[0] + dx[1]).abs() < 1e-6 && (dx[0] - 0.088_388_35).abs() < 1e-5);
 
     let uncached: Vec<f32> = (0..4100).map(|i| if i < 2050 { 1e37 } else { -1e37 }).collect();
-    for portable in [false, true] {
-        let _g = force_no_subgroups(portable);
+    for_portable(|_| {
         for vals in [&[1e20f32, -1e20][..], &[1e-23, -1e-23], &[1e20, -1e20, 1e20, -1e20]] {
             let t = g_slice(vals, [1, vals.len()], dev);
             let (yl, yr) =
@@ -97,8 +95,11 @@ fn layer_norm_and_rms_norm_edge_cases() {
             }));
         }
         for val in [1e37f64, 1e38, -1e38] {
-            let y = f32_v(&g_full([1, 8], val, dev).layer_norm(None, None, 1e-5).unwrap());
-            assert!(y.iter().all(|&v| v.is_finite() && v.abs() < 1e-5));
+            assert!(
+                f32_v(&g_full([1, 8], val, dev).layer_norm(None, None, 1e-5).unwrap())
+                    .iter()
+                    .all(|&v| v.is_finite() && v.abs() < 1e-5)
+            );
         }
         for vals in [
             &[1e38f32, 1e38, 1e38, 1e38, -1e38, -1e38, -1e38, -1e38][..],
@@ -107,10 +108,14 @@ fn layer_norm_and_rms_norm_edge_cases() {
             &uncached[..],
         ] {
             let cpu = Tensor::from_slice(vals, [1, vals.len()]).unwrap();
-            let got = cpu.to_device(dev).unwrap().layer_norm(None, None, 0.0).unwrap();
-            close_t(&got, &cpu.layer_norm(None, None, 0.0).unwrap(), 1e-5, "mixed huge LN");
+            close_t(
+                &cpu.to_device(dev).unwrap().layer_norm(None, None, 0.0).unwrap(),
+                &cpu.layer_norm(None, None, 0.0).unwrap(),
+                1e-5,
+                "mixed huge LN",
+            );
         }
-    }
+    });
 
     let sp = Tensor::from_slice(&[1.0f32, f32::NAN, 2.0, 3.0, f32::INFINITY, 1.0, 2.0, 3.0], [2, 4]).unwrap();
     let sg = sp.to_device(dev).unwrap();
@@ -140,14 +145,13 @@ fn softmax_backward_fused_paths_match_cpu() {
     ];
     for (i, &(shape, dim, label)) in cases.iter().enumerate() {
         let x = randn(shape, 500 + i as u64);
-        for portable in [false, true] {
-            let _g = force_no_subgroups(portable);
+        for_portable(|portable| {
             for log in [false, true] {
                 check_one(dev, &x, 1e-5, 1e-4, &format!("sm_bwd {label} log={log} p={portable}"), move |t| {
                     if log { t.log_softmax(dim) } else { t.softmax(dim) }
                 });
             }
-        }
+        });
     }
 
     let ctx = crate::GpuContext::shared().unwrap();
@@ -271,45 +275,61 @@ fn rms_and_layer_norm_f16_and_extreme_backward_match_cpu() {
     let Some(ctx) = crate::tests::ctx() else { return };
     let mut rng = Rng::new(0x58e0_0002);
 
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
+    for_portable(|_| {
         for vals in
             [[1e20f32, -1e20, 1e20, -1e20], [1e-23, -1e-23, 1e-23, -1e-23], [1e35, -1e35, 1e35, -1e35]]
         {
             let (gx, gg) = (tensor(&ctx, &vals, &[4]), tensor(&ctx, &[1.0, 2.0, -1.0, 0.5], &[4]));
-            let (gy, grs) = (empty(&ctx, 4, Gdt::F32), empty(&ctx, 1, Gdt::F32));
-            let (gdx, gdw) = (empty(&ctx, 4, Gdt::F32), empty(&ctx, 4, Gdt::F32));
+            let (gy, grs, gdx, gdw) = (
+                empty(&ctx, 4, Gdt::F32),
+                empty(&ctx, 1, Gdt::F32),
+                empty(&ctx, 4, Gdt::F32),
+                empty(&ctx, 4, Gdt::F32),
+            );
             rms_norm_forward_dtype(&ctx, gx.raw(), None, gy.raw(), grs.raw(), 1, 4, 0.0, Gdt::F32).unwrap();
-            let args = (gx.raw(), gg.raw(), grs.raw(), gdx.raw(), Some(gdw.raw()));
-            rms_norm_backward_dtype(&ctx, args.0, args.1, None, args.2, args.3, args.4, 1, 4, Gdt::F32)
-                .unwrap();
+            rms_norm_backward_dtype(
+                &ctx,
+                gx.raw(),
+                gg.raw(),
+                None,
+                grs.raw(),
+                gdx.raw(),
+                Some(gdw.raw()),
+                1,
+                4,
+                Gdt::F32,
+            )
+            .unwrap();
             let (got_dx, got_dw) = (gdx.to_vec().unwrap(), gdw.to_vec().unwrap());
             assert!(got_dx.iter().chain(&got_dw).all(|v| v.is_finite()));
             assert_close(&got_dw, &[1.0, -2.0, -1.0, -0.5], 1e-5, 1e-5, "rms ext dw");
         }
-    }
+    });
 
     if ctx.caps().shader_f16 {
         for &(outer, d, label) in
             &[(6usize, 32usize, "f16 vec4"), (5, 17, "f16 scalar"), (300, 16, "f16 split-k")]
         {
             let (total, eps) = (outer * d, 1e-4f32);
-            let x = f16_round_slice(&rng.vec(total, -1.5, 1.5));
-            let grad = f16_round_slice(&rng.vec(total, -1.0, 1.0));
+            let (x, grad) =
+                (f16_round_slice(&rng.vec(total, -1.5, 1.5)), f16_round_slice(&rng.vec(total, -1.0, 1.0)));
             let (w, b) = (rng.vec(d, 0.5, 1.5), rng.vec(d, -0.5, 0.5));
             let (y_rms, dx_rms, dw_rms, _) = norm_cpu_ref(&x, &grad, &w, &b, (outer, d), eps, true);
             let (y_ln, dx_ln, dw_ln, db_ln) = norm_cpu_ref(&x, &grad, &w, &b, (outer, d), eps, false);
             let (gx, gg) = (upload_tensor(&ctx, &x, Gdt::F16), upload_tensor(&ctx, &grad, Gdt::F16));
             let (gw, gb) = (tensor(&ctx, &w, &[d]), tensor(&ctx, &b, &[d]));
             let (gy, gdx) = (empty(&ctx, total, Gdt::F16), empty(&ctx, total, Gdt::F16));
-            let (gm, grs) = (empty(&ctx, outer, Gdt::F32), empty(&ctx, outer, Gdt::F32));
-            let (gdw, gdb) = (empty(&ctx, d, Gdt::F32), empty(&ctx, d, Gdt::F32));
+            let (gm, grs, gdw, gdb) = (
+                empty(&ctx, outer, Gdt::F32),
+                empty(&ctx, outer, Gdt::F32),
+                empty(&ctx, d, Gdt::F32),
+                empty(&ctx, d, Gdt::F32),
+            );
             let (xr, gr, wr, br, yr, dxr) =
                 (gx.raw(), gg.raw(), Some(gw.raw()), Some(gb.raw()), gy.raw(), gdx.raw());
             let (mr, rsr, dwr, dbr) = (gm.raw(), grs.raw(), Some(gdw.raw()), Some(gdb.raw()));
             let dw_tol = if outer >= 256 { 3e-2 } else { 8e-3 };
-            for portable in [false, true] {
-                let _fg = force_no_subgroups(portable);
+            for_portable(|_| {
                 rms_norm_forward_dtype(&ctx, xr, wr, yr, rsr, outer, d, eps, Gdt::F16).unwrap();
                 rms_norm_backward_dtype(&ctx, xr, gr, wr, rsr, dxr, dwr, outer, d, Gdt::F16).unwrap();
                 assert_close(&gy.to_vec().unwrap(), &y_rms, 6e-3, 5e-3, label);
@@ -323,7 +343,7 @@ fn rms_and_layer_norm_f16_and_extreme_backward_match_cpu() {
                 assert_close(&gdx.to_vec().unwrap(), &dx_ln, 8e-3, 6e-3, label);
                 assert_close(&gdw.to_vec().unwrap(), &dw_ln, dw_tol, 5e-3, label);
                 assert_close(&gdb.to_vec().unwrap(), &db_ln, dw_tol, 5e-3, label);
-            }
+            });
         }
     }
     assert_registered(&ctx);
@@ -340,9 +360,8 @@ fn layer_norm_and_rms_norm_f16_amp_mixed_and_uniform() {
     let g_up_f16 = g_up_f32.to_dtype(DType::F16).unwrap();
 
     // 1. Mixed AMP LayerNorm & RMSNorm (> f16::MAX overflow protection).
-    let (x16, w32, b32) =
-        (lift(&x_q, dev, DType::F16), lift(&w_f32, dev, DType::F32), lift(&b_f32, dev, DType::F32));
-    let [x32, wr, br] = [&x_q, &w_f32, &b_f32].map(|t| lift(t, dev, DType::F32));
+    let (x16, [w32, b32]) = (lift(&x_q, dev, DType::F16), lift_all([&w_f32, &b_f32], dev, DType::F32));
+    let [x32, wr, br] = lift_all([&x_q, &w_f32, &b_f32], dev, DType::F32);
     let (y16, y32) = (
         x16.layer_norm(Some(&w32), Some(&b32), 1e-5).unwrap(),
         x32.layer_norm(Some(&wr), Some(&br), 1e-5).unwrap(),

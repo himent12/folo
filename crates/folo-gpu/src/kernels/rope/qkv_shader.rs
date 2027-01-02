@@ -13,15 +13,9 @@ Q_OUT[out_b + i0] = XOUT(a0 * c - a1 * sn); Q_OUT[out_b + i1] = XOUT(a0 * sn + a
 const RMS_EXP_HDR: &str = "let am = red_max2(lid, lg, am_q, am_k); let eq = rms_exp(am.x, eps_q); let ek = rms_exp(am.y, eps_k);\n  var ss_q = 0.0; var ss_k = 0.0;";
 
 const QKV_COMMON: &str = "\
-fn is_fin(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u; }\n\
-fn scale_rstd(v: f32, rstd: f32) -> f32 {\n\
-  if (rstd > 0.0 && rstd < 1e-30) { return ldexp(v, -96i) * ldexp(rstd, 96i); }\n\
-  return v * rstd;\n\
-}\n\
-fn rms_exp(amax: f32, eps: f32) -> i32 {\n\
-  let e = select(0i, -96i, is_fin(amax) && amax >= 1e18);\n\
-  return select(e, 64i, amax > 0.0 && amax < 1e-18 && eps < 1e-25);\n\
-}\n";
+fn is_fin(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u; }
+fn scale_rstd(v: f32, rstd: f32) -> f32 { if (rstd > 0.0 && rstd < 1e-30) { return ldexp(v, -96i) * ldexp(rstd, 96i); } return v * rstd; }
+fn rms_exp(amax: f32, eps: f32) -> i32 { let e = select(0i, -96i, is_fin(amax) && amax >= 1e18); return select(e, 64i, amax > 0.0 && amax < 1e-18 && eps < 1e-25); }\n";
 
 fn clamp_t(spec: &Spec) -> u32 {
     match spec.get_u32("GRP", 16) {
@@ -156,25 +150,19 @@ fn gen_qkv_fwd(spec: &Spec, has_rope: bool, save_rstd: bool) -> String {
     );
 
     if !has_norm {
-        if has_rope {
-            let _ = writeln!(
-                s,
-                "  if (valid) {{ for (var k = lg; k < pairs; k += {t}u) {{\n\
-                 \x20   {ROPE_PAIR_IDX}\n\
-                 \x20   V_OUT[out_b + i0] = QKV[in_v + i0]; V_OUT[out_b + i1] = QKV[in_v + i1];\n\
-                 \x20   {ROPE_TRIG}\n\
-                 \x20   let a0 = XL(QKV[in_q + i0]); let a1 = XL(QKV[in_q + i1]);\n\
-                 \x20   let b0 = XL(QKV[in_k + i0]); let b1 = XL(QKV[in_k + i1]);\n\
-                 \x20   {ROPE_ROT_STORE}\n  }} }}\n}}"
-            );
-        } else {
-            let _ = writeln!(
-                s,
-                "  if (valid) {{ for (var j = lg; j < hd; j += {t}u) {{\n\
-                 \x20   Q_OUT[out_b + j] = QKV[in_q + j]; K_OUT[out_b + j] = QKV[in_k + j]; V_OUT[out_b + j] = QKV[in_v + j];\n\
-                 \x20 }} }}\n}}"
-            );
-        }
+        let _ = writeln!(
+            s,
+            "{}",
+            if has_rope {
+                format!(
+                    "  if (valid) {{ for (var k = lg; k < pairs; k += {t}u) {{ {ROPE_PAIR_IDX} V_OUT[out_b + i0] = QKV[in_v + i0]; V_OUT[out_b + i1] = QKV[in_v + i1]; {ROPE_TRIG} let a0 = XL(QKV[in_q + i0]); let a1 = XL(QKV[in_q + i1]); let b0 = XL(QKV[in_k + i0]); let b1 = XL(QKV[in_k + i1]); {ROPE_ROT_STORE} }} }}\n}}"
+                )
+            } else {
+                format!(
+                    "  if (valid) {{ for (var j = lg; j < hd; j += {t}u) {{ Q_OUT[out_b + j] = QKV[in_q + j]; K_OUT[out_b + j] = QKV[in_k + j]; V_OUT[out_b + j] = QKV[in_v + j]; }} }}\n}}"
+                )
+            }
+        );
         return s;
     }
 
@@ -182,10 +170,7 @@ fn gen_qkv_fwd(spec: &Spec, has_rope: bool, save_rstd: bool) -> String {
         if has_rope {
             let _ = writeln!(
                 s,
-                "{loop_hdr}\n    {ROPE_PAIR_IDX}\n\
-                 \x20   let a0 = scale_rstd({q0}, rq){}; let a1 = scale_rstd({q1}, rq){};\n\
-                 \x20   let b0 = scale_rstd({k0}, rk){}; let b1 = scale_rstd({k1}, rk){};\n\
-                 \x20   {ROPE_TRIG}\n    {ROPE_ROT_STORE}\n  }} }}\n}}",
+                "{loop_hdr} {ROPE_PAIR_IDX} let a0 = scale_rstd({q0}, rq){}; let a1 = scale_rstd({q1}, rq){}; let b0 = scale_rstd({k0}, rk){}; let b1 = scale_rstd({k1}, rk){}; {ROPE_TRIG} {ROPE_ROT_STORE} }} }}\n}}",
                 wq("i0"),
                 wq("i1"),
                 wk("i0"),
@@ -194,7 +179,7 @@ fn gen_qkv_fwd(spec: &Spec, has_rope: bool, save_rstd: bool) -> String {
         } else {
             let _ = writeln!(
                 s,
-                "{loop_hdr}\n    Q_OUT[out_b + j] = XOUT(scale_rstd({q0}, rq){}); K_OUT[out_b + j] = XOUT(scale_rstd({k0}, rk){});\n  }} }}\n}}",
+                "{loop_hdr} Q_OUT[out_b + j] = XOUT(scale_rstd({q0}, rq){}); K_OUT[out_b + j] = XOUT(scale_rstd({k0}, rk){}); }} }}\n}}",
                 wq("j"),
                 wk("j"),
             );
@@ -203,22 +188,10 @@ fn gen_qkv_fwd(spec: &Spec, has_rope: bool, save_rstd: bool) -> String {
     if t <= 32 && has_rope {
         let _ = writeln!(
             s,
-            "  var q0 = array<f32, 2>(0.0, 0.0); var q1 = array<f32, 2>(0.0, 0.0);\n\
-             \x20 var k0 = array<f32, 2>(0.0, 0.0); var k1 = array<f32, 2>(0.0, 0.0);\n\
-             \x20 var am_q = 0.0; var am_k = 0.0;\n\
-             \x20 for (var u = 0u; u < 2u; u += 1u) {{ let k = lg + u * {t}u; if (valid && k < pairs) {{\n\
-             \x20   {ROPE_PAIR_IDX}\n\
-             \x20   V_OUT[out_b + i0] = QKV[in_v + i0]; V_OUT[out_b + i1] = QKV[in_v + i1];\n\
-             \x20   let a0 = XL(QKV[in_q + i0]); let a1 = XL(QKV[in_q + i1]);\n\
-             \x20   let b0 = XL(QKV[in_k + i0]); let b1 = XL(QKV[in_k + i1]);\n\
-             \x20   q0[u] = a0; q1[u] = a1; k0[u] = b0; k1[u] = b1;\n\
-             \x20   am_q = max(am_q, max(abs(a0), abs(a1))); am_k = max(am_k, max(abs(b0), abs(b1)));\n\
-             \x20 }} }}\n\
-             \x20 {RMS_EXP_HDR}\n\
-             \x20 for (var u = 0u; u < 2u; u += 1u) {{ if (valid && lg + u * {t}u < pairs) {{\n\
-             \x20   let sq0 = ldexp(q0[u], eq); let sq1 = ldexp(q1[u], eq); let sk0 = ldexp(k0[u], ek); let sk1 = ldexp(k1[u], ek);\n\
-             \x20   ss_q += sq0 * sq0 + sq1 * sq1; ss_k += sk0 * sk0 + sk1 * sk1;\n\
-             \x20 }} }}\n{rstd_tail}"
+            "  var q0 = array<f32, 2>(0.0, 0.0); var q1 = array<f32, 2>(0.0, 0.0); var k0 = array<f32, 2>(0.0, 0.0); var k1 = array<f32, 2>(0.0, 0.0); var am_q = 0.0; var am_k = 0.0;
+  for (var u = 0u; u < 2u; u += 1u) {{ let k = lg + u * {t}u; if (valid && k < pairs) {{ {ROPE_PAIR_IDX} V_OUT[out_b + i0] = QKV[in_v + i0]; V_OUT[out_b + i1] = QKV[in_v + i1]; let a0 = XL(QKV[in_q + i0]); let a1 = XL(QKV[in_q + i1]); let b0 = XL(QKV[in_k + i0]); let b1 = XL(QKV[in_k + i1]); q0[u] = a0; q1[u] = a1; k0[u] = b0; k1[u] = b1; am_q = max(am_q, max(abs(a0), abs(a1))); am_k = max(am_k, max(abs(b0), abs(b1))); }} }}
+  {RMS_EXP_HDR}
+  for (var u = 0u; u < 2u; u += 1u) {{ if (valid && lg + u * {t}u < pairs) {{ let sq0 = ldexp(q0[u], eq); let sq1 = ldexp(q1[u], eq); let sk0 = ldexp(k0[u], ek); let sk1 = ldexp(k1[u], ek); ss_q += sq0 * sq0 + sq1 * sq1; ss_k += sk0 * sk0 + sk1 * sk1; }} }}\n{rstd_tail}"
         );
         emit_out(
             &mut s,
@@ -230,16 +203,10 @@ fn gen_qkv_fwd(spec: &Spec, has_rope: bool, save_rstd: bool) -> String {
     } else if t <= 32 {
         let _ = writeln!(
             s,
-            "  var qv = array<f32, 4>(0.0, 0.0, 0.0, 0.0); var kv = array<f32, 4>(0.0, 0.0, 0.0, 0.0);\n\
-             \x20 var am_q = 0.0; var am_k = 0.0;\n\
-             \x20 for (var u = 0u; u < 4u; u += 1u) {{ let j = lg + u * {t}u; if (valid && j < hd) {{\n\
-             \x20   V_OUT[out_b + j] = QKV[in_v + j]; let a = XL(QKV[in_q + j]); let b = XL(QKV[in_k + j]);\n\
-             \x20   qv[u] = a; kv[u] = b; am_q = max(am_q, abs(a)); am_k = max(am_k, abs(b));\n\
-             \x20 }} }}\n\
-             \x20 {RMS_EXP_HDR}\n\
-             \x20 for (var u = 0u; u < 4u; u += 1u) {{ if (valid && lg + u * {t}u < hd) {{\n\
-             \x20   let sq = ldexp(qv[u], eq); let sk = ldexp(kv[u], ek); ss_q += sq * sq; ss_k += sk * sk;\n\
-             \x20 }} }}\n{rstd_tail}"
+            "  var qv = array<f32, 4>(0.0, 0.0, 0.0, 0.0); var kv = array<f32, 4>(0.0, 0.0, 0.0, 0.0); var am_q = 0.0; var am_k = 0.0;
+  for (var u = 0u; u < 4u; u += 1u) {{ let j = lg + u * {t}u; if (valid && j < hd) {{ V_OUT[out_b + j] = QKV[in_v + j]; let a = XL(QKV[in_q + j]); let b = XL(QKV[in_k + j]); qv[u] = a; kv[u] = b; am_q = max(am_q, abs(a)); am_k = max(am_k, abs(b)); }} }}
+  {RMS_EXP_HDR}
+  for (var u = 0u; u < 4u; u += 1u) {{ if (valid && lg + u * {t}u < hd) {{ let sq = ldexp(qv[u], eq); let sk = ldexp(kv[u], ek); ss_q += sq * sq; ss_k += sk * sk; }} }}\n{rstd_tail}"
         );
         emit_out(
             &mut s,
@@ -249,14 +216,10 @@ fn gen_qkv_fwd(spec: &Spec, has_rope: bool, save_rstd: bool) -> String {
     } else {
         let _ = writeln!(
             s,
-            "  var am_q = 0.0; var am_k = 0.0;\n\
-             \x20 if (valid) {{ for (var j = lg; j < hd; j += {t}u) {{\n\
-             \x20   V_OUT[out_b + j] = QKV[in_v + j]; am_q = max(am_q, abs(XL(QKV[in_q + j]))); am_k = max(am_k, abs(XL(QKV[in_k + j])));\n\
-             \x20 }} }}\n\
-             \x20 {RMS_EXP_HDR}\n\
-             \x20 if (valid) {{ for (var j = lg; j < hd; j += {t}u) {{\n\
-             \x20   let sq = ldexp(XL(QKV[in_q + j]), eq); let sk = ldexp(XL(QKV[in_k + j]), ek); ss_q += sq * sq; ss_k += sk * sk;\n\
-             \x20 }} }}\n{rstd_tail}"
+            "  var am_q = 0.0; var am_k = 0.0;
+  if (valid) {{ for (var j = lg; j < hd; j += {t}u) {{ V_OUT[out_b + j] = QKV[in_v + j]; am_q = max(am_q, abs(XL(QKV[in_q + j]))); am_k = max(am_k, abs(XL(QKV[in_k + j]))); }} }}
+  {RMS_EXP_HDR}
+  if (valid) {{ for (var j = lg; j < hd; j += {t}u) {{ let sq = ldexp(XL(QKV[in_q + j]), eq); let sk = ldexp(XL(QKV[in_k + j]), ek); ss_q += sq * sq; ss_k += sk * sk; }} }}\n{rstd_tail}"
         );
         let hdr = if has_rope {
             format!("  if (valid) {{ for (var k = lg; k < pairs; k += {t}u) {{")

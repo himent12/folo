@@ -3,7 +3,6 @@ fn tanh_safe(x: vec4<f32>) -> vec4<f32> {
     let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
     return select(select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0)), x, is_nan);
 }
-
 fn unary4(op: u32, x: vec4<f32>, a: f32) -> vec4<f32> {
     let zero = vec4<f32>(0.0); let one = vec4<f32>(1.0);
     switch op {
@@ -11,21 +10,11 @@ fn unary4(op: u32, x: vec4<f32>, a: f32) -> vec4<f32> {
         case 4u: { return inverseSqrt(x); } case 5u: { return -x; } case 6u: { return abs(x); }
         case 7u: { return one / (one + exp(-x)); } case 8u: { return x / (one + exp(-x)); }
         case 9u: { return max(x, zero); } case 10u: { return tanh_safe(x); }
-        case 11u: {
-            let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0));
-            let raw = 0.5 * xc * (one + tanh_safe(0.7978845608028654 * (xc + 0.044715 * xc * xc * xc)));
-            let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
-            return select(select(raw, select(zero, x, x >= zero), abs(x) >= vec4<f32>(10.0)), x, is_nan);
-        }
-        case 12u: { return select(x * a, x, x >= zero); }
-        case 13u: { return x * clamp(x + 3.0, zero, vec4<f32>(6.0)) / 6.0; }
-        case 14u: { return clamp(x / 6.0 + 0.5, zero, one); }
-        case 15u: { return x * x; } case 16u: { return one / x; }
-        case 17u: { return sin(x); } case 18u: { return cos(x); }
-        case 19u: { return floor(x); } case 20u: { return ceil(x); }
-        case 21u: { return clamp(x, zero, vec4<f32>(6.0)); }
-        default: { return x; }
+        case 11u: { let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0)); let raw = 0.5 * xc * (one + tanh_safe(0.7978845608028654 * (xc + 0.044715 * xc * xc * xc))); let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); return select(select(raw, select(zero, x, x >= zero), abs(x) >= vec4<f32>(10.0)), x, is_nan); }
+        case 12u: { return select(x * a, x, x >= zero); } case 13u: { return x * clamp(x + 3.0, zero, vec4<f32>(6.0)) / 6.0; }
+        case 14u: { return clamp(x / 6.0 + 0.5, zero, one); } case 15u: { return x * x; } case 16u: { return one / x; }
+        case 17u: { return sin(x); } case 18u: { return cos(x); } case 19u: { return floor(x); } case 20u: { return ceil(x); }
+        case 21u: { return clamp(x, zero, vec4<f32>(6.0)); } default: { return x; }
     }
 }
-
 fn unary1(op: u32, x: f32, a: f32) -> f32 { return unary4(op, vec4<f32>(x), a).x; }

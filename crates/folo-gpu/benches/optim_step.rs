@@ -158,20 +158,12 @@ fn build_layout(
         groups_map.entry((kind, dist)).or_default().push((name, t));
     }
 
-    let base_lr = 1e-4;
-    let bb_scale = 0.25;
-    let layer_decay = 0.75_f64;
+    let (base_lr, bb_scale, layer_decay) = (1e-4, 0.25, 0.75_f64);
     let mut groups = Vec::with_capacity(groups_map.len());
     let mut all_params = Vec::with_capacity(named_live.len());
     for ((kind, dist), params) in groups_map {
-        for (_, p) in &params {
-            all_params.push(p.clone());
-        }
-        let base_name = match kind {
-            0 => "decay",
-            1 => "bn",
-            _ => "bias",
-        };
+        all_params.extend(params.iter().map(|(_, p)| p.clone()));
+        let base_name = ["decay", "bn", "bias"][kind as usize];
         let (name, lr) = if dist == usize::MAX {
             (base_name.to_string(), base_lr)
         } else {
@@ -215,11 +207,8 @@ fn run_legacy_unscale_clip(ctx: &GpuContext, bufs: &[&Tensor], inv_scale: f32, m
     let dl = folo_gpu::download_deferred(ctx, &r).unwrap();
     let (max_f, pre_f) = (max_norm as f32, inv_scale as f64);
     let clip = r.mul(&root).unwrap().gt(&h.mul_scalar((max_norm / pre_f) as f32).unwrap()).unwrap();
-    let k = h
-        .mul_scalar(max_f)
-        .unwrap()
-        .div(&r.add(&h.mul(&h).unwrap().mul_scalar((1e-6 / pre_f) as f32).unwrap()).unwrap())
-        .unwrap();
+    let denom = r.add(&h.mul(&h).unwrap().mul_scalar((1e-6 / pre_f) as f32).unwrap()).unwrap();
+    let k = h.mul_scalar(max_f).unwrap().div(&denom).unwrap();
     let keep = one.mul_scalar(inv_scale).unwrap();
     let (f1, f2) = (clip.where_cond(&h, &keep).unwrap(), clip.where_cond(&k, &one).unwrap());
     // Cap storage slots to 18 (J <= 16) to simulate legacy `scale_many` packing.
@@ -323,11 +312,7 @@ macro_rules! pair_bench {
 
 fn print_row(label: &str, d_old: usize, old_ms: f64, d_new: usize, new_ms: f64) {
     println!(
-        "  {label:<32} legacy {:>3} disp {:>6.3} ms  |  fused {:>3} disp {:>6.3} ms  |  {:>5.2}x",
-        d_old,
-        old_ms,
-        d_new,
-        new_ms,
+        "  {label:<32} legacy {d_old:>3} disp {old_ms:>6.3} ms  |  fused {d_new:>3} disp {new_ms:>6.3} ms  |  {:>5.2}x",
         old_ms / new_ms
     );
 }
@@ -478,43 +463,25 @@ fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
     load_acc(&mut acc, &params, &grad_steady);
     let mut step_ctr = 5u64;
     let (a_old, a_new) = pair_bench!(
-        ctx,
-        SAMPLES,
+        ctx, SAMPLES,
         prep_a: (),
         run_a: |()| {
             let _sc = folo_gpu::profile::scope(|| "3_adamw_legacy".into());
-            run_legacy_adamw_llrd(
-                &legacy_groups,
-                &legacy_m,
-                &legacy_v,
-                &grad_steady,
-                &legacy_shadow_params,
-                step_ctr,
-            );
+            run_legacy_adamw_llrd(&legacy_groups, &legacy_m, &legacy_v, &grad_steady, &legacy_shadow_params, step_ctr);
             step_ctr += 1;
         },
         prep_b: (),
-        run_b: {
-            let _sc = folo_gpu::profile::scope(|| "3_adamw_fused".into());
-            opt.step(&acc).unwrap();
-        },
+        run_b: { let _sc = folo_gpu::profile::scope(|| "3_adamw_fused".into()); opt.step(&acc).unwrap(); },
     );
     print_row("AdamW (LLRD) + F16 refresh", ops_opt_old.len(), a_old, ops_opt_new.len(), a_new);
 
     // 4. ModelEma::update (simulated legacy J<=16 vs J<=30)
     let (e_old, e_new) = pair_bench!(
-        ctx,
-        SAMPLES,
+        ctx, SAMPLES,
         prep_a: (),
-        run_a: |()| {
-            let _sc = folo_gpu::profile::scope(|| "4_ema_legacy".into());
-            run_legacy_ema(&mut ema_leg);
-        },
+        run_a: |()| { let _sc = folo_gpu::profile::scope(|| "4_ema_legacy".into()); run_legacy_ema(&mut ema_leg); },
         prep_b: (),
-        run_b: {
-            let _sc = folo_gpu::profile::scope(|| "4_ema_fused".into());
-            ema.update(&live).unwrap();
-        },
+        run_b: { let _sc = folo_gpu::profile::scope(|| "4_ema_fused".into()); ema.update(&live).unwrap(); },
     );
     print_row("ModelEma::update (sim J<=16/30)", ops_ema_old.len(), e_old, ops_ema_new.len(), e_new);
 
@@ -526,29 +493,17 @@ fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
         ("FULL AMP STEP (clipped)", &grad_templates_clipped, 1.0),
     ] {
         let (old_ms, new_ms) = pair_bench!(
-            ctx,
-            SAMPLES,
+            ctx, SAMPLES,
             prep_a: clone_grads(templates),
             run_a: |leg_bufs| {
                 let refs: Vec<&Tensor> = leg_bufs.iter().collect();
                 run_legacy_unscale_clip(ctx, &refs, inv_scale, max_norm);
-                run_legacy_adamw_llrd(
-                    &legacy_groups,
-                    &legacy_m,
-                    &legacy_v,
-                    &leg_bufs,
-                    &legacy_shadow_params,
-                    step_ctr,
-                );
+                run_legacy_adamw_llrd(&legacy_groups, &legacy_m, &legacy_v, &leg_bufs, &legacy_shadow_params, step_ctr);
                 run_legacy_ema(&mut ema_leg);
                 step_ctr += 1;
             },
             prep_b: load_acc(&mut acc, &params, templates),
-            run_b: {
-                run_fused_unscale(&mut acc, inv_scale, max_norm);
-                opt.step(&acc).unwrap();
-                ema.update(&live).unwrap();
-            },
+            run_b: { run_fused_unscale(&mut acc, inv_scale, max_norm); opt.step(&acc).unwrap(); ema.update(&live).unwrap(); },
         );
         print_row(label, d_old, old_ms, d_new, new_ms);
     }

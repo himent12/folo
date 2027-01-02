@@ -537,22 +537,22 @@ impl Cache {
         drop((gone, old_pool));
     }
 
+    fn live_tls_bytes(&self) -> usize {
+        self.live_slots()
+            .into_iter()
+            .fold(0usize, |sum, e| sum.saturating_add(e.live_bytes.load(Ordering::Acquire)))
+    }
+
     #[cfg(test)]
     fn tls_bytes(&self) -> usize {
-        let mut sum = 0usize;
-        for entry in self.live_slots() {
-            sum = sum.saturating_add(entry.live_bytes.load(Ordering::Acquire));
-        }
-        sum.min(self.tls_credit.load(Ordering::Acquire))
+        self.live_tls_bytes().min(self.tls_credit.load(Ordering::Acquire))
     }
 
     fn bytes(&self) -> usize {
-        let mut tls = 0usize;
-        for entry in self.live_slots() {
-            tls = tls.saturating_add(entry.live_bytes.load(Ordering::Acquire));
-        }
-        let total = self.pool_bytes.load(Ordering::Acquire).saturating_add(tls);
-        total.min(self.total_credit.load(Ordering::Acquire))
+        self.pool_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.live_tls_bytes())
+            .min(self.total_credit.load(Ordering::Acquire))
     }
 
     fn take_from_pool(&self, n: usize) -> Option<Vec<f32>> {

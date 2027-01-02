@@ -174,46 +174,24 @@ fn raw_flash_attn_rejects_aliased_writable_buffers() {
         assert!(flash_attn_forward_masked(&ctx, q.raw(), k.raw(), v.raw(), out, lse_opt, km, c).is_err());
     }
 
-    // Backward read-read aliasing is permitted; writable aliasing is rejected.
-    let ok_grads = FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) };
-    flash_attn_backward_masked(
-        &ctx,
-        q.raw(),
-        q.raw(),
-        v.raw(),
-        o.raw(),
-        o.raw(),
-        lse.raw(),
-        km,
-        ok_grads,
-        cfg,
-    )
-    .unwrap();
+    let bwd = |q_b, k_b, v_b, o_b, go_b, l_b, grads, c| {
+        flash_attn_backward_masked(&ctx, q_b, k_b, v_b, o_b, go_b, l_b, km, grads, c)
+    };
+    let (qr, kr, vr, or, gor, lr, dqr, dkr, dvr, mr) =
+        (q.raw(), k.raw(), v.raw(), o.raw(), go.raw(), lse.raw(), dq.raw(), dk.raw(), dv.raw(), mask.raw());
+    let g_of = |a, b, c| FlashAttnGradOut { dq: a, dk: b, dv: c };
+    bwd(qr, qr, vr, or, or, lr, g_of(Some(dqr), Some(dkr), Some(dvr)), cfg).unwrap();
     for (bad, c) in [
-        (FlashAttnGradOut { dq: Some(q.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) }, cfg),
-        (FlashAttnGradOut { dq: Some(mask.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) }, cfg),
-        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(k.raw()), dv: Some(dv.raw()) }, cfg),
-        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(o.raw()) }, cfg),
-        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dq.raw()), dv: Some(dv.raw()) }, cfg),
-        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dk.raw()) }, cfg),
-        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(mask.raw()), dv: None }, cfg),
-        (FlashAttnGradOut { dq: Some(q.raw()), dk: None, dv: None }, cfg_z),
+        (g_of(Some(qr), Some(dkr), Some(dvr)), cfg),
+        (g_of(Some(mr), Some(dkr), Some(dvr)), cfg),
+        (g_of(Some(dqr), Some(kr), Some(dvr)), cfg),
+        (g_of(Some(dqr), Some(dkr), Some(or)), cfg),
+        (g_of(Some(dqr), Some(dqr), Some(dvr)), cfg),
+        (g_of(Some(dqr), Some(dkr), Some(dkr)), cfg),
+        (g_of(Some(dqr), Some(mr), None), cfg),
+        (g_of(Some(qr), None, None), cfg_z),
     ] {
-        assert!(
-            flash_attn_backward_masked(
-                &ctx,
-                q.raw(),
-                k.raw(),
-                v.raw(),
-                o.raw(),
-                go.raw(),
-                lse.raw(),
-                km,
-                bad,
-                c
-            )
-            .is_err()
-        );
+        assert!(bwd(qr, kr, vr, or, gor, lr, bad, c).is_err());
     }
 }
 

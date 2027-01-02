@@ -67,16 +67,15 @@ fn legacy_host_iou_and_golsd2(
         let _g = no_grad();
         let bins = packed_t.narrow(0, 8 * n_fg, reg_max).unwrap().reshape([1, 1, reg_max]).unwrap();
         let box_idx = all_idx.narrow(0, n_fg, n_fg * ch).unwrap();
-        let gathered = box_raw
-            .contiguous()
+        let gathered =
+            box_raw.contiguous().unwrap().reshape([b * ch * a]).unwrap().index_select(0, &box_idx).unwrap();
+        let ltrb = common::to_f32(&gathered.reshape([4, n_fg, reg_max]).unwrap())
+            .softmax(-1)
             .unwrap()
-            .reshape([b * ch * a])
+            .mul(&bins)
             .unwrap()
-            .index_select(0, &box_idx)
-            .unwrap()
-            .reshape([4, n_fg, reg_max])
+            .sum(2, false)
             .unwrap();
-        let ltrb = common::to_f32(&gathered).softmax(-1).unwrap().mul(&bins).unwrap().sum(2, false).unwrap();
         let row = |r: usize| packed_t.narrow(0, r * n_fg, n_fg).unwrap();
         let side = |s: usize| ltrb.narrow(0, s, 1).unwrap().squeeze(0).unwrap();
         let (px, py, gx1, gy1, gx2, gy2, area_gt) = (row(0), row(1), row(2), row(3), row(4), row(5), row(6));
@@ -105,17 +104,14 @@ fn legacy_host_iou_and_golsd2(
     let (inv_t, scale) =
         (1.0 / golsd_temp, (b as f32) * (golsd_weight / 2.0) * golsd_temp * golsd_temp / (4.0 * tss));
     let gather_fg = |src: &Tensor, idx_t: &Tensor| {
-        common::to_f32(src)
+        let g = common::to_f32(src)
             .contiguous()
             .unwrap()
             .reshape([b * ch * a])
             .unwrap()
             .index_select(0, idx_t)
-            .unwrap()
-            .reshape([n_fg, 4, reg_max])
-            .unwrap()
-            .mul_scalar(inv_t)
-            .unwrap()
+            .unwrap();
+        g.reshape([n_fg, 4, reg_max]).unwrap().mul_scalar(inv_t).unwrap()
     };
     for early in [early0, early1] {
         let idx_box: Vec<u32> = fg
@@ -249,17 +245,9 @@ fn main() {
                 || _ = fused().backward_with(&seed).unwrap(),
             );
             println!(
-                "{label:<28} {:<4} {:>8.2} {:>8.2} {:>6.2}x {:>9.1} {:>9.2} {:>9.1} {:>9.1} {:>6} {:>6}",
+                "{label:<28} {:<4} {l_ms:>8.2} {f_ms:>8.2} {:>6.2}x {l_tp:>9.1} {f_tp:>9.2} {l_pk:>9.1} {f_pk:>9.1} {l_wt:>6} {f_wt:>6}",
                 common::dt_label(dt),
-                l_ms,
-                f_ms,
-                l_ms / f_ms,
-                l_tp,
-                f_tp,
-                l_pk,
-                f_pk,
-                l_wt,
-                f_wt,
+                l_ms / f_ms
             );
             drop((iou_t, early0, early1));
             ctx.release_memory().unwrap();

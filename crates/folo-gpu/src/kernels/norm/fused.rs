@@ -345,24 +345,21 @@ pub(super) fn push_bwd_stream_pass(
         let (pair_op, tail_op) = if pass2 {
             (
                 format!(
-                    "DX[{d0}] = OUT(scale * (dz0 - db_n - xh0 * dw_n));\n    DX[{d1}] = OUT(scale * (dz1 - db_n - xh1 * dw_n));"
+                    "DX[{d0}] = OUT(scale * (dz0 - db_n - xh0 * dw_n)); DX[{d1}] = OUT(scale * (dz1 - db_n - xh1 * dw_n));"
                 ),
                 format!("DX[{dx_ref}] = OUT(scale * (dz - db_n - xh * dw_n));"),
             )
         } else {
-            ("a1 += dz0 + dz1;\n    a2 += dz0 * xh0 + dz1 * xh1;".into(), "a1 += dz; a2 += dz * xh;".into())
+            ("a1 += dz0 + dz1; a2 += dz0 * xh0 + dz1 * xh1;".into(), "a1 += dz; a2 += dz * xh;".into())
         };
         let _ = write!(
             s,
-            "  loop {{\n    if (e + {wg}u >= {end}) {{ break; }}\n\
-             \x20   let xi0 = x_idx;{} {adv}\n    let xi1 = x_idx;{} {adv}\n\
-             \x20   let xv0 = V4(X[xi0]); let gv0 = V4(G[{g0}]); let xv1 = V4(X[xi1]); let gv1 = V4(G[{g1}]);\n\
-             \x20   let xh0 = (xv0 - vec4<f32>(m)) * inv; var dz0 = gv0; if (ACT != 0u) {{ dz0 *= bn_act_grad(xh0 * wc + vec4<f32>(bc)); }}\n\
-             \x20   let xh1 = (xv1 - vec4<f32>(m)) * inv; var dz1 = gv1; if (ACT != 0u) {{ dz1 *= bn_act_grad(xh1 * wc + vec4<f32>(bc)); }}\n\
-             \x20   {pair_op}\n  }}\n\
-             \x20 if (e < {end}) {{\n\
-             \x20   let xh = (V4(X[x_idx]) - vec4<f32>(m)) * inv; var dz = V4(G[{g_ref}]); if (ACT != 0u) {{ dz *= bn_act_grad(xh * wc + vec4<f32>(bc)); }}\n\
-             \x20   {tail_op}\n  }}\n",
+            "  loop {{ if (e + {wg}u >= {end}) {{ break; }} let xi0 = x_idx;{} {adv} let xi1 = x_idx;{} {adv}
+    let xv0 = V4(X[xi0]); let gv0 = V4(G[{g0}]); let xv1 = V4(X[xi1]); let gv1 = V4(G[{g1}]);
+    let xh0 = (xv0 - vec4<f32>(m)) * inv; var dz0 = gv0; if (ACT != 0u) {{ dz0 *= bn_act_grad(xh0 * wc + vec4<f32>(bc)); }}
+    let xh1 = (xv1 - vec4<f32>(m)) * inv; var dz1 = gv1; if (ACT != 0u) {{ dz1 *= bn_act_grad(xh1 * wc + vec4<f32>(bc)); }}
+    {pair_op} }}
+  if (e < {end}) {{ let xh = (V4(X[x_idx]) - vec4<f32>(m)) * inv; var dz = V4(G[{g_ref}]); if (ACT != 0u) {{ dz *= bn_act_grad(xh * wc + vec4<f32>(bc)); }} {tail_op} }}\n",
             save(0),
             save(1),
         );
@@ -372,12 +369,9 @@ pub(super) fn push_bwd_stream_pass(
         } else {
             "a1.x += dz; a2.x += dz * xh;".into()
         };
-        let _ = write!(
+        let _ = writeln!(
             s,
-            "  loop {{\n    if (e >= {end}) {{ break; }}\n\
-             \x20   let xh = (V4(X[x_idx]).x - m) * inv; var dz = V4(G[{g_ref}]).x;\n\
-             \x20   if (ACT != 0u) {{ dz *= bn_act_grad_f32(xh * wc + bc); }}\n\
-             \x20   {step_op}\n    {adv}\n  }}\n"
+            "  loop {{ if (e >= {end}) {{ break; }} let xh = (V4(X[x_idx]).x - m) * inv; var dz = V4(G[{g_ref}]).x; if (ACT != 0u) {{ dz *= bn_act_grad_f32(xh * wc + bc); }} {step_op} {adv} }}"
         );
     }
 }

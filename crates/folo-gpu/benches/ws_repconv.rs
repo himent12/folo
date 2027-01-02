@@ -46,14 +46,9 @@ impl Layer {
             return ws_repconv_fold(&self.w3x3, &self.w1x3, &self.w3x1, &self.w1x1, self.gamma_id.as_ref())
                 .unwrap();
         }
-        let mut w = self
-            .w3x3
-            .add(&self.w1x3.pad(&[(1, 1), (0, 0)], 0.0).unwrap())
-            .unwrap()
-            .add(&self.w3x1.pad(&[(0, 0), (1, 1)], 0.0).unwrap())
-            .unwrap()
-            .add(&self.w1x1.pad(&[(1, 1), (1, 1)], 0.0).unwrap())
-            .unwrap();
+        let mut w = self.w3x3.add(&self.w1x3.pad(&[(1, 1), (0, 0)], 0.0).unwrap()).unwrap();
+        w = w.add(&self.w3x1.pad(&[(0, 0), (1, 1)], 0.0).unwrap()).unwrap();
+        w = w.add(&self.w1x1.pad(&[(1, 1), (1, 1)], 0.0).unwrap()).unwrap();
         if let (Some(g), Some(eye)) = (&self.gamma_id, &self.eye) {
             let c = self.w3x3.dims()[0];
             let id = g.reshape([c, 1]).unwrap().mul(eye).unwrap().reshape([c, c, 1, 1]).unwrap();
@@ -143,18 +138,12 @@ fn main() {
             };
             let (u_ms, f_ms) = common::time_pair::<7, 3>(&ctx, repeats, 1e3, || run(false), || run(true));
             println!(
-                "{:<24} {:<4} {:>8.3} {:>8.3} {:>7.2}x {:>10} {:>10} {:>10.1} {:>10.1} {:>10.1} {:>9.1}",
+                "{:<24} {:<4} {u_ms:>8.3} {f_ms:>8.3} {:>7.2}x {u_disp:>10} {f_disp:>10} {:>10.1} {f_live:>10.1} {:>10.1} {f_pk:>9.1}",
                 format!("{name} ({} blks)", layers.len()),
                 common::dt_label(dt),
-                u_ms,
-                f_ms,
                 u_ms / f_ms,
-                u_disp,
-                f_disp,
                 u_live + eye_mb,
-                f_live,
-                u_pk + eye_mb,
-                f_pk,
+                u_pk + eye_mb
             );
             drop(layers);
             ctx.release_memory().unwrap();

@@ -69,6 +69,26 @@ pub(super) struct QkvKernelCfg<'a> {
 
 // ---------- Scalar building blocks & extreme-magnitude cold path ----------
 
+#[derive(Clone, Copy)]
+struct Isa {
+    #[cfg(target_arch = "x86_64")]
+    avx2: bool,
+    #[cfg(target_arch = "x86_64")]
+    fma: bool,
+}
+
+impl Isa {
+    #[inline(always)]
+    fn detect() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            avx2: has_avx2(),
+            #[cfg(target_arch = "x86_64")]
+            fma: has_avx2_fma(),
+        }
+    }
+}
+
 #[inline(always)]
 pub(super) fn rotate_2d_head_scalar<const INV: bool>(
     src: &[f32],
@@ -80,14 +100,10 @@ pub(super) fn rotate_2d_head_scalar<const INV: bool>(
     sw_r: &[f32],
 ) {
     for j in 0..q {
-        let (a, b, c) = (src[j], src[q + j], ch_r[j]);
-        let s = if INV { -sh_r[j] } else { sh_r[j] };
-        dst[j] = a * c - b * s;
-        dst[q + j] = a * s + b * c;
-        let (a, b, c) = (src[2 * q + j], src[3 * q + j], cw_r[j]);
-        let s = if INV { -sw_r[j] } else { sw_r[j] };
-        dst[2 * q + j] = a * c - b * s;
-        dst[3 * q + j] = a * s + b * c;
+        for (o0, o1, c, s) in [(j, q + j, ch_r[j], sh_r[j]), (2 * q + j, 3 * q + j, cw_r[j], sw_r[j])] {
+            let (a, b, s) = (src[o0], src[o1], if INV { -s } else { s });
+            (dst[o0], dst[o1]) = (a * c - b * s, a * s + b * c);
+        }
     }
 }
 
@@ -95,11 +111,7 @@ pub(super) fn rotate_2d_head_scalar<const INV: bool>(
 /// or encounters non-finite inputs. Matches the reference `rms_rstd_cpu` formula on every IEEE-754 edge case.
 #[cold]
 fn rms_rstd_cold(xs: &[f32], eps: f32) -> (f32, f32, f32) {
-    let (mut sq, mut amax) = (0.0f32, 0.0f32);
-    for &v in xs {
-        sq += v * v;
-        amax = amax.max(v.abs());
-    }
+    let (sq, amax) = xs.iter().fold((0.0f32, 0.0f32), |(sq, am), &v| (sq + v * v, am.max(v.abs())));
     let (ms, eps_sqrt) = (sq / (xs.len() as f32), eps.sqrt());
     if !sq.is_nan() && (sq.is_infinite() || (ms < 1e-30 && eps < 1e-30)) && amax > 0.0 && amax.is_finite() {
         let s = amax.max(eps_sqrt) as f64;
@@ -116,17 +128,14 @@ fn apply_scale_rope(dst: &mut [f32], rope_rows: Option<RopeRow<'_>>, scale: impl
     if let Some(rr) = rope_rows {
         let q = rr.q;
         for j in 0..q {
-            let (a, b, c, s) = (scale(j), scale(q + j), rr.ch[j], rr.sh[j]);
-            dst[j] = a * c - b * s;
-            dst[q + j] = a * s + b * c;
-            let (a, b, c, s) = (scale(2 * q + j), scale(3 * q + j), rr.cw[j], rr.sw[j]);
-            dst[2 * q + j] = a * c - b * s;
-            dst[3 * q + j] = a * s + b * c;
+            for (o0, o1, c, s) in [(j, q + j, rr.ch[j], rr.sh[j]), (2 * q + j, 3 * q + j, rr.cw[j], rr.sw[j])]
+            {
+                let (a, b) = (scale(o0), scale(o1));
+                (dst[o0], dst[o1]) = (a * c - b * s, a * s + b * c);
+            }
         }
     } else {
-        for (j, out) in dst.iter_mut().enumerate() {
-            *out = scale(j);
-        }
+        dst.iter_mut().enumerate().for_each(|(j, out)| *out = scale(j));
     }
 }
 
@@ -154,39 +163,27 @@ fn norm_head_scalar(
     eps: f32,
     rope_rows: Option<RopeRow<'_>>,
 ) -> f32 {
-    let mut sq = 0.0f32;
-    for &v in src {
-        sq += v * v;
-    }
+    let sq: f32 = src.iter().map(|&v| v * v).sum();
     let ms = sq / (src.len() as f32);
     if !sq.is_finite() || (ms < 1e-30 && eps < 1e-30) {
         return norm_head_cold(src, dst, w, eps, rope_rows);
     }
     let r = 1.0 / (ms + eps).sqrt();
-    apply_scale_rope(dst, rope_rows, |j| {
-        let xh = src[j] * r;
-        w.map_or(xh, |wv| xh * wv[j])
-    });
+    apply_scale_rope(dst, rope_rows, |j| w.map_or(src[j] * r, |wv| (src[j] * r) * wv[j]));
     r
 }
 
 #[inline(always)]
-fn rotate_2d_head<const INV: bool>(
-    src: &[f32],
-    dst: &mut [f32],
-    rr: RopeRow<'_>,
-    #[cfg(target_arch = "x86_64")] use_avx2: bool,
-) {
+fn rotate_2d_head<const INV: bool>(src: &[f32], dst: &mut [f32], rr: RopeRow<'_>, isa: Isa) {
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 && rr.q >= 4 {
+    if isa.avx2 && rr.q >= 4 {
         // SAFETY: AVX2 detected by caller; slice bounds validated by caller.
         unsafe { super::avx2::rotate_2d_head_avx2::<INV>(src, dst, rr.q, rr.ch, rr.sh, rr.cw, rr.sw) };
         return;
     }
+    let _ = isa;
     rotate_2d_head_scalar::<INV>(src, dst, rr.q, rr.ch, rr.sh, rr.cw, rr.sw);
 }
-
-// ---------- Dispatching slice drivers called by `mod.rs` ----------
 
 #[inline(always)]
 fn rope2d_rows_scalar<const INV: bool>(
@@ -197,16 +194,14 @@ fn rope2d_rows_scalar<const INV: bool>(
     row_count: usize,
     d: usize,
 ) {
-    let (gh, gw, q) = (tabs.gh, tabs.gw, tabs.q);
-    let row_len = gw * d;
+    let ((gh, gw, q), row_len) = ((tabs.gh, tabs.gw, tabs.q), tabs.gw * d);
     for r in 0..row_count {
         let yi = (row0 + r) % gh;
         let (ch_r, sh_r) = (&tabs.ch[yi * q..(yi + 1) * q], &tabs.sh[yi * q..(yi + 1) * q]);
-        let src_row = &src[r * row_len..(r + 1) * row_len];
-        let dst_row = &mut dst[r * row_len..(r + 1) * row_len];
+        let (src_row, dst_row) =
+            (&src[r * row_len..(r + 1) * row_len], &mut dst[r * row_len..(r + 1) * row_len]);
         for xi in 0..gw {
-            let off = xi * d;
-            let (cw_r, sw_r) = (&tabs.cw[xi * q..(xi + 1) * q], &tabs.sw[xi * q..(xi + 1) * q]);
+            let (off, cw_r, sw_r) = (xi * d, &tabs.cw[xi * q..(xi + 1) * q], &tabs.sw[xi * q..(xi + 1) * q]);
             rotate_2d_head_scalar::<INV>(
                 &src_row[off..off + d],
                 &mut dst_row[off..off + d],
@@ -258,27 +253,19 @@ fn process_qk_head_fwd(
     w: Option<&[f32]>,
     eps: f32,
     rope_rows: Option<RopeRow<'_>>,
-    #[cfg(target_arch = "x86_64")] use_avx2_fma: bool,
-    #[cfg(target_arch = "x86_64")] use_avx2: bool,
+    isa: Isa,
 ) -> f32 {
     if qk_norm {
         #[cfg(target_arch = "x86_64")]
-        if use_avx2_fma {
+        if isa.fma {
             // SAFETY: AVX2+FMA detected by caller; lengths validated by caller.
             return unsafe { super::avx2::norm_head_avx2(src, dst, w, eps, rope_rows) };
         }
         return norm_head_scalar(src, dst, w, eps, rope_rows);
     }
-    if let Some(rr) = rope_rows {
-        rotate_2d_head::<false>(
-            src,
-            dst,
-            rr,
-            #[cfg(target_arch = "x86_64")]
-            use_avx2,
-        );
-    } else {
-        dst.copy_from_slice(src);
+    match rope_rows {
+        Some(rr) => rotate_2d_head::<false>(src, dst, rr, isa),
+        None => dst.copy_from_slice(src),
     }
     0.0
 }
@@ -299,54 +286,36 @@ pub(super) unsafe fn qkv_fwd_tile(
     h: usize,
     hd: usize,
 ) {
-    let d = h * hd;
-    #[cfg(target_arch = "x86_64")]
-    let (use_avx2_fma, use_avx2) = (has_avx2_fma(), has_avx2());
-
+    let (d, isa) = (h * hd, Isa::detect());
     // Process up to 8 heads per mini-block so active output write streams stay bounded (<= 24) while
     // keeping each token's packed `[3*D]` QKV slice and RoPE rows hot in L1.
     let run_span = |h0: usize, h1: usize, t0: usize, t1: usize| {
         for ni in t0..t1 {
-            let row = (bi * n + ni) * (3 * d);
-            let rope_rows = cfg.rope.map(|rt| rt.row(ni));
+            let (row, rope_rows) = ((bi * n + ni) * (3 * d), cfg.rope.map(|rt| rt.row(ni)));
             for hi in h0..h1 {
-                let qs = &xs[row + hi * hd..row + (hi + 1) * hd];
-                let ks = &xs[row + d + hi * hd..row + d + (hi + 1) * hd];
-                let vs = &xs[row + 2 * d + hi * hd..row + 2 * d + (hi + 1) * hd];
                 let head_tok = (bi * h + hi) * n + ni;
                 let out_off = head_tok * hd;
                 // SAFETY: caller guarantees `(bi, n0..n1)` is disjoint across concurrent tasks.
-                let (qd, kd, vd) = unsafe {
-                    (
-                        std::slice::from_raw_parts_mut(out.qo.ptr().add(out_off), hd),
-                        std::slice::from_raw_parts_mut(out.ko.ptr().add(out_off), hd),
-                        std::slice::from_raw_parts_mut(out.vo.ptr().add(out_off), hd),
-                    )
-                };
-                vd.copy_from_slice(vs);
+                let [qd, kd, vd] = [out.qo, out.ko, out.vo]
+                    .map(|p| unsafe { std::slice::from_raw_parts_mut(p.ptr().add(out_off), hd) });
+                vd.copy_from_slice(&xs[row + 2 * d + hi * hd..row + 2 * d + (hi + 1) * hd]);
                 let rq = process_qk_head_fwd(
-                    qs,
+                    &xs[row + hi * hd..row + (hi + 1) * hd],
                     qd,
                     cfg.qk_norm,
                     cfg.wq,
                     cfg.eps_q,
                     rope_rows,
-                    #[cfg(target_arch = "x86_64")]
-                    use_avx2_fma,
-                    #[cfg(target_arch = "x86_64")]
-                    use_avx2,
+                    isa,
                 );
                 let rk = process_qk_head_fwd(
-                    ks,
+                    &xs[row + d + hi * hd..row + d + (hi + 1) * hd],
                     kd,
                     cfg.qk_norm,
                     cfg.wk,
                     cfg.eps_k,
                     rope_rows,
-                    #[cfg(target_arch = "x86_64")]
-                    use_avx2_fma,
-                    #[cfg(target_arch = "x86_64")]
-                    use_avx2,
+                    isa,
                 );
                 if let (Some(rq_p), Some(rk_p)) = (out.rstd_q, out.rstd_k) {
                     // SAFETY: `head_tok` is unique to `(bi, hi, ni)` within this task's disjoint `n0..n1`.
@@ -358,20 +327,13 @@ pub(super) unsafe fn qkv_fwd_tile(
             }
         }
     };
-
     if h <= 8 {
         run_span(0, h, n0, n1);
     } else {
-        let mut t0 = n0;
-        while t0 < n1 {
-            let t1 = (t0 + 4).min(n1);
-            let mut h0 = 0;
-            while h0 < h {
-                let h1 = (h0 + 8).min(h);
-                run_span(h0, h1, t0, t1);
-                h0 = h1;
+        for t0 in (n0..n1).step_by(4) {
+            for h0 in (0..h).step_by(8) {
+                run_span(h0, (h0 + 8).min(h), t0, (t0 + 4).min(n1));
             }
-            t0 = t1;
         }
     }
 }
@@ -386,18 +348,11 @@ fn rms_bwd_head_scalar(
 ) {
     let hd = x.len();
     if let Some(dx_s) = dx {
-        let mut dot = 0.0f32;
-        for j in 0..hd {
-            let xh = x[j] * r;
-            let gw = w.map_or(gp[j], |wv| gp[j] * wv[j]);
-            dot += gw * xh;
-        }
+        let dot: f32 = (0..hd).map(|j| w.map_or(gp[j], |wv| gp[j] * wv[j]) * (x[j] * r)).sum();
         let c2 = dot / (hd as f32);
         for j in 0..hd {
-            let xh = x[j] * r;
-            let gv = gp[j];
-            let gw = w.map_or(gv, |wv| gv * wv[j]);
-            dx_s[j] = r * (gw - xh * c2);
+            let (xh, gv) = (x[j] * r, gp[j]);
+            dx_s[j] = r * (w.map_or(gv, |wv| gv * wv[j]) - xh * c2);
             if let Some(dw_s) = dw.as_deref_mut() {
                 dw_s[j] += gv * xh;
             }
@@ -431,28 +386,20 @@ pub(super) fn qkv_bwd_block(
     h: usize,
     hd: usize,
 ) {
-    let (d, m) = (h * hd, b * h * n);
-    #[cfg(target_arch = "x86_64")]
-    let (use_avx2_fma, use_avx2) = (has_avx2_fma(), has_avx2());
-    let mut stack_gp = [0.0f32; 256];
+    let ((d, m), isa, mut stack_gp) = ((h * hd, b * h * n), Isa::detect(), [0.0f32; 256]);
     debug_assert!(!(cfg.rope.is_some() && cfg.qk_norm && hd > 256) || gp_scratch.len() >= hd);
-
     for (local_t, tok) in (tok0..tok1).enumerate() {
-        let (bi, ni) = (tok / n, tok % n);
-        let row_qkv = tok * (3 * d);
-        let dqkv_row = dqkv_block.as_deref_mut().map(|s| &mut s[local_t * (3 * d)..(local_t + 1) * (3 * d)]);
+        let ((bi, ni), row_qkv) = ((tok / n, tok % n), tok * (3 * d));
         let rope_rows = cfg.rope.map(|rt| rt.row(ni));
-
-        let (dq_part, dk_part, dv_part) = match dqkv_row {
-            Some(row) => {
-                let (q_s, rest) = row.split_at_mut(d);
+        let (dq_part, dk_part, dv_part) = match dqkv_block.as_deref_mut() {
+            Some(b_s) => {
+                let (q_s, rest) = b_s[local_t * (3 * d)..(local_t + 1) * (3 * d)].split_at_mut(d);
                 let (k_s, v_s) = rest.split_at_mut(d);
                 (Some(q_s), Some(k_s), Some(v_s))
             }
             None => (None, None, None),
         };
-
-        for (idx, g_opt, w_opt, dx_part, mut dw_part) in [
+        for (idx, g_opt, w_opt, mut dx_part, mut dw_part) in [
             (0usize, grads[0], cfg.wq, dq_part, dw_q.as_deref_mut()),
             (1usize, grads[1], cfg.wk, dk_part, dw_k.as_deref_mut()),
         ] {
@@ -465,57 +412,41 @@ pub(super) fn qkv_bwd_block(
             if dx_part.is_none() && dw_part.is_none() {
                 continue;
             }
-            let rstd_base = idx * m;
-            let mut dx_part = dx_part;
             for hi in 0..h {
                 let head_tok = (bi * h + hi) * n + ni;
                 let g_head = &g_all[head_tok * hd..(head_tok + 1) * hd];
                 let dx_head = dx_part.as_deref_mut().map(|s| &mut s[hi * hd..(hi + 1) * hd]);
                 if !cfg.qk_norm {
                     if let Some(dx_h) = dx_head {
-                        if let Some(rr) = rope_rows {
-                            rotate_2d_head::<true>(
-                                g_head,
-                                dx_h,
-                                rr,
-                                #[cfg(target_arch = "x86_64")]
-                                use_avx2,
-                            );
-                        } else {
-                            dx_h.copy_from_slice(g_head);
+                        match rope_rows {
+                            Some(rr) => rotate_2d_head::<true>(g_head, dx_h, rr, isa),
+                            None => dx_h.copy_from_slice(g_head),
                         }
                     }
                     continue;
                 }
-
                 let gp: &[f32] = if let Some(rr) = rope_rows {
-                    let buf: &mut [f32] = if hd <= 256 { &mut stack_gp[..hd] } else { &mut gp_scratch[..hd] };
-                    rotate_2d_head::<true>(
-                        g_head,
-                        buf,
-                        rr,
-                        #[cfg(target_arch = "x86_64")]
-                        use_avx2,
-                    );
+                    let buf = if hd <= 256 { &mut stack_gp[..hd] } else { &mut gp_scratch[..hd] };
+                    rotate_2d_head::<true>(g_head, buf, rr, isa);
                     buf
                 } else {
                     g_head
                 };
-
-                let x_head = &qkv[row_qkv + idx * d + hi * hd..row_qkv + idx * d + (hi + 1) * hd];
-                let r = rstd_qk.expect("rstd_qk")[rstd_base + head_tok];
+                let (x_head, r) = (
+                    &qkv[row_qkv + idx * d + hi * hd..row_qkv + idx * d + (hi + 1) * hd],
+                    rstd_qk.expect("rstd_qk")[idx * m + head_tok],
+                );
                 #[cfg(target_arch = "x86_64")]
-                if use_avx2_fma {
+                if isa.fma {
                     // SAFETY: AVX2+FMA detected above; slice lengths all equal `hd`.
                     unsafe {
-                        super::avx2::rms_bwd_head_avx2(x_head, gp, w_opt, r, dx_head, dw_part.as_deref_mut());
-                    }
+                        super::avx2::rms_bwd_head_avx2(x_head, gp, w_opt, r, dx_head, dw_part.as_deref_mut())
+                    };
                     continue;
                 }
                 rms_bwd_head_scalar(x_head, gp, w_opt, r, dx_head, dw_part.as_deref_mut());
             }
         }
-
         if let Some(dv_s) = dv_part {
             if let Some(g_v) = grads[2] {
                 for hi in 0..h {

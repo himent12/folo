@@ -311,17 +311,17 @@ fn fused_conv_is_bitwise_im2col_gemm_plus_row_epilogue() {
 }
 
 #[test]
-fn pointwise_bias_only_head_reuses_inference_weights() {
-    use crate::Tensor;
-
+fn pointwise_packing_and_reuse() {
     let p = iso(1, 0, 1, 1);
     let g = geom(1, 64, [20, 20], 80, [1, 1], p);
     let (x, w) = case_data(8, &g);
-    let x = Tensor::from_vec(x, [1, g.c, g.h, g.w]).unwrap();
-    let w = Tensor::from_vec(w, [g.o, g.c, 1, 1]).unwrap();
+    let (x, w) = (
+        crate::Tensor::from_vec(x, [1, g.c, g.h, g.w]).unwrap(),
+        crate::Tensor::from_vec(w, [g.o, g.c, 1, 1]).unwrap(),
+    );
     let mut bias = hash_data(g.o, 5);
     bias[..2].copy_from_slice(&[0.0, -0.0]);
-    let bias = Tensor::from_vec(bias, [g.o]).unwrap();
+    let bias = crate::Tensor::from_vec(bias, [g.o]).unwrap();
     let run = || bits(&x.conv2d_with(&w, Some(&bias), &p).unwrap().to_vec::<f32>().unwrap());
     let before = pointwise_pack_count();
     let reference = crate::with_grad(run);
@@ -331,12 +331,7 @@ fn pointwise_bias_only_head_reuses_inference_weights() {
         assert_eq!(run(), reference);
         assert_eq!(pointwise_pack_count() - before, usize::from(fast_pointwise(&g)));
     });
-}
 
-#[test]
-fn packed_pointwise_matches_unpacked_across_parts_groups_and_workers() {
-    // A 20x20 plane has 25 full panels. Split the channels inside both a group and a KC block,
-    // and keep a gap between images in each part, as for a channel slice of a batched activation.
     for (n, groups, k, m, hw, act) in [
         (1, 1, 32, 32, [16, 16], None),
         (1, 1, 48, 64, [20, 20], Some(UnaryOp::Silu)),
@@ -346,113 +341,96 @@ fn packed_pointwise_matches_unpacked_across_parts_groups_and_workers() {
         (1, 1, 528, 37, [16, 16], None),
     ] {
         let g = geom(n, groups * k, hw, groups * m, [1, 1], iso(1, 0, 1, groups));
-        let (a, b) = (k - 7, g.c - (k - 7));
-        let plane = g.ohw();
-        let left = hash_data(n * (a + 1) * plane, 268);
-        let right = hash_data(n * (b + 1) * plane, 351);
+        let ((a, b), plane) = ((k - 7, g.c - (k - 7)), g.ohw());
+        let (left, right) = (hash_data(n * (a + 1) * plane, 268), hash_data(n * (b + 1) * plane, 351));
         let parts = [
             ConvPart { data: &left, offset: plane, img_stride: (a + 1) * plane, c: a },
             ConvPart { data: &right, offset: 0, img_stride: (b + 1) * plane, c: b },
         ];
-        let weights = hash_data(g.o * k, 434);
+        let (weights, bias) = (hash_data(g.o * k, 434), hash_data(g.o, 575));
         let packed = pack_pointwise_weights(&weights, &g);
-        let bias = hash_data(g.o, 575);
         let run = |pa: Option<&[f32]>| {
             let mut out = vec![f32::NAN; n * g.o * plane];
-            conv2d_forward_parts_with_packed(
-                ConvInput { parts: &parts },
-                &weights,
-                pa,
-                &mut out,
-                &g,
-                false,
-                epi(Some(&bias), act),
-            );
+            let inp = ConvInput { parts: &parts };
+            conv2d_forward_parts_with_packed(inp, &weights, pa, &mut out, &g, false, epi(Some(&bias), act));
             assert!(out.iter().all(|v| v.is_finite()));
             bits(&out)
         };
         let expected = run(None);
         for threads in [1, 4] {
             let got = with_threads(threads, || crate::with_no_grad(|| run(Some(&packed))));
-            assert_eq!(got, expected, "{k} -> {m}, {groups} groups, {threads} threads");
+            assert_eq!(got, expected, "{k} -> {m}, {groups} groups, t={threads}");
         }
     }
 }
 
-fn check_packed_shifted_panels(
-    g: &ConvGeom,
-    seed: u32,
-    act: Option<UnaryOp>,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] expect_pack_x86: bool,
-    tag: &str,
-) {
-    let ((x, wt), bias) = (case_data(seed as usize, g), hash_data(g.o, seed + 1));
-    let run = || {
-        let mut out = vec![f32::NAN; g.o * g.ohw()];
-        conv2d_forward(&x, &wt, &mut out, g, false, epi(Some(&bias), act));
-        assert!(out.iter().all(|v| v.is_finite()));
-        out
-    };
-    let reference = crate::with_grad(|| {
-        assert!(!g.pack_shifted_panels());
-        run()
-    });
-    for threads in [1, 4] {
-        let got = with_threads(threads, || {
-            let _guard = crate::no_grad();
-            #[cfg(target_arch = "x86_64")]
-            assert_eq!(g.pack_shifted_panels(), expect_pack_x86);
+#[test]
+fn shifted_and_narrow_panel_parity() {
+    let check = |g: &ConvGeom, seed: u32, act, expect_pack_x86: bool, tag: &str| {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = expect_pack_x86;
+        let ((x, wt), bias) = (case_data(seed as usize, g), hash_data(g.o, seed + 1));
+        let run = || {
+            let mut out = vec![f32::NAN; g.o * g.ohw()];
+            conv2d_forward(&x, &wt, &mut out, g, false, epi(Some(&bias), act));
+            assert!(out.iter().all(|v| v.is_finite()));
+            out
+        };
+        let reference = crate::with_grad(|| {
+            assert!(!g.pack_shifted_panels());
             run()
         });
-        assert_bits_eq(&got, &reference, &format!("{tag} threads={threads}"));
-    }
-}
-
-#[test]
-fn narrow_direct_panels_match_shifted_rows() {
-    // Both sizes cross KC boundaries. Include a partial six-row strip,
-    // and an expanded decoder input large enough to split K in general GEMM.
+        for threads in [1, 4] {
+            let got = with_threads(threads, || {
+                let _guard = crate::no_grad();
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(g.pack_shifted_panels(), expect_pack_x86);
+                run()
+            });
+            assert_bits_eq(&got, &reference, &format!("{tag} threads={threads}"));
+        }
+    };
     #[cfg(target_arch = "x86_64")]
-    let expect_pack = crate::cpu::has_avx2_fma() && !crate::cpu::gemm::uses_avx512();
+    let (pack_s1, pack_s2) =
+        (crate::cpu::has_avx2_fma() && !crate::cpu::gemm::uses_avx512(), crate::cpu::has_avx2_fma());
     #[cfg(not(target_arch = "x86_64"))]
-    let expect_pack = false;
+    let (pack_s1, pack_s2) = (false, false);
+
     for (side, c, o, act) in [
         (8, 192, 187, Some(UnaryOp::Silu)),
         (8, 384, 192, None),
         (16, 128, 128, None),
         (16, 256, 128, Some(UnaryOp::Gelu)),
     ] {
-        let g = geom(1, c, [side; 2], o, [3; 2], iso(1, 1, 1, 1));
-        check_packed_shifted_panels(&g, 6, act, expect_pack, &format!("side={side} c={c}"));
+        check(&geom(1, c, [side; 2], o, [3; 2], iso(1, 1, 1, 1)), 6, act, pack_s1, &format!("s1 {side}/{c}"));
     }
-}
+    for (c, w) in [(33, 27), (64, 30)] {
+        let g = geom(1, c, [25, w], 65, [3, 3], iso(2, 1, 1, 1));
+        check(&g, 3, Some(UnaryOp::Silu), pack_s2, &format!("s2 w={w}"));
+    }
 
-#[test]
-fn narrow_panels_cover_offset_outputs_and_packed_weight_fallback() {
-    let _ng = crate::no_grad();
-    for (batch, c, hw, o) in [
-        (2, 192, [8, 8], 192),
-        (1, 192, [8, 16], 192),
-        (1, 127, [16, 16], 128),
-        (1, 385, [8, 8], 192),
-        (1, 192, [8, 8], 193),
-    ] {
-        assert!(!geom(batch, c, hw, o, [3; 2], iso(1, 1, 1, 1)).pack_shifted_panels());
-    }
-    // Force the row driver directly so AVX-512 hosts also exercise the two
-    // AVX2 loads. Ordinary convolution gives the paired kernel precedence.
+    crate::with_no_grad(|| {
+        for (batch, c, hw, o) in [
+            (2, 192, [8, 8], 192),
+            (1, 192, [8, 16], 192),
+            (1, 127, [16, 16], 128),
+            (1, 385, [8, 8], 192),
+            (1, 192, [8, 8], 193),
+        ] {
+            assert!(!geom(batch, c, hw, o, [3; 2], iso(1, 1, 1, 1)).pack_shifted_panels());
+        }
+    });
     for side in [8, 16] {
         let g = geom(1, 129, [side; 2], 131, [3; 2], iso(1, 1, 1, 1));
         let (x, wt) = case_data(9, &g);
-        let planes = x.chunks_exact(g.ohw()).collect::<Vec<_>>();
-        let ordinary = ShiftedRows::new(&planes, &g, false);
-        let narrow = ShiftedRows::build(&planes, &g, false, true);
+        let planes: Vec<_> = x.chunks_exact(g.ohw()).collect();
+        let (ordinary, narrow) =
+            (ShiftedRows::new(&planes, &g, false), ShiftedRows::build(&planes, &g, false, true));
         assert_bits_eq(&narrow.buf, &ordinary.buf, "narrow halo and plane slack");
         let (m, k, len) = (g.o, g.kdim(), g.o * g.ohw());
         for a in [Strided::lhs(&wt, 0, k, 1), Strided::lhs(&wt, 0, 1, m)] {
             let run = |sr: &ShiftedRows, pack, out: &mut [f32]| {
-                let b = RowPtrs { rows: &sr.rows, n: sr.n, pack };
-                gemm_rows(m, k, &a, &b, out, sr.map, 4, None);
+                gemm_rows(m, k, &a, &RowPtrs { rows: &sr.rows, n: sr.n, pack }, out, sr.map, 4, None);
             };
             let mut expected = vec![f32::NAN; len];
             run(&ordinary, false, &mut expected);
@@ -467,46 +445,29 @@ fn narrow_panels_cover_offset_outputs_and_packed_weight_fallback() {
                 assert!(prefix.iter().chain(suffix.iter()).all(|x| x.is_nan()));
             }
         }
-    }
-}
 
-#[test]
-fn narrow_input_gradient_preserves_row_boundaries_and_nonfinite_values() {
-    // Autograd runs backward under no_grad. Its flipped stride-one convolution
-    // uses the same direct panels, with the channel counts swapped and no bias.
-    for side in [8, 16] {
-        let g = geom(1, 131, [side; 2], 129, [3; 2], iso(1, 1, 1, 1));
-        let wt = hash_data(g.o * g.kdim(), 72);
-        let mut gy = hash_data(g.o * g.ohw(), 73);
-        gy[..2].copy_from_slice(&[-0., 0.]);
-        gy[side - 1] = f32::INFINITY;
-        gy[side] = f32::NEG_INFINITY;
-        *gy.last_mut().unwrap() = f32::NAN;
-        let run = || {
-            let mut gx = vec![f32::NAN; g.c * g.ohw()];
-            conv2d_backward_input(&gy, &wt, &mut gx, &g);
+        let gb = geom(1, 131, [side; 2], 129, [3; 2], iso(1, 1, 1, 1));
+        let (wtb, mut gy) = (hash_data(gb.o * gb.kdim(), 72), hash_data(gb.o * gb.ohw(), 73));
+        (gy[0], gy[1], gy[side - 1], gy[side], *gy.last_mut().unwrap()) =
+            (-0., 0., f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
+        let run_bwd = || {
+            let mut gx = vec![f32::NAN; gb.c * gb.ohw()];
+            conv2d_backward_input(&gy, &wtb, &mut gx, &gb);
             gx
         };
-        let expected = crate::with_grad(run);
-        assert!(expected.iter().any(|x| x.is_finite()));
-        assert!(expected.iter().any(|x| x.is_infinite()));
-        assert!(expected.iter().any(|x| x.is_nan()));
+        let expected = crate::with_grad(run_bwd);
+        assert!(
+            expected.iter().any(|x| x.is_finite())
+                && expected.iter().any(|x| x.is_infinite())
+                && expected.iter().any(|x| x.is_nan())
+        );
         for workers in [1, 4] {
-            let got = with_threads(workers, || crate::with_no_grad(run));
-            assert_same_slice(&got, &expected, "narrow input gradient");
+            assert_same_slice(
+                &with_threads(workers, || crate::with_no_grad(run_bwd)),
+                &expected,
+                "narrow bwd",
+            );
         }
-    }
-}
-
-#[test]
-fn stride_two_panels_match_shifted_rows_across_workers() {
-    #[cfg(target_arch = "x86_64")]
-    let expect_pack = crate::cpu::has_avx2_fma();
-    #[cfg(not(target_arch = "x86_64"))]
-    let expect_pack = false;
-    for (c, w) in [(33, 27), (64, 30)] {
-        let g = geom(1, c, [25, w], 65, [3, 3], iso(2, 1, 1, 1));
-        check_packed_shifted_panels(&g, 3, Some(UnaryOp::Silu), expect_pack, &format!("width={w}"));
     }
 }
 

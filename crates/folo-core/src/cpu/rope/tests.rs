@@ -44,6 +44,37 @@ fn make_tables(gh: usize, gw: usize, q: usize, rng: &mut Rng) -> (Tensor, Tensor
 
 type RefRope<'a> = (&'a [f32], &'a [f32], &'a [f32], &'a [f32], usize);
 
+fn make_qkv(
+    b: usize,
+    h: usize,
+    gh: usize,
+    gw: usize,
+    d: usize,
+    std: f32,
+    rng: &mut Rng,
+) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor) {
+    let (ch, sh, cw, sw) = make_tables(gh, gw, d / 4, rng);
+    (
+        Tensor::randn([b, gh * gw, 3 * h * d], 0.0, std, rng),
+        Tensor::randn([d], 1.0, 0.25, rng),
+        Tensor::randn([d], 1.0, 0.25, rng),
+        ch,
+        sh,
+        cw,
+        sw,
+    )
+}
+
+fn rotate_row_ref(src: &[f32], out: &mut [f32], ch: &[f32], sh: &[f32], cw: &[f32], sw: &[f32], inv: bool) {
+    let (q, sign) = (ch.len(), if inv { -1.0 } else { 1.0 });
+    for j in 0..q {
+        let (a, bv, c, s) = (src[j], src[q + j], ch[j], sh[j] * sign);
+        (out[j], out[q + j]) = (a * c - bv * s, a * s + bv * c);
+        let (a, bv, c, s) = (src[2 * q + j], src[3 * q + j], cw[j], sw[j] * sign);
+        (out[2 * q + j], out[3 * q + j]) = (a * c - bv * s, a * s + bv * c);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rope2d_scalar_ref(
     x: &[f32],
@@ -58,22 +89,20 @@ fn rope2d_scalar_ref(
     d: usize,
     inverse: bool,
 ) -> Vec<f32> {
-    let (q, plane) = (d / 4, gh * gw * d);
-    let mut out = vec![0.0f32; x.len()];
+    let (q, plane, mut out) = (d / 4, gh * gw * d, vec![0.0f32; x.len()]);
     for p in 0..b * heads {
         for yi in 0..gh {
             for xi in 0..gw {
                 let off = p * plane + (yi * gw + xi) * d;
-                for j in 0..q {
-                    let (a, bv, c) = (x[off + j], x[off + q + j], ch[yi * q + j]);
-                    let s = if inverse { -sh[yi * q + j] } else { sh[yi * q + j] };
-                    out[off + j] = a * c - bv * s;
-                    out[off + q + j] = a * s + bv * c;
-                    let (a, bv, c) = (x[off + 2 * q + j], x[off + 3 * q + j], cw[xi * q + j]);
-                    let s = if inverse { -sw[xi * q + j] } else { sw[xi * q + j] };
-                    out[off + 2 * q + j] = a * c - bv * s;
-                    out[off + 3 * q + j] = a * s + bv * c;
-                }
+                rotate_row_ref(
+                    &x[off..off + d],
+                    &mut out[off..off + d],
+                    &ch[yi * q..][..q],
+                    &sh[yi * q..][..q],
+                    &cw[xi * q..][..q],
+                    &sw[xi * q..][..q],
+                    inverse,
+                );
             }
         }
     }
@@ -81,11 +110,7 @@ fn rope2d_scalar_ref(
 }
 
 fn rms_rstd_ref(xs: &[f32], eps: f32) -> (f32, f32, f32) {
-    let (mut sq, mut amax) = (0.0f32, 0.0f32);
-    for &v in xs {
-        sq += v * v;
-        amax = amax.max(v.abs());
-    }
+    let (sq, amax) = xs.iter().fold((0.0f32, 0.0f32), |(sq, m), &v| (sq + v * v, m.max(v.abs())));
     let (ms, eps_sqrt) = (sq / (xs.len() as f32), eps.sqrt());
     if !sq.is_nan() && (sq.is_infinite() || (ms < 1e-30 && eps < 1e-30)) && amax > 0.0 && amax.is_finite() {
         let s = amax.max(eps_sqrt) as f64;
@@ -117,16 +142,12 @@ fn qkv_scalar_ref(
     for idx in 0..m {
         let (bi, hi, ni) = (idx / (h * n), idx / n % h, idx % n);
         let row = (bi * n + ni) * (3 * d);
-        let qs = &xs[row + hi * hd..row + (hi + 1) * hd];
-        let ks = &xs[row + d + hi * hd..row + d + (hi + 1) * hd];
-        let vs = &xs[row + 2 * d + hi * hd..row + 2 * d + (hi + 1) * hd];
-        let qd = &mut qo[idx * hd..(idx + 1) * hd];
-        let kd = &mut ko[idx * hd..(idx + 1) * hd];
-        vo[idx * hd..(idx + 1) * hd].copy_from_slice(vs);
+        let (qs, ks) = (&xs[row + hi * hd..][..hd], &xs[row + d + hi * hd..][..hd]);
+        let (qd, kd) = (&mut qo[idx * hd..][..hd], &mut ko[idx * hd..][..hd]);
+        vo[idx * hd..][..hd].copy_from_slice(&xs[row + 2 * d + hi * hd..][..hd]);
         if qk_norm {
             let ((rq, siq, iq), (rk, sik, ik)) = (rms_rstd_ref(qs, eps_q), rms_rstd_ref(ks, eps_k));
-            rstd[idx] = rq;
-            rstd[m + idx] = rk;
+            (rstd[idx], rstd[m + idx]) = (rq, rk);
             for j in 0..hd {
                 let xhq = if siq == 0.0 { qs[j] * rq } else { (qs[j] * siq) * iq };
                 let xhk = if sik == 0.0 { ks[j] * rk } else { (ks[j] * sik) * ik };
@@ -140,13 +161,17 @@ fn qkv_scalar_ref(
         if let Some((ch, sh, cw, sw, gw)) = rope {
             let (yi, xi) = (ni / gw, ni % gw);
             for s_out in [qd, kd] {
-                for j in 0..q_dim {
-                    let (a, bv, c, s) = (s_out[j], s_out[q_dim + j], ch[yi * q_dim + j], sh[yi * q_dim + j]);
-                    (s_out[j], s_out[q_dim + j]) = (a * c - bv * s, a * s + bv * c);
-                    let (a, bv, c, s) =
-                        (s_out[2 * q_dim + j], s_out[3 * q_dim + j], cw[xi * q_dim + j], sw[xi * q_dim + j]);
-                    (s_out[2 * q_dim + j], s_out[3 * q_dim + j]) = (a * c - bv * s, a * s + bv * c);
-                }
+                let mut tmp = vec![0.0f32; hd];
+                rotate_row_ref(
+                    s_out,
+                    &mut tmp,
+                    &ch[yi * q_dim..][..q_dim],
+                    &sh[yi * q_dim..][..q_dim],
+                    &cw[xi * q_dim..][..q_dim],
+                    &sw[xi * q_dim..][..q_dim],
+                    false,
+                );
+                s_out.copy_from_slice(&tmp);
             }
         }
     }
@@ -272,11 +297,8 @@ fn qkv_forward_parity_all_modes_widths_extremes_and_grad_invariance() -> Result<
         (1, 2, 16, 16, 128),
         (1, 2, 4, 4, 260), // hd > 256 and non-multiple-of-8
     ] {
-        let (n, d) = (gh * gw, h * hd);
-        let qkv = Tensor::randn([b, n, 3 * d], 0.0, 1.1, &mut rng);
-        let wq = Tensor::randn([hd], 1.0, 0.25, &mut rng);
-        let wk = Tensor::randn([hd], 1.0, 0.25, &mut rng);
-        let (ch, sh, cw, sw) = make_tables(gh, gw, hd / 4, &mut rng);
+        let n = gh * gw;
+        let (qkv, wq, wk, ch, sh, cw, sw) = make_qkv(b, h, gh, gw, hd, 1.1, &mut rng);
         let (qv, wqv, wkv) = (to_f32(&qkv), to_f32(&wq), to_f32(&wk));
         let (chv, shv, cwv, swv) = (to_f32(&ch), to_f32(&sh), to_f32(&cw), to_f32(&sw));
 
@@ -433,11 +455,8 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
         (1, 2, 8, 8, 260), // hd > 256 + non-multiple-of-8 + parallel n_blocks > 1
         (1, 2, 4, 4, 288), // hd > 256 serial
     ] {
-        let (n, d) = (gh * gw, h * hd);
-        let qkv = Tensor::randn([b, n, 3 * d], 0.0, 1.0, &mut rng);
-        let wq = Tensor::randn([hd], 1.0, 0.25, &mut rng);
-        let wk = Tensor::randn([hd], 1.0, 0.25, &mut rng);
-        let (ch, sh, cw, sw) = make_tables(gh, gw, hd / 4, &mut rng);
+        let n = gh * gw;
+        let (qkv, wq, wk, ch, sh, cw, sw) = make_qkv(b, h, gh, gw, hd, 1.0, &mut rng);
         let [dq, dk, dv] = [0, 1, 2].map(|_| Tensor::randn([b, h, n, hd], 0.0, 0.7, &mut rng));
 
         for (qk_norm, use_w, use_rope, g_mask, need) in [
@@ -531,13 +550,9 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
     let (n, d) = (gh * gw, h * hd);
     let x = Tensor::randn([b, h, n, hd], 0.0, 1.0, &mut rng);
     let x_strided = Tensor::randn([b, n, h, hd], 0.0, 1.0, &mut rng).transpose(1, 2)?;
-    assert!(!x_strided.is_contiguous());
-    let qkv = Tensor::randn([b, n, 3 * d], 0.0, 1.0, &mut rng);
+    let (qkv, wq, wk, ch, sh, cw, sw) = make_qkv(b, h, gh, gw, hd, 1.0, &mut rng);
     let qkv_strided = Tensor::randn([1, 16, 3 * 2 * 16 + 3], 0.0, 1.0, &mut rng).narrow(2, 1, 3 * 2 * 16)?;
-    assert!(!qkv_strided.is_contiguous());
-    let wq = Tensor::randn([hd], 1.0, 0.2, &mut rng);
-    let wk = Tensor::randn([hd], 1.0, 0.2, &mut rng);
-    let (ch, sh, cw, sw) = make_tables(gh, gw, hd / 4, &mut rng);
+    assert!(!x_strided.is_contiguous() && !qkv_strided.is_contiguous());
     let p = mk_params(
         (b, n, h, hd),
         true,
@@ -658,21 +673,25 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
 
         // 4. AB-BA lock-order deadlock regression: QKV forward/backward locks `(wq, wk)` while a
         //    concurrent `Tensor::scale_many_(&[&wk, &wq], ...)` writes them in reverse order.
-        let (tx_ab, rx_ab) = mpsc::channel();
-        let (qkv_ab, wq_ab, wk_ab) = (deep_copy(&qkv), deep_copy(&wq), deep_copy(&wk));
-        let (ch_ab, sh_ab, cw_ab, sw_ab) = (ch.clone(), sh.clone(), cw.clone(), sw.clone());
-        let (qb_ab, kb_ab, vb_ab, rstd_ab) = (q_b.clone(), k_b.clone(), v_b.clone(), rstd_b.clone());
+        let ((tx_ab, rx_ab), (qkv_ab, wq_ab, wk_ab)) =
+            (mpsc::channel(), (deep_copy(&qkv), deep_copy(&wq), deep_copy(&wk)));
+        let (tabs_ab, qkv_b_ab) = (
+            (ch.clone(), sh.clone(), cw.clone(), sw.clone()),
+            (q_b.clone(), k_b.clone(), v_b.clone(), rstd_b.clone()),
+        );
         std::thread::spawn(move || {
             let _g = no_grad();
             let (wq_w, wk_w) = (wq_ab.clone(), wk_ab.clone());
             let (f1, f2) = (Tensor::full([1], 1.0), Tensor::full([1], 1.0));
             let writer = std::thread::spawn(move || {
                 crate::with_no_grad(|| {
-                    for _ in 0..40 {
+                    (0..40).for_each(|_| {
                         let _ = Tensor::scale_many_(&[&wk_w, &wq_w], &f1, &f2).unwrap();
-                    }
+                    });
                 });
             });
+            let (ch_ab, sh_ab, cw_ab, sw_ab) = tabs_ab;
+            let (qb_ab, kb_ab, vb_ab, rstd_ab) = qkv_b_ab;
             let p_ab = mk_params(
                 (b, n, h, hd),
                 true,
@@ -687,7 +706,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
                     &p_ab,
                     [Some(&qb_ab), Some(&kb_ab), Some(&vb_ab)],
                     rstd_ab.as_ref(),
-                    [true, true, true],
+                    [true; 3],
                 )
                 .unwrap();
             }
@@ -721,7 +740,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
                         &p_f,
                         [Some(&q_b), Some(&k_b), Some(&v_b)],
                         rstd_b.as_ref(),
-                        [true, true, true],
+                        [true; 3],
                     )
                     .unwrap();
                 },
@@ -730,7 +749,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
                         target_f32.mul_scalar_assign(-1.0).unwrap();
                         drop(target_f16.cell().write_unversioned());
                         qkv_fifo.mul_scalar_assign(-1.0).unwrap();
-                    });
+                    })
                 },
             );
             let _ = tx.send(());
@@ -765,12 +784,8 @@ fn finite_difference_grad_check_avx2_widths_and_modes() -> Result<()> {
         (10, 64, true, true, true, 1e-5, 1e-4), // H > 8 head-blocking path
         (1, 260, true, true, true, 1e-4, 1e-5), // hd > 256 pre-allocated scratch path
     ] {
-        let (b, gh, gw) = (1usize, 2usize, 2usize);
-        let (n, d) = (gh * gw, h * hd);
-        let qkv = Tensor::randn([b, n, 3 * d], 0.0, 1.0, &mut rng);
-        let wq = Tensor::randn([hd], 1.0, 0.25, &mut rng);
-        let wk = Tensor::randn([hd], 1.0, 0.25, &mut rng);
-        let (ch, sh, cw, sw) = make_tables(gh, gw, hd / 4, &mut rng);
+        let (b, gh, gw, n) = (1usize, 2usize, 2usize, 4usize);
+        let (qkv, wq, wk, ch, sh, cw, sw) = make_qkv(b, h, gh, gw, hd, 1.0, &mut rng);
         let [aq, ak, av] = [0, 1, 2].map(|_| Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng));
         let r_arg = use_rope.then_some((&ch, &sh, &cw, &sw, gh, gw));
         let inputs: Vec<Tensor> = if qk_norm && use_w { vec![qkv, wq, wk] } else { vec![qkv] };
