@@ -75,9 +75,35 @@ impl Win {
         fn clear_frame_requested(&self) => self.app.platform().windows.borrow()[0].frame_requested.set(false);
         fn request_frame(&mut self, options: RequestFrameOptions) => self.with(|w, cx| w.on_request_frame(options, cx));
         pub(crate) fn read<R>(&self, f: impl FnOnce(&Window) -> R) -> R => self.app.read(|cx| f(cx.windows[&self.handle.id].as_ref().expect("window open")));
-        pub(crate) fn layout_stats(&self) -> (u32, u32) => self.read(|w| { let t = &w.layout_engine.as_ref().expect("engine").tree; (t.answered_last, t.computed_last) });
+        pub(crate) fn layout_stats(&self) -> (u32, u32) => self.tree(|t| (t.answered_last, t.computed_last));
         fn has_quad(&mut self, c: Hsla) -> bool => self.quads(c).len() == 1;
         fn no_quad(&mut self, c: Hsla) -> bool => self.quads(c).is_empty();
+    }
+    /// Reads the window's active layout tree.
+    pub(crate) fn tree<R>(&self, f: impl FnOnce(&crate::window::layout_tree::LayoutTree) -> R) -> R {
+        self.read(|w| f(&w.layout_engine.as_ref().expect("engine").tree))
+    }
+    /// Opens a 1x window whose render closure receives a shared event log.
+    fn open_logged<E: IntoElement>(w: f32, h: f32, f: impl Fn(Log) -> E + 'static) -> (Self, Log) {
+        let events = log();
+        let ev = events.clone();
+        (Self::open_1x(w, h, move || f(ev.clone())), events)
+    }
+    /// Asserts that no frame is pending and the window is clean.
+    #[track_caller]
+    fn assert_clean(&self) {
+        assert!(!self.is_dirty() && !self.frame_requested());
+    }
+    /// Focuses `handle` and draws a frame so the focus state is mounted.
+    fn focus_and_frame(&mut self, handle: &crate::FocusHandle) {
+        self.with(|w, _| w.focus(handle));
+        self.frame();
+    }
+    /// Asserts that running `f` on this window panics without unwinding out of `update_window`.
+    #[track_caller]
+    fn assert_panics(&mut self, msg: &str, f: impl FnOnce(&mut Window, &mut App)) {
+        let res = self.with(|w, cx| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(w, cx))));
+        assert!(res.is_err(), "{msg}");
     }
     fn open_with<S: Clone + 'static, E: IntoElement>(
         w: f32,

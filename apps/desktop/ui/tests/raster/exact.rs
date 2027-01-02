@@ -26,6 +26,9 @@ fn render(prims: impl IntoIterator<Item = Primitive>, blend: GlyphBlend) -> Fram
 fn render_id(prims: impl IntoIterator<Item = Primitive>) -> Framebuffer {
     render(prims, GlyphBlend::IDENTITY)
 }
+fn render_quads(qs: impl IntoIterator<Item = Quad>) -> Framebuffer {
+    render_id(qs.into_iter().map(Primitive::Quad))
+}
 
 fn near(p: u32, want: [f32; 3], what: &str) {
     let got = ch(p);
@@ -67,7 +70,7 @@ fn missing_image_frame_is_transparent_during_job_selection() {
 #[test]
 fn quads_edges_circles_borders_and_clips() {
     // Integer-aligned opaque quad & top-left clip rule & offscreen cull.
-    let fb = render_id([Primitive::Quad(quad(rect(10., 20., 30., 15.), rgb(0x336699)))]);
+    let fb = render_quads([quad(rect(10., 20., 30., 15.), rgb(0x336699))]);
     for y in 0..H {
         for x in 0..W {
             assert_eq!(
@@ -78,28 +81,23 @@ fn quads_edges_circles_borders_and_clips() {
     }
     let mut clipped = quad(full(), white());
     clipped.clip = rect(10.5, 20., 10., 5.25);
-    let fb = render_id([Primitive::Quad(clipped)]);
+    let fb = render_quads([clipped]);
     for y in 0..H {
         for x in 0..W {
             assert_eq!(fb.pixel(x, y) != 0, (10..=19).contains(&x) && (20..=24).contains(&y));
         }
     }
-    assert!(
-        render_id([Primitive::Quad(quad(rect(-500., -500., 100., 100.), white()))])
-            .pixels
-            .iter()
-            .all(|&p| p == 0)
-    );
+    assert!(render_quads([quad(rect(-500., -500., 100., 100.), white())]).pixels.iter().all(|&p| p == 0));
 
     // Half-pixel centres & edge coverage.
-    let fb = render_id([Primitive::Quad(quad(rect(10.5, 10.5, 10., 10.), white()))]);
+    let fb = render_quads([quad(rect(10.5, 10.5, 10., 10.), white())]);
     assert_eq!(
         (fb.pixel(10, 10), fb.pixel(19, 19), fb.pixel(20, 15), fb.pixel(9, 15)),
         (0xffffff, 0xffffff, 0, 0)
     );
     let mut q = quad(rect(10.25, 10., 40., 30.), white());
     (q.border_widths, q.border_color) = (Edges::all(sp(1.)), white());
-    let fb = render_id([Primitive::Quad(q)]);
+    let fb = render_quads([q]);
     near(fb.pixel(10, 25), [255. * 0.75; 3], "left");
     near(fb.pixel(11, 25), [255.; 3], "inside");
     near(fb.pixel(49, 25), [255.; 3], "right");
@@ -108,7 +106,7 @@ fn quads_edges_circles_borders_and_clips() {
     // Circle coverage equals pi*r^2; bordered rounded quad outer/border/inner/corner edges.
     let mut c = quad(rect(20., 10., 60., 60.), white());
     c.corner_radii = Corners::all(sp(30.));
-    let fb = render_id([Primitive::Quad(c)]);
+    let fb = render_quads([c]);
     let sum: f64 = fb.pixels.iter().map(|&p| (p & 0xff) as f64 / 255.).sum();
     let area = std::f64::consts::PI * 900.;
     assert!((sum - area).abs() / area < 0.002);
@@ -117,7 +115,7 @@ fn quads_edges_circles_borders_and_clips() {
     let mut rq = quad(rect(10.25, 10., 40., 30.), rgb(0x0000ff));
     (rq.border_widths, rq.border_color, rq.corner_radii) =
         (Edges::all(sp(2.)), rgb(0xff0000).into(), Corners::all(sp(8.)));
-    let fb = render_id([Primitive::Quad(rq)]);
+    let fb = render_quads([rq]);
     near(fb.pixel(10, 25), [255. * 0.75, 0., 0.], "outer");
     near(fb.pixel(11, 25), [255., 0., 0.], "border");
     near(fb.pixel(12, 25), [255. * 0.25, 0., 255. * 0.75], "inner");
@@ -162,9 +160,9 @@ fn blending_gradients_glyphs_svg_and_images() {
         (0x123456, 0xabcdef, 0.1),
         (0xffffff, 0, 0.35),
     ] {
-        let fb = render_id([
-            Primitive::Quad(quad(full(), rgb(base))),
-            Primitive::Quad(quad(rect(0., 0., 8., 8.), Hsla { a, ..rgb(over).into() })),
+        let fb = render_quads([
+            quad(full(), rgb(base)),
+            quad(rect(0., 0., 8., 8.), Hsla { a, ..rgb(over).into() }),
         ]);
         let (b, o, got) = (ch(base), ch(over), ch(fb.pixel(1, 1)));
         for i in 0..3 {
@@ -178,7 +176,7 @@ fn blending_gradients_glyphs_svg_and_images() {
         let g =
             linear_gradient(90., linear_color_stop(rgb(0xff0000), 0.), linear_color_stop(rgb(0x0000ff), 1.))
                 .color_space(space);
-        let fb = render_id([Primitive::Quad(quad(rect(0., 0., 101., 20.), g))]);
+        let fb = render_quads([quad(rect(0., 0., 101., 20.), g)]);
         for x in [0u32, 50, 100] {
             let t = (x as f32 + 0.5) / 101.;
             let want = match space {

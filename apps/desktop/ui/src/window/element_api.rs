@@ -23,6 +23,8 @@ macro_rules! with_stack {
     }};
 }
 
+type ElementStateSlot = (ElementStateKey, Box<dyn Any>);
+
 impl Window {
     /// Runs `f` with `mask` intersected into the content mask (`None` leaves it as is).
     pub fn with_content_mask<R>(
@@ -109,36 +111,38 @@ impl Window {
         element_id: ElementId,
         f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
     ) -> R {
-        self.element_id_stack.push(element_id);
-        let global_id = self.intern_global_id();
-        let result = f(&global_id, self);
-        self.element_id_stack.pop();
-        result
+        with_stack!(self.element_id_stack, element_id, |w: &mut Self| {
+            let global_id = w.intern_global_id();
+            f(&global_id, w)
+        })
     }
 
     fn take_element_state<S: 'static>(
         &mut self,
         global_id: &GlobalElementId,
-    ) -> Option<(ElementStateKey, Box<dyn Any>, S)> {
+    ) -> (Option<ElementStateSlot>, Option<S>) {
         let lookup = ElementStateKeyRef { global_id, type_id: TypeId::of::<S>() };
         let key_ref: &dyn AsElementStateKey = &lookup;
-        let (key, mut boxed) = self
+        let Some((key, mut boxed)) = self
             .next_frame
             .element_states
             .remove_entry(key_ref)
-            .or_else(|| self.rendered_frame.element_states.remove_entry(key_ref))?;
+            .or_else(|| self.rendered_frame.element_states.remove_entry(key_ref))
+        else {
+            return (None, None);
+        };
         let state = boxed
             .downcast_mut::<Option<S>>()
             .expect("element state of the requested type")
             .take()
             .expect("re-entrant with_element_state for one element and type");
-        Some((key, boxed, state))
+        (Some((key, boxed)), Some(state))
     }
 
     fn store_element_state<S: 'static>(
         &mut self,
         global_id: &GlobalElementId,
-        slot: Option<(ElementStateKey, Box<dyn Any>)>,
+        slot: Option<ElementStateSlot>,
         state: S,
     ) {
         if let Some((key, mut boxed)) = slot {
@@ -157,10 +161,7 @@ impl Window {
         global_id: &GlobalElementId,
         f: impl FnOnce(Option<S>, &mut Self) -> (R, S),
     ) -> R {
-        let (slot, state) = match self.take_element_state::<S>(global_id) {
-            Some((k, b, s)) => (Some((k, b)), Some(s)),
-            None => (None, None),
-        };
+        let (slot, state) = self.take_element_state::<S>(global_id);
         let (result, state) = f(state, self);
         self.store_element_state(global_id, slot, state);
         result
@@ -176,11 +177,8 @@ impl Window {
         let Some(global_id) = global_id else {
             return f(None, self).0;
         };
-        let (slot, state) = match self.take_element_state::<S>(global_id) {
-            Some((k, b, s)) => (Some((k, b)), s),
-            None => (None, S::default()),
-        };
-        let (result, state) = f(Some(state), self);
+        let (slot, state) = self.take_element_state::<S>(global_id);
+        let (result, state) = f(Some(state.unwrap_or_default()), self);
         if let Some(state) = state
             && !is_empty(&state)
         {

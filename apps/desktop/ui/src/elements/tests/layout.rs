@@ -13,6 +13,15 @@ use crate::{
     deferred, div, ease_out_quint, fill, hsla, point, px, rgb, size, svg,
 };
 
+fn anim_ms(ms: u64) -> Animation {
+    Animation::new(Duration::from_millis(ms))
+}
+
+fn step_frame(win: &mut Win, ms: u64) {
+    win.advance_ms(ms);
+    win.frame();
+}
+
 #[test]
 fn views_canvas_svg_deferred_anchored_and_animation() {
     let mut win =
@@ -157,7 +166,7 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
         let p = p2.clone();
         div().id("root").size_full().child(div().size(px(10.)).with_animation(
             "fade",
-            Animation::new(Duration::from_millis(100)),
+            anim_ms(100),
             move |el, v| {
                 p.borrow_mut().push(v);
                 el.bg(hsla(0., 0., 0., v))
@@ -166,25 +175,17 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
     });
     win.frame();
     assert!(win.is_dirty());
-    win.advance_ms(50);
-    win.frame();
-    win.advance_ms(60);
-    win.frame();
+    step_frame(&mut win, 50);
+    step_frame(&mut win, 60);
     assert_eq!(
         (prog.borrow().as_slice(), win.is_dirty(), solid(&quads(win.draw())[0]).a),
         (&[0.0, 0.5, 1.0][..], false, 1.0)
     );
-    let (p, done) = crate::elements::animation::progress(
-        &Animation::new(Duration::from_millis(100)).repeat(),
-        Duration::from_millis(250),
-    );
+    let (p, done) = crate::elements::animation::progress(&anim_ms(100).repeat(), Duration::from_millis(250));
     assert!((p - 0.5).abs() < 1e-6 && !done);
     assert_eq!(
-        crate::elements::animation::progress(
-            &Animation::new(Duration::from_millis(100)).with_easing(|t| t * t),
-            Duration::from_millis(50)
-        )
-        .0,
+        crate::elements::animation::progress(&anim_ms(100).with_easing(|t| t * t), Duration::from_millis(50))
+            .0,
         0.25
     );
 }
@@ -207,7 +208,7 @@ fn opacity_tree(paint_only: bool) -> impl IntoElement {
     let breathe: Rc<dyn Fn(f32) -> f32> = Rc::new(|p| 0.7 + 0.3 * (p * std::f32::consts::TAU).cos());
     let shimmer: Rc<dyn Fn(f32) -> f32> =
         Rc::new(|p| 0.55 + 0.45 * ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5));
-    let rep = |ms| Animation::new(Duration::from_millis(ms)).repeat();
+    let rep = |ms| anim_ms(ms).repeat();
     let dot = |sz, h| div().size(px(sz)).rounded_full().bg(hsla(h, 0.9, 0.5, 1.));
     let stroke = canvas(
         |_, _, _| (),
@@ -266,7 +267,7 @@ fn opacity_tree(paint_only: bool) -> impl IntoElement {
         .child(animated(
             paint_only,
             "appear",
-            Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+            anim_ms(160).with_easing(ease_out_quint()),
             Rc::new(|p| p),
             panel,
         ))
@@ -313,11 +314,10 @@ fn opacity_animation_parity_completion_and_nan_sanitization() {
     for (id, ms, curve, want) in
         [("fade", 250u64, (|p: f32| p * 0.5) as fn(f32) -> f32, 0.5f32), ("exact", 100, |p| p * 0.6, 0.6)]
     {
-        let mut win = open_anim(id, Animation::new(Duration::from_millis(100)), curve);
+        let mut win = open_anim(id, anim_ms(100), curve);
         win.frame();
         assert!(win.wants_frame());
-        win.advance_ms(ms);
-        win.frame();
+        step_frame(&mut win, ms);
         assert!(!win.wants_frame() && alpha(&mut win) == Some(want));
     }
     for anim in [Animation::new(Duration::ZERO), Animation::new(Duration::ZERO).repeat()] {
@@ -325,13 +325,10 @@ fn opacity_animation_parity_completion_and_nan_sanitization() {
         win.frame();
         assert!(!win.wants_frame() && alpha(&mut win) == Some(0.4));
     }
-    let mut win = open_anim("nan", Animation::new(Duration::from_millis(100)).repeat(), |p| {
-        if p < 0.25 { f32::NAN } else { 0.4 }
-    });
+    let mut win = open_anim("nan", anim_ms(100).repeat(), |p| if p < 0.25 { f32::NAN } else { 0.4 });
     win.frame();
     assert_eq!(alpha(&mut win), Some(1.0));
-    win.advance_ms(50);
-    win.frame();
+    step_frame(&mut win, 50);
     assert_eq!(alpha(&mut win), Some(0.4));
 }
 

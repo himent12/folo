@@ -1,6 +1,9 @@
 //! Style integration tests (one binary): `Styled`/refinement/taffy, painting/media/easing, and paths.
 
-use folo_ui::{Bounds, ContentMask, Pixels, Point, ScaledPixels, StylePaint, point, px, size};
+use folo_ui::{
+    Bounds, ContentMask, Pixels, Point, Refineable, ScaledPixels, Style, StylePaint, StyleRefinement, point,
+    px, size,
+};
 
 mod paint;
 mod path;
@@ -29,4 +32,9 @@ pub fn paint_cx(scale_factor: f32, opacity: f32) -> StylePaint {
         opacity,
         content_mask: ContentMask { bounds: lbounds(0., 0., 1000., 1000.) },
     }
+}
+
+/// Builds a `Style` refined from `StyleRefinement::default()` by `f`.
+pub fn refined(f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Style {
+    Style::default().refined(f(StyleRefinement::default()))
 }

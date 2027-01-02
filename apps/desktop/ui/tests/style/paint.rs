@@ -1,12 +1,11 @@
 //! Painting a `Style`, SVG icons, images, and easing.
 
-use crate::{lbounds, paint_cx, sbounds, sp};
+use crate::{lbounds, paint_cx, refined, sbounds, sp};
 use folo_ui::{
     AssetSource, BorderStyle, Bounds, BoxShadow, ContentMask, Corners, DevicePixels, Edges, Hsla, ObjectFit,
-    Overflow, Pixels, Primitive, Refineable, RenderImage, RenderSvgParams, Scene, SharedString, Style,
-    StylePaint, StyleRefinement, Styled, SvgRenderer, black, blue, bounce, ease_in_out, ease_out_quint, hsla,
-    linear, paint_shadows, point, pulsating_between, px, quadratic, red, size, svg_sprite_bounds,
-    transparent_black,
+    Overflow, Pixels, Primitive, Quad, RenderImage, RenderSvgParams, Scene, Shadow, SharedString, Style,
+    StylePaint, Styled, SvgRenderer, black, blue, bounce, ease_in_out, ease_out_quint, hsla, linear,
+    paint_shadows, point, pulsating_between, px, quadratic, red, size, svg_sprite_bounds, transparent_black,
 };
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -28,14 +27,21 @@ fn masked_cx(scale: f32, x: f32, y: f32, w: f32, h: f32) -> StylePaint {
     StylePaint { content_mask: ContentMask { bounds: lbounds(x, y, w, h) }, ..paint_cx(scale, 1.) }
 }
 fn card() -> Style {
-    Style::default().refined(
-        StyleRefinement::default()
-            .bg(red())
-            .border_1()
-            .border_color(blue())
-            .rounded(px(8.))
-            .shadow(vec![shadow(0., 2., 4., -1.)]),
-    )
+    refined(|s| {
+        s.bg(red()).border_1().border_color(blue()).rounded(px(8.)).shadow(vec![shadow(0., 2., 4., -1.)])
+    })
+}
+
+#[track_caller]
+fn as_quad(p: &Primitive) -> &Quad {
+    let Primitive::Quad(q) = p else { panic!("expected Quad") };
+    q
+}
+
+#[track_caller]
+fn as_shadow(p: &Primitive) -> &Shadow {
+    let Primitive::Shadow(s) = p else { panic!("expected Shadow") };
+    s
 }
 
 fn paint(style: &Style, bounds: Bounds<Pixels>, cx: &StylePaint) -> Scene {
@@ -51,7 +57,7 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
         let scene = paint(&card(), lbounds(10., 20., 100., 50.), &paint_cx(s, 1.));
         assert_eq!(scene.len(), 6);
         let mask = sbounds(0., 0., 1000. * s, 1000. * s);
-        let Primitive::Shadow(sh) = &scene.primitives[0] else { panic!("shadow first") };
+        let sh = as_shadow(&scene.primitives[0]);
         assert_eq!(
             (sh.bounds, sh.corner_radii, sh.blur_radius, sh.color, sh.clip),
             (
@@ -62,7 +68,7 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
                 mask
             )
         );
-        let Primitive::Quad(bg) = &scene.primitives[1] else { panic!("bg second") };
+        let bg = as_quad(&scene.primitives[1]);
         let outer = sbounds(10. * s, 20. * s, 100. * s, 50. * s);
         assert_eq!(
             (bg.bounds, bg.clip, bg.background, bg.border_widths, bg.border_color, bg.corner_radii),
@@ -75,7 +81,7 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
             sbounds(10. * s, 28. * s, 1. * s, 34. * s),
         ];
         for (prim, band) in scene.primitives[2..].iter().zip(bands) {
-            let Primitive::Quad(q) = prim else { panic!("border quad") };
+            let q = as_quad(prim);
             assert_eq!(
                 (
                     q.bounds,
@@ -100,29 +106,20 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
     }
 
     // Radii clamp, opacity fade, mask clipping, transparent bg.
-    let st = Style::default().refined(StyleRefinement::default().bg(red()).rounded_full().shadow_sm());
+    let st = refined(|s| s.bg(red()).rounded_full().shadow_sm());
     let scene = paint(&st, lbounds(0., 0., 40., 10.), &paint_cx(1., 0.5));
-    let Primitive::Shadow(first) = &scene.primitives[0] else { panic!() };
-    let Primitive::Quad(bg) = &scene.primitives[2] else { panic!() };
+    let (first, bg) = (as_shadow(&scene.primitives[0]), as_quad(&scene.primitives[2]));
     assert_eq!(
         (scene.len(), bg.corner_radii, bg.background, first.color),
         (3, Corners::all(sp(5.)), red().opacity(0.5).into(), hsla(0., 0., 0., 0.05))
     );
 
     assert!(paint(&card(), lbounds(10., 20., 100., 50.), &masked_cx(1., 500., 500., 10., 10.)).is_empty());
-    let Primitive::Quad(top) =
-        &paint(&card(), lbounds(10., 20., 100., 50.), &masked_cx(2., 0., 0., 30., 30.)).primitives[2]
-    else {
-        panic!()
-    };
-    assert_eq!(top.clip, sbounds(20., 40., 40., 16.));
+    let top_scene = paint(&card(), lbounds(10., 20., 100., 50.), &masked_cx(2., 0., 0., 30., 30.));
+    assert_eq!(as_quad(&top_scene.primitives[2]).clip, sbounds(20., 40., 40., 16.));
     assert!(
-        paint(
-            &Style::default().refined(StyleRefinement::default().bg(transparent_black())),
-            lbounds(0., 0., 10., 10.),
-            &paint_cx(1., 1.)
-        )
-        .is_empty()
+        paint(&refined(|s| s.bg(transparent_black())), lbounds(0., 0., 10., 10.), &paint_cx(1., 1.))
+            .is_empty()
     );
 
     // Overflow mask insets by visible borders on hidden axes.
@@ -150,31 +147,23 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
         sc
     };
     assert!(paint_sh(0., 0.).is_empty() && paint_sh(0., 2.).len() == 1);
-    let Primitive::Shadow(sh) = &paint_sh(-2., 0.).primitives[0] else { panic!() };
+    let sh_scene = paint_sh(-2., 0.);
+    let sh = as_shadow(&sh_scene.primitives[0]);
     assert_eq!(
         (sh.bounds, sh.clip, sh.blur_radius),
         (sbounds(99., 20., 20., 20.), sbounds(0., 0., 100., 100.), sp(8.))
     );
 
-    let off = Style::default().refined(
-        StyleRefinement::default()
-            .bg(red())
-            .border_1()
-            .border_color(blue())
-            .rounded(px(4.))
-            .shadow(vec![shadow(-10., 0., 4., 0.)]),
-    );
+    let off = refined(|s| {
+        s.bg(red()).border_1().border_color(blue()).rounded(px(4.)).shadow(vec![shadow(-10., 0., 4., 0.)])
+    });
     let sc = paint(&off, lbounds(105., 10., 20., 20.), &clipped);
     assert!(sc.len() == 1 && matches!(sc.primitives[0], Primitive::Shadow(_)));
 
     let frac_clip = masked_cx(1.25, 0.23456796, 0., 0.9669945, 20.);
     assert!(
-        !paint(
-            &Style::default().refined(StyleRefinement::default().border_1().border_color(blue())),
-            lbounds(1.2015624, 0., 20., 20.),
-            &frac_clip
-        )
-        .is_empty()
+        !paint(&refined(|s| s.border_1().border_color(blue())), lbounds(1.2015624, 0., 20., 20.), &frac_clip)
+            .is_empty()
     );
 }
 

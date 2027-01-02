@@ -51,8 +51,7 @@ fn bindings_then_key_listeners_then_text_input_in_gpui_order() {
                 )
         },
     );
-    w.with(|win, _| win.focus(&inner));
-    w.frame();
+    w.focus_and_frame(&inner);
     for (src, ch, want) in [
         ("a", Some("a"), &["child alpha"][..]),
         ("b", Some("b"), &["root beta"][..]),
@@ -159,8 +158,7 @@ fn passthrough_divs_skip_dispatch_nodes_and_hidden_sibling_balances_stack() {
                 )
         },
     );
-    w.with(|win, _| win.focus(&active_fh));
-    w.frame();
+    w.focus_and_frame(&active_fh);
     // Only the 3 dispatch-bearing divs (root, hidden, active) allocate nodes; plain wrappers do not.
     w.with(|win, _| assert_eq!(win.rendered_frame.dispatch_tree.len(), 3));
     assert!(hidden_fh != active_fh && root_fh != active_fh);
@@ -205,8 +203,7 @@ fn plain_wrapper_around_custom_canvas_isolates_direct_window_key_listener_from_f
         },
     );
     let _ = root_fh;
-    w.with(|win, _| win.focus(&sibling_fh));
-    w.frame();
+    w.focus_and_frame(&sibling_fh);
     w.key("x", Some("x"));
     assert_eq!(
         take_log(&events),
@@ -257,19 +254,13 @@ fn inline_text_and_interactivity_stay_compact_and_enforce_phases() {
 
     // Out-of-order phase calls must still panic cleanly.
     let mut unlaid = "oops".into_any_element();
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        w.with(|win, cx| {
-            unlaid.prepaint(win, cx);
-        });
-    }));
-    assert!(res.is_err(), "prepaint before request_layout must panic");
+    w.assert_panics("prepaint before request_layout must panic", |win, cx| {
+        unlaid.prepaint(win, cx);
+    });
 
     let mut unprepainted = String::from("oops2").into_any_element();
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        w.with(|win, cx| {
-            let _ = unprepainted.request_layout(win, cx);
-            unprepainted.paint(win, cx);
-        });
-    }));
-    assert!(res.is_err(), "paint before prepaint must panic");
+    w.assert_panics("paint before prepaint must panic", |win, cx| {
+        let _ = unprepainted.request_layout(win, cx);
+        unprepainted.paint(win, cx);
+    });
 }

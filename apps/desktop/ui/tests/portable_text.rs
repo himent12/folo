@@ -19,8 +19,13 @@ fn text_system() -> CosmicTextSystem {
     ts
 }
 
+#[track_caller]
+fn fid(ts: &CosmicTextSystem, f: &Font) -> FontId {
+    ts.font_id(f).unwrap()
+}
+
 fn layout(ts: &CosmicTextSystem, f: &Font, text: &str, size: f32) -> LineLayout {
-    layout_id(ts, ts.font_id(f).unwrap(), text, size)
+    layout_id(ts, fid(ts, f), text, size)
 }
 
 fn glyph_ids(line: &LineLayout) -> Vec<GlyphId> {
@@ -43,17 +48,11 @@ fn bundled_fonts_resolution_tnum_reproducibility_and_masks() {
         }
     }
 
-    let (regular, medium, semibold) = (
-        ts.font_id(&geist(400.)).unwrap(),
-        ts.font_id(&geist(500.)).unwrap(),
-        ts.font_id(&geist(600.)).unwrap(),
-    );
+    let (regular, medium, semibold) =
+        (fid(&ts, &geist(400.)), fid(&ts, &geist(500.)), fid(&ts, &geist(600.)));
     assert!(regular != medium && medium != semibold && regular != semibold);
-    assert_eq!((ts.font_id(&geist(700.)).unwrap(), ts.font_id(&geist(450.)).unwrap()), (semibold, medium));
-    assert!(
-        ts.font_id(&font("Geist Mono")).unwrap() != regular
-            && ts.font_id(&tnum(geist(400.))).unwrap() != regular
-    );
+    assert_eq!((fid(&ts, &geist(700.)), fid(&ts, &geist(450.))), (semibold, medium));
+    assert!(fid(&ts, &font("Geist Mono")) != regular && fid(&ts, &tnum(geist(400.))) != regular);
     assert!(ts.all_font_names().iter().any(|n| n == "Geist Mono"));
     let m = ts.font_metrics(regular);
     let g = ts.glyph_for_char(regular, 'm').unwrap();
@@ -94,7 +93,7 @@ fn bundled_fonts_resolution_tnum_reproducibility_and_masks() {
     assert!(sz == bounds.size && mask.len() == (w * h) as usize && mask.contains(&0));
     assert!(mask.contains(&255) || mask.iter().filter(|&&c| c > 128).count() > 10);
     assert_eq!(ts.rasterize_glyph(&p, bounds).unwrap().1, mask);
-    let fresh_p = glyph_params(other_ts.font_id(&geist(400.)).unwrap(), a, 13., 1.5, 0);
+    let fresh_p = glyph_params(fid(&other_ts, &geist(400.)), a, 13., 1.5, 0);
     assert_eq!(other_ts.rasterize_glyph(&fresh_p, bounds).unwrap().1, mask);
     let blank = glyph_params(regular, ts.glyph_for_char(regular, ' ').unwrap(), 13., 1.5, 0);
     let bb = ts.glyph_raster_bounds(&blank).unwrap();
@@ -115,11 +114,11 @@ fn lazy_system_fallback_unknown_family_and_emoji() {
     assert_covers("数据集 训练", &line);
     if cfg!(windows) {
         assert!(glyph_ids(&line).iter().filter(|g| g.0 != 0).count() >= 5);
-        assert!(line.runs.len() >= 2 || line.runs[0].font_id != ts.font_id(&geist(400.)).unwrap());
+        assert!(line.runs.len() >= 2 || line.runs[0].font_id != fid(&ts, &geist(400.)));
     }
-    let before = ts.font_id(&geist(400.)).unwrap();
+    let before = fid(&ts, &geist(400.));
     let _ = layout(&ts, &geist(400.), "更多", 14.);
-    assert_eq!((ts.system_font_loads(), ts.font_id(&geist(400.)).unwrap()), (1, before));
+    assert_eq!((ts.system_font_loads(), fid(&ts, &geist(400.))), (1, before));
 
     let ts2 = text_system();
     assert!(ts2.font_id(&font("No Such Family 12345")).is_err() && ts2.system_font_loads() == 1);
