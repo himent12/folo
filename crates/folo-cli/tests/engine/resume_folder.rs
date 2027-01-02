@@ -19,11 +19,8 @@ fn a_run_goes_on_from_its_folder_as_from_its_checkpoint() {
         let run = t.join(name);
         std::fs::create_dir_all(run.join("weights")).unwrap();
         std::fs::write(run.join("weights/last.folo"), &saved).unwrap();
-        let mut folo = folo_cmd();
-        folo.current_dir(t.join(from)).args(["train", "--json", "--resume", resume]);
-        let (code, lines, stderr) = run_cmd_json(&mut folo);
-        assert_eq!(code, 0, "{resume} in {from}: {stderr}");
-        assert_match(lines.last().unwrap(), json!({"status": "completed", "epochs_completed": 2}));
+        let done = Cli::at(&*t).cwd(t.join(from)).ok(&format!("train --resume {resume}"));
+        assert_match(&done, json!({"status": "completed", "epochs_completed": 2}));
         // A run that went on somewhere else would leave its own folder there, and the checkpoint here as it was.
         assert!(from == "." || !t.join(from).join("runs").exists(), "{resume} in {from} made another folder");
         let bytes = std::fs::read(run.join("weights/last.folo")).unwrap();

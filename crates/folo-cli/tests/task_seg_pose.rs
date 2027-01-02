@@ -8,8 +8,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::{
-    Cli, assert_contains_all, assert_files, assert_match, assert_no_temp_files, assert_omits, events_of,
-    first_event, folo_cmd, read_json, save_tiny_model, tiny_model, varr, vf, vs, vstrs, vu, wait_exit_within,
+    Cli, assert_annotated, assert_contains_all, assert_files, assert_match, assert_no_temp_files,
+    assert_omits, assert_scores_desc, events_of, first_event, read_json, save_tiny_model, tiny_model, varr,
+    vf, vmap_str, vs, vstrs, vu, wait_exit_within,
 };
 use folo_core::rng::Rng;
 use folo_data::ImageFormat;
@@ -131,30 +132,27 @@ fn from_training_to_export(t: &Cli, want: &Expected, check_object: impl Fn(&Valu
         assert_match(image, json!({ "task": task, "image": { "width": 64, "height": 64 }, "dtype": "f32" }));
         let objects = varr(&image["boxes"]);
         assert!((1..=3).contains(&objects.len()), "{image}");
-        common::assert_scores_desc(objects);
+        assert_scores_desc(objects);
         for object in objects {
             assert_eq!(object["name"], want.classes[vu(&object["class"]) as usize]);
             assert!(vf(&object["x1"]) <= vf(&object["x2"]) && vf(&object["y1"]) <= vf(&object["y2"]));
             check_object(object);
         }
-        let (source, copy) = (vs(&image["file"]), vs(&image["saved"]));
-        let [source, copy] = [source, copy].map(|p| folo_data::read_image(Path::new(p)).unwrap());
-        assert_eq!((source.width, source.height), (copy.width, copy.height));
-        assert_ne!(source.data, copy.data, "the copy is annotated");
+        assert_annotated(image);
     }
     let end = shown.last().unwrap();
     let found: usize = images.iter().map(|i| varr(&i["boxes"]).len()).sum();
     assert_match(end, json!({ "event": "done", "task": task, "images": 2, "failed": 0, "boxes": found }));
 
     // Exported weights find the same objects.
-    let fused = t.ok(&format!("export --model {best} --output @fused.folo --format folo"));
+    let exp = t.sub(&format!("export --model {best}"));
+    let fused = exp.ok("--output @fused.folo --format folo");
     assert_match(&fused, json!({ "task": task, "fused": true, "dtype": "f32", "arch": arch }));
     let again = t.lines(&format!("predict --model @fused.folo @data/images/val {predict}"));
     for (a, b) in images.iter().zip(events_of(&again, "prediction")) {
         assert_eq!(a["boxes"], b["boxes"], "fusing before or after the export is the same");
     }
-    let half = t.ok(&format!("export --model {best}"));
-    assert_match(&half, json!({ "format": "folo-f16", "dtype": "f16", "fused": true }));
+    assert_match(&exp.ok(""), json!({ "format": "folo-f16", "dtype": "f16", "fused": true }));
     let half_file = format!("@runs/data-n-{task}/weights/best-f16.folo");
     assert_match(
         &t.ok(&format!("describe {half_file}")),
@@ -162,19 +160,18 @@ fn from_training_to_export(t: &Cli, want: &Expected, check_object: impl Fn(&Valu
     );
     t.ok(&format!("predict --model {half_file} @data/images/val"));
     t.usage(&format!("export --model {half_file} --output @no.folo --format weights"));
-    let weights = t.ok(&format!("export --model {best} --output @weights.folo --format weights"));
-    assert_match(&weights, json!({ "fused": false, "dtype": "f32" }));
+    assert_match(
+        &exp.ok("--output @weights.folo --format weights"),
+        json!({ "fused": false, "dtype": "f32" }),
+    );
 
-    let raw = t.ok(&format!("export --model {best} --format onnx --output @raw.onnx --dynamic-batch"));
+    let raw = exp.ok("--format onnx --output @raw.onnx --dynamic-batch");
     assert_match(&raw, json!({ "task": task, "format": "onnx", "imgsz": 64, "batch": "dynamic" }));
-    let names = |record: &Value| -> Vec<String> {
-        varr(&record["outputs"]).iter().map(|o| vs(&o["name"]).into()).collect()
-    };
-    assert_eq!(names(&raw), [&["box_raw", "cls_raw"], want.outputs].concat());
+    assert_eq!(vmap_str(&raw["outputs"], "name"), [&["box_raw", "cls_raw"], want.outputs].concat());
     let decoded = t.ok(&format!("export --model {half_file} --format onnx --output @decoded.onnx --decode"));
-    assert_eq!(names(&decoded)[0], "det_out");
+    assert_eq!(vmap_str(&decoded["outputs"], "name")[0], "det_out");
     // The shape of a camera: 32 + 8 + 2 places, and masks of a quarter of each side.
-    let wide = t.ok(&format!("export --model {best} --format onnx --output @wide.onnx --frame 1280x480"));
+    let wide = exp.ok("--format onnx --output @wide.onnx --frame 1280x480");
     assert_match(&wide, json!({ "task": task, "imgsz": 64, "height": 32, "width": 64 }));
     assert_eq!(wide["inputs"][0]["shape"], json!([1, 3, 32, 64]));
     for output in varr(&wide["outputs"]) {
@@ -265,11 +262,10 @@ fn training_starts_from_a_detector_or_a_model_of_the_task() {
 
 #[test]
 fn a_run_stops_after_its_batch_and_keeps_the_finished_epochs() {
-    let t = Cli::new("task-stop");
+    let t = Cli::new("task-stop").cpu();
     figures(&t.join("data"), 2, 0.0);
-    let mut cmd = folo_cmd();
-    let train = format!("train --task pose --data @data --epochs 1000 --device cpu --json {TINY}");
-    cmd.args(t.args(&train)).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut cmd = t.cmd(&format!("train --task pose --data @data --epochs 1000 {TINY}"), true);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     let mut child: ChildGuard = cmd.spawn().unwrap().into();
     let run = t.join("runs/data-n-pose");
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -297,75 +293,69 @@ fn flags_and_files_that_do_not_fit_are_refused() {
         let e = t.usage(&format!("train --data @data --project @runs {flag} @segment.folo"));
         assert_contains_all(&e.to_string(), &["is a segment model", "--task segment"]);
     }
-    let train = |flags: &str| format!("train --task segment --data @data --project @runs {flags}");
-    for (flags, needle) in [
-        ("--mosaic 0.5", "not use --mosaic for segment"),
-        ("--resume @segment.folo", "not use --resume for segment"),
-        ("--max-hours 1", "not use --max-hours for segment"),
-        ("--classes circle", "not use --classes for segment"),
-        ("--single-cls", "not use --single-cls for segment"),
-        ("--fraction 0.5", "not use --fraction for segment"),
-        ("--rect", "not use --rect for segment"),
-        ("--cls-weights 1,2,1", "not use --cls-weights for segment"),
-        ("--auto-cls-weights", "not use --auto-cls-weights for segment"),
-        ("--weights @segment.folo --model folo-s", "cannot be used with '--model"),
+    let train = t.sub("train --task segment --data @data --project @runs");
+    train.usage_msgs(&[
+        ("not use --mosaic for segment", "--mosaic 0.5"),
+        ("not use --resume for segment", "--resume @segment.folo"),
+        ("not use --max-hours for segment", "--max-hours 1"),
+        ("not use --classes for segment", "--classes circle"),
+        ("not use --single-cls for segment", "--single-cls"),
+        ("not use --fraction for segment", "--fraction 0.5"),
+        ("not use --rect for segment", "--rect"),
+        ("not use --cls-weights for segment", "--cls-weights 1,2,1"),
+        ("not use --auto-cls-weights for segment", "--auto-cls-weights"),
+        ("cannot be used with '--model", "--weights @segment.folo --model folo-s"),
         ("--batch auto", "--batch auto"),
-        ("--optimizer musgd", "musgd"),
-        ("--format coco", "YOLO"),
-        ("--device gpu:0,1", "one device"),
-        ("--device gpu:all", "one device"),
-    ] {
-        let e = t.usage(&train(flags));
-        assert!(vs(&e["message"]).contains(needle), "{flags}: {e}");
-    }
-    t.bad_msgs(&[
-        ("epochs", &train("--epochs 0")),
-        ("mosaic", &train("--set mosaic=0.5")),
-        ("fliplr", &train("--fliplr 2")),
-        ("folo-q", &train("--model folo-q")),
-        ("separators", &train("--name a/b")),
+        ("musgd", "--optimizer musgd"),
+        ("YOLO", "--format coco"),
+        ("one device", "--device gpu:0,1"),
+        ("one device", "--device gpu:all"),
+    ]);
+    train.bad_msgs(&[
+        ("epochs", "--epochs 0"),
+        ("mosaic", "--set mosaic=0.5"),
+        ("fliplr", "--fliplr 2"),
+        ("folo-q", "--model folo-q"),
+        ("separators", "--name a/b"),
     ]);
     t.err(3, "dataset_not_found", &format!("train --task segment --data @none {TINY}"));
     // Boxes are no outlines, and polygons are no keypoints.
     t.err(1, "invalid_dataset", &format!("train --task pose --data @data {TINY}"));
     assert!(!t.join("runs").exists(), "a refused run leaves no folder");
     // As for a detector, a run that fails before its first checkpoint removes its folder, after its records said why.
-    let (code, lines, _) = t.run(&train("--epochs 1 --imgsz 64 --set loss.detect.cls_gain=3e38"));
+    let (code, lines, _) = train.run("--epochs 1 --imgsz 64 --set loss.detect.cls_gain=3e38");
     assert_eq!((code, vs(&lines.last().unwrap()["error"]["code"])), (1, "training_failed"));
     let end = events_of(&lines, "status").pop().unwrap();
     assert_match(end, json!({ "status": "failed", "error_code": "training_failed" }));
     assert_eq!(std::fs::read_dir(t.join("runs")).unwrap().count(), 0);
     std::fs::remove_dir(t.join("runs")).unwrap();
 
-    let val = "val --model @segment.folo --data @data --split train";
-    for flags in ["--tta-hflip", "--coco", "--conf 0.1", "--precision int8"] {
-        t.usage(&format!("{val} {flags}"));
-    }
+    let val = t.sub("val --model @segment.folo --data @data --split train");
+    val.usages(&["--tta-hflip", "--coco", "--conf 0.1", "--precision int8"]);
     let yaml = "train: data/images/train\nval: gone\nnames: [circle, square]\n";
     std::fs::write(t.join("gone.yaml"), yaml).unwrap();
     for (data, split, end) in [
         ("data", "test", "data has no test images"),
         ("gone.yaml", "val", "gone.yaml has no val images: val path \"gone\" does not exist"),
     ] {
-        let val = format!("val --model @segment.folo --data @{data} --split {split}");
-        let e = t.err(1, "invalid_dataset", &val);
+        let e =
+            t.err(1, "invalid_dataset", &format!("val --model @segment.folo --data @{data} --split {split}"));
         assert!(vs(&e["message"]).ends_with(end), "{e}");
     }
-    t.bad(&format!("{val} --imgsz 65"));
-    let predict = "predict --model @segment.folo @data/images/train";
-    for flags in ["--track", "--tile 32", "--save @crops --save-crop", "--classes triangle"] {
-        t.usage(&format!("{predict} {flags}"));
-    }
-    let e = t.usage("predict --model @segment.folo @clip.mp4");
-    assert!(vs(&e["message"]).contains("images only"), "{e}");
-    t.usage("export --model @segment.folo --format onnx --head o2m --output @no.onnx");
-    t.usage("export --model @segment.folo --format onnx --project-neck --output @no.onnx");
+    val.bad("--imgsz 65");
+    let pred = t.sub("predict --model @segment.folo @data/images/train");
+    pred.usages(&["--track", "--tile 32", "--save @crops --save-crop", "--classes triangle"]);
+    t.err_msg(2, "usage", "images only", "predict --model @segment.folo @clip.mp4");
+    t.usages(&[
+        "export --model @segment.folo --format onnx --head o2m --output @no.onnx",
+        "export --model @segment.folo --format onnx --project-neck --output @no.onnx",
+    ]);
     // Detector-only commands keep refusing the file.
     t.err(1, "invalid_weights", "quantize --model @segment.folo --data @data");
 
     // An unreadable image is reported and the others go on.
     std::fs::write(t.join("data/images/train/broken.png"), "no image").unwrap();
-    let lines = t.lines(&format!("{predict} --classes square"));
+    let lines = pred.lines("--classes square");
     assert_eq!(events_of(&lines, "error").len(), 1);
     assert_match(lines.last().unwrap(), json!({ "images": 2, "failed": 1 }));
     t.err(1, "image_decode_failed", "predict --model @segment.folo @data/images/train/broken.png");
@@ -373,11 +363,12 @@ fn flags_and_files_that_do_not_fit_are_refused() {
     // Weights that contradict their metadata are refused for training as for validation.
     for (key, value) in [("spec", json!(9)), ("arch", json!("folo-x")), ("classes", json!(["circle"]))] {
         segment_file_with(&t.join("wrong.folo"), &[(key, value)]);
-        for command in
-            [val.replace("@segment", "@wrong"), train("--epochs 1 --imgsz 64 --weights @wrong.folo")]
-        {
-            let (code, lines, _) = t.run(&command);
-            assert!(code != 0 && lines.last().unwrap()["error"].is_object(), "{key}: {command}: {lines:?}");
+        for (c, spec) in [
+            (&t, "val --model @wrong.folo --data @data --split train"),
+            (&train, "--epochs 1 --imgsz 64 --weights @wrong.folo"),
+        ] {
+            let (code, lines, _) = c.run(spec);
+            assert!(code != 0 && lines.last().unwrap()["error"].is_object(), "{key}: {spec}: {lines:?}");
         }
     }
     assert!(!t.join("runs").exists());

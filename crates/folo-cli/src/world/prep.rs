@@ -22,7 +22,7 @@ use crate::output::{CliError, Out};
 use super::synth::ensure_empty_output;
 use super::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_unit_f32, display_data_path,
-    invalid_config, open_world_dataset, parse_size, print_steps_after_done, world_data_error,
+    invalid_config, open_world_dataset, parse_size, print_steps_after_done, storage_str, world_data_error,
 };
 use crate::world::rollout::merge_json;
 
@@ -286,10 +286,7 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
     };
     let secs = t0.elapsed().as_secs_f64();
 
-    let storage_str = match report.manifest.storage {
-        WorldStorage::Packed => "packed",
-        WorldStorage::Frames => "frames",
-    };
+    let storage_str = storage_str(report.manifest.storage);
     let ep_total: usize = report.episodes.iter().sum();
     let fr_total: usize = report.frames.iter().sum();
     out.record(&prep_done(

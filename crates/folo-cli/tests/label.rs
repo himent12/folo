@@ -4,13 +4,9 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{
-    assert_match, folo_cmd_clean, json_lines, run_cmd_timeout, s as ps, spawn_serve, varr, vs as s, vstr,
-    write_rgb,
-};
+use common::{Cli, assert_match, s as ps, spawn_serve, varr, vs as s, vstr, write_rgb};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
@@ -51,85 +47,33 @@ fn photos(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
-#[derive(Clone)]
-struct Env {
-    root: PathBuf,
-    claude: PathBuf,
-    no_codex: PathBuf,
-    antigravity: PathBuf,
-    user_home: PathBuf,
-    after: Vec<String>,
+fn base_cli(root: &Path, agy: Option<PathBuf>) -> Cli {
+    let user_home = root.join("user-home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let claude = fake_claude(&root.join("bin"));
+    let agy = agy.unwrap_or_else(|| root.join("bin/no-antigravity"));
+    Cli::at(root)
+        .clean()
+        .timeout(DEADLINE)
+        .env("HOME", ps(&user_home))
+        .env("USERPROFILE", ps(&user_home))
+        .env("FOLO_CLAUDE_BIN", ps(&claude))
+        .env("FOLO_CODEX_BIN", ps(&root.join("bin/no-codex")))
+        .env("FOLO_ANTIGRAVITY_BIN", ps(&agy))
+        .env("FOLO_GPU_ADAPTER", "folo-cli-tests-no-such-adapter")
 }
 
-impl Env {
-    fn new(root: &Path) -> Env {
-        let user_home = root.join("user-home");
-        std::fs::create_dir_all(&user_home).unwrap();
-        Env {
-            root: root.to_path_buf(),
-            claude: fake_claude(&root.join("bin")),
-            no_codex: root.join("bin/no-codex"),
-            antigravity: root.join("bin/no-antigravity"),
-            user_home,
-            after: vec![],
-        }
-    }
-    fn with_antigravity(mut self, bin: PathBuf) -> Env {
-        self.antigravity = bin;
-        self
-    }
-    fn after(&self, args: &[&str]) -> Env {
-        let mut out = self.clone();
-        out.after.extend(args.iter().map(|a| (*a).into()));
-        out
-    }
-    fn cmd(&self) -> Command {
-        let mut c = folo_cmd_clean();
-        c.env("HOME", &self.user_home).env("USERPROFILE", &self.user_home);
-        c.env("FOLO_CLAUDE_BIN", &self.claude).env("FOLO_CODEX_BIN", &self.no_codex);
-        c.env("FOLO_ANTIGRAVITY_BIN", &self.antigravity);
-        c.env("FOLO_GPU_ADAPTER", "folo-cli-tests-no-such-adapter");
-        c
-    }
-    fn expand(&self, spec: &str) -> Vec<String> {
-        spec.split_whitespace()
-            .map(|t| match t.strip_prefix('@') {
-                Some(rel) => ps(&self.root.join(rel)).into(),
-                None => t.into(),
-            })
-            .collect()
-    }
-    fn run(&self, spec: &str) -> (i32, Vec<Value>, String) {
-        let mut c = self.cmd();
-        c.arg("label").args(self.expand(spec)).args(&self.after).arg("--json");
-        let (code, stdout, stderr) = run_cmd_timeout(c, DEADLINE);
-        (code, json_lines(&stdout), stderr)
-    }
-    #[track_caller]
-    fn ok(&self, spec: &str) -> Value {
-        let (code, mut records, err) = self.run(spec);
-        assert_eq!((code, records.len()), (0, 1), "{spec}: {err} {records:?}");
-        records.remove(0)
-    }
-    #[track_caller]
-    fn error(&self, exit: i32, spec: &str) -> Value {
-        let (code, records, err) = self.run(spec);
-        assert_eq!(code, exit, "{spec}: {err}");
-        records.last().unwrap()["error"].clone()
-    }
-    #[track_caller]
-    fn fails(&self, exit: i32, want: &str, spec: &str) {
-        assert_eq!(self.error(exit, spec)["code"], want, "{spec}");
-    }
+fn label_cli(root: &Path, agy: Option<PathBuf>, conn: &str) -> Cli {
+    base_cli(root, agy).prefix("label").suffix(conn)
 }
 
 #[test]
 fn label_review_and_export_in_this_process() {
     let t = TestDir::new("cli-label");
-    let (home, dir) = (t.join("home"), photos(&t.join("photos")));
-    let env = Env::new(&t).after(&["--data-dir", ps(&home)]);
+    let dir = photos(&t.join("photos"));
+    let env = label_cli(&t, None, "--data-dir @home");
 
-    let agents_v = env.ok("agents");
+    let agents_v = env.one("agents");
     let agents = varr(&agents_v["agents"]);
     assert_eq!(agents.len(), 3);
     assert_match(&agents[0], json!({"id": "claude", "version": "9.9.9"}));
@@ -137,26 +81,25 @@ fn label_review_and_export_in_this_process() {
     assert!(agents[2]["id"] == "antigravity" && agents[2]["available"] == false);
     assert!(s(&agents[2]["hint"]).contains("FOLO_ANTIGRAVITY_BIN"));
 
-    let made = env.ok("create cars --classes car,person --path @photos");
+    let made = env.one("create cars --classes car,person --path @photos");
     let job = vstr(&made["job_id"]);
     assert_match(&made, json!({"added": 5, "images": 5}));
 
-    let (code, events, err) = env.run(&format!("start {job} --agent claude --batch 1"));
-    assert_eq!(code, 0, "{err}");
+    let events = env.lines(&format!("start {job} --agent claude --batch 1"));
     assert_match(&events[0], json!({"event": "started", "total": 5}));
     let fin =
         json!({"event": "finished", "counts": {"labeled": 5}, "run": {"outcome": "completed"}, "calls": 5});
     assert_match(events.last().unwrap(), fin);
-    let e = env.error(2, &format!("start {job} --agent claude"));
-    assert!(e["code"] == "usage" && s(&e["hint"]).contains("--all"));
+    let e = env.usage(&format!("start {job} --agent claude"));
+    assert!(s(&e["hint"]).contains("--all"));
 
-    let page = env.ok(&format!("images {job} --boxes --limit 2"));
+    let page = env.one(&format!("images {job} --boxes --limit 2"));
     assert!(page["total"] == 5 && varr(&page["items"]).len() == 2 && page["next_offset"] == 2);
     assert_match(&page["items"][0], json!({"size": [64, 48], "boxes": [[0, 16, 5, 48, 29]]}));
     let (a, b) = (vstr(&page["items"][0]["id"]), vstr(&page["items"][1]["id"]));
 
     let out = t.join("view.jpg");
-    let view = env.ok(&format!("view {job} -o @view.jpg --size 256"));
+    let view = env.one(&format!("view {job} -o @view.jpg --size 256"));
     assert!(
         view["image"]["id"] == a && view["to_review"] == 5 && Path::new(s(&view["path"])) == out.as_path()
     );
@@ -166,15 +109,15 @@ fn label_review_and_export_in_this_process() {
 
     let source = std::fs::read(dir.join("p4.png")).unwrap();
     let p4 = if cfg!(windows) { "@photos/../photos/P4.PNG" } else { "@photos/../photos/p4.png" };
-    env.fails(2, "usage", &format!("view {job} {a} -o {p4}"));
+    env.usage(&format!("view {job} {a} -o {p4}"));
     assert_eq!(std::fs::read(dir.join("p4.png")).unwrap(), source);
 
     let edit = format!("set {job} {a} --relabel 1=person --add car,0,0,16,12 --size 32x24");
-    env.fails(2, "usage", &edit);
-    let set = env.ok(&format!("{edit} --expect {rev}"));
+    env.usage(&edit);
+    let set = env.one(&format!("{edit} --expect {rev}"));
     let want = json!({"boxes": [[1, 8, 2, 24, 14], [0, 0, 0, 16, 12]], "reviewed": true, "source": "manual"});
     assert_match(&set, want);
-    env.fails(1, "label_boxes_changed", &format!("{edit} --expect {rev}"));
+    env.err(1, "label_boxes_changed", &format!("{edit} --expect {rev}"));
     let now = vstr(&set["revision"]);
     for extra in [
         "--add car,1,2 --size 64x48",
@@ -182,77 +125,72 @@ fn label_review_and_export_in_this_process() {
         "--box car,0,0,9,9 --size 9",
         "--box car,0,0,9,9",
     ] {
-        env.fails(2, "usage", &format!("set {job} {a} --expect {now} {extra}"));
+        env.usage(&format!("set {job} {a} --expect {now} {extra}"));
     }
 
-    let reviewed = env.ok(&format!("review {job} {b} nope"));
+    let reviewed = env.one(&format!("review {job} {b} nope"));
     assert_match(&reviewed, json!({"updated": 1, "to_review": 3, "failed_total": 1}));
     assert_eq!(reviewed["failed"][0]["id"], "nope");
-    env.fails(2, "usage", &format!("review {job} nope --expect x"));
-    env.fails(3, "image_not_found", &format!("review {job} p --expect p=1-00000000"));
-    let status = env.ok(&format!("status {job} --log 0"));
+    env.usage(&format!("review {job} nope --expect x"));
+    env.err(3, "image_not_found", &format!("review {job} p --expect p=1-00000000"));
+    let status = env.one(&format!("status {job} --log 0"));
     assert!(status["reviewed"] == 2 && varr(&status["log"]).is_empty());
 
-    let ds = env.ok(&format!("export {job} --name cars-v1 --val-fraction 0.2"));
+    let ds = env.one(&format!("export {job} --name cars-v1 --val-fraction 0.2"));
     assert_match(&ds, json!({"name": "cars-v1", "train": 4, "val": 1}));
     assert!(Path::new(s(&ds["path"])).join("data.yaml").is_file());
-    assert_eq!(env.ok("jobs")["jobs"][0]["dataset_id"], ds["dataset_id"]);
+    assert_eq!(env.one("jobs")["jobs"][0]["dataset_id"], ds["dataset_id"]);
 
     let nf = json!({"code": "label_job_not_found", "hint": "`folo label jobs` lists the jobs"});
-    assert_match(&env.error(3, "status lb_nope"), nf);
-    let e = env.error(4, &format!("start {job} --agent codex --all"));
-    assert!(e["code"] == "not_supported" && s(&e["hint"]).contains("--agent"));
-    assert!(s(&e["hint"]).contains("antigravity"));
-    for (exit, code, spec) in [
-        (3, "image_not_found", format!("view {job} nope")),
-        (2, "usage", format!("view {job} --from 0")),
-        (2, "usage", format!("images {job} --limit 0")),
-    ] {
-        env.fails(exit, code, &spec);
-    }
+    assert_match(&env.err(3, "label_job_not_found", "status lb_nope"), nf);
+    let e = env.err(4, "not_supported", &format!("start {job} --agent codex --all"));
+    assert!(s(&e["hint"]).contains("--agent") && s(&e["hint"]).contains("antigravity"));
+    env.errs(&[
+        (3, "image_not_found", &format!("view {job} nope")),
+        (2, "usage", &format!("view {job} --from 0")),
+        (2, "usage", &format!("images {job} --limit 0")),
+    ]);
 
-    view_keeps_the_photos(&env, &t, &[], None);
+    view_keeps_the_photos(&env, &t, None);
 }
 
 #[test]
 fn label_through_a_folo_serve() {
     let t = TestDir::new("cli-label-serve");
-    let env = Env::new(&t);
-    let (home, dir) = (t.join("home"), photos(&t.join("photos")));
-    let mut cmd = env.cmd();
-    cmd.args(["serve", "--port", "0", "--json", "--data-dir", ps(&home)]).env("RUST_LOG", "warn");
+    let dir = photos(&t.join("photos"));
+    let cmd = base_cli(&t, None).env("RUST_LOG", "warn").cmd("serve --port 0 --data-dir @home", true);
     let served = spawn_serve(cmd, DEADLINE, false);
     let warm = folo_client::Client::with_timeouts(&served.url, Duration::from_secs(5), DEADLINE);
     warm.get::<Value>("/system").expect("folo serve answers /api/system");
 
-    let (env_d, env_s) = (env.after(&["--data-dir", ps(&home)]), env.after(&["--server", &served.url]));
-    let job = vstr(&env_d.ok("create cars --classes car --path @photos")["job_id"]);
+    let (env_d, env_s) =
+        (label_cli(&t, None, "--data-dir @home"), label_cli(&t, None, &format!("--server {}", served.url)));
+    let job = vstr(&env_d.one("create cars --classes car --path @photos")["job_id"]);
 
-    let (code, events, err) = env_s.run(&format!("start {job} --agent claude --batch 1 --wait"));
-    assert_eq!(code, 0, "{err}");
+    let events = env_s.lines(&format!("start {job} --agent claude --batch 1 --wait"));
     assert_match(events.last().unwrap(), json!({"event": "finished", "counts": {"labeled": 5}}));
 
-    let a = vstr(&env_s.ok(&format!("images {job} --limit 1"))["items"][0]["id"]);
+    let a = vstr(&env_s.one(&format!("images {job} --limit 1"))["items"][0]["id"]);
     let p4 = dir.join("p4.png");
     let source = std::fs::read(&p4).unwrap();
-    env_s.fails(2, "usage", &format!("view {job} {a} -o @photos/p4.png"));
+    env_s.usage(&format!("view {job} {a} -o @photos/p4.png"));
     assert_eq!(std::fs::read(&p4).unwrap(), source);
-    view_keeps_the_photos(&env, &t, &["--server", &served.url], Some(&warm));
+    view_keeps_the_photos(&env_s, &t, Some(&warm));
 
-    let seen = vstr(&env_s.ok(&format!("images {job} --limit 1 --boxes"))["items"][0]["revision"]);
-    let set = env_s.ok(&format!("set {job} {a} --clear --expect {seen}"));
+    let seen = vstr(&env_s.one(&format!("images {job} --limit 1 --boxes"))["items"][0]["revision"]);
+    let set = env_s.one(&format!("set {job} {a} --clear --expect {seen}"));
     assert_match(&set, json!({"num_boxes": 0, "reviewed": true}));
     assert_eq!(
-        env_d.ok(&format!("review {job} {a} --undo --expect {a}={}", s(&set["revision"])))["updated"],
+        env_d.one(&format!("review {job} {a} --undo --expect {a}={}", s(&set["revision"])))["updated"],
         1
     );
-    env_s.fails(3, "label_job_not_found", "status lb_nope");
+    env_s.err(3, "label_job_not_found", "status lb_nope");
 
-    let st = env_s.ok(&format!("start {job} --agent claude --images {a} --note again"));
+    let st = env_s.one(&format!("start {job} --agent claude --images {a} --note again"));
     assert_match(&st, json!({"job_id": job, "total": 1}));
     let start = Instant::now();
     loop {
-        let st = env_s.ok(&format!("status {job} --log 0"));
+        let st = env_s.one(&format!("status {job} --log 0"));
         if st["status"] == "idle" {
             assert_eq!(st["run"]["outcome"], "completed");
             break;
@@ -262,17 +200,16 @@ fn label_through_a_folo_serve() {
     }
 }
 
-fn view_keeps_the_photos(env: &Env, t: &Path, args: &[&str], server: Option<&folo_client::Client>) {
-    let env = env.after(args);
+fn view_keeps_the_photos(env: &Cli, t: &Path, server: Option<&folo_client::Client>) {
     let long = format!("long/{}.png", "a".repeat(115));
     let rels = ["first/photo.png", "second/photo.png", long.as_str()];
     let paths: Vec<PathBuf> = rels.iter().map(|r| t.join(r)).collect();
     for p in &paths {
         write_rgb(p, 64, 48, [9, 9, 9]);
     }
-    let job = vstr(&env.ok("create keep --classes car")["job_id"]);
-    env.ok(&format!("add {job} @{} @{} @{}", rels[0], rels[1], rels[2]));
-    let page = env.ok(&format!("images {job}"));
+    let job = vstr(&env.one("create keep --classes car")["job_id"]);
+    env.one(&format!("add {job} @{} @{} @{}", rels[0], rels[1], rels[2]));
+    let page = env.one(&format!("images {job}"));
     let (id, file) = (|i: usize| s(&page["items"][i]["id"]), |i: usize| s(&page["items"][i]["file"]));
     assert_eq!((file(0), file(1)), ("photo.png", "photo-2.png"));
     if let Some(srv) = server {
@@ -285,7 +222,7 @@ fn view_keeps_the_photos(env: &Env, t: &Path, args: &[&str], server: Option<&fol
         refused.push(format!("@{}.", rels[1]));
     }
     for p in &refused {
-        env.fails(2, "usage", &format!("view {job} {id2} -o {p}"));
+        env.usage(&format!("view {job} {id2} -o {p}"));
     }
     assert_eq!(paths.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>(), before);
 
@@ -293,14 +230,13 @@ fn view_keeps_the_photos(env: &Env, t: &Path, args: &[&str], server: Option<&fol
     std::fs::create_dir_all(preview.parent().unwrap()).unwrap();
     for _ in 0..2 {
         std::fs::write(&preview, b"old").unwrap();
-        env.ok(&format!("view {job} {id2} -o @previews/photo-2.png"));
+        env.one(&format!("view {job} {id2} -o @previews/photo-2.png"));
         assert_eq!(&std::fs::read(&preview).unwrap()[..2], [0xff, 0xd8]);
     }
-    env.ok(&format!("view {job} {id2} -o @previews/new.jpg"));
+    env.one(&format!("view {job} {id2} -o @previews/new.jpg"));
     assert!(t.join("previews/new.jpg").is_file());
-    env.fails(1, "io_error", &format!("view {job} {id2} -o @previews"));
-    let e = env.error(1, &format!("view {job} {id2} -o @missing/x.jpg"));
-    assert!(e["code"] == "io_error" && s(&e["message"]).contains("missing/x.jpg: "));
+    env.err(1, "io_error", &format!("view {job} {id2} -o @previews"));
+    env.err_msg(1, "io_error", "missing/x.jpg: ", &format!("view {job} {id2} -o @missing/x.jpg"));
 }
 
 fn fake_agy(dir: &Path) -> PathBuf {
@@ -375,55 +311,48 @@ done
 #[test]
 fn antigravity_labels_via_acp() {
     let t = TestDir::new("cli-label-agy");
-    let home = t.join("home");
     write_rgb(&t.join("photos/p0.png"), 64, 48, [80, 120, 160]);
-    let env = Env::new(&t).with_antigravity(fake_agy(&t.join("bin"))).after(&["--data-dir", ps(&home)]);
+    let env = label_cli(&t, Some(fake_agy(&t.join("bin"))), "--data-dir @home");
 
-    let agy_res = env.ok("agents");
+    let agy_res = env.one("agents");
     let agy = &agy_res["agents"][2];
     let want = json!({"id": "antigravity", "available": true, "version": "1.5.13", "default_model": null, "default_effort": "low"});
     assert_match(agy, want);
     let models: Vec<&str> = varr(&agy["models"]).iter().map(s).collect();
     assert!(models.contains(&"gemini-4-neon") && models.contains(&"gemini-3.8-flash"));
 
-    let job = vstr(&env.ok("create street --classes car,person --path @photos")["job_id"]);
-    let (code, events, err) =
-        env.run(&format!("start {job} --agent antigravity --model gemini-4-neon --batch 1 --wait"));
-    assert!(code == 0 && events[0]["event"] == "started", "{err}");
+    let job = vstr(&env.one("create street --classes car,person --path @photos")["job_id"]);
+    let events =
+        env.lines(&format!("start {job} --agent antigravity --model gemini-4-neon --batch 1 --wait"));
+    assert_eq!(events[0]["event"], "started");
     let fin = json!({"event": "finished", "counts": {"labeled": 1}, "calls": 1, "input_tokens": 600, "output_tokens": 40, "run": {"agent": "antigravity", "model": "gemini-4-neon", "outcome": "completed"}});
     assert_match(events.last().unwrap(), fin);
-    assert_eq!(env.ok(&format!("images {job} --boxes"))["items"][0]["boxes"], json!([[0, 16, 5, 48, 29]]));
+    assert_eq!(env.one(&format!("images {job} --boxes"))["items"][0]["boxes"], json!([[0, 16, 5, 48, 29]]));
     let settings =
         std::fs::read_to_string(t.join("user-home/.gemini/antigravity-cli/folo-label/settings.json"))
             .unwrap();
     assert!(settings.contains("\"toolPermission\": \"strict\"") && settings.contains("\"read_file(*)\""));
-    env.fails(
-        2,
-        "usage",
-        &format!("start {job} --agent antigravity --model gemini-4-neon-xhigh --effort low --all"),
-    );
+    env.usage(&format!("start {job} --agent antigravity --model gemini-4-neon-xhigh --effort low --all"));
 }
 
 #[test]
 fn numeric_class_name_round_trips_and_rejects_ambiguous_bare_token() {
     let t = TestDir::new("cli-label-numeric-class");
-    let home = t.join("home");
     write_rgb(&t.join("photos/p0.png"), 64, 48, [40, 80, 120]);
-    let env = Env::new(&t).after(&["--data-dir", ps(&home)]);
+    let env = label_cli(&t, None, "--data-dir @home");
 
-    let job = vstr(&env.ok("create numeric --classes circle,0 --path @photos")["job_id"]);
-    let item = env.ok(&format!("images {job} --boxes"))["items"][0].clone();
+    let job = vstr(&env.one("create numeric --classes circle,0 --path @photos")["job_id"]);
+    let item = env.one(&format!("images {job} --boxes"))["items"][0].clone();
     let (img, rev) = (s(&item["id"]), s(&item["revision"]));
 
-    let set = env
-        .ok(&format!("set {job} {img} --expect {rev} --size 64x48 --box circle,1,1,10,10 --box 1,2,2,20,20"));
+    let set = env.one(&format!(
+        "set {job} {img} --expect {rev} --size 64x48 --box circle,1,1,10,10 --box 1,2,2,20,20"
+    ));
     assert_eq!(set["boxes"], json!([[0, 1, 1, 10, 10], [1, 2, 2, 20, 20]]));
     let rev2 = s(&set["revision"]);
 
-    let mut view_cmd = env.cmd();
-    view_cmd.args(["label", "view", &job, img, "--data-dir", ps(&home), "-o", ps(&t.join("view.jpg"))]);
-    let (code, stdout, stderr) = run_cmd_timeout(view_cmd, DEADLINE);
-    assert!(code == 0 && stdout.contains("Boxes (n class-id x1,y1,x2,y2):"), "{stderr}\n{stdout}");
+    let stdout = env.text(&format!("view {job} {img} -o @view.jpg"));
+    assert!(stdout.contains("Boxes (n class-id x1,y1,x2,y2):"), "{stdout}");
     let displayed: Vec<String> = stdout
         .lines()
         .skip_while(|l| *l != "Boxes (n class-id x1,y1,x2,y2):")
@@ -437,20 +366,24 @@ fn numeric_class_name_round_trips_and_rejects_ambiguous_bare_token() {
         .collect();
     assert_eq!(displayed, vec!["id:0,1,1,10,10", "id:1,2,2,20,20"]);
 
-    let rt = env.ok(&format!(
+    let rt = env.one(&format!(
         "set {job} {img} --expect {rev2} --size 64x48 --box {} --box {}",
         displayed[0], displayed[1]
     ));
     assert_eq!(rt["boxes"], json!([[0, 1, 1, 10, 10], [1, 2, 2, 20, 20]]));
     let rev3 = s(&rt["revision"]);
-    let amb = env.error(2, &format!("set {job} {img} --expect {rev3} --size 64x48 --box 0,2,2,20,20"));
-    assert!(amb["code"] == "usage" && s(&amb["message"]).contains("ambiguous"));
-    let named = env.ok(&format!("set {job} {img} --expect {rev3} --size 64x48 --box name:0,2,2,20,20"));
+    env.err_msg(
+        2,
+        "usage",
+        "ambiguous",
+        &format!("set {job} {img} --expect {rev3} --size 64x48 --box 0,2,2,20,20"),
+    );
+    let named = env.one(&format!("set {job} {img} --expect {rev3} --size 64x48 --box name:0,2,2,20,20"));
     assert_eq!(named["boxes"], json!([[1, 2, 2, 20, 20]]));
 
-    let hash_job = vstr(&env.ok("create hash-names --classes circle,#0 --path @photos")["job_id"]);
-    let hitem = env.ok(&format!("images {hash_job} --boxes"))["items"][0].clone();
-    let r = env.ok(&format!(
+    let hash_job = vstr(&env.one("create hash-names --classes circle,#0 --path @photos")["job_id"]);
+    let hitem = env.one(&format!("images {hash_job} --boxes"))["items"][0].clone();
+    let r = env.one(&format!(
         "set {hash_job} {} --expect {} --size 64x48 --box #0,2,2,20,20",
         s(&hitem["id"]),
         s(&hitem["revision"])

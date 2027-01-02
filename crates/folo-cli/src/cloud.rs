@@ -347,15 +347,11 @@ mod tests {
             placeholder: None,
             help: None,
         };
-        let words: Vec<String> = [
-            field("api_key", true, true),
-            field("token", true, false),
-            field("url", false, true),
-            field("w", false, false),
-        ]
-        .iter()
-        .map(field_word)
-        .collect();
+        let words: Vec<String> =
+            [("api_key", true, true), ("token", true, false), ("url", false, true), ("w", false, false)]
+                .into_iter()
+                .map(|(k, s, r)| field_word(&field(k, s, r)))
+                .collect();
         assert_eq!(words, ["api_key (secret)", "[token (secret)]", "url", "[w]"]);
         assert_eq!(
             (memory(16_824_401_920), memory(24 << 30), memory(0)),
@@ -366,26 +362,20 @@ mod tests {
             assert!(!e.message.contains("rpa_SECRET") && e.message.contains("KEY="), "{}", e.message);
         }
         let dir = folo_test_support::TestDir::new("cli-cloud-secret-file");
-        let cred_file = dir.join("adc.json");
-        std::fs::write(&cred_file, "{\n  \"type\": \"authorized_user\"\n}\n").unwrap();
-        let loaded =
-            secret("credentials_key", &format!("file:{}", cred_file.display()), &mut stdin_used).unwrap();
-        assert_eq!(loaded, "{\n  \"type\": \"authorized_user\"\n}");
-        let empty_file = dir.join("empty.json");
-        std::fs::write(&empty_file, "  \n").unwrap();
+        let mut from_file = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            secret("credentials_key", &format!("file:{}", p.display()), &mut stdin_used)
+        };
         assert_eq!(
-            secret("credentials_key", &format!("file:{}", empty_file.display()), &mut stdin_used)
-                .unwrap_err()
-                .exit,
-            ExitCode::Usage
+            from_file("adc.json", b"{\n  \"type\": \"authorized_user\"\n}\n").unwrap(),
+            "{\n  \"type\": \"authorized_user\"\n}"
         );
+        assert_eq!(from_file("empty.json", b"  \n").unwrap_err().exit, ExitCode::Usage);
         // An oversized file (> 1 MiB) whose bytes are non-UTF-8 (or straddle the cap) must fail with Usage.
-        let big_file = dir.join("oversized.bin");
         let mut big = vec![b'a'; MAX_SECRET_BYTES as usize];
         big.extend_from_slice(&[0xE2, 0x82, 0xAC]);
-        std::fs::write(&big_file, &big).unwrap();
-        let e =
-            secret("credentials_key", &format!("file:{}", big_file.display()), &mut stdin_used).unwrap_err();
+        let e = from_file("oversized.bin", &big).unwrap_err();
         assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
         assert!(e.message.contains("secret size limit"), "{}", e.message);
     }

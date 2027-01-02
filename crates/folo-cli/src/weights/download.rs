@@ -498,24 +498,21 @@ mod tests {
         assert!([408, 429, 500, 502, 503, 504].into_iter().all(is_retryable_status));
         assert!([200, 302, 400, 401, 403, 404, 410, 451].into_iter().all(|s| !is_retryable_status(s)));
         let io = |k| ureq::Error::Io(std::io::Error::new(k, "err"));
-        for err in [
+        let yes = [
             ureq::Error::HostNotFound,
             ureq::Error::ConnectionFailed,
             ureq::Error::BodyStalled,
             io(ErrorKind::UnexpectedEof),
             io(ErrorKind::ConnectionReset),
-        ] {
-            assert!(is_retryable_transport(&err), "{err:?}");
-        }
-        for err in [
+        ];
+        let no = [
             io(ErrorKind::InvalidData),
             ureq::Error::BadUri("bad".into()),
             ureq::Error::TooManyRedirects,
             ureq::Error::InvalidProxyUrl,
             ureq::Error::Tls("cert rejected"),
-        ] {
-            assert!(!is_retryable_transport(&err), "{err:?}");
-        }
+        ];
+        assert!(yes.iter().all(is_retryable_transport) && no.iter().all(|e| !is_retryable_transport(e)));
     }
 
     #[test]

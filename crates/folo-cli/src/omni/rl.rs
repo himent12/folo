@@ -226,10 +226,8 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         train_cfg.amp,
     ));
 
-    let batch_size = train_cfg.batch_size;
-    let horizon = train_cfg.imagination_horizon;
-    let actor_lr = train_cfg.actor_lr;
-    let critic_lr = train_cfg.critic_lr;
+    let (batch_size, horizon) = (train_cfg.batch_size, train_cfg.imagination_horizon);
+    let (actor_lr, critic_lr) = (train_cfg.actor_lr, train_cfg.critic_lr);
     let t0 = Instant::now();
     let (trained_ac, report) = if let Some(ref vae_path) = args.vae {
         let latent_model = attach_omni_vae(model, &args.weights, &extra, vae_path, "omni rl-train")?;
@@ -377,9 +375,9 @@ fn check_policy_paths(
     dataset: &Path,
     output: &Path,
 ) -> Result<(), CliError> {
-    check_non_empty_path("--weights", weights)?;
-    check_non_empty_path("--dataset", dataset)?;
-    check_non_empty_path("--output", output)?;
+    for (flag, p) in [("--weights", weights), ("--dataset", dataset), ("--output", output)] {
+        check_non_empty_path(flag, p)?;
+    }
     check_optional_path("--vae", vae)?;
     invalid_if!(
         output.is_dir(),
@@ -435,26 +433,26 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let a = dir.join(std::ffi::OsStr::from_bytes(b"\xfe.folo"));
-            let b = dir.join(std::ffi::OsStr::from_bytes(b"\xff.folo"));
+            let (a, b) = (
+                dir.join(std::ffi::OsStr::from_bytes(b"\xfe.folo")),
+                dir.join(std::ffi::OsStr::from_bytes(b"\xff.folo")),
+            );
             assert!(!same_target_path(&a, &b));
-            let models_sub = dir.join("models").join("sub");
-            let work = dir.join("work");
-            std::fs::create_dir_all(&models_sub).unwrap();
-            std::fs::create_dir_all(&work).unwrap();
-            let real_weights = dir.join("models").join("model.folo");
+            let (models_sub, work) = (dir.join("models/sub"), dir.join("work"));
+            for d in [&models_sub, &work] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            let real_weights = dir.join("models/model.folo");
             std::fs::write(&real_weights, b"stub").unwrap();
             let link = work.join("link");
             std::os::unix::fs::symlink(&models_sub, &link).unwrap();
             // `/work/link/../new/../model.folo` resolves through `link -> /models/sub` to
             // `/models/model.folo` even when `new` does not exist yet.
-            let aliased = link.join("..").join("new").join("..").join("model.folo");
-            assert!(same_target_path(&real_weights, &aliased));
+            assert!(same_target_path(&real_weights, &link.join("../new/../model.folo")));
             assert!(!same_target_path(&real_weights, &work.join("model.folo")));
 
-            let manifest = work.join("world.yaml");
-            let config = dir.join("world.yaml");
-            let sidecar = work.join("test_boxes.json");
+            let (manifest, config, sidecar) =
+                (work.join("world.yaml"), dir.join("world.yaml"), work.join("test_boxes.json"));
             std::fs::write(&config, b"stub").unwrap();
             std::os::unix::fs::symlink(config, &manifest).unwrap();
             std::fs::write(&sidecar, b"stub").unwrap();
@@ -463,11 +461,8 @@ mod tests {
 
         #[cfg(windows)]
         {
-            let upper = dir.join("MODEL.FOLO");
-            assert!(same_target_path(&existing, &upper));
-            let non_existing_a = dir.join("missing.folo");
-            let non_existing_b = dir.join("MISSING.FOLO");
-            assert!(same_target_path(&non_existing_a, &non_existing_b));
+            assert!(same_target_path(&existing, &dir.join("MODEL.FOLO")));
+            assert!(same_target_path(&dir.join("missing.folo"), &dir.join("MISSING.FOLO")));
         }
     }
 }

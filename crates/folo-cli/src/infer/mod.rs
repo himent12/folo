@@ -935,45 +935,35 @@ mod tests {
         assert_eq!(int8_kernel_note(&mk(true, true, false, true, "AVX-VNNI"), ov(false, false, false)), None);
 
         let cases: &[(_, _, &[&str], &[&str])] = &[
+            ((true, true, false, "AVX2"), (false, true, false), &["AVX2", "FOLO_Q8_NO_VNNI"], &["portable"]),
             (
-                mk(true, true, false, false, "AVX2"),
-                ov(false, true, false),
-                &["AVX2", "FOLO_Q8_NO_VNNI"],
-                &["portable"],
-            ),
-            (
-                mk(true, true, false, false, "portable"),
-                ov(true, false, false),
+                (true, true, false, "portable"),
+                (true, false, false),
                 &["portable", "FOLO_Q8_SCALAR"],
                 &["lacks"],
             ),
             (
-                mk(true, false, false, false, "portable"),
-                ov(true, true, false),
+                (true, false, false, "portable"),
+                (true, true, false),
                 &["disabled by FOLO_Q8_SCALAR;", "overrides set: FOLO_Q8_SCALAR, FOLO_Q8_NO_VNNI"],
                 &[],
             ),
             (
-                mk(true, false, false, false, "AVX2"),
-                ov(false, false, false),
+                (true, false, false, "AVX2"),
+                (false, false, false),
                 &["using AVX2 kernel", "lacks AVX-512 VNNI / AVX-VNNI"],
                 &[],
             ),
             (
-                mk(true, false, false, false, "AVX2"),
-                ov(false, false, true),
+                (true, false, false, "AVX2"),
+                (false, false, true),
                 &["lacks AVX-512 VNNI / AVX-VNNI; overrides set: FOLO_Q8_NO_AVX512"],
                 &[],
             ),
-            (
-                mk(false, false, true, false, "portable"),
-                ov(false, true, false),
-                &["portable"],
-                &["FOLO_Q8_NO_VNNI"],
-            ),
+            ((false, false, true, "portable"), (false, true, false), &["portable"], &["FOLO_Q8_NO_VNNI"]),
         ];
-        for &(ref simd, o, has, lacks) in cases {
-            let note = int8_kernel_note(simd, o).unwrap();
+        for &((a, v, n, k), (sc, nv, na), has, lacks) in cases {
+            let note = int8_kernel_note(&mk(a, v, n, false, k), ov(sc, nv, na)).unwrap();
             assert!(
                 has.iter().all(|s| note.contains(s)) && lacks.iter().all(|s| !note.contains(s)),
                 "{note}"

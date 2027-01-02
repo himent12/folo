@@ -54,40 +54,31 @@ pub(super) enum ActiveTrainer {
     Swarm(Box<LocalSwarmTrainer>),
 }
 
+/// Forwards methods with identical signatures on both [`Trainer`] and [`LocalSwarmTrainer`].
+macro_rules! delegate_trainer {
+    () => {};
+    ($name:ident(&self) -> $ret:ty; $($rest:tt)*) => {
+        fn $name(&self) -> $ret {
+            match self { Self::Single(t) => t.$name(), Self::Swarm(s) => s.$name() }
+        }
+        delegate_trainer!($($rest)*);
+    };
+    ($name:ident(&mut self) -> $ret:ty; $($rest:tt)*) => {
+        fn $name(&mut self) -> $ret {
+            match self { Self::Single(t) => t.$name(), Self::Swarm(s) => s.$name() }
+        }
+        delegate_trainer!($($rest)*);
+    };
+}
+
 impl ActiveTrainer {
-    fn batches_per_epoch(&self) -> usize {
-        match self {
-            Self::Single(t) => t.batches_per_epoch(),
-            Self::Swarm(s) => s.batches_per_epoch(),
-        }
-    }
-
-    fn config(&self) -> &TrainConfig {
-        match self {
-            Self::Single(t) => t.config(),
-            Self::Swarm(s) => s.config(),
-        }
-    }
-
-    fn auto_batch_plan(&self) -> Option<&folo_vision::AutoBatchPlan> {
-        match self {
-            Self::Single(t) => t.auto_batch_plan(),
-            Self::Swarm(s) => s.auto_batch_plan(),
-        }
-    }
-
-    fn accumulate(&self) -> usize {
-        match self {
-            Self::Single(t) => t.accumulate(),
-            Self::Swarm(s) => s.accumulate(),
-        }
-    }
-
-    fn resolved_train(&self) -> folo_api::ResolvedTrain {
-        match self {
-            Self::Single(t) => t.resolved_train(),
-            Self::Swarm(s) => s.resolved_train(),
-        }
+    delegate_trainer! {
+        batches_per_epoch(&self) -> usize;
+        config(&self) -> &TrainConfig;
+        auto_batch_plan(&self) -> Option<&folo_vision::AutoBatchPlan>;
+        accumulate(&self) -> usize;
+        resolved_train(&self) -> folo_api::ResolvedTrain;
+        run(&mut self) -> folo_vision::Result<folo_vision::train::TrainSummary>;
     }
 
     /// Whether every device of the run can train in mixed precision.
@@ -96,13 +87,6 @@ impl ActiveTrainer {
         match self {
             Self::Single(t) => can(t.device()),
             Self::Swarm(s) => s.devices().iter().all(|d| can(*d)),
-        }
-    }
-
-    fn run(&mut self) -> folo_vision::Result<folo_vision::train::TrainSummary> {
-        match self {
-            Self::Single(t) => t.run(),
-            Self::Swarm(s) => s.run(),
         }
     }
 }

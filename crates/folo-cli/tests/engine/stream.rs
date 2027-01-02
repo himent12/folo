@@ -14,10 +14,10 @@ use folo_test_support::TestDir;
 use serde_json::json;
 
 use super::common::{
-    JsonPipe, assert_closed_reader, assert_contains_all, assert_described_args, assert_match, events_of,
-    run_cmd_json, s, spawn_http_once, varr, vf, vs, vu,
+    Cli, JsonPipe, assert_closed_reader, assert_contains_all, assert_described_args, assert_match, events_of,
+    http_response, s, spawn_http_once, varr, vf, vs, vu,
 };
-use super::{TRACK_FLAGS, first_file, predict_cmd, run_err, run_err_msg, run_last, run_ok, tiny_run};
+use super::{TRACK_FLAGS, first_file, predict_cmd, tiny_run};
 
 fn stream(model: &Path, flags: &[&str]) -> JsonPipe {
     JsonPipe::start(predict_cmd(model).args(flags))
@@ -118,8 +118,10 @@ fn predict_stdin_rgb24_streams_incrementally_resets_tracks_and_applies_stride() 
     assert!(vf(&done["fps"]) > 0.0 && done["effective"].is_object() && !vs(&done["saved_to"]).contains('\\'));
     assert!(!pipe.finish(0).contains("stdin#"));
 
-    let file_lines =
-        run_ok(&["predict", "--model", s(best), s(&val_files[0]), s(&val_files[1])], "--conf 0.001");
+    let file_lines = Cli::bare()
+        .cpu()
+        .with(&[best, &val_files[0], &val_files[1]])
+        .lines("predict --model {0} {1} {2} --conf 0.001");
     assert_eq!((&streamed_boxes[0], &streamed_boxes[1]), (&file_lines[0]["boxes"], &file_lines[1]["boxes"]));
 
     // 2. `--reset-tags` + `--track` + `--max-frames` resets ByteTrack between clips and finishes with stdin open.
@@ -213,7 +215,9 @@ fn predict_stream_errors_closed_reader_and_describe() {
     assert_closed_reader(&mut predict_cmd(best));
 
     // 4. Upfront argument validation before opening the model.
-    for flags in [
+    let c = Cli::bare().cpu();
+    let p = c.sub("predict --model missing.folo");
+    p.usages(&[
         "",
         "--stdin-rgb24 32",
         "--stdin-rgb24 0x32",
@@ -222,20 +226,16 @@ fn predict_stream_errors_closed_reader_and_describe() {
         "--reset-tags a.jpg",
         "a.jpg http://127.0.0.1:9/live.mjpeg",
         "ftp://127.0.0.1/live.mjpeg",
-    ] {
-        run_err(&["predict", "--model", "missing.folo"], flags, 2, "usage");
-    }
-    for (flags, needle) in [
-        ("--vid-stride 0 a.jpg", "--vid-stride"),
-        ("--max-frames 0 a.jpg", "--max-frames"),
-        ("--vid-stride 0 --auto-size --batch 2 a.jpg", "--vid-stride"),
-        ("--max-frames 0 --paired-imgsz 33 a.jpg", "--max-frames"),
-    ] {
-        run_err_msg(&["predict", "--model", "missing.folo"], flags, 2, "invalid_config", needle);
-    }
+    ]);
+    p.bad_msgs(&[
+        ("--vid-stride", "--vid-stride 0 a.jpg"),
+        ("--max-frames", "--max-frames 0 a.jpg"),
+        ("--vid-stride", "--vid-stride 0 --auto-size --batch 2 a.jpg"),
+        ("--max-frames", "--max-frames 0 --paired-imgsz 33 a.jpg"),
+    ]);
 
     // 5. `folo describe predict` exposes streaming bounds, requires, and input group.
-    let desc = run_last(&["describe", "predict"], "");
+    let desc = c.ok("describe predict");
     assert_described_args(
         &desc,
         &[
@@ -256,12 +256,8 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     let tiny = tiny_run();
     let best = &tiny.best;
     let jpg = encode(&read_image(&first_file(&tiny.images)).unwrap(), ImageFormat::Jpeg(90)).unwrap();
-    let root = TestDir::new("cli-predict-mjpeg");
-    let cal_path = root.join("thresholds.json");
-    run_last(
-        &["val", "--model", s(best), "--data", s(&tiny.data), "--save-thresholds", s(&cal_path)],
-        "--workers 1 --imgsz 64 --preset balanced",
-    );
+    let t = tiny.cli("cli-predict-mjpeg");
+    t.ok("val --model {0} --data {1} --save-thresholds @thresholds.json --workers 1 --imgsz 64 --preset balanced");
 
     // 1. Loopback MJPEG with Content-Length, credentials in URL (redacted), --vid-stride, --max-frames, --track, --thresholds, --save.
     let resp = mjpeg_resp("frame", "frame", &[&jpg, &jpg, &jpg, &jpg, &jpg], true);
@@ -273,11 +269,11 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     let expected_redacted =
         format!("{}?fps=30&pwd=***&token=***", raw_url.replacen("http://", "http://***@", 1));
 
-    let saved = root.join("mjpeg-saved");
-    let lines = run_ok(
-        &["predict", "--model", s(best), &authed_url, "--thresholds", s(&cal_path), "--save", s(&saved)],
-        "--every-frame --vid-stride 2 --max-frames 2 --track --track-high-thresh 0.001 --track-low-thresh 0.0005 --track-new-thresh 0.001 --track-min-hits 1",
-    );
+    let lines = t.lines(&format!(
+        "predict --model {{0}} {authed_url} --thresholds @thresholds.json --save @mjpeg-saved \
+         --every-frame --vid-stride 2 --max-frames 2 {}",
+        TRACK_FLAGS.join(" ")
+    ));
     srv.join().unwrap();
 
     let preds = events_of(&lines, "prediction");
@@ -305,31 +301,25 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     );
 
     // 1b. Single-image HTTP `image/jpeg` endpoint works and malformed redirect Location redacts secrets.
-    let mut single_resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        jpg.len()
-    )
-    .into_bytes();
-    single_resp.extend_from_slice(&jpg);
-    let (single_url, srv_single) = mjpeg_once(single_resp);
-    let single_lines = run_ok(&["predict", "--model", s(best), &single_url], "--conf 0.01");
+    let (single_url, srv_single) = mjpeg_once(http_response("200 OK", "image/jpeg", &jpg));
+    let single_lines = t.lines(&format!("predict --model {{0}} {single_url} --conf 0.01"));
     srv_single.join().unwrap();
     assert_eq!(events_of(&single_lines, "prediction").len(), 1);
     assert_match(single_lines.last().unwrap(), json!({"event": "done", "frames": 1, "stop_reason": "eof"}));
 
     let (redir_url, srv_redir) = mjpeg_once(b"HTTP/1.1 302 Found\r\nLocation: http://admin:redirsecret@bad host/live.mjpeg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
-    let redir_err = run_err(&["predict", "--model", s(best), &redir_url], "", 1, "stream_error");
+    let redir_err = t.err(1, "stream_error", &format!("predict --model {{0}} {redir_url}"));
     srv_redir.join().unwrap();
     assert!(!redir_err.to_string().contains("redirsecret"));
 
     // 1c. Wrong multipart boundary fails with `stream_error`.
     let (wrong_url, srv_wrong) = mjpeg_once(mjpeg_resp("frame", "other", &[&jpg], false));
-    run_err(&["predict", "--model", s(best), &wrong_url], "", 1, "stream_error");
+    t.err(1, "stream_error", &format!("predict --model {{0}} {wrong_url}"));
     srv_wrong.join().unwrap();
 
     // 2. Boundary-delimited MJPEG with corrupt middle frame skipped gracefully (flushing frame 0 first).
     let (url2, srv2) = mjpeg_once(mjpeg_resp("--cam", "cam", &[&jpg, b"not-a-valid-jpeg", &jpg], false));
-    let lines2 = run_ok(&["predict", "--model", s(best), &url2], "--conf 0.01 --batch 2 --every-frame");
+    let lines2 = t.lines(&format!("predict --model {{0}} {url2} --conf 0.01 --batch 2 --every-frame"));
     srv2.join().unwrap();
     assert_eq!(events_of(&lines2, "prediction").len(), 2);
     assert_match(&lines2[0], json!({"event": "prediction", "source_frame": 0}));
@@ -394,22 +384,16 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
 
     // 3. Oversized frame hits `payload_too_large` (exit 1).
     let (url3, srv3) = mjpeg_once(resp);
-    let (code3, lines3, stderr3) =
-        run_cmd_json(predict_cmd(best).arg(&url3).env("FOLO_MJPEG_MAX_FRAME_BYTES", "64"));
+    t.sub("predict --model {0}").env("FOLO_MJPEG_MAX_FRAME_BYTES", "64").err(1, "payload_too_large", &url3);
     srv3.join().unwrap();
-    assert_eq!(
-        (code3, lines3.last().unwrap()["error"]["code"].as_str()),
-        (1, Some("payload_too_large")),
-        "{stderr3}"
-    );
 
     // 4. Non-MJPEG Content-Type, HTTP 500, and read timeout all report `stream_error` (exit 1).
     for r in [
-        &b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>hi</html>"[..],
-        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        http_response("200 OK", "text/html", b"<html>hi</html>"),
+        http_response("500 Internal Server Error", "text/plain", b""),
     ] {
-        let (url, srv) = mjpeg_once(r.to_vec());
-        run_err(&["predict", "--model", s(best), &url], "", 1, "stream_error");
+        let (url, srv) = mjpeg_once(r);
+        t.err(1, "stream_error", &format!("predict --model {{0}} {url}"));
         srv.join().unwrap();
     }
 
@@ -419,15 +403,9 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
         Vec::new(),
         5,
     );
-    let (code_to, lines_to, stderr_to) =
-        run_cmd_json(predict_cmd(best).arg(&stall_url).env("FOLO_STREAM_TIMEOUT_MS", "250"));
+    t.sub("predict --model {0}").env("FOLO_STREAM_TIMEOUT_MS", "250").err(1, "stream_error", &stall_url);
     let _ = done_tx.send(());
     stall_srv.join().unwrap();
-    assert_eq!(
-        (code_to, lines_to.last().unwrap()["error"]["code"].as_str()),
-        (1, Some("stream_error")),
-        "{stderr_to}"
-    );
 
     // 5. Real SIGINT graceful stop on Unix emits valid `done` with `stopped_early: true`.
     #[cfg(unix)]

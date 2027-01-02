@@ -239,6 +239,10 @@ fn apply_training_flags(args: &OmniTrainArgs, cfg: &mut OmniTrainConfig, flags: 
     }
 }
 
+fn reject_change(flag: &str, got: impl std::fmt::Display, ctx: impl std::fmt::Display) -> CliError {
+    invalid_config(format!("cannot change `{flag}` ({got}) when resuming a {ctx}"))
+}
+
 fn check_fixed<T: PartialEq + std::fmt::Display>(
     flags: &TrainFlags<'_>,
     id: &str,
@@ -247,10 +251,11 @@ fn check_fixed<T: PartialEq + std::fmt::Display>(
     saved: T,
 ) -> Result<(), CliError> {
     if flags.includes(id) && requested != saved {
-        return Err(invalid_config(format!(
-            "cannot change `--{}` ({requested}) when resuming a {ctx}={saved}",
-            id.replace('_', "-")
-        )));
+        return Err(reject_change(
+            &format!("--{}", id.replace('_', "-")),
+            requested,
+            format!("{ctx}={saved}"),
+        ));
     }
     Ok(())
 }
@@ -262,93 +267,58 @@ pub(super) fn apply_resume_overrides(
     device: Device,
 ) -> Result<OmniTrainConfig, CliError> {
     let flags = TrainFlags::Explicit(&args.explicit);
-    let reject = |flag: &str, got: String, ctx: String| {
-        Err(invalid_config(format!("cannot change `{flag}` ({got}) when resuming a {ctx}")))
-    };
     if flags.includes("scale") && args.scale.to_omni_scale() != saved_model.scale {
-        return reject(
-            "--scale",
-            args.scale.to_omni_scale().as_str().into(),
-            format!("`{}` checkpoint", saved_model.scale.as_str()),
-        );
+        let (got, sav) = (args.scale.to_omni_scale().as_str(), saved_model.scale.as_str());
+        return Err(reject_change("--scale", got, format!("`{sav}` checkpoint")));
     }
     if flags.includes("size")
         && let Some(ref sz) = args.size
     {
         let p = parse_size(sz, 32, MAX_OMNI_TRAIN_SIZE, 32)?;
         if [p[0] as usize, p[1] as usize] != saved_model.image_size {
-            return reject(
+            let s = saved_model.image_size;
+            return Err(reject_change(
                 "--size",
                 format!("{}x{}", p[0], p[1]),
-                format!("{}x{} checkpoint", saved_model.image_size[0], saved_model.image_size[1]),
-            );
+                format!("{}x{} checkpoint", s[0], s[1]),
+            ));
         }
     }
     // Compare in CLI validation order, before any mutable overrides are applied.
     macro_rules! fixed {
-        ($(($id:literal, $ctx:literal, $req:expr, $sav:expr)),* $(,)?) => {
-            $(check_fixed(&flags, $id, $ctx, $req, $sav)?;)*
+        (model: $(($id:literal, $field:literal, $req:expr, $sav:expr)),* $(,)?;
+         train: $(($tid:literal, $treq:expr, $tsav:expr)),* $(,)?) => {
+            $(check_fixed(&flags, $id, concat!("checkpoint with ", $field), $req, $sav)?;)*
+            $(check_fixed(&flags, $tid, concat!("checkpoint trained with ", $tid), $treq, $tsav)?;)*
         };
     }
     fixed!(
-        ("context", "checkpoint with context_len", args.context, saved_model.context_len),
-        (
-            "memory_channels",
-            "checkpoint with memory_channels",
-            args.memory_channels,
-            saved_model.memory_channels
-        ),
-        ("dfl_margin", "checkpoint with dfl_margin", args.dfl_margin, saved_model.dfl_margin),
-        ("p2_head", "checkpoint with p2_head", args.p2_head, saved_model.p2_head),
-        (
-            "rare_class_oversample",
-            "checkpoint trained with rare_class_oversample",
-            args.rare_class_oversample,
-            saved.rare_class_oversample
-        ),
-        (
-            "freeze_encoder_epochs",
-            "checkpoint trained with freeze_encoder_epochs",
-            args.freeze_encoder_epochs,
-            saved.freeze_encoder_epochs
-        ),
-        (
-            "encoder_lr_scale",
-            "checkpoint trained with encoder_lr_scale",
-            args.encoder_lr_scale,
-            saved.encoder_lr_scale
-        ),
-        (
-            "dynamics_lr_scale",
-            "checkpoint trained with dynamics_lr_scale",
-            args.dynamics_lr_scale,
-            saved.dynamics_lr_scale
-        ),
+        model:
+            ("context", "context_len", args.context, saved_model.context_len),
+            ("memory_channels", "memory_channels", args.memory_channels, saved_model.memory_channels),
+            ("dfl_margin", "dfl_margin", args.dfl_margin, saved_model.dfl_margin),
+            ("p2_head", "p2_head", args.p2_head, saved_model.p2_head);
+        train:
+            ("rare_class_oversample", args.rare_class_oversample, saved.rare_class_oversample),
+            ("freeze_encoder_epochs", args.freeze_encoder_epochs, saved.freeze_encoder_epochs),
+            ("encoder_lr_scale", args.encoder_lr_scale, saved.encoder_lr_scale),
+            ("dynamics_lr_scale", args.dynamics_lr_scale, saved.dynamics_lr_scale),
     );
     if flags.includes("best_metric") && args.best_metric.to_omni_best_metric() != saved.best_metric {
-        return reject(
-            "--best-metric",
-            args.best_metric.as_str().into(),
-            format!("checkpoint trained with best_metric={:?}", saved.best_metric),
-        );
+        let ctx = format!("checkpoint trained with best_metric={:?}", saved.best_metric);
+        return Err(reject_change("--best-metric", args.best_metric.as_str(), ctx));
     }
     if let Some(n) = args.aux_vision_every
         && n != saved.aux_vision_every
     {
-        return reject(
-            "--aux-vision-every",
-            n.to_string(),
-            format!("checkpoint trained with aux_vision_every={}", saved.aux_vision_every),
-        );
+        let ctx = format!("checkpoint trained with aux_vision_every={}", saved.aux_vision_every);
+        return Err(reject_change("--aux-vision-every", n, ctx));
     }
     if let Some(w) = args.aux_vision_weight
         && w.to_bits() != saved.aux_vision_weight.to_bits()
     {
-        return reject(
-            "--aux-vision-weight",
-            w.to_string(),
-            format!("checkpoint trained with aux_vision_weight={}", saved.aux_vision_weight),
-        );
+        let ctx = format!("checkpoint trained with aux_vision_weight={}", saved.aux_vision_weight);
+        return Err(reject_change("--aux-vision-weight", w, ctx));
     }
     apply_training_flags(args, &mut saved, flags);
     saved.device = device;

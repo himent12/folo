@@ -8,8 +8,8 @@ use std::f64::consts::FRAC_PI_2;
 use std::path::Path;
 
 use common::{
-    Cli, assert_files, assert_match, assert_no_temp_files, assert_omits, events_of, read_json,
-    save_tiny_model, varr, vf, vs, vu,
+    Cli, assert_annotated, assert_files, assert_match, assert_no_temp_files, assert_omits,
+    assert_scores_desc, events_of, read_json, save_tiny_model, varr, vf, vmap_str, vs, vu,
 };
 use folo_data::ImageFormat;
 use folo_data::dataset::classify::{SyntheticClassifyConfig, write_synthetic_image_folder};
@@ -18,10 +18,6 @@ use serde_json::{Value, json};
 
 const SHAPES: [&str; 3] = ["circle", "ring", "square"];
 const TURNED: [&str; 2] = ["bar", "arrow"];
-
-fn names(names: &[&str]) -> Vec<String> {
-    names.iter().map(|n| (*n).to_string()).collect()
-}
 
 /// Trains for an epoch on `@data` and checks what a run of any task leaves. The loss has `terms`, `fitness` picks the
 /// best weights, and `logs` are parts of the log lines, in order. Returns the last record.
@@ -59,13 +55,6 @@ fn trained(t: &Cli, task: &str, flags: &str, terms: &[&str], fitness: &str, logs
     done.clone()
 }
 
-/// The records of a command, and what it says to people.
-fn both(t: &Cli, spec: &str) -> (Vec<Value>, String) {
-    let (code, lines, text) = t.run(spec);
-    assert_eq!(code, 0, "{spec}: {text}");
-    (lines, text)
-}
-
 #[test]
 fn a_classifier_from_training_to_export() {
     let t = Cli::new("task-classify").cpu();
@@ -73,7 +62,7 @@ fn a_classifier_from_training_to_export() {
     let data = SyntheticClassifyConfig {
         train_per_class: 1,
         val_per_class: 0,
-        classes: names(&SHAPES),
+        classes: SHAPES.map(String::from).to_vec(),
         imgsz: 32,
         seed: 5,
         ..Default::default()
@@ -92,7 +81,7 @@ fn a_classifier_from_training_to_export() {
     assert_omits(&described, &["head"]);
 
     // The file gives the accuracy that training measured.
-    let (val, text) = both(&t, &format!("val --model {best} --data @data --split train --batch 2"));
+    let (val, text) = t.both(&format!("val --model {best} --data @data --split train --batch 2"));
     let val = val.last().unwrap();
     assert!(text.contains("(3 images) at 64px") && text.contains("top-5"), "{text}");
     assert_match(val, json!({ "task": "classify", "split": "train", "imgsz": 64, "images": 3 }));
@@ -101,8 +90,7 @@ fn a_classifier_from_training_to_export() {
         assert_eq!(val[key], done["best_metrics"][key], "{key}");
     }
     assert_eq!(val["top5_acc"], 1.0, "there are only three classes");
-    let per_class = varr(&val["per_class"]);
-    assert_eq!(per_class.iter().map(|c| vs(&c["name"])).collect::<Vec<_>>(), SHAPES);
+    assert_eq!(vmap_str(&val["per_class"], "name"), SHAPES);
     let wrong: u64 = varr(&val["confusions"]).iter().map(|c| vu(&c["images"])).sum();
     assert!((vf(&val["top1_acc"]) * 3.0 + wrong as f64 - 3.0).abs() < 1e-6, "{val}");
     for c in varr(&val["confusions"]) {
@@ -113,7 +101,7 @@ fn a_classifier_from_training_to_export() {
     std::fs::write(t.join("data/train/ring/broken.png"), "no image").unwrap();
     let cut = folo_data::encode(&folo_data::Image::new(32, 32, [9, 99, 199]), ImageFormat::Jpeg(90)).unwrap();
     std::fs::write(t.join("data/train/ring/cut.jpg"), &cut[..cut.len() - 2]).unwrap();
-    let (shown, text) = both(&t, &format!("predict --model {best} @data/train --batch 2 --save @shown"));
+    let (shown, text) = t.both(&format!("predict --model {best} @data/train --batch 2 --save @shown"));
     assert!(text.contains("circle 0.") && !text.contains("box"), "{text}");
     assert!(
         text.contains("cut.jpg ends too early") && text.contains("4 images, 1 unreadable, 1 cut off; mean")
@@ -126,7 +114,7 @@ fn a_classifier_from_training_to_export() {
         assert_match(image, json!({ "task": "classify", "image": { "width": 32, "height": 32 } }));
         assert_omits(image, &["boxes", "labels"]);
         let top = varr(&image["top"]);
-        common::assert_scores_desc(top);
+        assert_scores_desc(top);
         assert!((top.iter().map(|c| vf(&c["score"])).sum::<f64>() - 1.0).abs() < 1e-4, "{image}");
         assert!(top.iter().all(|c| c["name"] == SHAPES[vu(&c["class"]) as usize]) && top.len() == 3);
         assert_annotated(image);
@@ -142,28 +130,27 @@ fn a_classifier_from_training_to_export() {
 
 /// Exports the best weights of the run as ONNX, whose decoded output is `output`.
 fn exported(t: &Cli, task: &str, output: &str) {
-    let best = format!("@runs/data-n-{task}/weights/best.folo");
-    let onnx = t.ok(&format!("export --model {best} --format onnx --decode --output @model.onnx"));
+    let exp = t.sub(&format!("export --model @runs/data-n-{task}/weights/best.folo --format onnx --decode"));
+    let onnx = exp.ok("--output @model.onnx");
     assert_match(&onnx, json!({ "task": task, "format": "onnx", "imgsz": 64, "batch": 1 }));
-    assert_eq!(varr(&onnx["outputs"]).iter().map(|o| vs(&o["name"])).collect::<Vec<_>>(), [output]);
+    assert_eq!(vmap_str(&onnx["outputs"], "name"), [output]);
     assert_files(t, &["model.onnx"]);
-    let wide = format!("export --model {best} --format onnx --decode --output @wide.onnx --frame 1280x480");
     if task == "classify" {
-        t.err_msg(2, "usage", "--frame does not apply: a classify model", &wide);
+        exp.err_msg(
+            2,
+            "usage",
+            "--frame does not apply: a classify model",
+            "--output @wide.onnx --frame 1280x480",
+        );
         assert!(!t.join("wide.onnx").exists());
     } else {
-        let wide = t.ok(&wide);
+        let wide = exp.ok("--output @wide.onnx --frame 1280x480");
         assert_match(&wide, json!({ "task": task, "imgsz": 64, "height": 32, "width": 64 }));
-        assert_eq!(wide["inputs"][0]["shape"], json!([1, 3, 32, 64]));
-        assert_eq!(wide["outputs"][0]["shape"][1], 42);
+        assert_eq!(
+            (&wide["inputs"][0]["shape"], &wide["outputs"][0]["shape"][1]),
+            (&json!([1, 3, 32, 64]), &json!(42))
+        );
     }
-}
-
-fn assert_annotated(image: &Value) {
-    let [source, copy] =
-        ["file", "saved"].map(|key| folo_data::read_image(Path::new(vs(&image[key]))).unwrap());
-    assert_eq!((source.width, source.height), (copy.width, copy.height));
-    assert_ne!(source.data, copy.data, "the copy is annotated");
 }
 
 /// Checks that the corners of a box are those of its centre, size and angle.
@@ -188,7 +175,7 @@ fn an_obb_model_from_training_to_export() {
     let t = Cli::new("task-obb").cpu();
     let data = SyntheticObbConfig {
         images: 3,
-        classes: names(&TURNED),
+        classes: TURNED.map(String::from).to_vec(),
         imgsz: 32,
         seed: 5,
         val_fraction: 0.34,
@@ -206,7 +193,7 @@ fn an_obb_model_from_training_to_export() {
                 "dtype": "F32", "metrics": done["best_metrics"] }),
     );
 
-    let (val, text) = both(&t, &format!("val --model {best} --data @data --batch 4"));
+    let (val, text) = t.both(&format!("val --model {best} --data @data --batch 4"));
     let val = val.last().unwrap();
     assert!(text.contains("(1 images, ") && text.contains("mAP50"), "{text}");
     assert_match(val, json!({ "task": "obb", "split": "val", "imgsz": 64, "images": 1, "device": "cpu" }));
@@ -231,7 +218,7 @@ fn an_obb_model_from_training_to_export() {
         let boxes = varr(&image["boxes"]);
         assert!((1..=3).contains(&boxes.len()) && boxes.iter().all(|b| b["name"] == "bar"), "{image}");
         found += boxes.len();
-        common::assert_scores_desc(boxes);
+        assert_scores_desc(boxes);
         boxes.iter().for_each(assert_turned);
         assert_annotated(image);
         // The label file has the same boxes for the program that reads it.

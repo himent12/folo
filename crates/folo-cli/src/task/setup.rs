@@ -85,6 +85,48 @@ pub(super) fn device(args: &TrainArgs) -> Result<Device, CliError> {
     Ok(device)
 }
 
+/// Converts a task's training config (`TaskTrainConfig` or `DepthTrainConfig`) into a [`TrainConfig`] for
+/// shared detector range checks and short-run warnings.
+macro_rules! as_detector_cfg {
+    ($cfg:expr, $patience:expr) => {{
+        let cfg = $cfg;
+        folo_vision::TrainConfig {
+            epochs: u32::try_from(cfg.epochs).unwrap_or(u32::MAX),
+            batch: cfg.batch,
+            nbs: cfg.nbs,
+            imgsz: cfg.imgsz,
+            lr0: cfg.lr0,
+            lrf: cfg.lrf,
+            momentum: cfg.momentum,
+            weight_decay: cfg.weight_decay,
+            warmup_epochs: cfg.warmup_epochs,
+            warmup_bias_lr: cfg.warmup_bias_lr,
+            warmup_momentum: cfg.warmup_momentum,
+            clip_grad_norm: cfg.clip_grad_norm,
+            patience: $patience,
+            seed: cfg.seed,
+            augment: folo_data::AugmentConfig { fliplr: cfg.flip_lr, ..Default::default() },
+            ..Default::default()
+        }
+    }};
+}
+pub(super) use as_detector_cfg;
+
+/// Reports newly discovered unreadable training images once per count increase.
+pub(super) fn training_unreadable(
+    unreadable: &std::collections::BTreeMap<usize, String>,
+    skipped: &mut usize,
+    path_of: impl FnOnce(usize) -> String,
+) -> Option<String> {
+    if unreadable.len() <= *skipped {
+        return None;
+    }
+    *skipped = unreadable.len();
+    let (&index, reason) = unreadable.iter().next()?;
+    let file = path_of(index);
+    Some(format!("{} training image(s) could not be read; the first: {file}: {reason}", unreadable.len()))
+}
+
 /// The error of a `--set` that cannot be used. `example` is one that works, for the hint.
 pub(super) fn bad_set(message: String, example: &str) -> CliError {
     invalid_config(message).hint(format!(

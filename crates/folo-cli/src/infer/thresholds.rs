@@ -416,13 +416,10 @@ mod tests {
         assert_eq!((loaded.calibration, loaded.settings), (cal.clone(), Some(settings.clone())));
         let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
-            (
-                &raw["per_class"][0]["name"],
-                &raw["per_class"][1]["name"],
-                &raw["calibration_settings"]["score"]
-            ),
-            (&json!("circle"), &json!("square"), &json!("dfl-rank"))
+            (&raw["per_class"][0]["name"], &raw["per_class"][1]["name"]),
+            (&json!("circle"), &json!("square"))
         );
+        assert_eq!(raw["calibration_settings"]["score"], json!("dfl-rank"));
 
         let mut updated = cal;
         updated.per_class[0].best_conf = 0.42;

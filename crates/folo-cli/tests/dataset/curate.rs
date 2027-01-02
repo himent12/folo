@@ -1,7 +1,7 @@
 //! Integration tests for `folo dataset merge`, `folo dataset filter`, `folo dataset export`,
 //! and `folo dataset check --perceptual` (64-bit `dHash` near-duplicate and cross-split leakage detection).
 
-use crate::common::{Cli, assert_match, folo, folo_cmd, run_cmd_json, s, varr, vs, vu, write_files};
+use crate::common::{Cli, assert_match, run_cmd_json, varr, vs, vu, write_files};
 use serde_json::{Value, json};
 
 fn textured_image(seed: u8) -> image::RgbImage {
@@ -99,7 +99,7 @@ fn dataset_check_perceptual_detects_recompressed_split_leakage() {
         .unwrap();
     assert!(vs(&leak["fix"]).starts_with("compare the two images first"), "{leak}");
 
-    let (code, human, _) = folo(&["dataset", "check", s(&t), "--perceptual", "--dhash-threshold", "6"]);
+    let (code, human, _) = t.run_raw("dataset check @. --perceptual --dhash-threshold 6");
     assert!(code == 1 && human.contains("perceptually near-duplicate images across splits"));
     assert!(human.contains("look at the near-duplicates, then remove duplicate copies"));
     assert!(!human.contains("identical image content across splits"));
@@ -111,28 +111,17 @@ fn dataset_export_coco_modes_splits_and_errors() {
     let t = Cli::new("cli-dataset-export-coco");
     t.ok("dataset synth @src --images 10 --imgsz 64 --classes circle,square --seed 13");
 
-    let (src, out_copy) = (t.join("src"), t.join("coco_copy"));
-    let a = [
-        "dataset",
-        "export",
-        s(&src),
-        "--out",
-        s(&out_copy),
-        "--description",
-        "sprint 14 export",
-        "--format",
-        "coco",
-        "--pretty",
-        "--json",
-    ];
-    let (rc, lines, err) = run_cmd_json(folo_cmd().args(a));
+    let (rc, lines, err) = run_cmd_json(
+        t.cmd("dataset export @src --out @coco_copy --format coco --pretty", true)
+            .args(["--description", "sprint 14 export"]),
+    );
     assert_eq!(rc, 0, "{err}");
     let rec = lines.into_iter().last().unwrap();
     let exp = json!({"from": "yolo", "format": "coco", "images": "copy", "pretty": true, "categories": 2});
     assert_match(&rec, exp);
     assert_eq!(vu(&rec["splits"]["train"]) + vu(&rec["splits"]["val"]), 10);
     assert!(vu(&rec["boxes"]) > 0 && varr(&rec["exported_splits"]).len() == 2);
-    let train_raw = std::fs::read_to_string(out_copy.join("annotations/instances_train.json")).unwrap();
+    let train_raw = std::fs::read_to_string(t.join("coco_copy/annotations/instances_train.json")).unwrap();
     assert!(train_raw.contains('\n'));
     assert_eq!(serde_json::from_str::<Value>(&train_raw).unwrap()["info"]["description"], "sprint 14 export");
     assert_match(&t.ok("dataset check @coco_copy"), json!({"clean": true, "format": "coco"}));
@@ -154,6 +143,6 @@ fn dataset_export_coco_modes_splits_and_errors() {
     assert!(!t.join("coco_missing_split/.folo-unfinished").exists());
 
     t.ok("dataset export @src --out @src/stray_missing/../../coco_via_dotdot --images reference");
-    assert!(!src.join("stray_missing").exists());
+    assert!(!t.join("src/stray_missing").exists());
     assert!(t.join("coco_via_dotdot/annotations/instances_train.json").is_file());
 }

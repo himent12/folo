@@ -38,6 +38,21 @@ pub(super) fn weights(model: &dyn Module) -> Vec<Vec<f32>> {
     model.named_tensors().iter().map(|t| t.tensor.to_vec().unwrap()).collect()
 }
 
+/// Parses `(loaded, total)` tensor counts from the first transfer log line.
+pub(super) fn transfer_counts(log: &super::run::LogLines) -> (usize, usize) {
+    let line = log.first().map_or("", |(_, line)| line.as_str());
+    let mut nums = line.split(' ').filter_map(|word| word.parse().ok());
+    (nums.next().unwrap_or(0), nums.next().unwrap_or(0))
+}
+
+/// Checks that `--seed N` and `--set seed=N` initialize identical fresh weights distinct from the default.
+pub(super) fn assert_seed_matches_set<M: Module>(tag: &str, start: impl Fn(&Files, &str) -> M) {
+    let f = Files::new(tag);
+    let [flag, set, other] = ["--seed 3", "--set seed=3", ""].map(|flags| weights(&start(&f, flags)));
+    assert!(flag == set, "--set seed is --seed");
+    assert!(flag != other);
+}
+
 /// The command line of the program, built once for all commands of a test.
 static PROGRAM: LazyLock<clap::Command> = LazyLock::new(|| {
     let mut program = Cli::command();
@@ -134,26 +149,25 @@ impl Files {
 
     /// `@depth.folo`, a model that predicts depths up to `max_depth`.
     fn depth_model(self, max_depth: f32) -> Self {
-        let range = DepthRange { min_depth: 0.5, max_depth };
-        let config = ModelConfig::new("n", 2).unwrap();
-        let mut model = FoloDepthModel::new(&config, range, &mut Rng::seed(1)).unwrap();
-        model.set_imgsz(32);
-        model.save(self.at("depth.folo")).unwrap();
+        Self::new_depth(max_depth).save(self.at("depth.folo")).unwrap();
         self
+    }
+
+    fn new_depth(max_depth: f32) -> FoloDepthModel {
+        let range = DepthRange { min_depth: 0.5, max_depth };
+        let mut model =
+            FoloDepthModel::new(&ModelConfig::new("n", 2).unwrap(), range, &mut Rng::seed(1)).unwrap();
+        model.set_imgsz(32);
+        model
     }
 
     /// `@depth.folo`, a depth model with a weight that is no number.
     pub(super) fn damaged(self) -> Self {
-        let range = DepthRange { min_depth: 0.5, max_depth: 20.0 };
-        let config = ModelConfig::new("n", 2).unwrap();
-        let mut model = FoloDepthModel::new(&config, range, &mut Rng::seed(1)).unwrap();
-        model.set_imgsz(32);
-        let parameters = model.named_parameters();
-        let (_, bias) = parameters.iter().find(|(name, _)| name == "depth.out.bias").unwrap();
-        {
-            let _guard = folo_core::no_grad();
-            bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap();
-        }
+        let model = Self::new_depth(20.0);
+        let params = model.named_parameters();
+        let (_, bias) = params.iter().find(|(name, _)| name == "depth.out.bias").unwrap();
+        let _guard = folo_core::no_grad();
+        bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap();
         model.save(self.at("depth.folo")).unwrap();
         self
     }
@@ -217,6 +231,13 @@ impl Files {
         assert_eq!((e.exit, e.code.as_str()), (exit, code), "{command}: {}", e.message);
         let text = format!("{} {}", e.message, e.hint.unwrap_or_default());
         assert!(text.contains(needle), "{command}: {text}");
+    }
+
+    #[track_caller]
+    fn refuses_flags(&self, needle: &str, base: &str, flags: &[&str]) {
+        for flag in flags {
+            self.refuses(ExitCode::Usage, "usage", needle, &format!("{base} {flag}"));
+        }
     }
 }
 
@@ -310,63 +331,52 @@ fn files_that_do_not_fit_a_task_are_refused() {
     safetensors::write_file(&f.at("bare.folo"), Some(&meta.to_map()), &tensors).unwrap();
     std::fs::create_dir_all(f.at("depth-run/weights")).unwrap();
     std::fs::copy(f.at("depth.folo"), f.at("depth-run/weights/last.folo")).unwrap();
-    let (usage, missing, failed) = (ExitCode::Usage, ExitCode::NotFound, ExitCode::Runtime);
+    let (u, m, r) = (ExitCode::Usage, ExitCode::NotFound, ExitCode::Runtime);
     let train = "train --imgsz 64 --project @runs";
-    for (exit, code, needle, command) in [
+    for (exit, code, needle, flags) in [
         // Each dataset is for one of the tasks.
-        (missing, "dataset_not_found", "none", format!("{train} --task classify --data @none")),
-        (failed, "invalid_dataset", "", format!("{train} --task classify --data @turned")),
-        (
-            missing,
-            "model_not_found",
-            "",
-            format!("{train} --task classify --data @shapes --weights @none.folo"),
-        ),
+        (m, "dataset_not_found", "none", "--task classify --data @none"),
+        (r, "invalid_dataset", "", "--task classify --data @turned"),
+        (m, "model_not_found", "", "--task classify --data @shapes --weights @none.folo"),
         // `--task classify` starts from such a file, so the error is about its weights.
         (
-            failed,
+            r,
             "invalid_weights",
             "no backbone tensor of this `folo-n-obb` file fits",
-            format!("{train} --task classify --data @shapes --weights @bare.folo"),
+            "--task classify --data @shapes --weights @bare.folo",
         ),
+        (u, "usage", "is a classify model", "--task obb --data @turned --weights @classify.folo"),
         (
-            usage,
-            "usage",
-            "is a classify model",
-            format!("{train} --task obb --data @turned --weights @classify.folo"),
-        ),
-        (
-            usage,
+            u,
             "usage",
             "start from a detector or an obb model",
-            format!("{train} --task obb --data @turned --weights @classify.folo"),
+            "--task obb --data @turned --weights @classify.folo",
         ),
-        (usage, "usage", "is a classify model", format!("{train} --data @turned --model @classify.folo")),
-        (usage, "usage", "add --task classify", format!("{train} --data @turned --model @classify.folo")),
-        (usage, "usage", "add --task depth", format!("{train} --data @turned --weights @depth.folo")),
-        (usage, "usage", "whose runs cannot be resumed", "train --resume @depth.folo".into()),
-        (usage, "usage", "last.folo is a depth model, whose runs", "train --resume @depth-run".into()),
-        // A folder without a checkpoint: what counts is that the task has none.
-        (usage, "usage", "not use --resume for obb", "train --task obb --resume @shapes".into()),
+        (u, "usage", "is a classify model", "--data @turned --model @classify.folo"),
+        (u, "usage", "add --task classify", "--data @turned --model @classify.folo"),
+        (u, "usage", "add --task depth", "--data @turned --weights @depth.folo"),
         (
-            usage,
+            u,
             "usage",
             "start from a detector or a depth model",
-            format!("{train} --task depth --data @rooms --weights @obb.folo"),
+            "--task depth --data @rooms --weights @obb.folo",
         ),
-        (missing, "dataset_not_found", "images/train", format!("{train} --task depth --data @none")),
+        (m, "dataset_not_found", "images/train", "--task depth --data @none"),
         // It has only an image to validate on.
-        (failed, "invalid_dataset", "depths/train", format!("{train} --task depth --data @rooms")),
-        (
-            failed,
-            "invalid_dataset",
-            "no test images",
-            "val --model @obb.folo --data @turned --split test".into(),
-        ),
-        // A detector-only command keeps refusing the files.
-        (failed, "invalid_weights", "", "quantize --model @obb.folo --data @turned".into()),
+        (r, "invalid_dataset", "depths/train", "--task depth --data @rooms"),
     ] {
-        f.refuses(exit, code, needle, &command);
+        f.refuses(exit, code, needle, &format!("{train} {flags}"));
+    }
+    for (exit, code, needle, command) in [
+        (u, "usage", "whose runs cannot be resumed", "train --resume @depth.folo"),
+        (u, "usage", "last.folo is a depth model, whose runs", "train --resume @depth-run"),
+        // A folder without a checkpoint: what counts is that the task has none.
+        (u, "usage", "not use --resume for obb", "train --task obb --resume @shapes"),
+        (r, "invalid_dataset", "no test images", "val --model @obb.folo --data @turned --split test"),
+        // A detector-only command keeps refusing the files.
+        (r, "invalid_weights", "", "quantize --model @obb.folo --data @turned"),
+    ] {
+        f.refuses(exit, code, needle, command);
     }
     assert!(!f.at("runs").exists(), "a refused run leaves no folder");
 }
@@ -393,24 +403,17 @@ fn a_model_of_a_task_that_a_command_does_not_support_is_named() {
         assert!(message.ends_with("is a semseg model, which `folo train` does not support yet"), "{message}");
         assert!(hint.contains("the Rust API trains it") && hint.contains("docs/VISION.md#"), "{hint}");
     }
+    let pv = "`folo predict`, `folo val`";
     for (command, kind, needle) in [
         ("predict --model @world.folo", "a world model, which `folo predict` does", "folo world --help"),
         ("predict --model @omni-rl.folo", "an omni-rl model, which `folo predict` does", "folo omni --help"),
         ("predict --model @video.folo", "a video model, which `folo predict` does", "takes detectors"),
-        (
-            "profile --model @obb.folo --device cpu",
-            "an obb model, which `folo profile` does",
-            "`folo predict`, `folo val`",
-        ),
-        (
-            "profile --model @depth.folo --device cpu",
-            "a depth model, which `folo profile` does",
-            "`folo predict`, `folo val`",
-        ),
+        ("profile --model @obb.folo --device cpu", "an obb model, which `folo profile` does", pv),
+        ("profile --model @depth.folo --device cpu", "a depth model, which `folo profile` does", pv),
         (
             "quantize --model @semseg.folo --data @turned --output @no.folo",
             "a semseg model, which `folo quantize` does",
-            "`folo predict`, `folo val`",
+            pv,
         ),
         ("describe @world.folo", "a world model, which `folo describe` does", "folo world --help"),
     ] {
@@ -446,17 +449,14 @@ fn models_of_maps_are_described() {
 #[test]
 fn flags_of_detectors_are_refused_for_the_other_commands() {
     let f = Files::new("task-other-flags").shapes("shapes", &SHAPES).classifier().obb("o2m");
-    let refused = |command: &str, flags: &[&str]| {
-        for flags in flags {
-            f.refuses(ExitCode::Usage, "usage", "", &format!("{command} {flags}"));
-        }
-    };
-    refused(
+    f.refuses_flags(
+        "",
         "val --model @classify.folo --data @shapes",
         &["--tta-hflip", "--coco", "--conf 0.1", "--precision int8"],
     );
     let image = "@shapes/val/ring";
-    refused(
+    f.refuses_flags(
+        "",
         &format!("predict --model @classify.folo {image}"),
         &[
             "--conf 0.1",
@@ -468,13 +468,14 @@ fn flags_of_detectors_are_refused_for_the_other_commands() {
             "--rect",
         ],
     );
-    refused(
+    f.refuses_flags(
+        "",
         &format!("predict --model @obb.folo {image}"),
         &["--track", "--tile 32", "--save @x --save-crop", "--save-txt", "--classes ring", "--rect --square"],
     );
     assert!(!f.at("x").exists());
-    refused("export --model @obb.folo --format onnx --output @no.onnx", &["--head o2m"]);
-    refused("export --model @classify.folo --format onnx --output @no.onnx", &["--project-neck"]);
+    f.refuses_flags("", "export --model @obb.folo --format onnx --output @no.onnx", &["--head o2m"]);
+    f.refuses_flags("", "export --model @classify.folo --format onnx --output @no.onnx", &["--project-neck"]);
     // These graphs do not select boxes, whatever the header of the file says.
     for model in ["classify.folo", "obb.folo"] {
         let file = FoloFile::open(f.at(model)).unwrap();
@@ -514,10 +515,11 @@ fn flags_of_depth_models_and_of_the_others_do_not_mix() {
     }
     let command = format!("predict --model @detector.folo {image} --save @x --save-maps");
     f.refuses(usage, "usage", "--save-maps for depth and semseg models, not for", &command);
-    for flag in ["--save-maps --depth-scale 256", "--save-txt", "--conf 0.1", "--classes class0", "--track"] {
-        let command = format!("predict --model @semseg.folo {image} --save @x {flag}");
-        f.refuses(usage, "usage", "for semseg models", &command);
-    }
+    f.refuses_flags(
+        "for semseg models",
+        &format!("predict --model @semseg.folo {image} --save @x"),
+        &["--save-maps --depth-scale 256", "--save-txt", "--conf 0.1", "--classes class0", "--track"],
+    );
     let export = "export --model @semseg.folo --format onnx --output @no.onnx";
     for flag in ["--head o2m", "--project-neck", "--max-det 3", "--decode --max-det 3"] {
         let name = flag.split(' ').rfind(|word| word.starts_with("--")).unwrap();
@@ -529,31 +531,35 @@ fn flags_of_depth_models_and_of_the_others_do_not_mix() {
     // The same for a damaged file, which can have been one.
     let depth = std::fs::read(f.at("depth.folo")).unwrap();
     std::fs::write(f.at("cut.folo"), &depth[..depth.len() / 2]).unwrap();
-    for (command, flags) in [
-        ("val --data @rooms", "--depth-scale 500".to_string()),
+    for (cmd, flags) in [
+        ("val --data @rooms", "--depth-scale 500".into()),
         ("predict", format!("{image} --save @x --save-maps")),
     ] {
-        let command = format!("{command} --model @cut.folo {flags}");
-        f.refuses(ExitCode::Runtime, "invalid_weights", "cut.folo", &command);
+        f.refuses(
+            ExitCode::Runtime,
+            "invalid_weights",
+            "cut.folo",
+            &format!("{cmd} --model @cut.folo {flags}"),
+        );
     }
 
-    for flag in ["--conf 0.1", "--max-det 3", "--classes cat", "--save @x --save-txt", "--track", "--tile 32"]
-    {
-        let command = format!("predict --model @depth.folo {image} {flag}");
-        f.refuses(usage, "usage", "for depth models", &command);
-    }
+    f.refuses_flags(
+        "for depth models",
+        &format!("predict --model @depth.folo {image}"),
+        &["--conf 0.1", "--max-det 3", "--classes cat", "--save @x --save-txt", "--track", "--tile 32"],
+    );
     let val = "val --model @depth.folo --data @rooms";
-    for flag in ["--conf 0.1", "--max-det 3", "--coco", "--tta-hflip"] {
-        f.refuses(usage, "usage", "for depth models", &format!("{val} {flag}"));
-    }
+    f.refuses_flags("for depth models", val, &["--conf 0.1", "--max-det 3", "--coco", "--tta-hflip"]);
     f.refuses(usage, "usage", "--precision int8", &format!("{val} --precision int8"));
     for scale in ["0", "nan", "inf"] {
         f.refuses(usage, config, "--depth-scale", &format!("{val} --depth-scale {scale}"));
     }
     // `--save-maps` needs a folder, and `--depth-scale` the maps.
-    for flags in ["--save-maps", "--save @x --depth-scale 256"] {
-        f.refuses(usage, "usage", "required", &format!("predict --model @depth.folo {image} {flags}"));
-    }
+    f.refuses_flags(
+        "required",
+        &format!("predict --model @depth.folo {image}"),
+        &["--save-maps", "--save @x --depth-scale 256"],
+    );
     let export = "export --model @depth.folo --format onnx --output @no.onnx";
     for flag in ["--decode", "--head o2m", "--project-neck", "--max-det 3", "--max-det 300"] {
         f.refuses(usage, "usage", flag.split(' ').next().unwrap(), &format!("{export} {flag}"));
@@ -630,8 +636,7 @@ fn a_classifier_is_measured_on_the_classes_that_a_dataset_has() {
         .shapes("some", &["ring", "square"])
         .shapes("other", &["ring", "star"])
         .classifier();
-    let file = FoloFile::open(f.at("classify.folo")).unwrap();
-    let model = Classify::load(&file, Purpose::Inference).unwrap();
+    let model = Classify::load(&FoloFile::open(f.at("classify.folo")).unwrap(), Purpose::Inference).unwrap();
     let data = f.at("some");
     let on = Evaluation {
         data: data.to_str().unwrap(),
@@ -642,23 +647,20 @@ fn a_classifier_is_measured_on_the_classes_that_a_dataset_has() {
         median_scaling: false,
     };
     let found = Classify::evaluate(&model, &on).unwrap();
-    let tested: Vec<_> = found.per_class.iter().map(|(class, _)| *class).collect();
-    assert_eq!((found.images, tested), (2, vec![1, 2]));
-    let val = "val --model @classify.folo --data @other";
-    f.refuses(ExitCode::Runtime, "invalid_dataset", "star", val);
-    f.refuses(ExitCode::Runtime, "invalid_dataset", "folo describe", val);
+    assert_eq!((found.images, found.per_class.iter().map(|(c, _)| *c).collect::<Vec<_>>()), (2, vec![1, 2]));
+    for needle in ["star", "folo describe"] {
+        f.refuses(ExitCode::Runtime, "invalid_dataset", needle, "val --model @classify.folo --data @other");
+    }
 }
 
 /// Exports `@<task>.folo` as every kind of `.folo` file and as both kinds of ONNX graph, whose outputs have the names
 /// `raw` and `decoded`.
 fn exports<T: FindTask>(f: &Files, raw: &[&str], decoded: &str) {
-    let source = f.at(&format!("{}.folo", T::NAME));
     for (format, fused, dtype) in
         [("folo", true, "F32"), ("folo-f16", true, "F16"), ("weights", false, "F32")]
     {
-        let command =
-            format!("export --model @{0}.folo --format {format} --output @{0}-{format}.folo", T::NAME);
-        f.run(&command).unwrap();
+        f.run(&format!("export --model @{0}.folo --format {format} --output @{0}-{format}.folo", T::NAME))
+            .unwrap();
         let made = crate::weights::inspect(&f.at(&format!("{}-{format}.folo", T::NAME))).unwrap();
         assert_eq!(
             (&made["task"], &made["fused"], &made["dtype"], &made["arch"]),
@@ -666,24 +668,34 @@ fn exports<T: FindTask>(f: &Files, raw: &[&str], decoded: &str) {
         );
     }
     let load = |path: &Path| T::load(&FoloFile::open(path).unwrap(), Purpose::Inference).unwrap();
-    let mut model = load(&source);
+    let mut model = load(&f.at(&format!("{}.folo", T::NAME)));
     T::fuse(&mut model).unwrap();
     let mut rng = Rng::seed(3);
-    let pixels = (0..48 * 32 * 3).map(|_| rng.uniform(0.0, 256.0) as u8).collect();
-    let image = [Image::from_raw(48, 32, pixels).unwrap()];
+    let image =
+        [Image::from_raw(48, 32, (0..48 * 32 * 3).map(|_| rng.uniform(0.0, 256.0) as u8).collect()).unwrap()];
     let nms = NmsConfig { conf: 1e-4, max_det: 3, ..Default::default() };
-    let found = |model: &T::Model| {
-        let found = T::predict(model, &image, 32.into(), &nms).unwrap().remove(0);
-        found.iter().map(|f| (T::label(f), T::place(f))).collect::<Vec<_>>()
+    let found = |m: &T::Model| {
+        T::predict(m, &image, 32.into(), &nms)
+            .unwrap()
+            .remove(0)
+            .iter()
+            .map(|f| (T::label(f), T::place(f)))
+            .collect::<Vec<_>>()
     };
     let want = found(&model);
     assert_eq!(want.len(), 3);
-    let fused = load(&f.at(&format!("{}-folo.folo", T::NAME)));
-    assert_eq!(found(&fused), want, "fusing before or after the export is the same");
-
+    assert_eq!(
+        found(&load(&f.at(&format!("{}-folo.folo", T::NAME)))),
+        want,
+        "fusing before or after the export is the same"
+    );
     for (decode, outputs) in [(false, raw), (true, &[decoded][..])] {
-        let opts = OnnxOptions { decode, ..OnnxOptions::new(32) };
-        let graph = T::to_onnx(&model, &opts, DynamicAxes { batch: !decode, hw: false }).unwrap();
+        let graph = T::to_onnx(
+            &model,
+            &OnnxOptions { decode, ..OnnxOptions::new(32) },
+            DynamicAxes { batch: !decode, hw: false },
+        )
+        .unwrap();
         assert_eq!(graph.outputs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), outputs);
     }
 }
@@ -695,6 +707,9 @@ fn a_classifier_is_exported_in_every_format() {
 
 #[test]
 fn an_obb_model_is_exported_in_every_format() {
-    let f = Files::new("task-export-obb").obb("o2m");
-    exports::<Obb>(&f, &["box_raw", "cls_raw", "angle_raw"], "detections");
+    exports::<Obb>(
+        &Files::new("task-export-obb").obb("o2m"),
+        &["box_raw", "cls_raw", "angle_raw"],
+        "detections",
+    );
 }

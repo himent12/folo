@@ -3,19 +3,16 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+mod fixtures;
+pub use fixtures::*;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use folo_data::ImageFormat;
-use folo_data::synthetic::{SyntheticConfig, write_yolo};
-use folo_data::world::{ActionSpace, EnvConfig, create_env, env_entity_classes};
-use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniWeightsMeta, save_omni_weights};
 use folo_test_support::{ChildGuard, TestDir};
-use folo_world::{OdeSolver, WorldActionConfig};
 use serde_json::Value;
 
 /// Default timeout for bounded subprocess probes and JSON-line pipes.
@@ -130,6 +127,13 @@ pub fn assert_files(dir: &Path, rels: &[&str]) {
 pub fn assert_scores_desc(dets: &[Value]) {
     assert!(dets.windows(2).all(|w| vf(&w[0]["score"]) >= vf(&w[1]["score"])));
 }
+/// Assert that the saved annotated image has the same dimensions as the source and modified pixels.
+#[track_caller]
+pub fn assert_annotated(image: &Value) {
+    let [source, copy] = ["file", "saved"].map(|k| folo_data::read_image(Path::new(vs(&image[k]))).unwrap());
+    assert_eq!((source.width, source.height), (copy.width, copy.height));
+    assert_ne!(source.data, copy.data, "the copy is annotated");
+}
 
 #[cfg(unix)]
 pub fn make_exec(path: &Path) {
@@ -137,34 +141,62 @@ pub fn make_exec(path: &Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+enum CliRoot {
+    Owned(TestDir),
+    Borrowed(PathBuf),
+}
+
+impl CliRoot {
+    fn as_path(&self) -> &Path {
+        match self {
+            Self::Owned(d) => d.path(),
+            Self::Borrowed(p) => p.as_path(),
+        }
+    }
+}
+
 /// Test directory + concise `folo ... --json` runner: `@rel` resolves under `dir`, `{i}` under `paths`.
+#[derive(Default)]
 pub struct Cli {
-    dir: Option<TestDir>,
+    dir: Option<CliRoot>,
     paths: Vec<PathBuf>,
-    envs: Vec<(String, String)>,
+    envs: Vec<(String, Option<String>)>,
+    cwd: Option<PathBuf>,
+    prefix: Option<String>,
+    suffix: Option<String>,
+    timeout: Option<Duration>,
     auto_cpu: bool,
+    clean_env: bool,
     _guard: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::ops::Deref for Cli {
     type Target = Path;
     fn deref(&self) -> &Path {
-        self.dir.as_ref().expect("Cli::bare has no TestDir")
+        self.dir.as_ref().expect("Cli::bare has no root dir").as_path()
     }
 }
 
 impl Cli {
+    /// Creates a runner backed by a fresh [`TestDir`] named `tag`.
     pub fn new(tag: &str) -> Self {
-        Self { dir: Some(TestDir::new(tag)), paths: vec![], envs: vec![], auto_cpu: false, _guard: None }
+        Self { dir: Some(CliRoot::Owned(TestDir::new(tag))), ..Self::default() }
     }
+    /// Creates a runner rooted at an existing directory (not deleted on drop).
+    pub fn at(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: Some(CliRoot::Borrowed(dir.into())), ..Self::default() }
+    }
+    /// Creates a runner with no root directory (only `{i}` placeholders or literal args).
     pub fn bare() -> Self {
-        Self { dir: None, paths: vec![], envs: vec![], auto_cpu: false, _guard: None }
+        Self::default()
     }
+    /// Creates a runner with a tiny seeded `FoloOmniModel` saved at `@<file>` for `env`.
     pub fn omni(tag: &str, file: &str, env: &str) -> Self {
         let t = Self::new(tag);
         tiny_omni(&t.join(file), env, 7);
         t
     }
+    /// Registers positional `{0}`, `{1}`, ... path placeholders for command specs.
     pub fn with(mut self, paths: &[&Path]) -> Self {
         self.paths = paths.iter().map(|p| p.to_path_buf()).collect();
         self
@@ -174,17 +206,77 @@ impl Cli {
         self._guard = Some(guard);
         self
     }
+    /// Automatically appends `--device cpu` to engine subcommands when `--device` is omitted.
     pub fn cpu(mut self) -> Self {
         self.auto_cpu = true;
         self
     }
-    pub fn env(mut self, k: &str, v: impl Into<String>) -> Self {
-        self.envs.push((k.into(), v.into()));
+    /// Clears ambient `FOLO_*` server/TLS/device environment variables before spawning.
+    pub fn clean(mut self) -> Self {
+        self.clean_env = true;
         self
     }
+    /// Sets the working directory for spawned commands.
+    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+    /// Prepends `s` before every command spec passed to this runner.
+    pub fn prefix(mut self, s: impl Into<String>) -> Self {
+        self.prefix = Some(s.into());
+        self
+    }
+    /// Appends `s` after every command spec passed to this runner.
+    pub fn suffix(mut self, s: impl Into<String>) -> Self {
+        self.suffix = Some(s.into());
+        self
+    }
+    /// Enforces a wall-clock timeout on commands executed by this runner.
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = Some(d);
+        self
+    }
+    /// Borrowed child runner sharing root, paths, env, cwd, timeout, and flags with `prefix` appended.
+    pub fn sub(&self, prefix: &str) -> Self {
+        let dir = self.dir.as_ref().map(|r| CliRoot::Borrowed(r.as_path().to_path_buf()));
+        let prefix = Some(match &self.prefix {
+            Some(p) => format!("{p} {prefix}"),
+            None => prefix.into(),
+        });
+        Self {
+            dir,
+            paths: self.paths.clone(),
+            envs: self.envs.clone(),
+            cwd: self.cwd.clone(),
+            prefix,
+            suffix: self.suffix.clone(),
+            timeout: self.timeout,
+            auto_cpu: self.auto_cpu,
+            clean_env: self.clean_env,
+            _guard: self._guard.clone(),
+        }
+    }
+    /// Sets environment variable `k` to `v` for spawned commands.
+    pub fn env(mut self, k: &str, v: impl Into<String>) -> Self {
+        self.envs.push((k.into(), Some(v.into())));
+        self
+    }
+    /// Removes environment variable `k` for spawned commands.
+    pub fn env_remove(mut self, k: &str) -> Self {
+        self.envs.push((k.into(), None));
+        self
+    }
+    /// Expands `@rel` and `{i}` tokens in `spec` into argv elements.
     pub fn args(&self, spec: &str) -> Vec<String> {
-        let base = |rel: &str| s(&self.dir.as_deref().expect("@path requires Cli::new").join(rel)).to_owned();
-        spec.split_whitespace()
+        let base = |rel: &str| {
+            s(&self.dir.as_ref().expect("@path requires Cli::new/at").as_path().join(rel)).to_owned()
+        };
+        self.prefix
+            .as_deref()
+            .into_iter()
+            .chain([spec])
+            .chain(self.suffix.as_deref())
+            .flat_map(str::split_whitespace)
             .map(|tok| {
                 if let Some(rel) = tok.strip_prefix('@') {
                     return base(rel);
@@ -203,8 +295,21 @@ impl Cli {
             })
             .collect()
     }
+    /// Builds a configured `folo` [`Command`] for `spec`, appending `--json` when `json` is true.
+    pub fn cmd(&self, spec: &str, json: bool) -> Command {
+        self.build_cmd(folo_cmd(), spec, json)
+    }
+    /// Runs `spec` with `--json` and returns `(exit_code, parsed_json_lines, stderr)`.
     pub fn run(&self, spec: &str) -> (i32, Vec<Value>, String) {
         self.run_as(folo_cmd(), spec)
+    }
+    /// Runs `spec` without adding `--json` and returns `(exit_code, stdout, stderr)`.
+    pub fn run_raw(&self, spec: &str) -> (i32, String, String) {
+        let mut cmd = self.cmd(spec, false);
+        match self.timeout {
+            Some(d) => run_cmd_timeout(cmd, d),
+            None => run_cmd(&mut cmd),
+        }
     }
     /// [`Cli::run`] with a limit on the size of a file, which stands in for a full disk: a write fails after `bytes`.
     #[cfg(target_os = "linux")]
@@ -222,7 +327,7 @@ impl Cli {
         }
         self.run_as(sh, spec)
     }
-    fn run_as(&self, mut cmd: Command, spec: &str) -> (i32, Vec<Value>, String) {
+    fn build_cmd(&self, mut cmd: Command, spec: &str, json: bool) -> Command {
         let mut args = self.args(spec);
         if self.auto_cpu
             && matches!(args.first().map(String::as_str), Some("train" | "val" | "predict" | "profile"))
@@ -230,19 +335,65 @@ impl Cli {
         {
             args.extend(["--device".into(), "cpu".into()]);
         }
-        args.push("--json".into());
-        cmd.args(args);
-        for (k, v) in &self.envs {
-            cmd.env(k, v);
+        if json {
+            args.push("--json".into());
         }
-        run_cmd_json(&mut cmd)
+        cmd.args(args);
+        if let Some(d) = &self.cwd {
+            cmd.current_dir(d);
+        }
+        if self.clean_env {
+            for k in
+                ["FOLO_DATA_DIR", "FOLO_DEVICE", "FOLO_TOKEN", "FOLO_TLS_CERT", "FOLO_TLS_KEY", "FOLO_TLS_CA"]
+            {
+                cmd.env_remove(k);
+            }
+        }
+        for (k, v) in &self.envs {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
+        cmd
     }
+    fn run_as(&self, cmd: Command, spec: &str) -> (i32, Vec<Value>, String) {
+        let mut cmd = self.build_cmd(cmd, spec, true);
+        match self.timeout {
+            Some(d) => {
+                let (c, o, e) = run_cmd_timeout(cmd, d);
+                (c, json_lines(&o), e)
+            }
+            None => run_cmd_json(&mut cmd),
+        }
+    }
+    /// Runs `spec` with `--json`, asserts exit code `0`, and returns `(json_lines, stderr)`.
     #[track_caller]
-    pub fn lines(&self, spec: &str) -> Vec<Value> {
+    pub fn both(&self, spec: &str) -> (Vec<Value>, String) {
         let (code, lines, stderr) = self.run(spec);
         assert_eq!(code, 0, "{spec}: {stderr}");
-        lines
+        (lines, stderr)
     }
+    /// Runs `spec` with `--json`, asserts exit code `0`, and returns all parsed stdout JSON lines.
+    #[track_caller]
+    pub fn lines(&self, spec: &str) -> Vec<Value> {
+        self.both(spec).0
+    }
+    /// Runs `spec` with `--json`, asserts exit code `0` and exactly one stdout JSON record.
+    #[track_caller]
+    pub fn one(&self, spec: &str) -> Value {
+        let lines = self.lines(spec);
+        assert_eq!(lines.len(), 1, "{spec}: expected 1 line, got {lines:?}");
+        lines.into_iter().next().unwrap()
+    }
+    /// Runs `spec` without `--json`, asserts exit code `0`, and returns stdout text.
+    #[track_caller]
+    pub fn text(&self, spec: &str) -> String {
+        let (code, out, err) = self.run_raw(spec);
+        assert_eq!(code, 0, "{spec}: {err}");
+        out
+    }
+    /// Runs `spec` with `--json`, asserts exit code `0`, and returns the final stdout JSON record.
     #[track_caller]
     pub fn ok(&self, spec: &str) -> Value {
         let (code, lines, stderr) = self.run(spec);
@@ -250,6 +401,7 @@ impl Cli {
         assert_eq!(code, 0, "{spec}: {stderr}: {last}");
         last
     }
+    /// Runs `spec` with `--json`, asserts `(exit, error.code)`, and returns the `error` object.
     #[track_caller]
     pub fn err(&self, exit: i32, want: &str, spec: &str) -> Value {
         let (code, lines, stderr) = self.run(spec);
@@ -257,53 +409,63 @@ impl Cli {
         assert_eq!((code, v["error"]["code"].as_str()), (exit, Some(want)), "{spec}: {stderr}: {v}");
         v["error"].clone()
     }
+    /// Like [`Cli::err`], also asserting that `error.message` contains `needle`.
     #[track_caller]
     pub fn err_msg(&self, exit: i32, want: &str, needle: &str, spec: &str) -> Value {
         let e = self.err(exit, want, spec);
         assert!(vs(&e["message"]).contains(needle), "{spec}: want `{needle}` in {e}");
         e
     }
+    /// Runs `spec` and asserts exit code `2` with error code `"invalid_config"`.
     #[track_caller]
     pub fn bad(&self, spec: &str) -> Value {
         self.err(2, "invalid_config", spec)
     }
+    /// Runs `spec` and asserts exit code `2` with error code `"usage"`.
     #[track_caller]
     pub fn usage(&self, spec: &str) -> Value {
         self.err(2, "usage", spec)
     }
+    /// Runs `spec` and asserts exit code `1` with error code `"output_exists"`.
     #[track_caller]
     pub fn exists(&self, spec: &str) -> Value {
         self.err(1, "output_exists", spec)
     }
+    /// Runs each `(exit, code, spec)` case through [`Cli::err`].
     #[track_caller]
     pub fn errs(&self, cases: &[(i32, &str, &str)]) {
         for &(exit, code, spec) in cases {
             self.err(exit, code, spec);
         }
     }
+    /// Runs each `spec` through [`Cli::bad`].
     #[track_caller]
     pub fn bads(&self, cases: &[&str]) {
         for &spec in cases {
             self.bad(spec);
         }
     }
+    /// Runs each `spec` through [`Cli::usage`].
     #[track_caller]
     pub fn usages(&self, cases: &[&str]) {
         for &spec in cases {
             self.usage(spec);
         }
     }
+    /// Runs each `(needle, spec)` case asserting exit `2`, `"invalid_config"`, and `needle` in message.
     #[track_caller]
     pub fn bad_msgs(&self, cases: &[(&str, &str)]) {
         for &(needle, spec) in cases {
             self.err_msg(2, "invalid_config", needle, spec);
         }
     }
-}
-
-/// Concatenates `prefix` (which may contain paths with spaces) with whitespace-separated `flags`.
-pub fn argv<'a>(prefix: &[&'a str], flags: &'a str) -> Vec<&'a str> {
-    prefix.iter().copied().chain(flags.split_whitespace()).collect()
+    /// Runs each `(needle, spec)` case asserting exit `2`, `"usage"`, and `needle` in message.
+    #[track_caller]
+    pub fn usage_msgs(&self, cases: &[(&str, &str)]) {
+        for &(needle, spec) in cases {
+            self.err_msg(2, "usage", needle, spec);
+        }
+    }
 }
 
 /// Recursively asserts that every key/value in `expected` matches `actual`.
@@ -326,15 +488,6 @@ pub fn folo_cmd() -> Command {
     c
 }
 
-/// [`folo_cmd`] with data-dir, device, token, and TLS env vars cleared.
-pub fn folo_cmd_clean() -> Command {
-    let mut c = folo_cmd();
-    for k in ["FOLO_DATA_DIR", "FOLO_DEVICE", "FOLO_TOKEN", "FOLO_TLS_CERT", "FOLO_TLS_KEY", "FOLO_TLS_CA"] {
-        c.env_remove(k);
-    }
-    c
-}
-
 pub fn run_cmd(cmd: &mut Command) -> (i32, String, String) {
     let out = cmd.output().expect("spawn folo");
     (
@@ -344,20 +497,8 @@ pub fn run_cmd(cmd: &mut Command) -> (i32, String, String) {
     )
 }
 
-pub fn folo(args: &[&str]) -> (i32, String, String) {
-    run_cmd(folo_cmd().args(args))
-}
-
 pub fn json_lines(stdout: &str) -> Vec<Value> {
     stdout.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON: {l}: {e}"))).collect()
-}
-
-#[track_caller]
-pub fn folo_err(args: &[&str], exit: i32, want: &str) -> Value {
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args(args));
-    let v = lines.into_iter().last().unwrap_or_else(|| panic!("empty stdout for {args:?}\n{stderr}"));
-    assert_eq!((code, v["error"]["code"].as_str()), (exit, Some(want)), "{args:?}: {stderr}: {v}");
-    v["error"].clone()
 }
 
 pub fn run_cmd_json(cmd: &mut Command) -> (i32, Vec<Value>, String) {
@@ -401,16 +542,19 @@ pub fn run_cmd_timeout(mut cmd: Command, deadline: Duration) -> (i32, String, St
     (status.code().unwrap_or(-1), read(out), read(err))
 }
 
-/// Interactive JSON-lines child with bounded reads and shutdown.
+/// Interactive JSON-lines child with bounded reads, background stderr draining, and shutdown.
 pub struct JsonPipe {
     child: ChildGuard,
     lines: mpsc::Receiver<String>,
+    stderr: std::thread::JoinHandle<std::io::Result<String>>,
 }
 
 impl JsonPipe {
+    /// Spawns `cmd` with piped stdin, stdout, and background-drained stderr.
     pub fn start(cmd: &mut Command) -> Self {
         Self::with_stdin(cmd, Stdio::piped())
     }
+    /// Spawns `cmd` with the given `stdin`, piped JSON stdout, and background-drained stderr.
     pub fn with_stdin(cmd: &mut Command, stdin: Stdio) -> Self {
         let mut child =
             ChildGuard::new(cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
@@ -423,20 +567,38 @@ impl JsonPipe {
                 }
             }
         });
-        Self { child, lines }
+        let mut stderr_r = child.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut buf = String::new();
+            stderr_r.read_to_string(&mut buf).map(|_| buf)
+        });
+        Self { child, lines, stderr }
     }
+    /// Writes `bytes` to the child's stdin and flushes immediately.
     pub fn send(&mut self, bytes: &[u8]) {
         let stdin = self.child.stdin.as_mut().unwrap();
         stdin.write_all(bytes).unwrap();
         stdin.flush().unwrap();
     }
+    /// Reads and parses the next flushed stdout JSON record within [`DEFAULT_TIMEOUT`].
     pub fn next(&self) -> Value {
-        let line = self.lines.recv_timeout(DEFAULT_TIMEOUT).expect("expected flushed JSON line");
-        serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}"))
+        self.try_next_within(DEFAULT_TIMEOUT).expect("expected flushed JSON line")
     }
+    /// Reads and parses the next stdout JSON record within `timeout`, returning `None` at EOF.
+    pub fn try_next_within(&self, timeout: Duration) -> Option<Value> {
+        match self.lines.recv_timeout(timeout) {
+            Ok(line) => {
+                Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}")))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("expected flushed JSON line within {timeout:?}"),
+        }
+    }
+    /// Closes the child's stdin pipe.
     pub fn eof(&mut self) {
         drop(self.child.stdin.take());
     }
+    /// Sends `SIGINT` after the first prediction record and asserts a clean interrupted `done` event.
     #[cfg(unix)]
     pub fn interrupt_prediction(&self) -> Value {
         assert_match(&self.next(), serde_json::json!({"event":"prediction","frame":0}));
@@ -448,13 +610,12 @@ impl JsonPipe {
         assert_match(&done, w);
         done
     }
+    /// Waits for exit with `expected_code`, verifies stdout EOF, and returns collected stderr.
     pub fn finish(mut self, expected_code: i32) -> String {
         let status = wait_exit_within(&mut self.child, DEFAULT_TIMEOUT).expect("process exit");
         assert_eq!(status.code(), Some(expected_code));
-        let mut stderr = String::new();
-        self.child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
         assert_eq!(self.lines.recv_timeout(DEFAULT_TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected));
-        stderr
+        self.stderr.join().expect("stderr drainer thread").expect("read child stderr")
     }
 }
 
@@ -468,10 +629,6 @@ pub fn assert_closed_reader(cmd: &mut Command) {
     let st =
         wait_exit_within(&mut child, DEFAULT_TIMEOUT).expect("exit on closed stdout while stdin is open");
     assert_eq!(st.code(), Some(1));
-}
-
-pub fn read_line_within(r: impl Read + Send + 'static, timeout: Duration) -> String {
-    find_line_within(r, timeout, |_| true)
 }
 
 pub fn find_line_within(r: impl Read + Send + 'static, timeout: Duration, pred: fn(&str) -> bool) -> String {
@@ -551,7 +708,7 @@ pub fn spawn_serve(mut cmd: Command, timeout: Duration, capture_stderr: bool) ->
         });
         StderrLog { rx, handle }
     });
-    let first_line = read_line_within(child.stdout.take().unwrap(), timeout);
+    let first_line = find_line_within(child.stdout.take().unwrap(), timeout, |_| true);
     let listening: Value =
         serde_json::from_str(&first_line).unwrap_or_else(|e| panic!("{e}: {first_line:?}"));
     assert_eq!(listening["event"], "listening", "{listening}");
@@ -643,95 +800,15 @@ pub fn try_file_symlink(target: &Path, link: &Path) -> bool {
     }
 }
 
-pub fn save_tiny_model(path: &Path, classes: &[&str], imgsz: Option<u32>, seed: u64) {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).unwrap();
-    }
-    tiny_model(classes, imgsz, seed).save(path).unwrap();
-}
-
-/// A deterministic model for tests that need to edit weights before saving.
-pub fn tiny_model(classes: &[&str], imgsz: Option<u32>, seed: u64) -> folo_vision::FoloModel {
-    let cfg = folo_nn::io::ModelConfig::new("n", classes.len()).unwrap();
-    let mut m = folo_vision::FoloModel::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
-    m.set_classes(classes.iter().map(|c| (*c).into()).collect()).unwrap();
-    if let Some(sz) = imgsz {
-        m.set_imgsz(sz);
-    }
-    m
-}
-
-/// Save a seeded 80-class COCO-named nano detector (optionally `coco_fit`, `o2o`, or fused).
-pub fn save_coco_model(
-    path: &Path,
-    head: folo_vision::model::HeadMode,
-    imgsz: u32,
-    seed: u64,
-    coco_fit: bool,
-    fuse: bool,
-) {
-    use folo_nn::Module;
-    let mut cfg = folo_nn::io::ModelConfig::new("n", 80).unwrap();
-    cfg.head = head.as_str().into();
-    let mut m = folo_vision::FoloModel::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
-    m.set_classes(folo_vision::preset::COCO_CLASSES.iter().map(|c| (*c).into()).collect()).unwrap();
-    m.set_imgsz(imgsz);
-    m.set_coco_fit(coco_fit);
-    if fuse {
-        m.eval();
-        m.fuse().unwrap();
-    }
-    m.save(path).unwrap();
-}
-
-pub fn write_synth_yolo(dir: &Path, images: usize, imgsz: u32, classes: &[&str], seed: u64, val_frac: f32) {
-    let classes = classes.iter().map(|c| (*c).into()).collect();
-    let cfg = SyntheticConfig {
-        images,
-        classes,
-        imgsz,
-        seed,
-        vary_aspect: false,
-        val_fraction: val_frac,
-        ..SyntheticConfig::default()
-    };
-    write_yolo(&cfg, dir, ImageFormat::Png).unwrap();
-}
-
-pub fn parse_folo_header(bytes: &[u8]) -> (usize, Value) {
-    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    (8 + n, serde_json::from_slice(&bytes[8..8 + n]).unwrap())
-}
-pub fn edit_folo_meta(path: &Path, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
-    let bytes = std::fs::read(path).unwrap();
-    let (end, mut header) = parse_folo_header(&bytes);
-    f(header["__metadata__"].as_object_mut().unwrap());
-    let mut h = serde_json::to_vec(&header).unwrap();
-    while !h.len().is_multiple_of(8) {
-        h.push(b' ');
-    }
-    let mut out = (h.len() as u64).to_le_bytes().to_vec();
-    out.extend_from_slice(&h);
-    out.extend_from_slice(&bytes[end..]);
-    std::fs::write(path, out).unwrap();
-}
-/// Insert or replace string metadata entries in a test checkpoint.
-pub fn insert_meta_keys(path: &Path, pairs: &[(&str, &str)]) {
-    edit_folo_meta(path, |m| {
-        for &(k, v) in pairs {
-            m.insert(k.into(), Value::String(v.into()));
-        }
-    });
-}
-/// Read all string entries from a `.folo` file's `__metadata__` header.
-pub fn read_folo_meta(path: &Path) -> BTreeMap<String, String> {
-    let (_, header) = parse_folo_header(&std::fs::read(path).unwrap());
-    header["__metadata__"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-        .collect()
+/// Build a simple `HTTP/1.1` response with `Content-Length` and `Connection: close`.
+pub fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut r = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    r.extend_from_slice(body);
+    r
 }
 /// Serve one response on loopback and return the request URL and worker handle.
 pub fn spawn_http_once(path: &str, response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
@@ -795,168 +872,4 @@ pub fn assert_near(v: &Value, want: f64, tol: f64) {
         got.is_finite() && want.is_finite() && (got - want).abs() < tol,
         "want {want} +/- {tol}, got {got}"
     );
-}
-
-/// Save a two-frame, discrete-action Omni checkpoint with the environment's class names.
-pub fn tiny_omni(path: &Path, env: &str, seed: u64) -> (OmniModelConfig, ActionSpace) {
-    save_tiny_omni(path, env, seed, OmniOptions::default())
-}
-
-fn write_omni(path: &Path, cfg: OmniModelConfig, space: Option<ActionSpace>, seed: u64) -> OmniModelConfig {
-    let model =
-        FoloOmniModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).expect("construct tiny omni");
-    let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, space).expect("omni meta");
-    save_omni_weights(path, &model, &meta, None).expect("save tiny omni");
-    meta.model
-}
-
-fn environment(
-    name: &str,
-    size: usize,
-    continuous: Option<bool>,
-    class_names: Option<Vec<String>>,
-) -> (ActionSpace, WorldActionConfig, Vec<String>) {
-    let config = EnvConfig { resolution: [size as u32; 2], max_steps: 16, continuous, ..Default::default() };
-    let space = create_env(name, config).expect("built-in env").action_space();
-    let action = WorldActionConfig::from_action_space(&space).expect("action config");
-    let classes = class_names.unwrap_or_else(|| {
-        env_entity_classes(name).expect("env classes").iter().map(|c| (*c).to_string()).collect()
-    });
-    (space, action, classes)
-}
-
-/// Save a seeded Omni fixture with a custom class count and optional names.
-pub fn save_custom_tiny_omni(path: &Path, class_names: &[&str], num_classes: usize, seed: u64) {
-    let action = WorldActionConfig::Discrete { num_actions: 4 };
-    let mut cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], num_classes, 2, action);
-    if !class_names.is_empty() {
-        cfg = cfg.with_class_names(class_names.iter().map(|s| (*s).to_string()).collect());
-    }
-    write_omni(path, cfg, None, seed);
-}
-
-/// Save a seeded V2 nano detector with the supplied classes and canvas size.
-pub fn save_tiny_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) {
-    let cfg = folo_vision::FoloV2Config::new("n", classes.len()).unwrap();
-    let mut m = folo_vision::FoloV2Model::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
-    m.set_classes(classes.iter().map(|c| (*c).into()).collect()).unwrap();
-    m.set_imgsz(imgsz);
-    m.save(path).unwrap();
-}
-
-/// Save matching 128px latent Omni and four-channel VAE checkpoints.
-pub fn save_tiny_latent_omni_and_vae(
-    omni_path: &Path,
-    vae_path: &Path,
-    env_name: Option<&str>,
-    class_names: Option<Vec<String>>,
-    seed: u64,
-) {
-    let vae = save_tiny_vae(vae_path, seed + 100, 0.5);
-    let vc = vae.config();
-    let size = 32 * vc.downsample;
-    let (space, action, classes) = match env_name {
-        Some(name) => {
-            let (sp, act, cls) = environment(name, size, None, class_names);
-            (Some(sp), act, cls)
-        }
-        None => (None, WorldActionConfig::Discrete { num_actions: 4 }, class_names.unwrap_or_default()),
-    };
-    let mut cfg = OmniModelConfig::new(OmniScale::TinyTest, [size; 2], classes.len().max(1), 2, action)
-        .with_latent(vc.latent_channels, vc.downsample)
-        .with_class_names(classes);
-    if space.is_some() {
-        cfg = cfg.with_reward_done(true);
-    }
-    write_omni(omni_path, cfg, space, seed);
-    let fp = folo_omni::vae_fingerprint(&vae).unwrap().to_string();
-    insert_meta_keys(omni_path, &[("folo.omni.vae_latent_scale", "0.5"), ("folo.omni.vae_fingerprint", &fp)]);
-}
-
-/// Differences from the default seeded Omni checkpoint.
-#[derive(Default)]
-pub struct OmniOptions {
-    pub continuous: bool,
-    pub omit_action_space: bool,
-    pub object_prior: bool,
-    pub classes: Option<Vec<String>>,
-}
-
-/// Save a two-frame Omni checkpoint, returning the actual action space even for legacy metadata.
-pub fn save_tiny_omni(
-    path: &Path,
-    env: &str,
-    seed: u64,
-    opts: OmniOptions,
-) -> (OmniModelConfig, ActionSpace) {
-    let (space, action, classes) = environment(env, 32, Some(opts.continuous), opts.classes);
-    let mut cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes.len(), 2, action)
-        .with_class_names(classes)
-        .with_reward_done(true);
-    if opts.object_prior {
-        cfg = cfg.with_object_prior(true);
-    }
-    let cfg = write_omni(path, cfg, (!opts.omit_action_space).then(|| space.clone()), seed);
-    (cfg, space)
-}
-
-/// Save a seeded tiny Omni actor-critic policy matching `mcfg` and `space`.
-pub fn save_tiny_policy(path: &Path, mcfg: &OmniModelConfig, space: &ActionSpace, seed: u64) {
-    let ac_cfg = folo_omni::OmniActorCriticConfig::for_model(mcfg).with_hidden_dim(16).with_num_critics(1);
-    let ac =
-        folo_omni::OmniActorCritic::new(ac_cfg, &mut folo_core::rng::Rng::seed(seed)).expect("tiny policy");
-    folo_omni::save_omni_actor_critic(path, &ac, space, None).expect("save tiny policy");
-}
-
-/// Save the standard four-channel VAE for latent tests.
-pub fn save_tiny_vae(path: &Path, seed: u64, latent_scale: f32) -> folo_world::WorldVae {
-    save_vae(path, seed, latent_scale, 4, 4)
-}
-
-/// Save a deterministic VAE, retaining the model for fingerprint checks.
-pub fn save_vae(
-    path: &Path,
-    seed: u64,
-    latent_scale: f32,
-    channels: usize,
-    downsample: usize,
-) -> folo_world::WorldVae {
-    let cfg = folo_world::WorldVaeConfig::new(channels, downsample)
-        .with_base_channels(8)
-        .with_groups(4)
-        .with_latent_scale(latent_scale);
-    let vae =
-        folo_world::WorldVae::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).expect("tiny WorldVae");
-    folo_world::save_world_vae(path, &vae, &folo_world::WorldVaeMeta::new(cfg).unwrap(), None)
-        .expect("save WorldVae");
-    vae
-}
-
-pub fn save_tiny_world(
-    path: &Path,
-    env_name: &str,
-    continuous: bool,
-    latent_channels: Option<usize>,
-    reward_done: bool,
-    seed: u64,
-) {
-    use folo_nn::Module;
-    let (space, act, _) = environment(env_name, 32, Some(continuous), Some(vec![]));
-    let mut cfg = folo_world::WorldModelConfig::new(folo_world::WorldScale::TinyTest, [32, 32], 2, act)
-        .with_reward_done(reward_done);
-    if let Some(ch) = latent_channels {
-        cfg = cfg.with_latent_channels(ch);
-    }
-    let model = folo_world::FlowWorldModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).unwrap();
-    let mut rng = folo_core::rng::Rng::seed(seed.wrapping_add(73));
-    {
-        let _g = folo_core::no_grad();
-        for (name, p) in model.named_parameters() {
-            if name.starts_with("out_conv.") || name.contains("reward_done_head.") {
-                p.copy_from(&folo_core::Tensor::randn(p.dims(), 0.0, 0.12, &mut rng)).unwrap();
-            }
-        }
-    }
-    let meta = folo_world::WorldWeightsMeta::new(cfg, OdeSolver::Euler, 1, Some(space)).unwrap();
-    folo_world::save_world_weights(path, &model, &meta, None).unwrap();
 }

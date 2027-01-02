@@ -28,8 +28,12 @@ fn hsv_takes_the_comma_and_the_spaced_form() {
 #[test]
 fn hsv_needs_three_gains() {
     for hsv in ["0.1,0.2", "0.1,0.2,0.3,0.4"] {
-        let e = common::folo_err(&["train", "--json", "--data", "does-not-exist", "--hsv", hsv], 2, "usage");
-        assert!(e["message"].as_str().unwrap().contains("three gains"), "{hsv}: {e}");
+        common::Cli::bare().err_msg(
+            2,
+            "usage",
+            "three gains",
+            &format!("train --data does-not-exist --hsv {hsv}"),
+        );
     }
 }
 

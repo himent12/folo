@@ -32,7 +32,7 @@ fn the_start_record_follows_the_weights_into_exported_files_and_a_resume() {
     let json: Value = serde_json::from_str(&text).unwrap();
     assert!(!text.contains("somebody"), "{text}");
     // This version, and the program itself.
-    let (_, version, _) = common::run_cmd(folo_cmd().arg("--version"));
+    let version = Cli::bare().text("--version");
     assert!(version.contains(vs(&json["program"]["version"])), "{version} {}", json["program"]);
     let program = std::fs::read(env!("CARGO_BIN_EXE_folo")).unwrap();
     assert_eq!(json["program"]["sha256"], sha256(&program));
@@ -132,11 +132,10 @@ fn a_missing_picture_from_another_folder_is_recorded_by_its_name_only() {
         std::fs::write(dir.join(format!("{list}.txt")), text).unwrap();
     }
 
-    let args = "train --data private-folder/data.yaml --project runs --name demo --model n --imgsz 64 --batch 2 \
-                --workers 1 --epochs 1 --device cpu --set start_record=true --json";
-    let (code, lines, stderr) =
-        common::run_cmd_json(folo_cmd().current_dir(t.join(".")).args(args.split_whitespace()));
-    assert_eq!(code, 0, "{stderr} {:?}", lines.last());
+    Cli::at(&*t).cpu().cwd(&*t).ok(
+        "train --data private-folder/data.yaml --project runs --name demo --model n --imgsz 64 --batch 2 \
+         --workers 1 --epochs 1 --set start_record=true",
+    );
     let text = std::fs::read_to_string(t.join("runs/demo/start/record.json")).unwrap();
     let json: Value = serde_json::from_str(&text).unwrap();
     let mut left_out = json["data"]["left_out"].as_array().unwrap().clone();

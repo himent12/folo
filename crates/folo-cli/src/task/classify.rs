@@ -12,12 +12,11 @@ use folo_data::dataset::classify::{
     ClassifyAugment, ClassifyBatch, ClassifyDataset, ClassifyLoader, ClassifyLoaderConfig, ClassifySource,
     LoadedClassifyDataset, center_crop, open_image_folder,
 };
-use folo_nn::io::{FileMetadata, FoloFile, ModelConfig, Purpose};
+use folo_nn::io::{FileMetadata, ModelConfig};
 use folo_vision::classify::{
     ClassifyHeadConfig, ClassifyReport, ClassifyTrainConfig, ClassifyTrainer, FoloClassifier,
     evaluate_classifier,
 };
-use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::{InputSize, NmsConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,7 +24,7 @@ use serde_json::{Value, json};
 use super::fit::{self, Settings};
 use super::run::{Epoch, Epochs, LogLines, save_weights};
 use super::setup::{self, Source, scratch_config};
-use super::{Evaluation, FindTask, Measured, Task, check_flags, draw, find, given, run};
+use super::{Evaluation, FindTask, Measured, Task, check_flags, draw, find, given, run, task_model_methods};
 use crate::bench::rt_err;
 use crate::cli::TrainArgs;
 use crate::draw::class_color;
@@ -50,15 +49,7 @@ pub(super) struct Classify;
 impl Task for Classify {
     const NAME: &'static str = "classify";
     const CROPS: bool = true;
-    type Model = FoloClassifier;
-
-    fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<FoloClassifier> {
-        Ok(FoloClassifier::from_file(file, purpose)?)
-    }
-
-    fn fuse(model: &mut FoloClassifier) -> folo_vision::Result<()> {
-        Ok(model.fuse()?)
-    }
+    task_model_methods!(FoloClassifier);
 
     fn evaluate(model: &FoloClassifier, on: &Evaluation<'_>) -> Result<Measured, CliError> {
         let LoadedClassifyDataset { train, val, test, report, .. } = open(on.data)?;
@@ -68,14 +59,6 @@ impl Task for Classify {
             .map_err(fit::data_error("val"))?;
         let report = evaluate_classifier(model, &loader).map_err(|e| engine_error("val", e))?;
         Ok(measured(&report, model.classes()))
-    }
-
-    fn to_onnx(
-        model: &FoloClassifier,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 
@@ -354,7 +337,7 @@ mod tests {
     use folo_data::Split;
     use folo_data::dataset::classify::ClassifyEntry;
 
-    use super::super::tests::{Files, SHAPES, names, weights};
+    use super::super::tests::{Files, SHAPES, assert_seed_matches_set, names, transfer_counts};
     use super::*;
 
     #[test]
@@ -373,9 +356,8 @@ mod tests {
         let source = Source::of(&args).unwrap();
         let settings = settings(&args, head_of(source.as_ref()).dropout).unwrap();
         let (model, log) = build(source.as_ref(), &args, &settings, &names(&SHAPES)).unwrap();
-        let numbers = log.first().map_or(String::new(), |(_, line)| line.clone());
-        let mut numbers = numbers.split(' ').filter_map(|word| word.parse().ok());
-        (model, numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+        let (loaded, total) = transfer_counts(&log);
+        (model, loaded, total)
     }
 
     #[test]
@@ -401,10 +383,7 @@ mod tests {
 
     #[test]
     fn set_seed_also_gives_the_fresh_weights() {
-        let f = Files::new("task-classify-seed");
-        let [flag, set, other] = ["--seed 3", "--set seed=3", ""].map(|flags| weights(&start(&f, flags).0));
-        assert!(flag == set, "--set seed is --seed");
-        assert!(flag != other);
+        assert_seed_matches_set("task-classify-seed", |f, flags| start(f, flags).0);
     }
 
     #[test]

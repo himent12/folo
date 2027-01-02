@@ -5,14 +5,13 @@ use std::path::Path;
 use folo_core::rng::Rng;
 use folo_data::Image;
 use folo_data::dataset::seg::{BitMask, LoadedSeg, open_seg};
-use folo_nn::io::{CustomMetadata, FoloFile, Purpose};
-use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
+use folo_nn::io::CustomMetadata;
 use folo_vision::segment::{FoloSegmentModel, NUM_PROTOS, SegDetection, SegPredictConfig, SegReport, TASK};
 use folo_vision::{Detector, InputSize, NmsConfig};
 use serde_json::{Value, json};
 
 use super::heads::{self, HeadTask, Names, measured};
-use super::{Evaluation, FindTask, Measured, Task, draw};
+use super::{Evaluation, FindTask, Measured, Task, draw, task_model_methods};
 use crate::cli::TrainArgs;
 use crate::draw::{annotate, class_color};
 use crate::output::{CliError, Out};
@@ -21,26 +20,10 @@ pub(super) struct Segment;
 
 impl Task for Segment {
     const NAME: &'static str = TASK;
-    type Model = FoloSegmentModel;
-
-    fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<Self::Model> {
-        FoloSegmentModel::from_file(file, purpose)
-    }
-
-    fn fuse(model: &mut Self::Model) -> folo_vision::Result<()> {
-        model.fuse()
-    }
+    task_model_methods!(FoloSegmentModel);
 
     fn evaluate(model: &Self::Model, on: &Evaluation<'_>) -> Result<Measured, CliError> {
         heads::evaluate::<Self>(model, on)
-    }
-
-    fn to_onnx(
-        model: &Self::Model,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 

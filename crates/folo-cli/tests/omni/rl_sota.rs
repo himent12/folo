@@ -4,7 +4,7 @@
 //! `--freeze-encoder-epochs`, `--aux-vision`, `--vae` latent training & resume), and `detect --no-anticipate`.
 
 use crate::common::{
-    self, Cli, OmniOptions, assert_match, events_of, first_event, save_tiny_omni, save_tiny_policy,
+    Cli, OmniOptions, assert_match, events_of, first_event, run_cmd_json, save_tiny_omni, save_tiny_policy,
     save_tiny_vae, tiny_omni, varr, vu, write_rgb,
 };
 use folo_data::ImageFormat;
@@ -121,43 +121,27 @@ fn omni_rl_train_path_alias_empty_flags_survive_zero_and_deferred_output_dir() {
     save_tiny_vae(&t.join("tiny_vae.folo"), 23, 1.0);
     let yaml = t.join("arena_ds/world.yaml");
     let yaml_before = std::fs::read(&yaml).unwrap();
-    t.usages(&[
-        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @nested/../tiny_omni.folo --iterations 1 --device cpu",
-        "omni rl-train --weights @tiny_omni.folo --vae @tiny_vae.folo --dataset @arena_ds --output @nested/../tiny_vae.folo --iterations 1 --device cpu",
-        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds/world.yaml --output @arena_ds/world.yaml --iterations 1 --device cpu",
-        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @arena_ds/world.yaml --iterations 1 --device cpu",
+    let rl = t.sub("omni rl-train --weights @tiny_omni.folo").suffix("--iterations 1 --device cpu");
+    rl.usages(&[
+        "--dataset @arena_ds --output @nested/../tiny_omni.folo",
+        "--vae @tiny_vae.folo --dataset @arena_ds --output @nested/../tiny_vae.folo",
+        "--dataset @arena_ds/world.yaml --output @arena_ds/world.yaml",
+        "--dataset @arena_ds --output @arena_ds/world.yaml",
     ]);
-    let (w, ds, out) = (t.join("tiny_omni.folo"), t.join("arena_ds"), t.join("out.folo"));
-    let ps = common::s;
     for flag in ["--vae", "--resume"] {
-        let a = [
-            "omni",
-            "rl-train",
-            "--weights",
-            ps(&w),
-            flag,
-            "",
-            "--dataset",
-            ps(&ds),
-            "--output",
-            ps(&out),
-            "--iterations",
-            "1",
-            "--device",
-            "cpu",
-            "--json",
-        ];
-        common::folo_err(&a, 2, "usage");
+        let (c, lines, err) =
+            run_cmd_json(rl.cmd("--dataset @arena_ds --output @out.folo", true).args([flag, ""]));
+        assert_eq!((c, lines.last().unwrap()["error"]["code"].as_str()), (2, Some("usage")), "{flag}: {err}");
     }
     if cfg!(windows) {
-        t.usages(&[
-            "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @TINY_OMNI.FOLO --iterations 1 --device cpu",
-            "omni rl-train --weights @tiny_omni.folo --vae @tiny_vae.folo --dataset @arena_ds --output @TINY_VAE.FOLO --iterations 1 --device cpu",
+        rl.usages(&[
+            "--dataset @arena_ds --output @TINY_OMNI.FOLO",
+            "--vae @tiny_vae.folo --dataset @arena_ds --output @TINY_VAE.FOLO",
         ]);
     }
     assert_eq!(std::fs::read(&yaml).unwrap(), yaml_before);
 
-    t.bad("omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @never_created_rl_out/policy.folo --objective neural-reward:1.0 --objective survive:0.0 --iterations 1 --device cpu");
+    rl.bad("--dataset @arena_ds --output @never_created_rl_out/policy.folo --objective neural-reward:1.0 --objective survive:0.0");
     assert!(!t.join("never_created_rl_out").exists());
 }
 

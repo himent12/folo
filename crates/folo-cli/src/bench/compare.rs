@@ -128,14 +128,14 @@ fn render_table(r: &BenchCompareResult) -> String {
         a.map50_delta,
         a.map75_delta,
         a.precision_delta,
-        a.recall_delta
+        a.recall_delta,
     );
     let _ = writeln!(
         s,
         "details   ECE delta {}  mean IoU delta {}  self-labeling recall {:+.3}",
         opt_signed(r.ece_delta, 3),
         opt_signed(r.mean_iou_delta, 3),
-        r.self_labeling_recall_delta
+        r.self_labeling_recall_delta,
     );
     if let Some(sp) = &r.speed {
         let speedup = sp.speedup.map_or_else(|| "-".into(), |x| format!("{x:.2}x"));
@@ -144,7 +144,7 @@ fn render_table(r: &BenchCompareResult) -> String {
             "speed     {} -> {} ms/img (delta {} ms/img, speedup {speedup})",
             opt_f(sp.baseline_ms_per_image, 2),
             opt_f(sp.candidate_ms_per_image, 2),
-            opt_signed(sp.delta_ms_per_image, 2)
+            opt_signed(sp.delta_ms_per_image, 2),
         );
     }
     let _ = writeln!(
@@ -160,7 +160,7 @@ fn render_table(r: &BenchCompareResult) -> String {
             ax.weight * 100.0,
             opt_f(ax.baseline, 3),
             opt_f(ax.candidate, 3),
-            opt_signed(ax.delta, 3)
+            opt_signed(ax.delta, 3),
         );
     }
     if !r.conditions.is_empty() {
@@ -431,22 +431,49 @@ mod tests {
             ci95,
             ms_per_image: Some(ms),
         };
+        let accuracy = BenchAccuracyDelta {
+            baseline_map50_95: 0.60,
+            candidate_map50_95: 0.72,
+            map50_95_delta: 0.12,
+            ci_overlap: false,
+            map50_delta: 0.10,
+            map75_delta: 0.11,
+            precision_delta: 0.05,
+            recall_delta: 0.08,
+        };
+        let speed = Some(BenchSpeedDelta {
+            baseline_ms_per_image: Some(10.0),
+            candidate_ms_per_image: Some(8.0),
+            delta_ms_per_image: Some(-2.0),
+            speedup: Some(1.25),
+            baseline_device: Some("gpu:0".into()),
+            candidate_device: Some("gpu:0".into()),
+        });
+        let sev = BenchSeverityDelta {
+            severity: 2,
+            baseline_map50_95: Some(0.48),
+            candidate_map50_95: Some(0.65),
+            map50_95_delta: Some(0.17),
+            baseline_retention: Some(0.80),
+            candidate_retention: Some(0.90),
+            retention_delta: Some(0.10),
+        };
+        let cond = |name: &str, match_kind, base, cand, delta, severities| BenchConditionDelta {
+            condition: name.into(),
+            weight: 1.0,
+            match_kind,
+            baseline_retention: base,
+            candidate_retention: cand,
+            retention_delta: delta,
+            severities,
+        };
         BenchCompareResult {
             benchmark_id: "bn_1".into(),
             benchmark_name: "Outdoor | Smoke".into(),
             baseline: side("be_1", "folo-n, v1", 70.0, 0.60, [0.55, 0.65], 10.0),
             candidate: side("be_2", "folo2-n \"v2\"", 76.5, 0.72, [0.68, 0.76], 8.0),
             score_delta: 6.5,
-            accuracy: BenchAccuracyDelta {
-                baseline_map50_95: 0.60,
-                candidate_map50_95: 0.72,
-                map50_95_delta: 0.12,
-                ci_overlap: false,
-                map50_delta: 0.10,
-                map75_delta: 0.11,
-                precision_delta: 0.05,
-                recall_delta: 0.08,
-            },
+            accuracy,
             axes: vec![BenchAxisDelta {
                 axis: BenchAxis::Accuracy,
                 weight: 0.35,
@@ -457,41 +484,10 @@ mod tests {
             ece_delta: Some(-0.02),
             mean_iou_delta: Some(0.03),
             self_labeling_recall_delta: 0.09,
-            speed: Some(BenchSpeedDelta {
-                baseline_ms_per_image: Some(10.0),
-                candidate_ms_per_image: Some(8.0),
-                delta_ms_per_image: Some(-2.0),
-                speedup: Some(1.25),
-                baseline_device: Some("gpu:0".into()),
-                candidate_device: Some("gpu:0".into()),
-            }),
+            speed,
             conditions: vec![
-                BenchConditionDelta {
-                    condition: "haze".into(),
-                    weight: 1.0,
-                    match_kind: BenchConditionMatch::Shared,
-                    baseline_retention: Some(0.80),
-                    candidate_retention: Some(0.90),
-                    retention_delta: Some(0.10),
-                    severities: vec![BenchSeverityDelta {
-                        severity: 2,
-                        baseline_map50_95: Some(0.48),
-                        candidate_map50_95: Some(0.65),
-                        map50_95_delta: Some(0.17),
-                        baseline_retention: Some(0.80),
-                        candidate_retention: Some(0.90),
-                        retention_delta: Some(0.10),
-                    }],
-                },
-                BenchConditionDelta {
-                    condition: "rain".into(),
-                    weight: 1.0,
-                    match_kind: BenchConditionMatch::CandidateOnly,
-                    baseline_retention: None,
-                    candidate_retention: Some(0.75),
-                    retention_delta: None,
-                    severities: vec![],
-                },
+                cond("haze", BenchConditionMatch::Shared, Some(0.80), Some(0.90), Some(0.10), vec![sev]),
+                cond("rain", BenchConditionMatch::CandidateOnly, None, Some(0.75), None, vec![]),
             ],
             warnings: vec![
                 "1 stress condition(s) were run by only one entry and have no retention delta".into(),

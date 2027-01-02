@@ -144,15 +144,19 @@ fn envs(out: Out) -> Result<(), CliError> {
 
 // ---- stats -------------------------------------------------------------------------------------------------------
 
+/// Canonical storage format name (`"packed"` or `"frames"`).
+pub(super) fn storage_str(s: WorldStorage) -> &'static str {
+    match s {
+        WorldStorage::Packed => "packed",
+        WorldStorage::Frames => "frames",
+    }
+}
+
 fn stats(args: WorldStatsArgs, out: Out) -> Result<(), CliError> {
     let ds = open_world_dataset(&args.data)?;
     let st = compute_world_stats(&ds).map_err(|e| world_data_error(e, &args.data))?;
     let name = crate::engine::dataset_name(&args.data);
-    let m = &ds.manifest;
-    let storage = match m.storage {
-        WorldStorage::Packed => "packed",
-        WorldStorage::Frames => "frames",
-    };
+    let (m, storage) = (&ds.manifest, storage_str(ds.manifest.storage));
     out.record(&json!({
         "name": name, "path": json::path(&args.data), "root": json::path(&ds.root), "storage": storage,
         "codec": m.codec, "environment": m.environment, "resolution": m.resolution, "fps": m.fps,
@@ -337,28 +341,27 @@ pub(super) fn validate_bench_env_name(name: &str) -> Result<String, CliError> {
 }
 
 pub(super) fn parse_schedule(spec: &str) -> Result<TimeSchedule, CliError> {
-    let trimmed = spec.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let schedule = if lower == "uniform" {
-        TimeSchedule::Uniform
-    } else if lower == "cosine" {
-        TimeSchedule::Cosine
-    } else if let Some(rest) = lower.strip_prefix("shifted:") {
-        let shift: f32 = rest.trim().parse().map_err(|_| {
-            invalid_config(format!("--schedule `{spec}` has invalid shift `{rest}`"))
-                .hint("expected `uniform`, `cosine`, or `shifted:<S>` with finite S > 0 (e.g. `shifted:3.0`)")
-        })?;
-        let sched = TimeSchedule::Shifted(shift);
-        sched.validate().map_err(|_| {
-            invalid_config(format!("--schedule `{spec}` requires a finite shift > 0, got {shift}"))
-                .hint("pass a positive finite shift such as `--schedule shifted:3.0`")
-        })?;
-        sched
-    } else {
-        return Err(invalid_config(format!("unknown --schedule `{spec}`"))
-            .hint("expected `uniform`, `cosine`, or `shifted:<S>` with finite S > 0 (e.g. `shifted:3.0`)"));
-    };
-    Ok(schedule)
+    const HINT: &str =
+        "expected `uniform`, `cosine`, or `shifted:<S>` with finite S > 0 (e.g. `shifted:3.0`)";
+    let lower = spec.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "uniform" => Ok(TimeSchedule::Uniform),
+        "cosine" => Ok(TimeSchedule::Cosine),
+        _ => {
+            let Some(rest) = lower.strip_prefix("shifted:") else {
+                return Err(invalid_config(format!("unknown --schedule `{spec}`")).hint(HINT));
+            };
+            let shift: f32 = rest.trim().parse().map_err(|_| {
+                invalid_config(format!("--schedule `{spec}` has invalid shift `{rest}`")).hint(HINT)
+            })?;
+            let sched = TimeSchedule::Shifted(shift);
+            sched.validate().map_err(|_| {
+                invalid_config(format!("--schedule `{spec}` requires a finite shift > 0, got {shift}"))
+                    .hint("pass a positive finite shift such as `--schedule shifted:3.0`")
+            })?;
+            Ok(sched)
+        }
+    }
 }
 
 pub(super) fn format_schedule(schedule: TimeSchedule) -> String {
@@ -497,19 +500,18 @@ pub(crate) fn check_bound_f64(
     Ok(())
 }
 
-pub(crate) fn check_unit_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
-    let Some(v) = v.into() else { return Ok(()) };
-    invalid_if!(!bounds::UNIT_INTERVAL.contains_f64(f64::from(v)), "{flag} must be finite in 0..=1, got {v}");
+fn check_bound_f32(flag: &str, v: Option<f32>, b: NumericBounds, desc: &str) -> Result<(), CliError> {
+    let Some(v) = v else { return Ok(()) };
+    invalid_if!(!b.contains_f64(f64::from(v)), "{flag} must be finite {desc}, got {v}");
     Ok(())
 }
 
+pub(crate) fn check_unit_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
+    check_bound_f32(flag, v.into(), bounds::UNIT_INTERVAL, "in 0..=1")
+}
+
 pub(crate) fn check_non_neg_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
-    let Some(v) = v.into() else { return Ok(()) };
-    invalid_if!(
-        !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v)),
-        "{flag} must be finite and >= 0, got {v}"
-    );
-    Ok(())
+    check_bound_f32(flag, v.into(), bounds::NON_NEGATIVE_FLOAT, "and >= 0")
 }
 
 pub(crate) fn probe_env_action_space(
@@ -841,18 +843,12 @@ mod tests {
         assert_eq!(ALL_ENV_NAMES.len(), 10);
         for &id in &ALL_ENV_NAMES {
             let (name, desc) = env_meta(id);
-            assert_ne!(name, "World", "missing display name for built-in env `{id}`");
-            assert_ne!(
-                desc, "Built-in deterministic world environment.",
-                "missing description for built-in env `{id}`"
-            );
+            assert!(name != "World" && desc != "Built-in deterministic world environment.", "{id}");
             assert_eq!(validate_env_name(id).unwrap(), id);
             assert_eq!(validate_env_name(&id.to_ascii_uppercase()).unwrap(), id);
         }
-
         let err = validate_env_name("does-not-exist").unwrap_err();
-        assert_eq!(err.code, "world_env_not_found");
-        assert_eq!(err.exit, ExitCode::NotFound);
+        assert_eq!((err.exit, err.code.as_str()), (ExitCode::NotFound, "world_env_not_found"));
     }
 
     #[test]
@@ -862,29 +858,30 @@ mod tests {
         }
         for id in ["pong", "snake", "fps3d", "racer3d"] {
             let err = validate_bench_env_name(id).unwrap_err();
-            assert_eq!(err.code, "invalid_config", "expected invalid_config for non-bench env `{id}`");
-            assert_eq!(err.exit, ExitCode::Usage);
+            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{id}");
         }
         let err = validate_bench_env_name("bogus").unwrap_err();
-        assert_eq!(err.code, "world_env_not_found");
-        assert_eq!(err.exit, ExitCode::NotFound);
+        assert_eq!((err.exit, err.code.as_str()), (ExitCode::NotFound, "world_env_not_found"));
     }
 
     #[test]
     fn parse_and_format_schedule_handles_valid_and_invalid_specs() {
-        assert_eq!(parse_schedule("uniform").unwrap(), TimeSchedule::Uniform);
-        assert_eq!(parse_schedule("  COSINE ").unwrap(), TimeSchedule::Cosine);
-        assert_eq!(parse_schedule("shifted:3.0").unwrap(), TimeSchedule::Shifted(3.0));
-        assert_eq!(parse_schedule("Shifted: 0.5").unwrap(), TimeSchedule::Shifted(0.5));
-
-        assert_eq!(format_schedule(TimeSchedule::Uniform), "uniform");
-        assert_eq!(format_schedule(TimeSchedule::Cosine), "cosine");
-        assert_eq!(format_schedule(TimeSchedule::Shifted(2.5)), "shifted:2.5");
-        assert_eq!(
-            parse_schedule(&format_schedule(TimeSchedule::Shifted(2.5))).unwrap(),
-            TimeSchedule::Shifted(2.5)
-        );
-
+        for (spec, want) in [
+            ("uniform", TimeSchedule::Uniform),
+            ("  COSINE ", TimeSchedule::Cosine),
+            ("shifted:3.0", TimeSchedule::Shifted(3.0)),
+            ("Shifted: 0.5", TimeSchedule::Shifted(0.5)),
+        ] {
+            assert_eq!(parse_schedule(spec).unwrap(), want);
+        }
+        for (sched, want) in [
+            (TimeSchedule::Uniform, "uniform"),
+            (TimeSchedule::Cosine, "cosine"),
+            (TimeSchedule::Shifted(2.5), "shifted:2.5"),
+        ] {
+            assert_eq!(format_schedule(sched), want);
+            assert_eq!(parse_schedule(want).unwrap(), sched);
+        }
         for bad in [
             "",
             "shifted",
@@ -896,8 +893,7 @@ mod tests {
             "logit-normal",
         ] {
             let err = parse_schedule(bad).unwrap_err();
-            assert_eq!(err.code, "invalid_config", "expected invalid_config for `{bad}`");
-            assert_eq!(err.exit, ExitCode::Usage);
+            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{bad}");
         }
     }
 }

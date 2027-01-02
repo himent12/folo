@@ -12,8 +12,7 @@ use folo_data::dataset::obb::{
     unletterbox,
 };
 use folo_data::{AugmentConfig, Image};
-use folo_nn::io::{FoloFile, ModelConfig, Purpose, is_class_output};
-use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
+use folo_nn::io::{ModelConfig, is_class_output};
 use folo_vision::obb::{
     FoloObbModel, ObbDetection, ObbLossConfig, ObbNmsConfig, ObbReport, ObbTrainConfig, ObbTrainer,
     evaluate_obb,
@@ -26,7 +25,7 @@ use super::fit::{self, Settings};
 use super::run::{Epoch, Epochs, LogLines, save_weights};
 use super::setup::{self, Start, scratch_config};
 use super::visible::visible;
-use super::{Evaluation, FindTask, Labels, Measured, Task, check_flags, draw, run};
+use super::{Evaluation, FindTask, Labels, Measured, Task, check_flags, draw, run, task_model_methods};
 use crate::cli::TrainArgs;
 use crate::draw::class_color;
 use crate::engine::{engine_error, open_path};
@@ -40,15 +39,7 @@ pub(super) struct Obb;
 
 impl Task for Obb {
     const NAME: &'static str = "obb";
-    type Model = FoloObbModel;
-
-    fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<FoloObbModel> {
-        Ok(FoloObbModel::from_file(file, purpose)?)
-    }
-
-    fn fuse(model: &mut FoloObbModel) -> folo_vision::Result<()> {
-        Ok(model.fuse()?)
-    }
+    task_model_methods!(FoloObbModel);
 
     fn evaluate(model: &FoloObbModel, on: &Evaluation<'_>) -> Result<Measured, CliError> {
         let LoadedObbDataset { train, val, test, classes, report, .. } = open(on.data)?;
@@ -60,14 +51,6 @@ impl Task for Obb {
         let mut measured = measured(&report);
         measured.warnings.extend(setup::other_classes(&classes, model.classes()));
         Ok(measured)
-    }
-
-    fn to_onnx(
-        model: &FoloObbModel,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 
@@ -333,7 +316,7 @@ mod tests {
     use folo_nn::Module;
     use folo_vision::model::HeadMode;
 
-    use super::super::tests::{Files, TURNED, names, weights};
+    use super::super::tests::{Files, TURNED, assert_seed_matches_set, names, transfer_counts};
     use super::*;
 
     fn found(class: u32, [cx, cy, w, h, angle]: [f32; 5]) -> ObbDetection {
@@ -370,9 +353,8 @@ mod tests {
         let args = f.train_args(&format!("--task obb --data @none {flags}"));
         let (settings, start) = (settings(&args).unwrap(), Start::of::<Obb>(&args).unwrap());
         let (model, log) = build(start, &args, &settings, &names(&TURNED)).unwrap();
-        let numbers = log.first().map_or(String::new(), |(_, line)| line.clone());
-        let mut numbers = numbers.split(' ').filter_map(|word| word.parse().ok());
-        (model, numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+        let (loaded, total) = transfer_counts(&log);
+        (model, loaded, total)
     }
 
     #[test]
@@ -390,10 +372,7 @@ mod tests {
 
     #[test]
     fn set_seed_also_gives_the_fresh_weights() {
-        let f = Files::new("task-obb-seed");
-        let [flag, set, other] = ["--seed 3", "--set seed=3", ""].map(|flags| weights(&start(&f, flags).0));
-        assert!(flag == set, "--set seed is --seed");
-        assert!(flag != other);
+        assert_seed_matches_set("task-obb-seed", |f, flags| start(f, flags).0);
     }
 
     #[test]

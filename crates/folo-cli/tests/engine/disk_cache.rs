@@ -9,9 +9,8 @@ fn train_keeps_its_images_for_the_next_run() {
     let dir = TestDir::new("cli-engine-disk-cache");
     let (data, cache) = (dir.join("shapes"), dir.join("cache"));
     write_synth_yolo(&data, 9, 96, &["circle", "square"], 5, 3.0 / 9.0);
-    let images = data.join("images/train");
     let hour_ago = SystemTime::now() - Duration::from_secs(3600);
-    for file in std::fs::read_dir(&images).unwrap() {
+    for file in std::fs::read_dir(data.join("images/train")).unwrap() {
         // The cache does not store files that have just changed.
         std::fs::File::options()
             .write(true)
@@ -21,14 +20,11 @@ fn train_keeps_its_images_for_the_next_run() {
             .unwrap();
     }
     let train = |name: &str, flags: &str, no_cache: &str| {
-        let project = dir.join("runs");
-        let fixed = ["train", "--data", s(&data), "--project", s(&project), "--name", name, "--json"];
-        let mut cmd = folo_cmd();
-        cmd.args(argv(&fixed, "--imgsz 64 --batch 3 --epochs 1 --workers 2 --device cpu"))
-            .args(argv(&[], flags))
+        Cli::at(dir.path())
+            .cpu()
             .env("FOLO_NO_CACHE", no_cache)
-            .env("FOLO_CACHE_DIR", &cache);
-        run_cmd_json(&mut cmd)
+            .env("FOLO_CACHE_DIR", s(&cache))
+            .run(&format!("train --data @shapes --project @runs --name {name} --imgsz 64 --batch 3 --epochs 1 --workers 2 {flags}"))
     };
     let losses = |lines: &[Value]| {
         let epoch = common::first_event(lines, "epoch");

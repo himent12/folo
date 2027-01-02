@@ -247,6 +247,17 @@ struct TrainRunOutcome {
     stopped: bool,
 }
 
+fn open_non_empty_vision(path: &Path, prefix: &str) -> Result<folo_data::LoadedDataset, CliError> {
+    let (loaded, _name) = crate::engine::open_dataset(&path.to_string_lossy(), Format::Auto)?;
+    if loaded.train.is_empty() {
+        return Err(rt_err(
+            "invalid_dataset",
+            format!("{prefix}{} has no training images", json::path(path)),
+        ));
+    }
+    Ok(loaded)
+}
+
 fn build_world_trainer(
     args: &OmniTrainArgs,
     mode: OmniTrainMode,
@@ -255,32 +266,22 @@ fn build_world_trainer(
 ) -> Result<(OmniTrainer, Option<TransferReport>), CliError> {
     let loaded =
         open_training_dataset(&args.dataset, "generate a box-annotated dataset with `folo omni synth`")?;
-    let aux_train_ds: Option<Arc<dyn Dataset>> = match &args.aux_vision {
-        Some(aux_path) => {
-            let aux_str = aux_path.to_string_lossy();
-            let (aux_loaded, _name) = crate::engine::open_dataset(&aux_str, Format::Auto)?;
-            if aux_loaded.train.is_empty() {
-                return Err(rt_err(
-                    "invalid_dataset",
-                    format!("--aux-vision {} has no training images", json::path(aux_path)),
-                ));
-            }
+    let aux_train_ds: Option<Arc<dyn Dataset>> = args
+        .aux_vision
+        .as_deref()
+        .map(|aux_path| -> Result<Arc<dyn Dataset>, CliError> {
+            let aux_loaded = open_non_empty_vision(aux_path, "--aux-vision ")?;
             if aux_loaded.train.class_names().is_empty() {
                 return Err(rt_err(
                     "invalid_dataset",
                     format!("--aux-vision {} has zero classes", json::path(aux_path)),
                 ));
             }
-            Some(Arc::new(aux_loaded.train))
-        }
-        None => None,
-    };
+            Ok(Arc::new(aux_loaded.train))
+        })
+        .transpose()?;
     let val_ds: Option<Arc<dyn WorldDataset>> =
-        if args.no_val || args.steps.is_some() || loaded.val.is_empty() {
-            None
-        } else {
-            Some(Arc::new(loaded.val))
-        };
+        (!args.no_val && args.steps.is_none() && !loaded.val.is_empty()).then(|| Arc::new(loaded.val) as _);
     let train_ds: Arc<dyn WorldDataset> = Arc::new(loaded.train);
     let vae = args.vae.as_deref().map(|path| load_world_vae_model(path, device).map(|v| v.0)).transpose()?;
 
@@ -403,19 +404,9 @@ fn build_vision_trainer(
     resume_info: Option<ResumeCheckpointInfo>,
     device: Device,
 ) -> Result<(OmniTrainer, Option<TransferReport>), CliError> {
-    let ds_str = args.dataset.to_string_lossy();
-    let (loaded, _name) = crate::engine::open_dataset(&ds_str, Format::Auto)?;
-    if loaded.train.is_empty() {
-        return Err(rt_err(
-            "invalid_dataset",
-            format!("{} has no training images", json::path(&args.dataset)),
-        ));
-    }
-    let val_ds: Option<Arc<dyn Dataset>> = if args.no_val || args.steps.is_some() || loaded.val.is_empty() {
-        None
-    } else {
-        Some(Arc::new(loaded.val))
-    };
+    let loaded = open_non_empty_vision(&args.dataset, "")?;
+    let val_ds: Option<Arc<dyn Dataset>> =
+        (!args.no_val && args.steps.is_none() && !loaded.val.is_empty()).then(|| Arc::new(loaded.val) as _);
     let train_ds: Arc<dyn Dataset> = Arc::new(loaded.train);
 
     if let Some(info) = resume_info {
@@ -541,7 +532,16 @@ fn run_step_budget(
 ) -> Result<TrainRunOutcome, CliError> {
     let use_ema = trainer.config().use_ema;
     let mut on_step = |step_in_run: u64, total_step: u64, applied: bool, loss: &OmniLossValues| {
-        emit_step(step_in_run, max_steps, total_step, !applied, loss, out);
+        let skipped = !applied;
+        out.record(&json!({
+            "event": "step", "step": step_in_run, "target_steps": max_steps,
+            "total_step": total_step, "skipped": skipped, "loss": loss,
+        }));
+        let skip_tag = if skipped { " [skipped]" } else { "" };
+        out.human(format!(
+            "  step {:>4}/{max_steps}  loss={:.4} (flow={:.4} det={:.4} fdet={:.4}){skip_tag}",
+            step_in_run, loss.total, loss.flow, loss.det, loss.future_det,
+        ));
     };
     let outcome = trainer
         .run_steps(max_steps, Some(stop.as_ref()), Some(&mut on_step))
@@ -555,9 +555,8 @@ fn run_step_budget(
         let wdir = dir.join("weights");
         std::fs::create_dir_all(&wdir)
             .map_err(|e| crate::bench::io_err(format!("cannot create {}: {e}", json::path(&wdir))))?;
-        let materialized = trainer.materialize_best_weights().map_err(|e| omni_error("omni train", e))?;
         let best_path = wdir.join("best.folo");
-        if materialized.is_none() {
+        if trainer.materialize_best_weights().map_err(|e| omni_error("omni train", e))?.is_none() {
             // Preserve a valid fallback best.folo from an earlier step-limited run without a scored best.
             let preserve_step_fallback = trainer.best_epoch().is_none()
                 && best_path.is_file()
@@ -586,23 +585,4 @@ fn run_step_budget(
         best_valid,
         stopped: outcome.stopped,
     })
-}
-
-fn emit_step(
-    step_in_run: u64,
-    target_steps: u64,
-    total_step: u64,
-    skipped: bool,
-    loss: &OmniLossValues,
-    out: Out,
-) {
-    out.record(&json!({
-        "event": "step", "step": step_in_run, "target_steps": target_steps,
-        "total_step": total_step, "skipped": skipped, "loss": loss,
-    }));
-    let skip_tag = if skipped { " [skipped]" } else { "" };
-    out.human(format!(
-        "  step {:>4}/{target_steps}  loss={:.4} (flow={:.4} det={:.4} fdet={:.4}){skip_tag}",
-        step_in_run, loss.total, loss.flow, loss.det, loss.future_det,
-    ));
 }

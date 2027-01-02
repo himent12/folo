@@ -494,50 +494,41 @@ mod tests {
 
     #[test]
     fn usage_cli_error_preserves_suggestions_and_scopes_help() {
-        let hint_of = |argv: &[&str]| {
-            let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let hint_of = |line: &str| {
+            let args: Vec<OsString> = line.split_whitespace().map(OsString::from).collect();
             let err = Cli::command().try_get_matches_from(&args).unwrap_err();
             usage_cli_error(&Cli::command(), &args, &err).hint.unwrap()
         };
-        for (argv, must, forbid) in [
+        for (line, must, forbid) in [
             (
-                &["folo", "train", "--batc", "2", "--json"][..],
+                "folo train --batc 2 --json",
                 &["`--batch`", "`folo train --help`", "`folo describe train --json`"][..],
                 &[][..],
             ),
             (
-                &["folo", "dataset", "stat", "--json"],
+                "folo dataset stat --json",
                 &["`stats`", "`folo dataset --help`", "`folo describe dataset --json`"],
                 &[],
             ),
-            (
-                &["folo", "train", "--data", "d", "--optimizer", "adam", "--json"],
-                &["`adamw`", "`folo train --help`"],
-                &[],
-            ),
-            (&["folo", "trani", "--json"], &["`train`", "`folo --help`"], &[]),
-            (&["folo", "--jso", "train", "--json"], &["`--json`", "`folo --help`"], &["folo train"]),
+            ("folo train --data d --optimizer adam --json", &["`adamw`", "`folo train --help`"], &[]),
+            ("folo trani --json", &["`train`", "`folo --help`"], &[]),
+            ("folo --jso train --json", &["`--json`", "`folo --help`"], &["folo train"]),
         ] {
-            let h = hint_of(argv);
-            for s in must {
-                assert!(h.contains(s), "{argv:?}: {h}");
-            }
-            for s in forbid {
-                assert!(!h.contains(s), "{argv:?}: {h}");
-            }
+            let h = hint_of(line);
+            assert!(
+                must.iter().all(|s| h.contains(s)) && forbid.iter().all(|s| !h.contains(s)),
+                "{line}: {h}"
+            );
         }
-        for (argv, exact) in [
+        for (line, exact) in [
             (
-                &["folo", "dataset", "stats", "--json"][..],
+                "folo dataset stats --json",
                 "run `folo dataset stats --help` or `folo describe dataset stats --json`",
             ),
-            (
-                &["folo", "--bogus", "dataset", "stats", "--json"],
-                "run `folo --help` or `folo describe --json`",
-            ),
-            (&["folo", "dataset", "--json"], "run `folo dataset --help` or `folo describe dataset --json`"),
+            ("folo --bogus dataset stats --json", "run `folo --help` or `folo describe --json`"),
+            ("folo dataset --json", "run `folo dataset --help` or `folo describe dataset --json`"),
         ] {
-            assert_eq!(hint_of(argv), exact, "{argv:?}");
+            assert_eq!(hint_of(line), exact, "{line}");
         }
     }
 
@@ -743,12 +734,14 @@ mod tests {
             let ty = a_scoped["type"].as_str().unwrap();
             assert!(matches!(ty, "integer" | "number"), "{cmd_path} {arg_id}: unexpected type {ty}");
             for bound in [b.min, b.max].into_iter().flatten() {
-                let ok = matches!(
-                    (ty, bound),
-                    ("integer", cli::bounds::BoundValue::Int(_))
-                        | ("number", cli::bounds::BoundValue::Float(_))
+                assert!(
+                    matches!(
+                        (ty, bound),
+                        ("integer", cli::bounds::BoundValue::Int(_))
+                            | ("number", cli::bounds::BoundValue::Float(_))
+                    ),
+                    "{cmd_path} {arg_id}: bound {bound:?} does not match clap type {ty}"
                 );
-                assert!(ok, "{cmd_path} {arg_id}: bound {bound:?} does not match clap type {ty}");
             }
             assert!(ty != "number" || b.multiple_of.is_none(), "{cmd_path} {arg_id}: float arg multiple_of");
             let defaults: Vec<&str> = match &a_scoped["default"] {

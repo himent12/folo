@@ -9,15 +9,13 @@ use folo_data::dataset::depth::{
     DepthFiles, DepthMap, DepthUnits, LoadedDepth, encode_depth, open_depth_splits,
 };
 use folo_data::{Image, Split};
-use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::InputSize;
 use folo_vision::depth::{
     Colormap, DepthEvalConfig, DepthRange, DepthReport, FoloDepthModel, TASK, colorize,
 };
-use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use serde_json::{Value, json};
 
-use super::{Evaluation, MapTask, Measured, Task, Train, setup};
+use super::{Evaluation, MapTask, Measured, Task, Train, setup, task_model_methods};
 use crate::bench::{rt_err, usage_err};
 use crate::cli::{PredictArgs, bounds};
 use crate::engine::{engine_error, open_path};
@@ -31,15 +29,7 @@ impl Task for Depth {
     const FLAGS: &'static [&'static str] = &["depth_scale", "median_scaling", "save_maps"];
     const TRAIN_FLAGS: &'static [&'static str] = &["min_depth", "max_depth", "depth_scale"];
     const DECODES: bool = false;
-    type Model = FoloDepthModel;
-
-    fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<FoloDepthModel> {
-        FoloDepthModel::from_file(file, purpose)
-    }
-
-    fn fuse(model: &mut FoloDepthModel) -> folo_vision::Result<()> {
-        model.fuse()
-    }
+    task_model_methods!(FoloDepthModel);
 
     fn evaluate(model: &FoloDepthModel, on: &Evaluation<'_>) -> Result<Measured, CliError> {
         let data = open("val", on.data, on.depth_scale, &[on.split.into()])?;
@@ -65,14 +55,6 @@ impl Task for Depth {
         all.warnings.splice(..0, data.report.left_out_warning().into_iter().chain(normalized));
         all.metrics["skipped_images"] = json!(data.report.left_out() + report.unreadable.len());
         Ok(all)
-    }
-
-    fn to_onnx(
-        model: &FoloDepthModel,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 

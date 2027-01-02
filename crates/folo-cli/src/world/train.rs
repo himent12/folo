@@ -103,21 +103,17 @@ pub(super) fn train(mut args: WorldTrainArgs, out: Out) -> Result<(), CliError> 
     let val_ds: Option<Arc<dyn WorldDataset>> = if args.no_val {
         None
     } else if let Some(ref val_path) = args.val {
-        let val_loaded = open_world_dataset(val_path)?;
-        if !val_loaded.val.is_empty() {
-            Some(Arc::new(val_loaded.val))
-        } else if !val_loaded.train.is_empty() {
-            Some(Arc::new(val_loaded.train))
-        } else {
+        let vl = open_world_dataset(val_path)?;
+        let pick = if !vl.val.is_empty() { vl.val } else { vl.train };
+        if pick.is_empty() {
             return Err(rt_err(
                 "invalid_dataset",
                 format!("validation dataset {} has no episodes", json::path(val_path)),
             ));
         }
-    } else if !train_loaded.val.is_empty() {
-        Some(Arc::new(train_loaded.val))
+        Some(Arc::new(pick))
     } else {
-        None
+        (!train_loaded.val.is_empty()).then(|| Arc::new(train_loaded.val) as Arc<dyn WorldDataset>)
     };
     let train_ds: Arc<dyn WorldDataset> = Arc::new(train_loaded.train);
 
@@ -202,24 +198,15 @@ pub(super) fn train(mut args: WorldTrainArgs, out: Out) -> Result<(), CliError> 
     } else {
         String::new()
     };
-    let mem_tag = if cfg.model.memory_channels > 0 {
-        format!(", mem={}ch, bptt={}", cfg.model.memory_channels, cfg.bptt_steps)
-    } else if cfg.bptt_steps > 1 {
-        format!(", bptt={}", cfg.bptt_steps)
-    } else {
-        String::new()
+    let mem_tag = match (cfg.model.memory_channels, cfg.bptt_steps) {
+        (m, b) if m > 0 => format!(", mem={m}ch, bptt={b}"),
+        (_, b) if b > 1 => format!(", bptt={b}"),
+        _ => String::new(),
     };
     out.human(format!(
         "training {} ({}x{}, ctx={}{mode_tag}{mem_tag}, device={}, epochs={}, batch={}, grad_accum={}, lr={})",
-        cfg.model.scale.as_str(),
-        cfg.model.image_size[0],
-        cfg.model.image_size[1],
-        cfg.model.context_len,
-        device_label(device),
-        cfg.epochs,
-        cfg.batch_size,
-        cfg.grad_accum_steps,
-        cfg.lr0,
+        cfg.model.scale.as_str(), cfg.model.image_size[0], cfg.model.image_size[1], cfg.model.context_len,
+        device_label(device), cfg.epochs, cfg.batch_size, cfg.grad_accum_steps, cfg.lr0,
     ));
     if let Some(ref dir) = args.out {
         out.human(format!("run dir: {}", json::path(dir)));
@@ -531,90 +518,62 @@ mod tests {
     #[test]
     fn world_sota_cli_defaults_match_folo_world_configs() {
         let train = parse_world_train(&[]);
-        let train_def = WorldTrainConfig::default();
-        let flow_def = FlowObjectiveConfig::default();
-        let sample_def = SampleConfig::default();
+        let (td, fd, sd) =
+            (WorldTrainConfig::default(), FlowObjectiveConfig::default(), SampleConfig::default());
 
         assert_eq!(
+            (train.self_forcing_steps, train.self_forcing_ramp_epochs, train.context_noise),
+            (td.self_forcing_steps, td.self_forcing_ramp_epochs, td.context_noise_std)
+        );
+        assert_eq!(
+            (train.shortcut_weight, train.shortcut_dt, train.shortcut_fraction, train.context_noise_prob),
             (
-                train.self_forcing_steps,
-                train.self_forcing_ramp_epochs,
-                train.shortcut_weight,
-                train.shortcut_dt,
-                train.shortcut_fraction,
-                train.context_noise,
-                train.context_noise_prob,
-                train.schedule.as_str(),
-                train.cfg,
-                train.cfg_rescale,
-            ),
-            (
-                train_def.self_forcing_steps,
-                train_def.self_forcing_ramp_epochs,
-                flow_def.shortcut_consistency_weight,
-                flow_def.shortcut_dt,
-                flow_def.shortcut_batch_fraction,
-                train_def.context_noise_std,
-                flow_def.context_noise_prob,
-                "uniform",
-                sample_def.cfg_scale,
-                sample_def.cfg_rescale,
+                fd.shortcut_consistency_weight,
+                fd.shortcut_dt,
+                fd.shortcut_batch_fraction,
+                fd.context_noise_prob
             )
+        );
+        assert_eq!(
+            (train.schedule.as_str(), train.cfg, train.cfg_rescale),
+            ("uniform", sd.cfg_scale, sd.cfg_rescale)
         );
         validate_train_args(&train).expect("default train args are valid");
 
-        let Command::World(WorldArgs { command: WorldCommand::Eval(ev) }) =
-            Cli::try_parse_from(["folo", "world", "eval", "--model", "m.folo", "--env", "arena"])
-                .unwrap()
-                .command
-        else {
-            panic!("expected eval");
+        let parse_w = |sub: &str| {
+            let argv = ["folo", "world", sub, "--model", "m.folo", "--env", "arena"];
+            let Command::World(WorldArgs { command }) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!()
+            };
+            command
         };
+        let WorldCommand::Eval(ev) = parse_w("eval") else { panic!("expected eval") };
         assert_eq!(
             (ev.eval_batch_size, ev.schedule.as_str(), ev.cfg_rescale),
-            (WorldEvalConfig::default().eval_batch_size, "uniform", sample_def.cfg_rescale)
+            (WorldEvalConfig::default().eval_batch_size, "uniform", sd.cfg_rescale)
         );
-        let Command::World(WorldArgs { command: WorldCommand::Rollout(ro) }) =
-            Cli::try_parse_from(["folo", "world", "rollout", "--model", "m.folo", "--env", "arena"])
-                .unwrap()
-                .command
-        else {
-            panic!("expected rollout");
-        };
-        assert_eq!((ro.schedule.as_str(), ro.cfg_rescale), ("uniform", sample_def.cfg_rescale));
+        let WorldCommand::Rollout(ro) = parse_w("rollout") else { panic!("expected rollout") };
+        assert_eq!((ro.schedule.as_str(), ro.cfg_rescale), ("uniform", sd.cfg_rescale));
     }
 
     #[test]
     fn world_train_parses_aliases_and_rejects_invalid_sota_bounds() {
-        let a = parse_world_train(
-            "--self-forcing-steps 3 --self-forcing-warmup-epochs 4 --shortcut-weight 0.25 \
-             --shortcut-dt 0.5 --shortcut-fraction 0.5 --context-noise-std 0.1 \
-             --context-noise-prob 0.4 --schedule shifted:2.0 --cfg 1.5 --cfg-rescale 0.7"
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .as_slice(),
-        );
+        let flags = "--self-forcing-steps 3 --self-forcing-warmup-epochs 4 --shortcut-weight 0.25 \
+                     --shortcut-dt 0.5 --shortcut-fraction 0.5 --context-noise-std 0.1 \
+                     --context-noise-prob 0.4 --schedule shifted:2.0 --cfg 1.5 --cfg-rescale 0.7";
+        let a = parse_world_train(&flags.split_whitespace().collect::<Vec<_>>());
+        assert_eq!((a.self_forcing_steps, a.self_forcing_ramp_epochs, a.shortcut_weight), (3, 4, 0.25));
         assert_eq!(
-            (
-                a.self_forcing_steps,
-                a.self_forcing_ramp_epochs,
-                a.shortcut_weight,
-                a.shortcut_dt,
-                a.shortcut_fraction,
-                a.context_noise,
-                a.context_noise_prob,
-                a.schedule.as_str(),
-                a.cfg,
-                a.cfg_rescale
-            ),
-            (3, 4, 0.25, 0.5, 0.5, 0.1, 0.4, "shifted:2.0", 1.5, 0.7)
+            (a.shortcut_dt, a.shortcut_fraction, a.context_noise, a.context_noise_prob),
+            (0.5, 0.5, 0.1, 0.4)
         );
+        assert_eq!((a.schedule.as_str(), a.cfg, a.cfg_rescale), ("shifted:2.0", 1.5, 0.7));
         validate_train_args(&a).expect("valid SOTA flags pass");
         let both = parse_world_train(&["--schedule", "bogus", "--cfg-rescale", "2"]);
         let err = validate_train_args(&both).unwrap_err();
         assert!(err.message.contains("--schedule"), "{}", err.message);
 
-        for case in [
+        let bads = [
             "--self-forcing-steps 0",
             "--shortcut-weight=-0.1",
             "--shortcut-dt 0.0",
@@ -628,7 +587,8 @@ mod tests {
             "--cfg=-0.1",
             "--cfg-rescale 1.2",
             "--cfg-rescale=-0.1",
-        ] {
+        ];
+        for case in bads {
             let extra: Vec<&str> = case.split_whitespace().collect();
             let err = validate_train_args(&parse_world_train(&extra))
                 .expect_err(&format!("expected error for {extra:?}"));

@@ -46,18 +46,17 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
         "in 0..=16",
     )?;
     if args.adaptive_crops == 0 {
-        for (present, flag) in [
+        let companion = [
             (args.crop_size.is_some(), "--crop-size"),
             (args.crop_model.is_some(), "--crop-model"),
             (args.crop_vae.is_some(), "--crop-vae"),
             (args.crop_classes.is_some(), "--crop-classes"),
             (args.crop_conf.is_some(), "--crop-conf"),
             (args.crop_track_crops.is_some(), "--crop-track-crops"),
-        ] {
-            if present {
-                return Err(invalid_config(format!("{flag} requires --adaptive-crops >= 1"))
-                    .hint("pass `--adaptive-crops <K>` with K in 1..=16 to enable adaptive crops"));
-            }
+        ];
+        if let Some((_, flag)) = companion.into_iter().find(|(p, _)| *p) {
+            return Err(invalid_config(format!("{flag} requires --adaptive-crops >= 1"))
+                .hint("pass `--adaptive-crops <K>` with K in 1..=16 to enable adaptive crops"));
         }
         return Ok(());
     }
@@ -191,37 +190,27 @@ pub(super) fn resolve_crop_class_remap(
     primary: &OmniWeightsMeta,
     crop: &OmniWeightsMeta,
 ) -> Result<Option<Vec<Option<u32>>>, CliError> {
-    let p_nc = primary.model.num_classes;
-    let c_nc = crop.model.num_classes;
-    let p_names = &primary.model.class_names;
-    let c_names = &crop.model.class_names;
-
-    invalid_if!(
-        !c_names.is_empty() && c_names.len() != c_nc,
-        "--crop-model metadata has {} class_names but num_classes={c_nc}",
-        c_names.len()
-    );
-    invalid_if!(
-        !p_names.is_empty() && p_names.len() != p_nc,
-        "primary model metadata has {} class_names but num_classes={p_nc}",
-        p_names.len()
-    );
-
-    let distinct_non_empty = |xs: &[String], expected: usize| {
-        xs.len() == expected && xs.iter().all(|s| !s.trim().is_empty()) && {
-            let uniq: BTreeSet<&str> = xs.iter().map(String::as_str).collect();
-            uniq.len() == xs.len()
-        }
+    let (p_nc, c_nc) = (primary.model.num_classes, crop.model.num_classes);
+    let (p_names, c_names) = (&primary.model.class_names, &crop.model.class_names);
+    let check_len = |label: &str, xs: &[String], nc: usize| -> Result<(), CliError> {
+        invalid_if!(
+            !xs.is_empty() && xs.len() != nc,
+            "{label} metadata has {} class_names but num_classes={nc}",
+            xs.len()
+        );
+        Ok(())
     };
-
-    invalid_if!(
-        !distinct_non_empty(p_names, p_nc),
-        "primary model must declare {p_nc} unique, non-blank class_names to pair with --crop-model (found {p_names:?})"
-    );
-    invalid_if!(
-        !distinct_non_empty(c_names, c_nc),
-        "--crop-model must declare {c_nc} unique, non-blank class_names for exact class alignment (found {c_names:?})"
-    );
+    let check_unique = |label: &str, xs: &[String], nc: usize, purpose: &str| -> Result<(), CliError> {
+        let ok = xs.len() == nc
+            && xs.iter().all(|s| !s.trim().is_empty())
+            && xs.iter().map(String::as_str).collect::<BTreeSet<_>>().len() == xs.len();
+        invalid_if!(!ok, "{label} must declare {nc} unique, non-blank class_names {purpose} (found {xs:?})");
+        Ok(())
+    };
+    check_len("--crop-model", c_names, c_nc)?;
+    check_len("primary model", p_names, p_nc)?;
+    check_unique("primary model", p_names, p_nc, "to pair with --crop-model")?;
+    check_unique("--crop-model", c_names, c_nc, "for exact class alignment")?;
 
     let mut remap = Vec::with_capacity(c_nc);
     for (ci, cname) in c_names.iter().enumerate() {
@@ -463,18 +452,14 @@ impl AdaptiveCropState {
 
         let (runner, prev_hints, crop_nms, iou_alpha) =
             (&mut self.runner, &self.prev_hints, &self.crop_nms, self.iou_alpha);
+        macro_rules! run_with {
+            ($m:expr) => {
+                runner.run_on_frame($m, orig_frame, full_frame_dets_orig, prev_hints, crop_nms, iou_alpha)
+            };
+        }
         let res = match self.crop_model.as_ref() {
-            Some(cm) => with_omni_model!(cm, |m| {
-                runner.run_on_frame(m, orig_frame, full_frame_dets_orig, prev_hints, crop_nms, iou_alpha)
-            }),
-            None => runner.run_on_frame(
-                primary_model,
-                orig_frame,
-                full_frame_dets_orig,
-                prev_hints,
-                crop_nms,
-                iou_alpha,
-            ),
+            Some(cm) => with_omni_model!(cm, |m| run_with!(m)),
+            None => run_with!(primary_model),
         };
         let mut out = res.map_err(|e| omni_error("omni detect", e))?;
         if let Some(ref mut tc) = self.post_tc {

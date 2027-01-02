@@ -293,10 +293,9 @@ pub(super) fn load_omni_policy(
 
 fn omni_file_error(path: &Path, e: OmniError, kind: &str, readable_kind: &str, hint: &str) -> CliError {
     match e {
-        OmniError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-            not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
-        }
-        OmniError::Nn(folo_nn::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+        OmniError::Io(io) | OmniError::Nn(folo_nn::Error::Io { source: io, .. })
+            if io.kind() == std::io::ErrorKind::NotFound =>
+        {
             not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
         }
         OmniError::Invalid(msg) => {

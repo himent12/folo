@@ -5,13 +5,11 @@ use std::path::Path;
 
 use folo_data::dataset::semseg::{ClassMask, LoadedSemSeg, SemSegDataset, open_semseg_splits};
 use folo_data::{Image, Split};
-use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::InputSize;
-use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::semseg::{FoloSemSegModel, SemSegReport, TASK};
 use serde_json::{Value, json};
 
-use super::{Evaluation, LISTED, MapTask, Measured, Task, draw, setup};
+use super::{Evaluation, LISTED, MapTask, Measured, Task, draw, setup, task_model_methods};
 use crate::bench::rt_err;
 use crate::cli::PredictArgs;
 use crate::engine::{engine_error, open_path};
@@ -23,15 +21,7 @@ pub(super) struct SemSeg;
 impl Task for SemSeg {
     const NAME: &'static str = TASK;
     const FLAGS: &'static [&'static str] = &["save_maps"];
-    type Model = FoloSemSegModel;
-
-    fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<FoloSemSegModel> {
-        FoloSemSegModel::from_file(file, purpose)
-    }
-
-    fn fuse(model: &mut FoloSemSegModel) -> folo_vision::Result<()> {
-        model.fuse()
-    }
+    task_model_methods!(FoloSemSegModel);
 
     fn evaluate(model: &FoloSemSegModel, on: &Evaluation<'_>) -> Result<Measured, CliError> {
         let data = open(on.data, on.split.into())?;
@@ -55,14 +45,6 @@ impl Task for SemSeg {
         all.warnings.splice(..0, data.report.left_out_warning());
         all.metrics["skipped_images"] = json!(data.report.left_out() + report.unreadable.len());
         Ok(all)
-    }
-
-    fn to_onnx(
-        model: &FoloSemSegModel,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 

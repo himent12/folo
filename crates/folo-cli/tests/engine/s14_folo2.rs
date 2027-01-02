@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 
 use super::common::{
-    Cli, argv, assert_match, described_arg, events_of, first_event, folo_cmd, read_folo_meta, run_cmd, s,
-    varr, vf, vmap_str, vs, vu, write_synth_yolo,
+    Cli, assert_match, described_arg, events_of, first_event, folo_cmd, read_folo_meta, run_cmd, varr, vf,
+    vmap_str, vs, vu, write_synth_yolo,
 };
 use super::{UNSTOPPED_EPOCHS, assert_no_f32_noise, first_file, train_until_stopped};
 
@@ -130,15 +130,17 @@ fn folo2_train_val_predict_export_and_resume_end_to_end() {
     t.usage("quantize --model @runs/v2-auto/weights/best.folo --data @shapes --output @v2-int8-bad.folo --images 2 --f32-policy none --f32-conv bogus.layer");
     assert!(!t.join("v2-int8-bad.folo").exists());
 
-    let long_run = project.join("v2-long");
-    let fl = format!(
-        "--device cpu --model folo2-n --imgsz 64 --batch 4 --epochs {UNSTOPPED_EPOCHS} --workers 1 --close-mosaic 1 --set backbone_layer_decay=0.75 --name v2-long"
+    let stopped = train_until_stopped(
+        &t,
+        &format!(
+            "--data @shapes --project @runs --model folo2-n --imgsz 64 --batch 4 --epochs {UNSTOPPED_EPOCHS} --workers 1 --close-mosaic 1 --set backbone_layer_decay=0.75 --name v2-long"
+        ),
+        "@runs/v2-long",
     );
-    let stopped = train_until_stopped(&argv(&["--data", s(&data), "--project", s(&project)], &fl), &long_run);
     let finished = vu(&stopped.last().unwrap()["epochs_completed"]);
     assert!(finished >= 1);
     t.bad("train --resume @runs/v2-long/weights/last.folo --model folo-n");
-    let last = long_run.join("weights/last.folo");
+    let last = project.join("v2-long/weights/last.folo");
     let groups = || {
         let meta = read_folo_meta(&last);
         let optim: serde_json::Value = serde_json::from_str(&meta["folo.optim"]).unwrap();
@@ -146,7 +148,11 @@ fn folo2_train_val_predict_export_and_resume_end_to_end() {
     };
     let before = groups();
     assert!(before.as_array().unwrap().iter().any(|g| g["name"] == "decay.backbone.4"));
-    let a = argv(&["--resume", s(&last)], "--model folo2-n --json-events epoch");
-    assert!(vu(&train_until_stopped(&a, &long_run).last().unwrap()["epochs_completed"]) > finished);
+    let resumed = train_until_stopped(
+        &t,
+        "--resume @runs/v2-long/weights/last.folo --model folo2-n --json-events epoch",
+        "@runs/v2-long",
+    );
+    assert!(vu(&resumed.last().unwrap()["epochs_completed"]) > finished);
     assert_eq!(groups(), before);
 }

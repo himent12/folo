@@ -49,3 +49,15 @@ fn save_world_pair(dir: &Path) {
         save_tiny_world(&dir.join(n), "arena", false, None, true, (i + 1) as u64);
     }
 }
+
+fn base_rank_table() -> folo_vision::LoadedRankTable {
+    folo_vision::LoadedRankTable::Base(Box::new(folo_vision::RankTable {
+        center: [0.0; 25],
+        gain: [1.0; 25],
+        bias: [0.0; 12],
+        output: [0.0; 12],
+        linear: [0.0; 25],
+        shift: 0.8,
+        input: [[0.0; 12]; 25],
+    }))
+}

@@ -6,11 +6,11 @@ mod dataset_curate;
 #[path = "dataset/split_voc.rs"]
 mod dataset_split_voc;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use common::{
-    Cli, DirLink, assert_contains_all, assert_match, folo, folo_cmd, run_cmd_json, s, try_file_symlink, varr,
-    vs, vu, write_files,
+    Cli, DirLink, assert_contains_all, assert_match, run_cmd_json, s, try_file_symlink, varr, vs, vu,
+    write_files,
 };
 use serde_json::{Value, json};
 
@@ -19,10 +19,6 @@ fn synth(t: &Cli, name: &str, flags: &str) -> PathBuf {
     assert_match(lines.last().unwrap(), json!({"event": "done", "images": 40}));
     assert_match(&lines[lines.len() - 2], json!({"event": "progress", "done": 40, "total": 40}));
     t.join(name)
-}
-
-fn ds_in(dir: &Path, args: &[&str]) -> (i32, Vec<Value>, String) {
-    run_cmd_json(folo_cmd().args(args).current_dir(dir))
 }
 
 #[test]
@@ -43,16 +39,16 @@ fn synth_then_stats_and_a_clean_check() {
     assert_eq!(varr(&st["class_counts"]).iter().map(vu).sum::<u64>(), vu(&st["boxes"]));
     assert_eq!(varr(&st["box_size_hist"]["edges"]).len(), 8);
 
-    let (code, stdout, _) = folo(&["dataset", "stats", s(&dir)]);
-    assert_eq!(code, 0);
+    let stdout = t.text("dataset stats @shapes");
     assert_contains_all(
         &stdout,
         &["box size", "boxes per image", "█", "id  class", " 0  circle", " 1  box", " 2  star"],
     );
 
-    let lines = t.lines("dataset check @shapes");
-    assert_eq!(lines.len(), 1);
-    assert_match(&lines[0], json!({"clean": true, "images": 40, "counts": {"error": 0}}));
+    assert_match(
+        &t.one("dataset check @shapes"),
+        json!({"clean": true, "images": 40, "counts": {"error": 0}}),
+    );
     t.exists("dataset synth @shapes --images 2");
 }
 
@@ -60,10 +56,9 @@ fn synth_then_stats_and_a_clean_check() {
 fn stats_disambiguates_long_truncated_class_names_in_human_output() {
     let t = Cli::new("cli-stats-long-names");
     let (a, b) = ("industrial_safety_helmet_yellow", "industrial_safety_helmet_white");
-    let dir = synth(&t, "long_names", &format!("--classes {a},{b}"));
+    synth(&t, "long_names", &format!("--classes {a},{b}"));
     assert_eq!(t.ok("dataset stats @long_names")["classes"], json!([a, b]));
-    let (code, out, err) = folo(&["dataset", "stats", s(&dir)]);
-    assert_eq!(code, 0, "{err}");
+    let out = t.text("dataset stats @long_names");
     assert!(out.contains(" 0  industrial_safety_helme…") && out.contains(" 1  industrial_safety_helme…"));
     assert!(!out.contains(a) && !out.contains(b));
 }
@@ -104,9 +99,8 @@ fn synth_into_the_current_folder_and_a_long_name() {
     let t = Cli::new("cli-synth-here");
     let here = t.join("here");
     std::fs::create_dir(&here).unwrap();
-    let (code, _, err) = ds_in(&here, &["dataset", "synth", ".", "--images", "4", "--imgsz", "32", "--json"]);
-    assert!(code == 0 && here.join("data.yaml").is_file(), "{err}");
-    assert!(!here.join(folo_data::unfinished::MARKER).exists());
+    Cli::at(&here).cwd(&here).ok("dataset synth . --images 4 --imgsz 32");
+    assert!(here.join("data.yaml").is_file() && !here.join(folo_data::unfinished::MARKER).exists());
     let long = "n".repeat(250);
     t.ok(&format!("dataset synth @{long} --images 4 --imgsz 32"));
     assert!(t.join(&long).join("data.yaml").is_file());
@@ -150,7 +144,7 @@ fn check_reports_each_issue_and_exits_1() {
 
     let (code, lines, _) = t.run("dataset check @broken");
     assert!(code == 1 && varr(&lines[0]["issues"]).iter().all(|i| i.get("fix").is_none()));
-    let (code, out, stderr) = folo(&["dataset", "check", s(&dir), "--fix-dry-run"]);
+    let (code, out, stderr) = t.run_raw("dataset check @broken --fix-dry-run");
     assert!(code == 1 && out.contains("labels/train/000001.txt:2") && out.contains("would delete line 2"));
     assert!(stderr.contains("error(s)"));
 }
@@ -189,18 +183,18 @@ fn check_min_severity_filters_human_and_json_with_per_severity_counts() {
     let summary = format!("{errs} error(s), {warns} warning(s), {infos} info(s):");
     let hidden = format!("({warns} warning(s) hidden by --min-severity error)");
     for (extra, has_w, has_i, needle) in [
-        (&[][..], true, false, Some("--min-severity info")),
-        (&["--min-severity", "error"], false, false, Some(hidden.as_str())),
-        (&["--min-severity", "info"], true, true, None),
-        (&["--min-severity", "warn"], true, false, None),
+        ("", true, false, Some("--min-severity info")),
+        ("--min-severity error", false, false, Some(hidden.as_str())),
+        ("--min-severity info", true, true, None),
+        ("--min-severity warn", true, false, None),
     ] {
-        let (code, out, _) = folo(&[&["dataset", "check", s(&dir)][..], extra].concat());
+        let (code, out, _) = t.run_raw(&format!("dataset check @mixed {extra}"));
         assert!(code == 1 && out.contains("error    class_overflow") && out.contains(&summary));
         assert_eq!(
             (out.contains("warning  duplicate_image"), out.contains("info     empty_image")),
             (has_w, has_i)
         );
-        assert!(needle.is_none_or(|n| out.contains(n)), "{extra:?}: {out}");
+        assert!(needle.is_none_or(|n| out.contains(n)), "{extra}: {out}");
     }
 }
 
@@ -216,7 +210,7 @@ fn convert_round_trips_through_coco() {
     assert_eq!(a["stats"]["class_counts"], b["stats"]["class_counts"]);
     assert_eq!(a["stats"]["boxes_per_image_hist"], b["stats"]["boxes_per_image_hist"]);
 
-    assert_eq!(folo(&["dataset", "convert", s(&t.join("coco")), s(&t.join("back")), "--to", "yolo"]).0, 0);
+    t.text("dataset convert @coco @back --to yolo");
     assert_eq!(t.ok("dataset stats @back")["stats"]["class_counts"], a["stats"]["class_counts"]);
     t.exists("dataset convert @yolo @back --to coco");
 }
@@ -235,9 +229,7 @@ fn dataset_errors_use_stable_codes() {
         "dataset synth @o --classes a,a",
         "dataset synth @o --images 0",
     ]);
-    assert!(
-        !t.join("o").exists() && folo(&["dataset", "convert", s(&t.join("empty")), s(&t.join("o"))]).0 == 2
-    );
+    assert!(!t.join("o").exists() && t.run_raw("dataset convert @empty @o").0 == 2);
 }
 
 #[test]
@@ -264,7 +256,7 @@ fn check_finds_an_orphan_label_from_a_relative_root_and_absolute_list() {
     ];
     write_files(&dir, &files);
 
-    let (_, lines, _) = ds_in(&t, &["dataset", "check", "ds", "--json"]);
+    let (_, lines, _) = Cli::at(&*t).cwd(&*t).run("dataset check ds");
     let orphans: Vec<_> = varr(&lines[0]["issues"]).iter().filter(|i| i["kind"] == "missing_image").collect();
     assert!(orphans.len() == 1 && vs(&orphans[0]["file"]).ends_with("gone.txt"), "{orphans:?}");
 }
@@ -286,8 +278,7 @@ fn labels_beside_listed_images_read_the_same_from_any_working_folder() {
     write_files(&dir, &files);
 
     assert_eq!(t.ok("dataset stats @images/birds")["stats"]["boxes"], 1);
-    let (code, lines, err) = ds_in(&dir, &["dataset", "stats", "data.yaml", "--json"]);
-    assert!(code == 0 && lines[0]["stats"]["boxes"] == 1, "{err}");
+    assert_eq!(Cli::at(&dir).cwd(&dir).one("dataset stats data.yaml")["stats"]["boxes"], 1);
 }
 
 #[test]
@@ -303,15 +294,14 @@ fn bare_yaml_and_coco_paths_report_dot_root_and_relative_issue_files() {
     std::fs::copy(coco.join("annotations/instances_val.json"), coco.join("instances_val.json")).unwrap();
 
     for (dir, target) in [(&yolo, "data.yaml"), (&coco, "annotations/instances_val.json")] {
-        let (code, lines, _) = ds_in(dir, &["dataset", "stats", target, "--json"]);
-        assert!(code == 0 && lines[0]["root"] == ".");
+        assert_eq!(Cli::at(dir).cwd(dir).one(&format!("dataset stats {target}"))["root"], ".");
     }
     for (dir, target, kind, want) in [
         (&yolo, "data.yaml", "class_overflow", "labels/train/000000.txt"),
         (&coco, "annotations/instances_val.json", "corrupt_image", exp_val.as_str()),
         (&coco, "instances_val.json", "corrupt_image", exp_val.as_str()),
     ] {
-        let (code, lines, _) = ds_in(dir, &["dataset", "check", target, "--json"]);
+        let (code, lines, _) = Cli::at(dir).cwd(dir).run(&format!("dataset check {target}"));
         assert!(code == 1 && lines[0]["root"] == ".");
         assert_eq!(varr(&lines[0]["issues"]).iter().find(|i| i["kind"] == kind).unwrap()["file"], want);
     }
@@ -351,7 +341,7 @@ fn convert_refuses_output_inside_input_dataset_or_image_folder() {
     let t = Cli::new("cli-convert-inside");
     t.ok("dataset synth @ds --images 4 --imgsz 32");
     let ds = t.join("ds");
-
+    let conv = t.sub("dataset convert @ds").suffix("--to coco");
     let mut targets = vec![
         "@ds",
         "@.",
@@ -365,26 +355,22 @@ fn convert_refuses_output_inside_input_dataset_or_image_folder() {
         targets.push("@DS/IMAGES/out");
     }
     for target in targets {
-        let e = t.usage(&format!("dataset convert @ds {target} --to coco"));
-        assert!(vs(&e["hint"]).contains("outside"), "{e}");
+        assert!(vs(&conv.usage(target)["hint"]).contains("outside"), "{target}");
     }
     assert!(!ds.join("images/out").exists() && !ds.join("nested_out").exists());
 
     let _link = DirLink::new(&ds.join("images"), t.join("alias"));
-    t.usage("dataset convert @ds @alias/out --to coco");
+    conv.usage("@alias/out");
     assert!(!ds.join("images/out").exists());
     #[cfg(unix)]
     {
-        t.usage("dataset convert @ds @alias/../out --to coco");
+        conv.usage("@alias/../out");
         assert!(!ds.join("out").exists());
     }
 
     let y = b"path: ../ds\ntrain: images/train\nval: images/val\nnames: [circle, square, triangle]\n";
     write_files(&t.join("config"), &[("data.yaml", y)]);
-    t.usages(&[
-        "dataset convert @config @config/out --to coco",
-        "dataset convert @config @ds/from_config_out --to coco",
-    ]);
+    t.sub("dataset convert @config").suffix("--to coco").usages(&["@config/out", "@ds/from_config_out"]);
     assert!(!t.join("config/out").exists() && !ds.join("from_config_out").exists());
 
     let empty_inside = ds.join("images/empty_out");
@@ -392,17 +378,16 @@ fn convert_refuses_output_inside_input_dataset_or_image_folder() {
     t.usage("dataset convert @ds @ds/images/empty_out --to yolo");
     assert!(std::fs::read_dir(&empty_inside).unwrap().next().is_none());
 
-    let (code, lines, _) =
-        ds_in(&ds, &["dataset", "convert", "data.yaml", "images/out", "--to", "coco", "--json"]);
-    assert!(
-        code == 2 && lines.last().unwrap()["error"]["code"] == "usage" && !ds.join("images/out").exists()
-    );
+    Cli::at(&ds).cwd(&ds).usage("dataset convert data.yaml images/out --to coco");
+    assert!(!ds.join("images/out").exists());
 }
 
 #[cfg(windows)]
 #[test]
 fn synth_and_convert_to_missing_drive_give_output_path_hint() {
-    let Some(drive) = ('D'..='Z').rev().find(|d| !Path::new(&format!("{d}:\\")).exists()) else { return };
+    let Some(drive) = ('D'..='Z').rev().find(|d| !std::path::Path::new(&format!("{d}:\\")).exists()) else {
+        return;
+    };
     let bad_out = format!("{drive}:/folo-no-such-drive/out");
     let chk = |e: Value| {
         let h = e["hint"].as_str().unwrap_or("");
@@ -458,7 +443,9 @@ fn check_flags_dangling_symlinks_portably() {
         assert!(!issues.iter().any(|i| i["kind"] == "empty_image" && i["file"] == "images/train/000000.jpg"));
     }
 
-    let (code, lines, _) = ds_in(&ds, &["dataset", "synth", "", "--images", "2", "--imgsz", "32", "--json"]);
+    let (code, lines, _) = run_cmd_json(
+        Cli::at(&ds).cwd(&ds).cmd("dataset synth", true).args(["", "--images", "2", "--imgsz", "32"]),
+    );
     assert!(code == 2 && lines.last().unwrap()["error"]["code"] == "usage");
     assert!(ds.join("data.yaml").is_file() && ds.join("images/train").is_dir());
 }
@@ -498,10 +485,7 @@ fn check_coco_reconciles_boxes_against_real_image_dimensions() {
 fn convert_refuses_corrupt_coco_split_annotation_file() {
     let t = Cli::new("cli-convert-corrupt-coco");
     t.ok("dataset synth @synthetic --images 8 --imgsz 64 --val-frac 0.5 --seed 13");
-    assert_eq!(
-        folo(&["dataset", "convert", s(&t.join("synthetic")), s(&t.join("coco")), "--to", "coco"]).0,
-        0
-    );
+    t.text("dataset convert @synthetic @coco --to coco");
     let val_ann = t.join("coco/annotations/instances_val.json");
     let orig_val = std::fs::read(&val_ann).unwrap();
 

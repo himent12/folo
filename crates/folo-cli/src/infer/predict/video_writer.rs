@@ -37,31 +37,27 @@ pub(super) fn check_save_video_path(
 ) -> Result<(), CliError> {
     const HINT: &str = "pass an output `.mp4`, `.mkv`, or `.webm` file path to `--save-video`";
     let Some(dst) = save_video else { return Ok(()) };
+    let bad = |msg: String| usage_err(msg).hint(HINT);
     if dst.as_os_str().is_empty() || dst.to_str().is_some_and(|s| s.trim().is_empty()) {
-        return Err(usage_err("--save-video path must not be empty").hint(HINT));
+        return Err(bad("--save-video path must not be empty".into()));
     }
     if let Some(s) = dst.to_str()
         && s.contains("://")
     {
-        return Err(usage_err(format!(
-            "--save-video {} must be a local file path, not a URL",
-            redact_url(s)
-        ))
-        .hint(HINT));
+        return Err(bad(format!("--save-video {} must be a local file path, not a URL", redact_url(s))));
     }
+    let dst_s = json::path(dst);
     if std::fs::metadata(dst).is_ok_and(|m| m.is_dir()) {
-        return Err(usage_err(format!("--save-video {} is a folder, not a file", json::path(dst))).hint(HINT));
+        return Err(bad(format!("--save-video {dst_s} is a folder, not a file")));
     }
     let ext = dst.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     if !ext.as_deref().is_some_and(|e| SAVE_VIDEO_EXTENSIONS.contains(&e)) {
-        return Err(usage_err(format!("--save-video {} must end in .mp4, .mkv, or .webm", json::path(dst)))
-            .hint(HINT));
+        return Err(bad(format!("--save-video {dst_s} must end in .mp4, .mkv, or .webm")));
     }
     if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty())
         && std::fs::metadata(parent).is_ok_and(|m| !m.is_dir())
     {
-        return Err(usage_err(format!("--save-video parent {} is a file, not a folder", json::path(parent)))
-            .hint(HINT));
+        return Err(bad(format!("--save-video parent {} is a file, not a folder", json::path(parent))));
     }
     let dst_norm = crate::dataset::canonical_target(dst);
     let check_not_same = |other: &Path, label: &str| -> Result<(), CliError> {
@@ -70,8 +66,7 @@ pub(super) fn check_save_video_path(
             && dn == &on
         {
             return Err(usage_err(format!(
-                "--save-video {} collides with {label} {}",
-                json::path(dst),
+                "--save-video {dst_s} collides with {label} {}",
                 json::path(other)
             ))
             .hint("choose a distinct output video file path"));
@@ -238,25 +233,11 @@ impl VideoWriter {
         let slot = TempVideoSlot { dir: tmp_dir, path: tmp_path };
         let ext = self.dst.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
 
+        let (size, fps) = (format!("{width}x{height}"), format_fps(self.fps));
         let mut cmd = Command::new(&self.ffmpeg_bin);
         isolate_subprocess(&mut cmd);
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-n",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            &format!("{width}x{height}"),
-            "-r",
-            &format_fps(self.fps),
-            "-i",
-            "pipe:0",
-            "-an",
-        ]);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-n", "-f", "rawvideo", "-pix_fmt", "rgb24"]);
+        cmd.args(["-s", &size, "-r", &fps, "-i", "pipe:0", "-an"]);
         // `yuv420p` requires even width and height; pad by at most 1 pixel only when odd.
         if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             cmd.args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
@@ -393,7 +374,7 @@ mod tests {
             assert!(chk(Some(&dir.join(ext))).is_ok(), "{ext}");
         }
 
-        for bad in [
+        let bads = [
             PathBuf::from(""),
             PathBuf::from("   "),
             PathBuf::from("http://attacker.example/out.mp4"),
@@ -403,7 +384,8 @@ mod tests {
             dir.join("out.png"),
             dir.join("no_ext"),
             input.clone(),
-        ] {
+        ];
+        for bad in bads {
             let err = chk(Some(&bad)).unwrap_err();
             assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{bad:?}");
             assert!(!err.message.contains("secretpw"), "secret leaked in usage error: {}", err.message);

@@ -751,15 +751,12 @@ fn build_filmstrip_png(preds: &[Image], gt: Option<&[Image]>) -> Result<(Vec<u8>
             }
         }
     };
-    if let Some(gts) = gt.filter(|_| has_gt) {
-        for (i, (g, p)) in gts.iter().zip(preds).enumerate() {
-            blit(&mut canvas, g, (i as u32) * w, 0);
-            blit(&mut canvas, p, (i as u32) * w, h);
+    let gts = gt.filter(|_| has_gt);
+    for (i, p) in preds.iter().enumerate() {
+        if let Some(gts) = gts {
+            blit(&mut canvas, &gts[i], (i as u32) * w, 0);
         }
-    } else {
-        for (i, p) in preds.iter().enumerate() {
-            blit(&mut canvas, p, (i as u32) * w, 0);
-        }
+        blit(&mut canvas, p, (i as u32) * w, if gts.is_some() { h } else { 0 });
     }
 
     let mut buf = Cursor::new(Vec::new());

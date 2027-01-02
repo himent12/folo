@@ -47,16 +47,13 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
         let v = t.ok(&format!("omni train --dataset @arena_ds {TINY_JOINT_STEP} --no-val {cfg}"));
         assert_match(&v, json!({"event":"done","status":"completed","dfl_margin":0}));
     }
-    for extra in ["", " --dfl-margin 4"] {
-        let v = t.ok(&format!("omni train --dataset @arena_ds --resume @run_vfl_m4/weights/last.folo --device cpu --steps 1 --no-val{extra}"));
-        assert_match(&v, json!({"event":"done","status":"completed","dfl_margin":4}));
+    let res = t.sub("omni train --dataset @arena_ds --resume @run_vfl_m4/weights/last.folo --device cpu --steps 1 --no-val");
+    for extra in ["", "--dfl-margin 4"] {
+        assert_match(&res.ok(extra), json!({"event":"done","status":"completed","dfl_margin":4}));
     }
-    t.bad_msgs(&[
-        ("--dfl-margin", "omni train --dataset @arena_ds --resume @run_vfl_m4/weights/last.folo --device cpu --steps 1 --no-val --dfl-margin 0"),
-        ("--dfl-margin", "omni train --dataset @arena_ds --resume @run_vfl_m4/weights/last.folo --device cpu --steps 1 --no-val --dfl-margin 2"),
-    ]);
+    res.bad_msgs(&[("--dfl-margin", "--dfl-margin 0"), ("--dfl-margin", "--dfl-margin 2")]);
 
-    for bad in [
+    t.sub("omni train --dataset @arena_ds --scale tiny-test --device cpu --steps 1 --no-val").bads(&[
         "--dfl-margin 5",
         "--stal-min-px -1",
         "--min-box-size -0.5",
@@ -71,9 +68,5 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
         "--box-nwd-weight 1.5",
         "--tal-nwd-weight -0.1",
         "--iou-loss-weight -0.25",
-    ] {
-        t.bad(&format!(
-            "omni train --dataset @arena_ds --scale tiny-test --device cpu --steps 1 --no-val {bad}"
-        ));
-    }
+    ]);
 }

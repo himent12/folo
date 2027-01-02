@@ -191,7 +191,7 @@ fn server_cli_commands_repeat_the_documented_recipes() {
         (tail, json!({ "close_mosaic": 20, "translate": 0.0 })),
         (tail, json!({})),
     ] {
-        let mut want = super::to_cfg(&format!("folo train --data d --model folo-n {flags}"));
+        let mut want = super::to_cfg(&format!("--model folo-n {flags}"));
         let api = serde_json::from_value(json!({ "dataset_id": "ds_1", "augment": augment })).unwrap();
         let (cmd, got) = repeat(&dir, &want, &api, None);
         want.workers = got.workers;
