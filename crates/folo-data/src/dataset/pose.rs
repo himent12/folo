@@ -8,7 +8,6 @@ use super::task::{self, LoadedTask, TaskBatch, TaskEntry, TaskLabel, TaskLine, T
 use crate::bbox::BBox;
 use crate::error::{DataError, Result, bail_cfg};
 use crate::letterbox::Letterbox;
-use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -32,15 +31,36 @@ pub const MAX_KEYPOINTS: usize = 1024;
 /// The left and right partners of the 17 COCO person keypoints.
 pub const COCO_FLIP_IDX: [usize; 17] = [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15];
 
-/// How many keypoints an object has, whether they carry a visibility flag, and which ones swap in a mirror image.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeypointLayout {
-    /// `[K, D]`: keypoints per object, and 3 values per keypoint (`x y v`) or 2 (`x y`).
-    pub kpt_shape: [usize; 2],
-    /// `flip_idx[k]` is the keypoint that takes the place of `k` in a mirror image, for example the right eye for the
-    /// left one. Without it, images of this dataset are never mirrored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flip_idx: Option<Vec<usize>>,
+crate::data_enums! {
+    /// COCO's visibility flag of a labelled keypoint.
+    #[repr(u8)]
+    [Default] Visibility {
+        #[default]
+        Unlabeled = 0 => "Not labelled (0). Its position means nothing.",
+        Hidden = 1 => "Labelled but hidden (1).",
+        Visible = 2 => "Labelled and visible (2).",
+    }
+}
+
+crate::data_structs! {
+    /// How many keypoints an object has, whether they carry a visibility flag, and which ones swap in a mirror image.
+    [Eq] KeypointLayout {
+        pub kpt_shape: [usize; 2] => "`[K, D]`: keypoints per object, and 3 values per keypoint (`x y v`) or 2 (`x y`).",
+        @opt pub flip_idx: Option<Vec<usize>> => "`flip_idx[k]` is the keypoint that takes the place of `k` in a mirror image, for example the right eye for the left one. Without it, images of this dataset are never mirrored.",
+    }
+    /// A labelled keypoint, normalised to the image.
+    @plain Clone, Copy, Debug, Default, PartialEq KeypointLabel {
+        pub x: f32 => "Horizontal position in `0..=1`; 0 when unlabelled.",
+        pub y: f32 => "Vertical position in `0..=1`; 0 when unlabelled.",
+        pub visibility: Visibility => "Whether the keypoint is labelled, and visible.",
+    }
+    /// The box and keypoints of one object.
+    @plain Clone, Debug, PartialEq PoseLabel {
+        pub bbox: BBox => "The object's box, normalised to the image.",
+        pub keypoints: Vec<KeypointLabel> => "One entry per keypoint of the layout.",
+        /// Whether the label format has a visibility flag, so that lines are written the way they were read.
+        has_visibility: bool,
+    }
 }
 
 impl KeypointLayout {
@@ -85,30 +105,6 @@ impl KeypointLayout {
     }
 }
 
-/// COCO's visibility flag of a labelled keypoint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum Visibility {
-    /// Not labelled (0). Its position means nothing.
-    #[default]
-    Unlabeled = 0,
-    /// Labelled but hidden (1).
-    Hidden = 1,
-    /// Labelled and visible (2).
-    Visible = 2,
-}
-
-/// A labelled keypoint, normalised to the image.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct KeypointLabel {
-    /// Horizontal position in `0..=1`; 0 when unlabelled.
-    pub x: f32,
-    /// Vertical position in `0..=1`; 0 when unlabelled.
-    pub y: f32,
-    /// Whether the keypoint is labelled, and visible.
-    pub visibility: Visibility,
-}
-
 impl KeypointLabel {
     /// A labelled keypoint.
     pub fn new(x: f32, y: f32, visibility: Visibility) -> Self {
@@ -119,17 +115,6 @@ impl KeypointLabel {
     pub fn is_labeled(&self) -> bool {
         self.visibility != Visibility::Unlabeled
     }
-}
-
-/// The box and keypoints of one object.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PoseLabel {
-    /// The object's box, normalised to the image.
-    pub bbox: BBox,
-    /// One entry per keypoint of the layout.
-    pub keypoints: Vec<KeypointLabel>,
-    /// Whether the label format has a visibility flag, so that lines are written the way they were read.
-    has_visibility: bool,
 }
 
 impl PoseLabel {
@@ -171,11 +156,8 @@ impl TaskLabel for PoseLabel {
     }
     fn letterbox(&mut self, lb: &Letterbox) {
         self.bbox = lb.map_box(&self.bbox);
-        let map = |v: f32, axis: usize| {
-            (v * lb.orig[axis] as f32 * lb.ratio[axis] + lb.pad[axis]) / lb.out[axis] as f32
-        };
         for k in self.keypoints.iter_mut().filter(|k| k.is_labeled()) {
-            (k.x, k.y) = (map(k.x, 0), map(k.y, 1));
+            [k.x, k.y] = task::map_norm_point(lb, [k.x, k.y]);
         }
     }
     fn write_line(&self, out: &mut String) {
@@ -294,7 +276,8 @@ pub fn open_pose(path: impl AsRef<Path>) -> Result<LoadedPose> {
 mod tests {
     use super::super::task::{TaskLoaderConfig, epoch_batches};
     use super::*;
-    use crate::image::{Image, ImageFormat, write_image};
+    use crate::image::Image;
+    use crate::test_util::{assert_err_contains, write_file, write_png};
     use folo_test_support::TestDir;
 
     fn layout(dims: usize) -> KeypointLayout {
@@ -312,8 +295,7 @@ mod tests {
             ([3, 3], Some(vec![1, 2, 0]), "point back"),
             ([3, 3], Some(vec![0, 1, 3]), "point back"),
         ] {
-            let e = KeypointLayout::new(shape, flip).unwrap_err().to_string();
-            assert!(e.contains(part), "{shape:?}: {e}");
+            assert_err_contains(KeypointLayout::new(shape, flip), part);
         }
         let json = serde_json::to_string(&KeypointLayout::new([4, 2], None).unwrap()).unwrap();
         assert_eq!(json, r#"{"kpt_shape":[4,2]}"#);
@@ -418,14 +400,10 @@ mod tests {
     #[test]
     fn a_dataset_needs_a_layout_and_mirrors_only_with_flip_idx() {
         let dir = TestDir::new("pose-open");
-        for kind in ["images", "labels"] {
-            std::fs::create_dir_all(dir.join(kind).join("val")).unwrap();
-        }
-        write_image(&Image::new(8, 8, [50; 3]), &dir.join("images/val/a.png"), ImageFormat::Png).unwrap();
-        std::fs::write(dir.join("labels/val/a.txt"), "0 0.5 0.5 0.4 0.4 0.4 0.5 2 0.6 0.5 2\n").unwrap();
+        write_png(&dir.join("images/val/a.png"), 8, 8, [50; 3]);
+        write_file(&dir.join("labels/val/a.txt"), "0 0.5 0.5 0.4 0.4 0.4 0.5 2 0.6 0.5 2\n");
         let open = |extra: &str| {
-            let yaml = format!("val: images/val\nnames: {{0: person}}\n{extra}\n");
-            std::fs::write(dir.join("data.yaml"), yaml).unwrap();
+            write_file(&dir.join("data.yaml"), format!("val: images/val\nnames: {{0: person}}\n{extra}\n"));
             open_pose(dir.path())
         };
         for (extra, part) in [
@@ -434,8 +412,7 @@ mod tests {
             ("kpt_shape: two", "list of integers"),
             ("kpt_shape: [2, 3]\nflip_idx: [0]", "1 entries"),
         ] {
-            let e = open(extra).unwrap_err().to_string();
-            assert!(e.contains(part), "{extra}: {e}");
+            assert_err_contains(open(extra), part);
         }
         assert_eq!(open("kpt_shape: [3, 3]").unwrap().report.broken_labels(), 1);
 

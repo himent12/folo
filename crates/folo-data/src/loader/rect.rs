@@ -127,7 +127,7 @@ mod tests {
     use super::*;
     use crate::augment::fit_rect_dims;
     use crate::dataset::{InMemoryDataset, Split};
-    use crate::test_util::noisy_image;
+    use crate::test_util::{collect_batches as batches, noisy_image};
     use crate::{AugmentConfig, BBox, Batch, CacheMode, DataLoader, Sample, multi_scale_imgsz};
     use std::sync::Arc;
 
@@ -159,10 +159,6 @@ mod tests {
             rect: true,
             ..Default::default()
         }
-    }
-
-    fn batches(loader: &DataLoader, epoch: u32) -> Vec<Batch> {
-        loader.epoch(epoch).map(|b| b.unwrap()).collect()
     }
 
     fn sorted(mut v: Vec<usize>) -> Vec<usize> {

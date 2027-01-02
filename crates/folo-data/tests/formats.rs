@@ -571,12 +571,7 @@ fn coco_ground_truth_of_a_yolo_dataset_says_it_is_yolo() {
         );
     }
     let empty = TempDir::new("coco-gt-of-nothing");
-    assert!(
-        folo_data::open_coco_ground_truth(empty.path(), Split::Val)
-            .unwrap_err()
-            .to_string()
-            .contains(folo_data::UNDETECTED)
-    );
+    assert_err_contains(folo_data::open_coco_ground_truth(empty.path(), Split::Val), folo_data::UNDETECTED);
 }
 
 #[test]
@@ -669,11 +664,7 @@ fn utf8_bom_is_ignored() {
         (0, [1, 1, 0], &[BBox::new(1, 0.5, 0.5, 0.5, 0.5)][..])
     );
     assert!(
-        folo_data::check::check(t.path(), &Default::default())
-            .unwrap()
-            .issues
-            .iter()
-            .all(|i| i.kind != folo_data::check::CheckKind::BrokenLabel)
+        check_default(t.path()).issues.iter().all(|i| i.kind != folo_data::check::CheckKind::BrokenLabel)
     );
 
     let d = TempDir::new("bom-dir");
@@ -695,7 +686,7 @@ fn yolo_empty_split_paths_do_not_scan_dataset_root() {
     );
     let ds = open(t.path()).unwrap();
     assert!(ds.split_sizes() == [1, 1, 0] && ds.report.issues.is_empty());
-    let report = folo_data::check::check(t.path(), &Default::default()).unwrap();
+    let report = check_default(t.path());
     assert!(report.splits == [1, 1, 0] && report.is_clean());
 
     write(

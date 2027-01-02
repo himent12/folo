@@ -19,35 +19,31 @@
 //! # Ok::<(), folo_data::DataError>(())
 //! ```
 
-use super::task::Unreadable;
+use super::task::{TaskLoaderConfig, Unreadable, collect_probed, epoch_samples, probe_entry};
 use super::{IssueKind, LoadReport, Split, yolo};
 use crate::convert::mkdir;
 use crate::error::{DataError, Result, bail_cfg, bail_fmt, write_io};
-use crate::image::{Image, ImageFormat, probe_size, read_image, write_image};
+use crate::image::{Image, ImageFormat, read_image, write_image};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
-use crate::loader::MAX_SUBSTITUTES;
 use crate::rng::Rng;
 use crate::synthetic::raster::hsv_to_rgb;
 use image::{ColorType, ExtendedColorType, ImageDecoder, ImageEncoder, codecs::png};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Cursor, Seek};
 use std::path::{Path, PathBuf};
 
-/// What the numbers of a depth PNG mean.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DepthUnits {
-    /// Steps of a 16-bit map per metre: 1000 for millimetres (NYU, ScanNet), 256 for KITTI, 5000 for TUM RGB-D.
-    pub depth_scale: f32,
-    /// The depth that 255 stands for in an 8-bit map. At 1 the depths are normalised, not metric.
-    pub normalized_max: f32,
-}
-
-impl Default for DepthUnits {
-    fn default() -> Self {
-        DepthUnits { depth_scale: 1000.0, normalized_max: 1.0 }
+crate::data_structs! {
+    /// What the numbers of a depth PNG mean.
+    #[serde(default, deny_unknown_fields)]
+    @default [Copy] DepthUnits {
+        pub depth_scale: f32 = 1000.0 => "Steps of a 16-bit map per metre: 1000 for millimetres (NYU, ScanNet), 256 for KITTI, 5000 for TUM RGB-D.",
+        pub normalized_max: f32 = 1.0 => "The depth that 255 stands for in an 8-bit map. At 1 the depths are normalised, not metric.",
+    }
+    /// The depth of every pixel of an image, row by row. Only finite values above 0 count ([`DepthMap::is_valid`]).
+    @plain Clone, Debug, PartialEq DepthMap {
+        pub width: u32 => "Width in pixels.",
+        pub height: u32 => "Height in pixels.",
+        pub data: Vec<f32> => "`width * height` depths, in metres for metric data.",
     }
 }
 
@@ -61,17 +57,6 @@ impl DepthUnits {
         }
         Ok(())
     }
-}
-
-/// The depth of every pixel of an image, row by row. Only finite values above 0 count ([`DepthMap::is_valid`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct DepthMap {
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-    /// `width * height` depths, in metres for metric data.
-    pub data: Vec<f32>,
 }
 
 impl DepthMap {
@@ -259,13 +244,12 @@ pub fn encode_depth(map: &DepthMap, depth_scale: f32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// An image and its depth map. The map may have another resolution, but shows the same view.
-#[derive(Clone, Debug)]
-pub struct DepthSample {
-    /// The picture.
-    pub image: Image,
-    /// The depth of its pixels.
-    pub depth: DepthMap,
+crate::data_structs! {
+    /// An image and its depth map. The map may have another resolution, but shows the same view.
+    @plain Clone, Debug DepthSample {
+        pub image: Image => "The picture.",
+        pub depth: DepthMap => "The depth of its pixels.",
+    }
 }
 
 impl DepthSample {
@@ -302,22 +286,26 @@ pub trait DepthDataset: Send + Sync {
     fn get(&self, index: usize) -> Result<DepthSample>;
 }
 
-/// One image file and its depth file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DepthEntry {
-    /// Image file.
-    pub image: PathBuf,
-    /// Depth PNG.
-    pub depth: PathBuf,
-    /// Whether the PNG has 8 bits, so it holds a normalised map ([`DepthUnits::normalized_max`]).
-    pub normalized: bool,
-}
-
-/// One split of an on-disk dataset. Files are read on [`DepthDataset::get`].
-#[derive(Clone, Debug, Default)]
-pub struct DepthFiles {
-    units: DepthUnits,
-    entries: Vec<DepthEntry>,
+crate::data_structs! {
+    /// One image file and its depth file.
+    @plain Clone, Debug, PartialEq, Eq DepthEntry {
+        pub image: PathBuf => "Image file.",
+        pub depth: PathBuf => "Depth PNG.",
+        pub normalized: bool => "Whether the PNG has 8 bits, so it holds a normalised map ([`DepthUnits::normalized_max`]).",
+    }
+    /// One split of an on-disk dataset. Files are read on [`DepthDataset::get`].
+    @plain Clone, Debug, Default DepthFiles {
+        units: DepthUnits,
+        entries: Vec<DepthEntry>,
+    }
+    /// An opened depth dataset and the problems found while loading it.
+    @plain Clone, Debug LoadedDepth {
+        pub root: PathBuf => "Dataset root directory.",
+        pub train: DepthFiles => "Training split.",
+        pub val: DepthFiles => "Validation split.",
+        pub test: DepthFiles => "Test split (often empty).",
+        pub report: LoadReport => "Problems found. Images without a usable depth map, and images that cannot be read, are left out.",
+    }
 }
 
 impl DepthFiles {
@@ -340,43 +328,15 @@ impl DepthDataset for DepthFiles {
     }
 }
 
-/// An opened depth dataset and the problems found while loading it.
-#[derive(Clone, Debug)]
-pub struct LoadedDepth {
-    /// Dataset root directory.
-    pub root: PathBuf,
-    /// Training split.
-    pub train: DepthFiles,
-    /// Validation split.
-    pub val: DepthFiles,
-    /// Test split (often empty).
-    pub test: DepthFiles,
-    /// Problems found. Images without a usable depth map, and images that cannot be read, are left out.
-    pub report: LoadReport,
-}
-
 /// The depth map of an image: the last `images` folder of its path becomes `depths` and the extension `.png`
 /// (`ds/images/train/a.jpg` → `ds/depths/train/a.png`).
 pub fn depth_path_for(image: &Path) -> PathBuf {
-    let parts: Vec<_> = image.components().collect();
-    let folders = &parts[..parts.len().saturating_sub(1)];
-    let folder = folders.iter().rposition(|c| c.as_os_str() == OsStr::new("images"));
-    let mut out: PathBuf = parts
-        .iter()
-        .enumerate()
-        .map(|(i, c)| if Some(i) == folder { OsStr::new("depths") } else { c.as_os_str() })
-        .collect();
-    out.set_extension("png");
-    out
+    yolo::sibling_path_for(image, Path::new("depths"), "png").unwrap_or_else(|| image.with_extension("png"))
 }
 
 /// Checks the headers of an image and its depth map, and returns whether the map has 8 bits.
 fn probe(image: &Path, depth: &Path) -> Result<bool, (IssueKind, PathBuf, String)> {
-    let not_found = |e: &DataError| matches!(e, DataError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
-    let size = probe_size(image).map_err(|e| {
-        let kind = if not_found(&e) { IssueKind::MissingImage } else { IssueKind::CorruptImage };
-        (kind, image.to_path_buf(), e.to_string())
-    })?;
+    let size = probe_entry(image)?;
     let open = || {
         let file = crate::guard::check(depth).and_then(|()| std::fs::File::open(depth));
         let dec = depth_decoder(BufReader::new(file.map_err(|e| DataError::io(depth, e))?), depth)?;
@@ -384,7 +344,9 @@ fn probe(image: &Path, depth: &Path) -> Result<bool, (IssueKind, PathBuf, String
     };
     let broken = |message| (IssueKind::BrokenLabel, depth.to_path_buf(), message);
     let (map, normalized) = open().map_err(|e: DataError| {
-        broken(if not_found(&e) { "the image has no depth map".into() } else { e.to_string() })
+        let missing =
+            matches!(&e, DataError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+        broken(if missing { "the image has no depth map".into() } else { e.to_string() })
     })?;
     check_sizes(size, map).map_err(broken)?;
     Ok(normalized)
@@ -426,18 +388,7 @@ pub fn open_depth_splits(
                 probe(&image, &depth).map(|normalized| DepthEntry { image, depth, normalized })
             })
             .collect();
-        let mut entries = Vec::with_capacity(probed.len());
-        for entry in probed {
-            match entry {
-                Ok(entry) => entries.push(entry),
-                Err((kind, file, message)) => {
-                    if kind == IssueKind::BrokenLabel {
-                        report.record_skipped_label_image();
-                    }
-                    report.push(kind, file, message);
-                }
-            }
-        }
+        let entries = collect_probed(probed, &mut report);
         DepthFiles { units: *units, entries }
     });
     if found && [&train, &val, &test].iter().all(|s| s.is_empty()) {
@@ -449,21 +400,36 @@ pub fn open_depth_splits(
     Ok(LoadedDepth { root: root.to_path_buf(), train, val, test, report })
 }
 
-/// A batch ready for the network.
-#[derive(Clone, Debug)]
-pub struct DepthBatch {
-    /// `[B, 3, imgsz, imgsz]` RGB values in `0..=1`.
-    pub images: Vec<f32>,
-    /// The shape of `images`.
-    pub shape: [usize; 4],
-    /// `[B, 1, imgsz / stride, imgsz / stride]` depths ([`DepthMap::letterboxed`]). 0 is not measured, or padding.
-    pub depths: Vec<f32>,
-    /// The shape of `depths`.
-    pub depth_shape: [usize; 4],
-    /// Per image, how it was fitted into the input.
-    pub letterboxes: Vec<Letterbox>,
-    /// Images that should be in this batch but could not be read. Others took their places.
-    pub unreadable: Vec<Unreadable>,
+crate::data_structs! {
+    /// A batch ready for the network.
+    @plain Clone, Debug DepthBatch {
+        pub images: Vec<f32> => "`[B, 3, imgsz, imgsz]` RGB values in `0..=1`.",
+        pub shape: [usize; 4] => "The shape of `images`.",
+        pub depths: Vec<f32> => "`[B, 1, imgsz / stride, imgsz / stride]` depths ([`DepthMap::letterboxed`]). 0 is not measured, or padding.",
+        pub depth_shape: [usize; 4] => "The shape of `depths`.",
+        pub letterboxes: Vec<Letterbox> => "Per image, how it was fitted into the input.",
+        pub unreadable: Vec<Unreadable> => "Images that should be in this batch but could not be read. Others took their places.",
+    }
+    /// How [`epoch_batches`] orders and changes the samples of an epoch.
+    @default @plain Clone, Copy, Debug, PartialEq DepthLoaderConfig {
+        pub batch_size: usize = 16 => "Images per batch.",
+        pub imgsz: u32 = 640 => "Square input size in pixels.",
+        pub stride: u32 = 4 => "Input pixels per depth value and side: 4 for the depth model.",
+        pub seed: u64 => "Seed of the shuffle and the flips.",
+        pub shuffle: bool = true => "Whether to shuffle the images of each epoch.",
+        pub flip_lr: f32 = 0.5 => "Probability of mirroring an image.",
+    }
+    /// Settings of [`SyntheticDepth`].
+    #[serde(default)]
+    @default SyntheticDepthConfig {
+        pub images: usize = 200 => "Number of images over all splits.",
+        pub width: u32 = 640 => "Image width in pixels.",
+        pub height: u32 = 480 => "Image height in pixels.",
+        pub seed: u64 => "Seed. Image `i` depends on the seed and `i` only.",
+        pub max_spheres: usize = 4 => "Largest number of spheres in a scene. The smallest is 1, or 0 when this is 0.",
+        pub dropout: f32 = 0.02 => "Fraction of the pixels without a measured depth, as from a real sensor.",
+        pub val_fraction: f32 = 0.2 => "Fraction of the images in the validation split, at the end.",
+    }
 }
 
 /// Letterboxes samples into one square batch, with one depth per `stride` input pixels.
@@ -494,45 +460,6 @@ pub fn collate(samples: &[DepthSample], imgsz: u32, stride: u32) -> Result<Depth
     Ok(DepthBatch { images, shape, depths, depth_shape, letterboxes, unreadable: Vec::new() })
 }
 
-/// How [`epoch_batches`] orders and changes the samples of an epoch.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DepthLoaderConfig {
-    /// Images per batch.
-    pub batch_size: usize,
-    /// Square input size in pixels.
-    pub imgsz: u32,
-    /// Input pixels per depth value and side: 4 for the depth model.
-    pub stride: u32,
-    /// Seed of the shuffle and the flips.
-    pub seed: u64,
-    /// Whether to shuffle the images of each epoch.
-    pub shuffle: bool,
-    /// Probability of mirroring an image.
-    pub flip_lr: f32,
-}
-
-impl Default for DepthLoaderConfig {
-    fn default() -> Self {
-        DepthLoaderConfig { batch_size: 16, imgsz: 640, stride: 4, seed: 0, shuffle: true, flip_lr: 0.5 }
-    }
-}
-
-/// Reads image `index`, or the next one that can be read, like the detection loader.
-fn readable(dataset: &dyn DepthDataset, index: usize) -> Result<(DepthSample, Vec<Unreadable>)> {
-    let mut unreadable = Vec::new();
-    let mut last = DataError::OutOfRange { index, len: dataset.len() };
-    for index in (0..MAX_SUBSTITUTES.min(dataset.len())).map(|k| (index + k) % dataset.len()) {
-        match dataset.get(index) {
-            Ok(sample) => return Ok((sample, unreadable)),
-            Err(e) => {
-                unreadable.push(Unreadable { index, reason: e.to_string() });
-                last = e;
-            }
-        }
-    }
-    Err(last)
-}
-
 /// The batches of one epoch. They depend on the seed and the epoch only. The last batch can be smaller. The next
 /// readable image takes the place of one that cannot be read ([`DepthBatch::unreadable`]).
 pub fn epoch_batches<'a>(
@@ -548,60 +475,22 @@ pub fn epoch_batches<'a>(
         bail_cfg!("flip_lr must be in [0, 1], got {}", cfg.flip_lr);
     }
     collate(&[], cfg.imgsz, cfg.stride)?;
-    let mut order: Vec<usize> = (0..dataset.len()).collect();
-    if cfg.shuffle {
-        Rng::derive(&[cfg.seed, epoch as u64]).shuffle(&mut order);
-    }
-    let starts: Vec<usize> = (0..order.len()).step_by(cfg.batch_size).collect();
-    Ok(starts.into_iter().map(move |start| {
-        let picked = &order[start..(start + cfg.batch_size).min(order.len())];
-        let samples = picked
-            .par_iter()
-            .map(|&i| {
-                let (mut s, unreadable) = readable(dataset, i)?;
-                if Rng::derive(&[cfg.seed, epoch as u64, i as u64, 0xF11B]).chance(cfg.flip_lr) {
-                    s.flip_horizontal();
-                }
-                Ok((s, unreadable))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let (samples, unreadable): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
-        Ok(DepthBatch { unreadable: unreadable.concat(), ..collate(&samples, cfg.imgsz, cfg.stride)? })
+    let task_cfg = TaskLoaderConfig {
+        batch_size: cfg.batch_size,
+        imgsz: cfg.imgsz,
+        seed: cfg.seed,
+        shuffle: cfg.shuffle,
+        flip_lr: cfg.flip_lr,
+    };
+    let flip = |s: &mut DepthSample| {
+        s.flip_horizontal();
+        Ok(())
+    };
+    let batches = epoch_samples(dataset.len(), |i| dataset.get(i), flip, task_cfg, epoch)?;
+    Ok(batches.map(move |batch| {
+        let (samples, unreadable) = batch?;
+        Ok(DepthBatch { unreadable, ..collate(&samples, cfg.imgsz, cfg.stride)? })
     }))
-}
-
-/// Settings of [`SyntheticDepth`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SyntheticDepthConfig {
-    /// Number of images over all splits.
-    pub images: usize,
-    /// Image width in pixels.
-    pub width: u32,
-    /// Image height in pixels.
-    pub height: u32,
-    /// Seed. Image `i` depends on the seed and `i` only.
-    pub seed: u64,
-    /// Largest number of spheres in a scene. The smallest is 1, or 0 when this is 0.
-    pub max_spheres: usize,
-    /// Fraction of the pixels without a measured depth, as from a real sensor.
-    pub dropout: f32,
-    /// Fraction of the images in the validation split, at the end.
-    pub val_fraction: f32,
-}
-
-impl Default for SyntheticDepthConfig {
-    fn default() -> Self {
-        SyntheticDepthConfig {
-            images: 200,
-            width: 640,
-            height: 480,
-            seed: 0,
-            max_spheres: 4,
-            dropout: 0.02,
-            val_fraction: 0.2,
-        }
-    }
 }
 
 impl SyntheticDepthConfig {
@@ -614,21 +503,14 @@ impl SyntheticDepthConfig {
                 self.height
             );
         }
-        for (name, f) in [("dropout", self.dropout), ("val_fraction", self.val_fraction)] {
-            if !(0.0..=1.0).contains(&f) {
-                bail_cfg!("{name} must be in [0, 1], got {f}");
-            }
-        }
-        Ok(())
+        crate::synthetic::check_unit_fractions(&[
+            ("dropout", self.dropout),
+            ("val_fraction", self.val_fraction),
+        ])
     }
 
     fn split_range(&self, split: Split) -> std::ops::Range<usize> {
-        let val = ((self.images as f64 * f64::from(self.val_fraction)).round() as usize).min(self.images);
-        match split {
-            Split::Train => 0..self.images - val,
-            Split::Val => self.images - val..self.images,
-            Split::Test => self.images..self.images,
-        }
+        crate::synthetic::split_range(self.images, self.val_fraction, split)
     }
 }
 

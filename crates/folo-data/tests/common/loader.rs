@@ -97,6 +97,12 @@ pub fn load_batches(ds: &Arc<dyn Dataset>, cfg: LoaderConfig, epoch: u32) -> Vec
     collect_batches(&DataLoader::new(ds.clone(), cfg).unwrap(), epoch)
 }
 
+/// Builds a `DataLoader` and returns the first batch of epoch 0.
+#[track_caller]
+pub fn first_batch(ds: &Arc<dyn Dataset>, cfg: LoaderConfig) -> Batch {
+    DataLoader::new(ds.clone(), cfg).unwrap().epoch(0).next().unwrap().unwrap()
+}
+
 /// Flattens `images` and `meta.index` across batches for shard parity checks.
 pub fn flat_batches(batches: Vec<Batch>) -> (Vec<f32>, Vec<usize>) {
     let (mut pixels, mut indices) = (Vec::new(), Vec::new());

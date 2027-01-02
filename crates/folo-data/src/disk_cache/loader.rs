@@ -303,10 +303,9 @@ mod tests {
     use super::super::DiskCacheStats;
     use super::*;
     use crate::dataset::{FileDataset, InMemoryDataset, Split};
-    use crate::test_util::noisy_image;
-    use crate::{AugmentConfig, BBox, Batch, CacheMode, DataLoader, ImageEntry, ImageFormat, encode};
+    use crate::test_util::{age_file, assert_err_contains, collect_batches as epoch, noisy_image};
+    use crate::{AugmentConfig, BBox, CacheMode, DataLoader, ImageEntry, ImageFormat, encode};
     use folo_test_support::TestDir;
-    use std::time::{Duration, SystemTime};
 
     /// Wide, square and tall images on both sides of [`SIDE`].
     const SHAPES: [[u32; 2]; 7] = [[210, 118], [96, 96], [60, 131], [64, 40], [300, 61], [31, 50], [96, 54]];
@@ -326,8 +325,7 @@ mod tests {
             };
             std::fs::write(&path, encode(&noisy_image(i as u64, w, h), format).unwrap()).unwrap();
             // The cache does not store files that have just changed.
-            let hour_ago = SystemTime::now() - Duration::from_secs(3600);
-            std::fs::File::options().write(true).open(&path).unwrap().set_modified(hour_ago).unwrap();
+            age_file(&path, 3600);
             let at = 0.3 + 0.4 * i as f32 / images as f32;
             ImageEntry {
                 image: path,
@@ -352,10 +350,6 @@ mod tests {
             cache_dir: Some(cache_dir.to_path_buf()),
             ..Default::default()
         }
-    }
-
-    fn epoch(loader: &DataLoader, epoch: u32) -> Vec<Batch> {
-        loader.epoch(epoch).map(|b| b.unwrap()).collect()
     }
 
     /// The most that [`drive`] holds, and the entry of an image of [`SIDE`] x [`SIDE`], such as 1, 8 and 15.
@@ -675,7 +669,7 @@ mod tests {
         let again = || DataLoader::new(ds.clone(), cfg(&folder));
         std::fs::rename(&folder, &moved).unwrap();
         std::fs::write(&folder, "").unwrap();
-        assert!(again().err().expect("an error").to_string().contains("cache"));
+        assert_err_contains(again(), "cache");
         std::fs::remove_file(&folder).unwrap();
         assert!(Arc::ptr_eq(again().unwrap().disk_cache().unwrap(), a.disk_cache().unwrap()));
         std::fs::remove_dir(&folder).unwrap();
@@ -715,10 +709,11 @@ mod tests {
     fn a_folder_that_cannot_be_used_is_an_error_at_the_start() {
         let dir = TestDir::new("disk-cache-refused");
         let ds = dataset(&dir, 2);
-        let error = |cfg| DataLoader::new(ds.clone(), cfg).err().expect("an error").to_string();
-        assert!(error(LoaderConfig { cache_dir: None, ..cfg(&dir) }).contains("cache_dir"));
-        let shown = error(cfg(&dir.join("0.png")));
-        assert!(shown.contains("0.png"), "{shown}");
+        assert_err_contains(
+            DataLoader::new(ds.clone(), LoaderConfig { cache_dir: None, ..cfg(&dir) }),
+            "cache_dir",
+        );
+        assert_err_contains(DataLoader::new(ds.clone(), cfg(&dir.join("0.png"))), "0.png");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -729,7 +724,7 @@ mod tests {
             mode(0o555);
             // The administrator may write everywhere.
             if std::fs::write(folder.join("probe"), "").is_err() {
-                let shown = error(cfg(&folder));
+                let shown = DataLoader::new(ds.clone(), cfg(&folder)).err().expect("an error").to_string();
                 assert!(shown.contains("cannot write to") && shown.contains("read-only"), "{shown}");
             }
             mode(0o755);

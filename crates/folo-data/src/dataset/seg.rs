@@ -294,13 +294,12 @@ pub fn polygon_bbox(class: u32, points: &[[f32; 2]]) -> BBox {
     BBox::from_xyxy(class, b)
 }
 
-/// The outline of one object.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SegLabel {
-    /// Class index.
-    pub class: u32,
-    /// Vertices, normalised to the image. The last one is joined to the first.
-    pub polygon: Vec<[f32; 2]>,
+crate::data_structs! {
+    /// The outline of one object.
+    @plain Clone, Debug, PartialEq SegLabel {
+        pub class: u32 => "Class index.",
+        pub polygon: Vec<[f32; 2]> => "Vertices, normalised to the image. The last one is joined to the first.",
+    }
 }
 
 impl SegLabel {
@@ -331,12 +330,7 @@ impl TaskLabel for SegLabel {
         Ok(())
     }
     fn letterbox(&mut self, lb: &Letterbox) {
-        for p in &mut self.polygon {
-            for axis in 0..2 {
-                let px = p[axis] * lb.orig[axis] as f32 * lb.ratio[axis] + lb.pad[axis];
-                p[axis] = px / lb.out[axis] as f32;
-            }
-        }
+        self.polygon.iter_mut().for_each(|p| *p = task::map_norm_point(lb, *p));
     }
     fn write_line(&self, out: &mut String) {
         let _ = write!(out, "{}", self.class);
@@ -385,8 +379,9 @@ pub fn open_seg(path: impl AsRef<Path>) -> Result<LoadedSeg> {
 mod tests {
     use super::super::task::{TaskDataset, TaskLoaderConfig, collate, epoch_batches};
     use super::*;
-    use crate::image::{Image, ImageFormat, write_image};
+    use crate::image::Image;
     use crate::rng::Rng;
+    use crate::test_util::{write_file, write_png};
     use folo_test_support::TestDir;
 
     /// Even-odd test of one point against every edge.
@@ -609,17 +604,14 @@ mod tests {
     #[test]
     fn unreadable_images_are_replaced_and_reported() {
         let dir = TestDir::new("seg-unreadable");
-        for kind in ["images", "labels"] {
-            std::fs::create_dir_all(dir.join(kind).join("train")).unwrap();
-        }
         for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
-            let image = Image::new(16, 16, [40 * i as u8; 3]);
-            write_image(&image, &dir.join(format!("images/train/{name}.png")), ImageFormat::Png).unwrap();
-            let line = format!("0 0.1 0.1 0.{} 0.1 0.5 0.5\n", i + 5);
-            std::fs::write(dir.join(format!("labels/train/{name}.txt")), line).unwrap();
+            write_png(&dir.join(format!("images/train/{name}.png")), 16, 16, [40 * i as u8; 3]);
+            write_file(
+                &dir.join(format!("labels/train/{name}.txt")),
+                format!("0 0.1 0.1 0.{} 0.1 0.5 0.5\n", i + 5),
+            );
         }
-        let yaml = "train: images/train\nval: images/train\nnames: {0: thing}\n";
-        std::fs::write(dir.join("data.yaml"), yaml).unwrap();
+        write_file(&dir.join("data.yaml"), "train: images/train\nval: images/train\nnames: {0: thing}\n");
         let ds = open_seg(dir.path()).unwrap();
         let cfg = TaskLoaderConfig { batch_size: 3, imgsz: 16, seed: 0, shuffle: false, flip_lr: 0.0 };
         let first = || epoch_batches(&ds.train, &cfg, 0).unwrap().next().unwrap();
@@ -643,17 +635,13 @@ mod tests {
         for (name, text) in
             [("a", Some("0 0.1 0.1 0.9 0.1 0.5 0.9\n")), ("b", None), ("c", Some("0 0.5 0.5 0.2 0.2\n"))]
         {
-            for kind in ["images", "labels"] {
-                std::fs::create_dir_all(dir.join(kind).join("train")).unwrap();
-            }
-            let image = dir.join("images/train").join(format!("{name}.png"));
-            write_image(&Image::new(20, 10, [9; 3]), &image, ImageFormat::Png).unwrap();
+            write_png(&dir.join(format!("images/train/{name}.png")), 20, 10, [9; 3]);
             if let Some(text) = text {
-                std::fs::write(dir.join("labels/train").join(format!("{name}.txt")), text).unwrap();
+                write_file(&dir.join(format!("labels/train/{name}.txt")), text);
             }
         }
-        std::fs::write(dir.join("images/train/d.png"), b"not a picture").unwrap();
-        std::fs::write(dir.join("data.yaml"), "train: images/train\nnames: [thing]\n").unwrap();
+        write_file(&dir.join("images/train/d.png"), b"not a picture");
+        write_file(&dir.join("data.yaml"), "train: images/train\nnames: [thing]\n");
         let ds = open_seg(dir.path()).unwrap();
         assert_eq!((ds.train.len(), ds.val.len(), &ds.classes[..]), (2, 0, &["thing".to_string()][..]));
         assert_eq!((ds.train.labels(0).len(), ds.train.labels(1).len()), (1, 0));

@@ -1,7 +1,10 @@
 //! Shared fixtures and bitwise comparisons for data unit tests.
 
-use crate::{BBox, Image, Rng, VfmMeta};
+use crate::dataset::{Dataset, Split};
+use crate::{BBox, Batch, DataLoader, Image, ImageFormat, LoaderConfig, Result, Rng, Sample, VfmMeta};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 /// Seeded byte stream for exact scalar and SIMD comparisons.
 pub(crate) fn noisy_bytes(seed: u64, n: usize) -> Vec<u8> {
@@ -117,4 +120,78 @@ pub(crate) fn write_vfm_bank(
         bin.extend(q.iter().map(|&v| v as u8));
     }
     std::fs::write(dir.join("features.bin"), bin).unwrap();
+}
+
+/// Writes `bytes` to `path`, creating parent directories.
+pub(crate) fn write_file(path: &Path, bytes: impl AsRef<[u8]>) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Writes a solid `w x h` PNG filled with `color`, creating parent directories.
+pub(crate) fn write_png(path: &Path, w: u32, h: u32, color: [u8; 3]) {
+    write_file(path, crate::image::encode(&Image::new(w, h, color), ImageFormat::Png).unwrap());
+}
+
+/// Sets the modification time of `path`.
+pub(crate) fn set_mtime(path: &Path, t: SystemTime) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+}
+
+/// Sets `path`'s modification time to `secs` seconds in the past.
+pub(crate) fn age_file(path: &Path, secs: u64) {
+    set_mtime(path, SystemTime::now() - Duration::from_secs(secs));
+}
+
+/// Asserts `res` is `Err` whose `Display` message contains `needle`.
+#[track_caller]
+pub(crate) fn assert_err_contains<T, E: std::fmt::Display>(res: std::result::Result<T, E>, needle: &str) {
+    let msg = res.err().expect("expected Err").to_string();
+    assert!(msg.contains(needle), "expected error containing {needle:?}, got: {msg}");
+}
+
+/// Converts string slices into owned `Vec<String>`.
+pub(crate) fn strings(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Collects all batches of `epoch` from `loader`.
+#[track_caller]
+pub(crate) fn collect_batches(loader: &DataLoader, epoch: u32) -> Vec<Batch> {
+    loader.epoch(epoch).map(Result::unwrap).collect()
+}
+
+/// Builds a `DataLoader` and collects `epoch`.
+#[track_caller]
+pub(crate) fn load_batches(ds: &Arc<dyn Dataset>, cfg: LoaderConfig, epoch: u32) -> Vec<Batch> {
+    collect_batches(&DataLoader::new(ds.clone(), cfg).unwrap(), epoch)
+}
+
+/// Dataset wrapper delegating `get` to `on_get`.
+pub(crate) struct HookDataset<F: Fn(usize) -> Result<Sample> + Send + Sync> {
+    pub(crate) inner: Arc<dyn Dataset>,
+    pub(crate) on_get: F,
+}
+
+impl<F: Fn(usize) -> Result<Sample> + Send + Sync> Dataset for HookDataset<F> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn get(&self, index: usize) -> Result<Sample> {
+        (self.on_get)(index)
+    }
+    fn boxes(&self, index: usize) -> &[BBox] {
+        self.inner.boxes(index)
+    }
+    fn weights(&self, index: usize) -> Option<&[f32]> {
+        self.inner.weights(index)
+    }
+    fn class_names(&self) -> &[String] {
+        self.inner.class_names()
+    }
+    fn split(&self) -> Split {
+        self.inner.split()
+    }
 }

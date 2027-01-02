@@ -3,20 +3,14 @@
 use super::*;
 use crate::loader::{DataLoader, LoaderConfig};
 use crate::ram_cache::CacheMode;
+use crate::test_util::{set_mtime, write_file as write};
 use crate::{AugmentConfig, FileDataset};
 use folo_test_support::TestDir;
 
-fn write(path: &Path, content: impl AsRef<[u8]>) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, content).unwrap();
-}
-
 /// A PNG with a byte behind its end, which no decoder looks at.
 fn png(path: &Path, shade: u8, behind: u8) {
-    let mut bytes = Vec::new();
-    image::RgbImage::from_pixel(40, 30, image::Rgb([shade, 90, 30]))
-        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-        .unwrap();
+    let mut bytes =
+        crate::image::encode(&crate::Image::new(40, 30, [shade, 90, 30]), crate::ImageFormat::Png).unwrap();
     bytes.push(behind);
     write(path, bytes);
 }
@@ -27,7 +21,7 @@ fn change_last_byte(path: &Path) {
     let mut bytes = std::fs::read(path).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(path, bytes).unwrap();
-    std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    set_mtime(path, time);
 }
 
 fn yolo(root: &Path) {

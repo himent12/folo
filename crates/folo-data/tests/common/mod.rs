@@ -118,8 +118,8 @@ pub fn sample(image: Image, boxes: Vec<BBox>) -> Sample {
 
 /// Asserts `res` is `Err` whose `Display` message contains `needle`.
 #[track_caller]
-pub fn assert_err_contains<T: std::fmt::Debug, E: std::fmt::Display>(res: Result<T, E>, needle: &str) {
-    let msg = res.unwrap_err().to_string();
+pub fn assert_err_contains<T, E: std::fmt::Display>(res: Result<T, E>, needle: &str) {
+    let msg = res.err().expect("expected Err").to_string();
     assert!(msg.contains(needle), "expected error containing {needle:?}, got: {msg}");
 }
 
@@ -267,6 +267,38 @@ pub fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// One-shot 64-bit FNV-1a hash of `bytes`.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    fnv1a_step(0xCBF2_9CE4_8422_2325, bytes)
+}
+
+/// Sets the modification time of an existing file.
+pub fn set_mtime(path: &Path, time: std::time::SystemTime) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+}
+
+/// Sets the modification time of an existing file to `hours` ago.
+pub fn age_hours(path: &Path, hours: u64) {
+    set_mtime(path, std::time::SystemTime::now() - std::time::Duration::from_secs(3600 * hours));
+}
+
+/// Builds a `w x h` RGB image by evaluating `f(x, y)` at each pixel.
+pub fn xy_img(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Image {
+    let mut img = Image::new(w, h, [0; 3]);
+    for y in 0..h {
+        for x in 0..w {
+            img.set_pixel(x, y, f(x, y));
+        }
+    }
+    img
+}
+
+/// Builds a deterministic pseudo-random `w x h` RGB image from `seed`.
+pub fn noisy_img(w: u32, h: u32, seed: u64) -> Image {
+    let mut rng = folo_data::Rng::new(seed);
+    Image { width: w, height: h, data: (0..w * h * 3).map(|_| rng.below(256) as u8).collect() }
+}
+
 /// Creates a directory symlink (Unix) or NTFS junction (Windows).
 #[cfg(windows)]
 pub fn link_folder(link: &Path, target: &Path) -> Result<(), String> {
@@ -358,14 +390,24 @@ pub fn assert_no_tmp_files(dir: &Path) {
     assert!(leftover.is_empty(), "leftover tmp files in {}: {leftover:?}", dir.display());
 }
 
-/// Creates a relative file symlink, returning `false` if the OS denies symlink creation.
+/// Creates a relative file symlink, returning `false` only on Windows when symlink privileges are not held.
 pub fn try_symlink_file(target_unix: &str, link: &Path) -> bool {
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     #[cfg(unix)]
     let res = std::os::unix::fs::symlink(target_unix, link);
     #[cfg(windows)]
     let res = std::os::windows::fs::symlink_file(target_unix.replace('/', "\\"), link);
-    res.is_ok()
+    match res {
+        Ok(()) => true,
+        #[cfg(windows)]
+        Err(err)
+            if err.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32) =>
+        {
+            false
+        }
+        Err(err) => panic!("failed to create file symlink {} -> {target_unix}: {err}", link.display()),
+    }
 }
 
 /// Sorted relative `/` paths of all regular files under `dir`.

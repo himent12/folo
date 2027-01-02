@@ -48,9 +48,7 @@ impl WorldSynthConfig {
         if self.episodes == 0 {
             bail_cfg!("world synth needs at least 1 episode");
         }
-        if !self.val_fraction.is_finite() || !(0.0..=1.0).contains(&self.val_fraction) {
-            bail_cfg!("val_fraction must be in [0, 1], got {}", self.val_fraction);
-        }
+        crate::synthetic::check_unit_fractions(&[("val_fraction", self.val_fraction)])?;
         self.env_config().validate()?;
         if self.max_shard_bytes == 0 {
             bail_cfg!("max_shard_bytes must be > 0");
@@ -69,8 +67,7 @@ impl WorldSynthConfig {
 
     /// Number of training episodes (remaining episodes go to `val`).
     pub fn train_count(&self) -> usize {
-        let val = (self.episodes as f64 * self.val_fraction as f64).round() as usize;
-        self.episodes - val.min(self.episodes)
+        crate::synthetic::train_count(self.episodes, self.val_fraction)
     }
 }
 

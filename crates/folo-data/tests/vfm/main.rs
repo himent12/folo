@@ -7,8 +7,8 @@ mod dual_scale;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::loader::loader_cfg;
-use common::{TempDir, save_img, write, write_yolo_item};
+use common::loader::{assert_workers_parity, first_batch, loader_cfg};
+use common::{TempDir, save_img, write, write_yolo_item, xy_img};
 use folo_data::vfm::VfmStore;
 use folo_data::{
     AugmentConfig, Batch, DataLoader, Dataset, Image, ImageFormat, LoaderConfig, Rng, TrainTransform, open,
@@ -53,15 +53,8 @@ fn linear_uv_feature(gh: usize, gw: usize, id_val: f32) -> Vec<f32> {
 
 /// Paints an RGB image encoding `(u, v, id_byte)` in `(R, G, B)` for direct pixel-to-VFM alignment checks.
 fn uv_rgb_image(w: u32, h: u32, id_byte: u8) -> Image {
-    let data = (0..h)
-        .flat_map(|y| {
-            let g = (((y as f32 + 0.5) / h as f32) * 255.0).round().clamp(0.0, 255.0) as u8;
-            (0..w).flat_map(move |x| {
-                [(((x as f32 + 0.5) / w as f32) * 255.0).round().clamp(0.0, 255.0) as u8, g, id_byte]
-            })
-        })
-        .collect();
-    Image { width: w, height: h, data }
+    let to_u8 = |i, n| (((i as f32 + 0.5) / n as f32) * 255.0).round().clamp(0.0, 255.0) as u8;
+    xy_img(w, h, |x, y| [to_u8(x, w), to_u8(y, h), id_byte])
 }
 
 fn l2_norm4(x: [f32; 4]) -> [f32; 4] {
@@ -83,10 +76,6 @@ fn geometry_only() -> AugmentConfig {
 
 fn mosaic() -> AugmentConfig {
     AugmentConfig { mosaic: 1.0, translate: 0.1, scale: 0.2, fliplr: 0.5, ..geometry_only() }
-}
-
-fn first_batch(ds: &Arc<dyn Dataset>, cfg: LoaderConfig) -> Batch {
-    DataLoader::new(ds.clone(), cfg).unwrap().epoch(0).next().unwrap().unwrap()
 }
 
 struct Grid<'a> {
@@ -267,20 +256,15 @@ fn multiscale_epoch(
     vfm_p4: bool,
     epoch: u32,
 ) -> Vec<Batch> {
-    let load = |workers| {
-        let cfg = LoaderConfig {
-            shuffle: false,
-            multi_scale: 0.25,
-            multi_scale_interval: 1,
-            vfm: Some(store.clone()),
-            vfm_p4,
-            ..loader_cfg(2, imgsz, workers, seed, Some(AugmentConfig::none()))
-        };
-        DataLoader::new(ds.clone(), cfg).unwrap().epoch(epoch).map(|b| b.unwrap()).collect::<Vec<_>>()
+    let cfg = LoaderConfig {
+        shuffle: false,
+        multi_scale: 0.25,
+        multi_scale_interval: 1,
+        vfm: Some(store.clone()),
+        vfm_p4,
+        ..loader_cfg(2, imgsz, 0, seed, Some(AugmentConfig::none()))
     };
-    let batches = load(0);
-    assert_eq!(batches, load(2), "multi-scale VFM worker parity (P4={vfm_p4}, epoch {epoch})");
-    batches
+    assert_workers_parity(ds, &cfg, &[2], epoch)
 }
 
 fn load_train_split(root: &Path) -> Arc<dyn Dataset> {

@@ -3,15 +3,15 @@
 mod common;
 
 use common::loader::{
-    assert_unmap_batch_boxes, assert_workers_parity, collect_batches as collect, counting_ds, flaky,
-    flat_batches as flat, in_mem_ds, load_batches, loader_cfg, permissive, rect_dataset,
+    WrapDs, assert_unmap_batch_boxes, assert_workers_parity, collect_batches as collect, counting_ds,
+    first_batch, flaky, flat_batches as flat, in_mem_ds, load_batches, loader_cfg, permissive, rect_dataset,
 };
 use common::*;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
     AugmentConfig, BBox, Batch, CacheMode, DataError, DataLoader, Dataset, FileDataset, Image, ImageEntry,
-    ImageFormat, LoaderConfig, PAD_VALUE, Result, Rng, Sample, Split, TrainTransform, encode,
-    multi_scale_bounds, multi_scale_imgsz, multi_scale_imgsz_at, ram_cache_bytes_rect,
+    ImageFormat, LoaderConfig, PAD_VALUE, Result, Rng, Split, TrainTransform, encode, multi_scale_bounds,
+    multi_scale_imgsz, multi_scale_imgsz_at, ram_cache_bytes_rect,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -122,9 +122,7 @@ fn deterministic_for_any_worker_count() {
 #[test]
 fn batch_layout() {
     let ds = rect_dataset(8);
-    let loader =
-        DataLoader::new(ds.clone(), LoaderConfig { augment: None, shuffle: false, ..cfg(2) }).unwrap();
-    let b = loader.epoch(0).next().unwrap().unwrap();
+    let b = first_batch(&ds, LoaderConfig { augment: None, shuffle: false, ..cfg(2) });
     assert_eq!((b.shape, b.images.len()), ([4, 3, 64, 64], 4 * 3 * 64 * 64));
     assert!(b.images.iter().all(|v| (0.0..=1.0).contains(v)));
     assert!(
@@ -299,10 +297,10 @@ fn ram_cache_loads_each_image_once() {
 #[test]
 fn ram_cache_refuses_what_does_not_fit() {
     let ds = in_mem_ds((0..3).map(|k| random_rect_sample(k, 64, 64, 1)).collect(), &["a"], Split::Train);
-    let e = DataLoader::new(ds, LoaderConfig { imgsz: 1 << 20, cache: CacheMode::Ram, ..cfg(1) })
-        .err()
-        .expect("refused");
-    assert!(e.to_string().contains("--cache ram needs"), "{e}");
+    assert_err_contains(
+        DataLoader::new(ds, LoaderConfig { imgsz: 1 << 20, cache: CacheMode::Ram, ..cfg(1) }).map(|_| ()),
+        "--cache ram needs",
+    );
 }
 
 #[test]
@@ -365,23 +363,6 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
                 } else {
                     recycler.recycle_u8(b.images_u8);
                     recycler.recycle_f32(b.images);
-                    let _ = Batch {
-                        images: Vec::new(),
-                        images_u8: Vec::new(),
-                        shape: b.shape,
-                        targets: b.targets,
-                        target_weights: b.target_weights,
-                        meta: b.meta,
-                        vfm_target: None,
-                        vfm_mask: None,
-                        vfm_shape: None,
-                        vfm_p4_target: None,
-                        vfm_p4_mask: None,
-                        vfm_p4_shape: None,
-                        vfm_p3_target: None,
-                        vfm_p3_mask: None,
-                        vfm_p3_shape: None,
-                    };
                 }
                 snap
             })
@@ -778,36 +759,6 @@ fn reference_failures(loader: &DataLoader, files: &Arc<dyn Dataset>) -> Vec<folo
     loader.failures().into_iter().map(named).collect()
 }
 
-/// Files decoded by the `image` crate alone, turned by an EXIF orientation the test states.
-struct ImageCrateDataset {
-    files: Vec<(Vec<u8>, u8)>,
-    boxes: Vec<BBox>,
-    classes: Vec<String>,
-}
-
-impl Dataset for ImageCrateDataset {
-    fn len(&self) -> usize {
-        self.files.len()
-    }
-    fn get(&self, index: usize) -> Result<Sample> {
-        let (bytes, orientation) = &self.files[index];
-        let mut img = image::load_from_memory(bytes).map_err(|e| DataError::Format(e.to_string()))?;
-        img.apply_orientation(image::metadata::Orientation::from_exif(*orientation).unwrap());
-        let rgb = img.into_rgb8();
-        let image = Image { width: rgb.width(), height: rgb.height(), data: rgb.into_raw() };
-        Ok(Sample { image, boxes: self.boxes.clone(), weights: None })
-    }
-    fn boxes(&self, _index: usize) -> &[BBox] {
-        &self.boxes
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
-    fn split(&self) -> Split {
-        Split::Train
-    }
-}
-
 /// The same promise against `image::load_from_memory` itself, which shares no code with the loader's decoder: upright
 /// photos, and the same substitute for a file that only `image`'s header checks reject.
 #[test]
@@ -827,11 +778,24 @@ fn deferred_jpegs_give_the_batches_of_the_image_crate() {
             write(&image, bytes);
             ImageEntry { image, label: None, size: None, boxes: boxes.clone(), weights: None }
         });
-        let on_disk = FileDataset::new(Split::Train, vec!["a".into()], entries.collect());
-        let oracle = ImageCrateDataset { files, boxes: boxes.clone(), classes: vec!["a".into()] };
-        let deferred = DataLoader::new(Arc::new(on_disk), cfg.clone()).unwrap();
-        let reference =
-            DataLoader::new(Arc::new(oracle), LoaderConfig { workers: 0, ..cfg.clone() }).unwrap();
+        let on_disk: Arc<dyn Dataset> =
+            Arc::new(FileDataset::new(Split::Train, vec!["a".into()], entries.collect()));
+        let boxes_oracle = boxes.clone();
+        let oracle: Arc<dyn Dataset> = Arc::new(WrapDs {
+            inner: on_disk.clone(),
+            on_get: move |i| {
+                let (bytes, orientation) = &files[i];
+                let mut img = image::load_from_memory(bytes).map_err(|e| DataError::Format(e.to_string()))?;
+                img.apply_orientation(image::metadata::Orientation::from_exif(*orientation).unwrap());
+                let rgb = img.into_rgb8();
+                Ok(sample(
+                    Image { width: rgb.width(), height: rgb.height(), data: rgb.into_raw() },
+                    boxes_oracle.clone(),
+                ))
+            },
+        });
+        let deferred = DataLoader::new(on_disk, cfg.clone()).unwrap();
+        let reference = DataLoader::new(oracle, LoaderConfig { workers: 0, ..cfg.clone() }).unwrap();
         let batches = collect(&deferred, 0);
         assert!(batches == collect(&reference, 0), "{name} with {:?}", cfg.augment);
         assert_eq!(deferred.failures().len(), reference.failures().len(), "{name}");

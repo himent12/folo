@@ -4,10 +4,11 @@
 
 mod common;
 
-use common::TempDir;
+use common::loader::{in_mem_ds, loader_cfg};
+use common::{TempDir, xy_img};
 use folo_data::{
-    AugmentConfig, Batch, DataLoader, Dataset, Image, ImageFormat, InMemoryDataset, LoaderConfig, Rng,
-    Sample, Split, encode, open,
+    AugmentConfig, Batch, DataLoader, Dataset, Image, ImageFormat, LoaderConfig, Rng, Sample, Split, encode,
+    open,
 };
 use std::sync::Arc;
 
@@ -46,22 +47,15 @@ fn digest(b: &Batch) -> u64 {
 }
 
 fn texture(seed: u64, w: u32, h: u32) -> Image {
-    let mut img = Image::new(w, h, [0; 3]);
-    for y in 0..h {
-        for x in 0..w {
-            let grain = folo_data::splitmix64(&mut (seed ^ ((y as u64) << 32 | x as u64)));
-            let check = ((x / 7 + y / 5) % 2) * 50;
-            img.set_pixel(
-                x,
-                y,
-                [
-                    ((x * 255 / w.max(1)) + check + (grain & 31) as u32) as u8,
-                    ((y * 200 / h.max(1)) + (grain >> 8 & 63) as u32) as u8,
-                    (((x + y) * 3 + check) as u8).wrapping_add((grain >> 16) as u8 & 15),
-                ],
-            );
-        }
-    }
+    let mut img = xy_img(w, h, |x, y| {
+        let grain = folo_data::splitmix64(&mut (seed ^ ((y as u64) << 32 | x as u64)));
+        let check = ((x / 7 + y / 5) % 2) * 50;
+        [
+            ((x * 255 / w.max(1)) + check + (grain & 31) as u32) as u8,
+            ((y * 200 / h.max(1)) + (grain >> 8 & 63) as u32) as u8,
+            (((x + y) * 3 + check) as u8).wrapping_add((grain >> 16) as u8 & 15),
+        ]
+    });
     let mut rng = Rng::new(seed);
     for _ in 0..3 {
         let (x0, y0) = (rng.below(w as usize) as i64, rng.below(h as usize) as i64);
@@ -87,11 +81,7 @@ fn sample(k: usize) -> Sample {
 }
 
 fn memory_dataset(n: usize) -> Arc<dyn Dataset> {
-    Arc::new(InMemoryDataset {
-        samples: (0..n).map(sample).collect(),
-        classes: (0..4).map(|c| c.to_string()).collect(),
-        split: Split::Train,
-    })
+    in_mem_ds((0..n).map(sample).collect(), &["0", "1", "2", "3"], Split::Train)
 }
 
 fn file_dataset(dir: &TempDir, n: usize) -> Arc<dyn Dataset> {
@@ -111,15 +101,7 @@ fn file_dataset(dir: &TempDir, n: usize) -> Arc<dyn Dataset> {
 }
 
 fn train(augment: AugmentConfig) -> LoaderConfig {
-    LoaderConfig {
-        batch_size: 4,
-        imgsz: 96,
-        workers: 2,
-        seed: 11,
-        augment: Some(augment),
-        u8_images: true,
-        ..Default::default()
-    }
+    LoaderConfig { u8_images: true, ..loader_cfg(4, 96, 2, 11, Some(augment)) }
 }
 
 fn configs() -> Vec<(&'static str, LoaderConfig)> {

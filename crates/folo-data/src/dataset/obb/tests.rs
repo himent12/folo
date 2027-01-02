@@ -1,8 +1,9 @@
 use super::loader::ObbSample;
 use super::*;
 use crate::augment::AugmentConfig;
-use crate::image::{Image, ImageFormat, write_image};
+use crate::image::{Image, ImageFormat};
 use crate::rng::Rng;
+use crate::test_util::{assert_err_contains, write_file, write_png};
 use crate::warp::Affine;
 use folo_test_support::TestDir;
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -228,20 +229,15 @@ fn a_written_dataset_opens_with_the_same_boxes() {
 #[test]
 fn broken_files_are_reported_and_left_out() {
     let dir = TestDir::new("obb-broken");
-    let (images, labels) = (dir.join("images/train"), dir.join("labels/train"));
-    std::fs::create_dir_all(&images).unwrap();
-    std::fs::create_dir_all(&labels).unwrap();
     for name in ["a", "b", "c"] {
-        write_image(&Image::new(40, 20, [9; 3]), &images.join(format!("{name}.png")), ImageFormat::Png)
-            .unwrap();
+        write_png(&dir.join(format!("images/train/{name}.png")), 40, 20, [9; 3]);
     }
-    std::fs::write(images.join("d.png"), b"not a png").unwrap();
-    std::fs::write(
-        labels.join("a.txt"),
+    write_file(&dir.join("images/train/d.png"), b"not a png");
+    write_file(
+        &dir.join("labels/train/a.txt"),
         "4 0.1 0.1 0.5 0.1 0.5 0.3 0.1 0.3\n0 0.1 0.1 0.2 0.2 0.3 0.3 0.4 0.4\n",
-    )
-    .unwrap();
-    std::fs::write(labels.join("b.txt"), "0 1 2 3\n").unwrap();
+    );
+    write_file(&dir.join("labels/train/b.txt"), "0 1 2 3\n");
     let ds = open_obb(dir.path()).unwrap();
     // `b` has a broken label, `d` is no image, and `c` has no label file: a background image.
     let names: Vec<_> = ds.train.entries.iter().map(|e| e.image.file_stem().unwrap().to_owned()).collect();
@@ -461,8 +457,7 @@ fn epochs_are_reproducible_and_visit_every_image_once() {
         let mut augment = AugmentConfig::default();
         change(&mut augment);
         let cfg = ObbLoaderConfig { augment: Some(augment), ..cfg };
-        let err = ObbLoader::new(src.clone(), cfg).err().unwrap().to_string();
-        assert!(err.contains(&format!("augment.{name} ")), "{err}");
+        assert_err_contains(ObbLoader::new(src.clone(), cfg), &format!("augment.{name} "));
     }
 }
 

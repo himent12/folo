@@ -301,10 +301,18 @@ fn damaged_files_decode_as_image_does() {
     assert!(taken > 300 && given_up > 30, "{taken} taken, {given_up} given up");
 }
 
+const SMALL_SPEC: Spec = Spec { size: [40, 24], luma: 0x22, restart: 0, step: 9, values: 5, ac_bits: 5 };
+
+fn insert_seg(clean: &[u8], marker: u8, body: &[u8]) -> Vec<u8> {
+    let mut bytes = clean[..2].to_vec();
+    segment(&mut bytes, marker, body);
+    bytes.extend_from_slice(&clean[2..]);
+    bytes
+}
+
 #[test]
 fn unusual_headers_are_left_to_image() {
-    let spec = Spec { size: [40, 24], luma: 0x22, restart: 0, step: 9, values: 5, ac_bits: 5 };
-    let clean = synth(spec, &mut Rng::new(3));
+    let clean = synth(SMALL_SPEC, &mut Rng::new(3));
     assert!(Frame::parse(&clean).is_some());
     let find = |marker: u8| clean.windows(2).position(|w| w == [0xFF, marker]).unwrap();
     let with = |at: usize, v: u8| {
@@ -312,12 +320,7 @@ fn unusual_headers_are_left_to_image() {
         bytes[at] = v;
         bytes
     };
-    let insert = |marker: u8, body: &[u8]| {
-        let mut bytes = clean[..2].to_vec();
-        segment(&mut bytes, marker, body);
-        bytes.extend_from_slice(&clean[2..]);
-        bytes
-    };
+    let insert = |marker: u8, body: &[u8]| insert_seg(&clean, marker, body);
     let (sof, sos) = (find(0xC0), find(0xDA));
     let adobe = |transform: u8| [&b"Adobe\0\x64\0\0\0\0"[..], &[transform]].concat();
     for (what, bytes) in [
@@ -353,14 +356,8 @@ fn unusual_headers_are_left_to_image() {
 /// put off, even when no component uses the table.
 #[test]
 fn headers_that_image_rejects_are_not_taken() {
-    let spec = Spec { size: [40, 24], luma: 0x22, restart: 0, step: 9, values: 5, ac_bits: 5 };
-    let clean = synth(spec, &mut Rng::new(3));
-    let insert = |marker: u8, body: &[u8]| {
-        let mut bytes = clean[..2].to_vec();
-        segment(&mut bytes, marker, body);
-        bytes.extend_from_slice(&clean[2..]);
-        bytes
-    };
+    let clean = synth(SMALL_SPEC, &mut Rng::new(3));
+    let insert = |marker: u8, body: &[u8]| insert_seg(&clean, marker, body);
     // `count` codes of one bit, the first of which stands for `symbol`; two of them use up the all-ones code.
     let table = |slot: u8, count: u8, symbol: u8| {
         [&[slot, count][..], &[0; 15], &[symbol, 1][..usize::from(count)]].concat()
@@ -394,7 +391,7 @@ fn headers_that_image_rejects_are_not_taken() {
 #[test]
 fn restart_markers_must_be_the_expected_ones() {
     // Six MCUs, so markers 0 and 1.
-    let spec = Spec { size: [40, 24], luma: 0x22, restart: 2, step: 9, values: 5, ac_bits: 5 };
+    let spec = Spec { restart: 2, ..SMALL_SPEC };
     let clean = synth(spec, &mut Rng::new(3));
     assert!(Frame::parse(&clean).is_some());
     let end = clean.len() - 2;

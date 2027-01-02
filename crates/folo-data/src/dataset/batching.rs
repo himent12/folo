@@ -51,6 +51,51 @@ pub(super) fn batch_count(len: usize, batch_size: usize, drop_last: bool) -> usi
     if drop_last { len / batch_size } else { len.div_ceil(batch_size) }
 }
 
+/// Shared cursor stepping through the batches of one epoch.
+pub(super) struct EpochCursor {
+    order: Vec<usize>,
+    batch_size: usize,
+    batches: usize,
+    next: usize,
+}
+
+impl EpochCursor {
+    /// Creates a cursor over one epoch's deterministic sample order, partitioned into batches of `batch_size`.
+    pub(super) fn new(
+        len: usize,
+        batch_size: usize,
+        drop_last: bool,
+        shuffle: bool,
+        seed: u64,
+        epoch: u64,
+    ) -> Self {
+        EpochCursor {
+            order: epoch_order(len, shuffle, seed, epoch),
+            batch_size,
+            batches: batch_count(len, batch_size, drop_last),
+            next: 0,
+        }
+    }
+
+    /// Returns the next batch's sample indices, or `None` once all batches of the epoch have been yielded.
+    pub(super) fn next_batch(&mut self) -> Option<&[usize]> {
+        if self.next >= self.batches {
+            return None;
+        }
+        let start = self.next * self.batch_size;
+        let end = (start + self.batch_size).min(self.order.len());
+        self.next += 1;
+        Some(&self.order[start..end])
+    }
+
+    /// Exact remaining batch count for [`Iterator::size_hint`].
+    pub(super) fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.batches - self.next;
+        (left, Some(left))
+    }
+}
+
+/// Validates shared `batch_size` (`>= 1`) and `imgsz` (`1..=16384`) loader settings.
 pub(super) fn check_batching(batch_size: usize, imgsz: u32) -> Result<()> {
     if batch_size == 0 {
         bail_cfg!("batch_size must be at least 1");
