@@ -128,6 +128,22 @@ fn fa_mask(
     try_flash_attn_key_mask(q, k, v, m, scale, causal, past, bnhd).unwrap().unwrap()
 }
 
+fn upload_qkv_m(
+    (q, k, v, go): (&Tensor, &Tensor, &Tensor, &Tensor),
+    mask_v: &[f32],
+    m_shape: [usize; 2],
+    dev: folo_core::Device,
+    dt: DType,
+) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
+    (
+        leaf(q, dev, dt),
+        leaf(k, dev, dt),
+        leaf(v, dev, dt),
+        to_dev(go, dev, dt),
+        gpu_vec(mask_v.to_vec(), m_shape, dev, DType::F32),
+    )
+}
+
 fn rand_qkv_masked(
     (b_tot, h, nq, nkv, hd): (usize, usize, usize, usize, usize),
     mask_v: &[f32],
@@ -181,26 +197,16 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
             &mut rng,
         );
 
-        let mut runs: Vec<(&str, _, _, DType, bool)> =
-            vec![("F32", tc.dev_tc, &*tc.ctx_tc, DType::F32, false)];
-        if tc.has_f16() {
-            runs.push(("F16 non-TC", tc.dev_notc, &*tc.ctx_notc, DType::F16, false));
-        }
-        if tc.has_tc() && hd <= 128 && hd.is_multiple_of(16) {
-            runs.push(("F16 TC", tc.dev_tc, &*tc.ctx_tc, DType::F16, true));
-        }
-        if hd == 32 || hd == 64 {
-            runs.push(("!f16 F32", dev_nof16, &*ctx_nof16, DType::F32, false));
-            runs.push(("!f16 F16", dev_nof16, &*ctx_nof16, DType::F16, false));
-        }
-
+        let runs = tc.all_runs(
+            (hd == 32 || hd == 64).then_some((dev_nof16, &*ctx_nof16)),
+            hd <= 128 && hd.is_multiple_of(16),
+        );
         for (mname, dev, ctx, dt, is_tc) in runs {
             let tag = format!(
                 "mask {mname} b={b_img}*{num_win} h={h} {nq}x{nkv} hd={hd} c={causal} p={past} bnhd={bnhd}"
             );
-            let (qg, kg, vg, gog) =
-                (leaf(&q_c, dev, dt), leaf(&k_c, dev, dt), leaf(&v_c, dev, dt), to_dev(&go_c, dev, dt));
-            let mg = gpu_vec(mask_v.clone(), [num_win, nkv], dev, DType::F32);
+            let (qg, kg, vg, gog, mg) =
+                upload_qkv_m((&q_c, &k_c, &v_c, &go_c), &mask_v, [num_win, nkv], dev, dt);
             let (og, fops) = trace_ops(ctx, || fa_mask(&qg, &kg, &vg, &mg, (scale, causal, past, bnhd)));
             assert_eq!(og.dtype(), dt, "{tag}: output dtype");
             if ctx.caps().shader_f16 || dt == DType::F32 {
@@ -252,9 +258,8 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
         for (mname, dev, dt, is_tc, tol) in tc.parity_targets(5e-4, 2e-2) {
             let ctx = if mname == "F16 non-TC" { &*tc.ctx_notc } else { &*tc.ctx_tc };
             let tag = format!("vit {mname} {gh}x{gw} reg={num_reg} b={b_img}*{num_win} hd={hd}");
-            let (qg, kg, vg, gog) =
-                (leaf(&q_c, dev, dt), leaf(&k_c, dev, dt), leaf(&v_c, dev, dt), to_dev(&go_c, dev, dt));
-            let mg = gpu_vec(mask_v.clone(), [num_win, seq], dev, DType::F32);
+            let (qg, kg, vg, gog, mg) =
+                upload_qkv_m((&q_c, &k_c, &v_c, &go_c), &mask_v, [num_win, seq], dev, dt);
             let og = fa_mask(&qg, &kg, &vg, &mg, (scale, false, 0, true));
             close(&og, &o_ref, tol, &format!("{tag} fwd"));
             let (gg, bops) = trace_ops(ctx, || bwd_weighted(&og, &gog));
@@ -307,20 +312,15 @@ fn flash_attn_key_mask_zero_leakage_nonfinite_all_masked_and_valid_nan() {
         let scale = (hd as f32).powf(-0.5);
         // Window 0: all valid. Window 1: last 25% masked (`-1e9`). Window 2: odd keys masked (`-inf`/`NaN`).
         // Window 3: ALL keys masked!
-        let mut mask_v = vec![0.0f32; num_win * nkv];
-        let mut valid_k = vec![true; num_win * nkv];
-        for k in (nkv * 3 / 4)..nkv {
-            mask_v[nkv + k] = -1e9;
-            valid_k[nkv + k] = false;
-        }
+        let (mut mask_v, mut valid_k) = (vec![0.0f32; num_win * nkv], vec![true; num_win * nkv]);
+        mask_v[nkv + nkv * 3 / 4..2 * nkv].fill(-1e9);
+        valid_k[nkv + nkv * 3 / 4..2 * nkv].fill(false);
         for k in (1..nkv).step_by(2) {
             mask_v[2 * nkv + k] = if k % 4 == 1 { f32::NEG_INFINITY } else { f32::NAN };
             valid_k[2 * nkv + k] = false;
         }
-        for k in 0..nkv {
-            mask_v[3 * nkv + k] = -1e9;
-            valid_k[3 * nkv + k] = false;
-        }
+        mask_v[3 * nkv..4 * nkv].fill(-1e9);
+        valid_k[3 * nkv..4 * nkv].fill(false);
 
         let (q_c, k_clean, v_clean, o_ref, go_c, gr) = rand_qkv_masked(
             (b_tot, h, nq, nkv, hd),
@@ -332,19 +332,13 @@ fn flash_attn_key_mask_zero_leakage_nonfinite_all_masked_and_valid_nan() {
         );
 
         // Poison every masked key row in K and V with Inf / -Inf / NaN.
-        let mut k_dirty = f32s(&k_clean);
-        let mut v_dirty = f32s(&v_clean);
+        let (mut k_dirty, mut v_dirty) = (f32s(&k_clean), f32s(&v_clean));
         for bt in 0..b_tot {
-            let w = bt % num_win;
             for hi in 0..h {
                 for ki in 0..nkv {
-                    if !valid_k[w * nkv + ki] {
+                    if !valid_k[(bt % num_win) * nkv + ki] {
                         let base = ((bt * h + hi) * nkv + ki) * hd;
-                        let bad = match (bt + hi + ki) % 3 {
-                            0 => f32::INFINITY,
-                            1 => f32::NEG_INFINITY,
-                            _ => f32::NAN,
-                        };
+                        let bad = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN][(bt + hi + ki) % 3];
                         k_dirty[base..base + hd].fill(bad);
                         v_dirty[base..base + hd].fill(bad);
                     }
@@ -359,9 +353,8 @@ fn flash_attn_key_mask_zero_leakage_nonfinite_all_masked_and_valid_nan() {
                 continue;
             }
             let tag = format!("poison_masked({mname} {nq}x{nkv} hd={hd})");
-            let (qg, kg, vg, gog) =
-                (leaf(&q_c, dev, dt), leaf(&k_bad, dev, dt), leaf(&v_bad, dev, dt), to_dev(&go_c, dev, dt));
-            let mg = gpu_vec(mask_v.clone(), [num_win, nkv], dev, DType::F32);
+            let (qg, kg, vg, gog, mg) =
+                upload_qkv_m((&q_c, &k_bad, &v_bad, &go_c), &mask_v, [num_win, nkv], dev, dt);
             let og = fa_mask(&qg, &kg, &vg, &mg, (scale, false, 0, false));
             close(&og, &o_ref, tol, &format!("{tag} O"));
             let gg = bwd_weighted(&og, &gog);
@@ -378,30 +371,17 @@ fn flash_attn_key_mask_zero_leakage_nonfinite_all_masked_and_valid_nan() {
                 let w = bt % num_win;
                 for hi in 0..h {
                     if w == 3 {
-                        for qi in 0..nq {
-                            let base = ((bt * h + hi) * nq + qi) * hd;
-                            assert!(
-                                o_v[base..base + hd].iter().all(|&x| x == 0.0),
-                                "{tag} all-masked O non-zero"
-                            );
-                            assert!(
-                                dq_v[base..base + hd].iter().all(|&x| x == 0.0),
-                                "{tag} all-masked dQ non-zero"
-                            );
-                        }
+                        let base = (bt * h + hi) * nq * hd;
+                        assert!(o_v[base..base + nq * hd].iter().all(|&x| x == 0.0), "{tag} all-masked O");
+                        assert!(dq_v[base..base + nq * hd].iter().all(|&x| x == 0.0), "{tag} all-masked dQ");
                     }
                     for ki in 0..nkv {
                         if !valid_k[w * nkv + ki] {
                             let base = ((bt * h + hi) * nkv + ki) * hd;
                             assert!(
-                                dk_v[base..base + hd].iter().all(|&x| x == 0.0),
-                                "{tag} masked dK[bt={bt},h={hi},k={ki}] non-zero: {:?}",
-                                &dk_v[base..base + hd.min(4)]
-                            );
-                            assert!(
-                                dv_v[base..base + hd].iter().all(|&x| x == 0.0),
-                                "{tag} masked dV[bt={bt},h={hi},k={ki}] non-zero: {:?}",
-                                &dv_v[base..base + hd.min(4)]
+                                dk_v[base..base + hd].iter().all(|&x| x == 0.0)
+                                    && dv_v[base..base + hd].iter().all(|&x| x == 0.0),
+                                "{tag} masked dK/dV[bt={bt},h={hi},k={ki}] non-zero"
                             );
                         }
                     }
@@ -422,10 +402,8 @@ fn flash_attn_key_mask_zero_leakage_nonfinite_all_masked_and_valid_nan() {
     let v_c = Tensor::randn([b_tot, h, n, hd], 0.0, 0.7, &mut rng);
     let go_c = Tensor::randn([b_tot, h, n, hd], 0.0, 0.5, &mut rng);
     for (mname, dev, dt, _, _) in tc.parity_targets(1e-4, 2e-2) {
-        let (qg, kg, vg, gog) =
-            (leaf(&q_c, dev, dt), leaf(&k_c, dev, dt), leaf(&v_c, dev, dt), to_dev(&go_c, dev, dt));
-        let mg = gpu_vec(mask_v.clone(), [num_win, n], dev, DType::F32);
-        let og = try_flash_attn_key_mask(&qg, &kg, &vg, &mg, scale, false, 0, false).unwrap().unwrap();
+        let (qg, kg, vg, gog, mg) = upload_qkv_m((&q_c, &k_c, &v_c, &go_c), &mask_v, [num_win, n], dev, dt);
+        let og = fa_mask(&qg, &kg, &vg, &mg, (scale, false, 0, false));
         let o_v = f32s(&og);
         assert!(o_v[..n * hd].iter().all(|x| x.is_nan()), "{mname}: window 0 head 0 must be NaN");
         assert!(o_v[n * hd..].iter().all(|x| x.is_finite()), "{mname}: other heads/windows must stay finite");
@@ -458,11 +436,7 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_inplace_cap_determinism_and_vram() {
             &mut rng,
         );
 
-        let mut scaler_runs = vec![("non-TC", tc.dev_notc, &*tc.ctx_notc, false)];
-        if tc.has_tc() {
-            scaler_runs.push(("TC", tc.dev_tc, &*tc.ctx_tc, true));
-        }
-        for (lbl, dev, ctx, is_tc) in scaler_runs {
+        for (lbl, dev, ctx, _, is_tc) in tc.all_runs(None, true).into_iter().filter(|r| r.3 == DType::F16) {
             let [q16, k16, v16] = [&q_c, &k_c, &v_c].map(|t| leaf(t, dev, DType::F16));
             let mg = gpu_vec(mask_v.clone(), [num_win, seq], dev, DType::F32);
             let o16 = fa_mask(&q16, &k16, &v16, &mg, (scale, false, 0, true));
@@ -498,13 +472,7 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_inplace_cap_determinism_and_vram() {
         let w = dev_randn(o_shape, 0.5, tc.dev_tc, DType::F32, &mut rng);
         gpu_finite_diff_sampled(
             &[q, k, v],
-            |xs| {
-                try_flash_attn_key_mask(&xs[0], &xs[1], &xs[2], &m, scale, causal, past, bnhd)
-                    .unwrap()
-                    .unwrap()
-                    .mul(&w)
-                    .unwrap()
-            },
+            |xs| fa_mask(&xs[0], &xs[1], &xs[2], &m, (scale, causal, past, bnhd)).mul(&w).unwrap(),
             Some(24),
             1e-2,
             &format!("fd masked hd={hd} c={causal} bnhd={bnhd}"),
@@ -562,13 +530,10 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_inplace_cap_determinism_and_vram() {
     if tc.has_f16() {
         let (num_win, seq, mask_v) = vit_window_mask(46, 46, 10, 4); // 25 windows, seq=104
         let (b_tot, h, hd) = (24 * num_win, 6usize, 64usize);
-        let q = leaf(&Tensor::zeros([b_tot, h, seq, hd]), tc.dev_tc, DType::F16);
-        let k = leaf(&Tensor::zeros([b_tot, h, seq, hd]), tc.dev_tc, DType::F16);
-        let v = leaf(&Tensor::zeros([b_tot, h, seq, hd]), tc.dev_tc, DType::F16);
+        let [q, k, v] =
+            [(); 3].map(|_| zeros_on([b_tot, h, seq, hd], DType::F16, tc.dev_tc).requires_grad_());
         let m = gpu_vec(mask_v, [num_win, seq], tc.dev_tc, DType::F32);
-        let delta = measure_vram_delta(&tc.ctx_tc, || {
-            try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, true).unwrap().unwrap()
-        });
+        let delta = measure_vram_delta(&tc.ctx_tc, || fa_mask(&q, &k, &v, &m, (0.125, false, 0, true)));
         let scores_bytes = (b_tot * h * seq * seq * 4) as u64; // ~155.75 MB
         assert!(
             delta < scores_bytes / 2,
@@ -612,10 +577,8 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
     for &dt in dtypes {
         // 1. n_kv == 0, n_q > 0 -> O all zeros, dQ all zeros, dK/dV empty.
         let q = leaf(&Tensor::randn([2, 2, 4, 16], 0.0, 0.5, &mut rng), dev, dt);
-        let k0 = zeros_on([2, 2, 0, 16], dt, dev).requires_grad_();
-        let v0 = zeros_on([2, 2, 0, 16], dt, dev).requires_grad_();
-        let m0 = zeros_on([2, 0], DType::F32, dev);
-        let o = try_flash_attn_key_mask(&q, &k0, &v0, &m0, 0.25, false, 0, false).unwrap().unwrap();
+        let [k0, v0] = [(); 2].map(|_| zeros_on([2, 2, 0, 16], dt, dev).requires_grad_());
+        let o = fa_mask(&q, &k0, &v0, &zeros_on([2, 0], DType::F32, dev), (0.25, false, 0, false));
         assert_all_zero(&o, "zero-kv masked O");
         let g = bwd_weighted(&o, &to_dev(&Tensor::ones([2, 2, 4, 16]), dev, dt));
         assert_all_zero(g.get(&q).unwrap(), "zero-kv masked dQ");
@@ -623,10 +586,8 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
 
         // 2. n_q == 0, n_kv > 0 -> O empty, dK and dV all zeros.
         let q0 = zeros_on([2, 2, 0, 16], dt, dev).requires_grad_();
-        let k4 = leaf(&Tensor::randn([2, 2, 4, 16], 0.0, 0.5, &mut rng), dev, dt);
-        let v4 = leaf(&Tensor::randn([2, 2, 4, 16], 0.0, 0.5, &mut rng), dev, dt);
-        let m4 = zeros_on([2, 4], DType::F32, dev);
-        let o0 = try_flash_attn_key_mask(&q0, &k4, &v4, &m4, 0.25, false, 0, true).unwrap().unwrap();
+        let [k4, v4] = [(); 2].map(|_| leaf(&Tensor::randn([2, 2, 4, 16], 0.0, 0.5, &mut rng), dev, dt));
+        let o0 = fa_mask(&q0, &k4, &v4, &zeros_on([2, 4], DType::F32, dev), (0.25, false, 0, true));
         assert_eq!(o0.dims(), &[2, 0, 2, 16]);
         let g0 = o0.backward_with(&zeros_on([2, 0, 2, 16], dt, dev)).unwrap();
         assert_eq!(g0.get(&q0).unwrap().numel(), 0);
@@ -634,14 +595,13 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
         assert_all_zero(g0.get(&v4).unwrap(), "zero-q masked dV");
 
         // 3. b == 0, num_win == 0 -> empty outputs & grads cleanly under PoisonGuard.
-        let qb0 = zeros_on([0, 2, 4, 16], dt, dev).requires_grad_();
-        let kb0 = zeros_on([0, 2, 4, 16], dt, dev).requires_grad_();
-        let vb0 = zeros_on([0, 2, 4, 16], dt, dev).requires_grad_();
-        let mb0 = zeros_on([0, 4], DType::F32, dev);
-        let ob0 = try_flash_attn_key_mask(&qb0, &kb0, &vb0, &mb0, 0.25, false, 0, false).unwrap().unwrap();
+        let [qb0, kb0, vb0] = [(); 3].map(|_| zeros_on([0, 2, 4, 16], dt, dev).requires_grad_());
+        let ob0 = fa_mask(&qb0, &kb0, &vb0, &zeros_on([0, 4], DType::F32, dev), (0.25, false, 0, false));
         assert_eq!(ob0.numel(), 0);
-        let gb0 = ob0.backward_with(&zeros_on([0, 2, 4, 16], dt, dev)).unwrap();
-        assert_eq!(gb0.get(&qb0).unwrap().numel(), 0);
+        assert_eq!(
+            ob0.backward_with(&zeros_on([0, 2, 4, 16], dt, dev)).unwrap().get(&qb0).unwrap().numel(),
+            0
+        );
 
         // 4. Non-empty ragged padded shape under PoisonGuard (verifies zero uninit reads in tail/masked lanes).
         let (num_win, seq, mask_v) = vit_window_mask(13, 13, 10, 4); // 2x2=4 windows, seq=104
@@ -653,9 +613,7 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
             (0.6, 0.5),
             &mut rng,
         );
-        let (qg, kg, vg, gog) =
-            (leaf(&q_c, dev, dt), leaf(&k_c, dev, dt), leaf(&v_c, dev, dt), to_dev(&go_c, dev, dt));
-        let mg = gpu_vec(mask_v, [num_win, seq], dev, DType::F32);
+        let (qg, kg, vg, gog, mg) = upload_qkv_m((&q_c, &k_c, &v_c, &go_c), &mask_v, [num_win, seq], dev, dt);
         let og = fa_mask(&qg, &kg, &vg, &mg, (0.125, false, 0, true));
         let tol = if dt == DType::F16 { 2e-2 } else { 5e-4 };
         close(&og, &o_ref, tol, &format!("poison non-empty {dt} fwd"));
@@ -747,18 +705,7 @@ fn vit_qkv_flash_attn_key_mask_parity_dispatches_plans_inplace_and_edges() {
     let go_c = Tensor::randn([b_tot, seq, c], 0.0, 0.4, &mut rng);
     let gr = bwd_weighted(&o_ref, &go_c);
 
-    let mut runs: Vec<(&str, _, _, DType, bool)> = vec![
-        ("F32", tc.dev_tc, &*tc.ctx_tc, DType::F32, false),
-        ("!f16 F32", dev_nof16, &*ctx_nof16, DType::F32, false),
-        ("!f16 F16", dev_nof16, &*ctx_nof16, DType::F16, false),
-    ];
-    if tc.has_f16() {
-        runs.push(("F16 non-TC", tc.dev_notc, &*tc.ctx_notc, DType::F16, false));
-    }
-    if tc.has_tc() {
-        runs.push(("F16 TC", tc.dev_tc, &*tc.ctx_tc, DType::F16, true));
-    }
-    for (lbl, dev, ctx, dt, is_tc) in runs {
+    for (lbl, dev, ctx, dt, is_tc) in tc.all_runs(Some((dev_nof16, &*ctx_nof16)), true) {
         let qkv_g = leaf(&qkv_c, dev, dt);
         let mg = gpu_vec(mask_v.clone(), [num_win, seq], dev, DType::F32);
         let gog = to_dev(&go_c, dev, dt);
@@ -820,17 +767,12 @@ fn flash_attn_key_mask_mixed_f32_grad_and_mask_edges() {
     //    `Q = K = V = 0`, 2 valid keys (+ 2 masked keys), F32 upstream seed `65536.0` on query 0
     //    exceeds F16::MAX (65504) while `dV = 0.5 * 65536.0 = 32768.0` fits cleanly in F16.
     if tc.has_f16() {
-        let mut f16_devs = vec![("F16 non-TC", tc.dev_notc)];
-        if tc.has_tc() {
-            f16_devs.push(("F16 TC", tc.dev_tc));
-        }
-        for (lbl, dev) in f16_devs {
+        for (lbl, dev, _, _, _) in tc.all_runs(None, true).into_iter().filter(|r| r.3 == DType::F16) {
             // Standalone `try_flash_attn_key_mask`: n_q=1, n_kv=2, 2 valid keys -> dV = 32768.0.
             let q = zeros_on([1, 1, 1, 16], DType::F16, dev).requires_grad_();
-            let k = zeros_on([1, 1, 2, 16], DType::F16, dev).requires_grad_();
-            let v = zeros_on([1, 1, 2, 16], DType::F16, dev).requires_grad_();
+            let [k, v] = [(); 2].map(|_| zeros_on([1, 1, 2, 16], DType::F16, dev).requires_grad_());
             let m = gpu_vec(vec![0.0, 0.0], [1, 2], dev, DType::F32);
-            let o = try_flash_attn_key_mask(&q, &k, &v, &m, 0.25, false, 0, false).unwrap().unwrap();
+            let o = fa_mask(&q, &k, &v, &m, (0.25, false, 0, false));
             let g32 = gpu_vec(vec![65536.0; 16], [1, 1, 1, 16], dev, DType::F32);
             let gr = o.backward_with(&g32).unwrap();
             let dv = f32s(gr.get(&v).unwrap());
@@ -848,8 +790,7 @@ fn flash_attn_key_mask_mixed_f32_grad_and_mask_edges() {
             let o_p = try_vit_qkv_flash_attn_key_mask(&qkv, 1, &m4, 0.25).unwrap().unwrap();
             let mut g4 = vec![0.0f32; 4 * 16];
             g4[..16].fill(65536.0);
-            let g4_t = gpu_vec(g4, [1, 4, 16], dev, DType::F32);
-            let gr_p = o_p.backward_with(&g4_t).unwrap();
+            let gr_p = o_p.backward_with(&gpu_vec(g4, [1, 4, 16], dev, DType::F32)).unwrap();
             let dqkv = f32s(gr_p.get(&qkv).unwrap());
             assert_eq!(gr_p.get(&qkv).unwrap().dtype(), DType::F16);
             for t in 0..4 {
@@ -865,9 +806,11 @@ fn flash_attn_key_mask_mixed_f32_grad_and_mask_edges() {
 
             // Unsupported integer upstream grad dtype returns `Err(UnsupportedDType)`.
             let q2 = zeros_on([1, 1, 1, 16], DType::F16, dev).requires_grad_();
-            let o2 = try_flash_attn_key_mask(&q2, &k, &v, &m, 0.25, false, 0, false).unwrap().unwrap();
-            let g_u32 = zeros_on([1, 1, 1, 16], DType::U32, dev);
-            assert!(matches!(o2.backward_with(&g_u32), Err(CoreError::UnsupportedDType { .. })));
+            let o2 = fa_mask(&q2, &k, &v, &m, (0.25, false, 0, false));
+            assert!(matches!(
+                o2.backward_with(&zeros_on([1, 1, 1, 16], DType::U32, dev)),
+                Err(CoreError::UnsupportedDType { .. })
+            ));
         }
     }
 
@@ -885,7 +828,7 @@ fn flash_attn_key_mask_mixed_f32_grad_and_mask_edges() {
             1e-6,
             42.0,
             -1e9,
-            0.25,
+            0.25, //
             0.0,
             -1e-6,
             0.5,

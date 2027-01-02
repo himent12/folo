@@ -16,17 +16,16 @@
 //! when `d % 4 != 0`), from 256 rows on, with every gradient wanted.
 
 use super::one_pass_bwd::{OnePassBwd, RowStats, norm_backward_one_pass, one_pass_fits};
-use super::residual::{check_warp_row_grid, vec4_io};
+use super::residual::{check_warp_row_grid, spec_opt_f16, vec4_io};
 use super::shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, param_f32_prelude};
 use super::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, NORM_ROW_CACHE_MAX, NORM_WARP_CACHE_MAX};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::kernels::gemm::check_dtype;
 use crate::kernels::{
-    WGSL_LANE_SUM, WGSL_MAIN_1D, check_no_rw_alias, check_storage_buf, check_storage_slots, check_u32_span,
-    emit_binds, prod, push_uz, spec_opt_flags, split_k_plan, split_sum, strided, use_subgroups, wg_entry,
-    wg256_entry, wg256_reduce_sum_fn, wgsl_sh_decls, wgsl_sum8_col,
+    WGSL_LANE_SUM, WGSL_MAIN_1D, check_dtypes, check_no_rw_alias_opt, check_storage_buf, check_storage_slots,
+    check_u32_span, emit_binds, prod, push_uz, spec_opt_flags, split_k_plan, split_sum, strided,
+    use_subgroups, wg_entry, wg256_entry, wg256_reduce_sum_fn, wgsl_sh_decls, wgsl_sum8_col,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -67,59 +66,23 @@ fn gen_gated_res_bwd_dd(s: &Spec) -> String {
     )
 }
 
-fn gen_gated_res_bwd(s: &Spec) -> String {
-    let vec = s.get_bool("VEC4");
-    let f16 = s.is_f16();
-    let need_dd = s.get_bool("NEED_DD");
-    let need_db = s.get_bool("NEED_DB");
-    let need_gate = s.get_bool("NEED_GATE");
-    let io_pre = [
-        vec4_io("EG", "VG_IN", None, f16 && s.get_bool("G_F16"), vec),
-        vec4_io("ED", "VD", None, f16 && s.get_bool("D_F16"), vec),
-        vec4_io("EDB", "VDB", None, f16 && s.get_bool("DB_F16"), vec),
-        vec4_io("EGT", "VGT", None, f16 && s.get_bool("GATE_F16"), vec),
-        vec4_io("EDD", "VDD", Some("DDOUT"), f16 && s.get_bool("DD_F16"), vec),
-        param_f32_prelude(vec).to_string(),
-    ]
-    .concat();
-    let binds = emit_binds(
-        &[("G", "EG"), ("DELTA", "ED"), ("DB", "EDB"), ("GATE", "EGT")],
-        &[("D_DELTA", "EDD"), ("OUT_DB", "PF"), ("OUT_GATE", "PF")],
-    );
-    let mut sh = String::new();
-    if need_db {
-        sh.push_str("var<workgroup> sh_db: array<vec4<f32>, 256>;\n");
+/// Shared `(32, 8)` split-K column-reduction WGSL skeleton for `gated_res_bwd` and `norm_res_bwd_dwb`.
+fn emit_split_col_32x8(
+    prelude: &str,
+    accs: [Option<(&str, &str, &str)>; 2],
+    pre_loop: &str,
+    loop_body: &str,
+) -> String {
+    let (mut sh, mut decls, mut sh_wr, mut out_wr) =
+        (String::new(), String::new(), String::new(), String::new());
+    for (sh_name, acc, out) in accs.into_iter().flatten() {
+        sh.push_str(&format!("var<workgroup> {sh_name}: array<vec4<f32>, 256>;\n"));
+        decls.push_str(&format!("  var {acc} = vec4<f32>(0.0);\n"));
+        sh_wr.push_str(&format!("  {sh_name}[slot] = {acc};\n"));
+        out_wr.push_str(&format!("    {out}[out_i] = PFOUT({});\n", wgsl_sum8_col(sh_name)));
     }
-    if need_gate {
-        sh.push_str("var<workgroup> sh_gt: array<vec4<f32>, 256>;\n");
-    }
-    let dd_stmt = if need_dd { "      D_DELTA[idx] = DDOUT(gs);\n" } else { "" };
-    let db_stmt = if need_db { "      a_db += gs;\n" } else { "" };
-    let gt_stmt = if need_gate {
-        "      var d = VD(DELTA[idx]); if (HAS_DB) { d += db_v; } a_gt += gv * d;\n"
-    } else {
-        ""
-    };
-    let sh_wr = format!(
-        "{}{}",
-        if need_db { "  sh_db[slot] = a_db;\n" } else { "" },
-        if need_gate { "  sh_gt[slot] = a_gt;\n" } else { "" },
-    );
-    let out_wr = format!(
-        "{}{}",
-        if need_db {
-            format!("    OUT_DB[out_i] = PFOUT({});\n", wgsl_sum8_col("sh_db"))
-        } else {
-            String::new()
-        },
-        if need_gate {
-            format!("    OUT_GATE[out_i] = PFOUT({});\n", wgsl_sum8_col("sh_gt"))
-        } else {
-            String::new()
-        },
-    );
     format!(
-        "{io_pre}{binds}{sh}\
+        "{prelude}{sh}\
          @compute @workgroup_size(32, 8)\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
          \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
@@ -128,16 +91,14 @@ fn gen_gated_res_bwd(s: &Spec) -> String {
          \x20 let splits = pu(3u); let chunk = pu(4u);\n\
          \x20 let sidx = g / col_groups; let col = (g % col_groups) * 32u + lid.x;\n\
          \x20 let valid = sidx < splits && col < units;\n\
-         \x20 var a_db = vec4<f32>(0.0); var a_gt = vec4<f32>(0.0);\n\
+         {decls}\
          \x20 if (valid) {{\n\
-         \x20   var gt_v = vec4<f32>(1.0); if (HAS_GATE) {{ gt_v = VGT(GATE[col]); }}\n\
-         \x20   var db_v = vec4<f32>(0.0); if (HAS_DB) {{ db_v = VDB(DB[col]); }}\n\
+         {pre_loop}\
          \x20   let start = sidx * chunk; let end = min(start + chunk, outer);\n\
          \x20   for (var o = start + lid.y; o < end; o += 8u) {{\n\
          \x20     let idx = o * units + col;\n\
          \x20     let gv = VG_IN(G[idx]);\n\
-         \x20     let gs = select(gv, gv * gt_v, HAS_GATE);\n\
-         {dd_stmt}{db_stmt}{gt_stmt}\
+         {loop_body}\
          \x20   }}\n\
          \x20 }}\n\
          \x20 let slot = lid.y * 32u + lid.x;\n\
@@ -148,6 +109,42 @@ fn gen_gated_res_bwd(s: &Spec) -> String {
          {out_wr}\
          \x20 }}\n\
          }}\n"
+    )
+}
+
+fn gen_gated_res_bwd(s: &Spec) -> String {
+    let (vec, f16) = (s.get_bool("VEC4"), s.is_f16());
+    let (need_dd, need_db, need_gate) =
+        (s.get_bool("NEED_DD"), s.get_bool("NEED_DB"), s.get_bool("NEED_GATE"));
+    let prelude = [
+        vec4_io("EG", "VG_IN", None, f16 && s.get_bool("G_F16"), vec),
+        vec4_io("ED", "VD", None, f16 && s.get_bool("D_F16"), vec),
+        vec4_io("EDB", "VDB", None, f16 && s.get_bool("DB_F16"), vec),
+        vec4_io("EGT", "VGT", None, f16 && s.get_bool("GATE_F16"), vec),
+        vec4_io("EDD", "VDD", Some("DDOUT"), f16 && s.get_bool("DD_F16"), vec),
+        param_f32_prelude(vec).to_string(),
+        emit_binds(
+            &[("G", "EG"), ("DELTA", "ED"), ("DB", "EDB"), ("GATE", "EGT")],
+            &[("D_DELTA", "EDD"), ("OUT_DB", "PF"), ("OUT_GATE", "PF")],
+        ),
+    ]
+    .concat();
+    let loop_body = format!(
+        "      let gs = select(gv, gv * gt_v, HAS_GATE);\n{}{}{}",
+        if need_dd { "      D_DELTA[idx] = DDOUT(gs);\n" } else { "" },
+        if need_db { "      a_db += gs;\n" } else { "" },
+        if need_gate {
+            "      var d = VD(DELTA[idx]); if (HAS_DB) { d += db_v; } a_gt += gv * d;\n"
+        } else {
+            ""
+        },
+    );
+    emit_split_col_32x8(
+        &prelude,
+        [need_db.then_some(("sh_db", "a_db", "OUT_DB")), need_gate.then_some(("sh_gt", "a_gt", "OUT_GATE"))],
+        "    var gt_v = vec4<f32>(1.0); if (HAS_GATE) { gt_v = VGT(GATE[col]); }\n\
+         \x20   var db_v = vec4<f32>(0.0); if (HAS_DB) { db_v = VDB(DB[col]); }\n",
+        &loop_body,
     )
 }
 
@@ -251,68 +248,65 @@ fn gen_norm_res_bwd_dx(s: &Spec) -> String {
 }
 
 fn gen_norm_res_bwd_dwb(s: &Spec) -> String {
-    let vec = s.get_bool("VEC4");
-    let f16 = s.is_f16();
-    let mode = s.get_u32("MODE", 3);
-    let do_w = (mode & 1) != 0;
-    let do_b = (mode & 2) != 0;
-    let vec_const = if vec { "const VEC: bool = true;\n" } else { "const VEC: bool = false;\n" };
-    let io_pre = [
+    let (vec, f16, mode) = (s.get_bool("VEC4"), s.is_f16(), s.get_u32("MODE", 3));
+    let (do_w, do_b) = ((mode & 1) != 0, (mode & 2) != 0);
+    let prelude = format!(
+        "const VEC: bool = {vec};\n{}{}{}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{}",
         vec4_io("EX", "VX", None, f16 && s.get_bool("X_F16"), vec),
         vec4_io("EG", "VG_IN", None, f16 && s.get_bool("G_F16"), vec),
-        param_f32_prelude(vec).to_string(),
-    ]
-    .concat();
-    let binds =
-        emit_binds(&[("X", "EX"), ("G", "EG"), ("STATS", "f32")], &[("OUT_W", "PF"), ("OUT_B", "PF")]);
-    let mut sh = String::new();
-    if do_w {
-        sh.push_str("var<workgroup> sh_w: array<vec4<f32>, 256>;\n");
-    }
-    if do_b {
-        sh.push_str("var<workgroup> sh_b: array<vec4<f32>, 256>;\n");
-    }
-    let w_step =
-        if do_w { "      aw += gv * norm_xh(VX(X[idx]), STATS[o * 2u], STATS[o * 2u + 1u]);\n" } else { "" };
-    let b_step = if do_b { "      ab += gv;\n" } else { "" };
-    let sh_wr = format!(
-        "{}{}",
-        if do_w { "  sh_w[slot] = aw;\n" } else { "" },
-        if do_b { "  sh_b[slot] = ab;\n" } else { "" },
+        param_f32_prelude(vec),
+        emit_binds(&[("X", "EX"), ("G", "EG"), ("STATS", "f32")], &[("OUT_W", "PF"), ("OUT_B", "PF")]),
     );
-    let out_wr = format!(
+    let loop_body = format!(
         "{}{}",
-        if do_w { format!("    OUT_W[out_i] = PFOUT({});\n", wgsl_sum8_col("sh_w")) } else { String::new() },
-        if do_b { format!("    OUT_B[out_i] = PFOUT({});\n", wgsl_sum8_col("sh_b")) } else { String::new() },
+        if do_w { "      aw += gv * norm_xh(VX(X[idx]), STATS[o * 2u], STATS[o * 2u + 1u]);\n" } else { "" },
+        if do_b { "      ab += gv;\n" } else { "" },
     );
-    format!(
-        "{vec_const}{io_pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{binds}{sh}\
-         @compute @workgroup_size(32, 8)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
-         \x20 let g = wid.y * nwg.x + wid.x;\n\
-         \x20 let outer = pu(0u); let units = pu(1u); let col_groups = pu(2u);\n\
-         \x20 let splits = pu(3u); let chunk = pu(4u);\n\
-         \x20 let sidx = g / col_groups; let col = (g % col_groups) * 32u + lid.x;\n\
-         \x20 let valid = sidx < splits && col < units;\n\
-         \x20 var aw = vec4<f32>(0.0); var ab = vec4<f32>(0.0);\n\
-         \x20 if (valid) {{\n\
-         \x20   let start = sidx * chunk; let end = min(start + chunk, outer);\n\
-         \x20   for (var o = start + lid.y; o < end; o += 8u) {{\n\
-         \x20     let idx = o * units + col;\n\
-         \x20     let gv = VG_IN(G[idx]);\n\
-         {w_step}{b_step}\
-         \x20   }}\n\
-         \x20 }}\n\
-         \x20 let slot = lid.y * 32u + lid.x;\n\
-         {sh_wr}\
-         \x20 workgroupBarrier();\n\
-         \x20 if (lid.y == 0u && valid) {{\n\
-         \x20   let out_i = sidx * units + col;\n\
-         {out_wr}\
-         \x20 }}\n\
-         }}\n"
+    emit_split_col_32x8(
+        &prelude,
+        [do_w.then_some(("sh_w", "aw", "OUT_W")), do_b.then_some(("sh_b", "ab", "OUT_B"))],
+        "",
+        &loop_body,
     )
+}
+
+/// Plans split-K column reduction over `(outer, units)`, allocates partial/scratch buffers as needed,
+/// runs `dispatch(out_a, out_b, params, grid)`, and finishes multi-split sums with `split_col_sum_finish`.
+#[allow(clippy::too_many_arguments)]
+fn run_split_col_pair(
+    ctx: &GpuContext,
+    outer: usize,
+    d: usize,
+    units: usize,
+    (dst_a, dst_b): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
+    op: &'static str,
+    dispatch: impl FnOnce(&wgpu::Buffer, &wgpu::Buffer, &Params, [u32; 3]) -> Result<()>,
+) -> Result<()> {
+    let col_groups = units.div_ceil(32);
+    let (splits, chunk) = split_k_plan(col_groups, outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
+    let groups = prod(&[splits, col_groups])?;
+    check_u32_span(groups, op)?;
+    check_u32_span(prod(&[splits, units])?, op)?;
+    check_u32_span(prod(&[splits, chunk])?, op)?;
+    let part_bytes = DType::F32.bytes(prod(&[splits, d])?);
+    let part_a = (splits > 1 && dst_a.is_some()).then(|| ctx.alloc(part_bytes)).transpose()?;
+    let part_b = (splits > 1 && dst_b.is_some()).then(|| ctx.alloc(part_bytes)).transpose()?;
+    let sc_a = dst_a.is_none().then(|| ctx.alloc(16)).transpose()?;
+    let sc_b = dst_b.is_none().then(|| ctx.alloc(16)).transpose()?;
+    let out_a = part_a.as_ref().map(|b| b.raw()).or(dst_a).unwrap_or_else(|| sc_a.as_ref().unwrap().raw());
+    let out_b = part_b.as_ref().map(|b| b.raw()).or(dst_b).unwrap_or_else(|| sc_b.as_ref().unwrap().raw());
+    let p = push_uz(Params::new(), &[outer, units, col_groups, splits, chunk])?;
+    dispatch(out_a, out_b, &p, ctx.grid_1d(groups as u64 * 256, 256)?)?;
+    if splits > 1 {
+        split_sum::split_col_sum_finish(
+            ctx,
+            (part_a.as_ref().map(|b| b.raw()), part_b.as_ref().map(|b| b.raw())),
+            (dst_a, dst_b),
+            splits,
+            d,
+        )?;
+    }
+    Ok(())
 }
 
 /// Configuration for [`gated_residual_add_backward`].
@@ -351,13 +345,9 @@ pub fn gated_residual_add_backward(
     if !need_dd && !need_db && !need_gate {
         return Ok(());
     }
-    check_dtype(ctx, cfg.g_dtype, OP)?;
-    check_dtype(ctx, cfg.delta_dtype, OP)?;
-    if let Some((_, dt)) = delta_bias {
-        check_dtype(ctx, dt, OP)?;
-    }
-    if let Some((_, dt)) = gate {
-        check_dtype(ctx, dt, OP)?;
+    check_dtypes(ctx, &[cfg.g_dtype, cfg.delta_dtype], OP)?;
+    for dt in [delta_bias, gate].into_iter().flatten().map(|(_, dt)| dt) {
+        check_dtypes(ctx, &[dt], OP)?;
     }
     let total = prod(&[cfg.outer, cfg.d])?;
     if need_gate && total > 0 && delta.is_none() {
@@ -388,11 +378,7 @@ pub fn gated_residual_add_backward(
         delta_bias.filter(|_| use_db).map_or(dummy, |(b, _)| b),
         gate.filter(|_| use_gate).map_or(dummy, |(b, _)| b),
     ];
-    let mut writes = Vec::with_capacity(3);
-    for w in [d_delta, d_db, d_gate].into_iter().flatten() {
-        writes.push(w);
-    }
-    check_no_rw_alias(&reads, &writes, OP)?;
+    check_no_rw_alias_opt(&reads.map(Some), &[d_delta, d_db, d_gate], OP)?;
     if total == 0 {
         if cfg.d > 0 {
             for out in [d_db, d_gate].into_iter().flatten() {
@@ -409,15 +395,13 @@ pub fn gated_residual_add_backward(
 
     if !need_db && !need_gate {
         check_storage_slots(ctx, 3, OP)?;
-        let f16_flags = [
-            ("G_F16", cfg.g_dtype == DType::F16),
-            ("GATE_F16", gate.is_some_and(|(_, dt)| dt == DType::F16)),
-            ("DD_F16", cfg.delta_dtype == DType::F16),
-        ];
-        let any_f16 = f16_flags.iter().any(|&(_, on)| on);
-        let spec = spec_opt_flags(
-            Spec::new().bool("HAS_GATE", gate.is_some()).bool("VEC4", vec4).f16(any_f16),
-            &f16_flags,
+        let spec = spec_opt_f16(
+            Spec::new().bool("HAS_GATE", gate.is_some()).bool("VEC4", vec4),
+            &[
+                ("G_F16", cfg.g_dtype == DType::F16),
+                ("GATE_F16", gate.is_some_and(|(_, dt)| dt == DType::F16)),
+                ("DD_F16", cfg.delta_dtype == DType::F16),
+            ],
         );
         let k = ctx.kernel(&GATED_RES_BWD_DD, spec)?;
         let p = push_uz(Params::new(), &[total_units, units])?;
@@ -430,62 +414,28 @@ pub fn gated_residual_add_backward(
     }
 
     check_storage_slots(ctx, 7, OP)?;
-    let col_groups = units.div_ceil(32);
-    let (splits, chunk) = split_k_plan(col_groups, cfg.outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
-    let groups = prod(&[splits, col_groups])?;
-    check_u32_span(groups, OP)?;
-    check_u32_span(prod(&[splits, units])?, OP)?;
-    check_u32_span(prod(&[splits, chunk])?, OP)?;
-
-    let part_bytes = DType::F32.bytes(prod(&[splits, cfg.d])?);
-    let part_db = (splits > 1 && need_db).then(|| ctx.alloc(part_bytes)).transpose()?;
-    let part_gt = (splits > 1 && need_gate).then(|| ctx.alloc(part_bytes)).transpose()?;
     let sc_dd = (!need_dd).then(|| ctx.alloc(16)).transpose()?;
-    let sc_db = (!need_db).then(|| ctx.alloc(16)).transpose()?;
-    let sc_gt = (!need_gate).then(|| ctx.alloc(16)).transpose()?;
     let dd_buf = d_delta.unwrap_or_else(|| sc_dd.as_ref().unwrap().raw());
-    let db_out = part_db.as_ref().map(|b| b.raw()).or(d_db).unwrap_or_else(|| sc_db.as_ref().unwrap().raw());
-    let gt_out =
-        part_gt.as_ref().map(|b| b.raw()).or(d_gate).unwrap_or_else(|| sc_gt.as_ref().unwrap().raw());
-
-    let f16_flags = [
-        ("G_F16", cfg.g_dtype == DType::F16),
-        ("D_F16", need_gate && cfg.delta_dtype == DType::F16),
-        ("DB_F16", use_db && delta_bias.is_some_and(|(_, dt)| dt == DType::F16)),
-        ("GATE_F16", use_gate && gate.is_some_and(|(_, dt)| dt == DType::F16)),
-        ("DD_F16", need_dd && cfg.delta_dtype == DType::F16),
-    ];
-    let any_f16 = f16_flags.iter().any(|&(_, on)| on);
-    let spec = spec_opt_flags(
+    let spec = spec_opt_f16(
         Spec::new()
             .bool("NEED_DD", need_dd)
             .bool("NEED_DB", need_db)
             .bool("NEED_GATE", need_gate)
             .bool("HAS_DB", use_db)
             .bool("HAS_GATE", use_gate)
-            .bool("VEC4", vec4)
-            .f16(any_f16),
-        &f16_flags,
+            .bool("VEC4", vec4),
+        &[
+            ("G_F16", cfg.g_dtype == DType::F16),
+            ("D_F16", need_gate && cfg.delta_dtype == DType::F16),
+            ("DB_F16", use_db && delta_bias.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("GATE_F16", use_gate && gate.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("DD_F16", need_dd && cfg.delta_dtype == DType::F16),
+        ],
     );
     let k = ctx.kernel(&GATED_RES_BWD, spec)?;
-    let p = push_uz(Params::new(), &[cfg.outer, units, col_groups, splits, chunk])?;
-    ctx.dispatch(
-        &k,
-        &[reads[0], reads[1], reads[2], reads[3], dd_buf, db_out, gt_out],
-        &p,
-        ctx.grid_1d(groups as u64 * 256, 256)?,
-    )?;
-
-    if splits > 1 {
-        split_sum::split_col_sum_finish(
-            ctx,
-            (part_db.as_ref().map(|b| b.raw()), part_gt.as_ref().map(|b| b.raw())),
-            (d_db, d_gate),
-            splits,
-            cfg.d,
-        )?;
-    }
-    Ok(())
+    run_split_col_pair(ctx, cfg.outer, cfg.d, units, (d_db, d_gate), OP, |db_out, gt_out, p, grid| {
+        ctx.dispatch(&k, &[reads[0], reads[1], reads[2], reads[3], dd_buf, db_out, gt_out], p, grid)
+    })
 }
 
 /// Configuration for [`norm_residual_ln_backward`].
@@ -530,11 +480,11 @@ pub fn norm_residual_ln_backward(
     }
     check_storage_slots(ctx, 5, OP)?;
     if need_x_stats || x.is_some() {
-        check_dtype(ctx, cfg.x_dtype, OP)?;
+        check_dtypes(ctx, &[cfg.x_dtype], OP)?;
     }
-    check_dtype(ctx, cfg.g_dtype, OP)?;
+    check_dtypes(ctx, &[cfg.g_dtype], OP)?;
     if let Some((_, dt)) = weight {
-        check_dtype(ctx, dt, OP)?;
+        check_dtypes(ctx, &[dt], OP)?;
     }
     let total = prod(&[cfg.outer, cfg.d])?;
     let stats_len = prod(&[cfg.outer, 2])?;
@@ -558,12 +508,7 @@ pub fn norm_residual_ln_backward(
     let x_buf = x.filter(|_| need_x_stats).unwrap_or(dummy);
     let w_buf = weight.filter(|_| dx.is_some()).map_or(dummy, |(b, _)| b);
     let s_buf = stats.filter(|_| need_x_stats).unwrap_or(dummy);
-    let reads = [x_buf, g, w_buf, s_buf];
-    let mut writes = Vec::with_capacity(3);
-    for w in [dx, dweight, dbias].into_iter().flatten() {
-        writes.push(w);
-    }
-    check_no_rw_alias(&reads, &writes, OP)?;
+    check_no_rw_alias_opt(&[Some(x_buf), Some(g), Some(w_buf), Some(s_buf)], &[dx, dweight, dbias], OP)?;
     if cfg.outer == 0 {
         for out in [dweight, dbias].into_iter().flatten() {
             strided::fill_words(ctx, out, cfg.d, 0, 0)?;
@@ -597,20 +542,21 @@ pub fn norm_residual_ln_backward(
         } else {
             ctx.grid_1d(cfg.outer as u64 * 256, 256)?
         };
-        let f16_flags = [
-            ("X_F16", cfg.x_dtype == DType::F16),
-            ("G_F16", cfg.g_dtype == DType::F16),
-            ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16)),
-        ];
-        let any_f16 = f16_flags.iter().any(|&(_, on)| on);
-        let mut spec = Spec::new()
-            .bool("HAS_W", weight.is_some())
-            .bool("VEC4", vec4)
-            .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
-            .f16(any_f16)
-            .subgroups(sg);
-        spec = spec_opt_flags(spec, &[("WARP_ROW", warp_row)]);
-        spec = spec_opt_flags(spec, &f16_flags);
+        let spec = spec_opt_f16(
+            spec_opt_flags(
+                Spec::new()
+                    .bool("HAS_W", weight.is_some())
+                    .bool("VEC4", vec4)
+                    .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
+                    .subgroups(sg),
+                &[("WARP_ROW", warp_row)],
+            ),
+            &[
+                ("X_F16", cfg.x_dtype == DType::F16),
+                ("G_F16", cfg.g_dtype == DType::F16),
+                ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16)),
+            ],
+        );
         let k_dx = ctx.kernel(&NORM_RES_BWD_DX, spec)?;
         let p_dx = Params::new().uz(cfg.outer)?.uz(units)?.f((1.0 / cfg.d as f64) as f32);
         ctx.dispatch(&k_dx, &[x_buf, g, w_buf, s_buf, dx_b], &p_dx, grid)?;
@@ -619,37 +565,16 @@ pub fn norm_residual_ln_backward(
     if dweight.is_none() && dbias.is_none() {
         return Ok(());
     }
-    let col_groups = units.div_ceil(32);
-    let (splits, chunk) = split_k_plan(col_groups, cfg.outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
-    let groups = prod(&[splits, col_groups])?;
-    check_u32_span(groups, OP)?;
-    check_u32_span(prod(&[splits, units])?, OP)?;
-    check_u32_span(prod(&[splits, chunk])?, OP)?;
     let (need_w, need_b) = (dweight.is_some(), dbias.is_some());
     let mode = u32::from(need_w) | (u32::from(need_b) << 1);
-    let part_bytes = DType::F32.bytes(prod(&[splits, cfg.d])?);
-    let part_w = (splits > 1 && need_w).then(|| ctx.alloc(part_bytes)).transpose()?;
-    let part_b = (splits > 1 && need_b).then(|| ctx.alloc(part_bytes)).transpose()?;
-    let sc_w = (!need_w).then(|| ctx.alloc(16)).transpose()?;
-    let sc_b = (!need_b).then(|| ctx.alloc(16)).transpose()?;
-    let ow = part_w.as_ref().map(|b| b.raw()).or(dweight).unwrap_or_else(|| sc_w.as_ref().unwrap().raw());
-    let ob = part_b.as_ref().map(|b| b.raw()).or(dbias).unwrap_or_else(|| sc_b.as_ref().unwrap().raw());
-    let f16_flags = [("X_F16", need_w && cfg.x_dtype == DType::F16), ("G_F16", cfg.g_dtype == DType::F16)];
-    let any_f16 = f16_flags.iter().any(|&(_, on)| on);
-    let spec = spec_opt_flags(Spec::new().u32("MODE", mode).bool("VEC4", vec4).f16(any_f16), &f16_flags);
+    let spec = spec_opt_f16(
+        Spec::new().u32("MODE", mode).bool("VEC4", vec4),
+        &[("X_F16", need_w && cfg.x_dtype == DType::F16), ("G_F16", cfg.g_dtype == DType::F16)],
+    );
     let k_dwb = ctx.kernel(&NORM_RES_BWD_DWB, spec)?;
-    let p_dwb = push_uz(Params::new(), &[cfg.outer, units, col_groups, splits, chunk])?;
-    ctx.dispatch(&k_dwb, &[x_buf, g, s_buf, ow, ob], &p_dwb, ctx.grid_1d(groups as u64 * 256, 256)?)?;
-    if splits > 1 {
-        split_sum::split_col_sum_finish(
-            ctx,
-            (part_w.as_ref().map(|b| b.raw()), part_b.as_ref().map(|b| b.raw())),
-            (dweight, dbias),
-            splits,
-            cfg.d,
-        )?;
-    }
-    Ok(())
+    run_split_col_pair(ctx, cfg.outer, cfg.d, units, (dweight, dbias), OP, |ow, ob, p, grid| {
+        ctx.dispatch(&k_dwb, &[x_buf, g, s_buf, ow, ob], p, grid)
+    })
 }
 
 #[cfg(test)]

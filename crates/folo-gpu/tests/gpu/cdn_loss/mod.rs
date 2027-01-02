@@ -18,6 +18,35 @@ use super::{
 
 const EPS: f32 = 1e-7;
 
+pub(super) fn base_box_cfg(
+    reg_max: usize,
+    dfl_margin: u32,
+    img: f32,
+    box_scale: f32,
+    iou_scale: f32,
+) -> CdnBoxLossConfig {
+    CdnBoxLossConfig {
+        reg_max,
+        dfl_margin,
+        img_h: img,
+        img_w: img,
+        box_scale,
+        iou_scale,
+        need_boxes_grad: false,
+    }
+}
+
+pub(super) fn base_cls_cfg(cls_scale: f32) -> CdnClsLossConfig {
+    CdnClsLossConfig {
+        cls_loss: ClsLossKind::Bce,
+        mal_gamma: 0.0,
+        vfl_alpha: 0.75,
+        vfl_gamma: 2.0,
+        qfl_beta: 2.0,
+        cls_scale,
+    }
+}
+
 /// Exact unfused reference matching `cdn::decode_dn_boxes_raw`.
 fn decode_ref(
     box_logits: &Tensor,
@@ -41,42 +70,27 @@ fn decode_ref(
         .unwrap()
         .sum(2, false)
         .unwrap();
-    let dl = dist.narrow(1, 0, 1).unwrap().squeeze(1).unwrap().mul(st).unwrap();
-    let dt = dist.narrow(1, 1, 1).unwrap().squeeze(1).unwrap().mul(st).unwrap();
-    let dr = dist.narrow(1, 2, 1).unwrap().squeeze(1).unwrap().mul(st).unwrap();
-    let db = dist.narrow(1, 3, 1).unwrap().squeeze(1).unwrap().mul(st).unwrap();
-    let mut x1 = ax.sub(&dl).unwrap();
-    let mut y1 = ay.sub(&dt).unwrap();
-    let mut x2 = ax.add(&dr).unwrap();
-    let mut y2 = ay.add(&db).unwrap();
+    let [dl, dt, dr, db] =
+        [0, 1, 2, 3].map(|i| dist.narrow(1, i, 1).unwrap().squeeze(1).unwrap().mul(st).unwrap());
+    let (mut x1, mut y1, mut x2, mut y2) =
+        (ax.sub(&dl).unwrap(), ay.sub(&dt).unwrap(), ax.add(&dr).unwrap(), ay.add(&db).unwrap());
     if dfl_margin > 0 {
         let mf = dfl_margin as f32;
-        let dx = x2
-            .sub(&x1)
-            .unwrap()
-            .relu()
-            .unwrap()
-            .sub_scalar(0.5)
-            .unwrap()
-            .mul_scalar(0.5)
-            .unwrap()
-            .clamp(0.0, mf)
-            .unwrap();
-        let dy = y2
-            .sub(&y1)
-            .unwrap()
-            .relu()
-            .unwrap()
-            .sub_scalar(0.5)
-            .unwrap()
-            .mul_scalar(0.5)
-            .unwrap()
-            .clamp(0.0, mf)
-            .unwrap();
-        x1 = x1.add(&dx).unwrap();
-        y1 = y1.add(&dy).unwrap();
-        x2 = x2.sub(&dx).unwrap();
-        y2 = y2.sub(&dy).unwrap();
+        let shrink = |lo: &Tensor, hi: &Tensor| {
+            hi.sub(lo)
+                .unwrap()
+                .relu()
+                .unwrap()
+                .sub_scalar(0.5)
+                .unwrap()
+                .mul_scalar(0.5)
+                .unwrap()
+                .clamp(0.0, mf)
+                .unwrap()
+        };
+        let (dx, dy) = (shrink(&x1, &x2), shrink(&y1, &y2));
+        (x1, y1, x2, y2) =
+            (x1.add(&dx).unwrap(), y1.add(&dy).unwrap(), x2.sub(&dx).unwrap(), y2.sub(&dy).unwrap());
     }
     (x1, y1, x2, y2)
 }
@@ -92,18 +106,12 @@ pub(super) fn box_loss_ref(
     cfg: CdnBoxLossConfig,
 ) -> (Tensor, Tensor, Tensor) {
     let n = gt_boxes.dims()[0];
-    let ax = anchors_and_weight.narrow(0, 0, 1).unwrap().squeeze(0).unwrap();
-    let ay = anchors_and_weight.narrow(0, 1, 1).unwrap().squeeze(0).unwrap();
-    let st = anchors_and_weight.narrow(0, 2, 1).unwrap().squeeze(0).unwrap();
-    let pos_w = anchors_and_weight.narrow(0, 3, 1).unwrap().squeeze(0).unwrap();
-
+    let [ax, ay, st, pos_w] =
+        [0, 1, 2, 3].map(|i| anchors_and_weight.narrow(0, i, 1).unwrap().squeeze(0).unwrap());
     let box_logits = dn_box_base.add(d_box).unwrap().reshape([n, 4 * cfg.reg_max]).unwrap();
     let (pd_x1, pd_y1, pd_x2, pd_y2) = decode_ref(&box_logits, &ax, &ay, &st, cfg.reg_max, cfg.dfl_margin);
-
-    let gt_x1 = gt_boxes.narrow(1, 0, 1).unwrap().squeeze(1).unwrap();
-    let gt_y1 = gt_boxes.narrow(1, 1, 1).unwrap().squeeze(1).unwrap();
-    let gt_x2 = gt_boxes.narrow(1, 2, 1).unwrap().squeeze(1).unwrap();
-    let gt_y2 = gt_boxes.narrow(1, 3, 1).unwrap().squeeze(1).unwrap();
+    let [gt_x1, gt_y1, gt_x2, gt_y2] =
+        [0, 1, 2, 3].map(|i| gt_boxes.narrow(1, i, 1).unwrap().squeeze(1).unwrap());
 
     let w1 = pd_x2.sub(&pd_x1).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
     let h1 = pd_y2.sub(&pd_y1).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
@@ -417,13 +425,8 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
     for &(b, n_dn, reg_max, dfl_margin, has_iou, box_scale, iou_scale, need_boxes_grad) in &box_cases {
         let s = make_synth_cdn(b, n_dn, reg_max, 5, &mut rng);
         let cfg = CdnBoxLossConfig {
-            reg_max,
-            dfl_margin,
-            img_h: 320.0,
-            img_w: 320.0,
-            box_scale,
-            iou_scale,
             need_boxes_grad,
+            ..base_box_cfg(reg_max, dfl_margin, 320.0, box_scale, iou_scale)
         };
         let (_, bb_g, anc_g, gt_g, _, _, _, _) = pack_on_gpu(&s, dev);
 
@@ -487,14 +490,7 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
     }
 
     // 2. Cls loss parity across ALL 4 ClsLossKind modes and nc ∈ {1, 5, 80}, both 1-WG and multi-WG!
-    let base_c = CdnClsLossConfig {
-        cls_loss: ClsLossKind::Bce,
-        mal_gamma: 0.0,
-        vfl_alpha: 0.75,
-        vfl_gamma: 2.0,
-        qfl_beta: 2.0,
-        cls_scale: 0.5,
-    };
+    let base_c = base_cls_cfg(0.5);
     let cls_modes: &[(&str, CdnClsLossConfig)] = &[
         ("bce", base_c),
         ("mal_1.0", CdnClsLossConfig { mal_gamma: 1.0, ..base_c }),
@@ -538,23 +534,8 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
     // 3. Non-contiguous / transposed inputs parity.
     {
         let s = make_synth_cdn(2, 11, 8, 5, &mut rng);
-        let cfg_b = CdnBoxLossConfig {
-            reg_max: 8,
-            dfl_margin: 1,
-            img_h: 256.0,
-            img_w: 256.0,
-            box_scale: 1.0,
-            iou_scale: 0.5,
-            need_boxes_grad: true,
-        };
-        let cfg_c = CdnClsLossConfig {
-            cls_loss: ClsLossKind::Qfl,
-            mal_gamma: 0.0,
-            vfl_alpha: 0.75,
-            vfl_gamma: 2.0,
-            qfl_beta: 1.5,
-            cls_scale: 0.5,
-        };
+        let cfg_b = CdnBoxLossConfig { need_boxes_grad: true, ..base_box_cfg(8, 1, 256.0, 1.0, 0.5) };
+        let cfg_c = CdnClsLossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 1.5, ..base_cls_cfg(0.5) };
         let db_r = s.d_box.detach().requires_grad_();
         let di_r = s.d_iou.detach().requires_grad_();
         let dc_r = s.d_cls.detach().requires_grad_();
@@ -633,15 +614,7 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
             Some(&sc.d_iou),
             &sc.anchors_and_weight,
             &sc.gt_boxes,
-            CdnBoxLossConfig {
-                reg_max: 8,
-                dfl_margin: 0,
-                img_h: 64.0,
-                img_w: 64.0,
-                box_scale: 1.0,
-                iou_scale: 0.5,
-                need_boxes_grad: false,
-            }
+            base_box_cfg(8, 0, 64.0, 1.0, 0.5),
         )
         .unwrap()
         .is_none()
@@ -654,14 +627,7 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
             &sc.pos_weight,
             &sc.active_mask,
             &sc.iou_det,
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Bce,
-                mal_gamma: 0.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 2.0,
-                cls_scale: 0.5,
-            }
+            base_cls_cfg(0.5),
         )
         .unwrap()
         .is_none()

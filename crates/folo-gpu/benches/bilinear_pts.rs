@@ -191,9 +191,8 @@ fn bench_bucket_sweep(ctx: &GpuContext, dev: Device, rng: &mut Rng) {
         let go_b = folo_gpu::dense_buffer(&go).unwrap();
         let df_b = ctx.alloc((b * c * side * side * 4) as u64).unwrap();
 
-        let mut times = [0.0f64; 4];
-        for (slot, &r_cap) in times.iter_mut().zip(&[64usize, 128, 256, 2048]) {
-            let run_once = || {
+        let times = [64usize, 128, 256, 2048].map(|r_cap| {
+            common::time_us_median(ctx, 3, 7, 8, || {
                 vision::bilinear_pts_bwd_feat_with_buckets(
                     ctx,
                     &px_b,
@@ -208,22 +207,8 @@ fn bench_bucket_sweep(ctx: &GpuContext, dev: Device, rng: &mut Rng) {
                     r_cap,
                 )
                 .unwrap();
-            };
-            for _ in 0..3 {
-                run_once();
-            }
-            ctx.sync().unwrap();
-            let mut samples = Vec::with_capacity(7);
-            for _ in 0..7 {
-                let t0 = std::time::Instant::now();
-                for _ in 0..8 {
-                    run_once();
-                }
-                ctx.sync().unwrap();
-                samples.push(t0.elapsed().as_secs_f64() * 1e6 / 8.0);
-            }
-            *slot = common::median(samples);
-        }
+            })
+        });
         println!("{:<22} {:>9.1} {:>9.1} {:>9.1} {:>9.1}", label, times[0], times[1], times[2], times[3]);
     }
 }
@@ -236,19 +221,7 @@ fn main() {
     println!(
         "\n=== SparseQueryRefiner 3-Level 9-pt Bilinear Sampler: Fused WGSL vs Unfused (640p P3/P4/P5) ==="
     );
-    println!(
-        "{:<30} {:>8} {:>8} {:>8} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}",
-        "case",
-        "unf_ms",
-        "fus_ms",
-        "speedup",
-        "u_disp",
-        "f_disp",
-        "u_tapeMB",
-        "f_tapeMB",
-        "u_peakMB",
-        "f_peakMB"
-    );
+    common::print_ab_header(30, ("unf_ms", "fus_ms"), ("u", "f"));
 
     let cases: &[(&str, usize, usize, usize, bool, bool, DType)] = &[
         ("folo2-l B=1 K=300 infer F32", 1, 48, 300, false, false, DType::F32),
@@ -297,37 +270,18 @@ fn main() {
         }
         ctx.release_memory().unwrap();
 
-        let (u_tape, u_peak, u_disp, f_tape, f_peak, f_disp) = if train {
-            let (ut, up, ud) = common::measure_step(&ctx, || bench.forward(false), |o| bench.backward(o));
-            ctx.release_memory().unwrap();
-            let (ft, fp, fd) = common::measure_step(&ctx, || bench.forward(true), |o| bench.backward(o));
-            ctx.release_memory().unwrap();
-            (ut, up, ud, ft, fp, fd)
+        let (u_m, f_m) = if train {
+            common::measure_step_pair(&ctx, |f| bench.forward(f), |o| bench.backward(o))
         } else {
-            let (_, ud) = common::trace_count(&ctx, || bench.run_infer(false));
-            let (_, fd) = common::trace_count(&ctx, || bench.run_infer(true));
-            (0.0, 0.0, ud as u64, 0.0, 0.0, fd as u64)
+            common::trace_count_pair(&ctx, |f| bench.run_infer(f))
         };
-
         let reps = if b <= 4 { 20 } else { 8 };
-        let (u_ms, f_ms) = if train {
+        let ms = if train {
             common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_train(false), || bench.run_train(true))
         } else {
             common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_infer(false), || bench.run_infer(true))
         };
-        println!(
-            "{:<30} {:>8.3} {:>8.3} {:>7.2}x {:>7} {:>7} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
-            label,
-            u_ms,
-            f_ms,
-            u_ms / f_ms,
-            u_disp,
-            f_disp,
-            u_tape,
-            f_tape,
-            u_peak,
-            f_peak
-        );
+        common::print_ab_row(30, label, ms, u_m, f_m);
         drop(bench);
         ctx.release_memory().unwrap();
     }

@@ -46,7 +46,7 @@ pub(super) fn uniform(shape: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
     Tensor::rand_uniform(shape, lo, hi, &mut Rng::seed(seed))
 }
 
-pub(super) fn f16_dtypes(dev: Device) -> &'static [DType] {
+pub(crate) fn f16_dtypes(dev: Device) -> &'static [DType] {
     if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] }
 }
 

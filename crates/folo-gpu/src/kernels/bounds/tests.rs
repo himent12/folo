@@ -6,10 +6,11 @@ macro_rules! sp {
     (@ $s:expr; coop $(, $($r:tt)*)?) => { sp!(@ $s.coop(true); $($($r)*)?) };
     (@ $s:expr; sg $(, $($r:tt)*)?) => { sp!(@ $s.subgroups(true); $($($r)*)?) };
     (@ $s:expr; nosg $(, $($r:tt)*)?) => { sp!(@ $s.subgroups(false); $($($r)*)?) };
-    (@ $s:expr; $k:ident = true $(, $($r:tt)*)?) => { sp!(@ $s.bool(stringify!($k), true); $($($r)*)?) };
-    (@ $s:expr; $k:ident = false $(, $($r:tt)*)?) => { sp!(@ $s.bool(stringify!($k), false); $($($r)*)?) };
-    (@ $s:expr; $k:ident = i($v:expr) $(, $($r:tt)*)?) => { sp!(@ $s.i32(stringify!($k), $v); $($($r)*)?) };
-    (@ $s:expr; $k:ident = $v:expr $(, $($r:tt)*)?) => { sp!(@ $s.u32(stringify!($k), $v); $($($r)*)?) };
+    (@ $s:expr; $k:ident = true $(, $($r:tt)*)?) => { sp!(@ $s.set(stringify!($k), SpecVal::Bool(true)); $($($r)*)?) };
+    (@ $s:expr; $k:ident = false $(, $($r:tt)*)?) => { sp!(@ $s.set(stringify!($k), SpecVal::Bool(false)); $($($r)*)?) };
+    (@ $s:expr; $k:ident = b($v:expr) $(, $($r:tt)*)?) => { sp!(@ $s.set(stringify!($k), SpecVal::Bool($v)); $($($r)*)?) };
+    (@ $s:expr; $k:ident = i($v:expr) $(, $($r:tt)*)?) => { sp!(@ $s.set(stringify!($k), SpecVal::I32($v)); $($($r)*)?) };
+    (@ $s:expr; $k:ident = $v:expr $(, $($r:tt)*)?) => { sp!(@ $s.set(stringify!($k), SpecVal::U32($v)); $($($r)*)?) };
     (base $b:expr $(, $($t:tt)*)?) => { sp!(@ $b; $($($t)*)?) };
     ($($t:tt)*) => { sp!(@ Spec::new(); $($t)*) };
 }
@@ -45,6 +46,48 @@ fn call_site_constants_fit_and_others_do_not() {
     let gn_base = || sp!(HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, sg);
     let gn_film = |act| sp!(base gn_base(), ACT = act, HAS_FS = true, HAS_FB = true);
     let mu = |m, b, t, d| sp!(MODE = m, BM = b, BN = b, TM = t, TN = t, DEPTH = d);
+    let ln_v4 = || sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true);
+    let rms_c = || sp!(RMS = true, HAS_W = true, HAS_B = false, CACHE = true);
+    let nr_all = || {
+        sp!(
+            ADALN = true,
+            WRITE_X = true,
+            HAS_DB = true,
+            HAS_GATE = true,
+            HAS_SC = true,
+            HAS_SH = true,
+            VEC4 = true,
+            CACHE = true
+        )
+    };
+    let nr_af = || {
+        sp!(
+            ADALN = false,
+            WRITE_X = true,
+            HAS_DB = true,
+            HAS_GATE = true,
+            HAS_SC = true,
+            HAS_SH = true,
+            VEC4 = true,
+            CACHE = true
+        )
+    };
+    let gr_on = || sp!(HAS_DB = true, HAS_GATE = true, VEC4 = true);
+    let gr_bwd =
+        || sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true);
+    let gt1 = || sp!(ROWS = 1, WARPS = 2, ACT = 0, IN_F16 = false, OUT_F16 = false);
+    let gsf4 = || sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = false);
+    let fa_c =
+        |hd, br, bc, ca, bn| sp!(HD = hd, BR = br, BC = bc, CAUSAL = b(ca), OUT_BNHD = b(bn), f16, coop, sg);
+    let fa_s = |r, br, bc, f, ca, bn| {
+        sp!(REGS = r, BR = br, BC = bc, X_F16 = b(f), CAUSAL = b(ca), OUT_BNHD = b(bn))
+    };
+    let cdn_cls = |ck, nm, qm, uq| sp!(CLS_KIND = ck, NEG_MODE = nm, QFL_MODE = qm, USES_QUALITY = b(uq));
+    let sgb_f32 = |pm| sp!(P_MODE = pm, W1_F16 = false, B1_F16 = false, W2_F16 = false);
+    let np_all = || sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1);
+    let nbop = || sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true);
+    let ba_on = || sp!(ACT = 0, HAS_BIAS = true, VEC4 = true);
+    let fdr_es = || sp!(R = 16, CE = 8);
 
     check_cases!(true;
         ["conv2d_depthwise"] => [
@@ -59,14 +102,12 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(KH = 99, KW = 99, MODE = 0),
         ],
         ["norm_fwd"] => [
-            sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, sg),
-            sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, sg),
-            sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 8, f16, sg),
-            sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 8, sg),
-            sp!(RMS = true, HAS_W = true, HAS_B = false, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 6, sg),
-            sp!(RMS = true, HAS_W = true, HAS_B = false, VEC4 = false, CACHE = true, WARP_ROW = true, COLS = 8, f16, sg),
-            sp!(RMS = true, HAS_W = true, HAS_B = false, VEC4 = false, CACHE = true, WARP_ROW = true, COLS = 8, F16_ROW = true, f16, sg),
-            sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, W_F16 = true, B_F16 = true, WARP_ROW = true, COLS = 3, F16_ROW = true, f16, sg),
+            sp!(base ln_v4(), sg), sp!(base ln_v4(), WARP_ROW = true, COLS = 3, sg),
+            sp!(base ln_v4(), WARP_ROW = true, COLS = 8, f16, sg), sp!(base ln_v4(), WARP_ROW = true, COLS = 8, sg),
+            sp!(base rms_c(), VEC4 = true, WARP_ROW = true, COLS = 6, sg),
+            sp!(base rms_c(), VEC4 = false, WARP_ROW = true, COLS = 8, f16, sg),
+            sp!(base rms_c(), VEC4 = false, WARP_ROW = true, COLS = 8, F16_ROW = true, f16, sg),
+            sp!(base ln_v4(), W_F16 = true, B_F16 = true, WARP_ROW = true, COLS = 3, F16_ROW = true, f16, sg),
         ],
         ["norm_bwd_dx"] => [sp!(RMS = true, HAS_W = true, VEC4 = true, CACHE = true)],
         ["norm_bwd_dwb"] => [sp!(RMS = false, VEC4 = true)],
@@ -76,85 +117,43 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(HAS_W = false, HAS_B = false, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, SC_F16 = true, SH_F16 = true, WARP_ROW = true, COLS = 3, F16_ROW = true, f16, sg),
         ],
         ["norm_res_fwd"] => [
-            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, sg),
-            sp!(ADALN = true, WRITE_X = false, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 8, F16_ROW = true, X_F16 = true, Y_F16 = true, f16, sg),
-            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 6, sg),
-            sp!(ADALN = false, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, D_F16 = true, Y_F16 = true, f16, nosg),
+            sp!(base nr_all(), WARP_ROW = true, COLS = 3, sg),
+            sp!(base nr_all(), WRITE_X = false, WARP_ROW = true, COLS = 8, F16_ROW = true, X_F16 = true, Y_F16 = true, f16, sg),
+            sp!(base nr_all(), WARP_ROW = true, COLS = 6, sg),
+            sp!(base nr_af(), D_F16 = true, Y_F16 = true, f16, nosg),
         ],
         ["norm_res_train_fwd"] => [
-            sp!(ADALN = false, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, D_F16 = true, Y_F16 = true, f16, sg),
+            sp!(base nr_af(), WARP_ROW = true, COLS = 3, D_F16 = true, Y_F16 = true, f16, sg),
             sp!(ADALN = false, WRITE_X = true, HAS_DB = false, HAS_GATE = false, HAS_SC = false, HAS_SH = false, VEC4 = false, CACHE = false, nosg),
         ],
         ["gated_res_add"] => [
             sp!(NCHW = false, HAS_DB = false, HAS_GATE = true, VEC4 = true),
             sp!(NCHW = true, HAS_DB = false, HAS_GATE = true, VEC4 = true, X_F16 = true, D_F16 = true, Y_F16 = true, f16),
         ],
-        ["gated_res_bwd_dd"] => [
-            sp!(HAS_GATE = true, VEC4 = true, DD_F16 = true, f16),
-            sp!(HAS_GATE = false, VEC4 = false),
-        ],
+        ["gated_res_bwd_dd"] => [sp!(HAS_GATE = true, VEC4 = true, DD_F16 = true, f16), sp!(HAS_GATE = false, VEC4 = false)],
         ["gated_res_bwd"] => [
-            sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true, D_F16 = true, DD_F16 = true, f16),
+            sp!(base gr_bwd(), D_F16 = true, DD_F16 = true, f16),
             sp!(NEED_DD = false, NEED_DB = false, NEED_GATE = true, HAS_DB = false, HAS_GATE = false, VEC4 = false),
         ],
         ["split_col_sum_finish"] => [sp!(MODE = 1, VEC4 = false), sp!(MODE = 3, VEC4 = true)],
-        ["norm_res_bwd_dx"] => [
-            sp!(HAS_W = true, VEC4 = true, CACHE = true, WARP_ROW = true, G_F16 = true, f16, sg),
-            sp!(HAS_W = false, VEC4 = false, CACHE = false, nosg),
-        ],
-        ["norm_res_bwd_dwb"] => [
-            sp!(MODE = 3, VEC4 = true, G_F16 = true, f16),
-            sp!(MODE = 2, VEC4 = false),
-        ],
-        ["norm_bwd_one_pass"] => [
-            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, G_F16 = true, f16, sg),
-            sp!(RMS = true, PAIRS = false, HAS_W = false, VEC4 = false, COLS = 8, sg),
-        ],
-        ["norm_planes_fwd"] => [
-            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, X_F16 = true, Y_F16 = true, f16, sg),
-            sp!(HAS_W = false, HAS_B = false, STATS = false, COLS = 8, X_F16 = true, f16, sg),
-        ],
-        ["norm_planes_bwd"] => [
-            sp!(HAS_W = true, COLS = 1, X_F16 = true, G_F16 = true, f16, sg),
-            sp!(HAS_W = false, COLS = 8, X_F16 = true, f16, sg),
-        ],
-        ["vit_qkv_split"] =>
-            [sp!(WINDOWED = false, VEC4 = true, f16), sp!(WINDOWED = true, VEC4 = false)],
-        ["vit_qkv_pack_bias_bwd"] => [
-            sp!(WINDOWED = false, VEC4 = true, G_F16 = true, T_F16 = true, f16),
-            sp!(WINDOWED = true, VEC4 = true, T_F16 = true, f16),
-            sp!(WINDOWED = true, VEC4 = false),
-        ],
-        ["vit_qkv_split_bias"] =>
-            [sp!(WINDOWED = true, VEC4 = true, T_F16 = true, f16), sp!(WINDOWED = false, VEC4 = false)],
+        ["norm_res_bwd_dx"] => [sp!(HAS_W = true, VEC4 = true, CACHE = true, WARP_ROW = true, G_F16 = true, f16, sg), sp!(HAS_W = false, VEC4 = false, CACHE = false, nosg)],
+        ["norm_res_bwd_dwb"] => [sp!(MODE = 3, VEC4 = true, G_F16 = true, f16), sp!(MODE = 2, VEC4 = false)],
+        ["norm_bwd_one_pass"] => [sp!(base nbop(), COLS = 3, G_F16 = true, f16, sg), sp!(RMS = true, PAIRS = false, HAS_W = false, VEC4 = false, COLS = 8, sg)],
+        ["norm_planes_fwd"] => [sp!(base np_all(), X_F16 = true, Y_F16 = true, f16, sg), sp!(HAS_W = false, HAS_B = false, STATS = false, COLS = 8, X_F16 = true, f16, sg)],
+        ["norm_planes_bwd"] => [sp!(HAS_W = true, COLS = 1, X_F16 = true, G_F16 = true, f16, sg), sp!(HAS_W = false, COLS = 8, X_F16 = true, f16, sg)],
+        ["vit_qkv_split"] => [sp!(WINDOWED = false, VEC4 = true, f16), sp!(WINDOWED = true, VEC4 = false)],
+        ["vit_qkv_pack_bias_bwd"] => [sp!(WINDOWED = false, VEC4 = true, G_F16 = true, T_F16 = true, f16), sp!(WINDOWED = true, VEC4 = true, T_F16 = true, f16), sp!(WINDOWED = true, VEC4 = false)],
+        ["vit_qkv_split_bias"] => [sp!(WINDOWED = true, VEC4 = true, T_F16 = true, f16), sp!(WINDOWED = false, VEC4 = false)],
         ["vit_qkv_pack_bwd"] => [
             sp!(WINDOWED = true, HAS_DQ = true, HAS_DK = true, HAS_DV = true, VEC4 = true, f16),
             sp!(WINDOWED = false, HAS_DQ = false, HAS_DK = true, HAS_DV = false, VEC4 = false),
         ],
         ["vit_win_unpart_fwd"] => [sp!(VEC4 = true, f16), sp!(VEC4 = false)],
-        ["vit_win_unpart_bwd"] => [
-            sp!(VEC4 = true, G_F16 = false, OUT_F16 = true, f16),
-            sp!(VEC4 = true, G_F16 = true, OUT_F16 = true, f16),
-            sp!(VEC4 = false, G_F16 = false, OUT_F16 = false),
-        ],
-        ["bias_act_fwd"] => [
-            sp!(ACT = 0, HAS_BIAS = true, VEC4 = true, X_F16 = true, Y_F16 = true, f16),
-            sp!(ACT = 1, HAS_BIAS = false, VEC4 = false),
-            sp!(ACT = 1, HAS_BIAS = true, VEC4 = true, X_F16 = true, f16),
-        ],
-        ["bias_act_bwd_dx"] => [
-            sp!(ACT = 0, HAS_BIAS = true, VEC4 = true, G_F16 = true, X_F16 = true, f16),
-            sp!(ACT = 1, HAS_BIAS = false, VEC4 = false),
-        ],
-        ["bias_act_bwd"] => [
-            sp!(ACT = 0, NEED_DX = true, VEC4 = true, G_F16 = true, X_F16 = true, f16),
-            sp!(ACT = 1, NEED_DX = false, VEC4 = false),
-        ],
-        ["softmax_bias_mask_fwd"] => [
-            sp!(HAS_MASK = false, VEC4 = true, CACHE = true, WARP_ROW = true, sg),
-            sp!(HAS_MASK = true, VEC4 = false, CACHE = true, nosg),
-            sp!(HAS_MASK = true, VEC4 = true, CACHE = false, sg),
-        ],
+        ["vit_win_unpart_bwd"] => [sp!(VEC4 = true, G_F16 = false, OUT_F16 = true, f16), sp!(VEC4 = true, G_F16 = true, OUT_F16 = true, f16), sp!(VEC4 = false, G_F16 = false, OUT_F16 = false)],
+        ["bias_act_fwd"] => [sp!(base ba_on(), X_F16 = true, Y_F16 = true, f16), sp!(ACT = 1, HAS_BIAS = false, VEC4 = false), sp!(ACT = 1, HAS_BIAS = true, VEC4 = true, X_F16 = true, f16)],
+        ["bias_act_bwd_dx"] => [sp!(base ba_on(), G_F16 = true, X_F16 = true, f16), sp!(ACT = 1, HAS_BIAS = false, VEC4 = false)],
+        ["bias_act_bwd"] => [sp!(ACT = 0, NEED_DX = true, VEC4 = true, G_F16 = true, X_F16 = true, f16), sp!(ACT = 1, NEED_DX = false, VEC4 = false)],
+        ["softmax_bias_mask_fwd"] => [sp!(HAS_MASK = false, VEC4 = true, CACHE = true, WARP_ROW = true, sg), sp!(HAS_MASK = true, VEC4 = false, CACHE = true, nosg), sp!(HAS_MASK = true, VEC4 = true, CACHE = false, sg)],
         ["norm_adaln_bwd_dx"] => [sp!(HAS_W = false, HAS_SC = true, VEC4 = true, CACHE = true, SC_F16 = true, f16, sg)],
         ["norm_adaln_bwd_ac"] => [sp!(VEC4 = true, f16)],
         ["norm_adaln_bwd_ac1"] => [sp!(VEC4 = false, MODE = 1)],
@@ -240,19 +239,11 @@ fn call_site_constants_fit_and_others_do_not() {
         ["index_add"] => [sp!(VEC4 = true, IDX64 = false), sp!(VEC4 = false, IDX64 = true)],
         ["gather_last_shared"] => [sp!(VEC4 = false), sp!(VEC4 = true)],
         ["gather_last_shared_bwd_mark"] => [sp!(DIRECT = false), sp!(DIRECT = true)],
-        ["gather_last_shared_bwd_accum"] => [
-            sp!(DIRECT = false, C4 = false),
-            sp!(DIRECT = true, C4 = false),
-            sp!(DIRECT = true, C4 = true),
-        ],
+        ["gather_last_shared_bwd_accum"] => [sp!(DIRECT = false, C4 = false), sp!(DIRECT = true, C4 = false), sp!(DIRECT = true, C4 = true)],
         ["upsample_2x_vec4", "pool_2x2_s2_vec4", "avg_2x2_s2_bwd_vec4"] => [sp!(f16)],
         ["letterbox_prefilter", "muon_s8", "muon_normuon_rowsq"] => [sp!()],
         ["adaptive_gap_bwd"] => [sp!(VEC4 = true)],
-        ["rgb8_hwc_to_chw_norm"] => [
-            sp!(VEC4 = true),
-            sp!(VEC4 = true, BIAS = true, f16),
-            sp!(VEC4 = false, BIAS = true),
-        ],
+        ["rgb8_hwc_to_chw_norm"] => [sp!(VEC4 = true), sp!(VEC4 = true, BIAS = true, f16), sp!(VEC4 = false, BIAS = true)],
         ["conv_halo_silu", "conv_halo_silu_res"] => [sp!(MODE = 0), sp!(MODE = 5)],
         ["conv_halo_out3", "conv_halo_out3_tanh"] => [sp!(), sp!(f16)],
         ["conv_halo_up2x"] => [sp!(HAS_BIAS = true), sp!(HAS_BIAS = false, f16)],
@@ -260,17 +251,12 @@ fn call_site_constants_fit_and_others_do_not() {
         ["conv_split_finish_res"] => [sp!(S = 4, HAS_RESIDUAL = true)],
         ["conv_up2x_split_finish"] => [sp!(S = 4, HAS_BIAS = true)],
         ["gemm_thin"] => [
-            sp!(ROWS = 1, WARPS = 2, VEC = true, CHECK_M = false, BIAS_KIND = 0, ACT = 0, IN_F16 = false, OUT_F16 = false, sg),
+            sp!(base gt1(), VEC = true, CHECK_M = false, BIAS_KIND = 0, sg),
             sp!(ROWS = 4, WARPS = 2, VEC = false, CHECK_M = true, BIAS_KIND = 2, ACT = 2, IN_F16 = true, OUT_F16 = true, f16, nosg),
             sp!(ROWS = 8, WARPS = 2, VEC = true, CHECK_M = false, BIAS_KIND = 1, ACT = 0, IN_F16 = true, OUT_F16 = false, f16, sg),
         ],
-        ["gemm_split_finish"] => [
-            sp!(S = 4, VEC = true, BIAS_KIND = 0, ACT = 0, OUT_F16 = false),
-            sp!(S = 8, VEC = false, BIAS_KIND = 2, ACT = 2, OUT_F16 = true, f16),
-        ],
-        ["gemm_split_finish_res"] => [
-            sp!(S = 4, VEC = true, BIAS_KIND = 1, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = true, f16),
-        ],
+        ["gemm_split_finish"] => [sp!(base gsf4(), BIAS_KIND = 0), sp!(S = 8, VEC = false, BIAS_KIND = 2, ACT = 2, OUT_F16 = true, f16)],
+        ["gemm_split_finish_res"] => [sp!(S = 4, VEC = true, BIAS_KIND = 1, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = true, f16)],
         ["gemm"] => [sp!(BM = 64, BN = 128, BK = 16, TM = 4, TN = 8)],
         ["gemm_res"] => [sp!(base g64(), HAS_RESIDUAL = true)],
         ["gemm_cat"] => [sp!(base g64(), CAT = 4, CONV_MODE = 1)],
@@ -326,34 +312,14 @@ fn call_site_constants_fit_and_others_do_not() {
         ["fdr_summary"] => [sp!(IN_PACKED_HALF = false, IN_F16 = true, OUT_F16 = true, R = 16, f16), sp!(IN_PACKED_HALF = true, IN_F16 = false, OUT_F16 = false, R = 0)],
         ["fdr_summary_bwd"] => [sp!(IN_F16 = true, GRAD_F16 = true, R = 16, f16), sp!(IN_F16 = false, GRAD_F16 = false, R = 0), sp!(IN_F16 = true, GRAD_F16 = false, R = 32, f16)],
         ["fdr_edge_sample_fwd"] => [sp!(FEAT_F16 = false, OFF_F16 = false), sp!(FEAT_F16 = true, OFF_F16 = false, f16), sp!(FEAT_F16 = true, OFF_F16 = true, f16)],
-        ["fdr_edge_sample_bwd"] => [
-            sp!(FEAT_F16 = false, OFF_F16 = false, GRAD_F16 = false),
-            sp!(FEAT_F16 = true, OFF_F16 = true, GRAD_F16 = true, f16),
-            sp!(FEAT_F16 = true, OFF_F16 = false, GRAD_F16 = true, f16),
-        ],
-        ["fdr_edge_summary_fwd"] => [
-            sp!(ACT_F16 = true, R = 16, CE = 16, SAVE_OFF = true, f16),
-            sp!(ACT_F16 = false, R = 0, CE = 64, SAVE_OFF = false),
-        ],
-        ["fdr_edge_summary_bwd"] => [
-            sp!(ACT_F16 = true, R = 16, CE = 16, f16),
-            sp!(ACT_F16 = false, R = 0, CE = 1),
-            sp!(ACT_F16 = false, R = 32, CE = 8),
-        ],
-        ["fdr_edge_feat_bwd"] => [
-            sp!(CC = 16, FEAT_F16 = true, OFF_F16 = false, GRAD_F16 = true, f16),
-            sp!(CC = 1, FEAT_F16 = false, OFF_F16 = false, GRAD_F16 = false),
-        ],
+        ["fdr_edge_sample_bwd"] => [sp!(FEAT_F16 = false, OFF_F16 = false, GRAD_F16 = false), sp!(FEAT_F16 = true, OFF_F16 = true, GRAD_F16 = true, f16), sp!(FEAT_F16 = true, OFF_F16 = false, GRAD_F16 = true, f16)],
+        ["fdr_edge_summary_fwd"] => [sp!(ACT_F16 = true, R = 16, CE = 16, SAVE_OFF = true, f16), sp!(ACT_F16 = false, R = 0, CE = 64, SAVE_OFF = false)],
+        ["fdr_edge_summary_bwd"] => [sp!(ACT_F16 = true, R = 16, CE = 16, f16), sp!(ACT_F16 = false, R = 0, CE = 1), sp!(ACT_F16 = false, R = 32, CE = 8)],
+        ["fdr_edge_feat_bwd"] => [sp!(CC = 16, FEAT_F16 = true, OFF_F16 = false, GRAD_F16 = true, f16), sp!(CC = 1, FEAT_F16 = false, OFF_F16 = false, GRAD_F16 = false)],
         ["fdr_half_sum"] => [sp!(VEC4 = true, f16), sp!(VEC4 = false, f16)],
         ["fdr_dwfilm_pack"] => [sp!(P_F16 = false), sp!(P_F16 = true, f16)],
-        ["fdr_dwfilm_fwd"] => [
-            sp!(VEC4 = true, HAS_CTX = true, ACT_F16 = true, f16),
-            sp!(VEC4 = false, HAS_CTX = false, ACT_F16 = false),
-        ],
-        ["fdr_dwfilm_bwd"] => [
-            sp!(VEC4 = true, HAS_CTX = true, ACT_F16 = true, f16, sg),
-            sp!(VEC4 = false, HAS_CTX = false, ACT_F16 = false),
-        ],
+        ["fdr_dwfilm_fwd"] => [sp!(VEC4 = true, HAS_CTX = true, ACT_F16 = true, f16), sp!(VEC4 = false, HAS_CTX = false, ACT_F16 = false)],
+        ["fdr_dwfilm_bwd"] => [sp!(VEC4 = true, HAS_CTX = true, ACT_F16 = true, f16, sg), sp!(VEC4 = false, HAS_CTX = false, ACT_F16 = false)],
         ["fdr_dwfilm_reduce"] => [sp!(), sp!(sg)],
         ["bilinear_pts_fwd"] => [sp!(FEAT_F16 = false), sp!(FEAT_F16 = true, f16)],
         ["bilinear_pts_bwd_coords"] => [
@@ -362,71 +328,39 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(NEED_PX = false, NEED_PY = true, FEAT_F16 = true, GRAD_F16 = true, f16),
         ],
         ["bilinear_pts_bwd_mark"] => [sp!(DIRECT = false), sp!(DIRECT = true)],
-        ["bilinear_pts_bwd_accum"] => [
-            sp!(DIRECT = false, C4 = false, GRAD_F16 = false),
-            sp!(DIRECT = true, C4 = true, GRAD_F16 = false),
-            sp!(DIRECT = true, C4 = false, GRAD_F16 = true, f16),
-        ],
-        ["sparse_geo_bias_fwd"] => [
-            sp!(P_MODE = 0, W1_F16 = false, B1_F16 = false, W2_F16 = false),
-            sp!(P_MODE = 1, W1_F16 = true, B1_F16 = false, W2_F16 = true, f16),
-            sp!(P_MODE = 2, W1_F16 = true, B1_F16 = true, W2_F16 = true, f16),
-        ],
-        ["sparse_geo_bias_bwd_boxes"] => [
-            sp!(P_MODE = 0, W1_F16 = false, B1_F16 = false, W2_F16 = false, GRAD_F16 = false),
-            sp!(P_MODE = 2, W1_F16 = true, B1_F16 = true, W2_F16 = false, GRAD_F16 = true, f16),
-        ],
-        ["sparse_geo_bias_bwd_params_part"] => [
-            sp!(P_MODE = 0, H_WIDE = false, W1_F16 = false, B1_F16 = false, W2_F16 = false, GRAD_F16 = false),
-            sp!(P_MODE = 2, H_WIDE = true, W1_F16 = false, B1_F16 = false, W2_F16 = true, GRAD_F16 = true, f16),
-        ],
+        ["bilinear_pts_bwd_accum"] => [sp!(DIRECT = false, C4 = false, GRAD_F16 = false), sp!(DIRECT = true, C4 = true, GRAD_F16 = false), sp!(DIRECT = true, C4 = false, GRAD_F16 = true, f16)],
+        ["sparse_geo_bias_fwd"] => [sgb_f32(0), sp!(P_MODE = 1, W1_F16 = true, B1_F16 = false, W2_F16 = true, f16), sp!(P_MODE = 2, W1_F16 = true, B1_F16 = true, W2_F16 = true, f16)],
+        ["sparse_geo_bias_bwd_boxes"] => [sp!(base sgb_f32(0), GRAD_F16 = false), sp!(P_MODE = 2, W1_F16 = true, B1_F16 = true, W2_F16 = false, GRAD_F16 = true, f16)],
+        ["sparse_geo_bias_bwd_params_part"] => [sp!(base sgb_f32(0), H_WIDE = false, GRAD_F16 = false), sp!(P_MODE = 2, H_WIDE = true, W1_F16 = false, B1_F16 = false, W2_F16 = true, GRAD_F16 = true, f16)],
         ["sparse_geo_bias_bwd_params_reduce"] => [
             sp!(NEED_W1 = true, NEED_B1 = true, NEED_W2 = true, W1_F16 = false, B1_F16 = false, W2_F16 = false),
             sp!(NEED_W1 = false, NEED_B1 = false, NEED_W2 = true, W1_F16 = false, B1_F16 = false, W2_F16 = true, f16),
         ],
-        ["sparse_cdn_decode_fwd", "sparse_cdn_decode_bwd"] => [
-            sp!(R = 0, HAS_MARGIN = false),
-            sp!(R = 16, HAS_MARGIN = true),
-            sp!(R = 32, HAS_MARGIN = false),
-        ],
-        ["sparse_cdn_box_fwd"] => [
-            sp!(R = 16, HAS_MARGIN = false, HAS_IOU = false),
-            sp!(R = 0, HAS_MARGIN = true, HAS_IOU = true),
-        ],
+        ["sparse_cdn_decode_fwd", "sparse_cdn_decode_bwd"] => [sp!(R = 0, HAS_MARGIN = false), sp!(R = 16, HAS_MARGIN = true), sp!(R = 32, HAS_MARGIN = false)],
+        ["sparse_cdn_box_fwd"] => [sp!(R = 16, HAS_MARGIN = false, HAS_IOU = false), sp!(R = 0, HAS_MARGIN = true, HAS_IOU = true)],
         ["sparse_cdn_box_bwd"] => [
             sp!(R = 16, HAS_MARGIN = false, HAS_IOU = false, NEED_BOX = true, NEED_IOU = false),
             sp!(R = 16, HAS_MARGIN = true, HAS_IOU = true, NEED_BOX = true, NEED_IOU = true),
             sp!(R = 8, HAS_MARGIN = false, HAS_IOU = true, NEED_BOX = false, NEED_IOU = true),
         ],
-        ["sparse_cdn_cls_fwd", "sparse_cdn_cls_bwd"] => [
-            sp!(CLS_KIND = 0, NEG_MODE = 0, QFL_MODE = 0, USES_QUALITY = false),
-            sp!(CLS_KIND = 0, NEG_MODE = 3, QFL_MODE = 0, USES_QUALITY = true),
-            sp!(CLS_KIND = 1, NEG_MODE = 2, QFL_MODE = 0, USES_QUALITY = true),
-            sp!(CLS_KIND = 2, NEG_MODE = 3, QFL_MODE = 3, USES_QUALITY = true),
-        ],
+        ["sparse_cdn_cls_fwd", "sparse_cdn_cls_bwd"] => [cdn_cls(0, 0, 0, false), cdn_cls(0, 3, 0, true), cdn_cls(1, 2, 0, true), cdn_cls(2, 3, 3, true)],
         ["sparse_cdn_reduce_sum"] => [sp!()],
         ["fdr_film_silu_fwd"] => [sp!(VEC4 = true, H_F16 = true, G_F16 = false, B_F16 = false, f16), sp!(VEC4 = false, H_F16 = false, G_F16 = false, B_F16 = false)],
         ["fdr_film_silu_bwd_dx_part"] => [
             sp!(VEC4 = true, H_F16 = true, DY_F16 = true, G_F16 = false, B_F16 = false, NEED_DH = true, NEED_PARAM = true, f16, sg),
             sp!(VEC4 = false, H_F16 = false, DY_F16 = false, G_F16 = false, B_F16 = false, NEED_DH = true, NEED_PARAM = false),
         ],
-        ["fdr_film_silu_bwd_reduce"] => [
-            sp!(G_F16 = false, B_F16 = false, NEED_DG = true, NEED_DB = true, sg),
-            sp!(G_F16 = true, B_F16 = false, NEED_DG = true, NEED_DB = false, f16),
-        ],
+        ["fdr_film_silu_bwd_reduce"] => [sp!(G_F16 = false, B_F16 = false, NEED_DG = true, NEED_DB = true, sg), sp!(G_F16 = true, B_F16 = false, NEED_DG = true, NEED_DB = false, f16)],
         ["conv1x1_sites_add"] => [sp!(PACKED_HALF = false, BASE_MODE = 1, HAS_BIAS = true, f16), sp!(PACKED_HALF = true, BASE_MODE = 2, HAS_BIAS = false)],
         ["ws_repconv_fold_fwd", "ws_repconv_fold_bwd"] => [sp!(HAS_GAMMA_ID = true, f16), sp!(HAS_GAMMA_ID = false)],
         ["cwd_fwd"] => [sp!(S_F16 = true, T_F16 = true, VEC4 = true, CACHE_N = 4, f16, sg)],
         ["cwd_bwd"] => [sp!(S_F16 = false, T_F16 = true, VEC4 = false, CACHE_N = 0, f16, nosg)],
         ["vfm_fwd"] => [sp!(P_F16 = true, T_F16 = false, M_F16 = false, VEC4 = true, f16, sg)],
         ["vfm_bwd"] => [sp!(P_F16 = true, T_F16 = true, M_F16 = false, VEC4 = true, f16)],
-        ["flash_attn_fwd_coop", "flash_attn_fwd_coop_lse", "flash_attn_fwd_coop_mask", "flash_attn_fwd_coop_mask_lse"] => [
-            sp!(HD = 64, BR = 64, BC = 32, CAUSAL = false, OUT_BNHD = true, f16, coop, sg),
-            sp!(HD = 32, BR = 16, BC = 64, CAUSAL = true, OUT_BNHD = false, f16, coop, sg),
-        ],
+        ["flash_attn_fwd_coop", "flash_attn_fwd_coop_lse", "flash_attn_fwd_coop_mask", "flash_attn_fwd_coop_mask_lse"] => [fa_c(64, 64, 32, false, true), fa_c(32, 16, 64, true, false)],
         ["flash_attn_fwd_scalar", "flash_attn_fwd_scalar_lse", "flash_attn_fwd_scalar_mask", "flash_attn_fwd_scalar_mask_lse"] => [
-            sp!(REGS = 4, BR = 32, BC = 32, RR = 2, X_F16 = false, CAUSAL = false, OUT_BNHD = true, sg),
-            sp!(REGS = 6, BR = 32, BC = 16, X_F16 = true, CAUSAL = true, OUT_BNHD = false, f16, nosg),
+            sp!(base fa_s(4, 32, 32, false, false, true), RR = 2, sg),
+            sp!(base fa_s(6, 32, 16, true, true, false), f16, nosg),
         ],
         ["flash_attn_fwd_gen", "flash_attn_fwd_gen_lse", "flash_attn_fwd_gen_mask", "flash_attn_fwd_gen_mask_lse"] => [
             sp!(X_F16 = false, CAUSAL = false, OUT_BNHD = true), sp!(X_F16 = true, CAUSAL = true, OUT_BNHD = false, f16),
@@ -437,10 +371,10 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(HD = 128, OUTER = 64, CAUSAL = false, OUT_BNHD = true, f16, coop, sg),
         ],
         ["flash_attn_bwd_dkv_coop"] => [sp!(HD = 64, OUTER = 32, CAUSAL = true, OUT_BNHD = false, NEED_DK = true, NEED_DV = true, HAS_KEY_MASK = true, f16, coop, sg)],
-        ["flash_attn_bwd_dq_scalar"] => [sp!(REGS = 4, BR = 32, BC = 32, RR = 2, X_F16 = false, CAUSAL = false, OUT_BNHD = true, HAS_KEY_MASK = true, sg)],
+        ["flash_attn_bwd_dq_scalar"] => [sp!(base fa_s(4, 32, 32, false, false, true), RR = 2, HAS_KEY_MASK = true, sg)],
         ["flash_attn_bwd_dkv_scalar"] => [
-            sp!(REGS = 4, BR = 16, BC = 16, X_F16 = true, CAUSAL = false, OUT_BNHD = true, NEED_DK = false, NEED_DV = true, HAS_KEY_MASK = true, f16, nosg),
-            sp!(REGS = 8, BR = 32, BC = 32, RR = 1, X_F16 = true, CAUSAL = false, OUT_BNHD = true, NEED_DK = true, NEED_DV = true, f16, sg),
+            sp!(base fa_s(4, 16, 16, true, false, true), NEED_DK = false, NEED_DV = true, HAS_KEY_MASK = true, f16, nosg),
+            sp!(base fa_s(8, 32, 32, true, false, true), RR = 1, NEED_DK = true, NEED_DV = true, HAS_KEY_MASK = true, f16, sg),
         ],
         ["flash_attn_bwd_dq_gen"] => [sp!(X_F16 = false, CAUSAL = true, OUT_BNHD = false, HAS_KEY_MASK = true)],
         ["flash_attn_bwd_dkv_gen"] => [sp!(X_F16 = true, CAUSAL = false, OUT_BNHD = true, NEED_DK = true, NEED_DV = false, HAS_KEY_MASK = true, f16)],
@@ -453,31 +387,19 @@ fn call_site_constants_fit_and_others_do_not() {
         ["conv_split_finish_res"] => [sp!(S = 9, HAS_RESIDUAL = true), sp!(S = 4)],
         ["conv_up2x_split_finish"] => [sp!(S = 9)],
         ["gemm_thin"] => [
-            sp!(ROWS = 0, WARPS = 2, ACT = 0, IN_F16 = false, OUT_F16 = false),
-            sp!(ROWS = 3, WARPS = 2, ACT = 0, IN_F16 = false, OUT_F16 = false),
-            sp!(ROWS = 1, WARPS = 4, ACT = 0, IN_F16 = false, OUT_F16 = false),
-            sp!(ROWS = 1, WARPS = 2, BIAS_KIND = 3, ACT = 0, IN_F16 = false, OUT_F16 = false),
-            sp!(ROWS = 1, WARPS = 2, BIAS_KIND = true, ACT = 0, IN_F16 = false, OUT_F16 = false),
+            sp!(base gt1(), ROWS = 0), sp!(base gt1(), ROWS = 3), sp!(base gt1(), WARPS = 4),
+            sp!(base gt1(), BIAS_KIND = 3), sp!(base gt1(), BIAS_KIND = true),
             sp!(ROWS = 1, WARPS = 2, IN_F16 = false, OUT_F16 = false),
-            sp!(ROWS = 1, WARPS = 2, ACT = true, IN_F16 = false, OUT_F16 = false),
-            sp!(ROWS = 1, WARPS = 2, ACT = 0, IN_F16 = false, OUT_F16 = true),
-            sp!(ROWS = 1, WARPS = 2, ACT = 0, IN_F16 = true, OUT_F16 = false),
+            sp!(base gt1(), ACT = true), sp!(base gt1(), OUT_F16 = true), sp!(base gt1(), IN_F16 = true),
         ],
         ["gemm_split_finish"] => [
-            sp!(S = 1, VEC = true, ACT = 0, OUT_F16 = false),
-            sp!(S = 9, VEC = true, ACT = 0, OUT_F16 = false),
-            sp!(S = 4, VEC = true, OUT_F16 = false),
-            sp!(S = 4, VEC = true, ACT = true, OUT_F16 = false),
-            sp!(S = 4, VEC = true, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = false),
-            sp!(S = 4, VEC = true, BIAS_KIND = 3, ACT = 0, OUT_F16 = false),
-            sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = true),
-            sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = false, sg),
+            sp!(base gsf4(), S = 1), sp!(base gsf4(), S = 9), sp!(S = 4, VEC = true, OUT_F16 = false),
+            sp!(base gsf4(), ACT = true), sp!(base gsf4(), HAS_RESIDUAL = true),
+            sp!(base gsf4(), BIAS_KIND = 3), sp!(base gsf4(), OUT_F16 = true), sp!(base gsf4(), sg),
         ],
         ["gemm_split_finish_res"] => [
-            sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = false),
-            sp!(S = 9, VEC = true, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = false),
-            sp!(S = 4, VEC = true, HAS_RESIDUAL = true, OUT_F16 = false),
-            sp!(S = 4, VEC = true, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = false, sg),
+            gsf4(), sp!(base gsf4(), S = 9, HAS_RESIDUAL = true),
+            sp!(S = 4, VEC = true, HAS_RESIDUAL = true, OUT_F16 = false), sp!(base gsf4(), HAS_RESIDUAL = true, sg),
         ],
         ["gemm"] => [
             sp!(base g64(), HAS_RESIDUAL = true), sp!(base g64(), UP2X = true, CONV_MODE = 0),
@@ -529,17 +451,10 @@ fn call_site_constants_fit_and_others_do_not() {
         ["move_vec4"] => [sp!(MODE = 2), sp!(RANK = 9)],
         ["strided_transpose"] => [sp!(EB = 1), sp!(EB = 2)],
         ["gather_last_shared"] => [sp!(VEC4 = 1), sp!(VEC4 = true, f16), sp!(VEC4 = true, sg)],
-        ["gather_last_shared_bwd_mark"] => [
-            sp!(DIRECT = 1),
-            sp!(DIRECT = true, f16),
-            sp!(DIRECT = false, sg),
-        ],
+        ["gather_last_shared_bwd_mark"] => [sp!(DIRECT = 1), sp!(DIRECT = true, f16), sp!(DIRECT = false, sg)],
         ["gather_last_shared_bwd_accum"] => [
-            sp!(DIRECT = 1, C4 = false),
-            sp!(DIRECT = false, C4 = 1),
-            sp!(DIRECT = false, C4 = true),
-            sp!(DIRECT = true, C4 = true, f16),
-            sp!(DIRECT = false, C4 = false, sg),
+            sp!(DIRECT = 1, C4 = false), sp!(DIRECT = false, C4 = 1), sp!(DIRECT = false, C4 = true),
+            sp!(DIRECT = true, C4 = true, f16), sp!(DIRECT = false, C4 = false, sg),
         ],
         ["det_dfl_stats"] => [sp!(), sp!(R = 16), sp!(R = 0, MOMENTS = true, ENT = true), sp!(R = 33, MOMENTS = true, ENT = true)],
         ["detect", "sites_decode", "sites_decode_iou"] => [sp!(), sp!(R = 33), sp!(R = 16, STATS_MASK = 4)],
@@ -560,22 +475,9 @@ fn call_site_constants_fit_and_others_do_not() {
         ["optim_cautious_count"] => [sp!(J = 2, NS = 2)],
         ["optim_cautious_apply"] => [sp!(J = 2, NS = 1, CAUTIOUS_WD = 1)],
         ["arg_reduce_rows", "reduce_var_rows"] => [sp!(MODE = 3)],
-        ["topk_radix"] => [
-            sp!(),
-            sp!(SORT_CAP = 512),
-            sp!(LARGEST = true, SORT_CAP = 256),
-            sp!(LARGEST = true, SORT_CAP = true),
-            sp!(LARGEST = true, SORT_CAP = i(512)),
-            sp!(LARGEST = true, SORT_CAP = 512, f16),
-        ],
-        ["topk_merge"] => [
-            sp!(),
-            sp!(SORT_CAP = 512),
-            sp!(LARGEST = true, SORT_CAP = 0),
-            sp!(LARGEST = true, SORT_CAP = true),
-            sp!(LARGEST = true, SORT_CAP = i(512)),
-            sp!(LARGEST = true, SORT_CAP = 512, f16),
-        ],
+        ["topk_radix", "topk_merge"] => [sp!(), sp!(SORT_CAP = 512), sp!(LARGEST = true, SORT_CAP = true), sp!(LARGEST = true, SORT_CAP = i(512)), sp!(LARGEST = true, SORT_CAP = 512, f16)],
+        ["topk_radix"] => [sp!(LARGEST = true, SORT_CAP = 256)],
+        ["topk_merge"] => [sp!(LARGEST = true, SORT_CAP = 0)],
         ["topk_split"] => [sp!(), sp!(LARGEST = 1), sp!(LARGEST = true, f16)],
         ["topk_bitonic_init"] => [sp!(), sp!(LARGEST = 1), sp!(LARGEST = true, sg)],
         ["topk_bitonic_local"] => [sp!(MERGE = 1), sp!(MERGE = true, f16)],
@@ -599,137 +501,52 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(COLS = 3, CACHE = true, sg), sp!(F16_ROW = true, CACHE = true, f16, sg), sp!(WARP_ROW = true, COLS = 3, F16_ROW = true, CACHE = true, sg),
         ],
         ["norm_res_fwd"] => [
-            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 7, sg),
-            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, F16_ROW = true, Y_F16 = true, f16, sg),
+            sp!(base nr_all(), WARP_ROW = true, COLS = 7, sg),
+            sp!(base nr_all(), WARP_ROW = true, COLS = 3, F16_ROW = true, Y_F16 = true, f16, sg),
             sp!(),
             sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true),
-            sp!(ADALN = 1, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true),
-            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, nosg),
-            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = false, WARP_ROW = true, COLS = 3, sg),
-            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, X_F16 = true),
-            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, f16),
+            sp!(base nr_all(), ADALN = 1), sp!(base nr_all(), WARP_ROW = true, COLS = 3, nosg),
+            sp!(base nr_all(), CACHE = false, WARP_ROW = true, COLS = 3, sg),
+            sp!(base nr_all(), X_F16 = true), sp!(base nr_all(), f16),
         ],
-        ["norm_res_train_fwd"] => [
-            sp!(ADALN = false, WRITE_X = false, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true),
-            sp!(ADALN = false, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, nosg),
-        ],
+        ["norm_res_train_fwd"] => [sp!(base nr_af(), WRITE_X = false), sp!(base nr_af(), WARP_ROW = true, COLS = 3, nosg)],
         ["gated_res_add"] => [
-            sp!(),
-            sp!(NCHW = true, HAS_DB = true, HAS_GATE = true),
-            sp!(NCHW = 1, HAS_DB = true, HAS_GATE = true, VEC4 = true),
-            sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, X_F16 = true),
-            sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, f16),
-            sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, sg),
+            sp!(), sp!(NCHW = true, HAS_DB = true, HAS_GATE = true), sp!(base gr_on(), NCHW = 1),
+            sp!(base gr_on(), NCHW = false, X_F16 = true), sp!(base gr_on(), NCHW = false, f16), sp!(base gr_on(), NCHW = false, sg),
         ],
-        ["gated_res_bwd_dd"] => [
-            sp!(),
-            sp!(HAS_GATE = true, VEC4 = true, sg),
-            sp!(HAS_GATE = true, VEC4 = true, G_F16 = true),
-            sp!(HAS_GATE = true, VEC4 = true, f16),
-        ],
+        ["gated_res_bwd_dd"] => [sp!(), sp!(HAS_GATE = true, VEC4 = true, sg), sp!(HAS_GATE = true, VEC4 = true, G_F16 = true), sp!(HAS_GATE = true, VEC4 = true, f16)],
         ["gated_res_bwd"] => [
-            sp!(),
-            sp!(NEED_DD = true, NEED_DB = false, NEED_GATE = false, HAS_DB = false, HAS_GATE = false, VEC4 = true),
-            sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true, sg),
-            sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true, D_F16 = true),
-            sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true, f16),
+            sp!(), sp!(NEED_DD = true, NEED_DB = false, NEED_GATE = false, HAS_DB = false, HAS_GATE = false, VEC4 = true),
+            sp!(base gr_bwd(), sg), sp!(base gr_bwd(), D_F16 = true), sp!(base gr_bwd(), f16),
         ],
-        ["split_col_sum_finish"] => [
-            sp!(),
-            sp!(MODE = 0, VEC4 = true),
-            sp!(MODE = 4, VEC4 = true),
-            sp!(MODE = 1, VEC4 = true, f16),
-            sp!(MODE = 1, VEC4 = true, sg),
-        ],
+        ["split_col_sum_finish"] => [sp!(), sp!(MODE = 0, VEC4 = true), sp!(MODE = 4, VEC4 = true), sp!(MODE = 1, VEC4 = true, f16), sp!(MODE = 1, VEC4 = true, sg)],
         ["norm_res_bwd_dx"] => [
-            sp!(),
-            sp!(HAS_W = true, VEC4 = true, CACHE = true, WARP_ROW = true, nosg),
+            sp!(), sp!(HAS_W = true, VEC4 = true, CACHE = true, WARP_ROW = true, nosg),
             sp!(HAS_W = true, VEC4 = true, CACHE = false, WARP_ROW = true, sg),
-            sp!(HAS_W = true, VEC4 = true, CACHE = true, G_F16 = true),
-            sp!(HAS_W = true, VEC4 = true, CACHE = true, f16),
+            sp!(HAS_W = true, VEC4 = true, CACHE = true, G_F16 = true), sp!(HAS_W = true, VEC4 = true, CACHE = true, f16),
         ],
-        ["norm_res_bwd_dwb"] => [
-            sp!(),
-            sp!(MODE = 0, VEC4 = true),
-            sp!(MODE = 4, VEC4 = true),
-            sp!(MODE = 3, VEC4 = true, sg),
-            sp!(MODE = 3, VEC4 = true, G_F16 = true),
-            sp!(MODE = 3, VEC4 = true, f16),
-        ],
-        ["norm_bwd_one_pass"] => [
-            sp!(),
-            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 0, sg),
-            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 9, sg),
-            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3),
-            sp!(RMS = true, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, sg),
-            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, f16, sg),
-        ],
+        ["norm_res_bwd_dwb"] => [sp!(), sp!(MODE = 0, VEC4 = true), sp!(MODE = 4, VEC4 = true), sp!(MODE = 3, VEC4 = true, sg), sp!(MODE = 3, VEC4 = true, G_F16 = true), sp!(MODE = 3, VEC4 = true, f16)],
+        ["norm_bwd_one_pass"] => [sp!(), sp!(base nbop(), COLS = 0, sg), sp!(base nbop(), COLS = 9, sg), sp!(base nbop(), COLS = 3), sp!(base nbop(), RMS = true, COLS = 3, sg), sp!(base nbop(), COLS = 3, f16, sg)],
         ["norm_planes_fwd"] => [
-            sp!(),
-            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 9, X_F16 = true, f16, sg),
-            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, X_F16 = true, f16),
-            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, sg),
-            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, X_F16 = true, WARPS = 8, f16, sg),
+            sp!(), sp!(base np_all(), COLS = 9, X_F16 = true, f16, sg), sp!(base np_all(), X_F16 = true, f16),
+            sp!(base np_all(), sg), sp!(base np_all(), X_F16 = true, WARPS = 8, f16, sg),
         ],
-        ["norm_planes_bwd"] => [
-            sp!(),
-            sp!(HAS_W = true, COLS = 0, X_F16 = true, f16, sg),
-            sp!(HAS_W = true, COLS = 1, X_F16 = true, f16),
-            sp!(HAS_W = true, COLS = 1, sg),
-        ],
-        ["vit_qkv_split"] =>
-            [sp!(), sp!(WINDOWED = true), sp!(WINDOWED = false, VEC4 = true, sg)],
-        ["vit_qkv_pack_bias_bwd"] => [
-            sp!(WINDOWED = true),
-            sp!(WINDOWED = false, VEC4 = true, sg),
-            sp!(WINDOWED = true, VEC4 = true, T_F16 = true),
-            sp!(WINDOWED = true, VEC4 = true, f16),
-        ],
-        ["vit_qkv_split_bias"] => [
-            sp!(WINDOWED = true),
-            sp!(WINDOWED = true, VEC4 = true, T_F16 = true),
-            sp!(WINDOWED = true, VEC4 = true, f16),
-        ],
+        ["norm_planes_bwd"] => [sp!(), sp!(HAS_W = true, COLS = 0, X_F16 = true, f16, sg), sp!(HAS_W = true, COLS = 1, X_F16 = true, f16), sp!(HAS_W = true, COLS = 1, sg)],
+        ["vit_qkv_split"] => [sp!(), sp!(WINDOWED = true), sp!(WINDOWED = false, VEC4 = true, sg)],
+        ["vit_qkv_pack_bias_bwd"] => [sp!(WINDOWED = true), sp!(WINDOWED = false, VEC4 = true, sg), sp!(WINDOWED = true, VEC4 = true, T_F16 = true), sp!(WINDOWED = true, VEC4 = true, f16)],
+        ["vit_qkv_split_bias"] => [sp!(WINDOWED = true), sp!(WINDOWED = true, VEC4 = true, T_F16 = true), sp!(WINDOWED = true, VEC4 = true, f16)],
         ["vit_qkv_pack_bwd"] => [
-            sp!(),
-            sp!(WINDOWED = false, HAS_DQ = false, HAS_DK = false, HAS_DV = false, VEC4 = true),
+            sp!(), sp!(WINDOWED = false, HAS_DQ = false, HAS_DK = false, HAS_DV = false, VEC4 = true),
             sp!(WINDOWED = false, HAS_DQ = true, HAS_DK = false, HAS_DV = false, VEC4 = true, sg),
         ],
         ["vit_win_unpart_fwd"] => [sp!(), sp!(VEC4 = true, sg)],
-        ["vit_win_unpart_bwd"] => [
-            sp!(),
-            sp!(VEC4 = true, sg),
-            sp!(VEC4 = true, G_F16 = true),
-            sp!(VEC4 = true, f16),
-        ],
-        ["bias_act_fwd"] => [
-            sp!(),
-            sp!(ACT = 2, HAS_BIAS = true, VEC4 = true),
-            sp!(ACT = 0, HAS_BIAS = false, VEC4 = true, B_F16 = true, f16),
-            sp!(ACT = 0, HAS_BIAS = true, VEC4 = true, X_F16 = true),
-            sp!(ACT = 0, HAS_BIAS = true, VEC4 = true, f16),
-            sp!(ACT = 0, HAS_BIAS = true, VEC4 = true, sg),
-        ],
-        ["bias_act_bwd_dx"] => [
-            sp!(),
-            sp!(ACT = 2, HAS_BIAS = true, VEC4 = true),
-            sp!(ACT = 0, HAS_BIAS = false, VEC4 = true, B_F16 = true, f16),
-            sp!(ACT = 0, HAS_BIAS = true, VEC4 = true, G_F16 = true),
-            sp!(ACT = 0, HAS_BIAS = true, VEC4 = true, f16),
-            sp!(ACT = 0, HAS_BIAS = true, VEC4 = true, sg),
-        ],
-        ["bias_act_bwd"] => [
-            sp!(),
-            sp!(ACT = 2, NEED_DX = true, VEC4 = true),
-            sp!(ACT = 0, NEED_DX = true, VEC4 = true, G_F16 = true),
-            sp!(ACT = 0, NEED_DX = true, VEC4 = true, f16),
-            sp!(ACT = 0, NEED_DX = true, VEC4 = true, sg),
-        ],
+        ["vit_win_unpart_bwd"] => [sp!(), sp!(VEC4 = true, sg), sp!(VEC4 = true, G_F16 = true), sp!(VEC4 = true, f16)],
+        ["bias_act_fwd"] => [sp!(), sp!(base ba_on(), ACT = 2), sp!(ACT = 0, HAS_BIAS = false, VEC4 = true, B_F16 = true, f16), sp!(base ba_on(), X_F16 = true), sp!(base ba_on(), f16), sp!(base ba_on(), sg)],
+        ["bias_act_bwd_dx"] => [sp!(), sp!(base ba_on(), ACT = 2), sp!(ACT = 0, HAS_BIAS = false, VEC4 = true, B_F16 = true, f16), sp!(base ba_on(), G_F16 = true), sp!(base ba_on(), f16), sp!(base ba_on(), sg)],
+        ["bias_act_bwd"] => [sp!(), sp!(ACT = 2, NEED_DX = true, VEC4 = true), sp!(ACT = 0, NEED_DX = true, VEC4 = true, G_F16 = true), sp!(ACT = 0, NEED_DX = true, VEC4 = true, f16), sp!(ACT = 0, NEED_DX = true, VEC4 = true, sg)],
         ["softmax_bias_mask_fwd"] => [
-            sp!(),
-            sp!(HAS_MASK = false, VEC4 = true, CACHE = true, WARP_ROW = true, nosg),
-            sp!(HAS_MASK = false, VEC4 = true, CACHE = false, WARP_ROW = true, sg),
-            sp!(HAS_MASK = false, VEC4 = true, CACHE = true, f16),
+            sp!(), sp!(HAS_MASK = false, VEC4 = true, CACHE = true, WARP_ROW = true, nosg),
+            sp!(HAS_MASK = false, VEC4 = true, CACHE = false, WARP_ROW = true, sg), sp!(HAS_MASK = false, VEC4 = true, CACHE = true, f16),
         ],
         ["philox_rng", "norm_bwd_param", "gn_bwd_param"] => [sp!(), sp!(MODE = true), sp!(MODE = 2)],
         ["norm_adaln_bwd_ac1"] => [sp!(), sp!(MODE = 2)],
@@ -751,79 +568,33 @@ fn call_site_constants_fit_and_others_do_not() {
         ["fdr_summary_bwd"] => [sp!(), sp!(R = 1), sp!(R = 33), sp!(IN_F16 = true, GRAD_F16 = false, R = 16), sp!(IN_F16 = false, GRAD_F16 = false, R = 16, f16), sp!(IN_F16 = false, GRAD_F16 = false, R = 16, sg)],
         ["fdr_edge_sample_fwd"] => [sp!(FEAT_F16 = true, OFF_F16 = false), sp!(FEAT_F16 = false, OFF_F16 = false, f16), sp!(FEAT_F16 = false, OFF_F16 = false, sg)],
         ["fdr_edge_sample_bwd"] => [sp!(sg), sp!(FEAT_F16 = true), sp!(FEAT_F16 = 1), sp!(f16)],
-        ["fdr_edge_summary_fwd"] => [
-            sp!(),
-            sp!(R = 1, CE = 8),
-            sp!(R = 33, CE = 8),
-            sp!(R = 16, CE = 0),
-            sp!(R = 16, CE = 65),
-            sp!(R = 16, CE = 8, SAVE_OFF = 1),
-            sp!(R = 16, CE = 8, sg),
-            sp!(R = 16, CE = 8, f16),
-            sp!(R = 16, CE = 8, ACT_F16 = true),
+        ["fdr_edge_summary_fwd", "fdr_edge_summary_bwd"] => [
+            sp!(), sp!(R = 1, CE = 8), sp!(R = 33, CE = 8), sp!(R = 16, CE = 0), sp!(R = 16, CE = 65),
+            sp!(base fdr_es(), sg), sp!(base fdr_es(), f16), sp!(base fdr_es(), ACT_F16 = true),
         ],
-        ["fdr_edge_summary_bwd"] => [
-            sp!(),
-            sp!(R = 1, CE = 8),
-            sp!(R = 33, CE = 8),
-            sp!(R = 16, CE = 0),
-            sp!(R = 16, CE = 65),
-            sp!(R = 16, CE = 8, SAVE_OFF = true),
-            sp!(R = 16, CE = 8, SAVE_OFF = false),
-            sp!(R = 16, CE = 8, sg),
-            sp!(R = 16, CE = 8, f16),
-            sp!(R = 16, CE = 8, ACT_F16 = true),
-        ],
+        ["fdr_edge_summary_fwd"] => [sp!(base fdr_es(), SAVE_OFF = 1)],
+        ["fdr_edge_summary_bwd"] => [sp!(base fdr_es(), SAVE_OFF = true), sp!(base fdr_es(), SAVE_OFF = false)],
         ["fdr_half_sum"] => [sp!(f16), sp!(VEC4 = 1, f16), sp!(VEC4 = true), sp!(VEC4 = true, f16, sg)],
-        ["fdr_edge_feat_bwd"] => [
-            sp!(),
-            sp!(CC = 0),
-            sp!(CC = 3),
-            sp!(CC = 32),
-            sp!(CC = 16, sg),
-            sp!(CC = 16, f16),
-            sp!(CC = 16, GRAD_F16 = true),
-        ],
+        ["fdr_edge_feat_bwd"] => [sp!(), sp!(CC = 0), sp!(CC = 3), sp!(CC = 32), sp!(CC = 16, sg), sp!(CC = 16, f16), sp!(CC = 16, GRAD_F16 = true)],
         ["fdr_dwfilm_pack"] => [sp!(P_F16 = true), sp!(f16), sp!(sg)],
         ["fdr_dwfilm_fwd"] => [sp!(VEC4 = 1), sp!(ACT_F16 = true), sp!(f16), sp!(sg)],
         ["fdr_dwfilm_bwd"] => [sp!(HAS_CTX = 1), sp!(ACT_F16 = true), sp!(f16)],
         ["fdr_dwfilm_reduce"] => [sp!(f16)],
         ["bilinear_pts_fwd"] => [sp!(FEAT_F16 = true), sp!(FEAT_F16 = false, f16), sp!(FEAT_F16 = false, sg)],
         ["bilinear_pts_bwd_coords"] => [
-            sp!(NEED_PX = false, NEED_PY = false),
-            sp!(NEED_PX = true, NEED_PY = true, sg),
-            sp!(NEED_PX = true, NEED_PY = true, FEAT_F16 = true),
-            sp!(NEED_PX = true, NEED_PY = true, f16),
+            sp!(NEED_PX = false, NEED_PY = false), sp!(NEED_PX = true, NEED_PY = true, sg),
+            sp!(NEED_PX = true, NEED_PY = true, FEAT_F16 = true), sp!(NEED_PX = true, NEED_PY = true, f16),
         ],
         ["bilinear_pts_bwd_mark"] => [sp!(DIRECT = 1), sp!(DIRECT = true, f16), sp!(DIRECT = false, sg)],
         ["bilinear_pts_bwd_accum"] => [
-            sp!(DIRECT = 1, C4 = false),
-            sp!(DIRECT = false, C4 = true),
-            sp!(DIRECT = true, C4 = true, sg),
-            sp!(DIRECT = true, C4 = false, GRAD_F16 = true),
-            sp!(DIRECT = true, C4 = false, f16),
+            sp!(DIRECT = 1, C4 = false), sp!(DIRECT = false, C4 = true), sp!(DIRECT = true, C4 = true, sg),
+            sp!(DIRECT = true, C4 = false, GRAD_F16 = true), sp!(DIRECT = true, C4 = false, f16),
         ],
-        ["sparse_geo_bias_fwd"] => [
-            sp!(),
-            sp!(P_MODE = 3),
-            sp!(P_MODE = 0, sg),
-            sp!(P_MODE = 0, W1_F16 = true),
-            sp!(P_MODE = 0, f16),
-        ],
-        ["sparse_geo_bias_bwd_boxes"] => [
-            sp!(),
-            sp!(P_MODE = 3),
-            sp!(P_MODE = 1, sg),
-            sp!(P_MODE = 1, GRAD_F16 = true),
-            sp!(P_MODE = 1, f16),
-        ],
+        ["sparse_geo_bias_fwd"] => [sp!(), sp!(P_MODE = 3), sp!(P_MODE = 0, sg), sp!(P_MODE = 0, W1_F16 = true), sp!(P_MODE = 0, f16)],
+        ["sparse_geo_bias_bwd_boxes"] => [sp!(), sp!(P_MODE = 3), sp!(P_MODE = 1, sg), sp!(P_MODE = 1, GRAD_F16 = true), sp!(P_MODE = 1, f16)],
         ["sparse_geo_bias_bwd_params_part"] => [
-            sp!(),
-            sp!(P_MODE = 3, H_WIDE = false),
-            sp!(P_MODE = 0, H_WIDE = 1),
-            sp!(P_MODE = 0, H_WIDE = false, sg),
-            sp!(P_MODE = 0, H_WIDE = false, W2_F16 = true),
-            sp!(P_MODE = 0, H_WIDE = false, f16),
+            sp!(), sp!(P_MODE = 3, H_WIDE = false), sp!(P_MODE = 0, H_WIDE = 1),
+            sp!(P_MODE = 0, H_WIDE = false, sg), sp!(P_MODE = 0, H_WIDE = false, W2_F16 = true), sp!(P_MODE = 0, H_WIDE = false, f16),
         ],
         ["sparse_geo_bias_bwd_params_reduce"] => [
             sp!(NEED_W1 = false, NEED_B1 = false, NEED_W2 = false),
@@ -836,19 +607,12 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(NEED_W1 = 1, NEED_B1 = true, NEED_W2 = false),
         ],
         ["sparse_cdn_decode_fwd", "sparse_cdn_decode_bwd"] => [
-            sp!(),
-            sp!(R = 1, HAS_MARGIN = false),
-            sp!(R = 33, HAS_MARGIN = false),
-            sp!(R = 16, HAS_MARGIN = 1),
-            sp!(R = 16, HAS_MARGIN = false, f16),
-            sp!(R = 16, HAS_MARGIN = false, sg),
+            sp!(), sp!(R = 1, HAS_MARGIN = false), sp!(R = 33, HAS_MARGIN = false),
+            sp!(R = 16, HAS_MARGIN = 1), sp!(R = 16, HAS_MARGIN = false, f16), sp!(R = 16, HAS_MARGIN = false, sg),
         ],
         ["sparse_cdn_box_fwd"] => [
-            sp!(),
-            sp!(R = 16, HAS_MARGIN = false),
-            sp!(R = 1, HAS_MARGIN = false, HAS_IOU = false),
-            sp!(R = 16, HAS_MARGIN = false, HAS_IOU = true, f16),
-            sp!(R = 16, HAS_MARGIN = false, HAS_IOU = true, sg),
+            sp!(), sp!(R = 16, HAS_MARGIN = false), sp!(R = 1, HAS_MARGIN = false, HAS_IOU = false),
+            sp!(R = 16, HAS_MARGIN = false, HAS_IOU = true, f16), sp!(R = 16, HAS_MARGIN = false, HAS_IOU = true, sg),
         ],
         ["sparse_cdn_box_bwd"] => [
             sp!(),
@@ -858,13 +622,8 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(R = 16, HAS_MARGIN = false, HAS_IOU = true, NEED_BOX = true, NEED_IOU = true, sg),
         ],
         ["sparse_cdn_cls_fwd", "sparse_cdn_cls_bwd"] => [
-            sp!(),
-            sp!(CLS_KIND = 3, NEG_MODE = 0, QFL_MODE = 0, USES_QUALITY = false),
-            sp!(CLS_KIND = 0, NEG_MODE = 4, QFL_MODE = 0, USES_QUALITY = false),
-            sp!(CLS_KIND = 0, NEG_MODE = 0, QFL_MODE = 1, USES_QUALITY = false),
-            sp!(CLS_KIND = 2, NEG_MODE = 0, QFL_MODE = 4, USES_QUALITY = true),
-            sp!(CLS_KIND = 2, NEG_MODE = 2, QFL_MODE = 2, USES_QUALITY = true, f16),
-            sp!(CLS_KIND = 2, NEG_MODE = 2, QFL_MODE = 2, USES_QUALITY = true, sg),
+            sp!(), cdn_cls(3, 0, 0, false), cdn_cls(0, 4, 0, false), cdn_cls(0, 0, 1, false),
+            cdn_cls(2, 0, 4, true), sp!(base cdn_cls(2, 2, 2, true), f16), sp!(base cdn_cls(2, 2, 2, true), sg),
         ],
         ["sparse_cdn_reduce_sum"] => [sp!(f16), sp!(sg)],
         ["fdr_film_silu_fwd"] => [sp!(VEC4 = true, H_F16 = true), sp!(VEC4 = true, f16), sp!(VEC4 = true, sg), sp!(VEC4 = 1)],
@@ -878,16 +637,16 @@ fn call_site_constants_fit_and_others_do_not() {
         ["vfm_fwd"] => [sp!(P_F16 = true, T_F16 = false, M_F16 = false)],
         ["vfm_bwd"] => [sp!(P_F16 = false, T_F16 = false, M_F16 = false, sg)],
         ["flash_attn_fwd_coop", "flash_attn_fwd_coop_mask"] => [
-            sp!(HD = 24, BR = 16, BC = 32, CAUSAL = false, OUT_BNHD = false, f16, coop, sg),
+            fa_c(24, 16, 32, false, false),
             sp!(HD = 64, BR = 16, BC = 32, CAUSAL = false, OUT_BNHD = false, f16, sg),
-            sp!(HD = 64, BR = 16, BC = 64, CAUSAL = false, OUT_BNHD = false, f16, coop, sg),
+            fa_c(64, 16, 64, false, false),
         ],
         ["flash_attn_fwd_scalar", "flash_attn_fwd_scalar_mask"] => [
-            sp!(REGS = 5, BR = 16, BC = 16, RR = 1, X_F16 = false, CAUSAL = false, OUT_BNHD = false, sg),
-            sp!(REGS = 4, BR = 16, BC = 32, X_F16 = false, CAUSAL = false, OUT_BNHD = false, sg),
-            sp!(REGS = 4, BR = 32, BC = 32, RR = 4, X_F16 = false, CAUSAL = false, OUT_BNHD = false, sg),
-            sp!(REGS = 4, BR = 16, BC = 16, RR = 1, X_F16 = false, CAUSAL = false, OUT_BNHD = false, nosg),
-            sp!(REGS = 4, BR = 16, BC = 32, X_F16 = false, CAUSAL = false, OUT_BNHD = false, nosg),
+            sp!(base fa_s(5, 16, 16, false, false, false), RR = 1, sg),
+            sp!(base fa_s(4, 16, 32, false, false, false), sg),
+            sp!(base fa_s(4, 32, 32, false, false, false), RR = 4, sg),
+            sp!(base fa_s(4, 16, 16, false, false, false), RR = 1, nosg),
+            sp!(base fa_s(4, 16, 32, false, false, false), nosg),
         ],
         ["flash_attn_bwd_d", "flash_attn_bwd_d_ld", "flash_attn_bwd_d_copy", "flash_attn_bwd_d_ld_copy"] => [sp!(GRP = 256, VEC4 = true, X_F16 = false, OUT_BNHD = false, sg)],
         ["flash_attn_bwd_dq_coop"] => [
@@ -897,16 +656,11 @@ fn call_site_constants_fit_and_others_do_not() {
         ],
         ["flash_attn_bwd_dkv_coop"] => [sp!(HD = 64, OUTER = 32, CAUSAL = false, OUT_BNHD = true, NEED_DK = false, NEED_DV = false, f16, coop, sg)],
         ["flash_attn_bwd_dq_scalar"] => [
-            sp!(REGS = 4, BR = 32, BC = 16, X_F16 = false, CAUSAL = false, OUT_BNHD = true, nosg),
-            sp!(REGS = 6, BR = 32, BC = 32, RR = 1, X_F16 = false, CAUSAL = false, OUT_BNHD = true, sg),
-            sp!(REGS = 8, BR = 32, BC = 32, RR = 1, X_F16 = false, CAUSAL = false, OUT_BNHD = true, sg),
+            sp!(base fa_s(4, 32, 16, false, false, true), nosg),
+            sp!(base fa_s(6, 32, 32, false, false, true), RR = 1, sg),
+            sp!(base fa_s(8, 32, 32, false, false, true), RR = 1, sg),
         ],
         ["flash_attn_bwd_dkv_gen"] => [sp!(X_F16 = false, CAUSAL = false, OUT_BNHD = true, NEED_DK = false, NEED_DV = false)],
-        ["optim_many_hetero"] => [
-            sp!(MODE = 1, NS = 1, J = 4, VEC4 = true),
-            sp!(MODE = 5, NS = 1, J = 4, VEC4 = true),
-            sp!(MODE = 7, NS = 1, J = 4, VEC4 = true),
-            sp!(MODE = 2, NS = 2, J = 4, VEC4 = true),
-        ],
+        ["optim_many_hetero"] => [sp!(MODE = 1, NS = 1, J = 4, VEC4 = true), sp!(MODE = 5, NS = 1, J = 4, VEC4 = true), sp!(MODE = 7, NS = 1, J = 4, VEC4 = true), sp!(MODE = 2, NS = 2, J = 4, VEC4 = true)],
     );
 }

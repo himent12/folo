@@ -529,8 +529,12 @@ pub fn conv1x1_sites_add(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::assert_clean_portable_wgsl;
     use crate::pipeline::portable_wgsl;
-    use crate::tests::{ctx, f16_round, raw_buf, read_dtype, read_pod, sg_guard, upload_dtype, upload_pod};
+    use crate::tests::{
+        alloc_dt, alloc_f32, ctx, f16_dtypes, f16_round, raw_buf, read_dtype, read_pod, sg_guard, unif_vec,
+        upload_dtype, upload_pod,
+    };
     use folo_core::rng::Rng;
 
     #[test]
@@ -543,8 +547,7 @@ mod tests {
             (true, false, false),
         ] {
             let sp = Spec::new().bool("VEC4", vec4).bool("PACKED_HALF", packed).f16(f16);
-            let wgsl = portable_wgsl(&CHANNEL_SCALE_F32_GATE, sp);
-            assert!(f16 || !wgsl.contains("enable f16"), "unexpected enable f16:\n{wgsl}");
+            assert_clean_portable_wgsl(&CHANNEL_SCALE_F32_GATE, sp, f16, &[]);
         }
         for (in_packed, in_f16, out_f16) in
             [(false, false, false), (false, true, false), (false, true, true), (true, false, false)]
@@ -564,8 +567,7 @@ mod tests {
                     .u32("BASE_MODE", bm)
                     .bool("HAS_BIAS", true)
                     .f16(f16);
-                let wgsl = portable_wgsl(&CONV1X1_SITES_ADD, sp);
-                assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
+                assert_clean_portable_wgsl(&CONV1X1_SITES_ADD, sp, f16, &["workgroupBarrier"]);
             }
         }
     }
@@ -620,14 +622,17 @@ mod tests {
         use crate::kernels::assert_close_slice;
         let Some(ctx) = ctx() else { return };
         let mut rng = Rng::seed(2928);
-        let dtypes: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+        let dtypes = f16_dtypes(&ctx);
         // Planes below, at and above one pass of the workgroup, vector and scalar, plus a folded grid.
         for dims @ [b, c, h, w] in
             [[2, 3, 40, 40], [1, 5, 3, 5], [3, 2, 1, 1], [2, 4, 16, 64], [1, 70_000, 1, 2]]
         {
             let (hw, n) = (h * w, b * c * h * w);
-            let mut vals = |n: usize, a: f32| (0..n).map(|_| rng.uniform(-a, a)).collect::<Vec<f32>>();
-            let (x, dy, g) = (vals(n, 2.0), vals(n, 1.0), vals(b * c, 1.9));
+            let (x, dy, g) = (
+                unif_vec(&mut rng, n, -2.0, 2.0),
+                unif_vec(&mut rng, n, -1.0, 1.0),
+                unif_vec(&mut rng, b * c, -1.9, 1.9),
+            );
             for &dt in dtypes {
                 let round = |v: &[f32]| if dt == DType::F16 { f16_round(v) } else { v.to_vec() };
                 let (xr, dyr) = (round(&x), round(&dy));
@@ -635,17 +640,24 @@ mod tests {
                 let want_dg: Vec<f32> = (0..b * c)
                     .map(|i| {
                         (i * hw..(i + 1) * hw).map(|p| f64::from(xr[p]) * f64::from(dyr[p])).sum::<f64>()
+                            as f32
                     })
-                    .map(|v| v as f32)
                     .collect();
                 let (xb, dyb, gb) =
                     (upload_dtype(&ctx, &x, dt), upload_dtype(&ctx, &dy, dt), upload_pod(&ctx, &g));
-                let (dxb, dgb) = (ctx.alloc(dt.bytes(n)).unwrap(), ctx.alloc(4 * g.len() as u64).unwrap());
+                let (dxb, dgb) = (alloc_dt(&ctx, n, dt), alloc_f32(&ctx, g.len()));
                 let reads = [xb.raw(), gb.raw(), dyb.raw()];
                 for (portable, need_dx) in [(false, true), (true, true), (true, false)] {
                     let _g = sg_guard(portable);
-                    let dx = need_dx.then_some(dxb.raw());
-                    channel_scale_f32_gate_bwd(&ctx, reads, dx, dgb.raw(), dims, dt).unwrap();
+                    channel_scale_f32_gate_bwd(
+                        &ctx,
+                        reads,
+                        need_dx.then_some(dxb.raw()),
+                        dgb.raw(),
+                        dims,
+                        dt,
+                    )
+                    .unwrap();
                     let tag = format!("{dims:?} {dt:?} portable={portable} dx={need_dx}");
                     assert_close_slice(
                         &read_pod(&ctx, dgb.raw(), g.len()),
@@ -702,36 +714,33 @@ mod tests {
         // 1. channel_scale_f32_gate (VEC4 and non-VEC4, F32 + F16)
         for &(b, c, h, w) in &[(2usize, 8usize, 4usize, 4usize), (1, 5, 3, 5)] {
             let hw = h * w;
-            let x: Vec<f32> = (0..b * c * hw).map(|_| rng.uniform(-2.0, 2.0)).collect();
-            let g: Vec<f32> = (0..b * c).map(|_| rng.uniform(0.1, 1.9)).collect();
-            let (xb, gb, yb) =
-                (upload_pod(&ctx, &x), upload_pod(&ctx, &g), ctx.alloc((x.len() * 4) as u64).unwrap());
-            channel_scale_f32_gate(&ctx, xb.raw(), gb.raw(), yb.raw(), [b, c, h, w], DType::F32).unwrap();
-            let want: Vec<f32> = x.iter().enumerate().map(|(i, &v)| v * g[i / hw]).collect();
-            assert_close_slice(&read_pod(&ctx, yb.raw(), x.len()), &want, ..1e-6, "scale f32");
-            let x16 = f16_round(&x);
-            let (x16b, y16b) =
-                (upload_dtype(&ctx, &x, DType::F16), ctx.alloc(DType::F16.bytes(x.len())).unwrap());
-            channel_scale_f32_gate(&ctx, x16b.raw(), gb.raw(), y16b.raw(), [b, c, h, w], DType::F16).unwrap();
-            let want16: Vec<f32> =
-                x16.iter().enumerate().map(|(i, &v)| half::f16::from_f32(v * g[i / hw]).to_f32()).collect();
-            assert_close_slice(
-                &read_dtype(&ctx, y16b.raw(), x.len(), DType::F16),
-                &want16,
-                ..=1e-3,
-                "scale f16",
-            );
+            let (x, g) = (unif_vec(&mut rng, b * c * hw, -2.0, 2.0), unif_vec(&mut rng, b * c, 0.1, 1.9));
+            let gb = upload_pod(&ctx, &g);
+            for (dt, tol, lbl) in [(DType::F32, 1e-6f32, "scale f32"), (DType::F16, 1e-3, "scale f16")] {
+                let (xb, yb) = (upload_dtype(&ctx, &x, dt), alloc_dt(&ctx, x.len(), dt));
+                channel_scale_f32_gate(&ctx, xb.raw(), gb.raw(), yb.raw(), [b, c, h, w], dt).unwrap();
+                let xr = if dt == DType::F16 { f16_round(&x) } else { x.clone() };
+                let want: Vec<f32> = xr
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let y = v * g[i / hw];
+                        if dt == DType::F16 { half::f16::from_f32(y).to_f32() } else { y }
+                    })
+                    .collect();
+                assert_close_slice(&read_dtype(&ctx, yb.raw(), x.len(), dt), &want, ..=tol, lbl);
+            }
         }
 
         // 2. fdr_summary (normal + extreme logits + reg_max=16 & reg_max=36 dynamic, F32 & F16)
         for &(b, rm, h, w) in &[(2usize, 16usize, 4usize, 5usize), (1, 4, 2, 2), (1, 36, 2, 2)] {
             let hw = h * w;
-            let mut logits: Vec<f32> = (0..b * 4 * rm * hw).map(|_| rng.uniform(-6.0, 6.0)).collect();
+            let mut logits = unif_vec(&mut rng, b * 4 * rm * hw, -6.0, 6.0);
             if rm == 4 {
                 (logits[hw], logits[4 * hw], logits[5 * hw]) = (f32::NEG_INFINITY, 500.0, -500.0);
             }
             let want = fdr_summary_cpu_ref(&logits, b, rm, hw);
-            let (lb, ob) = (upload_pod(&ctx, &logits), ctx.alloc((b * 8 * hw * 4) as u64).unwrap());
+            let (lb, ob) = (upload_pod(&ctx, &logits), alloc_f32(&ctx, b * 8 * hw));
             fdr_summary(&ctx, lb.raw(), ob.raw(), [b, rm, h, w], DType::F32, DType::F32).unwrap();
             let got: Vec<f32> = read_pod(&ctx, ob.raw(), b * 8 * hw);
             for (i, (&gv, &wv)) in got.iter().zip(&want).enumerate() {
@@ -743,14 +752,15 @@ mod tests {
             if rm == 16 {
                 let want16 = fdr_summary_cpu_ref(&f16_round(&logits), b, rm, hw);
                 let l16b = upload_dtype(&ctx, &logits, DType::F16);
-                let o32b = ctx.alloc((b * 8 * hw * 4) as u64).unwrap();
-                fdr_summary(&ctx, l16b.raw(), o32b.raw(), [b, rm, h, w], DType::F16, DType::F32).unwrap();
-                assert_close_slice(&read_pod(&ctx, o32b.raw(), b * 8 * hw), &want16, ..=1e-5, "fdr f16->f32");
-                if ctx.caps().shader_f16 {
-                    let o16b = ctx.alloc(DType::F16.bytes(b * 8 * hw)).unwrap();
-                    fdr_summary(&ctx, l16b.raw(), o16b.raw(), [b, rm, h, w], DType::F16, DType::F16).unwrap();
-                    let got16 = read_dtype(&ctx, o16b.raw(), b * 8 * hw, DType::F16);
-                    assert_close_slice(&got16, &want16, ..=2e-3, "fdr f16->f16");
+                for (out_dt, tol, lbl) in
+                    [(DType::F32, 1e-5f32, "fdr f16->f32"), (DType::F16, 2e-3, "fdr f16->f16")]
+                {
+                    if out_dt == DType::F16 && !ctx.caps().shader_f16 {
+                        continue;
+                    }
+                    let ob = alloc_dt(&ctx, b * 8 * hw, out_dt);
+                    fdr_summary(&ctx, l16b.raw(), ob.raw(), [b, rm, h, w], DType::F16, out_dt).unwrap();
+                    assert_close_slice(&read_dtype(&ctx, ob.raw(), b * 8 * hw, out_dt), &want16, ..=tol, lbl);
                 }
             }
         }

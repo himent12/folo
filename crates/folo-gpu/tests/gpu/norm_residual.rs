@@ -70,6 +70,19 @@ fn unfused_norm_res_affine(
     (t1, y)
 }
 
+fn mk_nr_cpu([b, s, d]: [usize; 3], seed: u64, (s_x, s_p, s_g): (f32, f32, f32)) -> [Tensor; 8] {
+    [
+        randn_s(&[b, s, d], seed, s_x),
+        randn_s(&[b, s, d], seed + 1, s_x),
+        randn_s(&[d], seed + 2, s_p),
+        randn_s(&[d], seed + 3, s_p),
+        randn_s(&[d], seed + 4, s_p).add_scalar(1.0).unwrap(),
+        randn_s(&[d], seed + 5, s_p),
+        randn_s(&[b, s, d], seed + 6, s_g),
+        randn_s(&[b, s, d], seed + 7, s_g),
+    ]
+}
+
 #[test]
 fn norm_residual_and_gated_add_poison_guard_and_no_f16_fallback() {
     let _poison = PoisonGuard::enable();
@@ -208,12 +221,8 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
     }
 
     for (si, &(label, [b, s, d])) in shapes.iter().enumerate() {
-        let seed = 14000 + si as u64 * 23;
-        let (x_c, dl_c) = (randn_s(&[b, s, d], seed, 0.5), randn_s(&[b, s, d], seed + 1, 0.5));
-        let (db_c, gt_c) = (randn_s(&[d], seed + 2, 0.2), randn_s(&[d], seed + 3, 0.25));
-        let (w_c, b_c) =
-            (randn_s(&[d], seed + 4, 0.2).add_scalar(1.0).unwrap(), randn_s(&[d], seed + 5, 0.2));
-        let (g1_c, g2_c) = (randn_s(&[b, s, d], seed + 6, 0.3), randn_s(&[b, s, d], seed + 7, 0.3));
+        let [x_c, dl_c, db_c, gt_c, w_c, b_c, g1_c, g2_c] =
+            mk_nr_cpu([b, s, d], 14000 + si as u64 * 23, (0.5, 0.2, 0.3));
 
         for &(mlbl, x_dt, d_dt, p_dt, y_dt) in &modes {
             if (d > 1000 || s > 100) && mlbl == "pure F16" {
@@ -228,28 +237,18 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
                 (1e-3, 1e-3)
             };
 
-            let (xr, dlr, dbr, gtr, wr, br) = (
-                rounded_leaf(&x_c, x_dt),
-                rounded_leaf(&dl_c, d_dt),
-                rounded_leaf(&db_c, p_dt),
-                rounded_leaf(&gt_c, p_dt),
-                rounded_leaf(&w_c, p_dt),
-                rounded_leaf(&b_c, p_dt),
-            );
+            let [xr, dlr, dbr, gtr, wr, br] =
+                [(&x_c, x_dt), (&dl_c, d_dt), (&db_c, p_dt), (&gt_c, p_dt), (&w_c, p_dt), (&b_c, p_dt)]
+                    .map(|(t, dt)| rounded_leaf(t, dt));
             let (g1r, g2r) = (rounded(&g1_c, x_dt), rounded(&g2_c, y_dt));
             let (t1r, n2r) =
                 unfused_norm_res_affine(&xr, &dlr, Some(&dbr), Some(&gtr), Some(&wr), Some(&br), 1e-6, y_dt);
             let dot = |a: &Tensor, b: &Tensor| to_f32_t(a).mul(&to_f32_t(b)).unwrap().sum_all().unwrap();
             let gr = dot(&t1r, &g1r).add(&dot(&n2r, &g2r)).unwrap().backward().unwrap();
 
-            let (xg, dlg, dbg, gtg, wg, bg) = (
-                leaf(&x_c, dev, x_dt),
-                leaf(&dl_c, dev, d_dt),
-                leaf(&db_c, dev, p_dt),
-                leaf(&gt_c, dev, p_dt),
-                leaf(&w_c, dev, p_dt),
-                leaf(&b_c, dev, p_dt),
-            );
+            let [xg, dlg, dbg, gtg, wg, bg] =
+                [(&x_c, x_dt), (&dl_c, d_dt), (&db_c, p_dt), (&gt_c, p_dt), (&w_c, p_dt), (&b_c, p_dt)]
+                    .map(|(t, dt)| leaf(t, dev, dt));
             let (g1g, g2g) = (to_dev(&g1_c, dev, x_dt), to_dev(&g2_c, dev, y_dt));
             let (t1g_opt, n2g) = nr_affine_full([&xg, &dlg, &dbg, &gtg, &wg, &bg], 1e-6, true, y_dt);
             let t1g = t1g_opt.unwrap();
@@ -473,23 +472,10 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
     //    + dispatch collapse + tape VRAM reduction.
     if has_f16 {
         let loss_scale = 65536.0f32;
-        let (b, s, d) = (2usize, 16usize, 64usize);
-        let (x_c, dl_c, g2_c) = (
-            randn_s(&[b, s, d], 14701, 0.3),
-            randn_s(&[b, s, d], 14702, 0.3),
-            randn_s(&[b, s, d], 14707, 0.2),
-        );
-        let (db_c, gt_c) = (randn_s(&[d], 14703, 0.2), randn_s(&[d], 14704, 0.2));
-        let (w_c, b_c) = (randn_s(&[d], 14705, 0.1).add_scalar(1.0).unwrap(), randn_s(&[d], 14706, 0.1));
-
-        let (xr, dlr, dbr, gtr, wr, br) = (
-            rounded_leaf(&x_c, DType::F32),
-            rounded_leaf(&dl_c, DType::F16),
-            rounded_leaf(&db_c, DType::F32),
-            rounded_leaf(&gt_c, DType::F32),
-            rounded_leaf(&w_c, DType::F32),
-            rounded_leaf(&b_c, DType::F32),
-        );
+        let [x_c, dl_c, db_c, gt_c, w_c, b_c, _, g2_c] = mk_nr_cpu([2, 16, 64], 14701, (0.3, 0.2, 0.2));
+        let dts = [DType::F32, DType::F16, DType::F32, DType::F32, DType::F32, DType::F32];
+        let srcs = [&x_c, &dl_c, &db_c, &gt_c, &w_c, &b_c];
+        let [xr, dlr, dbr, gtr, wr, br] = std::array::from_fn(|i| rounded_leaf(srcs[i], dts[i]));
         let (_, n2r) = unfused_norm_res_affine(
             &xr,
             &dlr,
@@ -502,14 +488,7 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
         );
         let gr = n2r.backward_with(&rounded(&g2_c, DType::F16)).unwrap();
 
-        let (xg, dlg, dbg, gtg, wg, bg) = (
-            leaf(&x_c, dev, DType::F32),
-            leaf(&dl_c, dev, DType::F16),
-            leaf(&db_c, dev, DType::F32),
-            leaf(&gt_c, dev, DType::F32),
-            leaf(&w_c, dev, DType::F32),
-            leaf(&b_c, dev, DType::F32),
-        );
+        let [xg, dlg, dbg, gtg, wg, bg] = std::array::from_fn(|i| leaf(srcs[i], dev, dts[i]));
         let (_, n2g) = nr_affine_full([&xg, &dlg, &dbg, &gtg, &wg, &bg], 1e-6, true, DType::F16);
         let gg = n2g.backward_with(&to_dev(&g2_c.mul_scalar(loss_scale).unwrap(), dev, DType::F16)).unwrap();
         check_unscaled_grads(

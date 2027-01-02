@@ -7,8 +7,6 @@
 
 mod common;
 
-use std::time::Instant;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_no_grad};
 use folo_gpu::{
@@ -27,40 +25,16 @@ fn compare_pair(
     let (y_u, du) = common::trace_count(ctx, || with_no_grad(&unfused));
     let (y_f, df) = common::trace_count(ctx, || with_no_grad(&fused));
     let err = common::max_abs_err(&y_u, &y_f);
-
     const PAIRS: usize = 9;
-    const WARMUP: usize = 6;
-    let mut u_samples = Vec::with_capacity(PAIRS);
-    let mut f_samples = Vec::with_capacity(PAIRS);
-    let mut wins = 0usize;
-    for i in 0..PAIRS {
-        let mut pair = [0.0f64; 2];
-        for side in [i % 2, 1 - i % 2] {
-            let run = || {
-                if side == 0 {
-                    with_no_grad(|| drop(unfused()));
-                } else {
-                    with_no_grad(|| drop(fused()));
-                }
-            };
-            for _ in 0..WARMUP {
-                run();
-            }
-            ctx.sync().unwrap();
-            let t0 = Instant::now();
-            for _ in 0..repeats {
-                run();
-            }
-            ctx.sync().unwrap();
-            pair[side] = t0.elapsed().as_secs_f64() * 1e6 / repeats as f64;
-        }
-        if pair[1] < pair[0] {
-            wins += 1;
-        }
-        u_samples.push(pair[0]);
-        f_samples.push(pair[1]);
-    }
-    let (u_us, f_us) = (common::median(u_samples), common::median(f_samples));
+    let (u_us, f_us, wins) = common::time_pair_wins(
+        ctx,
+        PAIRS,
+        6,
+        repeats,
+        1e6,
+        || with_no_grad(|| drop(unfused())),
+        || with_no_grad(|| drop(fused())),
+    );
     println!(
         "{label:<44} {:<8} {u_us:>9.2} {f_us:>9.2} {:>7.2}x {:>5}/{PAIRS:<2} {:>8} {err:>9.2e}",
         dt_label,

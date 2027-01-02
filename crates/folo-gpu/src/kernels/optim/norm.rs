@@ -4,9 +4,9 @@
 use std::fmt::Write as _;
 
 use super::{
-    MANY, MAX_PACK, check_f32_xs, check_no_rw_alias, dispatch_packed_partitioned, emit_bsearch_j, emit_xs,
-    many_params_wg, many_switch, max_total_wgs, nonfinite_expr, packed_params_wg, storage_slots, vty,
-    xor_bitcast,
+    MANY, MAX_PACK, check_f32_xs, check_no_rw_alias, dispatch_packed_partitioned, emit_packed_main_hdr,
+    emit_packed_switch, emit_xs, for_each_wg_chunk, many_params_wg, many_switch, nonfinite_expr,
+    packed_params_wg, storage_slots, vty, xor_bitcast,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -119,6 +119,56 @@ fn gen_unscale(spec: &Spec) -> String {
     )
 }
 
+/// Emits a workgroup sum or NaN-propagating `nmax` reduction into `arr` (ending with `workgroupBarrier()`)
+/// and returns the WGSL expression for the reduced value.
+fn emit_wg_reduce(
+    s: &mut String,
+    sg: bool,
+    vec4: bool,
+    is_sum: bool,
+    arr: &str,
+    val: &str,
+    wg: u32,
+) -> String {
+    if sg {
+        let red_len = wg / 32;
+        let sg_body = if is_sum {
+            format!("let _r = subgroupAdd({val});")
+        } else {
+            format!(
+                "let _nan = (bitcast<u32>({val}) & 0x7fffffffu) > 0x7f800000u; let _msk = subgroupBallot(_nan).x; \
+                 let _r = select(subgroupMax(select({val}, 0.0, _nan)), subgroupShuffle({val}, select(0u, firstTrailingBit(_msk), _msk != 0u)), _msk != 0u);"
+            )
+        };
+        let _ = writeln!(
+            s,
+            "  {{ {sg_body} if (lane == 0u) {{ {arr}[min(sgid, {}u)] = _r; }} }}\n  workgroupBarrier();",
+            red_len - 1
+        );
+        match (is_sum, vec4) {
+            (true, true) => format!("{arr}[0] + {arr}[1]"),
+            (true, false) => wgsl_sum8(arr),
+            (false, true) => format!("nmax({arr}[0], {arr}[1])"),
+            (false, false) => format!(
+                "nmax(nmax(nmax({arr}[0], {arr}[1]), nmax({arr}[2], {arr}[3])), nmax(nmax({arr}[4], {arr}[5]), nmax({arr}[6], {arr}[7])))"
+            ),
+        }
+    } else {
+        let op = if is_sum {
+            format!("{arr}[lid] + {arr}[lid + s]")
+        } else {
+            format!("nmax({arr}[lid], {arr}[lid + s])")
+        };
+        let _ = writeln!(
+            s,
+            "  {arr}[lid] = {val}; workgroupBarrier();\n\
+             \x20 for (var s = {}u; s > 0u; s >>= 1u) {{ if (lid < s) {{ {arr}[lid] = {op}; }} workgroupBarrier(); }}",
+            wg / 2
+        );
+        format!("{arr}[0]")
+    }
+}
+
 fn gen_unscale_many(spec: &Spec) -> String {
     let (j, sg, vec4) = (spec.get_u32("J", 1) as usize, spec.is_subgroups(), spec.get_bool("VEC4"));
     let nf = nonfinite_expr(vec4);
@@ -127,29 +177,11 @@ fn gen_unscale_many(spec: &Spec) -> String {
     let _ = writeln!(s, "@group(0) @binding({}) var<storage, read_write> FLAG: array<atomic<u32>>;", j + 1);
     let extra = if sg { ", @builtin(subgroup_invocation_id) lane: u32" } else { "" };
     let chk = if sg { format!("bad = {nf};") } else { format!("if ({nf}) {{ atomicOr(&FLAG[0], 1u); }}") };
-    let _ = write!(
-        s,
-        "@compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, \
-         @builtin(local_invocation_index) lid: u32{extra}) {{\n\
-         \x20 let w = wid.y * nwg.x + wid.x;\n\
-         \x20 if (w >= pu(0u)) {{ return; }}\n\
-         \x20 var j = 0u;\n"
-    );
-    emit_bsearch_j(&mut s, 0, j, &|t| 4 + t);
+    emit_packed_main_hdr(&mut s, j, 256, extra, "", &|t| 4 + t);
     if sg {
         s.push_str("  var bad = false;\n");
     }
-    s.push_str("  switch j {\n");
-    for t in 0..j {
-        let _ = writeln!(
-            s,
-            "  case {t}u: {{ let i = (w - pu({}u)) * 256u + lid; if (i < pu({}u)) {{ let v = X{t}[i] * pf(1u); X{t}[i] = v; {chk} }} }}",
-            4 + t,
-            34 + t,
-        );
-    }
-    s.push_str("  default: {}\n  }\n");
+    emit_packed_switch(&mut s, j, 256, |t| format!("let v = X{t}[i] * pf(1u); X{t}[i] = v; {chk}"));
     if sg {
         s.push_str("  if (subgroupAny(bad) && lane == 0u) { atomicOr(&FLAG[0], 1u); }\n");
     }
@@ -192,35 +224,8 @@ fn gen_norm_partials_many(spec: &Spec) -> String {
         (false, false) => "v = abs(x);".into(),
     };
     many_switch(&mut s, j, wg, extra, true, "  var v = 0.0;\n", |t| format!("let x = X{t}[i]; {term}"));
-    if sg {
-        let sg_red = if sq {
-            "  let r = subgroupAdd(v);\n"
-        } else {
-            "  let nan_v = (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; let mask = subgroupBallot(nan_v).x;\n\
-             \x20 let r = select(subgroupMax(select(v, 0.0, nan_v)), subgroupShuffle(v, select(0u, firstTrailingBit(mask), mask != 0u)), mask != 0u);\n"
-        };
-        let sum8 = wgsl_sum8("red");
-        let merge: &str = match (sq, vec4) {
-            (true, true) => "red[0] + red[1]",
-            (true, false) => &sum8,
-            (false, true) => "nmax(red[0], red[1])",
-            (false, false) => {
-                "nmax(nmax(nmax(red[0], red[1]), nmax(red[2], red[3])), nmax(nmax(red[4], red[5]), nmax(red[6], red[7])))"
-            }
-        };
-        let _ = writeln!(
-            s,
-            "{sg_red}  if (lane == 0u) {{ red[min(sgid, {}u)] = r; }}\n  workgroupBarrier();\n  if (lid == 0u) {{ PART[pu(1u) + w] = {merge}; }}\n}}",
-            red_len - 1
-        );
-    } else {
-        let op = if sq { "red[lid] + red[lid + s]" } else { "nmax(red[lid], red[lid + s])" };
-        let _ = writeln!(
-            s,
-            "  red[lid] = v; workgroupBarrier();\n  for (var s = {}u; s > 0u; s >>= 1u) {{ if (lid < s) {{ red[lid] = {op}; }} workgroupBarrier(); }}\n  if (lid == 0u) {{ PART[pu(1u) + w] = red[0]; }}\n}}",
-            wg / 2
-        );
-    }
+    let res = emit_wg_reduce(&mut s, sg, vec4, sq, "red", "v", wg);
+    let _ = writeln!(s, "  if (lid == 0u) {{ PART[pu(1u) + w] = {res}; }}\n}}");
     s
 }
 
@@ -231,31 +236,21 @@ fn gen_scale_many(spec: &Spec) -> String {
     let _ = writeln!(
         s,
         "@group(0) @binding({}) var<storage, read> F1: array<f32>;\n\
-         @group(0) @binding({}) var<storage, read> F2: array<f32>;\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, \
-         @builtin(local_invocation_index) lid: u32) {{\n\
-         \x20 let f1 = F1[0]; let f2 = F2[0];\n\
-         \x20 if (f1 == 1.0 && f2 == 1.0) {{ return; }}\n\
-         \x20 let w = wid.y * nwg.x + wid.x;\n\
-         \x20 if (w >= pu(0u)) {{ return; }}\n\
-         \x20 var j = 0u;",
+         @group(0) @binding({}) var<storage, read> F2: array<f32>;",
         j + 1,
         j + 2,
     );
-    emit_bsearch_j(&mut s, 0, j, &|t| 4 + t);
-    s.push_str("  switch j {\n");
+    emit_packed_main_hdr(
+        &mut s,
+        j,
+        256,
+        "",
+        "  let f1 = F1[0]; let f2 = F2[0];\n  if (f1 == 1.0 && f2 == 1.0) { return; }\n",
+        &|t| 4 + t,
+    );
     let mul = format!("let y = {}; X_T[i] = y * f2;", xor_bitcast(vec4, 1, "X_T[i] * f1"));
-    for t in 0..j {
-        let _ = writeln!(
-            s,
-            "  case {t}u: {{ let i = (w - pu({}u)) * 256u + lid; if (i < pu({}u)) {{ {} }} }}",
-            4 + t,
-            34 + t,
-            mul.replace("X_T", &format!("X{t}")),
-        );
-    }
-    s.push_str("  default: {}\n  }\n}\n");
+    emit_packed_switch(&mut s, j, 256, |t| mul.replace("X_T", &format!("X{t}")));
+    s.push_str("}\n");
     s
 }
 
@@ -272,8 +267,7 @@ fn gen_unscale_check_and_norm_many(spec: &Spec) -> String {
     );
     let wg = if vec4 { 64u32 } else { 256u32 };
     let red_len = if sg { wg / 32 } else { wg };
-    let ty = vty(vec4);
-    let mut s = format!("alias V = {ty};\n");
+    let mut s = format!("alias V = {};\n", vty(vec4));
     emit_xs(&mut s, j, if write_unscaled { "read_write" } else { "read" }, "V");
     let _ = writeln!(s, "@group(0) @binding({}) var<storage, read_write> PART: array<vec2<f32>>;", j + 1);
     if has_flag {
@@ -282,126 +276,55 @@ fn gen_unscale_check_and_norm_many(spec: &Spec) -> String {
     }
     let _ = write!(
         s,
-        "{WGSL_NMAX}\
-         var<workgroup> sh_max: array<f32, {red_len}>;\n\
-         var<workgroup> sh_sum: array<f32, {red_len}>;\n"
+        "{WGSL_NMAX}var<workgroup> sh_max: array<f32, {red_len}>;\nvar<workgroup> sh_sum: array<f32, {red_len}>;\n"
     );
     let extra =
         if sg { ", @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32" } else { "" };
-    let _ = write!(
-        s,
-        "@compute @workgroup_size({wg})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, \
-         @builtin(local_invocation_index) lid: u32{extra}) {{\n\
-         \x20 let w = wid.y * nwg.x + wid.x;\n\
-         \x20 if (w >= pu(0u)) {{ return; }}\n\
-         \x20 var j = 0u;\n"
-    );
-    emit_bsearch_j(&mut s, 0, j, &|t| 4 + t);
-    s.push_str("  let fac = pf(1u);\n  var v = V(0.0);\n  var a_max = 0.0;\n  switch j {\n");
+    emit_packed_main_hdr(&mut s, j, wg, extra, "", &|t| 4 + t);
+    s.push_str("  let fac = pf(1u);\n  var v = V(0.0);\n  var a_max = 0.0;\n");
     let abs_max_expr = if vec4 {
         "let a = abs(v); a_max = nmax(nmax(a.x, a.y), nmax(a.z, a.w));"
     } else {
         "a_max = abs(v);"
     };
-    for t in 0..j {
-        let load_unscale = if write_unscaled {
-            format!("v = X{t}[i] * fac; X{t}[i] = v;")
+    emit_packed_switch(&mut s, j, wg, |t| {
+        if write_unscaled {
+            format!("v = X{t}[i] * fac; X{t}[i] = v; {abs_max_expr}")
         } else {
-            format!("v = X{t}[i]; if (fac != 1.0) {{ v = v * fac; }}")
-        };
-        let _ = writeln!(
-            s,
-            "  case {t}u: {{ let i = (w - pu({}u)) * {wg}u + lid; if (i < pu({}u)) {{ {load_unscale} {abs_max_expr} }} }}",
-            4 + t,
-            34 + t,
-        );
-    }
-    s.push_str("  default: {}\n  }\n");
+            format!("v = X{t}[i]; if (fac != 1.0) {{ v = v * fac; }} {abs_max_expr}")
+        }
+    });
 
     // Reduction 1: workgroup peak magnitude (NaN-propagating) broadcast to all lanes.
-    if sg {
-        let max_merge = if vec4 {
-            "nmax(sh_max[0], sh_max[1])"
-        } else {
-            "nmax(nmax(nmax(sh_max[0], sh_max[1]), nmax(sh_max[2], sh_max[3])), nmax(nmax(sh_max[4], sh_max[5]), nmax(sh_max[6], sh_max[7])))"
-        };
-        let _ = write!(
-            s,
-            "  let nan_a = (bitcast<u32>(a_max) & 0x7fffffffu) > 0x7f800000u;\n\
-             \x20 let mask = subgroupBallot(nan_a).x;\n\
-             \x20 let sg_m = select(subgroupMax(select(a_max, 0.0, nan_a)), \
-             subgroupShuffle(a_max, select(0u, firstTrailingBit(mask), mask != 0u)), mask != 0u);\n\
-             \x20 if (lane == 0u) {{ sh_max[min(sgid, {}u)] = sg_m; }}\n\
-             \x20 workgroupBarrier();\n\
-             \x20 let w_max = {max_merge};\n",
-            red_len - 1,
-        );
-    } else {
-        let _ = write!(
-            s,
-            "  sh_max[lid] = a_max;\n\
-             \x20 workgroupBarrier();\n\
-             \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
-             \x20   if (lid < step) {{ sh_max[lid] = nmax(sh_max[lid], sh_max[lid + step]); }}\n\
-             \x20   workgroupBarrier();\n\
-             \x20 }}\n\
-             \x20 let w_max = sh_max[0];\n",
-            wg / 2,
-        );
-    }
-
+    let w_max_expr = emit_wg_reduce(&mut s, sg, vec4, false, "sh_max", "a_max", wg);
     // Keep Reduction 2 in strictly workgroup-uniform control flow (no early return after reading sh_max).
     let flag_stmt = if has_flag { " atomicOr(&FLAG[0], 1u);" } else { "" };
-    let _ = write!(
+    let sq_stmt = if vec4 {
+        "let t = v * inv_s; let q = t * t; let sq = (q.x + q.y) + (q.z + q.w);"
+    } else {
+        "let t = v * inv_s; let sq = t * t;"
+    };
+    let _ = writeln!(
         s,
-        "  let w_bits = bitcast<u32>(w_max) & 0x7fffffffu;\n\
+        "  let w_max = {w_max_expr};\n\
+         \x20 let w_bits = bitcast<u32>(w_max) & 0x7fffffffu;\n\
          \x20 let w_nf = w_bits >= 0x7f800000u;\n\
          \x20 let w_zero = w_bits == 0u;\n\
          \x20 let b_exp = clamp(w_bits >> 23u, 1u, 253u);\n\
          \x20 let scale_w = bitcast<f32>(b_exp << 23u);\n\
-         \x20 let inv_s = select(bitcast<f32>((254u - b_exp) << 23u), 0.0, w_nf || w_zero);\n"
+         \x20 let inv_s = select(bitcast<f32>((254u - b_exp) << 23u), 0.0, w_nf || w_zero);\n\
+         \x20 {sq_stmt}"
     );
-    if vec4 {
-        s.push_str("  let t = v * inv_s; let q = t * t; let sq = (q.x + q.y) + (q.z + q.w);\n");
-    } else {
-        s.push_str("  let t = v * inv_s; let sq = t * t;\n");
-    }
-
     // Reduction 2: workgroup squared sum into separate sh_sum (no extra barrier vs sh_max).
-    let emit_store = |sum_expr: &str| {
-        format!(
-            "  if (lid == 0u) {{\n\
-             \x20   if (w_nf) {{ PART[pu(2u) + w] = vec2<f32>(w_max, w_max);{flag_stmt} }}\n\
-             \x20   else if (w_zero) {{ PART[pu(2u) + w] = vec2<f32>(0.0, 0.0); }}\n\
-             \x20   else {{ PART[pu(2u) + w] = vec2<f32>(scale_w, {sum_expr}); }}\n\
-             \x20 }}\n}}\n"
-        )
-    };
-    if sg {
-        let sum8 = wgsl_sum8("sh_sum");
-        let sum_merge: &str = if vec4 { "sh_sum[0] + sh_sum[1]" } else { &sum8 };
-        let _ = write!(
-            s,
-            "  let sg_sq = subgroupAdd(sq);\n\
-             \x20 if (lane == 0u) {{ sh_sum[min(sgid, {}u)] = sg_sq; }}\n\
-             \x20 workgroupBarrier();\n{}",
-            red_len - 1,
-            emit_store(sum_merge),
-        );
-    } else {
-        let _ = write!(
-            s,
-            "  sh_sum[lid] = sq;\n\
-             \x20 workgroupBarrier();\n\
-             \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
-             \x20   if (lid < step) {{ sh_sum[lid] += sh_sum[lid + step]; }}\n\
-             \x20   workgroupBarrier();\n\
-             \x20 }}\n{}",
-            wg / 2,
-            emit_store("sh_sum[0]"),
-        );
-    }
+    let sum_expr = emit_wg_reduce(&mut s, sg, vec4, true, "sh_sum", "sq", wg);
+    let _ = write!(
+        s,
+        "  if (lid == 0u) {{\n\
+         \x20   if (w_nf) {{ PART[pu(2u) + w] = vec2<f32>(w_max, w_max);{flag_stmt} }}\n\
+         \x20   else if (w_zero) {{ PART[pu(2u) + w] = vec2<f32>(0.0, 0.0); }}\n\
+         \x20   else {{ PART[pu(2u) + w] = vec2<f32>(scale_w, {sum_expr}); }}\n\
+         \x20 }}\n}}\n"
+    );
     s
 }
 
@@ -647,26 +570,16 @@ pub fn unscale_check_and_norm_many(
     }
 
     let j_max = MAX_PACK.min(storage_slots(ctx).saturating_sub(1 + usize::from(has_flag))).max(1);
-    let max_wgs = max_total_wgs(ctx);
     let sg = use_subgroups(ctx);
-    let (aligned, unaligned): (Vec<_>, Vec<_>) =
-        xs.iter().copied().filter(|x| x.1 > 0).partition(|x| x.1.is_multiple_of(4));
     let mut first_wg = 0usize;
     let mut bufs = Vec::with_capacity(j_max + 2);
-    for (vec4, group) in [(true, aligned), (false, unaligned)] {
-        let wg = if vec4 { 64u32 } else { 256u32 };
-        let mut start = 0;
-        while start < group.len() {
-            let (mut end, mut acc_wgs) = (start, 0u64);
-            while end < group.len() && (end - start) < j_max {
-                let wgs = (group[end].1 as u64).div_ceil(256);
-                if end > start && acc_wgs.saturating_add(wgs) > max_wgs {
-                    break;
-                }
-                acc_wgs = acc_wgs.saturating_add(wgs);
-                end += 1;
-            }
-            let chunk = &group[start..end];
+    for_each_wg_chunk(
+        ctx,
+        xs,
+        j_max,
+        |x| x.1,
+        |vec4| if vec4 { 64 } else { 256 },
+        |chunk, vec4, wg, _| {
             let mut units = [0usize; MAX_PACK];
             bufs.clear();
             for (i, &(b, n)) in chunk.iter().enumerate() {
@@ -692,10 +605,9 @@ pub fn unscale_check_and_norm_many(
             )?;
             ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(groups * wg as u64, wg)?)?;
             first_wg += groups as usize;
-            start = end;
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 fn dispatch_scaled_norm_stage1(

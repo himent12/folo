@@ -21,7 +21,7 @@ use crate::detect::ClsLossKind;
 use crate::error::Result;
 use crate::kernels::detect::MAX_REG_MAX;
 use crate::kernels::strided::fill_words;
-use crate::kernels::{check_no_rw_alias, check_no_rw_alias_opt, check_storage_slots, prod, push_uz};
+use crate::kernels::{check_no_rw_alias, check_no_rw_alias_opt, check_storage_slots, prod, push_f, push_uz};
 use crate::pipeline::{Access, KernelDef, Params, Spec, SpecVal};
 
 use Access::{Read as R, ReadWrite as RW};
@@ -254,6 +254,17 @@ fn dispatch_reduce_sum(
     Ok(())
 }
 
+fn box_uniforms(uz: &[usize], p: &CdnBoxParams, has_iou: bool) -> Result<Params> {
+    Ok(push_f(
+        push_uz(Params::new(), uz)?,
+        &[p.dfl_margin as f32, p.img_w, p.img_h, p.box_scale, if has_iou { p.iou_scale } else { 0.0 }],
+    ))
+}
+
+fn cls_uniforms(uz: &[usize], scalars: [f32; 4]) -> Result<Params> {
+    Ok(push_f(push_uz(Params::new(), uz)?, &scalars))
+}
+
 fn check_box_params(p: &CdnBoxParams, op: &'static str) -> Result<usize> {
     shape_error_if!(p.reg_max < 2, format!("{op}: reg_max must be >= 2, got {}", p.reg_max));
     shape_error_if!(
@@ -434,8 +445,7 @@ pub fn sparse_cdn_box_fwd(
         .bool("HAS_MARGIN", p.dfl_margin > 0)
         .bool("HAS_IOU", has_iou);
     let kern = ctx.kernel(&SPARSE_CDN_BOX_FWD, spec)?;
-    let params = push_uz(
-        Params::new(),
+    let params = box_uniforms(
         &[
             p.n,
             p.reg_max,
@@ -446,12 +456,9 @@ pub fn sparse_cdn_box_fwd(
             gt_boxes.offset,
             if has_iou { diou_slice.offset } else { 0 },
         ],
-    )?
-    .f(p.dfl_margin as f32)
-    .f(p.img_w)
-    .f(p.img_h)
-    .f(p.box_scale)
-    .f(if has_iou { p.iou_scale } else { 0.0 });
+        p,
+        has_iou,
+    )?;
     ctx.dispatch(
         &kern,
         &[box_base.buf, d_box.buf, anchors.buf, gt_boxes.buf, diou_slice.buf, pd_boxes, iou_det, loss_target],
@@ -527,8 +534,7 @@ pub fn sparse_cdn_box_bwd(
         .bool("NEED_BOX", need_box)
         .bool("NEED_IOU", need_iou);
     let kern = ctx.kernel(&SPARSE_CDN_BOX_BWD, spec)?;
-    let params = push_uz(
-        Params::new(),
+    let params = box_uniforms(
         &[
             p.n,
             p.reg_max,
@@ -539,12 +545,9 @@ pub fn sparse_cdn_box_bwd(
             if has_iou { diou_slice.offset } else { 0 },
             grad_out.offset,
         ],
-    )?
-    .f(p.dfl_margin as f32)
-    .f(p.img_w)
-    .f(p.img_h)
-    .f(p.box_scale)
-    .f(if has_iou { p.iou_scale } else { 0.0 });
+        p,
+        has_iou,
+    )?;
     ctx.dispatch(
         &kern,
         &[box_base.buf, d_box.buf, anchors.buf, gt_boxes.buf, diou_slice.buf, grad_out.buf, out_box, out_iou],
@@ -586,8 +589,7 @@ pub fn sparse_cdn_cls_fwd(
     let part_buf = (num_wgs > 1).then(|| ctx.alloc((num_wgs as u64) * 4)).transpose()?;
     let loss_target = part_buf.as_ref().map_or(loss_out, |b| b.raw());
     let kern = ctx.kernel(&SPARSE_CDN_CLS_FWD, spec)?;
-    let params = push_uz(
-        Params::new(),
+    let params = cls_uniforms(
         &[
             total,
             p.nc,
@@ -599,11 +601,8 @@ pub fn sparse_cdn_cls_fwd(
             active_mask.offset,
             iou_det.offset,
         ],
-    )?
-    .f(neg_sc)
-    .f(neg_gm)
-    .f(qfl_beta)
-    .f(if num_wgs == 1 { p.cls_scale } else { 1.0 });
+        [neg_sc, neg_gm, qfl_beta, if num_wgs == 1 { p.cls_scale } else { 1.0 }],
+    )?;
     ctx.dispatch(
         &kern,
         &[cls_base.buf, d_cls.buf, pos_onehot.buf, pos_weight.buf, active_mask.buf, iou_det.buf, loss_target],
@@ -651,8 +650,7 @@ pub fn sparse_cdn_cls_bwd(
         return Ok(());
     }
     let kern = ctx.kernel(&SPARSE_CDN_CLS_BWD, spec)?;
-    let params = push_uz(
-        Params::new(),
+    let params = cls_uniforms(
         &[
             total,
             p.nc,
@@ -664,11 +662,8 @@ pub fn sparse_cdn_cls_bwd(
             iou_det.offset,
             grad_out.offset,
         ],
-    )?
-    .f(neg_sc)
-    .f(neg_gm)
-    .f(qfl_beta)
-    .f(p.cls_scale);
+        [neg_sc, neg_gm, qfl_beta, p.cls_scale],
+    )?;
     ctx.dispatch(
         &kern,
         &[

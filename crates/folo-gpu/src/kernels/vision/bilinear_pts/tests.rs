@@ -1,7 +1,7 @@
 use super::*;
 use crate::kernels::{assert_clean_portable_wgsl, assert_close_slice, assert_no_const_nonfinite};
 use crate::pipeline::portable_wgsl;
-use crate::tests::{ctx, f16_round, read_pod, upload_dtype, upload_pod};
+use crate::tests::{alloc_f32, ctx, f16_round, read_pod, unif_vec, upload_dtype, upload_pod};
 use folo_core::rng::Rng;
 
 #[test]
@@ -126,17 +126,18 @@ fn bilinear_pts_raw_kernels_match_cpu_f32_and_f16() {
         (1, 4, 1, 1, 4, 9, 32.0),     // 1x1 heavy collision
         (2, 6, 5, 4, 13, 1, 1.0),     // general pts=1 ([B, M, C])
     ] {
-        let hw = h * w;
-        let m = k * pts;
-        let feat: Vec<f32> = (0..b * c * hw).map(|_| rng.uniform(-2.0, 2.0)).collect();
-        let px: Vec<f32> = (0..b * m).map(|_| rng.uniform(-4.0, (w as f32 + 1.0) * stride)).collect();
-        let py: Vec<f32> = (0..b * m).map(|_| rng.uniform(-4.0, (h as f32 + 1.0) * stride)).collect();
-        let grad: Vec<f32> = (0..b * k * c * pts).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let (hw, m) = (h * w, k * pts);
+        let feat = unif_vec(&mut rng, b * c * hw, -2.0, 2.0);
+        let px = unif_vec(&mut rng, b * m, -4.0, (w as f32 + 1.0) * stride);
+        let py = unif_vec(&mut rng, b * m, -4.0, (h as f32 + 1.0) * stride);
+        let grad = unif_vec(&mut rng, b * k * c * pts, -1.0, 1.0);
         let (pxb, pyb) = (upload_pod(&ctx, &px), upload_pod(&ctx, &py));
-        let out_b = ctx.alloc(DType::F32.bytes(b * k * c * pts)).unwrap();
-        let df_b = ctx.alloc(DType::F32.bytes(feat.len())).unwrap();
-        let dpx_b = ctx.alloc(DType::F32.bytes(px.len())).unwrap();
-        let dpy_b = ctx.alloc(DType::F32.bytes(py.len())).unwrap();
+        let (out_b, df_b, dpx_b, dpy_b) = (
+            alloc_f32(&ctx, b * k * c * pts),
+            alloc_f32(&ctx, feat.len()),
+            alloc_f32(&ctx, px.len()),
+            alloc_f32(&ctx, py.len()),
+        );
 
         let dts: &[DType] = if ctx.caps().shader_f16 && h > 1 && hw <= 1600 {
             &[DType::F32, DType::F16]
@@ -193,10 +194,14 @@ fn bilinear_pts_raw_kernels_match_cpu_f32_and_f16() {
             )
             .unwrap();
             let (ft, dft, dct) = if dt == DType::F16 { (2e-5, 1e-4, 1e-4) } else { (1e-5, 5e-5, 3e-5) };
-            assert_close_slice(&read_pod(&ctx, out_b.raw(), w_out.len()), &w_out, ..=ft, "bpts fwd");
-            assert_close_slice(&read_pod(&ctx, df_b.raw(), feat.len()), &w_df, ..=dft, "bpts d_feat");
-            assert_close_slice(&read_pod(&ctx, dpx_b.raw(), px.len()), &w_dpx, ..=dct, "bpts d_px");
-            assert_close_slice(&read_pod(&ctx, dpy_b.raw(), py.len()), &w_dpy, ..=dct, "bpts d_py");
+            for (buf, want, tol, lbl) in [
+                (out_b.raw(), &w_out[..], ft, "bpts fwd"),
+                (df_b.raw(), &w_df[..], dft, "bpts d_feat"),
+                (dpx_b.raw(), &w_dpx[..], dct, "bpts d_px"),
+                (dpy_b.raw(), &w_dpy[..], dct, "bpts d_py"),
+            ] {
+                assert_close_slice(&read_pod(&ctx, buf, want.len()), want, ..=tol, lbl);
+            }
         }
     }
 }
@@ -231,45 +236,27 @@ fn bilinear_pts_raw_kernels_reject_aliasing_and_match_forced_bucket_collisions()
     // 2. Forced bucket collisions (R=4 < HW=16) match DIRECT (R=16) and CPU reference.
     let mut rng = Rng::seed(5599);
     let (b, c, h, w, k, pts, stride) = (2usize, 8usize, 4usize, 4usize, 7usize, 9usize, 8.0f32);
-    let feat: Vec<f32> = (0..b * c * h * w).map(|_| rng.uniform(-1.5, 1.5)).collect();
-    let px: Vec<f32> = (0..b * k * pts).map(|_| rng.uniform(-2.0, 36.0)).collect();
-    let py: Vec<f32> = (0..b * k * pts).map(|_| rng.uniform(-2.0, 36.0)).collect();
-    let grad: Vec<f32> = (0..b * k * c * pts).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let feat = unif_vec(&mut rng, b * c * h * w, -1.5, 1.5);
+    let (px, py) = (unif_vec(&mut rng, b * k * pts, -2.0, 36.0), unif_vec(&mut rng, b * k * pts, -2.0, 36.0));
+    let grad = unif_vec(&mut rng, b * k * c * pts, -1.0, 1.0);
     let (_, want_df, _, _) = cpu_ref(&feat, &px, &py, &grad, [b, c, h, w], k, pts, stride);
-
     let (pxb, pyb, gb) = (upload_pod(&ctx, &px), upload_pod(&ctx, &py), upload_pod(&ctx, &grad));
-    let df_direct = ctx.alloc(DType::F32.bytes(feat.len())).unwrap();
-    let df_bkt = ctx.alloc(DType::F32.bytes(feat.len())).unwrap();
-    bilinear_pts_bwd_feat_with_buckets(
-        &ctx,
-        pxb.raw(),
-        pyb.raw(),
-        gb.raw(),
-        df_direct.raw(),
-        [b, c, h, w],
-        k,
-        pts,
-        stride,
-        DType::F32,
-        16,
-    )
-    .unwrap();
-    bilinear_pts_bwd_feat_with_buckets(
-        &ctx,
-        pxb.raw(),
-        pyb.raw(),
-        gb.raw(),
-        df_bkt.raw(),
-        [b, c, h, w],
-        k,
-        pts,
-        stride,
-        DType::F32,
-        4,
-    )
-    .unwrap();
-    let v_dir = read_pod(&ctx, df_direct.raw(), feat.len());
-    let v_bkt = read_pod(&ctx, df_bkt.raw(), feat.len());
-    assert_close_slice(&v_dir, &want_df, ..=5e-5, "direct df");
-    assert_close_slice(&v_bkt, &want_df, ..=5e-5, "forced bucket R=4 df");
+    for (buckets, lbl) in [(16, "direct df"), (4, "forced bucket R=4 df")] {
+        let df_b = alloc_f32(&ctx, feat.len());
+        bilinear_pts_bwd_feat_with_buckets(
+            &ctx,
+            pxb.raw(),
+            pyb.raw(),
+            gb.raw(),
+            df_b.raw(),
+            [b, c, h, w],
+            k,
+            pts,
+            stride,
+            DType::F32,
+            buckets,
+        )
+        .unwrap();
+        assert_close_slice(&read_pod(&ctx, df_b.raw(), feat.len()), &want_df, ..=5e-5, lbl);
+    }
 }

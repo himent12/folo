@@ -300,6 +300,42 @@ pub(super) fn emit_bsearch_j(s: &mut String, lo: usize, hi: usize, start_word: &
     s.push_str("  }\n");
 }
 
+/// Emits the `@compute @workgroup_size(wg) fn main(...)` header + `w >= pu(0u)` guard + binary search on `j`.
+pub(super) fn emit_packed_main_hdr(
+    s: &mut String,
+    j: usize,
+    wg: u32,
+    extra: &str,
+    pre_w: &str,
+    start_word: &impl Fn(usize) -> usize,
+) {
+    let _ = write!(
+        s,
+        "@compute @workgroup_size({wg})\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, \
+         @builtin(local_invocation_index) lid: u32{extra}) {{\n\
+         {pre_w}  let w = wid.y * nwg.x + wid.x;\n\
+         \x20 if (w >= pu(0u)) {{ return; }}\n\
+         \x20 var j = 0u;\n"
+    );
+    emit_bsearch_j(s, 0, j, start_word);
+}
+
+/// Emits the `packed_params_wg` `switch j` (`start_wg` at `4 + t`, `units` at `34 + t`).
+pub(super) fn emit_packed_switch(s: &mut String, j: usize, wg: u32, case_body: impl Fn(usize) -> String) {
+    s.push_str("  switch j {\n");
+    for t in 0..j {
+        let _ = writeln!(
+            s,
+            "  case {t}u: {{ let i = (w - pu({}u)) * {wg}u + lid; if (i < pu({}u)) {{ {} }} }}",
+            4 + t,
+            34 + t,
+            case_body(t),
+        );
+    }
+    s.push_str("  default: {}\n  }\n");
+}
+
 pub(super) fn emit_many_hdr(s: &mut String, j: usize, wg: u32, extra: &str, guard_w: Option<u32>) {
     let guard = guard_w.map_or(String::new(), |u| format!("  if (w >= pu({u}u)) {{ return; }}\n"));
     let _ = write!(
@@ -463,6 +499,39 @@ pub(super) fn dispatch_partitioned<'a, T: Copy>(
     Ok(())
 }
 
+/// Partitions non-empty `items` into 4-aligned (`vec4`) and unaligned groups, yielding workgroup-capped chunks.
+pub(super) fn for_each_wg_chunk<T: Copy>(
+    ctx: &GpuContext,
+    items: &[T],
+    j_max: usize,
+    len_of: impl Fn(T) -> usize,
+    wg_of: impl Fn(bool) -> u32,
+    mut f: impl FnMut(&[T], bool, u32, u64) -> Result<()>,
+) -> Result<()> {
+    let max_wgs = max_total_wgs(ctx);
+    let (aligned, unaligned): (Vec<T>, Vec<T>) =
+        items.iter().copied().filter(|&x| len_of(x) > 0).partition(|&x| len_of(x).is_multiple_of(4));
+    for (vec4, group) in [(true, aligned), (false, unaligned)] {
+        let wg = wg_of(vec4);
+        let mut start = 0;
+        while start < group.len() {
+            let (mut end, mut acc_wgs) = (start, 0u64);
+            while end < group.len() && (end - start) < j_max {
+                let u = if vec4 { len_of(group[end]) / 4 } else { len_of(group[end]) } as u64;
+                let wgs = u.div_ceil(wg as u64);
+                if end > start && acc_wgs.saturating_add(wgs) > max_wgs {
+                    break;
+                }
+                acc_wgs = acc_wgs.saturating_add(wgs);
+                end += 1;
+            }
+            f(&group[start..end], vec4, wg, acc_wgs)?;
+            start = end;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_packed_partitioned<'a, T: Copy>(
     ctx: &GpuContext,
@@ -474,37 +543,25 @@ pub(super) fn dispatch_packed_partitioned<'a, T: Copy>(
     spec_for: impl Fn(usize, bool) -> Spec,
     push_bufs: impl Fn(&[T], &mut Vec<&'a wgpu::Buffer>),
 ) -> Result<()> {
-    let max_wgs = max_total_wgs(ctx);
-    let (aligned, unaligned): (Vec<T>, Vec<T>) =
-        items.iter().copied().filter(|&x| len_of(x) > 0).partition(|&x| len_of(x).is_multiple_of(4));
-    for (vec4, group) in [(true, aligned), (false, unaligned)] {
-        let mut bufs = Vec::new();
-        let mut start = 0;
-        while start < group.len() {
-            let (mut end, mut acc_wgs) = (start, 0u64);
-            while end < group.len() && (end - start) < j_max {
-                let u = if vec4 { len_of(group[end]) / 4 } else { len_of(group[end]) } as u64;
-                let wgs = u.div_ceil(256);
-                if end > start && acc_wgs.saturating_add(wgs) > max_wgs {
-                    break;
-                }
-                acc_wgs = acc_wgs.saturating_add(wgs);
-                end += 1;
-            }
-            let chunk = &group[start..end];
+    let mut bufs = Vec::new();
+    for_each_wg_chunk(
+        ctx,
+        items,
+        j_max,
+        &len_of,
+        |_| 256,
+        |chunk, vec4, wg, _| {
             let k = ctx.kernel(def_for(chunk.len()), spec_for(chunk.len(), vec4))?;
             let mut units = [0usize; MAX_PACK];
             for (u, &x) in units.iter_mut().zip(chunk) {
                 *u = if vec4 { len_of(x) / 4 } else { len_of(x) };
             }
-            let (p, groups) = packed_params_wg(w1, w2, w3, &units[..chunk.len()], 256)?;
+            let (p, groups) = packed_params_wg(w1, w2, w3, &units[..chunk.len()], wg as u64)?;
             bufs.clear();
             push_bufs(chunk, &mut bufs);
-            ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(groups * 256, 256)?)?;
-            start = end;
-        }
-    }
-    Ok(())
+            ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(groups * wg as u64, wg)?)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -514,69 +571,35 @@ mod tests {
 
     #[test]
     fn optim_precompilable_bounds_and_wgsl_hygiene() {
-        assert!(precompilable(
-            "optim_many_hetero",
-            &Spec::new().u32("MODE", 2).u32("NS", 2).u32("J", 14).bool("PER_BC2", false).bool("VEC4", true)
-        ));
-        assert!(precompilable(
-            "optim_many_hetero",
-            &Spec::new().u32("MODE", 2).u32("NS", 2).u32("J", 11).bool("PER_BC2", true).bool("VEC4", false)
-        ));
-        assert!(!precompilable(
-            "optim_many_hetero",
-            &Spec::new().u32("MODE", 2).u32("NS", 2).u32("J", 12).bool("PER_BC2", true).bool("VEC4", true)
-        ));
-        assert!(!precompilable(
-            "optim_many_hetero",
-            &Spec::new().u32("MODE", 2).u32("NS", 2).u32("J", 15).bool("PER_BC2", false).bool("VEC4", true)
-        ));
-        assert!(precompilable(
-            "optim_many_hetero",
-            &Spec::new().u32("MODE", 5).u32("NS", 1).u32("J", 15).bool("NESTEROV", true).bool("VEC4", true)
-        ));
-        // Momentum modes {1, 5, 7} require `NESTEROV`, AdamW requires `PER_BC2`, and stateless modes reject them.
-        for mode in [1u32, 5, 7] {
-            assert!(!precompilable(
-                "optim_many_hetero",
-                &Spec::new().u32("MODE", mode).u32("NS", 1).u32("J", 4).bool("VEC4", true)
-            ));
-            assert!(precompilable(
-                "optim_many_hetero",
-                &Spec::new()
-                    .u32("MODE", mode)
-                    .u32("NS", 1)
-                    .u32("J", 4)
-                    .bool("NESTEROV", false)
-                    .bool("VEC4", true)
-            ));
+        let het = |m, ns, j, v4| Spec::new().u32("MODE", m).u32("NS", ns).u32("J", j).bool("VEC4", v4);
+        for (name, spec, want) in [
+            ("optim_many_hetero", het(2, 2, 14, true).bool("PER_BC2", false), true),
+            ("optim_many_hetero", het(2, 2, 11, false).bool("PER_BC2", true), true),
+            ("optim_many_hetero", het(2, 2, 12, true).bool("PER_BC2", true), false),
+            ("optim_many_hetero", het(2, 2, 15, true).bool("PER_BC2", false), false),
+            ("optim_many_hetero", het(5, 1, 15, true).bool("NESTEROV", true), true),
+            ("optim_many_hetero", het(2, 2, 4, true), false),
+            ("optim_many_hetero", het(0, 0, 4, true).bool("NESTEROV", false), false),
+            ("optim_many_hetero", het(0, 1, 4, true), false),
+            ("ema_update_many", Spec::new().u32("J", 30).bool("VEC4", true), true),
+            ("ema_update_many", Spec::new().u32("J", 31).bool("VEC4", true), false),
+            (
+                "unscale_check_and_norm_many",
+                Spec::new().u32("J", 30).flags(&["WRITE_UNSCALED", "HAS_FLAG", "VEC4"], true).subgroups(true),
+                true,
+            ),
+            ("unscale_check_and_norm_many", Spec::new().u32("J", 0).bool("VEC4", true), false),
+            ("norm_scaled_part", Spec::new().subgroups(true), true),
+            ("norm_scaled_clip", Spec::new().subgroups(false), true),
+            ("norm_scaled_clip", Spec::new().f16(true), false),
+        ] {
+            assert_eq!(precompilable(name, &spec), want, "{name} {spec:?}");
         }
-        assert!(!precompilable(
-            "optim_many_hetero",
-            &Spec::new().u32("MODE", 2).u32("NS", 2).u32("J", 4).bool("VEC4", true)
-        ));
-        assert!(!precompilable(
-            "optim_many_hetero",
-            &Spec::new().u32("MODE", 0).u32("NS", 0).u32("J", 4).bool("NESTEROV", false).bool("VEC4", true)
-        ));
-        assert!(!precompilable(
-            "optim_many_hetero",
-            &Spec::new().u32("MODE", 0).u32("NS", 1).u32("J", 4).bool("VEC4", true)
-        ));
-        assert!(precompilable("ema_update_many", &Spec::new().u32("J", 30).bool("VEC4", true)));
-        assert!(!precompilable("ema_update_many", &Spec::new().u32("J", 31).bool("VEC4", true)));
-        assert!(precompilable(
-            "unscale_check_and_norm_many",
-            &Spec::new()
-                .u32("J", 30)
-                .bool("WRITE_UNSCALED", true)
-                .bool("HAS_FLAG", true)
-                .bool("VEC4", true)
-                .subgroups(true)
-        ));
-        assert!(!precompilable("unscale_check_and_norm_many", &Spec::new().u32("J", 0).bool("VEC4", true)));
-        assert!(precompilable("norm_scaled_part", &Spec::new().subgroups(true)));
-        assert!(precompilable("norm_scaled_clip", &Spec::new().subgroups(false)));
-        assert!(!precompilable("norm_scaled_clip", &Spec::new().f16(true)));
+        // Momentum modes {1, 5, 7} require `NESTEROV`.
+        for mode in [1u32, 5, 7] {
+            assert!(!precompilable("optim_many_hetero", &het(mode, 1, 4, true)));
+            assert!(precompilable("optim_many_hetero", &het(mode, 1, 4, true).bool("NESTEROV", false)));
+        }
 
         // Verify generated WGSL never embeds const-evaluated non-finite bitcasts and keeps all
         // barriers/subgroup ops in workgroup-uniform control flow (only the uniform `w >= pu(0u)` return).

@@ -18,11 +18,11 @@
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::kernels::gemm::check_dtype;
 use crate::kernels::layer_norm::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER};
 use crate::kernels::{
-    WGSL_MAIN_1D, check_no_rw_alias, check_storage_buf, check_storage_slots, check_u32_span, emit_binds,
-    prod, push_uz, spec_opt_flags, split_k_plan, split_sum, strided, typed_io, wgsl_sum8_col,
+    WGSL_MAIN_1D, check_dtypes, check_no_rw_alias, check_no_rw_alias_opt, check_storage_buf,
+    check_storage_slots, check_u32_span, emit_binds, prod, push_uz, spec_opt_flags, split_k_plan, split_sum,
+    strided, typed_io, wgsl_sum8_col,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -149,73 +149,54 @@ fn act_prelude(act: u32, bwd: bool) -> &'static str {
     }
 }
 
+fn bias_act_1d(io_pre: &str, binds: &str, store: &str) -> String {
+    format!(
+        "{io_pre}{binds}{WGSL_MAIN_1D}\
+         \x20 let gid = linear_id(wid, nwg, lid, 256u);\n\
+         \x20 if (gid >= pu(0u)) {{ return; }}\n\
+         \x20 let units = pu(1u);\n\
+         \x20 var z = VX(X[gid]);\n\
+         \x20 if (HAS_BIAS) {{ z += VB(BIAS[gid % units]); }}\n\
+         \x20 {store}\n\
+         }}\n"
+    )
+}
+
+fn bwd_io_pre(s: &Spec) -> String {
+    let (vec, f16) = (s.get_bool("VEC4"), s.is_f16());
+    [
+        vec_types_prelude(vec).to_string(),
+        typed_io("EG", "VG", None, f16 && s.get_bool("G_F16"), vec),
+        typed_io("EX", "VX", Some("DXOUT"), f16 && s.get_bool("X_F16"), vec),
+        typed_io("EB", "VB", None, f16 && s.get_bool("B_F16"), vec),
+        act_prelude(s.get_u32("ACT", 0), true).to_string(),
+    ]
+    .concat()
+}
+
 fn gen_bias_act_fwd(s: &Spec) -> String {
-    let vec = s.get_bool("VEC4");
-    let f16 = s.is_f16();
-    let act = s.get_u32("ACT", 0);
+    let (vec, f16) = (s.get_bool("VEC4"), s.is_f16());
     let io_pre = [
         vec_types_prelude(vec).to_string(),
         typed_io("EX", "VX", None, f16 && s.get_bool("X_F16"), vec),
         typed_io("EB", "VB", None, f16 && s.get_bool("B_F16"), vec),
         typed_io("EY", "VY", Some("YOUT"), f16 && s.get_bool("Y_F16"), vec),
-        act_prelude(act, false).to_string(),
+        act_prelude(s.get_u32("ACT", 0), false).to_string(),
     ]
     .concat();
     let binds = emit_binds(&[("X", "EX"), ("BIAS", "EB")], &[("Y", "EY")]);
-    format!(
-        "{io_pre}{binds}{WGSL_MAIN_1D}\
-         \x20 let gid = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (gid >= pu(0u)) {{ return; }}\n\
-         \x20 let units = pu(1u);\n\
-         \x20 var z = VX(X[gid]);\n\
-         \x20 if (HAS_BIAS) {{ z += VB(BIAS[gid % units]); }}\n\
-         \x20 Y[gid] = YOUT(ba_fwd(z));\n\
-         }}\n"
-    )
+    bias_act_1d(&io_pre, &binds, "Y[gid] = YOUT(ba_fwd(z));")
 }
 
 fn gen_bias_act_bwd_dx(s: &Spec) -> String {
-    let vec = s.get_bool("VEC4");
-    let f16 = s.is_f16();
-    let act = s.get_u32("ACT", 0);
-    let x_f16 = f16 && s.get_bool("X_F16");
-    let io_pre = [
-        vec_types_prelude(vec).to_string(),
-        typed_io("EG", "VG", None, f16 && s.get_bool("G_F16"), vec),
-        typed_io("EX", "VX", Some("DXOUT"), x_f16, vec),
-        typed_io("EB", "VB", None, f16 && s.get_bool("B_F16"), vec),
-        act_prelude(act, true).to_string(),
-    ]
-    .concat();
     let binds = emit_binds(&[("G", "EG"), ("X", "EX"), ("BIAS", "EB")], &[("D_X", "EX")]);
-    format!(
-        "{io_pre}{binds}{WGSL_MAIN_1D}\
-         \x20 let gid = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (gid >= pu(0u)) {{ return; }}\n\
-         \x20 let units = pu(1u);\n\
-         \x20 var z = VX(X[gid]);\n\
-         \x20 if (HAS_BIAS) {{ z += VB(BIAS[gid % units]); }}\n\
-         \x20 D_X[gid] = DXOUT(ba_bwd(VG(G[gid]), z));\n\
-         }}\n"
-    )
+    bias_act_1d(&bwd_io_pre(s), &binds, "D_X[gid] = DXOUT(ba_bwd(VG(G[gid]), z));")
 }
 
 fn gen_bias_act_bwd(s: &Spec) -> String {
-    let vec = s.get_bool("VEC4");
-    let f16 = s.is_f16();
-    let act = s.get_u32("ACT", 0);
-    let need_dx = s.get_bool("NEED_DX");
-    let x_f16 = f16 && s.get_bool("X_F16");
-    let io_pre = [
-        vec_types_prelude(vec).to_string(),
-        typed_io("EG", "VG", None, f16 && s.get_bool("G_F16"), vec),
-        typed_io("EX", "VX", Some("DXOUT"), x_f16, vec),
-        typed_io("EB", "VB", None, f16 && s.get_bool("B_F16"), vec),
-        act_prelude(act, true).to_string(),
-    ]
-    .concat();
+    let io_pre = bwd_io_pre(s);
     let binds = emit_binds(&[("G", "EG"), ("X", "EX"), ("BIAS", "EB")], &[("D_X", "EX"), ("OUT_DB", "V")]);
-    let dx_stmt = if need_dx { "      D_X[idx] = DXOUT(dz);\n" } else { "" };
+    let dx_stmt = if s.get_bool("NEED_DX") { "      D_X[idx] = DXOUT(dz);\n" } else { "" };
     let col_sum = wgsl_sum8_col("sh_db");
     format!(
         "{io_pre}{binds}var<workgroup> sh_db: array<V, 256>;\n\
@@ -247,6 +228,10 @@ fn gen_bias_act_bwd(s: &Spec) -> String {
     )
 }
 
+fn opt_f16_spec(base: Spec, flags: &[(&'static str, bool)]) -> Spec {
+    spec_opt_flags(base.f16(flags.iter().any(|&(_, on)| on)), flags)
+}
+
 /// Fused forward `y = cast(act(f32(x) + f32(bias)))` over dense `[outer, d]` (`F32` or `F16` per
 /// operand independently; `F32` math and IEEE-754-safe `F16` stores; 3 storage buffers).
 pub fn bias_act_forward(
@@ -258,11 +243,7 @@ pub fn bias_act_forward(
 ) -> Result<()> {
     const OP: &str = "bias_act_fwd";
     check_storage_slots(ctx, 3, OP)?;
-    check_dtype(ctx, cfg.x_dtype, OP)?;
-    check_dtype(ctx, cfg.y_dtype, OP)?;
-    if let Some((_, dt)) = bias {
-        check_dtype(ctx, dt, OP)?;
-    }
+    check_dtypes(ctx, &[cfg.x_dtype, cfg.y_dtype, bias.map_or(DType::F32, |(_, dt)| dt)], OP)?;
     let total = prod(&[cfg.outer, cfg.d])?;
     check_storage_buf(x, total, cfg.x_dtype, OP)?;
     if let Some((b, dt)) = bias {
@@ -275,23 +256,16 @@ pub fn bias_act_forward(
         return Ok(());
     }
     let vec4 = cfg.d.is_multiple_of(4);
-    let div = if vec4 { 4 } else { 1 };
-    let units = cfg.d / div;
+    let units = cfg.d / if vec4 { 4 } else { 1 };
     let total_units = prod(&[cfg.outer, units])?;
     check_u32_span(total_units, OP)?;
-    let f16_flags = [
-        ("X_F16", cfg.x_dtype == DType::F16),
-        ("B_F16", bias.is_some_and(|(_, dt)| dt == DType::F16)),
-        ("Y_F16", cfg.y_dtype == DType::F16),
-    ];
-    let any_f16 = f16_flags.iter().any(|&(_, on)| on);
-    let spec = spec_opt_flags(
-        Spec::new()
-            .u32("ACT", cfg.act.code())
-            .bool("HAS_BIAS", bias.is_some())
-            .bool("VEC4", vec4)
-            .f16(any_f16),
-        &f16_flags,
+    let spec = opt_f16_spec(
+        Spec::new().u32("ACT", cfg.act.code()).bool("HAS_BIAS", bias.is_some()).bool("VEC4", vec4),
+        &[
+            ("X_F16", cfg.x_dtype == DType::F16),
+            ("B_F16", bias.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("Y_F16", cfg.y_dtype == DType::F16),
+        ],
     );
     let k = ctx.kernel(&BIAS_ACT_FWD, spec)?;
     let p = push_uz(Params::new(), &[total_units, units])?;
@@ -316,11 +290,7 @@ pub fn bias_act_backward(
     if !need_dx && !need_db {
         return Ok(());
     }
-    check_dtype(ctx, cfg.g_dtype, OP)?;
-    check_dtype(ctx, cfg.x_dtype, OP)?;
-    if let Some((_, dt)) = bias {
-        check_dtype(ctx, dt, OP)?;
-    }
+    check_dtypes(ctx, &[cfg.g_dtype, cfg.x_dtype, bias.map_or(DType::F32, |(_, dt)| dt)], OP)?;
     if need_db && bias.is_none() {
         return Err(GpuError::Shape(format!("{OP}: d_bias requires saved bias")));
     }
@@ -336,13 +306,8 @@ pub fn bias_act_backward(
     if let Some(db) = d_bias {
         check_storage_buf(db, cfg.d, DType::F32, OP)?;
     }
-    let dummy = ctx.dummy();
-    let b_buf = bias.map_or(dummy, |(b, _)| b);
-    let mut writes = Vec::with_capacity(2);
-    for w in [d_x, d_bias].into_iter().flatten() {
-        writes.push(w);
-    }
-    check_no_rw_alias(&[g, x, b_buf], &writes, OP)?;
+    let b_buf = bias.map_or(ctx.dummy(), |(b, _)| b);
+    check_no_rw_alias_opt(&[Some(g), Some(x), Some(b_buf)], &[d_x, d_bias], OP)?;
     if total == 0 {
         if cfg.d > 0
             && let Some(db) = d_bias
@@ -352,26 +317,19 @@ pub fn bias_act_backward(
         return Ok(());
     }
     let vec4 = cfg.d.is_multiple_of(4);
-    let div = if vec4 { 4 } else { 1 };
-    let units = cfg.d / div;
+    let units = cfg.d / if vec4 { 4 } else { 1 };
     let total_units = prod(&[cfg.outer, units])?;
     check_u32_span(total_units, OP)?;
-
     let f16_flags = [
         ("G_F16", cfg.g_dtype == DType::F16),
         ("X_F16", cfg.x_dtype == DType::F16),
         ("B_F16", bias.is_some_and(|(_, dt)| dt == DType::F16)),
     ];
-    let any_f16 = f16_flags.iter().any(|&(_, on)| on);
 
     if !need_db {
         check_storage_slots(ctx, 4, OP)?;
-        let spec = spec_opt_flags(
-            Spec::new()
-                .u32("ACT", cfg.act.code())
-                .bool("HAS_BIAS", bias.is_some())
-                .bool("VEC4", vec4)
-                .f16(any_f16),
+        let spec = opt_f16_spec(
+            Spec::new().u32("ACT", cfg.act.code()).bool("HAS_BIAS", bias.is_some()).bool("VEC4", vec4),
             &f16_flags,
         );
         let k = ctx.kernel(&BIAS_ACT_BWD_DX, spec)?;
@@ -392,8 +350,8 @@ pub fn bias_act_backward(
     let dx_buf = d_x.unwrap_or_else(|| sc_dx.as_ref().unwrap().raw());
     let db_out = part_db.as_ref().map(|b| b.raw()).unwrap_or_else(|| d_bias.unwrap());
 
-    let spec = spec_opt_flags(
-        Spec::new().u32("ACT", cfg.act.code()).bool("NEED_DX", need_dx).bool("VEC4", vec4).f16(any_f16),
+    let spec = opt_f16_spec(
+        Spec::new().u32("ACT", cfg.act.code()).bool("NEED_DX", need_dx).bool("VEC4", vec4),
         &f16_flags,
     );
     let k = ctx.kernel(&BIAS_ACT_BWD, spec)?;
@@ -445,57 +403,20 @@ mod tests {
 
         let fwd_cfg =
             BiasActFwdConfig { outer: 4, d, act: BiasAct::Gelu, x_dtype: DType::F32, y_dtype: DType::F32 };
-        // Aliased input/output rejected.
         assert!(bias_act_forward(&ctx, big.raw(), None, big.raw(), fwd_cfg).is_err());
-        // Undersized bias rejected.
         assert!(
             bias_act_forward(&ctx, big.raw(), Some((tiny.raw(), DType::F32)), out_a.raw(), fwd_cfg).is_err()
         );
 
         let bwd_cfg =
             BiasActBwdConfig { outer: 4, d, act: BiasAct::Silu, g_dtype: DType::F32, x_dtype: DType::F32 };
-        // d_bias without bias rejected.
-        assert!(
-            bias_act_backward(&ctx, big.raw(), big.raw(), None, None, Some(out_a.raw()), bwd_cfg).is_err()
-        );
-        // Undersized bias rejected.
-        assert!(
-            bias_act_backward(
-                &ctx,
-                big.raw(),
-                big.raw(),
-                Some((tiny.raw(), DType::F32)),
-                Some(out_a.raw()),
-                Some(out_b.raw()),
-                bwd_cfg,
-            )
-            .is_err()
-        );
-        // Aliased outputs rejected.
-        assert!(
-            bias_act_backward(
-                &ctx,
-                big.raw(),
-                big.raw(),
-                Some((out_b.raw(), DType::F32)),
-                Some(out_a.raw()),
-                Some(out_a.raw()),
-                bwd_cfg,
-            )
-            .is_err()
-        );
-        // Output aliasing read input rejected.
-        assert!(
-            bias_act_backward(
-                &ctx,
-                big.raw(),
-                big.raw(),
-                Some((out_b.raw(), DType::F32)),
-                Some(big.raw()),
-                None,
-                bwd_cfg,
-            )
-            .is_err()
-        );
+        for (bias, dx, db) in [
+            (None, None, Some(out_a.raw())), // d_bias without bias
+            (Some((tiny.raw(), DType::F32)), Some(out_a.raw()), Some(out_b.raw())), // undersized bias
+            (Some((out_b.raw(), DType::F32)), Some(out_a.raw()), Some(out_a.raw())), // aliased outputs
+            (Some((out_b.raw(), DType::F32)), Some(big.raw()), None), // output aliases input
+        ] {
+            assert!(bias_act_backward(&ctx, big.raw(), big.raw(), bias, dx, db, bwd_cfg).is_err());
+        }
     }
 }

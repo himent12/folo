@@ -15,8 +15,8 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::layer_norm::NORM_WARP_CACHE_MAX;
 use crate::kernels::{
-    check_storage_buf, check_storage_slots, check_u32_span, emit_binds, prod, push_uz, spec_opt_flags,
-    use_subgroups, wg_entry, wg256_entry,
+    check_no_rw_alias_opt, check_storage_buf, check_storage_slots, check_u32_span, emit_binds, prod, push_uz,
+    spec_opt_flags, use_subgroups, wg_entry, wg256_entry,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -73,6 +73,32 @@ fn softmax_norm_ms(st: vec2<f32>) -> vec2<f32> {\n\
 }\n\
 fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }\n";
 
+const SBM_FINISH: &str = "\
+  if (!valid) { return; }\n\
+  let ms = softmax_norm_ms(st); let m = ms.x;\n\
+  let zero_den = ms.y == 0.0;\n\
+  let k = select(1.0 / ms.y, 0.0, zero_den);\n\
+  let qnan = V(qnan_f());\n";
+
+fn emit_cached_4(idx: &str, step: u32, reduce: &str) -> String {
+    let (s1, s2, s3) = (step, step * 2, step * 3);
+    format!(
+        "  let u0 = {idx}; let u1 = {idx} + {s1}u; let u2 = {idx} + {s2}u; let u3 = {idx} + {s3}u;\n\
+         \x20 var v0 = V(0.0); var v1 = V(0.0); var v2 = V(0.0); var v3 = V(0.0);\n\
+         \x20 if (valid) {{\n\
+         \x20   if (u0 < units) {{ v0 = load_logit(base, mbase, u0); st = online_step_v(st, v0, neg_inf); }}\n\
+         \x20   if (u1 < units) {{ v1 = load_logit(base, mbase, u1); st = online_step_v(st, v1, neg_inf); }}\n\
+         \x20   if (u2 < units) {{ v2 = load_logit(base, mbase, u2); st = online_step_v(st, v2, neg_inf); }}\n\
+         \x20   if (u3 < units) {{ v3 = load_logit(base, mbase, u3); st = online_step_v(st, v3, neg_inf); }}\n\
+         \x20 }}\n\
+         \x20 st = {reduce};\n{SBM_FINISH}\
+         \x20 if (u0 < units) {{ Y[base + u0] = softmax_out(v0, m, k, zero_den, qnan); }}\n\
+         \x20 if (u1 < units) {{ Y[base + u1] = softmax_out(v1, m, k, zero_den, qnan); }}\n\
+         \x20 if (u2 < units) {{ Y[base + u2] = softmax_out(v2, m, k, zero_den, qnan); }}\n\
+         \x20 if (u3 < units) {{ Y[base + u3] = softmax_out(v3, m, k, zero_den, qnan); }}\n"
+    )
+}
+
 fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
     let vec = s.get_bool("VEC4");
     let warp = s.get_bool("WARP_ROW");
@@ -106,6 +132,11 @@ fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
            return select(exp(v - V(m)) * inv_s, qnan, zero_den);\n\
          }}\n"
     );
+    let row_setup = "\
+      let rows = pu(0u); let units = pu(1u); let neg_inf = pf(2u);\n\
+      let valid = row < rows; let base = row * units;\n\
+      let mbase = select(0u, mask_row_base(row), valid);\n\
+      var st = vec2<f32>(neg_inf, 0.0);\n";
     if warp {
         format!(
             "{common}\
@@ -119,80 +150,30 @@ fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
                return vec2<f32>(subgroupBroadcastFirst(st.x), subgroupBroadcastFirst(st.y));\n\
              }}\n\
              fn sbm_warp_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-               let sg = min(sgid, 1u);\n\
-               let row = (wid.y * nwg.x + wid.x) * 2u + sg;\n\
-               let rows = pu(0u); let units = pu(1u); let neg_inf = pf(2u);\n\
-               let valid = row < rows; let base = row * units;\n\
-               let mbase = select(0u, mask_row_base(row), valid);\n\
-               let u0 = lane; let u1 = lane + 32u; let u2 = lane + 64u; let u3 = lane + 96u;\n\
-               var v0 = V(0.0); var v1 = V(0.0); var v2 = V(0.0); var v3 = V(0.0);\n\
-               var st = vec2<f32>(neg_inf, 0.0);\n\
-               if (valid) {{\n\
-                 if (u0 < units) {{ v0 = load_logit(base, mbase, u0); st = online_step_v(st, v0, neg_inf); }}\n\
-                 if (u1 < units) {{ v1 = load_logit(base, mbase, u1); st = online_step_v(st, v1, neg_inf); }}\n\
-                 if (u2 < units) {{ v2 = load_logit(base, mbase, u2); st = online_step_v(st, v2, neg_inf); }}\n\
-                 if (u3 < units) {{ v3 = load_logit(base, mbase, u3); st = online_step_v(st, v3, neg_inf); }}\n\
-               }}\n\
-               st = reduce_online_warp(lane, st);\n\
-               if (!valid) {{ return; }}\n\
-               let ms = softmax_norm_ms(st); let m = ms.x;\n\
-               let zero_den = ms.y == 0.0;\n\
-               let k = select(1.0 / ms.y, 0.0, zero_den);\n\
-               let qnan = V(qnan_f());\n\
-               if (u0 < units) {{ Y[base + u0] = softmax_out(v0, m, k, zero_den, qnan); }}\n\
-               if (u1 < units) {{ Y[base + u1] = softmax_out(v1, m, k, zero_den, qnan); }}\n\
-               if (u2 < units) {{ Y[base + u2] = softmax_out(v2, m, k, zero_den, qnan); }}\n\
-               if (u3 < units) {{ Y[base + u3] = softmax_out(v3, m, k, zero_den, qnan); }}\n\
+               let row = (wid.y * nwg.x + wid.x) * 2u + min(sgid, 1u);\n{row_setup}{}\
              }}\n{}",
+            emit_cached_4("lane", 32, "reduce_online_warp(lane, st)"),
             wg_entry(64, "sbm_warp_run", true),
         )
     } else {
         format!(
             "const CACHE_ROW: bool = {};\n{common}{}\
              fn sbm_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-               let row = wid.y * nwg.x + wid.x;\n\
-               let rows = pu(0u); let units = pu(1u); let neg_inf = pf(2u);\n\
-               let valid = row < rows; let base = row * units;\n\
-               let mbase = select(0u, mask_row_base(row), valid);\n\
-               var st = vec2<f32>(neg_inf, 0.0);\n\
-               if (CACHE_ROW) {{\n\
-                 let u0 = lid; let u1 = lid + 256u; let u2 = lid + 512u; let u3 = lid + 768u;\n\
-                 var v0 = V(0.0); var v1 = V(0.0); var v2 = V(0.0); var v3 = V(0.0);\n\
-                 if (valid) {{\n\
-                   if (u0 < units) {{ v0 = load_logit(base, mbase, u0); st = online_step_v(st, v0, neg_inf); }}\n\
-                   if (u1 < units) {{ v1 = load_logit(base, mbase, u1); st = online_step_v(st, v1, neg_inf); }}\n\
-                   if (u2 < units) {{ v2 = load_logit(base, mbase, u2); st = online_step_v(st, v2, neg_inf); }}\n\
-                   if (u3 < units) {{ v3 = load_logit(base, mbase, u3); st = online_step_v(st, v3, neg_inf); }}\n\
-                 }}\n\
-                 st = reduce_online(lid, sgid, lane, st);\n\
-                 if (!valid) {{ return; }}\n\
-                 let ms = softmax_norm_ms(st); let m = ms.x;\n\
-                 let zero_den = ms.y == 0.0;\n\
-                 let k = select(1.0 / ms.y, 0.0, zero_den);\n\
-                 let qnan = V(qnan_f());\n\
-                 if (u0 < units) {{ Y[base + u0] = softmax_out(v0, m, k, zero_den, qnan); }}\n\
-                 if (u1 < units) {{ Y[base + u1] = softmax_out(v1, m, k, zero_den, qnan); }}\n\
-                 if (u2 < units) {{ Y[base + u2] = softmax_out(v2, m, k, zero_den, qnan); }}\n\
-                 if (u3 < units) {{ Y[base + u3] = softmax_out(v3, m, k, zero_den, qnan); }}\n\
-                 return;\n\
-               }}\n\
+               let row = wid.y * nwg.x + wid.x;\n{row_setup}\
+               if (CACHE_ROW) {{\n{}  return;\n}}\n\
                if (valid) {{\n\
                  for (var i = lid; i < units; i += 256u) {{\n\
                    st = online_step_v(st, load_logit(base, mbase, i), neg_inf);\n\
                  }}\n\
                }}\n\
-               st = reduce_online(lid, sgid, lane, st);\n\
-               if (!valid) {{ return; }}\n\
-               let ms = softmax_norm_ms(st); let m = ms.x;\n\
-               let zero_den = ms.y == 0.0;\n\
-               let k = select(1.0 / ms.y, 0.0, zero_den);\n\
-               let qnan = V(qnan_f());\n\
+               st = reduce_online(lid, sgid, lane, st);\n{SBM_FINISH}\
                for (var i = lid; i < units; i += 256u) {{\n\
                  Y[base + i] = softmax_out(load_logit(base, mbase, i), m, k, zero_den, qnan);\n\
                }}\n\
              }}\n{}",
             s.get_bool("CACHE"),
             gen_softmax_reduce(sg),
+            emit_cached_4("lid", 256, "reduce_online(lid, sgid, lane, st)"),
             wg256_entry("sbm_run", sg),
         )
     }
@@ -243,9 +224,7 @@ pub fn softmax_bias_mask_forward(
     } else {
         (ctx.dummy(), 0, 0, 0)
     };
-    if scores == y || bias == y || (mask.is_some() && mask_buf == y) {
-        return Err(GpuError::Shape(format!("{OP}: output buffer must not alias an input buffer")));
-    }
+    check_no_rw_alias_opt(&[Some(scores), Some(bias), mask.map(|m| m.buf)], &[Some(y)], OP)?;
     if total == 0 {
         return Ok(());
     }
@@ -303,16 +282,9 @@ mod tests {
         let out = ctx.alloc((2 * 2 * 4 * n * 4) as u64).unwrap();
         let cfg = BiasMaskSoftmaxConfig { b: 2, h: 2, m: 4, n };
         assert!(softmax_bias_mask_forward(&ctx, big.raw(), big.raw(), None, big.raw(), cfg).is_err());
+        let bad_mask = MaskBuf { buf: tiny.raw(), b_stride: 0, h_stride: 0, m_stride: n };
         assert!(
-            softmax_bias_mask_forward(
-                &ctx,
-                big.raw(),
-                big.raw(),
-                Some(MaskBuf { buf: tiny.raw(), b_stride: 0, h_stride: 0, m_stride: n }),
-                out.raw(),
-                cfg,
-            )
-            .is_err()
+            softmax_bias_mask_forward(&ctx, big.raw(), big.raw(), Some(bad_mask), out.raw(), cfg).is_err()
         );
     }
 }

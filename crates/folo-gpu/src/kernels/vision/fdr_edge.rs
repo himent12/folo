@@ -274,27 +274,19 @@ pub fn fdr_edge_sample_bwd_as(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{assert_close_slice, assert_no_const_nonfinite};
-    use crate::pipeline::portable_wgsl;
-    use crate::tests::{ctx, f16_round, read_dtype, read_pod, upload_dtype, upload_pod};
+    use crate::kernels::{assert_clean_portable_wgsl, assert_close_slice};
+    use crate::tests::{alloc_dt, alloc_f32, ctx, f16_round, read_dtype, read_pod, unif_vec, upload_dtype};
     use folo_core::rng::Rng;
 
     #[test]
     fn fdr_edge_sample_wgsl_is_portable_and_clean() {
         for (ff, of) in [(false, false), (true, false), (false, true), (true, true)] {
             let s = spec_f16_flags(Spec::new(), &[("FEAT_F16", ff), ("OFF_F16", of)]);
-            let wgsl = portable_wgsl(&FDR_EDGE_SAMPLE_FWD, s);
-            assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
-            assert_eq!(wgsl.contains("enable f16"), ff || of);
-            assert_no_const_nonfinite(&wgsl, "fdr_edge_sample_fwd");
+            assert_clean_portable_wgsl(&FDR_EDGE_SAMPLE_FWD, s, ff || of, &["workgroupBarrier"]);
         }
         for (ff, of, gf) in [(false, false, false), (true, false, true), (true, true, true)] {
             let s = spec_f16_flags(Spec::new(), &[("FEAT_F16", ff), ("OFF_F16", of), ("GRAD_F16", gf)]);
-            let wgsl = portable_wgsl(&FDR_EDGE_SAMPLE_BWD, s);
-            assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
-            assert_eq!(wgsl.contains("enable f16"), ff || of || gf);
-            assert!(!wgsl.contains("atomic"), "unexpected atomics:\n{wgsl}");
-            assert_no_const_nonfinite(&wgsl, "fdr_edge_sample_bwd");
+            assert_clean_portable_wgsl(&FDR_EDGE_SAMPLE_BWD, s, ff || of || gf, &["workgroupBarrier"]);
         }
     }
 
@@ -369,102 +361,93 @@ mod tests {
             (1, 8, 1, 1, 4, 1.0),
             (1, 8, 1, 5, 4, 2.5),
         ] {
-            let hw = h * w;
-            let feat: Vec<f32> = (0..b * c_e * hw).map(|_| rng.uniform(-2.0, 2.0)).collect();
-            let off: Vec<f32> = (0..b * c_off * hw).map(|_| rng.uniform(-0.3, 1.4)).collect();
-            let grad: Vec<f32> = (0..b * 4 * c_e * hw).map(|_| rng.uniform(-1.0, 1.0)).collect();
-            let (want_out, want_df, want_do) = cpu_ref(&feat, &off, &grad, [b, c_e, h, w], c_off, scale);
-
-            let (fb, ob, gb) = (upload_pod(&ctx, &feat), upload_pod(&ctx, &off), upload_pod(&ctx, &grad));
-            let out_b = ctx.alloc(DType::F32.bytes(want_out.len())).unwrap();
-            let df_b = ctx.alloc(DType::F32.bytes(feat.len())).unwrap();
-            let do_b = ctx.alloc(DType::F32.bytes(off.len())).unwrap();
-            fdr_edge_sample_fwd(
-                &ctx,
-                fb.raw(),
-                ob.raw(),
-                out_b.raw(),
-                [b, c_e, h, w],
-                c_off,
-                scale,
-                DType::F32,
-                DType::F32,
-            )
-            .unwrap();
-            fdr_edge_sample_bwd(
-                &ctx,
-                fb.raw(),
-                ob.raw(),
-                gb.raw(),
-                Some(df_b.raw()),
-                Some(do_b.raw()),
-                [b, c_e, h, w],
-                c_off,
-                scale,
-                [DType::F32; 3],
-            )
-            .unwrap();
-            assert_close_slice(&read_pod(&ctx, out_b.raw(), want_out.len()), &want_out, ..=1e-5, "edge fwd");
-            assert_close_slice(&read_pod(&ctx, df_b.raw(), feat.len()), &want_df, ..=2e-5, "edge d_feat");
-            assert_close_slice(&read_pod(&ctx, do_b.raw(), off.len()), &want_do, ..=2e-5, "edge d_off");
-
-            if ctx.caps().shader_f16 && h > 1 {
-                let (f16, o16, g16) = (f16_round(&feat), f16_round(&off), f16_round(&grad));
-                let (w16_out, w16_df, w16_do) = cpu_ref(&f16, &o16, &g16, [b, c_e, h, w], c_off, scale);
-                let (fb16, ob16, gb16) = (
-                    upload_dtype(&ctx, &feat, DType::F16),
-                    upload_dtype(&ctx, &off, DType::F16),
-                    upload_dtype(&ctx, &grad, DType::F16),
+            let (hw, dims) = (h * w, [b, c_e, h, w]);
+            let (feat, off, grad) = (
+                unif_vec(&mut rng, b * c_e * hw, -2.0, 2.0),
+                unif_vec(&mut rng, b * c_off * hw, -0.3, 1.4),
+                unif_vec(&mut rng, b * 4 * c_e * hw, -1.0, 1.0),
+            );
+            let df_f32 = alloc_f32(&ctx, feat.len());
+            let dts: &[DType] =
+                if ctx.caps().shader_f16 && h > 1 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+            for &dt in dts {
+                let (fr, or, gr) = if dt == DType::F16 {
+                    (f16_round(&feat), f16_round(&off), f16_round(&grad))
+                } else {
+                    (feat.clone(), off.clone(), grad.clone())
+                };
+                let (w_out, w_df, w_do) = cpu_ref(&fr, &or, &gr, dims, c_off, scale);
+                let (fb, ob, gb) = (
+                    upload_dtype(&ctx, &feat, dt),
+                    upload_dtype(&ctx, &off, dt),
+                    upload_dtype(&ctx, &grad, dt),
                 );
-                let out16 = ctx.alloc(DType::F16.bytes(want_out.len())).unwrap();
-                let do16 = ctx.alloc(DType::F16.bytes(off.len())).unwrap();
-                let df16 = ctx.alloc(DType::F16.bytes(feat.len())).unwrap();
-                fdr_edge_sample_fwd(
+                let (out_b, df_b, do_b) = (
+                    alloc_dt(&ctx, w_out.len(), dt),
+                    alloc_dt(&ctx, feat.len(), dt),
+                    alloc_dt(&ctx, off.len(), dt),
+                );
+                fdr_edge_sample_fwd(&ctx, fb.raw(), ob.raw(), out_b.raw(), dims, c_off, scale, dt, dt)
+                    .unwrap();
+                fdr_edge_sample_bwd_as(
                     &ctx,
-                    fb16.raw(),
-                    ob16.raw(),
-                    out16.raw(),
-                    [b, c_e, h, w],
+                    fb.raw(),
+                    ob.raw(),
+                    gb.raw(),
+                    Some((df_b.raw(), dt)),
+                    Some(do_b.raw()),
+                    dims,
                     c_off,
                     scale,
-                    DType::F16,
-                    DType::F16,
+                    [dt; 3],
                 )
                 .unwrap();
-                let (reads, dims) = ([fb16.raw(), ob16.raw(), gb16.raw()], [b, c_e, h, w]);
-                let ([f, o, g], dts) = (reads, [DType::F16; 3]);
-                let native = Some((df16.raw(), DType::F16));
-                fdr_edge_sample_bwd_as(&ctx, f, o, g, native, Some(do16.raw()), dims, c_off, scale, dts)
+                let (t_o, t_df, t_do) =
+                    if dt == DType::F16 { (2e-3, 5e-3, 5e-2) } else { (1e-5, 2e-5, 2e-5) };
+                assert_close_slice(
+                    &read_dtype(&ctx, out_b.raw(), w_out.len(), dt),
+                    &w_out,
+                    ..=t_o,
+                    "edge fwd",
+                );
+                assert_close_slice(&read_dtype(&ctx, df_b.raw(), feat.len(), dt), &w_df, ..=t_df, "edge df");
+                assert_close_slice(&read_dtype(&ctx, do_b.raw(), off.len(), dt), &w_do, ..=t_do, "edge do");
+                if dt == DType::F16 {
+                    fdr_edge_sample_bwd(
+                        &ctx,
+                        fb.raw(),
+                        ob.raw(),
+                        gb.raw(),
+                        Some(df_f32.raw()),
+                        None,
+                        dims,
+                        c_off,
+                        scale,
+                        [dt; 3],
+                    )
                     .unwrap();
-                // `F16` operands with the `F32` feature gradient `fdr_edge_sample_bwd` promises.
-                fdr_edge_sample_bwd(&ctx, f, o, g, Some(df_b.raw()), None, dims, c_off, scale, dts).unwrap();
-                assert_close_slice(
-                    &read_pod(&ctx, df_b.raw(), feat.len()),
-                    &w16_df,
-                    ..=2e-5,
-                    "edge f16 operands, F32 d_feat",
-                );
-                let short =
-                    fdr_edge_sample_bwd(&ctx, f, o, g, native.map(|d| d.0), None, dims, c_off, scale, dts);
-                assert!(short.is_err(), "an F16-sized buffer cannot hold the F32 gradient");
-                assert_close_slice(
-                    &read_dtype(&ctx, out16.raw(), want_out.len(), DType::F16),
-                    &w16_out,
-                    ..=2e-3,
-                    "edge f16 fwd",
-                );
-                assert_close_slice(
-                    &read_dtype(&ctx, df16.raw(), feat.len(), DType::F16),
-                    &w16_df,
-                    ..=5e-3,
-                    "edge f16 df",
-                );
-                assert_close_slice(
-                    &read_dtype(&ctx, do16.raw(), off.len(), DType::F16),
-                    &w16_do,
-                    ..=5e-2,
-                    "edge f16 do",
-                );
+                    assert_close_slice(
+                        &read_pod(&ctx, df_f32.raw(), feat.len()),
+                        &w_df,
+                        ..=2e-5,
+                        "edge f16 operands, F32 d_feat",
+                    );
+                    assert!(
+                        fdr_edge_sample_bwd(
+                            &ctx,
+                            fb.raw(),
+                            ob.raw(),
+                            gb.raw(),
+                            Some(df_b.raw()),
+                            None,
+                            dims,
+                            c_off,
+                            scale,
+                            [dt; 3]
+                        )
+                        .is_err()
+                    );
+                }
             }
         }
     }

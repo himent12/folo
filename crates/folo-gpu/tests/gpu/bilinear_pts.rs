@@ -576,33 +576,25 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
         let pyg = dev_unif([b, k * 9], 0.0, 160.0, dev, DType::F32, &mut rng).requires_grad_();
         let ug = full_on([b, k, 9 * c], 1.0, DType::F32, dev);
 
-        // Full (feat + px + py) -> 1 fwd, 3 compute dispatches + 1 bitmap clear (DIRECT skips d_feat clear).
-        let y = assert_ops(&ctx, &["bilinear_pts_fwd"], "bpts fwd", || {
-            try_bilinear_pts_sample(&fg, &pxg, &pyg, 8.0, 9).unwrap().unwrap()
-        });
-        assert_ops(
-            &ctx,
-            &["bilinear_pts_bwd_coords", "clear", "bilinear_pts_bwd_mark", "bilinear_pts_bwd_accum"],
-            "bpts bwd all",
-            || y.backward_with(&ug).unwrap(),
-        );
-
-        // CDN-style (feat only, frozen coords) -> 1 fwd, 2 compute dispatches + 1 bitmap clear (skips bwd_coords).
-        let y_cdn = assert_ops(&ctx, &["bilinear_pts_fwd"], "bpts cdn fwd", || {
-            try_bilinear_pts_sample(&fg, &pxg.detach(), &pyg.detach(), 8.0, 9).unwrap().unwrap()
-        });
-        assert_ops(
-            &ctx,
-            &["clear", "bilinear_pts_bwd_mark", "bilinear_pts_bwd_accum"],
-            "bpts cdn bwd",
-            || y_cdn.backward_with(&ug).unwrap(),
-        );
-
-        // Coords-only (frozen feat) -> 1 fwd, 1 bwd dispatch.
-        let y_c = assert_ops(&ctx, &["bilinear_pts_fwd"], "bpts coords fwd", || {
-            try_bilinear_pts_sample(&fg.detach(), &pxg, &pyg, 8.0, 9).unwrap().unwrap()
-        });
-        assert_ops(&ctx, &["bilinear_pts_bwd_coords"], "bpts coords bwd", || y_c.backward_with(&ug).unwrap());
+        // Dispatch collapse: full (1 fwd, 4 bwd), CDN feat-only (1 fwd, 3 bwd), coords-only (1 fwd, 1 bwd).
+        for (lbl, (f, px, py), want_bwd) in [
+            (
+                "all",
+                (fg.clone(), pxg.clone(), pyg.clone()),
+                &["bilinear_pts_bwd_coords", "clear", "bilinear_pts_bwd_mark", "bilinear_pts_bwd_accum"][..],
+            ),
+            (
+                "cdn",
+                (fg.clone(), pxg.detach(), pyg.detach()),
+                &["clear", "bilinear_pts_bwd_mark", "bilinear_pts_bwd_accum"][..],
+            ),
+            ("coords", (fg.detach(), pxg.clone(), pyg.clone()), &["bilinear_pts_bwd_coords"][..]),
+        ] {
+            let y = assert_ops(&ctx, &["bilinear_pts_fwd"], &format!("bpts {lbl} fwd"), || {
+                try_bilinear_pts_sample(&f, &px, &py, 8.0, 9).unwrap().unwrap()
+            });
+            assert_ops(&ctx, want_bwd, &format!("bpts {lbl} bwd"), || y.backward_with(&ug).unwrap());
+        }
 
         // ForwardPlans replay under no_grad (exact 1 dispatch).
         let (fd, pxd, pyd) = (fg.detach(), pxg.detach(), pyg.detach());

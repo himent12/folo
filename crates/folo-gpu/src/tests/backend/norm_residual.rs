@@ -492,17 +492,21 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         assert_close_t(&f32_t(&got_n), &want_n, 6e-3, 6e-3, "mixed nchw f16");
 
         // Fast-math-safe F16 overflow/NaN guard on `norm_res_fwd` and `gated_res_add`.
-        let x_ov = g_slice(&[65_520.0, 65_519.0, f32::NAN, 1.0], [1, 1, 4], dev);
-        let z_ov = g_full([1, 1, 4], 0.0, dev);
-        let add_ov = f32_v(&try_gated_residual_add(&x_ov, &z_ov, None, None, DType::F16).unwrap().unwrap());
-        assert!(
-            add_ov[0] == f32::INFINITY
-                && (add_ov[1] - 65_504.0).abs() < 1.0
-                && add_ov[2].is_nan()
-                && (add_ov[3] - 1.0).abs() < 1e-2
-        );
-        let sh_ov = g_slice(&[65_520.0, 65_519.0, f32::NAN, 1.0], [1, 4], dev);
-        let (_, nr_ov_t) = try_norm_residual_adaln(
+        let assert_f16_ov = |vals: &[f32]| {
+            assert!(
+                vals[0] == f32::INFINITY
+                    && (vals[1] - 65_504.0).abs() < 1.0
+                    && vals[2].is_nan()
+                    && (vals[3] - 1.0).abs() < 1e-2
+            );
+        };
+        let ov_vals = [65_520.0f32, 65_519.0, f32::NAN, 1.0];
+        let (x_ov, z_ov) = (g_slice(&ov_vals, [1, 1, 4], dev), g_full([1, 1, 4], 0.0, dev));
+        assert_f16_ov(&f32_v(
+            &try_gated_residual_add(&x_ov, &z_ov, None, None, DType::F16).unwrap().unwrap(),
+        ));
+        let sh_ov = g_slice(&ov_vals, [1, 4], dev);
+        let (_, nr_ov_t) = nr_adaln(
             &to_dev(&Tensor::ones([1, 2, 4]), dev, DType::F16),
             &to_dev(&Tensor::zeros([1, 2, 4]), dev, DType::F16),
             None,
@@ -512,58 +516,33 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
             1.0,
             false,
             DType::F16,
-        )
-        .unwrap()
-        .unwrap();
-        let nr_ov = f32_v(&nr_ov_t);
-        assert!(
-            nr_ov[0] == f32::INFINITY
-                && (nr_ov[1] - 65_504.0).abs() < 1.0
-                && nr_ov[2].is_nan()
-                && (nr_ov[3] - 1.0).abs() < 1e-2
         );
+        assert_f16_ov(&f32_v(&nr_ov_t));
 
         // F16 cancellation consistency: `x_out` is rounded to F16 before normalization in both
         // `write_x = true` and `write_x = false`, matching the unfused GPU composite exactly.
-        if ctx.caps().max_storage_buffers >= 8 {
-            for (vals_x, vals_d, shape, tag) in [
-                (&[1024.0f32, 1024.0][..], &[0.125f32, -0.125][..], [1, 1, 2], "scalar F16 cancel"),
-                (
-                    &[1024.0f32, 1024.0, 1024.0, 1024.0][..],
-                    &[0.125f32, -0.125, 0.125, -0.125][..],
-                    [1, 1, 4],
-                    "vec4 F16 cancel",
-                ),
-            ] {
-                let d = shape[2];
-                let xc = Tensor::from_vec(vals_x.to_vec(), shape).unwrap().to_dtype(DType::F16).unwrap();
-                let dc = Tensor::from_vec(vals_d.to_vec(), shape).unwrap().to_dtype(DType::F16).unwrap();
-                let xg = xc.to_device(dev).unwrap();
-                let dg = dc.to_device(dev).unwrap();
-                let gg = Tensor::ones([1, d]).to_dtype(DType::F16).unwrap().to_device(dev).unwrap();
-                let zmod = Tensor::zeros([1, d]).to_dtype(DType::F16).unwrap().to_device(dev).unwrap();
-                let x_unfused = xg.add(&dg.mul(&gg.reshape([1, 1, d]).unwrap()).unwrap()).unwrap();
-                let y_unfused =
-                    x_unfused.layer_norm_adaln(None, None, Some(&zmod), Some(&zmod), 1e-5).unwrap();
-                for write_x in [true, false] {
-                    let (xo, y) = try_norm_residual_adaln(
-                        &xg,
-                        &dg,
-                        None,
-                        Some(&gg),
-                        Some(&zmod),
-                        Some(&zmod),
-                        1e-5,
-                        write_x,
-                        DType::F16,
-                    )
-                    .unwrap()
-                    .unwrap();
-                    if let Some(xo) = xo {
-                        assert_eq!(f32_v(&xo), f32_v(&x_unfused), "{tag} write_x={write_x} x_out");
-                    }
-                    assert_eq!(f32_v(&y), f32_v(&y_unfused), "{tag} write_x={write_x} y");
+        for (vals_x, vals_d, shape, tag) in [
+            (&[1024.0f32, 1024.0][..], &[0.125f32, -0.125][..], [1, 1, 2], "scalar F16 cancel"),
+            (&[1024.0f32; 4][..], &[0.125f32, -0.125, 0.125, -0.125][..], [1, 1, 4], "vec4 F16 cancel"),
+        ] {
+            let d = shape[2];
+            let (xg, dg) = (
+                to_dev(&Tensor::from_slice(vals_x, shape).unwrap(), dev, DType::F16),
+                to_dev(&Tensor::from_slice(vals_d, shape).unwrap(), dev, DType::F16),
+            );
+            let (gg, zmod) = (
+                to_dev(&Tensor::ones([1, d]), dev, DType::F16),
+                to_dev(&Tensor::zeros([1, d]), dev, DType::F16),
+            );
+            let x_unfused = xg.add(&dg.mul(&gg.reshape([1, 1, d]).unwrap()).unwrap()).unwrap();
+            let y_unfused = x_unfused.layer_norm_adaln(None, None, Some(&zmod), Some(&zmod), 1e-5).unwrap();
+            for write_x in [true, false] {
+                let (xo, y) =
+                    nr_adaln(&xg, &dg, None, Some(&gg), Some(&zmod), Some(&zmod), 1e-5, write_x, DType::F16);
+                if let Some(xo) = xo {
+                    assert_eq!(f32_v(&xo), f32_v(&x_unfused), "{tag} write_x={write_x} x_out");
                 }
+                assert_eq!(f32_v(&y), f32_v(&y_unfused), "{tag} write_x={write_x} y");
             }
         }
     }
@@ -595,25 +574,18 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
             } else {
                 xc.layer_norm(None, None, eps).unwrap()
             };
-            let got_ln = xg.layer_norm(None, None, eps).unwrap();
-            let got_adaln = xg.layer_norm_adaln(None, None, None, None, eps).unwrap();
-            if eps == 0.0 && is_const {
-                assert!(f32_v(&got_ln).iter().all(|v| v.is_nan()), "{tag} ln {label} expected NaN");
-                assert!(f32_v(&got_adaln).iter().all(|v| v.is_nan()), "{tag} adaln {label} expected NaN");
-            } else {
-                assert_close_t(&got_ln, &want_ln, 1e-4, 1e-4, &format!("{tag} ln {label}"));
-                assert_close_t(&got_adaln, &want_ln, 1e-4, 1e-4, &format!("{tag} adaln {label}"));
-            }
-            if has_8 {
-                let (_, got_nr) =
-                    try_norm_residual_adaln(&xg, &zg, None, None, None, None, eps, false, DType::F32)
-                        .unwrap()
-                        .unwrap();
-                if eps == 0.0 && vals.iter().all(|&v| v == vals[0]) {
-                    assert!(f32_v(&got_nr).iter().all(|v| v.is_nan()), "{tag} nr {label} expected NaN");
+            let check = |got: &Tensor, kind: &str| {
+                if eps == 0.0 && is_const {
+                    assert!(f32_v(got).iter().all(|v| v.is_nan()), "{tag} {kind} {label} expected NaN");
                 } else {
-                    assert_close_t(&got_nr, &want_ln, 1e-4, 1e-4, &format!("{tag} nr {label}"));
+                    assert_close_t(got, &want_ln, 1e-4, 1e-4, &format!("{tag} {kind} {label}"));
                 }
+            };
+            check(&xg.layer_norm(None, None, eps).unwrap(), "ln");
+            check(&xg.layer_norm_adaln(None, None, None, None, eps).unwrap(), "adaln");
+            if has_8 {
+                let (_, got_nr) = nr_adaln(&xg, &zg, None, None, None, None, eps, false, DType::F32);
+                check(&got_nr, "nr");
             }
         }
     }

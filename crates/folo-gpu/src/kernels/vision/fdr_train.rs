@@ -470,8 +470,9 @@ pub fn fdr_film_silu_bwd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{portable_wgsl, render};
-    use crate::tests::{ctx, read_pod, sg_guard, upload_pod};
+    use crate::kernels::assert_clean_portable_wgsl;
+    use crate::pipeline::render;
+    use crate::tests::{alloc_f32, ctx, read_pod, sg_guard, unif_vec, upload_pod};
     use folo_core::rng::Rng;
 
     #[test]
@@ -480,9 +481,7 @@ mod tests {
             for &r in &[0u32, 4, 16, 24, 32] {
                 let s =
                     spec_f16_flags(Spec::new(), &[("IN_F16", in_f16), ("GRAD_F16", grad_f16)]).u32("R", r);
-                let src = portable_wgsl(&FDR_SUMMARY_BWD, s);
-                assert!(!src.contains("workgroupBarrier"), "unexpected barrier:\n{src}");
-                assert_eq!(src.contains("enable f16"), in_f16 || grad_f16);
+                assert_clean_portable_wgsl(&FDR_SUMMARY_BWD, s, in_f16 || grad_f16, &["workgroupBarrier"]);
             }
         }
         for &vec4 in &[false, true] {
@@ -491,9 +490,12 @@ mod tests {
                     Spec::new().bool("VEC4", vec4),
                     &[("H_F16", h_f16), ("G_F16", g_f16), ("B_F16", b_f16)],
                 );
-                let fwd = portable_wgsl(&FDR_FILM_SILU_FWD, s);
-                assert!(!fwd.contains("workgroupBarrier"), "unexpected barrier in fwd:\n{fwd}");
-                assert_eq!(fwd.contains("enable f16"), h_f16 || g_f16 || b_f16);
+                assert_clean_portable_wgsl(
+                    &FDR_FILM_SILU_FWD,
+                    s,
+                    h_f16 || g_f16 || b_f16,
+                    &["workgroupBarrier"],
+                );
 
                 for &(need_dh, need_param, sg) in
                     &[(true, false, false), (true, true, false), (true, true, true), (false, true, false)]
@@ -506,8 +508,10 @@ mod tests {
                     .bool("NEED_PARAM", need_param)
                     .subgroups(sg);
                     let bwd = render(&FDR_FILM_SILU_BWD_DX_PART, &sb);
-                    assert_eq!(bwd.contains("subgroup"), sg, "subgroup mismatch in dx_part:\n{bwd}");
-                    assert_eq!(bwd.contains("workgroupBarrier"), need_param);
+                    assert_eq!(
+                        (bwd.contains("subgroup"), bwd.contains("workgroupBarrier")),
+                        (sg, need_param)
+                    );
                 }
             }
         }
@@ -522,8 +526,7 @@ mod tests {
                 .bool("NEED_DB", need_db)
                 .subgroups(sg);
             let red = render(&FDR_FILM_SILU_BWD_REDUCE, &sr);
-            assert_eq!(red.contains("subgroup"), sg, "subgroup mismatch in reduce:\n{red}");
-            assert_eq!(red.contains("enable f16"), g_f16 || b_f16);
+            assert_eq!((red.contains("subgroup"), red.contains("enable f16")), (sg, g_f16 || b_f16));
         }
     }
 
@@ -534,14 +537,14 @@ mod tests {
             return;
         }
         let mut rng = Rng::seed(3301);
-        let alloc = |n| ctx.alloc(DType::F32.bytes(n)).unwrap();
+        let alloc = |n| alloc_f32(&ctx, n);
 
         // 1. fdr_summary_bwd across R in {4, 16, 24, 36}
         for &(b, rm, h, w) in &[(2usize, 16usize, 4usize, 5usize), (1, 4, 2, 3), (1, 24, 2, 2), (1, 36, 2, 2)]
         {
             let hw = h * w;
-            let logits: Vec<f32> = (0..b * 4 * rm * hw).map(|_| rng.uniform(-5.0, 5.0)).collect();
-            let grad_out: Vec<f32> = (0..b * 8 * hw).map(|_| rng.uniform(-2.0, 2.0)).collect();
+            let (logits, grad_out) =
+                (unif_vec(&mut rng, b * 4 * rm * hw, -5.0, 5.0), unif_vec(&mut rng, b * 8 * hw, -2.0, 2.0));
             let (lb, gb, dxb) = (upload_pod(&ctx, &logits), upload_pod(&ctx, &grad_out), alloc(logits.len()));
             fdr_summary_bwd(&ctx, lb.raw(), gb.raw(), dxb.raw(), [b, rm, h, w], DType::F32, DType::F32)
                 .unwrap();
@@ -607,9 +610,12 @@ mod tests {
             let _reset = sg_guard(force_no_sg);
             for &(b, c, hh, ww) in &[(2usize, 8usize, 4usize, 4usize), (2, 5, 3, 5)] {
                 let (hw, total, dims) = (hh * ww, b * c * hh * ww, [b, c, hh, ww]);
-                let mut rv = |n, lo, hi| (0..n).map(|_| rng.uniform(lo, hi)).collect::<Vec<f32>>();
-                let (hv, gv, bv, dyv) =
-                    (rv(total, -3.0, 3.0), rv(c, -2.0, 2.0), rv(c, -1.0, 1.0), rv(total, -1.5, 1.5));
+                let (hv, gv, bv, dyv) = (
+                    unif_vec(&mut rng, total, -3.0, 3.0),
+                    unif_vec(&mut rng, c, -2.0, 2.0),
+                    unif_vec(&mut rng, c, -1.0, 1.0),
+                    unif_vec(&mut rng, total, -1.5, 1.5),
+                );
                 let [hb, gb, bb, dyb] = [&hv, &gv, &bv, &dyv].map(|v| upload_pod(&ctx, v));
                 let (yb, dhb, dgb, dbb) = (alloc(total), alloc(total), alloc(c), alloc(c));
                 fdr_film_silu_fwd(&ctx, hb.raw(), gb.raw(), bb.raw(), yb.raw(), dims, [DType::F32; 3])

@@ -20,7 +20,7 @@ use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::{
     WGSL_MAIN_64, check_dtypes, check_storage_slots, emit_binds, prod, push_uz, scalar_io, spec_f16_flags,
-    typed_io, use_subgroups, wg256_entry, wgsl_tree256_sum,
+    typed_io, use_subgroups, wg256_entry, wgsl_sh_decls, wgsl_tree256_sum,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -108,6 +108,37 @@ fn load_sum(ctx: bool) -> &'static str {
     if ctx { "ld_a(PRE[p]) + ld_a(CTX[p])" } else { "ld_a(PRE[p])" }
 }
 
+fn emit_stencil_3x3(
+    s: &mut String,
+    ind: &str,
+    arr: &str,
+    row_expr: impl Fn(usize) -> String,
+    tap_stmt: impl Fn(usize, usize) -> String,
+) {
+    for ky in 0..3 {
+        let _ = writeln!(s, "{ind}{{ let r = {};", row_expr(ky));
+        for j in 0..6 {
+            let _ = writeln!(s, "{ind}  let x{j} = {arr}[r + {j}u];");
+        }
+        for kx in 0..3 {
+            let _ = writeln!(s, "{ind}  {}", tap_stmt(ky, kx));
+        }
+        let _ = writeln!(s, "{ind}}}");
+    }
+}
+
+fn emit_vec4_or_scalar_store(s: &mut String, ind: &str, vec4: bool, buf: &str, st_fn: &str, val: &str) {
+    if vec4 {
+        let _ = writeln!(s, "{ind}{buf}[out / 4u] = {st_fn}({val});");
+    } else {
+        let _ = writeln!(s, "{ind}{buf}[out] = {st_fn}({val}.x);");
+        for (j, comp) in ["y", "z", "w"].iter().enumerate() {
+            let j = j + 1;
+            let _ = writeln!(s, "{ind}if (ox + {j} < w) {{ {buf}[out + {j}u] = {st_fn}({val}.{comp}); }}");
+        }
+    }
+}
+
 fn gen_fwd(spec: &Spec) -> String {
     let (f16, vec4, ctx) = (act_f16(spec), spec.get_bool("VEC4"), spec.get_bool("HAS_CTX"));
     let side = TILE + 2;
@@ -132,33 +163,23 @@ fn gen_fwd(spec: &Spec) -> String {
     s.push_str("  if (!valid || oy >= h || ox >= w) { return; }\n");
     s.push_str(LOAD_WEIGHTS);
     s.push_str("  var q = vec4<f32>(k2.y);\n");
-    for ky in 0..3 {
-        let _ = writeln!(s, "  {{ let r = (tid.y + {ky}u) * {side}u + tid.x * 4u;");
-        for j in 0..6 {
-            let _ = writeln!(s, "    let x{j} = hs[r + {j}u];");
-        }
-        for kx in 0..3 {
-            let _ = writeln!(
-                s,
-                "    q = fma(vec4<f32>(x{kx}, x{}, x{}, x{}), vec4<f32>(w{}), q);",
+    emit_stencil_3x3(
+        &mut s,
+        "  ",
+        "hs",
+        |ky| format!("(tid.y + {ky}u) * {side}u + tid.x * 4u"),
+        |ky, kx| {
+            format!(
+                "q = fma(vec4<f32>(x{kx}, x{}, x{}, x{}), vec4<f32>(w{}), q);",
                 kx + 1,
                 kx + 2,
                 kx + 3,
                 ky * 3 + kx
-            );
-        }
-        s.push_str("  }\n");
-    }
+            )
+        },
+    );
     s.push_str("  let y = silu4(q * k2.z + k2.w); let out = base + u32(oy * w + ox);\n");
-    if vec4 {
-        s.push_str("  H[out / 4u] = st_h(y);\n");
-    } else {
-        s.push_str("  H[out] = st_h(y.x);\n");
-        for (j, comp) in ["y", "z", "w"].iter().enumerate() {
-            let j = j + 1;
-            let _ = writeln!(s, "  if (ox + {j} < w) {{ H[out + {j}u] = st_h(y.{comp}); }}");
-        }
-    }
+    emit_vec4_or_scalar_store(&mut s, "  ", vec4, "H", "st_h", "y");
     s.push_str("}\n");
     s
 }
@@ -180,9 +201,7 @@ fn gen_bwd(spec: &Spec) -> String {
         TILE * TILE,
         ds * ds,
     );
-    for r in 0..3 {
-        let _ = writeln!(s, "var<workgroup> red{r}: array<vec4<f32>, {red}>;");
-    }
+    s.push_str(&wgsl_sh_decls(&["red0", "red1", "red2"], "vec4<f32>", red));
     s.push_str(&tile_head(sg));
     // 1. silu(z) over the 2-pixel halo, silu'(z) over the tile.
     s.push_str(&halo_loop(
@@ -217,60 +236,48 @@ fn gen_bwd(spec: &Spec) -> String {
     ));
     // 3. Transposed depthwise times silu'(z), and the nine weight sums.
     s.push_str("  if (valid && oy < h && ox < w) {\n    var dz = vec4<f32>(0.0);\n");
-    for ky in 0..3 {
-        let _ = writeln!(s, "    {{ let r = (tid.y + {}u) * {ds}u + tid.x * 4u;", 2 - ky);
-        for j in 0..6 {
-            let _ = writeln!(s, "      let x{j} = dq[r + {j}u];");
-        }
-        for kx in 0..3 {
+    emit_stencil_3x3(
+        &mut s,
+        "    ",
+        "dq",
+        |ky| format!("(tid.y + {}u) * {ds}u + tid.x * 4u", 2 - ky),
+        |ky, kx| {
             let o = 2 - kx;
-            let _ = writeln!(
-                s,
-                "      dz = fma(vec4<f32>(x{o}, x{}, x{}, x{}), vec4<f32>(w{}), dz);",
+            format!(
+                "dz = fma(vec4<f32>(x{o}, x{}, x{}, x{}), vec4<f32>(w{}), dz);",
                 o + 1,
                 o + 2,
                 o + 3,
                 ky * 3 + kx
-            );
-        }
-        s.push_str("    }\n");
-    }
+            )
+        },
+    );
     let _ = writeln!(
         s,
         "    let q0 = (tid.y + 1u) * {ds}u + tid.x * 4u + 1u; let gv = vec4<f32>(dq[q0], dq[q0 + 1u], dq[q0 + 2u], dq[q0 + 3u]);"
     );
-    for ky in 0..3 {
-        let _ = writeln!(s, "    {{ let r = (tid.y + {}u) * {hs}u + tid.x * 4u + 1u;", ky + 1);
-        for j in 0..6 {
-            let _ = writeln!(s, "      let x{j} = hs[r + {j}u];");
-        }
-        for kx in 0..3 {
+    emit_stencil_3x3(
+        &mut s,
+        "    ",
+        "hs",
+        |ky| format!("(tid.y + {}u) * {hs}u + tid.x * 4u + 1u", ky + 1),
+        |ky, kx| {
             let k = ky * 3 + kx;
-            let _ = writeln!(
-                s,
-                "      acc{}.{} += dot(gv, vec4<f32>(x{kx}, x{}, x{}, x{}));",
+            format!(
+                "acc{}.{} += dot(gv, vec4<f32>(x{kx}, x{}, x{}, x{}));",
                 k / 4,
                 ["x", "y", "z", "w"][k % 4],
                 kx + 1,
                 kx + 2,
                 kx + 3
-            );
-        }
-        s.push_str("    }\n");
-    }
+            )
+        },
+    );
     let _ = writeln!(
         s,
         "    let d0 = tid.y * {TILE}u + tid.x * 4u; dz *= vec4<f32>(ds[d0], ds[d0 + 1u], ds[d0 + 2u], ds[d0 + 3u]); let out = base + u32(oy * w + ox);"
     );
-    if vec4 {
-        s.push_str("    DZ[out / 4u] = st_d(dz);\n");
-    } else {
-        s.push_str("    DZ[out] = st_d(dz.x);\n");
-        for (j, comp) in ["y", "z", "w"].iter().enumerate() {
-            let j = j + 1;
-            let _ = writeln!(s, "    if (ox + {j} < w) {{ DZ[out + {j}u] = st_d(dz.{comp}); }}");
-        }
-    }
+    emit_vec4_or_scalar_store(&mut s, "    ", vec4, "DZ", "st_d", "dz");
     s.push_str("  }\n");
     // 4. Sum the tile's 12 partials.
     if sg {
@@ -298,9 +305,7 @@ fn gen_reduce(spec: &Spec) -> String {
         &[("PART", "vec4<f32>"), ("PACK", "vec4<f32>")],
         &[("DW", "f32"), ("DB", "f32"), ("DG", "f32"), ("DS", "f32")],
     );
-    for r in 0..3 {
-        let _ = writeln!(s, "var<workgroup> red{r}: array<vec4<f32>, {n}>;");
-    }
+    s.push_str(&wgsl_sh_decls(&["red0", "red1", "red2"], "vec4<f32>", n));
     s.push_str(
         "fn dwfilm_reduce(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
          \x20 let c = wid.y * nwg.x + wid.x; let n = pu(1u); let valid = c < pu(0u);\n\
@@ -499,9 +504,11 @@ pub fn fdr_dwfilm_bwd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{assert_close_slice, assert_no_const_nonfinite};
-    use crate::pipeline::portable_wgsl;
-    use crate::tests::{ctx, f16_round, raw_buf, read_dtype, read_pod, sg_guard, upload_dtype, upload_pod};
+    use crate::kernels::{assert_clean_portable_wgsl, assert_close_slice};
+    use crate::tests::{
+        alloc_dt, alloc_f32, ctx, f16_dtypes, f16_round, raw_buf, read_dtype, read_pod, sg_guard, unif_vec,
+        upload_dtype, upload_pod,
+    };
     use folo_core::rng::Rng;
 
     #[test]
@@ -510,18 +517,16 @@ mod tests {
             let spec =
                 || spec_f16_flags(Spec::new().bool("VEC4", vec4).bool("HAS_CTX", cls), &[("ACT_F16", f16)]);
             for def in [&FDR_DWFILM_FWD, &FDR_DWFILM_BWD] {
-                let wgsl = portable_wgsl(def, spec());
-                assert_eq!(wgsl.contains("enable f16"), f16);
-                assert!(!wgsl.contains("subgroup") && !wgsl.contains("atomic"), "{wgsl}");
-                assert_no_const_nonfinite(&wgsl, "fdr_dwfilm");
+                assert_clean_portable_wgsl(def, spec(), f16, &[]);
             }
         }
-        for wgsl in [
-            portable_wgsl(&FDR_DWFILM_PACK, spec_f16_flags(Spec::new(), &[("P_F16", false)])),
-            portable_wgsl(&FDR_DWFILM_REDUCE, Spec::new()),
-        ] {
-            assert!(!wgsl.contains("subgroup") && !wgsl.contains("atomic"), "{wgsl}");
-        }
+        assert_clean_portable_wgsl(
+            &FDR_DWFILM_PACK,
+            spec_f16_flags(Spec::new(), &[("P_F16", false)]),
+            false,
+            &[],
+        );
+        assert_clean_portable_wgsl(&FDR_DWFILM_REDUCE, Spec::new(), false, &[]);
     }
 
     struct Case {
@@ -580,8 +585,8 @@ mod tests {
     }
 
     fn case(dims @ [b, c, h, w]: [usize; 4], cls: bool, f16: bool, rng: &mut Rng) -> Case {
-        let mut vals = |n: usize, a: f32| -> Vec<f32> {
-            let v: Vec<f32> = (0..n).map(|_| rng.uniform(-a, a)).collect();
+        let mut vals = |n: usize, a: f32| {
+            let v = unif_vec(rng, n, -a, a);
             if f16 { f16_round(&v) } else { v }
         };
         let n = b * c * h * w;
@@ -597,20 +602,17 @@ mod tests {
         }
     }
 
-    type Run = (Vec<f32>, Vec<f32>, Vec<Vec<f32>>);
-
-    fn run(ctx: &GpuContext, k: &Case, dt: DType) -> Run {
+    fn run(ctx: &GpuContext, k: &Case, dt: DType) -> (Vec<f32>, Vec<f32>, Vec<Vec<f32>>) {
         let [b, c, h, w] = k.dims;
         let n = b * c * h * w;
         let up = |v: &[f32]| upload_dtype(ctx, v, dt);
-        let (pre, dy) = (up(&k.pre), up(&k.dy));
-        let cls = k.cls.as_ref().map(|v| up(v));
+        let (pre, dy, cls) = (up(&k.pre), up(&k.dy), k.cls.as_ref().map(|v| up(v)));
         let params = [&k.weight, &k.bias, &k.gamma, &k.shift].map(|v| upload_pod(ctx, v));
-        let pack = ctx.alloc(DType::F32.bytes(c * DWFILM_PACK_STRIDE)).unwrap();
+        let pack = alloc_f32(ctx, c * DWFILM_PACK_STRIDE);
         fdr_dwfilm_pack(ctx, params.each_ref().map(|p| p.raw()), pack.raw(), c, DType::F32).unwrap();
-        let (y, dz) = (ctx.alloc(dt.bytes(n)).unwrap(), ctx.alloc(dt.bytes(n)).unwrap());
+        let (y, dz) = (alloc_dt(ctx, n, dt), alloc_dt(ctx, n, dt));
         let lens = [c * 9, c, c, c];
-        let grads = lens.map(|n| ctx.alloc(DType::F32.bytes(n)).unwrap());
+        let grads = lens.map(|n| alloc_f32(ctx, n));
         let cls = cls.as_ref().map(|t| t.raw());
         fdr_dwfilm_fwd(ctx, pre.raw(), cls, pack.raw(), y.raw(), k.dims, dt).unwrap();
         let g = grads.each_ref().map(|p| p.raw());
@@ -624,7 +626,6 @@ mod tests {
     fn dwfilm_matches_cpu_across_tiles_dtypes_and_portable_path() {
         let Some(ctx) = ctx() else { return };
         let mut rng = Rng::seed(2901);
-        let dtypes: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
         for (i, dims) in [
             [2, 3, 33, 20],
             [1, 5, 16, 16],
@@ -637,7 +638,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            for &dt in dtypes {
+            for &dt in f16_dtypes(&ctx) {
                 let k = case(dims, i % 2 == 0, dt == DType::F16, &mut rng);
                 let (y, dz, grads) = cpu_ref(&k);
                 let tol = if dt == DType::F32 { 3e-5 } else { 4e-3 };

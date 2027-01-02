@@ -273,14 +273,15 @@ pub fn sparse_geo_bias_bwd_params(
     check_dtypes(ctx, &[w1_dt, b1_dt, w2_dt, grad_dt], OP)?;
     let d = check_geo_common(ctx, boxes, w1, b1, w2, [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
     check_aligned_storage_fit(ctx, grad_out, d.out_elems, grad_dt, "sparse_geo_bias_bwd_params grad_out")?;
-    if let Some(buf) = d_w1 {
-        check_aligned_storage_fit(ctx, buf, d.w1_elems, w1_dt, "sparse_geo_bias_bwd_params d_w1")?;
-    }
-    if let Some(buf) = d_b1 {
-        check_aligned_storage_fit(ctx, buf, d.b1_elems, b1_dt, "sparse_geo_bias_bwd_params d_b1")?;
-    }
-    if let Some(buf) = d_w2 {
-        check_aligned_storage_fit(ctx, buf, d.w2_elems, w2_dt, "sparse_geo_bias_bwd_params d_w2")?;
+    let outs = [
+        (d_w1, d.w1_elems, w1_dt, "sparse_geo_bias_bwd_params d_w1"),
+        (d_b1, d.b1_elems, b1_dt, "sparse_geo_bias_bwd_params d_b1"),
+        (d_w2, d.w2_elems, w2_dt, "sparse_geo_bias_bwd_params d_w2"),
+    ];
+    for &(opt, elems, dt, name) in &outs {
+        if let Some(buf) = opt {
+            check_aligned_storage_fit(ctx, buf, elems, dt, name)?;
+        }
     }
     check_no_rw_alias_opt(
         &[Some(boxes), Some(w1), Some(b1), Some(w2), Some(grad_out)],
@@ -291,14 +292,10 @@ pub fn sparse_geo_bias_bwd_params(
         return Ok(());
     }
     if d.out_elems == 0 {
-        if let Some(buf) = d_w1 {
-            ctx.clear(buf, w1_dt.bytes(d.w1_elems));
-        }
-        if let Some(buf) = d_b1 {
-            ctx.clear(buf, b1_dt.bytes(d.b1_elems));
-        }
-        if let Some(buf) = d_w2 {
-            ctx.clear(buf, w2_dt.bytes(d.w2_elems));
+        for &(opt, elems, dt, _) in &outs {
+            if let Some(buf) = opt {
+                ctx.clear(buf, dt.bytes(elems));
+            }
         }
         return Ok(());
     }
@@ -346,17 +343,14 @@ pub fn sparse_geo_bias_bwd_params(
     );
     let red_k = ctx.kernel(&SPARSE_GEO_BIAS_BWD_PARAMS_REDUCE, red_spec)?;
     let red_p = push_uz(Params::new(), &[total_params, splits, h_geo])?;
-    let scratch_w1 = d_w1.is_none().then(|| ctx.alloc(4)).transpose()?;
-    let scratch_b1 = d_b1.is_none().then(|| ctx.alloc(4)).transpose()?;
-    let scratch_w2 = d_w2.is_none().then(|| ctx.alloc(4)).transpose()?;
+    let [s0, s1, s2] = [d_w1, d_b1, d_w2].map(|o| o.is_none().then(|| ctx.alloc(4)).transpose());
+    let (s0, s1, s2) = (s0?, s1?, s2?);
+    fn pick<'a>(o: Option<&'a wgpu::Buffer>, s: &'a Option<crate::GpuBuffer>) -> &'a wgpu::Buffer {
+        o.unwrap_or_else(|| s.as_ref().expect("scratch").raw())
+    }
     ctx.dispatch(
         &red_k,
-        &[
-            part.raw(),
-            d_w1.unwrap_or_else(|| scratch_w1.as_ref().expect("scratch_w1").raw()),
-            d_b1.unwrap_or_else(|| scratch_b1.as_ref().expect("scratch_b1").raw()),
-            d_w2.unwrap_or_else(|| scratch_w2.as_ref().expect("scratch_w2").raw()),
-        ],
+        &[part.raw(), pick(d_w1, &s0), pick(d_b1, &s1), pick(d_w2, &s2)],
         &red_p,
         ctx.grid_1d(total_params as u64 * 64, 64)?,
     )

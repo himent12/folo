@@ -15,7 +15,7 @@ use super::super::{
     check_replay, check_unscaled_grads, dev_unif, f32_bits, f32s, gpu_finite_diff_sampled, gpu_vec, leaf,
     maybe_leaf, op_names, private_dev_with_buffers, to_dev, trace_ops, zeros_on,
 };
-use super::{box_loss_ref, cls_loss_ref, make_synth_cdn, pack_on_gpu};
+use super::{base_box_cfg, base_cls_cfg, box_loss_ref, cls_loss_ref, make_synth_cdn, pack_on_gpu};
 
 /// CIoU aspect penalty `v` and its detached weight `alpha` for one decoded box, in `f64`.
 fn aspect_terms(pd: &[f32], gt: &[f32], iou: f64) -> (f64, f64) {
@@ -162,34 +162,17 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         let gt_g = gpu_vec(gt_v, [n, 4], dev, DType::F32);
         let pd_w = dev_unif([n, 4], -0.2, 0.2, dev, DType::F32, &mut rng);
         let inputs = [&bb_g, &db_g, &di_g, &anc_g, &gt_g];
-        let cfg = CdnBoxLossConfig {
-            reg_max,
-            dfl_margin: 1,
-            img_h: 320.0,
-            img_w: 320.0,
-            box_scale: 1.0,
-            iou_scale: 1.0,
-            need_boxes_grad: false,
-        };
+        let cfg = base_box_cfg(reg_max, 1, 320.0, 1.0, 1.0);
         fd_box_loss_frozen(inputs, cfg, None, "cdn box ciou+l1+iou fd");
         // `box_scale == 0` leaves only `sparse_cdn_decode_bwd` behind the `d_box` gradient.
         let iter = CdnBoxLossConfig { box_scale: 0.0, need_boxes_grad: true, ..cfg };
         fd_box_loss_frozen(inputs, iter, Some(&pd_w), "cdn iterative decode fd");
 
         // (b) Cls loss FD across ALL 4 modes (BCE, MAL 1.5, VFL, QFL 1.5).
-        let cb_g = to_dev(&s.cls_base, dev, DType::F32).detach();
-        let oh_g = to_dev(&s.pos_onehot, dev, DType::F32).detach();
-        let pw_g = to_dev(&s.pos_weight, dev, DType::F32).detach();
-        let am_g = to_dev(&s.active_mask, dev, DType::F32).detach();
-        let iou_g = to_dev(&s.iou_det, dev, DType::F32).detach();
-        let base_c = CdnClsLossConfig {
-            cls_loss: ClsLossKind::Bce,
-            mal_gamma: 0.0,
-            vfl_alpha: 0.75,
-            vfl_gamma: 2.0,
-            qfl_beta: 2.0,
-            cls_scale: 1.0,
-        };
+        let [cb_g, oh_g, pw_g, am_g, iou_g] =
+            [&s.cls_base, &s.pos_onehot, &s.pos_weight, &s.active_mask, &s.iou_det]
+                .map(|t| to_dev(t, dev, DType::F32).detach());
+        let base_c = base_cls_cfg(1.0);
         for (tag, cfg_c) in [
             ("cdn_cls bce fd", base_c),
             ("cdn_cls mal fd", CdnClsLossConfig { mal_gamma: 1.5, ..base_c }),
@@ -218,23 +201,8 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         let s = make_synth_cdn(2, 13, 8, 5, &mut rng);
         let (packed, bb_g, anc_g, gt_g, cb_g, oh_g, pw_g, am_g) = pack_on_gpu(&s, dev);
         let iou_g = to_dev(&s.iou_det, dev, DType::F32).detach();
-        let cfg_b = CdnBoxLossConfig {
-            reg_max: 8,
-            dfl_margin: 1,
-            img_h: 320.0,
-            img_w: 320.0,
-            box_scale: 0.8,
-            iou_scale: 0.4,
-            need_boxes_grad: false,
-        };
-        let cfg_c = CdnClsLossConfig {
-            cls_loss: ClsLossKind::Vfl,
-            mal_gamma: 0.0,
-            vfl_alpha: 0.75,
-            vfl_gamma: 2.0,
-            qfl_beta: 2.0,
-            cls_scale: 0.5,
-        };
+        let cfg_b = base_box_cfg(8, 1, 320.0, 0.8, 0.4);
+        let cfg_c = CdnClsLossConfig { cls_loss: ClsLossKind::Vfl, ..base_cls_cfg(0.5) };
 
         // Reference gradients.
         let db_r = s.d_box.detach().requires_grad_();
@@ -445,23 +413,8 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
     {
         let s = make_synth_cdn(4, 50, 16, 80, &mut rng);
         let (_, bb_g, anc_g, gt_g, cb_g, oh_g, pw_g, am_g) = pack_on_gpu(&s, dev);
-        let cfg_b = CdnBoxLossConfig {
-            reg_max: 16,
-            dfl_margin: 1,
-            img_h: 640.0,
-            img_w: 640.0,
-            box_scale: 0.25,
-            iou_scale: 0.1,
-            need_boxes_grad: true,
-        };
-        let cfg_c = CdnClsLossConfig {
-            cls_loss: ClsLossKind::Qfl,
-            mal_gamma: 0.0,
-            vfl_alpha: 0.75,
-            vfl_gamma: 2.0,
-            qfl_beta: 1.5,
-            cls_scale: 0.1,
-        };
+        let cfg_b = CdnBoxLossConfig { need_boxes_grad: true, ..base_box_cfg(16, 1, 640.0, 0.25, 0.1) };
+        let cfg_c = CdnClsLossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 1.5, ..base_cls_cfg(0.1) };
         let pd_w = dev_unif([200, 4], -0.1, 0.1, dev, DType::F32, &mut rng);
         assert_deterministic(16, "cdn_loss multi-WG determinism", || {
             let [db_g, di_g, dc_g] = [&s.d_box, &s.d_iou, &s.d_cls].map(|t| leaf(t, dev, DType::F32));
@@ -487,23 +440,8 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         let db_s = leaf(&s_sm.d_box, dev, DType::F32);
         let di_s = leaf(&s_sm.d_iou, dev, DType::F32);
         let dc_s = leaf(&s_sm.d_cls, dev, DType::F32);
-        let cfg_b = CdnBoxLossConfig {
-            reg_max: 16,
-            dfl_margin: 1,
-            img_h: 640.0,
-            img_w: 640.0,
-            box_scale: 0.5,
-            iou_scale: 0.25,
-            need_boxes_grad: false,
-        };
-        let cfg_c = CdnClsLossConfig {
-            cls_loss: ClsLossKind::Bce,
-            mal_gamma: 1.5,
-            vfl_alpha: 0.75,
-            vfl_gamma: 2.0,
-            qfl_beta: 2.0,
-            cls_scale: 0.25,
-        };
+        let cfg_b = base_box_cfg(16, 1, 640.0, 0.5, 0.25);
+        let cfg_c = CdnClsLossConfig { mal_gamma: 1.5, ..base_cls_cfg(0.25) };
         let one = gpu_vec(vec![1.0], &[] as &[usize], dev, DType::F32);
         let ob_s = assert_ops(&ctx, &["sparse_cdn_box_fwd"], "cdn box 1-wg fwd", || {
             try_sparse_cdn_box_loss(&bb_s, &db_s, Some(&di_s), &anc_s, &gt_s, cfg_b).unwrap().unwrap()

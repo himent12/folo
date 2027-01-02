@@ -211,11 +211,10 @@ pub fn bilinear_pts_bwd_coords(
     check_aligned_storage_fit(ctx, px, coord_elems, DType::F32, "bilinear_pts_bwd_coords px")?;
     check_aligned_storage_fit(ctx, py, coord_elems, DType::F32, "bilinear_pts_bwd_coords py")?;
     check_aligned_storage_fit(ctx, grad_out, out_elems, grad_dtype, "bilinear_pts_bwd_coords grad_out")?;
-    if let Some(buf) = d_px {
-        check_aligned_storage_fit(ctx, buf, coord_elems, DType::F32, "bilinear_pts_bwd_coords d_px")?;
-    }
-    if let Some(buf) = d_py {
-        check_aligned_storage_fit(ctx, buf, coord_elems, DType::F32, "bilinear_pts_bwd_coords d_py")?;
+    for (opt, name) in [(d_px, "bilinear_pts_bwd_coords d_px"), (d_py, "bilinear_pts_bwd_coords d_py")] {
+        if let Some(buf) = opt {
+            check_aligned_storage_fit(ctx, buf, coord_elems, DType::F32, name)?;
+        }
     }
     check_no_rw_alias_opt(&[Some(feat), Some(px), Some(py), Some(grad_out)], &[d_px, d_py], OP)?;
     if (!need_px && !need_py) || coord_elems == 0 {
@@ -223,10 +222,7 @@ pub fn bilinear_pts_bwd_coords(
     }
     if c == 0 || hw == 0 {
         let bytes = DType::F32.bytes(coord_elems);
-        if let Some(buf) = d_px {
-            ctx.clear(buf, bytes);
-        }
-        if let Some(buf) = d_py {
+        for buf in [d_px, d_py].into_iter().flatten() {
             ctx.clear(buf, bytes);
         }
         return Ok(());
