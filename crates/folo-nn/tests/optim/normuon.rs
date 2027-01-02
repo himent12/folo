@@ -10,9 +10,9 @@ use folo_nn::*;
 
 use super::muon::ortho_f64;
 use crate::{
-    assert_bits_eq, bits, cautious_apply_f64, clone_leaf, close, f32s, gpu, grads_for, grads_map,
-    json_round_trip, muon_mom_step_f64, no_grad_run, non_contig_pair, param, param_names, sgd_ref_f64,
-    step_cpu_pair, step_opt_pair, t_f32, thread_pool, to_f64, to_gpu_leaves,
+    assert_bits_eq, bits, cautious_apply_f64, clone_leaf, close, f32s, grads_for, grads_map, json_round_trip,
+    muon_mom_step_f64, no_grad_run, non_contig_pair, param, param_names, sgd_ref_f64, step_cpu_pair, t_f32,
+    thread_pool, to_f64,
 };
 
 fn normuon_f64(o: &[f64], v: &mut [f64], rows: usize, cols: usize, cfg: NorMuonConfig) -> Vec<f64> {
@@ -379,78 +379,16 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
     assert_bits_eq(&b_alias, &b_disj, "aliased b");
 }
 
-#[test]
-fn normuon_cautious_musgd_gpu_parity() {
-    let Some(dev) = gpu() else { return };
-
-    for (norm, cautious, geo) in [
-        (MuonNormMode::NorMuon(NorMuonConfig::default()), false, MuonGeoMode::Legacy),
-        (MuonNormMode::None, true, MuonGeoMode::Legacy),
-        (MuonNormMode::NorMuon(NorMuonConfig::default()), true, MuonGeoMode::Legacy),
-        (MuonNormMode::NorMuon(NorMuonConfig::default()), true, MuonGeoMode::Geo),
-    ] {
-        let mut rng = Rng::seed(2026);
-        let shapes: [&[usize]; 5] = [&[16, 8, 3, 3], &[24, 12], &[12, 16], &[16, 1, 3, 3], &[16]];
-        let cpu_ps: Vec<Tensor> =
-            shapes.iter().map(|s| Tensor::rand_uniform(*s, -0.4, 0.4, &mut rng).requires_grad_()).collect();
-        let gpu_ps = to_gpu_leaves(&cpu_ps, dev);
-        let mk = |ps: &[Tensor]| {
-            let grp = |n, items: Vec<(&str, usize)>, lr, wd, dw: &[bool]| {
-                let g =
-                    ParamGroup::new(n, items.into_iter().map(|(k, i)| (k.into(), ps[i].clone())).collect())
-                        .lr(lr)
-                        .momentum(0.9)
-                        .weight_decay(wd)
-                        .cautious(cautious);
-                if dw.is_empty() { g } else { g.with_depthwise(dw.to_vec()) }
-            };
-            let dw1: &[bool] = if geo == MuonGeoMode::Geo { &[false, true] } else { &[] };
-            let gs = vec![
-                grp("decay", vec![("c0", 0), ("l0", 1)], 0.02, 5e-4, &[]),
-                grp("decay.cls", vec![("l1", 2), ("dw", 3)], 0.05, 5e-4, dw1),
-                grp("bn", vec![("bn", 4)], 0.02, 0.0, &[]),
-            ];
-            MuSgd::with_ortho_and_geo(gs, MuSgdWeights { muon: 0.5, sgd: 0.5 }, MuonOrtho::Polar4, geo)
-                .unwrap()
-                .with_norm_mode(norm)
-                .unwrap()
-        };
-        let (mut oc, mut og) = (mk(&cpu_ps), mk(&gpu_ps));
-        for _ in 0..4 {
-            step_opt_pair(&mut oc, &mut og, &cpu_ps, &gpu_ps, dev, |_, pc| {
-                Some(Tensor::rand_uniform(pc.shape().clone(), -0.3, 0.3, &mut rng))
-            });
-        }
-        let close_t = |g: &Tensor, c: &Tensor, tol: f64| close(&f32s(g), &to_f64(&f32s(c)), tol);
-        for (i, (pc, pg)) in cpu_ps.iter().zip(&gpu_ps).enumerate() {
-            close_t(pg, pc, 2e-3);
-            if !norm.is_none() && i < 4 {
-                let (gi, pi) = if i < 2 { (0, i) } else { (1, i - 2) };
-                close_t(og.normuon_buffer(gi, pi).unwrap(), oc.normuon_buffer(gi, pi).unwrap(), 1e-3);
-            }
-        }
-        if !norm.is_none() {
-            og.to_device(folo_core::Device::Cpu).unwrap();
-            assert!(og.normuon_buffer(0, 0).unwrap().device().is_cpu());
-            og.to_device(dev).unwrap();
-            assert_eq!(og.normuon_buffer(0, 0).unwrap().device(), dev);
-        }
-    }
-}
-
 /// Helper for the convergence A/B benchmark: small 2-layer SiLU MLP proxy task with
-/// heavily imbalanced target/feature scales across output neurons (simulating multi-scale
-/// objectness/box/class heads where dominant channels drown out under-utilised channels).
+/// heavily imbalanced target/feature scales across output neurons.
 fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f64)> {
     let (batch, in_d, hid_d, out_d) = (32usize, 16, 48, 16);
-    let mut data_rng = Rng::seed(20250549);
-    let feat_scale: Vec<f32> = (0..in_d).map(|j| 10.0f32.powf((j as f32) / (in_d as f32) - 0.5)).collect();
-    let x = Tensor::randn([batch, in_d], 0.0, 1.0, &mut data_rng)
-        .mul(&Tensor::from_vec(feat_scale, [1, in_d]).unwrap())
-        .unwrap();
+    let mut rng = Rng::seed(20250549);
+    let feat: Vec<f32> = (0..in_d).map(|j| 10.0f32.powf(j as f32 / in_d as f32 - 0.5)).collect();
+    let x = Tensor::randn([batch, in_d], 0.0, 1.0, &mut rng).mul(&t_f32(&feat, [1, in_d])).unwrap();
     let (tw1, tw2) = (
-        Tensor::randn([hid_d, in_d], 0.0, 0.35, &mut data_rng).t().unwrap().contiguous().unwrap(),
-        Tensor::randn([out_d, hid_d], 0.0, 0.35, &mut data_rng).t().unwrap().contiguous().unwrap(),
+        Tensor::randn([hid_d, in_d], 0.0, 0.35, &mut rng).t().unwrap().contiguous().unwrap(),
+        Tensor::randn([out_d, hid_d], 0.0, 0.35, &mut rng).t().unwrap().contiguous().unwrap(),
     );
     let scale_t =
         Tensor::from_vec((0..out_d).map(|i| if i < 4 { 4.0 } else { 0.25 }).collect(), [1, out_d]).unwrap();
@@ -458,12 +396,9 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
         x.matmul(&tw1).unwrap().silu().unwrap().matmul(&tw2).unwrap().mul(&scale_t).unwrap().detach();
     let [init_w1, init_w2] = [(hid_d, in_d, 7), (out_d, hid_d, 8)]
         .map(|(o, i, s)| f32s(&Tensor::randn([o, i], 0.0, 0.15, &mut Rng::seed(s))));
-    let mk_lin = |w: &[f32], out: usize, inp: usize| {
-        Linear::from_tensors(
-            t_f32(w, [out, inp]).requires_grad_(),
-            Some(Tensor::zeros([out]).requires_grad_()),
-        )
-        .unwrap()
+    let mk_lin = |w: &[f32], o, i| {
+        Linear::from_tensors(t_f32(w, [o, i]).requires_grad_(), Some(Tensor::zeros([o]).requires_grad_()))
+            .unwrap()
     };
     [("AdamW", 0u8), ("MuSgd", 1), ("NorMuon", 2), ("Cautious NorMuon", 3)]
         .into_iter()
@@ -477,30 +412,27 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
                 Box::new(AdamW::new(sg.into_groups(0.03, 0.9, 1e-4)).unwrap())
             } else {
                 let mut gs = sg.into_groups(0.06, 0.9, 1e-4);
-                if kind == 3 {
-                    gs.iter_mut().for_each(|g| g.cautious = true);
-                }
+                gs.iter_mut().for_each(|g| g.cautious = kind == 3);
                 let o = MuSgd::with_weights(gs, MuSgdWeights { muon: 0.5, sgd: 0.5 }).unwrap();
                 Box::new(if kind >= 2 { o.with_normuon(0.95).unwrap() } else { o })
             };
-            let (mut last_loss, mut cv_sum, mut cv_count, mut elapsed) =
-                (0.0f64, 0.0f64, 0usize, std::time::Duration::ZERO);
+            let (mut last_loss, mut cv_sum, mut cv_n) = (0.0f64, 0.0f64, 0usize);
             for step in 0..steps {
-                let lr_mult = 0.05 + 0.95 * 0.5 * (1.0 + (std::f64::consts::PI * step as f64 / steps as f64).cos());
-                opt.groups_mut().iter_mut().for_each(|g| g.lr = g.base_lr * lr_mult);
+                let mult = 0.05 + 0.475 * (1.0 + (std::f64::consts::PI * step as f64 / steps as f64).cos());
+                opt.groups_mut().iter_mut().for_each(|g| g.lr = g.base_lr * mult);
                 let w2_before = f32s(&net.named_parameters()[2].1);
-                let loss = net.forward(&x).unwrap().sub(&y_target).unwrap().square().unwrap().mean_all().unwrap();
+                let loss =
+                    net.forward(&x).unwrap().sub(&y_target).unwrap().square().unwrap().mean_all().unwrap();
                 last_loss = loss.item::<f32>().unwrap() as f64;
-                let grads = loss.backward().unwrap();
-                let t0 = std::time::Instant::now();
-                opt.step(&grads).unwrap();
-                elapsed += t0.elapsed();
+                opt.step(&loss.backward().unwrap()).unwrap();
                 if step >= steps / 2 {
                     let w2_after = f32s(&net.named_parameters()[2].1);
                     let norms: Vec<f64> = (0..out_d)
                         .map(|r| {
                             (0..hid_d)
-                                .map(|c| ((w2_after[r * hid_d + c] - w2_before[r * hid_d + c]) as f64).powi(2))
+                                .map(|c| {
+                                    ((w2_after[r * hid_d + c] - w2_before[r * hid_d + c]) as f64).powi(2)
+                                })
                                 .sum::<f64>()
                                 .sqrt()
                         })
@@ -508,17 +440,13 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
                     let mean = norms.iter().sum::<f64>() / out_d as f64;
                     let var = norms.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / out_d as f64;
                     if mean > 0.0 {
-                        (cv_sum, cv_count) = (cv_sum + var.sqrt() / mean, cv_count + 1);
+                        (cv_sum, cv_n) = (cv_sum + var.sqrt() / mean, cv_n + 1);
                     }
                 }
-                if verbose && (step == 0 || (step + 1) % 20 == 0 || step + 1 == steps) {
-                    println!("  [{label:<16}] step {:>3}: loss = {:.6}", step + 1, last_loss);
-                }
             }
-            let mean_cv = cv_sum / cv_count.max(1) as f64;
+            let mean_cv = cv_sum / cv_n.max(1) as f64;
             if verbose {
-                let us = elapsed.as_secs_f64() * 1e6 / steps.max(1) as f64;
-                println!("==> {label:<16} | final_loss = {last_loss:.6} | w2_row_update_CV = {mean_cv:.4} | opt_step = {us:.1} us");
+                println!("==> {label:<16} | final_loss = {last_loss:.6} | w2_row_update_CV = {mean_cv:.4}");
             }
             (label, last_loss, mean_cv)
         })

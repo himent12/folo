@@ -92,40 +92,33 @@ fn strict_properness_oracle_beats_mode_average_collapse_and_copy_last() {
     assert!(oracle.crps_centroid < copy_last.crps_centroid - 0.1);
     assert!(oracle.min_fde_k < copy_last.min_fde_k - 0.1);
     assert!(oracle.oracle_k_map50 > copy_last.oracle_k_map50 + 0.1);
-}
 
-#[test]
-fn copy_last_brier_preserves_fingerprint_bits() {
-    let cfg = OmniMultimodalBenchConfig {
+    // Exact Brier fingerprint bits for copy-last and thread-count determinism.
+    let brier_cfg = OmniMultimodalBenchConfig {
         scenarios: vec![AmbiguousScenario::OccludedEmergence { p_left: 0.65 }],
         num_prefixes: 1,
         num_futures: 1,
         ..Default::default()
     };
-    let report = evaluate_omni_multimodal(&cfg, &mut CopyLastMultimodalEntry::new()).unwrap();
-    let expected = 1.0_f64 + 0.65_f64.powi(2) + 0.35_f64.powi(2);
-    assert_eq!(report.mode_prob_brier.to_bits(), expected.to_bits());
-}
-
-#[test]
-fn multimodal_benchmark_is_deterministic_across_rayon_thread_counts() {
-    let cfg = OmniMultimodalBenchConfig {
+    let brier_rep = evaluate_omni_multimodal(&brier_cfg, &mut CopyLastMultimodalEntry::new()).unwrap();
+    assert_eq!(
+        brier_rep.mode_prob_brier.to_bits(),
+        (1.0_f64 + 0.65_f64.powi(2) + 0.35_f64.powi(2)).to_bits()
+    );
+    let det_cfg = OmniMultimodalBenchConfig {
         num_prefixes: 4,
         realizations_per_prefix: 12,
         num_futures: 6,
         seed: 2026,
         ..OmniMultimodalBenchConfig::default()
     };
-
     let r1 = assert_thread_deterministic(&[2, 4], &|| {
-        evaluate_omni_multimodal(&cfg, &mut OracleMultimodalEntry::new()).unwrap()
+        evaluate_omni_multimodal(&det_cfg, &mut OracleMultimodalEntry::new()).unwrap()
     });
-    assert_eq!(r1.fingerprint.len(), 32);
-
     let m1 = assert_thread_deterministic(&[3], &|| {
-        evaluate_omni_multimodal(&cfg, &mut ModeAverageBaselineEntry::new()).unwrap()
+        evaluate_omni_multimodal(&det_cfg, &mut ModeAverageBaselineEntry::new()).unwrap()
     });
-    assert_ne!(r1.fingerprint, m1.fingerprint);
+    assert!(r1.fingerprint.len() == 32 && r1.fingerprint != m1.fingerprint);
 }
 
 #[test]

@@ -221,17 +221,14 @@ fn cpu_directions_do_not_depend_on_companions_or_threads() {
             }
         }
     }
-}
 
-/// The CPU does not compute in `F16`: such a matrix is refused in a list as it is alone, whether or not another one
-/// shares its column count.
-#[test]
-fn an_f16_matrix_is_refused_on_the_cpu() {
-    let randn = |s: [usize; 2]| Tensor::randn(s, 0.0, 0.3, &mut Rng::seed(43));
-    let half = randn([64, 64]).to_dtype(DType::F16).unwrap();
+    // CPU does not compute in F16: refused alone and in a batch regardless of companion shapes.
+    let half = Tensor::randn([64, 64], 0.0, 0.3, &mut rng).to_dtype(DType::F16).unwrap();
     for ortho in [MuonOrtho::Ns5, MuonOrtho::Polar4, MuonOrtho::Polar3Cs9] {
         assert!(orthogonalize_with(&half, ortho).is_err());
-        for companion in [randn([32, 64]), randn([5, 9])] {
+        for companion in
+            [Tensor::randn([32, 64], 0.0, 0.3, &mut rng), Tensor::randn([5, 9], 0.0, 0.3, &mut rng)]
+        {
             assert!(orthogonalize_many_with(&[companion, half.clone()], ortho).is_err());
         }
     }

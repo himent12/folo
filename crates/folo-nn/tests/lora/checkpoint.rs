@@ -7,7 +7,6 @@ use folo_test_support::TestDir;
 
 use super::*;
 
-/// The adapters under the prefix of their namespace.
 struct State(LoraAdapters);
 impl Module for State {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
@@ -30,9 +29,9 @@ impl Run {
         let net = Net::new(seed, 4);
         freeze_all_but_head(&net);
         let cfg = LoraConfig::new(2).alpha(4.0);
-        let lora =
-            LoraAdapters::attach(&net, &cfg, &|p| !p.starts_with("head"), &mut Rng::seed(seed)).unwrap();
-        let lora = State(lora);
+        let lora = State(
+            LoraAdapters::attach(&net, &cfg, &|p| !p.starts_with("head"), &mut Rng::seed(seed)).unwrap(),
+        );
         let mut decay = lora.named_parameters();
         decay.push(("head.weight".into(), net.head.weight.clone()));
         let bias = vec![("head.bias".into(), net.head.bias.clone().unwrap())];
@@ -65,9 +64,12 @@ impl Run {
 
     fn contents(&self) -> Result<FileContents> {
         let rng = RngState { seed: 1, streams: [("data".to_string(), self.data.clone())].into() };
-        let task = TaskKind::Other("tiny".into());
-        let config = serde_json::json!({ "family": "tiny", "spec": 1 });
-        let meta = CustomMetadata::new(task, FileKind::Weights, "tiny", config)?;
+        let meta = CustomMetadata::new(
+            TaskKind::Other("tiny".into()),
+            FileKind::Weights,
+            "tiny",
+            serde_json::json!({ "family": "tiny", "spec": 1 }),
+        )?;
         let parts = CheckpointParts {
             model: &self.net,
             ema: Some(&self.ema),
@@ -96,16 +98,23 @@ fn write(dir: &TestDir, name: &str, c: &FileContents) -> Result<FoloFile> {
 }
 
 #[test]
-fn a_resumed_run_continues_bit_for_bit() {
+fn lora_checkpoint_resume_merged_load_and_guards() {
     let dir = TestDir::new("lora-resume");
     for adamw in [false, true] {
         let mut a = Run::new(1, adamw);
         a.step(3);
         let file = write(&dir, &format!("{adamw}.folo"), &a.contents().unwrap()).unwrap();
-        assert_eq!(file.names(Namespace::Lora).len(), 3 * 4);
+        assert_eq!(file.names(Namespace::Lora).len(), 12);
+
+        if !adamw {
+            let net = Net::new(5, 4);
+            file.load(&net, &LoadOptions::strict(Purpose::Training)).unwrap();
+            let x = randn(&[2, 3, 6, 6], &mut Rng::seed(3));
+            net.eval();
+            assert_bits_eq(&net.forward(&x).unwrap(), &a.net.forward(&x).unwrap(), "merged load");
+        }
         a.step(3);
 
-        // Another seed, so everything must come from the file, also the frozen weights and their copies.
         let mut b = Run::new(77, adamw);
         let r = file.resume(&b.net, b.opt.as_mut(), Some(&mut b.ema)).unwrap();
         file.restore_lora(&b.lora).unwrap();
@@ -115,40 +124,14 @@ fn a_resumed_run_continues_bit_for_bit() {
             assert_eq!(*x, y, "{} (AdamW {adamw})", y.0);
         }
     }
-}
 
-#[test]
-fn a_checkpoint_loads_as_the_merged_model() {
-    let dir = TestDir::new("lora-merged");
-    let mut run = Run::new(1, false);
-    run.step(3);
-    let file = write(&dir, "c.folo", &run.contents().unwrap()).unwrap();
-    let net = Net::new(5, 4);
-    file.load(&net, &LoadOptions::strict(Purpose::Training)).unwrap();
-    let x = randn(&[2, 3, 6, 6], &mut Rng::seed(3));
-    net.eval();
-    assert_bits_eq(
-        &net.forward(&x).unwrap(),
-        &run.net.forward(&x).unwrap(),
-        "strictly loaded, already merged",
-    );
-}
-
-#[test]
-fn only_frozen_and_adapted_parameters_may_be_ungrouped() {
+    // Ungrouped trainable parameter & damaged LoRA checkpoint state.
     let run = Run::new(1, false);
-    run.contents().unwrap();
+    let good = run.contents().unwrap();
     let gate = run.net.named_parameters().into_iter().find(|(n, _)| n == "neck.gate.proj.bias").unwrap().1;
     gate.set_requires_grad(true);
     let e = run.contents().unwrap_err().to_string();
     assert!(e.contains("ungrouped") && e.contains("neck.gate.proj.bias"), "{e}");
-}
-
-#[test]
-fn damaged_lora_state_is_an_error() {
-    let dir = TestDir::new("lora-damaged");
-    let run = Run::new(1, false);
-    let good = run.contents().unwrap();
 
     let mut c = good.clone();
     c.1.push(("lora.extra.lora_a".into(), Tensor::zeros([2, 2])));
@@ -158,7 +141,7 @@ fn damaged_lora_state_is_an_error() {
     c.0.insert("folo.kind".into(), "weights".into());
     assert_err_contains(write(&dir, "b.folo", &c), "lora.");
 
-    let mut c = good.clone();
+    let mut c = good;
     c.1.retain(|(n, _)| !n.ends_with("stem.conv.base"));
     assert_err_contains(
         write(&dir, "c.folo", &c).unwrap().restore_lora(&run.lora),

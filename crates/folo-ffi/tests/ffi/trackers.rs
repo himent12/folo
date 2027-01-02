@@ -122,6 +122,39 @@ fn pixels_let_trackers_follow_a_moving_camera_in_every_format() {
         let trk = new_kind(kind, opts);
         assert_eq!(dets.iter().map(|d| update(&trk, d, None)).collect::<Vec<_>>(), blind);
     }
+
+    // Appearance ReID sees the same colors in every pixel format (a red and a blue object trading places).
+    let picture = |red: i64, blue: i64| {
+        let mut img = Image::new(SIZE.0, SIZE.1, [90; 3]);
+        for (x, color) in [(red, [220, 20, 30]), (blue, [30, 20, 220])] {
+            img.fill_rect(x, 60, x + 24, 100, color);
+        }
+        img
+    };
+    let a_frames = [(100, 116), (116, 100), (100, 116)].map(|(a, b)| picture(a, b));
+    let a_dets = [100.0, 116.0].map(|x| det(x, 60.0));
+    let a_opts = cr#"{"with_reid":true,"proximity_iou":0.1,"gmc":"none"}"#;
+    let a_cfg =
+        BotSortConfig { with_reid: true, proximity_iou: 0.1, gmc: GmcMethod::None, ..Default::default() };
+    let follow = |fs: &[Image; 3]| {
+        let mut trk = MultiObjectTracker::new(TrackerConfig::BotSort(a_cfg.clone())).unwrap();
+        let ctx = |img| FrameContext::new().with_image(img).unwrap();
+        fs.each_ref().map(|img| trk.update_with(&a_dets, &ctx(img)).unwrap())
+    };
+    let want = follow(&a_frames);
+    let mut mixed_up = a_frames.clone();
+    folo_data::augment::swap_red_blue(&mut mixed_up[1]);
+    assert_ne!(follow(&mixed_up), want);
+    for formats in [
+        [FoloPixelFormat::Rgb24, FoloPixelFormat::Bgr24, FoloPixelFormat::Rgba32],
+        [FoloPixelFormat::Bgra32, FoloPixelFormat::Rgb24, FoloPixelFormat::Bgr24],
+    ] {
+        let trk = new_kind(FoloTrackerKind::BotSort, a_opts);
+        for ((img, format), want) in a_frames.iter().zip(formats).zip(&want) {
+            let (_pixels, view) = caller_frame(img, format, 0);
+            assert_eq!(&update(&trk, &a_dets, Some(&view)), want, "{format:?}");
+        }
+    }
 }
 
 fn rust_kind(kind: FoloTrackerKind) -> TrackerKind {
@@ -168,6 +201,47 @@ fn sources_tell_detections_with_equal_scores_apart() {
             }
         }
     }
+
+    // Kinds, options, and invalid frames are checked without mutating tracker state.
+    let mut out: *mut FoloTracker = ptr::dangling_mut();
+    for kind in [-1, 3, i32::MAX] {
+        let status = unsafe { folo_tracker_new_kind(kind, ptr::null(), &mut out) };
+        assert_eq!((status, out.is_null()), (FoloStatus::InvalidConfig.code(), true));
+        assert!(last_err().0.unwrap().contains("tracker kind"));
+    }
+    assert_eq!(
+        unsafe {
+            folo_tracker_new_kind(FoloTrackerKind::OcSort.code(), cr#"{"with_reid":true}"#.as_ptr(), &mut out)
+        },
+        FoloStatus::InvalidConfig.code()
+    );
+    assert_eq!(
+        unsafe { folo_tracker_new_kind(0, ptr::null(), ptr::null_mut()) },
+        FoloStatus::NullPointer.code()
+    );
+    let mut list: *mut FoloTrackList = ptr::null_mut();
+    for kind in [FoloTrackerKind::ByteTrack, FoloTrackerKind::BotSort, FoloTrackerKind::OcSort] {
+        let trk = new_kind(kind, c"{}");
+        let first = update(&trk, &[det(10.0, 10.0)], Some(&view));
+        assert_eq!(first.len(), 1);
+        let one = FoloDetection::from(&det(10.0, 10.0));
+        for (frame, dets, n, want) in [
+            (FoloImageView { channels: 5, ..view }, ptr::from_ref(&one), 1, FoloStatus::InvalidImage),
+            (FoloImageView { data_len: 7, ..view }, ptr::from_ref(&one), 1, FoloStatus::InvalidImage),
+            (FoloImageView { stride_bytes: 1, ..view }, ptr::from_ref(&one), 1, FoloStatus::InvalidImage),
+            (FoloImageView { data: ptr::null(), ..view }, ptr::from_ref(&one), 1, FoloStatus::NullPointer),
+            (view, ptr::null(), 1, FoloStatus::NullPointer),
+        ] {
+            let status = unsafe { folo_tracker_update_pixels(trk.as_mut_ptr(), dets, n, &frame, &mut list) };
+            assert_eq!((status, list.is_null()), (want.code(), true), "{kind:?} {frame:?}");
+        }
+        let next = update(&trk, &[det(10.0, 10.0)], Some(&view));
+        assert_eq!((next[0].track_id, next[0].age), (first[0].track_id, first[0].age + 1));
+    }
+    assert_eq!(
+        unsafe { folo_tracker_update_pixels(ptr::null_mut(), ptr::null(), 0, &view, &mut list) },
+        FoloStatus::InvalidHandle.code()
+    );
 }
 
 /// The JSON of an update without pixels.
@@ -235,85 +309,5 @@ fn skipped_frames_count_as_in_the_engine() {
         }
     }
     let status = unsafe { folo_tracker_skip_frames(ptr::null_mut(), 1) };
-    assert_eq!(status, FoloStatus::InvalidHandle.code());
-}
-
-#[test]
-fn appearance_sees_the_same_colors_in_every_format() {
-    // A red and a blue object that trade places.
-    let picture = |red: i64, blue: i64| {
-        let mut img = Image::new(SIZE.0, SIZE.1, [90; 3]);
-        for (x, color) in [(red, [220, 20, 30]), (blue, [30, 20, 220])] {
-            img.fill_rect(x, 60, x + 24, 100, color);
-        }
-        img
-    };
-    let frames = [(100, 116), (116, 100), (100, 116)].map(|(a, b)| picture(a, b));
-    let dets = [100.0, 116.0].map(|x| det(x, 60.0));
-    let opts = cr#"{"with_reid":true,"proximity_iou":0.1,"gmc":"none"}"#;
-    let cfg =
-        BotSortConfig { with_reid: true, proximity_iou: 0.1, gmc: GmcMethod::None, ..Default::default() };
-    let follow = |frames: &[Image; 3]| {
-        let mut trk = MultiObjectTracker::new(TrackerConfig::BotSort(cfg.clone())).unwrap();
-        let context = |img| FrameContext::new().with_image(img).unwrap();
-        frames.each_ref().map(|img| trk.update_with(&dets, &context(img)).unwrap())
-    };
-    let want = follow(&frames);
-    // Otherwise the comparison below would pass on frames whose red and blue were mixed up.
-    let mut mixed_up = frames.clone();
-    folo_data::augment::swap_red_blue(&mut mixed_up[1]);
-    assert_ne!(follow(&mixed_up), want);
-
-    for formats in [
-        [FoloPixelFormat::Rgb24, FoloPixelFormat::Bgr24, FoloPixelFormat::Rgba32],
-        [FoloPixelFormat::Bgra32, FoloPixelFormat::Rgb24, FoloPixelFormat::Bgr24],
-    ] {
-        let trk = new_kind(FoloTrackerKind::BotSort, opts);
-        for ((img, format), want) in frames.iter().zip(formats).zip(&want) {
-            let (_pixels, view) = caller_frame(img, format, 0);
-            assert_eq!(&update(&trk, &dets, Some(&view)), want, "{format:?}");
-        }
-    }
-}
-
-#[test]
-fn kinds_options_and_frames_are_checked_and_errors_change_nothing() {
-    let mut out: *mut FoloTracker = ptr::dangling_mut();
-    for kind in [-1, 3, i32::MAX] {
-        let status = unsafe { folo_tracker_new_kind(kind, ptr::null(), &mut out) };
-        assert_eq!((status, out.is_null()), (FoloStatus::InvalidConfig.code(), true));
-        assert!(last_err().0.unwrap().contains("tracker kind"));
-    }
-    let opts = cr#"{"with_reid":true}"#;
-    let status = unsafe { folo_tracker_new_kind(FoloTrackerKind::OcSort.code(), opts.as_ptr(), &mut out) };
-    assert_eq!(status, FoloStatus::InvalidConfig.code());
-    assert_eq!(
-        unsafe { folo_tracker_new_kind(0, ptr::null(), ptr::null_mut()) },
-        FoloStatus::NullPointer.code()
-    );
-
-    let img = wall(0);
-    let (_pixels, good) = caller_frame(&img, FoloPixelFormat::Bgr24, 0);
-    let mut list: *mut FoloTrackList = ptr::null_mut();
-    for kind in [FoloTrackerKind::ByteTrack, FoloTrackerKind::BotSort, FoloTrackerKind::OcSort] {
-        let trk = new_kind(kind, c"{}");
-        let first = update(&trk, &[det(10.0, 10.0)], Some(&good));
-        assert_eq!(first.len(), 1);
-        let one = FoloDetection::from(&det(10.0, 10.0));
-        for (frame, dets, n, want) in [
-            (FoloImageView { channels: 5, ..good }, ptr::from_ref(&one), 1, FoloStatus::InvalidImage),
-            (FoloImageView { data_len: 7, ..good }, ptr::from_ref(&one), 1, FoloStatus::InvalidImage),
-            (FoloImageView { stride_bytes: 1, ..good }, ptr::from_ref(&one), 1, FoloStatus::InvalidImage),
-            (FoloImageView { data: ptr::null(), ..good }, ptr::from_ref(&one), 1, FoloStatus::NullPointer),
-            (good, ptr::null(), 1, FoloStatus::NullPointer),
-        ] {
-            let status = unsafe { folo_tracker_update_pixels(trk.as_mut_ptr(), dets, n, &frame, &mut list) };
-            assert_eq!((status, list.is_null()), (want.code(), true), "{kind:?} {frame:?}");
-        }
-        // The next frame is the second one.
-        let next = update(&trk, &[det(10.0, 10.0)], Some(&good));
-        assert_eq!((next[0].track_id, next[0].age), (first[0].track_id, first[0].age + 1));
-    }
-    let status = unsafe { folo_tracker_update_pixels(ptr::null_mut(), ptr::null(), 0, &good, &mut list) };
     assert_eq!(status, FoloStatus::InvalidHandle.code());
 }

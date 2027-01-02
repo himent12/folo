@@ -57,20 +57,18 @@ fn id_perturbing_oracle(scramble_ids: bool) -> WrapOmni {
 fn detector_tracker_beats_stateless_on_alternating_occlusion_and_omni_beats_tracker_on_nonlinear_and_acs() {
     assert_eq!(OMNI_BENCH_ENGINE_VERSION, 1);
 
-    // 1. Sustained occlusion stress generator is deterministic and burst-structured (3 occluded, 2 visible).
+    // 1. Sustained occlusion stress generator is deterministic and keeps the same targets occluded across a 3-frame burst.
     let mut env = create_env("arena", EnvConfig { resolution: [64, 64], ..EnvConfig::default() }).unwrap();
     let (frame, boxes) = (env.reset(42).frame, env.render_boxes());
-    assert_eq!(
-        OmniStressCondition::parse("sustained_occlusion").unwrap(),
-        OmniStressCondition::SustainedOcclusion
-    );
-    assert_eq!(
-        OmniStressCondition::parse("sustained-occlusion").unwrap(),
-        OmniStressCondition::SustainedOcclusion
-    );
-    let s1 = apply_stress(&frame, &boxes, OmniStressCondition::SustainedOcclusion, 3, 1, 99).unwrap();
-    assert_eq!(s1, apply_stress(&frame, &boxes, OmniStressCondition::SustainedOcclusion, 3, 1, 99).unwrap());
-    assert_ne!(s1.data, frame.data);
+    assert!(boxes.len() >= 2, "arena should render multiple entities");
+    for s in ["sustained_occlusion", "sustained-occlusion"] {
+        assert_eq!(OmniStressCondition::parse(s).unwrap(), OmniStressCondition::SustainedOcclusion);
+    }
+    let at =
+        |t| apply_stress(&frame, &boxes, OmniStressCondition::SustainedOcclusion, 3, t, 99).unwrap().data;
+    let f1 = at(1);
+    assert_eq!((at(0), at(4)), (frame.data.clone(), frame.data.clone()));
+    assert!(f1 != frame.data && f1 == at(1) && f1 == at(2) && f1 == at(3));
 
     // 2. OracleDetectorTrackerEntry beats StatelessOracleVisionEntry on alternating occlusion.
     let cfg_arena = h2h_config("arena");
@@ -193,21 +191,4 @@ fn native_identity_scoring_penalizes_swapped_ids_and_omits_box_only_entries() {
         (cmp_box_only.delta.idf1, cmp_box_only.delta.id_switches, cmp_box_only.delta.post_occlusion_reid),
         (None, None, None)
     );
-}
-
-#[test]
-fn sustained_occlusion_keeps_same_target_boxes_occluded_across_three_frame_burst() {
-    let mut env = create_env("arena", EnvConfig { resolution: [64, 64], ..EnvConfig::default() }).unwrap();
-    let (frame, boxes) = (env.reset(77).frame, env.render_boxes());
-    assert!(boxes.len() >= 2, "arena should render multiple entities");
-
-    let at =
-        |t| apply_stress(&frame, &boxes, OmniStressCondition::SustainedOcclusion, 3, t, 123).unwrap().data;
-    assert_eq!(at(0), frame.data, "t=0 must be clean");
-    assert_eq!(at(4), frame.data, "t=4 must be clean");
-
-    let f1 = at(1);
-    assert_ne!(f1, frame.data, "t=1 must be occluded");
-    assert_eq!(f1, at(2), "burst frame t=2 must occlude the exact same target set as t=1");
-    assert_eq!(f1, at(3), "burst frame t=3 must occlude the exact same target set as t=1");
 }

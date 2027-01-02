@@ -93,10 +93,6 @@ fn step_d0(rt: &WorldRuntime, act: u32) -> WorldStepOutput {
     step_d(rt, act, WorldStepOptions::default())
 }
 
-fn step_c(rt: &WorldRuntime, act: &[f32], opts: WorldStepOptions) -> WorldStepOutput {
-    block_on(rt.step_continuous(act, opts)).unwrap()
-}
-
 fn plan_rt(rt: &WorldRuntime, opts: WorldPlanOptions) -> WorldPlanResult {
     block_on(rt.plan(opts)).unwrap()
 }
@@ -252,7 +248,7 @@ fn cpu_discrete_and_continuous_rollouts_match_native_engine() {
     );
     for action in [[0.5f32, 0.8], [-0.4, 0.3]] {
         let (got, want, ref_env) = (
-            step_c(&crt, &action, WorldStepOptions::default()),
+            block_on(crt.step_continuous(&action, WorldStepOptions::default())).unwrap(),
             ncont.step(&Action::Continuous(action.to_vec())).unwrap(),
             shadow.step(&Action::Continuous(action.to_vec())),
         );
@@ -265,6 +261,33 @@ fn cpu_discrete_and_continuous_rollouts_match_native_engine() {
                 Some(ref_env.done.is_done())
             )
         );
+    }
+
+    // F16 precision fallback on CPU + GPU f32/f16 rollout parity.
+    let mk = |b, p, steps| {
+        load_world(
+            discrete_world_bytes(),
+            from_json(&format!(
+                r#"{{"backend":"{b}","precision":"{p}","solver":"euler","denoiseSteps":{steps},"seed":11}}"#
+            )),
+        )
+    };
+    let cpu = mk("cpu", "f16", 2);
+    assert_eq!((cpu.info().backend, cpu.info().precision), (Backend::Cpu, WorldPrecision::F32));
+    assert!(cpu.info().precision_fallback.as_deref().is_some_and(|w| w.contains("GPU")));
+    if has_gpu() {
+        let gpu = mk("webgpu", "f32", 2);
+        assert_eq!(cpu.reset_env("arena", 42).unwrap(), gpu.reset_env("arena", 42).unwrap());
+        for act in [1u32, 3, 2] {
+            let (sc, sg) = (step_d0(&cpu, act), step_d0(&gpu, act));
+            assert_rgba_close(&sg.rgba, &sc.rgba, 2, "gpu rollout");
+            assert_opt_f32_close(sg.reward, sc.reward, 5e-3, "gpu reward");
+            assert_eq!(sg.done, sc.done);
+        }
+        let gpu_f16 = mk("webgpu", "f16", 1);
+        let _ = gpu_f16.reset_env("arena", 42).unwrap();
+        let sf = step_d0(&gpu_f16, 1);
+        assert!(sf.rgba.len() == 32 * 32 * 4 && sf.reward.is_some_and(f32::is_finite));
     }
 }
 
@@ -585,35 +608,4 @@ fn cpu_and_gpu_mpc_planner_match_native_world_planner() {
         plan_step_rt(&grt, from_json(r#"{"strategy":"beam","horizon":2,"beamWidth":2}"#)).step.step,
         1
     );
-}
-
-#[test]
-fn gpu_rollout_parity_with_cpu_and_f16_precision_option() {
-    let bytes = discrete_world_bytes();
-    let mk = |b, p, steps| {
-        load_world(
-            bytes.clone(),
-            from_json(&format!(
-                r#"{{"backend":"{b}","precision":"{p}","solver":"euler","denoiseSteps":{steps},"seed":11}}"#
-            )),
-        )
-    };
-    let cpu = mk("cpu", "f16", 2);
-    assert_eq!((cpu.info().backend, cpu.info().precision), (Backend::Cpu, WorldPrecision::F32));
-    assert!(cpu.info().precision_fallback.as_deref().is_some_and(|w| w.contains("GPU")));
-    if !has_gpu() {
-        return;
-    }
-    let gpu = mk("webgpu", "f32", 2);
-    assert_eq!(cpu.reset_env("arena", 42).unwrap(), gpu.reset_env("arena", 42).unwrap());
-    for act in [1u32, 3, 2] {
-        let (sc, sg) = (step_d0(&cpu, act), step_d0(&gpu, act));
-        assert_rgba_close(&sg.rgba, &sc.rgba, 2, "gpu rollout");
-        assert_opt_f32_close(sg.reward, sc.reward, 5e-3, "gpu reward");
-        assert_eq!(sg.done, sc.done);
-    }
-    let gpu_f16 = mk("webgpu", "f16", 1);
-    let _ = gpu_f16.reset_env("arena", 42).unwrap();
-    let sf = step_d0(&gpu_f16, 1);
-    assert!(sf.rgba.len() == 32 * 32 * 4 && sf.reward.is_some_and(f32::is_finite));
 }

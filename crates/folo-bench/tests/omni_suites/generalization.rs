@@ -29,9 +29,10 @@ fn oracle_and_copy_last_separation_on_default_rooms() {
         assert_ne!(v.env_spec.walls, cfg.in_domain.env_spec.walls);
     }
 
-    // 1. ProceduralOracleOmniEntry: upper bound across in-domain and all unseen venues.
-    let rep_o =
-        evaluate_omni_generalization(&cfg, &mut ProceduralOracleOmniEntry::from_config(&cfg)).unwrap();
+    // 1. ProceduralOracleOmniEntry: upper bound + thread-count determinism + JSON round-trip.
+    let rep_o = assert_thread_deterministic(&[1, 4], &|| {
+        evaluate_omni_generalization(&cfg, &mut ProceduralOracleOmniEntry::from_config(&cfg)).unwrap()
+    });
     assert_eq!(
         (rep_o.engine_version, rep_o.entry_name.as_str(), rep_o.fingerprint.len(), rep_o.unseen_venues.len()),
         (OMNI_GENERALIZATION_ENGINE_VERSION, "procedural-oracle-omni", 32, cfg.unseen_venues.len())
@@ -51,8 +52,10 @@ fn oracle_and_copy_last_separation_on_default_rooms() {
         );
     }
 
-    // 2. ProceduralCopyLastEntry: 0.0 detection & strictly lower PSNR.
-    let rep_c = evaluate_omni_generalization(&cfg, &mut ProceduralCopyLastEntry::new()).unwrap();
+    // 2. ProceduralCopyLastEntry: 0.0 detection, strictly lower PSNR, and thread-count determinism.
+    let rep_c = assert_thread_deterministic(&[4], &|| {
+        evaluate_omni_generalization(&cfg, &mut ProceduralCopyLastEntry::new()).unwrap()
+    });
     let cu = &rep_c.unseen_mean;
     assert_eq!(
         (
@@ -65,35 +68,40 @@ fn oracle_and_copy_last_separation_on_default_rooms() {
         ),
         (0.0, 0.0, 0.0, 0.0, 0.0, None)
     );
-    let copy_psnr = rep_c.unseen_mean.psnr_1.unwrap();
-    assert!(
-        copy_psnr < MAX_PSNR_DB - 5.0,
-        "copy-last PSNR ({copy_psnr}) must be strictly lower than oracle ({MAX_PSNR_DB})"
-    );
-    assert!(rep_c.unseen_mean.ssim_1 < 1.0);
-    assert_ne!(rep_o.fingerprint, rep_c.fingerprint);
-}
+    let copy_psnr = cu.psnr_1.unwrap();
+    assert!(copy_psnr < MAX_PSNR_DB - 5.0 && cu.ssim_1 < 1.0 && rep_o.fingerprint != rep_c.fingerprint);
 
-#[test]
-fn fingerprint_determinism_rayon_thread_independence_and_serde_roundtrip() {
-    let cfg = OmniGeneralizationConfig::default_rooms();
-    let o1a = assert_thread_deterministic(&[1, 4], &|| {
-        evaluate_omni_generalization(&cfg, &mut ProceduralOracleOmniEntry::from_config(&cfg)).unwrap()
-    });
-    assert_thread_deterministic(&[4], &|| {
-        evaluate_omni_generalization(&cfg, &mut ProceduralCopyLastEntry::new()).unwrap()
-    });
-
-    // Wall-clock latencies must not perturb the fingerprint.
+    // Wall-clock latencies do not perturb fingerprint; config/report round-trip JSON; venue specs alter fingerprint; low-conf tails ignored by entity_iou_f1.
     let mut slow = WrapOmni::new(ProceduralOracleOmniEntry::from_config(&cfg))
         .without_fork()
         .with_detect_ms(14.5)
         .with_step_ms(33.2);
-    assert_eq!(evaluate_omni_generalization(&cfg, &mut slow).unwrap().fingerprint, o1a.fingerprint);
-
-    // JSON round-trip of config and report.
+    assert_eq!(evaluate_omni_generalization(&cfg, &mut slow).unwrap().fingerprint, rep_o.fingerprint);
     assert_json_roundtrip(&cfg);
-    assert_json_roundtrip(&o1a);
+    assert_json_roundtrip(&rep_o);
+
+    let fp = |c: &OmniGeneralizationConfig| {
+        evaluate_omni_generalization(c, &mut ProceduralOracleOmniEntry::from_config(c)).unwrap().fingerprint
+    };
+    let (mut cfg_b, mut cfg_c) = (cfg.clone(), cfg.clone());
+    cfg_b.in_domain.env_spec.rules.step_reward += 0.25;
+    cfg_c.in_domain.env_spec.player.color = [11, 22, 33];
+    assert_ne!(rep_o.fingerprint, fp(&cfg_b), "rules.step_reward must alter fingerprint");
+    assert_ne!(rep_o.fingerprint, fp(&cfg_c), "player.color must alter fingerprint");
+
+    let mut noisy = WrapOmni::new(ProceduralOracleOmniEntry::from_config(&cfg))
+        .with_name("tail-noise-oracle")
+        .without_fork()
+        .on_rollout(|inner, action| {
+            let mut out = inner.step_rollout(action)?;
+            for k in 0..20 {
+                let x = (k % 5) as f32 * 8.0;
+                out.anticipated_detections.push(det(0, 0.05, x, 0.0, x + 4.0, 4.0));
+            }
+            Ok(out)
+        });
+    let rep_noisy = evaluate_omni_generalization(&cfg, &mut noisy).unwrap();
+    assert_eq!((rep_noisy.in_domain.entity_iou_f1, rep_noisy.unseen_mean.entity_iou_f1), (1.0, 1.0));
 }
 
 #[test]
@@ -156,35 +164,4 @@ fn lighting_camera_transforms_and_config_validation() {
     bad_cfgs!(&cfg, |bad| evaluate_omni_generalization(bad, &mut copy), assert_omni_config_err;
         |c| c.unseen_venues.clear(), |c| c.unseen_venues[0].venue_name = c.in_domain.venue_name.clone(), |c| c.episodes_per_venue = 0;
     );
-}
-
-#[test]
-fn fingerprint_tracks_full_venue_spec_and_entity_f1_ignores_low_conf_tails() {
-    let cfg_a = OmniGeneralizationConfig::default_rooms();
-    let mut cfg_b = cfg_a.clone();
-    cfg_b.in_domain.env_spec.rules.step_reward += 0.25;
-    let mut cfg_c = cfg_a.clone();
-    cfg_c.in_domain.env_spec.player.color = [11, 22, 33];
-
-    let fp = |c: &OmniGeneralizationConfig| {
-        evaluate_omni_generalization(c, &mut ProceduralOracleOmniEntry::from_config(c)).unwrap().fingerprint
-    };
-    let (fp_a, fp_b, fp_c) = (fp(&cfg_a), fp(&cfg_b), fp(&cfg_c));
-    assert_ne!(fp_a, fp_b, "rules.step_reward must alter fingerprint");
-    assert_ne!(fp_a, fp_c, "player.color must alter fingerprint");
-
-    // Low-confidence tail detections (< 0.25) emitted for mAP PR curves must not collapse entity_iou_f1.
-    let mut noisy = WrapOmni::new(ProceduralOracleOmniEntry::from_config(&cfg_a))
-        .with_name("tail-noise-oracle")
-        .without_fork()
-        .on_rollout(|inner, action| {
-            let mut out = inner.step_rollout(action)?;
-            for k in 0..20 {
-                let x = (k % 5) as f32 * 8.0;
-                out.anticipated_detections.push(det(0, 0.05, x, 0.0, x + 4.0, 4.0));
-            }
-            Ok(out)
-        });
-    let rep_noisy = evaluate_omni_generalization(&cfg_a, &mut noisy).unwrap();
-    assert_eq!((rep_noisy.in_domain.entity_iou_f1, rep_noisy.unseen_mean.entity_iou_f1), (1.0, 1.0));
 }

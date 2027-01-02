@@ -208,26 +208,10 @@ fn masks_are_those_of_native_prediction() {
         let [got, rle] = run("");
         assert_masks_match(&got, &rle, &want, &format!("{name} rect"));
     }
-}
-
-fn assert_poses_match(got: &PoseResult, want: &[PoseDetection], what: &str) {
-    assert!(want.len() > 3, "{what}: needs objects");
-    assert_eq!(got.boxes.len(), want.len(), "{what}");
-    for (g, w) in got.boxes.iter().zip(want) {
-        assert_eq!(g.detection, scored(&w.detection), "{what}");
-        let points: Vec<_> = w.keypoints.iter().map(|k| [k.x, k.y, k.score]).collect();
-        assert_eq!(g.keypoints, points, "{what}");
-    }
-}
-
-#[test]
-fn keypoints_are_those_of_native_prediction() {
-    let picture = Picture::new(90, 50);
+    // Keypoint parity across v1/v2, square and rect, with per-class conf, class filter, and agnostic NMS.
     for (bytes, shape) in [(pose_v1(), [5, 3]), (pose_v2(), [4, 2])] {
-        let model = estimator(bytes.clone(), BackendChoice::Cpu);
-        let reference = native_estimator(bytes);
+        let (model, reference) = (estimator(bytes.clone(), BackendChoice::Cpu), native_estimator(bytes));
         assert_eq!(model.info().kpt_shape, Some(shape));
-        // Every setting that decides which objects stay.
         let nms = NmsConfig {
             conf: 0.45,
             iou: 0.5,
@@ -249,10 +233,21 @@ fn keypoints_are_those_of_native_prediction() {
         if shape[1] == 2 {
             assert!(got.boxes.iter().flat_map(|b| &b.keypoints).all(|k| k[2] == 1.0));
         }
-
-        let size = InputSize::rect(IMGSZ);
-        let want = reference.predict(std::slice::from_ref(&picture.rgb), size, &nms).unwrap().remove(0);
+        let want = reference
+            .predict(std::slice::from_ref(&picture.rgb), InputSize::rect(IMGSZ), &nms)
+            .unwrap()
+            .remove(0);
         assert_poses_match(&picture.pose(&model, opts("")), &want, &format!("{shape:?} rect"));
+    }
+}
+
+fn assert_poses_match(got: &PoseResult, want: &[PoseDetection], what: &str) {
+    assert!(want.len() > 3, "{what}: needs objects");
+    assert_eq!(got.boxes.len(), want.len(), "{what}");
+    for (g, w) in got.boxes.iter().zip(want) {
+        assert_eq!(g.detection, scored(&w.detection), "{what}");
+        let points: Vec<_> = w.keypoints.iter().map(|k| [k.x, k.y, k.score]).collect();
+        assert_eq!(g.keypoints, points, "{what}");
     }
 }
 
@@ -408,7 +403,7 @@ fn json_of_options_and_results() {
 }
 
 #[test]
-fn loading_checks_the_task_and_explains_the_precision() {
+fn loading_task_checks_precision_and_header_inspection() {
     let load = |precision, imgsz| LoadOptions { precision, imgsz, ..load_options(BackendChoice::Cpu) };
     for (precision, why) in [(Precision::F16, "f16 needs WebGPU"), (Precision::Int8, "int8 is for detection")]
     {
@@ -419,39 +414,39 @@ fn loading_checks_the_task_and_explains_the_precision() {
     assert!(block_on(PoseEstimator::load(pose_v1(), load(None, Some(100)))).is_err());
 
     let cpu = || load_options(BackendChoice::Cpu);
-    let segment = |bytes| block_on(Segmenter::load(bytes, cpu())).err();
-    let pose = |bytes| block_on(PoseEstimator::load(bytes, cpu())).err();
-    let detect = |bytes| block_on(Detector::load(bytes, cpu())).err();
-    let message = |held: &str, want: &str, class: &str| {
+    macro_rules! load_err {
+        ($T:ty, $b:expr) => {
+            block_on(<$T>::load($b, cpu())).err()
+        };
+    }
+    let msg = |held: &str, want: &str, class: &str| {
         Some(format!("this .folo file holds a `{held}` model, not a `{want}` model; load it with {class}"))
     };
-    assert_eq!(segment(pose_v1()), message("pose", "segment", "FoloPoseEstimator"));
-    assert_eq!(segment(detector_only_bytes()), message("detect", "segment", "FoloDetector"));
-    assert_eq!(pose(segment_v1()), message("segment", "pose", "FoloSegmenter"));
-    assert_eq!(detect(segment_v1()), message("segment", "detect", "FoloSegmenter"));
-    assert_eq!(detect(pose_v2()), message("pose", "detect", "FoloPoseEstimator"));
-    let turned = |bytes| block_on(ObbDetector::load(bytes, cpu())).err();
-    let whole = |bytes| block_on(Classifier::load(bytes, cpu())).err();
-    assert_eq!(turned(classify::classify_v1()), message("classify", "obb", "FoloClassifier"));
-    assert_eq!(whole(obb::obb_v1()), message("obb", "classify", "FoloObbDetector"));
-    let pixels = |bytes| block_on(SemSegmenter::load(bytes, cpu())).err();
-    assert_eq!(pixels(segment_v1()), message("segment", "semseg", "FoloSegmenter"));
-    assert_eq!(segment(semseg::semseg_v1()), message("semseg", "segment", "FoloSemSeg"));
-    let far = |bytes| block_on(DepthEstimator::load(bytes, cpu())).err();
-    assert_eq!(far(semseg::semseg_v1()), message("semseg", "depth", "FoloSemSeg"));
-    assert_eq!(pixels(depth::depth_v1()), message("depth", "semseg", "FoloDepth"));
-    let cut = |bytes: Vec<u8>| bytes[..bytes.len() - 4].to_vec();
+    assert_eq!(load_err!(Segmenter, pose_v1()), msg("pose", "segment", "FoloPoseEstimator"));
+    assert_eq!(load_err!(Segmenter, detector_only_bytes()), msg("detect", "segment", "FoloDetector"));
+    assert_eq!(load_err!(PoseEstimator, segment_v1()), msg("segment", "pose", "FoloSegmenter"));
+    assert_eq!(load_err!(Detector, segment_v1()), msg("segment", "detect", "FoloSegmenter"));
+    assert_eq!(load_err!(Detector, pose_v2()), msg("pose", "detect", "FoloPoseEstimator"));
+    assert_eq!(load_err!(ObbDetector, classify::classify_v1()), msg("classify", "obb", "FoloClassifier"));
+    assert_eq!(load_err!(Classifier, obb::obb_v1()), msg("obb", "classify", "FoloObbDetector"));
+    assert_eq!(load_err!(SemSegmenter, segment_v1()), msg("segment", "semseg", "FoloSegmenter"));
+    assert_eq!(load_err!(Segmenter, semseg::semseg_v1()), msg("semseg", "segment", "FoloSemSeg"));
+    assert_eq!(load_err!(DepthEstimator, semseg::semseg_v1()), msg("semseg", "depth", "FoloSemSeg"));
+    assert_eq!(load_err!(SemSegmenter, depth::depth_v1()), msg("depth", "semseg", "FoloDepth"));
+    let cut = |b: Vec<u8>| b[..b.len() - 4].to_vec();
     for bad in [Vec::new(), vec![7; 64], cut(segment_v1())] {
         assert!(
-            segment(bad.clone()).is_some() && pose(bad.clone()).is_some() && detect(bad.clone()).is_some()
+            load_err!(Segmenter, bad.clone()).is_some()
+                && load_err!(PoseEstimator, bad.clone()).is_some()
+                && load_err!(Detector, bad.clone()).is_some()
+                && load_err!(ObbDetector, bad.clone()).is_some()
+                && load_err!(Classifier, bad.clone()).is_some()
+                && load_err!(SemSegmenter, bad.clone()).is_some()
+                && load_err!(DepthEstimator, bad).is_some()
         );
-        assert!(turned(bad.clone()).is_some() && whole(bad.clone()).is_some());
-        assert!(pixels(bad.clone()).is_some() && far(bad).is_some());
     }
-}
 
-#[test]
-fn the_header_alone_tells_the_task() {
+    // Header-only task inspection.
     for (bytes, task) in [
         (detector_only_bytes(), "detect"),
         (segment_v2(), "segment"),
@@ -462,16 +457,17 @@ fn the_header_alone_tells_the_task() {
         (depth::depth_v1(), "depth"),
     ] {
         let end = 8 + u64::from_le_bytes(*bytes.first_chunk().unwrap()) as usize;
-        assert_eq!(inspect_model_task(&bytes).as_deref(), Ok(task));
-        assert_eq!(inspect_model_task(&bytes[..end]).as_deref(), Ok(task), "without the weights");
+        assert_eq!(
+            (inspect_model_task(&bytes).as_deref(), inspect_model_task(&bytes[..end]).as_deref()),
+            (Ok(task), Ok(task))
+        );
         assert!(inspect_model_task(&bytes[..end - 1]).unwrap_err().contains("cut off"));
     }
-    let file = |header: &str| [&(header.len() as u64).to_le_bytes()[..], header.as_bytes()].concat();
+    let file = |h: &str| [&(h.len() as u64).to_le_bytes()[..], h.as_bytes()].concat();
     for (bytes, message) in [
         (vec![1, 2, 3], "not a .folo file: only 3 bytes"),
         (vec![0xff; 64], "not a .folo file, or cut off"),
         (file("{,}"), "not a .folo file: "),
-        // A safetensors file of another program.
         (file("{}"), ""),
         (file(r#"{"__metadata__":{"format":"pt"}}"#), ""),
     ] {

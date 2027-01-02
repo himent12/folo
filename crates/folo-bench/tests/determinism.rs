@@ -12,7 +12,7 @@ use folo_core::rng::Rng;
 use image::RgbImage;
 
 #[test]
-fn variants_do_not_depend_on_the_thread_count() {
+fn variants_and_scores_do_not_depend_on_the_thread_count() {
     // Above the parallel threshold (65,536 px), odd sizes so rows split unevenly.
     let mut rng = Rng::seed(1);
     let img = RgbImage::from_fn(401, 299, |x, y| {
@@ -27,10 +27,7 @@ fn variants_do_not_depend_on_the_thread_count() {
     for c in Condition::ALL {
         assert_thread_deterministic(&[2, 3, 8], &|| conditions::apply(c, 4, &img, &boxes, 99).unwrap());
     }
-}
 
-#[test]
-fn scores_do_not_depend_on_the_thread_count() {
     let mut rng = Rng::seed(2);
     let samples: Vec<Sample> = (0..150)
         .map(|_| {

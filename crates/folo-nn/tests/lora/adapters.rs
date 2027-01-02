@@ -10,13 +10,17 @@ fn attach(net: &Net, cfg: &LoraConfig) -> Result<LoraAdapters> {
     LoraAdapters::attach(net, cfg, &|p| !p.starts_with("head"), &mut Rng::seed(21))
 }
 
-fn layers(l: &LoraAdapters) -> Vec<&str> {
-    l.factors().0.iter().map(|p| p.layer.as_str()).collect()
+struct Pool;
+impl Module for Pool {}
+impl Forward for Pool {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.mean([2, 3], false)?)
+    }
 }
 
 #[test]
-fn targets_select_layers() {
-    let net = Net::new(1, 4);
+fn lora_adapters_targets_grads_and_step_parity() {
+    let (net, twin) = (Net::new(1, 4), Net::new(1, 4));
     let (stem, qkv, proj) = ("backbone.stem.conv", "backbone.attn.qkv.conv", "backbone.attn.proj.conv");
     for (target, want) in [
         (LoraTarget::AttentionQkvProj, vec![qkv, proj]),
@@ -26,30 +30,24 @@ fn targets_select_layers() {
         (patterns(&["stem", "neck.*"]), vec![stem, "neck.gate.proj"]),
     ] {
         let l = attach(&net, &LoraConfig::new(2).target(target.clone())).unwrap();
-        assert_eq!(layers(&l), want, "{target:?}");
-        assert_eq!(l.grouped_layers(), ["backbone.attn.pe.conv"]);
+        let ls: Vec<&str> = l.factors().0.iter().map(|p| p.layer.as_str()).collect();
+        assert_eq!(
+            (ls, l.grouped_layers()),
+            (want, &["backbone.attn.pe.conv".to_string()][..]),
+            "{target:?}"
+        );
     }
-    // The head is not eligible here, so naming it finds nothing.
     let e = attach(&net, &LoraConfig::new(2).target(patterns(&["head"]))).err().unwrap().to_string();
     assert!(e.contains("no layer") && e.contains("head"), "{e}");
     assert_err_contains(attach(&net, &LoraConfig::new(2).dropout(0.1)), "dropout");
-}
 
-#[test]
-fn attaching_changes_no_weight() {
-    let (net, twin) = (Net::new(1, 4), Net::new(1, 4));
-    let l = attach(&net, &LoraConfig::new(2)).unwrap();
+    // Attaching changes no weight; projected grads match finite differences.
+    freeze_all_but_head(&net);
+    let l = attach(&net, &LoraConfig::new(2).alpha(3.0)).unwrap();
     l.write_weights().unwrap();
     for (a, b) in net.named_tensors().iter().zip(twin.named_tensors()) {
         assert_bits_eq(&a.tensor, &b.tensor, &b.name);
     }
-}
-
-#[test]
-fn projected_gradients_match_finite_differences() {
-    let net = Net::new(1, 4);
-    freeze_all_but_head(&net);
-    let l = attach(&net, &LoraConfig::new(2).alpha(3.0)).unwrap();
     randomize(&l.named_factors(), &mut Rng::seed(22));
     l.write_weights().unwrap();
     let x = randn(&[2, 3, 6, 6], &mut Rng::seed(23));
@@ -69,17 +67,15 @@ fn projected_gradients_match_finite_differences() {
     for (name, t) in l.named_factors() {
         check_grad(&name, &t, grads.get(&t).expect(&name), &loss);
     }
-}
 
-/// Training through the merged weights is training the LoRA layers.
-#[test]
-fn a_step_equals_one_of_the_lora_layers() {
+    // Training through merged weights matches explicit LoRA layers.
     let cfg = LoraConfig::new(2).alpha(4.0);
     let conv = || Conv2d::new(Conv2dConfig::new(3, 5, 3).stride(2), &mut Rng::seed(31));
     let fc = || Linear::new(5, 4, true, &mut Rng::seed(32));
     let plain = Sequential::new().push_named("conv", conv()).push_named("pool", Pool).push_named("fc", fc());
-    let target = cfg.clone().target(patterns(&["*"]));
-    let adapters = LoraAdapters::attach(&plain, &target, &|_| true, &mut Rng::seed(33)).unwrap();
+    let adapters =
+        LoraAdapters::attach(&plain, &cfg.clone().target(patterns(&["*"])), &|_| true, &mut Rng::seed(33))
+            .unwrap();
     for (_, t) in plain.named_parameters().iter().filter(|(n, _)| n.ends_with("bias")) {
         t.set_requires_grad(false);
     }
@@ -88,9 +84,7 @@ fn a_step_equals_one_of_the_lora_layers() {
         .push_named("conv", LoraConv2d::new(conv(), &cfg, r).unwrap())
         .push_named("pool", Pool)
         .push_named("fc", LoraLinear::new(fc(), &cfg, r).unwrap());
-
-    let opt =
-        |p: Vec<(String, Tensor)>| Sgd::new(vec![ParamGroup::new("f", p).lr(0.05).momentum(0.9)]).unwrap();
+    let opt = |p| Sgd::new(vec![ParamGroup::new("f", p).lr(0.05).momentum(0.9)]).unwrap();
     let (mut oa, mut ob) = (opt(adapters.named_factors()), opt(layered.named_parameters()));
     let (mut aa, mut ab) =
         (GradAccumulator::new(&adapters.parameters()), GradAccumulator::new(&layered.parameters()));
@@ -112,39 +106,30 @@ fn a_step_equals_one_of_the_lora_layers() {
     }
     for ((n, a), (_, b)) in adapters.named_factors().iter().zip(layered.named_parameters()) {
         close_tol(a, &b, 1e-5, 1e-3, n);
-        assert!(f32s(a).iter().any(|v| *v != 0.0), "{n} was trained");
-    }
-}
-
-struct Pool;
-impl Module for Pool {}
-impl Forward for Pool {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(x.mean([2, 3], false)?)
+        assert!(f32s(a).iter().any(|v| *v != 0.0), "{n}");
     }
 }
 
 #[test]
-fn averaged_factors_give_the_averaged_model() {
-    let (net, avg) = (Net::new(1, 4), Net::new(1, 4));
+fn lora_adapters_ema_order_and_fixed() {
+    let (net, avg, base) = (Net::new(1, 4), Net::new(1, 4), Net::new(1, 4));
     let l = attach(&net, &LoraConfig::new(2).alpha(4.0)).unwrap();
     let mut ema = ModelEma::with_params(l.factors().snapshot().unwrap(), l.factors(), 0.5, 1e-9).unwrap();
     randomize(&l.named_factors(), &mut Rng::seed(41));
     ema.update(l.factors()).unwrap();
     l.write_weights_to(ema.module(), &avg).unwrap();
     l.write_weights().unwrap();
-
-    // `B` moved half way from zero and `A` did not move, so the averaged update is half the live one.
-    let base = Net::new(1, 4);
     for ((live, avg), base) in net.named_tensors().iter().zip(avg.named_tensors()).zip(base.named_tensors()) {
-        let half = live.tensor.add(&base.tensor).unwrap().mul_scalar(0.5).unwrap();
-        close_tol(&avg.tensor, &half, 1e-6, 1e-5, &base.name);
+        close_tol(
+            &avg.tensor,
+            &live.tensor.add(&base.tensor).unwrap().mul_scalar(0.5).unwrap(),
+            1e-6,
+            1e-5,
+            &base.name,
+        );
     }
-}
 
-/// A file lists its tensors by name, which need not be the order of the model.
-#[test]
-fn factors_in_another_order_reach_their_own_layers() {
+    // Factors in another order reach their own layers; mismatched factors change nothing.
     let model = |seed| {
         let r = &mut Rng::seed(seed);
         let mut fc = || Linear::new(4, 4, true, r);
@@ -156,9 +141,15 @@ fn factors_in_another_order_reach_their_own_layers() {
     let l = LoraAdapters::attach(&net, &cfg, &|_| true, &mut Rng::seed(3)).unwrap();
     randomize(&l.named_factors(), &mut Rng::seed(4));
     l.write_weights().unwrap();
-    let (factors, base) = (l.factors().clone(), Some(l.base_fingerprint(&net).unwrap()));
-    let file = LoraFile { config: cfg, factors, trained: Vec::new(), base, model: Default::default() };
-    file.save(dir.join("a.folo")).unwrap();
+    LoraFile {
+        config: cfg,
+        factors: l.factors().clone(),
+        trained: Vec::new(),
+        base: Some(l.base_fingerprint(&net).unwrap()),
+        model: Default::default(),
+    }
+    .save(dir.join("a.folo"))
+    .unwrap();
     let factors = LoraFile::open(dir.join("a.folo")).unwrap().factors;
     assert_eq!(factors.0.iter().map(|p| p.layer.as_str()).collect::<Vec<_>>(), ["a", "z"]);
     l.write_weights_to(&factors, &copy).unwrap();
@@ -167,8 +158,6 @@ fn factors_in_another_order_reach_their_own_layers() {
             assert_bits_eq(&got.tensor, &want.tensor, &got.name);
         }
     }
-
-    // Factors that do not fit are refused before the first weight changes.
     let before = state_bits(&copy);
     for (want, change) in [
         ("0 different layers", (|f: &mut Vec<LoraPair>| f.clear()) as fn(&mut Vec<LoraPair>)),
@@ -183,18 +172,15 @@ fn factors_in_another_order_reach_their_own_layers() {
     let other = Sequential::new().push_named("z", Linear::new(4, 4, true, &mut Rng::seed(1)));
     assert_err_contains(l.write_weights_to(&factors, &other), "no `a.weight`");
     assert_eq!(state_bits(&copy), before);
-}
 
-#[test]
-fn fixed_tensors_stay_out_of_the_average() {
+    // Fixed tensors stay out of the EMA average.
     let (live, start) = (Net::new(2, 4), Net::new(1, 4));
     let mut ema = ModelEma::with_params(Net::new(1, 4), &start, 0.5, 1e-9).unwrap();
     let fixed = |n: &str| n.starts_with("backbone.");
     ema.set_fixed(live.named_tensors().into_iter().map(|t| t.name).filter(|n| fixed(n)).collect());
     ema.update(&live).unwrap();
     assert_eq!(ema.updates(), 1);
-    let moved = |a: &Tensor, b: &Tensor| bits(a) != bits(b);
     for (t, s) in ema.module().named_tensors().iter().zip(start.named_tensors()) {
-        assert_eq!(moved(&t.tensor, &s.tensor), !fixed(&s.name), "{}", s.name);
+        assert_eq!(bits(&t.tensor) != bits(&s.tensor), !fixed(&s.name), "{}", s.name);
     }
 }

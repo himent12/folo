@@ -7,16 +7,8 @@ use folo_core::cpu::q8::{
 use folo_core::rng::Rng;
 
 fn fmadd(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        a * b + c
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        a.mul_add(b, c)
-    }
+    if cfg!(target_arch = "wasm32") { a * b + c } else { a.mul_add(b, c) }
 }
-
 fn pool(threads: usize) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
 }
@@ -51,12 +43,11 @@ fn assert_f32_bits(got: &[f32], want: &[f32], msg: &str) {
 
 /// Walk each `(tap, Option<in_pixel>)` inside a `k x k` window at `(oy, ox)`.
 fn for_win(
-    hw: (usize, usize),
-    ksp: (usize, usize, usize),
-    out: (usize, usize),
+    (h, w): (usize, usize),
+    (k, s, pad): (usize, usize, usize),
+    (oy, ox): (usize, usize),
     mut f: impl FnMut(usize, Option<usize>),
 ) {
-    let ((h, w), (k, s, pad), (oy, ox)) = (hw, ksp, out);
     for ky in 0..k {
         for kx in 0..k {
             let (iy, ix) = ((oy * s + ky) as isize - pad as isize, (ox * s + kx) as isize - pad as isize);
@@ -86,7 +77,7 @@ fn run_conv_both(
 }
 
 #[test]
-fn fast_silu_accuracy_and_extremes() {
+fn fast_silu_and_u8_stem_match_reference() {
     let (mut rng, bound, mut max_rel) =
         (Rng::seed(7001), if cfg!(target_arch = "wasm32") { 3e-7 } else { 2.5e-7 }, 0.0f64);
     for _ in 0..50_000 {
@@ -107,18 +98,17 @@ fn fast_silu_accuracy_and_extremes() {
         let want = x as f64 / (1.0 + (-(x as f64)).exp());
         assert!((silu_q8(x) as f64 - want).abs() / want.abs().max(1.0) <= bound);
     }
-    assert_eq!((silu_q8(0.0).to_bits(), silu_q8(-0.0).to_bits()), (0.0f32.to_bits(), (-0.0f32).to_bits()));
-    assert_eq!((silu_q8(f32::MAX), silu_q8(f32::INFINITY)), (f32::MAX, f32::INFINITY));
+    assert_eq!(
+        (silu_q8(0.0).to_bits(), silu_q8(-0.0).to_bits(), silu_q8(f32::MAX), silu_q8(f32::INFINITY)),
+        (0.0f32.to_bits(), (-0.0f32).to_bits(), f32::MAX, f32::INFINITY)
+    );
     assert!(
         silu_q8(f32::NEG_INFINITY).abs() < 1e-30
             && silu_q8(f32::MIN).abs() < 1e-30
             && silu_q8(-200.0).abs() < 1e-30
             && silu_q8(f32::NAN).is_nan()
     );
-}
 
-#[test]
-fn u8_stem_matches_exact_integer_and_f32_reference() {
     let mut rng = Rng::seed(7002);
     for &(n, h, w, o, k, s, p, silu) in &[
         (1, 32, 32, 16, 3, 2, 1, true),
@@ -143,8 +133,11 @@ fn u8_stem_matches_exact_integer_and_f32_reference() {
         pack_f32_to_rgb0_u8(&planar, n, h, w, &mut repacked);
         assert_eq!(repacked, rgb0);
 
-        let wt = rand_vec(&mut rng, o * 3 * taps, -0.4, 0.4);
-        let (bias, out_g) = (rand_vec(&mut rng, o, -0.5, 0.5), range_grids(o, -0.5, -0.1, 2.0, 0.2));
+        let (wt, bias, out_g) = (
+            rand_vec(&mut rng, o * 3 * taps, -0.4, 0.4),
+            rand_vec(&mut rng, o, -0.5, 0.5),
+            range_grids(o, -0.5, -0.1, 2.0, 0.2),
+        );
         let stem = QStem::new(&wt, &bias, (o, k), s, p, silu);
         let (qw, sw) = quantize_weights(&wt.iter().map(|&v| v * PIXEL_SCALE).collect::<Vec<_>>(), o);
         let (mut want_f, mut want_q) = (vec![0f32; n * o * ohw], vec![0u32; n * o / 4 * ohw]);
@@ -181,6 +174,22 @@ fn u8_stem_matches_exact_integer_and_f32_reference() {
             assert_eq!(&got_q[..want_q.len()], &want_q[..], "stem u8 thr={threads}");
         }
     }
+
+    // Rejects overflowing output extent before writes.
+    let (stem, mut out) = (QStem::new(&[0.1f32; 12], &[0.0f32; 4], (4, 1), 1, 1, false), vec![0u32; 4]);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stem_u8(
+                &[],
+                usize::MAX / 4 + 2,
+                0,
+                0,
+                &stem,
+                QOut::U8 { data: &mut out, grid: Grid { scale: 1.0, zero: 0 } },
+            );
+        }))
+        .is_err()
+    );
 }
 
 #[test]
@@ -190,10 +199,11 @@ fn per_channel_c4_and_decoupled_concat_tile_f32_are_bit_exact_and_accurate() {
     let (g0, g1) = (lin_grids(c0, 0.002, 0.0005, 20, 7), lin_grids(c1, 0.04, 0.006, 80, 9));
     let (out_g, res_g) = (lin_grids(o, 0.015, 0.003, 40, 5), lin_grids(o, 0.02, 0.002, 100, 3));
     assert!(should_decouple_parts(&[&g0, &g1]));
-
-    let (x0_f, x0_q, z0) = quant_rand(&mut rng, n, c0, hw, -0.1, 0.3, &g0);
-    let (_, x1_q, z1) = quant_rand(&mut rng, n, c1, hw, -2.0, 6.0, &g1);
-    let (_, res_q, _) = quant_rand(&mut rng, n, o, hw, -1.0, 2.0, &res_g);
+    let ((x0_f, x0_q, z0), (_, x1_q, z1), (_, res_q, _)) = (
+        quant_rand(&mut rng, n, c0, hw, -0.1, 0.3, &g0),
+        quant_rand(&mut rng, n, c1, hw, -2.0, 6.0, &g1),
+        quant_rand(&mut rng, n, o, hw, -1.0, 2.0, &res_g),
+    );
     let (v0, v1, vr) = (
         c4(&x0_q, 0, c0 / 4 * hw, c0, z0[0]),
         c4(&x1_q, 0, c1 / 4 * hw, c1, z1[0]),
@@ -209,7 +219,6 @@ fn per_channel_c4_and_decoupled_concat_tile_f32_are_bit_exact_and_accurate() {
             }
         }
     }
-
     let mut zeros_p1 = alloc(n, c1, hw);
     for g in 0..c1 / 4 {
         let zw =
@@ -219,7 +228,6 @@ fn per_channel_c4_and_decoupled_concat_tile_f32_are_bit_exact_and_accurate() {
         }
     }
     let v1_zero = c4(&zeros_p1, 0, c1 / 4 * hw, c1, z1[0]);
-
     for &(k, pad, silu) in &[(1, 0, true), (3, 1, false)] {
         let (taps, cin) = (k * k, c0 + c1);
         let (wt, bias) = (rand_vec(&mut rng, o * cin * taps, -0.5, 0.5), rand_vec(&mut rng, o, -0.5, 0.5));
@@ -263,22 +271,6 @@ fn per_channel_c4_and_decoupled_concat_tile_f32_are_bit_exact_and_accurate() {
     }
 }
 
-#[test]
-fn stem_u8_rejects_overflowing_output_extent_before_writes() {
-    let (stem, mut out) = (QStem::new(&[0.1f32; 12], &[0.0f32; 4], (4, 1), 1, 1, false), vec![0u32; 4]);
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        stem_u8(
-            &[],
-            usize::MAX / 4 + 2,
-            0,
-            0,
-            &stem,
-            QOut::U8 { data: &mut out, grid: Grid { scale: 1.0, zero: 0 } },
-        );
-    }));
-    assert!(r.is_err());
-}
-
 struct RefConv<'a> {
     parts: &'a [(&'a [u32], &'a [Grid])],
     nhw: (usize, usize, usize),
@@ -291,7 +283,6 @@ struct RefConv<'a> {
     out_grids: &'a [Grid],
 }
 
-/// Independent scalar integer reference for single- or multi-part per-channel conv.
 fn ref_conv_parts(r: &RefConv<'_>) -> (Vec<u32>, Vec<f32>) {
     let ((n, h, w), (o, k, s, pad)) = (r.nhw, r.geom);
     let (hw, taps, (oh, ow)) = (h * w, k * k, q8::out_size(h, w, k, s, pad).unwrap());
@@ -347,8 +338,7 @@ fn ref_conv_parts(r: &RefConv<'_>) -> (Vec<u32>, Vec<f32>) {
                         for (ic, g) in gs.iter().enumerate() {
                             for_win((h, w), (k, s, pad), (oy, ox), |tap, px| {
                                 let wq = qw[(oc * pc + ic) * taps + tap] as i64;
-                                let v = px.map_or(g.zero, |px| input_byte(img, ch0 + ic, px));
-                                acc += wq * v as i64;
+                                acc += wq * px.map_or(g.zero, |px| input_byte(img, ch0 + ic, px)) as i64;
                                 corr += wq * g.zero as i64;
                             });
                         }

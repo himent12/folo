@@ -69,10 +69,8 @@ fn writer_output_parses_as_plain_safetensors() {
         .unwrap();
     assert!(r.loaded.len() == by_name.len() && r.skipped.is_empty() && r.missing.is_empty());
     assert_eq!(state_bits(&back), state_bits(&model));
-}
 
-#[test]
-fn loading_weights_into_a_warm_linear_refreshes_its_projections() -> Result<()> {
+    // Loading weights into a warm Linear refreshes cached projections.
     let (_ng, mut rng) = (folo_core::no_grad(), Rng::seed(213));
     let layer = Linear::new(128, 256, true, &mut rng);
     let x = Tensor::randn([1, 128], 0., 1., &mut rng);
@@ -83,8 +81,8 @@ fn loading_weights_into_a_warm_linear_refreshes_its_projections() -> Result<()> 
     for _ in 0..2 {
         let source = Linear::new(128, 256, true, &mut rng);
         let mut bytes = Vec::new();
-        write_weights(&mut bytes, &meta(FileKind::Weights, 3), &source)?;
-        ModelFile::from_bytes(bytes)?.load(&layer, &LoadOptions::strict(Purpose::Training))?;
+        write_weights(&mut bytes, &meta(FileKind::Weights, 3), &source).unwrap();
+        ModelFile::from_bytes(bytes).unwrap().load(&layer, &LoadOptions::strict(Purpose::Training)).unwrap();
         assert_eq!(layer.weight.id(), id);
         let expected = project(&source);
         assert_ne!(last, expected);
@@ -93,7 +91,6 @@ fn loading_weights_into_a_warm_linear_refreshes_its_projections() -> Result<()> 
         }
         last = expected;
     }
-    Ok(())
 }
 
 fn hand_built(with_meta: bool) -> Vec<u8> {
@@ -122,31 +119,28 @@ fn hand_built(with_meta: bool) -> Vec<u8> {
 }
 
 #[test]
-fn calibration_edits_preserve_physical_order_data_and_unrelated_metadata() {
-    let source = ModelFile::from_bytes(hand_built(true)).unwrap();
-    assert_eq!(source.metadata().rank_table_json(), None);
+fn hand_built_safetensors_and_calibration_edits() {
+    let f = ModelFile::from_bytes(hand_built(true)).unwrap();
+    assert_eq!(f.metadata().rank_table_json(), None);
     let mut bytes = Vec::new();
-    source
-        .write_with_metadata_edits(&mut bytes, |m| {
-            m.insert(Metadata::RANK_TABLE.into(), "opaque rank".into());
-            m.insert(Metadata::EDGE_TABLE.into(), "opaque edge".into());
-        })
-        .unwrap();
+    f.write_with_metadata_edits(&mut bytes, |m| {
+        m.insert(Metadata::RANK_TABLE.into(), "opaque rank".into());
+        m.insert(Metadata::EDGE_TABLE.into(), "opaque edge".into());
+    })
+    .unwrap();
     let edited = ModelFile::from_bytes(bytes).unwrap();
-    assert_eq!(source.tensor_infos(), edited.tensor_infos());
-    assert_eq!(parse_independently(source.raw_bytes()).data, parse_independently(edited.raw_bytes()).data);
-    assert_eq!(edited.metadata().rank_table_json(), Some("opaque rank"));
-    assert_eq!(edited.metadata().edge_table_json(), Some("opaque edge"));
-    for (key, value) in &source.metadata().extra {
-        assert_eq!(&edited.metadata().extra[key], value);
+    assert_eq!(f.tensor_infos(), edited.tensor_infos());
+    assert_eq!(parse_independently(f.raw_bytes()).data, parse_independently(edited.raw_bytes()).data);
+    assert_eq!(
+        (edited.metadata().rank_table_json(), edited.metadata().edge_table_json()),
+        (Some("opaque rank"), Some("opaque edge"))
+    );
+    for (k, v) in &f.metadata().extra {
+        assert_eq!(&edited.metadata().extra[k], v);
     }
-}
 
-#[test]
-fn reads_a_hand_built_safetensors_blob() {
     let tiny =
         || Sequential::new().push_named("c", Conv2d::new(Conv2dConfig::new(2, 1, 1), &mut Rng::seed(1)));
-    let f = ModelFile::from_bytes(hand_built(true)).unwrap();
     assert_eq!(
         (
             f.metadata().dtype,

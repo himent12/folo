@@ -464,6 +464,28 @@ fn the_task_of_a_file_is_known_before_it_is_opened() {
         unsafe { folo_model_inspect_task(c"x".as_ptr(), ptr::null_mut()) },
         FoloStatus::NullPointer.code()
     );
+
+    // Task models check handles, pointers, images, and options (reusing saved segment and pose files).
+    let (seg, pose) = (open_segment(&paths[1]), open_pose(&paths[2]));
+    let missing = path_cstr(&dir.join("missing.png"));
+    assert_eq!(
+        unsafe { folo_tracker_reset(seg.as_mut_ptr().cast::<FoloTracker>()) },
+        FoloStatus::InvalidHandle.code()
+    );
+    check_task_pair_errors! {
+        models: (seg, pose), paths: [folo_segment_load(&paths[1])],
+        a: (folo_segment_predict_image, folo_segment_predict_file, folo_segment_info_json, folo_segment_free, folo_segment_result_free),
+        b: (folo_pose_predict_image, folo_pose_predict_file, folo_pose_info_json, folo_pose_free, folo_pose_result_free),
+        bad_opts: [c"{", cr#"{"conf":2}"#, cr#"{"preset":"fast"}"#, cr#"{"nms_kind":"soft_linear"}"#],
+        before_free: {
+            let (mut s, mut p) = (ptr::null_mut(), ptr::null_mut());
+            for (opts, want) in [(cr#"{"max_det":0}"#, FoloStatus::InvalidConfig), (c"", FoloStatus::Io)] {
+                let (path, opts) = (missing.as_ptr(), opts.as_ptr());
+                assert_eq!(unsafe { folo_segment_predict_file(seg.as_ptr(), path, opts, &mut s) }, want.code());
+                assert_eq!(unsafe { folo_pose_predict_file(pose.as_ptr(), path, opts, &mut p) }, want.code());
+            }
+        }
+    }
 }
 
 /// A file with more weights than memory. They are a hole in the file, so it needs no space on a Unix disk.
@@ -484,32 +506,4 @@ fn the_task_of_a_file_is_read_without_its_weights() {
     file.write_all(&header).unwrap();
     file.set_len(8 + header.len() as u64 + bytes).unwrap();
     assert_eq!(inspect(&path), "caption");
-}
-
-#[test]
-fn task_models_check_handles_pointers_images_and_options() {
-    let dir = TestDir::new("ffi-task-errors");
-    let (seg_path, pose_path) = (dir.join("seg.folo"), dir.join("pose.folo"));
-    save_segment(&seg_path, false);
-    save_pose(&pose_path, false, KeypointLayout::new([3, 3], None).unwrap());
-    let (seg, pose) = (open_segment(&seg_path), open_pose(&pose_path));
-    let missing = path_cstr(&dir.join("missing.png"));
-    assert_eq!(
-        unsafe { folo_tracker_reset(seg.as_mut_ptr().cast::<FoloTracker>()) },
-        FoloStatus::InvalidHandle.code()
-    );
-    check_task_pair_errors! {
-        models: (seg, pose), paths: [folo_segment_load(&seg_path)],
-        a: (folo_segment_predict_image, folo_segment_predict_file, folo_segment_info_json, folo_segment_free, folo_segment_result_free),
-        b: (folo_pose_predict_image, folo_pose_predict_file, folo_pose_info_json, folo_pose_free, folo_pose_result_free),
-        bad_opts: [c"{", cr#"{"conf":2}"#, cr#"{"preset":"fast"}"#, cr#"{"nms_kind":"soft_linear"}"#],
-        before_free: {
-            let (mut s, mut p) = (ptr::null_mut(), ptr::null_mut());
-            for (opts, want) in [(cr#"{"max_det":0}"#, FoloStatus::InvalidConfig), (c"", FoloStatus::Io)] {
-                let (path, opts) = (missing.as_ptr(), opts.as_ptr());
-                assert_eq!(unsafe { folo_segment_predict_file(seg.as_ptr(), path, opts, &mut s) }, want.code());
-                assert_eq!(unsafe { folo_pose_predict_file(pose.as_ptr(), path, opts, &mut p) }, want.code());
-            }
-        }
-    }
 }

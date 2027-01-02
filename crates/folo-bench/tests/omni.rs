@@ -75,10 +75,14 @@ fn mpc_context_is_the_trailing_window_of_the_full_replay() {
 }
 
 #[test]
-fn oracle_copy_last_and_stateless_separation() {
+fn oracle_copy_last_and_stateless_separation_determinism_and_serde() {
+    let mut arena_oracle = None;
     for env_name in ["arena", "breakout", "drive"] {
         let cfg = fast_config(env_name);
-        let r = evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap();
+        let r = assert_thread_deterministic(&[1, 4], &|| {
+            evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap()
+        });
+        assert_json_roundtrip(&r);
         assert_eq!(
             (r.engine_version, r.entry_name.as_str(), r.env_name.as_str(), r.fingerprint.len()),
             (OMNI_BENCH_ENGINE_VERSION, "omni-oracle", env_name, 32)
@@ -109,9 +113,18 @@ fn oracle_copy_last_and_stateless_separation() {
         assert!(w.copy_last_delta_psnr.unwrap() > 0.0 && w.acs_divergence > 0.0);
         assert!(sp.detect_ms > 0.0 && sp.rollout_step_ms > 0.0 && sp.rollout_fps > 0.0);
         assert_eq!((sp.plan_hz, r.mpc_episode_return), (None, None));
+        if env_name == "arena" {
+            arena_oracle = Some(r);
+        }
     }
 
     let cfg = fast_config("arena");
+    let fast = arena_oracle.unwrap();
+    let mut slow_entry = WrapOmni::new(OmniOracleEntry::new()).with_detect_ms(9.5).with_step_ms(12.5);
+    let slow = evaluate_omni_entry(&cfg, &mut slow_entry).unwrap();
+    assert_eq!((fast.fingerprint, slow.speed.rollout_fps), (slow.fingerprint, 80.0));
+    assert_ne!(fast.speed.rollout_step_ms, slow.speed.rollout_step_ms);
+
     let copy = evaluate_omni_entry(&cfg, &mut CopyLastOmniEntry::new()).unwrap();
     assert_eq!((copy.detection.map50, copy.detection.map50_95), (0.0, 0.0));
     assert!(copy.stress_detection.iter().all(|s| (
@@ -144,24 +157,6 @@ fn oracle_copy_last_and_stateless_separation() {
         (None, None, None, 0.0)
     );
     assert_eq!((sw.object_acs_accuracy, ss.rollout_step_ms, ss.rollout_fps), (Some(0.0), 0.0, 0.0));
-}
-
-#[test]
-fn determinism_fingerprint_thread_independence_and_serde_roundtrip() {
-    for env_name in ["arena", "breakout", "drive"] {
-        let cfg = fast_config(env_name);
-        let r1 = assert_thread_deterministic(&[1, 4], &|| {
-            evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap()
-        });
-        assert_json_roundtrip(&r1);
-    }
-
-    let cfg = fast_config("arena");
-    let fast = evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap();
-    let mut slow_entry = WrapOmni::new(OmniOracleEntry::new()).with_detect_ms(9.5).with_step_ms(12.5);
-    let slow = evaluate_omni_entry(&cfg, &mut slow_entry).unwrap();
-    assert_eq!((fast.fingerprint, slow.speed.rollout_fps), (slow.fingerprint, 80.0));
-    assert_ne!(fast.speed.rollout_step_ms, slow.speed.rollout_step_ms);
 }
 
 #[test]

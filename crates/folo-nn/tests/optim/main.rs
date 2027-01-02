@@ -14,9 +14,9 @@ use folo_core::{Grads, Tensor};
 use folo_nn::optim::Optimizer;
 
 pub(crate) use common::{
-    TensorModule as VecModule, assert_bits_eq, bits, clone_leaf, close_f64 as close, f32s, gpu, grads_for,
-    grads_map, in_threads, json_round_trip, mk_opt, no_grad_run, non_contig_pair, param, param_names,
-    step_opt_pair, t_f32, to_gpu_leaves, vec1,
+    TensorModule as VecModule, assert_bits_eq, bits, clone_leaf, close_f64 as close, f32s, grads_for,
+    grads_map, in_threads, json_round_trip, mk_opt, no_grad_run, non_contig_pair, param, param_names, t_f32,
+    vec1,
 };
 
 /// Widen a slice of `f32` values to `Vec<f64>` for double-precision reference checks.
@@ -60,9 +60,12 @@ pub(crate) fn step_cpu_pair(
     run(ob, &gb, pools.map(|p| p.1));
 }
 
+/// Reference gradient step 1 for 2-element optimizer tests.
 pub(crate) const G1: [f32; 2] = [0.5, 0.25];
+/// Reference gradient step 2 for 2-element optimizer tests.
 pub(crate) const G2: [f32; 2] = [-1.0, 2.0];
 
+/// Apply a cautious masked update in `f64` where update `u` agrees in sign with `ref_g`.
 pub(crate) fn cautious_apply_f64(p: &mut [f64], u: &[f64], ref_g: &[f64], lr: f64) {
     let same = |ui: f64, gi: f64| (ui > 0.0 && gi > 0.0) || (ui < 0.0 && gi < 0.0);
     let active = u.iter().zip(ref_g).filter(|&(&ui, &gi)| same(ui, gi)).count();
@@ -74,6 +77,7 @@ pub(crate) fn cautious_apply_f64(p: &mut [f64], u: &[f64], ref_g: &[f64], lr: f6
     }
 }
 
+/// Run one Nesterov SGD reference step in `f64`, optionally with cautious masking.
 pub(crate) fn sgd_ref_f64(
     p: &mut [f64],
     s: &mut [f64],

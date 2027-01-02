@@ -241,9 +241,69 @@ fn omni_anticipate_passive_preserves_live_state_and_validates_bounds() {
     let lp = anticipate_rt(&rt_lat, 2, p_opts.clone());
     assert_eq!((lp.width, lp.height, lp.steps.len()), (128, 128, 2));
 
+    // Passive anticipation preserves letterbox geometry and rejects non-finite overflow.
+    rt_a.reset_env("arena", 42).unwrap();
+    let (w, h) = (64u32, 32u32);
+    let rgba = pattern_rgba(w, h, 17);
+    let (lb_img, lb) = letterbox(&rgba_to_image(&rgba, w, h).unwrap(), 32, 32, &LetterboxOptions::default());
+    let to_lb: OmniTemporalOptions =
+        from_json(r#"{"conf":0.01,"iou":0.7,"maxDet":100,"usePredictiveFusion":true,"fitMode":"letterbox"}"#);
+    detect_next_rt(&rt_a, &rgba, w, h, Some(WorldActionValue::Discrete(1)), to_lb.clone());
+    assert!(
+        block_on(rt_a.detect_next_rgba(
+            &pattern_rgba(32, 32, 5),
+            32,
+            32,
+            Some(WorldActionValue::Discrete(999)),
+            OmniTemporalOptions::default()
+        ))
+        .is_err()
+    );
+    let p_lb_opts: OmniAnticipateOptions = from_json(r#"{"conf":0.01,"iou":0.7,"maxDet":100}"#);
+    let p_lb = anticipate_rt(&rt_a, 2, p_lb_opts.clone());
+    assert_eq!((p_lb.width, p_lb.height, p_lb.steps.len()), (w, h, 2));
+    rt_b.reset_env("arena", 42).unwrap();
+    detect_next_rt(
+        &rt_b,
+        &rgb_to_rgba(&lb_img.data),
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions { fit_mode: FrameFitMode::Stretch, ..to_lb.clone() },
+    );
+    let p_raw = anticipate_rt(&rt_b, 2, p_lb_opts.clone());
+    assert_eq!((p_raw.width, p_raw.height), (32, 32));
+    for (got_step, raw_step) in p_lb.steps.iter().zip(&p_raw.steps) {
+        assert_boxes_valid_in_bounds(&got_step.detections, w, h);
+        let raw_dets: Vec<Detection> = raw_step
+            .detections
+            .iter()
+            .map(|b| Detection { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), score: b.score, class: b.class })
+            .collect();
+        assert_matches_unmapped_letterbox(&got_step.detections, &raw_dets, &lb);
+    }
+    rt_a.reset_env("arena", 42).unwrap();
+    let p_reset = anticipate_rt(&rt_a, 1, p_lb_opts.clone());
+    assert_eq!((p_reset.width, p_reset.height), (32, 32));
+
+    let (overflow_model, overflow_meta) = load_omni_weights_from_bytes(bytes.clone()).unwrap();
+    assert!(
+        fill_named(&overflow_model, 120.0, |n| n.contains("reward_done_head.reward_out")
+            && n.ends_with(".bias"))
+            > 0
+    );
+    let overflow_bytes = write_omni_weights_to_bytes(&overflow_model, &overflow_meta, None).unwrap();
+    let rt_ov = load_cpu(&overflow_bytes);
+    let err = rt_ov.reset_env("arena", 42).unwrap_err();
+    assert!(err.contains("non-finite") || err.contains("overflow"), "got: {err}");
+    assert!(block_on(rt_ov.anticipate_passive_async(1, p_lb_opts.clone())).is_err());
+
     if !has_gpu() {
         return;
     }
+    let gpu_err = load_gpu(&overflow_bytes).reset_env("arena", 42).unwrap_err();
+    assert!(gpu_err.contains("non-finite") || gpu_err.contains("overflow"), "got: {gpu_err}");
+
     let (gpu_a, gpu_b, cpu_ref) = (load_gpu(&bytes), load_gpu(&bytes), load_cpu(&bytes));
     for r in [&gpu_a, &gpu_b, &cpu_ref] {
         r.reset_env("arena", 42).unwrap();
@@ -255,7 +315,6 @@ fn omni_anticipate_passive_preserves_live_state_and_validates_bounds() {
         assert_opt_f32_close(g.reward, c.reward, 2e-2, "passive gpu reward");
         assert_opt_f32_close(g.done_prob, c.done_prob, 2e-2, "passive gpu done_prob");
     }
-
     let g_to: OmniTemporalOptions = from_json(r#"{"conf":0.01}"#);
     let (g_next_a, g_next_b) = (
         detect_next_rt(&gpu_a, &f1, 32, 32, None, g_to.clone()),
@@ -266,85 +325,10 @@ fn omni_anticipate_passive_preserves_live_state_and_validates_bounds() {
         (g_next_a.detections, g_next_a.anticipated_detections),
         (g_next_b.detections, g_next_b.anticipated_detections)
     );
-}
 
-#[test]
-fn omni_anticipate_passive_preserves_letterbox_geometry_and_concurrency_cpu_and_gpu() {
-    let bytes = arena_omni_bytes();
-    let rt = load_cpu(&bytes);
-    let _r0 = rt.reset_env("arena", 42).unwrap();
-
-    // Asymmetric 64x32 frame letterboxed into 32x32 adds horizontal padding (ratio = 0.5, pad_y = 8).
-    let (w, h) = (64u32, 32u32);
-    let rgba = pattern_rgba(w, h, 17);
-    let (lb_img, lb) = letterbox(&rgba_to_image(&rgba, w, h).unwrap(), 32, 32, &LetterboxOptions::default());
-
-    let to: OmniTemporalOptions =
-        from_json(r#"{"conf":0.01,"iou":0.7,"maxDet":100,"usePredictiveFusion":true,"fitMode":"letterbox"}"#);
-    detect_next_rt(&rt, &rgba, w, h, Some(WorldActionValue::Discrete(1)), to.clone());
-
-    assert!(
-        block_on(rt.detect_next_rgba(
-            &pattern_rgba(32, 32, 5),
-            32,
-            32,
-            Some(WorldActionValue::Discrete(999)),
-            OmniTemporalOptions::default()
-        ))
-        .is_err()
-    );
-
-    let p_opts: OmniAnticipateOptions = from_json(r#"{"conf":0.01,"iou":0.7,"maxDet":100}"#);
-    let p_lb = anticipate_rt(&rt, 2, p_opts.clone());
-    assert_eq!((p_lb.width, p_lb.height, p_lb.steps.len()), (w, h, 2));
-
-    let rt_raw = load_cpu(&bytes);
-    rt_raw.reset_env("arena", 42).unwrap();
-    detect_next_rt(
-        &rt_raw,
-        &rgb_to_rgba(&lb_img.data),
-        32,
-        32,
-        Some(WorldActionValue::Discrete(1)),
-        OmniTemporalOptions { fit_mode: FrameFitMode::Stretch, ..to.clone() },
-    );
-    let p_raw = anticipate_rt(&rt_raw, 2, p_opts.clone());
-    assert_eq!((p_raw.width, p_raw.height), (32, 32));
-    for (got_step, raw_step) in p_lb.steps.iter().zip(&p_raw.steps) {
-        assert_boxes_valid_in_bounds(&got_step.detections, w, h);
-        let raw_dets: Vec<Detection> = raw_step
-            .detections
-            .iter()
-            .map(|b| Detection { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), score: b.score, class: b.class })
-            .collect();
-        assert_matches_unmapped_letterbox(&got_step.detections, &raw_dets, &lb);
-    }
-
-    rt.reset_env("arena", 42).unwrap();
-    let p_reset = anticipate_rt(&rt, 1, p_opts.clone());
-    assert_eq!((p_reset.width, p_reset.height), (32, 32));
-
-    let (overflow_model, overflow_meta) = load_omni_weights_from_bytes(bytes.clone()).unwrap();
-    let found = fill_named(&overflow_model, 120.0, |n| {
-        n.contains("reward_done_head.reward_out") && n.ends_with(".bias")
-    });
-    assert!(found > 0, "expected reward_done_head.reward_out bias parameter");
-    let overflow_bytes = write_omni_weights_to_bytes(&overflow_model, &overflow_meta, None).unwrap();
-    let rt_ov = load_cpu(&overflow_bytes);
-    let err = rt_ov.reset_env("arena", 42).unwrap_err();
-    assert!(err.contains("non-finite") || err.contains("overflow"), "got: {err}");
-    assert!(block_on(rt_ov.anticipate_passive_async(1, p_opts.clone())).is_err());
-
-    if !has_gpu() {
-        return;
-    }
-    let gpu_err = load_gpu(&overflow_bytes).reset_env("arena", 42).unwrap_err();
-    assert!(gpu_err.contains("non-finite") || gpu_err.contains("overflow"), "got: {gpu_err}");
-
-    let gpu = load_gpu(&bytes);
-    gpu.reset_env("arena", 42).unwrap();
-    detect_next_rt(&gpu, &rgba, w, h, Some(WorldActionValue::Discrete(1)), to);
-    let gp_lb = anticipate_rt(&gpu, 2, p_opts.clone());
+    gpu_a.reset_env("arena", 42).unwrap();
+    detect_next_rt(&gpu_a, &rgba, w, h, Some(WorldActionValue::Discrete(1)), to_lb);
+    let gp_lb = anticipate_rt(&gpu_a, 2, p_lb_opts.clone());
     assert_eq!((gp_lb.width, gp_lb.height, gp_lb.steps.len()), (w, h, 2));
     for (g_step, c_step) in gp_lb.steps.iter().zip(&p_lb.steps) {
         assert_boxes_valid_in_bounds(&g_step.detections, w, h);
@@ -356,12 +340,11 @@ fn omni_anticipate_passive_preserves_letterbox_geometry_and_concurrency_cpu_and_
             "passive gpu letterbox",
         );
     }
-
     let mut cx = Context::from_waker(Waker::noop());
-    let mut fut_live = Box::pin(gpu.anticipate_passive_async(2, p_opts.clone()));
+    let mut fut_live = Box::pin(gpu_a.anticipate_passive_async(2, p_lb_opts.clone()));
     let first_poll = Pin::as_mut(&mut fut_live).poll(&mut cx);
     assert_eq!(
-        detect_next_rt(&gpu, &pattern_rgba(32, 32, 19), 32, 32, None, from_json(r#"{"conf":0.01}"#))
+        detect_next_rt(&gpu_a, &pattern_rgba(32, 32, 19), 32, 32, None, from_json(r#"{"conf":0.01}"#))
             .frame_index,
         2
     );
@@ -372,9 +355,9 @@ fn omni_anticipate_passive_preserves_letterbox_geometry_and_concurrency_cpu_and_
     .expect("passive anticipation should still finish after live step");
     assert_eq!((finished_live.width, finished_live.height), (w, h));
 
-    let mut fut_cancel = Box::pin(gpu.anticipate_passive_async(2, p_opts));
+    let mut fut_cancel = Box::pin(gpu_a.anticipate_passive_async(2, p_lb_opts));
     if Pin::as_mut(&mut fut_cancel).poll(&mut cx).is_pending() {
-        gpu.reset_env("arena", 42).unwrap();
+        gpu_a.reset_env("arena", 42).unwrap();
         let err = block_on(fut_cancel).unwrap_err();
         assert!(err.contains("reset"), "expected reset cancellation error, got: {err}");
     }

@@ -100,11 +100,6 @@ cached_bytes!(pub(crate) drive_omni_bytes, {
     build_omni(cfg, space, 71, 73)
 });
 
-cached_bytes!(unnamed_omni_bytes, {
-    let space = arena_space();
-    build_omni(arena_cfg(space.size()).with_class_names(Vec::new()), space, 11, 113)
-});
-
 pub(crate) fn latent_omni_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
     static P: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
     P.get_or_init(|| {
@@ -293,6 +288,33 @@ fn omni_load_f32_f16_latent_and_rejects_malformed() {
         temporal_opts(0.01, false, FrameFitMode::Stretch),
     );
     assert_eq!(lat_t.frame_index, 1);
+
+    // P2 head load, detect, step, temporal fusion, and anticipate.
+    let space = arena_space();
+    let p2_cfg = arena_cfg(space.size()).with_p2_head(true);
+    let p2_m = FoloOmniModel::new(p2_cfg.clone(), &mut Rng::seed(1131)).unwrap();
+    perturb_zero_inits(&p2_m, 1132);
+    fill_named(&p2_m, 1.5, |n| {
+        (n.contains("detect_head.cls.p2.") || n.contains("detect_head.o2o.p2.")) && n.ends_with(".out.bias")
+    });
+    let rt_p2 = load_cpu(&encode_omni(&p2_m, p2_cfg, Some(space)));
+    assert_eq!(rt_p2.backend(), Backend::Cpu);
+    assert!(
+        !detect_rt(&rt_p2, &pattern_rgba(32, 32, 11), 32, 32, from_json(r#"{"conf":0.05}"#)).boxes.is_empty()
+    );
+    assert_eq!(rt_p2.reset_env("arena", 7).unwrap().rgba.len(), 32 * 32 * 4);
+    let step = step_rt(&rt_p2, WorldActionValue::Discrete(1), from_json(r#"{"conf":0.05}"#));
+    assert!(step.rgba.len() == 32 * 32 * 4 && step.reward.is_some() && step.done_prob.is_some());
+    let t_out = detect_next_rt(
+        &rt_p2,
+        &pattern_rgba(32, 32, 23),
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        temporal_opts(0.05, true, FrameFitMode::Stretch),
+    );
+    assert!(t_out.used_prior && !t_out.detections.is_empty());
+    assert_eq!(anticipate_rt(&rt_p2, 2, from_json(r#"{"conf":0.05}"#)).steps.len(), 2);
 }
 
 #[test]
@@ -557,41 +579,13 @@ fn omni_objectives_continuous_and_gpu_parity() {
 }
 
 #[test]
-fn p2_head_load_step_detect_and_anticipate() {
-    let space = arena_space();
-    let cfg = arena_cfg(space.size()).with_p2_head(true);
-    let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(1131)).unwrap();
-    perturb_zero_inits(&model, 1132);
-    fill_named(&model, 1.5, |n| {
-        (n.contains("detect_head.cls.p2.") || n.contains("detect_head.o2o.p2.")) && n.ends_with(".out.bias")
-    });
-    let bytes = encode_omni(&model, cfg, Some(space));
-
-    let rt = load_cpu(&bytes);
-    assert_eq!(rt.backend(), Backend::Cpu);
-    let det = detect_rt(&rt, &pattern_rgba(32, 32, 11), 32, 32, from_json(r#"{"conf":0.05}"#));
-    assert!(!det.boxes.is_empty(), "p2_head=true detect_rgba must produce detections");
-    assert_eq!(rt.reset_env("arena", 7).unwrap().rgba.len(), 32 * 32 * 4);
-    let step = step_rt(&rt, WorldActionValue::Discrete(1), from_json(r#"{"conf":0.05}"#));
-    assert!(step.rgba.len() == 32 * 32 * 4 && step.reward.is_some() && step.done_prob.is_some());
-    let t_out = detect_next_rt(
-        &rt,
-        &pattern_rgba(32, 32, 23),
-        32,
-        32,
-        Some(WorldActionValue::Discrete(1)),
-        temporal_opts(0.05, true, FrameFitMode::Stretch),
-    );
-    assert!(t_out.used_prior && !t_out.detections.is_empty());
-    assert_eq!(anticipate_rt(&rt, 2, from_json(r#"{"conf":0.05}"#)).steps.len(), 2);
-}
-
-#[test]
 fn classes_of_a_model_without_names_are_ids_and_apply_before_max_det() {
+    let space = arena_space();
+    let unnamed = build_omni(arena_cfg(space.size()).with_class_names(Vec::new()), space, 11, 113);
     let rgba = pattern_rgba(32, 32, 17);
     let loaders = [(load_cpu as fn(&[u8]) -> OmniRuntime, true), (load_gpu, has_gpu())];
     for (load, _) in loaders.into_iter().filter(|l| l.1) {
-        let rt = load(&unnamed_omni_bytes());
+        let rt = load(&unnamed);
         let run = |json: &str| detect_rt(&rt, &rgba, 32, 32, from_json(json)).boxes;
         let all = run(r#"{"conf":0,"maxDet":100}"#);
         assert!(all.iter().all(|b| b.name == b.class.to_string()));

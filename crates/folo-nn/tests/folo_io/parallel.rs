@@ -1,4 +1,4 @@
-//! Parallel loads and resumes: the same bits as one thread, tied tensors, and special values.
+//! Parallel loads, resumes, tied tensors, self-aliasing EMA restore, and deterministic soups.
 
 use std::collections::HashMap;
 
@@ -12,9 +12,7 @@ use folo_test_support::TestDir;
 use crate::common::in_threads;
 use crate::{TensorModule, bits, classes, meta, mk_opt, rewrite, state_bits};
 
-/// The size in bytes from which `folo-nn` copies in parallel (`PAR_BYTES` in `src/copy.rs`).
 const PARALLEL_BYTES: usize = 1 << 20;
-
 const SHAPES: [&[usize]; 8] =
     [&[64, 64, 3, 3], &[0, 3], &[1], &[31], &[300, 701], &[7, 1, 3], &[129], &[256, 257]];
 
@@ -26,10 +24,8 @@ fn filled(shape: &[usize], rng: &mut Rng) -> Tensor {
     Tensor::from_vec(v, shape).unwrap()
 }
 
-/// Tensors of [`SHAPES`], enough of them to be copied in parallel.
 fn named(seed: Option<u64>) -> TensorModule {
-    let bytes: usize = SHAPES.iter().map(|s| 4 * s.iter().product::<usize>()).sum();
-    assert!(bytes > PARALLEL_BYTES, "{bytes} bytes are loaded on one thread");
+    assert!(SHAPES.iter().map(|s| 4 * s.iter().product::<usize>()).sum::<usize>() > PARALLEL_BYTES);
     let mut rng = Rng::seed(seed.unwrap_or(0));
     let tensor = |s: &[usize], rng: &mut Rng| if seed.is_some() { filled(s, rng) } else { Tensor::zeros(s) };
     TensorModule::params(
@@ -42,50 +38,65 @@ fn pair_bits(ts: &[(String, Tensor)]) -> Vec<(String, Vec<u32>)> {
 }
 
 #[test]
-fn parallel_load_matches_one_thread_and_the_source() {
+fn parallel_load_tied_tensors_and_soup_determinism() {
     let src = named(Some(3));
-    let mut file = Vec::new();
-    write_weights(&mut file, &meta(FileKind::Weights, 3), &src).unwrap();
-    let file = ModelFile::from_bytes(file).unwrap();
-    let mut half = Vec::new();
-    write_export(&mut half, &meta(FileKind::Weights, 3), src.named_parameters(), FloatDType::F16).unwrap();
-    let half = ModelFile::from_bytes(half).unwrap();
+    let (mut buf, mut half_buf) = (Vec::new(), Vec::new());
+    write_weights(&mut buf, &meta(FileKind::Weights, 3), &src).unwrap();
+    write_export(&mut half_buf, &meta(FileKind::Weights, 3), src.named_parameters(), FloatDType::F16)
+        .unwrap();
+    let (file, half) = (ModelFile::from_bytes(buf).unwrap(), ModelFile::from_bytes(half_buf).unwrap());
     let widened: Vec<_> = src
         .named_parameters()
         .into_iter()
         .map(|(n, t)| (n, t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap()))
         .collect();
     for threads in [1, 2, 5] {
-        for (file, want) in [(&file, state_bits(&src)), (&half, pair_bits(&widened))] {
+        for (f, want) in [(&file, state_bits(&src)), (&half, pair_bits(&widened))] {
             let dst = named(None);
             let report =
-                in_threads(threads, || file.load(&dst, &LoadOptions::strict(Purpose::Inference))).unwrap();
+                in_threads(threads, || f.load(&dst, &LoadOptions::strict(Purpose::Inference))).unwrap();
             assert_eq!(state_bits(&dst), want, "{threads} threads");
             assert_eq!(report.loaded, src.0.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>());
             assert!(report.missing.is_empty() && report.skipped.is_empty());
         }
     }
-}
 
-#[test]
-fn the_last_tied_tensor_wins_on_any_thread_count() {
+    // Last tied tensor wins on any thread count.
     let mut rng = Rng::seed(5);
     let payload: Vec<(String, Tensor)> =
         (0..6).map(|i| (format!("m.{i}"), Tensor::randn([400, 500], 0.0, 1.0, &mut rng))).collect();
-    let mut file = Vec::new();
-    let src = TensorModule::params(payload.clone());
-    write_weights(&mut file, &meta(FileKind::Weights, 3), &src).unwrap();
-    let file = ModelFile::from_bytes(file).unwrap();
+    let mut tbuf = Vec::new();
+    write_weights(&mut tbuf, &meta(FileKind::Weights, 3), &TensorModule::params(payload.clone())).unwrap();
+    let tfile = ModelFile::from_bytes(tbuf).unwrap();
     for threads in [1, 4] {
         let tied = Tensor::zeros([400, 500]);
         let dst = TensorModule::params(payload.iter().map(|(n, _)| (n.clone(), tied.detach())));
-        in_threads(threads, || file.load(&dst, &LoadOptions::strict(Purpose::Training))).unwrap();
+        in_threads(threads, || tfile.load(&dst, &LoadOptions::strict(Purpose::Training))).unwrap();
         assert_eq!(bits(&tied), bits(&payload[5].1), "{threads} threads");
     }
+
+    // Soup produces identical bytes across thread counts.
+    let dir = TestDir::new("nn-parallel-soup");
+    let inputs: Vec<_> = (0..3)
+        .map(|i| {
+            let mut r = Rng::seed(i);
+            let net = TensorModule::params(
+                SHAPES
+                    .iter()
+                    .enumerate()
+                    .map(|(j, s)| (format!("m.{j}"), Tensor::randn(*s, 0.0, 1.0, &mut r))),
+            );
+            let path = dir.join(format!("{i}.folo"));
+            save_weights(&path, &meta(FileKind::Weights, 3), &net).unwrap();
+            (path, 1.0 + i as f32)
+        })
+        .collect();
+    let soup = |t| in_threads(t, || soup_to_bytes(&inputs, &SoupOptions::default())).unwrap().0;
+    assert!(soup(1) == soup(4));
 }
 
 #[test]
-fn parallel_resume_restores_every_state_tensor() {
+fn parallel_resume_and_cross_aliased_ema_restore() {
     let optimizer = |kind: OptimKind, m: &TensorModule| {
         mk_opt(
             kind,
@@ -93,12 +104,9 @@ fn parallel_resume_restores_every_state_tensor() {
         )
     };
     for kind in [OptimKind::Sgd, OptimKind::AdamW, OptimKind::MuSgd] {
-        let model = named(Some(1));
-        let ema = ModelEma::new(named(None), &model).unwrap();
-        let mut opt = optimizer(kind, &model);
-        // A throwaway step on zeros names the state tensors; then each gets its own values.
-        let probe = named(None);
-        let mut probe_opt = optimizer(kind, &probe);
+        let (model, probe) = (named(Some(1)), named(None));
+        let (ema, mut opt, mut probe_opt) =
+            (ModelEma::new(named(None), &model).unwrap(), optimizer(kind, &model), optimizer(kind, &probe));
         let mut grads = Grads::default();
         probe.0.iter().for_each(|(_, p, _)| grads.insert(p, Tensor::zeros(p.shape().clone())));
         probe_opt.step(&grads).unwrap();
@@ -109,11 +117,11 @@ fn parallel_resume_restores_every_state_tensor() {
             .into_iter()
             .map(|(n, t)| (n, filled(t.dims(), &mut rng)))
             .collect();
-        assert!(state.len() >= SHAPES.len(), "{kind:?} has no state for some parameters");
+        assert!(state.len() >= SHAPES.len());
         opt.load_state(1, &state).unwrap();
         let mut schedule = LrSchedule::new(DecayKind::Linear, 2, 5, 0.1, 0.0, 0.0, 0.9).unwrap();
         schedule.advance();
-        let (rng, train) = (RngState::default(), serde_json::json!({}));
+        let (rng_s, train) = (RngState::default(), serde_json::json!({}));
         let (map, tensors) = checkpoint_contents(
             &meta(FileKind::Checkpoint, 3),
             &CheckpointParts {
@@ -121,7 +129,7 @@ fn parallel_resume_restores_every_state_tensor() {
                 ema: Some(&ema),
                 optimizer: opt.as_ref(),
                 schedule: &schedule,
-                rng: &rng,
+                rng: &rng_s,
                 epoch: 1,
                 best: BestState::default(),
                 train_config: &train,
@@ -133,19 +141,15 @@ fn parallel_resume_restores_every_state_tensor() {
             let m = named(None);
             let (mut o, mut e) = (optimizer(kind, &m), ModelEma::new(named(None), &m).unwrap());
             in_threads(threads, || file.resume(&m, o.as_mut(), Some(&mut e), Some(classes(3)))).unwrap();
-            let label = format!("{kind:?}, {threads} threads");
-            assert_eq!(state_bits(&m), state_bits(&model), "{label}: model");
-            assert_eq!(state_bits(e.module()), state_bits(ema.module()), "{label}: ema");
+            assert_eq!(state_bits(&m), state_bits(&model));
+            assert_eq!(state_bits(e.module()), state_bits(ema.module()));
             let restored = o.state_tensors().unwrap();
-            assert_eq!(pair_bits(&restored), pair_bits(&opt.state_tensors().unwrap()), "{label}: state");
-            restored.iter().for_each(|(n, t)| assert_eq!(bits(t), bits(&state[n]), "{label}: {n}"));
+            assert_eq!(pair_bits(&restored), pair_bits(&opt.state_tensors().unwrap()));
+            restored.iter().for_each(|(n, t)| assert_eq!(bits(t), bits(&state[n])));
         }
     }
-}
 
-#[test]
-fn ema_restore_from_its_own_tensors_does_not_block() {
-    // Two EMA tensors restored from each other's storage: each copy reads what the other writes.
+    // Cross-aliased EMA restore does not deadlock or corrupt.
     let live = TensorModule::params(vec![
         ("a", Tensor::full([600, 600], 1.0)),
         ("b", Tensor::full([600, 600], 2.0)),
@@ -157,29 +161,7 @@ fn ema_restore_from_its_own_tensors_does_not_block() {
     let crossed = HashMap::from([("a".to_string(), own["b"].clone()), ("b".to_string(), own["a"].clone())]);
     let contract = EmaState::contract(&ema);
     in_threads(4, || ema.restore(&crossed, 3, contract)).unwrap();
-    // In order: `a` takes `b`'s values, then `b` takes them back from `a`.
     for (n, t) in ema.ema_tensors() {
         assert_eq!((t.device(), t.to_vec::<f32>().unwrap()[0]), (Device::Cpu, 2.0), "{n}");
     }
-}
-
-#[test]
-fn a_soup_has_the_same_bytes_on_any_thread_count() {
-    let dir = TestDir::new("nn-parallel-soup");
-    let inputs: Vec<_> = (0..3)
-        .map(|i| {
-            let mut rng = Rng::seed(i);
-            let net = TensorModule::params(
-                SHAPES
-                    .iter()
-                    .enumerate()
-                    .map(|(j, s)| (format!("m.{j}"), Tensor::randn(*s, 0.0, 1.0, &mut rng))),
-            );
-            let path = dir.join(format!("{i}.folo"));
-            save_weights(&path, &meta(FileKind::Weights, 3), &net).unwrap();
-            (path, 1.0 + i as f32)
-        })
-        .collect();
-    let soup = |threads| in_threads(threads, || soup_to_bytes(&inputs, &SoupOptions::default())).unwrap().0;
-    assert!(soup(1) == soup(4), "the soup depends on the thread count");
 }
