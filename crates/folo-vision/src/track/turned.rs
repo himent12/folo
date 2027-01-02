@@ -63,40 +63,17 @@ impl Shape for Gaussian {
     /// The largest squared distance of the centers, in standard deviations of both boxes together.
     type Gate = f64;
 
-    fn gate(least: f32) -> f64 {
-        Gaussian::reach(least as f64)
-    }
-
-    #[inline]
-    fn overlap(&self, other: &Self, reach: f64) -> Option<f32> {
-        self.probiou_within(other, reach).map(|v| v as f32)
-    }
-
-    /// Finite, with sides that the filters can hold.
-    fn is_usable(&self) -> bool {
-        self.at.iter().all(|v| v.is_finite()) && self.at[2] >= 1e-3 && self.at[3] >= 1e-3
-    }
-
-    fn is_in_range(&self) -> bool {
-        self.at[..4].iter().all(|v| v.abs() < 1e9) && self.at[4].is_finite()
-    }
-
-    fn order(&self, other: &Self) -> Ordering {
-        let pairs = self.at.iter().zip(&other.at);
-        pairs.map(|(a, b)| a.total_cmp(b)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
-    }
-
-    fn center(&self) -> (f64, f64) {
-        (self.at[0], self.at[1])
-    }
-
-    fn angle(&self) -> f64 {
-        self.at[4]
-    }
-
-    fn bounds(&self) -> Xyxy {
-        Xyxy::from_array(self.public().aabb())
-    }
+    crate::short_fns!(
+        fn gate(least: f32) -> f64 => Gaussian::reach(least as f64);
+        #[inline] fn overlap(&self, other: &Self, reach: f64) -> Option<f32> => self.probiou_within(other, reach).map(|v| v as f32);
+        fn is_usable(&self) -> bool => self.at.iter().all(|v| v.is_finite()) && self.at[2] >= 1e-3 && self.at[3] >= 1e-3 => "Finite, with sides that the filters can hold.";
+        fn is_in_range(&self) -> bool => self.at[..4].iter().all(|v| v.abs() < 1e9) && self.at[4].is_finite();
+        fn order(&self, other: &Self) -> Ordering => self.at.iter().zip(&other.at).map(|(a, b)| a.total_cmp(b)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
+        fn center(&self) -> (f64, f64) => (self.at[0], self.at[1]);
+        fn angle(&self) -> f64 => self.at[4];
+        fn bounds(&self) -> Xyxy => Xyxy::from_array(self.public().aabb());
+        fn describe(&self, frame: Pixels<'_>, out: &mut [f32]) -> bool => describe_turned_into(frame, self.at, out);
+    );
 
     fn warp(&self, warp: &AffineWarp) -> Self {
         let [cx, cy, w, h, angle] = self.at;
@@ -120,10 +97,6 @@ impl Shape for Gaussian {
     fn between(&self, to: &Self, part: f32) -> Self {
         let part = part as f64;
         Gaussian::new(std::array::from_fn(|k| self.at[k] + part * (to.at[k] - self.at[k])))
-    }
-
-    fn describe(&self, frame: Pixels<'_>, out: &mut [f32]) -> bool {
-        describe_turned_into(frame, self.at, out)
     }
 
     /// With the angle in `[-π/2, π/2)`.
@@ -170,37 +143,19 @@ fn standing(b: &Gaussian) -> [f64; 4] {
 impl<F: SidesFilter> BoxFilter for Turning<F> {
     type Shape = Gaussian;
 
-    fn from_bbox(b: Gaussian) -> Self {
-        let angle = Kalman1D::new(b.at[4], 2.0 * STD_WEIGHT_POS, 10.0 * STD_WEIGHT_VEL);
-        Turning { upright: F::start(standing(&b)), angle }
-    }
-
-    fn predict(&mut self, coasting: bool) {
-        self.upright.step(coasting);
-        self.angle.predict(STD_WEIGHT_POS, STD_WEIGHT_VEL);
-    }
-
-    fn update(&mut self, b: Gaussian) {
-        let b = b.described_like(&self.bbox());
-        self.upright.correct(standing(&b));
-        self.angle.update(b.at[4], STD_WEIGHT_POS);
-    }
-
-    fn bbox(&self) -> Gaussian {
-        let [cx, cy, h, w] = self.upright.sides();
-        Gaussian::new([cx, cy, w, h, self.angle.pos])
-    }
-
-    fn velocity(&self) -> (f32, f32) {
-        self.upright.drift()
-    }
+    crate::short_fns!(
+        fn from_bbox(b: Gaussian) -> Self => { let angle = Kalman1D::new(b.at[4], 2.0 * STD_WEIGHT_POS, 10.0 * STD_WEIGHT_VEL); Turning { upright: F::start(standing(&b)), angle } };
+        fn predict(&mut self, coasting: bool) => { self.upright.step(coasting); self.angle.predict(STD_WEIGHT_POS, STD_WEIGHT_VEL); };
+        fn update(&mut self, b: Gaussian) => { let b = b.described_like(&self.bbox()); self.upright.correct(standing(&b)); self.angle.update(b.at[4], STD_WEIGHT_POS); };
+        fn bbox(&self) -> Gaussian => { let [cx, cy, h, w] = self.upright.sides(); Gaussian::new([cx, cy, w, h, self.angle.pos]) };
+        fn velocity(&self) -> (f32, f32) => self.upright.drift();
+    );
 }
 
 impl<F: Warp> Warp for Turning<F> {
-    fn warp(&mut self, warp: &AffineWarp, along: f64) {
-        self.upright.warp(warp, along + FRAC_PI_2);
-        self.angle.pos = warp.turn(self.angle.pos);
-    }
+    crate::short_fns!(
+        fn warp(&mut self, warp: &AffineWarp, along: f64) => { self.upright.warp(warp, along + FRAC_PI_2); self.angle.pos = warp.turn(self.angle.pos); };
+    );
 }
 
 #[cfg(test)]

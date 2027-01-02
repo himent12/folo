@@ -45,25 +45,38 @@ fn zero_gamma(c: usize, i: &LayerInit) -> Option<Tensor> {
     (!i.is_fused_load()).then(|| Tensor::zeros([c]).requires_grad_())
 }
 
-/// Residual inverted block: depthwise `5×5`, `1×1` to `2·c` with SiLU, `1×1` back to `c`, scaled by `gamma`.
-///
-/// Tensor / child names: `gamma`, `dw`, `expand`, `project`. [`Fuse::fuse_`] folds the BatchNorms and `gamma`.
-pub struct RichStaBlock {
-    /// Depthwise `Conv(c → c, 5×5, g = c)` without activation.
-    pub dw: ConvBnAct,
-    /// `Conv(c → 2·c, 1×1)` with SiLU.
-    pub expand: ConvBnAct,
-    /// `Conv(2·c → c, 1×1)` without activation.
-    pub project: ConvBnAct,
-    /// Zero-initialised 1-D LayerScale `[c]`; `None` once fused.
-    pub gamma: Option<Tensor>,
+crate::pub_structs! {
+    /// Residual inverted block: depthwise `5×5`, `1×1` to `2·c` with SiLU, `1×1` back to `c`, scaled by `gamma`.
+    ///
+    /// Tensor / child names: `gamma`, `dw`, `expand`, `project`. [`Fuse::fuse_`] folds the BatchNorms and `gamma`.
+    pub struct RichStaBlock {
+        pub dw: ConvBnAct => "Depthwise `Conv(c → c, 5×5, g = c)` without activation.",
+        pub expand: ConvBnAct => "`Conv(c → 2·c, 1×1)` with SiLU.",
+        pub project: ConvBnAct => "`Conv(2·c → c, 1×1)` without activation.",
+        pub gamma: Option<Tensor> => "Zero-initialised 1-D LayerScale `[c]`; `None` once fused.",
+    }
+    /// Gated P2 → P3 injection: `x8 + gamma ⊙ sigmoid(gate(x8)) ⊙ proj(SPD(x4))`.
+    ///
+    /// `SPD` rearranges the stride-4 map to stride 8 without dropping a pixel. The gate reads the stride-8 map, so each
+    /// position decides how much fine detail it takes.
+    ///
+    /// Tensor / child names: `gamma`, `proj`, `gate`.
+    pub struct RichStaInject {
+        pub proj: ConvBnAct => "`Conv(4·c4 → c8, 1×1)` on the space-to-depth map, without activation.",
+        pub gate: Conv2d => "`Conv2d(c8 → c8, 1×1, bias)` before the sigmoid.",
+        pub gamma: Option<Tensor> => "Zero-initialised 1-D LayerScale `[c8]`; `None` once fused.",
+    }
+    /// The Rich-STA modules of a [`super::VitStaBackbone`]. Child names: `s4`, `inject`, `s8`, `s16`.
+    pub struct RichSta {
+        pub s4: RichStaBlock => "Refinement of the stride-4 detail.",
+        pub inject: RichStaInject => "Injection of the refined stride-4 detail into stride 8.",
+        pub s8: RichStaBlock => "Refinement of the stride-8 detail, after the injection.",
+        pub s16: RichStaBlock => "Refinement of the stride-16 detail.",
+    }
 }
 
 impl RichStaBlock {
-    /// Build a block of `c` channels.
-    pub fn new(c: usize, init: &mut Init) -> Self {
-        Self::build(c, &mut init.layers())
-    }
+    crate::short_fns!(pub fn new(c: usize, init: &mut Init) -> Self => Self::build(c, &mut init.layers()) => "Build a block of `c` channels.";);
 
     pub(super) fn build(c: usize, i: &mut LayerInit) -> Self {
         Self {
@@ -100,21 +113,6 @@ impl Fuse for RichStaBlock {
         self.expand.fuse_()?;
         fold_gamma(&mut self.project, &mut self.gamma)
     }
-}
-
-/// Gated P2 → P3 injection: `x8 + gamma ⊙ sigmoid(gate(x8)) ⊙ proj(SPD(x4))`.
-///
-/// `SPD` rearranges the stride-4 map to stride 8 without dropping a pixel. The gate reads the stride-8 map, so each
-/// position decides how much fine detail it takes.
-///
-/// Tensor / child names: `gamma`, `proj`, `gate`.
-pub struct RichStaInject {
-    /// `Conv(4·c4 → c8, 1×1)` on the space-to-depth map, without activation.
-    pub proj: ConvBnAct,
-    /// `Conv2d(c8 → c8, 1×1, bias)` before the sigmoid.
-    pub gate: Conv2d,
-    /// Zero-initialised 1-D LayerScale `[c8]`; `None` once fused.
-    pub gamma: Option<Tensor>,
 }
 
 impl RichStaInject {
@@ -154,18 +152,6 @@ impl Fuse for RichStaInject {
     fn fuse_(&mut self) -> Result<()> {
         fold_gamma(&mut self.proj, &mut self.gamma)
     }
-}
-
-/// The Rich-STA modules of a [`super::VitStaBackbone`]. Child names: `s4`, `inject`, `s8`, `s16`.
-pub struct RichSta {
-    /// Refinement of the stride-4 detail.
-    pub s4: RichStaBlock,
-    /// Injection of the refined stride-4 detail into stride 8.
-    pub inject: RichStaInject,
-    /// Refinement of the stride-8 detail, after the injection.
-    pub s8: RichStaBlock,
-    /// Refinement of the stride-16 detail.
-    pub s16: RichStaBlock,
 }
 
 impl_module_children!(RichSta => s4, inject, s8, s16);

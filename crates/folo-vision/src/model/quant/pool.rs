@@ -59,10 +59,7 @@ impl ConvIdentity {
         }
     }
 
-    #[inline]
-    fn matches(&self, conv: ConvView<'_>) -> bool {
-        *self == Self::from_view(conv)
-    }
+    crate::short_fns!(#[inline] fn matches(&self, conv: ConvView<'_>) -> bool => *self == Self::from_view(conv););
 }
 
 /// Cached packed [`QConv`] for one deterministic walk step inside a [`ScratchPool`].
@@ -118,14 +115,10 @@ pub(crate) struct StemCacheEntry {
 }
 
 impl StemCacheEntry {
-    #[inline]
-    fn matches(&self, conv: &ConvBnAct) -> bool {
-        self.id.matches(ConvView::from_cba(conv)) && self.liveness.is_live()
-    }
-
-    fn new(conv: &ConvBnAct, liveness: StemLiveness, stem: Arc<QStem>) -> Self {
-        StemCacheEntry { id: ConvIdentity::from_view(ConvView::from_cba(conv)), liveness, stem }
-    }
+    crate::short_fns!(
+        #[inline] fn matches(&self, conv: &ConvBnAct) -> bool => self.id.matches(ConvView::from_cba(conv)) && self.liveness.is_live();
+        fn new(conv: &ConvBnAct, liveness: StemLiveness, stem: Arc<QStem>) -> Self => StemCacheEntry { id: ConvIdentity::from_view(ConvView::from_cba(conv)), liveness, stem };
+    );
 }
 
 /// Single-threaded reusable C4 buffer slab and per-step packed-weight cache used by one active int8 forward pass.
@@ -142,20 +135,14 @@ pub(crate) struct ScratchPool {
 }
 
 impl ScratchPool {
-    /// Whether `conv_cache[step]` already holds the exact live packed [`QConv`] for `(conv, parts, allow_decouple)`.
-    #[inline]
-    pub(crate) fn conv_hit(
-        &self,
-        step: usize,
-        conv: ConvView<'_>,
-        parts: &[(&Arc<[Grid]>, usize, usize)],
-        allow_decouple: bool,
-    ) -> bool {
-        self.conv_cache
-            .get(step)
-            .and_then(Option::as_ref)
-            .is_some_and(|e| e.matches(conv, parts, allow_decouple))
-    }
+    crate::short_fns!(
+        #[inline] pub(crate) fn conv_hit(&self, step: usize, conv: ConvView<'_>, parts: &[(&Arc<[Grid]>, usize, usize)], allow_decouple: bool) -> bool => self.conv_cache.get(step).and_then(Option::as_ref).is_some_and(|e| e.matches(conv, parts, allow_decouple)) => "Whether `conv_cache[step]` already holds the exact live packed [`QConv`] for `(conv, parts, allow_decouple)`.";
+        #[inline] pub(crate) fn conv_at(&self, step: usize) -> &QConv => &self.conv_cache[step].as_ref().expect("conv_cache populated").conv => "Borrow the cached [`QConv`] at `step` (caller verified hit or just stored it).";
+        #[inline] pub(crate) fn stem_hit(&self, conv: &ConvBnAct) -> bool => self.stem_cache.as_ref().is_some_and(|e| e.matches(conv)) => "Whether `stem_cache` already holds the exact live packed [`QStem`] for `conv`.";
+        pub(crate) fn store_stem(&mut self, conv: &ConvBnAct, liveness: StemLiveness, stem: Arc<QStem>) => self.stem_cache = Some(StemCacheEntry::new(conv, liveness, stem)) => "Store packed `stem` (with its `derived` liveness token) in `stem_cache`.";
+        #[inline] pub(crate) fn stem(&self) -> &QStem => &self.stem_cache.as_ref().expect("stem_cache populated").stem => "Borrow the cached [`QStem`] (caller verified hit or just stored it).";
+        #[inline] pub(crate) fn boundary_slot(&self, step: usize) -> Option<usize> => self.boundary_slots.get(step).copied().filter(|&v| v != u16::MAX).map(usize::from) => "Cached boundary table index for walk step `step`, if recorded.";
+    );
 
     /// Store packed `qconv` (with its `derived` liveness token) at `conv_cache[step]`.
     pub(crate) fn store_conv(
@@ -171,35 +158,6 @@ impl ScratchPool {
             self.conv_cache.resize_with(step + 1, || None);
         }
         self.conv_cache[step] = Some(ConvCacheEntry::new(conv, parts, allow_decouple, liveness, qconv));
-    }
-
-    /// Borrow the cached [`QConv`] at `step` (caller verified hit or just stored it).
-    #[inline]
-    pub(crate) fn conv_at(&self, step: usize) -> &QConv {
-        &self.conv_cache[step].as_ref().expect("conv_cache populated").conv
-    }
-
-    /// Whether `stem_cache` already holds the exact live packed [`QStem`] for `conv`.
-    #[inline]
-    pub(crate) fn stem_hit(&self, conv: &ConvBnAct) -> bool {
-        self.stem_cache.as_ref().is_some_and(|e| e.matches(conv))
-    }
-
-    /// Store packed `stem` (with its `derived` liveness token) in `stem_cache`.
-    pub(crate) fn store_stem(&mut self, conv: &ConvBnAct, liveness: StemLiveness, stem: Arc<QStem>) {
-        self.stem_cache = Some(StemCacheEntry::new(conv, liveness, stem));
-    }
-
-    /// Borrow the cached [`QStem`] (caller verified hit or just stored it).
-    #[inline]
-    pub(crate) fn stem(&self) -> &QStem {
-        &self.stem_cache.as_ref().expect("stem_cache populated").stem
-    }
-
-    /// Cached boundary table index for walk step `step`, if recorded.
-    #[inline]
-    pub(crate) fn boundary_slot(&self, step: usize) -> Option<usize> {
-        self.boundary_slots.get(step).copied().filter(|&v| v != u16::MAX).map(usize::from)
     }
 
     /// Record boundary table index `slot` for walk step `step`.
@@ -274,15 +232,11 @@ impl ScratchPool {
         }
     }
 
-    #[inline]
-    pub(crate) fn slice(&self, slot: u16) -> &[u32] {
-        &self.slots[slot as usize].buf
-    }
-
-    #[inline]
-    fn inc_ref(&mut self, slot: u16) {
-        self.slots[slot as usize].refs += 1;
-    }
+    crate::short_fns!(
+        #[inline] pub(crate) fn slice(&self, slot: u16) -> &[u32] => &self.slots[slot as usize].buf;
+        #[inline] fn inc_ref(&mut self, slot: u16) => { self.slots[slot as usize].refs += 1; };
+        pub(crate) fn stats(&self) -> ScratchStats => self.stats;
+    );
 
     #[inline]
     fn dec_ref(&mut self, slot: u16) {
@@ -294,10 +248,6 @@ impl ScratchPool {
             self.free_slots.push(slot);
             self.return_buf(buf);
         }
-    }
-
-    pub(crate) fn stats(&self) -> ScratchStats {
-        self.stats
     }
 
     /// Trim excess retained buffers when returning a pool to [`super::Int8Plan`] after a huge batch.
@@ -330,33 +280,17 @@ pub(crate) struct SlotHandle {
 }
 
 impl SlotHandle {
-    pub(crate) fn new(pool: &Rc<RefCell<ScratchPool>>, buf: Vec<u32>) -> Self {
-        let slot = pool.borrow_mut().insert_slot(buf);
-        SlotHandle { pool: Rc::clone(pool), slot }
-    }
-
-    #[inline]
-    pub(crate) fn slot(&self) -> u16 {
-        self.slot
-    }
-
-    #[inline]
-    pub(crate) fn pool(&self) -> &Rc<RefCell<ScratchPool>> {
-        &self.pool
-    }
+    crate::short_fns!(
+        pub(crate) fn new(pool: &Rc<RefCell<ScratchPool>>, buf: Vec<u32>) -> Self => { let slot = pool.borrow_mut().insert_slot(buf); SlotHandle { pool: Rc::clone(pool), slot } };
+        #[inline] pub(crate) fn slot(&self) -> u16 => self.slot;
+        #[inline] pub(crate) fn pool(&self) -> &Rc<RefCell<ScratchPool>> => &self.pool;
+    );
 }
 
 impl Clone for SlotHandle {
-    #[inline]
-    fn clone(&self) -> Self {
-        self.pool.borrow_mut().inc_ref(self.slot);
-        SlotHandle { pool: Rc::clone(&self.pool), slot: self.slot }
-    }
+    crate::short_fns!(#[inline] fn clone(&self) -> Self => { self.pool.borrow_mut().inc_ref(self.slot); SlotHandle { pool: Rc::clone(&self.pool), slot: self.slot } };);
 }
 
 impl Drop for SlotHandle {
-    #[inline]
-    fn drop(&mut self) {
-        self.pool.borrow_mut().dec_ref(self.slot);
-    }
+    crate::short_fns!(#[inline] fn drop(&mut self) => self.pool.borrow_mut().dec_ref(self.slot););
 }

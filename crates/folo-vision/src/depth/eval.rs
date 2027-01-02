@@ -12,38 +12,31 @@ use super::DepthRange;
 use crate::error::{Error, Result};
 use crate::task_head::host_f32;
 
-/// How [`DepthEvaluator`] compares depths.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DepthEvalConfig {
-    /// Measured depths outside this range do not count, and predictions are clipped to it.
-    #[serde(flatten)]
-    pub range: DepthRange,
-    /// Multiplies each prediction by the median of the measured depths over the median of the predicted ones, before
-    /// clipping. For models that predict depth up to an unknown scale. A prediction whose median is not finite and above
-    /// 0 has no such scale and stays as it is.
-    pub median_scaling: bool,
-}
-
-/// The usual depth metrics. Lower is better for all but the three accuracies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct DepthMetrics {
-    /// Mean of `|p - t| / t`.
-    pub abs_rel: f64,
-    /// Mean of `(p - t)^2 / t`.
-    pub sq_rel: f64,
-    /// Root of the mean of `(p - t)^2`.
-    pub rmse: f64,
-    /// Root of the mean of `d^2`, where `d = ln(p) - ln(t)`.
-    pub rmse_log: f64,
-    /// `100 * sqrt(mean(d^2) - mean(d)^2)`, as on the KITTI benchmark. A wrong overall scale does not change it.
-    pub silog: f64,
-    /// Fraction of the pixels where `max(p / t, t / p) < 1.25`.
-    pub delta1: f64,
-    /// The same with `1.25^2`.
-    pub delta2: f64,
-    /// The same with `1.25^3`.
-    pub delta3: f64,
+pub_structs! {
+    /// How [`DepthEvaluator`] compares depths.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct DepthEvalConfig {
+        #[serde(flatten)] pub range: DepthRange => "Measured depths outside this range do not count, and predictions are clipped to it.",
+        pub median_scaling: bool => "Multiplies each prediction by the median of the measured depths over the median of the predicted ones, before clipping. For models that predict depth up to an unknown scale. A prediction whose median is not finite and above 0 has no such scale and stays as it is.",
+    }
+    /// The usual depth metrics. Lower is better for all but the three accuracies.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct DepthMetrics {
+        pub abs_rel: f64 => "Mean of `|p - t| / t`.", pub sq_rel: f64 => "Mean of `(p - t)^2 / t`.",
+        pub rmse: f64 => "Root of the mean of `(p - t)^2`.", pub rmse_log: f64 => "Root of the mean of `d^2`, where `d = ln(p) - ln(t)`.",
+        pub silog: f64 => "`100 * sqrt(mean(d^2) - mean(d)^2)`, as on the KITTI benchmark. A wrong overall scale does not change it.",
+        pub delta1: f64 => "Fraction of the pixels where `max(p / t, t / p) < 1.25`.",
+        pub delta2: f64 => "The same with `1.25^2`.", pub delta3: f64 => "The same with `1.25^3`.",
+    }
+    /// What [`DepthEvaluator::compute`] returns.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize)]
+    pub struct DepthReport {
+        pub metrics: DepthMetrics => "Each metric, averaged over the images. All 0 when there are none.",
+        pub images: usize => "Images that count.", pub skipped: usize => "Images without a usable measured depth.",
+        pub in_range_share: f64 => "Fraction of all measured depths that are in the range, so that count. Few of them make the metrics say little.",
+        pub unreadable: Vec<Unreadable> => "Images that could not be read.",
+    }
 }
 
 impl DepthMetrics {
@@ -56,21 +49,6 @@ impl DepthMetrics {
         let DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 } = self;
         [abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3]
     }
-}
-
-/// What [`DepthEvaluator::compute`] returns.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct DepthReport {
-    /// Each metric, averaged over the images. All 0 when there are none.
-    pub metrics: DepthMetrics,
-    /// Images that count.
-    pub images: usize,
-    /// Images without a usable measured depth.
-    pub skipped: usize,
-    /// Fraction of all measured depths that are in the range, so that count. Few of them make the metrics say little.
-    pub in_range_share: f64,
-    /// Images that could not be read.
-    pub unreadable: Vec<Unreadable>,
 }
 
 /// Collects depth metrics image by image. Every image has the same weight, however many depths were measured in it.

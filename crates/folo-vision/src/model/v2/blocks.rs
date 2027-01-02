@@ -49,23 +49,83 @@ pub fn space_to_depth_2x2(x: &Tensor) -> Result<Tensor> {
     Ok(x.space_to_depth_2x2()?)
 }
 
-/// Lossless `SPD(2×2)` + `Conv1×1(4·c_in → c_out)` stem (or standard `Conv3×3 s=2` when `spd == false`).
-pub struct StemV2 {
-    /// The convolution after optional `SPD(2×2)`.
-    pub conv: ConvBnAct,
-    /// Whether `space_to_depth_2x2` runs before `conv`.
-    pub spd: bool,
+crate::pub_structs! {
+    /// Lossless `SPD(2×2)` + `Conv1×1(4·c_in → c_out)` stem (or standard `Conv3×3 s=2` when `spd == false`).
+    pub struct StemV2 {
+        pub conv: ConvBnAct => "The convolution after optional `SPD(2×2)`.",
+        pub spd: bool => "Whether `space_to_depth_2x2` runs before `conv`.",
+    }
+    /// Training-time branches of [`WsQARepConv3x3`].
+    pub struct QARepBranches {
+        pub w3x3: Tensor => "Isotropic `3×3` branch weight, `[Cout, Cin, 3, 3]`.",
+        pub w1x3: Tensor => "Horizontal strip `1×3` branch weight, `[Cout, Cin, 1, 3]`.",
+        pub w3x1: Tensor => "Vertical strip `3×1` branch weight, `[Cout, Cin, 3, 1]`.",
+        pub w1x1: Tensor => "Pointwise `1×1` branch weight, `[Cout, Cin, 1, 1]`.",
+        pub gamma_id: Option<Tensor> => "Per-channel learnable identity scale `[Cout]` (present iff `Cin == Cout`, initialized to `1.0`).",
+        eye_cache: Option<RwLock<Tensor>>,
+    }
+    /// Weight-Space Quantization-Aware Reparameterized `3×3` convolution (`WS-QARepConv3x3`).
+    ///
+    /// During training, the five linear branches (`3×3`, `1×3`, `3×1`, `1×1`, and per-channel identity
+    /// `γ_id · I` when `c_in == c_out`) sum **in weight space** into a single effective `3×3` kernel `W_eff`
+    /// before one shared post-sum BatchNorm + SiLU:
+    ///
+    /// ```text
+    /// W_eff = W_3x3 + pad(W_1x3) + pad(W_3x1) + pad(W_1x1) + diag_3x3(γ_id)
+    /// y = act(BN_post(conv3x3(x, W_eff)))
+    /// ```
+    ///
+    /// Forward outputs and gradients are algebraically identical to running 5 separate branches in activation
+    /// space and summing before `BN_post`, at 1× activation compute/VRAM. Calling [`Fuse::fuse_`] folds
+    /// `W_eff` and `BN_post` into one standard dense `Conv2d(3×3)` + bias + activation (zero residual `Add`s).
+    pub struct WsQARepConv3x3 {
+        pub branches: Option<QARepBranches> => "Active multi-branch training parameters (`None` after [`Fuse::fuse_`]).",
+        pub bn: Option<BatchNorm2d> => "Single post-sum BatchNorm (`None` after [`Fuse::fuse_`]).",
+        pub fused: Option<Conv2d> => "Fused inference dense `3×3` conv (`Some` after [`Fuse::fuse_`]).",
+        pub act: Activation => "Post-BN activation (SiLU by default).",
+        pub in_channels: usize => "Input channels.",
+        pub out_channels: usize => "Output channels.",
+    }
+    /// Hardware-aligned QARep-CSP / Rep-ELAN block (`FoloBlock`).
+    ///
+    /// Enforces two hardware invariants:
+    /// 1. Every `c_mid` is a multiple of 16 (`≥ 16` on `n`, `≥ 32` on `s`).
+    /// 2. `cv2` reads at most 3 concat parts (`[cv1_out, (y_mid), y_last]`), staying inside `MAX_CAT_PARTS = 4`
+    ///    for zero-copy `forward_cat`.
+    pub struct FoloBlock {
+        pub cv1: ConvBnAct => "`Conv(c1 → 2·c_mid, 1×1)` with SiLU.",
+        pub reps: ModuleList<WsQARepConv3x3> => "`m` sequential [`WsQARepConv3x3`] layers (`c_mid → c_mid`).",
+        pub cv2: ConvBnAct => "`Conv((2 + taps)·c_mid → c2, 1×1)` with SiLU (`taps = 1` for `m <= 2`, else `2`).",
+        pub c_mid: usize => "Mid-branch width (`% 16 == 0`).",
+    }
+    /// Linear `O(N·M)` hypergraph global context at P5 (`HyperACE-Lite`), replacing `C2PSA`.
+    ///
+    /// Aggregates `N = H·W` spatial tokens into `M` semantic hyperedges (`M = 16/32`), refines the `M`
+    /// hyperedges with a compact FFN, broadcasts back to `P5` with a residual skip, and returns the
+    /// pooled scene summary `g_scene ∈ [B, C_g]` for relocated [`FullPadGate`] head-input modulation.
+    pub struct HyperContext {
+        pub av_proj: ConvBnAct => "Fused `Conv(c5 → m_edges + c_g, 1×1, act=none)`.",
+        pub pe: Option<ConvBnAct> => "Optional fused-friendly `DWConv5×5(c_g → c_g, g=c_g, act=Identity)` residual PE on `V` (`spatial_pe`).",
+        pub ffn1: Linear => "First hyperedge FFN projection (`c_g → c_g`).",
+        pub ffn2: Linear => "Second hyperedge FFN projection (`c_g → c_g`).",
+        pub out_proj: ConvBnAct => "Output projection `Conv(c_g → c5, 1×1, act=none)`.",
+        pub m_edges: usize => "Number of hyperedges `M`.",
+        pub c_g: usize => "Hyperedge channel width `c_g = c5 / 2`.",
+    }
+    /// Zero-initialised global-context FiLM gate (`FullPAD-Lite`) applied strictly at `f32` head inputs
+    /// (after `neck.down3`/`neck.down4` taps so the CPU int8 neck has zero float barriers).
+    ///
+    /// Computes `feat * (1 + tanh(proj(g_scene)))`. With `proj` zero-initialised, step 0 is exact identity.
+    pub struct FullPadGate {
+        pub proj: Linear => "Linear projection `c_g → c_tgt`, zero-initialised for exact identity start.",
+        pub c_tgt: usize => "Target feature channel count.",
+    }
 }
 
 impl StemV2 {
-    /// Build a v2 stem (`SPD + 1×1` when `spd`, else standard `3×3 s=2`).
-    pub fn new(c_in: usize, c_out: usize, spd: bool, init: &mut Init) -> Self {
-        Self::build(c_in, c_out, spd, &mut init.layers())
-    }
-
-    pub(super) fn build(c_in: usize, c_out: usize, spd: bool, init: &mut LayerInit) -> Self {
-        let conv = if spd { init.conv(4 * c_in, c_out, 1, 1) } else { init.conv(c_in, c_out, 3, 2) };
-        StemV2 { conv, spd }
+    crate::short_fns! {
+        pub fn new(c_in: usize, c_out: usize, spd: bool, init: &mut Init) -> Self => Self::build(c_in, c_out, spd, &mut init.layers()) => "Build a v2 stem (`SPD + 1×1` when `spd`, else standard `3×3 s=2`).";
+        pub(super) fn build(c_in: usize, c_out: usize, spd: bool, init: &mut LayerInit) -> Self => StemV2 { conv: if spd { init.conv(4 * c_in, c_out, 1, 1) } else { init.conv(c_in, c_out, 3, 2) }, spd } => "Builds a v2 stem from `LayerInit`.";
     }
 }
 
@@ -96,22 +156,6 @@ impl Forward for StemV2 {
     }
 }
 
-/// Training-time branches of [`WsQARepConv3x3`].
-pub struct QARepBranches {
-    /// Isotropic `3×3` branch weight, `[Cout, Cin, 3, 3]`.
-    pub w3x3: Tensor,
-    /// Horizontal strip `1×3` branch weight, `[Cout, Cin, 1, 3]`.
-    pub w1x3: Tensor,
-    /// Vertical strip `3×1` branch weight, `[Cout, Cin, 3, 1]`.
-    pub w3x1: Tensor,
-    /// Pointwise `1×1` branch weight, `[Cout, Cin, 1, 1]`.
-    pub w1x1: Tensor,
-    /// Per-channel learnable identity scale `[Cout]` (present iff `Cin == Cout`, initialized to `1.0`).
-    pub gamma_id: Option<Tensor>,
-    /// Cached `[C, C]` identity matrix on the active `(device, dtype)` (never a saved buffer).
-    eye_cache: Option<RwLock<Tensor>>,
-}
-
 impl QARepBranches {
     fn eye_on(&self, dev: Device, dt: DType, c: usize) -> Result<Tensor> {
         let lock = self.eye_cache.as_ref().expect("eye_cache present iff gamma_id is Some");
@@ -127,47 +171,11 @@ impl QARepBranches {
     }
 }
 
-/// Weight-Space Quantization-Aware Reparameterized `3×3` convolution (`WS-QARepConv3x3`).
-///
-/// During training, the five linear branches (`3×3`, `1×3`, `3×1`, `1×1`, and per-channel identity
-/// `γ_id · I` when `c_in == c_out`) sum **in weight space** into a single effective `3×3` kernel `W_eff`
-/// before one shared post-sum BatchNorm + SiLU:
-///
-/// ```text
-/// W_eff = W_3x3 + pad(W_1x3) + pad(W_3x1) + pad(W_1x1) + diag_3x3(γ_id)
-/// y = act(BN_post(conv3x3(x, W_eff)))
-/// ```
-///
-/// Forward outputs and gradients are algebraically identical to running 5 separate branches in activation
-/// space and summing before `BN_post`, at 1× activation compute/VRAM. Calling [`Fuse::fuse_`] folds
-/// `W_eff` and `BN_post` into one standard dense `Conv2d(3×3)` + bias + activation (zero residual `Add`s).
-pub struct WsQARepConv3x3 {
-    /// Active multi-branch training parameters (`None` after [`Fuse::fuse_`]).
-    pub branches: Option<QARepBranches>,
-    /// Single post-sum BatchNorm (`None` after [`Fuse::fuse_`]).
-    pub bn: Option<BatchNorm2d>,
-    /// Fused inference dense `3×3` conv (`Some` after [`Fuse::fuse_`]).
-    pub fused: Option<Conv2d>,
-    /// Post-BN activation (SiLU by default).
-    pub act: Activation,
-    /// Input channels.
-    pub in_channels: usize,
-    /// Output channels.
-    pub out_channels: usize,
-}
-
 impl WsQARepConv3x3 {
-    /// Construct a `WS-QARepConv3x3(c_in → c_out)` with SiLU activation.
-    ///
-    /// Each of the four conv branches is Kaiming-uniform initialised with variance scaled by `1/4`
-    /// (`bound = 0.5 / sqrt(fan_in_branch)`) so the summed `W_eff` starts at unit variance alongside `γ_id = 1`.
-    pub fn new(c_in: usize, c_out: usize, init_ctx: &mut Init) -> Self {
-        Self::build(c_in, c_out, &mut init_ctx.layers())
-    }
-
-    /// Construct a `WS-QARepConv3x3(c_in → c_out)` with an explicit activation.
-    pub fn with_act(c_in: usize, c_out: usize, act: Activation, init_ctx: &mut Init) -> Self {
-        Self { act, ..Self::new(c_in, c_out, init_ctx) }
+    crate::short_fns! {
+        pub fn new(c_in: usize, c_out: usize, init_ctx: &mut Init) -> Self => Self::build(c_in, c_out, &mut init_ctx.layers()) => "Construct a `WS-QARepConv3x3(c_in → c_out)` with SiLU activation.\n\nEach of the four conv branches is Kaiming-uniform initialised with variance scaled by `1/4` (`bound = 0.5 / sqrt(fan_in_branch)`) so the summed `W_eff` starts at unit variance alongside `γ_id = 1`.";
+        pub fn with_act(c_in: usize, c_out: usize, act: Activation, init_ctx: &mut Init) -> Self => Self { act, ..Self::new(c_in, c_out, init_ctx) } => "Construct a `WS-QARepConv3x3(c_in → c_out)` with an explicit activation.";
+        pub fn is_fused(&self) -> bool => self.fused.is_some() => "True once [`Fuse::fuse_`] has collapsed all branches and `BN_post` into a single `Conv2d`.";
     }
 
     pub(super) fn build(c_in: usize, c_out: usize, init_ctx: &mut LayerInit) -> Self {
@@ -205,11 +213,6 @@ impl WsQARepConv3x3 {
             in_channels: c_in,
             out_channels: c_out,
         }
-    }
-
-    /// True once [`Fuse::fuse_`] has collapsed all branches and `BN_post` into a single `Conv2d`.
-    pub fn is_fused(&self) -> bool {
-        self.fused.is_some()
     }
 
     /// Assemble the effective `3×3` weight tensor `W_eff` in weight space (differentiable during training).
@@ -323,27 +326,11 @@ impl Fuse for WsQARepConv3x3 {
     }
 }
 
-/// Hardware-aligned QARep-CSP / Rep-ELAN block (`FoloBlock`).
-///
-/// Enforces two hardware invariants:
-/// 1. Every `c_mid` is a multiple of 16 (`≥ 16` on `n`, `≥ 32` on `s`).
-/// 2. `cv2` reads at most 3 concat parts (`[cv1_out, (y_mid), y_last]`), staying inside `MAX_CAT_PARTS = 4`
-///    for zero-copy `forward_cat`.
-pub struct FoloBlock {
-    /// `Conv(c1 → 2·c_mid, 1×1)` with SiLU.
-    pub cv1: ConvBnAct,
-    /// `m` sequential [`WsQARepConv3x3`] layers (`c_mid → c_mid`).
-    pub reps: ModuleList<WsQARepConv3x3>,
-    /// `Conv((2 + taps)·c_mid → c2, 1×1)` with SiLU (`taps = 1` for `m <= 2`, else `2`).
-    pub cv2: ConvBnAct,
-    /// Mid-branch width (`% 16 == 0`).
-    pub c_mid: usize,
-}
-
 impl FoloBlock {
-    /// Build `FoloBlock(c1 → c2, m, c_mid)`.
-    pub fn new(c1: usize, c2: usize, m: usize, c_mid: usize, init: &mut Init) -> Self {
-        Self::build(c1, c2, m, c_mid, &mut init.layers())
+    crate::short_fns! {
+        pub fn new(c1: usize, c2: usize, m: usize, c_mid: usize, init: &mut Init) -> Self => Self::build(c1, c2, m, c_mid, &mut init.layers()) => "Build `FoloBlock(c1 → c2, m, c_mid)`.";
+        pub fn forward_cat(&self, xs: &[&Tensor]) -> Result<Tensor> => self.finish(self.cv1.forward_cat(xs)?) => "Forward reading concatenated inputs `xs` without materialising `cat(xs)` when fused.";
+        pub(super) fn forward_upcat(&self, low: &Tensor, skip: &Tensor, detail: Option<&Tensor>) -> Result<Tensor> => self.finish(crate::model::blocks::project_neck(&self.cv1, low, skip, detail)?) => "Applies fused upsample-concat neck entry projection and finishes the block.";
     }
 
     pub(super) fn build(c1: usize, c2: usize, m: usize, c_mid: usize, init: &mut LayerInit) -> Self {
@@ -353,20 +340,6 @@ impl FoloBlock {
         let reps = (0..m).map(|_| WsQARepConv3x3::build(c_mid, c_mid, init)).collect();
         let cv2 = init.conv((2 + taps) * c_mid, c2, 1, 1);
         FoloBlock { cv1, reps: ModuleList::with_prefix("rep", reps), cv2, c_mid }
-    }
-
-    /// Forward reading concatenated inputs `xs` without materialising `cat(xs)` when fused.
-    pub fn forward_cat(&self, xs: &[&Tensor]) -> Result<Tensor> {
-        self.finish(self.cv1.forward_cat(xs)?)
-    }
-
-    pub(super) fn forward_upcat(
-        &self,
-        low: &Tensor,
-        skip: &Tensor,
-        detail: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        self.finish(crate::model::blocks::project_neck(&self.cv1, low, skip, detail)?)
     }
 
     fn finish(&self, y: Tensor) -> Result<Tensor> {
@@ -396,39 +369,12 @@ impl Forward for FoloBlock {
     }
 }
 
-/// Linear `O(N·M)` hypergraph global context at P5 (`HyperACE-Lite`), replacing `C2PSA`.
-///
-/// Aggregates `N = H·W` spatial tokens into `M` semantic hyperedges (`M = 16/32`), refines the `M`
-/// hyperedges with a compact FFN, broadcasts back to `P5` with a residual skip, and returns the
-/// pooled scene summary `g_scene ∈ [B, C_g]` for relocated [`FullPadGate`] head-input modulation.
-pub struct HyperContext {
-    /// Fused `Conv(c5 → m_edges + c_g, 1×1, act=none)`.
-    pub av_proj: ConvBnAct,
-    /// Optional fused-friendly `DWConv5×5(c_g → c_g, g=c_g, act=Identity)` residual PE on `V` (`spatial_pe`).
-    pub pe: Option<ConvBnAct>,
-    /// First hyperedge FFN projection (`c_g → c_g`).
-    pub ffn1: Linear,
-    /// Second hyperedge FFN projection (`c_g → c_g`).
-    pub ffn2: Linear,
-    /// Output projection `Conv(c_g → c5, 1×1, act=none)`.
-    pub out_proj: ConvBnAct,
-    /// Number of hyperedges `M`.
-    pub m_edges: usize,
-    /// Hyperedge channel width `c_g = c5 / 2`.
-    pub c_g: usize,
-}
-
 use super::{cast_if_no_autocast, to_f32 as to_f32_if_needed};
 
 impl HyperContext {
-    /// Build `HyperContext(c5, m_edges)` without spatial positional encoding.
-    pub fn new(c5: usize, m_edges: usize, init_ctx: &mut Init) -> Self {
-        Self::new_with_pe(c5, m_edges, false, init_ctx)
-    }
-
-    /// Build `HyperContext(c5, m_edges)`, adding `DWConv5×5` PE on `V` when `spatial_pe == true`.
-    pub fn new_with_pe(c5: usize, m_edges: usize, spatial_pe: bool, init_ctx: &mut Init) -> Self {
-        Self::build(c5, m_edges, spatial_pe, &mut init_ctx.layers())
+    crate::short_fns! {
+        pub fn new(c5: usize, m_edges: usize, init_ctx: &mut Init) -> Self => Self::new_with_pe(c5, m_edges, false, init_ctx) => "Build `HyperContext(c5, m_edges)` without spatial positional encoding.";
+        pub fn new_with_pe(c5: usize, m_edges: usize, spatial_pe: bool, init_ctx: &mut Init) -> Self => Self::build(c5, m_edges, spatial_pe, &mut init_ctx.layers()) => "Build `HyperContext(c5, m_edges)`, adding `DWConv5×5` PE on `V` when `spatial_pe == true`.";
     }
 
     pub(super) fn build(c5: usize, m_edges: usize, spatial_pe: bool, init_ctx: &mut LayerInit) -> Self {
@@ -733,17 +679,6 @@ impl Forward for HyperContext {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(self.forward_with_scene(x)?.0)
     }
-}
-
-/// Zero-initialised global-context FiLM gate (`FullPAD-Lite`) applied strictly at `f32` head inputs
-/// (after `neck.down3`/`neck.down4` taps so the CPU int8 neck has zero float barriers).
-///
-/// Computes `feat * (1 + tanh(proj(g_scene)))`. With `proj` zero-initialised, step 0 is exact identity.
-pub struct FullPadGate {
-    /// Linear projection `c_g → c_tgt`, zero-initialised for exact identity start.
-    pub proj: Linear,
-    /// Target feature channel count.
-    pub c_tgt: usize,
 }
 
 impl FullPadGate {

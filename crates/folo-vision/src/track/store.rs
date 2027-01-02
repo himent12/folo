@@ -104,15 +104,14 @@ impl<F: BoxFilter, M: Memory<F>> Track<F, M> {
     }
 }
 
-/// The three association rounds of [`TrackStore::two_stage`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Stage {
-    /// Active and lost tracks against high-confidence detections.
-    High,
-    /// Active tracks that are still unmatched against low-confidence detections.
-    Low,
-    /// Tentative tracks against the high-confidence detections that are left.
-    Tentative,
+crate::pub_enums! {
+    /// The three association rounds of [`TrackStore::two_stage`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Stage {
+        High => "Active and lost tracks against high-confidence detections.",
+        Low => "Active tracks that are still unmatched against low-confidence detections.",
+        Tentative => "Tentative tracks against the high-confidence detections that are left.",
+    }
 }
 
 /// Where the two-stage trackers differ. `id_of` maps a detection's index in `dets` to its canonical index.
@@ -147,67 +146,18 @@ pub(crate) struct TrackStore<F = KalmanBox, M = ()> {
 }
 
 impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
-    pub(super) fn new() -> Self {
-        TrackStore {
-            frame_id: 0,
-            next_id: 1,
-            skipped: 0,
-            frames: 1,
-            tracked: Vec::new(),
-            tentative: Vec::new(),
-            lost: Vec::new(),
-        }
-    }
-
-    pub(super) fn reset(&mut self) {
-        (self.frame_id, self.next_id, self.skipped, self.frames) = (0, 1, 0, 1);
-        self.tracked.clear();
-        self.tentative.clear();
-        self.lost.clear();
-    }
-
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Track<F, M>> {
-        self.tracked.iter_mut().chain(&mut self.tentative).chain(&mut self.lost)
-    }
-
-    /// Notes `frames` camera frames without detections for the next update.
-    pub(super) fn skip(&mut self, frames: u32) {
-        self.skipped = self.skipped.saturating_add(frames.into());
-    }
-
-    /// Starts an update and returns how many camera frames it stands for. The tracks do not move yet.
-    pub(super) fn begin(&mut self) -> u64 {
-        self.frames = std::mem::take(&mut self.skipped).saturating_add(1);
-        self.frame_id = self.frame_id.saturating_add(self.frames);
-        self.frames
-    }
-
-    /// Starts an update: every track ages and moves ahead.
-    pub(super) fn advance(&mut self) {
-        let frames = self.begin();
-        for t in self.iter_mut() {
-            t.advance(frames);
-        }
-    }
-
-    pub(super) fn active_tracks(&self) -> Vec<TrackedDetection<Public<F>>> {
-        self.tracked.iter().map(Track::to_detection).collect()
-    }
-
-    /// Between updates, every active track has been matched in the last frame.
-    pub(super) fn active_sources(&self) -> Vec<usize> {
-        self.tracked.iter().map(|t| t.source).collect()
-    }
-
-    pub(super) fn coasting_tracks(&self) -> Vec<CoastingTrack<Public<F>>> {
-        self.lost
-            .iter()
-            .map(|t| CoastingTrack { track: t.to_detection(), time_since_update: t.time_since_update })
-            .collect()
-    }
-
-    pub(super) fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
-        self.tracked.iter().chain(&self.lost).find(|t| t.id == track_id).map(|t| t.kalman.velocity())
+    crate::short_fns! {
+        pub(super) fn new() -> Self => TrackStore { frame_id: 0, next_id: 1, skipped: 0, frames: 1, tracked: Vec::new(), tentative: Vec::new(), lost: Vec::new() } => "Creates an empty track store.";
+        pub(super) fn reset(&mut self) => { (self.frame_id, self.next_id, self.skipped, self.frames) = (0, 1, 0, 1); self.tracked.clear(); self.tentative.clear(); self.lost.clear(); } => "Clears all tracks and resets frame and ID counters.";
+        pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Track<F, M>> => self.tracked.iter_mut().chain(&mut self.tentative).chain(&mut self.lost) => "Iterates mutably over tracked, tentative, and lost tracks.";
+        pub(super) fn skip(&mut self, frames: u32) => { self.skipped = self.skipped.saturating_add(frames.into()); } => "Notes `frames` camera frames without detections for the next update.";
+        pub(super) fn begin(&mut self) -> u64 => { self.frames = std::mem::take(&mut self.skipped).saturating_add(1); self.frame_id = self.frame_id.saturating_add(self.frames); self.frames } => "Starts an update and returns how many camera frames it stands for. The tracks do not move yet.";
+        pub(super) fn advance(&mut self) => { let frames = self.begin(); for t in self.iter_mut() { t.advance(frames); } } => "Starts an update: every track ages and moves ahead.";
+        pub(super) fn active_tracks(&self) -> Vec<TrackedDetection<Public<F>>> => self.tracked.iter().map(Track::to_detection).collect() => "Returns active confirmed track detections.";
+        pub(super) fn active_sources(&self) -> Vec<usize> => self.tracked.iter().map(|t| t.source).collect() => "Between updates, every active track has been matched in the last frame.";
+        pub(super) fn coasting_tracks(&self) -> Vec<CoastingTrack<Public<F>>> => self.lost.iter().map(|t| CoastingTrack { track: t.to_detection(), time_since_update: t.time_since_update }).collect() => "Returns currently coasting lost tracks.";
+        pub(super) fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> => self.tracked.iter().chain(&self.lost).find(|t| t.id == track_id).map(|t| t.kalman.velocity()) => "Returns Kalman velocity for an active or lost track.";
+        pub(super) fn sort(&mut self) => { self.tracked.sort_unstable_by_key(|t| t.id); self.lost.sort_unstable_by_key(|t| t.id); } => "Sorts tracked and lost track lists by ascending ID.";
     }
 
     pub(super) fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection<Public<F>>> {
@@ -242,11 +192,6 @@ impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
         } else {
             self.tentative.push(tr);
         }
-    }
-
-    pub(super) fn sort(&mut self) {
-        self.tracked.sort_unstable_by_key(|t| t.id);
-        self.lost.sort_unstable_by_key(|t| t.id);
     }
 
     /// Matches predicted tracks to the canonical detections `valid`, then starts and retires tracks.

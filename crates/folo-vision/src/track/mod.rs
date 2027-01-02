@@ -52,45 +52,52 @@ pub use self::tasks::{Trackable, Tracked, TrackedPose, TrackedSegment};
 const SEQUENCE_BATCH: usize = 8;
 const CALIBRATED_LOGIT_HEADROOM: f64 = 1.5;
 
-/// Settings for [`ByteTracker`] and [`Predictor::predict_sequence`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrackConfig {
-    /// Minimum score for high-confidence detections (stage-1 association). Default `0.5`.
-    pub high_thresh: f32,
-    /// Minimum score for low-confidence detections (stage-2 occlusion recovery). Default `0.1`.
-    pub low_thresh: f32,
-    /// Minimum score for an unmatched high-confidence detection to spawn a new track. Default `0.6`.
-    pub new_track_thresh: f32,
-    /// Minimum IoU for stage-1 association. Default `0.2`.
-    pub match_iou: f32,
-    /// Minimum IoU for stage-2 occlusion recovery. Default `0.5`.
-    pub second_match_iou: f32,
-    /// Minimum IoU for tentative (unconfirmed) tracks. Default `0.3`.
-    pub tentative_match_iou: f32,
-    /// Maximum consecutive missed frames a lost track coasts before retiring. Default `30`.
-    pub track_buffer: u32,
-    /// Consecutive matched detections required before confirming a new track. Default `1`.
-    pub min_hits: u32,
-    /// Require identical `class_id` when associating detections with tracks. Default `true`.
-    pub class_aware: bool,
-}
+pub_structs! {
+    /// Settings for [`ByteTracker`] and [`Predictor::predict_sequence`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct TrackConfig {
+        pub high_thresh: f32 => "Minimum score for high-confidence detections (stage-1 association). Default `0.5`.",
+        pub low_thresh: f32 => "Minimum score for low-confidence detections (stage-2 occlusion recovery). Default `0.1`.",
+        pub new_track_thresh: f32 => "Minimum score for an unmatched high-confidence detection to spawn a new track. Default `0.6`.",
+        pub match_iou: f32 => "Minimum IoU for stage-1 association. Default `0.2`.",
+        pub second_match_iou: f32 => "Minimum IoU for stage-2 occlusion recovery. Default `0.5`.",
+        pub tentative_match_iou: f32 => "Minimum IoU for tentative (unconfirmed) tracks. Default `0.3`.",
+        pub track_buffer: u32 => "Maximum consecutive missed frames a lost track coasts before retiring. Default `30`.",
+        pub min_hits: u32 => "Consecutive matched detections required before confirming a new track. Default `1`.",
+        pub class_aware: bool => "Require identical `class_id` when associating detections with tracks. Default `true`.",
+    }
 
-impl Default for TrackConfig {
-    fn default() -> Self {
-        TrackConfig {
-            high_thresh: 0.5,
-            low_thresh: 0.1,
-            new_track_thresh: 0.6,
-            match_iou: 0.2,
-            second_match_iou: 0.5,
-            tentative_match_iou: 0.3,
-            track_buffer: 30,
-            min_hits: 1,
-            class_aware: true,
-        }
+    /// External motion or world-model prior box for a specific existing track on the current frame.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct TrackPriorBox {
+        pub track_id: u64 => "Existing track ID (`TrackedDetection::track_id`) to steer before Hungarian association.",
+        pub predicted_bbox: Xyxy => "Predicted bounding box for the current frame in image pixel coordinates.",
+        pub trust: f32 => "Blend weight in `[0.0, 1.0]` (`0.0` ignores the prior; `1.0` uses it directly).",
+    }
+
+    /// Tracked output of one frame from [`Predictor::predict_sequence`].
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct SequenceFrame {
+        pub frame_index: usize => "Zero-based index of this frame in the input slice.",
+        pub width: u32 => "Original frame width in pixels.",
+        pub height: u32 => "Original frame height in pixels.",
+        pub tracks: Vec<TrackedDetection> => "Active confirmed tracked objects on this frame, sorted by ascending `track_id`.",
+        pub timing: Timing => "Per-frame timing breakdown (tracking cost included in `postprocess_ms`).",
     }
 }
+
+impl_default!(TrackConfig {
+    high_thresh: 0.5,
+    low_thresh: 0.1,
+    new_track_thresh: 0.6,
+    match_iou: 0.2,
+    second_match_iou: 0.5,
+    tentative_match_iou: 0.3,
+    track_buffer: 30,
+    min_hits: 1,
+    class_aware: true,
+});
 
 impl TrackConfig {
     /// Validate all thresholds and buffer parameters.
@@ -105,19 +112,11 @@ impl TrackConfig {
         ] {
             check_unit(name, v, true)?;
         }
-        config_error_if!(
-            self.low_thresh > self.high_thresh,
-            "track low_thresh ({}) must not exceed high_thresh ({})",
-            self.low_thresh,
-            self.high_thresh
+        config_checks!(
+            self.low_thresh > self.high_thresh => "track low_thresh ({}) must not exceed high_thresh ({})", self.low_thresh, self.high_thresh;
+            self.new_track_thresh < self.high_thresh => "track new_track_thresh ({}) must be >= high_thresh ({})", self.new_track_thresh, self.high_thresh;
+            self.min_hits == 0 => "track min_hits must be at least 1";
         );
-        config_error_if!(
-            self.new_track_thresh < self.high_thresh,
-            "track new_track_thresh ({}) must be >= high_thresh ({})",
-            self.new_track_thresh,
-            self.high_thresh
-        );
-        config_error_if!(self.min_hits == 0, "track min_hits must be at least 1");
         Ok(())
     }
 }
@@ -150,86 +149,19 @@ pub struct CoastingTrack<B = Xyxy> {
     pub time_since_update: u32,
 }
 
-/// External motion or world-model prior box for a specific existing track on the current frame.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TrackPriorBox {
-    /// Existing track ID (`TrackedDetection::track_id`) to steer before Hungarian association.
-    pub track_id: u64,
-    /// Predicted bounding box for the current frame in image pixel coordinates.
-    pub predicted_bbox: Xyxy,
-    /// Blend weight in `[0.0, 1.0]` (`0.0` ignores the prior; `1.0` uses it directly).
-    pub trust: f32,
-}
-
-/// Tracked output of one frame from [`Predictor::predict_sequence`].
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct SequenceFrame {
-    /// Zero-based index of this frame in the input slice.
-    pub frame_index: usize,
-    /// Original frame width in pixels.
-    pub width: u32,
-    /// Original frame height in pixels.
-    pub height: u32,
-    /// Active confirmed tracked objects on this frame, sorted by ascending `track_id`.
-    pub tracks: Vec<TrackedDetection>,
-    /// Per-frame timing breakdown (tracking cost included in `postprocess_ms`).
-    pub timing: Timing,
-}
-
 /// What a tracker lets callers do with its [`TrackStore`], which is at the given field.
 macro_rules! tracker_accessors {
     ($($store:ident).+) => {
-        /// Notes that `frames` camera frames passed without a detection, such as frames of a live camera that had to be
-        /// dropped. The next update counts them: tracks move and age by every camera frame, and `track_buffer` counts
-        /// them too. Several calls add up, and without one nothing changes.
-        ///
-        /// Call it instead of an update without detections, which would say that the objects are gone: tentative
-        /// tracks stay, and low scores can still match. An active track that is not found right after the pause has one
-        /// more update to be found, even if the pause was longer than a `track_buffer` above 0. One that was lost
-        /// before does not.
-        pub fn skip_frames(&mut self, frames: u32) {
-            self.$($store).+.skip(frames);
-        }
-
-        /// Number of camera frames since creation or the last `reset`, with those of [`Self::skip_frames`].
-        pub fn frame_id(&self) -> u64 {
-            self.$($store).+.frame_id
-        }
-
-        /// Number of currently active confirmed tracks.
-        pub fn active_count(&self) -> usize {
-            self.$($store).+.tracked.len()
-        }
-
-        /// Number of currently coasting lost tracks in the recovery buffer.
-        pub fn lost_count(&self) -> usize {
-            self.$($store).+.lost.len()
-        }
-
-        /// Snapshot of currently active confirmed tracks sorted by ascending `track_id`.
-        pub fn active_tracks(&self) -> Vec<TrackedDetection> {
-            self.$($store).+.active_tracks()
-        }
-
-        /// For each of [`Self::active_tracks`], the index of its detection in the last frame's input.
-        pub fn active_sources(&self) -> Vec<usize> {
-            self.$($store).+.active_sources()
-        }
-
-        /// Snapshot of currently coasting (occluded/unmatched) confirmed tracks sorted by ascending `track_id`.
-        pub fn coasting_tracks(&self) -> Vec<CoastingTrack> {
-            self.$($store).+.coasting_tracks()
-        }
-
-        /// Current Kalman center velocity `(vx, vy)` in pixels per camera frame for an active or coasting track.
-        pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
-            self.$($store).+.track_velocity(track_id)
-        }
-
-        /// Non-mutating constant-velocity forecast `steps` camera frames ahead for all active tracks (and
-        /// optionally coasting lost tracks), sorted by ascending `track_id`.
-        pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
-            self.$($store).+.forecast(steps, include_lost)
+        crate::short_fns! {
+            pub fn skip_frames(&mut self, frames: u32) => self.$($store).+.skip(frames) => "Notes that `frames` camera frames passed without a detection, such as frames of a live camera that had to be dropped. The next update counts them: tracks move and age by every camera frame, and `track_buffer` counts them too. Several calls add up, and without one nothing changes.\n\nCall it instead of an update without detections, which would say that the objects are gone: tentative tracks stay, and low scores can still match. An active track that is not found right after the pause has one more update to be found, even if the pause was longer than a `track_buffer` above 0. One that was lost before does not.";
+            pub fn frame_id(&self) -> u64 => self.$($store).+.frame_id => "Number of camera frames since creation or the last `reset`, with those of [`Self::skip_frames`].";
+            pub fn active_count(&self) -> usize => self.$($store).+.tracked.len() => "Number of currently active confirmed tracks.";
+            pub fn lost_count(&self) -> usize => self.$($store).+.lost.len() => "Number of currently coasting lost tracks in the recovery buffer.";
+            pub fn active_tracks(&self) -> Vec<TrackedDetection> => self.$($store).+.active_tracks() => "Snapshot of currently active confirmed tracks sorted by ascending `track_id`.";
+            pub fn active_sources(&self) -> Vec<usize> => self.$($store).+.active_sources() => "For each of [`Self::active_tracks`], the index of its detection in the last frame's input.";
+            pub fn coasting_tracks(&self) -> Vec<CoastingTrack> => self.$($store).+.coasting_tracks() => "Snapshot of currently coasting (occluded/unmatched) confirmed tracks sorted by ascending `track_id`.";
+            pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> => self.$($store).+.track_velocity(track_id) => "Current Kalman center velocity `(vx, vy)` in pixels per camera frame for an active or coasting track.";
+            pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> => self.$($store).+.forecast(steps, include_lost) => "Non-mutating constant-velocity forecast `steps` camera frames ahead for all active tracks (and optionally coasting lost tracks), sorted by ascending `track_id`.";
         }
     };
 }
@@ -243,46 +175,24 @@ macro_rules! impl_core_tracker {
                 $tracker::new($cfg::default()).expect(concat!("default ", stringify!($cfg), " is valid"))
             }
         }
-
         impl $tracker {
             /// Create a new tracker with validated configuration.
             pub fn new(cfg: $cfg) -> Result<Self> {
                 cfg.validate()?;
                 Ok($tracker { core: $core::new(cfg) })
             }
-
-            /// The tracker's configuration.
-            pub fn config(&self) -> &$cfg {
-                &self.core.cfg
+            crate::short_fns! {
+                pub fn config(&self) -> &$cfg => &self.core.cfg => "The tracker's configuration.";
+                pub fn uses_pixels(&self) -> bool => self.core.cfg.uses_pixels() => "Whether [`FrameContext::with_image`] would change the result.";
+                pub fn reset(&mut self) => self.core.reset() => "Clear all tracks and the last frame, and reset the frame and track ID counters.";
+                pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> => self.step(detections, &FrameContext::new()) => $update_doc;
             }
-
-            /// Whether [`FrameContext::with_image`] would change the result.
-            pub fn uses_pixels(&self) -> bool {
-                self.core.cfg.uses_pixels()
-            }
-
             super::tracker_accessors!(core.store);
-
-            /// Clear all tracks and the last frame, and reset the frame and track ID counters.
-            pub fn reset(&mut self) {
-                self.core.reset();
-            }
-
-            #[doc = $update_doc]
-            pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> {
-                self.step(detections, &FrameContext::new())
-            }
-
             #[doc = $update_with_doc]
-            pub fn update_with(
-                &mut self,
-                detections: &[Detection],
-                frame: &FrameContext<'_>,
-            ) -> Result<Vec<TrackedDetection>> {
+            pub fn update_with(&mut self, detections: &[Detection], frame: &FrameContext<'_>) -> Result<Vec<TrackedDetection>> {
                 frame.check(detections.len())?;
                 Ok(self.step(detections, frame))
             }
-
             fn step(&mut self, detections: &[Detection], frame: &FrameContext<'_>) -> Vec<TrackedDetection> {
                 self.core.step(detections.iter().enumerate().map(Candidate::<crate::Xyxy>::new), frame);
                 self.active_tracks()
@@ -334,22 +244,13 @@ impl ByteTracker {
         Ok(ByteTracker { cfg, store: TrackStore::new() })
     }
 
-    /// The tracker's configuration.
-    pub fn config(&self) -> &TrackConfig {
-        &self.cfg
+    crate::short_fns! {
+        pub fn config(&self) -> &TrackConfig => &self.cfg => "The tracker's configuration.";
+        pub fn reset(&mut self) => self.store.reset() => "Clear all active, tentative, and lost tracks and reset frame and track ID counters.";
+        pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> => self.update_with_priors(detections, &[]) => "Process one frame's detections and return active confirmed [`TrackedDetection`]s sorted by ascending `track_id`.";
     }
 
     tracker_accessors!(store);
-
-    /// Clear all active, tentative, and lost tracks and reset frame and track ID counters.
-    pub fn reset(&mut self) {
-        self.store.reset();
-    }
-
-    /// Process one frame's detections and return active confirmed [`TrackedDetection`]s sorted by ascending `track_id`.
-    pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> {
-        self.update_with_priors(detections, &[])
-    }
 
     /// Process one frame's detections with optional external per-track prior boxes (`priors`).
     ///

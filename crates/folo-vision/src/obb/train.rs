@@ -12,25 +12,22 @@ use crate::error::Result;
 use crate::task_head::BatchLoss;
 use crate::tasks::fit::{FitConfig, Fitter, check_class_count, fitter_accessors};
 
-/// Settings of an OBB training run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ObbTrainConfig {
-    /// Epochs, optimizer and schedule.
-    pub fit: FitConfig,
-    /// Loss weights and assigner.
-    pub loss: ObbLossConfig,
-}
+pub_structs! {
+    /// Settings of an OBB training run.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct ObbTrainConfig {
+        pub fit: FitConfig => "Epochs, optimizer and schedule.",
+        pub loss: ObbLossConfig => "Loss weights and assigner.",
+    }
 
-/// What one epoch of [`ObbTrainer::fit`] gave.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ObbEpochReport {
-    /// Epoch number, from 0.
-    pub epoch: u32,
-    /// Mean training loss terms.
-    pub loss: ObbLossItems,
-    /// Validation metrics, when there is a validation set.
-    pub val: Option<ObbReport>,
+    /// What one epoch of [`ObbTrainer::fit`] gave.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ObbEpochReport {
+        pub epoch: u32 => "Epoch number, from 0.",
+        pub loss: ObbLossItems => "Mean training loss terms.",
+        pub val: Option<ObbReport> => "Validation metrics, when there is a validation set.",
+    }
 }
 
 /// Trains an OBB model on the CPU or a GPU: the model's device when the trainer is built.

@@ -257,12 +257,11 @@ impl DetectorKalmanTrackerEntry {
 }
 
 impl OmniEntry for DetectorKalmanTrackerEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        self.detector.detect_static(frame)
+    crate::short_fns! {
+        fn name(&self) -> &str => &self.name;
+        fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> => self.detector.detect_static(frame);
+        fn step_observe(&mut self, observed_frame: &Image, prev_action: Option<&Action>) -> Result<Vec<Detection>> => { self.frame_size = [observed_frame.width, observed_frame.height]; let dets = self.detector.step_observe(observed_frame, prev_action)?; Ok(self.step_tracks(&dets)) };
+        fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> => Ok(OmniStepOut::boxes_only(self.step_tracks(&[]), 0.05));
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
@@ -277,20 +276,6 @@ impl OmniEntry for DetectorKalmanTrackerEntry {
             let _ = self.step_tracks(&dets);
         }
         Ok(())
-    }
-
-    fn step_observe(
-        &mut self,
-        observed_frame: &Image,
-        prev_action: Option<&Action>,
-    ) -> Result<Vec<Detection>> {
-        self.frame_size = [observed_frame.width, observed_frame.height];
-        let dets = self.detector.step_observe(observed_frame, prev_action)?;
-        Ok(self.step_tracks(&dets))
-    }
-
-    fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> {
-        Ok(OmniStepOut::boxes_only(self.step_tracks(&[]), 0.05))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {

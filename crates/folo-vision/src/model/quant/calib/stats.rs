@@ -36,10 +36,12 @@ impl Binning {
     }
 }
 
-/// `0.0` for either zero. `f32::min` and `f32::max` may return `-0.0` or `0.0` when both occur, so without this the
-/// sign of a stored range end, and its JSON, would depend on the order of the merge.
-fn canonical_zero(x: f32) -> f32 {
-    if x == 0.0 { 0.0 } else { x }
+crate::short_fns! {
+    fn canonical_zero(x: f32) -> f32 => if x == 0.0 { 0.0 } else { x } => "`0.0` for either zero. `f32::min` and `f32::max` may return `-0.0` or `0.0` when both occur, so without this the sign of a stored range end, and its JSON, would depend on the order of the merge.";
+    fn min_max(v: &[f32]) -> [f32; 2] => v.iter().fold([v[0]; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)]);
+    fn join([a, b]: [f32; 2], [c, d]: [f32; 2]) -> [f32; 2] => [a.min(c), b.max(d)];
+    fn add_counts(mut a: Vec<u64>, b: Vec<u64>) -> Vec<u64> => { a.iter_mut().zip(b).for_each(|(a, b)| *a += b); a };
+    pub(super) fn first_non_finite(v: &[f32]) -> Option<f32> => v.par_chunks(MIN_TASK).find_map_first(|part| part.iter().copied().find(|x| !x.is_finite())) => "The first non-finite element of `v`, in order.";
 }
 
 impl Stats {
@@ -137,19 +139,6 @@ impl Stats {
     }
 }
 
-fn min_max(v: &[f32]) -> [f32; 2] {
-    v.iter().fold([v[0]; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)])
-}
-
-fn join([a, b]: [f32; 2], [c, d]: [f32; 2]) -> [f32; 2] {
-    [a.min(c), b.max(d)]
-}
-
-fn add_counts(mut a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
-    a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
-    a
-}
-
 /// The per-tensor and per-channel statistics of one boundary.
 #[derive(Default)]
 pub(super) struct BoundaryStats {
@@ -198,11 +187,6 @@ impl BoundaryStats {
             self.tensor.count(&counts.expect("at least one channel"));
         }
     }
-}
-
-/// The first non-finite element of `v`, in order.
-pub(super) fn first_non_finite(v: &[f32]) -> Option<f32> {
-    v.par_chunks(MIN_TASK).find_map_first(|part| part.iter().copied().find(|x| !x.is_finite()))
 }
 
 #[cfg(test)]

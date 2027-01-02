@@ -56,66 +56,40 @@ fn forward_triple(convs: &[Conv2d; 3], feats: &[Tensor; 3]) -> Result<[Tensor; 3
     ])
 }
 
-/// Training-only `1×1` Conv2d channel projection adapters for CWD neck distillation, cross-scale
-/// FOLO v2 CrossKD, and precomputed VFM P5/P4/P3 dense feature distillation.
-///
-/// Tensor names follow `distill_adapter.{cwd,cross_box,cross_cls}.{p3,p4,p5}.{weight,bias}`,
-/// `distill_adapter.vfm_p5.{weight,bias}`, `distill_adapter.vfm_p4.{weight,bias}`, and `distill_adapter.vfm_p3.{weight,bias}`.
-pub struct DistillAdapters {
-    /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `C_s[l] -> C_t[l]` for CWD neck features.
-    pub cwd: Option<[Conv2d; 3]>,
-    /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `c_box_s -> c_box_t` for cross-scale CrossKD.
-    pub cross_box: Option<[Conv2d; 3]>,
-    /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `c_cls_s -> c_cls_t` for cross-scale CrossKD.
-    pub cross_cls: Option<[Conv2d; 3]>,
-    /// Optional `1×1` Conv2d projection `C_P5_student -> C_vfm` for precomputed VFM P5 distillation.
-    pub vfm_p5: Option<Conv2d>,
-    /// Optional `1×1` Conv2d projection `C_P4_student -> C_vfm` for precomputed VFM P4 distillation.
-    pub vfm_p4: Option<Conv2d>,
-    /// Optional training-only P3 projection from student channels to VFM channels.
-    pub vfm_p3: Option<Conv2d>,
+crate::pub_structs! {
+    /// Training-only `1×1` Conv2d channel projection adapters for CWD neck distillation, cross-scale
+    /// FOLO v2 CrossKD, and precomputed VFM P5/P4/P3 dense feature distillation.
+    ///
+    /// Tensor names follow `distill_adapter.{cwd,cross_box,cross_cls}.{p3,p4,p5}.{weight,bias}`,
+    /// `distill_adapter.vfm_p5.{weight,bias}`, `distill_adapter.vfm_p4.{weight,bias}`, and `distill_adapter.vfm_p3.{weight,bias}`.
+    pub struct DistillAdapters {
+        pub cwd: Option<[Conv2d; 3]> => "Per-level `[P3, P4, P5]` `1×1` Conv2d projections `C_s[l] -> C_t[l]` for CWD neck features.",
+        pub cross_box: Option<[Conv2d; 3]> => "Per-level `[P3, P4, P5]` `1×1` Conv2d projections `c_box_s -> c_box_t` for cross-scale CrossKD.",
+        pub cross_cls: Option<[Conv2d; 3]> => "Per-level `[P3, P4, P5]` `1×1` Conv2d projections `c_cls_s -> c_cls_t` for cross-scale CrossKD.",
+        pub vfm_p5: Option<Conv2d> => "Optional `1×1` Conv2d projection `C_P5_student -> C_vfm` for precomputed VFM P5 distillation.",
+        pub vfm_p4: Option<Conv2d> => "Optional `1×1` Conv2d projection `C_P4_student -> C_vfm` for precomputed VFM P4 distillation.",
+        pub vfm_p3: Option<Conv2d> => "Optional training-only P3 projection from student channels to VFM channels.",
+    }
 }
 
 impl DistillAdapters {
-    /// Construct the required training-only adapters from optional CWD `(student_neck_ch, teacher_neck_ch)`
-    /// and optional CrossKD `((student_c_box, student_c_cls), (teacher_c_box, teacher_c_cls))`.
-    ///
-    /// When `cross_kd_widths` has matching `(c_box, c_cls)`, `cross_box` and `cross_cls` stay `None`
-    /// (preserving the zero-adapter fast path).
-    pub fn new(
-        cwd_channels: Option<([usize; 3], [usize; 3])>,
-        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        Self::new_with_vfm_scales(cwd_channels, cross_kd_widths, None, None, rng)
-    }
-
-    /// Like [`Self::new`], also attaching `vfm_p5` (`C_P5_student -> C_vfm`) when `vfm_channels` is `Some`.
-    pub fn new_with_vfm(
-        cwd_channels: Option<([usize; 3], [usize; 3])>,
-        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
-        vfm_channels: Option<(usize, usize)>,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        Self::new_with_vfm_scales(cwd_channels, cross_kd_widths, vfm_channels, None, rng)
-    }
-
-    /// Like [`Self::new`], attaching optional `vfm_p5` (`C_P5 -> C_vfm`) and/or `vfm_p4` (`C_P4 -> C_vfm`).
-    ///
-    /// Draws `vfm_p4` after `vfm_p5` so runs with `vfm_p4 == None` keep bit-identical initialization.
-    pub fn new_with_vfm_scales(
-        cwd_channels: Option<([usize; 3], [usize; 3])>,
-        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
-        vfm_p5_channels: Option<(usize, usize)>,
-        vfm_p4_channels: Option<(usize, usize)>,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        Self::new_with_vfm_pyramid(
-            cwd_channels,
-            cross_kd_widths,
-            [None, vfm_p4_channels, vfm_p5_channels],
-            rng,
-        )
+    crate::short_fns! {
+        pub fn new(cwd_channels: Option<([usize; 3], [usize; 3])>, cross_kd_widths: Option<((usize, usize), (usize, usize))>, rng: &mut Rng) -> Result<Self> => Self::new_with_vfm_scales(cwd_channels, cross_kd_widths, None, None, rng) => "Construct the required training-only adapters from optional CWD `(student_neck_ch, teacher_neck_ch)` and optional CrossKD `((student_c_box, student_c_cls), (teacher_c_box, teacher_c_cls))`. When `cross_kd_widths` has matching `(c_box, c_cls)`, `cross_box` and `cross_cls` stay `None` (preserving the zero-adapter fast path).";
+        pub fn new_with_vfm(cwd_channels: Option<([usize; 3], [usize; 3])>, cross_kd_widths: Option<((usize, usize), (usize, usize))>, vfm_channels: Option<(usize, usize)>, rng: &mut Rng) -> Result<Self> => Self::new_with_vfm_scales(cwd_channels, cross_kd_widths, vfm_channels, None, rng) => "Like [`Self::new`], also attaching `vfm_p5` (`C_P5_student -> C_vfm`) when `vfm_channels` is `Some`.";
+        pub fn new_with_vfm_scales(cwd_channels: Option<([usize; 3], [usize; 3])>, cross_kd_widths: Option<((usize, usize), (usize, usize))>, vfm_p5_channels: Option<(usize, usize)>, vfm_p4_channels: Option<(usize, usize)>, rng: &mut Rng) -> Result<Self> => Self::new_with_vfm_pyramid(cwd_channels, cross_kd_widths, [None, vfm_p4_channels, vfm_p5_channels], rng) => "Like [`Self::new`], attaching optional `vfm_p5` (`C_P5 -> C_vfm`) and/or `vfm_p4` (`C_P4 -> C_vfm`). Draws `vfm_p4` after `vfm_p5` so runs with `vfm_p4 == None` keep bit-identical initialization.";
+        pub fn from_seed(cwd_channels: Option<([usize; 3], [usize; 3])>, cross_kd_widths: Option<((usize, usize), (usize, usize))>, seed: u64) -> Result<Option<Self>> => Self::from_seed_with_vfm_scales(cwd_channels, cross_kd_widths, None, None, seed) => "Build [`DistillAdapters`] deterministically from a run's `seed` (without touching the student model's own RNG), returning `Ok(None)` when neither CWD nor cross-scale CrossKD adapters are needed.";
+        pub fn from_seed_with_vfm(cwd_channels: Option<([usize; 3], [usize; 3])>, cross_kd_widths: Option<((usize, usize), (usize, usize))>, vfm_channels: Option<(usize, usize)>, seed: u64) -> Result<Option<Self>> => Self::from_seed_with_vfm_scales(cwd_channels, cross_kd_widths, vfm_channels, None, seed) => "Like [`Self::from_seed`], also attaching `vfm_p5` when `vfm_channels` is `Some((p5_ch, vfm_ch))`.";
+        pub fn from_seed_with_vfm_scales(cwd_channels: Option<([usize; 3], [usize; 3])>, cross_kd_widths: Option<((usize, usize), (usize, usize))>, vfm_p5_channels: Option<(usize, usize)>, vfm_p4_channels: Option<(usize, usize)>, seed: u64) -> Result<Option<Self>> => Self::from_seed_with_vfm_pyramid(cwd_channels, cross_kd_widths, [None, vfm_p4_channels, vfm_p5_channels], seed) => "Like [`Self::from_seed`], attaching optional `vfm_p5` and/or `vfm_p4` VFM projection adapters.";
+        pub fn is_empty(&self) -> bool => self.cwd.is_none() && self.cross_box.is_none() && self.cross_cls.is_none() && !self.has_vfm() => "True when no adapters were constructed.";
+        pub fn has_cwd(&self) -> bool => self.cwd.is_some() => "True when CWD neck feature projection adapters are present.";
+        pub fn has_cross_kd(&self) -> bool => self.cross_box.is_some() || self.cross_cls.is_some() => "True when cross-scale CrossKD head feature projection adapters are present.";
+        pub fn has_vfm_p5(&self) -> bool => self.vfm_p5.is_some() => "True when the P5 VFM projection adapter is present.";
+        pub fn has_vfm_p4(&self) -> bool => self.vfm_p4.is_some() => "True when the P4 VFM projection adapter is present.";
+        pub fn has_vfm_p3(&self) -> bool => self.vfm_p3.is_some() => "True when the P3 VFM projection adapter is present.";
+        pub fn has_vfm(&self) -> bool => self.has_vfm_p5() || self.has_vfm_p4() || self.has_vfm_p3() => "True when any VFM projection adapter is present.";
+        pub fn project_vfm_p5(&self, p5: &Tensor) -> Result<Tensor> => Self::project_vfm(&self.vfm_p5, p5, "p5") => "Project student P5 features (`[B, C_P5, H/32, W/32]`) into VFM channel space `[B, C_vfm, H/32, W/32]`.";
+        pub fn project_vfm_p4(&self, p4: &Tensor) -> Result<Tensor> => Self::project_vfm(&self.vfm_p4, p4, "p4") => "Project student P4 features (`[B, C_P4, H/16, W/16]`) into VFM channel space `[B, C_vfm, H/16, W/16]`.";
+        pub fn project_vfm_p3(&self, p3: &Tensor) -> Result<Tensor> => Self::project_vfm(&self.vfm_p3, p3, "p3") => "Project student P3 features into the VFM channel space at stride 8.";
     }
 
     fn new_with_vfm_pyramid(
@@ -139,42 +113,6 @@ impl DistillAdapters {
         Ok(Self { cwd, cross_box, cross_cls, vfm_p5: make(p5)?, vfm_p4: make(p4)?, vfm_p3: make(p3)? })
     }
 
-    /// Build [`DistillAdapters`] deterministically from a run's `seed` (without touching the student
-    /// model's own RNG), returning `Ok(None)` when neither CWD nor cross-scale CrossKD adapters are needed.
-    pub fn from_seed(
-        cwd_channels: Option<([usize; 3], [usize; 3])>,
-        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
-        seed: u64,
-    ) -> Result<Option<Self>> {
-        Self::from_seed_with_vfm_scales(cwd_channels, cross_kd_widths, None, None, seed)
-    }
-
-    /// Like [`Self::from_seed`], also attaching `vfm_p5` when `vfm_channels` is `Some((p5_ch, vfm_ch))`.
-    pub fn from_seed_with_vfm(
-        cwd_channels: Option<([usize; 3], [usize; 3])>,
-        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
-        vfm_channels: Option<(usize, usize)>,
-        seed: u64,
-    ) -> Result<Option<Self>> {
-        Self::from_seed_with_vfm_scales(cwd_channels, cross_kd_widths, vfm_channels, None, seed)
-    }
-
-    /// Like [`Self::from_seed`], attaching optional `vfm_p5` and/or `vfm_p4` VFM projection adapters.
-    pub fn from_seed_with_vfm_scales(
-        cwd_channels: Option<([usize; 3], [usize; 3])>,
-        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
-        vfm_p5_channels: Option<(usize, usize)>,
-        vfm_p4_channels: Option<(usize, usize)>,
-        seed: u64,
-    ) -> Result<Option<Self>> {
-        Self::from_seed_with_vfm_pyramid(
-            cwd_channels,
-            cross_kd_widths,
-            [None, vfm_p4_channels, vfm_p5_channels],
-            seed,
-        )
-    }
-
     /// Build optional `(student_channels, bank_channels)` projections in `[P3, P4, P5]` order.
     pub fn from_seed_with_vfm_pyramid(
         cwd_channels: Option<([usize; 3], [usize; 3])>,
@@ -187,35 +125,6 @@ impl DistillAdapters {
         Ok((!ad.is_empty()).then_some(ad))
     }
 
-    /// True when no adapters were constructed.
-    pub fn is_empty(&self) -> bool {
-        self.cwd.is_none() && self.cross_box.is_none() && self.cross_cls.is_none() && !self.has_vfm()
-    }
-    /// True when CWD neck feature projection adapters are present.
-    pub fn has_cwd(&self) -> bool {
-        self.cwd.is_some()
-    }
-    /// True when cross-scale CrossKD head feature projection adapters are present.
-    pub fn has_cross_kd(&self) -> bool {
-        self.cross_box.is_some() || self.cross_cls.is_some()
-    }
-    /// True when the P5 VFM projection adapter is present.
-    pub fn has_vfm_p5(&self) -> bool {
-        self.vfm_p5.is_some()
-    }
-    /// True when the P4 VFM projection adapter is present.
-    pub fn has_vfm_p4(&self) -> bool {
-        self.vfm_p4.is_some()
-    }
-    /// True when the P3 VFM projection adapter is present.
-    pub fn has_vfm_p3(&self) -> bool {
-        self.vfm_p3.is_some()
-    }
-    /// True when any VFM projection adapter is present.
-    pub fn has_vfm(&self) -> bool {
-        self.has_vfm_p5() || self.has_vfm_p4() || self.has_vfm_p3()
-    }
-
     fn project_vfm(conv: &Option<Conv2d>, x: &Tensor, level: &str) -> Result<Tensor> {
         let Some(conv) = conv else {
             return Err(Error::Invalid(format!(
@@ -224,18 +133,6 @@ impl DistillAdapters {
             )));
         };
         forward_adapter_conv(conv, x)
-    }
-    /// Project student P5 features (`[B, C_P5, H/32, W/32]`) into VFM channel space `[B, C_vfm, H/32, W/32]`.
-    pub fn project_vfm_p5(&self, p5: &Tensor) -> Result<Tensor> {
-        Self::project_vfm(&self.vfm_p5, p5, "p5")
-    }
-    /// Project student P4 features (`[B, C_P4, H/16, W/16]`) into VFM channel space `[B, C_vfm, H/16, W/16]`.
-    pub fn project_vfm_p4(&self, p4: &Tensor) -> Result<Tensor> {
-        Self::project_vfm(&self.vfm_p4, p4, "p4")
-    }
-    /// Project student P3 features into the VFM channel space at stride 8.
-    pub fn project_vfm_p3(&self, p3: &Tensor) -> Result<Tensor> {
-        Self::project_vfm(&self.vfm_p3, p3, "p3")
     }
 
     /// Project student `[P3, P4, P5]` neck features into teacher neck channel widths for [`super::cwd_loss`].

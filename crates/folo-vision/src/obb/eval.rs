@@ -4,43 +4,25 @@ use folo_data::dataset::obb::ObbTarget;
 use serde::{Deserialize, Serialize};
 
 use super::{ObbDetection, RotatedRect};
-use crate::metrics::{accumulate_ap, desc_f32_key};
-use crate::metrics::{iou_thresholds, recall_points};
+use crate::metrics::{accumulate_ap, desc_f32_key, iou_thresholds, recall_points};
 
-/// One class's part of an [`ObbReport`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ObbClassReport {
-    /// Class id.
-    pub class: u32,
-    /// Ground-truth boxes.
-    pub instances: u64,
-    /// AP at IoU 0.5.
-    pub ap50: f64,
-    /// AP at IoU 0.75.
-    pub ap75: f64,
-    /// AP averaged over IoU 0.5 to 0.95.
-    pub ap50_95: f64,
-    /// Fraction of the objects found at IoU 0.5, counting every detection.
-    pub recall50: f64,
-}
-
-/// Rotated detection metrics of a dataset split. The means are over the classes that have ground truth.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ObbReport {
-    /// Images seen.
-    pub images: u64,
-    /// Ground-truth boxes.
-    pub instances: u64,
-    /// mAP at IoU 0.5.
-    pub map50: f64,
-    /// mAP at IoU 0.75.
-    pub map75: f64,
-    /// mAP averaged over IoU 0.5, 0.55, …, 0.95.
-    pub map50_95: f64,
-    /// Mean recall at IoU 0.5.
-    pub recall50: f64,
-    /// Every class with ground truth, by id.
-    pub classes: Vec<ObbClassReport>,
+pub_structs! {
+    /// One class's part of an [`ObbReport`].
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ObbClassReport {
+        pub class: u32 => "Class id.", pub instances: u64 => "Ground-truth boxes.",
+        pub ap50: f64 => "AP at IoU 0.5.", pub ap75: f64 => "AP at IoU 0.75.",
+        pub ap50_95: f64 => "AP averaged over IoU 0.5 to 0.95.",
+        pub recall50: f64 => "Fraction of the objects found at IoU 0.5, counting every detection.",
+    }
+    /// Rotated detection metrics of a dataset split. The means are over the classes that have ground truth.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ObbReport {
+        pub images: u64 => "Images seen.", pub instances: u64 => "Ground-truth boxes.",
+        pub map50: f64 => "mAP at IoU 0.5.", pub map75: f64 => "mAP at IoU 0.75.",
+        pub map50_95: f64 => "mAP averaged over IoU 0.5, 0.55, …, 0.95.",
+        pub recall50: f64 => "Mean recall at IoU 0.5.", pub classes: Vec<ObbClassReport> => "Every class with ground truth, by id.",
+    }
 }
 
 /// Accumulates the rotated mAP of a split image by image: COCO matching and 101-point AP, like

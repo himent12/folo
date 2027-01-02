@@ -50,7 +50,7 @@ use crate::nms::{Detection, NmsConfig};
 use crate::predict::InputSize;
 use crate::task_head::{
     batch_size, check_dataset, detection_loss_with_positives, for_each_batch, gather_anchors, host_f32,
-    image_targets, join_loss, network_input, pixel_box, select, to_image,
+    image_targets, join_loss, pixel_box, predict_batch, select, to_image,
 };
 
 pub use crate::task_head::{
@@ -61,52 +61,39 @@ pub use eval::{COCO_SIGMAS, PoseEvaluator, PoseReport, PoseTruth, default_sigmas
 pub use loss::{KeypointLossConfig, KeypointLossItems, KeypointTarget, keypoint_loss};
 pub use model::{FoloPoseModel, PoseOutput, TASK, decode_point};
 
-/// Loss settings of a pose model.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PoseLossConfig {
-    /// The detection loss. `reg_max` is taken from the model.
-    pub detect: LossConfig,
-    /// Gain of the loss of a v2 detector's IoU head. Detectors without one do not use it.
-    pub iou_loss_gain: f32,
-    /// The keypoint loss.
-    pub keypoints: KeypointLossConfig,
-    /// One sigma per keypoint. `None` uses [`default_sigmas`]. Validation always uses those, so that its scores can be
-    /// compared; [`FoloPoseModel::validate_with`] takes others.
-    pub sigmas: Option<Vec<f32>>,
-}
+pub_structs! {
+    /// Loss settings of a pose model.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct PoseLossConfig {
+        pub detect: LossConfig => "The detection loss. `reg_max` is taken from the model.",
+        pub iou_loss_gain: f32 => "Gain of the loss of a v2 detector's IoU head. Detectors without one do not use it.",
+        pub keypoints: KeypointLossConfig => "The keypoint loss.",
+        pub sigmas: Option<Vec<f32>> => "One sigma per keypoint. `None` uses [`default_sigmas`]. Validation always uses those, so that its scores can be compared; [`FoloPoseModel::validate_with`] takes others.",
+    }
 
-impl Default for PoseLossConfig {
-    fn default() -> Self {
-        PoseLossConfig {
-            detect: LossConfig::default(),
-            iou_loss_gain: 1.0,
-            keypoints: KeypointLossConfig::default(),
-            sigmas: None,
-        }
+    /// A predicted keypoint in pixels of the original image.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Keypoint {
+        pub x: f32 => "Horizontal position.",
+        pub y: f32 => "Vertical position.",
+        pub score: f32 => "Probability that the keypoint is there, visible or hidden. 1 for layouts without visibility.",
+    }
+
+    /// A detected object with its keypoints, in pixels of the original image.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct PoseDetection {
+        #[serde(flatten)] pub detection: Detection => "Box, score and class.",
+        pub keypoints: Vec<Keypoint> => "The keypoints in the order of the layout, moved into the image where they fall outside.",
     }
 }
 
-/// A predicted keypoint in pixels of the original image.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Keypoint {
-    /// Horizontal position.
-    pub x: f32,
-    /// Vertical position.
-    pub y: f32,
-    /// Probability that the keypoint is there, visible or hidden. 1 for layouts without visibility.
-    pub score: f32,
-}
-
-/// A detected object with its keypoints, in pixels of the original image.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PoseDetection {
-    /// Box, score and class.
-    #[serde(flatten)]
-    pub detection: Detection,
-    /// The keypoints in the order of the layout, moved into the image where they fall outside.
-    pub keypoints: Vec<Keypoint>,
-}
+impl_default!(PoseLossConfig {
+    detect: LossConfig::default(),
+    iou_loss_gain: 1.0,
+    keypoints: KeypointLossConfig::default(),
+    sigmas: None,
+});
 
 /// The objects in each image of a batch, best first. `letterboxes` tells how each image was fitted into the input.
 pub fn postprocess(
@@ -154,12 +141,9 @@ impl FoloPoseModel {
         size: impl Into<InputSize>,
         nms: &NmsConfig,
     ) -> Result<Vec<Vec<PoseDetection>>> {
-        if images.is_empty() {
-            return Ok(Vec::new());
-        }
-        let _g = no_grad();
-        let (input, letterboxes) = network_input(images, size.into(), &self.detector)?;
-        postprocess(&self.forward(&input)?, self.layout(), &letterboxes, nms)
+        predict_batch(images, size.into(), &self.detector, |input, letterboxes| {
+            postprocess(&self.forward(&input)?, self.layout(), &letterboxes, nms)
+        })
     }
 }
 

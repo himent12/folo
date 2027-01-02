@@ -62,146 +62,99 @@ pub(crate) fn zero_connected<const N: usize>(op: &'static str, inputs: &[&Tensor
     })
 }
 
-/// Which classification loss [`detection_loss`] uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClsLossKind {
-    /// Standard BCE-with-logits (or MAL when `mal_gamma > 0`, default).
-    #[default]
-    Bce,
-    /// Varifocal Loss (Zhang et al. 2021).
-    Vfl,
-    /// Quality Focal Loss (Li et al. 2020).
-    Qfl,
-}
+pub_enums! {
+    /// Which classification loss [`detection_loss`] uses.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ClsLossKind {
+        #[default] Bce => "Standard BCE-with-logits (or MAL when `mal_gamma > 0`, default).",
+        Vfl => "Varifocal Loss (Zhang et al. 2021).",
+        Qfl => "Quality Focal Loss (Li et al. 2020).",
+    }
 
-/// Which box regression geometry loss [`detection_loss`] uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BoxLossKind {
-    /// Complete IoU (default, `docs/MODEL.md` §7.2).
-    #[default]
-    Ciou,
-    /// Rational-Focal Edge-Decoupled IoU (`R-PIoU`).
-    Rpiou,
-    /// Scale-normalized Algebraic Edge IoU (`S-AEIoU`).
-    Saeiou,
-    /// Inner-CIoU (Zhang et al. 2023).
-    InnerCiou,
-    /// Wise-IoU v3 (Tong et al. 2023 §III-B).
-    WiouV3,
-}
-
-/// Loss hyper-parameters. Defaults are `docs/MODEL.md` §7.4's.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LossConfig {
-    /// Weight of the box regression term.
-    pub box_gain: f32,
-    /// Weight of the classification term.
-    pub cls_gain: f32,
-    /// Weight of the distribution focal loss.
-    pub dfl_gain: f32,
-    /// DFL bins per side (the head's `reg_max`).
-    pub reg_max: usize,
-    /// Assigner settings.
-    pub tal: TalConfig,
-    /// Matchability-Aware Loss (MAL) background focal exponent (`0.0` = plain BCE).
-    pub mal_gamma: f32,
-    /// Classification loss family.
-    pub cls_loss: ClsLossKind,
-    /// Negative weight `α > 0` for [`ClsLossKind::Vfl`].
-    pub vfl_alpha: f32,
-    /// Negative focal exponent `γ >= 0` for [`ClsLossKind::Vfl`].
-    pub vfl_gamma: f32,
-    /// Focal exponent `β` (`0` or `>= 1`) for [`ClsLossKind::Qfl`].
-    pub qfl_beta: f32,
-    /// Scale-adaptive NWD blending weight `λ₀` in `[0, 1]` for the box loss.
-    pub nwd_weight: f32,
-    /// Box regression geometry loss.
-    pub box_loss: BoxLossKind,
-    /// Auxiliary box scale ratio `r` in `[0.5, 1.5]` for [`BoxLossKind::InnerCiou`].
-    pub inner_ratio: f32,
-    /// Non-monotonic focusing base `α > 1` for [`BoxLossKind::WiouV3`].
-    pub wiou_alpha: f32,
-    /// Non-monotonic focusing pivot `δ > 0` for [`BoxLossKind::WiouV3`].
-    pub wiou_delta: f32,
-    /// EMA momentum `m` in `[0, 1]` for [`BoxLossKind::WiouV3`] running `L_IoU` mean.
-    pub wiou_momentum: f32,
-    /// High-IoU focusing slope `β` in `[0, 1]` for `R-PIoU` and `S-AEIoU`.
-    pub rpiou_beta: f32,
-    /// Edge-penalty sharpness `κ > 0` for `R-PIoU` and `S-AEIoU`.
-    pub rpiou_kappa: f32,
-    /// Grid-unit GT-size floor `δ₀ > 0` for `R-PIoU` and `S-AEIoU`.
-    pub rpiou_delta: f32,
-    /// Weight `λ_ot >= 0` of the 1D optimal-transport cumulative tail-barrier term added to DFL.
-    pub dfl_ot_weight: f32,
-    /// Weight `λ_crps >= 0` of the closed-form 1D excess CRPS term added to DFL.
-    pub dfl_crps_weight: f32,
-    /// Weight `λ_golsd >= 0` of GO-LSD self-distillation from final Looped-FDR logits to earlier loops (`0.0` = off).
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub golsd_weight: f32,
-    /// Distillation temperature `T` in `(0, GOLSD_MAX_TEMP]` for GO-LSD KL divergence (default `2.0`).
-    #[serde(default = "default_golsd_temp", skip_serializing_if = "is_default_golsd_temp")]
-    pub golsd_temp: f32,
-    /// Exponent `γ` in `[0, 10]` for soft-weighted pseudo-label training (`w_g = score_g^γ`; `0.0` = disabled).
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub pseudo_weight_gamma: f32,
-    /// Confidence threshold `τ` in `[0, 1)` below which soft-scored pseudo-boxes (`score < τ`) are masked as
-    /// uncertain classification ignore regions instead of positive targets or background negatives (`0.0` = off).
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub pseudo_ignore_below: f32,
-}
-
-fn default_golsd_temp() -> f32 {
-    2.0
-}
-fn is_default_golsd_temp(v: &f32) -> bool {
-    *v == default_golsd_temp()
-}
-
-impl Default for LossConfig {
-    fn default() -> Self {
-        Self {
-            box_gain: 7.5,
-            cls_gain: 0.5,
-            dfl_gain: 1.5,
-            reg_max: 16,
-            tal: TalConfig::default(),
-            mal_gamma: 0.0,
-            cls_loss: ClsLossKind::Bce,
-            vfl_alpha: 0.75,
-            vfl_gamma: 2.0,
-            qfl_beta: 2.0,
-            nwd_weight: 0.0,
-            box_loss: BoxLossKind::Ciou,
-            inner_ratio: 0.7,
-            wiou_alpha: 1.9,
-            wiou_delta: 3.0,
-            wiou_momentum: 0.01,
-            rpiou_beta: 0.5,
-            rpiou_kappa: 2.0,
-            rpiou_delta: 0.5,
-            dfl_ot_weight: 0.0,
-            dfl_crps_weight: 0.0,
-            golsd_weight: 0.0,
-            golsd_temp: 2.0,
-            pseudo_weight_gamma: 0.0,
-            pseudo_ignore_below: 0.0,
-        }
+    /// Which box regression geometry loss [`detection_loss`] uses.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BoxLossKind {
+        #[default] Ciou => "Complete IoU (default, `docs/MODEL.md` §7.2).",
+        Rpiou => "Rational-Focal Edge-Decoupled IoU (`R-PIoU`).",
+        Saeiou => "Scale-normalized Algebraic Edge IoU (`S-AEIoU`).",
+        InnerCiou => "Inner-CIoU (Zhang et al. 2023).",
+        WiouV3 => "Wise-IoU v3 (Tong et al. 2023 §III-B).",
     }
 }
+
+pub_structs! {
+    /// Loss hyper-parameters. Defaults are `docs/MODEL.md` §7.4's.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct LossConfig {
+        pub box_gain: f32 => "Weight of the box regression term.",
+        pub cls_gain: f32 => "Weight of the classification term.",
+        pub dfl_gain: f32 => "Weight of the distribution focal loss.",
+        pub reg_max: usize => "DFL bins per side (the head's `reg_max`).",
+        pub tal: TalConfig => "Assigner settings.",
+        pub mal_gamma: f32 => "Matchability-Aware Loss (MAL) background focal exponent (`0.0` = plain BCE).",
+        pub cls_loss: ClsLossKind => "Classification loss family.",
+        pub vfl_alpha: f32 => "Negative weight `α > 0` for [`ClsLossKind::Vfl`].",
+        pub vfl_gamma: f32 => "Negative focal exponent `γ >= 0` for [`ClsLossKind::Vfl`].",
+        pub qfl_beta: f32 => "Focal exponent `β` (`0` or `>= 1`) for [`ClsLossKind::Qfl`].",
+        pub nwd_weight: f32 => "Scale-adaptive NWD blending weight `λ₀` in `[0, 1]` for the box loss.",
+        pub box_loss: BoxLossKind => "Box regression geometry loss.",
+        pub inner_ratio: f32 => "Auxiliary box scale ratio `r` in `[0.5, 1.5]` for [`BoxLossKind::InnerCiou`].",
+        pub wiou_alpha: f32 => "Non-monotonic focusing base `α > 1` for [`BoxLossKind::WiouV3`].",
+        pub wiou_delta: f32 => "Non-monotonic focusing pivot `δ > 0` for [`BoxLossKind::WiouV3`].",
+        pub wiou_momentum: f32 => "EMA momentum `m` in `[0, 1]` for [`BoxLossKind::WiouV3`] running `L_IoU` mean.",
+        pub rpiou_beta: f32 => "High-IoU focusing slope `β` in `[0, 1]` for `R-PIoU` and `S-AEIoU`.",
+        pub rpiou_kappa: f32 => "Edge-penalty sharpness `κ > 0` for `R-PIoU` and `S-AEIoU`.",
+        pub rpiou_delta: f32 => "Grid-unit GT-size floor `δ₀ > 0` for `R-PIoU` and `S-AEIoU`.",
+        pub dfl_ot_weight: f32 => "Weight `λ_ot >= 0` of the 1D optimal-transport cumulative tail-barrier term added to DFL.",
+        pub dfl_crps_weight: f32 => "Weight `λ_crps >= 0` of the closed-form 1D excess CRPS term added to DFL.",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub golsd_weight: f32 => "Weight `λ_golsd >= 0` of GO-LSD self-distillation from final Looped-FDR logits to earlier loops (`0.0` = off).",
+        #[serde(default = "default_golsd_temp", skip_serializing_if = "is_default_golsd_temp")] pub golsd_temp: f32 => "Distillation temperature `T` in `(0, GOLSD_MAX_TEMP]` for GO-LSD KL divergence (default `2.0`).",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub pseudo_weight_gamma: f32 => "Exponent `γ` in `[0, 10]` for soft-weighted pseudo-label training (`w_g = score_g^γ`; `0.0` = disabled).",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub pseudo_ignore_below: f32 => "Confidence threshold `τ` in `[0, 1)` below which soft-scored pseudo-boxes (`score < τ`) are masked as uncertain classification ignore regions instead of positive targets or background negatives (`0.0` = off).",
+    }
+}
+
+short_fns!(
+    fn default_golsd_temp() -> f32 => 2.0;
+    fn is_default_golsd_temp(v: &f32) -> bool => *v == default_golsd_temp();
+);
+
+impl_default!(LossConfig {
+    box_gain: 7.5,
+    cls_gain: 0.5,
+    dfl_gain: 1.5,
+    reg_max: 16,
+    tal: TalConfig::default(),
+    mal_gamma: 0.0,
+    cls_loss: ClsLossKind::Bce,
+    vfl_alpha: 0.75,
+    vfl_gamma: 2.0,
+    qfl_beta: 2.0,
+    nwd_weight: 0.0,
+    box_loss: BoxLossKind::Ciou,
+    inner_ratio: 0.7,
+    wiou_alpha: 1.9,
+    wiou_delta: 3.0,
+    wiou_momentum: 0.01,
+    rpiou_beta: 0.5,
+    rpiou_kappa: 2.0,
+    rpiou_delta: 0.5,
+    dfl_ot_weight: 0.0,
+    dfl_crps_weight: 0.0,
+    golsd_weight: 0.0,
+    golsd_temp: 2.0,
+    pseudo_weight_gamma: 0.0,
+    pseudo_ignore_below: 0.0,
+});
 
 impl LossConfig {
-    /// The one-to-one branch's loss (MODEL.md §6.6).
-    pub fn o2o() -> Self {
-        Self { tal: TalConfig::o2o(), ..Self::default() }
-    }
-
-    /// The one-to-one branch's loss of a run with this config.
-    pub fn o2o_branch(&self, keeps_tal: bool) -> Self {
-        Self { tal: if keeps_tal { self.tal.one_to_one() } else { TalConfig::o2o() }, ..*self }
-    }
+    short_fns!(
+        pub fn o2o() -> Self => Self { tal: TalConfig::o2o(), ..Self::default() } => "The one-to-one branch's loss (MODEL.md §6.6).";
+        pub fn o2o_branch(&self, keeps_tal: bool) -> Self => Self { tal: if keeps_tal { self.tal.one_to_one() } else { TalConfig::o2o() }, ..*self } => "The one-to-one branch's loss of a run with this config.";
+    );
 
     /// Whether this classification loss applies `p^γ` focal negative down-weighting and needs the focal bias prior.
     pub fn uses_focal_bias_prior(&self) -> bool {
@@ -294,28 +247,21 @@ pub fn step_loss(
     }
 }
 
-/// The ground truth of one image: boxes in input pixels, their class ids, and optional per-box weights.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ImageTargets {
-    /// `xyxy` boxes in input pixels.
-    pub boxes: Vec<Xyxy>,
-    /// Class id of each box.
-    pub labels: Vec<u32>,
-    /// Optional per-box supervision confidence in `[0, 1]` (real GT = `1.0`, pseudo boxes = teacher score).
-    /// `None` keeps every box unweighted at exact `1.0` with zero overhead.
-    pub weights: Option<Vec<f32>>,
+pub_structs! {
+    /// The ground truth of one image: boxes in input pixels, their class ids, and optional per-box weights.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct ImageTargets {
+        pub boxes: Vec<Xyxy> => "`xyxy` boxes in input pixels.",
+        pub labels: Vec<u32> => "Class id of each box.",
+        pub weights: Option<Vec<f32>> => "Optional per-box supervision confidence in `[0, 1]` (real GT = `1.0`, pseudo boxes = teacher score). `None` keeps every box unweighted at exact `1.0` with zero overhead.",
+    }
 }
 
 impl ImageTargets {
-    /// Number of boxes.
-    pub fn len(&self) -> usize {
-        self.boxes.len()
-    }
-
-    /// Whether the image has no boxes.
-    pub fn is_empty(&self) -> bool {
-        self.boxes.is_empty()
-    }
+    short_fns!(
+        pub fn len(&self) -> usize => self.boxes.len() => "Number of boxes.";
+        pub fn is_empty(&self) -> bool => self.boxes.is_empty() => "Whether the image has no boxes.";
+    );
 }
 
 /// Group folo-data's target rows `[batch_idx, class, cx, cy, w, h]` by image and convert to `xyxy` input pixels.
@@ -395,85 +341,57 @@ pub(crate) fn check_targets(targets: &[ImageTargets], batch: usize, nc: usize) -
     Ok(())
 }
 
-/// Foreground anchors of a batch with their targets, in order of image then anchor (constant for autograd).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BatchAssignment {
-    /// Images in the batch (`B`).
-    pub batch: usize,
-    /// Anchors per image (`A`).
-    pub num_anchors: usize,
-    /// Classes (`nc`).
-    pub num_classes: usize,
-    /// Image of each foreground entry.
-    pub image: Vec<u32>,
-    /// Anchor index of each foreground entry.
-    pub anchor: Vec<u32>,
-    /// Assigned class.
-    pub label: Vec<u32>,
-    /// Soft target `t[a]` (§7.3 step 5).
-    pub score: Vec<f32>,
-    /// Assigned gt box in input pixels.
-    pub target: Vec<Xyxy>,
-    /// Flat `[B, NC, A]` indices `(image * nc + class) * n_a + anchor` excluded from classification loss and
-    /// gradient (sorted, unique, disjoint from foreground anchors). Empty when `pseudo_ignore_below == 0.0`.
-    pub ignore_cls: Vec<usize>,
-    /// Whether every value of `box_raw` and `cls_raw` was finite.
-    pub inputs_finite: bool,
+pub_structs! {
+    /// Foreground anchors of a batch with their targets, in order of image then anchor (constant for autograd).
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct BatchAssignment {
+        pub batch: usize => "Images in the batch (`B`).",
+        pub num_anchors: usize => "Anchors per image (`A`).",
+        pub num_classes: usize => "Classes (`nc`).",
+        pub image: Vec<u32> => "Image of each foreground entry.",
+        pub anchor: Vec<u32> => "Anchor index of each foreground entry.",
+        pub label: Vec<u32> => "Assigned class.",
+        pub score: Vec<f32> => "Soft target `t[a]` (§7.3 step 5).",
+        pub target: Vec<Xyxy> => "Assigned gt box in input pixels.",
+        pub ignore_cls: Vec<usize> => "Flat `[B, NC, A]` indices `(image * nc + class) * n_a + anchor` excluded from classification loss and gradient (sorted, unique, disjoint from foreground anchors). Empty when `pseudo_ignore_below == 0.0`.",
+        pub inputs_finite: bool => "Whether every value of `box_raw` and `cls_raw` was finite.",
+    }
+
+    /// The reported loss items of §7.4: the weighted terms, **not** multiplied by the batch size.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct LossItems {
+        #[serde(rename = "box")] pub box_: f32 => "`box_gain · L_box`.",
+        pub cls: f32 => "`cls_gain · L_cls`.",
+        pub dfl: f32 => "`dfl_gain · L_dfl`.",
+    }
+
+    /// The result of [`detection_loss`] / [`loss_with_assignment`].
+    #[derive(Clone, Debug)]
+    pub struct LossOutput {
+        pub total: Tensor => "`L = B · (box + cls + dfl)` as a rank-0 tensor on the head's device.",
+        pub total_value: f32 => "The value of `total`.",
+        pub items: LossItems => "The detached, reported items (§7.4).",
+        pub num_fg: usize => "Foreground anchors in the batch.",
+        pub target_score_sum: f32 => "The unfloored target-score sum `Σ T`.",
+        pub mean_iou_loss: Option<f32> => "Mean unweighted `1 - IoU` over foreground anchors for [`BoxLossKind::WiouV3`].",
+        pub mean_iou_loss_o2o: Option<f32> => "Mean unweighted `1 - IoU` over `o2o` foreground anchors for [`BoxLossKind::WiouV3`].",
+    }
 }
 
 impl BatchAssignment {
-    /// Number of foreground anchors in the batch.
-    pub fn num_fg(&self) -> usize {
-        self.anchor.len()
-    }
-
-    /// The unfloored target-score sum `Σ T` over the batch (accumulated in `f64`).
-    pub fn target_score_sum(&self) -> f64 {
-        self.score.iter().map(|&s| s as f64).sum()
-    }
-}
-
-/// The reported loss items of §7.4: the weighted terms, **not** multiplied by the batch size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LossItems {
-    /// `box_gain · L_box`.
-    #[serde(rename = "box")]
-    pub box_: f32,
-    /// `cls_gain · L_cls`.
-    pub cls: f32,
-    /// `dfl_gain · L_dfl`.
-    pub dfl: f32,
+    short_fns!(
+        pub fn num_fg(&self) -> usize => self.anchor.len() => "Number of foreground anchors in the batch.";
+        pub fn target_score_sum(&self) -> f64 => self.score.iter().map(|&s| s as f64).sum() => "The unfloored target-score sum `Σ T` over the batch (accumulated in `f64`).";
+    );
 }
 
 impl LossItems {
-    /// `box + cls + dfl`.
-    pub fn total(&self) -> f32 {
-        self.box_ + self.cls + self.dfl
-    }
+    short_fns!(pub fn total(&self) -> f32 => self.box_ + self.cls + self.dfl => "`box + cls + dfl`.";);
 
     /// Whether all three items are finite.
     pub fn is_finite(&self) -> bool {
         self.box_.is_finite() && self.cls.is_finite() && self.dfl.is_finite()
     }
-}
-
-/// The result of [`detection_loss`] / [`loss_with_assignment`].
-#[derive(Clone, Debug)]
-pub struct LossOutput {
-    /// `L = B · (box + cls + dfl)` as a rank-0 tensor on the head's device.
-    pub total: Tensor,
-    /// The value of `total`.
-    pub total_value: f32,
-    /// The detached, reported items (§7.4).
-    pub items: LossItems,
-    /// Foreground anchors in the batch.
-    pub num_fg: usize,
-    /// The unfloored target-score sum `Σ T`.
-    pub target_score_sum: f32,
-    /// Mean unweighted `1 - IoU` over foreground anchors for [`BoxLossKind::WiouV3`].
-    pub mean_iou_loss: Option<f32>,
-    /// Mean unweighted `1 - IoU` over `o2o` foreground anchors for [`BoxLossKind::WiouV3`].
-    pub mean_iou_loss_o2o: Option<f32>,
 }
 
 impl LossOutput {

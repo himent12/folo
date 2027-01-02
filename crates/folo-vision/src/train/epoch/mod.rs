@@ -23,14 +23,10 @@ use crate::loss::{
     targets_from_normalized_with_weights,
 };
 
-fn batch_targets(
-    shape: [usize; 4],
-    rows: &[[f32; 6]],
-    weights: Option<&[f32]>,
-) -> folo_core::Result<Vec<crate::loss::ImageTargets>> {
-    let [n, _, height, width] = shape;
-    targets_from_normalized_with_weights(rows, weights, n, height as u32, width as u32)
-}
+crate::short_fns!(
+    fn batch_targets(shape: [usize; 4], rows: &[[f32; 6]], weights: Option<&[f32]>) -> folo_core::Result<Vec<crate::loss::ImageTargets>> => { let [n, _, height, width] = shape; targets_from_normalized_with_weights(rows, weights, n, height as u32, width as u32) };
+    fn epoch_distill_cfg(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> Option<DistillConfig> => { let scale = distill_scale(cfg, epoch, epochs, closing); (scale != 0.0).then(|| cfg.scaled(scale)) };
+);
 
 // The first closed epoch is the endpoint. With no closure, use the last observed epoch.
 fn distill_scale(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> f32 {
@@ -52,13 +48,6 @@ fn distill_scale(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> 
     };
     let floor = f64::from(cfg.close_scale);
     (floor + (1.0 - floor) * remaining) as f32
-}
-
-// Derive the gains once per epoch from the original recipe. Checkpoints and resumed runs keep
-// the original gains, even when the last epochs use only supervised losses.
-fn epoch_distill_cfg(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> Option<DistillConfig> {
-    let scale = distill_scale(cfg, epoch, epochs, closing);
-    (scale != 0.0).then(|| cfg.scaled(scale))
 }
 
 struct RestoreGrad(Vec<(Tensor, bool)>);
@@ -483,19 +472,14 @@ impl Trainer {
         };
         feed::train_source(iter, self.device, vfm_scales(self.epoch_distill(e).as_ref()))
     }
-    /// The distillation settings of epoch `e`, or `None` when it trains without any.
-    fn epoch_distill(&self, e: u32) -> Option<DistillConfig> {
-        let d = self.cfg.distill.as_ref()?;
-        epoch_distill_cfg(d, e, self.cfg.epochs, self.mosaic_closing_epochs())
-    }
-    fn mosaic_closing_epochs(&self) -> u32 {
-        let a = &self.cfg.augment;
-        if a.mosaic > 0.0 { a.close_mosaic_epochs(self.cfg.epochs) } else { 0 }
-    }
-    pub(super) fn is_mosaic_closed(&self, e: u32) -> bool {
-        let closing = self.mosaic_closing_epochs();
-        closing > 0 && e >= self.cfg.epochs - closing
-    }
+    crate::short_fns!(
+        fn epoch_distill(&self, e: u32) -> Option<DistillConfig> => epoch_distill_cfg(self.cfg.distill.as_ref()?, e, self.cfg.epochs, self.mosaic_closing_epochs()) => "The distillation settings of epoch `e`, or `None` when it trains without any.";
+        fn mosaic_closing_epochs(&self) -> u32 => if self.cfg.augment.mosaic > 0.0 { self.cfg.augment.close_mosaic_epochs(self.cfg.epochs) } else { 0 };
+        pub(super) fn is_mosaic_closed(&self, e: u32) -> bool => { let closing = self.mosaic_closing_epochs(); closing > 0 && e >= self.cfg.epochs - closing };
+        fn eta(&self, e: u32, k: usize, clock: &Clock) -> f64 => (eta_s(clock, self.nb, e, k, self.cfg.epochs, |ep| self.mosaic_phase(ep)) * 10.0).round() / 10.0;
+        pub(super) fn epoch_seconds(&self, e: u32, clock: &Clock) -> f64 => self.nb as f64 * clock.without_first_epoch().per_batch(self.mosaic_phase(e)) + clock.val.unwrap_or(0.0) + clock.other.unwrap_or(0.0) => "About how long epoch `e` takes, with its validation and files.";
+        fn mosaic_phase(&self, e: u32) -> usize => usize::from(!(self.cfg.augment.mosaic > 0.0 && self.cfg.augment.mosaic_active(e, self.cfg.epochs)));
+    );
     fn epoch_loss_cfg(&self, e: u32) -> LossConfig {
         let mut c = self.loss_cfg;
         if c.mal_gamma > 0.0 && self.cfg.transfer {
@@ -597,18 +581,6 @@ impl Trainer {
         }
         self.sched.advance();
         Ok(true)
-    }
-    fn eta(&self, e: u32, k: usize, clock: &Clock) -> f64 {
-        (eta_s(clock, self.nb, e, k, self.cfg.epochs, |ep| self.mosaic_phase(ep)) * 10.0).round() / 10.0
-    }
-    /// About how long epoch `e` takes, with its validation and files.
-    pub(super) fn epoch_seconds(&self, e: u32, clock: &Clock) -> f64 {
-        let after = clock.val.unwrap_or(0.0) + clock.other.unwrap_or(0.0);
-        self.nb as f64 * clock.without_first_epoch().per_batch(self.mosaic_phase(e)) + after
-    }
-    fn mosaic_phase(&self, e: u32) -> usize {
-        let a = &self.cfg.augment;
-        usize::from(!(a.mosaic > 0.0 && a.mosaic_active(e, self.cfg.epochs)))
     }
 }
 

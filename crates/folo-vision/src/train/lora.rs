@@ -77,52 +77,15 @@ impl LoraRun {
         Ok(Some(Self { adapters, ema, train_bn: cfg.lora_train_bn, trained, fingerprint: None }))
     }
 
-    pub(super) fn adapters(&self) -> &LoraAdapters {
-        &self.adapters
-    }
-    pub(super) fn trains_bn(&self) -> bool {
-        self.train_bn
-    }
-    /// Keep only the trained parameters in the optimizer's groups, and add the factors.
-    pub(super) fn restrict(&self, groups: &mut StandardGroups) {
-        for g in [&mut groups.decay, &mut groups.bn, &mut groups.bias] {
-            g.retain(|(name, _)| self.trained.contains(name));
-        }
-        groups.decay.extend(self.named_parameters());
-    }
-    /// Put the frozen BatchNorm layers in evaluation mode. Call it after `model.train()`.
-    pub(super) fn freeze_bn(&self, model: &Detector) {
-        if !self.train_bn {
-            for_each_bn(model, &mut |path, bn| {
-                if !is_head(path) {
-                    bn.eval();
-                }
-            });
-        }
-    }
-    /// Turn the gradients of the adapted weights into those of their factors.
-    pub(super) fn project(&self, grads: &mut Grads) -> Result<()> {
-        Ok(self.adapters.project_grads(grads)?)
-    }
-    /// After an optimizer step: write the new weights into the model and average the factors with the EMA's `decay`.
-    pub(super) fn stepped(&mut self, decay: Option<f64>) -> Result<()> {
-        self.adapters.write_weights()?;
-        if let (Some(ema), Some(d)) = (&mut self.ema, decay) {
-            ema.update_with_decay(self.adapters.factors(), d)?;
-        }
-        Ok(())
-    }
-    /// Write the adapted weights of the EMA model. They are stale after every step until then.
-    pub(super) fn sync_ema(&self, model: Option<&ModelEma<Detector>>) -> Result<()> {
-        if let (Some(factors), Some(model)) = (&self.ema, model) {
-            self.adapters.write_weights_to(factors.module(), model.module())?;
-        }
-        Ok(())
-    }
-    /// Restore `lora.*` from a checkpoint whose model and EMA are already loaded.
-    pub(super) fn restore(&mut self, file: &ModelFile) -> Result<()> {
-        self.fingerprint = None;
-        Ok(file.as_folo_file().restore_lora(self)?)
+    crate::short_fns! {
+        pub(super) fn adapters(&self) -> &LoraAdapters => &self.adapters => "Returns the attached LoRA adapters.";
+        pub(super) fn trains_bn(&self) -> bool => self.train_bn => "Whether backbone/neck BatchNorm layers are trained.";
+        pub(super) fn restrict(&self, groups: &mut StandardGroups) => { for g in [&mut groups.decay, &mut groups.bn, &mut groups.bias] { g.retain(|(name, _)| self.trained.contains(name)); } groups.decay.extend(self.named_parameters()); } => "Keep only the trained parameters in the optimizer's groups, and add the factors.";
+        pub(super) fn freeze_bn(&self, model: &Detector) => if !self.train_bn { for_each_bn(model, &mut |path, bn| if !is_head(path) { bn.eval(); }); } => "Put the frozen BatchNorm layers in evaluation mode. Call it after `model.train()`.";
+        pub(super) fn project(&self, grads: &mut Grads) -> Result<()> => Ok(self.adapters.project_grads(grads)?) => "Turn the gradients of the adapted weights into those of their factors.";
+        pub(super) fn stepped(&mut self, decay: Option<f64>) -> Result<()> => { self.adapters.write_weights()?; if let (Some(ema), Some(d)) = (&mut self.ema, decay) { ema.update_with_decay(self.adapters.factors(), d)?; } Ok(()) } => "After an optimizer step: write the new weights into the model and average the factors with the EMA's `decay`.";
+        pub(super) fn sync_ema(&self, model: Option<&ModelEma<Detector>>) -> Result<()> => { if let (Some(factors), Some(model)) = (&self.ema, model) { self.adapters.write_weights_to(factors.module(), model.module())?; } Ok(()) } => "Write the adapted weights of the EMA model. They are stale after every step until then.";
+        pub(super) fn restore(&mut self, file: &ModelFile) -> Result<()> => { self.fingerprint = None; Ok(file.as_folo_file().restore_lora(self)?) } => "Restore `lora.*` from a checkpoint whose model and EMA are already loaded.";
     }
     /// What the writer needs to make an adapter file from the tensors of a checkpoint.
     pub(super) fn sidecar(&mut self, model: &Detector, meta: BTreeMap<String, String>) -> Result<Sidecar> {

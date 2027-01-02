@@ -9,54 +9,41 @@ use crate::error::Result;
 /// Candidates above which the classes of one image are suppressed in parallel.
 const PAR_CANDIDATES: usize = 2048;
 
-/// One detected rotated box.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ObbDetection {
-    /// The box, in pixels of the model input (or of the image after [`rescaling`](super::FoloObbModel::predict)).
-    pub bbox: ObbBox,
-    /// Confidence in `[0, 1]`.
-    pub score: f32,
-    /// Class id.
-    pub class: u32,
-}
+pub_structs! {
+    /// One detected rotated box.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ObbDetection {
+        pub bbox: ObbBox => "The box, in pixels of the model input (or of the image after [`rescaling`](super::FoloObbModel::predict)).",
+        pub score: f32 => "Confidence in `[0, 1]`.",
+        pub class: u32 => "Class id.",
+    }
 
-/// How raw OBB outputs become detections.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ObbNmsConfig {
-    /// Lowest score kept.
-    pub conf: f32,
-    /// A box is dropped when its exact rotated IoU with a better box of its class is greater than this.
-    pub iou: f32,
-    /// Most detections kept per image.
-    pub max_det: usize,
-    /// Most candidates per image that enter suppression, best first.
-    pub max_candidates: usize,
-    /// Suppress across classes, not only within one.
-    pub agnostic: bool,
-    /// Let an anchor give one candidate per class above `conf`, not only its best class. For measuring mAP.
-    pub multi_label: bool,
-}
-
-impl Default for ObbNmsConfig {
-    fn default() -> Self {
-        ObbNmsConfig {
-            conf: 0.25,
-            iou: 0.45,
-            max_det: 300,
-            max_candidates: 30_000,
-            agnostic: false,
-            multi_label: false,
-        }
+    /// How raw OBB outputs become detections.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct ObbNmsConfig {
+        pub conf: f32 => "Lowest score kept.",
+        pub iou: f32 => "A box is dropped when its exact rotated IoU with a better box of its class is greater than this.",
+        pub max_det: usize => "Most detections kept per image.",
+        pub max_candidates: usize => "Most candidates per image that enter suppression, best first.",
+        pub agnostic: bool => "Suppress across classes, not only within one.",
+        pub multi_label: bool => "Let an anchor give one candidate per class above `conf`, not only its best class. For measuring mAP.",
     }
 }
+
+impl_default!(ObbNmsConfig {
+    conf: 0.25,
+    iou: 0.45,
+    max_det: 300,
+    max_candidates: 30_000,
+    agnostic: false,
+    multi_label: false,
+});
 
 impl ObbNmsConfig {
-    /// Settings for measuring mAP, those of the detectors: almost every score is kept, only boxes with an IoU above 0.7
-    /// are suppressed, and an anchor may name several classes.
-    pub fn eval() -> Self {
-        ObbNmsConfig { conf: 0.001, iou: 0.7, multi_label: true, ..Default::default() }
-    }
+    short_fns!(
+        pub fn eval() -> Self => ObbNmsConfig { conf: 0.001, iou: 0.7, multi_label: true, ..Default::default() } => "Settings for measuring mAP, those of the detectors: almost every score is kept, only boxes with an IoU above 0.7 are suppressed, and an anchor may name several classes.";
+    );
 
     /// Rejects thresholds outside `[0, 1]` and zero limits.
     pub fn validate(&self) -> Result<()> {

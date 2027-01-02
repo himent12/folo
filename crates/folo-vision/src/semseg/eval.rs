@@ -10,41 +10,24 @@ use crate::error::{Error, Result};
 /// Pixels per task. Counting is about as fast as reading the masks from memory.
 const CHUNK: usize = 1 << 17;
 
-/// The result for one class.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ClassIou {
-    /// Class index.
-    pub class: usize,
-    /// Pixels of this class in the true masks.
-    pub pixels: u64,
-    /// Pixels in both masks over pixels in either one. `None` when neither the true nor the predicted masks have the
-    /// class.
-    pub iou: Option<f64>,
-    /// The part of the class's true pixels that were found. `None` without any.
-    pub accuracy: Option<f64>,
-}
-
-/// Results over a dataset. Pixels with the ignore index in the true mask count for nothing.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SemSegReport {
-    /// Images measured.
-    pub num_images: usize,
-    /// Pixels measured.
-    pub num_pixels: u64,
-    /// Mean IoU of the classes that have one.
-    pub miou: f64,
-    /// IoU of each class weighted by its share of the true pixels.
-    pub fw_iou: f64,
-    /// The part of all pixels with the right class.
-    pub pixel_accuracy: f64,
-    /// Mean accuracy of the classes that have one.
-    pub mean_accuracy: f64,
-    /// One entry per class.
-    pub per_class: Vec<ClassIou>,
-    /// Pixels by true class (rows) and predicted class (columns), `classes * classes` values row by row.
-    pub confusion: Vec<u64>,
-    /// Images that could not be read. They are left out of the results.
-    pub unreadable: Vec<Unreadable>,
+pub_structs! {
+    /// The result for one class.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ClassIou {
+        pub class: usize => "Class index.", pub pixels: u64 => "Pixels of this class in the true masks.",
+        pub iou: Option<f64> => "Pixels in both masks over pixels in either one. `None` when neither the true nor the predicted masks have the class.",
+        pub accuracy: Option<f64> => "The part of the class's true pixels that were found. `None` without any.",
+    }
+    /// Results over a dataset. Pixels with the ignore index in the true mask count for nothing.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct SemSegReport {
+        pub num_images: usize => "Images measured.", pub num_pixels: u64 => "Pixels measured.",
+        pub miou: f64 => "Mean IoU of the classes that have one.", pub fw_iou: f64 => "IoU of each class weighted by its share of the true pixels.",
+        pub pixel_accuracy: f64 => "The part of all pixels with the right class.", pub mean_accuracy: f64 => "Mean accuracy of the classes that have one.",
+        pub per_class: Vec<ClassIou> => "One entry per class.",
+        pub confusion: Vec<u64> => "Pixels by true class (rows) and predicted class (columns), `classes * classes` values row by row.",
+        pub unreadable: Vec<Unreadable> => "Images that could not be read. They are left out of the results.",
+    }
 }
 
 /// Counts how often each class is predicted for each true class.

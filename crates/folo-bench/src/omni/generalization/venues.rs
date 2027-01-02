@@ -27,19 +27,10 @@ crate::bench_structs! {
 crate::impl_default!(LightingShift { exposure_gain: 1.0, color_temp: 0.0 });
 
 impl LightingShift {
-    /// Identity photometric transform (exact bit-for-bit passthrough).
-    pub const fn identity() -> Self {
-        Self { exposure_gain: 1.0, color_temp: 0.0 }
-    }
-
-    /// Construct a lighting shift from exposure gain and colour temperature.
-    pub const fn new(exposure_gain: f32, color_temp: f32) -> Self {
-        Self { exposure_gain, color_temp }
-    }
-
-    /// Returns `true` when this transform is the exact identity.
-    pub fn is_identity(self) -> bool {
-        self.exposure_gain == 1.0 && self.color_temp == 0.0
+    crate::short_fns! {
+        pub const fn identity() -> Self => Self { exposure_gain: 1.0, color_temp: 0.0 } => "Identity photometric transform (exact bit-for-bit passthrough).";
+        pub const fn new(exposure_gain: f32, color_temp: f32) -> Self => Self { exposure_gain, color_temp } => "Construct a lighting shift from exposure gain and colour temperature.";
+        pub fn is_identity(self) -> bool => self.exposure_gain == 1.0 && self.color_temp == 0.0 => "Returns `true` when this transform is the exact identity.";
     }
 
     /// Validates parameter ranges.

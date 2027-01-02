@@ -101,17 +101,61 @@ pub const LAYER_NAMES: [&str; 24] = [
     "head",
 ];
 
-/// The scale arithmetic of MODEL.md §3.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Scaling {
-    /// Depth multiplier `d`.
-    pub depth: f64,
-    /// Width multiplier `w`.
-    pub width: f64,
-    /// Channel cap `M`, applied before the width multiplier.
-    pub max_channels: usize,
-    /// True for `m`, `l` and `x`: every C3k2 nests C3k blocks.
-    pub force_c3k: bool,
+pub_structs! {
+    /// The scale arithmetic of MODEL.md §3.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Scaling {
+        pub depth: f64 => "Depth multiplier `d`.",
+        pub width: f64 => "Width multiplier `w`.",
+        pub max_channels: usize => "Channel cap `M`, applied before the width multiplier.",
+        pub force_c3k: bool => "True for `m`, `l` and `x`: every C3k2 nests C3k blocks.",
+    }
+
+    /// The backbone, layers 0–10 of MODEL.md §4 (`backbone.*`).
+    pub struct Backbone {
+        pub stem: ConvBnAct => "0: `Conv(64, k3, s2)`, P1/2.",
+        pub down2: ConvBnAct => "1: `Conv(128, k3, s2)`, P2/4.",
+        pub stage2: C3k2 => "2: `C3k2(256, n2, e=0.25)`.",
+        pub down3: ConvBnAct => "3: `Conv(256, k3, s2)`, P3/8.",
+        pub stage3: C3k2 => "4: `C3k2(512, n2, e=0.25)`.",
+        pub down4: ConvBnAct => "5: `Conv(512, k3, s2)`, P4/16.",
+        pub stage4: C3k2 => "6: `C3k2(512, n2, c3k)`.",
+        pub down5: ConvBnAct => "7: `Conv(1024, k3, s2)`, P5/32.",
+        pub stage5: C3k2 => "8: `C3k2(1024, n2, c3k)`.",
+        pub sppf: Sppf => "9: `SPPF(1024, k5)`.",
+        pub psa: C2Psa => "10: `C2PSA(1024, n2)`.",
+    }
+
+    /// The PAN-FPN neck, layers 11–22 of MODEL.md §4 (`neck.*`).
+    pub struct Neck {
+        pub td4: C3k2 => "13: top-down `C3k2(512, n2)` on `cat(up(P5), P4)`.",
+        pub out3: C3k2 => "16: `C3k2(256, n2)` on `cat(up(td4), P3)`, the P3 output.",
+        pub down3: ConvBnAct => "17: `Conv(256, k3, s2)`.",
+        pub out4: C3k2 => "19: `C3k2(512, n2)` on `cat(down3, td4)`, the P4 output.",
+        pub down4: ConvBnAct => "20: `Conv(512, k3, s2)`.",
+        pub out5: C3k2 => "22: `C3k2(1024, n2, c3k)` on `cat(down4, psa)`, the P5 output.",
+    }
+
+    /// The training output of the model (MODEL.md §6.3), the loss's input.
+    #[derive(Clone)]
+    pub struct HeadOutput {
+        pub box_raw: Tensor => "`[B, 4·reg_max, A]`: DFL logits, channel `side · reg_max + bin`, sides `(left, top, right, bottom)`, of the branch [`HeadOutput::mode`] names.",
+        pub cls_raw: Tensor => "`[B, nc, A]`: class logits of the same branch.",
+        pub mode: HeadMode => "The branch `box_raw` and `cls_raw` come from. It also picks the post-processing of [`HeadOutput::detections`]: NMS for `o2m`, the top-k selection of MODEL.md §6.6 for `o2o`.",
+        pub o2o: Option<(Tensor, Tensor)> => "In training mode, the one-to-one branch's `(box_raw, cls_raw)` next to the one-to-many outputs (a `head = \"o2o\"` model, MODEL.md §6.6: the second term of the dual loss); `None` otherwise.",
+        pub anchors: Anchors => "The anchor points (grid units, cell centres), per-anchor strides and level shapes for this input size (MODEL.md §6.2: level-major, row-major within a level).",
+        pub reg_max: usize => "DFL bins per side.",
+        pub num_classes: usize => "Number of classes.",
+    }
+
+    /// Training-pass bundle returned by [`FoloModel::forward_training_taps`] for auxiliary backbone supervision
+    /// (`aux_head_gain > 0`), CWD / VFM neck distillation, and optional CrossKD without redundant compute.
+    pub struct V1TrainingTaps {
+        pub output: HeadOutput => "Main head training output.",
+        pub backbone_taps: [Tensor; 3] => "Backbone `[P3, P4, P5]` taps (`[stage3, stage4, psa]`).",
+        pub neck_pyramid: [Tensor; 3] => "Pre-head neck `[P3, P4, P5]` pyramid.",
+        pub cross_features: Option<v2::CrossKdFeatures> => "Intermediate head features when CrossKD is active.",
+    }
 }
 
 impl Scaling {
@@ -141,76 +185,10 @@ impl Scaling {
     }
 }
 
-/// The backbone, layers 0–10 of MODEL.md §4 (`backbone.*`).
-pub struct Backbone {
-    /// 0: `Conv(64, k3, s2)`, P1/2.
-    pub stem: ConvBnAct,
-    /// 1: `Conv(128, k3, s2)`, P2/4.
-    pub down2: ConvBnAct,
-    /// 2: `C3k2(256, n2, e=0.25)`.
-    pub stage2: C3k2,
-    /// 3: `Conv(256, k3, s2)`, P3/8.
-    pub down3: ConvBnAct,
-    /// 4: `C3k2(512, n2, e=0.25)`.
-    pub stage3: C3k2,
-    /// 5: `Conv(512, k3, s2)`, P4/16.
-    pub down4: ConvBnAct,
-    /// 6: `C3k2(512, n2, c3k)`.
-    pub stage4: C3k2,
-    /// 7: `Conv(1024, k3, s2)`, P5/32.
-    pub down5: ConvBnAct,
-    /// 8: `C3k2(1024, n2, c3k)`.
-    pub stage5: C3k2,
-    /// 9: `SPPF(1024, k5)`.
-    pub sppf: Sppf,
-    /// 10: `C2PSA(1024, n2)`.
-    pub psa: C2Psa,
-}
-
 impl_module_children!(Backbone => stem, down2, stage2, down3, stage3, down4, stage4, down5, stage5, sppf, psa);
 impl_fuse!(Backbone => stem, down2, stage2, down3, stage3, down4, stage4, down5, stage5, sppf, psa);
-
-/// The PAN-FPN neck, layers 11–22 of MODEL.md §4 (`neck.*`).
-pub struct Neck {
-    /// 13: top-down `C3k2(512, n2)` on `cat(up(P5), P4)`.
-    pub td4: C3k2,
-    /// 16: `C3k2(256, n2)` on `cat(up(td4), P3)`, the P3 output.
-    pub out3: C3k2,
-    /// 17: `Conv(256, k3, s2)`.
-    pub down3: ConvBnAct,
-    /// 19: `C3k2(512, n2)` on `cat(down3, td4)`, the P4 output.
-    pub out4: C3k2,
-    /// 20: `Conv(512, k3, s2)`.
-    pub down4: ConvBnAct,
-    /// 22: `C3k2(1024, n2, c3k)` on `cat(down4, psa)`, the P5 output.
-    pub out5: C3k2,
-}
-
 impl_module_children!(Neck => td4, out3, down3, out4, down4, out5);
 impl_fuse!(Neck => td4, out3, down3, out4, down4, out5);
-
-/// The training output of the model (MODEL.md §6.3), the loss's input.
-#[derive(Clone)]
-pub struct HeadOutput {
-    /// `[B, 4·reg_max, A]`: DFL logits, channel `side · reg_max + bin`, sides `(left, top, right, bottom)`, of
-    /// the branch [`HeadOutput::mode`] names.
-    pub box_raw: Tensor,
-    /// `[B, nc, A]`: class logits of the same branch.
-    pub cls_raw: Tensor,
-    /// The branch `box_raw` and `cls_raw` come from. It also picks the post-processing of
-    /// [`HeadOutput::detections`]: NMS for `o2m`, the top-k selection of MODEL.md §6.6 for `o2o`.
-    pub mode: HeadMode,
-    /// In training mode, the one-to-one branch's `(box_raw, cls_raw)` next to the one-to-many outputs (a
-    /// `head = "o2o"` model, MODEL.md §6.6: the second term of the dual loss); `None` otherwise.
-    pub o2o: Option<(Tensor, Tensor)>,
-    /// The anchor points (grid units, cell centres), per-anchor strides and level shapes for this input size
-    /// (MODEL.md §6.2: level-major, row-major within a level).
-    pub anchors: Anchors,
-    /// DFL bins per side.
-    pub reg_max: usize,
-    /// Number of classes.
-    pub num_classes: usize,
-}
 
 impl HeadOutput {
     /// Images in the batch.
@@ -222,19 +200,6 @@ impl HeadOutput {
     pub fn num_anchors(&self) -> usize {
         self.anchors.len()
     }
-}
-
-/// Training-pass bundle returned by [`FoloModel::forward_training_taps`] for auxiliary backbone supervision
-/// (`aux_head_gain > 0`), CWD / VFM neck distillation, and optional CrossKD without redundant compute.
-pub struct V1TrainingTaps {
-    /// Main head training output.
-    pub output: HeadOutput,
-    /// Backbone `[P3, P4, P5]` taps (`[stage3, stage4, psa]`).
-    pub backbone_taps: [Tensor; 3],
-    /// Pre-head neck `[P3, P4, P5]` pyramid.
-    pub neck_pyramid: [Tensor; 3],
-    /// Intermediate head features when CrossKD is active.
-    pub cross_features: Option<v2::CrossKdFeatures>,
 }
 
 /// The callback of [`FoloModel::forward_traced`]: `(layer, output)`.
@@ -336,9 +301,13 @@ impl FoloModel {
         })
     }
 
-    /// Whether the model has the one-to-one (NMS-free) branch (`head = "o2o"`, MODEL.md §6.6).
-    pub fn has_o2o(&self) -> bool {
-        self.head.o2o.is_some()
+    crate::short_fns! {
+        pub fn has_o2o(&self) -> bool => self.head.o2o.is_some() => "Whether the model has the one-to-one (NMS-free) branch (`head = \"o2o\"`, MODEL.md §6.6).";
+        pub fn forward(&self, x: &Tensor) -> Result<HeadOutput> => Ok(self.forward_head_inner(x, None, false)?.0) => "Run the configured head, falling back to the one-to-many branch if the optional head was removed.";
+        pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutput> => Ok(self.forward_head_inner(x, Some(mode), false)?.0) => "[`FoloModel::forward`] in eval mode with the `mode` branch (`o2o` needs a model that has it).";
+        pub fn forward_head_with_pyramid(&self, x: &Tensor, mode: HeadMode) -> Result<(HeadOutput, [Tensor; 3])> => { let (out, pyr) = self.forward_head_inner(x, Some(mode), true)?; Ok((out, pyr.expect("pyramid requested"))) } => "[`FoloModel::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.";
+        pub fn forward_with_pyramid_and_cross_features(&self, x: &Tensor) -> Result<(HeadOutput, [Tensor; 3], v2::CrossKdFeatures)> => { let (out, _, pyramid, cross) = self.forward_training_taps_inner(x, false, true)?; Ok((out, pyramid, cross.expect("cross features requested"))) } => "Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` for CrossKD (plus optional CWD / VFM without redundant backbone or neck compute).";
+        pub fn forward_traced(&self, x: &Tensor, trace: &mut dyn FnMut(usize, &Tensor)) -> Result<HeadOutput> => Ok(self.forward_impl_with_pyramid(x, Some(trace), self.head_mode)?.0) => "[`FoloModel::forward`], calling `trace(layer, output)` with the output of every layer 0–22 of MODEL.md §4 (see [`LAYER_NAMES`]) as it is computed.";
     }
 
     /// Predict with the one-to-many branch and NMS (`O2m`, any model) or with the one-to-one branch and no NMS
@@ -370,32 +339,6 @@ impl FoloModel {
             |c, x| quant::FakeQuant::new(c).features(self, x).map(|_| ()),
         )?;
         Ok(())
-    }
-
-    /// Run the configured head, falling back to the one-to-many branch if the optional head was removed.
-    pub fn forward(&self, x: &Tensor) -> Result<HeadOutput> {
-        Ok(self.forward_head_inner(x, None, false)?.0)
-    }
-
-    /// [`FoloModel::forward`] in eval mode with the `mode` branch (`o2o` needs a model that has it).
-    pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutput> {
-        Ok(self.forward_head_inner(x, Some(mode), false)?.0)
-    }
-
-    /// [`FoloModel::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
-    pub fn forward_head_with_pyramid(&self, x: &Tensor, mode: HeadMode) -> Result<(HeadOutput, [Tensor; 3])> {
-        let (out, pyr) = self.forward_head_inner(x, Some(mode), true)?;
-        Ok((out, pyr.expect("pyramid requested")))
-    }
-
-    /// Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` for CrossKD
-    /// (plus optional CWD / VFM without redundant backbone or neck compute).
-    pub fn forward_with_pyramid_and_cross_features(
-        &self,
-        x: &Tensor,
-    ) -> Result<(HeadOutput, [Tensor; 3], v2::CrossKdFeatures)> {
-        let (out, _, pyramid, cross) = self.forward_training_taps_inner(x, false, true)?;
-        Ok((out, pyramid, cross.expect("cross features requested")))
     }
 
     /// Run the detector forward pass once, returning [`V1TrainingTaps`] for training-only
@@ -510,12 +453,6 @@ impl FoloModel {
         let (box_raw, cls_raw, _, pyramid) = unpack_planned_head(&mut out, with_pyramid, false);
         let resolved_mode = if o2o { HeadMode::O2o } else { HeadMode::O2m };
         Ok((self.make_head_output(box_raw, cls_raw, resolved_mode, None, h, w), pyramid))
-    }
-
-    /// [`FoloModel::forward`], calling `trace(layer, output)` with the output of every layer 0–22 of
-    /// MODEL.md §4 (see [`LAYER_NAMES`]) as it is computed.
-    pub fn forward_traced(&self, x: &Tensor, trace: &mut dyn FnMut(usize, &Tensor)) -> Result<HeadOutput> {
-        Ok(self.forward_impl_with_pyramid(x, Some(trace), self.head_mode)?.0)
     }
 
     fn forward_impl_with_pyramid(

@@ -61,29 +61,13 @@ pub(super) struct DirectSink<'a> {
 }
 
 impl EvalSink for DirectSink<'_> {
-    #[inline]
-    fn push_diag(&mut self, diag: ImageDiagnostics) {
-        self.diagnostics.push(diag);
-    }
-    #[inline]
-    fn inc_confusion(&mut self, idx: usize) {
-        self.confusion[idx] += 1;
-    }
-    #[inline]
-    fn inc_gt(&mut self, class: usize) {
-        self.gt_counts[class] += 1;
-    }
-    #[inline]
-    fn reserve_dets(&mut self, class: usize, additional: usize) {
-        self.dets[class].reserve(additional);
-    }
-    #[inline]
-    fn push_det(&mut self, class: usize, rec: DetRecord) {
-        self.dets[class].push(rec);
-    }
-    #[inline]
-    fn add_preds(&mut self, n: u64) {
-        *self.num_preds += n;
+    crate::short_fns! {
+        #[inline] fn push_diag(&mut self, diag: ImageDiagnostics) => self.diagnostics.push(diag);
+        #[inline] fn inc_confusion(&mut self, idx: usize) => { self.confusion[idx] += 1; };
+        #[inline] fn inc_gt(&mut self, class: usize) => { self.gt_counts[class] += 1; };
+        #[inline] fn reserve_dets(&mut self, class: usize, additional: usize) => self.dets[class].reserve(additional);
+        #[inline] fn push_det(&mut self, class: usize, rec: DetRecord) => self.dets[class].push(rec);
+        #[inline] fn add_preds(&mut self, n: u64) => { *self.num_preds += n; };
     }
 }
 
@@ -98,29 +82,13 @@ pub(super) struct ChunkAccum {
 }
 
 impl EvalSink for ChunkAccum {
-    #[inline]
-    fn push_diag(&mut self, diag: ImageDiagnostics) {
-        self.diagnostics.push(diag);
-    }
-    #[inline]
-    fn inc_confusion(&mut self, idx: usize) {
-        self.confusion_hits.push(idx);
-    }
-    #[inline]
-    fn inc_gt(&mut self, class: usize) {
-        self.gt_classes.push(class as u32);
-    }
-    #[inline]
-    fn reserve_dets(&mut self, _class: usize, additional: usize) {
-        self.dets.reserve(additional);
-    }
-    #[inline]
-    fn push_det(&mut self, class: usize, rec: DetRecord) {
-        self.dets.push((class as u32, rec));
-    }
-    #[inline]
-    fn add_preds(&mut self, n: u64) {
-        self.num_preds += n;
+    crate::short_fns! {
+        #[inline] fn push_diag(&mut self, diag: ImageDiagnostics) => self.diagnostics.push(diag);
+        #[inline] fn inc_confusion(&mut self, idx: usize) => self.confusion_hits.push(idx);
+        #[inline] fn inc_gt(&mut self, class: usize) => self.gt_classes.push(class as u32);
+        #[inline] fn reserve_dets(&mut self, _class: usize, additional: usize) => self.dets.reserve(additional);
+        #[inline] fn push_det(&mut self, class: usize, rec: DetRecord) => self.dets.push((class as u32, rec));
+        #[inline] fn add_preds(&mut self, n: u64) => { self.num_preds += n; };
     }
 }
 

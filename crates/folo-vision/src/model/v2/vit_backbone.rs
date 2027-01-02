@@ -67,52 +67,35 @@ pub fn build_bilinear_matrix_1d(src_len: usize, dst_len: usize) -> Vec<f32> {
     mat
 }
 
-/// Windowed+Global Vision Transformer + Spatial Tuning Adapter (`VitStaBackbone`).
-///
-/// Tensor / child names under `backbone.`:
-/// - ViT stream: `patch_embed`, `pos_embed`, optional `register_tokens`, `block0..block{depth-1}`, `norm`.
-/// - STA detail stream & pyramid projections: `sta_stem`, `sta_s4`, `sta_s8`, `sta_s16`,
-///   `sta_p2_proj`, `sta_p3_proj`, `sta_p4_proj`, `sta_p5_down`, `sta_p5_proj`.
-/// - Optional Rich-STA refinement (`sta_rich = true`): `sta_rich.{s4, inject, s8, s16}`.
-pub struct VitStaBackbone {
-    /// Active ViT + STA specification.
-    pub spec: VitBackboneSpec,
-    /// `Conv2d(in_channels → dim, k=patch_size, s=patch_size, p=0, bias=true)`.
-    pub patch_embed: Conv2d,
-    /// Learned spatial positional embedding `[1, base_grid * base_grid, dim]` (bilinearly interpolated on the fly).
-    pub pos_embed: Tensor,
-    /// Optional learnable register tokens `[1, num_register_tokens, dim]` (`dinov2_s_reg4`).
-    pub register_tokens: Option<Tensor>,
-    /// `depth` Pre-LN Transformer blocks (`block0..block{depth-1}`).
-    pub blocks: ModuleList<VitBlock>,
-    /// Final `LayerNorm(dim, eps=1e-6)` applied to the last block output (DINOv2-compatible).
-    pub norm: LayerNorm,
-    /// STA stride-2 stem `Conv(in_channels → sta_c[0], 3×3, s=2)`.
-    pub sta_stem: ConvBnAct,
-    /// STA stride-4 detail stage `Conv(sta_c[0] → sta_c[0], 3×3, s=2)` (P2 detail).
-    pub sta_s4: ConvBnAct,
-    /// STA stride-8 detail stage `Conv(sta_c[0] → sta_c[1], 3×3, s=2)` (P3 detail).
-    pub sta_s8: ConvBnAct,
-    /// STA stride-16 detail stage `Conv(sta_c[1] → sta_c[2], 3×3, s=2)` (P4 detail).
-    pub sta_s16: ConvBnAct,
-    /// `Conv(sta_c[0] → c_p2, 1×1)` projecting STA stride-4 detail into `NeckV2` P2 width.
-    pub sta_p2_proj: ConvBnAct,
-    /// `Conv(dim + sta_c[1] → c_p3, 1×1)` fusing `up2(tap0)` + STA stride-8 detail into P3 width.
-    pub sta_p3_proj: ConvBnAct,
-    /// `Conv(dim + sta_c[2] → c_p4, 1×1)` fusing `tap1` + STA stride-16 detail into P4 width.
-    pub sta_p4_proj: ConvBnAct,
-    /// Depthwise `Conv(dim → dim, 3×3, s=2, g=dim, act=Identity)` downsampling post-`norm` `tap2` to P5/32.
-    pub sta_p5_down: ConvBnAct,
-    /// `Conv(dim → c_p5, 1×1)` projecting downsampled ViT P5 features into `NeckV2` P5 width.
-    pub sta_p5_proj: ConvBnAct,
-    /// Optional residual refinement of the detail stream ([`super::FoloV2Config::sta_rich`]).
-    pub sta_rich: Option<Box<RichSta>>,
-    /// Target output pyramid channels `[c_p2, c_p3, c_p4, c_p5]`.
-    pub out_channels: [usize; 4],
-    /// Opt-in per-block activation checkpointing during training (`is_grad_enabled()`).
-    grad_checkpoint: bool,
-    /// Bounded LRU cache of 1-D bilinear interpolation matrices `[dst, src]` in `F32`.
-    interp_cache: RwLock<Vec<InterpCacheEntry>>,
+crate::pub_structs! {
+    /// Windowed+Global Vision Transformer + Spatial Tuning Adapter (`VitStaBackbone`).
+    ///
+    /// Tensor / child names under `backbone.`:
+    /// - ViT stream: `patch_embed`, `pos_embed`, optional `register_tokens`, `block0..block{depth-1}`, `norm`.
+    /// - STA detail stream & pyramid projections: `sta_stem`, `sta_s4`, `sta_s8`, `sta_s16`,
+    ///   `sta_p2_proj`, `sta_p3_proj`, `sta_p4_proj`, `sta_p5_down`, `sta_p5_proj`.
+    /// - Optional Rich-STA refinement (`sta_rich = true`): `sta_rich.{s4, inject, s8, s16}`.
+    pub struct VitStaBackbone {
+        pub spec: VitBackboneSpec => "Active ViT + STA specification.",
+        pub patch_embed: Conv2d => "`Conv2d(in_channels → dim, k=patch_size, s=patch_size, p=0, bias=true)`.",
+        pub pos_embed: Tensor => "Learned spatial positional embedding `[1, base_grid * base_grid, dim]` (bilinearly interpolated on the fly).",
+        pub register_tokens: Option<Tensor> => "Optional learnable register tokens `[1, num_register_tokens, dim]` (`dinov2_s_reg4`).",
+        pub blocks: ModuleList<VitBlock> => "`depth` Pre-LN Transformer blocks (`block0..block{depth-1}`).",
+        pub norm: LayerNorm => "Final `LayerNorm(dim, eps=1e-6)` applied to the last block output (DINOv2-compatible).",
+        pub sta_stem: ConvBnAct => "STA stride-2 stem `Conv(in_channels → sta_c[0], 3×3, s=2)`.",
+        pub sta_s4: ConvBnAct => "STA stride-4 detail stage `Conv(sta_c[0] → sta_c[0], 3×3, s=2)` (P2 detail).",
+        pub sta_s8: ConvBnAct => "STA stride-8 detail stage `Conv(sta_c[0] → sta_c[1], 3×3, s=2)` (P3 detail).",
+        pub sta_s16: ConvBnAct => "STA stride-16 detail stage `Conv(sta_c[1] → sta_c[2], 3×3, s=2)` (P4 detail).",
+        pub sta_p2_proj: ConvBnAct => "`Conv(sta_c[0] → c_p2, 1×1)` projecting STA stride-4 detail into `NeckV2` P2 width.",
+        pub sta_p3_proj: ConvBnAct => "`Conv(dim + sta_c[1] → c_p3, 1×1)` fusing `up2(tap0)` + STA stride-8 detail into P3 width.",
+        pub sta_p4_proj: ConvBnAct => "`Conv(dim + sta_c[2] → c_p4, 1×1)` fusing `tap1` + STA stride-16 detail into P4 width.",
+        pub sta_p5_down: ConvBnAct => "Depthwise `Conv(dim → dim, 3×3, s=2, g=dim, act=Identity)` downsampling post-`norm` `tap2` to P5/32.",
+        pub sta_p5_proj: ConvBnAct => "`Conv(dim → c_p5, 1×1)` projecting downsampled ViT P5 features into `NeckV2` P5 width.",
+        pub sta_rich: Option<Box<RichSta>> => "Optional residual refinement of the detail stream ([`super::FoloV2Config::sta_rich`]).",
+        pub out_channels: [usize; 4] => "Target output pyramid channels `[c_p2, c_p3, c_p4, c_p5]`.",
+        grad_checkpoint: bool => "Opt-in per-block activation checkpointing during training (`is_grad_enabled()`).",
+        interp_cache: RwLock<Vec<InterpCacheEntry>> => "Bounded LRU cache of 1-D bilinear interpolation matrices `[dst, src]` in `F32`.",
+    }
 }
 
 impl VitStaBackbone {

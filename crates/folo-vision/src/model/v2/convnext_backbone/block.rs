@@ -49,15 +49,29 @@ pub(super) fn norm_to_tokens(norm: &LayerNorm, x: &Tensor, dt: DType, fuse: bool
     Ok(to_dtype_if_needed(layer_norm_f32(norm, &nchw_to_tokens(x)?)?, dt)?)
 }
 
-/// A strided convolution without overlap and its LayerNorm: the `4×4` stem (conv first) or a `2×2` downsampler
-/// (norm first).
-///
-/// Child names: `conv`, `norm`.
-pub struct PatchConv {
-    /// `Conv2d(c_in → c_out, k = s, bias)` without padding.
-    pub conv: Conv2d,
-    /// `LayerNorm(eps = 1e-6)` over the channels of the stem output or of the downsampler input.
-    pub norm: LayerNorm,
+crate::pub_structs! {
+    /// A strided convolution without overlap and its LayerNorm: the `4×4` stem (conv first) or a `2×2` downsampler
+    /// (norm first).
+    ///
+    /// Child names: `conv`, `norm`.
+    pub struct PatchConv {
+        pub conv: Conv2d => "`Conv2d(c_in → c_out, k = s, bias)` without padding.",
+        pub norm: LayerNorm => "`LayerNorm(eps = 1e-6)` over the channels of the stem output or of the downsampler input.",
+    }
+    /// `x + gamma ⊙ pwconv2(GELU(pwconv1(LN(dwconv(x)))))` on a channels-last `F32` token stream.
+    ///
+    /// The residual stream, the LayerNorm and the LayerScale stay in `F32`. Only the convolution and the two linear
+    /// layers run in `F16` under autocast. GELU is the tanh approximation that every FOLO kernel uses.
+    ///
+    /// Tensor / child names: `gamma`, `dwconv`, `norm`, `pwconv1`, `pwconv2`.
+    pub struct ConvNeXtBlock {
+        pub dwconv: Conv2d => "Depthwise `Conv2d(dim → dim, 7×7, padding = 3, groups = dim, bias)`.",
+        pub norm: LayerNorm => "Channels-last `LayerNorm(dim, eps = 1e-6)`.",
+        pub pwconv1: Linear => "`Linear(dim → 4·dim)`, the `1×1` expansion.",
+        pub pwconv2: Linear => "`Linear(4·dim → dim)`, the `1×1` projection.",
+        pub gamma: Tensor => "1-D LayerScale `[dim]` (no weight decay).",
+        pub dim: usize => "Channels of the block.",
+    }
 }
 
 impl_module_children!(PatchConv => conv, norm);
@@ -75,31 +89,11 @@ impl PatchConv {
     }
 }
 
-/// `x + gamma ⊙ pwconv2(GELU(pwconv1(LN(dwconv(x)))))` on a channels-last `F32` token stream.
-///
-/// The residual stream, the LayerNorm and the LayerScale stay in `F32`. Only the convolution and the two linear
-/// layers run in `F16` under autocast. GELU is the tanh approximation that every FOLO kernel uses.
-///
-/// Tensor / child names: `gamma`, `dwconv`, `norm`, `pwconv1`, `pwconv2`.
-pub struct ConvNeXtBlock {
-    /// Depthwise `Conv2d(dim → dim, 7×7, padding = 3, groups = dim, bias)`.
-    pub dwconv: Conv2d,
-    /// Channels-last `LayerNorm(dim, eps = 1e-6)`.
-    pub norm: LayerNorm,
-    /// `Linear(dim → 4·dim)`, the `1×1` expansion.
-    pub pwconv1: Linear,
-    /// `Linear(4·dim → dim)`, the `1×1` projection.
-    pub pwconv2: Linear,
-    /// 1-D LayerScale `[dim]` (no weight decay).
-    pub gamma: Tensor,
-    /// Channels of the block.
-    pub dim: usize,
-}
-
 impl ConvNeXtBlock {
-    /// Build a block of `dim` channels with `gamma` set to [`CONVNEXT_LAYERSCALE_INIT`].
-    pub fn new(dim: usize, init: &mut Init) -> Result<Self> {
-        Self::build(dim, &mut init.layers())
+    crate::short_fns! {
+        pub fn new(dim: usize, init: &mut Init) -> Result<Self> => Self::build(dim, &mut init.layers()) => "Build a block of `dim` channels with `gamma` set to [`CONVNEXT_LAYERSCALE_INIT`].";
+        pub fn forward_tokens(&self, x: &Tensor, (h, w): (usize, usize), mlp_dt: DType) -> Result<Tensor> => self.forward_impl(x, (h, w), mlp_dt, false) => "Forward pass on `F32` tokens `[B, h·w, dim]`; `mlp_dt` is the dtype of the GELU.";
+        pub(super) fn forward_tokens_checkpointed(&self, x: &Tensor, hw: (usize, usize), mlp_dt: DType) -> Result<Tensor> => { let blk = self.shallow_clone(); folo_nn::checkpoint_module(self, &[x], move |xs| blk.forward_impl(&xs[0], hw, mlp_dt, true)) } => "[`Self::forward_tokens`] that keeps only its input for backward and recomputes the rest.";
     }
 
     pub(super) fn build(dim: usize, i: &mut LayerInit) -> Result<Self> {
@@ -129,22 +123,6 @@ impl ConvNeXtBlock {
             gamma: self.gamma.clone(),
             dim: self.dim,
         }
-    }
-
-    /// Forward pass on `F32` tokens `[B, h·w, dim]`; `mlp_dt` is the dtype of the GELU.
-    pub fn forward_tokens(&self, x: &Tensor, (h, w): (usize, usize), mlp_dt: DType) -> Result<Tensor> {
-        self.forward_impl(x, (h, w), mlp_dt, false)
-    }
-
-    /// [`Self::forward_tokens`] that keeps only its input for backward and recomputes the rest.
-    pub(super) fn forward_tokens_checkpointed(
-        &self,
-        x: &Tensor,
-        hw: (usize, usize),
-        mlp_dt: DType,
-    ) -> Result<Tensor> {
-        let blk = self.shallow_clone();
-        folo_nn::checkpoint_module(self, &[x], move |xs| blk.forward_impl(&xs[0], hw, mlp_dt, true))
     }
 
     fn forward_impl(

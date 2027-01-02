@@ -86,29 +86,12 @@ impl ObbTracker {
         Ok(ObbTracker { cfg, core })
     }
 
-    /// Which algorithm this uses.
-    pub fn kind(&self) -> TrackerKind {
-        self.cfg.kind()
-    }
-
-    /// The tracker's configuration.
-    pub fn config(&self) -> &TrackerConfig {
-        &self.cfg
-    }
-
-    /// The thresholds that every tracker has.
-    pub fn shared_config(&self) -> &TrackConfig {
-        self.cfg.shared()
-    }
-
-    /// Whether [`FrameContext::with_image`] would change the result. If not, there is no need to keep the pixels.
-    pub fn uses_pixels(&self) -> bool {
-        self.cfg.uses_pixels()
-    }
-
-    /// Process one frame's detections and return active confirmed tracks sorted by ascending `track_id`.
-    pub fn update(&mut self, detections: &[ObbDetection]) -> Vec<TrackedObb> {
-        self.step(detections, &FrameContext::new())
+    crate::short_fns! {
+        pub fn kind(&self) -> TrackerKind => self.cfg.kind() => "Which algorithm this uses.";
+        pub fn config(&self) -> &TrackerConfig => &self.cfg => "The tracker's configuration.";
+        pub fn shared_config(&self) -> &TrackConfig => self.cfg.shared() => "The thresholds that every tracker has.";
+        pub fn uses_pixels(&self) -> bool => self.cfg.uses_pixels() => "Whether [`FrameContext::with_image`] would change the result. If not, there is no need to keep the pixels.";
+        pub fn update(&mut self, detections: &[ObbDetection]) -> Vec<TrackedObb> => self.step(detections, &FrameContext::new()) => "Process one frame's detections and return active confirmed tracks sorted by ascending `track_id`.";
     }
 
     /// [`Self::update`] with what else is known about the frame. ByteTrack uses only the detections. On an error the
@@ -154,44 +137,14 @@ impl ObbTracker {
         }
     }
 
-    /// Number of camera frames since creation or the last [`Self::reset`], with those of [`Self::skip_frames`].
-    pub fn frame_id(&self) -> u64 {
-        with_store!(&self.core, s => s.frame_id)
-    }
-
-    /// Number of currently active confirmed tracks.
-    pub fn active_count(&self) -> usize {
-        with_store!(&self.core, s => s.tracked.len())
-    }
-
-    /// Number of currently coasting lost tracks in the recovery buffer.
-    pub fn lost_count(&self) -> usize {
-        with_store!(&self.core, s => s.lost.len())
-    }
-
-    /// Active confirmed tracks sorted by ascending `track_id`.
-    pub fn active_tracks(&self) -> Vec<TrackedObb> {
-        with_store!(&self.core, s => s.active_tracks())
-    }
-
-    /// For each of [`Self::active_tracks`], the index of its detection in the last frame's input.
-    pub fn active_sources(&self) -> Vec<usize> {
-        with_store!(&self.core, s => s.active_sources())
-    }
-
-    /// Coasting (occluded or unmatched) confirmed tracks sorted by ascending `track_id`.
-    pub fn coasting_tracks(&self) -> Vec<CoastingTrack<ObbBox>> {
-        with_store!(&self.core, s => s.coasting_tracks())
-    }
-
-    /// Center velocity `(vx, vy)` in pixels per camera frame of an active or coasting track.
-    pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
-        with_store!(&self.core, s => s.track_velocity(track_id))
-    }
-
-    /// Boxes `steps` camera frames ahead at a constant velocity and rate of turn, sorted by ascending `track_id`. The tracker
-    /// does not change.
-    pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedObb> {
-        with_store!(&self.core, s => s.forecast(steps, include_lost))
+    crate::short_fns! {
+        pub fn frame_id(&self) -> u64 => with_store!(&self.core, s => s.frame_id) => "Number of camera frames since creation or the last [`Self::reset`], with those of [`Self::skip_frames`].";
+        pub fn active_count(&self) -> usize => with_store!(&self.core, s => s.tracked.len()) => "Number of currently active confirmed tracks.";
+        pub fn lost_count(&self) -> usize => with_store!(&self.core, s => s.lost.len()) => "Number of currently coasting lost tracks in the recovery buffer.";
+        pub fn active_tracks(&self) -> Vec<TrackedObb> => with_store!(&self.core, s => s.active_tracks()) => "Active confirmed tracks sorted by ascending `track_id`.";
+        pub fn active_sources(&self) -> Vec<usize> => with_store!(&self.core, s => s.active_sources()) => "For each of [`Self::active_tracks`], the index of its detection in the last frame's input.";
+        pub fn coasting_tracks(&self) -> Vec<CoastingTrack<ObbBox>> => with_store!(&self.core, s => s.coasting_tracks()) => "Coasting (occluded or unmatched) confirmed tracks sorted by ascending `track_id`.";
+        pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> => with_store!(&self.core, s => s.track_velocity(track_id)) => "Center velocity `(vx, vy)` in pixels per camera frame of an active or coasting track.";
+        pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedObb> => with_store!(&self.core, s => s.forecast(steps, include_lost)) => "Boxes `steps` camera frames ahead at a constant velocity and rate of turn, sorted by ascending `track_id`. The tracker does not change.";
     }
 }

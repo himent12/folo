@@ -29,18 +29,9 @@ const LIMIT: usize = 32;
 const FLOOR: f32 = 0.02;
 
 impl Predictor {
-    /// Run one prediction and use local RGB contrast to refine up to 32 boxes.
-    /// This keeps the detector's scores, classes and ordering. The adjustment
-    /// runs on the host and is included in postprocessing time. It was fitted
-    /// on COCO with 640-pixel Nano detections, SEBF and DFL-Rank.
-    pub fn predict_refined_edges(&self, img: &Image) -> Result<Prediction> {
-        Ok(self.predict_batch_refined_edges(std::slice::from_ref(img))?.pop().expect("one image"))
-    }
-
-    /// Like [`Self::predict_refined_edges`] for a batch, in input order.
-    /// Uses the same canvas selection and memory limits as [`Self::predict_batch`].
-    pub fn predict_batch_refined_edges(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
-        self.predict_images(imgs, true)
+    crate::short_fns! {
+        pub fn predict_refined_edges(&self, img: &Image) -> Result<Prediction> => Ok(self.predict_batch_refined_edges(std::slice::from_ref(img))?.pop().expect("one image")) => "Run one prediction and use local RGB contrast to refine up to 32 boxes. This keeps the detector's scores, classes and ordering. The adjustment runs on the host and is included in postprocessing time. It was fitted on COCO with 640-pixel Nano detections, SEBF and DFL-Rank.";
+        pub fn predict_batch_refined_edges(&self, imgs: &[Image]) -> Result<Vec<Prediction>> => self.predict_images(imgs, true) => "Like [`Self::predict_refined_edges`] for a batch, in input order. Uses the same canvas selection and memory limits as [`Self::predict_batch`].";
     }
 }
 
@@ -81,87 +72,14 @@ impl EdgeRefineOptions<'_> {
     }
 }
 
-/// Refine up to 32 network-canvas detections in place using RGB edge contrast from `img` and `lb`.
-/// Keeps classes, scores, ordering, and detection count unchanged.
-pub fn refine_image_boxes(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
-    refine_image_inner(img, lb, dets, true, None, EdgeParams::from_option(None));
-}
-
-/// Like [`refine_image_boxes`], optionally skipping boxes whose clamped area exceeds
-/// `max_area_frac * image_area` (`max_area_frac` in `(0.0, 1.0]`).
-pub fn refine_image_boxes_with_max_area(
-    img: &Image,
-    lb: &Letterbox,
-    dets: &mut [Detection],
-    max_area_frac: Option<f32>,
-) -> Result<()> {
-    refine_image_boxes_with_options(img, lb, dets, EdgeRefineOptions { max_area_frac, table: None })
-}
-
-/// Like [`refine_image_boxes`], accepting an optional area-fraction gate and runtime [`LoadedEdgeTable`].
-pub fn refine_image_boxes_with_options(
-    img: &Image,
-    lb: &Letterbox,
-    dets: &mut [Detection],
-    opts: EdgeRefineOptions<'_>,
-) -> Result<()> {
-    opts.validate(true)?;
-    refine_image_inner(img, lb, dets, true, opts.max_area_frac, EdgeParams::from_option(opts.table));
-    Ok(())
-}
-
-/// Refine up to 32 network-canvas detections in place from a host `[3, H, W]` planar `f32` (`0..1`)
-/// letterboxed canvas without reallocating or resizing the source image.
-pub fn refine_planar_f32_boxes(
-    pixels: &[f32],
-    height: usize,
-    width: usize,
-    lb: &Letterbox,
-    dets: &mut [Detection],
-) {
-    assert_eq!(pixels.len(), 3 * height * width, "refine_planar_f32_boxes: pixel buffer length mismatch");
-    refine(&Canvas::planar_f32(pixels, height, width, lb), dets, true, None, EdgeParams::from_option(None));
-}
-
-/// Like [`refine_planar_f32_boxes`], optionally skipping boxes whose clamped area exceeds
-/// `max_area_frac * image_area` (`max_area_frac` in `(0.0, 1.0]`).
-pub fn refine_planar_f32_boxes_with_max_area(
-    pixels: &[f32],
-    height: usize,
-    width: usize,
-    lb: &Letterbox,
-    dets: &mut [Detection],
-    max_area_frac: Option<f32>,
-) -> Result<()> {
-    refine_planar_f32_boxes_with_options(
-        pixels,
-        height,
-        width,
-        lb,
-        dets,
-        EdgeRefineOptions { max_area_frac, table: None },
-    )
-}
-
-/// Like [`refine_planar_f32_boxes`], accepting an optional area-fraction gate and runtime [`LoadedEdgeTable`].
-pub fn refine_planar_f32_boxes_with_options(
-    pixels: &[f32],
-    height: usize,
-    width: usize,
-    lb: &Letterbox,
-    dets: &mut [Detection],
-    opts: EdgeRefineOptions<'_>,
-) -> Result<()> {
-    opts.validate(true)?;
-    assert_eq!(pixels.len(), 3 * height * width, "refine_planar_f32_boxes: pixel buffer length mismatch");
-    refine(
-        &Canvas::planar_f32(pixels, height, width, lb),
-        dets,
-        true,
-        opts.max_area_frac,
-        EdgeParams::from_option(opts.table),
-    );
-    Ok(())
+crate::short_fns! {
+    pub fn refine_image_boxes(img: &Image, lb: &Letterbox, dets: &mut [Detection]) => refine_image_inner(img, lb, dets, true, None, EdgeParams::from_option(None)) => "Refine up to 32 network-canvas detections in place using RGB edge contrast from `img` and `lb`. Keeps classes, scores, ordering, and detection count unchanged.";
+    pub fn refine_image_boxes_with_max_area(img: &Image, lb: &Letterbox, dets: &mut [Detection], max_area_frac: Option<f32>) -> Result<()> => refine_image_boxes_with_options(img, lb, dets, EdgeRefineOptions { max_area_frac, table: None }) => "Like [`refine_image_boxes`], optionally skipping boxes whose clamped area exceeds `max_area_frac * image_area` (`max_area_frac` in `(0.0, 1.0]`).";
+    pub fn refine_image_boxes_with_options(img: &Image, lb: &Letterbox, dets: &mut [Detection], opts: EdgeRefineOptions<'_>) -> Result<()> => { opts.validate(true)?; refine_image_inner(img, lb, dets, true, opts.max_area_frac, EdgeParams::from_option(opts.table)); Ok(()) } => "Like [`refine_image_boxes`], accepting an optional area-fraction gate and runtime [`LoadedEdgeTable`].";
+    pub fn refine_planar_f32_boxes(pixels: &[f32], height: usize, width: usize, lb: &Letterbox, dets: &mut [Detection]) => { assert_eq!(pixels.len(), 3 * height * width, "refine_planar_f32_boxes: pixel buffer length mismatch"); refine(&Canvas::planar_f32(pixels, height, width, lb), dets, true, None, EdgeParams::from_option(None)); } => "Refine up to 32 network-canvas detections in place from a host `[3, H, W]` planar `f32` (`0..1`) letterboxed canvas without reallocating or resizing the source image.";
+    pub fn refine_planar_f32_boxes_with_max_area(pixels: &[f32], height: usize, width: usize, lb: &Letterbox, dets: &mut [Detection], max_area_frac: Option<f32>) -> Result<()> => refine_planar_f32_boxes_with_options(pixels, height, width, lb, dets, EdgeRefineOptions { max_area_frac, table: None }) => "Like [`refine_planar_f32_boxes`], optionally skipping boxes whose clamped area exceeds `max_area_frac * image_area` (`max_area_frac` in `(0.0, 1.0]`).";
+    pub fn refine_planar_f32_boxes_with_options(pixels: &[f32], height: usize, width: usize, lb: &Letterbox, dets: &mut [Detection], opts: EdgeRefineOptions<'_>) -> Result<()> => { opts.validate(true)?; assert_eq!(pixels.len(), 3 * height * width, "refine_planar_f32_boxes: pixel buffer length mismatch"); refine(&Canvas::planar_f32(pixels, height, width, lb), dets, true, opts.max_area_frac, EdgeParams::from_option(opts.table)); Ok(()) } => "Like [`refine_planar_f32_boxes`], accepting an optional area-fraction gate and runtime [`LoadedEdgeTable`].";
+    #[inline] fn lb_bounds(lb: &Letterbox) -> [f32; 4] => [lb.pad[0], lb.pad[1], lb.pad[0] + lb.resized[0] as f32, lb.pad[1] + lb.resized[1] as f32];
 }
 
 pub(super) fn refine_batch(
@@ -260,11 +178,6 @@ fn clamp_eligible_box(d: &Detection, bounds: [f32; 4], max_area_frac: Option<f32
 #[cfg(test)]
 fn refine_image(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
     refine_image_inner(img, lb, dets, false, None, EdgeParams::from_option(None));
-}
-
-#[inline]
-fn lb_bounds(lb: &Letterbox) -> [f32; 4] {
-    [lb.pad[0], lb.pad[1], lb.pad[0] + lb.resized[0] as f32, lb.pad[1] + lb.resized[1] as f32]
 }
 
 /// Collect the sorted unique resized-window row indices (`0..rh`) sampled by eligible detections in `dets[..LIMIT]`.

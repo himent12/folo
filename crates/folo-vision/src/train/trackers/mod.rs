@@ -49,23 +49,39 @@ use crate::error::{Error, Result};
 /// How many failures in a row are reported. A receiver that is gone for good would fill the log.
 const MAX_WARNINGS: usize = 3;
 
-/// Which trackers a run has (`trackers` in the training config).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrackerConfig {
-    /// Write `results.csv` with one row per epoch and the columns YOLO tools expect.
-    pub csv: bool,
-    /// Write a TensorBoard event file (`events.out.tfevents.*`).
-    pub tensorboard: bool,
-    /// Write `tracker.jsonl`, one flat JSON record per run start, epoch and run end.
-    pub jsonl: bool,
-    /// Send the records of `tracker.jsonl` to this `http://` address, each as the body of a POST request.
-    ///
-    /// The address is saved in the run's config and checkpoints, so it must not contain a password, a query or
-    /// anything else that is secret. To reach a service that needs an account, point it at a small local bridge that
-    /// has the credentials.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub webhook: Option<String>,
+crate::pub_structs! {
+    /// Which trackers a run has (`trackers` in the training config).
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct TrackerConfig {
+        pub csv: bool => "Write `results.csv` with one row per epoch and the columns YOLO tools expect.",
+        pub tensorboard: bool => "Write a TensorBoard event file (`events.out.tfevents.*`).",
+        pub jsonl: bool => "Write `tracker.jsonl`, one flat JSON record per run start, epoch and run end.",
+        #[serde(skip_serializing_if = "Option::is_none")] pub webhook: Option<String> => "Send the records of `tracker.jsonl` to this `http://` address, each as the body of a POST request.\n\nThe address is saved in the run's config and checkpoints, so it must not contain a password, a query or anything else that is secret. To reach a service that needs an account, point it at a small local bridge that has the credentials.",
+    }
+    /// The run a tracker records.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RunInfo {
+        pub name: String => "`TrainConfig::name`, possibly empty.",
+        pub arch: String => "The model, such as `folo-n`.",
+        pub epochs: u32 => "Epochs the run is set to train for.",
+        pub completed_epochs: u32 => "Epochs already trained when it started: 0 for a new run, more for a resumed one.",
+    }
+    /// A finished epoch, after its validation.
+    #[derive(Debug, Clone, Copy)]
+    pub struct EpochInfo<'a> {
+        pub epoch: u32 => "Number of the epoch, from 1.",
+        pub elapsed_s: f64 => "Seconds since this process started the run.",
+        pub train: &'a folo_api::Loss => "Mean training losses.",
+        pub val: &'a folo_api::ValMetrics => "Validation metrics.",
+        pub lr: &'a [f64] => "Learning rate of each optimizer parameter group at the last step.",
+    }
+    /// How a run ended.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RunEnd<'a> {
+        pub status: RunStatus => "Completed, stopped or failed.",
+        pub error: Option<&'a str> => "The error of a failed run.",
+    }
 }
 
 impl TrackerConfig {
@@ -73,34 +89,6 @@ impl TrackerConfig {
     pub fn validate(&self) -> std::result::Result<(), String> {
         self.webhook.as_deref().map_or(Ok(()), |url| webhook::Address::parse(url).map(drop))
     }
-}
-
-/// The run a tracker records.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunInfo {
-    /// `TrainConfig::name`, possibly empty.
-    pub name: String,
-    /// The model, such as `folo-n`.
-    pub arch: String,
-    /// Epochs the run is set to train for.
-    pub epochs: u32,
-    /// Epochs already trained when it started: 0 for a new run, more for a resumed one.
-    pub completed_epochs: u32,
-}
-
-/// A finished epoch, after its validation.
-#[derive(Debug, Clone, Copy)]
-pub struct EpochInfo<'a> {
-    /// Number of the epoch, from 1.
-    pub epoch: u32,
-    /// Seconds since this process started the run.
-    pub elapsed_s: f64,
-    /// Mean training losses.
-    pub train: &'a folo_api::Loss,
-    /// Validation metrics.
-    pub val: &'a folo_api::ValMetrics,
-    /// Learning rate of each optimizer parameter group at the last step.
-    pub lr: &'a [f64],
 }
 
 impl EpochInfo<'_> {
@@ -119,15 +107,6 @@ impl EpochInfo<'_> {
         let named = named.into_iter().map(|(name, v)| (name.to_string(), f32_decimal(v)));
         named.chain(self.lr.iter().enumerate().map(|(i, lr)| (format!("lr/pg{i}"), *lr))).collect()
     }
-}
-
-/// How a run ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RunEnd<'a> {
-    /// Completed, stopped or failed.
-    pub status: RunStatus,
-    /// The error of a failed run.
-    pub error: Option<&'a str>,
 }
 
 /// Something that records a training run.

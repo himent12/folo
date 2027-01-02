@@ -115,44 +115,54 @@ pub const STEP_KEY: &str = "folo.step";
 /// Consecutive optimizer steps skipped for non-finite gradients that fail a mixed-precision run (§8.8).
 pub const MAX_AMP_SKIPS: usize = 50;
 
-/// The data of a run.
-#[derive(Clone)]
-pub struct TrainData {
-    /// Training split.
-    pub train: Arc<dyn Dataset>,
-    /// Validation split; when empty, the training split is validated instead.
-    pub val: Arc<dyn Dataset>,
-    /// Class names, index = class id.
-    pub classes: Vec<String>,
-}
+pub_structs! {
+    /// The data of a run.
+    #[derive(Clone)]
+    pub struct TrainData {
+        pub train: Arc<dyn Dataset> => "Training split.",
+        pub val: Arc<dyn Dataset> => "Validation split; when empty, the training split is validated instead.",
+        pub classes: Vec<String> => "Class names, index = class id.",
+    }
 
-/// How a run is observed and controlled, including optional distributed training.
-pub struct TrainOptions {
-    /// Data-parallel local SGD on an explicitly configured group of workers.
-    pub swarm: Option<swarm::Swarm>,
-    /// Write `config.json`, `metrics.jsonl`, checkpoints, samples and the plots of [`TrainConfig::plots`] here.
-    pub run_dir: Option<PathBuf>,
-    /// Event consumer.
-    pub events: Option<EventSink>,
-    /// Minimum interval between `step` events sent to `events`.
-    pub step_interval: Duration,
-    /// Set to stop the run at the end of the current batch.
-    pub stop: Arc<AtomicBool>,
-    /// Start from these weights (transfer learning; ignored by [`Trainer::resume`]).
-    pub weights: Option<PathBuf>,
-    /// How the training loader keeps images between epochs. It does not change what is trained.
-    pub cache: folo_data::CacheMode,
-    /// The folder of [`folo_data::CacheMode::Disk`], which needs it. Runs and datasets can share it.
-    pub cache_dir: Option<PathBuf>,
-    /// Warnings of the caller for the log of the run, such as
-    /// [`LoadReport::left_out_warning`](folo_data::LoadReport::left_out_warning).
-    pub warnings: Vec<String>,
-    /// The version of the program, such as `folo --version` prints, for the record of [`TrainConfig::start_record`].
-    /// `None` names the version of this crate.
-    pub program: Option<String>,
-    /// Test support: pauses the run at chosen epoch boundaries.
-    #[doc(hidden)]
-    pub after_epoch: Option<Box<dyn EpochHook>>,
+    /// How a run is observed and controlled, including optional distributed training.
+    pub struct TrainOptions {
+        pub swarm: Option<swarm::Swarm> => "Data-parallel local SGD on an explicitly configured group of workers.",
+        pub run_dir: Option<PathBuf> => "Write `config.json`, `metrics.jsonl`, checkpoints, samples and the plots of [`TrainConfig::plots`] here.",
+        pub events: Option<EventSink> => "Event consumer.",
+        pub step_interval: Duration => "Minimum interval between `step` events sent to `events`.",
+        pub stop: Arc<AtomicBool> => "Set to stop the run at the end of the current batch.",
+        pub weights: Option<PathBuf> => "Start from these weights (transfer learning; ignored by [`Trainer::resume`]).",
+        pub cache: folo_data::CacheMode => "How the training loader keeps images between epochs. It does not change what is trained.",
+        pub cache_dir: Option<PathBuf> => "The folder of [`folo_data::CacheMode::Disk`], which needs it. Runs and datasets can share it.",
+        pub warnings: Vec<String> => "Warnings of the caller for the log of the run, such as [`LoadReport::left_out_warning`](folo_data::LoadReport::left_out_warning).",
+        pub program: Option<String> => "The version of the program, such as `folo --version` prints, for the record of [`TrainConfig::start_record`]. `None` names the version of this crate.",
+        #[doc(hidden)] pub after_epoch: Option<Box<dyn EpochHook>> => "Test support: pauses the run at chosen epoch boundaries.",
+    }
+
+    /// Settings a resume may change (they do not affect the numbers).
+    #[derive(Clone, Debug, Default)]
+    pub struct ResumeOverrides {
+        pub workers: Option<usize> => "Loader worker threads.",
+        pub device: Option<String> => "Device.",
+        pub data_format: Option<folo_data::Format> => "How the dataset is read ([`TrainConfig::data_format`]).",
+        pub distill: Option<crate::loss::DistillConfig> => "Distillation from the resumed epoch on (`None` keeps what the run stored).",
+        pub new_teacher: bool => "The teacher was named for this resume, so a teacher file with other content than before is intended. Without it, such a file fails the resume, unless [`Self::distill`] names another teacher than the run stored.",
+        pub max_time_secs: Option<f64> => "Another [`TrainConfig::max_time_secs`] (`None` keeps the stored one). The time counts again from the resume.",
+    }
+
+    /// How a run ended.
+    #[derive(Clone, Debug)]
+    pub struct TrainSummary {
+        pub status: RunStatus => "`completed` (all epochs, or early stopping) or `stopped`.",
+        pub epochs_completed: u32 => "Epochs completed over the whole run (including those before a resume).",
+        pub early_stopped: bool => "True if patience ended the run before `epochs`.",
+        pub time_limit: bool => "True if [`TrainConfig::max_time_secs`] ended the run before `epochs`. Its status is then `stopped`, and it can be resumed.",
+        pub best: Option<(u32, f64)> => "Best epoch (1-based) and its fitness (mAP@0.5:0.95), if any epoch was validated.",
+        pub best_metrics: Option<folo_api::ValMetrics> => "The best epoch's metrics.",
+        pub epochs: Vec<folo_api::Epoch> => "Every epoch validated by this process, in order.",
+        pub last: Option<PathBuf> => "`weights/last.folo`, if written.",
+        pub best_weights: Option<PathBuf> => "`weights/best.folo`, if written.",
+    }
 }
 
 /// [`TrainOptions::after_epoch`]: test support, called on the training thread at every epoch boundary.
@@ -164,65 +174,19 @@ pub trait EpochHook: Send {
     fn pause(&mut self, epoch: u32, stop: &AtomicBool);
 }
 
-impl Default for TrainOptions {
-    fn default() -> Self {
-        Self {
-            swarm: None,
-            run_dir: None,
-            events: None,
-            step_interval: Duration::from_millis(100),
-            stop: Arc::new(AtomicBool::new(false)),
-            weights: None,
-            cache: folo_data::CacheMode::None,
-            cache_dir: None,
-            warnings: Vec::new(),
-            program: None,
-            after_epoch: None,
-        }
-    }
-}
-
-/// Settings a resume may change (they do not affect the numbers).
-#[derive(Clone, Debug, Default)]
-pub struct ResumeOverrides {
-    /// Loader worker threads.
-    pub workers: Option<usize>,
-    /// Device.
-    pub device: Option<String>,
-    /// How the dataset is read ([`TrainConfig::data_format`]).
-    pub data_format: Option<folo_data::Format>,
-    /// Distillation from the resumed epoch on (`None` keeps what the run stored).
-    pub distill: Option<crate::loss::DistillConfig>,
-    /// The teacher was named for this resume, so a teacher file with other content than before is intended. Without it,
-    /// such a file fails the resume, unless [`Self::distill`] names another teacher than the run stored.
-    pub new_teacher: bool,
-    /// Another [`TrainConfig::max_time_secs`] (`None` keeps the stored one). The time counts again from the resume.
-    pub max_time_secs: Option<f64>,
-}
-
-/// How a run ended.
-#[derive(Clone, Debug)]
-pub struct TrainSummary {
-    /// `completed` (all epochs, or early stopping) or `stopped`.
-    pub status: RunStatus,
-    /// Epochs completed over the whole run (including those before a resume).
-    pub epochs_completed: u32,
-    /// True if patience ended the run before `epochs`.
-    pub early_stopped: bool,
-    /// True if [`TrainConfig::max_time_secs`] ended the run before `epochs`. Its status is then `stopped`, and it can be
-    /// resumed.
-    pub time_limit: bool,
-    /// Best epoch (1-based) and its fitness (mAP@0.5:0.95), if any epoch was validated.
-    pub best: Option<(u32, f64)>,
-    /// The best epoch's metrics.
-    pub best_metrics: Option<folo_api::ValMetrics>,
-    /// Every epoch validated by this process, in order.
-    pub epochs: Vec<folo_api::Epoch>,
-    /// `weights/last.folo`, if written.
-    pub last: Option<PathBuf>,
-    /// `weights/best.folo`, if written.
-    pub best_weights: Option<PathBuf>,
-}
+impl_default!(TrainOptions {
+    swarm: None,
+    run_dir: None,
+    events: None,
+    step_interval: Duration::from_millis(100),
+    stop: Arc::new(AtomicBool::new(false)),
+    weights: None,
+    cache: folo_data::CacheMode::None,
+    cache_dir: None,
+    warnings: Vec::new(),
+    program: None,
+    after_epoch: None,
+});
 
 /// The training loop of docs/MODEL.md §8.
 pub struct Trainer {
@@ -276,65 +240,38 @@ pub struct Trainer {
 type BatchSource = Box<dyn Iterator<Item = Result<(Batch, Option<folo_gpu::Staged>)>> + Send>;
 
 macro_rules! trainer_getters {
-    ($s:ident; $($(#[$m:meta])* $name:ident -> $ty:ty => $body:expr;)*) => {
-        $($(#[$m])* pub fn $name(&$s) -> $ty { $body })*
+    ($s:ident; $($name:ident -> $ty:ty => $body:expr, $doc:literal;)*) => {
+        $(#[doc = $doc] pub fn $name(&$s) -> $ty { $body })*
     };
 }
 
 impl Trainer {
     trainer_getters! {
         self;
-        /// The resolved configuration (`folo.train`).
-        config -> &TrainConfig => &self.cfg;
-        /// The device the run trains on.
-        device -> Device => self.device;
-        /// The live training model (v1 `folo-*`; panics on `folo2-*`).
-        model -> &FoloModel => self.model.as_v1().expect(
-            "Trainer::model() requires a FOLO v1 model; use Trainer::detector() or Trainer::model_v2() for folo2-*"
-        );
-        /// The live training detector (`folo-*` or `folo2-*`).
-        detector -> &Detector => &self.model;
-        /// The live FOLO v2 training model, if training `folo2-*`.
-        model_v2 -> Option<&FoloV2Model> => self.model.as_v2();
-        /// The EMA model (eval mode, v1 `folo-*`), if the run keeps one.
-        ema_model -> Option<&FoloModel> => self.ema.as_ref().and_then(|e| e.module().as_v1());
-        /// The EMA detector (`folo-*` or `folo2-*`, eval mode), if the run keeps one.
-        ema_detector -> Option<&Detector> => self.ema.as_ref().map(|e| e.module());
-        /// The EMA FOLO v2 model (eval mode), if training `folo2-*` with EMA enabled.
-        ema_model_v2 -> Option<&FoloV2Model> => self.ema.as_ref().and_then(|e| e.module().as_v2());
-        /// The optimizer the config resolved to.
-        optimizer -> ResolvedOptim => self.resolved;
-        /// The optimizer's parameter groups.
-        param_groups -> &[folo_nn::optim::ParamGroup] => self.opt.groups();
-        /// Training-only distillation projection adapters (`distill_adapter.*`), if CWD, cross-scale
-        /// CrossKD, or VFM P5/P4/P3 adapters are active.
-        distill_adapters -> Option<&crate::loss::distill::DistillAdapters> => self.distill_adapters.as_ref();
-        /// Training-only auxiliary backbone supervision head (`aux_head.*`), if `aux_head_gain > 0`.
-        aux_head -> Option<&AuxBackboneHead> => self.aux_head.as_ref();
-        /// The low-rank adapters (`lora.*`), if `lora_rank > 0`.
-        lora_adapters -> Option<&folo_nn::lora::LoraAdapters> => self.lora.as_ref().map(lora::LoraRun::adapters);
-        /// Training batches per epoch, `nb`.
-        batches_per_epoch -> usize => self.nb;
-        /// Batches per accumulation window.
-        accumulate -> usize => self.accumulate;
-        /// The LR schedule.
-        schedule -> &LrSchedule => &self.sched;
-        /// Epochs completed so far.
-        epochs_completed -> u32 => self.epoch;
-        /// The early-stopping state.
-        best -> BestState => self.best;
-        /// Non-finite batches in a row so far.
-        nonfinite_streak -> usize => self.consecutive_bad;
-        /// The [`schedule_warnings`] of this run.
-        warnings -> &[String] => &self.warnings;
-        /// The loss scaler of a mixed-precision run (`amp`).
-        loss_scaler -> Option<&GradScaler> => self.scaler.as_ref();
-        /// The flag [`TrainOptions::stop`] that stops this run.
-        stop_flag -> Arc<AtomicBool> => self.stop.clone();
-        /// The GPU auto-batch sizing plan, when [`TrainConfig::auto_batch`] ran on a GPU.
-        auto_batch_plan -> Option<&AutoBatchPlan> => self.auto_batch_plan.as_ref();
-        /// The files the run took weights from, `None` when it was resumed from a checkpoint that does not say.
-        sources -> Option<&SourceFiles> => self.sources.as_ref();
+        config -> &TrainConfig => &self.cfg, "The resolved configuration (`folo.train`).";
+        device -> Device => self.device, "The device the run trains on.";
+        model -> &FoloModel => self.model.as_v1().expect("Trainer::model() requires a FOLO v1 model; use Trainer::detector() or Trainer::model_v2() for folo2-*"), "The live training model (v1 `folo-*`; panics on `folo2-*`).";
+        detector -> &Detector => &self.model, "The live training detector (`folo-*` or `folo2-*`).";
+        model_v2 -> Option<&FoloV2Model> => self.model.as_v2(), "The live FOLO v2 training model, if training `folo2-*`.";
+        ema_model -> Option<&FoloModel> => self.ema.as_ref().and_then(|e| e.module().as_v1()), "The EMA model (eval mode, v1 `folo-*`), if the run keeps one.";
+        ema_detector -> Option<&Detector> => self.ema.as_ref().map(|e| e.module()), "The EMA detector (`folo-*` or `folo2-*`, eval mode), if the run keeps one.";
+        ema_model_v2 -> Option<&FoloV2Model> => self.ema.as_ref().and_then(|e| e.module().as_v2()), "The EMA FOLO v2 model (eval mode), if training `folo2-*` with EMA enabled.";
+        optimizer -> ResolvedOptim => self.resolved, "The optimizer the config resolved to.";
+        param_groups -> &[folo_nn::optim::ParamGroup] => self.opt.groups(), "The optimizer's parameter groups.";
+        distill_adapters -> Option<&crate::loss::distill::DistillAdapters> => self.distill_adapters.as_ref(), "Training-only distillation projection adapters (`distill_adapter.*`), if CWD, cross-scale CrossKD, or VFM P5/P4/P3 adapters are active.";
+        aux_head -> Option<&AuxBackboneHead> => self.aux_head.as_ref(), "Training-only auxiliary backbone supervision head (`aux_head.*`), if `aux_head_gain > 0`.";
+        lora_adapters -> Option<&folo_nn::lora::LoraAdapters> => self.lora.as_ref().map(lora::LoraRun::adapters), "The low-rank adapters (`lora.*`), if `lora_rank > 0`.";
+        batches_per_epoch -> usize => self.nb, "Training batches per epoch, `nb`.";
+        accumulate -> usize => self.accumulate, "Batches per accumulation window.";
+        schedule -> &LrSchedule => &self.sched, "The LR schedule.";
+        epochs_completed -> u32 => self.epoch, "Epochs completed so far.";
+        best -> BestState => self.best, "The early-stopping state.";
+        nonfinite_streak -> usize => self.consecutive_bad, "Non-finite batches in a row so far.";
+        warnings -> &[String] => &self.warnings, "The [`schedule_warnings`] of this run.";
+        loss_scaler -> Option<&GradScaler> => self.scaler.as_ref(), "The loss scaler of a mixed-precision run (`amp`).";
+        stop_flag -> Arc<AtomicBool> => self.stop.clone(), "The flag [`TrainOptions::stop`] that stops this run.";
+        auto_batch_plan -> Option<&AutoBatchPlan> => self.auto_batch_plan.as_ref(), "The GPU auto-batch sizing plan, when [`TrainConfig::auto_batch`] ran on a GPU.";
+        sources -> Option<&SourceFiles> => self.sources.as_ref(), "The files the run took weights from, `None` when it was resumed from a checkpoint that does not say.";
     }
 
     fn stopping(&self) -> bool {

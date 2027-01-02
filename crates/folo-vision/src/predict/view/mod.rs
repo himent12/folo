@@ -61,16 +61,9 @@ enum Layout {
 }
 
 impl Layout {
-    const fn channels(self) -> usize {
-        match self {
-            Layout::Rgb | Layout::Bgr => 3,
-            Layout::Rgba | Layout::Bgra => 4,
-        }
-    }
-
-    /// Blue comes first.
-    const fn is_bgr(self) -> bool {
-        matches!(self, Layout::Bgr | Layout::Bgra)
+    short_fns! {
+        const fn channels(self) -> usize => match self { Layout::Rgb | Layout::Bgr => 3, Layout::Rgba | Layout::Bgra => 4 };
+        const fn is_bgr(self) -> bool => matches!(self, Layout::Bgr | Layout::Bgra) => "Blue comes first.";
     }
 }
 
@@ -97,14 +90,19 @@ impl<'a> From<&'a Image> for ImageView<'a> {
 }
 
 impl<'a> ImageView<'a> {
-    /// `width * height * 3` bytes, `R G B` per pixel. An error if the size is zero or the length does not match.
-    pub fn rgb(width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
-        Self::new(width, height, data, Layout::Rgb, None)
-    }
-
-    /// `width * height * 4` bytes, `R G B A` per pixel. An error if the size is zero or the length does not match.
-    pub fn rgba(width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
-        Self::new(width, height, data, Layout::Rgba, None)
+    crate::short_fns! {
+        pub fn rgb(width: u32, height: u32, data: &'a [u8]) -> Result<Self> => Self::new(width, height, data, Layout::Rgb, None) => "`width * height * 3` bytes, `R G B` per pixel. An error if the size is zero or the length does not match.";
+        pub fn rgba(width: u32, height: u32, data: &'a [u8]) -> Result<Self> => Self::new(width, height, data, Layout::Rgba, None) => "`width * height * 4` bytes, `R G B A` per pixel. An error if the size is zero or the length does not match.";
+        pub fn bgra(width: u32, height: u32, data: &'a [u8]) -> Result<Self> => Self::new(width, height, data, Layout::Bgra, None) => "`width * height * 4` bytes, `B G R A` per pixel. An error if the size is zero or the length does not match.";
+        pub fn rgb_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> => Self::new(width, height, data, Layout::Rgb, Some(stride)) => "[`Self::rgb`] for rows that start `stride` bytes apart. Bytes after a row's pixels are ignored, and the last row may end with its pixels.";
+        pub fn rgba_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> => Self::new(width, height, data, Layout::Rgba, Some(stride)) => "[`Self::rgba`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].";
+        pub fn bgr_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> => Self::new(width, height, data, Layout::Bgr, Some(stride)) => "[`Self::bgr`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].";
+        pub fn bgra_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> => Self::new(width, height, data, Layout::Bgra, Some(stride)) => "[`Self::bgra`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].";
+        pub fn width(&self) -> u32 => self.width => "Width in pixels.";
+        pub fn height(&self) -> u32 => self.height => "Height in pixels.";
+        pub(super) fn size(&self) -> [u32; 2] => [self.width, self.height] => "Image `[width, height]` in pixels.";
+        pub fn to_image(&self) -> Image => self.image().into_owned() => "The pixels as an owned RGB [`Image`]. This is the full copy that predicting from the view avoids.";
+        pub(crate) fn check(&self) -> Result<()> => self.as_image().map_or(Ok(()), check_image) => "An [`Image`] has public fields that may disagree. Raw pixels were checked when the view was made.";
     }
 
     /// `width * height * 3` bytes, `B G R` per pixel, as OpenCV and many cameras deliver them. An error if the size is
@@ -121,32 +119,6 @@ impl<'a> ImageView<'a> {
         Self::new(width, height, data, Layout::Bgr, None)
     }
 
-    /// `width * height * 4` bytes, `B G R A` per pixel. An error if the size is zero or the length does not match.
-    pub fn bgra(width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
-        Self::new(width, height, data, Layout::Bgra, None)
-    }
-
-    /// [`Self::rgb`] for rows that start `stride` bytes apart. Bytes after a row's pixels are ignored, and the last
-    /// row may end with its pixels.
-    pub fn rgb_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> {
-        Self::new(width, height, data, Layout::Rgb, Some(stride))
-    }
-
-    /// [`Self::rgba`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].
-    pub fn rgba_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> {
-        Self::new(width, height, data, Layout::Rgba, Some(stride))
-    }
-
-    /// [`Self::bgr`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].
-    pub fn bgr_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> {
-        Self::new(width, height, data, Layout::Bgr, Some(stride))
-    }
-
-    /// [`Self::bgra`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].
-    pub fn bgra_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> {
-        Self::new(width, height, data, Layout::Bgra, Some(stride))
-    }
-
     fn new(width: u32, height: u32, data: &'a [u8], layout: Layout, stride: Option<usize>) -> Result<Self> {
         config_error_if!(width == 0 || height == 0, "cannot predict an empty image ({width}x{height})");
         let (w, h, len, channels) = (width as usize, height as usize, data.len(), layout.channels());
@@ -158,31 +130,12 @@ impl<'a> ImageView<'a> {
             "image stride of {step} bytes is shorter than a row of {width}x{channels} ({row})"
         );
         let expected = step.checked_mul(h - 1).and_then(|n| n.checked_add(row)).ok_or_else(overflow)?;
-        config_error_if!(
-            stride.is_none() && len != expected,
-            "image buffer has {len} bytes, expected {width}x{height}x{channels} ({expected})"
-        );
-        config_error_if!(
-            len < expected,
-            "image buffer has {len} bytes, expected at least {expected} for {width}x{height}x{channels} with a \
-             stride of {step}"
+        config_checks!(
+            stride.is_none() && len != expected => "image buffer has {len} bytes, expected {width}x{height}x{channels} ({expected})";
+            len < expected => "image buffer has {len} bytes, expected at least {expected} for {width}x{height}x{channels} with a stride of {step}";
         );
         let raw = Raw { data, width: w, height: h, layout, stride: step };
         Ok(ImageView { width, height, pixels: Pixels::Raw(raw) })
-    }
-
-    /// Width in pixels.
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    /// Height in pixels.
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub(super) fn size(&self) -> [u32; 2] {
-        [self.width, self.height]
     }
 
     /// The `width * height` pixels whose top left one is at `(x, y)`, without copying them. An error if the part is
@@ -225,29 +178,13 @@ impl<'a> ImageView<'a> {
         Ok(ImageView { width, height, pixels: Pixels::Raw(Raw { data, width: w, height: h, ..raw }) })
     }
 
-    /// The pixels as an owned RGB [`Image`]. This is the full copy that predicting from the view avoids.
-    pub fn to_image(&self) -> Image {
-        self.image().into_owned()
-    }
-
-    /// The image behind the view, copied only if there is none.
-    pub(super) fn image(&self) -> Cow<'a, Image> {
-        match self.pixels {
-            Pixels::Image(img) => Cow::Borrowed(img),
-            Pixels::Raw(raw) => Cow::Owned(raw.to_image()),
-        }
-    }
-
-    pub(super) fn as_image(&self) -> Option<&'a Image> {
-        match self.pixels {
-            Pixels::Image(img) => Some(img),
-            Pixels::Raw(_) => None,
-        }
-    }
-
-    /// An [`Image`] has public fields that may disagree. Raw pixels were checked when the view was made.
-    pub(crate) fn check(&self) -> Result<()> {
-        self.as_image().map_or(Ok(()), check_image)
+    short_fns! {
+        pub(super) fn image(&self) -> Cow<'a, Image> => match self.pixels { Pixels::Image(img) => Cow::Borrowed(img), Pixels::Raw(raw) => Cow::Owned(raw.to_image()) } => "The image behind the view, copied only if there is none.";
+        pub(super) fn as_image(&self) -> Option<&'a Image> => match self.pixels { Pixels::Image(img) => Some(img), Pixels::Raw(_) => None } => "Borrowed [`Image`] backing this view, if any.";
+        pub(super) fn letterbox_rgb0(&self, lb: &Letterbox, dst: &mut [u32]) => match self.pixels { Pixels::Image(img) => lb.apply_rgb0_u8(img, PAD_VALUE, dst), Pixels::Raw(raw) => host::letterbox(raw, lb, host::Canvas::Words(dst)) } => "The `[H, W]` packed `[R, G, B, 0]` canvas under `lb`.";
+        pub(super) fn rgb_len(&self) -> usize => match self.pixels { Pixels::Image(img) => img.data.len(), Pixels::Raw(raw) => raw.width * raw.height * 3 } => "Bytes of the packed RGB image that the device letterbox reads.";
+        pub(super) fn is_packed_rgb(&self) -> bool => match self.pixels { Pixels::Image(_) => true, Pixels::Raw(raw) => raw.is_packed_rgb() } => "Whether the bytes already lie as [`Self::upload`] writes them.";
+        pub(super) fn upload(&self, start: usize, mut dst: folo_gpu::WriteOnly<'_, [u8]>) => match self.pixels { Pixels::Image(img) => dst.copy_from_slice(&img.data[start..start + dst.len()]), Pixels::Raw(raw) => raw.upload(start, dst) } => "Writes the packed RGB bytes from `start` on into mapped memory.";
     }
 
     /// Writes the `[3, H, W]` network input under `lb` to `dst`: red, green and blue planes in `0..=1`, with grey
@@ -264,48 +201,12 @@ impl<'a> ImageView<'a> {
             Pixels::Raw(raw) => host::letterbox(raw, lb, host::Canvas::planes(dst)),
         }
     }
-
-    /// The `[H, W]` packed `[R, G, B, 0]` canvas under `lb`.
-    pub(super) fn letterbox_rgb0(&self, lb: &Letterbox, dst: &mut [u32]) {
-        match self.pixels {
-            Pixels::Image(img) => lb.apply_rgb0_u8(img, PAD_VALUE, dst),
-            Pixels::Raw(raw) => host::letterbox(raw, lb, host::Canvas::Words(dst)),
-        }
-    }
-
-    /// Bytes of the packed RGB image that the device letterbox reads.
-    pub(super) fn rgb_len(&self) -> usize {
-        match self.pixels {
-            Pixels::Image(img) => img.data.len(),
-            Pixels::Raw(raw) => raw.width * raw.height * 3,
-        }
-    }
-
-    /// Whether the bytes already lie as [`Self::upload`] writes them.
-    pub(super) fn is_packed_rgb(&self) -> bool {
-        match self.pixels {
-            Pixels::Image(_) => true,
-            Pixels::Raw(raw) => raw.is_packed_rgb(),
-        }
-    }
-
-    /// Writes the packed RGB bytes from `start` on into mapped memory.
-    pub(super) fn upload(&self, start: usize, mut dst: folo_gpu::WriteOnly<'_, [u8]>) {
-        match self.pixels {
-            Pixels::Image(img) => dst.copy_from_slice(&img.data[start..start + dst.len()]),
-            Pixels::Raw(raw) => raw.upload(start, dst),
-        }
-    }
 }
 
 impl<'a> Raw<'a> {
-    #[inline]
-    fn row(&self, y: usize) -> &'a [u8] {
-        &self.data[y * self.stride..][..self.width * self.layout.channels()]
-    }
-
-    fn is_packed_rgb(&self) -> bool {
-        self.layout == Layout::Rgb && self.stride == self.width * 3
+    short_fns! {
+        #[inline] fn row(&self, y: usize) -> &'a [u8] => &self.data[y * self.stride..][..self.width * self.layout.channels()];
+        fn is_packed_rgb(&self) -> bool => self.layout == Layout::Rgb && self.stride == self.width * 3;
     }
 
     /// Copies a rectangle into packed 3-byte pixels, whose channels keep the order they have here.
@@ -360,37 +261,12 @@ impl<'a> Raw<'a> {
 }
 
 impl Predictor {
-    /// [`Self::predict`] from `width * height * 3` borrowed RGB bytes.
-    pub fn predict_rgb_bytes(&self, width: u32, height: u32, data: &[u8]) -> Result<Prediction> {
-        self.predict_view(ImageView::rgb(width, height, data)?)
-    }
-
-    /// [`Self::predict`] from `width * height * 4` borrowed RGBA bytes, ignoring alpha.
-    pub fn predict_rgba_bytes(&self, width: u32, height: u32, data: &[u8]) -> Result<Prediction> {
-        self.predict_view(ImageView::rgba(width, height, data)?)
-    }
-
-    /// [`Self::predict`] from borrowed pixels, with bit-identical detections and no full-frame copy.
-    ///
-    /// The one exception is `tta_hflip` on a GPU, which copies the frame to sample both views from one upload.
-    pub fn predict_view(&self, view: ImageView<'_>) -> Result<Prediction> {
-        Ok(self.predict_batch_views(&[view])?.pop().expect("one image"))
-    }
-
-    /// [`Self::predict_batch`] from borrowed pixels, in input order. Formats, strides and sizes can differ, and
-    /// `ImageView::from(&image)` mixes in owned images. See [`Self::predict_view`].
-    pub fn predict_batch_views(&self, views: &[ImageView<'_>]) -> Result<Vec<Prediction>> {
-        self.predict_image_views(views, self.refine_edges())
-    }
-
-    /// [`Self::predict_tiled`] from borrowed pixels, with bit-identical detections. The tiles are read from the
-    /// caller's rows, so neither the frame nor a tile is copied.
-    pub fn predict_tiled_view(&self, view: ImageView<'_>, tile_cfg: &TileConfig) -> Result<Prediction> {
-        Ok(self.predict_batch_tiled_views(&[view], tile_cfg)?.pop().expect("one image"))
-    }
-
-    /// [`Self::prepare`] from borrowed pixels.
-    pub fn prepare_views(&self, views: &[ImageView<'_>], rect: bool) -> Result<PreparedBatch> {
-        self.prepare_for_canvas(views, rect, [self.config().imgsz; 2])
+    short_fns! {
+        pub fn predict_rgb_bytes(&self, width: u32, height: u32, data: &[u8]) -> Result<Prediction> => self.predict_view(ImageView::rgb(width, height, data)?) => "[`Self::predict`] from `width * height * 3` borrowed RGB bytes.";
+        pub fn predict_rgba_bytes(&self, width: u32, height: u32, data: &[u8]) -> Result<Prediction> => self.predict_view(ImageView::rgba(width, height, data)?) => "[`Self::predict`] from `width * height * 4` borrowed RGBA bytes, ignoring alpha.";
+        pub fn predict_view(&self, view: ImageView<'_>) -> Result<Prediction> => Ok(self.predict_batch_views(&[view])?.pop().expect("one image")) => "[`Self::predict`] from borrowed pixels, with bit-identical detections and no full-frame copy.\n\nThe one exception is `tta_hflip` on a GPU, which copies the frame to sample both views from one upload.";
+        pub fn predict_batch_views(&self, views: &[ImageView<'_>]) -> Result<Vec<Prediction>> => self.predict_image_views(views, self.refine_edges()) => "[`Self::predict_batch`] from borrowed pixels, in input order. Formats, strides and sizes can differ, and `ImageView::from(&image)` mixes in owned images. See [`Self::predict_view`].";
+        pub fn predict_tiled_view(&self, view: ImageView<'_>, tile_cfg: &TileConfig) -> Result<Prediction> => Ok(self.predict_batch_tiled_views(&[view], tile_cfg)?.pop().expect("one image")) => "[`Self::predict_tiled`] from borrowed pixels, with bit-identical detections. The tiles are read from the caller's rows, so neither the frame nor a tile is copied.";
+        pub fn prepare_views(&self, views: &[ImageView<'_>], rect: bool) -> Result<PreparedBatch> => self.prepare_for_canvas(views, rect, [self.config().imgsz; 2]) => "[`Self::prepare`] from borrowed pixels.";
     }
 }

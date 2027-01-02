@@ -18,6 +18,7 @@ use crate::export::onnx::proto::Dim;
 use crate::export::onnx::{DynamicAxes, OnnxOptions};
 use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, HeadMode};
+use crate::task_head::network_input;
 use crate::task_head::tests::{
     assert_same, check_dense_grad_parity, configs, ema_lag_ratio, flat_params, random_images, randomize,
     v1_v2_tests,

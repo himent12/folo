@@ -64,32 +64,23 @@ type PeCacheEntry = (PeCacheKey, Tensor);
 /// unbounded growth across multi-scale training.
 const PE_CACHE_CAPACITY: usize = 16;
 
-/// P5 2-D Sinusoidal-PE Transformer Encoder layer (`AIFI`) with zero-init LayerScale residuals.
-///
-/// Tensor / child names: `norm1`, `qkv`, `proj`, `gamma1`, `norm2`, `ffn1`, `ffn2`, `gamma2`.
-pub struct AifiBlock {
-    /// Pre-attention `LayerNorm(c)`.
-    pub norm1: LayerNorm,
-    /// `Linear(c → 3·c, bias=true)` producing `[Q, K, V]`.
-    pub qkv: Linear,
-    /// `Linear(c → c, bias=true)` attention output projection.
-    pub proj: Linear,
-    /// Zero-initialized 1-D LayerScale `[c]` on the attention residual (`StandardGroups::bn`, no WD/Muon).
-    pub gamma1: Tensor,
-    /// Pre-FFN `LayerNorm(c)`.
-    pub norm2: LayerNorm,
-    /// `Linear(c → 2·c, bias=true)` FFN expansion (followed by `SiLU`).
-    pub ffn1: Linear,
-    /// `Linear(2·c → c, bias=true)` FFN contraction.
-    pub ffn2: Linear,
-    /// Zero-initialized 1-D LayerScale `[c]` on the FFN residual (`StandardGroups::bn`, no WD/Muon).
-    pub gamma2: Tensor,
-    /// Feature dimension `C` (positive multiple of 4, divisible by `heads`).
-    pub channels: usize,
-    /// Number of attention heads (`channels % heads == 0`).
-    pub heads: usize,
-    /// Bounded LRU cache of analytical 2-D sinusoidal PE `[1, H·W, C]` keyed by `(Device, DType, H, W)`.
-    pe_cache: RwLock<Vec<PeCacheEntry>>,
+crate::pub_structs! {
+    /// P5 2-D Sinusoidal-PE Transformer Encoder layer (`AIFI`) with zero-init LayerScale residuals.
+    ///
+    /// Tensor / child names: `norm1`, `qkv`, `proj`, `gamma1`, `norm2`, `ffn1`, `ffn2`, `gamma2`.
+    pub struct AifiBlock {
+        pub norm1: LayerNorm => "Pre-attention `LayerNorm(c)`.",
+        pub qkv: Linear => "`Linear(c → 3·c, bias=true)` producing `[Q, K, V]`.",
+        pub proj: Linear => "`Linear(c → c, bias=true)` attention output projection.",
+        pub gamma1: Tensor => "Zero-initialized 1-D LayerScale `[c]` on the attention residual (`StandardGroups::bn`, no WD/Muon).",
+        pub norm2: LayerNorm => "Pre-FFN `LayerNorm(c)`.",
+        pub ffn1: Linear => "`Linear(c → 2·c, bias=true)` FFN expansion (followed by `SiLU`).",
+        pub ffn2: Linear => "`Linear(2·c → c, bias=true)` FFN contraction.",
+        pub gamma2: Tensor => "Zero-initialized 1-D LayerScale `[c]` on the FFN residual (`StandardGroups::bn`, no WD/Muon).",
+        pub channels: usize => "Feature dimension `C` (positive multiple of 4, divisible by `heads`).",
+        pub heads: usize => "Number of attention heads (`channels % heads == 0`).",
+        pe_cache: RwLock<Vec<PeCacheEntry>>,
+    }
 }
 
 impl AifiBlock {

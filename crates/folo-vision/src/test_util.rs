@@ -115,9 +115,17 @@ pub(crate) fn assert_param_grads_match_finite_differences(
     }
 }
 
-/// Fill an existing test tensor from the seeded uniform stream.
-pub(crate) fn copy_uniform(t: &Tensor, lo: f32, hi: f32, rng: &mut Rng) {
-    init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), lo, hi, rng)).unwrap();
+crate::short_fns! {
+    pub(crate) fn copy_uniform(t: &Tensor, lo: f32, hi: f32, rng: &mut Rng) => init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), lo, hi, rng)).unwrap() => "Fill an existing test tensor from the seeded uniform stream.";
+    pub(crate) fn test_gpu() -> Option<Device> => test_gpu_context().map(|(dev, _)| dev) => "Select a test device using the same adapter rules as [`test_gpu_context`].";
+    pub(crate) fn det_bits(d: &[Detection]) -> Vec<(u32, u32, [u32; 4])> => d.iter().map(|x| (x.class, x.score.to_bits(), x.bbox.to_array().map(f32::to_bits))).collect() => "Capture exact score and coordinate bits with the class of each detection.";
+    #[track_caller] pub(crate) fn assert_det_bits_eq(a: &[Detection], b: &[Detection], tag: &str) => assert_eq!(det_bits(a), det_bits(b), "{tag}") => "Compare all detections bit for bit, in output order.";
+    pub(crate) fn run_lazy_v2(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig) -> Vec<Vec<Detection>> => m.predict_candidates(x, nms).unwrap().iter().map(|c| m.finish_candidates(c, nms)).collect() => "Exercise candidate-first inference for a v2 test model.";
+    pub(crate) fn xyxy(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy => Xyxy::new(x1, y1, x2, y2) => "Shorthand `Xyxy` box builder for unit tests.";
+    pub(crate) fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection => Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class } => "Shorthand `Detection` builder for unit tests.";
+    pub(crate) fn truth(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> Truth => Truth { bbox: Xyxy::new(x1, y1, x2, y2), class } => "Shorthand `Truth` builder for unit tests.";
+    #[track_caller] pub(crate) fn assert_serde_rt<T: Serialize + DeserializeOwned + PartialEq + Debug>(val: &T) => { let json = serde_json::to_string(val).unwrap(); let back: T = serde_json::from_str(&json).unwrap(); assert_eq!(&back, val, "serde round-trip mismatch: {json}"); } => "Verify a value round-trips through JSON identically.";
+    pub(crate) fn test_rank_table<const F: usize>(shift: f32) -> crate::fusion::RankTable<F> => crate::fusion::RankTable { center: [0.0; F], gain: [1.0; F], bias: [0.0; 12], output: [0.0; 12], linear: [0.0; F], shift, input: [[0.0; 12]; F] } => "Zero-weight unit-gain `RankTable<F>` with the given `shift`, for unit tests.";
 }
 
 /// Fill the linear weights and bias using their separate bounds.
@@ -193,11 +201,6 @@ pub(crate) fn private_gpu_context() -> Option<(Device, PrivateGpu)> {
     Some((dev, PrivateGpu { ctx: ctx.clone()?, _turn: turn }))
 }
 
-/// Select a test device using the same adapter rules as [`test_gpu_context`].
-pub(crate) fn test_gpu() -> Option<Device> {
-    test_gpu_context().map(|(dev, _)| dev)
-}
-
 /// Set the IoU prediction bias used by the v2 test heads.
 pub(crate) fn set_v2_iou_bias(m: &FoloV2Model, val: f32) {
     let _g = no_grad();
@@ -208,17 +211,6 @@ pub(crate) fn set_v2_iou_bias(m: &FoloV2Model, val: f32) {
             bias.copy_from(&Tensor::from_vec(vec![val], [1]).unwrap()).unwrap();
         }
     }
-}
-
-/// Capture exact score and coordinate bits with the class of each detection.
-pub(crate) fn det_bits(d: &[Detection]) -> Vec<(u32, u32, [u32; 4])> {
-    d.iter().map(|x| (x.class, x.score.to_bits(), x.bbox.to_array().map(f32::to_bits))).collect()
-}
-
-/// Compare all detections bit for bit, in output order.
-#[track_caller]
-pub(crate) fn assert_det_bits_eq(a: &[Detection], b: &[Detection], tag: &str) {
-    assert_eq!(det_bits(a), det_bits(b), "{tag}");
 }
 
 /// Check class identity, scores and coordinates within their separate tolerances.
@@ -237,11 +229,6 @@ pub(crate) fn assert_dets_close(a: &[Detection], b: &[Detection], score_tol: f32
             assert!(ca.is_finite() && cb.is_finite() && (ca - cb).abs() < box_tol, "{tag}: box {ca} vs {cb}");
         }
     }
-}
-
-/// Exercise candidate-first inference for a v2 test model.
-pub(crate) fn run_lazy_v2(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig) -> Vec<Vec<Detection>> {
-    m.predict_candidates(x, nms).unwrap().iter().map(|c| m.finish_candidates(c, nms)).collect()
 }
 
 /// Build a seeded v2 detector with explicit classification and IoU settings.
@@ -352,42 +339,6 @@ pub(crate) fn tiny_synth_dataset(images: usize, classes: &[&str], imgsz: u32, se
         )
         .unwrap(),
     )
-}
-
-/// Shorthand `Xyxy` box builder for unit tests.
-pub(crate) fn xyxy(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy {
-    Xyxy::new(x1, y1, x2, y2)
-}
-
-/// Shorthand `Detection` builder for unit tests.
-pub(crate) fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-    Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-}
-
-/// Shorthand `Truth` builder for unit tests.
-pub(crate) fn truth(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> Truth {
-    Truth { bbox: Xyxy::new(x1, y1, x2, y2), class }
-}
-
-/// Verify a value round-trips through JSON identically.
-#[track_caller]
-pub(crate) fn assert_serde_rt<T: Serialize + DeserializeOwned + PartialEq + Debug>(val: &T) {
-    let json = serde_json::to_string(val).unwrap();
-    let back: T = serde_json::from_str(&json).unwrap();
-    assert_eq!(&back, val, "serde round-trip mismatch: {json}");
-}
-
-/// Zero-weight unit-gain `RankTable<F>` with the given `shift`, for unit tests.
-pub(crate) fn test_rank_table<const F: usize>(shift: f32) -> crate::fusion::RankTable<F> {
-    crate::fusion::RankTable {
-        center: [0.0; F],
-        gain: [1.0; F],
-        bias: [0.0; 12],
-        output: [0.0; 12],
-        linear: [0.0; F],
-        shift,
-        input: [[0.0; 12]; F],
-    }
 }
 
 /// Build a FIFO (breadth-first) Rayon pool for deadlock-regression unit tests.

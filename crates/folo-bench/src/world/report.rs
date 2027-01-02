@@ -5,27 +5,17 @@ use folo_data::world::PolicyKind;
 
 use super::config::{WorldBenchConfig, policy_is_finite};
 use super::{Result, WORLD_BENCH_ENGINE_VERSION, WorldBenchError};
-use crate::bench_structs;
+use crate::{bench_structs, short_fns};
 
 /// Standard horizon step anchors surfaced in [`HorizonMetrics::anchors`] (for all anchors `<= horizon`).
 pub const HORIZON_ANCHORS: [u32; 5] = [1, 4, 8, 16, 32];
 
-/// Normalizes `-0.0` to `+0.0` so JSON formatting and bit-level fingerprints are canonical.
-#[inline]
-pub(crate) fn clean_f64(v: f64) -> f64 {
-    if v == 0.0 { 0.0 } else { v }
-}
-
-/// Returns `true` iff every element in `xs` is finite (NaN-safe).
-#[inline]
-pub(crate) fn all_finite(xs: &[f64]) -> bool {
-    xs.iter().all(|v| v.is_finite())
-}
-
-/// Returns `true` iff every `Some` element in `xs` is finite (NaN-safe).
-#[inline]
-pub(crate) fn all_opt_finite(xs: &[Option<f64>]) -> bool {
-    xs.iter().flatten().all(|v| v.is_finite())
+short_fns! {
+    #[inline] pub(crate) fn clean_f64(v: f64) -> f64 => if v == 0.0 { 0.0 } else { v } => "Normalizes `-0.0` to `+0.0` so JSON formatting and bit-level fingerprints are canonical.";
+    #[inline] pub(crate) fn all_finite(xs: &[f64]) -> bool => xs.iter().all(|v| v.is_finite()) => "Returns `true` iff every element in `xs` is finite (NaN-safe).";
+    #[inline] pub(crate) fn all_opt_finite(xs: &[Option<f64>]) -> bool => xs.iter().flatten().all(|v| v.is_finite()) => "Returns `true` iff every `Some` element in `xs` is finite (NaN-safe).";
+    #[inline] pub(crate) fn mean_f64<T>(xs: &[T], f: impl Fn(&T) -> f64) -> f64 => if xs.is_empty() { 0.0 } else { clean_f64(xs.iter().map(f).sum::<f64>() / xs.len() as f64) } => "Canonical macro-mean across `xs` (returns `0.0` when `xs` is empty).";
+    #[inline] pub(crate) fn mean_opt_f64<T>(xs: &[T], f: impl Fn(&T) -> Option<f64>) -> Option<f64> => { let (sum, count) = xs.iter().filter_map(f).fold((0.0, 0u64), |(s, c), v| (s + v, c + 1)); (count > 0).then(|| clean_f64(sum / count as f64)) } => "Canonical macro-mean across `Some` values produced by `f` over `xs`.";
 }
 
 /// Checks that all `f64` values (and optional `Option<f64>` values after `;`) are finite.
@@ -36,19 +26,6 @@ macro_rules! is_finite_all {
     };
 }
 pub(crate) use is_finite_all;
-
-/// Canonical macro-mean across `xs` (returns `0.0` when `xs` is empty).
-#[inline]
-pub(crate) fn mean_f64<T>(xs: &[T], f: impl Fn(&T) -> f64) -> f64 {
-    if xs.is_empty() { 0.0 } else { clean_f64(xs.iter().map(f).sum::<f64>() / xs.len() as f64) }
-}
-
-/// Canonical macro-mean across `Some` values produced by `f` over `xs`.
-#[inline]
-pub(crate) fn mean_opt_f64<T>(xs: &[T], f: impl Fn(&T) -> Option<f64>) -> Option<f64> {
-    let (sum, count) = xs.iter().filter_map(f).fold((0.0, 0u64), |(s, c), v| (s + v, c + 1));
-    (count > 0).then(|| clean_f64(sum / count as f64))
-}
 
 bench_structs! {
     /// Metrics at a single autoregressive rollout step `h` (`1..=H`) averaged across episodes.
@@ -293,47 +270,19 @@ impl Digest128 {
         }
     }
 
-    pub(crate) fn write_opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) {
-        self.write_u8(u8::from(v.is_some()));
-        if let Some(x) = v {
-            f(self, x);
-        }
-    }
-
-    pub(crate) fn write_u8(&mut self, v: u8) {
-        self.write_bytes(&[v]);
-    }
-    pub(crate) fn write_u8s(&mut self, vs: &[u8]) {
-        self.write_bytes(vs);
-    }
-    pub(crate) fn write_u32(&mut self, v: u32) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-    pub(crate) fn write_u64(&mut self, v: u64) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-    pub(crate) fn write_f32(&mut self, v: f32) {
-        self.write_bytes(&(if v == 0.0 { 0.0f32 } else { v }).to_bits().to_le_bytes());
-    }
-    pub(crate) fn write_f64(&mut self, v: f64) {
-        self.write_bytes(&clean_f64(v).to_bits().to_le_bytes());
-    }
-    pub(crate) fn write_str(&mut self, s: &str) {
-        self.write_u64(s.len() as u64);
-        self.write_bytes(s.as_bytes());
-    }
-    pub(crate) fn write_opt_f64_u32tag(&mut self, v: Option<f64>) {
-        self.write_u32(u32::from(v.is_some()));
-        if let Some(x) = v {
-            self.write_f64(x);
-        }
-    }
-    pub(crate) fn write_list<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
-        self.write_u64(items.len() as u64);
-        items.iter().for_each(|i| f(self, i));
-    }
-    pub(crate) fn write_strs<S: AsRef<str>>(&mut self, ss: &[S]) {
-        self.write_list(ss, |h, s| h.write_str(s.as_ref()));
+    short_fns! {
+        pub(crate) fn write_opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) => { self.write_u8(u8::from(v.is_some())); if let Some(x) = v { f(self, x); } } => "Writes a presence tag followed by the inner value when `Some`.";
+        pub(crate) fn write_u8(&mut self, v: u8) => self.write_bytes(&[v]) => "Writes one byte.";
+        pub(crate) fn write_u8s(&mut self, vs: &[u8]) => self.write_bytes(vs) => "Writes raw bytes.";
+        pub(crate) fn write_u32(&mut self, v: u32) => self.write_bytes(&v.to_le_bytes()) => "Writes a little-endian `u32`.";
+        pub(crate) fn write_u64(&mut self, v: u64) => self.write_bytes(&v.to_le_bytes()) => "Writes a little-endian `u64`.";
+        pub(crate) fn write_f32(&mut self, v: f32) => self.write_bytes(&(if v == 0.0 { 0.0f32 } else { v }).to_bits().to_le_bytes()) => "Writes a canonicalised `f32`.";
+        pub(crate) fn write_f64(&mut self, v: f64) => self.write_bytes(&clean_f64(v).to_bits().to_le_bytes()) => "Writes a canonicalised `f64`.";
+        pub(crate) fn write_str(&mut self, s: &str) => { self.write_u64(s.len() as u64); self.write_bytes(s.as_bytes()); } => "Writes a length-prefixed UTF-8 string.";
+        pub(crate) fn write_opt_f64_u32tag(&mut self, v: Option<f64>) => { self.write_u32(u32::from(v.is_some())); if let Some(x) = v { self.write_f64(x); } } => "Writes an `Option<f64>` with a `u32` presence tag.";
+        pub(crate) fn write_list<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) => { self.write_u64(items.len() as u64); items.iter().for_each(|i| f(self, i)); } => "Writes a length-prefixed slice.";
+        pub(crate) fn write_strs<S: AsRef<str>>(&mut self, ss: &[S]) => self.write_list(ss, |h, s| h.write_str(s.as_ref())) => "Writes a length-prefixed slice of strings.";
+        pub(crate) fn finish_hex(self) -> String => { let hi = crate::pixels::fmix(self.hi ^ self.lo.rotate_left(17)); let lo = crate::pixels::fmix(self.lo ^ hi.rotate_left(31)); format!("{hi:016x}{lo:016x}") } => "Finalises the digest as 32 lowercase hex characters.";
     }
     pub(crate) fn write_policy(&mut self, policy: &PolicyKind) {
         match *policy {
@@ -348,11 +297,6 @@ impl Digest128 {
                 self.write_f32s(&[expert_prob, sticky_prob, edge_probe_prob]);
             }
         }
-    }
-    pub(crate) fn finish_hex(self) -> String {
-        let hi = crate::pixels::fmix(self.hi ^ self.lo.rotate_left(17));
-        let lo = crate::pixels::fmix(self.lo ^ hi.rotate_left(31));
-        format!("{hi:016x}{lo:016x}")
     }
 }
 

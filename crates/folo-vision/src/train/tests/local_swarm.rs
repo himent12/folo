@@ -51,9 +51,14 @@ fn run_with_timeout<T: Send + 'static>(
     }
 }
 
-fn test_block(epoch: u32, batch: usize, part: usize, images: usize) -> Block {
-    Block { epoch, batch, part, layout: 0x1234_5678, images }
-}
+crate::short_fns!(
+    fn test_block(epoch: u32, batch: usize, part: usize, images: usize) -> Block => Block { epoch, batch, part, layout: 0x1234_5678, images };
+    fn pop2() -> (Arc<LocalExchange>, Arc<LocalExchange>) => { let mut g = LocalExchange::group(2).unwrap(); let ex1 = g.pop().unwrap(); (g.pop().unwrap(), ex1) };
+    fn avg_pair(ex: &LocalExchange, st: &AtomicBool, vals: &mut [f32]) -> crate::Result<()> => ex.average(test_block(1, 0, 0, 4), vals, st);
+    fn fin_ep(ex: &LocalExchange, st: &AtomicBool, ep: u32) -> crate::Result<()> => ex.finish(&mut test_boundary(ep, None), st);
+    fn device_lost_error() -> Error => Error::Core(folo_gpu::GpuError::DeviceLost("Unknown: driver reset".into()).into());
+    fn out_of_memory_error() -> Error => Error::Core(folo_gpu::GpuError::OutOfMemory("a 512 MiB buffer".into()).into());
+);
 
 fn test_boundary(epoch: u32, scaler: Option<String>) -> Boundary {
     Boundary {
@@ -93,17 +98,6 @@ fn assert_both_err<A: std::fmt::Debug, B: std::fmt::Debug>(
     }
 }
 
-fn pop2() -> (Arc<LocalExchange>, Arc<LocalExchange>) {
-    let mut g = LocalExchange::group(2).unwrap();
-    let ex1 = g.pop().unwrap();
-    (g.pop().unwrap(), ex1)
-}
-fn avg_pair(ex: &LocalExchange, st: &AtomicBool, vals: &mut [f32]) -> crate::Result<()> {
-    ex.average(test_block(1, 0, 0, 4), vals, st)
-}
-fn fin_ep(ex: &LocalExchange, st: &AtomicBool, ep: u32) -> crate::Result<()> {
-    ex.finish(&mut test_boundary(ep, None), st)
-}
 fn expected_weighted_mean(block: Block, inputs: &[Vec<f32>]) -> Vec<f32> {
     (0..inputs[0].len())
         .map(|j| {
@@ -547,13 +541,6 @@ fn partition_workers_and_heterogeneous_swarm_auto_batch_preserve_limits_and_wd_e
     assert!(vit_plan.fits && vit_cfg.wd_eff.is_none(), "transfer ViT must not spuriously pin wd_eff");
 }
 
-fn device_lost_error() -> Error {
-    Error::Core(folo_gpu::GpuError::DeviceLost("Unknown: driver reset".into()).into())
-}
-fn out_of_memory_error() -> Error {
-    Error::Core(folo_gpu::GpuError::OutOfMemory("a 512 MiB buffer".into()).into())
-}
-
 #[test]
 fn root_error_is_the_first_aborting_rank_then_any_failing_rank() {
     let ok = || {
@@ -590,21 +577,13 @@ struct FailsAt {
     error: fn() -> Error,
 }
 impl Exchange for FailsAt {
-    fn average(&self, block: Block, values: &mut [f32], stop: &AtomicBool) -> crate::Result<()> {
-        if block.epoch == self.at { Err((self.error)()) } else { self.inner.average(block, values, stop) }
-    }
-    fn peer_scalers(&self, epoch: u32, stop: &AtomicBool) -> crate::Result<Vec<GradScaler>> {
-        self.inner.peer_scalers(epoch, stop)
-    }
-    fn finish(&self, boundary: &mut Boundary, stop: &AtomicBool) -> crate::Result<()> {
-        self.inner.finish(boundary, stop)
-    }
-    fn is_aborted(&self) -> bool {
-        self.inner.is_aborted()
-    }
-    fn abort_reason(&self) -> Option<String> {
-        self.inner.abort_reason()
-    }
+    crate::short_fns!(
+        fn average(&self, block: Block, values: &mut [f32], stop: &AtomicBool) -> crate::Result<()> => if block.epoch == self.at { Err((self.error)()) } else { self.inner.average(block, values, stop) };
+        fn peer_scalers(&self, epoch: u32, stop: &AtomicBool) -> crate::Result<Vec<GradScaler>> => self.inner.peer_scalers(epoch, stop);
+        fn finish(&self, boundary: &mut Boundary, stop: &AtomicBool) -> crate::Result<()> => self.inner.finish(boundary, stop);
+        fn is_aborted(&self) -> bool => self.inner.is_aborted();
+        fn abort_reason(&self) -> Option<String> => self.inner.abort_reason();
+    );
 }
 
 #[test]

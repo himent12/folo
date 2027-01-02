@@ -50,60 +50,43 @@ const HYPOTHESES: usize = 96;
 /// Pixels that one step of the search for the whole picture's shift compares.
 const BLOCK: usize = 16;
 
-/// How camera motion is found.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GmcMethod {
-    /// Not at all. A warp given with [`super::FrameContext::with_warp`] still applies.
-    None,
-    /// Block matching of sparse patches between consecutive frames, with a robust affine fit.
-    #[default]
-    SparseBlockFlow,
+pub_enums! {
+    /// How camera motion is found.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum GmcMethod {
+        None => "Not at all. A warp given with [`super::FrameContext::with_warp`] still applies.",
+        #[default] SparseBlockFlow => "Block matching of sparse patches between consecutive frames, with a robust affine fit.",
+    }
 }
 
-/// A camera motion in pixels, from a point on the previous frame to the same point on this one:
-/// `x' = a x + b y + tx`, `y' = c x + d y + ty`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AffineWarp {
-    /// Change of `x'` with `x`.
-    pub a: f64,
-    /// Change of `x'` with `y`.
-    pub b: f64,
-    /// Horizontal shift.
-    pub tx: f64,
-    /// Change of `y'` with `x`.
-    pub c: f64,
-    /// Change of `y'` with `y`.
-    pub d: f64,
-    /// Vertical shift.
-    pub ty: f64,
+pub_structs! {
+    /// A camera motion in pixels, from a point on the previous frame to the same point on this one:
+    /// `x' = a x + b y + tx`, `y' = c x + d y + ty`.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct AffineWarp {
+        pub a: f64 => "Change of `x'` with `x`.",
+        pub b: f64 => "Change of `x'` with `y`.",
+        pub tx: f64 => "Horizontal shift.",
+        pub c: f64 => "Change of `y'` with `x`.",
+        pub d: f64 => "Change of `y'` with `y`.",
+        pub ty: f64 => "Vertical shift.",
+    }
 }
 
 impl Default for AffineWarp {
-    fn default() -> Self {
-        Self::IDENTITY
-    }
+    short_fns!(fn default() -> Self => Self::IDENTITY;);
 }
 
 impl AffineWarp {
     /// A camera that did not move.
     pub const IDENTITY: AffineWarp = AffineWarp { a: 1.0, b: 0.0, tx: 0.0, c: 0.0, d: 1.0, ty: 0.0 };
 
-    /// A shift of the picture by `(tx, ty)` pixels.
-    pub fn translation(tx: f64, ty: f64) -> Self {
-        AffineWarp { tx, ty, ..Self::IDENTITY }
-    }
-
-    /// Where the point `(x, y)` moves.
-    #[inline]
-    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
-        (self.a * x + self.b * y + self.tx, self.c * x + self.d * y + self.ty)
-    }
-
-    /// How much the warp stretches a horizontal and a vertical length.
-    pub fn scale(&self) -> (f64, f64) {
-        self.scale_along(0.0)
-    }
+    short_fns!(
+        pub fn translation(tx: f64, ty: f64) -> Self => AffineWarp { tx, ty, ..Self::IDENTITY } => "A shift of the picture by `(tx, ty)` pixels.";
+        #[inline] pub fn apply(&self, x: f64, y: f64) -> (f64, f64) => (self.a * x + self.b * y + self.tx, self.c * x + self.d * y + self.ty) => "Where the point `(x, y)` moves.";
+        pub fn scale(&self) -> (f64, f64) => self.scale_along(0.0) => "How much the warp stretches a horizontal and a vertical length.";
+    );
 
     /// How much the warp stretches the two sides of a box turned by `angle`.
     pub(super) fn scale_along(&self, angle: f64) -> (f64, f64) {
@@ -162,11 +145,10 @@ pub(super) fn warp_tracks<F: BoxFilter + Warp, M: Memory<F>>(
     }
 }
 
-/// The sum of `cell` times `reciprocal`, in 1/65536. Several times faster than a division.
-#[inline]
-fn mean(cell: &[u16], reciprocal: u32) -> u8 {
-    ((cell.iter().map(|&v| v as u32).sum::<u32>() * reciprocal + (1 << 15)) >> 16) as u8
-}
+short_fns!(
+    #[inline] fn mean(cell: &[u16], reciprocal: u32) -> u8 => ((cell.iter().map(|&v| v as u32).sum::<u32>() * reciprocal + (1 << 15)) >> 16) as u8 => "The sum of `cell` times `reciprocal`, in 1/65536. Several times faster than a division.";
+    fn center(p: &Patch) -> [f64; 2] => [(p.x + HALF_PATCH) as f64, (p.y + HALF_PATCH) as f64];
+);
 
 fn mean_cells<const N: usize>(sums: &[u16], reciprocal: u32, out: &mut [u8]) {
     for (o, cell) in out.iter_mut().zip(sums.as_chunks::<N>().0) {
@@ -182,10 +164,7 @@ struct Plane {
 }
 
 impl Plane {
-    #[inline]
-    fn row(&self, y: usize) -> &[u8] {
-        &self.px[y * self.w..][..self.w]
-    }
+    short_fns!(#[inline] fn row(&self, y: usize) -> &[u8] => &self.px[y * self.w..][..self.w];);
 
     /// The mean of each `k x k` block of RGB pixels.
     fn reduce(src: Pixels<'_>, k: usize) -> Plane {
@@ -391,15 +370,10 @@ pub struct CameraMotion {
 }
 
 impl CameraMotion {
-    /// An estimator that has seen no frame.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Forgets the last frame.
-    pub fn reset(&mut self) {
-        self.previous = None;
-    }
+    short_fns!(
+        pub fn new() -> Self => Self::default() => "An estimator that has seen no frame.";
+        pub fn reset(&mut self) => { self.previous = None; } => "Forgets the last frame.";
+    );
 
     /// The motion from the last frame to this one: `width * height * 3` bytes, `R G B` per pixel. `objects` are the
     /// boxes of this frame that may move on their own. They are left out unless that leaves too little background, so
@@ -675,10 +649,6 @@ fn block_match<const N: usize>(
     let (dx, dy) = at?;
     let inside = dx.abs() < radius && dy.abs() < radius;
     inside.then(|| ((around.0 + dx) as usize, (around.1 + dy) as usize))
-}
-
-fn center(p: &Patch) -> [f64; 2] {
-    [(p.x + HALF_PATCH) as f64, (p.y + HALF_PATCH) as f64]
 }
 
 fn middle_match(p: &Patch, prev: &Plane, cur: &Plane, start: &AffineWarp) -> Option<Match> {

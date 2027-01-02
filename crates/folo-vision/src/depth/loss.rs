@@ -12,70 +12,52 @@ use crate::task_head::host_f32;
 /// Keeps the slope of the square root finite when a prediction is perfect.
 const SILOG_EPS: f32 = 1e-6;
 
-/// Settings of [`depth_loss`].
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DepthLossConfig {
-    /// λ of the scale-invariant log loss, in `0..=1`. At 1 the overall scale of the prediction does not matter, at 0
-    /// the term is the RMS log error. The original paper uses 0.5, and later work 0.85.
-    pub variance_focus: f32,
-    /// Gain of the scale-invariant log loss.
-    pub silog_gain: f32,
-    /// Gain of the gradient-matching loss.
-    pub grad_gain: f32,
-    /// Scales of the gradient-matching loss. Scale `k` compares every `2^k`-th pixel.
-    pub grad_scales: usize,
-}
+pub_structs! {
+    /// Settings of [`depth_loss`].
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct DepthLossConfig {
+        pub variance_focus: f32 => "λ of the scale-invariant log loss, in `0..=1`. At 1 the overall scale of the prediction does not matter, at 0 the term is the RMS log error. The original paper uses 0.5, and later work 0.85.",
+        pub silog_gain: f32 => "Gain of the scale-invariant log loss.",
+        pub grad_gain: f32 => "Gain of the gradient-matching loss.",
+        pub grad_scales: usize => "Scales of the gradient-matching loss. Scale `k` compares every `2^k`-th pixel.",
+    }
 
-impl Default for DepthLossConfig {
-    fn default() -> Self {
-        DepthLossConfig { variance_focus: 0.85, silog_gain: 1.0, grad_gain: 0.5, grad_scales: 4 }
+    /// The loss terms after their gains, averaged over the images with measured depth.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+    pub struct DepthLossItems {
+        pub silog: f32 => "The scale-invariant log loss.",
+        pub grad: f32 => "The gradient-matching loss.",
+    }
+
+    /// The loss of one batch.
+    #[derive(Clone, Debug)]
+    pub struct DepthLoss {
+        pub total: Tensor => "The mean over the images with measured depth, as a rank-0 tensor to call `backward` on.",
+        pub items: DepthLossItems => "The terms. Not finite when a prediction is not finite and above 0.",
+        pub images: usize => "Images with at least one usable depth. The others do not count.",
+        pub pixels: usize => "Usable depths in the batch.",
     }
 }
+
+impl_default!(DepthLossConfig { variance_focus: 0.85, silog_gain: 1.0, grad_gain: 0.5, grad_scales: 4 });
 
 impl DepthLossConfig {
     /// Fails when a setting is out of range.
     pub fn check(&self) -> Result<()> {
-        config_error_if!(
-            !(0.0..=1.0).contains(&self.variance_focus),
-            "variance_focus must be in [0, 1], got {}",
-            self.variance_focus
+        config_checks!(
+            !(0.0..=1.0).contains(&self.variance_focus) => "variance_focus must be in [0, 1], got {}", self.variance_focus;
+            self.grad_scales > 16 => "grad_scales must be at most 16, got {}", self.grad_scales;
         );
         for (name, gain) in [("silog_gain", self.silog_gain), ("grad_gain", self.grad_gain)] {
             config_error_if!(!(gain.is_finite() && gain >= 0.0), "{name} must be 0 or more, got {gain}");
         }
-        config_error_if!(self.grad_scales > 16, "grad_scales must be at most 16, got {}", self.grad_scales);
         Ok(())
     }
 }
 
-/// The loss terms after their gains, averaged over the images with measured depth.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-pub struct DepthLossItems {
-    /// The scale-invariant log loss.
-    pub silog: f32,
-    /// The gradient-matching loss.
-    pub grad: f32,
-}
-
 impl DepthLossItems {
-    /// The sum of both terms.
-    pub fn total(&self) -> f32 {
-        self.silog + self.grad
-    }
-}
-
-/// The loss of one batch.
-#[derive(Clone, Debug)]
-pub struct DepthLoss {
-    /// The mean over the images with measured depth, as a rank-0 tensor to call `backward` on.
-    pub total: Tensor,
-    /// The terms. Not finite when a prediction is not finite and above 0.
-    pub items: DepthLossItems,
-    /// Images with at least one usable depth. The others do not count.
-    pub images: usize,
-    /// Usable depths in the batch.
-    pub pixels: usize,
+    short_fns!(pub fn total(&self) -> f32 => self.silog + self.grad => "The sum of both terms.";);
 }
 
 /// Compares predicted depths `[B, 1, H, W]` with measured ones of the same shape. A prediction must be above 0 where a

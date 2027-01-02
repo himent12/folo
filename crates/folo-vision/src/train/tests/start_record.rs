@@ -41,26 +41,14 @@ impl Home {
         Home { dir, ds, run }
     }
 
-    fn data(&self) -> TrainData {
-        split(
-            folo_data::open_recorded(&self.ds, &OpenOptions::default(), &[Split::Train, Split::Val]).unwrap(),
-        )
-    }
-    fn until(&self, epoch: u32) -> TrainOptions {
-        opts_stop(&self.run, epoch)
-    }
-    fn start(&self, cfg: TrainConfig) -> Result<Trainer> {
-        Trainer::new(cfg, self.data(), self.until(1))
-    }
-    fn resume(&self) -> Result<Trainer> {
-        resume_plain(self.run.join("weights/last.folo"), self.data(), self.until(2))
-    }
-    fn file(&self, name: &str) -> PathBuf {
-        self.run.join(START_RECORD_DIR).join(name)
-    }
-    fn record(&self) -> Value {
-        read_json(self.file("record.json"))
-    }
+    crate::short_fns!(
+        fn data(&self) -> TrainData => split(folo_data::open_recorded(&self.ds, &OpenOptions::default(), &[Split::Train, Split::Val]).unwrap());
+        fn until(&self, epoch: u32) -> TrainOptions => opts_stop(&self.run, epoch);
+        fn start(&self, cfg: TrainConfig) -> Result<Trainer> => Trainer::new(cfg, self.data(), self.until(1));
+        fn resume(&self) -> Result<Trainer> => resume_plain(self.run.join("weights/last.folo"), self.data(), self.until(2));
+        fn file(&self, name: &str) -> PathBuf => self.run.join(START_RECORD_DIR).join(name);
+        fn record(&self) -> Value => read_json(self.file("record.json"));
+    );
     fn features(&self, files: &[String], value: u8) -> PathBuf {
         let (bank, bytes) = (self.dir.join("somebody/features"), 4 + 4 * 4 * 8);
         std::fs::create_dir_all(&bank).unwrap();
@@ -94,32 +82,19 @@ impl Home {
     }
 }
 
-fn split(ds: LoadedDataset) -> TrainData {
-    TrainData { train: Arc::new(ds.train), val: Arc::new(ds.val), classes: ds.classes }
-}
-fn cfg() -> TrainConfig {
-    TrainConfig { start_record: true, name: "demo".into(), epochs: 3, ..small_cfg(OptimizerChoice::Sgd) }
-}
-fn sha_of(path: &Path) -> String {
-    sha256_hex(&std::fs::read(path).unwrap())
-}
-fn header(path: &Path) -> BTreeMap<String, String> {
-    Container::parse(&std::fs::read(path).unwrap()).unwrap().metadata.unwrap()
-}
-fn entry(path: &Path) -> Option<String> {
-    header(path).remove(Metadata::START_RECORD)
-}
-fn weights(run: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(run.join("weights")).unwrap().map(|f| f.unwrap().path()).collect()
-}
+crate::short_fns!(
+    fn split(ds: LoadedDataset) -> TrainData => TrainData { train: Arc::new(ds.train), val: Arc::new(ds.val), classes: ds.classes };
+    fn cfg() -> TrainConfig => TrainConfig { start_record: true, name: "demo".into(), epochs: 3, ..small_cfg(OptimizerChoice::Sgd) };
+    fn sha_of(path: &Path) -> String => sha256_hex(&std::fs::read(path).unwrap());
+    fn header(path: &Path) -> BTreeMap<String, String> => Container::parse(&std::fs::read(path).unwrap()).unwrap().metadata.unwrap();
+    fn entry(path: &Path) -> Option<String> => header(path).remove(Metadata::START_RECORD);
+    fn weights(run: &Path) -> Vec<PathBuf> => std::fs::read_dir(run.join("weights")).unwrap().map(|f| f.unwrap().path()).collect();
+    #[track_caller] fn error<T>(r: Result<T>) -> String => r.err().expect("should be refused").to_string();
+);
 fn change(path: &Path) -> impl Fn() + use<> {
     let (path, old) = (path.to_path_buf(), std::fs::read(path).unwrap());
     std::fs::write(&path, [&old[..], b" "].concat()).unwrap();
     move || std::fs::write(&path, &old).unwrap()
-}
-#[track_caller]
-fn error<T>(r: Result<T>) -> String {
-    r.err().expect("should be refused").to_string()
 }
 
 #[test]
@@ -320,12 +295,10 @@ fn a_record_that_cannot_be_written_stops_the_run_before_its_first_step() {
 
 struct ChangeAfter(u32, PathBuf);
 impl EpochHook for ChangeAfter {
-    fn pauses(&mut self, epoch: u32) -> bool {
-        epoch == self.0
-    }
-    fn pause(&mut self, _epoch: u32, _stop: &AtomicBool) {
-        let _ = change(&self.1);
-    }
+    crate::short_fns!(
+        fn pauses(&mut self, epoch: u32) -> bool => epoch == self.0;
+        fn pause(&mut self, _epoch: u32, _stop: &AtomicBool) => { let _ = change(&self.1); };
+    );
 }
 
 #[test]

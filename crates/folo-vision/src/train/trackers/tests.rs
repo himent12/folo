@@ -14,16 +14,15 @@ use super::webhook::Address;
 use super::*;
 use crate::error::Error;
 
-fn run_info(completed: u32) -> RunInfo {
-    RunInfo { name: "demo".into(), arch: "folo-n".into(), epochs: 5, completed_epochs: completed }
-}
-
 const NO_LOSS: Loss = Loss { box_: 0.0, cls: 0.0, dfl: 0.0, total: 0.0 };
 
-fn no_metrics() -> ValMetrics {
-    let per_class = Vec::new();
-    ValMetrics { map50: 0.0, map50_95: 0.0, precision: 0.0, recall: 0.0, per_class, best_f1_conf: None }
-}
+crate::short_fns!(
+    fn run_info(completed: u32) -> RunInfo => RunInfo { name: "demo".into(), arch: "folo-n".into(), epochs: 5, completed_epochs: completed };
+    fn no_metrics() -> ValMetrics => ValMetrics { map50: 0.0, map50_95: 0.0, precision: 0.0, recall: 0.0, per_class: Vec::new(), best_f1_conf: None };
+    fn json_lines(path: &Path) -> Vec<Value> => std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    fn reply(mut stream: TcpStream, status: &str) => stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap();
+    fn epoch_event(n: u32) -> RunEvent => RunEvent::Epoch(Epoch { epoch: n, train_loss: NO_LOSS, val: no_metrics(), duration_s: 0.0 });
+);
 
 /// Epoch `n` with a different value in every field.
 fn feed(t: &mut dyn TrainTracker, n: u32, elapsed_s: f64) -> Result<()> {
@@ -310,10 +309,6 @@ fn tensorboard_crc_decode_and_recovery() {
     assert_eq!(got, [((2, Wire::Int(3)), vec![4]), ((2, Wire::Int(5)), vec![6])]);
 }
 
-fn json_lines(path: &Path) -> Vec<Value> {
-    std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
-}
-
 #[test]
 fn json_lines_are_flat_records() {
     let dir = TestDir::new("tracker-jsonl");
@@ -414,10 +409,6 @@ fn server(answer: impl Fn(usize, TcpStream) + Send + 'static) -> (String, Receiv
     (url, rx)
 }
 
-fn reply(mut stream: TcpStream, status: &str) {
-    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap();
-}
-
 const DONE: RunEnd<'static> = RunEnd { status: RunStatus::Completed, error: None };
 
 #[test]
@@ -475,25 +466,12 @@ struct Flaky {
     calls: Arc<Mutex<Vec<String>>>,
 }
 impl TrainTracker for Flaky {
-    fn name(&self) -> &str {
-        "flaky"
-    }
-    fn run_started(&mut self, run: &RunInfo) -> Result<()> {
-        self.calls.lock().unwrap().push(format!("start {}/{}", run.completed_epochs, run.epochs));
-        Ok(())
-    }
-    fn epoch_ended(&mut self, e: &EpochInfo<'_>) -> Result<()> {
-        self.calls.lock().unwrap().push(format!("epoch {}", e.epoch));
-        if self.bad.contains(&e.epoch) { Err(Error::Failed("no space".into())) } else { Ok(()) }
-    }
-    fn run_ended(&mut self, end: &RunEnd<'_>) -> Result<()> {
-        self.calls.lock().unwrap().push(format!("{:?} {:?}", end.status, end.error));
-        Ok(())
-    }
-}
-
-fn epoch_event(n: u32) -> RunEvent {
-    RunEvent::Epoch(Epoch { epoch: n, train_loss: NO_LOSS, val: no_metrics(), duration_s: 0.0 })
+    crate::short_fns!(
+        fn name(&self) -> &str => "flaky";
+        fn run_started(&mut self, run: &RunInfo) -> Result<()> => { self.calls.lock().unwrap().push(format!("start {}/{}", run.completed_epochs, run.epochs)); Ok(()) };
+        fn epoch_ended(&mut self, e: &EpochInfo<'_>) -> Result<()> => { self.calls.lock().unwrap().push(format!("epoch {}", e.epoch)); if self.bad.contains(&e.epoch) { Err(Error::Failed("no space".into())) } else { Ok(()) } };
+        fn run_ended(&mut self, end: &RunEnd<'_>) -> Result<()> => { self.calls.lock().unwrap().push(format!("{:?} {:?}", end.status, end.error)); Ok(()) };
+    );
 }
 
 #[test]
@@ -516,19 +494,13 @@ fn tracker_set_failure_throttling_locking_and_panic_isolation() {
     assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 8);
     struct Broken(Mutex<()>);
     impl TrainTracker for Broken {
-        fn name(&self) -> &str {
-            let _s = self.0.lock().unwrap();
-            "broken"
-        }
-        fn epoch_ended(&mut self, _: &EpochInfo<'_>) -> Result<()> {
-            let _s = self.0.lock().unwrap();
-            panic!("a bug in the tracker");
-        }
+        crate::short_fns!(
+            fn name(&self) -> &str => { let _s = self.0.lock().unwrap(); "broken" };
+            fn epoch_ended(&mut self, _: &EpochInfo<'_>) -> Result<()> => { let _s = self.0.lock().unwrap(); panic!("a bug in the tracker") };
+        );
     }
     impl Drop for Broken {
-        fn drop(&mut self) {
-            let _s = self.0.lock().unwrap();
-        }
+        crate::short_fns!(fn drop(&mut self) => { let _s = self.0.lock().unwrap(); };);
     }
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let mut set = TrackerSet::new();

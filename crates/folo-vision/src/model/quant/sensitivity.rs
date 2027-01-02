@@ -23,56 +23,34 @@ use crate::model::{Detector, FoloModel};
 /// analysis.
 const REF_IMGSZ: usize = 640;
 
-/// Per-conv quantisation sensitivity and compute cost measured by [`analyze_sensitivity`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConvSensitivity {
-    /// Conv prefix in the `.folo` graph (e.g. `"backbone.stage2.block0.cv1"`, `"neck.out5.cv2"`).
-    pub name: String,
-    /// Quantisation SQNR of the input-scale-folded `s8` weights (`10 · log10(||w'||² / ||w' − q(w')||²)`), dB.
-    pub folded_weight_sqnr_db: f64,
-    /// Quantisation SQNR after dividing folded `s8` weights back by each input channel's activation scale, dB.
-    /// Diagnostic metric capturing per-channel dynamic-range spread across input channels.
-    pub unfolded_weight_sqnr_db: f64,
-    /// Multiply-accumulate operations of this conv at a single `640×640` image.
-    pub macs: u64,
-    /// Fraction of total eligible backbone+neck MACs (`macs / total_macs`).
-    pub mac_fraction: f64,
-    /// Output spatial size `(h, w)` at a `640×640` input.
-    pub out_hw: (usize, usize),
-    /// Companion conv in the same residual bottleneck (`cv1 <-> cv2`), if any, so both can be promoted together
-    /// without an internal `u8 <-> f32` round-trip.
-    pub residual_partner: Option<String>,
-    /// Composite priority score (higher = stronger candidate for `f32_convs`).
-    pub score: f64,
-}
-
-/// Configuration for [`select_f32_convs`] and [`Calibration::with_sensitivity_f32`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SensitivityPolicy {
-    /// Maximum fraction of total eligible backbone+neck MACs allowed in `f32_convs` (default `0.05`, i.e. 5%).
-    pub max_f32_mac_fraction: f64,
-    /// Only promote convs whose [`ConvSensitivity::folded_weight_sqnr_db`] is below this threshold in dB
-    /// (default `35.0`: promotes genuinely outlier-distorted layers without needlessly pulling well-quantised
-    /// `36–39 dB` layers out of int8).
-    pub sqnr_threshold_db: f64,
-    /// Always include the head-facing P5 output conv `neck.out5.cv2` when within budget (zero extra requantisation
-    /// cost because it feeds only the `f32` head).
-    pub include_p5_head_out: bool,
-    /// When promoting a residual bottleneck's `cv1` or `cv2`, treat the pair atomically (promote both together
-    /// only when both fit in the MAC budget, avoiding an extra `u8 <-> f32` round-trip inside the bottleneck).
-    pub pair_residual_bottlenecks: bool,
-}
-
-impl Default for SensitivityPolicy {
-    fn default() -> Self {
-        Self {
-            max_f32_mac_fraction: 0.05,
-            sqnr_threshold_db: 35.0,
-            include_p5_head_out: true,
-            pair_residual_bottlenecks: true,
-        }
+crate::pub_structs! {
+    /// Per-conv quantisation sensitivity and compute cost measured by [`analyze_sensitivity`].
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ConvSensitivity {
+        pub name: String => "Conv prefix in the `.folo` graph (e.g. `\"backbone.stage2.block0.cv1\"`, `\"neck.out5.cv2\"`).",
+        pub folded_weight_sqnr_db: f64 => "Quantisation SQNR of the input-scale-folded `s8` weights (`10 · log10(||w'||² / ||w' − q(w')||²)`), dB.",
+        pub unfolded_weight_sqnr_db: f64 => "Quantisation SQNR after dividing folded `s8` weights back by each input channel's activation scale, dB. Diagnostic metric capturing per-channel dynamic-range spread across input channels.",
+        pub macs: u64 => "Multiply-accumulate operations of this conv at a single `640×640` image.",
+        pub mac_fraction: f64 => "Fraction of total eligible backbone+neck MACs (`macs / total_macs`).",
+        pub out_hw: (usize, usize) => "Output spatial size `(h, w)` at a `640×640` input.",
+        pub residual_partner: Option<String> => "Companion conv in the same residual bottleneck (`cv1 <-> cv2`), if any, so both can be promoted together without an internal `u8 <-> f32` round-trip.",
+        pub score: f64 => "Composite priority score (higher = stronger candidate for `f32_convs`).",
+    }
+    /// Configuration for [`select_f32_convs`] and [`Calibration::with_sensitivity_f32`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct SensitivityPolicy {
+        pub max_f32_mac_fraction: f64 => "Maximum fraction of total eligible backbone+neck MACs allowed in `f32_convs` (default `0.05`, i.e. 5%).",
+        pub sqnr_threshold_db: f64 => "Only promote convs whose [`ConvSensitivity::folded_weight_sqnr_db`] is below this threshold in dB (default `35.0`: promotes genuinely outlier-distorted layers without needlessly pulling well-quantised `36–39 dB` layers out of int8).",
+        pub include_p5_head_out: bool => "Always include the head-facing P5 output conv `neck.out5.cv2` when within budget (zero extra requantisation cost because it feeds only the `f32` head).",
+        pub pair_residual_bottlenecks: bool => "When promoting a residual bottleneck's `cv1` or `cv2`, treat the pair atomically (promote both together only when both fit in the MAC budget, avoiding an extra `u8 <-> f32` round-trip inside the bottleneck).",
     }
 }
+crate::impl_default!(SensitivityPolicy {
+    max_f32_mac_fraction: 0.05,
+    sqnr_threshold_db: 35.0,
+    include_p5_head_out: true,
+    pair_residual_bottlenecks: true,
+});
 
 impl SensitivityPolicy {
     /// Validates policy bounds (`max_f32_mac_fraction` finite and in `0.0..=1.0`, `sqnr_threshold_db` not `NaN`).
@@ -254,12 +232,17 @@ impl Analyzer<'_> {
 impl Exec for Analyzer<'_> {
     type A = SymAct;
 
-    fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<SymAct> {
-        self.stem_sym(name, conv, x, false)
-    }
-
-    fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<SymAct> {
-        self.stem_sym(name, &stem.conv, x, stem.spd)
+    crate::short_fns! {
+        fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<SymAct> => self.stem_sym(name, conv, x, false);
+        fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<SymAct> => self.stem_sym(name, &stem.conv, x, stem.spd);
+        fn conv_f32(&mut self, name: &str, conv: &ConvBnAct, x: &SymAct) -> Result<Tensor> => { let _ = self.inspect_conv(name, conv, &[x], None)?; Ok(Tensor::zeros([0])) };
+        fn attend_and_pe(&mut self, a: &Attention, _qkv: &Tensor, b: usize, h: usize, w: usize) -> Result<Tensor> => { self.pending_attn_dims = Some([b, a.proj.conv.config().in_channels, h, w]); Ok(Tensor::zeros([0])) };
+        fn hyper_attend_and_scene(&mut self, h_ctx: &HyperContext, _av: &Tensor, b: usize, h: usize, w: usize) -> Result<(Tensor, Tensor)> => { self.pending_attn_dims = Some([b, h_ctx.c_g, h, w]); Ok((Tensor::zeros([0]), Tensor::zeros([0]))) };
+        fn area_attn_f32(&mut self, _block: &crate::model::v2::AreaAttentionBlock, x: &SymAct, boundary: &str) -> Result<SymAct> => { self.pending_attn_dims = Some(x.dims); self.quantize(boundary, &Tensor::zeros([0])) };
+        fn aifi_f32(&mut self, _blocks: &[crate::model::v2::AifiBlock], x: &SymAct, boundary: &str) -> Result<SymAct> => { self.pending_attn_dims = Some(x.dims); self.quantize(boundary, &Tensor::zeros([0])) };
+        fn fullpad_gate(&mut self, _gate: &FullPadGate, _feat: &Tensor, _g_scene: &Tensor) -> Result<Tensor> => Ok(Tensor::zeros([0]));
+        fn finalize_v2_head_inputs(&mut self, _out3_raw: &SymAct, _out4_raw: &SymAct, _out5: Tensor, _pad_p3: Option<&FullPadGate>, _pad_p4: Option<&FullPadGate>, _mhc_mix: &crate::model::v2::BirkhoffNeckMix, _g_scene: &Tensor) -> Result<[Tensor; 3]> => Ok([Tensor::zeros([0]), Tensor::zeros([0]), Tensor::zeros([0])]);
+        fn conv_out_f32(&mut self, name: &str, conv: &ConvBnAct, parts: &[&SymAct]) -> Result<Tensor> => { let _ = self.inspect_conv(name, conv, parts, None)?; let _ = self.cal.channel_params(name, conv.conv.config().out_channels)?; Ok(Tensor::zeros([0])) };
     }
 
     fn conv(
@@ -285,81 +268,6 @@ impl Exec for Analyzer<'_> {
         };
         let grids = self.cal.channel_params(name, rep.out_channels)?;
         Ok(SymAct { dims: [n, rep.out_channels, oh, ow], grids })
-    }
-
-    fn conv_f32(&mut self, name: &str, conv: &ConvBnAct, x: &SymAct) -> Result<Tensor> {
-        let _ = self.inspect_conv(name, conv, &[x], None)?;
-        Ok(Tensor::zeros([0]))
-    }
-
-    fn attend_and_pe(
-        &mut self,
-        a: &Attention,
-        _qkv: &Tensor,
-        b: usize,
-        h: usize,
-        w: usize,
-    ) -> Result<Tensor> {
-        // Shape-only bypass: never invokes `a.pe.forward`, so unfused training-mode BatchNorm stats stay
-        // untouched and GPU/non-F32 models do not run tensor ops during sensitivity analysis.
-        self.pending_attn_dims = Some([b, a.proj.conv.config().in_channels, h, w]);
-        Ok(Tensor::zeros([0]))
-    }
-
-    fn hyper_attend_and_scene(
-        &mut self,
-        h_ctx: &HyperContext,
-        _av: &Tensor,
-        b: usize,
-        h: usize,
-        w: usize,
-    ) -> Result<(Tensor, Tensor)> {
-        self.pending_attn_dims = Some([b, h_ctx.c_g, h, w]);
-        Ok((Tensor::zeros([0]), Tensor::zeros([0])))
-    }
-
-    fn area_attn_f32(
-        &mut self,
-        _block: &crate::model::v2::AreaAttentionBlock,
-        x: &SymAct,
-        boundary: &str,
-    ) -> Result<SymAct> {
-        self.pending_attn_dims = Some(x.dims);
-        self.quantize(boundary, &Tensor::zeros([0]))
-    }
-
-    fn aifi_f32(
-        &mut self,
-        _blocks: &[crate::model::v2::AifiBlock],
-        x: &SymAct,
-        boundary: &str,
-    ) -> Result<SymAct> {
-        self.pending_attn_dims = Some(x.dims);
-        self.quantize(boundary, &Tensor::zeros([0]))
-    }
-
-    fn fullpad_gate(&mut self, _gate: &FullPadGate, _feat: &Tensor, _g_scene: &Tensor) -> Result<Tensor> {
-        Ok(Tensor::zeros([0]))
-    }
-
-    fn finalize_v2_head_inputs(
-        &mut self,
-        _out3_raw: &SymAct,
-        _out4_raw: &SymAct,
-        _out5: Tensor,
-        _pad_p3: Option<&FullPadGate>,
-        _pad_p4: Option<&FullPadGate>,
-        _mhc_mix: &crate::model::v2::BirkhoffNeckMix,
-        _g_scene: &Tensor,
-    ) -> Result<[Tensor; 3]> {
-        Ok([Tensor::zeros([0]), Tensor::zeros([0]), Tensor::zeros([0])])
-    }
-
-    fn conv_out_f32(&mut self, name: &str, conv: &ConvBnAct, parts: &[&SymAct]) -> Result<Tensor> {
-        let cfg = conv.conv.config();
-        let _ = self.inspect_conv(name, conv, parts, None)?;
-        let _ = self.cal.channel_params(name, cfg.out_channels)?;
-        Ok(Tensor::zeros([0]))
     }
 
     fn quantize(&mut self, name: &str, x: &Tensor) -> Result<SymAct> {

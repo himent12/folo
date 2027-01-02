@@ -21,9 +21,13 @@ pub(super) struct Axis {
 }
 
 impl Axis {
-    /// `0..=1` with a tick every 0.2.
-    pub fn unit() -> Self {
-        Axis { lo: 0.0, hi: 1.0, step: 0.2, counts: false, hidden: false }
+    short_fns! {
+        pub fn unit() -> Self => Axis { lo: 0.0, hi: 1.0, step: 0.2, counts: false, hidden: false } => "`0..=1` with a tick every 0.2.";
+        pub fn share(max: f64) -> Self => if max.is_finite() && max > 0.0 { Self::to_limit(max, 1.0) } else { Self::unit() } => "From 0 to above `max`, for shares: never past 1. With nothing above 0 it is [`Axis::unit`].";
+        pub fn hidden(self) -> Self => Axis { hidden: true, ..self } => "No tick labels and no grid lines.";
+        pub fn share_of(&self, v: f64) -> f64 => (v - self.lo) / (self.hi - self.lo) => "Where `v` lies between the limits, 0 to 1.";
+        fn to_limit(max: f64, limit: f64) -> Self => { let a = Self::around(0.0, (max * 1.02).min(limit), 5); Axis { hi: a.hi.min(limit), ..a } };
+        fn exponent(&self) -> i32 => { let top = self.lo.abs().max(self.hi.abs()); if self.counts || (1e-2..1e5).contains(&top) { 0 } else { top.log10().floor() as i32 } } => "The power of ten the tick labels leave out: 0 unless every label would be tiny or huge.";
     }
 
     /// Whole numbers from `lo` to `hi`. A single value is in the middle.
@@ -49,30 +53,10 @@ impl Axis {
         Axis { lo, hi, step, counts: false, hidden: false }
     }
 
-    /// From 0 to above `max`, for shares: never past 1. With nothing above 0 it is [`Axis::unit`].
-    pub fn share(max: f64) -> Self {
-        if max.is_finite() && max > 0.0 { Self::to_limit(max, 1.0) } else { Self::unit() }
-    }
-
     /// From 0 to at least `max`, for counts.
     pub fn count(max: u64) -> Self {
         let a = Self::around(0.0, max.max(1) as f64, 5);
         Axis { step: a.step.max(1.0), hi: a.hi.max(1.0), counts: true, ..a }
-    }
-
-    /// No tick labels and no grid lines.
-    pub fn hidden(self) -> Self {
-        Axis { hidden: true, ..self }
-    }
-
-    fn to_limit(max: f64, limit: f64) -> Self {
-        let a = Self::around(0.0, (max * 1.02).min(limit), 5);
-        Axis { hi: a.hi.min(limit), ..a }
-    }
-
-    /// Where `v` lies between the limits, 0 to 1.
-    pub fn share_of(&self, v: f64) -> f64 {
-        (v - self.lo) / (self.hi - self.lo)
     }
 
     /// Tick values from low to high.
@@ -80,12 +64,6 @@ impl Axis {
         let first = (self.lo / self.step - 1e-6).ceil();
         let n = (self.hi / self.step + 1e-6).floor() - first;
         (0..=n.clamp(0.0, 50.0) as u32).map(move |i| (first + f64::from(i)) * self.step)
-    }
-
-    /// The power of ten the tick labels leave out: 0 unless every label would be tiny or huge.
-    fn exponent(&self) -> i32 {
-        let top = self.lo.abs().max(self.hi.abs());
-        if self.counts || (1e-2..1e5).contains(&top) { 0 } else { top.log10().floor() as i32 }
     }
 
     /// A tick's label, with the decimals its step needs.
@@ -121,8 +99,11 @@ pub(super) struct Plot {
 }
 
 impl Plot {
-    pub fn new(area: Rect, x: Axis, y: Axis) -> Self {
-        Plot { area, x, y, y_down: false }
+    short_fns! {
+        pub fn new(area: Rect, x: Axis, y: Axis) -> Self => Plot { area, x, y, y_down: false } => "Creates a plot over `area` with `x` and `y` axes.";
+        pub fn unlabeled(&self) -> Self => Plot { x: self.x.hidden(), y: self.y.hidden(), ..*self } => "The same plot without grid lines and tick labels.";
+        pub fn ring(&self, c: &mut Canvas, x: f64, y: f64) => { self.dot(c, x, y, 5.0, INK); self.dot(c, x, y, 3.0, SURFACE); } => "Marks the best value of a curve: a hollow ring in ink.";
+        pub fn message(&self, c: &mut Canvas, text: &str) => { let a = self.area; c.text((a.x0 + a.x1) / 2, (a.y0 + a.y1) / 2 - 4, text, NOTE.align(Align::Middle)); } => "Says why there is nothing to plot.";
     }
 
     /// Canvas position of a value.
@@ -131,11 +112,6 @@ impl Plot {
         let v = if self.y_down { v } else { 1.0 - v };
         let px = f64::from(a.x0) + self.x.share_of(x) * f64::from(a.width());
         (px as f32, (f64::from(a.y0) + v * f64::from(a.height())) as f32)
-    }
-
-    /// The same plot without grid lines and tick labels.
-    pub fn unlabeled(&self) -> Self {
-        Plot { x: self.x.hidden(), y: self.y.hidden(), ..*self }
     }
 
     /// Draws the grid, the axis lines and the tick labels.
@@ -184,24 +160,11 @@ impl Plot {
             c.disc(self.at(x, y), radius, color);
         }
     }
-
-    /// Marks the best value of a curve: a hollow ring in ink.
-    pub fn ring(&self, c: &mut Canvas, x: f64, y: f64) {
-        self.dot(c, x, y, 5.0, INK);
-        self.dot(c, x, y, 3.0, SURFACE);
-    }
-
-    /// Says why there is nothing to plot.
-    pub fn message(&self, c: &mut Canvas, text: &str) {
-        let a = self.area;
-        c.text((a.x0 + a.x1) / 2, (a.y0 + a.y1) / 2 - 4, text, NOTE.align(Align::Middle));
-    }
 }
 
-fn power_note(c: &mut Canvas, x: i32, y: i32, exponent: i32, align: Align) {
-    if exponent != 0 {
-        c.text(x, y, &format!("x 1e{exponent}"), TICK.align(align));
-    }
+short_fns! {
+    fn power_note(c: &mut Canvas, x: i32, y: i32, exponent: i32, align: Align) => if exponent != 0 { c.text(x, y, &format!("x 1e{exponent}"), TICK.align(align)); };
+    pub(super) fn counted(n: u64, one: &str, many: &str) -> String => format!("{} {}", grouped(n), if n == 1 { one } else { many }) => "`1 box`, `2 boxes`.";
 }
 
 /// A title in bold with a note after it or, when `right` is given, ending there.
@@ -251,9 +214,4 @@ pub(super) fn grouped(n: u64) -> String {
         out.push(d);
     }
     out
-}
-
-/// `1 box`, `2 boxes`.
-pub(super) fn counted(n: u64, one: &str, many: &str) -> String {
-    format!("{} {}", grouped(n), if n == 1 { one } else { many })
 }

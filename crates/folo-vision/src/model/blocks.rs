@@ -78,15 +78,57 @@ fn hidden(c: usize, e: f64) -> usize {
     (c as f64 * e) as usize
 }
 
-/// docs/MODEL.md §2.2: `Bottleneck(c1→c2, k=(3,3), e, shortcut=true)`. Residual when `c1 == c2`.
-/// Tensor names: `cv1.*`, `cv2.*`.
-pub struct Bottleneck {
-    /// `Conv(c1→h, 3, 1)`.
-    pub cv1: ConvBnAct,
-    /// `Conv(h→c2, 3, 1)`.
-    pub cv2: ConvBnAct,
-    /// Whether the input is added to the output.
-    pub residual: bool,
+crate::pub_structs! {
+    /// docs/MODEL.md §2.2: `Bottleneck(c1→c2, k=(3,3), e, shortcut=true)`. Residual when `c1 == c2`.
+    /// Tensor names: `cv1.*`, `cv2.*`.
+    pub struct Bottleneck {
+        pub cv1: ConvBnAct => "`Conv(c1→h, 3, 1)`.",
+        pub cv2: ConvBnAct => "`Conv(h→c2, 3, 1)`.",
+        pub residual: bool => "Whether the input is added to the output.",
+    }
+    /// docs/MODEL.md §2.3: `C3k(c1→c2, n=2, e=0.5)`. Tensor names: `cv1.*`, `cv2.*`, `cv3.*`, `block{j}.*`.
+    pub struct C3k {
+        pub cv1: ConvBnAct => "`Conv(c1→h, 1, 1)`, the bottleneck path.",
+        pub cv2: ConvBnAct => "`Conv(c1→h, 1, 1)`, the bypass.",
+        pub cv3: ConvBnAct => "`Conv(2h→c2, 1, 1)`.",
+        pub blocks: ModuleList<Bottleneck> => "`n` bottlenecks `h→h`, `e = 1.0`.",
+    }
+    /// docs/MODEL.md §2.4: `C3k2(c1→c2, n, c3k, e)`. Tensor names: `cv1.*`, `cv2.*`, `block{i}.*`.
+    pub struct C3k2 {
+        pub cv1: ConvBnAct => "`Conv(c1→2c, 1, 1)`, split into `[c, c]`.",
+        pub cv2: ConvBnAct => "`Conv((2+n)·c → c2, 1, 1)`.",
+        pub blocks: ModuleList<C3k2Block> => "The `n` inner blocks, applied in a chain to the second half of `cv1`.",
+        c: usize,
+    }
+    /// docs/MODEL.md §2.5: `SPPF(c1→c2, k=5)`, three chained `k × k` max pools (stride 1, padding `k / 2`).
+    /// Tensor names: `cv1.*`, `cv2.*`.
+    pub struct Sppf {
+        pub cv1: ConvBnAct => "`Conv(c1→c1/2, 1, 1)` with SiLU.",
+        pub cv2: ConvBnAct => "`Conv(4·(c1/2)→c2, 1, 1)`.",
+        pub k: usize => "Pool window.",
+    }
+    /// docs/MODEL.md §2.6: multi-head self-attention over the `H·W` positions. Tensor names: `qkv.*`, `proj.*`, `pe.*`.
+    pub struct Attention {
+        pub qkv: ConvBnAct => "`Conv(C → C + 2·kd·heads, 1, 1, act=none)`.",
+        pub proj: ConvBnAct => "`Conv(C→C, 1, 1, act=none)`.",
+        pub pe: ConvBnAct => "Positional encoding, depthwise `Conv(C→C, 3, 1, g=C, act=none)` on `v`.",
+        pub heads: usize => "Number of heads.",
+        pub key_dim: usize => "Query / key width per head, `hd / 2`.",
+        pub head_dim: usize => "Value width per head, `C / heads`.",
+    }
+    /// docs/MODEL.md §2.7: `PSABlock(c)`, attention then a feed-forward, both residual. Tensor names: `attn.*`, `ffn1.*`, `ffn2.*`.
+    pub struct PsaBlock {
+        pub attn: Attention => "`Attention(c, heads = max(c / 64, 1))`.",
+        pub ffn1: ConvBnAct => "`Conv(c→2c, 1, 1)` with SiLU.",
+        pub ffn2: ConvBnAct => "`Conv(2c→c, 1, 1, act=none)`.",
+    }
+    /// docs/MODEL.md §2.7: `C2PSA(c1→c1, n)`. Tensor names: `cv1.*`, `cv2.*`, `block{i}.*`.
+    pub struct C2Psa {
+        pub cv1: ConvBnAct => "`Conv(c1→2c, 1, 1)`, split into `[c, c]` with `c = c1 / 2`.",
+        pub cv2: ConvBnAct => "`Conv(2c→c1, 1, 1)`.",
+        pub blocks: ModuleList<PsaBlock> => "`n` PSA blocks applied in sequence to the second half.",
+        c: usize,
+    }
 }
 
 impl Bottleneck {
@@ -111,18 +153,6 @@ impl Forward for Bottleneck {
         let y = self.cv2.forward(&self.cv1.forward(x)?)?;
         Ok(if self.residual { y.add_into_unique(x)? } else { y })
     }
-}
-
-/// docs/MODEL.md §2.3: `C3k(c1→c2, n=2, e=0.5)`. Tensor names: `cv1.*`, `cv2.*`, `cv3.*`, `block{j}.*`.
-pub struct C3k {
-    /// `Conv(c1→h, 1, 1)`, the bottleneck path.
-    pub cv1: ConvBnAct,
-    /// `Conv(c1→h, 1, 1)`, the bypass.
-    pub cv2: ConvBnAct,
-    /// `Conv(2h→c2, 1, 1)`.
-    pub cv3: ConvBnAct,
-    /// `n` bottlenecks `h→h`, `e = 1.0`.
-    pub blocks: ModuleList<Bottleneck>,
 }
 
 impl C3k {
@@ -152,12 +182,12 @@ impl Forward for C3k {
     }
 }
 
-/// An inner block of a [`C3k2`]: a [`C3k`] when `c3k`, else a [`Bottleneck`] (`e = 0.5`).
-pub enum C3k2Block {
-    /// `Bottleneck(c→c, k=(3,3), e=0.5)`.
-    Bottleneck(Bottleneck),
-    /// `C3k(c→c, n=2, e=0.5)`.
-    C3k(C3k),
+crate::pub_enums! {
+    /// An inner block of a [`C3k2`]: a [`C3k`] when `c3k`, else a [`Bottleneck`] (`e = 0.5`).
+    pub enum C3k2Block {
+        Bottleneck(Bottleneck) => "`Bottleneck(c→c, k=(3,3), e=0.5)`.",
+        C3k(C3k) => "`C3k(c→c, n=2, e=0.5)`.",
+    }
 }
 
 macro_rules! match_c3k2 {
@@ -185,17 +215,6 @@ impl Fuse for C3k2Block {
     fn fuse_(&mut self) -> Result<()> {
         match_c3k2!(self, |b| b.fuse_())
     }
-}
-
-/// docs/MODEL.md §2.4: `C3k2(c1→c2, n, c3k, e)`. Tensor names: `cv1.*`, `cv2.*`, `block{i}.*`.
-pub struct C3k2 {
-    /// `Conv(c1→2c, 1, 1)`, split into `[c, c]`.
-    pub cv1: ConvBnAct,
-    /// `Conv((2+n)·c → c2, 1, 1)`.
-    pub cv2: ConvBnAct,
-    /// The `n` inner blocks, applied in a chain to the second half of `cv1`.
-    pub blocks: ModuleList<C3k2Block>,
-    c: usize,
 }
 
 /// First projection of a top-down neck stage. V2 also has a P2 detail tap.
@@ -231,9 +250,10 @@ pub(super) fn project_neck(
 }
 
 impl C3k2 {
-    /// `C3k2(c1→c2, n, c3k, e)`.
-    pub fn new(c1: usize, c2: usize, n: usize, c3k: bool, e: f64, init: &mut Init) -> Self {
-        Self::build(c1, c2, n, c3k, e, &mut init.layers())
+    crate::short_fns! {
+        pub fn new(c1: usize, c2: usize, n: usize, c3k: bool, e: f64, init: &mut Init) -> Self => Self::build(c1, c2, n, c3k, e, &mut init.layers()) => "`C3k2(c1→c2, n, c3k, e)`.";
+        pub fn forward_cat(&self, xs: &[&Tensor]) -> Result<Tensor> => self.finish(self.cv1.forward_cat(xs)?) => "`forward(&Tensor::cat(xs, 1))` without writing the concatenation when the convs run fused ([`ConvBnAct::forward_cat`]).";
+        pub(super) fn forward_upcat(&self, low: &Tensor, skip: &Tensor) -> Result<Tensor> => self.finish(project_neck(&self.cv1, low, skip, None)?) => "Apply the entry projection before expanding the coarse spatial grid, when eligible.";
     }
 
     pub(super) fn build(c1: usize, c2: usize, n: usize, c3k: bool, e: f64, init: &mut LayerInit) -> Self {
@@ -250,17 +270,6 @@ impl C3k2 {
             })
             .collect();
         C3k2 { cv1, cv2, blocks: ModuleList::with_prefix("block", blocks), c }
-    }
-
-    /// `forward(&Tensor::cat(xs, 1))` without writing the concatenation when the convs run fused
-    /// ([`ConvBnAct::forward_cat`]).
-    pub fn forward_cat(&self, xs: &[&Tensor]) -> Result<Tensor> {
-        self.finish(self.cv1.forward_cat(xs)?)
-    }
-
-    /// Apply the entry projection before expanding the coarse spatial grid, when eligible.
-    pub(super) fn forward_upcat(&self, low: &Tensor, skip: &Tensor) -> Result<Tensor> {
-        self.finish(project_neck(&self.cv1, low, skip, None)?)
     }
 
     fn finish(&self, y: Tensor) -> Result<Tensor> {
@@ -290,26 +299,10 @@ impl Forward for C3k2 {
     }
 }
 
-/// docs/MODEL.md §2.5: `SPPF(c1→c2, k=5)`, three chained `k × k` max pools (stride 1, padding `k / 2`).
-/// Tensor names: `cv1.*`, `cv2.*`.
-pub struct Sppf {
-    /// `Conv(c1→c1/2, 1, 1)` with SiLU.
-    pub cv1: ConvBnAct,
-    /// `Conv(4·(c1/2)→c2, 1, 1)`.
-    pub cv2: ConvBnAct,
-    /// Pool window.
-    pub k: usize,
-}
-
 impl Sppf {
-    /// `SPPF(c1→c2, k)`.
-    pub fn new(c1: usize, c2: usize, k: usize, init: &mut Init) -> Self {
-        Self::build(c1, c2, k, &mut init.layers())
-    }
-
-    pub(super) fn build(c1: usize, c2: usize, k: usize, init: &mut LayerInit) -> Self {
-        let h = c1 / 2;
-        Sppf { cv1: init.conv(c1, h, 1, 1), cv2: init.conv(4 * h, c2, 1, 1), k }
+    crate::short_fns! {
+        pub fn new(c1: usize, c2: usize, k: usize, init: &mut Init) -> Self => Self::build(c1, c2, k, &mut init.layers()) => "`SPPF(c1→c2, k)`.";
+        pub(super) fn build(c1: usize, c2: usize, k: usize, init: &mut LayerInit) -> Self => { let h = c1 / 2; Sppf { cv1: init.conv(c1, h, 1, 1), cv2: init.conv(4 * h, c2, 1, 1), k } } => "Builds an `SPPF` block from `LayerInit`.";
     }
 }
 
@@ -491,23 +484,6 @@ fn sppf_max_pool_f32(y0: &Tensor, k: usize) -> Result<[Tensor; 3]> {
         Tensor::from_vec(y2, [b, c, h, w])?,
         Tensor::from_vec(y3, [b, c, h, w])?,
     ])
-}
-
-/// docs/MODEL.md §2.6: multi-head self-attention over the `H·W` positions. Tensor names: `qkv.*`, `proj.*`,
-/// `pe.*`.
-pub struct Attention {
-    /// `Conv(C → C + 2·kd·heads, 1, 1, act=none)`.
-    pub qkv: ConvBnAct,
-    /// `Conv(C→C, 1, 1, act=none)`.
-    pub proj: ConvBnAct,
-    /// Positional encoding, depthwise `Conv(C→C, 3, 1, g=C, act=none)` on `v`.
-    pub pe: ConvBnAct,
-    /// Number of heads.
-    pub heads: usize,
-    /// Query / key width per head, `hd / 2`.
-    pub key_dim: usize,
-    /// Value width per head, `C / heads`.
-    pub head_dim: usize,
 }
 
 impl Attention {
@@ -784,17 +760,6 @@ impl Forward for Attention {
     }
 }
 
-/// docs/MODEL.md §2.7: `PSABlock(c)`, attention then a feed-forward, both residual. Tensor names: `attn.*`,
-/// `ffn1.*`, `ffn2.*`.
-pub struct PsaBlock {
-    /// `Attention(c, heads = max(c / 64, 1))`.
-    pub attn: Attention,
-    /// `Conv(c→2c, 1, 1)` with SiLU.
-    pub ffn1: ConvBnAct,
-    /// `Conv(2c→c, 1, 1, act=none)`.
-    pub ffn2: ConvBnAct,
-}
-
 impl PsaBlock {
     /// `PSABlock(c)`.
     pub fn new(c: usize, init: &mut Init) -> Result<Self> {
@@ -849,21 +814,10 @@ impl Forward for PsaBlock {
     }
 }
 
-/// docs/MODEL.md §2.7: `C2PSA(c1→c1, n)`. Tensor names: `cv1.*`, `cv2.*`, `block{i}.*`.
-pub struct C2Psa {
-    /// `Conv(c1→2c, 1, 1)`, split into `[c, c]` with `c = c1 / 2`.
-    pub cv1: ConvBnAct,
-    /// `Conv(2c→c1, 1, 1)`.
-    pub cv2: ConvBnAct,
-    /// `n` PSA blocks applied in sequence to the second half.
-    pub blocks: ModuleList<PsaBlock>,
-    c: usize,
-}
-
 impl C2Psa {
-    /// `C2PSA(c1→c1, n)`.
-    pub fn new(c1: usize, n: usize, init: &mut Init) -> Result<Self> {
-        Self::build(c1, n, &mut init.layers())
+    crate::short_fns! {
+        pub fn new(c1: usize, n: usize, init: &mut Init) -> Result<Self> => Self::build(c1, n, &mut init.layers()) => "`C2PSA(c1→c1, n)`.";
+        pub fn heads(&self) -> usize => self.blocks.items().first().map_or(0, |b| b.attn.heads) => "Heads of each attention block, `max(c1 / 2 / 64, 1)`.";
     }
 
     pub(super) fn build(c1: usize, n: usize, init: &mut LayerInit) -> Result<Self> {
@@ -872,11 +826,6 @@ impl C2Psa {
         let cv2 = init.conv(2 * c, c1, 1, 1);
         let blocks = (0..n).map(|_| PsaBlock::build(c, init)).collect::<Result<Vec<_>>>()?;
         Ok(C2Psa { cv1, cv2, blocks: ModuleList::with_prefix("block", blocks), c })
-    }
-
-    /// Heads of each attention block, `max(c1 / 2 / 64, 1)`.
-    pub fn heads(&self) -> usize {
-        self.blocks.items().first().map_or(0, |b| b.attn.heads)
     }
 }
 

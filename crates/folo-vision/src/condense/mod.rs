@@ -32,99 +32,51 @@ pub const CONDENSE_META_KEY: &str = "folo.condense";
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// Composable, zero-teacher structural condensation and conversion options.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CondenseOptions {
-    /// Prune outer `SparseQueryRefiner` decoder layers (`0..=current`), preserving `layer0..layer{N-1}`,
-    /// multi-scale projections, `out_norm`, and zero-init residual delta heads (FOLO v2 only).
-    pub sparse_layers: Option<usize>,
-    /// Override `SparseQueryRefiner` top-K candidate proposals (`0` strips `SparseQueryRefiner` completely;
-    /// `16..=current` reduces runtime top-K proposals without modifying weights; FOLO v2 only).
-    pub sparse_k: Option<usize>,
-    /// Reduce `LoopedFdrHead` refinement iterations (`0..=current`; `0` strips `LoopedFdrHead` and its
-    /// `fdr_cls_ctx`/`fdr_edge_sample` metadata cleanly, `1..=current` preserves shared FDR weights and
-    /// trims `step{N}..step{L-1}`; FOLO v2 only).
-    pub fdr_loops: Option<usize>,
-    /// Drop the auxiliary `o2o` (`PeakSuppress` / dual-head) branch and switch `folo.config.head` to `"o2m"`.
-    pub drop_o2o: bool,
-    /// Fold `Conv+BN` (and FOLO v2 `WsQARepConv3x3`) training branches into compact fused inference weights.
-    pub fuse_bn: bool,
-    /// Convert floating-point weights to `DType::F16` or `DType::F32` (`None` preserves the source dtype).
-    pub dtype: Option<DType>,
+pub_structs! {
+    /// Composable, zero-teacher structural condensation and conversion options.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct CondenseOptions {
+        pub sparse_layers: Option<usize> => "Prune outer `SparseQueryRefiner` decoder layers (`0..=current`), preserving `layer0..layer{N-1}`, multi-scale projections, `out_norm`, and zero-init residual delta heads (FOLO v2 only).",
+        pub sparse_k: Option<usize> => "Override `SparseQueryRefiner` top-K candidate proposals (`0` strips `SparseQueryRefiner` completely; `16..=current` reduces runtime top-K proposals without modifying weights; FOLO v2 only).",
+        pub fdr_loops: Option<usize> => "Reduce `LoopedFdrHead` refinement iterations (`0..=current`; `0` strips `LoopedFdrHead` and its `fdr_cls_ctx`/`fdr_edge_sample` metadata cleanly, `1..=current` preserves shared FDR weights and trims `step{N}..step{L-1}`; FOLO v2 only).",
+        pub drop_o2o: bool => "Drop the auxiliary `o2o` (`PeakSuppress` / dual-head) branch and switch `folo.config.head` to `\"o2m\"`.",
+        pub fuse_bn: bool => "Fold `Conv+BN` (and FOLO v2 `WsQARepConv3x3`) training branches into compact fused inference weights.",
+        pub dtype: Option<DType> => "Convert floating-point weights to `DType::F16` or `DType::F32` (`None` preserves the source dtype).",
+    }
+
+    /// Exact parameter, byte, operation, and metadata summary produced by structural condensation.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct CondenseReport {
+        pub arch: String => "Model architecture identifier (`folo.arch`, e.g. `\"folo2-n\"`).",
+        pub before_params: usize => "Learnable parameter count before condensation.",
+        pub after_params: usize => "Learnable parameter count after condensation.",
+        pub before_bytes: u64 => "Source `.folo` container size in bytes.",
+        pub after_bytes: u64 => "Condensed `.folo` container size in bytes.",
+        pub fused: bool => "Whether the condensed output stores fused `Conv+BN` / `WsQARepConv3x3` inference weights.",
+        pub dtype: String => "Output floating-point dtype (`\"f32\"` or `\"f16\"`).",
+        pub operations: Vec<String> => "Ordered list of applied condensation and conversion operations.",
+        pub stripped_tables: Vec<String> => "Embedded calibration table metadata keys stripped from the condensed output.",
+    }
 }
 
 impl CondenseOptions {
-    /// Returns `true` when no condensation or conversion operation has been requested.
-    pub fn is_empty(&self) -> bool {
-        self.sparse_layers.is_none()
-            && self.sparse_k.is_none()
-            && self.fdr_loops.is_none()
-            && !self.drop_o2o
-            && !self.fuse_bn
-            && self.dtype.is_none()
+    short_fns! {
+        pub fn is_empty(&self) -> bool => self.sparse_layers.is_none() && self.sparse_k.is_none() && self.fdr_loops.is_none() && !self.drop_o2o && !self.fuse_bn && self.dtype.is_none() => "Returns `true` when no condensation or conversion operation has been requested.";
+        fn has_v2_only_options(&self) -> bool => self.sparse_layers.is_some() || self.sparse_k.is_some() || self.fdr_loops.is_some();
     }
 
     /// Validate option ranges and mutual consistency independently of any input model file.
     pub fn validate(&self) -> Result<()> {
-        config_error_if!(
-            self.is_empty(),
-            "at least one condensation option (sparse_k, sparse_layers, fdr_loops, drop_o2o, fuse_bn, or dtype) must be requested"
+        config_checks!(
+            self.is_empty() => "at least one condensation option (sparse_k, sparse_layers, fdr_loops, drop_o2o, fuse_bn, or dtype) must be requested";
+            self.dtype.is_some_and(|dt| !matches!(dt, DType::F32 | DType::F16)) => "condense dtype must be f32 or f16, got {}", self.dtype.unwrap();
+            self.sparse_k.is_some_and(|k| k != 0 && !(SPARSE_REFINE_MIN_K..=SPARSE_REFINE_MAX_K).contains(&k)) => "sparse_k must be 0 or in {SPARSE_REFINE_MIN_K}..={SPARSE_REFINE_MAX_K}, got {}", self.sparse_k.unwrap();
+            self.sparse_layers.is_some_and(|l| l > SPARSE_REFINE_MAX_LAYERS) => "sparse_layers must be in 0..={SPARSE_REFINE_MAX_LAYERS}, got {}", self.sparse_layers.unwrap();
+            self.sparse_k == Some(0) && self.sparse_layers.is_some_and(|l| l > 0) => "cannot combine sparse_k = 0 (removing SparseQueryRefiner) with sparse_layers > 0";
+            self.fdr_loops.is_some_and(|loops| loops > MAX_FDR_LOOPS) => "fdr_loops must be in 0..={MAX_FDR_LOOPS}, got {}", self.fdr_loops.unwrap();
         );
-        if let Some(dt) = self.dtype {
-            config_error_if!(
-                !matches!(dt, DType::F32 | DType::F16),
-                "condense dtype must be f32 or f16, got {dt}"
-            );
-        }
-        if let Some(k) = self.sparse_k {
-            config_error_if!(
-                k != 0 && !(SPARSE_REFINE_MIN_K..=SPARSE_REFINE_MAX_K).contains(&k),
-                "sparse_k must be 0 or in {SPARSE_REFINE_MIN_K}..={SPARSE_REFINE_MAX_K}, got {k}"
-            );
-        }
-        if let Some(l) = self.sparse_layers {
-            config_error_if!(
-                l > SPARSE_REFINE_MAX_LAYERS,
-                "sparse_layers must be in 0..={SPARSE_REFINE_MAX_LAYERS}, got {l}"
-            );
-        }
-        if self.sparse_k == Some(0) && self.sparse_layers.is_some_and(|l| l > 0) {
-            return Err(Error::Config(
-                "cannot combine sparse_k = 0 (removing SparseQueryRefiner) with sparse_layers > 0".into(),
-            ));
-        }
-        if let Some(loops) = self.fdr_loops {
-            config_error_if!(loops > MAX_FDR_LOOPS, "fdr_loops must be in 0..={MAX_FDR_LOOPS}, got {loops}");
-        }
         Ok(())
     }
-
-    fn has_v2_only_options(&self) -> bool {
-        self.sparse_layers.is_some() || self.sparse_k.is_some() || self.fdr_loops.is_some()
-    }
-}
-
-/// Exact parameter, byte, operation, and metadata summary produced by structural condensation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CondenseReport {
-    /// Model architecture identifier (`folo.arch`, e.g. `"folo2-n"`).
-    pub arch: String,
-    /// Learnable parameter count before condensation.
-    pub before_params: usize,
-    /// Learnable parameter count after condensation.
-    pub after_params: usize,
-    /// Source `.folo` container size in bytes.
-    pub before_bytes: u64,
-    /// Condensed `.folo` container size in bytes.
-    pub after_bytes: u64,
-    /// Whether the condensed output stores fused `Conv+BN` / `WsQARepConv3x3` inference weights.
-    pub fused: bool,
-    /// Output floating-point dtype (`"f32"` or `"f16"`).
-    pub dtype: String,
-    /// Ordered list of applied condensation and conversion operations.
-    pub operations: Vec<String>,
-    /// Embedded calibration table metadata keys stripped from the condensed output.
-    pub stripped_tables: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -169,29 +121,11 @@ impl DropSpec {
     }
 }
 
-fn parse_ascii_uint(s: &str) -> Option<usize> {
-    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<usize>().ok()).flatten()
-}
-
-fn parse_indexed_prefix(rest: &str, prefix: &str) -> Option<usize> {
-    let tail = rest.strip_prefix(prefix)?;
-    let (digits, _) = tail.split_once('.')?;
-    parse_ascii_uint(digits)
-}
-
-fn is_buffer_name(name: &str) -> bool {
-    name.ends_with(".running_mean")
-        || name.ends_with(".running_var")
-        || name.ends_with(".num_batches_tracked")
-}
-
-fn count_file_params(file: &ModelFile) -> usize {
-    file.names(Namespace::Model)
-        .into_iter()
-        .filter(|name| !is_buffer_name(name))
-        .filter_map(|name| file.info(name))
-        .map(|info| info.numel())
-        .sum()
+short_fns! {
+    fn parse_ascii_uint(s: &str) -> Option<usize> => (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<usize>().ok()).flatten();
+    fn parse_indexed_prefix(rest: &str, prefix: &str) -> Option<usize> => parse_ascii_uint(rest.strip_prefix(prefix)?.split_once('.')?.0);
+    fn is_buffer_name(name: &str) -> bool => name.ends_with(".running_mean") || name.ends_with(".running_var") || name.ends_with(".num_batches_tracked");
+    fn count_file_params(file: &ModelFile) -> usize => file.names(Namespace::Model).into_iter().filter(|n| !is_buffer_name(n)).filter_map(|n| file.info(n)).map(|i| i.numel()).sum();
 }
 
 struct CondensePlan {
@@ -204,24 +138,13 @@ struct CondensePlan {
 
 fn plan_condense(file: &ModelFile, opts: &CondenseOptions) -> Result<CondensePlan> {
     opts.validate()?;
-    config_error_if!(
-        file.is_packed(),
-        "cannot condense LUT-packed weights (`folo.packing`); condense requires unpacked floating-point checkpoints or weights"
-    );
     let src_meta = file.metadata();
     let src_cfg = &src_meta.config;
-
-    if !src_cfg.is_v2() && opts.has_v2_only_options() {
-        return Err(Error::Config(format!(
-            "cannot apply FOLO v2 condensation options (sparse_k, sparse_layers, fdr_loops) to v1 model `{}`",
-            src_meta.arch
-        )));
-    }
-    if opts.fuse_bn && src_meta.fused {
-        return Err(Error::Config(
-            "cannot apply fuse_bn: input weights are already fused (`folo.fused = true`)".into(),
-        ));
-    }
+    config_checks!(
+        file.is_packed() => "cannot condense LUT-packed weights (`folo.packing`); condense requires unpacked floating-point checkpoints or weights";
+        !src_cfg.is_v2() && opts.has_v2_only_options() => "cannot apply FOLO v2 condensation options (sparse_k, sparse_layers, fdr_loops) to v1 model `{}`", src_meta.arch;
+        opts.fuse_bn && src_meta.fused => "cannot apply fuse_bn: input weights are already fused (`folo.fused = true`)";
+    );
 
     let mut target_cfg = src_cfg.clone();
     let mut operations = Vec::new();
@@ -240,14 +163,9 @@ fn plan_condense(file: &ModelFile, opts: &CondenseOptions) -> Result<CondensePla
         (src_cfg.sparse_refine_k.unwrap_or(0) as usize, src_cfg.sparse_refine_layers.unwrap_or(0) as usize);
 
     if let Some(k) = opts.sparse_k {
-        config_error_if!(
-            src_k == 0,
-            "cannot apply sparse_k = {k}: model `{}` has no SparseQueryRefiner (`sparse_refine_k = 0`)",
-            src_meta.arch
-        );
-        config_error_if!(
-            k > src_k,
-            "cannot increase sparse_k from {src_k} to {k} (must be 0 or in {SPARSE_REFINE_MIN_K}..={src_k})"
+        config_checks!(
+            src_k == 0 => "cannot apply sparse_k = {k}: model `{}` has no SparseQueryRefiner (`sparse_refine_k = 0`)", src_meta.arch;
+            k > src_k => "cannot increase sparse_k from {src_k} to {k} (must be 0 or in {SPARSE_REFINE_MIN_K}..={src_k})";
         );
         if k == 0 {
             (target_cfg.sparse_refine_k, target_cfg.sparse_refine_layers, target_cfg.sparse_refine_iter) =
@@ -260,14 +178,9 @@ fn plan_condense(file: &ModelFile, opts: &CondenseOptions) -> Result<CondensePla
     }
 
     if let Some(l) = opts.sparse_layers {
-        config_error_if!(
-            src_k == 0,
-            "cannot apply sparse_layers = {l}: model `{}` has no SparseQueryRefiner (`sparse_refine_k = 0`)",
-            src_meta.arch
-        );
-        config_error_if!(
-            l > src_layers,
-            "cannot increase sparse_layers from {src_layers} to {l} (must be in 0..={src_layers})"
+        config_checks!(
+            src_k == 0 => "cannot apply sparse_layers = {l}: model `{}` has no SparseQueryRefiner (`sparse_refine_k = 0`)", src_meta.arch;
+            l > src_layers => "cannot increase sparse_layers from {src_layers} to {l} (must be in 0..={src_layers})";
         );
         if !drops.drop_all_sparse {
             target_cfg.sparse_refine_layers = (l > 0).then_some(l as u32);
@@ -287,14 +200,9 @@ fn plan_condense(file: &ModelFile, opts: &CondenseOptions) -> Result<CondensePla
 
     let src_fdr = src_cfg.fdr_loops.unwrap_or(0) as usize;
     if let Some(loops) = opts.fdr_loops {
-        config_error_if!(
-            src_fdr == 0,
-            "cannot apply fdr_loops = {loops}: model `{}` has no LoopedFdrHead (`fdr_loops = 0`)",
-            src_meta.arch
-        );
-        config_error_if!(
-            loops > src_fdr,
-            "cannot increase fdr_loops from {src_fdr} to {loops} (must be in 0..={src_fdr})"
+        config_checks!(
+            src_fdr == 0 => "cannot apply fdr_loops = {loops}: model `{}` has no LoopedFdrHead (`fdr_loops = 0`)", src_meta.arch;
+            loops > src_fdr => "cannot increase fdr_loops from {src_fdr} to {loops} (must be in 0..={src_fdr})";
         );
         if loops == 0 {
             (target_cfg.fdr_loops, target_cfg.fdr_cls_ctx, target_cfg.fdr_edge_sample) = (None, None, None);
@@ -552,8 +460,10 @@ fn write_bytes_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
 /// Refuses to overwrite `src` (including canonical path aliases).
 pub fn condense_file(src: &Path, dst: &Path, opts: &CondenseOptions) -> Result<CondenseReport> {
     opts.validate()?;
-    config_error_if!(dst.as_os_str().is_empty() || dst.is_dir(), "destination must be a file path");
-    config_error_if!(paths_alias(src, dst), "destination path must differ from the source weights path");
+    config_checks!(
+        dst.as_os_str().is_empty() || dst.is_dir() => "destination must be a file path";
+        paths_alias(src, dst) => "destination path must differ from the source weights path";
+    );
 
     let file = ModelFile::open(src)?;
     let (bytes, report) = condense_model_file(&file, opts)?;

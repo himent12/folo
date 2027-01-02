@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use folo_core::Tensor;
-use folo_data::Image;
+use folo_core::{Tensor, no_grad};
 use folo_data::dataset::task::{
     TaskBatch, TaskDataset, TaskLabel, TaskLoaderConfig, Unreadable, epoch_batches,
 };
+use folo_data::{Image, Letterbox};
 use folo_nn::Module;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -14,17 +14,17 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::loss::LossItems;
 use crate::model::{Detector, HeadMode};
-use crate::task_head::{BatchLoss, DetectLoss, Recipe, Stepper, host_f32};
+use crate::predict::InputSize;
+use crate::task_head::{BatchLoss, DetectLoss, Recipe, Stepper, host_f32, network_input};
 
-/// Loss terms after their gains, not multiplied by the batch size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-pub struct TaskLossItems {
-    /// The detection terms.
-    pub detect: LossItems,
-    /// The detector's own extra terms: the loss of a v2 IoU head, and GO-LSD when `LossConfig::golsd_weight` is set.
-    pub aux: f32,
-    /// The task's own two terms with their names.
-    pub task: [(&'static str, f32); 2],
+pub_structs! {
+    /// Loss terms after their gains, not multiplied by the batch size.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+    pub struct TaskLossItems {
+        pub detect: LossItems => "The detection terms.",
+        pub aux: f32 => "The detector's own extra terms: the loss of a v2 IoU head, and GO-LSD when `LossConfig::golsd_weight` is set.",
+        pub task: [(&'static str, f32); 2] => "The task's own two terms with their names.",
+    }
 }
 
 impl TaskLossItems {
@@ -44,17 +44,14 @@ impl TaskLossItems {
     }
 }
 
-/// The loss of one batch.
-#[derive(Clone, Debug)]
-pub struct TaskLoss {
-    /// Batch size times the sum of the terms, as a rank-0 tensor to call `backward` on.
-    pub total: Tensor,
-    /// The value of `total`. Not finite when a network output is not.
-    pub total_value: f32,
-    /// The terms.
-    pub items: TaskLossItems,
-    /// Anchors assigned to objects.
-    pub num_fg: usize,
+pub_structs! {
+    /// The loss of one batch.
+    #[derive(Clone, Debug)]
+    pub struct TaskLoss {
+        pub total: Tensor => "Batch size times the sum of the terms, as a rank-0 tensor to call `backward` on.",
+        pub total_value: f32 => "The value of `total`. Not finite when a network output is not.",
+        pub items: TaskLossItems => "The terms.", pub num_fg: usize => "Anchors assigned to objects.",
+    }
 }
 
 /// A detector with an extra head that [`TaskTrainer`] can train.
@@ -82,99 +79,50 @@ pub trait TaskModel: Module + Sized {
     -> Result<Self::Report>;
 }
 
-/// Training settings. The defaults are YOLO's recipe for SGD. The detection trainer has other defaults for the
-/// optimizer and the warmup.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TaskTrainConfig {
-    /// Passes over the training split.
-    pub epochs: usize,
-    /// Images per batch.
-    pub batch: usize,
-    /// Images per optimizer step: gradients of `max(round(nbs / batch), 1)` batches are summed.
-    pub nbs: usize,
-    /// Square input size, a multiple of the largest stride.
-    pub imgsz: u32,
-    /// `true` for AdamW, `false` for SGD with Nesterov momentum.
-    pub adamw: bool,
-    /// Learning rate after warmup.
-    pub lr0: f64,
-    /// Last learning rate as a fraction of `lr0`. The decay is linear.
-    pub lrf: f64,
-    /// SGD momentum, or AdamW's β1.
-    pub momentum: f64,
-    /// Weight decay of the weights that are not norms or biases.
-    pub weight_decay: f64,
-    /// Length of the warmup in epochs.
-    pub warmup_epochs: f64,
-    /// Learning rate of the biases at the start of the warmup.
-    pub warmup_bias_lr: f64,
-    /// Momentum at the start of the warmup.
-    pub warmup_momentum: f64,
-    /// Largest norm of all gradients together. 0 turns clipping off.
-    pub clip_grad_norm: f64,
-    /// Probability of mirroring an image, when its labels can be mirrored.
-    pub flip_lr: f32,
-    /// Averages the weights and uses the average for validation and for the result. As in the detection trainer, the
-    /// average of a model with trained weights spans about a quarter of the run. That of a fresh model starts close to
-    /// the current weights and grows to the last 10,000 steps, because early weights would hold a short run back.
-    pub ema: bool,
-    /// Seed of the shuffle and the mirroring.
-    pub seed: u64,
-}
-
-impl Default for TaskTrainConfig {
-    fn default() -> Self {
-        TaskTrainConfig {
-            epochs: 100,
-            batch: 16,
-            nbs: 64,
-            imgsz: 640,
-            adamw: false,
-            lr0: 0.01,
-            lrf: 0.01,
-            momentum: 0.937,
-            weight_decay: 5e-4,
-            warmup_epochs: 3.0,
-            warmup_bias_lr: 0.1,
-            warmup_momentum: 0.8,
-            clip_grad_norm: 10.0,
-            flip_lr: 0.5,
-            ema: true,
-            seed: 0,
-        }
+pub_structs! {
+    /// Training settings. The defaults are YOLO's recipe for SGD. The detection trainer has other defaults for the
+    /// optimizer and the warmup.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct TaskTrainConfig {
+        pub epochs: usize => "Passes over the training split.", pub batch: usize => "Images per batch.",
+        pub nbs: usize => "Images per optimizer step: gradients of `max(round(nbs / batch), 1)` batches are summed.",
+        pub imgsz: u32 => "Square input size, a multiple of the largest stride.",
+        pub adamw: bool => "`true` for AdamW, `false` for SGD with Nesterov momentum.",
+        pub lr0: f64 => "Learning rate after warmup.", pub lrf: f64 => "Last learning rate as a fraction of `lr0`. The decay is linear.",
+        pub momentum: f64 => "SGD momentum, or AdamW's β1.", pub weight_decay: f64 => "Weight decay of the weights that are not norms or biases.",
+        pub warmup_epochs: f64 => "Length of the warmup in epochs.", pub warmup_bias_lr: f64 => "Learning rate of the biases at the start of the warmup.",
+        pub warmup_momentum: f64 => "Momentum at the start of the warmup.", pub clip_grad_norm: f64 => "Largest norm of all gradients together. 0 turns clipping off.",
+        pub flip_lr: f32 => "Probability of mirroring an image, when its labels can be mirrored.",
+        pub ema: bool => "Averages the weights and uses the average for validation and for the result. As in the detection trainer, the average of a model with trained weights spans about a quarter of the run. That of a fresh model starts close to the current weights and grows to the last 10,000 steps, because early weights would hold a short run back.",
+        pub seed: u64 => "Seed of the shuffle and the mirroring.",
     }
 }
+
+impl_default!(TaskTrainConfig {
+    epochs: 100,
+    batch: 16,
+    nbs: 64,
+    imgsz: 640,
+    adamw: false,
+    lr0: 0.01,
+    lrf: 0.01,
+    momentum: 0.937,
+    weight_decay: 5e-4,
+    warmup_epochs: 3.0,
+    warmup_bias_lr: 0.1,
+    warmup_momentum: 0.8,
+    clip_grad_norm: 10.0,
+    flip_lr: 0.5,
+    ema: true,
+    seed: 0,
+});
 
 impl TaskTrainConfig {
-    /// Checks the settings for a model with this largest stride.
-    pub(crate) fn check(&self, stride: u32) -> Result<()> {
-        check_train_grid(self.epochs, self.batch, self.nbs, self.imgsz, stride)?;
-        config_error_if!(
-            self.clip_grad_norm.is_nan() || self.clip_grad_norm < 0.0,
-            "clip_grad_norm must be 0 or more, got {}",
-            self.clip_grad_norm
-        );
-        Ok(())
-    }
-
-    /// Loader settings for one shuffled training epoch.
-    pub(crate) fn loader(&self) -> TaskLoaderConfig {
-        TaskLoaderConfig {
-            batch_size: self.batch,
-            imgsz: self.imgsz,
-            seed: self.seed,
-            shuffle: true,
-            flip_lr: self.flip_lr,
-        }
-    }
-
-    /// The optimizer and schedule for `num_images` images per epoch. With `mean`, a step follows the mean gradient of
-    /// its images. Without, it follows their sum, which grows with the number of images, and so does the weight decay
-    /// that competes with it.
-    pub(crate) fn recipe(&self, num_images: usize, mean: bool) -> Result<Recipe> {
-        config_error_if!(num_images == 0, "the training split has no images");
-        Ok(train_config_recipe!(self, num_images, mean))
+    short_fns! {
+        pub(crate) fn check(&self, stride: u32) -> Result<()> => { check_train_grid(self.epochs, self.batch, self.nbs, self.imgsz, stride)?; config_error_if!(self.clip_grad_norm.is_nan() || self.clip_grad_norm < 0.0, "clip_grad_norm must be 0 or more, got {}", self.clip_grad_norm); Ok(()) } => "Checks the settings for a model with this largest stride.";
+        pub(crate) fn loader(&self) -> TaskLoaderConfig => TaskLoaderConfig { batch_size: self.batch, imgsz: self.imgsz, seed: self.seed, shuffle: true, flip_lr: self.flip_lr } => "Loader settings for one shuffled training epoch.";
+        pub(crate) fn recipe(&self, num_images: usize, mean: bool) -> Result<Recipe> => { config_error_if!(num_images == 0, "the training split has no images"); Ok(train_config_recipe!(self, num_images, mean)) } => "The optimizer and schedule for `num_images` images per epoch. With `mean`, a step follows the mean gradient of its images. Without, it follows their sum, which grows with the number of images, and so does the weight decay that competes with it.";
     }
 }
 
@@ -186,10 +134,9 @@ pub(crate) fn check_train_grid(
     imgsz: u32,
     stride: u32,
 ) -> Result<()> {
-    config_error_if!(epochs == 0 || batch == 0 || nbs == 0, "epochs, batch and nbs must be positive");
-    config_error_if!(
-        imgsz == 0 || !imgsz.is_multiple_of(stride),
-        "imgsz {imgsz} must be a positive multiple of {stride}"
+    config_checks!(
+        epochs == 0 || batch == 0 || nbs == 0 => "epochs, batch and nbs must be positive";
+        imgsz == 0 || !imgsz.is_multiple_of(stride) => "imgsz {imgsz} must be a positive multiple of {stride}";
     );
     Ok(())
 }
@@ -227,15 +174,14 @@ macro_rules! train_config_recipe {
 }
 pub(crate) use train_config_recipe;
 
-/// Means over one epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub struct EpochLoss {
-    /// The epoch, from 0.
-    pub epoch: usize,
-    /// Each loss term, averaged over the images.
-    pub items: TaskLossItems,
-    /// Learning rate of the weights in the last step.
-    pub lr: f64,
+pub_structs! {
+    /// Means over one epoch.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+    pub struct EpochLoss {
+        pub epoch: usize => "The epoch, from 0.",
+        pub items: TaskLossItems => "Each loss term, averaged over the images.",
+        pub lr: f64 => "Learning rate of the weights in the last step.",
+    }
 }
 
 /// Trains a segmentation or pose model. It runs in `F32` on the model's device.
@@ -293,20 +239,12 @@ macro_rules! stepper_accessors {
 }
 pub(crate) use stepper_accessors;
 
-/// Checks that a training split has the exact image count the trainer was initialized for.
-pub(crate) fn check_train_len(have: usize, want: usize) -> Result<()> {
-    if have != want {
-        return Err(Error::Dataset(format!("the trainer was made for {want} images, not {have}")));
-    }
-    Ok(())
-}
-
-/// Checks that an optional validation split uses the same class names as the training split.
-pub(crate) fn check_val_classes(train: &[String], val: Option<&[String]>) -> Result<()> {
-    if val.is_some_and(|v| v != train) {
-        return Err(Error::Dataset("the training and validation splits have different class names".into()));
-    }
-    Ok(())
+short_fns! {
+    pub(crate) fn check_train_len(have: usize, want: usize) -> Result<()> => if have != want { Err(Error::Dataset(format!("the trainer was made for {want} images, not {have}"))) } else { Ok(()) } => "Checks that a training split has the exact image count the trainer was initialized for.";
+    pub(crate) fn check_val_classes(train: &[String], val: Option<&[String]>) -> Result<()> => if val.is_some_and(|v| v != train) { Err(Error::Dataset("the training and validation splits have different class names".into())) } else { Ok(()) } => "Checks that an optional validation split uses the same class names as the training split.";
+    pub(crate) fn check_dataset_classes(empty: bool, have: usize, want: usize) -> Result<()> => if empty { Err(Error::Dataset("the dataset has no images".into())) } else if have != want { Err(Error::Dataset(format!("the dataset has {have} classes, the model {want}"))) } else { Ok(()) } => "Checks that a dataset is non-empty and matches `want` classes.";
+    pub(crate) fn check_dataset<M: TaskModel>(model: &M, data: &dyn TaskDataset<M::Label>) -> Result<()> => { model.check_layout(data.layout())?; check_dataset_classes(data.is_empty(), data.class_names().len(), model.detector().num_classes()) } => "Checks that a dataset has images, and the classes and labels of a model.";
+    pub(crate) fn check_detector(det: &Detector) -> Result<()> => if det.has_o2o() || det.head_mode() == HeadMode::O2o { Err(Error::Unsupported("segmentation and pose heads need a detector without a one-to-one branch (head = \"o2m\")".into())) } else { Ok(()) } => "Refuses detectors whose predictions the extra heads cannot follow.";
 }
 
 impl<M: TaskModel> TaskTrainer<M> {
@@ -381,17 +319,19 @@ impl<M: TaskModel> TaskTrainer<M> {
     }
 }
 
-/// Checks that a dataset has images, and the classes and labels of a model.
-pub(crate) fn check_dataset<M: TaskModel>(model: &M, data: &dyn TaskDataset<M::Label>) -> Result<()> {
-    model.check_layout(data.layout())?;
-    if data.is_empty() {
-        return Err(Error::Dataset("the dataset has no images".into()));
+/// Prepares `images` under `no_grad` for `detector` and invokes `run(input, letterboxes)`, returning empty on empty input.
+pub(crate) fn predict_batch<T>(
+    images: &[Image],
+    size: InputSize,
+    detector: &Detector,
+    run: impl FnOnce(Tensor, Vec<Letterbox>) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    if images.is_empty() {
+        return Ok(Vec::new());
     }
-    let (have, want) = (data.class_names().len(), model.detector().num_classes());
-    if have != want {
-        return Err(Error::Dataset(format!("the dataset has {have} classes, the model {want}")));
-    }
-    Ok(())
+    let _g = no_grad();
+    let (input, letterboxes) = network_input(images, size, detector)?;
+    run(input, letterboxes)
 }
 
 /// Decodes `len` samples batch by batch, in order. Leaves out those that cannot be read and returns them, but fails
@@ -467,14 +407,4 @@ pub(crate) fn join_loss(
         items.aux += value / scale;
     }
     Ok(TaskLoss { total, total_value, items, num_fg })
-}
-
-/// Refuses detectors whose predictions the extra heads cannot follow.
-pub(crate) fn check_detector(det: &Detector) -> Result<()> {
-    if det.has_o2o() || det.head_mode() == HeadMode::O2o {
-        return Err(Error::Unsupported(
-            "segmentation and pose heads need a detector without a one-to-one branch (head = \"o2m\")".into(),
-        ));
-    }
-    Ok(())
 }

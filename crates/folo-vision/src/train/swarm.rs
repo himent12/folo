@@ -19,19 +19,29 @@ const LOCAL_WINDOWS: usize = 128;
 /// Maximum f32 elements in one network block (8 MiB).
 pub const BLOCK_ELEMENTS: usize = 2 << 20;
 
-/// Identity of one reduction. A batch of zero denotes the epoch boundary.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Block {
-    /// One-based epoch.
-    pub epoch: u32,
-    /// Number of local batches completed, or zero for the end-of-epoch reduction.
-    pub batch: usize,
-    /// Zero-based part in this reduction.
-    pub part: usize,
-    /// Fingerprint of the names and shapes, to catch incompatible peers.
-    pub layout: u64,
-    /// Original number of training images, before sharding.
-    pub images: usize,
+pub_structs! {
+    /// Identity of one reduction. A batch of zero denotes the epoch boundary.
+    #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Block {
+        pub epoch: u32 => "One-based epoch.",
+        pub batch: usize => "Number of local batches completed, or zero for the end-of-epoch reduction.",
+        pub part: usize => "Zero-based part in this reduction.",
+        pub layout: u64 => "Fingerprint of the names and shapes, to catch incompatible peers.",
+        pub images: usize => "Original number of training images, before sharding.",
+    }
+
+    /// The non-tensor state shared by the leader after validation. An uneven last batch
+    /// or a mixed-precision overflow can give workers different local update counts.
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+    pub struct Boundary {
+        pub epoch: u32 => "One-based epoch.",
+        pub early_stop: bool => "Whether the leader ended training, because of patience or, with `time_limit`, of the time.",
+        @skip("std::ops::Not::not") pub time_limit: bool => "Whether the time limit ended training.",
+        pub step: u64 => "Optimizer, schedule and EMA update count.",
+        pub param_steps: BTreeMap<String, u64> => "AdamW per-parameter step overrides.",
+        pub scaler: Option<String> => "Loss scaler contract for mixed precision.",
+        pub nonfinite_streak: usize => "Number of consecutive non-finite training batches.",
+    }
 }
 
 impl Block {
@@ -44,27 +54,6 @@ impl Block {
             shard_len(self.images, rank, size) as f64 / self.images as f64
         }
     }
-}
-
-/// The non-tensor state shared by the leader after validation. An uneven last batch
-/// or a mixed-precision overflow can give workers different local update counts.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Boundary {
-    /// One-based epoch.
-    pub epoch: u32,
-    /// Whether the leader ended training, because of patience or, with `time_limit`, of the time.
-    pub early_stop: bool,
-    /// Whether the time limit ended training.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub time_limit: bool,
-    /// Optimizer, schedule and EMA update count.
-    pub step: u64,
-    /// AdamW per-parameter step overrides.
-    pub param_steps: BTreeMap<String, u64>,
-    /// Loss scaler contract for mixed precision.
-    pub scaler: Option<String>,
-    /// Number of consecutive non-finite training batches.
-    pub nonfinite_streak: usize,
 }
 
 /// The synchronous operations a transport implements. On cancellation return promptly
@@ -108,17 +97,11 @@ impl Swarm {
         Ok(Self { rank, size, exchange })
     }
 
-    /// This worker's zero-based rank.
-    pub fn rank(&self) -> usize {
-        self.rank
-    }
-    /// Number of workers, including the leader.
-    pub fn size(&self) -> usize {
-        self.size
-    }
-    pub(super) fn images(&self, n: usize) -> usize {
-        shard_len(n, self.rank, self.size)
-    }
+    short_fns!(
+        pub fn rank(&self) -> usize => self.rank => "This worker's zero-based rank.";
+        pub fn size(&self) -> usize => self.size => "Number of workers, including the leader.";
+        pub(super) fn images(&self, n: usize) -> usize => shard_len(n, self.rank, self.size) => "Number of sharded images assigned to this worker.";
+    );
 
     pub(super) fn aborted_error(&self) -> Option<Error> {
         self.exchange.is_aborted().then(|| {

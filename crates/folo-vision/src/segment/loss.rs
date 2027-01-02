@@ -13,21 +13,24 @@ use crate::task_head::{dot_f32, host_f32};
 /// Added to both sides of the Dice fraction, so that an empty overlap still has a gradient.
 const DICE_SMOOTH: f32 = 1.0;
 
-/// Gains of the two mask terms.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MaskLossConfig {
-    /// Gain of the pixel-wise binary cross-entropy. The default is YOLO's, which uses the box gain.
-    pub bce_gain: f32,
-    /// Gain of the soft Dice term.
-    pub dice_gain: f32,
-}
+pub_structs! {
+    /// Gains of the two mask terms.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct MaskLossConfig {
+        pub bce_gain: f32 => "Gain of the pixel-wise binary cross-entropy. The default is YOLO's, which uses the box gain.",
+        pub dice_gain: f32 => "Gain of the soft Dice term.",
+    }
 
-impl Default for MaskLossConfig {
-    fn default() -> Self {
-        MaskLossConfig { bce_gain: 7.5, dice_gain: 1.0 }
+    /// The mask terms after their gains.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+    pub struct MaskLossItems {
+        pub bce: f32 => "Binary cross-entropy.",
+        pub dice: f32 => "`1 - Dice`.",
     }
 }
+
+impl_default!(MaskLossConfig { bce_gain: 7.5, dice_gain: 1.0 });
 
 /// One predicted mask to compare with one object's mask.
 #[derive(Clone, Copy, Debug)]
@@ -41,20 +44,8 @@ pub struct MaskTarget<'a> {
     pub mask: &'a BitMask,
 }
 
-/// The mask terms after their gains.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-pub struct MaskLossItems {
-    /// Binary cross-entropy.
-    pub bce: f32,
-    /// `1 - Dice`.
-    pub dice: f32,
-}
-
 impl MaskLossItems {
-    /// The sum of both terms.
-    pub fn total(&self) -> f32 {
-        self.bce + self.dice
-    }
+    short_fns!(pub fn total(&self) -> f32 => self.bce + self.dice => "The sum of both terms.";);
 }
 
 /// The pixels a box touches in a `width x height` grid, at least one: `[x0, y0, x1, y1]`, ends excluded.

@@ -44,27 +44,36 @@ const DN_DFL_LOGIT_FLOOR: f32 = -12.0;
 const DN_CLS_POS_PRIOR: f32 = 1.0;
 const DN_CLS_BG_PRIOR: f32 = -2.0;
 
-/// Hyperparameters for Contrastive Denoising Training (CDN) inside [`SparseQueryRefiner`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CdnConfig {
-    /// Number of paired (positive + hard-negative) denoising groups per image (`1..=10`, default `5`).
-    pub num_groups: usize,
-    /// Relative box jitter scale `λ_box` (`> 0`, default `0.5`).
-    pub box_noise_scale: f32,
-    /// Class-label flip probability for positive DN queries (`0..=1`, default `0.25`).
-    /// Flips the residual classification prior (`dn_cls_base`, added before `delta_cls`); no-op when `num_classes == 1`.
-    pub cls_noise_prob: f32,
-}
+pub_structs! {
+    /// Hyperparameters for Contrastive Denoising Training (CDN) inside [`SparseQueryRefiner`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct CdnConfig {
+        pub num_groups: usize => "Number of paired (positive + hard-negative) denoising groups per image (`1..=10`, default `5`).",
+        pub box_noise_scale: f32 => "Relative box jitter scale `λ_box` (`> 0`, default `0.5`).",
+        pub cls_noise_prob: f32 => "Class-label flip probability for positive DN queries (`0..=1`, default `0.25`). Flips the residual classification prior (`dn_cls_base`, added before `delta_cls`); no-op when `num_classes == 1`.",
+    }
 
-impl Default for CdnConfig {
-    fn default() -> Self {
-        Self {
-            num_groups: DEFAULT_SPARSE_CDN_GROUPS,
-            box_noise_scale: DEFAULT_CDN_BOX_NOISE_SCALE,
-            cls_noise_prob: DEFAULT_CDN_CLS_NOISE_PROB,
-        }
+    /// Training-only auxiliary supervision outputs emitted alongside refined head logits.
+    #[derive(Clone, Default)]
+    pub struct SparseTrainOutputs {
+        pub aux_layers: Vec<(Tensor, Tensor, Option<Tensor>)> => "Intermediate `SparseRefineLayer` dense predictions `(box_l, cls_l, iou_l)` for `l = 1..L-1` in `F32` (empty when `sparse_aux_gain == 0` or `sparse_refine_layers < 2`).",
+        pub cdn_loss: Option<Tensor> => "Batch-scaled scalar `F32` Contrastive Denoising loss (`B * sparse_cdn_gain * mean_l(L_dn^l)`).",
+    }
+
+    /// Combined result of [`SparseQueryRefiner::refine_with_train`].
+    pub struct SparseRefineOutput {
+        pub box_raw: Tensor => "Refined final box DFL logits `[B, 4·reg_max, A]`.",
+        pub cls_raw: Tensor => "Refined final class logits `[B, nc, A]`.",
+        pub iou_raw: Option<Tensor> => "Optional refined final IoU quality logits `[B, 1, A]`.",
+        pub train: SparseTrainOutputs => "Training-only intermediate-layer outputs and optional CDN loss.",
     }
 }
+
+impl_default!(CdnConfig {
+    num_groups: DEFAULT_SPARSE_CDN_GROUPS,
+    box_noise_scale: DEFAULT_CDN_BOX_NOISE_SCALE,
+    cls_noise_prob: DEFAULT_CDN_CLS_NOISE_PROB,
+});
 
 impl CdnConfig {
     /// Construct a [`CdnConfig`] with `num_groups` and default noise scales.
@@ -95,28 +104,6 @@ pub struct SparseTrainContext<'a> {
     pub want_aux_layers: bool,
     /// Optional Contrastive Denoising Training inputs.
     pub cdn: Option<SparseCdnInput<'a>>,
-}
-
-/// Training-only auxiliary supervision outputs emitted alongside refined head logits.
-#[derive(Clone, Default)]
-pub struct SparseTrainOutputs {
-    /// Intermediate `SparseRefineLayer` dense predictions `(box_l, cls_l, iou_l)` for `l = 1..L-1`
-    /// in `F32` (empty when `sparse_aux_gain == 0` or `sparse_refine_layers < 2`).
-    pub aux_layers: Vec<(Tensor, Tensor, Option<Tensor>)>,
-    /// Batch-scaled scalar `F32` Contrastive Denoising loss (`B * sparse_cdn_gain * mean_l(L_dn^l)`).
-    pub cdn_loss: Option<Tensor>,
-}
-
-/// Combined result of [`SparseQueryRefiner::refine_with_train`].
-pub struct SparseRefineOutput {
-    /// Refined final box DFL logits `[B, 4·reg_max, A]`.
-    pub box_raw: Tensor,
-    /// Refined final class logits `[B, nc, A]`.
-    pub cls_raw: Tensor,
-    /// Optional refined final IoU quality logits `[B, 1, A]`.
-    pub iou_raw: Option<Tensor>,
-    /// Training-only intermediate-layer outputs and optional CDN loss.
-    pub train: SparseTrainOutputs,
 }
 
 /// Deterministically derive a per-batch CDN RNG seed from `(base_seed, epoch, batch_idx, rank)`

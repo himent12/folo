@@ -25,19 +25,42 @@ const DEFAULT_IMGSZ: u32 = 224;
 /// Largest total stride of the backbone: input sides must be multiples of it.
 const STRIDE: usize = 32;
 
-/// Shape and regularisation of the classification head.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ClassifyHeadConfig {
-    /// Channels of the image embedding that the linear layer reads.
-    pub embed: usize,
-    /// Share of the embedding dropped in training, in `[0, 1)`.
-    pub dropout: f32,
+pub_structs! {
+    /// Shape and regularisation of the classification head.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct ClassifyHeadConfig {
+        pub embed: usize => "Channels of the image embedding that the linear layer reads.",
+        pub dropout: f32 => "Share of the embedding dropped in training, in `[0, 1)`.",
+    }
+    /// `Conv1×1 → global average pool → dropout → linear`. Tensor names: `conv.*`, `linear.*`.
+    pub struct ClassifyHead {
+        pub conv: ConvBnAct => "`Conv(c5 → embed, 1×1)`.",
+        pub linear: Linear => "`embed → nc`.",
+    }
+    /// An image classifier (`folo-<scale>-classify` or `folo2-<scale>-classify`).
+    ///
+    /// Its tensors are `backbone.*`, named and shaped as in the detector of the same config, and `head.*`. A new model is
+    /// in training mode; call [`Module::eval`] or [`FoloClassifier::fuse`] before predicting. (An opened file is ready.)
+    pub struct FoloClassifier {
+        config: ModelConfig,
+        head_config: ClassifyHeadConfig,
+        classes: Arc<[String]>,
+        imgsz: u32,
+        mode: Mode,
+        fused: bool,
+        dropout_rng: Mutex<Rng>,
+        pub backbone: ClassifierBackbone => "The feature extractor.",
+        pub head: ClassifyHead => "The pooled linear head.",
+    }
 }
+impl_default!(ClassifyHeadConfig { embed: 1280, dropout: 0.0 });
 
-impl Default for ClassifyHeadConfig {
-    fn default() -> Self {
-        ClassifyHeadConfig { embed: 1280, dropout: 0.0 }
+pub_enums! {
+    /// The feature extractor of a [`FoloClassifier`].
+    pub enum ClassifierBackbone {
+        V1(Box<Backbone>) => "The backbone of `folo-n..x`.",
+        V2(Box<V2Backbone>) => "The backbone of `folo2-n..x`.",
     }
 }
 
@@ -53,15 +76,12 @@ impl ClassifyHeadConfig {
     }
 }
 
-/// The feature extractor of a [`FoloClassifier`].
-pub enum ClassifierBackbone {
-    /// The backbone of `folo-n..x`.
-    V1(Box<Backbone>),
-    /// The backbone of `folo2-n..x`.
-    V2(Box<V2Backbone>),
-}
-
 impl ClassifierBackbone {
+    crate::short_fns! {
+        fn first_weight(&self) -> &Tensor => match self { Self::V1(b) => &b.stem.conv.weight, Self::V2(b) => b.first_weight() };
+        fn as_module(&self) -> &dyn Module => match self { Self::V1(b) => &**b, Self::V2(b) => &**b };
+    }
+
     /// The stride-32 features of images `[B, 3, H, W]`.
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
@@ -89,50 +109,9 @@ impl ClassifierBackbone {
             },
         }
     }
-
-    fn first_weight(&self) -> &Tensor {
-        match self {
-            Self::V1(b) => &b.stem.conv.weight,
-            Self::V2(b) => b.first_weight(),
-        }
-    }
-
-    fn as_module(&self) -> &dyn Module {
-        match self {
-            Self::V1(b) => &**b,
-            Self::V2(b) => &**b,
-        }
-    }
-}
-
-/// `Conv1×1 → global average pool → dropout → linear`. Tensor names: `conv.*`, `linear.*`.
-pub struct ClassifyHead {
-    /// `Conv(c5 → embed, 1×1)`.
-    pub conv: ConvBnAct,
-    /// `embed → nc`.
-    pub linear: Linear,
 }
 
 impl_module_children!(ClassifyHead => conv, linear);
-
-/// An image classifier (`folo-<scale>-classify` or `folo2-<scale>-classify`).
-///
-/// Its tensors are `backbone.*`, named and shaped as in the detector of the same config, and `head.*`. A new model is
-/// in training mode; call [`Module::eval`] or [`FoloClassifier::fuse`] before predicting. (An opened file is ready.)
-pub struct FoloClassifier {
-    config: ModelConfig,
-    head_config: ClassifyHeadConfig,
-    classes: Arc<[String]>,
-    imgsz: u32,
-    mode: Mode,
-    fused: bool,
-    /// Draws the dropout masks. Seeded, so a run can be repeated.
-    dropout_rng: Mutex<Rng>,
-    /// The feature extractor.
-    pub backbone: ClassifierBackbone,
-    /// The pooled linear head.
-    pub head: ClassifyHead,
-}
 
 impl FoloClassifier {
     /// Builds a classifier on the backbone of `config`, with `config.num_classes` classes, initialised from seed 0.
@@ -185,14 +164,17 @@ impl FoloClassifier {
         Ok(twin)
     }
 
-    /// The config this model was built from.
-    pub fn config(&self) -> &ModelConfig {
-        &self.config
-    }
-
-    /// The settings of the head.
-    pub fn head_config(&self) -> ClassifyHeadConfig {
-        self.head_config
+    crate::short_fns! {
+        pub fn config(&self) -> &ModelConfig => &self.config => "The config this model was built from.";
+        pub fn head_config(&self) -> ClassifyHeadConfig => self.head_config => "The settings of the head.";
+        pub fn seed_dropout(&mut self, seed: u64) => { self.dropout_rng = Mutex::new(Rng::seed(seed)); } => "Restarts the stream of dropout masks from `seed`.";
+        pub fn arch(&self) -> String => FORMAT.arch(&self.config) => "`\"folo-n-classify\"`, `\"folo2-s-classify\"`, …";
+        pub fn num_classes(&self) -> usize => self.config.num_classes => "Number of classes.";
+        pub fn classes(&self) -> &[String] => &self.classes => "Class names, by id.";
+        pub fn imgsz(&self) -> u32 => self.imgsz => "The image size stored in the file: the size to run the model at.";
+        pub fn set_imgsz(&mut self, imgsz: u32) => { self.imgsz = imgsz; } => "Sets [`FoloClassifier::imgsz`].";
+        pub fn device(&self) -> Device => self.backbone.first_weight().device() => "Where the weights are.";
+        pub fn is_fused(&self) -> bool => self.fused => "Whether the BatchNorms are folded into the convolutions.";
     }
 
     /// Changes the share of the embedding dropped in training.
@@ -203,51 +185,11 @@ impl FoloClassifier {
         Ok(())
     }
 
-    /// Restarts the stream of dropout masks from `seed`.
-    pub fn seed_dropout(&mut self, seed: u64) {
-        self.dropout_rng = Mutex::new(Rng::seed(seed));
-    }
-
-    /// `"folo-n-classify"`, `"folo2-s-classify"`, …
-    pub fn arch(&self) -> String {
-        FORMAT.arch(&self.config)
-    }
-
-    /// Number of classes.
-    pub fn num_classes(&self) -> usize {
-        self.config.num_classes
-    }
-
-    /// Class names, by id.
-    pub fn classes(&self) -> &[String] {
-        &self.classes
-    }
-
     /// Sets the class names, one per class.
     pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()> {
         check_classes(&classes, self.num_classes())?;
         self.classes = classes.into();
         Ok(())
-    }
-
-    /// The image size stored in the file: the size to run the model at.
-    pub fn imgsz(&self) -> u32 {
-        self.imgsz
-    }
-
-    /// Sets [`FoloClassifier::imgsz`].
-    pub fn set_imgsz(&mut self, imgsz: u32) {
-        self.imgsz = imgsz;
-    }
-
-    /// Where the weights are.
-    pub fn device(&self) -> Device {
-        self.backbone.first_weight().device()
-    }
-
-    /// Whether the BatchNorms are folded into the convolutions.
-    pub fn is_fused(&self) -> bool {
-        self.fused
     }
 
     /// Folds every BatchNorm into its convolution, in place, and switches to evaluation mode.

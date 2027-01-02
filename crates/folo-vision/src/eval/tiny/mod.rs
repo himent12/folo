@@ -30,23 +30,15 @@ pub const DEFAULT_SIZE_EDGES_PX: [f32; 3] = [4.0, 8.0, 16.0];
 /// Canonical names of the four scale buckets partitioned by [`DEFAULT_SIZE_EDGES_PX`].
 pub const SIZE_BUCKET_NAMES: [&str; 4] = ["tiny", "very_small", "small", "normal"];
 
-/// Compact summary statistics of a finite `f32` sample distribution.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct DistSummary {
-    /// Number of finite samples included in the distribution.
-    pub count: u64,
-    /// Minimum value (`0.0` when `count == 0`).
-    pub min: f32,
-    /// Arithmetic mean (`0.0` when `count == 0`).
-    pub mean: f32,
-    /// 50th percentile / median (`0.0` when `count == 0`).
-    pub p50: f32,
-    /// 90th percentile (`0.0` when `count == 0`).
-    pub p90: f32,
-    /// 99th percentile (`0.0` when `count == 0`).
-    pub p99: f32,
-    /// Maximum value (`0.0` when `count == 0`).
-    pub max: f32,
+pub_structs! {
+    /// Compact summary statistics of a finite `f32` sample distribution.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct DistSummary {
+        pub count: u64 => "Number of finite samples included in the distribution.",
+        pub min: f32 => "Minimum value (`0.0` when `count == 0`).", pub mean: f32 => "Arithmetic mean (`0.0` when `count == 0`).",
+        pub p50: f32 => "50th percentile / median (`0.0` when `count == 0`).", pub p90: f32 => "90th percentile (`0.0` when `count == 0`).",
+        pub p99: f32 => "99th percentile (`0.0` when `count == 0`).", pub max: f32 => "Maximum value (`0.0` when `count == 0`).",
+    }
 }
 
 impl DistSummary {
@@ -81,32 +73,13 @@ impl DistSummary {
     }
 }
 
-/// Validate size-bucket edges are strictly increasing positive finite values.
-pub(crate) fn validate_size_edges(e: [f32; 3]) -> Result<(), String> {
-    if !e.iter().all(|v| v.is_finite() && *v > 0.0) || !(e[0] < e[1] && e[1] < e[2]) {
-        return Err(format!("size_edges_px must be strictly increasing positive finite values, got {e:?}"));
-    }
-    Ok(())
-}
-
-/// Normalize size-bucket edges into strictly positive, non-decreasing finite boundaries.
-#[inline]
-pub(crate) fn normalize_size_edges(edges: [f32; 3]) -> [f32; 3] {
-    if validate_size_edges(edges).is_ok() { edges } else { DEFAULT_SIZE_EDGES_PX }
-}
-
-/// Map a GT box to its scale bucket `0..4` using `sqrt(area)`.
-#[inline]
-pub(crate) fn size_bucket_index(b: &Xyxy, edges: [f32; 3]) -> usize {
-    let side = if b.is_finite() { b.area().max(0.0).sqrt() } else { 0.0 };
-    edges.iter().position(|&e| side < e).unwrap_or(3)
-}
-
-#[inline]
-fn valid_box_center(b: &Xyxy) -> Option<(f64, f64)> {
-    (b.is_finite() && (b.x2 as f64 - b.x1 as f64) > 0.0 && (b.y2 as f64 - b.y1 as f64) > 0.0)
-        .then_some((0.5 * (b.x1 as f64 + b.x2 as f64), 0.5 * (b.y1 as f64 + b.y2 as f64)))
-}
+crate::short_fns!(
+    pub(crate) fn validate_size_edges(e: [f32; 3]) -> Result<(), String> => if !e.iter().all(|v| v.is_finite() && *v > 0.0) || !(e[0] < e[1] && e[1] < e[2]) { Err(format!("size_edges_px must be strictly increasing positive finite values, got {e:?}")) } else { Ok(()) } => "Validate size-bucket edges are strictly increasing positive finite values.";
+    #[inline] pub(crate) fn normalize_size_edges(edges: [f32; 3]) -> [f32; 3] => if validate_size_edges(edges).is_ok() { edges } else { DEFAULT_SIZE_EDGES_PX } => "Normalize size-bucket edges into strictly positive, non-decreasing finite boundaries.";
+    #[inline] pub(crate) fn size_bucket_index(b: &Xyxy, edges: [f32; 3]) -> usize => edges.iter().position(|&e| (if b.is_finite() { b.area().max(0.0).sqrt() } else { 0.0 }) < e).unwrap_or(3) => "Map a GT box to its scale bucket `0..4` using `sqrt(area)`.";
+    #[inline] fn valid_box_center(b: &Xyxy) -> Option<(f64, f64)> => (b.is_finite() && (b.x2 as f64 - b.x1 as f64) > 0.0 && (b.y2 as f64 - b.y1 as f64) > 0.0).then_some((0.5 * (b.x1 as f64 + b.x2 as f64), 0.5 * (b.y1 as f64 + b.y2 as f64)));
+    #[inline] fn ratio(num: f64, den: u64) -> f32 => if den > 0 { (num / den as f64) as f32 } else { 0.0 };
+);
 
 /// Exact `f64` Normalized Wasserstein Distance similarity in `[0, 1]` between two `xyxy` boxes modeled
 /// as 2-D Gaussians with scale constant `c > 0`.
@@ -132,46 +105,96 @@ pub fn nwd_f64(a: &Xyxy, b: &Xyxy, c: f64) -> f64 {
     (-w2 / c).exp().clamp(0.0, 1.0)
 }
 
-/// Settings for [`TinyEvaluator`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TinyEvalConfig {
-    /// Operating confidence threshold (`score >= conf_thresh`) for center hits/FP and bucket recalls (default `0.25`).
-    pub conf_thresh: f32,
-    /// Maximum Euclidean center distance (evaluation pixels) for a 1-to-1 center hit (default `8.0`).
-    pub center_radius_px: f32,
-    /// NWD Gaussian scale constant `C > 0` in evaluation pixels (default `12.8`).
-    pub nwd_scale_c: f32,
-    /// Per-image, per-class prediction cap matching [`crate::metrics::EvalConfig::max_dets_per_class`] (default `Some(100)`).
-    pub max_dets_per_class: Option<usize>,
-    /// Three ascending GT `sqrt(w * h)` pixel thresholds splitting objects into `tiny`, `very_small`,
-    /// `small`, and `normal` (default `[4.0, 8.0, 16.0]`).
-    pub size_edges_px: [f32; 3],
-}
-
-impl Default for TinyEvalConfig {
-    fn default() -> Self {
-        Self {
-            conf_thresh: 0.25,
-            center_radius_px: 8.0,
-            nwd_scale_c: 12.8,
-            max_dets_per_class: Some(100),
-            size_edges_px: DEFAULT_SIZE_EDGES_PX,
-        }
+pub_structs! {
+    /// Settings for [`TinyEvaluator`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct TinyEvalConfig {
+        pub conf_thresh: f32 => "Operating confidence threshold (`score >= conf_thresh`) for center hits/FP and bucket recalls (default `0.25`).",
+        pub center_radius_px: f32 => "Maximum Euclidean center distance (evaluation pixels) for a 1-to-1 center hit (default `8.0`).",
+        pub nwd_scale_c: f32 => "NWD Gaussian scale constant `C > 0` in evaluation pixels (default `12.8`).",
+        pub max_dets_per_class: Option<usize> => "Per-image, per-class prediction cap matching [`crate::metrics::EvalConfig::max_dets_per_class`] (default `Some(100)`).",
+        pub size_edges_px: [f32; 3] => "Three ascending GT `sqrt(w * h)` pixel thresholds splitting objects into `tiny`, `very_small`, `small`, and `normal` (default `[4.0, 8.0, 16.0]`).",
+    }
+    /// Recall and localization-error breakdown for one GT object-size bucket (`sqrt(w * h)`).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct SizeBucketReport {
+        pub name: String => "Bucket label (`\"tiny\"`, `\"very_small\"`, `\"small\"`, or `\"normal\"`).",
+        pub min_px: f32 => "Inclusive lower bound on `sqrt(w * h)` in evaluation pixels (`0.0` for `\"tiny\"`).",
+        @opt pub max_px: Option<f32> => "Exclusive upper bound on `sqrt(w * h)` in evaluation pixels (`None` for `\"normal\"`).",
+        pub truths: u64 => "Ground-truth boxes in this scale bucket.", pub iou50_hits: u64 => "Ground truths matched at `IoU >= 0.50` and `score >= conf_thresh`.",
+        pub nwd50_hits: u64 => "Ground truths matched at `NWD >= 0.50` and `score >= conf_thresh`.",
+        pub center_hits: u64 => "Ground truths matched within `center_radius_px` at `score >= conf_thresh`.",
+        pub iou50_recall: f32 => "Recall at `IoU >= 0.50` (`0.0` when `truths == 0`).", pub nwd50_recall: f32 => "Recall at `NWD >= 0.50` (`0.0` when `truths == 0`).",
+        pub center_recall: f32 => "Center-distance recall at `conf_thresh` (`0.0` when `truths == 0`).",
+        pub mean_center_error_px: f32 => "Mean Euclidean center error (px) over `center_hits` (`0.0` when `center_hits == 0`).",
+    }
+    /// Tiny-object evaluation breakdown for a single class.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct TinyClassReport {
+        pub class: u32 => "Class index.", pub truths: u64 => "Total ground-truth instances of this class.",
+        pub preds: u64 => "Total predictions of this class that entered evaluation.", pub preds_above_conf: u64 => "Predictions of this class with `score >= conf_thresh`.",
+        pub ap50: f32 => "Standard 101-point COCO AP at `IoU >= 0.50`.", pub nwd_ap50: f32 => "101-point AP at `NWD >= 0.50` (`nwd_scale_c`).",
+        pub nwd_ap50_95: f32 => "101-point AP averaged over `NWD` thresholds `0.50:0.05:0.95`.",
+        pub iou50_hits_at_conf: u64 => "True positives matched at `IoU >= 0.50` and `score >= conf_thresh`.",
+        pub nwd50_hits_at_conf: u64 => "True positives matched at `NWD >= 0.50` and `score >= conf_thresh`.",
+        pub center_hits: u64 => "1-to-1 center-distance true positives (`dist <= center_radius_px`, `score >= conf_thresh`).",
+        pub center_fp: u64 => "Predictions at `score >= conf_thresh` that failed 1-to-1 center matching.",
+        pub center_recall: f32 => "Center-distance recall at `conf_thresh` (`center_hits / truths`, `0.0` when `truths == 0`).",
+        pub center_precision: f32 => "Center-distance precision at `conf_thresh` (`center_hits / (center_hits + center_fp)`).",
+        pub center_f1: f32 => "Harmonic mean of `center_precision` and `center_recall`.",
+        pub mean_center_error_px: f32 => "Mean Euclidean center error (px) over `center_hits` (`0.0` when `center_hits == 0`).",
+        pub any_conf_center_hits: u64 => "1-to-1 center-distance hits across all surviving post-NMS predictions regardless of `conf_thresh`.",
+        pub any_conf_center_recall: f32 => "Unthresholded center recall over surviving post-NMS predictions (`any_conf_center_hits / truths`, `0.0` when `truths == 0`).",
+        pub peak_pred_score: f32 => "Highest predicted score seen for this class across all evaluated images (`0.0` if none).",
+        pub gt_near_peak_score: DistSummary => "Distribution over all GT boxes of the highest same-class prediction score landing within `center_radius_px` (`0.0` for GTs with no nearby prediction).",
+        pub size_buckets: Vec<SizeBucketReport> => "Per-scale-bucket recall breakdown for this class.",
+    }
+    /// Complete tiny-object evaluation report emitted by [`TinyEvaluator::compute`].
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct TinyEvalReport {
+        pub config: TinyEvalConfig => "Active evaluation configuration.", pub num_images: u64 => "Images evaluated.",
+        pub num_truths: u64 => "Total ground-truth boxes across all classes.", pub num_preds: u64 => "Total predictions entered across all classes.",
+        pub num_preds_above_conf: u64 => "Predictions with `score >= conf_thresh` across all classes.",
+        pub map50: f32 => "Mean `ap50` over classes with at least one ground truth (matches [`crate::metrics::EvalReport::map50`]).",
+        pub nwd_map50: f32 => "Mean `nwd_ap50` over classes with at least one ground truth.", pub nwd_map50_95: f32 => "Mean `nwd_ap50_95` over classes with at least one ground truth.",
+        pub center_hits: u64 => "Total 1-to-1 center hits at `conf_thresh` across all classes.", pub center_fp: u64 => "Total center false positives at `conf_thresh` across all classes.",
+        pub center_recall: f32 => "Micro center recall across all classes (`center_hits / num_truths`).",
+        pub center_precision: f32 => "Micro center precision across all classes (`center_hits / (center_hits + center_fp)`).",
+        pub center_f1: f32 => "Micro center F1 across all classes.", pub mean_center_error_px: f32 => "Mean Euclidean center error (px) over all `center_hits`.",
+        pub per_class: Vec<TinyClassReport> => "Per-class metrics for every class with `truths > 0 || preds > 0`.",
+        pub size_buckets: Vec<SizeBucketReport> => "Global object-size bucket breakdown across all classes.",
     }
 }
+
+impl_default!(TinyEvalConfig {
+    conf_thresh: 0.25,
+    center_radius_px: 8.0,
+    nwd_scale_c: 12.8,
+    max_dets_per_class: Some(100),
+    size_edges_px: DEFAULT_SIZE_EDGES_PX,
+});
 
 impl TinyEvalConfig {
     /// Validate every numeric parameter, returning a descriptive error message on invalid settings.
     pub fn validate(&self) -> Result<(), String> {
-        if !self.conf_thresh.is_finite() || !(0.0..=1.0).contains(&self.conf_thresh) {
-            return Err(format!("conf_thresh must be in [0, 1], got {}", self.conf_thresh));
-        }
-        if !self.center_radius_px.is_finite() || self.center_radius_px < 0.0 {
-            return Err(format!("center_radius_px must be finite and >= 0, got {}", self.center_radius_px));
-        }
-        if !self.nwd_scale_c.is_finite() || self.nwd_scale_c <= 0.0 {
-            return Err(format!("nwd_scale_c must be finite and > 0, got {}", self.nwd_scale_c));
+        for (bad, msg) in [
+            (
+                !self.conf_thresh.is_finite() || !(0.0..=1.0).contains(&self.conf_thresh),
+                format!("conf_thresh must be in [0, 1], got {}", self.conf_thresh),
+            ),
+            (
+                !self.center_radius_px.is_finite() || self.center_radius_px < 0.0,
+                format!("center_radius_px must be finite and >= 0, got {}", self.center_radius_px),
+            ),
+            (
+                !self.nwd_scale_c.is_finite() || self.nwd_scale_c <= 0.0,
+                format!("nwd_scale_c must be finite and > 0, got {}", self.nwd_scale_c),
+            ),
+        ] {
+            if bad {
+                return Err(msg);
+            }
         }
         validate_size_edges(self.size_edges_px)
     }
@@ -187,117 +210,6 @@ impl TinyEvalConfig {
             size_edges_px: normalize_size_edges(self.size_edges_px),
         }
     }
-}
-
-/// Recall and localization-error breakdown for one GT object-size bucket (`sqrt(w * h)`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SizeBucketReport {
-    /// Bucket label (`"tiny"`, `"very_small"`, `"small"`, or `"normal"`).
-    pub name: String,
-    /// Inclusive lower bound on `sqrt(w * h)` in evaluation pixels (`0.0` for `"tiny"`).
-    pub min_px: f32,
-    /// Exclusive upper bound on `sqrt(w * h)` in evaluation pixels (`None` for `"normal"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_px: Option<f32>,
-    /// Ground-truth boxes in this scale bucket.
-    pub truths: u64,
-    /// Ground truths matched at `IoU >= 0.50` and `score >= conf_thresh`.
-    pub iou50_hits: u64,
-    /// Ground truths matched at `NWD >= 0.50` and `score >= conf_thresh`.
-    pub nwd50_hits: u64,
-    /// Ground truths matched within `center_radius_px` at `score >= conf_thresh`.
-    pub center_hits: u64,
-    /// Recall at `IoU >= 0.50` (`0.0` when `truths == 0`).
-    pub iou50_recall: f32,
-    /// Recall at `NWD >= 0.50` (`0.0` when `truths == 0`).
-    pub nwd50_recall: f32,
-    /// Center-distance recall at `conf_thresh` (`0.0` when `truths == 0`).
-    pub center_recall: f32,
-    /// Mean Euclidean center error (px) over `center_hits` (`0.0` when `center_hits == 0`).
-    pub mean_center_error_px: f32,
-}
-
-/// Tiny-object evaluation breakdown for a single class.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TinyClassReport {
-    /// Class index.
-    pub class: u32,
-    /// Total ground-truth instances of this class.
-    pub truths: u64,
-    /// Total predictions of this class that entered evaluation.
-    pub preds: u64,
-    /// Predictions of this class with `score >= conf_thresh`.
-    pub preds_above_conf: u64,
-    /// Standard 101-point COCO AP at `IoU >= 0.50`.
-    pub ap50: f32,
-    /// 101-point AP at `NWD >= 0.50` (`nwd_scale_c`).
-    pub nwd_ap50: f32,
-    /// 101-point AP averaged over `NWD` thresholds `0.50:0.05:0.95`.
-    pub nwd_ap50_95: f32,
-    /// True positives matched at `IoU >= 0.50` and `score >= conf_thresh`.
-    pub iou50_hits_at_conf: u64,
-    /// True positives matched at `NWD >= 0.50` and `score >= conf_thresh`.
-    pub nwd50_hits_at_conf: u64,
-    /// 1-to-1 center-distance true positives (`dist <= center_radius_px`, `score >= conf_thresh`).
-    pub center_hits: u64,
-    /// Predictions at `score >= conf_thresh` that failed 1-to-1 center matching.
-    pub center_fp: u64,
-    /// Center-distance recall at `conf_thresh` (`center_hits / truths`, `0.0` when `truths == 0`).
-    pub center_recall: f32,
-    /// Center-distance precision at `conf_thresh` (`center_hits / (center_hits + center_fp)`).
-    pub center_precision: f32,
-    /// Harmonic mean of `center_precision` and `center_recall`.
-    pub center_f1: f32,
-    /// Mean Euclidean center error (px) over `center_hits` (`0.0` when `center_hits == 0`).
-    pub mean_center_error_px: f32,
-    /// 1-to-1 center-distance hits across all surviving post-NMS predictions regardless of `conf_thresh`.
-    pub any_conf_center_hits: u64,
-    /// Unthresholded center recall over surviving post-NMS predictions (`any_conf_center_hits / truths`, `0.0` when `truths == 0`).
-    pub any_conf_center_recall: f32,
-    /// Highest predicted score seen for this class across all evaluated images (`0.0` if none).
-    pub peak_pred_score: f32,
-    /// Distribution over all GT boxes of the highest same-class prediction score landing within
-    /// `center_radius_px` (`0.0` for GTs with no nearby prediction).
-    pub gt_near_peak_score: DistSummary,
-    /// Per-scale-bucket recall breakdown for this class.
-    pub size_buckets: Vec<SizeBucketReport>,
-}
-
-/// Complete tiny-object evaluation report emitted by [`TinyEvaluator::compute`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TinyEvalReport {
-    /// Active evaluation configuration.
-    pub config: TinyEvalConfig,
-    /// Images evaluated.
-    pub num_images: u64,
-    /// Total ground-truth boxes across all classes.
-    pub num_truths: u64,
-    /// Total predictions entered across all classes.
-    pub num_preds: u64,
-    /// Predictions with `score >= conf_thresh` across all classes.
-    pub num_preds_above_conf: u64,
-    /// Mean `ap50` over classes with at least one ground truth (matches [`crate::metrics::EvalReport::map50`]).
-    pub map50: f32,
-    /// Mean `nwd_ap50` over classes with at least one ground truth.
-    pub nwd_map50: f32,
-    /// Mean `nwd_ap50_95` over classes with at least one ground truth.
-    pub nwd_map50_95: f32,
-    /// Total 1-to-1 center hits at `conf_thresh` across all classes.
-    pub center_hits: u64,
-    /// Total center false positives at `conf_thresh` across all classes.
-    pub center_fp: u64,
-    /// Micro center recall across all classes (`center_hits / num_truths`).
-    pub center_recall: f32,
-    /// Micro center precision across all classes (`center_hits / (center_hits + center_fp)`).
-    pub center_precision: f32,
-    /// Micro center F1 across all classes.
-    pub center_f1: f32,
-    /// Mean Euclidean center error (px) over all `center_hits`.
-    pub mean_center_error_px: f32,
-    /// Per-class metrics for every class with `truths > 0 || preds > 0`.
-    pub per_class: Vec<TinyClassReport>,
-    /// Global object-size bucket breakdown across all classes.
-    pub size_buckets: Vec<SizeBucketReport>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -389,10 +301,12 @@ pub struct TinyEvaluator {
 }
 
 impl TinyEvaluator {
-    /// Create an evaluator for `num_classes` classes with [`TinyEvalConfig::default`].
-    pub fn new(num_classes: usize) -> Self {
-        Self::with_config(num_classes, TinyEvalConfig::default())
-    }
+    crate::short_fns!(
+        pub fn new(num_classes: usize) -> Self => Self::with_config(num_classes, TinyEvalConfig::default()) => "Create an evaluator for `num_classes` classes with [`TinyEvalConfig::default`].";
+        pub fn config(&self) -> &TinyEvalConfig => &self.cfg => "Active normalized configuration.";
+        pub fn num_classes(&self) -> usize => self.num_classes => "Number of classes.";
+        pub fn num_images(&self) -> u64 => self.num_images => "Number of images accumulated so far.";
+    );
 
     /// Create an evaluator with explicit settings (normalizing invalid/non-finite bounds).
     pub fn with_config(num_classes: usize, cfg: TinyEvalConfig) -> Self {
@@ -406,21 +320,6 @@ impl TinyEvaluator {
             gt_order: Vec::new(),
             scratch: TinyScratch::default(),
         }
-    }
-
-    /// Active normalized configuration.
-    pub fn config(&self) -> &TinyEvalConfig {
-        &self.cfg
-    }
-
-    /// Number of classes.
-    pub fn num_classes(&self) -> usize {
-        self.num_classes
-    }
-
-    /// Number of images accumulated so far.
-    pub fn num_images(&self) -> u64 {
-        self.num_images
     }
 
     /// Accumulate one image's predictions and ground truths (NaN-scored predictions are ignored).
@@ -747,11 +646,6 @@ impl TinyEvaluator {
             size_buckets: (0..4).map(|b| global_buckets[b].finish(b, edges)).collect(),
         }
     }
-}
-
-#[inline]
-fn ratio(num: f64, den: u64) -> f32 {
-    if den > 0 { (num / den as f64) as f32 } else { 0.0 }
 }
 
 #[inline]

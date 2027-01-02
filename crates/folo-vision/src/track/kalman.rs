@@ -58,31 +58,12 @@ pub(crate) trait SidesFilter: Clone {
 
 impl<F: SidesFilter> BoxFilter for F {
     type Shape = Xyxy;
-
-    #[inline]
-    fn from_bbox(b: Xyxy) -> Self {
-        F::start(center_size(b))
-    }
-
-    #[inline]
-    fn predict(&mut self, coasting: bool) {
-        self.step(coasting);
-    }
-
-    #[inline]
-    fn update(&mut self, b: Xyxy) {
-        self.correct(center_size(b));
-    }
-
-    #[inline]
-    fn bbox(&self) -> Xyxy {
-        let [cx, cy, w, h] = self.sides();
-        Xyxy::new((cx - 0.5 * w) as f32, (cy - 0.5 * h) as f32, (cx + 0.5 * w) as f32, (cy + 0.5 * h) as f32)
-    }
-
-    #[inline]
-    fn velocity(&self) -> (f32, f32) {
-        self.drift()
+    short_fns! {
+        #[inline] fn from_bbox(b: Xyxy) -> Self => F::start(center_size(b));
+        #[inline] fn predict(&mut self, coasting: bool) => self.step(coasting);
+        #[inline] fn update(&mut self, b: Xyxy) => self.correct(center_size(b));
+        #[inline] fn bbox(&self) -> Xyxy => { let [cx, cy, w, h] = self.sides(); Xyxy::new((cx - 0.5 * w) as f32, (cy - 0.5 * h) as f32, (cx + 0.5 * w) as f32, (cy + 0.5 * h) as f32) };
+        #[inline] fn velocity(&self) -> (f32, f32) => self.drift();
     }
 }
 
@@ -214,14 +195,9 @@ impl<const LONGEST: u64> KalmanXyah<LONGEST> {
 }
 
 impl KalmanBox {
-    #[inline]
-    pub(crate) fn center(&self) -> (f64, f64) {
-        (self.dims[0].pos, self.dims[1].pos)
-    }
-
-    /// Replaces the velocity of the center, in pixels per camera frame.
-    pub(super) fn set_velocity(&mut self, [vx, vy]: [f64; 2]) {
-        (self.dims[0].vel, self.dims[1].vel) = (vx, vy);
+    short_fns! {
+        #[inline] pub(crate) fn center(&self) -> (f64, f64) => (self.dims[0].pos, self.dims[1].pos) => "Current center `(cx, cy)` in pixels.";
+        pub(super) fn set_velocity(&mut self, [vx, vy]: [f64; 2]) => { (self.dims[0].vel, self.dims[1].vel) = (vx, vy); } => "Replaces the velocity of the center, in pixels per camera frame.";
     }
 
     /// Smoothly blend the post-predict state toward an external prior box by `trust` in `(0, 1]`.
@@ -259,27 +235,12 @@ impl KalmanBox {
 
 type M2 = [[f64; 2]; 2];
 
-fn mul(a: &M2, b: &M2) -> M2 {
-    std::array::from_fn(|i| std::array::from_fn(|j| a[i][0] * b[0][j] + a[i][1] * b[1][j]))
-}
-
-fn transpose(a: &M2) -> M2 {
-    [[a[0][0], a[1][0]], [a[0][1], a[1][1]]]
-}
-
-fn sub(a: &M2, b: &M2) -> M2 {
-    std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] - b[i][j]))
-}
-
-fn apply(a: &M2, v: [f64; 2]) -> [f64; 2] {
-    [a[0][0] * v[0] + a[0][1] * v[1], a[1][0] * v[0] + a[1][1] * v[1]]
-}
-
-/// Averages the off-diagonal pair, which rounding pulls apart.
-fn symmetric(mut a: M2) -> M2 {
-    let m = 0.5 * (a[0][1] + a[1][0]);
-    (a[0][1], a[1][0]) = (m, m);
-    a
+short_fns! {
+    fn mul(a: &M2, b: &M2) -> M2 => std::array::from_fn(|i| std::array::from_fn(|j| a[i][0] * b[0][j] + a[i][1] * b[1][j]));
+    fn transpose(a: &M2) -> M2 => [[a[0][0], a[1][0]], [a[0][1], a[1][1]]];
+    fn sub(a: &M2, b: &M2) -> M2 => std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] - b[i][j]));
+    fn apply(a: &M2, v: [f64; 2]) -> [f64; 2] => [a[0][0] * v[0] + a[0][1] * v[1], a[1][0] * v[0] + a[1][1] * v[1]];
+    fn symmetric(mut a: M2) -> M2 => { let m = 0.5 * (a[0][1] + a[1][0]); (a[0][1], a[1][0]) = (m, m); a } => "Averages the off-diagonal pair, which rounding pulls apart.";
 }
 
 /// A constant-velocity filter over the box center, with the full covariance of `(x, y, vx, vy)` in 2x2 blocks.
@@ -369,19 +330,10 @@ pub(crate) struct KalmanSides<const TURNED: bool> {
 }
 
 impl<const TURNED: bool> KalmanSides<TURNED> {
-    /// What the noise of the center along x and y is in proportion to.
-    fn around([w, h]: [f64; 2]) -> [f64; 2] {
-        if TURNED { [0.5 * (w + h); 2] } else { [w, h] }
-    }
-
-    fn extent(&self) -> [f64; 2] {
-        [self.size[0].pos.max(1.0), self.size[1].pos.max(1.0)]
-    }
-
-    fn keep_positive(&mut self) {
-        for d in &mut self.size {
-            d.pos = d.pos.max(1e-3);
-        }
+    short_fns! {
+        fn around([w, h]: [f64; 2]) -> [f64; 2] => if TURNED { [0.5 * (w + h); 2] } else { [w, h] } => "What the noise of the center along x and y is in proportion to.";
+        fn extent(&self) -> [f64; 2] => [self.size[0].pos.max(1.0), self.size[1].pos.max(1.0)];
+        fn keep_positive(&mut self) => for d in &mut self.size { d.pos = d.pos.max(1e-3); };
     }
 }
 

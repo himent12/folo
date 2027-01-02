@@ -18,21 +18,30 @@ const HEAD: &str = "head";
 /// Smallest decoder width.
 const MIN_WIDTH: usize = 32;
 
-/// The depths a model can predict, in the unit of its training data (metres for metric data).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DepthRange {
-    /// Smallest depth, above 0.
-    pub min_depth: f32,
-    /// Largest depth.
-    pub max_depth: f32,
-}
-
-impl Default for DepthRange {
-    /// 0.1 to 10 metres, the usual range of indoor data such as NYU Depth v2. KITTI uses 0.001 to 80.
-    fn default() -> Self {
-        DepthRange { min_depth: 0.1, max_depth: 10.0 }
+crate::pub_structs! {
+    /// The depths a model can predict, in the unit of its training data (metres for metric data).
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct DepthRange {
+        pub min_depth: f32 => "Smallest depth, above 0.",
+        pub max_depth: f32 => "Largest depth.",
+    }
+    /// One step from a coarse level to the next finer one. Tensor names: `lateral.*`, `fuse.*`.
+    pub struct FusionStage {
+        pub lateral: ConvBnAct => "`Conv(level → width, 1)`, the skip connection.",
+        pub fuse: ConvBnAct => "`Conv(width → width, 3)`, added to its input.",
+    }
+    /// A light version of the decoder of DPT: it goes from the coarsest level to the finest, doubles the resolution at each
+    /// step and adds the next level.
+    ///
+    /// Tensor names: `entry.*`, `stage{i}.*` from coarse to fine, `refine.*`, `out.{weight, bias}`.
+    pub struct DepthDecoder {
+        pub entry: ConvBnAct => "`Conv(P5 → width, 1)`.",
+        pub stages: ModuleList<FusionStage> => "The steps to P4 and P3, and to P2 when there is one.",
+        pub refine: ConvBnAct => "`Conv(width → width, 3)` at a quarter of the input's resolution.",
+        pub out: Conv2d => "`Conv2d(width → 1, 1)` with bias.",
     }
 }
+crate::impl_default!(DepthRange { min_depth: 0.1, max_depth: 10.0 });
 
 impl DepthRange {
     /// Fails unless `0 < min_depth < max_depth`, both finite.
@@ -59,14 +68,6 @@ impl DepthRange {
     }
 }
 
-/// One step from a coarse level to the next finer one. Tensor names: `lateral.*`, `fuse.*`.
-pub struct FusionStage {
-    /// `Conv(level → width, 1)`, the skip connection.
-    pub lateral: ConvBnAct,
-    /// `Conv(width → width, 3)`, added to its input.
-    pub fuse: ConvBnAct,
-}
-
 impl_module_children!(FusionStage => lateral, fuse);
 impl_fuse!(FusionStage => lateral, fuse);
 
@@ -75,21 +76,6 @@ impl FusionStage {
         let y = coarse.upsample_nearest2d(2)?.add(&self.lateral.forward(level)?)?;
         Ok(self.fuse.forward(&y)?.add(&y)?)
     }
-}
-
-/// A light version of the decoder of DPT: it goes from the coarsest level to the finest, doubles the resolution at each
-/// step and adds the next level.
-///
-/// Tensor names: `entry.*`, `stage{i}.*` from coarse to fine, `refine.*`, `out.{weight, bias}`.
-pub struct DepthDecoder {
-    /// `Conv(P5 → width, 1)`.
-    pub entry: ConvBnAct,
-    /// The steps to P4 and P3, and to P2 when there is one.
-    pub stages: ModuleList<FusionStage>,
-    /// `Conv(width → width, 3)` at a quarter of the input's resolution.
-    pub refine: ConvBnAct,
-    /// `Conv2d(width → 1, 1)` with bias.
-    pub out: Conv2d,
 }
 
 impl_module_children!(DepthDecoder => entry, (flat stages), refine, out);
@@ -178,19 +164,14 @@ impl FoloDepthModel {
         Ok(FoloDepthModel { detector, decoder, range })
     }
 
-    /// The detector whose backbone and neck this model uses. Its head has no meaning here.
-    pub fn detector(&self) -> &Detector {
-        &self.detector
-    }
-
-    /// The decoder.
-    pub fn decoder(&self) -> &DepthDecoder {
-        &self.decoder
-    }
-
-    /// The depths the model can predict.
-    pub fn range(&self) -> DepthRange {
-        self.range
+    crate::short_fns! {
+        pub fn detector(&self) -> &Detector => &self.detector => "The detector whose backbone and neck this model uses. Its head has no meaning here.";
+        pub fn decoder(&self) -> &DepthDecoder => &self.decoder => "The decoder.";
+        pub fn range(&self) -> DepthRange => self.range => "The depths the model can predict.";
+        pub fn imgsz(&self) -> u32 => self.detector.imgsz() => "Input size the model was trained at.";
+        pub fn set_imgsz(&mut self, imgsz: u32) => self.detector.set_imgsz(imgsz) => "Changes the image size kept in the weight file.";
+        pub(crate) fn stride(&self) -> u32 => self.detector.strides().into_iter().max().expect("three strides") => "The largest stride: the sides of an input must be multiples of it.";
+        pub fn forward(&self, x: &Tensor) -> Result<Tensor> => self.range.depth_of(&self.forward_logits(x)?) => "Depths `[B, 1, H / 4, W / 4]` in `F32` for `[B, 3, H, W]` values in `0..=1`. `H` and `W` must be multiples of 32. Every depth is inside [`FoloDepthModel::range`].";
     }
 
     /// Changes the depths the model can predict. The same weights then predict other depths, in proportion to the new
@@ -201,28 +182,7 @@ impl FoloDepthModel {
         Ok(())
     }
 
-    /// Input size the model was trained at.
-    pub fn imgsz(&self) -> u32 {
-        self.detector.imgsz()
-    }
-
-    /// Changes the image size kept in the weight file.
-    pub fn set_imgsz(&mut self, imgsz: u32) {
-        self.detector.set_imgsz(imgsz);
-    }
-
     crate::task_head::task_model_common!(fuse: decoder; io);
-
-    /// The largest stride: the sides of an input must be multiples of it.
-    pub(crate) fn stride(&self) -> u32 {
-        self.detector.strides().into_iter().max().expect("three strides")
-    }
-
-    /// Depths `[B, 1, H / 4, W / 4]` in `F32` for `[B, 3, H, W]` values in `0..=1`. `H` and `W` must be multiples of 32.
-    /// Every depth is inside [`FoloDepthModel::range`].
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.range.depth_of(&self.forward_logits(x)?)
-    }
 
     /// What [`FoloDepthModel::forward`] turns into depths, in the type of the weights.
     pub fn forward_logits(&self, x: &Tensor) -> Result<Tensor> {

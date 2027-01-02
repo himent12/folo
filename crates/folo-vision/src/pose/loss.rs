@@ -11,21 +11,24 @@ use crate::task_head::host_f32;
 /// Added to an object's area, as in YOLO-pose.
 const AREA_EPS: f32 = 1e-9;
 
-/// Gains of the two keypoint terms. The defaults are YOLO-pose's.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct KeypointLossConfig {
-    /// Gain of the position term.
-    pub keypoint_gain: f32,
-    /// Gain of the visibility term. It does not apply to layouts without visibility.
-    pub visibility_gain: f32,
-}
+pub_structs! {
+    /// Gains of the two keypoint terms. The defaults are YOLO-pose's.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct KeypointLossConfig {
+        pub keypoint_gain: f32 => "Gain of the position term.",
+        pub visibility_gain: f32 => "Gain of the visibility term. It does not apply to layouts without visibility.",
+    }
 
-impl Default for KeypointLossConfig {
-    fn default() -> Self {
-        KeypointLossConfig { keypoint_gain: 12.0, visibility_gain: 1.0 }
+    /// The keypoint terms after their gains.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+    pub struct KeypointLossItems {
+        pub keypoint: f32 => "`1 - OKS`.",
+        pub visibility: f32 => "Visibility BCE.",
     }
 }
+
+impl_default!(KeypointLossConfig { keypoint_gain: 12.0, visibility_gain: 1.0 });
 
 /// The keypoints one anchor should predict.
 #[derive(Clone, Copy, Debug)]
@@ -40,20 +43,8 @@ pub struct KeypointTarget<'a> {
     pub keypoints: &'a [Option<[f32; 2]>],
 }
 
-/// The keypoint terms after their gains.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-pub struct KeypointLossItems {
-    /// `1 - OKS`.
-    pub keypoint: f32,
-    /// Visibility BCE.
-    pub visibility: f32,
-}
-
 impl KeypointLossItems {
-    /// The sum of both terms.
-    pub fn total(&self) -> f32 {
-        self.keypoint + self.visibility
-    }
+    short_fns!(pub fn total(&self) -> f32 => self.keypoint + self.visibility => "The sum of both terms.";);
 }
 
 /// YOLO-pose's keypoint loss of `raw` `[P, K * D]`, one row per target.
@@ -79,18 +70,11 @@ pub fn keypoint_loss(
             )));
         }
     };
-    config_error_if!(raw.dtype() != DType::F32, "keypoint_loss needs F32 predictions, got {}", raw.dtype());
-    config_error_if!(
-        targets.iter().any(|t| t.keypoints.len() != k),
-        "keypoint_loss: an object does not have {k} keypoints"
-    );
-    config_error_if!(
-        !sigmas.iter().all(|s| s.is_finite() && *s > 0.0),
-        "keypoint sigmas must be positive, got {sigmas:?}"
-    );
-    config_error_if!(
-        !targets.iter().all(|t| t.area.is_finite() && t.area >= 0.0),
-        "keypoint_loss: the area of an object must be finite and not negative"
+    config_checks!(
+        raw.dtype() != DType::F32 => "keypoint_loss needs F32 predictions, got {}", raw.dtype();
+        targets.iter().any(|t| t.keypoints.len() != k) => "keypoint_loss: an object does not have {k} keypoints";
+        !sigmas.iter().all(|s| s.is_finite() && *s > 0.0) => "keypoint sigmas must be positive, got {sigmas:?}";
+        !targets.iter().all(|t| t.area.is_finite() && t.area >= 0.0) => "keypoint_loss: the area of an object must be finite and not negative";
     );
     if targets.is_empty() {
         return Ok((zero_connected("keypoint_loss", &[raw])?, KeypointLossItems::default()));

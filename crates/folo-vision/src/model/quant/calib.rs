@@ -52,32 +52,20 @@ pub enum Method {
     Mse,
 }
 
-/// The stored result of calibration: a `[lo, hi]` range per boundary name ([`walk::Exec`]), plus optional
-/// per-channel ranges and direct `u8` stem opt-in (`version: 2`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Calibration {
-    /// Schema version (`1`: per-tensor; `2`: per-channel C4 grids + direct `u8` stem).
-    #[serde(default = "default_version")]
-    pub version: u32,
-    /// How the ranges were chosen.
-    pub method: Method,
-    /// Images the ranges were measured on.
-    pub images: usize,
-    /// Boundary name to per-tensor `[lo, hi]`.
-    pub ranges: BTreeMap<String, [f32; 2]>,
-    /// Per-channel `[lo, hi]` ranges per boundary name (`version >= 2`; empty in `version: 1`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub channel_ranges: BTreeMap<String, Vec<[f32; 2]>>,
-    /// Run the 3-channel stem directly on `u8` pixels (`scale = 1/255, zero = 0`) via AVX-VNNI.
-    #[serde(default)]
-    pub u8_stem: bool,
-    /// Convs that keep `f32` weights (mixed precision): their inputs are dequantised and their outputs
-    /// quantised again.
-    #[serde(default)]
-    pub f32_convs: Vec<String>,
-    /// The [`super::fingerprint`] of the weights the ranges were measured on (`None`: not checked).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weights: Option<String>,
+crate::pub_structs! {
+    /// The stored result of calibration: a `[lo, hi]` range per boundary name ([`walk::Exec`]), plus optional
+    /// per-channel ranges and direct `u8` stem opt-in (`version: 2`).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Calibration {
+        #[serde(default = "default_version")] pub version: u32 => "Schema version (`1`: per-tensor; `2`: per-channel C4 grids + direct `u8` stem).",
+        pub method: Method => "How the ranges were chosen.",
+        pub images: usize => "Images the ranges were measured on.",
+        pub ranges: BTreeMap<String, [f32; 2]> => "Boundary name to per-tensor `[lo, hi]`.",
+        @skip("BTreeMap::is_empty") pub channel_ranges: BTreeMap<String, Vec<[f32; 2]>> => "Per-channel `[lo, hi]` ranges per boundary name (`version >= 2`; empty in `version: 1`).",
+        @def pub u8_stem: bool => "Run the 3-channel stem directly on `u8` pixels (`scale = 1/255, zero = 0`) via AVX-VNNI.",
+        @def pub f32_convs: Vec<String> => "Convs that keep `f32` weights (mixed precision): their inputs are dequantised and their outputs quantised again.",
+        @opt pub weights: Option<String> => "The [`super::fingerprint`] of the weights the ranges were measured on (`None`: not checked).",
+    }
 }
 
 fn range_to_param(name: &str, [lo, hi]: [f32; 2]) -> Result<QParam> {
@@ -132,9 +120,13 @@ impl Calibration {
         crs.iter().map(|&r| range_to_param(name, r)).collect()
     }
 
-    /// Whether conv `name` keeps `f32` weights.
-    pub fn is_f32(&self, name: &str) -> bool {
-        self.f32_convs.iter().any(|c| c == name)
+    crate::short_fns! {
+        pub fn is_f32(&self, name: &str) -> bool => self.f32_convs.iter().any(|c| c == name) => "Whether conv `name` keeps `f32` weights.";
+        pub fn with_p5_tail_f32(self, model: &FoloModel) -> Self => self.with_extra_f32(default_sensitivity_f32_convs(model)) => "Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names to `f32_convs` (deduplicated).";
+        pub fn with_sensitivity_f32(self, model: &FoloModel, policy: super::SensitivityPolicy) -> Result<Self> => { let extra = super::sensitivity::select_f32_convs_with_existing(model, &self, policy, &self.f32_convs)?; Ok(self.with_extra_f32(extra)) } => "Selects and appends sensitivity-ranked `f32_convs` under `policy` (folded-weight SQNR vs MAC budget with atomic residual-bottleneck pairing, deduplicated). Existing entries in `self.f32_convs` are preserved and their MAC share is counted against `policy.max_f32_mac_fraction`, so chaining after another policy (such as [`Calibration::with_p5_tail_f32`]) never exceeds the cap by adding further convs.";
+        pub fn with_p5_tail_f32_v2(self, model: &FoloV2Model) -> Self => self.with_extra_f32(default_sensitivity_f32_convs_v2(model)) => "Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names of a [`FoloV2Model`] to `f32_convs` (deduplicated).";
+        pub fn with_sensitivity_f32_v2(self, model: &FoloV2Model, policy: super::SensitivityPolicy) -> Result<Self> => { let extra = super::sensitivity::select_f32_convs_v2_with_existing(model, &self, policy, &self.f32_convs)?; Ok(self.with_extra_f32(extra)) } => "Selects and appends sensitivity-ranked `f32_convs` for a [`FoloV2Model`] under `policy` (folded-weight SQNR vs MAC budget, deduplicated, preserving existing entries and counting their MAC share against the budget).";
+        pub fn with_sensitivity_f32_detector(self, model: &Detector, policy: super::SensitivityPolicy) -> Result<Self> => match model { Detector::V1(m) => self.with_sensitivity_f32(m, policy), Detector::V2(m) => self.with_sensitivity_f32_v2(m, policy) } => "Selects and appends sensitivity-ranked `f32_convs` for any [`Detector`] (`folo-*` or `folo2-*`).";
     }
 
     fn extend_unique_f32(&mut self, names: impl IntoIterator<Item = String>) {
@@ -148,52 +140,6 @@ impl Calibration {
     fn with_extra_f32(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.extend_unique_f32(names);
         self
-    }
-
-    /// Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names to `f32_convs` (deduplicated).
-    pub fn with_p5_tail_f32(self, model: &FoloModel) -> Self {
-        self.with_extra_f32(default_sensitivity_f32_convs(model))
-    }
-
-    /// Selects and appends sensitivity-ranked `f32_convs` under `policy` (folded-weight SQNR vs MAC budget with
-    /// atomic residual-bottleneck pairing, deduplicated). Existing entries in `self.f32_convs` are preserved and
-    /// their MAC share is counted against `policy.max_f32_mac_fraction`, so chaining after another policy (such as
-    /// [`Calibration::with_p5_tail_f32`]) never exceeds the cap by adding further convs.
-    pub fn with_sensitivity_f32(self, model: &FoloModel, policy: super::SensitivityPolicy) -> Result<Self> {
-        let extra =
-            super::sensitivity::select_f32_convs_with_existing(model, &self, policy, &self.f32_convs)?;
-        Ok(self.with_extra_f32(extra))
-    }
-
-    /// Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names of a [`FoloV2Model`] to `f32_convs`
-    /// (deduplicated).
-    pub fn with_p5_tail_f32_v2(self, model: &FoloV2Model) -> Self {
-        self.with_extra_f32(default_sensitivity_f32_convs_v2(model))
-    }
-
-    /// Selects and appends sensitivity-ranked `f32_convs` for a [`FoloV2Model`] under `policy` (folded-weight
-    /// SQNR vs MAC budget, deduplicated, preserving existing entries and counting their MAC share against the
-    /// budget).
-    pub fn with_sensitivity_f32_v2(
-        self,
-        model: &FoloV2Model,
-        policy: super::SensitivityPolicy,
-    ) -> Result<Self> {
-        let extra =
-            super::sensitivity::select_f32_convs_v2_with_existing(model, &self, policy, &self.f32_convs)?;
-        Ok(self.with_extra_f32(extra))
-    }
-
-    /// Selects and appends sensitivity-ranked `f32_convs` for any [`Detector`] (`folo-*` or `folo2-*`).
-    pub fn with_sensitivity_f32_detector(
-        self,
-        model: &Detector,
-        policy: super::SensitivityPolicy,
-    ) -> Result<Self> {
-        match model {
-            Detector::V1(m) => self.with_sensitivity_f32(m, policy),
-            Detector::V2(m) => self.with_sensitivity_f32_v2(m, policy),
-        }
     }
 }
 
@@ -256,9 +202,12 @@ fn validate_method(method: Method) -> Result<()> {
 }
 
 impl Calibrator {
-    /// An empty calibrator in its first pass.
-    pub fn new() -> Self {
-        Self::default()
+    crate::short_fns! {
+        pub fn new() -> Self => Self::default() => "An empty calibrator in its first pass.";
+        pub fn observe(&mut self, model: &FoloModel, x: &Tensor) -> Result<()> => self.observe_with(x, |e| walk::features(model, e, x)) => "Run the `f32` model on `x` (`[B, 3, H, W]`, `f32`, on the CPU) and record every boundary.";
+        pub fn observe_v2(&mut self, model: &FoloV2Model, x: &Tensor) -> Result<()> => self.observe_with(x, |e| walk::features_v2(model, e, x)) => "Run the `f32` [`FoloV2Model`] on `x` (`[B, C, H, W]`, `f32`, on the CPU) and record every boundary.";
+        pub fn observe_detector(&mut self, model: &Detector, x: &Tensor) -> Result<()> => match model { Detector::V1(m) => self.observe(m, x), Detector::V2(m) => self.observe_v2(m, x) } => "Run a unified [`Detector`] (`folo-*` or `folo2-*`) on `x` and record every boundary.";
+        pub fn next_pass(&mut self) => { self.pass = 1; } => "Start the histogram pass.";
     }
 
     fn observe_with(
@@ -274,29 +223,6 @@ impl Calibrator {
             Err(_) => self.failed = true,
         }
         r.map(|_| ())
-    }
-
-    /// Run the `f32` model on `x` (`[B, 3, H, W]`, `f32`, on the CPU) and record every boundary.
-    pub fn observe(&mut self, model: &FoloModel, x: &Tensor) -> Result<()> {
-        self.observe_with(x, |e| walk::features(model, e, x))
-    }
-
-    /// Run the `f32` [`FoloV2Model`] on `x` (`[B, C, H, W]`, `f32`, on the CPU) and record every boundary.
-    pub fn observe_v2(&mut self, model: &FoloV2Model, x: &Tensor) -> Result<()> {
-        self.observe_with(x, |e| walk::features_v2(model, e, x))
-    }
-
-    /// Run a unified [`Detector`] (`folo-*` or `folo2-*`) on `x` and record every boundary.
-    pub fn observe_detector(&mut self, model: &Detector, x: &Tensor) -> Result<()> {
-        match model {
-            Detector::V1(m) => self.observe(m, x),
-            Detector::V2(m) => self.observe_v2(m, x),
-        }
-    }
-
-    /// Start the histogram pass.
-    pub fn next_pass(&mut self) {
-        self.pass = 1;
     }
 
     /// The ranges by `method` (`version: 2`, with per-channel C4 ranges and `u8_stem: true`). Refused unless
@@ -371,49 +297,19 @@ impl Observe<'_> {
 
 impl Exec for Observe<'_> {
     type A = Tensor;
-    fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> {
-        self.record_ret(name, conv.forward(x)?)
-    }
-    fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<Tensor> {
-        self.record_ret(name, stem.forward(x)?)
-    }
-    fn conv(
-        &mut self,
-        name: &str,
-        conv: &ConvBnAct,
-        parts: &[&Tensor],
-        res: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        self.record_ret(name, conv_f32(conv, parts, res)?)
-    }
-    fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &Tensor, _out_f32: bool) -> Result<Tensor> {
-        self.record_ret(name, rep.forward(x)?)
-    }
-    fn conv_f32(&mut self, _name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> {
-        conv.forward(x)
-    }
-    fn quantize(&mut self, name: &str, x: &Tensor) -> Result<Tensor> {
-        self.record_ret(name, x.clone())
-    }
-    fn dequantize(&mut self, x: &Tensor) -> Result<Tensor> {
-        Ok(x.clone())
-    }
-    fn narrow(&mut self, x: &Tensor, start: usize, len: usize) -> Result<Tensor> {
-        Ok(x.narrow(1, start, len)?)
-    }
-    fn max_pool(&mut self, x: &Tensor, k: usize) -> Result<Tensor> {
-        Ok(x.max_pool2d(k, 1, k / 2)?)
-    }
-    fn upsample2(&mut self, x: &Tensor) -> Result<Tensor> {
-        Ok(x.upsample_nearest2d(2)?)
-    }
-    fn space_to_depth2_parts(&mut self, x: &Tensor, _consumer_is_f32: bool) -> Result<[Tensor; 4]> {
-        let (c, spd) = (x.dims4()?.1, space_to_depth_2x2(x)?);
-        Ok([spd.narrow(1, 0, c)?, spd.narrow(1, c, c)?, spd.narrow(1, 2 * c, c)?, spd.narrow(1, 3 * c, c)?])
-    }
-    fn dims(&self, x: &Tensor) -> [usize; 4] {
-        let d = x.dims();
-        [d[0], d[1], d[2], d[3]]
+    crate::short_fns! {
+        fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> => self.record_ret(name, conv.forward(x)?);
+        fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<Tensor> => self.record_ret(name, stem.forward(x)?);
+        fn conv(&mut self, name: &str, conv: &ConvBnAct, parts: &[&Tensor], res: Option<&Tensor>) -> Result<Tensor> => self.record_ret(name, conv_f32(conv, parts, res)?);
+        fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &Tensor, _out_f32: bool) -> Result<Tensor> => self.record_ret(name, rep.forward(x)?);
+        fn conv_f32(&mut self, _name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> => conv.forward(x);
+        fn quantize(&mut self, name: &str, x: &Tensor) -> Result<Tensor> => self.record_ret(name, x.clone());
+        fn dequantize(&mut self, x: &Tensor) -> Result<Tensor> => Ok(x.clone());
+        fn narrow(&mut self, x: &Tensor, start: usize, len: usize) -> Result<Tensor> => Ok(x.narrow(1, start, len)?);
+        fn max_pool(&mut self, x: &Tensor, k: usize) -> Result<Tensor> => Ok(x.max_pool2d(k, 1, k / 2)?);
+        fn upsample2(&mut self, x: &Tensor) -> Result<Tensor> => Ok(x.upsample_nearest2d(2)?);
+        fn space_to_depth2_parts(&mut self, x: &Tensor, _consumer_is_f32: bool) -> Result<[Tensor; 4]> => { let (c, spd) = (x.dims4()?.1, space_to_depth_2x2(x)?); Ok([spd.narrow(1, 0, c)?, spd.narrow(1, c, c)?, spd.narrow(1, 2 * c, c)?, spd.narrow(1, 3 * c, c)?]) };
+        fn dims(&self, x: &Tensor) -> [usize; 4] => { let d = x.dims(); [d[0], d[1], d[2], d[3]] };
     }
 }
 
@@ -519,34 +415,9 @@ calibrate_entry!(
     with_sensitivity_f32_v2
 );
 
-/// Calibrate any [`Detector`] (`folo-*` or `folo2-*`, fused, eval mode, `f32` on the CPU) on `batches`.
-pub fn calibrate_detector<I>(
-    model: &Detector,
-    batches: impl FnMut() -> I,
-    method: Method,
-) -> Result<Calibration>
-where
-    I: Iterator<Item = Result<Tensor>>,
-{
-    match model {
-        Detector::V1(m) => calibrate(m, batches, method),
-        Detector::V2(m) => calibrate_v2(m, batches, method),
-    }
-}
-
-/// [`calibrate_sample`] / [`calibrate_sample_v2`] for any unified [`Detector`] (`folo-*` or `folo2-*`).
-pub fn calibrate_sample_detector(
-    model: &Detector,
-    part: &folo_data::FileDataset,
-    images: usize,
-    seed: u64,
-    sizes: (u32, usize, usize),
-    method: Method,
-) -> Result<(Calibration, usize)> {
-    match model {
-        Detector::V1(m) => calibrate_sample(m, part, images, seed, sizes, method),
-        Detector::V2(m) => calibrate_sample_v2(m, part, images, seed, sizes, method),
-    }
+crate::short_fns! {
+    pub fn calibrate_detector<I: Iterator<Item = Result<Tensor>>>(model: &Detector, batches: impl FnMut() -> I, method: Method) -> Result<Calibration> => match model { Detector::V1(m) => calibrate(m, batches, method), Detector::V2(m) => calibrate_v2(m, batches, method) } => "Calibrate any [`Detector`] (`folo-*` or `folo2-*`, fused, eval mode, `f32` on the CPU) on `batches`.";
+    pub fn calibrate_sample_detector(model: &Detector, part: &folo_data::FileDataset, images: usize, seed: u64, sizes: (u32, usize, usize), method: Method) -> Result<(Calibration, usize)> => match model { Detector::V1(m) => calibrate_sample(m, part, images, seed, sizes, method), Detector::V2(m) => calibrate_sample_v2(m, part, images, seed, sizes, method) } => "[`calibrate_sample`] / [`calibrate_sample_v2`] for any unified [`Detector`] (`folo-*` or `folo2-*`).";
 }
 
 #[cfg(test)]

@@ -19,29 +19,21 @@ pub const EDGE_BOX_INPUT: usize = 3 * EDGE_SIDE_HIDDEN;
 /// Hidden width of the cross-side SiLU box layer and final readout.
 pub const EDGE_BOX_HIDDEN: usize = 24;
 
-/// A runtime-loaded RGB Box-Edges coefficient table matching the built-in `weights.rs` layout.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LoadedEdgeTable {
-    /// Per-feature standardization centers (`136`).
-    pub center: [f32; EDGE_FEATURES],
-    /// Per-feature inverse standard deviations (`136`, all finite and non-zero).
-    pub gain: [f32; EDGE_FEATURES],
-    /// Symmetrically quantized `[-127, 127]` weights of the per-side layer (`136 × 48`).
-    pub side: [[i8; EDGE_SIDE_HIDDEN]; EDGE_FEATURES],
-    /// Strictly positive per-output dequantization scales for `side` (`48`).
-    pub side_scale: [f32; EDGE_SIDE_HIDDEN],
-    /// Biases of the per-side layer (`48`).
-    pub side_bias: [f32; EDGE_SIDE_HIDDEN],
-    /// Symmetrically quantized `[-127, 127]` weights of the cross-side box layer (`144 × 24`).
-    pub box_w: [[i8; EDGE_BOX_HIDDEN]; EDGE_BOX_INPUT],
-    /// Strictly positive per-output dequantization scales for `box_w` (`24`).
-    pub box_scale: [f32; EDGE_BOX_HIDDEN],
-    /// Biases of the cross-side box layer (`24`).
-    pub box_bias: [f32; EDGE_BOX_HIDDEN],
-    /// Linear readout weights (`24`).
-    pub out: [f32; EDGE_BOX_HIDDEN],
-    /// Scalar readout intercept.
-    pub offset: f32,
+pub_structs! {
+    /// A runtime-loaded RGB Box-Edges coefficient table matching the built-in `weights.rs` layout.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct LoadedEdgeTable {
+        pub center: [f32; EDGE_FEATURES] => "Per-feature standardization centers (`136`).",
+        pub gain: [f32; EDGE_FEATURES] => "Per-feature inverse standard deviations (`136`, all finite and non-zero).",
+        pub side: [[i8; EDGE_SIDE_HIDDEN]; EDGE_FEATURES] => "Symmetrically quantized `[-127, 127]` weights of the per-side layer (`136 × 48`).",
+        pub side_scale: [f32; EDGE_SIDE_HIDDEN] => "Strictly positive per-output dequantization scales for `side` (`48`).",
+        pub side_bias: [f32; EDGE_SIDE_HIDDEN] => "Biases of the per-side layer (`48`).",
+        pub box_w: [[i8; EDGE_BOX_HIDDEN]; EDGE_BOX_INPUT] => "Symmetrically quantized `[-127, 127]` weights of the cross-side box layer (`144 × 24`).",
+        pub box_scale: [f32; EDGE_BOX_HIDDEN] => "Strictly positive per-output dequantization scales for `box_w` (`24`).",
+        pub box_bias: [f32; EDGE_BOX_HIDDEN] => "Biases of the cross-side box layer (`24`).",
+        pub out: [f32; EDGE_BOX_HIDDEN] => "Linear readout weights (`24`).",
+        pub offset: f32 => "Scalar readout intercept.",
+    }
 }
 
 /// Options controlling single-pass RGB Box-Edges refinement.

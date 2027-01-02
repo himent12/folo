@@ -9,40 +9,14 @@ use super::{
 };
 
 impl Condition {
-    /// The stable id, e.g. `low_light` ([`folo_api::BenchCondition::id`]).
-    pub fn id(self) -> &'static str {
-        self.meta().0
-    }
-
-    /// The condition with this id (exact, case-sensitive); `None` for anything else.
-    pub fn parse(id: &str) -> Option<Condition> {
-        Condition::ALL.into_iter().find(|c| c.id() == id)
-    }
-
-    /// The display name, e.g. `Low light`.
-    pub fn name(self) -> &'static str {
-        self.meta().1
-    }
-
-    /// What kind of trouble it is.
-    pub fn group(self) -> BenchConditionGroup {
-        self.meta().2
-    }
-
-    /// What it does to an image and what it stands for, in a sentence, for users.
-    pub fn description(self) -> &'static str {
-        self.meta().3
-    }
-
-    /// The condition as the catalog lists it.
-    pub fn info(self) -> BenchCondition {
-        let (id, name, group, description) = self.meta();
-        BenchCondition { id: id.into(), name: name.into(), group, description: description.into() }
-    }
-
-    /// Whether the condition moves the true boxes (only [`Condition::Distance`] does).
-    pub fn moves_boxes(self) -> bool {
-        self == Condition::Distance
+    crate::short_fns! {
+        pub fn id(self) -> &'static str => self.meta().0 => "The stable id, e.g. `low_light` ([`folo_api::BenchCondition::id`]).";
+        pub fn parse(id: &str) -> Option<Condition> => Condition::ALL.into_iter().find(|c| c.id() == id) => "The condition with this id (exact, case-sensitive); `None` for anything else.";
+        pub fn name(self) -> &'static str => self.meta().1 => "The display name, e.g. `Low light`.";
+        pub fn group(self) -> BenchConditionGroup => self.meta().2 => "What kind of trouble it is.";
+        pub fn description(self) -> &'static str => self.meta().3 => "What it does to an image and what it stands for, in a sentence, for users.";
+        pub fn info(self) -> BenchCondition => { let (id, name, group, description) = self.meta(); BenchCondition { id: id.into(), name: name.into(), group, description: description.into() } } => "The condition as the catalog lists it.";
+        pub fn moves_boxes(self) -> bool => self == Condition::Distance => "Whether the condition moves the true boxes (only [`Condition::Distance`] does).";
     }
 
     /// The parameter the tables set, as docs/BENCH.md names it, and its value at each severity.

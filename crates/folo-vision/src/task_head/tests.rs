@@ -15,19 +15,14 @@ use crate::model::{Detector, DetectorOutput, HeadMode};
 use crate::nms::{NmsConfig, NmsKind};
 use crate::test_util::{copy_uniform, det_bits, f32v, test_gpu, test_gpu_context};
 
-/// A v1 and a v2 detector config, the second with every v2 part that changes the head's inputs.
-pub(crate) fn configs(classes: usize) -> [ModelConfig; 2] {
-    let v2 = FoloV2Config::new("n", classes).unwrap().with_iou_head(true).to_model_config().unwrap();
-    [ModelConfig::new("n", classes).unwrap(), v2]
-}
-
-pub(crate) fn random_images(dims: [usize; 4], seed: u64) -> Tensor {
-    Tensor::rand_uniform(dims, 0.0, 1.0, &mut Rng::seed(seed))
-}
-
-pub(crate) fn uniform(dims: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
-    Tensor::rand_uniform(dims, lo, hi, &mut Rng::seed(seed))
-}
+crate::short_fns!(
+    pub(crate) fn configs(classes: usize) -> [ModelConfig; 2] => [ModelConfig::new("n", classes).unwrap(), FoloV2Config::new("n", classes).unwrap().with_iou_head(true).to_model_config().unwrap()] => "A v1 and a v2 detector config, the second with every v2 part that changes the head's inputs.";
+    pub(crate) fn random_images(dims: [usize; 4], seed: u64) -> Tensor => Tensor::rand_uniform(dims, 0.0, 1.0, &mut Rng::seed(seed));
+    pub(crate) fn uniform(dims: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor => Tensor::rand_uniform(dims, lo, hi, &mut Rng::seed(seed));
+    pub(crate) fn statistics(m: &dyn Module) -> Vec<f32> => m.named_tensors().iter().filter(|t| t.name.contains("running_")).flat_map(|t| f32v(&t.tensor)).collect() => "The running statistics of a model's norms.";
+    pub(crate) fn flat_params(m: &dyn Module) -> Vec<f32> => m.parameters().iter().flat_map(f32v).collect() => "Flattened parameter vector.";
+    fn is_task_tensor(name: &str) -> bool => ["proto.", "coef.", "kpt."].iter().any(|p| name.starts_with(p));
+);
 
 pub(crate) fn overfit_task_config(epochs: usize, imgsz: u32, lr0: f64) -> TaskTrainConfig {
     TaskTrainConfig {
@@ -124,21 +119,13 @@ pub(crate) fn assert_same(got: &Tensor, want: &Tensor, tol: f32, what: &str) {
 pub(crate) struct Damaged<D>(pub D, pub usize);
 
 impl<L: folo_data::dataset::task::TaskLabel, D: TaskDataset<L>> TaskDataset<L> for Damaged<D> {
-    fn len(&self) -> usize {
-        self.1
-    }
-    fn get(&self, index: usize) -> folo_data::Result<folo_data::dataset::task::TaskSample<L>> {
-        if index == 1 { Err(folo_data::DataError::Config("damaged".into())) } else { self.0.get(index) }
-    }
-    fn labels(&self, index: usize) -> &[L] {
-        self.0.labels(index)
-    }
-    fn class_names(&self) -> &[String] {
-        self.0.class_names()
-    }
-    fn layout(&self) -> &L::Layout {
-        self.0.layout()
-    }
+    crate::short_fns!(
+        fn len(&self) -> usize => self.1;
+        fn get(&self, index: usize) -> folo_data::Result<folo_data::dataset::task::TaskSample<L>> => if index == 1 { Err(folo_data::DataError::Config("damaged".into())) } else { self.0.get(index) };
+        fn labels(&self, index: usize) -> &[L] => self.0.labels(index);
+        fn class_names(&self) -> &[String] => self.0.class_names();
+        fn layout(&self) -> &L::Layout => self.0.layout();
+    );
 }
 
 /// The first training batch of `data`.
@@ -204,16 +191,7 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
     assert_grad_norms_close(&got, &want, tol, 1e-6);
 }
 
-/// The running statistics of a model's norms.
-pub(crate) fn statistics(m: &dyn Module) -> Vec<f32> {
-    m.named_tensors().iter().filter(|t| t.name.contains("running_")).flat_map(|t| f32v(&t.tensor)).collect()
-}
-
-/// Flattened parameter vector and Euclidean EMA lag ratio `||avg - cur|| / ||start - cur||`.
-pub(crate) fn flat_params(m: &dyn Module) -> Vec<f32> {
-    m.parameters().iter().flat_map(f32v).collect()
-}
-
+/// Euclidean EMA lag ratio `||avg - cur|| / ||start - cur||`.
 pub(crate) fn ema_lag_ratio(start: &[f32], average: &[f32], current: &[f32]) -> f32 {
     let dist = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
     dist(average, current) / dist(start, current)
@@ -567,10 +545,6 @@ fn check_background_batch<M: TaskModel>(model: &M, images: &Tensor, cfg: &M::Los
     for (name, p) in model.named_parameters().into_iter().filter(|(n, _)| is_task_tensor(n)) {
         assert!(grads.get(&p).is_none_or(|g| f32v(g).iter().all(|v| *v == 0.0)), "gradient of {name}");
     }
-}
-
-fn is_task_tensor(name: &str) -> bool {
-    ["proto.", "coef.", "kpt."].iter().any(|p| name.starts_with(p))
 }
 
 #[test]

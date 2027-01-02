@@ -141,24 +141,11 @@ impl Graph {
         outputs
     }
 
-    pub(super) fn node(
-        &mut self,
-        op: &'static str,
-        name: &str,
-        inputs: &[&str],
-        attrs: &[(&str, AttrValue)],
-    ) -> String {
-        let [out] = self.node_n(op, name, inputs, attrs);
-        out
-    }
-
-    pub(super) fn op(&mut self, op: &'static str, name: &str, inputs: &[&str]) -> String {
-        self.node(op, name, inputs, &[])
-    }
-
-    pub(super) fn is_half(&self) -> bool {
-        self.elem == DataType::Float16
-    }
+    crate::short_fns!(
+        pub(super) fn node(&mut self, op: &'static str, name: &str, inputs: &[&str], attrs: &[(&str, AttrValue)]) -> String => { let [out] = self.node_n(op, name, inputs, attrs); out } => "Emit a single-output ONNX node.";
+        pub(super) fn op(&mut self, op: &'static str, name: &str, inputs: &[&str]) -> String => self.node(op, name, inputs, &[]) => "Emit a single-output ONNX node without attributes.";
+        pub(super) fn is_half(&self) -> bool => self.elem == DataType::Float16 => "Whether the graph uses FP16 weights and activations.";
+    );
 
     fn initializer<const N: usize>(
         &mut self,
@@ -233,22 +220,13 @@ impl Graph {
         Ok(name)
     }
 
-    pub(super) fn cast(&mut self, name: &str, x: &str, to: DataType) -> String {
-        self.node("Cast", name, &[x], &[("to", AttrValue::Int(to.code()))])
-    }
-    pub(super) fn cast_if(&mut self, cond: bool, name: &str, x: &str, to: DataType) -> String {
-        if cond { self.cast(name, x, to) } else { x.to_string() }
-    }
-    pub(super) fn cast_f32(&mut self, name: &str, x: &str) -> String {
-        self.cast_if(self.is_half(), name, x, DataType::Float)
-    }
-    pub(super) fn cast_f16(&mut self, name: &str, x: &str) -> String {
-        self.cast_if(self.is_half(), name, x, DataType::Float16)
-    }
-    pub(super) fn f32_weight(&mut self, name: &str, f32_name: &str, t: &Tensor) -> Result<String> {
-        let w = self.weight(name, t)?;
-        Ok(self.cast_f32(f32_name, &w))
-    }
+    crate::short_fns!(
+        pub(super) fn cast(&mut self, name: &str, x: &str, to: DataType) -> String => self.node("Cast", name, &[x], &[("to", AttrValue::Int(to.code()))]) => "Emit a `Cast` node.";
+        pub(super) fn cast_if(&mut self, cond: bool, name: &str, x: &str, to: DataType) -> String => if cond { self.cast(name, x, to) } else { x.to_string() } => "Conditionally emit a `Cast` node.";
+        pub(super) fn cast_f32(&mut self, name: &str, x: &str) -> String => self.cast_if(self.is_half(), name, x, DataType::Float) => "Cast to F32 when exporting FP16.";
+        pub(super) fn cast_f16(&mut self, name: &str, x: &str) -> String => self.cast_if(self.is_half(), name, x, DataType::Float16) => "Cast to F16 when exporting FP16.";
+        pub(super) fn f32_weight(&mut self, name: &str, f32_name: &str, t: &Tensor) -> Result<String> => { let w = self.weight(name, t)?; Ok(self.cast_f32(f32_name, &w)) } => "Emit a weight initializer cast to F32 when exporting FP16.";
+    );
     pub(super) fn conv_branch(
         &mut self,
         p: &str,
@@ -346,10 +324,16 @@ impl Graph {
         })
     }
 
-    pub(super) fn concat(&mut self, name: &str, xs: &[impl AsRef<str>], axis: i64) -> String {
-        let [out] = self.node_n("Concat", name, xs, &[("axis", AttrValue::Int(axis))]);
-        out
-    }
+    crate::short_fns!(
+        pub(super) fn concat(&mut self, name: &str, xs: &[impl AsRef<str>], axis: i64) -> String => { let [out] = self.node_n("Concat", name, xs, &[("axis", AttrValue::Int(axis))]); out } => "Emit a `Concat` node.";
+        pub(super) fn slice_axis(&mut self, name: &str, x: &str, axis: i64, start: i64, end: i64) -> String => { let (starts, ends, axes) = (self.i64_const(&[start], false), self.i64_const(&[end], false), self.i64_const(&[axis], false)); self.op("Slice", name, &[x, &starts, &ends, &axes]) } => "Emit a 1-axis `Slice` node.";
+        pub(super) fn reshape(&mut self, name: &str, x: &str, shape: &[i64]) -> String => { let s = self.i64_const(shape, false); self.op("Reshape", name, &[x, &s]) } => "Emit a `Reshape` node.";
+        pub(super) fn transpose(&mut self, name: &str, x: &str, perm: &[i64]) -> String => self.node("Transpose", name, &[x], &[("perm", ints(perm))]) => "Emit a `Transpose` node.";
+        pub(super) fn reduce_mean(&mut self, name: &str, x: &str, axes: &[i64], keepdims: bool) -> String => self.node("ReduceMean", name, &[x], &[("axes", ints(axes)), ("keepdims", AttrValue::Int(i64::from(keepdims)))]) => "Emit a `ReduceMean` node.";
+        pub(super) fn reduce_sum(&mut self, name: &str, x: &str, axes: &[i64], keepdims: bool) -> String => { let ax = self.i64_const(axes, false); self.node("ReduceSum", name, &[x, &ax], &[("keepdims", AttrValue::Int(i64::from(keepdims)))]) } => "Emit a `ReduceSum` node.";
+        pub(super) fn maxpool(&mut self, name: &str, x: &str, k: i64, pad: i64) -> String => self.node("MaxPool", name, &[x], &[("kernel_shape", ints(&[k, k])), ("strides", ints(&[1, 1])), ("pads", ints(&[pad; 4]))]) => "Emit a `MaxPool` node.";
+        pub(super) fn unsqueeze(&mut self, name: &str, x: &str, axis: i64) -> String => { let ax = self.i64_const(&[axis], false); self.op("Unsqueeze", name, &[x, &ax]) } => "Emit an `Unsqueeze` node.";
+    );
 
     pub(super) fn split_n<const N: usize>(
         &mut self,
@@ -360,45 +344,6 @@ impl Graph {
     ) -> [String; N] {
         let s = self.i64_const(sizes, false);
         self.node_n("Split", name, &[x, &s], &[("axis", AttrValue::Int(axis))])
-    }
-
-    pub(super) fn slice_axis(&mut self, name: &str, x: &str, axis: i64, start: i64, end: i64) -> String {
-        let (starts, ends, axes) =
-            (self.i64_const(&[start], false), self.i64_const(&[end], false), self.i64_const(&[axis], false));
-        self.op("Slice", name, &[x, &starts, &ends, &axes])
-    }
-
-    pub(super) fn reshape(&mut self, name: &str, x: &str, shape: &[i64]) -> String {
-        let s = self.i64_const(shape, false);
-        self.op("Reshape", name, &[x, &s])
-    }
-
-    pub(super) fn transpose(&mut self, name: &str, x: &str, perm: &[i64]) -> String {
-        self.node("Transpose", name, &[x], &[("perm", ints(perm))])
-    }
-    pub(super) fn reduce_mean(&mut self, name: &str, x: &str, axes: &[i64], keepdims: bool) -> String {
-        self.node(
-            "ReduceMean",
-            name,
-            &[x],
-            &[("axes", ints(axes)), ("keepdims", AttrValue::Int(i64::from(keepdims)))],
-        )
-    }
-    pub(super) fn reduce_sum(&mut self, name: &str, x: &str, axes: &[i64], keepdims: bool) -> String {
-        let ax = self.i64_const(axes, false);
-        self.node("ReduceSum", name, &[x, &ax], &[("keepdims", AttrValue::Int(i64::from(keepdims)))])
-    }
-    pub(super) fn maxpool(&mut self, name: &str, x: &str, k: i64, pad: i64) -> String {
-        self.node(
-            "MaxPool",
-            name,
-            &[x],
-            &[("kernel_shape", ints(&[k, k])), ("strides", ints(&[1, 1])), ("pads", ints(&[pad; 4]))],
-        )
-    }
-    pub(super) fn unsqueeze(&mut self, name: &str, x: &str, axis: i64) -> String {
-        let ax = self.i64_const(&[axis], false);
-        self.op("Unsqueeze", name, &[x, &ax])
     }
     graph_axis_ops!(softmax => "Softmax", log_softmax => "LogSoftmax");
     graph_bin_ops!(add => "Add", sub => "Sub", mul => "Mul", div => "Div");

@@ -9,41 +9,23 @@ use crate::metrics::{NUM_IOU_THRESHOLDS, accumulate_ap, iou_thresholds, recall_p
 /// Detections times truths from which an image's overlaps are computed in parallel.
 const PAR_PAIRS: usize = 64;
 
-/// AP of one class that has ground truth.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ClassAp {
-    /// Class index.
-    pub class: u32,
-    /// AP at overlap 0.5.
-    pub map50: f32,
-    /// AP averaged over overlaps 0.50:0.05:0.95.
-    pub map50_95: f32,
-    /// AP at each overlap threshold.
-    pub ap: Vec<f32>,
-    /// Ground truths that count.
-    pub truths: u64,
-    /// Detections that entered AP.
-    pub preds: u64,
-}
-
-/// COCO AP with overlaps of masks (IoU) or keypoints (OKS).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ApReport {
-    /// Mean AP at overlap 0.5.
-    pub map50: f32,
-    /// Mean AP over overlaps 0.50:0.05:0.95.
-    pub map50_95: f32,
-    /// Mean AP at each overlap threshold.
-    pub map_per_iou: Vec<f32>,
-    /// Mean, over the classes, of the recall reached at each overlap threshold, averaged over the thresholds
-    /// (COCO's AR for the evaluator's detection limit).
-    pub recall: f32,
-    /// Images evaluated.
-    pub num_images: u64,
-    /// Ground truths that count.
-    pub num_truths: u64,
-    /// The classes with ground truth.
-    pub per_class: Vec<ClassAp>,
+pub_structs! {
+    /// AP of one class that has ground truth.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ClassAp {
+        pub class: u32 => "Class index.", pub map50: f32 => "AP at overlap 0.5.",
+        pub map50_95: f32 => "AP averaged over overlaps 0.50:0.05:0.95.", pub ap: Vec<f32> => "AP at each overlap threshold.",
+        pub truths: u64 => "Ground truths that count.", pub preds: u64 => "Detections that entered AP.",
+    }
+    /// COCO AP with overlaps of masks (IoU) or keypoints (OKS).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ApReport {
+        pub map50: f32 => "Mean AP at overlap 0.5.", pub map50_95: f32 => "Mean AP over overlaps 0.50:0.05:0.95.",
+        pub map_per_iou: Vec<f32> => "Mean AP at each overlap threshold.",
+        pub recall: f32 => "Mean, over the classes, of the recall reached at each overlap threshold, averaged over the thresholds (COCO's AR for the evaluator's detection limit).",
+        pub num_images: u64 => "Images evaluated.", pub num_truths: u64 => "Ground truths that count.",
+        pub per_class: Vec<ClassAp> => "The classes with ground truth.",
+    }
 }
 
 /// A detection to match: its class and score.

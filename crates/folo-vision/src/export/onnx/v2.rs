@@ -15,26 +15,16 @@ use crate::model::v2::{
 use crate::{Error, Result};
 
 impl FoloV2Model {
-    /// Export this FOLO v2 model as an ONNX graph (opset 17), resolving dynamic axes from `opts.dynamic`.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        export_v2(self, opts)
-    }
-
-    /// Export this FOLO v2 model as an ONNX graph with independent [`DynamicAxes`], overriding `opts.dynamic`.
-    pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        export_v2_with_axes(self, opts, axes)
-    }
+    short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => export_v2(self, opts) => "Export this FOLO v2 model as an ONNX graph (opset 17), resolving dynamic axes from `opts.dynamic`.";
+        pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => export_v2_with_axes(self, opts, axes) => "Export this FOLO v2 model as an ONNX graph with independent [`DynamicAxes`], overriding `opts.dynamic`.";
+    );
 }
 
-/// Build the ONNX model of a fused [`FoloV2Model`], deriving dynamic axes from `opts.dynamic`.
-pub fn export_v2(model: &FoloV2Model, opts: &OnnxOptions) -> Result<OnnxExport> {
-    export_v2_with_axes(model, opts, opts.dynamic_axes())
-}
-
-/// Build the ONNX model of a fused [`FoloV2Model`] with explicit [`DynamicAxes`], overriding `opts.dynamic`.
-pub fn export_v2_with_axes(model: &FoloV2Model, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    build_export(ExportModel::V2(model), opts, axes, false, None)
-}
+short_fns!(
+    pub fn export_v2(model: &FoloV2Model, opts: &OnnxOptions) -> Result<OnnxExport> => export_v2_with_axes(model, opts, opts.dynamic_axes()) => "Build the ONNX model of a fused [`FoloV2Model`], deriving dynamic axes from `opts.dynamic`.";
+    pub fn export_v2_with_axes(model: &FoloV2Model, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => build_export(ExportModel::V2(model), opts, axes, false, None) => "Build the ONNX model of a fused [`FoloV2Model`] with explicit [`DynamicAxes`], overriding `opts.dynamic`.";
+);
 
 pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model, decode: bool) {
     let cfg = model.config();

@@ -11,25 +11,22 @@ use crate::task_head::BatchLoss;
 use crate::tasks::fit::{FitConfig, Fitter, check_class_count, fitter_accessors};
 use crate::tasks::host_f32;
 
-/// Settings of a classification training run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ClassifyTrainConfig {
-    /// Epochs, optimizer and schedule.
-    pub fit: FitConfig,
-    /// Share of each target spread over all classes, in `[0, 1)` ([`classification_loss`]).
-    pub label_smoothing: f32,
-}
+pub_structs! {
+    /// Settings of a classification training run.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct ClassifyTrainConfig {
+        pub fit: FitConfig => "Epochs, optimizer and schedule.",
+        pub label_smoothing: f32 => "Share of each target spread over all classes, in `[0, 1)` ([`classification_loss`]).",
+    }
 
-/// What one epoch of [`ClassifyTrainer::fit`] gave.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ClassifyEpochReport {
-    /// Epoch number, from 0.
-    pub epoch: u32,
-    /// Mean training loss.
-    pub loss: f32,
-    /// Validation metrics, when there is a validation set.
-    pub val: Option<ClassifyReport>,
+    /// What one epoch of [`ClassifyTrainer::fit`] gave.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ClassifyEpochReport {
+        pub epoch: u32 => "Epoch number, from 0.",
+        pub loss: f32 => "Mean training loss.",
+        pub val: Option<ClassifyReport> => "Validation metrics, when there is a validation set.",
+    }
 }
 
 /// Trains a classifier on the CPU or a GPU: the model's device when the trainer is built.

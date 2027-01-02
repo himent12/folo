@@ -28,86 +28,47 @@ pub const FOLO2_CAUTIOUS_WEIGHT_DECAY: f64 = 0.004;
 /// Default optimal-transport Wasserstein-1 weight paired with DFL (`loss.dfl_ot_weight`) in [`TrainConfig::for_arch`].
 pub const DEFAULT_DFL_OT_WEIGHT: f32 = 0.25;
 
-/// `optimizer`: `auto`, `sgd`, `adamw` or `musgd` (docs/MODEL.md §8.2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OptimizerChoice {
-    /// MuSGD for CNN runs (`auto_rule` 4–7; rule 6 raises `lr0` to `0.012` for `folo2-*` from scratch), and
-    /// AdamW (`lr0 = 5e-4`, `wd = 0.05`, `backbone_lr_scale = 0.5`, `backbone_layer_decay = 0.85`) for
-    /// ViT-backbone `folo2-*` runs (`auto_rule >= 7`), §8.2.
-    #[default]
-    Auto,
-    /// SGD with Nesterov momentum.
-    Sgd,
-    /// AdamW (decoupled weight decay).
-    Adamw,
-    /// MuSGD: SGD plus a Muon (orthogonalised momentum) update on conv weights.
-    Musgd,
-}
+pub_enums! {
+    /// `optimizer`: `auto`, `sgd`, `adamw` or `musgd` (docs/MODEL.md §8.2).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum OptimizerChoice {
+        #[default] Auto => "MuSGD for CNN runs (`auto_rule` 4–7; rule 6 raises `lr0` to `0.012` for `folo2-*` from scratch), and AdamW (`lr0 = 5e-4`, `wd = 0.05`, `backbone_lr_scale = 0.5`, `backbone_layer_decay = 0.85`) for ViT-backbone `folo2-*` runs (`auto_rule >= 7`), §8.2.",
+        Sgd => "SGD with Nesterov momentum.",
+        Adamw => "AdamW (decoupled weight decay).",
+        Musgd => "MuSGD: SGD plus a Muon (orthogonalised momentum) update on conv weights.",
+    }
 
-/// Learning-rate decay schedule (`lr_schedule`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LrScheduleKind {
-    /// Linear decay from `lr0` to `lr0 * lrf` after warmup (default).
-    #[default]
-    Linear,
-    /// Cosine decay from `lr0` to `lr0 * lrf` after warmup.
-    Cosine,
-    /// Warmup–Stable–Decay: holds `lr0` on a plateau, then decays over the last `wsd_decay_fraction`.
-    Wsd,
-    /// OneCycleLR (Smith & Topin 2019): cosine rise then cosine anneal with inverse momentum cycling.
-    OneCycle,
-    /// Cosine annealing with warm restarts (SGDR) over `restarts_cycles` equal post-warmup cycles.
-    CosineRestarts,
+    /// Learning-rate decay schedule (`lr_schedule`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LrScheduleKind {
+        #[default] Linear => "Linear decay from `lr0` to `lr0 * lrf` after warmup (default).",
+        Cosine => "Cosine decay from `lr0` to `lr0 * lrf` after warmup.",
+        Wsd => "Warmup–Stable–Decay: holds `lr0` on a plateau, then decays over the last `wsd_decay_fraction`.",
+        OneCycle => "OneCycleLR (Smith & Topin 2019): cosine rise then cosine anneal with inverse momentum cycling.",
+        CosineRestarts => "Cosine annealing with warm restarts (SGDR) over `restarts_cycles` equal post-warmup cycles.",
+    }
+
+    /// Decay tail shape for [`LrScheduleKind::Wsd`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum WsdTailKind {
+        #[default] Cosine => "Half-cosine decay from `1.0` to `lrf` (default).",
+        Linear => "Linear decay from `1.0` to `lrf`.",
+        Sqrt => "`1 - sqrt(u)` decay from `1.0` to `lrf`.",
+    }
 }
 
 impl LrScheduleKind {
-    /// Lowercase snake_case name matching serde and `folo.sched.type`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Linear => "linear",
-            Self::Cosine => "cosine",
-            Self::Wsd => "wsd",
-            Self::OneCycle => "one_cycle",
-            Self::CosineRestarts => "cosine_restarts",
-        }
+    short_fns! {
+        pub fn as_str(self) -> &'static str => match self { Self::Linear => "linear", Self::Cosine => "cosine", Self::Wsd => "wsd", Self::OneCycle => "one_cycle", Self::CosineRestarts => "cosine_restarts" } => "Lowercase snake_case name matching serde and `folo.sched.type`.";
+        pub fn into_decay_kind(self) -> folo_nn::DecayKind => match self { Self::Linear => folo_nn::DecayKind::Linear, Self::Cosine => folo_nn::DecayKind::Cosine, Self::Wsd => folo_nn::DecayKind::Wsd, Self::OneCycle => folo_nn::DecayKind::OneCycle, Self::CosineRestarts => folo_nn::DecayKind::CosineRestarts } => "Corresponding [`folo_nn::DecayKind`].";
     }
-
-    /// Corresponding [`folo_nn::DecayKind`].
-    pub fn into_decay_kind(self) -> folo_nn::DecayKind {
-        match self {
-            Self::Linear => folo_nn::DecayKind::Linear,
-            Self::Cosine => folo_nn::DecayKind::Cosine,
-            Self::Wsd => folo_nn::DecayKind::Wsd,
-            Self::OneCycle => folo_nn::DecayKind::OneCycle,
-            Self::CosineRestarts => folo_nn::DecayKind::CosineRestarts,
-        }
-    }
-}
-
-/// Decay tail shape for [`LrScheduleKind::Wsd`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WsdTailKind {
-    /// Half-cosine decay from `1.0` to `lrf` (default).
-    #[default]
-    Cosine,
-    /// Linear decay from `1.0` to `lrf`.
-    Linear,
-    /// `1 - sqrt(u)` decay from `1.0` to `lrf`.
-    Sqrt,
 }
 
 impl WsdTailKind {
-    /// Corresponding [`folo_nn::WsdTail`].
-    pub fn into_nn(self) -> folo_nn::WsdTail {
-        match self {
-            Self::Cosine => folo_nn::WsdTail::Cosine,
-            Self::Linear => folo_nn::WsdTail::Linear,
-            Self::Sqrt => folo_nn::WsdTail::Sqrt,
-        }
-    }
+    short_fns!(pub fn into_nn(self) -> folo_nn::WsdTail => match self { Self::Cosine => folo_nn::WsdTail::Cosine, Self::Linear => folo_nn::WsdTail::Linear, Self::Sqrt => folo_nn::WsdTail::Sqrt } => "Corresponding [`folo_nn::WsdTail`].";);
 }
 
 macro_rules! config_struct {
@@ -463,57 +424,50 @@ config_struct! {
     pub cautious: bool = false,
 }
 
-/// An `f32` as the `f64` of its shortest decimal form (`0.01f32` → `0.01`).
-pub fn f32_decimal(v: f32) -> f64 {
-    v.to_string().parse().unwrap_or(v as f64)
+short_fns! {
+    pub fn f32_decimal(v: f32) -> f64 => v.to_string().parse().unwrap_or(v as f64) => "An `f32` as the `f64` of its shortest decimal form (`0.01f32` → `0.01`).";
+    fn is_default_lora_alpha(v: &f32) -> bool => *v == DEFAULT_LORA_ALPHA;
+    fn legacy_warmup_floor() -> u64 => folo_nn::WARMUP_FLOOR;
+    fn legacy_auto_rule() -> u32 => 1;
+    fn legacy_muon_ortho() -> folo_nn::optim::MuonOrtho => folo_nn::optim::MuonOrtho::Ns5;
+    fn legacy_musgd_config() -> MuSgdConfig => MuSgdConfig { ortho: legacy_muon_ortho(), ..MuSgdConfig::default() };
+    fn is_one(v: &f64) -> bool => *v == 1.0;
+    fn one() -> f64 => 1.0;
+    fn default_one() -> usize => 1;
+    fn default_sparse_cdn_groups() -> usize => crate::model::v2::DEFAULT_SPARSE_CDN_GROUPS;
+    fn is_default_sparse_cdn_groups(v: &usize) -> bool => *v == default_sparse_cdn_groups();
+    fn is_zero<T: Default + PartialEq>(v: &T) -> bool => *v == T::default();
+    pub fn default_workers() -> usize => std::thread::available_parallelism().map_or(4, |n| n.get().min(16)) => "`min(available cores, 16)`.";
 }
 
-macro_rules! serde_fns {
-    ($($name:ident($($a:ident: $at:ty),*) -> $ret:ty => $body:expr;)*) => {
-        $(fn $name($($a: $at),*) -> $ret { $body })*
-    };
-}
-serde_fns! {
-    is_default_lora_alpha(v: &f32) -> bool => *v == DEFAULT_LORA_ALPHA;
-    legacy_warmup_floor() -> u64 => folo_nn::WARMUP_FLOOR;
-    legacy_auto_rule() -> u32 => 1;
-    legacy_muon_ortho() -> folo_nn::optim::MuonOrtho => folo_nn::optim::MuonOrtho::Ns5;
-    legacy_musgd_config() -> MuSgdConfig => MuSgdConfig { ortho: legacy_muon_ortho(), ..MuSgdConfig::default() };
-    is_one(v: &f64) -> bool => *v == 1.0;
-    one() -> f64 => 1.0;
-    default_one() -> usize => 1;
-    default_sparse_cdn_groups() -> usize => crate::model::v2::DEFAULT_SPARSE_CDN_GROUPS;
-    is_default_sparse_cdn_groups(v: &usize) -> bool => *v == default_sparse_cdn_groups();
-}
-fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
-    *v == T::default()
-}
-
-/// `min(available cores, 16)`.
-pub fn default_workers() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get().min(16))
-}
-
-/// What the optimizer settings resolve to for a given training set (docs/MODEL.md §8.2).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ResolvedOptim {
-    /// SGD, AdamW or MuSGD.
-    pub kind: OptimKind,
-    /// Base LR of every group.
-    pub lr0: f64,
-    /// SGD μ / AdamW β1 after warmup.
-    pub momentum: f64,
-    /// `bias`-group LR at iteration 0.
-    pub warmup_bias_lr: f64,
-    /// MuSGD's step weights (used only by MuSGD).
-    pub musgd: folo_nn::optim::MuSgdWeights,
+pub_structs! {
+    /// What the optimizer settings resolve to for a given training set (docs/MODEL.md §8.2).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ResolvedOptim {
+        pub kind: OptimKind => "SGD, AdamW or MuSGD.",
+        pub lr0: f64 => "Base LR of every group.",
+        pub momentum: f64 => "SGD μ / AdamW β1 after warmup.",
+        pub warmup_bias_lr: f64 => "`bias`-group LR at iteration 0.",
+        pub musgd: folo_nn::optim::MuSgdWeights => "MuSGD's step weights (used only by MuSGD).",
+    }
 }
 
 impl TrainConfig {
-    /// Default training configuration for `arch` (`"folo-*"` or `"folo2-*"`, docs/MODEL.md §11.5).
-    pub fn for_arch(arch: impl Into<String>) -> Self {
-        Self::for_arch_and_optimizer(arch, OptimizerChoice::Auto)
+    short_fns! {
+        pub fn for_arch(arch: impl Into<String>) -> Self => Self::for_arch_and_optimizer(arch, OptimizerChoice::Auto) => "Default training configuration for `arch` (`\"folo-*\"` or `\"folo2-*\"`, docs/MODEL.md §11.5).";
+        pub fn from_api(c: &folo_api::TrainConfig) -> Result<Self> => Self::from_api_with_arch(c, None) => "The API.md `TrainConfig` mapped onto the trainer's.";
+        pub(crate) fn varies_batch_size(&self) -> bool => self.multi_scale > 0.0 || self.rect_train => "Whether training batches differ in height or width.";
+        pub fn is_v2(&self) -> bool => self.arch.starts_with("folo2-") => "Whether `arch` selects a FOLO v2-Iso model (`folo2-n` … `folo2-x`).";
+        pub fn scale(&self) -> Result<&str> => super::auto_batch::parse_scale(&self.arch) => "The scale letter of `arch` (`folo-n` or `folo2-n` → `n`).";
+        pub fn effective_lr_schedule(&self) -> LrScheduleKind => if self.lr_schedule == LrScheduleKind::Linear && self.cos_lr { LrScheduleKind::Cosine } else { self.lr_schedule } => "Effective LR schedule: honours legacy `cos_lr = true` when `lr_schedule` is left at `Linear`.";
+        pub fn accumulate(&self) -> usize => folo_nn::optim::accumulate_steps(self.nbs, self.batch) => "`accumulate = max(round(nbs / batch), 1)`.";
+        pub fn val_batch(&self) -> usize => if self.val_batch == 0 { 2 * self.batch } else { self.val_batch } => "The validation batch: `val_batch`, or `2 · batch` when it is 0.";
+        pub fn resolved_train(&self, n_train: usize, num_classes: usize) -> folo_api::ResolvedTrain => { let acc = self.accumulate(); let spe = n_train.div_ceil(self.batch.max(1)).div_ceil(acc); self.resolve_optimizer(n_train, num_classes).to_api(self, acc, spe as u64) } => "docs/API.md's `Run.resolved`: what this config trains with on `n_train` images of `num_classes` classes.";
+        pub fn uses_auto_vit(&self) -> bool => self.optimizer == OptimizerChoice::Auto && self.auto_rule >= 7 && (self.v2_vit_backbone.is_some() || self.v2_convnext_backbone.is_some()) => "Whether `optimizer: auto` resolves to the AdamW + LLRD rule that ViT and ConvNeXt backbones share (`auto_rule >= 7`, docs/MODEL.md §8.2).";
+        pub fn effective_wd(&self, accumulate: usize) -> f64 => self.wd_eff.unwrap_or_else(|| effective_weight_decay(self.weight_decay, self.batch, accumulate, self.nbs)) => "The effective weight decay actually passed to the optimizer and recorded in run metadata.";
+        pub fn ema_params(&self, total_iters: u64) -> (f64, f64) => if self.transfer { folo_nn::ema_for_run(total_iters, self.ema_run_fraction) } else { (folo_nn::EMA_DECAY, folo_nn::EMA_TAU) } => "The EMA's `(decay, tau)` in a run of `total_iters` optimizer steps (docs/MODEL.md §8.5).";
     }
+
     /// Like [`TrainConfig::for_arch`], respecting an explicit [`OptimizerChoice`].
     pub fn for_arch_and_optimizer(arch: impl Into<String>, optimizer: OptimizerChoice) -> Self {
         let mut cfg = Self { arch: arch.into(), optimizer, ..Self::default() };
@@ -529,10 +483,7 @@ impl TrainConfig {
         }
         cfg
     }
-    /// The API.md `TrainConfig` mapped onto the trainer's.
-    pub fn from_api(c: &folo_api::TrainConfig) -> Result<Self> {
-        Self::from_api_with_arch(c, None)
-    }
+
     /// Like [`TrainConfig::from_api`], with an optional architecture override (e.g. `"folo2-n"`).
     pub fn from_api_with_arch(c: &folo_api::TrainConfig, arch_override: Option<&str>) -> Result<Self> {
         let opt = match c.optimizer {
@@ -579,52 +530,6 @@ impl TrainConfig {
         cfg.lrf = c.lrf.map_or(cfg.lrf, f32_decimal);
         cfg.warmup_epochs = c.warmup_epochs.map_or(cfg.warmup_epochs, f32_decimal);
         Ok(cfg)
-    }
-    /// Whether training batches differ in height or width.
-    pub(crate) fn varies_batch_size(&self) -> bool {
-        self.multi_scale > 0.0 || self.rect_train
-    }
-    /// Whether `arch` selects a FOLO v2-Iso model (`folo2-n` … `folo2-x`).
-    pub fn is_v2(&self) -> bool {
-        self.arch.starts_with("folo2-")
-    }
-    /// The scale letter of `arch` (`folo-n` or `folo2-n` → `n`).
-    pub fn scale(&self) -> Result<&str> {
-        super::auto_batch::parse_scale(&self.arch)
-    }
-
-    /// Effective LR schedule: honours legacy `cos_lr = true` when `lr_schedule` is left at `Linear`.
-    pub fn effective_lr_schedule(&self) -> LrScheduleKind {
-        if self.lr_schedule == LrScheduleKind::Linear && self.cos_lr {
-            LrScheduleKind::Cosine
-        } else {
-            self.lr_schedule
-        }
-    }
-
-    /// `accumulate = max(round(nbs / batch), 1)`.
-    pub fn accumulate(&self) -> usize {
-        folo_nn::optim::accumulate_steps(self.nbs, self.batch)
-    }
-
-    /// The validation batch: `val_batch`, or `2 · batch` when it is 0.
-    pub fn val_batch(&self) -> usize {
-        if self.val_batch == 0 { 2 * self.batch } else { self.val_batch }
-    }
-
-    /// docs/API.md's `Run.resolved`: what this config trains with on `n_train` images of `num_classes` classes.
-    pub fn resolved_train(&self, n_train: usize, num_classes: usize) -> folo_api::ResolvedTrain {
-        let accumulate = self.accumulate();
-        let spe = n_train.div_ceil(self.batch.max(1)).div_ceil(accumulate);
-        self.resolve_optimizer(n_train, num_classes).to_api(self, accumulate, spe as u64)
-    }
-
-    /// Whether `optimizer: auto` resolves to the AdamW + LLRD rule that ViT and ConvNeXt backbones share
-    /// (`auto_rule >= 7`, docs/MODEL.md §8.2).
-    pub fn uses_auto_vit(&self) -> bool {
-        self.optimizer == OptimizerChoice::Auto
-            && self.auto_rule >= 7
-            && (self.v2_vit_backbone.is_some() || self.v2_convnext_backbone.is_some())
     }
 
     /// Effective `(backbone_lr_scale, backbone_layer_decay)` after applying the `auto` rule 7 defaults of ViT and ConvNeXt runs.
@@ -712,12 +617,6 @@ impl TrainConfig {
         )
     }
 
-    /// The effective weight decay actually passed to the optimizer and recorded in run metadata.
-    pub fn effective_wd(&self, accumulate: usize) -> f64 {
-        self.wd_eff
-            .unwrap_or_else(|| effective_weight_decay(self.weight_decay, self.batch, accumulate, self.nbs))
-    }
-
     /// Resolved `(decoupled_wd, cautious_wd, effective_wd)` for `resolved_kind`.
     pub(crate) fn resolved_wd_mode(&self, kind: OptimKind, acc: usize) -> (bool, bool, f64) {
         let is_cautious_default = (self.weight_decay - FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12;
@@ -743,15 +642,6 @@ impl TrainConfig {
             }
         }
         (self.decoupled_wd, self.cautious_wd, self.effective_wd(acc))
-    }
-
-    /// The EMA's `(decay, tau)` in a run of `total_iters` optimizer steps (docs/MODEL.md §8.5).
-    pub fn ema_params(&self, total_iters: u64) -> (f64, f64) {
-        if self.transfer {
-            folo_nn::ema_for_run(total_iters, self.ema_run_fraction)
-        } else {
-            (folo_nn::EMA_DECAY, folo_nn::EMA_TAU)
-        }
     }
 }
 

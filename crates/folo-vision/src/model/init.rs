@@ -18,32 +18,12 @@ pub struct Init<'a> {
 }
 
 impl<'a> Init<'a> {
-    /// docs/MODEL.md's BatchNorm defaults (`eps = 1e-3`, `momentum = 0.03`).
-    pub fn new(rng: &'a mut Rng) -> Self {
-        Init { rng, bn_eps: BN_EPS, bn_momentum: BN_MOMENTUM }
-    }
-
-    /// `Conv(c1→c2, k, s, g, act)` (MODEL.md §2.1).
-    pub fn conv_with(
-        &mut self,
-        c1: usize,
-        c2: usize,
-        k: usize,
-        s: usize,
-        g: usize,
-        act: Activation,
-    ) -> ConvBnAct {
-        self.layers().conv_with(c1, c2, k, s, g, act)
-    }
-
-    /// `Conv(c1→c2, k, s)` with SiLU.
-    pub fn conv(&mut self, c1: usize, c2: usize, k: usize, s: usize) -> ConvBnAct {
-        self.layers().conv(c1, c2, k, s)
-    }
-
-    pub(super) fn layers(&mut self) -> LayerInit<'_> {
-        LayerInit::Seeded(Init { rng: self.rng, ..*self })
-    }
+    crate::short_fns!(
+        pub fn new(rng: &'a mut Rng) -> Self => Init { rng, bn_eps: BN_EPS, bn_momentum: BN_MOMENTUM } => "docs/MODEL.md's BatchNorm defaults (`eps = 1e-3`, `momentum = 0.03`).";
+        pub fn conv_with(&mut self, c1: usize, c2: usize, k: usize, s: usize, g: usize, act: Activation) -> ConvBnAct => self.layers().conv_with(c1, c2, k, s, g, act) => "`Conv(c1→c2, k, s, g, act)` (MODEL.md §2.1).";
+        pub fn conv(&mut self, c1: usize, c2: usize, k: usize, s: usize) -> ConvBnAct => self.layers().conv(c1, c2, k, s) => "`Conv(c1→c2, k, s)` with SiLU.";
+        pub(super) fn layers(&mut self) -> LayerInit<'_> => LayerInit::Seeded(Init { rng: self.rng, ..*self }) => "Borrow as a seeded [`LayerInit`].";
+    );
 }
 
 /// Strict inference loads and EMA copies overwrite every weight. Keep their placeholders
@@ -113,9 +93,11 @@ impl LayerInit<'_> {
         }
     }
 
-    pub(super) fn conv(&mut self, c1: usize, c2: usize, k: usize, s: usize) -> ConvBnAct {
-        self.conv_with(c1, c2, k, s, 1, Activation::Silu)
-    }
+    crate::short_fns!(
+        pub(super) fn conv(&mut self, c1: usize, c2: usize, k: usize, s: usize) -> ConvBnAct => self.conv_with(c1, c2, k, s, 1, Activation::Silu) => "`Conv(c1→c2, k, s)` with SiLU.";
+        pub(super) fn linear(&mut self, inputs: usize, outputs: usize) -> Linear => self.linear_with_bias(inputs, outputs, true) => "Linear layer with bias.";
+        pub(super) fn linear_no_bias(&mut self, inputs: usize, outputs: usize) -> Linear => self.linear_with_bias(inputs, outputs, false) => "Linear layer without bias.";
+    );
 
     fn empty_conv(&self, cfg: Conv2dConfig, requires_grad: bool) -> Conv2d {
         let empty = |shape: &[usize]| {
@@ -133,14 +115,6 @@ impl LayerInit<'_> {
             Self::Seeded(i) => Conv2d::new(cfg, i.rng),
             Self::Load { .. } | Self::Ema(_) => self.empty_conv(cfg, true),
         }
-    }
-
-    pub(super) fn linear(&mut self, inputs: usize, outputs: usize) -> Linear {
-        self.linear_with_bias(inputs, outputs, true)
-    }
-
-    pub(super) fn linear_no_bias(&mut self, inputs: usize, outputs: usize) -> Linear {
-        self.linear_with_bias(inputs, outputs, false)
     }
 
     fn linear_with_bias(&mut self, inputs: usize, outputs: usize, bias: bool) -> Linear {

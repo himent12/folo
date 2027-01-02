@@ -29,20 +29,16 @@ pub fn default_sigmas(layout: &KeypointLayout) -> Vec<f32> {
     if layout.kpt_shape == [17, 3] { COCO_SIGMAS.to_vec() } else { vec![1.0 / k as f32; k] }
 }
 
-/// An object to find, in pixels of the image.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PoseTruth {
-    /// Class index.
-    pub class: u32,
-    /// The box.
-    pub bbox: Xyxy,
-    /// The object's area in square pixels, the scale of OKS. COCO uses the area of the outline.
-    pub area: f32,
-    /// The keypoints.
-    pub keypoints: Vec<KeypointLabel>,
-    /// A COCO crowd region: detections on it count neither as right nor as wrong for the keypoint AP. It is left out
-    /// of the box metrics.
-    pub crowd: bool,
+pub_structs! {
+    /// An object to find, in pixels of the image.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PoseTruth {
+        pub class: u32 => "Class index.",
+        pub bbox: Xyxy => "The box.",
+        pub area: f32 => "The object's area in square pixels, the scale of OKS. COCO uses the area of the outline.",
+        pub keypoints: Vec<KeypointLabel> => "The keypoints.",
+        pub crowd: bool => "A COCO crowd region: detections on it count neither as right nor as wrong for the keypoint AP. It is left out of the box metrics.",
+    }
 }
 
 impl PoseTruth {
@@ -94,16 +90,14 @@ pub fn oks(pred: &[Keypoint], truth: &PoseTruth, sigmas: &[f32]) -> f64 {
     sum / n as f64
 }
 
-/// Box and keypoint metrics of a dataset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PoseReport {
-    /// The detection metrics.
-    pub boxes: EvalReport,
-    /// AP with OKS.
-    pub keypoints: ApReport,
-    /// Images that validation left out.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unreadable: Vec<Unreadable>,
+pub_structs! {
+    /// Box and keypoint metrics of a dataset.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct PoseReport {
+        pub boxes: EvalReport => "The detection metrics.",
+        pub keypoints: ApReport => "AP with OKS.",
+        @skip("Vec::is_empty") pub unreadable: Vec<Unreadable> => "Images that validation left out.",
+    }
 }
 
 /// Collects detections and truths image by image. The keypoint AP follows COCO's keypoint evaluation: 20 detections

@@ -33,13 +33,42 @@ pub const IR_VERSION: i64 = 8;
 /// The input's name.
 pub const INPUT: &str = "images";
 
-/// Independent control over symbolic batch and spatial (`height`, `width`) ONNX dimensions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DynamicAxes {
-    /// Emit symbolic `"batch"` dimension instead of fixed [`OnnxOptions::batch`].
-    pub batch: bool,
-    /// Emit symbolic `"height"`, `"width"` (and `"anchors"` / `"max_det"`) and dynamic anchor grids.
-    pub hw: bool,
+crate::pub_structs! {
+    /// Independent control over symbolic batch and spatial (`height`, `width`) ONNX dimensions.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct DynamicAxes {
+        pub batch: bool => "Emit symbolic `\"batch\"` dimension instead of fixed [`OnnxOptions::batch`].",
+        pub hw: bool => "Emit symbolic `\"height\"`, `\"width\"` (and `\"anchors\"` / `\"max_det\"`) and dynamic anchor grids.",
+    }
+    /// ONNX export options.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct OnnxOptions {
+        pub height: u32 => "Input height in pixels (positive multiple of 32).",
+        pub width: u32 => "Input width in pixels (positive multiple of 32).",
+        pub batch: usize => "Fixed batch size (ignored with dynamic `batch`).",
+        pub dynamic: bool => "Symbolic batch, height and width (`DynamicAxes::ALL`).",
+        pub half: bool => "`F16` weights, input, activations and outputs.",
+        pub decode: bool => "Decode inside the graph (`detections: [B, A, 4 + nc]` or `[B, K, 6]` for `o2o`).",
+        pub max_det: usize => "`o2o` head with `decode`: detections per image (`K = min(max_det, A)`).",
+        pub head: Option<HeadMode> => "[`export_file`]: head branch to export (`None` uses the file's mode).",
+        pub metadata: BTreeMap<String, String> => "Extra `metadata_props` (exporter-owned keys always win).",
+    }
+    /// A graph input or output: name, element type and shape.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct OnnxValue {
+        pub name: String => "Value name.",
+        pub dtype: &'static str => "`float` or `float16`.",
+        pub shape: Vec<Dim> => "Shape; symbolic dimensions are named.",
+    }
+    /// Encoded ONNX model and summary metadata.
+    pub struct OnnxExport {
+        pub bytes: Vec<u8> => "Serialized `ModelProto`.",
+        pub inputs: Vec<OnnxValue> => "Graph inputs (`images`).",
+        pub outputs: Vec<OnnxValue> => "Graph outputs (`box_raw`, `cls_raw`, `iou_raw`, or `detections`).",
+        pub ops: Vec<String> => "Op type of every node, in graph order.",
+        pub initializers: usize => "Number of initializers.",
+        pub metadata: BTreeMap<String, String> => "`metadata_props` written.",
+    }
 }
 
 impl DynamicAxes {
@@ -52,20 +81,11 @@ impl DynamicAxes {
     /// Dynamic batch, height, and width.
     pub const ALL: Self = DynamicAxes { batch: true, hw: true };
 
-    /// Construct from explicit `(batch, hw)` flags.
-    pub const fn new(batch: bool, hw: bool) -> Self {
-        DynamicAxes { batch, hw }
-    }
-
-    /// Map [`OnnxOptions::dynamic`] (`true` → [`Self::ALL`], `false` → [`Self::STATIC`]).
-    pub const fn from_dynamic(dynamic: bool) -> Self {
-        DynamicAxes { batch: dynamic, hw: dynamic }
-    }
-
-    /// True if either batch or spatial dimensions are symbolic.
-    pub const fn is_any(self) -> bool {
-        self.batch || self.hw
-    }
+    crate::short_fns!(
+        pub const fn new(batch: bool, hw: bool) -> Self => DynamicAxes { batch, hw } => "Construct from explicit `(batch, hw)` flags.";
+        pub const fn from_dynamic(dynamic: bool) -> Self => DynamicAxes { batch: dynamic, hw: dynamic } => "Map [`OnnxOptions::dynamic`] (`true` → [`Self::ALL`], `false` → [`Self::STATIC`]).";
+        pub const fn is_any(self) -> bool => self.batch || self.hw => "True if either batch or spatial dimensions are symbolic.";
+    );
 
     pub(super) fn input_dims(self, opts: &OnnxOptions) -> (Dim, Dim, Dim) {
         let bdim = if self.batch { Dim::Param("batch".into()) } else { Dim::Value(opts.batch) };
@@ -76,29 +96,6 @@ impl DynamicAxes {
         };
         (bdim, hdim, wdim)
     }
-}
-
-/// ONNX export options.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OnnxOptions {
-    /// Input height in pixels (positive multiple of 32).
-    pub height: u32,
-    /// Input width in pixels (positive multiple of 32).
-    pub width: u32,
-    /// Fixed batch size (ignored with dynamic `batch`).
-    pub batch: usize,
-    /// Symbolic batch, height and width (`DynamicAxes::ALL`).
-    pub dynamic: bool,
-    /// `F16` weights, input, activations and outputs.
-    pub half: bool,
-    /// Decode inside the graph (`detections: [B, A, 4 + nc]` or `[B, K, 6]` for `o2o`).
-    pub decode: bool,
-    /// `o2o` head with `decode`: detections per image (`K = min(max_det, A)`).
-    pub max_det: usize,
-    /// [`export_file`]: head branch to export (`None` uses the file's mode).
-    pub head: Option<HeadMode>,
-    /// Extra `metadata_props` (exporter-owned keys always win).
-    pub metadata: BTreeMap<String, String>,
 }
 
 /// `[width, height]` of a graph at `imgsz`. Without a `frame` it is a square. With the `[width, height]` of a camera's
@@ -136,37 +133,12 @@ impl OnnxOptions {
                 "ONNX export: {what} {v} must be a positive multiple of {stride}"
             );
         }
-        config_error_if!(self.batch == 0, "ONNX export: batch must be at least 1");
-        config_error_if!(self.max_det == 0, "ONNX export: max_det must be at least 1");
+        crate::config_checks! {
+            self.batch == 0 => "ONNX export: batch must be at least 1";
+            self.max_det == 0 => "ONNX export: max_det must be at least 1";
+        }
         Ok(())
     }
-}
-
-/// A graph input or output: name, element type and shape.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OnnxValue {
-    /// Value name.
-    pub name: String,
-    /// `float` or `float16`.
-    pub dtype: &'static str,
-    /// Shape; symbolic dimensions are named.
-    pub shape: Vec<Dim>,
-}
-
-/// Encoded ONNX model and summary metadata.
-pub struct OnnxExport {
-    /// Serialized `ModelProto`.
-    pub bytes: Vec<u8>,
-    /// Graph inputs (`images`).
-    pub inputs: Vec<OnnxValue>,
-    /// Graph outputs (`box_raw`, `cls_raw`, `iou_raw`, or `detections`).
-    pub outputs: Vec<OnnxValue>,
-    /// Op type of every node, in graph order.
-    pub ops: Vec<String>,
-    /// Number of initializers.
-    pub initializers: usize,
-    /// `metadata_props` written.
-    pub metadata: BTreeMap<String, String>,
 }
 
 impl OnnxExport {
@@ -203,42 +175,23 @@ impl OnnxExport {
 }
 
 impl FoloModel {
-    /// Export this fused v1 model as an ONNX graph, deriving dynamic axes from `opts.dynamic`.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        export(self, opts)
-    }
-
-    /// Export this fused v1 model as an ONNX graph with independent [`DynamicAxes`].
-    pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        export_with_axes(self, opts, axes)
-    }
+    crate::short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => export(self, opts) => "Export this fused v1 model as an ONNX graph, deriving dynamic axes from `opts.dynamic`.";
+        pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => export_with_axes(self, opts, axes) => "Export this fused v1 model as an ONNX graph with independent [`DynamicAxes`].";
+    );
 }
 
 impl Detector {
-    /// Export this fused detector (`folo-*` or `folo2-*`) as an ONNX graph.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        export_detector(self, opts)
-    }
-
-    /// Export this fused detector as an ONNX graph with independent [`DynamicAxes`].
-    pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        export_detector_with_axes(self, opts, axes)
-    }
+    crate::short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => export_detector(self, opts) => "Export this fused detector (`folo-*` or `folo2-*`) as an ONNX graph.";
+        pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => export_detector_with_axes(self, opts, axes) => "Export this fused detector as an ONNX graph with independent [`DynamicAxes`].";
+    );
 }
 
-/// Build the ONNX model of a fused [`Detector`], deriving dynamic axes from `opts.dynamic`.
-pub fn export_detector(model: &Detector, opts: &OnnxOptions) -> Result<OnnxExport> {
-    export_detector_with_axes(model, opts, opts.dynamic_axes())
-}
-
-/// Build the ONNX model of a fused [`Detector`] with independent [`DynamicAxes`].
-pub fn export_detector_with_axes(
-    model: &Detector,
-    opts: &OnnxOptions,
-    axes: DynamicAxes,
-) -> Result<OnnxExport> {
-    build_export(model.into(), opts, axes, false, None)
-}
+crate::short_fns!(
+    pub fn export_detector(model: &Detector, opts: &OnnxOptions) -> Result<OnnxExport> => export_detector_with_axes(model, opts, opts.dynamic_axes()) => "Build the ONNX model of a fused [`Detector`], deriving dynamic axes from `opts.dynamic`.";
+    pub fn export_detector_with_axes(model: &Detector, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => build_export(model.into(), opts, axes, false, None) => "Build the ONNX model of a fused [`Detector`] with independent [`DynamicAxes`].";
+);
 
 /// Export a fused F32 detector with each top-down 1×1 projection split across resolutions.
 ///
@@ -274,22 +227,14 @@ impl<'a> From<&'a Detector> for ExportModel<'a> {
     }
 }
 
-/// Load a `.folo` file for inference on CPU, fuse it, and export to ONNX.
-pub fn export_file(file: &ModelFile, opts: &OnnxOptions) -> Result<OnnxExport> {
-    export_file_with_axes(file, opts, opts.dynamic_axes())
-}
-
-/// [`export_file`] with independent [`DynamicAxes`].
-pub fn export_file_with_axes(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    export_detector_with_axes(&load_for_export(file, opts)?, opts, axes)
-}
-
-/// Load and fuse the selected head of a detector file as for [`export_file_with_axes`], then
-/// emit the F32 graph described in [`export_projected`].
-pub fn export_projected_file(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    check_projection_precision(opts)?;
-    build_export((&load_for_export(file, opts)?).into(), opts, axes, true, None)
-}
+crate::short_fns!(
+    pub fn export_file(file: &ModelFile, opts: &OnnxOptions) -> Result<OnnxExport> => export_file_with_axes(file, opts, opts.dynamic_axes()) => "Load a `.folo` file for inference on CPU, fuse it, and export to ONNX.";
+    pub fn export_file_with_axes(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => export_detector_with_axes(&load_for_export(file, opts)?, opts, axes) => "[`export_file`] with independent [`DynamicAxes`].";
+    pub fn export_projected_file(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => { check_projection_precision(opts)?; build_export((&load_for_export(file, opts)?).into(), opts, axes, true, None) } => "Load and fuse the selected head of a detector file as for [`export_file_with_axes`], then emit the F32 graph described in [`export_projected`].";
+    pub fn export(model: &FoloModel, opts: &OnnxOptions) -> Result<OnnxExport> => export_with_axes(model, opts, opts.dynamic_axes()) => "Build the ONNX model of a fused v1 `model`, deriving dynamic axes from `opts.dynamic`.";
+    pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => build_export(ExportModel::V1(model), opts, axes, false, None) => "Build the ONNX model of a fused v1 `model` with independent [`DynamicAxes`].";
+    fn onnx_val(name: impl Into<String>, dtype: DataType, shape: Vec<Dim>) -> OnnxValue => OnnxValue { name: name.into(), dtype: dtype.name(), shape };
+);
 
 fn load_for_export(file: &ModelFile, opts: &OnnxOptions) -> Result<Detector> {
     let (mut model, _) = Detector::from_file(file, Purpose::Inference)?;
@@ -300,25 +245,11 @@ fn load_for_export(file: &ModelFile, opts: &OnnxOptions) -> Result<Detector> {
     Ok(model)
 }
 
-/// Build the ONNX model of a fused v1 `model`, deriving dynamic axes from `opts.dynamic`.
-pub fn export(model: &FoloModel, opts: &OnnxOptions) -> Result<OnnxExport> {
-    export_with_axes(model, opts, opts.dynamic_axes())
-}
-
 // Graph values for one level or the concatenated detector outputs.
 struct HeadNames {
     boxes: String,
     classes: String,
     iou: Option<String>,
-}
-
-fn onnx_val(name: impl Into<String>, dtype: DataType, shape: Vec<Dim>) -> OnnxValue {
-    OnnxValue { name: name.into(), dtype: dtype.name(), shape }
-}
-
-/// Build the ONNX model of a fused v1 `model` with independent [`DynamicAxes`].
-pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    build_export(ExportModel::V1(model), opts, axes, false, None)
 }
 
 /// Write the common `folo.onnx.*` graph properties (excluding `names` and `strides`).

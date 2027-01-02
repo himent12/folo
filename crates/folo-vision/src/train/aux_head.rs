@@ -26,12 +26,32 @@ use crate::model::v2::{FoloV2Config, MAL_CLS_BIAS_PRIOR, ScalingV2};
 /// perturbs the main detector's weight-initialisation stream.
 const AUX_HEAD_SEED_SALT: u64 = 0x4155_5848_4541_4432; // "AUXHEAD2"
 
-/// Lightweight decoupled auxiliary branch: `Conv3×3+BN+SiLU(c_in → c_mid) → Conv1×1(c_mid → c_out)`.
-pub struct AuxBranch {
-    /// Spatial `3×3` conv + BatchNorm + SiLU (`conv0.*`).
-    pub conv0: ConvBnAct,
-    /// Output `1×1` projection with bias (`out.{weight, bias}`).
-    pub out: Conv2d,
+pub_structs! {
+    /// Lightweight decoupled auxiliary branch: `Conv3×3+BN+SiLU(c_in → c_mid) → Conv1×1(c_mid → c_out)`.
+    pub struct AuxBranch {
+        pub conv0: ConvBnAct => "Spatial `3×3` conv + BatchNorm + SiLU (`conv0.*`).",
+        pub out: Conv2d => "Output `1×1` projection with bias (`out.{weight, bias}`).",
+    }
+
+    /// One pyramid level (`p3`, `p4`, or `p5`) of [`AuxBackboneHead`].
+    pub struct AuxBackboneLevel {
+        pub box_branch: AuxBranch => "Auxiliary box regression branch (`aux_head.box.{p3,p4,p5}.*`).",
+        pub cls_branch: AuxBranch => "Auxiliary classification branch (`aux_head.cls.{p3,p4,p5}.*`).",
+        pub stride: u32 => "Spatial stride (`8`, `16`, or `32`).",
+    }
+
+    /// Training-only auxiliary detection head directly supervising FOLO v1/v2 backbone `[P3, P4, P5]` taps.
+    ///
+    /// Tensor names follow `aux_head.{box,cls}.{p3,p4,p5}.{conv0.{conv.weight,bn.*},out.{weight,bias}}`.
+    pub struct AuxBackboneHead {
+        pub levels: [AuxBackboneLevel; 3] => "Per-level `[P3, P4, P5]` auxiliary box and classification branches.",
+        pub in_channels: [usize; 3] => "Backbone input channel widths `[C_P3, C_P4, C_P5]`.",
+        pub c_box: usize => "Box branch hidden width (`Detect::box_widths` on v1, `ScalingV2::c_box` on v2).",
+        pub c_cls: usize => "Class branch hidden width (`Detect::cls_width` on v1, `ScalingV2::c_cls` on v2).",
+        pub reg_max: usize => "DFL bins per side (`reg_max`).",
+        pub num_classes: usize => "Number of detection classes.",
+        pub mal_bias_prior: bool => "Whether `cls.out.bias` uses [`MAL_CLS_BIAS_PRIOR`] instead of per-level `cls_bias_prior`.",
+    }
 }
 
 impl AuxBranch {
@@ -49,36 +69,6 @@ impl Forward for AuxBranch {
         let h = self.conv0.forward(x)?;
         self.out.forward(&h)
     }
-}
-
-/// One pyramid level (`p3`, `p4`, or `p5`) of [`AuxBackboneHead`].
-pub struct AuxBackboneLevel {
-    /// Auxiliary box regression branch (`aux_head.box.{p3,p4,p5}.*`).
-    pub box_branch: AuxBranch,
-    /// Auxiliary classification branch (`aux_head.cls.{p3,p4,p5}.*`).
-    pub cls_branch: AuxBranch,
-    /// Spatial stride (`8`, `16`, or `32`).
-    pub stride: u32,
-}
-
-/// Training-only auxiliary detection head directly supervising FOLO v1/v2 backbone `[P3, P4, P5]` taps.
-///
-/// Tensor names follow `aux_head.{box,cls}.{p3,p4,p5}.{conv0.{conv.weight,bn.*},out.{weight,bias}}`.
-pub struct AuxBackboneHead {
-    /// Per-level `[P3, P4, P5]` auxiliary box and classification branches.
-    pub levels: [AuxBackboneLevel; 3],
-    /// Backbone input channel widths `[C_P3, C_P4, C_P5]`.
-    pub in_channels: [usize; 3],
-    /// Box branch hidden width (`Detect::box_widths` on v1, `ScalingV2::c_box` on v2).
-    pub c_box: usize,
-    /// Class branch hidden width (`Detect::cls_width` on v1, `ScalingV2::c_cls` on v2).
-    pub c_cls: usize,
-    /// DFL bins per side (`reg_max`).
-    pub reg_max: usize,
-    /// Number of detection classes.
-    pub num_classes: usize,
-    /// Whether `cls.out.bias` uses [`MAL_CLS_BIAS_PRIOR`] instead of per-level `cls_bias_prior`.
-    pub mal_bias_prior: bool,
 }
 
 impl AuxBackboneHead {

@@ -19,20 +19,10 @@ use crate::loss::distill::{
 use crate::model::v2::CrossKdFeatures;
 use crate::model::{Detector, HeadMode};
 
-/// Resolve a single teacher entry to a `.folo` file or cached published weights.
-pub fn resolve_teacher(teacher: &str) -> Result<PathBuf> {
-    resolve_teacher_in(teacher, &folo_api::weights::cache_dir())
-}
-
-/// Resolve `distill.teacher` to one or more `.folo` paths.
-///
-/// If the raw string names an existing file, it is treated as a single teacher path (even if its
-/// filename contains a comma). Otherwise a comma-separated list (`path1.folo,path2.folo` or
-/// published names) resolves each entry in order for multi-teacher ensembling (equal-weight by
-/// default, or weighted via `distill.teacher_weights`).
-pub fn resolve_teachers(teacher: &str) -> Result<Vec<PathBuf>> {
-    resolve_teachers_in(teacher, &folo_api::weights::cache_dir())
-}
+short_fns!(
+    pub fn resolve_teacher(teacher: &str) -> Result<PathBuf> => resolve_teacher_in(teacher, &folo_api::weights::cache_dir()) => "Resolve a single teacher entry to a `.folo` file or cached published weights.";
+    pub fn resolve_teachers(teacher: &str) -> Result<Vec<PathBuf>> => resolve_teachers_in(teacher, &folo_api::weights::cache_dir()) => "Resolve `distill.teacher` to one or more `.folo` paths. If the raw string names an existing file, it is treated as a single teacher path (even if its filename contains a comma). Otherwise a comma-separated list (`path1.folo,path2.folo` or published names) resolves each entry in order for multi-teacher ensembling (equal-weight by default, or weighted via `distill.teacher_weights`).";
+);
 
 fn resolve_teachers_in(teacher: &str, cache: &Path) -> Result<Vec<PathBuf>> {
     if Path::new(teacher).is_file() {
@@ -109,14 +99,14 @@ fn refuse_own_checkpoint(teacher: &Path, run_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Raw head logits returned by [`Teacher::cross_forward`] when running a frozen FOLO v2 teacher's
-/// head tail on a student's [`CrossKdFeatures`].
-#[derive(Clone, Debug)]
-pub struct TeacherOutput {
-    /// `[B, 4 · reg_max, A]` cross-head DFL box logits (connected to student `box_feats`).
-    pub box_raw: Tensor,
-    /// `[B, nc, A]` cross-head class logits (connected to student `cls_feats`).
-    pub cls_raw: Tensor,
+pub_structs! {
+    /// Raw head logits returned by [`Teacher::cross_forward`] when running a frozen FOLO v2 teacher's
+    /// head tail on a student's [`CrossKdFeatures`].
+    #[derive(Clone, Debug)]
+    pub struct TeacherOutput {
+        pub box_raw: Tensor => "`[B, 4 · reg_max, A]` cross-head DFL box logits (connected to student `box_feats`).",
+        pub cls_raw: Tensor => "`[B, nc, A]` cross-head class logits (connected to student `cls_feats`).",
+    }
 }
 
 pub(super) struct Teacher {
@@ -302,38 +292,14 @@ impl Teacher {
         Ok((Self { models, weights, iou_weights, iou_teachers, dtype, cfg: cfg.clone(), sha256 }, logs))
     }
 
-    /// SHA-256 of every teacher file, in order.
-    pub(super) fn sha256(&self) -> &[String] {
-        &self.sha256
-    }
-
-    /// Number of frozen teacher models in this teacher or ensemble (`>= 1`).
-    #[cfg(test)]
-    pub fn num_teachers(&self) -> usize {
-        self.models.len()
-    }
-
-    /// Normalized per-teacher ensemble weights summing to `1.0`.
-    #[cfg(test)]
-    pub fn weights(&self) -> &[f32] {
-        &self.weights
-    }
-
-    /// Pre-normalized per-teacher IoU-head subset weights (`None` for teachers without `iou_head`).
-    #[cfg(test)]
-    pub fn iou_weights(&self) -> &[Option<f32>] {
-        &self.iou_weights
-    }
-
-    /// Neck channel widths `[C_P3, C_P4, C_P5]` of primary teacher 0 (used for CWD adapters).
-    pub(super) fn primary_neck_channels(&self) -> [usize; 3] {
-        self.models[0].neck_channels()
-    }
-
-    /// `(c_box, c_cls)` head widths of primary teacher 0 when it is a FOLO v2 model.
-    pub(super) fn primary_v2_head_widths(&self) -> Option<(usize, usize)> {
-        self.models[0].as_v2().map(|v2| (v2.head.c_box, v2.head.c_cls))
-    }
+    short_fns!(
+        pub(super) fn sha256(&self) -> &[String] => &self.sha256 => "SHA-256 of every teacher file, in order.";
+        #[cfg(test)] pub fn num_teachers(&self) -> usize => self.models.len() => "Number of frozen teacher models in this teacher or ensemble (`>= 1`).";
+        #[cfg(test)] pub fn weights(&self) -> &[f32] => &self.weights => "Normalized per-teacher ensemble weights summing to `1.0`.";
+        #[cfg(test)] pub fn iou_weights(&self) -> &[Option<f32>] => &self.iou_weights => "Pre-normalized per-teacher IoU-head subset weights (`None` for teachers without `iou_head`).";
+        pub(super) fn primary_neck_channels(&self) -> [usize; 3] => self.models[0].neck_channels() => "Neck channel widths `[C_P3, C_P4, C_P5]` of primary teacher 0 (used for CWD adapters).";
+        pub(super) fn primary_v2_head_widths(&self) -> Option<(usize, usize)> => self.models[0].as_v2().map(|v2| (v2.head.c_box, v2.head.c_cls)) => "`(c_box, c_cls)` head widths of primary teacher 0 when it is a FOLO v2 model.";
+    );
 
     pub(super) fn batch(&self, x: &Tensor) -> Result<TeacherBatch> {
         let _g = no_grad();
@@ -463,41 +429,13 @@ enum TeacherBatchKind {
 }
 
 impl TeacherBatch {
-    pub(super) fn is_host_targets(&self) -> bool {
-        matches!(self.kind, TeacherBatchKind::Targets { .. })
-    }
-
-    pub(super) fn pyramid(&self) -> Option<&[Tensor; 3]> {
-        self.pyramid.as_ref()
-    }
-
-    fn active_iou(&self, cfg: &DistillConfig) -> Option<(&Tensor, &Tensor)> {
-        (cfg.iou_gain != 0.0).then_some(self.iou.as_ref()).flatten().map(|(p, w)| (p, w))
-    }
-
-    pub(super) fn iou_loss(
-        &self,
-        student_iou_raw: &Tensor,
-        tss: f32,
-        cfg: &DistillConfig,
-    ) -> Result<Option<Tensor>> {
-        Ok(self
-            .active_iou(cfg)
-            .map(|(p, w)| iou_distill_loss(student_iou_raw, p, w, tss, cfg.iou_gain))
-            .transpose()?)
-    }
-
-    pub(super) fn iou_loss_device(
-        &self,
-        student_iou_raw: &Tensor,
-        inv_tss: &Tensor,
-        cfg: &DistillConfig,
-    ) -> Result<Option<Tensor>> {
-        Ok(self
-            .active_iou(cfg)
-            .map(|(p, w)| iou_distill_loss_with_inv_normaliser(student_iou_raw, p, w, inv_tss, cfg.iou_gain))
-            .transpose()?)
-    }
+    short_fns!(
+        pub(super) fn is_host_targets(&self) -> bool => matches!(self.kind, TeacherBatchKind::Targets { .. }) => "Whether teacher targets are precomputed on the host.";
+        pub(super) fn pyramid(&self) -> Option<&[Tensor; 3]> => self.pyramid.as_ref() => "Teacher `[P3, P4, P5]` neck pyramid for CWD.";
+        fn active_iou(&self, cfg: &DistillConfig) -> Option<(&Tensor, &Tensor)> => (cfg.iou_gain != 0.0).then_some(self.iou.as_ref()).flatten().map(|(p, w)| (p, w));
+        pub(super) fn iou_loss(&self, student_iou_raw: &Tensor, tss: f32, cfg: &DistillConfig) -> Result<Option<Tensor>> => Ok(self.active_iou(cfg).map(|(p, w)| iou_distill_loss(student_iou_raw, p, w, tss, cfg.iou_gain)).transpose()?) => "Compute host-normalized IoU distillation loss when active.";
+        pub(super) fn iou_loss_device(&self, student_iou_raw: &Tensor, inv_tss: &Tensor, cfg: &DistillConfig) -> Result<Option<Tensor>> => Ok(self.active_iou(cfg).map(|(p, w)| iou_distill_loss_with_inv_normaliser(student_iou_raw, p, w, inv_tss, cfg.iou_gain)).transpose()?) => "Compute device-normalized IoU distillation loss when active.";
+    );
 
     fn eval_loss_device(
         &self,

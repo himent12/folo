@@ -275,58 +275,23 @@ fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()
 
 macro_rules! predict_accessors {
     ($s:ident;
-     get { $($(#[$gm:meta])* $gname:ident -> $gty:ty => $gbody:expr;)* }
-     set { $($(#[$sm:meta])* $sname:ident($arg:ident: $sty:ty) => $sbody:expr;)* }) => {
-        $($(#[$gm])* pub fn $gname(&$s) -> $gty { $gbody })*
-        $($(#[$sm])* pub fn $sname(&mut $s, $arg: $sty) { $sbody })*
+     get { $($gname:ident -> $gty:ty => $gbody:expr => $gdoc:literal;)* }
+     set { $($sname:ident($arg:ident: $sty:ty) => $sbody:expr => $sdoc:literal;)* }) => {
+        $(#[doc = $gdoc] pub fn $gname(&$s) -> $gty { $gbody })*
+        $(#[doc = $sdoc] pub fn $sname(&mut $s, $arg: $sty) { $sbody })*
     };
 }
 
 impl Predictor {
-    /// Load `.folo` weights (`folo-*` or `folo2-*`; EMA when present) and fuse them.
-    pub fn open(path: impl AsRef<Path>, cfg: PredictConfig) -> Result<Self> {
-        Self::from_detector(Detector::open(path)?, cfg)
-    }
-
-    /// Load a quantized `.folo` file carrying `folo.quant` metadata for CPU int8 inference.
-    pub fn open_int8(path: impl AsRef<Path>, cfg: PredictConfig) -> Result<Self> {
-        Self::from_detector(Detector::open_int8(path)?, cfg)
-    }
-
-    /// Wrap a FOLO v1 model (fused and in eval mode).
-    pub fn new(model: FoloModel, cfg: PredictConfig) -> Result<Self> {
-        Self::from_detector(Detector::from(model), cfg)
-    }
-
-    /// Wrap a FOLO v2-Iso model ([`FoloV2Model`], fused and in eval mode).
-    pub fn new_v2(model: FoloV2Model, cfg: PredictConfig) -> Result<Self> {
-        Self::from_detector(Detector::from(model), cfg)
-    }
-
-    /// [`Predictor::new`] in half precision (with automatic f32 fallback).
-    pub fn new_f16(model: FoloModel, cfg: PredictConfig) -> Result<Self> {
-        Self::with_precision(model, cfg, Precision::F16)
-    }
-
-    /// [`Predictor::new`] at `precision`, turning off any int8 plan.
-    pub fn with_precision(model: FoloModel, cfg: PredictConfig, precision: Precision) -> Result<Self> {
-        Self::from_detector_with_precision(Detector::from(model), cfg, precision)
-    }
-
-    /// Build a [`Predictor`] configured from a [`crate::preset::ResolvedInference`] (including `multi_label`
-    /// and `refine_edges`).
-    pub fn from_resolved(model: Detector, resolved: &crate::preset::ResolvedInference) -> Result<Self> {
-        Self::from_detector(model, resolved.predict_config())?.apply_resolved_flags(resolved)
-    }
-
-    /// [`Predictor::from_resolved`] at `precision` (`F32` or `F16` with automatic fallback).
-    pub fn from_resolved_with_precision(
-        model: Detector,
-        resolved: &crate::preset::ResolvedInference,
-        precision: Precision,
-    ) -> Result<Self> {
-        Self::from_detector_with_precision(model, resolved.predict_config(), precision)?
-            .apply_resolved_flags(resolved)
+    crate::short_fns! {
+        pub fn open(path: impl AsRef<Path>, cfg: PredictConfig) -> Result<Self> => Self::from_detector(Detector::open(path)?, cfg) => "Load `.folo` weights (`folo-*` or `folo2-*`; EMA when present) and fuse them.";
+        pub fn open_int8(path: impl AsRef<Path>, cfg: PredictConfig) -> Result<Self> => Self::from_detector(Detector::open_int8(path)?, cfg) => "Load a quantized `.folo` file carrying `folo.quant` metadata for CPU int8 inference.";
+        pub fn new(model: FoloModel, cfg: PredictConfig) -> Result<Self> => Self::from_detector(Detector::from(model), cfg) => "Wrap a FOLO v1 model (fused and in eval mode).";
+        pub fn new_v2(model: FoloV2Model, cfg: PredictConfig) -> Result<Self> => Self::from_detector(Detector::from(model), cfg) => "Wrap a FOLO v2-Iso model ([`FoloV2Model`], fused and in eval mode).";
+        pub fn new_f16(model: FoloModel, cfg: PredictConfig) -> Result<Self> => Self::with_precision(model, cfg, Precision::F16) => "[`Predictor::new`] in half precision (with automatic f32 fallback).";
+        pub fn with_precision(model: FoloModel, cfg: PredictConfig, precision: Precision) -> Result<Self> => Self::from_detector_with_precision(Detector::from(model), cfg, precision) => "[`Predictor::new`] at `precision`, turning off any int8 plan.";
+        pub fn from_resolved(model: Detector, resolved: &crate::preset::ResolvedInference) -> Result<Self> => Self::from_detector(model, resolved.predict_config())?.apply_resolved_flags(resolved) => "Build a [`Predictor`] configured from a [`crate::preset::ResolvedInference`] (including `multi_label` and `refine_edges`).";
+        pub fn from_resolved_with_precision(model: Detector, resolved: &crate::preset::ResolvedInference, precision: Precision) -> Result<Self> => Self::from_detector_with_precision(model, resolved.predict_config(), precision)?.apply_resolved_flags(resolved) => "[`Predictor::from_resolved`] at `precision` (`F32` or `F16` with automatic fallback).";
     }
 
     /// Load `.folo` weights onto `device` at `precision` (falling back to f32 when f16 is unavailable).
@@ -380,51 +345,28 @@ impl Predictor {
     predict_accessors! {
         self;
         get {
-            /// The precision the model runs in.
-            precision -> Precision => if self.model.dtype() == DType::F16 { Precision::F16 } else { Precision::F32 };
-            /// Why an f16 request runs in f32 ([`f16_unavailable`]), or `None`.
-            fallback -> Option<&str> => self.fallback.as_deref();
-            /// The (fused) v1 model (panics on a `folo2-*` predictor).
-            model -> &FoloModel => self.model.as_v1().expect(
-                "Predictor::model() requires a FOLO v1 model; use Predictor::detector() or Predictor::model_v2() for folo2-*",
-            );
-            /// The (fused) detector (`folo-*` or `folo2-*`).
-            detector -> &Detector => &self.model;
-            /// The (fused) FOLO v2 model, if predicting with `folo2-*`.
-            model_v2 -> Option<&FoloV2Model> => self.model.as_v2();
-            /// Model architecture identifier (`"folo-n"`, `"folo2-n"`, ...).
-            arch -> String => self.model.arch();
-            /// Model default image size (`folo.imgsz`).
-            imgsz -> u32 => self.model.imgsz();
-            /// Class names.
-            classes -> &[String] => self.model.classes();
-            /// The settings.
-            config -> &PredictConfig => &self.cfg;
-            /// Optional per-class confidence thresholds (`class_id -> conf`).
-            per_class_conf -> Option<&BTreeMap<u32, f32>> => self.options.per_class_conf.as_ref();
-            /// Whether confidence thresholding uses inclusive (`score >= conf`) final-score semantics.
-            conf_inclusive -> bool => self.options.conf_inclusive;
-            /// Whether single-pass RGB edge refinement runs by default in [`Self::predict`], [`Self::predict_file`],
-            /// and [`Self::predict_batch`].
-            refine_edges -> bool => self.options.refine_edges;
-            /// Whether multi-label candidate extraction is enabled (`false` by default for `predict`, `true` for `val`).
-            multi_label -> bool => self.options.multi_label;
-            /// Optional pre-NMS candidate cap (`None` uses [`NmsConfig::default`]'s `max_candidates`).
-            max_nms -> Option<usize> => self.options.max_nms;
-            /// Whether GPU stages synchronize after preprocess and forward for per-stage [`Timing`].
-            detailed_timing -> bool => self.options.detailed_timing;
-            /// The device the model runs on.
-            device -> Device => self.model.device();
+            precision -> Precision => if self.model.dtype() == DType::F16 { Precision::F16 } else { Precision::F32 } => "The precision the model runs in.";
+            fallback -> Option<&str> => self.fallback.as_deref() => "Why an f16 request runs in f32 ([`f16_unavailable`]), or `None`.";
+            model -> &FoloModel => self.model.as_v1().expect("Predictor::model() requires a FOLO v1 model; use Predictor::detector() or Predictor::model_v2() for folo2-*") => "The (fused) v1 model (panics on a `folo2-*` predictor).";
+            detector -> &Detector => &self.model => "The (fused) detector (`folo-*` or `folo2-*`).";
+            model_v2 -> Option<&FoloV2Model> => self.model.as_v2() => "The (fused) FOLO v2 model, if predicting with `folo2-*`.";
+            arch -> String => self.model.arch() => "Model architecture identifier (`\"folo-n\"`, `\"folo2-n\"`, ...).";
+            imgsz -> u32 => self.model.imgsz() => "Model default image size (`folo.imgsz`).";
+            classes -> &[String] => self.model.classes() => "Class names.";
+            config -> &PredictConfig => &self.cfg => "The settings.";
+            per_class_conf -> Option<&BTreeMap<u32, f32>> => self.options.per_class_conf.as_ref() => "Optional per-class confidence thresholds (`class_id -> conf`).";
+            conf_inclusive -> bool => self.options.conf_inclusive => "Whether confidence thresholding uses inclusive (`score >= conf`) final-score semantics.";
+            refine_edges -> bool => self.options.refine_edges => "Whether single-pass RGB edge refinement runs by default in [`Self::predict`], [`Self::predict_file`], and [`Self::predict_batch`].";
+            multi_label -> bool => self.options.multi_label => "Whether multi-label candidate extraction is enabled (`false` by default for `predict`, `true` for `val`).";
+            max_nms -> Option<usize> => self.options.max_nms => "Optional pre-NMS candidate cap (`None` uses [`NmsConfig::default`]'s `max_candidates`).";
+            detailed_timing -> bool => self.options.detailed_timing => "Whether GPU stages synchronize after preprocess and forward for per-stage [`Timing`].";
+            device -> Device => self.model.device() => "The device the model runs on.";
         }
         set {
-            /// Enable or disable inclusive (`score >= conf`) final-score thresholding.
-            set_conf_inclusive(inclusive: bool) => self.options.conf_inclusive = inclusive;
-            /// Enable or disable multi-label candidate extraction on the `o2m` path.
-            set_multi_label(multi_label: bool) => self.options.multi_label = multi_label;
-            /// Cap pre-NMS candidate count (`None` uses [`NmsConfig::default`]'s `max_nms`).
-            set_max_nms(max_nms: Option<usize>) => self.options.max_nms = max_nms;
-            /// Enable or disable per-stage GPU synchronization for [`Timing`] breakdown.
-            set_detailed_timing(on: bool) => self.options.detailed_timing = on;
+            set_conf_inclusive(inclusive: bool) => self.options.conf_inclusive = inclusive => "Enable or disable inclusive (`score >= conf`) final-score thresholding.";
+            set_multi_label(multi_label: bool) => self.options.multi_label = multi_label => "Enable or disable multi-label candidate extraction on the `o2m` path.";
+            set_max_nms(max_nms: Option<usize>) => self.options.max_nms = max_nms => "Cap pre-NMS candidate count (`None` uses [`NmsConfig::default`]'s `max_nms`).";
+            set_detailed_timing(on: bool) => self.options.detailed_timing = on => "Enable or disable per-stage GPU synchronization for [`Timing`] breakdown.";
         }
     }
 
@@ -447,12 +389,6 @@ impl Predictor {
         Ok(())
     }
 
-    /// Builder attaching per-class confidence thresholds.
-    pub fn with_per_class_conf(mut self, thresholds: BTreeMap<u32, f32>) -> Result<Self> {
-        self.set_per_class_conf(Some(thresholds))?;
-        Ok(self)
-    }
-
     /// Apply every inference setting from a [`crate::preset::ResolvedInference`] (including `multi_label`
     /// and `refine_edges`).
     pub fn apply_resolved(&mut self, resolved: &crate::preset::ResolvedInference) -> Result<()> {
@@ -471,12 +407,6 @@ impl Predictor {
         Ok(())
     }
 
-    /// Builder enabling or disabling per-stage GPU synchronization for [`Timing`] breakdown.
-    pub fn with_detailed_timing(mut self, on: bool) -> Self {
-        self.options.detailed_timing = on;
-        self
-    }
-
     /// Apply a [`ThresholdCalibration`] to this predictor (installing global fallback, per-class map, and inclusive thresholding).
     pub fn apply_calibrated_thresholds(&mut self, cal: &ThresholdCalibration) -> Result<()> {
         cal.validate()?;
@@ -487,12 +417,6 @@ impl Predictor {
                 (cal.global.best_conf, Some(cal.per_class_map()), true);
         }
         Ok(())
-    }
-
-    /// Builder applying a [`ThresholdCalibration`].
-    pub fn with_calibrated_thresholds(mut self, cal: &ThresholdCalibration) -> Result<Self> {
-        self.apply_calibrated_thresholds(cal)?;
-        Ok(self)
     }
 
     fn nms_config(&self, nms_override: Option<&NmsOverride>) -> Result<NmsConfig> {
@@ -536,45 +460,16 @@ impl Predictor {
         Ok(p)
     }
 
-    /// Decode an image file and predict it.
-    pub fn predict_file(&self, path: impl AsRef<Path>) -> Result<Prediction> {
-        self.predict_file_with(path.as_ref(), |img| self.predict(img))
-    }
-
-    /// Predict one image (honoring [`Self::refine_edges`]).
-    pub fn predict(&self, img: &Image) -> Result<Prediction> {
-        self.predict_with_edges(img, self.options.refine_edges)
-    }
-
-    /// Predict a batch of images, in input order (honoring [`Self::refine_edges`]).
-    pub fn predict_batch(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
-        self.predict_images(imgs, self.options.refine_edges)
-    }
-
-    /// Predict a batch of images, optionally applying single-pass RGB edge refinement.
-    pub fn predict_batch_with_edges(&self, imgs: &[Image], refine_edges: bool) -> Result<Vec<Prediction>> {
-        self.predict_images(imgs, refine_edges)
-    }
-
-    pub(crate) fn run_with_imgsz_override(
-        &self,
-        imgs: &[&Image],
-        rect: bool,
-        imgsz: u32,
-        nms_override: Option<&NmsOverride>,
-    ) -> Result<Vec<Prediction>> {
-        self.run_view(imgs, rect, imgsz, nms_override, false)
-    }
-
-    pub(crate) fn run_view(
-        &self,
-        imgs: &[&Image],
-        rect: bool,
-        imgsz: u32,
-        nms_override: Option<&NmsOverride>,
-        mirrored: bool,
-    ) -> Result<Vec<Prediction>> {
-        self.run_chunks(imgs, rect, [imgsz; 2], nms_override, mirrored, false)
+    crate::short_fns! {
+        pub fn with_per_class_conf(mut self, thresholds: BTreeMap<u32, f32>) -> Result<Self> => { self.set_per_class_conf(Some(thresholds))?; Ok(self) } => "Builder attaching per-class confidence thresholds.";
+        pub fn with_detailed_timing(mut self, on: bool) -> Self => { self.options.detailed_timing = on; self } => "Builder enabling or disabling per-stage GPU synchronization for [`Timing`] breakdown.";
+        pub fn with_calibrated_thresholds(mut self, cal: &ThresholdCalibration) -> Result<Self> => { self.apply_calibrated_thresholds(cal)?; Ok(self) } => "Builder applying a [`ThresholdCalibration`].";
+        pub fn predict_file(&self, path: impl AsRef<Path>) -> Result<Prediction> => self.predict_file_with(path.as_ref(), |img| self.predict(img)) => "Decode an image file and predict it.";
+        pub fn predict(&self, img: &Image) -> Result<Prediction> => self.predict_with_edges(img, self.options.refine_edges) => "Predict one image (honoring [`Self::refine_edges`]).";
+        pub fn predict_batch(&self, imgs: &[Image]) -> Result<Vec<Prediction>> => self.predict_images(imgs, self.options.refine_edges) => "Predict a batch of images, in input order (honoring [`Self::refine_edges`]).";
+        pub fn predict_batch_with_edges(&self, imgs: &[Image], refine_edges: bool) -> Result<Vec<Prediction>> => self.predict_images(imgs, refine_edges) => "Predict a batch of images, optionally applying single-pass RGB edge refinement.";
+        pub(crate) fn run_with_imgsz_override(&self, imgs: &[&Image], rect: bool, imgsz: u32, nms_override: Option<&NmsOverride>) -> Result<Vec<Prediction>> => self.run_view(imgs, rect, imgsz, nms_override, false) => "Run prediction with an overridden square image size.";
+        pub(crate) fn run_view(&self, imgs: &[&Image], rect: bool, imgsz: u32, nms_override: Option<&NmsOverride>, mirrored: bool) -> Result<Vec<Prediction>> => self.run_chunks(imgs, rect, [imgsz; 2], nms_override, mirrored, false) => "Run prediction over an optionally horizontally mirrored view.";
     }
 
     /// Predict one image, explicitly choosing whether single-pass RGB edge refinement
@@ -891,17 +786,10 @@ pub struct PreparedBatch {
 }
 
 impl PreparedBatch {
-    /// Images in the batch.
-    pub fn len(&self) -> usize {
-        self.sizes.len()
-    }
-    /// Whether the batch is empty.
-    pub fn is_empty(&self) -> bool {
-        self.sizes.is_empty()
-    }
-    /// Per-image letterbox geometry matching `input` (used by browser WebGPU edge refinement).
-    pub fn letterboxes(&self) -> &[Letterbox] {
-        &self.letterboxes
+    crate::short_fns! {
+        pub fn len(&self) -> usize => self.sizes.len() => "Images in the batch.";
+        pub fn is_empty(&self) -> bool => self.sizes.is_empty() => "Whether the batch is empty.";
+        pub fn letterboxes(&self) -> &[Letterbox] => &self.letterboxes => "Per-image letterbox geometry matching `input` (used by browser WebGPU edge refinement).";
     }
 
     /// One [`Prediction`] per image from detections and a per-image timing.

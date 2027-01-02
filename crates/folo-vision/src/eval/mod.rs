@@ -24,37 +24,25 @@ use crate::boxes::iou_f64;
 use crate::metrics::{Truth, outside_coco_area};
 use crate::nms::Detection;
 
-/// Per-image detection error breakdown (`num_truths == tp + fn_count`, `num_preds == tp + fp`,
-/// `fp == localization_errors + class_confusions + duplicate_errors + background_fp`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ImageDiagnostics {
-    /// Zero-based image index in the evaluator's insertion order.
-    pub image_index: u64,
-    /// Optional caller-supplied identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_id: Option<String>,
-    /// Regular ground-truth boxes evaluated in this image.
-    pub num_truths: u32,
-    /// Non-ignored predictions evaluated in this image.
-    pub num_preds: u32,
-    /// True positives.
-    pub tp: u32,
-    /// Total false positives.
-    pub fp: u32,
-    /// False negatives (`num_truths - tp`).
-    pub fn_count: u32,
-    /// Same-class false positives with `bg_iou <= IoU < tp_iou`.
-    pub localization_errors: u32,
-    /// False positives overlapping a different-class ground truth.
-    pub class_confusions: u32,
-    /// False positives overlapping an already-matched same-class ground truth at `IoU >= tp_iou`.
-    pub duplicate_errors: u32,
-    /// False positives overlapping no ground truth at `IoU > 0 && IoU >= bg_iou`.
-    pub background_fp: u32,
-    /// Per-image F1 score (`1.0` when there are zero truths and zero FPs).
-    pub f1: f32,
-    /// Mean IoU across matched true positives (`0.0` when `tp == 0`).
-    pub mean_tp_iou: f32,
+pub_structs! {
+    /// Per-image detection error breakdown (`num_truths == tp + fn_count`, `num_preds == tp + fp`,
+    /// `fp == localization_errors + class_confusions + duplicate_errors + background_fp`).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ImageDiagnostics {
+        pub image_index: u64 => "Zero-based image index in the evaluator's insertion order.",
+        @opt pub image_id: Option<String> => "Optional caller-supplied identifier.",
+        pub num_truths: u32 => "Regular ground-truth boxes evaluated in this image.",
+        pub num_preds: u32 => "Non-ignored predictions evaluated in this image.",
+        pub tp: u32 => "True positives.",
+        pub fp: u32 => "Total false positives.",
+        pub fn_count: u32 => "False negatives (`num_truths - tp`).",
+        pub localization_errors: u32 => "Same-class false positives with `bg_iou <= IoU < tp_iou`.",
+        pub class_confusions: u32 => "False positives overlapping a different-class ground truth.",
+        pub duplicate_errors: u32 => "False positives overlapping an already-matched same-class ground truth at `IoU >= tp_iou`.",
+        pub background_fp: u32 => "False positives overlapping no ground truth at `IoU > 0 && IoU >= bg_iou`.",
+        pub f1: f32 => "Per-image F1 score (`1.0` when there are zero truths and zero FPs).",
+        pub mean_tp_iou: f32 => "Mean IoU across matched true positives (`0.0` when `tp == 0`).",
+    }
 }
 
 impl ImageDiagnostics {

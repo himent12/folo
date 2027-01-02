@@ -27,30 +27,21 @@ pub use shared_box::O2oRawOutputs;
 
 type RefinedLevel = ((Tensor, Option<Tensor>), Tensor, Vec<Tensor>);
 
-/// FOLO v2 decoupled detection head (`LazyAlignHead`).
-pub struct LazyAlignHead {
-    /// Per-level `o2m` box and class branches (`p3`, `p4`, `p5`).
-    pub levels: Vec<HeadLevelV2>,
-    /// Optional `o2o` classification branches with [`PeakSuppress`] (sharing `box_branch` with `o2m`).
-    pub o2o_cls: Option<Vec<O2oClsLevel>>,
-    /// Box branch hidden width (`32` on `n`/`s`).
-    pub c_box: usize,
-    /// Class branch hidden width (`64` on `n`/`s`).
-    pub c_cls: usize,
-    /// DFL bins per side (`16`).
-    pub reg_max: usize,
-    /// Number of classes.
-    pub num_classes: usize,
-    /// Whether the opt-in separate `iou_out` branch is present.
-    pub has_iou_head: bool,
-    /// Whether `o2o` detaches its feature inputs during training (default `true`; progressive un-detach sets `false`).
-    pub o2o_detach: bool,
-    /// Whether `cls.out.bias` uses the MAL prior (`-4.595`) instead of the plain-BCE prior.
-    pub mal_bias_prior: bool,
-    /// Optional weight-shared Looped Fine-Grained Distribution Refinement adapter (`head.fdr.*`).
-    pub fdr: Option<LoopedFdrHead>,
-    /// Optional Top-K Sparse Multi-Scale Box-Edge + Geometry-Biased Query Refiner (`head.sparse.*`).
-    pub sparse: Option<SparseQueryRefiner>,
+crate::pub_structs! {
+    /// FOLO v2 decoupled detection head (`LazyAlignHead`).
+    pub struct LazyAlignHead {
+        pub levels: Vec<HeadLevelV2> => "Per-level `o2m` box and class branches (`p3`, `p4`, `p5`).",
+        pub o2o_cls: Option<Vec<O2oClsLevel>> => "Optional `o2o` classification branches with [`PeakSuppress`] (sharing `box_branch` with `o2m`).",
+        pub c_box: usize => "Box branch hidden width (`32` on `n`/`s`).",
+        pub c_cls: usize => "Class branch hidden width (`64` on `n`/`s`).",
+        pub reg_max: usize => "DFL bins per side (`16`).",
+        pub num_classes: usize => "Number of classes.",
+        pub has_iou_head: bool => "Whether the opt-in separate `iou_out` branch is present.",
+        pub o2o_detach: bool => "Whether `o2o` detaches its feature inputs during training (default `true`; progressive un-detach sets `false`).",
+        pub mal_bias_prior: bool => "Whether `cls.out.bias` uses the MAL prior (`-4.595`) instead of the plain-BCE prior.",
+        pub fdr: Option<LoopedFdrHead> => "Optional weight-shared Looped Fine-Grained Distribution Refinement adapter (`head.fdr.*`).",
+        pub sparse: Option<SparseQueryRefiner> => "Optional Top-K Sparse Multi-Scale Box-Edge + Geometry-Biased Query Refiner (`head.sparse.*`).",
+    }
 }
 
 /// Combined raw outputs returned by [`LazyAlignHead::forward_with_cross_features_and_aux`].

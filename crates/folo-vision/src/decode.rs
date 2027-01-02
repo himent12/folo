@@ -12,51 +12,33 @@ use rayon::prelude::*;
 /// Anchor count above which decoding runs in parallel.
 const PAR_ANCHORS: usize = 4096;
 
-/// One feature-map level of an anchor grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnchorLevel {
-    /// Stride in input pixels.
-    pub stride: u32,
-    /// Feature-map height (cells).
-    pub height: usize,
-    /// Feature-map width (cells).
-    pub width: usize,
-    /// Index of this level's first anchor in the concatenated anchor list.
-    pub start: usize,
-}
+pub_structs! {
+    /// One feature-map level of an anchor grid.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AnchorLevel {
+        pub stride: u32 => "Stride in input pixels.",
+        pub height: usize => "Feature-map height (cells).",
+        pub width: usize => "Feature-map width (cells).",
+        pub start: usize => "Index of this level's first anchor in the concatenated anchor list.",
+    }
 
-/// Anchor points for all levels, concatenated in head order.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Anchors {
-    /// Anchor centres `(x, y)` in their level's grid units (cell centres are at `i + offset`).
-    pub points: Vec<[f32; 2]>,
-    /// Stride of each anchor, in input pixels.
-    pub strides: Vec<f32>,
-    /// Per-level grid descriptions.
-    pub levels: Vec<AnchorLevel>,
-    /// Input pixels removed from each side of a predicted box before suppression.
-    pub dfl_margin: u32,
+    /// Anchor points for all levels, concatenated in head order.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Anchors {
+        pub points: Vec<[f32; 2]> => "Anchor centres `(x, y)` in their level's grid units (cell centres are at `i + offset`).",
+        pub strides: Vec<f32> => "Stride of each anchor, in input pixels.",
+        pub levels: Vec<AnchorLevel> => "Per-level grid descriptions.",
+        pub dfl_margin: u32 => "Input pixels removed from each side of a predicted box before suppression.",
+    }
 }
 
 impl Anchors {
-    /// Number of anchors.
-    pub fn len(&self) -> usize {
-        self.points.len()
-    }
-    /// Whether there are no anchors.
-    pub fn is_empty(&self) -> bool {
-        self.points.is_empty()
-    }
-    /// Anchor `i`'s centre in input pixels.
-    #[inline]
-    pub fn point_px(&self, i: usize) -> [f32; 2] {
-        let s = self.strides[i];
-        [self.points[i][0] * s, self.points[i][1] * s]
-    }
-    /// All anchor centres in input pixels.
-    pub fn points_px(&self) -> Vec<[f32; 2]> {
-        (0..self.len()).map(|i| self.point_px(i)).collect()
-    }
+    short_fns!(
+        pub fn len(&self) -> usize => self.points.len() => "Number of anchors.";
+        pub fn is_empty(&self) -> bool => self.points.is_empty() => "Whether there are no anchors.";
+        #[inline] pub fn point_px(&self, i: usize) -> [f32; 2] => { let s = self.strides[i]; [self.points[i][0] * s, self.points[i][1] * s] } => "Anchor `i`'s centre in input pixels.";
+        pub fn points_px(&self) -> Vec<[f32; 2]> => (0..self.len()).map(|i| self.point_px(i)).collect() => "All anchor centres in input pixels.";
+    );
 
     /// Returns `Some(offset)` when every anchor point and stride across all levels matches the uniform grid
     /// `[x + offset, y + offset]` with level stride `l.stride as f32` (zero heap allocation); returns `None` for
@@ -132,12 +114,20 @@ fn anchor_cache() -> &'static Mutex<AnchorCache> {
     })
 }
 
-#[inline]
-fn anchors_heap_bytes(total_anchors: usize, n_levels: usize) -> usize {
-    total_anchors
-        .saturating_mul(size_of::<[f32; 2]>() + size_of::<f32>())
-        .saturating_add(n_levels.saturating_mul(size_of::<AnchorLevel>()))
-}
+short_fns!(
+    #[inline] fn anchors_heap_bytes(total_anchors: usize, n_levels: usize) -> usize => total_anchors.saturating_mul(size_of::<[f32; 2]>() + size_of::<f32>()).saturating_add(n_levels.saturating_mul(size_of::<AnchorLevel>()));
+    #[inline] fn excess_var(mean: f32, var: f32) -> f32 => { let f = mean - mean.floor(); (var - f * (1.0 - f)).max(0.0) };
+    #[inline] pub fn side_precision(mean: f32, var: f32, stride: f32) -> f32 => if !mean.is_finite() || !var.is_finite() || !stride.is_finite() || stride <= 0.0 { 0.0 } else { 1.0 / (stride * stride * (excess_var(mean, var) + crate::fusion::DFL_FUSION_EPS)) } => "Side precision `1 / (stride² · (max(var − f·(1 − f), 0) + ε))` for DFL evidence fusion (docs/MODEL.md §9.4).";
+    #[inline] pub fn bin_precision(mean: f32, var: f32) -> f32 => if !mean.is_finite() || !var.is_finite() { 0.0 } else { 1.0 / (excess_var(mean, var) + crate::fusion::DFL_FUSION_EPS) } => "Scale-free DFL bin precision `1 / (max(var − f·(1 − f), 0) + ε)` (in bins⁻²), used by `ScoreRule::DflConsensus`.";
+    pub fn side_precisions(row: &[f32], reg_max: usize, stride: f32) -> [f32; 4] => std::array::from_fn(|s| { let (m, v) = softmax_moments(&row[s * reg_max..(s + 1) * reg_max]); side_precision(m, v, stride) }) => "The four [`side_precision`]s (`l, t, r, b`) of one anchor from its `4 * reg_max` DFL logits at `stride`.";
+    pub fn bin_precisions(row: &[f32], reg_max: usize) -> [f32; 4] => std::array::from_fn(|s| { let (m, v) = softmax_moments(&row[s * reg_max..(s + 1) * reg_max]); bin_precision(m, v) }) => "The four [`bin_precision`]s (`l, t, r, b`) of one anchor from its `4 * reg_max` DFL logits, in bins⁻².";
+    pub fn dfl_entropy(row: &[f32], reg_max: usize) -> f32 => if reg_max == 0 { 0.0 } else { 0.25 * (0..4).map(|s| softmax_moments_and_entropy(&row[s * reg_max..(s + 1) * reg_max]).2).sum::<f32>() } => "Mean 4-side Shannon entropy (nats) of one anchor from its `4 * reg_max` DFL logits.";
+    #[inline] pub fn dist2bbox(ltrb: [f32; 4], anchor: [f32; 2]) -> Xyxy => Xyxy::new(anchor[0] - ltrb[0], anchor[1] - ltrb[1], anchor[0] + ltrb[2], anchor[1] + ltrb[3]) => "`ltrb` distances around `anchor` → box, in the same units as the inputs.";
+    #[inline] pub fn bbox2dist(anchor: [f32; 2], b: &Xyxy) -> [f32; 4] => [anchor[0] - b.x1, anchor[1] - b.y1, b.x2 - anchor[0], b.y2 - anchor[1]] => "Box → `ltrb` distances from `anchor`, in the same units as the inputs (unclamped inverse of [`dist2bbox`]).";
+    #[inline] pub fn sigmoid(x: f32) -> f32 => 1.0 / (1.0 + (-x).exp()) => "Logistic sigmoid.";
+    pub fn sigmoid_all(logits: &[f32]) -> Vec<f32> => if logits.len() >= PAR_ANCHORS * 16 { logits.par_iter().map(|&x| sigmoid(x)).collect() } else { logits.iter().map(|&x| sigmoid(x)).collect() } => "Elementwise sigmoid of class logits.";
+    pub fn decode_head(reg: &[f32], cls_logits: &[f32], anchors: &Anchors, reg_max: usize, num_classes: usize) -> (Vec<Xyxy>, Vec<f32>) => { assert_eq!(cls_logits.len(), anchors.len() * num_classes, "decode_head: cls must be [A, num_classes]"); (decode_boxes(reg, anchors, reg_max), sigmoid_all(cls_logits)) } => "Decode one image's raw head outputs into pixel boxes and post-sigmoid class scores `[A, num_classes]`.";
+);
 
 fn build_anchors_uncached(imgsz_h: u32, imgsz_w: u32, strides: &[u32], offset: f32) -> Anchors {
     let mut total = 0usize;
@@ -453,54 +443,6 @@ pub fn softmax_moments_and_entropy(logits: &[f32]) -> (f32, f32, f32) {
     scalar_moments_and_entropy(logits)
 }
 
-#[inline]
-fn excess_var(mean: f32, var: f32) -> f32 {
-    let f = mean - mean.floor();
-    (var - f * (1.0 - f)).max(0.0)
-}
-
-/// Side precision `1 / (stride² · (max(var − f·(1 − f), 0) + ε))` for DFL evidence fusion (docs/MODEL.md §9.4).
-#[inline]
-pub fn side_precision(mean: f32, var: f32, stride: f32) -> f32 {
-    if !mean.is_finite() || !var.is_finite() || !stride.is_finite() || stride <= 0.0 {
-        return 0.0;
-    }
-    1.0 / (stride * stride * (excess_var(mean, var) + crate::fusion::DFL_FUSION_EPS))
-}
-
-/// Scale-free DFL bin precision `1 / (max(var − f·(1 − f), 0) + ε)` (in bins⁻²), used by `ScoreRule::DflConsensus`.
-#[inline]
-pub fn bin_precision(mean: f32, var: f32) -> f32 {
-    if !mean.is_finite() || !var.is_finite() {
-        return 0.0;
-    }
-    1.0 / (excess_var(mean, var) + crate::fusion::DFL_FUSION_EPS)
-}
-
-/// The four [`side_precision`]s (`l, t, r, b`) of one anchor from its `4 * reg_max` DFL logits at `stride`.
-pub fn side_precisions(row: &[f32], reg_max: usize, stride: f32) -> [f32; 4] {
-    std::array::from_fn(|s| {
-        let (m, v) = softmax_moments(&row[s * reg_max..(s + 1) * reg_max]);
-        side_precision(m, v, stride)
-    })
-}
-
-/// The four [`bin_precision`]s (`l, t, r, b`) of one anchor from its `4 * reg_max` DFL logits, in bins⁻².
-pub fn bin_precisions(row: &[f32], reg_max: usize) -> [f32; 4] {
-    std::array::from_fn(|s| {
-        let (m, v) = softmax_moments(&row[s * reg_max..(s + 1) * reg_max]);
-        bin_precision(m, v)
-    })
-}
-
-/// Mean 4-side Shannon entropy (nats) of one anchor from its `4 * reg_max` DFL logits.
-pub fn dfl_entropy(row: &[f32], reg_max: usize) -> f32 {
-    if reg_max == 0 {
-        return 0.0;
-    }
-    0.25 * (0..4).map(|s| softmax_moments_and_entropy(&row[s * reg_max..(s + 1) * reg_max]).2).sum::<f32>()
-}
-
 /// DFL decode: `reg` `[A, 4 * reg_max]` → `out` `[A, 4]` `ltrb` distances in stride units.
 ///
 /// # Panics
@@ -521,18 +463,6 @@ pub fn dfl_decode_into(reg: &[f32], reg_max: usize, out: &mut [f32]) {
     }
 }
 
-/// `ltrb` distances around `anchor` → box, in the same units as the inputs.
-#[inline]
-pub fn dist2bbox(ltrb: [f32; 4], anchor: [f32; 2]) -> Xyxy {
-    Xyxy::new(anchor[0] - ltrb[0], anchor[1] - ltrb[1], anchor[0] + ltrb[2], anchor[1] + ltrb[3])
-}
-
-/// Box → `ltrb` distances from `anchor`, in the same units as the inputs (unclamped inverse of [`dist2bbox`]).
-#[inline]
-pub fn bbox2dist(anchor: [f32; 2], b: &Xyxy) -> [f32; 4] {
-    [anchor[0] - b.x1, anchor[1] - b.y1, b.x2 - anchor[0], b.y2 - anchor[1]]
-}
-
 /// Decode DFL logits `[A, 4 * reg_max]` into boxes in input pixels.
 ///
 /// # Panics
@@ -549,36 +479,6 @@ pub fn decode_boxes(reg: &[f32], anchors: &Anchors, reg_max: usize) -> Vec<Xyxy>
     } else {
         reg.chunks_exact(4 * reg_max).enumerate().map(|(i, r)| one(i, r)).collect()
     }
-}
-
-/// Logistic sigmoid.
-#[inline]
-pub fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-/// Elementwise sigmoid of class logits.
-pub fn sigmoid_all(logits: &[f32]) -> Vec<f32> {
-    if logits.len() >= PAR_ANCHORS * 16 {
-        logits.par_iter().map(|&x| sigmoid(x)).collect()
-    } else {
-        logits.iter().map(|&x| sigmoid(x)).collect()
-    }
-}
-
-/// Decode one image's raw head outputs into pixel boxes and post-sigmoid class scores `[A, num_classes]`.
-///
-/// # Panics
-/// If the shapes do not match `anchors.len()`.
-pub fn decode_head(
-    reg: &[f32],
-    cls_logits: &[f32],
-    anchors: &Anchors,
-    reg_max: usize,
-    num_classes: usize,
-) -> (Vec<Xyxy>, Vec<f32>) {
-    assert_eq!(cls_logits.len(), anchors.len() * num_classes, "decode_head: cls must be [A, num_classes]");
-    (decode_boxes(reg, anchors, reg_max), sigmoid_all(cls_logits))
 }
 
 #[cfg(test)]

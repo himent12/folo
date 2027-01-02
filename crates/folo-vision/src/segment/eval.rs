@@ -12,15 +12,22 @@ use crate::task_head::{ApReport, OverlapEvaluator, Scored, Target, pixel_box};
 /// COCO's `maxDets` for masks, per image and class.
 const MAX_DETS: usize = 100;
 
-/// An object to find, in pixels of the image.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SegTruth {
-    /// Class index.
-    pub class: u32,
-    /// The box.
-    pub bbox: Xyxy,
-    /// The pixels, in a mask of the size of the image.
-    pub mask: BitMask,
+pub_structs! {
+    /// An object to find, in pixels of the image.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct SegTruth {
+        pub class: u32 => "Class index.",
+        pub bbox: Xyxy => "The box.",
+        pub mask: BitMask => "The pixels, in a mask of the size of the image.",
+    }
+
+    /// Box and mask metrics of a dataset.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct SegReport {
+        pub boxes: EvalReport => "The detection metrics.",
+        pub masks: ApReport => "AP with the IoU of masks.",
+        @skip("Vec::is_empty") pub unreadable: Vec<Unreadable> => "Images that validation left out.",
+    }
 }
 
 impl SegTruth {
@@ -32,18 +39,6 @@ impl SegTruth {
             mask: label.mask(width as usize, height as usize),
         }
     }
-}
-
-/// Box and mask metrics of a dataset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SegReport {
-    /// The detection metrics.
-    pub boxes: EvalReport,
-    /// AP with the IoU of masks.
-    pub masks: ApReport,
-    /// Images that validation left out.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unreadable: Vec<Unreadable>,
 }
 
 /// Collects detections and truths image by image. Masks are compared pixel by pixel at image resolution, with COCO's

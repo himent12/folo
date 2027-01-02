@@ -8,36 +8,23 @@ use super::result::top_classes;
 /// Most classes for which [`ClassifyReport::confusion`] is filled in: 128 MiB of counts.
 const MAX_CONFUSION_CLASSES: usize = 4096;
 
-/// Accuracy of one class.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ClassifyClassReport {
-    /// Class id.
-    pub class: u32,
-    /// Images of this class.
-    pub images: usize,
-    /// Share of them given the right class (the class's recall).
-    pub top1_acc: f64,
-    /// Share of them with the right class among the five best.
-    pub top5_acc: f64,
-}
-
-/// Metrics over a set of images. Shares are in `0..=1`, and 0 when there are no images.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ClassifyReport {
-    /// Images seen.
-    pub images: usize,
-    /// Share of images given the right class.
-    pub top1_acc: f64,
-    /// Share of images with the right class among the five best.
-    pub top5_acc: f64,
-    /// Mean of the classes' top-1 accuracy, over classes with images. Unlike [`ClassifyReport::top1_acc`] it does not
-    /// favour frequent classes.
-    pub mean_class_acc: f64,
-    /// The classes that have images.
-    pub classes: Vec<ClassifyClassReport>,
-    /// `confusion[truth][predicted]`: number of images. Empty with more than 4096 classes, for which the table would
-    /// not fit in memory.
-    pub confusion: Vec<Vec<usize>>,
+pub_structs! {
+    /// Accuracy of one class.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ClassifyClassReport {
+        pub class: u32 => "Class id.", pub images: usize => "Images of this class.",
+        pub top1_acc: f64 => "Share of them given the right class (the class's recall).",
+        pub top5_acc: f64 => "Share of them with the right class among the five best.",
+    }
+    /// Metrics over a set of images. Shares are in `0..=1`, and 0 when there are no images.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ClassifyReport {
+        pub images: usize => "Images seen.", pub top1_acc: f64 => "Share of images given the right class.",
+        pub top5_acc: f64 => "Share of images with the right class among the five best.",
+        pub mean_class_acc: f64 => "Mean of the classes' top-1 accuracy, over classes with images. Unlike [`ClassifyReport::top1_acc`] it does not favour frequent classes.",
+        pub classes: Vec<ClassifyClassReport> => "The classes that have images.",
+        pub confusion: Vec<Vec<usize>> => "`confusion[truth][predicted]`: number of images. Empty with more than 4096 classes, for which the table would not fit in memory.",
+    }
 }
 
 /// Collects predictions and measures them.

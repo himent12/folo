@@ -28,25 +28,38 @@ pub const MAX_PROFILE_REPEATS: usize = 500;
 /// Default dimensions `[width, height]` of [`synthetic_probe_image`].
 pub const DEFAULT_PROBE_SIZE: [u32; 2] = [640, 480];
 
-/// Settings for [`profile_predictor`] and [`profile_detector`].
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ProfileConfig {
-    /// Optional per-image latency budget in milliseconds (`None` recommends `balanced` while reporting all timings).
-    pub budget_ms: Option<f64>,
-    /// Optional explicit preset override (`selected` honors this while `recommended` still reflects the profile).
-    pub override_preset: Option<InferencePreset>,
-    /// Task defaults to profile (`Predict` by default).
-    pub task: InferenceTask,
-    /// Optional explicit overrides (e.g. `imgsz`, `rect`, `conf`, `max_det`, `head`) held fixed across all presets.
-    pub overrides: PresetOverrides,
-    /// Warmup passes per distinct preset (`None` chooses device default: 3 CPU / 5 GPU).
-    pub warmup: Option<usize>,
-    /// Timed repeats per preset (`None` chooses device default: 10 CPU / 20 GPU).
-    pub repeats: Option<usize>,
-    /// Optional model id echoed in [`InferenceProfileReport::model_id`].
-    pub model_id: Option<String>,
-    /// Optional device label override (e.g. `"local:RTX 4080 SUPER"`); `None` uses `predictor.device()`.
-    pub device_label: Option<String>,
+pub_structs! {
+    /// Settings for [`profile_predictor`] and [`profile_detector`].
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct ProfileConfig {
+        pub budget_ms: Option<f64> => "Optional per-image latency budget in milliseconds (`None` recommends `balanced` while reporting all timings).",
+        pub override_preset: Option<InferencePreset> => "Optional explicit preset override (`selected` honors this while `recommended` still reflects the profile).",
+        pub task: InferenceTask => "Task defaults to profile (`Predict` by default).",
+        pub overrides: PresetOverrides => "Optional explicit overrides (e.g. `imgsz`, `rect`, `conf`, `max_det`, `head`) held fixed across all presets.",
+        pub warmup: Option<usize> => "Warmup passes per distinct preset (`None` chooses device default: 3 CPU / 5 GPU).",
+        pub repeats: Option<usize> => "Timed repeats per preset (`None` chooses device default: 10 CPU / 20 GPU).",
+        pub model_id: Option<String> => "Optional model id echoed in [`InferenceProfileReport::model_id`].",
+        pub device_label: Option<String> => "Optional device label override (e.g. `\"local:RTX 4080 SUPER\"`); `None` uses `predictor.device()`.",
+    }
+    /// Metadata identifying the profiled model, runtime, and probe setup (shared with WASM profiling).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProfileMeta {
+        pub model_id: Option<String> => "Optional store model id.", pub arch: String => "Model architecture identifier.",
+        pub device: String => "Device label (`gpu:0`, `cpu`, `webgpu`, ...).", pub precision: String => "Numeric precision (`f32`, `f16`, `int8`).",
+        pub task: InferenceTask => "Profiled task (`predict` or `val`).", pub probe_size: [u32; 2] => "Probe image dimensions `[width, height]`.",
+        pub probe_source: String => "Probe source (`\"image\"` or `\"synthetic\"`).", pub warmup: usize => "Warmup passes executed per distinct preset.",
+        pub repeats: usize => "Timed repeats executed per preset.",
+    }
+    /// Raw per-call timing and detection samples collected for one preset.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PresetTimingSamples {
+        pub preset: InferencePreset => "The preset these samples belong to.",
+        pub total_ms: Vec<f64> => "End-to-end wall latency in milliseconds per timed call.",
+        pub preprocess_ms: Vec<f64> => "Preprocess stage latency in milliseconds per timed call.",
+        pub inference_ms: Vec<f64> => "Inference stage latency in milliseconds per timed call.",
+        pub postprocess_ms: Vec<f64> => "Postprocess stage latency in milliseconds per timed call.",
+        pub detections: Vec<usize> => "Number of detections emitted per timed call.",
+    }
 }
 
 fn validate_selection(
@@ -54,14 +67,11 @@ fn validate_selection(
     override_preset: Option<InferencePreset>,
     task: InferenceTask,
 ) -> Result<()> {
-    if let Some(b) = budget_ms {
-        config_error_if!(!b.is_finite() || b <= 0.0, "budget_ms must be finite and > 0, got {b}");
-    }
-    config_error_if!(
-        override_preset == Some(InferencePreset::Unknown),
-        "unknown override_preset (expected fast, balanced, or accurate)"
+    config_checks!(
+        budget_ms.is_some_and(|b| !b.is_finite() || b <= 0.0) => "budget_ms must be finite and > 0, got {}", budget_ms.unwrap();
+        override_preset == Some(InferencePreset::Unknown) => "unknown override_preset (expected fast, balanced, or accurate)";
+        task == InferenceTask::Unknown => "unknown inference task (expected predict or val)";
     );
-    config_error_if!(task == InferenceTask::Unknown, "unknown inference task (expected predict or val)");
     Ok(())
 }
 
@@ -69,19 +79,10 @@ impl ProfileConfig {
     /// Validate profiling parameters before touching hardware.
     pub fn validate(&self) -> Result<()> {
         validate_selection(self.budget_ms, self.override_preset, self.task)?;
-        if let Some(w) = self.warmup {
-            config_error_if!(w > MAX_PROFILE_WARMUP, "warmup must be <= {MAX_PROFILE_WARMUP}, got {w}");
-        }
-        if let Some(r) = self.repeats {
-            config_error_if!(
-                r == 0 || r > MAX_PROFILE_REPEATS,
-                "repeats must be in 1..={MAX_PROFILE_REPEATS}, got {r}"
-            );
-        }
-        config_error_if!(
-            self.overrides.multi_view != MultiViewMode::SinglePass,
-            "preset profiling supports single-pass inference, not {}",
-            self.overrides.multi_view.as_str()
+        config_checks!(
+            self.warmup.is_some_and(|w| w > MAX_PROFILE_WARMUP) => "warmup must be <= {MAX_PROFILE_WARMUP}, got {}", self.warmup.unwrap();
+            self.repeats.is_some_and(|r| r == 0 || r > MAX_PROFILE_REPEATS) => "repeats must be in 1..={MAX_PROFILE_REPEATS}, got {}", self.repeats.unwrap();
+            self.overrides.multi_view != MultiViewMode::SinglePass => "preset profiling supports single-pass inference, not {}", self.overrides.multi_view.as_str();
         );
         Ok(())
     }
@@ -92,46 +93,6 @@ impl ProfileConfig {
         let repeats = self.repeats.unwrap_or(if is_gpu { DEFAULT_GPU_REPEATS } else { DEFAULT_CPU_REPEATS });
         (warmup, repeats)
     }
-}
-
-/// Metadata identifying the profiled model, runtime, and probe setup (shared with WASM profiling).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProfileMeta {
-    /// Optional store model id.
-    pub model_id: Option<String>,
-    /// Model architecture identifier.
-    pub arch: String,
-    /// Device label (`gpu:0`, `cpu`, `webgpu`, ...).
-    pub device: String,
-    /// Numeric precision (`f32`, `f16`, `int8`).
-    pub precision: String,
-    /// Profiled task (`predict` or `val`).
-    pub task: InferenceTask,
-    /// Probe image dimensions `[width, height]`.
-    pub probe_size: [u32; 2],
-    /// Probe source (`"image"` or `"synthetic"`).
-    pub probe_source: String,
-    /// Warmup passes executed per distinct preset.
-    pub warmup: usize,
-    /// Timed repeats executed per preset.
-    pub repeats: usize,
-}
-
-/// Raw per-call timing and detection samples collected for one preset.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PresetTimingSamples {
-    /// The preset these samples belong to.
-    pub preset: InferencePreset,
-    /// End-to-end wall latency in milliseconds per timed call.
-    pub total_ms: Vec<f64>,
-    /// Preprocess stage latency in milliseconds per timed call.
-    pub preprocess_ms: Vec<f64>,
-    /// Inference stage latency in milliseconds per timed call.
-    pub inference_ms: Vec<f64>,
-    /// Postprocess stage latency in milliseconds per timed call.
-    pub postprocess_ms: Vec<f64>,
-    /// Number of detections emitted per timed call.
-    pub detections: Vec<usize>,
 }
 
 impl PresetTimingSamples {

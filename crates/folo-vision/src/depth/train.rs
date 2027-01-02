@@ -15,86 +15,53 @@ use crate::task_head::{
     BatchLoss, Recipe, Stepper, check_train_grid, check_train_len, stepper_accessors, train_config_recipe,
 };
 
-/// Training settings. The defaults are for AdamW, as usual for dense prediction.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DepthTrainConfig {
-    /// Passes over the training split.
-    pub epochs: usize,
-    /// Images per batch.
-    pub batch: usize,
-    /// Images per optimizer step: gradients of `max(round(nbs / batch), 1)` batches are averaged.
-    pub nbs: usize,
-    /// Square input size, a multiple of the largest stride.
-    pub imgsz: u32,
-    /// `true` for AdamW, `false` for SGD with Nesterov momentum.
-    pub adamw: bool,
-    /// Learning rate after warmup.
-    pub lr0: f64,
-    /// Last learning rate as a fraction of `lr0`. The decay is linear.
-    pub lrf: f64,
-    /// SGD momentum, or AdamW's β1.
-    pub momentum: f64,
-    /// Weight decay of the weights that are not norms or biases. It does not depend on `batch` or `nbs`, because a step
-    /// uses the mean gradient of its images.
-    pub weight_decay: f64,
-    /// Length of the warmup in epochs.
-    pub warmup_epochs: f64,
-    /// Learning rate of the biases at the start of the warmup.
-    pub warmup_bias_lr: f64,
-    /// Momentum at the start of the warmup.
-    pub warmup_momentum: f64,
-    /// Largest norm of all gradients together. 0 turns clipping off.
-    pub clip_grad_norm: f64,
-    /// Probability of mirroring an image.
-    pub flip_lr: f32,
-    /// Averages the weights and uses the average for validation and for the result. It spans about a quarter of the run
-    /// for a model with trained weights, and stays closer to the current weights for a fresh one, as in the detection
-    /// trainer.
-    pub ema: bool,
-    /// Seed of the shuffle and the mirroring.
-    pub seed: u64,
-    /// Whether validation scales each prediction to the median depth of its image.
-    pub median_scaling: bool,
-}
-
-impl Default for DepthTrainConfig {
-    fn default() -> Self {
-        DepthTrainConfig {
-            epochs: 50,
-            batch: 16,
-            nbs: 16,
-            imgsz: 640,
-            adamw: true,
-            lr0: 5e-4,
-            lrf: 0.01,
-            momentum: 0.9,
-            weight_decay: 0.01,
-            warmup_epochs: 1.0,
-            warmup_bias_lr: 0.0,
-            warmup_momentum: 0.8,
-            clip_grad_norm: 10.0,
-            flip_lr: 0.5,
-            ema: true,
-            seed: 0,
-            median_scaling: false,
-        }
+pub_structs! {
+    /// Training settings. The defaults are for AdamW, as usual for dense prediction.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct DepthTrainConfig {
+        pub epochs: usize => "Passes over the training split.", pub batch: usize => "Images per batch.",
+        pub nbs: usize => "Images per optimizer step: gradients of `max(round(nbs / batch), 1)` batches are averaged.",
+        pub imgsz: u32 => "Square input size, a multiple of the largest stride.",
+        pub adamw: bool => "`true` for AdamW, `false` for SGD with Nesterov momentum.",
+        pub lr0: f64 => "Learning rate after warmup.", pub lrf: f64 => "Last learning rate as a fraction of `lr0`. The decay is linear.",
+        pub momentum: f64 => "SGD momentum, or AdamW's β1.",
+        pub weight_decay: f64 => "Weight decay of the weights that are not norms or biases. It does not depend on `batch` or `nbs`, because a step uses the mean gradient of its images.",
+        pub warmup_epochs: f64 => "Length of the warmup in epochs.", pub warmup_bias_lr: f64 => "Learning rate of the biases at the start of the warmup.",
+        pub warmup_momentum: f64 => "Momentum at the start of the warmup.", pub clip_grad_norm: f64 => "Largest norm of all gradients together. 0 turns clipping off.",
+        pub flip_lr: f32 => "Probability of mirroring an image.",
+        pub ema: bool => "Averages the weights and uses the average for validation and for the result. It spans about a quarter of the run for a model with trained weights, and stays closer to the current weights for a fresh one, as in the detection trainer.",
+        pub seed: u64 => "Seed of the shuffle and the mirroring.", pub median_scaling: bool => "Whether validation scales each prediction to the median depth of its image.",
     }
 }
+
+impl_default!(DepthTrainConfig {
+    epochs: 50,
+    batch: 16,
+    nbs: 16,
+    imgsz: 640,
+    adamw: true,
+    lr0: 5e-4,
+    lrf: 0.01,
+    momentum: 0.9,
+    weight_decay: 0.01,
+    warmup_epochs: 1.0,
+    warmup_bias_lr: 0.0,
+    warmup_momentum: 0.8,
+    clip_grad_norm: 10.0,
+    flip_lr: 0.5,
+    ema: true,
+    seed: 0,
+    median_scaling: false,
+});
 
 impl DepthTrainConfig {
     fn check(&self, stride: u32) -> Result<()> {
         check_train_grid(self.epochs, self.batch, self.nbs, self.imgsz, stride)?;
-        config_error_if!(
-            !(self.clip_grad_norm.is_finite() && self.clip_grad_norm >= 0.0),
-            "clip_grad_norm must be finite and 0 or more, got {}",
-            self.clip_grad_norm
-        );
-        config_error_if!(
-            !(0.0..=1.0).contains(&self.flip_lr),
-            "flip_lr must be in [0, 1], got {}",
-            self.flip_lr
-        );
+        config_checks! {
+            !(self.clip_grad_norm.is_finite() && self.clip_grad_norm >= 0.0) => "clip_grad_norm must be finite and 0 or more, got {}", self.clip_grad_norm;
+            !(0.0..=1.0).contains(&self.flip_lr) => "flip_lr must be in [0, 1], got {}", self.flip_lr;
+        }
         Ok(())
     }
 
@@ -103,17 +70,13 @@ impl DepthTrainConfig {
     }
 }
 
-/// Means over one epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub struct DepthEpoch {
-    /// The epoch, from 0.
-    pub epoch: usize,
-    /// Each loss term, averaged over the images with measured depth.
-    pub items: DepthLossItems,
-    /// Images with measured depth.
-    pub images: usize,
-    /// Learning rate of the weights in the last step.
-    pub lr: f64,
+pub_structs! {
+    /// Means over one epoch.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+    pub struct DepthEpoch {
+        pub epoch: usize => "The epoch, from 0.", pub items: DepthLossItems => "Each loss term, averaged over the images with measured depth.",
+        pub images: usize => "Images with measured depth.", pub lr: f64 => "Learning rate of the weights in the last step.",
+    }
 }
 
 /// Trains a depth model. It runs in `F32` on the model's device.
