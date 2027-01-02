@@ -444,6 +444,9 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
             let (w_dqkv, w_dwq, w_dwk) = qkv_bwd_composite_for_test(&qkv, &p, gin, rstd.as_ref(), need)?;
 
             for (name, g, w) in [("dqkv", g_dqkv, w_dqkv), ("dwq", g_dwq, w_dwq), ("dwk", g_dwk, w_dwk)] {
+                if let Some(gt) = &g {
+                    assert_eq!(gt.dtype(), DType::F32, "hd={hd}:{name}: expected F32");
+                }
                 assert_opt_close(g.as_ref(), w.as_ref(), 2e-4, &format!("hd={hd}:{name}"));
             }
         }
@@ -472,10 +475,12 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
     let gin = [Some(&dq16), Some(&dk16), Some(&dv16)];
     let (g0, g1, g2) = qkv_qk_norm_rope2d_bwd_cpu(&qkv16, &p, gin, rstd.as_ref(), [true, true, false])?;
     let (w0, w1, w2) = qkv_bwd_composite_for_test(&qkv16, &p, gin, rstd.as_ref(), [true, true, false])?;
-    assert_eq!((g0.as_ref().unwrap().dtype(), g1.as_ref().unwrap().dtype()), (DType::F16, DType::F16));
-    assert_opt_close(g0.as_ref(), w0.as_ref(), 5e-3, "f16 dqkv");
-    assert_opt_close(g1.as_ref(), w1.as_ref(), 5e-3, "f16 dwq");
-    assert_opt_close(g2.as_ref(), w2.as_ref(), 0.0, "f16 dwk");
+    let (g0, w0) = (g0.as_ref().unwrap(), w0.as_ref().unwrap());
+    let (g1, w1) = (g1.as_ref().unwrap(), w1.as_ref().unwrap());
+    assert_eq!((g0.dtype(), g1.dtype()), (DType::F16, DType::F16));
+    assert!(g2.is_none() && w2.is_none());
+    assert_slice_close(&to_f32_any(g0), &to_f32_any(w0), 5e-3, "f16 dqkv");
+    assert_slice_close(&to_f32_any(g1), &to_f32_any(w1), 5e-3, "f16 dwq");
 
     // qk_norm=true with only dv and rstd=None must not panic.
     let qkv16_f32 = qkv16.to_dtype(DType::F32)?;
@@ -483,7 +488,12 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
         qkv_qk_norm_rope2d_bwd_cpu(&qkv16_f32, &p, [None, None, Some(&dv16)], None, [true, false, false])?;
     let (w_only_v, _, _) =
         qkv_bwd_composite_for_test(&qkv16_f32, &p, [None, None, Some(&dv16)], None, [true, false, false])?;
-    assert_opt_close(g_only_v.as_ref(), w_only_v.as_ref(), 1e-5, "only_v");
+    assert_slice_close(
+        &to_f32(g_only_v.as_ref().unwrap()),
+        &to_f32(w_only_v.as_ref().unwrap()),
+        1e-5,
+        "only_v",
+    );
 
     // Extreme values in backward (1e20, 1e-20, NaN, ±Inf) match composite.
     let (eb, eh, egh, egw, ehd) = (1, 1, 2, 2, 16);
@@ -511,8 +521,8 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
     let egin = [Some(&edq), Some(&edq), Some(&edq)];
     let (ge0, ge1, _) = qkv_qk_norm_rope2d_bwd_cpu(&eqkv, &ep, egin, erstd.as_ref(), [true, true, false])?;
     let (we0, we1, _) = qkv_bwd_composite_for_test(&eqkv, &ep, egin, erstd.as_ref(), [true, true, false])?;
-    assert_opt_close(ge0.as_ref(), we0.as_ref(), 1e-4, "ext dqkv");
-    assert_opt_close(ge1.as_ref(), we1.as_ref(), 1e-4, "ext dwq");
+    assert_slice_close(&to_f32(ge0.as_ref().unwrap()), &to_f32(we0.as_ref().unwrap()), 1e-4, "ext dqkv");
+    assert_slice_close(&to_f32(ge1.as_ref().unwrap()), &to_f32(we1.as_ref().unwrap()), 1e-4, "ext dwq");
     Ok(())
 }
 

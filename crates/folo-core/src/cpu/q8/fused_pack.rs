@@ -61,17 +61,11 @@ pub(super) fn should_pack_1x1_with(t: &SinglePartTask<'_>, max_ks: usize) -> boo
 
 #[inline]
 pub(super) fn should_pack_1x1_multi_with(t: &MultiPartTask<'_>, max_ks: usize) -> bool {
+    if t.pointwise_hw == 0 || t.parts.is_empty() {
+        return false;
+    }
     let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
-    t.pointwise_hw != 0
-        && !t.parts.is_empty()
-        && pack_eligible(
-            t.c.wq,
-            t.c.ow,
-            t.c.ob_end.saturating_sub(t.c.ob_start),
-            total_ks,
-            t.pointwise_hw,
-            max_ks,
-        )
+    pack_eligible(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), total_ks, t.pointwise_hw, max_ks)
 }
 
 /// Returns true when `t` benefits from L1-resident B-panel packing on 256-bit x86-64 ISAs.

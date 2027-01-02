@@ -168,31 +168,34 @@ pub(super) unsafe fn rope2d_rows_avx2<const INV: bool>(
                         rot_load_nonfma!(8; sp, dp, 16, 24, tabs.cw.as_ptr().add(xi * 8), tabs.sw.as_ptr().add(xi * 8), INV, neg0_8);
                     }
                 }
+                _ if q >= 4 => {
+                    for xi in 0..gw {
+                        let off = xi * d;
+                        let (cw_r, sw_r) = (&tabs.cw[xi * q..(xi + 1) * q], &tabs.sw[xi * q..(xi + 1) * q]);
+                        rotate_2d_head_avx2::<INV>(
+                            &src_row[off..off + d],
+                            &mut dst_row[off..off + d],
+                            q,
+                            ch_r,
+                            sh_r,
+                            cw_r,
+                            sw_r,
+                        );
+                    }
+                }
                 _ => {
                     for xi in 0..gw {
                         let off = xi * d;
                         let (cw_r, sw_r) = (&tabs.cw[xi * q..(xi + 1) * q], &tabs.sw[xi * q..(xi + 1) * q]);
-                        if q >= 4 {
-                            rotate_2d_head_avx2::<INV>(
-                                &src_row[off..off + d],
-                                &mut dst_row[off..off + d],
-                                q,
-                                ch_r,
-                                sh_r,
-                                cw_r,
-                                sw_r,
-                            );
-                        } else {
-                            rotate_2d_head_scalar::<INV>(
-                                &src_row[off..off + d],
-                                &mut dst_row[off..off + d],
-                                q,
-                                ch_r,
-                                sh_r,
-                                cw_r,
-                                sw_r,
-                            );
-                        }
+                        rotate_2d_head_scalar::<INV>(
+                            &src_row[off..off + d],
+                            &mut dst_row[off..off + d],
+                            q,
+                            ch_r,
+                            sh_r,
+                            cw_r,
+                            sw_r,
+                        );
                     }
                 }
             }

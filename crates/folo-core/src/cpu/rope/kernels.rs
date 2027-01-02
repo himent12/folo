@@ -188,6 +188,38 @@ fn rotate_2d_head<const INV: bool>(
 
 // ---------- Dispatching slice drivers called by `mod.rs` ----------
 
+#[inline(always)]
+fn rope2d_rows_scalar<const INV: bool>(
+    src: &[f32],
+    dst: &mut [f32],
+    tabs: &RopeTables<'_>,
+    row0: usize,
+    row_count: usize,
+    d: usize,
+) {
+    let (gh, gw, q) = (tabs.gh, tabs.gw, tabs.q);
+    let row_len = gw * d;
+    for r in 0..row_count {
+        let yi = (row0 + r) % gh;
+        let (ch_r, sh_r) = (&tabs.ch[yi * q..(yi + 1) * q], &tabs.sh[yi * q..(yi + 1) * q]);
+        let src_row = &src[r * row_len..(r + 1) * row_len];
+        let dst_row = &mut dst[r * row_len..(r + 1) * row_len];
+        for xi in 0..gw {
+            let off = xi * d;
+            let (cw_r, sw_r) = (&tabs.cw[xi * q..(xi + 1) * q], &tabs.sw[xi * q..(xi + 1) * q]);
+            rotate_2d_head_scalar::<INV>(
+                &src_row[off..off + d],
+                &mut dst_row[off..off + d],
+                q,
+                ch_r,
+                sh_r,
+                cw_r,
+                sw_r,
+            );
+        }
+    }
+}
+
 /// Apply 2-D RoPE (forward or inverse) to `row_count` contiguous `[gw, d]` spatial rows starting at `row0`.
 pub(super) fn rope2d_rows(
     src: &[f32],
@@ -210,19 +242,10 @@ pub(super) fn rope2d_rows(
         }
         return;
     }
-    let (gh, gw, q) = (tabs.gh, tabs.gw, tabs.q);
-    let row_len = gw * d;
-    let rot = if inverse { rotate_2d_head_scalar::<true> } else { rotate_2d_head_scalar::<false> };
-    for r in 0..row_count {
-        let yi = (row0 + r) % gh;
-        let (ch_r, sh_r) = (&tabs.ch[yi * q..(yi + 1) * q], &tabs.sh[yi * q..(yi + 1) * q]);
-        let src_row = &src[r * row_len..(r + 1) * row_len];
-        let dst_row = &mut dst[r * row_len..(r + 1) * row_len];
-        for xi in 0..gw {
-            let off = xi * d;
-            let (cw_r, sw_r) = (&tabs.cw[xi * q..(xi + 1) * q], &tabs.sw[xi * q..(xi + 1) * q]);
-            rot(&src_row[off..off + d], &mut dst_row[off..off + d], q, ch_r, sh_r, cw_r, sw_r);
-        }
+    if inverse {
+        rope2d_rows_scalar::<true>(src, dst, tabs, row0, row_count, d);
+    } else {
+        rope2d_rows_scalar::<false>(src, dst, tabs, row0, row_count, d);
     }
 }
 
