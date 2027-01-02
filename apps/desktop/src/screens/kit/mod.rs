@@ -111,6 +111,7 @@ pub trait ClickBgExt: StatefulInteractiveElement + Styled {
     fn click_bg(self, t: &Theme) -> Self {
         self.cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active))
     }
+    /// Pointer cursor with a transparent border that highlights on hover and active states.
     fn border_hover(self, t: &Theme) -> Self {
         self.cursor_pointer()
             .border_1()
@@ -148,7 +149,9 @@ crate::impl_fns! {
     pub fn eval_error_badges(t: &Theme, tp: u32, fp: u32, fn_count: u32) -> Div => hwrap(4.).child(badge(t, format!("TP {tp}"), if tp > 0 { Tone::Success } else { Tone::Neutral })).child_if(fp > 0, || badge(t, format!("FP {fp}"), Tone::Danger)).child_if(fn_count > 0, || badge(t, format!("FN {fn_count}"), Tone::Warning));
     pub fn compare_need_two(t: &Theme, chips_bar: AnyElement, title: &str, desc: &str, back_btn: impl IntoElement) -> Div => vstack(16.).pair(chips_bar, panel(t).child(empty_state(t, "icons/git-compare-arrows.svg", title, desc).child(back_btn)));
     pub fn compare_make_baseline(ids: &mut Vec<String>, id: &str) -> bool => { let Some(pos) = ids.iter().position(|x| x == id) else { return false }; let item = ids.remove(pos); ids.insert(0, item); true };
+    /// Chip container for comparison bars: swatch, truncated title, and summary metric.
     pub fn compare_chip_frame(t: &Theme, bg: Hsla, border: Hsla, swatch: impl IntoElement, name: String, metric: impl IntoElement) -> Div => hstack(8.).pad_xy(10., 6.).surface_box(bg, border, radius::MD).trio(swatch, sm(t.text_primary, name).med().max_w(px(180.)).ellipsis(), metric);
+    /// Danger-tinted banner panel wrapping one or more error/retry rows.
     pub fn danger_retry_panel(t: &Theme, rows: impl IntoIterator<Item = Div>) -> El => panel(t).bg(t.danger_muted).border_color(t.danger_solid).child(vstack(8.).pad_xy(16., 10.).children(rows)).any();
     /// Shared unavailable reason for coding-agent actions (Agent Labeling and RL Studio).
     pub fn agent_unavailable_reason(agents: Option<&[LabelAgent]>, selected: Option<&LabelAgent>, loading_msg: &'static str) -> Option<&'static str> => if agents.is_none() { Some(loading_msg) } else if !selected.is_some_and(|a| a.available) { Some("Install Claude Code, Codex, or Antigravity on the server") } else { None };
@@ -438,7 +441,8 @@ impl VirtualList {
     ) -> Vec<AnyElement> {
         let ranges = ranges.as_mut();
         ranges.sort_by_key(|r| r.start);
-        let mut children = Vec::new();
+        let row_cap: usize = ranges.iter().map(|r| r.end.min(total).saturating_sub(r.start.min(total))).sum();
+        let mut children = Vec::with_capacity(row_cap.min(total) + ranges.len() + 2);
         let mut next = 0usize;
         for range in ranges.iter() {
             if range.is_empty() {

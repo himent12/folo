@@ -101,7 +101,7 @@ impl BenchUi<'_, '_, '_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn item_actions(
+    pub(super) fn item_actions<F: AppFn>(
         &mut self,
         t: &Theme,
         key: &str,
@@ -110,7 +110,7 @@ impl BenchUi<'_, '_, '_, '_> {
         active: bool,
         can_stop: bool,
         stop_tip: &'static str,
-        on_stop: impl AppFn,
+        make_stop: impl FnOnce() -> F,
         when_done: impl FnOnce(&mut Self) -> El,
     ) -> El {
         if busy {
@@ -118,7 +118,7 @@ impl BenchUi<'_, '_, '_, '_> {
         } else if confirming {
             self.del_confirm(key)
         } else if can_stop {
-            self.ico(&format!("{key}-stop"), "icons/stop.svg", stop_tip, on_stop).any()
+            self.ico(&format!("{key}-stop"), "icons/stop.svg", stop_tip, make_stop()).any()
         } else if active {
             div().any()
         } else {

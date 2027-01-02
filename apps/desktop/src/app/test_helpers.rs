@@ -545,7 +545,7 @@ impl AppHarness {
         fn resize(&mut self, w: f32, h: f32) => { self.app.resize_window(self.window.into(), size(px(w), px(h))); self.frame(); };
         fn release<T>(&mut self, held: T) => { drop(held); self.app.run_until_idle(); };
         fn release_settle<T>(&mut self, held: T) => { self.release(held); self.settle(); };
-        fn release_tx(&mut self, tx: mpsc::Sender<()>) => { let _ = tx.send(()); self.settle(); };
+        fn release_tx(&mut self, tx: mpsc::Sender<()>) => { tx.send(()).expect("gated call still waiting"); self.settle(); };
         fn settle(&mut self) => self.settle_frames(3);
         fn settle_held(&mut self, held: usize) => for _ in 0..3 { self.app.frame(self.window.into()); self.app.run_until_held(held); };
         fn wait_for_held(&mut self, held: &Held, draw: bool, label: &str) => wait_for_held(&mut self.app, self.window, held, draw, label);

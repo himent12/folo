@@ -409,7 +409,6 @@ impl FoloApp {
                     .map(|bs| delta_el(&t, s.total, bs.total, 1, true)),
             ),
         };
-        let (stop_bid, stop_eid) = (b.id.clone(), e.id.clone());
         let actions = self.kit(w, cx).item_actions(
             &t,
             &key,
@@ -418,7 +417,10 @@ impl FoloApp {
             e.status.is_active(),
             e.status.is_active() && e.status != BenchEntryStatus::Stopping,
             "Stop this entry",
-            move |this, _, cx| this.stop_bench_entry(&stop_bid, &stop_eid, cx),
+            || {
+                let (bid, eid) = (b.id.clone(), e.id.clone());
+                move |this: &mut FoloApp, _, cx: &mut Cx<'_>| this.stop_bench_entry(&bid, &eid, cx)
+            },
             |u| {
                 let pin_btn = (done && e.score.is_some()).then(|| {
                     let (bid, eid, pin_key) = (b.id.clone(), e.id.clone(), format!("{key}-pin"));

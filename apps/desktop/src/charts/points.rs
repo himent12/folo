@@ -404,7 +404,11 @@ mod tests {
                 }
             }
             if seen {
-                push_range(&mut out, (lo, hi));
+                let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) };
+                out.push(first);
+                if second != first {
+                    out.push(second);
+                }
             }
         }
         if let Some(last) = points.iter().rev().copied().find(finite_pt)

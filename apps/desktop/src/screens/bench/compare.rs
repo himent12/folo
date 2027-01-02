@@ -211,11 +211,13 @@ impl FoloApp {
             .rule_b(&t)
             .child(fixed_cell(lead_w, caption(&t, "Measure")));
         for (i, e) in shown.iter().enumerate() {
-            let (head_key, bid, eid) = (format!("bench-cmp-head-{}", e.id), b.id.clone(), e.id.clone());
-            let role_el =
-                u.baseline_role(&t, i == 0, &format!("bench-cmp-base-{}", e.id), move |this, _, cx| {
+            let head_key = format!("bench-cmp-head-{}", e.id);
+            let role_el = u.baseline_role(&t, i == 0, || {
+                let (bid, eid) = (b.id.clone(), e.id.clone());
+                (format!("bench-cmp-base-{}", e.id), move |this: &mut FoloApp, _, cx: &mut Cx<'_>| {
                     this.compare_make_baseline(&bid, &eid, cx)
-                });
+                })
+            });
             head = head.child(
                 vstack(4.).grow_from(110.).items_end().pair(
                     u.app

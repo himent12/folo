@@ -530,12 +530,16 @@ impl FoloApp {
         {
             let mut ui = self.kit(window, cx);
             for (slot, r) in chosen.iter().enumerate() {
-                let rid = r.id.clone();
-                let role =
-                    ui.baseline_role(&t, slot == 0, &format!("run-cmp-base-{}", r.id), move |this, w, cx| {
-                        this.run_compare_make_baseline(&rid, cx);
-                        this.focus_key_and_reveal(&format!("run-cmp-open-{rid}"), w, cx);
-                    });
+                let role = ui.baseline_role(&t, slot == 0, || {
+                    let rid = r.id.clone();
+                    (
+                        format!("run-cmp-base-{}", r.id),
+                        move |this: &mut FoloApp, w: &mut Window, cx: &mut Cx<'_>| {
+                            this.run_compare_make_baseline(&rid, cx);
+                            this.focus_key_and_reveal(&format!("run-cmp-open-{rid}"), w, cx);
+                        },
+                    )
+                });
                 head = head.child(vstack(4.).grow_from(110.).items_end().pair(
                     hstack(6.).justify_end().full_min0().pair(
                         slot_swatch(&t, self.run_compare.styles.slot(&r.id)),

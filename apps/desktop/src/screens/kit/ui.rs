@@ -169,7 +169,7 @@ impl ScreenUi<'_, '_, '_, '_> {
         /// Alert-icon danger row paired with a Retry button, for multi-item error banners.
         pub fn danger_retry_row(&mut self, t: &Theme, key: &str, msg: impl Str, f: impl AppFn) -> Div => { let retry = self.retry(key, f); hstack(12.).justify_between().pair(hstack(8.).min_w_0().pair(icon("icons/circle-alert.svg", 14., t.danger_text), sm_wrap(t.danger_text, msg)), retry) };
         /// Column role header for comparison tables: "Baseline" for slot 0, else a "Make baseline" button.
-        pub fn baseline_role(&mut self, t: &Theme, is_base: bool, key: &str, f: impl AppFn) -> El => if is_base { div().h(px(crate::theme::size::CONTROL_MD)).row().child(sm(t.accent_text, "Baseline")).any() } else { self.plain(key, "Make baseline", f).any() };
+        pub fn baseline_role<F: AppFn>(&mut self, t: &Theme, is_base: bool, make: impl FnOnce() -> (String, F)) -> El => if is_base { div().h(px(crate::theme::size::CONTROL_MD)).row().child(sm(t.accent_text, "Baseline")).any() } else { let (key, f) = make(); self.plain(&key, "Make baseline", f).any() };
     }
     /// Sortable column header: click or Enter/Space sorts descending first, then flips.
     #[allow(clippy::too_many_arguments)]
