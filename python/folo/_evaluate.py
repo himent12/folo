@@ -33,7 +33,8 @@ def _match(overlaps: Any) -> Any:
     found, taken = np.zeros((len(overlaps), len(IOU_THRESHOLDS)), bool), np.zeros((overlaps.shape[1], len(IOU_THRESHOLDS)), bool)
     for i in np.flatnonzero(overlaps.max(axis=1, initial=0.0) >= IOU_THRESHOLDS[0]):
         near = np.flatnonzero(overlaps[i] >= IOU_THRESHOLDS[0])
-        free = np.where((overlaps[i, near, None] >= IOU_THRESHOLDS) & ~taken[near], overlaps[i, near, None], -1.0)
+        values = overlaps[i, near, None]
+        free = np.where((values >= IOU_THRESHOLDS) & ~taken[near], values, -1.0)
         # Of equal overlaps the later truth wins, as in COCO's own evaluation.
         best = len(near) - 1 - free[::-1].argmax(axis=0)
         hit = free[best, np.arange(len(IOU_THRESHOLDS))] >= 0

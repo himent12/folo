@@ -58,9 +58,10 @@ def stub_detector(sdk: SimpleNamespace, count: int, batch: int = 1) -> Any:
     """A detector whose native library returns ``count`` detections without running a model."""
     ffi, dets = sdk.ffi, (sdk.ffi.CFoloDetection * max(1, count))(*(sdk.ffi.CFoloDetection(*b) for b in boxes(count)))
     report = {
-        "image": "<memory>", "device": "cpu", "precision": "f32", "effective": EFFECTIVE,
+        "image": "<memory>",
         "boxes": [dict(zip(("x1", "y1", "x2", "y2", "score", "class"), b), name=CLASSES[b[5]]) for b in boxes(count)],
         "timing": {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5},
+        "device": "cpu", "precision": "f32", "effective": EFFECTIVE,
     }
     text = json.dumps(report, separators=(",", ":")).encode()
     pred = ffi.CFoloPrediction(
@@ -83,8 +84,9 @@ def stub_tracker(sdk: SimpleNamespace, count: int) -> Any:
         for i, b in enumerate(boxes(count))
     ))
     report = {
-        "frame_id": 9, "active_count": count, "lost_count": 1, "sources": list(range(count)),
+        "frame_id": 9, "active_count": count, "lost_count": 1,
         "tracks": [dict(zip(("x1", "y1", "x2", "y2", "score", "class_id"), b), track_id=i + 1, age=9, hits=8) for i, b in enumerate(boxes(count))],
+        "sources": list(range(count)),
     }
     found = ffi.CFoloTrackList(
         tracks=ctypes.cast(tracks, ctypes.POINTER(ffi.CFoloTrackedDetection)), count=count, frame_id=9,
@@ -99,8 +101,9 @@ def stub_map(sdk: SimpleNamespace, task: str, width: int, height: int) -> Any:
     """A model for semantic segmentation or depth whose native library returns a map at once."""
     ffi, pixels = sdk.ffi, width * height
     report = {
-        "image": {"width": width, "height": height}, "device": "cpu", "precision": "f32", "effective": {"imgsz": 640},
+        "image": {"width": width, "height": height},
         "timing": {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5},
+        "device": "cpu", "precision": "f32", "effective": {"imgsz": 640},
     }
     text, timing = json.dumps(report, separators=(",", ":")).encode(), ffi.CFoloTiming(1.0, 2.0, 0.5, 3.5)
     if task == "semseg":
