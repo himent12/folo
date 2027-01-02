@@ -70,16 +70,14 @@ fn unfused_norm_res_affine(
     (t1, y)
 }
 
-fn mk_nr_cpu([b, s, d]: [usize; 3], seed: u64, (s_x, s_p, s_g): (f32, f32, f32)) -> [Tensor; 8] {
+fn mk_nr_cpu([b, s, d]: [usize; 3], seed: u64, (s_x, s_db, s_gt, s_wb): (f32, f32, f32, f32)) -> [Tensor; 6] {
     [
         randn_s(&[b, s, d], seed, s_x),
         randn_s(&[b, s, d], seed + 1, s_x),
-        randn_s(&[d], seed + 2, s_p),
-        randn_s(&[d], seed + 3, s_p),
-        randn_s(&[d], seed + 4, s_p).add_scalar(1.0).unwrap(),
-        randn_s(&[d], seed + 5, s_p),
-        randn_s(&[b, s, d], seed + 6, s_g),
-        randn_s(&[b, s, d], seed + 7, s_g),
+        randn_s(&[d], seed + 2, s_db),
+        randn_s(&[d], seed + 3, s_gt),
+        randn_s(&[d], seed + 4, s_wb).add_scalar(1.0).unwrap(),
+        randn_s(&[d], seed + 5, s_wb),
     ]
 }
 
@@ -221,8 +219,9 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
     }
 
     for (si, &(label, [b, s, d])) in shapes.iter().enumerate() {
-        let [x_c, dl_c, db_c, gt_c, w_c, b_c, g1_c, g2_c] =
-            mk_nr_cpu([b, s, d], 14000 + si as u64 * 23, (0.5, 0.2, 0.3));
+        let seed = 14000 + si as u64 * 23;
+        let [x_c, dl_c, db_c, gt_c, w_c, b_c] = mk_nr_cpu([b, s, d], seed, (0.5, 0.2, 0.25, 0.2));
+        let (g1_c, g2_c) = (randn_s(&[b, s, d], seed + 6, 0.3), randn_s(&[b, s, d], seed + 7, 0.3));
 
         for &(mlbl, x_dt, d_dt, p_dt, y_dt) in &modes {
             if (d > 1000 || s > 100) && mlbl == "pure F16" {
@@ -472,7 +471,8 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
     //    + dispatch collapse + tape VRAM reduction.
     if has_f16 {
         let loss_scale = 65536.0f32;
-        let [x_c, dl_c, db_c, gt_c, w_c, b_c, _, g2_c] = mk_nr_cpu([2, 16, 64], 14701, (0.3, 0.2, 0.2));
+        let [x_c, dl_c, db_c, gt_c, w_c, b_c] = mk_nr_cpu([2, 16, 64], 14701, (0.3, 0.2, 0.2, 0.1));
+        let g2_c = randn_s(&[2, 16, 64], 14707, 0.2);
         let dts = [DType::F32, DType::F16, DType::F32, DType::F32, DType::F32, DType::F32];
         let srcs = [&x_c, &dl_c, &db_c, &gt_c, &w_c, &b_c];
         let [xr, dlr, dbr, gtr, wr, br] = std::array::from_fn(|i| rounded_leaf(srcs[i], dts[i]));

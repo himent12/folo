@@ -270,8 +270,9 @@ fn gen_norm_res_bwd_dwb(s: &Spec) -> String {
     )
 }
 
-/// Plans split-K column reduction over `(outer, units)`, allocates partial/scratch buffers as needed,
-/// runs `dispatch(out_a, out_b, params, grid)`, and finishes multi-split sums with `split_col_sum_finish`.
+/// Plans split-K column reduction over `(outer, units)` and validates spans before kernel lookup,
+/// allocates partial/scratch buffers as needed, runs `dispatch(&k, out_a, out_b, params, grid)`,
+/// and finishes multi-split sums with `split_col_sum_finish`.
 #[allow(clippy::too_many_arguments)]
 fn run_split_col_pair(
     ctx: &GpuContext,
@@ -280,7 +281,9 @@ fn run_split_col_pair(
     units: usize,
     (dst_a, dst_b): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
     op: &'static str,
-    dispatch: impl FnOnce(&wgpu::Buffer, &wgpu::Buffer, &Params, [u32; 3]) -> Result<()>,
+    def: &'static KernelDef,
+    spec: Spec,
+    dispatch: impl FnOnce(&crate::pipeline::Kernel, &wgpu::Buffer, &wgpu::Buffer, &Params, [u32; 3]) -> Result<()>,
 ) -> Result<()> {
     let col_groups = units.div_ceil(32);
     let (splits, chunk) = split_k_plan(col_groups, outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
@@ -295,8 +298,9 @@ fn run_split_col_pair(
     let sc_b = dst_b.is_none().then(|| ctx.alloc(16)).transpose()?;
     let out_a = part_a.as_ref().map(|b| b.raw()).or(dst_a).unwrap_or_else(|| sc_a.as_ref().unwrap().raw());
     let out_b = part_b.as_ref().map(|b| b.raw()).or(dst_b).unwrap_or_else(|| sc_b.as_ref().unwrap().raw());
+    let k = ctx.kernel(def, spec)?;
     let p = push_uz(Params::new(), &[outer, units, col_groups, splits, chunk])?;
-    dispatch(out_a, out_b, &p, ctx.grid_1d(groups as u64 * 256, 256)?)?;
+    dispatch(&k, out_a, out_b, &p, ctx.grid_1d(groups as u64 * 256, 256)?)?;
     if splits > 1 {
         split_sum::split_col_sum_finish(
             ctx,
@@ -432,10 +436,19 @@ pub fn gated_residual_add_backward(
             ("DD_F16", need_dd && cfg.delta_dtype == DType::F16),
         ],
     );
-    let k = ctx.kernel(&GATED_RES_BWD, spec)?;
-    run_split_col_pair(ctx, cfg.outer, cfg.d, units, (d_db, d_gate), OP, |db_out, gt_out, p, grid| {
-        ctx.dispatch(&k, &[reads[0], reads[1], reads[2], reads[3], dd_buf, db_out, gt_out], p, grid)
-    })
+    run_split_col_pair(
+        ctx,
+        cfg.outer,
+        cfg.d,
+        units,
+        (d_db, d_gate),
+        OP,
+        &GATED_RES_BWD,
+        spec,
+        |k, db_out, gt_out, p, grid| {
+            ctx.dispatch(k, &[reads[0], reads[1], reads[2], reads[3], dd_buf, db_out, gt_out], p, grid)
+        },
+    )
 }
 
 /// Configuration for [`norm_residual_ln_backward`].
@@ -571,10 +584,17 @@ pub fn norm_residual_ln_backward(
         Spec::new().u32("MODE", mode).bool("VEC4", vec4),
         &[("X_F16", need_w && cfg.x_dtype == DType::F16), ("G_F16", cfg.g_dtype == DType::F16)],
     );
-    let k_dwb = ctx.kernel(&NORM_RES_BWD_DWB, spec)?;
-    run_split_col_pair(ctx, cfg.outer, cfg.d, units, (dweight, dbias), OP, |ow, ob, p, grid| {
-        ctx.dispatch(&k_dwb, &[x_buf, g, s_buf, ow, ob], p, grid)
-    })
+    run_split_col_pair(
+        ctx,
+        cfg.outer,
+        cfg.d,
+        units,
+        (dweight, dbias),
+        OP,
+        &NORM_RES_BWD_DWB,
+        spec,
+        |k_dwb, ow, ob, p, grid| ctx.dispatch(k_dwb, &[x_buf, g, s_buf, ow, ob], p, grid),
+    )
 }
 
 #[cfg(test)]

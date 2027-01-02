@@ -155,7 +155,7 @@ fn check_cls_against_ref(
     stats: &[f32],
     (b, nc, a): (usize, usize, usize),
     weights: Option<&[f32]>,
-    (atol, rtol, loss_rel): (f64, f64, f64),
+    (atol, rtol, loss_atol, loss_rel): (f64, f64, f64, f64),
     grad_mul: f64,
     tag: &str,
 ) {
@@ -179,7 +179,7 @@ fn check_cls_against_ref(
     }
     let want_loss = f64::from(cfg.gains[1]) * sum / f64::from(stats[7]);
     assert!(
-        (f64::from(stats[2]) - want_loss).abs() <= atol + loss_rel * want_loss.abs(),
+        (f64::from(stats[2]) - want_loss).abs() <= loss_atol + loss_rel * want_loss.abs(),
         "{tag}: {} vs {want_loss}",
         stats[2]
     );
@@ -252,7 +252,7 @@ fn detect_saeiou_sharp_dfl_jacobian_and_focal_specializations() {
             &stats,
             (1, 3, a2),
             None,
-            (1e-5, 1e-4, 1e-4),
+            (1e-5, 1e-4, 1e-5, 1e-4),
             1.0,
             label,
         );
@@ -657,7 +657,7 @@ fn detect_classification_tiles_match_the_reference_across_every_boundary() {
                 &st,
                 (b, nc, a),
                 None,
-                (1e-6, rel, 1e-4),
+                (1e-6, rel, 0.0, 1e-4),
                 1.0,
                 &tag,
             );
@@ -780,7 +780,7 @@ fn class_weights_scale_each_class_of_the_loss_and_its_gradient() {
                 &stats,
                 (1, 3, a),
                 Some(&w),
-                (1e-5, 1e-4, 1e-4),
+                (1e-5, 1e-4, 1e-5, 1e-4),
                 1024.0,
                 &tag,
             );

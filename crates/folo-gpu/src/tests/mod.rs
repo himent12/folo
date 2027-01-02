@@ -212,15 +212,19 @@ pub(crate) fn on16(t: folo_core::Tensor, dev: folo_core::Device) -> folo_core::T
 pub(crate) fn f32_v(t: &folo_core::Tensor) -> Vec<f32> {
     t.to_dtype(folo_core::DType::F32).unwrap().to_vec::<f32>().unwrap()
 }
+/// Bits of a tensor widened to `F32`, so equal vectors mean bit-equal values.
 pub(crate) fn f32_bits(t: &folo_core::Tensor) -> Vec<u32> {
     f32_v(t).into_iter().map(f32::to_bits).collect()
 }
+/// Allocate a raw GPU buffer sized for `elems` values of `dt`.
 pub(crate) fn alloc_dt(ctx: &GpuContext, elems: usize, dt: DType) -> GpuBuffer {
     ctx.alloc(dt.bytes(elems)).unwrap()
 }
+/// Allocate a raw GPU buffer sized for `elems` `F32` values.
 pub(crate) fn alloc_f32(ctx: &GpuContext, elems: usize) -> GpuBuffer {
     alloc_dt(ctx, elems, DType::F32)
 }
+/// Draw `n` uniform random `f32` values in `[lo, hi)`.
 pub(crate) fn unif_vec(rng: &mut folo_core::rng::Rng, n: usize, lo: f32, hi: f32) -> Vec<f32> {
     (0..n).map(|_| rng.uniform(lo, hi)).collect()
 }

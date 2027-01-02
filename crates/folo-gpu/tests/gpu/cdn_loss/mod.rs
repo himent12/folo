@@ -18,6 +18,7 @@ use super::{
 
 const EPS: f32 = 1e-7;
 
+/// Construct a [`CdnBoxLossConfig`] for a square `img × img` frame.
 pub(super) fn base_box_cfg(
     reg_max: usize,
     dfl_margin: u32,
@@ -36,6 +37,7 @@ pub(super) fn base_box_cfg(
     }
 }
 
+/// Construct a default BCE [`CdnClsLossConfig`] with the given `cls_scale`.
 pub(super) fn base_cls_cfg(cls_scale: f32) -> CdnClsLossConfig {
     CdnClsLossConfig {
         cls_loss: ClsLossKind::Bce,

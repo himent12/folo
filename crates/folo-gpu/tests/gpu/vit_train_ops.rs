@@ -379,7 +379,12 @@ fn vit_qkv_split_window_and_flash_attn_parity_and_edges() {
         };
         let (tape_u, peak_u, df_u, db_u) = measure_peak_and_ops(unfused_vit_attn);
         let (tape_f, peak_f, df_f, db_f) = measure_peak_and_ops(vit_attn);
-        assert!(tape_f <= tape_u && peak_f < peak_u && df_f < df_u && db_f < db_u);
+        assert!(tape_f <= tape_u, "fused tape VRAM ({tape_f}) must be <= unfused ({tape_u})");
+        assert!(peak_f < peak_u, "fused peak VRAM ({peak_f}) must be < unfused ({peak_u})");
+        assert!(
+            df_f < df_u && db_f < db_u,
+            "dispatches must collapse: fwd {df_u}->{df_f}, bwd {db_u}->{db_f}"
+        );
     }
 
     tc.assert_all_registered(&ctx_nof16);

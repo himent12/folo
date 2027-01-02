@@ -828,7 +828,7 @@ fn flash_attn_key_mask_mixed_f32_grad_and_mask_edges() {
             1e-6,
             42.0,
             -1e9,
-            0.25, //
+            0.25,
             0.0,
             -1e-6,
             0.5,

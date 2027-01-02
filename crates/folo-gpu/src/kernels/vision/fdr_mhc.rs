@@ -716,7 +716,7 @@ mod tests {
             let hw = h * w;
             let (x, g) = (unif_vec(&mut rng, b * c * hw, -2.0, 2.0), unif_vec(&mut rng, b * c, 0.1, 1.9));
             let gb = upload_pod(&ctx, &g);
-            for (dt, tol, lbl) in [(DType::F32, 1e-6f32, "scale f32"), (DType::F16, 1e-3, "scale f16")] {
+            for dt in [DType::F32, DType::F16] {
                 let (xb, yb) = (upload_dtype(&ctx, &x, dt), alloc_dt(&ctx, x.len(), dt));
                 channel_scale_f32_gate(&ctx, xb.raw(), gb.raw(), yb.raw(), [b, c, h, w], dt).unwrap();
                 let xr = if dt == DType::F16 { f16_round(&x) } else { x.clone() };
@@ -728,7 +728,12 @@ mod tests {
                         if dt == DType::F16 { half::f16::from_f32(y).to_f32() } else { y }
                     })
                     .collect();
-                assert_close_slice(&read_dtype(&ctx, yb.raw(), x.len(), dt), &want, ..=tol, lbl);
+                let got = read_dtype(&ctx, yb.raw(), x.len(), dt);
+                if dt == DType::F32 {
+                    assert_close_slice(&got, &want, ..1e-6, "scale f32");
+                } else {
+                    assert_close_slice(&got, &want, ..=1e-3, "scale f16");
+                }
             }
         }
 

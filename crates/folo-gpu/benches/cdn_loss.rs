@@ -269,25 +269,47 @@ impl CdnBench {
     fn upload_staging_packed(&self) -> Vec<Tensor> {
         let _ng = no_grad();
         let (b, q, n, ch) = (self.b, self.n_dn, self.b * self.n_dn, 4 * self.reg_max);
-        let anc_v = [&self.h_ax[..], &self.h_ay, &self.h_st, &self.h_pos_w].concat();
-        let zeros_n = vec![0.0f32; n];
-        let (p, offs, vs) = pack_views(
-            self.dev,
-            &[
-                (&self.h_box_base, &[b, q, ch]),
-                (&self.h_cls_base, &[b, q, self.nc]),
-                (&self.h_max_cls, &[b, q]),
-                (&zeros_n, &[b, q]),
-                (&anc_v, &[4, n]),
-                (&self.h_gt, &[n, 4]),
-                (&self.h_onehot, &[n, self.nc]),
-                (&self.h_active, &[n, 1]),
-            ],
-        );
-        let [box_b, cls_b, mc, ib, anc, gt, oh, am]: [Tensor; 8] = vs.try_into().unwrap();
-        let [ax, ay, st, pw] = [0, 1, 2, 3].map(|k| p.narrow(0, offs[4] + k * n, n).unwrap());
-        let pd = try_sparse_cdn_decode(&box_b, &anc, self.reg_max, self.box_cfg.dfl_margin).unwrap().unwrap();
-        let mut out = vec![box_b, cls_b, mc, ib, ax, ay, st, pw, gt, oh, am];
+        let align4 = |x: usize| (x + 3) & !3;
+        let off_box = 0;
+        let off_cls = align4(off_box + n * ch);
+        let off_mc = align4(off_cls + n * self.nc);
+        let off_ib = align4(off_mc + n);
+        let off_anc = align4(off_ib + n);
+        let off_gt = align4(off_anc + 4 * n);
+        let off_oh = align4(off_gt + 4 * n);
+        let off_am = align4(off_oh + n * self.nc);
+        let total = off_am + n;
+        let mut packed = vec![0.0f32; total];
+        packed[off_box..off_box + n * ch].copy_from_slice(&self.h_box_base);
+        packed[off_cls..off_cls + n * self.nc].copy_from_slice(&self.h_cls_base);
+        packed[off_mc..off_mc + n].copy_from_slice(&self.h_max_cls);
+        packed[off_anc..off_anc + n].copy_from_slice(&self.h_ax);
+        packed[off_anc + n..off_anc + 2 * n].copy_from_slice(&self.h_ay);
+        packed[off_anc + 2 * n..off_anc + 3 * n].copy_from_slice(&self.h_st);
+        packed[off_anc + 3 * n..off_anc + 4 * n].copy_from_slice(&self.h_pos_w);
+        packed[off_gt..off_gt + 4 * n].copy_from_slice(&self.h_gt);
+        packed[off_oh..off_oh + n * self.nc].copy_from_slice(&self.h_onehot);
+        packed[off_am..off_am + n].copy_from_slice(&self.h_active);
+        let p = Tensor::from_vec(packed, [total]).unwrap().to_device(self.dev).unwrap();
+        let view = |off: usize, dims: &[usize]| {
+            p.narrow(0, off, dims.iter().product()).unwrap().reshape(dims).unwrap()
+        };
+        let mut out = vec![
+            view(off_box, &[b, q, ch]),
+            view(off_cls, &[b, q, self.nc]),
+            view(off_mc, &[b, q]),
+            view(off_ib, &[b, q]),
+            view(off_anc, &[n]),
+            view(off_anc + n, &[n]),
+            view(off_anc + 2 * n, &[n]),
+            view(off_anc + 3 * n, &[n]),
+            view(off_gt, &[n, 4]),
+            view(off_oh, &[n, self.nc]),
+            view(off_am, &[n, 1]),
+        ];
+        let anc = view(off_anc, &[4, n]);
+        let pd =
+            try_sparse_cdn_decode(&out[0], &anc, self.reg_max, self.box_cfg.dfl_margin).unwrap().unwrap();
         out.extend((0..4).map(|i| pd.narrow(1, i, 1).unwrap().squeeze(1).unwrap()));
         out
     }
