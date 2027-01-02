@@ -12,15 +12,15 @@ path of the predictor, inference benches.
 - **Where the time goes**: `cargo bench -p folo-vision --bench gpu_profile` (added by the first commit on this
   branch) records one fused forward and replays every dispatch on its own; the replay sums are GPU-bound and much
   steadier than wall-clock rows on this machine, so per-kernel claims come from there.
-- **Noise.** The GPU was taken with `D:/folo-build/hill/lock.sh` for every reported run, and the A/B script waits
-  until `nvidia-smi` reads under 10% before each run. Even so, other agents' jobs started on the GPU inside some
-  lock windows (45–89% load seen mid-run) and the CPU sat at 60–90% from builds and training data loaders, which
+- **Noise.** GPU access was serialized for every reported run, and the A/B script waits until `nvidia-smi` reads
+  under 10% before each run. Even so, concurrent GPU workloads occasionally started inside some windows (45–89% load
+  seen mid-run) and the CPU sat at 60–90% from background builds and training data loaders, which
   makes host-bound rows (batch 1, encode) swing by 2x. Rounds with visible load were rerun; the final table below
   is from a window with the GPU under 6% before every run.
 
 ## Final: branch head against `main` (c50211ba)
 
-3 rounds alternated, GPU lock held, GPU 0–6% before every run, 2026-11-09. `forward` = fused model, input on the
+3 rounds alternated, serialized GPU window, GPU 0–6% before every run, 2026-11-09. `forward` = fused model, input on the
 GPU, synchronised latency (b1) and pipelined throughput (b16); `e2e` = the predictor on decoded `u8` 640×640
 images, boxes on the host; `upload` = the bench's split of upload + letterbox.
 
@@ -49,7 +49,7 @@ Note that `main`'s f16 TC forward b16 here (2780 img/s) is already over the bar:
 was measured under 68–85% load, never on a quiet GPU. The batch-1 rows of both trees are bimodal on this machine
 (medians of rounds 2.3–6.3 ms for the same binary): host scheduling, see Leftovers.
 
-**Accuracy** (`folo val --model D:/folo-weights/folo-n-coco.folo --data D:/folo-data/coco`, val2017, 5000 images,
+**Accuracy** (`folo val --model <weights-dir>/folo-n-coco.folo --data <coco-dir>`, val2017, 5000 images,
 branch build): f32 mAP50 0.44945 / mAP50-95 0.30999; `--half` 0.44940 / 0.31008; `--half --tensor-cores` 0.44944 /
 0.31003. Largest gap 0.00009 (bound 0.002).
 
@@ -57,7 +57,7 @@ branch build): f32 mAP50 0.44945 / mAP50-95 0.30999; `--half` 0.44940 / 0.31008;
 
 ### 1. `gpu: submit the head of a pass early, add a dispatch trace and the gpu_profile bench` (48f3d0a1)
 
-From the previous agent on this branch; kept. After a wait the open batch is submitted at 16 dispatches, the limit
+From the initial WIP commit on this branch; kept. After a wait the open batch is submitted at 16 dispatches, the limit
 doubling per submission up to 1024. Its commit message has its A/B (folo-n f32 b1 4.02 → 2.30 ms). Its traced op
 enum failed `clippy -D warnings` (`large_enum_variant`); commit 2 boxes the traced `Params`.
 

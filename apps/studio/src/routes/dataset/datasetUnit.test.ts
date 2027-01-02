@@ -430,7 +430,7 @@ describe('Dataset(s) CLI, issues, remove, class-chip, URL state, names, changes,
 
     for (const [raw, want] of [['my dataset!', 'my-dataset'], ['  _photos (2024)/  ', 'photos-2024'], ['!!!', null], ['', null]] as const) expect(suggestName(raw)).toBe(want);
     for (const raw of ['a'.repeat(80) + '!', 'x y z', '-a-', 'ok.name_1']) expect(NAME_RE.test(suggestName(raw)!)).toBe(true);
-    for (const [p, want] of [['D:\\folo-data\\finetune\\bccd\\annotations\\instances_test.json', 'bccd'], ['D:/data/coco/instances_val.json', 'instances_val'], ['/home/me/fasteners/data.yaml', 'fasteners'], ['D:/data/my set - v2/', 'my-set-v2'], ['', '']] as const) expect(nameFromPath(p)).toBe(want);
+    for (const [p, want] of [['C:\\data\\bccd\\annotations\\instances_test.json', 'bccd'], ['D:/data/coco/instances_val.json', 'instances_val'], ['/home/me/fasteners/data.yaml', 'fasteners'], ['D:/data/my set - v2/', 'my-set-v2'], ['', '']] as const) expect(nameFromPath(p)).toBe(want);
     const taken = new Set(['shapes-synth', 'shapes-synth-2', 'bccd']);
     expect([uniqueName('shapes-synth', taken), uniqueName('BCCD', taken), uniqueName('a'.repeat(64), new Set(['a'.repeat(64)]))]).toEqual(['shapes-synth-3', 'BCCD-2', `${'a'.repeat(62)}-2`]);
     for (const [raw, want] of [['"D:\\data\\pills"', 'D:\\data\\pills'], ["  'D:/data/my set'  ", 'D:/data/my set'], ['"D:/data/x', '"D:/data/x'], ["D:/it's", "D:/it's"]] as const) expect(cleanPath(raw)).toBe(want);

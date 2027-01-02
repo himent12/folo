@@ -73,7 +73,7 @@ crate::data_structs! {
 ///
 /// # fn main() -> folo_data::Result<()> {
 /// let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30), ..Default::default() };
-/// let cache = DiskImageCache::open("D:/cache/coco", options)?;
+/// let cache = DiskImageCache::open("/path/to/cache/coco", options)?;
 /// let first = cache.get_or_decode("coco/images/000000000139.jpg".as_ref())?; // decodes and stores
 /// let again = cache.get_or_decode("coco/images/000000000139.jpg".as_ref())?; // reads the stored pixels
 /// assert_eq!(first, again);

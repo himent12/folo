@@ -263,7 +263,7 @@ through the first Start of Scan segment to the `image` decoder for validation an
 doesn't fit, the marker sequence is unfamiliar or the decoder rejects the prefix, the probe retries with the
 file reader. This can read the entire JPEG and finds EXIF even after large metadata segments.
 
-Opening a large dataset costs a header probe per image (COCO train2017: 30-80 s on our test machine when the files
+Opening a large dataset costs a header probe per image (COCO train2017: 30-80 s on the reference machine when the files
 were not opened since boot) and, for COCO, a parse of the JSON (5-8 s for train2017's 448 MB). With
 `folo_data::set_scan_cache_dir(Some(dir))` (`folo` sets `<FOLO_HOME>/cache/scan`, docs/CLI.md Caches; off by default)
 an open keeps what it learnt in `dir` and the next one reuses it (`dataset/cache/`):
@@ -297,7 +297,7 @@ files, never any other file of the folder) not written for 60 days are deleted w
 are the least recently written ones while the folder's cache files take more than 2 GiB together (`MAX_TOTAL`; a
 single file over 1 GiB is never written). Only folders holding at least `SCAN_CACHE_MIN_FILES` (256) files of a dataset
 are listed and cached, and COCO sets with at least that many images. With a read guard installed nothing is listed
-or cached. COCO train + val on our test machine: 51 s cold, 0.3 s warm (docs/notes/hill/r2-trainer.md).
+or cached. COCO train + val on the reference machine: 51 s cold, 0.3 s warm (docs/notes/hill/r2-trainer.md).
 
 `LoadedDataset::sources` lists every file and folder a dataset was read from (description files, split folders and
 image lists, folders of every candidate image and label, split paths that do not exist yet), so callers such as
@@ -851,7 +851,7 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
     single-frame inference `Letterbox`/`RowResizer`, kept separate from `TOTAL_POOLED_BYTES` and cleared on
     leaving `pooled()`) back file reads, mosaic, mixup, resize, and letterbox row/plan scratch with zero mutex contention.
   A fresh buffer of a megabyte faults its pages in on first write, which with 8-16 loader threads at once cost
-  0.5-1 ms per buffer on our test machine against 0.05-0.1 ms reused; buffers are zeroed where `vec![0; n]` was and
+  0.5-1 ms per buffer on the reference machine against 0.05-0.1 ms reused; buffers are zeroed where `vec![0; n]` was and
   otherwise overwritten whole, so the bytes do not depend on reuse.
 - `tests/golden.rs` pins the digests of the first batches for each path of the transform (mosaic, rotation and
   shear, mixup — with runtime-dispatched AVX2 blending on x86-64 CPUs with AVX2 — and up-down flips, letterbox +
@@ -888,7 +888,7 @@ memory. YOLO trainers call this `cache=disk`. In Rust, set `cache: CacheMode::Di
 
 ```rust
 let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30), ..Default::default() };
-let cache = DiskImageCache::open("D:/cache/coco", options)?;
+let cache = DiskImageCache::open("/path/to/cache/coco", options)?;
 let cached = cache.get_or_decode(path)?; // cached.image and cached.orig_size
 ```
 

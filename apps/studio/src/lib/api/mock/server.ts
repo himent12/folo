@@ -385,7 +385,7 @@ export class MockServer {
   createDataset(body: CreateDataset): Promise<Dataset> {
     return this.call(() => {
       const path = body.path.trim().replace(/^(["'])(.*)\1$/s, '$2').trim();
-      if (!/^([A-Za-z]:[\\/]|[\\/])/.test(path)) throw badBody(`'${path}' is not a full path`, "use the folder's full path on the machine running folo serve, such as D:/data/my-dataset");
+      if (!/^([A-Za-z]:[\\/]|[\\/])/.test(path)) throw badBody(`'${path}' is not a full path`, "use the folder's full path on the machine running folo serve, such as /data/my-dataset");
       const known = this.state.datasets.find((d) => normPath(d.path) === normPath(path));
       if (known) return toDataset(known, this.state.t0, true);
       throw new ApiError(400, 'dataset_not_found_on_disk', `No YOLO or COCO dataset found at ${path}.`, 'The mock server cannot read your disk; connect to folo serve to register folders.');

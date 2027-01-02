@@ -426,7 +426,7 @@ it.each(['success', 'failure'])('keeps the replacement encoder in flight after a
 
 describe('Playtest R26-R28 regressions', () => {
   it('R26-R27: DatasetCurateCli width, sub-0.01 ClassList, PerClassThresholds feedback, mock Track IDs probe, 3-decimal calibrated sliders & compareMarkdown NaN', async () => {
-    const ds: Dataset = { id: 'ds_1', name: 'shapes-playtest', path: 'D:/folo-build/test-tmp/playtest-r26/datasets/shapes-playtest', format: 'yolo', classes: ['circle', 'square'], created: '2026-11-27T00:00:00Z', splits: { train: 12, val: 6, test: 0 } };
+    const ds: Dataset = { id: 'ds_1', name: 'shapes-playtest', path: '/data/shapes', format: 'yolo', classes: ['circle', 'square'], created: '2026-11-27T00:00:00Z', splits: { train: 12, val: 6, test: 0 } };
     const stats: DatasetStats = { boxes: 40, empty_images: 0, broken_labels: 0, class_counts: [20, 20], box_size_hist: { edges: [0, 1], counts: [40] }, boxes_per_image_hist: { edges: [0, 2, 4], counts: [0, 18] } };
     const { container } = mountView(() => <DatasetCurateCli dataset={ds} stats={stats} activeSplit="val" />);
     click(btn(container, /^Export COCO$/, '[role="radio"]'));

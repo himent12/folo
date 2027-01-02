@@ -111,7 +111,6 @@ server shows that offline state: start `folo serve`, or open `http://localhost:5
 | `public/` | Copied as is into `dist/`: `favicon.svg`, and `folo-wasm/` once `scripts/build-wasm.sh` has built it |
 | `scripts/` | `artwork.mjs` (shared SVGs and app icon), `tokens.mjs` (built-in theme resolution and token generation), `lint-spacing.mjs`, `builtCss.mjs` (the build's CSS check), `shoot.mjs` with `scenes.mjs` and `scenes/` (screenshots and QA), `load-faults.mjs` (recovery from a stylesheet or the mock that failed to load), `leaks.mjs` (DOM nodes left behind by the labeling pages), `parity.mjs` (with its PNG codec), `perf.mjs` (with CDP wire accounting), `entries.mjs`, `scripts.test.mjs`, the smoke tests |
 | `shots/`, `dist/` | Output of `npm run shoot` and `npm run build`; git-ignored |
-| `notes/` | The design review rubric (`REVIEW_RUBRIC.md`) each design review round was scored against |
 | `DESIGN_DIRECTION.md` | The design rules Studio's code follows |
 | `vite.config.ts` | The fw plugin, the `$lib` and `fw` aliases, the dev proxy, the vitest settings |
 | `tsconfig.json`, `tsconfig.node.json` | Types of the app and the framework runtime; of `vite.config.ts` and `scripts/` |
@@ -289,8 +288,7 @@ node scripts/perf.mjs --folo <folo binary> --net 50,20 --only cold,warm   # serv
 - `parity.mjs` reports per shot: identical, N differing pixels + bounding box, size mismatch, or missing (a setup that
   timed out); `parity.md`, `parity.json` and `diff/<shot>.png` (magenta over a dimmed copy) in the out dir, with the
   first difference of the two DOM dumps. A state that differs is shot again (`--retries 1`) and passes if any of its
-  shots matches. Pass `--baseline <dir>` (a folder of `shoot.mjs --exact` shots) or `--self`: the built-in default
-  is the maintainers' stored shoot of the last Svelte build, which is not in the repository. Exit 1 on any difference.
+  shots matches. Pass `--baseline <dir>` (a folder of `shoot.mjs --exact` shots) or `--self`. Exit 1 on any difference.
 - `perf.mjs` measures the production build (built into `<out>/.dist`, `vite preview`, Chrome + CDP): the bundle, cold
   loads of the main screens (FCP, content shown, script/task/layout/style time, long tasks, heap after GC, nodes,
   listeners), hash navigation cycles (with the heap growth), 15 s live on the Run page and Overview (busy %, rAF/s),

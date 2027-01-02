@@ -623,8 +623,8 @@ mod tests {
         let e = read_theme(edge_dir.path()).unwrap_err();
         assert!(e.starts_with("(file): couldn't read (") && e.ends_with(')'), "{e}");
         assert_eq!(
-            display_path(&Path::new("D:/folo-build/x").join("themes")),
-            if cfg!(windows) { r"D:\folo-build\x\themes" } else { "D:/folo-build/x/themes" }
+            display_path(&Path::new("C:/folo/x").join("themes")),
+            if cfg!(windows) { r"C:\folo\x\themes" } else { "C:/folo/x/themes" }
         );
     }
 }

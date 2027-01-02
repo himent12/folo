@@ -15,7 +15,6 @@ permissions:
 concurrency:
   group: python-${{ github.ref }}
   cancel-in-progress: true
-# Runners: see ci.yml.
 env:
   PYTHONPATH: python
 jobs:
@@ -28,13 +27,13 @@ jobs:
             python: "3.9" # requires-python in python/pyproject.toml
             pins: numpy==2.0.2 pillow==11.3.0 # the last for Python 3.9
             # Always this image: setup-python has no Python 3.9 for newer versions of Ubuntu.
-            runs-on: '"ubuntu-24.04"'
+            runs-on: ubuntu-24.04
           - os: windows
             python: "3.12"
             pins: numpy==2.5.4 pillow==13.0.0
-            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"' }}
+            runs-on: windows-latest
     name: sdk (${{ matrix.os }}, ${{ matrix.python }})
-    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

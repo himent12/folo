@@ -4,8 +4,8 @@
 # their scrim), and restoring the size, position and maximized / full-screen state on the next launch.
 #
 #   tools\window-check.ps1                       # $CARGO_TARGET_DIR\debug\folo-desktop.exe, real input
-#   tools\window-check.ps1 -Exe D:\b\release\folo-desktop.exe
-#   tools\window-check.ps1 -Exe D:\b\release\folo-desktop.exe -Sandbox
+#   tools\window-check.ps1 -Exe target\release\folo-desktop.exe
+#   tools\window-check.ps1 -Exe target\release\folo-desktop.exe -Sandbox
 #
 # Two ways to drive it:
 # - By default, with real mouse and keyboard input on your screen: it moves the real pointer, so leave

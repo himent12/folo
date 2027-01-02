@@ -90,7 +90,7 @@ at 640×640 were 2.3 times as fast as in FP32 on a Tesla T4 (`--batch 8`) and 1.
 
 ## Contributing
 
-FOLO v0.1 is in development. Interfaces can change. See the [roadmap](docs/ROADMAP.md),
+FOLO is in early development (0.x); interfaces can change. See the [roadmap](docs/ROADMAP.md),
 [contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

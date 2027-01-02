@@ -1,9 +1,8 @@
 # AGENTS.md — how to work on FOLO
 
-FOLO is built almost entirely by a team of specialized AI coding agents, and every change lands as a reviewed pull
-request. These rules apply to every contributor, agent or human. Read this file, then
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), then the README of the crate or folder you are touching.
-[CONTRIBUTING.md](CONTRIBUTING.md) is the short version for a first pull request.
+Every change to FOLO lands as a reviewed pull request, and these rules apply to every contributor, human or coding
+agent. Read this file, then [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), then the README of the crate or folder you
+are touching. [CONTRIBUTING.md](CONTRIBUTING.md) is the short version for a first pull request.
 
 ## Finding your way
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the map of the repository and crates, the main execution flows, and
@@ -20,36 +19,6 @@ WGSL GPU kernels, training, evaluation, benchmarking, and export) with two front
 **FOLO Studio**, a web app (`apps/studio/`), and **FOLO Desktop**, a native app on its own UI framework, `folo-ui`
 (`apps/desktop/`). It is built to be pleasant for people and effortless for agents to drive (`--json` everywhere,
 `folo mcp`, stable exit codes).
-
-## Agentic team & subagents
-
-Use only **Gemini 4 Neon**, **GPT-6.3 Astra**, and **Claude Opus 5.6** via Claude Code for FOLO work.
-Use **Gemini 4 Neon** by default for everything: orchestration, planning, research, architecture, implementation,
-debugging, UI, testing, app play-testing, writing, and the required independent Neon PR review. **Claude Opus 5.6**
-via Claude Code may implement changes and provide an additional independent review. Use **GPT-6.3 Astra** only for
-required independent PR reviews (and UI review rubrics alongside Neon).
-
-| Role | Preferred model | Responsibility |
-|---|---|---|
-| Main orchestrator | Gemini 4 Neon | Plan focused PRs, coordinate agents, track CI and reviews, merge approved changes when authorized and update the roadmap. |
-| Implementer | Gemini 4 Neon (default) or Claude Opus 5.6 via Claude Code | Research, design, implement, test, open PRs to `main` and fix findings. |
-| App play-tester | Gemini 4 Neon | Exercise Studio, Desktop, CLI and MCP end to end, including failures and live states. |
-| PR reviewers | Gemini 4 Neon (high), GPT-6.3 Astra (high, standard), and optional Claude Opus 5.6 via Claude Code | Independently review every PR against `origin/main`. Neon and Astra are required. |
-| Writer | Gemini 4 Neon | Improve documentation, guides, release notes and interface copy. |
-
-Use Antigravity with `gemini-4-neon` (`thought_level: "high"`) by default, and `thought_level: "xhigh"` for complex
-orchestration, architecture, or kernel work. Use Codex with `gpt-6.3-astra` (`reasoningEffort: "high"`,
-`serviceTier: "default"`) only for required independent PR reviews (and UI review rubrics alongside Neon).
-
-Subagent guidelines:
-- **The orchestrator decides when a PR is ready to merge.** Get independent reviews from Neon and Astra
-  regardless of who implemented the change. Resolve real defects, explain declined findings and require green CI. Use judgment
-  about follow-up reviews. Minor suggestions alone do not justify another round.
-- **Never grade your own PR.** Use fresh, independent reviewers for code review and app play-testing. Keep checks
-  focused on the behavior that changed and add regression tests where they protect a real risk.
-- Keep worktrees disjoint when running subagents in parallel so two subagents never edit the same checkout or files.
-- [docs/notes/PROCESS.md](docs/notes/PROCESS.md) has the exact T3 Code `delegate_task` target configs, prompts, and
-  dual PR review loop.
 
 ## Ground rules
 - **Rust stable, edition 2024.** `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and
@@ -81,19 +50,13 @@ Subagent guidelines:
 - **No secrets in the repo, ever.** Keys live outside the repo (for example under `~/.folo/`). Never print them.
 
 ## Workflow (every change is a PR)
-1. Work on a branch named `<area>/<short-topic>` (e.g. `core/autograd`, `ui/run-view`, `docs/readme-polish`), in your
-   own git worktree when several agents share a machine.
+1. Work on a branch named `<area>/<short-topic>` (e.g. `core/autograd`, `ui/run-view`, `docs/readme-polish`).
 2. Keep PRs focused and reviewable; a big feature can be a stack of PRs.
 3. Commit messages and PR titles: `area: imperative summary` (e.g. `core: add broadcasting binary ops`).
-4. Always open a PR against `main` (unless the owner explicitly asks for a direct push) with a description: what, why,
-   how it was tested, benchmark numbers if relevant.
-5. Play-test app-facing changes. Get independent reviews from Neon and Astra. The orchestrator assesses the
-   findings and verification results, then makes the readiness call.
-6. The orchestrator or a maintainer merges (squash) once CI is green and reviews are satisfied per step 5. Do not
-   merge your own PR unless your task says so.
+4. Always open a PR against `main` with a description: what, why, how it was tested, and benchmark numbers if relevant.
+5. Verify app-facing changes end to end before requesting review.
+6. A maintainer merges (squash) once CI is green and review feedback is addressed.
 7. Rebase on `main` if you fall behind; never force-push someone else's branch.
-
-[docs/notes/PROCESS.md](docs/notes/PROCESS.md) has the exact T3 Code subagent procedure and dual review loop.
 
 ## Tests and temp dirs
 - Tests put their scratch folders (`folo-*`) under `FOLO_TEST_TMP` when it is set, else the system temp dir, and
@@ -102,23 +65,16 @@ Subagent guidelines:
   declared after that folder; `crates/folo-test-support/tests/hygiene.rs` fails on a direct `std::env::temp_dir()`.
   `bash tools/test-tmp.sh cargo test --workspace` runs the tests the way CI does and fails if they leave anything
   behind (docs/CI.md, Test temp dirs).
-- Keep the default `jobs = 8` from `.cargo/config.toml`, and don't run more than one heavy build at a time from one
-  agent: when several agents build on one machine, they share its cores.
-- GPU test runs should be short (< 2 min) unless your task says otherwise: a GPU is often shared.
-
-## On the maintainers' machine
-These apply to agents working on the maintainers' Windows machine (an RTX 4080 SUPER and an i7-14700KF, shared by
-many agents); skip them anywhere else.
-- The C: drive is small. Put build output on D:: `export CARGO_TARGET_DIR=D:/folo-build/<branch-name-with-dashes>`
-  (PowerShell: `$env:CARGO_TARGET_DIR="D:\folo-build\<name>"`). Delete that directory when your PR is merged.
-- Keep test scratch folders off C: too: `export FOLO_TEST_TMP=D:/folo-build/test-tmp`
-  (PowerShell: `$env:FOLO_TEST_TMP="D:\folo-build\test-tmp"`).
-- Offloading CPU-heavy work (Linux builds, long CPU benchmarks, dataset preprocessing) to boat.dev sandboxes is
-  allowed: see `docs/notes/BOAT.md`.
+- You can set `CARGO_TARGET_DIR` and `FOLO_TEST_TMP` (or `TEST_TMP` with `tools/test-tmp.sh`) to keep build output and
+  test scratch folders outside the checkout or on a separate disk.
+- `.cargo/config.toml` defaults to `jobs = 8`; override with `CARGO_BUILD_JOBS` if you want to tune build
+  parallelism for your machine.
+- Keep GPU test runs short (< 2 min) unless you are running a documented manual acceptance suite.
 
 ## Layout
-Every crate has a README, and so do `crates/`, `apps/`, `apps/studio/`, `apps/desktop/`, `design/`, `examples/`, `bench/`, `tools/`,
-`scripts/`, `site/` and `docs/`; `crates/README.md` gives the crates' dependency edges and rules.
+Every crate has a README, and so do `crates/`, `python/`, `apps/`, `apps/studio/`, `apps/desktop/`, `design/`,
+`examples/`, `bench/`, `tools/`, `scripts/`, `site/`, `changelog.d/` and `docs/`; `crates/README.md` gives the crates'
+dependency edges and rules.
 ```
 crates/              the root cargo workspace (members = crates/*), engine at the bottom, services on top
 crates/folo-core     tensors, dtypes, shapes, CPU kernels, autograd tape, the Backend trait
@@ -153,13 +109,13 @@ apps/studio/         FOLO Studio (TypeScript + Vite on fw, our own UI framework 
 apps/desktop/        FOLO Desktop (Rust, its own cargo workspace: the app and ui/ = folo-ui, its UI framework;
                      talks to folo-server over docs/API.md)
 design/              the design system both apps share: tokens.json, fonts, the logo
-examples/            pointer README to https://github.com/himent12/folo-examples (worked apps, PoE2 60+ Hz Co-Pilot,
-                     dashcam, arena, shapes, COCO, Colab)
+examples/            pointer README to https://github.com/himent12/folo-examples (worked apps, dashcam, arena,
+                     shapes, COCO, Colab)
 bench/               Python harnesses outside cargo; bench/README.md says what each folder holds:
 bench/baselines/     incumbent (Ultralytics) benchmark scripts + raw results; numbers and FOLO targets in docs/BENCHMARKS.md
 bench/finetune/      fine-tuning accuracy: folo-n vs yolo26n and folo-s vs yolo26s on small public datasets, one
                      pycocotools scorer
-bench/...            distill/, fusion/, learn/, lut/, motion/, parity/, sizing/, trainer/
+bench/...            distill/, fusion/, learn/, lut/, motion/, parity/, rf100vl/, sizing/, trainer/
 tools/               CI and development helpers; tools/charts draws the charts of the README and docs
 scripts/             build-wasm.sh / build-wasm.ps1 (the browser module), install.sh / install.ps1 (the release installers),
                      build_wheel.py (the Python wheels),
@@ -169,5 +125,5 @@ site/                the docs website, generated from docs/ and README.md
 docs/                README (the index), QUICKSTART, ARCHITECTURE, CORE, VISION, SERVER, MODEL (detector spec), API (HTTP
                      contract), CLI, MCP, FORMAT (.folo), ROADMAP, BENCHMARKS, WASM, CLOUD (training on rented or
                      remote GPUs), ...; docs/img holds the README's screenshots and charts; docs/notes holds the
-                     engineering notebooks and the agents' process
+                     engineering notebooks
 ```

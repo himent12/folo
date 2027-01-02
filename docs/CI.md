@@ -9,10 +9,10 @@ not every one is tested ([Rust workspace](#rust-workspace)).
 |---|---|---|
 | `ci.yml` | everything except `apps/studio/`, `site/`, `design/`, `apps/desktop/`, `docs/img/` and the other workflows (plus the few files in those folders that a Rust test reads: the package versions and Studio's command-line fixtures) | Three Rust shards on each of Linux and Windows (`check`, `engine`, `apps`). Linux also checks formatting and requires ONNX parity. |
 | `arm.yml` | `crates/folo-core/`, `Cargo.toml`, `Cargo.lock`, `.cargo/**`, `rust-toolchain.toml`, `tools/test-tmp.sh` and `.github/workflows/arm.yml`, on `main` too | `cargo test --locked -p folo-core` on 64-bit ARM Linux ([ARM](#arm)) |
-| `web.yml` | `apps/studio/`, `design/`, the shared leaderboard exporter in `tools/charts/`, `tools/ci-retry*.sh` and `.github/workflows/web.yml` | `check`: `npm ci`, `tools/ci-retry-test.sh`, `npm run check`, `npm test` and `node --test ../../tools/charts/leaderboard.test.mjs` (from `apps/studio/`). `qa (1/3)` to `qa (3/3)`: `npm run qa`, the layout checks on the production build (blank sections, overflow, covered controls and cut selects at tablet and phone sizes, and Overview at 1280 px, apps/studio/DESIGN_DIRECTION.md §6; the runner's Chrome, else Playwright's headless Chromium), a third of the states each (`FOLO_QA_SHARD`); the first shard also runs `scripts/load-faults.mjs` (Studio recovers from a stylesheet or the mock module that failed to load) and the second `scripts/leaks.mjs` (the labeling pages are freed when they are left) |
+| `web.yml` | `apps/studio/`, `design/`, the shared leaderboard exporter in `tools/charts/` and `.github/workflows/web.yml` | `check`: `npm ci`, `npm run check`, `npm test` and `node --test ../../tools/charts/leaderboard.test.mjs` (from `apps/studio/`). `qa (1/3)` to `qa (3/3)`: `npm run qa`, the layout checks on the production build (blank sections, overflow, covered controls and cut selects at tablet and phone sizes, and Overview at 1280 px, apps/studio/DESIGN_DIRECTION.md §6; the runner's Chrome, else Playwright's headless Chromium), a third of the states each (`FOLO_QA_SHARD`); the first shard also runs `scripts/load-faults.mjs` (Studio recovers from a stylesheet or the mock module that failed to load) and the second `scripts/leaks.mjs` (the labeling pages are freed when they are left) |
 | `site.yml` | every pull request (the Markdown links to files all over the repo) | `bash tools/file-size.sh` (no source file of 1000 lines or more, AGENTS.md), `python3 tools/changelog.py --check` and its test (the entries in [changelog.d](../changelog.d/README.md)), `node tools/charts/render.mjs --check` (the committed charts match their data, docs/BENCHMARKS.md, Charts), then the docs site: `npm ci && npm run check && npm run build` in `site/`, which fails on a broken link, anchor or image in the Markdown (site/README.md). Chrome checks figure layouts, interactive settings and downloads with `npm run check:charts` and `npm run check:detectors`. Runners without Chrome use Playwright’s headless Chromium for both checks. Successful pushes to `main` also package the [offline detector chart](../site/README.md#compare-detectors-offline) as the `folo-detectors` artifact |
 | `wasm.yml` | `crates/folo-wasm/` and the crates it depends on, `Cargo.toml`, `Cargo.lock`, `.cargo/**`, `rust-toolchain.toml`, `scripts/build-wasm.sh` and `.github/workflows/wasm.yml` | the browser build: `cargo clippy --locked --target wasm32-unknown-unknown -p folo-wasm -- -D warnings`, `scripts/build-wasm.sh` with the wasm-bindgen CLI matching `Cargo.lock` (docs/WASM.md), `node crates/folo-wasm/tests/js_api.mjs` (Node 22) to check how the built module reads JS values, `node crates/folo-wasm/tests/native_boxes.mjs` to compare its boxes with those of the native build, and `tsc -p crates/folo-wasm/demo/tsconfig.json` to type-check the documented JS API against the generated declarations |
-| `desktop.yml` | `apps/desktop/` (the app and folo-ui), `design/`, the crates the app builds, root `Cargo.toml`, `.cargo/**`, `tools/ci-retry.sh`, `tools/test-tmp.sh` and `.github/workflows/desktop.yml` | FOLO Desktop and folo-ui (below). `desktop (windows)`: fmt, clippy and the tests of both, again for folo-ui with its portable-text and winit features, and the temp-dir hygiene test. `desktop (linux)`: clippy and the tests, a headless screenshot, and folo-ui type-checked for macOS |
+| `desktop.yml` | `apps/desktop/` (the app and folo-ui), `design/`, the crates the app builds, root `Cargo.toml`, `.cargo/**`, `tools/test-tmp.sh` and `.github/workflows/desktop.yml` | FOLO Desktop and folo-ui (below). `desktop (windows)`: fmt, clippy and the tests of both, again for folo-ui with its portable-text and winit features, and the temp-dir hygiene test. `desktop (linux)`: clippy and the tests, a headless screenshot, and folo-ui type-checked for macOS |
 | `python.yml` | `python/`, `tools/test-tmp.sh` and `.github/workflows/python.yml` | the Python SDK's tests without its native library and without a Rust build: `sdk (linux, 3.9)` on the oldest Python that it supports, and `sdk (windows, 3.12)`. Both run them with no package installed, and again with NumPy and Pillow. Tests of native code skip here and run in `ci.yml` |
 | `wheels.yml` | `scripts/*.py`, `python/folo/`, `python/pyproject.toml`, `python/README.md`, the license files and `.github/workflows/wheels.yml` | `python -m unittest discover -s scripts` on Linux and Windows: the packager of the Python wheels (`scripts/build_wheel.py`) on synthetic binaries, with Python 3.11, in seconds and without a Rust build. `release.yml` builds the real wheels, installs them and runs them (docs/RELEASE.md, Python wheels) |
 
@@ -39,7 +39,7 @@ the same. The other workflows in the table still cancel on `main` too.
 `rust (linux, engine)` and `rust (linux, apps)` require ONNX export parity (docs/CLI.md, ONNX export):
 `crates/folo-vision/tests/model/onnx.rs` (in `engine`) and `crates/folo-cli/tests/onnx.rs` (in `apps`) run the
 exported graphs in onnxruntime. Both Linux test shards provide a Python 3.12 venv with pinned `onnx`,
-`onnxruntime`, `numpy`, `pillow` and `pycocotools` (kept between runs on a self-hosted runner) and set
+`onnxruntime`, `numpy`, `pillow` and `pycocotools` and set
 `FOLO_ONNX_REQUIRED=1` so a missing or broken venv fails the test.
 
 The Linux engine job also runs `python -m unittest discover -s bench/baselines -p "test_*.py"`.
@@ -184,108 +184,16 @@ redirected too, the check also catches a binary that writes to the temp dir. Loc
 `FOLO_TEST_TMP` must be an absolute path, since cargo runs each test binary in its own package folder.
 
 ## Runners
-Jobs run on GitHub-hosted runners unless a repository variable says otherwise: `ubuntu-latest` for Linux (the release
-workflow's Linux CLI build and its Linux install test use `ubuntu-22.04`, docs/RELEASE.md, Runners) and
-`windows-latest` for Windows. A hosted runner has no GPU, so the tests that need one skip there. Two repository
-variables move a platform to a self-hosted runner, each a JSON `runs-on` value:
+All workflows run on GitHub-hosted runners:
 
-| variable | example | effect |
-|---|---|---|
-| `RUNS_ON_LINUX` | `["self-hosted","linux"]` | the Linux jobs of every workflow run on that runner, except `sdk (linux, 3.9)`, which needs GitHub's Ubuntu 24.04 for its Python, and `arm.yml` |
-| `RUNS_ON_WINDOWS` | `["self-hosted","folo-win"]` | the Windows jobs run on that runner; with a GPU there, the GPU tests run in CI |
+- `ubuntu-latest` for Linux CI and release jobs (except the Linux CLI build and Linux install test in `release.yml`,
+  which use `ubuntu-22.04`, docs/RELEASE.md, Runners)
+- `windows-latest` for Windows CI and release jobs
+- `macos-latest` for optional macOS release builds (`FOLO_RELEASE_MACOS=false` skips them)
+- `ubuntu-24.04-arm` for `arm.yml` and the optional arm64 Linux Python wheel (`FOLO_RELEASE_LINUX_ARM64=false` skips it)
 
-The maintainers ran the Windows jobs this way, on a machine with an RTX 4080 SUPER, while the repository was private:
-that is where the GPU tests ran on every pull request. The Linux jobs ran on the same machine, on runners inside a
-WSL2 distribution (Self-hosted runners, below). Set a variable with
-`gh variable set RUNS_ON_WINDOWS --body '["self-hosted","<label>"]'` and delete it to go back
-(`gh variable delete RUNS_ON_WINDOWS`).
+GitHub-hosted runners have no GPU, so tests that require a GPU skip there.
 
-Hosted jobs cache their build with `Swatinem/rust-cache` and the npm cache of `actions/setup-node`. Self-hosted jobs
-keep a persistent `CARGO_TARGET_DIR` outside the checkout, so incremental builds stay warm. That folder only grows, so
-on a self-hosted Linux runner each Rust shard and `desktop (linux)` start from an empty one when the runner has under
-20 GB free.
-
-The same variables drive every workflow, `release.yml` included (its Linux and Windows jobs, including the CLI
-build matrix that its `plan` job writes). Release builds are the exception to the persistent target dir: they always start
-from an empty one in `$RUNNER_TEMP` so no stale artifact reaches a shipped binary, and they need no tools
-preinstalled beyond the basics listed in docs/RELEASE.md, Runners. macOS release builds have no self-hosted runner
-and use GitHub-hosted `macos-latest`; `FOLO_RELEASE_MACOS=false` skips them. The arm64 Linux wheel uses GitHub-hosted
-`ubuntu-24.04-arm`; `FOLO_RELEASE_LINUX_ARM64=false` skips it.
-
-## Self-hosted runners
-- **Security.** A self-hosted runner executes the code of a pull request (tests, build scripts, npm lifecycle
-  scripts) with the runner account's access to that machine, and its persistent target dir carries build output from
-  one run to the next. That is acceptable for a private repository whose contributors already work on that machine.
-  It is not for a public one: **pull requests from forks must never reach a self-hosted runner.** For a pull
-  request from a fork every `runs-on` here ignores the variables and uses the hosted runner, but that is a
-  convenience, not a protection: a fork's pull request runs the fork's copy of the workflow files, and that copy can
-  name any runner registered to the repository. So before a repository with these workflows goes public, **remove
-  the self-hosted runners from it** (Settings, Actions, Runners) and delete `RUNS_ON_LINUX` and `RUNS_ON_WINDOWS`;
-  deleting the variables alone is not enough. If a public repository must keep one, put it in a dedicated account or
-  VM with no credentials and nothing worth keeping, and require approval for every outside contributor's workflow
-  runs (Settings, Actions, General). Keep dependencies pinned through `Cargo.lock` and `package-lock.json`,
-  and review new dependencies in pull requests.
-- Status: `gh api repos/<owner>/<repo>/actions/runners -q '.runners[] | .name + " " + .status'`.
-- A Windows runner needs Git for Windows' `bin` and `usr\bin` on its PATH (actions such as `dtolnay/rust-toolchain`
-  run bash); set it in the runner's `.env` file (`PATH=...`), which the runner reads at start. Start it again after a
-  reboot.
-- An offline self-hosted runner does not trigger the fallback: its jobs queue (up to 24 h). If the machine is off for
-  long, delete the variable so the jobs run on GitHub-hosted runners.
-- **A Linux runner** needs, besides the usual shell tools of a Linux system (`bash`, `tar`, gzip, `sha256sum`), a C
-  toolchain (`build-essential`), `git`, `curl`, `jq` and `python3`; `docker` and `gh` for `release.yml`
-  (docs/RELEASE.md, Runners); and Chrome for the layout QA, or passwordless `sudo` so the job can install
-  Playwright's Chromium with its libraries. The jobs install Rust, Node and the Python of the ONNX test themselves.
-- **One Linux user per runner.** On a self-hosted runner the Rust jobs of `ci.yml`, `desktop.yml` and `wasm.yml`
-  keep a persistent target dir under `$HOME` (`~/gha/folo-target`, `~/gha/folo-desktop-target`,
-  `~/gha/folo-target-wasm`; release builds use a fresh one in `$RUNNER_TEMP`). Two runners of one user on one
-  machine can run the same job in the same folder: each waits for the other's cargo lock, and the under-20-GB
-  cleanup of one deletes the folder under the other.
-- **Linux runners in WSL2**, on a Windows machine that already runs the Windows jobs: a distribution with systemd
-  on (the runners are services, and docker needs it), without the Windows drives and programs (`automount` and
-  `interop` off in `/etc/wsl.conf`, so a job sees only the Linux file system and the Windows `PATH` cannot shadow
-  the Linux tools), and with a size limit on its disk (`wsl --manage <distro> --resize 300GB`): the default virtual
-  disk reports about 1 TB free whatever the drive holds, so the cleanup above would never start.
-  - **Memory.** Builds fill the VM's memory with page cache. Under that load the kernel of a 14 GB VM logged
-    `page allocation failure: order:7` (512 KiB of contiguous memory, with 4 KiB pages) under `vmbus_alloc_ring`,
-    the ring storage of a new Hyper-V socket, which is what a `wsl.exe` call opens. That fits fragmented free
-    memory, and it is a likely reason for the `wsl.exe` calls that timed out (`Wsl/Service/WSAETIMEDOUT`) while the
-    jobs inside still ran; it is not proven. The settings since then, in `/etc/sysctl.d/`:
-    `vm.min_free_kbytes = 524288` (512 MiB; it was 45056, and it sets the minimum free-page watermarks) and
-    `vm.watermark_scale_factor = 100` (it was 10; a wider gap between the watermarks, so background reclaim starts
-    earlier). Neither guarantees a contiguous block. In the one run of every workflow from cold after the change
-    there was no allocation failure, and all 70 `wsl.exe` probes answered. `compact_stall` in `/proc/vmstat` read
-    318 after it, against 7,172 before; the two totals cover different jobs and durations, so they are an
-    indication, not a controlled comparison.
-  - **Keep-alive and hangs.** Systemd services alone do not keep a WSL distribution alive: it can shut down once it
-    is idle, so keep a long-running `wsl.exe` session attached. A VM
-    that hangs keeps its runners "online" for a while and its jobs running forever (seen once, a kernel soft lockup
-    in the first minutes of the first run), so let that `wsl.exe` print a heartbeat and watch it from Windows;
-    a new `wsl.exe` started as the probe may time out as described above. After a forced stop
-    (`wsl --shutdown`), delete the runners' toolchains and target dirs: a file written just before can be cut short
-    (a `librustc_driver` that then failed with "cannot read file data").
-  - **Headless Chrome hangs as root** in the `folo-ci` distribution: it starts, but no page ever opens, and
-    `timeout`'s default signal does not end it. Run browser checks (`npm run qa`, `scripts/load-faults.mjs`) as a
-    runner user, where it works.
-
-## Unstable self-hosted Windows host
-The maintainers' self-hosted Windows machine (an i7-14700KF) occasionally crashes rustc or rustfmt under heavy
-parallel load (`STATUS_ACCESS_VIOLATION` 0xc0000005, `STATUS_ILLEGAL_INSTRUCTION` 0xc000001d,
-`STATUS_STACK_BUFFER_OVERRUN` 0xc0000409), a pattern consistent with the Intel 13th/14th-gen instability issue. The
-Windows steps in `ci.yml`, `desktop.yml` and `release.yml` (its Windows `cargo build` steps) therefore run through
-`tools/ci-retry.sh`, which on self-hosted runners retries a step once **only when cargo's own line shows one of those
-crash codes** (`process didn't exit successfully: ... (exit code: 0xc0000005, ...`), and logs a warning. Compile
-errors and failing (including flaky) tests are never retried, also when they come with a crash line or print one, and
-on hosted runners nothing is.
-
-The self-hosted Linux runners (the WSL VMs on the same machine) show the same thing in Node: `npm run check` died
-three times in one evening on unrelated heads with V8's `# Fatal error in , line 0` / `unreachable code` banner and
-`Trace/breakpoint trap` (exit 133), and a layout-QA shard once with `Illegal instruction` (exit 132), with Node
-v22 from `actions/setup-node`. So `web.yml` runs `npm run check`, `npm test` and `npm run qa` through the same
-script, which also counts as a crash a process killed by SIGILL, SIGTRAP, SIGBUS or SIGSEGV (exit 132 / 133 / 135 /
-139, npm's whole `npm error signal SIG...` line, or V8's `# Fatal error in` banner at the start of a line). The
-crash words inside a line (a test's message) do not count, and a step whose output shows an ordinary failure (vitest's
-`Tests  N failed` summary, a `FAIL` line, `error TS...`, `test result: FAILED`, `error[E...]`, `due to N previous
-errors`, the QA's `N problem(s):`) is never retried, crash or not, so a failing or flaky test cannot be retried into a
-pass. `tools/ci-retry-test.sh` holds these cases and runs first in `web.yml`'s `check` job. Not determined: whether the Node crashes come from the CPU (as the rustc ones appear to) or from that Node
-build; a crash that repeats on the retry, or one seen on hosted runners, points at Node and should be reported
-there.
+CI jobs cache their builds with `Swatinem/rust-cache` and the npm cache of `actions/setup-node`. Release builds
+(`release.yml`) are the exception: they always start from an empty `CARGO_TARGET_DIR` in `$RUNNER_TEMP` with no
+`rust-cache`, so no stale artifact reaches a shipped binary (docs/RELEASE.md, Runners).

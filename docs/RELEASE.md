@@ -161,32 +161,28 @@ The wheels are release assets only. Nothing uploads them to PyPI. Their names ca
 from there, so they have no `releases/latest/download/` address.
 
 ## Runners
-The Linux and Windows jobs use the runners of `ci.yml` (docs/CI.md): the repository variables `RUNS_ON_LINUX` and
-`RUNS_ON_WINDOWS` (JSON `runs-on` values) select self-hosted runners.
-When a variable is unset the jobs run on GitHub-hosted runners: `ubuntu-22.04` for the Linux CLI build and
-the Linux install test, `ubuntu-latest` for the other Linux jobs, `windows-latest` for Windows. The `plan` job
-writes the chosen `runs-on` into each CLI matrix entry, and its summary lists them.
+All release jobs run on GitHub-hosted runners (docs/CI.md): `ubuntu-22.04` for the Linux CLI build and Linux install
+test, `ubuntu-latest` for the other Linux jobs, `windows-latest` for Windows, `ubuntu-24.04-arm` for the arm64 Linux
+wheel, and `macos-latest` for macOS. The `plan` job writes each runner label into the CLI matrix entries and lists them
+in its summary.
 
-- **Linux on arm64 has no self-hosted runner**: its wheel always builds on GitHub-hosted `ubuntu-24.04-arm`, and the
-  release waits for it. When hosted runners are unavailable, skip it with
-  `gh variable set FOLO_RELEASE_LINUX_ARM64 --body false`. The release then has no arm64 Linux wheel.
-- **macOS has no self-hosted runner** either: the macOS build always runs on GitHub-hosted `macos-latest`. Set
-  `FOLO_RELEASE_MACOS` to `false` (`gh variable set FOLO_RELEASE_MACOS --body false`) whenever hosted runners are
-  unavailable, so tag builds and dispatches skip it instead of queueing a job GitHub refuses to start (for example
-  when the account's billing blocks hosted runners). A release built that way ships without the macOS archive, so
-  `scripts/install.sh` fails on macOS for it and macOS users build from source.
-- **Clean builds.** Every release build starts from an empty `CARGO_TARGET_DIR` in `$RUNNER_TEMP` (the runner
-  deletes it after the job), on hosted and self-hosted runners alike, and there is no `rust-cache`. Release builds
-  are rare and their binaries ship, so they never reuse CI's persistent target dirs: nothing stale (an older
-  embedded Studio, another commit's `FOLO_GIT_SHA`, a different profile's build-script output) can reach an asset.
-  The cost is a full build per run (about as long as a hosted runner took).
+- **Linux on arm64 (optional):** its wheel builds on GitHub-hosted `ubuntu-24.04-arm`, and the release waits for it.
+  Set `FOLO_RELEASE_LINUX_ARM64` to `false` (`gh variable set FOLO_RELEASE_LINUX_ARM64 --body false`) to skip it; the
+  release then ships without the arm64 Linux wheel.
+- **macOS (optional):** the macOS CLI and wheel builds run on GitHub-hosted `macos-latest`. Set `FOLO_RELEASE_MACOS` to
+  `false` (`gh variable set FOLO_RELEASE_MACOS --body false`) so tag builds and dispatches skip macOS. A release built
+  that way ships without the macOS archive, so `scripts/install.sh` fails on macOS for it and macOS users build from
+  source.
+- **Clean builds.** Every release build starts from an empty `CARGO_TARGET_DIR` in `$RUNNER_TEMP` (deleted after the
+  job) with no `rust-cache`. Release builds are rare and their binaries ship, so nothing stale (an older embedded
+  Studio, another commit's `FOLO_GIT_SHA`, a different profile's build-script output) can reach an asset.
 - **Tools.** The jobs install what they need: the Rust toolchain and targets (`dtolnay/rust-toolchain`),
   wasm-bindgen-cli at the `Cargo.lock` version (`taiki-e/install-action`, checksummed), binaryen's `wasm-opt`
   (pinned and checksummed), Node 22 (`actions/setup-node`) and Python (`actions/setup-python`, for the wheels and the
-  check of the Windows programs). They rely on the runner for `bash`, `curl`, `tar`, `sha256sum`, `jq` (Linux),
+  check of the Windows programs). They rely on the hosted images for `bash`, `curl`, `tar`, `sha256sum`, `jq` (Linux),
   `objdump` (Linux), `docker` (Linux: the Ubuntu 22.04 build and check, with network access for apt and crates.io) and
-  `gh` (Linux, the `release` job); the hosted images have them. Windows zips are written with Windows' own `tar.exe`
-  (bsdtar), so 7-Zip is not needed.
+  `gh` (Linux, the `release` job). Windows zips are written with Windows' own `tar.exe` (bsdtar), so 7-Zip is not
+  needed.
 - **glibc 2.35.** The Linux CLI is linked inside an `ubuntu:22.04` container (pinned by digest; `gcc` and
   `libc6-dev` from apt, the job's Rust toolchain mounted read-only, cargo running as the runner's user), so it gets
   Ubuntu 22.04's glibc whatever the runner runs. Linked on Ubuntu 24.04, std's weak `pidfd_spawnp` /
@@ -199,11 +195,9 @@ writes the chosen `runs-on` into each CLI matrix entry, and its summary lists th
   its archive still has any. A backtrace (`RUST_BACKTRACE=1`) then names functions without files and lines. To find the
   line, build the commit that `folo --version` shows without that variable. Addresses can differ, so go by the
   function's name.
-- **Windows retries.** The Windows `cargo build` steps run through `tools/ci-retry.sh`, which retries once on
-  the maintainers' self-hosted Windows runner when rustc crashes (docs/CI.md, Unstable self-hosted Windows host).
 - **Isolation.** The CLI smoke test and the install test use a throwaway `FOLO_HOME` in `$RUNNER_TEMP`, so they
-  never read the runner account's own `~/.folo` (on a self-hosted runner, a person's own). The `release` job runs
-  with a `contents: write` token on the Linux runner; if that is ever a self-hosted one, docs/CI.md, Self-hosted runners, applies.
+  never read the runner account's own `~/.folo`. The `release` job runs with a `contents: write` token on the Linux
+  runner.
 
 Each CLI build is smoke-tested before packaging: `folo --version`; `folo doctor --json` must report the embedded
 Studio (`web_source: embedded`) with folo-wasm in it (`web_folo_wasm: true`); `folo serve --mock --port 0` must

@@ -34,7 +34,6 @@ env:
 jobs:
   core:
     name: folo-core (linux, arm64)
-    # GitHub-hosted only: there is no self-hosted ARM runner, so RUNS_ON_LINUX does not apply (docs/CI.md, Runners).
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:

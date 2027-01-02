@@ -16,8 +16,8 @@ first, without a slower batch 1 or train step. Baseline `main` 647b981f. RTX 408
 - **Headline**: `cargo bench -p folo-vision --bench gpu` (`FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_SECTIONS=forward,train
   FOLO_BENCH_PRECISION=f32,f16tc FOLO_BENCH_TRAIN=f32,amp`; without `FOLO_GPU_TENSOR_CORES=1` the f16tc and AMP
   rows are skipped), the binaries of both trees copied aside and run
-  alternately (order flipped each round) inside one hold of the GPU lock, 3 rounds, `nvidia-smi` under 10%
-  before each run (`D:/folo-data/runs-hill2/gpu-gemm/ab.sh`, summaries by `summ.py`, raw outputs in `ab/`).
+  alternately (order flipped each round) inside one serialized GPU window, 3 rounds, `nvidia-smi` under 10%
+  before each run (`<runs-dir>/hill2/gpu-gemm/ab.sh`, summaries by `summ.py`, raw outputs in `ab/`).
   Tables give the median and the min–max of the three rounds.
 
 ## Profile of `main` (batch 16, f32, replay sums)
@@ -133,8 +133,8 @@ touch; the forward phase, the only one split-K
 changes, is the same (7.7–8.5 vs 7.8–8.5 ms), and folo-s AMP and both f32 steps are ties. No train-step
 regression.
 
-**Accuracy** (`folo val --model D:/folo-weights/folo-n-coco.folo --data D:/folo-data/coco`, COCO val2017, both
-builds, GPU lock held):
+**Accuracy** (`folo val --model <weights-dir>/folo-n-coco.folo --data <coco-dir>`, COCO val2017, both
+builds, serialized GPU window):
 
 | | mAP50 | mAP50-95 |
 |---|---|---|
@@ -284,8 +284,8 @@ folo-m (not in the sweep; channel counts up to 768): `gpu` forward f16tc, 3 roun
 (`ab/tiles_m`): batch 16 564 img/s (528–569) → 668 (599–704), median 28.98 ms (28.46–40.18) → 23.20 (23.08–23.22);
 batch 1 median 2.86 ms (2.80–2.95) → 2.75 (2.70–3.15).
 
-**Accuracy** with PR 2 and PR 3 together (`folo val --model D:/folo-weights/folo-n-coco.folo --data
-D:/folo-data/coco`, val2017): f32 mAP50 0.44945 / mAP50-95 0.30999 (main: the same); `--half --tensor-cores`
+**Accuracy** with PR 2 and PR 3 together (`folo val --model <weights-dir>/folo-n-coco.folo --data
+<coco-dir>`, val2017): f32 mAP50 0.44945 / mAP50-95 0.30999 (main: the same); `--half --tensor-cores`
 0.44943 / 0.30995 (main 0.44944 / 0.31003). Largest gap 0.00008 (bound 0.002). Output: `val_tiles.txt`
 (build 149534cf); main's from `val.txt` (the PR 1 run).
 

@@ -48,7 +48,6 @@ Two folders are called `ui`: `src/ui/` is a module of this app (its stateless bu
 | `assets/` | the SVG icons (`LICENSE-lucide.txt` for the Lucide ones), the app icon, the application manifest (DPI awareness, Common Controls 6, the segment heap) |
 | `ui/` | folo-ui, the UI framework crate ([ui/README.md](ui/README.md)) |
 | `tools/` | developer scripts (Tools, below) |
-| `notes/` | the design review rubric (`REVIEW_RUBRIC.md`) |
 | `DIRECTION.md` | the design direction the screens are built against |
 
 ## Workspace, build, test
@@ -73,7 +72,7 @@ cargo run -- --scenario overview --shot overview.png            # a headless scr
 cargo build --profile dist                                      # the shipped build (thin LTO, one codegen unit)
 ```
 
-Build speed. What keeps the app's build short, each measured A/B on the dev PC (i7-14700KF, `jobs = 8`, medians;
+Build speed. What keeps the app's build short, each measured A/B on the reference hardware (i7-14700KF, `jobs = 8`, medians;
 other builds were running, so take the clean-build numbers as rough):
 
 - The app is a library (`src/lib.rs`, the whole app) and a thin `folo-desktop` binary (`src/main.rs`). Cargo starts
@@ -96,7 +95,7 @@ other builds were running, so take the clean-build numbers as rough):
   82 s, and a rebuild after an edit of folo-core 13% shorter. folo-data reads available memory itself on Windows and
   Linux, so the app no longer builds sysinfo and a second `windows` crate there (19 fewer compile units, 6% less CPU).
 
-Cargo runs at most 8 jobs (`jobs = 8` in the root `.cargo/config.toml`, because several builds share that machine).
+Cargo runs at most 8 jobs (`jobs = 8` in the root `.cargo/config.toml`, leaving cores free on a shared host).
 On an otherwise idle machine, `$env:CARGO_BUILD_JOBS=28` (or `cargo build -j 28`) gives cargo every core: a clean
 `--release` build took 1 min 49 s instead of 2 min 8 s (measured before the library split). The gain is small because
 the longest chain (wgpu, then folo-ui and the engine, then the app) runs one crate at a time.
@@ -590,7 +589,7 @@ As [design/THEMES.md](../../design/THEMES.md) says, with Desktop's parts:
   and gains `id`. Text on `accent_fill` is `Theme::on_accent_fill` (white in High contrast light, where `accent.on`
   holds only 3.56:1 on its darker olive).
 
-## Screenshots and the design hill-climb
+## Screenshots and visual checks
 
 `--scenario <name>` freezes the mock clock and puts the app in a state: a screen, an overlay, a hover. Names compose
 with `+` (`dataset+light`, `overview+empty`). `folo-desktop --list-scenarios` prints the review set.
@@ -608,7 +607,7 @@ tools\shoot.ps1 -Scenario none -Out shots\run.png -ExtraArgs "--server http://12
 Shots are headless: the scripts run `folo-desktop --scenario … --shot <png>`, which renders on folo-ui's headless
 platform (no window, no cursor, no focus), settles animations on a fake clock and writes the frame; one takes
 well under a second. `-Width` / `-Height` are the window's logical size and `-Scale` its scale factor, 1.5 by
-default: our test machine's display, at which every design review has been shot (the PNG is 1920 x 1200 at the default
+default (150% DPI scaling, so the PNG is 1920 x 1200 at the default
 1280 x 800). `shoot.ps1` runs `$CARGO_TARGET_DIR/debug/folo-desktop.exe` and `shoot-all.ps1` the release build (the debug one
 if there is none) unless `-Exe` names another.
 
@@ -653,7 +652,7 @@ answers over each caption area, the top edge and the page, and a non-client pres
 Minimize and Close, with any `--scenario` (an overlay open). It cannot drag. `interact-check.ps1` covers the
 page itself (Tools, above). All three find the window by its process and kill what they start by PID.
 
-`shots/` is gitignored. `notes/REVIEW_RUBRIC.md` is the rubric each design review round's shots were scored against.
+`shots/` is gitignored.
 
 ## folo-ui
 

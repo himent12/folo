@@ -3,9 +3,8 @@
 The fold-in (r3-fold-in.md) left three things unexplained: (A) candidate-first prediction gave folo-n nothing on
 the CPU at 640×640 with trained weights (13.58 → 13.57 ms) although skipping the box branch entirely was worth 10%;
 (B) folo-s single 1280×720 frames ran 24–29% slower after another model's rect `predict_batch` in the same process,
-since #259; (C) one access violation in 30 runs of the GPU bench at a model switch. Brief:
-`D:/folo-build/hill3/briefs/cpufix.md`. Logs, binaries and scripts: `D:/folo-data/runs-hill3/cpufix/` (`logs/`,
-`bin/`, `scripts/`); every path below is relative to it.
+since #259; (C) one access violation in 30 runs of the GPU bench at a model switch. Logs, binaries and scripts:
+`<runs-dir>/hill3/cpufix/` (`logs/`, `bin/`, `scripts/`); every path below is relative to it.
 
 Outcome: B was the CPU buffer cache, which never evicted, and is fixed (#264). A had no large fixed cost: at the
 fold-in's 60 calls the tie was noise, and in the whole bench B's mechanism hid the gain. Candidate-first is worth
@@ -19,8 +18,8 @@ fold-in's GPU bench.
   it (the runner waits for ≤ 3 other cores before each run).
 - Runner: the fold-in's `bin/ab.py` (alternates binaries or settings run by run, order flipped every other round,
   High priority unless said otherwise, `# load:` header), driven by `bin/run.sh <dir> <rounds> <wait-cores> ...`
-  under the `cpu` lock; summaries by the fold-in's `bin/summ3.py` (median of the run medians, min–max over runs).
-- Baseline `bin/base-*.exe`: `origin/main` at the branch point (8ea21bab), from `D:/folo-wt/hill3-cpufix-base`
+  with serialized CPU runs; summaries by the fold-in's `bin/summ3.py` (median of the run medians, min–max over runs).
+- Baseline `bin/base-*.exe`: `origin/main` at the branch point (8ea21bab), built
   with this branch's `cpu_e2e.rs` (the control row below) uncommitted; `bin/base-commit.txt`.
 - Scratch probes, not in any PR (their sources in `scripts/`): `cpu_probe.rs` (call sequences across two predictors,
   printing `buffer_cache_bytes`), `lazy_probe.rs` (candidate-first against dense in one process, alternated call by
@@ -188,7 +187,7 @@ fold-in's crash came at the switch from folo-n's f16 tensor-core predictor to fo
 from the published weights, `predict` one image 3 times (rect: a plan records at the 2nd call and replays from the
 3rd), `predict_batch` the 16 images 3 times (square) and the 16 resized to 1280×720 3 times (rect canvas), then
 queue a `forward` without reading it back and drop the predictor (its plans) while that forward may still run. Each
-run under the GPU lock (`bin/stress.sh`, `logs/stress/`, with `nvidia-smi` before and after):
+run in a serialized GPU window (`bin/stress.sh`, `logs/stress/`, with `nvidia-smi` before and after):
 
 | run | cycles (predictor lifetimes) | plans | result |
 |---|---|---|---|
@@ -199,8 +198,9 @@ run under the GPU lock (`bin/stress.sh`, `logs/stress/`, with `nvidia-smi` befor
 | the fold-in's own `gpu_trained` (`foldin/bin/new-gpu_trained.exe`, its env), 20 runs back to back | 20 runs × 4 (folo-n, folo-s × f32, f16 tensor cores) | on | 20 × exit 0, about 33 s each |
 
 The last row is the run that crashed once in the fold-in's 30 (`logs/stress/trained-loop2/`; with the fold-in's
-runs, 1 in 50). No fix, since there is nothing to fix that I can show. The fold-in's crash came once on a PC whose
-CPU is suspected of degradation (rare impossible-state crashes of rustc and of `loss_cases` during this lane, too).
+runs, 1 in 50). No fix, since there is nothing to fix that I can show. The fold-in's crash appeared once on a
+workstation exhibiting occasional hardware instability (rare impossible-state crashes in `rustc` and `loss_cases` were
+also observed on the same host).
 Reproduce: `bin/stress.sh <cycles> <tag>` (builds `gpu_stress` from `scripts/`).
 
 ## Leftovers
@@ -212,5 +212,5 @@ Reproduce: `bin/stress.sh <cycles> <tag>` (builds `gpu_stress` from `scripts/`).
 - A per-length cache does not help shapes that vary per call (the `_at` passes' gathered columns, Winograd's `V` per
   block count). They are small and bypass or barely touch the cache today.
 - The fold-in's entries that this resolves (docs/BENCHMARKS.md: row 8's bullet in "Hill-climb 3", "Rows worse than
-  e5a6ccf0", "Next optimisations"; CHANGELOG.md; docs/ROADMAP.md) were updated by the lead in #264 after #262 merged,
+  e5a6ccf0", "Next optimisations"; CHANGELOG.md; docs/ROADMAP.md) were updated in #264 after #262 merged,
   with this notebook's numbers. Row 8's cell keeps the fold-in's 60-call number.

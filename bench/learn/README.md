@@ -23,7 +23,7 @@ box statistics of Ultralytics' training augmentation.
 
 ## Run it
 
-The usage lines of the scripts, with the maintainers' `D:/` paths replaced by placeholders:
+Example usage:
 
 ```sh
 python bench/learn/make_coco_proxy.py --coco <coco dir> --out <dir>/mini320 \

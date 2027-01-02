@@ -8,8 +8,8 @@
 #   CROSS_TARGETS="aarch64-apple-darwin" bash ...     # a subset
 #   CROSS_NO_CLIPPY=1 bash ...                        # checks only
 #
-# This is a compile check: nothing gated on Linux or macOS runs. Set CARGO_TARGET_DIR off C: on the dev
-# machine (e.g. D:/folo-build/<dir>).
+# This is a compile check: nothing gated on Linux or macOS runs. Set CARGO_TARGET_DIR to place build
+# artifacts in a separate directory if desired.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

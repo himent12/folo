@@ -2,21 +2,21 @@
 
 Goal: CPU batch-1 latency, the headline row round 1 ([cpu.md](cpu.md)) did not move (folo-n forward 18.3 ms,
 end to end 18.6 ms at 28 threads; target 12 ms), then per-layer outliers and the CPU training leftovers.
-Baseline: `main` at 647b981f. Machine: i7-14700KF (8 P + 12 E cores, 28 threads, AVX2 + FMA), shared with five
-other lanes' builds, benches and training runs.
+Baseline: `main` at 647b981f. Machine: i7-14700KF (8 P + 12 E cores, 28 threads, AVX2 + FMA), shared with
+concurrent builds, benchmarks, and training runs.
 
 ## Method
 
 - Baseline binaries are the bench binaries of this branch built before any change (the branch started at
-  647b981f), copied to `D:/folo-build/hill2-cpu-bin/base-<bench>.exe`; each change's binaries are copied next to
-  them (`<label>-<bench>.exe`). Square-sgemm baseline: `D:/folo-wt/hill2-base` (647b981f).
-- `tools/bench-ab.ps1` alternates the binaries run by run at High priority, inside the shared `cpu` lock
-  (`D:/folo-build/hill/lock.sh acquire cpu cpu`), 3 rounds unless stated. A copy of it (`ab2.ps1`, not committed)
+  647b981f), copied to `<work-dir>/hill2-cpu-bin/base-<bench>.exe`; each change's binaries are copied next to
+  them (`<label>-<bench>.exe`). Square-sgemm baseline: `main` at 647b981f.
+- `tools/bench-ab.ps1` alternates the binaries run by run at High priority, with serialized CPU runs, 3 rounds unless
+  stated. A copy of it (`ab2.ps1`, not committed)
   takes per-run environment variables (`label=exe|K=V,K=V`), for sweeping knobs inside one binary.
 - Benches: `cargo bench -p folo-vision --bench cpu_e2e`, `--bench train_step` (folo-n, 320 px, batch 16),
   `cargo bench -p folo-core --bench gemm`. Rows below are medians of the rounds' medians, ranges in brackets.
-- The PR 1 table's runs, each `bash D:/folo-build/hill2-cpu-bin/ab.sh 3 <threads> <affinity> <env>
-  "base=base-<bench>.exe;pr1=pr1-<bench>.exe"` (threads 0 = all 28; raw logs in the same folder):
+- The PR 1 table's runs, each `ab.sh 3 <threads> <affinity> <env> "base=base-<bench>.exe;pr1=pr1-<bench>.exe"`
+  (threads 0 = all 28; raw logs in `<work-dir>/hill2-cpu-bin/`):
 
   | rows | bench | threads, affinity | env | log |
   |---|---|---|---|---|
@@ -36,7 +36,7 @@ other lanes' builds, benches and training runs.
 ### Profiling
 
 samply records nothing on this machine, so, as in round 1, an op timer was patched in for the profile runs and
-never committed (`prof.patch`, `prof2.patch` in `D:/folo-build/hill2-cpu-bin`): a guard on the CPU backend methods (conv label, flops), sub-phase guards inside the conv forward
+never committed (`prof.patch`, `prof2.patch` in `<work-dir>/hill2-cpu-bin`): a guard on the CPU backend methods (conv label, flops), sub-phase guards inside the conv forward
 (shifted-rows copy, A packing, the tile loop), and a per-task record (thread index, start, end) inside every GEMM
 tile loop, printed by a temporary `FOLO_PROF=1` section of `cpu_e2e`. Findings on `main`, folo-n, 640², batch 1:
 
@@ -112,7 +112,7 @@ values-only max pool (a scalar flag scan, planes in 8K-output tasks) made the po
 
 All in one binary with temporary environment knobs, uncommitted like the op timer (the tiling knobs are in
 `prof.patch`, the head overlap and its thread budget in `overlap-budget.patch`, both in
-`D:/folo-build/hill2-cpu-bin`), alternated, folo-n forward b1 at 28 threads (11–17 busy):
+`<work-dir>/hill2-cpu-bin`), alternated, folo-n forward b1 at 28 threads (11–17 busy):
 
 | knob | forward b1 |
 |---|---|
@@ -233,20 +233,19 @@ Goal: folo-n CPU forward b1 14.7 → ≤ 12.5 ms, folo-s and folo-m −12%, by f
 
 ## Method
 
-- Three builds of the same bench sources: `main` at 647b981f (`D:/folo-wt/hill2-base`, label `m647`), the `main`
-  this lane branched from (ed265317, private worktree `D:/folo-wt/hill2-cpu2-base`, label `base`) and the branch,
-  copied to `D:/folo-build/hill2-cpu2-bin/<label>-<bench>.exe`.
-- `ab.sh` and `ab2.ps1` there are lane `cpu`'s scripts (`tools/bench-ab.ps1` with per-run environment variables),
-  holding the `cpu` lock; `summ.py` there prints each row's median and range per label from a log. Every A/B
+- Three builds of the same bench sources: `main` at 647b981f (label `m647`), the `main` this wave branched from
+  (ed265317, label `base`), and the branch, copied to `<work-dir>/hill2-cpu2-bin/<label>-<bench>.exe`.
+- `ab.sh` and `ab2.ps1` there wrap `tools/bench-ab.ps1` with per-run environment variables and serialize CPU runs;
+  `summ.py` there prints each row's median and range per label from a log. Every A/B
   table below names its log in that folder. Rows are medians of the rounds' medians, ranges in brackets, 28
   threads, "busy" as above (cores used by other processes).
 - Per-layer numbers: `conv_infer` (GF/s at 28 threads). **Not reproducible from the committed code**: the
   per-layer table, the single-core phase timings and the `tb` / two-pass sweeps below came from temporary knobs
-  that are not in the code. The binaries with the knobs are kept: `D:/folo-build/hill2-cpu2-bin/w4-conv_infer.exe`
+  that are not in the code. The binaries with the knobs were saved as `<work-dir>/hill2-cpu2-bin/w4-conv_infer.exe`
   and `w6-conv_infer.exe`, environment `FOLO_WINOGRAD=0|1` (direct / forced Winograd), `FOLO_WINO_2P=N` (two
   passes when blocks · N ≤ threads; w6), `FOLO_WINO_TB=n` (forced block size; w4, w6) and `FOLO_WINO_SMALL=x`
   (the `c · o` threshold; `w6-cpu_e2e.exe`). The per-layer runs were
-  `bash D:/folo-build/hill2-cpu2-bin/ab.sh 2 0 "" "FOLO_BENCH_BUDGET_MS=300" "<label>=<exe>|<env>;..." k3s1` (and
+  `ab.sh 2 0 "" "FOLO_BENCH_BUDGET_MS=300" "<label>=<exe>|<env>;..." k3s1` (and
   group `wide`, which w6 has with the extra folo-s / folo-m shapes); their raw output was not saved
   (`w6_groups.txt`, the per-group run, is). The single-core phase probe was a temporary timer, not kept.
 
@@ -295,7 +294,7 @@ eval-mode blocks under `no_grad`) runs a dense 3x3 stride-1 conv as Winograd F(2
   transform once; a view whose `storage` field was pointed at another storage neither uses nor fills the first
   storage's transform).
 - **COCO val2017, folo-n-coco, `folo val --device cpu`**: mAP50-95 0.30999154 → 0.30999145, mAP50 0.44944698 →
-  0.44944635 (logs `D:/folo-data/runs-hill2/cpu2/val_*.json`): changes below 10⁻⁶.
+  0.44944635 (logs `<runs-dir>/hill2/cpu2/val_*.json`): changes below 10⁻⁶.
 
 Single core (`RAYON_NUM_THREADS=1`, phases timed by a temporary probe that was not kept), 64→64 at 80x80: input transform 0.74 ms
 with a scalar gather → 0.42 ms deinterleaved, GEMMs 1.6–1.8 ms (116–129 GF/s of GEMM flops), output transform
@@ -364,7 +363,7 @@ saved.)
 
 ## 4. Tried after PR 3, not shipped (no clear win in the forward)
 
-Both on `main` 709155e6 (PR 3 merged), patches and logs in `D:/folo-build/hill2-cpu2-bin`.
+Both on `main` 709155e6 (PR 3 merged), patches and logs in `<work-dir>/hill2-cpu2-bin`.
 
 **Stride-2 convs in bands of output rows** (`banded-s2.patch`). The idea from the leftovers above: the
 whole-image shifted-rows copy of a stride-2 conv (16→32 at 320²: 6.6 MB) leaves L2, and the GEMM then streams

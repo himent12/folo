@@ -1,8 +1,8 @@
 # Hill-climb: learning (lab notebook)
 
 Goal: more accuracy per epoch and per GPU-hour for FOLO's trainer, measured against Ultralytics YOLO11n trained the
-same way on the same images. Branch `hill/learn`. All runs on the dev machine (RTX 4080 SUPER, shared with four other
-agents' benchmarks, so wall times are noisy; results are not).
+same way on the same images. Branch `hill/learn`. All runs on the reference workstation (RTX 4080 SUPER, shared with
+concurrent benchmark workloads, so wall times are noisy; results are not).
 
 ## Protocol
 
@@ -21,8 +21,8 @@ steps per epoch), mosaic closed for the last 5, AMP, seed s:
       --seed s --workers 10 --set close_mosaic=5 [optimizer=SGD]
 
 Score: COCO AP (pycocotools-exact) of `best.folo` / `best.pt` on the 2,000 proxy val images: `folo val --coco` for
-FOLO, `bench/learn/coco_eval.py` (pycocotools) on Ultralytics' `save_json` detections. Wrapper scripts live in
-`D:/folo-data/runs-hill/learn/bin` (`p1.sh`, `u1.sh`, `job.sh` around the shared GPU lock).
+FOLO, `bench/learn/coco_eval.py` (pycocotools) on Ultralytics' `save_json` detections. Local wrapper scripts
+(`p1.sh`, `u1.sh`, `job.sh`) serialized GPU execution across runs.
 
 **Secondary gates.** The shapes gate (MODEL.md §10.6; mAP50 ≥ 0.90, mAP50-95 ≥ 0.75) and a 30-epoch 2-class fine-tune
 from `folo-n-coco`.
@@ -30,7 +30,7 @@ from `folo-n-coco`.
 ## Runs
 
 AP is pycocotools AP@[.5:.95] of the best checkpoint on the 2,000 proxy val images (all 20 epochs improved, so best =
-last in every run below unless noted). Wall time is per run on the shared GPU (other agents' jobs interleave, so it
+last in every run below unless noted). Wall time is per run on the shared GPU (concurrent workloads interleave, so it
 is not a speed measure).
 
 | run | trainer | seed | settings (beyond P1) | AP | AP50 | AP_S | AP_M | AP_L | wall |
@@ -114,7 +114,7 @@ has the update. P1, 20 epochs, `--optimizer musgd` / `optimizer=MuSGD` (lr0 0.01
   epoch-by-epoch Ultralytics mAP50-95 of the reference 0.0094 / 0.0173 / 0.0312 at epochs 3 / 4 / 5 against FOLO's
   internal 0.013 / 0.022 / 0.033 and 0.010 / 0.019 / 0.031).
 - A first, aborted reference run (`ultra-musgd-full-s0`, attempt 1) died of CUDA out-of-memory at epoch 3 while
-  another job held GPU memory outside the lock; it was rerun from scratch (same seed, same curve).
+  a concurrent workload held GPU memory; it was rerun from scratch (same seed, same curve).
 - **Step cost** (A/B on the shared GPU, `folo-rule3.exe`, 2-epoch runs alternated SGD, MuSGD, SGD, MuSGD, epoch-2
   img/s): SGD 889 / 1081, MuSGD 765 / 866, means 985 vs 816: MuSGD costs about **17 %** of the step (the Muon
   half is about 15 small matmul dispatches per conv weight per step). It still wins per GPU-hour: MuSGD passes
@@ -217,7 +217,7 @@ without it get the §7 defaults.
   (follow-up, opt-in).
 - **Augmentation, loss, assigner, schedule fixes:** none needed; see the reference diff. Both trainers land within
   the seed spread of each other with the same settings.
-- Planned but dropped for GPU time (the GPU was shared with four agents; about half of each hour went to their
+- Planned but dropped for GPU time (the GPU was shared with concurrent workloads; about half of each hour went to other
   jobs): `loss.cls_gain = 1.0`, `loss.tal.topk = 13`, `--cos-lr`, batch 16 × accumulate 4 vs real batch 64. All are
   one `--set` flag away on this branch.
 

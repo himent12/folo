@@ -1,6 +1,6 @@
 # Hill-climb: trainer data pipeline, host loop and validation (`hill/trainer-data`)
 
-Goal: shorter `folo train` / `folo val` wall time on the dev machine (i7-14700KF, 28 threads, RTX 4080 SUPER) without
+Goal: shorter `folo train` / `folo val` wall time on the reference workstation (i7-14700KF, 28 threads, RTX 4080 SUPER) without
 changing what a batch contains. Every change keeps batches bit-identical for a seed (any worker count) and resume
 bit-exact; validation results are identical (same mAP to the last digit in every run below).
 
@@ -12,11 +12,11 @@ bit-exact; validation results are identical (same mAP to the last digit in every
 - **Tracing.** Temporary `eprintln!` timers behind an env var (not committed) split an epoch into loader waits, step
   time, validation, checkpoint download and write, and validation into loader wait, forward + readback and host
   post-processing.
-- **Locks.** GPU runs under `lock.sh acquire gpu`, CPU timing under `acquire cpu`. The machine was never quiet: other
-  processes used **7-26 cores** during almost every run (column "others"), and in one session my GPU lock was taken
-  over mid-run by another agent (those train numbers are discarded). Numbers below are therefore A/B pairs run
+- **Contention.** GPU and CPU timing runs were serialized on the host. The machine was never quiet: background
+  processes used **7-26 cores** during almost every run (column "others"), and one session encountered mid-run GPU
+  contention (those train numbers are discarded). Numbers below are therefore A/B pairs run
   alternately, not absolute bests.
-- **Row 10 protocol** (docs/BENCHMARKS.md): the incumbent's own set `D:/folo-bench/data` (512 train / 64 val,
+- **Row 10 protocol** (docs/BENCHMARKS.md): the incumbent's own set `<bench-dir>/data` (512 train / 64 val,
   640x640 JPEG, 3 classes), `folo train --model folo-n --epochs 2 --batch 16 --imgsz 640 --workers 8
   --close-mosaic 0 --device gpu:0 [--amp]`, sustained = the epoch-2 `imgs_per_s` of the last step (512 images over
   the epoch's wall time from its start, loader included), fresh process, 3 rounds.
@@ -48,8 +48,8 @@ median, across the three sessions above.
 
 Memory of the overlapped validation (review check, 2026-11-09, integration head 448d9da9 against `main` 93c25129):
 with `sync_channel(1)` up to three batches of decoded outputs can be on the device at once, plus the contiguous copy
-`to_vec` makes of the transposed `[B, A, 4+nc]` view. `folo val --model D:/folo-weights/folo-n-coco.folo --data
-D:/folo-data/coco --device gpu:0`, 3 alternated rounds, GPU otherwise idle (under the GPU lock), sampled every 150 ms
+`to_vec` makes of the transposed `[B, A, 4+nc]` view. `folo val --model <weights-dir>/folo-n-coco.folo --data
+<coco-dir> --device gpu:0`, 3 alternated rounds, GPU otherwise idle, sampled every 150 ms
 (the whole GPU's `memory.used` above its level before the run, since WDDM does not report per-process memory; the
 buffer pool keeps its buffers for the run, so this is its high-water mark plus the context):
 
@@ -96,7 +96,7 @@ step-only figure of docs/BENCHMARKS.md (that figure is older than the current st
 2. **`--cache ram` for large images** (1080p JPEGs: decode + resize are ~89% of a mosaic sample). Caching the resized image
    keeps the pixels and targets identical, but `Transformed::orig_size` and the letterbox ratio of a sample would
    then describe the cached image: the transform (`augment/pipeline.rs`) needs to take the original size from the
-   cache, which is agent learn's file, so it was left for a coordinated change.
+   cache, which was being modified in a separate learning-recipe PR, so it was left for a coordinated change.
 3. **COCO `folo train` start-up**: ~30-50 s probing train2017 headers every process start; a probe cache keyed by
    path, size and mtime (as Ultralytics' `labels.cache`) would remove it.
 4. **First epoch on the GPU** (4 s f32, 13 s amp in these runs): pipeline compilation in folo-gpu; a persistent

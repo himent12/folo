@@ -87,5 +87,5 @@
   },
   "created": "2026-11-11T12:18:51Z",
   "run_id": "run_a7d9",
-  "detections_file": "D:\\folo-data\\runs-finetune\\folo-s\\folo-s-bccd-pretrained-s2\\detections-test.json"
+  "detections_file": "runs-finetune/folo-s/folo-s-bccd-pretrained-s2/detections-test.json"
 }

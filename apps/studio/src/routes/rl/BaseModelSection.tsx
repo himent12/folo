@@ -64,10 +64,10 @@ export default function BaseModelSection(props: {
           <form class="reg-form" onsubmit={submitRegister}>
             <div class="reg-grid">
               <Field label="Checkpoint path (.folo)" for="rl-reg-path" hint="Server-local path to any FOLO detect, world, or omni .folo weights file.">
-                <Input id="rl-reg-path" bind:value={regPath} placeholder="D:/folo/models/my-model.folo" required />
+                <Input id="rl-reg-path" bind:value={regPath} placeholder="/path/to/my-model.folo" required />
               </Field>
               <Field label="Display name" for="rl-reg-name" hint="Optional; defaults to file name."><Input id="rl-reg-name" bind:value={regName} placeholder="my-omni-base" /></Field>
-              <Field label="Spatial VAE path" for="rl-reg-vae" hint="Optional; for latent-space world/omni checkpoints."><Input id="rl-reg-vae" bind:value={regVae} placeholder="D:/folo/models/vae.folo" /></Field>
+              <Field label="Spatial VAE path" for="rl-reg-vae" hint="Optional; for latent-space world/omni checkpoints."><Input id="rl-reg-vae" bind:value={regVae} placeholder="/path/to/vae.folo" /></Field>
             </div>
             {error.get() ? <ErrorState error={error.get()} title="Could not register checkpoint" compact /> : null}
             <div class="reg-acts">

@@ -2,7 +2,7 @@
 
 This walkthrough takes you from installing FOLO to a trained detector: on synthetic data first, then on your own
 YOLO or COCO folder. After that it covers fine-tuning, evaluation, export, FOLO Studio, and running the model in a
-browser. The timings come from our test machine (Windows 11, RTX 4080 SUPER, i7-14700KF). For the full flag lists, see
+browser. The timings come from the reference machine (Windows 11, RTX 4080 SUPER, i7-14700KF). For the full flag lists, see
 [CLI.md](CLI.md) or `folo describe --json`.
 
 ## 1. Get `folo`
@@ -72,7 +72,7 @@ folo train --data datasets/shapes --model folo-n --imgsz 320 --epochs 30
   in about 1 s. `--classes` takes up to 8 names, and `circle`, `square`, `triangle`, `star`, `ring`, `cross`,
   `hexagon` and `heart` each get their own shape.
 - `train` uses the GPU when it finds one. Each epoch shows a progress bar (losses, img/s, ETA) and then one row of
-  validation metrics. On our test machine this run took 83 s and ended at **mAP50 0.955, mAP50-95 0.823** (two runs
+  validation metrics. On the reference machine this run took 83 s and ended at **mAP50 0.955, mAP50-95 0.823** (two runs
   a day apart gave the same numbers; with the GPU shared with other jobs it took up to 139 s).
 
 The run folder is `runs/<dataset>-<size>/`, here `runs/shapes-n/`. If that folder already exists, a numeric suffix

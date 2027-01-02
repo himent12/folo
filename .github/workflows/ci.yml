@@ -36,10 +36,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-# Runners: repo variables RUNS_ON_LINUX / RUNS_ON_WINDOWS hold a JSON runs-on value for self-hosted runners; an
-# unset one means GitHub-hosted. A pull request from a fork gets GitHub-hosted runners whatever the variables say.
-# That is no protection (a fork's copy of this file can name any registered runner): a public repository must not
-# have self-hosted runners registered at all (docs/CI.md, Self-hosted runners).
 jobs:
   rust:
     strategy:
@@ -49,36 +45,17 @@ jobs:
         shard: [check, engine, apps]
         include:
           - os: linux
-            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"' }}
+            runs-on: ubuntu-latest
           - os: windows
-            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"' }}
+            runs-on: windows-latest
     name: rust (${{ matrix.os }}, ${{ matrix.shard }})
-    runs-on: ${{ fromJSON(matrix.runs-on) }}
-    # Allow extra time on busy self-hosted runners.
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      # Self-hosted runners keep a persistent target dir outside the checkout (checkout cleans ignored files). It
-      # only grows (every branch and profile leaves its artifacts), and a full disk fails whatever test writes next:
-      # under 20 GB free, the job starts from an empty one.
-      - name: persistent target dir (self-hosted, linux)
-        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          target="$HOME/gha/folo-target"
-          free="$(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9)"
-          if [ -d "$target" ] && [ "${free:-0}" -lt 20 ]; then
-            echo "::warning::${free} GB free on $(hostname): removing $target ($(du -sh "$target" | cut -f1))"
-            rm -rf "$target"
-          fi
-          echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV"
-      - name: persistent target dir (self-hosted, windows)
-        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
-        shell: powershell
-        run: Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=D:\gha\folo-target-$env:RUNNER_NAME"
       # Skip rust-lld's PDB merge and write for every test binary. Local builds keep
       # debug = "line-tables-only" in Cargo.toml for developer backtraces.
       - name: disable Windows PDBs
@@ -89,20 +66,18 @@ jobs:
           echo "RUSTFLAGS=-D warnings -C link-arg=/DEBUG:NONE" >> "$GITHUB_ENV"
       # .cargo/config.toml sets jobs = 8 for high-core machines, twice the capacity of a 4-vCPU hosted runner.
       - name: match Cargo jobs to hosted runner CPUs
-        if: runner.environment == 'github-hosted'
         shell: bash
         run: echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
         with:
           shared-key: "ci-${{ matrix.shard }}"
       - run: cargo fmt --all -- --check
         if: matrix.os == 'linux' && matrix.shard == 'check'
       # ONNX export parity (docs/CLI.md, ONNX export): crates/folo-vision/tests/model/onnx.rs (engine) and
       # crates/folo-cli/tests/onnx.rs (apps) run exported graphs in onnxruntime through bench/parity/onnx_check.py.
-      # The tests skip without a Python; on Linux both test shards get one (pinned onnx / onnxruntime / numpy / pillow) and
-      # FOLO_ONNX_REQUIRED turns a missing or broken one into a failure. A self-hosted runner keeps the venv next to
-      # its target dir, one per set of pins. It also has pycocotools, for the tests of bench/rf100vl and bench/fusion.
+      # The tests skip without a Python; on Linux both test shards get one (pinned onnx / onnxruntime / numpy / pillow /
+      # pycocotools, which also runs the tests of bench/rf100vl and bench/fusion) and FOLO_ONNX_REQUIRED turns a missing
+      # or broken one into a failure.
       - uses: actions/setup-python@v5
         if: matrix.os == 'linux' && matrix.shard != 'check'
         with:
@@ -117,14 +92,9 @@ jobs:
           PINS: onnx==1.23.2 onnxruntime==1.31.1 numpy==2.5.4 pillow==13.0.0 pycocotools==2.0.11
         run: |
           venv="$RUNNER_TEMP/onnx-venv"
-          if [ "${{ runner.environment }}" = self-hosted ]; then
-            venv="$HOME/gha/onnx-venv-$(printf %s "$PINS" | sha256sum | cut -c1-12)"
-          fi
-          if ! "$venv/bin/python" -c "import onnx, onnxruntime, numpy, PIL, pycocotools.cocoeval" 2>/dev/null; then
-            rm -rf "$venv"
-            python -m venv "$venv"
-            "$venv/bin/python" -m pip install --disable-pip-version-check $PINS
-          fi
+          rm -rf "$venv"
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check $PINS
           echo "FOLO_ONNX_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
           echo "FOLO_ONNX_REQUIRED=1" >> "$GITHUB_ENV"
       - name: test the pretrained weight converter
@@ -145,17 +115,12 @@ jobs:
         if: matrix.os == 'linux' && matrix.shard == 'engine'
         shell: bash
         run: bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s bench/fusion -p "test_*.py" -v
-      # The maintainers' self-hosted Windows host has an unstable CPU that occasionally crashes rustc
-      # (0xc0000005 / 0xc000001d / 0xc0000409); docs/CI.md. tools/ci-retry.sh retries a step once there, and only when
-      # its output shows one of those crash codes: compile errors and failing or flaky tests are never retried.
       # `--locked`: the first command here that resolves dependencies fails on an outdated Cargo.lock, which cargo
       # would otherwise update unseen. To fix it, run `cargo check --workspace` and commit the file.
       - name: clippy
         if: matrix.shard == 'check'
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
-        run: bash tools/ci-retry.sh cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # A type check only, with the tests: nothing is linked or run on macOS. Except for folo-core (arm.yml), no other
       # job notices when the tests of these crates do not compile for ARM. They need no C compiler for macOS, unlike
       # folo-cli and folo-server (docs/CI.md, Rust workspace). A new engine crate belongs in the list.
@@ -170,20 +135,16 @@ jobs:
       - name: test engine
         if: matrix.shard == 'engine'
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
         run: >-
-          bash tools/ci-retry.sh bash tools/test-tmp.sh cargo test
+          bash tools/test-tmp.sh cargo test
           -p folo-core -p folo-gpu -p folo-nn -p folo-data -p folo-vision -p folo-world -p folo-omni
       # Exclude exactly the seven engine crates so the two shards cover --workspace once
       # and apps automatically tests new crates under crates/*.
       - name: test apps
         if: matrix.shard == 'apps'
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
         run: >-
-          bash tools/ci-retry.sh bash tools/test-tmp.sh cargo test --workspace
+          bash tools/test-tmp.sh cargo test --workspace
           --exclude folo-core --exclude folo-gpu --exclude folo-nn --exclude folo-data
           --exclude folo-vision --exclude folo-world --exclude folo-omni
       - name: test Python SDK (stdlib unittest over folo-ffi)

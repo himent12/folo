@@ -90,7 +90,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 - `GET /api/system` → `{ "cpu": { "name", "threads", "util" }, "memory": { "used_bytes", "total_bytes" },
   "gpus": [{ "ordinal", "name", "backend": "vulkan|dx12|metal", "memory_bytes", "util" | null }],
   "cpu_simd": { "avx2", "avx_vnni", "avx512_vnni", "neon", "int8_fast", "int8_kernel" },
-  "data_dir"?: "/home/me/.folo", "features": ["export_onnx_switches", "queue_control", "weights_onnx"],
+  "data_dir"?: "/home/user/.folo", "features": ["export_onnx_switches", "queue_control", "weights_onnx"],
   "capabilities"?: Capabilities, "gpu_pool"?: { "device", "live_bytes", "cached_bytes", "peak_live_bytes" } }`
   (`util` in `0..1`; `cpu_simd` reports detected CPU SIMD ISAs and the active `folo_core::cpu::q8` int8 micro-kernel
   tier; CPU utilisation is measured since the previous reading, over at least sysinfo's minimum interval
@@ -539,7 +539,7 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   "source"?: "run|file|published",                          // additive: omitted by older servers
   "about"?: "COCO-pretrained Nano detector",                // published weights summary; omitted otherwise
   "task"?: "segment|pose|classify|obb|semseg|depth",        // additive: what a model other than a detector does; omitted for detectors
-  "path"?: "/home/me/.folo/runs/run_7d1e/weights/best.folo", // file path on server (`/` separators); omitted in mock
+  "path"?: "/home/user/.folo/runs/run_7d1e/weights/best.folo", // file path on server (`/` separators); omitted in mock
   "v2"?: { "spec": 3, "plus": false, "iou_head": false,     // additive: FOLO v2 structural recipe (present on folo2-*;
            "spd_stem": true, "fullpad": true,               // optional frontier fields fdr_loops, mhc_neck, wide_p5,
            "fdr_loops"?: 1, "mhc_neck"?: true,              // spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, sta_rich, sparse_refine_* omitted when off
@@ -948,13 +948,13 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
 Speed measured on this server, so clients can show this machine's numbers instead of static ones, and say where each
 number comes from. Servers with these endpoints list `throughput`, `run_estimate` and `benchmark` in `/api/system`'s
 `features`. Every number carries a `source`: `measured` (this server: training runs, `/api/predict` calls, benchmark
-probes) or `reference` (docs/BENCHMARKS.md's FOLO measurements on our test machine, an RTX 4080 SUPER and an
+probes) or `reference` (docs/BENCHMARKS.md's FOLO measurements on the reference machine, an RTX 4080 SUPER and an
 i7-14700KF, scaled by compute to other sizes; `note` says which and how).
 
 - `GET /api/system/throughput` → `ThroughputTable`: `training` rows keyed by (`device`, `arch`, `imgsz`, `batch`,
   `amp`) and `inference` rows keyed by (`device`, `arch`, `imgsz`, `precision`, `tensor_cores`; `batch` is always 1).
   Every row has a flat `imgs_per_s` (training: the mosaic epochs' median, else the close-mosaic epochs'; inference:
-  `1000 / latency_ms`) and `measured_on`, the adapter or CPU the number was measured on (a reference's is our test
+  `1000 / latency_ms`) and `measured_on`, the adapter or CPU the number was measured on (a reference's is the reference
   machine's, whatever this server has; `device` is the device of this server the row is for). Measured rows come
   first, newest first; then a `reference` row for every arch at 640 and 320 px (batch 16), f32 and (GPU) amp / f16,
   on the server's `device: auto` device and on the CPU, unless a measured row of that very adapter or CPU (`device`

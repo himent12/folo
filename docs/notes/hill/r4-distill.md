@@ -7,11 +7,11 @@ it, the proxy runs that chose its configuration, and what is not shown yet.
 
 ## Why: what a folo-s teacher can give folo-n (CPU, hill-climb 3's dumps)
 
-Both measurements were run by the counsels of this round on hill-climb 3's candidate dumps of val2017 at 640 px
-(`D:/folo-data/runs-hill3/fusion/dumps/land-val` = folo-n-coco-v3, COCO AP 0.340, and `.../s-val` = folo-s-coco,
+Both measurements were run during the initial design analysis on hill-climb 3's candidate dumps of val2017 at 640 px
+(`<runs-dir>/hill3/fusion/dumps/land-val` = folo-n-coco-v3, COCO AP 0.340, and `.../s-val` = folo-s-coco,
 0.416), default post-processing, pycocotools. Scripts: [`bench/distill/`](../../../bench/distill/README.md).
 
-**Swap at shared anchors** ([`swap.py`](../../../bench/distill/swap.py); log `D:/folo-build/hill4/counsel-a-swap.log`).
+**Swap at shared anchors** ([`swap.py`](../../../bench/distill/swap.py); log `<work-dir>/hill4/swap.log`).
 At anchors that are candidates (class-max score > 0.001) in both dumps (89% of the student's pair-score mass, 95% of
 the teacher's), one model's boxes or scores are replaced by the other's:
 
@@ -24,7 +24,7 @@ the teacher's), one model's boxes or scores are replaced by the other's:
 | folo-s (teacher) | 0.4162 | 0.5798 | 0.4519 | 0.229 / 0.459 / 0.585 |
 
 **Swap of each truth's primary detection** ([`nvs.py`](../../../bench/distill/nvs.py); log
-`D:/folo-build/hill4/counsel-b/nvs.log`): per non-crowd truth, each model's top-scoring same-class detection at
+`<work-dir>/hill4/nvs.log`): per non-crowd truth, each model's top-scoring same-class detection at
 IoU >= 0.5; on the truths both models find, folo-s's box or score is put on folo-n's primary.
 
 | configuration | AP | AP50 | AP75 |
@@ -48,29 +48,29 @@ disagrees about an edge the averaged target is wider. It measured as useless on 
 
 ## Protocol
 
-**Proxy P1** as hill-climb 2 ([r2-learn.md](r2-learn.md), Protocol): `D:/folo-data/runs-hill/learn/mini320` (20,000
+**Proxy P1** as hill-climb 2 ([r2-learn.md](r2-learn.md), Protocol): `<data-dir>/mini320` (20,000
 train2017 / 2,000 val2017 images at a 320 px long side, 80 classes), folo-n from scratch, 320 px, 20 epochs, real
 batch 64, close-mosaic 5, AMP, `--patience 1000`, the defaults (`auto` rule 5); score: pycocotools-exact COCO AP of
 `best.folo` on the 2,000 proxy val images (`folo val --coco`). Teacher: `folo-s-coco` (a copy in
-`D:/folo-data/runs-hill4/teachers/`), proxy val AP at 320 px 0.3220. Harness `D:/folo-data/runs-hill4/proxy/bin/`
-(`p1.sh <binary> <name> <seed> [flags]`, `queue.sh`, `table.py`), every run one hold of the shared GPU lock; queue
-file of this lane `D:/folo-data/runs-hill4/proxy/queue-distill.txt`, logs `proxy/logs/<name>.log`, results
+`<runs-dir>/hill4/teachers/`), proxy val AP at 320 px 0.3220. Harness `<runs-dir>/hill4/proxy/bin/`
+(`p1.sh <binary> <name> <seed> [flags]`, `queue.sh`, `table.py`), every run in a serialized GPU window; queue
+file of this lane `<runs-dir>/hill4/proxy/queue-distill.txt`, logs `proxy/logs/<name>.log`, results
 `proxy/results/<name>.json`, runs `proxy/runs/<name>/`.
 
 Binaries: `folo-main.exe` = origin/main 1436ad68 (lane `base`'s controls), `folo-kd.exe` = `vision/distill`.
-Distillation arms add `--teacher D:/folo-data/runs-hill4/teachers/folo-s-coco.folo` and the `--set` shown.
+Distillation arms add `--teacher <runs-dir>/hill4/teachers/folo-s-coco.folo` and the `--set` shown.
 
 Commands. One arm is one queue line `p1 <binary> <name> <seed> [flags]`, which runs
 ```
-folo train --data D:/folo-data/runs-hill/learn/mini320 --format coco --model folo-n --imgsz 320 --batch 64 \
+folo train --data <data-dir>/mini320 --format coco --model folo-n --imgsz 320 --batch 64 \
   --epochs 20 --close-mosaic 5 --amp --workers 10 --device gpu:0 --seed <seed> --patience 1000 \
-  --project D:/folo-data/runs-hill4/proxy/runs --name <name> [--teacher D:/folo-data/runs-hill4/teachers/folo-s-coco.folo --set ...]
-folo val --model <run>/weights/best.folo --data D:/folo-data/runs-hill/learn/mini320 --imgsz 320 --coco \
+  --project <runs-dir>/hill4/proxy/runs --name <name> [--teacher <runs-dir>/hill4/teachers/folo-s-coco.folo --set ...]
+folo val --model <run>/weights/best.folo --data <data-dir>/mini320 --imgsz 320 --coco \
   --device gpu:0 --workers 10 --json
 ```
-inside one hold of the GPU lock; the queue runner is `LOCK_OWNER=distill bash proxy/bin/queue.sh
+in a serialized GPU window; the queue runner is `bash proxy/bin/queue.sh
 proxy/queue-distill.txt`, the tables `python proxy/bin/table.py --runs` (`proxy/logs/table-distill.md`), the cost
-lines `python D:/folo-build/hill4/distill-cost.py <runs>` (epoch seconds and img/s from each run's log).
+lines `python <work-dir>/hill4/distill-cost.py <runs>` (epoch seconds and img/s from each run's log).
 
 Fair controls. The class term shares the supervised normaliser, so supervised BCE at gain g plus `L_kc` at
 `lambda_c` is exactly BCE against a blended target at gain g + lambda_c (MODEL.md §8.9). The starting values
@@ -82,7 +82,7 @@ teacher), `blend` (0.25 + 0.25) against `ctl` (0.5, no teacher).
 **Opt-in check.** `off-s0` (`folo-kd.exe`, no teacher, seed 0) against lane `base`'s `ctl-s0` (`folo-main.exe`):
 all 6,260 step losses and the 20 epoch lines (train loss, internal validation) identical to the last printed digit,
 the same `best.folo` AP 0.12551666, `config.json` different only in the run name
-(`D:/folo-data/runs-hill4/proxy/logs/cmp-ctl-off-s0.log`, script `D:/folo-build/hill4/distill-cmp.py`). With the
+(`<runs-dir>/hill4/proxy/logs/cmp-ctl-off-s0.log`, script `<work-dir>/hill4/distill-cmp.py`). With the
 teacher off the branch trains bit-identically to origin/main (this proxy ran on Windows; `tests/distill.rs` checks a
 CPU micro run against origin/main's weights hash per target, x86-64 Windows and Linux). The two hashes differ, likely
 because UCRT and glibc round `atan`, `ln_1p`, `powf`, `exp` and `ln` differently. Measured: on origin/main 1436ad68
@@ -97,7 +97,7 @@ trained folo-n for 2 epochs (16 batches of 8, 2 optimizer steps) on 64 mini320 i
 T = 4 and seed 0. Every printed loss and distillation line is the same, `metrics.jsonl` differs only in timings and
 the teacher log line (which loses its `consensus none`), and the tensor payload of `last.folo` is byte-identical
 (the last 42,045,980 bytes; only the safetensors header with the stored config differs). Script
-`D:/folo-build/hill4/equiv.sh`, output `D:/folo-build/hill4/equiv/` (`cmp.out`). This does not cover the GPU / f16
+`<work-dir>/hill4/equiv.sh`, output `<work-dir>/hill4/equiv/` (`cmp.out`). This does not cover the GPU / f16
 path.
 
 Every run of the lane and lane `base`'s controls, P1, proxy-val COCO AP of `best.folo` (best epoch 20 in every run):
@@ -184,7 +184,7 @@ the design predicted does not show at this distance from the teacher.
   a teacher trained at 640 px on all of train2017, which includes these 20,000 images: the
   teacher has seen every proxy training image with its labels, and the student is far from converged (proxy val
   AP 0.125 against the teacher's 0.322 at the same 320 px). A full-scale student (folo-n-coco-v3: 0.340 against
-  folo-s's 0.416 on val2017) is much closer to its teacher; on the frozen models the counsel swaps measured +0.031
+  folo-s's 0.416 on val2017) is much closer to its teacher; on the frozen models the swap experiments measured +0.031
   (scores) and +0.016 (boxes), which do not bound what training can give. At full scale ("Full scale") the
   teacher gave +0.0052 AP, a fifth of the proxy's gain.
 - The full-scale result has one seed per side: it rests on the paired bootstrap over val2017 images, which covers
@@ -193,7 +193,7 @@ the design predicted does not show at this distance from the teacher.
   with the teacher from epoch 1 is not measured.
 - The teacher (folo-s-coco) was trained on all of train2017, the student's training set at full scale too: it has
   seen every training image with its labels. val2017 is unseen by both.
-- Nothing is published: the full-scale weights stay local (`D:/folo-data/runs-hill4/weights/`), and `--teacher`
+- Nothing is published: the full-scale weights stay local (`<runs-dir>/hill4/weights/`), and `--teacher`
   was not tuned at full scale (the proxy's configuration, one teacher).
 - The single-seed arms (`kc`, `kdl`, `flip`, `t4`, `blend`) differ from `kd-s0` by less than the gaps that matter
   only where stated; the seed noise of P1 is about 0.002 AP (the `ctl` and `cls1` ranges).
@@ -207,17 +207,17 @@ the design predicted does not show at this distance from the teacher.
 the fork's total class gain is 1.0 (supervised 0.5 plus the teacher's 0.5) against the control's 0.5, and unlike
 the proxy (`cls1`) full scale has no control at the same total class gain.
 
-The control is the full-COCO run `D:/folo-data/runs-hill4/coco/n-r5-ctl`: folo-n from scratch on train2017,
+The control is the full-COCO run `<runs-dir>/hill4/coco/n-r5-ctl`: folo-n from scratch on train2017,
 `auto` rule 5 (MuSGD), 64 epochs, 640 px, batch 16 x accumulate 4, AMP, EMA, seed 0, origin/main 1436ad68. The fork
-`D:/folo-data/runs-hill4/coco/n-r5-kd-e32` is the control's epoch-32 checkpoint (the proposal's fork, taken at the
-half of the schedule instead of epoch 48) continued for epochs 33-64 with `--teacher D:/folo-data/runs-hill4/teachers/folo-s-coco.folo`
+`<runs-dir>/hill4/coco/n-r5-kd-e32` is the control's epoch-32 checkpoint (the proposal's fork, taken at the
+half of the schedule instead of epoch 48) continued for epochs 33-64 with `--teacher <runs-dir>/hill4/teachers/folo-s-coco.folo`
 (class gain 0.5, DFL gain 1.5, T 4, as the run log `coco/logs/n-r5-kd-e32.out` and the fork's `config.json`
 record). The binary is recorded as built from branch `vision/distill` 18008617 (`bin/folo-kd.txt`, sha256
 58a814ea...); its `--version` prints the previous commit fb99dd5892cb, a stale version string not checked by a
 rebuild:
 ```
-folo train --resume D:/folo-data/runs-hill4/coco/n-r5-kd-e32/weights/last.folo \
-  --teacher D:/folo-data/runs-hill4/teachers/folo-s-coco.folo --data D:/folo-data/coco --format coco \
+folo train --resume <runs-dir>/hill4/coco/n-r5-kd-e32/weights/last.folo \
+  --teacher <runs-dir>/hill4/teachers/folo-s-coco.folo --data <coco-dir> --format coco \
   --workers 16 --device gpu:0
 ```
 The control continuing past epoch 32 is its exact twin: the same weights, optimizer, EMA, schedule and loss scale
@@ -269,13 +269,13 @@ and every batch was finite in both runs. Mixed precision skipped 23 optimizer st
 and 25 in the fork's (at most 2 in an epoch); the fork's loss scale settled one halving lower.
 
 Wall time is not a cost number here: the two halves did not run at the same time (the control's epochs 33-64 on
-the evening of 2026-11-14, the fork's the next day), and each shared the GPU with other lanes' jobs, CI runners and
-at times a game, in unknown shares. Epochs 33-64 took 11,211 s in the control (median 246 s) and 19,519 s in the
+the evening of 2026-11-14, the fork's the next day), and each shared the GPU with concurrent background workloads,
+CI test runs, and desktop GPU workloads, in unknown shares. Epochs 33-64 took 11,211 s in the control (median 246 s) and 19,519 s in the
 fork (median 616 s), without the fork's interrupted partial epochs; in epochs 55-64 the fork's median (401 s) was
 below the control's (434 s), which only load explains. The proxy's 2.7x per epoch under load stays the only ratio.
 
-Logs: `D:/folo-data/runs-hill4/coco/eval/` (val logs, detections, the scripts), `coco/logs/final-*.log`; weights
-(not published) in `D:/folo-data/runs-hill4/weights/` with a README and SHA256SUMS. Leftovers: a whole run with
+Logs: `<runs-dir>/hill4/coco/eval/` (val logs, detections, the scripts), `coco/logs/final-*.log`; weights
+(not published) in `<runs-dir>/hill4/weights/` with a README and SHA256SUMS. Leftovers: a whole run with
 the teacher from epoch 1 (the clean comparison; its full-scale overhead is not measured); a full-scale control at
 total class gain 1.0; more seeds per side; `kd` (T = 1)
 has one proxy seed, so T = 4 over T = 1 is not shown beyond seed 0; doubled gains were not tried; the cost split
@@ -283,7 +283,7 @@ between the teacher forward and the loss path is not profiled; no unloaded speed
 
 ## Cost
 
-From each run's own log (`D:/folo-build/hill4/distill-cost.py`, log `proxy/logs/cost-distill.log`): mean epoch wall
+From each run's own log (`<work-dir>/hill4/distill-cost.py`, log `proxy/logs/cost-distill.log`): mean epoch wall
 time over the 20 epochs and the median img/s at the end of an epoch. Load: every run below shared the GPU with the
 full-COCO control (lane `base`, folo-n at 640 px, batch 16); the controls of lane `base` ran under a different
 share of it, so only the runs of this lane are compared with each other.
@@ -303,8 +303,8 @@ tensors (not profiled). Turning one term off saves little (kc, kdl). GPU memory:
 per-process numbers) read 13.5-13.7 GiB during `kc-s0` plus the COCO control; the teacher's own share is not
 measured. No unloaded A/B was taken (the COCO control occupied the GPU for this lane's whole time).
 
-From about 17:30 a game ran on the same GPU as well (`nvidia-smi`): `t4-s0` took 33-903 s per epoch, so its wall
+From about 17:30 a concurrent desktop GPU workload ran on the same GPU as well (`nvidia-smi`): `t4-s0` took 33-903 s per epoch, so its wall
 time is not a cost number, and runs after it are slower several-fold; accuracy does not depend on load. `t4-s1`
-(104.7 s per epoch, 239 img/s) and `t4-s2` (66.4 s, 393 img/s) and `blend-s0` (57.4 s, 416 img/s, `proxy/logs/cost-blend.log`) ran under the same mixed load plus other agents'
+(104.7 s per epoch, 239 img/s) and `t4-s2` (66.4 s, 393 img/s) and `blend-s0` (57.4 s, 416 img/s, `proxy/logs/cost-blend.log`) ran under the same mixed load plus background
 builds and test suites; T = 4 itself adds only a division before the softmax (not measured
 separately).

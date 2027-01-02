@@ -87,5 +87,5 @@
   },
   "created": "2026-11-11T12:08:52Z",
   "run_id": "run_829a",
-  "detections_file": "D:\\folo-data\\runs-finetune\\folo-s\\folo-s-medical-pills-pretrained-s0\\detections-val.json"
+  "detections_file": "runs-finetune/folo-s/folo-s-medical-pills-pretrained-s0/detections-val.json"
 }

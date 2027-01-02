@@ -207,7 +207,7 @@ fn decoded(out: &DetectorOutput, columns: usize, extra: impl Fn(usize, usize) ->
 #[test]
 fn task_graphs_match_folo_in_onnxruntime() {
     let Some(py) = onnx_python() else {
-        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or create the venv at D:/folo-venvs/onnx)";
+        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or FOLO_ONNX_VENV)";
         assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is {why}");
         eprintln!("skipped: {why}");
         return;

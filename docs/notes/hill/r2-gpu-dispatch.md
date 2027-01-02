@@ -8,13 +8,12 @@ Baseline `main` 647b981f, RTX 4080 SUPER, 640×640.
 
 - **Benches**: `cargo bench -p folo-vision --bench gpu` (rows: forward b1 / b16, e2e predict b1 / b16, train step)
   and `--bench gpu_profile` (host split of a synchronised b1 forward: encode / submit / wait, then every dispatch
-  replayed alone). Each binary is built from its own tree (baseline: `D:/folo-wt/hill2-base`, target
-  `D:/folo-build/hill2-base`) and copied aside; `ab.sh` alternates the binaries run by run (order reversed every
-  other round), waits for `nvidia-smi` under 10% before each run and records the GPU and CPU load; `parse.py` /
-  `parse_prof.py` give the median and min–max over rounds of each binary's median. GPU lock
-  (`D:/folo-build/hill/lock.sh`) around every measured command. Raw runs: `D:/folo-data/runs-hill2/gpu-dispatch/`.
-- **Noise**: the machine was shared with five other lanes (builds, CPU at 60–97%) and four `folo serve` instances
-  outside the lock that put 17–19% bursts on the GPU between runs. Wall-clock rows of the same binary swung up to 2×
+  replayed alone). Each binary is built from its own tree and copied aside; `ab.sh` alternates the binaries run by
+  run (order reversed every other round), waits for `nvidia-smi` under 10% before each run and records the GPU and
+  CPU load; `parse.py` / `parse_prof.py` give the median and min–max over rounds of each binary's median. GPU access
+  was serialized around every measured command. Raw runs: `<runs-dir>/hill2/gpu-dispatch/`.
+- **Noise**: the machine was shared with concurrent workloads (background builds, CPU at 60–97%) and background
+  `folo serve` instances that put 17–19% bursts on the GPU between runs. Wall-clock rows of the same binary swung up to 2×
   between rounds (folo-n f32 forward b16, which is GPU-bound and untouched by PR 1, read 10.4 and 20.1 ms in the
   first two runs), so claims rest on rows that stayed within a few percent across rounds, on the host-side encode
   time of `gpu_profile` and on the bind-group counters.
@@ -64,7 +63,7 @@ as the cache when a persistent buffer is paired with many retired short-lived on
 ### Numbers
 
 **In-process toggle** (`FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_SCALES=n,s cargo bench -p folo-vision --bench
-dispatch_ab`: one binary, cache on and off interleaved, 12 rounds, batch 1, CPU 30–90% busy with other lanes;
+dispatch_ab`: one binary, cache on and off interleaved, 12 rounds, batch 1, CPU 30–90% busy with background workloads;
 median over rounds of each round's median, range in brackets):
 
 | folo-? b1 | metric | cache on | cache off | |
@@ -94,8 +93,8 @@ Pipelined b1 rows move less (−8%, −16%, +2%, +2%): with the host faster, fol
 | folo-s f16 TC forward b1 | 3.80 ms (3.44–3.88) | 3.42 (3.04–3.80) | −10% |
 | folo-s f16 TC forward b16 | 13.82 ms (13.75–14.45) | 13.56 (13.44–14.02) | −2% (tie) |
 
-An earlier 3-round run of forward + predict in a busier window (CPU 60–97%, GPU bursts from `folo serve`
-processes outside the lock) swung up to 2× on GPU-bound rows of either binary and is not used
+An earlier 3-round run of forward + predict in a busier window (CPU 60–97%, GPU bursts from background `folo serve`
+processes) swung up to 2× on GPU-bound rows of either binary and is not used
 (`pr1-infer/`). The `gpu_profile` replay sums read 10–40% *higher* on PR 1: that bench times only the wait after
 encoding 200 replays of a dispatch, so a faster host leaves more of the GPU work to wait for (an artifact; the
 GPU-bound b16 rows above do not move).
@@ -165,7 +164,7 @@ b16 31.21 → 25.64 ms. The spread across rounds reached 20–55% on some rows (
 every round of every row except folo-s f32 b16 round 3. A later run against `main` with this PR merged
 (`pr3-infer/`, binary `main185-gpu`) read folo-n f32 b1 pipelined 1.56 ms, b16 7.96 ms, f16 TC b16 4.44 ms.
 
-**Accuracy** (`folo val --model D:/folo-weights/folo-n-coco.folo --data D:/folo-data/coco`, val2017, 5000 images,
+**Accuracy** (`folo val --model <weights-dir>/folo-n-coco.folo --data <coco-dir>`, val2017, 5000 images,
 a build with this PR and the residual change below): f32 mAP50 0.44944638 / mAP50-95 0.30999148, identical to
 `main`; `--half` 0.44942 / 0.31000 against `main`'s 0.44944 / 0.31003 (`val.txt`).
 
@@ -203,10 +202,10 @@ a build with this PR and the residual change below): f32 mAP50 0.44944638 / mAP5
 ## Second wave (lane `gpu-pool`, 2026-11-12)
 
 The two leftovers above: training bind-group reuse and the bimodal batch-1 latency. Same machine, same method
-(binaries copied aside, alternated run by run with the order reversed every other round, GPU lock, `nvidia-smi`
-under 10% before each run); baselines `main` 647b981f (`m647`, the shared build) and the `main` this lane branched
-from, ed265317 (`base`: a private worktree with only the bench's new counters added, so its rows print the same
-numbers). Scripts and raw runs: `D:/folo-data/runs-hill2/gpu-pool/` (`bin/ab.sh`, `bin/parse_train.py`).
+(binaries copied aside, alternated run by run with the order reversed every other round, serialized GPU access,
+`nvidia-smi` under 10% before each run); baselines `main` 647b981f (`m647`) and the `main` this wave branched
+from, ed265317 (`base`: with only the bench's new counters added, so its rows print the same
+numbers). Scripts and raw runs: `<runs-dir>/hill2/gpu-pool/` (`bin/ab.sh`, `bin/parse_train.py`).
 
 ### Pool PR 1: the pool hands out the same buffers every step (`gpu/pool-order`)
 
@@ -315,7 +314,7 @@ also right before the wait), samples `nvidia-smi` clocks / P-state / utilisation
 (`FOLO_BENCH_GAP_MS`: a sleep after each call), trace the recovery after two idle seconds (`FOLO_BENCH_RAMP=1`;
 since the review with the clocks sampled during the trace too) and compare wait spins in one process
 (`FOLO_BENCH_SPINS`, interleaved in blocks of 50 calls).
-Raw runs: `D:/folo-data/runs-hill2/gpu-pool/lat/`.
+Raw runs: `<runs-dir>/hill2/gpu-pool/lat/`.
 
 - **GPU clocks (the machine's).** Back to back, the GPU sits at P0 (2730 MHz) and a call takes 1.2–1.3 ms (f32) /
   1.0–1.1 ms (f16 TC) at the median. After two idle seconds the first 150–300 ms of calls were slower in three of
@@ -335,13 +334,13 @@ Raw runs: `D:/folo-data/runs-hill2/gpu-pool/lat/`.
   because `nvidia-smi`'s readings lag), and the two do not line up to the bucket. f32 r1 kept 2550 MHz through the
   idle seconds and had no slow start (2.15 ms in the first bucket, 1.5–1.7 ms until 750 ms); its clock read 2730
   MHz from 550 ms and its calls dropped to 1.17 ms only at 800–850 ms, not aligned either. In the fourth trace (f16 TC r2) the GPU read 73% utilisation and P0
-  during our idle seconds: another process ran on it outside the lock, and every call took ~3 ms throughout (the
+  during our idle seconds: another process ran on it concurrently, and every call took ~3 ms throughout (the
   next bullet). So the slow b1 rounds of the `gpu` bench, which idles a second before every section, warmed up for
   25 calls (~40 ms) and then measured 100 calls (~150 ms), come from the clocks when the GPU had dropped them,
   and from other processes on the GPU otherwise. NVIDIA's driver power management decides the clocks; FOLO cannot set them through
   Vulkan (NVML's locked clocks need admin rights). A machine that serves spaced-out streams should use the driver's
   "Prefer maximum performance" mode for the process. This is not ours, and it is not fixed here.
-- **Other load (the machine's).** Encode time doubles when the CPU is busy with other lanes (0.55 → 1.2–1.45 ms
+- **Other load (the machine's).** Encode time doubles when the CPU is busy with concurrent workloads (0.55 → 1.2–1.45 ms
   p50 in the same binary across windows), and in one run the wait alone reached 3–3.7 ms for a tenth of the calls
   while `nvidia-smi` read 95% utilisation against our usual 70–80% (another process on the GPU).
 - **Thread wake-up (ours).** The wait blocked in the driver, and the thread often woke on another logical processor:
@@ -364,7 +363,7 @@ Raw runs: `D:/folo-data/runs-hill2/gpu-pool/lat/`.
 
 **Numbers.** In-process (`gpu_latency`, spins interleaved in blocks of 50 calls, 600–1500 calls per setting, 9
 runs over four windows; v2 = the bench after review: starting setting rotated per cycle, processor read around the
-wait, CPU busy with other lanes throughout), total per synchronised call, spin 0 → 2 ms:
+wait, CPU busy with concurrent workloads throughout), total per synchronised call, spin 0 → 2 ms:
 
 | run | f32 p50 | f32 p90 | f32 p99 | f16 TC p50 | f16 TC p90 | f16 TC p99 |
 |---|---|---|---|---|---|---|

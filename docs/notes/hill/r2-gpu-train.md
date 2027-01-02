@@ -9,21 +9,21 @@ Baseline: `main` 647b981f.
 - **Profile** (`FOLO_GPU_PROFILE=1`, docs/GPU.md "Profiling"): GPU time per kernel label and phase. Timestamps
   serialise kernels, so profiled wall times are not the real ones; per-label times swing by about ±15 % between
   runs on the shared GPU, so a kernel change is judged on the group totals of several runs, and claimed only
-  through the end-to-end A/B. Script: `D:/folo-build/hill2-gpu-train/bin/prof.sh <tag> <bins...>`
+  through the end-to-end A/B. Script: `<work-dir>/hill2-gpu-train/bin/prof.sh <tag> <bins...>`
   (`FOLO_GPU_PROFILE=1 FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_SECTIONS=train FOLO_BENCH_SCALES=n`, the f32 and the AMP
-  step of each binary in turn), output `D:/folo-data/runs-hill2/gpu-train/prof-<tag>-<bin>.txt`.
-- **Binaries** (`D:/folo-build/hill2-gpu-train/bin/<name>.exe`, the `folo-vision` `gpu` bench): `base` = main
+  step of each binary in turn), output `<runs-dir>/hill2/gpu-train/prof-<tag>-<bin>.txt`.
+- **Binaries** (`<work-dir>/hill2-gpu-train/bin/<name>.exe`, the `folo-vision` `gpu` bench): `base` = main
   647b981f; `c1` = the whole warp along `k`; `c2` = runs of 8; `c3` = runs of 16 / 8 plus the stem tile (with a
   `FOLO_WG_RUN` override of the run length, since removed, which gave the runs-of-4 and runs-of-8 rows below);
   `wg` = this branch at 5af98913 (the PR's first commit). Profiles: `prof-w1-*` (`base`, `c1`), `prof-w2-*`
   (`base`, `c2`), `prof-w3-*` (`base`, `c3`, and `r4` / `r8` = `c3` with runs of 4 / 8).
 - **A/B**: `cargo bench -p folo-vision --bench gpu` (`FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_SECTIONS=train
   FOLO_BENCH_SCALES=n`, plus `FOLO_BENCH_CLIP=1` / `FOLO_BENCH_OPTIM=musgd` where stated), one binary per side
-  (`base` = main 647b981f, built from this worktree before any change), run alternately in one GPU-lock hold
-  (`D:/folo-build/hill/lock.sh`), each run's figure the median of its 10 steps; tables give the median of the
-  rounds and the range. Host CPU load (other lanes' builds and jobs) is logged before each run.
-  Script: `D:/folo-build/hill2-gpu-train/bin/ab.sh <tag> <rounds> base <new>`; raw outputs in
-  `D:/folo-data/runs-hill2/gpu-train/ab-<tag>/`.
+  (`base` = main 647b981f, built before any change), run alternately in one serialized GPU window,
+  each run's figure the median of its 10 steps; tables give the median of the
+  rounds and the range. Host CPU load (concurrent background builds and jobs) is logged before each run.
+  Script: `<work-dir>/hill2-gpu-train/bin/ab.sh <tag> <rounds> base <new>`; raw outputs in
+  `<runs-dir>/hill2/gpu-train/ab-<tag>/`.
 - **Correctness**: every changed kernel against the CPU reference (the existing conv-gradient tests in
   `folo-gpu` cover the f32 and tensor-core weight gradients on every folo-n / s layer shape plus edge shapes; the
   stem shape and split-K included), the gradient checks, the GPU-vs-CPU training-step test.
@@ -70,7 +70,7 @@ split-K into up to 1024 chunks.
 | runs of 4 / 8 everywhere | 10.6-11.2 | 5.2-5.4 | inside the noise of the shipped variant; AMP stem 0.35 / 0.31 + 0.13 reduce (`prof-w3-r4` / `-r8`) |
 
 **A/B** (end to end, folo-n b16 640, base = main, alternated; ms per step, median of the run's 10 steps and,
-in brackets, its fastest step). The host was 33-100 % busy with other lanes' builds and jobs during both holds
+in brackets, its fastest step). The host was 33-100 % busy with concurrent builds and jobs during both runs
 and one run saw 84 % foreign GPU load, so the medians swing by up to 2x; the fastest-step column is the steadier
 read.
 
@@ -123,7 +123,7 @@ kernel, or a matrix that alone is past the limit, declines the call before anyth
 (`NotSupported`), and MuSGD falls back to the tensor ops.
 
 **Steps** (profiled, folo-n f32, optimizer phase GPU time per step; `FOLO_BENCH_OPTIM=musgd bash
-D:/folo-build/hill2-gpu-train/bin/prof.sh <tag> <bin>`: main's `prof-base-musgd.txt`, `prof-m1-mu.txt`,
+<work-dir>/hill2-gpu-train/bin/prof.sh <tag> <bin>`: main's `prof-base-musgd.txt`, `prof-m1-mu.txt`,
 `prof-m2-mu2.txt`). The binaries: `mu` is the first fused version (commit `821c5dd1` after the rebase, `214e562f`
 before it), `mu2` the version shipped before review (`eb09c3db`, was `0893ff56`).
 
@@ -214,7 +214,7 @@ A/Bs above.
 
 Method: folo-n / folo-s, batch 16, 640 px, `ab.sh fin-n|fin-clip|fin-mu 3 base main3` and `ab.sh fin-s1|s2|s3 1
 base main3`, the bench at High priority. `main3` is the bench built at 56a2ba38. Raw outputs are under
-`D:/folo-data/runs-hill2/gpu-train/ab-fin-*/` (lines of an earlier, interrupted attempt with `main2` are in the
+`<runs-dir>/hill2/gpu-train/ab-fin-*/` (lines of an earlier, interrupted attempt with `main2` are in the
 same summaries). Host load was 31-100 %. Figures are img/s, median of 3 rounds (range).
 
 | row | 647b981f | main 56a2ba38 | change |

@@ -1,7 +1,6 @@
 # Hill-climb 3, lane `lazy`: candidate-first prediction (the lazy box head)
 
-Branch `infer/lazy-box-head` (PR 1, CPU). Design: `D:/folo-build/hill3/briefs/lazy.md`; counsel's audit
-`D:/folo-build/hill3/counsel-a.md`. Logs: `D:/folo-data/runs-hill3/lazy/logs/`.
+Branch `infer/lazy-box-head` (PR 1, CPU). Logs: `<runs-dir>/hill3/lazy/logs/`.
 
 ## What it is
 Single-label prediction needs a box only for the anchors whose best class scores `> conf`. The head's box and
@@ -77,7 +76,7 @@ by the dense head on the same features.
     1 (`Σ cap ≥ 3`, as for the dense `A`);
   - a 16-long sum never takes the split-reduction path.
 
-  I chose this over a decode-kernel flag (the lead's first option), because a shader's own `exp` and sum order
+  This was chosen over a decode-kernel flag (the initial alternative), because a shader's own `exp` and sum order
   would match the dense moments only within rounding. An image that overflows takes its precisions from the dense
   head with its candidates (`candidates_on_device` returns `ImageCandidates`).
   - Tests: `gpu_box_fusion_matches_dense_bit_for_bit` (`vote` and `dfl`, f32, f16, f16 on tensor cores; every
@@ -107,8 +106,8 @@ So the median image boxes about 0.3% of its anchors, and the worst image 3%.
 
 ### CPU A/B (first run, under load)
 `benches/cpu_e2e.rs` trained rows (the first 16 val2017 images, 28 threads, 100 iterations), `main` (e5a6ccf0)
-against this branch, both built from this bench source, alternated in 3 rounds in one `cpu` lock hold. The machine
-was 32–55% busy with other work (another lane's evaluation, a JVM), so only the folo-n rows are readable:
+against this branch, both built from this bench source, alternated in 3 rounds with serialized CPU execution. The machine
+was 32–55% busy with background workloads, so only the folo-n rows are readable:
 
 | row | base | new | new/base |
 |---|---|---|---|
@@ -119,7 +118,7 @@ was 32–55% busy with other work (another lane's evaluation, a JVM), so only th
 | folo-s 1280×720 | 26.57 (22.50–31.65) | 24.96 (22.72–28.22) | noise |
 | folo-s `predict_batch` 16 | 458.8 (444.2–551.8) | 508.1 (438.9–509.8) | noise |
 
-Counsel's estimate for row 8 was 13.12 → 11.6–12.0 ms (−9 to −12%); under this load folo-n measured −14% at 640² and
+The initial design estimate for row 8 was 13.12 → 11.6–12.0 ms (−9 to −12%); under this load folo-n measured −14% at 640² and
 −8% on the rect input (fewer anchors, so the box branch is a smaller share). A quiet repeat is pending.
 
 ### GPU A/B (PR 2)
@@ -128,7 +127,7 @@ val2017 images, folo-n and folo-s, f32, f16 on the regular kernels and f16 on te
 config (`logs/verify-gpu-*.txt`).
 
 `benches/gpu_trained.rs` (the public `Predictor`, conf 0.25, the first 16 val2017 images; b1 = `predict` per image,
-rect letterbox; b16 = `predict_batch` at 640²), `main` against the branch, 3 alternating rounds in one GPU lock hold,
+rect letterbox; b16 = `predict_batch` at 640²), `main` against the branch, 3 alternating rounds in one serialized GPU window,
 RTX 4080 SUPER (Vulkan). Median of the per-round medians, ms (min–max):
 
 | row | base | new | new/base |
@@ -142,7 +141,7 @@ RTX 4080 SUPER (Vulkan). Median of the per-round medians, ms (min–max):
 
 b1 (row 5) is **not established**. In the first run the medians favoured new by 9–35%, but p90 reached up to 18× the median in base and 4.8× in new. Each run cycles through 16 rect shapes, and the logs keep only the median, p90 and min. The per-run minimums were lower on new (for example s f32 2.45 → 2.20 ms), but a minimum is one call's best case.
 
-A second run after review added a `b1 one` row (the first image only, one shape) and ran 4 rounds of 200 calls. The machine was 44–100% CPU-busy with another lane (`logs/ab-pr2b-gpu-*`), so this run does not settle b1 either.
+A second run after review added a `b1 one` row (the first image only, one shape) and ran 4 rounds of 200 calls. The machine was 44–100% CPU-busy with background workloads (`logs/ab-pr2b-gpu-*`), so this run does not settle b1 either.
 - Base b1 medians ran 1.95–4.07 ms; new ran 1.70–11.71 ms.
 - Every median above 5 ms is a folo-s row from the new side's rounds 1 and 2, which started at 90% and 100% CPU load (base: 59% and 94%).
 - In rounds 3 and 4 (new 71% and 61%, base 65% and 44%), new was faster in most b1 rows.
@@ -150,12 +149,12 @@ A second run after review added a `b1 one` row (the first image only, one shape)
 - b1 one, new/base: 0.81–1.05.
 - b16 confirmed the first run: n 0.928 / 0.848 / 0.920, s 0.935 / 0.879 / 1.043 (f32 / f16 / f16 tensor cores; the s f16tc ranges overlap).
 
-Against counsel:
+Against the initial design estimate:
 - Row 6 measured −4 to −15%, against an estimate of about +10% throughput.
-- Row 5 is unresolved; counsel expected it to stay within noise.
+- Row 5 is unresolved; the initial estimate expected it to stay within noise.
 
 ## Negative results and notes
-- No lazy/dense switch. Counsel's break-even (400 / 80 / 16 candidates for P3 / P4 / P5) compared a per-candidate
+- No lazy/dense switch. The initial break-even estimate (400 / 80 / 16 candidates for P3 / P4 / P5) compared a per-candidate
   GEMM with dense Winograd. With the tile list, lazy runs the dense arithmetic on a subset of tiles, so its work
   is at most the dense work plus building the site lists; it can only lose by that overhead (see the sweep).
 - The random-init benches pass no candidate at `conf = 0.25`, so their e2e rows would show the box branch vanish;

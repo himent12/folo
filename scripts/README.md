@@ -102,8 +102,6 @@ They need the `wasm32-unknown-unknown` target (added with `rustup` when it is mi
 exactly the `wasm-bindgen` version in `Cargo.lock`, on `PATH` or in `$FOLO_TOOLS/bin`; otherwise they stop and print
 the `cargo install wasm-bindgen-cli --version <version> --locked` command. `CARGO_TARGET_DIR` is honoured.
 
-[Back to the repository README](../README.md)
-
 ## convert_backbone.py
 
 Writes the backbone tensors of a pretrained network under their FOLO names. `folo train --weights` loads them and starts
@@ -132,3 +130,5 @@ folo train --data coco.yaml --recipe convnext --weights convnext_s.folo
 - Needs NumPy. A download also needs `huggingface_hub`, and a `.bin` or `.pth` file needs PyTorch.
 
 Tests: `python -m unittest discover -s scripts -p "test_*.py"`.
+
+[Back to the repository README](../README.md)

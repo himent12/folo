@@ -223,11 +223,11 @@ mod tests {
         );
         assert!(f.message.starts_with("There's an issue") && f.used == LabelUsage::default());
         let cc = ClaudeCode::new();
-        let limit = "You've hit your session limit · resets 3pm (Europe/Berlin)";
+        let limit = "You've hit your session limit · resets 3pm (UTC)";
         for (msg, needle) in [
             (f.message.as_str(), "another model"),
             ("Invalid API key · Please run /login", "sign in"),
-            (limit, "usage limit was reached (resets 3pm (Europe/Berlin)): start again then"),
+            (limit, "usage limit was reached (resets 3pm (UTC)): start again then"),
             ("Opus is experiencing high load, please use /model to switch to Sonnet", BUSY),
             ("error: unknown option '--safe-mode'", "update"),
         ] {

@@ -1,6 +1,6 @@
 # Hill-climb 3: a learned box refiner that probes the predicted edges (lab notebook)
 
-Lane `refine` of hill-climb 3 (2026-11-13). Brief: `D:/folo-build/hill3/briefs/refine.md`. Question: does a small
+Lane `refine` of hill-climb 3 (2026-11-13). Question: does a small
 second stage on the kept boxes, sampling the pyramid at probes placed across each predicted edge (spacing set by
 the detector's own DFL width for that side), move the B* boxes toward their truths enough to pay in COCO AP?
 
@@ -29,13 +29,13 @@ edge, may set a floor for the small objects; it is not measured here.)
 
 ## Setup
 
-- Detector: the landed folo-n (`D:/folo-data/runs-hill3/fusion/land-n-v2/weights/best.folo`), frozen.
+- Detector: the landed folo-n (`<runs-dir>/hill3/fusion/land-n-v2/weights/best.folo`), frozen.
 - B*: lane fusion's post-process (DFL evidence fusion after NMS IoU 0.65, max_det 1000, conf 0.001),
   `bench/fusion/post.py`, reused unchanged through `bench/refine/boxes.py`.
 - Splits: dev = lane fusion's train-dev list (5000 train2017 images, never trained on by the refiner); val-A = the
   1000 val2017 images with the smallest ids (`make_val_split.py`); val-B = the other 4000; training pool = 24000 other
   train2017 images (`make_traindev.py --n 24000 --seed 1 --exclude traindev.txt`). Lists and truth files:
-  `D:/folo-data/runs-hill3/refine/lists/`.
+  `<runs-dir>/hill3/refine/lists/`.
 - val-A was dumped but never scored (no configuration reached the gate on dev); val-B was never dumped.
 
 ## Part 1: features and box tables
@@ -263,9 +263,6 @@ gives +0.0020) did not offset its losses on the tight top boxes under any gate t
 - `bench/refine/` stays as a prototype (feature and input dumps, B* tables, the refiner, training, scoring and the
   diagnostics). `candidate_dump` keeps `--features`, `--aug`, `--input` and `--stem` (examples only, no library
   change).
-- Data on D: (can be deleted): feature dumps 43 GB, input dumps 37 GB, under `D:/folo-data/runs-hill3/refine/`.
-- `D:/folo-build/hill/lock.sh`: a zeroed owner file (after a hard reboot) is never treated as stale, and `acquire`
-  is re-entrant per owner, so a lane's second job takes the lock its first job holds.
 - If anyone retries: judge an edge refiner on the primaries first (the boxes AP sees), by size. The one lead left is
   small objects from the input image (h2px: +1.7% of their edge error); it is worth +0.0019 AP_S and +0.0007 AP,
   and in Rust it would need the u8 input kept until after NMS (1.2 MB per image) plus the strip CNN and MLP at

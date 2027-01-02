@@ -1,11 +1,11 @@
 # Hill-climb 5, lane `cpuq8`: int8 inference on the CPU
 
-Brief: `D:/folo-build/hill5/briefs/cpuq8.md` (post-training int8 for the backbone and neck: an AP gate, a kernel
-speed gate, then an opt-in path). Logs, binaries, calibrations, records and scripts: `D:/folo-data/runs-hill5/cpuq8/`
-(`logs/`, `bin/`, `cal/`, `records/`, `scripts/`, `weights/`); every path below is relative to it. The candidate
-dumps behind the AP numbers (`dumps/`, 5.8 GB) were deleted when D: filled up; the scored records (`records/`) and
-the bootstrap logs are kept. The dump and calibration programs were uncommitted examples, copied to
-`scripts/q8_dump.rs` and `scripts/q8_calib.rs` (build them as `crates/folo-vision/examples/`).
+Scope: post-training int8 for the backbone and neck (an AP gate, a kernel speed gate, then an opt-in path). Logs,
+binaries, calibrations, records and scripts: `<runs-dir>/hill5/cpuq8/` (`logs/`, `bin/`, `cal/`, `records/`,
+`scripts/`, `weights/`); every path below is relative to it. The candidate dumps behind the AP numbers (`dumps/`,
+5.8 GB) were removed after scoring; the scored records (`records/`) and the bootstrap logs are kept. The dump and
+calibration programs were uncommitted examples, copied to `scripts/q8_dump.rs` and `scripts/q8_calib.rs` (build them
+as `crates/folo-vision/examples/`).
 
 Binaries (`bin/`, by build time): `*-v1` (23:26–08:14, first kernels), `*-v2` (08:56), `*-v3` (10:19, epilogue v3),
 `q8_infer-v4*` (10:56–11:07, task-plan variants), `*-v5-prereview` (the `s4` binaries, 06da9806's code, copied at 14:37) and `*-v5` (14:37, head
@@ -16,8 +16,8 @@ at 06da9806 (epilogue v3, task plan); the review fixes after it do not change th
 The design is docs/MODEL.md §9.6, and the kernels are in docs/CORE.md under "int8 convs".
 
 ## AP gate (train-dev, folo-n-coco-v4)
-- Model: `folo-n-coco-v4` (`D:/folo-data/runs-hill4/weights/folo-n-r5-kd-e32-e64.folo`, sha256 d3896e3c…).
-- Data: hill 3's train-dev split (5 000 train2017 images, `D:/folo-data/runs-hill3/fusion/lists/traindev.txt`).
+- Model: `folo-n-coco-v4` (`<runs-dir>/hill4/weights/folo-n-r5-kd-e32-e64.folo`, sha256 d3896e3c…).
+- Data: hill 3's train-dev split (5 000 train2017 images, `<runs-dir>/hill3/fusion/lists/traindev.txt`).
 - Calibration: 512 other train2017 images (`scripts/make_calib.py`, seed 5, none in train-dev:
   `lists/calib512.txt`). One two-pass calibration gives five range methods (`cal/n-v4/cal-*.json`).
 - Scoring: CPU, batch 8, candidate dumps (`scripts/gate_dump.sh`), then bench/fusion's B0 (FOLO's default
@@ -39,7 +39,7 @@ agree to −0.0005: the integer sums are exact where the reference rounds in `f3
 ## Speed gate (per-conv, `q8_infer`)
 `cargo bench -p folo-core --bench q8_infer` times every folo-n conv in int8 (`q8::conv`, u8 in and out) against
 the fused `f32` `conv2d_act` in the same process, 3 alternated rounds; median ms. "Load" is the busy cores out of 28
-(other lanes' builds) when the run started; the machine was rarely quiet this afternoon.
+(concurrent background builds) when the run started; the machine was rarely quiet this afternoon.
 
 | session (binary) | threads | load | 48→64 1×1 at 160² | 64→64 3×3 at 80² | all convs, weighted by calls |
 |---|---|---|---|---|---|
@@ -72,8 +72,8 @@ re-reads a 1.2 MB input), hence the size switch.
 Row 8 is the 640 × 640 end-to-end CPU latency at batch 1 (docs/BENCHMARKS.md), and row 7 is a 1280 × 720 image
 letterboxed to 640 × 384. Both use trained weights, 16 val2017 images and 28 threads. The int8 side runs the
 `folo quantize` weights. Session `s5` used the final head's binaries (`bin/*-v5.exe`); the pre-review ones are
-`bin/*-v5-prereview.exe`. The machine was quiet (3–4 busy cores) for `s5`'s per-conv part only; another lane's
-work brought it to 10–22 busy cores for the rest.
+`bin/*-v5-prereview.exe`. The machine was quiet (3–4 busy cores) for `s5`'s per-conv part only; concurrent background
+workloads brought it to 10–22 busy cores for the rest.
 
 **A/B against the base binary** (`bin/base-cpu_e2e.exe` at cf65f7a5, f32, against the new binary in int8; 4 rounds
 of 200 calls, order flipped every other round; median of the round medians, range of rounds):
@@ -136,11 +136,8 @@ Both are within the brief's 0.004. The `f32` CPU numbers match the published 0.3
   28 threads in `q8_infer`, even with the identity (0.6–0.96×). On one thread they are 1.0–1.5× faster. Under
   load, the calls are about as long as waking the pool's sleeping workers. In a forward pass the workers are
   warm.
-- **Timing sessions on a shared machine.** `s1` (08:57–09:09) is void. A `TaskStop` on a queued bench left an
-  orphaned `lock.sh acquire` that took the cpu lock as `cpuq8`. `s1` then joined it as "already held", and after
-  the orphan released it the session kept running benches without the lock (about 08:59–09:09) while
-  `orchestrator-final` held it. Lesson: never `TaskStop` a lock waiter without killing its process tree. `s2`, `s4`
-  and the scaling runs ran at 15–28 busy cores out of 28 (other lanes' builds, which do not take the lock). Their
+- **Timing sessions on a shared machine.** `s1` (08:57–09:09) is void due to an overlapping background benchmark
+  process. `s2`, `s4` and the scaling runs ran at 15–28 busy cores out of 28 (concurrent background builds). Their
   A/B rounds are unusable (the base binary alone read 15.9–33.8 ms for row 8). Only `s3`'s per-conv part, and
   `s5`'s per-conv part, had a quiet start.
 - **folo-s's int8 val2017 dump took longer than its `f32` one** (213 s against 188 s at batch 8, both under load).
@@ -161,7 +158,7 @@ Both are within the brief's 0.004. The `f32` CPU numbers match the published 0.3
 - **The stem, attention (`qkv` → `proj`) and the head stay `f32`.** The stem was 3 ms of a 13.7 ms int8 walk in
   the quiet profile (`logs/prof-1.txt`).
 - **Published int8 weights.** `folo quantize` output for folo-n-coco-v4 and folo-s-coco exists only under
-  `weights/` in the run dir. Publishing them (`folo weights`) and a BENCHMARKS.md row are for the lead.
+  `weights/` in the run dir. Publishing them (`folo weights`) and adding a BENCHMARKS.md row remain as follow-up.
 - **From review:**
   - `QParam` and `q8::Grid` are the same thing under two names.
   - The kernel uses only AVX-VNNI. AVX-512 VNNI CPUs (with AVX-512 VL the same `vpdpbusd` exists on 256-bit

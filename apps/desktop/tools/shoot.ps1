@@ -3,8 +3,8 @@
 # frame. It takes well under a second.
 # Usage: tools\shoot.ps1 -Scenario run-live -Out shots\r1\run-live.png [-Width 1280 -Height 800] [-Scale 1.5]
 #        [-Exe path] [-ExtraArgs "--server http://127.0.0.1:7878 --open run:run_9d9d"]
-# The PNG is Width*Scale x Height*Scale pixels. -Scale defaults to 1.5, the scale of the dev PC's display, at
-# which every design review has been shot. -Scenario none passes no --scenario: give -ExtraArgs a source then
+# The PNG is Width*Scale x Height*Scale pixels. -Scale defaults to 1.5 (150% DPI scaling).
+# -Scenario none passes no --scenario: give -ExtraArgs a source then
 # (`--server URL` or `--mock`), or the app looks for, and may start, a local folo serve as a normal launch does.
 param(
     [Parameter(Mandatory = $true)][string]$Scenario,

@@ -266,9 +266,9 @@ describe('URL filter/sort sync, shared watched.source, and Models/Datasets list 
     const { target: tTrain } = openRoute('/models', () => <Models />, { api: 'train-split' as Scenario });
     await waitTable(tTrain, 'table.models', () => !!groups(tTrain)[0]?.textContent?.includes('split of'), 'train-split groups'); expect(groups(tTrain).map((th) => th.firstElementChild?.textContent)).toContain('Training split of fasteners-mini');
 
-    const emptyApi = new MockApi('empty', 0), sys = emptyApi.system.bind(emptyApi); emptyApi.system = async () => ({ ...(await sys()), data_dir: 'D:/folo-data' });
-    const { target: tEmp } = openRoute('/models', () => <Models />, { api: emptyApi }), state = await waitTable(tEmp, 'table.models', (t) => !!q('tr.state', t)?.textContent?.includes('D:/folo-data'), 'empty state');
-    expect([q('tr.state', state)!.textContent?.includes('To import a .folo file, copy it into D:/folo-data/models on the server'), q('header', tEmp)?.textContent?.includes('To import a .folo file')]).toEqual([true, false]);
+    const emptyApi = new MockApi('empty', 0), sys = emptyApi.system.bind(emptyApi); emptyApi.system = async () => ({ ...(await sys()), data_dir: '/var/lib/folo' });
+    const { target: tEmp } = openRoute('/models', () => <Models />, { api: emptyApi }), state = await waitTable(tEmp, 'table.models', (t) => !!q('tr.state', t)?.textContent?.includes('/var/lib/folo'), 'empty state');
+    expect([q('tr.state', state)!.textContent?.includes('To import a .folo file, copy it into /var/lib/folo/models on the server'), q('header', tEmp)?.textContent?.includes('To import a .folo file')]).toEqual([true, false]);
 
     const sameApi = new MockApi('normal', 0), [models, runs] = [sameApi.models.bind(sameApi), sameApi.runs.bind(sameApi)], best = (await models()).find((m) => m.id === 'm_fast_n')!;
     sameApi.models = async () => [...(await models()), { ...best, id: 'm_fast_n-last', name: 'fasteners-n-last' }];

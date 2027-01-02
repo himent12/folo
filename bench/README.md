@@ -121,8 +121,6 @@ it does; the notebooks above say how they were used. `fusion/` reads the dump th
 - **No pinned Python environment.** There is no requirements file; each folder's README lists the packages its
   scripts import. The scripts that drive Ultralytics confine its settings, downloads and runs to a `--work-dir` and
   turn off its auto-install and telemetry.
-- **`D:/` paths are the maintainers' machine** (AGENTS.md, On the maintainers' machine). Where a usage line or a
-  default has one, pass your own path; where a shell script hard-codes one, the folder's README says so.
 - **Tests:** `baselines/`, `distill/`, `finetune/`, `fusion/`, `lut/`, `parity/` and `rf100vl/` have `test_*.py` files, run with
   `python -m unittest discover -s bench/<folder> -p "test_*.py"`. The [Linux engine job](../docs/CI.md#rust-workspace)
   runs the tests of `baselines/`, including verification of the published timing records, of `rf100vl/` and of `fusion/`.

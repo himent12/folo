@@ -1,5 +1,6 @@
 """Compare folo-s and folo-n localization on the same objects (CPU only, existing dumps)."""
 
+import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -12,8 +13,9 @@ import coco  # noqa: E402
 from dump import Dump  # noqa: E402
 from post import iou_matrix, postprocess  # noqa: E402
 
-GT = "D:/folo-data/coco/annotations/instances_val2017.json"
-DN, DS = "D:/folo-data/runs-hill3/fusion/dumps/land-val", "D:/folo-data/runs-hill3/fusion/dumps/s-val"
+DN = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FOLO_N_DUMP", "runs-bench/dumps/folo-n-val")
+DS = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("FOLO_S_DUMP", "runs-bench/dumps/folo-s-val")
+GT = sys.argv[3] if len(sys.argv) > 3 else os.environ.get("FOLO_COCO_VAL_GT", "datasets/coco/annotations/instances_val2017.json")
 CFG, _g = {"conf": 0.001, "iou": 0.7, "max_det": 300}, None
 
 

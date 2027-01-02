@@ -12,7 +12,7 @@ where a number differs from a lane's own. The results are folded into docs/BENCH
   this ran: #206 (lane trainer2: per-epoch checkpoint writes on a writer thread) and #207 (its notebook), together
   e4fa2b43. Row 10, the one row #206 can move, was measured on e4fa2b43 too (`head`): it ties a37f7f23. The other
   trainer rows (start-up, first epoch, `folo val`) are a37f7f23's; #206 changes neither the first step nor `val`.
-- **Baseline** (`base`): 647b981f, built from a private worktree (`D:/folo-wt/hill2-foldin-base`) with two changes to
+- **Baseline** (`base`): 647b981f, built from a clean checkout with two changes to
   the `gpu` bench file only (`crates/folo-vision/benches/gpu.rs`), none to library code:
   - the merged bench's latency warm-up (#203: at least 25 calls *and* a second of back-to-back calls before a
     synchronised latency row). 647b981f's bench warmed up for 25 calls (about 40 ms) after the idle second before
@@ -20,18 +20,17 @@ where a number differs from a lane's own. The results are folded into docs/BENCH
     Pool PR 2). With the patch both builds' batch-1 rows are steady state;
   - a count of the pool buffers created per training step (`PoolStats::misses` over the 10 measured steps), which
     the merged bench prints.
-- Machine: as docs/BENCHMARKS.md, Machine (RTX 4080 SUPER, driver 621.01, i7-14700KF). The PC had rebooted at
-  06:34. Lane trainer2 was still working (CPU builds, one GPU hold), CI ran `cargo test --workspace` twice on the
-  local runners, and a game was open for part of the morning: every run records the load it saw, and the
-  sections that were loaded were run again later.
+- Machine: as docs/BENCHMARKS.md, Machine (RTX 4080 SUPER, driver 621.01, i7-14700KF). Concurrent background
+  workloads (CPU builds, local `cargo test --workspace` runs, and desktop GPU workloads) ran during parts of the
+  session: every run records the load it saw, and the sections that were loaded were run again later.
 
 ## Method
 
 - **Builds.** `cargo build --release -p folo-cli`, `cargo bench --no-run -p folo-vision --bench gpu --bench cpu_e2e
   --bench train_step` (and `--bench gpu_latency` for `new`) and `cargo bench --no-run -p folo-data --bench pipeline`,
-  `CARGO_TARGET_DIR=D:/folo-build/hill2-foldin` (`new`) and `D:/folo-build/hill2-foldin-base` (`base`); the
-  binaries copied to `D:/folo-data/runs-hill2/foldin/bin/{base,new}-<bench>.exe` (and `head-folo.exe`,
-  `pr186-folo.exe`, see below). Every path below is relative to `D:/folo-data/runs-hill2/foldin/`.
+  built into separate target directories for `new` and `base`; the
+  binaries were copied to `<runs-dir>/hill2/foldin/bin/{base,new}-<bench>.exe` (and `head-folo.exe`,
+  `pr186-folo.exe`, see below). Every path below is relative to `<runs-dir>/hill2/foldin/`.
 - **GPU sections**: `bin/ab.py <dir> <rounds> --env ... -- base=<exe>|--bench new=<exe>|--bench` (written for this
   notebook): alternates the binaries run by run, the order flipped every other round, at High priority. Before each
   run it waits (at most 5 min) until no other process uses more than 5% of a GPU engine (the Windows "GPU Engine"
@@ -40,10 +39,9 @@ where a number differs from a lane's own. The results are folded into docs/BENCH
   of every run's log (`<dir>/<label>-r<round>.txt`) is that `# load:` record. The trainer rows use the lanes'
   scripts: `bench/trainer/ab.py` (records the other processes' cores per run), `startup.py`, `warm_start.sh`
   (records the CPU load before each run), `cold_start.sh` (records none) and `bin/cold_start_extra.sh`
-  (`cold_start.sh` passing `$EXTRA` to `folo train`). All under `bash D:/folo-build/hill/lock.sh acquire gpu foldin`,
-  never longer than 30 minutes.
-- **CPU sections**: `tools/bench-ab.ps1` (High priority, 28 threads, `busy` = the other processes' cores), under
-  the `cpu` lock.
+  (`cold_start.sh` passing `$EXTRA` to `folo train`). GPU runs were serialized in windows of at most 30 minutes.
+- **CPU sections**: `tools/bench-ab.ps1` (High priority, 28 threads, `busy` = the other processes' cores), serialized
+  on the host.
 - **Summaries**: `bin/summ.py <dir>[,<dir>...] base new` (every row of the `gpu` bench; several folders pool their
   rounds) and `bin/summ_cpu.py <log>`. A cell is the median of the runs' medians and the min–max over the runs;
   img/s at batch 16 end to end and for the training step is 16 / median call (the range from the slowest and the
@@ -110,9 +108,9 @@ median is 4% slower with the spin, with overlapping ranges (one spin-0 round at 
 ## GPU training step (row 9) and the pool
 
 `FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_SECTIONS=train`, batch 16 at 640, 3 rounds each: SGD (`train/`, 07:51–07:54;
-0–8% other GPU, 1.0–3.7 other cores), `FOLO_BENCH_CLIP=1` (`train-clip/`, 07:54–07:56; 0–7% other GPU but 16% from
-a game in `base` round 3, 1.1–10.7 cores) and `FOLO_BENCH_OPTIM=musgd` (`train-musgd/`, 07:56–07:58; 0–6% but 11%
-from the game in `base` round 2, 1.1–9.2 cores). img/s at the median step:
+0–8% other GPU, 1.0–3.7 other cores), `FOLO_BENCH_CLIP=1` (`train-clip/`, 07:54–07:56; 0–7% other GPU plus a 16%
+concurrent desktop GPU workload in `base` round 3, 1.1–10.7 cores) and `FOLO_BENCH_OPTIM=musgd` (`train-musgd/`,
+07:56–07:58; 0–6% plus an 11% concurrent desktop GPU workload in `base` round 2, 1.1–9.2 cores). img/s at the median step:
 
 | row | folo-n 647b981f | folo-n `main` | folo-s 647b981f | folo-s `main` |
 |---|---|---|---|---|
@@ -139,11 +137,11 @@ from the game in `base` round 2, 1.1–9.2 cores). img/s at the median step:
   buffers per AMP step on both builds here, where an AMP step in a process of its own churned 46 per step on
   647b981f's pool (docs/notes/hill/r2-gpu-dispatch.md, Pool PR 1).
 - The clipped folo-s AMP and the MuSGD rows of 647b981f have slow rounds (143, 72, 128, 237 img/s) that coincide
-  with the game's load in `train-clip/base-r3` and `train-musgd/base-r2`; the medians are of the other rounds' level.
+  with the concurrent desktop GPU load in `train-clip/base-r3` and `train-musgd/base-r2`; the medians are of the other rounds' level.
 
 ## The trainer (row 10)
 
-`bench/trainer/ab.py train ... -- --data D:/folo-bench/data --model folo-n --epochs 2 --batch 16 --imgsz 640 --workers
+`bench/trainer/ab.py train ... -- --data <bench-dir>/data --model folo-n --epochs 2 --batch 16 --imgsz 640 --workers
 8 --close-mosaic 0 --device gpu:0 [--amp]`, `FOLO_CACHE_DIR=cache`, 5 rounds, three binaries alternated: 647b981f,
 `main` a37f7f23 and e4fa2b43 (`head`, with #206) (`row10-f32-d/`, `row10-amp-d/`, 08:58–09:00; 1.1–3.9 other cores):
 
@@ -161,8 +159,8 @@ from the game in `base` round 2, 1.1–9.2 cores). img/s at the median step:
 ## Start-up, first epoch, `folo val`, loader (the rows this climb added)
 
 **`folo train` on COCO, process start to the first optimizer step** (`bench/trainer/startup.py --until-step 4 -- --data
-D:/folo-data/coco --model folo-n --epochs 1 --batch 16 --imgsz 640 --device gpu:0`; 3 rounds; the script records no
-load; GPU lock held):
+<coco-dir> --model folo-n --epochs 1 --batch 16 --imgsz 640 --device gpu:0`; 3 rounds; the script records no
+load; serialized GPU window):
 
 | | 647b981f | `main` | log |
 |---|---|---|---|
@@ -193,8 +191,8 @@ with either optimizer, so it is the compilation of more kernel variants, not MuS
 for this AdamW AMP epoch (218 with MuSGD); 647b981f has no counter. Earlier, noisier runs of the same
 (`cold-f32/`, `cold-amp/`) read 18.5 → 24.3 s (f32) and 24.7 → 25.5 s (AMP) with overlapping ranges.
 
-**`folo val` on COCO val2017** (`bench/trainer/ab.py val -- --model D:/folo-weights/folo-n-coco.folo --data
-D:/folo-data/coco --device gpu:0`, 3 rounds, `val/`, 4.2–9.3 other cores):
+**`folo val` on COCO val2017** (`bench/trainer/ab.py val -- --model <weights-dir>/folo-n-coco.folo --data
+<coco-dir> --device gpu:0`, 3 rounds, `val/`, 4.2–9.3 other cores):
 
 | | 647b981f | `main` |
 |---|---|---|
@@ -206,8 +204,8 @@ Not identical: mAP50-95 −1.2·10⁻⁷, mAP50 +2·10⁻⁸. `folo` built at d3
 `main`'s digits exactly (`val-186/`, binary `bin/pr186-folo.exe`): split-K sums a conv's `K` in chunks, a different
 f32 rounding order. Identical to 5 digits, as lane gpu-gemm reported; lane trainer2 saw the same digits.
 
-**`--cache ram` on 1080p JPEGs** (`pipeline --bench --data D:/folo-data/runs-hill2/trainer/synth1080/data.yaml
---workers 16 --rounds 2 --no-stages --no-val [--cache ram]`, 3 rounds, `cacheram/`, CPU lock, 3.2–12.6 other cores):
+**`--cache ram` on 1080p JPEGs** (`pipeline --bench --data <runs-dir>/hill2/trainer/synth1080/data.yaml
+--workers 16 --rounds 2 --no-stages --no-val [--cache ram]`, 3 rounds, `cacheram/`, serialized CPU run, 3.2–12.6 other cores):
 647b981f 174 samples/s (156–193), `main` 185 (160–187), `main --cache ram` **1206** (1185–1337): 6.5x once filled.
 
 ## CPU (rows 7, 8)
@@ -280,7 +278,7 @@ Nothing else measured here is slower than 647b981f.
 
 ## Logs
 
-Every cell's log, under `D:/folo-data/runs-hill2/foldin/`:
+Every cell's log, under `<runs-dir>/hill2/foldin/`:
 
 | cells | logs |
 |---|---|

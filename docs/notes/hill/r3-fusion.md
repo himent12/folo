@@ -1,6 +1,6 @@
 # Hill-climb 3: DFL evidence fusion, the post-processing ladder, landing folo-n v2 (lab notebook)
 
-Lane `fusion` of hill-climb 3 (2026-11-13). Brief: `D:/folo-build/hill3/briefs/fusion.md`. Two goals: take the
+Lane `fusion` of hill-climb 3 (2026-11-13). Two goals: take the
 accuracy the existing weights leave on the table at inference (the post-processing ladder, with a new idea, DFL
 evidence fusion, at its top), and finish the schedule of the published `folo-n-coco-v2` weights.
 
@@ -21,7 +21,7 @@ IoU 0.7, max_det 300, multi-label, hard NMS). B* = `--fusion dfl --iou 0.65 --ma
 "B* − voting" is what the DFL weights add over the known baseline, and "B* − NMS-only" (v1 +0.0033, v2 +0.0025,
 folo-s +0.0025, landed +0.0031, every interval above 0) is what fusion as a whole adds on top of the NMS change.
 P(diff ≤ 0) over the resamples is 0.000 for every difference except B* − voting on folo-s (0.009) and NMS-only on folo-s (0.454: no effect). Logs
-`D:/folo-data/runs-hill3/fusion/logs/boot2-<model>.log`.
+`<runs-dir>/hill3/fusion/logs/boot2-<model>.log`.
 
 **Answer to the lane's question.** On val2017, DFL evidence fusion gives **+0.0025 to +0.0043 AP over hard NMS** (B* against B0: folo-n v1 +0.0043,
 v2 +0.0034, landed +0.0038, folo-s +0.0025), of which +0.0025 to +0.0033 comes from the fusion itself (B* against
@@ -32,7 +32,7 @@ the incumbent's weights would gain from some of them too (YOLO11 has DFL; YOLO26
 apply to it). The standard-protocol rows stay the headline; B* is its own row, named as what it is. YOLO11n through
 the same post-process was **not measured**.
 
-**Landed folo-n** (Part 0): `D:/folo-data/runs-hill3/fusion/land-n-v2/weights/best.folo` (f16 export
+**Landed folo-n** (Part 0): `<runs-dir>/hill3/fusion/land-n-v2/weights/best.folo` (f16 export
 `best-f16.folo` beside it), COCO val2017 AP **0.340** / AP50 **0.487** (v2: 0.317 / 0.458). Not published.
 
 ## Part 0: landing folo-n-coco-v2
@@ -41,15 +41,15 @@ the same post-process was **not measured**.
 an ending: release `folo` of `origin/main` e5a6ccf0, from the v2 EMA weights (`--weights`, not `--resume`: 417 of 417
 tensors transferred, the EMA starts fresh from them):
 
-    folo train --weights folo-n-coco-v2 --data D:/folo-data/coco --project D:/folo-data/runs-hill3/fusion \
+    folo train --weights folo-n-coco-v2 --data <coco-dir> --project <runs-dir>/hill3/fusion \
       --name land-n-v2 --epochs 16 --batch 16 --imgsz 640 --device gpu:0 --workers 16 --optimizer sgd \
       --lr0 0.005 --lrf 0.01 --amp --warmup-epochs 0 --set warmup_bias_lr=0 --set momentum=0.9 \
       --close-mosaic 8 --seed 0 --patience 1000
 
 Resolved (`config.json`): SGD, lr0 0.005 linear to 0.005 · 0.01, momentum 0.9 (the original run's resolved SGD
 momentum; `--optimizer sgd` alone would have given 0.937), weight decay 0.0005, no warmup, warmup_bias_lr 0, AMP,
-batch 16, mosaic off for the last 8 epochs, seed 0. 16 epochs in 1.58 h (3.9–8.9 min per epoch with other lanes on
-the machine). The training marker was kept for the whole run and removed at the end.
+batch 16, mosaic off for the last 8 epochs, seed 0. 16 epochs in 1.58 h (3.9–8.9 min per epoch under concurrent
+workloads). The training marker was kept for the whole run and removed at the end.
 
 Internal validation (the trainer's evaluator, val2017, EMA):
 
@@ -84,7 +84,7 @@ The curve still rises at epoch 16 (+0.0004 in the last epoch): a longer landing 
 | landed, f32 | **0.340** | **0.487** | 0.367 | 0.163 | 0.368 | 0.494 | 0.301 | 0.507 | 0.565 | 0.331 | 0.618 | 0.762 |
 | landed, f16 export | 0.339 | 0.487 | 0.367 | 0.163 | 0.367 | 0.494 | 0.301 | 0.507 | 0.565 | 0.332 | 0.618 | 0.762 |
 
-Files in `D:/folo-data/runs-hill3/fusion/land-n-v2/weights/`: `best.folo` (fused f32), `best-f16.folo` (5.3 MB,
+Files in `<runs-dir>/hill3/fusion/land-n-v2/weights/`: `best.folo` (fused f32), `best-f16.folo` (5.3 MB,
 `folo export --format folo-f16`), `best-weights.folo` (unfused EMA f32, 10.6 MB, for fine-tuning or publishing),
 `last.folo`. No release was created.
 
@@ -92,7 +92,7 @@ Files in `D:/folo-data/runs-hill3/fusion/land-n-v2/weights/`: `best.folo` (fused
 
 **Dump tool**: `crates/folo-vision/examples/candidate_dump.rs` (an example of folo-vision, not part of the CLI):
 
-    cargo run --release -p folo-vision --example candidate_dump -- --model <.folo> --data D:/folo-data/coco \
+    cargo run --release -p folo-vision --example candidate_dump -- --model <.folo> --data <coco-dir> \
       --split val|train [--list <file names>] --out <dir> [--device gpu:0] [--batch 32]
 
 It runs validation's preprocessing (the loader's letterbox, u8 upload on a GPU, `/255` on the device), the
@@ -117,15 +117,15 @@ detection by detection:
 
 The record-based AP the bootstrap uses equals pycocotools' to 1e-16.
 
-**train-dev**: `make_traindev.py D:/folo-data/coco <out> --n 5000 --seed 0`: 5000 train2017 images (36,058
-annotations), list and COCO json in `D:/folo-data/runs-hill3/fusion/lists/`. Every choice below was made on it. All
+**train-dev**: `make_traindev.py <coco-dir> <out> --n 5000 --seed 0`: 5000 train2017 images (36,058
+annotations), list and COCO json in `<runs-dir>/hill3/fusion/lists/`. Every choice below was made on it. All
 three models trained on these images, so train-dev AP is higher than val AP (v1 0.347 against 0.314); the ranking of
 configurations is what carries over, and it did (val numbers below).
 
 ## Part 2: the ladder (train-dev, v1 / v2 / folo-s)
 
 Each rung alone against B0. AP is COCO AP@[.5:.95]; full stats (AP50, AP_S/M/L, AR100) per row in
-`D:/folo-data/runs-hill3/fusion/logs/td-<model>-<rung>.log`.
+`<runs-dir>/hill3/fusion/logs/td-<model>-<rung>.log`.
 
 #### Rung 1: NMS IoU and max_det
 
@@ -276,7 +276,7 @@ weights (a 0) at τ 0.55 lose 0.025 AP (the cluster pulls boxes into their neigh
   an anchor at or outside the edge, whose estimate is right and sharp. `censor_stats.py`, log
   `logs/censor-v1-val.log`.
 - **Lattice pooling** (`Π p_i^{w_i}`, `Σ w_i = 1`, on the kept anchor's bin lattice): loses to plain voting and to
-  B0 (v1 0.3458, v2 0.3374, s 0.4953 against B0 0.3467 / 0.3391 / 0.5086), worst on folo-s. As the lead expected:
+  B0 (v1 0.3458, v2 0.3374, s 0.4953 against B0 0.3467 / 0.3391 / 0.5086), worst on folo-s. As expected:
   a power ≠ 1 distorts DFL's interpolated sub-bin position, and members of other levels sit on lattices that are
   offset, not just 2× split (below, Design errors).
 - **Cluster τ** around 0.75: 0.7 −0.0005, 0.8 −0.0004, 0.85 −0.0010 (v1); same shape on v2 and s.
@@ -319,7 +319,7 @@ duplicates suppressed wrongly, more detections kept); fusion moves AP75 and the 
 the same AP as the Python post-process (v1 0.3181, folo-s 0.4186, landed 0.3434; `--fusion vote` on v1 0.3171),
 detection by detection: same number of detections (v1 1,447,744; folo-s 814,656; landed 1,443,104), no image with a
 different (class, score) list, boxes within 0.0036 / 0.0051 / 0.0043 px (Rust computes the side moments in f32,
-Python in f64; voting matches to the bit). Script `D:/folo-data/runs-hill3/fusion/bin/repro-fusion.sh`, log
+Python in f64; voting matches to the bit). Script `<runs-dir>/hill3/fusion/bin/repro-fusion.sh`, log
 `logs/repro-fusion.log`.
 
 ### The operating point (conf 0.25, single-label, val2017)
@@ -358,7 +358,7 @@ Fusion alone keeps the detection count (scores and the kept set are NMS's) and m
 mean IoU of true positives is higher on all four weights (+0.0003 to +0.0008). The NMS IoU 0.65 of B* drops 1.3–2.9%
 of the detections (duplicates), which raises P50 by 0.010–0.018 at a recall cost of at most 0.0011.
 
-### The lead's three guesses
+### Three initial hypotheses
 
 - **Excess variance helps**: held, but small: +0.0002–0.0004 AP over plain inverse variance on train-dev, the same
   sign on all three models (kept in B*).
@@ -423,11 +423,11 @@ images committed as a fixture (`crates/folo-vision/tests/fixtures/fusion/dfl.jso
 | model / split | B0 | `--fusion vote` | `--fusion dfl` | B* flags | IoU 0.65 + max_det 1000 only |
 |---|---|---|---|---|---|
 | Shapes gate folo-n (`runs-hill/verify/gate-amp`), val, mAP50 / mAP50-95 | 0.9785 / 0.8954 | 0.9785 / 0.9026 | 0.9785 / 0.9015 | 0.9788 / 0.9010 | 0.9788 / 0.8945 |
-| BCCD folo-n fine-tune (from folo-n-coco, 640 px, batch 16, 100 epochs, seed 0, this PC), test | 0.9008 / 0.6088 | 0.9007 / 0.6137 | 0.9007 / 0.6148 | 0.9010 / 0.6145 | 0.9010 / 0.6087 |
+| BCCD folo-n fine-tune (from folo-n-coco, 640 px, batch 16, 100 epochs, seed 0, reference workstation), test | 0.9008 / 0.6088 | 0.9007 / 0.6137 | 0.9007 / 0.6148 | 0.9010 / 0.6145 | 0.9010 / 0.6087 |
 
 No regression: fusion adds 0.006 (Shapes) and 0.005 (BCCD) mAP50-95 and leaves mAP50 as it is. On Shapes plain
 voting is slightly ahead of DFL fusion (one model, 200 images; not a measured difference). Script
-`bin/noregress.sh`, logs `logs/noreg-*.json`; the BCCD weights are `D:/folo-data/runs-hill3/fusion/bccd-n-s0/`.
+`bin/noregress.sh`, logs `logs/noreg-*.json`; the BCCD weights are in `<runs-dir>/hill3/fusion/bccd-n-s0/`.
 
 **Timing** (A/B, three rounds alternated, median and min–max; `folo predict` on 200 val2017 images, mean per image
 after the first; `folo val` on val2017; `base` = main e5a6ccf0, `off` = vision/box-fusion without flags):
@@ -455,7 +455,7 @@ is +2–4 s on 5000 images; B*'s max_det 1000 adds detections for the evaluator 
 (moments only at the candidates, inside the detect kernel's record) is a leftover; at well under a millisecond per
 image it was not worth widening the kernel record this round.
 
-## The counsel's flag: the trainer's evaluator scored unclipped boxes
+## Design review finding: the trainer's evaluator scored unclipped boxes
 
 Right: `val.rs` fed the evaluator network-space boxes that can protrude past the letterbox's image area, while the
 COCO path clips to the original image. Fixed in PR #253 (vision/val-clip): the evaluator now scores boxes clipped to

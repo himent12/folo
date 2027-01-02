@@ -35,7 +35,7 @@ doc = false
 [features]
 # Counts allocations for `--bench-frames` (folo-ui's frame bench); off in every shipped build.
 bench-alloc = []
-# On Windows, the Linux / macOS backend for a check on the dev machine: build with `--features winit,portable-text`
+# On Windows, the Linux / macOS backend can be checked locally: build with `--features winit,portable-text`
 # and run with FOLO_UI_PLATFORM=winit (folo-ui's features; always on elsewhere).
 winit = ["folo-ui/winit"]
 portable-text = ["folo-ui/portable-text"]
@@ -100,8 +100,8 @@ folo-desktop = { opt-level = 1 }
 folo-ui = { opt-level = 1 }
 
 # `release` keeps cargo's defaults (no LTO, 16 codegen units) for development (`cargo run --release`). The shipped
-# binary is `dist` (.github/workflows/release.yml: `cargo build --profile dist`, output in `target/dist/`). On the dev
-# PC (i7-14700KF, 32 GB), from an empty target dir: `release` about 1 min 33 s (after the library split, before the
+# binary is `dist` (.github/workflows/release.yml: `cargo build --profile dist`, output in `target/dist/`). On the
+# reference hardware (i7-14700KF, 32 GB), from an empty target dir: `release` about 1 min 33 s (after the library split, before the
 # engine changes), a 36.4 MB exe; `dist` 3 min 39 s, 33.3 MB (before both, which shorten it too). rust-lld or link.exe
 # makes no difference to either (README, Build speed).
 [profile.dist]

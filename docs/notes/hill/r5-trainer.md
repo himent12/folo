@@ -2,14 +2,13 @@
 
 Goal: training images per second on full COCO, folo-n at 640 with AMP, from the host side of the training loop: the
 data loader (decode once per epoch) and the optimizer window (no host wait for the overflow check). Baseline `main`
-cf65f7a5, built in a detached worktree (`D:/folo-wt/hill5-trainer-base`, binary
-`D:/folo-data/runs-hill5/trainer/bin/folo-base.exe`). Logs in `D:/folo-data/runs-hill5/trainer/logs/`, scripts in
+cf65f7a5 (binary `<runs-dir>/hill5/trainer/bin/folo-base.exe`). Logs in `<runs-dir>/hill5/trainer/logs/`, scripts in
 `.../scripts/`.
 
 **Status on `main`: nothing of this lane is merged.** Item 2's PR, #298 (branch `train/sync-free-window`), was
 **closed, not merged**. It measured +13 % img/s on the GPU-bound mini320 set and +5.7 % in the one GPU-bound
 full-COCO pair, but about nothing on full COCO with mosaic, which is loader-bound on this machine; and a fourth
-review round (GPT-6.2 Sol on 5e6714a5, after the three below) still found two blocking error-path bugs (see
+code review round (on 5e6714a5, after the three below) still found two blocking error-path bugs (see
 Design). The branch stays on origin for reference. Items 1 and 3 got no PR: `train/mosaic-window` and
 `train/amp-step-r5` (the rebase) are branches on origin (5644cff3 and cf4c7f63), with no PR; the original
 `train/amp-step` (0b74e5f7) is on origin. The code, tests and docs this notebook describes exist only on those
@@ -17,11 +16,11 @@ branches.
 
 ## Method
 
-- **Machine.** i7-14700KF (28 threads), RTX 4080 SUPER (Vulkan), shared with the other hill-climb lanes: GPU arms
-  run inside one `lock.sh acquire gpu trainer` hold, alternated, at least 3 rounds; CPU-only loader timings inside
-  the `cpu` lock. "Load" is what typeperf saw beside each arm: total CPU %, the cores Defender used, the cores
-  `folo` used. Builds and tests of other lanes ran beside most of these numbers; the load is stated per run.
-- **COCO arms.** `scripts/coco-arms.sh <tag> <secs> <arm>...`: `folo train --data D:/folo-data/coco --model folo-n
+- **Machine.** i7-14700KF (28 threads), RTX 4080 SUPER (Vulkan), shared with concurrent workloads: GPU arms ran
+  alternated in serialized GPU windows, at least 3 rounds; CPU-only loader timings were serialized on the CPU.
+  "Load" is what typeperf saw beside each arm: total CPU %, the cores Defender used, the cores `folo` used.
+  Background builds and tests ran beside most of these numbers; the load is stated per run.
+- **COCO arms.** `scripts/coco-arms.sh <tag> <secs> <arm>...`: `folo train --data <coco-dir> --model folo-n
   --imgsz 640 --batch 16 --amp --seed 0` killed by PID after `<secs>`, with nvidia-smi and typeperf beside it.
   `scripts/ana.py <dir> [skip]` reads each arm's `metrics.jsonl` step events (per-step wall `t_k = 16 k /
   imgs_per_s_k` from consecutive events) and prints the mean img/s over steps > skip, the median non-window step,
@@ -89,7 +88,7 @@ prototype (it also drops the second submission of the window end): see the A/B.
 - **Fallbacks** that are not guarded kernels (tensor-op paths: a device without the multi-tensor kernels) ask
   `step_guard_allows(device)` (a readback) first. CPU training, AMP without clipping (`clip_grad_norm = 0`) and the
   f32 path are unchanged.
-- **Review fixes** (round 1, Sol 6.2 and Opus 5.5): a stop the settle raises (the 50th skip) restores the batch
+- **Review fixes** (round 1): a stop the settle raises (the 50th skip) restores the batch
   snapshot and returns before that batch's backward, as the synchronous path stopped before its forward; a loader
   error settles the pending step before it returns; SGD's `unstep` drops the momentum buffers a skipped first step
   allocated; the per-parameter fallback runs on the guarded thread (the guard is a thread-local, rayon workers do
@@ -110,13 +109,13 @@ prototype (it also drops the second submission of the window end): see the A/B.
   the step's own error; the MuSGD and EMA tensor-op fallbacks refuse tensors on more than one device under a guard
   (`optim::guard_allows`). Kept and documented (the branch's CORE.md): two device ordinals sharing one GPU context
   are told apart by ordinal in the fallbacks' check but not in the kernels' guard (the trainer uses one device).
-- **Round 4** (GPT-6.2 Sol on 5e6714a5, the lead's final review; not fixed, the PR was closed after it): two
+- **Round 4** (final code review on 5e6714a5; not fixed, the PR was closed after it): two
   blocking error-path defects. An encoding error inside a guarded window returns before the overflow flag is
   settled, so there is no loss-scale backoff and no skip-streak count (`main` skips the step and keeps the 50-skip
   rule). Two GPU ordinals sharing one context can apply a partial optimizer update: the fused kernel skips on the
   context's guard while the per-parameter fallback updates. Two should-fixes: an overflow event emitted after a
-  failed checkpoint write, and tests that derive their expectation from the guard itself. The lead's note on
-  closing: a future attempt should keep the host-side flag read and only defer it, without a device guard.
+  failed checkpoint write, and tests that derive their expectation from the guard itself. Closing note:
+  a future attempt should keep the host-side flag read and only defer it, without a device guard.
 
 ### Tests (on the branch)
 
@@ -140,8 +139,8 @@ prototype (it also drops the second submission of the window end): see the A/B.
 ### A/B
 
 `folo-base.exe` (main cf65f7a5) against this branch, `scripts/coco-arms.sh`: 130 s arms of folo-n AMP at 640,
-batch 16, seed 0, alternated inside one GPU-lock hold each, steps 301-1250 of epoch 1. "cycle" is defined under
-Method. Other lanes' builds and tests ran beside every set; the load is per arm.
+batch 16, seed 0, alternated inside one serialized GPU window each, steps 301-1250 of epoch 1. "cycle" is defined under
+Method. Background builds and tests ran beside every set; the load is per arm.
 
 **GPU-bound: mini320 at 640, `--mosaic 0 --workers 12`.** The measure that resolves the change. Three sets:
 `sync-mini2` (the branch before the review fixes, `folo-sync.exe`, base first), `sync-mini3` (after the fixes,
@@ -185,7 +184,7 @@ change −1% / +16% / +13% (the first pair is a tie).
 Excluded arms: `mini3` n1 and n2 were the first two launches of a freshly built binary. The arms are killed by
 PID, so the run never writes its kernel list, and new pipelines compiled on demand: gaps of 6.5 s (n1) and 15-16 s
 (n2, three of them) with the GPU at 0%, `folo` at exactly one core and the machine at 12-20% CPU. Their cycle
-medians are unaffected and are shown. `mini4` n2 lost the loader to other lanes (folo 2.8 cores at 100% CPU, GPU
+medians are unaffected and are shown. `mini4` n2 lost the loader to concurrent background workloads (folo 2.8 cores at 100% CPU, GPU
 35%). `mini4` therefore began with a discarded warm-up arm of the new binary (w0: 527 img/s, cycle 116.6 ms, no
 gap over 300 ms). Logs: `logs/sync-mini2/`, `logs/sync-mini3/`, `logs/sync-mini4/`.
 
@@ -219,7 +218,7 @@ own epoch:
 
 | run | batches per arm | load | K = 0 img/s | K img/s | ratio per pair |
 |---|---|---|---|---|---|
-| `loader-ab1`, K = 512 | 600 | other lanes' builds | 658.9 / 631.0 / 650.5 | 978.5 / 1008.0 / 1047.6 | 1.49 / 1.60 / 1.61 |
+| `loader-ab1`, K = 512 | 600 | background builds | 658.9 / 631.0 / 650.5 | 978.5 / 1008.0 / 1047.6 | 1.49 / 1.60 / 1.61 |
 | `loader-ab2`, K = 512 (cold arms) | 2000 | heavy | 413.5 / 283.4 / 341.7 | 846.7 / 812.4 / 821.4 | 2.05 / 2.87 / 2.40 |
 | `loader-ab-k2048b` | 2000 | heavy, CPU 73-98% | 288.1 / 373.2 / 350.2 | 594.4 / 867.8 / 459.8 | 2.06 / 2.33 / 1.31 |
 | `loader-ab-k2048c` | 2000 | heavy | 248.5 / 358.5 / 400.9 | 652.4 / 494.3 / 655.8 | 2.63 / 1.38 / 1.64 |
@@ -235,7 +234,7 @@ HSV 1.1 ms, flips; about 8 ms of 16 ms per sample at K = 512) bounds the ratio o
 quietens (K = 0 at 248 → 417 → 584 img/s, ratio 2.58 → 1.56 → 1.39), median 1.56x. The window reaches 1.8x only when
 other processes take the cores K = 0 needs for its extra decodes. With (b) passing at K = 2048 but (a) failing, item
 1 stays opt-in on its branch and gets no PR. It remains useful as an opt-in for runs where the loader competes for
-the CPU (16 workers beside other work), which the lead may want to ship separately.
+the CPU (16 workers beside other work), which could be shipped separately.
 
 ## Item 3: `train/amp-step` rebased (branch `train/amp-step-r5`, not shipped)
 

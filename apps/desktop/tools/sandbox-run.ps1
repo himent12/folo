@@ -3,8 +3,8 @@
 # window checks that cannot run off screen (window-check.ps1 -Sandbox, chrome-check.ps1 -Sandbox,
 # interact-check.ps1 -Sandbox, the win_smoke example's FOLO_SMOKE_SANDBOX=1 checks).
 #
-#   tools\sandbox-run.ps1 -Command "& tools\window-check.ps1 -Sandbox -Exe D:\b\release\folo-desktop.exe"
-#   tools\sandbox-run.ps1 -Exe D:\b\release\examples\win_smoke.exe -ExeArgs "--dialog" -Env @{ FOLO_SMOKE_SANDBOX = "1" }
+#   tools\sandbox-run.ps1 -Command "& tools\window-check.ps1 -Sandbox -Exe target\release\folo-desktop.exe"
+#   tools\sandbox-run.ps1 -Exe target\release\examples\win_smoke.exe -ExeArgs "--dialog" -Env @{ FOLO_SMOKE_SANDBOX = "1" }
 #
 # How: CreateDesktopW makes a desktop in this window station (never SwitchDesktop'd to, and the handle
 # has no DESKTOP_SWITCHDESKTOP right), CreateProcessW starts the command with STARTUPINFO.lpDesktop

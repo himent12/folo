@@ -316,7 +316,7 @@ def section_train(weights_dir: Path, work_dir: Path, data_yaml: Path, epochs: in
 
 
 _CLI_ARGS = (
-    ("--weights-dir", {"type": Path, "default": Path(".")}), ("--work-dir", {"type": Path, "default": Path("D:/folo-bench")}),
+    ("--weights-dir", {"type": Path, "default": Path(".")}), ("--work-dir", {"type": Path, "default": Path("runs-bench/ultralytics")}),
     ("--out", {"type": Path, "default": Path("bench/baselines/results.json")}), ("--sections", {"default": ",".join(SECTIONS)}),
     ("--cpu-threads", {"default": "", "help": "comma list, default: logical cores, physical cores, 8"}),
     ("--n-train", {"type": int, "default": 512}), ("--n-val", {"type": int, "default": 64}), ("--epochs", {"type": int, "default": 2}),

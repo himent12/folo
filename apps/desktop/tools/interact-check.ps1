@@ -3,9 +3,9 @@
 # text field, focus (Tab, F6), wheel scrolling, a slider, a select, tooltips, the New run dialog, a
 # toast, the theme toggle and resizing behave. Prints PASS / FAIL per step; exit code 1 if one fails.
 #
-#   tools\interact-check.ps1 -Exe D:\b\release\folo-desktop.exe                       # off screen, never active
-#   tools\interact-check.ps1 -Exe D:\b\release\folo-desktop.exe -Sandbox              # on a private desktop
-#   tools\interact-check.ps1 -Exe D:\b\release\folo-desktop.exe -Sandbox -Clipboard   # and copy and paste
+#   tools\interact-check.ps1 -Exe target\release\folo-desktop.exe                       # off screen, never active
+#   tools\interact-check.ps1 -Exe target\release\folo-desktop.exe -Sandbox              # on a private desktop
+#   tools\interact-check.ps1 -Exe target\release\folo-desktop.exe -Sandbox -Clipboard   # and copy and paste
 #
 # Off screen (FOLO_UI_OFFSCREEN=1) the window is outside every display and never activated; nothing
 # touches the cursor, the keyboard or the clipboard of the person at the PC. -Sandbox runs the same on a

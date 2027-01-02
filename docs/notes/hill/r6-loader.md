@@ -1,12 +1,12 @@
 # Wave 6, lane `loader`: faster training samples with the same bytes
 
-Brief: `D:/folo-wave6/briefs/loader.md` (raise the default loader's throughput on COCO-like JPEG data with
-bit-identical batches; target 1.25x images/s of the loader alone at 8 workers on COCO train2017 with the default
-augmentation at 640 px, and a visible gain in a real `folo train`). Logs, binaries and scripts:
-`D:/folo-wave6/lanes/loader/` (`logs/`, `bin/`, `scripts/`, `profile-*.txt`); paths below are relative to it.
+Goal: raise the default loader's throughput on COCO-like JPEG data with bit-identical batches (target 1.25x images/s
+of the loader alone at 8 workers on COCO train2017 with the default augmentation at 640 px, and a visible gain in a
+real `folo train`). Logs, binaries and scripts: `<work-dir>/wave6/loader/` (`logs/`, `bin/`, `scripts/`,
+`profile-*.txt`); paths below are relative to it.
 
-Machine: 28 logical CPUs (8 P-cores with two threads each, 12 E-cores), one RTX GPU, Windows 11. All day the
-machine also ran two WSL2 VMs (about 27 GB), other lanes' builds and an 8-11 GB training process of another lane;
+Machine: 28 logical CPUs (8 P-cores with two threads each, 12 E-cores), one RTX GPU, Windows 11. During measurements
+the host also ran background VMs (about 27 GB), background builds, and a concurrent 8-11 GB training process;
 free commit memory was often 2-4 GB. "Load" below is the whole machine's CPU busy percentage (`% Processor Time`,
 2-3 one-second samples) just before and just after a run; the measured processes were not alone on the CPU.
 
@@ -26,7 +26,7 @@ replaces (below).
 
 ## Profile (before)
 
-`cargo run --release -p folo-data --example loader_profile -- D:/folo-data/coco 512` (new example): 512 mosaic
+`cargo run --release -p folo-data --example loader_profile -- <coco-dir> 512` (new example): 512 mosaic
 samples at 640 from COCO train2017 on one thread, each stage timed alone, allocations counted by a counting global
 allocator. `profile-main.txt`, `origin/main`'s code:
 
@@ -110,7 +110,7 @@ comparison (the A/B below is that):
 
 `scripts/ab2.ps1`: the pipeline bench (`benches/pipeline.rs`) built from `origin/main` (`bin/pipeline-base.exe`,
 with this branch's bench file for `--same-epoch` and `SCAN_CACHE`) and from the branch (`bin/pipeline-new.exe`),
-one process per arm, arms alternated, under the `cpu` lock. Each process opens COCO train2017 (118 287 images)
+one process per arm, arms alternated, serialized on the CPU. Each process opens COCO train2017 (118 287 images)
 through the scan cache, runs epoch 1's first 125 batches of 16 (2 000 images) as a discarded warm-up pass (so both
 arms read equally warm files), then 2 measured passes over the same 2 000 images. img/s below is the mean of the
 two passes (their median): the bench's own "median" column printed the faster pass when the count was even, a bug
@@ -151,7 +151,7 @@ falls by about a quarter at every worker count, with less spread than the wall r
 `folo train --model folo-n --amp --epochs 2 --batch 16 --imgsz 640 --workers 8 --close-mosaic 0` (mosaic on in both
 epochs) on `coco5k/` (COCO val2017's 5 000 JPEGs and labels as the training split; the brief's example was an
 8 000-image train2017 subset, but the val2017 files were already on disk as one folder), `bin/folo-base.exe`
-(`origin/main`) against `bin/folo-new.exe` (this branch), alternated, under the `gpu` lock. The rate is the last
+(`origin/main`) against `bin/folo-new.exe` (this branch), alternated, in a serialized GPU window. The rate is the last
 epoch-2 `imgs_per_s` of `metrics.jsonl` (the running mean of epoch 2). Two sets: A, `scripts/train_ab.sh train-w8 3
 8` (3 rounds, `logs/train-w8/summary.txt`), and B, `scripts/train_ab2.ps1` (5 rounds, `logs/train-w8-b/summary.csv`,
 which also records the process's CPU time over the 10 000 training images and the wall time of the whole run,

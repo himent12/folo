@@ -109,7 +109,7 @@ folo dataset stats /data/cats --json                 # the same stats object as 
 ## 4. Export and run inference
 ```
 → export { "model_id": "m_4c1a", "format": "folo-f16" }
-    ← { "path": "/home/me/.folo/exports/cats-s-best-f16.folo", "bytes": 18874368 }
+    ← { "path": "/home/user/.folo/exports/cats-s-best-f16.folo", "bytes": 18874368 }
 → predict { "model_id": "m_4c1a", "image_path": "/data/photos/garden.jpg", "conf": 0.25 }
     ← { image: { width, height }, boxes: [{ class, name, score, x1, y1, x2, y2 }], timing: { ..., total_ms }, device }
 → predict_batch { "model_id": "m_4c1a", "glob": "/data/photos/*.jpg" }

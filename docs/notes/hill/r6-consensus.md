@@ -4,7 +4,7 @@ Lane `consensus` of wave 6 (2026-11-21), CPU only. **Result: the gate written be
 and the rule ships as an opt-in, `--score consensus`, off by default.** On the published folo-n v5 it adds +0.0021 COCO
 AP (+0.0019 on top of the box fusion). On folo-s it adds +0.0012 (+0.0011), a smaller and weaker result: the rule's
 radius was read on these same weights, and folo-s loses on large objects. Scratch, scripts and evaluation files:
-`D:/folo-wave6/lanes/consensus/`.
+`<work-dir>/wave6/consensus/`.
 
 Terms: **AP** is COCO's mAP50-95 (AP_S, AP_M and AP_L are the same for small, medium and large objects). **B0** is the
 default post-process (conf 0.001, NMS IoU 0.7, 300 detections per image). **B\*** is the shipped box fusion
@@ -23,7 +23,7 @@ positive is more often one anchor alone.
 
 ## What was fixed in advance, and what was not
 
-`D:/folo-wave6/lanes/consensus/GATE.md` was written before any score was read. It fixes the two weights by sha256, the
+`GATE.md` was written before any score was read. It fixes the two weights by sha256, the
 two post-processes, the bootstrap, and these conditions:
 
 1. folo-n v5, B0 + consensus − B0: at least +0.0010, interval's lower end above 0.
@@ -32,7 +32,7 @@ two post-processes, the bootstrap, and these conditions:
 4. folo-s, B\* + consensus − B\*: at least 0 (point estimate).
 
 **The setting was not fresh for folo-s.** The research report that proposed the rule
-(`D:/folo-wave6/research/formula.md`, F3) measured it on folo-n v3 and on the **same published folo-s file** used here.
+(F3) measured it on folo-n v3 and on the **same published folo-s file** used here.
 There, the τ 0.70 fixed in advance gave folo-s +0.0007 [−0.0005, +0.0017], not significant; τ 0.75 gave +0.0012 and was
 "read on val". This lane's brief describes that measurement as on "older" weights, which holds for folo-n but not for
 folo-s. So conditions 3 and 4 re-measure a number that already informed the choice of τ, and the folo-s gain is
@@ -88,7 +88,7 @@ byte the ones the Rust = Python check above was run on, so the review's fixes di
 **Time.** In the code, off adds one comparison per image, before the rule's branch. The timing below is of the first
 version of that step, which also tested an `Option` once per kept detection; the review's fix removed that test, and the
 timing was not repeated. One timing, single-threaded, on real
-val2017 candidates of folo-n v5 (first 1,500 images, 24 alternated process runs of each binary in one `cpu` lock hold,
+val2017 candidates of folo-n v5 (first 1,500 images, 24 alternated process runs of each binary with serialized CPU runs,
 fastest of 40 passes per run; the job hit its time limit after 22 complete pairs; 22% busy when it started):
 
 | setting | main, ms per image: median (min–max) | off, this branch | paired ratio, median |
@@ -97,13 +97,13 @@ fastest of 40 passes per run; the job hit its time limit after 22 complete pairs
 | fusion's NMS | 0.0722 (0.0709–0.1177) | 0.0720 (0.0706–0.0939) | 1.006 |
 | predict | 0.0033 (0.0029–0.0047) | 0.0033 (0.0029–0.0048) | 1.010 |
 
-All three are ties within this PC's noise. Earlier attempts were noisier and are not evidence either way: the `post`
+All three are ties within host measurement noise. Earlier attempts were noisier and are not evidence either way: the `post`
 bench under 36–79% load read new/base 1.113, 1.070, 1.157 and 0.998 with overlapping ranges, and the same single-thread
 A/B with 5 passes per run at 26–94% load read 0.989, 0.980 and 1.040.
 
 ## What it costs with the setting on
 
-Real val2017 candidates, first 2,000 images, 5 alternated rounds, 8 threads, medians on a shared PC (20–26% busy). Added
+Real val2017 candidates, first 2,000 images, 5 alternated rounds, 8 threads, medians on a shared workstation (20–26% busy). Added
 milliseconds per image:
 
 | model, setting | median | mean | p99 |
@@ -122,8 +122,8 @@ milliseconds per image:
   at `predict`'s `conf` 0.25 than at 0.001. No gain is claimed at `predict`'s settings.
 - **The score scale.** A lonely box is divided by 3.16, so thresholds, best-F1 confidence, precision, recall and the
   confusion matrix mean something else with the option on.
-- **The real GPU was not run in this lane** (two other lanes were training on it). The rule runs on the host in the
+- **The real GPU was not run in this lane** (concurrent training runs were using it). The rule runs on the host in the
   step every NMS path ends in. On WARP, Windows' software adapter, the device-pairs test passes with the rule on.
   `gpu_lazy_head`'s fusion test, which also checks that the rule changes scores and nothing else, crashes on WARP on
-  `main` as well (segmentation fault, 2 of 2 runs on each side), so that test is left to CI's Windows runner.
+  `main` as well (segmentation fault, 2 of 2 runs on each side), so that test is left to the GPU CI runner.
 - **Not offered** by the server, Studio, ONNX export or the wasm build.

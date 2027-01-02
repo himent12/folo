@@ -4,7 +4,7 @@ Part of folo-ui ([README.md](README.md)). A record of three measurements (the GP
 loading and frame work, and the 2026-12-30 work on long live runs); `apps/desktop/tools/perf.ps1` measures a
 build again.
 
-Measured 2026-11-11 on our test machine for the pull request that replaces GPUI 0.2.2 with folo-ui. "folo-ui" is
+Measured 2026-11-11 on the reference hardware for the pull request that replaces GPUI 0.2.2 with folo-ui. "folo-ui" is
 `desktop/fw-finish` at its final head (the merged `desktop/framework` with the review fixes, plus the finish);
 "GPUI" is a reference build of the GPUI app, `folo-desktop-gpui.exe` (`origin/main` at
 `ee846c88` with the baseline's off-screen and trace patch, rendering untouched).
@@ -15,7 +15,7 @@ Measured 2026-11-11 on our test machine for the pull request that replaces GPUI 
 - One 3840 x 2160 display at 150 % (scale 1.5), 240 Hz (Windows reports 239).
 - Background load during the runtime measurements: 1 to 11 % of the whole machine (sampled before and after
   each run), no rustc running; the busiest other processes were PowerShell, Chrome and the system, each under
-  1 % of the machine. The machine is shared with other agents and its owner, so absolute numbers swing: the two
+  1 % of the machine. Background load can vary on a shared workstation, so absolute numbers swing: the two
   builds were measured alternately, three rounds each, and the tables give the median of the three rounds
   (each round's own number is itself a median where the row says so), with the range of the three after it.
 
@@ -182,7 +182,7 @@ user in the binary, only the only one at run time while no model runs.
 
 ## 2026-11-18: loading and frames (pull request `desktop/perf-load`)
 
-Same machine, shared with other agents, so every comparison alternates the two builds and reports the median
+Measured on the same reference workstation, alternating the two builds and reporting the median
 over rounds with the range. "Before" is `origin/main` at `c265b78b`; for the launch, it is that build plus the
 trace points of this pull request (`FOLO_UI_TRACE=1`: `probe-none`, `server-started`, `first-lists`, `system`,
 the image queue's first drain, and the `-frame` lines of the last three), which change nothing else. Release builds,

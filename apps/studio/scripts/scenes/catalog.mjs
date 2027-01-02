@@ -56,7 +56,7 @@ export const datasetScenes = mapRows([
     await p.locator('#ds-size .readout.at').waitFor({ state: 'visible', timeout: 3000 }); await p.clock.runFor(300);
   })],
   ['datasets-add-existing', '/datasets', VP.dm, nf(async (p) => {
-    await openAdd(p); await dlg(p, 'input[placeholder="e.g. D:/data/my-dataset"]').fill('D:/data/shapes');
+    await openAdd(p); await dlg(p, 'input[placeholder="e.g. /data/my-dataset"]').fill('D:/data/shapes');
     await dlg(p, 'form').evaluate((f) => /** @type {HTMLFormElement} */ (f).requestSubmit());
     await until(p, 'text=Already registered as shapes');
     await p.clock.pauseAt((await p.evaluate(() => Date.now())) + 100);
@@ -81,7 +81,7 @@ export const datasetScenes = mapRows([
   ['dataset-inspector', DS_FAST, VP.all, nf(async (p) => (await openInspector(p), await park(p), p.waitForTimeout(200)))],
   ['dataset-inspector-tooltip', DS_FAST, VP.dm, nf(async (p) => (await openInspector(p), await dlg(p, 'button[aria-label="Zoom in"]:visible').first().hover(), p.clock.runFor(600)))],
   ['dataset-inspector-selected', DS_FAST, VP.all, nf(async (p) => (await openInspector(p), await dlg(p, '.labels button').first().click(), await park(p), p.waitForTimeout(300)))],
-  ['datasets-add-invalid', '/datasets', VP.dm, nf(async (p) => (await openAdd(p), await dlg(p, 'input[placeholder="e.g. D:/data/my-dataset"]').fill('D:/data/my dataset'), await dlg(p, 'input[id$="-name"]').fill('my dataset!'), await dlg(p, 'button[type="submit"]').click(), dlg(p, 'input[aria-invalid="true"]').first().focus()))],
+  ['datasets-add-invalid', '/datasets', VP.dm, nf(async (p) => (await openAdd(p), await dlg(p, 'input[placeholder="e.g. /data/my-dataset"]').fill('D:/data/my dataset'), await dlg(p, 'input[id$="-name"]').fill('my dataset!'), await dlg(p, 'button[type="submit"]').click(), dlg(p, 'input[aria-invalid="true"]').first().focus()))],
   ['datasets-nomatch', '/datasets', VP.d, { themes: ['light'], setup: async (p) => (await until(p, 'input[aria-label="Filter datasets"]'), p.fill('input[aria-label="Filter datasets"]', 'zebra')) }],
   ['dataset-images-loading', DS_FAST, VP.dm, nf(async (p) => {
     await p.locator('.cell img.loaded').first().waitFor();

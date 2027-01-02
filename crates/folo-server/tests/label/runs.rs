@@ -501,8 +501,8 @@ async fn consecutive_soft_failures_limits_and_status_overrides() {
             None => assert!(run.hint.is_none(), "{tag}: {:?}", run.hint),
         }
     }
-    let lim = "You've hit your session limit · resets 3pm (Europe/Berlin)";
-    let lim_h = "the account's usage limit was reached (resets 3pm (Europe/Berlin))";
+    let lim = "You've hit your session limit · resets 3pm (UTC)";
+    let lim_h = "the account's usage limit was reached (resets 3pm (UTC))";
     let g = || Step::Reply("Sure! Here are the boxes you asked for.".into());
     let ov: Vec<_> = (0..6).map(|_| Step::Fail(OVERLOADED)).collect();
     let garb: Vec<_> = (0..6).map(|_| g()).collect();

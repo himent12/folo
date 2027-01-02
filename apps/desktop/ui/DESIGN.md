@@ -264,7 +264,7 @@ usually needs a small part); `raster::MaskCache` (the window's glyph and icon ma
   per-sample clip and overlap counts); their coverage is cached by geometry. Clip edges follow the
   top-left rule too. `ui/PARITY.md` lists every rule and what still differs.
 - Caches are bounded in bytes and drop what recent frames did not use. Memory is a goal, not an afterthought.
-- Targets on our test machine (an i7-14700KF), release build: a full 1920x1200 frame of a busy screen in under
+- Targets on the reference CPU (an i7-14700KF), release build: a full 1920x1200 frame of a busy screen in under
   4 ms; a frame that changes one small region in under 0.3 ms including binning and hashing.
 
 ## Text contract
@@ -349,8 +349,8 @@ usually needs a small part); `raster::MaskCache` (the window's glyph and icon ma
   attribution (`NOTICE.md` and the adapted files' first lines).
 - **Pixels.** Every `--scenario` rendered headless at the GPUI captures' sizes and scale (1280 x 800 for all,
   960 x 620 and 1680 x 1050 for the densest, at 1.5) is compared with GPUI 0.2.2's captures, region by
-  region: boxes, colours and text at the same pixels. The GPUI captures and the comparison were made outside
-  the repo, on our test machine. `apps/desktop/tools/shoot-all.ps1` renders the 98 shots and `tools/parity.py`
+  region: boxes, colours and text at the same pixels. The GPUI captures and the comparison were generated outside
+  the repo on the reference hardware. `apps/desktop/tools/shoot-all.ps1` renders the 98 shots and `tools/parity.py`
   compares the trees (`ui/PARITY.md`: how, every rule, and every residual difference with its cause). Result,
   as the percentage of pixels whose largest channel difference exceeds 8 of 255: worst pair 0.0040 %, median
   0 %, mean 0.0001 %; 71 of 98 pairs have no such pixel, and 62 none above 2 levels. Against GPUI captures

@@ -45,7 +45,7 @@ When `ParamGroup::cautious` is enabled on a group:
 
 ## Verification & Colab Benchmark
 
-Verified on Google Colab (`folo-onnx-2316` CPU + `folo-transfer-2316` T4):
+Verified on Google Colab (2-vCPU Xeon CPU + Tesla T4 GPU):
 
 - `bash tools/file-size.sh` — all source files strictly under 1000 lines
 - `cargo fmt --all -- --check` — clean

@@ -11,8 +11,8 @@ no higher than before.
   finished, docs/GPU.md "Profiling") gives the GPU time of every kernel per training phase, labelled by op and
   shape. The bench's split line now also prints the host encode time per phase.
 - **A/B.** One bench binary per commit (`gpu-base` = main c50211ba, `c2` … `c6` = the commits below), run
-  alternately in one GPU-lock window (`D:/folo-build/hill/lock.sh`), each process at High priority, 3 rounds,
-  medians of each run's 10-step median. Other agents kept the host CPU 30–100 % busy throughout (the load is logged
+  alternately in one serialized GPU window, each process at High priority, 3 rounds,
+  medians of each run's 10-step median. Concurrent background workloads kept the host CPU 30–100 % busy throughout (the load is logged
   per run), which the step is sensitive to (encoding is host work), so single rounds swing by up to 2x; the tables
   give the median of the 3 rounds and the best round. Inside ±10 % is a tie and is not claimed; kernel-level
   changes too small to show end to end are measured with the profiler instead (alternated profiled runs).
@@ -110,15 +110,15 @@ encodes the rest), batch-16 throughput ties or improves slightly.
 ## Accuracy: the shapes gate
 
 MODEL.md §10.6 (examples/shapes: folo-n, 320 px, 30 epochs, batch 16, seed 0, `--device gpu:0`), the final
-`folo` binary, f32 then `--amp`, GPU lock held, 0–2 % other GPU load before each run:
+`folo` binary, f32 then `--amp`, serialized GPU window, 0–2 % other GPU load before each run:
 
 | | gate first met | final mAP50 | final mAP50-95 | reference (BENCHMARKS.md) | overflow skips | wall clock |
 |---|---|---|---|---|---|---|
 | f32 | epoch 9 (0.922 / 0.754) | 0.978 | **0.893** | 0.978 / 0.898 | | **114 s** (was 182) |
 | AMP | epoch 9 | 0.979 | **0.897** | 0.981 / 0.899 | 6, all in epoch 1 (2^16 → 2^10, then stable) | **109 s** (was 200) |
 
-Both within 0.01 of the reference final mAP50-95 (−0.005 and −0.002), no non-finite batch. The run folders are
-`D:/folo-data/runs-hill/gpu-train/gate-f32-1608` and `gate-amp-1610`. The AMP gate now runs faster than f32 (it was
+Both within 0.01 of the reference final mAP50-95 (−0.005 and −0.002), no non-finite batch. The run folders were
+`<runs-dir>/gpu-train/gate-f32-1608` and `gate-amp-1610`. The AMP gate now runs faster than f32 (it was
 10 % slower), because the per-window overflow wait and the many small optimizer dispatches are gone.
 
 ## Gradient clipping (the trainer's default, `clip_grad_norm` 10)
@@ -147,8 +147,8 @@ resume stays bit-exact (the partial layout and order depend only on the buffer s
 pass); a checkpoint from the old binary loads and continues normally, but not bit-identically to how the old
 binary would have continued, whenever clipping is active.
 
-A/B with `FOLO_BENCH_CLIP=1`, folo-n b16, the binary before (`13167a52`) and after, alternated, 3 rounds, GPU lock
-held, host load 7–50 %:
+A/B with `FOLO_BENCH_CLIP=1`, folo-n b16, the binary before (`13167a52`) and after, alternated, 3 rounds, serialized
+GPU window, host load 7–50 %:
 
 | | before | after |
 |---|---|---|

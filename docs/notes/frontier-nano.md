@@ -17,7 +17,7 @@ verification of FOLO's full frontier Nano detector stack on a Google Colab Tesla
 |---|---|
 | Base commit | `a8189642d` (`main`) |
 | Build profile | `cargo build --profile fast -p folo-cli --bin folo` (Rust stable, edition 2024, `opt-level = 3`) |
-| Runtime | Google Colab (`folo-transfer-2316`), Linux `6.6.159+`, Ubuntu 24.04 (`x86_64`, AVX2, 2 vCPU, 12.7 GiB RAM) |
+| Runtime | Google Colab (Tesla T4), Linux `6.6.159+`, Ubuntu 24.04 (`x86_64`, AVX2, 2 vCPU, 12.7 GiB RAM) |
 | GPU | NVIDIA Tesla T4 (15.0 GiB), Vulkan backend (`FOLO_GPU_BACKEND=vulkan`), driver `NVIDIA 580.82.07`, `shader-f16: yes`, `tensor cores (f16): on` (`FOLO_GPU_TENSOR_CORES=1`), AMP supported |
 | Evaluator | Official `pycocotools` (`COCOeval`, bbox) cross-checked against `folo val --coco` (`0.0000` AP discrepancy across every run) |
 | Checkpoints | `/content/selected/folo-n.folo` (`2,358,736` fused params), `/content/selected/folo-s.folo` (`folo2-s` spec 3, `8,113,552` fused params), `/content/target-size/training/teacher.folo` (unpacked F32 `folo2-s` spec 3, `val mAP@50:95 = 0.4251`) |
