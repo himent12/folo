@@ -350,11 +350,12 @@ pub(super) fn push_unique_cell(saved: &mut SmallVec<[(Shared<StorageCell>, u64);
 
 /// Returns `true` iff all `targets` have distinct storage cells and none of `reads` aliases any target.
 pub(super) fn unique_targets_disjoint_reads<'a>(
-    targets: &[&'a Tensor],
+    target_cap: usize,
+    targets: impl IntoIterator<Item = &'a Tensor>,
     reads: impl IntoIterator<Item = &'a Tensor>,
 ) -> bool {
-    let mut seen = HashSet::with_capacity(targets.len());
-    targets.iter().all(|t| seen.insert(Shared::as_ptr(t.cell())))
+    let mut seen = HashSet::with_capacity(target_cap);
+    targets.into_iter().all(|t| seen.insert(Shared::as_ptr(t.cell())))
         && !reads.into_iter().any(|r| seen.contains(&Shared::as_ptr(r.cell())))
 }
 

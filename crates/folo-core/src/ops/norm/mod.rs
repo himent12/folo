@@ -542,7 +542,9 @@ pub(super) fn group_norm_backward_composite(
     }
     let g32 = cast_dtype(g.clone(), DType::F32)?;
     let group_size = (c / num_groups) * h * wi;
-    let xh_g = (need_x || need_w).then(|| gn_xh_grouped(x, stats, n * num_groups, group_size)).transpose()?;
+    let xh_g = (need_x || need_w)
+        .then(|| gn_xh_grouped(&cast_dtype(x.clone(), DType::F32)?, stats, n * num_groups, group_size))
+        .transpose()?;
     let dx = need_x
         .then(|| {
             let dx32 = gn_dx_from_du(&g32, xh_g.as_ref().unwrap(), w, stats, (n, c, h, wi, num_groups))?;
@@ -568,8 +570,12 @@ pub(super) fn ln_d_centered(gw: &Tensor, xh: &Tensor) -> Result<Tensor> {
 }
 
 /// Reconstruct normalized GroupNorm activations `[groups, group_size]` in `F32` from saved `stats`.
-pub(super) fn gn_xh_grouped(x: &Tensor, stats: &Tensor, groups: usize, group_size: usize) -> Result<Tensor> {
-    let x32 = super::to_f32_detached(x)?;
+pub(super) fn gn_xh_grouped(
+    x32: &Tensor,
+    stats: &Tensor,
+    groups: usize,
+    group_size: usize,
+) -> Result<Tensor> {
     let (mean, rstd_s, scale) = (stats.narrow(1, 0, 1)?, stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
     x32.reshape([groups, group_size])?.mul(&scale)?.sub(&mean.mul(&scale)?)?.mul(&rstd_s)
 }

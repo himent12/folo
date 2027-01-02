@@ -215,8 +215,7 @@ impl Tensor {
             (None, None) => {}
         }
         let Some(&first) = params.first() else { return Ok(true) };
-        let v_iter = normuon_vs.into_iter().flatten().copied();
-        check_inplace_grad(OP, params.iter().copied().chain(v_iter.clone()))?;
+        check_inplace_grad(OP, params.iter().copied().chain(normuon_vs.into_iter().flatten().copied()))?;
         let dev = first.device();
         for (i, ((p, m), g)) in params.iter().zip(momenta).zip(grads).enumerate() {
             if p.rank() < 2 || m.shape() != p.shape() || g.shape() != p.shape() {
@@ -241,16 +240,21 @@ impl Tensor {
                 }
             }
         }
-        let mut targets: Vec<&Tensor> = Vec::with_capacity(if normuon_vs.is_some() { 2 * n } else { n });
-        targets.extend_from_slice(params);
-        if let Some(vs) = normuon_vs {
-            targets.extend_from_slice(vs);
-        }
-        if !unique_targets_disjoint_reads(&targets, momenta.iter().chain(grads).copied()) {
+        let n_targets = if normuon_vs.is_some() { 2 * n } else { n };
+        if !unique_targets_disjoint_reads(
+            n_targets,
+            params.iter().copied().chain(normuon_vs.into_iter().flatten().copied()),
+            momenta.iter().chain(grads).copied(),
+        ) {
             return Ok(false);
         }
         let (b, (guards, ids)) =
             (first.backend()?, dedup_read_guards(momenta.iter().zip(grads).flat_map(|(&m, &g)| [m, g])));
+        let mut targets: Vec<&Tensor> = Vec::with_capacity(n_targets);
+        targets.extend_from_slice(params);
+        if let Some(vs) = normuon_vs {
+            targets.extend_from_slice(vs);
+        }
         with_write_unversioned(&targets, |tw| {
             let (pw, vw) = tw.split_at_mut(n);
             let mut v_it = vw.iter_mut();

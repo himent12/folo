@@ -625,10 +625,12 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
             &QkvCpuParams { w_q: Some(&wq_alias_before), ..p },
             true,
         )?;
-        run_no_tear(&aliased_before, "aliased QKV forward", &|t| {
+        let run_q_fwd = |t: &Tensor| {
             let wq_t = alias_wq(t);
             vec![qkv_qk_norm_rope2d_cpu(t, &QkvCpuParams { w_q: Some(&wq_t), ..p }, false).unwrap().0]
-        })?;
+        };
+        assert_tensor_same(&q_b, &run_q_fwd(&aliased_before)[0], "aliased QKV save_rstd parity");
+        run_no_tear(&aliased_before, "aliased QKV forward", &run_q_fwd)?;
 
         // 2. Concurrent writer on `qkv_qk_norm_rope2d_bwd_cpu` with `w_q` aliasing `qkv` (whole-storage update).
         let gin = [Some(&q_b), Some(&k_b), Some(&v_b)];

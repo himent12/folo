@@ -156,7 +156,7 @@ fn run_optimizer_step_many<'a, S: AsRef<[&'a Tensor]>>(
     check_inplace_grad(op, targets.iter().copied())?;
     check_states(states)?;
     if !params.iter().zip(grads).zip(states).all(|((p, g), s)| optim_item_fits(p, g, s.as_ref(), dev))
-        || !unique_targets_disjoint_reads(&targets, grads.iter().copied())
+        || !unique_targets_disjoint_reads(targets.len(), targets.iter().copied(), grads.iter().copied())
     {
         return Ok(false);
     }

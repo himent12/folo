@@ -117,7 +117,7 @@ pub(super) fn group_norm_film_act_backward_composite(
         );
         let group_size = (c / num_groups) * h * wi;
         let xh_g = (need_x || need_w || need_fs || act != NormAct::None)
-            .then(|| gn_xh_grouped(x, stats, n * num_groups, group_size))
+            .then(|| gn_xh_grouped(&to_f32_detached(x)?, stats, n * num_groups, group_size))
             .transpose()?;
         let xh = xh_g.as_ref().map(|t| t.reshape([n, c, h, wi])).transpose()?;
         let u = (need_fs || act != NormAct::None)
