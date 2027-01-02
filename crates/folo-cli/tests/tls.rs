@@ -111,8 +111,9 @@ fn serve_tls_rejects_unpaired_missing_malformed_and_mismatched_files_upfront() {
         assert!(code == want && stdout.is_empty());
     }
 
+    let serve_desc = t.one("describe serve");
     assert_described_args(
-        &t.one("describe serve"),
+        &serve_desc,
         &[
             (
                 "tls_cert",
@@ -122,9 +123,9 @@ fn serve_tls_rejects_unpaired_missing_malformed_and_mismatched_files_upfront() {
                 "tls_key",
                 json!({"long": "--tls-key", "env": "FOLO_TLS_KEY", "type": "path", "requires": ["--tls-cert"]}),
             ),
-            ("port", json!({"bounds": {"minimum": 0, "maximum": 65535}})),
         ],
     );
+    assert_eq!(common::described_arg(&serve_desc, "port")["bounds"], json!({"minimum": 0, "maximum": 65535}));
 
     let sentinel = "CLISECRETKEYBYTES987654321";
     std::fs::write(

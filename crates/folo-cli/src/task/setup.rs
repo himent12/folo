@@ -76,13 +76,12 @@ pub(super) fn data_arg(args: &TrainArgs) -> &str {
     args.data.as_deref().expect("clap requires --data without --resume")
 }
 
-/// The device of `--device`, ready to train on, with `model` moved onto it.
-pub(super) fn place_train(args: &TrainArgs, model: &mut dyn Module) -> Result<Device, CliError> {
+/// The device of `--device`, ready to train on.
+pub(super) fn device(args: &TrainArgs) -> Result<Device, CliError> {
     let eng = |e| engine_error("train", e);
     init_device(&args.device);
     let device = resolve_device(&args.device).map_err(eng)?;
     can_place(device).map_err(eng)?;
-    model.to_device(device).map_err(|e| eng(e.into()))?;
     Ok(device)
 }
 

@@ -388,12 +388,11 @@ fn check_policy_paths(
         usage_if!(same_target_path(p, output), "--output must not overwrite {label}");
         Ok(())
     };
-    for (p, label) in [(weights, "--weights"), (dataset, "--dataset")] {
-        check_not_overwrite(p, label)?;
-    }
+    check_not_overwrite(weights, "--weights")?;
     if let Some(vae) = vae {
         check_not_overwrite(vae, "--vae")?;
     }
+    check_not_overwrite(dataset, "--dataset")?;
     // Like locate_world, resolve sidecars beside the supplied manifest, even
     // when that manifest is a symlink to a file in another directory.
     if let Some(root) = if dataset.is_dir() { Some(dataset) } else { dataset.parent() } {

@@ -215,10 +215,11 @@ fn invalid_server_urls_fail_with_usage_error() {
         ("http://127.0.0.1:7878?token=s3crettok", Some("s3crettok")),
     ] {
         for cmd in [format!("bench list --server {bad}"), format!("label jobs --server {bad}")] {
-            let (code, recs, err) = c.run(&cmd);
+            let (code, stdout, err) = c.run_raw(&format!("{cmd} --json"));
+            let recs = json_lines(&stdout);
             let e = &recs.last().unwrap()["error"];
             assert!(code == 2 && e["code"] == "usage", "{cmd}: {err}");
-            assert!(secret.is_none_or(|sec| !e.to_string().contains(sec) && !err.contains(sec)));
+            assert!(secret.is_none_or(|sec| !stdout.contains(sec) && !err.contains(sec)));
         }
         let (mc, mout, merr) = c.run_raw(&format!("mcp --server {bad}"));
         assert!(mc == 2 && mout.is_empty() && merr.contains("--server"));

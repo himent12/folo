@@ -37,16 +37,18 @@ pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
         RlCommand::Agents => {
             let agents = open(&conn, None)?
                 .call(|c| Ok(c.get::<LabelAgentList>("/rl/agents")?.agents), |s, rl| rl.list_agents(s))?;
-            print::agents(&agents, out);
-            out.record(&LabelAgentList { agents });
+            let res = LabelAgentList { agents };
+            out.record(&res);
+            print::agents(&res.agents, out);
         }
         RlCommand::BaseModels => {
             let models = open(&conn, None)?.call(
                 |c| Ok(c.get::<RlBaseModelList>("/rl/base-models")?.models),
                 |s, rl| rl.list_base_models(s),
             )?;
-            print::base_models(&models, out);
-            out.record(&RlBaseModelList { models });
+            let res = RlBaseModelList { models };
+            out.record(&res);
+            print::base_models(&res.models, out);
         }
         RlCommand::Register(a) => {
             let backend = open(&conn, None)?;
@@ -83,16 +85,18 @@ pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
                 },
                 |_, rl| rl.list_envs(&filter),
             )?;
-            print::envs(&envs, out);
-            out.record(&RlEnvList { envs });
+            let res = RlEnvList { envs };
+            out.record(&res);
+            print::envs(&res.envs, out);
         }
         RlCommand::Generate(a) => generate(&conn, a, out)?,
         RlCommand::Train(a) => train(&conn, a, out)?,
         RlCommand::Runs => {
             let runs = open(&conn, None)?
                 .call(|c| Ok(c.get::<RlRunList>("/rl/runs")?.runs), |_, rl| rl.list_runs())?;
-            print::runs(&runs, out);
-            out.record(&RlRunList { runs });
+            let res = RlRunList { runs };
+            out.record(&res);
+            print::runs(&res.runs, out);
         }
         RlCommand::Stop(a) => {
             let run = open(&conn, None)?.stop_run(&a.id)?;
@@ -102,8 +106,9 @@ pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
         RlCommand::Policies => {
             let policies = open(&conn, None)?
                 .call(|c| Ok(c.get::<RlPolicyList>("/rl/policies")?.policies), |_, rl| rl.list_policies())?;
-            print::policies(&policies, out);
-            out.record(&RlPolicyList { policies });
+            let res = RlPolicyList { policies };
+            out.record(&res);
+            print::policies(&res.policies, out);
         }
     }
     Ok(())

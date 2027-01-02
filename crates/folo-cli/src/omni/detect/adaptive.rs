@@ -192,20 +192,25 @@ pub(super) fn resolve_crop_class_remap(
 ) -> Result<Option<Vec<Option<u32>>>, CliError> {
     let (p_nc, c_nc) = (primary.model.num_classes, crop.model.num_classes);
     let (p_names, c_names) = (&primary.model.class_names, &crop.model.class_names);
-    let check_names = |label: &str, xs: &[String], nc: usize, purpose: &str| -> Result<(), CliError> {
+    let check_len = |label: &str, xs: &[String], nc: usize| -> Result<(), CliError> {
         invalid_if!(
             !xs.is_empty() && xs.len() != nc,
             "{label} metadata has {} class_names but num_classes={nc}",
             xs.len()
         );
+        Ok(())
+    };
+    let check_unique = |label: &str, xs: &[String], nc: usize, purpose: &str| -> Result<(), CliError> {
         let ok = xs.len() == nc
             && xs.iter().all(|s| !s.trim().is_empty())
             && xs.iter().map(String::as_str).collect::<BTreeSet<_>>().len() == xs.len();
         invalid_if!(!ok, "{label} must declare {nc} unique, non-blank class_names {purpose} (found {xs:?})");
         Ok(())
     };
-    check_names("--crop-model", c_names, c_nc, "for exact class alignment")?;
-    check_names("primary model", p_names, p_nc, "to pair with --crop-model")?;
+    check_len("--crop-model", c_names, c_nc)?;
+    check_len("primary model", p_names, p_nc)?;
+    check_unique("primary model", p_names, p_nc, "to pair with --crop-model")?;
+    check_unique("--crop-model", c_names, c_nc, "for exact class alignment")?;
 
     let mut remap = Vec::with_capacity(c_nc);
     for (ci, cname) in c_names.iter().enumerate() {

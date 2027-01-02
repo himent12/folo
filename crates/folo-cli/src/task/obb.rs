@@ -159,8 +159,9 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     }
     let weights = start.path().map(json::path);
     let from_scratch = weights.is_none();
+    let device = setup::device(args)?;
     let (mut model, log) = build(start, args, &settings, &data.classes)?;
-    let device = setup::place_train(args, &mut model)?;
+    model.to_device(device).map_err(|e| eng(e.into()))?;
 
     let images = [data.train.len(), data.val.len()];
     let warnings = setup::short_run_warnings(&settings.as_detector(args.patience), images[0], from_scratch);

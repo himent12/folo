@@ -54,8 +54,9 @@ pub(super) fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     }
     warnings.extend(far_depths(&data.train, settings.range));
     let (weights, scratch) = (start.path().map(json::path), start.path().is_none());
+    let device = setup::device(args)?;
     let (mut model, log) = build(start, &args.model, settings.range, settings.fit.seed)?;
-    let device = setup::place_train(args, &mut model)?;
+    model.to_device(device).map_err(|e| eng(e.into()))?;
     let like = setup::as_detector_cfg!(&settings.fit, args.patience);
     let short = setup::own_short_run_warnings("depth model", "wrong depths", &like, images[0], scratch);
     warnings.extend(short.map_err(eng)?);

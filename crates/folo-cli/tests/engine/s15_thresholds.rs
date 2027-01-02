@@ -88,10 +88,15 @@ fn thresholds_cli_errors_and_describe_schema() {
     assert_eq!(std::fs::metadata(&tiny.best).unwrap().len(), weights_before);
     assert_eq!(t.run("predict --model {0} --conf 0.25 --thresholds @oob.json {2}").0, 2);
 
-    assert_eq!(described_arg(&t.ok("describe val"), "save_thresholds")["type"], "path");
+    assert_match(
+        described_arg(&t.ok("describe val"), "save_thresholds"),
+        json!({"long": "--save-thresholds", "type": "path"}),
+    );
     let pred_d = t.ok("describe predict");
     let th = described_arg(&pred_d, "thresholds");
-    assert_eq!(th["type"], "path");
+    assert_match(th, json!({"long": "--thresholds", "type": "path"}));
     assert!(varr(&th["conflicts_with"]).iter().any(|v| v == "--conf"));
-    assert!(varr(&described_arg(&pred_d, "conf")["conflicts_with"]).iter().any(|v| v == "--thresholds"));
+    let conf = described_arg(&pred_d, "conf");
+    assert_eq!(conf["long"], "--conf");
+    assert!(varr(&conf["conflicts_with"]).iter().any(|v| v == "--thresholds"));
 }

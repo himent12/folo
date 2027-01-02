@@ -6,7 +6,7 @@ mod dataset_curate;
 #[path = "dataset/split_voc.rs"]
 mod dataset_split_voc;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use common::{
     Cli, DirLink, assert_contains_all, assert_match, run_cmd_json, s, try_file_symlink, varr, vs, vu,
@@ -385,7 +385,9 @@ fn convert_refuses_output_inside_input_dataset_or_image_folder() {
 #[cfg(windows)]
 #[test]
 fn synth_and_convert_to_missing_drive_give_output_path_hint() {
-    let Some(drive) = ('D'..='Z').rev().find(|d| !Path::new(&format!("{d}:\\")).exists()) else { return };
+    let Some(drive) = ('D'..='Z').rev().find(|d| !std::path::Path::new(&format!("{d}:\\")).exists()) else {
+        return;
+    };
     let bad_out = format!("{drive}:/folo-no-such-drive/out");
     let chk = |e: Value| {
         let h = e["hint"].as_str().unwrap_or("");

@@ -221,11 +221,13 @@ fn teacher_flag_and_distill_keys() {
     );
 }
 
-fn resume_args(extra: &str) -> TrainArgs {
-    parse_train_cmd(&format!("folo train --resume r/weights/last.folo {extra}"))
+fn resume_args(extra: &[&str]) -> TrainArgs {
+    let mut argv = vec!["folo", "train", "--resume", "r/weights/last.folo"];
+    argv.extend_from_slice(extra);
+    parse_train(&argv)
 }
 
-fn res_distill(extra: &str, cfg: &TrainConfig) -> folo_vision::DistillConfig {
+fn res_distill(extra: &[&str], cfg: &TrainConfig) -> folo_vision::DistillConfig {
     resume_distill(&resume_args(extra), cfg).unwrap().unwrap()
 }
 
@@ -239,56 +241,72 @@ fn resume_overrides_the_teacher() {
     (tuned.temperature, tuned.background_cls_scale) = (3.0, 0.25);
     let distilled = TrainConfig { distill: Some(tuned), ..Default::default() };
 
-    assert_eq!(resume_distill(&resume_args(""), &distilled).unwrap(), None);
-    for (extra, names) in [
-        ("", false),
-        ("--vfm-dir d", false),
-        ("--set distill.teacher_weights=[1.0] --set distill.cls_gain=2", false),
-        ("--teacher folo-s", true),
-        ("--set distill.teacher=folo-s", true),
-    ] {
-        assert_eq!(names_teacher(&resume_args(extra)), names, "{extra}");
+    assert_eq!(resume_distill(&resume_args(&[]), &distilled).unwrap(), None);
+    let teacher_cases: &[(&[&str], bool)] = &[
+        (&[], false),
+        (&["--vfm-dir", "d"], false),
+        (&["--set", "distill.teacher_weights=[1.0]", "--set", "distill.cls_gain=2"], false),
+        (&["--teacher", "folo-s"], true),
+        (&["--set", "distill.teacher=folo-s"], true),
+    ];
+    for &(extra, names) in teacher_cases {
+        assert_eq!(names_teacher(&resume_args(extra)), names, "{extra:?}");
     }
-    let a = resume_args(&format!("--teacher {file}"));
+    let a = resume_args(&["--teacher", &file]);
     assert!(check_resume_flags(&a, &plain).is_ok());
     assert_eq!(resume_distill(&a, &plain).unwrap(), Some(folo_vision::DistillConfig::new(file.clone())));
-    let d = res_distill(&format!("--teacher {file} --set distill.cls_gain=0.25"), &distilled);
+    let d = res_distill(&["--teacher", &file, "--set", "distill.cls_gain=0.25"], &distilled);
     assert_eq!((d.teacher.as_str(), d.cls_gain, d.temperature), (file.as_str(), 0.25, 3.0));
-    let d = res_distill("--set distill.dfl_gain=0", &distilled);
+    let d = res_distill(&["--set", "distill.dfl_gain=0"], &distilled);
     assert_eq!((d.teacher.as_str(), d.dfl_gain, d.background_cls_scale), ("folo-s", 0.0, 0.25));
     assert_eq!(
-        res_distill("--set distill.anneal=linear", &distilled).anneal,
+        res_distill(&["--set", "distill.anneal=linear"], &distilled).anneal,
         folo_vision::DistillAnneal::Linear
     );
-    assert_eq!(res_distill("--set distill.background_cls_scale=0", &distilled).background_cls_scale, 0.0);
+    assert_eq!(
+        res_distill(&["--set", "distill.background_cls_scale=0"], &distilled).background_cls_scale,
+        0.0
+    );
     wr(dir.join("t2.folo"), b"y");
     let file2 = folo_api::json::path(dir.join("t2.folo"));
+    let both = format!("{file},{file2}");
     let ens = res_distill(
-        &format!(
-            "--teacher {file},{file2} --set distill.cwd_gain=0.5 --set distill.iou_gain=1.0 --set distill.teacher_weights=[0.6,0.4]"
-        ),
+        &[
+            "--teacher",
+            &both,
+            "--set",
+            "distill.cwd_gain=0.5",
+            "--set",
+            "distill.iou_gain=1.0",
+            "--set",
+            "distill.teacher_weights=[0.6,0.4]",
+        ],
         &plain,
     );
     assert_eq!(
         (ens.teacher.as_str(), ens.cwd_gain, ens.iou_gain, ens.teacher_weights.as_deref()),
-        (format!("{file},{file2}").as_str(), 0.5, 1.0, Some(&[0.6f32, 0.4][..]))
+        (both.as_str(), 0.5, 1.0, Some(&[0.6f32, 0.4][..]))
     );
     let weighted_stored = TrainConfig { distill: Some(ens), ..Default::default() };
-    assert_eq!(res_distill("--set distill.teacher_weights=null", &weighted_stored).teacher_weights, None);
+    assert_eq!(
+        res_distill(&["--set", "distill.teacher_weights=null"], &weighted_stored).teacher_weights,
+        None
+    );
     let vfm_dir = dir.join("vfm_only");
     std::fs::create_dir_all(&vfm_dir).unwrap();
     let vfm_s = folo_api::json::path(&vfm_dir);
-    for (extra, cfg, needle) in [
-        ("--set distill.dfl_gain=1".into(), &plain, "--teacher"),
-        (format!("--teacher {file} --set distill.temperature=0"), &plain, "distill.temperature"),
-        ("--teacher no/such/teacher.folo".into(), &plain, ""),
-        ("--set distill.background_cls_scale=1.01".into(), &distilled, "distill.background_cls_scale"),
-        (format!("--teacher {file},{file2} --set distill.teacher_weights=[1.0]"), &plain, "expected 2"),
-        (format!("--teacher {file}"), &weighted_stored, "expected 1"),
-        (format!("--vfm-dir {vfm_s} --set distill.teacher_weights=[1.0]"), &plain, "distill.teacher_weights"),
-    ] {
-        let msg = resume_distill(&resume_args(&extra), cfg).unwrap_err().message;
-        assert!(msg.contains(needle), "{extra}: {msg}");
+    let bad_cases: &[(&[&str], &TrainConfig, &str)] = &[
+        (&["--set", "distill.dfl_gain=1"], &plain, "--teacher"),
+        (&["--teacher", &file, "--set", "distill.temperature=0"], &plain, "distill.temperature"),
+        (&["--teacher", "no/such/teacher.folo"], &plain, ""),
+        (&["--set", "distill.background_cls_scale=1.01"], &distilled, "distill.background_cls_scale"),
+        (&["--teacher", &both, "--set", "distill.teacher_weights=[1.0]"], &plain, "expected 2"),
+        (&["--teacher", &file], &weighted_stored, "expected 1"),
+        (&["--vfm-dir", &vfm_s, "--set", "distill.teacher_weights=[1.0]"], &plain, "distill.teacher_weights"),
+    ];
+    for &(extra, cfg, needle) in bad_cases {
+        let msg = resume_distill(&resume_args(extra), cfg).unwrap_err().message;
+        assert!(msg.contains(needle), "{extra:?}: {msg}");
     }
 }
 
@@ -304,7 +322,7 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
 
     let v12 = format!("{v1_s},{v2_s}");
     assert_eq!(
-        parse_train_cmd(&format!("folo train --data d --vfm-dir {v12}")).vfm_dir.as_deref(),
+        parse_train(&["folo", "train", "--data", "d", "--vfm-dir", &v12]).vfm_dir.as_deref(),
         Some(v12.as_str())
     );
     assert_eq!(super::resolve_vfm_dir_setting(&v1_s).unwrap(), v1_s);
@@ -330,27 +348,31 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
     let distill_cfg = |d| TrainConfig { distill: Some(d), ..Default::default() };
     let vfm_cfg = |dir: &str, p5, p4| distill_cfg(folo_vision::DistillConfig::new_vfm_dual(dir, p5, p4));
 
-    for bad in [
-        format!("--vfm-dir {v1_s} --set distill.teacher=no/such/teacher.folo"),
-        format!("--teacher {t_s} --set distill.vfm_p4_gain=0.5"),
-    ] {
-        assert!(resume_distill(&resume_args(&bad), &plain).is_err(), "{bad}");
+    let bad_vfm: &[&[&str]] = &[
+        &["--vfm-dir", &v1_s, "--set", "distill.teacher=no/such/teacher.folo"],
+        &["--teacher", &t_s, "--set", "distill.vfm_p4_gain=0.5"],
+    ];
+    for &bad in bad_vfm {
+        assert!(resume_distill(&resume_args(bad), &plain).is_err(), "{bad:?}");
     }
-    assert!(check_resume_flags(&resume_args(&format!("--vfm-dir {v12}")), &plain).is_ok());
+    assert!(check_resume_flags(&resume_args(&["--vfm-dir", &v12]), &plain).is_ok());
     let def_vfm = folo_vision::loss::DEFAULT_VFM_GAIN;
-    for (extra, want_t, want_dir, want_gain) in [
-        (format!("--vfm-dir {v1_s} --set distill.teacher={t_s}"), t_s.as_str(), v1_s.as_str(), def_vfm),
-        (format!("--vfm-dir {v12}"), "", v12.as_str(), def_vfm),
+    let set_t = format!("distill.teacher={t_s}");
+    let set_v1 = format!("distill.vfm_dir={v1_s}");
+    let ok_cases: &[(&[&str], &str, &str, f32)] = &[
+        (&["--vfm-dir", &v1_s, "--set", &set_t], t_s.as_str(), v1_s.as_str(), def_vfm),
+        (&["--vfm-dir", &v12], "", v12.as_str(), def_vfm),
         (
-            format!("--teacher {t_s} --vfm-dir {v1_s} --set distill.vfm_gain=0.5"),
+            &["--teacher", &t_s, "--vfm-dir", &v1_s, "--set", "distill.vfm_gain=0.5"],
             t_s.as_str(),
             v1_s.as_str(),
             0.5,
         ),
-        (format!("--set distill.vfm_dir={v1_s} --set distill.vfm_gain=1.25"), "", v1_s.as_str(), 1.25),
-    ] {
-        let d = res_distill(&extra, &plain);
-        assert_eq!((d.has_teacher(), d.has_vfm()), (!want_t.is_empty(), true), "{extra}");
+        (&["--set", &set_v1, "--set", "distill.vfm_gain=1.25"], "", v1_s.as_str(), 1.25),
+    ];
+    for &(extra, want_t, want_dir, want_gain) in ok_cases {
+        let d = res_distill(extra, &plain);
+        assert_eq!((d.has_teacher(), d.has_vfm()), (!want_t.is_empty(), true), "{extra:?}");
         assert_eq!(
             (d.teacher.as_str(), d.vfm_dir.as_deref(), d.vfm_gain),
             (want_t, Some(want_dir), want_gain)
@@ -385,26 +407,27 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
         )
         .unwrap();
         assert!(cfg.validate().is_ok());
-        let d = res_distill(&format!("--vfm-dir {v2_s}"), &cfg);
+        let d = res_distill(&["--vfm-dir", &v2_s], &cfg);
         assert!(!d.has_vfm_p5() && d.has_vfm() && (d.vfm_p3_gain, d.vfm_rel_gain) == want);
     }
 
     let vfm_stored = distill_cfg(folo_vision::DistillConfig::new_vfm(v1_s.clone(), 1.0));
     let (p4_stored, dual_stored) = (vfm_cfg(&v1_s, 0.0, 0.5), vfm_cfg(&v1_s, 1.0, 0.5));
-    for (extra, cfg, want_dir, want_p5, want_p4) in [
-        ("--set distill.vfm_gain=0.25".into(), &vfm_stored, v1_s.as_str(), 0.25, 0.0),
-        (format!("--vfm-dir {v1_s} --set distill.vfm_p4_gain=0.5"), &plain, v1_s.as_str(), 1.0, 0.5),
+    let resume_cases: &[(&[&str], &TrainConfig, &str, f32, f32)] = &[
+        (&["--set", "distill.vfm_gain=0.25"], &vfm_stored, v1_s.as_str(), 0.25, 0.0),
+        (&["--vfm-dir", &v1_s, "--set", "distill.vfm_p4_gain=0.5"], &plain, v1_s.as_str(), 1.0, 0.5),
         (
-            format!("--vfm-dir {v1_s} --set distill.vfm_gain=0 --set distill.vfm_p4_gain=0.5"),
+            &["--vfm-dir", &v1_s, "--set", "distill.vfm_gain=0", "--set", "distill.vfm_p4_gain=0.5"],
             &plain,
             v1_s.as_str(),
             0.0,
             0.5,
         ),
-        (format!("--vfm-dir {v2_s}"), &p4_stored, v2_s.as_str(), 0.0, 0.5),
-        ("--set distill.vfm_p4_gain=0".into(), &dual_stored, v1_s.as_str(), 1.0, 0.0),
-    ] {
-        let d = res_distill(&extra, cfg);
+        (&["--vfm-dir", &v2_s], &p4_stored, v2_s.as_str(), 0.0, 0.5),
+        (&["--set", "distill.vfm_p4_gain=0"], &dual_stored, v1_s.as_str(), 1.0, 0.0),
+    ];
+    for &(extra, cfg, want_dir, want_p5, want_p4) in resume_cases {
+        let d = res_distill(extra, cfg);
         assert_eq!((d.vfm_dir.as_deref(), d.vfm_gain, d.vfm_p4_gain), (Some(want_dir), want_p5, want_p4));
     }
 }
@@ -680,8 +703,7 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
 
     let v2 = |extra: &str| to_cfg(&format!("--model folo2-n {extra}"));
     let check_wd = |c: &TrainConfig, caut: bool, wd: f64| {
-        assert_eq!((c.decoupled_wd, c.cautious_wd), (caut, caut));
-        assert!((c.weight_decay - wd).abs() < 1e-12, "wd={}", c.weight_decay);
+        assert_eq!((c.decoupled_wd, c.cautious_wd, c.weight_decay), (caut, caut, wd));
     };
     let cautious_wd = folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY;
 

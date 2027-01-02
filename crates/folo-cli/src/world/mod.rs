@@ -144,6 +144,7 @@ fn envs(out: Out) -> Result<(), CliError> {
 
 // ---- stats -------------------------------------------------------------------------------------------------------
 
+/// Canonical storage format name (`"packed"` or `"frames"`).
 pub(super) fn storage_str(s: WorldStorage) -> &'static str {
     match s {
         WorldStorage::Packed => "packed",

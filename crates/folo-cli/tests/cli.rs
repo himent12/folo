@@ -331,14 +331,14 @@ fn predict_save_overlapping_a_source_is_a_usage_error() {
         ("photos", "./photos/annotated"),
         ("photos", "photos/sub/../annotated"),
         ("photos", "scratch/../photos/out"),
-        ("photos", s(&absolute)),
+        ("photos", "{0}"),
         ("photos/sub", "photos"),
         ("photos/a.jpg", "photos"),
     ];
     if cfg!(windows) {
         refused.push(("photos", "PHOTOS/annotated"));
     }
-    let p = t.sub("predict --model none.folo");
+    let p = t.sub("predict --model none.folo").with(&[&absolute]);
     for (src, save) in refused {
         p.err_msg(2, "usage", "--save", &format!("{src} --save {save}"));
     }

@@ -263,7 +263,8 @@ fn predict_save_checks_relative_directory_links_from_the_current_directory() {
     }
     let link = cwd.join("same.png");
     let before = rl(&link);
-    in_cwd.usage("same.png --save .");
+    let (code, lines, _) = in_cwd.run("same.png --save .");
+    assert_eq!((code, lines.len(), lines[0]["error"]["code"].as_str()), (2, 1, Some("usage")));
     assert!(rl(&link) == before && rd(cwd.join("out/prior")) == b"existing");
 }
 

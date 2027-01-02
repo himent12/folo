@@ -325,12 +325,12 @@ fn video_files_take_their_times_from_the_rate_that_ffmpeg_writes() {
     // and the rate of the saved video. Windows runs only the first case, because its stand-in starts PowerShell for
     // every call.
     for (i, (source, average, highest, answer, mode, asked, rate)) in [
-        (s(&clip), "18/1", "60/1", "1/60", "-fps_mode", true, 60.0),
-        (s(&clip), "18/1", "60/1", "1001/30000", "-vsync", true, 30000.0 / 1001.0),
-        (s(&clip), "25/1", "90000/1", "1/25", "-fps_mode", true, 25.0),
-        (s(&clip), "20/1", "60/1", "", "-fps_mode", true, 20.0),
-        (s(&clip), "20/1", "60/1", "never", "-fps_mode", true, 20.0),
-        (s(&clip), "30/1", "30/1", "1/60", "-fps_mode", false, 30.0),
+        ("@clip.mp4", "18/1", "60/1", "1/60", "-fps_mode", true, 60.0),
+        ("@clip.mp4", "18/1", "60/1", "1001/30000", "-vsync", true, 30000.0 / 1001.0),
+        ("@clip.mp4", "25/1", "90000/1", "1/25", "-fps_mode", true, 25.0),
+        ("@clip.mp4", "20/1", "60/1", "", "-fps_mode", true, 20.0),
+        ("@clip.mp4", "20/1", "60/1", "never", "-fps_mode", true, 20.0),
+        ("@clip.mp4", "30/1", "30/1", "1/60", "-fps_mode", false, 30.0),
         (rtsp, "18/1", "60/1", "1/60", "-fps_mode", false, 18.0),
     ]
     .into_iter()

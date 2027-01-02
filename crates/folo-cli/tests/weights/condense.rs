@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::base_rank_table;
 use crate::common::{
-    Cli, assert_contains_all, assert_described_args, assert_match, assert_no_temp_files, save_tiny_model, vu,
+    Cli, assert_contains_all, assert_match, assert_no_temp_files, described_arg, save_tiny_model, vu,
 };
 
 fn save_inflated_v2(path: &Path, with_tables: bool) {
@@ -103,21 +103,17 @@ fn condense_json_human_overwrite_and_describe() {
             }],
         }),
     );
-    assert_described_args(
-        &desc,
-        &[
-            (
-                "sparse_k",
-                json!({"bounds": {"minimum": 16, "maximum": 512, "allowed_values": [0]}, "when_present": {"--sparse-layers>=1": {"bounds": {"minimum": 16, "maximum": 512}}}}),
-            ),
-            (
-                "sparse_layers",
-                json!({"bounds": {"minimum": 0, "maximum": 4}, "when_present": {"--sparse-k=0": {"bounds": {"minimum": 0, "maximum": 0}}}}),
-            ),
-            ("fdr_loops", json!({"bounds": {"minimum": 0, "maximum": 8}})),
-            ("dtype", json!({"type": "enum"})),
-        ],
+    let sk = described_arg(&desc, "sparse_k");
+    assert_eq!(sk["bounds"], json!({"minimum": 16, "maximum": 512, "allowed_values": [0]}));
+    assert_eq!(
+        sk["when_present"],
+        json!({"--sparse-layers>=1": {"bounds": {"minimum": 16, "maximum": 512}}})
     );
+    let sl = described_arg(&desc, "sparse_layers");
+    assert_eq!(sl["bounds"], json!({"minimum": 0, "maximum": 4}));
+    assert_eq!(sl["when_present"], json!({"--sparse-k=0": {"bounds": {"minimum": 0, "maximum": 0}}}));
+    assert_eq!(described_arg(&desc, "fdr_loops")["bounds"], json!({"minimum": 0, "maximum": 8}));
+    assert_eq!(described_arg(&desc, "dtype")["type"], "enum");
 
     assert_no_temp_files(&t);
 }

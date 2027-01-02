@@ -132,8 +132,9 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
         // The run's own warning about this says what it does instead.
         data.report.issues.retain(|issue| issue.path != data.root);
     }
+    let device = setup::device(args)?;
     let (mut model, log) = build(source.as_ref(), args, &settings, &data.classes)?;
-    let device = setup::place_train(args, &mut model)?;
+    model.to_device(device).map_err(|e| eng(e.into()))?;
 
     let images = [data.train.len(), data.val.len()];
     let (like, scratch) = (settings.as_detector(args.patience), source.is_none());

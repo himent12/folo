@@ -178,20 +178,25 @@ impl std::ops::Deref for Cli {
 }
 
 impl Cli {
+    /// Creates a runner backed by a fresh [`TestDir`] named `tag`.
     pub fn new(tag: &str) -> Self {
         Self { dir: Some(CliRoot::Owned(TestDir::new(tag))), ..Self::default() }
     }
+    /// Creates a runner rooted at an existing directory (not deleted on drop).
     pub fn at(dir: impl Into<PathBuf>) -> Self {
         Self { dir: Some(CliRoot::Borrowed(dir.into())), ..Self::default() }
     }
+    /// Creates a runner with no root directory (only `{i}` placeholders or literal args).
     pub fn bare() -> Self {
         Self::default()
     }
+    /// Creates a runner with a tiny seeded `FoloOmniModel` saved at `@<file>` for `env`.
     pub fn omni(tag: &str, file: &str, env: &str) -> Self {
         let t = Self::new(tag);
         tiny_omni(&t.join(file), env, 7);
         t
     }
+    /// Registers positional `{0}`, `{1}`, ... path placeholders for command specs.
     pub fn with(mut self, paths: &[&Path]) -> Self {
         self.paths = paths.iter().map(|p| p.to_path_buf()).collect();
         self
@@ -201,26 +206,32 @@ impl Cli {
         self._guard = Some(guard);
         self
     }
+    /// Automatically appends `--device cpu` to engine subcommands when `--device` is omitted.
     pub fn cpu(mut self) -> Self {
         self.auto_cpu = true;
         self
     }
+    /// Clears ambient `FOLO_*` server/TLS/device environment variables before spawning.
     pub fn clean(mut self) -> Self {
         self.clean_env = true;
         self
     }
+    /// Sets the working directory for spawned commands.
     pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cwd = Some(dir.into());
         self
     }
+    /// Prepends `s` before every command spec passed to this runner.
     pub fn prefix(mut self, s: impl Into<String>) -> Self {
         self.prefix = Some(s.into());
         self
     }
+    /// Appends `s` after every command spec passed to this runner.
     pub fn suffix(mut self, s: impl Into<String>) -> Self {
         self.suffix = Some(s.into());
         self
     }
+    /// Enforces a wall-clock timeout on commands executed by this runner.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = Some(d);
         self
@@ -245,14 +256,17 @@ impl Cli {
             _guard: self._guard.clone(),
         }
     }
+    /// Sets environment variable `k` to `v` for spawned commands.
     pub fn env(mut self, k: &str, v: impl Into<String>) -> Self {
         self.envs.push((k.into(), Some(v.into())));
         self
     }
+    /// Removes environment variable `k` for spawned commands.
     pub fn env_remove(mut self, k: &str) -> Self {
         self.envs.push((k.into(), None));
         self
     }
+    /// Expands `@rel` and `{i}` tokens in `spec` into argv elements.
     pub fn args(&self, spec: &str) -> Vec<String> {
         let base = |rel: &str| {
             s(&self.dir.as_ref().expect("@path requires Cli::new/at").as_path().join(rel)).to_owned()
@@ -281,12 +295,15 @@ impl Cli {
             })
             .collect()
     }
+    /// Builds a configured `folo` [`Command`] for `spec`, appending `--json` when `json` is true.
     pub fn cmd(&self, spec: &str, json: bool) -> Command {
         self.build_cmd(folo_cmd(), spec, json)
     }
+    /// Runs `spec` with `--json` and returns `(exit_code, parsed_json_lines, stderr)`.
     pub fn run(&self, spec: &str) -> (i32, Vec<Value>, String) {
         self.run_as(folo_cmd(), spec)
     }
+    /// Runs `spec` without adding `--json` and returns `(exit_code, stdout, stderr)`.
     pub fn run_raw(&self, spec: &str) -> (i32, String, String) {
         let mut cmd = self.cmd(spec, false);
         match self.timeout {
@@ -350,28 +367,33 @@ impl Cli {
             None => run_cmd_json(&mut cmd),
         }
     }
+    /// Runs `spec` with `--json`, asserts exit code `0`, and returns `(json_lines, stderr)`.
     #[track_caller]
     pub fn both(&self, spec: &str) -> (Vec<Value>, String) {
         let (code, lines, stderr) = self.run(spec);
         assert_eq!(code, 0, "{spec}: {stderr}");
         (lines, stderr)
     }
+    /// Runs `spec` with `--json`, asserts exit code `0`, and returns all parsed stdout JSON lines.
     #[track_caller]
     pub fn lines(&self, spec: &str) -> Vec<Value> {
         self.both(spec).0
     }
+    /// Runs `spec` with `--json`, asserts exit code `0` and exactly one stdout JSON record.
     #[track_caller]
     pub fn one(&self, spec: &str) -> Value {
         let lines = self.lines(spec);
         assert_eq!(lines.len(), 1, "{spec}: expected 1 line, got {lines:?}");
         lines.into_iter().next().unwrap()
     }
+    /// Runs `spec` without `--json`, asserts exit code `0`, and returns stdout text.
     #[track_caller]
     pub fn text(&self, spec: &str) -> String {
         let (code, out, err) = self.run_raw(spec);
         assert_eq!(code, 0, "{spec}: {err}");
         out
     }
+    /// Runs `spec` with `--json`, asserts exit code `0`, and returns the final stdout JSON record.
     #[track_caller]
     pub fn ok(&self, spec: &str) -> Value {
         let (code, lines, stderr) = self.run(spec);
@@ -379,6 +401,7 @@ impl Cli {
         assert_eq!(code, 0, "{spec}: {stderr}: {last}");
         last
     }
+    /// Runs `spec` with `--json`, asserts `(exit, error.code)`, and returns the `error` object.
     #[track_caller]
     pub fn err(&self, exit: i32, want: &str, spec: &str) -> Value {
         let (code, lines, stderr) = self.run(spec);
@@ -386,48 +409,57 @@ impl Cli {
         assert_eq!((code, v["error"]["code"].as_str()), (exit, Some(want)), "{spec}: {stderr}: {v}");
         v["error"].clone()
     }
+    /// Like [`Cli::err`], also asserting that `error.message` contains `needle`.
     #[track_caller]
     pub fn err_msg(&self, exit: i32, want: &str, needle: &str, spec: &str) -> Value {
         let e = self.err(exit, want, spec);
         assert!(vs(&e["message"]).contains(needle), "{spec}: want `{needle}` in {e}");
         e
     }
+    /// Runs `spec` and asserts exit code `2` with error code `"invalid_config"`.
     #[track_caller]
     pub fn bad(&self, spec: &str) -> Value {
         self.err(2, "invalid_config", spec)
     }
+    /// Runs `spec` and asserts exit code `2` with error code `"usage"`.
     #[track_caller]
     pub fn usage(&self, spec: &str) -> Value {
         self.err(2, "usage", spec)
     }
+    /// Runs `spec` and asserts exit code `1` with error code `"output_exists"`.
     #[track_caller]
     pub fn exists(&self, spec: &str) -> Value {
         self.err(1, "output_exists", spec)
     }
+    /// Runs each `(exit, code, spec)` case through [`Cli::err`].
     #[track_caller]
     pub fn errs(&self, cases: &[(i32, &str, &str)]) {
         for &(exit, code, spec) in cases {
             self.err(exit, code, spec);
         }
     }
+    /// Runs each `spec` through [`Cli::bad`].
     #[track_caller]
     pub fn bads(&self, cases: &[&str]) {
         for &spec in cases {
             self.bad(spec);
         }
     }
+    /// Runs each `spec` through [`Cli::usage`].
     #[track_caller]
     pub fn usages(&self, cases: &[&str]) {
         for &spec in cases {
             self.usage(spec);
         }
     }
+    /// Runs each `(needle, spec)` case asserting exit `2`, `"invalid_config"`, and `needle` in message.
     #[track_caller]
     pub fn bad_msgs(&self, cases: &[(&str, &str)]) {
         for &(needle, spec) in cases {
             self.err_msg(2, "invalid_config", needle, spec);
         }
     }
+    /// Runs each `(needle, spec)` case asserting exit `2`, `"usage"`, and `needle` in message.
     #[track_caller]
     pub fn usage_msgs(&self, cases: &[(&str, &str)]) {
         for &(needle, spec) in cases {
@@ -510,16 +542,19 @@ pub fn run_cmd_timeout(mut cmd: Command, deadline: Duration) -> (i32, String, St
     (status.code().unwrap_or(-1), read(out), read(err))
 }
 
-/// Interactive JSON-lines child with bounded reads and shutdown.
+/// Interactive JSON-lines child with bounded reads, background stderr draining, and shutdown.
 pub struct JsonPipe {
     child: ChildGuard,
     lines: mpsc::Receiver<String>,
+    stderr: mpsc::Receiver<String>,
 }
 
 impl JsonPipe {
+    /// Spawns `cmd` with piped stdin, stdout, and background-drained stderr.
     pub fn start(cmd: &mut Command) -> Self {
         Self::with_stdin(cmd, Stdio::piped())
     }
+    /// Spawns `cmd` with the given `stdin`, piped JSON stdout, and background-drained stderr.
     pub fn with_stdin(cmd: &mut Command, stdin: Stdio) -> Self {
         let mut child =
             ChildGuard::new(cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
@@ -532,16 +567,26 @@ impl JsonPipe {
                 }
             }
         });
-        Self { child, lines }
+        let mut stderr_r = child.stderr.take().unwrap();
+        let (err_tx, stderr) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr_r.read_to_string(&mut buf);
+            let _ = err_tx.send(buf);
+        });
+        Self { child, lines, stderr }
     }
+    /// Writes `bytes` to the child's stdin and flushes immediately.
     pub fn send(&mut self, bytes: &[u8]) {
         let stdin = self.child.stdin.as_mut().unwrap();
         stdin.write_all(bytes).unwrap();
         stdin.flush().unwrap();
     }
+    /// Reads and parses the next flushed stdout JSON record within [`DEFAULT_TIMEOUT`].
     pub fn next(&self) -> Value {
         self.try_next_within(DEFAULT_TIMEOUT).expect("expected flushed JSON line")
     }
+    /// Reads and parses the next stdout JSON record within `timeout`, returning `None` at EOF.
     pub fn try_next_within(&self, timeout: Duration) -> Option<Value> {
         match self.lines.recv_timeout(timeout) {
             Ok(line) => {
@@ -551,9 +596,11 @@ impl JsonPipe {
             Err(mpsc::RecvTimeoutError::Timeout) => panic!("expected flushed JSON line within {timeout:?}"),
         }
     }
+    /// Closes the child's stdin pipe.
     pub fn eof(&mut self) {
         drop(self.child.stdin.take());
     }
+    /// Sends `SIGINT` after the first prediction record and asserts a clean interrupted `done` event.
     #[cfg(unix)]
     pub fn interrupt_prediction(&self) -> Value {
         assert_match(&self.next(), serde_json::json!({"event":"prediction","frame":0}));
@@ -565,13 +612,12 @@ impl JsonPipe {
         assert_match(&done, w);
         done
     }
+    /// Waits for exit with `expected_code`, verifies stdout EOF, and returns collected stderr.
     pub fn finish(mut self, expected_code: i32) -> String {
         let status = wait_exit_within(&mut self.child, DEFAULT_TIMEOUT).expect("process exit");
         assert_eq!(status.code(), Some(expected_code));
-        let mut stderr = String::new();
-        self.child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
         assert_eq!(self.lines.recv_timeout(DEFAULT_TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected));
-        stderr
+        self.stderr.recv_timeout(DEFAULT_TIMEOUT).expect("stderr drainer finish")
     }
 }
 

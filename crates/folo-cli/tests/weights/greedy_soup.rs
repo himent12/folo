@@ -132,7 +132,7 @@ fn weights_soup_top_k_averages_ranked_inputs_without_greedy_trials() {
     save_quadrant_trio(&t, [1, 2, 3]);
     let s = t.sub("weights soup @corrupted_c.folo @good_b.folo @good_a.folo -o @soup.folo --greedy-data @ds --device cpu --workers 0 --imgsz 64");
     for (k, indices) in [(1, vec![2]), (2, vec![2, 1]), (3, vec![2, 1, 0])] {
-        let rec = s.ok(&format!("--top-k {k}"));
+        let rec = s.one(&format!("--top-k {k}"));
         let (soup, prov) = soup_prov(&t.join("soup.folo"));
         let bias = soup.tensor("head.cls.p5.out.bias").unwrap().to_vec::<f32>().unwrap();
         assert!((bias[0] - if k == 3 { -2.0 / 3.0 } else { 4.0 }).abs() < 1e-6);
