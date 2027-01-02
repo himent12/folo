@@ -23,28 +23,30 @@ fn unfused_sparse_geo_bias_ref(
 ) -> Tensor {
     let (b, n, _) = boxes.dims3().unwrap();
     let (heads, _) = w2.dims2().unwrap();
-    let x1 = boxes.narrow(2, 0, 1).unwrap().reshape([b, n]).unwrap();
-    let y1 = boxes.narrow(2, 1, 1).unwrap().reshape([b, n]).unwrap();
-    let x2 = boxes.narrow(2, 2, 1).unwrap().reshape([b, n]).unwrap();
-    let y2 = boxes.narrow(2, 3, 1).unwrap().reshape([b, n]).unwrap();
-    let cx = x1.add(&x2).unwrap().mul_scalar(0.5).unwrap();
-    let cy = y1.add(&y2).unwrap().mul_scalar(0.5).unwrap();
-    let bw = x2.sub(&x1).unwrap().maximum_scalar(1e-3).unwrap();
-    let bh = y2.sub(&y1).unwrap().maximum_scalar(1e-3).unwrap();
-
-    let cx_i = cx.unsqueeze(2).unwrap();
-    let cx_j = cx.unsqueeze(1).unwrap();
-    let cy_i = cy.unsqueeze(2).unwrap();
-    let cy_j = cy.unsqueeze(1).unwrap();
-    let bw_i = bw.unsqueeze(2).unwrap();
-    let bw_j = bw.unsqueeze(1).unwrap();
-    let bh_i = bh.unsqueeze(2).unwrap();
-    let bh_j = bh.unsqueeze(1).unwrap();
-
-    let abs_dx = cx_i.sub(&cx_j).unwrap().square().unwrap().add_scalar(1e-6).unwrap().sqrt().unwrap();
-    let abs_dy = cy_i.sub(&cy_j).unwrap().square().unwrap().add_scalar(1e-6).unwrap().sqrt().unwrap();
-    let g0 = abs_dx.div(&bw_i).unwrap().add_scalar(1e-3).unwrap().log().unwrap();
-    let g1 = abs_dy.div(&bh_i).unwrap().add_scalar(1e-3).unwrap().log().unwrap();
+    let [x1, y1, x2, y2] = [0, 1, 2, 3].map(|k| boxes.narrow(2, k, 1).unwrap().reshape([b, n]).unwrap());
+    let (cx, cy) =
+        (x1.add(&x2).unwrap().mul_scalar(0.5).unwrap(), y1.add(&y2).unwrap().mul_scalar(0.5).unwrap());
+    let (bw, bh) = (
+        x2.sub(&x1).unwrap().maximum_scalar(1e-3).unwrap(),
+        y2.sub(&y1).unwrap().maximum_scalar(1e-3).unwrap(),
+    );
+    let (cx_i, cx_j, cy_i, cy_j) = (
+        cx.unsqueeze(2).unwrap(),
+        cx.unsqueeze(1).unwrap(),
+        cy.unsqueeze(2).unwrap(),
+        cy.unsqueeze(1).unwrap(),
+    );
+    let (bw_i, bw_j, bh_i, bh_j) = (
+        bw.unsqueeze(2).unwrap(),
+        bw.unsqueeze(1).unwrap(),
+        bh.unsqueeze(2).unwrap(),
+        bh.unsqueeze(1).unwrap(),
+    );
+    let abs_d = |a: &Tensor, b: &Tensor| {
+        a.sub(b).unwrap().square().unwrap().add_scalar(1e-6).unwrap().sqrt().unwrap()
+    };
+    let g0 = abs_d(&cx_i, &cx_j).div(&bw_i).unwrap().add_scalar(1e-3).unwrap().log().unwrap();
+    let g1 = abs_d(&cy_i, &cy_j).div(&bh_i).unwrap().add_scalar(1e-3).unwrap().log().unwrap();
     let g2 = bw_j.div(&bw_i).unwrap().clamp(1e-4, 1e4).unwrap().log().unwrap();
     let g3 = bh_j.div(&bh_i).unwrap().clamp(1e-4, 1e4).unwrap().log().unwrap();
 
@@ -158,44 +160,36 @@ fn sparse_geo_bias_parity_dtypes_shapes_noncontig_and_nof16() {
             let u_scale = 1.0 / ((b * n) as f32).sqrt();
             let u_c = Tensor::rand_uniform([b, heads, n, n], -u_scale, u_scale, &mut rng);
 
-            let (br, w1r, b1r, w2r) = (
-                maybe_leaf_cpu(&boxes_c, grad_boxes),
-                rounded(&w1_c, w1_dt).detach().requires_grad_(),
-                rounded(&b1_c, b1_dt).detach().requires_grad_(),
-                rounded(&w2_c, w2_dt).detach().requires_grad_(),
-            );
             // Run unfused reference on GPU for N=300 so test stays sub-second, CPU for small shapes.
-            let (yr, gr) = if n >= 300 {
-                let bg = maybe_leaf(&boxes_c, dev, DType::F32, grad_boxes);
-                let (w1g, b1g, w2g) = (
-                    leaf(&rounded(&w1_c, w1_dt), dev, DType::F32),
-                    leaf(&rounded(&b1_c, b1_dt), dev, DType::F32),
-                    leaf(&rounded(&w2_c, w2_dt), dev, DType::F32),
-                );
-                let y = unfused_sparse_geo_bias_ref(&bg, &w1g, &b1g, &w2g, 65_520);
-                let g = y.backward_with(&to_dev(&rounded(&u_c, u_dt), dev, DType::F32)).unwrap();
-                (
-                    f32s(&y),
-                    [
-                        grad_boxes.then(|| f32s(g.get(&bg).unwrap())),
-                        Some(f32s(g.get(&w1g).unwrap())),
-                        Some(f32s(g.get(&b1g).unwrap())),
-                        Some(f32s(g.get(&w2g).unwrap())),
-                    ],
-                )
-            } else {
-                let y = unfused_sparse_geo_bias_ref(&br, &w1r, &b1r, &w2r, 65_520);
-                let g = y.backward_with(&rounded(&u_c, u_dt)).unwrap();
-                (
-                    f32s(&y),
-                    [
-                        grad_boxes.then(|| f32s(g.get(&br).unwrap())),
-                        Some(f32s(g.get(&w1r).unwrap())),
-                        Some(f32s(g.get(&b1r).unwrap())),
-                        Some(f32s(g.get(&w2r).unwrap())),
-                    ],
-                )
+            let ref_dev = if n >= 300 { dev } else { folo_core::Device::Cpu };
+            let mk_ref = |t: &Tensor, dt: DType, req: bool| {
+                let r = rounded(t, dt);
+                if ref_dev.is_cpu() {
+                    maybe_leaf_cpu(&r, req)
+                } else {
+                    maybe_leaf(&r, ref_dev, DType::F32, req)
+                }
             };
+            let (br, w1r, b1r, w2r) = (
+                mk_ref(&boxes_c, DType::F32, grad_boxes),
+                mk_ref(&w1_c, w1_dt, true),
+                mk_ref(&b1_c, b1_dt, true),
+                mk_ref(&w2_c, w2_dt, true),
+            );
+            let y_r = unfused_sparse_geo_bias_ref(&br, &w1r, &b1r, &w2r, 65_520);
+            let u_r = rounded(&u_c, u_dt);
+            let g_r = y_r
+                .backward_with(&if ref_dev.is_cpu() { u_r } else { to_dev(&u_r, ref_dev, DType::F32) })
+                .unwrap();
+            let (yr, gr) = (
+                f32s(&y_r),
+                [
+                    grad_boxes.then(|| f32s(g_r.get(&br).unwrap())),
+                    Some(f32s(g_r.get(&w1r).unwrap())),
+                    Some(f32s(g_r.get(&b1r).unwrap())),
+                    Some(f32s(g_r.get(&w2r).unwrap())),
+                ],
+            );
 
             let (bg, w1g, b1g, w2g) = (
                 maybe_leaf(&boxes_c, dev, DType::F32, grad_boxes),
@@ -467,28 +461,27 @@ fn sparse_geo_bias_fd_edges_gradscaler_poison_partial_grads_and_determinism() {
             );
         }
 
-        // DeviceMismatch checks.
-        let (bg, w1g, b1g, w2g) = (
-            leaf(&boxes_c, dev, DType::F32),
-            leaf(&w1_c, dev, DType::F32),
-            leaf(&b1_c, dev, DType::F32),
-            leaf(&w2_c, dev, DType::F32),
-        );
-        assert!(matches!(try_sparse_geo_bias(&bg, &w1_c, &b1g, &w2g), Err(CoreError::DeviceMismatch { .. })));
-        assert!(matches!(try_sparse_geo_bias(&bg, &w1g, &b1_c, &w2g), Err(CoreError::DeviceMismatch { .. })));
-        assert!(matches!(try_sparse_geo_bias(&bg, &w1g, &b1g, &w2_c), Err(CoreError::DeviceMismatch { .. })));
-
-        // ModifiedInPlace on boxes (including narrow view!), w1, b1, w2.
+        // DeviceMismatch & ModifiedInPlace checks (boxes including narrow view, w1, b1, w2).
+        let [bg, w1g, b1g, w2g] = [&boxes_c, &w1_c, &b1_c, &w2_c].map(|t| leaf(t, dev, DType::F32));
+        for res in [
+            try_sparse_geo_bias(&bg, &w1_c, &b1g, &w2g),
+            try_sparse_geo_bias(&bg, &w1g, &b1_c, &w2g),
+            try_sparse_geo_bias(&bg, &w1g, &b1g, &w2_c),
+        ] {
+            assert!(matches!(res, Err(CoreError::DeviceMismatch { .. })));
+        }
         let bx_big = leaf(&Tensor::cat(&[&Tensor::zeros([1, n, 4]), &boxes_c], 0).unwrap(), dev, DType::F32);
         let bx_n = bx_big.narrow(0, 1, b).unwrap();
-        let loss_b = try_sparse_geo_bias(&bx_n, &w1g, &b1g, &w2g).unwrap().unwrap().sum_all().unwrap();
-        assert_modified_in_place(&bx_big, &loss_b);
-        let loss_w1 = try_sparse_geo_bias(&bg, &w1g, &b1g, &w2g).unwrap().unwrap().sum_all().unwrap();
-        assert_modified_in_place(&w1g, &loss_w1);
-        let loss_b1 = try_sparse_geo_bias(&bg, &w1g, &b1g, &w2g).unwrap().unwrap().sum_all().unwrap();
-        assert_modified_in_place(&b1g, &loss_b1);
-        let loss_w2 = try_sparse_geo_bias(&bg, &w1g, &b1g, &w2g).unwrap().unwrap().sum_all().unwrap();
-        assert_modified_in_place(&w2g, &loss_w2);
+        assert_modified_in_place(
+            &bx_big,
+            &try_sparse_geo_bias(&bx_n, &w1g, &b1g, &w2g).unwrap().unwrap().sum_all().unwrap(),
+        );
+        for target in [&w1g, &b1g, &w2g] {
+            assert_modified_in_place(
+                target,
+                &try_sparse_geo_bias(&bg, &w1g, &b1g, &w2g).unwrap().unwrap().sum_all().unwrap(),
+            );
+        }
 
         // NaN upstream grad propagation parity.
         {
@@ -579,37 +572,33 @@ fn sparse_geo_bias_fd_edges_gradscaler_poison_partial_grads_and_determinism() {
         let w2g = dev_unif([heads, h_geo], -0.4, 0.4, dev, DType::F32, &mut rng).requires_grad_();
         let ug = full_on([b, heads, n, n], 0.1, DType::F32, dev);
 
-        // Full (boxes + params) -> 1 fwd, 3 bwd dispatches.
-        let y = assert_ops(&ctx, &["sparse_geo_bias_fwd"], "sgb fwd", || {
-            try_sparse_geo_bias(&bg, &w1g, &b1g, &w2g).unwrap().unwrap()
-        });
-        assert_ops(
-            &ctx,
-            &[
-                "sparse_geo_bias_bwd_boxes",
-                "sparse_geo_bias_bwd_params_part",
-                "sparse_geo_bias_bwd_params_reduce",
-            ],
-            "sgb bwd all",
-            || y.backward_with(&ug).unwrap(),
-        );
-
-        // CDN-style (frozen boxes, params only) -> 1 fwd, 2 bwd dispatches (skips bwd_boxes).
-        let y_cdn = assert_ops(&ctx, &["sparse_geo_bias_fwd"], "sgb cdn fwd", || {
-            try_sparse_geo_bias(&bg.detach(), &w1g, &b1g, &w2g).unwrap().unwrap()
-        });
-        assert_ops(
-            &ctx,
-            &["sparse_geo_bias_bwd_params_part", "sparse_geo_bias_bwd_params_reduce"],
-            "sgb cdn bwd",
-            || y_cdn.backward_with(&ug).unwrap(),
-        );
-
-        // Boxes-only (frozen params) -> 1 fwd, 1 bwd dispatch.
-        let y_b = assert_ops(&ctx, &["sparse_geo_bias_fwd"], "sgb boxes fwd", || {
-            try_sparse_geo_bias(&bg, &w1g.detach(), &b1g.detach(), &w2g.detach()).unwrap().unwrap()
-        });
-        assert_ops(&ctx, &["sparse_geo_bias_bwd_boxes"], "sgb boxes bwd", || y_b.backward_with(&ug).unwrap());
+        // Dispatch collapse: full (1 fwd, 3 bwd), CDN params-only (1 fwd, 2 bwd), boxes-only (1 fwd, 1 bwd).
+        for (lbl, (bx, w1, b1, w2), want_bwd) in [
+            (
+                "all",
+                (bg.clone(), w1g.clone(), b1g.clone(), w2g.clone()),
+                &[
+                    "sparse_geo_bias_bwd_boxes",
+                    "sparse_geo_bias_bwd_params_part",
+                    "sparse_geo_bias_bwd_params_reduce",
+                ][..],
+            ),
+            (
+                "cdn",
+                (bg.detach(), w1g.clone(), b1g.clone(), w2g.clone()),
+                &["sparse_geo_bias_bwd_params_part", "sparse_geo_bias_bwd_params_reduce"][..],
+            ),
+            (
+                "boxes",
+                (bg.clone(), w1g.detach(), b1g.detach(), w2g.detach()),
+                &["sparse_geo_bias_bwd_boxes"][..],
+            ),
+        ] {
+            let y = assert_ops(&ctx, &["sparse_geo_bias_fwd"], &format!("sgb {lbl} fwd"), || {
+                try_sparse_geo_bias(&bx, &w1, &b1, &w2).unwrap().unwrap()
+            });
+            assert_ops(&ctx, want_bwd, &format!("sgb {lbl} bwd"), || y.backward_with(&ug).unwrap());
+        }
 
         // ForwardPlans replay under no_grad (exact 1 dispatch).
         let (bd, w1d, b1d, w2d) = (bg.detach(), w1g.detach(), b1g.detach(), w2g.detach());

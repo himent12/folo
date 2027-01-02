@@ -42,11 +42,8 @@ fn flash_attn_key_mask_causal_empty_rows_isolate_nonfinite() {
         let dims = (b * h, n, hd);
         let mut mask_v = vec![0.0f32; n];
         mask_v[..empty].fill(-1e9);
-        let [q_c, k_c, v_c] =
-            [(); 3].map(|_| Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng).requires_grad_());
-        let go_c = Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng);
-        let o_ref = unfused_masked_attn_ref(&q_c, &k_c, &v_c, &mask_v, 1, (scale, true, 0, false));
-        let gr = bwd_weighted(&o_ref, &go_c);
+        let (q_c, k_c, v_c, o_ref, go_c, gr) =
+            rand_qkv_masked((b, h, n, n, hd), &mask_v, 1, (scale, true, 0, false), (0.5, 0.5), &mut rng);
 
         for poison in [Poison::FutureK, Poison::FutureV, Poison::EmptyQ, Poison::EmptyDo] {
             let bad = |t: &Tensor, on: Poison, rows| {
@@ -60,10 +57,9 @@ fn flash_attn_key_mask_causal_empty_rows_isolate_nonfinite() {
             for (mname, dev, dt, is_tc, tol) in tc.parity_targets(5e-4, 2e-2) {
                 let tag = format!("empty rows {poison:?} ({mname} b={b} n={n} empty={empty} hd={hd})");
                 let ctx = if mname == "F16 non-TC" { &*tc.ctx_notc } else { &*tc.ctx_tc };
-                let [qg, kg, vg] = [&q_p, &k_p, &v_p].map(|t| leaf(t, dev, dt));
-                let mg = gpu_vec(mask_v.clone(), [1, n], dev, DType::F32);
-                let og = try_flash_attn_key_mask(&qg, &kg, &vg, &mg, scale, true, 0, false).unwrap().unwrap();
-                let (gg, bops) = trace_ops(ctx, || bwd_weighted(&og, &to_dev(&go_p, dev, dt)));
+                let (qg, kg, vg, gog, mg) = upload_qkv_m((&q_p, &k_p, &v_p, &go_p), &mask_v, [1, n], dev, dt);
+                let og = fa_mask(&qg, &kg, &vg, &mg, (scale, true, 0, false));
+                let (gg, bops) = trace_ops(ctx, || bwd_weighted(&og, &gog));
                 if is_tc {
                     assert_bwd_coop_ops(&bops, &tag);
                 }

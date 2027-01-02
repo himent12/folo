@@ -106,6 +106,27 @@ fn as_vec_buf(prepared: &Option<(OwnedDense, crate::DType)>) -> Option<(&wgpu::B
     prepared.as_ref().map(|(d, dt)| (d.raw(), *dt))
 }
 
+fn opt_dense_if(
+    ctx: &GpuContext,
+    t: Option<&Tensor>,
+    active: bool,
+    op: &'static str,
+) -> Result<Option<OwnedDense>> {
+    t.filter(|_| active).map(|x| owned_dense_tensor(ctx, x, op)).transpose()
+}
+
+fn has_f16(dts: &[CoreDType], opts: &[Option<&Tensor>]) -> bool {
+    dts.iter().copied().chain(opts.iter().flatten().map(|t| t.dtype())).any(|dt| dt == CoreDType::F16)
+}
+
+fn token_batch_seq_d(dims: &[usize]) -> Option<(usize, usize, usize)> {
+    if dims.len() < 2 {
+        return None;
+    }
+    let s_len = dims[1..dims.len() - 1].iter().try_fold(1usize, |a, &v| a.checked_mul(v))?;
+    Some((dims[0], s_len, dims[dims.len() - 1]))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach_gated_res_bwd(
     ctx: &GpuContext,
@@ -185,21 +206,9 @@ fn attach_gated_res_bwd(
             let dgt_buf = need_gate.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, d)).transpose()?;
             let _p = profile::scope(|| format!("gated_res_bwd {outer}x{d} {g_dt:?}->{d_dt:?}"));
             let gd = owned_dense_tensor(&ctx_bwd, &g_work, OP_BWD)?;
-            let dd_in = delta_saved
-                .as_ref()
-                .filter(|_| total > 0)
-                .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
-                .transpose()?;
-            let dbi = db_saved
-                .as_ref()
-                .filter(|_| total > 0)
-                .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
-                .transpose()?;
-            let gti = gate_saved
-                .as_ref()
-                .filter(|_| total > 0)
-                .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
-                .transpose()?;
+            let dd_in = opt_dense_if(&ctx_bwd, delta_saved.as_ref(), total > 0, OP_BWD)?;
+            let dbi = opt_dense_if(&ctx_bwd, db_saved.as_ref(), total > 0, OP_BWD)?;
+            let gti = opt_dense_if(&ctx_bwd, gate_saved.as_ref(), total > 0, OP_BWD)?;
             gated_residual_add_backward(
                 &ctx_bwd,
                 gd.raw(),
@@ -295,21 +304,9 @@ fn attach_norm_res_ln_bwd(
         let db_buf = need_b.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, d)).transpose()?;
         let _p = profile::scope(|| format!("norm_res_bwd {outer}x{d} {x_dt:?}<-{g_dt:?}"));
         let gd = owned_dense_tensor(&ctx_bwd, &g_work, OP_BWD)?;
-        let xd = t1_saved
-            .as_ref()
-            .filter(|_| total > 0)
-            .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
-            .transpose()?;
-        let sd = stats_saved
-            .as_ref()
-            .filter(|_| total > 0)
-            .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
-            .transpose()?;
-        let wd = w_saved
-            .as_ref()
-            .filter(|_| total > 0)
-            .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
-            .transpose()?;
+        let xd = opt_dense_if(&ctx_bwd, t1_saved.as_ref(), total > 0, OP_BWD)?;
+        let sd = opt_dense_if(&ctx_bwd, stats_saved.as_ref(), total > 0, OP_BWD)?;
+        let wd = opt_dense_if(&ctx_bwd, w_saved.as_ref(), total > 0, OP_BWD)?;
         norm_residual_ln_backward(
             &ctx_bwd,
             xd.as_ref().map(OwnedDense::raw),
@@ -365,14 +362,10 @@ fn try_norm_residual_impl(
         return Ok(None);
     }
     let x_dims = x.dims();
-    let batch = x_dims[0];
-    let d = x_dims[x_dims.len() - 1];
+    let Some((batch, s_len, d)) = token_batch_seq_d(x_dims) else { return Ok(None) };
     if d == 0 {
         return Ok(None);
     }
-    let Some(s_len) = x_dims[1..x_dims.len() - 1].iter().try_fold(1usize, |a, &v| a.checked_mul(v)) else {
-        return Ok(None);
-    };
     if let Some(db) = delta_bias
         && (db.device() != dev || !is_gpu_float(db.dtype()) || db.dims() != [d])
     {
@@ -411,11 +404,7 @@ fn try_norm_residual_impl(
         return Ok(None);
     }
 
-    let need_f16 = [Some(x_dt), Some(d_dt), Some(y_dtype)]
-        .into_iter()
-        .flatten()
-        .chain([delta_bias, gate, scale, shift].into_iter().flatten().map(Tensor::dtype))
-        .any(|dt| dt == CoreDType::F16);
+    let need_f16 = has_f16(&[x_dt, d_dt, y_dtype], &[delta_bias, gate, scale, shift]);
     let min_bufs = if track_ln { 9 } else { 8 };
     let Some(ctx) = ctx_ready(dev, min_bufs, need_f16) else { return Ok(None) };
     let Some(outer) = batch.checked_mul(s_len) else { return Ok(None) };
@@ -610,22 +599,13 @@ fn try_gated_res_add_impl(
         };
         (b, c, hw, c, gb)
     } else {
-        if x.rank() < 2 {
-            return Ok(None);
-        }
-        let x_dims = x.dims();
-        let b = x_dims[0];
-        let d = x_dims[x_dims.len() - 1];
-        let Some(s_len) = x_dims[1..x_dims.len() - 1].iter().try_fold(1usize, |a, &v| a.checked_mul(v))
-        else {
-            return Ok(None);
-        };
+        let Some((b, s_len, d)) = token_batch_seq_d(x.dims()) else { return Ok(None) };
         let gb = match gate {
             Some(g) => {
                 if g.device() != dev || !is_gpu_float(g.dtype()) {
                     return Ok(None);
                 }
-                let Some(bc) = is_token_param_shape(g.dims(), x_dims) else { return Ok(None) };
+                let Some(bc) = is_token_param_shape(g.dims(), x.dims()) else { return Ok(None) };
                 bc
             }
             None => false,
@@ -648,11 +628,7 @@ fn try_gated_res_add_impl(
     }
     let need_param_bwd =
         track && (delta_bias.is_some_and(Tensor::requires_grad) || gate.is_some_and(Tensor::requires_grad));
-    let need_f16 = [Some(x_dt), Some(d_dt), Some(out_dtype)]
-        .into_iter()
-        .flatten()
-        .chain([delta_bias, gate].into_iter().flatten().map(Tensor::dtype))
-        .any(|dt| dt == CoreDType::F16);
+    let need_f16 = has_f16(&[x_dt, d_dt, out_dtype], &[delta_bias, gate]);
     let min_bufs = if need_param_bwd { 7 } else { 5 };
     let Some(ctx) = ctx_ready(dev, min_bufs, need_f16) else { return Ok(None) };
     let Some(outer) = batch.checked_mul(mid) else { return Ok(None) };

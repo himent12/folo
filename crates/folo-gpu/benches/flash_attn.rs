@@ -73,14 +73,7 @@ struct Attention {
 
 impl Attention {
     fn new(ctx: &GpuContext, cfg: FlashAttnConfig, inputs: &[Vec<f32>; 4]) -> Self {
-        let up = |vals: &[f32]| match cfg.dtype {
-            DType::F32 => ctx.upload(bytemuck::cast_slice(vals)).unwrap(),
-            DType::F16 => {
-                let b: Vec<u8> = vals.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
-                ctx.upload(&b).unwrap()
-            }
-        };
-        let [q, k, v, go] = inputs.each_ref().map(|x| up(x));
+        let [q, k, v, go] = inputs.each_ref().map(|x| common::upload_f32_as(ctx, x, cfg.dtype));
         let alloc = || ctx.alloc(cfg.dtype.bytes(inputs[0].len())).unwrap();
         let lse = ctx.alloc(DType::F32.bytes(cfg.b * cfg.heads * cfg.n_q)).unwrap();
         Self { cfg, q, k, v, go, o: alloc(), lse, dq: alloc(), dk: alloc(), dv: alloc() }

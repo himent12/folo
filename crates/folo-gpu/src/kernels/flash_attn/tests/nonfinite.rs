@@ -1,14 +1,16 @@
 //! `NaN`, `Inf`, dead rows and extreme logits on every kernel family, against a CPU reference that touches a value
 //! only where the attention does.
 
-use super::{read, test_cfg, upload};
+use super::test_cfg;
 use crate::DType;
 use crate::context::{GpuContext, GpuOptions};
 use crate::kernels::flash_attn::{
     FlashAttnConfig, FlashAttnGradOut, KeyMask, bwd_coop, flash_attn_backward_masked,
     flash_attn_forward_masked, fwd_coop,
 };
-use crate::tests::{Rng, f16_round, read_pod, sg_guard, upload_pod};
+use crate::tests::{
+    Rng, f16_round, read_dtype as read, read_pod, sg_guard, upload_dtype as upload, upload_pod,
+};
 
 const OUTPUTS: [&str; 5] = ["O", "LSE", "dQ", "dK", "dV"];
 const INPUTS: [&str; 4] = ["Q", "K", "V", "dO"];
@@ -72,7 +74,7 @@ fn reference(job: &Job, dtype: DType) -> [Vec<f32>; 5] {
 
 fn run(ctx: &GpuContext, job: &Job, dtype: DType) -> [Vec<f32>; 5] {
     let cfg = FlashAttnConfig { dtype, ..job.cfg };
-    let [q, k, v, go] = [0, 1, 2, 3].map(|i| upload(ctx, dtype, &job.x[i]));
+    let [q, k, v, go] = [0, 1, 2, 3].map(|i| upload(ctx, &job.x[i], dtype));
     let mask = upload_pod(ctx, if job.mask.is_empty() { &[0.0][..] } else { &job.mask });
     let km = (!job.mask.is_empty()).then_some(KeyMask { buf: mask.raw(), num_win: 1 });
     let (nq, nkv) = (job.x[0].len(), job.x[1].len());
@@ -84,7 +86,7 @@ fn run(ctx: &GpuContext, job: &Job, dtype: DType) -> [Vec<f32>; 5] {
     let out = FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) };
     let (qr, kr, vr) = (q.raw(), k.raw(), v.raw());
     flash_attn_backward_masked(ctx, qr, kr, vr, o.raw(), go.raw(), lse.raw(), km, out, cfg).unwrap();
-    let get = |buf: &crate::GpuBuffer, n| read(ctx, dtype, buf.raw(), n);
+    let get = |buf: &crate::GpuBuffer, n| read(ctx, buf.raw(), n, dtype);
     [get(&o, nq), read_pod(ctx, lse.raw(), rows), get(&dq, nq), get(&dk, nkv), get(&dv, nkv)]
 }
 

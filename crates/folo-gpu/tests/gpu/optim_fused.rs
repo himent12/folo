@@ -89,6 +89,32 @@ fn build_llrd_model(
     (FlatVecModel(live), FlatVecModel(ema), groups, all)
 }
 
+fn assert_llrd_close(
+    ps_c: &[Tensor],
+    ps_g: &[Tensor],
+    em: Option<(&ModelEma<FlatVecModel>, &ModelEma<FlatVecModel>)>,
+    tag: &str,
+) {
+    for (i, (pc, pg)) in ps_c.iter().zip(ps_g).enumerate() {
+        assert_close(pg, pc, 1e-5, 1e-5, &format!("{tag} param[{i}]"));
+    }
+    if let Some((ec, eg)) = em {
+        for ((_, c), (_, g)) in ec.module().0.iter().zip(&eg.module().0) {
+            assert_close(g, c, 1e-5, 1e-5, &format!("{tag} EMA"));
+        }
+    }
+}
+
+fn fill_pair_grads(ps_c: &[Tensor], ps_g: &[Tensor], dev: Device, std: f32, rng: &mut Rng) -> (Grads, Grads) {
+    let (mut gc, mut gg) = (Grads::default(), Grads::default());
+    for (pc, pg) in ps_c.iter().zip(ps_g) {
+        let h = Tensor::randn(pc.dims(), 0.0, std, rng);
+        gg.insert(pg, to_dev(&h, dev, DType::F32));
+        gc.insert(pc, h);
+    }
+    (gc, gg)
+}
+
 #[test]
 fn hetero_llrd_adamw_sgd_and_ema_packed_match_cpu() {
     let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
@@ -154,12 +180,7 @@ fn hetero_llrd_adamw_sgd_and_ema_packed_match_cpu() {
             op_names(&ops_ema)
         );
     }
-    for (i, (pc, pg)) in ps_c.iter().zip(&ps_g).enumerate() {
-        assert_close(pg, pc, 1e-5, 1e-5, &format!("26-LLRD AdamW param[{i}]"));
-    }
-    for ((_, ec), (_, eg)) in em_c.module().0.iter().zip(&em_g.module().0) {
-        assert_close(eg, ec, 1e-5, 1e-5, "EMA param");
-    }
+    assert_llrd_close(&ps_c, &ps_g, Some((&em_c, &em_g)), "26-LLRD AdamW");
 
     // 2. Heterogeneous LLRD SGD (coupled, decoupled, cautious-wd, with & without momentum & Nesterov).
     for (decoupled, cautious_wd, mom, nes) in [
@@ -188,13 +209,7 @@ fn hetero_llrd_adamw_sgd_and_ema_packed_match_cpu() {
         let want_sgd = expected_dispatches(sgd_al, sgd_un, sgd_j);
         let expected_sgd_name = if sgd_j >= 2 { "optim_many_hetero" } else { "optim" };
         for _ in 0..3 {
-            let mut gc = Grads::default();
-            let mut gg = Grads::default();
-            for (pc, pg) in ps_c.iter().zip(&ps_g) {
-                let h = Tensor::randn(pc.dims(), 0.0, 0.25, &mut rng);
-                gg.insert(pg, to_dev(&h, dev, DType::F32));
-                gc.insert(pc, h);
-            }
+            let (gc, gg) = fill_pair_grads(&ps_c, &ps_g, dev, 0.25, &mut rng);
             oc.step(&gc).unwrap();
             let (_, ops) = trace_ops(&ctx, || og.step(&gg).unwrap());
             assert!(
@@ -203,15 +218,7 @@ fn hetero_llrd_adamw_sgd_and_ema_packed_match_cpu() {
                 op_names(&ops)
             );
         }
-        for (i, (pc, pg)) in ps_c.iter().zip(&ps_g).enumerate() {
-            assert_close(
-                pg,
-                pc,
-                1e-5,
-                1e-5,
-                &format!("LLRD SGD ({decoupled},{cautious_wd},{mom},{nes})[{i}]"),
-            );
-        }
+        assert_llrd_close(&ps_c, &ps_g, None, &format!("LLRD SGD ({decoupled},{cautious_wd},{mom},{nes})"));
     }
 
     // 3. Direct `ema_update_many_capped` parity across > EMA_MAX_PAIRS tensors (aligned + odd + empty).
@@ -473,58 +480,39 @@ fn optim_public_apis_reject_rw_aliasing_and_validate_portable_wgsl() {
         upload_pod(&ctx, &[0u32]),
     );
 
-    // ema_update_many / ema_update_many_capped: reject duplicate writes and read/write overlap.
-    assert!(ema_update_many(&ctx, &[(b0.raw(), b0.raw(), 4)], 0.9, 0.1).is_err());
-    assert!(ema_update_many(&ctx, &[(b0.raw(), b1.raw(), 4), (b0.raw(), b2.raw(), 4)], 0.9, 0.1).is_err());
-    assert!(
-        ema_update_many_capped(&ctx, &[(b0.raw(), b1.raw(), 4), (b1.raw(), b2.raw(), 4)], 0.9, 0.1, 4)
-            .is_err()
-    );
-
-    // optimizer_step_many_hetero: reject duplicate writable targets and grad aliasing param/state.
+    // Reject duplicate writable targets and read/write overlaps across all multi-tensor APIs.
     let sgd = OptimUpdate::Sgd { lr: 0.1, momentum: 0.9, weight_decay: 0.0, nesterov: false };
     let item = |p, g, s0| ManyHeteroItem { p, g, s0: Some(s0), s1: None, n: 4, update: sgd };
-    assert!(optimizer_step_many_hetero(&ctx, &[item(b0.raw(), b0.raw(), b1.raw())]).is_err());
-    assert!(optimizer_step_many_hetero(&ctx, &[item(b0.raw(), b1.raw(), b0.raw())]).is_err());
-    assert!(
+    for r in [
+        ema_update_many(&ctx, &[(b0.raw(), b0.raw(), 4)], 0.9, 0.1),
+        ema_update_many(&ctx, &[(b0.raw(), b1.raw(), 4), (b0.raw(), b2.raw(), 4)], 0.9, 0.1),
+        ema_update_many_capped(&ctx, &[(b0.raw(), b1.raw(), 4), (b1.raw(), b2.raw(), 4)], 0.9, 0.1, 4),
+        optimizer_step_many_hetero(&ctx, &[item(b0.raw(), b0.raw(), b1.raw())]),
+        optimizer_step_many_hetero(&ctx, &[item(b0.raw(), b1.raw(), b0.raw())]),
         optimizer_step_many_hetero(
             &ctx,
-            &[item(b0.raw(), b2.raw(), b1.raw()), item(b3.raw(), b0.raw(), b2.raw())]
-        )
-        .is_err()
-    );
-
-    // unscale_check_and_norm_many: reject write/write & read/write overlaps; allow duplicate read-only x.
-    assert!(
-        unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4), (b0.raw(), 4)], 1.0, true, None, sc0.raw())
-            .is_err()
-    );
-    assert!(
-        unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4)], 1.0, true, Some(b0.raw()), sc0.raw()).is_err()
-    );
-    assert!(
-        unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4)], 1.0, false, Some(sc0.raw()), sc0.raw()).is_err()
-    );
-    assert!(unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4)], 1.0, false, None, b0.raw()).is_err());
+            &[item(b0.raw(), b2.raw(), b1.raw()), item(b3.raw(), b0.raw(), b2.raw())],
+        ),
+        unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4), (b0.raw(), 4)], 1.0, true, None, sc0.raw()),
+        unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4)], 1.0, true, Some(b0.raw()), sc0.raw()),
+        unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4)], 1.0, false, Some(sc0.raw()), sc0.raw()),
+        unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4)], 1.0, false, None, b0.raw()),
+        reduce_scaled_norm(&ctx, sc0.raw(), 1, sc0.raw()),
+        reduce_scaled_norm_clip(&ctx, sc0.raw(), 1, 1.0, sc0.raw(), sc1.raw(), sc2.raw()),
+        reduce_scaled_norm_clip(&ctx, sc0.raw(), 1, 1.0, sc1.raw(), sc1.raw(), sc2.raw()),
+        reduce_scaled_norm_clip(&ctx, sc0.raw(), 1, 1.0, sc1.raw(), sc2.raw(), sc2.raw()),
+        scale_many(&ctx, &[(b0.raw(), 4), (b0.raw(), 4)], sc1.raw(), sc2.raw()),
+        scale_many(&ctx, &[(b0.raw(), 4)], b0.raw(), sc2.raw()),
+        unscale_check_many(&ctx, &[(b0.raw(), 4), (b0.raw(), 4)], 1.0, fl.raw()),
+        unscale_check_many(&ctx, &[(b0.raw(), 4)], 1.0, b0.raw()),
+    ] {
+        assert!(r.is_err());
+    }
+    // Duplicate read-only inputs are valid.
     let part2 = ctx.alloc(16).unwrap();
     unscale_check_and_norm_many(&ctx, &[(b0.raw(), 4), (b0.raw(), 4)], 1.0, false, None, part2.raw())
         .unwrap();
-
-    // reduce_scaled_norm / reduce_scaled_norm_clip / scale_many / unscale_check_many.
-    assert!(reduce_scaled_norm(&ctx, sc0.raw(), 1, sc0.raw()).is_err());
-    for (o, f1, f2) in [
-        (sc0.raw(), sc1.raw(), sc2.raw()),
-        (sc1.raw(), sc1.raw(), sc2.raw()),
-        (sc1.raw(), sc2.raw(), sc2.raw()),
-    ] {
-        assert!(reduce_scaled_norm_clip(&ctx, sc0.raw(), 1, 1.0, o, f1, f2).is_err());
-    }
-    assert!(scale_many(&ctx, &[(b0.raw(), 4), (b0.raw(), 4)], sc1.raw(), sc2.raw()).is_err());
-    assert!(scale_many(&ctx, &[(b0.raw(), 4)], b0.raw(), sc2.raw()).is_err());
-    // Read-only f1 == f2 is valid.
     scale_many(&ctx, &[(b0.raw(), 4)], sc1.raw(), sc1.raw()).unwrap();
-    assert!(unscale_check_many(&ctx, &[(b0.raw(), 4), (b0.raw(), 4)], 1.0, fl.raw()).is_err());
-    assert!(unscale_check_many(&ctx, &[(b0.raw(), 4)], 1.0, b0.raw()).is_err());
 
     // Execute every `(write_unscaled, has_flag, vec4)` variant of `unscale_check_and_norm_many`
     // across normal, all-zero, and non-finite inputs to verify uniform WGSL compilation + execution.
@@ -568,44 +556,50 @@ fn optim_public_apis_reject_rw_aliasing_and_validate_portable_wgsl() {
     assert_registered(&ctx, "optim_alias_and_uniformity");
 }
 
+fn run_llrd_amp_step(
+    dev: Device,
+    ctx: &GpuContext,
+    depths: usize,
+    seed: u64,
+    (grad_std, max_norm, deferred): (f32, f64, bool),
+    tag: &str,
+) -> Vec<folo_gpu::TracedOp> {
+    let (live_c, ema_c, grps_c, ps_c) = build_llrd_model(Device::Cpu, depths, seed);
+    let (live_g, ema_g, grps_g, ps_g) = build_llrd_model(dev, depths, seed);
+    let (mut oc, mut og) = (AdamW::new(grps_c).unwrap(), AdamW::new(grps_g).unwrap());
+    let (mut ec, mut eg) = (ModelEma::new(ema_c, &live_c).unwrap(), ModelEma::new(ema_g, &live_g).unwrap());
+    let (mut acc_c, mut acc_g) = (GradAccumulator::new(&ps_c), GradAccumulator::new(&ps_g));
+    let (gc, gg) = fill_pair_grads(&ps_c, &ps_g, dev, grad_std, &mut Rng::seed(seed + 1));
+    acc_c.add_owned(gc).unwrap();
+    acc_g.add_owned(gg).unwrap();
+    let inv = 1.0f32 / 65536.0;
+    assert!(acc_c.unscale_clip(inv, max_norm).unwrap());
+    let (_, ops) = trace_ops(ctx, || {
+        if deferred {
+            let plan = acc_g.unscale_clip_device_prepare(inv, max_norm).unwrap().unwrap();
+            let dl = folo_gpu::download_deferred(ctx, plan.finite_scalar()).unwrap();
+            plan.apply().unwrap();
+            ctx.flush();
+            assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
+        } else {
+            assert!(acc_g.unscale_clip(inv, max_norm).unwrap());
+        }
+        og.step(&acc_g).unwrap();
+        eg.update(&live_g).unwrap();
+    });
+    oc.step(&acc_c).unwrap();
+    ec.update(&live_c).unwrap();
+    assert_llrd_close(&ps_c, &ps_g, Some((&ec, &eg)), tag);
+    ops
+}
+
 #[test]
 fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
     // 1. 8-buffer WebGPU fallback cap (exercises J<=2 AdamW/SGD-mom, J<=4 EMA/SGD-nomom, J<=6/7 norm/scale).
     {
         let _cap = with_slots_cap(8);
         let Some((dev, ctx)) = private_dev() else { return };
-        let (live_c, ema_c, grps_c, ps_c) = build_llrd_model(Device::Cpu, 6, 7300);
-        let (live_g, ema_g, grps_g, ps_g) = build_llrd_model(dev, 6, 7300);
-        let (mut oc, mut og) = (AdamW::new(grps_c).unwrap(), AdamW::new(grps_g).unwrap());
-        let (mut ec, mut eg) =
-            (ModelEma::new(ema_c, &live_c).unwrap(), ModelEma::new(ema_g, &live_g).unwrap());
-        let mut acc_c = GradAccumulator::new(&ps_c);
-        let mut acc_g = GradAccumulator::new(&ps_g);
-
-        let mut rng = Rng::seed(7301);
-        let (mut gc, mut gg) = (Grads::default(), Grads::default());
-        for (pc, pg) in ps_c.iter().zip(&ps_g) {
-            let h = Tensor::randn(pc.dims(), 0.0, 4096.0, &mut rng);
-            gg.insert(pg, to_dev(&h, dev, DType::F32));
-            gc.insert(pc, h);
-        }
-        acc_c.add_owned(gc).unwrap();
-        acc_g.add_owned(gg).unwrap();
-        let inv = 1.0f32 / 65536.0;
-        assert!(acc_c.unscale_clip(inv, 0.5).unwrap());
-
-        let (_, ops) = trace_ops(&ctx, || {
-            let plan = acc_g.unscale_clip_device_prepare(inv, 0.5).unwrap().unwrap();
-            let dl = folo_gpu::download_deferred(&ctx, plan.finite_scalar()).unwrap();
-            plan.apply().unwrap();
-            ctx.flush();
-            assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
-            og.step(&acc_g).unwrap();
-            eg.update(&live_g).unwrap();
-        });
-        oc.step(&acc_c).unwrap();
-        ec.update(&live_c).unwrap();
-
+        let ops = run_llrd_amp_step(dev, &ctx, 6, 7300, (4096.0, 0.5, true), "8buf");
         // Verify EVERY dispatched multi-tensor kernel stayed within <= 8 storage buffers!
         for op in &ops {
             let j = parse_spec_u32(&op.spec, "J").unwrap_or(0);
@@ -623,12 +617,6 @@ fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
                 _ => {}
             }
         }
-        for (i, (pc, pg)) in ps_c.iter().zip(&ps_g).enumerate() {
-            assert_close(pg, pc, 1e-5, 1e-5, &format!("8buf AdamW[{i}]"));
-        }
-        for ((_, c), (_, g)) in ec.module().0.iter().zip(&eg.module().0) {
-            assert_close(g, c, 1e-5, 1e-5, "8buf EMA");
-        }
         assert_registered(&ctx, "8buf_webgpu");
     }
 
@@ -639,13 +627,7 @@ fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
         let (_, _, grps_c, ps_c) = build_llrd_model(Device::Cpu, 3, 7310);
         let (_, _, grps_g, ps_g) = build_llrd_model(dev, 3, 7310);
         let (mut oc, mut og) = (AdamW::new(grps_c).unwrap(), AdamW::new(grps_g).unwrap());
-        let mut rng = Rng::seed(7311);
-        let (mut gc, mut gg) = (Grads::default(), Grads::default());
-        for (pc, pg) in ps_c.iter().zip(&ps_g) {
-            let h = Tensor::randn(pc.dims(), 0.0, 0.2, &mut rng);
-            gg.insert(pg, to_dev(&h, dev, DType::F32));
-            gc.insert(pc, h);
-        }
+        let (gc, gg) = fill_pair_grads(&ps_c, &ps_g, dev, 0.2, &mut Rng::seed(7311));
         oc.step(&gc).unwrap();
         let (_, ops) = trace_ops(&ctx, || og.step(&gg).unwrap());
         assert!(
@@ -653,9 +635,7 @@ fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
             "expected single-tensor fallback at 4 slots, got {:?}",
             op_names(&ops)
         );
-        for (i, (pc, pg)) in ps_c.iter().zip(&ps_g).enumerate() {
-            assert_close(pg, pc, 1e-5, 1e-5, &format!("4buf AdamW[{i}]"));
-        }
+        assert_llrd_close(&ps_c, &ps_g, None, "4buf AdamW");
         assert_registered(&ctx, "4buf_fallback");
     }
 
@@ -664,40 +644,12 @@ fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
         let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let Some((dev, ctx)) = private_no_f16_dev() else { return };
         assert!(!ctx.caps().shader_f16);
-        let (live_c, ema_c, grps_c, ps_c) = build_llrd_model(Device::Cpu, 4, 7320);
-        let (live_g, ema_g, grps_g, ps_g) = build_llrd_model(dev, 4, 7320);
-        let (mut oc, mut og) = (AdamW::new(grps_c).unwrap(), AdamW::new(grps_g).unwrap());
-        let (mut ec, mut eg) =
-            (ModelEma::new(ema_c, &live_c).unwrap(), ModelEma::new(ema_g, &live_g).unwrap());
-        let mut acc_c = GradAccumulator::new(&ps_c);
-        let mut acc_g = GradAccumulator::new(&ps_g);
-        let mut rng = Rng::seed(7321);
-        let (mut gc, mut gg) = (Grads::default(), Grads::default());
-        for (pc, pg) in ps_c.iter().zip(&ps_g) {
-            let h = Tensor::randn(pc.dims(), 0.0, 2048.0, &mut rng);
-            gg.insert(pg, to_dev(&h, dev, DType::F32));
-            gc.insert(pc, h);
-        }
-        acc_c.add_owned(gc).unwrap();
-        acc_g.add_owned(gg).unwrap();
-        let inv = 1.0f32 / 65536.0;
-        assert!(acc_c.unscale_clip(inv, 1.0).unwrap());
-        assert!(acc_g.unscale_clip(inv, 1.0).unwrap());
-        oc.step(&acc_c).unwrap();
-        og.step(&acc_g).unwrap();
-        ec.update(&live_c).unwrap();
-        eg.update(&live_g).unwrap();
-        for (i, (pc, pg)) in ps_c.iter().zip(&ps_g).enumerate() {
-            assert_close(pg, pc, 1e-5, 1e-5, &format!("no_f16 AdamW[{i}]"));
-        }
-        for ((_, c), (_, g)) in ec.module().0.iter().zip(&eg.module().0) {
-            assert_close(g, c, 1e-5, 1e-5, "no_f16 EMA");
-        }
+        let _ = run_llrd_amp_step(dev, &ctx, 4, 7320, (2048.0, 1.0, false), "no_f16");
         // Also exercise raw `optimizer_step_many_hetero` directly on `!shader_f16`.
-        let p_b = upload_pod(&ctx, &[1.0f32, 2.0, 3.0, 4.0]);
-        let g_b = upload_pod(&ctx, &[0.5f32, -0.5, 0.25, -0.25]);
-        let p2_b = upload_pod(&ctx, &[2.0f32, 3.0, 4.0]);
-        let g2_b = upload_pod(&ctx, &[0.1f32, 0.2, 0.3]);
+        let [p_b, g_b, p2_b, g2_b] =
+            [&[1.0f32, 2.0, 3.0, 4.0][..], &[0.5, -0.5, 0.25, -0.25], &[2.0, 3.0, 4.0], &[0.1, 0.2, 0.3]]
+                .map(|v| upload_pod(&ctx, v));
+        let sgd = |lr, weight_decay| OptimUpdate::Sgd { lr, momentum: 0.0, weight_decay, nesterov: false };
         optimizer_step_many_hetero(
             &ctx,
             &[
@@ -707,7 +659,7 @@ fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
                     s0: None,
                     s1: None,
                     n: 4,
-                    update: OptimUpdate::Sgd { lr: 0.1, momentum: 0.0, weight_decay: 0.01, nesterov: false },
+                    update: sgd(0.1, 0.01),
                 },
                 ManyHeteroItem {
                     p: p2_b.raw(),
@@ -715,7 +667,7 @@ fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
                     s0: None,
                     s1: None,
                     n: 3,
-                    update: OptimUpdate::Sgd { lr: 0.05, momentum: 0.0, weight_decay: 0.0, nesterov: false },
+                    update: sgd(0.05, 0.0),
                 },
             ],
         )

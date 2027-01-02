@@ -85,49 +85,61 @@ fn weight_io(spec: &Spec, with_grad: bool) -> String {
     s
 }
 
+/// Emit 4-lane guarded quad statements (`lane 0` always live inside `p_dim > q*4`, lanes `1..4` guarded by `p_dim`).
+fn emit_quad_lanes(out: &mut String, q: u32, ind: &str, lane: impl Fn(u32, &str) -> String) {
+    const COMP: [&str; 4] = ["x", "y", "z", "w"];
+    let p0 = q * 4;
+    let inner = if q == 0 { ind.to_string() } else { format!("{ind}  ") };
+    if q > 0 {
+        let _ = writeln!(out, "{ind}if (p_dim > {p0}u) {{");
+    }
+    let _ = writeln!(out, "{inner}{}", lane(p0, COMP[0]));
+    for k in 1..4u32 {
+        let pk = p0 + k;
+        let _ = writeln!(out, "{inner}if ({pk}u < p_dim) {{ {} }}", lane(pk, COMP[k as usize]));
+    }
+    if q > 0 {
+        let _ = writeln!(out, "{ind}}}");
+    }
+}
+
 /// Emit cooperative workgroup load of `sh_w2[q * 32u + h]` (packing 4 heads per `vec4<f32>`).
 fn emit_load_sh_w2(wg: u32, n_quads: u32) -> String {
-    let mut s = String::new();
     let limit = match n_quads {
-        1 => "h_dim".to_string(),
-        2 => "2u * h_dim".to_string(),
-        _ => "((p_dim + 3u) >> 2u) * h_dim".to_string(),
+        1 => "h_dim",
+        2 => "2u * h_dim",
+        _ => "((p_dim + 3u) >> 2u) * h_dim",
     };
-    let loop_hdr = if n_quads * 32 <= wg {
+    let mut s = if n_quads * 32 <= wg {
         format!("  if (lid < {limit}) {{\n    let idx = lid;\n")
     } else {
         format!("  for (var idx = lid; idx < {limit}; idx += {wg}u) {{\n")
     };
-    s.push_str(&loop_hdr);
     if n_quads == 1 {
-        s.push_str(
-            "    let h = idx;\n\
-             \x20   let v0 = ld_w2(W2[h]);\n\
-             \x20   var v1 = 0.0;\n\
-             \x20   if (1u < p_dim) { v1 = ld_w2(W2[h_dim + h]); }\n\
-             \x20   var v2 = 0.0;\n\
-             \x20   if (2u < p_dim) { v2 = ld_w2(W2[2u * h_dim + h]); }\n\
-             \x20   var v3 = 0.0;\n\
-             \x20   if (3u < p_dim) { v3 = ld_w2(W2[3u * h_dim + h]); }\n\
-             \x20   sh_w2[h] = vec4<f32>(v0, v1, v2, v3);\n",
-        );
+        s.push_str("    let h = idx;\n");
     } else {
-        s.push_str(
-            "    let q = idx / h_dim;\n\
-             \x20   let h = idx - q * h_dim;\n\
-             \x20   let p0 = q * 4u;\n\
-             \x20   var v0 = 0.0;\n\
-             \x20   if (p0 < p_dim) { v0 = ld_w2(W2[p0 * h_dim + h]); }\n\
-             \x20   var v1 = 0.0;\n\
-             \x20   if (p0 + 1u < p_dim) { v1 = ld_w2(W2[(p0 + 1u) * h_dim + h]); }\n\
-             \x20   var v2 = 0.0;\n\
-             \x20   if (p0 + 2u < p_dim) { v2 = ld_w2(W2[(p0 + 2u) * h_dim + h]); }\n\
-             \x20   var v3 = 0.0;\n\
-             \x20   if (p0 + 3u < p_dim) { v3 = ld_w2(W2[(p0 + 3u) * h_dim + h]); }\n\
-             \x20   sh_w2[q * 32u + h] = vec4<f32>(v0, v1, v2, v3);\n",
-        );
+        s.push_str("    let q = idx / h_dim;\n    let h = idx - q * h_dim;\n    let p0 = q * 4u;\n");
     }
-    s.push_str("  }\n");
+    let p_expr = |k: u32| {
+        if n_quads == 1 {
+            format!("{k}u")
+        } else if k == 0 {
+            "p0".into()
+        } else {
+            format!("(p0 + {k}u)")
+        }
+    };
+    for k in 0..4u32 {
+        let pe = p_expr(k);
+        let idx = if n_quads == 1 && k == 0 { "h".into() } else { format!("{pe} * h_dim + h") };
+        if n_quads == 1 && k == 0 {
+            let _ = writeln!(s, "    let v0 = ld_w2(W2[{idx}]);");
+        } else {
+            let _ = writeln!(s, "    var v{k} = 0.0; if ({pe} < p_dim) {{ v{k} = ld_w2(W2[{idx}]); }}");
+        }
+    }
+    let dst = if n_quads == 1 { "sh_w2[h]" } else { "sh_w2[q * 32u + h]" };
+    let _ = writeln!(s, "    {dst} = vec4<f32>(v0, v1, v2, v3);\n  }}");
     s
 }
 
@@ -135,35 +147,26 @@ fn emit_load_sh_w2(wg: u32, n_quads: u32) -> String {
 fn emit_load_grad_quads(n_quads: u32, base_expr: &str, indent: &str) -> String {
     let mut s = String::new();
     for q in 0..n_quads {
-        let p0 = q * 4;
-        if q == 0 {
-            let _ = writeln!(
-                s,
-                "{indent}var g0 = vec4<f32>(ld_grad(GRAD_OUT[{base_expr}]), 0.0, 0.0, 0.0);\n\
-                 {indent}if (1u < p_dim) {{ g0.y = ld_grad(GRAD_OUT[{base_expr} + nn]); }}\n\
-                 {indent}if (2u < p_dim) {{ g0.z = ld_grad(GRAD_OUT[{base_expr} + 2u * nn]); }}\n\
-                 {indent}if (3u < p_dim) {{ g0.w = ld_grad(GRAD_OUT[{base_expr} + 3u * nn]); }}"
-            );
-        } else {
-            let _ = writeln!(s, "{indent}var g{q} = vec4<f32>(0.0);");
-            let _ = writeln!(s, "{indent}if (p_dim > {p0}u) {{");
-            let _ = writeln!(
-                s,
-                "{indent}  g{q}.x = ld_grad(GRAD_OUT[{base_expr} + {p0}u * nn]);\n\
-                 {indent}  if ({}u < p_dim) {{ g{q}.y = ld_grad(GRAD_OUT[{base_expr} + {}u * nn]); }}\n\
-                 {indent}  if ({}u < p_dim) {{ g{q}.z = ld_grad(GRAD_OUT[{base_expr} + {}u * nn]); }}\n\
-                 {indent}  if ({}u < p_dim) {{ g{q}.w = ld_grad(GRAD_OUT[{base_expr} + {}u * nn]); }}",
-                p0 + 1,
-                p0 + 1,
-                p0 + 2,
-                p0 + 2,
-                p0 + 3,
-                p0 + 3,
-            );
-            let _ = writeln!(s, "{indent}}}");
-        }
+        let _ = writeln!(s, "{indent}var g{q} = vec4<f32>(0.0);");
+        emit_quad_lanes(&mut s, q, indent, |p, c| {
+            let off = if p == 0 { base_expr.to_string() } else { format!("{base_expr} + {p}u * nn") };
+            format!("g{q}.{c} = ld_grad(GRAD_OUT[{off}]);")
+        });
     }
     s
+}
+
+fn emit_sh_g_reduce(n_sub: u32, h_lanes: u32, ind: &str, val: &str, store: &str) -> String {
+    format!(
+        "{ind}sh_g[lid] = {val};\n\
+         {ind}workgroupBarrier();\n\
+         {ind}if (sub == 0u && lh < h_dim) {{\n\
+         {ind}  var s = vec4<f32>(0.0);\n\
+         {ind}  for (var k = 0u; k < {n_sub}u; k++) {{ s += sh_g[k * {h_lanes}u + lh]; }}\n\
+         {store}\
+         {ind}}}\n\
+         {ind}workgroupBarrier();\n"
+    )
 }
 
 /// Forward kernel: `boxes [B, N, 4]` + `(w1, b1, w2)` -> `out [B, heads, N, N]` (`F32`) in 1 dispatch.
@@ -193,31 +196,10 @@ pub(super) fn gen_sparse_geo_bias_fwd(spec: &Spec) -> String {
                 q * 32
             );
         }
-        if q == 0 {
-            let _ = writeln!(
-                out_store,
-                "  OUT[out_base] = y0.x;\n\
-                 \x20 if (1u < p_dim) {{ OUT[out_base + nn] = y0.y; }}\n\
-                 \x20 if (2u < p_dim) {{ OUT[out_base + 2u * nn] = y0.z; }}\n\
-                 \x20 if (3u < p_dim) {{ OUT[out_base + 3u * nn] = y0.w; }}"
-            );
-        } else {
-            let _ = writeln!(
-                out_store,
-                "  if (p_dim > {p0}u) {{\n\
-                 \x20   OUT[out_base + {p0}u * nn] = y{q}.x;\n\
-                 \x20   if ({}u < p_dim) {{ OUT[out_base + {}u * nn] = y{q}.y; }}\n\
-                 \x20   if ({}u < p_dim) {{ OUT[out_base + {}u * nn] = y{q}.z; }}\n\
-                 \x20   if ({}u < p_dim) {{ OUT[out_base + {}u * nn] = y{q}.w; }}\n\
-                 \x20 }}",
-                p0 + 1,
-                p0 + 1,
-                p0 + 2,
-                p0 + 2,
-                p0 + 3,
-                p0 + 3,
-            );
-        }
+        emit_quad_lanes(&mut out_store, q, "  ", |p, c| {
+            let off = if p == 0 { "out_base".into() } else { format!("out_base + {p}u * nn") };
+            format!("OUT[{off}] = y{q}.{c};")
+        });
     }
 
     format!(
@@ -456,34 +438,12 @@ pub(super) fn gen_sparse_geo_bias_bwd_params_part(spec: &Spec) -> String {
     let mut w2_reg_loads = String::new();
     let mut dw2_decls = String::new();
     for q in 0..n_quads {
-        let p0 = q * 4;
         let _ = writeln!(w2_reg_decls, "  var w2h_{q} = vec4<f32>(0.0);");
         let _ = writeln!(dw2_decls, "  var dw2_{q} = vec4<f32>(0.0);");
-        if q == 0 {
-            let _ = writeln!(
-                w2_reg_loads,
-                "    w2h_0.x = ld_w2(W2[lh]);\n\
-                 \x20   if (1u < p_dim) {{ w2h_0.y = ld_w2(W2[h_dim + lh]); }}\n\
-                 \x20   if (2u < p_dim) {{ w2h_0.z = ld_w2(W2[2u * h_dim + lh]); }}\n\
-                 \x20   if (3u < p_dim) {{ w2h_0.w = ld_w2(W2[3u * h_dim + lh]); }}"
-            );
-        } else {
-            let _ = writeln!(
-                w2_reg_loads,
-                "    if (p_dim > {p0}u) {{\n\
-                 \x20     w2h_{q}.x = ld_w2(W2[{p0}u * h_dim + lh]);\n\
-                 \x20     if ({}u < p_dim) {{ w2h_{q}.y = ld_w2(W2[{}u * h_dim + lh]); }}\n\
-                 \x20     if ({}u < p_dim) {{ w2h_{q}.z = ld_w2(W2[{}u * h_dim + lh]); }}\n\
-                 \x20     if ({}u < p_dim) {{ w2h_{q}.w = ld_w2(W2[{}u * h_dim + lh]); }}\n\
-                 \x20   }}",
-                p0 + 1,
-                p0 + 1,
-                p0 + 2,
-                p0 + 2,
-                p0 + 3,
-                p0 + 3,
-            );
-        }
+        emit_quad_lanes(&mut w2_reg_loads, q, "    ", |p, c| {
+            let idx = if p == 0 { "lh".into() } else { format!("{p}u * h_dim + lh") };
+            format!("w2h_{q}.{c} = ld_w2(W2[{idx}]);")
+        });
     }
 
     // Phase 1: store g quads into sh_g[lid * n_quads + q].
@@ -521,35 +481,45 @@ pub(super) fn gen_sparse_geo_bias_bwd_params_part(spec: &Spec) -> String {
     }
 
     // Final deterministic reduction across N_SUB threads per lh, reusing sh_g[0..wg].
-    let mut final_dw2_reduce = String::new();
+    let mut final_reduce = emit_sh_g_reduce(
+        n_sub,
+        h_lanes,
+        "  ",
+        "vec4<f32>(dw1_0, dw1_1, dw1_2, dw1_3)",
+        "    let wb = lh * 5u;\n\
+         \x20   PART[(wb + 0u) * splits + wg_id] = s.x;\n\
+         \x20   PART[(wb + 1u) * splits + wg_id] = s.y;\n\
+         \x20   PART[(wb + 2u) * splits + wg_id] = s.z;\n\
+         \x20   PART[(wb + 3u) * splits + wg_id] = s.w;\n",
+    );
+    final_reduce.push_str(&emit_sh_g_reduce(
+        n_sub,
+        h_lanes,
+        "  ",
+        "vec4<f32>(dw1_4, db1, 0.0, 0.0)",
+        "    PART[(lh * 5u + 4u) * splits + wg_id] = s.x;\n\
+         \x20   PART[(h_dim * 5u + lh) * splits + wg_id] = s.y;\n",
+    ));
     for q in 0..n_quads {
         let p0 = q * 4;
-        let guard_open = if q == 0 { String::new() } else { format!("  if (p_dim > {p0}u) {{\n") };
-        let guard_close = if q == 0 { String::new() } else { "  }\n".to_string() };
         let ind = if q == 0 { "  " } else { "    " };
-        let _ = write!(
-            final_dw2_reduce,
-            "{guard_open}\
-             {ind}sh_g[lid] = dw2_{q};\n\
-             {ind}workgroupBarrier();\n\
-             {ind}if (sub == 0u && lh < h_dim) {{\n\
-             {ind}  var s = vec4<f32>(0.0);\n\
-             {ind}  for (var k = 0u; k < {n_sub}u; k++) {{ s += sh_g[k * {h_lanes}u + lh]; }}\n\
-             {ind}  let w2_base = h_dim * 6u;\n\
-             {ind}  PART[(w2_base + {p0}u * h_dim + lh) * splits + wg_id] = s.x;\n\
-             {ind}  if ({}u < p_dim) {{ PART[(w2_base + {}u * h_dim + lh) * splits + wg_id] = s.y; }}\n\
-             {ind}  if ({}u < p_dim) {{ PART[(w2_base + {}u * h_dim + lh) * splits + wg_id] = s.z; }}\n\
-             {ind}  if ({}u < p_dim) {{ PART[(w2_base + {}u * h_dim + lh) * splits + wg_id] = s.w; }}\n\
-             {ind}}}\n\
-             {ind}workgroupBarrier();\n\
-             {guard_close}",
-            p0 + 1,
-            p0 + 1,
-            p0 + 2,
-            p0 + 2,
-            p0 + 3,
-            p0 + 3,
-        );
+        if q > 0 {
+            let _ = writeln!(final_reduce, "  if (p_dim > {p0}u) {{");
+        }
+        let mut store = format!("{ind}  let w2_base = h_dim * 6u;\n");
+        for (k, c) in ["x", "y", "z", "w"].into_iter().enumerate() {
+            let pk = p0 + k as u32;
+            let stmt = format!("PART[(w2_base + {pk}u * h_dim + lh) * splits + wg_id] = s.{c};");
+            if k == 0 {
+                let _ = writeln!(store, "{ind}  {stmt}");
+            } else {
+                let _ = writeln!(store, "{ind}  if ({pk}u < p_dim) {{ {stmt} }}");
+            }
+        }
+        final_reduce.push_str(&emit_sh_g_reduce(n_sub, h_lanes, ind, &format!("dw2_{q}"), &store));
+        if q > 0 {
+            final_reduce.push_str("  }\n");
+        }
     }
 
     format!(
@@ -621,28 +591,7 @@ pub(super) fn gen_sparse_geo_bias_bwd_params_part(spec: &Spec) -> String {
          \x20   }}\n\
          \x20   workgroupBarrier();\n\
          \x20 }}\n\
-         \x20 sh_g[lid] = vec4<f32>(dw1_0, dw1_1, dw1_2, dw1_3);\n\
-         \x20 workgroupBarrier();\n\
-         \x20 if (sub == 0u && lh < h_dim) {{\n\
-         \x20   var s = vec4<f32>(0.0);\n\
-         \x20   for (var k = 0u; k < {n_sub}u; k++) {{ s += sh_g[k * {h_lanes}u + lh]; }}\n\
-         \x20   let wb = lh * 5u;\n\
-         \x20   PART[(wb + 0u) * splits + wg_id] = s.x;\n\
-         \x20   PART[(wb + 1u) * splits + wg_id] = s.y;\n\
-         \x20   PART[(wb + 2u) * splits + wg_id] = s.z;\n\
-         \x20   PART[(wb + 3u) * splits + wg_id] = s.w;\n\
-         \x20 }}\n\
-         \x20 workgroupBarrier();\n\
-         \x20 sh_g[lid] = vec4<f32>(dw1_4, db1, 0.0, 0.0);\n\
-         \x20 workgroupBarrier();\n\
-         \x20 if (sub == 0u && lh < h_dim) {{\n\
-         \x20   var s = vec4<f32>(0.0);\n\
-         \x20   for (var k = 0u; k < {n_sub}u; k++) {{ s += sh_g[k * {h_lanes}u + lh]; }}\n\
-         \x20   PART[(lh * 5u + 4u) * splits + wg_id] = s.x;\n\
-         \x20   PART[(h_dim * 5u + lh) * splits + wg_id] = s.y;\n\
-         \x20 }}\n\
-         \x20 workgroupBarrier();\n\
-         {final_dw2_reduce}\
+         {final_reduce}\
          }}\n",
         h_lanes - 1
     )

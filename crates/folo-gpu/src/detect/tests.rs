@@ -1,5 +1,6 @@
 use super::*;
-use crate::tests::backend::{assert_close_t, dev};
+use crate::tests::backend::{assert_close_t, dev, f16_dtypes};
+use crate::tests::{f32_bits as bits, f32_v, sg_guard};
 
 fn default_settings(reg_max: usize) -> LossSettings {
     LossSettings {
@@ -143,6 +144,47 @@ fn cls_ref(cfg: &LossSettings, x: f64, t: f64) -> (f64, f64) {
     }
 }
 
+/// Checks classification loss (`stats[2]`) and every gradient element against [`cls_ref`].
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn check_cls_against_ref(
+    cfg: &LossSettings,
+    logits: &[f32],
+    got: &[f32],
+    dense: &[u32],
+    stats: &[f32],
+    (b, nc, a): (usize, usize, usize),
+    weights: Option<&[f32]>,
+    (atol, rtol, loss_atol, loss_rel): (f64, f64, f64, f64),
+    grad_mul: f64,
+    tag: &str,
+) {
+    let mut sum = 0.0f64;
+    for (i, (&x, &g)) in logits.iter().zip(got).enumerate() {
+        let (cell, c) = (i / (nc * a) * a + i % a, i / a % nc);
+        let (label, val) = (dense[cell], f32::from_bits(dense[b * a + cell]));
+        let own = label == (c + 1) as u32;
+        let (elem, gx) = if label == u32::MAX || (own && val < 0.0) {
+            (0.0, 0.0)
+        } else {
+            cls_ref(cfg, f64::from(x), if own { f64::from(val) } else { 0.0 })
+        };
+        let cw = weights.map_or(1.0, |w| f64::from(w[c]));
+        sum += cw * elem;
+        let want = grad_mul * f64::from(stats[9]) * cw * gx;
+        assert!(
+            (f64::from(g) - want).abs() <= grad_mul * (atol + rtol * (want / grad_mul).abs()),
+            "{tag}[{i}]: {g} vs {want}"
+        );
+    }
+    let want_loss = f64::from(cfg.gains[1]) * sum / f64::from(stats[7]);
+    assert!(
+        (f64::from(stats[2]) - want_loss).abs() <= loss_atol + loss_rel * want_loss.abs(),
+        "{tag}: {} vs {want_loss}",
+        stats[2]
+    );
+}
+
 #[test]
 fn detect_saeiou_sharp_dfl_jacobian_and_focal_specializations() {
     let (dev, reg_max) = (dev!(), 8);
@@ -202,26 +244,17 @@ fn detect_saeiou_sharp_dfl_jacobian_and_focal_specializations() {
         let (loss, asg) = detection_loss_with_assignment(&bx2, &c_leaf, &anc2, &gts2, &cfg).unwrap();
         let (stats, dense) = (loss.stats.to_vec::<f32>().unwrap(), asg.dense.to_vec::<u32>().unwrap());
         let dcls = loss.total.backward().unwrap().get(&c_leaf).unwrap().to_vec::<f32>().unwrap();
-        let (scale, mut sum_ref) = (stats[9] as f64, 0.0f64);
-        for c in 0..3 {
-            for a in 0..a2 {
-                let (idx, x) = (c * a2 + a, base_cls[c * a2 + a] as f64);
-                let t = if dense[a] == (c + 1) as u32 { f32::from_bits(dense[a2 + a]) as f64 } else { 0.0 };
-                let (elem, gx) = cls_ref(&cfg, x, t);
-                sum_ref += elem;
-                let want_g = (scale * gx) as f32;
-                assert!(
-                    (dcls[idx] - want_g).abs() <= 1e-5 + 1e-4 * want_g.abs(),
-                    "{label}[{idx}]: {} vs {want_g}",
-                    dcls[idx]
-                );
-            }
-        }
-        let want_loss = (sum_ref / stats[7] as f64) as f32;
-        assert!(
-            (stats[2] - want_loss).abs() <= 1e-5 + 1e-4 * want_loss.abs(),
-            "{label}: {} vs {want_loss}",
-            stats[2]
+        check_cls_against_ref(
+            &cfg,
+            &base_cls,
+            &dcls,
+            &dense,
+            &stats,
+            (1, 3, a2),
+            None,
+            (1e-5, 1e-4, 1e-5, 1e-4),
+            1.0,
+            label,
         );
     }
 }
@@ -358,10 +391,13 @@ fn detect_aux_reduce_subgroup_matches_portable() {
     let l_iou_sg = iou_quality_loss(&iou, &f.bx, &asg, &loss.stats, 1.0).unwrap().item::<f32>().unwrap();
     let l_gl_sg = go_lsd_loss(&early, &f.bx, &asg, &loss.stats, 2.0, 0.5).unwrap().item::<f32>().unwrap();
 
-    let prev = crate::kernels::FORCE_NO_SUBGROUPS.with(|c| c.replace(true));
-    let l_iou_port = iou_quality_loss(&iou, &f.bx, &asg, &loss.stats, 1.0).unwrap().item::<f32>().unwrap();
-    let l_gl_port = go_lsd_loss(&early, &f.bx, &asg, &loss.stats, 2.0, 0.5).unwrap().item::<f32>().unwrap();
-    crate::kernels::FORCE_NO_SUBGROUPS.with(|c| c.set(prev));
+    let (l_iou_port, l_gl_port) = {
+        let _g = sg_guard(true);
+        (
+            iou_quality_loss(&iou, &f.bx, &asg, &loss.stats, 1.0).unwrap().item::<f32>().unwrap(),
+            go_lsd_loss(&early, &f.bx, &asg, &loss.stats, 2.0, 0.5).unwrap().item::<f32>().unwrap(),
+        )
+    };
 
     assert!((l_iou_sg - l_iou_port).abs() < 1e-6, "iou sg={l_iou_sg} vs port={l_iou_port}");
     assert!((l_gl_sg - l_gl_port).abs() < 1e-6, "golsd sg={l_gl_sg} vs port={l_gl_port}");
@@ -455,11 +491,6 @@ fn detect_stal_rescues_sub_stride_boxes_supports_aux_losses_and_validates() {
         assert!(detection_loss(&f.bx, &f.cx, &anchors, &gts, &bad_cfg).is_err(), "stal={bad}");
     }
     assert!(crate::GpuContext::shared().unwrap().kernels_without_registry().is_empty());
-}
-
-/// Bits of a tensor widened to `F32`, so equal vectors mean bit-equal values.
-fn bits(t: &Tensor) -> Vec<u32> {
-    t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
 }
 
 /// `(stats, d box_raw, d cls_raw)` of one loss at upstream gradient 1024 (a `GradScaler` factor).
@@ -599,8 +630,7 @@ fn detect_classification_tiles_match_the_reference_across_every_boundary() {
         ignore_labels: &[1, 9, 10],
         ..Default::default()
     });
-    let dtypes: &[DType] =
-        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let dtypes = f16_dtypes(dev);
     let mut rng = folo_core::rng::Rng::seed(4242);
     // 1025 anchors leave one for the second chunk's scalar threads, 1028 one group of four.
     for (a, &dt) in [1025usize, 1028].into_iter().flat_map(|a| dtypes.iter().map(move |dt| (a, dt))) {
@@ -608,7 +638,7 @@ fn detect_classification_tiles_match_the_reference_across_every_boundary() {
         let bx = Tensor::zeros_with([b, 4 * reg_max, a], dt, dev).unwrap();
         let cx = Tensor::rand_uniform([b, nc, a], -4.0, 3.0, &mut rng).to_device(dev).unwrap();
         let cx = cx.to_dtype(dt).unwrap().detach().requires_grad_();
-        let logits = cx.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        let logits = f32_v(&cx);
         for (m, cfg) in modes.iter().enumerate() {
             let (loss, asg) = detection_loss_with_assignment(&bx, &cx, &anchors, &gts, cfg).unwrap();
             let (st, dense) = (loss.stats.to_vec::<f32>().unwrap(), asg.dense.to_vec::<u32>().unwrap());
@@ -616,28 +646,21 @@ fn detect_classification_tiles_match_the_reference_across_every_boundary() {
             assert!(target(a + 1024).0 == 10 && target(a + 1024).1 > 0.0, "positive past the first chunk");
             assert!(a == 1025 || (target(a + 1027).0 == 11 && target(a + 1027).1 < 0.0), "ignored class");
             assert!((0..b).all(|i| dense[i * a..][..a].contains(&u32::MAX)), "fully ignored anchors");
-
-            let grads = loss.total.backward().unwrap();
-            let got = grads.get(&cx).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-            let (rel, mut sum) = (if dt == DType::F16 { 6e-4 } else { 1e-4 }, 0.0f64);
-            for (i, (&x, &g)) in logits.iter().zip(&got).enumerate() {
-                let (cell, c) = (i / (nc * a) * a + i % a, (i / a % nc) as u32);
-                let (label, val) = target(cell);
-                let own = label == c + 1;
-                let (elem, gx) = if label == u32::MAX || (own && val < 0.0) {
-                    (0.0, 0.0)
-                } else {
-                    cls_ref(cfg, f64::from(x), if own { f64::from(val) } else { 0.0 })
-                };
-                sum += elem;
-                let want = (f64::from(st[9]) * gx) as f32;
-                assert!(
-                    (g - want).abs() <= 1e-6 + rel * want.abs(),
-                    "{dt:?} A={a} mode {m} [{i}]: {g} vs {want}"
-                );
-            }
-            let want = (sum / f64::from(st[7]) * f64::from(cfg.gains[1])) as f32;
-            assert!((st[2] - want).abs() <= 1e-4 * want, "{dt:?} A={a} mode {m}: {} vs {want}", st[2]);
+            let got = f32_v(loss.total.backward().unwrap().get(&cx).unwrap());
+            let rel = if dt == DType::F16 { 6e-4 } else { 1e-4 };
+            let tag = format!("{dt:?} A={a} mode {m}");
+            check_cls_against_ref(
+                cfg,
+                &logits,
+                &got,
+                &dense,
+                &st,
+                (b, nc, a),
+                None,
+                (1e-6, rel, 0.0, 1e-4),
+                1.0,
+                &tag,
+            );
         }
         // The last logit of the last partial tile still reaches the overflow flag.
         let mut poisoned = logits;
@@ -654,9 +677,7 @@ fn detect_non_finite_logits_reach_the_flag_in_every_variant() {
     let dev = dev!();
     let f = small_fixture(dev, 8);
     let gts = f.gts();
-    let dtypes: &[DType] =
-        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    for (a, &dt) in [16usize, 13].into_iter().flat_map(|a| dtypes.iter().map(move |dt| (a, dt))) {
+    for (a, &dt) in [16usize, 13].into_iter().flat_map(|a| f16_dtypes(dev).iter().map(move |dt| (a, dt))) {
         let anchors = AnchorTable { points: &f.pts[..a], strides: &f.strides[..a] };
         let head = |t: &Tensor| t.narrow(2, 0, a).unwrap().contiguous().unwrap();
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -731,8 +752,7 @@ fn class_weights_scale_each_class_of_the_loss_and_its_gradient() {
     let on_dev = |w: [f32; 3]| Tensor::from_slice(&w, [3]).unwrap().to_device(dev).unwrap();
     let (w, ones) = ([0.25f32, 3.0, 0.0], on_dev([1.0; 3]));
     let weights = on_dev(w);
-    let float = |v: &[u32]| -> Vec<f64> { v.iter().map(|&b| f32::from_bits(b) as f64).collect() };
-    let near = |got: f64, want: f64| (got - want).abs() <= 1e-5 + 1e-4 * want.abs();
+    let to_f32 = |v: &[u32]| -> Vec<f32> { v.iter().map(|&b| f32::from_bits(b)).collect() };
     let mut modes = loss_modes(dev, 8);
     modes.push(LossSettings { mal_gamma: 1.5, ..default_settings(8) });
     // 16 anchors take four per thread; the first 15 take the scalar kernels.
@@ -750,26 +770,22 @@ fn class_weights_scale_each_class_of_the_loss_and_its_gradient() {
             let asg = assign(&bx, &cx, &anchors, &gts, 8, &cfg.tal).unwrap();
             let dense = asg.dense.to_vec::<u32>().unwrap();
             assert!(dense[..a].contains(&2), "A={a}, mode {i}: no positive");
-            let (stats, grad) = (float(&weighted.0), float(&weighted.2));
-            let mut sum = 0.0;
-            for c in 0..3 {
-                for n in 0..a {
-                    let own = dense[n] == c as u32 + 1;
-                    let t = if own { f32::from_bits(dense[a + n]) as f64 } else { 0.0 };
-                    let (elem, gx) = cls_ref(cfg, x[c * a + n] as f64, t);
-                    sum += w[c] as f64 * elem;
-                    let want = 1024.0 * stats[9] * w[c] as f64 * gx;
-                    let got = grad[c * a + n];
-                    assert!(
-                        near(got / 1024.0, want / 1024.0),
-                        "A={a}, mode {i}, [{c}, {n}]: {got} vs {want}"
-                    );
-                }
-            }
-            let want = cfg.gains[1] as f64 * sum / stats[7];
-            assert!(near(stats[2], want), "A={a}, mode {i}: {} vs {want}", stats[2]);
+            let (stats, grad) = (to_f32(&weighted.0), to_f32(&weighted.2));
+            let tag = format!("A={a}, mode {i}");
+            check_cls_against_ref(
+                cfg,
+                &x,
+                &grad,
+                &dense,
+                &stats,
+                (1, 3, a),
+                Some(&w),
+                (1e-5, 1e-4, 1e-5, 1e-4),
+                1024.0,
+                &tag,
+            );
             for k in [1, 3, 4, 5, 7] {
-                assert_eq!(plain.0[k], weighted.0[k], "A={a}, mode {i}: stats[{k}]");
+                assert_eq!(plain.0[k], weighted.0[k], "{tag}: stats[{k}]");
             }
         }
     }

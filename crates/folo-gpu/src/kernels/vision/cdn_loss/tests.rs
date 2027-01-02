@@ -2,7 +2,7 @@ use super::*;
 use crate::error::GpuError;
 use crate::kernels::assert_clean_portable_wgsl;
 use crate::pool::GpuBuffer;
-use crate::tests::{ctx, raw_buf, read_pod, upload_pod};
+use crate::tests::{alloc_f32, ctx, raw_buf, read_pod, unif_vec, upload_pod};
 use folo_core::rng::Rng;
 
 #[test]
@@ -133,10 +133,6 @@ fn pack(ctx: &GpuContext, parts: &[&[f32]]) -> (GpuBuffer, Vec<usize>) {
     (upload_pod(ctx, &host), offs)
 }
 
-fn unif(rng: &mut Rng, n: usize, lo: f32, hi: f32) -> Vec<f32> {
-    (0..n).map(|_| rng.uniform(lo, hi)).collect()
-}
-
 #[test]
 fn cdn_loss_raw_box_kernels_match_cpu_with_packed_offsets() {
     let Some(ctx) = ctx() else { return };
@@ -152,10 +148,10 @@ fn cdn_loss_raw_box_kernels_match_cpu_with_packed_offsets() {
     ] {
         let tag = format!("n={n} R={reg_max}");
         let ch = 4 * reg_max;
-        let box_base = unif(&mut rng, n * ch, -2.0, 2.0);
-        let d_box = unif(&mut rng, n * ch, -0.5, 0.5);
-        let d_iou = unif(&mut rng, n, -1.5, 1.5);
-        let g_boxes = unif(&mut rng, n * 4, -1.0, 1.0);
+        let box_base = unif_vec(&mut rng, n * ch, -2.0, 2.0);
+        let d_box = unif_vec(&mut rng, n * ch, -0.5, 0.5);
+        let d_iou = unif_vec(&mut rng, n, -1.5, 1.5);
+        let g_boxes = unif_vec(&mut rng, n * 4, -1.0, 1.0);
         let mut anchors = vec![0.0f32; 4 * n];
         let mut gt = vec![0.0f32; 4 * n];
         for q in 0..n {
@@ -226,9 +222,10 @@ fn cdn_loss_raw_box_kernels_match_cpu_with_packed_offsets() {
         let db = upload_pod(&ctx, &d_box);
         let s = |i: usize| BufSlice::new(pb.raw(), o[i]);
         let dbs = BufSlice::new(db.raw(), 0);
-        let alloc = |elems: usize| ctx.alloc(DType::F32.bytes(elems)).unwrap();
-        let (pd_buf, dec_buf, iou_buf, loss_buf) = (alloc(n * 4), alloc(n * 4), alloc(n), alloc(1));
-        let (gbox_buf, giou_buf, gdec_buf) = (alloc(n * ch), alloc(n), alloc(n * ch));
+        let (pd_buf, dec_buf, iou_buf, loss_buf) =
+            (alloc_f32(&ctx, n * 4), alloc_f32(&ctx, n * 4), alloc_f32(&ctx, n), alloc_f32(&ctx, 1));
+        let (gbox_buf, giou_buf, gdec_buf) =
+            (alloc_f32(&ctx, n * ch), alloc_f32(&ctx, n), alloc_f32(&ctx, n * ch));
         let di = has_iou.then_some(s(3));
         sparse_cdn_box_fwd(&ctx, s(0), dbs, s(1), s(2), di, pd_buf.raw(), iou_buf.raw(), loss_buf.raw(), &p)
             .unwrap();
@@ -292,9 +289,9 @@ fn cdn_loss_raw_cls_kernels_match_cpu_with_packed_offsets() {
     ];
     for (n, nc) in [(3usize, 5usize), (37, 80)] {
         let total = n * nc;
-        let cls_base = unif(&mut rng, total, -2.0, 1.0);
-        let d_cls = unif(&mut rng, total, -2.0, 2.0);
-        let iou_det = unif(&mut rng, n, 0.0, 1.0);
+        let cls_base = unif_vec(&mut rng, total, -2.0, 1.0);
+        let d_cls = unif_vec(&mut rng, total, -2.0, 2.0);
+        let iou_det = unif_vec(&mut rng, n, 0.0, 1.0);
         let (mut onehot, mut pos_w, mut active) = (vec![0.0f32; total], vec![0.0f32; n], vec![1.0f32; n]);
         for q in 0..n {
             match q % 3 {
@@ -349,7 +346,7 @@ fn cdn_loss_raw_kernels_propagate_non_finite_dfl_logits() {
         let tag = format!("R={reg_max} margin={dfl_margin}");
         let ch = 4 * reg_max;
         let mut rng = Rng::seed(2103);
-        let mut logits = unif(&mut rng, n * ch, -2.0, 2.0);
+        let mut logits = unif_vec(&mut rng, n * ch, -2.0, 2.0);
         logits[reg_max + 2] = f32::NAN; // q0 top: one NaN bin
         logits[ch + 2 * reg_max] = f32::INFINITY; // q1 right: one +Inf bin
         logits[2 * ch..2 * ch + reg_max].fill(f32::NEG_INFINITY); // q2 left: no live bin
@@ -361,8 +358,13 @@ fn cdn_loss_raw_kernels_propagate_non_finite_dfl_logits() {
         let (lb, zb) = (upload_pod(&ctx, &logits), upload_pod(&ctx, &vec![0.0f32; n * ch]));
         let (ab, gb, go) = (upload_pod(&ctx, &anchors), upload_pod(&ctx, &gt), upload_pod(&ctx, &[1.0f32]));
         let s = |b| BufSlice::new(GpuBuffer::raw(b), 0);
-        let alloc = |elems: usize| ctx.alloc(DType::F32.bytes(elems)).unwrap();
-        let (dec, pd, iou, loss, g) = (alloc(n * 4), alloc(n * 4), alloc(n), alloc(1), alloc(n * ch));
+        let (dec, pd, iou, loss, g) = (
+            alloc_f32(&ctx, n * 4),
+            alloc_f32(&ctx, n * 4),
+            alloc_f32(&ctx, n),
+            alloc_f32(&ctx, 1),
+            alloc_f32(&ctx, n * ch),
+        );
         let p = CdnBoxParams {
             n,
             reg_max,
@@ -448,13 +450,36 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
     };
 
     // Invalid reg_max / img dims / negative scales and writable output aliasing rejected.
-    for bad in [CdnBoxParams { reg_max: 1, ..ok_box }, CdnBoxParams { img_w: 0.0, ..ok_box }] {
-        assert!(matches!(
-            sparse_cdn_box_fwd(&ctx, s(0), s(1), s(2), s(3), None, &bufs[5], &bufs[6], &bufs[7], &bad),
-            Err(GpuError::Shape(_))
-        ));
-    }
-    assert!(matches!(
+    let fwd = |base: BufSlice<'_>, anc: BufSlice<'_>, di: BufSlice<'_>| {
+        sparse_cdn_box_fwd(&ctx, base, s(1), anc, s(3), Some(di), &bufs[5], &bufs[6], &bufs[7], &ok_box)
+    };
+    let at = |i: usize, offset: usize| BufSlice::new(&bufs[i], offset);
+    let small = exact(4); // pd_boxes needs 8 elements
+    for r in [
+        sparse_cdn_box_fwd(
+            &ctx,
+            s(0),
+            s(1),
+            s(2),
+            s(3),
+            None,
+            &bufs[5],
+            &bufs[6],
+            &bufs[7],
+            &CdnBoxParams { reg_max: 1, ..ok_box },
+        ),
+        sparse_cdn_box_fwd(
+            &ctx,
+            s(0),
+            s(1),
+            s(2),
+            s(3),
+            None,
+            &bufs[5],
+            &bufs[6],
+            &bufs[7],
+            &CdnBoxParams { img_w: 0.0, ..ok_box },
+        ),
         sparse_cdn_cls_fwd(
             &ctx,
             s(0),
@@ -464,48 +489,32 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
             s(4),
             s(5),
             &bufs[6],
-            &CdnClsParams { cls_scale: -1.0, ..ok_cls }
+            &CdnClsParams { cls_scale: -1.0, ..ok_cls },
         ),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
         sparse_cdn_box_fwd(&ctx, s(0), s(1), s(2), s(3), Some(s(4)), &bufs[0], &bufs[6], &bufs[7], &ok_box),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
         sparse_cdn_cls_bwd(&ctx, s(0), s(1), s(2), s(3), s(4), s(5), s(6), &bufs[1], &ok_cls),
-        Err(GpuError::Shape(_))
-    ));
+        fwd(at(0, 256 - 31), s(2), s(4)),
+        fwd(s(0), at(2, 256 - 7), s(4)),
+        fwd(s(0), s(2), at(4, 256 - 1)),
+        sparse_cdn_cls_fwd(&ctx, s(0), at(1, 256 - 7), s(2), s(3), s(4), s(5), &bufs[7], &ok_cls),
+        sparse_cdn_decode_bwd(&ctx, s(0), s(1), s(2), at(3, 256 - 7), &bufs[7], 2, 4, 0),
+        sparse_cdn_decode_fwd(&ctx, s(0), s(2), &small, 2, 4, 0),
+    ] {
+        assert!(matches!(r, Err(GpuError::Shape(_))));
+    }
 
     // Offsets that overflow `usize` or `u32`, and slices that run past their buffer, are rejected before
     // anything is bound: `bufs` hold 256 elements, box logits need 32, the class tensors 8.
-    let fwd = |base: BufSlice<'_>, anc: BufSlice<'_>, di: BufSlice<'_>| {
-        let (pd, iou, loss) = (&bufs[5], &bufs[6], &bufs[7]);
-        sparse_cdn_box_fwd(&ctx, base, s(1), anc, s(3), Some(di), pd, iou, loss, &ok_box)
-    };
-    let at = |i: usize, offset: usize| BufSlice::new(&bufs[i], offset);
     fwd(at(0, 256 - 32), at(2, 256 - 8), at(4, 256 - 2)).unwrap();
     for off in [usize::MAX, usize::MAX - 1, u32::MAX as usize] {
-        assert!(matches!(fwd(at(0, off), s(2), s(4)), Err(GpuError::Limit(_))), "offset {off}");
-        assert!(matches!(fwd(s(0), at(2, off), s(4)), Err(GpuError::Limit(_))), "offset {off}");
-        assert!(matches!(
+        for r in [
+            fwd(at(0, off), s(2), s(4)),
+            fwd(s(0), at(2, off), s(4)),
             sparse_cdn_cls_bwd(&ctx, s(0), s(1), s(2), at(3, off), s(4), s(5), s(6), &bufs[7], &ok_cls),
-            Err(GpuError::Limit(_))
-        ));
+        ] {
+            assert!(matches!(r, Err(GpuError::Limit(_))), "offset {off}");
+        }
     }
-    assert!(matches!(fwd(at(0, 256 - 31), s(2), s(4)), Err(GpuError::Shape(_))));
-    assert!(matches!(fwd(s(0), at(2, 256 - 7), s(4)), Err(GpuError::Shape(_))));
-    assert!(matches!(fwd(s(0), s(2), at(4, 256 - 1)), Err(GpuError::Shape(_))));
-    assert!(matches!(
-        sparse_cdn_cls_fwd(&ctx, s(0), at(1, 256 - 7), s(2), s(3), s(4), s(5), &bufs[7], &ok_cls),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
-        sparse_cdn_decode_bwd(&ctx, s(0), s(1), s(2), at(3, 256 - 7), &bufs[7], 2, 4, 0),
-        Err(GpuError::Shape(_))
-    ));
-    let small = exact(4); // pd_boxes needs 8 elements
-    assert!(matches!(sparse_cdn_decode_fwd(&ctx, s(0), s(2), &small, 2, 4, 0), Err(GpuError::Shape(_))));
 }
 
 #[test]

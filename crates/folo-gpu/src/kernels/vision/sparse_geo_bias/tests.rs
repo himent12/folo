@@ -1,6 +1,8 @@
 use super::*;
 use crate::kernels::{assert_clean_portable_wgsl, assert_close_slice};
-use crate::tests::{ctx, f16_round, read_dtype, read_pod, upload_dtype, upload_pod};
+use crate::tests::{
+    alloc_dt, alloc_f32, ctx, f16_round, read_dtype, read_pod, unif_vec, upload_dtype, upload_pod,
+};
 use folo_core::rng::Rng;
 
 #[test]
@@ -252,185 +254,131 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
             };
             boxes.extend_from_slice(&[x1, y1, x2, y2]);
         }
-        let w1: Vec<f32> = (0..h_geo * 5).map(|_| rng.uniform(-0.5, 0.5)).collect();
-        let b1: Vec<f32> = (0..h_geo).map(|_| rng.uniform(-0.3, 0.3)).collect();
-        let w2: Vec<f32> = (0..heads * h_geo).map(|_| rng.uniform(-0.4, 0.4)).collect();
-        let grad: Vec<f32> = (0..b * heads * n * n).map(|_| rng.uniform(-0.5, 0.5)).collect();
-        let (w_out, w_db, w_dw1, w_db1, w_dw2) = cpu_ref(&boxes, &w1, &b1, &w2, &grad, [b, n, h_geo, heads]);
-
-        let (bb, w1b, b1b, w2b, gb) = (
-            upload_pod(&ctx, &boxes),
-            upload_pod(&ctx, &w1),
-            upload_pod(&ctx, &b1),
-            upload_pod(&ctx, &w2),
-            upload_pod(&ctx, &grad),
+        let (w1, b1, w2, grad) = (
+            unif_vec(&mut rng, h_geo * 5, -0.5, 0.5),
+            unif_vec(&mut rng, h_geo, -0.3, 0.3),
+            unif_vec(&mut rng, heads * h_geo, -0.4, 0.4),
+            unif_vec(&mut rng, b * heads * n * n, -0.5, 0.5),
         );
-        let out_b = ctx.alloc(DType::F32.bytes(w_out.len())).unwrap();
-        let dbox_b = ctx.alloc(DType::F32.bytes(boxes.len())).unwrap();
-        let dw1_b = ctx.alloc(DType::F32.bytes(w1.len())).unwrap();
-        let db1_b = ctx.alloc(DType::F32.bytes(b1.len())).unwrap();
-        let dw2_b = ctx.alloc(DType::F32.bytes(w2.len())).unwrap();
-
-        sparse_geo_bias_fwd(
-            &ctx,
-            bb.raw(),
-            w1b.raw(),
-            b1b.raw(),
-            w2b.raw(),
-            out_b.raw(),
-            [b, n, h_geo, heads],
-            [DType::F32; 3],
-        )
-        .unwrap();
-        sparse_geo_bias_bwd_boxes(
-            &ctx,
-            bb.raw(),
-            w1b.raw(),
-            b1b.raw(),
-            w2b.raw(),
-            gb.raw(),
-            dbox_b.raw(),
-            [b, n, h_geo, heads],
-            [DType::F32; 4],
-        )
-        .unwrap();
-        sparse_geo_bias_bwd_params(
-            &ctx,
-            bb.raw(),
-            w1b.raw(),
-            b1b.raw(),
-            w2b.raw(),
-            gb.raw(),
-            Some(dw1_b.raw()),
-            Some(db1_b.raw()),
-            Some(dw2_b.raw()),
-            [b, n, h_geo, heads],
-            [DType::F32; 4],
-        )
-        .unwrap();
+        let dims = [b, n, h_geo, heads];
+        let bb = upload_pod(&ctx, &boxes);
+        let (out_b, dbox_b) = (alloc_f32(&ctx, b * heads * n * n), alloc_f32(&ctx, boxes.len()));
+        let dts: &[DType] =
+            if ctx.caps().shader_f16 && heads <= 12 { &[DType::F32, DType::F16] } else { &[DType::F32] };
         let tag = format!("b={b} n={n} h={h_geo} p={heads}");
-        assert_close_slice(&read_pod(&ctx, out_b.raw(), w_out.len()), &w_out, ..=2e-5, &format!("{tag} fwd"));
-        assert_close_slice(
-            &read_pod(&ctx, dbox_b.raw(), boxes.len()),
-            &w_db,
-            ..=2e-4,
-            &format!("{tag} d_boxes"),
-        );
-        assert_close_slice(&read_pod(&ctx, dw1_b.raw(), w1.len()), &w_dw1, ..=2e-3, &format!("{tag} d_w1"));
-        assert_close_slice(&read_pod(&ctx, db1_b.raw(), b1.len()), &w_db1, ..=1e-3, &format!("{tag} d_b1"));
-        assert_close_slice(&read_pod(&ctx, dw2_b.raw(), w2.len()), &w_dw2, ..=2e-3, &format!("{tag} d_w2"));
 
-        // Verify every partial parameter-grad subset (including single-output w2-only, b1-only, w1-only)
-        // binds distinct writable buffers with zero aliasing and matches the CPU reference.
-        if heads == 6 {
-            for &(nw1, nb1, nw2) in &[
-                (true, false, false),
-                (false, true, false),
-                (false, false, true),
-                (true, true, false),
-                (true, false, true),
-                (false, true, true),
-            ] {
-                let p_dw1 = nw1.then(|| ctx.alloc(DType::F32.bytes(w1.len())).unwrap());
-                let p_db1 = nb1.then(|| ctx.alloc(DType::F32.bytes(b1.len())).unwrap());
-                let p_dw2 = nw2.then(|| ctx.alloc(DType::F32.bytes(w2.len())).unwrap());
-                sparse_geo_bias_bwd_params(
-                    &ctx,
-                    bb.raw(),
-                    w1b.raw(),
-                    b1b.raw(),
-                    w2b.raw(),
-                    gb.raw(),
-                    p_dw1.as_ref().map(|x| x.raw()),
-                    p_db1.as_ref().map(|x| x.raw()),
-                    p_dw2.as_ref().map(|x| x.raw()),
-                    [b, n, h_geo, heads],
-                    [DType::F32; 4],
-                )
-                .unwrap();
-                if let Some(buf) = &p_dw1 {
-                    assert_close_slice(&read_pod(&ctx, buf.raw(), w1.len()), &w_dw1, ..=2e-3, "part d_w1");
-                }
-                if let Some(buf) = &p_db1 {
-                    assert_close_slice(&read_pod(&ctx, buf.raw(), b1.len()), &w_db1, ..=1e-3, "part d_b1");
-                }
-                if let Some(buf) = &p_dw2 {
-                    assert_close_slice(&read_pod(&ctx, buf.raw(), w2.len()), &w_dw2, ..=2e-3, "part d_w2");
-                }
-            }
-        }
-
-        if ctx.caps().shader_f16 && heads <= 12 {
-            let (w1h, b1h, w2h, gh) = (f16_round(&w1), f16_round(&b1), f16_round(&w2), f16_round(&grad));
-            let (w_o16, w_db16, w_dw1_16, w_db1_16, w_dw2_16) =
-                cpu_ref(&boxes, &w1h, &b1h, &w2h, &gh, [b, n, h_geo, heads]);
-            let (w1b16, b1b16, w2b16, gb16) = (
-                upload_dtype(&ctx, &w1, DType::F16),
-                upload_dtype(&ctx, &b1, DType::F16),
-                upload_dtype(&ctx, &w2, DType::F16),
-                upload_dtype(&ctx, &grad, DType::F16),
+        for &dt in dts {
+            let (w1r, b1r, w2r, gr) = if dt == DType::F16 {
+                (f16_round(&w1), f16_round(&b1), f16_round(&w2), f16_round(&grad))
+            } else {
+                (w1.clone(), b1.clone(), w2.clone(), grad.clone())
+            };
+            let (w_out, w_db, w_dw1, w_db1, w_dw2) = cpu_ref(&boxes, &w1r, &b1r, &w2r, &gr, dims);
+            let (w1b, b1b, w2b, gb) = (
+                upload_dtype(&ctx, &w1, dt),
+                upload_dtype(&ctx, &b1, dt),
+                upload_dtype(&ctx, &w2, dt),
+                upload_dtype(&ctx, &grad, dt),
             );
-            let dw1_16 = ctx.alloc(DType::F16.bytes(w1.len())).unwrap();
-            let db1_16 = ctx.alloc(DType::F16.bytes(b1.len())).unwrap();
-            let dw2_16 = ctx.alloc(DType::F16.bytes(w2.len())).unwrap();
-            sparse_geo_bias_fwd(
-                &ctx,
-                bb.raw(),
-                w1b16.raw(),
-                b1b16.raw(),
-                w2b16.raw(),
-                out_b.raw(),
-                [b, n, h_geo, heads],
-                [DType::F16; 3],
-            )
-            .unwrap();
+            let (dw1_b, db1_b, dw2_b) =
+                (alloc_dt(&ctx, w1.len(), dt), alloc_dt(&ctx, b1.len(), dt), alloc_dt(&ctx, w2.len(), dt));
+
+            sparse_geo_bias_fwd(&ctx, bb.raw(), w1b.raw(), b1b.raw(), w2b.raw(), out_b.raw(), dims, [dt; 3])
+                .unwrap();
             sparse_geo_bias_bwd_boxes(
                 &ctx,
                 bb.raw(),
-                w1b16.raw(),
-                b1b16.raw(),
-                w2b16.raw(),
-                gb16.raw(),
+                w1b.raw(),
+                b1b.raw(),
+                w2b.raw(),
+                gb.raw(),
                 dbox_b.raw(),
-                [b, n, h_geo, heads],
-                [DType::F16; 4],
+                dims,
+                [dt; 4],
             )
             .unwrap();
             sparse_geo_bias_bwd_params(
                 &ctx,
                 bb.raw(),
-                w1b16.raw(),
-                b1b16.raw(),
-                w2b16.raw(),
-                gb16.raw(),
-                Some(dw1_16.raw()),
-                Some(db1_16.raw()),
-                Some(dw2_16.raw()),
-                [b, n, h_geo, heads],
-                [DType::F16; 4],
+                w1b.raw(),
+                b1b.raw(),
+                w2b.raw(),
+                gb.raw(),
+                Some(dw1_b.raw()),
+                Some(db1_b.raw()),
+                Some(dw2_b.raw()),
+                dims,
+                [dt; 4],
             )
             .unwrap();
+
+            let pfx = format!("{tag} {dt:?}");
             assert_close_slice(
-                &read_pod(&ctx, out_b.raw(), w_o16.len()),
-                &w_o16,
+                &read_pod(&ctx, out_b.raw(), w_out.len()),
+                &w_out,
                 ..=2e-5,
-                &format!("{tag} f16 fwd"),
+                &format!("{pfx} fwd"),
             );
             assert_close_slice(
                 &read_pod(&ctx, dbox_b.raw(), boxes.len()),
-                &w_db16,
+                &w_db,
                 ..=2e-4,
-                &format!("{tag} f16 d_boxes"),
+                &format!("{pfx} d_boxes"),
             );
-            for (buf, want, label) in [
-                (dw1_16.raw(), &w_dw1_16[..], "f16 d_w1"),
-                (db1_16.raw(), &w_db1_16[..], "f16 d_b1"),
-                (dw2_16.raw(), &w_dw2_16[..], "f16 d_w2"),
+            for (buf, want, f32_tol, lbl) in [
+                (dw1_b.raw(), &w_dw1[..], 2e-3f32, "d_w1"),
+                (db1_b.raw(), &w_db1[..], 1e-3, "d_b1"),
+                (dw2_b.raw(), &w_dw2[..], 2e-3, "d_w2"),
             ] {
-                let got = read_dtype(&ctx, buf, want.len(), DType::F16);
-                assert!(got.iter().all(|v| v.is_finite()), "{tag} {label}: non-finite GPU grad");
-                assert!(want.iter().all(|v| v.is_finite()), "{tag} {label}: non-finite CPU grad");
-                crate::tests::assert_close(&got, want, 2e-2, 2e-3, &format!("{tag} {label}"));
+                let got = read_dtype(&ctx, buf, want.len(), dt);
+                if dt == DType::F16 {
+                    assert!(got.iter().all(|v| v.is_finite()), "{pfx} {lbl}: non-finite GPU grad");
+                    assert!(want.iter().all(|v| v.is_finite()), "{pfx} {lbl}: non-finite CPU grad");
+                    crate::tests::assert_close(&got, want, 2e-2, 2e-3, &format!("{pfx} {lbl}"));
+                } else {
+                    assert_close_slice(&got, want, ..=f32_tol, &format!("{pfx} {lbl}"));
+                }
+            }
+
+            // Verify every partial parameter-grad subset binds distinct writable buffers with zero aliasing.
+            if dt == DType::F32 && heads == 6 {
+                for &(nw1, nb1, nw2) in &[
+                    (true, false, false),
+                    (false, true, false),
+                    (false, false, true),
+                    (true, true, false),
+                    (true, false, true),
+                    (false, true, true),
+                ] {
+                    let (p_dw1, p_db1, p_dw2) = (
+                        nw1.then(|| alloc_f32(&ctx, w1.len())),
+                        nb1.then(|| alloc_f32(&ctx, b1.len())),
+                        nw2.then(|| alloc_f32(&ctx, w2.len())),
+                    );
+                    sparse_geo_bias_bwd_params(
+                        &ctx,
+                        bb.raw(),
+                        w1b.raw(),
+                        b1b.raw(),
+                        w2b.raw(),
+                        gb.raw(),
+                        p_dw1.as_ref().map(|x| x.raw()),
+                        p_db1.as_ref().map(|x| x.raw()),
+                        p_dw2.as_ref().map(|x| x.raw()),
+                        dims,
+                        [DType::F32; 4],
+                    )
+                    .unwrap();
+                    for (buf, want, tol, lbl) in [
+                        (p_dw1.as_ref(), &w_dw1[..], 2e-3f32, "part d_w1"),
+                        (p_db1.as_ref(), &w_db1[..], 1e-3, "part d_b1"),
+                        (p_dw2.as_ref(), &w_dw2[..], 2e-3, "part d_w2"),
+                    ] {
+                        if let Some(buf) = buf {
+                            assert_close_slice(&read_pod(&ctx, buf.raw(), want.len()), want, ..=tol, lbl);
+                        }
+                    }
+                }
             }
         }
     }

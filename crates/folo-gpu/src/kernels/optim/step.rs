@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 
 use super::{
     MANY, MAX_PACK, ManyHeteroItem, ManyItem, OptimUpdate, check_no_rw_alias, check_optim_bufs,
-    dispatch_packed_partitioned, dispatch_partitioned, emit_bsearch_j, emit_many_hdr, emit_optim_pgs,
-    many_params_wg, many_switch, max_total_wgs, storage_slots, vty, xor_bitcast,
+    dispatch_packed_partitioned, dispatch_partitioned, emit_many_hdr, emit_optim_pgs, emit_packed_main_hdr,
+    emit_packed_switch, for_each_wg_chunk, many_params_wg, many_switch, storage_slots, vty, xor_bitcast,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -86,32 +86,39 @@ fn adamw_direction(vec4: bool, zero: u32, m: &str, v: &str, bc2: &str, eps: &str
     xor_bitcast(vec4, zero, &format!("{m} / (sqrt({v}) / {bc2} + V({eps}))"))
 }
 
-fn optim_update_body(mode: u32, s0: &str, s1: &str, vec4: bool) -> String {
+fn emit_sgd_body(mode: u32, s0: &str, lr: &str, mu: &str, wd: &str, has_wd: &str) -> String {
     match mode {
-        0 => "var d = g; if (FLAG) { d = g + pf(3u) * p; } p = p + (-pf(1u)) * d;".into(),
+        0 => format!("var d = g; if ({has_wd}) {{ d = g + {wd} * p; }} p = p + (-{lr}) * d;"),
         1 => format!(
-            "var d = g; if (FLAG) {{ d = g + pf(3u) * p; }} let mu = pf(2u); let b = mu * {s0}[i] + d; {s0}[i] = b; if (NESTEROV) {{ d = d + mu * b; }} else {{ d = b; }} p = p + (-pf(1u)) * d;"
-        ),
-        2 => format!(
-            "if (FLAG) {{ p = p * pf(1u); }} let m = pf(2u) * {s0}[i] + pf(3u) * g; let v = pf(4u) * {s1}[i] + pf(5u) * (g * g); {s0}[i] = m; {s1}[i] = v; p = p + (-pf(6u)) * {};",
-            adamw_direction(vec4, 9, "m", "v", "pf(7u)", "pf(8u)")
+            "var d = g; if ({has_wd}) {{ d = g + {wd} * p; }} let mu = {mu}; let b = mu * {s0} + d; {s0} = b; if (NESTEROV) {{ d = d + mu * b; }} else {{ d = b; }} p = p + (-{lr}) * d;"
         ),
         4..=7 => {
             let (mom, dir) = (mode % 2 == 1, if mode % 2 == 1 { "u" } else { "g" });
             let m = if mom {
                 format!(
-                    "let mu = pf(2u); let b = mu * {s0}[i] + g; {s0}[i] = b; var u = b; if (NESTEROV) {{ u = g + mu * b; }} "
+                    "let mu = {mu}; let b = mu * {s0} + g; {s0} = b; var u = b; if (NESTEROV) {{ u = g + mu * b; }} "
                 )
             } else {
                 String::new()
             };
             let dec = if mode >= 6 {
-                format!("select(V(0.0), pf(3u) * p, {dir} * p > V(0.0))")
+                format!("select(V(0.0), {wd} * p, {dir} * p > V(0.0))")
             } else {
-                "pf(3u) * p".into()
+                format!("{wd} * p")
             };
-            format!("{m}var decay = V(0.0); if (FLAG) {{ decay = {dec}; }} p = p - pf(1u) * {dir} - decay;")
+            format!("{m}var decay = V(0.0); if ({has_wd}) {{ decay = {dec}; }} p = p - {lr} * {dir} - decay;")
         }
+        _ => unreachable!("invalid sgd mode {mode}"),
+    }
+}
+
+fn optim_update_body(mode: u32, s0: &str, s1: &str, vec4: bool) -> String {
+    match mode {
+        0 | 1 | 4..=7 => emit_sgd_body(mode, &format!("{s0}[i]"), "pf(1u)", "pf(2u)", "pf(3u)", "FLAG"),
+        2 => format!(
+            "if (FLAG) {{ p = p * pf(1u); }} let m = pf(2u) * {s0}[i] + pf(3u) * g; let v = pf(4u) * {s1}[i] + pf(5u) * (g * g); {s0}[i] = m; {s1}[i] = v; p = p + (-pf(6u)) * {};",
+            adamw_direction(vec4, 9, "m", "v", "pf(7u)", "pf(8u)")
+        ),
         _ => "p = p * pf(1u) + g * pf(2u);".into(),
     }
 }
@@ -160,15 +167,7 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
     };
     let mut s = format!("alias V = {};\n", vty(spec.get_bool("VEC4")));
     emit_optim_pgs(&mut s, j, ns, "read_write", "read_write", "V");
-    s.push_str(
-        "@compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, \
-         @builtin(local_invocation_index) lid: u32) {\n\
-         \x20 let w = wid.y * nwg.x + wid.x;\n\
-         \x20 if (w >= pu(0u)) { return; }\n\
-         \x20 var j = 0u;\n",
-    );
-    emit_bsearch_j(&mut s, 0, j, &|t| base_off + t * stride);
+    emit_packed_main_hdr(&mut s, j, 256, "", "", &|t| base_off + t * stride);
     s.push_str("  var i = 0u;\n  var in_b = false;\n  var p = V(0.0);\n  var g = V(0.0);\n");
     if ns >= 1 {
         s.push_str("  var s0 = V(0.0);\n");
@@ -209,49 +208,18 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
         );
     }
     s.push_str("  default: {}\n  }\n  if (!in_b) { return; }\n");
-    match mode {
-        2 => {
-            let bc2 = if per_bc2 { "bc2" } else { "pf(6u)" };
-            let _ = writeln!(
-                s,
-                "  if (dec != 1.0) {{ p = p * dec; }}\n\
-                 \x20 s0 = pf(1u) * s0 + pf(2u) * g;\n\
-                 \x20 s1 = pf(3u) * s1 + pf(4u) * (g * g);\n\
-                 \x20 p = p + (-step_sz) * {};",
-                adamw_direction(spec.get_bool("VEC4"), 7, "s0", "s1", bc2, "pf(5u)"),
-            );
-        }
-        0 => {
-            s.push_str("  var d = g; if (wd != 0.0) { d = g + wd * p; }\n  p = p + (-lr) * d;\n");
-        }
-        1 => {
-            s.push_str(
-                "  var d = g; if (wd != 0.0) { d = g + wd * p; }\n\
-                 \x20 let mu = pf(1u); let b = mu * s0 + d; s0 = b;\n\
-                 \x20 if (NESTEROV) { d = d + mu * b; } else { d = b; }\n\
-                 \x20 p = p + (-lr) * d;\n",
-            );
-        }
-        4..=7 => {
-            let (mom, dir) = (mode % 2 == 1, if mode % 2 == 1 { "u" } else { "g" });
-            if mom {
-                s.push_str(
-                    "  let mu = pf(1u); let b = mu * s0 + g; s0 = b;\n\
-                     \x20 var u = b; if (NESTEROV) { u = g + mu * b; }\n",
-                );
-            }
-            let dec = if mode >= 6 {
-                format!("select(V(0.0), wd * p, {dir} * p > V(0.0))")
-            } else {
-                "wd * p".into()
-            };
-            let _ = writeln!(
-                s,
-                "  var decay = V(0.0); if (wd != 0.0) {{ decay = {dec}; }}\n\
-                 \x20 p = p - lr * {dir} - decay;"
-            );
-        }
-        _ => unreachable!("invalid optim_many_hetero mode {mode}"),
+    if mode == 2 {
+        let bc2 = if per_bc2 { "bc2" } else { "pf(6u)" };
+        let _ = writeln!(
+            s,
+            "  if (dec != 1.0) {{ p = p * dec; }}\n\
+             \x20 s0 = pf(1u) * s0 + pf(2u) * g;\n\
+             \x20 s1 = pf(3u) * s1 + pf(4u) * (g * g);\n\
+             \x20 p = p + (-step_sz) * {};",
+            adamw_direction(spec.get_bool("VEC4"), 7, "s0", "s1", bc2, "pf(5u)"),
+        );
+    } else {
+        let _ = writeln!(s, "  {}", emit_sgd_body(mode, "s0", "lr", "pf(1u)", "wd", "wd != 0.0"));
     }
     s.push_str("  switch j {\n");
     for t in 0..j {
@@ -270,26 +238,9 @@ fn gen_ema_update_many(spec: &Spec) -> String {
     let j = spec.get_u32("J", 1) as usize;
     let mut s = format!("alias V = {};\n", vty(spec.get_bool("VEC4")));
     emit_optim_pgs(&mut s, j, 0, "read_write", "read_write", "V");
-    s.push_str(
-        "@compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, \
-         @builtin(local_invocation_index) lid: u32) {\n\
-         \x20 let w = wid.y * nwg.x + wid.x;\n\
-         \x20 if (w >= pu(0u)) { return; }\n\
-         \x20 var j = 0u;\n",
-    );
-    emit_bsearch_j(&mut s, 0, j, &|t| 4 + t);
-    s.push_str("  switch j {\n");
-    for t in 0..j {
-        let _ = writeln!(
-            s,
-            "  case {t}u: {{ let i = (w - pu({}u)) * 256u + lid; \
-             if (i < pu({}u)) {{ P{t}[i] = P{t}[i] * pf(1u) + G{t}[i] * pf(2u); }} }}",
-            4 + t,
-            34 + t,
-        );
-    }
-    s.push_str("  default: {}\n  }\n}\n");
+    emit_packed_main_hdr(&mut s, j, 256, "", "", &|t| 4 + t);
+    emit_packed_switch(&mut s, j, 256, |t| format!("P{t}[i] = P{t}[i] * pf(1u) + G{t}[i] * pf(2u);"));
+    s.push_str("}\n");
     s
 }
 
@@ -639,23 +590,14 @@ fn dispatch_hetero_chunks<'a>(
             .iter()
             .try_for_each(|it| optimizer_step(ctx, &it.update, it.p, it.g, it.s0, it.s1, it.n));
     }
-    let max_wgs = max_total_wgs(ctx);
-    let (aligned, unaligned): (Vec<_>, Vec<_>) = items.iter().copied().partition(|it| it.n.is_multiple_of(4));
     let mut bufs = Vec::with_capacity(j_max * (2 + ns));
-    for (vec4, group) in [(true, aligned), (false, unaligned)] {
-        let mut start = 0;
-        while start < group.len() {
-            let (mut end, mut acc_wgs) = (start, 0u64);
-            while end < group.len() && (end - start) < j_max {
-                let u = (if vec4 { group[end].n / 4 } else { group[end].n }) as u64;
-                let wgs = u.div_ceil(256);
-                if end > start && acc_wgs.saturating_add(wgs) > max_wgs {
-                    break;
-                }
-                acc_wgs = acc_wgs.saturating_add(wgs);
-                end += 1;
-            }
-            let chunk = &group[start..end];
+    for_each_wg_chunk(
+        ctx,
+        items,
+        j_max,
+        |it| it.n,
+        |_| 256,
+        |chunk, vec4, wg, acc_wgs| {
             let total_wgs =
                 u32::try_from(acc_wgs).map_err(|_| GpuError::Limit("too many elements".into()))?;
             let mut p = init_params(total_wgs);
@@ -666,14 +608,12 @@ fn dispatch_hetero_chunks<'a>(
                 let wg_u32 =
                     u32::try_from(wg_off).map_err(|_| GpuError::Limit("too many elements".into()))?;
                 p = push_item(p, it, wg_u32, units, &mut bufs)?;
-                wg_off += (units as u64).div_ceil(256);
+                wg_off += (units as u64).div_ceil(wg as u64);
             }
             let k = ctx.kernel(many_hetero_def(ns as u32, chunk.len()), spec_for(chunk.len(), vec4))?;
-            ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(acc_wgs * 256, 256)?)?;
-            start = end;
-        }
-    }
-    Ok(())
+            ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(acc_wgs * wg as u64, wg)?)
+        },
+    )
 }
 
 fn dispatch_hetero_adamw(

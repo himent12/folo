@@ -169,19 +169,7 @@ fn main() {
     println!(
         "\n=== SparseQueryRefiner Pairwise Geometric Relation Bias: Fused WGSL vs Unfused (GEO_MLP_MAX_ROWS=65520) ==="
     );
-    println!(
-        "{:<34} {:>8} {:>8} {:>8} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}",
-        "case",
-        "unf_ms",
-        "fus_ms",
-        "speedup",
-        "u_disp",
-        "f_disp",
-        "u_tapeMB",
-        "f_tapeMB",
-        "u_peakMB",
-        "f_peakMB"
-    );
+    common::print_ab_header(34, ("unf_ms", "fus_ms"), ("u", "f"));
 
     type BenchCase = (&'static str, usize, usize, usize, usize, bool, bool, DType);
     let mut cases: Vec<BenchCase> = vec![
@@ -229,26 +217,15 @@ fn main() {
         }
         ctx.release_memory().unwrap();
 
-        let (u_tape, u_peak, u_disp, f_tape, f_peak, f_disp) = if train {
-            let (ut, up, ud) = common::measure_step(
+        let (u_m, f_m) = if train {
+            common::measure_step_pair(
                 &ctx,
-                || vec![bench.forward(false)],
+                |f| vec![bench.forward(f)],
                 |mut os| vec![os.pop().unwrap().backward_with_consuming(&bench.grad_out).unwrap()],
-            );
-            ctx.release_memory().unwrap();
-            let (ft, fp, fd) = common::measure_step(
-                &ctx,
-                || vec![bench.forward(true)],
-                |mut os| vec![os.pop().unwrap().backward_with_consuming(&bench.grad_out).unwrap()],
-            );
-            ctx.release_memory().unwrap();
-            (ut, up, ud, ft, fp, fd)
+            )
         } else {
-            let (_, ud) = common::trace_count(&ctx, || bench.run_fwd(false));
-            let (_, fd) = common::trace_count(&ctx, || bench.run_fwd(true));
-            (0.0, 0.0, ud as u64, 0.0, 0.0, fd as u64)
+            common::trace_count_pair(&ctx, |f| bench.run_fwd(f))
         };
-
         let reps = if b * n * n <= 100_000 {
             20
         } else if b <= 16 {
@@ -256,24 +233,12 @@ fn main() {
         } else {
             4
         };
-        let (u_ms, f_ms) = if train {
+        let ms = if train {
             common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_train(false), || bench.run_train(true))
         } else {
             common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_fwd(false), || bench.run_fwd(true))
         };
-        println!(
-            "{:<34} {:>8.3} {:>8.3} {:>7.2}x {:>7} {:>7} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
-            label,
-            u_ms,
-            f_ms,
-            u_ms / f_ms,
-            u_disp,
-            f_disp,
-            u_tape,
-            f_tape,
-            u_peak,
-            f_peak
-        );
+        common::print_ab_row(34, label, ms, u_m, f_m);
         drop(bench);
         ctx.release_memory().unwrap();
     }

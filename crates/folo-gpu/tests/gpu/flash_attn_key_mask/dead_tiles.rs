@@ -30,12 +30,14 @@ fn flash_attn_key_mask_skips_dead_tiles_exactly() {
     ] {
         let (num_win, mask_v) = runs_mask(n);
         let (b, scale) = (b_img * num_win, (hd as f32).powf(-0.5));
-        let [q_c, k_c, v_c] =
-            [(); 3].map(|_| Tensor::randn([b, h, n, hd], 0.0, 0.7, &mut rng).requires_grad_());
-        let o_dims = if bnhd { [b, n, h, hd] } else { [b, h, n, hd] };
-        let go_c = Tensor::randn(o_dims, 0.0, 0.5, &mut rng);
-        let o_ref = unfused_masked_attn_ref(&q_c, &k_c, &v_c, &mask_v, num_win, (scale, causal, 0, bnhd));
-        let gr = bwd_weighted(&o_ref, &go_c);
+        let (q_c, k_c, v_c, o_ref, go_c, gr) = rand_qkv_masked(
+            (b, h, n, n, hd),
+            &mask_v,
+            num_win,
+            (scale, causal, 0, bnhd),
+            (0.7, 0.5),
+            &mut rng,
+        );
 
         // Every masked key and value holds garbage.
         let poison = |t: &Tensor| {
@@ -53,10 +55,10 @@ fn flash_attn_key_mask_skips_dead_tiles_exactly() {
         for (mname, dev, dt, is_tc, tol) in tc.parity_targets(5e-4, 2e-2) {
             let tag = format!("dead tiles ({mname} b={b} h={h} n={n} hd={hd} causal={causal} bnhd={bnhd})");
             let ctx = if mname == "F16 non-TC" { &*tc.ctx_notc } else { &*tc.ctx_tc };
-            let [qg, kg, vg] = [&q_c, &k_p, &v_p].map(|t| leaf(t, dev, dt));
-            let mg = gpu_vec(mask_v.clone(), [num_win, n], dev, DType::F32);
-            let og = try_flash_attn_key_mask(&qg, &kg, &vg, &mg, scale, causal, 0, bnhd).unwrap().unwrap();
-            let (gg, bops) = trace_ops(ctx, || bwd_weighted(&og, &to_dev(&go_c, dev, dt)));
+            let (qg, kg, vg, gog, mg) =
+                upload_qkv_m((&q_c, &k_p, &v_p, &go_c), &mask_v, [num_win, n], dev, dt);
+            let og = fa_mask(&qg, &kg, &vg, &mg, (scale, causal, 0, bnhd));
+            let (gg, bops) = trace_ops(ctx, || bwd_weighted(&og, &gog));
             if is_tc {
                 assert_bwd_coop_ops(&bops, &tag);
             }

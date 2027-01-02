@@ -14,12 +14,10 @@
 
 mod common;
 
-use std::time::Instant;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_autocast};
 use folo_gpu::{
-    GpuContext, try_flash_attn_key_mask, try_gated_residual_add, try_norm_residual_affine,
+    try_flash_attn_key_mask, try_gated_residual_add, try_norm_residual_affine,
     try_vit_qkv_flash_attn_key_mask,
 };
 use folo_nn::{Forward, LayerNorm, Linear};
@@ -105,26 +103,14 @@ struct PaddedVitBlock {
 
 impl PaddedVitBlock {
     fn new(dev: Device, rng: &mut Rng) -> Self {
-        let mk_lin = |i: usize, o: usize, rng: &mut Rng| -> Linear {
-            let std = (1.0 / i as f32).sqrt() * 0.5;
-            Linear {
-                weight: common::dev_leaf(dev, &[o, i], 0.0, std, DType::F32, rng),
-                bias: Some(common::dev_leaf(dev, &[o], 0.0, 0.05, DType::F32, rng)),
-            }
-        };
-        let mk_ln = |rng: &mut Rng| -> LayerNorm {
-            let w = common::dev_leaf(dev, &[DIM], 1.0, 0.05, DType::F32, rng);
-            let b = common::dev_leaf(dev, &[DIM], 0.0, 0.05, DType::F32, rng);
-            LayerNorm::from_tensors(DIM, Some(w), Some(b), EPS as f64).unwrap()
-        };
         Self {
-            norm1: mk_ln(rng),
-            qkv: mk_lin(DIM, 3 * DIM, rng),
-            proj: mk_lin(DIM, DIM, rng),
+            norm1: common::mk_layer_norm(dev, DIM, EPS as f64, rng),
+            qkv: common::mk_linear(dev, DIM, 3 * DIM, rng),
+            proj: common::mk_linear(dev, DIM, DIM, rng),
             ls1: common::dev_leaf(dev, &[DIM], 0.01, 0.005, DType::F32, rng),
-            norm2: mk_ln(rng),
-            fc1: mk_lin(DIM, MLP_DIM, rng),
-            fc2: mk_lin(MLP_DIM, DIM, rng),
+            norm2: common::mk_layer_norm(dev, DIM, EPS as f64, rng),
+            fc1: common::mk_linear(dev, DIM, MLP_DIM, rng),
+            fc2: common::mk_linear(dev, MLP_DIM, DIM, rng),
             ls2: common::dev_leaf(dev, &[DIM], 0.01, 0.005, DType::F32, rng),
         }
     }
@@ -138,21 +124,6 @@ impl PaddedVitBlock {
         let (nw_h, nw_w) = (ph / wh, pw / ww);
         let (num_win, win_tok, sp_n, c3) = (nw_h * nw_w, wh * ww, gh * gw, 3 * c);
         let scale = (HD as f64).powf(-0.5) as f32;
-
-        fn linear_nb<'a>(layer: &'a Linear, inp: &Tensor) -> (Tensor, &'a Tensor) {
-            let (o, i) = layer.weight.dims2().unwrap();
-            let rows = inp.numel() / i;
-            let mut sh = inp.dims().to_vec();
-            *sh.last_mut().unwrap() = o;
-            let y = inp
-                .reshape([rows, i])
-                .unwrap()
-                .matmul(&layer.weight.t().unwrap())
-                .unwrap()
-                .reshape(sh)
-                .unwrap();
-            (y, layer.bias.as_ref().unwrap())
-        }
 
         let n1 = with_autocast(false, || {
             x.layer_norm(self.norm1.weight.as_ref(), self.norm1.bias.as_ref(), EPS).unwrap()
@@ -211,7 +182,7 @@ impl PaddedVitBlock {
             Tensor::cat(&[&out_reg, &out_sp], 1).unwrap()
         });
 
-        let (proj_d, proj_b) = linear_nb(&self.proj, &attn);
+        let (proj_d, proj_b) = common::linear_no_bias(&self.proj, &attn);
         let (t1, n2) = try_norm_residual_affine(
             x,
             &proj_d,
@@ -227,78 +198,9 @@ impl PaddedVitBlock {
         .unwrap();
         let t1 = t1.unwrap();
         let h = self.fc1.forward(&n2).unwrap().to_dtype(DType::F16).unwrap().gelu().unwrap();
-        let (fc2_d, fc2_b) = linear_nb(&self.fc2, &h);
+        let (fc2_d, fc2_b) = common::linear_no_bias(&self.fc2, &h);
         try_gated_residual_add(&t1, &fc2_d, Some(fc2_b), Some(&self.ls2), DType::F32).unwrap().unwrap()
     }
-}
-
-fn bench_pair(
-    ctx: &GpuContext,
-    label: &str,
-    pairs: usize,
-    warmup: usize,
-    repeats: usize,
-    mut run_step: impl FnMut(bool) -> (Tensor, folo_core::Grads),
-) {
-    // Pre-warm both paths once so one-time pipeline compiles and F16 parameter shadow caches are
-    // populated equally before measuring dispatch counts and peak VRAM.
-    for is_fused in [false, true] {
-        let (y, gs) = run_step(is_fused);
-        drop((gs, y));
-        ctx.sync().unwrap();
-    }
-    let measure = |fused: bool, f: &mut dyn FnMut(bool) -> (Tensor, folo_core::Grads)| {
-        ctx.sync().unwrap();
-        let base = ctx.vram_stats().live_bytes;
-        let d0 = ctx.work_stats().dispatches;
-        ctx.reset_peak_memory();
-        let (y, gs) = f(fused);
-        ctx.sync().unwrap();
-        let peak = ctx.peak_memory().peak_live_bytes.saturating_sub(base) as f64 / (1024.0 * 1024.0);
-        let disp = ctx.work_stats().dispatches - d0;
-        let out_copy = y.detach().to_device(Device::Cpu).unwrap();
-        drop((gs, y));
-        ctx.sync().unwrap();
-        (out_copy, peak, disp)
-    };
-    let (yu, peak_u, disp_u) = measure(false, &mut run_step);
-    let (yf, peak_f, disp_f) = measure(true, &mut run_step);
-    let err = common::max_abs_err(&yu, &yf);
-
-    let mut u_samples = Vec::with_capacity(pairs);
-    let mut f_samples = Vec::with_capacity(pairs);
-    let mut wins = 0usize;
-    for i in 0..pairs {
-        let mut pair = [0.0f64; 2];
-        for side in [i % 2, 1 - i % 2] {
-            let is_fused = side == 1;
-            for _ in 0..warmup {
-                let (y, gs) = run_step(is_fused);
-                drop((gs, y));
-            }
-            ctx.sync().unwrap();
-            let t0 = Instant::now();
-            for _ in 0..repeats {
-                let (y, gs) = run_step(is_fused);
-                drop((gs, y));
-            }
-            ctx.sync().unwrap();
-            pair[side] = t0.elapsed().as_secs_f64() * 1e3 / repeats as f64;
-        }
-        if pair[1] < pair[0] {
-            wins += 1;
-        }
-        u_samples.push(pair[0]);
-        f_samples.push(pair[1]);
-    }
-    let (u_ms, f_ms) = (common::median(u_samples), common::median(f_samples));
-    println!(
-        "{label:<44} {u_ms:>8.2} {f_ms:>8.2} {:>7.2}x {:>3}/{pairs:<2} {:>11} {:>17} {err:>8.2e}",
-        u_ms / f_ms,
-        wins,
-        format!("{disp_u}->{disp_f}"),
-        format!("{peak_u:.0}->{peak_f:.0}MB"),
-    );
 }
 
 fn main() {
@@ -341,7 +243,7 @@ fn main() {
             let qkv_base = common::dev_randn(dev, &[batch, seq, 3 * DIM], 0.0, 0.3, DType::F16, &mut rng);
             let go_base = common::dev_randn(dev, &[batch, seq, DIM], 0.0, 0.3, DType::F16, &mut rng);
             let lbl = format!("run_masked_attn B={b:<2} {res_lbl}");
-            bench_pair(&ctx, &lbl, pairs, 2, 2, |fused| {
+            common::bench_train_pair(&ctx, &lbl, (44, 17), true, pairs, 2, 2, |fused| {
                 let qkv = qkv_base.detach().requires_grad_();
                 let y = run_masked_attn(&qkv, (b, num_win, seq), scale, &mask_4d, fused);
                 let gs = y.backward_with(&go_base).unwrap();
@@ -373,7 +275,7 @@ fn main() {
             let x_base = common::dev_randn(dev, &[b, total_n, DIM], 0.0, 0.4, DType::F32, &mut rng);
             let go_base = common::dev_randn(dev, &[b, total_n, DIM], 0.0, 0.1, DType::F32, &mut rng);
             let lbl = format!("VitBlock B={b:<2} {res_lbl}");
-            bench_pair(&ctx, &lbl, pairs, 2, 2, |fused| {
+            common::bench_train_pair(&ctx, &lbl, (44, 17), true, pairs, 2, 2, |fused| {
                 let x = x_base.detach().requires_grad_();
                 let y = with_autocast(true, || blk.forward_amp(&x, gh, gw, &mask_4d, fused));
                 let gs = y.backward_with(&go_base).unwrap();
@@ -405,7 +307,7 @@ fn main() {
         let v_b = common::dev_randn(dev, &[batch, HEADS, seq, HD], 0.0, 0.5, DType::F16, &mut rng);
         let go_b = common::dev_randn(dev, &[batch, seq, HEADS, HD], 0.0, 0.3, DType::F16, &mut rng);
         let lbl = format!("FA2 TC unmasked vs masked B=16 {res_lbl}");
-        bench_pair(&ctx, &lbl, pairs, 2, 3, |masked| {
+        common::bench_train_pair(&ctx, &lbl, (44, 17), true, pairs, 2, 3, |masked| {
             let (q, k, v) =
                 (q_b.detach().requires_grad_(), k_b.detach().requires_grad_(), v_b.detach().requires_grad_());
             let y = if masked {

@@ -16,6 +16,26 @@ use folo_gpu::{
 
 const EPS: f32 = 1e-7;
 
+fn pack_views(dev: Device, parts: &[(&[f32], &[usize])]) -> (Tensor, Vec<usize>, Vec<Tensor>) {
+    let (mut offs, mut cursor) = (Vec::with_capacity(parts.len()), 0usize);
+    for &(s, _) in parts {
+        cursor = (cursor + 3) & !3;
+        offs.push(cursor);
+        cursor += s.len();
+    }
+    let mut packed = vec![0.0f32; cursor];
+    for (&(s, _), &off) in parts.iter().zip(&offs) {
+        packed[off..off + s.len()].copy_from_slice(s);
+    }
+    let gpu = Tensor::from_vec(packed, [cursor]).unwrap().to_device(dev).unwrap();
+    let views = parts
+        .iter()
+        .zip(&offs)
+        .map(|(&(_, dims), &off)| gpu.narrow(0, off, dims.iter().product()).unwrap().reshape(dims).unwrap())
+        .collect();
+    (gpu, offs, views)
+}
+
 struct CdnBench {
     dev: Device,
     b: usize,
@@ -129,36 +149,22 @@ impl CdnBench {
         let cls_cfg = CdnClsLossConfig { cls_scale: 0.5 * inv_norm, ..cls_cfg };
 
         let _ng = no_grad();
-        let align4 = |x: usize| (x + 3) & !3;
-        let off_box = 0;
-        let off_cls = align4(off_box + n * ch);
-        let off_anc = align4(off_cls + n * nc);
-        let off_gt = align4(off_anc + 4 * n);
-        let off_oh = align4(off_gt + 4 * n);
-        let off_am = align4(off_oh + n * nc);
-        let total = off_am + n;
-        let mut packed = vec![0.0f32; total];
-        packed[off_box..off_box + n * ch].copy_from_slice(&h_box_base);
-        packed[off_cls..off_cls + n * nc].copy_from_slice(&h_cls_base);
-        packed[off_anc..off_anc + n].copy_from_slice(&h_ax);
-        packed[off_anc + n..off_anc + 2 * n].copy_from_slice(&h_ay);
-        packed[off_anc + 2 * n..off_anc + 3 * n].copy_from_slice(&h_st);
-        packed[off_anc + 3 * n..off_anc + 4 * n].copy_from_slice(&h_pos_w);
-        packed[off_gt..off_gt + 4 * n].copy_from_slice(&h_gt);
-        packed[off_oh..off_oh + n * nc].copy_from_slice(&h_onehot);
-        packed[off_am..off_am + n].copy_from_slice(&h_active);
-        let p_gpu = Tensor::from_vec(packed, [total]).unwrap().to_device(dev).unwrap();
-
-        let box_base = p_gpu.narrow(0, off_box, n * ch).unwrap().reshape([b, n_dn, ch]).unwrap();
-        let cls_base = p_gpu.narrow(0, off_cls, n * nc).unwrap().reshape([b, n_dn, nc]).unwrap();
-        let anchors_and_weight = p_gpu.narrow(0, off_anc, 4 * n).unwrap().reshape([4, n]).unwrap();
-        let dn_ax = p_gpu.narrow(0, off_anc, n).unwrap();
-        let dn_ay = p_gpu.narrow(0, off_anc + n, n).unwrap();
-        let dn_st = p_gpu.narrow(0, off_anc + 2 * n, n).unwrap();
-        let pos_weight = p_gpu.narrow(0, off_anc + 3 * n, n).unwrap();
-        let gt_boxes = p_gpu.narrow(0, off_gt, 4 * n).unwrap().reshape([n, 4]).unwrap();
-        let pos_onehot = p_gpu.narrow(0, off_oh, n * nc).unwrap().reshape([n, nc]).unwrap();
-        let active_mask = p_gpu.narrow(0, off_am, n).unwrap().reshape([n, 1]).unwrap();
+        let anc_v = [&h_ax[..], &h_ay, &h_st, &h_pos_w].concat();
+        let (p_gpu, offs, vs) = pack_views(
+            dev,
+            &[
+                (&h_box_base, &[b, n_dn, ch]),
+                (&h_cls_base, &[b, n_dn, nc]),
+                (&anc_v, &[4, n]),
+                (&h_gt, &[n, 4]),
+                (&h_onehot, &[n, nc]),
+                (&h_active, &[n, 1]),
+            ],
+        );
+        let [box_base, cls_base, anchors_and_weight, gt_boxes, pos_onehot, active_mask]: [Tensor; 6] =
+            vs.try_into().unwrap();
+        let [dn_ax, dn_ay, dn_st, pos_weight] =
+            [0, 1, 2, 3].map(|k| p_gpu.narrow(0, offs[2] + k * n, n).unwrap());
         let bins_1d = Tensor::from_vec((0..reg_max).map(|r| r as f32).collect(), [1, 1, reg_max])
             .unwrap()
             .to_device(dev)
@@ -262,8 +268,7 @@ impl CdnBench {
     /// [`Self::upload_staging_unfused`].
     fn upload_staging_packed(&self) -> Vec<Tensor> {
         let _ng = no_grad();
-        let (b, q, n) = (self.b, self.n_dn, self.b * self.n_dn);
-        let ch = 4 * self.reg_max;
+        let (b, q, n, ch) = (self.b, self.n_dn, self.b * self.n_dn, 4 * self.reg_max);
         let align4 = |x: usize| (x + 3) & !3;
         let off_box = 0;
         let off_cls = align4(off_box + n * ch);
@@ -310,18 +315,13 @@ impl CdnBench {
     }
 
     fn layer_unfused(&self, l: usize) -> Tensor {
-        let n = self.b * self.n_dn;
-        let ch = 4 * self.reg_max;
+        let (n, ch) = (self.b * self.n_dn, 4 * self.reg_max);
         let box_logits = self.box_base.add(&self.d_box[l]).unwrap().reshape([n, ch]).unwrap();
         let [x1, y1, x2, y2] = self.decode_unfused(&box_logits, &self.dn_ax, &self.dn_ay, &self.dn_st);
-        let gx1 = self.gt_boxes.narrow(1, 0, 1).unwrap().squeeze(1).unwrap();
-        let gy1 = self.gt_boxes.narrow(1, 1, 1).unwrap().squeeze(1).unwrap();
-        let gx2 = self.gt_boxes.narrow(1, 2, 1).unwrap().squeeze(1).unwrap();
-        let gy2 = self.gt_boxes.narrow(1, 3, 1).unwrap().squeeze(1).unwrap();
-        let w1 = x2.sub(&x1).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
-        let h1 = y2.sub(&y1).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
-        let w2 = gx2.sub(&gx1).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
-        let h2 = gy2.sub(&gy1).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
+        let [gx1, gy1, gx2, gy2] =
+            [0, 1, 2, 3].map(|i| self.gt_boxes.narrow(1, i, 1).unwrap().squeeze(1).unwrap());
+        let span = |lo: &Tensor, hi: &Tensor| hi.sub(lo).unwrap().relu().unwrap().add_scalar(EPS).unwrap();
+        let (w1, h1, w2, h2) = (span(&x1, &x2), span(&y1, &y2), span(&gx1, &gx2), span(&gy1, &gy2));
         let iw = x2.minimum(&gx2).unwrap().sub(&x1.maximum(&gx1).unwrap()).unwrap().relu().unwrap();
         let ih = y2.minimum(&gy2).unwrap().sub(&y1.maximum(&gy1).unwrap()).unwrap().relu().unwrap();
         let inter = iw.mul(&ih).unwrap();
@@ -365,15 +365,26 @@ impl CdnBench {
             .unwrap()
             .add(&v.mul(&alpha).unwrap())
             .unwrap();
-        let sa = |d: Tensor| {
-            d.square().unwrap().add_scalar(1e-6).unwrap().sqrt().unwrap().sub_scalar(1e-3).unwrap()
+        let sa = |a: &Tensor, b: &Tensor| {
+            a.sub(b)
+                .unwrap()
+                .div_scalar(640.0)
+                .unwrap()
+                .square()
+                .unwrap()
+                .add_scalar(1e-6)
+                .unwrap()
+                .sqrt()
+                .unwrap()
+                .sub_scalar(1e-3)
+                .unwrap()
         };
-        let l1 = sa(x1.sub(&gx1).unwrap().div_scalar(640.0).unwrap())
-            .add(&sa(y1.sub(&gy1).unwrap().div_scalar(640.0).unwrap()))
+        let l1 = sa(&x1, &gx1)
+            .add(&sa(&y1, &gy1))
             .unwrap()
-            .add(&sa(x2.sub(&gx2).unwrap().div_scalar(640.0).unwrap()))
+            .add(&sa(&x2, &gx2))
             .unwrap()
-            .add(&sa(y2.sub(&gy2).unwrap().div_scalar(640.0).unwrap()))
+            .add(&sa(&y2, &gy2))
             .unwrap();
         let l_box = ciou
             .add(&l1)
@@ -523,19 +534,7 @@ fn main() {
     let qfl15 = CdnClsLossConfig { qfl_beta: 1.5, ..qfl };
 
     println!("\n=== SparseQueryRefiner CDN Loss & Single-Upload Packed DnBatch: Fused WGSL vs Unfused ===");
-    println!(
-        "{:<36} {:>8} {:>8} {:>8} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}",
-        "case",
-        "unf_ms",
-        "fus_ms",
-        "speedup",
-        "u_disp",
-        "f_disp",
-        "u_tapeMB",
-        "f_tapeMB",
-        "u_peakMB",
-        "f_peakMB"
-    );
+    common::print_ab_header(36, ("unf_ms", "fus_ms"), ("u", "f"));
 
     // 1. prepare_dn_batch upload + decode benchmark (B=24, N_dn=100, nc=80, reg_max=16).
     {
@@ -617,35 +616,15 @@ fn main() {
         drop((gu, gf));
         ctx.release_memory().unwrap();
 
-        let (ut, up, ud) = common::measure_step(
+        let (u_m, f_m) = common::measure_step_pair(
             &ctx,
-            || vec![bench.forward_all(false)],
+            |fused| vec![bench.forward_all(fused)],
             |mut os| vec![os.pop().unwrap().backward().unwrap()],
         );
-        ctx.release_memory().unwrap();
-        let (ft, fp, fd) = common::measure_step(
-            &ctx,
-            || vec![bench.forward_all(true)],
-            |mut os| vec![os.pop().unwrap().backward().unwrap()],
-        );
-        ctx.release_memory().unwrap();
-
         let reps = if b <= 1 { 20 } else { 10 };
-        let (u_ms, f_ms) =
+        let ms =
             common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_train(false), || bench.run_train(true));
-        println!(
-            "{:<36} {:>8.3} {:>8.3} {:>7.2}x {:>7} {:>7} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
-            label,
-            u_ms,
-            f_ms,
-            u_ms / f_ms,
-            ud,
-            fd,
-            ut,
-            ft,
-            up,
-            fp
-        );
+        common::print_ab_row(36, label, ms, u_m, f_m);
         ctx.release_memory().unwrap();
     }
 }

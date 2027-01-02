@@ -27,55 +27,22 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Grads, Tensor};
 use folo_gpu::GpuContext;
 use folo_gpu::detect::{
-    AnchorTable, BoxLossKind, ClsLossKind, ImageGt, LossSettings, TalSettings,
-    detection_loss_with_assignment, go_lsd_loss, iou_quality_loss,
+    AnchorTable, ImageGt, LossSettings, detection_loss_with_assignment, go_lsd_loss, iou_quality_loss,
 };
 
 const REG_MAX: usize = 16;
 const NC: usize = 80;
 
-fn make_anchors(imgsz: usize) -> (Vec<[f32; 2]>, Vec<f32>) {
-    let (mut pts, mut strides) = (Vec::new(), Vec::new());
-    for s in [8usize, 16, 32] {
-        let g = imgsz / s;
-        for (y, x) in (0..g).flat_map(|y| (0..g).map(move |x| (y, x))) {
-            pts.push([x as f32 + 0.5, y as f32 + 0.5]);
-            strides.push(s as f32);
-        }
-    }
-    (pts, strides)
-}
-
 /// MAL `γ = 1.5` + CIoU + DFL, or the `frontier` / `vit` recipe, which adds STAL, `eps_free` and OT-DFL.
 fn settings(recipe: bool, one_to_one: bool) -> LossSettings {
-    let tal = TalSettings {
-        topk: if one_to_one { 7 } else { 10 },
-        topk2: one_to_one.then_some(1),
-        alpha: 0.5,
-        beta: 6.0,
-        eps: 1e-9,
-        min_box_size: 16.0,
-        eps_free: recipe,
-        nwd_weight: 0.0,
-        stal_min_px: if recipe { 16.0 } else { 0.0 },
-    };
-    LossSettings {
-        reg_max: REG_MAX,
-        gains: [7.5, 0.5, 1.5],
-        tal,
-        mal_gamma: 1.5,
-        cls_loss: ClsLossKind::Bce,
-        vfl_alpha: 0.75,
-        vfl_gamma: 2.0,
-        qfl_beta: 2.0,
-        nwd_weight: 0.0,
-        box_loss: BoxLossKind::Ciou,
-        rpiou_beta: 0.5,
-        rpiou_kappa: 2.0,
-        rpiou_delta: 0.5,
-        dfl_ot_weight: if recipe { 0.25 } else { 0.0 },
-        dfl_crps_weight: 0.0,
-    }
+    common::detect_loss_settings(
+        REG_MAX,
+        if one_to_one { 7 } else { 10 },
+        one_to_one.then_some(1),
+        16.0,
+        1.5,
+        recipe,
+    )
 }
 
 type Gt = (Vec<[f32; 4]>, Vec<u32>);
@@ -164,7 +131,7 @@ struct Bench {
 impl Bench {
     fn new(dev: Device, b: usize, imgsz: usize, recipe: bool, amp: bool, seed: u64) -> Self {
         let mut rng = Rng::seed(seed);
-        let (pts, strides) = make_anchors(imgsz);
+        let (pts, strides) = common::make_anchors(imgsz);
         let gts = make_gts(b, imgsz, &mut rng);
         let half = if amp { DType::F16 } else { DType::F32 };
         let heads = [(0.5, half), (0.8, half), (1.5, DType::F32)]

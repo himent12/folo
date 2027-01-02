@@ -160,9 +160,8 @@ fn bench_bucket_sweep(ctx: &GpuContext, dev: Device, rng: &mut Rng) {
         let dg_buf = folo_gpu::dense_buffer(&dg).unwrap();
         let dp_buf = ctx.alloc((b * d * hw * 4) as u64).unwrap();
 
-        let mut times = [0.0f64; 4];
-        for (slot, &r_cap) in times.iter_mut().zip(&[64usize, 128, 256, 512]) {
-            let run_once = || {
+        let times = [64usize, 128, 256, 512].map(|r_cap| {
+            common::time_us_median(ctx, 3, 7, 8, || {
                 strided::gather_last_shared_backward_with_buckets(
                     ctx,
                     &dg_buf,
@@ -172,23 +171,8 @@ fn bench_bucket_sweep(ctx: &GpuContext, dev: Device, rng: &mut Rng) {
                     r_cap,
                 )
                 .unwrap();
-            };
-            // Warmup + median of 7 rounds of 8 reps
-            for _ in 0..3 {
-                run_once();
-            }
-            ctx.sync().unwrap();
-            let mut samples = Vec::with_capacity(7);
-            for _ in 0..7 {
-                let t0 = std::time::Instant::now();
-                for _ in 0..8 {
-                    run_once();
-                }
-                ctx.sync().unwrap();
-                samples.push(t0.elapsed().as_secs_f64() * 1e6 / 8.0);
-            }
-            *slot = common::median(samples);
-        }
+            })
+        });
         println!("{:<22} {:>9.1} {:>9.1} {:>9.1} {:>9.1}", label, times[0], times[1], times[2], times[3]);
     }
 }
@@ -200,19 +184,7 @@ fn main() {
     println!(
         "\n=== SparseQueryRefiner 3-Level 9-pt Bilinear Sampler (640p P3/P4/P5, Fwd+Bwd, alternating paired) ==="
     );
-    println!(
-        "{:<24} {:>8} {:>8} {:>8} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}",
-        "case",
-        "old_ms",
-        "new_ms",
-        "speedup",
-        "o_disp",
-        "n_disp",
-        "o_tapeMB",
-        "n_tapeMB",
-        "o_peakMB",
-        "n_peakMB"
-    );
+    common::print_ab_header(24, ("old_ms", "new_ms"), ("o", "n"));
 
     let cases: &[(&str, usize, usize, usize, usize)] = &[
         ("folo2-n B=1 K=300", 1, 16, 300, 640),
@@ -241,26 +213,17 @@ fn main() {
         drop((g_old, g_new));
         ctx.release_memory().unwrap();
 
-        let (o_tape, o_peak, o_disp) =
-            common::measure_step(&ctx, || bench.forward(false), |outs| bench.backward(outs));
-        ctx.release_memory().unwrap();
-        let (n_tape, n_peak, n_disp) =
-            common::measure_step(&ctx, || bench.forward(true), |outs| bench.backward(outs));
-        ctx.release_memory().unwrap();
-
+        let (o_m, n_m) = common::measure_step_pair(&ctx, |c| bench.forward(c), |outs| bench.backward(outs));
         let reps = if b <= 4 { 12 } else { 6 };
         let _ = ctx.profile_take();
-        let (old_ms, new_ms) =
-            common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run(false), || bench.run(true));
+        let ms = common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run(false), || bench.run(true));
         if ctx.profiling() {
             let _ = ctx.profile_take();
-            for _ in 0..reps {
-                let _s = folo_gpu::profile::scope(|| format!("{label}/old"));
-                bench.run(false);
-            }
-            for _ in 0..reps {
-                let _s = folo_gpu::profile::scope(|| format!("{label}/new"));
-                bench.run(true);
+            for (tag, compact) in [("old", false), ("new", true)] {
+                for _ in 0..reps {
+                    let _s = folo_gpu::profile::scope(|| format!("{label}/{tag}"));
+                    bench.run(compact);
+                }
             }
             for r in ctx.profile_take() {
                 eprintln!(
@@ -271,20 +234,7 @@ fn main() {
                 );
             }
         }
-
-        println!(
-            "{:<24} {:>8.3} {:>8.3} {:>7.2}x {:>7} {:>7} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
-            label,
-            old_ms,
-            new_ms,
-            old_ms / new_ms,
-            o_disp,
-            n_disp,
-            o_tape,
-            n_tape,
-            o_peak,
-            n_peak
-        );
+        common::print_ab_row(24, label, ms, o_m, n_m);
         drop(bench);
         ctx.release_memory().unwrap();
     }

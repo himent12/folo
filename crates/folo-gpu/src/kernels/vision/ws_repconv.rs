@@ -194,7 +194,7 @@ mod tests {
     use super::*;
     use crate::GpuError;
     use crate::pipeline::portable_wgsl;
-    use crate::tests::{ctx, read_pod, upload_pod};
+    use crate::tests::{alloc_f32, ctx, read_pod, unif_vec, upload_pod};
     use folo_core::rng::Rng;
 
     #[test]
@@ -212,18 +212,17 @@ mod tests {
     fn ws_repconv_raw_kernel_matches_cpu_and_validates_errors() {
         let Some(ctx) = ctx() else { return };
         let mut rng = Rng::seed(3201);
-        let mk = |rng: &mut Rng, n, lo, hi| (0..n).map(|_| rng.uniform(lo, hi)).collect::<Vec<f32>>();
         for &(co, ci, has_gid) in &[(1usize, 1usize, true), (16, 16, true), (16, 24, false)] {
             let pairs = co * ci;
             let (w33, w13, w31, w11, gid) = (
-                mk(&mut rng, pairs * 9, -1.0, 1.0),
-                mk(&mut rng, pairs * 3, -1.0, 1.0),
-                mk(&mut rng, pairs * 3, -1.0, 1.0),
-                mk(&mut rng, pairs, -1.0, 1.0),
-                mk(&mut rng, co, 0.5, 1.5),
+                unif_vec(&mut rng, pairs * 9, -1.0, 1.0),
+                unif_vec(&mut rng, pairs * 3, -1.0, 1.0),
+                unif_vec(&mut rng, pairs * 3, -1.0, 1.0),
+                unif_vec(&mut rng, pairs, -1.0, 1.0),
+                unif_vec(&mut rng, co, 0.5, 1.5),
             );
             let [b33, b13, b31, b11, bg] = [&w33, &w13, &w31, &w11, &gid].map(|v| upload_pod(&ctx, v));
-            let out = ctx.alloc(DType::F32.bytes(pairs * 9)).unwrap();
+            let out = alloc_f32(&ctx, pairs * 9);
             let g_opt = has_gid.then_some(bg.raw());
             ws_repconv_fold_fwd(
                 &ctx,
@@ -261,10 +260,9 @@ mod tests {
                 }
             }
 
-            let grad = mk(&mut rng, pairs * 9, -2.0, 2.0);
+            let grad = unif_vec(&mut rng, pairs * 9, -2.0, 2.0);
             let bgrad = upload_pod(&ctx, &grad);
-            let [dw13, dw31, dw11, dgid] =
-                [pairs * 3, pairs * 3, pairs, co].map(|n| ctx.alloc(DType::F32.bytes(n)).unwrap());
+            let [dw13, dw31, dw11, dgid] = [pairs * 3, pairs * 3, pairs, co].map(|n| alloc_f32(&ctx, n));
             ws_repconv_fold_bwd(
                 &ctx,
                 bgrad.raw(),

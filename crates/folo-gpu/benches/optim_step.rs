@@ -42,29 +42,29 @@ struct ModelLayout {
     neck_ch: usize,
 }
 
-const DINOV2_S_LAYOUT: ModelLayout = ModelLayout {
-    label: "folo2-l + dinov2_s_reg4 (505t, ~31M, 14 LLRD)",
-    dim: 384,
-    vit_blocks: 12,
-    neck_head_extra_tensors: 306,
-    neck_ch: 96,
-};
-
-const DINOV2_B_LAYOUT: ModelLayout = ModelLayout {
-    label: "folo2-l + dinov2_b_reg4 (505t, ~96M, 14 LLRD)",
-    dim: 768,
-    vit_blocks: 12,
-    neck_head_extra_tensors: 306,
-    neck_ch: 96,
-};
-
-const LLRD_26_LAYOUT: ModelLayout = ModelLayout {
-    label: "folo2-l + 26-LLRD ViT (805t, ~56M, 26 LLRD)",
-    dim: 384,
-    vit_blocks: 24,
-    neck_head_extra_tensors: 438,
-    neck_ch: 96,
-};
+const LAYOUTS: [ModelLayout; 3] = [
+    ModelLayout {
+        label: "folo2-l + dinov2_s_reg4 (505t, ~31M, 14 LLRD)",
+        dim: 384,
+        vit_blocks: 12,
+        neck_head_extra_tensors: 306,
+        neck_ch: 96,
+    },
+    ModelLayout {
+        label: "folo2-l + dinov2_b_reg4 (505t, ~96M, 14 LLRD)",
+        dim: 768,
+        vit_blocks: 12,
+        neck_head_extra_tensors: 306,
+        neck_ch: 96,
+    },
+    ModelLayout {
+        label: "folo2-l + 26-LLRD ViT (805t, ~56M, 26 LLRD)",
+        dim: 384,
+        vit_blocks: 24,
+        neck_head_extra_tensors: 438,
+        neck_ch: 96,
+    },
+];
 
 /// Build a realistic synthetic detector parameter layout with exact `decay`/`bn`/`bias` groups split across
 /// LLRD depths (mirroring `folo-vision::train::backbone_lr::split_groups`).
@@ -73,36 +73,38 @@ fn build_layout(
     layout: &ModelLayout,
     rng: &mut Rng,
 ) -> (FlatModel, FlatModel, Vec<ParamGroup>, Vec<Tensor>, usize) {
-    let mut specs: Vec<(String, Vec<usize>, usize, u8)> = Vec::new();
-    let d = layout.dim;
-    let last_depth = layout.vit_blocks + 1;
-
-    specs.push(("backbone.patch_embed.proj.weight".into(), vec![d, 3, 16, 16], last_depth, 0));
-    specs.push(("backbone.patch_embed.proj.bias".into(), vec![d], last_depth, 2));
-    specs.push(("backbone.pos_embed".into(), vec![1, 1600, d], last_depth, 1));
-    specs.push(("backbone.register_tokens".into(), vec![1, 4, d], last_depth, 1));
-
+    let (mut specs, d, last_depth) = (Vec::new(), layout.dim, layout.vit_blocks + 1);
+    specs.extend([
+        ("backbone.patch_embed.proj.weight".into(), vec![d, 3, 16, 16], last_depth, 0),
+        ("backbone.patch_embed.proj.bias".into(), vec![d], last_depth, 2),
+        ("backbone.pos_embed".into(), vec![1, 1600, d], last_depth, 1),
+        ("backbone.register_tokens".into(), vec![1, 4, d], last_depth, 1),
+    ]);
     for b in 0..layout.vit_blocks {
-        let dist = layout.vit_blocks - b;
-        let p = format!("backbone.blocks.{b}");
-        specs.push((format!("{p}.norm1.weight"), vec![d], dist, 1));
-        specs.push((format!("{p}.norm1.bias"), vec![d], dist, 2));
-        specs.push((format!("{p}.qkv.weight"), vec![3 * d, d], dist, 0));
-        specs.push((format!("{p}.qkv.bias"), vec![3 * d], dist, 2));
-        specs.push((format!("{p}.proj.weight"), vec![d, d], dist, 0));
-        specs.push((format!("{p}.proj.bias"), vec![d], dist, 2));
-        specs.push((format!("{p}.ls1"), vec![d], dist, 1));
-        specs.push((format!("{p}.norm2.weight"), vec![d], dist, 1));
-        specs.push((format!("{p}.norm2.bias"), vec![d], dist, 2));
-        specs.push((format!("{p}.fc1.weight"), vec![4 * d, d], dist, 0));
-        specs.push((format!("{p}.fc1.bias"), vec![4 * d], dist, 2));
-        specs.push((format!("{p}.fc2.weight"), vec![d, 4 * d], dist, 0));
-        specs.push((format!("{p}.fc2.bias"), vec![d], dist, 2));
-        specs.push((format!("{p}.ls2"), vec![d], dist, 1));
+        let (dist, p) = (layout.vit_blocks - b, format!("backbone.blocks.{b}"));
+        for (suf, sh, kind) in [
+            ("norm1.weight", vec![d], 1),
+            ("norm1.bias", vec![d], 2),
+            ("qkv.weight", vec![3 * d, d], 0),
+            ("qkv.bias", vec![3 * d], 2),
+            ("proj.weight", vec![d, d], 0),
+            ("proj.bias", vec![d], 2),
+            ("ls1", vec![d], 1),
+            ("norm2.weight", vec![d], 1),
+            ("norm2.bias", vec![d], 2),
+            ("fc1.weight", vec![4 * d, d], 0),
+            ("fc1.bias", vec![4 * d], 2),
+            ("fc2.weight", vec![d, 4 * d], 0),
+            ("fc2.bias", vec![d], 2),
+            ("ls2", vec![d], 1),
+        ] {
+            specs.push((format!("{p}.{suf}"), sh, dist, kind));
+        }
     }
-
-    specs.push(("backbone.norm.weight".into(), vec![d], 0, 1));
-    specs.push(("backbone.norm.bias".into(), vec![d], 0, 2));
+    specs.extend([
+        ("backbone.norm.weight".into(), vec![d], 0, 1),
+        ("backbone.norm.bias".into(), vec![d], 0, 2),
+    ]);
     for i in 0..8 {
         let (ci, co) = if i == 0 {
             (3, 48)
@@ -111,15 +113,15 @@ fn build_layout(
         } else {
             (96, 192)
         };
-        specs.push((format!("backbone.sta_{i}.conv.weight"), vec![co, ci, 3, 3], 0, 0));
-        specs.push((format!("backbone.sta_{i}.bn.weight"), vec![co], 0, 1));
-        specs.push((format!("backbone.sta_{i}.bn.bias"), vec![co], 0, 2));
+        specs.extend([
+            (format!("backbone.sta_{i}.conv.weight"), vec![co, ci, 3, 3], 0, 0),
+            (format!("backbone.sta_{i}.bn.weight"), vec![co], 0, 1),
+            (format!("backbone.sta_{i}.bn.bias"), vec![co], 0, 2),
+        ]);
     }
     specs.push(("backbone.sta_out.weight".into(), vec![256, 192, 1, 1], 0, 0));
 
-    let mut rem = layout.neck_head_extra_tensors;
-    let mut idx = 0usize;
-    let c = layout.neck_ch;
+    let (mut rem, mut idx, c) = (layout.neck_head_extra_tensors, 0usize, layout.neck_ch);
     while rem >= 3 {
         let (w_shape, ch) = match idx % 6 {
             0 => (vec![2 * c, c, 3, 3], 2 * c),
@@ -129,15 +131,15 @@ fn build_layout(
             4 => (vec![2 * c, 2 * c], 2 * c),
             _ => (vec![80, 2 * c], 80),
         };
-        specs.push((format!("neck_head.m{idx}.weight"), w_shape, usize::MAX, 0));
-        specs.push((format!("neck_head.m{idx}.norm.weight"), vec![ch], usize::MAX, 1));
-        specs.push((format!("neck_head.m{idx}.bias"), vec![ch], usize::MAX, 2));
-        idx += 1;
-        rem -= 3;
+        specs.extend([
+            (format!("neck_head.m{idx}.weight"), w_shape, usize::MAX, 0),
+            (format!("neck_head.m{idx}.norm.weight"), vec![ch], usize::MAX, 1),
+            (format!("neck_head.m{idx}.bias"), vec![ch], usize::MAX, 2),
+        ]);
+        (idx, rem) = (idx + 1, rem - 3);
     }
     for r in 0..rem {
-        let len = if r == 0 { 3 } else { 17 };
-        specs.push((format!("neck_head.tail{r}.bias"), vec![len], usize::MAX, 2));
+        specs.push((format!("neck_head.tail{r}.bias"), vec![if r == 0 { 3 } else { 17 }], usize::MAX, 2));
     }
 
     let mut named_live = Vec::with_capacity(specs.len());
@@ -347,23 +349,39 @@ fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
         (total_elems * 4) as f64 / (1024.0 * 1024.0),
     );
 
-    let legacy_m: Vec<Vec<Tensor>> = legacy_groups
-        .iter()
-        .map(|g| {
-            g.params.iter().map(|(_, p)| Tensor::zeros_with(p.shape(), DType::F32, dev).unwrap()).collect()
-        })
-        .collect();
-    let legacy_v: Vec<Vec<Tensor>> = legacy_groups
-        .iter()
-        .map(|g| {
-            g.params.iter().map(|(_, p)| Tensor::zeros_with(p.shape(), DType::F32, dev).unwrap()).collect()
-        })
-        .collect();
+    let [legacy_m, legacy_v] = [0; 2].map(|_| {
+        legacy_groups
+            .iter()
+            .map(|g| {
+                g.params
+                    .iter()
+                    .map(|(_, p)| Tensor::zeros_with(p.shape(), DType::F32, dev).unwrap())
+                    .collect()
+            })
+            .collect::<Vec<Vec<Tensor>>>()
+    });
 
     let mut opt = AdamW::new(groups).unwrap();
     let mut ema_leg = ModelEma::new(ema_leg_mod, &live_leg).unwrap();
     let mut ema = ModelEma::new(ema_mod, &live).unwrap();
     let mut acc = GradAccumulator::new(&params);
+    let run_fused_unscale = |acc: &mut GradAccumulator, inv: f32, max_n: f64| {
+        let plan = acc.unscale_clip_device_prepare(inv, max_n).unwrap().unwrap();
+        let dl = folo_gpu::download_deferred(ctx, plan.finite_scalar()).unwrap();
+        plan.apply().unwrap();
+        ctx.flush();
+        assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
+    };
+    let run_legacy_ema = |ema_leg: &mut ModelEma<FlatModel>| {
+        // Cap storage slots to 32 (J <= 16 pairs) to simulate legacy EMA packing.
+        let prev = folo_gpu::set_storage_slots_cap(Some(32));
+        ema_leg.update(&live_leg).unwrap();
+        folo_gpu::set_storage_slots_cap(prev);
+    };
+    let clone_grads = |src: &[Tensor]| -> Vec<Tensor> {
+        let _g = no_grad();
+        src.iter().map(|g| g.mul_scalar(1.0).unwrap()).collect()
+    };
 
     let legacy_shadow_params: Vec<&Tensor> = legacy_params.iter().filter(|p| p.rank() >= 2).collect();
     let shadow_params: Vec<&Tensor> = params.iter().filter(|p| p.rank() >= 2).collect();
@@ -382,17 +400,10 @@ fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
         let refs: Vec<&Tensor> = scratch_grads.iter().collect();
         run_legacy_unscale_clip(ctx, &refs, inv_scale, 10.0);
         run_legacy_adamw_llrd(&legacy_groups, &legacy_m, &legacy_v, &grad_steady, &legacy_shadow_params, 1);
-        // Cap storage slots to 32 (J <= 16 pairs) to simulate legacy EMA packing.
-        let prev = folo_gpu::set_storage_slots_cap(Some(32));
-        ema_leg.update(&live_leg).unwrap();
-        folo_gpu::set_storage_slots_cap(prev);
+        run_legacy_ema(&mut ema_leg);
 
         load_acc(&mut acc, &params, &grad_templates_unclipped);
-        let plan = acc.unscale_clip_device_prepare(inv_scale, 10.0).unwrap().unwrap();
-        let dl = folo_gpu::download_deferred(ctx, plan.finite_scalar()).unwrap();
-        plan.apply().unwrap();
-        ctx.flush();
-        assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
+        run_fused_unscale(&mut acc, inv_scale, 10.0);
         opt.step(&acc).unwrap();
         ema.update(&live).unwrap();
     }
@@ -400,119 +411,68 @@ fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
     let _ = ctx.profile_take();
 
     // Trace exact dispatches (legacy vs fused).
-    scratch_grads = grad_templates_unclipped.iter().map(|g| g.mul_scalar(1.0).unwrap()).collect();
+    let trace_sync = |f: &mut dyn FnMut()| {
+        ctx.trace_begin();
+        f();
+        ctx.sync().unwrap();
+        ctx.trace_end()
+    };
+    scratch_grads = clone_grads(&grad_templates_unclipped);
     ctx.sync().unwrap();
-    ctx.trace_begin();
     let refs: Vec<&Tensor> = scratch_grads.iter().collect();
-    run_legacy_unscale_clip(ctx, &refs, inv_scale, 10.0);
-    let ops_clip_old = ctx.trace_end();
-
-    ctx.trace_begin();
-    run_legacy_adamw_llrd(&legacy_groups, &legacy_m, &legacy_v, &grad_steady, &legacy_shadow_params, 2);
-    ctx.sync().unwrap();
-    let ops_opt_old = ctx.trace_end();
-
-    ctx.trace_begin();
-    // Simulated legacy EMA packing (J <= 16 pairs via storage-slot cap).
-    let prev = folo_gpu::set_storage_slots_cap(Some(32));
-    ema_leg.update(&live_leg).unwrap();
-    folo_gpu::set_storage_slots_cap(prev);
-    ctx.sync().unwrap();
-    let ops_ema_old = ctx.trace_end();
+    let ops_clip_old = trace_sync(&mut || run_legacy_unscale_clip(ctx, &refs, inv_scale, 10.0));
+    let ops_opt_old = trace_sync(&mut || {
+        run_legacy_adamw_llrd(&legacy_groups, &legacy_m, &legacy_v, &grad_steady, &legacy_shadow_params, 2);
+    });
+    let ops_ema_old = trace_sync(&mut || run_legacy_ema(&mut ema_leg));
 
     load_acc(&mut acc, &params, &grad_templates_unclipped);
     ctx.sync().unwrap();
-    ctx.trace_begin();
-    let plan = acc.unscale_clip_device_prepare(inv_scale, 10.0).unwrap().unwrap();
-    let dl = folo_gpu::download_deferred(ctx, plan.finite_scalar()).unwrap();
-    plan.apply().unwrap();
-    ctx.flush();
-    assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
-    let ops_clip_new = ctx.trace_end();
+    let ops_clip_new = trace_sync(&mut || run_fused_unscale(&mut acc, inv_scale, 10.0));
+    let ops_opt_new = trace_sync(&mut || opt.step(&acc).unwrap());
+    let ops_ema_new = trace_sync(&mut || ema.update(&live).unwrap());
 
-    ctx.trace_begin();
-    opt.step(&acc).unwrap();
-    ctx.sync().unwrap();
-    let ops_opt_new = ctx.trace_end();
-
-    ctx.trace_begin();
-    ema.update(&live).unwrap();
-    ctx.sync().unwrap();
-    let ops_ema_new = ctx.trace_end();
-
-    println!(
-        "Dispatches LEGACY (total={}):\n  unscale+clip: {:>4}  [{}]\n  AdamW+f16ref: {:>4}  [{}]\n  EMA (J<=16):  {:>4}  [{}]",
-        ops_clip_old.len() + ops_opt_old.len() + ops_ema_old.len(),
-        ops_clip_old.len(),
-        summarize_ops(&ops_clip_old),
-        ops_opt_old.len(),
-        summarize_ops(&ops_opt_old),
-        ops_ema_old.len(),
-        summarize_ops(&ops_ema_old),
-    );
-    println!(
-        "Dispatches FUSED  (total={}):\n  unscale+clip: {:>4}  [{}]\n  AdamW+f16ref: {:>4}  [{}]\n  EMA (J<=30):  {:>4}  [{}]",
-        ops_clip_new.len() + ops_opt_new.len() + ops_ema_new.len(),
-        ops_clip_new.len(),
-        summarize_ops(&ops_clip_new),
-        ops_opt_new.len(),
-        summarize_ops(&ops_opt_new),
-        ops_ema_new.len(),
-        summarize_ops(&ops_ema_new),
-    );
+    for (tag, ema_tag, clip, opt_o, ema_o) in [
+        ("LEGACY", "J<=16", &ops_clip_old, &ops_opt_old, &ops_ema_old),
+        ("FUSED ", "J<=30", &ops_clip_new, &ops_opt_new, &ops_ema_new),
+    ] {
+        println!(
+            "Dispatches {tag} (total={}):\n  unscale+clip: {:>4}  [{}]\n  AdamW+f16ref: {:>4}  [{}]\n  EMA ({ema_tag}):  {:>4}  [{}]",
+            clip.len() + opt_o.len() + ema_o.len(),
+            clip.len(),
+            summarize_ops(clip),
+            opt_o.len(),
+            summarize_ops(opt_o),
+            ema_o.len(),
+            summarize_ops(ema_o),
+        );
+    }
 
     const SAMPLES: usize = 11;
     let _ = ctx.profile_take();
 
-    // 1. AMP unscale + clip (unclipped)
-    let (u_old, u_new) = pair_bench!(
-        ctx,
-        SAMPLES,
-        prep_a: {
-            let _g = no_grad();
-            grad_templates_unclipped.iter().map(|g| g.mul_scalar(1.0).unwrap()).collect::<Vec<_>>()
-        },
-        run_a: |leg_bufs| {
-            let _sc = folo_gpu::profile::scope(|| "1_unclip_legacy".into());
-            let refs: Vec<&Tensor> = leg_bufs.iter().collect();
-            run_legacy_unscale_clip(ctx, &refs, inv_scale, 10.0);
-        },
-        prep_b: load_acc(&mut acc, &params, &grad_templates_unclipped),
-        run_b: {
-            let _sc = folo_gpu::profile::scope(|| "1_unclip_fused".into());
-            let plan = acc.unscale_clip_device_prepare(inv_scale, 10.0).unwrap().unwrap();
-            let dl = folo_gpu::download_deferred(ctx, plan.finite_scalar()).unwrap();
-            plan.apply().unwrap();
-            ctx.flush();
-            assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
-        },
-    );
-    print_row("unscale+clip (unclipped)", ops_clip_old.len(), u_old, ops_clip_new.len(), u_new);
-
-    // 2. AMP unscale + clip (clipped)
-    let (c_old, c_new) = pair_bench!(
-        ctx,
-        SAMPLES,
-        prep_a: {
-            let _g = no_grad();
-            grad_templates_clipped.iter().map(|g| g.mul_scalar(1.0).unwrap()).collect::<Vec<_>>()
-        },
-        run_a: |leg_bufs| {
-            let _sc = folo_gpu::profile::scope(|| "2_clip_legacy".into());
-            let refs: Vec<&Tensor> = leg_bufs.iter().collect();
-            run_legacy_unscale_clip(ctx, &refs, inv_scale, 1.0);
-        },
-        prep_b: load_acc(&mut acc, &params, &grad_templates_clipped),
-        run_b: {
-            let _sc = folo_gpu::profile::scope(|| "2_clip_fused".into());
-            let plan = acc.unscale_clip_device_prepare(inv_scale, 1.0).unwrap().unwrap();
-            let dl = folo_gpu::download_deferred(ctx, plan.finite_scalar()).unwrap();
-            plan.apply().unwrap();
-            ctx.flush();
-            assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
-        },
-    );
-    print_row("unscale+clip (clipped)", ops_clip_old.len(), c_old, ops_clip_new.len(), c_new);
+    // 1-2. AMP unscale + clip (unclipped & clipped)
+    for (label, sc_leg, sc_fus, templates, max_norm) in [
+        ("unscale+clip (unclipped)", "1_unclip_legacy", "1_unclip_fused", &grad_templates_unclipped, 10.0),
+        ("unscale+clip (clipped)", "2_clip_legacy", "2_clip_fused", &grad_templates_clipped, 1.0),
+    ] {
+        let (old_ms, new_ms) = pair_bench!(
+            ctx,
+            SAMPLES,
+            prep_a: clone_grads(templates),
+            run_a: |leg_bufs| {
+                let _sc = folo_gpu::profile::scope(|| sc_leg.into());
+                let refs: Vec<&Tensor> = leg_bufs.iter().collect();
+                run_legacy_unscale_clip(ctx, &refs, inv_scale, max_norm);
+            },
+            prep_b: load_acc(&mut acc, &params, templates),
+            run_b: {
+                let _sc = folo_gpu::profile::scope(|| sc_fus.into());
+                run_fused_unscale(&mut acc, inv_scale, max_norm);
+            },
+        );
+        print_row(label, ops_clip_old.len(), old_ms, ops_clip_new.len(), new_ms);
+    }
 
     // 3. AdamW (heterogeneous LLRD) + F16 shadow refresh
     load_acc(&mut acc, &params, &grad_steady);
@@ -548,9 +508,7 @@ fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
         prep_a: (),
         run_a: |()| {
             let _sc = folo_gpu::profile::scope(|| "4_ema_legacy".into());
-            let prev = folo_gpu::set_storage_slots_cap(Some(32));
-            ema_leg.update(&live_leg).unwrap();
-            folo_gpu::set_storage_slots_cap(prev);
+            run_legacy_ema(&mut ema_leg);
         },
         prep_b: (),
         run_b: {
@@ -563,77 +521,37 @@ fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
     // 5. Full combined AMP step (unclipped & clipped)
     let d_old = ops_clip_old.len() + ops_opt_old.len() + ops_ema_old.len();
     let d_new = ops_clip_new.len() + ops_opt_new.len() + ops_ema_new.len();
-    let (fu_old, fu_new) = pair_bench!(
-        ctx,
-        SAMPLES,
-        prep_a: {
-            let _g = no_grad();
-            grad_templates_unclipped.iter().map(|g| g.mul_scalar(1.0).unwrap()).collect::<Vec<_>>()
-        },
-        run_a: |leg_bufs| {
-            let refs: Vec<&Tensor> = leg_bufs.iter().collect();
-            run_legacy_unscale_clip(ctx, &refs, inv_scale, 10.0);
-            run_legacy_adamw_llrd(
-                &legacy_groups,
-                &legacy_m,
-                &legacy_v,
-                &leg_bufs,
-                &legacy_shadow_params,
-                step_ctr,
-            );
-            let prev = folo_gpu::set_storage_slots_cap(Some(32));
-            ema_leg.update(&live_leg).unwrap();
-            folo_gpu::set_storage_slots_cap(prev);
-            step_ctr += 1;
-        },
-        prep_b: load_acc(&mut acc, &params, &grad_templates_unclipped),
-        run_b: {
-            let plan = acc.unscale_clip_device_prepare(inv_scale, 10.0).unwrap().unwrap();
-            let dl = folo_gpu::download_deferred(ctx, plan.finite_scalar()).unwrap();
-            plan.apply().unwrap();
-            ctx.flush();
-            assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
-            opt.step(&acc).unwrap();
-            ema.update(&live).unwrap();
-        },
-    );
-    print_row("FULL AMP STEP (unclipped)", d_old, fu_old, d_new, fu_new);
-
-    let (fc_old, fc_new) = pair_bench!(
-        ctx,
-        SAMPLES,
-        prep_a: {
-            let _g = no_grad();
-            grad_templates_clipped.iter().map(|g| g.mul_scalar(1.0).unwrap()).collect::<Vec<_>>()
-        },
-        run_a: |leg_bufs| {
-            let refs: Vec<&Tensor> = leg_bufs.iter().collect();
-            run_legacy_unscale_clip(ctx, &refs, inv_scale, 1.0);
-            run_legacy_adamw_llrd(
-                &legacy_groups,
-                &legacy_m,
-                &legacy_v,
-                &leg_bufs,
-                &legacy_shadow_params,
-                step_ctr,
-            );
-            let prev = folo_gpu::set_storage_slots_cap(Some(32));
-            ema_leg.update(&live_leg).unwrap();
-            folo_gpu::set_storage_slots_cap(prev);
-            step_ctr += 1;
-        },
-        prep_b: load_acc(&mut acc, &params, &grad_templates_clipped),
-        run_b: {
-            let plan = acc.unscale_clip_device_prepare(inv_scale, 1.0).unwrap().unwrap();
-            let dl = folo_gpu::download_deferred(ctx, plan.finite_scalar()).unwrap();
-            plan.apply().unwrap();
-            ctx.flush();
-            assert!(dl.finish().unwrap().item::<f32>().unwrap().is_finite());
-            opt.step(&acc).unwrap();
-            ema.update(&live).unwrap();
-        },
-    );
-    print_row("FULL AMP STEP (clipped)", d_old, fc_old, d_new, fc_new);
+    for (label, templates, max_norm) in [
+        ("FULL AMP STEP (unclipped)", &grad_templates_unclipped, 10.0),
+        ("FULL AMP STEP (clipped)", &grad_templates_clipped, 1.0),
+    ] {
+        let (old_ms, new_ms) = pair_bench!(
+            ctx,
+            SAMPLES,
+            prep_a: clone_grads(templates),
+            run_a: |leg_bufs| {
+                let refs: Vec<&Tensor> = leg_bufs.iter().collect();
+                run_legacy_unscale_clip(ctx, &refs, inv_scale, max_norm);
+                run_legacy_adamw_llrd(
+                    &legacy_groups,
+                    &legacy_m,
+                    &legacy_v,
+                    &leg_bufs,
+                    &legacy_shadow_params,
+                    step_ctr,
+                );
+                run_legacy_ema(&mut ema_leg);
+                step_ctr += 1;
+            },
+            prep_b: load_acc(&mut acc, &params, templates),
+            run_b: {
+                run_fused_unscale(&mut acc, inv_scale, max_norm);
+                opt.step(&acc).unwrap();
+                ema.update(&live).unwrap();
+            },
+        );
+        print_row(label, d_old, old_ms, d_new, new_ms);
+    }
     let prof = ctx.profile_take();
     if !prof.is_empty() {
         let mut by_scope: BTreeMap<String, (u64, f64)> = BTreeMap::new();
@@ -665,8 +583,6 @@ fn main() {
         ctx.caps().subgroups,
         ctx.caps().subgroup_size,
     );
-    bench_model(dev, &ctx, &DINOV2_S_LAYOUT);
-    bench_model(dev, &ctx, &DINOV2_B_LAYOUT);
-    bench_model(dev, &ctx, &LLRD_26_LAYOUT);
+    LAYOUTS.iter().for_each(|l| bench_model(dev, &ctx, l));
     assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
 }

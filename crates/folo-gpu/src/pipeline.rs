@@ -186,6 +186,21 @@ impl Spec {
         self
     }
 
+    /// Set or replace a test specialization constant by name.
+    #[cfg(test)]
+    pub(crate) fn set(mut self, name: &'static str, v: SpecVal) -> Self {
+        let slice = match &mut self.vals {
+            SpecVals::Inline { buf, len } => &mut buf[..*len as usize],
+            SpecVals::Heap(vec) => vec.as_mut_slice(),
+        };
+        if let Some(slot) = slice.iter_mut().find(|(n, _)| *n == name) {
+            slot.1 = v;
+        } else {
+            self.vals.push((name, v));
+        }
+        self
+    }
+
     pub fn f16(mut self, on: bool) -> Self {
         self.f16 = on;
         self

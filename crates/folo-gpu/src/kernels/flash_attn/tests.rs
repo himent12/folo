@@ -1,21 +1,11 @@
 use super::*;
 use crate::context::GpuOptions;
 use crate::kernels::assert_close_slice;
-use crate::tests::{read_pod, sg_guard, to_f16, upload_pod};
+use crate::tests::{
+    alloc_dt, alloc_f32, f16_dtypes, read_dtype, read_pod, sg_guard, upload_dtype, upload_pod,
+};
 
 mod nonfinite;
-
-fn upload(ctx: &GpuContext, dtype: DType, v: &[f32]) -> crate::GpuBuffer {
-    if dtype == DType::F16 { upload_pod(ctx, &to_f16(v)) } else { upload_pod(ctx, v) }
-}
-
-fn read(ctx: &GpuContext, dtype: DType, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
-    if dtype == DType::F16 {
-        read_pod::<half::f16>(ctx, buf, n).into_iter().map(f32::from).collect()
-    } else {
-        read_pod(ctx, buf, n)
-    }
-}
 
 fn test_cfg(
     b: usize,
@@ -46,7 +36,7 @@ fn portable_no_subgroup_scalar_matches_subgroup_path() {
     // Without tensor cores, which would take the `F16` jobs.
     let opts = GpuOptions { tensor_cores: Some(false), ..GpuOptions::from_env() };
     let ctx = GpuContext::with_options(&opts).unwrap();
-    let dtypes: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let dtypes = f16_dtypes(&ctx);
     // Cover separate_kv (hd=48, REGS=3), shared KVs (hd=96, REGS=6), BR=32 (n=136 > 128, hd=64), the widest tile
     // (hd=128) and jobs large enough for two rows per thread in dK/dV (n=520), both unmasked and with a broadcast
     // per-window key-padding mask.
@@ -82,20 +72,20 @@ fn portable_no_subgroup_scalar_matches_subgroup_path() {
         let km = masked.then_some(KeyMask { buf: mb.raw(), num_win });
         for &dtype in dtypes {
             let cfg = FlashAttnConfig { dtype, ..test_cfg(b, heads, n, n, hd, causal, out_bnhd) };
-            let [q, k, v, go] = [0, 1, 2, 3].map(|i| upload(&ctx, dtype, &inputs[i]));
+            let [q, k, v, go] = [0, 1, 2, 3].map(|i| upload_dtype(&ctx, &inputs[i], dtype));
             if crate::kernels::use_subgroups(&ctx) {
                 let rows = scalar_tile_spec(&ctx, cfg, ScalarKernel::Dkv).0.get_u32("RR", 0);
                 assert_eq!(rows, if n == 520 { 2 } else { 1 }, "dK/dV rows per thread (n={n} hd={hd})");
             }
             let run = |portable| {
                 let _g = sg_guard(portable);
-                let [o, dq, dk, dv] = [(); 4].map(|_| ctx.alloc(dtype.bytes(q_elems)).unwrap());
-                let lse = ctx.alloc(DType::F32.bytes(lse_elems)).unwrap();
+                let [o, dq, dk, dv] = [(); 4].map(|_| alloc_dt(&ctx, q_elems, dtype));
+                let lse = alloc_f32(&ctx, lse_elems);
                 let (qr, kr, vr, or, lr) = (q.raw(), k.raw(), v.raw(), o.raw(), lse.raw());
                 flash_attn_forward_masked(&ctx, qr, kr, vr, or, Some(lr), km, cfg).unwrap();
                 let grads = FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) };
                 flash_attn_backward_masked(&ctx, qr, kr, vr, or, go.raw(), lr, km, grads, cfg).unwrap();
-                [o, dq, dk, dv].map(|buf| read(&ctx, dtype, buf.raw(), q_elems))
+                [o, dq, dk, dv].map(|buf| read_dtype(&ctx, buf.raw(), q_elems, dtype))
             };
             let (sg_out, p_out) = (run(false), run(true));
             for ((tag, a), bv) in ["O", "dQ", "dK", "dV"].iter().zip(&sg_out).zip(&p_out) {
@@ -164,34 +154,25 @@ fn raw_flash_attn_rejects_aliased_writable_buffers() {
     let Some(ctx) = crate::tests::ctx() else { return };
     let cfg = test_cfg(2, 2, 4, 4, 16, false, false);
     let elems = 2 * 2 * 4 * 16;
-    let alloc = || ctx.alloc(DType::F32.bytes(elems)).unwrap();
-    let (q, k, v, o, go, lse, dq, dk, dv) =
-        (alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc());
+    let [q, k, v, o, go, lse, dq, dk, dv] = [(); 9].map(|_| alloc_f32(&ctx, elems));
     let mask = upload_pod(&ctx, &[0.0f32; 8]);
     let km = Some(KeyMask { buf: mask.raw(), num_win: 2 });
+    let cfg_z = FlashAttnConfig { n_kv: 0, ..cfg };
 
     // Read-read aliasing is permitted.
     flash_attn_forward_masked(&ctx, q.raw(), q.raw(), q.raw(), o.raw(), Some(lse.raw()), km, cfg).unwrap();
 
     // Writable output aliasing inputs or another writable output must fail (non-empty and zero-dim).
-    assert!(flash_attn_forward_masked(&ctx, q.raw(), k.raw(), v.raw(), q.raw(), None, km, cfg).is_err());
-    assert!(
-        flash_attn_forward_masked(&ctx, q.raw(), k.raw(), v.raw(), o.raw(), Some(o.raw()), km, cfg).is_err()
-    );
-    assert!(flash_attn_forward_masked(&ctx, q.raw(), k.raw(), v.raw(), mask.raw(), None, km, cfg).is_err());
-    assert!(
-        flash_attn_forward_masked(&ctx, q.raw(), k.raw(), v.raw(), o.raw(), Some(mask.raw()), km, cfg)
-            .is_err()
-    );
-    let cfg_z = FlashAttnConfig { n_kv: 0, ..cfg };
-    assert!(
-        flash_attn_forward_masked(&ctx, q.raw(), k.raw(), v.raw(), q.raw(), Some(lse.raw()), km, cfg_z)
-            .is_err()
-    );
-    assert!(
-        flash_attn_forward_masked(&ctx, q.raw(), k.raw(), v.raw(), o.raw(), Some(o.raw()), km, cfg_z)
-            .is_err()
-    );
+    for (out, lse_opt, c) in [
+        (q.raw(), None, cfg),
+        (o.raw(), Some(o.raw()), cfg),
+        (mask.raw(), None, cfg),
+        (o.raw(), Some(mask.raw()), cfg),
+        (q.raw(), Some(lse.raw()), cfg_z),
+        (o.raw(), Some(o.raw()), cfg_z),
+    ] {
+        assert!(flash_attn_forward_masked(&ctx, q.raw(), k.raw(), v.raw(), out, lse_opt, km, c).is_err());
+    }
 
     // Backward read-read aliasing is permitted; writable aliasing is rejected.
     let ok_grads = FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) };
@@ -208,14 +189,15 @@ fn raw_flash_attn_rejects_aliased_writable_buffers() {
         cfg,
     )
     .unwrap();
-    for bad in [
-        FlashAttnGradOut { dq: Some(q.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) },
-        FlashAttnGradOut { dq: Some(mask.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) },
-        FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(k.raw()), dv: Some(dv.raw()) },
-        FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(o.raw()) },
-        FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dq.raw()), dv: Some(dv.raw()) },
-        FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dk.raw()) },
-        FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(mask.raw()), dv: None },
+    for (bad, c) in [
+        (FlashAttnGradOut { dq: Some(q.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) }, cfg),
+        (FlashAttnGradOut { dq: Some(mask.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) }, cfg),
+        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(k.raw()), dv: Some(dv.raw()) }, cfg),
+        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(o.raw()) }, cfg),
+        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dq.raw()), dv: Some(dv.raw()) }, cfg),
+        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dk.raw()) }, cfg),
+        (FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(mask.raw()), dv: None }, cfg),
+        (FlashAttnGradOut { dq: Some(q.raw()), dk: None, dv: None }, cfg_z),
     ] {
         assert!(
             flash_attn_backward_masked(
@@ -228,27 +210,11 @@ fn raw_flash_attn_rejects_aliased_writable_buffers() {
                 lse.raw(),
                 km,
                 bad,
-                cfg,
+                c
             )
             .is_err()
         );
     }
-    let bad_z = FlashAttnGradOut { dq: Some(q.raw()), dk: None, dv: None };
-    assert!(
-        flash_attn_backward_masked(
-            &ctx,
-            q.raw(),
-            k.raw(),
-            v.raw(),
-            o.raw(),
-            go.raw(),
-            lse.raw(),
-            km,
-            bad_z,
-            cfg_z,
-        )
-        .is_err()
-    );
 }
 
 #[test]

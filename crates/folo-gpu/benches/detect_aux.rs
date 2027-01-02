@@ -8,52 +8,8 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_gpu::GpuContext;
 use folo_gpu::detect::{
-    AnchorTable, Assignment, BoxLossKind, ClsLossKind, ImageGt, LossSettings, TalSettings,
-    detection_loss_with_assignment, go_lsd_loss, iou_quality_loss,
+    AnchorTable, Assignment, ImageGt, detection_loss_with_assignment, go_lsd_loss, iou_quality_loss,
 };
-
-fn make_anchors(imgsz: usize) -> (Vec<[f32; 2]>, Vec<f32>) {
-    let (mut pts, mut strides) = (Vec::new(), Vec::new());
-    for s in [8usize, 16, 32] {
-        let g = imgsz / s;
-        for (y, x) in (0..g).flat_map(|y| (0..g).map(move |x| (y, x))) {
-            pts.push([x as f32 + 0.5, y as f32 + 0.5]);
-            strides.push(s as f32);
-        }
-    }
-    (pts, strides)
-}
-
-fn loss_settings(reg_max: usize) -> LossSettings {
-    let tal = TalSettings {
-        topk: 10,
-        topk2: None,
-        alpha: 0.5,
-        beta: 6.0,
-        eps: 1e-9,
-        min_box_size: 0.0,
-        eps_free: false,
-        nwd_weight: 0.0,
-        stal_min_px: 0.0,
-    };
-    LossSettings {
-        reg_max,
-        gains: [7.5, 0.5, 1.5],
-        tal,
-        mal_gamma: 0.0,
-        cls_loss: ClsLossKind::Bce,
-        vfl_alpha: 0.75,
-        vfl_gamma: 2.0,
-        qfl_beta: 2.0,
-        nwd_weight: 0.0,
-        box_loss: BoxLossKind::Ciou,
-        rpiou_beta: 0.5,
-        rpiou_kappa: 2.0,
-        rpiou_delta: 0.5,
-        dfl_ot_weight: 0.0,
-        dfl_crps_weight: 0.0,
-    }
-}
 
 /// Legacy host-unpack + CPU index construction + GPU `index_select` composite matching pre-PR-34
 /// `iou_quality_loss` + 2× `go_lsd_loss_for_assignment`.
@@ -219,7 +175,7 @@ fn main() {
         ("640p B=64 A=8400 (5 GT/img)", 64usize, 640usize, 5usize, 6usize),
         ("800p B=64 A=13125 (5 GT/img)", 64usize, 800usize, 5usize, 4usize),
     ] {
-        let (pts, strides) = make_anchors(imgsz);
+        let (pts, strides) = common::make_anchors(imgsz);
         let (a, nc, mut rng) = (pts.len(), 80usize, Rng::seed(2026 + imgsz as u64));
         let box_f32 = common::dev_randn(dev, &[b, 4 * reg_max, a], 0.0, 1.0, DType::F32, &mut rng);
         let cls_f32 = common::dev_randn(dev, &[b, nc, a], -2.0, 1.0, DType::F32, &mut rng);
@@ -253,7 +209,7 @@ fn main() {
             &cls_f32,
             &AnchorTable { points: &pts, strides: &strides },
             &gts,
-            &loss_settings(reg_max),
+            &common::detect_loss_settings(reg_max, 10, None, 0.0, 0.0, false),
         )
         .unwrap();
         drop(cls_f32);

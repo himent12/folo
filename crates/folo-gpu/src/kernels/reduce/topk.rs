@@ -178,49 +178,43 @@ fn radix_helpers(radix10: bool, sg: bool) -> String {
     )
 }
 
+/// Emits one shared-memory bitonic compare-swap step across `stride` (with `workgroupBarrier()`).
+fn emit_bitonic_step(header: &str, pair: &str, asc_expr: &str) -> String {
+    format!(
+        "    {header} {{\n\
+         \x20     let lo = {pair} & (stride - 1u); let p = (({pair} - lo) << 1u) | lo; let q = p | stride;\n\
+         \x20     let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
+         \x20     if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), {asc_expr})) {{\n\
+         \x20       sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip;\n\
+         \x20     }}\n\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n"
+    )
+}
+
 /// Emits the shared-memory bitonic sort epilogue (`gathered_n` elements in `sh_k`/`sh_i`, padded to `n_pad_k`,
 /// writing the first `k` sorted results to `V`/`I`).
-fn smem_bitonic_epilogue(sort_cap: usize) -> &'static str {
-    if sort_cap <= 512 {
-        "  for (var j = gathered_n + lid; j < n_pad_k; j += 256u) { sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }\n\
-         \x20 workgroupBarrier();\n\
-         \x20 let half = n_pad_k >> 1u;\n\
-         \x20 for (var size = 2u; size <= n_pad_k; size = size << 1u) {\n\
-         \x20   for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {\n\
-         \x20     if (lid < half) {\n\
-         \x20       let lo = lid & (stride - 1u); let p = ((lid - lo) << 1u) | lo; let q = p | stride;\n\
-         \x20       let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
-         \x20       if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), (p & size) == 0u)) {\n\
-         \x20         sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip;\n\
-         \x20       }\n\
-         \x20     }\n\
-         \x20     workgroupBarrier();\n\
-         \x20   }\n\
-         \x20 }\n\
-         \x20 for (var j = lid; j < k; j += 256u) {\n\
-         \x20   let idx = sh_i[j]; V[row * k + j] = X[x_base + idx]; I[2u * (row * k + j)] = idx; I[2u * (row * k + j) + 1u] = 0u;\n\
-         \x20 }"
+fn smem_bitonic_epilogue(sort_cap: usize) -> String {
+    let (hdr, pair) = if sort_cap <= 512 {
+        ("if (lid < half)", "lid")
     } else {
-        "  for (var j = gathered_n + lid; j < n_pad_k; j += 256u) { sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }\n\
+        ("for (var pair = lid; pair < half; pair += 256u)", "pair")
+    };
+    format!(
+        "  for (var j = gathered_n + lid; j < n_pad_k; j += 256u) {{ sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }}\n\
          \x20 workgroupBarrier();\n\
          \x20 let half = n_pad_k >> 1u;\n\
-         \x20 for (var size = 2u; size <= n_pad_k; size = size << 1u) {\n\
-         \x20   for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {\n\
-         \x20     for (var pair = lid; pair < half; pair += 256u) {\n\
-         \x20       let lo = pair & (stride - 1u); let p = ((pair - lo) << 1u) | lo; let q = p | stride;\n\
-         \x20       let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
-         \x20       if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), (p & size) == 0u)) {\n\
-         \x20         sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip;\n\
-         \x20       }\n\
-         \x20     }\n\
-         \x20     workgroupBarrier();\n\
-         \x20   }\n\
-         \x20 }\n\
-         \x20 for (var j = lid; j < k; j += 256u) {\n\
+         \x20 for (var size = 2u; size <= n_pad_k; size = size << 1u) {{\n\
+         \x20   for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {{\n{}\x20   }}\n\x20 }}\n\
+         \x20 for (var j = lid; j < k; j += 256u) {{\n\
          \x20   let idx = sh_i[j]; V[row * k + j] = X[x_base + idx]; I[2u * (row * k + j)] = idx; I[2u * (row * k + j) + 1u] = 0u;\n\
-         \x20 }"
-    }
+         \x20 }}",
+        emit_bitonic_step(hdr, pair, "(p & size) == 0u"),
+    )
 }
+
+const HIST_RUN_INC: &str = "\
+if (bin == prev_b) { run += 1u; } else { if (run > 0u) { atomicAdd(&hist[prev_b], run); } prev_b = bin; run = 1u; }";
 
 /// Emits the core radix-select + tie-break + gather body parameterized by how `(ok, tie_idx, out_idx)` are
 /// loaded and where gathered elements go.
@@ -247,10 +241,7 @@ fn emit_radix_body(b: &RadixBody<'_>) -> String {
          \x20     let ok = {};\n\
          \x20     if ((ok & pmask) == prefix) {{\n\
          \x20       let bin = (ok >> shift) & bmask;\n\
-         \x20       if (bin == prev_b) {{ run += 1u; }} else {{\n\
-         \x20         if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }}\n\
-         \x20         prev_b = bin; run = 1u;\n\
-         \x20       }}\n\
+         \x20       {HIST_RUN_INC}\n\
          \x20     }}\n\
          \x20   }}\n\
          \x20   if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }}\n\
@@ -283,10 +274,7 @@ fn emit_radix_body(b: &RadixBody<'_>) -> String {
          \x20         let ti = {};\n\
          \x20         if ((ti & pmask) == ipref) {{\n\
          \x20           let bin = (ti >> shift) & bmask;\n\
-         \x20           if (bin == prev_b) {{ run += 1u; }} else {{\n\
-         \x20             if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }}\n\
-         \x20             prev_b = bin; run = 1u;\n\
-         \x20           }}\n\
+         \x20           {HIST_RUN_INC}\n\
          \x20         }}\n\
          \x20       }}\n\
          \x20     }}\n\
@@ -357,7 +345,7 @@ fn gen_topk_radix(s: &Spec) -> String {
                 early_cap: "n_pad_k",
                 max_idx: "len - 1u",
                 emit_item: "sh_k[pos] = ok; sh_i[pos] = j;",
-                epilogue: smem_bitonic_epilogue(sort_cap),
+                epilogue: &smem_bitonic_epilogue(sort_cap),
             }),
         )
     };
@@ -397,6 +385,7 @@ fn gen_topk_merge(s: &Spec) -> String {
     let radix10 = sort_cap == 1024;
     let binds = emit_binds(&[("X", "u32"), ("CAND", "u32")], &[("V", "u32"), ("I", "u32")]);
     let sh_decls = wgsl_sh_decls(&["sh_k", "sh_i"], "u32", sort_cap);
+    let epilogue = smem_bitonic_epilogue(sort_cap);
     let body = emit_radix_body(&RadixBody {
         setup: "  let row = wid.y * nwg.x + wid.x; if (row >= pu(0u)) { return; }\n\
                 \x20 let len = pu(1u); let k = pu(2u); let orig_d = pu(3u);\n\
@@ -407,7 +396,7 @@ fn gen_topk_merge(s: &Spec) -> String {
         early_cap: "n_pad_k",
         max_idx: "orig_d - 1u",
         emit_item: "sh_k[pos] = ok; sh_i[pos] = CAND[2u * (c_base + j) + 1u];",
-        epilogue: smem_bitonic_epilogue(sort_cap),
+        epilogue: &epilogue,
     });
     format!(
         "{binds}{TOPK_COMMON}{sh_decls}{}fn topk_merge_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n{body}{}",
@@ -429,43 +418,20 @@ fn gen_topk_bitonic_init(_s: &Spec) -> String {
 }
 
 fn gen_topk_bitonic_local(s: &Spec) -> String {
-    let merge = s.get_bool("MERGE");
-    let loop_body = if merge {
-        "  let size = pu(2u); let asc = ((blk * 1024u) & size) == 0u;\n\
-         \x20 for (var stride = 512u; stride > 0u; stride = stride >> 1u) {\n\
-         \x20   for (var pair = lid; pair < 512u; pair += 256u) {\n\
-         \x20     let lo = pair & (stride - 1u); let p = ((pair - lo) << 1u) | lo; let q = p | stride;\n\
-         \x20     let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
-         \x20     if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), asc)) {\n\
-         \x20       sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip;\n\
-         \x20     }\n\
-         \x20   }\n\
-         \x20   workgroupBarrier();\n\
-         \x20 }\n"
+    let hdr = "for (var pair = lid; pair < 512u; pair += 256u)";
+    let asc_pass = format!(
+        "  for (var stride = 512u; stride > 0u; stride = stride >> 1u) {{\n{}  }}\n",
+        emit_bitonic_step(hdr, "pair", "asc"),
+    );
+    let loop_body = if s.get_bool("MERGE") {
+        format!("  let size = pu(2u); let asc = ((blk * 1024u) & size) == 0u;\n{asc_pass}")
     } else {
-        "  for (var size = 2u; size <= 512u; size = size << 1u) {\n\
-         \x20   for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {\n\
-         \x20     for (var pair = lid; pair < 512u; pair += 256u) {\n\
-         \x20       let lo = pair & (stride - 1u); let p = ((pair - lo) << 1u) | lo; let q = p | stride;\n\
-         \x20       let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
-         \x20       if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), (p & size) == 0u)) {\n\
-         \x20         sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip;\n\
-         \x20       }\n\
-         \x20     }\n\
-         \x20     workgroupBarrier();\n\
-         \x20   }\n\
-         \x20 }\n\
-         \x20 let asc = (blk & 1u) == 0u;\n\
-         \x20 for (var stride = 512u; stride > 0u; stride = stride >> 1u) {\n\
-         \x20   for (var pair = lid; pair < 512u; pair += 256u) {\n\
-         \x20     let lo = pair & (stride - 1u); let p = ((pair - lo) << 1u) | lo; let q = p | stride;\n\
-         \x20     let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
-         \x20     if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), asc)) {\n\
-         \x20       sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip;\n\
-         \x20     }\n\
-         \x20   }\n\
-         \x20   workgroupBarrier();\n\
-         \x20 }\n"
+        format!(
+            "  for (var size = 2u; size <= 512u; size = size << 1u) {{\n\
+             \x20   for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {{\n{}\x20   }}\n\x20 }}\n\
+             \x20 let asc = (blk & 1u) == 0u;\n{asc_pass}",
+            emit_bitonic_step(hdr, "pair", "(p & size) == 0u"),
+        )
     };
     format!(
         "{}{TOPK_SORT_COMMON}{}{WGSL_MAIN_1D}\
@@ -714,38 +680,30 @@ mod tests {
 
     #[test]
     fn topk_portable_shaders_emit_no_subgroup_tokens() {
-        crate::pipeline::portable_wgsl(&TOPK, Spec::new().bool("LARGEST", true).bool("BITONIC", true));
-        crate::pipeline::portable_wgsl(&TOPK, Spec::new().bool("LARGEST", false).bool("BITONIC", false));
-        for cap in [0u32, 512, 1024] {
-            let s = Spec::new().bool("LARGEST", true).u32("SORT_CAP", cap);
-            let p = crate::pipeline::portable_wgsl(&TOPK_RADIX, s.clone());
-            let g = crate::pipeline::render(&TOPK_RADIX, &s.subgroups(true));
-            assert!(
-                p.contains("workgroupUniformLoad(&sh_meta)") && g.contains("workgroupUniformLoad(&sh_meta)")
-            );
+        for (def, s, check_meta) in [
+            (&TOPK, Spec::new().bool("LARGEST", true).bool("BITONIC", true), false),
+            (&TOPK, Spec::new().bool("LARGEST", false).bool("BITONIC", false), false),
+            (&TOPK_RADIX, Spec::new().bool("LARGEST", true).u32("SORT_CAP", 0), true),
+            (&TOPK_RADIX, Spec::new().bool("LARGEST", true).u32("SORT_CAP", 512), true),
+            (&TOPK_RADIX, Spec::new().bool("LARGEST", true).u32("SORT_CAP", 1024), true),
+            (&TOPK_SPLIT, Spec::new().bool("LARGEST", true), true),
+            (&TOPK_MERGE, Spec::new().bool("LARGEST", false).u32("SORT_CAP", 512), true),
+            (&TOPK_MERGE, Spec::new().bool("LARGEST", false).u32("SORT_CAP", 1024), true),
+            (&TOPK_BITONIC_INIT, Spec::new().bool("LARGEST", true), false),
+            (&TOPK_BITONIC_LOCAL, Spec::new().bool("MERGE", false), false),
+            (&TOPK_BITONIC_LOCAL, Spec::new().bool("MERGE", true), false),
+            (&TOPK_BITONIC_STEP, Spec::new(), false),
+            (&TOPK_FINISH, Spec::new(), false),
+        ] {
+            let p = crate::pipeline::portable_wgsl(def, s.clone());
+            if check_meta {
+                let g = crate::pipeline::render(def, &s.subgroups(true));
+                assert!(
+                    p.contains("workgroupUniformLoad(&sh_meta)")
+                        && g.contains("workgroupUniformLoad(&sh_meta)")
+                );
+            }
         }
-        {
-            let s = Spec::new().bool("LARGEST", true);
-            let p = crate::pipeline::portable_wgsl(&TOPK_SPLIT, s.clone());
-            let g = crate::pipeline::render(&TOPK_SPLIT, &s.subgroups(true));
-            assert!(
-                p.contains("workgroupUniformLoad(&sh_meta)") && g.contains("workgroupUniformLoad(&sh_meta)")
-            );
-        }
-        for cap in [512u32, 1024] {
-            let s = Spec::new().bool("LARGEST", false).u32("SORT_CAP", cap);
-            let p = crate::pipeline::portable_wgsl(&TOPK_MERGE, s.clone());
-            let g = crate::pipeline::render(&TOPK_MERGE, &s.subgroups(true));
-            assert!(
-                p.contains("workgroupUniformLoad(&sh_meta)") && g.contains("workgroupUniformLoad(&sh_meta)")
-            );
-        }
-        crate::pipeline::portable_wgsl(&TOPK_BITONIC_INIT, Spec::new().bool("LARGEST", true));
-        for merge in [false, true] {
-            crate::pipeline::portable_wgsl(&TOPK_BITONIC_LOCAL, Spec::new().bool("MERGE", merge));
-        }
-        crate::pipeline::portable_wgsl(&TOPK_BITONIC_STEP, Spec::new());
-        crate::pipeline::portable_wgsl(&TOPK_FINISH, Spec::new());
     }
 
     #[test]

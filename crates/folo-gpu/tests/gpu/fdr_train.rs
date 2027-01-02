@@ -217,14 +217,16 @@ fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
     }
 
     // 2. Non-contiguous / offset inputs & non-contiguous upstream grad.
+    let (b, c, hh, ww) = (2usize, 6usize, 4usize, 5usize);
     {
-        let (b, c, hh, ww) = (2usize, 6usize, 4usize, 5usize);
-        let h_cpu = Tensor::rand_uniform([b, c, hh, ww], -2.0, 2.0, &mut rng);
-        let g_cpu = Tensor::rand_uniform([c], -1.0, 1.0, &mut rng);
-        let b_cpu = Tensor::rand_uniform([c], -0.5, 0.5, &mut rng);
-        let up_cpu = Tensor::rand_uniform([b, c, hh, ww], -1.0, 1.0, &mut rng);
-
-        let h_src = leaf(&h_cpu.transpose(2, 3).unwrap().contiguous().unwrap(), dev, DType::F32);
+        let (h_cpu, g_cpu, b_cpu, up_cpu) = (
+            Tensor::rand_uniform([b, c, hh, ww], -2.0, 2.0, &mut rng),
+            Tensor::rand_uniform([c], -1.0, 1.0, &mut rng),
+            Tensor::rand_uniform([c], -0.5, 0.5, &mut rng),
+            Tensor::rand_uniform([b, c, hh, ww], -1.0, 1.0, &mut rng),
+        );
+        let t23 = |t: &Tensor| t.transpose(2, 3).unwrap().contiguous().unwrap();
+        let h_src = leaf(&t23(&h_cpu), dev, DType::F32);
         let g_src = leaf(&Tensor::cat(&[&Tensor::zeros([2]), &g_cpu], 0).unwrap(), dev, DType::F32);
         let b_src = leaf(&Tensor::cat(&[&Tensor::zeros([3]), &b_cpu], 0).unwrap(), dev, DType::F32);
         let y_gpu = fdr_f(
@@ -232,16 +234,9 @@ fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
             &g_src.narrow(0, 2, c).unwrap(),
             &b_src.narrow(0, 3, c).unwrap(),
         );
-        let up_t = to_dev(&up_cpu.transpose(2, 3).unwrap().contiguous().unwrap(), dev, DType::F32)
-            .transpose(2, 3)
-            .unwrap();
-        let g_gpu = y_gpu.backward_with(&up_t).unwrap();
-
-        let (hr, gr, br) = (
-            h_cpu.detach().requires_grad_(),
-            g_cpu.detach().requires_grad_(),
-            b_cpu.detach().requires_grad_(),
-        );
+        let g_gpu =
+            y_gpu.backward_with(&to_dev(&t23(&up_cpu), dev, DType::F32).transpose(2, 3).unwrap()).unwrap();
+        let [hr, gr, br] = [&h_cpu, &g_cpu, &b_cpu].map(|t| t.detach().requires_grad_());
         let yr = fdr_film_ref(&hr, &gr, &br);
         let g_ref = yr.backward_with(&up_cpu).unwrap();
         close(&y_gpu, &yr, 2e-5, "film noncontig y");
@@ -266,9 +261,11 @@ fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
     }
 
     // 3. CPU returns Ok(None); `!shader_f16` runs F32 fused and returns Ok(None) cleanly for any F16 input.
-    let h_cpu = Tensor::rand_uniform([2, 8, 4, 4], -2.0, 2.0, &mut rng).requires_grad_();
-    let g_cpu = Tensor::rand_uniform([8], -1.0, 1.0, &mut rng).requires_grad_();
-    let b_cpu = Tensor::rand_uniform([8], -0.5, 0.5, &mut rng).requires_grad_();
+    let (h_cpu, g_cpu, b_cpu) = (
+        Tensor::rand_uniform([2, 8, 4, 4], -2.0, 2.0, &mut rng).requires_grad_(),
+        Tensor::rand_uniform([8], -1.0, 1.0, &mut rng).requires_grad_(),
+        Tensor::rand_uniform([8], -0.5, 0.5, &mut rng).requires_grad_(),
+    );
     assert!(try_fdr_film_silu(&h_cpu, &g_cpu, &b_cpu).unwrap().is_none());
 
     if let Some((dev_nf, ctx_nf)) = private_no_f16_dev() {
@@ -278,13 +275,17 @@ fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
         close(&y_nf, &y_r, 2e-5, "!f16 film f32 fwd");
         let (gs, gr) =
             (y_nf.sum_all().unwrap().backward().unwrap(), y_r.sum_all().unwrap().backward().unwrap());
-        check_grad(&gs, &gr, &hg, &h_cpu, 2e-5, 2e-5, "!f16 film dh");
-        check_grad(&gs, &gr, &gg, &g_cpu, 1e-4, 1e-4, "!f16 film dg");
-        check_grad(&gs, &gr, &bg, &b_cpu, 1e-4, 1e-4, "!f16 film db");
+        for (tol, tag, gt, rt) in [
+            (2e-5, "!f16 film dh", &hg, &h_cpu),
+            (1e-4, "!f16 film dg", &gg, &g_cpu),
+            (1e-4, "!f16 film db", &bg, &b_cpu),
+        ] {
+            check_grad(&gs, &gr, gt, rt, tol, tol, tag);
+        }
         let [h16, g16, b16] = [&h_cpu, &g_cpu, &b_cpu].map(|t| to_dev(t, dev_nf, DType::F16));
-        assert!(try_fdr_film_silu(&h16, &gg, &bg).unwrap().is_none());
-        assert!(try_fdr_film_silu(&hg, &g16, &bg).unwrap().is_none());
-        assert!(try_fdr_film_silu(&hg, &gg, &b16).unwrap().is_none());
+        for (a, b, c) in [(&h16, &gg, &bg), (&hg, &g16, &bg), (&hg, &gg, &b16)] {
+            assert!(try_fdr_film_silu(a, b, c).unwrap().is_none());
+        }
         ctx_nf.sync().unwrap();
         assert_registered(&ctx_nf, "fdr_film_silu !f16");
     }

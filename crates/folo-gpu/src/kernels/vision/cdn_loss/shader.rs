@@ -185,121 +185,81 @@ fn emit_dfl_decode_fn(r_spec: u32, with_delta: bool) -> String {
     };
     let load_x = if with_delta { "BOX_BASE[base_b + r] + D_BOX[base_d + r]" } else { "BOX_BASE[base_b + r]" };
     let base_d_decl = if with_delta { " let base_d = off_dbox + row_off;" } else { "" };
-    if r_spec > 0 {
-        format!(
-            "fn decode_side_dfl({args}) -> f32 {{\n\
-             \x20 let row_off = (q * 4u + side) * R;\n\
-             \x20 let base_b = off_base + row_off;{base_d_decl}\n\
-             \x20 var x_arr: array<f32, R>;\n\
-             \x20 var m = -3.4028234663852886e38;\n\
-             \x20 var live = false;\n\
-             \x20 var bad = false;\n\
-             \x20 for (var r = 0u; r < R; r++) {{\n\
-             \x20   let x = {load_x};\n\
-             \x20   x_arr[r] = x;\n\
-             \x20   if (is_nan_f(x) || (!is_finite_f(x) && x > 0.0)) {{ bad = true; }}\n\
-             \x20   if (is_finite_f(x)) {{ m = select(x, max(m, x), live); live = true; }}\n\
-             \x20 }}\n\
-             \x20 if (bad || !live) {{ return qnan_f(); }}\n\
-             \x20 var zs = 0.0; var num = 0.0;\n\
-             \x20 for (var r = 0u; r < R; r++) {{\n\
-             \x20   let e = safe_exp_neg(x_arr[r] - m);\n\
-             \x20   zs += e;\n\
-             \x20   num = fma(e, f32(r), num);\n\
-             \x20 }}\n\
-             \x20 if (!is_finite_f(zs) || !(zs > 0.0)) {{ return qnan_f(); }}\n\
-             \x20 return num / zs;\n\
-             }}\n"
-        )
-    } else {
-        format!(
-            "fn decode_side_dfl({args}) -> f32 {{\n\
-             \x20 let row_off = (q * 4u + side) * reg_max;\n\
-             \x20 let base_b = off_base + row_off;{base_d_decl}\n\
-             \x20 var m = -3.4028234663852886e38;\n\
-             \x20 var live = false;\n\
-             \x20 var bad = false;\n\
-             \x20 for (var r = 0u; r < reg_max; r++) {{\n\
-             \x20   let x = {load_x};\n\
-             \x20   if (is_nan_f(x) || (!is_finite_f(x) && x > 0.0)) {{ bad = true; }}\n\
-             \x20   if (is_finite_f(x)) {{ m = select(x, max(m, x), live); live = true; }}\n\
-             \x20 }}\n\
-             \x20 if (bad || !live) {{ return qnan_f(); }}\n\
-             \x20 var zs = 0.0; var num = 0.0;\n\
-             \x20 for (var r = 0u; r < reg_max; r++) {{\n\
-             \x20   let e = safe_exp_neg(({load_x}) - m);\n\
-             \x20   zs += e;\n\
-             \x20   num = fma(e, f32(r), num);\n\
-             \x20 }}\n\
-             \x20 if (!is_finite_f(zs) || !(zs > 0.0)) {{ return qnan_f(); }}\n\
-             \x20 return num / zs;\n\
-             }}\n"
-        )
-    }
+    let n_expr = if r_spec > 0 { "R" } else { "reg_max" };
+    let arr_decl = if r_spec > 0 { "  var x_arr: array<f32, R>;\n" } else { "" };
+    let arr_store = if r_spec > 0 { "    x_arr[r] = x;\n" } else { "" };
+    let x2 = if r_spec > 0 { "x_arr[r]".to_string() } else { format!("({load_x})") };
+    format!(
+        "fn decode_side_dfl({args}) -> f32 {{\n\
+         \x20 let row_off = (q * 4u + side) * {n_expr};\n\
+         \x20 let base_b = off_base + row_off;{base_d_decl}\n\
+         {arr_decl}\
+         \x20 var m = -3.4028234663852886e38;\n\
+         \x20 var live = false;\n\
+         \x20 var bad = false;\n\
+         \x20 for (var r = 0u; r < {n_expr}; r++) {{\n\
+         \x20   let x = {load_x};\n\
+         {arr_store}\
+         \x20   if (is_nan_f(x) || (!is_finite_f(x) && x > 0.0)) {{ bad = true; }}\n\
+         \x20   if (is_finite_f(x)) {{ m = select(x, max(m, x), live); live = true; }}\n\
+         \x20 }}\n\
+         \x20 if (bad || !live) {{ return qnan_f(); }}\n\
+         \x20 var zs = 0.0; var num = 0.0;\n\
+         \x20 for (var r = 0u; r < {n_expr}; r++) {{\n\
+         \x20   let e = safe_exp_neg({x2} - m);\n\
+         \x20   zs += e;\n\
+         \x20   num = fma(e, f32(r), num);\n\
+         \x20 }}\n\
+         \x20 if (!is_finite_f(zs) || !(zs > 0.0)) {{ return qnan_f(); }}\n\
+         \x20 return num / zs;\n\
+         }}\n"
+    )
 }
 
 /// Emit `write_side_dfl_bwd(q, side, reg_max, off_base, off_dbox, dist, g_dist)` writing
 /// `GRAD_D_BOX[(q * 4 + side) * reg_max + r] = g_dist * p[r] * (r - dist)`.
 fn emit_dfl_bwd_fn(r_spec: u32) -> String {
-    if r_spec > 0 {
-        "\
-fn write_side_dfl_bwd(q: u32, side: u32, reg_max: u32, off_base: u32, off_dbox: u32, dist: f32, g_dist: f32) {\n\
-  let row_off = (q * 4u + side) * R;\n\
-  if (is_nan_f(dist)) {\n\
-    for (var r = 0u; r < R; r++) { GRAD_D_BOX[row_off + r] = qnan_f(); }\n\
-    return;\n\
-  }\n\
-  let base_b = off_base + row_off;\n\
-  let base_d = off_dbox + row_off;\n\
-  var x_arr: array<f32, R>;\n\
-  var m = -3.4028234663852886e38;\n\
-  var live = false;\n\
-  for (var r = 0u; r < R; r++) {\n\
-    let x = BOX_BASE[base_b + r] + D_BOX[base_d + r];\n\
-    x_arr[r] = x;\n\
-    if (is_finite_f(x)) { m = select(x, max(m, x), live); live = true; }\n\
-  }\n\
-  var e_arr: array<f32, R>;\n\
-  var zs = 0.0;\n\
-  for (var r = 0u; r < R; r++) {\n\
-    let e = safe_exp_neg(x_arr[r] - m);\n\
-    e_arr[r] = e;\n\
-    zs += e;\n\
-  }\n\
-  let inv_z = 1.0 / zs;\n\
-  for (var r = 0u; r < R; r++) {\n\
-    GRAD_D_BOX[row_off + r] = g_dist * (e_arr[r] * inv_z) * (f32(r) - dist);\n\
-  }\n\
-}\n"
-        .to_string()
+    let (n_expr, x_decl, x_store, e_pass, p_expr) = if r_spec > 0 {
+        (
+            "R",
+            "  var x_arr: array<f32, R>;\n",
+            "    x_arr[r] = x;\n",
+            "  var e_arr: array<f32, R>;\n  var zs = 0.0;\n  for (var r = 0u; r < R; r++) {\n    let e = safe_exp_neg(x_arr[r] - m);\n    e_arr[r] = e;\n    zs += e;\n  }\n",
+            "(e_arr[r] * inv_z)",
+        )
     } else {
-        "\
-fn write_side_dfl_bwd(q: u32, side: u32, reg_max: u32, off_base: u32, off_dbox: u32, dist: f32, g_dist: f32) {\n\
-  let row_off = (q * 4u + side) * reg_max;\n\
-  if (is_nan_f(dist)) {\n\
-    for (var r = 0u; r < reg_max; r++) { GRAD_D_BOX[row_off + r] = qnan_f(); }\n\
-    return;\n\
-  }\n\
-  let base_b = off_base + row_off;\n\
-  let base_d = off_dbox + row_off;\n\
-  var m = -3.4028234663852886e38;\n\
-  var live = false;\n\
-  for (var r = 0u; r < reg_max; r++) {\n\
-    let x = BOX_BASE[base_b + r] + D_BOX[base_d + r];\n\
-    if (is_finite_f(x)) { m = select(x, max(m, x), live); live = true; }\n\
-  }\n\
-  var zs = 0.0;\n\
-  for (var r = 0u; r < reg_max; r++) {\n\
-    zs += safe_exp_neg((BOX_BASE[base_b + r] + D_BOX[base_d + r]) - m);\n\
-  }\n\
-  let inv_z = 1.0 / zs;\n\
-  for (var r = 0u; r < reg_max; r++) {\n\
-    let p = safe_exp_neg((BOX_BASE[base_b + r] + D_BOX[base_d + r]) - m) * inv_z;\n\
-    GRAD_D_BOX[row_off + r] = g_dist * p * (f32(r) - dist);\n\
-  }\n\
-}\n"
-        .to_string()
-    }
+        (
+            "reg_max",
+            "",
+            "",
+            "  var zs = 0.0;\n  for (var r = 0u; r < reg_max; r++) {\n    zs += safe_exp_neg((BOX_BASE[base_b + r] + D_BOX[base_d + r]) - m);\n  }\n",
+            "(safe_exp_neg((BOX_BASE[base_b + r] + D_BOX[base_d + r]) - m) * inv_z)",
+        )
+    };
+    format!(
+        "fn write_side_dfl_bwd(q: u32, side: u32, reg_max: u32, off_base: u32, off_dbox: u32, dist: f32, g_dist: f32) {{\n\
+         \x20 let row_off = (q * 4u + side) * {n_expr};\n\
+         \x20 if (is_nan_f(dist)) {{\n\
+         \x20   for (var r = 0u; r < {n_expr}; r++) {{ GRAD_D_BOX[row_off + r] = qnan_f(); }}\n\
+         \x20   return;\n\
+         \x20 }}\n\
+         \x20 let base_b = off_base + row_off;\n\
+         \x20 let base_d = off_dbox + row_off;\n\
+         {x_decl}\
+         \x20 var m = -3.4028234663852886e38;\n\
+         \x20 var live = false;\n\
+         \x20 for (var r = 0u; r < {n_expr}; r++) {{\n\
+         \x20   let x = BOX_BASE[base_b + r] + D_BOX[base_d + r];\n\
+         {x_store}\
+         \x20   if (is_finite_f(x)) {{ m = select(x, max(m, x), live); live = true; }}\n\
+         \x20 }}\n\
+         {e_pass}\
+         \x20 let inv_z = 1.0 / zs;\n\
+         \x20 for (var r = 0u; r < {n_expr}; r++) {{\n\
+         \x20   GRAD_D_BOX[row_off + r] = g_dist * {p_expr} * (f32(r) - dist);\n\
+         \x20 }}\n\
+         }}\n"
+    )
 }
 
 fn emit_margin_vars_only(has_margin: bool, mf_expr: &str) -> String {
@@ -319,14 +279,43 @@ fn emit_margin_fwd(has_margin: bool, mf_expr: &str) -> String {
         return "  let x1 = x1_0; let y1 = y1_0; let x2 = x2_0; let y2 = y2_0;\n".to_string();
     }
     format!(
-        "  let mf = {mf_expr};\n\
-         \x20 let wx = x2_0 - x1_0; let wy = y2_0 - y1_0;\n\
-         \x20 let ux = (maxn(wx, 0.0) - 0.5) * 0.5;\n\
-         \x20 let uy = (maxn(wy, 0.0) - 0.5) * 0.5;\n\
+        "{}\
          \x20 let mdx = minn(maxn(ux, 0.0), mf);\n\
          \x20 let mdy = minn(maxn(uy, 0.0), mf);\n\
          \x20 let x1 = x1_0 + mdx; let y1 = y1_0 + mdy;\n\
-         \x20 let x2 = x2_0 - mdx; let y2 = y2_0 - mdy;\n"
+         \x20 let x2 = x2_0 - mdx; let y2 = y2_0 - mdy;\n",
+        emit_margin_vars_only(true, mf_expr)
+    )
+}
+
+fn emit_anchor_decode_sides(with_delta: bool, with_pos_w: bool, ind: &str) -> String {
+    let extra_arg = if with_delta { ", off_dbox" } else { "" };
+    let pw =
+        if with_pos_w { format!("{ind}let pos_w = ANCHORS[off_anc + 3u * n + q];\n") } else { String::new() };
+    format!(
+        "{ind}let ax = ANCHORS[off_anc + q];\n\
+         {ind}let ay = ANCHORS[off_anc + n + q];\n\
+         {ind}let st = ANCHORS[off_anc + 2u * n + q];\n\
+         {pw}\
+         {ind}let d0 = decode_side_dfl(q, 0u, reg_max, off_base{extra_arg});\n\
+         {ind}let d1 = decode_side_dfl(q, 1u, reg_max, off_base{extra_arg});\n\
+         {ind}let d2 = decode_side_dfl(q, 2u, reg_max, off_base{extra_arg});\n\
+         {ind}let d3 = decode_side_dfl(q, 3u, reg_max, off_base{extra_arg});\n\
+         {ind}let x1_0 = ax - d0 * st; let y1_0 = ay - d1 * st;\n\
+         {ind}let x2_0 = ax + d2 * st; let y2_0 = ay + d3 * st;\n"
+    )
+}
+
+fn emit_wg_sum_reduce(wg: u32, store: &str) -> String {
+    format!(
+        "  sh[lid] = acc;\n\
+         \x20 workgroupBarrier();\n\
+         \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
+         \x20   if (lid < step) {{ sh[lid] += sh[lid + step]; }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20 }}\n\
+         \x20 if (lid == 0u) {{ {store} }}\n",
+        wg >> 1
     )
 }
 
@@ -351,6 +340,7 @@ pub(super) fn gen_sparse_cdn_decode_fwd(spec: &Spec) -> String {
     let has_margin = spec.get_bool("HAS_MARGIN");
     let binds = emit_binds(&[("BOX_BASE", "f32"), ("ANCHORS", "f32")], &[("PD_BOXES", "f32")]);
     let dec_fn = emit_dfl_decode_fn(r_spec, false);
+    let sides = emit_anchor_decode_sides(false, false, "  ");
     let margin = emit_margin_fwd(has_margin, "pf(4u)");
     format!(
         "{COMMON_MATH}{binds}{dec_fn}\
@@ -361,16 +351,7 @@ pub(super) fn gen_sparse_cdn_decode_fwd(spec: &Spec) -> String {
          \x20 let n = pu(0u);\n\
          \x20 if (q >= n) {{ return; }}\n\
          \x20 let reg_max = pu(1u); let off_base = pu(2u); let off_anc = pu(3u);\n\
-         \x20 let ax = ANCHORS[off_anc + q];\n\
-         \x20 let ay = ANCHORS[off_anc + n + q];\n\
-         \x20 let st = ANCHORS[off_anc + 2u * n + q];\n\
-         \x20 let d0 = decode_side_dfl(q, 0u, reg_max, off_base);\n\
-         \x20 let d1 = decode_side_dfl(q, 1u, reg_max, off_base);\n\
-         \x20 let d2 = decode_side_dfl(q, 2u, reg_max, off_base);\n\
-         \x20 let d3 = decode_side_dfl(q, 3u, reg_max, off_base);\n\
-         \x20 let x1_0 = ax - d0 * st; let y1_0 = ay - d1 * st;\n\
-         \x20 let x2_0 = ax + d2 * st; let y2_0 = ay + d3 * st;\n\
-         {margin}\
+         {sides}{margin}\
          \x20 let o = q * 4u;\n\
          \x20 PD_BOXES[o] = x1; PD_BOXES[o + 1u] = y1;\n\
          \x20 PD_BOXES[o + 2u] = x2; PD_BOXES[o + 3u] = y2;\n\
@@ -388,6 +369,7 @@ pub(super) fn gen_sparse_cdn_decode_bwd(spec: &Spec) -> String {
     );
     let dec_fn = emit_dfl_decode_fn(r_spec, true);
     let bwd_fn = emit_dfl_bwd_fn(r_spec);
+    let sides = emit_anchor_decode_sides(true, false, "  ");
     let margin_vars = emit_margin_vars_only(has_margin, "pf(6u)");
     let margin_bwd = emit_margin_bwd(has_margin);
     format!(
@@ -400,16 +382,7 @@ pub(super) fn gen_sparse_cdn_decode_bwd(spec: &Spec) -> String {
          \x20 if (q >= n) {{ return; }}\n\
          \x20 let reg_max = pu(1u); let off_base = pu(2u); let off_dbox = pu(3u);\n\
          \x20 let off_anc = pu(4u); let off_gbox = pu(5u);\n\
-         \x20 let ax = ANCHORS[off_anc + q];\n\
-         \x20 let ay = ANCHORS[off_anc + n + q];\n\
-         \x20 let st = ANCHORS[off_anc + 2u * n + q];\n\
-         \x20 let d0 = decode_side_dfl(q, 0u, reg_max, off_base, off_dbox);\n\
-         \x20 let d1 = decode_side_dfl(q, 1u, reg_max, off_base, off_dbox);\n\
-         \x20 let d2 = decode_side_dfl(q, 2u, reg_max, off_base, off_dbox);\n\
-         \x20 let d3 = decode_side_dfl(q, 3u, reg_max, off_base, off_dbox);\n\
-         \x20 let x1_0 = ax - d0 * st; let y1_0 = ay - d1 * st;\n\
-         \x20 let x2_0 = ax + d2 * st; let y2_0 = ay + d3 * st;\n\
-         {margin_vars}\
+         {sides}{margin_vars}\
          \x20 let go = off_gbox + q * 4u;\n\
          \x20 let gx1 = GRAD_BOXES[go]; let gy1 = GRAD_BOXES[go + 1u];\n\
          \x20 let gx2 = GRAD_BOXES[go + 2u]; let gy2 = GRAD_BOXES[go + 3u];\n\
@@ -432,7 +405,9 @@ pub(super) fn gen_sparse_cdn_box_fwd(spec: &Spec) -> String {
         &[("PD_BOXES", "f32"), ("IOU_DET", "f32"), ("LOSS_PART", "f32")],
     );
     let dec_fn = emit_dfl_decode_fn(r_spec, true);
+    let sides = emit_anchor_decode_sides(true, true, "    ");
     let margin = emit_margin_fwd(has_margin, "pf(8u)");
+    let reduce = emit_wg_sum_reduce(BOX_FWD_WG, "LOSS_PART[wg_id] = sh[0];");
     let iou_term = if has_iou {
         "    let z_iou = D_IOU[off_diou + q];\n\
          \x20   let iou_loss = softplus_f(z_iou) - z_iou * bl.iou_det;\n\
@@ -457,17 +432,7 @@ pub(super) fn gen_sparse_cdn_box_fwd(spec: &Spec) -> String {
          \x20 let stride = num_wgs * {BOX_FWD_WG}u;\n\
          \x20 var acc = 0.0;\n\
          \x20 for (var q = wg_id * {BOX_FWD_WG}u + lid; q < n; q += stride) {{\n\
-         \x20   let ax = ANCHORS[off_anc + q];\n\
-         \x20   let ay = ANCHORS[off_anc + n + q];\n\
-         \x20   let st = ANCHORS[off_anc + 2u * n + q];\n\
-         \x20   let pos_w = ANCHORS[off_anc + 3u * n + q];\n\
-         \x20   let d0 = decode_side_dfl(q, 0u, reg_max, off_base, off_dbox);\n\
-         \x20   let d1 = decode_side_dfl(q, 1u, reg_max, off_base, off_dbox);\n\
-         \x20   let d2 = decode_side_dfl(q, 2u, reg_max, off_base, off_dbox);\n\
-         \x20   let d3 = decode_side_dfl(q, 3u, reg_max, off_base, off_dbox);\n\
-         \x20   let x1_0 = ax - d0 * st; let y1_0 = ay - d1 * st;\n\
-         \x20   let x2_0 = ax + d2 * st; let y2_0 = ay + d3 * st;\n\
-         {margin}\
+         {sides}{margin}\
          \x20   let po = q * 4u;\n\
          \x20   PD_BOXES[po] = x1; PD_BOXES[po + 1u] = y1;\n\
          \x20   PD_BOXES[po + 2u] = x2; PD_BOXES[po + 3u] = y2;\n\
@@ -477,15 +442,7 @@ pub(super) fn gen_sparse_cdn_box_fwd(spec: &Spec) -> String {
          \x20   IOU_DET[q] = bl.iou_det;\n\
          {iou_term}\
          \x20 }}\n\
-         \x20 sh[lid] = acc;\n\
-         \x20 workgroupBarrier();\n\
-         \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
-         \x20   if (lid < step) {{ sh[lid] += sh[lid + step]; }}\n\
-         \x20   workgroupBarrier();\n\
-         \x20 }}\n\
-         \x20 if (lid == 0u) {{ LOSS_PART[wg_id] = sh[0]; }}\n\
-         }}\n",
-        BOX_FWD_WG >> 1
+         {reduce}}}\n"
     )
 }
 
@@ -509,6 +466,7 @@ pub(super) fn gen_sparse_cdn_box_bwd(spec: &Spec) -> String {
     );
     let dec_fn = emit_dfl_decode_fn(r_spec, true);
     let bwd_fn = if need_box { emit_dfl_bwd_fn(r_spec) } else { String::new() };
+    let sides = emit_anchor_decode_sides(true, true, "  ");
     let margin_fwd = emit_margin_fwd(has_margin, "pf(8u)");
     let margin_bwd = emit_margin_bwd(has_margin);
 
@@ -559,17 +517,7 @@ pub(super) fn gen_sparse_cdn_box_bwd(spec: &Spec) -> String {
          \x20 let img_w = pf(9u); let img_h = pf(10u);\n\
          \x20 let box_scale = pf(11u); let iou_scale = pf(12u);\n\
          \x20 let g_out = GRAD_OUT[off_gout];\n\
-         \x20 let ax = ANCHORS[off_anc + q];\n\
-         \x20 let ay = ANCHORS[off_anc + n + q];\n\
-         \x20 let st = ANCHORS[off_anc + 2u * n + q];\n\
-         \x20 let pos_w = ANCHORS[off_anc + 3u * n + q];\n\
-         \x20 let d0 = decode_side_dfl(q, 0u, reg_max, off_base, off_dbox);\n\
-         \x20 let d1 = decode_side_dfl(q, 1u, reg_max, off_base, off_dbox);\n\
-         \x20 let d2 = decode_side_dfl(q, 2u, reg_max, off_base, off_dbox);\n\
-         \x20 let d3 = decode_side_dfl(q, 3u, reg_max, off_base, off_dbox);\n\
-         \x20 let x1_0 = ax - d0 * st; let y1_0 = ay - d1 * st;\n\
-         \x20 let x2_0 = ax + d2 * st; let y2_0 = ay + d3 * st;\n\
-         {margin_fwd}\
+         {sides}{margin_fwd}\
          \x20 let pd = vec4<f32>(x1, y1, x2, y2);\n\
          \x20 let go = off_gt + q * 4u;\n\
          \x20 let gt = vec4<f32>(GT_BOXES[go], GT_BOXES[go + 1u], GT_BOXES[go + 2u], GT_BOXES[go + 3u]);\n\
@@ -688,6 +636,7 @@ pub(super) fn gen_sparse_cdn_cls_fwd(spec: &Spec) -> String {
         &[("LOSS_PART", "f32")],
     );
     let body = emit_cls_elem_exprs(spec, false);
+    let reduce = emit_wg_sum_reduce(CLS_FWD_WG, "LOSS_PART[wg_id] = sh[0] * final_scale;");
     format!(
         "{COMMON_MATH}{binds}\
          var<workgroup> sh: array<f32, {CLS_FWD_WG}>;\n\
@@ -712,15 +661,7 @@ pub(super) fn gen_sparse_cdn_cls_fwd(spec: &Spec) -> String {
          \x20   let iou_q = IOU_DET[off_iou + q];\n\
          {body}\
          \x20 }}\n\
-         \x20 sh[lid] = acc;\n\
-         \x20 workgroupBarrier();\n\
-         \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
-         \x20   if (lid < step) {{ sh[lid] += sh[lid + step]; }}\n\
-         \x20   workgroupBarrier();\n\
-         \x20 }}\n\
-         \x20 if (lid == 0u) {{ LOSS_PART[wg_id] = sh[0] * final_scale; }}\n\
-         }}\n",
-        CLS_FWD_WG >> 1
+         {reduce}}}\n"
     )
 }
 
@@ -767,6 +708,7 @@ pub(super) fn gen_sparse_cdn_cls_bwd(spec: &Spec) -> String {
 /// Deterministic 1-workgroup portable binary-tree reduction summing `PART[0..count]` * `scale` -> `OUT[0]`.
 pub(super) fn gen_sparse_cdn_reduce_sum(_spec: &Spec) -> String {
     let binds = emit_binds(&[("PART", "f32")], &[("OUT", "f32")]);
+    let reduce = emit_wg_sum_reduce(REDUCE_WG, "OUT[0] = sh[0] * scale;");
     format!(
         "{binds}\
          var<workgroup> sh: array<f32, {REDUCE_WG}>;\n\
@@ -775,14 +717,6 @@ pub(super) fn gen_sparse_cdn_reduce_sum(_spec: &Spec) -> String {
          \x20 let count = pu(0u); let scale = pf(1u);\n\
          \x20 var acc = 0.0;\n\
          \x20 for (var i = lid; i < count; i += {REDUCE_WG}u) {{ acc += PART[i]; }}\n\
-         \x20 sh[lid] = acc;\n\
-         \x20 workgroupBarrier();\n\
-         \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
-         \x20   if (lid < step) {{ sh[lid] += sh[lid + step]; }}\n\
-         \x20   workgroupBarrier();\n\
-         \x20 }}\n\
-         \x20 if (lid == 0u) {{ OUT[0] = sh[0] * scale; }}\n\
-         }}\n",
-        REDUCE_WG >> 1
+         {reduce}}}\n"
     )
 }

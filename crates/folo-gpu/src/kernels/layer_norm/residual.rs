@@ -20,9 +20,8 @@ use super::{AdalnBuf, NORM_ROW_CACHE_MAX, WARP_MAX_COLS_SHORT, WarpRows, check_e
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::kernels::gemm::check_dtype;
 use crate::kernels::{
-    WGSL_LANE_SUM, WGSL_MAIN_1D, check_no_rw_alias, check_storage_buf, check_storage_slots,
+    WGSL_LANE_SUM, WGSL_MAIN_1D, check_dtypes, check_no_rw_alias, check_storage_buf, check_storage_slots,
     check_strided_view, check_u32_span, emit_binds, prod, push_uz, scalar_io, spec_opt_flags, typed_io,
     use_subgroups, wg_entry, wg256_entry, wg256_reduce_sum_fn, wgsl_sh_decls,
 };
@@ -79,6 +78,11 @@ pub struct GatedResAddConfig {
     pub delta_dtype: DType,
     /// Storage dtype of output `y` (`F32` or `F16`).
     pub y_dtype: DType,
+}
+
+/// Sets `.f16(any_on)` and `.bool(k, true)` for each `(k, true)` flag (preserving optional-flag `Spec` keys).
+pub(super) fn spec_opt_f16(spec: Spec, flags: &[(&'static str, bool)]) -> Spec {
+    spec_opt_flags(spec.f16(flags.iter().any(|&(_, on)| on)), flags)
 }
 
 /// Emits a storage element alias `alias`, a load-to-`vec4<f32>` helper `load`, and an optional
@@ -231,22 +235,10 @@ fn gen_gated_res_add(s: &Spec) -> String {
     ]
     .concat();
     let binds = emit_binds(&[("X", "EX"), ("DELTA", "ED"), ("DB", "EDB"), ("GATE", "EG")], &[("Y", "EY")]);
-    let body = if nchw {
-        "    let bc = gid / units;\n\
-         \x20   let b = bc / mid;\n\
-         \x20   let c = bc - b * mid;\n\
-         \x20   var d = VD(DELTA[gid]);\n\
-         \x20   if (HAS_DB) { d += vec4<f32>(VDB(DB[c])); }\n\
-         \x20   if (HAS_GATE) { d *= vec4<f32>(VG(GATE[g_off + b * g_stride + c])); }\n\
-         \x20   Y[gid] = YOUT(VX(X[gid]) + d);\n"
+    let (idx_hdr, idx_var, wrap) = if nchw {
+        ("    let bc = gid / units;\n    let b = bc / mid;\n    let c = bc - b * mid;\n", "c", "vec4<f32>")
     } else {
-        "    let row = gid / units;\n\
-         \x20   let u = gid - row * units;\n\
-         \x20   let b = row / mid;\n\
-         \x20   var d = VD(DELTA[gid]);\n\
-         \x20   if (HAS_DB) { d += VDB(DB[u]); }\n\
-         \x20   if (HAS_GATE) { d *= VG(GATE[g_off + b * g_stride + u]); }\n\
-         \x20   Y[gid] = YOUT(VX(X[gid]) + d);\n"
+        ("    let row = gid / units;\n    let u = gid - row * units;\n    let b = row / mid;\n", "u", "")
     };
     format!(
         "{io_pre}{binds}{WGSL_MAIN_1D}\
@@ -254,7 +246,12 @@ fn gen_gated_res_add(s: &Spec) -> String {
          \x20   let total = pu(0u);\n\
          \x20   if (gid >= total) {{ return; }}\n\
          \x20   let units = pu(1u); let mid = pu(2u); let g_off = pu(3u); let g_stride = pu(4u);\n\
-         {body}}}\n"
+         {idx_hdr}\
+         \x20   var d = VD(DELTA[gid]);\n\
+         \x20   if (HAS_DB) {{ d += {wrap}(VDB(DB[{idx_var}])); }}\n\
+         \x20   if (HAS_GATE) {{ d *= {wrap}(VG(GATE[g_off + b * g_stride + {idx_var}])); }}\n\
+         \x20   Y[gid] = YOUT(VX(X[gid]) + d);\n\
+         }}\n"
     )
 }
 
@@ -267,7 +264,7 @@ fn check_mixed_strided(
     op: &'static str,
 ) -> Result<()> {
     let Some(p) = param else { return Ok(()) };
-    check_dtype(ctx, p.dtype, op)?;
+    check_dtypes(ctx, &[p.dtype], op)?;
     if require_vec4 && (!p.offset.is_multiple_of(4) || !p.row_stride.is_multiple_of(4)) {
         return Err(GpuError::Shape(format!(
             "{op}: vec4 parameter offset ({}) and row_stride ({}) must be multiples of 4",
@@ -311,11 +308,9 @@ fn norm_residual_forward_impl(
         return Err(GpuError::Shape(format!("{op}: stats output requires x_out")));
     }
     check_storage_slots(ctx, if stats.is_some() { 9 } else { 8 }, op)?;
-    check_dtype(ctx, cfg.x_dtype, op)?;
-    check_dtype(ctx, cfg.delta_dtype, op)?;
-    check_dtype(ctx, cfg.y_dtype, op)?;
+    check_dtypes(ctx, &[cfg.x_dtype, cfg.delta_dtype, cfg.y_dtype], op)?;
     if let Some((_, dt)) = delta_bias {
-        check_dtype(ctx, dt, op)?;
+        check_dtypes(ctx, &[dt], op)?;
     }
     let outer = prod(&[cfg.batch, cfg.s_len])?;
     let total = prod(&[outer, cfg.d])?;
@@ -368,20 +363,22 @@ fn norm_residual_forward_impl(
         ("SH_F16", shift.is_some_and(|p| p.dtype == DType::F16)),
         ("Y_F16", cfg.y_dtype == DType::F16),
     ];
-    let any_f16 = f16_flags.iter().any(|&(_, on)| on);
-    let mut spec = Spec::new()
-        .bool("ADALN", cfg.adaln)
-        .bool("WRITE_X", x_out.is_some())
-        .bool("HAS_DB", delta_bias.is_some())
-        .bool("HAS_GATE", gate.is_some())
-        .bool("HAS_SC", scale.is_some())
-        .bool("HAS_SH", shift.is_some())
-        .bool("VEC4", vec4)
-        .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
-        .f16(any_f16)
-        .subgroups(sg);
-    spec = WarpRows::spec(warp, spec);
-    spec = spec_opt_flags(spec, &f16_flags);
+    let spec = spec_opt_f16(
+        WarpRows::spec(
+            warp,
+            Spec::new()
+                .bool("ADALN", cfg.adaln)
+                .bool("WRITE_X", x_out.is_some())
+                .bool("HAS_DB", delta_bias.is_some())
+                .bool("HAS_GATE", gate.is_some())
+                .bool("HAS_SC", scale.is_some())
+                .bool("HAS_SH", shift.is_some())
+                .bool("VEC4", vec4)
+                .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
+                .subgroups(sg),
+        ),
+        &f16_flags,
+    );
     let def = if stats.is_some() { &NORM_RES_TRAIN_FWD } else { &NORM_RES_FWD };
     let k = ctx.kernel(def, spec)?;
     let p = push_uz(
@@ -474,11 +471,9 @@ pub fn gated_residual_add(
 ) -> Result<()> {
     const OP: &str = "gated_res_add";
     check_storage_slots(ctx, 5, OP)?;
-    check_dtype(ctx, cfg.x_dtype, OP)?;
-    check_dtype(ctx, cfg.delta_dtype, OP)?;
-    check_dtype(ctx, cfg.y_dtype, OP)?;
+    check_dtypes(ctx, &[cfg.x_dtype, cfg.delta_dtype, cfg.y_dtype], OP)?;
     if let Some((_, dt)) = delta_bias {
-        check_dtype(ctx, dt, OP)?;
+        check_dtypes(ctx, &[dt], OP)?;
     }
     let outer = prod(&[cfg.batch, cfg.mid])?;
     let total = prod(&[outer, cfg.inner])?;
@@ -510,14 +505,12 @@ pub fn gated_residual_add(
         ("G_F16", gate.is_some_and(|p| p.dtype == DType::F16)),
         ("Y_F16", cfg.y_dtype == DType::F16),
     ];
-    let any_f16 = f16_flags.iter().any(|&(_, on)| on);
-    let spec = spec_opt_flags(
+    let spec = spec_opt_f16(
         Spec::new()
             .bool("NCHW", cfg.nchw)
             .bool("HAS_DB", delta_bias.is_some())
             .bool("HAS_GATE", gate.is_some())
-            .bool("VEC4", vec4)
-            .f16(any_f16),
+            .bool("VEC4", vec4),
         &f16_flags,
     );
     let k = ctx.kernel(&GATED_RES_ADD, spec)?;

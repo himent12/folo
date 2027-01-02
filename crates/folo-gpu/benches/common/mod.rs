@@ -3,11 +3,13 @@
 
 use std::time::Instant;
 
-use folo_core::{DType as CoreDType, Device, Tensor, rng::Rng};
+use folo_core::{DType as CoreDType, Device, Grads, Tensor, rng::Rng, with_no_grad};
+use folo_gpu::detect::{BoxLossKind, ClsLossKind, LossSettings, TalSettings};
 use folo_gpu::kernels::conv::Conv2dDesc;
 use folo_gpu::kernels::coop::CoopConfig;
 use folo_gpu::kernels::optim::{ManyItem, OptimUpdate};
 use folo_gpu::{DType, GpuBuffer, GpuContext, GpuTensor};
+use folo_nn::{LayerNorm, Linear};
 
 pub const COOP_CONFIGS: [CoopConfig; 5] =
     [CoopConfig::C128X128, CoopConfig::C64X128, CoopConfig::C64X64, CoopConfig::C32X128, CoopConfig::C16X256];
@@ -42,6 +44,68 @@ pub fn dev_randn(dev: Device, shape: &[usize], mean: f32, std: f32, dt: CoreDTyp
 
 pub fn dev_leaf(dev: Device, shape: &[usize], mean: f32, std: f32, dt: CoreDType, rng: &mut Rng) -> Tensor {
     dev_randn(dev, shape, mean, std, dt, rng).detach().requires_grad_()
+}
+
+/// Build multi-scale `[8, 16, 32]` anchor centers and strides for a square `imgsz × imgsz` input.
+pub fn make_anchors(imgsz: usize) -> (Vec<[f32; 2]>, Vec<f32>) {
+    let (mut pts, mut strides) = (Vec::new(), Vec::new());
+    for s in [8usize, 16, 32] {
+        let g = imgsz / s;
+        for (y, x) in (0..g).flat_map(|y| (0..g).map(move |x| (y, x))) {
+            pts.push([x as f32 + 0.5, y as f32 + 0.5]);
+            strides.push(s as f32);
+        }
+    }
+    (pts, strides)
+}
+
+/// Build standard CIoU + BCE `LossSettings` for detection loss benchmarks.
+pub fn detect_loss_settings(
+    reg_max: usize,
+    topk: usize,
+    topk2: Option<usize>,
+    min_box_size: f32,
+    mal_gamma: f32,
+    recipe: bool,
+) -> LossSettings {
+    LossSettings {
+        reg_max,
+        gains: [7.5, 0.5, 1.5],
+        tal: TalSettings {
+            topk,
+            topk2,
+            alpha: 0.5,
+            beta: 6.0,
+            eps: 1e-9,
+            min_box_size,
+            eps_free: recipe,
+            nwd_weight: 0.0,
+            stal_min_px: if recipe { 16.0 } else { 0.0 },
+        },
+        mal_gamma,
+        cls_loss: ClsLossKind::Bce,
+        vfl_alpha: 0.75,
+        vfl_gamma: 2.0,
+        qfl_beta: 2.0,
+        nwd_weight: 0.0,
+        box_loss: BoxLossKind::Ciou,
+        rpiou_beta: 0.5,
+        rpiou_kappa: 2.0,
+        rpiou_delta: 0.5,
+        dfl_ot_weight: if recipe { 0.25 } else { 0.0 },
+        dfl_crps_weight: 0.0,
+    }
+}
+
+/// Upload an `f32` slice to a `GpuBuffer` encoded as `dtype` (`F32` or `F16`).
+pub fn upload_f32_as(ctx: &GpuContext, vals: &[f32], dtype: DType) -> GpuBuffer {
+    match dtype {
+        DType::F32 => ctx.upload(bytemuck::cast_slice(vals)).unwrap(),
+        DType::F16 => {
+            let bytes: Vec<u8> = vals.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
+            ctx.upload(&bytes).unwrap()
+        }
+    }
 }
 
 pub fn upload_rand(ctx: &GpuContext, n: usize, dtype: DType, rng: &mut Rng) -> GpuTensor {
@@ -191,19 +255,22 @@ pub fn measure_step(
     (tape_bytes as f64 / (1024.0 * 1024.0), peak_bytes as f64 / (1024.0 * 1024.0), dispatches)
 }
 
-/// Measure alternating reference and fused runs, returning the median per call for each.
-pub fn time_pair<const PAIRS: usize, const WARMUP: usize>(
+/// Measure alternating reference and fused runs, returning `(ref_med, fused_med, fused_wins)`.
+pub fn time_pair_wins(
     ctx: &GpuContext,
+    pairs: usize,
+    warmup: usize,
     repeats: usize,
     units_per_second: f64,
     mut reference: impl FnMut(),
     mut fused: impl FnMut(),
-) -> (f64, f64) {
-    let mut samples = [Vec::with_capacity(PAIRS), Vec::with_capacity(PAIRS)];
-    for i in 0..PAIRS {
+) -> (f64, f64, usize) {
+    let (mut ref_s, mut fus_s, mut wins) = (Vec::with_capacity(pairs), Vec::with_capacity(pairs), 0usize);
+    for i in 0..pairs {
+        let mut pair = [0.0f64; 2];
         for side in [i % 2, 1 - i % 2] {
             let mut run = || if side == 0 { reference() } else { fused() };
-            for _ in 0..WARMUP {
+            for _ in 0..warmup {
                 run();
             }
             ctx.sync().unwrap();
@@ -212,12 +279,195 @@ pub fn time_pair<const PAIRS: usize, const WARMUP: usize>(
                 run();
             }
             ctx.sync().unwrap();
-            let elapsed = start.elapsed().as_secs_f64() * units_per_second / repeats as f64;
-            samples[side].push(elapsed);
+            pair[side] = start.elapsed().as_secs_f64() * units_per_second / repeats as f64;
+        }
+        if pair[1] < pair[0] {
+            wins += 1;
+        }
+        ref_s.push(pair[0]);
+        fus_s.push(pair[1]);
+    }
+    (median(ref_s), median(fus_s), wins)
+}
+
+/// Measure alternating reference and fused runs, returning the median per call for each.
+pub fn time_pair<const PAIRS: usize, const WARMUP: usize>(
+    ctx: &GpuContext,
+    repeats: usize,
+    units_per_second: f64,
+    reference: impl FnMut(),
+    fused: impl FnMut(),
+) -> (f64, f64) {
+    let (a, b, _) = time_pair_wins(ctx, PAIRS, WARMUP, repeats, units_per_second, reference, fused);
+    (a, b)
+}
+
+/// Warm up and return the median microseconds per call across `rounds` rounds of `reps` calls on `ctx`.
+pub fn time_us_median(
+    ctx: &GpuContext,
+    warmup: usize,
+    rounds: usize,
+    reps: usize,
+    mut f: impl FnMut(),
+) -> f64 {
+    for _ in 0..warmup {
+        f();
+    }
+    ctx.sync().unwrap();
+    median(
+        (0..rounds)
+            .map(|_| {
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    f();
+                }
+                ctx.sync().unwrap();
+                t0.elapsed().as_secs_f64() * 1e6 / reps as f64
+            })
+            .collect(),
+    )
+}
+
+/// Measure paired `(tape_mb, peak_mb, dispatches)` for `false` (baseline) and `true` (fused),
+/// releasing pooled memory after each pass.
+pub fn measure_step_pair(
+    ctx: &GpuContext,
+    mut run_fwd: impl FnMut(bool) -> Vec<Tensor>,
+    mut run_bwd: impl FnMut(Vec<Tensor>) -> Vec<Grads>,
+) -> ((f64, f64, u64), (f64, f64, u64)) {
+    let a = measure_step(ctx, || run_fwd(false), &mut run_bwd);
+    ctx.release_memory().unwrap();
+    let b = measure_step(ctx, || run_fwd(true), &mut run_bwd);
+    ctx.release_memory().unwrap();
+    (a, b)
+}
+
+/// Measure paired `(0.0, 0.0, dispatches)` for inference-only `false` (baseline) and `true` (fused).
+pub fn trace_count_pair(ctx: &GpuContext, mut f: impl FnMut(bool)) -> ((f64, f64, u64), (f64, f64, u64)) {
+    let (_, ad) = trace_count(ctx, || f(false));
+    let (_, bd) = trace_count(ctx, || f(true));
+    ((0.0, 0.0, ad as u64), (0.0, 0.0, bd as u64))
+}
+
+/// Print the standard paired A/B table header (`case`, `*_ms`, `speedup`, `*_disp`, `*_tapeMB`, `*_peakMB`).
+pub fn print_ab_header(case_w: usize, (a_ms, b_ms): (&str, &str), (a_p, b_p): (&str, &str)) {
+    println!(
+        "{:<case_w$} {:>8} {:>8} {:>8} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}",
+        "case",
+        a_ms,
+        b_ms,
+        "speedup",
+        format!("{a_p}_disp"),
+        format!("{b_p}_disp"),
+        format!("{a_p}_tapeMB"),
+        format!("{b_p}_tapeMB"),
+        format!("{a_p}_peakMB"),
+        format!("{b_p}_peakMB"),
+    );
+}
+
+/// Print one paired A/B benchmark row matching [`print_ab_header`].
+pub fn print_ab_row(
+    case_w: usize,
+    label: &str,
+    (a_ms, b_ms): (f64, f64),
+    (a_tape, a_peak, a_disp): (f64, f64, u64),
+    (b_tape, b_peak, b_disp): (f64, f64, u64),
+) {
+    println!(
+        "{label:<case_w$} {a_ms:>8.3} {b_ms:>8.3} {:>7.2}x {a_disp:>7} {b_disp:>7} {a_tape:>9.2} {b_tape:>9.2} {a_peak:>9.2} {b_peak:>9.2}",
+        a_ms / b_ms,
+    );
+}
+
+/// Construct a random `F32` `Linear` layer with bias on `dev` for training micro-benchmarks.
+pub fn mk_linear(dev: Device, i: usize, o: usize, rng: &mut Rng) -> Linear {
+    let std = (1.0 / i as f32).sqrt() * 0.5;
+    Linear {
+        weight: dev_leaf(dev, &[o, i], 0.0, std, CoreDType::F32, rng),
+        bias: Some(dev_leaf(dev, &[o], 0.0, 0.05, CoreDType::F32, rng)),
+    }
+}
+
+/// Construct a random `F32` `LayerNorm` on `dev` for training micro-benchmarks.
+pub fn mk_layer_norm(dev: Device, dim: usize, eps: f64, rng: &mut Rng) -> LayerNorm {
+    let w = dev_leaf(dev, &[dim], 1.0, 0.05, CoreDType::F32, rng);
+    let b = dev_leaf(dev, &[dim], 0.0, 0.05, CoreDType::F32, rng);
+    LayerNorm::from_tensors(dim, Some(w), Some(b), eps).unwrap()
+}
+
+/// Run a `Linear` matmul without its bias and return `(matmul_out, bias_ref)` for fused bias consumers.
+pub fn linear_no_bias<'a>(layer: &'a Linear, inp: &Tensor) -> (Tensor, &'a Tensor) {
+    let (o, i) = layer.weight.dims2().unwrap();
+    let rows = inp.numel() / i;
+    let mut sh = inp.dims().to_vec();
+    *sh.last_mut().unwrap() = o;
+    let y = inp.reshape([rows, i]).unwrap().matmul(&layer.weight.t().unwrap()).unwrap().reshape(sh).unwrap();
+    (y, layer.bias.as_ref().unwrap())
+}
+
+/// Unfused AMP bias addition: cached `F16` bias add in forward, `F32` column-sum in backward.
+pub fn amp_linear_bias(x: &Tensor, bias: &Tensor) -> Tensor {
+    let shape = x.dims().to_vec();
+    let d = bias.numel();
+    let rows = x.reshape([x.numel() / d, d]).unwrap();
+    let out = with_no_grad(|| rows.add(&bias.to_f16_cached().unwrap()).unwrap());
+    let (r_req, b_req) = (rows.requires_grad(), bias.requires_grad());
+    Tensor::custom_op("linear_bias_autocast", &[&rows, bias], out, move |g| {
+        let gr = r_req.then(|| g.clone());
+        let gb = b_req.then(|| g.reduce_sum_as([0], false, CoreDType::F32)).transpose()?;
+        Ok(vec![gr, gb])
+    })
+    .unwrap()
+    .reshape(shape)
+    .unwrap()
+}
+
+/// Run a paired alternating A/B training step benchmark printing latency, speedup, wins, dispatch count,
+/// peak VRAM, and max absolute error between `run_step(false)` and `run_step(true)`.
+#[allow(clippy::too_many_arguments)]
+pub fn bench_train_pair(
+    ctx: &GpuContext,
+    label: &str,
+    (label_w, vram_w): (usize, usize),
+    prewarm: bool,
+    pairs: usize,
+    warmup: usize,
+    repeats: usize,
+    run_step: impl Fn(bool) -> (Tensor, Grads),
+) {
+    if prewarm {
+        for is_fused in [false, true] {
+            drop(run_step(is_fused));
+            ctx.sync().unwrap();
         }
     }
-    let [a, b] = samples;
-    (median(a), median(b))
+    let measure = |fused: bool| {
+        ctx.sync().unwrap();
+        let base = ctx.vram_stats().live_bytes;
+        let d0 = ctx.work_stats().dispatches;
+        ctx.reset_peak_memory();
+        let (y, gs) = run_step(fused);
+        ctx.sync().unwrap();
+        let peak = ctx.peak_memory().peak_live_bytes.saturating_sub(base) as f64 / (1024.0 * 1024.0);
+        let disp = ctx.work_stats().dispatches - d0;
+        let out_copy = y.detach().to_device(Device::Cpu).unwrap();
+        drop((gs, y));
+        ctx.sync().unwrap();
+        (out_copy, peak, disp)
+    };
+    let (yu, peak_u, disp_u) = measure(false);
+    let (yf, peak_f, disp_f) = measure(true);
+    let err = max_abs_err(&yu, &yf);
+    let (u_ms, f_ms, wins) =
+        time_pair_wins(ctx, pairs, warmup, repeats, 1e3, || drop(run_step(false)), || drop(run_step(true)));
+    println!(
+        "{label:<label_w$} {u_ms:>8.2} {f_ms:>8.2} {:>7.2}x {:>3}/{pairs:<2} {:>11} {:>vram_w$} {err:>8.2e}",
+        u_ms / f_ms,
+        wins,
+        format!("{disp_u}->{disp_f}"),
+        format!("{peak_u:.0}->{peak_f:.0}MB"),
+    );
 }
 
 pub fn time_ms(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {

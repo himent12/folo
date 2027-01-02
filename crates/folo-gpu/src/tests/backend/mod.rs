@@ -25,4 +25,4 @@ mod pooling;
 mod reduce;
 mod transfer;
 
-pub(crate) use fixtures::{FreshCtx, assert_close_t, dev, device, randn};
+pub(crate) use fixtures::{FreshCtx, assert_close_t, dev, device, f16_dtypes, randn};

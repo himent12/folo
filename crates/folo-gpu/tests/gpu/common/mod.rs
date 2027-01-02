@@ -278,6 +278,26 @@ impl TcDevs {
         t
     }
 
+    /// Build the `(label, dev, ctx, dtype, is_tc)` sweep across F32, F16 non-TC, optional F16 TC, and optional `!f16`.
+    pub(crate) fn all_runs<'a>(
+        &'a self,
+        nof16: Option<(Device, &'a GpuContext)>,
+        allow_tc: bool,
+    ) -> Vec<(&'static str, Device, &'a GpuContext, DType, bool)> {
+        let mut runs = vec![("F32", self.dev_tc, &*self.ctx_tc, DType::F32, false)];
+        if self.has_f16() {
+            runs.push(("F16 non-TC", self.dev_notc, &*self.ctx_notc, DType::F16, false));
+        }
+        if self.has_tc() && allow_tc {
+            runs.push(("F16 TC", self.dev_tc, &*self.ctx_tc, DType::F16, true));
+        }
+        if let Some((dev, ctx)) = nof16 {
+            runs.push(("!f16 F32", dev, ctx, DType::F32, false));
+            runs.push(("!f16 F16", dev, ctx, DType::F16, false));
+        }
+        runs
+    }
+
     #[track_caller]
     pub(crate) fn assert_all_registered(&self, ctx_nof16: &GpuContext) {
         for (tag, ctx) in [("TC", &*self.ctx_tc), ("non-TC", &*self.ctx_notc), ("!f16", ctx_nof16)] {
