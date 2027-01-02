@@ -182,52 +182,27 @@ impl Default for Renderer {
 }
 
 impl Renderer {
-    /// A renderer drawing with up to `min(8, available_parallelism)` threads.
-    pub fn new() -> Self {
-        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Self::with_threads(n.min(8))
-    }
-
-    /// The most threads a frame uses.
-    pub fn threads(&self) -> usize {
-        self.threads
-    }
-
-    /// What the last frame did.
-    pub fn stats(&self) -> &RenderStats {
-        &self.stats
-    }
-
-    /// Bytes held by the renderer's caches.
-    pub fn cache_bytes(&self) -> usize {
-        self.caches.bytes()
-    }
-
-    /// Bounds the renderer's caches to about `bytes` in all.
-    pub fn set_cache_budget(&mut self, bytes: usize) {
-        self.caches.set_budget(bytes);
-    }
-
-    /// The next frame repaints everything (after a resize, or when `frame` is a new buffer).
-    pub fn invalidate(&mut self) {
-        self.tiles.invalidate();
-        self.last_salt = None;
+    crate::impl_fns! {
+        /// A renderer drawing with up to `min(8, available_parallelism)` threads.
+        pub fn new() -> Self => Self::with_threads(std::thread::available_parallelism().map_or(1, |n| n.get()).min(8));
+        /// The most threads a frame uses.
+        pub fn threads(&self) -> usize => self.threads;
+        /// What the last frame did.
+        pub fn stats(&self) -> &RenderStats => &self.stats;
+        /// Bytes held by the renderer's caches.
+        pub fn cache_bytes(&self) -> usize => self.caches.bytes();
+        /// Bounds the renderer's caches to about `bytes` in all.
+        pub fn set_cache_budget(&mut self, bytes: usize) => self.caches.set_budget(bytes);
+        /// The next frame repaints everything (after a resize, or when `frame` is a new buffer).
+        pub fn invalidate(&mut self) => { self.tiles.invalidate(); self.last_salt = None; };
+        /// Makes `frame` show `scene`. Returns the rectangles that changed (device px, tile-aligned, merged).
+        pub fn render(&mut self, scene: &Scene, glyph: GlyphBlend, frame: &mut Framebuffer) -> Vec<Bounds<DevicePixels>> => self.render_frame(scene, glyph, frame, false);
     }
 
     fn ensure_pool(&mut self) {
         if self.threads > 1 && self.pool.is_none() {
             self.pool = Some(Pool::new(self.threads - 1));
         }
-    }
-
-    /// Makes `frame` show `scene`. Returns the rectangles that changed (device px, tile-aligned, merged).
-    pub fn render(
-        &mut self,
-        scene: &Scene,
-        glyph: GlyphBlend,
-        frame: &mut Framebuffer,
-    ) -> Vec<Bounds<DevicePixels>> {
-        self.render_frame(scene, glyph, frame, false)
     }
 
     /// Only the window can guarantee that the last presented scene changed solely by re-fading

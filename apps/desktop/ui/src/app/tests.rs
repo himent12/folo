@@ -15,14 +15,30 @@ use crate::{
     TextBackend, WeakEntity,
 };
 
-fn app() -> HeadlessApp {
-    HeadlessApp::new(HeadlessOptions { text: TextBackend::Fixed, ..Default::default() })
+crate::impl_fns! {
+    fn app() -> HeadlessApp => HeadlessApp::new(HeadlessOptions { text: TextBackend::Fixed, ..Default::default() });
+    fn new_counter(app: &mut HeadlessApp) -> Entity<Counter> => app.update(|cx| cx.new(|_| Counter::default()));
+    fn notify(app: &mut HeadlessApp, entity: &Entity<Counter>) => app.update(|cx| entity.update(cx, |_, cx| cx.notify()));
 }
-fn new_counter(app: &mut HeadlessApp) -> Entity<Counter> {
-    app.update(|cx| cx.new(|_| Counter::default()))
+fn spawn_timer(app: &mut HeadlessApp, ms: u64, f: impl FnOnce() + 'static) {
+    app.update(|cx| {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_millis(ms)).await;
+            f();
+        })
+        .detach()
+    });
 }
-fn notify(app: &mut HeadlessApp, entity: &Entity<Counter>) {
-    app.update(|cx| entity.update(cx, |_, cx| cx.notify()));
+fn spawn_bg_gate(app: &mut HeadlessApp, f: impl FnOnce() + 'static) -> std::sync::mpsc::Sender<()> {
+    let (rel, gate) = std::sync::mpsc::channel::<()>();
+    app.update(|cx| {
+        cx.spawn(async move |cx| {
+            cx.background_executor().spawn(async move { gate.recv().ok() }).await;
+            f();
+        })
+        .detach()
+    });
+    rel
 }
 
 struct Tracked(Rc<Cell<usize>>);
@@ -258,13 +274,7 @@ fn tasks_timers_held_and_pump_progress() {
         (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(0)), Rc::new(Cell::new(false)), app.now());
     for ms in [300u64, 100, 200] {
         let f = fired.clone();
-        app.update(|cx| {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_millis(ms)).await;
-                f.borrow_mut().push(ms);
-            })
-            .detach()
-        });
+        spawn_timer(&mut app, ms, move || f.borrow_mut().push(ms));
     }
     let c = cancelled.clone();
     drop(app.update(|cx| {
@@ -294,15 +304,10 @@ fn tasks_timers_held_and_pump_progress() {
     assert_eq!(ticks.get(), 10);
 
     // run_until_held & pump_progress.
-    let mut app = self::app();
-    let ((rel, gate), order) = (std::sync::mpsc::channel::<()>(), Rc::new(RefCell::new(Vec::new())));
+    let (mut app, order) = (self::app(), Rc::new(RefCell::new(Vec::new())));
     let (o1, o2) = (order.clone(), order.clone());
+    let rel = spawn_bg_gate(&mut app, move || o1.borrow_mut().push("held"));
     app.update(|cx| {
-        cx.spawn(async move |cx| {
-            cx.background_executor().spawn(async move { gate.recv().ok() }).await;
-            o1.borrow_mut().push("held");
-        })
-        .detach();
         cx.spawn(async move |cx| {
             cx.background_executor().spawn(async {}).await;
             o2.borrow_mut().push("later");
@@ -315,15 +320,9 @@ fn tasks_timers_held_and_pump_progress() {
     app.run_until_idle();
     assert_eq!(*order.borrow(), ["later", "held"]);
 
-    let ((rel, gate), done) = (std::sync::mpsc::channel::<()>(), Rc::new(Cell::new(false)));
+    let done = Rc::new(Cell::new(false));
     let d2 = done.clone();
-    app.update(|cx| {
-        cx.spawn(async move |cx| {
-            cx.background_executor().spawn(async move { gate.recv().ok() }).await;
-            d2.set(true);
-        })
-        .detach()
-    });
+    let rel = spawn_bg_gate(&mut app, move || d2.set(true));
     assert!(app.pump_progress(Duration::from_millis(5)) && !done.get());
     assert!(!app.pump_progress(Duration::from_millis(10)) && !done.get());
     rel.send(()).unwrap();

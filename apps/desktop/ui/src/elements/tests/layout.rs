@@ -127,28 +127,26 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
         )
     }));
     assert_eq!(qs[0].bounds, sb(292., 252., 100., 40.));
-    let limits = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(300.)));
-    let sz = size(px(100.), px(40.));
-    let snap8 = AnchoredFitMode::SnapToWindowWithMargin(Edges::all(px(8.)));
-    for (pos, off, mode, want) in [
-        (
-            point(px(380.), px(290.)),
-            point(px(0.), px(0.)),
-            AnchoredFitMode::SwitchAnchor,
-            point(px(280.), px(250.)),
-        ),
-        (point(px(298.), px(257.)), point(px(0.), px(0.)), snap8, point(px(292.), px(252.))),
-        (point(px(2.), px(3.)), point(px(0.), px(0.)), snap8, point(px(8.), px(8.))),
-        (
-            point(px(350.), px(100.)),
-            point(px(6.), px(12.)),
-            AnchoredFitMode::SwitchAnchor,
-            point(px(244.), px(112.)),
-        ),
+    let (limits, sz) =
+        (Bounds::new(point(px(0.), px(0.)), size(px(400.), px(300.))), size(px(100.), px(40.)));
+    let (snap8, sw) =
+        (AnchoredFitMode::SnapToWindowWithMargin(Edges::all(px(8.))), AnchoredFitMode::SwitchAnchor);
+    for ((px_, py_), (ox, oy), mode, (wx, wy)) in [
+        ((380., 290.), (0., 0.), sw, (280., 250.)),
+        ((298., 257.), (0., 0.), snap8, (292., 252.)),
+        ((2., 3.), (0., 0.), snap8, (8., 8.)),
+        ((350., 100.), (6., 12.), sw, (244., 112.)),
     ] {
         assert_eq!(
-            crate::elements::overlay::fit(pos, off, Corner::TopLeft, mode, sz, limits),
-            Bounds::new(want, sz)
+            crate::elements::overlay::fit(
+                point(px(px_), px(py_)),
+                point(px(ox), px(oy)),
+                Corner::TopLeft,
+                mode,
+                sz,
+                limits
+            ),
+            Bounds::new(point(px(wx), px(wy)), sz)
         );
     }
 

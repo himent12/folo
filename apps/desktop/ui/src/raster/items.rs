@@ -9,19 +9,13 @@ use crate::{Background, BackgroundTag, Bounds, Corners, Hsla, Primitive, ScaledP
 
 const K: u64 = 0x9E37_79B9_7F4A_7C15;
 
-#[inline(always)]
-pub(crate) fn mix(h: u64, word: u64) -> u64 {
-    (h ^ word).wrapping_mul(K).rotate_left(29)
-}
-
-#[inline(always)]
-pub(crate) fn mix_f2(h: u64, a: f32, b: f32) -> u64 {
-    mix(h, (a.to_bits() as u64) << 32 | b.to_bits() as u64)
-}
-
-#[inline(always)]
-pub(crate) fn mix_f4(h: u64, a: f32, b: f32, c: f32, d: f32) -> u64 {
-    mix_f2(mix_f2(h, a, b), c, d)
+crate::impl_fns! {
+    #[inline(always)]
+    pub(crate) fn mix(h: u64, word: u64) -> u64 => (h ^ word).wrapping_mul(K).rotate_left(29);
+    #[inline(always)]
+    pub(crate) fn mix_f2(h: u64, a: f32, b: f32) -> u64 => mix(h, (a.to_bits() as u64) << 32 | b.to_bits() as u64);
+    #[inline(always)]
+    pub(crate) fn mix_f4(h: u64, a: f32, b: f32, c: f32, d: f32) -> u64 => mix_f2(mix_f2(h, a, b), c, d);
 }
 
 #[inline(always)]
@@ -46,28 +40,13 @@ pub(crate) struct IRect {
 impl IRect {
     pub const EMPTY: IRect = IRect { x0: 0, y0: 0, x1: 0, y1: 0 };
 
-    pub fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
-        Self { x0, y0, x1, y1 }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.x0 >= self.x1 || self.y0 >= self.y1
-    }
-
-    pub fn intersect(&self, o: &IRect) -> IRect {
-        IRect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
-    }
-
-    pub fn contains(&self, o: &IRect) -> bool {
-        !self.is_empty() && self.x0 <= o.x0 && self.y0 <= o.y0 && self.x1 >= o.x1 && self.y1 >= o.y1
-    }
-
-    pub fn width(&self) -> i32 {
-        self.x1 - self.x0
-    }
-
-    pub fn height(&self) -> i32 {
-        self.y1 - self.y0
+    crate::impl_fns! {
+        pub(crate) fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self => Self { x0, y0, x1, y1 };
+        pub(crate) fn is_empty(&self) -> bool => self.x0 >= self.x1 || self.y0 >= self.y1;
+        pub(crate) fn intersect(&self, o: &IRect) -> IRect => IRect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) };
+        pub(crate) fn contains(&self, o: &IRect) -> bool => !self.is_empty() && self.x0 <= o.x0 && self.y0 <= o.y0 && self.x1 >= o.x1 && self.y1 >= o.y1;
+        pub(crate) fn width(&self) -> i32 => self.x1 - self.x0;
+        pub(crate) fn height(&self) -> i32 => self.y1 - self.y0;
     }
 }
 
@@ -122,25 +101,18 @@ pub(crate) struct Item {
     pub tiles: [u16; 4],
 }
 
-#[inline]
-fn mix_bounds(h: u64, b: &Bounds<ScaledPixels>) -> u64 {
-    mix_f4(h, b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0)
-}
-
-#[inline]
-fn mix_rect(h: u64, r: &IRect) -> u64 {
-    let p = |a: i32, b: i32| (a as u32 as u64) << 32 | b as u32 as u64;
-    mix(mix(h, p(r.x0, r.y0)), p(r.x1, r.y1))
-}
-
-#[inline]
-fn mix_hsla(h: u64, c: &Hsla) -> u64 {
-    mix_f4(h, c.h, c.s, c.l, c.a)
-}
-
-#[inline]
-fn mix_corners(h: u64, c: &Corners<ScaledPixels>) -> u64 {
-    mix_f4(h, c.top_left.0, c.top_right.0, c.bottom_right.0, c.bottom_left.0)
+crate::impl_fns! {
+    #[inline]
+    fn mix_bounds(h: u64, b: &Bounds<ScaledPixels>) -> u64 => mix_f4(h, b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
+    #[inline]
+    fn mix_rect(h: u64, r: &IRect) -> u64 => {
+        let p = |a: i32, b: i32| (a as u32 as u64) << 32 | b as u32 as u64;
+        mix(mix(h, p(r.x0, r.y0)), p(r.x1, r.y1))
+    };
+    #[inline]
+    fn mix_hsla(h: u64, c: &Hsla) -> u64 => mix_f4(h, c.h, c.s, c.l, c.a);
+    #[inline]
+    fn mix_corners(h: u64, c: &Corners<ScaledPixels>) -> u64 => mix_f4(h, c.top_left.0, c.top_right.0, c.bottom_right.0, c.bottom_left.0);
 }
 
 fn mix_background(mut h: u64, b: &Background) -> u64 {

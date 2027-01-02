@@ -7,32 +7,19 @@ use crate::{Hsla, Rgba};
 /// One in the 16-bit fixed point alphas use.
 pub(crate) const ONE: u32 = 1 << 16;
 
-#[inline]
-pub(crate) fn rgba(color: Hsla) -> [f32; 4] {
-    let c = Rgba::from(color);
-    [c.r, c.g, c.b, c.a]
-}
-
-/// `saturate` (NaN becomes 0, matching UNORM conversion).
-#[inline(always)]
-pub(crate) fn sat(v: f32) -> f32 {
-    if v > 0. { v.min(1.) } else { 0. }
-}
-
-#[cfg(test)]
-#[inline(always)]
-pub(crate) fn unorm(v: f32) -> u32 {
-    (sat(v) * 255. + 0.5) as u32
-}
-
-#[inline(always)]
-pub(crate) fn alpha16(a: f32) -> u32 {
-    (sat(a) * ONE as f32 + 0.5) as u32
-}
-
-#[inline(always)]
-pub(crate) fn pack(r: u32, g: u32, b: u32) -> u32 {
-    r << 16 | g << 8 | b
+crate::impl_fns! {
+    #[inline]
+    pub(crate) fn rgba(color: Hsla) -> [f32; 4] => { let c = Rgba::from(color); [c.r, c.g, c.b, c.a] };
+    /// `saturate` (NaN becomes 0, matching UNORM conversion).
+    #[inline(always)]
+    pub(crate) fn sat(v: f32) -> f32 => if v > 0. { v.min(1.) } else { 0. };
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn unorm(v: f32) -> u32 => (sat(v) * 255. + 0.5) as u32;
+    #[inline(always)]
+    pub(crate) fn alpha16(a: f32) -> u32 => (sat(a) * ONE as f32 + 0.5) as u32;
+    #[inline(always)]
+    pub(crate) fn pack(r: u32, g: u32, b: u32) -> u32 => r << 16 | g << 8 | b;
 }
 
 /// A constant source colour: premultiplied channels (`c * a * 255`, 16 fractional bits) and `1 - a`.
@@ -256,6 +243,23 @@ unsafe fn copy_rgb_span_neon(dst: &mut [[u32; 4]], src: &[[u32; 4]]) {
     }
 }
 
+#[inline(always)]
+fn blend_pm8_opaque_px(dst: &mut u32, s: u32) {
+    let a = s >> 24;
+    if a == 255 {
+        *dst = s & 0x00ff_ffff;
+    } else if a != 0 {
+        *dst = over_pm8(*dst, a, (s >> 16) & 0xff, (s >> 8) & 0xff, s & 0xff, ONE);
+    }
+}
+
+#[inline(always)]
+fn blend_pm8_opaque_partial4(d: &mut [u32; 4], s: &[u32; 4]) {
+    for i in 0..4 {
+        blend_pm8_opaque_px(&mut d[i], s[i]);
+    }
+}
+
 /// Copies or blends premultiplied `0xAARRGGBB` pixels from `src` over `dst` at full opacity (`ONE`),
 /// taking a SIMD RGB copy fast path on 4-pixel all-opaque chunks and skipping all-transparent chunks.
 #[inline]
@@ -280,22 +284,11 @@ pub(crate) fn blend_pm8_opaque_span(dst: &mut [u32], src: &[u32]) {
                 d[i] = s[i] & 0x00ff_ffff;
             }
         } else if ((s[0] | s[1] | s[2] | s[3]) >> 24) != 0 {
-            for i in 0..4 {
-                let px = s[i];
-                let a = px >> 24;
-                if a != 0 {
-                    d[i] = over_pm8(d[i], a, (px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff, ONE);
-                }
-            }
+            blend_pm8_opaque_partial4(d, s);
         }
     }
     for (p, &s) in dst_tail.iter_mut().zip(src_tail) {
-        let a = s >> 24;
-        if a == 255 {
-            *p = s & 0x00ff_ffff;
-        } else if a != 0 {
-            *p = over_pm8(*p, a, (s >> 16) & 0xff, (s >> 8) & 0xff, s & 0xff, ONE);
-        }
+        blend_pm8_opaque_px(p, s);
     }
 }
 
@@ -310,15 +303,7 @@ unsafe fn blend_pm8_opaque_chunks_sse2(dst: &mut [[u32; 4]], src: &[[u32; 4]]) {
             let v = unsafe { _mm_loadu_si128(s.as_ptr().cast::<__m128i>()) };
             unsafe { _mm_storeu_si128(d.as_mut_ptr().cast::<__m128i>(), _mm_and_si128(v, rgb_mask)) };
         } else if ((s[0] | s[1] | s[2] | s[3]) >> 24) != 0 {
-            for i in 0..4 {
-                let px = s[i];
-                let a = px >> 24;
-                if a == 255 {
-                    d[i] = px & 0x00ff_ffff;
-                } else if a != 0 {
-                    d[i] = over_pm8(d[i], a, (px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff, ONE);
-                }
-            }
+            blend_pm8_opaque_partial4(d, s);
         }
     }
 }
@@ -334,15 +319,7 @@ unsafe fn blend_pm8_opaque_chunks_neon(dst: &mut [[u32; 4]], src: &[[u32; 4]]) {
             let v = unsafe { vld1q_u32(s.as_ptr()) };
             unsafe { vst1q_u32(d.as_mut_ptr(), vandq_u32(v, rgb_mask)) };
         } else if ((s[0] | s[1] | s[2] | s[3]) >> 24) != 0 {
-            for i in 0..4 {
-                let px = s[i];
-                let a = px >> 24;
-                if a == 255 {
-                    d[i] = px & 0x00ff_ffff;
-                } else if a != 0 {
-                    d[i] = over_pm8(d[i], a, (px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff, ONE);
-                }
-            }
+            blend_pm8_opaque_partial4(d, s);
         }
     }
 }
@@ -367,19 +344,21 @@ unsafe fn blend_tint4_sse2(dst: &mut [u32; 4], tint: &Tint, a: [u32; 4]) {
     let rgb_lanes = _mm_setr_epi16(-1, -1, -1, 0, -1, -1, -1, 0);
     let h = ONE / 2;
 
+    let prep = |a: u32| {
+        if a > 0 {
+            (
+                ((tint.r * a) >> 8) + h,
+                ((tint.g * a) >> 8) + h,
+                ((tint.b * a) >> 8) + h,
+                (ONE - a) as i16,
+                -1i16,
+            )
+        } else {
+            (0, 0, 0, 0, 0)
+        }
+    };
     let make_pair = |d: __m128i, a0: u32, a1: u32| {
-        let (r0, g0, b0, i0, nz0) = if a0 > 0 {
-            let (rb, gb, bb) = (((tint.r * a0) >> 8) + h, ((tint.g * a0) >> 8) + h, ((tint.b * a0) >> 8) + h);
-            (rb, gb, bb, (ONE - a0) as i16, -1i16)
-        } else {
-            (0, 0, 0, 0, 0)
-        };
-        let (r1, g1, b1, i1, nz1) = if a1 > 0 {
-            let (rb, gb, bb) = (((tint.r * a1) >> 8) + h, ((tint.g * a1) >> 8) + h, ((tint.b * a1) >> 8) + h);
-            (rb, gb, bb, (ONE - a1) as i16, -1i16)
-        } else {
-            (0, 0, 0, 0, 0)
-        };
+        let ((r0, g0, b0, i0, nz0), (r1, g1, b1, i1, nz1)) = (prep(a0), prep(a1));
         let src_lo = _mm_setr_epi16(b0 as i16, g0 as i16, r0 as i16, 0, b1 as i16, g1 as i16, r1 as i16, 0);
         let src_hi = _mm_setr_epi16(
             (b0 >> 16) as i16,

@@ -528,31 +528,12 @@ impl LayoutTree {
             + records(&self.previous)
     }
 
-    pub(crate) fn final_layout(&self, id: NodeId) -> &Layout {
-        &self.nodes[usize::from(id)].final_layout
-    }
-
-    pub(crate) fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes[usize::from(id)].parent
-    }
-
-    pub(crate) fn children(&self, id: NodeId) -> &[NodeId] {
-        let node = &self.nodes[usize::from(id)];
-        &self.children[node.first as usize..(node.first + node.count) as usize]
-    }
-
-    pub(super) fn text_measure(&self, id: NodeId) -> Option<&TextMeasure> {
-        match self.nodes[usize::from(id)].measured {
-            MeasuredSlot::Text(slot) => self.text_measures.get(slot as usize).and_then(Option::as_ref),
-            _ => None,
-        }
-    }
-
-    pub(super) fn text_measure_mut(&mut self, id: NodeId) -> Option<&mut TextMeasure> {
-        match self.nodes[usize::from(id)].measured {
-            MeasuredSlot::Text(slot) => self.text_measures.get_mut(slot as usize).and_then(Option::as_mut),
-            _ => None,
-        }
+    crate::impl_fns! {
+        pub(crate) fn final_layout(&self, id: NodeId) -> &Layout => &self.nodes[usize::from(id)].final_layout;
+        pub(crate) fn parent(&self, id: NodeId) -> Option<NodeId> => self.nodes[usize::from(id)].parent;
+        pub(crate) fn children(&self, id: NodeId) -> &[NodeId] => { let node = &self.nodes[usize::from(id)]; &self.children[node.first as usize..(node.first + node.count) as usize] };
+        pub(super) fn text_measure(&self, id: NodeId) -> Option<&TextMeasure> => match self.nodes[usize::from(id)].measured { MeasuredSlot::Text(slot) => self.text_measures.get(slot as usize).and_then(Option::as_ref), _ => None };
+        pub(super) fn text_measure_mut(&mut self, id: NodeId) -> Option<&mut TextMeasure> => match self.nodes[usize::from(id)].measured { MeasuredSlot::Text(slot) => self.text_measures.get_mut(slot as usize).and_then(Option::as_mut), _ => None };
     }
 }
 
@@ -589,28 +570,11 @@ fn text_measure_matches(
 
 #[cfg(test)]
 impl LayoutTree {
-    pub(crate) fn request(
-        &mut self,
-        node: NodeId,
-        inputs: LayoutInput,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> LayoutOutput {
-        use taffy::LayoutPartialTree as _;
-        let scale_factor = window.scale_factor();
-        View { tree: self, window, cx, scale_factor }.compute_child_layout(node, inputs)
-    }
-
-    pub(crate) fn unrounded(&self, id: NodeId) -> &Layout {
-        &self.nodes[usize::from(id)].unrounded
-    }
-
-    pub(crate) fn allocated_caches(&self) -> usize {
-        self.caches.len()
-    }
-
-    pub(crate) fn caches_capacity(&self) -> usize {
-        self.caches.capacity()
+    crate::impl_fns! {
+        pub(crate) fn request(&mut self, node: NodeId, inputs: LayoutInput, window: &mut Window, cx: &mut App) -> LayoutOutput => { use taffy::LayoutPartialTree as _; let scale_factor = window.scale_factor(); View { tree: self, window, cx, scale_factor }.compute_child_layout(node, inputs) };
+        pub(crate) fn unrounded(&self, id: NodeId) -> &Layout => &self.nodes[usize::from(id)].unrounded;
+        pub(crate) fn allocated_caches(&self) -> usize => self.caches.len();
+        pub(crate) fn caches_capacity(&self) -> usize => self.caches.capacity();
     }
 }
 

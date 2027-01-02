@@ -69,12 +69,19 @@ struct FontIdentifier {
     style: i32,
 }
 
-struct DirectWriteState {
+crate::struct_defaults! {
+struct DirectWriteState => fn new(
     locale: String,
     factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
     builder: IDWriteFontSetBuilder1,
     text_renderer: IDWriteTextRenderer,
+) {
+    locale: String = locale,
+    factory: IDWriteFactory5 = factory,
+    in_memory_loader: IDWriteInMemoryFontFileLoader = in_memory_loader,
+    builder: IDWriteFontSetBuilder1 = builder,
+    text_renderer: IDWriteTextRenderer = text_renderer,
     system_ui_font_name: Option<SharedString>,
     system_font_collection: Option<IDWriteFontCollection1>,
     custom_font_collection: Option<IDWriteFontCollection1>,
@@ -82,6 +89,7 @@ struct DirectWriteState {
     font_selections: HashMap<Font, FontId>,
     font_id_by_identifier: HashMap<FontIdentifier, FontId>,
     system_collection_loads: usize,
+}
 }
 
 impl DirectWriteTextSystem {
@@ -98,20 +106,7 @@ impl DirectWriteTextSystem {
             let end = locale_vec.iter().position(|&c| c == 0).unwrap_or(locale_vec.len());
             let locale = String::from_utf16_lossy(&locale_vec[..end]);
             let text_renderer = layout::text_renderer(&locale);
-            DirectWriteState {
-                locale,
-                factory,
-                in_memory_loader,
-                builder,
-                text_renderer,
-                system_ui_font_name: None,
-                system_font_collection: None,
-                custom_font_collection: None,
-                fonts: Vec::new(),
-                font_selections: HashMap::default(),
-                font_id_by_identifier: HashMap::default(),
-                system_collection_loads: 0,
-            }
+            DirectWriteState::new(locale, factory, in_memory_loader, builder, text_renderer)
         };
         Ok(Self { state: RwLock::new(state), blend: OnceLock::new() })
     }
@@ -443,20 +438,9 @@ impl Drop for DirectWriteState {
     }
 }
 
-fn dwrite_style(style: FontStyle) -> DWRITE_FONT_STYLE {
-    match style {
-        FontStyle::Normal => DWRITE_FONT_STYLE_NORMAL,
-        FontStyle::Italic => DWRITE_FONT_STYLE_ITALIC,
-        FontStyle::Oblique => DWRITE_FONT_STYLE_OBLIQUE,
-    }
-}
-
-fn font_style(style: DWRITE_FONT_STYLE) -> FontStyle {
-    match style {
-        DWRITE_FONT_STYLE_ITALIC => FontStyle::Italic,
-        DWRITE_FONT_STYLE_OBLIQUE => FontStyle::Oblique,
-        _ => FontStyle::Normal,
-    }
+crate::impl_fns! {
+    fn dwrite_style(style: FontStyle) -> DWRITE_FONT_STYLE => match style { FontStyle::Normal => DWRITE_FONT_STYLE_NORMAL, FontStyle::Italic => DWRITE_FONT_STYLE_ITALIC, FontStyle::Oblique => DWRITE_FONT_STYLE_OBLIQUE };
+    fn font_style(style: DWRITE_FONT_STYLE) -> FontStyle => match style { DWRITE_FONT_STYLE_ITALIC => FontStyle::Italic, DWRITE_FONT_STYLE_OBLIQUE => FontStyle::Oblique, _ => FontStyle::Normal };
 }
 
 fn get_font_names_from_collection(collection: &IDWriteFontCollection1, locale: &str) -> Vec<String> {

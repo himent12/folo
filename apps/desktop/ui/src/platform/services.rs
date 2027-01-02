@@ -431,20 +431,14 @@ struct TimerWorker {
 
 struct Delayed(Instant, u64, Runnable);
 impl PartialEq for Delayed {
-    fn eq(&self, o: &Self) -> bool {
-        (self.0, self.1) == (o.0, o.1)
-    }
+    crate::impl_fns! { fn eq(&self, o: &Self) -> bool => (self.0, self.1) == (o.0, o.1); }
 }
 impl Eq for Delayed {}
 impl PartialOrd for Delayed {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
+    crate::impl_fns! { fn partial_cmp(&self, o: &Self) -> Option<Ordering> => Some(self.cmp(o)); }
 }
 impl Ord for Delayed {
-    fn cmp(&self, o: &Self) -> Ordering {
-        (o.0, o.1).cmp(&(self.0, self.1))
-    }
+    crate::impl_fns! { fn cmp(&self, o: &Self) -> Ordering => (o.0, o.1).cmp(&(self.0, self.1)); }
 }
 
 fn push_delayed(heap: &mut BinaryHeap<Delayed>, at: Instant, runnable: Runnable) -> bool {
@@ -467,9 +461,7 @@ pub(crate) struct TimerWorkerProbe(std::sync::Weak<TimerWorker>);
 
 #[cfg(test)]
 impl TimerWorkerProbe {
-    pub(crate) fn is_alive(&self) -> bool {
-        self.0.upgrade().is_some()
-    }
+    crate::impl_fns! { pub(crate) fn is_alive(&self) -> bool => self.0.upgrade().is_some(); }
 }
 
 impl TimerQueue {
@@ -516,19 +508,10 @@ impl TimerQueue {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn worker_probe(&self) -> Option<TimerWorkerProbe> {
-        match &*self.slot.lock() {
-            TimerSlot::Running(worker) => Some(TimerWorkerProbe(Arc::downgrade(worker))),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn shut_down(&self) {
-        let slot = std::mem::replace(&mut *self.slot.lock(), TimerSlot::ShutDown);
-        if let TimerSlot::Running(worker) = slot {
-            worker.shut_down();
-        }
+    crate::impl_fns! {
+        #[cfg(test)]
+        pub(crate) fn worker_probe(&self) -> Option<TimerWorkerProbe> => match &*self.slot.lock() { TimerSlot::Running(w) => Some(TimerWorkerProbe(Arc::downgrade(w))), _ => None };
+        pub(crate) fn shut_down(&self) => { let slot = std::mem::replace(&mut *self.slot.lock(), TimerSlot::ShutDown); if let TimerSlot::Running(w) = slot { w.shut_down(); } };
     }
 }
 

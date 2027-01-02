@@ -165,34 +165,28 @@ pub(crate) fn draw_mask(
         let start = (y - origin.1) as usize * mask_w + x0;
         let src = &mask[start..start + n];
         let row = t.row(y, r.x0, r.x1);
-        #[cfg(target_arch = "x86_64")]
-        if n >= 4 {
-            let (dst_chunks, dst_tail) = row.as_chunks_mut::<4>();
-            let (src_chunks, src_tail) = src.as_chunks::<4>();
-            // SAFETY: SSE2 is baseline on x86_64 and chunk slices have equal length.
-            unsafe { draw_mask_chunks_sse2(dst_chunks, src_chunks, &lut.simd, tint.packed, lut.full_opaque) };
-            for (p, &m) in dst_tail.iter_mut().zip(src_tail) {
-                if m != 0 {
-                    *p = tint.over(*p, lut.alphas[m as usize]);
-                }
-            }
-            continue;
-        }
         let (dst_chunks, dst_tail) = row.as_chunks_mut::<4>();
         let (src_chunks, src_tail) = src.as_chunks::<4>();
-        for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks) {
-            let m4 = u32::from_ne_bytes(*sc);
-            if m4 == 0 {
-                continue;
+        if !dst_chunks.is_empty() {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE2 is baseline on x86_64 and chunk slices have equal length.
+            unsafe {
+                draw_mask_chunks_sse2(dst_chunks, src_chunks, &lut.simd, tint.packed, lut.full_opaque);
             }
-            if m4 == 0xffff_ffff && lut.full_opaque {
-                *dc = [tint.packed; 4];
-                continue;
-            }
-            for i in 0..4 {
-                let m = sc[i];
-                if m != 0 {
-                    dc[i] = tint.over(dc[i], lut.alphas[m as usize]);
+            #[cfg(not(target_arch = "x86_64"))]
+            for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks) {
+                let m4 = u32::from_ne_bytes(*sc);
+                if m4 == 0 {
+                    continue;
+                }
+                if m4 == 0xffff_ffff && lut.full_opaque {
+                    *dc = [tint.packed; 4];
+                    continue;
+                }
+                for i in 0..4 {
+                    if sc[i] != 0 {
+                        dc[i] = tint.over(dc[i], lut.alphas[sc[i] as usize]);
+                    }
                 }
             }
         }
@@ -346,6 +340,12 @@ mod tests {
         size,
     };
 
+    fn on_target(pixels: &mut [u32], w: u32, h: u32, f: impl FnOnce(&mut Target)) {
+        let fm = FrameMut::new(pixels, w);
+        // SAFETY: sole target covering the frame.
+        f(&mut unsafe { fm.target(IRect::new(0, 0, w as i32, h as i32)) });
+    }
+
     #[test]
     fn short_masks_and_axis_sampling() {
         let px = |w, h| size(DevicePixels(w), DevicePixels(h));
@@ -354,22 +354,21 @@ mod tests {
             !holds(5, px(3, 2), 1) && !holds(23, px(3, 2), 4) && !holds(1 << 30, px(i32::MAX, i32::MAX), 4)
         );
         let mut pixels = vec![7u32; 64 * 64];
-        let fm = FrameMut::new(&mut pixels, 64);
-        // SAFETY: sole target covering the frame.
-        let mut t = unsafe { fm.target(IRect::new(0, 0, 64, 64)) };
-        let lut = AlphaLut::glyph([1.; 4], &GlyphBlend::IDENTITY);
-        let tint = Tint::new([1.; 4]);
+        let (lut, tint) = (AlphaLut::glyph([1.; 4], &GlyphBlend::IDENTITY), Tint::new([1.; 4]));
         let short = AlphaMask { id: 0, size: px(8, 8), data: vec![255u8; 10].into() };
-        draw_glyph(&mut t, &short, (0, 0), &lut, &tint, IRect::new(0, 0, 64, 64));
-        let ax = Axis::new(0., 8., 8);
-        draw_svg(&mut t, &short, &ax, &ax, &lut, &tint, IRect::new(0, 0, 8, 8));
-        draw_color(
-            &mut t,
-            &ColorMask { id: 0, size: px(8, 8), data: vec![255u8; 10].into() },
-            (0, 0),
-            ONE,
-            IRect::new(0, 0, 64, 64),
-        );
+        let full = IRect::new(0, 0, 64, 64);
+        on_target(&mut pixels, 64, 64, |t| {
+            draw_glyph(t, &short, (0, 0), &lut, &tint, full);
+            let ax = Axis::new(0., 8., 8);
+            draw_svg(t, &short, &ax, &ax, &lut, &tint, IRect::new(0, 0, 8, 8));
+            draw_color(
+                t,
+                &ColorMask { id: 0, size: px(8, 8), data: vec![255u8; 10].into() },
+                (0, 0),
+                ONE,
+                full,
+            );
+        });
         assert!(pixels.iter().all(|&p| p == 7));
 
         let a = Axis::new(10., 8., 16);
@@ -449,17 +448,7 @@ mod tests {
             let init: Vec<u32> =
                 (0..(fw * fh) as usize).map(|i| (i as u32 * 0x0007_0305) & 0x00ff_ffff).collect();
             let mut got = init.clone();
-            let fm = FrameMut::new(&mut got, fw);
-            // SAFETY: sole target covering the frame.
-            draw_svg(
-                &mut unsafe { fm.target(IRect::new(0, 0, fw as i32, fh as i32)) },
-                &mask,
-                &ax,
-                &ay,
-                &lut,
-                &tint,
-                r,
-            );
+            on_target(&mut got, fw, fh, |t| draw_svg(t, &mask, &ax, &ay, &lut, &tint, r));
             let mut want = init;
             for y in r.y0..r.y1 {
                 let (y0, y1, fy) = ay.at(y);
@@ -500,17 +489,9 @@ mod tests {
                         let mut mask = Vec::with_capacity(w * 2);
                         mask.extend_from_slice(&mask_row[..w]);
                         mask.extend(mask_row[..w].iter().rev().copied());
-                        let fm = FrameMut::new(&mut got, w as u32);
-                        // SAFETY: sole target covering the frame.
-                        draw_mask(
-                            &mut unsafe { fm.target(IRect::new(0, 0, w as i32, 2)) },
-                            &mask,
-                            w,
-                            (0, 0),
-                            &lut,
-                            &tint,
-                            IRect::new(0, 0, w as i32, 2),
-                        );
+                        on_target(&mut got, w as u32, 2, |t| {
+                            draw_mask(t, &mask, w, (0, 0), &lut, &tint, IRect::new(0, 0, w as i32, 2));
+                        });
                         for (p, &m) in want.iter_mut().zip(&mask) {
                             if m != 0 {
                                 *p = tint.over(*p, lut.alphas[m as usize]);

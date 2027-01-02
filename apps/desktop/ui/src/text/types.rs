@@ -33,38 +33,25 @@ pub const SUBPIXEL_VARIANTS_Y: u8 =
 pub struct FontWeight(pub f32);
 
 impl Display for FontWeight {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result => write!(f, "{}", self.0); }
 }
 impl From<f32> for FontWeight {
-    fn from(weight: f32) -> Self {
-        FontWeight(weight)
-    }
+    crate::impl_fns! { fn from(weight: f32) -> Self => FontWeight(weight); }
 }
 impl Default for FontWeight {
-    #[inline]
-    fn default() -> FontWeight {
-        FontWeight::NORMAL
-    }
+    crate::impl_fns! { #[inline] fn default() -> FontWeight => FontWeight::NORMAL; }
 }
 impl Hash for FontWeight {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(self.0.to_bits());
-    }
+    crate::impl_fns! { fn hash<H: Hasher>(&self, state: &mut H) => state.write_u32(self.0.to_bits()); }
 }
 impl Eq for FontWeight {}
 impl Add for FontWeight {
     type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        FontWeight(self.0 + rhs.0)
-    }
+    crate::impl_fns! { fn add(self, rhs: Self) -> Self => FontWeight(self.0 + rhs.0); }
 }
 impl Sub for FontWeight {
     type Output = Self;
-    fn sub(self, rhs: Self) -> Self {
-        FontWeight(self.0 - rhs.0)
-    }
+    crate::impl_fns! { fn sub(self, rhs: Self) -> Self => FontWeight(self.0 - rhs.0); }
 }
 
 impl FontWeight {
@@ -113,9 +100,7 @@ pub enum FontStyle {
 }
 
 impl Display for FontStyle {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        Debug::fmt(self, f)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut Formatter) -> fmt::Result => Debug::fmt(self, f); }
 }
 
 static EMPTY_FONT_FEATURES: LazyLock<Arc<Vec<(String, u32)>>> = LazyLock::new(|| Arc::new(Vec::new()));
@@ -127,10 +112,7 @@ static DISABLE_LIGATURES_FEATURES: LazyLock<Arc<Vec<(String, u32)>>> =
 pub struct FontFeatures(pub Arc<Vec<(String, u32)>>);
 
 impl Default for FontFeatures {
-    #[inline]
-    fn default() -> Self {
-        Self(Arc::clone(&EMPTY_FONT_FEATURES))
-    }
+    crate::impl_fns! { #[inline] fn default() -> Self => Self(Arc::clone(&EMPTY_FONT_FEATURES)); }
 }
 
 impl FontFeatures {
@@ -213,9 +195,7 @@ crate::impl_borrowed_key!(
 );
 
 impl AsFontKeyRef for Font {
-    fn as_font_key_ref(&self) -> FontKeyRef<'_> {
-        self.as_key_ref()
-    }
+    crate::impl_fns! { fn as_font_key_ref(&self) -> FontKeyRef<'_> => self.as_key_ref(); }
 }
 
 /// Get a [`Font`] for a given name.
@@ -335,9 +315,9 @@ pub struct TextRun {
 }
 
 impl TextRun {
-    /// Plain undecorated run with the given byte length, font, and color.
-    pub fn plain(len: usize, font: Font, color: Hsla) -> Self {
-        Self { len, font, color, background_color: None, underline: None, strikethrough: None }
+    crate::impl_fns! {
+        /// Plain undecorated run with the given byte length, font, and color.
+        pub fn plain(len: usize, font: Font, color: Hsla) -> Self => Self { len, font, color, background_color: None, underline: None, strikethrough: None };
     }
 }
 

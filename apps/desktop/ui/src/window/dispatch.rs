@@ -89,53 +89,27 @@ impl FocusHandle {
         None
     }
 
-    /// Makes the handle a Tab stop (or not).
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
-        if let Some(e) = self.handles.handles.write().get_mut(&self.id) {
-            e.tab_stop = tab_stop;
-        }
-        self
+    crate::impl_fns! {
+        /// Makes the handle a Tab stop (or not).
+        pub fn tab_stop(mut self, tab_stop: bool) -> Self => { self.tab_stop = tab_stop; if let Some(e) = self.handles.handles.write().get_mut(&self.id) { e.tab_stop = tab_stop; } self };
+        /// Sets its position in Tab order.
+        pub fn tab_index(mut self, tab_index: isize) -> Self => { self.tab_index = tab_index; if let Some(e) = self.handles.handles.write().get_mut(&self.id) { e.tab_index = tab_index; } self };
+        pub(crate) fn tab_stop_config(&self) -> (isize, bool) => self.handles.handles.read().get(&self.id).map_or((self.tab_index, self.tab_stop), |e| (e.tab_index, e.tab_stop));
+        /// A weak handle.
+        pub fn downgrade(&self) -> WeakFocusHandle => WeakFocusHandle { id: self.id, handles: Arc::downgrade(&self.handles) };
+        /// Focuses this handle in `window`.
+        pub fn focus(&self, window: &mut Window) => window.focus(self);
+        /// Whether it is the window's focused handle.
+        pub fn is_focused(&self, window: &Window) -> bool => self.id.is_focused(window);
+        /// Whether the focused element is this one or inside it.
+        pub fn contains_focused(&self, window: &Window, cx: &App) -> bool => self.id.contains_focused(window, cx);
+        /// Whether this element is inside the focused one.
+        pub fn within_focused(&self, window: &Window, cx: &App) -> bool => self.id.within_focused(window, cx);
     }
-
-    /// Sets its position in Tab order.
-    pub fn tab_index(mut self, tab_index: isize) -> Self {
-        self.tab_index = tab_index;
-        if let Some(e) = self.handles.handles.write().get_mut(&self.id) {
-            e.tab_index = tab_index;
-        }
-        self
-    }
-
-    pub(crate) fn tab_stop_config(&self) -> (isize, bool) {
-        self.handles
-            .handles
-            .read()
-            .get(&self.id)
-            .map_or((self.tab_index, self.tab_stop), |e| (e.tab_index, e.tab_stop))
-    }
-
-    #[rustfmt::skip]
-    /// A weak handle.
-    pub fn downgrade(&self) -> WeakFocusHandle { WeakFocusHandle { id: self.id, handles: Arc::downgrade(&self.handles) } }
-    #[rustfmt::skip]
-    /// Focuses this handle in `window`.
-    pub fn focus(&self, window: &mut Window) { window.focus(self) }
-    #[rustfmt::skip]
-    /// Whether it is the window's focused handle.
-    pub fn is_focused(&self, window: &Window) -> bool { self.id.is_focused(window) }
-    #[rustfmt::skip]
-    /// Whether the focused element is this one or inside it.
-    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool { self.id.contains_focused(window, cx) }
-    #[rustfmt::skip]
-    /// Whether this element is inside the focused one.
-    pub fn within_focused(&self, window: &Window, cx: &App) -> bool { self.id.within_focused(window, cx) }
 }
 
 impl Clone for FocusHandle {
-    fn clone(&self) -> Self {
-        Self::for_id(self.id, &self.handles).expect("a live focus handle has an entry")
-    }
+    crate::impl_fns! { fn clone(&self) -> Self => Self::for_id(self.id, &self.handles).expect("a live focus handle has an entry"); }
 }
 
 impl Drop for FocusHandle {
@@ -150,16 +124,12 @@ impl Drop for FocusHandle {
 }
 
 impl PartialEq for FocusHandle {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
+    crate::impl_fns! { fn eq(&self, other: &Self) -> bool => self.id == other.id; }
 }
 impl Eq for FocusHandle {}
 
 impl fmt::Debug for FocusHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FocusHandle").field("id", &self.id).finish()
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.debug_struct("FocusHandle").field("id", &self.id).finish(); }
 }
 
 /// A focus handle that does not keep its id alive.
@@ -170,9 +140,9 @@ pub struct WeakFocusHandle {
 }
 
 impl WeakFocusHandle {
-    /// A strong handle, if the id is still alive.
-    pub fn upgrade(&self) -> Option<FocusHandle> {
-        FocusHandle::for_id(self.id, &self.handles.upgrade()?)
+    crate::impl_fns! {
+        /// A strong handle, if the id is still alive.
+        pub fn upgrade(&self) -> Option<FocusHandle> => FocusHandle::for_id(self.id, &self.handles.upgrade()?);
     }
 }
 

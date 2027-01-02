@@ -16,17 +16,25 @@ use std::time::Duration;
 fn shadow_color() -> Hsla {
     hsla(0., 0., 0., 0.25)
 }
-
+fn shadow(dx: f32, dy: f32, blur: f32, spread: f32) -> BoxShadow {
+    BoxShadow {
+        color: shadow_color(),
+        offset: point(px(dx), px(dy)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+    }
+}
+fn masked_cx(scale: f32, x: f32, y: f32, w: f32, h: f32) -> StylePaint {
+    StylePaint { content_mask: ContentMask { bounds: lbounds(x, y, w, h) }, ..paint_cx(scale, 1.) }
+}
 fn card() -> Style {
     Style::default().refined(
-        StyleRefinement::default().bg(red()).border_1().border_color(blue()).rounded(px(8.)).shadow(vec![
-            BoxShadow {
-                color: shadow_color(),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(4.),
-                spread_radius: px(-1.),
-            },
-        ]),
+        StyleRefinement::default()
+            .bg(red())
+            .border_1()
+            .border_color(blue())
+            .rounded(px(8.))
+            .shadow(vec![shadow(0., 2., 4., -1.)]),
     )
 }
 
@@ -101,14 +109,10 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
         (3, Corners::all(sp(5.)), red().opacity(0.5).into(), hsla(0., 0., 0., 0.05))
     );
 
-    let away = StylePaint {
-        content_mask: ContentMask { bounds: lbounds(500., 500., 10., 10.) },
-        ..paint_cx(1., 1.)
-    };
-    assert!(paint(&card(), lbounds(10., 20., 100., 50.), &away).is_empty());
-    let narrow =
-        StylePaint { content_mask: ContentMask { bounds: lbounds(0., 0., 30., 30.) }, ..paint_cx(2., 1.) };
-    let Primitive::Quad(top) = &paint(&card(), lbounds(10., 20., 100., 50.), &narrow).primitives[2] else {
+    assert!(paint(&card(), lbounds(10., 20., 100., 50.), &masked_cx(1., 500., 500., 10., 10.)).is_empty());
+    let Primitive::Quad(top) =
+        &paint(&card(), lbounds(10., 20., 100., 50.), &masked_cx(2., 0., 0., 30., 30.)).primitives[2]
+    else {
         panic!()
     };
     assert_eq!(top.clip, sbounds(20., 40., 40., 16.));
@@ -133,8 +137,7 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
     assert_eq!(s.overflow_mask(b, px(16.)).unwrap().bounds, b);
 
     // Shadow unblurred culling, offscreen shadow survival, fractional border band survival.
-    let clipped =
-        StylePaint { content_mask: ContentMask { bounds: lbounds(0., 0., 100., 100.) }, ..paint_cx(1., 1.) };
+    let clipped = masked_cx(1., 0., 0., 100., 100.);
     let paint_sh = |offset, spread| {
         let mut sc = Scene::new();
         paint_shadows(
@@ -142,12 +145,7 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
             &clipped,
             lbounds(101., 20., 20., 20.),
             Corners::default(),
-            &[BoxShadow {
-                color: shadow_color(),
-                offset: point(px(offset), px(0.)),
-                blur_radius: px(8.),
-                spread_radius: px(spread),
-            }],
+            &[shadow(offset, 0., 8., spread)],
         );
         sc
     };
@@ -159,22 +157,17 @@ fn card_painting_radii_opacity_culling_and_overflow_masks() {
     );
 
     let off = Style::default().refined(
-        StyleRefinement::default().bg(red()).border_1().border_color(blue()).rounded(px(4.)).shadow(vec![
-            BoxShadow {
-                color: shadow_color(),
-                offset: point(px(-10.), px(0.)),
-                blur_radius: px(4.),
-                spread_radius: px(0.),
-            },
-        ]),
+        StyleRefinement::default()
+            .bg(red())
+            .border_1()
+            .border_color(blue())
+            .rounded(px(4.))
+            .shadow(vec![shadow(-10., 0., 4., 0.)]),
     );
     let sc = paint(&off, lbounds(105., 10., 20., 20.), &clipped);
     assert!(sc.len() == 1 && matches!(sc.primitives[0], Primitive::Shadow(_)));
 
-    let frac_clip = StylePaint {
-        content_mask: ContentMask { bounds: lbounds(0.23456796, 0., 0.9669945, 20.) },
-        ..paint_cx(1.25, 1.)
-    };
+    let frac_clip = masked_cx(1.25, 0.23456796, 0., 0.9669945, 20.);
     assert!(
         !paint(
             &Style::default().refined(StyleRefinement::default().border_1().border_color(blue())),

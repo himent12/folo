@@ -250,11 +250,20 @@ unsafe fn horiz_filter_opaque_sse2(row: &[u8], vcols: &[(u32, u32, u16)], out: &
     }
 }
 
+#[inline(always)]
+fn vert_blend_opaque_scalar(dst: &mut [u32], top: &[u16], bot: &[u16], fy: u32, start: usize) {
+    let inv_fy = 256 - fy;
+    for (k, p) in dst.iter_mut().enumerate() {
+        let o = (start + k) * 4;
+        let ch = |c: usize| (top[o + c] as u32 * inv_fy + bot[o + c] as u32 * fy + 32768) >> 16;
+        *p = 0xff00_0000 | ch(2) << 16 | ch(1) << 8 | ch(0);
+    }
+}
+
 #[inline]
 fn vert_blend_opaque_row(dst: &mut [u32], top: &[u16], bot: &[u16], fy: u32) {
     assert_eq!(top.len(), dst.len() * 4);
     assert_eq!(bot.len(), dst.len() * 4);
-    let inv_fy = 256 - fy;
     #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
     {
         let (chunks, tail) = dst.as_chunks_mut::<4>();
@@ -269,18 +278,10 @@ fn vert_blend_opaque_row(dst: &mut [u32], top: &[u16], bot: &[u16], fy: u32) {
             // SAFETY: NEON is baseline on little-endian aarch64; `top` and `bot` have `dst.len() * 4 >= chunks.len() * 16` `u16`s.
             unsafe { vert_blend_opaque_neon(chunks, top, bot, fy) };
         }
-        for (k, p) in tail.iter_mut().enumerate() {
-            let o = (n_vec + k) * 4;
-            let ch = |c: usize| (top[o + c] as u32 * inv_fy + bot[o + c] as u32 * fy + 32768) >> 16;
-            *p = 0xff00_0000 | ch(2) << 16 | ch(1) << 8 | ch(0);
-        }
+        vert_blend_opaque_scalar(tail, top, bot, fy, n_vec);
     }
     #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
-    for (k, p) in dst.iter_mut().enumerate() {
-        let o = k * 4;
-        let ch = |c: usize| (top[o + c] as u32 * inv_fy + bot[o + c] as u32 * fy + 32768) >> 16;
-        *p = 0xff00_0000 | ch(2) << 16 | ch(1) << 8 | ch(0);
-    }
+    vert_blend_opaque_scalar(dst, top, bot, fy, 0);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -440,19 +441,9 @@ fn resample_color_stripe(
                 };
                 if both_opaque {
                     let (r0, r1) = (row_of(y0), row_of(y1));
-                    for x in 0..vx0 {
-                        let (x0, x1, fx) = cols[x];
-                        let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, false);
-                        opaque &= is_opaque;
-                        dst_row[x] = pixel;
-                    }
+                    opaque &= sample_row_general(&mut dst_row[..vx0], &cols[..vx0], r0, r1, fy);
                     vert_blend_opaque_row(&mut dst_row[vx0..vx1], h0, h1, fy);
-                    for x in vx1..w {
-                        let (x0, x1, fx) = cols[x];
-                        let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, false);
-                        opaque &= is_opaque;
-                        dst_row[x] = pixel;
-                    }
+                    opaque &= sample_row_general(&mut dst_row[vx1..], &cols[vx1..], r0, r1, fy);
                     continue;
                 }
             }
@@ -484,12 +475,24 @@ fn resample_color_stripe(
             }
             continue;
         }
-        let (r0, r1) = (row_of(y0), row_of(y1));
-        for (dst_px, &(x0, x1, fx)) in dst_row.iter_mut().zip(cols) {
-            let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, false);
-            opaque &= is_opaque;
-            *dst_px = pixel;
-        }
+        opaque &= sample_row_general(dst_row, cols, row_of(y0), row_of(y1), fy);
+    }
+    opaque
+}
+
+#[inline(always)]
+fn sample_row_general(
+    dst: &mut [u32],
+    cols: &[(Option<usize>, Option<usize>, u32)],
+    r0: Option<&[u8]>,
+    r1: Option<&[u8]>,
+    fy: u32,
+) -> bool {
+    let mut opaque = true;
+    for (dst_px, &(x0, x1, fx)) in dst.iter_mut().zip(cols) {
+        let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, false);
+        opaque &= is_opaque;
+        *dst_px = pixel;
     }
     opaque
 }

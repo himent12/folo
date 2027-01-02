@@ -2,11 +2,10 @@
 //! Overlay elements: `anchored()` (corner-anchored positioning with window snapping / corner flip) and
 //! `deferred(child)` (lays out in place, paints after the tree ordered by priority). Owner tag: `"elements"`.
 
-use std::panic;
-
 use smallvec::SmallVec;
 
-use super::{children_bounds_size, impl_into_element};
+use super::children_bounds_size;
+use crate::element::impl_simple_element;
 use crate::*;
 
 /// A new anchored element.
@@ -72,78 +71,37 @@ pub struct AnchoredState {
     pub(crate) child_layout_ids: SmallVec<[LayoutId; 4]>,
 }
 
-impl Element for Anchored {
-    type RequestLayoutState = AnchoredState;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, AnchoredState) {
+impl_simple_element!(
+    for () Anchored,
+    state = (AnchoredState, ()),
+    request_layout(this, _, window, cx) => {
         let child_layout_ids: SmallVec<[LayoutId; 4]> =
-            self.children.iter_mut().map(|child| child.request_layout(window, cx)).collect();
+            this.children.iter_mut().map(|child| child.request_layout(window, cx)).collect();
         let style = Style { position: Position::Absolute, display: Display::Flex, ..Style::default() };
         let layout_id = window.request_layout(style, child_layout_ids.iter().copied(), cx);
         (layout_id, AnchoredState { child_layout_ids })
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        state: &mut AnchoredState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if state.child_layout_ids.is_empty() {
-            return;
-        }
+    },
+    prepaint(this, _, bounds, state, window, cx) => {
+        if state.child_layout_ids.is_empty() { return; }
         let size = children_bounds_size(&state.child_layout_ids, window, None);
         let limits = Bounds { origin: Point::default(), size: window.viewport_size() };
         let desired = fit(
-            self.anchor_position.unwrap_or(bounds.origin),
-            self.offset.unwrap_or_default(),
-            self.anchor_corner,
-            self.fit_mode,
+            this.anchor_position.unwrap_or(bounds.origin),
+            this.offset.unwrap_or_default(),
+            this.anchor_corner,
+            this.fit_mode,
             size,
             limits,
         );
         let offset = desired.origin - bounds.origin;
         window.with_element_offset(point(offset.x.round(), offset.y.round()), |window| {
-            for child in &mut self.children {
-                child.prepaint(window, cx);
-            }
+            for child in &mut this.children { child.prepaint(window, cx); }
         });
+    },
+    paint(this, _, _, _, _, window, cx) => {
+        for child in &mut this.children { child.paint(window, cx); }
     }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut AnchoredState,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        for child in &mut self.children {
-            child.paint(window, cx);
-        }
-    }
-}
-
-impl_into_element!(Anchored);
+);
 
 /// Where an anchored box of `size` lands (window px): corner flip (`SwitchAnchor`) or snapping to `limits`.
 pub(crate) fn fit(

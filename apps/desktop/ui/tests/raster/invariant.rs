@@ -15,15 +15,17 @@ const DH: u32 = 96;
 fn covered(damage: &[Bounds<DevicePixels>], x: u32, y: u32) -> bool {
     let (x, y) = (x as i32, y as i32);
     damage.iter().any(|b| {
-        x >= b.origin.x.0
-            && y >= b.origin.y.0
-            && x < b.origin.x.0 + b.size.width.0
-            && y < b.origin.y.0 + b.size.height.0
+        (b.origin.x.0..b.origin.x.0 + b.size.width.0).contains(&x)
+            && (b.origin.y.0..b.origin.y.0 + b.size.height.0).contains(&y)
     })
 }
 
 fn dquad(b: Bounds<ScaledPixels>, bg: impl Into<Background>) -> Quad {
     plain_quad(b, rect(0., 0., DW as f32, DH as f32), bg)
+}
+
+fn dmg_area(dmg: &[Bounds<DevicePixels>]) -> i32 {
+    dmg.iter().map(|b| b.size.width.0 * b.size.height.0).sum()
 }
 
 fn incremental_check(a: &Scene, b: &Scene, ba: GlyphBlend, bb: GlyphBlend) -> Result<(), String> {
@@ -42,6 +44,10 @@ fn incremental_check(a: &Scene, b: &Scene, ba: GlyphBlend, bb: GlyphBlend) -> Re
             want.pixels[i]
         )),
     }
+}
+
+fn check_id(a: &Scene, b: &Scene) -> Result<(), String> {
+    incremental_check(a, b, GlyphBlend::IDENTITY, GlyphBlend::IDENTITY)
 }
 
 #[test]
@@ -143,10 +149,7 @@ fn resize_invalidate_blend_zero_sized_and_degenerate_floats() {
     fb2.fill(0x0012_3456);
     let dmg = r.render(&s, TEST_BLEND, &mut fb2);
     let want = fresh_render(&s, w2, h2, 1, TEST_BLEND);
-    assert_eq!(
-        (dmg.iter().map(|b| b.size.width.0 * b.size.height.0).sum::<i32>(), &fb2.pixels),
-        ((w2 * h2) as i32, &want.pixels)
-    );
+    assert_eq!((dmg_area(&dmg), &fb2.pixels), ((w2 * h2) as i32, &want.pixels));
     fb2.fill(0x00ff_00ff);
     r.invalidate();
     r.render(&s, TEST_BLEND, &mut fb2);
@@ -167,7 +170,7 @@ fn resize_invalidate_blend_zero_sized_and_degenerate_floats() {
     fbz.fill(0x00ff_00ff);
     let dmg = rz.render(&sq, GlyphBlend::IDENTITY, &mut fbz);
     assert_eq!(
-        (dmg.iter().map(|b| b.size.width.0 * b.size.height.0).sum::<i32>(), &fbz.pixels),
+        (dmg_area(&dmg), &fbz.pixels),
         ((DW * DH) as i32, &fresh_render(&sq, DW, DH, 1, GlyphBlend::IDENTITY).pixels)
     );
 
@@ -175,13 +178,7 @@ fn resize_invalidate_blend_zero_sized_and_degenerate_floats() {
     let opaque = dquad(rect(0., 0., 64., 64.), white());
     let mut nan = opaque.clone();
     nan.background.solid.a = f32::NAN;
-    incremental_check(
-        &scene_of([Primitive::Quad(opaque)]),
-        &scene_of([Primitive::Quad(nan.clone())]),
-        GlyphBlend::IDENTITY,
-        GlyphBlend::IDENTITY,
-    )
-    .unwrap();
+    check_id(&scene_of([Primitive::Quad(opaque)]), &scene_of([Primitive::Quad(nan.clone())])).unwrap();
     assert_eq!(
         fresh_render(
             &scene_of([Primitive::Quad(dquad(rect(0., 0., 64., 64.), rgb(0x336699))), Primitive::Quad(nan)]),
@@ -225,10 +222,8 @@ fn resize_invalidate_blend_zero_sized_and_degenerate_floats() {
                 Primitive::Quad(dquad(rect(0., 0., DW as f32, DH as f32), white())),
                 Primitive::Quad(q),
             ]);
-            incremental_check(&a, &b, GlyphBlend::IDENTITY, GlyphBlend::IDENTITY)
-                .unwrap_or_else(|e| panic!("{what}={v} on: {e}"));
-            incremental_check(&b, &a, GlyphBlend::IDENTITY, GlyphBlend::IDENTITY)
-                .unwrap_or_else(|e| panic!("{what}={v} back: {e}"));
+            check_id(&a, &b).unwrap_or_else(|e| panic!("{what}={v} on: {e}"));
+            check_id(&b, &a).unwrap_or_else(|e| panic!("{what}={v} back: {e}"));
         }
     }
 

@@ -8,17 +8,11 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const W: f32 = 9.6;
 
-#[track_caller]
-fn assert_near(a: f32, b: f32) {
-    assert!((a - b).abs() < 1e-3, "{a} != {b}");
-}
-
-fn wrap_starts(l: &crate::WrappedLineLayout) -> Vec<usize> {
-    l.wrap_boundaries().iter().map(|b| l.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index).collect()
-}
-
-fn dec_lens(lines: &[crate::WrappedLine]) -> Vec<Vec<u32>> {
-    lines.iter().map(|l| l.decoration_runs().iter().map(|r| r.len).collect()).collect()
+crate::impl_fns! {
+    #[track_caller] fn assert_near(a: f32, b: f32) => assert!((a - b).abs() < 1e-3, "{a} != {b}");
+    fn wrap_starts(l: &crate::WrappedLineLayout) -> Vec<usize> => l.wrap_boundaries().iter().map(|b| l.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index).collect();
+    fn dec_lens(lines: &[crate::WrappedLine]) -> Vec<Vec<u32>> => lines.iter().map(|l| l.decoration_runs().iter().map(|r| r.len).collect()).collect();
+    fn shape1(w: &crate::WindowTextSystem, s: &'static str, wrap: Option<f32>, clamp: Option<usize>) -> crate::WrappedLine => w.shape_text(s.into(), px(16.), &runs(&[s.len()]), wrap.map(px), clamp).unwrap().remove(0);
 }
 
 #[test]
@@ -109,17 +103,8 @@ fn index_x_force_width_wrapping_and_clamping() {
         ),
         (Err(7), Err(0))
     );
-    assert_eq!(
-        window.shape_text(text.into(), px(16.), &runs(&[text.len()]), Some(px(72.)), Some(2)).unwrap()[0]
-            .wrap_boundaries()
-            .len(),
-        1
-    );
-    assert!(
-        window.shape_text(text.into(), px(16.), &runs(&[text.len()]), Some(px(72.)), Some(1)).unwrap()[0]
-            .wrap_boundaries()
-            .is_empty()
-    );
+    assert_eq!(shape1(&window, text, Some(72.), Some(2)).wrap_boundaries().len(), 1);
+    assert!(shape1(&window, text, Some(72.), Some(1)).wrap_boundaries().is_empty());
 
     let red = crate::red();
     let split = window
@@ -190,23 +175,16 @@ fn index_x_force_width_wrapping_and_clamping() {
 #[test]
 fn grapheme_safe_wrapping_and_rtl_queries() {
     let window = window_text_system();
-    let text = "aa cafe\u{0301}s";
-    assert_eq!(
-        wrap_starts(
-            &window.shape_text(text.into(), px(16.), &runs(&[text.len()]), Some(px(72.)), None).unwrap()[0]
-                .layout
-        ),
-        [3]
-    );
+    assert_eq!(wrap_starts(&shape1(&window, "aa cafe\u{0301}s", Some(72.), None).layout), [3]);
 
     for sample in ["aaaae\u{0301}bbbb", "aa o\u{0302}\u{0323}bb", "e\u{0301}ab", "aa 😀\u{FE0F}bb"] {
         let starts: Vec<usize> = sample.grapheme_indices(true).map(|(i, _)| i).collect();
         for width in [10., 20., 35., 48., 50., 55., 60.] {
-            let layout = &window
-                .shape_text(sample.into(), px(16.), &runs(&[sample.len()]), Some(px(width)), None)
-                .unwrap()[0]
-                .layout;
-            assert!(wrap_starts(layout).iter().all(|ix| starts.contains(ix)));
+            assert!(
+                wrap_starts(&shape1(&window, sample, Some(width), None).layout)
+                    .iter()
+                    .all(|ix| starts.contains(ix))
+            );
         }
     }
 

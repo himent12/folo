@@ -62,19 +62,13 @@ pub(crate) struct WindowState {
 
 impl std::ops::Deref for WindowState {
     type Target = WindowTransient;
-    fn deref(&self) -> &Self::Target {
-        &self.t
-    }
+    crate::impl_fns! { fn deref(&self) -> &Self::Target => &self.t; }
 }
 impl std::ops::DerefMut for WindowState {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.t
-    }
+    crate::impl_fns! { fn deref_mut(&mut self) -> &mut Self::Target => &mut self.t; }
 }
 impl WindowState {
-    pub(crate) fn is_fullscreen(&self) -> bool {
-        self.fullscreen.is_some()
-    }
+    crate::impl_fns! { pub(crate) fn is_fullscreen(&self) -> bool => self.fullscreen.is_some(); }
 }
 
 pub(crate) struct WindowInner {
@@ -102,23 +96,10 @@ fn get_placement(hwnd: HWND) -> WINDOWPLACEMENT {
 }
 
 impl WindowInner {
-    pub(crate) fn with_callback<C: ?Sized, R>(
-        &self,
-        slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>,
-        f: impl FnOnce(&mut Box<C>) -> R,
-    ) -> Option<R> {
-        with_slot(&self.state, |s| slot(&mut s.t.callbacks), f)
-    }
-
-    pub(crate) fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> {
-        self.with_callback(|c| &mut c.input, |f| f(input))
-    }
-
-    pub(crate) fn with_input_handler<R>(
-        &self,
-        f: impl FnOnce(&mut dyn PlatformInputHandler) -> R,
-    ) -> Option<R> {
-        with_slot(&self.state, |s| &mut s.t.input_handler, |h| f(h.as_mut()))
+    crate::impl_fns! {
+        pub(crate) fn with_callback[C: ?Sized, R](&self, slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>, f: impl FnOnce(&mut Box<C>) -> R) -> Option<R> => with_slot(&self.state, |s| slot(&mut s.t.callbacks), f);
+        pub(crate) fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> => self.with_callback(|c| &mut c.input, |f| f(input));
+        pub(crate) fn with_input_handler<R>(&self, f: impl FnOnce(&mut dyn PlatformInputHandler) -> R) -> Option<R> => with_slot(&self.state, |s| &mut s.t.input_handler, |h| f(h.as_mut()));
     }
 
     pub(crate) fn draw(&self, expose: bool, force_render: bool) -> bool {
@@ -286,22 +267,10 @@ impl ClickState {
         };
         Self { tracker: ClickTracker::default(), tol_w, tol_h, interval: Duration::from_millis(ms as u64) }
     }
-    pub(crate) fn count(&self) -> usize {
-        self.tracker.count
-    }
-    pub(crate) fn update(&mut self, btn: MouseButton, pos: Point<DevicePixels>) -> usize {
-        self.update_at(btn, pos, Instant::now())
-    }
-    fn update_at(&mut self, btn: MouseButton, pos: Point<DevicePixels>, now: Instant) -> usize {
-        self.tracker.press(
-            btn,
-            pos.x.0 as f32,
-            pos.y.0 as f32,
-            now,
-            self.interval,
-            self.tol_w as f32,
-            self.tol_h as f32,
-        )
+    crate::impl_fns! {
+        pub(crate) fn count(&self) -> usize => self.tracker.count;
+        pub(crate) fn update(&mut self, btn: MouseButton, pos: Point<DevicePixels>) -> usize => self.update_at(btn, pos, Instant::now());
+        fn update_at(&mut self, btn: MouseButton, pos: Point<DevicePixels>, now: Instant) -> usize => self.tracker.press(btn, pos.x.0 as f32, pos.y.0 as f32, now, self.interval, self.tol_w as f32, self.tol_h as f32);
     }
     pub(crate) fn system_update(&mut self, wparam: usize) {
         // SAFETY: plain system metric queries.
@@ -330,14 +299,10 @@ impl Drop for OwnedHwnd {
 pub struct WindowsWindow(pub(crate) Rc<WindowInner>);
 
 impl WindowsWindow {
-    /// The window handle (for tests and tools).
-    pub fn hwnd(&self) -> HWND {
-        self.0.hwnd
-    }
-
-    fn post_self(&self, f: impl FnOnce(Rc<WindowInner>) + 'static) {
-        let inner = self.0.clone();
-        super::post_call(self.0.shared.message_window(), Box::new(move || f(inner)));
+    crate::impl_fns! {
+        /// The window handle (for tests and tools).
+        pub fn hwnd(&self) -> HWND => self.0.hwnd;
+        fn post_self(&self, f: impl FnOnce(Rc<WindowInner>) + 'static) => { let inner = self.0.clone(); super::post_call(self.0.shared.message_window(), Box::new(move || f(inner))); };
     }
 
     pub(crate) fn new_with_offscreen(

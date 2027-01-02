@@ -47,8 +47,13 @@ pub fn glyph_params(font_id: FontId, glyph_id: GlyphId, size: f32, scale: f32, x
     }
 }
 
+/// Returns every shaped glyph across all runs of `line` in run order.
+pub fn all_glyphs(line: &LineLayout) -> Vec<&folo_ui::ShapedGlyph> {
+    line.runs.iter().flat_map(|r| r.glyphs.iter()).collect()
+}
+
 pub fn assert_covers(text: &str, line: &LineLayout) {
-    let indices: Vec<usize> = line.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.index)).collect();
+    let indices: Vec<usize> = all_glyphs(line).into_iter().map(|g| g.index).collect();
     assert!(
         !indices.is_empty() && indices[0] == 0 && indices.windows(2).all(|w| w[0] <= w[1]),
         "{text:?}: {indices:?}"

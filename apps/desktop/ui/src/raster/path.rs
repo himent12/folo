@@ -353,14 +353,10 @@ mod tests {
 
     const OPEN: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 
-    fn pt(x: f32, y: f32) -> Point<ScaledPixels> {
-        point(ScaledPixels(x), ScaledPixels(y))
-    }
-    fn tri(p: [(f32, f32); 3]) -> Vec<Point<ScaledPixels>> {
-        p.into_iter().map(|(x, y)| pt(x, y)).collect()
-    }
-    fn rect_tris(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point<ScaledPixels>> {
-        [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y0), pt(x1, y1), pt(x0, y1)].to_vec()
+    crate::impl_fns! {
+        fn pt(x: f32, y: f32) -> Point<ScaledPixels> => point(ScaledPixels(x), ScaledPixels(y));
+        fn tri(p: [(f32, f32); 3]) -> Vec<Point<ScaledPixels>> => p.into_iter().map(|(x, y)| pt(x, y)).collect();
+        fn rect_tris(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point<ScaledPixels>> => [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y0), pt(x1, y1), pt(x0, y1)].to_vec();
     }
 
     #[test]
