@@ -95,18 +95,15 @@ class TestConvertDinov2Backbone(TempDirCase):
         np.testing.assert_allclose(y_folded, y_ref, atol=1e-5, rtol=1e-5)
 
     def test_pos_embed_bilinear_interpolation_strips_cls_and_preserves_affine_planes(self) -> None:
-        g = 6
-        ys, xs = np.arange(g, dtype=np.float32)[:, None], np.arange(g, dtype=np.float32)[None, :]
+        g = 6; ys, xs = np.arange(g, dtype=np.float32)[:, None], np.arange(g, dtype=np.float32)[None, :]
         plane = np.stack([ys + 0.0 * xs, 0.0 * ys + xs, 2.0 * ys - xs + 5.0], axis=-1).reshape(1, g * g, 3)
         with_cls = np.concatenate([np.full((1, 1, 3), 999.0, dtype=np.float32), plane], axis=1)
-        out_same = conv.resample_pos_embed(with_cls, g, g)
+        out_same, out_10 = conv.resample_pos_embed(with_cls, g, g), conv.resample_pos_embed(with_cls, 10, 10)
         self.assertEqual(out_same.shape, (1, g * g, 3))
         np.testing.assert_allclose(out_same, plane, atol=1e-6)
-        out_10 = conv.resample_pos_embed(with_cls, 10, 10)
         self.assertTrue(out_10.shape == (1, 100, 3) and np.all(np.isfinite(out_10)) and float(np.max(np.abs(out_10))) < 50.0)
         np.testing.assert_allclose(conv.resample_pos_embed(plane, 10, 10), out_10, atol=1e-6)
-        with self.assertRaises(ValueError):
-            conv.resample_pos_embed(np.zeros((1, 7, 3), dtype=np.float32), 4, 4)
+        with self.assertRaises(ValueError): conv.resample_pos_embed(np.zeros((1, 7, 3), dtype=np.float32), 4, 4)
 
     def _cli_convert(self, vit_backbone: str, src: Path, out: Path, *extra: str) -> tuple[dict[str, str], dict[str, np.ndarray]]:
         self.assertEqual(conv.main(["--vit-backbone", vit_backbone, "--checkpoint", str(src), *extra, "--output", str(out)]), 0)
@@ -142,18 +139,14 @@ class TestConvertDinov2Backbone(TempDirCase):
                 if fmt == "hf":
                     for sl, part in ((slice(None, 16), "query"), (slice(16, 32), "key"), (slice(32, None), "value")):
                         np.testing.assert_array_equal(converted["backbone.block0.qkv.weight"][sl], raw[f"encoder.layer.0.attention.attention.{part}.weight"])
-
         src_path, out_path = self.root / "synthetic_dinov2_s.safetensors", self.root / "dinov2_s.folo"
         conv.write_folo_safetensors(src_path, {"source": "synthetic"}, _make_state("hf", dim=384, depth=12, patch_size=14, grid=4, fast_fill=True))
-        meta, loaded = self._cli_convert("dinov2_s", src_path, out_path)
-        self.assertTrue(out_path.is_file())
-        cfg = json.loads(meta["folo.config"])
+        meta, loaded = self._cli_convert("dinov2_s", src_path, out_path); cfg = json.loads(meta["folo.config"])
         self.assertEqual(
-            (meta["folo.format"], meta["folo.kind"], meta["folo.arch"], meta["folo.dtype"], meta["folo.source_license"], meta["folo.imagenet_norm_folded"],
-             cfg["family"], cfg["spec"], cfg["scale"], cfg["vit_backbone"], len(loaded),
-             loaded["backbone.patch_embed.weight"].shape, loaded["backbone.pos_embed"].shape,
+            (out_path.is_file(), meta["folo.format"], meta["folo.kind"], meta["folo.arch"], meta["folo.dtype"], meta["folo.source_license"], meta["folo.imagenet_norm_folded"],
+             cfg["family"], cfg["spec"], cfg["scale"], cfg["vit_backbone"], len(loaded), loaded["backbone.patch_embed.weight"].shape, loaded["backbone.pos_embed"].shape,
              json.loads(meta["folo.norm_mean"]), json.loads(meta["folo.norm_std"])),
-            ("1", "weights", "folo2-l", "F32", "Apache-2.0", "true", "folo2", 3, "l", "dinov2_s", 5 + 12 * 14,
+            (True, "1", "weights", "folo2-l", "F32", "Apache-2.0", "true", "folo2", 3, "l", "dinov2_s", 5 + 12 * 14,
              (384, 3, 16, 16), (1, 1600, 384), list(conv.IMAGENET_MEAN), list(conv.IMAGENET_STD)),
         )
 

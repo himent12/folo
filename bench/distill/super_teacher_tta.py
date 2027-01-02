@@ -23,14 +23,11 @@ def coco_label_map(id2label):
     """Accept dense or sparse heads, including explicit unused N/A channels."""
     mapping = {}
     for idx, label in id2label.items():
-        name = label.strip().casefold()
-        if name in {"n/a", "background", "__background__"}: continue
-        name = ALIASES.get(name, name)
-        if name not in COCO_NAMES or int(idx) in mapping:
+        if (name := label.strip().casefold()) in {"n/a", "background", "__background__"}: continue
+        if (name := ALIASES.get(name, name)) not in COCO_NAMES or int(idx) in mapping:
             raise ValueError(f"unrecognized or duplicate detector label {idx}: {label}")
         mapping[int(idx)] = COCO_NAMES.index(name)
-    if sorted(mapping.values()) != list(range(80)):
-        raise ValueError("expected exactly one detector label for every COCO-80 class")
+    if sorted(mapping.values()) != list(range(80)): raise ValueError("expected exactly one detector label for every COCO-80 class")
     return mapping
 
 
@@ -47,8 +44,7 @@ def _device(device, dtype):
     if dtype == "bf16":
         # The capability query uses the current device, including on multi-GPU hosts.
         with torch.cuda.device(device) if device != "cuda" else nullcontext():
-            if not torch.cuda.is_bf16_supported():
-                raise ValueError(f"--dtype bf16 is unsupported on {device}, try --dtype fp16")
+            if not torch.cuda.is_bf16_supported(): raise ValueError(f"--dtype bf16 is unsupported on {device}, try --dtype fp16")
     return device
 
 
@@ -59,36 +55,28 @@ def load_predictor(repo, revision, device, dtype="fp32"):
     info = model_info(repo, revision=revision)
     if not info.sha or not info.card_data or info.card_data.get("license") != "apache-2.0":
         raise ValueError(f"expected an Apache-2.0 model card with a resolved revision for {repo}")
-
     import torch
     from transformers import AutoImageProcessor, AutoModelForObjectDetection
-    amp = {"fp16": torch.float16, "bf16": torch.bfloat16}[dtype] if dtype != "fp32" else None
-    options = dict(revision=info.sha, trust_remote_code=False)
+    amp, options = ({"fp16": torch.float16, "bf16": torch.bfloat16}[dtype] if dtype != "fp32" else None), dict(revision=info.sha, trust_remote_code=False)
     processor = AutoImageProcessor.from_pretrained(repo, **options)
     model = AutoModelForObjectDetection.from_pretrained(repo, use_safetensors=True, **options)
-    labels = coco_label_map(model.config.id2label)
-    model.to(device).eval()
+    labels = coco_label_map(model.config.id2label); model.to(device).eval()
 
     @torch.inference_mode()
     def predict(images, side, threshold):
         single = not isinstance(images, list)
         if single: images = [images]
         inputs = processor(images=images, size={"height": side, "width": side}, return_tensors="pt")
-        if tuple(inputs["pixel_values"].shape[-2:]) != (side, side):
-            raise ValueError(f"processor did not produce requested {side}x{side} input")
+        if tuple(inputs["pixel_values"].shape[-2:]) != (side, side): raise ValueError(f"processor did not produce requested {side}x{side} input")
         inputs = inputs.to(device)
-        with torch.autocast(device_type="cuda", dtype=amp) if amp else nullcontext():
-            outputs = model(**inputs)
+        with torch.autocast(device_type="cuda", dtype=amp) if amp else nullcontext(): outputs = model(**inputs)
         # Transfer two whole tensors per view. Check before thresholding can hide NaNs.
         outputs.logits, outputs.pred_boxes = outputs.logits.float().cpu(), outputs.pred_boxes.float().cpu()
         if not torch.isfinite(outputs.logits).all(): raise ValueError("non-finite detector logits")
         if not torch.isfinite(outputs.pred_boxes).all(): raise ValueError("non-finite detector pred_boxes")
         results = processor.post_process_object_detection(outputs, threshold=threshold, target_sizes=[(im.height, im.width) for im in images])
         detections = [zip(r["boxes"].tolist(), r["scores"].tolist(), r["labels"].tolist(), strict=True) for r in results]
-        if single:
-            result, = detections
-            return result
-        return detections
+        return detections[0] if single else detections
 
     return predict, labels, info.sha
 
@@ -97,8 +85,7 @@ def view_boxes(detections, labels, width, height, flipped):
     """Postprocessing has already scaled xyxy to original pixels. Edges are continuous."""
     for coords, score, label in detections:
         score = to_finite_float(score, "score")
-        if not 0 <= score <= 1 or not is_strict_int(label) or label not in labels:
-            raise ValueError(f"invalid detection score or label: {score}, {label}")
+        if not 0 <= score <= 1 or not is_strict_int(label) or label not in labels: raise ValueError(f"invalid detection score or label: {score}, {label}")
         x1, y1, x2, y2 = (to_finite_float(v, "coordinate") for v in coords)
         if flipped: x1, x2 = width - x2, width - x1
         x1, x2, y1, y2 = max(0., x1), min(width, x2), max(0., y1), min(height, y2)
@@ -116,16 +103,13 @@ def predict_batch(batch, predict, labels, sizes, flip, threshold, iou):
     """Run one forward per view, keeping each image's WBF votes independent."""
     from PIL import ImageOps
     for image, im in batch:
-        if image.size != (im["width"], im["height"]):
-            raise ValueError(f"image dimensions disagree with annotations: {im['file_name']}")
+        if image.size != (im["width"], im["height"]): raise ValueError(f"image dimensions disagree with annotations: {im['file_name']}")
     images = [image for image, _ in batch]
-    variants = [images, [ImageOps.mirror(image) for image in images]] if flip else [images]
-    votes = [[] for _ in batch]
+    variants, votes = ([images, [ImageOps.mirror(image) for image in images]] if flip else [images]), [[] for _ in batch]
     for side in sizes:
         for flipped, batch_views in enumerate(variants):
             for (image, im), det, views in zip(batch, predict(batch_views, side, threshold), votes, strict=True):
-                views.append([{"event": "prediction", "file": im["file_name"],
-                               "image": {"width": image.width, "height": image.height},
+                views.append([{"event": "prediction", "file": im["file_name"], "image": {"width": image.width, "height": image.height},
                                "boxes": list(view_boxes(det, labels, *image.size, flipped))}])
     # Fuse views within a model first so they never count as multiple independent teachers.
     return [dict(fuse_jsonl_records(views, iou_thr=iou, skip_box_thr=threshold, conf_type="box_and_model_avg")[0][0], image_id=im["id"])
@@ -134,19 +118,16 @@ def predict_batch(batch, predict, labels, sizes, flip, threshold, iou):
 
 def _decode(rows):
     from PIL import Image
-    batch = []
+    out = []
     for path, meta in rows:
-        with Image.open(path) as src:
-            batch.append((src.convert("RGB"), json.loads(meta)))
-    return batch
+        with Image.open(path) as src: out.append((src.convert("RGB"), json.loads(meta)))
+    return out
 
 
 def decoded_batches(rows, batch_size, workers):
     """Keep at most one upcoming batch per worker, consuming futures in submission order."""
     batches = iter(lambda: list(islice(rows, batch_size)), [])
-    if not workers:
-        yield from map(_decode, batches)
-        return
+    if not workers: yield from map(_decode, batches); return
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = deque(pool.submit(_decode, b) for b in islice(batches, workers))
         while pending:
@@ -242,20 +223,16 @@ def _restore_checkpoint(db, part, args, guard, summary):
 
 def _create_checkpoint(db, part, args, revision):
     db.execute("ATTACH DATABASE ? AS progress", (str(part.resolve()),))
-    db.execute("BEGIN")
-    db.execute("CREATE TABLE progress.run (settings TEXT, revision TEXT)")
+    db.execute("BEGIN"); db.execute("CREATE TABLE progress.run (settings TEXT, revision TEXT)")
     db.execute("INSERT INTO progress.run VALUES (?, ?)", (_settings(args), revision))
-    db.execute("CREATE TABLE progress.predictions (id INTEGER PRIMARY KEY, record TEXT NOT NULL)")
-    db.commit()
+    db.execute("CREATE TABLE progress.predictions (id INTEGER PRIMARY KEY, record TEXT NOT NULL)"); db.commit()
 
 
 def _prediction_batches(db, args, summary, total):
-    start = summary["images"]
-    if start == total: return
+    if (start := summary["images"]) == total: return
     predictor, labels, summary["revision"] = load_predictor(args.model, summary["revision"] or args.revision, args.device, args.dtype)
-    rows = db.execute("SELECT path, meta FROM images WHERE done=0 ORDER BY seq")
-    began, batches = time.monotonic(), decoded_batches(rows, args.batch_size, args.workers)
-    with closing(rows), closing(batches):
+    rows, began = db.execute("SELECT path, meta FROM images WHERE done=0 ORDER BY seq"), time.monotonic()
+    with closing(rows), closing(decoded_batches(rows, args.batch_size, args.workers)) as batches:
         for batch in batches:
             records = predict_batch(batch, predictor, labels, args.sizes, args.hflip, args.threshold, args.iou)
             for rec in records:
@@ -270,13 +247,10 @@ def _publish(db, args, guard, part, summary):
     total, = db.execute("SELECT count(*) FROM images").fetchone()
     summary["revision"] = None
     if not args.resume:
-        with closing(_prediction_batches(db, args, summary, total)) as batches:
-            write_jsonl_atomic(args.output, chain.from_iterable(batches))
+        with closing(_prediction_batches(db, args, summary, total)) as batches: write_jsonl_atomic(args.output, chain.from_iterable(batches))
         return
-
     _restore_output(db, args, guard, summary)
-    checkpoint = part.exists()
-    if checkpoint: _restore_checkpoint(db, part, args, guard, summary)
+    if checkpoint := part.exists(): _restore_checkpoint(db, part, args, guard, summary)
     summary["images"], = db.execute("SELECT count(*) FROM images WHERE done=1").fetchone()
     with closing(_prediction_batches(db, args, summary, total)) as batches:
         for number, records in enumerate(batches, 1):
@@ -285,11 +259,8 @@ def _publish(db, args, guard, part, summary):
             db.executemany("INSERT INTO progress.predictions VALUES (?, ?)",
                            ((r["image_id"], json.dumps(r, separators=(",", ":"), allow_nan=False)) for r in records))
             if number % args.checkpoint_every == 0 or summary["images"] == total: db.commit()
-
-    query = ("SELECT coalesce(prior, record) FROM images LEFT JOIN progress.predictions USING (id) ORDER BY seq"
-             if checkpoint else "SELECT prior FROM images ORDER BY seq")
-    with closing(db.execute(query)) as rows:
-        write_jsonl_atomic(args.output, (json.loads(line) for line, in rows))
+    query = "SELECT coalesce(prior, record) FROM images LEFT JOIN progress.predictions USING (id) ORDER BY seq" if checkpoint else "SELECT prior FROM images ORDER BY seq"
+    with closing(db.execute(query)) as rows: write_jsonl_atomic(args.output, (json.loads(line) for line, in rows))
 
 
 def run(args):

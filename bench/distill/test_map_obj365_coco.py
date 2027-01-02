@@ -11,10 +11,8 @@ import map_obj365_coco as mapper
 import teacher_data as data
 from pseudo_fixtures import TeacherCase, _pred_rec, _write_json, _write_jsonl, jbox
 
-try:
-    from PIL import Image, ImageFile, ImageOps
-except ImportError:
-    Image = ImageFile = ImageOps = None
+try: from PIL import Image, ImageFile, ImageOps
+except ImportError: Image = ImageFile = ImageOps = None
 
 
 class TestMapping(TeacherCase):
@@ -154,41 +152,23 @@ class TestMapping(TeacherCase):
         self.assertEqual(data.rgb_keys(fx.non_jpeg_exif), (mpd._rgb_key(stored_untagged),))
         self.assertNotIn(mpd._rgb_key(fx.val_upright_png), data.rgb_keys(fx.non_jpeg_exif))
 
-        images = [
-            dict(self.im, id=42, file_name="patch1/obj42.jpg", width=16, height=10),
-            dict(self.im, id=43, file_name="patch1/one_px_diff.png", width=16, height=10),
-            dict(self.im, id=44, file_name="patch1/non_jpeg_exif.png", width=10, height=16),
-            dict(self.im, id=45, file_name="patch1/reencoded.png", width=16, height=10),
-            dict(self.im, id=46, file_name="patch1/retag_exif6.jpg", width=16, height=10),
-            dict(self.im, id=47, file_name="patch1/stripped_exif.jpg", width=10, height=16),
-            dict(self.im, id=48, file_name="patch1/upright_from_exif.png", width=16, height=10),
-            dict(self.im, id=49, file_name="patch1/exif_to_upright.jpg", width=10, height=16),
-        ]
+        images = [dict(self.im, id=42 + i, file_name=f"patch1/{fn}", width=w, height=h) for i, (fn, w, h) in enumerate((
+            ("obj42.jpg", 16, 10), ("one_px_diff.png", 16, 10), ("non_jpeg_exif.png", 10, 16), ("reencoded.png", 16, 10),
+            ("retag_exif6.jpg", 16, 10), ("stripped_exif.jpg", 10, 16), ("upright_from_exif.png", 16, 10), ("exif_to_upright.jpg", 10, 16),
+        ))]
         _write_json(self.ann, {"images": images, "categories": [{"id": 38, "name": "Moniter/TV"}],
                                "annotations": [{"image_id": im["id"], "category_id": 38, "bbox": [1, 2, 5, 4]} for im in images]})
-
         sha_result = self.invoke(mapper, "--dedup", "sha256", "--val-root", fx.val_root, "--dev-root", fx.dev_root)
-        self.assertEqual([im["id"] for im in sha_result["images"]], [42, 43, 44, 45, 46, 47, 48, 49])
-
+        self.assertEqual([im["id"] for im in sha_result["images"]], list(range(42, 50)))
         self.out.write_text("prior", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "holdout leakage"): self.invoke(mapper, *fx.rgb_flags)
         self.assertEqual(self.out.read_text(encoding="utf-8"), "prior")
-
-        clean_preds = _write_jsonl(self.root / "clean.jsonl", [
-            _pred_rec("patch1/obj42.jpg", [jbox(0, 1, 1, 5, 5, 0.8)], width=16, height=10),
-            _pred_rec("patch1/one_px_diff.png", [jbox(0, 1, 1, 5, 5, 0.8)], width=16, height=10),
-            _pred_rec("patch1/non_jpeg_exif.png", [jbox(0, 1, 1, 5, 5, 0.8)], width=10, height=16),
-        ])
+        clean_preds = _write_jsonl(self.root / "clean.jsonl", [_pred_rec(im["file_name"], [jbox(0, 1, 1, 5, 5, 0.8)], width=im["width"], height=im["height"]) for im in images[:3]])
         rgb_result = self.invoke(mapper, *fx.rgb_flags, "--exclude-holdouts", "--predictions", clean_preds)
         self.assertEqual(([im["id"] for im in rgb_result["images"]], self.summary["excluded"]), ([42, 43, 44], 5))
-
         prior_text = self.out.read_text(encoding="utf-8")
-        stale_preds = _write_jsonl(self.root / "stale.jsonl", [
-            _pred_rec("patch1/obj42.jpg", [], width=16, height=10), _pred_rec("patch1/one_px_diff.png", [], width=16, height=10),
-            _pred_rec("patch1/non_jpeg_exif.png", [], width=10, height=16), _pred_rec("patch1/retag_exif6.jpg", [], width=16, height=10),
-        ])
-        with self.assertRaisesRegex(ValueError, "unknown or excluded prediction"):
-            self.invoke(mapper, *fx.rgb_flags, "--exclude-holdouts", "--predictions", stale_preds)
+        stale_preds = _write_jsonl(self.root / "stale.jsonl", [_pred_rec(im["file_name"], [], width=im["width"], height=im["height"]) for im in (*images[:3], images[4])])
+        with self.assertRaisesRegex(ValueError, "unknown or excluded prediction"): self.invoke(mapper, *fx.rgb_flags, "--exclude-holdouts", "--predictions", stale_preds)
         self.assertEqual(self.out.read_text(encoding="utf-8"), prior_text)
 
         for pat, extra in (("both", ("--dedup", "rgb", "--val-root", fx.val_root)), ("require --dedup", ("--val-root", fx.val_root, "--dev-root", fx.dev_root))):

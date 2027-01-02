@@ -6,10 +6,8 @@ import contextlib, gzip, io, json, sys, unittest
 from pathlib import Path
 from unittest import mock
 
-try:
-    import numpy as np
-except ImportError as e:
-    raise unittest.SkipTest("numpy is needed") from e
+try: import numpy as np
+except ImportError as e: raise unittest.SkipTest("numpy is needed") from e
 
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
@@ -241,8 +239,7 @@ class Program(TempDirCase):
         with gzip.open(folder / "predictions.json.gz", "wt", encoding="utf-8") as f: json.dump(found, f)
 
     def run_main(self, *args: str) -> str:
-        with contextlib.redirect_stdout(io.StringIO()) as said:
-            self.assertEqual(box_fit.main(["--data", str(self.data), "--results", str(self.out), *args]), 0)
+        with contextlib.redirect_stdout(io.StringIO()) as said: self.assertEqual(box_fit.main(["--data", str(self.data), "--results", str(self.out), *args]), 0)
         return said.getvalue()
 
     def refused(self, *args: str) -> str:

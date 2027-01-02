@@ -23,68 +23,46 @@ from folo.errors import (
 
 class _FakeArray:
     """Minimal duck-typed object implementing ``__array_interface__`` without importing NumPy."""
-
     def __init__(self, buf: bytearray, shape: tuple[int, ...], typestr: str = "|u1", strides=None, offset: int = 0) -> None:
         self._buf, self._arr = buf, (ctypes.c_uint8 * len(buf)).from_buffer(buf)
-        self.__array_interface__ = {
-            "version": 3, "shape": shape, "typestr": typestr,
-            "data": (ctypes.addressof(self._arr), False), "strides": strides, "offset": offset,
-        }
-
+        self.__array_interface__ = {"version": 3, "shape": shape, "typestr": typestr, "data": (ctypes.addressof(self._arr), False), "strides": strides, "offset": offset}
 
 class _FakePilImage:
     """Minimal duck-typed PIL.Image.Image exposing ``__array_interface__`` like real Pillow."""
-
-    def __init__(self, width: int, height: int, mode: str, raw: bytes) -> None:
-        self.size, self.mode, self._raw = (width, height), mode, raw
-
+    def __init__(self, width: int, height: int, mode: str, raw: bytes) -> None: self.size, self.mode, self._raw = (width, height), mode, raw
     @property
     def __array_interface__(self) -> dict[str, object]:
-        shape: tuple[int, ...] = (self.size[1], self.size[0]) if self.mode == "L" else (self.size[1], self.size[0], 4)
-        return {"version": 3, "shape": shape, "typestr": "|u1", "data": self._raw}
-
+        return {"version": 3, "shape": (self.size[1], self.size[0]) if self.mode == "L" else (self.size[1], self.size[0], 4), "typestr": "|u1", "data": self._raw}
     def tobytes(self) -> bytes: return self._raw
-
     def convert(self, target: str) -> _FakePilImage:
-        if target == "RGB" and self.mode == "L":
-            return _FakePilImage(*self.size, "RGB", bytes(v for p in self._raw for v in (p, p, p)))
+        if target == "RGB" and self.mode == "L": return _FakePilImage(*self.size, "RGB", bytes(v for p in self._raw for v in (p, p, p)))
         if target == "RGB" and self.mode == "CMYK":
-            out = bytes(255 - min(255, self._raw[i + j] + self._raw[i + 3]) for i in range(0, len(self._raw), 4) for j in range(3))
-            return _FakePilImage(*self.size, "RGB", out)
+            return _FakePilImage(*self.size, "RGB", bytes(255 - min(255, self._raw[i + j] + self._raw[i + 3]) for i in range(0, len(self._raw), 4) for j in range(3)))
         raise ValueError(f"unsupported fake conversion {self.mode} -> {target}")
-
 
 def _pillow(version: object) -> object:
     """Makes the SDK see this version of Pillow, installed or not."""
     return mock.patch.dict(sys.modules, {"PIL": types.SimpleNamespace(__version__=version)})
-
 
 def _batch_pixels(sources: object) -> list[bytes]:
     """The RGB pixels that ``predict_batch`` hands to the native library once it has read every source."""
     detector = object.__new__(folo.Detector)
     _NativeHandle.__init__(detector, None, "Detector", lambda handle: None)  # type: ignore[arg-type]
     detector._handle = ctypes.c_void_p(1)
-    run = lambda handle, items, opts: [i.to_tight_rgb_bytes()[0] for i in items]
-    with mock.patch.object(detector, "_run_batch_unlocked", run): return detector.predict_batch(sources)  # type: ignore[arg-type,return-value]
-
+    with mock.patch.object(detector, "_run_batch_unlocked", lambda handle, items, opts: [i.to_tight_rgb_bytes()[0] for i in items]):
+        return detector.predict_batch(sources)  # type: ignore[arg-type,return-value]
 
 def _memory(source: object, *, bgr: bool = False) -> MemoryImageSource:
-    norm = normalize_source(source, bgr=bgr)
-    assert isinstance(norm, MemoryImageSource)
-    return norm
-
+    norm = normalize_source(source, bgr=bgr); assert isinstance(norm, MemoryImageSource); return norm
 
 def _pixels(norm: MemoryImageSource) -> bytes: return ctypes.string_at(norm.ptr, norm.data_len)
 
-
 def _in_rgb(norm: MemoryImageSource) -> bytes:
     """The pixels that the native library reads through the view: red first, alpha kept, no padding."""
-    view = norm.to_c_view()
-    count, blue_first = view.channels & 0xFF, view.channels > 0xFF
+    view = norm.to_c_view(); count, blue_first = view.channels & 0xFF, view.channels > 0xFF
     raw, stride = ctypes.string_at(view.data, view.data_len), view.stride_bytes or view.width * count
     rows = b"".join(raw[y * stride : y * stride + view.width * count] for y in range(view.height))
-    order = (2, 1, 0, 3)[:count] if blue_first else range(count)
-    return bytes(rows[i + c] for i in range(0, len(rows), count) for c in order)
+    return bytes(rows[i + c] for i in range(0, len(rows), count) for c in ((2, 1, 0, 3)[:count] if blue_first else range(count)))
 
 
 class TestAbiAndDevices(unittest.TestCase):
@@ -426,25 +404,18 @@ class TestImageNormalization(unittest.TestCase):
         self.assertIsNone(borrow_pixels(Image.new("L", (4, 3)), 4, 3))
 
     def test_numpy_bgr_mask_fill_and_validation(self) -> None:
-        if (np := _helpers.optional_import("numpy")) is None:
-            self.skipTest("NumPy not installed")
+        if (np := _helpers.optional_import("numpy")) is None: self.skipTest("NumPy not installed")
         frame = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
         masked = np.ma.masked_array(frame, mask=frame % 4 == 0, fill_value=231)
         for source in (masked, masked[:, 1:]):
-            self.assertEqual(_in_rgb(_memory(source, bgr=True)), source.filled()[..., ::-1].tobytes())
-            self.assertEqual(_in_rgb(_memory(source)), source.filled().tobytes())
+            self.assertEqual((_in_rgb(_memory(source, bgr=True)), _in_rgb(_memory(source))), (source.filled()[..., ::-1].tobytes(), source.filled().tobytes()))
 
         class CustomArray(np.ndarray):
-            def tobytes(self) -> bytes:
-                return b"\xa5" * self.size
+            def tobytes(self) -> bytes: return b"\xa5" * self.size
 
         for source in (frame, np.zeros((2, 4, 4), dtype=np.uint8)[:, ::2]):
-            custom = source.view(CustomArray)
-            self.assertEqual(_in_rgb(_memory(custom, bgr=True)), custom.tobytes())
-
-        for invalid in (frame.astype(np.int8), frame[:0], frame[..., :2]):
-            with self.assertRaises(FoloInvalidImageError):
-                normalize_source(invalid, bgr=True)
+            custom = source.view(CustomArray); self.assertEqual(_in_rgb(_memory(custom, bgr=True)), custom.tobytes())
+        _helpers.assert_raises_all(self, FoloInvalidImageError, [lambda s=s: normalize_source(s, bgr=True) for s in (frame.astype(np.int8), frame[:0], frame[..., :2])])
 
     def test_bgra_buffers_with_and_without_padding(self) -> None:
         width, height, row = 17, 3, 68
@@ -487,99 +458,66 @@ class TestImageNormalization(unittest.TestCase):
 
     def test_file_raw_tuple_duck_array_and_duck_pil(self) -> None:
         src_path = normalize_source("photo.jpg")
-        self.assertIsInstance(src_path, FileImageSource)
-        self.assertEqual(src_path.path, "photo.jpg")
-        with self.assertRaises(FoloInvalidImageError):
-            normalize_source("photo.jpg", bgr=True)
-
+        self.assertIsInstance(src_path, FileImageSource); self.assertEqual(src_path.path, "photo.jpg")
+        with self.assertRaises(FoloInvalidImageError): normalize_source("photo.jpg", bgr=True)
         rgb = bytes(range(12))  # 2x2 RGB
-        for candidate in (
-            folo.ImageInput(rgb, 2, 2, 3), (rgb, 2, 2), (bytearray(rgb), 2, 2, 3),
-            (memoryview(bytearray(b"\xFF\xEE" + rgb))[2:], 2, 2, 3), (memoryview(b"\xFF\xEE" + rgb)[2:], 2, 2, 3),
-        ):
+        for candidate in (folo.ImageInput(rgb, 2, 2, 3), (rgb, 2, 2), (bytearray(rgb), 2, 2, 3),
+                          (memoryview(bytearray(b"\xFF\xEE" + rgb))[2:], 2, 2, 3), (memoryview(b"\xFF\xEE" + rgb)[2:], 2, 2, 3)):
             norm = _memory(candidate)
             self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes, _pixels(norm)), (2, 2, 3, 0, rgb))
-
         bgr3, bgr4 = bytes([10, 20, 30, 40, 50, 60]), bytes([1, 2, 3, 255, 4, 5, 6, 128])
         rgb3, rgba4 = bytes([30, 20, 10, 60, 50, 40]), bytes([3, 2, 1, 255, 6, 5, 4, 128])
-        self.assertEqual(_in_rgb(_memory(folo.ImageInput(bgr3, 2, 1, 3, bgr=True))), rgb3)
-        self.assertEqual(_in_rgb(_memory((bgr4, 2, 1, 4), bgr=True)), rgba4)
         padded_bgra = bytearray(bgr4[:4] + b"\xaa\xbb" + bgr4[4:])
-        self.assertEqual(_in_rgb(_memory(folo.ImageInput(padded_bgra, 1, 2, 4, stride_bytes=6, bgr=True))), rgba4)
-        self.assertEqual(padded_bgra, bgr4[:4] + b"\xaa\xbb" + bgr4[4:])
-
         fake_arr = _FakeArray(bytearray(rgb), (2, 2, 3), "|u1")
-        self.assertEqual(_memory(fake_arr).ptr, fake_arr.__array_interface__["data"][0])
-        self.assertEqual(_pixels(_memory(_FakeArray(bytearray(b"\xAA\xBB\xCC" + rgb), (2, 2, 3), offset=3))), rgb)
-        self.assertEqual(_in_rgb(_memory(_FakeArray(bytearray(bgr3), (1, 2, 3)), bgr=True)), rgb3)
-
-        stepped_mv = memoryview(bytearray([10, 0, 20, 0, 30, 0]))[::2]
-        self.assertEqual(_in_rgb(_memory(folo.ImageInput(stepped_mv, 1, 1, 3, bgr=True))), bytes([30, 20, 10]))
-
+        self.assertEqual((_in_rgb(_memory(folo.ImageInput(bgr3, 2, 1, 3, bgr=True))), _in_rgb(_memory((bgr4, 2, 1, 4), bgr=True)),
+                          _in_rgb(_memory(folo.ImageInput(padded_bgra, 1, 2, 4, stride_bytes=6, bgr=True))), padded_bgra,
+                          _memory(fake_arr).ptr, _pixels(_memory(_FakeArray(bytearray(b"\xAA\xBB\xCC" + rgb), (2, 2, 3), offset=3))),
+                          _in_rgb(_memory(_FakeArray(bytearray(bgr3), (1, 2, 3)), bgr=True)),
+                          _in_rgb(_memory(folo.ImageInput(memoryview(bytearray([10, 0, 20, 0, 30, 0]))[::2], 1, 1, 3, bgr=True)))),
+                         (rgb3, rgba4, rgba4, bgr4[:4] + b"\xaa\xbb" + bgr4[4:], fake_arr.__array_interface__["data"][0], rgb, rgb3, bytes([30, 20, 10])))
         # Non-contiguous 3-D and 2-D padded strided memoryviews
         rows4 = bytearray(b for r in range(4) for c in range(2) for b in (r * 10 + c, r * 10 + c + 1, r * 10 + c + 2))
-        mv_3d = memoryview(rows4).cast("B", shape=(4, 2, 3))[::2]
-        self.assertFalse(mv_3d.c_contiguous)
-        expected_rgb = bytes(rows4[0:6] + rows4[12:18])
-        expected_bgr = bytearray(expected_rgb)
+        mv_3d = memoryview(rows4).cast("B", shape=(4, 2, 3))[::2]; self.assertFalse(mv_3d.c_contiguous)
+        expected_rgb = bytes(rows4[0:6] + rows4[12:18]); expected_bgr = bytearray(expected_rgb)
         expected_bgr[0::3], expected_bgr[2::3] = expected_rgb[2::3], expected_rgb[0::3]
         for bgr_flag, want in ((False, expected_rgb), (True, bytes(expected_bgr))):
             norm = _memory(folo.ImageInput(mv_3d, 2, 2, 3, stride_bytes=12, bgr=bgr_flag))
             self.assertEqual((norm.stride_bytes, _in_rgb(norm)), (0, want))
-
         mv_2d_pad = memoryview(_helpers.pad_rows(bytes(rows4), 6, 4, 8, fill=bytes([0xAA, 0xBB]))).cast("B", shape=(4, 8))[::2]
         self.assertFalse(mv_2d_pad.c_contiguous)
         for declared_stride in (8, 16):
-            n_rgb = _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride))
-            self.assertEqual((n_rgb.stride_bytes, n_rgb.to_tight_rgb_bytes()), (8, (expected_rgb, 2, 2)))
-            n_bgr = _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride, bgr=True))
-            self.assertEqual((n_bgr.stride_bytes, _in_rgb(n_bgr), n_bgr.to_tight_rgb_bytes()[0]), (8, bytes(expected_bgr), bytes(expected_bgr)))
-        with self.assertRaises(FoloInvalidImageError):
-            _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=0))
-
+            n_rgb, n_bgr = _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride)), _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride, bgr=True))
+            self.assertEqual((n_rgb.stride_bytes, n_rgb.to_tight_rgb_bytes(), n_bgr.stride_bytes, _in_rgb(n_bgr), n_bgr.to_tight_rgb_bytes()[0]),
+                             (8, (expected_rgb, 2, 2), 8, bytes(expected_bgr), bytes(expected_bgr)))
+        with self.assertRaises(FoloInvalidImageError): _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=0))
         # Row-strided duck array (zero-copy) & trailing bytes trim & duck PIL images
         strided_arr = _FakeArray(_helpers.pad_rows(rgb, 6, 2, 10), (2, 2, 3), strides=(10, 3, 1))
-        norm_strided = _memory(strided_arr)
-        self.assertEqual((norm_strided.ptr, norm_strided.stride_bytes, norm_strided.to_tight_rgb_bytes()),
-                         (strided_arr.__array_interface__["data"][0], 10, (rgb, 2, 2)))
-        strided_bgr = _memory(strided_arr, bgr=True)
-        self.assertEqual((strided_bgr.ptr, strided_bgr.stride_bytes, _in_rgb(strided_bgr)),
-                         (norm_strided.ptr, 10, bytes([2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9])))
-        self.assertEqual(_memory(folo.ImageInput(rgb + b"\x99\x88\x77\x66", 2, 2, 3, stride_bytes=6)).to_tight_rgb_bytes(), (rgb, 2, 2))
-        self.assertEqual(_pixels(_memory(_FakePilImage(2, 1, "L", bytes([10, 200])))), bytes([10, 10, 10, 200, 200, 200]))
-        norm_cmyk = _memory(_FakePilImage(1, 1, "CMYK", bytes([0, 255, 255, 0])))
-        self.assertEqual((norm_cmyk.channels, _pixels(norm_cmyk)), (3, bytes([255, 0, 0])))
+        norm_strided, strided_bgr, norm_cmyk = _memory(strided_arr), _memory(strided_arr, bgr=True), _memory(_FakePilImage(1, 1, "CMYK", bytes([0, 255, 255, 0])))
+        self.assertEqual((norm_strided.ptr, norm_strided.stride_bytes, norm_strided.to_tight_rgb_bytes(), strided_bgr.ptr, strided_bgr.stride_bytes, _in_rgb(strided_bgr),
+                          _memory(folo.ImageInput(rgb + b"\x99\x88\x77\x66", 2, 2, 3, stride_bytes=6)).to_tight_rgb_bytes(),
+                          _pixels(_memory(_FakePilImage(2, 1, "L", bytes([10, 200])))), norm_cmyk.channels, _pixels(norm_cmyk)),
+                         (strided_arr.__array_interface__["data"][0], 10, (rgb, 2, 2), norm_strided.ptr, 10, bytes([2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9]),
+                          (rgb, 2, 2), bytes([10, 10, 10, 200, 200, 200]), 3, bytes([255, 0, 0])))
 
     def test_writable_buffer_stays_borrowed_until_source_is_released(self) -> None:
         for offset in (0, 2):
-            data = bytearray(offset + 6)
-            norm = _memory((memoryview(data)[offset:] if offset else data, 2, 1))
-            data[offset] = 42
+            data = bytearray(offset + 6); norm = _memory((memoryview(data)[offset:] if offset else data, 2, 1)); data[offset] = 42
             self.assertEqual(_pixels(norm)[0], 42)
-            with self.assertRaises(BufferError):
-                data.append(1)
-            del norm
-            data.append(1)
+            with self.assertRaises(BufferError): data.append(1)
+            del norm; data.append(1)
 
     def test_short_strided_buffer_diagnostics(self) -> None:
-        for bgr, expected in (
-            (False, "strided image buffer too short: expected >= 14 bytes, got 12"),
-            (True, "image buffer length (12) is smaller than required (14 bytes)"),
-        ):
+        for bgr, expected in ((False, "strided image buffer too short: expected >= 14 bytes, got 12"),
+                              (True, "image buffer length (12) is smaller than required (14 bytes)")):
             with self.subTest(bgr=bgr), self.assertRaises(FoloInvalidImageError) as ctx:
                 normalize_source(folo.ImageInput(bytes(12), 2, 2, stride_bytes=8, bgr=bgr))
             self.assertEqual(ctx.exception.message, expected)
 
     def test_invalid_image_inputs_rejected(self) -> None:
-        for bad in (
-            b"123456", (b"123", 0, 2, 3), (b"123", 1.9, 1, 3), (b"123", "1", 1, 3),
-            (b"123", True, 1, 3), (b"123", 2**32, 1, 3), (b"123456", 2, 1, 2),
-            (b"12345", 2, 1, 3), folo.ImageInput(b"1234", 1, 1, 3, bgr=True),
-            (b"123456", 2, 1, 3, 4), _FakeArray(bytearray(8), (2, 2, 2)),
-            _FakeArray(bytearray(12), (2, 2, 3), "<f4"), _FakeArray(bytearray(4), (2, 2)), 12345,
-        ):
-            with self.assertRaises(FoloInvalidImageError, msg=f"expected FoloInvalidImageError for {bad!r}"):
-                normalize_source(bad)
+        for bad in (b"123456", (b"123", 0, 2, 3), (b"123", 1.9, 1, 3), (b"123", "1", 1, 3), (b"123", True, 1, 3), (b"123", 2**32, 1, 3),
+                    (b"123456", 2, 1, 2), (b"12345", 2, 1, 3), folo.ImageInput(b"1234", 1, 1, 3, bgr=True), (b"123456", 2, 1, 3, 4),
+                    _FakeArray(bytearray(8), (2, 2, 2)), _FakeArray(bytearray(12), (2, 2, 3), "<f4"), _FakeArray(bytearray(4), (2, 2)), 12345):
+            with self.assertRaises(FoloInvalidImageError, msg=f"expected FoloInvalidImageError for {bad!r}"): normalize_source(bad)
 
 
 class TestTrackerAndLoadErrors(unittest.TestCase):

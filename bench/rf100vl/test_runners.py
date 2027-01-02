@@ -336,53 +336,43 @@ class Shipped(RunnerCase):
     def test_every_option_is_one_that_folo_has(self) -> None:
         folo = runners.Folo("folo")
         for name, variant in variant_file.load_variants().items():
-            with self.subTest(name):
-                self.assertEqual(folo.check(variant), [])
+            with self.subTest(name): self.assertEqual(folo.check(variant), [])
 
     def test_the_stand_in_takes_the_recipes_of_folo(self) -> None:
         # CI compares this list of the Python package with the real program.
         tree = ast.parse((_HERE.parents[1] / "python" / "folo" / "_training.py").read_text(encoding="utf-8"))
         known = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_CHOICES")
-        for option in ("recipe", "optimizer"):
-            self.assertEqual(sorted(fake_folo.OPTIONS["train"][f"--{option}"]), sorted(known[option]), option)
+        for option in ("recipe", "optimizer"): self.assertEqual(sorted(fake_folo.OPTIONS["train"][f"--{option}"]), sorted(known[option]), option)
 
     def test_every_set_key_is_a_training_key(self) -> None:
         keys = set(re.findall(r"^    pub (\w+):", (_HERE.parents[1] / "crates/folo-vision/src/train/config/mod.rs").read_text(encoding="utf-8"), re.M))
         for name, variant in variant_file.load_variants().items():
             for flag, value in zip(variant.train, variant.train[1:]):
-                if flag == "--set":
-                    self.assertIn(value.partition("=")[0], keys, name)
+                if flag == "--set": self.assertIn(value.partition("=")[0], keys, name)
 
     def test_an_older_build_is_found_before_training(self) -> None:
-        for name in ("vit", "convnext"):
-            (self.root / f"folo2-s-{name}.folo").write_text(name, encoding="utf-8")
+        for name in ("vit", "convnext"): (self.root / f"folo2-s-{name}.folo").write_text(name, encoding="utf-8")
         for name, why in (("s-convnext", "takes standard, frontier, vit, not convnext"), ("s-vit", "--set v2_sta_rich` needs a newer build"), ("s-vit-rich", "--set v2_sta_rich` needs a newer build"), ("s-lora16", "--set lora_rank` needs a newer build")):
             with self.subTest(name), mock.patch.dict(fake_folo.OPTIONS["train"], {"--recipe": ("standard", "frontier", "vit")}):
-                with self.assertRaisesRegex(SystemExit, f"{name}: .*{why}"):
-                    self.run_main("--weights-dir", str(self.root), variants=f"s,{name}")
+                with self.assertRaisesRegex(SystemExit, f"{name}: .*{why}"): self.run_main("--weights-dir", str(self.root), variants=f"s,{name}")
                 self.assertEqual(self.calls("train"), [])
 
     def test_the_variants_differ_only_in_what_they_compare(self) -> None:
         table = variant_file.load_variants()
         for name, weights, *train in (
-            ("s-lora16", "folo-s", "--set", "lora_rank=16"),
-            ("s-frontier", "folo2-s-frontier.folo", "--recipe", "frontier"),
+            ("s-lora16", "folo-s", "--set", "lora_rank=16"), ("s-frontier", "folo2-s-frontier.folo", "--recipe", "frontier"),
             ("s-vit", "folo2-s-vit.folo", "--recipe", "vit", "--set", "v2_sta_rich=false"),
-            ("s-vit-rich", "folo2-s-vit.folo", "--recipe", "vit", "--set", "v2_sta_rich=true"),
-            ("s-convnext", "folo2-s-convnext.folo", "--recipe", "convnext"),
+            ("s-vit-rich", "folo2-s-vit.folo", "--recipe", "vit", "--set", "v2_sta_rich=true"), ("s-convnext", "folo2-s-convnext.folo", "--recipe", "convnext"),
         ):
-            with self.subTest(name):
-                self.assertEqual(table[name], replace(table["s"], name=name, about=table[name].about, weights=weights, train=("--amp", *train)))
+            with self.subTest(name): self.assertEqual(table[name], replace(table["s"], name=name, about=table[name].about, weights=weights, train=("--amp", *train)))
 
     def test_the_backbone_variants_train_with_their_recipe_and_weights(self) -> None:
         table, names = variant_file.load_variants(), ("s-frontier", "s-vit", "s-vit-rich", "s-convnext")
-        for name in names:
-            (self.root / table[name].weights).write_text(table[name].weights, encoding="utf-8")
+        for name in names: (self.root / table[name].weights).write_text(table[name].weights, encoding="utf-8")
         self.assertEqual(self.run_main("--weights-dir", str(self.root), variants=",".join(names))[0], 0)
         # Not with fake_folo.parse, which keeps only the first --set.
         got = [(Path(c[c.index("--weights") + 1]).name, tuple(c[c.index("--seed") + 2:c.index("--project")])) for c in self.calls("train")]
-        self.assertEqual(got, [(table[name].weights, table[name].train) for name in names])
-        self.assertEqual([self.result(name)["metrics"]["ap"] for name in names], [1.0] * 4)
+        self.assertEqual((got, [self.result(name)["metrics"]["ap"] for name in names]), ([(table[name].weights, table[name].train) for name in names], [1.0] * 4))
 
 
 class Parts(unittest.TestCase):
@@ -393,8 +383,7 @@ class Parts(unittest.TestCase):
         loads = [sum(map(runners.cost, p)) for p in parts]
         self.assertLess(max(loads) / min(loads), 1.05)
         for bad in ("4/4", "-1/4", "x", "1/0"):
-            with self.subTest(bad), self.assertRaises(SystemExit):
-                runners.shard(everything, *runners.parse_shard(bad))
+            with self.subTest(bad), self.assertRaises(SystemExit): runners.shard(everything, *runners.parse_shard(bad))
 
 
 class Processes(TempDirCase):

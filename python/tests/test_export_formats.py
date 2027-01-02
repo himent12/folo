@@ -37,10 +37,8 @@ def posix(text: str) -> str:
 
 class _Case(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = _helpers.temp_dir(self, "export")
+        self.tmp = _helpers.temp_dir(self, "export"); self.bin = self.tmp / "bin"; self.bin.mkdir()
         self.model = folo.Folo(_helpers.write_folo_header(self.tmp / "m.folo"), device="cpu")
-        self.bin = self.tmp / "bin"
-        self.bin.mkdir()
         # Only what a test installs is found, whatever this machine has.
         for patch in (mock.patch.dict(os.environ, {"PATH": str(self.bin)}), mock.patch("folo._converters._has_module", sys.modules.__contains__)):
             _helpers.start_patch(self, patch)
@@ -48,55 +46,43 @@ class _Case(unittest.TestCase):
     def refused(self, why: str, *args: Any, **options: Any) -> None:
         with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): self.model.export(*args, dry_run=True, **options)
 
-
 class TestPlans(_Case):
     def plan(self, format: str, **options: Any) -> folo.ExportPlan:
-        plan = self.model.export(format, dry_run=True, **options)
-        assert isinstance(plan, folo.ExportPlan)
-        return plan
+        plan = self.model.export(format, dry_run=True, **options); assert isinstance(plan, folo.ExportPlan); return plan
 
     def test_every_format_plans_the_same_steps_twice_and_writes_nothing(self) -> None:
         names = ("folo", "onnx", "tensorrt", "openvino", "coreml", "tflite", "ncnn", "mnn", "rknn", "triton", "deepstream")
-        self.assertEqual(tuple(folo.SUPPORTED_EXPORT_FORMATS), names)
-        before = sorted(self.tmp.rglob("*"))
+        self.assertEqual(tuple(folo.SUPPORTED_EXPORT_FORMATS), names); before = sorted(self.tmp.rglob("*"))
         for name in names:
             with self.subTest(name):
                 plan, spec = self.plan(name), folo.SUPPORTED_EXPORT_FORMATS[name]
-                self.assertEqual((str(plan), plan.format, plan.validated), (str(self.plan(name)), name, name in ("folo", "onnx")))
-                self.assertEqual(plan.ready, name in ("folo", "onnx", "triton", "deepstream"))
-                self.assertEqual((bool(plan.install), spec.available), (not plan.ready, plan.ready))
+                self.assertEqual((str(plan), plan.format, plan.validated, plan.ready, bool(plan.install), spec.available, Path(plan.output).parent, "not validated" in str(plan)),
+                                 (str(self.plan(name)), name, name in ("folo", "onnx"), name in ("folo", "onnx", "triton", "deepstream"), not plan.ready, plan.ready, self.tmp, not plan.validated))
                 self.assertTrue(plan.steps[0].code.startswith("folo.export("), plan.steps[0])
-                self.assertEqual(Path(plan.output).parent, self.tmp)
-                self.assertEqual("not validated" in str(plan), not plan.validated)
-        self.assertEqual(sorted(self.tmp.rglob("*")), before)
-        self.assertEqual([self.plan(a).format for a in ("engine", "LiteRT", "mlpackage")], ["tensorrt", "tflite", "coreml"])
+        self.assertEqual((sorted(self.tmp.rglob("*")), [self.plan(a).format for a in ("engine", "LiteRT", "mlpackage")]), (before, ["tensorrt", "tflite", "coreml"]))
 
     def test_converter_commands(self) -> None:
-        def command(format: str, **options: Any) -> str: return posix(str(self.plan(format, **options).steps[1]))
-
+        command = lambda fmt, **opt: posix(str(self.plan(fmt, **opt).steps[1]))
         out = self.tmp.as_posix()
-        self.assertEqual(command("tensorrt", half=True), f"trtexec --onnx=<work>/model.onnx --saveEngine={out}/m-f16.engine --fp16")
-        self.assertEqual(command("tensorrt", dynamic=True, batch=4), f"trtexec --onnx=<work>/model.onnx --saveEngine={out}/m.engine "
-                         "--minShapes=images:1x3x64x64 --optShapes=images:4x3x64x64 --maxShapes=images:4x3x64x64")
-        self.assertEqual(command("tflite"), "onnx2tf -i <work>/model.onnx -o <work>/tflite -n")
-        self.assertEqual(self.plan("ncnn").onnx["decode"], False)
-        self.assertEqual(command("ncnn", imgsz=96), "pnnx <work>/model.onnx inputshape=[1,3,96,96] "
-                         f"ncnnparam={out}/m_ncnn/model.ncnn.param ncnnbin={out}/m_ncnn/model.ncnn.bin fp16=0")
-        self.assertEqual(command("mnn", int8=True), f"MNNConvert -f ONNX --modelFile <work>/model.onnx --MNNModel {out}/m-int8.mnn --bizCode folo --weightQuantBits 8")
-        self.assertIn("for rk3576", command("rknn", target="rk3576"))
-        self.assertEqual(self.plan("rknn", int8=True, data="images").onnx["decode"], False)
-        self.assertEqual(posix(self.plan("rknn", target="rk3576").output), f"{out}/m-rk3576.rknn")
-        self.assertIn("folo quantize", str(self.plan("folo", int8=True, data="d.yaml").steps[0]))
+        self.assertEqual(
+            (command("tensorrt", half=True), command("tensorrt", dynamic=True, batch=4), command("tflite"),
+             self.plan("ncnn").onnx["decode"], command("ncnn", imgsz=96), command("mnn", int8=True),
+             self.plan("rknn", int8=True, data="images").onnx["decode"], posix(self.plan("rknn", target="rk3576").output)),
+            (f"trtexec --onnx=<work>/model.onnx --saveEngine={out}/m-f16.engine --fp16",
+             f"trtexec --onnx=<work>/model.onnx --saveEngine={out}/m.engine --minShapes=images:1x3x64x64 --optShapes=images:4x3x64x64 --maxShapes=images:4x3x64x64",
+             "onnx2tf -i <work>/model.onnx -o <work>/tflite -n", False,
+             f"pnnx <work>/model.onnx inputshape=[1,3,96,96] ncnnparam={out}/m_ncnn/model.ncnn.param ncnnbin={out}/m_ncnn/model.ncnn.bin fp16=0",
+             f"MNNConvert -f ONNX --modelFile <work>/model.onnx --MNNModel {out}/m-int8.mnn --bizCode folo --weightQuantBits 8", False, f"{out}/m-rk3576.rknn"),
+        )
+        self.assertIn("for rk3576", command("rknn", target="rk3576")); self.assertIn("folo quantize", str(self.plan("folo", int8=True, data="d.yaml").steps[0]))
 
     def test_onnx_options(self) -> None:
-        self.assertEqual(self.plan("onnx").onnx, {"imgsz": 64, "batch": 1, "decode": True})
-        self.assertEqual(self.plan("onnx", dynamic=True, decode=False, half=True).onnx,
-                         {"imgsz": 64, "dynamic_batch": True, "dynamic_hw": True, "decode": False, "half": True})
-        # A converter lowers the precision itself, from a full precision graph.
-        self.assertNotIn("half", self.plan("openvino", half=True).onnx)
         tmp = self.tmp.as_posix()
-        self.assertEqual(posix(self.plan("folo", half=True).steps[0].code), f"folo.export('{tmp}/m.folo', 'folo-f16', '{tmp}/m-f16.folo')")
-        self.assertEqual(folo.Folo(self.tmp / "m.folo", imgsz=96).export("folo", dry_run=True).onnx, {})
+        self.assertEqual((self.plan("onnx").onnx, self.plan("onnx", dynamic=True, decode=False, half=True).onnx,
+                          posix(self.plan("folo", half=True).steps[0].code), folo.Folo(self.tmp / "m.folo", imgsz=96).export("folo", dry_run=True).onnx),
+                         ({"imgsz": 64, "batch": 1, "decode": True}, {"imgsz": 64, "dynamic_batch": True, "dynamic_hw": True, "decode": False, "half": True},
+                          f"folo.export('{tmp}/m.folo', 'folo-f16', '{tmp}/m-f16.folo')", {}))
+        self.assertNotIn("half", self.plan("openvino", half=True).onnx)  # A converter lowers the precision itself, from a full precision graph.
 
     def test_a_frame_gives_every_format_the_shape_of_the_camera(self) -> None:
         plan = self.plan("onnx", frame=(1280, 480))
@@ -191,32 +177,21 @@ class TestPlans(_Case):
 class TestConverters(_Case):
     """Runs each driver against stand-ins, which shows what it asks for but not that the real tool accepts it."""
 
-    def setUp(self) -> None:
-        super().setUp()
-        _helpers.start_patch(self, mock.patch.object(export_formats, "export_native", fake_onnx))
-
-    def tearDown(self) -> None:
-        self.assertEqual(list(self.tmp.glob("**/.folo-*")), [], "a temporary folder was left behind")
-
+    def setUp(self) -> None: super().setUp(); _helpers.start_patch(self, mock.patch.object(export_formats, "export_native", fake_onnx))
+    def tearDown(self) -> None: self.assertEqual(list(self.tmp.glob("**/.folo-*")), [], "a temporary folder was left behind")
     def modules(self, **modules: Any) -> None:
         _helpers.start_patch(self, mock.patch.dict(sys.modules, {name.replace("__", "."): module for name, module in modules.items()}))
-
     def no_room_for(self, target: Path) -> Any:
         """Moving a new file or folder to ``target`` fails. Everything else moves."""
         def move(source: Any, to: Any, real: Any = os.replace) -> None:
             if Path(to) == target and "out" in Path(source).parts: raise OSError("no room")
             real(source, to)
-
         return mock.patch.object(export_formats.os, "replace", move)
-
-    def program(self, name: str, body: str) -> None:
-        _helpers.write_program(self.bin / name, f"import json, pathlib, sys\nargs = sys.argv[1:]\n{body}\n")
-
+    def program(self, name: str, body: str) -> None: _helpers.write_program(self.bin / name, f"import json, pathlib, sys\nargs = sys.argv[1:]\n{body}\n")
     def trtexec(self, *switches: str) -> None:
         """TensorRT's program, which lists ``switches`` in its help. Its engines hold the graph and the options it was given."""
         listed = "".join(f"  {name}    what it does\n" for name in ("--saveEngine=<file>", *switches))
-        self.program("trtexec", f"if args == ['--help']: sys.exit(print({listed!r}))\n"
-                     "graph, engine = (pathlib.Path(a.split('=')[1]) for a in args[:2])\nengine.write_text(' '.join((graph.read_text(), *args[2:])))")
+        self.program("trtexec", f"if args == ['--help']: sys.exit(print({listed!r}))\ngraph, engine = (pathlib.Path(a.split('=')[1]) for a in args[:2])\nengine.write_text(' '.join((graph.read_text(), *args[2:])))")
 
     def test_programs(self) -> None:
         self.trtexec("--fp16")
@@ -236,39 +211,25 @@ class TestConverters(_Case):
                                 "outputs": [{"name": "out0", "tensor": "box_raw"}, {"name": "out1", "tensor": "cls_raw"}]})
 
     def test_cards_and_configs_have_the_shape_of_the_camera(self) -> None:
-        self.trtexec("--fp16")
-        result = self.model.export("tensorrt", frame=(1280, 480))
-        self.assertEqual((result.imgsz, result.height, result.width), (64, 32, 64))
+        self.trtexec("--fp16"); result = self.model.export("tensorrt", frame=(1280, 480))
         card = json.loads((self.tmp / "m.metadata.json").read_text())
-        self.assertEqual((card["shape"], card["imgsz"]), ([1, 3, 32, 64], 64))
-        folder = Path(self.model.export("deepstream", frame=(1280, 480)).path)
-        self.assertIn("infer-dims=3;32;64\n", (folder / "config_infer_primary_folo.txt").read_text())
-        folder = Path(self.model.export("triton", name="shapes", frame=(1280, 480)).path)
-        config = (folder / "shapes" / "config.pbtxt").read_text()
-        self.assertIn("dims: [ 3, 32, 64 ]", config)
-        self.assertIn("dims: [ 42, 6 ]", config)
+        self.assertEqual((result.imgsz, result.height, result.width, card["shape"], card["imgsz"]), (64, 32, 64, [1, 3, 32, 64], 64))
+        self.assertIn("infer-dims=3;32;64\n", (Path(self.model.export("deepstream", frame=(1280, 480)).path) / "config_infer_primary_folo.txt").read_text())
+        config = (Path(self.model.export("triton", name="shapes", frame=(1280, 480)).path) / "shapes" / "config.pbtxt").read_text()
+        self.assertIn("dims: [ 3, 32, 64 ]", config); self.assertIn("dims: [ 42, 6 ]", config)
 
     def test_an_engine_has_a_card_next_to_it(self) -> None:
-        self.trtexec("--fp16")
-        result = self.model.export("tensorrt", head="o2o")
-        card = Path(result.files[1])
-        self.assertEqual([Path(f).name for f in result.files], ["m.engine", "m.metadata.json"])
-        about = json.loads(card.read_text())
-        self.assertEqual((about["names"], about["head"], about["end_to_end"], about["dfl_margin"]), ({"0": "cat", "1": "dog"}, "o2o", True, 0))
-        self.assertEqual(about["input_type"], "float32")
-        self.model.export("tensorrt")
-        self.assertFalse(json.loads(card.read_text())["end_to_end"])
-        card.write_text('{"mine": 1}')
-        self.refused("m.metadata.json is not the model card", "tensorrt")
-        self.assertEqual(card.read_text(), '{"mine": 1}')
+        self.trtexec("--fp16"); result = self.model.export("tensorrt", head="o2o"); card = Path(result.files[1]); about = json.loads(card.read_text())
+        self.assertEqual(([Path(f).name for f in result.files], about["names"], about["head"], about["end_to_end"], about["dfl_margin"], about["input_type"]),
+                         (["m.engine", "m.metadata.json"], {"0": "cat", "1": "dog"}, "o2o", True, 0, "float32"))
+        self.model.export("tensorrt"); self.assertFalse(json.loads(card.read_text())["end_to_end"])
+        card.write_text('{"mine": 1}'); self.refused("m.metadata.json is not the model card", "tensorrt"); self.assertEqual(card.read_text(), '{"mine": 1}')
 
     def test_a_relative_output_reaches_a_program_that_runs_elsewhere(self) -> None:
         self.program("pnnx", "for a in args[2:4]: pathlib.Path(a.split('=')[1]).write_bytes(pathlib.Path(args[0]).read_bytes())")
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(self.tmp)
-        result = self.model.export("ncnn", "here/shapes")
-        self.assertEqual([posix(f) for f in result.files], [f"here/shapes/{f}" for f in ("metadata.json", "model.ncnn.bin", "model.ncnn.param")])
-        self.assertEqual((self.tmp / "here" / "shapes" / "model.ncnn.bin").read_bytes(), b"onnx")
+        self.addCleanup(os.chdir, os.getcwd()); os.chdir(self.tmp); result = self.model.export("ncnn", "here/shapes")
+        self.assertEqual(([posix(f) for f in result.files], (self.tmp / "here" / "shapes" / "model.ncnn.bin").read_bytes()),
+                         ([f"here/shapes/{f}" for f in ("metadata.json", "model.ncnn.bin", "model.ncnn.param")], b"onnx"))
 
     def test_onnx2ncnn_only_keeps_the_full_precision(self) -> None:
         self.program("onnx2ncnn", "[pathlib.Path(a).touch() for a in args[1:]]")
@@ -276,17 +237,14 @@ class TestConverters(_Case):
         with self.assertRaisesRegex(folo.FoloMissingToolError, "needs pnnx,"): self.model.export("ncnn", half=True)
 
     def test_a_failing_program_reports_its_output_and_leaves_the_old_file(self) -> None:
-        (self.tmp / "m.mnn").write_text("old")
-        self.program("MNNConvert", "print('unsupported operator')\nsys.exit(3)")
+        (self.tmp / "m.mnn").write_text("old"); self.program("MNNConvert", "print('unsupported operator')\nsys.exit(3)")
         with self.assertRaisesRegex(folo.FoloError, "MNNConvert failed with exit code 3:\nunsupported operator"): self.model.export("mnn")
         self.assertEqual((self.tmp / "m.mnn").read_text(), "old")
 
     def test_openvino(self) -> None:
         ov = SimpleNamespace(convert_model=lambda path: Path(path).read_bytes(), save_model=lambda model, xml, compress_to_fp16: Path(xml).write_text(f"{model} {compress_to_fp16}"))
-        self.modules(openvino=ov)
-        result = self.model.export("openvino")
-        self.assertEqual([Path(f).name for f in result.files], ["metadata.json", "model.xml"])
-        self.assertEqual(Path(result.path, "model.xml").read_text(), "b'onnx' False")
+        self.modules(openvino=ov); result = self.model.export("openvino")
+        self.assertEqual(([Path(f).name for f in result.files], Path(result.path, "model.xml").read_text()), (["metadata.json", "model.xml"], "b'onnx' False"))
         ov.convert_model = lambda path: {}["Gather"]
         with self.assertRaisesRegex(folo.FoloError, "could not convert to OpenVINO IR: KeyError: 'Gather'"): self.model.export("openvino")
 
@@ -500,9 +458,7 @@ dynamic_batching {
     def test_triton_without_batching_keeps_the_batch_dimension(self) -> None:
         fixed = [TensorSpec("images", "float16", (1, 3, "height", "width"))]
         text = _serving.triton_config('q"\n', fixed, [], max_batch_size=0, cpu=True)
-        self.assertIn('name: "q\\"\\012"\n', text)
-        self.assertIn("data_type: TYPE_FP16\n    dims: [ 1, 3, -1, -1 ]", text)
-        self.assertIn("kind: KIND_CPU", text)
+        for part in ('name: "q\\"\\012"\n', "data_type: TYPE_FP16\n    dims: [ 1, 3, -1, -1 ]", "kind: KIND_CPU"): self.assertIn(part, text)
         self.assertNotIn("dynamic_batching", text)
         self.assertIn('key: "precision_mode" value: "FP16"', _serving.triton_config("m", [IMAGES], [DETECTIONS], tensorrt=True, half=True))
         for why, inputs, options in (

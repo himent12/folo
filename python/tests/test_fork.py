@@ -81,33 +81,27 @@ class TestFork(unittest.TestCase):
         works = {"track boxes": 1, "new tracker": None, "reset": None, "close tracker": None, "devices": True}
         self.assertEqual(self.answers("track boxes", "devices"), {"track pixels": 1, **works})
         after = self.answers("track pixels")
-        self.assertEqual(list(self.refused(after)), ["track pixels"])
-        self.assertEqual(after, works)
+        self.assertEqual((list(self.refused(after)), after), (["track pixels"], works))
 
     def test_a_child_does_not_free_what_the_parent_made(self) -> None:
         for process, calls in ((os.getpid() + 1, 0), (os.getpid(), 1)):
             tracker = folo.Tracker()
-            with mock.patch.object(tracker, "_free", wraps=tracker._free) as free, mock.patch("os.getpid", return_value=process):
-                tracker.close()
+            with mock.patch.object(tracker, "_free", wraps=tracker._free) as free, mock.patch("os.getpid", return_value=process): tracker.close()
             self.assertEqual((tracker.closed, free.call_count), (True, calls))
 
     def test_a_model(self) -> None:
         if (run := _helpers.synthetic_run()) is None: self.skipTest("no built folo program")
         first = self.answers(weights=str(run.model))
-        self.assertEqual(self.refused(first), {})
+        self.assertEqual((self.refused(first), len(first["here"]), first["predict"]), ({}, 5, first["here"]))
         self.assertNotIn("NO ANSWER", first.values())
-        self.assertEqual(len(first["here"]), 5)
-        self.assertEqual(first["predict"], first["here"])
         for before, busy in (("load", False), ("export", True)):
             with self.subTest(before, busy=busy):
                 after = self.answers(before, weights=str(run.model), busy=busy)
                 in_use, refused = self.refused(after, IN_USE), self.refused(after)
-                self.assertEqual(set(in_use), {"track pixels", "track boxes", "reset"} if busy else set())
+                self.assertEqual((set(in_use), "here" in after, after), ({"track pixels", "track boxes", "reset"} if busy else set(), not busy, {n: first[n] for n in after}))
                 self.assertLessEqual({"track pixels", "predict", "track", "load", "export", "profile"}, {*refused, *in_use})
                 self.assertIn('get_context("spawn")', str(refused["predict"]))
-                self.assertEqual(after, {name: first[name] for name in after})
                 self.assertLessEqual({"close", "inspect", "new tracker", "close tracker", "devices"}, set(after))
-                self.assertEqual("here" in after, not busy)
 
 
 class TestLocks(unittest.TestCase):

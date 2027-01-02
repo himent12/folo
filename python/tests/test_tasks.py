@@ -65,40 +65,31 @@ NAMES = dict(enumerate(CLASSES))
 
 class TestNativeResults(unittest.TestCase):
     def test_struct_formats_match_the_ctypes_layouts(self) -> None:
-        for layout, kind in ((_decode.MASK, CFoloMask), (_decode.SEGMENT_RESULT, CFoloSegmentResult), (_decode.POSE_RESULT, CFoloPoseResult)):
-            self.assertEqual(layout.size, ctypes.sizeof(kind))
+        _helpers.assert_struct_sizes(self, (_decode.MASK, CFoloMask), (_decode.SEGMENT_RESULT, CFoloSegmentResult), (_decode.POSE_RESULT, CFoloPoseResult))
         fields = dict(x=1, y=2, width=3, height=4, stride_bytes=2**20, area=2**40, data=2**20 + 7)
         self.assertEqual(_decode.MASK.unpack(bytes(CFoloMask(**fields))), tuple(fields.values()))
 
     def test_masks_are_copied_with_their_windows(self) -> None:
         result = segments()
         self.assertIsInstance(result, folo.PredictionResult)
-        self.assertEqual((result.width, result.height, result.device, result.timing.total_ms), (16, 8, "cpu", 3.5))
-        self.assertEqual([(*box.xyxy, box.conf, box.class_id) for box in result.boxes], list(BOXES))
-        self.assertEqual([box.class_name for box in result.boxes], [CLASSES[0], CLASSES[1], CLASSES[0]])
-        self.assertEqual([(m.x, m.y, m.width, m.height, m.area, m.bits) for m in result.masks], [(*m, b) for m, b in zip(MASKS, BITS)])
-        self.assertEqual([m.stride_bytes for m in result.masks], [2, 2, 0])
-        self.assertEqual(result.masks[0].xyxy, (2, 1, 12, 4))
-        self.assertEqual(segments(count=0).masks, ())
+        self.assertEqual((result.width, result.height, result.device, result.timing.total_ms, [(*b.xyxy, b.conf, b.class_id) for b in result.boxes],
+                          [b.class_name for b in result.boxes], [(m.x, m.y, m.width, m.height, m.area, m.bits) for m in result.masks],
+                          [m.stride_bytes for m in result.masks], result.masks[0].xyxy, segments(count=0).masks),
+                         (16, 8, "cpu", 3.5, list(BOXES), [CLASSES[0], CLASSES[1], CLASSES[0]], [(*m, b) for m, b in zip(MASKS, BITS)], [2, 2, 0], (2, 1, 12, 4), ()))
 
     def test_outlines_are_read_when_they_are_asked_for(self) -> None:
-        result = segments()
+        result, want = segments(), tuple(tuple(tuple(map(tuple, o)) for o in outlines) for outlines in POLYGONS)
         self.assertNotIn("raw_json", result.__dict__)
-        want = tuple(tuple(tuple(map(tuple, outline)) for outline in outlines) for outlines in POLYGONS)
-        self.assertEqual(result.polygons, want)
+        self.assertEqual((result.polygons, segments(polygons=False).polygons, segments(count=0).polygons, segments(polygons=False, count=0).polygons, pickle.loads(pickle.dumps(result))),
+                         (want, None, (), None, result))
         self.assertIs(result.polygons, result.polygons)
-        self.assertIsNone(segments(polygons=False).polygons)
-        # An image without objects says the same, though its report has no outlines either way.
-        self.assertEqual((segments(count=0).polygons, segments(polygons=False, count=0).polygons), ((), None))
         by_hand = folo.SegmentResult(result.width, result.height, result.boxes, result.timing, "cpu", "f32", result.effective, masks=result.masks)
         self.assertEqual((by_hand.polygons, len(folo.Results(by_hand, NAMES).summary())), (None, 3))
-        self.assertEqual(pickle.loads(pickle.dumps(result)), result)
 
     def test_keypoints_keep_their_object(self) -> None:
         for stride in (3, 5):
             result = poses(stride=stride)
-            self.assertEqual((result.keypoints, result.kpt_shape, len(result)), (POINTS, (2, 3), 3))
-            self.assertEqual((result.device, result.effective.max_det, result.effective.mask_threshold), ("cpu", 300, None))
+            self.assertEqual((result.keypoints, result.kpt_shape, len(result), result.device, result.effective.max_det, result.effective.mask_threshold), (POINTS, (2, 3), 3, "cpu", 300, None))
             self.assertNotIn("raw_json", result.__dict__)  # The settings are read without the keypoints before them.
 
     def test_mask_arrays(self) -> None:
@@ -113,29 +104,23 @@ class TestNativeResults(unittest.TestCase):
 
 class TestResults(unittest.TestCase):
     def test_masks_belong_to_the_boxes(self) -> None:
-        result = folo.Results(segments(), NAMES, task="segment")
-        masks = result.masks
-        assert masks is not None
-        self.assertEqual((len(masks), masks.data, masks.orig_shape, result.keypoints), (3, segments().masks, (8, 16), None))
-        self.assertEqual(masks.xy[0], ((12.0, 1.0), (12.0, 4.0), (2.0, 4.0), (2.0, 1.0)))
-        self.assertEqual(([len(p) for p in masks.polygons], masks.xy[2], masks.xyn[1][0]), ([2, 1, 0], (), (9 / 16, 2 / 8)))
-        self.assertEqual((masks, repr(masks)), (folo.Results(segments(), NAMES).masks, "Masks(3 masks, orig_shape=(8, 16))"))
-        self.assertEqual((copy.deepcopy(masks), pickle.loads(pickle.dumps(masks))), (masks, masks))
+        result = folo.Results(segments(), NAMES, task="segment"); masks = result.masks; assert masks is not None
+        self.assertEqual((len(masks), masks.data, masks.orig_shape, result.keypoints, masks.xy[0], [len(p) for p in masks.polygons], masks.xy[2], masks.xyn[1][0], masks, repr(masks)),
+                         (3, segments().masks, (8, 16), None, ((12.0, 1.0), (12.0, 4.0), (2.0, 4.0), (2.0, 1.0)), [2, 1, 0], (), (9 / 16, 2 / 8), folo.Results(segments(), NAMES).masks, "Masks(3 masks, orig_shape=(8, 16))"))
+        _helpers.assert_roundtrip(self, masks)
         with self.assertRaises(AttributeError): masks.missing  # type: ignore[attr-defined]
         if _helpers.optional_import("numpy") is not None:
             full = masks.numpy()
-            self.assertEqual((full.shape, full.sum(axis=(1, 2)).tolist(), full[0, 2, 1:13].tolist()), ((3, 8, 16), [27, 9, 0], [False, True, True, False, False, False, True, True, True, True, True, False]))
+            self.assertEqual((full.shape, full.sum(axis=(1, 2)).tolist(), full[0, 2, 1:13].tolist(), folo.Results(segments(count=0), NAMES).masks.numpy().shape),
+                             ((3, 8, 16), [27, 9, 0], [False, True, True, False, False, False, True, True, True, True, True, False], (0, 8, 16)))  # type: ignore[union-attr]
             with self.assertRaisesRegex(ValueError, "outlines only"): folo.Masks(masks.xy, (8, 16)).numpy()
-            self.assertEqual(folo.Results(segments(count=0), NAMES).masks.numpy().shape, (0, 8, 16))  # type: ignore[union-attr]
         with self.assertRaises(ValueError): folo.Masks(masks.xy, (8, 16), masks.data[:1])
 
     def test_masks_without_outlines(self) -> None:
-        result = folo.Results(segments(polygons=False), NAMES)
-        assert result.masks is not None
-        self.assertEqual((len(result.masks), repr(result.masks)), (3, "Masks(3 masks, orig_shape=(8, 16))"))
-        self.assertNotIn("polygons", result.summary()[0])
+        result = folo.Results(segments(polygons=False), NAMES); assert result.masks is not None
         again = folo.Results(segments(polygons=False), NAMES).masks
-        self.assertEqual((result.masks, hash(result.masks)), (again, hash(again)))
+        self.assertEqual((len(result.masks), repr(result.masks), result.masks, hash(result.masks)), (3, "Masks(3 masks, orig_shape=(8, 16))", again, hash(again)))
+        self.assertNotIn("polygons", result.summary()[0])
         self.assertNotEqual(result.masks, folo.Results(segments(), NAMES).masks)
         for use in (lambda: result.masks.xy, lambda: result.masks.xyn, lambda: result.save_txt("never.txt")):
             with self.assertRaisesRegex(ValueError, "polygons=False"): use()
@@ -311,11 +296,11 @@ class TestResults(unittest.TestCase):
                 self.assertEqual(bool((array[1] != array[1]).all()), k == 2)
 
     def test_summary_has_outlines_and_keypoints(self) -> None:
-        rows = folo.Results(segments(), NAMES).summary()
-        self.assertEqual([row["polygons"] for row in rows], POLYGONS)
-        self.assertEqual(folo.Results(segments(), NAMES).summary(normalize=True)[1]["polygons"][0][0], [9 / 16, 0.25])
-        self.assertEqual(folo.Results(poses(), NAMES).summary()[0]["keypoints"], [[3.0, 2.0, 0.75], [11.0, 3.0, 0.25]])
-        self.assertEqual(folo.Results(poses((2, 2)), NAMES).summary(normalize=True)[0]["keypoints"][0], [0.1875, 0.25])
+        self.assertEqual(([r["polygons"] for r in folo.Results(segments(), NAMES).summary()],
+                          folo.Results(segments(), NAMES).summary(normalize=True)[1]["polygons"][0][0],
+                          folo.Results(poses(), NAMES).summary()[0]["keypoints"],
+                          folo.Results(poses((2, 2)), NAMES).summary(normalize=True)[0]["keypoints"][0]),
+                         (POLYGONS, [9 / 16, 0.25], [[3.0, 2.0, 0.75], [11.0, 3.0, 0.25]], [0.1875, 0.25]))
         json.loads(folo.Results(segments(), NAMES).to_json())
 
     def test_labels_fit_the_task(self) -> None:
@@ -372,12 +357,10 @@ class TestFoloOnTaskModels(unittest.TestCase):
     def test_the_file_decides_which_model_is_opened(self) -> None:
         for task, name in (("detect", "Detector"), ("segment", "Segmenter"), ("pose", "PoseEstimator"), ("classify", "Classifier"),
                            ("obb", "ObbDetector"), ("semseg", "SemanticSegmenter"), ("depth", "DepthEstimator"), ("omni", "Detector")):
-            with self.subTest(task), mock.patch("folo.model.inspect_task", return_value=task) as inspect, mock.patch.dict("folo.model._TASK_MODELS"), \
-                    mock.patch(f"folo.model.{name}") as kind:
+            with self.subTest(task), mock.patch("folo.model.inspect_task", return_value=task) as inspect, mock.patch.dict("folo.model._TASK_MODELS"), mock.patch(f"folo.model.{name}") as kind:
                 if name != "Detector": folo.model._TASK_MODELS[task] = kind  # type: ignore[attr-defined]
                 model = _helpers.task_folo(self, task)
-                self.assertIs(model.detector, kind.return_value)
-                self.assertIs(model.detector, kind.return_value)
+                self.assertIs(model.detector, kind.return_value); self.assertIs(model.detector, kind.return_value)
                 inspect.assert_called_once_with(model.weights, lib=None)
                 kind.assert_called_once_with(model.weights, "cpu", "f32", imgsz=None, tensor_cores=False, lib=None)
 
@@ -386,20 +369,17 @@ class TestFoloOnTaskModels(unittest.TestCase):
         with mock.patch("folo.model._TASK_OPTIONS", dict(folo.model._TASK_OPTIONS)):  # type: ignore[attr-defined]
             model, predict = _helpers.scripted_task(self, folo.Segmenter, "segment", segments(), CLASSES)
             results = model([frame] * 3, batch=2, conf=0.5, mask_threshold=0.4, bgr=True)
-            self.assertEqual([call.args for call in predict.call_args_list], [(frame,)] * 3)
-            self.assertEqual(predict.call_args.kwargs, {"bgr": True, "conf": 0.5, "mask_threshold": 0.4, "polygons": True})
-            self.assertEqual([(r.task, len(r.masks)) for r in results], [("segment", 3)] * 3)
+            self.assertEqual(([c.args for c in predict.call_args_list], predict.call_args.kwargs, [(r.task, len(r.masks)) for r in results]),
+                             ([(frame,)] * 3, {"bgr": True, "conf": 0.5, "mask_threshold": 0.4, "polygons": True}, [("segment", 3)] * 3))
             model(frame, polygons=False, preset=None, rect=True)
             self.assertEqual(predict.call_args.kwargs, {"bgr": False, "polygons": False, "rect": True})
             for options, name in (({"preset": "fast"}, "preset"), ({"fusion": "w2", "tta": True}, "fusion`, `tta"), ({"batch_size": 2}, "batch_size")):
                 with self.subTest(name), self.assertRaisesRegex(FoloInvalidConfigError, f"`{name}` is not an option of `segment` models"): model(frame, **options)
             model, predict = _helpers.scripted_task(self, folo.PoseEstimator, "pose", poses(), CLASSES)
-            self.assertEqual(model(frame).keypoints.xy[0][0], (3.0, 2.0))  # type: ignore[union-attr]
-            self.assertEqual(predict.call_args.kwargs, {"bgr": False})
+            self.assertEqual((model(frame).keypoints.xy[0][0], predict.call_args.kwargs), ((3.0, 2.0), {"bgr": False}))  # type: ignore[union-attr]
             with self.assertRaisesRegex(FoloInvalidConfigError, "`mask_threshold` is not an option of `pose` models"): model(frame, mask_threshold=0.5)
 
-    def test_what_only_detectors_can_do(self) -> None:
-        _helpers.assert_task_unsupported(self, ("segment", "pose"), track_video=True)
+    def test_what_only_detectors_can_do(self) -> None: _helpers.assert_task_unsupported(self, ("segment", "pose"), track_video=True)
 
 
 def _filled(outlines: Sequence[Sequence[Tuple[float, float]]], height: int) -> Set[Tuple[int, int]]:
@@ -426,9 +406,10 @@ class TestRealTaskModels(_helpers.RealTaskTestBase):
         self.assertEqual({name: folo.inspect_task(path) for name, path in {**self.models, "detect": self.detector}.items()},
                          {"pose2": "pose", **{task: task for task in ("detect", "segment", "pose", "classify", "obb", "semseg", "depth")}})
         with self.assertRaises(FoloIoError): folo.inspect_task("missing.folo")
-        with self.assertRaises(FoloInvalidWeightsError): folo.Segmenter(self.models["pose"], device="cpu")
-        with self.assertRaises(FoloInvalidWeightsError): folo.PoseEstimator(self.detector, device="cpu")
-        with self.assertRaises(FoloInvalidWeightsError): folo.Detector(self.models["segment"], device="cpu")
+        _helpers.assert_raises_all(self, FoloInvalidWeightsError, (
+            lambda: folo.Segmenter(self.models["pose"], device="cpu"), lambda: folo.PoseEstimator(self.detector, device="cpu"),
+            lambda: folo.Detector(self.models["segment"], device="cpu"),
+        ))
 
     def test_boxes_masks_and_outlines_agree(self) -> None:
         with folo.Segmenter(self.models["segment"], device="cpu") as model, folo.Detector(self.detector, device="cpu") as detector:

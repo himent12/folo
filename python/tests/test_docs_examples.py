@@ -301,14 +301,10 @@ class TestNames(unittest.TestCase):
     def test_an_example_finds_a_library_with_a_relative_path(self) -> None:
         """As on GitHub's machines. A runner of one's own has an absolute path, which would hide a mistake here."""
         tmp = _helpers.temp_dir(self, "docs-lib").resolve()
-        (tmp / "target").mkdir()
-        (tmp / "target" / "folo_ffi").touch()
-        (tmp / "example").mkdir()
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(tmp)
+        (tmp / "target").mkdir(); (tmp / "target" / "folo_ffi").touch(); (tmp / "example").mkdir()
+        self.addCleanup(os.chdir, os.getcwd()); os.chdir(tmp)
         with mock.patch.dict(os.environ, FOLO_LIB="target/folo_ffi"): env = surroundings(tmp / "home", "folo")
-        code = "from folo._ffi import resolve_library_path; print(resolve_library_path()[0])"
-        found = subprocess.run([sys.executable, "-c", code], cwd=tmp / "example", env=env, capture_output=True, text=True)
+        found = subprocess.run([sys.executable, "-c", "from folo._ffi import resolve_library_path; print(resolve_library_path()[0])"], cwd=tmp / "example", env=env, capture_output=True, text=True)
         self.assertEqual(found.stdout.strip(), str(tmp / "target" / "folo_ffi"), found.stderr)
 
     def test_nothing_is_listed_in_vain(self) -> None:

@@ -95,30 +95,22 @@ class TestCliBridge(unittest.TestCase):
         return [json.loads(line) for line in (self.tmp / "calls.jsonl").read_text().splitlines()]
 
     def test_val_passes_the_model_settings_and_reads_the_metrics(self) -> None:
-        metrics = self.model.val("data.yaml", imgsz=320, conf=0.01, coco=True, split=None)
-        self.assertIsInstance(metrics, folo.ValMetrics)
-        self.assertEqual((metrics.map50, metrics.map50_95, metrics.precision, metrics.recall), (0.5, 0.25, 0.75, 0.5))
-        self.assertEqual((metrics.per_class[0].class_id, metrics.per_class[0].name, metrics.raw["images"]), (1, "dog", 4))
-        self.assertEqual(self.calls(), [[
-            "val", f"--model={self.weights}", "--data=data.yaml", "--device=cpu", "--precision=f32", "--imgsz=320", "--conf=0.01",
-            "--coco", "--json",
-        ]])
+        m = self.model.val("data.yaml", imgsz=320, conf=0.01, coco=True, split=None)
+        self.assertIsInstance(m, folo.ValMetrics)
+        self.assertEqual((m.map50, m.map50_95, m.precision, m.recall, m.per_class[0].class_id, m.per_class[0].name, m.raw["images"], self.calls()),
+                         (0.5, 0.25, 0.75, 0.5, 1, "dog", 4, [["val", f"--model={self.weights}", "--data=data.yaml", "--device=cpu", "--precision=f32", "--imgsz=320", "--conf=0.01", "--coco", "--json"]]))
 
     def test_train_reports_events_and_switches_to_the_best_weights(self) -> None:
         events: List[Dict[str, Any]] = []
-        result = self.model.train("data.yaml", epochs=1, batch="auto", recipe="finetune", cos_lr=True, on_event=events.append,
-                                  overrides={"mosaic": 0.5, "note": "a b", "freeze": True, "scales": [1, 2]}, verbose=False)
-        self.assertEqual([e["event"] for e in events], ["step", "epoch", "done"])
-        self.assertEqual((result.status, result.epochs_completed, result.best_epoch, len(result.history)), ("completed", 1, 1, 1))
-        self.assertEqual((result.run_dir, result.best_weights), (str(self.tmp / "run"), str(self.tmp / "run" / "best.folo")))
-        # The run names no classes in its metrics, so they come from the weights.
-        assert result.metrics is not None
-        self.assertEqual((result.metrics.map50, result.metrics.per_class[0].name), (0.5, "cat"))
-        self.assertEqual(self.model.weights, self.tmp / "run" / "best.folo")
-        self.assertEqual(self.calls(), [[
-            "train", f"--weights={self.weights}", "--data=data.yaml", "--epochs=1", "--batch=auto", "--recipe=finetune",
-            "--device=cpu", "--set=mosaic=0.5", "--set=note=a b", "--set=freeze=true", "--set=scales=[1, 2]", "--cos-lr", "--json",
-        ]])
+        r = self.model.train("data.yaml", epochs=1, batch="auto", recipe="finetune", cos_lr=True, on_event=events.append,
+                             overrides={"mosaic": 0.5, "note": "a b", "freeze": True, "scales": [1, 2]}, verbose=False)
+        assert r.metrics is not None
+        self.assertEqual(([e["event"] for e in events], r.status, r.epochs_completed, r.best_epoch, len(r.history), r.run_dir, r.best_weights,
+                          r.metrics.map50, r.metrics.per_class[0].name, self.model.weights, self.calls()),
+                         (["step", "epoch", "done"], "completed", 1, 1, 1, str(self.tmp / "run"), str(self.tmp / "run" / "best.folo"),
+                          0.5, "cat", self.tmp / "run" / "best.folo",
+                          [["train", f"--weights={self.weights}", "--data=data.yaml", "--epochs=1", "--batch=auto", "--recipe=finetune",
+                            "--device=cpu", "--set=mosaic=0.5", "--set=note=a b", "--set=freeze=true", "--set=scales=[1, 2]", "--cos-lr", "--json"]]))
 
     def test_lora_and_trackers_are_training_keys(self) -> None:
         train = lambda **options: self.model.train("data.yaml", verbose=False, **options)
@@ -135,39 +127,38 @@ class TestCliBridge(unittest.TestCase):
              "trackers.webhook=http://127.0.0.1:9000/folo", "momentum=0.9"],
             ["lora_target=all_conv1x1", "lora_rank=4"], ["lora_rank=0"],
         ])
-        for options, why in (
-            ({"lora_alpha": 4, "lora_target": "all_linear"}, "`lora_alpha`, `lora_target` only applies with a lora_rank"),
-            ({"lora_alpha": 4, "lora_rank": 0}, "`lora_alpha` only applies"), ({"csv": 1}, "csv must be a bool"),
-            ({"lora_train_bn": "yes", "lora_rank": 8}, "lora_train_bn must be a bool"),
-            ({"lora_rank": 8, "csv": True, "overrides": {"trackers.csv": False, "lora_rank": 4}}, "`lora_rank`, `trackers.csv` is set twice"),
-            ({"csv": True, "overrides": {"trackers": {"csv": False, "jsonl": True}}}, "^`trackers.csv` is set twice"),
-            ({"webhook": "http://127.0.0.1:9", "lora_rank": 8, "overrides": {" trackers": {"webhook": ""}, "lora_rank ": 0}}, "^`lora_rank`, `trackers.webhook` is set twice"),
-            ({"lora_rank": 8, "lora_target": ["neck"], "overrides": {"lora_target": {"custom_patterns": ["a"]}}}, "^`lora_target` is set twice"),
-            ({"csv": True, "overrides": {"trackers": '{"csv": false}'}}, "^`trackers.csv` is set twice"),
-            ({"csv": True, "overrides": {"trackers": None}}, "^`trackers.csv` is set twice"),
-            ({"overrides": {"optimizer": "a/b", " optimizer ": "auto"}}, "^`optimizer` is set twice in overrides"),
-            ({"overrides": {"trackers.csv": True, "trackers": {"csv": False}}}, "^`trackers.csv` is set twice in overrides"),
-            ({"overrides": {"trackers.webhook=http://a/?b": "c"}}, "cannot contain `=`"),
-        ):
-            with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): train(**options)
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "a resumed run keeps its settings: leave `lora_rank`, `csv` out"):
-            self.model.train(resume="run/last.folo", lora_rank=8, csv=True)
+        _helpers.assert_raises_regex_all(self, folo.FoloInvalidConfigError, (
+            *((lambda o=options: train(**o), why) for options, why in (
+                ({"lora_alpha": 4, "lora_target": "all_linear"}, "`lora_alpha`, `lora_target` only applies with a lora_rank"),
+                ({"lora_alpha": 4, "lora_rank": 0}, "`lora_alpha` only applies"), ({"csv": 1}, "csv must be a bool"),
+                ({"lora_train_bn": "yes", "lora_rank": 8}, "lora_train_bn must be a bool"),
+                ({"lora_rank": 8, "csv": True, "overrides": {"trackers.csv": False, "lora_rank": 4}}, "`lora_rank`, `trackers.csv` is set twice"),
+                ({"csv": True, "overrides": {"trackers": {"csv": False, "jsonl": True}}}, "^`trackers.csv` is set twice"),
+                ({"webhook": "http://127.0.0.1:9", "lora_rank": 8, "overrides": {" trackers": {"webhook": ""}, "lora_rank ": 0}}, "^`lora_rank`, `trackers.webhook` is set twice"),
+                ({"lora_rank": 8, "lora_target": ["neck"], "overrides": {"lora_target": {"custom_patterns": ["a"]}}}, "^`lora_target` is set twice"),
+                ({"csv": True, "overrides": {"trackers": '{"csv": false}'}}, "^`trackers.csv` is set twice"),
+                ({"csv": True, "overrides": {"trackers": None}}, "^`trackers.csv` is set twice"),
+                ({"overrides": {"optimizer": "a/b", " optimizer ": "auto"}}, "^`optimizer` is set twice in overrides"),
+                ({"overrides": {"trackers.csv": True, "trackers": {"csv": False}}}, "^`trackers.csv` is set twice in overrides"),
+                ({"overrides": {"trackers.webhook=http://a/?b": "c"}}, "cannot contain `=`"),
+            )),
+            (lambda: self.model.train(resume="run/last.folo", lora_rank=8, csv=True), "a resumed run keeps its settings: leave `lora_rank`, `csv` out"),
+        ))
         self.assertEqual(len(self.calls()), 3)
 
     def test_train_from_scratch_and_resume_pick_their_start(self) -> None:
         scratch = folo.Folo("folo2-n", device="cpu", pretrained=False, cli=self.cli)
         self.assertIsNone(scratch.weights)
-        for use in (lambda: scratch.val("data.yaml"), lambda: scratch.export("onnx"), lambda: scratch.info):
-            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "call train\\(\\) first"): use()
-        scratch.train("data.yaml", verbose=False)
-        self.model.train(resume="run/last.folo", verbose=False)
+        _helpers.assert_raises_regex_all(self, folo.FoloInvalidConfigError, (
+            *((fn, "call train\\(\\) first") for fn in (lambda: scratch.val("data.yaml"), lambda: scratch.export("onnx"), lambda: scratch.info)),
+            *((lambda w=w: self.model.train(**w), "data=, or resume=") for w in ({}, {"data": "data.yaml", "resume": "run"})),
+            (lambda: folo.Folo("best.folo", pretrained=False), "architecture such as"),
+        ))
+        scratch.train("data.yaml", verbose=False); self.model.train(resume="run/last.folo", verbose=False)
         self.assertEqual(self.calls(), [
             ["train", "--model=folo2-n", "--data=data.yaml", "--device=cpu", "--json"], ["train", "--resume=run/last.folo", "--json"],
         ])
         self.assertIsNotNone(scratch.weights)
-        for wrong in ({}, {"data": "data.yaml", "resume": "run"}):
-            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "data=, or resume="): self.model.train(**wrong)
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "architecture such as"): folo.Folo("best.folo", pretrained=False)
 
     def test_the_weights_of_a_task_are_trained_for_it(self) -> None:
         weights = _helpers.write_folo_header(self.tmp / "seg.folo", task="segment")
@@ -280,15 +271,15 @@ class TestCliBridge(unittest.TestCase):
         self.assertTrue((self.tmp / "stopped").exists())
 
     def test_video_calls_that_cannot_work_are_refused(self) -> None:
-        for call, why in (
-            (lambda: self.model.track("rtsp://camera/1"), "has no end"), (lambda: self.model.track("a.mp4", persist=True), "in one call"),
-            (lambda: self.model.predict("http://camera/live?file=a.mp4"), "has no end"),
-            (lambda: self.model.track("RTSP://camera/stream.mp4"), "has no end"), (lambda: self.model.predict("rtsps://camera/a.mkv"), "has no end"),
-            (lambda: self.model.predict("https://camera/mjpeg"), "has no end"),
+        _helpers.assert_raises_regex_all(self, folo.FoloInvalidConfigError, (
+            *((lambda s=s, fn=fn: fn(s), "has no end") for fn, s in (
+                (self.model.track, "rtsp://camera/1"), (self.model.predict, "http://camera/live?file=a.mp4"),
+                (self.model.track, "RTSP://camera/stream.mp4"), (self.model.predict, "rtsps://camera/a.mkv"), (self.model.predict, "https://camera/mjpeg"),
+            )),
+            (lambda: self.model.track("a.mp4", persist=True), "in one call"),
             # What the tracker refuses for frames, also when `conf` would lift both thresholds.
             (lambda: self.model.track("a.mp4", conf=0.7, tracker={"low_thresh": 0.3, "high_thresh": 0.2}), "low_thresh .* must not exceed"),
-            (lambda: self.model.track("a.mp4", conf=1.5), "conf must be"),
-            (lambda: self.model.predict("a.mp4", nms_kind="soft"), "`nms_kind` is not available"),
+            (lambda: self.model.track("a.mp4", conf=1.5), "conf must be"), (lambda: self.model.predict("a.mp4", nms_kind="soft"), "`nms_kind` is not available"),
             # Whatever the value is, also one that means "off" for a switch.
             *((lambda name=name, value=value: self.model.track("a.mp4", tracker={name: value}), f"`{name}` is not available")
               for name in ("second_match_iou", "tentative_match_iou") for value in (0.3, 0, False, "x")),
@@ -301,8 +292,7 @@ class TestCliBridge(unittest.TestCase):
             (lambda: self.model.predict("a.mp4", rect="false"), "rect must be a bool"),
             (lambda: self.model.predict("a.mp4", device_id=1, save_video="x.mp4"), "`save_video` is set by"),
             (lambda: self.model.predict("a.mp4", batch=0), "batch must be"),
-        ):
-            with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): call()
+        ))
         with self.assertRaisesRegex(ValueError, "replace the input"): self.model.predict(self.tmp / "a.mp4", save_dir=self.tmp)
         with self.assertRaisesRegex(folo.FoloInvalidImageError, "as the only source") as mixed: self.model.predict(["rtsp://me:secret@camera/1"])
         self.assertNotIn("secret", str(mixed.exception))
@@ -311,16 +301,13 @@ class TestCliBridge(unittest.TestCase):
     def test_int8_weights_are_calibrated_by_the_program(self) -> None:
         plan = self.model.export("folo", int8=True, data="data.yaml", images=16, split="val", dry_run=True)
         result = self.model.export("folo", int8=True, data="data.yaml", images=16, split="val")
-        self.assertEqual((result.path, result.dtype, result.format, result.bytes), (str(self.tmp / "model-int8.folo"), "int8", "folo", 4))
-        self.assertEqual(self.calls(), [[
-            "quantize", f"--model={self.weights}", "--data=data.yaml", "--images=16", "--split=val", "--imgsz=64", f"--output={result.path}",
-            "--json",
-        ]])
-        self.assertEqual(([*plan.steps[0].command[1:], "--json"], plan.ready), (self.calls()[0], True))
+        self.assertEqual((result.path, result.dtype, result.format, result.bytes, self.calls(), [*plan.steps[0].command[1:], "--json"], plan.ready),
+                         (str(self.tmp / "model-int8.folo"), "int8", "folo", 4,
+                          [["quantize", f"--model={self.weights}", "--data=data.yaml", "--images=16", "--split=val", "--imgsz=64", f"--output={result.path}", "--json"]],
+                          self.calls()[0], True))
         wide = folo.Folo(self.weights, imgsz=1280, cli=self.cli)
         self.assertIn("--imgsz=1280", wide.export("folo", int8=True, data="data.yaml", dry_run=True).steps[0].command)
-        wide._cli = self.tmp / "none"
-        plan = wide.export("folo", int8=True, data="data.yaml", dry_run=True)
+        wide._cli = self.tmp / "none"; plan = wide.export("folo", int8=True, data="data.yaml", dry_run=True)
         self.assertEqual((plan.ready, plan.missing), (False, ("the folo program",)))
         with self.assertRaises(folo.FoloCliNotFoundError): wide.export("folo", int8=True, data="data.yaml")
 
@@ -337,32 +324,24 @@ class TestCliBridge(unittest.TestCase):
 
     def test_the_program_is_from_the_build_of_the_named_library(self) -> None:
         def program(folder: str) -> str:
-            path = self.tmp / folder / _cli._exe_name()
-            path.parent.mkdir(parents=True)
-            path.touch(0o755)
+            path = self.tmp / folder / _cli._exe_name(); path.parent.mkdir(parents=True); path.touch(0o755)
             return str(path.resolve())
-
         old, cargo, package = program("old"), program("new/debug"), program("package/_bin")
         for folder in ("new/debug/deps", "package/_libs", "alone"): (self.tmp / folder).mkdir()
-        env = {"FOLO_CLI": "", "FOLO_LIB": "", "PATH": ""}
-        with mock.patch.dict(os.environ, env), mock.patch.object(_cli, "_candidate_paths", lambda name: [self.tmp / "old" / name]):
+        with mock.patch.dict(os.environ, {"FOLO_CLI": "", "FOLO_LIB": "", "PATH": ""}), mock.patch.object(_cli, "_candidate_paths", lambda name: [self.tmp / "old" / name]):
             self.assertEqual(_cli.find_cli(), old)
             for folder, expected in (("new/debug", cargo), ("new/debug/deps", cargo), ("package/_libs", package), ("alone", old), ("missing/too", old)):
                 for lib in (self.tmp / folder, self.tmp / folder / "libfolo_ffi.so"):  # Whether it exists is for the library to say.
                     with self.subTest(lib=lib):
-                        self.assertEqual(_cli.find_cli(lib=lib), expected)
-                        self.assertEqual(_cli.find_cli(folo.Folo(self.weights, lib=lib)._cli), expected)
+                        self.assertEqual((_cli.find_cli(lib=lib), _cli.find_cli(folo.Folo(self.weights, lib=lib)._cli)), (expected, expected))
                         with mock.patch.dict(os.environ, {"FOLO_LIB": str(lib)}): self.assertEqual(_cli.find_cli(), expected)
             if os.name == "posix":  # Windows needs a privilege for links.
-                program("links")
-                link = self.tmp / "links" / _platform_lib_name()
-                link.symlink_to(self.tmp / "new" / "debug" / link.name)
+                program("links"); link = self.tmp / "links" / _platform_lib_name(); link.symlink_to(self.tmp / "new" / "debug" / link.name)
                 for lib in (link, link.parent):  # The library is loaded from new/debug, so the program beside the link is another.
                     with self.subTest(lib=lib): self.assertEqual(_cli.find_cli(lib=lib), cargo)
             os.environ["FOLO_LIB"] = str(self.tmp / "package" / "_libs")
-            self.assertEqual(_cli.find_cli(lib=self.tmp / "new" / "debug"), cargo)
-            self.assertEqual(_cli.find_cli(self.cli, self.tmp / "new" / "debug"), str(self.cli.resolve()))
-            self.assertEqual(folo.Folo(self.weights, lib=self.tmp / "new" / "debug", cli=self.cli)._cli, self.cli)
+            self.assertEqual((_cli.find_cli(lib=self.tmp / "new" / "debug"), _cli.find_cli(self.cli, self.tmp / "new" / "debug"),
+                              folo.Folo(self.weights, lib=self.tmp / "new" / "debug", cli=self.cli)._cli), (cargo, str(self.cli.resolve()), self.cli))
             os.environ["FOLO_CLI"] = str(self.cli)
             self.assertEqual(_cli.find_cli(lib=self.tmp / "new" / "debug"), str(self.cli.resolve()))
 
@@ -372,17 +351,15 @@ class TestCliBridge(unittest.TestCase):
         for name in ("new", "old"):
             programs[name] = _helpers.write_program(self.tmp / name / "folo", _STUB)
             (self.tmp / name / "model.folo").write_bytes(self.weights.read_bytes())
-        masks, exported = _helpers.write_folo_header(self.tmp / "masks.folo", task="segment"), self.tmp / "model.onnx"
+        masks, exported, lib = _helpers.write_folo_header(self.tmp / "masks.folo", task="segment"), self.tmp / "model.onnx", self.tmp / "new"
         exported.touch()
-        lib = self.tmp / "new"
         model = lambda weights=self.weights, **options: folo.Folo(weights, device="cpu", **options)
         runs = {
             "predict": lambda **o: model(**o).predict("clip.mp4"), "val": lambda **o: model(**o).val("data.yaml"),
             "train": lambda **o: model(**o).train("data.yaml", verbose=False), "export": lambda **o: model(masks, **o).export("onnx"),
-            "quantize": lambda **o: model(**o).export("folo", int8=True, data="data.yaml"),
-            "weights": lambda **o: model("folo-n", auto_download=True, **o),
+            "quantize": lambda **o: model(**o).export("folo", int8=True, data="data.yaml"), "weights": lambda **o: model("folo-n", auto_download=True, **o),
+            **({"dataset": lambda **o: model(**o).benchmark("data.yaml")} if _helpers.optional_import("PIL.Image") else {}),
         }
-        if _helpers.optional_import("PIL.Image"): runs["dataset"] = lambda **o: model(**o).benchmark("data.yaml")
         env = {"FOLO_CLI": "", "FOLO_LIB": "", "FOLO_WEIGHTS_DIR": str(self.tmp / "cache")}
         with mock.patch.dict(os.environ, env), mock.patch.object(_cli, "_exe_name", lambda: programs["new"].name), \
                 mock.patch.object(_cli, "_candidate_paths", lambda name: [programs["old"]]), warnings.catch_warnings():
@@ -393,8 +370,7 @@ class TestCliBridge(unittest.TestCase):
                         for file in (*self.tmp.glob("*/calls.jsonl"), *self.tmp.glob("cache/*")): file.unlink()
                         os.environ["FOLO_LIB"] = environment
                         with contextlib.suppress(folo.FoloError, IndexError): run(**options)  # The stub has no answer to some of them.
-                        calls = {path.parent.name: json.loads(path.read_text().splitlines()[-1])[0] for path in self.tmp.glob("*/calls.jsonl")}
-                        self.assertEqual(calls, {named: command})
+                        self.assertEqual({p.parent.name: json.loads(p.read_text().splitlines()[-1])[0] for p in self.tmp.glob("*/calls.jsonl")}, {named: command})
             # These two look for it later, to read the labels.
             expected, later = str(programs["new"].resolve()), mock.Mock(side_effect=EOFError)
             with mock.patch.object(folo.Folo, "detector", mock.Mock(validate=later, classes=["dog"])), mock.patch.object(folo.Folo, "export"):
@@ -408,17 +384,13 @@ class TestCliBridge(unittest.TestCase):
                     self.assertEqual(os.fspath(later.call_args[1]["cli"]), expected)
 
     def test_a_library_without_a_program_never_runs_the_one_of_another_library(self) -> None:
-        (self.tmp / "alone").mkdir()
-        (self.tmp / "other").mkdir()
-        program = _helpers.write_program(self.tmp / "other" / "stand-in", _STUB)
-        masks = _helpers.write_folo_header(self.tmp / "masks.folo", task="segment")
+        for d in ("alone", "other"): (self.tmp / d).mkdir()
+        program, masks = _helpers.write_program(self.tmp / "other" / "stand-in", _STUB), _helpers.write_folo_header(self.tmp / "masks.folo", task="segment")
         env = {"FOLO_CLI": "", "FOLO_LIB": str(self.tmp / "other"), "PATH": "", "FOLO_WEIGHTS_DIR": str(self.tmp / "cache")}
-        with mock.patch.dict(os.environ, env), mock.patch.object(_cli, "_candidate_paths", lambda name: []), \
-                mock.patch.object(_cli, "_exe_name", lambda: program.name):
+        with mock.patch.dict(os.environ, env), mock.patch.object(_cli, "_candidate_paths", lambda name: []), mock.patch.object(_cli, "_exe_name", lambda: program.name):
             # Without a program, a model still opens, and an export that needs none is still planned.
             model, other = (folo.Folo(path, device="cpu", lib=self.tmp / "alone") for path in (self.weights, masks))
-            self.assertTrue(cast(folo.ExportPlan, model.export("onnx", dry_run=True)).ready)
-            self.assertFalse(cast(folo.ExportPlan, other.export("onnx", dry_run=True)).ready)
+            self.assertEqual((cast(folo.ExportPlan, model.export("onnx", dry_run=True)).ready, cast(folo.ExportPlan, other.export("onnx", dry_run=True)).ready), (True, False))
             _helpers.assert_raises_all(self, folo.FoloCliNotFoundError, (
                 lambda: model.val("data.yaml"), lambda: model.predict("clip.mp4"), lambda: model.train("data.yaml", verbose=False),
                 lambda: model.export("folo", int8=True, data="data.yaml"), lambda: other.export("onnx"),
@@ -454,17 +426,14 @@ class TestTrackerOptions(unittest.TestCase):
         thresholds = [dict(zip(("low_thresh", "high_thresh", "new_track_thresh"), v)) for v in product((0.0, 0.5, 0.500000001, 0.7, 1, 1.5, -0.1), repeat=3)]
         others = [{name: value} for name in ("high_thresh", "match_iou", "track_buffer", "min_hits", "class_aware")
                   for value in (0, 1, 7, 2**32 - 1, 2**32, -1, 0.5, 2.0, True, False, "x", float("nan"), [1])]
+        def ok(fn: Any, opts: Dict[str, Any]) -> bool:
+            try: fn(_tracker_settings(opts)); return True
+            except folo.FoloInvalidConfigError: return False
         accepted = 0
         for options in thresholds + others:
-            outcomes = []
-            for check in (lambda s: folo.Tracker(**s).close(), lambda s: track_flags(s, None)):
-                try:
-                    check(_tracker_settings(options))
-                    outcomes.append(True)
-                except folo.FoloInvalidConfigError:
-                    outcomes.append(False)
-            with self.subTest(options): self.assertEqual(outcomes[0], outcomes[1])
-            accepted += all(outcomes)
+            a, b = ok(lambda s: folo.Tracker(**s).close(), options), ok(lambda s: track_flags(s, None), options)
+            with self.subTest(options): self.assertEqual(a, b)
+            accepted += a and b
         self.assertTrue(20 < accepted < len(thresholds + others) - 20)
 
 

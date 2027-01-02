@@ -318,18 +318,15 @@ def main(argv: list[str] | None = None) -> int:
     args = common.cli(_CLI_ARGS, "Fine-tune a FOLO detector through folo serve", argv)
     args.token = args.token or os.environ.get("FOLO_TOKEN")
     names, variants = [s.name for s in datasets.pick(args.datasets)], [v.strip() for v in args.variants.split(",") if v.strip()]
-    if args.compute and args.device not in (None, "auto"):
-        raise SystemExit("--device is for local runs; a cloud run trains on its pod's GPU (device auto)")
-    if not args.compute and args.device is None:
-        raise SystemExit("local runs need --device (cpu, gpu:<n> or auto); cloud runs need --compute")
+    if args.compute and args.device not in (None, "auto"): raise SystemExit("--device is for local runs; a cloud run trains on its pod's GPU (device auto)")
+    if not args.compute and args.device is None: raise SystemExit("local runs need --device (cpu, gpu:<n> or auto); cloud runs need --compute")
     scorer.require(); m = Matrix(args)
     try:
         arch = m.base_model()["arch_name"] if any(common.from_weights(v) for v in variants) else args.arch or "folo-n"
         keys = [common.RunKey("folo", arch, name, v, seed, holdout.split_label(args.holdout_seed, args.holdout_fraction) if v == "holdout" else "")
                 for v in variants for seed in common.parse_seeds(args.scratch_seeds if v == "scratch" else args.seeds) for name in names]
         return run_matrix(m, keys)
-    finally:
-        m.release()
+    finally: m.release()
 
 
 def check_results(m: Matrix, keys: list[common.RunKey]) -> None:

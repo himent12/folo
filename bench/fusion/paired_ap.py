@@ -25,10 +25,8 @@ def _object(pairs):
 
 def _read(path):
     try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f, parse_constant=_number, parse_float=_number, object_pairs_hook=_object)
-    except ValueError as exc:
-        raise ValueError(f"{path}: {exc}") from exc
+        with open(path, encoding="utf-8") as f: return json.load(f, parse_constant=_number, parse_float=_number, object_pairs_hook=_object)
+    except ValueError as exc: raise ValueError(f"{path}: {exc}") from exc
 
 
 def _rows(rows, label):
@@ -39,9 +37,7 @@ def _rows(rows, label):
 
 
 def _id(row, key, label):
-    value = row.get(key)
-    if not is_strict_int(value) or not 0 <= value < 2**63:
-        raise ValueError(f"{label}.{key} must be a nonnegative int64, got {value!r}")
+    if not is_strict_int(value := row.get(key)) or not 0 <= value < 2**63: raise ValueError(f"{label}.{key} must be a nonnegative int64, got {value!r}")
     return value
 
 

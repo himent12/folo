@@ -9,26 +9,19 @@ from typing import Any, Iterable, Mapping
 import numpy as np
 
 _BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
+if _BENCH not in sys.path: sys.path.insert(0, _BENCH)
 from _common import cli  # noqa: E402
 
 IMAGENET_MEAN, IMAGENET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 VIT_DEFAULT_MEAN, VIT_DEFAULT_STD = (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)
-
-SCALE_ROWS_V2_SPEC3: dict[str, tuple[float, float, int]] = {
-    "n": (1.0, 0.25, 768), "s": (1.0, 0.50, 768), "m": (1.0, 0.75, 768), "l": (1.0, 1.00, 512), "x": (1.0, 1.25, 640),
-}
+SCALE_ROWS_V2_SPEC3: dict[str, tuple[float, float, int]] = {"n": (1.0, 0.25, 768), "s": (1.0, 0.50, 768), "m": (1.0, 0.75, 768), "l": (1.0, 1.00, 512), "x": (1.0, 1.25, 640)}
 
 
 def _vit_spec(dim: int, heads: int, hf: str, timm: str, *, depth: int = 12, reg: int = 0, ls: bool = True,
-              mean: tuple[float, float, float] = IMAGENET_MEAN, std: tuple[float, float, float] = IMAGENET_STD,
-              scale: str = "l") -> dict[str, Any]:
-    return {
-        "dim": dim, "depth": depth, "heads": heads, "mlp_ratio": 4, "patch_size": 16, "base_grid": 40,
-        "num_register_tokens": reg, "requires_layer_scale": ls, "norm_mean": mean, "norm_std": std,
-        "default_scale": scale, "default_hf": hf, "default_timm": timm, "license": "Apache-2.0",
-    }
+              mean: tuple[float, float, float] = IMAGENET_MEAN, std: tuple[float, float, float] = IMAGENET_STD, scale: str = "l") -> dict[str, Any]:
+    return {"dim": dim, "depth": depth, "heads": heads, "mlp_ratio": 4, "patch_size": 16, "base_grid": 40,
+            "num_register_tokens": reg, "requires_layer_scale": ls, "norm_mean": mean, "norm_std": std,
+            "default_scale": scale, "default_hf": hf, "default_timm": timm, "license": "Apache-2.0"}
 
 
 VIT_SPECS: dict[str, dict[str, Any]] = {
@@ -44,29 +37,11 @@ _SAFETENSORS_DTYPE = {"F32": np.dtype("<f4"), "F16": np.dtype("<f2"), "F64": np.
 _BACKBONE_MARKERS = ("embeddings.patch_embeddings.", "encoder.layer.", "patch_embed.", "blocks.")
 _WRAPPER_PREFIXES = ("dinov2.", "vit.", "backbone.", "model.", "encoder_model.")
 _HF_STANDARD_CHECKPOINT_NAMES = frozenset({"model.safetensors", "pytorch_model.bin"})
-
-_HF_NORM1_KEYS = (
-    ("norm1.weight", ("norm1.weight", "layernorm_before.weight")),
-    ("norm1.bias", ("norm1.bias", "layernorm_before.bias")),
-)
-_HF_POST_KEYS = (
-    ("norm2.weight", ("norm2.weight", "layernorm_after.weight")),
-    ("norm2.bias", ("norm2.bias", "layernorm_after.bias")),
-    ("fc1.weight", ("mlp.fc1.weight", "intermediate.dense.weight")),
-    ("fc1.bias", ("mlp.fc1.bias", "intermediate.dense.bias")),
-    ("fc2.weight", ("mlp.fc2.weight", "output.dense.weight")),
-    ("fc2.bias", ("mlp.fc2.bias", "output.dense.bias")),
-)
-_TIMM_PRE_KEYS = (
-    ("norm1.weight", "norm1.weight"), ("norm1.bias", "norm1.bias"),
-    ("qkv.weight", "attn.qkv.weight"), ("qkv.bias", "attn.qkv.bias"),
-    ("proj.weight", "attn.proj.weight"), ("proj.bias", "attn.proj.bias"),
-)
-_TIMM_POST_KEYS = (
-    ("norm2.weight", "norm2.weight"), ("norm2.bias", "norm2.bias"),
-    ("fc1.weight", "mlp.fc1.weight"), ("fc1.bias", "mlp.fc1.bias"),
-    ("fc2.weight", "mlp.fc2.weight"), ("fc2.bias", "mlp.fc2.bias"),
-)
+_WB = ("weight", "bias")
+_HF_NORM1_KEYS = tuple((f"norm1.{k}", (f"norm1.{k}", f"layernorm_before.{k}")) for k in _WB)
+_HF_POST_KEYS = tuple((f"{dst}.{k}", (f"{a}.{k}", f"{b}.{k}")) for dst, a, b in (("norm2", "norm2", "layernorm_after"), ("fc1", "mlp.fc1", "intermediate.dense"), ("fc2", "mlp.fc2", "output.dense")) for k in _WB)
+_TIMM_PRE_KEYS = tuple((f"{dst}.{k}", f"{src}.{k}") for dst, src in (("norm1", "norm1"), ("qkv", "attn.qkv"), ("proj", "attn.proj")) for k in _WB)
+_TIMM_POST_KEYS = tuple((f"{dst}.{k}", f"{src}.{k}") for dst, src in (("norm2", "norm2"), ("fc1", "mlp.fc1"), ("fc2", "mlp.fc2")) for k in _WB)
 
 
 def _to_f32_array(x: Any) -> np.ndarray:
@@ -255,22 +230,16 @@ def convert_state_dict(
         if fmt == "hf":
             p = f"encoder.layer.{i}"
             for suffix, cands in _HF_NORM1_KEYS: out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
-            for kind in ("weight", "bias"):
+            for kind in _WB:
                 out[f"{dst}.qkv.{kind}"] = np.ascontiguousarray(np.concatenate([req_any(f"{p}.attention.attention.{part}.{kind}") for part in ("query", "key", "value")], axis=0), dtype="<f4")
-            for kind in ("weight", "bias"):
                 out[f"{dst}.proj.{kind}"] = req_any(f"{p}.attention.output.dense.{kind}")
-            out[f"{dst}.ls1"] = opt_ls(f"{p}.layer_scale1.lambda1")
+            out[f"{dst}.ls1"], out[f"{dst}.ls2"] = opt_ls(f"{p}.layer_scale1.lambda1"), opt_ls(f"{p}.layer_scale2.lambda1")
             for suffix, cands in _HF_POST_KEYS: out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
-            out[f"{dst}.ls2"] = opt_ls(f"{p}.layer_scale2.lambda1")
         else:
             p = f"blocks.{i}"
-            for suffix, key in _TIMM_PRE_KEYS: out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
-            out[f"{dst}.ls1"] = opt_ls(f"{p}.ls1.gamma", f"{p}.gamma_1")
-            for suffix, key in _TIMM_POST_KEYS: out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
-            out[f"{dst}.ls2"] = opt_ls(f"{p}.ls2.gamma", f"{p}.gamma_2")
-
-    for kind in ("weight", "bias"):
-        out[f"backbone.norm.{kind}"] = req_any(f"layernorm.{kind}", f"norm.{kind}") if fmt == "hf" else req_any(f"norm.{kind}")
+            for suffix, key in (*_TIMM_PRE_KEYS, *_TIMM_POST_KEYS): out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
+            out[f"{dst}.ls1"], out[f"{dst}.ls2"] = opt_ls(f"{p}.ls1.gamma", f"{p}.gamma_1"), opt_ls(f"{p}.ls2.gamma", f"{p}.gamma_2")
+    for kind in _WB: out[f"backbone.norm.{kind}"] = req_any(f"layernorm.{kind}", f"norm.{kind}") if fmt == "hf" else req_any(f"norm.{kind}")
 
     # Strict shape verification against VitStaBackbone contract.
     block_shapes = (
@@ -417,24 +386,19 @@ _CLI_SPEC = (
 )
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    return cli(_CLI_SPEC, __doc__, argv)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace: return cli(_CLI_SPEC, __doc__, argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    spec = VIT_SPECS[args.vit_backbone]
+    args = parse_args(argv); spec = VIT_SPECS[args.vit_backbone]; fold_norm = not args.no_fold_imagenet_norm
     cli_mean = _parse_cli_triple(args.norm_mean, name="norm-mean") if args.norm_mean is not None else None
     cli_std = _parse_cli_triple(args.norm_std, name="norm-std", positive=True) if args.norm_std is not None else None
     raw_state, source_id, det_mean, det_std = _load_source_state(args)
     eff_mean = cli_mean if cli_mean is not None else (det_mean if det_mean is not None else tuple(spec["norm_mean"]))
     eff_std = cli_std if cli_std is not None else (det_std if det_std is not None else tuple(spec["norm_std"]))
-    fold_norm = not args.no_fold_imagenet_norm
     tensors = convert_state_dict(raw_state, vit_backbone=args.vit_backbone, fold_norm=fold_norm, mean=eff_mean, std=eff_std)
-    meta = build_folo_metadata(
-        vit_backbone=args.vit_backbone, scale=args.scale, num_classes=args.num_classes, imgsz=args.imgsz,
-        source_model=source_id, source_license=spec["license"], fold_norm=fold_norm, norm_mean=eff_mean, norm_std=eff_std,
-    )
+    meta = build_folo_metadata(vit_backbone=args.vit_backbone, scale=args.scale, num_classes=args.num_classes, imgsz=args.imgsz,
+                               source_model=source_id, source_license=spec["license"], fold_norm=fold_norm, norm_mean=eff_mean, norm_std=eff_std)
     write_folo_safetensors(args.output, meta, tensors, overwrite=args.overwrite)
     print(f"wrote {len(tensors)} tensors ({sum(arr.size for arr in tensors.values()):,} params, {args.vit_backbone}, "
           f"fold_norm={fold_norm}, mean={eff_mean}, std={eff_std}) from {source_id} to {args.output}")

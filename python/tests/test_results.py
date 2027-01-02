@@ -7,75 +7,57 @@ from unittest import mock
 
 import _helpers
 import folo
-from folo.types import EffectiveInference, Timing
+from folo.types import Timing
 
 NAMES = {0: "cat", 1: "dog"}
+CAT = folo.DetectionBox(10.0, 5.0, 30.0, 25.0, 0.9, 0, "cat")
+DOG = folo.DetectionBox(50.0, 10.0, 90.0, 40.0, 0.5, 1, "dog")
 
 
 def prediction(*boxes: folo.DetectionBox, width: int = 100, height: int = 50) -> folo.PredictionResult:
-    return folo.PredictionResult(width, height, boxes, Timing(1.0, 2.0, 3.0, 6.0), "cpu", "f32", EffectiveInference.from_dict({}))
-
-
-CAT = folo.DetectionBox(10.0, 5.0, 30.0, 25.0, 0.9, 0, "cat")
-DOG = folo.DetectionBox(50.0, 10.0, 90.0, 40.0, 0.5, 1, "dog")
+    return _helpers.make_prediction(*boxes, width=width, height=height, timing=Timing(1.0, 2.0, 3.0, 6.0))
 
 
 class TestResults(unittest.TestCase):
     def test_boxes_columns_indexing_and_normalized_coordinates(self) -> None:
         boxes = folo.Results(prediction(CAT, DOG), NAMES).boxes
-        self.assertEqual((len(boxes), boxes.cls, boxes.conf, boxes.id, boxes.is_track), (2, [0, 1], [0.9, 0.5], None, False))
-        self.assertEqual(boxes.xyxy, [(10.0, 5.0, 30.0, 25.0), (50.0, 10.0, 90.0, 40.0)])
-        self.assertEqual(boxes.xywh[0], (20.0, 15.0, 20.0, 20.0))
-        # x is divided by the width and y by the height, also when they differ.
-        self.assertEqual(boxes.xyxyn[1], (0.5, 0.2, 0.9, 0.8))
-        self.assertEqual(boxes.xywhn[0], (0.2, 0.3, 0.2, 0.4))
-        self.assertEqual((list(boxes), boxes[1], boxes[-1:].cls), ([CAT, DOG], DOG, [1]))
-        self.assertEqual(boxes.data[0], (10.0, 5.0, 30.0, 25.0, 0.9, 0.0))
+        self.assertEqual((len(boxes), boxes.cls, boxes.conf, boxes.id, boxes.is_track, boxes.xyxy, boxes.xywh[0], boxes.xyxyn[1], boxes.xywhn[0], list(boxes), boxes[1], boxes[-1:].cls, boxes.data[0]),
+                         (2, [0, 1], [0.9, 0.5], None, False, [(10.0, 5.0, 30.0, 25.0), (50.0, 10.0, 90.0, 40.0)], (20.0, 15.0, 20.0, 20.0), (0.5, 0.2, 0.9, 0.8), (0.2, 0.3, 0.2, 0.4), [CAT, DOG], DOG, [1], (10.0, 5.0, 30.0, 25.0, 0.9, 0.0)))
 
     def test_tracked_boxes_have_ids_everywhere(self) -> None:
         moved = folo.DetectionBox(11.0, 5.0, 31.0, 25.0, 0.9, 0, "cat", track_id=7, age=2, hits=2)
         result = folo.Results(prediction(CAT, DOG), NAMES, tracks=folo.TrackResult(1, 1, 0, (moved,)))
-        self.assertEqual((result.boxes.id, result.boxes.xyxy, result.summary()[0]["track_id"]), ([7], [moved.xyxy], 7))
-        self.assertEqual(result.boxes.data[0][4:], (7.0, 0.9, 0.0))
-        # A frame that lost every track is still a tracked one, so a loop over the ids works on every frame.
         empty = folo.Results(prediction(CAT), NAMES, tracks=folo.TrackResult(2, 0, 1, ()))
-        self.assertEqual((empty.boxes.is_track, empty.boxes.id, empty.boxes[:1].id), (True, [], []))
-        self.assertEqual(folo.Boxes((moved,), (50, 100), NAMES).id, [7])
+        self.assertEqual((result.boxes.id, result.boxes.xyxy, result.summary()[0]["track_id"], result.boxes.data[0][4:],
+                          empty.boxes.is_track, empty.boxes.id, empty.boxes[:1].id, folo.Boxes((moved,), (50, 100), NAMES).id),
+                         ([7], [moved.xyxy], 7, (7.0, 0.9, 0.0), True, [], [], [7]))
         if _helpers.optional_import("numpy"): self.assertEqual((empty.boxes.numpy().shape, result.boxes.numpy().shape), ((0, 7), (1, 7)))
 
     def test_summary_json_speed_and_one_line_text(self) -> None:
         result = folo.Results(prediction(CAT, CAT, DOG), NAMES, path="a.jpg")
-        self.assertEqual(json.loads(result.to_json()), result.summary())
-        self.assertEqual(result.summary()[2], {"name": "dog", "class": 1, "confidence": 0.5, "box": {"x1": 50.0, "y1": 10.0, "x2": 90.0, "y2": 40.0}})
-        self.assertEqual(result.summary(normalize=True)[2]["box"]["y2"], 0.8)
-        self.assertEqual((result.verbose(), result.orig_shape), ("2 cat, 1 dog, 6.0 ms", (50, 100)))
-        self.assertEqual(result.speed, {"preprocess": 1.0, "inference": 2.0, "postprocess": 3.0})
+        self.assertEqual((json.loads(result.to_json()), result.summary()[2], result.summary(normalize=True)[2]["box"]["y2"], result.verbose(), result.orig_shape, result.speed),
+                         (result.summary(), {"name": "dog", "class": 1, "confidence": 0.5, "box": {"x1": 50.0, "y1": 10.0, "x2": 90.0, "y2": 40.0}},
+                          0.8, "2 cat, 1 dog, 6.0 ms", (50, 100), {"preprocess": 1.0, "inference": 2.0, "postprocess": 3.0}))
 
     def test_a_result_is_not_a_list_and_is_true_without_detections(self) -> None:
         empty = folo.Results(prediction(), NAMES)
-        self.assertTrue(empty)
-        self.assertEqual((len(empty), empty.to_json(), empty.boxes.is_track), (0, "[]", False))
-        self.assertIn("no detections", empty.verbose())
+        self.assertTrue(empty); self.assertEqual((len(empty), empty.to_json(), empty.boxes.is_track), (0, "[]", False)); self.assertIn("no detections", empty.verbose())
         for use in (lambda: empty[0], lambda: iter(empty), lambda: [r for r in empty]):
             with self.assertRaisesRegex(TypeError, "one image gives one Results"): use()
 
     def test_numpy_rows(self) -> None:
         if _helpers.optional_import("numpy") is None: self.skipTest("NumPy not installed")
-        self.assertEqual(folo.Results(prediction(CAT, DOG), NAMES).boxes.numpy().shape, (2, 6))
-        self.assertEqual(folo.Results(prediction(), NAMES).boxes.numpy().shape, (0, 6))
+        self.assertEqual((folo.Results(prediction(CAT, DOG), NAMES).boxes.numpy().shape, folo.Results(prediction(), NAMES).boxes.numpy().shape), ((2, 6), (0, 6)))
 
     def test_yolo_labels(self) -> None:
-        tmp = _helpers.temp_dir(self, "txt")
-        path = tmp / "labels" / "a.txt"
-        self.assertEqual(folo.Results(prediction(CAT, DOG), NAMES).save_txt(path), str(path))
-        self.assertEqual(path.read_text(), "0 0.200000 0.300000 0.200000 0.400000\n1 0.700000 0.500000 0.400000 0.600000\n")
+        path = _helpers.temp_dir(self, "txt") / "labels" / "a.txt"
+        self.assertEqual((folo.Results(prediction(CAT, DOG), NAMES).save_txt(path), path.read_text()),
+                         (str(path), "0 0.200000 0.300000 0.200000 0.400000\n1 0.700000 0.500000 0.400000 0.600000\n"))
         # Tracks may leave the image, and labels must not.
-        half_out = folo.DetectionBox(-10.0, 0.0, 10.0, 50.0, 0.5, 1, "dog", track_id=4)
-        gone = folo.DetectionBox(-20.0, 0.0, -10.0, 50.0, 0.5, 1, "dog", track_id=5)
-        folo.Results(prediction(), NAMES, tracks=folo.TrackResult(1, 2, 0, (half_out, gone))).save_txt(path, save_conf=True)
+        tracks = (folo.DetectionBox(-10.0, 0.0, 10.0, 50.0, 0.5, 1, "dog", track_id=4), folo.DetectionBox(-20.0, 0.0, -10.0, 50.0, 0.5, 1, "dog", track_id=5))
+        folo.Results(prediction(), NAMES, tracks=folo.TrackResult(1, 2, 0, tracks)).save_txt(path, save_conf=True)
         self.assertEqual(path.read_text(), "1 0.050000 0.500000 0.100000 1.000000 0.500000 4\n")
-        folo.Results(prediction(), NAMES).save_txt(path)
-        self.assertEqual(path.read_text(), "")
+        folo.Results(prediction(), NAMES).save_txt(path); self.assertEqual(path.read_text(), "")
 
     def test_data_frame_rows_and_the_hint_without_pandas(self) -> None:
         result, frame = folo.Results(prediction(CAT), NAMES), mock.Mock()

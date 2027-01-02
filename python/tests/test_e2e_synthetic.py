@@ -13,31 +13,19 @@ from folo.errors import FoloInvalidConfigError, FoloInvalidHandleError, FoloInva
 
 
 class TestSyntheticEndToEnd(unittest.TestCase):
-    _tmp_dir: Optional[Path] = None
-    _model_path: Optional[Path] = None
-    _cli_path: Optional[Path] = None
-    _img_a_path: Optional[Path] = None
-    _img_b_path: Optional[Path] = None
-    _img_a_rgb: bytes = b""
-    _img_b_rgb: bytes = b""
+    _tmp_dir = _model_path = _cli_path = _img_a_path = _img_b_path = None
+    _img_a_rgb = _img_b_rgb = b""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp_dir = _helpers.class_temp_dir(cls, "e2e-synth")
         cls._img_a_rgb, cls._img_b_rgb = _helpers.synthetic_rgb_bytes(96, 64), _helpers.synthetic_rgb_bytes(64, 96)
         cls._img_a_path, cls._img_b_path = cls._tmp_dir / "a.png", cls._tmp_dir / "b.png"
-        _helpers.write_rgb_png(cls._img_a_path, cls._img_a_rgb, 96, 64)
-        _helpers.write_rgb_png(cls._img_b_path, cls._img_b_rgb, 64, 96)
-
+        _helpers.write_rgb_png(cls._img_a_path, cls._img_a_rgb, 96, 64); _helpers.write_rgb_png(cls._img_b_path, cls._img_b_rgb, 64, 96)
         cls._cli_path = _helpers.find_folo_cli()
-        if (env_model := os.environ.get("FOLO_TEST_MODEL", "").strip()) and Path(env_model).is_file():
-            cls._model_path = Path(env_model).resolve()
-            return
-        if (run := _helpers.synthetic_run()) is not None:
-            cls._model_path = run.model
-            return
-        if (real_dir := _helpers.real_checkpoints_dir()) is not None:
-            cls._model_path = real_dir / "folo-n.folo"
+        if (env_model := os.environ.get("FOLO_TEST_MODEL", "").strip()) and Path(env_model).is_file(): cls._model_path = Path(env_model).resolve()
+        elif (run := _helpers.synthetic_run()) is not None: cls._model_path = run.model
+        elif (real_dir := _helpers.real_checkpoints_dir()) is not None: cls._model_path = real_dir / "folo-n.folo"
 
     def _require_model(self) -> Path:
         if self._model_path is None or not self._model_path.is_file():
@@ -57,35 +45,27 @@ class TestSyntheticEndToEnd(unittest.TestCase):
             stride = 96 * 3 + 16
             padded = _helpers.pad_rows(self._img_a_rgb, 96 * 3, 64, stride)
             for label, other in (
-                ("__call__", det(self._img_a_path, preset="balanced", conf=0.01, max_det=15)),
-                ("rgb", predict(rgb_a)),
-                ("rgba", predict(folo.ImageInput(bytes(rgba), 96, 64, 4))),
-                ("strided", predict(folo.ImageInput(padded, 96, 64, 3, stride_bytes=stride))),
+                ("__call__", det(self._img_a_path, preset="balanced", conf=0.01, max_det=15)), ("rgb", predict(rgb_a)),
+                ("rgba", predict(folo.ImageInput(bytes(rgba), 96, 64, 4))), ("strided", predict(folo.ImageInput(padded, 96, 64, 3, stride_bytes=stride))),
             ):
-                self.assertEqual((other.width, other.height, other.effective.preset), (96, 64, "balanced"), label)
-                self.assertEqual(other.boxes, res_file.boxes, f"box mismatch for {label}")
+                self.assertEqual((other.width, other.height, other.effective.preset, other.boxes), (96, 64, "balanced", res_file.boxes), label)
                 self.assertGreaterEqual(other.timing.total_ms, 0.0)
 
             batch = partial(det.predict_batch, preset="fast", conf=0.01, max_det=10)
             batch_files, batch_mem, batch_mixed = batch([self._img_a_path, self._img_b_path]), batch([rgb_a, rgb_b]), batch([self._img_a_path, rgb_b])
-            self.assertEqual([r.boxes for r in batch_files], [r.boxes for r in batch_mem])
-            self.assertEqual([r.width for r in batch_mixed], [96, 64])
-            self.assertEqual(det.predict_batch([], preset="fast"), [])
             runs = batch(iter([rgb_a, rgb_b, self._img_b_path, self._img_a_path, rgb_b]), rect=True)
-            self.assertEqual([r.width for r in runs], [96, 64, 64, 96, 64])
+            self.assertEqual(([r.boxes for r in batch_files], [r.width for r in batch_mixed], det.predict_batch([], preset="fast"), [r.width for r in runs]),
+                             ([r.boxes for r in batch_mem], [96, 64], [], [96, 64, 64, 96, 64]))
 
             _helpers.assert_raises_all(self, FoloInvalidConfigError, (
-                lambda: det.predict_batch(str(self._img_a_path)),
-                lambda: det.predict_batch([], preset="turbo"),
+                lambda: det.predict_batch(str(self._img_a_path)), lambda: det.predict_batch([], preset="turbo"),
                 lambda: det.predict(self._img_a_path, per_class_conf={0: 0.2, "0": 0.9}),
             ))
             if self._cli_path is not None:
-                boxes = _helpers.cli_boxes(self._cli_path, model, self._img_a_path, "balanced", "--conf", "0.01", "--max-det", "15")
-                _helpers.assert_boxes_match_json(self, res_file.boxes, boxes, label="synth/cli", check_name=False)
+                _helpers.assert_boxes_match_json(self, res_file.boxes, _helpers.cli_boxes(self._cli_path, model, self._img_a_path, "balanced", "--conf", "0.01", "--max-det", "15"), label="synth/cli", check_name=False)
 
         self.assertTrue(det.closed)
-        with self.assertRaises(FoloInvalidHandleError):
-            det.predict(self._img_a_path)
+        with self.assertRaises(FoloInvalidHandleError): det.predict(self._img_a_path)
 
     def test_profile_export_and_optional_numpy_pillow_interop(self) -> None:
         model = self._require_model()

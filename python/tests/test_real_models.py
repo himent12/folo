@@ -16,8 +16,7 @@ _PRESETS = (("fast", "fast"), ("balanced", "default"), ("accurate", "accurate"))
 
 class TestRealPublishedModels(unittest.TestCase):
     def _require_assets(self) -> Path:
-        if (d := _helpers.real_checkpoints_dir()) is None:
-            self.skipTest("set FOLO_REAL_CHECKPOINTS_DIR to a directory with folo-n.folo, folo-s.folo, and coco_139_rgb.png")
+        if (d := _helpers.real_checkpoints_dir()) is None: self.skipTest("set FOLO_REAL_CHECKPOINTS_DIR to a directory with folo-n.folo, folo-s.folo, and coco_139_rgb.png")
         return d
 
     def test_exact_box_parity_against_cli_and_golden_on_cpu_and_gpu(self) -> None:
@@ -53,19 +52,16 @@ class TestRealPublishedModels(unittest.TestCase):
 
             if has_gpu:
                 with folo.Detector(weights, device="gpu:0", precision="f32") as gdet:
-                    self.assertEqual(gdet.info.device, "gpu:0")
-                    self.assertIsNotNone(gdet.info.adapter)
+                    self.assertEqual(gdet.info.device, "gpu:0"); self.assertIsNotNone(gdet.info.adapter)
                     for preset, golden_tag in _PRESETS:
-                        gres = gdet.predict(img_path, preset=preset)
-                        self.assertGreaterEqual(len(gres), 10)
+                        gres = gdet.predict(img_path, preset=preset); self.assertGreaterEqual(len(gres), 10)
                         if (gp := assets / f"{model_name}-{golden_tag}-expect.json").is_file():
                             golden = _helpers.prediction_boxes(gp.read_text("utf-8"))
                             self.assertEqual((len(gres), gres[0].class_id), (len(golden), int(golden[0]["class"])))
                             self.assertAlmostEqual(gres[0].conf, float(golden[0]["score"]), delta=1e-2)
                             self.assertAlmostEqual(gres[0].x1, float(golden[0]["x1"]), delta=2.0)
                     prof = gdet.profile(img_path, budget_ms=50.0, warmup=1, repeats=3)
-                    self.assertEqual((prof.device, prof.checkpoint_profile, prof.probe_width, prof.probe_height, len(prof.presets)),
-                                     ("gpu:0", "coco_o2m", 640, 426, 3))
+                    self.assertEqual((prof.device, prof.checkpoint_profile, prof.probe_width, prof.probe_height, len(prof.presets)), ("gpu:0", "coco_o2m", 640, 426, 3))
                     self.assertIn(prof.recommended, ("fast", "balanced", "accurate"))
                     self.assertTrue(all(e.fps > 0.0 and e.mean_detections > 0.0 for e in prof.presets))
 

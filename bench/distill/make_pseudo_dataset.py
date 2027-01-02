@@ -89,8 +89,7 @@ def load_per_class_conf(path: Path | None, class_names: list[str] | None = None)
     raise ValueError(f"Unsupported per-class threshold JSON in {path}")
 
 
-def _link_or_copy(src: Path, dst: Path, mode: str) -> None:
-    link_or_copy(src, dst, copy_meta=True, mode=mode, allow_symlink=True)
+def _link_or_copy(src: Path, dst: Path, mode: str) -> None: link_or_copy(src, dst, copy_meta=True, mode=mode, allow_symlink=True)
 
 
 def _extract_categories(train_data: dict[str, Any] | None, categories_path: Path | None, predictions_classes: dict[int, str]):
@@ -120,9 +119,7 @@ def load_predictions(
 ) -> tuple[list[dict[str, Any]], dict[int, str]]:
     """Load predictions into normalized records: `{image_id, file_name, path, width, height, boxes}`."""
     info_by_id = {int(im["id"]): im for im in (read_json(unlabeled_info).get("images", []) if unlabeled_info else ())}
-    records_by_key, seen_stems, seen_classes = {}, {}, {}
-    coco_grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    saw_coco_file = False
+    records_by_key, seen_stems, seen_classes, coco_grouped, saw_coco_file = {}, {}, {}, defaultdict(list), False
 
     def _register(raw_name: str, path: Path, image_id: int | None, width: int, height: int, boxes: list[dict[str, Any]]) -> None:
         if check_content and not _source_is_file(path): raise FileNotFoundError(f"Missing unlabeled source image: {path}")
@@ -139,9 +136,7 @@ def load_predictions(
         if _detect_prediction_format(pred_path) == "jsonl":
             with pred_path.open("r", encoding="utf-8") as f:
                 for line in f:
-                    if not (s := line.strip()): continue
-                    obj = json.loads(s)
-                    if obj.get("event") not in (None, "prediction"): continue
+                    if not (s := line.strip()) or (obj := json.loads(s)).get("event") not in (None, "prediction"): continue
                     file_str, im_meta = str(obj["file"]), obj["image"]
                     w, h = int(im_meta["width"]), int(im_meta["height"])
                     if w <= 0 or h <= 0: raise ValueError(f"Invalid image dimensions ({w}x{h}) for {file_str!r} in {pred_path}")
@@ -175,7 +170,6 @@ def load_predictions(
                 raise ValueError("Content checks for relative COCO filenames require --unlabeled-dir")
             path = (_source_path(unlabeled_dir, Path(fn)) if check_content else unlabeled_dir / fn) if unlabeled_dir is not None else Path(fn)
             _register(fn, path, img_id, w, h, boxes)
-
     return [records_by_key[k] for k in sorted(records_by_key)], seen_classes
 
 
@@ -232,7 +226,7 @@ def build_dataset(
 ) -> dict[str, Any]:
     """Convert teacher predictions (+ optional real train2017) into a clean YOLO or COCO split."""
     if fmt not in ("yolo", "coco"): raise ValueError(f"Unsupported format {fmt!r}; expected 'yolo' or 'coco'")
-    if isinstance(min_conf, bool) or not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0): raise ValueError(f"--min-conf must be finite in [0, 1], got {min_conf}")
+    check_unit_float(min_conf, "--min-conf")
     validate_active_conf(min_conf, min_active_conf, soft_scores)
     if not math.isfinite(min_box_px) or min_box_px <= 0.0: raise ValueError(f"--min-box-px must be finite and > 0, got {min_box_px}")
     for flag, val in (("--class-topk", class_topk), ("--max-det-per-image", max_det_per_image)):
@@ -301,8 +295,7 @@ def build_dataset(
     for d in ((images_out, labels_out) if fmt == "yolo" else ((output_dir / "annotations", *([images_out] if link_mode != "none" else ())))):
         d.mkdir(parents=True, exist_ok=True)
 
-    coco_images, coco_annotations, soft_score_records = [], [], []
-    next_img_id, real_images, real_boxes = 1, 0, 0
+    coco_images, coco_annotations, soft_score_records, next_img_id, real_images, real_boxes = [], [], [], 1, 0, 0
 
     def append_coco_box(image_id, category_id, x, y, bw, bh, crowd, is_pseudo, score):
         coco_annotations.append({

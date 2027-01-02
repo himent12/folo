@@ -30,21 +30,15 @@ def _write_dummy_jpg(path: Path) -> Path:
 
 def _with_jpeg_exif(raw_bytes: bytes, orientation: int | None) -> bytes:
     """Return JPEG bytes with APP1 EXIF stripped (None) or replaced by the given orientation tag without re-encoding."""
-    if raw_bytes[:2] != b"\xff\xd8":
-        raise ValueError("expected JPEG bytes starting with SOI")
-    out = bytearray(raw_bytes[:2])
+    if raw_bytes[:2] != b"\xff\xd8": raise ValueError("expected JPEG bytes starting with SOI")
+    out, i = bytearray(raw_bytes[:2]), 2
     if orientation is not None:
         from PIL import Image
-        exif = Image.Exif()
-        exif[274] = orientation
-        payload = exif.tobytes()
+        exif = Image.Exif(); exif[274] = orientation; payload = exif.tobytes()
         out.extend(b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload)
-    i = 2
     while i + 4 <= len(raw_bytes) and raw_bytes[i] == 0xFF and raw_bytes[i + 1] != 0xDA:
-        marker = raw_bytes[i + 1]
-        length = int.from_bytes(raw_bytes[i + 2 : i + 4], "big")
-        if marker != 0xE1:
-            out.extend(raw_bytes[i : i + 2 + length])
+        marker, length = raw_bytes[i + 1], int.from_bytes(raw_bytes[i + 2 : i + 4], "big")
+        if marker != 0xE1: out.extend(raw_bytes[i : i + 2 + length])
         i += 2 + length
     out.extend(raw_bytes[i:])
     return bytes(out)
@@ -85,13 +79,10 @@ class TeacherCase(TempDirCase):
         from unittest.mock import patch
         import teacher_data
         self.assertEqual((teacher_data.VAL_COUNT, teacher_data.DEV_COUNT), (5000, 1024))
-        sizes = patch.multiple(teacher_data, VAL_COUNT=3, DEV_COUNT=2)
-        sizes.start()
-        self.addCleanup(sizes.stop)
+        sizes = patch.multiple(teacher_data, VAL_COUNT=3, DEV_COUNT=2); sizes.start(); self.addCleanup(sizes.stop)
         self.val, self.dev = self.root / "val.json", self.root / "dev.json"
         for path, start, count in [(self.val, 10000, 3), (self.dev, 20000, 2)]:
-            _write_json(path, {"images": [{"id": i, "file_name": f"hold{i}.jpg"}
-                                          for i in range(start, start + count)]})
+            _write_json(path, {"images": [{"id": i, "file_name": f"hold{i}.jpg"} for i in range(start, start + count)]})
         self.im = dict(id=42, file_name="patch1/obj42.jpg", width=100, height=60)
         self.source = _write_dummy_jpg(self.root / self.im["file_name"])
         self.ann = _write_json(self.root / "source.json", {
@@ -102,8 +93,7 @@ class TeacherCase(TempDirCase):
                      "--annotations", str(self.ann), "--images-root", str(self.root)]
 
     def invoke(self, module, *extra):
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            module.main([*self.argv, *map(str, extra)])
+        with contextlib.redirect_stdout(io.StringIO()) as output: module.main([*self.argv, *map(str, extra)])
         self.summary = json.loads(output.getvalue())
         return json.loads(self.out.read_text(encoding="utf-8"))
 
