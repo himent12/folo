@@ -212,6 +212,45 @@ impl OmniModel for LatentOmniModel {
 }
 
 #[inline]
+pub(crate) fn delta_n3_or_zeros(n3: &Tensor, prev_n3: Option<&Tensor>) -> Result<Tensor> {
+    match prev_n3 {
+        Some(prev) => Ok(n3.sub(prev)?),
+        None => Ok(Tensor::zeros_with(n3.dims(), n3.dtype(), n3.device())?),
+    }
+}
+
+/// Decode a batch of host symlog rewards (`len == k`) and 2-class done logits (`len == 2 * k`).
+pub(super) fn decode_batch_rewards_and_dones(
+    rew_host: Option<&[f32]>,
+    done_host: Option<&[f32]>,
+    k: usize,
+    caller: &str,
+) -> Result<OptF32Pair> {
+    let rewards = rew_host
+        .map(|vals| {
+            ensure_omni!(vals.len() == k, "{caller}: reward_tensor len {} != expected {k}", vals.len());
+            decode_symlog_rewards(vals, caller)
+        })
+        .transpose()?;
+    let done_probs = done_host
+        .map(|vals| {
+            ensure_omni!(
+                vals.len() == 2 * k,
+                "{caller}: done_logits len {} != 2 * expected ({})",
+                vals.len(),
+                2 * k
+            );
+            vals.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[l0, l1]| Ok(helpers::done_and_alive_probs_f64(l0, l1, caller)?.0 as f32))
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    Ok((rewards, done_probs))
+}
+
+#[inline]
 pub(super) fn cast_dtype(t: Tensor, dtype: DType) -> Result<Tensor> {
     if t.dtype() == dtype { Ok(t) } else { Ok(t.to_dtype(dtype)?) }
 }

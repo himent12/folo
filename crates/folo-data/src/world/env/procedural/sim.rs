@@ -214,19 +214,21 @@ impl SimState {
         let pad = (r + 0.02).min(0.45);
         let (lo, hi) = (pad, (1.0 - pad).max(pad + 0.01));
         let (mut fallback, clear_r) = ((0.5, 0.5), r + spec.player.radius + 0.08);
+        let (lo_band, hi_band) = ((lo + 0.14).min(hi), (hi - 0.14).max(lo));
+        let (top_hi, bot_lo) = (0.25f32.clamp(lo + 0.01, hi), 0.75f32.clamp(lo, hi - 0.01));
         for _ in 0..24 {
             let (x, y) = match region {
                 Anywhere => (self.rng.uniform(lo, hi), self.rng.uniform(lo, hi)),
                 Edges => match self.rng.below(4) {
-                    0 => (self.rng.uniform(lo, hi), self.rng.uniform(lo, (lo + 0.14).min(hi))),
-                    1 => (self.rng.uniform(lo, hi), self.rng.uniform((hi - 0.14).max(lo), hi)),
-                    2 => (self.rng.uniform(lo, (lo + 0.14).min(hi)), self.rng.uniform(lo, hi)),
-                    _ => (self.rng.uniform((hi - 0.14).max(lo), hi), self.rng.uniform(lo, hi)),
+                    0 => (self.rng.uniform(lo, hi), self.rng.uniform(lo, lo_band)),
+                    1 => (self.rng.uniform(lo, hi), self.rng.uniform(hi_band, hi)),
+                    2 => (self.rng.uniform(lo, lo_band), self.rng.uniform(lo, hi)),
+                    _ => (self.rng.uniform(hi_band, hi), self.rng.uniform(lo, hi)),
                 },
-                Top => (self.rng.uniform(lo, hi), self.rng.uniform(lo, 0.25f32.clamp(lo + 0.01, hi))),
-                Bottom => (self.rng.uniform(lo, hi), self.rng.uniform(0.75f32.clamp(lo, hi - 0.01), hi)),
-                Left => (self.rng.uniform(lo, 0.25f32.clamp(lo + 0.01, hi)), self.rng.uniform(lo, hi)),
-                Right => (self.rng.uniform(0.75f32.clamp(lo, hi - 0.01), hi), self.rng.uniform(lo, hi)),
+                Top => (self.rng.uniform(lo, hi), self.rng.uniform(lo, top_hi)),
+                Bottom => (self.rng.uniform(lo, hi), self.rng.uniform(bot_lo, hi)),
+                Left => (self.rng.uniform(lo, top_hi), self.rng.uniform(lo, hi)),
+                Right => (self.rng.uniform(bot_lo, hi), self.rng.uniform(lo, hi)),
                 Center => {
                     let c_lo = 0.30f32.clamp(lo, hi - 0.02);
                     let c_hi = 0.70f32.clamp(c_lo + 0.01, hi);

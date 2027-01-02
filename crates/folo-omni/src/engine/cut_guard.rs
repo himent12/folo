@@ -12,7 +12,7 @@ use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
 use super::helpers::{Fnv1a64, validate_rgb24_image};
-use crate::error::{Result, builder_setters, check_ge1, check_unit_open_lo_f32, ensure_omni, pub_accessors};
+use crate::error::{Result, builder_setters, check_fields, pub_accessors};
 
 /// Number of uniform bins per RGB channel (`256 / 16 = 16` values per bin).
 const HIST_BINS: usize = 16;
@@ -85,15 +85,13 @@ impl SceneCutGuardConfig {
 
     /// Validate all threshold, ratio, and cooldown invariants (even when `enabled == false`).
     pub fn validate(&self) -> Result<()> {
-        const CTX: &str = "SceneCutGuardConfig";
-        check_unit_open_lo_f32(CTX, "l1_threshold", self.l1_threshold)?;
-        check_unit_open_lo_f32(CTX, "hist_threshold", self.hist_threshold)?;
-        ensure_omni!(
-            self.adaptive_ratio.is_finite() && self.adaptive_ratio >= 1.0,
-            "{CTX}: adaptive_ratio must be finite and >= 1.0, got {}",
-            self.adaptive_ratio
+        check_fields!(
+            self,
+            "SceneCutGuardConfig",
+            unit_open_lo: [l1_threshold, hist_threshold],
+            ge_f32: [(adaptive_ratio, 1.0)],
+            ge1: [min_shot_len],
         );
-        check_ge1(CTX, "min_shot_len", self.min_shot_len)?;
         Ok(())
     }
 }

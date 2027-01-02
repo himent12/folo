@@ -182,7 +182,9 @@ pub(crate) fn validate_family_and_spec(
     Ok(())
 }
 
-pub(crate) fn build_custom_metadata<T: Serialize>(
+/// Build a [`CustomMetadata`] header with optional JSON metrics.
+#[doc(hidden)]
+pub fn build_custom_metadata<T: Serialize>(
     task: TaskKind,
     kind: FileKind,
     arch: impl Into<String>,
@@ -194,7 +196,9 @@ pub(crate) fn build_custom_metadata<T: Serialize>(
     Ok(cm)
 }
 
-pub(crate) fn write_module_to_bytes(fm: &FileMetadata, module: &dyn Module) -> Result<Vec<u8>> {
+/// Serialise `module` with `fm` into an in-memory `.folo` byte buffer.
+#[doc(hidden)]
+pub fn write_module_to_bytes(fm: &FileMetadata, module: &dyn Module) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     write_weights_any(&mut buf, fm, module)?;
     Ok(buf)

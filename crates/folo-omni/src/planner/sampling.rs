@@ -5,11 +5,11 @@ use std::cmp::Ordering;
 
 use folo_core::rng::Rng;
 use folo_data::world::{Action, ActionSpace};
-use folo_world::planner::{DistState, DistWarmStart};
+use folo_world::planner::{DistState, DistWarmStart, finalize_plan_result};
 use folo_world::{PlanResult, PlannerKind};
 
 use crate::engine::OmniModel;
-use crate::error::Result;
+use crate::error::{Result, world_to_omni_err};
 
 use super::mixed::{RootPolicyCache, evaluate_mixed_omni_trajectories};
 use super::scoring::{
@@ -394,16 +394,8 @@ pub(crate) fn finalize_plan(
     branches_evaluated: usize,
     imagined_steps: usize,
 ) -> Result<PlanResult> {
-    let expected_return = checked_f64_to_f32(ret, &format!("{label} expected_return"))?;
-    let survival_prob = checked_f64_to_f32(surv.clamp(0.0, 1.0), &format!("{label} survival_prob"))?;
-    Ok(PlanResult {
-        best_action: action_sequence[0].clone(),
-        action_sequence,
-        expected_return,
-        survival_prob,
-        branches_evaluated,
-        imagined_steps,
-    })
+    finalize_plan_result(action_sequence, ret, surv, branches_evaluated, imagined_steps, label)
+        .map_err(world_to_omni_err)
 }
 
 #[allow(clippy::too_many_arguments)]

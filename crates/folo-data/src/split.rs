@@ -2,7 +2,7 @@
 
 use crate::convert::{Converted, convert};
 use crate::dataset::{Dataset, FileDataset, ImageEntry, LoadReport, LoadedDataset};
-use crate::error::{Result, bail_cfg};
+use crate::error::{Result, bail_cfg, ensure_cfg};
 use crate::rng::Rng;
 use crate::{Format, Split};
 use std::collections::BTreeMap;
@@ -88,9 +88,7 @@ pub fn split_indices<D: Dataset + ?Sized>(dataset: &D, config: &SplitConfig) -> 
 pub fn stratified_indices(sample_classes: &[Vec<u32>], config: &SplitConfig) -> Result<SplitIndices> {
     config.validate()?;
     let n = sample_classes.len();
-    if n == 0 {
-        bail_cfg!("cannot split an empty dataset (0 samples)");
-    }
+    ensure_cfg!(n > 0, "cannot split an empty dataset (0 samples)");
 
     let raw = config.ratios();
     let sum: f64 = raw.iter().sum();
@@ -233,14 +231,7 @@ fn pick_split(
     if co_len == 1 {
         return co[0];
     }
-    let max_cap = co[..co_len].iter().map(|&s| cap[s]).max().unwrap_or(0);
-    let (mut tied, mut tied_len) = ([0usize; 3], 0usize);
-    for &s in &co[..co_len] {
-        if cap[s] == max_cap {
-            tied[tied_len] = s;
-            tied_len += 1;
-        }
-    }
+    let (tied, tied_len) = best_by_score(&co[..co_len], |s| Some(cap[s] as f64));
     if tied_len == 1 { tied[0] } else { tied[rng.below(tied_len)] }
 }
 

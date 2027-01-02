@@ -4,10 +4,15 @@ use super::*;
 use crate::world::env::{Environment, discrete_space as discrete, unit_continuous_space as cont_space};
 use crate::world::types::{Action, DoneFlag, event};
 
+fn step_d(env: &mut ProceduralEnv, act: u32) -> StepOut {
+    env.step(&Action::Discrete(act))
+}
+fn step_c(env: &mut ProceduralEnv, vals: &[f32]) -> StepOut {
+    env.step(&Action::Continuous(vals.to_vec()))
+}
 fn cont2(names: [&str; 2]) -> crate::world::types::ActionSpace {
     cont_space(&names)
 }
-
 fn wall(x: f32, y: f32, w: f32, h: f32, solid: bool, deadly: bool) -> ProceduralWall {
     ProceduralWall { x, y, w, h, solid, deadly }
 }
@@ -36,14 +41,12 @@ fn black_theme() -> ProceduralTheme {
 fn has_ev(out: &StepOut, mask: u32) -> bool {
     (out.info.events & mask) == mask
 }
-
 fn wall_spec(start_pos: [f32; 2], radius: f32, speed: f32, hp: u32) -> ProceduralEnvSpec {
     let mut spec = single_spec(ent("marker", ProceduralSpawnRegion::Bottom), no_rules());
     (spec.player.start_pos, spec.player.radius, spec.player.speed, spec.player.hp) =
         (start_pos, radius, speed, hp);
     spec
 }
-
 fn box_px_bounds(b: crate::world::boxes::FrameBox, w: u32, h: u32) -> [f32; 4] {
     let (wf, hf) = (w as f32, h as f32);
     [(b.cx - b.w * 0.5) * wf, (b.cy - b.h * 0.5) * hf, (b.cx + b.w * 0.5) * wf, (b.cy + b.h * 0.5) * hf]
@@ -75,8 +78,7 @@ fn assert_pixels_in_box(
 }
 
 fn drive_to_contact(env: &mut ProceduralEnv, max_steps: usize) -> StepOut {
-    let mut last = env.step(&Action::Discrete(0));
-    let mask = event::COLLECT | event::COLLISION | event::GOAL | event::MISS;
+    let (mut last, mask) = (step_d(env, 0), event::COLLECT | event::COLLISION | event::GOAL | event::MISS);
     for _ in 0..max_steps {
         if last.done.is_done() || (last.info.events & mask) != 0 {
             return last;
@@ -90,13 +92,13 @@ fn drive_to_contact(env: &mut ProceduralEnv, max_steps: usize) -> StepOut {
         } else {
             1
         };
-        last = env.step(&Action::Discrete(act));
+        last = step_d(env, act);
     }
     last
 }
 
 #[test]
-fn determinism_identical_pixels_rewards_and_boxes() {
+fn determinism_and_clone_box_counterfactual_branching() {
     let spec = ProceduralEnvSpec::default_demo(
         "det_test",
         &["hero".into(), "gem".into(), "drone".into()],
@@ -108,23 +110,17 @@ fn determinism_identical_pixels_rewards_and_boxes() {
     let (ra, rb) = (a.reset(42), b.reset(42));
     assert_eq!((&ra.frame.data, &ra.info, a.render_boxes()), (&rb.frame.data, &rb.info, b.render_boxes()));
     for act in [1u32, 4, 5, 2, 3, 5, 0, 4, 4, 1, 5, 2] {
-        let (sa, sb) = (a.step(&Action::Discrete(act)), b.step(&Action::Discrete(act)));
+        let (sa, sb) = (step_d(&mut a, act), step_d(&mut b, act));
         assert_eq!(
             (&sa.frame.data, sa.reward.to_bits(), sa.done, &sa.info, a.render_boxes()),
             (&sb.frame.data, sb.reward.to_bits(), sb.done, &sb.info, b.render_boxes())
         );
     }
-}
-
-#[test]
-fn clone_box_counterfactual_equivalence_and_divergence() {
     let mut env = run_env(ProceduralEnvSpec::default(), 123);
-    for act in [4, 1, 4, 2] {
-        env.step(&Action::Discrete(act));
-    }
+    [4, 1, 4, 2].into_iter().for_each(|act| drop(step_d(&mut env, act)));
     let (mut same, mut diff) = (env.clone_box(), env.clone_box());
     let (s1, s2, s3) =
-        (env.step(&Action::Discrete(4)), same.step(&Action::Discrete(4)), diff.step(&Action::Discrete(3)));
+        (step_d(&mut env, 4), same.step(&Action::Discrete(4)), diff.step(&Action::Discrete(3)));
     assert_eq!(
         (&s1.frame.data, s1.reward.to_bits(), env.render_boxes()),
         (&s2.frame.data, s2.reward.to_bits(), same.render_boxes())
@@ -134,6 +130,7 @@ fn clone_box_counterfactual_equivalence_and_divergence() {
 
 #[test]
 fn discrete_auto_bindings_and_continuous_modes() {
+    use ProceduralActionBinding as B;
     let steer_spec = ProceduralEnvSpec {
         action_space: discrete(&["noop", "forward", "back", "steer_left", "steer_right", "dash", "fire"]),
         ..Default::default()
@@ -142,19 +139,19 @@ fn discrete_auto_bindings_and_continuous_modes() {
     assert!(matches!(
         b.as_slice(),
         [
-            ProceduralActionBinding::Noop,
-            ProceduralActionBinding::Thrust { .. },
-            ProceduralActionBinding::Thrust { .. },
-            ProceduralActionBinding::Turn { radians: l },
-            ProceduralActionBinding::Turn { radians: r },
-            ProceduralActionBinding::Dash { .. },
-            ProceduralActionBinding::Fire { .. },
+            B::Noop,
+            B::Thrust { .. },
+            B::Thrust { .. },
+            B::Turn { radians: l },
+            B::Turn { radians: r },
+            B::Dash { .. },
+            B::Fire { .. },
         ] if *l < 0.0 && *r > 0.0
     ));
     assert!(steer_spec.class_names().iter().any(|c| c == "projectile"));
     ProceduralEnv::new(steer_spec).unwrap().smoke_test(7, 25).unwrap();
 
-    let mut vel_env = run_env(
+    let mut vel = run_env(
         ProceduralEnvSpec {
             action_space: cont2(["vx", "vy"]),
             continuous_mode: ContinuousControlMode::VelocityXy,
@@ -162,12 +159,10 @@ fn discrete_auto_bindings_and_continuous_modes() {
         },
         9,
     );
-    let x0 = vel_env.state_info().entities[0].x;
-    assert!(
-        vel_env.step(&Action::Continuous(vec![1.0, 0.0])).info.entities[0].x > x0
-            && vel_env.step(&Action::Continuous(vec![f32::NAN, f32::INFINITY])).reward.is_finite()
-    );
-    vel_env.smoke_test(11, 20).unwrap();
+    let x0 = vel.state_info().entities[0].x;
+    assert!(step_c(&mut vel, &[1.0, 0.0]).info.entities[0].x > x0);
+    assert!(step_c(&mut vel, &[f32::NAN, f32::INFINITY]).reward.is_finite());
+    vel.smoke_test(11, 20).unwrap();
 
     let mut car_spec = ProceduralEnvSpec {
         action_space: cont2(["steer", "throttle"]),
@@ -175,10 +170,10 @@ fn discrete_auto_bindings_and_continuous_modes() {
         ..Default::default()
     };
     car_spec.player.shape = ProceduralShape::Car;
-    let mut car_env = run_env(car_spec, 13);
-    let y0 = car_env.state_info().entities[0].y;
-    assert!(car_env.step(&Action::Continuous(vec![0.0, 1.0])).info.entities[0].y < y0);
-    car_env.smoke_test(14, 20).unwrap();
+    let mut car = run_env(car_spec, 13);
+    let y0 = car.state_info().entities[0].y;
+    assert!(step_c(&mut car, &[0.0, 1.0]).info.entities[0].y < y0);
+    car.smoke_test(14, 20).unwrap();
 }
 
 #[test]
@@ -189,36 +184,28 @@ fn dense_shaping_approach_avoid_and_align() {
     );
     (spec.player.start_pos, spec.player.speed) = ([0.2, 0.5], 0.05);
     let mut env = run_env(spec, 1);
-    assert!(env.step(&Action::Discrete(4)).reward > 0.0 && env.step(&Action::Discrete(3)).reward < 0.0);
+    assert!(step_d(&mut env, 4).reward > 0.0 && step_d(&mut env, 3).reward < 0.0);
 
-    let mut avoid_env = run_env(
-        single_spec(
-            ProceduralEntitySpec {
-                role: ProceduralRole::Hazard,
-                ..ent("mine", ProceduralSpawnRegion::Center)
-            },
-            ProceduralRules {
-                avoid_class: Some("mine".into()),
-                avoid_min_dist: 0.6,
-                avoid_penalty: 1.0,
-                ..no_rules()
-            },
-        ),
-        2,
-    );
-    assert!(avoid_env.step(&Action::Discrete(0)).reward < 0.0);
+    let mine =
+        ProceduralEntitySpec { role: ProceduralRole::Hazard, ..ent("mine", ProceduralSpawnRegion::Center) };
+    let avoid_rules = ProceduralRules {
+        avoid_class: Some("mine".into()),
+        avoid_min_dist: 0.6,
+        avoid_penalty: 1.0,
+        ..no_rules()
+    };
+    let mut avoid = run_env(single_spec(mine, avoid_rules), 2);
+    assert!(step_d(&mut avoid, 0).reward < 0.0);
 
-    let mut align = single_spec(
-        ent("beacon", ProceduralSpawnRegion::Top),
-        ProceduralRules {
-            align_class: Some("beacon".into()),
-            align_axis: Some("x".into()),
-            align_weight: 1.0,
-            ..no_rules()
-        },
-    );
+    let align_rules = ProceduralRules {
+        align_class: Some("beacon".into()),
+        align_axis: Some("x".into()),
+        align_weight: 1.0,
+        ..no_rules()
+    };
+    let mut align = single_spec(ent("beacon", ProceduralSpawnRegion::Top), align_rules);
     align.player.start_pos = [0.5, 0.85];
-    let r = run_env(align, 3).step(&Action::Discrete(0)).reward;
+    let r = step_d(&mut run_env(align, 3), 0).reward;
     assert!(r > 0.0 && r <= 1.0, "expected align reward in (0, 1], got {r}");
 }
 
@@ -284,12 +271,12 @@ fn fire_projectile_hits_hazard_and_emits_projectile_box() {
 
     let mut env = run_env(spec, 42);
     assert_eq!(env.class_names(), &["player", "alien", "projectile"]);
-    let out1 = env.step(&Action::Discrete(3));
+    let out1 = step_d(&mut env, 3);
     assert!(
         env.render_boxes().iter().filter(|b| b.class_id == 2).count() == 1
             && out1.info.entities.iter().any(|e| e.kind == "projectile")
             && (0..30).any(|s| {
-                let o = env.step(&Action::Discrete(if s % 3 == 0 { 3 } else { 0 }));
+                let o = step_d(&mut env, if s % 3 == 0 { 3 } else { 0 });
                 o.info.score > 0.0 && has_ev(&o, event::COLLECT)
             })
     );
@@ -301,16 +288,14 @@ fn solid_walls_block_and_deadly_walls_terminate() {
         ProceduralEnvSpec { walls: vec![wall(0.40, 0.20, 0.10, 0.60, true, false)], ..Default::default() };
     (solid.player.start_pos, solid.player.radius, solid.player.speed) = ([0.30, 0.50], 0.05, 0.06);
     let mut env = run_env(solid.clone(), 1);
-    (0..10).for_each(|_| {
-        env.step(&Action::Discrete(4));
-    });
+    (0..10).for_each(|_| drop(step_d(&mut env, 4)));
     assert!(env.state_info().entities[0].x / env.resolution()[0] as f32 <= 0.36);
 
     let mut deadly = solid;
     (deadly.player.speed, deadly.walls[0].deadly) = (0.08, true);
     let mut deadly_env = run_env(deadly, 1);
     assert!((0..5).any(|_| {
-        let o = deadly_env.step(&Action::Discrete(4));
+        let o = step_d(&mut deadly_env, 4);
         o.done == DoneFlag::Terminated && has_ev(&o, event::MISS)
     }));
 }
@@ -325,7 +310,7 @@ fn render_boxes_class_id_matches_class_names_exactly() {
     );
     let mut env = run_env(spec, 10);
     assert_eq!(env.class_names(), &["agent", "gold", "turret", "crate", "projectile"]);
-    env.step(&Action::Discrete(2));
+    step_d(&mut env, 2);
     let (info, boxes) = (env.state_info(), env.render_boxes());
     assert_eq!(boxes.len(), info.entities.iter().filter(|e| e.active).count());
     for (ent, fb) in info.entities.iter().filter(|e| e.active).zip(&boxes) {
@@ -418,8 +403,8 @@ fn dash_cannot_tunnel_through_thin_solid_or_deadly_walls() {
         ];
         spec.walls = vec![w];
         let mut env = run_env(spec, seed);
-        env.step(&Action::Discrete(0));
-        let out = env.step(&Action::Discrete(1));
+        step_d(&mut env, 0);
+        let out = step_d(&mut env, 1);
         let [rw, rh] = env.resolution();
         (out.info.entities[0].x / rw as f32, out.info.entities[0].y / rh as f32, out)
     };
@@ -459,7 +444,7 @@ fn render_boxes_covers_small_resolution_minimum_radius_silhouettes() {
             ([0, 255, 0], 0.02, 0.05, [0.15, 0.15]);
 
         let mut env = run_env(spec, 100 + idx as u64);
-        let out = env.step(&Action::Discrete(1));
+        let out = step_d(&mut env, 1);
         let boxes = env.render_boxes();
         assert_eq!(boxes.len(), 3);
         for (fb, min) in boxes.iter().zip([3.5, 2.4, 2.0]) {
@@ -501,7 +486,7 @@ fn render_boxes_encloses_rotated_ship_and_triangle_vertices() {
         };
 
         let mut env = run_env(spec, 7);
-        let out = env.step(&Action::Discrete(0));
+        let out = step_d(&mut env, 0);
         let bounds = box_px_bounds(env.render_boxes()[0], 128, 128);
         let [x0, y0, x1, y1] = bounds;
         let (cx, cy, r, fx, fy) = (64.0f32, 64.0f32, 12.8f32, FRAC_1_SQRT_2, -FRAC_1_SQRT_2);
@@ -514,9 +499,9 @@ fn render_boxes_encloses_rotated_ship_and_triangle_vertices() {
         };
         assert!(verts.iter().any(|v| (v[0] - cx).abs() > r + 1.0 || (v[1] - cy).abs() > r + 1.0));
         assert!(
-            verts
-                .iter()
-                .all(|v| v[0] >= x0 - 1e-3 && v[0] <= x1 + 1e-3 && v[1] >= y0 - 1e-3 && v[1] <= y1 + 1e-3)
+            verts.iter().all(|v| {
+                v[0] >= x0 - 1e-3 && v[0] <= x1 + 1e-3 && v[1] >= y0 - 1e-3 && v[1] <= y1 + 1e-3
+            })
         );
         assert_pixels_in_box(
             &out.frame,
@@ -535,7 +520,7 @@ fn swept_ccd_catches_grazing_deadly_and_solid_wall_contacts() {
         (spec.action_space, spec.action_bindings, spec.walls) =
             (discrete(&["right"]), vec![ProceduralActionBinding::Move { dx: 1.0, dy: 0.0 }], walls);
         let mut env = run_env(spec, seed);
-        let out = env.step(&Action::Discrete(0));
+        let out = step_d(&mut env, 0);
         let ([w, h], p) = (env.resolution(), &out.info.entities[0]);
         (p.x / w as f32, p.y / h as f32, p.vy / h as f32, out)
     };

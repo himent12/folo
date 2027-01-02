@@ -226,17 +226,9 @@ pub(super) fn unify_classes(
 
 fn lookup_class(lut: &[Option<u32>], class: u32, image: &Path, prefix: Option<&str>) -> Result<Option<u32>> {
     lut.get(class as usize).copied().ok_or_else(|| {
-        let p = crate::paths::shown(image);
-        match prefix {
-            Some(lbl) => DataError::Config(format!(
-                "{lbl}: box class id {class} is out of range for {} classes ({p})",
-                lut.len()
-            )),
-            None => DataError::Config(format!(
-                "box class id {class} is out of range for {} classes ({p})",
-                lut.len()
-            )),
-        }
+        let (p, n) = (crate::paths::shown(image), lut.len());
+        let head = prefix.map_or(String::new(), |lbl| format!("{lbl}: "));
+        DataError::Config(format!("{head}box class id {class} is out of range for {n} classes ({p})"))
     })
 }
 
@@ -344,8 +336,7 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
             && (!val.is_finite() || val < 0.0 || min.is_some_and(|m| val < m) || max.is_some_and(|m| val > m))
     };
 
-    let (mut splits, mut kept): ([Vec<ImageEntry>; 3], _) =
-        ([Vec::new(), Vec::new(), Vec::new()], Vec::new());
+    let (mut splits, mut kept): ([Vec<ImageEntry>; 3], _) = (Default::default(), Vec::new());
     for split in Split::ALL {
         if config.splits.as_ref().is_some_and(|allowed| !allowed.contains(&split)) {
             continue;

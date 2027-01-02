@@ -6,7 +6,7 @@ use folo_nn::fuse_conv_bn;
 use folo_nn::io::FoloFile;
 
 use super::SrcConvKind;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 
 fn load_f32(file: &FoloFile, key: &str) -> Result<Tensor> {
     let t = file.tensor(key)?;
@@ -152,12 +152,11 @@ where
                     rollback_errs.push(format!("{rb_name}: {rb_err}"));
                 }
             }
-            if !rollback_errs.is_empty() {
-                return Err(OmniError::Invalid(format!(
-                    "transfer_from_world_or_vision: commit failed on `{name}` ({err}); rollback failed: {}",
-                    rollback_errs.join("; ")
-                )));
-            }
+            ensure_omni!(
+                rollback_errs.is_empty(),
+                "transfer_from_world_or_vision: commit failed on `{name}` ({err}); rollback failed: {}",
+                rollback_errs.join("; ")
+            );
             return Err(err.into());
         }
         applied.push((name.clone(), dst, backup));

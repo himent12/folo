@@ -154,3 +154,25 @@ macro_rules! bail_fmt {
     };
 }
 pub(crate) use bail_fmt;
+
+/// Returns `Err(DataError::Config(format!(...)))` unless `$cond` holds.
+macro_rules! ensure_cfg {
+    ($cond:expr, $($arg:tt)*) => {{
+        let ok: bool = $cond;
+        if !ok {
+            $crate::error::bail_cfg!($($arg)*);
+        }
+    }};
+}
+pub(crate) use ensure_cfg;
+
+/// Returns `Err(DataError::Format(format!(...)))` unless `$cond` holds.
+macro_rules! ensure_fmt {
+    ($cond:expr, $($arg:tt)*) => {{
+        let ok: bool = $cond;
+        if !ok {
+            $crate::error::bail_fmt!($($arg)*);
+        }
+    }};
+}
+pub(crate) use ensure_fmt;

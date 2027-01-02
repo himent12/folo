@@ -27,8 +27,8 @@ pub use spec::{
 
 use crate::error::Result;
 use crate::image::Image;
-use crate::world::bail_cfg;
 use crate::world::boxes::FrameBox;
+use crate::world::ensure_cfg;
 use crate::world::env::{Backdrop, Environment, entity, push_box, step_out};
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut};
 use domain_rand::EpisodeDomainRand;
@@ -101,14 +101,11 @@ impl ProceduralEnv {
         self.verify_step_out(&initial, "reset")?;
 
         let actions = sample_valid_actions(&self.spec.action_space);
-        if actions.is_empty() {
-            bail_cfg!("procedural smoke_test: no valid actions available");
-        }
+        ensure_cfg!(!actions.is_empty(), "procedural smoke_test: no valid actions available");
 
         let mut next_seed = seed.wrapping_add(1);
         for s in 0..steps {
-            let act = &actions[(s as usize) % actions.len()];
-            let out = self.step(act);
+            let out = self.step(&actions[(s as usize) % actions.len()]);
             self.verify_step_out(&out, "step")?;
             if out.done.is_done() && s + 1 < steps {
                 let r = self.reset(next_seed);
@@ -121,46 +118,42 @@ impl ProceduralEnv {
 
     fn verify_step_out(&self, out: &StepOut, phase: &str) -> Result<()> {
         let [w, h] = self.spec.resolution;
-        if (out.frame.width, out.frame.height) != (w, h) {
-            bail_cfg!(
-                "procedural smoke_test ({phase}): frame size {}x{} != expected {w}x{h}",
-                out.frame.width,
-                out.frame.height
-            );
-        }
+        ensure_cfg!(
+            (out.frame.width, out.frame.height) == (w, h),
+            "procedural smoke_test ({phase}): frame size {}x{} != expected {w}x{h}",
+            out.frame.width,
+            out.frame.height
+        );
         let expected_bytes = (w as usize) * (h as usize) * 3;
-        if out.frame.data.len() != expected_bytes {
-            bail_cfg!(
-                "procedural smoke_test ({phase}): frame byte len {} != {expected_bytes}",
-                out.frame.data.len()
-            );
-        }
-        if !out.reward.is_finite() || !out.info.score.is_finite() {
-            bail_cfg!(
-                "procedural smoke_test ({phase}): non-finite reward ({}) or score ({})",
-                out.reward,
-                out.info.score
-            );
-        }
+        ensure_cfg!(
+            out.frame.data.len() == expected_bytes,
+            "procedural smoke_test ({phase}): frame byte len {} != {expected_bytes}",
+            out.frame.data.len()
+        );
+        ensure_cfg!(
+            out.reward.is_finite() && out.info.score.is_finite(),
+            "procedural smoke_test ({phase}): non-finite reward ({}) or score ({})",
+            out.reward,
+            out.info.score
+        );
         let nc = self.class_names.len();
         const SLACK: f32 = 1e-4;
         for (i, b) in self.render_boxes().iter().enumerate() {
-            if (b.class_id as usize) >= nc {
-                bail_cfg!(
-                    "procedural smoke_test ({phase}): box[{i}] class_id {} out of range ({nc} classes)",
-                    b.class_id
-                );
-            }
-            if !(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite())
-                || b.w <= 0.0
-                || b.h <= 0.0
-                || b.cx - b.w * 0.5 < -SLACK
-                || b.cx + b.w * 0.5 > 1.0 + SLACK
-                || b.cy - b.h * 0.5 < -SLACK
-                || b.cy + b.h * 0.5 > 1.0 + SLACK
-            {
-                bail_cfg!("procedural smoke_test ({phase}): box[{i}] has invalid normalized geometry {b:?}");
-            }
+            ensure_cfg!(
+                (b.class_id as usize) < nc,
+                "procedural smoke_test ({phase}): box[{i}] class_id {} out of range ({nc} classes)",
+                b.class_id
+            );
+            ensure_cfg!(
+                [b.cx, b.cy, b.w, b.h].into_iter().all(f32::is_finite)
+                    && b.w > 0.0
+                    && b.h > 0.0
+                    && b.cx - b.w * 0.5 >= -SLACK
+                    && b.cx + b.w * 0.5 <= 1.0 + SLACK
+                    && b.cy - b.h * 0.5 >= -SLACK
+                    && b.cy + b.h * 0.5 <= 1.0 + SLACK,
+                "procedural smoke_test ({phase}): box[{i}] has invalid normalized geometry {b:?}"
+            );
         }
         Ok(())
     }

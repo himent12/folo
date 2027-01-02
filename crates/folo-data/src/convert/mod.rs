@@ -9,7 +9,7 @@ pub use voc::{VocExportOptions, VocExportReport, VocImageMode, VocSplitReport, e
 use crate::bbox::BBox;
 use crate::dataset::soft_scores::{SOFT_SCORES_FILE, format_sidecar_row, validate_entry_weights};
 use crate::dataset::{Dataset, ImageEntry, LoadedDataset, is_plain_name};
-use crate::error::{DataError, Result, bail_cfg};
+use crate::error::{DataError, Result, bail_cfg, ensure_cfg};
 use crate::image::probe_size;
 use crate::{Format, Split};
 use rayon::prelude::*;
@@ -57,9 +57,7 @@ crate::data_structs! {
 
 /// Writes `ds` to `out` in `to` format (`Yolo`, `Coco`, or `Voc`).
 pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> {
-    if to == Format::Auto {
-        bail_cfg!("convert needs a target format (yolo, coco, or voc)");
-    }
+    ensure_cfg!(to != Format::Auto, "convert needs a target format (yolo, coco, or voc)");
     let [train, val, test] = ds.split_sizes();
     if train + val + test == 0 {
         bail_cfg!("nothing to convert: {} has no readable images", crate::paths::shown(&ds.root));
@@ -149,9 +147,7 @@ fn write_exclusive(to: &Path, content: &[u8]) -> Result<()> {
 
 /// Removes a file just created, closed first because Windows keeps open ones.
 fn discard(file: std::fs::File, path: &Path) {
-    {
-        let _closed = file;
-    }
+    drop(file);
     let _ = std::fs::remove_file(path);
 }
 
@@ -552,11 +548,7 @@ pub(crate) fn write_file_atomic(
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| DataError::io(&tmp, e))?;
+    let file = open_exclusive(&tmp).map_err(|e| DataError::io(&tmp, e))?;
 
     let write_res = (|| -> Result<()> {
         let mut writer = BufWriter::with_capacity(256 << 10, file);

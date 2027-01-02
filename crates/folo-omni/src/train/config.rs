@@ -635,44 +635,36 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
         cur.amp,
         saved.amp
     );
-    ensure_omni!(
-        opt_key(saved) == opt_key(cur),
-        "cannot resume: optimizer, LR schedule, differential LR scales, freeze_encoder_epochs, adapt_scope, or grad_clip does not match saved checkpoint"
-    );
-    ensure_omni!(
-        saved.best_metric == cur.best_metric,
-        "cannot resume: best_metric does not match saved checkpoint"
-    );
-    ensure_omni!(
-        saved.aux_vision_every == cur.aux_vision_every
-            && saved.aux_vision_weight.to_bits() == cur.aux_vision_weight.to_bits(),
-        "cannot resume: aux_vision co-training config does not match saved checkpoint"
-    );
+    for (ok, what) in [
+        (
+            opt_key(saved) == opt_key(cur),
+            "optimizer, LR schedule, differential LR scales, freeze_encoder_epochs, adapt_scope, or grad_clip",
+        ),
+        (saved.best_metric == cur.best_metric, "best_metric"),
+        (
+            saved.aux_vision_every == cur.aux_vision_every
+                && saved.aux_vision_weight.to_bits() == cur.aux_vision_weight.to_bits(),
+            "aux_vision co-training config",
+        ),
+        (
+            saved.use_ema == cur.use_ema && (!saved.use_ema || saved.ema_power == cur.ema_power),
+            "EMA configuration",
+        ),
+        (saved.objective == cur.objective, "OmniObjectiveConfig"),
+        (saved.vision_teacher.eq_exact(&cur.vision_teacher), "VisionTeacherConfig"),
+        (saved.augment == cur.augment && saved.vision_augment == cur.vision_augment, "augmentation config"),
+        (
+            sf_key(saved) == sf_key(cur),
+            "terminal_oversample, rare_class_oversample, self_forcing, or context_noise_std",
+        ),
+    ] {
+        ensure_omni!(ok, "cannot resume: {what} does not match saved checkpoint");
+    }
     ensure_omni!(
         saved.adaptive_task_balance == cur.adaptive_task_balance,
         "cannot resume: adaptive_task_balance={} does not match saved adaptive_task_balance={}",
         cur.adaptive_task_balance,
         saved.adaptive_task_balance
-    );
-    ensure_omni!(
-        saved.use_ema == cur.use_ema && (!saved.use_ema || saved.ema_power == cur.ema_power),
-        "cannot resume: EMA configuration does not match saved checkpoint"
-    );
-    ensure_omni!(
-        saved.objective == cur.objective,
-        "cannot resume: OmniObjectiveConfig does not match saved checkpoint"
-    );
-    ensure_omni!(
-        saved.vision_teacher.eq_exact(&cur.vision_teacher),
-        "cannot resume: VisionTeacherConfig does not match saved checkpoint"
-    );
-    ensure_omni!(
-        saved.augment == cur.augment && saved.vision_augment == cur.vision_augment,
-        "cannot resume: augmentation config does not match saved checkpoint"
-    );
-    ensure_omni!(
-        sf_key(saved) == sf_key(cur),
-        "cannot resume: terminal_oversample, rare_class_oversample, self_forcing, or context_noise_std does not match saved checkpoint"
     );
     Ok(())
 }

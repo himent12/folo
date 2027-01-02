@@ -5,14 +5,13 @@ use folo_gpu::ForwardPlans;
 use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::fast_infer::PendingDetections;
 use crate::model::{FoloOmniModel, FuturePyramid, PreparedObjectPrior};
 
 use super::super::helpers::{
-    check_wasm_gpu_readback, encode_prev_n3_from_context, ensure_tight_dense,
-    extract_perception_context_for_model, future_pyramid_pixel_hw, make_prev_n3_tag,
-    resolve_restored_prev_n3, tile_batch, validate_prev_n3,
+    check_wasm_gpu_readback, ensure_tight_dense, extract_perception_context_for_model,
+    future_pyramid_pixel_hw, make_prev_n3_tag, resolve_restored_prev_n3, tile_batch, validate_prev_n3,
 };
 use super::super::rollout::OmniRolloutState;
 use super::super::{OmniModel, cast_dtype, map_future_pyramid, validate_state_common};
@@ -55,19 +54,21 @@ pub(super) fn broadcast_rollout_state<M: OmniModel>(
         .as_ref()
         .map(|fp| map_future_pyramid(fp, |t| tile_batch(t, batch_size)))
         .transpose()?;
-    let omni = model.omni_model();
-    let expected_tag = make_prev_n3_tag(engine_id, &state.context, omni);
-    let prev_n3 = if let Some(p) = &state.prev_n3
-        && state.prev_n3_tag == Some(expected_tag)
-        && validate_prev_n3(omni, &state.prev_n3, 1, [h, w], device, dtype, caller).is_ok()
-    {
-        Some(tile_batch(p, batch_size)?)
-    } else {
-        encode_prev_n3_from_context(model, &state.context, dtype)?
-            .map(|n3| tile_batch(&n3, batch_size))
-            .transpose()?
-    };
-    let prev_n3_tag = prev_n3.as_ref().map(|_| make_prev_n3_tag(engine_id, &context, omni));
+    let (prev_n3_1, _) = resolve_restored_prev_n3(
+        model,
+        engine_id,
+        &state.context,
+        &state.context,
+        &state.prev_n3,
+        state.prev_n3_tag,
+        1,
+        [h, w],
+        device,
+        dtype,
+        caller,
+    )?;
+    let prev_n3 = prev_n3_1.as_ref().map(|p| tile_batch(p, batch_size)).transpose()?;
+    let prev_n3_tag = prev_n3.as_ref().map(|_| make_prev_n3_tag(engine_id, &context, model.omni_model()));
     let broadcast_root_tag = Some(make_broadcast_root_tag(engine_id, &context));
     Ok(BatchedOmniState {
         context,
@@ -198,7 +199,7 @@ pub(super) fn unpack_prior_outputs(
     let next_n3 = if has_next_n3 { outs.pop() } else { None };
     let grounding = if want_grounding { outs.pop() } else { None };
     let (Some(cond), Some(spatial)) = (outs.pop(), outs.pop()) else {
-        return Err(OmniError::Invalid(format!("{caller}: missing prior outputs")));
+        bail_omni!("{caller}: missing prior outputs");
     };
     Ok((PreparedObjectPrior { spatial, cond, grounding }, next_n3))
 }
@@ -260,12 +261,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 let prior = prepare(&ctx)?;
                 let next = track_p3.then(|| tile_batch(&ctx.n3, batch)).transpose()?;
                 drop(ctx);
-                let tiled = PreparedObjectPrior {
-                    spatial: tile_batch(&prior.spatial, batch)?,
-                    cond: tile_batch(&prior.cond, batch)?,
-                    grounding: prior.grounding.as_ref().map(|g| tile_batch(g, batch)).transpose()?,
-                };
-                return Ok(pack_prior_outputs(tiled, next));
+                return Ok(pack_prior_outputs(prior.tile_batch(batch)?, next));
             }
             let ctx = extract_perception_context_for_model(&self.model, ins[0], prev)?;
             let prior = prepare(&ctx)?;

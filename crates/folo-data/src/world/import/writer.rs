@@ -17,7 +17,7 @@ use crate::world::shard::{
 };
 use crate::world::split::{WorldSplitConfig, split_episode_indices};
 use crate::world::types::ActionSpace;
-use crate::world::{bail_fmt, guard_io};
+use crate::world::{bail_fmt, ensure_fmt, guard_io};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -35,20 +35,14 @@ pub(crate) struct StagedEpisode {
 pub(crate) fn validate_episode_ids(episodes: &[StagedEpisode]) -> Result<()> {
     let mut seen: HashMap<String, &str> = HashMap::with_capacity(episodes.len());
     for ep in episodes {
-        if ep.id.is_empty()
-            || ep.id == "."
-            || ep.id == ".."
-            || ep.id.contains('/')
-            || ep.id.contains('\\')
-            || ep.id.contains('\0')
-        {
-            bail_fmt!("invalid episode id {:?}", ep.id);
-        }
+        ensure_fmt!(
+            !ep.id.is_empty() && !matches!(ep.id.as_str(), "." | "..") && !ep.id.contains(['/', '\\', '\0']),
+            "invalid episode id {:?}",
+            ep.id
+        );
         let key = ep.id.to_ascii_lowercase();
         if let Some(prev) = seen.insert(key, ep.id.as_str()) {
-            if prev == ep.id {
-                bail_fmt!("duplicate episode id {:?} in imported dataset", ep.id);
-            }
+            ensure_fmt!(prev != ep.id, "duplicate episode id {:?} in imported dataset", ep.id);
             bail_fmt!("case-colliding episode ids {:?} and {:?} in imported dataset", prev, ep.id);
         }
     }
@@ -70,9 +64,8 @@ fn load_and_encode_episode_frames(
     ep: &StagedEpisode,
     cfg: &WorldImportConfig,
 ) -> Result<([u32; 2], Vec<Vec<u8>>)> {
-    if ep.frame_paths.len() < 2 {
-        bail_fmt!("episode {:?} has {} frames (need at least 2)", ep.id, ep.frame_paths.len());
-    }
+    let n = ep.frame_paths.len();
+    ensure_fmt!(n >= 2, "episode {:?} has {n} frames (need at least 2)", ep.id);
     // The first frame sets the size unless there is a target.
     let load = |fi: usize, expected: Option<[u32; 2]>| -> Result<([u32; 2], Vec<u8>)> {
         let path = &ep.frame_paths[fi];
@@ -165,9 +158,7 @@ pub(crate) fn write_world_dataset_into(
     cfg: &WorldImportConfig,
     dir: &Path,
 ) -> Result<WorldImportReport> {
-    if episodes.is_empty() {
-        bail_fmt!("cannot write an empty world dataset");
-    }
+    ensure_fmt!(!episodes.is_empty(), "cannot write an empty world dataset");
     validate_episode_ids(episodes)?;
     space.validate()?;
 

@@ -50,8 +50,16 @@ pub(super) fn can_use_one_step_prior_shortcut(cfg: &SampleConfig) -> bool {
 
 pub(super) type PriorEvalTuple = (Option<FuturePyramid>, Option<Tensor>, Option<Tensor>, Option<Tensor>);
 
-fn validate_iou_alpha(iou_alpha: f32, caller: &str) -> Result<()> {
-    check_prob_f32(caller, "iou_alpha", iou_alpha)
+pub(super) struct TransitionFlags {
+    pub want_fusion: bool,
+    pub has_memory: bool,
+    pub has_prev_action: bool,
+    pub need_null_mem: bool,
+    pub run_null_transition: bool,
+    pub run_transition: bool,
+    pub transition_emit_future: bool,
+    pub use_pending_prior_in: bool,
+    pub used_prior: bool,
 }
 
 /// Output of one streaming frame processed by [`TemporalDetectEngine::reset`] or
@@ -181,7 +189,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         nms: NmsConfig,
         iou_alpha: f32,
     ) -> Result<Self> {
-        validate_iou_alpha(iou_alpha, "TemporalDetectEngine")?;
+        check_prob_f32("TemporalDetectEngine", "iou_alpha", iou_alpha)?;
         let rollout = OmniRolloutEngine::new(model, sample_cfg, 0)?;
         Ok(Self {
             rollout,
@@ -265,7 +273,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
     /// Update the active IoU score fusion exponent in `[0.0, 1.0]`.
     pub fn set_iou_alpha(&mut self, iou_alpha: f32) -> Result<()> {
-        validate_iou_alpha(iou_alpha, "TemporalDetectEngine::set_iou_alpha")?;
+        check_prob_f32("TemporalDetectEngine::set_iou_alpha", "iou_alpha", iou_alpha)?;
         self.iou_alpha = iou_alpha;
         Ok(())
     }
@@ -329,6 +337,28 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     #[inline]
     pub(super) fn feedback_fused_neck(&self) -> bool {
         self.persistence.as_ref().is_some_and(|b| b.config().feedback_fused_neck)
+    }
+
+    pub(super) fn transition_flags(&self, has_prev_action: bool) -> TransitionFlags {
+        let want_fusion = self.use_predictive_fusion && self.rollout.omni_model().predictive_gate.is_some();
+        let has_memory = self.rollout.state().memory.is_some();
+        let run_action = has_prev_action && (want_fusion || has_memory);
+        let need_null_mem = has_memory && self.pending_null_memory.is_none();
+        let need_null_prior = want_fusion && self.pending_prior.is_none();
+        let run_null_transition = !has_prev_action && (need_null_mem || need_null_prior);
+        let transition_emit_future = (run_action && want_fusion) || (run_null_transition && need_null_prior);
+        let use_pending_prior_in = want_fusion && !transition_emit_future && self.pending_prior.is_some();
+        TransitionFlags {
+            want_fusion,
+            has_memory,
+            has_prev_action,
+            need_null_mem,
+            run_null_transition,
+            run_transition: run_action || run_null_transition,
+            transition_emit_future,
+            use_pending_prior_in,
+            used_prior: transition_emit_future || use_pending_prior_in,
+        }
     }
 
     /// Enable strictly causal host-side temporal confidence accumulation

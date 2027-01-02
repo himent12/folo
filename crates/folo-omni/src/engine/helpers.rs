@@ -8,32 +8,29 @@ use folo_core::{DType, Device, Tensor, TensorId, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::Action;
 use folo_nn::Module;
+use folo_world::batched_rollout as wbr;
 use folo_world::{WorldActionConfig, image_to_neg_one_tensor, images_to_context_tensor};
 
-use crate::error::{OmniError, Result, bail_omni, check_mul_usize, ensure_omni};
+use crate::error::{Result, bail_omni, check_mul_usize, ensure_omni, world_to_omni_err};
 use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, OmniPerceptionContext};
-
-use crate::rl::dist::move_to;
 
 use super::{OmniModel, cast_dtype_device, check_tensor_spec};
 
-const fn build_u8_lut(scale: f32, bias: f32, last: f32) -> [f32; 256] {
-    let mut t = [0.0f32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        t[i] = i as f32 * scale + bias;
-        i += 1;
-    }
-    t[255] = last;
-    t
-}
-
 /// Exact `u8 -> [-1.0, 1.0]` lookup table matching `folo_world::image_to_neg_one_tensor`.
-pub(crate) const U8_TO_NEG_ONE_LUT: [f32; 256] = build_u8_lut(2.0 / 255.0, -1.0, 1.0);
+pub(crate) use folo_world::codec::U8_TO_NEG_ONE_ONE as U8_TO_NEG_ONE_LUT;
 
 /// Exact `u8 -> [0.0, 1.0]` lookup table for [`folo_world::WorldVae::encode`] and RL frames.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const U8_TO_ZERO_ONE_LUT: [f32; 256] = build_u8_lut(1.0 / 255.0, 0.0, 1.0);
+pub(crate) const U8_TO_ZERO_ONE_LUT: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = i as f32 * (1.0 / 255.0);
+        i += 1;
+    }
+    t[255] = 1.0;
+    t
+};
 
 /// Scatter interleaved RGB24 bytes into contiguous planar `[3, H, W]` `dst` via a 256-entry LUT.
 #[inline]
@@ -49,20 +46,8 @@ pub(crate) fn pack_rgb_lut(rgb: &[u8], plane: usize, dst: &mut [f32], lut: &[f32
 
 /// Convert a flat planar `[-1.0, 1.0]` `F32` slice of `[B, 3, H, W]` frames into RGB [`Image`]s.
 pub(crate) fn neg_one_f32_slice_to_images(vals: &[f32], h: usize, w: usize) -> Vec<Image> {
-    let plane = h * w;
-    let stride = 3 * plane;
-    vals.chunks_exact(stride)
-        .map(|chunk| {
-            let (r, rest) = chunk.split_at(plane);
-            let (g, bl) = rest.split_at(plane);
-            let mut rgb = vec![0u8; stride];
-            for i in 0..plane {
-                rgb[i * 3] = neg_one_to_u8(r[i]);
-                rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
-                rgb[i * 3 + 2] = neg_one_to_u8(bl[i]);
-            }
-            Image { width: w as u32, height: h as u32, data: rgb }
-        })
+    vals.chunks_exact(3 * h * w)
+        .map(|chunk| folo_world::codec::decode_neg_one_plane(chunk, h, w, false).1)
         .collect()
 }
 
@@ -75,10 +60,7 @@ pub(crate) fn tensor_neg_one_batch_to_images(frames: &Tensor, caller: &str) -> R
 }
 
 /// Canonical bit pattern for finite `f32` `ForwardPlans` keys (normalizes `-0.0` to `+0.0`).
-#[inline]
-pub(crate) fn canonical_f32_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
-}
+pub(crate) use folo_world::sampler::canonical_f32_bits;
 
 /// Validate that an RGB24 buffer of `byte_len` bytes has positive `(width, height)` and exact
 /// `width * height * 3` length, returning `width * height` pixel count.
@@ -137,9 +119,9 @@ pub(crate) fn fuse_neck_in_plan(
 pub(crate) fn check_wasm_gpu_readback(device: Device, caller: &str) -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     if !device.is_cpu() {
-        return Err(OmniError::Invalid(format!(
+        bail_omni!(
             "{caller}: synchronous GPU readback is unsupported on wasm32 WebGPU; use async download helpers on device tensors instead"
-        )));
+        );
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (device, caller);
@@ -149,15 +131,7 @@ pub(crate) fn check_wasm_gpu_readback(device: Device, caller: &str) -> Result<()
 /// Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches
 /// `t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or oversized storage retention).
 pub(crate) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
-    let tight =
-        t.is_contiguous() && t.layout().offset() == 0 && t.with_view(|v| v.storage.len()) == t.numel();
-    if tight {
-        return Ok(if t.requires_grad() { t.detach() } else { t.clone() });
-    }
-    let _ng = no_grad();
-    let dst = Tensor::zeros_like(t)?;
-    dst.copy_from(t)?;
-    Ok(dst)
+    wbr::ensure_tight_dense(t).map_err(world_to_omni_err)
 }
 
 /// Provenance tag validating that a cached `prev_n3` tensor matches the originating engine
@@ -444,43 +418,19 @@ pub(crate) fn resolve_restored_prev_n3<M: OmniModel + ?Sized>(
 
 /// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`.
 pub(crate) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> Result<usize> {
-    let numel = dims.iter().try_fold(1usize, |acc, &d| check_mul_usize(label, "element count", acc, d))?;
-    let bytes = check_mul_usize(label, "byte size", numel, dtype.size_in_bytes())?;
-    ensure_omni!(
-        bytes <= isize::MAX as usize,
-        "{label}: shape {dims:?} ({dtype}, {bytes} bytes) exceeds allocation limit {}",
-        isize::MAX
-    );
-    Ok(bytes)
+    wbr::checked_shape_bytes(dims, dtype, label).map_err(world_to_omni_err)
 }
 
 /// Broadcast a `[1, d1, ...]` tensor to a tight, contiguous `[batch_size, d1, ...]` tensor on device.
 pub(crate) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
-    let dims = single.dims();
-    ensure_omni!(!dims.is_empty() && dims[0] == 1, "tile_batch: expected leading batch dim 1, got {dims:?}");
-    if batch_size == 1 {
-        return ensure_tight_dense(single);
-    }
-    let mut target = dims.to_vec();
-    target[0] = batch_size;
-    checked_shape_bytes(&target, single.dtype(), "tile_batch")?;
-    Ok(single.broadcast_to(target)?.contiguous()?)
-}
-
-#[inline]
-fn softmax2_probs_f64(diff_a_minus_b: f64) -> (f64, f64) {
-    let e = (-diff_a_minus_b.abs()).exp();
-    let d = 1.0 + e;
-    let (hi, lo) = ((1.0 / d).clamp(0.0, 1.0), (e / d).clamp(0.0, 1.0));
-    if diff_a_minus_b >= 0.0 { (hi, lo) } else { (lo, hi) }
+    wbr::tile_batch(single, batch_size).map_err(world_to_omni_err)
 }
 
 /// Numerically stable 2-class softmax termination probability `P(terminated)` in `[0.0, 1.0]`
 /// computed in `f64` from raw `[running, done]` logits without device readback.
 pub(crate) fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
-    let diff = f64::from(done) - f64::from(running);
-    ensure_omni!(!diff.is_nan(), "done_logits produced indeterminate probability: [{running}, {done}]");
-    Ok((softmax2_probs_f64(diff).0 as f32).clamp(0.0, 1.0))
+    let (p_done, _) = folo_world::rollout::softmax_done_pair_f64(running, done).map_err(world_to_omni_err)?;
+    Ok((p_done as f32).clamp(0.0, 1.0))
 }
 
 /// Numerically stable `f64` pair `(P(terminated), P(running))` from finite `[running, done]` logits
@@ -490,17 +440,7 @@ pub(crate) fn done_and_alive_probs_f64(running: f32, done: f32, caller: &str) ->
         running.is_finite() && done.is_finite(),
         "{caller}: non-finite done_logits ({running}, {done})"
     );
-    let (p_alive, p_done) = softmax2_probs_f64(f64::from(running) - f64::from(done));
-    Ok((p_done, p_alive))
-}
-
-#[inline]
-pub(crate) fn neg_one_to_u8(v: f32) -> u8 {
-    if !v.is_finite() {
-        return 0;
-    }
-    let u = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor();
-    u.clamp(0.0, 255.0) as u8
+    folo_world::rollout::softmax_done_pair_f64(running, done).map_err(world_to_omni_err)
 }
 
 /// Validate that `model`'s codec and `OmniModelConfig` agree and return `(c_z, ds, latent_h, latent_w)`.
@@ -567,16 +507,15 @@ pub(crate) fn init_memory<M: OmniModel + ?Sized>(
     device: Device,
     caller: &str,
 ) -> Result<Option<Tensor>> {
-    let Some(shape) = model.memory_shape(batch_size, latent_hw) else {
-        return Ok(None);
-    };
-    ensure_omni!(
-        !shape.contains(&0),
-        "{caller}: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
-    );
-    let mem_dt = memory_dtype(model, dtype);
-    checked_shape_bytes(&shape, mem_dt, caller)?;
-    Ok(Some(Tensor::zeros_with(shape, mem_dt, device)?))
+    wbr::init_memory_with_dtype(
+        model.memory_shape(batch_size, latent_hw),
+        batch_size,
+        latent_hw,
+        memory_dtype(model, dtype),
+        device,
+        caller,
+    )
+    .map_err(world_to_omni_err)
 }
 
 /// Pre-cache discrete action tensors `0..num_actions` plus the null token at index `num_actions`
@@ -586,11 +525,7 @@ pub(crate) fn build_discrete_action_cache(
     use_history: bool,
     device: Device,
 ) -> Result<Vec<Tensor>> {
-    let WorldActionConfig::Discrete { num_actions } = *cfg else {
-        return Ok(Vec::new());
-    };
-    let shape: &[usize] = if use_history { &[1, 1] } else { &[1] };
-    (0..=num_actions).map(|i| Ok(Tensor::full_with(shape, i as f64, DType::U32, device)?)).collect()
+    wbr::build_discrete_action_cache(cfg, use_history, true, device).map_err(world_to_omni_err)
 }
 
 pub(crate) fn empty_action_history(
@@ -600,19 +535,7 @@ pub(crate) fn empty_action_history(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    Ok(match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            checked_shape_bytes(&[batch_size, context_len], DType::U32, "action_history")?;
-            Tensor::full_with([batch_size, context_len], num_actions as f64, DType::U32, device)?
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let stride = dim.checked_add(1).ok_or_else(|| {
-                OmniError::Invalid(format!("action_history: continuous action dim {dim} overflows"))
-            })?;
-            checked_shape_bytes(&[batch_size, context_len, stride], dtype, "action_history")?;
-            Tensor::zeros_with([batch_size, context_len, stride], dtype, device)?
-        }
-    })
+    wbr::empty_batched_action_history(cfg, batch_size, context_len, dtype, device).map_err(world_to_omni_err)
 }
 
 pub(crate) fn build_action_history(
@@ -622,38 +545,8 @@ pub(crate) fn build_action_history(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    let max_keep = context_len.saturating_sub(1);
-    if max_keep == 0 || context_actions.is_empty() {
-        return empty_action_history(cfg, 1, context_len, dtype, device);
-    }
-    let keep = context_actions.len().min(max_keep);
-    let tail = &context_actions[context_actions.len() - keep..];
-    let start_slot = context_len - keep;
-    validate_action_slice(cfg, tail, "context_actions")?;
-
-    match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let mut buf = vec![num_actions as u32; context_len];
-            for (offset, act) in tail.iter().enumerate() {
-                if let Action::Discrete(idx) = *act {
-                    buf[start_slot + offset] = idx;
-                }
-            }
-            move_to(Tensor::from_vec(buf, [1, context_len])?, device)
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let stride = dim + 1;
-            let mut buf = vec![0.0f32; context_len * stride];
-            for (offset, act) in tail.iter().enumerate() {
-                if let Action::Continuous(vals) = act {
-                    let base = (start_slot + offset) * stride;
-                    buf[base..base + dim].copy_from_slice(vals);
-                    buf[base + dim] = 1.0;
-                }
-            }
-            cast_dtype_device(Tensor::from_vec(buf, [1, context_len, stride])?, dtype, device)
-        }
-    }
+    wbr::build_single_action_history(cfg, context_len, context_actions, dtype, device)
+        .map_err(world_to_omni_err)
 }
 
 /// Null steps include a zero conditioning flag for continuous actions, even without history.
@@ -664,17 +557,8 @@ pub(super) fn null_action_batch_tensor(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    Ok(match *action_cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let shape: &[usize] = if use_history { &[batch_size, 1] } else { &[batch_size] };
-            Tensor::full_with(shape, num_actions as f64, DType::U32, device)?
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let shape: &[usize] =
-                if use_history { &[batch_size, 1, dim + 1] } else { &[batch_size, dim + 1] };
-            Tensor::zeros_with(shape, dtype, device)?
-        }
-    })
+    wbr::null_action_batch_tensor(action_cfg, batch_size, use_history, dtype, device)
+        .map_err(world_to_omni_err)
 }
 
 pub(crate) fn validate_action_slice(
@@ -682,31 +566,7 @@ pub(crate) fn validate_action_slice(
     actions: &[Action],
     caller: &str,
 ) -> Result<()> {
-    for (idx, act) in actions.iter().enumerate() {
-        match (action_cfg, act) {
-            (WorldActionConfig::Discrete { num_actions }, Action::Discrete(a)) => {
-                ensure_omni!(
-                    (*a as usize) < *num_actions,
-                    "{caller}: actions[{idx}] discrete action {a} out of range 0..{num_actions}"
-                );
-            }
-            (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-                ensure_omni!(
-                    vals.len() == *dim,
-                    "{caller}: actions[{idx}] continuous length {} != expected dim {dim}",
-                    vals.len()
-                );
-                ensure_omni!(
-                    vals.iter().all(|v| v.is_finite()),
-                    "{caller}: actions[{idx}] contains non-finite value"
-                );
-            }
-            (cfg, other) => {
-                bail_omni!("{caller}: actions[{idx}] {other:?} does not match model action config {cfg:?}");
-            }
-        }
-    }
-    Ok(())
+    wbr::validate_action_slice(action_cfg, actions, caller).map_err(world_to_omni_err)
 }
 
 pub(crate) fn prepare_action_batch_tensor(
@@ -718,38 +578,8 @@ pub(crate) fn prepare_action_batch_tensor(
     device: Device,
     caller: &str,
 ) -> Result<Tensor> {
-    ensure_omni!(
-        actions.len() == batch_size,
-        "{caller}: got {} actions for batch_size {batch_size}",
-        actions.len()
-    );
-    validate_action_slice(action_cfg, actions, caller)?;
-    match action_cfg {
-        WorldActionConfig::Discrete { .. } => {
-            let ids: Vec<u32> = actions
-                .iter()
-                .map(|a| match *a {
-                    Action::Discrete(idx) => idx,
-                    _ => unreachable!(),
-                })
-                .collect();
-            let shape: &[usize] = if use_history { &[batch_size, 1] } else { &[batch_size] };
-            move_to(Tensor::from_vec(ids, shape)?, device)
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let stride = if use_history { *dim + 1 } else { *dim };
-            let mut buf = Vec::with_capacity(batch_size * stride);
-            for act in actions {
-                let Action::Continuous(vals) = act else { unreachable!() };
-                buf.extend_from_slice(vals);
-                if use_history {
-                    buf.push(1.0);
-                }
-            }
-            let shape: &[usize] = if use_history { &[batch_size, 1, *dim + 1] } else { &[batch_size, *dim] };
-            cast_dtype_device(Tensor::from_vec(buf, shape)?, dtype, device)
-        }
-    }
+    wbr::prepare_action_batch_tensor_for(action_cfg, actions, batch_size, use_history, dtype, device, caller)
+        .map_err(world_to_omni_err)
 }
 
 pub(crate) fn validate_action_history(
@@ -761,17 +591,8 @@ pub(crate) fn validate_action_history(
     dtype: DType,
     caller: &str,
 ) -> Result<()> {
-    let (expected_dt, exp_dims): (DType, &[usize]) = match *action_cfg {
-        WorldActionConfig::Discrete { .. } => (DType::U32, &[batch_size, context_len]),
-        WorldActionConfig::Continuous { dim } => (dtype, &[batch_size, context_len, dim + 1]),
-    };
-    check_tensor_spec(
-        action_history,
-        exp_dims,
-        device,
-        expected_dt,
-        format_args!("{caller}: invalid action_history"),
-    )
+    wbr::validate_action_history(action_history, action_cfg, batch_size, context_len, device, dtype, caller)
+        .map_err(world_to_omni_err)
 }
 
 pub(crate) fn validate_memory<M: OmniModel + ?Sized>(
@@ -783,20 +604,16 @@ pub(crate) fn validate_memory<M: OmniModel + ?Sized>(
     dtype: DType,
     caller: &str,
 ) -> Result<()> {
-    match (model.memory_shape(batch_size, latent_hw), memory) {
-        (None, None) => Ok(()),
-        (Some(exp), _) if exp.contains(&0) => bail_omni!(
-            "{caller}: invalid memory_shape {exp:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
-        ),
-        (Some(exp), Some(mem)) => {
-            let mem_dt = memory_dtype(model, dtype);
-            check_tensor_spec(mem, &exp, device, mem_dt, format_args!("{caller}: invalid memory"))
-        }
-        (Some(exp), None) => bail_omni!("{caller}: missing recurrent memory tensor (expected {exp:?})"),
-        (None, Some(mem)) => {
-            bail_omni!("{caller}: unexpected recurrent memory tensor {:?} for stateless model", mem.dims())
-        }
-    }
+    wbr::validate_memory_with_dtype(
+        model.memory_shape(batch_size, latent_hw),
+        memory,
+        batch_size,
+        latent_hw,
+        device,
+        memory_dtype(model, dtype),
+        caller,
+    )
+    .map_err(world_to_omni_err)
 }
 
 pub(crate) fn validate_future_pyramid(
@@ -945,11 +762,8 @@ pub(super) fn rollout_noise(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    if deterministic {
-        return Ok(Tensor::zeros_with(shape, dtype, device)?);
-    }
-    let mut rng = Rng::seed(folo_data::mix_seed(&[seed, counter, 0x574F_524C]));
-    Ok(Tensor::randn_on(shape, 0.0, 1.0, dtype, device, &mut rng)?)
+    let [b, c_z, h, w] = shape;
+    wbr::sample_step_z0(b, c_z, h, w, seed, counter, deterministic, dtype, device).map_err(world_to_omni_err)
 }
 
 /// Only feed the past L-1 actions to the action prior. Each engine supplies its own RNG domain.

@@ -170,7 +170,9 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
     })
 }
 
-fn mask_boundary_lanes(
+/// Zero out recurrent memory rows for lanes that terminated or hit padding at `act_step`.
+#[doc(hidden)]
+pub fn mask_boundary_lanes(
     h_cur: Tensor,
     batch: &SequenceBatch,
     b: usize,

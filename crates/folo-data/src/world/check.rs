@@ -216,27 +216,30 @@ impl<'a> CheckCtx<'a> {
     }
 
     fn record_id_dupes(&mut self, ep_id: &str, file: &Path) {
+        let s = self.split;
         if !self.seen_in_split.insert(ep_id.to_string()) {
+            let msg = format!("duplicate episode id `{ep_id}` in split `{s}`");
             self.push(
                 WorldCheckKind::DuplicateEpisodeId,
                 Some(ep_id),
                 file,
-                format!("duplicate episode id `{ep_id}` in split `{}`", self.split),
+                msg,
                 Some("assign unique episode ids"),
             );
         }
         if let Some(&prev) = self.id_splits.get(ep_id) {
-            if prev != self.split {
+            if prev != s {
+                let msg = format!("episode id `{ep_id}` appears in both `{prev}` and `{s}`");
                 self.push(
                     WorldCheckKind::CrossSplitLeakage,
                     Some(ep_id),
                     file,
-                    format!("episode id `{ep_id}` appears in both `{prev}` and `{}`", self.split),
+                    msg,
                     Some("remove the duplicate episode from one split"),
                 );
             }
         } else {
-            self.id_splits.insert(ep_id.to_string(), self.split);
+            self.id_splits.insert(ep_id.to_string(), s);
         }
     }
 
@@ -247,13 +250,8 @@ impl<'a> CheckCtx<'a> {
                     "episode `{ep_id}` in `{}` has identical frames and actions to `{prev_id}` in `{prev_split}`",
                     self.split
                 );
-                self.push(
-                    WorldCheckKind::CrossSplitLeakage,
-                    Some(ep_id),
-                    file,
-                    msg,
-                    Some("deduplicate episodes across splits"),
-                );
+                let fix = Some("deduplicate episodes across splits");
+                self.push(WorldCheckKind::CrossSplitLeakage, Some(ep_id), file, msg, fix);
             }
         } else {
             self.hash_splits.insert(hash, (self.split, ep_id.to_string()));
@@ -275,13 +273,10 @@ impl<'a> CheckCtx<'a> {
                 self.split_transitions += disc.len();
                 for (t, &a) in disc.iter().enumerate() {
                     *content_hash = fnv1a_update(*content_hash, &a.to_le_bytes());
-                    if (a as usize) >= names.len() {
-                        self.err(
-                            WorldCheckKind::OutOfRangeAction,
-                            Some(ep_id),
-                            file,
-                            format!("episode `{ep_id}` step {t}: discrete action {a} >= {}", names.len()),
-                        );
+                    let n = names.len();
+                    if (a as usize) >= n {
+                        let msg = format!("episode `{ep_id}` step {t}: discrete action {a} >= {n}");
+                        self.err(WorldCheckKind::OutOfRangeAction, Some(ep_id), file, msg);
                     } else {
                         self.discrete_seen.insert(a);
                     }
@@ -296,15 +291,11 @@ impl<'a> CheckCtx<'a> {
                         let v = cont[t * *dim + d];
                         *content_hash = fnv1a_update(*content_hash, &v.to_bits().to_le_bytes());
                         if !v.is_finite() || v < low[d] || v > high[d] {
-                            self.err(
-                                WorldCheckKind::OutOfRangeAction,
-                                Some(ep_id),
-                                file,
-                                format!(
-                                    "episode `{ep_id}` step {t} dim {d}: action {v} outside [{}, {}]",
-                                    low[d], high[d]
-                                ),
+                            let msg = format!(
+                                "episode `{ep_id}` step {t} dim {d}: action {v} outside [{}, {}]",
+                                low[d], high[d]
                             );
+                            self.err(WorldCheckKind::OutOfRangeAction, Some(ep_id), file, msg);
                         } else {
                             self.cont_min[d] = self.cont_min[d].min(v);
                             self.cont_max[d] = self.cont_max[d].max(v);
@@ -313,17 +304,9 @@ impl<'a> CheckCtx<'a> {
                 }
             }
         }
-        if let Some(rews) = rewards {
-            for (t, &r) in rews.iter().enumerate() {
-                if !r.is_finite() {
-                    self.err(
-                        WorldCheckKind::NonFiniteReward,
-                        Some(ep_id),
-                        file,
-                        format!("episode `{ep_id}` step {t}: non-finite reward {r}"),
-                    );
-                }
-            }
+        for (t, &r) in rewards.unwrap_or_default().iter().enumerate().filter(|(_, r)| !r.is_finite()) {
+            let msg = format!("episode `{ep_id}` step {t}: non-finite reward {r}");
+            self.err(WorldCheckKind::NonFiniteReward, Some(ep_id), file, msg);
         }
     }
 
@@ -494,12 +477,8 @@ impl<'a> CheckCtx<'a> {
             let mut content_hash = self.check_frames(ep_id, path, Some(packed), frames, Some(hash));
 
             let mut invalid = |field: &str, error: crate::DataError| {
-                self.err(
-                    WorldCheckKind::CorruptEpisode,
-                    Some(ep_id),
-                    path,
-                    format!("episode `{ep_id}` {field}: {error}"),
-                );
+                let msg = format!("episode `{ep_id}` {field}: {error}");
+                self.err(WorldCheckKind::CorruptEpisode, Some(ep_id), path, msg);
             };
             let disc =
                 block.discrete_actions().map_err(|e| invalid("discrete actions", e)).unwrap_or_default();
@@ -530,12 +509,8 @@ impl<'a> CheckCtx<'a> {
             vec![dir.to_path_buf()]
         } else {
             let Ok(rd) = std::fs::read_dir(dir).map_err(|e| {
-                self.err(
-                    WorldCheckKind::CorruptEpisode,
-                    None,
-                    dir,
-                    format!("failed to read frames split directory: {e}"),
-                )
+                let msg = format!("failed to read frames split directory: {e}");
+                self.err(WorldCheckKind::CorruptEpisode, None, dir, msg)
             }) else {
                 return;
             };
@@ -544,12 +519,10 @@ impl<'a> CheckCtx<'a> {
                 match entry {
                     Ok(e) if e.path().is_dir() => subs.push(e.path()),
                     Ok(_) => {}
-                    Err(e) => self.err(
-                        WorldCheckKind::CorruptEpisode,
-                        None,
-                        dir,
-                        format!("failed to read directory entry: {e}"),
-                    ),
+                    Err(e) => {
+                        let msg = format!("failed to read directory entry: {e}");
+                        self.err(WorldCheckKind::CorruptEpisode, None, dir, msg);
+                    }
                 }
             }
             subs.sort();
@@ -569,12 +542,8 @@ impl<'a> CheckCtx<'a> {
             }
             let frames = sorted_frame_images(&frames_dir).unwrap_or_default();
             if frames.len() < 2 {
-                self.err(
-                    WorldCheckKind::TooFewFrames,
-                    Some(ep_id),
-                    &frames_dir,
-                    format!("episode `{ep_id}` has {} frames (need >= 2)", frames.len()),
-                );
+                let msg = format!("episode `{ep_id}` has {} frames (need >= 2)", frames.len());
+                self.err(WorldCheckKind::TooFewFrames, Some(ep_id), &frames_dir, msg);
                 continue;
             }
             let read = |i: usize| {

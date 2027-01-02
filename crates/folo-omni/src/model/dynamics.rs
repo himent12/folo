@@ -210,11 +210,7 @@ impl OmniDynamicsCore {
         let c_z = config.latent_channels;
         let out_norm = GroupNorm::new(safe_groups(groups, ch[0]), ch[0])?;
         let out_film = FiLM::new(cond_dim, ch[0])?;
-        let out_conv = Conv2d::from_tensors(
-            Conv2dConfig::new(ch[0], c_z, 3).padding(1),
-            Tensor::zeros([c_z, ch[0], 3, 3]).requires_grad_(),
-            Some(Tensor::zeros([c_z]).requires_grad_()),
-        )?;
+        let out_conv = folo_world::model::zero_conv2d(Conv2dConfig::new(ch[0], c_z, 3).padding(1))?;
         let reward_done_head = config
             .predict_reward_done
             .then(|| {

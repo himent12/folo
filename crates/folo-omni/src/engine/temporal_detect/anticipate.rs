@@ -220,9 +220,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         let c_z = self.rollout.model().codec().latent_channels();
         let (_, _, h, w) = prev_context.dims4()?;
         let z0 = Tensor::zeros_with([1, c_z, h, w], dtype, device)?;
-        let t0 = Tensor::zeros_with([1], dtype, device)?;
-        let tau_val = self.rollout.sample_config().context_noise_level;
-        let tau = Tensor::full_with([1], if tau_val == 0.0 { 0.0 } else { tau_val as f64 }, dtype, device)?;
+        let (t0, tau) =
+            super::gpu_plan::make_t0_tau(self.rollout.sample_config().context_noise_level, dtype, device)?;
         let (fp, mem_out) = self.rollout.omni_model().predict_future_and_memory_only(
             DynamicsInput {
                 x_t: &z0,

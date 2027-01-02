@@ -2,8 +2,8 @@
 
 use crate::error::{DataError, Result};
 use crate::rng::{Rng, mix_seed};
-use crate::world::bail_cfg;
 use crate::world::boxes::{FrameBox, WorldBoxSidecar, env_entity_classes, save_world_boxes};
+use crate::world::ensure_cfg;
 use crate::world::env::{EnvConfig, create_env};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::policy::{Policy, PolicyKind, ScriptedPolicy};
@@ -45,14 +45,10 @@ crate::data_structs! {
 impl WorldSynthConfig {
     /// Validates generator configuration.
     pub fn validate(&self) -> Result<()> {
-        if self.episodes == 0 {
-            bail_cfg!("world synth needs at least 1 episode");
-        }
+        ensure_cfg!(self.episodes > 0, "world synth needs at least 1 episode");
         crate::synthetic::check_unit_fractions(&[("val_fraction", self.val_fraction)])?;
         self.env_config().validate()?;
-        if self.max_shard_bytes == 0 {
-            bail_cfg!("max_shard_bytes must be > 0");
-        }
+        ensure_cfg!(self.max_shard_bytes > 0, "max_shard_bytes must be > 0");
         Ok(())
     }
 
@@ -87,9 +83,11 @@ struct GeneratedEpisode {
 fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpisode> {
     let ep_seed = mix_seed(&[cfg.seed, ep_idx as u64, 0xE915_0DE5]);
     let mut env = create_env(&cfg.environment, cfg.env_config())?;
-    if cfg.include_boxes && env_entity_classes(&cfg.environment).is_none() {
-        bail_cfg!("no entity class list registered for environment {:?}", cfg.environment);
-    }
+    ensure_cfg!(
+        !cfg.include_boxes || env_entity_classes(&cfg.environment).is_some(),
+        "no entity class list registered for environment {:?}",
+        cfg.environment
+    );
     let space = env.action_space();
     let mut policy = ScriptedPolicy::new(cfg.policy.clone());
     policy.reset();

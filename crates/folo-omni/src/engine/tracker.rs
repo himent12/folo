@@ -10,7 +10,7 @@ use folo_vision::nms::Detection;
 use folo_vision::track::{ByteTracker, CoastingTrack, TrackConfig, TrackPriorBox, TrackedDetection};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, check_prob_f32, ensure_omni, pub_accessors};
+use crate::error::{Result, check_fields, pub_accessors};
 
 /// Configuration for [`OmniTracker`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,11 +47,11 @@ impl OmniTrackConfig {
     /// Validate both the underlying [`TrackConfig`] and world-prior linking hyperparameters.
     pub fn validate(&self) -> Result<()> {
         self.track.validate()?;
-        check_prob_f32("OmniTrackConfig", "world_prior_trust", self.world_prior_trust)?;
-        ensure_omni!(
-            self.prior_match_radius_norm.is_finite() && (0.0..=2.0).contains(&self.prior_match_radius_norm),
-            "OmniTrackConfig: prior_match_radius_norm must be finite and in [0.0, 2.0], got {}",
-            self.prior_match_radius_norm
+        check_fields!(
+            self,
+            "OmniTrackConfig",
+            prob: [world_prior_trust],
+            range_f32: [(prior_match_radius_norm, 0.0, 2.0)],
         );
         Ok(())
     }

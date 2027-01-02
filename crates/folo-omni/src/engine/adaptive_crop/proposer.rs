@@ -15,7 +15,7 @@ use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, compute_tiles};
 use serde::{Deserialize, Serialize};
 
 use super::super::helpers::validate_rgb24_dims_len;
-use crate::error::{Result, builder_setters, check_fields, check_mul_usize, check_range_usize, ensure_omni};
+use crate::error::{Result, builder_setters, check_fields, check_mul_usize, ensure_omni};
 
 /// Upper bound on per-frame adaptive crops ([`AdaptiveCropConfig::max_crops`]).
 pub const MAX_ADAPTIVE_CROPS: usize = 16;
@@ -230,7 +230,16 @@ impl AdaptiveCropConfig {
     /// Validate all proposer, batching, filtering, and merging invariants.
     pub fn validate(&self) -> Result<()> {
         const CTX: &str = "AdaptiveCropConfig";
-        check_range_usize(CTX, "max_crops", self.max_crops, 1, MAX_ADAPTIVE_CROPS)?;
+        check_fields!(
+            self, CTX,
+            range: [(max_crops, 1, MAX_ADAPTIVE_CROPS)],
+            pos: [pixel_cap, compact_eps],
+            unit_open_lo: [ema_alpha, sublinear_gamma, crop_edge_max_frac, full_frame_protect_area_ratio],
+            nonneg: [ema_penalty, compact_weight, min_window_salience],
+            ge_f32: [(compact_ratio_cap, 1.0)],
+            prob: [max_sweep_iou, merge_threshold],
+            ge1: [batch_crops, max_det],
+        );
         ensure_omni!(
             self.max_track_crops <= self.max_crops,
             "{CTX}: max_track_crops ({}) must be <= max_crops ({})",
@@ -248,23 +257,11 @@ impl AdaptiveCropConfig {
             "{CTX}: cell_size_work must be >= 1, got {}",
             self.cell_size_work
         );
-        check_fields!(
-            self, CTX,
-            pos: [pixel_cap, compact_eps],
-            unit_open_lo: [ema_alpha, sublinear_gamma, crop_edge_max_frac, full_frame_protect_area_ratio],
-            nonneg: [ema_penalty, compact_weight, min_window_salience],
-        );
-        ensure_omni!(
-            self.compact_ratio_cap.is_finite() && self.compact_ratio_cap >= 1.0,
-            "{CTX}: compact_ratio_cap must be finite and >= 1.0, got {}",
-            self.compact_ratio_cap
-        );
         ensure_omni!(
             self.sweep_overlap.is_finite() && (0.0..0.9).contains(&self.sweep_overlap),
             "{CTX}: sweep_overlap must be finite and in [0.0, 0.9), got {}",
             self.sweep_overlap
         );
-        check_fields!(self, CTX, prob: [max_sweep_iou, merge_threshold], ge1: [batch_crops, max_det]);
         Ok(())
     }
 }

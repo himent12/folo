@@ -30,7 +30,7 @@ use super::co_train::{AuxVisionResumeState, AuxVisionState};
 use super::config::{OmniTrainConfig, is_augment_active, validate_dataset_action_compat};
 use super::teacher::FrozenVisionTeacher;
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, ensure_omni, pub_accessors};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni, pub_accessors};
 use crate::io::OmniWeightsMeta;
 use crate::model::FoloOmniModel;
 use crate::objective::OmniObjective;
@@ -290,10 +290,9 @@ impl OmniTrainer {
             if let Some(train_classes) = train_classes {
                 validate_dataset_classes("training world dataset", train_classes, &mcfg)?;
             } else if !cfg.vision_teacher.enabled {
-                return Err(OmniError::Invalid(
+                bail_omni!(
                     "OmniTrainer::new_world in Joint mode requires a bounding-box sidecar (`*_boxes.json`); use WorldSelfSupervised for unboxed datasets"
-                        .into(),
-                ));
+                );
             }
             if let Some(vds) = val_ds.as_deref() {
                 val_boxes = validate_val_boxes(vds, &mcfg, train_classes)?;
@@ -408,18 +407,12 @@ impl OmniTrainer {
     pub fn with_vision_teacher(mut self, teacher: FrozenVisionTeacher) -> Result<Self> {
         match &self.source {
             TrainDataSource::World { loader: WorldLoader::Pixel(_), .. } => {}
-            TrainDataSource::World { loader: WorldLoader::Latent(_), .. } => {
-                return Err(OmniError::Invalid(
-                    "OmniTrainer::with_vision_teacher is incompatible with latent pre-encoded batches (RGB pixel frames are not available for the vision teacher)"
-                        .into(),
-                ));
-            }
-            TrainDataSource::Vision { .. } => {
-                return Err(OmniError::Invalid(
-                    "OmniTrainer::with_vision_teacher is only supported for pixel-space Joint world training, not VisionOnly"
-                        .into(),
-                ));
-            }
+            TrainDataSource::World { loader: WorldLoader::Latent(_), .. } => bail_omni!(
+                "OmniTrainer::with_vision_teacher is incompatible with latent pre-encoded batches (RGB pixel frames are not available for the vision teacher)"
+            ),
+            TrainDataSource::Vision { .. } => bail_omni!(
+                "OmniTrainer::with_vision_teacher is only supported for pixel-space Joint world training, not VisionOnly"
+            ),
         }
         if teacher.config().enabled {
             ensure_omni!(

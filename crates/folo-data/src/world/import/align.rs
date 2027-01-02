@@ -1,11 +1,11 @@
 //! Timestamp alignment and dataset-wide action-space inference for world dataset importers.
 
 use crate::error::{DataError, Result};
-use crate::world::bail_fmt;
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::WorldImportConfig;
 use crate::world::import::log::{ParsedLog, RawAction, TimestampAlignMode};
 use crate::world::types::ActionSpace;
+use crate::world::{bail_fmt, ensure_fmt};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Upper bound on inferred discrete action space size when no explicit [`ActionSpace`] is given.
@@ -108,12 +108,8 @@ pub(super) fn align_records_to_frames(
     context: &str,
 ) -> Result<ParsedLog> {
     let records = &mut log.records;
-    if num_frames < 2 {
-        bail_fmt!("{context}: episode needs at least 2 frames, got {num_frames}");
-    }
-    if records.is_empty() {
-        bail_fmt!("{context}: action log is empty");
-    }
+    ensure_fmt!(num_frames >= 2, "{context}: episode needs at least 2 frames, got {num_frames}");
+    ensure_fmt!(!records.is_empty(), "{context}: action log is empty");
     let num_transitions = num_frames - 1;
     let all_have_ts = cfg.mapping.align_timestamps && records.iter().all(|r| r.timestamp_s.is_some());
 
@@ -128,15 +124,16 @@ pub(super) fn align_records_to_frames(
                 let chosen = match cfg.mapping.timestamp_align {
                     TimestampAlignMode::Nearest => {
                         let pos = sorted.partition_point(|&(t, _)| t < target_t);
-                        if pos == 0 {
-                            sorted[0].1
-                        } else if pos >= sorted.len() {
-                            sorted[sorted.len() - 1].1
-                        } else if (target_t - sorted[pos - 1].0).abs() <= (sorted[pos].0 - target_t).abs() {
-                            sorted[pos - 1].1
+                        let i = if pos == 0 {
+                            0
+                        } else if pos >= sorted.len()
+                            || (target_t - sorted[pos - 1].0).abs() <= (sorted[pos].0 - target_t).abs()
+                        {
+                            pos - 1
                         } else {
-                            sorted[pos].1
-                        }
+                            pos
+                        };
+                        sorted[i].1
                     }
                     TimestampAlignMode::Previous => {
                         sorted[sorted.partition_point(|&(t, _)| t <= target_t + 1e-9).saturating_sub(1)].1
@@ -148,15 +145,13 @@ pub(super) fn align_records_to_frames(
         return Ok(log);
     }
 
-    if records.len() == num_transitions || records.len() == num_frames {
-        records.truncate(num_transitions);
-        Ok(log)
-    } else {
-        bail_fmt!(
-            "{context}: expected {num_transitions} (or {num_frames}) action records for {num_frames} frames, got {}",
-            records.len()
-        )
-    }
+    ensure_fmt!(
+        records.len() == num_transitions || records.len() == num_frames,
+        "{context}: expected {num_transitions} (or {num_frames}) action records for {num_frames} frames, got {}",
+        records.len()
+    );
+    records.truncate(num_transitions);
+    Ok(log)
 }
 
 /// Resolves a unified dataset-wide [`ActionSpace`] and builds [`EpisodeTransitions`] for every episode.
@@ -166,9 +161,7 @@ pub(crate) fn resolve_action_space_and_transitions(
     has_rewards: bool,
     has_dones: bool,
 ) -> Result<(ActionSpace, Vec<EpisodeTransitions>)> {
-    if logs.is_empty() {
-        bail_fmt!("no episodes to import");
-    }
+    ensure_fmt!(!logs.is_empty(), "no episodes to import");
 
     let (space, perms) = if let Some(s) = explicit_space {
         s.validate()?;
@@ -285,31 +278,32 @@ fn infer_action_space(logs: &[&ParsedLog]) -> Result<(ActionSpace, Vec<Option<Ve
             }
             RawAction::Float(_) => has_float = true,
             RawAction::Vec(v) => {
-                if v.is_empty() {
-                    bail_fmt!("continuous action vector cannot be empty");
-                }
-                if let Some(prev) = vec_dim
-                    && prev != v.len()
-                {
-                    bail_fmt!("inconsistent continuous action vector dimensions: {prev} vs {}", v.len());
-                }
+                ensure_fmt!(!v.is_empty(), "continuous action vector cannot be empty");
+                ensure_fmt!(
+                    vec_dim.is_none_or(|prev| prev == v.len()),
+                    "inconsistent continuous action vector dimensions: {} vs {}",
+                    vec_dim.unwrap_or(0),
+                    v.len()
+                );
                 vec_dim = Some(v.len());
             }
         }
     }
 
-    if has_name && (has_float || vec_dim.is_some()) {
-        bail_fmt!("cannot mix discrete string actions with continuous numeric actions");
-    }
+    ensure_fmt!(
+        !(has_name && (has_float || vec_dim.is_some())),
+        "cannot mix discrete string actions with continuous numeric actions"
+    );
     if has_name && has_int {
         bail_fmt!(
             "cannot mix discrete string action names with integer action IDs without an explicit ActionSpace"
         );
     }
     if let Some(dim) = vec_dim.or(has_float.then_some(1)) {
-        if vec_dim.is_some() && (has_int || has_float) {
-            bail_fmt!("cannot mix scalar actions with vector actions across episodes");
-        }
+        ensure_fmt!(
+            !(vec_dim.is_some() && (has_int || has_float)),
+            "cannot mix scalar actions with vector actions across episodes"
+        );
         let canonical = logs.iter().find_map(|log| log.dim_names.as_deref());
         let perms = compute_episode_permutations(logs, canonical, dim, false)?;
         let space = infer_continuous_space(logs, &perms, dim, canonical)?;
@@ -350,16 +344,12 @@ fn infer_continuous_space(
                 RawAction::Vec(v) => {
                     for d in 0..dim {
                         let x = v[ep_perm.map_or(d, |p| p[d])];
-                        if !x.is_finite() {
-                            bail_fmt!("non-finite action value {x}");
-                        }
+                        ensure_fmt!(x.is_finite(), "non-finite action value {x}");
                         (low[d], high[d]) = (low[d].min(x), high[d].max(x));
                     }
                 }
                 RawAction::Float(x) => {
-                    if !x.is_finite() {
-                        bail_fmt!("non-finite action value {x}");
-                    }
+                    ensure_fmt!(x.is_finite(), "non-finite action value {x}");
                     (low[0], high[0]) = (low[0].min(*x), high[0].max(*x));
                 }
                 RawAction::Int(i) => (low[0], high[0]) = (low[0].min(*i as f32), high[0].max(*i as f32)),

@@ -43,28 +43,34 @@ pub(crate) fn resize_region(
         }
         return Image { width: rw, height: rh, data: out };
     }
-    let (fx, fy, pw, ph, ext_w, ext_h) = prefilter_grid(src.width, src.height, width, height);
-    if (fx >= 2 || fy >= 2) && src.width == fx * width && src.height == fy * height {
-        if let Some(filter) = BoxFilter::new(fx, fy) {
-            return box_downsample_region(src, filter, rxu, ryu, rwu, rhu);
-        }
+    let fallback_crop = || {
         let full = resize(src, width, height);
         let cropped = resize_region(&full, width, height, rx, ry, rw, rh);
         crate::buffers::recycle(full.data);
-        return cropped;
+        cropped
+    };
+    let (fx, fy, pw, ph, ext_w, ext_h) = prefilter_grid(src.width, src.height, width, height);
+    if (fx >= 2 || fy >= 2) && src.width == fx * width && src.height == fy * height {
+        return match BoxFilter::new(fx, fy) {
+            Some(f) => box_downsample_sub_alloc(src, f, rxu, ryu, rwu, rhu, crate::buffers::scratch),
+            None => fallback_crop(),
+        };
     }
     let (xs, ys) = (Axis::new(width, pw, ext_w), Axis::new(height, ph, ext_h));
     let (px_lo, py_lo) = (xs.tap(rxu).0, ys.tap(ryu).0);
     let sub_cols = (xs.next(xs.tap(rxu + rwu - 1).0) + 1 - px_lo) as usize;
     let sub_rows = (ys.next(ys.tap(ryu + rhu - 1).0) + 1 - py_lo) as usize;
     let filtered = if fx >= 2 || fy >= 2 {
-        let Some(filter) = BoxFilter::new(fx, fy) else {
-            let full = resize(src, width, height);
-            let cropped = resize_region(&full, width, height, rx, ry, rw, rh);
-            crate::buffers::recycle(full.data);
-            return cropped;
-        };
-        Some(box_downsample_sub_pooled(src, filter, px_lo as usize, py_lo as usize, sub_cols, sub_rows))
+        let Some(filter) = BoxFilter::new(fx, fy) else { return fallback_crop() };
+        Some(box_downsample_sub_alloc(
+            src,
+            filter,
+            px_lo as usize,
+            py_lo as usize,
+            sub_cols,
+            sub_rows,
+            crate::buffers::scratch_box,
+        ))
     } else {
         None
     };
@@ -120,31 +126,6 @@ pub(crate) fn region_source(
     let (x0, x1) = axis(width, pw, ext_w, fx, rx, rw, src_w);
     let (y0, y1) = axis(height, ph, ext_h, fy, ry, rh, src_h);
     [x0, y0, x1, y1]
-}
-
-/// Box-downsamples only the output sub-rectangle `[ox0 .. ox0 + ow) x [oy0 .. oy0 + oh)` (exact multiple).
-fn box_downsample_region(
-    src: &Image,
-    filter: BoxFilter,
-    ox0: usize,
-    oy0: usize,
-    ow: usize,
-    oh: usize,
-) -> Image {
-    box_downsample_sub_alloc(src, filter, ox0, oy0, ow, oh, crate::buffers::scratch)
-}
-
-/// Box-downsamples `[ox0 .. ox0 + ow) x [oy0 .. oy0 + oh)` into a pooled TLS box scratch buffer (supports
-/// partial trailing blocks when `src` is not an exact multiple of `(fx, fy)`).
-fn box_downsample_sub_pooled(
-    src: &Image,
-    filter: BoxFilter,
-    ox0: usize,
-    oy0: usize,
-    ow: usize,
-    oh: usize,
-) -> Image {
-    box_downsample_sub_alloc(src, filter, ox0, oy0, ow, oh, crate::buffers::scratch_box)
 }
 
 fn box_downsample_sub_alloc(

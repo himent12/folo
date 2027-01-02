@@ -7,7 +7,7 @@ use crate::world::boxes::{WorldBoxSidecar, load_world_boxes};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldStorage, locate_world};
 use crate::world::shard::FepShard;
 use crate::world::types::{Action, ActionSpace, DoneFlag};
-use crate::world::{bail_fmt, guard_io, strip_bom};
+use crate::world::{bail_fmt, ensure_fmt, guard_io, strip_bom};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -433,9 +433,7 @@ pub(crate) fn validate_shard_header(
         ("has_rewards", hdr.has_rewards, manifest.has_rewards),
         ("has_dones", hdr.has_dones, manifest.has_dones),
     ] {
-        if got != want {
-            bail_fmt!("shard {shown} {name}={got} disagrees with world.yaml {name}={want}");
-        }
+        ensure_fmt!(got == want, "shard {shown} {name}={got} disagrees with world.yaml {name}={want}");
     }
     Ok(())
 }
@@ -575,9 +573,7 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
         bail_fmt!("episode {id} is missing frames/ directory at {}", crate::paths::shown(&frames_dir));
     }
     let (frame_paths, frame_bytes) = frame_images_with_sizes(&frames_dir)?;
-    if frame_paths.len() < 2 {
-        bail_fmt!("episode {id} has {} frames (need at least 2)", frame_paths.len());
-    }
+    ensure_fmt!(frame_paths.len() >= 2, "episode {id} has {} frames (need at least 2)", frame_paths.len());
     let steps_path = ep_dir.join("steps.jsonl");
     guard_io(&steps_path)?;
     if !steps_path.is_file() {
@@ -628,14 +624,13 @@ pub(crate) fn parse_steps_jsonl(
 ) -> Result<EpisodeTransitions> {
     let text = read_string_guarded(path)?;
     let lines: Vec<&str> = strip_bom(&text).lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.len() != expected_transitions {
-        bail_fmt!(
-            "{}: expected {expected_transitions} transitions for {} frames, got {}",
-            crate::paths::shown(path),
-            expected_transitions + 1,
-            lines.len()
-        );
-    }
+    ensure_fmt!(
+        lines.len() == expected_transitions,
+        "{}: expected {expected_transitions} transitions for {} frames, got {}",
+        crate::paths::shown(path),
+        expected_transitions + 1,
+        lines.len()
+    );
     let mut out = EpisodeTransitions::with_capacity(space, lines.len(), has_rewards, has_dones);
     let lbl = |line, message: String| DataError::Label { path: path.to_path_buf(), line, message };
     for (idx, line) in lines.iter().enumerate() {

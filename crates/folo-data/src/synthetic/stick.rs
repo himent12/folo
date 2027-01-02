@@ -9,7 +9,7 @@ use crate::bbox::BBox;
 use crate::dataset::Split;
 use crate::dataset::pose::{KeypointLabel, KeypointLayout, PoseLabel, PoseSample, Visibility};
 use crate::dataset::task::{TaskDataset, write_task};
-use crate::error::{DataError, Result, bail_cfg};
+use crate::error::{DataError, Result, bail_cfg, ensure_cfg};
 use crate::image::ImageFormat;
 use crate::rng::Rng;
 use rayon::prelude::*;
@@ -76,12 +76,8 @@ crate::data_structs! {
 impl StickConfig {
     /// Fails with [`DataError::Config`] when the generator cannot use this config.
     pub fn check(&self) -> Result<()> {
-        if self.imgsz < 32 {
-            bail_cfg!("synthetic imgsz must be at least 32, got {}", self.imgsz);
-        }
-        if self.min_figures > self.max_figures {
-            bail_cfg!("min_figures must not exceed max_figures");
-        }
+        ensure_cfg!(self.imgsz >= 32, "synthetic imgsz must be at least 32, got {}", self.imgsz);
+        ensure_cfg!(self.min_figures <= self.max_figures, "min_figures must not exceed max_figures");
         super::check_unit_fractions(&[
             ("hidden_fraction", self.hidden_fraction),
             ("val_fraction", self.val_fraction),

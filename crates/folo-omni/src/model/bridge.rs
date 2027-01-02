@@ -84,6 +84,17 @@ pub(crate) struct PreparedObjectPrior {
     pub grounding: Option<Tensor>,
 }
 
+impl PreparedObjectPrior {
+    pub(crate) fn tile_batch(&self, batch: usize) -> Result<Self> {
+        use crate::engine::helpers::tile_batch;
+        Ok(Self {
+            spatial: tile_batch(&self.spatial, batch)?,
+            cond: tile_batch(&self.cond, batch)?,
+            grounding: self.grounding.as_ref().map(|g| tile_batch(g, batch)).transpose()?,
+        })
+    }
+}
+
 /// Pre-pool object-grounding descriptor `cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]` once per step.
 pub(crate) fn pool_object_grounding(s3: &Tensor, delta_n3: &Tensor) -> Result<Tensor> {
     let s3_mean = s3.mean([2, 3], false)?;

@@ -13,9 +13,9 @@ use crate::uncertainty::surprise::{
     fuse_neck_with_reliability_eager, image_frame_energy, seed_reset_uncertainty,
 };
 
-use super::super::OmniModel;
 use super::super::helpers::{encode_latent_and_rgb, encode_single_frame, ensure_tight_dense};
 use super::super::rollout::OmniRolloutState;
+use super::super::{OmniModel, delta_n3_or_zeros};
 use super::{PriorStepOut, TemporalDetectEngine, TemporalDetectOutput};
 
 pub(super) fn encode_neck_and_scene(
@@ -44,10 +44,7 @@ pub(super) fn build_prepared_prior_from_neck(
     }
     let [cls3, cls4, cls5] =
         if reuse_det_cls { cls_maps_det } else { omni.detect_head.forward_cls_maps_only(neck_raw)? };
-    let delta_n3 = match prev_n3 {
-        Some(prev) => neck_raw.n3.sub(prev)?,
-        None => Tensor::zeros_with(neck_raw.n3.dims(), neck_raw.n3.dtype(), neck_raw.n3.device())?,
-    };
+    let delta_n3 = delta_n3_or_zeros(&neck_raw.n3, prev_n3)?;
     let ctx = OmniPerceptionContext {
         n3: neck_raw.n3.clone(),
         n4: neck_raw.n4.clone(),
@@ -256,14 +253,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let prev_state = self.rollout.state();
             let next_action_history = self.roll_action_history(prev_action_tensor, None)?;
 
-            let want_fusion = self.use_predictive_fusion && omni.predictive_gate.is_some();
-            let has_memory = prev_state.memory.is_some();
-            let has_act = prev_action_tensor.is_some();
-            let need_null_mem = has_memory && self.pending_null_memory.is_none();
-            let need_null_prior = want_fusion && self.pending_prior.is_none();
-            let run_transition =
-                if has_act { want_fusion || has_memory } else { need_null_mem || need_null_prior };
-            let (action_prior, next_live_memory) = if run_transition {
+            let tf = self.transition_flags(prev_action_tensor.is_some());
+            let (action_prior, next_live_memory) = if tf.run_transition {
                 let owned_null;
                 let full_prev_action = if use_history {
                     &next_action_history
@@ -279,22 +270,27 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     full_prev_action,
                     prev_state.memory.as_ref(),
                     prev_pp.as_ref(),
-                    if has_act { want_fusion } else { need_null_prior },
+                    tf.transition_emit_future,
                 )?;
-                let next_mem = if !has_act && has_memory && !need_null_mem {
+                let next_mem = if !tf.has_prev_action && tf.has_memory && !tf.need_null_mem {
                     self.pending_null_memory.clone()
                 } else {
                     computed_mem
                 };
                 (fp, next_mem)
             } else {
-                (None, (!has_act && has_memory).then(|| self.pending_null_memory.clone()).flatten())
+                (
+                    None,
+                    (!tf.has_prev_action && tf.has_memory)
+                        .then(|| self.pending_null_memory.clone())
+                        .flatten(),
+                )
             };
 
             let active_prior = action_prior.as_ref().or(self.pending_prior.as_ref());
             let fe = self.reliability_policy.enabled.then(|| image_frame_energy(frame));
             let (neck_for_det, used_prior, uncertainty) = fuse_neck_with_reliability_eager(
-                want_fusion.then_some(omni.predictive_gate.as_ref()).flatten(),
+                tf.want_fusion.then_some(omni.predictive_gate.as_ref()).flatten(),
                 &neck_raw,
                 active_prior,
                 &self.reliability_policy,

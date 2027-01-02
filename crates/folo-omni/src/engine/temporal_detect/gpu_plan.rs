@@ -45,7 +45,11 @@ use super::{
     can_use_one_step_prior_shortcut, encode_neck_and_scene,
 };
 
-fn make_t0_tau(context_noise_level: f32, dtype: DType, device: Device) -> Result<(Tensor, Tensor)> {
+pub(super) fn make_t0_tau(
+    context_noise_level: f32,
+    dtype: DType,
+    device: Device,
+) -> Result<(Tensor, Tensor)> {
     let t0 = Tensor::zeros_with([1], dtype, device)?;
     let tau_v = if context_noise_level == 0.0 { 0.0 } else { context_noise_level };
     let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
@@ -163,38 +167,28 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let use_history = model.supports_action_history() && context_len > 1;
             let [img_w, img_h] = omni.config().image_size;
             let pixel_hw = [img_h, img_w];
-            let det = GpuDetectSpec::prepare(
-                &omni.detect_head,
-                device,
-                pixel_hw,
-                omni.detect_head.active_strides(true),
-                &self.nms,
-                self.iou_alpha,
-            )?;
-            let ant = GpuDetectSpec::prepare(
-                &omni.detect_head,
-                device,
-                pixel_hw,
-                omni.detect_head.strides.to_vec(),
-                &self.nms,
-                self.iou_alpha,
-            )?;
+            let prep_spec = |strides| {
+                GpuDetectSpec::prepare(
+                    &omni.detect_head,
+                    device,
+                    pixel_hw,
+                    strides,
+                    &self.nms,
+                    self.iou_alpha,
+                )
+            };
+            let det = prep_spec(omni.detect_head.active_strides(true))?;
+            let ant = prep_spec(omni.detect_head.strides.to_vec())?;
 
             let prev_state = self.rollout.state();
             let (_, _, h_op, w_op) = prev_state.context.dims4()?;
-            let want_fusion = self.use_predictive_fusion && omni.predictive_gate.is_some();
-            let has_prev_action = prev_action_tensor.is_some();
-            let has_memory = prev_state.memory.is_some();
-            let has_pending_null_mem = self.pending_null_memory.is_some();
-            let run_action_transition = has_prev_action && (want_fusion || has_memory);
-            let need_null_mem = has_memory && !has_pending_null_mem;
-            let need_null_prior = want_fusion && self.pending_prior.is_none();
-            let run_null_transition = !has_prev_action && (need_null_mem || need_null_prior);
-            let run_transition = run_action_transition || run_null_transition;
-            let transition_emit_future =
-                (run_action_transition && want_fusion) || (run_null_transition && need_null_prior);
-            let use_pending_prior_in = want_fusion && !transition_emit_future && self.pending_prior.is_some();
-            let used_prior = transition_emit_future || use_pending_prior_in;
+            let tf = self.transition_flags(prev_action_tensor.is_some());
+            let (want_fusion, has_prev_action, has_memory) =
+                (tf.want_fusion, tf.has_prev_action, tf.has_memory);
+            let has_pending_null_mem = !tf.need_null_mem && has_memory;
+            let (run_null_transition, run_transition, transition_emit_future) =
+                (tf.run_null_transition, tf.run_transition, tf.transition_emit_future);
+            let (use_pending_prior_in, used_prior) = (tf.use_pending_prior_in, tf.used_prior);
             let feedback_fused_neck = self.feedback_fused_neck();
             let feedback_fused = used_prior && feedback_fused_neck;
             let need_prev_prior_spatial = transition_emit_future || omni.dynamics.has_memory_gate();

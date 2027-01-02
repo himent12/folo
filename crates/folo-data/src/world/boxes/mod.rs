@@ -14,7 +14,7 @@ use crate::error::{DataError, Result, canonicalize_io, read_guarded};
 use crate::letterbox::{Letterbox, LetterboxOptions};
 use crate::world::augment::ResizeMode;
 use crate::world::types::EntityState;
-use crate::world::{bail_cfg, bail_fmt, guard_io};
+use crate::world::{bail_cfg, bail_fmt, ensure_cfg, ensure_fmt, guard_io};
 use serde::Deserializer;
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
@@ -241,15 +241,7 @@ pub fn render_object_mask(boxes: &[FrameBox], width: usize, height: usize, feath
             ((y1 + feather).ceil().clamp(0.0, hf) as usize).min(height),
         );
 
-        let axis_dist = |p: f32, lo: f32, hi: f32| {
-            if p < lo {
-                lo - p
-            } else if p > hi {
-                p - hi
-            } else {
-                0.0
-            }
-        };
+        let axis_dist = |p: f32, lo: f32, hi: f32| (lo - p).max(p - hi).max(0.0);
         for py in py0..py1 {
             let dy = axis_dist(py as f32 + 0.5, y0, y1);
             let dy2 = dy * dy;
@@ -341,12 +333,11 @@ impl WorldBoxSidecar {
             let frames = self.episodes.get(ep_id).ok_or_else(|| {
                 DataError::Format(format!("world box sidecar{for_split} is missing episode {ep_id:?}"))
             })?;
-            if frames.len() != ep_len {
-                bail_fmt!(
-                    "world box sidecar episode {ep_id:?} has {} frames, expected {ep_len}",
-                    frames.len()
-                );
-            }
+            ensure_fmt!(
+                frames.len() == ep_len,
+                "world box sidecar episode {ep_id:?} has {} frames, expected {ep_len}",
+                frames.len()
+            );
             by_ep.push(frames.as_slice());
         }
         Ok(by_ep)
@@ -356,12 +347,8 @@ impl WorldBoxSidecar {
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::with_capacity(self.classes.len());
         for (i, c) in self.classes.iter().enumerate() {
-            if c.trim().is_empty() {
-                bail_fmt!("world box sidecar class {i} has an empty name");
-            }
-            if !seen.insert(c.as_str()) {
-                bail_fmt!("world box sidecar lists duplicate class {c:?}");
-            }
+            ensure_fmt!(!c.trim().is_empty(), "world box sidecar class {i} has an empty name");
+            ensure_fmt!(seen.insert(c.as_str()), "world box sidecar lists duplicate class {c:?}");
         }
         let nc = self.classes.len();
         const SLACK: f32 = 1e-4;
@@ -456,9 +443,8 @@ pub(crate) fn resolve_contained_sidecar_file(
     let Some((canon_path, meta)) = resolve_contained_sidecar(root, sidecar_path)? else {
         return Ok(None);
     };
-    if !meta.is_file() {
-        bail_cfg!("expected box sidecar {} to be a regular file", crate::paths::shown(sidecar_path));
-    }
+    let shown = crate::paths::shown(sidecar_path);
+    ensure_cfg!(meta.is_file(), "expected box sidecar {shown} to be a regular file");
     Ok(Some((canon_path, meta)))
 }
 

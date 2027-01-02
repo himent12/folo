@@ -6,7 +6,7 @@
 
 use super::task::{self, LoadedTask, TaskBatch, TaskEntry, TaskLabel, TaskLine, TaskSample};
 use crate::bbox::BBox;
-use crate::error::{DataError, Result, bail_cfg};
+use crate::error::{DataError, Result, bail_cfg, ensure_cfg};
 use crate::letterbox::Letterbox;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -83,9 +83,7 @@ impl KeypointLayout {
             bail_cfg!("kpt_shape must be [K, 2] or [K, 3] with 1 <= K <= {MAX_KEYPOINTS}, got [{k}, {dims}]");
         }
         if let Some(flip) = &self.flip_idx {
-            if flip.len() != k {
-                bail_cfg!("flip_idx has {} entries for {k} keypoints", flip.len());
-            }
+            ensure_cfg!(flip.len() == k, "flip_idx has {} entries for {k} keypoints", flip.len());
             // Mirroring twice gives the original image, so every pair must point at each other.
             if let Some(i) = (0..k).find(|&i| flip.get(flip[i]) != Some(&i)) {
                 bail_cfg!("flip_idx[{i}] = {} does not point back: left and right must swap", flip[i]);

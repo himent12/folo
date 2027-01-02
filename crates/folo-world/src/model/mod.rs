@@ -508,7 +508,8 @@ pub(crate) fn zero_linear(in_dim: usize, out_dim: usize) -> Result<Linear> {
 }
 
 /// Construct a zero-initialised [`Conv2d`] matching `cfg` with bias and `requires_grad`.
-pub(crate) fn zero_conv2d(cfg: Conv2dConfig) -> Result<Conv2d> {
+#[doc(hidden)]
+pub fn zero_conv2d(cfg: Conv2dConfig) -> Result<Conv2d> {
     let k = cfg.kernel;
     Ok(Conv2d::from_tensors(
         cfg,

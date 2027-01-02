@@ -146,13 +146,15 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             Whole { slot: usize, all_pseudo: bool },
             Split { gt_slot: usize, pseudo_slot: usize, n_gt: usize, n_pseudo: usize },
         }
+        let mut owned_heads: Vec<(HeadOutputV2, Vec<ImageTargets>)> = Vec::new();
+        let mut raw_entries: Vec<DetSpecRef<'_>> = Vec::with_capacity(6);
         fn plan_head<'a>(
+            raw_entries: &mut Vec<DetSpecRef<'a>>,
+            owned_heads: &mut Vec<(HeadOutputV2, Vec<ImageTargets>)>,
             head_opt: Option<(&'a HeadOutputV2, &'a [ImageTargets])>,
             is_pseudo: Option<&[bool]>,
             pseudo_label_weight: f32,
-            device: folo_core::Device,
-            owned_heads: &mut Vec<(HeadOutputV2, Vec<ImageTargets>)>,
-            raw_entries: &mut Vec<DetSpecRef<'a>>,
+            device: Device,
         ) -> Result<Option<HeadSlot>> {
             let Some((head, targets)) = head_opt else { return Ok(None) };
             let n_total = targets.len();
@@ -185,31 +187,29 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             let (gt_slot, pseudo_slot) = (push_sliced(&gt_idx, gt_t)?, push_sliced(&ps_idx, ps_t)?);
             Ok(Some(HeadSlot::Split { gt_slot, pseudo_slot, n_gt: n_total - n_pseudo, n_pseudo }))
         }
-        let mut owned_heads: Vec<(HeadOutputV2, Vec<ImageTargets>)> = Vec::new();
-        let mut raw_entries: Vec<DetSpecRef<'_>> = Vec::with_capacity(6);
         let cur_plan = plan_head(
+            &mut raw_entries,
+            &mut owned_heads,
             inp.cur_head_opt.zip(cur_targets_opt.as_deref()),
             inp.cur_is_pseudo,
             inp.pseudo_label_weight,
             inp.device,
-            &mut owned_heads,
-            &mut raw_entries,
         )?;
         let fut_plan = plan_head(
+            &mut raw_entries,
+            &mut owned_heads,
             inp.future_det_head.map(|(h, t, _)| (h, t)),
             inp.next_is_pseudo,
             inp.pseudo_label_weight,
             inp.device,
-            &mut owned_heads,
-            &mut raw_entries,
         )?;
         let tmp_plan = plan_head(
+            &mut raw_entries,
+            &mut owned_heads,
             inp.temporal_head_opt.map(|h| (h, inp.next_targets_opt.expect("parsed"))),
             inp.next_is_pseudo,
             inp.pseudo_label_weight,
             inp.device,
-            &mut owned_heads,
-            &mut raw_entries,
         )?;
 
         let det_specs: Vec<(&HeadOutputV2, &[ImageTargets])> = raw_entries
@@ -225,18 +225,14 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             cfg.iou_loss_weight,
             inp.o2m_w,
         )?;
-        match cur_plan {
-            Some(HeadSlot::Whole { slot, .. }) => {
-                let (head, targets) = det_specs[slot];
-                super::subcell::add(&mut det_losses[slot], head, targets, cfg.subcell_weight)?;
-            }
-            Some(HeadSlot::Split { gt_slot, pseudo_slot, .. }) => {
-                let (gh, gt) = det_specs[gt_slot];
-                super::subcell::add(&mut det_losses[gt_slot], gh, gt, cfg.subcell_weight)?;
-                let (ph, pt) = det_specs[pseudo_slot];
-                super::subcell::add(&mut det_losses[pseudo_slot], ph, pt, cfg.subcell_weight)?;
-            }
-            None => {}
+        let cur_slots: [Option<usize>; 2] = match cur_plan {
+            Some(HeadSlot::Whole { slot, .. }) => [Some(slot), None],
+            Some(HeadSlot::Split { gt_slot, pseudo_slot, .. }) => [Some(gt_slot), Some(pseudo_slot)],
+            None => [None, None],
+        };
+        for slot in cur_slots.into_iter().flatten() {
+            let (head, targets) = det_specs[slot];
+            super::subcell::add(&mut det_losses[slot], head, targets, cfg.subcell_weight)?;
         }
         let det_known_finite = det_losses.iter().all(|d| d.known_finite);
         let det_tensors: Vec<Tensor> = det_losses.into_iter().map(|d| d.tensor).collect();

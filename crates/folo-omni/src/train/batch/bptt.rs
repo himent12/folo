@@ -5,7 +5,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::SequenceBatch;
 use folo_world::apply_context_noise;
-use folo_world::train::TrainingWindow;
+use folo_world::train::{TrainingWindow, mask_boundary_lanes};
 
 use super::occlusion::SustainedOcclusionState;
 use super::{
@@ -554,30 +554,6 @@ fn apply_bptt_self_forcing(
         }
     })?;
     Ok((out_ctx, next_n3_cache, used_act_full))
-}
-
-fn mask_boundary_lanes(
-    h_cur: Tensor,
-    batch: &SequenceBatch,
-    b: usize,
-    steps: usize,
-    act_step: usize,
-    device: Device,
-) -> Result<Tensor> {
-    if batch.dones.len() < b * steps && batch.step_mask.len() < b * steps {
-        return Ok(h_cur);
-    }
-    let mut any_reset = false;
-    let mut keep = Vec::with_capacity(b);
-    for reset in boundary_flags(batch, act_step) {
-        any_reset |= reset;
-        keep.push(if reset { 0.0f32 } else { 1.0f32 });
-    }
-    if !any_reset {
-        return Ok(h_cur);
-    }
-    let mask = super::move_to(match_dtype(&Tensor::from_vec(keep, [b, 1, 1, 1])?, h_cur.dtype())?, device)?;
-    Ok(h_cur.mul(&mask)?)
 }
 
 #[cfg(test)]

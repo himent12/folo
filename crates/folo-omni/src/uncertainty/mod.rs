@@ -22,7 +22,7 @@ use folo_api::OmniUncertaintySummary;
 use folo_vision::nms::Detection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, builder_setters, check_fields, check_pos_f32, ensure_omni};
+use crate::error::{Result, builder_setters, check_fields, check_pos_f32, check_prob_f32, ensure_omni};
 
 pub use calibration::{
     binary_nll_at_temperature, calibrate_detections, dfl_box_uncertainty, dfl_box_uncertainty_at,
@@ -230,16 +230,10 @@ impl OmniCalibration {
             nonneg: [horizon_decay_lambda],
         );
         if let Some(q) = self.conformal_score_quantile {
-            ensure_omni!(
-                q.is_finite() && (0.0..=1.0).contains(&q),
-                "OmniCalibration: conformal_score_quantile must be finite in [0.0, 1.0], got {q}"
-            );
+            check_prob_f32("OmniCalibration", "conformal_score_quantile", q)?;
         }
         if let Some(t) = self.ood_surprise_threshold {
-            ensure_omni!(
-                t.is_finite() && t > 0.0,
-                "OmniCalibration: ood_surprise_threshold must be finite and > 0.0, got {t}"
-            );
+            check_pos_f32("OmniCalibration", "ood_surprise_threshold", t)?;
         }
         Ok(())
     }

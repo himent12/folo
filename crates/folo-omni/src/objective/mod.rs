@@ -37,8 +37,6 @@ pub use flow_losses::{
     jepa_future_feat_loss, laplacian_pyramid_flow_loss, scale_grad, scale_perception_ctx_grad,
     straight_flow_loss,
 };
-#[cfg(target_arch = "wasm32")]
-use loss_types::guard_wasm32_gpu_readback;
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use loss_types::{NUM_LOSS_SLOTS, OmniLossTensors, StepPerceptionReuse};
 pub use loss_types::{OmniLoss, OmniLossValues};
@@ -63,6 +61,7 @@ use temporal::{
     merge_future_pyramids,
 };
 
+use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::error::{Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniVelocityOpts};
 
@@ -143,8 +142,7 @@ impl OmniObjective {
         rng: &mut Rng,
     ) -> Result<(OmniLoss, Option<Tensor>)> {
         let device = x1.device();
-        #[cfg(target_arch = "wasm32")]
-        guard_wasm32_gpu_readback(device, "compute_joint_step")?;
+        check_wasm_gpu_readback(device, "OmniObjective::compute_joint_step")?;
         let (tensors, mem_out, _) = self.compute_joint_step_tensors(
             model,
             teacher,
@@ -194,8 +192,10 @@ impl OmniObjective {
         o2m_w: f32,
         rng: Option<&mut Rng>,
     ) -> Result<OmniLoss> {
-        #[cfg(target_arch = "wasm32")]
-        guard_wasm32_gpu_readback(images_neg1_to_1.device(), "compute_vision_only_step_with_rng")?;
+        check_wasm_gpu_readback(
+            images_neg1_to_1.device(),
+            "OmniObjective::compute_vision_only_step_with_rng",
+        )?;
         let (det_t, _) =
             self.compute_vision_only_step_tensor(model, images_neg1_to_1, targets, None, o2m_w, rng)?;
         OmniLoss::vision_only(det_t)
@@ -250,8 +250,7 @@ impl OmniObjective {
         targets: &[ImageTargets],
         o2m_w: f32,
     ) -> Result<(OmniLoss, HeadOutputV2)> {
-        #[cfg(target_arch = "wasm32")]
-        guard_wasm32_gpu_readback(images_neg1_to_1.device(), "compute_vision_only_targets")?;
+        check_wasm_gpu_readback(images_neg1_to_1.device(), "OmniObjective::compute_vision_only_targets")?;
         let (head, _, _) = model.forward_vision(images_neg1_to_1)?;
         let det_t = compute_head_detection_loss(&head, targets, &self.config, o2m_w)?.tensor;
         Ok((OmniLoss::vision_only(det_t)?, head))
@@ -271,8 +270,7 @@ impl OmniObjective {
         memory: Option<&Tensor>,
         rng: &mut Rng,
     ) -> Result<(OmniLoss, Option<Tensor>)> {
-        #[cfg(target_arch = "wasm32")]
-        guard_wasm32_gpu_readback(x1.device(), "compute_world_self_supervised_step")?;
+        check_wasm_gpu_readback(x1.device(), "OmniObjective::compute_world_self_supervised_step")?;
         self.compute_joint_step(
             model,
             teacher,

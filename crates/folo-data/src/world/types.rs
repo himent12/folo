@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use crate::image::Image;
-use crate::world::bail_cfg;
+use crate::world::{bail_cfg, ensure_cfg};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 crate::data_enums! {
@@ -24,17 +24,13 @@ impl ActionSpace {
     pub fn validate(&self) -> Result<()> {
         match self {
             ActionSpace::Discrete { names } => {
-                if names.is_empty() {
-                    bail_cfg!("discrete action space needs at least one action");
-                }
+                ensure_cfg!(!names.is_empty(), "discrete action space needs at least one action");
                 if let Some((i, _)) = names.iter().enumerate().find(|(_, n)| n.trim().is_empty()) {
                     bail_cfg!("discrete action {i} has an empty name");
                 }
             }
             ActionSpace::Continuous { dim, names, low, high } => {
-                if *dim == 0 {
-                    bail_cfg!("continuous action space needs dim >= 1");
-                }
+                ensure_cfg!(*dim > 0, "continuous action space needs dim >= 1");
                 if names.len() != *dim || low.len() != *dim || high.len() != *dim {
                     bail_cfg!(
                         "continuous action space mismatch: dim={dim}, names={}, low={}, high={}",
@@ -44,12 +40,10 @@ impl ActionSpace {
                     );
                 }
                 for i in 0..*dim {
-                    if names[i].trim().is_empty() {
-                        bail_cfg!("continuous action dim {i} has an empty name");
-                    }
-                    if !low[i].is_finite() || !high[i].is_finite() || low[i] > high[i] {
-                        bail_cfg!("continuous action dim {i} has invalid bounds [{}, {}]", low[i], high[i]);
-                    }
+                    ensure_cfg!(!names[i].trim().is_empty(), "continuous action dim {i} has an empty name");
+                    let (lo, hi) = (low[i], high[i]);
+                    let ok = lo.is_finite() && hi.is_finite() && lo <= hi;
+                    ensure_cfg!(ok, "continuous action dim {i} has invalid bounds [{lo}, {hi}]");
                 }
             }
         }

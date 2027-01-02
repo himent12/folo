@@ -7,7 +7,7 @@ use super::{
 };
 use crate::error::{DataError, Result, read_string_guarded};
 use crate::image::is_image_path;
-use crate::world::bail_fmt;
+use crate::world::{bail_fmt, ensure_fmt};
 use rayon::prelude::*;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -152,9 +152,7 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
 
 pub(crate) fn scan_yaml_value(yaml: &Path, v: Value) -> Result<YoloScan> {
     let shown = crate::paths::shown(yaml);
-    if !v.is_mapping() {
-        bail_fmt!("{shown}: expected a mapping at the top level");
-    }
+    ensure_fmt!(v.is_mapping(), "{shown}: expected a mapping at the top level");
     let yaml_dir = crate::paths::parent_dir(yaml).to_path_buf();
     let (mut report, mut deps) = (LoadReport::default(), vec![yaml.to_path_buf()]);
     let root = match v.get("path").and_then(scalar_string) {
@@ -357,9 +355,7 @@ fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
                 let id = k.as_u64().or_else(|| k.as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(
                     || DataError::Format(format!("{}: names key {k:?} is not a class id", shown())),
                 )?;
-                if id as usize >= MAX_CLASSES {
-                    bail_fmt!("{}: class id {id} is implausibly large", shown());
-                }
+                ensure_fmt!((id as usize) < MAX_CLASSES, "{}: class id {id} is implausibly large", shown());
                 by_id.insert(id as usize, scalar_string(name).unwrap_or_default());
             }
             let n = by_id.keys().next_back().map_or(0, |m| m + 1);

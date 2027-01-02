@@ -10,11 +10,12 @@ use folo_core::Device;
 use folo_core::rng::Rng;
 use folo_data::world::ActionSpace;
 use folo_nn::Module;
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, write_weights_any};
+use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind};
 use folo_world::WorldActionConfig;
+use folo_world::io::{build_custom_metadata, write_module_to_bytes};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 
 use super::config::{OmniActorCriticConfig, OmniRlFeatureMode};
 use super::dist::to_cpu_f32_vec;
@@ -111,9 +112,7 @@ impl OmniActorCriticMeta {
         metrics: Option<serde_json::Value>,
     ) -> Result<CustomMetadata> {
         self.validate()?;
-        let mut cm = CustomMetadata::new(omni_rl_task_kind(), kind, self.config.arch_name(), self)?;
-        cm.metrics = metrics;
-        Ok(cm)
+        Ok(build_custom_metadata(omni_rl_task_kind(), kind, self.config.arch_name(), self, metrics)?)
     }
 }
 
@@ -136,9 +135,7 @@ pub fn write_omni_actor_critic_to_bytes(
     metrics: Option<serde_json::Value>,
 ) -> Result<Vec<u8>> {
     let fm = build_file_metadata(model, action_space, metrics, "write_omni_actor_critic_to_bytes")?;
-    let mut buf = Vec::new();
-    write_weights_any(&mut buf, &fm, model)?;
-    Ok(buf)
+    Ok(write_module_to_bytes(&fm, model)?)
 }
 
 /// Load an eval-mode [`OmniActorCritic`] and [`OmniActorCriticMeta`] from an in-memory `.folo`
@@ -186,7 +183,7 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
     }
     let (prefixes, out_dim) = if cfg.use_q_critic {
         let WorldActionConfig::Discrete { num_actions } = cfg.action else {
-            return Err(OmniError::Invalid("omni-rl: use_q_critic = true requires discrete actions".into()));
+            bail_omni!("omni-rl: use_q_critic = true requires discrete actions");
         };
         (["q_critics", "target_q_critics"], num_actions * cfg.twohot.num_bins)
     } else {

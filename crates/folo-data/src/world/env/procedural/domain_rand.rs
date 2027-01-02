@@ -6,7 +6,7 @@ use super::spec::{ProceduralBackdrop, ProceduralEnvSpec};
 use crate::error::Result;
 use crate::rng::mix_seed;
 use crate::world::augment::build_rgb_lut;
-use crate::world::{bail_cfg, check_closed_f32};
+use crate::world::{check_closed_f32, ensure_cfg};
 
 const DOMAIN_RAND_SALT: u64 = 0x444F_4D41_494E_5244;
 
@@ -43,9 +43,10 @@ impl ProceduralDomainRandConfig {
     /// Validates all randomization ranges.
     pub fn validate(&self) -> Result<()> {
         let [gmin, gmax] = self.lighting_gain;
-        if !gmin.is_finite() || !gmax.is_finite() || gmin <= 0.0 || gmin > gmax || gmax > 4.0 {
-            bail_cfg!("domain_rand.lighting_gain must satisfy 0 < min <= max <= 4, got [{gmin}, {gmax}]");
-        }
+        ensure_cfg!(
+            gmin.is_finite() && gmax.is_finite() && gmin > 0.0 && gmin <= gmax && gmax <= 4.0,
+            "domain_rand.lighting_gain must satisfy 0 < min <= max <= 4, got [{gmin}, {gmax}]"
+        );
         check_closed_f32("domain_rand.color_temp_shift", self.color_temp_shift, 0.0, 1.0)?;
         check_closed_f32("domain_rand.wall_pos_jitter", self.wall_pos_jitter, 0.0, 0.5)?;
         check_closed_f32("domain_rand.entity_scale_jitter", self.entity_scale_jitter, 0.0, 0.8)
@@ -64,13 +65,8 @@ fn jitter_rgb(rgb: [u8; 3], amp: u8, rng: &mut SmRng) -> [u8; 3] {
     if amp == 0 {
         return rgb;
     }
-    let span = (amp as usize) * 2 + 1;
-    let amp_i = amp as i32;
-    [
-        (rgb[0] as i32 + rng.below(span) as i32 - amp_i).clamp(0, 255) as u8,
-        (rgb[1] as i32 + rng.below(span) as i32 - amp_i).clamp(0, 255) as u8,
-        (rgb[2] as i32 + rng.below(span) as i32 - amp_i).clamp(0, 255) as u8,
-    ]
+    let (span, amp_i) = ((amp as usize) * 2 + 1, amp as i32);
+    rgb.map(|c| (c as i32 + rng.below(span) as i32 - amp_i).clamp(0, 255) as u8)
 }
 
 /// Deterministically derives an [`EpisodeDomainRand`] for `seed` from `base` and `cfg`.

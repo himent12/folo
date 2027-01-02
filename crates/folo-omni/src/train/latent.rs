@@ -17,7 +17,7 @@ pub(super) use folo_world::train::auto_latent_encode_batch;
 use folo_world::train::{
     LatentLoaderConfig, LatentSequenceLoader, prepare_frozen_vae, validate_sidecar_episodes,
 };
-use folo_world::{LatentEpisodeCache, SpatialCodec, WorldError, WorldVae};
+use folo_world::{LatentEpisodeCache, SpatialCodec, WorldVae};
 
 use super::checkpoint::{
     inspect_omni_checkpoint, inspect_omni_checkpoint_vae_meta, validate_resume_vae_meta,
@@ -28,16 +28,9 @@ use super::trainer::{
     validate_world_actions,
 };
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, ensure_omni};
+pub(super) use crate::error::world_to_omni_err as loader_error;
+use crate::error::{Result, bail_omni, ensure_omni};
 use crate::model::{FoloOmniModel, LatentOmniModel, validate_latent_omni_vae_compat};
-
-// Keep loader validation errors local to Omni, including their original messages.
-pub(super) fn loader_error(error: WorldError) -> OmniError {
-    match error {
-        WorldError::Invalid(message) => OmniError::Invalid(message),
-        other => other.into(),
-    }
-}
 
 /// Compute the exact 64-bit FNV-1a fingerprint covering a [`WorldVae`]'s configuration
 /// (including `latent_scale`, `downsample`, `latent_channels`, `base_channels`, `groups`) and all
@@ -124,6 +117,21 @@ fn validate_latent_train_common(
     validate_world_actions(mcfg, cfg, train_space, val_ds)
 }
 
+fn validate_joint_boxes(
+    mode: OmniTrainMode,
+    sidecar: Option<WorldBoxSidecar>,
+    mcfg: &OmniModelConfig,
+    missing_msg: &str,
+) -> Result<Option<WorldBoxSidecar>> {
+    if mode != OmniTrainMode::Joint {
+        return Ok(None);
+    }
+    let Some(sidecar) = sidecar else { bail_omni!("{missing_msg}") };
+    sidecar.validate()?;
+    validate_dataset_classes("training world dataset", &sidecar.classes, mcfg)?;
+    Ok(Some(sidecar))
+}
+
 impl OmniTrainer {
     /// Construct a fresh latent-space [`OmniTrainer`] for `Joint` (with box sidecars) or
     /// `WorldSelfSupervised` training, pre-encoding `train_ds` once through the frozen `vae`
@@ -146,25 +154,20 @@ impl OmniTrainer {
             val_ds.as_deref(),
         )?;
 
-        let train_boxes = if cfg.mode == OmniTrainMode::Joint {
-            let Some(sidecar) = train_ds.load_boxes()? else {
-                return Err(OmniError::Invalid(
-                    "OmniTrainer::new_latent in Joint mode requires a bounding-box sidecar (`*_boxes.json`); use WorldSelfSupervised for unboxed datasets"
-                        .into(),
-                ));
-            };
-            sidecar.validate()?;
-            validate_dataset_classes("training world dataset", &sidecar.classes, &mcfg)?;
+        let train_boxes = validate_joint_boxes(
+            cfg.mode,
+            if cfg.mode == OmniTrainMode::Joint { train_ds.load_boxes()? } else { None },
+            &mcfg,
+            "OmniTrainer::new_latent in Joint mode requires a bounding-box sidecar (`*_boxes.json`); use WorldSelfSupervised for unboxed datasets",
+        )?;
+        if let Some(ref sidecar) = train_boxes {
             validate_sidecar_episodes(
-                &sidecar,
+                sidecar,
                 (0..train_ds.len()).map(|ep| (train_ds.episode_id(ep), train_ds.episode_len(ep))),
                 "training world dataset",
             )
             .map_err(loader_error)?;
-            Some(sidecar)
-        } else {
-            None
-        };
+        }
 
         if cfg.mode == OmniTrainMode::Joint
             && let Some(ref vds) = val_ds
@@ -209,18 +212,12 @@ impl OmniTrainer {
         )?;
         validate_latent_cache_compat(&mcfg, &vae, &cache, cfg.augment.flip_lr > 0.0)?;
 
-        let train_boxes = if cfg.mode == OmniTrainMode::Joint {
-            let Some(sidecar) = train_boxes else {
-                return Err(OmniError::Invalid(
-                    "OmniTrainer::new_latent_from_cache in Joint mode requires a WorldBoxSidecar".into(),
-                ));
-            };
-            sidecar.validate()?;
-            validate_dataset_classes("training world dataset", &sidecar.classes, &mcfg)?;
-            Some(sidecar)
-        } else {
-            None
-        };
+        let train_boxes = validate_joint_boxes(
+            cfg.mode,
+            train_boxes,
+            &mcfg,
+            "OmniTrainer::new_latent_from_cache in Joint mode requires a WorldBoxSidecar",
+        )?;
 
         let val_boxes = if cfg.mode == OmniTrainMode::Joint
             && let Some(ref vds) = val_ds
@@ -300,10 +297,9 @@ impl OmniTrainer {
     /// best-epoch weights paired with the owned frozen [`WorldVae`].
     pub fn into_best_latent_model(mut self) -> Result<LatentOmniModel> {
         let Some(vae) = self.vae.take() else {
-            return Err(OmniError::Invalid(
+            bail_omni!(
                 "into_best_latent_model requires a latent-space OmniTrainer constructed via OmniTrainer::new_latent"
-                    .into(),
-            ));
+            );
         };
         let best_omni = self.into_best_model()?;
         let vae = prepare_frozen_vae(vae, best_omni.weight_dtype(), best_omni.device())?;

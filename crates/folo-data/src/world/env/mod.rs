@@ -59,28 +59,20 @@ pub const MAX_ENV_DIM: u32 = 4096;
 impl EnvConfig {
     /// Validates the environment config.
     pub fn validate(&self) -> Result<()> {
-        let [w, h] = self.resolution;
-        if w < 32 || h < 32 {
-            crate::world::bail_cfg!(
-                "environment resolution must be at least 32x32, got {:?}",
-                self.resolution
-            );
-        }
-        if w > MAX_ENV_DIM || h > MAX_ENV_DIM {
-            crate::world::bail_cfg!(
-                "environment resolution must be at most {MAX_ENV_DIM}x{MAX_ENV_DIM}, got {:?}",
-                self.resolution
-            );
-        }
-        if crate::world::checked_rgb_bytes(w, h).is_none() {
-            crate::world::bail_cfg!("environment resolution {:?} overflows RGB buffer size", self.resolution);
-        }
-        if !self.fps.is_finite() || self.fps <= 0.0 {
-            crate::world::bail_cfg!("environment fps must be positive, got {}", self.fps);
-        }
-        if self.max_steps == 0 {
-            crate::world::bail_cfg!("environment max_steps must be at least 1");
-        }
+        use crate::world::ensure_cfg;
+        let r @ [w, h] = self.resolution;
+        ensure_cfg!(w >= 32 && h >= 32, "environment resolution must be at least 32x32, got {r:?}");
+        ensure_cfg!(
+            w <= MAX_ENV_DIM && h <= MAX_ENV_DIM,
+            "environment resolution must be at most {MAX_ENV_DIM}x{MAX_ENV_DIM}, got {r:?}"
+        );
+        ensure_cfg!(
+            crate::world::checked_rgb_bytes(w, h).is_some(),
+            "environment resolution {r:?} overflows RGB buffer size"
+        );
+        let fps = self.fps;
+        ensure_cfg!(fps.is_finite() && fps > 0.0, "environment fps must be positive, got {fps}");
+        ensure_cfg!(self.max_steps > 0, "environment max_steps must be at least 1");
         Ok(())
     }
 }

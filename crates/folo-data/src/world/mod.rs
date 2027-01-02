@@ -81,7 +81,7 @@ use crate::error::{DataError, Result};
 use std::path::Path;
 
 pub(crate) use crate::dataset::labels::strip_bom;
-pub(crate) use crate::error::{bail_cfg, bail_fmt};
+pub(crate) use crate::error::{bail_cfg, bail_fmt, ensure_cfg, ensure_fmt};
 
 /// Guards `path` against the process-wide read confinement rule, mapping failures to [`DataError::Io`].
 #[inline]

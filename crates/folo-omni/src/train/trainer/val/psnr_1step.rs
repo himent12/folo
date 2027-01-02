@@ -13,6 +13,7 @@ use folo_data::Image;
 use folo_data::world::metrics::capped_psnr;
 use folo_data::world::{ActionSpace, EpisodeTransitions, WorldDataset, mse};
 use folo_world::WorldActionConfig;
+use folo_world::codec::neg_one_to_u8;
 
 use super::super::OmniTrainer;
 use super::{U8_TO_NEG_ONE_ONE, append_image_planar_lut, fit_frame};
@@ -20,15 +21,6 @@ use crate::engine::sampler::sample_next_frame_omni_opts;
 use crate::engine::{cast_dtype_device, to_cpu_f32_vec};
 use crate::error::{Result, bail_omni, check_mul_usize, ensure_omni};
 use crate::model::FoloOmniModel;
-
-#[inline]
-fn neg_one_to_u8(v: f32) -> u8 {
-    if !v.is_finite() {
-        return 0;
-    }
-    let u = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor();
-    u.clamp(0.0, 255.0) as u8
-}
 
 struct QualifiedValEpisode {
     ep: usize,

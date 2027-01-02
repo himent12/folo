@@ -103,6 +103,10 @@ impl CheckIssue {
         Self::new(kind, file, None, message, Some(fix.into()))
     }
 
+    fn empty_image(file: &Path, message: &str) -> Self {
+        Self::new(CheckKind::EmptyImage, file, None, message, None)
+    }
+
     /// The issue's severity.
     pub fn severity(&self) -> Severity {
         self.kind.severity()
@@ -293,13 +297,7 @@ fn check_loaded_image<'a>(
         effective_boxes = n;
     }
     if effective_boxes == 0 && c.hash.is_some() {
-        c.issues.push(CheckIssue::new(
-            CheckKind::EmptyImage,
-            &e.image,
-            None,
-            "no annotations (background image)",
-            None,
-        ));
+        c.issues.push(CheckIssue::empty_image(&e.image, "no annotations (background image)"));
     }
     c
 }
@@ -496,13 +494,7 @@ fn lint_label_file(image: &Path, label: &Path, nc: Option<usize>) -> Vec<CheckIs
     let bytes = match crate::guard::check(label).and_then(|_| std::fs::read(label)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return vec![CheckIssue::new(
-                CheckKind::EmptyImage,
-                image,
-                None,
-                "no label file (background image)",
-                None,
-            )];
+            return vec![CheckIssue::empty_image(image, "no label file (background image)")];
         }
         Err(e) => return broken(format!("cannot read: {e}")),
     };
@@ -513,13 +505,7 @@ fn lint_label_file(image: &Path, label: &Path, nc: Option<usize>) -> Vec<CheckIs
         .map(|(kind, line, message, fix)| CheckIssue::new(kind, label, Some(line), message, Some(fix)))
         .collect();
     if boxes == 0 && out.is_empty() {
-        out.push(CheckIssue::new(
-            CheckKind::EmptyImage,
-            image,
-            None,
-            "label file has no boxes (background image)",
-            None,
-        ));
+        out.push(CheckIssue::empty_image(image, "label file has no boxes (background image)"));
     }
     out
 }
@@ -537,6 +523,7 @@ fn lint_labels(text: &str, nc: Option<usize>) -> (Vec<LineIssue>, usize) {
         if line.is_empty() {
             continue;
         }
+        let del = format!("delete line {ln}");
         match parse_line(line, nc) {
             Err((e, msg)) => {
                 let kind = match e {
@@ -544,20 +531,10 @@ fn lint_labels(text: &str, nc: Option<usize>) -> (Vec<LineIssue>, usize) {
                     LineError::ClassId => CheckKind::ClassOverflow,
                     LineError::OutOfRange => CheckKind::OutOfRangeBox,
                 };
-                out.push((
-                    kind,
-                    ln,
-                    format!("{msg} (the loader skips this image)"),
-                    format!("delete line {ln}"),
-                ));
+                out.push((kind, ln, format!("{msg} (the loader skips this image)"), del));
             }
             Ok(Line::Degenerate { .. }) => {
-                out.push((
-                    CheckKind::ZeroSizeBox,
-                    ln,
-                    "box has no area inside the image".into(),
-                    format!("delete line {ln}"),
-                ));
+                out.push((CheckKind::ZeroSizeBox, ln, "box has no area inside the image".into(), del));
             }
             Ok(Line::Box { b, clipped }) => {
                 if clipped {
@@ -587,12 +564,7 @@ fn lint_labels(text: &str, nc: Option<usize>) -> (Vec<LineIssue>, usize) {
                     None
                 };
                 if let Some(first) = first_line {
-                    out.push((
-                        CheckKind::DuplicateLabel,
-                        ln,
-                        format!("same box as line {first}"),
-                        format!("delete line {ln}"),
-                    ));
+                    out.push((CheckKind::DuplicateLabel, ln, format!("same box as line {first}"), del));
                 }
             }
         }
