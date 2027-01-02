@@ -1,4 +1,4 @@
-//! The synthetic generator: determinism, label sanity and a round trip through the YOLO reader.
+//! The synthetic generator: determinism, label sanity, golden files, and a round trip through the YOLO reader.
 
 mod common;
 
@@ -6,20 +6,16 @@ use common::{TempDir, assert_boxes_close, sorted_files};
 use folo_data::synthetic::{SHAPES, SyntheticConfig, SyntheticDataset, generate, write_yolo};
 use folo_data::{Dataset, Format, ImageFormat, Split, open};
 
-fn small(seed: u64) -> SyntheticConfig {
-    SyntheticConfig { images: 24, imgsz: 96, seed, ..Default::default() }
-}
-
 #[test]
-fn deterministic_by_seed() {
+fn synthetic_determinism_labels_golden_files_and_yolo_roundtrip() {
+    let small = |seed| SyntheticConfig { images: 24, imgsz: 96, seed, ..Default::default() };
     let a = generate(&small(1), 5).unwrap();
-    assert_eq!(a, generate(&small(1), 5).unwrap());
-    assert_ne!(a.image, generate(&small(2), 5).unwrap().image);
-    assert_ne!(a.image, generate(&small(1), 6).unwrap().image);
-}
+    assert!(
+        a == generate(&small(1), 5).unwrap()
+            && a.image != generate(&small(2), 5).unwrap().image
+            && a.image != generate(&small(1), 6).unwrap().image
+    );
 
-#[test]
-fn labels_are_sane_and_varied() {
     let cfg = SyntheticConfig {
         images: 120,
         imgsz: 128,
@@ -27,68 +23,68 @@ fn labels_are_sane_and_varied() {
         ..Default::default()
     };
     let ds = SyntheticDataset::new(cfg.clone(), Split::Train).unwrap();
-    assert_eq!(ds.len(), cfg.train_count());
     let stats = ds.stats();
     assert!(
-        stats.class_counts.iter().all(|&c| c > 0)
+        ds.len() == cfg.train_count()
+            && stats.class_counts.iter().all(|&c| c > 0)
             && stats.empty_images > 0
             && stats.box_size_hist.counts[..3].iter().sum::<u64>() > 0
+            && ds.get(3).unwrap().boxes == ds.boxes(3)
     );
     for i in 0..ds.len() {
         let (w, h) = ds.image_size(i).unwrap();
         assert_eq!(w.max(h), 128);
         for b in ds.boxes(i) {
             let [x1, y1, x2, y2] = b.xyxy();
-            assert!(x1 >= -1e-6 && y1 >= -1e-6 && x2 <= 1.0 + 1e-6 && y2 <= 1.0 + 1e-6, "{b:?}");
-            assert!(b.w * w as f32 >= 2.9 && b.h * h as f32 >= 2.9 && (b.class as usize) < SHAPES.len());
+            assert!(
+                x1 >= -1e-6
+                    && y1 >= -1e-6
+                    && x2 <= 1.0 + 1e-6
+                    && y2 <= 1.0 + 1e-6
+                    && b.w * w as f32 >= 2.9
+                    && b.h * h as f32 >= 2.9
+                    && (b.class as usize) < SHAPES.len()
+            );
         }
     }
-    assert_eq!(ds.get(3).unwrap().boxes, ds.boxes(3));
-    assert!(
-        SyntheticDataset::new(SyntheticConfig { classes: vec!["blob".into()], ..cfg.clone() }, Split::Train)
-            .is_err()
-    );
-    assert!(SyntheticDataset::new(SyntheticConfig { classes: vec![], ..cfg }, Split::Train).is_err());
-}
-
-#[test]
-fn a_seed_writes_the_golden_files() {
-    let t = TempDir::new("synth-golden");
-    let cfg = SyntheticConfig { images: 6, imgsz: 64, seed: 7, ..Default::default() };
-    write_yolo(&cfg, t.path(), ImageFormat::Jpeg(90)).unwrap();
-    let files = sorted_files(t.path());
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for name in &files {
-        h = common::fnv1a_step(h, name.as_bytes());
-        h = common::fnv1a_step(h, &std::fs::read(t.join(name)).unwrap());
+    for bad in [vec!["blob".into()], vec![]] {
+        assert!(
+            SyntheticDataset::new(SyntheticConfig { classes: bad, ..cfg.clone() }, Split::Train).is_err()
+        );
     }
-    assert_eq!(files.len(), 13, "{files:?}");
-    assert_eq!(h, 0x8088ee73020d4c72, "the written dataset changed: if intended, re-bless with 0x{h:016x}");
-}
 
-#[test]
-fn round_trip_through_the_yolo_reader() {
-    let t = TempDir::new("synth");
-    let cfg = small(9);
-    let written = write_yolo(&cfg, t.path(), ImageFormat::Png).unwrap();
-    assert_eq!(written.splits, [cfg.train_count(), cfg.images - cfg.train_count()]);
-    let ds = open(t.path()).unwrap();
-    assert_eq!(
-        (ds.format, &ds.classes, ds.split_sizes()),
-        (Format::Yolo, &cfg.classes, [written.splits[0], written.splits[1], 0])
+    let tg = TempDir::new("synth-golden");
+    write_yolo(
+        &SyntheticConfig { images: 6, imgsz: 64, seed: 7, ..Default::default() },
+        tg.path(),
+        ImageFormat::Jpeg(90),
+    )
+    .unwrap();
+    let files = sorted_files(tg.path());
+    let h = files.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, n| {
+        common::fnv1a_step(common::fnv1a_step(h, n.as_bytes()), &std::fs::read(tg.join(n)).unwrap())
+    });
+    assert_eq!((files.len(), h), (13, 0x8088ee73020d4c72));
+
+    let (t, t2, rcfg) = (TempDir::new("synth"), TempDir::new("synth-jpg"), small(9));
+    let written = write_yolo(&rcfg, t.path(), ImageFormat::Png).unwrap();
+    let rds = open(t.path()).unwrap();
+    assert!(
+        written.splits == [rcfg.train_count(), rcfg.images - rcfg.train_count()]
+            && (rds.format, &rds.classes, rds.split_sizes())
+                == (Format::Yolo, &rcfg.classes, [written.splits[0], written.splits[1], 0])
+            && rds.report.issues.is_empty()
+            && rds.stats().boxes as usize == written.boxes
     );
-    assert!(ds.report.issues.is_empty(), "{:#?}", ds.report);
     for split in [Split::Train, Split::Val] {
-        let (mem, disk) = (SyntheticDataset::new(cfg.clone(), split).unwrap(), ds.split(split));
+        let (mem, disk) = (SyntheticDataset::new(rcfg.clone(), split).unwrap(), rds.split(split));
         assert_eq!(mem.len(), disk.len());
         for i in 0..mem.len() {
             let (a, b) = (mem.get(i).unwrap(), disk.get(i).unwrap());
-            assert_eq!(a.image, b.image, "PNG is lossless");
+            assert_eq!(a.image, b.image);
             assert_boxes_close(&a.boxes, &b.boxes, 2e-6);
         }
     }
-    assert_eq!(ds.stats().boxes as usize, written.boxes);
-    let t2 = TempDir::new("synth-jpg");
-    write_yolo(&cfg, t2.path(), ImageFormat::Jpeg(90)).unwrap();
-    assert_eq!(open(t2.path()).unwrap().train.image_size(0), ds.train.image_size(0));
+    write_yolo(&rcfg, t2.path(), ImageFormat::Jpeg(90)).unwrap();
+    assert_eq!(open(t2.path()).unwrap().train.image_size(0), rds.train.image_size(0));
 }

@@ -95,9 +95,24 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
 
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-    check(&disc, &act_d, &mem_d, dev, DType::F32, 5e-4, "gpu_f32", &cases);
+    check(&disc, &act_d, &mem_d, dev, DType::F32, 5e-4, "gpu_f32_disc", &cases);
+    check(&cont, &act_c, &mem_c, dev, DType::F32, 5e-4, "gpu_f32_cont", &[cases[0], cases[2], cases[3]]);
     if gpu_supports_f16(dev) {
         check(&disc, &act_d, &mem_d, dev, DType::F16, 1e-2, "gpu_f16", &[cases[0], cases[2], cases[3]]);
+        let gm32 = clone_eval_on(&disc, dev, DType::F32);
+        let (cg, zg, mg, ag) = (
+            to_dev_dt(&ctx, dev, DType::F32),
+            to_dev_dt(&z0, dev, DType::F32),
+            to_dev_dt(&mem_d, dev, DType::F32),
+            to_dev_dt(&act_d, dev, DType::F32),
+        );
+        let pctx = folo_core::with_no_grad(|| gm32.extract_perception_context(&cg).unwrap());
+        folo_core::with_autocast(true, || {
+            for (name, sc) in [&cases[0], &cases[2]] {
+                let (g, w) = pair_sample(&gm32, &cg, &ag, &zg, &mg, Some(&pctx), sc);
+                assert_max_abs(&g.frame, &w.frame, 3e-2, &format!("gpu_amp {name}"));
+            }
+        });
     }
     let base = make_tiny_model(disc_act(4), 2, 8, false, 2030);
     let frames = test_images(32, 32, &[3, 11]);
@@ -119,6 +134,23 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
             );
         }
         assert_eq!(ep.plan_replays(), 2, "refusal={:?}", ep.plan_refusal());
+        let bcfg = SampleConfig::new(OdeSolver::Euler, 2)
+            .with_cfg_scale(1.5)
+            .with_cfg_rescale(0.7)
+            .with_deterministic_init(true);
+        let (mut bp, mut be) = batched_pair(&base, dev, dt, bcfg, 3, 77);
+        bp.reset_broadcast(&frames, &[], Some(77)).unwrap();
+        be.reset_broadcast(&frames, &[], Some(77)).unwrap();
+        for a in [disc_acts(&[0, 1, 2]), disc_acts(&[2, 3, 0]), disc_acts(&[1, 0, 3]), disc_acts(&[3, 2, 1])]
+        {
+            close(
+                bp.step_batch(&a).unwrap().frames.as_ref().unwrap(),
+                be.step_batch(&a).unwrap().frames.as_ref().unwrap(),
+                tol,
+                "batched cfg replay",
+            );
+        }
+        assert_eq!(bp.plan_replays(), 2, "batched refusal={:?}", bp.plan_refusal());
     }
 }
 
@@ -195,9 +227,47 @@ fn multi_step_calibrated_future_pyramid_and_antithetic_pairs() {
         assert_bits_eq(&run(&z0, &pair, false).frame, &m.frame, "omit future");
     }
 
-    // 3. GPU multi-step replay + antithetic plan toggle + temporal paired priors.
+    // 3. One-step antithetic temporal priors (CPU + GPU) + GPU antithetic plan toggle.
+    let tm = make_calibrated_model(disc_act(4), 1, 8, 403);
+    let check_temporal = |device: Device, solver: OdeSolver| {
+        let _guard = no_grad();
+        let b = SampleConfig::new(solver, 1);
+        let pair = b.with_antithetic_mean(true);
+        let mut td = td_with_sample(clone_eval_on(&tm, device, DType::F32), pair, &NmsConfig::default());
+        td.reset(&make_test_image(32, 32, 3), 18).unwrap();
+        let null = t_u32(&[4], [1]).to_device(device).unwrap();
+        for i in [5u8, 7, 11] {
+            let s = td.rollout_state();
+            let mut r = Rng::seed(folo_data::mix_seed(&[s.seed, s.philox_counter - 1, 0x5445_4D50]));
+            let z = Tensor::randn_on([1, 3, 32, 32], 0., 1., DType::F32, device, &mut r).unwrap();
+            let run = |cfg| {
+                sample_next_frame_omni(td.model(), &s.context, &null, &z, s.memory.as_ref(), None, cfg, true)
+                    .unwrap()
+            };
+            let paired = run(&pair);
+            let expect = paired.future_pyramid.unwrap();
+            assert!(
+                fp_max_diff(&expect, &run(&b).future_pyramid.unwrap()) > 1e-4
+                    && fp_max_diff(s.last_future.as_ref().unwrap(), &expect) < 1e-4
+            );
+            td.detect_next(&make_test_image(32, 32, i), None).unwrap();
+            close(
+                td.rollout_state().memory.as_ref().unwrap(),
+                paired.memory.as_ref().unwrap(),
+                1e-5,
+                "null mem",
+            );
+        }
+        if !device.is_cpu() {
+            assert!(td.dynamics_plan_replays() > 0, "{:?}", td.dynamics_plan_refusal());
+        }
+    };
+    check_temporal(Device::Cpu, OdeSolver::Euler);
+    check_temporal(Device::Cpu, OdeSolver::Heun);
+
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
+    check_temporal(dev, OdeSolver::Euler);
     let frames = test_images(32, 32, &[3, 7]);
     let base = SampleConfig::new(OdeSolver::Euler, 1);
     let cm = make_calibrated_model(disc_act(4), 2, 8, 533);

@@ -506,31 +506,26 @@ pub fn assert_consistent(s: &Sample, tol: f32, min_fill: f32, what: &str) {
     let px_boxes: Vec<(usize, [f32; 4])> =
         s.boxes.iter().map(|b| (b.class as usize, b.pixel_xyxy(w, h))).collect();
     for b in &s.boxes {
-        assert!(b.w > 0.0 && b.h > 0.0, "{what}: degenerate box {b:?}");
         let [x1, y1, x2, y2] = b.xyxy();
         assert!(
-            x1 >= -1e-4 && y1 >= -1e-4 && x2 <= 1.0 + 1e-4 && y2 <= 1.0 + 1e-4,
-            "{what}: box outside image {b:?}"
+            b.w > 0.0 && b.h > 0.0 && x1 >= -1e-4 && y1 >= -1e-4 && x2 <= 1.0 + 1e-4 && y2 <= 1.0 + 1e-4,
+            "{what}: bad box {b:?}"
         );
     }
-    let mut orphans = Vec::new();
     for y in 0..h {
         for x in 0..w {
             let Some(c) = class_of(s.image.pixel(x, y)) else { continue };
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            if !px_boxes.iter().any(|&(bc, [x1, y1, x2, y2])| {
-                bc == c && fx >= x1 - tol && fx <= x2 + tol && fy >= y1 - tol && fy <= y2 + tol
-            }) {
-                orphans.push((x, y, c));
-            }
+            assert!(
+                px_boxes.iter().any(|&(bc, [x1, y1, x2, y2])| bc == c
+                    && fx >= x1 - tol
+                    && fx <= x2 + tol
+                    && fy >= y1 - tol
+                    && fy <= y2 + tol),
+                "{what}: orphan class {c} pixel at ({x},{y})"
+            );
         }
     }
-    assert!(
-        orphans.is_empty(),
-        "{what}: {} class pixels outside their boxes, e.g. {:?}",
-        orphans.len(),
-        &orphans[..orphans.len().min(5)]
-    );
     for &(c, [x1, y1, x2, y2]) in &px_boxes {
         if x2 - x1 < 6.0 || y2 - y1 < 6.0 {
             continue;
@@ -539,19 +534,13 @@ pub fn assert_consistent(s: &Sample, tol: f32, min_fill: f32, what: &str) {
         for y in (y1.ceil() as u32 + 1)..(y2.floor() as u32).saturating_sub(1) {
             for x in (x1.ceil() as u32 + 1)..(x2.floor() as u32).saturating_sub(1) {
                 n += 1;
-                if class_of(s.image.pixel(x, y)) == Some(c) {
-                    hit += 1;
-                }
+                hit += usize::from(class_of(s.image.pixel(x, y)) == Some(c));
             }
         }
-        if n > 0 {
-            let fill = hit as f32 / n as f32;
-            assert!(
-                fill >= min_fill,
-                "{what}: box of class {c} at {:?} is only {fill:.2} filled",
-                [x1, y1, x2, y2]
-            );
-        }
+        assert!(
+            n == 0 || hit as f32 / n as f32 >= min_fill,
+            "{what}: box of class {c} underfilled ({hit}/{n})"
+        );
     }
 }
 

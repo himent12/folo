@@ -168,6 +168,11 @@ fn antithetic_gpu_plan_midpoint_and_reused_memory_buffer() {
         let m = if dt == DType::F16 { 65504. } else { f32::MAX };
         values[1..6].copy_from_slice(&[m, m, -m, 0.5 * m, -m]);
         values[N + 2..N + 7].copy_from_slice(&[m, -m, -m, 0.5 * m, 0.3 * m]);
+        if dt == DType::F16 {
+            let t = 2_f32.powi(-24);
+            values[6..10].copy_from_slice(&[t, t, 2. * t, -t]);
+            values[N + 7..N + 11].copy_from_slice(&[t, 2. * t, 3. * t, -2. * t]);
+        }
         let host = Tensor::from_vec(values, [2 * N + 3]).unwrap().to_dtype(dt).unwrap();
         let x = host.to_device(dev).unwrap();
         let (a, b) = (x.narrow(0, 1, N).unwrap(), x.narrow(0, N + 2, N).unwrap());
@@ -179,9 +184,29 @@ fn antithetic_gpu_plan_midpoint_and_reused_memory_buffer() {
         .unwrap();
         assert_eq!((out.dtype(), out.device(), bits(&out)), (dt, dev, bits(&expected)));
         folo_core::with_grad(|| assert!(folo_gpu::try_forecast_midpoint(&a, &b).unwrap().is_none()));
+        let plans = folo_gpu::ForwardPlans::new();
+        let run_p = |input: &Tensor| {
+            plans
+                .run::<folo_core::Error>(&[], input, &|_| {}, |s| {
+                    Ok(vec![
+                        folo_gpu::try_forecast_midpoint(&s.narrow(0, 1, N)?, &s.narrow(0, N + 2, N)?)?
+                            .unwrap(),
+                    ])
+                })
+                .unwrap()
+                .remove(0)
+        };
+        for _ in 0..3 {
+            assert_eq!(bits(&run_p(&x)), bits(&expected));
+        }
+        let replays = plans.replays();
+        let changed = Tensor::full_with([2 * N + 3], 0.75, dt, Device::Cpu).unwrap().to_device(dev).unwrap();
+        assert_eq!(bits(&run_p(&changed)), bits(&changed.narrow(0, 0, N).unwrap()));
+        assert_eq!(plans.replays(), replays + 1, "{:?}", plans.refusal());
         let strided = a.reshape([7, 37]).unwrap().transpose(0, 1).unwrap();
         assert!(
             folo_gpu::try_forecast_midpoint(&strided, &strided).unwrap().is_none()
+                && folo_gpu::try_forecast_midpoint(&a, &b.narrow(0, 0, 1).unwrap()).unwrap().is_none()
                 && bits(&folo_world::sampler::trajectory_midpoint(&strided, &strided).unwrap())
                     == bits(&strided)
         );

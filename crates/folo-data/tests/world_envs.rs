@@ -291,28 +291,29 @@ fn paired_and_expert_policies_and_physics_regressions() {
     assert_eq!(pol.act("", &discrete, &info, &mut rng), pol.act("", &discrete, &info, &mut rng));
 
     // Expert beats random across arcade & 3D envs and reaches core/3D objectives.
-    for (name, res, c, max_steps, margin) in [
-        ("arena", [96, 96], None, 90, 0.0),
-        ("breakout", [96, 96], None, 90, 0.0),
-        ("drive", [96, 96], None, 120, 0.0),
-        ("pong", [96, 96], None, 120, 0.0),
-        ("snake", [96, 96], None, 120, 0.0),
-        ("shooter", [96, 96], None, 120, 0.0),
-        ("pacman", [96, 96], None, 120, 0.0),
-        ("fps3d", [64, 64], Some(false), 110, 1.5),
-        ("fps3d", [64, 64], Some(true), 110, 1.5),
-        ("flight3d", [64, 64], Some(false), 110, 1.5),
-        ("flight3d", [64, 64], Some(true), 110, 1.5),
-        ("racer3d", [64, 64], Some(false), 110, 1.5),
-        ("racer3d", [64, 64], Some(true), 110, 1.5),
-    ] {
-        let (mut exp_r, mut rnd_r) = (0.0, 0.0);
+    let eval_pair = |name, res, c, steps, margin| {
+        let (mut er, mut rr) = (0.0, 0.0);
         for seed in 1..=3u64 {
-            exp_r += run_policy(name, res, c, PolicyKind::Expert, seed, 0xA11CE, max_steps).0;
-            rnd_r +=
-                run_policy(name, res, c, PolicyKind::Random { sticky_prob: 0.25 }, seed, 0xB0B0, max_steps).0;
+            er += run_policy(name, res, c, PolicyKind::Expert, seed, 0xA11CE, steps).0;
+            rr += run_policy(name, res, c, PolicyKind::Random { sticky_prob: 0.25 }, seed, 0xB0B0, steps).0;
         }
-        assert!(exp_r / 3.0 > rnd_r / 3.0 + margin, "{name} {c:?}: {exp_r:.2} vs {rnd_r:.2}");
+        assert!(er / 3.0 > rr / 3.0 + margin, "{name} {c:?}: {er:.2} vs {rr:.2}");
+    };
+    for (name, steps) in [
+        ("arena", 90),
+        ("breakout", 90),
+        ("drive", 120),
+        ("pong", 120),
+        ("snake", 120),
+        ("shooter", 120),
+        ("pacman", 120),
+    ] {
+        eval_pair(name, [96, 96], None, steps, 0.0);
+    }
+    for name in GAME_3D_ENV_NAMES {
+        for c in [false, true] {
+            eval_pair(name, [64, 64], Some(c), 110, 1.5);
+        }
     }
 
     // Physics, occlusion, velocity, and 3D flip regressions.
@@ -350,9 +351,7 @@ fn paired_and_expert_policies_and_physics_regressions() {
                 assert_eq!(e.vx, 0.0);
                 saw_desc = true;
             }
-            if e.kind == "enemy" && !e.active {
-                assert_eq!((e.vx, e.vy), (0.0, 0.0));
-            }
+            assert!(e.kind != "enemy" || e.active || (e.vx, e.vy) == (0.0, 0.0));
         }
     }
     assert!(saw_desc && saw_clear);
@@ -367,10 +366,12 @@ fn paired_and_expert_policies_and_physics_regressions() {
         .into_iter()
         .filter(|e| e.kind == "frightened_ghost" && e.active)
         .collect();
-    assert!(fright.len() == 2 && fright.iter().all(|g| (g.vx, g.vy) == (0.0, 0.0)));
-    assert_eq!(
-        run_policy("pacman", [32, 256], None, PolicyKind::Expert, 31, 90, 120).2 & event::WALL_BOUNCE,
-        0
+    assert!(
+        fright.len() == 2
+            && fright.iter().all(|g| (g.vx, g.vy) == (0.0, 0.0))
+            && (run_policy("pacman", [32, 256], None, PolicyKind::Expert, 31, 90, 120).2
+                & event::WALL_BOUNCE)
+                == 0
     );
 
     let mut fps = mk_env("fps3d", [32, 32], 64, None);

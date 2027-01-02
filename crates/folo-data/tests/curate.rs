@@ -336,15 +336,13 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
         assert_eq!(r.output_splits, want, "{perc:?} {keep:?} {cross:?}");
     }
 
-    let (cs, co) = (t.join("c_src"), t.join("c_out"));
+    let b0 = "0 0.5 0.5 0.2 0.2\n";
+    let (cs, co, tos, too) = (t.join("c_src"), t.join("c_out"), t.join("to_s"), t.join("to_o"));
     let img_a = encode(&patterned_image(40, 32, 0), ImageFormat::Png).unwrap();
     write_yolo_encoded(
         &cs,
         "train: images/train\nnames:\n  0: circle\n",
-        &[
-            ("train", "good.png", &img_a, Some("0 0.5 0.5 0.2 0.2\n")),
-            ("train", "broken.png", b"bad", Some("0 0.5 0.5 0.2 0.2\n")),
-        ],
+        &[("train", "good.png", &img_a, Some(b0)), ("train", "broken.png", b"bad", Some(b0))],
     );
     let unv_c = open_with(&cs, &OpenOptions { verify_images: false, ..Default::default() }).unwrap();
     assert_eq!(
@@ -359,14 +357,10 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
         &co,
     );
 
-    let (tos, too) = (t.join("to_s"), t.join("to_o"));
     write_yolo_encoded(
         &tos,
         "train: images/train\ntest: images/test\nnames:\n  0: circle\n",
-        &[
-            ("train", "dup.png", &img_a, Some("0 0.5 0.5 0.2 0.2\n")),
-            ("test", "dup.png", &img_a, Some("0 0.5 0.5 0.2 0.2\n")),
-        ],
+        &[("train", "dup.png", &img_a, Some(b0)), ("test", "dup.png", &img_a, Some(b0))],
     );
     assert_err_contains(
         write_deduplicated(

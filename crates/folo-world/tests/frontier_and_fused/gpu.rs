@@ -6,7 +6,7 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_nn::RoPE2d;
 use folo_world::model::set_fused_world_ops_override;
-use folo_world::{BottleneckAttnBlock, DiTBlock, WorldModel};
+use folo_world::{AdaGnResBlock, BottleneckAttnBlock, DiTBlock, WorldModel, WorldVae, WorldVaeConfig};
 
 use crate::common::*;
 
@@ -43,6 +43,16 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
                 if dt == DType::F16 { 3e-3 } else { 1e-4 },
                 "Flow rew",
             );
+        });
+        let blk = AdaGnResBlock::new(16, 24, 32, 8, &mut Rng::seed(501)).unwrap();
+        perturb_layers(&blk, 502, 0.2, &["film.proj."]);
+        let blk = prep_gpu(blk, dev, dt, false);
+        let (xb, cb) = (
+            to_gpu_dt(&Tensor::randn([2, 16, 16, 16], 0.0, 0.5, &mut rng), dev, dt, false),
+            to_gpu_dt(&Tensor::randn([2, 32], 0.0, 0.5, &mut rng), dev, dt, false),
+        );
+        assert_fused_vs_unfused(false, if dt == DType::F16 { 3e-3 } else { 1e-4 }, "AdaGnResBlock", || {
+            blk.forward(&xb, &cb).unwrap()
         });
         assert_rollout_plan_replays(
             model,
@@ -186,6 +196,23 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     assert_fused_vs_unfused(true, 1e-4, "non-square BottleneckAttnBlock", || {
         bn.forward(&x_bn, &rope_bn).unwrap()
     });
+    let vae = prep_gpu(
+        WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(4), &mut Rng::seed(703))
+            .unwrap(),
+        dev,
+        DType::F32,
+        true,
+    );
+    let rgb = to_dev(&Tensor::rand_uniform([2, 3, 16, 16], 0.0, 1.0, &mut rng), dev);
+    let run_vae = |fused: bool| {
+        set_fused_world_ops_override(Some(fused));
+        let (mu, lv) = vae.encode_dist(&rgb).unwrap();
+        (mu.clone(), lv, vae.decode_unscaled(&mu).unwrap())
+    };
+    let ((mu_u, lv_u, dec_u), (mu_f, lv_f, dec_f)) = (run_vae(false), run_vae(true));
+    for (f, u, tag) in [(&mu_f, &mu_u, "vae mu"), (&lv_f, &lv_u, "vae lv"), (&dec_f, &dec_u, "vae dec")] {
+        assert_max_diff_le(f, u, 1e-4, tag);
+    }
 }
 
 #[test]
@@ -267,5 +294,45 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
         });
         assert!(lval.is_finite());
         assert_all_grads_finite(&gamp, &grads, None, "frontier AMP");
+    }
+
+    // no_grad CPU-vs-GPU parity + DiT gradient checkpointing GPU F32/F16 forward & backward parity.
+    let (xc, ctxc) = rand_x_ctx(1, 3, 2, 16, 16, 0.5, &mut rng);
+    let (tc, tauc, actc) = (t_f32(&[0.5], [1]), t_f32(&[0.0], [1]), t_u32(&[1, 2], [1, 2]));
+    {
+        let (gpu_inf, _ng) = (clone_dit_model(&cpu_model, dev), no_grad());
+        let yc = cpu_model.predict_velocity(&xc, &ctxc, &tc, &tauc, &actc).unwrap();
+        let (xg, ctxg, tg, taug, actg) =
+            gpu_vel_inputs(dev, DType::F32, &xc, &ctxc, &tc, &tauc, &actc, false);
+        assert_close(
+            &gpu_inf.predict_velocity(&xg, &ctxg, &tg, &taug, &actg).unwrap().velocity,
+            &yc.velocity,
+            3e-3,
+            3e-3,
+            "frontier DiT no_grad CPU vs GPU",
+        );
+    }
+    let ckpt_base = dit_raw(tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4), 888);
+    perturb_layers(&ckpt_base, 889, 0.2, DIT_ZERO_PATS);
+    for &dt in gpu_dtypes(dev) {
+        let mut m_ref = prep_gpu(clone_dit_model(&ckpt_base, Device::Cpu), dev, dt, false);
+        let mut m_ck = prep_gpu(clone_dit_model(&ckpt_base, Device::Cpu), dev, dt, false);
+        m_ref.set_grad_checkpoint(false);
+        m_ck.set_grad_checkpoint(true);
+        let (x_in, ctx_in, t_in, tau_in, act_in) =
+            gpu_vel_inputs(dev, dt, &xc, &ctxc, &tc, &tauc, &actc, false);
+        let (x_ref, x_ck) = (x_in.detach().requires_grad_(), x_in.detach().requires_grad_());
+        let (y_ref, y_ck) = (
+            m_ref.predict_velocity(&x_ref, &ctx_in, &t_in, &tau_in, &act_in).unwrap(),
+            m_ck.predict_velocity(&x_ck, &ctx_in, &t_in, &tau_in, &act_in).unwrap(),
+        );
+        let tol = if dt == DType::F16 { 1e-2 } else { 1e-5 };
+        assert_close(&y_ck.velocity, &y_ref.velocity, tol, tol, "dit grad_ckpt out");
+        let (g_ref, g_ck) = (
+            sq_mean_sum(&[&y_ref.velocity]).backward().unwrap(),
+            sq_mean_sum(&[&y_ck.velocity]).backward().unwrap(),
+        );
+        assert_close(g_ck.get(&x_ck).unwrap(), g_ref.get(&x_ref).unwrap(), tol, tol, "dit grad_ckpt dx");
+        assert_param_grads_close(&m_ref, &m_ck, &g_ref, &g_ck, tol, false, "dit grad_ckpt");
     }
 }

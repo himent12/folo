@@ -151,6 +151,55 @@ fn zero_init_invariants_and_amp_gate_stability() {
         let denom = t.reshape([2, 1, 1, 1]).unwrap().rsub_scalar(1.0).unwrap().maximum_scalar(0.05).unwrap();
         close(&vout.velocity, &expected_x1.sub(&x_t).unwrap().div(&denom).unwrap(), 1e-6, "zero-init vel");
     }
+
+    // AMP autocast + GradScaler (65536x) stability on PredictiveFusionGate (CPU + GPU F16).
+    let gate = PredictiveFusionGate::new([16, 24, 24], &mut rng).unwrap();
+    let mk_t = |c, s, r: &mut Rng| randn([2, c, s, s], 1.0, r).requires_grad_();
+    let neck = OmniNeckFeatures {
+        n2: None,
+        n3: mk_t(16, 8, &mut rng),
+        n4: mk_t(24, 4, &mut rng),
+        n5: mk_t(24, 2, &mut rng),
+    };
+    let prior =
+        FuturePyramid { f3: mk_t(16, 8, &mut rng), f4: mk_t(24, 4, &mut rng), f5: mk_t(24, 2, &mut rng) };
+    let _ac = autocast();
+    let fused = gate.forward(&neck, &prior).unwrap();
+    assert_eq!((fused.n3.dtype(), fused.n4.dtype(), fused.n5.dtype()), (DType::F32, DType::F32, DType::F32));
+    let grads =
+        sq_mean_sum(&[&fused.n3, &fused.n4, &fused.n5]).mul_scalar(65_536.0).unwrap().backward().unwrap();
+    for gp in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
+        let g = grads.get(gp).unwrap();
+        let vals = f32_vec(g);
+        assert!(
+            g.dtype() == DType::F32
+                && vals.iter().all(|v| v.is_finite())
+                && vals.iter().any(|v| v.abs() > 0.0)
+        );
+    }
+    if let Some(dev) = common::gpu()
+        && folo_core::backend::computes_f16(dev)
+    {
+        let mut gg = PredictiveFusionGate::new([16, 24, 24], &mut Rng::seed(901)).unwrap();
+        gg.to_device(dev).unwrap();
+        let h = |t: &Tensor| to_dev_dt(t, dev, DType::F16).requires_grad_();
+        let fg = gg
+            .forward(
+                &OmniNeckFeatures { n2: None, n3: h(&neck.n3), n4: h(&neck.n4), n5: h(&neck.n5) },
+                &FuturePyramid { f3: h(&prior.f3), f4: h(&prior.f4), f5: h(&prior.f5) },
+            )
+            .unwrap();
+        assert_eq!((fg.n3.dtype(), fg.n4.dtype(), fg.n5.dtype()), (DType::F16, DType::F16, DType::F16));
+        let g3 = sq_mean_sum(&[&fg.n3])
+            .mul_scalar(65_536.0)
+            .unwrap()
+            .backward()
+            .unwrap()
+            .get(&gg.p3.gamma)
+            .unwrap()
+            .clone();
+        assert!(g3.dtype() == DType::F32 && to_cpu_f32(&g3).iter().all(|v| v.is_finite()));
+    }
 }
 
 #[test]

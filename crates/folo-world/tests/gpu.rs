@@ -8,7 +8,10 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
 use folo_nn::{AdaLNZero, Forward, RoPE2d};
-use folo_world::{AdaGnResBlock, DiTBlock, LatentEpisodeCache, SampleConfig, SpatialCodec};
+use folo_world::{
+    AdaGnResBlock, DiTBlock, LatentEpisodeCache, SampleConfig, SpatialCodec, WorldModel, WorldTrainConfig,
+    WorldTrainer, WorldVae, WorldVaeConfig,
+};
 
 #[test]
 fn color_and_motion_feedback_gpu_parity_plans_and_nan_isolation() {
@@ -16,7 +19,7 @@ fn color_and_motion_feedback_gpu_parity_plans_and_nan_isolation() {
     let (_guard, base, mut rng) = (no_grad(), SampleConfig::default(), Rng::seed(8001));
     for &dt in gpu_dtypes(dev) {
         let tol = if dt == DType::F16 { 1.3e-4 } else { 2e-6 };
-        for (h, w) in [(1, 1), (17, 19), (33, 35)] {
+        for (h, w) in [(1, 1), (1, 23), (19, 1), (17, 19), (33, 35)] {
             let raw = Tensor::randn([3, 3, h, w], 0., 0.05, &mut rng).to_dtype(dt).unwrap();
             let ctx = Tensor::randn([3, 9, h, w], 0., 0.04, &mut rng).to_dtype(dt).unwrap();
             for cfg in [base.with_color_feedback(true), base.with_motion_feedback(true)] {
@@ -135,6 +138,37 @@ fn gpu_flow_parity_plans_amp_nan_skip_and_latent_cache() {
     }
     assert!(ge.plan_replays() > before);
 
+    // GPU AMP training + non-finite batch skipping (with & without AMP / grad_clip).
+    let ds = arena_ds(1, 8, 32, 19);
+    let sum = WorldTrainer::new(
+        WorldTrainConfig { lr0: 1e-3, amp: true, device: dev, ..tiny_train_cfg(32, 2, 9, 1) },
+        ds.clone(),
+        None,
+    )
+    .unwrap()
+    .train()
+    .unwrap();
+    assert!(sum.epochs_completed == 1 && sum.final_train_loss.total.is_finite() && sum.steps_completed >= 1);
+    let batch = seq_loader(ds.clone(), 2, 2, [32, 32]).epoch(0).next().unwrap().unwrap();
+    let mut poisoned = batch.clone();
+    poisoned.frames[0] = f32::NAN;
+    for (amp, grad_clip) in [(false, 1.0), (true, 1.0), (false, 0.0), (true, 0.0)] {
+        let mut tr = WorldTrainer::new(
+            WorldTrainConfig { lr0: 1e-3, amp, grad_clip, device: dev, ..tiny_train_cfg(32, 2, 9, 1) },
+            ds.clone(),
+            None,
+        )
+        .unwrap();
+        let state = |t: &WorldTrainer| (state_bits(t.model()), state_bits(t.ema_model().unwrap()));
+        let before = state(&tr);
+        assert!(!tr.step_batch(&poisoned).unwrap().total.is_finite());
+        assert!(state(&tr) == before && tr.step_count() == 0);
+        for step in 1..=2 {
+            assert!(tr.step_batch(&batch).unwrap().total.is_finite() && tr.step_count() == step);
+            assert_eq!(state(&tr).0 == before.0, step == 1);
+        }
+    }
+
     // Custom recurrent model guided ForwardPlans replay parity.
     let rcfg = tiny_cfg(32, 2, 5).with_memory_channels(8).with_reward_done(true);
     let run_rec = |planned: bool| {
@@ -212,13 +246,38 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
         assert_close(gg.get(&xg).unwrap(), g_ref.get(&xc).unwrap(), gatol, gatol, &format!("adagn dx {dt}"));
         assert_close(gg.get(&cg).unwrap(), g_ref.get(&cc).unwrap(), gatol, gatol, &format!("adagn dc {dt}"));
         assert_param_grads_close(&blk_ref, &blk, &g_ref, &gg, gatol, true, &format!("adagn {dt}"));
+
+        // WorldVae GPU-vs-CPU forward + backward parity.
+        let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
+        let cpu_vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(81)).unwrap();
+        let gpu_vae = WorldVae::new(vcfg, &mut Rng::seed(82)).unwrap();
+        copy_module_tensors(&gpu_vae, &cpu_vae);
+        let gpu_vae = prep_gpu(gpu_vae, dev, dt, false);
+        let img_c = Tensor::rand_uniform([2, 3, 16, 16], 0.0, 1.0, &mut rng).requires_grad_();
+        let (mu_c, lv_c) = cpu_vae.encode_dist(&img_c).unwrap();
+        let dec_c = cpu_vae.decode_unscaled(&mu_c).unwrap();
+        let g_c = sq_mean_sum(&[&dec_c, &lv_c]).backward().unwrap();
+        let img_g = to_gpu_dt(&img_c, dev, dt, true);
+        let (mu_g, lv_g) = gpu_vae.encode_dist(&img_g).unwrap();
+        let dec_g = gpu_vae.decode_unscaled(&mu_g).unwrap();
+        assert_close(&mu_g, &mu_c, atol, atol, &format!("vae mu {dt}"));
+        assert_close(&dec_g, &dec_c, atol, atol, &format!("vae dec {dt}"));
+        let g_g = sq_mean_sum(&[&dec_g, &lv_g]).backward().unwrap();
+        assert_close(
+            g_g.get(&img_g).unwrap(),
+            g_c.get(&img_c).unwrap(),
+            gatol,
+            gatol,
+            &format!("vae dimg {dt}"),
+        );
+        assert_param_grads_close(&cpu_vae, &gpu_vae, &g_c, &g_g, gatol, true, &format!("vae {dt}"));
     }
 }
 
 #[test]
-fn gpu_fused_dit_block_matches_unfused_reference() {
+fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     let Some(dev) = gpu() else { return };
-    let mut rng = Rng::seed(2028);
+    let (mut rng, has_f16) = (Rng::seed(2028), folo_core::backend::computes_f16(dev));
 
     for &dt in gpu_dtypes(dev) {
         let (atol, gatol) = if dt == DType::F16 { (3e-2, 6e-2) } else { (2e-3, 3e-3) };
@@ -292,4 +351,52 @@ fn gpu_fused_dit_block_matches_unfused_reference() {
         );
         assert_param_grads_close(&blk_ref, &blk, &g_ref, &gg, gatol, true, &format!("dit_blk {dt}"));
     }
+
+    // Full DiTWorldModel GPU-vs-CPU parity (F32, F16, AMP) + fused kernel dispatch trace + plan replay.
+    let dcfg = tiny_dit_cfg(16, 2, 5).with_reward_done(true);
+    let depth = dcfg.depth;
+    let cpu_dit = dit_raw(dcfg.clone(), 95);
+    perturb_layers(&cpu_dit, 2028, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj."]);
+    let (xc, ctxc) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
+    let xc = xc.requires_grad_();
+    let (tc, tauc, actc) = (t_f32(&[0.25, 0.75], [2]), t_f32(&[0.0, 0.3], [2]), t_u32(&[1, 4], [2]));
+    let yc = cpu_dit.predict_velocity(&xc, &ctxc, &tc, &tauc, &actc).unwrap();
+    let gc = sq_mean_sum(&[&yc.velocity, yc.reward.as_ref().unwrap()]).backward().unwrap();
+    for &(dt, amp) in if has_f16 {
+        &[(DType::F32, false), (DType::F16, false), (DType::F32, true)][..]
+    } else {
+        &[(DType::F32, false)][..]
+    } {
+        let gdit = prep_gpu(clone_dit_model(&cpu_dit, Device::Cpu), dev, dt, false);
+        let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, dt, &xc, &ctxc, &tc, &tauc, &actc, true);
+        let yg =
+            folo_core::with_autocast(amp, || gdit.predict_velocity(&xg, &ctxg, &tg, &taug, &actg)).unwrap();
+        let (atol, gatol) = if dt == DType::F16 || amp { (5e-2, 8e-2) } else { (3e-3, 4e-3) };
+        assert_close(&yg.velocity, &yc.velocity, atol, atol, "dit vel");
+        assert_close(yg.reward.as_ref().unwrap(), yc.reward.as_ref().unwrap(), atol, atol, "dit rew");
+        let gg = sq_mean_sum(&[&yg.velocity, yg.reward.as_ref().unwrap()]).backward().unwrap();
+        assert_close(gg.get(&xg).unwrap(), gc.get(&xc).unwrap(), gatol, gatol, "dit dx");
+        assert_param_grads_close(&cpu_dit, &gdit, &gc, &gg, gatol, false, "dit");
+    }
+
+    let (pctx, pdev) = private_gpu_ctx(7);
+    let trace_dit = prep_gpu(dit_raw(dcfg, 97), pdev, DType::F32, true);
+    let (_ng, _fused_reset) = (no_grad(), FusedGuard);
+    folo_world::model::set_fused_world_ops_override(Some(true));
+    let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
+    let actp = to_dev(&t_u32(&[2], [1]), pdev);
+    let (_, ops) =
+        trace_op_names(&pctx, || trace_dit.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap());
+    let (adaln_n, res_n) = (
+        ops.iter().filter(|&&o| o == "norm_adaln_fwd").count(),
+        ops.iter().filter(|&&o| o == "norm_res_fwd").count(),
+    );
+    if pctx.caps().max_storage_buffers >= 8 {
+        assert_eq!((adaln_n, res_n), (1, 2 * depth));
+    } else {
+        assert_eq!((adaln_n, res_n), (2 * depth + 1, 0));
+    }
+    assert_eq!(ops.iter().filter(|&&o| o == "swiglu_split_fwd").count(), depth);
+    assert!(pctx.kernels_without_registry().is_empty());
+    assert_velocity_plan_replay(&trace_dit, [&xp, &ctxp, &tp, &taup, &actp], "dit_plan");
 }

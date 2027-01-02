@@ -121,7 +121,7 @@ fn folo_weights_io_bit_exact_resume_checksum_and_grad_accum() {
         verify_bit_exact_resume(&dir.join(format!("run-{opt:?}")), base_cfg, ds.clone(), None);
     }
 
-    // Damaged checkpoint CRC32 refusal vs legacy unchecksummed file.
+    // Damaged checkpoint CRC32 refusal vs legacy unchecksummed file + grad_accum beyond epoch + F32 NaN skip.
     let ds1 = record_env_dataset("arena", 32, 1, 8, 29, Split::Train);
     let cfg_d = |epochs| WorldTrainConfig { batch_size: 2, ..tiny_train_cfg(32, 2, 9, epochs) };
     WorldTrainer::new(
@@ -148,8 +148,6 @@ fn folo_weights_io_bit_exact_resume_checksum_and_grad_accum() {
             assert!(m.contains("does not match its checksum") && m.ends_with("Otherwise start a new run"));
         }
     }
-
-    // Accumulation beyond an epoch steps once per epoch.
     let run_acc = |grad_accum_steps| {
         let mut tr = WorldTrainer::new(
             WorldTrainConfig { grad_accum_steps, batch_size: 2, ..tiny_train_cfg(32, 2, 9, 2) },
@@ -162,6 +160,21 @@ fn folo_weights_io_bit_exact_resume_checksum_and_grad_accum() {
     };
     let longest = run_acc(usize::MAX);
     assert!(longest.0 == 2 && longest == run_acc(1000));
+
+    let mut nan_tr = WorldTrainer::new(
+        WorldTrainConfig { batch_size: 2, lr0: 1e-3, seed: 88, ..tiny_train_cfg(32, 2, 9, 1) },
+        ds1.clone(),
+        None,
+    )
+    .unwrap();
+    let before = (nan_tr.step_count(), state_bits(nan_tr.model()), state_bits(nan_tr.ema_model().unwrap()));
+    let mut batch = seq_loader(ds1, 2, 2, [32, 32]).epoch(0).next().unwrap().unwrap();
+    batch.frames[0] = f32::NAN;
+    assert!(!nan_tr.step_batch(&batch).unwrap().total.is_finite());
+    assert_eq!(
+        (nan_tr.step_count(), state_bits(nan_tr.model()), state_bits(nan_tr.ema_model().unwrap())),
+        before
+    );
 }
 
 #[test]
@@ -247,23 +260,6 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     assert!(
         WorldTrainer::new(train_cfg.clone(), ds64, Some(reordered.clone())).is_err()
             && WorldTrainer::resume(&ckpt, train_cfg, reordered, None).is_err()
-    );
-
-    let ds32 = record_env_dataset("arena", 32, 1, 6, 23, Split::Train);
-    let mut nan_tr = WorldTrainer::new(
-        WorldTrainConfig { model: cfg32, batch_size: 2, lr0: 1e-3, seed: 88, ..tiny_train_cfg(32, 2, 9, 1) },
-        ds32.clone(),
-        None,
-    )
-    .unwrap();
-    let (b_live, b_ema, b_steps) =
-        (state_bits(nan_tr.model()), state_bits(nan_tr.ema_model().unwrap()), nan_tr.step_count());
-    let mut batch = seq_loader(ds32, 2, 2, [32, 32]).epoch(0).next().unwrap().unwrap();
-    batch.frames[0] = f32::NAN;
-    assert!(!nan_tr.step_batch(&batch).unwrap().total.is_finite());
-    assert_eq!(
-        (nan_tr.step_count(), state_bits(nan_tr.model()), state_bits(nan_tr.ema_model().unwrap())),
-        (b_steps, b_live, b_ema)
     );
 }
 

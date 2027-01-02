@@ -12,12 +12,10 @@ use super::common::{
 };
 
 #[test]
-fn bptt_self_forcing_warmup_gate_pixel_and_latent_bit_exact_resume() {
+fn bptt_self_forcing_warmup_resume_legacy_ckpt_and_gpu_f16_amp_smoke() {
     let dir = TestDir::new("world-bptt-sf");
     let ds16 = synth_disc_dataset(16, &[8, 8], true);
     let m16 = tiny_cfg(16, 2, 3).with_memory_channels(8).with_reward_done(true);
-
-    // 1. Warmup gate: inactive when step_count < warmup_iters.
     let w_off = WorldTrainConfig {
         model: m16.clone(),
         lr0: 1e-3,
@@ -32,8 +30,9 @@ fn bptt_self_forcing_warmup_gate_pixel_and_latent_bit_exact_resume() {
         ds16.clone(),
     );
 
-    // 2. Pixel (F32 + AMP) & Latent BPTT Self-Forcing activation + bit-exact resume.
     let (ds32, vae) = (synth_disc_dataset(32, &[8, 8], true), tiny_vae_eval(4, 4, 0.5, 31));
+    let noisy_flow =
+        FlowObjectiveConfig { context_noise_prob: 0.15, cfg_drop_prob: 0.1, ..Default::default() };
     for (tag, latent, amp) in [("px_f32", false, false), ("px_amp", false, true), ("lat_f32", true, false)] {
         let (ds, mcfg) = if latent {
             (
@@ -45,7 +44,7 @@ fn bptt_self_forcing_warmup_gate_pixel_and_latent_bit_exact_resume() {
         };
         let cfg_off = WorldTrainConfig {
             model: mcfg,
-            flow: FlowObjectiveConfig { context_noise_prob: 0.15, cfg_drop_prob: 0.1, ..Default::default() },
+            flow: noisy_flow.clone(),
             bptt_steps: 3,
             amp,
             seed: 73,
@@ -61,28 +60,23 @@ fn bptt_self_forcing_warmup_gate_pixel_and_latent_bit_exact_resume() {
             assert_ne!(fl, train_state_bits(cfg_off, ds, latent.then_some(&vae)), "{tag}");
         }
     }
-}
 
-#[test]
-fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
-    let dir = TestDir::new("world-bptt-sf-legacy");
-    let ds = synth_disc_dataset(16, &[8, 8], true);
+    // Legacy pre-PR BPTT checkpoint compatibility.
     let tf_cfg = WorldTrainConfig {
-        model: tiny_cfg(16, 2, 3).with_memory_channels(8).with_reward_done(true),
-        flow: FlowObjectiveConfig { context_noise_prob: 0.15, cfg_drop_prob: 0.1, ..Default::default() },
+        model: m16,
+        flow: noisy_flow,
         warmup_iters: 0,
         bptt_steps: 3,
         seed: 55,
         ..tiny_train_cfg(16, 2, 3, 3)
     };
-    let mut ref_tf = WorldTrainer::new(tf_cfg.clone(), ds.clone(), None).unwrap();
+    let mut ref_tf = WorldTrainer::new(tf_cfg.clone(), ds16.clone(), None).unwrap();
     let stf = ref_tf.train().unwrap();
     let (wl, we) = (state_bits(ref_tf.model()), state_bits(ref_tf.ema_model().unwrap()));
-
     let (ep1_dir, ep2_dir, leg_ckpt) = (dir.join("ep1"), dir.join("ep2"), dir.join("legacy.folo"));
     let ep1 = WorldTrainer::new(
         WorldTrainConfig { save_dir: Some(ep1_dir.clone()), ..tf_cfg.clone() },
-        ds.clone(),
+        ds16.clone(),
         None,
     )
     .unwrap();
@@ -92,17 +86,16 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
         obj.remove("bptt_self_forcing");
         obj.insert("self_forcing_prob".into(), serde_json::Value::from(0.75f32));
     });
-
     let lcfg = WorldTrainConfig { self_forcing_prob: 0.75, ..tf_cfg };
     let ep2 = WorldTrainer::resume(
         &leg_ckpt,
         WorldTrainConfig { save_dir: Some(ep2_dir.clone()), ..lcfg.clone() },
-        ds.clone(),
+        ds16.clone(),
         None,
     )
     .unwrap();
     assert_eq!(stop_after_epoch(ep2, 2).0.epochs_completed, 2);
-    let mut p3 = WorldTrainer::resume(ep2_dir.join("weights/last.folo"), lcfg, ds, None).unwrap();
+    let mut p3 = WorldTrainer::resume(ep2_dir.join("weights/last.folo"), lcfg, ds16, None).unwrap();
     assert_eq!(
         (
             p3.train().unwrap().final_train_loss.total.to_bits(),
@@ -114,10 +107,10 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
 
     // GPU F16 AMP BPTT Self-Forcing pixel (p=0.5) & latent (p=1.0) smoke.
     let Some(dev) = gpu_f16() else { return };
-    let vae = tiny_vae_eval(4, 4, 0.5, 37);
+    let gvae = tiny_vae_eval(4, 4, 0.5, 37);
     for (latent, sf_p, seed) in [(false, 0.5f32, 101u64), (true, 1.0, 103)] {
-        let size = if latent { 32 } else { 16 };
-        let mut mcfg = tiny_cfg(size, 2, 3).with_memory_channels(8).with_reward_done(true);
+        let sz = if latent { 32 } else { 16 };
+        let mut mcfg = tiny_cfg(sz, 2, 3).with_memory_channels(8).with_reward_done(true);
         if latent {
             mcfg = mcfg.with_latent_channels(4);
         }
@@ -131,8 +124,8 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
             use_ema: false,
             seed,
             device: dev,
-            ..tiny_train_cfg(size, 2, 3, 1)
+            ..tiny_train_cfg(sz, 2, 3, 1)
         };
-        assert_trainer_smoke(cfg, synth_disc_dataset(size, &[8, 8], true), latent.then_some(&vae));
+        assert_trainer_smoke(cfg, synth_disc_dataset(sz, &[8, 8], true), latent.then_some(&gvae));
     }
 }
