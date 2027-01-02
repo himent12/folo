@@ -48,9 +48,11 @@ pub(super) fn assert_head_eq(
 ) {
     assert_eq!(f32v(&a.box_raw), f32v(&b.box_raw), "{tag} box_raw");
     assert_eq!(f32v(&a.cls_raw), f32v(&b.cls_raw), "{tag} cls_raw");
+    assert_eq!((a.iou_raw.is_some(), b.iou_raw.is_some()), (expect_iou, expect_iou), "{tag} iou presence");
     if expect_iou {
         assert_eq!(f32v(a.iou_raw.as_ref().unwrap()), f32v(b.iou_raw.as_ref().unwrap()), "{tag} iou_raw");
     }
+    assert_eq!((a.o2o.is_some(), b.o2o.is_some()), (expect_o2o, expect_o2o), "{tag} o2o presence");
     if expect_o2o {
         let (ab, ac) = a.o2o.as_ref().unwrap();
         let (bb, bc) = b.o2o.as_ref().unwrap();

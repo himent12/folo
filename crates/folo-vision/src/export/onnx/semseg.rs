@@ -82,7 +82,7 @@ impl FoloSemSegModel {
             }
         };
         let shape = vec![
-            task.batch.clone(),
+            task.take_batch(),
             Dim::Value(self.num_classes()),
             side(opts.height, "height", "logits_height"),
             side(opts.width, "width", "logits_width"),

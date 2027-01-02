@@ -34,6 +34,7 @@ impl FoloObbModel {
         let cfg = self.config()?;
         let max_stride = *cfg.strides.iter().max().expect("three strides");
         let mut task = TaskGraph::new(self, self.is_fused(), max_stride, cfg.in_channels, opts, axes, None)?;
+        let (b, elem) = (task.take_batch(), task.elem);
         let (g, mode) = (&mut task.g, self.head_mode());
         let (feats, head) = match &self.detector {
             Detector::V1(m) => {
@@ -63,7 +64,6 @@ impl FoloObbModel {
         let anchors =
             (!axes.hw).then(|| crate::decode::make_anchors(opts.height, opts.width, &cfg.strides, 0.5));
         let a = anchors.as_ref().map_or(Dim::Param("anchors".into()), |a| Dim::Value(a.len()));
-        let (b, elem) = (task.batch.clone(), task.elem);
         let outputs = if opts.decode {
             let dist = g.distances(reg_max, &head.boxes);
             let (points, strides) = g.anchors(&cfg.strides, anchors.as_ref(), &feats);
@@ -153,7 +153,7 @@ impl FoloClassifier {
         } else {
             g.op("Identity", name, &[&y]);
         }
-        let shape = vec![task.batch.clone(), Dim::Value(self.num_classes())];
+        let shape = vec![task.take_batch(), Dim::Value(self.num_classes())];
         let outputs = vec![onnx_val(name, DataType::Float, shape)];
         task.finish(
             self,
@@ -216,8 +216,8 @@ pub(super) struct TaskGraph<'a> {
     input: OnnxValue,
     /// Cached model tensors when `new` already enumerated them for BN validation.
     tensors: Option<Vec<NamedTensor>>,
-    /// Batch dimension of the graph input.
-    pub(super) batch: Dim,
+    /// Batch dimension of the graph input, moved out once via [`Self::take_batch`] to avoid an extra clone.
+    batch: Option<Dim>,
     /// Element dtype (`Float` or `Float16`) of the graph tensors.
     pub(super) elem: DataType,
 }
@@ -257,7 +257,12 @@ impl<'a> TaskGraph<'a> {
         let elem = if opts.half { DataType::Float16 } else { DataType::Float };
         let (batch, h, w) = axes.input_dims(opts);
         let input = onnx_val(INPUT, elem, vec![batch.clone(), Dim::Value(in_channels), h, w]);
-        Ok(TaskGraph { g: Graph::new(elem), opts, axes, input, tensors, batch, elem })
+        Ok(TaskGraph { g: Graph::new(elem), opts, axes, input, tensors, batch: Some(batch), elem })
+    }
+
+    /// Move out the batch dimension once for output shapes without cloning a dynamic `Dim::Param` a second time.
+    pub(super) fn take_batch(&mut self) -> Dim {
+        self.batch.take().expect("TaskGraph::take_batch called once")
     }
 
     /// Checks that every tensor of the model is in the graph or `unused`, then builds and merges metadata.

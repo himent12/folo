@@ -86,7 +86,7 @@ impl FoloDepthModel {
             if axes.hw { Dim::Param(name.into()) } else { Dim::Value((pixels / DEPTH_STRIDE) as usize) }
         };
         let shape = vec![
-            task.batch.clone(),
+            task.take_batch(),
             Dim::Value(1),
             side(opts.height, "depth_height"),
             side(opts.width, "depth_width"),
