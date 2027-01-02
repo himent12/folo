@@ -78,9 +78,18 @@ impl Reply {
 }
 
 impl Api {
-    /// A client of `service` (never follows redirects so bearer keys and worker tokens cannot be forwarded).
-    pub fn new(service: &'static str) -> Api {
-        Self::with_timeout(service, REQUEST_TIMEOUT)
+    delegate_methods! {
+        /// A client of `service` (never follows redirects so bearer keys and worker tokens cannot be forwarded).
+        pub fn new(service: &'static str) -> Api => Self::with_timeout(service, REQUEST_TIMEOUT);
+        pub fn get(&self, url: &str, key: &str) -> Result<Reply> => self.call(Method::GET, url, key, &[], None, &[]);
+        pub fn get_with_headers(&self, url: &str, key: &str, h: &[(&str, &str)], s: &[&str]) -> Result<Reply> => self.call(Method::GET, url, key, h, None, s);
+        pub fn post<B: Serialize + ?Sized>(&self, url: &str, key: &str, body: &B) -> Result<Reply> => self.json_call(Method::POST, url, key, &[], body, &[]);
+        pub fn post_with_secrets<B: Serialize + ?Sized>(&self, url: &str, key: &str, body: &B, s: &[&str]) -> Result<Reply> => self.json_call(Method::POST, url, key, &[], body, s);
+        pub fn post_with_headers<B: Serialize + ?Sized>(&self, url: &str, key: &str, h: &[(&str, &str)], body: &B, s: &[&str]) -> Result<Reply> => self.json_call(Method::POST, url, key, h, body, s);
+        pub fn put_with_headers<B: Serialize + ?Sized>(&self, url: &str, key: &str, h: &[(&str, &str)], body: &B, s: &[&str]) -> Result<Reply> => self.json_call(Method::PUT, url, key, h, body, s);
+        pub fn post_form(&self, url: &str, form_body: &str, s: &[&str]) -> Result<Reply> => self.call(Method::POST, url, "", &[], Some(("application/x-www-form-urlencoded", form_body.as_bytes())), s);
+        pub fn delete(&self, url: &str, key: &str) -> Result<Reply> => self.call(Method::DELETE, url, key, &[], None, &[]);
+        pub fn delete_with_headers(&self, url: &str, key: &str, h: &[(&str, &str)], s: &[&str]) -> Result<Reply> => self.call(Method::DELETE, url, key, h, None, s);
     }
 
     pub(crate) fn with_timeout(service: &'static str, timeout: Duration) -> Api {
@@ -107,61 +116,6 @@ impl Api {
     ) -> Result<Reply> {
         let json = serde_json::to_vec(body).expect("request bodies serialize");
         self.call(method, url, key, headers, Some(("application/json", &json)), secrets)
-    }
-
-    pub fn get(&self, url: &str, key: &str) -> Result<Reply> {
-        self.call(Method::GET, url, key, &[], None, &[])
-    }
-    pub fn get_with_headers(&self, url: &str, key: &str, h: &[(&str, &str)], s: &[&str]) -> Result<Reply> {
-        self.call(Method::GET, url, key, h, None, s)
-    }
-    pub fn post<B: Serialize + ?Sized>(&self, url: &str, key: &str, body: &B) -> Result<Reply> {
-        self.json_call(Method::POST, url, key, &[], body, &[])
-    }
-    pub fn post_with_secrets<B: Serialize + ?Sized>(
-        &self,
-        url: &str,
-        key: &str,
-        body: &B,
-        s: &[&str],
-    ) -> Result<Reply> {
-        self.json_call(Method::POST, url, key, &[], body, s)
-    }
-    pub fn post_with_headers<B: Serialize + ?Sized>(
-        &self,
-        url: &str,
-        key: &str,
-        h: &[(&str, &str)],
-        body: &B,
-        s: &[&str],
-    ) -> Result<Reply> {
-        self.json_call(Method::POST, url, key, h, body, s)
-    }
-    pub fn put_with_headers<B: Serialize + ?Sized>(
-        &self,
-        url: &str,
-        key: &str,
-        h: &[(&str, &str)],
-        body: &B,
-        s: &[&str],
-    ) -> Result<Reply> {
-        self.json_call(Method::PUT, url, key, h, body, s)
-    }
-    pub fn post_form(&self, url: &str, form_body: &str, s: &[&str]) -> Result<Reply> {
-        self.call(
-            Method::POST,
-            url,
-            "",
-            &[],
-            Some(("application/x-www-form-urlencoded", form_body.as_bytes())),
-            s,
-        )
-    }
-    pub fn delete(&self, url: &str, key: &str) -> Result<Reply> {
-        self.call(Method::DELETE, url, key, &[], None, &[])
-    }
-    pub fn delete_with_headers(&self, url: &str, key: &str, h: &[(&str, &str)], s: &[&str]) -> Result<Reply> {
-        self.call(Method::DELETE, url, key, h, None, s)
     }
 
     fn call(

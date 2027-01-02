@@ -101,24 +101,15 @@ impl Inner {
     }
 }
 
-fn invalid_weights(msg: impl Into<String>, hint: impl Into<String>) -> Error {
-    Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights", msg).hint(hint)
-}
-
-fn strip_ema(name: &str) -> Option<&str> {
-    name.strip_prefix("ema.").filter(|rest| !rest.starts_with("__"))
-}
-
-fn map_nn_err(path: &Path, err: folo_nn::Error) -> Error {
-    match err {
-        folo_nn::Error::Io { source, .. } if source.kind() == ErrorKind::NotFound => path_not_found(path),
-        folo_nn::Error::Io { source, .. } => {
-            io_error(format!("cannot read {}: {source}", folo_api::json::path(path)))
+delegate_methods! {
+    fn invalid_weights(msg: impl Into<String>, hint: impl Into<String>) -> Error { Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights", msg).hint(hint) }
+    fn strip_ema(name: &str) -> Option<&str> { name.strip_prefix("ema.").filter(|rest| !rest.starts_with("__")) }
+    fn map_nn_err(path: &Path, err: folo_nn::Error) -> Error {
+        match err {
+            folo_nn::Error::Io { source, .. } if source.kind() == ErrorKind::NotFound => path_not_found(path),
+            folo_nn::Error::Io { source, .. } => io_error(format!("cannot read {}: {source}", folo_api::json::path(path))),
+            other => invalid_weights(format!("invalid FOLO-Omni weights {}: {other}", folo_api::json::path(path)), "pass a valid FOLO-Omni (.folo, task=omni) weights or checkpoint file"),
         }
-        other => invalid_weights(
-            format!("invalid FOLO-Omni weights {}: {other}", folo_api::json::path(path)),
-            "pass a valid FOLO-Omni (.folo, task=omni) weights or checkpoint file",
-        ),
     }
 }
 

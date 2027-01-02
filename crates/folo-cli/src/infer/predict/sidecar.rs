@@ -215,56 +215,44 @@ pub(super) fn mixes_with(
     .hint(format!("predict the input's `{name}` folder as a source of its own")))
 }
 
-/// The folders of `--save-txt` and `--save-crop`.
-pub(super) fn folders(args: &PredictArgs) -> [Option<PathBuf>; 2] {
-    [("labels", args.save_txt), ("crops", args.save_crop)]
-        .map(|(name, on)| args.save.as_deref().filter(|_| on).map(|dir| dir.join(name)))
-}
-
-/// Adds the output folders to the final record.
-pub(super) fn report_folders(args: &PredictArgs, record: &mut Value) {
-    let keys = ["labels_saved_to", "crops_saved_to"];
-    for (key, dir) in keys.into_iter().zip(folders(args)) {
-        if let Some(dir) = dir {
-            record[key] = json!(record_path(dir));
-        }
+delegate_methods! {
+    /// The folders of `--save-txt` and `--save-crop`.
+    pub(super) fn folders(args: &PredictArgs) -> [Option<PathBuf>; 2] { [("labels", args.save_txt), ("crops", args.save_crop)].map(|(name, on)| args.save.as_deref().filter(|_| on).map(|dir| dir.join(name))) }
+    /// Adds the output folders to the final record.
+    pub(super) fn report_folders(args: &PredictArgs, record: &mut Value) {
+        for (key, dir) in ["labels_saved_to", "crops_saved_to"].into_iter().zip(folders(args)) { if let Some(dir) = dir { record[key] = json!(record_path(dir)); } }
     }
-}
-
-/// The end of the closing line, such as `, labels in out/labels`.
-pub(super) fn folders_note(args: &PredictArgs) -> String {
-    let named = ["labels", "crops"].into_iter().zip(folders(args));
-    named.filter_map(|(what, dir)| Some(format!(", {what} in {}", json::path(dir?)))).collect()
+    /// The end of the closing line, such as `, labels in out/labels`.
+    pub(super) fn folders_note(args: &PredictArgs) -> String { ["labels", "crops"].into_iter().zip(folders(args)).filter_map(|(what, dir)| Some(format!(", {what} in {}", json::path(dir?)))).collect() }
+    /// Appends to the last component. `with_extension` would cut `photo.v2` to `photo`.
+    fn with_suffix(path: &Path, suffix: &str) -> PathBuf { let mut p = path.as_os_str().to_owned(); p.push(suffix); p.into() }
+    /// Clips a box to the image. `None` when nothing of it is inside.
+    fn clip(b: &Xyxy, width: u32, height: u32) -> Option<[f32; 4]> {
+        let [x1, y1, x2, y2] = [b.x1.max(0.), b.y1.max(0.), b.x2.min(width as f32), b.y2.min(height as f32)];
+        (b.to_array().iter().all(|v| v.is_finite()) && x1 < x2 && y1 < y2).then_some([x1, y1, x2, y2])
+    }
+    /// The pixels a box touches, as `x1, y1, x2, y2` with an exclusive end.
+    fn crop_rect(b: &Xyxy, width: u32, height: u32) -> Option<[u32; 4]> { let [x1, y1, x2, y2] = clip(b, width, height)?; Some([x1.floor() as u32, y1.floor() as u32, x2.ceil() as u32, y2.ceil() as u32]) }
+    fn crop(image: &Image, [x1, y1, x2, y2]: [u32; 4]) -> Image {
+        let row = |y: u32| { let start = (y as usize * image.width as usize + x1 as usize) * 3; &image.data[start..start + (x2 - x1) as usize * 3] };
+        Image { width: x2 - x1, height: y2 - y1, data: (y1..y2).flat_map(row).copied().collect() }
+    }
 }
 
 impl ImageFiles {
-    /// Only a label file, for a model whose labels are not upright boxes.
-    pub(super) fn label(path: &Path, text: String) -> Self {
-        let files = vec![(path.to_path_buf(), Content::Label(text))];
-        Self { files, label: Some(record_path(path)), ..Self::default() }
-    }
-
-    /// Only a map, as an encoded PNG.
-    pub(super) fn map(path: &Path, kind: &MapFiles, png: Vec<u8>) -> Self {
-        let files = vec![(path.to_path_buf(), Content::Map(png))];
-        Self { files, map: Some((kind.key, record_path(path))), ..Self::default() }
-    }
-
-    pub(super) fn record(&self, record: &mut Value) {
-        if let Some(label) = &self.label {
-            record["labels"] = json!(label);
+    delegate_methods! {
+        /// Only a label file, for a model whose labels are not upright boxes.
+        pub(super) fn label(path: &Path, text: String) -> Self { Self { files: vec![(path.to_path_buf(), Content::Label(text))], label: Some(record_path(path)), ..Self::default() } }
+        /// Only a map, as an encoded PNG.
+        pub(super) fn map(path: &Path, kind: &MapFiles, png: Vec<u8>) -> Self { Self { files: vec![(path.to_path_buf(), Content::Map(png))], map: Some((kind.key, record_path(path))), ..Self::default() } }
+        /// Attaches written sidecar paths to `record`.
+        pub(super) fn record(&self, record: &mut Value) {
+            if let Some(label) = &self.label { record["labels"] = json!(label); }
+            if let Some(crops) = &self.crops { record["crops"] = json!(crops); }
+            if let Some((key, map)) = &self.map { record[*key] = json!(map); }
         }
-        if let Some(crops) = &self.crops {
-            record["crops"] = json!(crops);
-        }
-        if let Some((key, map)) = &self.map {
-            record[*key] = json!(map);
-        }
-    }
-
-    /// Whether every folder exists already.
-    pub(super) fn folders_exist(&self) -> bool {
-        self.files.iter().all(|(path, _)| parent_dir(path).is_dir())
+        /// Whether every folder exists already.
+        pub(super) fn folders_exist(&self) -> bool { self.files.iter().all(|(path, _)| parent_dir(path).is_dir()) }
     }
 
     /// Writes each file under a temporary name. `canvas` must not be annotated yet.
@@ -299,13 +287,6 @@ impl StagedFiles {
     }
 }
 
-/// Appends to the last component. `with_extension` would cut `photo.v2` to `photo`.
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut path = path.as_os_str().to_owned();
-    path.push(suffix);
-    path.into()
-}
-
 /// Where an input image really is when it is a link, also when nothing is there yet.
 fn link_target(path: &Path) -> Option<PathBuf> {
     let mut target = parent_dir(path).join(std::fs::read_link(path).ok()?);
@@ -335,28 +316,6 @@ pub(super) fn unique_stems<'a>(names: impl Iterator<Item = &'a Path>) -> Vec<Pat
             }
         })
         .collect()
-}
-
-/// Clips a box to the image. `None` when nothing of it is inside.
-fn clip(b: &Xyxy, width: u32, height: u32) -> Option<[f32; 4]> {
-    let (w, h) = (width as f32, height as f32);
-    let [x1, y1, x2, y2] = [b.x1.max(0.), b.y1.max(0.), b.x2.min(w), b.y2.min(h)];
-    // `max` and `min` drop a NaN, so test the box itself.
-    (b.to_array().iter().all(|v| v.is_finite()) && x1 < x2 && y1 < y2).then_some([x1, y1, x2, y2])
-}
-
-/// The pixels a box touches, as `x1, y1, x2, y2` with an exclusive end.
-fn crop_rect(b: &Xyxy, width: u32, height: u32) -> Option<[u32; 4]> {
-    let [x1, y1, x2, y2] = clip(b, width, height)?;
-    Some([x1.floor() as u32, y1.floor() as u32, x2.ceil() as u32, y2.ceil() as u32])
-}
-
-fn crop(image: &Image, [x1, y1, x2, y2]: [u32; 4]) -> Image {
-    let row = |y: u32| {
-        let start = (y as usize * image.width as usize + x1 as usize) * 3;
-        &image.data[start..start + (x2 - x1) as usize * 3]
-    };
-    Image { width: x2 - x1, height: y2 - y1, data: (y1..y2).flat_map(row).copied().collect() }
 }
 
 /// One `class cx cy w h [conf]` line per box, normalized by the image size.

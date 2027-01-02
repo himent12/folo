@@ -69,20 +69,15 @@ impl RlEnvs {
     /// Validates, smoke-tests, and persists a custom procedural RL environment (`POST /api/rl/envs`).
     pub fn create(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
         let validated = validate_custom_env(req)?;
-        let mut guard = write_rw(&self.saved);
-        let id = self.next_id(&guard, &validated.name);
-        let record = validated.into_record(id);
-        self.write_env(&record)?;
-        guard.push(record.clone());
-        Ok(record)
+        self.save_generated(validated.record)
     }
 
     /// Persists an already validated and smoke-tested agent-generated [`RlEnv`].
     pub(crate) fn save_generated(&self, mut record: RlEnv) -> Result<RlEnv> {
         let mut guard = write_rw(&self.saved);
         let id = self.next_id(&guard, &record.name);
-        record.id = id.clone();
         record.preview_url = format!("/api/rl/envs/{id}/preview");
+        record.id = id;
         self.write_env(&record)?;
         guard.push(record.clone());
         Ok(record)
@@ -90,10 +85,11 @@ impl RlEnvs {
 
     /// Deletes a saved custom or agent-generated environment (`400 invalid_body` for built-ins).
     pub fn delete(&self, id: &str) -> Result<()> {
-        if id.starts_with("builtin:") {
-            return Err(err_invalid_body("built-in environments cannot be deleted")
-                .hint("only custom and agent-generated environments can be deleted"));
-        }
+        bail_if!(
+            id.starts_with("builtin:"),
+            err_invalid_body("built-in environments cannot be deleted")
+                .hint("only custom and agent-generated environments can be deleted")
+        );
         let mut guard = write_rw(&self.saved);
         let pos = guard.iter().position(|e| e.id == id).ok_or_else(|| err_env_not_found(id))?;
         remove_file_if_exists(&self.dir.join(format!("{id}.json")))?;

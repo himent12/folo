@@ -5,72 +5,27 @@ use std::path::Path;
 use crate::bench::rt_err;
 use crate::output::{CliError, ExitCode};
 
-/// Opens a dataset folder or YAML/JSON/XML file with all splits and returns `(dataset, display_name)`.
-pub fn open_dataset(
-    arg: &str,
-    format: folo_data::Format,
-) -> Result<(folo_data::LoadedDataset, String), CliError> {
-    open_dataset_splits(arg, format, &folo_data::Split::ALL)
-}
-
-/// Short display name for a dataset path (the folder name, or its parent folder's name for a file).
-pub(crate) fn dataset_name(path: &Path) -> String {
-    let abs = folo_data::paths::normalize(path);
-    let dir = if path.is_dir() { abs.as_path() } else { abs.parent().unwrap_or(abs.as_path()) };
-    dir.file_name().map_or_else(|| "dataset".to_string(), |n| n.to_string_lossy().into_owned())
-}
-
-/// [`open_dataset`] loading only `splits` (other splits remain empty).
-pub fn open_dataset_splits(
-    arg: &str,
-    format: folo_data::Format,
-    splits: &[folo_data::Split],
-) -> Result<(folo_data::LoadedDataset, String), CliError> {
-    open_dataset_splits_inner(Path::new(arg), arg, format, splits)
-}
-
-/// [`open_dataset_splits`] accepting a filesystem [`Path`] directly.
-pub fn open_dataset_splits_path(
-    path: &Path,
-    format: folo_data::Format,
-    splits: &[folo_data::Split],
-) -> Result<(folo_data::LoadedDataset, String), CliError> {
-    let display = folo_api::json::path(path);
-    open_dataset_splits_inner(path, &display, format, splits)
-}
-
 const ACCEPTED: &str = "a YOLO, COCO or Pascal VOC dataset folder, data.yaml, COCO .json or VOC .xml";
 
-fn open_dataset_splits_inner(
-    path: &Path,
-    display: &str,
-    format: folo_data::Format,
-    splits: &[folo_data::Split],
-) -> Result<(folo_data::LoadedDataset, String), CliError> {
-    let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() };
-    let ds = open_path(path, display, ACCEPTED, || folo_data::open_splits(path, &opts, splits))?;
-    Ok((ds, dataset_name(path)))
-}
-
-/// The training and validation images of a run with a start record, read completely ([`folo_data::open_recorded`]).
-pub fn open_dataset_recorded(
-    arg: &str,
-    format: folo_data::Format,
-) -> Result<(folo_data::LoadedDataset, String), CliError> {
-    let (path, splits) = (Path::new(arg), [folo_data::Split::Train, folo_data::Split::Val]);
-    let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() };
-    let ds = open_path(path, arg, ACCEPTED, || folo_data::open_recorded(path, &opts, &splits))?;
-    Ok((ds, dataset_name(path)))
-}
-
-/// The error of `folo val` for a split without images. It gives the reason if the folder of the split does not exist.
-pub(crate) fn no_images(data: &str, split: folo_data::Split, report: &folo_data::LoadReport) -> CliError {
-    let (data, split) = (folo_api::json::path(data), split.as_str());
-    // The report can also have problems of other splits. This one names its split.
-    let missing = format!("{split} path ");
-    let why = report.issues.iter().find(|i| i.message.starts_with(&missing));
-    let why = why.map(|i| format!(": {}", i.message)).unwrap_or_default();
-    rt_err("invalid_dataset", format!("{data} has no {split} images{why}"))
+delegate_methods! {
+    /// Opens a dataset folder or YAML/JSON/XML file with all splits and returns `(dataset, display_name)`.
+    pub fn open_dataset(arg: &str, format: folo_data::Format) -> Result<(folo_data::LoadedDataset, String), CliError> { open_dataset_splits(arg, format, &folo_data::Split::ALL) }
+    /// Short display name for a dataset path (the folder name, or its parent folder's name for a file).
+    pub(crate) fn dataset_name(path: &Path) -> String { let abs = folo_data::paths::normalize(path); let dir = if path.is_dir() { abs.as_path() } else { abs.parent().unwrap_or(abs.as_path()) }; dir.file_name().map_or_else(|| "dataset".to_string(), |n| n.to_string_lossy().into_owned()) }
+    /// [`open_dataset`] loading only `splits` (other splits remain empty).
+    pub fn open_dataset_splits(arg: &str, format: folo_data::Format, splits: &[folo_data::Split]) -> Result<(folo_data::LoadedDataset, String), CliError> { open_dataset_splits_inner(Path::new(arg), arg, format, splits) }
+    /// [`open_dataset_splits`] accepting a filesystem [`Path`] directly.
+    pub fn open_dataset_splits_path(path: &Path, format: folo_data::Format, splits: &[folo_data::Split]) -> Result<(folo_data::LoadedDataset, String), CliError> { let display = folo_api::json::path(path); open_dataset_splits_inner(path, &display, format, splits) }
+    fn open_dataset_splits_inner(path: &Path, display: &str, format: folo_data::Format, splits: &[folo_data::Split]) -> Result<(folo_data::LoadedDataset, String), CliError> { let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() }; let ds = open_path(path, display, ACCEPTED, || folo_data::open_splits(path, &opts, splits))?; Ok((ds, dataset_name(path))) }
+    /// The training and validation images of a run with a start record, read completely ([`folo_data::open_recorded`]).
+    pub fn open_dataset_recorded(arg: &str, format: folo_data::Format) -> Result<(folo_data::LoadedDataset, String), CliError> { let (path, splits) = (Path::new(arg), [folo_data::Split::Train, folo_data::Split::Val]); let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() }; let ds = open_path(path, arg, ACCEPTED, || folo_data::open_recorded(path, &opts, &splits))?; Ok((ds, dataset_name(path))) }
+    /// The error of `folo val` for a split without images. It gives the reason if the folder of the split does not exist.
+    pub(crate) fn no_images(data: &str, split: folo_data::Split, report: &folo_data::LoadReport) -> CliError { let (data, split) = (folo_api::json::path(data), split.as_str()); let missing = format!("{split} path "); let why = report.issues.iter().find(|i| i.message.starts_with(&missing)).map(|i| format!(": {}", i.message)).unwrap_or_default(); rt_err("invalid_dataset", format!("{data} has no {split} images{why}")) }
+    /// Registers the GPU backend(s) when `--device` may use one or more GPUs (`auto`, `gpu`, `gpu:<n>`,
+    /// `gpu:0,1,...`, or `gpu:all`).
+    pub fn init_device(device: &str) { let _ = init_train_device(device); }
+    /// Registers `gpu:0` for a `--device` that names it. A software adapter is used too, but not without a note.
+    fn init_named_gpu() { match folo_gpu::init() { Err(e) => eprintln!("warning: no usable GPU: {e}"), Ok(gpu) => if let Some(note) = folo_gpu::software_note(gpu) { eprintln!("note: {note}"); } } }
 }
 
 /// Runs `open` on the dataset at `path`, and maps its errors. `accepted` says what the path can be.
@@ -142,12 +97,6 @@ pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> Cl
         );
     }
     err
-}
-
-/// Registers the GPU backend(s) when `--device` may use one or more GPUs (`auto`, `gpu`, `gpu:<n>`,
-/// `gpu:0,1,...`, or `gpu:all`).
-pub fn init_device(device: &str) {
-    let _ = init_train_device(device);
 }
 
 /// Like [`init_device`], also returning the resolved hardware device list for `gpu:all` / `cuda:all`
@@ -224,18 +173,6 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
         }
     }
     None
-}
-
-/// Registers `gpu:0` for a `--device` that names it. A software adapter is used too, but not without a note.
-fn init_named_gpu() {
-    match folo_gpu::init() {
-        Err(e) => eprintln!("warning: no usable GPU: {e}"),
-        Ok(gpu) => {
-            if let Some(note) = folo_gpu::software_note(gpu) {
-                eprintln!("note: {note}");
-            }
-        }
-    }
 }
 
 fn register_gpu_ordinal(ordinal: usize, summary: &folo_gpu::AdapterSummary) -> bool {

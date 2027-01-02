@@ -32,16 +32,50 @@ pub(crate) fn create_temp_file_with(
     }
 }
 
-/// `path`'s folder. A bare name has an empty parent, which file system calls reject, so it gives `.`.
-pub(crate) fn parent_dir(path: &Path) -> &Path {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
-}
-
-/// Creates `path`'s parent directory when non-empty.
-pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> {
-    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => std::fs::create_dir_all(parent),
-        None => Ok(()),
+delegate_methods! {
+    /// `path`'s folder. A bare name has an empty parent, which file system calls reject, so it gives `.`.
+    pub(crate) fn parent_dir(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
+    /// Creates `path`'s parent directory when non-empty.
+    pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> { match path.parent().filter(|p| !p.as_os_str().is_empty()) { Some(parent) => std::fs::create_dir_all(parent), None => Ok(()) } }
+    /// Atomically writes `bytes` to `dst`, replacing an existing file.
+    pub(crate) fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> { StagedFile::write(dst, bytes)?.publish(dst) }
+    /// Sorted file names in `dir`, for unit tests verifying atomic temp-file cleanup.
+    #[cfg(test)] pub(crate) fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+    fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> { create_temp_file_with(dir, skip_name, &NEXT_TEMP) }
+    fn io_error(o: &Path, e: std::io::Error) -> CliError { cannot_create(&folo_api::json::path(o), e) }
+    fn cannot_create(place: &str, e: std::io::Error) -> CliError { CliError::new(ExitCode::Runtime, "io_error", format!("cannot create {place}: {e}")) }
+    /// Move a loaded module to `device` (when non-CPU) and switch it to eval mode.
+    pub(crate) fn place_eval<M: folo_nn::Module>(model: &mut M, device: folo_core::Device, map_err: impl FnOnce(folo_nn::Error) -> CliError) -> Result<(), CliError> {
+        if !device.is_cpu() { model.to_device(device).map_err(map_err)?; }
+        model.eval();
+        Ok(())
+    }
+    /// Build a capped `invalid_weights` runtime error with an actionable recovery hint.
+    pub(crate) fn invalid_weights_err(path: &Path, detail: &str, hint: &str) -> CliError {
+        crate::bench::rt_err("invalid_weights", folo_api::codes::cap(&format!("{} {detail}", folo_api::json::path(path)), folo_api::codes::MAX_MESSAGE_CHARS)).hint(hint)
+    }
+    /// Checks that a `.folo` model path exists, returning `NotFound` (`world_model_not_found` or `model_not_found`).
+    pub(crate) fn require_model_exists(path: &Path, world: bool, hint: &str) -> Result<(), CliError> {
+        if path.exists() { return Ok(()); }
+        let msg = format!("{} does not exist", folo_api::json::path(path));
+        let err = if world {
+            crate::bench::not_found_err("world_model_not_found", msg)
+        } else {
+            crate::bench::not_found_err("model_not_found", msg)
+        };
+        Err(err.hint(hint))
+    }
+    /// Maps `f16` / `f32` export choice to `(FloatDType, filename_suffix, format_name, dtype_str)`.
+    pub(crate) fn export_dtype_info(is_f16: bool) -> (folo_nn::io::FloatDType, &'static str, &'static str, &'static str) {
+        if is_f16 { (folo_nn::io::FloatDType::F16, "-f16", "folo-f16", "f16") } else { (folo_nn::io::FloatDType::F32, "-f32", "folo-f32", "f32") }
+    }
+    /// Formats an action space description, falling back to `Debug` formatting of the config.
+    pub(crate) fn action_description(space: Option<&folo_data::world::ActionSpace>, fallback: &impl std::fmt::Debug) -> String {
+        match space { Some(s) => crate::world::describe_action_space(s), None => format!("{fallback:?}") }
     }
 }
 
@@ -52,26 +86,19 @@ pub(crate) struct StagedFile {
 }
 
 impl StagedFile {
-    /// Writes and syncs `bytes` to a unique short-named sibling of `dst`.
-    pub(crate) fn write(dst: &Path, bytes: &[u8]) -> std::io::Result<Self> {
-        Self::write_with(dst, bytes, &NEXT_TEMP)
-    }
-
-    fn write_with(dst: &Path, bytes: &[u8], next: &AtomicU64) -> std::io::Result<Self> {
-        let name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        let (tmp, mut file) = create_temp_file_with(parent_dir(dst), name.as_deref(), next)?;
-        let staged = Self { tmp, published: false };
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        // Close the file before `staged` can remove or rename it.
-        drop(file);
-        written.map(|()| staged)
-    }
-
-    /// Atomically renames the file over `dst`.
-    pub(crate) fn publish(mut self, dst: &Path) -> std::io::Result<()> {
-        folo_nn::io::rename_over(&self.tmp, dst)?;
-        self.published = true;
-        Ok(())
+    delegate_methods! {
+        /// Writes and syncs `bytes` to a unique short-named sibling of `dst`.
+        pub(crate) fn write(dst: &Path, bytes: &[u8]) -> std::io::Result<Self> { Self::write_with(dst, bytes, &NEXT_TEMP) }
+        fn write_with(dst: &Path, bytes: &[u8], next: &AtomicU64) -> std::io::Result<Self> {
+            let name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            let (tmp, mut file) = create_temp_file_with(parent_dir(dst), name.as_deref(), next)?;
+            let staged = Self { tmp, published: false };
+            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            written.map(|()| staged)
+        }
+        /// Atomically renames the file over `dst`.
+        pub(crate) fn publish(mut self, dst: &Path) -> std::io::Result<()> { folo_nn::io::rename_over(&self.tmp, dst)?; self.published = true; Ok(()) }
     }
 }
 
@@ -81,26 +108,6 @@ impl Drop for StagedFile {
             let _ = std::fs::remove_file(&self.tmp);
         }
     }
-}
-
-/// Atomically writes `bytes` to `dst`, replacing an existing file.
-pub(crate) fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    StagedFile::write(dst, bytes)?.publish(dst)
-}
-
-/// Sorted file names in `dir`, for unit tests verifying atomic temp-file cleanup.
-#[cfg(test)]
-pub(crate) fn dir_names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
-
-fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> {
-    create_temp_file_with(dir, skip_name, &NEXT_TEMP)
 }
 
 /// An output file staged in a sibling temp file and published atomically without overwriting existing files.
@@ -201,9 +208,28 @@ impl OutputFile {
         Ok(out)
     }
 
-    /// Path of the temporary file (for read-back verification after [`OutputFile::write_with`]).
-    pub(crate) fn tmp(&self) -> &Path {
-        &self.tmp
+    delegate_methods! {
+        /// Path of the temporary file (for read-back verification after [`OutputFile::write_with`]).
+        pub(crate) fn tmp(&self) -> &Path { &self.tmp }
+        /// [`OutputFile::write_with`] for a `.folo` writer. That does not know the file, so a failed write gets its name here. `other` is for the rest.
+        pub(crate) fn write_folo(&mut self, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> folo_nn::Result<()>, other: impl FnOnce(folo_nn::Error) -> CliError) -> Result<(), CliError> {
+            let place = self.place();
+            self.write_with(|w| write(w).map_err(|e| match e { folo_nn::Error::Io { source, .. } => cannot_create(&place, source), e => other(e) }))
+        }
+        /// Writes `bytes` directly to the temporary file handle, syncs, and closes it.
+        pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CliError> {
+            let place = self.place();
+            self.write_with(|w| w.write_all(bytes).map_err(|e| cannot_create(&place, e)))
+        }
+        /// What a message calls the file. Without a given path it gets the first free name, which is open until it is
+        /// published, and the usual name can be that of an older, intact file. So this names the folder then.
+        fn place(&self) -> String { match &self.given { Some(o) => folo_api::json::path(o), None => format!("a new file in {}", folo_api::json::path(parent_dir(&self.model))) } }
+        fn name(&self, n: u32) -> PathBuf {
+            if let Some(o) = &self.given { return o.clone(); }
+            let stem = self.model.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned());
+            let tag = if n == 1 { String::new() } else { format!("-{n}") };
+            self.model.with_file_name(format!("{stem}{}{tag}.{}", self.suffix, self.ext))
+        }
     }
 
     /// Writes through a 1 MiB `BufWriter`, flushes, `sync_all`s, and closes the handle before returning.
@@ -220,28 +246,6 @@ impl OutputFile {
         f.sync_all().map_err(|e| cannot_create(&self.place(), e))
     }
 
-    /// [`OutputFile::write_with`] for a `.folo` writer. That does not know the file, so a failed write gets its name here.
-    /// `other` is for the rest.
-    pub(crate) fn write_folo(
-        &mut self,
-        write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> folo_nn::Result<()>,
-        other: impl FnOnce(folo_nn::Error) -> CliError,
-    ) -> Result<(), CliError> {
-        let place = self.place();
-        self.write_with(|w| {
-            write(w).map_err(|e| match e {
-                folo_nn::Error::Io { source, .. } => cannot_create(&place, source),
-                e => other(e),
-            })
-        })
-    }
-
-    /// Writes `bytes` directly to the temporary file handle, syncs, and closes it.
-    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CliError> {
-        let place = self.place();
-        self.write_with(|w| w.write_all(bytes).map_err(|e| cannot_create(&place, e)))
-    }
-
     /// Atomically publishes the temporary file under its final name.
     pub(crate) fn publish(mut self) -> Result<PathBuf, CliError> {
         self.file.take();
@@ -255,25 +259,6 @@ impl OutputFile {
             }
             _ => cannot_create(&self.place(), e),
         })
-    }
-
-    /// What a message calls the file. Without a given path it gets the first free name, which is open until it is
-    /// published, and the usual name can be that of an older, intact file. So this names the folder then.
-    fn place(&self) -> String {
-        match &self.given {
-            Some(o) => folo_api::json::path(o),
-            None => format!("a new file in {}", folo_api::json::path(parent_dir(&self.model))),
-        }
-    }
-
-    fn name(&self, n: u32) -> PathBuf {
-        if let Some(o) = &self.given {
-            return o.clone();
-        }
-        let stem =
-            self.model.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned());
-        let tag = if n == 1 { String::new() } else { format!("-{n}") };
-        self.model.with_file_name(format!("{stem}{}{tag}.{}", self.suffix, self.ext))
     }
 }
 
@@ -307,14 +292,6 @@ fn exists(command: &str, o: &Path, has_model: bool) -> CliError {
     } else {
         "pass another --out path, or remove the existing file first"
     })
-}
-
-fn io_error(o: &Path, e: std::io::Error) -> CliError {
-    cannot_create(&folo_api::json::path(o), e)
-}
-
-fn cannot_create(place: &str, e: std::io::Error) -> CliError {
-    CliError::new(ExitCode::Runtime, "io_error", format!("cannot create {place}: {e}"))
 }
 
 /// Shared header fields extracted by `world inspect` and `omni export --info`.
@@ -388,31 +365,6 @@ pub(crate) fn write_exported_folo(
     )
 }
 
-/// Move a loaded module to `device` (when non-CPU) and switch it to eval mode.
-pub(crate) fn place_eval<M: folo_nn::Module>(
-    model: &mut M,
-    device: folo_core::Device,
-    map_err: impl FnOnce(folo_nn::Error) -> CliError,
-) -> Result<(), CliError> {
-    if !device.is_cpu() {
-        model.to_device(device).map_err(map_err)?;
-    }
-    model.eval();
-    Ok(())
-}
-
-/// Build a capped `invalid_weights` runtime error with an actionable recovery hint.
-pub(crate) fn invalid_weights_err(path: &Path, detail: &str, hint: &str) -> CliError {
-    crate::bench::rt_err(
-        "invalid_weights",
-        folo_api::codes::cap(
-            &format!("{} {detail}", folo_api::json::path(path)),
-            folo_api::codes::MAX_MESSAGE_CHARS,
-        ),
-    )
-    .hint(hint)
-}
-
 /// Read common inspection header fields (`kind`, `precision`, `has_ema`, `bytes`, `params`, `CustomMetadata`).
 pub(crate) fn read_inspect_summary(
     path: &Path,
@@ -441,42 +393,6 @@ pub(crate) fn read_inspect_summary(
         params,
         cm,
     })
-}
-
-/// Checks that a `.folo` model path exists, returning `NotFound` (`world_model_not_found` or `model_not_found`).
-pub(crate) fn require_model_exists(path: &Path, world: bool, hint: &str) -> Result<(), CliError> {
-    if path.exists() {
-        return Ok(());
-    }
-    let msg = format!("{} does not exist", folo_api::json::path(path));
-    let err = if world {
-        crate::bench::not_found_err("world_model_not_found", msg)
-    } else {
-        crate::bench::not_found_err("model_not_found", msg)
-    };
-    Err(err.hint(hint))
-}
-
-/// Maps `f16` / `f32` export choice to `(FloatDType, filename_suffix, format_name, dtype_str)`.
-pub(crate) fn export_dtype_info(
-    is_f16: bool,
-) -> (folo_nn::io::FloatDType, &'static str, &'static str, &'static str) {
-    if is_f16 {
-        (folo_nn::io::FloatDType::F16, "-f16", "folo-f16", "f16")
-    } else {
-        (folo_nn::io::FloatDType::F32, "-f32", "folo-f32", "f32")
-    }
-}
-
-/// Formats an action space description, falling back to `Debug` formatting of the config.
-pub(crate) fn action_description(
-    space: Option<&folo_data::world::ActionSpace>,
-    fallback: &impl std::fmt::Debug,
-) -> String {
-    match space {
-        Some(s) => crate::world::describe_action_space(s),
-        None => format!("{fallback:?}"),
-    }
 }
 
 #[cfg(test)]

@@ -280,9 +280,10 @@ pub fn parse_generated_envs(
         });
     }
 
-    if parsed.is_empty() {
-        return Err(last_err.unwrap_or_else(|| "no valid procedural environments were produced".into()));
-    }
+    bail_if!(
+        parsed.is_empty(),
+        last_err.unwrap_or_else(|| "no valid procedural environments were produced".into())
+    );
     Ok((rationale, parsed))
 }
 
@@ -419,13 +420,13 @@ pub(crate) fn resolve_target_resolution(
     base: &RlBaseModel,
 ) -> Result<[u32; 2]> {
     if let Some([w, h]) = override_res {
-        if !(MIN_PROCEDURAL_DIM..=MAX_PROCEDURAL_DIM).contains(&w)
-            || !(MIN_PROCEDURAL_DIM..=MAX_PROCEDURAL_DIM).contains(&h)
-        {
-            return Err(err_invalid_body(format!(
+        bail_if!(
+            !(MIN_PROCEDURAL_DIM..=MAX_PROCEDURAL_DIM).contains(&w)
+                || !(MIN_PROCEDURAL_DIM..=MAX_PROCEDURAL_DIM).contains(&h),
+            err_invalid_body(format!(
                 "resolution [{w}, {h}] must have both dimensions in {MIN_PROCEDURAL_DIM}..={MAX_PROCEDURAL_DIM}"
-            )));
-        }
+            ))
+        );
         return Ok([w, h]);
     }
     let [bw, bh] = base.resolution;
@@ -590,35 +591,11 @@ mod tests {
         };
         let classes = vec!["drone".to_string(), "beacon".to_string(), "storm".to_string()];
 
-        // 1. Object `spec` + array `objectives` format (e.g. Claude / Antigravity)
-        let raw_obj = r#"Here are your environments:
-```json
-{
-  "rationale": "Progressive navigation curriculum.",
-  "environments": [
-    {
-      "name": "Beacon Calm",
-      "description": "Reach glowing beacons.",
-      "difficulty": "easy",
-      "rationale": "Baseline target pursuit.",
-      "objectives": [
-        { "kind": "neural_reward", "weight": 1.0 },
-        { "kind": "approach", "actor_class": "drone", "target_class": "beacon", "weight": 0.7 }
-      ],
-      "spec": {
-        "name": "Beacon Calm",
-        "resolution": [512, 512],
-        "fps": 999.0,
-        "max_steps": 50000,
-        "player": { "class_name": "drone", "radius": 0.9, "speed": 5.0, "start_pos": [0.0, 1.0], "hp": 99 },
-        "walls": [{ "x": 0.2, "y": 0.2, "w": 2.0, "h": 0.1, "solid": true, "deadly": false }],
-        "entities": [{ "class_name": "beacon", "role": "target", "count": 99, "radius": 0.001, "speed": 9.0 }],
-        "rules": { "step_reward": 0.0, "approach_class": "beacon", "approach_weight": 0.5, "contacts": [{ "with_class": "beacon", "reward": 2.0, "effect": "collect_respawn" }] }
-      }
-    }
-  ]
-}
-```"#;
+        let raw_obj = concat!(
+            "Here are your environments:\n```json\n",
+            r#"{"rationale":"Progressive navigation curriculum.","environments":[{"name":"Beacon Calm","description":"Reach glowing beacons.","difficulty":"easy","rationale":"Baseline target pursuit.","objectives":[{"kind":"neural_reward","weight":1.0},{"kind":"approach","actor_class":"drone","target_class":"beacon","weight":0.7}],"spec":{"name":"Beacon Calm","resolution":[512,512],"fps":999.0,"max_steps":50000,"player":{"class_name":"drone","radius":0.9,"speed":5.0,"start_pos":[0.0,1.0],"hp":99},"walls":[{"x":0.2,"y":0.2,"w":2.0,"h":0.1,"solid":true,"deadly":false}],"entities":[{"class_name":"beacon","role":"target","count":99,"radius":0.001,"speed":9.0}],"rules":{"step_reward":0.0,"approach_class":"beacon","approach_weight":0.5,"contacts":[{"with_class":"beacon","reward":2.0,"effect":"collect_respawn"}]}}}]}"#,
+            "\n```"
+        );
         let (rat, envs) = parse_generated_envs(raw_obj, [64, 64], &space, &classes, 4).unwrap();
         assert_eq!(
             (

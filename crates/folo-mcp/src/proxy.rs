@@ -166,59 +166,21 @@ pub struct HttpStore {
     probe: Arc<SharedProbe>,
 }
 
-/// Maps a client error to a tool error; unreachable servers report `502 server_unreachable`.
-pub(crate) fn store_error(e: folo_client::Error) -> Error {
-    match e.status {
-        Some(status) => Error { status, body: e.error },
-        None => {
-            Error::new(StatusCode::BAD_GATEWAY, "server_unreachable", e.error.message).hint(UNREACHABLE_HINT)
-        }
-    }
-}
-
-/// Rejects an empty or dot-only (`"."` / `".."`) URL path segment with `<kind>_not_found`.
-pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> {
-    if id.is_empty() || matches!(id, "." | "..") { Err(Error::not_found(kind, id)) } else { Ok(()) }
-}
-
-/// Validate and encode a single identifier in an API path.
-pub(crate) fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
-    check_segment(kind, id)?;
-    Ok(format!("{prefix}/{}{suffix}", encode(id)))
-}
-
-/// Validate and encode two identifiers in a nested API path.
-pub(crate) fn seg2(
-    k1: &str,
-    pre: &str,
-    id1: &str,
-    mid: &str,
-    k2: &str,
-    id2: &str,
-    suf: &str,
-) -> Result<String, Error> {
-    check_segment(k1, id1)?;
-    check_segment(k2, id2)?;
-    Ok(format!("{pre}/{}{mid}/{}{suf}", encode(id1), encode(id2)))
-}
-
-/// Build a paged request path for a validated resource identifier.
-pub(crate) fn paged_seg(
-    kind: &str,
-    prefix: &str,
-    id: &str,
-    sub: &str,
-    offset: u64,
-    limit: u64,
-) -> Result<String, Error> {
-    seg(kind, prefix, id, &format!("/{sub}?offset={offset}&limit={}", limit.min(1000)))
-}
-
-/// Append a query parameter only when its value is present.
-pub(crate) fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) {
-    if let Some(v) = val {
-        let _ = write!(path, "&{key}={v}");
-    }
+delegate_methods! {
+    /// Maps a client error to a tool error; unreachable servers report `502 server_unreachable`.
+    pub(crate) fn store_error(e: folo_client::Error) -> Error => match e.status { Some(status) => Error { status, body: e.error }, None => Error::new(StatusCode::BAD_GATEWAY, "server_unreachable", e.error.message).hint(UNREACHABLE_HINT) };
+    /// Rejects an empty or dot-only (`"."` / `".."`) URL path segment with `<kind>_not_found`.
+    pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> => if id.is_empty() || matches!(id, "." | "..") { Err(Error::not_found(kind, id)) } else { Ok(()) };
+    /// Validate and encode a single identifier in an API path.
+    pub(crate) fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> => { check_segment(kind, id)?; Ok(format!("{prefix}/{}{suffix}", encode(id))) };
+    /// Validate and encode two identifiers in a nested API path.
+    pub(crate) fn seg2(k1: &str, pre: &str, id1: &str, mid: &str, k2: &str, id2: &str, suf: &str) -> Result<String, Error> => { check_segment(k1, id1)?; check_segment(k2, id2)?; Ok(format!("{pre}/{}{mid}/{}{suf}", encode(id1), encode(id2))) };
+    /// Build a paged request path for a validated resource identifier.
+    pub(crate) fn paged_seg(kind: &str, prefix: &str, id: &str, sub: &str, offset: u64, limit: u64) -> Result<String, Error> => seg(kind, prefix, id, &format!("/{sub}?offset={offset}&limit={}", limit.min(1000)));
+    /// Append a query parameter only when its value is present.
+    pub(crate) fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) => if let Some(v) = val { let _ = write!(path, "&{key}={v}"); };
+    pub(super) fn header_str(headers: &HeaderMap, name: impl http::header::AsHeaderName) -> Option<&str> => headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
+    fn to_json<T: Serialize>(v: &T) -> Result<Value, Error> => serde_json::to_value(v).map_err(|e| Error::internal(e.to_string()));
 }
 
 // Uploads write the thresholds directly from f32 before the optional postprocessing fields.
@@ -246,18 +208,26 @@ fn push_spec_fields(
     Ok(())
 }
 
-pub(super) fn header_str(headers: &HeaderMap, name: impl http::header::AsHeaderName) -> Option<&str> {
-    headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty())
-}
-
-fn to_json<T: Serialize>(v: &T) -> Result<Value, Error> {
-    serde_json::to_value(v).map_err(|e| Error::internal(e.to_string()))
-}
-
 impl HttpStore {
-    /// A store forwarding to `base`, sending `token` when set.
-    pub fn new(base: &str, token: Option<&str>) -> HttpStore {
-        Self::with_tls_ca(base, token, None)
+    delegate_methods! {
+        /// A store forwarding to `base`, sending `token` when set.
+        pub fn new(base: &str, token: Option<&str>) -> HttpStore => Self::with_tls_ca(base, token, None);
+        /// The server's base URL.
+        pub fn base(&self) -> &str => self.client.base();
+        /// The underlying HTTP client (used by `crate::label` and `crate::bench`).
+        pub fn client(&self) -> &Client => &self.client;
+        #[cfg(test)] pub(crate) fn assume_features(self, features: Vec<String>) -> HttpStore => { self.probe.lock().features = Some(features); self };
+        #[cfg(test)] pub(crate) fn assume_data_dir(self, data_dir: Option<String>) -> HttpStore => { self.probe.lock().data_dir = Some(data_dir); self };
+        /// `GET /api/system` of the server.
+        pub fn system(&self) -> Result<SystemResponse, Error> => self.get("/system");
+        /// `GET /api/system` of the server, including additive `cpu_simd` when present.
+        pub fn system_with_simd(&self) -> Result<(SystemResponse, Option<folo_server::system::CpuSimd>), Error> => wire::get_with_additive(&self.reads, "/system", "cpu_simd");
+        fn need(&self, f: Feat) -> Result<(), Error> => if self.has_feature(f.0)? { Ok(()) } else { Err(not_implemented_on(self.base(), f.1, f.2)) };
+        pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> => self.reads.get(path).map_err(store_error);
+        pub(crate) fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T, Error> => self.client.post(path, body).map_err(store_error);
+        pub(crate) fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> => self.client.post_empty(path).map_err(store_error);
+        pub(crate) fn delete_req(&self, path: &str) -> Result<(), Error> => self.client.delete(path).map_err(store_error);
+        pub(crate) fn put_json<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T, Error> => self.client.put_json(path, body).map_err(store_error);
     }
 
     /// [`HttpStore::new`] optionally trusting the validated CA bundle `tls_ca`.
@@ -275,11 +245,6 @@ impl HttpStore {
         }
     }
 
-    /// The server's base URL.
-    pub fn base(&self) -> &str {
-        self.client.base()
-    }
-
     /// This store with every request ending by `deadline`, sharing the cached capability probe.
     pub fn until(&self, deadline: Instant) -> HttpStore {
         let effective = self.deadline.map_or(deadline, |d| d.min(deadline));
@@ -291,29 +256,12 @@ impl HttpStore {
         }
     }
 
-    /// The underlying HTTP client (used by `crate::label` and `crate::bench`).
-    pub fn client(&self) -> &Client {
-        &self.client
-    }
-
     /// Clears the cached `/api/health` and feature probe; in-flight probes will not repopulate it.
     pub fn clear_probe_cache(&self) {
         let mut s = self.probe.lock();
         s.generation = s.generation.wrapping_add(1);
         (s.mock, s.features, s.data_dir) = (None, None, None);
         self.probe.ready.notify_all();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn assume_features(self, features: Vec<String>) -> HttpStore {
-        self.probe.lock().features = Some(features);
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn assume_data_dir(self, data_dir: Option<String>) -> HttpStore {
-        self.probe.lock().data_dir = Some(data_dir);
-        self
     }
 
     /// The server's `data_dir` from `GET /api/system`, cached once on success.
@@ -396,44 +344,6 @@ impl HttpStore {
         Ok(features.iter().any(|f| f == feature))
     }
 
-    /// `GET /api/system` of the server.
-    pub fn system(&self) -> Result<SystemResponse, Error> {
-        self.get("/system")
-    }
-
-    /// `GET /api/system` of the server, including additive `cpu_simd` when present.
-    pub fn system_with_simd(&self) -> Result<(SystemResponse, Option<folo_server::system::CpuSimd>), Error> {
-        wire::get_with_additive(&self.reads, "/system", "cpu_simd")
-    }
-
-    fn need(&self, f: Feat) -> Result<(), Error> {
-        if self.has_feature(f.0)? { Ok(()) } else { Err(not_implemented_on(self.base(), f.1, f.2)) }
-    }
-
-    pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        self.reads.get(path).map_err(store_error)
-    }
-
-    pub(crate) fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T, Error> {
-        self.client.post(path, body).map_err(store_error)
-    }
-
-    pub(crate) fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        self.client.post_empty(path).map_err(store_error)
-    }
-
-    pub(crate) fn delete_req(&self, path: &str) -> Result<(), Error> {
-        self.client.delete(path).map_err(store_error)
-    }
-
-    pub(crate) fn put_json<B: Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<T, Error> {
-        self.client.put_json(path, body).map_err(store_error)
-    }
-
     fn post_run_with_options<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -510,18 +420,24 @@ impl Store for HttpStore {
         get_epoch_samples run_samples("run", "/runs") -> RunSamples;
     }
 
-    fn is_mock(&self) -> bool {
-        let mock = self.probe.lock().mock;
-        mock.unwrap_or_else(|| self.probe_health().map(|h| h.mock).unwrap_or(false))
-    }
-
-    fn gpus(&self) -> Vec<GpuInfo> {
-        self.get::<SystemInfo>("/system").map(|s| s.gpus).unwrap_or_default()
-    }
-
-    fn register_dataset_tracked(&self, req: RegisterDataset) -> Result<(Dataset, Option<String>), Error> {
-        let (headers, ds) = self.client.post_with_headers("/datasets", &req).map_err(store_error)?;
-        Ok((ds, header_str(&headers, "x-folo-dataset-rollback").map(str::to_string)))
+    delegate_methods! {
+        fn is_mock(&self) -> bool { let cached = self.probe.lock().mock; cached.unwrap_or_else(|| self.probe_health().map(|h| h.mock).unwrap_or(false)) }
+        fn gpus(&self) -> Vec<GpuInfo> => self.get::<SystemInfo>("/system").map(|s| s.gpus).unwrap_or_default();
+        fn register_dataset_tracked(&self, req: RegisterDataset) -> Result<(Dataset, Option<String>), Error> => { let (h, ds) = self.client.post_with_headers("/datasets", &req).map_err(store_error)?; Ok((ds, header_str(&h, "x-folo-dataset-rollback").map(str::to_string))) };
+        fn delete_dataset_if_unused(&self, id: &str, token: &str) -> Result<(), Error> => self.delete_req(&seg("dataset", "/datasets", id, &format!("?rollback={}", encode(token)))?);
+        fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run, Error> => self.create_run_with_options(config, RunOptions { auto_batch, arch: None, max_preempt_retries: None });
+        fn create_run(&self, config: TrainConfig) -> Result<Run, Error> => self.create_run_with_options(config, RunOptions::default());
+        fn estimate_run(&self, config: TrainConfig) -> Result<RunEstimate, Error> => self.estimate_run_with_options(config, RunOptions::default());
+        fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run, Error> => self.post_run_with_options("/runs", config, options, true);
+        fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>), Error> => wire::get_with_additive(&self.reads, &seg("run", "/runs", id, "")?, "cloud_preemption");
+        fn subscribe(&self, _id: &str) -> Result<Subscription, Error> => Err(not_implemented("run event streams through the MCP proxy", "subscribe to the run resource instead"));
+        fn predict(&self, input: PredictInput) -> Result<PredictResponse, Error> => { let spec = InferenceSpec::legacy_predict(&input, Default::default()); self.predict_with_spec(input, spec) };
+        fn predict_with_postproc(&self, input: PredictInput, postproc: PredictPostproc) -> Result<PredictResponse, Error> => { check_predict_postproc(&postproc)?; let spec = InferenceSpec::legacy_predict(&input, postproc); self.predict_with_spec(input, spec) };
+        fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport, Error> => { check_profile_request(&req)?; let path = seg("model", "/models", id, "/profile")?; self.need(F_INFERENCE_PROFILE)?; self.post(&path, &req) };
+        fn val_with_diagnostics(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<(ValReport, Option<ValDiagnostics>), Error> => self.val_extended(req, diag).map(|v| (v.report, v.diagnostics));
+        fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended, Error> => { let spec = InferenceSpec::legacy_val(&req); self.val_with_spec(req, diag, spec) };
+        fn estimate_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<RunEstimate, Error> => self.post_run_with_options("/runs/estimate", config, options, false);
+        fn cloud_offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList, Error> => self.get(&seg("connection", "/cloud/connections", id, &format!("/offers?refresh={refresh}"))?);
     }
 
     fn list_images(&self, id: &str, q: &ImageQuery) -> Result<ImagePage, Error> {
@@ -547,10 +463,6 @@ impl Store for HttpStore {
             bytes,
             immutable: false,
         })
-    }
-
-    fn delete_dataset_if_unused(&self, id: &str, token: &str) -> Result<(), Error> {
-        self.delete_req(&seg("dataset", "/datasets", id, &format!("?rollback={}", encode(token)))?)
     }
 
     fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>, Error> {
@@ -617,26 +529,6 @@ impl Store for HttpStore {
         self.post(&path, &body)
     }
 
-    fn create_run_with_auto_batch(
-        &self,
-        config: TrainConfig,
-        auto_batch: AutoBatchOptions,
-    ) -> Result<Run, Error> {
-        self.create_run_with_options(config, RunOptions { auto_batch, arch: None, max_preempt_retries: None })
-    }
-
-    fn create_run(&self, config: TrainConfig) -> Result<Run, Error> {
-        self.create_run_with_options(config, RunOptions::default())
-    }
-
-    fn estimate_run(&self, config: TrainConfig) -> Result<RunEstimate, Error> {
-        self.estimate_run_with_options(config, RunOptions::default())
-    }
-
-    fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run, Error> {
-        self.post_run_with_options("/runs", config, options, true)
-    }
-
     fn resume_run(&self, id: &str, fields: &serde_json::Map<String, Value>) -> Result<Run, Error> {
         if fields.get("compute").and_then(|c| c.get("swarm_size")).is_some_and(|v| v.as_u64() != Some(1)) {
             self.need(F_SWARM)?;
@@ -676,10 +568,6 @@ impl Store for HttpStore {
         self.post("/runs", &Value::Object(body))
     }
 
-    fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>), Error> {
-        wire::get_with_additive(&self.reads, &seg("run", "/runs", id, "")?, "cloud_preemption")
-    }
-
     fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run, Error> {
         let req = match mv {
             QueueMove::To(p) => QueueRequest { action: None, position: Some(p) },
@@ -703,28 +591,6 @@ impl Store for HttpStore {
         let mut path = seg("run", "/runs", id, &format!("/logs?limit={}", q.limit.clamp(1, 5000)))?;
         push_opt(&mut path, "after", q.after);
         self.get(&path)
-    }
-
-    fn subscribe(&self, _id: &str) -> Result<Subscription, Error> {
-        Err(not_implemented(
-            "run event streams through the MCP proxy",
-            "subscribe to the run resource instead",
-        ))
-    }
-
-    fn predict(&self, input: PredictInput) -> Result<PredictResponse, Error> {
-        let spec = InferenceSpec::legacy_predict(&input, Default::default());
-        self.predict_with_spec(input, spec)
-    }
-
-    fn predict_with_postproc(
-        &self,
-        input: PredictInput,
-        postproc: PredictPostproc,
-    ) -> Result<PredictResponse, Error> {
-        check_predict_postproc(&postproc)?;
-        let spec = InferenceSpec::legacy_predict(&input, postproc);
-        self.predict_with_spec(input, spec)
     }
 
     fn predict_with_spec(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse, Error> {
@@ -802,26 +668,6 @@ impl Store for HttpStore {
         }
     }
 
-    fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport, Error> {
-        check_profile_request(&req)?;
-        let path = seg("model", "/models", id, "/profile")?;
-        self.need(F_INFERENCE_PROFILE)?;
-        self.post(&path, &req)
-    }
-
-    fn val_with_diagnostics(
-        &self,
-        req: ValRequest,
-        diag: Option<ValDiagConfig>,
-    ) -> Result<(ValReport, Option<ValDiagnostics>), Error> {
-        self.val_extended(req, diag).map(|v| (v.report, v.diagnostics))
-    }
-
-    fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended, Error> {
-        let spec = InferenceSpec::legacy_val(&req);
-        self.val_with_spec(req, diag, spec)
-    }
-
     fn val_with_spec(
         &self,
         req: ValRequest,
@@ -865,18 +711,6 @@ impl Store for HttpStore {
         }
         let w: WireVal = self.post("/val", &body)?;
         Ok(map_fields!(w => ValExtended { report, diagnostics, thresholds }))
-    }
-
-    fn estimate_run_with_options(
-        &self,
-        config: TrainConfig,
-        options: RunOptions,
-    ) -> Result<RunEstimate, Error> {
-        self.post_run_with_options("/runs/estimate", config, options, false)
-    }
-
-    fn cloud_offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList, Error> {
-        self.get(&seg("connection", "/cloud/connections", id, &format!("/offers?refresh={refresh}"))?)
     }
 
     fn worlds(&self) -> Result<&dyn folo_server::world::WorldStore, Error> {

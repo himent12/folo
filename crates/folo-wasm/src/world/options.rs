@@ -59,9 +59,7 @@ pub struct WorldLoadOptions {
 impl WorldLoadOptions {
     /// Validate load options before touching the model or GPU.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(0) = self.denoise_steps {
-            return Err("denoiseSteps must be >= 1, got 0".into());
-        }
+        bail_if!(self.denoise_steps == Some(0), "denoiseSteps must be >= 1, got 0".into());
         Ok(())
     }
 }
@@ -81,13 +79,12 @@ pub struct WorldStepOptions {
 impl WorldStepOptions {
     /// Validate explicit option overrides.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(0) = self.denoise_steps {
-            return Err("denoiseSteps must be >= 1, got 0".into());
-        }
-        if let Some(scale) = self.cfg_scale
-            && (!scale.is_finite() || scale < 0.0)
-        {
-            return Err(format!("cfgScale must be finite and >= 0, got {scale}"));
+        bail_if!(self.denoise_steps == Some(0), "denoiseSteps must be >= 1, got 0".into());
+        if let Some(scale) = self.cfg_scale {
+            bail_if!(
+                !scale.is_finite() || scale < 0.0,
+                format!("cfgScale must be finite and >= 0, got {scale}")
+            );
         }
         Ok(())
     }
@@ -329,10 +326,8 @@ pub const MAX_WORLD_PLAN_IMAGINED_STEPS: usize = 65_536;
 pub const MAX_WORLD_PLAN_NFE_WORK: usize = 262_144;
 
 fn check_opt_bound(val: Option<usize>, max: usize, name: &str) -> Result<(), String> {
-    if let Some(v) = val
-        && (v == 0 || v > max)
-    {
-        return Err(format!("plan: {name} must be in 1..={max}, got {v}"));
+    if let Some(v) = val {
+        bail_if!(v == 0 || v > max, format!("plan: {name} must be in 1..={max}, got {v}"));
     }
     Ok(())
 }
@@ -409,15 +404,14 @@ impl WorldPlanOptions {
         };
         cfg.validate(action_space).map_err(|e| e.to_string())?;
         let beam_k = folo_world::planner::branch_factor(action_space, &cfg);
-        if kind == PlannerKind::BeamSearch {
-            let expanded = cfg.beam_width.saturating_mul(beam_k);
-            if expanded > MAX_WORLD_PLAN_BRANCHES {
-                return Err(format!(
-                    "plan: beamWidth ({}) * branchFactor ({beam_k}) = {expanded} exceeds browser cap ({MAX_WORLD_PLAN_BRANCHES})",
-                    cfg.beam_width
-                ));
-            }
-        }
+        let expanded = cfg.beam_width.saturating_mul(beam_k);
+        bail_if!(
+            kind == PlannerKind::BeamSearch && expanded > MAX_WORLD_PLAN_BRANCHES,
+            format!(
+                "plan: beamWidth ({}) * branchFactor ({beam_k}) = {expanded} exceeds browser cap ({MAX_WORLD_PLAN_BRANCHES})",
+                cfg.beam_width
+            )
+        );
 
         let sample_cfg = WorldStepOptions {
             solver: self.solver,
@@ -425,34 +419,38 @@ impl WorldPlanOptions {
             cfg_scale: self.cfg_scale,
         }
         .apply_to(base_sample)?;
-        if sample_cfg.num_steps > MAX_WORLD_PLAN_DENOISE_STEPS as usize {
-            return Err(format!(
+        bail_if!(
+            sample_cfg.num_steps > MAX_WORLD_PLAN_DENOISE_STEPS as usize,
+            format!(
                 "plan: denoiseSteps ({}) exceeds browser planning cap ({MAX_WORLD_PLAN_DENOISE_STEPS})",
                 sample_cfg.num_steps
-            ));
-        }
+            )
+        );
         let rollout_substeps = cfg.horizon.saturating_mul(cfg.action_repeat);
         let branch_work = match kind {
             PlannerKind::Exhaustive => (0..cfg.horizon)
                 .fold(1usize, |acc, _| acc.saturating_mul(action_space.size()))
                 .saturating_mul(rollout_substeps),
-            PlannerKind::BeamSearch => cfg.beam_width.saturating_mul(beam_k).saturating_mul(rollout_substeps),
+            PlannerKind::BeamSearch => expanded.saturating_mul(rollout_substeps),
             PlannerKind::Cem | PlannerKind::Mppi => {
                 cfg.num_samples.saturating_mul(cfg.iterations).saturating_mul(rollout_substeps)
             }
         };
-        if branch_work > MAX_WORLD_PLAN_IMAGINED_STEPS {
-            return Err(format!(
+        bail_if!(
+            branch_work > MAX_WORLD_PLAN_IMAGINED_STEPS,
+            format!(
                 "plan: combined imagined transitions ({branch_work}) exceeds browser cap ({MAX_WORLD_PLAN_IMAGINED_STEPS}); reduce horizon, branches, iterations, or actionRepeat"
-            ));
-        }
-        let nfe_per_step = solver_evals_per_step(sample_cfg.solver);
-        let total_nfe = branch_work.saturating_mul(sample_cfg.num_steps).saturating_mul(nfe_per_step);
-        if total_nfe > MAX_WORLD_PLAN_NFE_WORK {
-            return Err(format!(
+            )
+        );
+        let total_nfe = branch_work
+            .saturating_mul(sample_cfg.num_steps)
+            .saturating_mul(solver_evals_per_step(sample_cfg.solver));
+        bail_if!(
+            total_nfe > MAX_WORLD_PLAN_NFE_WORK,
+            format!(
                 "plan: combined ODE work ({total_nfe} evaluations) exceeds browser cap ({MAX_WORLD_PLAN_NFE_WORK}); reduce horizon, branches, iterations, actionRepeat, or denoiseSteps"
-            ));
-        }
+            )
+        );
         Ok((cfg, sample_cfg))
     }
 }

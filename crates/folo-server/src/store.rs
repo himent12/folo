@@ -114,24 +114,16 @@ impl Default for MetricsQuery {
 }
 
 impl MetricsQuery {
-    /// Full history thinned to every `every`-th step.
-    pub fn every(every: u64) -> MetricsQuery {
-        MetricsQuery { every, ..MetricsQuery::default() }
-    }
-
-    /// Filters and thins `m` according to this query.
-    pub fn select(&self, mut m: RunMetrics) -> RunMetrics {
-        if let Some(after) = self.after_step {
-            m.steps.retain(|s| s.step > after);
+    crate::util::delegate_methods! {
+        /// Full history thinned to every `every`-th step.
+        pub fn every(every: u64) -> MetricsQuery { MetricsQuery { every, ..MetricsQuery::default() } }
+        /// Filters and thins `m` according to this query.
+        pub fn select(&self, mut m: RunMetrics) -> RunMetrics {
+            if let Some(after) = self.after_step { m.steps.retain(|s| s.step > after); }
+            if let Some(after) = self.after_epoch { m.epochs.retain(|e| e.epoch > after); }
+            if self.every > 1 { let latest = m.steps.last().map(|s| s.step); m.steps.retain(|s| s.step % self.every == 0 || Some(s.step) == latest); }
+            m
         }
-        if let Some(after) = self.after_epoch {
-            m.epochs.retain(|e| e.epoch > after);
-        }
-        if self.every > 1 {
-            let latest = m.steps.last().map(|s| s.step);
-            m.steps.retain(|s| s.step % self.every == 0 || Some(s.step) == latest);
-        }
-        m
     }
 }
 
@@ -145,19 +137,11 @@ pub struct LogsQuery {
 }
 
 impl LogsQuery {
-    /// The last `limit` lines.
-    pub fn last(limit: usize) -> LogsQuery {
-        LogsQuery { limit, after: None }
-    }
-
-    /// Selects the requested slice of `lines` along with total length.
-    pub fn select(&self, lines: Vec<LogLine>) -> RunLogs {
-        let total = lines.len() as u64;
-        let skip = match self.after {
-            Some(after) => usize::try_from(after).unwrap_or(usize::MAX),
-            None => lines.len().saturating_sub(self.limit),
-        };
-        RunLogs { lines: lines.into_iter().skip(skip).take(self.limit).collect(), total }
+    crate::util::delegate_methods! {
+        /// The last `limit` lines.
+        pub fn last(limit: usize) -> LogsQuery { LogsQuery { limit, after: None } }
+        /// Selects the requested slice of `lines` along with total length.
+        pub fn select(&self, lines: Vec<LogLine>) -> RunLogs { let total = lines.len() as u64; let skip = match self.after { Some(after) => usize::try_from(after).unwrap_or(usize::MAX), None => lines.len().saturating_sub(self.limit) }; RunLogs { lines: lines.into_iter().skip(skip).take(self.limit).collect(), total } }
     }
 }
 
@@ -231,39 +215,21 @@ impl Weights {
     }
 }
 
-/// Rejects ONNX switches on a non-ONNX export.
-pub fn check_export(spec: &ExportSpec) -> Result<()> {
-    if spec.format != folo_api::ExportFormat::Onnx && spec.onnx.any() {
-        return Err(Error::invalid_body("decode, dynamic and half only apply to format onnx")
-            .hint("folo-f16 is already the half-precision .folo export; leave the switches out"));
-    }
-    Ok(())
-}
-
 /// Maximum run name length in characters.
 pub const MAX_RUN_NAME_CHARS: usize = 64;
 
-/// Rejects run names exceeding [`MAX_RUN_NAME_CHARS`].
-pub fn check_run_name(name: &str) -> Result<()> {
-    if name.chars().count() > MAX_RUN_NAME_CHARS {
-        return Err(Error::invalid_config(format!("name: must be at most {MAX_RUN_NAME_CHARS} characters"))
-            .hint("pick a shorter run name, or leave it empty for <dataset name>-<size>"));
-    }
-    Ok(())
-}
-
-/// Default run name `<dataset>-<size>`, shortened to fit [`MAX_RUN_NAME_CHARS`].
-pub fn default_run_name(dataset: &str, arch: folo_api::Arch) -> String {
-    default_run_name_for_arch(dataset, arch.as_str())
-}
-
-/// Maps an IO error on model `id`'s weights file to `model_not_found` or `internal`.
-pub fn weights_io(e: std::io::Error, path: &Path, id: &str) -> Error {
-    if e.kind() == std::io::ErrorKind::NotFound {
-        Error::not_found("model", id)
-    } else {
-        Error::internal(format!("{}: {e}", path.display()))
-    }
+crate::util::delegate_methods! {
+    /// Rejects ONNX switches on a non-ONNX export.
+    pub fn check_export(spec: &ExportSpec) -> Result<()> { bail_if!(spec.format != folo_api::ExportFormat::Onnx && spec.onnx.any(), Error::invalid_body("decode, dynamic and half only apply to format onnx").hint("folo-f16 is already the half-precision .folo export; leave the switches out")); Ok(()) }
+    /// Rejects run names exceeding [`MAX_RUN_NAME_CHARS`].
+    pub fn check_run_name(name: &str) -> Result<()> { bail_if!(name.chars().count() > MAX_RUN_NAME_CHARS, Error::invalid_config(format!("name: must be at most {MAX_RUN_NAME_CHARS} characters")).hint("pick a shorter run name, or leave it empty for <dataset name>-<size>")); Ok(()) }
+    /// Default run name `<dataset>-<size>`, shortened to fit [`MAX_RUN_NAME_CHARS`].
+    pub fn default_run_name(dataset: &str, arch: folo_api::Arch) -> String { default_run_name_for_arch(dataset, arch.as_str()) }
+    /// Maps an IO error on model `id`'s weights file to `model_not_found` or `internal`.
+    pub fn weights_io(e: std::io::Error, path: &Path, id: &str) -> Error { if e.kind() == std::io::ErrorKind::NotFound { Error::not_found("model", id) } else { Error::internal(format!("{}: {e}", path.display())) } }
+    fn not_uploads() -> Error { Error::not_implemented("uploading").hint("uploads need a real server (`folo serve` without --mock)") }
+    fn not_cloud() -> Error { Error::not_implemented("cloud compute").hint("cloud compute needs a server with the `cloud` feature (GET /api/system lists its features)") }
+    fn apply_arch_override(config: &mut TrainConfig, options: &mut RunOptions) -> Result<()> { if let Some(parsed) = check_arch_override(options.arch.as_deref())? { config.arch = parsed; if !options.arch.as_deref().is_some_and(|a| a.starts_with("folo2-")) { options.arch = None; } } Ok(()) }
 }
 
 /// Sanitizes `model_name` into a portable download file name for `format`.
@@ -372,25 +338,6 @@ impl QueueMove {
             QueueMove::To(p) => (p.max(1) as usize - 1).min(last),
         }
     }
-}
-
-fn not_uploads() -> Error {
-    Error::not_implemented("uploading").hint("uploads need a real server (`folo serve` without --mock)")
-}
-
-fn not_cloud() -> Error {
-    Error::not_implemented("cloud compute")
-        .hint("cloud compute needs a server with the `cloud` feature (GET /api/system lists its features)")
-}
-
-fn apply_arch_override(config: &mut TrainConfig, options: &mut RunOptions) -> Result<()> {
-    if let Some(parsed) = check_arch_override(options.arch.as_deref())? {
-        config.arch = parsed;
-        if !options.arch.as_deref().is_some_and(|a| a.starts_with("folo2-")) {
-            options.arch = None;
-        }
-    }
-    Ok(())
 }
 
 /// A live subscription to a run's events.
@@ -508,32 +455,11 @@ pub trait Store: Send + Sync + 'static {
         /// Runs a short training/inference benchmark probe (`POST /api/system/benchmark`).
         fn benchmark(&self, _req: BenchmarkRequest) -> Result<BenchmarkReport> => Err(Error::not_implemented("benchmark probes"));
     }
-    /// Like [`Store::estimate_run`], with optional GPU auto-batch sizing.
-    fn estimate_run_with_auto_batch(
-        &self,
-        config: TrainConfig,
-        auto_batch: AutoBatchOptions,
-    ) -> Result<RunEstimate> {
-        check_auto_batch_options(&auto_batch)?;
-        if auto_batch.enabled && config.compute.is_some() {
-            return Err(Error::invalid_config(
-                "auto_batch is not supported for cloud runs yet (pass an explicit integer `batch` for cloud compute)",
-            ));
-        }
-        self.estimate_run(config)
-    }
-    /// Like [`Store::estimate_run_with_auto_batch`], with optional `folo2-*` arch override.
-    fn estimate_run_with_options(
-        &self,
-        mut config: TrainConfig,
-        mut options: RunOptions,
-    ) -> Result<RunEstimate> {
-        check_auto_batch_options(&options.auto_batch)?;
-        apply_arch_override(&mut config, &mut options)?;
-        if options.arch.is_none() {
-            return self.estimate_run_with_auto_batch(config, options.auto_batch);
-        }
-        Err(Error::not_implemented("folo2 architectures"))
+    crate::util::delegate_methods! {
+        /// Like [`Store::estimate_run`], with optional GPU auto-batch sizing.
+        fn estimate_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<RunEstimate> { check_auto_batch_options(&auto_batch)?; bail_if!(auto_batch.enabled && config.compute.is_some(), Error::invalid_config("auto_batch is not supported for cloud runs yet (pass an explicit integer `batch` for cloud compute)")); self.estimate_run(config) }
+        /// Like [`Store::estimate_run_with_auto_batch`], with optional `folo2-*` arch override.
+        fn estimate_run_with_options(&self, mut config: TrainConfig, mut options: RunOptions) -> Result<RunEstimate> { check_auto_batch_options(&options.auto_batch)?; apply_arch_override(&mut config, &mut options)?; if options.arch.is_none() { return self.estimate_run_with_auto_batch(config, options.auto_batch); } Err(Error::not_implemented("folo2 architectures")) }
     }
 
     /// All datasets (without stats), oldest first.
@@ -613,109 +539,28 @@ pub trait Store: Send + Sync + 'static {
         /// Evaluates a model returning report, optional diagnostics, and calibrated F1 thresholds.
         fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> => { let (report, diagnostics) = self.val_with_diagnostics(req, diag)?; Ok(ValExtended { report, diagnostics, thresholds: None }) };
     }
-    /// Starts a run with optional GPU auto-batch sizing.
-    fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> {
-        check_auto_batch_options(&auto_batch)?;
-        if !auto_batch.enabled {
-            return self.create_run(config);
-        }
-        Err(Error::not_implemented("auto-batch training"))
-    }
-    /// Starts a run with optional auto-batch, `folo2-*` arch override, and cloud preemption retries.
-    fn create_run_with_options(&self, mut config: TrainConfig, mut options: RunOptions) -> Result<Run> {
-        check_auto_batch_options(&options.auto_batch)?;
-        check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
-        apply_arch_override(&mut config, &mut options)?;
-        if options.arch.is_none() && options.max_preempt_retries.is_none() {
-            return self.create_run_with_auto_batch(config, options.auto_batch);
-        }
-        bail_if!(options.arch.is_some(), Error::not_implemented("folo2 architectures"));
-        Err(Error::not_implemented("per-run cloud preemption retries"))
-    }
-    /// Like [`Store::continue_run`], forwarding per-run [`RunOptions`].
-    fn continue_run_with_options(
-        &self,
-        checkpoint: &str,
-        config: TrainConfig,
-        options: RunOptions,
-    ) -> Result<Run> {
-        check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
-        if options.max_preempt_retries.is_some() {
-            return Err(Error::not_implemented("per-run cloud preemption retries"));
-        }
-        self.continue_run(checkpoint, config)
-    }
-
     /// Runs inference on one image.
     fn predict(&self, input: PredictInput) -> Result<PredictResponse>;
-    /// Runs inference with optional post-processing overrides.
-    fn predict_with_postproc(
-        &self,
-        input: PredictInput,
-        postproc: PredictPostproc,
-    ) -> Result<PredictResponse> {
-        check_predict_postproc(&postproc)?;
-        if postproc.is_default() {
-            return self.predict(input);
-        }
-        Err(Error::not_implemented("prediction post-processing overrides"))
-    }
-    /// Runs inference with optional preset and explicit post-processing overrides (`POST /api/predict`).
-    fn predict_with_spec(&self, mut input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
-        check_inference_spec(&spec, &input.options)?;
-        if spec.preset.is_none() && spec.rect.is_none() && spec.refine_edges.is_none() {
-            input.conf = spec.conf.unwrap_or(input.conf);
-            input.iou = spec.iou.unwrap_or(input.iou);
-            input.max_det = spec.max_det.unwrap_or(input.max_det);
-            return self.predict_with_postproc(input, spec.to_legacy_postproc());
-        }
-        Err(Error::not_implemented("inference presets"))
-    }
-    /// Profiles `fast`, `balanced`, and `accurate` presets on model `id` (`POST /api/models/{id}/profile`).
-    fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport> {
-        check_profile_request(&req)?;
-        self.get_model(id)?;
-        Err(Error::not_implemented("inference preset profiling"))
-    }
-    /// Exports a model with optional independent ONNX dynamic axes.
-    fn export_model_with_axes(
-        &self,
-        id: &str,
-        mut spec: ExportSpec,
-        axes: DynamicAxes,
-    ) -> Result<ExportResult> {
-        check_export_axes(&spec, axes)?;
-        if axes.batch == axes.hw {
-            spec.onnx.dynamic = axes.batch;
-            return self.export_model(id, spec);
-        }
-        Err(Error::not_implemented("split ONNX dynamic axes"))
-    }
 
-    /// Evaluates a model with optional per-image error diagnostics.
-    fn val_with_diagnostics(
-        &self,
-        req: ValRequest,
-        diag: Option<ValDiagConfig>,
-    ) -> Result<(ValReport, Option<ValDiagnostics>)> {
-        let Some(cfg) = diag else { return self.val(req).map(|r| (r, None)) };
-        check_val_diag_config(&cfg)?;
-        Err(Error::not_implemented("validation diagnostics"))
-    }
-    /// Evaluates a model with preset/override resolution, optional diagnostics, and calibrated thresholds.
-    fn val_with_spec(
-        &self,
-        mut req: ValRequest,
-        diag: Option<ValDiagConfig>,
-        spec: InferenceSpec,
-    ) -> Result<ValExtended> {
-        check_val_inference_spec(&spec)?;
-        if !spec.needs_val_preset_feature() {
-            req.conf = spec.conf.unwrap_or(req.conf);
-            req.iou = spec.iou.unwrap_or(req.iou);
-            return self.val_extended(req, diag);
-        }
-        Err(Error::not_implemented("inference presets"))
+    crate::util::delegate_methods! {
+        /// Starts a run with optional GPU auto-batch sizing.
+        fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> { check_auto_batch_options(&auto_batch)?; if !auto_batch.enabled { return self.create_run(config); } Err(Error::not_implemented("auto-batch training")) }
+        /// Starts a run with optional auto-batch, `folo2-*` arch override, and cloud preemption retries.
+        fn create_run_with_options(&self, mut config: TrainConfig, mut options: RunOptions) -> Result<Run> { check_auto_batch_options(&options.auto_batch)?; check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?; apply_arch_override(&mut config, &mut options)?; if options.arch.is_none() && options.max_preempt_retries.is_none() { return self.create_run_with_auto_batch(config, options.auto_batch); } bail_if!(options.arch.is_some(), Error::not_implemented("folo2 architectures")); Err(Error::not_implemented("per-run cloud preemption retries")) }
+        /// Like [`Store::continue_run`], forwarding per-run [`RunOptions`].
+        fn continue_run_with_options(&self, checkpoint: &str, config: TrainConfig, options: RunOptions) -> Result<Run> { check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?; bail_if!(options.max_preempt_retries.is_some(), Error::not_implemented("per-run cloud preemption retries")); self.continue_run(checkpoint, config) }
+        /// Runs inference with optional post-processing overrides.
+        fn predict_with_postproc(&self, input: PredictInput, postproc: PredictPostproc) -> Result<PredictResponse> { check_predict_postproc(&postproc)?; if postproc.is_default() { return self.predict(input); } Err(Error::not_implemented("prediction post-processing overrides")) }
+        /// Runs inference with optional preset and explicit post-processing overrides (`POST /api/predict`).
+        fn predict_with_spec(&self, mut input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> { check_inference_spec(&spec, &input.options)?; if spec.preset.is_none() && spec.rect.is_none() && spec.refine_edges.is_none() { input.conf = spec.conf.unwrap_or(input.conf); input.iou = spec.iou.unwrap_or(input.iou); input.max_det = spec.max_det.unwrap_or(input.max_det); return self.predict_with_postproc(input, spec.to_legacy_postproc()); } Err(Error::not_implemented("inference presets")) }
+        /// Profiles `fast`, `balanced`, and `accurate` presets on model `id` (`POST /api/models/{id}/profile`).
+        fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport> { check_profile_request(&req)?; self.get_model(id)?; Err(Error::not_implemented("inference preset profiling")) }
+        /// Exports a model with optional independent ONNX dynamic axes.
+        fn export_model_with_axes(&self, id: &str, mut spec: ExportSpec, axes: DynamicAxes) -> Result<ExportResult> { check_export_axes(&spec, axes)?; if axes.batch == axes.hw { spec.onnx.dynamic = axes.batch; return self.export_model(id, spec); } Err(Error::not_implemented("split ONNX dynamic axes")) }
+        /// Evaluates a model with optional per-image error diagnostics.
+        fn val_with_diagnostics(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<(ValReport, Option<ValDiagnostics>)> { let Some(cfg) = diag else { return self.val(req).map(|r| (r, None)) }; check_val_diag_config(&cfg)?; Err(Error::not_implemented("validation diagnostics")) }
+        /// Evaluates a model with preset/override resolution, optional diagnostics, and calibrated thresholds.
+        fn val_with_spec(&self, mut req: ValRequest, diag: Option<ValDiagConfig>, spec: InferenceSpec) -> Result<ValExtended> { check_val_inference_spec(&spec)?; if !spec.needs_val_preset_feature() { req.conf = spec.conf.unwrap_or(req.conf); req.iou = spec.iou.unwrap_or(req.iou); return self.val_extended(req, diag); } Err(Error::not_implemented("inference presets")) }
     }
 
     crate::util::delegate_methods! {

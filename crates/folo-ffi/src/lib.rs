@@ -74,122 +74,16 @@ static VERSION_CSTR: &CStr =
         Err(_) => c"0.0.0",
     };
 
-fn check_slice_bounds<I>(
-    ptr: *const I,
-    count: usize,
-    ptr_name: &str,
-    count_label: &str,
-    min_elem: usize,
-) -> FfiResult<()> {
-    if count == 0 {
-        return Ok(());
-    }
-    crate::error::ensure_ffi! {
-        !ptr.is_null() => FfiError::null_ptr(ptr_name);
-        count.checked_mul(size_of::<I>().max(min_elem)).is_some_and(|b| b <= isize::MAX as usize) =>
-            FfiError::invalid_config(format!("{count_label} {count} exceeds platform limit"));
-    }
-    Ok(())
-}
-
-unsafe fn read_slice_checked<'a, I>(
-    ptr: *const I,
-    count: usize,
-    ptr_name: &str,
-    count_label: &str,
-    min_elem: usize,
-) -> FfiResult<&'a [I]> {
-    check_slice_bounds(ptr, count, ptr_name, count_label, min_elem)?;
-    if count == 0 {
-        return Ok(&[]);
-    }
-    // SAFETY: Non-null and byte count fits in `isize::MAX`; caller guarantees aligned readable slice.
-    Ok(unsafe { std::slice::from_raw_parts(ptr, count) })
-}
-
-unsafe fn read_batch_and_reserve<'a, I, E>(
-    ptr: *const I,
-    count: usize,
-    ptr_name: &str,
-) -> FfiResult<(&'a [I], Vec<E>)> {
-    check_slice_bounds(ptr, count, ptr_name, "batch count", size_of::<E>())?;
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(count).map_err(|_| {
-        FfiError::invalid_config(format!("batch count {count} cannot be allocated on this machine"))
-    })?;
-    // SAFETY: Bounds validated and `count` reserved; `count == 0` returns an empty slice.
-    let slice = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, count) } };
-    Ok((slice, vec))
-}
-
-unsafe fn predict_context(
-    detector: *const FoloDetector,
-    options_json: *const c_char,
-) -> FfiResult<(Arc<DetectorHandle>, PredictOptions)> {
-    let handle = DETECTORS.lookup(detector)?;
-    // SAFETY: Caller guarantees readable NUL-terminated string when non-null.
-    let opts = PredictOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
-    Ok((handle, opts))
-}
-
-unsafe fn load_task<M: TaskNet, C>(
-    table: &HandleTable<TaskHandle<M>, C>,
-    model_path: *const c_char,
-    options_json: *const c_char,
-) -> FfiResult<*mut C> {
-    // SAFETY: Caller guarantees readable NUL-terminated strings when non-null.
-    let path = unsafe { read_cstr(model_path, "model_path")? };
-    let opts = LoadOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
-    task::load(table, Path::new(path), &opts)
-}
-
-unsafe fn predict_task<H, O, R>(
-    handle: &H,
-    source: FfiResult<Source<'_>>,
-    options_json: *const c_char,
-    parse: impl FnOnce(Option<&str>) -> FfiResult<O>,
-    predict: impl FnOnce(&H, Source<'_>, &O) -> FfiResult<*mut R>,
-) -> FfiResult<*mut R> {
-    let source = source?;
-    // SAFETY: Caller guarantees readable NUL-terminated string when non-null.
-    let opts = parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
-    predict(handle, source, &opts)
-}
-
-/// # Safety
-/// As [`borrow_frame`], for a non-null `image`.
-unsafe fn pixels<'a>(image: *const FoloImageView) -> FfiResult<Source<'a>> {
-    if image.is_null() {
-        return Err(FfiError::null_ptr("image"));
-    }
-    // SAFETY: Not null, and the caller guarantees the rest.
-    Ok(Source::Pixels(unsafe { borrow_frame(&*image)? }))
-}
-
-/// # Safety
-/// `path` must be NULL or a NUL-terminated string that is readable during `'a`.
-unsafe fn image_file<'a>(path: *const c_char) -> FfiResult<Source<'a>> {
-    // SAFETY: Forwarded from the caller.
-    Ok(Source::File(Path::new(unsafe { read_cstr(path, "image_path")? })))
-}
-
-unsafe fn profile_with(
-    detector: *const FoloDetector,
-    image_path: *const c_char,
-    options_json: *const c_char,
-    fallback: impl FnOnce() -> FfiResult<Option<folo_data::Image>>,
-) -> FfiResult<*mut c_char> {
-    let handle = DETECTORS.lookup(detector)?;
-    // Validate the optional path before options, but defer disk I/O until after validation.
-    // SAFETY: The caller guarantees readable, NUL-terminated strings when non-null.
-    let path = unsafe { read_opt_cstr(image_path, "image_path")? };
-    let opts = ProfileOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
-    validate_profile_options(&handle, &opts)?;
-    let probe = match path {
-        Some(p) => Some(folo_data::read_image(Path::new(p)).map_err(FfiError::from_data)?),
-        None => fallback()?,
-    };
-    alloc_owned_cstring(profile_detector_handle(&handle, probe.as_ref(), &opts)?)
+crate::error::delegate_methods! {
+    fn check_slice_bounds<I>(ptr: *const I, count: usize, ptr_name: &str, count_label: &str, min_elem: usize) -> FfiResult<()> { if count == 0 { return Ok(()); } crate::error::ensure_ffi! { !ptr.is_null() => FfiError::null_ptr(ptr_name); count.checked_mul(size_of::<I>().max(min_elem)).is_some_and(|b| b <= isize::MAX as usize) => FfiError::invalid_config(format!("{count_label} {count} exceeds platform limit")); } Ok(()) }
+    unsafe fn read_slice_checked<'a, I>(ptr: *const I, count: usize, ptr_name: &str, count_label: &str, min_elem: usize) -> FfiResult<&'a [I]> { check_slice_bounds(ptr, count, ptr_name, count_label, min_elem)?; if count == 0 { return Ok(&[]); } Ok(unsafe { std::slice::from_raw_parts(ptr, count) }) }
+    unsafe fn read_batch_and_reserve<'a, I, E>(ptr: *const I, count: usize, ptr_name: &str) -> FfiResult<(&'a [I], Vec<E>)> { check_slice_bounds(ptr, count, ptr_name, "batch count", size_of::<E>())?; let mut vec = Vec::new(); vec.try_reserve_exact(count).map_err(|_| FfiError::invalid_config(format!("batch count {count} cannot be allocated on this machine")))?; let slice = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, count) } }; Ok((slice, vec)) }
+    unsafe fn predict_context(detector: *const FoloDetector, options_json: *const c_char) -> FfiResult<(Arc<DetectorHandle>, PredictOptions)> { Ok((DETECTORS.lookup(detector)?, PredictOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?)) }
+    unsafe fn load_task<M: TaskNet, C>(table: &HandleTable<TaskHandle<M>, C>, model_path: *const c_char, options_json: *const c_char) -> FfiResult<*mut C> { let path = unsafe { read_cstr(model_path, "model_path")? }; let opts = LoadOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?; task::load(table, Path::new(path), &opts) }
+    unsafe fn predict_task<H, O, R>(handle: &H, source: FfiResult<Source<'_>>, options_json: *const c_char, parse: impl FnOnce(Option<&str>) -> FfiResult<O>, predict: impl FnOnce(&H, Source<'_>, &O) -> FfiResult<*mut R>) -> FfiResult<*mut R> { let source = source?; let opts = parse(unsafe { read_opt_cstr(options_json, "options_json")? })?; predict(handle, source, &opts) }
+    unsafe fn pixels<'a>(image: *const FoloImageView) -> FfiResult<Source<'a>> { if image.is_null() { return Err(FfiError::null_ptr("image")); } Ok(Source::Pixels(unsafe { borrow_frame(&*image)? })) }
+    unsafe fn image_file<'a>(path: *const c_char) -> FfiResult<Source<'a>> { Ok(Source::File(Path::new(unsafe { read_cstr(path, "image_path")? }))) }
+    unsafe fn profile_with(detector: *const FoloDetector, image_path: *const c_char, options_json: *const c_char, fallback: impl FnOnce() -> FfiResult<Option<folo_data::Image>>) -> FfiResult<*mut c_char> { let handle = DETECTORS.lookup(detector)?; let path = unsafe { read_opt_cstr(image_path, "image_path")? }; let opts = ProfileOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?; validate_profile_options(&handle, &opts)?; let probe = match path { Some(p) => Some(folo_data::read_image(Path::new(p)).map_err(FfiError::from_data)?), None => fallback()? }; alloc_owned_cstring(profile_detector_handle(&handle, probe.as_ref(), &opts)?) }
 }
 
 macro_rules! ffi_free {

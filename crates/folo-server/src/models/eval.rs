@@ -331,7 +331,7 @@ impl HashedDataset {
 }
 
 impl folo_data::Dataset for HashedDataset {
-    crate::util::delegate_methods! {
+    delegate_methods! {
         fn len(&self) -> usize => self.inner.len();
         fn boxes(&self, index: usize) -> &[folo_data::BBox] => self.inner.boxes(index);
         fn class_names(&self) -> &[String] => self.inner.class_names();

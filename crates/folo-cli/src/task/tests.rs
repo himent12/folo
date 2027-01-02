@@ -31,24 +31,13 @@ pub(super) const TURNED: [&str; 2] = ["bar", "arrow"];
 
 pub(super) use crate::test_util::strs as names;
 
-/// All weights of a model.
-pub(super) fn weights(model: &dyn Module) -> Vec<Vec<f32>> {
-    model.named_tensors().iter().map(|t| t.tensor.to_vec().unwrap()).collect()
-}
-
-/// Parses `(loaded, total)` tensor counts from the first transfer log line.
-pub(super) fn transfer_counts(log: &super::run::LogLines) -> (usize, usize) {
-    let line = log.first().map_or("", |(_, line)| line.as_str());
-    let mut nums = line.split(' ').filter_map(|word| word.parse().ok());
-    (nums.next().unwrap_or(0), nums.next().unwrap_or(0))
-}
-
-/// Checks that `--seed N` and `--set seed=N` initialize identical fresh weights distinct from the default.
-pub(super) fn assert_seed_matches_set<M: Module>(tag: &str, start: impl Fn(&Files, &str) -> M) {
-    let f = Files::new(tag);
-    let [flag, set, other] = ["--seed 3", "--set seed=3", ""].map(|flags| weights(&start(&f, flags)));
-    assert!(flag == set, "--set seed is --seed");
-    assert!(flag != other);
+delegate_methods! {
+    /// All weights of a model.
+    pub(super) fn weights(model: &dyn Module) -> Vec<Vec<f32>> { model.named_tensors().iter().map(|t| t.tensor.to_vec().unwrap()).collect() }
+    /// Parses `(loaded, total)` tensor counts from the first transfer log line.
+    pub(super) fn transfer_counts(log: &super::run::LogLines) -> (usize, usize) { let mut nums = log.first().map_or("", |(_, line)| line.as_str()).split(' ').filter_map(|word| word.parse().ok()); (nums.next().unwrap_or(0), nums.next().unwrap_or(0)) }
+    /// Checks that `--seed N` and `--set seed=N` initialize identical fresh weights distinct from the default.
+    pub(super) fn assert_seed_matches_set<M: Module>(tag: &str, start: impl Fn(&Files, &str) -> M) { let f = Files::new(tag); let [flag, set, other] = ["--seed 3", "--set seed=3", ""].map(|flags| weights(&start(&f, flags))); assert!(flag == set, "--set seed is --seed"); assert!(flag != other); }
 }
 
 /// The command line of the program, built once for all commands of a test.
@@ -62,135 +51,42 @@ static PROGRAM: LazyLock<clap::Command> = LazyLock::new(|| {
 pub(super) struct Files(TestDir);
 
 impl Files {
-    pub(super) fn new(tag: &str) -> Self {
-        Files(TestDir::new(tag))
-    }
-
-    pub(super) fn at(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    /// `@shapes`, an image folder with an image of each class to train on and one to validate on.
-    fn shapes(self, name: &str, classes: &[&str]) -> Self {
-        let cfg = SyntheticClassifyConfig {
-            train_per_class: 1,
-            val_per_class: 1,
-            classes: names(classes),
-            imgsz: 32,
-            seed: 5,
-            ..Default::default()
-        };
-        write_synthetic_image_folder(&cfg, &self.at(name), ImageFormat::Png).unwrap();
-        self
-    }
-
-    /// `@turned`, two training images with rotated boxes.
-    fn turned(self) -> Self {
-        let classes = names(&TURNED);
-        let cfg = SyntheticObbConfig {
-            images: 2,
-            classes,
-            imgsz: 32,
-            seed: 5,
-            val_fraction: 0.0,
-            ..Default::default()
-        };
-        write_synthetic_obb(&cfg, &self.at("turned"), ImageFormat::Png).unwrap();
-        self
-    }
-
-    /// `@detector.folo`.
-    pub(super) fn detector(self) -> Self {
-        let mut model = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(1)).unwrap();
-        model.set_classes(names(&["cat", "dog"])).unwrap();
-        model.save(self.at("detector.folo")).unwrap();
-        self
-    }
-
-    /// `@v2.folo`, a detector of the second generation.
-    pub(super) fn v2(self) -> Self {
-        let mut model = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(1)).unwrap();
-        model.set_classes(names(&["cat", "dog"])).unwrap();
-        model.save(self.at("v2.folo")).unwrap();
-        self
-    }
-
-    /// `@classify.folo`, a classifier with a small head.
-    pub(super) fn classifier(self) -> Self {
-        let head = ClassifyHeadConfig { embed: 32, dropout: 0.25 };
-        let config = ModelConfig::new("n", SHAPES.len()).unwrap();
-        let mut model = FoloClassifier::with_rng(&config, head, &mut Rng::seed(1)).unwrap();
-        model.set_classes(names(&SHAPES)).unwrap();
-        model.set_imgsz(32);
-        model.eval();
-        model.save(self.at("classify.folo")).unwrap();
-        self
-    }
-
-    /// `@obb.folo`, an oriented-box model with this head.
-    pub(super) fn obb(self, head: &str) -> Self {
-        let config = ModelConfig { head: head.into(), ..ModelConfig::new("n", TURNED.len()).unwrap() };
-        let mut model = FoloObbModel::with_rng(&config, &mut Rng::seed(1)).unwrap();
-        model.set_classes(names(&TURNED)).unwrap();
-        model.set_imgsz(32);
-        model.eval();
-        model.save(self.at("obb.folo")).unwrap();
-        self
-    }
-
-    /// `@depth.folo` and `@semseg.folo`, models that give every pixel a value.
-    fn maps(self) -> Self {
-        let config = ModelConfig::new("n", 2).unwrap();
-        FoloSemSegModel::new(&config, &mut Rng::seed(1)).unwrap().save(self.at("semseg.folo")).unwrap();
-        self.depth_model(20.0)
-    }
-
-    /// `@depth.folo`, a model that predicts depths up to `max_depth`.
-    fn depth_model(self, max_depth: f32) -> Self {
-        Self::new_depth(max_depth).save(self.at("depth.folo")).unwrap();
-        self
-    }
-
-    fn new_depth(max_depth: f32) -> FoloDepthModel {
-        let range = DepthRange { min_depth: 0.5, max_depth };
-        let mut model =
-            FoloDepthModel::new(&ModelConfig::new("n", 2).unwrap(), range, &mut Rng::seed(1)).unwrap();
-        model.set_imgsz(32);
-        model
-    }
-
-    /// `@depth.folo`, a depth model with a weight that is no number.
-    pub(super) fn damaged(self) -> Self {
-        let model = Self::new_depth(20.0);
-        let params = model.named_parameters();
-        let (_, bias) = params.iter().find(|(name, _)| name == "depth.out.bias").unwrap();
-        let _guard = folo_core::no_grad();
-        bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap();
-        model.save(self.at("depth.folo")).unwrap();
-        self
-    }
-
-    /// `@rooms`, an image with its depth map to validate on.
-    pub(super) fn rooms(self) -> Self {
-        let cfg = SyntheticDepthConfig {
-            images: 1,
-            width: 32,
-            height: 32,
-            val_fraction: 1.0,
-            ..Default::default()
-        };
-        write_depth(&cfg, &self.at("rooms"), ImageFormat::Png).unwrap();
-        self
-    }
-
-    /// `@<task>.folo`, a file of this task with one tensor.
-    fn of_task(self, task: &str) -> Self {
-        let config = json!({ "family": format!("folo-{task}"), "spec": 1 });
-        let kind = TaskKind::parse(task).unwrap();
-        let meta = CustomMetadata::new(kind, FileKind::Weights, task, config).unwrap();
-        let tensors = [("backbone.weight".into(), Tensor::zeros([2, 3]))];
-        safetensors::write_file(&self.at(&format!("{task}.folo")), Some(&meta.to_map()), &tensors).unwrap();
-        self
+    delegate_methods! {
+        /// Creates a temporary fixture folder.
+        pub(super) fn new(tag: &str) -> Self { Files(TestDir::new(tag)) }
+        /// Returns a child path inside the fixture folder.
+        pub(super) fn at(&self, name: &str) -> PathBuf { self.0.join(name) }
+        /// `@shapes`, an image folder with an image of each class to train on and one to validate on.
+        fn shapes(self, name: &str, classes: &[&str]) -> Self { write_synthetic_image_folder(&SyntheticClassifyConfig { train_per_class: 1, val_per_class: 1, classes: names(classes), imgsz: 32, seed: 5, ..Default::default() }, &self.at(name), ImageFormat::Png).unwrap(); self }
+        /// `@turned`, two training images with rotated boxes.
+        fn turned(self) -> Self { write_synthetic_obb(&SyntheticObbConfig { images: 2, classes: names(&TURNED), imgsz: 32, seed: 5, val_fraction: 0.0, ..Default::default() }, &self.at("turned"), ImageFormat::Png).unwrap(); self }
+        /// `@detector.folo`.
+        pub(super) fn detector(self) -> Self { let mut m = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(1)).unwrap(); m.set_classes(names(&["cat", "dog"])).unwrap(); m.save(self.at("detector.folo")).unwrap(); self }
+        /// `@v2.folo`, a detector of the second generation.
+        pub(super) fn v2(self) -> Self { let mut m = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(1)).unwrap(); m.set_classes(names(&["cat", "dog"])).unwrap(); m.save(self.at("v2.folo")).unwrap(); self }
+        /// `@classify.folo`, a classifier with a small head.
+        pub(super) fn classifier(self) -> Self { let mut m = FoloClassifier::with_rng(&ModelConfig::new("n", SHAPES.len()).unwrap(), ClassifyHeadConfig { embed: 32, dropout: 0.25 }, &mut Rng::seed(1)).unwrap(); m.set_classes(names(&SHAPES)).unwrap(); m.set_imgsz(32); m.eval(); m.save(self.at("classify.folo")).unwrap(); self }
+        /// `@obb.folo`, an oriented-box model with this head.
+        pub(super) fn obb(self, head: &str) -> Self { let config = ModelConfig { head: head.into(), ..ModelConfig::new("n", TURNED.len()).unwrap() }; let mut m = FoloObbModel::with_rng(&config, &mut Rng::seed(1)).unwrap(); m.set_classes(names(&TURNED)).unwrap(); m.set_imgsz(32); m.eval(); m.save(self.at("obb.folo")).unwrap(); self }
+        /// `@depth.folo` and `@semseg.folo`, models that give every pixel a value.
+        fn maps(self) -> Self { FoloSemSegModel::new(&ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(1)).unwrap().save(self.at("semseg.folo")).unwrap(); self.depth_model(20.0) }
+        /// `@depth.folo`, a model that predicts depths up to `max_depth`.
+        fn depth_model(self, max_depth: f32) -> Self { Self::new_depth(max_depth).save(self.at("depth.folo")).unwrap(); self }
+        fn new_depth(max_depth: f32) -> FoloDepthModel { let mut m = FoloDepthModel::new(&ModelConfig::new("n", 2).unwrap(), DepthRange { min_depth: 0.5, max_depth }, &mut Rng::seed(1)).unwrap(); m.set_imgsz(32); m }
+        /// `@depth.folo`, a depth model with a weight that is no number.
+        pub(super) fn damaged(self) -> Self { let model = Self::new_depth(20.0); let params = model.named_parameters(); let (_, bias) = params.iter().find(|(name, _)| name == "depth.out.bias").unwrap(); let _guard = folo_core::no_grad(); bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap(); model.save(self.at("depth.folo")).unwrap(); self }
+        /// `@rooms`, an image with its depth map to validate on.
+        pub(super) fn rooms(self) -> Self { write_depth(&SyntheticDepthConfig { images: 1, width: 32, height: 32, val_fraction: 1.0, ..Default::default() }, &self.at("rooms"), ImageFormat::Png).unwrap(); self }
+        /// `@<task>.folo`, a file of this task with one tensor.
+        fn of_task(self, task: &str) -> Self { let meta = CustomMetadata::new(TaskKind::parse(task).unwrap(), FileKind::Weights, task, json!({ "family": format!("folo-{task}"), "spec": 1 })).unwrap(); safetensors::write_file(&self.at(&format!("{task}.folo")), Some(&meta.to_map()), &[("backbone.weight".into(), Tensor::zeros([2, 3]))]).unwrap(); self }
+        /// The arguments of `folo train`.
+        pub(super) fn train_args(&self, flags: &str) -> TrainArgs { let Command::Train(args) = self.parse(&format!("train {flags}")).unwrap().command else { panic!() }; args }
+        fn run(&self, command: &str) -> Result<(), CliError> { crate::run(self.parse(command)?, Out { json: false }) }
+        /// Checks that a command fails with this exit code and error code, and says `needle` in its message or hint.
+        #[track_caller]
+        fn refuses(&self, exit: ExitCode, code: &str, needle: &str, command: &str) { let e = self.run(command).expect_err(command); assert_eq!((e.exit, e.code.as_str()), (exit, code), "{command}: {}", e.message); let text = format!("{} {}", e.message, e.hint.unwrap_or_default()); assert!(text.contains(needle), "{command}: {text}"); }
+        #[track_caller]
+        fn refuses_flags(&self, needle: &str, base: &str, flags: &[&str]) { for flag in flags { self.refuses(ExitCode::Usage, "usage", needle, &format!("{base} {flag}")); } }
     }
 
     /// Reads a command line as the program does, on the CPU unless it names a device.
@@ -210,32 +106,6 @@ impl Files {
             _ => {}
         }
         Ok(cli)
-    }
-
-    /// The arguments of `folo train`.
-    pub(super) fn train_args(&self, flags: &str) -> TrainArgs {
-        let Command::Train(args) = self.parse(&format!("train {flags}")).unwrap().command else { panic!() };
-        args
-    }
-
-    fn run(&self, command: &str) -> Result<(), CliError> {
-        crate::run(self.parse(command)?, Out { json: false })
-    }
-
-    /// Checks that a command fails with this exit code and error code, and says `needle` in its message or hint.
-    #[track_caller]
-    fn refuses(&self, exit: ExitCode, code: &str, needle: &str, command: &str) {
-        let e = self.run(command).expect_err(command);
-        assert_eq!((e.exit, e.code.as_str()), (exit, code), "{command}: {}", e.message);
-        let text = format!("{} {}", e.message, e.hint.unwrap_or_default());
-        assert!(text.contains(needle), "{command}: {text}");
-    }
-
-    #[track_caller]
-    fn refuses_flags(&self, needle: &str, base: &str, flags: &[&str]) {
-        for flag in flags {
-            self.refuses(ExitCode::Usage, "usage", needle, &format!("{base} {flag}"));
-        }
     }
 }
 

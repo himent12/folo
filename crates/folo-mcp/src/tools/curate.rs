@@ -22,37 +22,20 @@ use crate::types::*;
 const MAX_AUDIT_GROUPS: usize = 50;
 const DEFAULT_AUDIT_GROUPS: usize = 20;
 
-fn to_class_normalize(m: ClassNormalizeMode) -> ClassNormalize {
-    match m {
-        ClassNormalizeMode::Exact => ClassNormalize::Exact,
-        ClassNormalizeMode::CaseAndWhitespace => ClassNormalize::CaseAndWhitespace,
-    }
-}
-
-/// Map the API dataset format to the dataset reader format.
-pub(crate) fn to_data_format(f: DatasetFormat) -> Format {
-    match f {
-        DatasetFormat::Auto => Format::Auto,
-        DatasetFormat::Yolo => Format::Yolo,
-        DatasetFormat::Coco => Format::Coco,
-    }
-}
-
-pub(super) fn to_data_split(s: Split) -> folo_data::Split {
-    match s {
-        Split::Train => folo_data::Split::Train,
-        Split::Val => folo_data::Split::Val,
-        Split::Test => folo_data::Split::Test,
-    }
-}
-
-fn normalize_key(name: &str, mode: ClassNormalize) -> String {
-    match mode {
-        ClassNormalize::Exact => name.to_string(),
-        ClassNormalize::CaseAndWhitespace => {
-            name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
-        }
-    }
+delegate_methods! {
+    fn to_class_normalize(m: ClassNormalizeMode) -> ClassNormalize => match m { ClassNormalizeMode::Exact => ClassNormalize::Exact, ClassNormalizeMode::CaseAndWhitespace => ClassNormalize::CaseAndWhitespace };
+    /// Map the API dataset format to the dataset reader format.
+    pub(crate) fn to_data_format(f: DatasetFormat) -> Format => match f { DatasetFormat::Auto => Format::Auto, DatasetFormat::Yolo => Format::Yolo, DatasetFormat::Coco => Format::Coco };
+    pub(super) fn to_data_split(s: Split) -> folo_data::Split => match s { Split::Train => folo_data::Split::Train, Split::Val => folo_data::Split::Val, Split::Test => folo_data::Split::Test };
+    fn normalize_key(name: &str, mode: ClassNormalize) -> String => match mode { ClassNormalize::Exact => name.to_string(), ClassNormalize::CaseAndWhitespace => name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase() };
+    /// Rejects datasets with corrupt or dangling COCO split manifests or unreadable/dangling VOC ImageSets split files so curation never silently omits an entire split (mirroring `folo dataset convert/merge/filter`).
+    pub(super) fn check_unreadable_splits(ds: &LoadedDataset, input: &Path) -> Result<(), Error> => match first_unreadable_split(ds, input) { Some(msg) => Err(invalid_dataset(msg).hint("fix the corrupt annotation or split file and run `list_dataset_issues` to inspect all issues")), None => Ok(()) };
+    /// Opens a dataset with image verification and rejects corrupt/dangling COCO or VOC split files.
+    pub(super) fn open_checked(path: &Path, format: Format, map_err: fn(DataError) -> Error) -> Result<LoadedDataset, Error> => { let ds = open_with(path, &OpenOptions { format, verify_images: true }).map_err(map_err)?; check_unreadable_splits(&ds, path)?; Ok(ds) };
+    fn dataset_counts(ds: &LoadedDataset) -> (usize, usize) => folo_data::Split::ALL.into_iter().fold((0, 0), |(imgs, boxes), split| { let e = ds.split(split).entries(); (imgs + e.len(), boxes + e.iter().map(|x| x.boxes.len()).sum::<usize>()) });
+    fn remote_fs_err(msg: String) -> Error => not_supported(msg, "run `folo mcp` locally without --server, or run `folo dataset` on the server host");
+    /// Caps class-name list so curation summaries stay comfortably within [`MAX_RESULT_BYTES`].
+    fn dataset_summary_parts(d: &folo_api::Dataset) -> (String, usize, Vec<String>) => (short(&d.name, MAX_NAME_CHARS), d.classes.len(), summary_classes(&d.classes).into_iter().map(|c| short(&c, MAX_NAME_CHARS)).collect());
 }
 
 /// Validates `class_map` upfront under `normalize` before opening any input dataset.
@@ -138,28 +121,6 @@ pub fn first_unreadable_split(ds: &LoadedDataset, input: &Path) -> Option<String
     Some(format!("{rel}: {first_msg}{extra}"))
 }
 
-/// Rejects datasets with corrupt or dangling COCO split manifests or unreadable/dangling VOC ImageSets split
-/// files so curation never silently omits an entire split (mirroring `folo dataset convert/merge/filter`).
-pub(super) fn check_unreadable_splits(ds: &LoadedDataset, input: &Path) -> Result<(), Error> {
-    if let Some(msg) = first_unreadable_split(ds, input) {
-        return Err(invalid_dataset(msg).hint(
-            "fix the corrupt annotation or split file and run `list_dataset_issues` to inspect all issues",
-        ));
-    }
-    Ok(())
-}
-
-/// Opens a dataset with image verification and rejects corrupt/dangling COCO or VOC split files.
-pub(super) fn open_checked(
-    path: &Path,
-    format: Format,
-    map_err: fn(DataError) -> Error,
-) -> Result<LoadedDataset, Error> {
-    let ds = open_with(path, &OpenOptions { format, verify_images: true }).map_err(map_err)?;
-    check_unreadable_splits(&ds, path)?;
-    Ok(ds)
-}
-
 pub(super) fn slug(name: &str) -> String {
     let mut s = String::new();
     for c in name.chars() {
@@ -238,26 +199,6 @@ pub(super) fn data_error(e: DataError) -> Error {
         }
         _ => invalid_dataset(e.to_string()),
     }
-}
-
-fn dataset_counts(ds: &LoadedDataset) -> (usize, usize) {
-    folo_data::Split::ALL.into_iter().fold((0, 0), |(imgs, boxes), split| {
-        let e = ds.split(split).entries();
-        (imgs + e.len(), boxes + e.iter().map(|x| x.boxes.len()).sum::<usize>())
-    })
-}
-
-fn remote_fs_err(msg: String) -> Error {
-    not_supported(msg, "run `folo mcp` locally without --server, or run `folo dataset` on the server host")
-}
-
-/// Caps class-name list so curation summaries stay comfortably within [`MAX_RESULT_BYTES`].
-fn dataset_summary_parts(d: &folo_api::Dataset) -> (String, usize, Vec<String>) {
-    (
-        short(&d.name, MAX_NAME_CHARS),
-        d.classes.len(),
-        summary_classes(&d.classes).into_iter().map(|c| short(&c, MAX_NAME_CHARS)).collect(),
-    )
 }
 
 impl Inner {

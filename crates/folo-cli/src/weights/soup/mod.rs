@@ -41,8 +41,8 @@ pub(super) struct RecalInfo {
 }
 
 impl RecalInfo {
-    pub(super) fn from_report(r: BnRecalReport, imgsz: u32, device: Device) -> Self {
-        Self { layers: r.layers, batches: r.batches, images: r.images, imgsz, device: device.to_string() }
+    delegate_methods! {
+        pub(super) fn from_report(r: BnRecalReport, imgsz: u32, device: Device) -> Self { Self { layers: r.layers, batches: r.batches, images: r.images, imgsz, device: device.to_string() } }
     }
 }
 
@@ -53,55 +53,24 @@ pub(super) struct RecalProvenance {
     pub(super) seed: u64,
 }
 
-pub(super) fn soup_nn_err(e: folo_nn::Error) -> CliError {
-    match e {
-        folo_nn::Error::Io { path, source } => io_err(format!("{path}: {source}")),
-        other => rt_err("invalid_weights", other.to_string()),
-    }
-}
-
-/// Check the canvas size against the bounds for prediction or BatchNorm recalibration.
-pub(super) fn check_soup_imgsz(imgsz: u32, require_recal: bool, from: &str) -> Result<(), CliError> {
-    let (b, min) = if require_recal { (bounds::RECAL_IMGSZ, 64) } else { (bounds::INFER_IMGSZ, 32) };
-    if b.contains_u64(u64::from(imgsz)) {
-        Ok(())
-    } else {
-        Err(usage_err(format!(
-            "{from} {imgsz} must be a multiple of 32 in {min}..={}",
-            bounds::INFER_IMGSZ_MAX
-        )))
-    }
-}
-
-/// Explain why a split cannot be used and suggest a dataset check when loading found issues.
-pub(super) fn empty_split_err(data: &Path, split_name: &str, purpose: &str, has_issues: bool) -> CliError {
-    let hint = if has_issues {
-        json::cli_command(
-            "run `folo dataset check {data}` to inspect missing/corrupt images or malformed labels",
-            &[("data", data)],
-        )
-    } else {
-        format!("pass a dataset with a non-empty `{split_name}` split")
-    };
-    rt_err("invalid_dataset", format!("{} has no {split_name} images for {purpose}", json::path(data)))
-        .hint(hint)
-}
-
-pub(super) fn validate_device_syntax(s: &str) -> Result<(), CliError> {
-    let norm = s.trim().to_ascii_lowercase();
-    let valid = matches!(norm.as_str(), "cpu" | "auto" | "" | "gpu" | "cuda")
-        || norm
-            .strip_prefix("gpu:")
-            .or_else(|| norm.strip_prefix("cuda:"))
-            .and_then(|n| n.parse::<usize>().ok())
-            .is_some();
-    if valid {
-        return Ok(());
-    }
-    Err(engine_error(
-        "weights soup",
-        folo_vision::Error::Config(format!("device must be auto, cpu or gpu:<n>, got `{s}`")),
-    ))
+delegate_methods! {
+    pub(super) fn soup_nn_err(e: folo_nn::Error) -> CliError { match e { folo_nn::Error::Io { path, source } => io_err(format!("{path}: {source}")), other => rt_err("invalid_weights", other.to_string()) } }
+    /// Check the canvas size against the bounds for prediction or BatchNorm recalibration.
+    pub(super) fn check_soup_imgsz(imgsz: u32, require_recal: bool, from: &str) -> Result<(), CliError> { let (b, min) = if require_recal { (bounds::RECAL_IMGSZ, 64) } else { (bounds::INFER_IMGSZ, 32) }; if b.contains_u64(u64::from(imgsz)) { Ok(()) } else { Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in {min}..={}", bounds::INFER_IMGSZ_MAX))) } }
+    /// Explain why a split cannot be used and suggest a dataset check when loading found issues.
+    pub(super) fn empty_split_err(data: &Path, split_name: &str, purpose: &str, has_issues: bool) -> CliError { let hint = if has_issues { json::cli_command("run `folo dataset check {data}` to inspect missing/corrupt images or malformed labels", &[("data", data)]) } else { format!("pass a dataset with a non-empty `{split_name}` split") }; rt_err("invalid_dataset", format!("{} has no {split_name} images for {purpose}", json::path(data))).hint(hint) }
+    pub(super) fn validate_device_syntax(s: &str) -> Result<(), CliError> { let norm = s.trim().to_ascii_lowercase(); let valid = matches!(norm.as_str(), "cpu" | "auto" | "" | "gpu" | "cuda") || norm.strip_prefix("gpu:").or_else(|| norm.strip_prefix("cuda:")).and_then(|n| n.parse::<usize>().ok()).is_some(); if valid { return Ok(()); } Err(engine_error("weights soup", folo_vision::Error::Config(format!("device must be auto, cpu or gpu:<n>, got `{s}`")))) }
+    /// Load just the requested split and reject it if no examples are available.
+    pub(super) fn open_non_empty_split(data: &Path, fmt: folo_data::Format, split: Split, purpose: &str) -> Result<folo_data::FileDataset, CliError> { let (ds, _) = open_dataset_splits_path(data, fmt, &[split])?; let has_issues = !ds.report.issues.is_empty(); let part = match split { Split::Train => ds.train, Split::Val => ds.val, Split::Test => ds.test }; bail_if!(part.is_empty(), empty_split_err(data, split.as_str(), purpose, has_issues)); Ok(part) }
+    fn fused_recal_err(what: &str) -> CliError { rt_err("invalid_weights", format!("cannot recalibrate BatchNorm on {what}: Conv+BN layers are already folded")) }
+    /// Combine the weighted checkpoints and return the detector, metadata and averaging summary.
+    pub(super) fn soup_to_detector(weighted: &[(PathBuf, f32)], use_ema: bool, allow_single: bool, require_unfused: bool) -> Result<(Detector, Metadata, SoupSummary), CliError> { let opts = SoupOptions { use_ema, fuse_bn: false }; let (bytes, summary) = if allow_single { soup_to_bytes_allow_single(weighted, &opts) } else { soup_to_bytes(weighted, &opts) }.map_err(soup_nn_err)?; let file = ModelFile::from_bytes(bytes).map_err(soup_nn_err)?; bail_if!(require_unfused && file.metadata().fused, fused_recal_err("fused souped weights")); let meta = file.metadata().clone(); let (detector, _) = Detector::from_file(&file, Purpose::Inference).map_err(soup_nn_err)?; bail_if!(require_unfused && detector.is_fused(), fused_recal_err("a fused detector")); Ok((detector, meta, summary)) }
+    /// Recompute BatchNorm statistics on the selected device and optionally return the model to CPU.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn recalibrate_on_device(detector: &mut Detector, device: Device, train_ds: Arc<dyn Dataset>, imgsz: u32, batch: u32, workers: usize, seed: u64, batches: usize, return_to_cpu: bool) -> Result<BnRecalReport, CliError> { bail_if!(detector.is_fused(), fused_recal_err("a fused detector")); if !device.is_cpu() { detector.to_device(device).map_err(|e| engine_error("weights soup", e.into()))?; } let report = recalibrate_bn_stats(detector, train_ds, imgsz, batch as usize, workers, seed, batches).map_err(|e| engine_error("weights soup", e))?; check_recal_report(&report)?; if return_to_cpu && !device.is_cpu() { detector.to_device(Device::Cpu).map_err(|e| engine_error("weights soup", e.into()))?; } Ok(report) }
+    fn parse_raw_weights(weights: Option<&[f32]>, n_inputs: usize) -> Result<Vec<f32>, CliError> { match weights { Some(ws) => { usage_if!(ws.len() != n_inputs, "--weights has {} value(s), but {n_inputs} input files were given", ws.len(); hint: "pass one positive weight per input file, e.g. `--weights 0.6,0.4`"); for &w in ws { usage_if!(!w.is_finite() || w <= 0.0, "--weights values must be finite and > 0, got {w}"); } Ok(ws.to_vec()) } None => Ok(vec![1.0; n_inputs]) } }
+    /// The paths of the input files. A damaged checkpoint among them ends the command here, before the work starts.
+    fn resolve_inputs(inputs: &[PathBuf], use_ema: bool) -> Result<Vec<PathBuf>, CliError> { let paths = inputs.iter().map(|p| super::resolve(p)).collect::<Result<Vec<_>, _>>()?; let reads = if use_ema { Reads::Averaged } else { Reads::All }; for path in &paths { let file = FoloFile::open(path).map_err(|e| soup_nn_err(e.in_file(path)))?; check_weights(path, &file, reads).map_err(|e| engine_error("weights soup", e))?; } Ok(paths) }
 }
 
 /// Precheck that every resolved input is an unpacked, unquantized detection `.folo` file (and unfused when
@@ -263,79 +232,6 @@ pub(super) fn finalize_and_save_detector(
     Ok(())
 }
 
-/// Load just the requested split and reject it if no examples are available.
-pub(super) fn open_non_empty_split(
-    data: &Path,
-    fmt: folo_data::Format,
-    split: Split,
-    purpose: &str,
-) -> Result<folo_data::FileDataset, CliError> {
-    let (ds, _) = open_dataset_splits_path(data, fmt, &[split])?;
-    let has_issues = !ds.report.issues.is_empty();
-    let part = match split {
-        Split::Train => ds.train,
-        Split::Val => ds.val,
-        Split::Test => ds.test,
-    };
-    bail_if!(part.is_empty(), empty_split_err(data, split.as_str(), purpose, has_issues));
-    Ok(part)
-}
-
-fn fused_recal_err(what: &str) -> CliError {
-    rt_err(
-        "invalid_weights",
-        format!("cannot recalibrate BatchNorm on {what}: Conv+BN layers are already folded"),
-    )
-}
-
-/// Combine the weighted checkpoints and return the detector, metadata and averaging summary.
-pub(super) fn soup_to_detector(
-    weighted: &[(PathBuf, f32)],
-    use_ema: bool,
-    allow_single: bool,
-    require_unfused: bool,
-) -> Result<(Detector, Metadata, SoupSummary), CliError> {
-    let opts = SoupOptions { use_ema, fuse_bn: false };
-    let (bytes, summary) = if allow_single {
-        soup_to_bytes_allow_single(weighted, &opts)
-    } else {
-        soup_to_bytes(weighted, &opts)
-    }
-    .map_err(soup_nn_err)?;
-    let file = ModelFile::from_bytes(bytes).map_err(soup_nn_err)?;
-    bail_if!(require_unfused && file.metadata().fused, fused_recal_err("fused souped weights"));
-    let meta = file.metadata().clone();
-    let (detector, _) = Detector::from_file(&file, Purpose::Inference).map_err(soup_nn_err)?;
-    bail_if!(require_unfused && detector.is_fused(), fused_recal_err("a fused detector"));
-    Ok((detector, meta, summary))
-}
-
-/// Recompute BatchNorm statistics on the selected device and optionally return the model to CPU.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn recalibrate_on_device(
-    detector: &mut Detector,
-    device: Device,
-    train_ds: Arc<dyn Dataset>,
-    imgsz: u32,
-    batch: u32,
-    workers: usize,
-    seed: u64,
-    batches: usize,
-    return_to_cpu: bool,
-) -> Result<BnRecalReport, CliError> {
-    bail_if!(detector.is_fused(), fused_recal_err("a fused detector"));
-    if !device.is_cpu() {
-        detector.to_device(device).map_err(|e| engine_error("weights soup", e.into()))?;
-    }
-    let report = recalibrate_bn_stats(detector, train_ds, imgsz, batch as usize, workers, seed, batches)
-        .map_err(|e| engine_error("weights soup", e))?;
-    check_recal_report(&report)?;
-    if return_to_cpu && !device.is_cpu() {
-        detector.to_device(Device::Cpu).map_err(|e| engine_error("weights soup", e.into()))?;
-    }
-    Ok(report)
-}
-
 fn run_with_recalibration(
     weighted_inputs: &[(PathBuf, f32)],
     args: &WeightsSoupArgs,
@@ -387,24 +283,6 @@ fn run_with_recalibration(
     Ok((summary, RecalInfo::from_report(report, imgsz, device), elapsed))
 }
 
-fn parse_raw_weights(weights: Option<&[f32]>, n_inputs: usize) -> Result<Vec<f32>, CliError> {
-    match weights {
-        Some(ws) => {
-            usage_if!(
-                ws.len() != n_inputs,
-                "--weights has {} value(s), but {n_inputs} input files were given",
-                ws.len();
-                hint: "pass one positive weight per input file, e.g. `--weights 0.6,0.4`"
-            );
-            for &w in ws {
-                usage_if!(!w.is_finite() || w <= 0.0, "--weights values must be finite and > 0, got {w}");
-            }
-            Ok(ws.to_vec())
-        }
-        None => Ok(vec![1.0; n_inputs]),
-    }
-}
-
 fn validate_eval_common(args: &WeightsSoupArgs) -> Result<(Option<GreedyRecalConfig>, u32, &str), CliError> {
     let recal_cfg = match &args.recalibrate_data {
         Some(data) => {
@@ -430,17 +308,6 @@ fn validate_eval_common(args: &WeightsSoupArgs) -> Result<(Option<GreedyRecalCon
     let device_spec = args.device.as_deref().unwrap_or("auto");
     validate_device_syntax(device_spec)?;
     Ok((recal_cfg, batch, device_spec))
-}
-
-/// The paths of the input files. A damaged checkpoint among them ends the command here, before the work starts.
-fn resolve_inputs(inputs: &[PathBuf], use_ema: bool) -> Result<Vec<PathBuf>, CliError> {
-    let paths = inputs.iter().map(|p| super::resolve(p)).collect::<Result<Vec<_>, _>>()?;
-    let reads = if use_ema { Reads::Averaged } else { Reads::All };
-    for path in &paths {
-        let file = FoloFile::open(path).map_err(|e| soup_nn_err(e.in_file(path)))?;
-        check_weights(path, &file, reads).map_err(|e| engine_error("weights soup", e))?;
-    }
-    Ok(paths)
 }
 
 pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {

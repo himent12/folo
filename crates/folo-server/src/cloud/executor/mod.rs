@@ -109,6 +109,11 @@ crate::util::delegate_methods! {
     pub(crate) fn disk_for(bytes: u64) -> u32 => ((2.0 * bytes as f64 / 1e9).ceil() as u32).saturating_add(20).clamp(*super::DISK_GB.start(), *super::DISK_GB.end());
     pub(crate) fn ended_in(recorded: Option<CloudPhase>, phase: CloudPhase) -> Option<CloudPhase> => recorded.or_else(|| (!matches!(phase, CloudPhase::Releasing | CloudPhase::Released)).then_some(phase));
     fn preemption_backoff_for(base: Duration, attempt: u32) -> Duration => base.saturating_mul(1u32 << attempt.saturating_sub(1).min(2));
+    pub(crate) fn is_instance_ended(core: &Core, id: Option<&str>) -> bool => id.is_some_and(|id| core.ledger.get(id).is_ok_and(|i| matches!(i.status, folo_api::CloudInstanceStatus::Terminating | folo_api::CloudInstanceStatus::Terminated | folo_api::CloudInstanceStatus::Lost)));
+    pub(crate) fn size(bytes: u64) -> String { let b = bytes as f64; match bytes { 0..1_000_000 => format!("{:.1} kB", b / 1e3), 1_000_000..1_000_000_000 => format!("{:.1} MB", b / 1e6), _ => format!("{:.1} GB", b / 1e9) } }
+    fn file_fingerprint(path: &Path) -> Option<String> { let meta = std::fs::metadata(path).ok()?; let nanos = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos(); Some(format!("file-{:x}-{nanos:x}-{:016x}", meta.len(), fnv1a(path.to_string_lossy().as_bytes()))) }
+    pub(crate) fn sum_instance_costs(core: &Core, prior_ids: &[String], current_id: Option<&str>) -> Option<f64> { let (mut total, mut any) = (0.0f64, false); for id in prior_ids.iter().map(String::as_str).chain(current_id) { if let Some(c) = core.ledger.get(id).ok().and_then(|i| i.cost_usd) { total += c; any = true; } } any.then(|| (total * 1e4).round() / 1e4) }
+    fn staged_copy(weights: &Path) -> PathBuf { static N: AtomicU64 = AtomicU64::new(0); weights.join(format!(".last.folo.copy.{}.{}.download", std::process::id(), N.fetch_add(1, Ordering::Relaxed))) }
 }
 
 /// Use a fixed worker endpoint or resolve one from a provisioned instance.
@@ -208,18 +213,6 @@ pub(crate) fn track_worker_unreachable(
     }
 }
 
-pub(crate) fn is_instance_ended(core: &Core, id: Option<&str>) -> bool {
-    let Some(id) = id else { return false };
-    core.ledger.get(id).is_ok_and(|i| {
-        matches!(
-            i.status,
-            folo_api::CloudInstanceStatus::Terminating
-                | folo_api::CloudInstanceStatus::Terminated
-                | folo_api::CloudInstanceStatus::Lost
-        )
-    })
-}
-
 pub(crate) fn terminate_and_log(
     core: &Core,
     id: &str,
@@ -256,32 +249,6 @@ pub(crate) fn terminate_and_log(
     }
 }
 
-pub(crate) fn size(bytes: u64) -> String {
-    let b = bytes as f64;
-    match bytes {
-        0..1_000_000 => format!("{:.1} kB", b / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.1} MB", b / 1e6),
-        _ => format!("{:.1} GB", b / 1e9),
-    }
-}
-
-fn file_fingerprint(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let nanos = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    Some(format!("file-{:x}-{nanos:x}-{:016x}", meta.len(), fnv1a(path.to_string_lossy().as_bytes())))
-}
-
-pub(crate) fn sum_instance_costs(core: &Core, prior_ids: &[String], current_id: Option<&str>) -> Option<f64> {
-    let (mut total, mut any) = (0.0f64, false);
-    for id in prior_ids.iter().map(String::as_str).chain(current_id) {
-        if let Some(c) = core.ledger.get(id).ok().and_then(|i| i.cost_usd) {
-            total += c;
-            any = true;
-        }
-    }
-    any.then(|| (total * 1e4).round() / 1e4)
-}
-
 struct Release {
     core: Arc<Core>,
     entry: Arc<RunEntry>,
@@ -291,20 +258,14 @@ struct Release {
 }
 
 impl Release {
-    fn new(
-        core: Arc<Core>,
-        entry: Arc<RunEntry>,
-        instance: Option<String>,
-        prior_instances: Vec<String>,
-    ) -> Self {
-        Self { core, entry, instance, prior_instances, done: false }
-    }
     crate::util::delegate_methods! {
+        fn new(core: Arc<Core>, entry: Arc<RunEntry>, instance: Option<String>, prior_instances: Vec<String>) -> Self => Self { core, entry, instance, prior_instances, done: false };
         fn arm(&mut self, id: &str) => { self.instance = Some(id.to_string()); };
         fn disarm(&mut self) => { self.instance = None; };
         fn keep(mut self) => { self.done = true; };
         fn finish(mut self) => self.release();
         fn terminate_instance(&self, id: &str, start_msg: &str, ok_verb: &str, noun: &str) -> bool => terminate_and_log(&self.core, id, start_msg, ok_verb, noun, |lvl, msg| self.entry.log(lvl, msg));
+        fn sync_cost(&self, current: Option<&str>, allow_clear: bool) { let total = sum_instance_costs(&self.core, &self.prior_instances, current); if allow_clear || total.is_some() { self.entry.update_cloud(|c| c.cost_usd = total); } }
     }
 
     fn release_for_retry(&mut self) -> Option<String> {
@@ -346,13 +307,6 @@ impl Release {
         self.instance = None;
         self.entry.update_cloud(|c| c.phase = CloudPhase::Released);
     }
-
-    fn sync_cost(&self, current: Option<&str>, allow_clear: bool) {
-        let total = sum_instance_costs(&self.core, &self.prior_instances, current);
-        if allow_clear || total.is_some() {
-            self.entry.update_cloud(|c| c.cost_usd = total);
-        }
-    }
 }
 
 impl Drop for Release {
@@ -365,26 +319,9 @@ impl Drop for Release {
 pub(crate) struct GoneSince(Option<Instant>);
 
 impl GoneSince {
-    pub(crate) fn believed(&mut self, state: &InstanceState, after: Duration) -> bool {
-        match state {
-            InstanceState::Stopped | InstanceState::Gone => {
-                self.0.get_or_insert_with(Instant::now).elapsed() >= after
-            }
-            _ => {
-                self.0 = None;
-                false
-            }
-        }
+    crate::util::delegate_methods! {
+        pub(crate) fn believed(&mut self, state: &InstanceState, after: Duration) -> bool => match state { InstanceState::Stopped | InstanceState::Gone => self.0.get_or_insert_with(Instant::now).elapsed() >= after, _ => { self.0 = None; false } };
     }
-}
-
-fn staged_copy(weights: &Path) -> PathBuf {
-    static N: AtomicU64 = AtomicU64::new(0);
-    weights.join(format!(
-        ".last.folo.copy.{}.{}.download",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ))
 }
 
 struct Copying {
@@ -440,13 +377,7 @@ impl Exec {
     crate::util::delegate_methods! {
         pub(super) fn info(&self, msg: impl Into<String>) => self.entry.log(LogLevel::Info, msg);
         pub(super) fn warn(&self, msg: impl Into<String>) => self.entry.log(LogLevel::Warn, msg);
-    }
-
-    pub(super) fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
-        if self.coordinator_lock.is_some() && should_emit_progress(*shown, p.done_bytes, total) {
-            self.entry.update_cloud(|c| c.progress = Some(p));
-            *shown = Some(Instant::now());
-        }
+        pub(super) fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) { if self.coordinator_lock.is_some() && should_emit_progress(*shown, p.done_bytes, total) { self.entry.update_cloud(|c| c.progress = Some(p)); *shown = Some(Instant::now()); } }
     }
 
     fn drive(mut self, mode: Mode) -> Ended {
@@ -525,72 +456,12 @@ impl Exec {
         pub(super) fn is_stopping(&self) -> bool => self.entry.stop_requested() || self.entry.run().status == RunStatus::Stopping;
         fn wait(&self, d: Duration) -> std::result::Result<(), Halt> => if self.core.halt.pause(d) { Err(Halt::LetGo) } else { Ok(()) };
         pub(super) fn clear_unanswered(&self) => if self.entry.run().cloud.is_some_and(|c| c.unanswered_since.is_some()) { self.entry.update_cloud(|c| c.unanswered_since = None); };
-    }
-
-    fn phase(&self, phase: CloudPhase, message: impl Into<String>) {
-        if self.coordinator_lock.is_none() {
-            return;
-        }
-        let cost = self.cost();
-        self.entry.update_cloud(|c| (c.phase, c.progress, c.cost_usd) = (phase, None, cost.or(c.cost_usd)));
-        self.info(message);
-    }
-
-    pub(super) fn ensure_deadline(&mut self) -> std::result::Result<Duration, Halt> {
-        if let Some(dl) = self.private.deadline {
-            let rem = dl - unix_now();
-            if rem <= 0.0 {
-                return Err(Halt::Stopped(format!(
-                    "the time limit of {} ended the run before a replacement worker could launch",
-                    self.hours()
-                )));
-            }
-            Ok(Duration::from_secs_f64(rem))
-        } else {
-            self.arm_deadline();
-            Ok(self.limit())
-        }
-    }
-    pub(super) fn preempt_or_lost(&self, allow_preempt: bool, preempt_msg: String, lost_msg: String) -> Halt {
-        if self.instance_ended() {
-            return self.lost_by_hand();
-        }
-        if allow_preempt && self.c.provider.info().provisions && !self.is_stopping() && !self.past_deadline()
-        {
-            Halt::Preempted(preempt_msg)
-        } else {
-            failed("cloud_instance_lost", lost_msg)
-        }
-    }
-    pub(super) fn check_stop_or_deadline(
-        &self,
-        stop_msg: &str,
-        deadline_suffix: &str,
-    ) -> std::result::Result<(), Halt> {
-        if self.is_stopping() {
-            Err(Halt::Stopped(stop_msg.into()))
-        } else if self.past_deadline() {
-            Err(Halt::Stopped(format!("the time limit of {} ended the run {deadline_suffix}", self.hours())))
-        } else {
-            Ok(())
-        }
-    }
-    pub(super) fn guard(&self, stop_msg: &str, deadline_suffix: &str) -> std::result::Result<(), Halt> {
-        if let Some(halt) = self.launch_error.as_deref().and_then(std::sync::OnceLock::get) {
-            return Err(halt.clone());
-        }
-        bail_if!(self.core.halt.is_on(), Halt::LetGo);
-        bail_if!(self.instance_ended(), self.lost_by_hand());
-        self.check_stop_or_deadline(stop_msg, deadline_suffix)
-    }
-
-    pub(super) fn interrupted(&self) -> std::result::Result<(), Halt> {
-        let msg = if self.private.preemptions > 0 {
-            "stopped during preemption recovery before the replacement worker trained; synced checkpoint weights/last.folo kept"
-        } else {
-            "stopped before the worker trained"
-        };
-        self.guard(msg, "before it trained")
+        fn phase(&self, phase: CloudPhase, message: impl Into<String>) { if self.coordinator_lock.is_none() { return; } let cost = self.cost(); self.entry.update_cloud(|c| (c.phase, c.progress, c.cost_usd) = (phase, None, cost.or(c.cost_usd))); self.info(message); }
+        pub(super) fn ensure_deadline(&mut self) -> std::result::Result<Duration, Halt> { if let Some(dl) = self.private.deadline { let rem = dl - unix_now(); bail_if!(rem <= 0.0, Halt::Stopped(format!("the time limit of {} ended the run before a replacement worker could launch", self.hours()))); Ok(Duration::from_secs_f64(rem)) } else { self.arm_deadline(); Ok(self.limit()) } }
+        pub(super) fn preempt_or_lost(&self, allow_preempt: bool, preempt_msg: String, lost_msg: String) -> Halt { if self.instance_ended() { self.lost_by_hand() } else if allow_preempt && self.c.provider.info().provisions && !self.is_stopping() && !self.past_deadline() { Halt::Preempted(preempt_msg) } else { failed("cloud_instance_lost", lost_msg) } }
+        pub(super) fn check_stop_or_deadline(&self, stop_msg: &str, deadline_suffix: &str) -> std::result::Result<(), Halt> => if self.is_stopping() { Err(Halt::Stopped(stop_msg.into())) } else if self.past_deadline() { Err(Halt::Stopped(format!("the time limit of {} ended the run {deadline_suffix}", self.hours()))) } else { Ok(()) };
+        pub(super) fn guard(&self, stop_msg: &str, deadline_suffix: &str) -> std::result::Result<(), Halt> { if let Some(halt) = self.launch_error.as_deref().and_then(std::sync::OnceLock::get) { return Err(halt.clone()); } bail_if!(self.core.halt.is_on(), Halt::LetGo); bail_if!(self.instance_ended(), self.lost_by_hand()); self.check_stop_or_deadline(stop_msg, deadline_suffix) }
+        pub(super) fn interrupted(&self) -> std::result::Result<(), Halt> { let msg = if self.private.preemptions > 0 { "stopped during preemption recovery before the replacement worker trained; synced checkpoint weights/last.folo kept" } else { "stopped before the worker trained" }; self.guard(msg, "before it trained") }
     }
 
     fn prepare_preemption_resume(
@@ -707,7 +578,7 @@ mod tests {
     use crate::cloud::test_util::test_offer;
 
     #[test]
-    fn a_release_records_the_phase_it_started_in_once() {
+    fn phase_sizes_backoff_release_and_copying() {
         for (rec, cur, want) in [
             (None, CloudPhase::Syncing, Some(CloudPhase::Syncing)),
             (Some(CloudPhase::Syncing), CloudPhase::Releasing, Some(CloudPhase::Syncing)),
@@ -716,24 +587,31 @@ mod tests {
         ] {
             assert_eq!(ended_in(rec, cur), want);
         }
-    }
-
-    #[test]
-    fn sizes_and_disks() {
         assert_eq!((size(1_234).as_str(), size(4_800_000_000).as_str()), ("1.2 kB", "4.8 GB"));
         assert_eq!((disk_for(0), disk_for(4_800_000_000), disk_for(u64::MAX / 4)), (20, 30, 4096));
-    }
+        for (a, s) in [(1, 10), (2, 20), (3, 40), (4, 40)] {
+            assert_eq!(preemption_backoff_for(Duration::from_secs(10), a), Duration::from_secs(s));
+        }
+        assert_eq!(preemption_backoff_for(Duration::ZERO, 2), Duration::ZERO);
 
-    #[test]
-    fn begin_release_detects_manual_termination_race() {
-        let dir = folo_test_support::TestDir::new("cloud-begin-preemption-release");
+        let dir = folo_test_support::TestDir::new("cloud-exec-helpers");
         let cloud = dir.join("cloud");
         let l = crate::cloud::ledger::Ledger::new(&cloud, cloud.join(".lock"), vec![]);
         let a = l.create("cc_1", "p", "run_1", &test_offer(Some(1.0)), None, None).unwrap();
         l.update(&a.id, |i| i.status = folo_api::CloudInstanceStatus::Running).unwrap();
-        assert!(l.begin_release(&a.id).unwrap());
+        assert!(l.begin_release(&a.id).unwrap() && !l.begin_release(&a.id).unwrap());
         assert_eq!(l.get(&a.id).unwrap().status, folo_api::CloudInstanceStatus::Terminating);
-        assert!(!l.begin_release(&a.id).unwrap());
+
+        let (staged, newer) = (staged_copy(&dir), staged_copy(&dir));
+        assert_ne!(staged, newer);
+        std::fs::write(&staged, b"old").unwrap();
+        std::fs::write(&newer, b"new").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        drop(Copying { thread: None, cancel: cancel.clone(), staged: staged.clone() });
+        assert!(cancel.load(Ordering::SeqCst) && !staged.exists() && newer.exists());
+        std::fs::write(&staged, b"x").unwrap();
+        transfer::remove_partial(&dir);
+        assert!(!staged.exists() && !newer.exists());
     }
 
     #[test]
@@ -752,29 +630,5 @@ mod tests {
         assert!(!g.believed(&InstanceState::Gone, after));
         std::thread::sleep(after);
         assert!(g.believed(&InstanceState::Gone, after));
-    }
-
-    #[test]
-    fn a_copy_that_is_dropped_leaves_no_staged_file_and_tells_its_thread() {
-        let dir = folo_test_support::TestDir::new("cloud-copying");
-        let (staged, newer) = (staged_copy(&dir), staged_copy(&dir));
-        assert_ne!(staged, newer);
-        std::fs::write(&staged, b"old").unwrap();
-        std::fs::write(&newer, b"new").unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        drop(Copying { thread: None, cancel: cancel.clone(), staged: staged.clone() });
-        assert!(cancel.load(Ordering::SeqCst) && !staged.exists() && newer.exists());
-        std::fs::write(&staged, b"x").unwrap();
-        transfer::remove_partial(&dir);
-        assert!(!staged.exists() && !newer.exists());
-    }
-
-    #[test]
-    fn preemption_backoff_doubles_and_caps_at_4x() {
-        let base = Duration::from_secs(10);
-        for (a, s) in [(1, 10), (2, 20), (3, 40), (4, 40)] {
-            assert_eq!(preemption_backoff_for(base, a), Duration::from_secs(s));
-        }
-        assert_eq!(preemption_backoff_for(Duration::ZERO, 2), Duration::ZERO);
     }
 }

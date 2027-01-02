@@ -68,17 +68,38 @@ impl Inner {
         Ok(out)
     }
 
-    /// With `--confine` through a server: refuses calls that read image files on the remote host.
-    fn confine_reads(&self, doing: &str) -> Result<(), Error> {
-        if self.opts.confine && self.labels.is_remote() {
-            return Err(not_supported(
-                format!(
-                    "{doing} is not available with --confine through `folo serve` (it reads image files there)"
-                ),
+    delegate_methods! {
+        /// With `--confine` through a server: refuses calls that read image files on the remote host.
+        fn confine_reads(&self, doing: &str) -> Result<(), Error> {
+            bail_if!(self.opts.confine && self.labels.is_remote(), not_supported(
+                format!("{doing} is not available with --confine through `folo serve` (it reads image files there)"),
                 "run `folo mcp --confine` on the data dir itself (no server), or without --confine",
             ));
+            Ok(())
         }
-        Ok(())
+        pub(super) async fn stop_labeling(&self, a: JobIdArgs) -> Result<Output, Error> {
+            let r = self.labels_job(a.job_id, |l, id| l.stop_run(id)).await?;
+            out(&r, format!("{}: {} (calls in flight are ended; done images stay)", r.job_id, enum_word(r.status)))
+        }
+        pub(super) async fn list_label_images(&self, a: ListLabelImagesArgs) -> Result<Output, Error> {
+            let (offset, limit) = page_window(a.cursor.as_deref(), a.limit)?;
+            let (items, total) = self.labels_job(a.job_id, move |l, id| l.image_page(id, a.status, a.reviewed, a.include_boxes, offset, limit)).await?;
+            let page = fit_page(items, offset, limit, total);
+            let summary = if page.items.is_empty() { format!("0 of {total} images") } else { format!("{} of {total} images (from {})", page.items.len(), offset.saturating_add(1)) };
+            out(&page, summary)
+        }
+        pub(super) async fn set_label_boxes(&self, a: SetLabelBoxesArgs) -> Result<Output, Error> {
+            let (job_id, image_id) = (a.job_id, a.image_id);
+            let edit = crate::map_fields!(a => BoxEdit { expect, size, boxes, relabel, remove, add });
+            let v = self.labels_job(job_id, move |l, id| l.set_boxes(id, &image_id, &edit)).await?;
+            out(&v, format!("image {}: {} boxes saved (by hand, reviewed); revision {}", v.id, v.num_boxes, v.revision))
+        }
+        pub(super) async fn export_label_dataset(&self, a: ExportLabelDatasetArgs) -> Result<Output, Error> {
+            self.confine_reads("exporting a dataset")?;
+            let req = LabelDatasetRequest { name: a.name, val_fraction: a.val_fraction, seed: a.seed, ..Default::default() };
+            let r = self.labels_job(a.job_id, move |l, id| l.export(id, req)).await?;
+            out(&r, format!("dataset {} '{}': {} train, {} val images; train it with train {{ \"dataset_id\": \"{}\" }}", r.dataset_id, short(&r.name, 60), r.train, r.val, r.dataset_id))
+        }
     }
 
     pub(super) async fn list_label_jobs(&self, a: PageArgs) -> Result<Output, Error> {
@@ -156,14 +177,6 @@ impl Inner {
         out(&r, summary)
     }
 
-    pub(super) async fn stop_labeling(&self, a: JobIdArgs) -> Result<Output, Error> {
-        let r = self.labels_job(a.job_id, |l, id| l.stop_run(id)).await?;
-        out(
-            &r,
-            format!("{}: {} (calls in flight are ended; done images stay)", r.job_id, enum_word(r.status)),
-        )
-    }
-
     pub(super) async fn label_status(&self, a: LabelStatusArgs) -> Result<Output, Error> {
         check_range("log_lines", a.log_lines, 0, 50)?;
         let lines = a.log_lines as usize;
@@ -206,22 +219,6 @@ impl Inner {
         out(&r, summary)
     }
 
-    pub(super) async fn list_label_images(&self, a: ListLabelImagesArgs) -> Result<Output, Error> {
-        let (offset, limit) = page_window(a.cursor.as_deref(), a.limit)?;
-        let (items, total) = self
-            .labels_job(a.job_id, move |l, id| {
-                l.image_page(id, a.status, a.reviewed, a.include_boxes, offset, limit)
-            })
-            .await?;
-        let page = fit_page(items, offset, limit, total);
-        let summary = if page.items.is_empty() {
-            format!("0 of {total} images")
-        } else {
-            format!("{} of {total} images (from {})", page.items.len(), offset.saturating_add(1))
-        };
-        out(&page, summary)
-    }
-
     pub(super) async fn view_label_image(&self, a: ViewLabelImageArgs) -> Result<Output, Error> {
         check_range("size", a.size, 256, 1568)?;
         ensure(a.from > 0, "from is a box number, 1 or more")?;
@@ -242,17 +239,6 @@ impl Inner {
         Ok(o)
     }
 
-    pub(super) async fn set_label_boxes(&self, a: SetLabelBoxesArgs) -> Result<Output, Error> {
-        let (job_id, image_id) = (a.job_id, a.image_id);
-        let edit = crate::map_fields!(a => BoxEdit { expect, size, boxes, relabel, remove, add });
-        let v = self.labels_job(job_id, move |l, id| l.set_boxes(id, &image_id, &edit)).await?;
-        let summary = format!(
-            "image {}: {} boxes saved (by hand, reviewed); revision {}",
-            v.id, v.num_boxes, v.revision
-        );
-        out(&v, summary)
-    }
-
     pub(super) async fn review_label_images(&self, a: ReviewLabelImagesArgs) -> Result<Output, Error> {
         let reviewed = a.reviewed;
         let r =
@@ -266,27 +252,5 @@ impl Inner {
             let _ = write!(summary, "; {n} left to review");
         }
         out(&r, summary)
-    }
-
-    pub(super) async fn export_label_dataset(&self, a: ExportLabelDatasetArgs) -> Result<Output, Error> {
-        self.confine_reads("exporting a dataset")?;
-        let req = LabelDatasetRequest {
-            name: a.name,
-            val_fraction: a.val_fraction,
-            seed: a.seed,
-            ..Default::default()
-        };
-        let r = self.labels_job(a.job_id, move |l, id| l.export(id, req)).await?;
-        out(
-            &r,
-            format!(
-                "dataset {} '{}': {} train, {} val images; train it with train {{ \"dataset_id\": \"{}\" }}",
-                r.dataset_id,
-                short(&r.name, 60),
-                r.train,
-                r.val,
-                r.dataset_id
-            ),
-        )
     }
 }

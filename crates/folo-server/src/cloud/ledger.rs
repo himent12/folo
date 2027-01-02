@@ -17,10 +17,6 @@ const STARTS_WITHIN_S: f64 = 15.0 * 60.0;
 const OWN_WATCHDOG_S: f64 =
     (folo_cloud::bootstrap::GRACE_S + folo_cloud::bootstrap::TERMINATE_TRIES_S) as f64;
 
-fn ts(s: &Option<String>) -> Option<f64> {
-    s.as_deref().and_then(parse_rfc3339)
-}
-
 pub(crate) struct Ledger {
     dir: PathBuf,
     lock: PathBuf,
@@ -45,12 +41,6 @@ struct Record {
     never_found: bool,
 }
 
-fn watch_until(r: &Record) -> Option<f64> {
-    let by_life = parse_rfc3339(&r.instance.created).zip(r.lifetime_s).map(|(c, l)| c + l.max(0.0));
-    let end = by_life.into_iter().chain(ts(&r.instance.deadline)).reduce(f64::max)?;
-    Some(end + STARTS_WITHIN_S + OWN_WATCHDOG_S)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Watch {
     Over,
@@ -64,54 +54,20 @@ pub(crate) struct Paces {
     pub slow: Duration,
 }
 
-pub(crate) fn watch(due: Option<f64>, until: f64, looked: Option<f64>, now: f64, paces: Paces) -> Watch {
-    if looked.is_some_and(|l| l >= until) {
-        return Watch::Over;
-    }
-    if now >= until {
-        return Watch::Look;
-    }
-    let every = if due.is_some_and(|d| now < d) { paces.fast } else { paces.slow };
-    if looked.is_some_and(|l| l <= now && now - l < every.as_secs_f64()) { Watch::Wait } else { Watch::Look }
-}
-
-pub(crate) fn not_found(id: &str) -> Error {
-    Error::not_found("instance", id)
-        .hint("GET /api/cloud/instances (`folo cloud instances`, MCP cloud_instances) lists them")
-}
-
-pub(crate) fn cost(instance: &CloudInstance, now: f64, last: Option<f64>) -> Option<f64> {
-    let (price, start) = (instance.offer.price_per_hour?, parse_rfc3339(&instance.created)?);
-    let end = ts(&instance.ended).unwrap_or_else(|| last.map_or(now, |l| now.min(l)));
-    Some(((end - start).max(0.0) / 3600.0 * price * 1e4).round() / 1e4)
-}
-
-fn is_expired(r: &Record, now: f64) -> bool {
-    !r.instance.status.is_alive()
-        && r.unseen_until.is_none()
-        && ts(&r.instance.ended).is_some_and(|t| now - t > KEEP_ENDED.as_secs_f64())
+crate::util::delegate_methods! {
+    fn ts(s: &Option<String>) -> Option<f64> => s.as_deref().and_then(parse_rfc3339);
+    fn watch_until(r: &Record) -> Option<f64> { let by_life = parse_rfc3339(&r.instance.created).zip(r.lifetime_s).map(|(c, l)| c + l.max(0.0)); let end = by_life.into_iter().chain(ts(&r.instance.deadline)).reduce(f64::max)?; Some(end + STARTS_WITHIN_S + OWN_WATCHDOG_S) }
+    pub(crate) fn watch(due: Option<f64>, until: f64, looked: Option<f64>, now: f64, paces: Paces) -> Watch { if looked.is_some_and(|l| l >= until) { return Watch::Over; } else if now >= until { return Watch::Look; } let every = if due.is_some_and(|d| now < d) { paces.fast } else { paces.slow }; if looked.is_some_and(|l| l <= now && now - l < every.as_secs_f64()) { Watch::Wait } else { Watch::Look } }
+    pub(crate) fn not_found(id: &str) -> Error => Error::not_found("instance", id).hint("GET /api/cloud/instances (`folo cloud instances`, MCP cloud_instances) lists them");
+    pub(crate) fn cost(instance: &CloudInstance, now: f64, last: Option<f64>) -> Option<f64> { let (price, start) = (instance.offer.price_per_hour?, parse_rfc3339(&instance.created)?); let end = ts(&instance.ended).unwrap_or_else(|| last.map_or(now, |l| now.min(l))); Some(((end - start).max(0.0) / 3600.0 * price * 1e4).round() / 1e4) }
+    fn is_expired(r: &Record, now: f64) -> bool => !r.instance.status.is_alive() && r.unseen_until.is_none() && ts(&r.instance.ended).is_some_and(|t| now - t > KEEP_ENDED.as_secs_f64());
 }
 
 impl Ledger {
-    pub fn new(cloud_dir: &Path, lock: PathBuf, self_terminating: Vec<String>) -> Ledger {
-        Ledger { dir: cloud_dir.join("instances"), lock, self_terminating }
-    }
-
-    fn last(&self, r: &Record) -> Option<f64> {
-        self.self_terminating
-            .contains(&r.instance.provider)
-            .then(|| Some(ts(&r.booted)? + r.lifetime_s?.max(0.0) + OWN_WATCHDOG_S))
-            .flatten()
-    }
-
-    fn shown(&self, r: Record, now: f64) -> CloudInstance {
-        let last = self.last(&r);
-        let mut i = r.instance;
-        i.cost_usd = cost(&i, now, last);
-        i
-    }
-
     crate::util::delegate_methods! {
+        pub fn new(cloud_dir: &Path, lock: PathBuf, self_terminating: Vec<String>) -> Ledger => Ledger { dir: cloud_dir.join("instances"), lock, self_terminating };
+        fn last(&self, r: &Record) -> Option<f64> => self.self_terminating.contains(&r.instance.provider).then(|| Some(ts(&r.booted)? + r.lifetime_s?.max(0.0) + OWN_WATCHDOG_S)).flatten();
+        fn shown(&self, r: Record, now: f64) -> CloudInstance { let last = self.last(&r); let mut i = r.instance; i.cost_usd = cost(&i, now, last); i }
         fn path(&self, id: &str) -> PathBuf => self.dir.join(format!("{id}.json"));
         fn write(&self, r: &Record) -> Result<()> => files::write_json_private(&self.path(&r.instance.id), r);
         pub fn get(&self, id: &str) -> Result<CloudInstance> => Ok(self.shown(self.read(id)?, unix_now()));
@@ -120,16 +76,11 @@ impl Ledger {
         pub fn list(&self) -> Vec<CloudInstance> => self.list_inner(true);
         pub fn list_without_pruning(&self) -> Vec<CloudInstance> => self.list_inner(false);
         pub fn remove(&self, id: &str) => { let _lock = files::lock(&self.lock); remove_file_warn(&self.path(id), "cloud instance ledger"); };
-    }
-
-    fn read(&self, id: &str) -> Result<Record> {
-        let path = self.path(id);
-        let bytes = std::fs::read(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => not_found(id),
-            _ => Error::io_at("reading", &path, e),
-        })?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| Error::internal(format!("{} is malformed: {e}", path.display())))
+        fn read(&self, id: &str) -> Result<Record> { let path = self.path(id); let bytes = std::fs::read(&path).map_err(|e| match e.kind() { std::io::ErrorKind::NotFound => not_found(id), _ => Error::io_at("reading", &path, e) })?; serde_json::from_slice(&bytes).map_err(|e| Error::internal(format!("{} is malformed: {e}", path.display()))) }
+        pub fn begin_release(&self, id: &str) -> Result<bool> => self.edit(id, |r| { if !r.instance.status.is_alive() || r.instance.status == CloudInstanceStatus::Terminating { return (false, false); } r.instance.status = CloudInstanceStatus::Terminating; r.instance.cost_usd = cost(&r.instance, unix_now(), self.last(r)); (true, true) });
+        pub fn terminated(&self, id: &str, was_gone: bool) -> Result<CloudInstance> { let now = unix_now(); self.change(id, |r| { (r.instance.status, r.instance.error) = (CloudInstanceStatus::Terminated, None); if r.instance.ended.is_none() { r.instance.ended = Some(rfc3339(self.last(r).filter(|_| was_gone).map_or(now, |l| now.min(l)))); } }) }
+        pub fn reopen(&self, id: &str, provider_ref: Option<String>) -> Result<CloudInstance> => self.change(id, |r| { if r.instance.status == CloudInstanceStatus::Terminated && r.instance.provider_ref.is_none() && (r.never_found || r.unseen_until.is_some()) { (r.instance.status, r.instance.ended, r.instance.provider_ref) = (CloudInstanceStatus::Terminating, None, provider_ref); } });
+        fn prune_if_expired(&self, id: &str, now: f64) -> Option<CloudInstance> { let Ok(_lock) = files::lock(&self.lock) else { return self.read(id).ok().map(|r| self.shown(r, now)); }; let r = self.read(id).ok()?; if is_expired(&r, now) { remove_file_warn(&self.path(id), "cloud instance ledger"); None } else { Some(self.shown(r, now)) } }
     }
 
     fn edit<T>(&self, id: &str, f: impl FnOnce(&mut Record) -> (bool, T)) -> Result<T> {
@@ -187,28 +138,6 @@ impl Ledger {
         self.change(id, |r| change(&mut r.instance))
     }
 
-    pub fn begin_release(&self, id: &str) -> Result<bool> {
-        self.edit(id, |r| {
-            if !r.instance.status.is_alive() || r.instance.status == CloudInstanceStatus::Terminating {
-                return (false, false);
-            }
-            r.instance.status = CloudInstanceStatus::Terminating;
-            r.instance.cost_usd = cost(&r.instance, unix_now(), self.last(r));
-            (true, true)
-        })
-    }
-
-    pub fn terminated(&self, id: &str, was_gone: bool) -> Result<CloudInstance> {
-        let now = unix_now();
-        self.change(id, |r| {
-            (r.instance.status, r.instance.error) = (CloudInstanceStatus::Terminated, None);
-            if r.instance.ended.is_none() {
-                r.instance.ended =
-                    Some(rfc3339(self.last(r).filter(|_| was_gone).map_or(now, |l| now.min(l))));
-            }
-        })
-    }
-
     pub fn unseen(&self, id: &str, now: f64) -> Result<CloudInstance> {
         self.change(id, |r| {
             (r.instance.status, r.instance.error) = (CloudInstanceStatus::Terminated, None);
@@ -262,18 +191,6 @@ impl Ledger {
         })
     }
 
-    pub fn reopen(&self, id: &str, provider_ref: Option<String>) -> Result<CloudInstance> {
-        self.change(id, |r| {
-            if r.instance.status == CloudInstanceStatus::Terminated
-                && r.instance.provider_ref.is_none()
-                && (r.never_found || r.unseen_until.is_some())
-            {
-                (r.instance.status, r.instance.ended, r.instance.provider_ref) =
-                    (CloudInstanceStatus::Terminating, None, provider_ref);
-            }
-        })
-    }
-
     fn change(&self, id: &str, change: impl FnOnce(&mut Record)) -> Result<CloudInstance> {
         self.edit(id, |r| {
             change(r);
@@ -286,19 +203,6 @@ impl Ledger {
             r.instance.cost_usd = cost(&r.instance, now, self.last(r));
             (true, r.instance.clone())
         })
-    }
-
-    fn prune_if_expired(&self, id: &str, now: f64) -> Option<CloudInstance> {
-        let Ok(_lock) = files::lock(&self.lock) else {
-            return self.read(id).ok().map(|r| self.shown(r, now));
-        };
-        let r = self.read(id).ok()?;
-        if is_expired(&r, now) {
-            remove_file_warn(&self.path(id), "cloud instance ledger");
-            None
-        } else {
-            Some(self.shown(r, now))
-        }
     }
 
     fn list_inner(&self, prune: bool) -> Vec<CloudInstance> {
@@ -339,20 +243,9 @@ mod tests {
 
     const PACES: Paces = Paces { fast: Duration::from_secs(600), slow: Duration::from_secs(3600) };
 
-    fn mk_ledger(dir: &TestDir, self_term: Vec<String>) -> Ledger {
-        let c = dir.join("cloud");
-        Ledger::new(&c, c.join(".lock"), self_term)
-    }
-
-    fn mk(
-        l: &Ledger,
-        prov: &str,
-        run: &str,
-        price: Option<f64>,
-        dl: Option<String>,
-        life: Option<u64>,
-    ) -> CloudInstance {
-        l.create("cc_1", prov, run, &offer(price), dl, life.map(Duration::from_secs)).unwrap()
+    crate::util::delegate_methods! {
+        fn mk_ledger(dir: &TestDir, self_term: Vec<String>) -> Ledger { let c = dir.join("cloud"); Ledger::new(&c, c.join(".lock"), self_term) }
+        fn mk(l: &Ledger, prov: &str, run: &str, price: Option<f64>, dl: Option<String>, life: Option<u64>) -> CloudInstance => l.create("cc_1", prov, run, &offer(price), dl, life.map(Duration::from_secs)).unwrap();
     }
 
     #[test]

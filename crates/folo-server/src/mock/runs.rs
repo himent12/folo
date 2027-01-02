@@ -82,16 +82,7 @@ impl LiveClock {
         pub(super) fn with_tail(mut self, tail_s: f64) -> Self => { self.tail_s = tail_s; self };
         fn ends_at(&self, curve: &Curve) -> Instant => self.origin + Duration::from_secs_f64(self.stop_at.map_or(self.queue_s + curve.epochs as f64 * self.epoch_s, |sa| sa + STOP_S).max(0.0));
         fn advance(&mut self, by: f64) => { self.origin += Duration::from_secs_f64(by); self.origin_wall += by; self.stop_at = None; self.cycle += 1; };
-    }
-
-    fn pass(&mut self, d: Duration) {
-        self.origin -= d;
-        self.origin_wall -= d.as_secs_f64();
-        if let Some((ahead, all)) = &mut self.queue {
-            for start in ahead.iter_mut().chain(all.iter_mut()) {
-                *start -= d;
-            }
-        }
+        fn pass(&mut self, d: Duration) { self.origin -= d; self.origin_wall -= d.as_secs_f64(); if let Some((ahead, all)) = &mut self.queue { for start in ahead.iter_mut().chain(all.iter_mut()) { *start -= d; } } }
     }
 
     pub(super) fn snap(&mut self, curve: &Curve, now: Instant) -> Snap {
@@ -186,21 +177,11 @@ struct Hub {
 }
 
 impl Hub {
-    fn receiver_count(&self) -> usize {
-        self.tx.as_ref().map_or(0, broadcast::Sender::receiver_count)
-            + self.sse_tx.as_ref().map_or(0, broadcast::Sender::receiver_count)
-    }
-
-    fn broadcast(&self, ev: RunEvent) {
-        if let Some(sse) = &self.sse_tx
-            && sse.receiver_count() > 0
-        {
-            let _ = sse.send(SseFrame::run(&ev));
-        }
-        if let Some(tx) = &self.tx
-            && tx.receiver_count() > 0
-        {
-            let _ = tx.send(ev);
+    delegate_methods! {
+        fn receiver_count(&self) -> usize => self.tx.as_ref().map_or(0, broadcast::Sender::receiver_count) + self.sse_tx.as_ref().map_or(0, broadcast::Sender::receiver_count);
+        fn broadcast(&self, ev: RunEvent) {
+            if let Some(sse) = &self.sse_tx && sse.receiver_count() > 0 { let _ = sse.send(SseFrame::run(&ev)); }
+            if let Some(tx) = &self.tx && tx.receiver_count() > 0 { let _ = tx.send(ev); }
         }
     }
 }
@@ -282,66 +263,17 @@ impl SimRun {
         pub(super) fn hub_state(&self) -> (usize, bool) => { let hub = self.hub.lock().unwrap(); (hub.receiver_count(), hub.ticking) };
         fn log(msg: (LogLevel, String)) -> RunEvent => RunEvent::Log(LogLine { t: rfc3339(unix_now()), level: msg.0, message: msg.1 });
         fn msg_stopping() -> (LogLevel, String) => (LogLevel::Warn, "stop requested; finishing the current step".into());
-    }
-
-    fn epoch_s(&self) -> f64 {
-        match &self.timeline {
-            Timeline::Static { .. } => self.curve.real_epoch_s(),
-            Timeline::Live(c) => c.lock().unwrap().epoch_s,
-        }
-    }
-
-    pub(super) fn instance(&self) -> Option<CloudInstance> {
-        let snap = self.snap();
-        let cloud = self.cloud_at(&snap)?;
-        self.cloud.as_ref().map(|c| c.instance(&self.id, &snap, &cloud))
-    }
-
-    pub(super) fn note(&self, level: LogLevel, message: String) {
-        let line = LogLine { t: rfc3339(unix_now()), level, message };
-        self.notes.lock().unwrap().push(line.clone());
-        self.hub.lock().unwrap().broadcast(RunEvent::Log(line));
-    }
-
-    fn error(&self, status: RunStatus) -> Option<String> {
-        match &self.timeline {
-            Timeline::Static { error, .. } if status == RunStatus::Failed => error.clone(),
-            Timeline::Live(_) if status == RunStatus::Failed => Some(LOST.into()),
-            _ => None,
-        }
-    }
-
-    fn error_code(&self, status: RunStatus) -> Option<String> {
-        self.error(status).map(|_| {
-            if matches!(self.timeline, Timeline::Live(_)) { "cloud_instance_lost" } else { "training_failed" }
-                .into()
-        })
-    }
-
-    pub(super) fn current_model(&self, snap: &Snap) -> Option<String> {
-        let saved = matches!(snap.status, RunStatus::Completed)
-            || (snap.status == RunStatus::Stopped && self.epochs_done(snap) >= 1);
-        if self.user && !saved { None } else { self.model_id.clone() }
-    }
-
-    pub(super) fn cloud_at(&self, snap: &Snap) -> Option<RunCloud> {
-        let c = self.cloud.as_ref()?;
-        let epoch_s = self.epoch_s();
-        Some(c.at(
-            snap,
-            snap.started.map(|s| s + self.config.epochs as f64 * epoch_s),
-            epoch_s,
-            self.epochs_done(snap),
-        ))
-    }
-
-    pub(super) fn lose(&self) -> bool {
-        let alive = self.instance().is_some_and(|i| i.status.is_alive());
-        if alive && let Timeline::Live(c) = &self.timeline {
-            let mut c = c.lock().unwrap();
-            c.lost_at = Some(Instant::now().saturating_duration_since(c.origin).as_secs_f64());
-        }
-        alive
+        fn epoch_s(&self) -> f64 => match &self.timeline { Timeline::Static { .. } => self.curve.real_epoch_s(), Timeline::Live(c) => c.lock().unwrap().epoch_s };
+        pub(super) fn instance(&self) -> Option<CloudInstance> { let snap = self.snap(); let cloud = self.cloud_at(&snap)?; self.cloud.as_ref().map(|c| c.instance(&self.id, &snap, &cloud)) }
+        pub(super) fn note(&self, level: LogLevel, message: String) { let line = LogLine { t: rfc3339(unix_now()), level, message }; self.notes.lock().unwrap().push(line.clone()); self.hub.lock().unwrap().broadcast(RunEvent::Log(line)); }
+        fn error(&self, status: RunStatus) -> Option<String> => match &self.timeline { Timeline::Static { error, .. } if status == RunStatus::Failed => error.clone(), Timeline::Live(_) if status == RunStatus::Failed => Some(LOST.into()), _ => None };
+        fn error_code(&self, status: RunStatus) -> Option<String> => self.error(status).map(|_| if matches!(self.timeline, Timeline::Live(_)) { "cloud_instance_lost" } else { "training_failed" }.into());
+        pub(super) fn current_model(&self, snap: &Snap) -> Option<String> { let saved = matches!(snap.status, RunStatus::Completed) || (snap.status == RunStatus::Stopped && self.epochs_done(snap) >= 1); if self.user && !saved { None } else { self.model_id.clone() } }
+        pub(super) fn cloud_at(&self, snap: &Snap) -> Option<RunCloud> { let c = self.cloud.as_ref()?; let epoch_s = self.epoch_s(); Some(c.at(snap, snap.started.map(|s| s + self.config.epochs as f64 * epoch_s), epoch_s, self.epochs_done(snap))) }
+        pub(super) fn lose(&self) -> bool { let alive = self.instance().is_some_and(|i| i.status.is_alive()); if alive && let Timeline::Live(c) = &self.timeline { let mut c = c.lock().unwrap(); c.lost_at = Some(Instant::now().saturating_duration_since(c.origin).as_secs_f64()); } alive }
+        pub(super) fn metrics(&self) -> RunMetrics { let (snap, es) = (self.snap(), self.epoch_s()); let eta = |s| (self.curve.total_steps().saturating_sub(s) as f64 / self.spe as f64 * es).round(); RunMetrics { steps: (1..=snap.step).map(|s| self.curve.step(s, eta(s))).collect(), epochs: (1..=self.epochs_done(&snap)).map(|e| self.curve.epoch(e, self.epoch_duration(e))).collect() } }
+        pub(super) fn stop(&self) -> bool { let Timeline::Live(c) = &self.timeline else { return false }; let (mut c, now) = (c.lock().unwrap(), Instant::now()); let snap = c.snap(&self.curve, now); if !matches!(snap.status, RunStatus::Queued | RunStatus::Running) { return snap.status == RunStatus::Stopping; } c.stop_at = Some(now.saturating_duration_since(c.origin).as_secs_f64()); true }
+        fn msg_start(&self) -> (LogLevel, String) { let c = &self.config; let arch = self.arch_override.as_deref().unwrap_or(c.arch.as_str()); (LogLevel::Info, format!("training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch", arch, self.device, c.epochs, c.batch, c.imgsz, self.spe)) }
     }
 
     pub(super) fn snap(&self) -> Snap {
@@ -439,28 +371,6 @@ impl SimRun {
         }
     }
 
-    pub(super) fn metrics(&self) -> RunMetrics {
-        let (snap, es) = (self.snap(), self.epoch_s());
-        let eta = |s| (self.curve.total_steps().saturating_sub(s) as f64 / self.spe as f64 * es).round();
-        RunMetrics {
-            steps: (1..=snap.step).map(|s| self.curve.step(s, eta(s))).collect(),
-            epochs: (1..=self.epochs_done(&snap))
-                .map(|e| self.curve.epoch(e, self.epoch_duration(e)))
-                .collect(),
-        }
-    }
-
-    pub(super) fn stop(&self) -> bool {
-        let Timeline::Live(c) = &self.timeline else { return false };
-        let (mut c, now) = (c.lock().unwrap(), Instant::now());
-        let snap = c.snap(&self.curve, now);
-        if !matches!(snap.status, RunStatus::Queued | RunStatus::Running) {
-            return snap.status == RunStatus::Stopping;
-        }
-        c.stop_at = Some(now.saturating_duration_since(c.origin).as_secs_f64());
-        true
-    }
-
     fn ensure_ticker(self: &Arc<Self>, hub: &mut Hub) -> Snap {
         let snap = self.snap();
         if !hub.ticking && matches!(self.timeline, Timeline::Live(_)) && !self.deleted.load(Ordering::SeqCst)
@@ -495,16 +405,6 @@ impl SimRun {
             stream: RunSseStream::Frames(rx),
             resync: Some(resync),
         }
-    }
-
-    fn msg_start(&self) -> (LogLevel, String) {
-        let c = &self.config;
-        let arch = self.arch_override.as_deref().unwrap_or(c.arch.as_str());
-        let m = format!(
-            "training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch",
-            arch, self.device, c.epochs, c.batch, c.imgsz, self.spe
-        );
-        (LogLevel::Info, m)
     }
 
     fn msg_epoch(&self, ep: &Epoch) -> Vec<(LogLevel, String)> {

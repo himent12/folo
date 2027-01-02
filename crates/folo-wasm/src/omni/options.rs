@@ -53,13 +53,12 @@ pub struct OmniLoadOptions {
 impl OmniLoadOptions {
     /// Validate load options before touching the model or GPU.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(0) = self.denoise_steps {
-            return Err("denoiseSteps must be >= 1, got 0".into());
-        }
-        if let Some(cap) = self.max_snapshots
-            && (cap == 0 || cap > MAX_OMNI_SNAPSHOTS_CAP)
-        {
-            return Err(format!("maxSnapshots must be in 1..={MAX_OMNI_SNAPSHOTS_CAP}, got {cap}"));
+        bail_if!(self.denoise_steps == Some(0), "denoiseSteps must be >= 1, got 0".into());
+        if let Some(cap) = self.max_snapshots {
+            bail_if!(
+                cap == 0 || cap > MAX_OMNI_SNAPSHOTS_CAP,
+                format!("maxSnapshots must be in 1..={MAX_OMNI_SNAPSHOTS_CAP}, got {cap}")
+            );
         }
         Ok(())
     }

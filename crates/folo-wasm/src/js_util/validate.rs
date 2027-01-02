@@ -4,16 +4,24 @@ use serde_json::{Map, Value};
 
 use crate::tracker::TrackInputBox;
 
-pub(crate) fn is_int_in_range(f: f64, min: f64, max: f64, inclusive_max: bool) -> bool {
-    let upper_ok = if inclusive_max { f <= max } else { f < max };
-    f.is_finite() && f >= min && upper_ok && f.fract() == 0.0
-}
-
 const WORLD_PLAN_KEYS: &str = "strategy horizon branches numSamples budget beamWidth iterations elites numElites temperature discount terminalPenalty survivalWeighting warmStart actionRepeat initStd minStd momentum noiseMode seed solver denoiseSteps cfgScale";
 const OMNI_PLAN_EXTRA_KEYS: &str = "objectives conf iou maxDet valueWeight policyPriorFraction policyPriorWeight fastFuturePrior fastFutureRlFeatures";
 
-fn has_key(keys: &str, name: &str) -> bool {
-    keys.split(' ').any(|k| k == name)
+delegate_methods! {
+    /// Checks whether `f` is a finite integer within `[min, max]` (or `[min, max)` when `!inclusive_max`).
+    pub(crate) fn is_int_in_range(f: f64, min: f64, max: f64, inclusive_max: bool) -> bool => f.is_finite() && f >= min && (if inclusive_max { f <= max } else { f < max }) && f.fract() == 0.0;
+    fn has_key(keys: &str, name: &str) -> bool => keys.split(' ').any(|k| k == name);
+    /// Rejects non-undefined omitted world-plan option fields.
+    pub(crate) fn reject_omitted_world_plan_field(p: &str, n: &str, u: bool) -> Result<(), String> => reject_omitted_if(p, n, u, has_key(WORLD_PLAN_KEYS, n));
+    /// Rejects non-undefined omitted omni-plan option fields.
+    pub(crate) fn reject_omitted_omni_plan_field(p: &str, n: &str, u: bool) -> Result<(), String> => reject_omitted_if(p, n, u, has_key(WORLD_PLAN_KEYS, n) || has_key(OMNI_PLAN_EXTRA_KEYS, n));
+    fn map_f64(map: &Map<String, Value>, key: &str) -> Option<f64> => map.get(key).filter(|v| !v.is_null()).and_then(Value::as_f64);
+    /// Checks that an optional integer option lies in `1..=max`.
+    pub(crate) fn check_bounded_int(map: &Map<String, Value>, key: &str, max: usize) -> Result<(), String> => check_f64_int(map, key, 1.0, max as f64, true, format_args!("an integer in 1..={max}"));
+    fn ok_pos_f32(f: f64) -> bool => f.is_finite() && f > 0.0 && (f as f32) > 0.0 && (f as f32).is_finite();
+    fn ok_unit(f: f64) -> bool => f.is_finite() && (0.0..=1.0).contains(&f);
+    fn ok_half_open(f: f64) -> bool => f.is_finite() && (0.0..1.0).contains(&f) && (f as f32) < 1.0;
+    fn ok_nonneg_f32(f: f64) -> bool => f.is_finite() && f >= 0.0 && (f as f32).is_finite();
 }
 
 pub(crate) fn reject_omitted_js_field(
@@ -21,9 +29,10 @@ pub(crate) fn reject_omitted_js_field(
     name: &str,
     prop_is_undefined: bool,
 ) -> Result<(), String> {
-    if parent_path == "perClassConf" {
-        return Err(format!("invalid options: perClassConf[{name}] must be a finite number in [0, 1]"));
-    }
+    bail_if!(
+        parent_path == "perClassConf",
+        format!("invalid options: perClassConf[{name}] must be a finite number in [0, 1]")
+    );
     if parent_path.is_empty() && !prop_is_undefined {
         match name {
             "perClassConf" => {
@@ -45,22 +54,11 @@ fn reject_omitted_if(
     prop_is_undefined: bool,
     matched: bool,
 ) -> Result<(), String> {
-    if parent_path.is_empty() && !prop_is_undefined && matched {
-        return Err(format!("invalid options: {name} cannot be a function, symbol, or undefined toJSON()"));
-    }
+    bail_if!(
+        parent_path.is_empty() && !prop_is_undefined && matched,
+        format!("invalid options: {name} cannot be a function, symbol, or undefined toJSON()")
+    );
     Ok(())
-}
-
-pub(crate) fn reject_omitted_world_plan_field(p: &str, n: &str, u: bool) -> Result<(), String> {
-    reject_omitted_if(p, n, u, has_key(WORLD_PLAN_KEYS, n))
-}
-
-pub(crate) fn reject_omitted_omni_plan_field(p: &str, n: &str, u: bool) -> Result<(), String> {
-    reject_omitted_if(p, n, u, has_key(WORLD_PLAN_KEYS, n) || has_key(OMNI_PLAN_EXTRA_KEYS, n))
-}
-
-fn map_f64(map: &Map<String, Value>, key: &str) -> Option<f64> {
-    map.get(key).filter(|v| !v.is_null()).and_then(Value::as_f64)
 }
 
 fn check_f64_unit_closed(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
@@ -77,29 +75,13 @@ fn check_f64_int(
     inc: bool,
     desc: impl std::fmt::Display,
 ) -> Result<(), String> {
-    if let Some(f) = map_f64(map, key)
-        && !is_int_in_range(f, min, max, inc)
-    {
-        return Err(format!("invalid options: {key} must be {desc}, got {f}"));
+    if let Some(f) = map_f64(map, key) {
+        bail_if!(
+            !is_int_in_range(f, min, max, inc),
+            format!("invalid options: {key} must be {desc}, got {f}")
+        );
     }
     Ok(())
-}
-
-pub(crate) fn check_bounded_int(map: &Map<String, Value>, key: &str, max: usize) -> Result<(), String> {
-    check_f64_int(map, key, 1.0, max as f64, true, format_args!("an integer in 1..={max}"))
-}
-
-fn ok_pos_f32(f: f64) -> bool {
-    f.is_finite() && f > 0.0 && (f as f32) > 0.0 && (f as f32).is_finite()
-}
-fn ok_unit(f: f64) -> bool {
-    f.is_finite() && (0.0..=1.0).contains(&f)
-}
-fn ok_half_open(f: f64) -> bool {
-    f.is_finite() && (0.0..1.0).contains(&f) && (f as f32) < 1.0
-}
-fn ok_nonneg_f32(f: f64) -> bool {
-    f.is_finite() && f >= 0.0 && (f as f32).is_finite()
 }
 
 fn check_keys(
@@ -109,10 +91,8 @@ fn check_keys(
     desc: &str,
 ) -> Result<(), String> {
     for &key in keys {
-        if let Some(f) = map_f64(map, key)
-            && !pred(f)
-        {
-            return Err(format!("invalid options: {key} must be {desc}, got {f}"));
+        if let Some(f) = map_f64(map, key) {
+            bail_if!(!pred(f), format!("invalid options: {key} must be {desc}, got {f}"));
         }
     }
     Ok(())
@@ -215,16 +195,14 @@ pub(crate) fn validate_track_option_f64_ranges(map: &Map<String, Value>) -> Resu
     )?;
     check_bounded_int(map, "deltaT", 1000)?;
     let eff_high = high.unwrap_or(0.5);
-    if let Some(l) = low
-        && l > eff_high
-    {
-        return Err(format!("invalid options: lowThresh ({l}) must not exceed highThresh ({eff_high})"));
-    }
-    if let Some(n) = new_tr
-        && n < eff_high
-    {
-        return Err(format!("invalid options: newTrackThresh ({n}) must be >= highThresh ({eff_high})"));
-    }
+    bail_if!(
+        low.is_some_and(|l| l > eff_high),
+        format!("invalid options: lowThresh ({}) must not exceed highThresh ({eff_high})", low.unwrap())
+    );
+    bail_if!(
+        new_tr.is_some_and(|n| n < eff_high),
+        format!("invalid options: newTrackThresh ({}) must be >= highThresh ({eff_high})", new_tr.unwrap())
+    );
     Ok(())
 }
 

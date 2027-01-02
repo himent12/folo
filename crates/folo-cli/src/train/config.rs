@@ -10,14 +10,20 @@ use crate::output::CliError;
 
 use super::invalid_config;
 
-/// `--max-hours` of a run on this machine, in seconds.
-pub(super) fn max_time_secs(args: &TrainArgs) -> Result<Option<f64>, CliError> {
-    let Some(h) = args.max_hours else { return Ok(None) };
-    invalid_if!(
-        !crate::cli::bounds::TRAIN_MAX_HOURS.contains_f64(h),
-        "--max-hours must be above 0 and at most 8760, got {h}"
-    );
-    Ok(Some(h * 3600.0))
+delegate_methods! {
+    /// `--max-hours` of a run on this machine, in seconds.
+    pub(super) fn max_time_secs(args: &TrainArgs) -> Result<Option<f64>, CliError> { let Some(h) = args.max_hours else { return Ok(None) }; invalid_if!(!crate::cli::bounds::TRAIN_MAX_HOURS.contains_f64(h), "--max-hours must be above 0 and at most 8760, got {h}"); Ok(Some(h * 3600.0)) }
+    /// Under `--recipe vit` and `--recipe convnext`, keeps the backbone of that kind that the transfer checkpoint
+    /// `weights` has instead of the scale default (an explicit `--set v2_vit_backbone=...` or
+    /// `--set v2_convnext_backbone=...` applied afterward still wins).
+    pub(super) fn apply_weights_backbone(cfg: &mut TrainConfig, recipe: crate::cli::RecipeArg, weights: &folo_nn::io::ModelConfig) { let (from, to) = match recipe { crate::cli::RecipeArg::Vit => (&weights.vit_backbone, &mut cfg.v2_vit_backbone), crate::cli::RecipeArg::ConvNeXt => (&weights.convnext_backbone, &mut cfg.v2_convnext_backbone), crate::cli::RecipeArg::Standard | crate::cli::RecipeArg::Frontier => return }; if from.is_some() { to.clone_from(from); } }
+    /// Whether `--set` gives `distill.<key>`, alone or in a `distill` object.
+    pub(super) fn sets_distill(sets: &[String], key: &str) -> bool { sets.iter().any(|s| s.split_once('=').is_some_and(|(k, raw)| match k.trim() { k if k.strip_prefix("distill.") == Some(key) => true, "distill" => serde_json::from_str::<serde_json::Value>(raw.trim()).ok().and_then(|val| val.as_object().map(|obj| obj.contains_key(key))).unwrap_or(false), _ => false })) }
+    /// Whether `--set` turns the start record on. The dataset is opened for it, before the other settings are known.
+    pub(super) fn sets_start_record(sets: &[String]) -> Result<bool, CliError> { let sets: Vec<String> = sets.iter().filter(|s| s.split_once('=').is_some_and(|(k, _)| k.trim() == "start_record")).cloned().collect(); Ok(apply_sets(TrainConfig::default(), &sets)?.start_record) }
+    fn seed_defaults(dst: &mut serde_json::Value, src: serde_json::Value) { if let (serde_json::Value::Object(d), serde_json::Value::Object(s)) = (dst, src) { for (k, val) in s { match d.get_mut(&k) { Some(existing) if existing.is_object() && val.is_object() => seed_defaults(existing, val), None => { d.insert(k, val); } _ => {} } } } }
+    /// Recursively merges `value` into `slot`, rejecting unknown object keys with their dotted path.
+    fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), String> { match (slot, value) { (serde_json::Value::Object(have), serde_json::Value::Object(given)) => { for (k, v) in given { let next = have.get_mut(&k).ok_or_else(|| k.clone())?; merge(next, v).map_err(|path| format!("{k}.{path}"))?; } Ok(()) } (slot, value) => { *slot = value; Ok(()) } } }
 }
 
 /// Builds the trainer config from flags, run `name`, `dataset`, `arch`, and `default_head`.
@@ -87,24 +93,6 @@ pub(super) fn config_of(
     })
 }
 
-/// Under `--recipe vit` and `--recipe convnext`, keeps the backbone of that kind that the transfer checkpoint
-/// `weights` has instead of the scale default (an explicit `--set v2_vit_backbone=...` or
-/// `--set v2_convnext_backbone=...` applied afterward still wins).
-pub(super) fn apply_weights_backbone(
-    cfg: &mut TrainConfig,
-    recipe: crate::cli::RecipeArg,
-    weights: &folo_nn::io::ModelConfig,
-) {
-    let (from, to) = match recipe {
-        crate::cli::RecipeArg::Vit => (&weights.vit_backbone, &mut cfg.v2_vit_backbone),
-        crate::cli::RecipeArg::ConvNeXt => (&weights.convnext_backbone, &mut cfg.v2_convnext_backbone),
-        crate::cli::RecipeArg::Standard | crate::cli::RecipeArg::Frontier => return,
-    };
-    if from.is_some() {
-        to.clone_from(from);
-    }
-}
-
 /// Keys whose flags have side effects beyond setting the field; `--set` refuses them.
 const FLAG_ONLY_KEYS: [(&str, &str); 6] = [
     ("name", "--name"),
@@ -114,41 +102,6 @@ const FLAG_ONLY_KEYS: [(&str, &str); 6] = [
     ("device", "--device"),
     ("amp", "--amp"),
 ];
-
-/// Whether `--set` gives `distill.<key>`, alone or in a `distill` object.
-pub(super) fn sets_distill(sets: &[String], key: &str) -> bool {
-    sets.iter().any(|s| {
-        s.split_once('=').is_some_and(|(k, raw)| match k.trim() {
-            k if k.strip_prefix("distill.") == Some(key) => true,
-            "distill" => serde_json::from_str::<serde_json::Value>(raw.trim())
-                .ok()
-                .and_then(|val| val.as_object().map(|obj| obj.contains_key(key)))
-                .unwrap_or(false),
-            _ => false,
-        })
-    })
-}
-
-/// Whether `--set` turns the start record on. The dataset is opened for it, before the other settings are known.
-pub(super) fn sets_start_record(sets: &[String]) -> Result<bool, CliError> {
-    let of_it = |s: &&String| s.split_once('=').is_some_and(|(key, _)| key.trim() == "start_record");
-    let sets: Vec<String> = sets.iter().filter(of_it).cloned().collect();
-    Ok(apply_sets(TrainConfig::default(), &sets)?.start_record)
-}
-
-fn seed_defaults(dst: &mut serde_json::Value, src: serde_json::Value) {
-    if let (serde_json::Value::Object(d), serde_json::Value::Object(s)) = (dst, src) {
-        for (k, val) in s {
-            match d.get_mut(&k) {
-                Some(existing) if existing.is_object() && val.is_object() => seed_defaults(existing, val),
-                None => {
-                    d.insert(k, val);
-                }
-                _ => {}
-            }
-        }
-    }
-}
 
 /// Applies `--set KEY=VALUE` dotted overrides onto `cfg` (JSON if parseable, else string; objects merge).
 pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfig, CliError> {
@@ -300,35 +253,13 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     Ok(out)
 }
 
-/// Recursively merges `value` into `slot`, rejecting unknown object keys with their dotted path.
-fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), String> {
-    match (slot, value) {
-        (serde_json::Value::Object(have), serde_json::Value::Object(given)) => {
-            for (k, v) in given {
-                let next = have.get_mut(&k).ok_or_else(|| k.clone())?;
-                merge(next, v).map_err(|path| format!("{k}.{path}"))?;
-            }
-            Ok(())
-        }
-        (slot, value) => {
-            *slot = value;
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn set(base: TrainConfig, sets: &[&str]) -> TrainConfig {
-        let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
-        apply_sets(base, &sets).unwrap()
-    }
-
-    fn set_err(base: TrainConfig, sets: &[&str]) -> CliError {
-        let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
-        apply_sets(base, &sets).unwrap_err()
+    delegate_methods! {
+        fn set(base: TrainConfig, sets: &[&str]) -> TrainConfig { apply_sets(base, &sets.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap() }
+        fn set_err(base: TrainConfig, sets: &[&str]) -> CliError { apply_sets(base, &sets.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_err() }
     }
 
     #[test]
@@ -498,90 +429,84 @@ mod tests {
         const BAD_INT: &[&str] = &["-1", "1.5", "nope", "null"];
         const BAD_FLT: &[&str] = &["NaN", "nope", "null"];
 
-        let (c, z) = check_skip_default_key(v1_n, "save_every_steps", &["5"], "0", &[], BAD_INT);
-        assert_eq!((c.save_every_steps, z.save_every_steps), (5, 0));
-
-        let (c, z) = check_skip_default_key(v2_n, "transfer_match_classes", &["true"], "false", &[], &[]);
-        assert!(c.transfer_match_classes && !z.transfer_match_classes);
-
-        let (c, z) =
-            check_skip_default_key(v2_l, "grad_checkpoint", &["true"], "false", &[], &["1", "nope", "null"]);
-        assert!(c.grad_checkpoint && !z.grad_checkpoint);
-
-        let (c, z) = check_skip_default_key(v2_n, "aux_head_gain", &["0.3"], "0.0", &[], &[]);
-        assert!((c.aux_head_gain - 0.3).abs() < 1e-6 && z.aux_head_gain == 0.0);
+        type BaseFn<'a> = &'a dyn Fn() -> TrainConfig;
+        type CheckFn = fn(&TrainConfig, &TrainConfig);
+        type SkipCase<'a> =
+            (BaseFn<'a>, &'a str, &'a [&'a str], &'a str, &'a [&'a str], &'a [&'a str], CheckFn);
+        let cases: &[SkipCase<'_>] = &[
+            (&v1_n, "save_every_steps", &["5"], "0", &[], BAD_INT, |c, z| {
+                assert_eq!((c.save_every_steps, z.save_every_steps), (5, 0))
+            }),
+            (&v2_n, "transfer_match_classes", &["true"], "false", &[], &[], |c, z| {
+                assert!(c.transfer_match_classes && !z.transfer_match_classes)
+            }),
+            (&v2_l, "grad_checkpoint", &["true"], "false", &[], &["1", "nope", "null"], |c, z| {
+                assert!(c.grad_checkpoint && !z.grad_checkpoint)
+            }),
+            (&v2_n, "aux_head_gain", &["0.3"], "0.0", &[], &[], |c, z| {
+                assert!((c.aux_head_gain - 0.3).abs() < 1e-6 && z.aux_head_gain == 0.0)
+            }),
+            (&mk_sparse, "sparse_aux_gain", &["0.5", "1.0"], "0.0", &["-0.1", "10.5"], BAD_FLT, |c, z| {
+                assert!((c.sparse_aux_gain - 0.5).abs() < 1e-6 && z.sparse_aux_gain == 0.0)
+            }),
+            (&mk_sparse, "sparse_cdn_gain", &["0.75", "2.0"], "0.0", &["-0.1", "10.5"], BAD_FLT, |c, z| {
+                assert!((c.sparse_cdn_gain - 0.75).abs() < 1e-6 && z.sparse_cdn_gain == 0.0)
+            }),
+            (&mk_sparse, "sparse_cdn_groups", &["3", "8"], "5", &["0", "11"], BAD_INT, |c, z| {
+                assert_eq!((c.sparse_cdn_groups, z.sparse_cdn_groups), (3, 5))
+            }),
+            (
+                &v1_n,
+                "loss.pseudo_weight_gamma",
+                &["1.0", "10.0"],
+                "0.0",
+                &["-0.1", "10.1"],
+                BAD_FLT,
+                |c, z| {
+                    assert_eq!((c.loss.pseudo_weight_gamma, z.loss.pseudo_weight_gamma), (1.0, 0.0));
+                    assert_eq!(serde_json::to_value(c).unwrap()["loss"]["pseudo_weight_gamma"], json!(1.0));
+                },
+            ),
+            (
+                &v1_n,
+                "loss.pseudo_ignore_below",
+                &["0.25", "0.75"],
+                "0.0",
+                &["-0.1", "1.0", "1.5"],
+                BAD_FLT,
+                |c, z| {
+                    assert_eq!((c.loss.pseudo_ignore_below, z.loss.pseudo_ignore_below), (0.25, 0.0));
+                    assert_eq!(serde_json::to_value(c).unwrap()["loss"]["pseudo_ignore_below"], json!(0.25));
+                },
+            ),
+            (&v1_n, "keep_last_epochs", &["5", "100"], "0", &["101"], BAD_INT, |c, z| {
+                assert_eq!((c.keep_last_epochs, z.keep_last_epochs), (5, 0))
+            }),
+            (&v1_n, "repeat_factor_t", &["0.005", "1.0"], "0.0", &["-0.1", "1.5"], BAD_FLT, |c, z| {
+                assert!((c.repeat_factor_t - 0.005).abs() < 1e-7 && z.repeat_factor_t == 0.0)
+            }),
+            (
+                &with_teachers,
+                "distill.teacher_weights",
+                &["[0.6,0.4]"],
+                "null",
+                &["[]", "[0.0,1.0]", "[-0.5,1.0]"],
+                &["nope", "0.5", r#"[0.6,"bad"]"#],
+                |c, z| {
+                    assert_eq!(
+                        c.distill.as_ref().unwrap().teacher_weights.as_deref(),
+                        Some(&[0.6f32, 0.4][..])
+                    );
+                    assert_eq!(z.distill.as_ref().unwrap().teacher_weights, None);
+                },
+            ),
+        ];
+        for &(base, key, valid, def, bad_v, bad_p, check) in cases {
+            let (c, z) = check_skip_default_key(base, key, valid, def, bad_v, bad_p);
+            check(&c, &z);
+        }
         let v1_ok = set(v1_n(), &["aux_head_gain=0.3"]);
         assert!(v1_ok.validate().is_ok() && (v1_ok.aux_head_gain - 0.3).abs() < 1e-6);
-
-        let (c, z) = check_skip_default_key(
-            mk_sparse,
-            "sparse_aux_gain",
-            &["0.5", "1.0"],
-            "0.0",
-            &["-0.1", "10.5"],
-            BAD_FLT,
-        );
-        assert!((c.sparse_aux_gain - 0.5).abs() < 1e-6 && z.sparse_aux_gain == 0.0);
-        let (c, z) = check_skip_default_key(
-            mk_sparse,
-            "sparse_cdn_gain",
-            &["0.75", "2.0"],
-            "0.0",
-            &["-0.1", "10.5"],
-            BAD_FLT,
-        );
-        assert!((c.sparse_cdn_gain - 0.75).abs() < 1e-6 && z.sparse_cdn_gain == 0.0);
-        let (c, z) =
-            check_skip_default_key(mk_sparse, "sparse_cdn_groups", &["3", "8"], "5", &["0", "11"], BAD_INT);
-        assert_eq!((c.sparse_cdn_groups, z.sparse_cdn_groups), (3, 5));
-
-        let (c, z) = check_skip_default_key(
-            v1_n,
-            "loss.pseudo_weight_gamma",
-            &["1.0", "10.0"],
-            "0.0",
-            &["-0.1", "10.1"],
-            BAD_FLT,
-        );
-        assert_eq!((c.loss.pseudo_weight_gamma, z.loss.pseudo_weight_gamma), (1.0, 0.0));
-        assert_eq!(serde_json::to_value(&c).unwrap()["loss"]["pseudo_weight_gamma"], json!(1.0));
-
-        let (c, z) = check_skip_default_key(
-            v1_n,
-            "loss.pseudo_ignore_below",
-            &["0.25", "0.75"],
-            "0.0",
-            &["-0.1", "1.0", "1.5"],
-            BAD_FLT,
-        );
-        assert_eq!((c.loss.pseudo_ignore_below, z.loss.pseudo_ignore_below), (0.25, 0.0));
-        assert_eq!(serde_json::to_value(&c).unwrap()["loss"]["pseudo_ignore_below"], json!(0.25));
-
-        let (c, z) = check_skip_default_key(v1_n, "keep_last_epochs", &["5", "100"], "0", &["101"], BAD_INT);
-        assert_eq!((c.keep_last_epochs, z.keep_last_epochs), (5, 0));
-
-        let (c, z) = check_skip_default_key(
-            v1_n,
-            "repeat_factor_t",
-            &["0.005", "1.0"],
-            "0.0",
-            &["-0.1", "1.5"],
-            BAD_FLT,
-        );
-        assert!((c.repeat_factor_t - 0.005).abs() < 1e-7 && z.repeat_factor_t == 0.0);
-
-        let bad_w = &["[]", "[0.0,1.0]", "[-0.5,1.0]"];
-        let bad_p = &["nope", "0.5", r#"[0.6,"bad"]"#];
-        let (c, z) = check_skip_default_key(
-            with_teachers,
-            "distill.teacher_weights",
-            &["[0.6,0.4]"],
-            "null",
-            bad_w,
-            bad_p,
-        );
-        assert_eq!(c.distill.as_ref().unwrap().teacher_weights.as_deref(), Some(&[0.6f32, 0.4][..]));
-        assert_eq!(z.distill.as_ref().unwrap().teacher_weights, None);
         assert_eq!(set_err(v2_n(), &["distill.teacher_weights=[0.6,0.4]"]).code, "invalid_config");
     }
 

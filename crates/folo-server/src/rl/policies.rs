@@ -265,69 +265,65 @@ mod tests {
         .with_reward_done(true);
         let omni = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(3)).unwrap();
         let meta = OmniWeightsMeta::new(mcfg, OdeSolver::Euler, 1, Some(data_space)).unwrap();
+        let reg =
+            |name: &str, run_id: &str, base_id: String, kind, base_name: String, mean, p_path, p_save| {
+                policies
+                    .register_trained(RegisterTrainedPolicy {
+                        name: name.into(),
+                        run_id: run_id.into(),
+                        base_model_id: base_id,
+                        base_model_kind: kind,
+                        base_model_name: base_name,
+                        env_ids: vec!["builtin:arena".into()],
+                        action_space: action_space.clone(),
+                        mean_return: Some(mean),
+                        resolution: [32, 32],
+                        classes: vec!["player".into()],
+                        src_weights: &src_pol,
+                        parent_omni_path: p_path,
+                        parent_omni_to_save: p_save,
+                        vae_path: None,
+                    })
+                    .unwrap()
+            };
 
-        let pol1 = policies
-            .register_trained(RegisterTrainedPolicy {
-                name: "pol-1".into(),
-                run_id: "rlrun_1".into(),
-                base_model_id: "detect:m_1".into(),
-                base_model_kind: RlBaseModelKind::Detect,
-                base_model_name: "det".into(),
-                env_ids: vec!["builtin:arena".into()],
-                action_space: action_space.clone(),
-                mean_return: Some(1.0),
-                resolution: [32, 32],
-                classes: vec!["player".into()],
-                src_weights: &src_pol,
-                parent_omni_path: None,
-                parent_omni_to_save: Some((&omni, &meta)),
-                vae_path: None,
-            })
-            .unwrap();
-        let rec1 = policies.find_record(&pol1.id).unwrap();
-        let owned_omni = PathBuf::from(rec1.parent_omni_path.as_deref().unwrap());
+        let pol1 = reg(
+            "pol-1",
+            "rlrun_1",
+            "detect:m_1".into(),
+            RlBaseModelKind::Detect,
+            "det".into(),
+            1.0,
+            None,
+            Some((&omni, &meta)),
+        );
+        let owned_omni =
+            PathBuf::from(policies.find_record(&pol1.id).unwrap().parent_omni_path.as_deref().unwrap());
         assert!(owned_omni.is_file());
 
-        // Pin policy 1 twice (e.g. two queued continuation runs) and verify delete returns 409.
-        let pin_a = policies.pin(&pol1.id).unwrap();
-        let pin_b = policies.pin(&pol1.id).unwrap();
+        let (pin_a, pin_b) = (policies.pin(&pol1.id).unwrap(), policies.pin(&pol1.id).unwrap());
         let err = policies.delete(&pol1.id).unwrap_err();
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.body.code, "run_active");
+        assert_eq!((err.status, err.body.code.as_str()), (StatusCode::CONFLICT, "run_active"));
         assert!(owned_omni.is_file());
 
         drop(pin_a);
-        // Still pinned by pin_b.
         assert_eq!(policies.delete(&pol1.id).unwrap_err().status, StatusCode::CONFLICT);
 
-        // Register child policy 2 referencing pol1's owned `.omni.folo`, then unpin pol1.
-        let pol2 = policies
-            .register_trained(RegisterTrainedPolicy {
-                name: "pol-2".into(),
-                run_id: "rlrun_2".into(),
-                base_model_id: format!("omni-rl:{}", pol1.id),
-                base_model_kind: RlBaseModelKind::OmniRl,
-                base_model_name: pol1.name.clone(),
-                env_ids: vec!["builtin:arena".into()],
-                action_space,
-                mean_return: Some(2.0),
-                resolution: [32, 32],
-                classes: vec!["player".into()],
-                src_weights: &src_pol,
-                parent_omni_path: Some(owned_omni.clone()),
-                parent_omni_to_save: None,
-                vae_path: None,
-            })
-            .unwrap();
+        let pol2 = reg(
+            "pol-2",
+            "rlrun_2",
+            format!("omni-rl:{}", pol1.id),
+            RlBaseModelKind::OmniRl,
+            pol1.name.clone(),
+            2.0,
+            Some(owned_omni.clone()),
+            None,
+        );
         drop(pin_b);
 
-        // Now deleting pol1 succeeds, while the shared `.omni.folo` stays intact for pol2.
         policies.delete(&pol1.id).unwrap();
-        assert!(owned_omni.is_file(), "shared .omni.folo must stay alive while pol2 references it");
-        assert!(policies.find_record(&pol1.id).is_none());
-
-        // Deleting pol2 cleans up the now-orphaned `.omni.folo`.
+        assert!(owned_omni.is_file() && policies.find_record(&pol1.id).is_none());
         policies.delete(&pol2.id).unwrap();
-        assert!(!owned_omni.exists(), "orphaned .omni.folo should be removed after pol2 is deleted");
+        assert!(!owned_omni.exists());
     }
 }

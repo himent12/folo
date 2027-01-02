@@ -46,17 +46,73 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "credentials",
 ];
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+delegate_methods! {
+    fn hex_val(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None } }
+    fn percent_decode_key(key: &str) -> String { percent_decode(key, true) }
+    fn is_sensitive_query_key(key: &str) -> bool {
+        let key = percent_decode_key(key).trim().to_ascii_lowercase();
+        SENSITIVE_QUERY_KEYS.contains(&key.as_str()) || SENSITIVE_QUERY_KEY_ENDINGS.iter().any(|ending| key.ends_with(ending))
     }
-}
-
-fn percent_decode_key(key: &str) -> String {
-    percent_decode(key, true)
+    /// Replaces the values of sensitive keys in `a=1&b=2`.
+    fn redact_pairs(query: &str) -> String {
+        query.split('&').map(|pair| match pair.split_once('=') { Some((k, v)) if is_sensitive_query_key(k) && !v.is_empty() => format!("{k}=***"), _ => pair.to_string() }).collect::<Vec<_>>().join("&")
+    }
+    fn url_authority_at(without_frag: &str) -> Option<(usize, usize)> {
+        let auth_start = without_frag.find("://")? + 3;
+        let rest = &without_frag[auth_start..];
+        let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        Some((auth_start, auth_start + rest[..auth_end].rfind('@')?))
+    }
+    /// An image URL without its credentials, query values and fragment. Image links are often signed, and the names of
+    /// the parameters that sign them depend on the host.
+    pub(super) fn redact_image_url(url: &str) -> String {
+        let without_frag = url.split('#').next().unwrap_or(url);
+        let Some((base, query)) = without_frag.split_once('?') else { return redact_url(without_frag) };
+        let redact = |pair: &str| match pair.split_once('=') { Some((key, _)) => format!("{key}=***"), None if pair.is_empty() => String::new(), None => "***".to_string() };
+        format!("{}?{}", redact_url(base), query.split('&').map(redact).collect::<Vec<_>>().join("&"))
+    }
+    /// Checks whether an `io::Error` represents a timeout or wrapped `ureq::Error::Timeout`.
+    pub(super) fn is_timeout_io(err: &std::io::Error) -> bool {
+        matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) || err.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()).is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
+    }
+    /// Describe an MJPEG read failure or timeout using the redacted URL and the part being read.
+    pub(super) fn read_io_err(prefix: &str, safe_url: &str, noun: &str, e: std::io::Error) -> CliError {
+        let detail = redact_urls_in_text(&e.to_string());
+        rt_err("stream_error", if is_timeout_io(&e) { format!("{prefix} {safe_url} timed out while waiting for {noun} data: {detail}") } else { format!("{prefix} {safe_url} read error: {detail}") })
+    }
+    /// Checks whether `bytes` begins with a JPEG SOI marker and is truncated.
+    pub(super) fn is_truncated_jpeg(bytes: &[u8]) -> bool { bytes.starts_with(&[0xFF, 0xD8]) && (bytes.len() < 4 || folo_data::jpeg_truncated(bytes)) }
+    fn url_has_userinfo(url: &str) -> bool { url_authority_at(url.split(['?', '#']).next().unwrap_or(url)).is_some() }
+    /// The last segment of a URL's path, still percent-encoded. `None` when the URL has no path.
+    fn url_last_segment(url: &str) -> Option<&str> {
+        let without_frag = url.split(['?', '#']).next().unwrap_or("");
+        match without_frag.find("://") { Some(idx) => without_frag[idx + 3..].split_once('/')?.1, None => without_frag }.rsplit('/').next()
+    }
+    /// The decoded file name of a URL. It can hold any character, so it is not safe as a path.
+    fn url_file_name(url: &str) -> Option<String> { url_last_segment(url).map(|segment| percent_decode(segment, false)) }
+    /// The stem and extension of the image that a URL names. The stem can still hold any character.
+    pub(super) fn url_image_name(url: &str) -> Option<(String, String)> {
+        let name = url_file_name(url)?;
+        let (stem, ext) = name.rsplit_once('.')?;
+        let is_image = ext.bytes().all(|b| b.is_ascii_alphanumeric()) && folo_data::is_image_path(Path::new(&format!("x.{ext}")));
+        (is_image && !stem.is_empty()).then(|| (stem.to_string(), ext.to_string()))
+    }
+    fn url_has_video_ext(url: &str) -> bool {
+        url_last_segment(url).and_then(|s| s.rsplit_once('.')).is_some_and(|(_, ext)| HTTP_VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v)))
+    }
+    fn image_too_large(safe_url: &str, max_bytes: usize) -> CliError { rt_err("payload_too_large", format!("HTTP image from {safe_url} exceeds the {max_bytes} byte limit")) }
+    /// Refuses an image whose `Content-Length` is over the limit before reading any of it.
+    fn check_image_length(res: &Response, safe_url: &str, max_bytes: usize) -> Result<(), CliError> {
+        let length = res.headers().get("content-length").and_then(|v| v.to_str().ok()).unwrap_or("").trim();
+        bail_if!(!length.is_empty() && length.bytes().all(|b| b.is_ascii_digit()) && length.parse::<usize>().map_or(true, |len| len > max_bytes), image_too_large(safe_url, max_bytes));
+        Ok(())
+    }
+    fn read_image_body(reader: impl Read, safe_url: &str, max_bytes: usize) -> Result<Vec<u8>, CliError> {
+        let mut buf = Vec::new();
+        reader.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| read_io_err("image", safe_url, "image", e))?;
+        bail_if!(buf.len() > max_bytes, image_too_large(safe_url, max_bytes));
+        Ok(buf)
+    }
 }
 
 fn percent_decode(text: &str, plus_is_space: bool) -> String {
@@ -82,29 +138,6 @@ fn percent_decode(text: &str, plus_is_space: bool) -> String {
 const SENSITIVE_QUERY_KEY_ENDINGS: &[&str] =
     &["signature", "credential", "token", "secret", "password", "key"];
 
-fn is_sensitive_query_key(key: &str) -> bool {
-    let key = percent_decode_key(key).trim().to_ascii_lowercase();
-    SENSITIVE_QUERY_KEYS.contains(&key.as_str())
-        || SENSITIVE_QUERY_KEY_ENDINGS.iter().any(|ending| key.ends_with(ending))
-}
-
-/// Replaces the values of sensitive keys in `a=1&b=2`.
-fn redact_pairs(query: &str) -> String {
-    let redact = |pair: &str| match pair.split_once('=') {
-        Some((k, v)) if is_sensitive_query_key(k) && !v.is_empty() => format!("{k}=***"),
-        _ => pair.to_string(),
-    };
-    query.split('&').map(redact).collect::<Vec<_>>().join("&")
-}
-
-fn url_authority_at(without_frag: &str) -> Option<(usize, usize)> {
-    let auth_start = without_frag.find("://")? + 3;
-    let rest = &without_frag[auth_start..];
-    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let at = rest[..auth_end].rfind('@')?;
-    Some((auth_start, auth_start + at))
-}
-
 /// Redacts embedded credentials (`user:pass@`) and sensitive query tokens in a URL before printing or recording it.
 pub(super) fn redact_url(url: &str) -> String {
     let (without_frag, frag) = match url.find('#') {
@@ -123,19 +156,6 @@ pub(super) fn redact_url(url: &str) -> String {
         out.push_str(&redact_pairs(frag));
     }
     out
-}
-
-/// An image URL without its credentials, query values and fragment. Image links are often signed, and the names of
-/// the parameters that sign them depend on the host.
-pub(super) fn redact_image_url(url: &str) -> String {
-    let without_frag = url.split('#').next().unwrap_or(url);
-    let Some((base, query)) = without_frag.split_once('?') else { return redact_url(without_frag) };
-    let redact = |pair: &str| match pair.split_once('=') {
-        Some((key, _)) => format!("{key}=***"),
-        None if pair.is_empty() => String::new(),
-        None => "***".to_string(),
-    };
-    format!("{}?{}", redact_url(base), query.split('&').map(redact).collect::<Vec<_>>().join("&"))
 }
 
 /// Extracts non-empty credential / sensitive query values (both raw and percent-decoded) from a URL,
@@ -228,35 +248,6 @@ fn sanitize_connect_error(err: &ureq::Error, raw_url: &str, safe_url: &str) -> S
     }
 }
 
-pub(super) fn is_timeout_io(err: &std::io::Error) -> bool {
-    matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
-        || err
-            .get_ref()
-            .and_then(|i| i.downcast_ref::<ureq::Error>())
-            .is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
-}
-
-/// Describe an MJPEG read failure or timeout using the redacted URL and the part being read.
-pub(super) fn read_io_err(prefix: &str, safe_url: &str, noun: &str, e: std::io::Error) -> CliError {
-    let detail = redact_urls_in_text(&e.to_string());
-    rt_err(
-        "stream_error",
-        if is_timeout_io(&e) {
-            format!("{prefix} {safe_url} timed out while waiting for {noun} data: {detail}")
-        } else {
-            format!("{prefix} {safe_url} read error: {detail}")
-        },
-    )
-}
-
-pub(super) fn is_truncated_jpeg(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xFF, 0xD8]) && (bytes.len() < 4 || folo_data::jpeg_truncated(bytes))
-}
-
-fn url_has_userinfo(url: &str) -> bool {
-    url_authority_at(url.split(['?', '#']).next().unwrap_or(url)).is_some()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum HttpStreamKind {
     Multipart { boundary: String },
@@ -265,37 +256,6 @@ pub(super) enum HttpStreamKind {
 }
 
 const HTTP_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "webm", "avi", "m4v", "m3u8", "mpd", "ts"];
-
-/// The last segment of a URL's path, still percent-encoded. `None` when the URL has no path.
-fn url_last_segment(url: &str) -> Option<&str> {
-    let without_frag = url.split(['?', '#']).next().unwrap_or("");
-    let path = match without_frag.find("://") {
-        Some(idx) => without_frag[idx + 3..].split_once('/')?.1,
-        None => without_frag,
-    };
-    path.rsplit('/').next()
-}
-
-/// The decoded file name of a URL. It can hold any character, so it is not safe as a path.
-fn url_file_name(url: &str) -> Option<String> {
-    url_last_segment(url).map(|segment| percent_decode(segment, false))
-}
-
-/// The stem and extension of the image that a URL names. The stem can still hold any character.
-pub(super) fn url_image_name(url: &str) -> Option<(String, String)> {
-    let name = url_file_name(url)?;
-    let (stem, ext) = name.rsplit_once('.')?;
-    let is_image = ext.bytes().all(|b| b.is_ascii_alphanumeric())
-        && folo_data::is_image_path(Path::new(&format!("x.{ext}")));
-    (is_image && !stem.is_empty()).then(|| (stem.to_string(), ext.to_string()))
-}
-
-fn url_has_video_ext(url: &str) -> bool {
-    let Some((_, ext)) = url_last_segment(url).and_then(|segment| segment.rsplit_once('.')) else {
-        return false;
-    };
-    HTTP_VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v))
-}
 
 fn split_ct_params(raw: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -376,32 +336,6 @@ pub(super) fn parse_content_type(raw: &str) -> Result<HttpStreamKind, String> {
             "unsupported Content-Type `{media}` (expected `multipart/x-mixed-replace`, `image/*`, or `video/*`)"
         ))
     }
-}
-
-fn image_too_large(safe_url: &str, max_bytes: usize) -> CliError {
-    rt_err("payload_too_large", format!("HTTP image from {safe_url} exceeds the {max_bytes} byte limit"))
-}
-
-/// Refuses an image whose `Content-Length` is over the limit before reading any of it.
-fn check_image_length(res: &Response, safe_url: &str, max_bytes: usize) -> Result<(), CliError> {
-    let length = res.headers().get("content-length").and_then(|v| v.to_str().ok()).unwrap_or("").trim();
-    if !length.is_empty()
-        && length.bytes().all(|b| b.is_ascii_digit())
-        && length.parse::<usize>().map_or(true, |len| len > max_bytes)
-    {
-        return Err(image_too_large(safe_url, max_bytes));
-    }
-    Ok(())
-}
-
-fn read_image_body(reader: impl Read, safe_url: &str, max_bytes: usize) -> Result<Vec<u8>, CliError> {
-    let mut buf = Vec::new();
-    reader
-        .take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| read_io_err("image", safe_url, "image", e))?;
-    bail_if!(buf.len() > max_bytes, image_too_large(safe_url, max_bytes));
-    Ok(buf)
 }
 
 /// A slow server that never exceeds the read timeout still has to finish within this many of them.

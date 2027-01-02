@@ -5,6 +5,32 @@
 //! [`VERSION`] and [`WEIGHTS_REPO`]. Every command's implementation is a private module of the binary;
 //! `crates/folo-cli/README.md` maps each subcommand to its file.
 
+/// Generate thin forwarding or compact-bodied functions/methods without repetitive formatting overhead.
+macro_rules! delegate_methods {
+    () => {};
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        delegate_methods!(@gen [$($head)*] [$($g)* $t] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis const fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+}
+
 pub mod cli;
 
 /// `folo --version`: the workspace version, the commit and the build date (see build.rs).

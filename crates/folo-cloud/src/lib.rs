@@ -26,6 +26,39 @@ macro_rules! bail_if {
     };
 }
 
+/// Generate thin forwarding or expression-bodied methods/functions without repetitive braces.
+macro_rules! delegate_methods {
+    () => {};
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        delegate_methods!(@gen [$($head)*] [$($g)* $t] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+}
+
 pub mod bootstrap;
 pub mod colab;
 #[cfg(test)]
@@ -255,19 +288,13 @@ impl From<BTreeMap<String, String>> for Values {
 }
 
 impl Values {
-    /// The value of `key`, if it was given.
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(String::as_str)
-    }
-
-    /// The value of `key`, or an [`ErrorKind::Invalid`] error naming it.
-    pub fn require(&self, key: &str) -> Result<&str> {
-        self.get(key).ok_or_else(|| Error::new(ErrorKind::Invalid, format!("`{key}` is required")))
-    }
-
-    /// Every value, for the connection file.
-    pub fn as_map(&self) -> &BTreeMap<String, String> {
-        &self.0
+    delegate_methods! {
+        /// The value of `key`, if it was given.
+        pub fn get(&self, key: &str) -> Option<&str> => self.0.get(key).map(String::as_str);
+        /// The value of `key`, or an [`ErrorKind::Invalid`] error naming it.
+        pub fn require(&self, key: &str) -> Result<&str> => self.get(key).ok_or_else(|| Error::new(ErrorKind::Invalid, format!("`{key}` is required")));
+        /// Every value, for the connection file.
+        pub fn as_map(&self) -> &BTreeMap<String, String> => &self.0;
     }
 }
 
@@ -355,14 +382,11 @@ pub enum InstanceState {
 }
 
 impl InstanceState {
-    /// A running worker reachable at `url` with the default public TLS roots.
-    pub fn running(url: impl Into<String>) -> InstanceState {
-        InstanceState::Running { url: url.into(), tls_ca_pem: None }
-    }
-
-    /// True when the provider reports the instance is no longer running (`Stopped` or `Gone`): terminated, failed, or preempted.
-    pub fn is_lost(&self) -> bool {
-        matches!(self, InstanceState::Stopped | InstanceState::Gone)
+    delegate_methods! {
+        /// A running worker reachable at `url` with the default public TLS roots.
+        pub fn running(url: impl Into<String>) -> InstanceState => InstanceState::Running { url: url.into(), tls_ca_pem: None };
+        /// True when the provider reports the instance is no longer running (`Stopped` or `Gone`): terminated, failed, or preempted.
+        pub fn is_lost(&self) -> bool => matches!(self, InstanceState::Stopped | InstanceState::Gone);
     }
 }
 
@@ -376,48 +400,27 @@ pub trait Provider: Send + Sync {
     fn check(&self, values: &Values) -> Result<Account>;
     /// What the connection can run on now, cheapest first (offers without a price first).
     fn offers(&self, values: &Values) -> Result<Vec<CloudOffer>>;
-    /// For a provider that does not provision ([`CloudProvider::provisions`] false): the worker that already runs. `None` for providers that launch instances.
-    fn fixed_endpoint(&self, _values: &Values) -> Option<Endpoint> {
-        None
-    }
-    /// Launches an instance that runs the worker ([`bootstrap::script`]) and returns the provider's id of it.
-    fn launch(&self, _values: &Values, _spec: &LaunchSpec) -> Result<String> {
-        Err(self.does_not_provision())
-    }
-    /// Whether this connection can provision a group of dedicated Colab workers.
-    fn supports_swarm(&self) -> bool {
-        false
-    }
-    /// Checks the account's paid compute units before starting or continuing a Colab swarm.
-    fn check_swarm_balance(&self, _values: &Values) -> Result<()> {
-        Err(Error::new(ErrorKind::Invalid, "swarm training requires Google Colab"))
-    }
-    /// Launches a dedicated Colab worker. Check cancellation while polling an allocation.
-    /// An unresolved allocation must return `Unavailable` so the ledger keeps looking for it.
-    fn launch_swarm_worker(
-        &self,
-        _values: &Values,
-        _spec: &LaunchSpec,
-        _cancelled: &dyn Fn() -> bool,
-    ) -> Result<String> {
-        Err(Error::new(ErrorKind::Invalid, "swarm training requires Google Colab"))
-    }
-    /// Where the instance `provider_ref` is.
-    fn state(&self, _values: &Values, _provider_ref: &str) -> Result<InstanceState> {
-        Err(self.does_not_provision())
-    }
-    /// The provider's ids of the live instances named exactly `name` (normally none or one): how a launch whose answer was lost is found again.
-    fn find(&self, _values: &Values, _name: &str) -> Result<Vec<String>> {
-        Err(self.does_not_provision())
-    }
-    /// Terminates the instance `provider_ref` for good. `Ok` once the provider no longer has it, also when it was gone before the call.
-    fn terminate(&self, _values: &Values, _provider_ref: &str) -> Result<()> {
-        Err(self.does_not_provision())
-    }
-    /// The error of a provisioning call on a provider that does not provision.
-    #[doc(hidden)]
-    fn does_not_provision(&self) -> Error {
-        Error::new(ErrorKind::Invalid, format!("{} does not launch instances", self.info().name))
+    delegate_methods! {
+        /// For a provider that does not provision ([`CloudProvider::provisions`] false): the worker that already runs. `None` for providers that launch instances.
+        fn fixed_endpoint(&self, _values: &Values) -> Option<Endpoint> => None;
+        /// Launches an instance that runs the worker ([`bootstrap::script`]) and returns the provider's id of it.
+        fn launch(&self, _values: &Values, _spec: &LaunchSpec) -> Result<String> => Err(self.does_not_provision());
+        /// Whether this connection can provision a group of dedicated Colab workers.
+        fn supports_swarm(&self) -> bool => false;
+        /// Checks the account's paid compute units before starting or continuing a Colab swarm.
+        fn check_swarm_balance(&self, _values: &Values) -> Result<()> => Err(Error::new(ErrorKind::Invalid, "swarm training requires Google Colab"));
+        /// Launches a dedicated Colab worker. Check cancellation while polling an allocation.
+        /// An unresolved allocation must return `Unavailable` so the ledger keeps looking for it.
+        fn launch_swarm_worker(&self, _values: &Values, _spec: &LaunchSpec, _cancelled: &dyn Fn() -> bool) -> Result<String> => Err(Error::new(ErrorKind::Invalid, "swarm training requires Google Colab"));
+        /// Where the instance `provider_ref` is.
+        fn state(&self, _values: &Values, _provider_ref: &str) -> Result<InstanceState> => Err(self.does_not_provision());
+        /// The provider's ids of the live instances named exactly `name` (normally none or one): how a launch whose answer was lost is found again.
+        fn find(&self, _values: &Values, _name: &str) -> Result<Vec<String>> => Err(self.does_not_provision());
+        /// Terminates the instance `provider_ref` for good. `Ok` once the provider no longer has it, also when it was gone before the call.
+        fn terminate(&self, _values: &Values, _provider_ref: &str) -> Result<()> => Err(self.does_not_provision());
+        /// The error of a provisioning call on a provider that does not provision.
+        #[doc(hidden)]
+        fn does_not_provision(&self) -> Error => Error::new(ErrorKind::Invalid, format!("{} does not launch instances", self.info().name));
     }
 }
 

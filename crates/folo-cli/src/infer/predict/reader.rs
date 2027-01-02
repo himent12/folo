@@ -41,15 +41,12 @@ pub(super) struct FrameCounts {
 }
 
 impl FrameCounts {
-    /// Also counts the frames that `--vid-stride` skips and those that were [dropped](Self::dropped), but not one that
-    /// was read ahead and never used.
-    pub(super) fn read(&self) -> usize {
-        self.read.load(Ordering::Relaxed)
-    }
-
-    /// Frames that [`Reading::Newest`] left out because a newer one came or the run ended.
-    pub(super) fn dropped(&self) -> usize {
-        self.dropped.load(Ordering::Relaxed)
+    delegate_methods! {
+        /// Also counts the frames that `--vid-stride` skips and those that were [dropped](Self::dropped), but not one that
+        /// was read ahead and never used.
+        pub(super) fn read(&self) -> usize { self.read.load(Ordering::Relaxed) }
+        /// Frames that [`Reading::Newest`] left out because a newer one came or the run ended.
+        pub(super) fn dropped(&self) -> usize { self.dropped.load(Ordering::Relaxed) }
     }
 }
 
@@ -99,15 +96,14 @@ struct Shared {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Desk> {
-        self.desk.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Waits for a request. None when the reader was dropped.
-    fn wait_until_asked(&self) -> Option<Vec<u8>> {
-        let waiting = |desk: &mut Desk| !desk.closed && desk.asked.is_none();
-        let mut desk = self.changed.wait_while(self.lock(), waiting).unwrap_or_else(PoisonError::into_inner);
-        desk.asked.take().filter(|_| !desk.closed)
+    delegate_methods! {
+        fn lock(&self) -> MutexGuard<'_, Desk> { self.desk.lock().unwrap_or_else(PoisonError::into_inner) }
+        /// Waits for a request. None when the reader was dropped.
+        fn wait_until_asked(&self) -> Option<Vec<u8>> {
+            let waiting = |desk: &mut Desk| !desk.closed && desk.asked.is_none();
+            let mut desk = self.changed.wait_while(self.lock(), waiting).unwrap_or_else(PoisonError::into_inner);
+            desk.asked.take().filter(|_| !desk.closed)
+        }
     }
 }
 
@@ -174,16 +170,10 @@ impl Worker {
 }
 
 impl RawFrame {
-    /// The buffer for the next frame. Encoded frames have none to give.
-    fn into_pixels(self) -> Vec<u8> {
-        match self.data {
-            RawFrameData::Image(img) => img.data,
-            RawFrameData::Encoded(_) => Vec::new(),
-        }
-    }
-
-    fn is_cut_off(&self) -> bool {
-        matches!(&self.data, RawFrameData::Encoded(bytes) if is_truncated_jpeg(bytes))
+    delegate_methods! {
+        /// The buffer for the next frame. Encoded frames have none to give.
+        fn into_pixels(self) -> Vec<u8> { match self.data { RawFrameData::Image(img) => img.data, RawFrameData::Encoded(_) => Vec::new() } }
+        fn is_cut_off(&self) -> bool { matches!(&self.data, RawFrameData::Encoded(bytes) if is_truncated_jpeg(bytes)) }
     }
 }
 
@@ -259,36 +249,20 @@ impl FrameReader {
         }
     }
 
-    pub(super) fn source_fps(&self) -> Option<f64> {
-        self.source_fps
-    }
-
-    /// Whether a frame gets old while it waits.
-    pub(super) fn is_live(&self) -> bool {
-        self.live
-    }
-
-    /// Whether only the newest frame waits for the prediction.
-    pub(super) fn newest_only(&self) -> bool {
-        self.reading == Reading::Newest
-    }
-
-    /// Asks for the next frame, into one of the `recycled` buffers, unless one was asked for already.
-    fn request(&mut self, recycled: &mut Vec<Vec<u8>>) {
-        if self.reading == Reading::Newest {
-            self.shared.lock().spare.append(recycled);
-        } else if !self.requested {
-            self.requested = true;
-            self.shared.lock().asked = Some(recycled.pop().unwrap_or_default());
-            self.shared.changed.notify_all();
+    delegate_methods! {
+        /// Source frame rate reported by the underlying stream.
+        pub(super) fn source_fps(&self) -> Option<f64> { self.source_fps }
+        /// Whether a frame gets old while it waits.
+        pub(super) fn is_live(&self) -> bool { self.live }
+        /// Whether only the newest frame waits for the prediction.
+        pub(super) fn newest_only(&self) -> bool { self.reading == Reading::Newest }
+        /// Asks for the next frame, into one of the `recycled` buffers, unless one was asked for already.
+        fn request(&mut self, recycled: &mut Vec<Vec<u8>>) {
+            if self.reading == Reading::Newest { self.shared.lock().spare.append(recycled); }
+            else if !self.requested { self.requested = true; self.shared.lock().asked = Some(recycled.pop().unwrap_or_default()); self.shared.changed.notify_all(); }
         }
-    }
-
-    /// Lets a video file read its next frame during the prediction. [`Self::next`] returns it.
-    pub(super) fn read_ahead(&mut self, recycled: &mut Vec<Vec<u8>>) {
-        if self.reading == Reading::OneAhead {
-            self.request(recycled);
-        }
+        /// Lets a video file read its next frame during the prediction. [`Self::next`] returns it.
+        pub(super) fn read_ahead(&mut self, recycled: &mut Vec<Vec<u8>>) { if self.reading == Reading::OneAhead { self.request(recycled); } }
     }
 
     /// Waits for the next frame that `--vid-stride` uses. With [`Reading::Newest`] that is the newest one, and never one
@@ -423,26 +397,21 @@ mod tests {
     }
 
     impl Test {
-        fn new(reading: Reading, every_frame: bool, vid_stride: usize) -> Self {
-            let (send, frames) = mpsc::sync_channel(0);
-            let (counts, seen) = (Arc::<FrameCounts>::default(), Arc::<Seen>::default());
-            let options = ReadOptions { every_frame, vid_stride, counts: counts.clone() };
-            let source = Fed { frames, reading, position: 0, seen: seen.clone() };
-            let open: StreamOpenFn = Box::new(move |_| Ok(Box::new(source)));
-            let reader = FrameReader::open(open, &options, &AtomicBool::new(false)).unwrap().unwrap();
-            Self { send, reader, counts, seen, recycled: Vec::new() }
-        }
-
-        fn image(&self) {
-            self.send.send(Ok(Some(RawFrameData::Image(Image::new(2, 2, [1; 3]))))).unwrap();
-        }
-
-        fn jpeg(&self, bytes: &[u8]) {
-            self.send.send(Ok(Some(RawFrameData::Encoded(bytes.to_vec())))).unwrap();
-        }
-
-        fn end(&self) {
-            self.send.send(Ok(None)).unwrap();
+        delegate_methods! {
+            fn new(reading: Reading, every_frame: bool, vid_stride: usize) -> Self {
+                let (send, frames) = mpsc::sync_channel(0);
+                let (counts, seen) = (Arc::<FrameCounts>::default(), Arc::<Seen>::default());
+                let options = ReadOptions { every_frame, vid_stride, counts: counts.clone() };
+                let source = Fed { frames, reading, position: 0, seen: seen.clone() };
+                let open: StreamOpenFn = Box::new(move |_| Ok(Box::new(source)));
+                let reader = FrameReader::open(open, &options, &AtomicBool::new(false)).unwrap().unwrap();
+                Self { send, reader, counts, seen, recycled: Vec::new() }
+            }
+            fn image(&self) { self.send.send(Ok(Some(RawFrameData::Image(Image::new(2, 2, [1; 3]))))).unwrap(); }
+            fn jpeg(&self, bytes: &[u8]) { self.send.send(Ok(Some(RawFrameData::Encoded(bytes.to_vec())))).unwrap(); }
+            fn end(&self) { self.send.send(Ok(None)).unwrap(); }
+            /// Frames that were read and those that were dropped, once the reader is gone.
+            fn counts(self) -> (usize, usize) { drop(self.reader); (self.counts.read(), self.counts.dropped()) }
         }
 
         /// The number of the next frame, or None at the end.
@@ -472,12 +441,6 @@ mod tests {
                 self.reader.next(&mut self.recycled, &stop).unwrap()
             });
             assert!(matches!(found, NextFrame::Interrupted));
-        }
-
-        /// Frames that were read and those that were dropped, once the reader is gone.
-        fn counts(self) -> (usize, usize) {
-            drop(self.reader);
-            (self.counts.read(), self.counts.dropped())
         }
     }
 

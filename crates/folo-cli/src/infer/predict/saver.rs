@@ -163,52 +163,28 @@ impl<'a> Saver<'a> {
         }
     }
 
-    /// The worker count for `copies` images. One copy has nothing to overlap with.
-    pub(super) fn threads(copies: usize) -> usize {
-        if copies < 2 {
-            return 0;
+    delegate_methods! {
+        /// The worker count for `copies` images. One copy has nothing to overlap with.
+        pub(super) fn threads(copies: usize) -> usize { if copies < 2 { 0 } else { std::thread::available_parallelism().map_or(4, usize::from).min(MAX_WORKERS).min(copies) } }
+        /// Publishes everything pending if opening one of `inputs` could block, as a FIFO does until something writes to
+        /// it. Finished images and a failed save are then known before the wait.
+        pub(super) fn before_open<'p>(&mut self, mut inputs: impl Iterator<Item = &'p Path>) -> Result<(), CliError> { if !self.pending.is_empty() && inputs.any(|path| !path.is_file()) { self.finish()?; } Ok(()) }
+        /// Publishes the oldest images until there is room for another one with `bytes` of pixels to save.
+        fn make_room(&mut self, bytes: usize) -> Result<(), CliError> {
+            while self.pending.len() >= 2 * self.workers.len().max(1) || (bytes > 0 && self.pending_bytes > 0 && self.pending_bytes.saturating_add(bytes) > self.max_pending_bytes) { self.publish_next()?; }
+            Ok(())
         }
-        std::thread::available_parallelism().map_or(4, usize::from).min(MAX_WORKERS).min(copies)
-    }
-
-    /// Publishes everything pending if opening one of `inputs` could block, as a FIFO does until something writes to
-    /// it. Finished images and a failed save are then known before the wait.
-    pub(super) fn before_open<'p>(
-        &mut self,
-        mut inputs: impl Iterator<Item = &'p Path>,
-    ) -> Result<(), CliError> {
-        if !self.pending.is_empty() && inputs.any(|path| !path.is_file()) {
-            self.finish()?;
+        /// Prints `report` after those of all earlier images.
+        pub(super) fn report(&mut self, report: Report) -> Result<(), CliError> { self.make_room(0)?; self.pending.push_back((None, report)); self.publish_ready() }
+        /// Adds a drawn `frame` to the video, then prints `report`. For runs without `--save`.
+        pub(super) fn draw(&mut self, mut frame: Frame, report: Report) -> Result<(), CliError> {
+            if let Some(video) = &mut self.video { frame.draw(); video.write_frame(&frame.canvas)?; }
+            self.report(report)
         }
-        Ok(())
-    }
-
-    /// Publishes the oldest images until there is room for another one with `bytes` of pixels to save.
-    fn make_room(&mut self, bytes: usize) -> Result<(), CliError> {
-        while self.pending.len() >= 2 * self.workers.len().max(1)
-            || (bytes > 0
-                && self.pending_bytes > 0
-                && self.pending_bytes.saturating_add(bytes) > self.max_pending_bytes)
-        {
-            self.publish_next()?;
-        }
-        Ok(())
-    }
-
-    /// Prints `report` after those of all earlier images.
-    pub(super) fn report(&mut self, report: Report) -> Result<(), CliError> {
-        self.make_room(0)?;
-        self.pending.push_back((None, report));
-        self.publish_ready()
-    }
-
-    /// Adds a drawn `frame` to the video, then prints `report`. For runs without `--save`.
-    pub(super) fn draw(&mut self, mut frame: Frame, report: Report) -> Result<(), CliError> {
-        if let Some(video) = &mut self.video {
-            frame.draw();
-            video.write_frame(&frame.canvas)?;
-        }
-        self.report(report)
+        /// Publishes everything pending.
+        pub(super) fn finish(&mut self) -> Result<(), CliError> { while !self.pending.is_empty() { self.publish_next()?; } Ok(()) }
+        /// Publishes everything pending, then completes the video and returns its path.
+        pub(super) fn finish_video(&mut self) -> Result<Option<PathBuf>, CliError> { self.finish()?; Ok(self.video.take().map(VideoWriter::finish).transpose()?.flatten()) }
     }
 
     /// Saves a drawn copy of `frame` with its labels and crops, then prints `report`. An error can belong to this
@@ -288,20 +264,6 @@ impl<'a> Saver<'a> {
         report.print(self.out);
         Ok(())
     }
-
-    /// Publishes everything pending.
-    pub(super) fn finish(&mut self) -> Result<(), CliError> {
-        while !self.pending.is_empty() {
-            self.publish_next()?;
-        }
-        Ok(())
-    }
-
-    /// Publishes everything pending, then completes the video and returns its path.
-    pub(super) fn finish_video(&mut self) -> Result<Option<PathBuf>, CliError> {
-        self.finish()?;
-        Ok(self.video.take().map(VideoWriter::finish).transpose()?.flatten())
-    }
 }
 
 impl Drop for Saver<'_> {
@@ -324,61 +286,36 @@ mod tests {
     use super::super::save;
     use super::*;
 
-    fn frame(i: usize) -> Frame {
-        // Sizes differ, so later copies often finish before earlier ones.
-        let side = if i.is_multiple_of(3) { 200 } else { 20 };
-        let detections = vec![Detection {
-            bbox: folo_vision::Xyxy { x1: 2.0, y1: 2.0, x2: 15.0, y2: 15.0 },
-            score: 0.5,
-            class: i as u32,
-        }];
-        Frame { canvas: Image::new(side, side, [i as u8 * 9, 80, 40]), detections, tracks: None }
-    }
-
-    /// Destinations below `out` for input files that exist, as the planner requires.
-    fn plan(out: &Path, input: &Path, names: &[String]) -> Vec<Destination> {
-        let images: Vec<_> = names.iter().map(|n| (input.join(n), PathBuf::from(n))).collect();
-        for (path, _) in &images {
-            ensure_parent(path).unwrap();
-            std::fs::write(path, []).unwrap();
+    delegate_methods! {
+        fn frame(i: usize) -> Frame {
+            let side = if i.is_multiple_of(3) { 200 } else { 20 };
+            let detections = vec![Detection { bbox: folo_vision::Xyxy { x1: 2.0, y1: 2.0, x2: 15.0, y2: 15.0 }, score: 0.5, class: i as u32 }];
+            Frame { canvas: Image::new(side, side, [i as u8 * 9, 80, 40]), detections, tracks: None }
         }
-        save::plan(out, &images, 1, usize::MAX, false).unwrap()
-    }
-
-    fn copy_to(copy: &Destination) -> Outputs<'_> {
-        Outputs { copy, label: None, files: ImageFiles::default() }
-    }
-
-    fn report() -> Report {
-        Report { record: None, line: String::new() }
-    }
-
-    fn run_with(
-        threads: usize,
-        destinations: &[Destination],
-        frame: impl Fn(usize) -> Frame,
-    ) -> Result<(), CliError> {
-        let mut saver = Saver::new(Out { json: true }, None, threads);
-        for (i, destination) in destinations.iter().enumerate() {
-            saver.save(copy_to(destination), frame(i), report())?;
+        /// Destinations below `out` for input files that exist, as the planner requires.
+        fn plan(out: &Path, input: &Path, names: &[String]) -> Vec<Destination> {
+            let images: Vec<_> = names.iter().map(|n| (input.join(n), PathBuf::from(n))).collect();
+            for (path, _) in &images { ensure_parent(path).unwrap(); std::fs::write(path, []).unwrap(); }
+            save::plan(out, &images, 1, usize::MAX, false).unwrap()
         }
-        saver.finish()
-    }
-
-    fn run(threads: usize, destinations: &[Destination]) -> Result<(), CliError> {
-        run_with(threads, destinations, frame)
-    }
-
-    /// A saver with one worker and a pending copy that is not made until the saver waits for it.
-    fn behind_a_slow_copy(destination: &Destination) -> Saver<'_> {
-        let mut saver = Saver::new(Out { json: true }, None, 1);
-        let (done, staged) = sync_channel(1);
-        let path = destination.path().to_owned();
-        let job = Job { frame: frame(0), files: ImageFiles::default(), path, keep_pixels: false, done };
-        saver.before_wait = Some(Box::new(|| job.run()));
-        saver.pending.push_back((Some(Copy { destination, label: None, bytes: 100, staged }), report()));
-        saver.pending_bytes = 100;
-        saver
+        fn copy_to(copy: &Destination) -> Outputs<'_> { Outputs { copy, label: None, files: ImageFiles::default() } }
+        fn report() -> Report { Report { record: None, line: String::new() } }
+        fn run_with(threads: usize, destinations: &[Destination], frame: impl Fn(usize) -> Frame) -> Result<(), CliError> {
+            let mut saver = Saver::new(Out { json: true }, None, threads);
+            for (i, destination) in destinations.iter().enumerate() { saver.save(copy_to(destination), frame(i), report())?; }
+            saver.finish()
+        }
+        fn run(threads: usize, destinations: &[Destination]) -> Result<(), CliError> { run_with(threads, destinations, frame) }
+        /// A saver with one worker and a pending copy that is not made until the saver waits for it.
+        fn behind_a_slow_copy(destination: &Destination) -> Saver<'_> {
+            let mut saver = Saver::new(Out { json: true }, None, 1);
+            let (done, staged) = sync_channel(1);
+            let job = Job { frame: frame(0), files: ImageFiles::default(), path: destination.path().to_owned(), keep_pixels: false, done };
+            saver.before_wait = Some(Box::new(|| job.run()));
+            saver.pending.push_back((Some(Copy { destination, label: None, bytes: 100, staged }), report()));
+            saver.pending_bytes = 100;
+            saver
+        }
     }
 
     #[test]

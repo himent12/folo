@@ -23,7 +23,7 @@ use crate::world::{
 };
 
 use super::policies::{PolicyRecord, RlPolicies};
-use super::{err_base_model_not_found, err_invalid_config, from_data_action_space};
+use super::{LATENT_WORLD_ERR, err_base_model_not_found, err_invalid_config, from_data_action_space};
 
 const MAX_SAMPLE_IMAGES: usize = 4;
 
@@ -146,13 +146,14 @@ impl ResolvedBaseModel {
                 self.model.id
             )));
         };
-        if !pp.is_file() {
-            return Err(err_invalid_config(format!(
+        bail_if!(
+            !pp.is_file(),
+            err_invalid_config(format!(
                 "parent Omni world model checkpoint '{}' for RL policy '{}' is missing on disk",
                 pp.display(),
                 self.model.id
-            )));
-        }
+            ))
+        );
         Ok(pp)
     }
 }
@@ -272,15 +273,11 @@ impl RlBaseModels {
             } else if task.as_str() == "world" {
                 let meta = inspect_world_meta(&src)
                     .map_err(|e| invalid_weights_err(format!("invalid world weights: {e}")))?;
-                if meta.model.latent_space {
-                    return Err(err_invalid_config(
-                        "latent world models require an Omni checkpoint + VAE; register a pixel world model or an Omni model + VAE",
-                    ));
-                }
-                let space = match &meta.action_space {
-                    Some(sp) => from_data_action_space(sp),
-                    None => fallback_action_space(&meta.model.action),
-                };
+                bail_if!(meta.model.latent_space, err_invalid_config(LATENT_WORLD_ERR));
+                let space = meta
+                    .action_space
+                    .as_ref()
+                    .map_or_else(|| fallback_action_space(&meta.model.action), from_data_action_space);
                 (
                     RlBaseModelKind::World,
                     meta.model.scale.as_str().to_string(),
@@ -293,11 +290,10 @@ impl RlBaseModels {
             } else if task.as_str() == OMNI_TASK {
                 let meta = inspect_omni_meta(&src)
                     .map_err(|e| invalid_weights_err(format!("invalid omni weights: {e}")))?;
-                let space = match &meta.action_space {
-                    Some(sp) => from_data_action_space(sp),
-                    None => fallback_action_space(&meta.model.action),
-                };
-                let ready = !meta.model.latent_space || vae_path.is_some();
+                let space = meta
+                    .action_space
+                    .as_ref()
+                    .map_or_else(|| fallback_action_space(&meta.model.action), from_data_action_space);
                 let classes = if !meta.model.class_names.is_empty() {
                     meta.model.class_names.clone()
                 } else {
@@ -307,10 +303,10 @@ impl RlBaseModels {
                     RlBaseModelKind::Omni,
                     meta.model.scale.as_str().to_string(),
                     classes,
-                    [meta.model.image_size[0] as u32, meta.model.image_size[1] as u32],
+                    meta.model.image_size.map(|d| d as u32),
                     Some(space),
                     meta.model.predict_reward_done,
-                    ready,
+                    !meta.model.latent_space || vae_path.is_some(),
                 )
             } else if task.as_str() == OMNI_RL_TASK {
                 let meta = inspect_omni_actor_critic_meta(&src)

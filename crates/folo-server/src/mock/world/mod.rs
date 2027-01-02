@@ -126,23 +126,11 @@ impl MockDataset {
         Self { meta, stats, env_name: spec.env_name.to_string(), steps_per_ep: spec.steps, seed: spec.seed }
     }
 
-    pub(super) fn episode_count(&self, split: Option<Split>) -> u64 {
-        match split {
-            None => self.meta.episodes,
-            Some(Split::Train) => self.meta.splits.train,
-            Some(Split::Val) => self.meta.splits.val,
-            Some(Split::Test) => self.meta.splits.test,
-        }
-    }
-
     crate::util::delegate_methods! {
+        pub(super) fn episode_count(&self, split: Option<Split>) -> u64 => match split { None => self.meta.episodes, Some(Split::Train) => self.meta.splits.train, Some(Split::Val) => self.meta.splits.val, Some(Split::Test) => self.meta.splits.test };
         pub(super) fn episode_id(&self, idx: u64) -> String => format!("{}-ep{idx:04}", self.env_name);
         pub(super) fn split_of(&self, idx: u64) -> Split => if idx < self.meta.splits.train { Split::Train } else { Split::Val };
-    }
-
-    pub(super) fn parse_episode_idx(&self, episode_id: &str) -> Option<u64> {
-        let idx: u64 = episode_id.strip_prefix(&format!("{}-ep", self.env_name))?.parse().ok()?;
-        (idx < self.meta.episodes).then_some(idx)
+        pub(super) fn parse_episode_idx(&self, episode_id: &str) -> Option<u64> { let idx: u64 = episode_id.strip_prefix(&format!("{}-ep", self.env_name))?.parse().ok()?; (idx < self.meta.episodes).then_some(idx) }
     }
 
     pub(super) fn rollout_episode(&self, ep_idx: u64) -> Result<EpisodeRollout> {
@@ -334,29 +322,8 @@ impl MockWorlds {
         fn find_dataset(&self, id: &str) -> Result<MockDataset> => read_rw(&self.datasets).iter().find(|d| d.meta.id == id).cloned().ok_or_else(|| err_dataset_not_found(id));
         fn find_run(&self, id: &str) -> Result<Arc<MockRun>> => read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id));
         fn find_model(&self, id: &str) -> Result<MockModelEntry> => read_rw(&self.models).iter().find(|m| m.model.id == id).cloned().ok_or_else(|| err_model_not_found(id));
-    }
-
-    pub(super) fn find_vae(&self, id: &str) -> Result<MockModelEntry> {
-        let vae = self.find_model(id)?;
-        if !vae.is_vae {
-            return Err(err_invalid_config(format!(
-                "vae_id '{id}' refers to a world flow model, not a `{}` spatial VAE",
-                folo_world::WORLD_VAE_TASK
-            )));
-        }
-        Ok(vae)
-    }
-
-    fn insert_dataset(&self, seed_str: &str, make: impl FnOnce(String) -> MockDataset) -> WorldDataset {
-        let mut list = write_rw(&self.datasets);
-        let id = unique_id("wds", fnv1a(seed_str.as_bytes()) ^ unix_now().to_bits(), |c| {
-            list.iter().any(|d| d.meta.id == c)
-        });
-        let ds = make(id);
-        let mut out = ds.meta.clone();
-        out.stats = Some(ds.stats.clone());
-        list.push(ds);
-        out
+        pub(super) fn find_vae(&self, id: &str) -> Result<MockModelEntry> { let vae = self.find_model(id)?; bail_if!(!vae.is_vae, err_invalid_config(format!("vae_id '{id}' refers to a world flow model, not a `{}` spatial VAE", folo_world::WORLD_VAE_TASK))); Ok(vae) }
+        fn insert_dataset(&self, seed_str: &str, make: impl FnOnce(String) -> MockDataset) -> WorldDataset { let mut list = write_rw(&self.datasets); let id = unique_id("wds", fnv1a(seed_str.as_bytes()) ^ unix_now().to_bits(), |c| list.iter().any(|d| d.meta.id == c)); let ds = make(id); let out = WorldDataset { stats: Some(ds.stats.clone()), ..ds.meta.clone() }; list.push(ds); out }
     }
 }
 
@@ -391,37 +358,6 @@ impl WorldStore for MockWorlds {
             ds.meta.path = folo_api::json::path(&loaded.root);
             ds
         }))
-    }
-
-    fn create_synthetic_dataset(&self, req: SyntheticWorldDataset) -> Result<WorldDataset> {
-        let env_id = validate_synthetic_world_req(&req)?;
-        Ok(self.insert_dataset(&req.name, |id| {
-            MockDataset::from_spec(MockDatasetSpec {
-                id,
-                name: req.name.trim().to_string(),
-                env_name: env_id,
-                episodes: req.episodes,
-                steps: req.steps,
-                resolution: req.resolution,
-                val_fraction: req.val_fraction,
-                seed: req.seed,
-                created: rfc3339(unix_now()),
-            })
-        }))
-    }
-
-    fn get_dataset(&self, id: &str) -> Result<WorldDataset> {
-        let ds = self.find_dataset(id)?;
-        let mut out = ds.meta;
-        out.stats = Some(ds.stats);
-        Ok(out)
-    }
-
-    fn delete_dataset(&self, id: &str) -> Result<()> {
-        let mut list = write_rw(&self.datasets);
-        let before = list.len();
-        list.retain(|d| d.meta.id != id);
-        if list.len() == before { Err(err_dataset_not_found(id)) } else { Ok(()) }
     }
 
     fn list_episodes(&self, id: &str, q: &WorldEpisodeQuery) -> Result<WorldEpisodePage> {
@@ -471,21 +407,6 @@ impl WorldStore for MockWorlds {
             dones: Some(dones),
             frame_urls,
         })
-    }
-
-    fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> Result<ImageData> {
-        let ds = self.find_dataset(id)?;
-        let idx = ds.parse_episode_idx(episode_id).ok_or_else(|| err_episode_not_found(id, episode_id))?;
-        let (frames, _, _, _) = ds.rollout_episode(idx)?;
-        let img = frames.get(frame as usize).ok_or_else(|| err_episode_not_found(id, episode_id))?;
-        Ok(ImageData { content_type: "image/png", bytes: encode_png(img)?, immutable: true })
-    }
-
-    fn list_runs(&self) -> Result<Vec<WorldRun>> {
-        let mut out: Vec<WorldRun> =
-            read_rw(&self.runs).iter().map(|r| lock_m(&r.state).run.clone()).collect();
-        sort_newest(&mut out, |r| (&r.created, &r.id));
-        Ok(out)
     }
 
     fn create_run(&self, mut config: WorldTrainConfig) -> Result<WorldRun> {
@@ -558,74 +479,21 @@ impl WorldStore for MockWorlds {
         Ok(run)
     }
 
-    fn stop_run(&self, id: &str) -> Result<WorldRun> {
-        let r = self.find_run(id)?;
-        let mut st = lock_m(&r.state);
-        if !st.run.status.is_active() {
-            let s = serde_json::to_value(st.run.status)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_default();
-            return Err(err_run_not_active(id, &s));
-        }
-        r.stop.store(true, Ordering::Release);
-        st.run.status = RunStatus::Stopping;
-        r.broadcast(&WorldEvent::Status(MockRun::status_event(&st.run)));
-        Ok(st.run.clone())
-    }
-
-    fn delete_run(&self, id: &str) -> Result<()> {
-        let r = self.find_run(id)?;
-        {
-            let mut st = lock_m(&r.state);
-            bail_if!(st.run.status.is_active(), err_run_active(id));
-            st.deleted = true;
-        }
-        write_rw(&self.runs).retain(|x| x.id != id);
-        Ok(())
-    }
-
-    fn run_metrics(&self, id: &str) -> Result<WorldRunMetrics> {
-        let r = self.find_run(id)?;
-        let st = lock_m(&r.state);
-        Ok(WorldRunMetrics { steps: st.steps.clone(), epochs: st.epochs.clone() })
-    }
-
-    fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples> {
-        let r = self.find_run(id)?;
-        let st = lock_m(&r.state);
-        let not_avail = |msg: String| Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg);
-        let ep = match epoch {
-            Some(e) => e,
-            None => *st
-                .samples
-                .keys()
-                .max()
-                .ok_or_else(|| not_avail(format!("world run '{id}' has no samples yet")))?,
-        };
-        st.samples
-            .get(&ep)
-            .cloned()
-            .ok_or_else(|| not_avail(format!("world run '{id}' has no samples for epoch {ep}")))
-    }
-
-    fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData> {
-        let r = self.find_run(id)?;
-        let st = lock_m(&r.state);
-        let bytes = st.sample_pngs.get(sample_id).cloned().ok_or_else(|| {
-            Error::new(
-                StatusCode::NOT_FOUND,
-                "epoch_not_available",
-                format!("sample '{sample_id}' does not exist for world run '{id}'"),
-            )
-        })?;
-        Ok(ImageData { content_type: "image/png", bytes, immutable: true })
-    }
-
     crate::util::delegate_methods! {
         fn list_envs(&self) -> Result<Vec<WorldEnvInfo>> => Ok(catalog());
         fn list_datasets(&self) -> Result<Vec<WorldDataset>> => Ok(read_rw(&self.datasets).iter().map(|d| d.meta.clone()).collect());
+        fn create_synthetic_dataset(&self, req: SyntheticWorldDataset) -> Result<WorldDataset> { let env_id = validate_synthetic_world_req(&req)?; Ok(self.insert_dataset(&req.name, |id| MockDataset::from_spec(MockDatasetSpec { id, name: req.name.trim().to_string(), env_name: env_id, episodes: req.episodes, steps: req.steps, resolution: req.resolution, val_fraction: req.val_fraction, seed: req.seed, created: rfc3339(unix_now()) }))) }
+        fn get_dataset(&self, id: &str) -> Result<WorldDataset> { let ds = self.find_dataset(id)?; Ok(WorldDataset { stats: Some(ds.stats), ..ds.meta }) }
+        fn delete_dataset(&self, id: &str) -> Result<()> { let mut list = write_rw(&self.datasets); let before = list.len(); list.retain(|d| d.meta.id != id); if list.len() == before { Err(err_dataset_not_found(id)) } else { Ok(()) } }
+        fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> Result<ImageData> { let ds = self.find_dataset(id)?; let idx = ds.parse_episode_idx(episode_id).ok_or_else(|| err_episode_not_found(id, episode_id))?; let (frames, _, _, _) = ds.rollout_episode(idx)?; let img = frames.get(frame as usize).ok_or_else(|| err_episode_not_found(id, episode_id))?; Ok(ImageData { content_type: "image/png", bytes: encode_png(img)?, immutable: true }) }
+        fn list_runs(&self) -> Result<Vec<WorldRun>> { let mut out: Vec<WorldRun> = read_rw(&self.runs).iter().map(|r| lock_m(&r.state).run.clone()).collect(); sort_newest(&mut out, |r| (&r.created, &r.id)); Ok(out) }
         fn get_run(&self, id: &str) -> Result<WorldRun> => Ok(lock_m(&self.find_run(id)?.state).run.clone());
+        fn stop_run(&self, id: &str) -> Result<WorldRun> { let r = self.find_run(id)?; let mut st = lock_m(&r.state); if !st.run.status.is_active() { let s = serde_json::to_value(st.run.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(); return Err(err_run_not_active(id, &s)); } r.stop.store(true, Ordering::Release); st.run.status = RunStatus::Stopping; r.broadcast(&WorldEvent::Status(MockRun::status_event(&st.run))); Ok(st.run.clone()) }
+        fn delete_run(&self, id: &str) -> Result<()> { let r = self.find_run(id)?; { let mut st = lock_m(&r.state); bail_if!(st.run.status.is_active(), err_run_active(id)); st.deleted = true; } write_rw(&self.runs).retain(|x| x.id != id); Ok(()) }
+        fn run_metrics(&self, id: &str) -> Result<WorldRunMetrics> { let r = self.find_run(id)?; let st = lock_m(&r.state); Ok(WorldRunMetrics { steps: st.steps.clone(), epochs: st.epochs.clone() }) }
+        fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples> { let r = self.find_run(id)?; let st = lock_m(&r.state); let not_avail = |msg: String| Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg); let ep = match epoch { Some(e) => e, None => *st.samples.keys().max().ok_or_else(|| not_avail(format!("world run '{id}' has no samples yet")))? }; st.samples.get(&ep).cloned().ok_or_else(|| not_avail(format!("world run '{id}' has no samples for epoch {ep}"))) }
+        fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData> { let r = self.find_run(id)?; let st = lock_m(&r.state); let bytes = st.sample_pngs.get(sample_id).cloned().ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "epoch_not_available", format!("sample '{sample_id}' does not exist for world run '{id}'")))?; Ok(ImageData { content_type: "image/png", bytes, immutable: true }) }
+        fn subscribe_run_sse(&self, id: &str) -> Result<WorldRunSseSubscription> => WorldRunSseSubscription::live(&self.find_run(id)?, |s| SseFrame::world(&WorldEvent::Status(s)), MockRun::sse_snap, || err_run_not_found(id));
         fn list_models(&self) -> Result<Vec<WorldModel>> => self.list_models_impl();
         fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> => self.register_model_impl(req);
         fn get_model(&self, id: &str) -> Result<WorldModel> => Ok(self.find_model(id)?.model);
@@ -640,14 +508,5 @@ impl WorldStore for MockWorlds {
         fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> => self.rollout_session_impl(id, req);
         fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> => self.sessions.with(id, |s| s.h.frames.get(id, key));
         fn delete_session(&self, id: &str) -> Result<()> => self.sessions.delete(id);
-    }
-
-    fn subscribe_run_sse(&self, id: &str) -> Result<WorldRunSseSubscription> {
-        WorldRunSseSubscription::live(
-            &self.find_run(id)?,
-            |s| SseFrame::world(&WorldEvent::Status(s)),
-            MockRun::sse_snap,
-            || err_run_not_found(id),
-        )
     }
 }

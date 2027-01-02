@@ -80,38 +80,9 @@ struct PredictSession {
 }
 
 impl PredictSession {
-    fn thresholds_human_note(&self) -> String {
-        self.cal.as_ref().map_or(String::new(), |(_, loaded)| {
-            let c = &loaded.calibration;
-            if c.is_empty() {
-                "; thresholds file empty (default conf)".into()
-            } else {
-                format!(
-                    "; calibrated thresholds ({} classes, global {:.3})",
-                    c.per_class.len(),
-                    c.global.best_conf
-                )
-            }
-        })
-    }
-
-    fn footer_notes(
-        &self,
-        args: &PredictArgs,
-        unique_tracks: usize,
-        saved_label: &str,
-        saved_video: Option<&Path>,
-    ) -> (String, String) {
-        let track_note =
-            if self.tracker.is_some() { format!(", {unique_tracks} unique track(s)") } else { String::new() };
-        let saved_note = args
-            .save
-            .as_ref()
-            .map_or(String::new(), |d| format!("; annotated {saved_label} in {}", json::path(d)));
-        let sidecar_note = sidecar::folders_note(args);
-        let video_note =
-            saved_video.map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
-        (track_note, format!("{}{saved_note}{sidecar_note}{video_note}", self.thresholds_human_note()))
+    delegate_methods! {
+        fn thresholds_human_note(&self) -> String { self.cal.as_ref().map_or(String::new(), |(_, loaded)| { let c = &loaded.calibration; if c.is_empty() { "; thresholds file empty (default conf)".into() } else { format!("; calibrated thresholds ({} classes, global {:.3})", c.per_class.len(), c.global.best_conf) } }) }
+        fn footer_notes(&self, args: &PredictArgs, unique_tracks: usize, saved_label: &str, saved_video: Option<&Path>) -> (String, String) { let track_note = if self.tracker.is_some() { format!(", {unique_tracks} unique track(s)") } else { String::new() }; let saved_note = args.save.as_ref().map_or(String::new(), |d| format!("; annotated {saved_label} in {}", json::path(d))); let sidecar_note = sidecar::folders_note(args); let video_note = saved_video.map_or(String::new(), |p| format!("; annotated video in {}", json::path(p))); (track_note, format!("{}{saved_note}{sidecar_note}{video_note}", self.thresholds_human_note())) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -152,22 +123,9 @@ struct RunTiming {
 }
 
 impl RunTiming {
-    fn add(&mut self, parts: [f64; 4]) {
-        if self.first.is_none() {
-            self.first = Some(parts);
-        } else {
-            for (sum, v) in self.sum.iter_mut().zip(parts) {
-                *sum += v;
-            }
-        }
-    }
-
-    fn mean(&self, n: usize) -> [f64; 4] {
-        if n == 1 {
-            self.first.unwrap_or_default()
-        } else {
-            self.sum.map(|v| v / n.saturating_sub(1).max(1) as f64)
-        }
+    delegate_methods! {
+        fn add(&mut self, parts: [f64; 4]) { if self.first.is_none() { self.first = Some(parts); } else { for (sum, v) in self.sum.iter_mut().zip(parts) { *sum += v; } } }
+        fn mean(&self, n: usize) -> [f64; 4] { if n == 1 { self.first.unwrap_or_default() } else { self.sum.map(|v| v / n.saturating_sub(1).max(1) as f64) } }
     }
 }
 
@@ -178,21 +136,33 @@ enum FrameView {
 }
 
 impl FrameView {
-    fn record(self, rec: &mut Value) {
-        match self {
-            Self::Fixed => (),
-            Self::Second(side) => rec["second_imgsz"] = json!(side),
-            Self::Canvas(size) => rec["selected_canvas"] = json!(size),
-        }
+    delegate_methods! {
+        fn record(self, rec: &mut Value) { match self { Self::Fixed => (), Self::Second(side) => rec["second_imgsz"] = json!(side), Self::Canvas(size) => rec["selected_canvas"] = json!(size) } }
     }
 }
 
-fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
-    const HINT: &str = "pass a folder path to --save; each annotated image is written inside it";
-    let Some(save) = save else { return Ok(()) };
-    usage_if!(save.as_os_str().is_empty(), "--save folder path must not be empty"; hint: HINT);
-    usage_if!(std::fs::metadata(save).is_ok_and(|m| !m.is_dir()), "--save {} is a file, not a folder", json::path(save); hint: HINT);
-    Ok(())
+delegate_methods! {
+    fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> { const HINT: &str = "pass a folder path to --save; each annotated image is written inside it"; let Some(save) = save else { return Ok(()) }; usage_if!(save.as_os_str().is_empty(), "--save folder path must not be empty"; hint: HINT); usage_if!(std::fs::metadata(save).is_ok_and(|m| !m.is_dir()), "--save {} is a file, not a folder", json::path(save); hint: HINT); Ok(()) }
+    fn draw(canvas: &mut folo_data::Image, tracks: Option<&[TrackedDetection]>, detections: &[Detection]) { match tracks { Some(active) => annotate_tracked(canvas, active), None => annotate(canvas, detections) } }
+    fn save_error(dst: &Path, e: impl std::fmt::Display) -> CliError { io_err(format!("cannot write {}: {e}", json::path(dst))) }
+    /// Encodes a copy and syncs it next to `dst`, whose folder exists.
+    fn stage_copy(canvas: &folo_data::Image, dst: &Path, format: ImageFormat) -> Result<StagedFile, CliError> { let encoded = folo_data::encode(canvas, format).map_err(|e| save_error(dst, e))?; StagedFile::write(dst, &encoded).map_err(|e| save_error(dst, e)) }
+    fn box_summary(p: &folo_vision::Prediction, tracks: Option<&[TrackedDetection]>, classes: &[String]) -> Vec<String> { if let Some(active) = tracks { active.iter().take(6).map(|tr| format!("#{} {} {:.2}", tr.track_id, class_name(classes, tr.class_id), tr.score)).collect() } else { p.detections.iter().take(6).map(|d| match classes.get(d.class as usize) { Some(name) => format!("{name} {:.2}", d.score), None => format!("class{} {:.2}", d.class, d.score) }).collect() } }
+    fn boxes_json(p: &folo_vision::Prediction, tracks: Option<&[TrackedDetection]>, classes: &[String]) -> Value { if let Some(active) = tracks { Value::Array(active.iter().map(|tr| json!({ "x1": tr.bbox.x1, "y1": tr.bbox.y1, "x2": tr.bbox.x2, "y2": tr.bbox.y2, "score": tr.score, "class": tr.class_id, "name": class_name(classes, tr.class_id), "track_id": tr.track_id, "age": tr.age, "hits": tr.hits })).collect()) } else { json!(p.scored_boxes(classes)) } }
+    pub(super) fn timing_obj(v: [f64; 4]) -> Value { json!({ "preprocess_ms": json::round_ms(v[0]), "inference_ms": json::round_ms(v[1]), "postprocess_ms": json::round_ms(v[2]), "total_ms": json::round_ms(v[3]) }) }
+    pub(crate) fn image_line(path: &str, boxes: usize, shown: &[String], ms: f64) -> String { let noun = if boxes == 1 { "box" } else { "boxes" }; let list = match boxes { 0 => String::new(), n if n > shown.len() => format!(" ({}, +{} more)", shown.join(", "), n - shown.len()), _ => format!(" ({})", shown.join(", ")) }; format!("{path}: {boxes} {noun}{list} {ms:.1} ms") }
+    fn check_predict_views(args: &PredictArgs) -> Result<(), CliError> { check_pos("predict", "--vid-stride", args.vid_stride as u64)?; if let Some(limit) = args.max_frames { check_pos("predict", "--max-frames", limit as u64)?; } super::check_auto_batch("predict", args.auto_size, args.batch)?; if let Some(budget_ms) = args.budget_ms { check_budget_ms("predict", budget_ms)?; } super::check_paired_size("predict", args.imgsz, args.paired_imgsz) }
+    pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> { let card = FullCard::new(&args.runtime, args.batch); run(args, out).map_err(|e| card.explain(e)) }
+    /// Preserves exact upfront error precedence for static image sources: `--thresholds` and `--model` are validated
+    /// before `collect_images` checks whether image paths exist, while `--budget-ms` probes the first readable image.
+    fn setup_images_session(args: &PredictArgs, prepared: Prepared, out: Out) -> Result<(PredictSession, images::Images), CliError> {
+        if args.budget_ms.is_none() { let session = setup_session(args, prepared, None, out)?; return Ok((session, collect_images(&args.sources)?)); }
+        if let Some(p) = args.thresholds.as_deref() { let _ = super::thresholds::load_thresholds(p)?; }
+        let _ = crate::weights::resolve(&args.model)?;
+        let images = collect_images(&args.sources)?;
+        let probe = images.paths.iter().find_map(|(p, _)| images::read_input(p).ok().map(|(image, _)| image));
+        Ok((setup_session(args, prepared, probe, out)?, images))
+    }
 }
 
 /// Ensures `predict --save DIR` lies outside every source folder and holds no source.
@@ -272,23 +242,6 @@ fn build_predict_options(args: &PredictArgs) -> Result<PredictOptions, CliError>
         })
         .transpose()?;
     Ok(PredictOptions { tta, tile })
-}
-
-fn draw(canvas: &mut folo_data::Image, tracks: Option<&[TrackedDetection]>, detections: &[Detection]) {
-    match tracks {
-        Some(active) => annotate_tracked(canvas, active),
-        None => annotate(canvas, detections),
-    }
-}
-
-fn save_error(dst: &Path, e: impl std::fmt::Display) -> CliError {
-    io_err(format!("cannot write {}: {e}", json::path(dst)))
-}
-
-/// Encodes a copy and syncs it next to `dst`, whose folder exists.
-fn stage_copy(canvas: &folo_data::Image, dst: &Path, format: ImageFormat) -> Result<StagedFile, CliError> {
-    let encoded = folo_data::encode(canvas, format).map_err(|e| save_error(dst, e))?;
-    StagedFile::write(dst, &encoded).map_err(|e| save_error(dst, e))
 }
 
 /// Saves one stream frame. The folders of `files` exist.
@@ -396,64 +349,6 @@ impl PredictSession {
     }
 }
 
-fn box_summary(
-    p: &folo_vision::Prediction,
-    tracks: Option<&[TrackedDetection]>,
-    classes: &[String],
-) -> Vec<String> {
-    if let Some(active) = tracks {
-        active
-            .iter()
-            .take(6)
-            .map(|tr| format!("#{} {} {:.2}", tr.track_id, class_name(classes, tr.class_id), tr.score))
-            .collect()
-    } else {
-        p.detections
-            .iter()
-            .take(6)
-            .map(|d| match classes.get(d.class as usize) {
-                Some(name) => format!("{name} {:.2}", d.score),
-                None => format!("class{} {:.2}", d.class, d.score),
-            })
-            .collect()
-    }
-}
-
-fn boxes_json(p: &folo_vision::Prediction, tracks: Option<&[TrackedDetection]>, classes: &[String]) -> Value {
-    if let Some(active) = tracks {
-        let arr = active
-            .iter()
-            .map(|tr| {
-                json!({
-                    "x1": tr.bbox.x1, "y1": tr.bbox.y1, "x2": tr.bbox.x2, "y2": tr.bbox.y2,
-                    "score": tr.score, "class": tr.class_id, "name": class_name(classes, tr.class_id),
-                    "track_id": tr.track_id, "age": tr.age, "hits": tr.hits,
-                })
-            })
-            .collect();
-        Value::Array(arr)
-    } else {
-        json!(p.scored_boxes(classes))
-    }
-}
-
-pub(super) fn timing_obj(v: [f64; 4]) -> Value {
-    json!({
-        "preprocess_ms": json::round_ms(v[0]), "inference_ms": json::round_ms(v[1]),
-        "postprocess_ms": json::round_ms(v[2]), "total_ms": json::round_ms(v[3]),
-    })
-}
-
-pub(crate) fn image_line(path: &str, boxes: usize, shown: &[String], ms: f64) -> String {
-    let noun = if boxes == 1 { "box" } else { "boxes" };
-    let list = match boxes {
-        0 => String::new(),
-        n if n > shown.len() => format!(" ({}, +{} more)", shown.join(", "), n - shown.len()),
-        _ => format!(" ({})", shown.join(", ")),
-    };
-    format!("{path}: {boxes} {noun}{list} {ms:.1} ms")
-}
-
 fn finalize_done_record(
     session: &PredictSession,
     args: &PredictArgs,
@@ -494,18 +389,6 @@ struct Prepared {
     overrides: PresetOverrides,
     options: PredictOptions,
     tracking: Option<folo_vision::TrackConfig>,
-}
-
-fn check_predict_views(args: &PredictArgs) -> Result<(), CliError> {
-    check_pos("predict", "--vid-stride", args.vid_stride as u64)?;
-    if let Some(limit) = args.max_frames {
-        check_pos("predict", "--max-frames", limit as u64)?;
-    }
-    super::check_auto_batch("predict", args.auto_size, args.batch)?;
-    if let Some(budget_ms) = args.budget_ms {
-        check_budget_ms("predict", budget_ms)?;
-    }
-    super::check_paired_size("predict", args.imgsz, args.paired_imgsz)
 }
 
 /// Also replaces glob patterns in the sources by the files they match.
@@ -684,11 +567,6 @@ fn setup_session(
     })
 }
 
-pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
-    let card = FullCard::new(&args.runtime, args.batch);
-    run(args, out).map_err(|e| card.explain(e))
-}
-
 fn run(mut args: PredictArgs, out: Out) -> Result<(), CliError> {
     if let Some(file) = crate::task::open(&args.model) {
         return file.predict(args, out);
@@ -727,29 +605,6 @@ fn run(mut args: PredictArgs, out: Out) -> Result<(), CliError> {
             run_stream(session, openers, &args, out)
         }
     }
-}
-
-/// Preserves exact upfront error precedence for static image sources: `--thresholds` and `--model` are validated
-/// before `collect_images` checks whether image paths exist, while `--budget-ms` probes the first readable image.
-fn setup_images_session(
-    args: &PredictArgs,
-    prepared: Prepared,
-    out: Out,
-) -> Result<(PredictSession, images::Images), CliError> {
-    if args.budget_ms.is_none() {
-        let session = setup_session(args, prepared, None, out)?;
-        let images = collect_images(&args.sources)?;
-        return Ok((session, images));
-    }
-    // Check thresholds & model path exist before collecting images, then probe the first readable image.
-    if let Some(p) = args.thresholds.as_deref() {
-        let _ = super::thresholds::load_thresholds(p)?;
-    }
-    let _ = crate::weights::resolve(&args.model)?;
-    let images = collect_images(&args.sources)?;
-    let probe = images.paths.iter().find_map(|(p, _)| images::read_input(p).ok().map(|(image, _)| image));
-    let session = setup_session(args, prepared, probe, out)?;
-    Ok((session, images))
 }
 
 #[cfg(test)]

@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 
 use crate::device::{adapter_name, fit_cpu_cache, resolve_target, tensor_core_info};
 use crate::error::{
-    FfiError, FfiResult, alloc_owned_cstring, check_non_empty_path, lock_unpoisoned, make_cstring, to_json,
-    validate_imgsz,
+    FfiError, FfiResult, alloc_owned_cstring, check_non_empty_path, delegate_methods, lock_unpoisoned,
+    make_cstring, to_json, validate_imgsz,
 };
 use crate::ingest::Frame;
 use crate::options::LoadOptions;
@@ -58,14 +58,9 @@ pub(crate) struct About {
 }
 
 impl About {
-    /// For a detector with a further head.
-    fn on_detector(det: &Detector, task: &str) -> Self {
-        About {
-            arch: format!("{}-{task}", det.arch()),
-            classes: det.classes().to_vec(),
-            imgsz: det.imgsz(),
-            in_channels: det.in_channels(),
-        }
+    delegate_methods! {
+        /// For a detector with a further head.
+        fn on_detector(det: &Detector, task: &str) -> Self => About { arch: format!("{}-{task}", det.arch()), classes: det.classes().to_vec(), imgsz: det.imgsz(), in_channels: det.in_channels() };
     }
 }
 
@@ -94,11 +89,17 @@ pub(crate) trait TaskNet: Module + Sized {
     ) -> folo_vision::Result<Vec<Vec<Self::Found>>>;
 }
 
-/// Starts a task result's JSON object with `{"image":{"height":..,"width":..}}` (matching `serde_json::json!`).
-fn begin_json([width, height]: [u32; 2], extra_bytes: usize) -> FfiResult<Json> {
-    let mut out = Json::with_capacity(RESULT_BYTES + extra_bytes);
-    out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
-    Ok(out)
+delegate_methods! {
+    /// Starts a task result's JSON object with `{"image":{"height":..,"width":..}}` (matching `serde_json::json!`).
+    fn begin_json([width, height]: [u32; 2], extra_bytes: usize) -> FfiResult<Json> { let mut out = Json::with_capacity(RESULT_BYTES + extra_bytes); out.field("{\"image\":", &json!({ "width": width, "height": height }))?; Ok(out) }
+    /// The network input of one frame, read from where its pixels are.
+    fn network_input(view: ImageView<'_>, size: InputSize, device: Device, dtype: DType) -> folo_vision::Result<(Tensor, Letterbox)> { let lb = size.letterbox(view.width(), view.height()); let [w, h] = lb.out.map(|v| v as usize); let mut planes = take_buffer(3 * w * h); view.letterbox_planar(&lb, &mut planes); Ok((Tensor::from_vec(planes, [1, 3, h, w])?.to_device(device)?.to_dtype(dtype)?, lb)) }
+    /// Whether all of `values` are finite numbers. A chunk is read to its end, which is faster than looking for the first.
+    fn all_finite(values: &[f32]) -> bool => values.par_chunks(1 << 14).all(|chunk| chunk.iter().fold(true, |ok, v| ok & v.is_finite()));
+    /// A class name for C. A file may hold any string, but a NUL would end this one early.
+    fn c_name(name: &str) -> FfiResult<CString> => make_cstring(name.replace('\0', "\u{fffd}"));
+    /// `folo.task` of a `.folo` file. Only the file's header is read, and nothing is mapped, as in [`open`].
+    pub(crate) fn inspect_task(path: &Path) -> FfiResult<*mut c_char> { check_non_empty_path(path, "model_path")?; let header = Container::read_header(path).map_err(FfiError::from_nn)?; let meta = FileMetadata::from_map(&header.metadata.unwrap_or_default()).map_err(FfiError::from_nn)?; alloc_owned_cstring(meta.task().as_str().to_owned()) }
 }
 
 macro_rules! task_net_io {
@@ -194,32 +195,6 @@ fn open<M: TaskNet>(path: &Path, opts: &LoadOptions) -> FfiResult<TaskHandle<M>>
     Ok(TaskHandle { model: Mutex::new(model), about, device, dtype, imgsz, precision_fallback })
 }
 
-/// The network input of one frame, read from where its pixels are.
-fn network_input(
-    view: ImageView<'_>,
-    size: InputSize,
-    device: Device,
-    dtype: DType,
-) -> folo_vision::Result<(Tensor, Letterbox)> {
-    let lb = size.letterbox(view.width(), view.height());
-    let [w, h] = lb.out.map(|v| v as usize);
-    // The cache that takes this buffer back when the tensor is dropped. A new buffer per call would fill it up.
-    let mut planes = take_buffer(3 * w * h);
-    view.letterbox_planar(&lb, &mut planes);
-    let input = Tensor::from_vec(planes, [1, 3, h, w])?;
-    Ok((input.to_device(device)?.to_dtype(dtype)?, lb))
-}
-
-/// Whether all of `values` are finite numbers. A chunk is read to its end, which is faster than looking for the first.
-fn all_finite(values: &[f32]) -> bool {
-    values.par_chunks(1 << 14).all(|chunk| chunk.iter().fold(true, |ok, v| ok & v.is_finite()))
-}
-
-/// A class name for C. A file may hold any string, but a NUL would end this one early.
-fn c_name(name: &str) -> FfiResult<CString> {
-    make_cstring(name.replace('\0', "\u{fffd}"))
-}
-
 impl<M: TaskNet> TaskHandle<M> {
     /// Predicts one image, then gives `stage` what was found, still holding the model.
     pub(crate) fn predict<T>(
@@ -268,12 +243,11 @@ impl<M: TaskNet> TaskHandle<M> {
         stage(&model, found)
     }
 
-    /// The error of a network whose outputs, its `values`, are no answer.
-    fn not_finite(&self, values: &str) -> FfiError {
-        FfiError::internal(format!(
-            "the {values} of the model are not finite numbers: its weights are damaged, or too large for {}",
-            self.dtype
-        ))
+    delegate_methods! {
+        /// The error of a network whose outputs, its `values`, are no answer.
+        fn not_finite(&self, values: &str) -> FfiError => FfiError::internal(format!("the {values} of the model are not finite numbers: its weights are damaged, or too large for {}", self.dtype));
+        /// Appends the fields that close every result: `timing`, `device`, `precision` and the settings in use.
+        fn close(&self, mut out: Json, timing: &Timing, effective: &impl Serialize) -> FfiResult<CString> { out.field(",\"timing\":", &timing.to_api())?; out.field(",\"device\":", &self.device.to_string())?; out.field(",\"precision\":", &self.dtype.to_string())?; out.field(",\"effective\":", effective)?; out.text("}"); out.finish() }
     }
 
     /// Model metadata, with the fields of `extra` added.
@@ -296,16 +270,6 @@ impl<M: TaskNet> TaskHandle<M> {
         }
         to_json(&info)
     }
-
-    /// Appends the fields that close every result: `timing`, `device`, `precision` and the settings in use.
-    fn close(&self, mut out: Json, timing: &Timing, effective: &impl Serialize) -> FfiResult<CString> {
-        out.field(",\"timing\":", &timing.to_api())?;
-        out.field(",\"device\":", &self.device.to_string())?;
-        out.field(",\"precision\":", &self.dtype.to_string())?;
-        out.field(",\"effective\":", effective)?;
-        out.text("}");
-        out.finish()
-    }
 }
 
 /// The settings that detectors with a further head report as `effective`.
@@ -324,27 +288,9 @@ struct BoxSettings {
 }
 
 impl BoxSettings {
-    fn new(InputSize { imgsz, rect }: InputSize, nms: &NmsConfig, mask_threshold: Option<f32>) -> Self {
-        BoxSettings {
-            imgsz,
-            rect,
-            conf: nms.conf,
-            iou: nms.iou,
-            max_det: nms.max_det,
-            nms_kind: if nms.nms_kind == NmsKind::Diou { "diou" } else { "standard" },
-            multi_label: nms.multi_label,
-            conf_inclusive: nms.conf_inclusive,
-            mask_threshold,
-        }
+    delegate_methods! {
+        fn new(InputSize { imgsz, rect }: InputSize, nms: &NmsConfig, mask_threshold: Option<f32>) -> Self => BoxSettings { imgsz, rect, conf: nms.conf, iou: nms.iou, max_det: nms.max_det, nms_kind: if nms.nms_kind == NmsKind::Diou { "diou" } else { "standard" }, multi_label: nms.multi_label, conf_inclusive: nms.conf_inclusive, mask_threshold };
     }
-}
-
-/// `folo.task` of a `.folo` file. Only the file's header is read, and nothing is mapped, as in [`open`].
-pub(crate) fn inspect_task(path: &Path) -> FfiResult<*mut c_char> {
-    check_non_empty_path(path, "model_path")?;
-    let header = Container::read_header(path).map_err(FfiError::from_nn)?;
-    let meta = FileMetadata::from_map(&header.metadata.unwrap_or_default()).map_err(FfiError::from_nn)?;
-    alloc_owned_cstring(meta.task().as_str().to_owned())
 }
 
 #[cfg(test)]
@@ -354,37 +300,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_call_reuses_the_input_buffer_of_the_one_before() {
+    fn input_buffer_reuse_finiteness_and_nul_names() {
         const SIDE: usize = 160;
         let mut old = take_buffer(3 * SIDE * SIDE);
         old.fill(f32::NAN);
         let address = old.as_ptr();
         recycle_buffer(old);
-
-        // A wide image, so that part of the input is padding.
         let img = Image::new(200, 50, [255, 0, 51]);
-        let view = Frame::from(&img).view().unwrap();
-        let (input, _) = network_input(view, (SIDE as u32).into(), Device::Cpu, DType::F32).unwrap();
-        let values = input.to_vec::<f32>().unwrap();
-        assert!(values.iter().all(|v| (0.0..=1.0).contains(v)), "old contents are left");
+        let (input, _) =
+            network_input(Frame::from(&img).view().unwrap(), (SIDE as u32).into(), Device::Cpu, DType::F32)
+                .unwrap();
+        assert!(input.to_vec::<f32>().unwrap().iter().all(|v| (0.0..=1.0).contains(v)));
         drop(input);
-        let back = take_buffer(3 * SIDE * SIDE);
-        assert_eq!(back.as_ptr(), address);
-    }
+        let reused = take_buffer(3 * SIDE * SIDE);
+        assert_eq!(reused.as_ptr(), address);
 
-    #[test]
-    fn one_value_that_is_not_finite_is_found_anywhere() {
         let mut values = vec![f32::MAX; 40_000];
         assert!(all_finite(&values) && all_finite(&[]));
         for (at, value) in [(0, f32::NAN), (20_001, f32::INFINITY), (39_999, f32::NEG_INFINITY)] {
-            let old = std::mem::replace(&mut values[at], value);
+            let prev = std::mem::replace(&mut values[at], value);
             assert!(!all_finite(&values), "{value} at {at}");
-            values[at] = old;
+            values[at] = prev;
         }
-    }
-
-    #[test]
-    fn a_name_with_a_nul_stays_whole() {
         assert_eq!(c_name("a\0b é").unwrap().to_str().unwrap(), "a\u{fffd}b é");
     }
 }

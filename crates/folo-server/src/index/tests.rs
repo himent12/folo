@@ -7,19 +7,53 @@ crate::util::delegate_methods! {
     fn tmp(tag: &str) -> TestDir => TestDir::new(&format!("index-{tag}"));
     fn first_boxes(idx: &Index) -> usize => idx.list_images(&ImageQuery { limit: 1, ..Default::default() }).images[0].boxes.len();
     fn build_auto(path: &Path) -> Index => Index::build(path.to_str().unwrap(), DatasetFormat::Auto, &[]).unwrap();
-}
-
-fn write_birds_dataset(ds: &Path) {
-    create_dir_all(ds.join("train")).unwrap();
-    write(ds.join("data.yaml"), "train: train\nnames: [bird]\n").unwrap();
-    image::RgbImage::new(8, 8).save(ds.join("train/a.png")).unwrap();
-    write(ds.join("train/a.txt"), "0 0.5 0.5 0.5 0.5\n").unwrap();
+    fn write_birds_dataset(ds: &Path) { create_dir_all(ds.join("train")).unwrap(); write(ds.join("data.yaml"), "train: train\nnames: [bird]\n").unwrap(); image::RgbImage::new(8, 8).save(ds.join("train/a.png")).unwrap(); write(ds.join("train/a.txt"), "0 0.5 0.5 0.5 0.5\n").unwrap(); }
 }
 
 #[test]
-fn store_writes_wait_briefly_for_a_held_file() {
+fn retry_names_paths_dotdot_and_error_codes() {
     assert_eq!(STORE_RETRY, folo_nn::io::RenameRetry::BRIEF);
     assert!(STORE_RETRY.budget <= std::time::Duration::from_millis(250), "{STORE_RETRY:?}");
+    assert_eq!(resolve_dotdot(Path::new("../../a/b/../c")), PathBuf::from("../../a/c"));
+    let (inp, exp) = if cfg!(windows) { (r"C:\..\a", r"C:\a") } else { ("/../a", "/a") };
+    assert_eq!(resolve_dotdot(Path::new(inp)), PathBuf::from(exp));
+
+    let dir = tmp("basics");
+    let bccd = dir.join("bccd");
+    create_dir_all(bccd.join("annotations")).unwrap();
+    for f in ["annotations/instances_test.json", "data.yaml", "loose.json"] {
+        write(bccd.join(f), "{}").unwrap();
+    }
+    let free = |_: &str| false;
+    assert_eq!(
+        (
+            default_name(&bccd, free).as_str(),
+            default_name(&bccd.join("annotations/instances_test.json"), free).as_str(),
+            default_name(&bccd.join("data.yaml"), free).as_str(),
+            default_name(&bccd.join("loose.json"), free).as_str(),
+            default_name(&bccd, |n| ["bccd", "bccd-2"].contains(&n.to_lowercase().as_str())).as_str(),
+        ),
+        ("bccd", "bccd", "bccd", "loose", "bccd-3")
+    );
+    let p = dir.to_str().unwrap();
+    for raw in [p.to_string(), format!("\"{p}\""), format!("  '{p}' "), format!("\" {p}\"\n")] {
+        assert_eq!(requested_path(&raw).unwrap(), p, "{raw:?}");
+    }
+    for raw in ["bccd", "\"data/x\"", "  ", "\"\""] {
+        let e = requested_path(raw).unwrap_err();
+        assert_eq!((e.status, e.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_body"), "{raw:?}");
+    }
+    assert_eq!(requested_path("bccd").unwrap_err().body.message, "'bccd' is not a full path");
+
+    let err_dir = dir.join("err");
+    create_dir_all(&err_dir).unwrap();
+    let code = |p: &Path| Index::build(p.to_str().unwrap(), DatasetFormat::Auto, &[]).unwrap_err().body.code;
+    assert_eq!(
+        (code(&err_dir.join("nope")).as_str(), code(&err_dir).as_str()),
+        ("path_not_found", "unknown_format")
+    );
+    write(err_dir.join("data.yaml"), "train: images\nnc: 2\nnames: [a]\n").unwrap();
+    assert_eq!(code(&err_dir), "invalid_dataset");
 }
 
 #[cfg(windows)]
@@ -40,28 +74,7 @@ fn a_store_write_gives_up_on_a_file_another_program_holds() {
 }
 
 #[test]
-fn default_names_come_from_the_folder_and_are_numbered_when_taken() {
-    let dir = tmp("names");
-    let bccd = dir.join("bccd");
-    create_dir_all(bccd.join("annotations")).unwrap();
-    for f in ["annotations/instances_test.json", "data.yaml", "loose.json"] {
-        write(bccd.join(f), "{}").unwrap();
-    }
-    let free = |_: &str| false;
-    assert_eq!(
-        (
-            default_name(&bccd, free).as_str(),
-            default_name(&bccd.join("annotations/instances_test.json"), free).as_str(),
-            default_name(&bccd.join("data.yaml"), free).as_str(),
-            default_name(&bccd.join("loose.json"), free).as_str(),
-            default_name(&bccd, |n| ["bccd", "bccd-2"].contains(&n.to_lowercase().as_str())).as_str(),
-        ),
-        ("bccd", "bccd", "bccd", "loose", "bccd-3")
-    );
-}
-
-#[test]
-fn diagnostics_of_a_non_dataset_read_a_bounded_number_of_entries() {
+fn diagnostics_of_a_non_dataset_respect_entry_budget() {
     let dir = tmp("diagnose");
     for i in 0..40 {
         create_dir_all(dir.join(format!("sub{i:02}"))).unwrap();
@@ -71,26 +84,25 @@ fn diagnostics_of_a_non_dataset_read_a_bounded_number_of_entries() {
     write(dir.join("sub39/set/data.yaml"), "names: [x]\n").unwrap();
     assert!(images_under(&dir, 1000) == 40 && images_under(&dir, 10) < 10);
     assert!(dataset_below(&dir, 1000).is_some() && dataset_below(&dir, 10).is_none());
-}
 
-#[test]
-fn looking_inside_a_folder_below_counts_against_the_budget() {
-    let dir = tmp("diagnose-inside");
-    create_dir_all(dir.join("a-junk")).unwrap();
+    let inside = tmp("diagnose-inside");
+    create_dir_all(inside.join("a-junk")).unwrap();
     for i in 0..3000 {
-        write(dir.join(format!("a-junk/{i:04}.txt")), b"").unwrap();
+        write(inside.join(format!("a-junk/{i:04}.txt")), b"").unwrap();
     }
-    let set = dir.join("b-set");
+    let set = inside.join("b-set");
     create_dir_all(set.join("images")).unwrap();
     write(set.join("coco128.yaml"), "path: .\ntrain: images\nnames: [x]\n").unwrap();
-    assert_eq!(dataset_below(&dir, DIAGNOSE_ENTRIES), Some(set.clone()));
-    assert_eq!(dataset_below(&dir, 1000), None);
+    assert_eq!(
+        (dataset_below(&inside, DIAGNOSE_ENTRIES), dataset_below(&inside, 1000)),
+        (Some(set.clone()), None)
+    );
     let mut budget = 1000;
-    assert!(!looks_like_dataset(&dir.join("a-junk"), &mut budget) && budget == 0);
+    assert!(!looks_like_dataset(&inside.join("a-junk"), &mut budget) && budget == 0);
     std::fs::remove_file(set.join("coco128.yaml")).unwrap();
     create_dir_all(set.join("labels")).unwrap();
     assert!(looks_like_dataset(&set, &mut 100));
-    let coco = dir.join("c-coco/annotations");
+    let coco = inside.join("c-coco/annotations");
     create_dir_all(&coco).unwrap();
     write(coco.join("captions_val.json"), "{}").unwrap();
     assert!(!looks_like_dataset(coco.parent().unwrap(), &mut 100));
@@ -116,20 +128,6 @@ fn a_fifo_named_like_a_yaml_never_holds_the_diagnostics_up() {
     });
     let res = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the FIFO held the probe up");
     assert_eq!(res, (None, false, O_NONBLOCK.is_some()));
-}
-
-#[test]
-fn requested_paths_lose_quotes_and_must_be_absolute() {
-    let dir = tmp("requested");
-    let p = dir.to_str().unwrap();
-    for raw in [p.to_string(), format!("\"{p}\""), format!("  '{p}' "), format!("\" {p}\"\n")] {
-        assert_eq!(requested_path(&raw).unwrap(), p, "{raw:?}");
-    }
-    for raw in ["bccd", "\"data/x\"", "  ", "\"\""] {
-        let e = requested_path(raw).unwrap_err();
-        assert_eq!((e.status, e.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_body"), "{raw:?}");
-    }
-    assert_eq!(requested_path("bccd").unwrap_err().body.message, "'bccd' is not a full path");
 }
 
 #[test]
@@ -201,13 +199,6 @@ fn label_mirror_creation_removal_and_dotdot_invalidate_the_index() {
     assert!(!idx3.is_fresh() && first_boxes(&build_auto(&spelled)) == 0);
 }
 
-#[test]
-fn resolve_dotdot_preserves_root_and_leading_relative_parents() {
-    assert_eq!(resolve_dotdot(Path::new("../../a/b/../c")), PathBuf::from("../../a/c"));
-    let (inp, exp) = if cfg!(windows) { (r"C:\..\a", r"C:\a") } else { ("/../a", "/a") };
-    assert_eq!(resolve_dotdot(Path::new(inp)), PathBuf::from(exp));
-}
-
 #[cfg(unix)]
 #[test]
 fn symlinked_yaml_folder_tracks_label_mirror_and_resolves_images() {
@@ -237,15 +228,6 @@ fn symlinked_yaml_folder_tracks_label_mirror_and_resolves_images() {
     preflight(via_parent.to_str().unwrap(), DatasetFormat::Auto).unwrap();
     assert!(!reads(via_parent.to_str().unwrap(), DatasetFormat::Auto).unwrap().is_empty());
     assert_eq!(build_auto(&via_parent).images.len(), 1);
-}
-
-#[test]
-fn errors_map_to_api_codes() {
-    let dir = tmp("errors");
-    let code = |p: &Path| Index::build(p.to_str().unwrap(), DatasetFormat::Auto, &[]).unwrap_err().body.code;
-    assert_eq!((code(&dir.join("nope")).as_str(), code(&dir).as_str()), ("path_not_found", "unknown_format"));
-    write(dir.join("data.yaml"), "train: images\nnc: 2\nnames: [a]\n").unwrap();
-    assert_eq!(code(&dir), "invalid_dataset");
 }
 
 #[test]

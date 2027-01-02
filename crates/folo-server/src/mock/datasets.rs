@@ -63,48 +63,10 @@ struct Scene {
 
 delegate_methods! {
     fn soft_color(r: &mut Rng) -> Rgb => hsv(r.range(0.0, 360.0), r.range(0.05, 0.35), r.range(0.25, 0.85));
-}
-
-fn kind_for(class: u32, name: &str) -> ShapeKind {
-    match name.to_ascii_lowercase().as_str() {
-        "circle" => ShapeKind::Circle,
-        "square" | "rectangle" => ShapeKind::Square,
-        "triangle" => ShapeKind::Triangle,
-        "star" => ShapeKind::Star,
-        _ => [ShapeKind::Circle, ShapeKind::Square, ShapeKind::Triangle, ShapeKind::Star][class as usize % 4],
-    }
-}
-
-fn poly_box(pts: &[(f32, f32)]) -> [f32; 4] {
-    pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, &(x, y)| {
-        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
-    })
-}
-
-fn shadow_poly(c: &mut Canvas, pts: &[(f32, f32)], off: f32, shadow: Rgb, color: Rgb) {
-    let sh: Vec<_> = pts.iter().map(|&(x, y)| (x + off, y + off)).collect();
-    c.polygon(&sh, shadow);
-    c.polygon(pts, color);
-}
-
-fn regular_poly(
-    cx: f32,
-    cy: f32,
-    n: usize,
-    rot: f32,
-    mut radius: impl FnMut(usize) -> f32,
-    cos_first: bool,
-) -> Vec<(f32, f32)> {
-    (0..n)
-        .map(|i| {
-            let (a, rr) = (rot + i as f32 * std::f32::consts::TAU / n as f32, radius(i));
-            if cos_first {
-                (cx + rr * a.cos(), cy + rr * a.sin())
-            } else {
-                (cx + rr * a.sin(), cy - rr * a.cos())
-            }
-        })
-        .collect()
+    fn kind_for(class: u32, name: &str) -> ShapeKind => match name.to_ascii_lowercase().as_str() { "circle" => ShapeKind::Circle, "square" | "rectangle" => ShapeKind::Square, "triangle" => ShapeKind::Triangle, "star" => ShapeKind::Star, _ => [ShapeKind::Circle, ShapeKind::Square, ShapeKind::Triangle, ShapeKind::Star][class as usize % 4] };
+    fn poly_box(pts: &[(f32, f32)]) -> [f32; 4] => pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, &(x, y)| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);
+    fn shadow_poly(c: &mut Canvas, pts: &[(f32, f32)], off: f32, shadow: Rgb, color: Rgb) { let sh: Vec<_> = pts.iter().map(|&(x, y)| (x + off, y + off)).collect(); c.polygon(&sh, shadow); c.polygon(pts, color); }
+    fn regular_poly(cx: f32, cy: f32, n: usize, rot: f32, mut radius: impl FnMut(usize) -> f32, cos_first: bool) -> Vec<(f32, f32)> => (0..n).map(|i| { let (a, rr) = (rot + i as f32 * std::f32::consts::TAU / n as f32, radius(i)); if cos_first { (cx + rr * a.cos(), cy + rr * a.sin()) } else { (cx + rr * a.sin(), cy - rr * a.cos()) } }).collect();
 }
 
 impl Scene {
@@ -368,23 +330,10 @@ impl ProcDataset {
         ProcDataset { meta, theme, w, h, seed, labels, stats: sb.finish() }
     }
 
-    fn split_of(&self, i: u64) -> Split {
-        let s = self.meta.splits;
-        if i < s.train {
-            Split::Train
-        } else if i < s.train + s.val {
-            Split::Val
-        } else {
-            Split::Test
-        }
-    }
-
-    fn index(&self, image_id: &str) -> Result<u64> {
-        image_id
-            .parse::<u64>()
-            .ok()
-            .filter(|&i| (i as usize) < self.labels.len() && format!("{i:06}") == image_id)
-            .ok_or_else(|| Error::not_found("image", image_id))
+    delegate_methods! {
+        fn split_of(&self, i: u64) -> Split { let s = self.meta.splits; if i < s.train { Split::Train } else if i < s.train + s.val { Split::Val } else { Split::Test } }
+        fn index(&self, image_id: &str) -> Result<u64> => image_id.parse::<u64>().ok().filter(|&i| (i as usize) < self.labels.len() && format!("{i:06}") == image_id).ok_or_else(|| Error::not_found("image", image_id));
+        fn info(&self, i: u64) -> ImageInfo { let split = self.split_of(i); ImageInfo { id: format!("{i:06}"), file: format!("images/{}/{i:06}.jpg", split.as_str()), split, width: self.w, height: self.h, boxes: self.labels[i as usize].clone() } }
     }
 
     fn issues(&self) -> Vec<DatasetIssue> {
@@ -448,18 +397,6 @@ impl ProcDataset {
         }
         out
     }
-
-    fn info(&self, i: u64) -> ImageInfo {
-        let split = self.split_of(i);
-        ImageInfo {
-            id: format!("{i:06}"),
-            file: format!("images/{}/{i:06}.jpg", split.as_str()),
-            split,
-            width: self.w,
-            height: self.h,
-            boxes: self.labels[i as usize].clone(),
-        }
-    }
 }
 
 pub(super) enum DatasetEntry {
@@ -470,28 +407,11 @@ pub(super) enum DatasetEntry {
 impl DatasetEntry {
     delegate_methods! {
         pub(super) fn meta(&self) -> &Dataset => match self { DatasetEntry::Proc(d) => &d.meta, DatasetEntry::Disk(m, _, _) => m };
-    }
-
-    pub(super) fn with_stats(&self) -> Dataset {
-        let (m, s) = match self {
-            DatasetEntry::Proc(d) => (&d.meta, &d.stats),
-            DatasetEntry::Disk(m, i, _) => (m, &i.stats),
-        };
-        Dataset { stats: Some(s.clone()), ..m.clone() }
-    }
-
-    pub(super) fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> {
-        match self {
-            DatasetEntry::Disk(_, idx, _) => idx.truth(image_id),
-            DatasetEntry::Proc(d) => Ok((d.w, d.h, d.labels[d.index(image_id)? as usize].clone())),
-        }
-    }
-
-    pub(super) fn list_issues(&self, q: &IssueQuery) -> IssuePage {
-        match self {
-            DatasetEntry::Disk(_, idx, _) => idx.list_issues(q),
-            DatasetEntry::Proc(d) => q.page(d.issues().iter()),
-        }
+        pub(super) fn with_stats(&self) -> Dataset { let (m, s) = match self { DatasetEntry::Proc(d) => (&d.meta, &d.stats), DatasetEntry::Disk(m, i, _) => (m, &i.stats) }; Dataset { stats: Some(s.clone()), ..m.clone() } }
+        pub(super) fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> => match self { DatasetEntry::Disk(_, idx, _) => idx.truth(image_id), DatasetEntry::Proc(d) => Ok((d.w, d.h, d.labels[d.index(image_id)? as usize].clone())) };
+        pub(super) fn list_issues(&self, q: &IssueQuery) -> IssuePage => match self { DatasetEntry::Disk(_, idx, _) => idx.list_issues(q), DatasetEntry::Proc(d) => q.page(d.issues().iter()) };
+        pub(super) fn image(&self, image_id: &str, thumb: Option<u32>) -> Result<ImageData> => match self { DatasetEntry::Disk(_, idx, _) => read_image(&idx.image_path(image_id)?, thumb, None), DatasetEntry::Proc(d) => { let scene = Scene::generate(d.theme, &d.meta.classes, d.w, d.h, d.seed, d.index(image_id)?); Ok(ImageData { content_type: "image/jpeg", bytes: scene.render(thumb).to_jpeg(if thumb.is_some() { 80 } else { 90 }), immutable: true }) } };
+        pub(super) fn sample_ids(&self, n: usize) -> Vec<String> { let split = if self.meta().splits.val > 0 { Split::Val } else { Split::Train }; let all = self.list_images(&ImageQuery { split: Some(split), offset: 0, limit: u64::MAX, class: None }); let step = (all.images.len() / n.max(1)).max(1); all.images.into_iter().step_by(step).take(n).map(|im| im.id).collect() }
     }
 
     pub(super) fn list_images(&self, q: &ImageQuery) -> ImagePage {
@@ -514,46 +434,14 @@ impl DatasetEntry {
             }
         }
     }
-
-    pub(super) fn image(&self, image_id: &str, thumb: Option<u32>) -> Result<ImageData> {
-        match self {
-            DatasetEntry::Disk(_, idx, _) => read_image(&idx.image_path(image_id)?, thumb, None),
-            DatasetEntry::Proc(d) => {
-                let scene = Scene::generate(d.theme, &d.meta.classes, d.w, d.h, d.seed, d.index(image_id)?);
-                let bytes = scene.render(thumb).to_jpeg(if thumb.is_some() { 80 } else { 90 });
-                Ok(ImageData { content_type: "image/jpeg", bytes, immutable: true })
-            }
-        }
-    }
-
-    pub(super) fn sample_ids(&self, n: usize) -> Vec<String> {
-        let split = if self.meta().splits.val > 0 { Split::Val } else { Split::Train };
-        let all =
-            self.list_images(&ImageQuery { split: Some(split), offset: 0, limit: u64::MAX, class: None });
-        let step = (all.images.len() / n.max(1)).max(1);
-        all.images.into_iter().step_by(step).take(n).map(|im| im.id).collect()
-    }
 }
 
 impl MockStore {
-    pub(super) fn dataset(&self, id: &str) -> Result<Arc<DatasetEntry>> {
-        self.datasets
-            .read()
-            .unwrap()
-            .iter()
-            .find(|d| d.meta().id == id)
-            .cloned()
-            .ok_or_else(|| Error::not_found("dataset", id))
-    }
-
-    fn next_ds_id(
-        list: &[Arc<DatasetEntry>],
-        retired: &[(Option<std::path::PathBuf>, DatasetFormat, String)],
-        seed: u64,
-    ) -> String {
-        unique_id("ds", seed, |id| {
-            list.iter().any(|d| d.meta().id == id) || retired.iter().any(|r| r.2 == id)
-        })
+    delegate_methods! {
+        pub(super) fn dataset(&self, id: &str) -> Result<Arc<DatasetEntry>> => self.datasets.read().unwrap().iter().find(|d| d.meta().id == id).cloned().ok_or_else(|| Error::not_found("dataset", id));
+        fn next_ds_id(list: &[Arc<DatasetEntry>], retired: &[(Option<std::path::PathBuf>, DatasetFormat, String)], seed: u64) -> String => unique_id("ds", seed, |id| list.iter().any(|d| d.meta().id == id) || retired.iter().any(|r| r.2 == id));
+        pub(super) fn delete_dataset_files_impl(&self, id: &str) -> Result<()> { bail_if!(matches!(&*self.dataset(id)?, DatasetEntry::Disk(..)), Error::invalid_query("a folder registered from disk is not one this server wrote; its files are never deleted")); if let Some(name) = self.active_user_run() { return Err(Error::conflict("run_active", format!("run {name} is queued or training; files are deleted only while no run is")).hint("wait for it to end, or stop it first")); } self.delete_dataset_impl(id) }
+        pub(super) fn delete_dataset_impl(&self, id: &str) -> Result<()> { let mut ds = self.datasets.write().unwrap(); let i = ds.iter().position(|d| d.meta().id == id).ok_or_else(|| Error::not_found("dataset", id))?; let gone = ds.remove(i); let path = match &*gone { DatasetEntry::Disk(_, _, canonical) => canonical.clone(), DatasetEntry::Proc(_) => None }; self.retired.write().unwrap().push((path, gone.meta().format, id.to_string())); Ok(()) }
     }
 
     pub(super) fn register_dataset_impl(&self, mut req: RegisterDataset) -> Result<Dataset> {
@@ -646,34 +534,6 @@ impl MockStore {
         let out = entry.with_stats();
         list.push(entry);
         Ok(out)
-    }
-
-    pub(super) fn delete_dataset_files_impl(&self, id: &str) -> Result<()> {
-        if matches!(&*self.dataset(id)?, DatasetEntry::Disk(..)) {
-            return Err(Error::invalid_query(
-                "a folder registered from disk is not one this server wrote; its files are never deleted",
-            ));
-        }
-        if let Some(name) = self.active_user_run() {
-            return Err(Error::conflict(
-                "run_active",
-                format!("run {name} is queued or training; files are deleted only while no run is"),
-            )
-            .hint("wait for it to end, or stop it first"));
-        }
-        self.delete_dataset_impl(id)
-    }
-
-    pub(super) fn delete_dataset_impl(&self, id: &str) -> Result<()> {
-        let mut ds = self.datasets.write().unwrap();
-        let i = ds.iter().position(|d| d.meta().id == id).ok_or_else(|| Error::not_found("dataset", id))?;
-        let gone = ds.remove(i);
-        let path = match &*gone {
-            DatasetEntry::Disk(_, _, canonical) => canonical.clone(),
-            DatasetEntry::Proc(_) => None,
-        };
-        self.retired.write().unwrap().push((path, gone.meta().format, id.to_string()));
-        Ok(())
     }
 }
 

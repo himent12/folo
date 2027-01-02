@@ -170,22 +170,11 @@ pub(crate) struct SnapshotTable<S> {
 }
 
 impl<S> SnapshotTable<S> {
-    pub(crate) fn new(max: usize) -> Self {
-        Self { entries: VecDeque::new(), max: max.max(1), next_id: 1 }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn get(&self, id: u32) -> Option<&S> {
-        self.entries.iter().find(|(k, _)| *k == id).map(|(_, v)| v)
-    }
-
-    pub(crate) fn remove(&mut self, id: u32) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == id) {
-            self.entries.remove(pos);
-        }
+    delegate_methods! {
+        pub(crate) fn new(max: usize) -> Self => Self { entries: VecDeque::new(), max: max.max(1), next_id: 1 };
+        pub(crate) fn len(&self) -> usize => self.entries.len();
+        pub(crate) fn get(&self, id: u32) -> Option<&S> => self.entries.iter().find(|(k, _)| *k == id).map(|(_, v)| v);
+        pub(crate) fn remove(&mut self, id: u32) => if let Some(pos) = self.entries.iter().position(|(k, _)| *k == id) { self.entries.remove(pos); };
     }
 
     pub(crate) fn insert(&mut self, snap: S) -> u32 {
@@ -196,10 +185,7 @@ impl<S> SnapshotTable<S> {
         while id == 0 || self.entries.iter().any(|(k, _)| *k == id) {
             id = id.wrapping_add(1);
         }
-        self.next_id = id.wrapping_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
-        }
+        self.next_id = id.wrapping_add(1).max(1);
         self.entries.push_back((id, snap));
         id
     }
@@ -239,18 +225,15 @@ pub(crate) struct TensorDownloadBatch<'a> {
 }
 
 impl<'a> TensorDownloadBatch<'a> {
-    pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self { refs: Vec::with_capacity(cap) }
+    delegate_methods! {
+        pub(crate) fn with_capacity(cap: usize) -> Self => Self { refs: Vec::with_capacity(cap) };
+        pub(crate) fn push_opt(&mut self, t: Option<&'a Tensor>) -> Option<usize> => t.map(|t| self.push(t));
     }
 
     pub(crate) fn push(&mut self, t: &'a Tensor) -> usize {
         let idx = self.refs.len();
         self.refs.push(t);
         idx
-    }
-
-    pub(crate) fn push_opt(&mut self, t: Option<&'a Tensor>) -> Option<usize> {
-        t.map(|t| self.push(t))
     }
 
     pub(crate) async fn download_core(&self, ctx: &GpuContext) -> folo_core::Result<Vec<Tensor>> {
@@ -375,11 +358,10 @@ impl<S> RuntimeState<S> {
     }
 
     pub(crate) fn check_gen(&self, expected_gen: Option<u64>, cancel_op: &str) -> Result<u64, String> {
-        if let Some(eg) = expected_gen
-            && self.generation != eg
-        {
-            return Err(format!("{cancel_op} cancelled by concurrent reset or restore"));
-        }
+        bail_if!(
+            expected_gen.is_some_and(|eg| self.generation != eg),
+            format!("{cancel_op} cancelled by concurrent reset or restore")
+        );
         Ok(self.generation)
     }
 
@@ -425,10 +407,7 @@ impl<S> RuntimeState<S> {
     ) -> (Option<Vec<u8>>, Option<f32>, Option<bool>) {
         let r = self.shadow_env.as_deref_mut().map(|env| step_shadow_env(env, action, target_size));
         self.in_flight_gen = None;
-        match r {
-            Some((px, rew, done)) => (Some(px), Some(rew), Some(done)),
-            None => (None, None, None),
-        }
+        r.map_or((None, None, None), |(px, rew, done)| (Some(px), Some(rew), Some(done)))
     }
 }
 

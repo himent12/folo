@@ -179,45 +179,13 @@ crate::util::delegate_methods! {
     fn request_span(req: &Request) -> tracing::Span => tracing::info_span!("request", method = %req.method(), uri = req.uri().path(), version = ?req.version(), request_id = req.headers().get(request_id::HEADER).and_then(|id| id.to_str().ok()));
     /// Sends small writes at once, as the HTTPS listener does.
     fn no_delay(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> => listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); });
-}
-
-fn is_loopback_origin(origin: &HeaderValue) -> bool {
-    let Ok(o) = origin.to_str() else { return false };
-    let Some(rest) = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")) else { return false };
-    let host = if rest.starts_with('[') {
-        rest.split(']').next().map_or("", |h| &h[1..])
-    } else {
-        rest.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
-}
-
-fn is_same_origin(origin: &HeaderValue, host: Option<&HeaderValue>) -> bool {
-    let (Ok(o), Some(Ok(h))) = (origin.to_str(), host.map(HeaderValue::to_str)) else { return false };
-    let authority = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")).unwrap_or("");
-    !authority.is_empty() && authority.eq_ignore_ascii_case(h)
-}
-
-fn host_name(host: &str) -> Option<String> {
-    let (name, port) = if host.starts_with('[') {
-        let end = host.find(']')? + 1;
-        let rest = &host[end..];
-        (&host[..end], if rest.is_empty() { None } else { Some(rest.strip_prefix(':')?) })
-    } else {
-        host.split_once(':').map_or((host, None), |(n, p)| (n, Some(p)))
-    };
-    (!name.is_empty() && !port.is_some_and(|p| p.parse::<u16>().is_err()))
-        .then(|| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
-}
-
-fn is_loopback_name(name: &str) -> bool {
-    name == "localhost"
-        || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
-        || name
-            .strip_prefix('[')
-            .and_then(|n| n.strip_suffix(']'))
-            .and_then(|n| n.parse::<Ipv6Addr>().ok())
-            .is_some_and(|ip| ip.is_loopback())
+    fn is_loopback_origin(origin: &HeaderValue) -> bool { let Ok(o) = origin.to_str() else { return false }; let Some(rest) = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")) else { return false }; let host = if rest.starts_with('[') { rest.split(']').next().map_or("", |h| &h[1..]) } else { rest.split(':').next().unwrap_or("") }; matches!(host, "localhost" | "127.0.0.1" | "::1") }
+    fn is_same_origin(origin: &HeaderValue, host: Option<&HeaderValue>) -> bool { let (Ok(o), Some(Ok(h))) = (origin.to_str(), host.map(HeaderValue::to_str)) else { return false }; let authority = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")).unwrap_or(""); !authority.is_empty() && authority.eq_ignore_ascii_case(h) }
+    fn host_name(host: &str) -> Option<String> { let (name, port) = if host.starts_with('[') { let end = host.find(']')? + 1; let rest = &host[end..]; (&host[..end], if rest.is_empty() { None } else { Some(rest.strip_prefix(':')?) }) } else { host.split_once(':').map_or((host, None), |(n, p)| (n, Some(p))) }; (!name.is_empty() && !port.is_some_and(|p| p.parse::<u16>().is_err())).then(|| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()) }
+    fn is_loopback_name(name: &str) -> bool { name == "localhost" || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()) || name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).and_then(|n| n.parse::<Ipv6Addr>().ok()).is_some_and(|ip| ip.is_loopback()) }
+    async fn no_cache(mut res: Response) -> Response { res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")); res }
+    async fn web_not_built() -> impl IntoResponse { (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "FOLO Studio is not built. Run `npm ci && npm run build` in apps/studio/ (or pass --web-dir, or build folo with --features embed-web), or use the Vite dev server on :5173. The API is under /api.\n") }
+    async fn finish_shutdown(store: Arc<dyn Store>, served: std::io::Result<()>) -> std::io::Result<()> { let _ = tokio::task::spawn_blocking(move || store.shutdown()).await; served }
 }
 
 async fn guard_host(State(allowed): State<Arc<[String]>>, req: Request, next: Next) -> Response {
@@ -319,20 +287,6 @@ async fn web_dir_cache(State(dir): State<Arc<PathBuf>>, mut req: Request, next: 
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     }
     res
-}
-
-async fn no_cache(mut res: Response) -> Response {
-    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    res
-}
-
-async fn web_not_built() -> impl IntoResponse {
-    (
-        StatusCode::NOT_FOUND,
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        "FOLO Studio is not built. Run `npm ci && npm run build` in apps/studio/ (or pass --web-dir, or build folo with \
-         --features embed-web), or use the Vite dev server on :5173. The API is under /api.\n",
-    )
 }
 
 impl Server {
@@ -464,11 +418,6 @@ impl Server {
         let served = tls::serve_tls(listener, self.router, tls, self.shutdown, signal).await;
         finish_shutdown(self.store, served).await
     }
-}
-
-async fn finish_shutdown(store: Arc<dyn Store>, served: std::io::Result<()>) -> std::io::Result<()> {
-    let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
-    served
 }
 
 /// Resolves on Ctrl+C (and SIGTERM on Unix).

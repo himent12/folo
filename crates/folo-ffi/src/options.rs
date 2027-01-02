@@ -23,81 +23,17 @@ use crate::error::{FfiError, FfiResult, ensure_ffi, validate_imgsz};
 use crate::task::CallOptions;
 use crate::types::FoloMaskFormat;
 
-fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &str) -> FfiResult<T> {
-    let Some(json) = raw else { return Ok(T::default()) };
-    serde_json::from_str(json)
-        .map_err(|e| FfiError::invalid_config(format!("invalid {kind} options JSON: {e}")))
-}
-
-/// Deserialize a boolean flag accepting JSON `null` as `false` (consistent with all optional fields).
-fn bool_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
-}
-
-fn opt_str_enum<'de, D: Deserializer<'de>, T: Copy>(
-    d: D,
-    label: &str,
-    replace_underscore: bool,
-    table: &[(&str, T)],
-    expected: &str,
-) -> Result<Option<T>, D::Error> {
-    let Some(s) = Option::<String>::deserialize(d)? else { return Ok(None) };
-    let mut norm = s.trim().to_ascii_lowercase();
-    if replace_underscore {
-        norm = norm.replace('_', "-");
-    }
-    table
-        .iter()
-        .find(|&&(k, _)| k == norm)
-        .map(|&(_, v)| Some(v))
-        .ok_or_else(|| de::Error::custom(format!("unknown {label} `{norm}` (expected {expected})")))
-}
-
-fn opt_fusion<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BoxFusion>, D::Error> {
-    use BoxFusion as F;
-    opt_str_enum(
-        d,
-        "fusion",
-        false,
-        &[("none", F::None), ("vote", F::Vote), ("dfl", F::Dfl), ("sebf", F::Sebf), ("w2", F::W2)],
-        "none, vote, dfl, sebf, or w2",
-    )
-}
-
-fn opt_score<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ScoreRule>, D::Error> {
-    use ScoreRule as S;
-    opt_str_enum(
-        d,
-        "score",
-        true,
-        &[
-            ("none", S::None),
-            ("consensus", S::Consensus),
-            ("elc", S::Elc),
-            ("dfl-consensus", S::DflConsensus),
-            ("dfl-repulse", S::DflRepulse),
-            ("dfl-cgr", S::DflCgr),
-            ("dfl-cgr-diou", S::DflCgrDiou),
-            ("dfl-loop", S::DflLoop),
-            ("dfl-rank", S::DflRank),
-        ],
-        "none, consensus, elc, dfl-consensus, dfl-repulse, dfl-cgr, dfl-cgr-diou, dfl-loop, or dfl-rank",
-    )
-}
-
-fn opt_mask_format<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FoloMaskFormat>, D::Error> {
-    let table = [("bits", FoloMaskFormat::Bits), ("bytes", FoloMaskFormat::Bytes)];
-    opt_str_enum(d, "mask_format", false, &table, "bits or bytes")
-}
-
-/// Fails if any of these known options was given although `target` has no use for it.
-fn reject_unused(target: &str, options: &[(&str, bool)]) -> FfiResult<()> {
-    match options.iter().find(|(_, given)| *given) {
-        Some((name, _)) => {
-            Err(FfiError::invalid_config(format!("option `{name}` does not apply to {target}")))
-        }
-        None => Ok(()),
-    }
+crate::error::delegate_methods! {
+    fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &str) -> FfiResult<T> { let Some(json) = raw else { return Ok(T::default()) }; serde_json::from_str(json).map_err(|e| FfiError::invalid_config(format!("invalid {kind} options JSON: {e}"))) }
+    fn bool_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> { Ok(Option::<bool>::deserialize(d)?.unwrap_or(false)) }
+    fn opt_str_enum<'de, D: Deserializer<'de>, T: Copy>(d: D, label: &str, replace_underscore: bool, table: &[(&str, T)], expected: &str) -> Result<Option<T>, D::Error> { let Some(s) = Option::<String>::deserialize(d)? else { return Ok(None) }; let mut norm = s.trim().to_ascii_lowercase(); if replace_underscore { norm = norm.replace('_', "-"); } table.iter().find(|&&(k, _)| k == norm).map(|&(_, v)| Some(v)).ok_or_else(|| de::Error::custom(format!("unknown {label} `{norm}` (expected {expected})"))) }
+    fn opt_fusion<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BoxFusion>, D::Error> { use BoxFusion as F; opt_str_enum(d, "fusion", false, &[("none", F::None), ("vote", F::Vote), ("dfl", F::Dfl), ("sebf", F::Sebf), ("w2", F::W2)], "none, vote, dfl, sebf, or w2") }
+    fn opt_score<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ScoreRule>, D::Error> { use ScoreRule as S; opt_str_enum(d, "score", true, &[("none", S::None), ("consensus", S::Consensus), ("elc", S::Elc), ("dfl-consensus", S::DflConsensus), ("dfl-repulse", S::DflRepulse), ("dfl-cgr", S::DflCgr), ("dfl-cgr-diou", S::DflCgrDiou), ("dfl-loop", S::DflLoop), ("dfl-rank", S::DflRank)], "none, consensus, elc, dfl-consensus, dfl-repulse, dfl-cgr, dfl-cgr-diou, dfl-loop, or dfl-rank") }
+    fn opt_mask_format<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FoloMaskFormat>, D::Error> { opt_str_enum(d, "mask_format", false, &[("bits", FoloMaskFormat::Bits), ("bytes", FoloMaskFormat::Bytes)], "bits or bytes") }
+    fn reject_unused(target: &str, options: &[(&str, bool)]) -> FfiResult<()> { match options.iter().find(|(_, given)| *given) { Some((name, _)) => Err(FfiError::invalid_config(format!("option `{name}` does not apply to {target}"))), None => Ok(()) } }
+    fn check_opt_imgsz(imgsz: Option<u32>) -> FfiResult<()> { imgsz.map_or(Ok(()), |sz| validate_imgsz(sz, "imgsz")) }
+    fn check_nms_bounds(conf: f32, iou: f32, max_det: usize) -> FfiResult<()> { check_unit("conf", conf)?; check_unit("iou", iou)?; ensure_ffi!(max_det > 0, FfiError::invalid_config("max_det must be at least 1")); Ok(()) }
+    fn check_unit(name: &str, v: f32) -> FfiResult<()> { ensure_ffi!((0.0..=1.0).contains(&v), FfiError::invalid_config(format!("{name} must be in [0, 1], got {v}"))); Ok(()) }
 }
 
 macro_rules! opt_structs {
@@ -212,30 +148,14 @@ impl ClassRef {
     }
 }
 
-fn check_opt_imgsz(imgsz: Option<u32>) -> FfiResult<()> {
-    imgsz.map_or(Ok(()), |sz| validate_imgsz(sz, "imgsz"))
-}
-
-fn check_nms_bounds(conf: f32, iou: f32, max_det: usize) -> FfiResult<()> {
-    check_unit("conf", conf)?;
-    check_unit("iou", iou)?;
-    ensure_ffi!(max_det > 0, FfiError::invalid_config("max_det must be at least 1"));
-    Ok(())
-}
-
 impl LoadOptions {
-    pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
-        let opts: Self = parse_options(raw, "load")?;
-        check_opt_imgsz(opts.imgsz)?;
-        Ok(opts)
-    }
-
-    pub(crate) fn requested_precision(&self) -> FfiResult<RequestedPrecision> {
-        self.precision.as_deref().map_or(Ok(RequestedPrecision::F32), RequestedPrecision::parse)
-    }
-
-    pub(crate) fn device_spec(&self) -> &str {
-        self.device.as_deref().unwrap_or("auto")
+    crate::error::delegate_methods! {
+        /// Parses and validates load options JSON.
+        pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> { let opts: Self = parse_options(raw, "load")?; check_opt_imgsz(opts.imgsz)?; Ok(opts) }
+        /// Resolves the requested precision option (defaulting to F32).
+        pub(crate) fn requested_precision(&self) -> FfiResult<RequestedPrecision> => self.precision.as_deref().map_or(Ok(RequestedPrecision::F32), RequestedPrecision::parse);
+        /// Returns the requested device specifier (defaulting to `"auto"`).
+        pub(crate) fn device_spec(&self) -> &str => self.device.as_deref().unwrap_or("auto");
     }
 }
 
@@ -347,14 +267,6 @@ impl ObbOptions {
         let classes = self.classes.as_ref().map(ids).transpose()?;
         Ok((nms, classes.map(|ids| ids.into_iter().collect())))
     }
-}
-
-fn check_unit(name: &str, v: f32) -> FfiResult<()> {
-    ensure_ffi!(
-        (0.0..=1.0).contains(&v),
-        FfiError::invalid_config(format!("{name} must be in [0, 1], got {v}"))
-    );
-    Ok(())
 }
 
 impl PredictOptions {

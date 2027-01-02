@@ -58,6 +58,37 @@ macro_rules! json_set {
     };
 }
 
+/// Generate thin forwarding or compact-bodied functions/methods without repetitive formatting overhead.
+macro_rules! delegate_methods {
+    () => {};
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        delegate_methods!(@gen [$($head)*] [$($g)* $t] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis const fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis async fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis async fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis async fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis async fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+}
+
 mod bench;
 mod cloud;
 mod coco;
@@ -113,11 +144,31 @@ fn main() -> std::process::ExitCode {
     code
 }
 
-pub(crate) fn explicit_args(m: &clap::ArgMatches) -> Vec<String> {
-    m.ids()
-        .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
-        .map(|id| id.to_string())
-        .collect()
+delegate_methods! {
+    /// Returns clap argument IDs explicitly provided on the command line.
+    pub(crate) fn explicit_args(m: &clap::ArgMatches) -> Vec<String> {
+        m.ids().filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)).map(|id| id.to_string()).collect()
+    }
+    fn names_mcp(args: &[OsString]) -> bool { subcommand_token(&Cli::command(), args).is_some_and(|t| t == "mcp") }
+    fn subcommand_token<'a>(root: &clap::Command, args: &'a [OsString]) -> Option<&'a OsStr> { let rest = args.get(1..)?; next_subcommand_index(root, rest).map(|i| rest[i].as_os_str()) }
+    fn visible_subcommand<'a>(cmd: &'a clap::Command, name: &str) -> Option<&'a clap::Command> { cmd.get_subcommands().find(|c| !c.is_hide_set() && c.get_name() == name) }
+    /// `$FOLO_CACHE_DIR`, else `cache` in [`default_data_dir`]. `None` when `FOLO_NO_CACHE` is set.
+    pub(crate) fn cache_dir() -> Option<PathBuf> {
+        if std::env::var_os("FOLO_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0") { return None; }
+        Some(match std::env::var_os("FOLO_CACHE_DIR") { Some(d) if !d.is_empty() => PathBuf::from(d), _ => folo_api::weights::home_dir().join("cache") })
+    }
+    fn init_caches() {
+        if let Some(memory) = folo_data::memory_limit() { folo_core::cpu::fit_buffer_cache(memory); }
+        if let Some(dir) = cache_dir() { folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu"))); folo_data::set_scan_cache_dir(Some(dir.join("scan"))); }
+    }
+    /// `$FOLO_HOME`, else `~/.folo`, else `./.folo`.
+    pub(crate) fn default_data_dir() -> PathBuf { folo_api::weights::home_dir() }
+    /// `--data-dir` (else [`default_data_dir`]), refused when it exists and is not a folder.
+    pub(crate) fn data_dir(given: Option<PathBuf>) -> Result<PathBuf, CliError> {
+        let dir = given.unwrap_or_else(default_data_dir);
+        usage_if!(dir.exists() && !dir.is_dir(), format!("--data-dir {} is not a folder", folo_api::json::path(&dir)); hint: "pass a folder (it is created when it does not exist)");
+        Ok(std::path::absolute(&dir).unwrap_or(dir))
+    }
 }
 
 fn parse() -> Result<Cli, clap::Error> {
@@ -147,15 +198,6 @@ fn parse() -> Result<Cli, clap::Error> {
         _ => {}
     }
     Ok(cli)
-}
-
-fn names_mcp(args: &[OsString]) -> bool {
-    subcommand_token(&Cli::command(), args).is_some_and(|t| t == "mcp")
-}
-
-fn subcommand_token<'a>(root: &clap::Command, args: &'a [OsString]) -> Option<&'a OsStr> {
-    let rest = args.get(1..)?;
-    next_subcommand_index(root, rest).map(|i| rest[i].as_os_str())
 }
 
 fn next_subcommand_index(cmd: &clap::Command, args: &[OsString]) -> Option<usize> {
@@ -189,10 +231,6 @@ fn next_subcommand_index(cmd: &clap::Command, args: &[OsString]) -> Option<usize
         }
     }
     None
-}
-
-fn visible_subcommand<'a>(cmd: &'a clap::Command, name: &str) -> Option<&'a clap::Command> {
-    cmd.get_subcommands().find(|c| !c.is_hide_set() && c.get_name() == name)
 }
 
 fn command_path_from_usage(root: &clap::Command, usage: &str) -> Vec<String> {
@@ -316,61 +354,20 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
     }
 }
 
-/// `$FOLO_CACHE_DIR`, else `cache` in [`default_data_dir`]. `None` when `FOLO_NO_CACHE` is set.
-pub(crate) fn cache_dir() -> Option<PathBuf> {
-    if std::env::var_os("FOLO_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
-        return None;
-    }
-    Some(match std::env::var_os("FOLO_CACHE_DIR") {
-        Some(d) if !d.is_empty() => PathBuf::from(d),
-        _ => folo_api::weights::home_dir().join("cache"),
-    })
-}
-
-fn init_caches() {
-    if let Some(memory) = folo_data::memory_limit() {
-        folo_core::cpu::fit_buffer_cache(memory);
-    }
-    if let Some(dir) = cache_dir() {
-        folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
-        folo_data::set_scan_cache_dir(Some(dir.join("scan")));
-    }
-}
-
-/// `$FOLO_HOME`, else `~/.folo`, else `./.folo`.
-pub(crate) fn default_data_dir() -> PathBuf {
-    folo_api::weights::home_dir()
-}
-
-/// `--data-dir` (else [`default_data_dir`]), refused when it exists and is not a folder.
-pub(crate) fn data_dir(given: Option<PathBuf>) -> Result<PathBuf, CliError> {
-    let dir = given.unwrap_or_else(default_data_dir);
-    usage_if!(
-        dir.exists() && !dir.is_dir(),
-        format!("--data-dir {} is not a folder", folo_api::json::path(&dir));
-        hint: "pass a folder (it is created when it does not exist)"
-    );
-    Ok(std::path::absolute(&dir).unwrap_or(dir))
-}
-
 #[cfg(test)]
 pub(crate) mod test_util {
     use crate::output::{CliError, ExitCode};
     use std::path::Path;
 
-    pub(crate) fn wr(p: impl AsRef<Path>, data: impl AsRef<[u8]>) {
-        std::fs::write(p, data).unwrap();
-    }
-
-    pub(crate) fn strs(xs: &[&str]) -> Vec<String> {
-        xs.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    #[track_caller]
-    pub(crate) fn assert_err(err: &CliError, exit: ExitCode, code: &str, needle: &str) {
-        assert_eq!((err.exit, err.code.as_str()), (exit, code), "{}", err.message);
-        if !needle.is_empty() {
-            assert!(err.message.contains(needle), "want `{needle}` in `{}`", err.message);
+    delegate_methods! {
+        /// Writes bytes to `p`, panicking on failure.
+        pub(crate) fn wr(p: impl AsRef<Path>, data: impl AsRef<[u8]>) { std::fs::write(p, data).unwrap(); }
+        /// Converts a slice of string slices to owned `String`s.
+        pub(crate) fn strs(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| (*s).to_string()).collect() }
+        /// Asserts exit code, error code, and optional message substring on a `CliError`.
+        #[track_caller] pub(crate) fn assert_err(err: &CliError, exit: ExitCode, code: &str, needle: &str) {
+            assert_eq!((err.exit, err.code.as_str()), (exit, code), "{}", err.message);
+            if !needle.is_empty() { assert!(err.message.contains(needle), "want `{needle}` in `{}`", err.message); }
         }
     }
 }
@@ -382,44 +379,23 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
 
-    fn find_cmd<'a>(node: &'a Value, path: &str) -> Option<&'a Value> {
-        if node["path"].as_str() == Some(path) {
-            return Some(node);
+    delegate_methods! {
+        fn find_cmd<'a>(node: &'a Value, path: &str) -> Option<&'a Value> {
+            if node["path"].as_str() == Some(path) { return Some(node); }
+            node.get("commands").or_else(|| node.get("subcommands"))?.as_array()?.iter().find_map(|c| find_cmd(c, path))
         }
-        node.get("commands")
-            .or_else(|| node.get("subcommands"))?
-            .as_array()?
-            .iter()
-            .find_map(|c| find_cmd(c, path))
-    }
-
-    fn find_arg<'a>(cmd: &'a Value, name: &str) -> &'a Value {
-        cmd["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["name"] == name)
-            .unwrap_or_else(|| panic!("{name} missing on {}", cmd["path"]))
-    }
-
-    fn describe_path(path: &[&str]) -> Value {
-        describe::describe(&Cli::command(), &path.iter().map(|s| (*s).into()).collect::<Vec<_>>(), false)
-            .unwrap()
-    }
-
-    fn described_pair(
-        root: &clap::Command,
-        all: &Value,
-        cmd_path: &str,
-        arg_id: &str,
-    ) -> (Value, Value, Value) {
-        let sub_path: Vec<String> = cmd_path.split_whitespace().skip(1).map(Into::into).collect();
-        let scoped = describe::describe(root, &sub_path, false)
-            .unwrap_or_else(|e| panic!("{cmd_path} missing: {e:?}"));
-        let from_all =
-            find_cmd(all, cmd_path).unwrap_or_else(|| panic!("{cmd_path} missing from describe_all"));
-        let (a_scoped, a_all) = (find_arg(&scoped, arg_id).clone(), find_arg(from_all, arg_id).clone());
-        (scoped, a_scoped, a_all)
+        fn find_arg<'a>(cmd: &'a Value, name: &str) -> &'a Value {
+            cmd["args"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap_or_else(|| panic!("{name} missing on {}", cmd["path"]))
+        }
+        fn describe_path(path: &[&str]) -> Value {
+            describe::describe(&Cli::command(), &path.iter().map(|s| (*s).into()).collect::<Vec<_>>(), false).unwrap()
+        }
+        fn described_pair(root: &clap::Command, all: &Value, cmd_path: &str, arg_id: &str) -> (Value, Value, Value) {
+            let sub_path: Vec<String> = cmd_path.split_whitespace().skip(1).map(Into::into).collect();
+            let scoped = describe::describe(root, &sub_path, false).unwrap_or_else(|e| panic!("{cmd_path} missing: {e:?}"));
+            let from_all = find_cmd(all, cmd_path).unwrap_or_else(|| panic!("{cmd_path} missing from describe_all"));
+            (scoped.clone(), find_arg(&scoped, arg_id).clone(), find_arg(from_all, arg_id).clone())
+        }
     }
 
     #[test]

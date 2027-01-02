@@ -70,38 +70,17 @@ impl Benchmarks {
         })
     }
 
-    /// These calls with every request to a server ending by `deadline` (in process, the same calls).
-    pub fn until(&self, deadline: Instant) -> Benchmarks {
-        match self {
-            Benchmarks::Http(h) => Benchmarks::Http(Arc::new(h.until(deadline))),
-            here => here.clone(),
-        }
-    }
-
-    /// Fails where there are no benchmarks (mock, or server without `vision_bench`).
-    pub fn check(&self) -> Result<(), Error> {
-        self.via().map(|_| ())
-    }
-
-    /// Makes a benchmark from deterministic generated scenes and returns its [`BenchDetail`].
-    pub fn create_generated_bench(
-        &self,
-        req: CreateGeneratedBench,
-    ) -> Result<crate::types::bench::BenchDetail, Error> {
-        Ok(ops::detail(self.create_generated(req)?, &[]))
-    }
-
-    /// Whether this backend supports client-chosen `entry_id` and conditional `?only_if_open=true[&delete=true]` stops.
-    pub(super) fn supports_upload_safe(&self) -> bool {
-        match self {
-            Benchmarks::Store(s) => s.benches().is_ok(),
-            Benchmarks::Http(h) => h.has_feature(FEATURE_BENCH_UPLOAD_SAFE).unwrap_or(false),
-        }
-    }
-
-    /// `POST /api/bench/benchmarks/{id}/entries`.
-    pub fn start_entry(&self, id: &str, req: StartBenchEntry) -> Result<BenchEntry, Error> {
-        self.start_entry_with_id(id, req, None)
+    delegate_methods! {
+        /// These calls with every request to a server ending by `deadline` (in process, the same calls).
+        pub fn until(&self, deadline: Instant) -> Benchmarks { match self { Benchmarks::Http(h) => Benchmarks::Http(Arc::new(h.until(deadline))), here => here.clone() } }
+        /// Fails where there are no benchmarks (mock, or server without `vision_bench`).
+        pub fn check(&self) -> Result<(), Error> { self.via().map(|_| ()) }
+        /// Makes a benchmark from deterministic generated scenes and returns its [`BenchDetail`].
+        pub fn create_generated_bench(&self, req: CreateGeneratedBench) -> Result<crate::types::bench::BenchDetail, Error> { Ok(ops::detail(self.create_generated(req)?, &[])) }
+        /// Whether this backend supports client-chosen `entry_id` and conditional `?only_if_open=true[&delete=true]` stops.
+        pub(super) fn supports_upload_safe(&self) -> bool { match self { Benchmarks::Store(s) => s.benches().is_ok(), Benchmarks::Http(h) => h.has_feature(FEATURE_BENCH_UPLOAD_SAFE).unwrap_or(false) } }
+        /// `POST /api/bench/benchmarks/{id}/entries`.
+        pub fn start_entry(&self, id: &str, req: StartBenchEntry) -> Result<BenchEntry, Error> { self.start_entry_with_id(id, req, None) }
     }
 
     bench_dispatch! {
@@ -199,22 +178,14 @@ pub(super) fn fresh_entry_id(bench_id: &str, name: &str) -> String {
     format!("be_{:016x}", h ^ (h >> 31))
 }
 
-fn bench_path(id: &str, rest: &str) -> Result<String, Error> {
-    bail_if!(
-        id.is_empty() || matches!(id, "." | ".."),
-        Error::new(StatusCode::NOT_FOUND, "bench_not_found", format!("benchmark '{id}' does not exist"),)
-    );
-    Ok(format!("/bench/benchmarks/{}{rest}", encode(id)))
-}
-
-fn entry_path(id: &str, entry_id: &str, rest: &str) -> Result<String, Error> {
-    let base = bench_path(id, "")?;
-    if entry_id.is_empty() || matches!(entry_id, "." | "..") {
-        return Err(Error::new(
-            StatusCode::NOT_FOUND,
-            "bench_entry_not_found",
-            format!("benchmark '{id}' has no entry '{entry_id}'"),
-        ));
+delegate_methods! {
+    fn bench_path(id: &str, rest: &str) -> Result<String, Error> {
+        bail_if!(id.is_empty() || matches!(id, "." | ".."), Error::new(StatusCode::NOT_FOUND, "bench_not_found", format!("benchmark '{id}' does not exist")));
+        Ok(format!("/bench/benchmarks/{}{rest}", encode(id)))
     }
-    Ok(format!("{base}/entries/{}{rest}", encode(entry_id)))
+    fn entry_path(id: &str, entry_id: &str, rest: &str) -> Result<String, Error> {
+        let base = bench_path(id, "")?;
+        bail_if!(entry_id.is_empty() || matches!(entry_id, "." | ".."), Error::new(StatusCode::NOT_FOUND, "bench_entry_not_found", format!("benchmark '{id}' has no entry '{entry_id}'")));
+        Ok(format!("{base}/entries/{}{rest}", encode(entry_id)))
+    }
 }
