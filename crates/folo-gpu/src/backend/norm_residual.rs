@@ -394,7 +394,7 @@ fn try_norm_residual_impl(
         need_f16,
         (batch, s_len, d),
         [x_dt, d_dt, y_dtype],
-        track_ln && (batch * s_len > 0 || need_param_bwd),
+        track_ln && ((batch > 0 && s_len > 0) || need_param_bwd),
     ) else {
         return Ok(None);
     };

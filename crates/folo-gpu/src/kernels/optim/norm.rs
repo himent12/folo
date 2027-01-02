@@ -576,12 +576,14 @@ fn run_scaled_reduce(
     }
     check_no_rw_alias(outs.iter().map(|o| o.0), [part], what)?;
     let sg = use_subgroups(ctx);
-    let k_part = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
+    let k_part = (n_partials > 1024 || def.name == NORM_SCALED_PART.name)
+        .then(|| ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg)))
+        .transpose()?;
     let stage1 = if n_partials > 1024 {
         let wgs = n_partials.div_ceil(1024).min(256);
         let tmp = ctx.alloc(DType::F32.bytes(wgs * 2))?;
         ctx.dispatch(
-            &k_part,
+            k_part.as_ref().unwrap(),
             &[part, tmp.raw()],
             &Params::new().uz(n_partials)?.uz(wgs)?,
             [wgs as u32, 1, 1],
@@ -591,8 +593,11 @@ fn run_scaled_reduce(
         None
     };
     let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
-    let k =
-        if def.name == NORM_SCALED_PART.name { k_part } else { ctx.kernel(def, Spec::new().subgroups(sg))? };
+    let k = if def.name == NORM_SCALED_PART.name {
+        k_part.unwrap()
+    } else {
+        ctx.kernel(def, Spec::new().subgroups(sg))?
+    };
     let mut bufs = Vec::with_capacity(1 + outs.len());
     bufs.push(src);
     bufs.extend(outs.iter().map(|o| o.0));

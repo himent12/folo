@@ -114,11 +114,11 @@ pub(super) fn dense_raw_views<'a, const N: usize>(
     views: &[View<'a>],
     op: &'static str,
 ) -> Result<[Dense<'a>; N]> {
-    let mut out = Vec::with_capacity(N);
-    for v in &views[..N] {
-        out.push(dense_raw_view(ctx, v, op)?);
+    let mut out: [Option<Dense<'a>>; N] = std::array::from_fn(|_| None);
+    for (dst, v) in out.iter_mut().zip(&views[..N]) {
+        *dst = Some(dense_raw_view(ctx, v, op)?);
     }
-    Ok(out.try_into().unwrap_or_else(|_| unreachable!()))
+    Ok(out.map(Option::unwrap))
 }
 
 pub(super) fn dense_raw_view<'a>(ctx: &GpuContext, v: &View<'a>, op: &'static str) -> Result<Dense<'a>> {
