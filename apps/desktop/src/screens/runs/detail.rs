@@ -16,8 +16,8 @@ use crate::screens::{detail_header, loading_rows};
 const DEMO_NO_RESUME: &str = "Demo data can't resume runs";
 
 impl FoloApp {
-    fn last_finished_epoch(&self, r: &Run) -> Option<u32> {
-        Some(self.ready_run_data(&r.id)?.metrics().epochs.last().map_or(0, |e| e.epoch))
+    crate::impl_fns! {
+        fn last_finished_epoch(&self, r: &Run) -> Option<u32> => Some(self.ready_run_data(&r.id)?.metrics().epochs.last().map_or(0, |e| e.epoch));
     }
 
     /// The last epoch with completed validation metrics (0 until the first evaluation finishes).
@@ -678,43 +678,11 @@ impl FoloApp {
     }
 }
 
-fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: String) -> El {
-    panel(t)
-        .row()
-        .gap(px(12.))
-        .pad_xy(16., 14.)
-        .pair(
-            icon(icon_path, 18., t.text_secondary),
-            vstack(2.)
-                .grow()
-                .pair(text(ty::BASE, t.text_primary).med().child(title), sm(t.text_secondary, detail)),
-        )
-        .any()
-}
-
-fn is_gpu_oom(code: Option<&str>, message: Option<&str>) -> bool {
-    if code == Some("gpu_out_of_memory") {
-        return true;
-    }
-    // Older runs may carry only the driver's failure message.
-    let m = message.unwrap_or_default().to_ascii_lowercase();
-    m.contains("out of memory") || m.contains("outofmemory")
-}
-
-fn retry_label(original: u32, proposed: u32) -> String {
-    if proposed < original {
-        format!("Review with batch {proposed}")
-    } else {
-        "New run from this config".into()
-    }
-}
-
-fn failed_title(failed_epoch: u32, epochs: u32) -> String {
-    if failed_epoch == 0 {
-        "Failed before training started".into()
-    } else {
-        format!("Failed in epoch {failed_epoch} of {epochs}")
-    }
+crate::impl_fns! {
+    fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: String) -> El => panel(t).row().gap(px(12.)).pad_xy(16., 14.).pair(icon(icon_path, 18., t.text_secondary), vstack(2.).grow().pair(text(ty::BASE, t.text_primary).med().child(title), sm(t.text_secondary, detail))).any();
+    fn is_gpu_oom(code: Option<&str>, message: Option<&str>) -> bool => code == Some("gpu_out_of_memory") || { let m = message.unwrap_or_default().to_ascii_lowercase(); m.contains("out of memory") || m.contains("outofmemory") };
+    fn retry_label(original: u32, proposed: u32) -> String => if proposed < original { format!("Review with batch {proposed}") } else { "New run from this config".into() };
+    fn failed_title(failed_epoch: u32, epochs: u32) -> String => if failed_epoch == 0 { "Failed before training started".into() } else { format!("Failed in epoch {failed_epoch} of {epochs}") };
 }
 
 #[cfg(test)]

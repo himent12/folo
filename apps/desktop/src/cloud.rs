@@ -334,17 +334,19 @@ impl FoloApp {
         );
     }
 
+    pub(crate) fn cloud_connection_bad(&self, conn: &str) -> bool {
+        self.cloud
+            .connections
+            .ready()
+            .is_some_and(|l| !l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok))
+    }
+
     pub fn sync_compute(&mut self, cx: &mut Cx<'_>) {
         let Some(conn) = self.new_run.as_ref().and_then(|f| f.run_on.clone()).filter(|_| self.cloud_on())
         else {
             return;
         };
-        if self
-            .cloud
-            .connections
-            .ready()
-            .is_some_and(|l| !l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok))
-        {
+        if self.cloud_connection_bad(&conn) {
             return self.compute_falls_back("Its cloud connection is gone or not working");
         }
         self.ensure_offers(&conn, false, cx);

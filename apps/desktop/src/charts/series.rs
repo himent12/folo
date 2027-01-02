@@ -32,9 +32,9 @@ impl ComparisonSlots {
         }
     }
 
-    /// Palette slot for an item in the reconciled selection.
-    pub(crate) fn slot(&self, id: &str) -> usize {
-        self.0.iter().position(|s| s.as_deref() == Some(id)).unwrap_or_default()
+    crate::impl_fns! {
+        /// Palette slot for an item in the reconciled selection.
+        pub(crate) fn slot(&self, id: &str) -> usize => self.0.iter().position(|s| s.as_deref() == Some(id)).unwrap_or_default();
     }
 }
 
@@ -48,30 +48,20 @@ crate::impl_fns! {
     /// X value the cursor snaps to at `hx` within `[x0, x1]` (first series point within 6% of span).
     pub(super) fn cursor_x(series: &[Series], hx: f32, x0: f32, x1: f32) -> Option<f32> => series.iter().find_map(|s| snap_series(s, hx, x0, x1).map(|(x, _)| x));
     fn ease_out(p: f32) -> f32 => 1. - (1. - p.clamp(0., 1.)).powi(3);
+    /// Y value at `x` when `points` has a finite sample within 6% of `span`.
+    pub fn value_near(points: &[(f32, f32)], x: f32, span: f32) -> Option<f32> => { if !x.is_finite() || !span.is_finite() || span < 0.0 { return None; } let (px_, py) = points[nearest(points, x)?]; (finite_pt(&(px_, py)) && (px_ - x).abs() <= span * 0.06).then_some(py) };
+    /// Legend value: at the cursor fraction when hovered, else the latest finite point.
+    pub fn value_at(points: &[(f32, f32)], hover: Option<f32>, x0: f32, x1: f32) -> Option<f32> => match hover { Some(f) if f.is_finite() && x0.is_finite() && x1.is_finite() => nearest(points, x0 + (x1 - x0) * f).map(|i| points[i].1), Some(_) => None, None => points.iter().rev().find(|p| finite_pt(p)).map(|p| p.1) };
+    fn nearest_linear(points: &[(f32, f32)], x: f32, range: Option<(f32, f32)>) -> Option<usize> => points.iter().enumerate().filter(|(_, p)| finite_pt(p) && range.is_none_or(|(x0, x1)| p.0 >= x0 && p.0 <= x1)).min_by(|(_, a), (_, b)| (a.0 - x).abs().total_cmp(&(b.0 - x).abs())).map(|(idx, _)| idx);
+    fn is_append(from: &[(f32, f32)], to: &[(f32, f32)]) -> bool => !from.is_empty() && to.len() >= from.len() && to.len() - from.len() <= 8.max(from.len() / 20) && to[0].0 == from[0].0 && to[from.len() - 1].0 == from[from.len() - 1].0;
+    fn same_points(a: &Points, b: &Points) -> bool => a.ptr_eq(b) || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(p, q)| p.0.to_bits() == q.0.to_bits() && p.1.to_bits() == q.1.to_bits()));
+    /// Stable owner hash key (run or model id) so easing never blends across owners.
+    pub fn ease_key(id: &str) -> u64 => { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); id.hash(&mut h); h.finish() };
+    fn shown(to: &[Points]) -> Vec<Shown> => to.iter().map(Shown::new).collect();
 }
 
 thread_local! {
     static EASES: std::cell::RefCell<HashMap<SharedString, Ease>> = std::cell::RefCell::new(HashMap::new());
-}
-
-/// Y value at `x` when `points` has a finite sample within 6% of `span`.
-pub fn value_near(points: &[(f32, f32)], x: f32, span: f32) -> Option<f32> {
-    if !x.is_finite() || !span.is_finite() || span < 0.0 {
-        return None;
-    }
-    let (px_, py) = points[nearest(points, x)?];
-    (finite_pt(&(px_, py)) && (px_ - x).abs() <= span * 0.06).then_some(py)
-}
-
-/// Legend value: at the cursor fraction when hovered, else the latest finite point.
-pub fn value_at(points: &[(f32, f32)], hover: Option<f32>, x0: f32, x1: f32) -> Option<f32> {
-    match hover {
-        Some(f) if f.is_finite() && x0.is_finite() && x1.is_finite() => {
-            nearest(points, x0 + (x1 - x0) * f).map(|i| points[i].1)
-        }
-        Some(_) => None,
-        None => points.iter().rev().find(|p| finite_pt(p)).map(|p| p.1),
-    }
 }
 
 /// Snap `s` to its nearest finite point in `[x0, x1]` within 6% of span (or its lone point).
@@ -84,15 +74,6 @@ pub(super) fn snap_series(s: &Series, hx: f32, x0: f32, x1: f32) -> Option<(f32,
     let (x, y) = data[nearest_in_range(&data, hx, x0, x1)?];
     (finite_pt(&(x, y)) && (x0..=x1).contains(&x) && ((x - hx).abs() <= span * 0.06 || s.points.len() <= 1))
         .then_some((x, y))
-}
-
-fn nearest_linear(points: &[(f32, f32)], x: f32, range: Option<(f32, f32)>) -> Option<usize> {
-    points
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| finite_pt(p) && range.is_none_or(|(x0, x1)| p.0 >= x0 && p.0 <= x1))
-        .min_by(|(_, a), (_, b)| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()))
-        .map(|(idx, _)| idx)
 }
 
 /// Index of the finite point nearest to `x` with `x0 <= p.0 <= x1`.
@@ -148,13 +129,8 @@ enum Shown {
 }
 
 impl Shown {
-    fn new(points: &Points) -> Self {
-        match points.source() {
-            Some(source) if points.len() > EASE_MAX_POINTS => {
-                Self::Long(Arc::downgrade(source), points.len())
-            }
-            _ => Self::Points(points.clone()),
-        }
+    crate::impl_fns! {
+        fn new(points: &Points) -> Self => match points.source() { Some(s) if points.len() > EASE_MAX_POINTS => Self::Long(Arc::downgrade(s), points.len()), _ => Self::Points(points.clone()) };
     }
 
     fn is(&self, points: &Points) -> bool {
@@ -194,38 +170,8 @@ fn tween(from: &[(f32, f32)], to: &[(f32, f32)], e: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
-fn is_append(from: &[(f32, f32)], to: &[(f32, f32)]) -> bool {
-    !from.is_empty()
-        && to.len() >= from.len()
-        && to.len() - from.len() <= 8.max(from.len() / 20)
-        && to[0].0 == from[0].0
-        && to[from.len() - 1].0 == from[from.len() - 1].0
-}
-
-fn same_points(a: &Points, b: &Points) -> bool {
-    a.ptr_eq(b)
-        || (a.len() == b.len()
-            && a.iter()
-                .zip(b.iter())
-                .all(|(p, q)| p.0.to_bits() == q.0.to_bits() && p.1.to_bits() == q.1.to_bits()))
-}
-
-/// Stable owner hash key (run or model id) so easing never blends across owners.
-pub fn ease_key(id: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    id.hash(&mut h);
-    h.finish()
-}
-
-fn shown(to: &[Points]) -> Vec<Shown> {
-    to.iter().map(Shown::new).collect()
-}
-
 impl Ease {
-    fn idle(key: (u64, Vec<SharedString>), to: &[Points]) -> Self {
-        Self { key, from: vec![None; to.len()], to: shown(to), start: None }
-    }
+    crate::impl_fns! { fn idle(key: (u64, Vec<SharedString>), to: &[Points]) -> Self => Self { key, from: vec![None; to.len()], to: shown(to), start: None }; }
 }
 
 fn ease_frame(

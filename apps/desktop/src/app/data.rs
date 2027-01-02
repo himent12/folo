@@ -64,6 +64,38 @@ impl FoloApp {
         .detach();
     }
 
+    /// Runs a backend call on the background executor and applies its result on the main thread
+    /// only if `epoch(self)` is unchanged when the call returns.
+    pub(crate) fn fetch_epoch<T: Send + 'static>(
+        &mut self,
+        epoch: fn(&Self) -> u64,
+        cx: &mut Context<Self>,
+        call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
+        apply: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
+    ) {
+        let snap = epoch(self);
+        self.fetch(cx, call, move |this, r, cx| {
+            if epoch(this) == snap {
+                apply(this, r, cx);
+            }
+        });
+    }
+
+    /// Transitions `slot(self)` to `Load::Loading` and starts an epoch-guarded fetch if needed.
+    pub(crate) fn fetch_slot_epoch<T: Send + 'static>(
+        &mut self,
+        epoch: fn(&Self) -> u64,
+        slot: fn(&mut Self) -> &mut Load<T>,
+        call: fn(&dyn Backend) -> ApiResult<T>,
+        apply: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if slot(self).needs_fetch() {
+            *slot(self) = Load::Loading;
+            self.fetch_epoch(epoch, cx, call, apply);
+        }
+    }
+
     fn trace_first_data(&self) {
         static LISTS: AtomicBool = AtomicBool::new(false);
         static SYSTEM: AtomicBool = AtomicBool::new(false);

@@ -25,9 +25,12 @@ pub const WORLD_BPTT_OPTIONS: [u32; 4] = [1, 2, 4, 8];
 pub const WORLD_SELF_FORCING_OPTIONS: [Option<f32>; 5] = [None, Some(0.0), Some(0.25), Some(0.5), Some(0.75)];
 pub const WORLD_TERMINAL_OVERSAMPLE_OPTIONS: [Option<u32>; 4] = [None, Some(2), Some(4), Some(8)];
 
-/// Parses a world frame width or height: must be a multiple of 8 in `8..=512`.
-pub fn parse_world_dim(s: &str) -> Option<u32> {
-    s.trim().parse::<u32>().ok().filter(|&v| (8..=512).contains(&v) && v.is_multiple_of(8))
+crate::impl_fns! {
+    /// Parses a world frame width or height: must be a multiple of 8 in `8..=512`.
+    pub fn parse_world_dim(s: &str) -> Option<u32> => s.trim().parse::<u32>().ok().filter(|&v| (8..=512).contains(&v) && v.is_multiple_of(8));
+    /// True when a catalog entry is a registered `world-vae` spatial codec rather than a runnable
+    /// world flow model (`folo-server` marks VAE entries with `imgsz == 0`).
+    pub fn is_world_vae(m: &WorldModel) -> bool => m.imgsz == 0;
 }
 
 /// Active sub-tab of the World Models screen.
@@ -43,13 +46,9 @@ pub enum WorldTab {
 
 impl WorldTab {
     const ALL: [Self; 5] = [Self::Playground, Self::Datasets, Self::Runs, Self::Models, Self::Rl];
-
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    pub fn from_index(i: usize) -> Self {
-        Self::ALL.get(i).copied().unwrap_or(Self::Playground)
+    crate::impl_fns! {
+        pub fn index(self) -> usize => self as usize;
+        pub fn from_index(i: usize) -> Self => Self::ALL.get(i).copied().unwrap_or(Self::Playground);
     }
 }
 
@@ -201,21 +200,31 @@ pub struct WorldState {
 }
 
 impl WorldState {
-    /// Issues a fresh per-run metrics request ticket, superseding any older in-flight fetch.
-    pub(super) fn bump_metrics_ticket(&mut self, run_id: &str) -> u64 {
-        self.metrics_seq += 1;
-        self.metrics_ticket.insert(run_id.to_string(), self.metrics_seq);
-        self.metrics_seq
-    }
-
-    /// True when `ticket` is still the latest metrics request for `run_id`.
-    pub(super) fn metrics_ticket_matches(&self, run_id: &str, ticket: u64) -> bool {
-        self.metrics_ticket.get(run_id).copied() == Some(ticket)
-    }
-
-    /// Installs a successful decode, returning the old texture for release on the UI thread.
-    pub fn set_session_frame(&mut self, step: u64, image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
-        self.session_frame.replace(SessionFrame { step, image }).map(|old| old.image)
+    crate::impl_fns! {
+        /// Issues a fresh per-run metrics request ticket, superseding any older in-flight fetch.
+        pub(super) fn bump_metrics_ticket(&mut self, run_id: &str) -> u64 => { self.metrics_seq += 1; self.metrics_ticket.insert(run_id.to_string(), self.metrics_seq); self.metrics_seq };
+        /// True when `ticket` is still the latest metrics request for `run_id`.
+        pub(super) fn metrics_ticket_matches(&self, run_id: &str, ticket: u64) -> bool => self.metrics_ticket.get(run_id).copied() == Some(ticket);
+        /// Installs a successful decode, returning the old texture for release on the UI thread.
+        pub fn set_session_frame(&mut self, step: u64, image: Arc<RenderImage>) -> Option<Arc<RenderImage>> => self.session_frame.replace(SessionFrame { step, image }).map(|old| old.image);
+        /// True if any loaded world training run is currently queued, running, or stopping.
+        pub fn has_active_run(&self) -> bool => self.runs.ready().is_some_and(|l| l.runs.iter().any(|r| r.status.is_active()));
+        /// Drops the current counterfactual rollout and returns its decoded textures for GPU release.
+        pub fn take_rollout_textures(&mut self) -> Vec<Arc<RenderImage>> => self.rollout.take().map_or_else(Vec::new, |r| r.branches.into_iter().filter_map(|b| b.decoded).collect());
+        /// Collects all currently held `RenderImage` textures so they can be dropped cleanly.
+        pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> => { let mut out = self.take_rollout_textures(); out.extend(self.session_frame.take().map(|f| f.image)); out };
+        fn push_capped(buf: &mut Vec<f32>, v: f32) => { buf.push(v); if buf.len() > 48 { buf.remove(0); } };
+        /// Pushes a latency sample (capped at 48 points) for the Playground sparkline.
+        pub fn push_latency(&mut self, ms: f64) => if ms.is_finite() && ms >= 0.0 { Self::push_capped(&mut self.latency_history, ms as f32); };
+        /// Pushes a reward sample (capped at 48 points).
+        pub fn push_reward(&mut self, r: f32) => if r.is_finite() { Self::push_capped(&mut self.reward_history, r); };
+        /// Ensures `continuous_values` matches `space` dimensions and bounds.
+        pub fn sync_continuous_for(&mut self, space: &WorldActionSpace) => self.apply_continuous(space, false);
+        /// Resets `continuous_values` to clamped zeroes for `space` (used when switching models).
+        pub fn reset_continuous_for(&mut self, space: &WorldActionSpace) => self.apply_continuous(space, true);
+        /// Returns the currently selected runnable world model (excluding registered VAE codecs),
+        /// falling back to the first runnable model.
+        pub fn active_model(&self) -> Option<&WorldModel> => { let models = &self.models.ready()?.models; self.selected_model_id.as_deref().and_then(|id| models.iter().find(|m| m.id == id && !is_world_vae(m))).or_else(|| models.iter().find(|m| !is_world_vae(m))) };
     }
 
     /// True if any inline World form text field currently holds focus.
@@ -226,48 +235,6 @@ impl WorldState {
             || self.new_run_form.as_ref().is_some_and(|f| {
                 [&f.name, &f.width_input, &f.height_input, &f.vae_id, &f.hours_input].into_iter().any(focused)
             })
-    }
-
-    /// True if any loaded world training run is currently queued, running, or stopping.
-    pub fn has_active_run(&self) -> bool {
-        self.runs.ready().is_some_and(|l| l.runs.iter().any(|r| r.status.is_active()))
-    }
-
-    /// Drops the current counterfactual rollout and returns its decoded textures for GPU release.
-    pub fn take_rollout_textures(&mut self) -> Vec<Arc<RenderImage>> {
-        self.rollout
-            .take()
-            .map_or_else(Vec::new, |r| r.branches.into_iter().filter_map(|b| b.decoded).collect())
-    }
-
-    /// Collects all currently held `RenderImage` textures so they can be dropped cleanly.
-    pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut out = self.take_rollout_textures();
-        if let Some(frame) = self.session_frame.take() {
-            out.push(frame.image);
-        }
-        out
-    }
-
-    fn push_capped(buf: &mut Vec<f32>, v: f32) {
-        buf.push(v);
-        if buf.len() > 48 {
-            buf.remove(0);
-        }
-    }
-
-    /// Pushes a latency sample (capped at 48 points) for the Playground sparkline.
-    pub fn push_latency(&mut self, ms: f64) {
-        if ms.is_finite() && ms >= 0.0 {
-            Self::push_capped(&mut self.latency_history, ms as f32);
-        }
-    }
-
-    /// Pushes a reward sample (capped at 48 points).
-    pub fn push_reward(&mut self, r: f32) {
-        if r.is_finite() {
-            Self::push_capped(&mut self.reward_history, r);
-        }
     }
 
     fn apply_continuous(&mut self, space: &WorldActionSpace, reset: bool) {
@@ -283,30 +250,4 @@ impl WorldState {
             *slot = slot.clamp(low.get(i).copied().unwrap_or(-1.0), high.get(i).copied().unwrap_or(1.0));
         }
     }
-
-    /// Ensures `continuous_values` matches `space` dimensions and bounds.
-    pub fn sync_continuous_for(&mut self, space: &WorldActionSpace) {
-        self.apply_continuous(space, false);
-    }
-
-    /// Resets `continuous_values` to clamped zeroes for `space` (used when switching models).
-    pub fn reset_continuous_for(&mut self, space: &WorldActionSpace) {
-        self.apply_continuous(space, true);
-    }
-
-    /// Returns the currently selected runnable world model (excluding registered VAE codecs),
-    /// falling back to the first runnable model.
-    pub fn active_model(&self) -> Option<&WorldModel> {
-        let models = &self.models.ready()?.models;
-        self.selected_model_id
-            .as_deref()
-            .and_then(|id| models.iter().find(|m| m.id == id && !is_world_vae(m)))
-            .or_else(|| models.iter().find(|m| !is_world_vae(m)))
-    }
-}
-
-/// True when a catalog entry is a registered `world-vae` spatial codec rather than a runnable
-/// world flow model (`folo-server` marks VAE entries with `imgsz == 0`).
-pub fn is_world_vae(m: &WorldModel) -> bool {
-    m.imgsz == 0
 }

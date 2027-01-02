@@ -358,10 +358,7 @@ impl FoloApp {
         }
         let file_tip = file_w > file_budget || tip_parts.len() > 1 || (prefix_all.is_some() && !show_prefix);
 
-        if let Some(b) = self.play_view.get() {
-            self.play_pan =
-                crate::viz::clamp_pan(b, dims.0, dims.1, Fit::Contain, self.play_zoom, self.play_pan);
-        }
+        self.clamp_play_pan(dims);
         let (zoom, pan) = (self.play_zoom, self.play_pan);
         let zoom_bar = self.play_zoom_bar(
             "Scroll, + or − zoom · drag, or arrows when zoomed, pan · 0 fits the image",

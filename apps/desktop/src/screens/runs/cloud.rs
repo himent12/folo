@@ -40,8 +40,12 @@ pub struct SpotRecoveryStatus {
     pub server_restarted_during_recovery: bool,
 }
 
-fn plural_s(n: u32) -> &'static str {
-    if n == 1 { "" } else { "s" }
+crate::impl_fns! {
+    fn plural_s(n: u32) -> &'static str => if n == 1 { "" } else { "s" };
+    fn leading_u32(s: &str) -> Option<(u32, &str)> => { let end = s.bytes().take_while(u8::is_ascii_digit).count(); Some((s[..end].parse::<u32>().ok()?, &s[end..])) };
+    fn leading_f32(s: &str) -> Option<f32> => { let end = s.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count(); s[..end].parse::<f32>().ok().filter(|v| v.is_finite()) };
+    fn parse_exhausted_max(error: &str) -> Option<u32> => leading_u32(error.split_once("exhausted all ")?.1).map(|(n, _)| n).filter(|&n| n > 0);
+    fn notice_line(t: &Theme, mark: &'static str, words: String, icon_color: Hsla, wrap: bool) -> folo_ui::Div => div().top_row(8.).pair(div().pt(px(2.)).flex_none().child(icon(mark, 14., icon_color)), text(ty::SM, t.text_secondary).grow().when(wrap, |d| d.wrap()).child(words));
 }
 
 impl SpotRecoveryStatus {
@@ -207,16 +211,6 @@ struct ParsedPreemptLog {
 
 const PREEMPT_SPLIT: &str = "); auto-resuming from synced checkpoint";
 
-fn leading_u32(s: &str) -> Option<(u32, &str)> {
-    let end = s.bytes().take_while(u8::is_ascii_digit).count();
-    Some((s[..end].parse::<u32>().ok()?, &s[end..]))
-}
-
-fn leading_f32(s: &str) -> Option<f32> {
-    let end = s.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
-    s[..end].parse::<f32>().ok().filter(|v| v.is_finite())
-}
-
 fn parse_preempt_logs(logs: &[LogLine]) -> ParsedPreemptLog {
     let mut out = ParsedPreemptLog::default();
     for line in logs.iter().filter(|l| matches!(l.level, LogLevel::Warn | LogLevel::Error | LogLevel::Info)) {
@@ -270,10 +264,6 @@ fn parse_preempt_logs(logs: &[LogLine]) -> ParsedPreemptLog {
         }
     }
     out
-}
-
-fn parse_exhausted_max(error: &str) -> Option<u32> {
-    leading_u32(error.split_once("exhausted all ")?.1).map(|(n, _)| n).filter(|&n| n > 0)
 }
 
 pub fn spot_recovery_status(
@@ -589,40 +579,17 @@ impl FoloApp {
     }
 }
 
-fn notice_line(t: &Theme, mark: &'static str, words: String, icon_color: Hsla, wrap: bool) -> folo_ui::Div {
-    div().top_row(8.).pair(
-        div().pt(px(2.)).flex_none().child(icon(mark, 14., icon_color)),
-        text(ty::SM, t.text_secondary).grow().when(wrap, |d| d.wrap()).child(words),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::SpotRecoveryState as S;
     use super::*;
     use crate::api::{Backend, CloudInstanceStatus, mock::MockBackend};
 
-    fn fixture() -> (Run, RunCloud) {
-        let r = MockBackend::with_cloud_runs(0, true).run("run_c2e1").unwrap();
-        let c = r.cloud.clone().unwrap();
-        (r, c)
-    }
-    fn lg(hhmm: &str, level: LogLevel, message: &str) -> LogLine {
-        LogLine { t: format!("2026-11-08T{hhmm}:00Z"), level, message: message.into() }
-    }
-    fn plog(hhmm: &str, why: &str, tail: &str) -> LogLine {
-        let msg = format!(
-            "worker preempted or lost ({why}); auto-resuming from synced checkpoint weights/last.folo ({tail})"
-        );
-        lg(hhmm, LogLevel::Warn, &msg)
-    }
-    fn ev(
-        r: &Run,
-        c: &RunCloud,
-        logs: Option<&[LogLine]>,
-        inst: Option<&[CloudInstance]>,
-    ) -> SpotRecoveryStatus {
-        spot_recovery_status(r, c, true, logs, inst, None)
+    crate::impl_fns! {
+        fn fixture() -> (Run, RunCloud) => { let r = MockBackend::with_cloud_runs(0, true).run("run_c2e1").unwrap(); let c = r.cloud.clone().unwrap(); (r, c) };
+        fn lg(hhmm: &str, level: LogLevel, message: &str) -> LogLine => LogLine { t: format!("2026-11-08T{hhmm}:00Z"), level, message: message.into() };
+        fn plog(hhmm: &str, why: &str, tail: &str) -> LogLine => lg(hhmm, LogLevel::Warn, &format!("worker preempted or lost ({why}); auto-resuming from synced checkpoint weights/last.folo ({tail})"));
+        fn ev(r: &Run, c: &RunCloud, logs: Option<&[LogLine]>, inst: Option<&[CloudInstance]>) -> SpotRecoveryStatus => spot_recovery_status(r, c, true, logs, inst, None);
     }
     fn old_inst(r: &Run, c: &RunCloud, id: &str, hhmm: &str) -> CloudInstance {
         CloudInstance {

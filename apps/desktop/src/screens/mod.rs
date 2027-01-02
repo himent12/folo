@@ -29,15 +29,15 @@ pub(crate) use overview::dataset_problem;
 /// What a dataset tile whose image failed says (Studio's words).
 pub const TILE_UNAVAILABLE: &str = "Image unavailable";
 
-/// Title, one line of context, and actions on the right.
-pub fn page_header(
-    t: &Theme,
-    title: impl Into<SharedString>,
-    subtitle: impl IntoElement,
-    actions: Vec<AnyElement>,
-) -> Div {
-    let title: SharedString = title.into();
-    detail_header(t, text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(title), subtitle, actions)
+crate::impl_fns! {
+    /// Title, one line of context, and actions on the right.
+    pub fn page_header(t: &Theme, title: impl Str, subtitle: impl IntoElement, actions: Vec<AnyElement>) -> Div =>
+        detail_header(t, text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(title.into()), subtitle, actions);
+    /// A painted image whose pixels failed to load, marked so over its placeholder: an image glyph and,
+    /// with `words` (a tile tall enough), "Image unavailable". Without the mark it reads as loading.
+    pub fn unavailable_over(t: &Theme, painted: AnyElement, words: bool) -> El => div().size_full().relative().pair(painted, unavailable_mark(t, words)).any();
+    /// Table header cell (design §2 Tables: the head row in `sm` secondary ink).
+    pub fn th(t: &Theme, label: &str) -> Div => sm(t.text_secondary, label.to_string()).med().nw();
 }
 
 /// The page header with any title row (a name plus badges): every page shares its geometry, and the
@@ -168,10 +168,7 @@ impl FoloApp {
         let t = theme(cx);
         // The address answered, but not as folo serve: the health check says so, and what a page's
         // own call got back (a web page, another answer) would only say it couldn't read it.
-        let e = match self.store.health.error() {
-            Some(h) if h.code == "not_folo" => h,
-            _ => e,
-        };
+        let e = self.store.health.error().filter(|h| h.code == "not_folo").unwrap_or(e);
         let hint = match &self.start_error {
             // Nothing answers because the local server didn't start: why, not "start it yourself" alone.
             Some(why) if e.code == "server_unreachable" => format!(
@@ -179,14 +176,13 @@ impl FoloApp {
             ),
             _ => e.hint.clone().unwrap_or_else(|| format!("Error code {}", e.code)),
         };
-        let retry = self
-            .kit(window, cx)
-            .pri(retry_key, "Retry", "icons/refresh-cw.svg", |this, _, cx| this.retry_all(cx));
-        let settings = self.kit(window, cx).sec(
+        let mut ui = self.kit(window, cx);
+        let retry = ui.pri(retry_key, "Retry", "icons/refresh-cw.svg", |this, _, cx| this.retry_all(cx));
+        let settings = ui.nav_sec(
             &format!("{retry_key}-settings"),
             "Connection settings",
             "icons/settings.svg",
-            |this, w, cx| this.navigate(crate::app::Route::Settings, w, cx),
+            crate::app::Route::Settings,
         );
         let hint = match title {
             None => hint,
@@ -209,31 +205,22 @@ impl FoloApp {
 
     pub fn retry_all(&mut self, cx: &mut Cx<'_>) {
         use crate::store::Load;
-        *self.ds_filter_cache.borrow_mut() = None;
-        *self.ds_split_counts.borrow_mut() = None;
+        (*self.ds_filter_cache.borrow_mut(), *self.ds_split_counts.borrow_mut()) = (None, None);
         // A list's answer still out (the refresh's) would undo the request asked for now.
         self.restart_lists();
         // A `/system` answer still out is not waited for: the next one is asked now, and that
         // older one dropped when it lands (`fetch_system`), also before the next is asked.
-        self.system_out = false;
-        self.system_seq += 1;
+        (self.system_out, self.system_seq) = (false, self.system_seq + 1);
         let s = &mut self.store;
-        s.health = Load::Idle;
-        s.system = Load::Idle;
-        s.system_latency = None;
-        s.system_check_requested = false;
-        s.capabilities = None;
-        s.data_dir = None;
+        (s.health, s.system, s.system_latency, s.system_check_requested) =
+            (Load::Idle, Load::Idle, None, false);
+        (s.capabilities, s.data_dir, s.datasets, s.models, s.runs) =
+            (None, None, Load::Idle, Load::Idle, Load::Idle);
         s.features.clear();
-        s.datasets = Load::Idle;
-        s.models = Load::Idle;
-        s.runs = Load::Idle;
         s.dataset.clear();
         s.images.clear();
         s.previews.clear();
         s.evals.clear();
-        self.model_eval_cache.clear();
-        self.model_compare.clear_reports();
         s.calibrations.clear();
         // Per-dataset issue counts too: ids repeat across servers, and a fetch dropped by a
         // backend switch would otherwise stay Loading.
@@ -246,14 +233,14 @@ impl FoloApp {
         s.logs.clear();
         s.clear_arch_caches();
         s.sync_known_archs();
-        self.log_cache.clear();
         // Images that failed are asked for again (their few automatic retries may be spent).
         s.images_px.forget_failed();
+        self.model_eval_cache.clear();
+        self.model_compare.clear_reports();
+        self.log_cache.clear();
         self.images_more.clear();
         self.failed_pages.clear();
-        self.ds_scroll_anchor = None;
-        // The throughput table reloads too (a probe in flight keeps its own state), and the cloud.
-        self.throughput = Load::Idle;
+        (self.ds_scroll_anchor, self.throughput) = (None, Load::Idle);
         self.clear_cloud();
         self.clear_bench();
         self.clear_label();
@@ -262,12 +249,6 @@ impl FoloApp {
         self.run_compare.clear();
         cx.notify();
     }
-}
-
-/// A painted image whose pixels failed to load, marked so over its placeholder: an image glyph and,
-/// with `words` (a tile tall enough), "Image unavailable". Without the mark it reads as loading.
-pub fn unavailable_over(t: &Theme, painted: AnyElement, words: bool) -> El {
-    div().size_full().relative().pair(painted, unavailable_mark(t, words)).any()
 }
 
 /// The mark of [`unavailable_over`] alone, laid over its positioned parent: for a frame whose size
@@ -352,9 +333,4 @@ pub fn cell2(t: &Theme, primary: impl Into<SharedString>, secondary: impl Into<S
         text(ty::BASE, t.text_primary).med().ellipsis().child(primary.into()),
         sm(t.text_tertiary, secondary.into()).ellipsis(),
     )
-}
-
-/// Table header cell (design §2 Tables: the head row in `sm` secondary ink).
-pub fn th(t: &Theme, label: &str) -> Div {
-    sm(t.text_secondary, label.to_string()).med().nw()
 }

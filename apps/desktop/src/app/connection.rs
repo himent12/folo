@@ -17,7 +17,7 @@ crate::impl_fns! {
     fn clear_if_unreachable(err: &mut Option<ApiError>) => if err.as_ref().is_some_and(|e| e.code == "server_unreachable") { *err = None; };
     fn reset_if_unreachable<T>(load: &mut Load<T>) => if unreachable(load) { *load = Load::Idle; };
     fn forget_unreachable<K, T>(loads: &mut std::collections::HashMap<K, Load<T>>) => loads.retain(|_, l| !unreachable(l));
-    pub(super) fn drop_textures(textures: Vec<Arc<folo_ui::RenderImage>>, cx: &mut Context<FoloApp>) => if !textures.is_empty() { cx.defer(move |cx| { for img in textures { cx.drop_image(img, None); } }); };
+    pub(crate) fn drop_textures(textures: Vec<Arc<folo_ui::RenderImage>>, cx: &mut Context<FoloApp>) => if !textures.is_empty() { cx.defer(move |cx| { for img in textures { cx.drop_image(img, None); } }); };
     pub(super) fn same_dir(a: &str, b: &str) -> bool => { let norm = |p: &str| { let p = p.replace('\\', "/").trim_end_matches('/').to_string(); if cfg!(windows) { p.to_lowercase() } else { p } }; norm(a) == norm(b) };
 }
 

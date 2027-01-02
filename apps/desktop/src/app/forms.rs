@@ -112,21 +112,28 @@ pub fn device_label(device: &str) -> String {
     }
 }
 
-/// Parses a synthetic image count in `1..=100_000` (plain or grouped by thousands via `,`, `_`, ` `).
-pub fn parse_images(s: &str) -> Option<u64> {
+/// Strips surrounding whitespace and at most one leading `+`, returning `None` if empty or `++`.
+pub(crate) fn trim_optional_plus(s: &str) -> Option<&str> {
     let t = s.trim();
     let t = t.strip_prefix('+').unwrap_or(t);
-    if t.starts_with('+') {
-        return None;
-    }
-    let groups: Vec<&str> = t.split([',', '_', ' ']).collect();
+    (!t.is_empty() && !t.starts_with('+')).then_some(t)
+}
+
+/// Parses an unsigned integer in `min..=max` (plain or grouped by thousands via `,`, `_`, ` `).
+pub(crate) fn parse_grouped_u64(s: &str, min: u64, max: u64) -> Option<u64> {
+    let groups: Vec<&str> = trim_optional_plus(s)?.split([',', '_', ' ']).collect();
     if let [head, rest @ ..] = groups.as_slice()
         && !rest.is_empty()
         && !((1..=3).contains(&head.len()) && rest.iter().all(|g| g.len() == 3))
     {
         return None;
     }
-    groups.concat().parse::<u64>().ok().filter(|v| (1..=100_000).contains(v))
+    groups.concat().parse::<u64>().ok().filter(|v| (min..=max).contains(v))
+}
+
+/// Parses a synthetic image count in `1..=100_000` (plain or grouped by thousands via `,`, `_`, ` `).
+pub fn parse_images(s: &str) -> Option<u64> {
+    parse_grouped_u64(s, 1, 100_000)
 }
 
 pub struct SynthForm {

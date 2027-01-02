@@ -17,12 +17,19 @@ use crate::theme::{Theme, radius, size as tsize, ty};
 // Keep the interval beside its estimate. It applies to mAP, not the weighted score.
 const MAP_W: f32 = 92.;
 
-fn measured_map(entry: &BenchEntry) -> Option<(f32, Option<[f32; 2]>)> {
-    if entry.status != BenchEntryStatus::Done {
-        return None;
-    }
-    let map = entry.map50_95?;
-    Some((map, entry.ci95))
+crate::impl_fns! {
+    fn measured_map(entry: &BenchEntry) -> Option<(f32, Option<[f32; 2]>)> => (entry.status == BenchEntryStatus::Done).then_some(entry.map50_95?).map(|map| (map, entry.ci95));
+    /// Sort column key for a benchmark axis.
+    pub(crate) fn axis_key(a: BenchAxis) -> &'static str => match a { BenchAxis::Accuracy => "accuracy", BenchAxis::Robustness => "robustness", BenchAxis::SelfLabeling => "self_labeling", BenchAxis::Calibration => "calibration", BenchAxis::Localization => "localization" };
+    /// Numeric value for leaderboard sorting (Score on 0–100, axes on 0–1).
+    pub(crate) fn entry_metric(e: &BenchEntry, key: &str) -> Option<f32> => match key { "score" => e.score.as_ref().map(|s| s.total).filter(|v| v.is_finite()), k => BenchAxis::ALL.iter().find(|a| axis_key(**a) == k).and_then(|a| axis_val(e, *a)) };
+    /// Sorts leaderboard `(entry, official_rank)` pairs by `sort`. Unmeasured entries always sort
+    /// after measured ones in both directions; ties preserve original server rank order.
+    pub(crate) fn sort_leaderboard(rows: &mut [(BenchEntry, Option<usize>)], sort: Option<(&'static str, bool)>) => if let Some((key, desc)) = sort { rows.sort_by(|(a, _), (b, _)| cmp_opt_f32(entry_metric(a, key), entry_metric(b, key), desc)); };
+    fn entry_cond_label(e: &BenchEntry, cond_name: Option<&str>) -> String => cond_name.map_or_else(|| "unchanged images".into(), |n| format!("{n} · severity {}", e.progress.severity.unwrap_or(1)));
+    /// Full tooltip text for an active entry's progress bar (percentage, counts, condition, severity).
+    pub(crate) fn progress_tooltip(e: &BenchEntry, cond_name: Option<&str>) -> String => { let at = entry_cond_label(e, cond_name); if e.progress.total > 0 { format!("{} ({} of {}) · {at}", pct(entry_frac(e)), int(e.progress.done), int(e.progress.total)) } else { format!("{} · {at}", pct(entry_frac(e))) } };
+    fn stack_delta(main: Div, delta: Option<Div>) -> El => match delta { Some(d) => col().items_end().pair(main, d).any(), None => main.any() };
 }
 
 #[derive(Clone, Copy)]
@@ -50,32 +57,6 @@ impl BoardCols {
         };
         Self { rank_w, entry_min_w, score_w, axis_w, actions_w, gap, pad_x, compact }
     }
-}
-
-/// Sort column key for a benchmark axis.
-pub(crate) fn axis_key(a: BenchAxis) -> &'static str {
-    match a {
-        BenchAxis::Accuracy => "accuracy",
-        BenchAxis::Robustness => "robustness",
-        BenchAxis::SelfLabeling => "self_labeling",
-        BenchAxis::Calibration => "calibration",
-        BenchAxis::Localization => "localization",
-    }
-}
-
-/// Numeric value for leaderboard sorting (Score on 0–100, axes on 0–1).
-pub(crate) fn entry_metric(e: &BenchEntry, key: &str) -> Option<f32> {
-    match key {
-        "score" => e.score.as_ref().map(|s| s.total).filter(|v| v.is_finite()),
-        k => BenchAxis::ALL.iter().find(|a| axis_key(**a) == k).and_then(|a| axis_val(e, *a)),
-    }
-}
-
-/// Sorts leaderboard `(entry, official_rank)` pairs by `sort`. Unmeasured entries always sort
-/// after measured ones in both directions; ties preserve original server rank order.
-pub(crate) fn sort_leaderboard(rows: &mut [(BenchEntry, Option<usize>)], sort: Option<(&'static str, bool)>) {
-    let Some((key, desc)) = sort else { return };
-    rows.sort_by(|(a, _), (b, _)| cmp_opt_f32(entry_metric(a, key), entry_metric(b, key), desc));
 }
 
 fn displayed_scaled(v: f32, decimals: usize) -> i64 {
@@ -116,30 +97,6 @@ pub(crate) fn empty_leaderboard_copy(has_models: bool, has_agents: bool) -> &'st
         (false, false) => {
             "Train a model first, then run it here: every image, unchanged and under each condition of the plan."
         }
-    }
-}
-
-fn entry_cond_label(e: &BenchEntry, cond_name: Option<&str>) -> String {
-    cond_name.map_or_else(
-        || "unchanged images".into(),
-        |n| format!("{n} · severity {}", e.progress.severity.unwrap_or(1)),
-    )
-}
-
-/// Full tooltip text for an active entry's progress bar (percentage, counts, condition, severity).
-pub(crate) fn progress_tooltip(e: &BenchEntry, cond_name: Option<&str>) -> String {
-    let where_at = entry_cond_label(e, cond_name);
-    if e.progress.total > 0 {
-        format!("{} ({} of {}) · {where_at}", pct(entry_frac(e)), int(e.progress.done), int(e.progress.total))
-    } else {
-        format!("{} · {where_at}", pct(entry_frac(e)))
-    }
-}
-
-fn stack_delta(main: Div, delta: Option<Div>) -> El {
-    match delta {
-        Some(d) => col().items_end().pair(main, d).any(),
-        None => main.any(),
     }
 }
 
@@ -247,18 +204,8 @@ impl FoloApp {
                 );
                 run_controls = run_controls.pair(div().w(px(200.)).child(select), run);
             }
-            let mut sort_col = |key: &'static str, label: &'static str, cw: f32| {
-                u.app.sort_th_on(
-                    sort,
-                    |a| &mut a.bench.leaderboard_sort,
-                    "bench-sort",
-                    key,
-                    label,
-                    cw,
-                    true,
-                    u.w,
-                    u.cx,
-                )
+            let mut sort_col = |key, label, cw| {
+                u.sort_th(sort, |a| &mut a.bench.leaderboard_sort, "bench-sort", key, label, cw, true)
             };
             let score_th = sort_col("score", "Score", bc.score_w);
             let axis_ths: Vec<_> = BenchAxis::ALL
@@ -462,61 +409,61 @@ impl FoloApp {
                     .map(|bs| delta_el(&t, s.total, bs.total, 1, true)),
             ),
         };
-        let mut u = self.kit(w, cx);
-        let actions: AnyElement = if busy {
-            sm(t.text_tertiary, "…").any()
-        } else if confirming {
-            u.del_confirm(&key)
-        } else if e.status.is_active() && e.status != BenchEntryStatus::Stopping {
-            let (bid, eid) = (b.id.clone(), e.id.clone());
-            u.ico(&format!("{key}-stop"), "icons/stop.svg", "Stop this entry", move |this, _, cx| {
-                this.stop_bench_entry(&bid, &eid, cx)
-            })
-            .any()
-        } else if e.status.is_active() {
-            div().any()
-        } else {
-            let pin_btn = (done && e.score.is_some()).then(|| {
-                let (bid, eid, pin_key) = (b.id.clone(), e.id.clone(), format!("{key}-pin"));
-                let tip_label = if is_pinned { "Unpin baseline" } else { "Pin as baseline" };
-                let ring = u.app.ring(&u.app.fh(pin_key.clone(), u.cx), u.w);
-                let el = div()
-                    .id(pin_key.clone())
-                    .size(px(tsize::CONTROL_MD))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rad(radius::MD)
-                    .cursor_pointer()
-                    .when(is_pinned, |d| d.bg(t.accent_muted))
-                    .hover(move |s| s.bg(if is_pinned { t.accent_muted } else { t.bg_hover }))
-                    .active(move |s| s.bg(t.bg_active))
-                    .tip(tip_label)
-                    .child_if(ring, || crate::controls::focus_tip(&t, tip_label, tsize::CONTROL_MD))
-                    .child(icon(
-                        "icons/pin.svg",
-                        15.,
-                        if is_pinned { t.accent_text } else { t.text_secondary },
-                    ));
-                u.bind(el, &pin_key, radius::MD, move |this, _, _| {
-                    let target = (bid.clone(), eid.clone());
-                    this.bench.pinned_entry =
-                        (this.bench.pinned_entry.as_ref() != Some(&target)).then_some(target);
-                })
-            });
-            let err_btn = (failed && has_err_detail).then(|| {
+        let actions = self.kit(w, cx).item_actions(
+            &t,
+            &key,
+            busy,
+            confirming,
+            e.status.is_active(),
+            e.status.is_active() && e.status != BenchEntryStatus::Stopping,
+            "Stop this entry",
+            || {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
-                u.ico(
-                    &format!("{key}-err-toggle"),
-                    if err_expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" },
-                    if err_expanded { "Hide error details" } else { "Show full error" },
-                    move |this, _, cx| this.toggle_expanded_error(&bid, &eid, cx),
-                )
-            });
-            let del_btn = u.del_icon(&key, "Delete this entry", b.id.clone(), e.id.clone());
-            hstack(4.).children(pin_btn).children(err_btn).child(del_btn).any()
-        };
+                move |this: &mut FoloApp, _, cx: &mut Cx<'_>| this.stop_bench_entry(&bid, &eid, cx)
+            },
+            |u| {
+                let pin_btn = (done && e.score.is_some()).then(|| {
+                    let (bid, eid, pin_key) = (b.id.clone(), e.id.clone(), format!("{key}-pin"));
+                    let tip_label = if is_pinned { "Unpin baseline" } else { "Pin as baseline" };
+                    let ring = u.app.ring(&u.app.fh(pin_key.clone(), u.cx), u.w);
+                    let el = div()
+                        .id(pin_key.clone())
+                        .size(px(tsize::CONTROL_MD))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rad(radius::MD)
+                        .cursor_pointer()
+                        .when(is_pinned, |d| d.bg(t.accent_muted))
+                        .hover(move |s| s.bg(if is_pinned { t.accent_muted } else { t.bg_hover }))
+                        .active(move |s| s.bg(t.bg_active))
+                        .tip(tip_label)
+                        .child_if(ring, || crate::controls::focus_tip(&t, tip_label, tsize::CONTROL_MD))
+                        .child(icon(
+                            "icons/pin.svg",
+                            15.,
+                            if is_pinned { t.accent_text } else { t.text_secondary },
+                        ));
+                    u.bind(el, &pin_key, radius::MD, move |this, _, _| {
+                        let target = (bid.clone(), eid.clone());
+                        this.bench.pinned_entry =
+                            (this.bench.pinned_entry.as_ref() != Some(&target)).then_some(target);
+                    })
+                });
+                let err_btn = (failed && has_err_detail).then(|| {
+                    let (bid, eid) = (b.id.clone(), e.id.clone());
+                    u.ico(
+                        &format!("{key}-err-toggle"),
+                        if err_expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" },
+                        if err_expanded { "Hide error details" } else { "Show full error" },
+                        move |this, _, cx| this.toggle_expanded_error(&bid, &eid, cx),
+                    )
+                });
+                let del_btn = u.del_icon(&key, "Delete this entry", b.id.clone(), e.id.clone());
+                hstack(4.).children(pin_btn).children(err_btn).child(del_btn).any()
+            },
+        );
         let faded = !done || stale;
         let map_cell = match measured_map(e) {
             Some((map, ci)) => right_cell(
@@ -565,14 +512,15 @@ impl FoloApp {
             );
         let row_el: AnyElement = if clickable {
             let (bid, eid) = (b.id.clone(), e.id.clone());
-            u.bind(row, &key, 0., move |this, w, cx| {
-                if done {
-                    this.navigate(Route::BenchEntry(bid.clone(), eid.clone()), w, cx)
-                } else {
-                    this.toggle_expanded_error(&bid, &eid, cx)
-                }
-            })
-            .any()
+            self.kit(w, cx)
+                .bind(row, &key, 0., move |this, w, cx| {
+                    if done {
+                        this.navigate(Route::BenchEntry(bid.clone(), eid.clone()), w, cx)
+                    } else {
+                        this.toggle_expanded_error(&bid, &eid, cx)
+                    }
+                })
+                .any()
         } else {
             row.any()
         };
@@ -580,8 +528,12 @@ impl FoloApp {
             return row_el;
         }
         let msg = err_full.unwrap_or_default();
-        let copy_btn =
-            u.copy_btn(&format!("{key}-err-copy"), "Copy error", msg.clone(), "Copied error message");
+        let copy_btn = self.kit(w, cx).copy_btn(
+            &format!("{key}-err-copy"),
+            "Copy error",
+            msg.clone(),
+            "Copied error message",
+        );
         col()
             .pair(
                 row_el,

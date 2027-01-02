@@ -469,16 +469,10 @@ impl FoloApp {
         charts
     }
 
-    pub(super) fn run_x_total(&self, r: &Run) -> f32 {
-        let fit = self.run_x_fit.unwrap_or(!(r.status.is_active() || r.status == RunStatus::Completed));
-        x_total(fit, r.epochs, r.epoch, self.run_last_step_epoch(r))
-    }
-
-    fn run_x_so_far(&self, r: &Run) -> f32 {
-        fitted_total(r.epoch, self.run_last_step_epoch(r))
-    }
-    fn run_last_step_epoch(&self, r: &Run) -> Option<u32> {
-        self.ready_run_data(&r.id)?.metrics().steps.last().map(|s| s.epoch)
+    crate::impl_fns! {
+        pub(super) fn run_x_total(&self, r: &Run) -> f32 => x_total(self.run_x_fit.unwrap_or(!(r.status.is_active() || r.status == RunStatus::Completed)), r.epochs, r.epoch, self.run_last_step_epoch(r));
+        fn run_x_so_far(&self, r: &Run) -> f32 => fitted_total(r.epoch, self.run_last_step_epoch(r));
+        fn run_last_step_epoch(&self, r: &Run) -> Option<u32> => self.ready_run_data(&r.id)?.metrics().steps.last().map(|s| s.epoch);
     }
 }
 
@@ -503,39 +497,14 @@ fn inspection_caption(
     }
 }
 
-fn cursor_on(cursor: Option<f32>, on: Option<&'static str>, id: &str) -> Option<f32> {
-    cursor.filter(|_| on.unwrap_or(FIRST_CHART) == id)
-}
-
-fn step_chart(on: Option<&'static str>, by: isize) -> &'static str {
-    let at = on.and_then(|on| CHARTS.iter().position(|c| *c == on)).unwrap_or(0) as isize;
-    CHARTS[(at + by).clamp(0, CHARTS.len() as isize - 1) as usize]
-}
-
-fn series_max(series: &[&[(f32, f32)]]) -> f32 {
-    series.iter().flat_map(|s| s.iter()).map(|p| p.1).filter(|v| v.is_finite()).fold(0., f32::max)
-}
-
-fn fail_mark(failed: bool, failed_epoch: u32, kept: u32, last_step_x: Option<f32>) -> Option<(f32, String)> {
-    (failed && failed_epoch > 0)
-        .then(|| (last_step_x.unwrap_or(kept as f32), format!("failed during epoch {failed_epoch}")))
-}
-
-fn epoch_at(x: f32, spe: u64) -> String {
-    let spe = spe.max(1);
-    format!("{}", ((f64::from(x) * spe as f64).round().max(0.) as u64).div_ceil(spe))
-}
-
-fn x_total(fit: bool, planned: u32, kept: u32, last_step_epoch: Option<u32>) -> f32 {
-    if fit && (kept > 0 || last_step_epoch.is_some()) {
-        fitted_total(kept, last_step_epoch)
-    } else {
-        planned.max(1) as f32
-    }
-}
-
-fn fitted_total(kept: u32, last_step_epoch: Option<u32>) -> f32 {
-    kept.max(last_step_epoch.unwrap_or(0)).max(1) as f32
+crate::impl_fns! {
+    fn cursor_on(cursor: Option<f32>, on: Option<&'static str>, id: &str) -> Option<f32> => cursor.filter(|_| on.unwrap_or(FIRST_CHART) == id);
+    fn step_chart(on: Option<&'static str>, by: isize) -> &'static str => { let at = on.and_then(|on| CHARTS.iter().position(|c| *c == on)).unwrap_or(0) as isize; CHARTS[(at + by).clamp(0, CHARTS.len() as isize - 1) as usize] };
+    fn series_max(series: &[&[(f32, f32)]]) -> f32 => series.iter().flat_map(|s| s.iter()).map(|p| p.1).filter(|v| v.is_finite()).fold(0., f32::max);
+    fn fail_mark(failed: bool, failed_epoch: u32, kept: u32, last_step_x: Option<f32>) -> Option<(f32, String)> => (failed && failed_epoch > 0).then(|| (last_step_x.unwrap_or(kept as f32), format!("failed during epoch {failed_epoch}")));
+    fn epoch_at(x: f32, spe: u64) -> String => { let spe = spe.max(1); format!("{}", ((f64::from(x) * spe as f64).round().max(0.) as u64).div_ceil(spe)) };
+    fn x_total(fit: bool, planned: u32, kept: u32, last_step_epoch: Option<u32>) -> f32 => if fit && (kept > 0 || last_step_epoch.is_some()) { fitted_total(kept, last_step_epoch) } else { planned.max(1) as f32 };
+    fn fitted_total(kept: u32, last_step_epoch: Option<u32>) -> f32 => kept.max(last_step_epoch.unwrap_or(0)).max(1) as f32;
 }
 
 #[cfg(test)]

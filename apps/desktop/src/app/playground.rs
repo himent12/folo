@@ -84,79 +84,23 @@ pub(super) fn read_local_play_image(
     })
 }
 
-/// Ensures every detection carries a non-empty class name ("class N" fallback).
-pub(super) fn normalize_box_names(pred: &mut PredictResponse) {
-    for b in &mut pred.boxes {
-        if b.name.trim().is_empty() {
-            b.name = format!("class {}", b.class);
-        }
-    }
-}
-
-/// Converts a completed batch item result into stage metadata for `image_gen`.
-pub(super) fn batch_item_meta(
-    image_gen: u64,
-    res: &crate::screens::playground::BatchItemResult,
-) -> PlayPredMeta {
-    PlayPredMeta {
-        image_gen,
-        model_id: res.model_id.clone(),
-        iou: res.iou,
-        target: res.target,
-        floor: res.floor,
-        candidate_cutoff: res.candidate_cutoff,
-        per_class_conf: res.per_class_conf.clone(),
-    }
-}
-
-/// Executes inference either locally (GPU/CPU) or through the connected backend.
-pub(super) fn execute_predict(
-    api: &dyn Backend,
-    req: &PredictRequest,
-    filter: Option<EnhancedFilter>,
-    target: Option<crate::local::Target>,
-    generation: crate::local::Generation,
-    ticket: &crate::local::Ticket,
-) -> ApiResult<(PredictResponse, Option<f32>)> {
-    let mut result = match target {
-        Some(t) => crate::local::predict(api, req, t, generation, ticket),
-        None => api.predict(req),
-    }?;
-    let cutoff = filter.and_then(|f| f.apply(&mut result.boxes));
-    Ok((result, cutoff))
-}
-
-fn engine_reads(head: &[u8]) -> bool {
-    let at = |i: usize, b: &[u8]| head.get(i..i + b.len()) == Some(b);
-    at(0, &[0xff, 0xd8, 0xff]) || at(0, b"\x89PNG") || at(0, b"BM") || (at(0, b"RIFF") && at(8, b"WEBP"))
-}
-
-fn undecodable(name: &str, bytes: &[u8]) -> ApiError {
-    if engine_reads(bytes) {
-        return ApiError::new("decode_failed", format!("{name} could not be decoded"))
-            .with_hint("The file may be truncated or damaged.");
-    }
-    ApiError::new("unsupported_image", format!("{name} is not an image FOLO can read"))
-        .with_hint(format!("Use a {IMAGE_FORMATS} file."))
+crate::impl_fns! {
+    /// Ensures every detection carries a non-empty class name ("class N" fallback).
+    pub(super) fn normalize_box_names(pred: &mut PredictResponse) => for b in &mut pred.boxes { if b.name.trim().is_empty() { b.name = format!("class {}", b.class); } };
+    /// Converts a completed batch item result into stage metadata for `image_gen`.
+    pub(super) fn batch_item_meta(image_gen: u64, res: &crate::screens::playground::BatchItemResult) -> PlayPredMeta => PlayPredMeta { image_gen, model_id: res.model_id.clone(), iou: res.iou, target: res.target, floor: res.floor, candidate_cutoff: res.candidate_cutoff, per_class_conf: res.per_class_conf.clone() };
+    /// Executes inference either locally (GPU/CPU) or through the connected backend.
+    pub(super) fn execute_predict(api: &dyn Backend, req: &PredictRequest, filter: Option<EnhancedFilter>, target: Option<crate::local::Target>, generation: crate::local::Generation, ticket: &crate::local::Ticket) -> ApiResult<(PredictResponse, Option<f32>)> => { let mut r = match target { Some(t) => crate::local::predict(api, req, t, generation, ticket), None => api.predict(req) }?; let cutoff = filter.and_then(|f| f.apply(&mut r.boxes)); Ok((r, cutoff)) };
+    fn engine_reads(head: &[u8]) -> bool => { let at = |i: usize, b: &[u8]| head.get(i..i + b.len()) == Some(b); at(0, &[0xff, 0xd8, 0xff]) || at(0, b"\x89PNG") || at(0, b"BM") || (at(0, b"RIFF") && at(8, b"WEBP")) };
+    fn undecodable(name: &str, bytes: &[u8]) -> ApiError => if engine_reads(bytes) { ApiError::new("decode_failed", format!("{name} could not be decoded")).with_hint("The file may be truncated or damaged.") } else { ApiError::new("unsupported_image", format!("{name} is not an image FOLO can read")).with_hint(format!("Use a {IMAGE_FORMATS} file.")) };
 }
 
 impl PlayImage {
-    /// Returns the `PredictInput` to send: dataset id for server runs, raw bytes for local runs.
-    pub fn predict_input(&self, local: bool) -> PredictInput {
-        match (&self.input, &self.encoded) {
-            (PredictInput::Dataset { .. }, Some(bytes)) if local => {
-                PredictInput::File { name: self.name.to_string(), bytes: bytes.clone() }
-            }
-            _ => self.input.clone(),
-        }
-    }
-
-    /// Content fingerprint of file bytes when staged from a local file (`None` for dataset images).
-    pub fn content_hash(&self) -> Option<u64> {
-        match &self.input {
-            PredictInput::File { bytes, .. } => Some(crate::screens::playground::bytes_fingerprint(bytes)),
-            PredictInput::Dataset { .. } => None,
-        }
+    crate::impl_fns! {
+        /// Returns the `PredictInput` to send: dataset id for server runs, raw bytes for local runs.
+        pub fn predict_input(&self, local: bool) -> PredictInput => match (&self.input, &self.encoded) { (PredictInput::Dataset { .. }, Some(bytes)) if local => PredictInput::File { name: self.name.to_string(), bytes: bytes.clone() }, _ => self.input.clone() };
+        /// Content fingerprint of file bytes when staged from a local file (`None` for dataset images).
+        pub fn content_hash(&self) -> Option<u64> => match &self.input { PredictInput::File { bytes, .. } => Some(crate::screens::playground::bytes_fingerprint(bytes)), PredictInput::Dataset { .. } => None };
     }
 }
 

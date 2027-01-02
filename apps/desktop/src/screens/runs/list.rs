@@ -87,7 +87,7 @@ impl FoloApp {
         };
         let ds_err = self.store.datasets.error().cloned();
         let runs_ok = self.store.runs.error().is_none();
-        let retry_ds_stop = self.passing_stop("runs-retry-ds", ds_err.is_some() && runs_ok, cx);
+        let retry_ds_stop = self.passing_anchor("runs-retry-ds", ds_err.is_some() && runs_ok, cx);
         let pinned_n = self.run_compare.ids.iter().filter(|id| runs.iter().any(|r| r.id == **id)).count();
         let new_disabled = if !runs_ok {
             Some("Connect to folo serve first")
@@ -111,8 +111,8 @@ impl FoloApp {
                     .tip(format!("Datasets didn't load: {}", err.message))
                     .any(),
                 );
-            } else if let Some(fh) = retry_ds_stop {
-                header_actions.push(div().track_focus(&fh).any());
+            } else if let Some(anchor) = retry_ds_stop {
+                header_actions.push(anchor.any());
             }
             let cmp_btn = if total >= 2 && runs_ok {
                 let lbl = if pinned_n >= 2 { format!("Compare ({pinned_n})") } else { "Compare runs".into() };
@@ -194,25 +194,23 @@ impl FoloApp {
         let content = self.content_width(window);
         let c = RunCols::fit(content);
         let name_w = (content - c.fixed() - RUN_SLACK).clamp(RUN_NAME_MIN, 360.);
-        let sort_th = |k: &'static str, label: &'static str, w: f32, cx: &mut Context<Self>| {
-            self.sort_th_on(self.runs_sort, |a| &mut a.runs_sort, "rsort", k, label, w, true, window, cx)
+        let head = {
+            let mut u = self.kit(window, cx);
+            let mut sort_th =
+                |k, label, w| u.sort_th(u.app.runs_sort, |a| &mut a.runs_sort, "rsort", k, label, w, true);
+            table_head(&t, 16., 16.)
+                .pair(th(&t, "Run").grow_from(RUN_NAME_MIN), th(&t, "Architecture").w_fix(96.))
+                .child_if(c.dataset, || th(&t, "Dataset").w_fix(120.))
+                .child_if(c.setup, || th(&t, "Image size · batch").w_fix(120.))
+                .trio(
+                    th(&t, "Status").w_fix(96.),
+                    th(&t, "Progress").w_fix(120.),
+                    sort_th("best", "Best mAP50-95", 96.),
+                )
+                .child_if(c.trend, || th(&t, "Trend").w_fix(TREND_W))
+                .child_if(c.duration, || sort_th("duration", "Duration", 80.))
+                .child_if(c.created, || sort_th("created", "Created", 80.))
         };
-        let head = hstack(16.)
-            .bg(t.bg_hover)
-            .px(px(16.))
-            .h(px(36.))
-            .rule_b(&t)
-            .pair(th(&t, "Run").grow_from(RUN_NAME_MIN), th(&t, "Architecture").w_fix(96.))
-            .child_if(c.dataset, || th(&t, "Dataset").w_fix(120.))
-            .child_if(c.setup, || th(&t, "Image size · batch").w_fix(120.))
-            .trio(
-                th(&t, "Status").w_fix(96.),
-                th(&t, "Progress").w_fix(120.),
-                sort_th("best", "Best mAP50-95", 96., cx),
-            )
-            .child_if(c.trend, || th(&t, "Trend").w_fix(TREND_W))
-            .child_if(c.duration, || sort_th("duration", "Duration", 80., cx))
-            .child_if(c.created, || sort_th("created", "Created", 80., cx));
 
         // Short tables cost less as a single layout. Only split the cells from the row when the
         // rows alone would fill more than a viewport.
@@ -304,7 +302,7 @@ impl FoloApp {
         }
         let step = self.next_first_step();
         let mut first = self.first_step_button("runs-first", step, window, cx);
-        let empty_retry_ds_stop = self.passing_stop(
+        let empty_retry_ds_stop = self.passing_anchor(
             "runs-empty-retry-ds",
             !self.store.runs.is_loading() && total == 0 && ds_err.is_some(),
             cx,
@@ -382,7 +380,7 @@ impl FoloApp {
                     };
                     d.child(
                         empty_state(&t, "icons/activity.svg", "No runs yet", body)
-                            .child_some(empty_retry_ds_stop.clone(), |fh| div().track_focus(&fh))
+                            .children(empty_retry_ds_stop)
                             .children(first.take()),
                     )
                 }
@@ -492,20 +490,7 @@ fn sort_runs(runs: &mut [(usize, &Run)], sort: Option<(&str, bool)>, now: i64) {
             _ => time::parse(&r.created).map(|t| t as f64),
         }
     };
-    runs.sort_by(|(_, a), (_, b)| {
-        match (score(a).filter(|v| v.is_finite()), score(b).filter(|v| v.is_finite())) {
-            (Some(va), Some(vb)) => {
-                if desc {
-                    vb.total_cmp(&va)
-                } else {
-                    va.total_cmp(&vb)
-                }
-            }
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        }
-    });
+    runs.sort_by(|(_, a), (_, b)| crate::screens::kit::cmp_opt_f64(score(a), score(b), desc));
 }
 
 /// Family totals span the whole list. Scale totals respect the selected family.
@@ -566,17 +551,9 @@ impl crate::screens::kit::ScreenUi<'_, '_, '_, '_> {
     }
 }
 
-fn shown_line(shown: usize, total: usize) -> Option<String> {
-    (shown < total).then(|| format!("{shown} of {}", plural(total, "run")))
-}
-
-fn matches_filter(r: &Run, f: RunFilter) -> bool {
-    match f {
-        RunFilter::All => true,
-        RunFilter::Active => r.status.is_active(),
-        RunFilter::Completed => matches!(r.status, RunStatus::Completed | RunStatus::Stopped),
-        RunFilter::Failed => r.status == RunStatus::Failed,
-    }
+crate::impl_fns! {
+    fn shown_line(shown: usize, total: usize) -> Option<String> => (shown < total).then(|| format!("{shown} of {}", plural(total, "run")));
+    fn matches_filter(r: &Run, f: RunFilter) -> bool => match f { RunFilter::All => true, RunFilter::Active => r.status.is_active(), RunFilter::Completed => matches!(r.status, RunStatus::Completed | RunStatus::Stopped), RunFilter::Failed => r.status == RunStatus::Failed };
 }
 
 const RUN_NAME_MIN: f32 = 140.;

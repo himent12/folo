@@ -630,8 +630,7 @@ mod tests {
     #[test]
     fn unclipped_detections_never_paint_into_letterbox_padding() {
         use folo_ui::{
-            AppContext, Context, HeadlessApp, HeadlessOptions, IntoElement, ParentElement, Render,
-            RenderImage, Styled, TextBackend, WindowBounds, WindowOptions, canvas, div, rgb,
+            Context, IntoElement, ParentElement, Render, RenderImage, Styled, TextBackend, canvas, div, rgb,
         };
         let img = Arc::new(RenderImage::new(vec![image::Frame::new(
             image::RgbaImage::from_raw(100, 100, [0xC0, 0x40, 0x20, 0xFF].repeat(10_000)).unwrap(),
@@ -683,21 +682,16 @@ mod tests {
             (400., 200., 1.0, (0.75, 0.0), 400, 200, 100, 300),
             (660., 400., 1.75, (0.0, 0.0), 1155, 700, 227, 927),
         ] {
-            let ws = size(px(lw), px(lh));
-            let mut app =
-                HeadlessApp::new(HeadlessOptions { size: ws, scale_factor, text: TextBackend::Native });
             let win_img = img.clone();
-            let window = app.update(|cx: &mut App| {
-                cx.text_system()
-                    .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
-                    .unwrap();
-                cx.set_global(Theme::new(crate::theme::Mode::Dark));
-                let opts = WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), ws))),
-                    ..Default::default()
-                };
-                cx.open_window(opts, |_, cx| cx.new(|_| View(win_img, pan))).unwrap()
-            });
+            let (mut app, window) = crate::app::test_helpers::open_view_ext(
+                lw,
+                lh,
+                scale_factor,
+                TextBackend::Native,
+                false,
+                true,
+                |_, _| View(win_img, pan),
+            );
             let frame = app.frame(window.into());
             for y in 0..dev_h {
                 for x in (0..x0).chain(x1..dev_w) {

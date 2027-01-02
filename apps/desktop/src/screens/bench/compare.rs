@@ -28,20 +28,12 @@ fn distinguish_names(shown: &mut [BenchEntry], slots: &crate::charts::Comparison
     }
 }
 
-fn slot_color(t: &Theme, slot: usize) -> Hsla {
-    t.chart_series[COMPARE_SLOTS[slot % COMPARE_SLOTS.len()]]
-}
-fn slot_swatch(c: Hsla) -> Div {
-    w_fix(12.).h(px(4.)).rad(2.).bg(c)
-}
-fn bar_track(t: &Theme, val: Option<f32>, c: Hsla) -> Div {
-    grow().child(progress(t, val.unwrap_or(0.), if val.is_some() { c } else { t.line_subtle }, 5.))
-}
-fn bar_group_row(label: impl IntoElement, bars: impl IntoIterator<Item = Div>) -> Div {
-    div().top_row(12.).pair(label, vstack(4.).grow().children(bars))
-}
-fn finite_vals(shown: &[BenchEntry], f: impl Fn(&BenchEntry) -> Option<f32>) -> Vec<Option<f32>> {
-    shown.iter().map(|e| f(e).filter(|v| v.is_finite())).collect()
+crate::impl_fns! {
+    fn slot_color(t: &Theme, slot: usize) -> Hsla => t.chart_series[COMPARE_SLOTS[slot % COMPARE_SLOTS.len()]];
+    fn slot_swatch(c: Hsla) -> Div => w_fix(12.).h(px(4.)).rad(2.).bg(c);
+    fn bar_track(t: &Theme, val: Option<f32>, c: Hsla) -> Div => grow().child(progress(t, val.unwrap_or(0.), if val.is_some() { c } else { t.line_subtle }, 5.));
+    fn bar_group_row(label: impl IntoElement, bars: impl IntoIterator<Item = Div>) -> Div => div().top_row(12.).pair(label, vstack(4.).grow().children(bars));
+    fn finite_vals(shown: &[BenchEntry], f: impl Fn(&BenchEntry) -> Option<f32>) -> Vec<Option<f32>> => shown.iter().map(|e| f(e).filter(|v| v.is_finite())).collect();
 }
 
 impl FoloApp {
@@ -156,23 +148,18 @@ impl FoloApp {
                 move |this, _, cx| this.compare_remove_entry(&bid2, &eid2, cx),
             );
             bar = bar.child(
-                hstack(8.)
-                    .pad_xy(10., 6.)
-                    .surface_box(t.bg_panel, if is_base { t.accent_line } else { t.line_default }, radius::MD)
-                    .trio(
-                        slot_swatch(self.entry_color(&t, b, e)),
-                        sm(t.text_primary, e.name.clone()).med().max_w(px(180.)).ellipsis(),
-                        sm_tnum(
-                            t.text_secondary,
-                            e.score.as_ref().map_or("–".into(), |s| score_text(s.total)),
-                        ),
-                    )
-                    .child_if(is_base, || badge(&t, "baseline", Tone::Accent))
-                    .child_if(e.score.as_ref().is_some_and(|s| s.partial), || {
-                        badge(&t, "partial", Tone::Neutral)
-                    })
-                    .child_if(e.fingerprint != b.fingerprint, || badge(&t, "earlier", Tone::Warning))
-                    .child(hstack(2.).pair(open_btn, rm_btn)),
+                compare_chip_frame(
+                    &t,
+                    t.bg_panel,
+                    if is_base { t.accent_line } else { t.line_default },
+                    slot_swatch(self.entry_color(&t, b, e)),
+                    e.name.clone(),
+                    sm_tnum(t.text_secondary, e.score.as_ref().map_or("–".into(), |s| score_text(s.total))),
+                )
+                .child_if(is_base, || badge(&t, "baseline", Tone::Accent))
+                .child_if(e.score.as_ref().is_some_and(|s| s.partial), || badge(&t, "partial", Tone::Neutral))
+                .child_if(e.fingerprint != b.fingerprint, || badge(&t, "earlier", Tone::Warning))
+                .child(hstack(2.).pair(open_btn, rm_btn)),
             );
         }
         if shown.len() < COMPARE_MAX && !candidates.is_empty() {
@@ -225,15 +212,12 @@ impl FoloApp {
             .child(fixed_cell(lead_w, caption(&t, "Measure")));
         for (i, e) in shown.iter().enumerate() {
             let head_key = format!("bench-cmp-head-{}", e.id);
-            let role_el: AnyElement = if i == 0 {
-                div().h(px(crate::theme::size::CONTROL_MD)).row().child(sm(t.accent_text, "Baseline")).any()
-            } else {
+            let role_el = u.baseline_role(&t, i == 0, || {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
-                u.plain(&format!("bench-cmp-base-{}", e.id), "Make baseline", move |this, _, cx| {
+                (format!("bench-cmp-base-{}", e.id), move |this: &mut FoloApp, _, cx: &mut Cx<'_>| {
                     this.compare_make_baseline(&bid, &eid, cx)
                 })
-                .any()
-            };
+            });
             head = head.child(
                 vstack(4.).grow_from(110.).items_end().pair(
                     u.app
@@ -450,21 +434,18 @@ impl FoloApp {
             }
         }
         let failed_banner = (!failed.is_empty()).then(|| {
-            let box_el = vpad(8., 16., 10.).children(failed.iter().map(|(idx, err)| {
-                let (bid, eid, name) = (b.id.clone(), shown[*idx].id.clone(), shown[*idx].name.clone());
-                let retry = u.retry(&format!("bench-cmp-res-retry-{eid}"), move |this, _, cx| {
-                    this.retry_bench_result(&bid, &eid, cx)
-                });
-                hstack(12.).justify_between().pair(
-                    hstack(8.).min_w_0().pair(
-                        icon("icons/circle-alert.svg", 14., t.danger_text),
-                        sm(t.danger_text, format!("Could not load details for {name}: {}", err.message))
-                            .wrap(),
-                    ),
-                    retry,
-                )
-            }));
-            panel(&t).bg(t.danger_muted).border_color(t.danger_solid).child(box_el)
+            danger_retry_panel(
+                &t,
+                failed.iter().map(|(idx, err)| {
+                    let (bid, eid, name) = (b.id.clone(), shown[*idx].id.clone(), shown[*idx].name.clone());
+                    u.danger_retry_row(
+                        &t,
+                        &format!("bench-cmp-res-retry-{eid}"),
+                        format!("Could not load details for {name}: {}", err.message),
+                        move |this, _, cx| this.retry_bench_result(&bid, &eid, cx),
+                    )
+                }),
+            )
         });
         let results: Vec<Option<&BenchResult>> = loads.iter().map(|l| l.ready()).collect();
 

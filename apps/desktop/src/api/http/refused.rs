@@ -19,9 +19,7 @@ pub struct ConnectedStream {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl ConnectedStream {
-    pub fn stream(&self) -> &TcpStream {
-        &self.stream
-    }
+    crate::impl_fns! { pub fn stream(&self) -> &TcpStream => &self.stream; }
 }
 
 impl fmt::Debug for ConnectedStream {
@@ -45,22 +43,16 @@ pub enum Found {
 }
 
 impl Found {
-    pub fn is_nothing(&self) -> bool {
-        matches!(self, Found::Nothing)
-    }
-    #[cfg(all(test, windows))]
-    pub fn is_listener(&self) -> bool {
-        matches!(self, Found::Listener(_))
-    }
-    #[cfg(test)]
-    pub fn is_unsure(&self) -> bool {
-        matches!(self, Found::Unsure)
+    crate::impl_fns! {
+        pub fn is_nothing(&self) -> bool => matches!(self, Found::Nothing);
+        #[cfg(all(test, windows))]
+        pub fn is_listener(&self) -> bool => matches!(self, Found::Listener(_));
+        #[cfg(test)]
+        pub fn is_unsure(&self) -> bool => matches!(self, Found::Unsure);
     }
 }
 
-pub fn check(url: &str) -> Found {
-    check_within(url, DEADLINE)
-}
+crate::impl_fns! { pub fn check(url: &str) -> Found => check_within(url, DEADLINE); }
 
 fn check_within(url: &str, limit: Duration) -> Found {
     if !cfg!(windows) {
@@ -219,16 +211,10 @@ mod win {
 
     pub struct Wsa(());
     impl Wsa {
-        pub fn start() -> Option<Wsa> {
-            Self::start_version(0x0202)
-        }
-        pub fn start_version(version: u16) -> Option<Wsa> {
+        crate::impl_fns! {
+            pub fn start() -> Option<Wsa> => Self::start_version(0x0202);
             // SAFETY: `data` is a writable WSADATA; guard is only constructed on success.
-            let ok = unsafe {
-                let mut data: WSADATA = std::mem::zeroed();
-                WSAStartup(version, &mut data) == 0
-            };
-            ok.then(|| Wsa(()))
+            pub fn start_version(version: u16) -> Option<Wsa> => unsafe { let mut data: WSADATA = std::mem::zeroed(); WSAStartup(version, &mut data) == 0 }.then(|| Wsa(()));
         }
     }
     impl Drop for Wsa {
@@ -239,11 +225,7 @@ mod win {
 
     pub struct Socket(pub SOCKET);
     impl Socket {
-        pub fn into_raw(self) -> SOCKET {
-            let s = self.0;
-            std::mem::forget(self);
-            s
-        }
+        crate::impl_fns! { pub fn into_raw(self) -> SOCKET => { let s = self.0; std::mem::forget(self); s }; }
     }
     impl Drop for Socket {
         fn drop(&mut self) {
@@ -282,11 +264,6 @@ mod win {
         }
     }
 
-    pub fn tcp_socket(addr: &Addr) -> Option<Socket> {
-        let s = unsafe { socket(i32::from(addr.family), SOCK_STREAM, IPPROTO_TCP) };
-        if s == INVALID_SOCKET { None } else { Some(Socket(s)) }
-    }
-
     pub enum Started {
         Pending(Socket),
         Refused,
@@ -296,9 +273,11 @@ mod win {
 
     #[cfg(test)]
     thread_local! { static CONNECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-    #[cfg(test)]
-    pub fn connects() -> usize {
-        CONNECTS.with(std::cell::Cell::get)
+
+    crate::impl_fns! {
+        pub fn tcp_socket(addr: &Addr) -> Option<Socket> => { let s = unsafe { socket(i32::from(addr.family), SOCK_STREAM, IPPROTO_TCP) }; (s != INVALID_SOCKET).then(|| Socket(s)) };
+        #[cfg(test)]
+        pub fn connects() -> usize => CONNECTS.with(std::cell::Cell::get);
     }
 
     pub fn start_connect(addr: &SocketAddr, deadline: Instant, now: &dyn Fn() -> Instant) -> Started {

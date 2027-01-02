@@ -7,20 +7,11 @@ use crate::api::RunStatus;
 
 use super::{danger_wrap, field_label, help_wrap, muted_box, two_col};
 
-fn rough_duration(secs: f64) -> String {
-    if secs.round() < 60. {
-        return format!("{:.0} s", secs.max(1.));
-    }
-    let m = (secs / 60.).round() as u64;
-    if m < 60 { format!("{m} min") } else { format!("{} h {} min", m / 60, m % 60) }
-}
-
-fn limit_text(price: Option<f64>, hours: f32, hours_bad: bool) -> String {
-    match price {
-        _ if hours_bad => "—".to_string(),
-        Some(p) => format!("{} at {}", fmt_cost(p * hours as f64), fmt_hours(hours)),
-        None => fmt_hours(hours),
-    }
+crate::impl_fns! {
+    fn rough_duration(secs: f64) -> String => if secs.round() < 60. { format!("{:.0} s", secs.max(1.)) } else { let m = (secs / 60.).round() as u64; if m < 60 { format!("{m} min") } else { format!("{} h {} min", m / 60, m % 60) } };
+    fn limit_text(price: Option<f64>, hours: f32, hours_bad: bool) -> String => match price { _ if hours_bad => "—".to_string(), Some(p) => format!("{} at {}", fmt_cost(p * hours as f64), fmt_hours(hours)), None => fmt_hours(hours) };
+    fn estimate_text(point: f64, lo: f64, hi: f64) -> (String, String) => { let (lo, hi) = (lo.min(hi).max(0.), lo.max(hi)); let p = point.clamp(lo, hi); (if hi >= 60. && p < 60. { "1 min".to_string() } else { rough_duration(p) }, rough_range(lo, hi)) };
+    fn no_estimator(code: &str, local_amp: bool) -> bool => code == "not_supported" && !local_amp;
 }
 
 fn rough_range(lo: f64, hi: f64) -> String {
@@ -32,12 +23,6 @@ fn rough_range(lo: f64, hi: f64) -> String {
     } else {
         format!("{:.1}–{:.1} h", lo / 3600., hi / 3600.)
     }
-}
-
-fn estimate_text(point: f64, lo: f64, hi: f64) -> (String, String) {
-    let (lo, hi) = (lo.min(hi).max(0.), lo.max(hi));
-    let p = point.clamp(lo, hi);
-    (if hi >= 60. && p < 60. { "1 min".to_string() } else { rough_duration(p) }, rough_range(lo, hi))
 }
 
 #[cfg(test)]
@@ -69,10 +54,6 @@ pub fn estimate_arch(
     let scale = (imgsz as f32 / 640.).powi(2);
     let ips = 12_900. / (gf * scale);
     (epochs as f64 * images as f64 / ips as f64 * 1.08, 0.8 + batch as f32 * scale * act_mb / 1024.)
-}
-
-fn no_estimator(code: &str, local_amp: bool) -> bool {
-    code == "not_supported" && !local_amp
 }
 
 impl FoloApp {

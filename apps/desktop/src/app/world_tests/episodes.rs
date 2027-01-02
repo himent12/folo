@@ -137,8 +137,7 @@ fn world_episode_scrub_coalesces_requests_and_retries_without_changing_position(
         }
     });
     assert!(h.upd(|t| t.world.inspector.frame.ready().is_none()));
-    release.send(()).unwrap();
-    h.settle();
+    h.release_tx(release);
     h.check(|t| t.world.inspector.frame.ready().is_some() && t.world.inspector.index == 4);
     assert_eq!(api.frame_requests.lock().unwrap().iter().map(|r| r.1).collect::<Vec<_>>(), [1, 4]);
     api.fail_next_episode_frame.store(true, Ordering::SeqCst);
@@ -155,8 +154,7 @@ fn world_episode_late_image_cannot_replace_a_different_dataset() {
     let release = CallGate::hold(&api.episode_gate, &mut h, |t, cx| t.world_seek_frame(1, cx));
     h.step_cx(1, |t, cx| t.world_select_dataset("wds_breakout".into(), cx));
     let current = h.upd(|t| t.world.inspector.frame.ready().unwrap().clone());
-    release.send(()).unwrap();
-    h.settle();
+    h.release_tx(release);
     h.check(|t| {
         let s = &t.world.inspector;
         s.detail.ready().unwrap().dataset_id == "wds_breakout"
