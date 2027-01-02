@@ -86,8 +86,8 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
     let frames = test_images(32, 32, &[3, 7]);
     let (acts0, acts1) = (disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 2, 0, 1]));
 
-    let mut eb = batched_eng(base.clone_weights().unwrap(), B, 2, true, 77);
-    let mut er = batched_eng(base.clone_weights().unwrap(), B, 2, true, 77);
+    let mut eb = batched_eng(clone_w(&base), B, 2, true, 77);
+    let mut er = batched_eng(clone_w(&base), B, 2, true, 77);
     eb.reset_broadcast(&frames, &[], Some(77)).unwrap();
     let root = eb.fork_state();
     er.reset_tensor(root.context.clone(), Some(77)).unwrap();
@@ -143,8 +143,8 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
         copy_no_grad(&r_live.fork_state().context, &alt1);
         r_ref.reset_tensor(alt1, Some(77)).unwrap();
         close(
-            &r_live.step(&Action::Discrete(2)).unwrap().frame,
-            &r_ref.step(&Action::Discrete(2)).unwrap().frame,
+            &r_live.step(&act_d(2)).unwrap().frame,
+            &r_ref.step(&act_d(2)).unwrap().frame,
             tol,
             "single tamper",
         );
@@ -219,18 +219,15 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
 
     for (mem_ch, fusion) in [(8usize, true), (8, false), (0, true)] {
         let m = if mem_ch == 8 {
-            base.clone_weights().unwrap()
+            clone_w(&base)
         } else {
             let s = make_tiny_model(disc_act(4), 2, 0, false, 952);
             boost_cls_bias(&s, 1.2);
             s.eval();
             s
         };
-        let mut td_f =
-            td_eng(m.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA).with_predictive_fusion(fusion);
-        let mut td_n = td_eng(m, &nms, DEFAULT_IOU_FUSION_ALPHA)
-            .with_predictive_fusion(fusion)
-            .with_emit_anticipated(false);
+        let mut td_f = td_default(clone_w(&m), &nms).with_predictive_fusion(fusion);
+        let mut td_n = td_default(m, &nms).with_predictive_fusion(fusion).with_emit_anticipated(false);
         let (rf, rn) = (td_f.reset(&frames[0], 55).unwrap(), td_n.reset(&frames[0], 55).unwrap());
         assert_dets_close(&rn.detections, &rf.detections, 1e-5, 1e-4, "reset");
         assert!(rn.anticipated_detections.is_empty() && rn.reward.is_none());
@@ -256,13 +253,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let (z0, null_act) = (Tensor::zeros([1, 3, 32, 32]), t_u32(&[4, 4], [1, 2]));
     for solver in [OdeSolver::Midpoint, OdeSolver::Heun] {
         let sc = SampleConfig::new(solver, 1).with_deterministic_init(true);
-        let mut td = TemporalDetectEngine::with_sample_config(
-            base.clone_weights().unwrap(),
-            sc,
-            nms.clone(),
-            DEFAULT_IOU_FUSION_ALPHA,
-        )
-        .unwrap();
+        let mut td = td_with_sample(clone_w(&base), sc, &nms);
         td.reset(&frames[0], 42).unwrap();
         let st0 = td.rollout_state().clone();
         let ref0 = sample_next_frame_omni(
@@ -290,29 +281,32 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         copy_no_grad(w, &w.add(&Tensor::full_with(w.dims(), 0.75, w.dtype(), w.device()).unwrap()).unwrap());
     };
     let check_fc2 = |dev: Device, stol: f32, btol: f32, mtol: f32| {
-        let mk_td = |m| td_eng(m, &nms, DEFAULT_IOU_FUSION_ALPHA).with_emit_anticipated(false);
-        let mut td_mut = mk_td(clone_eval_on(&base, dev, DType::F32));
+        let mk_td = |m, plans: bool| {
+            let td = td_default(m, &nms).with_emit_anticipated(false);
+            if !plans {
+                td.set_plans_enabled(false);
+            }
+            td
+        };
+        let mut td_mut = mk_td(clone_eval_on(&base, dev, DType::F32), true);
         td_mut.reset(&frames[0], 33).unwrap();
         mutate_fc2(td_mut.model());
-        let o_mut = td_mut.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
+        let o_mut = td_mut.detect_next(&frames[1], Some(&act_d(1))).unwrap();
 
         let m_fr = clone_eval_on(&base, dev, DType::F32);
         mutate_fc2(&m_fr);
-        let mut td_fr = mk_td(m_fr);
-        td_fr.set_plans_enabled(false);
+        let mut td_fr = mk_td(m_fr, false);
         td_fr.reset(&frames[0], 33).unwrap();
-        let o_fr = td_fr.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
+        let o_fr = td_fr.detect_next(&frames[1], Some(&act_d(1))).unwrap();
 
-        let mut td_un = mk_td(clone_eval_on(&base, dev, DType::F32));
+        let mut td_un = mk_td(clone_eval_on(&base, dev, DType::F32), true);
         td_un.reset(&frames[0], 33).unwrap();
-        td_un.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
-        let (m_mut, m_fr_t, m_un) = (
-            td_mut.rollout_state().memory.as_ref().unwrap(),
-            td_fr.rollout_state().memory.as_ref().unwrap(),
-            td_un.rollout_state().memory.as_ref().unwrap(),
-        );
-        assert!(tensor_max_abs(m_mut, m_un) > 1e-4);
-        close(m_mut, m_fr_t, mtol, "fc2 mem");
+        td_un.detect_next(&frames[1], Some(&act_d(1))).unwrap();
+        fn mem(td: &TemporalDetectEngine<FoloOmniModel>) -> &Tensor {
+            td.rollout_state().memory.as_ref().unwrap()
+        }
+        assert!(tensor_max_abs(mem(&td_mut), mem(&td_un)) > 1e-4);
+        close(mem(&td_mut), mem(&td_fr), mtol, "fc2 mem");
         assert_dets_close(&o_mut.detections, &o_fr.detections, stol, btol, "fc2 dets");
     };
     check_fc2(Device::Cpu, 1e-5, 1e-4, 1e-5);
@@ -326,7 +320,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     for bad_nms in [&nms, &NmsConfig { conf: 0.0, ..nms.clone() }] {
         assert_err_invalid(bad_stride.detect_image(&frames[0], bad_nms, DEFAULT_IOU_FUSION_ALPHA));
     }
-    assert_err_invalid(td_eng(bad_stride, &nms, DEFAULT_IOU_FUSION_ALPHA).reset(&frames[0], 1));
+    assert_err_invalid(td_default(bad_stride, &nms).reset(&frames[0], 1));
 
     let check_steps = |p: &mut TemporalDetectEngine<FoloOmniModel>,
                        e: &mut TemporalDetectEngine<FoloOmniModel>,
@@ -359,7 +353,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         let sc = SampleConfig::new(solver, 1).with_deterministic_init(true);
         let (mut p, mut e) = td_pair(&base, dev, DType::F32, Some(sc), &nms);
         let _ = (p.reset(&frames[0], 42).unwrap(), e.reset(&frames[0], 42).unwrap());
-        let a1 = Action::Discrete(1);
+        let a1 = act_d(1);
         for (i, a) in [None, Some(&a1)].into_iter().enumerate() {
             assert_dets_close(
                 &p.detect_next(&frames[i + 1], a).unwrap().detections,
@@ -380,12 +374,12 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let ov_m = new_perturbed_model(tiny_disc_cfg([256, 256], 3, 2, 4).with_memory_channels(4), 958);
     boost_cls_bias(&ov_m, 2.5);
     ov_m.eval();
-    let nms_ov = NmsConfig { conf: 1e-4, iou: 0.45, max_det: 2000, ..NmsConfig::default() };
+    let nms_ov = nms_conf_iou_max(1e-4, 0.45, 2000);
     let ov_frames = test_images(256, 256, &[1, 2, 3, 4]);
     let (mut op, mut oe) = td_pair(&ov_m, dev, DType::F32, None, &nms_ov);
     let _ = (op.reset(&ov_frames[0], 9).unwrap(), oe.reset(&ov_frames[0], 9).unwrap());
     for (i, f) in ov_frames.iter().enumerate().skip(1) {
-        let a = Action::Discrete((i % 4) as u32);
+        let a = act_d((i % 4) as u32);
         let (gp, ge) = (op.detect_next(f, Some(&a)).unwrap(), oe.detect_next(f, Some(&a)).unwrap());
         assert!(!gp.detections.is_empty() && !gp.anticipated_detections.is_empty());
         assert_overflow_dets(&gp.detections, &ge.detections);
@@ -396,7 +390,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     if gpu_supports_f16(dev) {
         let _ng = no_grad();
         let (m32, m16) = (clone_eval_on(&base, dev, DType::F32), clone_eval_on(&base, dev, DType::F16));
-        let x32 = Tensor::randn([1, 3, 32, 32], 0.0, 0.4, &mut Rng::seed(922)).to_device(dev).unwrap();
+        let x32 = randn([1, 3, 32, 32], 0.4, &mut Rng::seed(922)).to_device(dev).unwrap();
         let n32 = m32.neck.forward(&m32.encoder.forward(&x32).unwrap()).unwrap();
         let n16 =
             m16.neck.forward(&m16.encoder.forward(&x32.to_dtype(DType::F16).unwrap()).unwrap()).unwrap();
@@ -416,7 +410,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
             (f16_out.n3.dtype(), f16_out.n4.dtype(), f16_out.n5.dtype()),
             (DType::F16, DType::F16, DType::F16)
         );
-        assert_close(&f16_out.n3, &f32_out.n3, 5e-3, 5e-3, "f16 gate n3");
+        close(&f16_out.n3, &f32_out.n3, 5e-3, "f16 gate n3");
     }
 
     let nano = to_dev_eval(
@@ -427,9 +421,8 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         dev,
     );
     let mut bat = batched_eng(nano, 16, 1, true, 931);
-    bat.reset_tensor_broadcast(Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(932)), Some(931))
-        .unwrap();
-    let acts16: Vec<Action> = (0..16).map(|i| Action::Discrete((i % 9) as u32)).collect();
+    bat.reset_tensor_broadcast(randn([1, 12, 64, 64], 0.5, &mut Rng::seed(932)), Some(931)).unwrap();
+    let acts16: Vec<Action> = (0..16).map(|i| act_d((i % 9) as u32)).collect();
     let mut last_fp = None;
     for _ in 0..4 {
         let fp = bat.step_batch_latents(&acts16).unwrap().future_pyramid.unwrap();
@@ -454,10 +447,8 @@ fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_evictio
     base.eval();
     let nms = nms_conf_iou(0.25, 0.45);
     let frames: Vec<_> = (0..10u8).map(|i| make_test_image(32, 32, 30 + i)).collect();
-    let (act_a, act_b, ant_acts) = (Action::Discrete(1), Action::Discrete(2), disc_acts(&[0, 3]));
-
-    let mut cpu_a = td_eng(base.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA);
-    let mut cpu_b = td_eng(base.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA);
+    let (act_a, act_b, ant_acts) = (act_d(1), act_d(2), disc_acts(&[0, 3]));
+    let (mut cpu_a, mut cpu_b) = (td_default(clone_w(&base), &nms), td_default(clone_w(&base), &nms));
     let _ = cpu_a.reset(&frames[0], 11).unwrap();
     let _ = cpu_b.reset(&frames[0], 11).unwrap();
     for step in 0..4 {
@@ -548,7 +539,7 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
                 to_dev_eval(tiny_d4_vae(984), dev),
             )
             .unwrap();
-            td_eng(model, &nms, DEFAULT_IOU_FUSION_ALPHA)
+            td_default(model, &nms)
         };
         let (mut planned, mut eager) = (make(), make());
         eager.set_plans_enabled(false);
@@ -600,8 +591,8 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
             assert_eq!(p.context.dims(), &[1, 4 * context_len, 16, 24]);
             assert_bits_eq(&p.context, &e.context, "VAE context");
             assert_eq!(
-                p.action_history.to_device(Device::Cpu).unwrap().to_vec::<u32>().unwrap(),
-                e.action_history.to_device(Device::Cpu).unwrap().to_vec::<u32>().unwrap()
+                u32_vec(&p.action_history.to_device(Device::Cpu).unwrap()),
+                u32_vec(&e.action_history.to_device(Device::Cpu).unwrap())
             );
             assert_bits_eq(p.memory.as_ref().unwrap(), e.memory.as_ref().unwrap(), "live memory");
             if context_len > 1 {
@@ -646,56 +637,53 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
     let _gpu_guard = gpu_plan_lock();
 
     let cfg = tiny_disc_cfg([128, 128], 3, 1, 4)
-        .with_latent(4, 4)
         .with_memory_channels(8)
         .with_reward_done(true)
         .with_object_prior(true)
-        .with_predictive_fusion(true);
+        .with_predictive_fusion(true)
+        .with_latent(4, 4);
     let omni_base = new_model(cfg, 981);
     boost_cls_bias(&omni_base, 1.2);
     omni_base.eval();
 
-    let vae_base = WorldVae::new(
-        WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
-        &mut Rng::seed(982),
-    )
-    .unwrap();
-    vae_base.eval();
+    let vae_base = to_dev_eval(
+        WorldVae::new(
+            WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
+            &mut Rng::seed(982),
+        )
+        .unwrap(),
+        Device::Cpu,
+    );
 
     let make_lat = || clone_latent_on(&omni_base, &vae_base, dev, DType::F32);
-
     let nms = nms_conf_iou(0.25, 0.45);
-    let mut planned = td_eng(make_lat(), &nms, DEFAULT_IOU_FUSION_ALPHA);
-    let mut eager = td_eng(make_lat(), &nms, DEFAULT_IOU_FUSION_ALPHA);
+    let (mut planned, mut eager) = (td_default(make_lat(), &nms), td_default(make_lat(), &nms));
     eager.set_plans_enabled(false);
 
     let frames: Vec<_> = (0..7u8).map(|i| make_test_image(128, 128, 40 + i * 7)).collect();
     let _ = (planned.reset(&frames[0], 19).unwrap(), eager.reset(&frames[0], 19).unwrap());
-    for i in 0..3 {
-        let act = Action::Discrete((i % 4) as u32);
-        assert_temporal_dets(
-            &planned.detect_next(&frames[i + 1], Some(&act)).unwrap(),
-            &eager.detect_next(&frames[i + 1], Some(&act)).unwrap(),
-            1e-4,
-            1e-3,
-            "latent d4 warmup",
-        );
-    }
-
-    let (det_r0, dyn_r0) = (planned.plan_replays(), planned.dynamics_plan_replays());
-    for i in 3..6 {
-        let act = Action::Discrete((i % 4) as u32);
+    let step_pair = |p: &mut TemporalDetectEngine<_>,
+                     e: &mut TemporalDetectEngine<_>,
+                     i: usize,
+                     check_rd: bool,
+                     lbl: &str| {
+        let act = act_d((i % 4) as u32);
         let (op, oe) = (
-            planned.detect_next(&frames[i + 1], Some(&act)).unwrap(),
-            eager.detect_next(&frames[i + 1], Some(&act)).unwrap(),
+            p.detect_next(&frames[i + 1], Some(&act)).unwrap(),
+            e.detect_next(&frames[i + 1], Some(&act)).unwrap(),
         );
-        assert!(
-            op.used_prior == oe.used_prior
-                && (op.reward.unwrap() - oe.reward.unwrap()).abs() < 1e-3
-                && (op.done_prob.unwrap() - oe.done_prob.unwrap()).abs() < 1e-3
-        );
-        assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "latent d4 replay");
-    }
+        if check_rd {
+            assert!(
+                op.used_prior == oe.used_prior
+                    && (op.reward.unwrap() - oe.reward.unwrap()).abs() < 1e-3
+                    && (op.done_prob.unwrap() - oe.done_prob.unwrap()).abs() < 1e-3
+            );
+        }
+        assert_temporal_dets(&op, &oe, 1e-4, 1e-3, lbl);
+    };
+    (0..3).for_each(|i| step_pair(&mut planned, &mut eager, i, false, "latent d4 warmup"));
+    let (det_r0, dyn_r0) = (planned.plan_replays(), planned.dynamics_plan_replays());
+    (3..6).for_each(|i| step_pair(&mut planned, &mut eager, i, true, "latent d4 replay"));
     assert_eq!(
         (
             planned.plan_replays() - det_r0,
@@ -712,7 +700,7 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
     corrupt_tensor_nan(planned.model().omni_model(), |n| {
         n.contains("reward_done_head.done_out") && n.ends_with(".bias")
     });
-    assert!(planned.detect_next(&frames[0], Some(&Action::Discrete(0))).is_err());
+    assert!(planned.detect_next(&frames[0], Some(&act_d(0))).is_err());
     assert_eq!(
         (planned.rollout_state().step, to_cpu_f32(planned.latest_memory().unwrap())),
         (saved_step, saved_mem)

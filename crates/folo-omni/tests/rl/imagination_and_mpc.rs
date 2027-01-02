@@ -35,10 +35,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
 
     let mut env = super::arena_env(32, 8);
     assert_eq!(trainer.collect_env_episodes(env.as_mut(), 2, 6, false, None).unwrap().total_pool_episodes, 6);
-    let pcfg = OmniPlannerConfig::new(
-        PlannerConfig::cem(2, 4, 2, 1).with_seed(5),
-        vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
-    );
+    let pcfg = plan_cfg(PlannerConfig::cem(2, 4, 2, 1).with_seed(5), neural_obj());
     assert_eq!(
         trainer.collect_env_episodes(env.as_mut(), 1, 4, true, Some(&pcfg)).unwrap().total_pool_episodes,
         7
@@ -88,7 +85,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
         )
         .unwrap();
     assert!(
-        dist.discrete_probs().unwrap().to_vec::<f32>().unwrap()[2] > 0.60
+        f32_vec(&dist.discrete_probs().unwrap())[2] > 0.60
             && dist.greedy_actions(&sp4).unwrap()[0] == Action::Discrete(2)
     );
 
@@ -173,10 +170,9 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         for fast_rl in [false, true] {
             for (kind, bs) in planner_batches {
                 let pcfg = guided_pcfg(kind, 6, 2, 2, 17, objs.clone(), 0.3, fast_rl, fast_rl);
-                let mut pl =
-                    planner_eng(model.clone_weights().unwrap(), bs, 1, true, 37, space4.clone(), pcfg)
-                        .with_actor_critic(ac.clone_weights().unwrap())
-                        .unwrap();
+                let mut pl = planner_eng(clone_w(&model), bs, 1, true, 37, space4.clone(), pcfg)
+                    .with_actor_critic(ac.clone_weights().unwrap())
+                    .unwrap();
                 let res = pl.plan_from_context_frames(&frames).unwrap();
                 assert!(
                     matches!(res.best_action, Action::Discrete(i) if i < 4)
@@ -189,7 +185,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
             neural_obj(),
         );
         let plan_with = |pcfg: OmniPlannerConfig| {
-            mk_planner(model.clone_weights().unwrap(), 1, true, space4.clone(), pcfg)
+            mk_planner(clone_w(&model), 1, true, space4.clone(), pcfg)
                 .with_actor_critic(ac.clone_weights().unwrap())
                 .unwrap()
                 .plan_from_context_frames(&frames)
@@ -204,7 +200,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         let bad_ac = to_dev_eval(new_ac(ac_cfg.clone().with_feature_dim(ac_cfg.feature_dim + 4), 2199), dev);
         assert!(
             mk_planner(
-                model.clone_weights().unwrap(),
+                clone_w(&model),
                 1,
                 true,
                 space4.clone(),
@@ -226,11 +222,12 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     let cont_m = make_tiny_model(cont_act(2), 2, 4, 2201);
     let cont_ac = new_ac(small_sota_ac_cfg(cont_m.config(), 32, 2, 2, 21), 2202);
     assert!(!cont_ac.config().use_q_critic && cont_ac.config().feature_mode == OmniRlFeatureMode::GeoSpatial);
-    let single_c = rollout_reset(cont_m.clone_weights().unwrap(), &frames, 1, true, 1);
+    let single_c = rollout_reset(clone_w(&cont_m), &frames, 1, true, 1);
     for (kind, bs) in planner_batches {
         let pcfg = guided_pcfg(kind, 6, 1, 3, 51, neural_obj(), 0.2, true, true);
-        let mut pl = planner_eng(cont_m.clone_weights().unwrap(), bs, 1, true, 53, cont_sp.clone(), pcfg);
-        let res = pl.plan_from_state_with_actor_critic(single_c.state(), &cont_ac).unwrap();
+        let res = planner_eng(clone_w(&cont_m), bs, 1, true, 53, cont_sp.clone(), pcfg)
+            .plan_from_state_with_actor_critic(single_c.state(), &cont_ac)
+            .unwrap();
         assert!(
             matches!(res.best_action, Action::Continuous(ref v) if v.len() == 2 && v.iter().all(|x| (-1.0..=1.0).contains(x)))
                 && res.expected_return.is_finite()
@@ -238,12 +235,12 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     }
 
     // Chunked BeamSearch policy prior tie-breaking steers to preferred Action 2.
-    let z_m = new_model(tiny_disc_cfg([32, 32], 2, 1, 3).with_reward_done(false), 12);
-    z_m.eval();
+    let z_m =
+        to_dev_eval(new_model(tiny_disc_cfg([32, 32], 2, 1, 3).with_reward_done(false), 12), Device::Cpu);
     let z_ac = new_ac(small_mode_ac_cfg(z_m.config(), OmniRlFeatureMode::LegacyPool, 16, 2), 13);
     with_named_params(&z_ac.actor, |n, p| {
         if n == "out.bias" {
-            p.copy_from(&Tensor::from_vec(vec![-4.0f32, -4.0, 4.0], [3]).unwrap()).unwrap();
+            p.copy_from(&t_f32(&[-4.0, -4.0, 4.0], [3])).unwrap();
         }
     });
     z_ac.eval();
@@ -254,14 +251,8 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         true,
         1,
         disc_space(3),
-        OmniPlannerConfig::new(
-            PlannerConfig {
-                kind: PlannerKind::BeamSearch,
-                horizon: 2,
-                beam_width: 2,
-                seed: 9,
-                ..Default::default()
-            },
+        plan_cfg(
+            set_fields!(PlannerConfig::default(); kind = PlannerKind::BeamSearch, horizon = 2, beam_width = 2, seed = 9),
             neural_obj(),
         )
         .with_policy_prior_weight(0.5)
@@ -275,8 +266,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     );
 
     // 3. Dyna collect_env_episodes preserves GeoSpatial policy guidance on OmniPlanner.
-    let mcfg_a = tiny_arena_model_cfg(1, 0);
-    let wm = new_model(mcfg_a.clone(), 2301);
+    let wm = new_model(tiny_arena_model_cfg(1, 0), 2301);
     zero_params(&wm, |n| {
         n.contains("reward_done_head.reward_out.") || n.contains("reward_done_head.done_out.")
     });
@@ -287,7 +277,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         } else if n == "out.bias" {
             let mut b = vec![-6.0f32; 9];
             b[5] = 12.0;
-            p.copy_from(&Tensor::from_vec(b, p.dims()).unwrap()).unwrap();
+            p.copy_from(&t_f32(&b, p.dims())).unwrap();
         }
     });
     let mut rec = RecordingEnv::new(super::arena_env(32, 4));
@@ -308,7 +298,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     );
     let (wm2, ac2) = tr_g.into_parts();
     let r0 = rec.reset(123);
-    let mut pl_g = mk_planner(wm2.clone_weights().unwrap(), 1, true, rec.action_space(), pcfg_g.clone())
+    let mut pl_g = mk_planner(clone_w(&wm2), 1, true, rec.action_space(), pcfg_g.clone())
         .with_actor_critic(ac2)
         .unwrap();
     assert_eq!(
@@ -329,14 +319,14 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     {
         let fm = super::clone_eval_on(&make_tiny_model(disc_act(4), 2, 8, 2501), dev, DType::F16);
         let fac = to_dev_eval(new_ac(sota_ac_32(&fm, 2), 2502), dev);
-        let ro = rollout_reset(fm.clone_weights().unwrap(), &frames, 1, true, 19);
+        let ro = rollout_reset(clone_w(&fm), &frames, 1, true, 19);
         assert!(
             matches!(fac.select_action(&fm, ro.state(), &space4, true, &mut Rng::seed(2503)).unwrap(), Action::Discrete(i) if i < 4)
         );
         for fast_rl in [false, true] {
             for kind in [PlannerKind::Cem, PlannerKind::BeamSearch] {
                 let pcfg = guided_pcfg(kind, 4, 1, 2, 23, neural_obj(), 0.15, true, fast_rl);
-                let mut pl = mk_planner(fm.clone_weights().unwrap(), 1, true, space4.clone(), pcfg)
+                let mut pl = mk_planner(clone_w(&fm), 1, true, space4.clone(), pcfg)
                     .with_actor_critic(fac.clone_weights().unwrap())
                     .unwrap();
                 assert!(
@@ -354,16 +344,18 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     let dac = new_ac(small_ac_cfg(dm.config(), 16, 1, 2, 21), 902);
     set_critic_bias_ends(&dac.critics, 21, 4.0, false);
     dac.eval();
-    let vh = WorldValueHead::new(
-        WorldValueHeadConfig::new(3).with_channels(vec![8]).with_hidden_dim(16).with_groups(4),
-        &mut Rng::seed(903),
-    )
-    .unwrap();
-    vh.eval();
-    let st = rollout_reset(dm.clone_weights().unwrap(), &frames, 1, true, 1).fork_state();
+    let vh = to_dev_eval(
+        WorldValueHead::new(
+            WorldValueHeadConfig::new(3).with_channels(vec![8]).with_hidden_dim(16).with_groups(4),
+            &mut Rng::seed(903),
+        )
+        .unwrap(),
+        Device::Cpu,
+    );
+    let st = rollout_reset(clone_w(&dm), &frames, 1, true, 1).fork_state();
     let sp3b = disc_space(3);
     let ecfg = plan_cfg(PlannerConfig::exhaustive(1).with_seed(7), neural_obj());
-    let mut p_vh = mk_planner(dm.clone_weights().unwrap(), 1, true, sp3b.clone(), ecfg.clone())
+    let mut p_vh = mk_planner(clone_w(&dm), 1, true, sp3b.clone(), ecfg.clone())
         .with_value_head(vh.clone_weights().unwrap())
         .unwrap();
     assert!(
@@ -385,29 +377,22 @@ fn sota_65bin_twohot_roundtrip_and_faster_critic_convergence() {
         (OmniActorCriticConfig::for_model(&mcfg).twohot.num_bins, sota_cfg.twohot.num_bins),
         (255, 65)
     );
-    let space = disc_space(9);
-    let bytes = write_omni_actor_critic_to_bytes(
-        &OmniActorCritic::new(sota_cfg.clone(), &mut Rng::seed(2401)).unwrap(),
-        &space,
-        None,
-    )
-    .unwrap();
+    let bytes =
+        write_omni_actor_critic_to_bytes(&new_ac(sota_cfg.clone(), 2401), &disc_space(9), None).unwrap();
     let (reloaded, meta) = load_omni_actor_critic_from_bytes(bytes, Device::Cpu).unwrap();
     assert_eq!((meta.config.twohot.num_bins, reloaded.config().twohot), (65, sota_cfg.twohot));
 
-    let mut rng = Rng::seed(2402);
-    let feats = Tensor::randn([16, 16], 0.0, 0.8, &mut rng);
+    let feats = randn([16, 16], 0.8, &mut Rng::seed(2402));
     let act_ids: Vec<u32> = (0..16u32).map(|i| i % 4).collect();
-    let act_idx = Tensor::from_vec(act_ids.clone(), [16, 1]).unwrap();
+    let act_idx = t_u32(&act_ids, [16, 1]);
     let target_vals: Vec<f32> = (0..16).map(|i| if i % 2 == 0 { 6.0f32 } else { -3.5 }).collect();
-    let targets = Tensor::from_vec(target_vals.clone(), [16]).unwrap();
+    let targets = t_f32(&target_vals, [16]);
 
     let run = |bins: usize, tcfg: OmniRlTrainConfig| -> (f32, f32, f32) {
-        let ac = OmniActorCritic::new(
+        let ac = new_ac(
             set_fields!(OmniActorCriticConfig::default(); feature_dim = 16, action = disc_act(4), hidden_dim = 32, num_layers = 2, num_critics = 2, twohot = SymlogTwoHot::new(bins, 20.0).unwrap(), simnorm_groups = 8, use_q_critic = true),
-            &mut Rng::seed(2403),
-        )
-        .unwrap();
+            2403,
+        );
         let mut opt = AdamW::new(StandardGroups::from_module(ac.active_critics_module()).into_groups(
             tcfg.critic_lr,
             0.9,
@@ -433,7 +418,7 @@ fn sota_65bin_twohot_roundtrip_and_faster_critic_convergence() {
         }
         let qp = {
             let _ng = no_grad();
-            ac.predict_q_values(&feats).unwrap().to_vec::<f32>().unwrap()
+            f32_vec(&ac.predict_q_values(&feats).unwrap())
         };
         let mae =
             (0..16).map(|i| (qp[i * 4 + act_ids[i] as usize] - target_vals[i]).abs()).sum::<f32>() / 16.0;

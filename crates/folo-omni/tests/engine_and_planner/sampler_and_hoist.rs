@@ -10,10 +10,9 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
     let disc = make_calibrated_model(disc_act(4), 2, 8, 2001);
     let cont = make_calibrated_model(cont_act(2), 2, 4, 2002);
     let mut rng = Rng::seed(2003);
-    let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.35, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let z0 = Tensor::randn([2, 3, 32, 32], 0.0, 0.45, &mut rng);
-    let (mem_d, mem_c) =
-        (Tensor::randn([2, 8, 4, 4], 0.0, 0.25, &mut rng), Tensor::randn([2, 4, 4, 4], 0.0, 0.25, &mut rng));
+    let ctx = randn_clamped([2, 6, 32, 32], 0.35, &mut rng);
+    let z0 = randn([2, 3, 32, 32], 0.45, &mut rng);
+    let (mem_d, mem_c) = (randn([2, 8, 4, 4], 0.25, &mut rng), randn([2, 4, 4, 4], 0.25, &mut rng));
     let (act_d, act_c) =
         (t_u32(&[0, 2, 1, 3], [2, 2]), t_f32(&[0.2, -0.4, 0.5, 0.1, -0.3, 0.6, 0.0, -0.2], [2, 2, 2]));
 
@@ -228,10 +227,10 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
 fn check_calibrated_future_pyramid() {
     let model = make_tiny_model(disc_act(4), 2, 8, false, 601);
     let mut rng = Rng::seed(602);
-    let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let z0 = Tensor::randn([1, 3, 32, 32], 0.0, 1.0, &mut rng);
-    let act = Tensor::from_vec(vec![1u32, 3], [1, 2]).unwrap();
-    let mem = Tensor::randn([1, 8, 4, 4], 0.0, 0.3, &mut rng);
+    let ctx = randn_clamped([1, 6, 32, 32], 0.5, &mut rng);
+    let z0 = randn([1, 3, 32, 32], 1.0, &mut rng);
+    let act = t_u32(&[1, 3], [1, 2]);
+    let mem = randn([1, 8, 4, 4], 0.3, &mut rng);
     let pctx = model.extract_perception_context(&ctx).unwrap();
     let tau = Tensor::zeros([1]);
     let pv = |x: &Tensor, t: f32, emit: bool| {
@@ -321,7 +320,7 @@ fn multi_step_calibrated_future_pyramid_grad_nograd_and_gpu_replays() {
     let frames = test_images(32, 32, &[3, 7]);
     for num_steps in [4usize, 8] {
         let cm = make_tiny_model(disc_act(4), 2, 8, false, 630 + num_steps as u64);
-        let mut ce = rollout_reset(cm.clone_weights().unwrap(), &frames, num_steps, false, 123);
+        let mut ce = rollout_reset(clone_w(&cm), &frames, num_steps, false, 123);
         let mut ge = rollout_reset(clone_eval_on(&cm, dev, DType::F32), &frames, num_steps, false, 123);
         for a in disc_acts(&[1, 2, 0, 3]) {
             let (sc, sg) = (ce.step(&a).unwrap(), ge.step(&a).unwrap());
@@ -342,11 +341,11 @@ fn antithetic_endpoints_average_all_pyramid_levels_before_decoding() {
     let _guard = no_grad();
     let model = make_calibrated_model(disc_act(4), 2, 8, 519);
     let mut rng = Rng::seed(39);
-    let ctx = Tensor::randn([1, 6, 32, 32], 0., 0.4, &mut rng).clamp(-1., 1.).unwrap();
+    let ctx = randn_clamped([1, 6, 32, 32], 0.4, &mut rng);
     let pctx = model.extract_perception_context(&ctx).unwrap();
-    let mem = Tensor::randn([1, 8, 4, 4], 0., 0.3, &mut rng);
-    let z = Tensor::randn([1, 3, 32, 32], 0., 1., &mut rng);
-    let act = Tensor::from_vec(vec![1u32, 3], [1, 2]).unwrap();
+    let mem = randn([1, 8, 4, 4], 0.3, &mut rng);
+    let z = randn([1, 3, 32, 32], 1.0, &mut rng);
+    let act = t_u32(&[1, 3], [1, 2]);
     let run = |start: &Tensor, cfg: &SampleConfig, emit: bool| {
         sample_next_frame_omni(&model, &ctx, &act, start, Some(&mem), Some(&pctx), cfg, emit).unwrap()
     };
@@ -414,13 +413,7 @@ fn check_temporal_pair(dev: Device, solver: OdeSolver) {
     let base = SampleConfig::new(solver, 1);
     let pair = base.with_antithetic_mean(true);
     let model = make_calibrated_model(disc_act(4), 1, 8, 403);
-    let mut td = TemporalDetectEngine::with_sample_config(
-        clone_eval_on(&model, dev, DType::F32),
-        pair,
-        NmsConfig::default(),
-        DEFAULT_IOU_FUSION_ALPHA,
-    )
-    .unwrap();
+    let mut td = td_with_sample(clone_eval_on(&model, dev, DType::F32), pair, &NmsConfig::default());
     td.reset(&make_test_image(32, 32, 3), 18).unwrap();
     let null = t_u32(&[4], [1]).to_device(dev).unwrap();
     for i in [5u8, 7, 11] {

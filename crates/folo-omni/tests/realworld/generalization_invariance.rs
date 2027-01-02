@@ -27,10 +27,7 @@ fn normalize_scene_prior_folo_spec1_backward_compat_and_roundtrip() {
     assert!(loaded.object_prior.as_ref().unwrap().normalize_scene_prior());
 
     let _ng = no_grad();
-    let (x, ctx) = (
-        Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng),
-    );
+    let (x, ctx) = (randn([1, 3, 32, 32], 0.5, &mut rng), randn([1, 6, 32, 32], 0.5, &mut rng));
     let (t, tau, act) = (t_f32(&[0.3], [1]), Tensor::zeros([1]), t_u32(&[1], [1]));
     assert_bits_eq(
         &loaded.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, false).unwrap().velocity,
@@ -66,12 +63,9 @@ fn omni_objective_mix_style_training_only_bit_identity_and_latent_support() {
 
     let mut rng = Rng::seed(7101);
     let model = perturbed_model(tiny_cfg(32, 32, 2, 2).with_normalize_scene_prior(true), &mut rng);
-    let (x1, ctx) = (
-        Tensor::randn([2, 3, 32, 32], 0.0, 0.7, &mut rng),
-        Tensor::randn([2, 6, 32, 32], 0.0, 0.7, &mut rng),
-    );
-    let act = t_u32(&[1, 2], [2]);
-    let boxes = vec![vec![mk_box(0, 0.45, 0.55, 0.25, 0.25)], vec![mk_box(1, 0.45, 0.55, 0.25, 0.25)]];
+    let (x1, ctx, act) =
+        (randn([2, 3, 32, 32], 0.7, &mut rng), randn([2, 6, 32, 32], 0.7, &mut rng), t_u32(&[1, 2], [2]));
+    let boxes = tiny_boxes(&[(0, 0.45, 0.55, 0.25, 0.25), (1, 0.45, 0.55, 0.25, 0.25)]);
 
     let step = |obj: &OmniObjective, m: &FoloOmniModel, x: &Tensor, context: &Tensor, seed| {
         obj.compute_joint_step(
@@ -114,10 +108,7 @@ fn omni_objective_mix_style_training_only_bit_identity_and_latent_support() {
         new_model(tiny_cfg(128, 128, 2, 2).with_latent(4, 4).with_normalize_scene_prior(true), 7201);
     perturb_zero_inits(&lat_model, &mut rng);
     lat_model.train();
-    let (z1, z_ctx) = (
-        Tensor::randn([2, 4, 32, 32], 0.0, 0.8, &mut rng),
-        Tensor::randn([2, 8, 32, 32], 0.0, 0.8, &mut rng),
-    );
+    let (z1, z_ctx) = (randn([2, 4, 32, 32], 0.8, &mut rng), randn([2, 8, 32, 32], 0.8, &mut rng));
     let (lat_off, lat_on) =
         (step(&obj_off, &lat_model, &z1, &z_ctx, 902), step(&obj_on, &lat_model, &z1, &z_ctx, 902));
     assert!(lat_on.total_value.is_finite() && (lat_on.det - lat_off.det).abs() > 1e-5);
@@ -131,7 +122,7 @@ fn omni_objective_mix_style_training_only_bit_identity_and_latent_support() {
     );
     legacy_empty.validate().unwrap();
 
-    let v_imgs = Tensor::randn([2, 3, 32, 32], 0.0, 0.8, &mut Rng::seed(7301));
+    let v_imgs = randn([2, 3, 32, 32], 0.8, &mut Rng::seed(7301));
     let v_targets = [[0.0f32, 0.0, 0.5, 0.5, 0.25, 0.25], [1.0, 1.0, 0.4, 0.6, 0.25, 0.25]];
     let v_model = new_model(tiny_cfg(32, 32, 2, 2), 7302);
     v_model.train();

@@ -186,14 +186,11 @@ pub fn fit_horizon_decay(horizons: &[usize], accuracies: &[f32]) -> Result<f32> 
     }
 
     // Anchor baseline at the earliest observed horizon `min_h` so `target(h) = exp(-lambda * (h - min_h))`.
-    let mut base_sum = 0.0f64;
-    let mut base_cnt = 0usize;
-    for (&h, &acc) in horizons.iter().zip(accuracies) {
-        if h == min_h {
-            base_sum += f64::from(acc);
-            base_cnt += 1;
-        }
-    }
+    let (base_sum, base_cnt) = horizons
+        .iter()
+        .zip(accuracies)
+        .filter(|&(&h, _)| h == min_h)
+        .fold((0.0f64, 0usize), |(s, c), (_, &a)| (s + f64::from(a), c + 1));
     let acc_base = (base_sum / base_cnt.max(1) as f64).max(1e-6);
 
     let eval_lambda = |lam: f64| -> f64 {
@@ -228,10 +225,9 @@ pub fn fit_conformal_threshold(nonconformity_scores: &[f32], alpha: f32) -> Resu
         alpha.is_finite() && alpha > 0.0 && alpha < 1.0,
         "fit_conformal_threshold: alpha must be finite in (0.0, 1.0), got {alpha}"
     );
-    let mut sorted = Vec::with_capacity(nonconformity_scores.len());
-    for &s in nonconformity_scores {
+    let mut sorted = nonconformity_scores.to_vec();
+    for &s in &sorted {
         ensure_omni!(s.is_finite(), "fit_conformal_threshold: non-finite score {s}");
-        sorted.push(s);
     }
     sorted.sort_by(f32::total_cmp);
     let n = sorted.len();
@@ -362,44 +358,36 @@ pub fn calibrate_detections(
     ensemble_agreement: Option<&[f32]>,
 ) -> Result<Vec<CalibratedDetection>> {
     cal.validate()?;
-    if let Some(dfl) = dfl_stats {
-        ensure_omni!(
-            dfl.len() == dets.len(),
-            "calibrate_detections: dfl_stats len ({}) != dets len ({})",
-            dfl.len(),
-            dets.len()
-        );
-    }
-    if let Some(agree) = ensemble_agreement {
-        ensure_omni!(
-            agree.len() == dets.len(),
-            "calibrate_detections: ensemble_agreement len ({}) != dets len ({})",
-            agree.len(),
-            dets.len()
-        );
+    for (name, len) in
+        [("dfl_stats", dfl_stats.map(<[_]>::len)), ("ensemble_agreement", ensemble_agreement.map(<[_]>::len))]
+    {
+        if let Some(n) = len {
+            ensure_omni!(
+                n == dets.len(),
+                "calibrate_detections: {name} len ({n}) != dets len ({})",
+                dets.len()
+            );
+        }
     }
     let h_factor = cal.horizon_reliability(horizon);
-    let mut out = Vec::with_capacity(dets.len());
-    for (i, d) in dets.iter().enumerate() {
-        let raw_score = d.score;
-        let calibrated_score = (cal.calibrate_cls_prob(raw_score) * h_factor).clamp(0.0, 1.0);
-        let reliable = match cal.conformal_score_quantile {
-            Some(q_hat) => (1.0 - calibrated_score) <= q_hat,
-            None => true,
-        };
-        let (dfl_entropy, box_std_px) = dfl_stats.map_or((0.0, [0.0; 4]), |s| s[i]);
-        let agreement = ensemble_agreement.map(|a| a[i].clamp(0.0, 1.0));
-        out.push(CalibratedDetection {
-            det: Detection { score: calibrated_score, ..*d },
-            raw_score,
-            calibrated_score,
-            dfl_entropy,
-            box_std_px,
-            ensemble_agreement: agreement,
-            reliable,
-        });
-    }
-    Ok(out)
+    Ok(dets
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let calibrated_score = (cal.calibrate_cls_prob(d.score) * h_factor).clamp(0.0, 1.0);
+            let reliable = cal.conformal_score_quantile.is_none_or(|q| (1.0 - calibrated_score) <= q);
+            let (dfl_entropy, box_std_px) = dfl_stats.map_or((0.0, [0.0; 4]), |s| s[i]);
+            CalibratedDetection {
+                det: Detection { score: calibrated_score, ..*d },
+                raw_score: d.score,
+                calibrated_score,
+                dfl_entropy,
+                box_std_px,
+                ensemble_agreement: ensemble_agreement.map(|a| a[i].clamp(0.0, 1.0)),
+                reliable,
+            }
+        })
+        .collect())
 }
 
 /// Decode and calibrate one rolled-out [`crate::OmniRolloutStep`] at 1-based `horizon`.

@@ -24,7 +24,7 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     .with_policy_prior_weight(0.2)
     .with_value_weight(1.0);
     let run_beam = |bs: usize| {
-        planner_eng(cm.clone_weights().unwrap(), bs, 1, true, 8104, csp.clone(), bcfg.clone())
+        planner_eng(clone_w(&cm), bs, 1, true, 8104, csp.clone(), bcfg.clone())
             .with_actor_critic(cac.clone_weights().unwrap())
             .unwrap()
             .plan_from_context_frames(&frames)
@@ -85,8 +85,8 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     let nac = new_ac(OmniActorCriticConfig::for_model(&dmcfg).with_hidden_dim(16).with_num_layers(1), 1106);
     with_named_params(&nac.actor, |n, p| match n {
         "mean_out.weight" | "log_std_out.weight" => p.copy_from(&Tensor::zeros(p.dims())).unwrap(),
-        "mean_out.bias" => p.copy_from(&Tensor::from_vec(vec![0.05f32], [1]).unwrap()).unwrap(),
-        "log_std_out.bias" => p.copy_from(&Tensor::from_vec(vec![-2.0f32], [1]).unwrap()).unwrap(),
+        "mean_out.bias" => p.copy_from(&t_f32(&[0.05], [1])).unwrap(),
+        "log_std_out.bias" => p.copy_from(&t_f32(&[-2.0], [1])).unwrap(),
         _ => {}
     });
     nac.eval();
@@ -98,7 +98,7 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
         )
         .with_policy_prior_weight(1.0)
         .with_value_weight(0.0);
-        let Action::Continuous(a) = OmniPlanner::new(dm.clone_weights().unwrap(), sample_1, s1.clone(), pcfg)
+        let Action::Continuous(a) = OmniPlanner::new(clone_w(&dm), sample_1, s1.clone(), pcfg)
             .unwrap()
             .with_actor_critic(nac.clone_weights().unwrap())
             .unwrap()
@@ -208,19 +208,17 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
         Tensor::zeros([1, 2, 4, 4]),
         Tensor::zeros([1, 2, 2, 2]),
     );
-    let vals = extract_rl_features_from_ctx_mode(&neg_ctx, None, OmniRlFeatureMode::GeoSpatial)
-        .unwrap()
-        .as_tensor()
-        .to_vec::<f32>()
-        .unwrap();
+    let vals = f32_vec(
+        extract_rl_features_from_ctx_mode(&neg_ctx, None, OmniRlFeatureMode::GeoSpatial).unwrap().as_tensor(),
+    );
     assert!(vals[16..28].iter().all(|&v| v == 0.0));
     if let Some(dev) = gpu() {
         let mut r = Rng::seed(9702);
         let c = synthetic_ctx(
-            Tensor::randn([2, 2, 4, 4], 0.0, 0.5, &mut r).to_device(dev).unwrap(),
-            Tensor::randn([2, 4, 4, 4], 0.0, 0.5, &mut r).sigmoid().unwrap().to_device(dev).unwrap(),
-            Tensor::randn([2, 2, 4, 4], 0.0, 0.5, &mut r).to_device(dev).unwrap(),
-            Tensor::randn([2, 2, 2, 2], 0.0, 0.5, &mut r).to_device(dev).unwrap(),
+            randn([2, 2, 4, 4], 0.5, &mut r).to_device(dev).unwrap(),
+            randn([2, 4, 4, 4], 0.5, &mut r).sigmoid().unwrap().to_device(dev).unwrap(),
+            randn([2, 2, 4, 4], 0.5, &mut r).to_device(dev).unwrap(),
+            randn([2, 2, 2, 2], 0.5, &mut r).to_device(dev).unwrap(),
         );
         let g1 = extract_rl_features_from_ctx_mode(&c, None, OmniRlFeatureMode::GeoSpatial).unwrap();
         if let Some(gctx) = folo_gpu::context_for(dev) {

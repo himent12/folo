@@ -169,13 +169,23 @@ impl AuxVisionState {
             self.augment,
             state.augment
         );
-        self.committed_epoch_cursor = state.epoch_cursor;
-        self.committed_batches_drawn = state.batches_drawn_in_epoch;
-        self.iter_epoch = state.epoch_cursor;
-        self.iter_batches_drawn = 0;
-        self.iter = None;
-        self.pending = None;
-        self.world_steps_since_aux = state.world_steps_since_aux;
+        (
+            self.committed_epoch_cursor,
+            self.committed_batches_drawn,
+            self.iter_epoch,
+            self.iter_batches_drawn,
+            self.iter,
+            self.pending,
+            self.world_steps_since_aux,
+        ) = (
+            state.epoch_cursor,
+            state.batches_drawn_in_epoch,
+            state.epoch_cursor,
+            0,
+            None,
+            None,
+            state.world_steps_since_aux,
+        );
 
         if state.batches_drawn_in_epoch > 0 {
             let mut iter = self.loader.epoch(state.epoch_cursor);
@@ -211,18 +221,14 @@ mod tests {
     use folo_test_support::TestDir;
 
     use super::{AuxVisionResumeState, AuxVisionState};
-    use crate::config::OmniModelConfig;
     use crate::test_util::tiny_disc_cfg;
     use crate::train::config::OmniTrainConfig;
 
-    fn make_aux_state(
-        dir: &TestDir,
-        images: usize,
-        batch_size: usize,
-        aux_every: usize,
-    ) -> (Arc<dyn folo_data::Dataset>, OmniModelConfig, OmniTrainConfig, AuxVisionState) {
+    #[test]
+    fn skipped_steps_retain_pending_batch_and_cadence_and_restore_matches_exact_cursor() {
+        let dir = TestDir::new("omni-aux-pending-commit");
         write_yolo(
-            &SyntheticConfig { images, imgsz: 32, seed: 5101, ..Default::default() },
+            &SyntheticConfig { images: 4, imgsz: 32, seed: 5101, ..Default::default() },
             dir.path(),
             ImageFormat::Png,
         )
@@ -233,70 +239,54 @@ mod tests {
         let tcfg = OmniTrainConfig {
             mode: OmniTrainMode::WorldSelfSupervised,
             epochs: 2,
-            batch_size,
-            aux_vision_every: aux_every,
+            batch_size: 2,
+            aux_vision_every: 2,
             seed: 5102,
             ..OmniTrainConfig::default()
         };
-        let state = AuxVisionState::new(ds.clone(), None, &mcfg, &tcfg, None).unwrap();
-        (ds, mcfg, tcfg, state)
-    }
-
-    fn want_state(
-        epoch_cursor: u32,
-        batches_drawn_in_epoch: usize,
-        world_steps_since_aux: usize,
-    ) -> AuxVisionResumeState {
-        AuxVisionResumeState {
+        let mut aux = AuxVisionState::new(ds.clone(), None, &mcfg, &tcfg, None).unwrap();
+        let want = |ep: u32, drawn: usize, since: usize| AuxVisionResumeState {
             used_aux_vision: true,
-            epoch_cursor,
-            batches_drawn_in_epoch,
-            world_steps_since_aux,
+            epoch_cursor: ep,
+            batches_drawn_in_epoch: drawn,
+            world_steps_since_aux: since,
             augment: None,
-        }
-    }
-
-    #[test]
-    fn skipped_steps_retain_pending_batch_and_cadence_and_restore_matches_exact_cursor() {
-        let dir = TestDir::new("omni-aux-pending-commit");
-        let (ds, mcfg, tcfg, mut aux) = make_aux_state(&dir, 4, 2, 2);
-        assert_eq!(aux.loader.config().epochs, 0);
-        assert!(!aux.is_due(2));
-        assert_eq!(aux.resume_state().world_steps_since_aux, 0);
+        };
+        assert_eq!(
+            (aux.loader.config().epochs, aux.is_due(2), aux.resume_state().world_steps_since_aux),
+            (0, false, 0)
+        );
 
         aux.commit_step(2, false);
-        assert_eq!(aux.resume_state().world_steps_since_aux, 1);
-        assert!(aux.is_due(2));
+        assert_eq!((aux.resume_state().world_steps_since_aux, aux.is_due(2)), (1, true));
 
-        let p0_first = aux.take_pending_batch().unwrap();
-        let b0_imgs = p0_first.batch.images.clone();
-        aux.put_back_pending(p0_first);
-        assert_eq!(aux.resume_state(), want_state(0, 0, 1));
-        assert!(aux.is_due(2));
+        let p0 = aux.take_pending_batch().unwrap();
+        let b0_imgs = p0.batch.images.clone();
+        aux.put_back_pending(p0);
+        assert_eq!((aux.resume_state(), aux.is_due(2)), (want(0, 0, 1), true));
 
         let p0_retry = aux.take_pending_batch().unwrap();
         assert_eq!(p0_retry.batch.images, b0_imgs);
         aux.put_back_pending(p0_retry);
         aux.commit_step(2, true);
-        assert_eq!(aux.resume_state(), want_state(0, 1, 0));
+        assert_eq!(aux.resume_state(), want(0, 1, 0));
 
         aux.commit_step(2, false);
         let p1 = aux.take_pending_batch().unwrap();
         assert_ne!(p1.batch.images, b0_imgs);
         aux.put_back_pending(p1);
         aux.commit_step(2, true);
-        assert_eq!(aux.resume_state(), want_state(0, 2, 0));
+        assert_eq!(aux.resume_state(), want(0, 2, 0));
 
         aux.commit_step(2, false);
-        let p2_skip = aux.take_pending_batch().unwrap();
-        let b2_imgs = p2_skip.batch.images.clone();
-        aux.put_back_pending(p2_skip);
+        let p2 = aux.take_pending_batch().unwrap();
+        let b2_imgs = p2.batch.images.clone();
+        aux.put_back_pending(p2);
         let saved = aux.resume_state();
-        assert_eq!(saved, want_state(0, 2, 1));
+        assert_eq!(saved, want(0, 2, 1));
 
         let mut restored = AuxVisionState::new(ds, None, &mcfg, &tcfg, None).unwrap();
         restored.restore(saved).unwrap();
-        assert!(restored.is_due(2));
-        assert_eq!(restored.take_pending_batch().unwrap().batch.images, b2_imgs);
+        assert!(restored.is_due(2) && restored.take_pending_batch().unwrap().batch.images == b2_imgs);
     }
 }

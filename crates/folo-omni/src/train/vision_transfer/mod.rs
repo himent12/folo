@@ -515,14 +515,50 @@ pub(super) fn shape_fallback_role(shape: [usize; 4]) -> ConvRole {
     }
 }
 
-fn classify_src_role(subsystem: Subsystem, prefix: &str, shape: [usize; 4]) -> ConvRole {
+fn classify_stage(subsystem: Subsystem, seg: &str, is_src: bool) -> PyramidStage {
+    match subsystem {
+        Subsystem::Backbone => match seg {
+            "stem_conv" | "stem_res" if !is_src => PyramidStage::S1,
+            "stem" if is_src => PyramidStage::S2,
+            "down1" | "stage1" if !is_src => PyramidStage::S2,
+            "down2" | "stage2" => PyramidStage::S4,
+            "down3" | "stage3" => PyramidStage::S8,
+            "down4" | "stage4" => PyramidStage::S16,
+            "down5" | "stage5" | "sppf" => PyramidStage::S32,
+            _ => PyramidStage::Unknown,
+        },
+        Subsystem::Neck => match seg {
+            "out2_proj" | "out2_res" if !is_src => PyramidStage::S4,
+            "p2_proj" => PyramidStage::S8,
+            "out3" if is_src => PyramidStage::S8,
+            "out3_proj" | "out3_res" if !is_src => PyramidStage::S8,
+            "down3" => PyramidStage::S16,
+            "td4" | "out4" if is_src => PyramidStage::S16,
+            "td4_proj" | "td4_res" | "out4_proj" | "out4_res" if !is_src => PyramidStage::S16,
+            "down4" => PyramidStage::S32,
+            "out5" if is_src => PyramidStage::S32,
+            "out5_proj" | "out5_res" if !is_src => PyramidStage::S32,
+            _ => PyramidStage::Unknown,
+        },
+        Subsystem::Head => PyramidStage::Unknown,
+    }
+}
+
+fn classify_role(subsystem: Subsystem, prefix: &str, shape: [usize; 4], is_src: bool) -> ConvRole {
     match (subsystem, prefix) {
-        (Subsystem::Backbone, "backbone.stem" | "backbone.stem.conv") => ConvRole::Stem,
-        (Subsystem::Backbone, "backbone.down2" | "backbone.down3" | "backbone.down4" | "backbone.down5") => {
+        (Subsystem::Backbone, "backbone.stem" | "backbone.stem.conv") if is_src => ConvRole::Stem,
+        (Subsystem::Backbone, "encoder.stem_conv") if !is_src => ConvRole::Stem,
+        (Subsystem::Backbone, p)
+            if p.strip_prefix(if is_src { "backbone." } else { "encoder." }).is_some_and(|s| {
+                matches!(s, "down1" | "down2" | "down3" | "down4" | "down5") && (!is_src || s != "down1")
+            }) =>
+        {
             ConvRole::Down
         }
-        (Subsystem::Backbone, "backbone.sppf.cv1") => ConvRole::SppfCv1,
-        (Subsystem::Backbone, "backbone.sppf.cv2") => ConvRole::SppfCv2,
+        (Subsystem::Backbone, "backbone.sppf.cv1") if is_src => ConvRole::SppfCv1,
+        (Subsystem::Backbone, "encoder.sppf.cv1") if !is_src => ConvRole::SppfCv1,
+        (Subsystem::Backbone, "backbone.sppf.cv2") if is_src => ConvRole::SppfCv2,
+        (Subsystem::Backbone, "encoder.sppf.cv2") if !is_src => ConvRole::SppfCv2,
         (Subsystem::Neck, "neck.p2_proj") => ConvRole::P2Proj,
         (Subsystem::Neck, "neck.down3" | "neck.down4") => ConvRole::Down,
         _ => shape_fallback_role(shape),
@@ -531,49 +567,6 @@ fn classify_src_role(subsystem: Subsystem, prefix: &str, shape: [usize; 4]) -> C
 
 fn first_seg<'a>(prefix: &'a str, head: &str) -> &'a str {
     prefix.strip_prefix(head).unwrap_or(prefix).split('.').next().unwrap_or("")
-}
-
-fn classify_src_stage(subsystem: Subsystem, prefix: &str) -> PyramidStage {
-    match subsystem {
-        Subsystem::Backbone => match first_seg(prefix, "backbone.") {
-            // FOLO v1/v2 stems are stride-2 (`H/2`), never stride-1.
-            "stem" => PyramidStage::S2,
-            "down2" | "stage2" => PyramidStage::S4,
-            "down3" | "stage3" => PyramidStage::S8,
-            "down4" | "stage4" => PyramidStage::S16,
-            "down5" | "stage5" | "sppf" => PyramidStage::S32,
-            _ => PyramidStage::Unknown,
-        },
-        Subsystem::Neck => match first_seg(prefix, "neck.") {
-            "p2_proj" | "out3" => PyramidStage::S8,
-            "td4" | "down3" | "out4" => PyramidStage::S16,
-            "down4" | "out5" => PyramidStage::S32,
-            _ => PyramidStage::Unknown,
-        },
-        Subsystem::Head => PyramidStage::Unknown,
-    }
-}
-
-fn classify_dst_stage(subsystem: Subsystem, block_prefix: &str) -> PyramidStage {
-    match subsystem {
-        Subsystem::Backbone => match first_seg(block_prefix, "encoder.") {
-            "stem_conv" | "stem_res" => PyramidStage::S1,
-            "down1" | "stage1" => PyramidStage::S2,
-            "down2" | "stage2" => PyramidStage::S4,
-            "down3" | "stage3" => PyramidStage::S8,
-            "down4" | "stage4" => PyramidStage::S16,
-            "down5" | "stage5" | "sppf" => PyramidStage::S32,
-            _ => PyramidStage::Unknown,
-        },
-        Subsystem::Neck => match first_seg(block_prefix, "neck.") {
-            "out2_proj" | "out2_res" => PyramidStage::S4,
-            "p2_proj" | "out3_proj" | "out3_res" => PyramidStage::S8,
-            "td4_proj" | "td4_res" | "down3" | "out4_proj" | "out4_res" => PyramidStage::S16,
-            "down4" | "out5_proj" | "out5_res" => PyramidStage::S32,
-            _ => PyramidStage::Unknown,
-        },
-        Subsystem::Head => PyramidStage::Unknown,
-    }
 }
 
 fn src_stage_order(subsystem: Subsystem, prefix: &str) -> u8 {
@@ -628,12 +621,13 @@ fn discover_source_convs(
             None
         };
         if let Some((module_prefix, shape, kind)) = parsed {
+            let head = if subsystem == Subsystem::Backbone { "backbone." } else { "neck." };
             convs.push(SrcConvMeta {
                 subsystem,
-                stage: classify_src_stage(subsystem, module_prefix),
+                stage: classify_stage(subsystem, first_seg(module_prefix, head), true),
                 module_prefix: module_prefix.to_string(),
                 shape,
-                role: classify_src_role(subsystem, module_prefix, shape),
+                role: classify_role(subsystem, module_prefix, shape, true),
                 kind,
             });
         }
@@ -647,21 +641,6 @@ fn discover_source_convs(
         ))
     });
     Ok(convs)
-}
-
-fn classify_dst_role(subsystem: Subsystem, block_prefix: &str, shape: [usize; 4]) -> ConvRole {
-    match (subsystem, block_prefix) {
-        (Subsystem::Backbone, "encoder.stem_conv") => ConvRole::Stem,
-        (
-            Subsystem::Backbone,
-            "encoder.down1" | "encoder.down2" | "encoder.down3" | "encoder.down4" | "encoder.down5",
-        ) => ConvRole::Down,
-        (Subsystem::Backbone, "encoder.sppf.cv1") => ConvRole::SppfCv1,
-        (Subsystem::Backbone, "encoder.sppf.cv2") => ConvRole::SppfCv2,
-        (Subsystem::Neck, "neck.p2_proj") => ConvRole::P2Proj,
-        (Subsystem::Neck, "neck.down3" | "neck.down4") => ConvRole::Down,
-        _ => shape_fallback_role(shape),
-    }
 }
 
 fn discover_dst_convs(
@@ -689,8 +668,9 @@ fn discover_dst_convs(
         }
         let shape = [dims[0], dims[1], dims[2], dims[3]];
         let block_prefix = conv_prefix.strip_suffix(".conv").unwrap_or(conv_prefix).to_string();
-        let stage = classify_dst_stage(subsystem, &block_prefix);
-        let role = classify_dst_role(subsystem, &block_prefix, shape);
+        let head = if subsystem == Subsystem::Backbone { "encoder." } else { "neck." };
+        let stage = classify_stage(subsystem, first_seg(&block_prefix, head), false);
+        let role = classify_role(subsystem, &block_prefix, shape, false);
         dst_convs.push(build_dst_conv(nt, conv_prefix, subsystem, stage, block_prefix, role, tensor_by_name));
     }
     Ok(dst_convs)

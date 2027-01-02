@@ -14,17 +14,15 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
     perturb_zero_inits(&model, 702);
 
     let mut rng = Rng::seed(703);
-    let x1_a = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let (x1_a, ctx, act, mem) = step_inputs(4, 2, 8, &mut rng);
+    let mem = mem.unwrap();
     let x1_b = x1_a.mul_scalar(-2.0).unwrap().add_scalar(0.6).unwrap().clamp(-1.0, 1.0).unwrap();
-    let ctx = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let act = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 5, 6, 7], [4, 2]).unwrap();
-    let mem = Tensor::randn([4, 8, 4, 4], 0.0, 0.3, &mut rng);
-    let boxes = vec![
-        vec![mk_box(0, 0.4, 0.4, 0.25, 0.25)],
-        vec![mk_box(1, 0.6, 0.5, 0.25, 0.25)],
-        vec![mk_box(2, 0.3, 0.7, 0.20, 0.20)],
-        vec![mk_box(3, 0.7, 0.3, 0.22, 0.22)],
-    ];
+    let boxes = tiny_boxes(&[
+        (0, 0.4, 0.4, 0.25, 0.25),
+        (1, 0.6, 0.5, 0.25, 0.25),
+        (2, 0.3, 0.7, 0.20, 0.20),
+        (3, 0.7, 0.3, 0.22, 0.22),
+    ]);
     let step = |obj: &OmniObjective, x1: &Tensor, seed: u64| {
         joint_step_opt(obj, &model, None, x1, &ctx, &act, Some(&boxes), Some(&mem), seed).unwrap()
     };
@@ -85,11 +83,7 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
         for (ta, tb, ts) in [(&pa.f3, &pb.f3, &ps.f3), (&pa.f4, &pb.f4, &ps.f4), (&pa.f5, &pb.f5, &ps.f5)] {
             assert!(!ta.requires_grad() && !tb.requires_grad());
             assert_bits_eq(ta, tb, "causal temporal prior leaked x1");
-            assert_ne!(
-                ta.to_vec::<f32>().unwrap(),
-                ts.to_vec::<f32>().unwrap(),
-                "context_corrupt=1 must perturb prior"
-            );
+            assert_ne!(f32_vec(ta), f32_vec(ts), "context_corrupt=1 must perturb prior");
         }
         if let Some(prev) = clean_f3_t0.as_ref() {
             assert_bits_eq(prev, &ps.f3, "t_zero=1.0 must emit identical z0=0 prior as t_zero=0.0");
@@ -101,19 +95,16 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
 #[test]
 fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     let mut rng = Rng::seed(713);
-    let x1 = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
-    let boxes = vec![vec![mk_box(0, 0.4, 0.4, 0.25, 0.25)], vec![mk_box(2, 0.6, 0.55, 0.25, 0.25)]];
+    let (x1, ctx, act, _) = step_inputs(2, 2, 0, &mut rng);
+    let boxes = tiny_boxes(&[(0, 0.4, 0.4, 0.25, 0.25), (2, 0.6, 0.55, 0.25, 0.25)]);
 
     // 1. Self-perceptual isolation: flows into dynamics, zero grad on student.encoder & ema teacher;
     //    turning perceptual 0 -> 0.5 leaves student.encoder det grads bit-identical; handles None/self/latent/unfrozen/grad_checkpoint.
     let mcfg = tiny_arena_model_cfg(2, 0).with_object_prior(false).with_reward_done(false);
     let student = new_model(mcfg.clone(), 711);
     perturb_zero_inits(&student, 712);
-    let mk_ema = |s: &folo_omni::FoloOmniModel| {
-        ModelEma::with_power(s.clone_weights().unwrap(), s, EmaPowerConfig::new(0.0)).unwrap()
-    };
+    let mk_ema =
+        |s: &folo_omni::FoloOmniModel| ModelEma::with_power(clone_w(s), s, EmaPowerConfig::new(0.0)).unwrap();
     let ema = mk_ema(&student);
 
     let mk_p = |det_w: f32, perc_w: f32| {
@@ -167,7 +158,7 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
             0.0
         );
     }
-    let raw_teacher = student.clone_weights().unwrap();
+    let raw_teacher = clone_w(&student);
     assert!(
         joint_step_opt(&perc_only, &student, Some(&raw_teacher), &x1, &ctx, &act, None, None, 721).is_err()
     );
@@ -179,9 +170,9 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
         &perc_only,
         &lat_m,
         Some(&lat_t),
-        &Tensor::randn([1, 4, 32, 32], 0.0, 0.5, &mut rng),
-        &Tensor::randn([1, 8, 32, 32], 0.0, 0.5, &mut rng),
-        &Tensor::from_vec(vec![0u32, 1], [1, 2]).unwrap(),
+        &randn([1, 4, 32, 32], 0.5, &mut rng),
+        &randn([1, 8, 32, 32], 0.5, &mut rng),
+        &t_u32(&[0, 1], [1, 2]),
         None,
         None,
         719,
@@ -201,16 +192,15 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
 
     // 2. scale_grad & prior_grad_scale exact forward bit-identity and backward scaling.
     let shape = [2, 2, 2, 2];
-    let (x, w) = (Tensor::randn(shape, 0.0, 0.7, &mut rng), Tensor::randn(shape, 0.0, 0.7, &mut rng));
+    let (x, w) = (randn(shape, 0.7, &mut rng), randn(shape, 0.7, &mut rng));
     let eval_f = |t: &Tensor| t.mul(&w).unwrap().square().unwrap().sum_all().unwrap();
-    let xv = x.to_vec::<f32>().unwrap();
+    let xv = f32_vec(&x);
     let num_g: Vec<f32> = {
         let _ng = no_grad();
         (0..xv.len())
             .map(|i| {
                 let (mut xp, mut xm) = (xv.clone(), xv.clone());
-                xp[i] += 5e-3;
-                xm[i] -= 5e-3;
+                (xp[i], xm[i]) = (xp[i] + 5e-3, xm[i] - 5e-3);
                 (eval_f(&Tensor::from_vec(xp, shape).unwrap()).item::<f32>().unwrap()
                     - eval_f(&Tensor::from_vec(xm, shape).unwrap()).item::<f32>().unwrap())
                     / 1e-2
@@ -225,7 +215,7 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
         if alpha == 0.0 {
             assert!(!sc.requires_grad() && !loss.requires_grad());
         } else {
-            let ag = loss.backward().unwrap().get(&leaf).unwrap().to_vec::<f32>().unwrap();
+            let ag = f32_vec(loss.backward().unwrap().get(&leaf).unwrap());
             for (&a, &n) in ag.iter().zip(&num_g) {
                 let exp = alpha * n;
                 assert!((a - exp).abs() <= 1e-4 + 1e-3 * exp.abs());
@@ -251,8 +241,7 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     assert_bits_eq(g1.get(&dw).unwrap(), g0.get(&dw).unwrap(), "dyn alpha=0.0");
     for name in ["encoder.stem_conv.conv.weight", "neck.out3_proj.conv.weight"] {
         let p = find_param(&op_model, name);
-        let (v1, v25) =
-            (g1.get(&p).unwrap().to_vec::<f32>().unwrap(), g25.get(&p).unwrap().to_vec::<f32>().unwrap());
+        let (v1, v25) = (f32_vec(g1.get(&p).unwrap()), f32_vec(g25.get(&p).unwrap()));
         assert!(v1.iter().any(|v| v.abs() > 1e-6));
         for (&a, &b) in v1.iter().zip(&v25) {
             assert!((b - 0.25 * a).abs() <= 1e-5 + 1e-4 * a.abs());

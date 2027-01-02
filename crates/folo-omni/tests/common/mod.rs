@@ -183,6 +183,35 @@ pub fn t_u32<S: Into<folo_core::Shape>>(vals: &[u32], shape: S) -> Tensor {
     Tensor::from_slice(vals, shape).unwrap()
 }
 
+/// Sample a zero-mean normal tensor with standard deviation `std`.
+#[track_caller]
+pub fn randn<S: Into<folo_core::Shape>>(shape: S, std: f32, rng: &mut folo_core::rng::Rng) -> Tensor {
+    Tensor::randn(shape, 0.0, std, rng)
+}
+
+/// Sample a zero-mean normal tensor clamped to `[-1.0, 1.0]`.
+#[track_caller]
+pub fn randn_clamped<S: Into<folo_core::Shape>>(shape: S, std: f32, rng: &mut folo_core::rng::Rng) -> Tensor {
+    Tensor::randn(shape, 0.0, std, rng).clamp(-1.0, 1.0).unwrap()
+}
+
+/// Read a tensor's host `f32` elements.
+#[track_caller]
+pub fn f32_vec(t: &Tensor) -> Vec<f32> {
+    t.to_vec::<f32>().unwrap()
+}
+
+/// Read a tensor's host `u32` elements.
+#[track_caller]
+pub fn u32_vec(t: &Tensor) -> Vec<u32> {
+    t.to_vec::<u32>().unwrap()
+}
+
+/// Construct a discrete [`folo_data::world::Action`].
+pub fn act_d(id: u32) -> folo_data::world::Action {
+    folo_data::world::Action::Discrete(id)
+}
+
 #[track_caller]
 pub fn close(a: &Tensor, b: &Tensor, tol: f32, label: &str) {
     assert_close(a, b, tol, tol, label);

@@ -23,7 +23,7 @@ fn perturb_all_frontier_inits(model: &FoloOmniModel, rng: &mut Rng) {
     perturb_zero_inits(model, rng);
     with_named_params(model, |name, p| {
         if name.starts_with("bridge_step_mod.") && name.contains(".proj.") {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.08, rng)).unwrap();
+            p.copy_from(&randn(p.dims(), 0.08, rng)).unwrap();
         }
     });
 }
@@ -44,16 +44,12 @@ fn rand_vel_inputs(
     rng: &mut Rng,
 ) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor) {
     (
-        if x_std == 0.0 {
-            Tensor::zeros([1, 3, 32, 32])
-        } else {
-            Tensor::randn([1, 3, 32, 32], 0.0, x_std, rng)
-        },
-        Tensor::randn([1, 6, 32, 32], 0.0, ctx_std, rng),
+        if x_std == 0.0 { Tensor::zeros([1, 3, 32, 32]) } else { randn([1, 3, 32, 32], x_std, rng) },
+        randn([1, 6, 32, 32], ctx_std, rng),
         t_f32(&[t_val], [1]),
         Tensor::zeros([1]),
         t_u32(act_vals, [1, 2]),
-        Tensor::randn([1, mem_ch, 4, 4], 0.0, 0.2, rng),
+        randn([1, mem_ch, 4, 4], 0.2, rng),
     )
 }
 
@@ -64,10 +60,12 @@ fn fused_wgsl_parity_single_twolane_diff_attn_and_forward_plans_gpu() {
     let _ng = no_grad();
 
     let mut rng = Rng::seed(8101);
-    let ctx_cpu = Tensor::randn([1, 6, 32, 32], 0.0, 0.35, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let z0_cpu = Tensor::randn([1, 3, 32, 32], 0.0, 0.65, &mut rng);
-    let mem_cpu = Tensor::randn([1, 8, 4, 4], 0.0, 0.25, &mut rng);
-    let act_cpu = t_u32(&[0, 2], [1, 2]);
+    let (ctx_cpu, z0_cpu, mem_cpu, act_cpu) = (
+        randn_clamped([1, 6, 32, 32], 0.35, &mut rng),
+        randn([1, 3, 32, 32], 0.65, &mut rng),
+        randn([1, 8, 4, 4], 0.25, &mut rng),
+        t_u32(&[0, 2], [1, 2]),
+    );
 
     for diff_attn in [false, true] {
         let cfg = tiny_disc_cfg([32, 32], 3, 2, 4)
@@ -235,7 +233,7 @@ fn bridge_step_mod_serde_folo_io_identity_grads_optim_and_gpu_parity() {
     mod_params.iter().for_each(|(n, p)| assert_grad_nonzero(&grads, p, 0.0, n));
 
     let sm = m_mod.bridge_step_mod.as_ref().unwrap();
-    let n3_in = Tensor::randn([1, 48, 4, 4], 0.0, 0.4, &mut rng);
+    let n3_in = randn([1, 48, 4, 4], 0.4, &mut rng);
     grad_check_with(
         |vs| sm.n3.modulate_4d(&vs[0], 1).map_err(|e| map_err("gc", e)),
         std::slice::from_ref(&n3_in),
@@ -361,9 +359,7 @@ fn review_regressions_plan_toggle_qk_norm_none_and_grad_checkpoint() {
     };
     let rope = folo_nn::RoPE2d::new(8, 8, 8).unwrap();
     assert!(
-        mk_blk(&mut rng, false)
-            .forward_windowed(&Tensor::randn([1, 32, 2, 2], 0.0, 0.5, &mut rng), &rope, 4, 4)
-            .is_err()
+        mk_blk(&mut rng, false).forward_windowed(&randn([1, 32, 2, 2], 0.5, &mut rng), &rope, 4, 4).is_err()
     );
 
     let Some(dev) = gpu() else { return };
@@ -372,7 +368,7 @@ fn review_regressions_plan_toggle_qk_norm_none_and_grad_checkpoint() {
     let _ng = no_grad();
 
     let no_qk_cpu = mk_blk(&mut rng, true);
-    let x_blk = Tensor::randn([1, 32, 4, 4], 0.0, 1.5, &mut rng);
+    let x_blk = randn([1, 32, 4, 4], 1.5, &mut rng);
     let y_blk_cpu = no_qk_cpu.forward(&x_blk, &rope).unwrap();
     let mut no_qk_gpu = mk_blk(&mut rng, true);
     for ((_, dst), (_, src)) in no_qk_gpu.named_parameters().iter().zip(no_qk_cpu.named_parameters().iter()) {
@@ -381,10 +377,9 @@ fn review_regressions_plan_toggle_qk_norm_none_and_grad_checkpoint() {
     no_qk_gpu.to_device(dev).unwrap();
     let mut rope_gpu = folo_nn::RoPE2d::new(8, 8, 8).unwrap();
     rope_gpu.to_device(dev).unwrap();
-    assert_close(
+    close(
         &no_qk_gpu.forward(&x_blk.to_device(dev).unwrap(), &rope_gpu).unwrap(),
         &y_blk_cpu,
-        2e-4,
         2e-4,
         "qk_norm=None",
     );

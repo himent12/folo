@@ -196,6 +196,16 @@ pub fn resume_vis_cfg(
     OmniTrainer::resume_vision_with_config(ckpt, cfg, tr, va, dir_opt(dir)).unwrap()
 }
 
+/// Resume a world-mode `OmniTrainer` from `ckpt` using its saved config.
+pub fn resume_world(
+    ckpt: impl AsRef<Path>,
+    tr: WorldDs,
+    va: Option<WorldDs>,
+    dir: Option<&TestDir>,
+) -> OmniTrainer {
+    OmniTrainer::resume(ckpt, tr, va, dir_opt(dir)).unwrap()
+}
+
 pub fn resume_world_cfg(
     ckpt: impl AsRef<Path>,
     cfg: OmniTrainConfig,

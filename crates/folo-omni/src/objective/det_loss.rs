@@ -31,86 +31,6 @@ pub(super) struct HeadDetLoss {
     pub(super) known_finite: bool,
 }
 
-/// Whether problem dimensions `(b, a, nc, g, k, reg_max)` satisfy every dispatch, 32-bit indexing,
-/// and per-buffer GPU storage binding limit of `folo_gpu::kernels::detect` (`DetectDesc::validate`,
-/// `topk_spec`, `bce_forward`, and per-allocation `meta` / `box_raw` / `cls_raw` / `terms` storage
-/// buffer sizes) for a GPU context with `(max_workgroups_per_dim, max_workgroup_storage,
-/// max_storage_buffer_binding_size)`.
-#[allow(clippy::too_many_arguments)]
-fn fused_detect_dims_supported(
-    b: usize,
-    a: usize,
-    nc: usize,
-    g: usize,
-    k: usize,
-    reg_max: usize,
-    has_stal: bool,
-    caps: (u32, u32, u64),
-) -> bool {
-    const BCE_CHUNK: usize = 1024;
-    const MIN_STATS_BYTES: u64 = 48;
-    let (max_workgroups_per_dim, max_workgroup_storage, max_storage_buffer_binding_size) = caps;
-    if b == 0 || a == 0 || nc == 0 {
-        return false;
-    }
-    if !(1..=folo_gpu::detect::MAX_TOPK).contains(&k)
-        || !(2..=folo_gpu::detect::MAX_REG_MAX).contains(&reg_max)
-    {
-        return false;
-    }
-    let per_thread = k
-        .checked_add(1)
-        .and_then(|v| v.checked_mul(12))
-        .and_then(|v| v.checked_add(if has_stal { 8 } else { 0 }));
-    if per_thread.is_none_or(|v| v > max_workgroup_storage as usize) {
-        return false;
-    }
-    if has_stal && g > 0 && (max_workgroup_storage as usize) < folo_gpu::detect::STAL_RESCUE_WORKGROUP_STORAGE
-    {
-        return false;
-    }
-    let max_dim = (max_workgroups_per_dim as usize).min(65_535);
-    let Some(b_nc) = b.checked_mul(nc) else {
-        return false;
-    };
-    let bce_chunks = a.div_ceil(BCE_CHUNK);
-    if b > max_dim || g > max_dim || b_nc > max_dim || bce_chunks > max_dim {
-        return false;
-    }
-    let Some(bg) = b.checked_mul(g) else {
-        return false;
-    };
-    let Some(meta) = a
-        .checked_mul(3)
-        .and_then(|v| bg.checked_mul(5).and_then(|u| v.checked_add(u)))
-        .and_then(|v| v.checked_add(b))
-    else {
-        return false;
-    };
-    let Some(box_words) =
-        b.checked_mul(4).and_then(|v| v.checked_mul(reg_max)).and_then(|v| v.checked_mul(a))
-    else {
-        return false;
-    };
-    let Some(cls_words) = b_nc.checked_mul(a) else {
-        return false;
-    };
-    let Some(term_words) = bg.checked_mul(k).and_then(|v| v.checked_mul(5)) else {
-        return false;
-    };
-    // Every buffer allocated by `folo_gpu::detect::{assign_impl, detection_loss_with_assignment,
-    // Saved::backward}` is bounded above by one of these 4 word counts (`meta`, `box_words` >=
-    // `pd`/`own`/`dense`, `cls_words` >= `part`, `term_words` >= `picks`/`slots`) or 48 B (`stats`).
-    let max_words = meta.max(box_words).max(cls_words).max(term_words);
-    if max_words >= (u32::MAX as usize) / 4 {
-        return false;
-    }
-    let Some(max_bytes) = u64::try_from(max_words).ok().and_then(|w| w.checked_mul(4)) else {
-        return false;
-    };
-    max_bytes.max(MIN_STATS_BYTES) <= max_storage_buffer_binding_size
-}
-
 fn primary_loss_cfg(head: &HeadOutputV2, loss_cfg: &LossConfig) -> (LossConfig, LossConfig) {
     let eff = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
     let primary = if head.mode == HeadMode::O2o && head.o2o.is_none() { eff.o2o_branch(true) } else { eff };
@@ -124,6 +44,68 @@ fn nan_det_loss(dev: Device) -> Result<HeadDetLoss> {
 fn scale_det_loss(total: Tensor, b: usize) -> Result<HeadDetLoss> {
     let tensor = if b > 1 { total.mul_scalar(1.0 / (b as f32))? } else { total };
     Ok(HeadDetLoss { tensor, known_finite: true })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fused_detect_dims_supported(
+    b: usize,
+    a: usize,
+    nc: usize,
+    g: usize,
+    k: usize,
+    reg_max: usize,
+    has_stal: bool,
+    (max_wg_dim, max_wg_storage, max_binding): (u32, u32, u64),
+) -> bool {
+    const BCE_CHUNK: usize = 1024;
+    const MIN_STATS_BYTES: u64 = 48;
+    if b == 0
+        || a == 0
+        || nc == 0
+        || !(1..=folo_gpu::detect::MAX_TOPK).contains(&k)
+        || !(2..=folo_gpu::detect::MAX_REG_MAX).contains(&reg_max)
+    {
+        return false;
+    }
+    let per_thread = k
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(12))
+        .and_then(|v| v.checked_add(if has_stal { 8 } else { 0 }));
+    if per_thread.is_none_or(|v| v > max_wg_storage as usize)
+        || (has_stal && g > 0 && (max_wg_storage as usize) < folo_gpu::detect::STAL_RESCUE_WORKGROUP_STORAGE)
+    {
+        return false;
+    }
+    let max_dim = (max_wg_dim as usize).min(65_535);
+    let (Some(b_nc), Some(bg)) = (b.checked_mul(nc), b.checked_mul(g)) else {
+        return false;
+    };
+    if b > max_dim || g > max_dim || b_nc > max_dim || a.div_ceil(BCE_CHUNK) > max_dim {
+        return false;
+    }
+    let Some(meta) = a
+        .checked_mul(3)
+        .and_then(|v| bg.checked_mul(5).and_then(|u| v.checked_add(u)))
+        .and_then(|v| v.checked_add(b))
+    else {
+        return false;
+    };
+    let (Some(box_words), Some(cls_words), Some(term_words)) = (
+        b.checked_mul(4).and_then(|v| v.checked_mul(reg_max)).and_then(|v| v.checked_mul(a)),
+        b_nc.checked_mul(a),
+        bg.checked_mul(k).and_then(|v| v.checked_mul(5)),
+    ) else {
+        return false;
+    };
+    // Every buffer allocated by `folo_gpu::detect::{assign_impl, detection_loss_with_assignment,
+    // Saved::backward}` is bounded above by one of these 4 word counts (`meta`, `box_words` >=
+    // `pd`/`own`/`dense`, `cls_words` >= `part`, `term_words` >= `picks`/`slots`) or 48 B (`stats`).
+    let max_words = meta.max(box_words).max(cls_words).max(term_words);
+    max_words < (u32::MAX as usize) / 4
+        && u64::try_from(max_words)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .is_some_and(|bytes| bytes.max(MIN_STATS_BYTES) <= max_binding)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,7 +124,7 @@ fn branch_gpu_supported(
     if box_raw.device() != gpu_dev || cls_raw.device() != gpu_dev || !device_loss_supported(box_raw, cfg) {
         return false;
     }
-    let (Ok((ob, och, oa)), Ok((ob2, onc, oa2))) = (box_raw.dims3(), cls_raw.dims3()) else {
+    let (Ok((ob, och, oa)), Ok((ob2, nc, oa2))) = (box_raw.dims3(), cls_raw.dims3()) else {
         return false;
     };
     ob == b
@@ -150,7 +132,7 @@ fn branch_gpu_supported(
         && oa == a
         && oa2 == a
         && och == exp_ch
-        && fused_detect_dims_supported(ob, oa, onc, g, cfg.tal.topk, reg_max, cfg.tal.stal_min_px > 0.0, caps)
+        && fused_detect_dims_supported(b, a, nc, g, cfg.tal.topk, reg_max, cfg.tal.stal_min_px > 0.0, caps)
 }
 
 fn head_gpu_fused_supported(
@@ -175,34 +157,11 @@ fn head_gpu_fused_supported(
             return false;
         }
     }
-    if !branch_gpu_supported(
-        &head.box_raw,
-        &head.cls_raw,
-        b,
-        a,
-        exp_ch,
-        g,
-        &primary_cfg,
-        head.reg_max,
-        gpu_dev,
-        caps,
-    ) {
-        return false;
-    }
-    head.o2o.as_ref().is_none_or(|(o2o_box, o2o_cls)| {
-        branch_gpu_supported(
-            o2o_box,
-            o2o_cls,
-            b,
-            a,
-            exp_ch,
-            g,
-            &eff_cfg.o2o_branch(true),
-            head.reg_max,
-            gpu_dev,
-            caps,
-        )
-    })
+    let ok = |br: &Tensor, cr: &Tensor, cfg: &LossConfig| {
+        branch_gpu_supported(br, cr, b, a, exp_ch, g, cfg, head.reg_max, gpu_dev, caps)
+    };
+    ok(&head.box_raw, &head.cls_raw, &primary_cfg)
+        && head.o2o.as_ref().is_none_or(|(ob, oc)| ok(ob, oc, &eff_cfg.o2o_branch(true)))
 }
 
 /// Expand ground-truth boxes symmetrically by `dfl_margin` pixels (intentionally unclipped at
@@ -346,11 +305,9 @@ pub(super) fn compute_heads_detection_losses_batched(
                     },
                 )?;
 
-                let iou_raw_f32 = if want_iou {
-                    Some(match_dtype(head.iou_raw.as_ref().expect("checked"), DType::F32)?)
-                } else {
-                    None
-                };
+                let iou_raw_f32 = want_iou
+                    .then(|| match_dtype(head.iou_raw.as_ref().expect("checked"), DType::F32))
+                    .transpose()?;
 
                 pending.push(PendingGpuHead {
                     slot,
@@ -393,11 +350,11 @@ pub(super) fn compute_heads_detection_losses_batched(
                 } else {
                     None
                 };
-                let o2o_stats = if p.o2o_loss.is_some() {
-                    Some(dls.next().expect("o2o stats").to_vec::<f32>()?)
-                } else {
-                    None
-                };
+                let o2o_stats = p
+                    .o2o_loss
+                    .is_some()
+                    .then(|| dls.next().expect("o2o stats").to_vec::<f32>())
+                    .transpose()?;
 
                 let stats_ok = |st: &[f32]| st[6] == 0.0 && st[..4].iter().all(|v| v.is_finite());
                 if !stats_ok(&o2m_stats) {

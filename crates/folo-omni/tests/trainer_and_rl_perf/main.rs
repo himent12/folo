@@ -28,11 +28,11 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
     let to_dev = |t: &Tensor| t.to_device(dev).unwrap();
 
     // 1. index_select forward + backward on F16 with duplicate U32/I64 indices along dims 0..3.
-    let x_cpu = Tensor::randn([5, 3, 7], 0.0, 0.75, &mut rng);
+    let x_cpu = randn([5, 3, 7], 0.75, &mut rng);
     let cases: &[(usize, &[i64], Tensor)] = &[
-        (0, &[2, 0, 2, 4, 2, 1], Tensor::randn([6, 3, 7], 0.0, 0.5, &mut rng)),
-        (1, &[2, 2, 0, 1, 2], Tensor::randn([5, 5, 7], 0.0, 0.5, &mut rng)),
-        (2, &[6, 0, 6, 3, 3, 1, 6, 2, 0], Tensor::randn([5, 3, 9], 0.0, 0.5, &mut rng)),
+        (0, &[2, 0, 2, 4, 2, 1], randn([6, 3, 7], 0.5, &mut rng)),
+        (1, &[2, 2, 0, 1, 2], randn([5, 5, 7], 0.5, &mut rng)),
+        (2, &[6, 0, 6, 3, 3, 1, 6, 2, 0], randn([5, 3, 9], 0.5, &mut rng)),
     ];
     for (dim, idx_i64, w_cpu) in cases {
         let idx_u32: Vec<u32> = idx_i64.iter().map(|&v| v as u32).collect();
@@ -57,9 +57,9 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
     }
 
     // 2. Finite-diff directional derivative check on F16 GPU index_select with duplicates.
-    let (x_fd, dir) = (Tensor::randn([4, 3], 0.0, 0.5, &mut rng), Tensor::randn([4, 3], 0.0, 0.5, &mut rng));
+    let (x_fd, dir) = (randn([4, 3], 0.5, &mut rng), randn([4, 3], 0.5, &mut rng));
     let idx_fd = to_dev(&t_u32(&[3, 1, 3, 0, 1], [5]));
-    let w_fd = to_dev(&Tensor::randn([5, 3], 0.0, 0.5, &mut rng));
+    let w_fd = to_dev(&randn([5, 3], 0.5, &mut rng));
     let x_leaf = to_gpu_f16(&x_fd);
     let g_fd = wsum_grad(&x_leaf.index_select(0, &idx_fd).unwrap(), Some(&w_fd), &x_leaf);
     let analytic: f32 = to_cpu_f32(&g_fd).iter().zip(to_cpu_f32(&dir)).map(|(a, b)| a * b).sum();
@@ -83,7 +83,7 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
 
     // 3. Offset/strided index_select_backward + duplicate gather_backward in F16.
     let off_idx = to_dev(&t_u32(&[99, 2, 0, 2, 1, 77], [6])).narrow(0, 1, 4).unwrap();
-    let (x_st, w_t) = (Tensor::randn([3, 5], 0.0, 0.5, &mut rng), Tensor::randn([5, 4], 0.0, 0.5, &mut rng));
+    let (x_st, w_t) = (randn([3, 5], 0.5, &mut rng), randn([5, 4], 0.5, &mut rng));
     let (x_st_g, x_st_r) = (to_gpu_f16(&x_st), q_cpu(&x_st));
     let g_st_g =
         wsum_grad(&x_st_g.index_select(0, &off_idx).unwrap().t().unwrap(), Some(&to_dev(&w_t)), &x_st_g);
@@ -96,9 +96,9 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
     close(&g_st_g, &g_st_r, 5e-3, "f16 strided index_select bwd");
 
     let (gx_cpu, g_idx, gw_cpu) = (
-        Tensor::randn([3, 4], 0.0, 0.6, &mut rng),
+        randn([3, 4], 0.6, &mut rng),
         t_u32(&[0, 2, 2, 1, 1, 1, 3, 0, 3], [3, 3]),
-        Tensor::randn([3, 3], 0.0, 0.5, &mut rng),
+        randn([3, 3], 0.5, &mut rng),
     );
     let (gx_r, gx_g) = (q_cpu(&gx_cpu), to_gpu_f16(&gx_cpu));
     let gg_r = wsum_grad(&gx_r.gather(1, &g_idx).unwrap(), Some(&gw_cpu), &gx_r);
@@ -209,11 +209,9 @@ fn check_shortcut_dedup(dev: Device) {
     let (ema_clone, ema_distinct) = (mk_ema(4420), mk_ema(4421));
     let obj_dedup = OmniObjective::new(set_fields!(zero_aux_obj_cfg(); t_zero_prob = 0.0, shortcut_consistency_weight = 0.5, shortcut_batch_fraction = 0.5, flow_straightness_weight = 0.25, straightness_batch_fraction = 0.5)).unwrap();
     let mut drng = Rng::seed(4422);
-    let x1_c =
-        Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap().to_device(dev).unwrap();
-    let ctx_c =
-        Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap().to_device(dev).unwrap();
-    let act_c = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 5, 6, 7], [4, 2]).unwrap().to_device(dev).unwrap();
+    let (x1_c, ctx_c, act_c, _) = step_inputs(4, 2, 0, &mut drng);
+    let (x1_c, ctx_c, act_c) =
+        (x1_c.to_device(dev).unwrap(), ctx_c.to_device(dev).unwrap(), act_c.to_device(dev).unwrap());
     let step = |teacher: Option<&FoloOmniModel>| {
         let ol =
             joint_step_opt(&obj_dedup, &student, teacher, &x1_c, &ctx_c, &act_c, None, None, 4423).unwrap();

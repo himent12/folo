@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, check_pos_f32, check_prob_f32, check_unit_open_hi_f32, ensure_omni};
+use crate::error::{Result, check_fields, check_prob_f32, ensure_omni};
 
 fn check_alive_prob(a: f32, h: usize, b: usize, caller: &str) -> Result<()> {
     ensure_omni!(
@@ -172,10 +172,7 @@ impl ReturnNormalizer {
     /// Validate all normalizer parameters and state.
     pub fn validate(&self) -> Result<()> {
         const C: &str = "ReturnNormalizer";
-        check_unit_open_hi_f32(C, "decay", self.decay)?;
-        check_pos_f32(C, "floor", self.floor)?;
-        check_prob_f32(C, "low_quantile", self.low_quantile)?;
-        check_prob_f32(C, "high_quantile", self.high_quantile)?;
+        check_fields!(self, C, unit_open_hi: [decay], pos: [floor], prob: [low_quantile, high_quantile]);
         ensure_omni!(
             self.low_quantile < self.high_quantile,
             "{C}: quantiles [{}, {}] require low < high",

@@ -137,28 +137,32 @@ fn save_omni_checkpoint_with_extra(
             cm.extra.insert(k.into(), v);
         }
     };
-    put("folo.amp", parts.scaler.map(GradScaler::to_json));
-    put("folo.omni.best_from_val", Some(parts.best_from_val.to_string()));
-    put("folo.omni.objective_rev", Some(OMNI_OBJECTIVE_REV.to_string()));
-    put("folo.omni.best_step", extra.best_step.map(|v| v.to_string()));
-    put("folo.omni.best_hash", extra.best_hash.map(str::to_string));
-    put("folo.omni.vae_fingerprint", extra.vae_fingerprint.map(|v| v.to_string()));
-    put("folo.omni.vae_latent_scale", extra.vae_latent_scale.map(|v| v.to_string()));
-    put("folo.omni.teacher_fingerprint", extra.teacher_fingerprint.map(|v| v.to_string()));
-    fn put_json<T: serde::Serialize>(
-        extra_map: &mut std::collections::BTreeMap<String, String>,
-        k: &str,
-        v: &T,
-    ) -> Result<()> {
-        let s = serde_json::to_string(v).map_err(|e| OmniError::Invalid(format!("serialising {k}: {e}")))?;
-        extra_map.insert(k.into(), s);
-        Ok(())
+    for (k, v) in [
+        ("folo.amp", parts.scaler.map(GradScaler::to_json)),
+        ("folo.omni.best_from_val", Some(parts.best_from_val.to_string())),
+        ("folo.omni.objective_rev", Some(OMNI_OBJECTIVE_REV.to_string())),
+        ("folo.omni.best_step", extra.best_step.map(|v| v.to_string())),
+        ("folo.omni.best_hash", extra.best_hash.map(str::to_string)),
+        ("folo.omni.vae_fingerprint", extra.vae_fingerprint.map(|v| v.to_string())),
+        ("folo.omni.vae_latent_scale", extra.vae_latent_scale.map(|v| v.to_string())),
+        ("folo.omni.teacher_fingerprint", extra.teacher_fingerprint.map(|v| v.to_string())),
+    ] {
+        put(k, v);
     }
+    let ser = |k: &str, r: serde_json::Result<String>| -> Result<String> {
+        r.map_err(|e| OmniError::Invalid(format!("serialising {k}: {e}")))
+    };
     if let Some(ref aux_state) = extra.aux_vision_state {
-        put_json(&mut cm.extra, "folo.omni.aux_vision_state", aux_state)?;
+        put(
+            "folo.omni.aux_vision_state",
+            Some(ser("folo.omni.aux_vision_state", serde_json::to_string(aux_state))?),
+        );
     }
     if let Some(ref tb_state) = extra.task_balance_state {
-        put_json(&mut cm.extra, "folo.omni.task_balance_state", tb_state)?;
+        put(
+            "folo.omni.task_balance_state",
+            Some(ser("folo.omni.task_balance_state", serde_json::to_string(tb_state))?),
+        );
     }
     let nn_parts = CheckpointParts {
         model: parts.model,
@@ -524,10 +528,7 @@ impl OmniTrainer {
         ckpt_path: impl AsRef<Path>,
         train_space: Option<&ActionSpace>,
     ) -> Result<()> {
-        let ema_ref: Option<&mut dyn EmaState> = match self.ema.as_mut() {
-            Some(e) => Some(e),
-            None => None,
-        };
+        let ema_ref = self.ema.as_mut().map(|e| e as &mut dyn EmaState);
         let resumed = resume_omni_checkpoint(&ckpt_path, &self.model, self.optimizer.as_mut(), ema_ref)?;
 
         let saved_cfg: OmniTrainConfig = serde_json::from_value(resumed.resumed.train_config.clone())
@@ -673,10 +674,7 @@ impl OmniTrainer {
     pub fn save_checkpoint(&self, path: impl AsRef<Path>, epoch: u64) -> Result<()> {
         let train_json = serde_json::to_value(&self.cfg)
             .map_err(|e| OmniError::Invalid(format!("serialising OmniTrainConfig: {e}")))?;
-        let ema_ref: Option<&dyn EmaState> = match self.ema.as_ref() {
-            Some(e) => Some(e),
-            None => None,
-        };
+        let ema_ref = self.ema.as_ref().map(|e| e as &dyn EmaState);
         let metrics = (self.best_val_psnr.is_some()
             || self.best_val_det_loss.is_some()
             || self.best_val_map50.is_some())
@@ -700,10 +698,9 @@ impl OmniTrainer {
             None => (None, None),
         };
         let teacher_fingerprint = if self.cfg.vision_teacher.enabled {
-            if let Some(ref vt) = self.vision_teacher {
-                Some(vt.fingerprint()?)
-            } else {
-                self.pending_teacher_fingerprint
+            match self.vision_teacher.as_ref() {
+                Some(vt) => Some(vt.fingerprint()?),
+                None => self.pending_teacher_fingerprint,
             }
         } else {
             None

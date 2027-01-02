@@ -24,7 +24,7 @@ fn mk_fc<M: OmniModel>(
     seed: Option<u64>,
 ) -> MultiFutureForecaster<M> {
     let mut fc = MultiFutureForecaster::new(m, cfg).unwrap();
-    fc.reset_broadcast(frames, &[Action::Discrete(0)], seed).unwrap();
+    fc.reset_broadcast(frames, &[act_d(0)], seed).unwrap();
     fc
 }
 
@@ -45,17 +45,11 @@ fn multi_future_config_validation_rejects_deterministic_collapse() {
         MultiFutureConfig::new(2).with_cluster_distance_threshold(f64::NAN),
         MultiFutureConfig::new(2).with_iou_alpha(1.5),
     ] {
-        assert!(
-            bad.validate().is_err()
-                && MultiFutureForecaster::new(model.clone_weights().unwrap(), bad).is_err()
-        );
+        assert!(bad.validate().is_err() && MultiFutureForecaster::new(clone_w(&model), bad).is_err());
     }
 
     let ok_opt_in = MultiFutureConfig::new(4).with_sample(sample_euler(1, false)).with_allow_one_step(true);
-    assert!(
-        ok_opt_in.validate().is_ok()
-            && MultiFutureForecaster::new(model.clone_weights().unwrap(), ok_opt_in).is_ok()
-    );
+    assert!(ok_opt_in.validate().is_ok() && MultiFutureForecaster::new(clone_w(&model), ok_opt_in).is_ok());
     assert!(MultiFutureConfig::new(1).with_sample(sample_euler(1, false)).validate().is_ok());
 }
 
@@ -70,10 +64,10 @@ fn decoded_forecast_frames_include_feedback_while_spread_uses_raw_endpoints() {
             .with_decode_frames(true)
             .with_decode_source(source)
             .with_seed(42);
-        let mut fc = mk_fc(model.clone_weights().unwrap(), cfg.clone(), &frames, Some(42));
-        let plain = fc.forecast(&[Action::Discrete(1)]).unwrap();
+        let mut fc = mk_fc(clone_w(&model), cfg.clone(), &frames, Some(42));
+        let plain = fc.forecast(&[act_d(1)]).unwrap();
         fc.set_config(cfg.with_sample(sample.with_color_feedback(true))).unwrap();
-        let corrected = fc.forecast(&[Action::Discrete(1)]).unwrap();
+        let corrected = fc.forecast(&[act_d(1)]).unwrap();
         assert_eq!(plain.consensus[0].latent_spread, corrected.consensus[0].latent_spread);
         for (a, b) in plain.branches.iter().zip(&corrected.branches) {
             let (raw, shown) =
@@ -98,7 +92,7 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
         )
         .unwrap();
         assert_eq!(z.dims(), &[k, 3, side, side]);
-        let (stride, vals) = (3 * side * side, to_cpu_f32(&z));
+        let (stride, vals) = (3 * side * side, f32_vec(&z));
         for pair in 0..pairs {
             let (a, b) = vals[2 * pair * stride..(2 * pair + 2) * stride].split_at(stride);
             assert!(a.iter().zip(b).all(|(&va, &vb)| va.to_bits() == (-vb).to_bits()));
@@ -108,7 +102,7 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
     let model = make_tiny_model(disc_act(4), 2, 8, false, 2027);
     let (frames, actions) = (test_images(32, 32, &[1, 2]), disc_acts(&[0, 1, 2]));
     for src in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
-        let mut fc = mk_fc(model.clone_weights().unwrap(), mf_cfg(4, src, 42), &frames, Some(42));
+        let mut fc = mk_fc(clone_w(&model), mf_cfg(4, src, 42), &frames, Some(42));
         let (fc1, fc2) = (fc.forecast(&actions).unwrap(), fc.forecast(&actions).unwrap());
         assert_eq!((fc1.num_futures, fc1.horizon, fc1.branches.len(), fc1.consensus.len()), (4, 3, 4, 3));
         assert!(fc1.consensus.iter().all(|c| c.latent_spread > 0.0 && c.latent_spread.is_finite()));
@@ -126,7 +120,7 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
         let _lock = gpu_plan_lock();
         let m_gpu = clone_eval_on(&model, dev, DType::F32);
         let cfg = mf_cfg(4, FutureDecodeSource::ResolvedFrame, 99);
-        let mut fc_p = mk_fc(m_gpu.clone_weights().unwrap(), cfg.clone(), &frames, Some(99));
+        let mut fc_p = mk_fc(clone_w(&m_gpu), cfg.clone(), &frames, Some(99));
         let out_a = fc_p.forecast(&actions).unwrap();
         let r0 = fc_p.plan_replays();
         assert!(r0 >= 1, "refusal={:?}", fc_p.engine().plan_refusal());
@@ -135,7 +129,7 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
 
         let mut fc_e = MultiFutureForecaster::new(m_gpu, cfg).unwrap();
         fc_e.set_plans_enabled(false);
-        fc_e.reset_broadcast(&frames, &[Action::Discrete(0)], Some(99)).unwrap();
+        fc_e.reset_broadcast(&frames, &[act_d(0)], Some(99)).unwrap();
         let out_b = fc_e.forecast(&actions).unwrap();
         assert_eq!(fc_e.plan_replays(), 0);
         assert!(
@@ -207,16 +201,14 @@ fn synthetic_bimodal_50_50_clustering_and_consensus() {
 #[test]
 fn temporal_detect_anticipate_multimodal_preserves_live_state() {
     let model = make_tiny_model(disc_act(4), 2, 8, false, 3031);
-    let (mut temporal, mut twin) = (
-        td_eng(model.clone_weights().unwrap(), &NmsConfig::default(), 0.5),
-        td_eng(model.clone_weights().unwrap(), &NmsConfig::default(), 0.5),
-    );
+    let nms = NmsConfig::default();
+    let (mut temporal, mut twin) = (td_default(clone_w(&model), &nms), td_default(clone_w(&model), &nms));
     let frames = test_images(32, 32, &[5, 9, 13]);
     let [f0, f1, f2] = [&frames[0], &frames[1], &frames[2]];
 
     for eng in [&mut temporal, &mut twin] {
         eng.reset(f0, 77).unwrap();
-        eng.detect_next(f1, Some(&Action::Discrete(1))).unwrap();
+        eng.detect_next(f1, Some(&act_d(1))).unwrap();
     }
 
     let (before_ctx, before_mem, before_step, before_counter) = (
@@ -240,10 +232,8 @@ fn temporal_detect_anticipate_multimodal_preserves_live_state() {
         (before_step, before_counter)
     );
 
-    let (oa, ob) = (
-        temporal.detect_next(f2, Some(&Action::Discrete(3))).unwrap(),
-        twin.detect_next(f2, Some(&Action::Discrete(3))).unwrap(),
-    );
+    let (oa, ob) =
+        (temporal.detect_next(f2, Some(&act_d(3))).unwrap(), twin.detect_next(f2, Some(&act_d(3))).unwrap());
     assert_eq!(
         (oa.frame_index, oa.used_prior, oa.detections.len(), oa.reward.map(f32::to_bits)),
         (ob.frame_index, ob.used_prior, ob.detections.len(), ob.reward.map(f32::to_bits))
@@ -279,10 +269,12 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
     let model = make_tiny_arena_model(4041, 2);
     let obj = OmniObjective::new(mm.clone()).unwrap();
     let mut rng = Rng::seed(4042);
-    let x1 = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng);
-    let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
-    let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
-    let boxes = vec![vec![mk_box(0, 0.5, 0.5, 0.2, 0.2)], vec![mk_box(1, 0.3, 0.6, 0.2, 0.2)]];
+    let (x1, ctx, act) = (
+        randn([2, 3, 32, 32], 0.5, &mut rng),
+        randn([2, 6, 32, 32], 0.5, &mut rng),
+        t_u32(&[0, 1, 2, 3], [2, 2]),
+    );
+    let boxes = tiny_boxes(&[(0, 0.5, 0.5, 0.2, 0.2), (1, 0.3, 0.6, 0.2, 0.2)]);
     let (loss, _) = obj
         .compute_joint_step(
             &model,
@@ -348,7 +340,7 @@ fn review_regressions_seed_precedence_clustering_order_unequal_horizons_and_late
     fc.set_config(cfg_a.with_seed(909)).unwrap();
     let out_b = fc.forecast(&actions).unwrap();
     assert_ne!(out_a.consensus[0].latent_spread.to_bits(), out_b.consensus[0].latent_spread.to_bits());
-    fc.reset_broadcast(&frames, &[Action::Discrete(0)], None).unwrap();
+    fc.reset_broadcast(&frames, &[act_d(0)], None).unwrap();
     assert_eq!(
         out_b.consensus[0].latent_spread.to_bits(),
         fc.forecast(&actions).unwrap().consensus[0].latent_spread.to_bits()
@@ -388,7 +380,7 @@ fn review_regressions_seed_precedence_clustering_order_unequal_horizons_and_late
     {
         let lcfg = mf_cfg(2, src, 77).with_decode_frames(decode_frames);
         let mut lfc = mk_fc(make_tiny_latent_model(5060), lcfg, &latent_frames, None);
-        let out = lfc.forecast(&[Action::Discrete(1)]).unwrap();
+        let out = lfc.forecast(&[act_d(1)]).unwrap();
         assert_eq!(
             (out.resolution, out.branches.len(), out.branches[0].steps[0].frame.is_some()),
             ([128, 128], 2, decode_frames)

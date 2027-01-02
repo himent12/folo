@@ -15,17 +15,17 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
     let mcfg = tiny_arena_model_cfg(2, 8).with_predictive_fusion(true).with_reward_done(true);
     let model = new_model(mcfg, 501);
     let mut rng = Rng::seed(502);
-    let x_ref = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).requires_grad_();
+    let x_ref = randn([2, 3, 32, 32], 0.5, &mut rng).requires_grad_();
     let x_fast = x_ref.detach().requires_grad_();
     let full_n3 = model.neck.forward(&model.encoder.forward(&x_ref).unwrap()).unwrap().n3;
     let fast_n3 = model.neck.forward_p3_only(&model.encoder.forward(&x_fast).unwrap()).unwrap();
     common::assert_bits_eq(&full_n3, &fast_n3, "forward_p3_only");
-    let w = Tensor::randn(full_n3.dims(), 0.0, 1.0, &mut rng);
+    let w = randn(full_n3.dims(), 1.0, &mut rng);
     let g_ref = full_n3.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
     let g_fast = fast_n3.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
     common::assert_bits_eq(g_ref.get(&x_ref).unwrap(), g_fast.get(&x_fast).unwrap(), "forward_p3_only grad");
 
-    let ctx_in = Tensor::randn([3, 6, 32, 32], 0.0, 0.5, &mut rng);
+    let ctx_in = randn([3, 6, 32, 32], 0.5, &mut rng);
     let fast_ctx = model.extract_perception_context(&ctx_in).unwrap();
     let pair = Tensor::cat(&[ctx_in.narrow(1, 0, 3).unwrap(), ctx_in.narrow(1, 3, 3).unwrap()], 0).unwrap();
     let np = model.neck.forward(&model.encoder.forward(&pair).unwrap()).unwrap();
@@ -59,10 +59,7 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
                 }
             })
             .collect();
-        let got = build_object_weight_map(&boxes, h, w, feather, obj_w, Device::Cpu)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
+        let got = f32_vec(&build_object_weight_map(&boxes, h, w, feather, obj_w, Device::Cpu).unwrap());
         let mut exp = Vec::with_capacity(b * h * w);
         let mut sum = 0.0f64;
         for sb in &boxes {
@@ -86,18 +83,15 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
 
     // 3. Clean-row target_neck reuse & subset decoder across logit_mean {-4, 0, 4} x corrupt_prob {0, 0.5, 1}.
     perturb_zero_inits(&model, 522);
-    let x1 = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let ctx = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let act = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 5, 6, 7], [4, 2]).unwrap();
-    let rew = Tensor::from_slice(&[0.2f32, -0.5, 1.0, 0.0], [4]).unwrap();
+    let (x1, ctx, act, mem) = step_inputs(4, 2, 8, &mut rng);
+    let rew = t_f32(&[0.2, -0.5, 1.0, 0.0], [4]);
     let done = Tensor::from_vec(vec![0u8, 0, 1, 0], [4]).unwrap();
-    let mem = Tensor::randn([4, 8, 4, 4], 0.0, 0.3, &mut rng);
-    let boxes = vec![
-        vec![mk_box(0, 0.4, 0.4, 0.25, 0.25)],
-        vec![mk_box(1, 0.6, 0.5, 0.25, 0.25)],
-        vec![mk_box(2, 0.3, 0.7, 0.20, 0.20)],
-        vec![mk_box(3, 0.7, 0.3, 0.22, 0.22)],
-    ];
+    let boxes = tiny_boxes(&[
+        (0, 0.4, 0.4, 0.25, 0.25),
+        (1, 0.6, 0.5, 0.25, 0.25),
+        (2, 0.3, 0.7, 0.20, 0.20),
+        (3, 0.7, 0.3, 0.22, 0.22),
+    ]);
     for &lm in &[-4.0f32, 0.0, 4.0] {
         let step = |cp: f32, tw: f32| {
             let cfg = set_fields!(OmniObjectiveConfig::default();
@@ -117,7 +111,7 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
                     Some(&done),
                     Some(&boxes),
                     Some(&boxes),
-                    Some(&mem),
+                    mem.as_ref(),
                     &mut Rng::seed(524),
                 )
                 .unwrap()
@@ -182,8 +176,7 @@ fn check_zero_clone_validation(ctx_len: usize, sample: SampleConfig) {
     .unwrap();
     let got = run_epoch(&mut tr, 0).val_psnr_1step.unwrap();
     assert!(tr.model().is_training());
-    let ev = tr.ema_model().unwrap().clone_weights().unwrap();
-    ev.eval();
+    let ev = clone_eval_on(tr.ema_model().unwrap(), Device::Cpu, DType::F32);
     let mut eng = RolloutEngine::new(ev, cfg.sample, cfg.seed ^ 0xE7A1).unwrap();
     let wcfg = set_fields!(WorldEvalConfig::default();
         sample = cfg.sample, horizon = 3, max_episodes = 3, counterfactual_pairs = 0,
@@ -238,9 +231,7 @@ fn check_self_forcing_resume(bptt_steps: usize, sf_steps: usize) {
     let tb1_sf = tb1.self_forcing_replacements();
     assert!(tb1_sf > 0);
     drop(tb1);
-    let mut tb2 =
-        OmniTrainer::resume(rb.path().join("weights/last.folo"), bds, None, Some(rb.path().to_path_buf()))
-            .unwrap();
+    let mut tb2 = resume_world(rb.join("weights/last.folo"), bds, None, Some(&rb));
     let sb2 = tb2.run(None, None).unwrap();
     assert!(
         tb2.self_forcing_replacements() > 0
@@ -260,20 +251,15 @@ fn gpu_fused_det_loss_parity_and_deferred_grad_accum_smoke() {
     let model_cpu =
         new_model(tiny_arena_model_cfg(2, 8).with_iou_head(true).with_predictive_fusion(true), 551);
     perturb_zero_inits(&model_cpu, 552);
-    let mut model_gpu = model_cpu.clone_weights().unwrap();
+    let mut model_gpu = clone_w(&model_cpu);
     model_gpu.to_device(gpu_dev).unwrap();
 
     let mut rng = Rng::seed(553);
-    let x1 = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let cx = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let act = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 5, 6, 7], [4, 2]).unwrap();
-    let mem = Tensor::randn([4, 8, 4, 4], 0.0, 0.3, &mut rng);
-    let boxes = vec![
-        vec![mk_box(0, 0.4, 0.4, 0.25, 0.25)],
-        vec![mk_box(1, 0.6, 0.5, 0.25, 0.25)],
-        vec![mk_box(2, 0.5, 0.6, 0.20, 0.20)],
-        vec![],
-    ];
+    let (x1, cx, act, mem) = step_inputs(4, 2, 8, &mut rng);
+    let mem = mem.unwrap();
+    let mut boxes =
+        tiny_boxes(&[(0, 0.4, 0.4, 0.25, 0.25), (1, 0.6, 0.5, 0.25, 0.25), (2, 0.5, 0.6, 0.20, 0.20)]);
+    boxes.push(Vec::new());
     let obj = OmniObjective::new(set_fields!(clean_obj_cfg();
         t_zero_prob = 0.0, logit_mean = 0.0, logit_std = 1.0, temporal_corrupt_prob = 0.5,
     ))
@@ -340,26 +326,18 @@ fn rare_class_oversample_loader_windows_and_worker_determinism() {
         out
     });
     for bad in [0usize, 17, usize::MAX] {
-        let bad_cfg = SequenceLoaderConfig {
-            size: [32, 32],
-            load_boxes: true,
-            rare_class_oversample: bad,
-            ..SequenceLoaderConfig::default()
-        };
+        let bad_cfg = set_fields!(SequenceLoaderConfig::default(); size = [32, 32], load_boxes = true, rare_class_oversample = bad);
         assert!(SequenceLoader::new(ds.clone(), bad_cfg).is_err());
     }
-    let base_cfg = SequenceLoaderConfig {
-        terminal_oversample: 1,
-        rare_class_oversample: 1,
-        ..seq_loader_cfg(4, true, 77)
-    };
+    let base_cfg =
+        set_fields!(seq_loader_cfg(4, true, 77); terminal_oversample = 1, rare_class_oversample = 1);
     let loader_wins = |d: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig| {
         SequenceLoader::new(d, cfg).unwrap().windows_per_epoch()
     };
     let mk_l = |ros: usize, workers: usize| {
         SequenceLoader::new(
             ds.clone(),
-            SequenceLoaderConfig { rare_class_oversample: ros, workers, ..base_cfg.clone() },
+            set_fields!(base_cfg.clone(); rare_class_oversample = ros, workers = workers),
         )
         .unwrap()
     };
@@ -399,13 +377,7 @@ fn rare_class_oversample_loader_windows_and_worker_determinism() {
     assert_eq!(
         loader_wins(
             str_ds,
-            SequenceLoaderConfig {
-                context_len: 1,
-                rollout_len: 2,
-                frame_stride: 2,
-                rare_class_oversample: 4,
-                ..base_cfg.clone()
-            }
+            set_fields!(base_cfg.clone(); context_len = 1, rollout_len = 2, frame_stride = 2, rare_class_oversample = 4),
         ),
         1
     );
@@ -416,10 +388,7 @@ fn rare_class_oversample_loader_windows_and_worker_determinism() {
         if e == 0 && f == 4 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
     });
     assert_eq!(
-        loader_wins(
-            tr_ds,
-            SequenceLoaderConfig { terminal_oversample: 3, rare_class_oversample: 5, ..base_cfg }
-        ),
+        loader_wins(tr_ds, set_fields!(base_cfg; terminal_oversample = 3, rare_class_oversample = 5)),
         12
     );
 }
@@ -454,11 +423,11 @@ fn rare_class_oversample_batch_count_and_bit_exact_resume() {
     let mut tr4b1 = new_world_tr(mcfg, 7, tds.clone(), None, rare_class_config(4, 2), Some(&rb)).unwrap();
     assert!(run_until_epoch(&mut tr4b1, 1).stopped);
     drop(tr4b1);
-    let ckpt = rb.path().join("weights/last.folo");
+    let ckpt = rb.join("weights/last.folo");
     assert!(
         OmniTrainer::resume_with_config(&ckpt, rare_class_config(1, 2), tds.clone(), None, None).is_err()
     );
-    let mut tr4b2 = OmniTrainer::resume(&ckpt, tds, None, Some(rb.path().to_path_buf())).unwrap();
+    let mut tr4b2 = resume_world(&ckpt, tds, None, Some(&rb));
     let sum_b2 = tr4b2.run(None, None).unwrap();
     assert_eq!(sum_b2.final_train_loss.total.to_bits(), sum_a.final_train_loss.total.to_bits());
     assert_eq!(tensor_bits_map(tr4a.model()), tensor_bits_map(tr4b2.model()));
@@ -518,20 +487,8 @@ fn unboxed_self_supervision_ignores_rare_class_oversampling() {
     let uds = make_arena_world_ds(&udir, 2, 5, false, 99);
     let sm = tiny_arena_model_cfg(2, 0).with_reward_done(false);
     let mk_ss = |ros: usize| {
-        new_world_tr(
-            sm.clone(),
-            8,
-            uds.clone(),
-            None,
-            OmniTrainConfig {
-                mode: OmniTrainMode::WorldSelfSupervised,
-                rare_class_oversample: ros,
-                ..joint_cfg(1, 4, 8)
-            },
-            None,
-        )
-        .unwrap()
-        .batches_per_epoch()
+        let cfg = set_fields!(joint_cfg(1, 4, 8); mode = OmniTrainMode::WorldSelfSupervised, rare_class_oversample = ros);
+        new_world_tr(sm.clone(), 8, uds.clone(), None, cfg, None).unwrap().batches_per_epoch()
     };
     assert_eq!(mk_ss(1), mk_ss(4));
 }

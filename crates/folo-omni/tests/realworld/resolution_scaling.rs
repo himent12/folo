@@ -44,7 +44,7 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
     );
 
     let mut rng = Rng::seed(902);
-    let img_t = Tensor::randn([1, 3, 96, 128], 0.0, 0.5, &mut rng);
+    let img_t = randn([1, 3, 96, 128], 0.5, &mut rng);
     let (head, neck, _) = model.forward_vision(&img_t).unwrap();
     let spec = OmniScale::TinyTest.spec();
     assert_eq!(
@@ -53,10 +53,7 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
     );
     assert_eq!(head.box_raw.dims()[2], 12 * 16 + 6 * 8 + 3 * 4);
 
-    let (x_t, ctx) = (
-        Tensor::randn([1, 3, 96, 128], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 6, 96, 128], 0.0, 0.5, &mut rng),
-    );
+    let (x_t, ctx) = (randn([1, 3, 96, 128], 0.5, &mut rng), randn([1, 6, 96, 128], 0.5, &mut rng));
     let out = vel_step(
         &model,
         &x_t,
@@ -89,7 +86,7 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
     let gc_model =
         new_model(tiny_cfg(64, 32, 2, 1).with_spd_stem(true).with_attn_window(4).with_max_grid_hw(4), 903);
     let opts = GradCheck { eps: 1e-3, atol: 3e-3, rtol: 3e-2, max_checks: 16, seed: 903 };
-    let gx = Tensor::randn([1, 3, 32, 64], 0.0, 0.3, &mut rng);
+    let gx = randn([1, 3, 32, 64], 0.3, &mut rng);
     grad_check_with(
         |vs| {
             gc_model
@@ -105,10 +102,7 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
     )
     .unwrap();
 
-    let (x_t_gc, ctx_gc) = (
-        Tensor::randn([1, 3, 32, 64], 0.0, 0.3, &mut rng),
-        Tensor::randn([1, 3, 32, 64], 0.0, 0.3, &mut rng),
-    );
+    let (x_t_gc, ctx_gc) = (randn([1, 3, 32, 64], 0.3, &mut rng), randn([1, 3, 32, 64], 0.3, &mut rng));
     let (t_gc, tau_gc, act_gc) = (t_f32(&[0.35], [1]), Tensor::zeros([1]), t_u32(&[1], [1]));
     grad_check_with(
         |vs| {
@@ -169,10 +163,8 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
     assert_eq!(latent_model.omni().detect_head.strides, [8, 16, 32]);
 
     let mut rng = Rng::seed(913);
-    let pctx = latent_model
-        .omni()
-        .extract_perception_context(&Tensor::randn([1, 6, 96, 128], 0.0, 0.5, &mut rng))
-        .unwrap();
+    let pctx =
+        latent_model.omni().extract_perception_context(&randn([1, 6, 96, 128], 0.5, &mut rng)).unwrap();
     let (sp_delta, cd_delta) = latent_model.omni().object_prior.as_ref().unwrap().forward(&pctx).unwrap();
     let spec = OmniScale::TinyTest.spec();
     assert!(
@@ -181,10 +173,7 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
             && to_cpu_f32(&cd_delta).iter().all(|&v| v == 0.0)
     );
 
-    let (z_t, z_ctx) = (
-        Tensor::randn([1, 4, 24, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 8, 24, 32], 0.0, 0.5, &mut rng),
-    );
+    let (z_t, z_ctx) = (randn([1, 4, 24, 32], 0.5, &mut rng), randn([1, 8, 24, 32], 0.5, &mut rng));
     let (t, tau, act) = (t_f32(&[0.3], [1]), t_f32(&[0.1], [1]), t_u32(&[0, 1], [1, 2]));
     let vel_out = vel_step(latent_model.omni(), &z_t, &z_ctx, &t, &tau, &act, None, Some(&pctx), true);
     let x1_hat = z_t.add(&vel_out.velocity.mul_scalar(0.7).unwrap()).unwrap();
@@ -195,7 +184,7 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         (&[1, spec.neck[0], 12, 16][..], &[1, spec.neck[1], 6, 8][..], &[1, spec.neck[2], 3, 4][..])
     );
 
-    let rgb = Tensor::randn([1, 3, 96, 128], 0.0, 0.5, &mut rng);
+    let rgb = randn([1, 3, 96, 128], 0.5, &mut rng);
     let (vh, vneck, _) = latent_model.forward_vision(&rgb).unwrap();
     assert_eq!(
         (vneck.n3.dims(), vh.box_raw.dims()[2]),
@@ -233,10 +222,9 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
     assert_eq!(reflex.step(&latent_model, None, &img).unwrap().frame_index, 0);
 
     let scfg = sample_euler(1, true);
-    let clone_latent =
-        || LatentOmniModel::new(latent_model.omni().clone_weights().unwrap(), make_vae()).unwrap();
+    let clone_latent = || LatentOmniModel::new(clone_w(latent_model.omni()), make_vae()).unwrap();
     let mut r_eng = rollout_reset(clone_latent(), &[img.clone(), img2.clone()], 1, true, 42);
-    let r_step = r_eng.step(&Action::Discrete(1)).unwrap();
+    let r_step = r_eng.step(&act_d(1)).unwrap();
     assert!(r_step.frame.dims() == [1, 3, 96, 128] && r_step.future_pyramid.is_some());
 
     let mut b_eng = batched_eng(clone_latent(), 2, 1, true, 42);
@@ -246,7 +234,7 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
 
     let mut tde = td_eng(latent_model, &nms, 0.25);
     assert_eq!(tde.reset(&img, 42).unwrap().frame_index, 0);
-    let out1 = tde.detect_next(&img2, Some(&Action::Discrete(1))).unwrap();
+    let out1 = tde.detect_next(&img2, Some(&act_d(1))).unwrap();
     assert!(out1.frame_index == 1 && out1.used_prior);
     assert_eq!(tde.anticipate(&disc_acts(&[0, 1])).unwrap().len(), 2);
 
@@ -336,40 +324,35 @@ fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
         "reflex stretch 720p",
     );
 
-    assert!(td_eng(model.clone_weights().unwrap(), &nms, 0.25).reset(&img_1080, 77).is_err());
+    assert!(td_eng(clone_w(&model), &nms, 0.25).reset(&img_1080, 77).is_err());
 
-    let mut tde_raw = td_eng(model.clone_weights().unwrap(), &nms, 0.25);
+    let mut tde_raw = td_eng(clone_w(&model), &nms, 0.25);
     let (raw_t0, raw_t1, raw_ant) = (
         tde_raw.reset(&lb_img_1080, 77).unwrap(),
-        tde_raw.detect_next(&lb_img_720, Some(&Action::Discrete(1))).unwrap(),
-        tde_raw.anticipate(&[Action::Discrete(2)]).unwrap(),
+        tde_raw.detect_next(&lb_img_720, Some(&act_d(1))).unwrap(),
+        tde_raw.anticipate(&[act_d(2)]).unwrap(),
     );
     let mut tde_lb = td_eng(model, &nms, 0.25).with_resize_policy(OmniResizePolicy::Letterbox);
     let lb_t0 = tde_lb.reset(&img_1080, 77).unwrap();
-    let lb_t1 = tde_lb.detect_next(&img_720, Some(&Action::Discrete(1))).unwrap();
+    let lb_t1 = tde_lb.detect_next(&img_720, Some(&act_d(1))).unwrap();
     for (g, r, lb, tag) in [
         (&lb_t0.detections, &raw_t0.detections, &lb_1080, "tde reset dets"),
         (&lb_t0.anticipated_detections, &raw_t0.anticipated_detections, &lb_1080, "tde reset ant"),
         (&lb_t1.detections, &raw_t1.detections, &lb_720, "tde next dets"),
         (&lb_t1.anticipated_detections, &raw_t1.anticipated_detections, &lb_720, "tde next ant"),
-        (
-            &tde_lb.anticipate(&[Action::Discrete(2)]).unwrap()[0].detections,
-            &raw_ant[0].detections,
-            &lb_720,
-            "tde ant",
-        ),
+        (&tde_lb.anticipate(&[act_d(2)]).unwrap()[0].detections, &raw_ant[0].detections, &lb_720, "tde ant"),
     ] {
         assert_dets_match_unmapped(g, r, lb, tag);
     }
 
     let native_img = make_test_image(128, 96, 9);
     let (raw_t2, lb_t2) = (
-        tde_raw.detect_next(&native_img, Some(&Action::Discrete(0))).unwrap(),
-        tde_lb.detect_next(&native_img, Some(&Action::Discrete(0))).unwrap(),
+        tde_raw.detect_next(&native_img, Some(&act_d(0))).unwrap(),
+        tde_lb.detect_next(&native_img, Some(&act_d(0))).unwrap(),
     );
     assert_dets_close(&lb_t2.detections, &raw_t2.detections, 1e-6, 1e-4, "native recovery");
     assert_eq!(
-        tde_lb.anticipate(&[Action::Discrete(1)]).unwrap()[0].detections.len(),
-        tde_raw.anticipate(&[Action::Discrete(1)]).unwrap()[0].detections.len()
+        tde_lb.anticipate(&[act_d(1)]).unwrap()[0].detections.len(),
+        tde_raw.anticipate(&[act_d(1)]).unwrap()[0].detections.len()
     );
 }

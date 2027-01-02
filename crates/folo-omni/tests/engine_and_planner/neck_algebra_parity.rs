@@ -59,10 +59,10 @@ fn make_pyramid(
     PerceptionPyramid {
         s0: Tensor::zeros([b, c0, hw2[0] * 4, hw2[1] * 4]),
         s1: Tensor::zeros([b, c1, hw2[0] * 2, hw2[1] * 2]),
-        s2: Tensor::randn([b, c2, hw2[0], hw2[1]], 0.0, 0.4, rng),
-        p3: Tensor::randn([b, c3, hw3[0], hw3[1]], 0.0, 0.4, rng),
-        p4: Tensor::randn([b, c4, hw4[0], hw4[1]], 0.0, 0.4, rng),
-        p5: Tensor::randn([b, c5, hw5[0], hw5[1]], 0.0, 0.4, rng),
+        s2: randn([b, c2, hw2[0], hw2[1]], 0.4, rng),
+        p3: randn([b, c3, hw3[0], hw3[1]], 0.4, rng),
+        p4: randn([b, c4, hw4[0], hw4[1]], 0.4, rng),
+        p5: randn([b, c5, hw5[0], hw5[1]], 0.4, rng),
         scene_vec: Tensor::zeros([b, 2 * c5]),
     }
 }
@@ -84,7 +84,7 @@ fn pyr_to(pyr: &PerceptionPyramid, dev: Device, dt: DType, req_grad: bool) -> Pe
 }
 
 fn loss_weights(out: &OmniNeckFeatures, std: f32, rng: &mut Rng) -> [Tensor; 3] {
-    [&out.n3, &out.n4, &out.n5].map(|t| Tensor::randn(t.dims(), 0.0, std, rng).to_device(t.device()).unwrap())
+    [&out.n3, &out.n4, &out.n5].map(|t| randn(t.dims(), std, rng).to_device(t.device()).unwrap())
 }
 
 fn neck_on(cfg: &OmniModelConfig, seed: u64, dev: Device, dt: DType, eval: bool) -> OmniNeck {
@@ -175,6 +175,33 @@ fn neck_loss(out: &OmniNeckFeatures, w: &[Tensor; 3], mean: bool) -> Tensor {
     f(&out.n3, &w[0]).add(&f(&out.n4, &w[1])).unwrap().add(&f(&out.n5, &w[2])).unwrap()
 }
 
+fn check_cpu_neck_grids(neck: &OmniNeck, grids: &[(&str, PerceptionPyramid)], check_n2: bool) {
+    for (lbl, pyr) in grids {
+        let g_grad = neck.forward(pyr).unwrap();
+        let (g_ng, want) =
+            folo_core::with_no_grad(|| (neck.forward(pyr).unwrap(), ref_neck_forward(neck, pyr)));
+        let triples = if check_n2 {
+            vec![(g_grad.n2.as_ref().unwrap(), g_ng.n2.as_ref().unwrap(), want.n2.as_ref().unwrap())]
+        } else {
+            vec![
+                (&g_grad.n3, &g_ng.n3, &want.n3),
+                (&g_grad.n4, &g_ng.n4, &want.n4),
+                (&g_grad.n5, &g_ng.n5, &want.n5),
+            ]
+        };
+        for (a, b, w) in triples {
+            assert_bits_eq(a, b, lbl);
+            assert_max_abs(b, w, 1e-5, lbl);
+        }
+    }
+}
+
+fn check_neck_fd(params: &[Tensor], loss_fn: impl Fn() -> Tensor) {
+    check_param_grads_with(params, loss_fn, 1e-3, 2e-2, 2e-2, |g| {
+        (0..g.len()).step_by((g.len() / 6).max(1)).collect()
+    });
+}
+
 #[test]
 fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
     let cfg = tiny_disc_cfg([32, 32], 3, 2, 4);
@@ -189,21 +216,7 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         ("large_gpu", make_pyramid(2, [64, 64], [32, 32], [16, 16], [8, 8], &mut rng)),
     ];
 
-    for (lbl, pyr) in &grids[..3] {
-        let g_grad = neck.forward(pyr).unwrap();
-        let (g_ng, want) = {
-            let _ng = no_grad();
-            (neck.forward(pyr).unwrap(), ref_neck_forward(&neck, pyr))
-        };
-        for (a, b, w) in [
-            (&g_grad.n3, &g_ng.n3, &want.n3),
-            (&g_grad.n4, &g_ng.n4, &want.n4),
-            (&g_grad.n5, &g_ng.n5, &want.n5),
-        ] {
-            assert_bits_eq(a, b, lbl);
-            assert_max_abs(b, w, 1e-5, lbl);
-        }
-    }
+    check_cpu_neck_grids(&neck, &grids[..3], false);
     assert!(neck.forward(&make_pyramid(1, [7, 9], [4, 5], [2, 3], [1, 2], &mut rng)).is_err());
 
     for pyr in [&grids[0].1, &make_pyramid(1, [10, 6], [5, 3], [3, 2], [2, 1], &mut rng)] {
@@ -234,7 +247,7 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
     );
     let o_fd = n_fd.forward(&p_fd).unwrap();
     let ws_fd = loss_weights(&o_fd, 0.3, &mut Rng::seed(2027));
-    check_param_grads_with(
+    check_neck_fd(
         &[
             p_fd.s2.clone(),
             p_fd.p5.clone(),
@@ -243,10 +256,6 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
             n_fd.out3_proj.conv.weight.clone(),
         ],
         || neck_loss(&n_fd.forward(&p_fd).unwrap(), &ws_fd, false),
-        1e-3,
-        2e-2,
-        2e-2,
-        |g| (0..g.len()).step_by((g.len() / 6).max(1)).collect(),
     );
 
     let Some(dev) = gpu() else { return };
@@ -322,15 +331,7 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
         ("large_gpu", make_pyramid(2, [64, 64], [32, 32], [16, 16], [8, 8], &mut rng)),
     ];
 
-    for (lbl, pyr) in &grids[..2] {
-        let g_grad = neck.forward(pyr).unwrap();
-        let (g_ng, want) = {
-            let _ng = no_grad();
-            (neck.forward(pyr).unwrap(), ref_neck_forward(&neck, pyr))
-        };
-        assert_bits_eq(g_grad.n2.as_ref().unwrap(), g_ng.n2.as_ref().unwrap(), lbl);
-        assert_max_abs(g_ng.n2.as_ref().unwrap(), want.n2.as_ref().unwrap(), 1e-5, lbl);
-    }
+    check_cpu_neck_grids(&neck, &grids[..2], true);
 
     let pyr = &grids[0].1;
     let (n_opt, n_ref) = neck_pair_on(&cfg, 2121, Device::Cpu);
@@ -339,7 +340,7 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
     let (o_opt, o_ref) = (n_opt.forward(&p_opt).unwrap(), ref_neck_forward(&n_ref, &p_ref));
     let mut wr = Rng::seed(2122);
     let ws = loss_weights(&o_opt, 0.5, &mut wr);
-    let w2 = Tensor::randn(o_opt.n2.as_ref().unwrap().dims(), 0.0, 0.5, &mut wr);
+    let w2 = randn(o_opt.n2.as_ref().unwrap().dims(), 0.5, &mut wr);
     let loss_with_n2 = |out: &OmniNeckFeatures| {
         let n2 = out.n2.as_ref().unwrap().to_dtype(DType::F32).unwrap().mul(&w2).unwrap().sum_all().unwrap();
         neck_loss(out, &ws, false).add(&n2).unwrap()
@@ -351,14 +352,7 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
     }
     let out2_w = &n_opt.out2_proj.as_ref().unwrap().conv.weight;
     assert_grad_nonzero(&g_o, out2_w, 1e-5, "p2 out2_proj.conv.weight");
-    check_param_grads_with(
-        std::slice::from_ref(out2_w),
-        || loss_with_n2(&n_opt.forward(&p_opt).unwrap()),
-        1e-3,
-        2e-2,
-        2e-2,
-        |g| (0..g.len()).step_by((g.len() / 6).max(1)).collect(),
-    );
+    check_neck_fd(std::slice::from_ref(out2_w), || loss_with_n2(&n_opt.forward(&p_opt).unwrap()));
 
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();

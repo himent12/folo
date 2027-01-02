@@ -138,9 +138,8 @@ fn eager_temporal_detection_uses_rgb_for_vision_and_latents_for_history() {
     let (base_l2, vae_l2) = build_pixel_percept_base([64, 32], 2, 0, 91);
     let (base_l1, vae_l1) = build_pixel_percept_base([64, 32], 1, 0, 93);
 
-    let mk_cpu = |o: &FoloOmniModel, v: &WorldVae| {
-        td_eng(clone_latent_on(o, v, Device::Cpu, DType::F32), &nms, DEFAULT_IOU_FUSION_ALPHA)
-    };
+    let mk_cpu =
+        |o: &FoloOmniModel, v: &WorldVae| td_default(clone_latent_on(o, v, Device::Cpu, DType::F32), &nms);
 
     // 1. Exact RGB perception vs VAE latent history across context_len = 2 and 1.
     for (context_len, omni, vae) in [(2, &base_l2, &vae_l2), (1, &base_l1, &vae_l1)] {
@@ -164,7 +163,7 @@ fn eager_temporal_detection_uses_rgb_for_vision_and_latents_for_history() {
     // 2. Non-aliasing & single codec encode per frame, plus grad-mode + autocast(true) parity.
     let mut ref_eng = mk_cpu(&base_l2, &vae_l2);
     let (encode_calls, decode_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let mut clobber_eng = td_eng(
+    let mut clobber_eng = td_default(
         ClobberOmni {
             inner: clone_latent_on(&base_l2, &vae_l2, Device::Cpu, DType::F32),
             codec: ClobberCodec {
@@ -174,7 +173,6 @@ fn eager_temporal_detection_uses_rgb_for_vision_and_latents_for_history() {
             },
         },
         &nms,
-        DEFAULT_IOU_FUSION_ALPHA,
     );
     let mut grad_eng = mk_cpu(&base_l2, &vae_l2);
     assert!(grad_eng.model().omni().parameters().iter().any(|p| p.requires_grad()));
@@ -246,14 +244,14 @@ fn eager_temporal_detection_uses_rgb_for_vision_and_latents_for_history() {
     );
 
     // 4. Non-split eager branches: pixel-identity FoloOmniModel and coupled LatentOmniModel.
-    let mut pix_eng = td_eng(make_tiny_model(disc_act(4), 2, 0, false, 95), &nms, DEFAULT_IOU_FUSION_ALPHA);
+    let mut pix_eng = td_default(make_tiny_model(disc_act(4), 2, 0, false, 95), &nms);
     let pix_frames = test_frames(32, 32, 2);
     pix_eng.reset(&pix_frames[0], 7).unwrap();
-    pix_eng.detect_next(&pix_frames[1], Some(&Action::Discrete(0))).unwrap();
+    pix_eng.detect_next(&pix_frames[1], Some(&act_d(0))).unwrap();
     assert_eq!(pix_eng.rollout_state().context.dims(), &[1, 6, 32, 32]);
     assert_td_state_spec(&pix_eng, Device::Cpu, DType::F32, "pixel-identity");
 
-    let mut lat_eng = td_eng(make_tiny_latent_model(96), &nms, DEFAULT_IOU_FUSION_ALPHA);
+    let mut lat_eng = td_default(make_tiny_latent_model(96), &nms);
     let lat_frames = test_frames(128, 128, 2);
     lat_eng.reset(&lat_frames[0], 7).unwrap();
     lat_eng.detect_next(&lat_frames[1], None).unwrap();
@@ -274,27 +272,33 @@ fn temporal_pixel_perception_eager_gpu_f32_and_f16_parity() {
 
     for dt in gpu_dtypes(dev) {
         let cut_cfg = SceneCutGuardConfig::recommended().with_min_shot_len(1);
+        let mk_gpu = |omni: &FoloOmniModel, vae: &WorldVae, plans: bool, with_cut: bool| {
+            let mut e = td_default(clone_latent_on(omni, vae, dev, dt), &nms);
+            if with_cut {
+                e = e.with_scene_cut_guard(cut_cfg.clone()).unwrap();
+            }
+            e.set_plans_enabled(plans);
+            e
+        };
         for (context_len, omni, vae, full_seq) in
             [(2, &base_l2, &vae_l2, true), (1, &base_l1, &vae_l1, false)]
         {
             let label = format!("gpu {dt:?} L={context_len}");
-            let mk = |plans: bool| {
-                let e = td_eng(clone_latent_on(omni, vae, dev, dt), &nms, DEFAULT_IOU_FUSION_ALPHA)
-                    .with_scene_cut_guard(cut_cfg.clone())
-                    .unwrap();
-                e.set_plans_enabled(plans);
-                e
-            };
-            let (mut planned, mut eager, mut grad_eager) = (mk(true), mk(false), mk(false));
+            let (mut planned, mut eager, mut grad_eager) = (
+                mk_gpu(omni, vae, true, true),
+                mk_gpu(omni, vae, false, true),
+                mk_gpu(omni, vae, false, true),
+            );
             let all_steps: [(&Image, Option<Action>, bool, bool); 5] = [
                 (&scene[0], None, false, false),
-                (&scene[1], Some(Action::Discrete(1)), false, true),
+                (&scene[1], Some(act_d(1)), false, true),
                 (&scene[2], None, false, true),
                 (&scene[3], None, true, true),
                 (&bright, None, false, false),
             ];
-            let count = if full_seq { all_steps.len() } else { 3 };
-            for (i, (frame, act, clear_prior, expect_prior)) in all_steps.iter().take(count).enumerate() {
+            for (i, (frame, act, clear_prior, expect_prior)) in
+                all_steps.iter().take(if full_seq { all_steps.len() } else { 3 }).enumerate()
+            {
                 if *clear_prior {
                     for eng in [&mut planned, &mut eager, &mut grad_eager] {
                         eng.set_pending_prior(None);
@@ -325,14 +329,9 @@ fn temporal_pixel_perception_eager_gpu_f32_and_f16_parity() {
         // Mixed-precision F32 slow-lane memory carry (`memory_horizon_steps > 0`) under F16 inference.
         if dt == DType::F16 {
             let (omni, _) = build_pixel_percept_base([64, 32], 2, 8, 991);
-            let mk_h = |plans: bool| {
-                let e = td_eng(clone_latent_on(&omni, &vae_l2, dev, dt), &nms, DEFAULT_IOU_FUSION_ALPHA);
-                e.set_plans_enabled(plans);
-                e
-            };
-            let (mut hp, mut he) = (mk_h(true), mk_h(false));
-            for (i, (frame, act)) in
-                [(&scene[0], None), (&scene[1], Some(Action::Discrete(1)))].into_iter().enumerate()
+            let (mut hp, mut he) =
+                (mk_gpu(&omni, &vae_l2, true, false), mk_gpu(&omni, &vae_l2, false, false));
+            for (i, (frame, act)) in [(&scene[0], None), (&scene[1], Some(act_d(1)))].into_iter().enumerate()
             {
                 let (a, b) =
                     (step_td(&mut hp, i, frame, act.as_ref()), step_td(&mut he, i, frame, act.as_ref()));
@@ -342,16 +341,15 @@ fn temporal_pixel_perception_eager_gpu_f32_and_f16_parity() {
         }
 
         // Reliability gating forces eager execution on pixel_perception even with plans enabled.
-        let mut rel = td_eng(clone_latent_on(&base_l2, &vae_l2, dev, dt), &nms, DEFAULT_IOU_FUSION_ALPHA)
+        let mut rel = td_default(clone_latent_on(&base_l2, &vae_l2, dev, dt), &nms)
             .with_reliability_policy(FusionReliabilityPolicy { enabled: true, ..Default::default() });
-        let r0 = rel.reset(&scene[0], 19).unwrap();
-        let r1 = rel.detect_next(&scene[1], Some(&Action::Discrete(1))).unwrap();
-        let r2 = rel.detect_next(&scene[2], None).unwrap();
-        assert_eq!((rel.plan_replays(), rel.dynamics_plan_replays()), (0, 0));
-        for (step, out) in [r0, r1, r2].iter().enumerate() {
-            let unc = out.uncertainty.as_ref().expect("reliability telemetry");
+        for (step, (f, a)) in
+            [(&scene[0], None), (&scene[1], Some(act_d(1))), (&scene[2], None)].into_iter().enumerate()
+        {
+            let unc = step_td(&mut rel, step, f, a.as_ref()).uncertainty.expect("reliability telemetry");
             assert!(unc.reliability.is_finite() && unc.surprise_l1.is_finite(), "gpu {dt:?} rel {step}");
         }
+        assert_eq!((rel.plan_replays(), rel.dynamics_plan_replays()), (0, 0));
         assert_td_state_spec(&rel, dev, dt, &format!("gpu {dt:?} reliability"));
     }
 }

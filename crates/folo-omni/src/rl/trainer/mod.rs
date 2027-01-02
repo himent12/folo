@@ -154,19 +154,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         }
         if train_cfg.rank_actions {
             let group = train_cfg.action_group_size(&action_space);
-            if matches!(action_space, ActionSpace::Discrete { .. })
-                && (!actor_critic.config().use_q_critic || group < 2)
-            {
-                return Err(OmniError::Invalid(
-                    "ranked discrete rollouts require a Q critic and at least two actions".into(),
-                ));
-            }
-            if !train_cfg.batch_size.is_multiple_of(group) {
-                return Err(OmniError::Invalid(format!(
-                    "ranked rollouts require batch_size ({}) to be a multiple of {group}",
-                    train_cfg.batch_size
-                )));
-            }
+            ensure_omni!(
+                !(matches!(action_space, ActionSpace::Discrete { .. })
+                    && (!actor_critic.config().use_q_critic || group < 2)),
+                "ranked discrete rollouts require a Q critic and at least two actions"
+            );
+            ensure_omni!(
+                train_cfg.batch_size.is_multiple_of(group),
+                "ranked rollouts require batch_size ({}) to be a multiple of {group}",
+                train_cfg.batch_size
+            );
         }
 
         let scorer =
@@ -247,17 +244,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             BatchedNoiseMode::Independent
         });
 
-        let actor_opt = AdamW::new(StandardGroups::from_module(&actor_critic.actor).into_groups(
-            train_cfg.actor_lr,
-            0.9,
-            train_cfg.weight_decay,
-        ))?;
-        let critic_opt =
-            AdamW::new(StandardGroups::from_module(actor_critic.active_critics_module()).into_groups(
-                train_cfg.critic_lr,
-                0.9,
-                train_cfg.weight_decay,
-            ))?;
+        let mk_opt = |m: &dyn Module, lr| {
+            AdamW::new(StandardGroups::from_module(m).into_groups(lr, 0.9, train_cfg.weight_decay))
+        };
+        let actor_opt = mk_opt(&actor_critic.actor, train_cfg.actor_lr)?;
+        let critic_opt = mk_opt(actor_critic.active_critics_module(), train_cfg.critic_lr)?;
         let actor_acc = GradAccumulator::new(&actor_critic.actor.parameters());
         let critic_acc = GradAccumulator::new(&actor_critic.critic_parameters());
         let critic_scaler = train_cfg.amp.then(GradScaler::new);
@@ -368,19 +359,13 @@ impl<M: OmniModel> OmniRlTrainer<M> {
     pub fn train_iterations(&mut self, num_iterations: usize) -> Result<OmniRlTrainReport> {
         ensure_omni!(num_iterations > 0, "OmniRlTrainer::train_iterations: num_iterations must be >= 1");
         self.refresh_relations()?;
-        let (
+        let [
             mut critic_losses,
             mut actor_losses,
             mut entropies,
             mut mean_imagined_returns,
             mut mean_critic_values,
-        ) = (
-            Vec::with_capacity(num_iterations),
-            Vec::with_capacity(num_iterations),
-            Vec::with_capacity(num_iterations),
-            Vec::with_capacity(num_iterations),
-            Vec::with_capacity(num_iterations),
-        );
+        ] = std::array::from_fn(|_| Vec::with_capacity(num_iterations));
         for _ in 0..num_iterations {
             let m = self.train_one_iteration()?;
             critic_losses.push(m.critic_loss);

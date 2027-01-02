@@ -26,13 +26,8 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
             .with_device(dev);
         let mut tr = OmniRlTrainer::new(model, ac_cfg, train_cfg, ds.as_ref()).unwrap();
         let rep = tr.train().unwrap();
-        assert!(
-            rep.iterations_completed == 4
-                && rep.actor_steps >= 8
-                && rep.critic_steps >= 8
-                && rep.final_critic_loss.is_finite()
-                && rep.final_actor_loss.is_finite()
-        );
+        assert_finite_training(&rep, 4);
+        assert!(rep.actor_steps >= 8 && rep.critic_steps >= 8);
         if dev.is_cpu() {
             let mut env = super::arena_env(32, 6);
             assert_eq!(
@@ -90,7 +85,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
         .with_prioritized_replay_alpha(0.6);
     assert!(
         OmniRlTrainer::from_episodes(
-            m3.clone_weights().unwrap(),
+            clone_w(&m3),
             ac3.clone_weights().unwrap(),
             sp3.clone(),
             bcfg.clone().with_curiosity_beta(0.0),
@@ -144,7 +139,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
         )
         .unwrap();
     assert!(
-        dist4.discrete_probs().unwrap().to_vec::<f32>().unwrap()[2] > 0.75
+        f32_vec(&dist4.discrete_probs().unwrap())[2] > 0.75
             && dist4.greedy_actions(&sp4).unwrap()[0] == Action::Discrete(2)
     );
 }

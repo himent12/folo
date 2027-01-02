@@ -19,13 +19,12 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
 
     let mut singles: Vec<_> = (0..B)
         .map(|_| {
-            let mut e = OmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 888).unwrap();
+            let mut e = OmniRolloutEngine::new(clone_w(&model), sample_cfg, 888).unwrap();
             e.reset_frames_with_actions(&frames, &ctx_actions, Some(888)).unwrap();
             e
         })
         .collect();
-    let mut batched =
-        BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, B, 888).unwrap();
+    let mut batched = BatchedOmniRolloutEngine::new(clone_w(&model), sample_cfg, B, 888).unwrap();
     assert_eq!(batched.noise_mode(), BatchedNoiseMode::Shared);
     batched.reset_broadcast(&frames, &ctx_actions, Some(888)).unwrap();
 
@@ -74,7 +73,7 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
             (st.memory.as_ref().unwrap(), pre.memory.as_ref().unwrap(), "sel mem"),
             (&st.last_future.as_ref().unwrap().f3, &pre.last_future.as_ref().unwrap().f3, "sel f3"),
         ] {
-            assert_close(&row0(got, dst), &row0(want, src), 0.0, 0.0, lbl);
+            close(&row0(got, dst), &row0(want, src), 0.0, lbl);
         }
     }
 
@@ -107,7 +106,7 @@ fn gpu_batched_omni_parity_and_plan_replays() {
     const B: usize = 4;
     let cpu_model = make_tiny_model(disc_act(4), 2, 8, false, 601);
     let (mut cpu_eng, mut gpu_eng) = (
-        batched_eng(cpu_model.clone_weights().unwrap(), B, 2, false, 909),
+        batched_eng(clone_w(&cpu_model), B, 2, false, 909),
         batched_eng(clone_eval_on(&cpu_model, dev, DType::F32), B, 2, false, 909),
     );
     let frames = test_images(32, 32, &[11, 12]);
@@ -166,10 +165,9 @@ fn gpu_batched_omni_parity_and_plan_replays() {
             0.,
             "feedback in branch state",
         );
-        assert_close(
+        close(
             &gpu_eng.decode_latents_with_config(&raw, &cfg).unwrap(),
             &raw.clamp(-1., 1.).unwrap(),
-            0.,
             0.,
             "decode without history",
         );

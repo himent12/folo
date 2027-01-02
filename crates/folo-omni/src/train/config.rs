@@ -56,8 +56,9 @@ impl OmniBestMetric {
     /// Validate that composite weights are finite, non-negative, and not both zero.
     pub fn validate(&self) -> Result<()> {
         if let Self::JointComposite { psnr_weight, map50_weight } = *self {
-            check_nonneg_f32("OmniBestMetric::JointComposite", "psnr_weight", psnr_weight)?;
-            check_nonneg_f32("OmniBestMetric::JointComposite", "map50_weight", map50_weight)?;
+            for (n, v) in [("psnr_weight", psnr_weight), ("map50_weight", map50_weight)] {
+                check_nonneg_f32("OmniBestMetric::JointComposite", n, v)?;
+            }
             ensure_omni!(
                 psnr_weight + map50_weight > 0.0,
                 "OmniBestMetric::JointComposite: psnr_weight + map50_weight must be > 0.0"
@@ -315,21 +316,17 @@ impl OmniTrainConfig {
             );
         }
         ensure_omni!(!matches!(self.mode, OmniTrainMode::Unknown), "{C}: unsupported OmniTrainMode::Unknown");
+        let freezes_vision = matches!(
+            self.adapt_scope,
+            OmniAdaptScope::DynamicsAndBridgesOnly | OmniAdaptScope::DynamicsNormAndBridges
+        );
         ensure_omni!(
-            !(self.mode == OmniTrainMode::VisionOnly
-                && matches!(
-                    self.adapt_scope,
-                    OmniAdaptScope::DynamicsAndBridgesOnly | OmniAdaptScope::DynamicsNormAndBridges
-                )),
+            !(self.mode == OmniTrainMode::VisionOnly && freezes_vision),
             "{C}: adapt_scope {:?} freezes all VisionOnly parameters (use Full or BridgesAndHeadOnly)",
             self.adapt_scope
         );
         ensure_omni!(
-            !(self.aux_vision_every > 0
-                && matches!(
-                    self.adapt_scope,
-                    OmniAdaptScope::DynamicsAndBridgesOnly | OmniAdaptScope::DynamicsNormAndBridges
-                )),
+            !(self.aux_vision_every > 0 && freezes_vision),
             "{C}: aux_vision_every ({}) cannot be combined with adapt_scope {:?} because all encoder/neck/detect_head parameters are frozen",
             self.aux_vision_every,
             self.adapt_scope
@@ -367,10 +364,12 @@ impl OmniTrainConfig {
                 || (self.val_episodes > 0 && self.val_horizon > 0),
             "{C}: val_episodes and val_horizon must be >= 1 when val_every > 0"
         );
-        check_range_usize(C, "terminal_oversample", self.terminal_oversample, 1, 64)?;
-        check_range_usize(C, "rare_class_oversample", self.rare_class_oversample, 1, 16)?;
-        check_fields!(self, C, prob: [self_forcing_prob, self_forcing_action_drop_prob]);
-        check_range_usize(C, "self_forcing_steps", self.self_forcing_steps, 1, model_cfg.context_len)?;
+        check_fields!(
+            self, C,
+            range: [(terminal_oversample, 1, 64), (rare_class_oversample, 1, 16)],
+            prob: [self_forcing_prob, self_forcing_action_drop_prob],
+            range: [(self_forcing_steps, 1, model_cfg.context_len)],
+        );
         if self.objective.sustained_occlusion_prob > 0.0 || self.objective.memory_gap_steps_max > 0 {
             ensure_omni!(
                 self.bptt_steps >= 2,
@@ -420,64 +419,42 @@ impl OmniTrainConfig {
         std_groups.decay = decay;
         std_groups.bn.extend(gate_gammas);
 
-        let use_head_scale = self.mode == OmniTrainMode::Joint && (self.head_lr_scale - 1.0).abs() > 1e-9;
-        let use_encoder_scale = (self.encoder_lr_scale - 1.0).abs() > 1e-9;
-        let use_dynamics_scale = (self.dynamics_lr_scale - 1.0).abs() > 1e-9;
-
-        let groups = if use_head_scale || use_encoder_scale || use_dynamics_scale {
-            let mut extra_groups: Vec<folo_nn::optim::ParamGroup> = Vec::new();
-            let mut push_split =
-                |suffix: &str, lr_scale: f64, pred: fn(&str) -> bool, sg: &mut StandardGroups| {
-                    let scaled_lr = self.lr0 * lr_scale;
-                    for (kind, bucket, wd) in [
-                        ("decay", &mut sg.decay, Some(self.weight_decay)),
-                        ("bn", &mut sg.bn, None),
-                        ("bias", &mut sg.bias, None),
-                    ] {
-                        let (sel, rem): (Vec<_>, Vec<_>) =
-                            std::mem::take(bucket).into_iter().partition(|(n, _)| pred(n));
-                        *bucket = rem;
-                        if !sel.is_empty() {
-                            let mut pg = folo_nn::optim::ParamGroup::new(format!("{kind}.{suffix}"), sel)
-                                .lr(scaled_lr)
-                                .momentum(0.9);
-                            if let Some(w) = wd {
-                                pg = pg.weight_decay(w);
-                            }
-                            extra_groups.push(pg);
-                        }
+        type LrSplit = (&'static str, f64, fn(&str) -> bool);
+        let splits: [LrSplit; 3] = [
+            ("head", if self.mode == OmniTrainMode::Joint { self.head_lr_scale } else { 1.0 }, |n| {
+                n.starts_with("detect_head.")
+            }),
+            ("encoder", self.encoder_lr_scale, |n| n.starts_with("encoder.") || n.starts_with("neck.")),
+            ("dynamics", self.dynamics_lr_scale, |n| {
+                ["dynamics.", "future_adapter.", "object_prior.", "bridge_step_mod."]
+                    .iter()
+                    .any(|p| n.starts_with(p))
+            }),
+        ];
+        let mut extra_groups = Vec::new();
+        for (suffix, lr_scale, pred) in splits.into_iter().filter(|(_, s, _)| (s - 1.0).abs() > 1e-9) {
+            let scaled_lr = self.lr0 * lr_scale;
+            for (kind, bucket, wd) in [
+                ("decay", &mut std_groups.decay, Some(self.weight_decay)),
+                ("bn", &mut std_groups.bn, None),
+                ("bias", &mut std_groups.bias, None),
+            ] {
+                let (sel, rem): (Vec<_>, Vec<_>) =
+                    std::mem::take(bucket).into_iter().partition(|(n, _)| pred(n));
+                *bucket = rem;
+                if !sel.is_empty() {
+                    let mut pg = folo_nn::optim::ParamGroup::new(format!("{kind}.{suffix}"), sel)
+                        .lr(scaled_lr)
+                        .momentum(0.9);
+                    if let Some(w) = wd {
+                        pg = pg.weight_decay(w);
                     }
-                };
-            if use_head_scale {
-                push_split("head", self.head_lr_scale, |n| n.starts_with("detect_head."), &mut std_groups);
+                    extra_groups.push(pg);
+                }
             }
-            if use_encoder_scale {
-                push_split(
-                    "encoder",
-                    self.encoder_lr_scale,
-                    |n| n.starts_with("encoder.") || n.starts_with("neck."),
-                    &mut std_groups,
-                );
-            }
-            if use_dynamics_scale {
-                push_split(
-                    "dynamics",
-                    self.dynamics_lr_scale,
-                    |n| {
-                        n.starts_with("dynamics.")
-                            || n.starts_with("future_adapter.")
-                            || n.starts_with("object_prior.")
-                            || n.starts_with("bridge_step_mod.")
-                    },
-                    &mut std_groups,
-                );
-            }
-            let mut g = std_groups.into_groups(self.lr0, 0.9, self.weight_decay);
-            g.extend(extra_groups);
-            g
-        } else {
-            std_groups.into_groups(self.lr0, 0.9, self.weight_decay)
-        };
+        }
+        let mut groups = std_groups.into_groups(self.lr0, 0.9, self.weight_decay);
+        groups.extend(extra_groups);
         let opt: Box<dyn Optimizer> = match self.optimizer {
             WorldOptimizerChoice::AdamW => Box::new(AdamW::new(groups)?),
             WorldOptimizerChoice::MuSgd => Box::new(MuSgd::new(groups)?),
@@ -596,6 +573,39 @@ pub(super) fn validate_dataset_action_compat(
 }
 
 pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniTrainConfig) -> Result<()> {
+    let opt_key = |c: &OmniTrainConfig| {
+        (
+            (
+                c.optimizer,
+                c.lr0,
+                c.head_lr_scale,
+                c.encoder_lr_scale,
+                c.dynamics_lr_scale,
+                c.freeze_encoder_epochs,
+                c.adapt_scope,
+            ),
+            (
+                c.lr_min_ratio,
+                c.weight_decay,
+                c.warmup_epochs.to_bits(),
+                c.wsd_decay_fraction,
+                c.wsd_tail,
+                c.grad_clip.to_bits(),
+            ),
+        )
+    };
+    let sf_key = |c: &OmniTrainConfig| {
+        (
+            c.terminal_oversample,
+            c.rare_class_oversample,
+            c.self_forcing_prob.to_bits(),
+            c.self_forcing_ramp_epochs,
+            c.self_forcing_steps,
+            c.self_forcing_action_drop_prob.to_bits(),
+            c.self_forcing_ode_steps,
+            c.context_noise_std.to_bits(),
+        )
+    };
     ensure_omni!(
         saved.mode == cur.mode,
         "cannot resume: mode {:?} does not match saved checkpoint mode {:?}",
@@ -626,19 +636,7 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
         saved.amp
     );
     ensure_omni!(
-        saved.optimizer == cur.optimizer
-            && saved.lr0 == cur.lr0
-            && saved.head_lr_scale == cur.head_lr_scale
-            && saved.encoder_lr_scale == cur.encoder_lr_scale
-            && saved.dynamics_lr_scale == cur.dynamics_lr_scale
-            && saved.freeze_encoder_epochs == cur.freeze_encoder_epochs
-            && saved.adapt_scope == cur.adapt_scope
-            && saved.lr_min_ratio == cur.lr_min_ratio
-            && saved.weight_decay == cur.weight_decay
-            && saved.warmup_epochs.to_bits() == cur.warmup_epochs.to_bits()
-            && saved.wsd_decay_fraction == cur.wsd_decay_fraction
-            && saved.wsd_tail == cur.wsd_tail
-            && saved.grad_clip.to_bits() == cur.grad_clip.to_bits(),
+        opt_key(saved) == opt_key(cur),
         "cannot resume: optimizer, LR schedule, differential LR scales, freeze_encoder_epochs, adapt_scope, or grad_clip does not match saved checkpoint"
     );
     ensure_omni!(
@@ -673,14 +671,7 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
         "cannot resume: augmentation config does not match saved checkpoint"
     );
     ensure_omni!(
-        saved.terminal_oversample == cur.terminal_oversample
-            && saved.rare_class_oversample == cur.rare_class_oversample
-            && saved.self_forcing_prob.to_bits() == cur.self_forcing_prob.to_bits()
-            && saved.self_forcing_ramp_epochs == cur.self_forcing_ramp_epochs
-            && saved.self_forcing_steps == cur.self_forcing_steps
-            && saved.self_forcing_action_drop_prob.to_bits() == cur.self_forcing_action_drop_prob.to_bits()
-            && saved.self_forcing_ode_steps == cur.self_forcing_ode_steps
-            && saved.context_noise_std.to_bits() == cur.context_noise_std.to_bits(),
+        sf_key(saved) == sf_key(cur),
         "cannot resume: terminal_oversample, rare_class_oversample, self_forcing, or context_noise_std does not match saved checkpoint"
     );
     Ok(())

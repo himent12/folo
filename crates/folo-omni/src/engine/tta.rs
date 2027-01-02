@@ -22,8 +22,8 @@ use folo_vision::nms::{Detection, NmsConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    OmniError, Result, builder_setters, check_ge1, check_mul_usize, check_prob_f32, check_range_usize,
-    check_unit_open_lo_f32, ensure_omni,
+    OmniError, Result, builder_setters, check_fields, check_ge1, check_mul_usize, check_prob_f32,
+    check_range_usize, check_unit_open_lo_f32, ensure_omni,
 };
 
 use super::OmniModel;
@@ -104,8 +104,7 @@ impl OmniTtaConfig {
                 "OmniTtaConfig: crop_scales[{idx}] must be finite and in ({MIN_CROP_SCALE}, 1.0], got {scale}"
             );
         }
-        check_unit_open_lo_f32("OmniTtaConfig", "fusion_iou", self.fusion_iou)?;
-        check_ge1("OmniTtaConfig", "min_view_votes", self.min_view_votes)?;
+        check_fields!(self, "OmniTtaConfig", unit_open_lo: [fusion_iou], ge1: [min_view_votes]);
         let orient_mult = if self.flip_lr { 2usize } else { 1usize };
         let max_views = check_mul_usize("OmniTtaConfig", "view count", self.crop_scales.len(), orient_mult)?;
         ensure_omni!(
@@ -416,12 +415,7 @@ pub fn fuse_tta_views_with_crops(
         for &det in dets {
             validate_detection_finite(&det, "fuse_tta_views_with_crops")?;
             if det.score != 0.0
-                && let Some(bbox) = clip_box([
-                    f64::from(det.bbox.x1),
-                    f64::from(det.bbox.y1),
-                    f64::from(det.bbox.x2),
-                    f64::from(det.bbox.y2),
-                ])
+                && let Some(bbox) = clip_box(det.bbox.to_array().map(f64::from))
             {
                 entries.push((view_idx, Detection { bbox, ..det }));
             }
@@ -436,8 +430,7 @@ pub fn fuse_tta_views_with_crops(
     let thr = f64::from(fusion_iou);
     let mut clusters: Vec<WbfCluster> = Vec::new();
     for (view_idx, det) in entries {
-        let coords =
-            [f64::from(det.bbox.x1), f64::from(det.bbox.y1), f64::from(det.bbox.x2), f64::from(det.bbox.y2)];
+        let coords = det.bbox.to_array().map(f64::from);
         let s = f64::from(det.score);
         let mut best_match: Option<(usize, f64)> = None;
         for (ci, cluster) in clusters.iter().enumerate() {
@@ -458,9 +451,9 @@ pub fn fuse_tta_views_with_crops(
                 c.view_best_score[view_idx] = s;
                 c.distinct_views += 1;
                 c.weight_sum += s;
-                for e in 0..4 {
-                    c.weighted_coords[e] += s * coords[e];
-                    if coords[e] != c.fused_box[e] {
+                for (e, &coord) in coords.iter().enumerate() {
+                    c.weighted_coords[e] += s * coord;
+                    if coord != c.fused_box[e] {
                         c.fused_box[e] = c.weighted_coords[e] / c.weight_sum;
                     }
                 }

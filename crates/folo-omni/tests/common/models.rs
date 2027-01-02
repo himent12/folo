@@ -139,16 +139,17 @@ pub fn new_perturbed_model(cfg: OmniModelConfig, seed: u64) -> FoloOmniModel {
     perturbed_model(cfg, &mut rng)
 }
 
+/// Clone a `FoloOmniModel`'s weights.
+pub fn clone_w(base: &FoloOmniModel) -> FoloOmniModel {
+    base.clone_weights().unwrap()
+}
+
 pub fn clone_eval_on(base: &FoloOmniModel, dev: Device, dt: DType) -> FoloOmniModel {
-    let mut m = base.clone_weights().unwrap();
+    let mut m = clone_w(base);
     if dt != DType::F32 {
         m.to_dtype(dt).unwrap();
     }
-    if !dev.is_cpu() {
-        m.to_device(dev).unwrap();
-    }
-    m.eval();
-    m
+    to_dev_eval(m, dev)
 }
 
 pub fn clone_latent_on(omni: &FoloOmniModel, vae: &WorldVae, dev: Device, dt: DType) -> LatentOmniModel {
@@ -542,4 +543,23 @@ pub fn pack_safetensors(md: &BTreeMap<String, String>, ts: &[(String, Tensor)]) 
     let mut buf = Vec::new();
     safetensors::write(&mut buf, Some(md), ts).unwrap();
     buf
+}
+
+/// Build clamped `[-1, 1]` `(x1, ctx, act, mem)` 32x32 test tensors for joint/objective steps.
+pub fn step_inputs(
+    b: usize,
+    ctx_len: usize,
+    mem_ch: usize,
+    rng: &mut Rng,
+) -> (Tensor, Tensor, Tensor, Option<Tensor>) {
+    let x1 = super::randn_clamped([b, 3, 32, 32], 0.5, rng);
+    let ctx = super::randn_clamped([b, 3 * ctx_len, 32, 32], 0.5, rng);
+    let act = super::t_u32(&(0..(b * ctx_len) as u32).collect::<Vec<_>>(), [b, ctx_len]);
+    let mem = (mem_ch > 0).then(|| super::randn([b, mem_ch, 4, 4], 0.3, rng));
+    (x1, ctx, act, mem)
+}
+
+/// Build one-box-per-lane normalized `FrameBox` lists from `(class_id, cx, cy, w, h)` tuples.
+pub fn tiny_boxes(specs: &[(u32, f32, f32, f32, f32)]) -> Vec<Vec<folo_data::world::FrameBox>> {
+    specs.iter().map(|&(c, cx, cy, w, h)| vec![super::mk_box(c, cx, cy, w, h)]).collect()
 }

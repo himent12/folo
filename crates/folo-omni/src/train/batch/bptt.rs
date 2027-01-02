@@ -63,11 +63,8 @@ fn unpack_bptt_step(
         cfg.predict_reward_done && opts.has_rewards,
         cfg.predict_reward_done && opts.has_dones,
     )?;
-
     if !device.is_cpu() {
-        ctx = ctx.to_device(device)?;
-        x1 = x1.to_device(device)?;
-        act = act.to_device(device)?;
+        (ctx, x1, act) = (ctx.to_device(device)?, x1.to_device(device)?, act.to_device(device)?);
         rew = rew.map(|t| t.to_device(device)).transpose()?;
         done = done.map(|t| t.to_device(device)).transpose()?;
     }
@@ -375,17 +372,6 @@ fn select_pctx_no_grad(
     ctx.try_map(|t| Ok(t.index_select(0, &idx)?))
 }
 
-fn merge_pctx_no_grad(
-    clean_ctx: &OmniPerceptionContext,
-    dirty_ctx: &OmniPerceptionContext,
-    merge_idx: &Tensor,
-) -> Result<OmniPerceptionContext> {
-    clean_ctx.try_zip_map(dirty_ctx, |a, b| {
-        let b_c = match_dtype(b, a.dtype())?;
-        Ok(Tensor::cat(&[a.clone(), b_c], 0)?.index_select(0, merge_idx)?)
-    })
-}
-
 /// Resolve [`OmniPerceptionContext`] for `selected_lanes` inside `no_grad()`, reusing clean rows
 /// from the previous BPTT step's detached perception context (when `context_noise_std == 0.0` and
 /// `tau == 0.0`) or cached `prev_n3` across BPTT Self-Forcing steps.
@@ -400,12 +386,18 @@ fn resolve_bptt_sf_perception(
     device: Device,
 ) -> Result<OmniPerceptionContext> {
     let l = model.config().context_len;
+    let gather_n3 = |lanes: &[u32]| -> Result<Option<Tensor>> {
+        if l >= 2 {
+            Ok(prev_sf_n3.map(|c| c.gather_for_lanes(lanes, device)).transpose()?.flatten())
+        } else {
+            Ok(None)
+        }
+    };
     if let Some(reuse) = prev_reuse
         && let Some(ref reuse_ctx) = reuse.ctx
     {
         let mut clean_lanes = Vec::with_capacity(selected_lanes.len());
-        let mut dirty_pos = Vec::new();
-        let mut dirty_lanes = Vec::new();
+        let (mut dirty_pos, mut dirty_lanes) = (Vec::new(), Vec::new());
         for (pos, &lane) in selected_lanes.iter().enumerate() {
             if reuse.clean_lanes.get(lane as usize).copied().unwrap_or(false) {
                 clean_lanes.push(lane);
@@ -419,41 +411,30 @@ fn resolve_bptt_sf_perception(
         }
         if !clean_lanes.is_empty() {
             let clean_pctx = select_pctx_no_grad(reuse_ctx, &clean_lanes, batch, device)?;
-            let d_idx = u32_idx_on(&dirty_pos, device)?;
-            let dirty_in_ctx = in_ctx.index_select(0, &d_idx)?;
-            let dirty_prev_n3 = if l >= 2 {
-                prev_sf_n3.map(|c| c.gather_for_lanes(&dirty_lanes, device)).transpose()?.flatten()
-            } else {
-                None
-            };
+            let dirty_in_ctx = in_ctx.index_select(0, &u32_idx_on(&dirty_pos, device)?)?;
+            let dirty_prev_n3 = gather_n3(&dirty_lanes)?;
             let dirty_pctx =
                 model.extract_perception_context_with_prev_n3(&dirty_in_ctx, dirty_prev_n3.as_ref())?;
-
-            let n_clean = clean_lanes.len() as u32;
-            let (mut c_i, mut d_i) = (0u32, 0u32);
+            let (n_clean, mut c_i, mut d_i) = (clean_lanes.len() as u32, 0u32, 0u32);
             let merge: Vec<u32> = selected_lanes
                 .iter()
                 .map(|&lane| {
                     if reuse.clean_lanes.get(lane as usize).copied().unwrap_or(false) {
-                        let out = c_i;
                         c_i += 1;
-                        out
+                        c_i - 1
                     } else {
-                        let out = n_clean + d_i;
                         d_i += 1;
-                        out
+                        n_clean + d_i - 1
                     }
                 })
                 .collect();
-            return merge_pctx_no_grad(&clean_pctx, &dirty_pctx, &u32_idx_on(&merge, device)?);
+            let merge_idx = u32_idx_on(&merge, device)?;
+            return clean_pctx.try_zip_map(&dirty_pctx, |a, b| {
+                Ok(Tensor::cat(&[a.clone(), match_dtype(b, a.dtype())?], 0)?.index_select(0, &merge_idx)?)
+            });
         }
     }
-
-    let cached_prev_n3 = if l >= 2 {
-        prev_sf_n3.map(|c| c.gather_for_lanes(selected_lanes, device)).transpose()?.flatten()
-    } else {
-        None
-    };
+    let cached_prev_n3 = gather_n3(selected_lanes)?;
     model.extract_perception_context_with_prev_n3(in_ctx, cached_prev_n3.as_ref())
 }
 
@@ -595,13 +576,7 @@ fn mask_boundary_lanes(
     if !any_reset {
         return Ok(h_cur);
     }
-    let mut mask = Tensor::from_vec(keep, [b, 1, 1, 1])?;
-    if h_cur.dtype() != DType::F32 {
-        mask = mask.to_dtype(h_cur.dtype())?;
-    }
-    if !device.is_cpu() {
-        mask = mask.to_device(device)?;
-    }
+    let mask = super::move_to(match_dtype(&Tensor::from_vec(keep, [b, 1, 1, 1])?, h_cur.dtype())?, device)?;
     Ok(h_cur.mul(&mask)?)
 }
 

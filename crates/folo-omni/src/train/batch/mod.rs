@@ -13,6 +13,7 @@ use folo_world::train::{SelfForcingChain, TrainingWindow};
 use super::teacher::SlotLabels;
 use crate::config::OmniModelConfig;
 use crate::error::{Result, check_mul_usize, ensure_omni};
+use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
 use crate::objective::apply_current_action_dropout;
 
@@ -30,22 +31,6 @@ pub(super) fn u32_idx_on(vals: &[u32], device: Device) -> Result<Tensor> {
     move_to(Tensor::from_slice(vals, [vals.len()])?, device)
 }
 
-fn u8_pixels_to_neg_one_tensor(
-    pixels_u8: Vec<u8>,
-    shape: [usize; 4],
-    device: Device,
-) -> folo_core::Result<Tensor> {
-    if device.is_cpu() {
-        let scaled: Vec<f32> = pixels_u8.into_iter().map(|v| U8_TO_NEG_ONE_LUT[v as usize]).collect();
-        return Tensor::from_vec(scaled, shape);
-    }
-    let _ng = no_grad();
-    with_autocast(false, || -> folo_core::Result<Tensor> {
-        let u8_dev = Tensor::from_vec(pixels_u8, shape)?.to_device(device)?;
-        u8_dev.u8_to_float_scale(2.0 / 255.0, DType::F32)?.sub_scalar(1.0)
-    })
-}
-
 pub(super) fn merge_rows_at_lanes(
     base: Tensor,
     updates: Tensor,
@@ -58,11 +43,6 @@ pub(super) fn merge_rows_at_lanes(
         merge[lane as usize] = (batch + pos) as u32;
     }
     Ok(Tensor::cat(&[base, updates], 0)?.index_select(0, &u32_idx_on(&merge, device)?)?)
-}
-
-fn step_x_self(z0: &Tensor, vel: Tensor, latent_space: bool) -> Result<Tensor> {
-    let x = z0.add(&crate::model::ops::match_dtype(&vel, DType::F32)?)?;
-    Ok(if latent_space { x } else { x.clamp(-1.0, 1.0)? })
 }
 
 /// Integrate `ode_steps >= 1` stochastic Euler steps from `z0 ~ N(0, I)` at `t = 0` to `t = 1`.
@@ -92,7 +72,10 @@ pub(super) fn integrate_self_forcing_euler(
         let pred = with_autocast(amp, || {
             model.predict_velocity_omni_opts(z0, ctx, &t_zero, &tau_zero, action, memory, pctx, no_aux)
         })?;
-        return with_autocast(false, || step_x_self(z0, pred.velocity, latent_space));
+        return with_autocast(false, || -> Result<Tensor> {
+            let x = z0.add(&match_dtype(&pred.velocity, DType::F32)?)?;
+            Ok(if latent_space { x } else { x.clamp(-1.0, 1.0)? })
+        });
     }
     let owned_pctx = if pctx.is_none() && model.object_prior.is_some() {
         Some(with_autocast(amp, || model.extract_perception_context(ctx))?)
@@ -109,7 +92,7 @@ pub(super) fn integrate_self_forcing_euler(
             model.predict_velocity_omni_opts(&x, ctx, &t_cur, &tau_zero, action, memory, active_pctx, no_aux)
         })?;
         x = with_autocast(false, || -> Result<Tensor> {
-            Ok(x.add(&crate::model::ops::match_dtype(&pred.velocity, DType::F32)?.mul_scalar(dt)?)?)
+            Ok(x.add(&match_dtype(&pred.velocity, DType::F32)?.mul_scalar(dt)?)?)
         })?;
     }
     with_autocast(false, || Ok(if latent_space { x } else { x.clamp(-1.0, 1.0)? }))
@@ -308,7 +291,20 @@ pub(super) fn unpack_omni_batch(
         }
         let mut pixels = Vec::with_capacity(b * ctx_elems);
         window.append_contexts(&batch.frames_u8, off, starts, &mut pixels);
-        u8_pixels_to_neg_one_tensor(pixels, [b, c_z * l, h, w], device)
+        let shape = [b, c_z * l, h, w];
+        if device.is_cpu() {
+            return Tensor::from_vec(
+                pixels.into_iter().map(|v| U8_TO_NEG_ONE_LUT[v as usize]).collect(),
+                shape,
+            );
+        }
+        let _ng = no_grad();
+        with_autocast(false, || {
+            Tensor::from_vec(pixels, shape)?
+                .to_device(device)?
+                .u8_to_float_scale(2.0 / 255.0, DType::F32)?
+                .sub_scalar(1.0)
+        })
     })?;
 
     Ok((
@@ -379,8 +375,7 @@ pub(super) fn apply_self_forcing(
     let use_prior = model.object_prior.is_some();
 
     for step in 0..k_steps {
-        let gt_frame = gt_ctx.narrow(1, c_z * (l - k_steps + step), c_z)?;
-        let gt_f32 = if gt_frame.dtype() == DType::F32 { gt_frame } else { gt_frame.to_dtype(DType::F32)? };
+        let gt_f32 = match_dtype(&gt_ctx.narrow(1, c_z * (l - k_steps + step), c_z)?, DType::F32)?;
         let selected_lanes: Vec<u32> = chain.masks[step]
             .iter()
             .enumerate()

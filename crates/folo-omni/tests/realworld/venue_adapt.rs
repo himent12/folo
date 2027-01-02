@@ -313,10 +313,7 @@ fn adapt_group_norm_affine_transactional_rollback_on_invalid_input_inf_nan_and_s
 
     let cls_bias = find_param(&model, "detect_head.cls.p3.out.bias");
     for bad_val in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-        {
-            let _ng = no_grad();
-            cls_bias.fill_assign(bad_val).unwrap();
-        }
+        copy_no_grad(&cls_bias, &Tensor::full(cls_bias.dims(), bad_val));
         let before_bad = snapshot_param_bits(&model);
         assert!(adapt_group_norm_affine(&mut model, &valid_frames, &cfg).is_err());
         assert!(model.is_training() && snapshot_param_bits(&model) == before_bad);
@@ -340,7 +337,7 @@ fn adapt_works_inside_no_grad_o2o_and_reports_batch_size_invariant_entropy() {
 
     let mut m1 = make_tiny_model(disc_act(4), 2, 0, false, 828);
     boost_cls_bias(&m1, -1.2);
-    let mut m2 = m1.clone_weights().unwrap();
+    let mut m2 = clone_w(&m1);
     let mixed_frames = vec![
         Image::new(32, 32, [0, 0, 0]),
         make_test_image(32, 32, 1),

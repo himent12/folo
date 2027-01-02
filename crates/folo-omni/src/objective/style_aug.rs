@@ -41,13 +41,12 @@ pub fn mix_feature_style(feat: &Tensor, prob: f32, alpha: f32, rng: &mut Rng) ->
         return Ok(feat.clone());
     }
 
-    let mut selected = vec![false; b];
+    let mut selected = Vec::with_capacity(b);
     let mut selected_count = 0usize;
-    for s in &mut selected {
-        if rng.next_f32() < prob {
-            *s = true;
-            selected_count += 1;
-        }
+    for _ in 0..b {
+        let sel = rng.next_f32() < prob;
+        selected.push(sel);
+        selected_count += usize::from(sel);
     }
     if selected_count == 0 {
         return Ok(feat.clone());
@@ -126,63 +125,45 @@ mod tests {
     use folo_core::{DType, Tensor, with_autocast};
 
     use super::mix_feature_style;
-    use crate::test_util::{max_diff, to_cpu_f32};
+    use crate::test_util::{max_diff, tensor_bits, to_cpu_f32};
 
     #[test]
     fn mix_feature_style_identity_determinism_and_validation() {
         let mut init_rng = Rng::seed(2101);
         let feat = Tensor::randn([3, 4, 4, 4], 0.0, 1.0, &mut init_rng);
 
-        // Exact identity & zero RNG consumption when prob == 0.0.
-        let mut r0 = Rng::seed(42);
-        let mut r0_ref = Rng::seed(42);
-        let out_p0 = mix_feature_style(&feat, 0.0, 0.3, &mut r0).unwrap();
-        assert_eq!(to_cpu_f32(&out_p0), to_cpu_f32(&feat));
-        assert_eq!(r0.next_u64(), r0_ref.next_u64(), "prob=0 must not advance rng");
-
-        // Exact identity & zero RNG consumption when B == 1.
-        let feat_b1 = Tensor::randn([1, 4, 4, 4], 0.0, 1.0, &mut init_rng);
-        let mut r1 = Rng::seed(99);
-        let mut r1_ref = Rng::seed(99);
-        let out_b1 = mix_feature_style(&feat_b1, 1.0, 0.5, &mut r1).unwrap();
-        assert_eq!(to_cpu_f32(&out_b1), to_cpu_f32(&feat_b1));
-        assert_eq!(r1.next_u64(), r1_ref.next_u64(), "B=1 must not advance rng");
+        // Exact identity & zero RNG consumption when prob == 0.0 or B == 1.
+        for (inp, prob, alpha, seed) in [
+            (feat.clone(), 0.0, 0.3, 42u64),
+            (Tensor::randn([1, 4, 4, 4], 0.0, 1.0, &mut init_rng), 1.0, 0.5, 99),
+        ] {
+            let (mut r, mut r_ref) = (Rng::seed(seed), Rng::seed(seed));
+            assert_eq!(to_cpu_f32(&mix_feature_style(&inp, prob, alpha, &mut r).unwrap()), to_cpu_f32(&inp));
+            assert_eq!(r.next_u64(), r_ref.next_u64(), "must not advance rng");
+        }
 
         // Deterministic seeding: identical seeds -> bit-identical output; different seeds -> distinct.
         let out_a = mix_feature_style(&feat, 1.0, 0.5, &mut Rng::seed(777)).unwrap();
         let out_b = mix_feature_style(&feat, 1.0, 0.5, &mut Rng::seed(777)).unwrap();
         let out_c = mix_feature_style(&feat, 1.0, 0.5, &mut Rng::seed(778)).unwrap();
-        let (va, vb, vc, vf) =
-            (to_cpu_f32(&out_a), to_cpu_f32(&out_b), to_cpu_f32(&out_c), to_cpu_f32(&feat));
-        assert_eq!(
-            va.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            vb.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
-        assert!(max_diff(&out_a, &feat) > 1e-3, "MixStyle with prob=1 must perturb batch stats");
-        assert!(va != vc, "different seeds should produce different mixed outputs");
-        assert!(vf.iter().all(|v| v.is_finite()) && va.iter().all(|v| v.is_finite()));
+        assert_eq!(tensor_bits(&out_a), tensor_bits(&out_b));
+        assert!(max_diff(&out_a, &feat) > 1e-3 && to_cpu_f32(&out_a) != to_cpu_f32(&out_c));
+        assert!(to_cpu_f32(&feat).iter().chain(&to_cpu_f32(&out_a)).all(|v| v.is_finite()));
 
         // Partial-selection rows stay bit-identical on unselected rows when prob < 1.0.
         let feat4 = Tensor::randn([4, 4, 4, 4], 0.0, 1.0, &mut Rng::seed(2102));
         let out_half = mix_feature_style(&feat4, 0.5, 0.4, &mut Rng::seed(1234)).unwrap();
         assert_eq!(out_half.dims(), feat4.dims());
-        let (v_in, v_out) = (to_cpu_f32(&feat4), to_cpu_f32(&out_half));
-        assert!(v_out.iter().all(|v| v.is_finite()));
-        let row_len = 4 * 4 * 4;
-        let (mut same_rows, mut diff_rows) = (0usize, 0usize);
-        for r in 0..4 {
-            let a = &v_in[r * row_len..(r + 1) * row_len];
-            let b = &v_out[r * row_len..(r + 1) * row_len];
-            if a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()) {
-                same_rows += 1;
-            } else {
-                diff_rows += 1;
-            }
-        }
-        assert!(
-            same_rows > 0 && diff_rows > 0,
-            "expected partial selection with bit-identical unselected rows and perturbed selected rows (same={same_rows}, diff={diff_rows})"
-        );
+        assert!(to_cpu_f32(&out_half).iter().all(|v| v.is_finite()));
+        let (b_in, b_out) = (tensor_bits(&feat4), tensor_bits(&out_half));
+        let same_rows = b_in
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .zip(b_out.as_chunks::<64>().0.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        assert!(same_rows > 0 && same_rows < 4, "same_rows={same_rows}");
 
         // Extreme finite F16 inputs must remain finite after F16 cast (clamped to [-65504, 65504]).
         let extreme = Tensor::from_slice(
@@ -193,11 +174,7 @@ mod tests {
         .to_dtype(DType::F16)
         .unwrap();
         let out_f16 = mix_feature_style(&extreme, 1.0, 0.3, &mut Rng::seed(1)).unwrap();
-        assert_eq!(out_f16.dtype(), DType::F16);
-        assert!(
-            to_cpu_f32(&out_f16).iter().all(|v| v.is_finite()),
-            "extreme finite F16 MixStyle output must stay finite"
-        );
+        assert!(out_f16.dtype() == DType::F16 && to_cpu_f32(&out_f16).iter().all(|v| v.is_finite()));
 
         // Validation guards.
         let mut dummy = Rng::seed(1);

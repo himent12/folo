@@ -6,7 +6,7 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_vision::model::v2::HeadOutputV2;
 
 use super::flow_losses::scale_perception_ctx_grad;
-use super::loss_helpers::{match_dtype, to_device_f32};
+use super::loss_helpers::{encode_clean_neck, match_dtype, to_device_f32};
 use super::style_aug::mix_neck_features;
 use crate::error::Result;
 use crate::model::encoder::NeckInputs;
@@ -73,54 +73,24 @@ pub(super) fn index_select_batch_amp_safe(t: &Tensor, idx: &Tensor) -> Result<Te
     }
 }
 
-fn select_perception_ctx(
-    ctx: &OmniPerceptionContext,
-    idx: &Tensor,
-    selected_len: usize,
-    batch: usize,
-) -> Result<OmniPerceptionContext> {
-    if selected_len == batch {
-        return Ok(ctx.clone());
-    }
-    ctx.try_map(|t| index_select_batch_amp_safe(t, idx))
-}
-
-fn select_perception_ctx_no_grad(
-    ctx: &OmniPerceptionContext,
-    idx: &Tensor,
-    selected_len: usize,
-    batch: usize,
-) -> Result<OmniPerceptionContext> {
-    if selected_len == batch {
-        return Ok(detach_perception_ctx(ctx));
-    }
-    ctx.try_map(|t| Ok(t.detach().index_select(0, idx)?))
-}
-
-fn merge_perception_ctx_no_grad(
+fn merge_perception_ctx(
     clean_full: &OmniPerceptionContext,
     corrupt_sub: &OmniPerceptionContext,
     corrupt_lanes: &[u32],
     batch: usize,
     device: Device,
+    detached: bool,
 ) -> Result<OmniPerceptionContext> {
     let m_idx = override_merge_idx(corrupt_lanes, batch, device)?;
     clean_full.try_zip_map(corrupt_sub, |clean, corr| {
-        let c0 = clean.detach();
-        let c1 = match_dtype(&corr.detach(), c0.dtype())?;
-        Ok(Tensor::cat(&[c0, c1], 0)?.index_select(0, &m_idx)?)
+        if detached {
+            let c0 = clean.detach();
+            let c1 = match_dtype(&corr.detach(), c0.dtype())?;
+            Ok(Tensor::cat(&[c0, c1], 0)?.index_select(0, &m_idx)?)
+        } else {
+            merge_amp_safe(clean, corr, &m_idx, device)
+        }
     })
-}
-
-fn merge_perception_ctx_live(
-    clean_full: &OmniPerceptionContext,
-    corrupt_sub: &OmniPerceptionContext,
-    corrupt_lanes: &[u32],
-    batch: usize,
-    device: Device,
-) -> Result<OmniPerceptionContext> {
-    let m_idx = override_merge_idx(corrupt_lanes, batch, device)?;
-    clean_full.try_zip_map(corrupt_sub, |clean, corr| merge_amp_safe(clean, corr, &m_idx, device))
 }
 
 /// Output of [`extract_perception_and_optional_head`].
@@ -323,11 +293,7 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
                 let corr_pctx =
                     model.extract_perception_context_with_prev_n3(&ctx_sub, prev_n3_sub.as_ref())?;
                 let clean_full = perception_ctx.expect("perception_ctx extracted when object_prior");
-                if detached {
-                    merge_perception_ctx_no_grad(clean_full, &corr_pctx, &corr_lanes, batch, device)?
-                } else {
-                    merge_perception_ctx_live(clean_full, &corr_pctx, &corr_lanes, batch, device)?
-                }
+                merge_perception_ctx(clean_full, &corr_pctx, &corr_lanes, batch, device, detached)?
             };
             Some(if detached { raw } else { scale_perception_ctx_grad(&raw, prior_grad_scale)? })
         } else if detached {
@@ -391,7 +357,15 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
             let act_ch = action_in.index_select(0, &ch_idx)?;
             let mem_det_ch = memory.map(|m| m.detach().index_select(0, &ch_idx)).transpose()?;
             let pctx_ch = if mcfg.object_prior {
-                perception_ctx.map(|p| select_perception_ctx_no_grad(p, &ch_idx, k_ch, batch)).transpose()?
+                perception_ctx
+                    .map(|p| {
+                        if k_ch == batch {
+                            Ok(detach_perception_ctx(p))
+                        } else {
+                            p.try_map(|t| Ok(t.detach().index_select(0, &ch_idx)?))
+                        }
+                    })
+                    .transpose()?
             } else {
                 None
             };
@@ -484,9 +458,7 @@ pub(super) fn build_target_neck_reusing_clean_rows(
         });
     }
     if corr_idx.len() == b {
-        let x1_cast = match_dtype(x1_f32, model.weight_dtype())?;
-        let pyr_next = model.encoder.forward_neck_inputs_opt(&x1_cast, false)?;
-        return model.neck.forward_from_inputs_opt(&pyr_next, false);
+        return encode_clean_neck(model, x1_f32);
     }
 
     let dev = x1_f32.device();
@@ -545,7 +517,7 @@ pub(super) fn compute_causal_high_t_future_pyramid(
     let act_hi = pick(action_in)?;
     let mem_hi = memory.map(pick).transpose()?;
     let pctx_hi = match (perception_ctx, &idx_dev) {
-        (Some(p), Some(idx)) => Some(select_perception_ctx(p, idx, k, batch)?),
+        (Some(p), Some(idx)) => Some(p.try_map(|t| index_select_batch_amp_safe(t, idx))?),
         (Some(p), None) => Some(p.clone()),
         (None, _) => None,
     };

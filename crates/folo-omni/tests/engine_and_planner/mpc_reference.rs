@@ -1,6 +1,5 @@
 //! Planner results against rollouts that download and score every step on its own.
 
-use folo_core::with_no_grad;
 use folo_data::mix_seed;
 use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead, WorldValueHeadConfig};
 
@@ -8,25 +7,20 @@ use super::*;
 
 const SEED: u64 = 23;
 
-fn objectives() -> Vec<OmniPlanObjective> {
-    let class = |s: &str| s.to_string();
-    vec![
-        OmniPlanObjective::NeuralReward { weight: 1.0 },
-        OmniPlanObjective::Approach {
-            actor_class: class("actor"),
-            target_class: class("target"),
-            weight: 2.0,
-        },
-        OmniPlanObjective::KeepVisible { class_name: class("hazard"), bonus: 0.5 },
-    ]
-}
-
 fn config(planner: PlannerConfig) -> OmniPlannerConfig {
     let planner = planner.with_seed(SEED).with_discount(0.9).with_terminal_penalty(1.5);
-    let mut cfg = plan_cfg(planner, objectives()).with_nms(NmsConfig { conf: 1e-3, ..permissive_nms() });
-    cfg.horizon_reliability_decay = 0.1;
-    cfg.confidence_weighted_objectives = true;
-    cfg
+    let objs = vec![
+        OmniPlanObjective::NeuralReward { weight: 1.0 },
+        OmniPlanObjective::Approach {
+            actor_class: "actor".into(),
+            target_class: "target".into(),
+            weight: 2.0,
+        },
+        OmniPlanObjective::KeepVisible { class_name: "hazard".into(), bonus: 0.5 },
+    ];
+    set_fields!(plan_cfg(planner, objs).with_nms(NmsConfig { conf: 1e-3, ..permissive_nms() });
+        horizon_reliability_decay = 0.1, confidence_weighted_objectives = true,
+    )
 }
 
 fn frames() -> [Image; 2] {
@@ -138,7 +132,7 @@ fn exhaustive_search_shares_prefixes_and_matches_full_rollouts() {
     // A beam wide enough to keep every prefix sees the same sequences under the same replica seeds.
     let replicas = |planner| {
         let cfg = config(planner).with_uncertainty_replicas(3).with_flow_uncertainty_beta(0.5);
-        planner_eng(model.clone_weights().unwrap(), 3, 1, false, 5, disc_space(2), cfg)
+        planner_eng(clone_w(&model), 3, 1, false, 5, disc_space(2), cfg)
             .plan_from_context_frames_report(&frames())
             .unwrap()
     };
@@ -155,9 +149,9 @@ fn exhaustive_search_shares_prefixes_and_matches_full_rollouts() {
 fn non_finite_scores_fail_every_search_and_leave_the_engine_usable() {
     let model = make_tiny_model(disc_act(4), 2, 4, false, 805);
     let bias = find_param(&model, "dynamics.reward_done_head.reward_out.bias");
-    let clean = Tensor::from_vec(to_cpu_f32(&bias), bias.dims()).unwrap();
+    let clean = t_f32(&to_cpu_f32(&bias), bias.dims());
     let mut root = {
-        let mut engine = batched_eng(model.clone_weights().unwrap(), 1, 1, true, 5);
+        let mut engine = batched_eng(clone_w(&model), 1, 1, true, 5);
         engine.reset_broadcast(&frames(), &[], Some(1)).unwrap();
         engine.fork_state().branch_state(0).unwrap()
     };
@@ -169,19 +163,19 @@ fn non_finite_scores_fail_every_search_and_leave_the_engine_usable() {
         [PlannerConfig::cem(2, 4, 2, 1), PlannerConfig::beam_search(2, 1), PlannerConfig::exhaustive(2)]
     {
         planner.set_config(config(search)).unwrap();
-        with_no_grad(|| bias.copy_from(&Tensor::full(bias.dims(), f32::NAN)).unwrap());
+        copy_no_grad(&bias, &Tensor::full(bias.dims(), f32::NAN));
         let err = planner.plan_from_context_frames(&frames()).unwrap_err().to_string();
         assert!(err.contains("non-finite"), "{err}");
-        with_no_grad(|| bias.copy_from(&clean).unwrap());
+        copy_no_grad(&bias, &clean);
     }
     // The bad score must also surface before a later step overflows the counters of a caller's state.
-    with_no_grad(|| bias.copy_from(&Tensor::full(bias.dims(), f32::NAN)).unwrap());
+    copy_no_grad(&bias, &Tensor::full(bias.dims(), f32::NAN));
     for search in [PlannerConfig::cem(3, 4, 2, 1), PlannerConfig::beam_search(1, 1).with_action_repeat(3)] {
         planner.set_config(config(search)).unwrap();
         let err = planner.plan_from_state(&root).unwrap_err().to_string();
         assert!(err.contains("non-finite"), "{err}");
     }
-    with_no_grad(|| bias.copy_from(&clean).unwrap());
+    copy_no_grad(&bias, &clean);
 
     planner.set_config(config(PlannerConfig::cem(2, 4, 2, 1))).unwrap();
     planner.reset_warm_start();
@@ -203,8 +197,9 @@ fn search_waits_once_per_iteration_and_shares_prefixes() {
             disc_space(4),
             config(planner.with_warm_start(false)).with_value_weight(0.5),
         );
-        let critic = WorldValueHeadConfig::new(3).with_channels(vec![8, 16]);
-        let critic = WorldValueHead::new(critic, &mut Rng::seed(7)).unwrap();
+        let critic =
+            WorldValueHead::new(WorldValueHeadConfig::new(3).with_channels(vec![8, 16]), &mut Rng::seed(7))
+                .unwrap();
         p.set_value_head(Some(to_dev_eval(critic, dev))).unwrap();
         for _ in 0..3 {
             p.plan_from_context_frames(&frames()).unwrap();

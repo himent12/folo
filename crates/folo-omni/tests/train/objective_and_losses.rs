@@ -17,7 +17,7 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
 
     let w_obj =
         build_object_weight_map(&[vec![center], vec![center]], 32, 32, 0.0, 3.0, Device::Cpu).unwrap();
-    let wv = w_obj.to_vec::<f32>().unwrap();
+    let wv = f32_vec(&w_obj);
     assert_eq!(w_obj.dims(), [2, 1, 32, 32]);
     assert!((wv.iter().map(|&v| v as f64).sum::<f64>() / wv.len() as f64 - 1.0).abs() < 1e-5);
     assert!(((wv[16 * 32 + 16] / wv[0]) - 4.0).abs() < 1e-4);
@@ -36,21 +36,15 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
         .unwrap()
         .mean_all()
         .unwrap();
-    let gv = mse
-        .add(&charb.mul_scalar(0.10).unwrap())
-        .unwrap()
-        .backward()
-        .unwrap()
-        .get(&pred_leaf)
-        .unwrap()
-        .to_vec::<f32>()
-        .unwrap();
+    let gv = f32_vec(
+        mse.add(&charb.mul_scalar(0.10).unwrap()).unwrap().backward().unwrap().get(&pred_leaf).unwrap(),
+    );
     assert!(((gv[16 * 32 + 16].abs() / gv[0].abs()) - 4.0).abs() < 1e-3);
 
     // 2. Motion salience + combine_object_and_motion_weight_map invariants & edge cases.
     let zero_f = Tensor::zeros([2, 3, 32, 32]);
     let sal_static = build_motion_salience_map(&zero_f, &zero_f).unwrap();
-    assert!(!sal_static.requires_grad() && sal_static.to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0));
+    assert!(!sal_static.requires_grad() && f32_vec(&sal_static).iter().all(|&v| v == 0.0));
     let mut x1_buf = vec![0.0f32; 2 * 3 * 32 * 32];
     for ch in 0..3 {
         for py in 12..16 {
@@ -58,10 +52,10 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
         }
     }
     let sal = build_motion_salience_map(&Tensor::from_vec(x1_buf, [2, 3, 32, 32]).unwrap(), &zero_f).unwrap();
-    let sv = sal.to_vec::<f32>().unwrap();
+    let sv = f32_vec(&sal);
     assert!(sv[0] == 0.0 && (sv[14 * 32 + 14] - 1.0).abs() < 1e-5);
     let w_joint = combine_object_and_motion_weight_map(&w_obj, &sal, 2.0).unwrap();
-    let jv = w_joint.to_vec::<f32>().unwrap();
+    let jv = f32_vec(&w_joint);
     assert!(
         !w_joint.requires_grad()
             && (jv.iter().map(|&v| v as f64).sum::<f64>() / jv.len() as f64 - 1.0).abs() < 1e-5
@@ -78,16 +72,10 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
     assert!(out0.dtype() == DType::F32 && !out0.requires_grad());
     let mut spike = vec![0.0f32; 16];
     spike[5] = 1.0;
-    let out_huge = comb(&o14, &Tensor::from_vec(spike, [1, 1, 4, 4]).unwrap(), 1e37).to_vec::<f32>().unwrap();
+    let out_huge = f32_vec(&comb(&o14, &Tensor::from_vec(spike, [1, 1, 4, 4]).unwrap(), 1e37));
     assert!(out_huge.iter().all(|v| v.is_finite()) && (out_huge[5] - 16.0).abs() < 1e-4);
-    assert!(comb(&z14, &z14, 2.0).to_vec::<f32>().unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-6));
-    assert!(
-        comb(&Tensor::full([1, 1, 4, 4], f32::NAN), &z14, 2.0)
-            .to_vec::<f32>()
-            .unwrap()
-            .iter()
-            .any(|v| v.is_nan())
-    );
+    assert!(f32_vec(&comb(&z14, &z14, 2.0)).iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    assert!(f32_vec(&comb(&Tensor::full([1, 1, 4, 4], f32::NAN), &z14, 2.0)).iter().any(|v| v.is_nan()));
 
     // 3. Pseudo-saliency (divisible + non-divisible [4,4] -> [10,10]).
     let (mut s3_data, mut br_data) = (vec![0.0f32; 32], vec![0.0f32; 16]);
@@ -98,13 +86,12 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
         3.0,
     )
     .unwrap();
-    let psv = w_ps.to_vec::<f32>().unwrap();
+    let psv = f32_vec(&w_ps);
     assert!(!w_ps.requires_grad() && ((psv[10 * 32 + 10] / psv[0]) - 4.0).abs() < 1e-4);
-    let w_nd =
-        build_pseudo_saliency_weight_map(&Tensor::from_vec(br_data, [1, 1, 4, 4]).unwrap(), [10, 10], 3.0)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
+    let w_nd = f32_vec(
+        &build_pseudo_saliency_weight_map(&Tensor::from_vec(br_data, [1, 1, 4, 4]).unwrap(), [10, 10], 3.0)
+            .unwrap(),
+    );
     assert!(((w_nd[99] / w_nd[0]) - 4.0).abs() < 1e-4);
 
     // 4. Finite-difference grad checks: weighted flow + edge, Laplacian (16x16 & 7x7), straight-flow, JEPA cosine.
@@ -112,10 +99,7 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
     let gc1 = |x: &Tensor, f: &dyn Fn(&Tensor) -> folo_core::Result<Tensor>| {
         grad_check_with(|xs| f(&xs[0]), std::slice::from_ref(x), &gc).unwrap();
     };
-    let (pred16, tgt16) = (
-        Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng),
-    );
+    let (pred16, tgt16) = (randn([1, 3, 16, 16], 0.5, &mut rng), randn([1, 3, 16, 16], 0.5, &mut rng));
     let w16 = build_object_weight_map(&[vec![center]], 16, 16, 2.0, 3.0, Device::Cpu).unwrap();
     gc1(&pred16, &|x| {
         let err = x.sub(&tgt16)?;
@@ -130,33 +114,27 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
         mse.add(&l1.mul_scalar(0.10)?)?.add(&edge.mul_scalar(0.20)?)
     });
 
-    let err7 = Tensor::randn([1, 2, 7, 7], 0.0, 0.5, &mut rng);
+    let err7 = randn([1, 2, 7, 7], 0.5, &mut rng);
     let w7 = build_object_weight_map(&[vec![center]], 7, 7, 1.0, 2.0, Device::Cpu).unwrap();
     for (x_in, w_in) in [(&pred16, &w16), (&err7, &w7)] {
         gc1(x_in, &|x| Ok(laplacian_pyramid_flow_loss(x, w_in).unwrap()));
     }
     for (t, w) in [
         (Tensor::full([1, 3, 16, 16], 0.75), Tensor::ones([1, 1, 16, 16])),
-        (Tensor::randn([1, 3, 1, 1], 0.0, 0.5, &mut rng), Tensor::ones([1, 1, 1, 1])),
+        (randn([1, 3, 1, 1], 0.5, &mut rng), Tensor::ones([1, 1, 1, 1])),
     ] {
         assert_eq!(laplacian_pyramid_flow_loss(&t, &w).unwrap().item::<f32>().unwrap(), 0.0);
     }
     gc1(&pred16, &|x| Ok(straight_flow_loss(x, &tgt16, &w16).unwrap()));
 
-    let mk_pyr = |r: &mut Rng| {
-        [
-            Tensor::randn([2, 6, 4, 4], 0.0, 0.5, r),
-            Tensor::randn([2, 8, 2, 2], 0.0, 0.5, r),
-            Tensor::randn([2, 8, 1, 1], 0.0, 0.5, r),
-        ]
-    };
-    let [f3, f4, f5] = mk_pyr(&mut rng);
-    let [tn3, tn4, tn5] = mk_pyr(&mut rng);
+    let mk_pyr =
+        |r: &mut Rng| [randn([2, 6, 4, 4], 0.5, r), randn([2, 8, 2, 2], 0.5, r), randn([2, 8, 1, 1], 0.5, r)];
+    let ([f3, f4, f5], [tn3, tn4, tn5]) = (mk_pyr(&mut rng), mk_pyr(&mut rng));
     let mk_fp = |a: &[Tensor]| FuturePyramid { f3: a[0].clone(), f4: a[1].clone(), f5: a[2].clone() };
     let mk_nk =
         |a: [Tensor; 3]| OmniNeckFeatures { n2: None, n3: a[0].clone(), n4: a[1].clone(), n5: a[2].clone() };
     let jepa_tgt = mk_nk([tn3, tn4, tn5]);
-    let w4d = Tensor::from_slice(&[0.5f32, 0.9], [2, 1, 1, 1]).unwrap();
+    let w4d = t_f32(&[0.5, 0.9], [2, 1, 1, 1]);
     grad_check_with(
         |xs| Ok(jepa_future_feat_loss(&mk_fp(xs), &jepa_tgt, &w4d, 0.5).unwrap()),
         &[f3.clone(), f4.clone(), f5.clone()],
@@ -171,7 +149,7 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
             .unwrap();
         assert_eq!(loss.item::<f32>().unwrap(), 0.0);
         let gs = loss.backward().unwrap();
-        assert!(ls.iter().all(|l| gs.get(l).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0)));
+        assert!(ls.iter().all(|l| f32_vec(gs.get(l).unwrap()).iter().all(|&v| v == 0.0)));
     }
     let lf = [&f3, &f4, &f5].map(|t| t.detach().requires_grad_());
     let f16 = |t: &Tensor| t.to_dtype(DType::F16).unwrap();
@@ -182,7 +160,7 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
     };
     assert!(f16_loss.dtype() == DType::F32 && f16_loss.item::<f32>().unwrap().is_finite());
     let f16_gs = f16_loss.backward().unwrap();
-    assert!(lf.iter().all(|l| f16_gs.get(l).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite())));
+    assert!(lf.iter().all(|l| f32_vec(f16_gs.get(l).unwrap()).iter().all(|v| v.is_finite())));
 }
 
 #[test]
@@ -194,12 +172,13 @@ fn joint_step_gate_adapter_grad_checks_shortcut_straight_laplacian_and_jepa_ema(
     freeze_model(&teacher);
 
     let mut rng = Rng::seed(15);
-    let x1 = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let act = Tensor::from_vec(vec![1u32, 2, 3, 4], [2, 2]).unwrap();
-    let rew = Tensor::from_vec(vec![0.5f32, -0.25], [2]).unwrap();
-    let done = Tensor::from_vec(vec![0u8, 1], [2]).unwrap();
-    let boxes = vec![vec![mk_box(0, 0.4, 0.4, 0.25, 0.25)], vec![mk_box(2, 0.65, 0.55, 0.25, 0.25)]];
+    let (x1, ctx, _, _) = step_inputs(2, 2, 0, &mut rng);
+    let (act, rew, done) = (
+        t_u32(&[1, 2, 3, 4], [2, 2]),
+        t_f32(&[0.5, -0.25], [2]),
+        Tensor::from_vec(vec![0u8, 1], [2]).unwrap(),
+    );
+    let boxes = tiny_boxes(&[(0, 0.4, 0.4, 0.25, 0.25), (2, 0.65, 0.55, 0.25, 0.25)]);
 
     // 1. Full Joint step: all terms finite & positive + grads on future_adapter, predictive_gate, iou_out.
     let obj = OmniObjective::new(set_fields!(clean_obj_cfg();
@@ -255,17 +234,12 @@ fn joint_step_gate_adapter_grad_checks_shortcut_straight_laplacian_and_jepa_ema(
 
     // 2. Direct finite-difference grad checks on PredictiveFusionGate::p3 and FuturePyramidAdapter::forward.
     let gate = model.predictive_gate.as_ref().unwrap();
-    {
-        let _ng = no_grad();
-        gate.p3.gamma.copy_from(&Tensor::randn(gate.p3.gamma.dims(), 0.0, 0.3, &mut rng)).unwrap();
-    }
+    copy_no_grad(&gate.p3.gamma, &randn(gate.p3.gamma.dims(), 0.3, &mut rng));
     let gc = GradCheck { eps: 1e-3, atol: 3e-3, rtol: 3e-2, max_checks: 16, seed: 77 };
-    let (n3, f3) =
-        (Tensor::randn([1, 48, 4, 4], 0.0, 0.5, &mut rng), Tensor::randn([1, 48, 4, 4], 0.0, 0.5, &mut rng));
+    let (n3, f3) = (randn([1, 48, 4, 4], 0.5, &mut rng), randn([1, 48, 4, 4], 0.5, &mut rng));
     grad_check_with(|xs| gate.p3.forward(&xs[0], &xs[1]).unwrap().square()?.mean_all(), &[n3, f3], &gc)
         .unwrap();
-    let (d3, cond) =
-        (Tensor::randn([1, 64, 4, 4], 0.0, 0.4, &mut rng), Tensor::randn([1, 64], 0.0, 0.4, &mut rng));
+    let (d3, cond) = (randn([1, 64, 4, 4], 0.4, &mut rng), randn([1, 64], 0.4, &mut rng));
     grad_check_with(
         |xs| {
             let fp = model.future_adapter.forward(&xs[0], &xs[1]).unwrap();
@@ -327,7 +301,7 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
 
     // 1. Frame corruption determinism, non-mutation, zero-dim guard, pixel vs latent unboundedness,
     //    and small-entity knockout with zero edge leakage.
-    let x1 = Tensor::randn([6, 3, 32, 32], 0.0, 0.5, &mut Rng::seed(202)).clamp(-1.0, 1.0).unwrap();
+    let x1 = randn_clamped([6, 3, 32, 32], 0.5, &mut Rng::seed(202));
     let (same, d0) = corrupt_target_frames(&x1, 0.0, &mut Rng::seed(1)).unwrap();
     assert!(!d0);
     assert_bits_eq(&x1, &same, "prob=0");
@@ -344,51 +318,39 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
     sb.extend((0..8).map(|i| mk_box(1, 0.1 + i as f32 * 0.1, 0.15, 8.0 / 64.0, 6.0 / 64.0)));
     let boxes = vec![sb; 4];
     assert!(corrupt_target_frames_with_boxes(&bright, Some(&boxes[..2]), 1.0, &mut Rng::seed(1)).is_err());
+    let ko_fn = |p: f32, kp: f32, seed: u64| {
+        corrupt_target_frames_with_small_entity_knockout(
+            &bright,
+            Some(&boxes),
+            p,
+            kp,
+            true,
+            &mut Rng::seed(seed),
+        )
+        .unwrap()
+    };
     let (leg, ld) =
         corrupt_target_frames_with_boxes_in_space(&bright, Some(&boxes), 0.75, true, &mut Rng::seed(8501))
             .unwrap();
-    let (k0, kd) = corrupt_target_frames_with_small_entity_knockout(
-        &bright,
-        Some(&boxes),
-        0.75,
-        0.0,
-        true,
-        &mut Rng::seed(8501),
-    )
-    .unwrap();
+    let (k0, kd) = ko_fn(0.75, 0.0, 8501);
     assert_eq!(ld, kd);
     assert_bits_eq(&leg, &k0, "knockout=0 matches legacy");
-    let (ko, kdid) = corrupt_target_frames_with_small_entity_knockout(
-        &bright,
-        Some(&boxes),
-        1.0,
-        1.0,
-        true,
-        &mut Rng::seed(8502),
-    )
-    .unwrap();
-    let kov = ko.to_vec::<f32>().unwrap();
+    let (ko, kdid) = ko_fn(1.0, 1.0, 8502);
+    let kov = f32_vec(&ko);
     assert!(kdid);
     for bi in 0..4 {
         for py in 28..36 {
-            assert!(
-                kov[bi * 3 * 4096 + py * 64 + 28..bi * 3 * 4096 + py * 64 + 36]
-                    .iter()
-                    .all(|&v| (v + 1.0).abs() < 1e-6 || v.abs() < 1e-6)
-            );
+            let row = &kov[bi * 3 * 4096 + py * 64 + 28..bi * 3 * 4096 + py * 64 + 36];
+            assert!(row.iter().all(|&v| (v + 1.0).abs() < 1e-6 || v.abs() < 1e-6));
         }
     }
 
     // Out-of-[-1,1] tensor: uncorrupted lanes stay bit-exact; pixel noise clamps to [-1,1], latent stays unbounded.
     let sl = 3 * 8 * 8;
     let raw: Vec<f32> = (0..16 * sl).map(|i| if i % 2 == 0 { 2.5 } else { -3.0 }).collect();
-    let x_big = Tensor::from_slice(&raw, [16, 3, 8, 8]).unwrap();
+    let x_big = t_f32(&raw, [16, 3, 8, 8]);
     let corrupt_v = |t: &Tensor, p: f32, px: bool, seed: u64| {
-        corrupt_target_frames_with_boxes_in_space(t, None, p, px, &mut Rng::seed(seed))
-            .unwrap()
-            .0
-            .to_vec::<f32>()
-            .unwrap()
+        f32_vec(&corrupt_target_frames_with_boxes_in_space(t, None, p, px, &mut Rng::seed(seed)).unwrap().0)
     };
     let (px_v, lat_v) = (corrupt_v(&x_big, 0.5, true, 1234), corrupt_v(&x_big, 0.5, false, 1234));
     let at = |bi: usize| bi * sl..(bi + 1) * sl;
@@ -409,8 +371,7 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
             && ocfg.loss_cfg.dfl_ot_weight > 0.0
     );
     let m64 = new_model(tiny_disc_cfg([64, 64], 3, 2, 4).with_predictive_fusion(true), 91);
-    let (head, _, _) =
-        m64.forward_vision(&Tensor::randn([1, 3, 64, 64], 0.0, 0.3, &mut Rng::seed(92))).unwrap();
+    let (head, _, _) = m64.forward_vision(&randn([1, 3, 64, 64], 0.3, &mut Rng::seed(92))).unwrap();
     let tiny_gt =
         vec![ImageTargets { boxes: vec![Xyxy::new(30.0, 30.0, 34.0, 34.0)], labels: vec![0], weights: None }];
     assert!(
@@ -459,24 +420,15 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
         assert!(OmniTrainConfig { rare_class_oversample: bad_os, ..tdef.clone() }.validate(&mcfg).is_err());
     }
     for mode in [OmniTrainMode::Joint, OmniTrainMode::WorldSelfSupervised] {
-        let mut c = OmniTrainConfig {
-            mode,
-            use_ema: false,
-            objective: OmniObjectiveConfig { perceptual_loss_weight: 0.1, ..ocfg.clone() },
-            ..tdef.clone()
-        };
+        let mut c =
+            set_fields!(tdef.clone(); mode = mode, use_ema = false, objective.perceptual_loss_weight = 0.1);
         assert!(c.validate(&mcfg).is_err());
         c.use_ema = true;
         c.validate(&mcfg).unwrap();
     }
-    OmniTrainConfig {
-        mode: OmniTrainMode::VisionOnly,
-        use_ema: false,
-        objective: OmniObjectiveConfig { perceptual_loss_weight: 0.1, ..ocfg },
-        ..tdef
-    }
-    .validate(&mcfg)
-    .unwrap();
+    set_fields!(tdef; mode = OmniTrainMode::VisionOnly, use_ema = false, objective.perceptual_loss_weight = 0.1)
+        .validate(&mcfg)
+        .unwrap();
 
     // Gamma stays in no-decay `bn` group for both AdamW & MuSgd.
     for choice in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {

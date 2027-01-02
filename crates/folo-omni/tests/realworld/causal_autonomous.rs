@@ -13,7 +13,7 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
     let disc_cfg = tiny_disc_cfg([32, 32], 3, 3, 5).with_memory_channels(8).with_action_prior_head(true);
     let disc_head = ActionPriorHead::new(&disc_cfg, &mut rng).unwrap();
     let ctx_d = make_synthetic_ctx(&disc_cfg, 2, &mut rng);
-    let mem_d = Tensor::randn([2, 8, 4, 4], 0.0, 0.4, &mut rng);
+    let mem_d = randn([2, 8, 4, 4], 0.4, &mut rng);
     let act_win_a = t_u32(&[0, 2, 4, 1, 3, 0], [2, 3]);
     let act_win_b = t_u32(&[0, 2, 1, 1, 3, 4], [2, 3]); // only slot L-1 differs
     let act_win_c = t_u32(&[3, 2, 4, 1, 3, 0], [2, 3]); // past slot 0 differs
@@ -38,7 +38,7 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
     }
 
     let gc = GradCheck { eps: 5e-3, rtol: 3e-2, atol: 3e-3, max_checks: 8, seed: 5102 };
-    let w_disc = Tensor::randn([2, 5], 0.0, 0.5, &mut rng);
+    let w_disc = randn([2, 5], 0.5, &mut rng);
     let mut disc_inputs = vec![
         ctx_d.n3.clone().requires_grad_(),
         ctx_d.delta_n3.clone().requires_grad_(),
@@ -70,7 +70,7 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
             .with_action_prior_head(true);
     let cont_head = ActionPriorHead::new(&cont_cfg, &mut rng).unwrap();
     let ctx_c = make_synthetic_ctx(&cont_cfg, 2, &mut rng);
-    let mem_c = Tensor::randn([2, 4, 4, 4], 0.0, 0.4, &mut rng);
+    let mem_c = randn([2, 4, 4, 4], 0.4, &mut rng);
     let cont_a = t_f32(
         &[0.2, -0.4, 1.0, -0.1, 0.5, 1.0, 0.9, -0.9, 1.0, -0.3, 0.1, 1.0, 0.4, -0.2, 1.0, -0.8, 0.8, 1.0],
         [2, 3, 3],
@@ -89,7 +89,7 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
         assert_pairs_bits_eq(&[(&ma, &mb, "cont mean"), (&sa, &sb, "cont log_std")]);
     }
 
-    let (w_m, w_s) = (Tensor::randn([2, 2], 0.0, 0.5, &mut rng), Tensor::randn([2, 2], 0.0, 0.5, &mut rng));
+    let (w_m, w_s) = (randn([2, 2], 0.5, &mut rng), randn([2, 2], 0.5, &mut rng));
     let mut cont_inputs = vec![
         ctx_c.n3.clone().requires_grad_(),
         mem_c.clone().requires_grad_(),
@@ -120,12 +120,12 @@ fn suffix_only_action_dropout_preserves_past_slots_and_drops_last_slot() {
     let disc_in = t_u32(&[0, 1, 2, 3, 4, 0, 2, 1, 4, 1, 3, 2], [4, 3]);
     let (mut rng_a, mut rng_b) = (Rng::seed(99), Rng::seed(99));
     let kept = apply_current_action_dropout(&disc_in, &disc_cfg, 4, 3, 0.0, Device::Cpu, &mut rng_a).unwrap();
-    assert_eq!(kept.to_vec::<u32>().unwrap(), disc_in.to_vec::<u32>().unwrap());
+    assert_eq!(u32_vec(&kept), u32_vec(&disc_in));
     assert_eq!(rng_a.next_u64(), rng_b.next_u64(), "drop_prob=0 must consume zero RNG");
     let dropped =
         apply_current_action_dropout(&disc_in, &disc_cfg, 4, 3, 1.0, Device::Cpu, &mut Rng::seed(123))
             .unwrap();
-    assert_eq!(dropped.to_vec::<u32>().unwrap(), vec![0, 1, 5, 3, 4, 5, 2, 1, 5, 1, 3, 5]);
+    assert_eq!(u32_vec(&dropped), vec![0, 1, 5, 3, 4, 5, 2, 1, 5, 1, 3, 5]);
 
     let cont_in = t_f32(&[0.25, -0.5, 0.75, 0.1, -0.8, 0.9, -0.2, 0.6, 0.3, -0.4, 0.5, -0.7], [2, 3, 2]);
     let cont_drop =
@@ -149,8 +149,8 @@ fn unconditioned_cfg_bypass_matches_cfg_scale_one_bit_identically() {
     let scfg_1 = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.0);
     let scfg_2 = scfg_1.with_cfg_scale(2.0).with_cfg_rescale(0.7);
     let mk_ro = |sc| {
-        let mut e = OmniRolloutEngine::new(model.clone_weights().unwrap(), sc, 42).unwrap();
-        e.reset_frames_with_actions(&frames, &[Action::Discrete(2)], Some(42)).unwrap();
+        let mut e = OmniRolloutEngine::new(clone_w(&model), sc, 42).unwrap();
+        e.reset_frames_with_actions(&frames, &[act_d(2)], Some(42)).unwrap();
         e
     };
     let (mut e1, mut e2) = (mk_ro(scfg_1), mk_ro(scfg_2));
@@ -162,8 +162,8 @@ fn unconditioned_cfg_bypass_matches_cfg_scale_one_bit_identically() {
         ]);
     }
     let mk_b = |sc| {
-        let mut b = BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sc, 2, 42).unwrap();
-        b.reset_broadcast(&frames, &[Action::Discrete(1)], Some(42)).unwrap();
+        let mut b = BatchedOmniRolloutEngine::new(clone_w(&model), sc, 2, 42).unwrap();
+        b.reset_broadcast(&frames, &[act_d(1)], Some(42)).unwrap();
         b
     };
     let (bs1, bs2) =
@@ -202,8 +202,7 @@ fn folo_roundtrip_legacy_and_action_prior_models() {
         assert_named_tensors_close(&loaded.named_tensors(), &model.named_tensors(), 1e-7, label);
 
         let _ng = no_grad();
-        let (ctx, mem) =
-            (make_synthetic_ctx(&cfg, 1, &mut rng), Tensor::randn([1, 8, 4, 4], 0.0, 0.3, &mut rng));
+        let (ctx, mem) = (make_synthetic_ctx(&cfg, 1, &mut rng), randn([1, 8, 4, 4], 0.3, &mut rng));
         match (
             model.predict_action_prior(&ctx, Some(&mem), None).unwrap(),
             loaded.predict_action_prior(&ctx, Some(&mem), None).unwrap(),
@@ -250,10 +249,7 @@ fn temporal_detect_anticipate_autonomous_isolates_live_state() {
         let after = engine.rollout_state();
         assert_eq!((after.step, after.philox_counter), (before.step, before.philox_counter));
         assert_bits_eq(&after.context, &before.context, "live context unchanged");
-        assert_eq!(
-            after.action_history.to_vec::<u32>().unwrap(),
-            before.action_history.to_vec::<u32>().unwrap()
-        );
+        assert_eq!(u32_vec(&after.action_history), u32_vec(&before.action_history));
         assert_bits_eq(after.memory.as_ref().unwrap(), &before_mem, "live memory unchanged");
     }
 
@@ -295,10 +291,9 @@ fn tiny_arena_action_prior_and_suffix_dropout_convergence_and_autonomous_rollout
         .collect();
     assert!(ap_losses.last().unwrap() < ap_losses.first().unwrap(), "ap_losses: {ap_losses:?}");
 
-    let trained = trainer.model().clone_weights().unwrap();
-    trained.eval();
+    let trained = clone_eval_on(trainer.model(), Device::Cpu, DType::F32);
     let frames = test_images(32, 32, &[3, 4]);
-    let auto_steps = rollout_reset(trained.clone_weights().unwrap(), &frames, 2, true, 77)
+    let auto_steps = rollout_reset(clone_w(&trained), &frames, 2, true, 77)
         .rollout_autonomous(3, AutonomousForecastMode::Auto)
         .unwrap();
     assert!(
@@ -439,8 +434,8 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
         b
     };
 
-    let mut eng = mk_ro(model.clone_weights().unwrap(), scfg_cfg, 1, 91);
-    let s1 = eng.step(&Action::Discrete(2)).unwrap();
+    let mut eng = mk_ro(clone_w(&model), scfg_cfg, 1, 91);
+    let s1 = eng.step(&act_d(2)).unwrap();
     let s2 = eng.step_unconditioned().unwrap();
     let (s3, a3) = eng.step_autonomous(AutonomousForecastMode::Auto).unwrap();
     let s4 = eng.step_unconditioned().unwrap();
@@ -449,10 +444,8 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
     for st in [&s1, &s2, &s3, &s4, &s5] {
         assert_all_finite(&st.frame, "GPU single step");
     }
-    let (mut u_cfg, mut u_plain) = (
-        mk_ro(model.clone_weights().unwrap(), scfg_cfg, 0, 77),
-        mk_ro(model.clone_weights().unwrap(), scfg_no_cfg, 0, 77),
-    );
+    let (mut u_cfg, mut u_plain) =
+        (mk_ro(clone_w(&model), scfg_cfg, 0, 77), mk_ro(clone_w(&model), scfg_no_cfg, 0, 77));
     close(
         &u_cfg.step_unconditioned().unwrap().frame,
         &u_plain.step_unconditioned().unwrap().frame,
@@ -460,7 +453,7 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
         "GPU single",
     );
 
-    let mut beng = mk_bat(model.clone_weights().unwrap(), scfg_cfg, 91);
+    let mut beng = mk_bat(clone_w(&model), scfg_cfg, 91);
     for st in [
         beng.step_batch(&disc_acts(&[0, 1])).unwrap(),
         beng.step_batch_unconditioned().unwrap(),
@@ -470,8 +463,7 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
     ] {
         assert_all_finite(st.frames.as_ref().unwrap(), "GPU batched step");
     }
-    let (mut bu_cfg, mut bu_plain) =
-        (mk_bat(model.clone_weights().unwrap(), scfg_cfg, 77), mk_bat(model, scfg_no_cfg, 77));
+    let (mut bu_cfg, mut bu_plain) = (mk_bat(clone_w(&model), scfg_cfg, 77), mk_bat(model, scfg_no_cfg, 77));
     close(
         bu_cfg.step_batch_unconditioned().unwrap().frames.as_ref().unwrap(),
         bu_plain.step_batch_unconditioned().unwrap().frames.as_ref().unwrap(),

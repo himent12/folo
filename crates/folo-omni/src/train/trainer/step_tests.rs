@@ -73,14 +73,8 @@ fn make_vis_trainer(
         device,
         ..OmniTrainConfig::default()
     };
-    let mut tr = OmniTrainer::new_vision(
-        FoloOmniModel::new(mcfg, &mut Rng::seed(702)).unwrap(),
-        train_ds,
-        None,
-        cfg,
-        None,
-    )
-    .unwrap();
+    let m = FoloOmniModel::new(mcfg, &mut Rng::seed(702)).unwrap();
+    let mut tr = OmniTrainer::new_vision(m, train_ds, None, cfg, None).unwrap();
     if amp {
         tr.scaler = Some(folo_nn::amp::GradScaler::with_options(256.0, 2.0, 0.5, 2000).unwrap());
     }
@@ -116,13 +110,14 @@ fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {
 fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
     let gpu_info =
         gpu_ctx().filter(|(_, c)| c.summary().device_type != "Cpu").map(|(d, c)| (d, c.caps().shader_f16));
-    let mut configs = vec![(Device::Cpu, false)];
-    if let Some((gdev, f16)) = gpu_info {
-        configs.push((gdev, false));
-        if f16 {
-            configs.push((gdev, true));
-        }
-    }
+    let configs: Vec<_> = [(Device::Cpu, false)]
+        .into_iter()
+        .chain(
+            gpu_info
+                .into_iter()
+                .flat_map(|(d, f16)| std::iter::once((d, false)).chain(f16.then_some((d, true)))),
+        )
+        .collect();
     let batch_good = make_vision_batch(0.4);
     let mut batch_nan = make_vision_batch(0.4);
     batch_nan.images[0] = f32::NAN;
