@@ -34,23 +34,15 @@ LEFT_OPEN = {
 
 #: How each of these names is defined here, and those that an example takes over from an earlier one.
 VALUES = {
-    "folo": "import folo",
-    "Folo": "from folo import Folo",
-    "solutions": "from folo import solutions",
-    "model": 'model = folo.Folo("folo-n")',
-    "faces": 'faces = folo.Folo("folo-n")',
+    "folo": "import folo", "Folo": "from folo import Folo", "solutions": "from folo import solutions",
+    "model": 'model = folo.Folo("folo-n")', "faces": 'faces = folo.Folo("folo-n")',
     "exported": 'folo.Folo("folo-n").export("onnx", "folo-n.onnx"); exported = folo.Folo("folo-n.onnx")',
     "frame": "import cv2; frame = cv2.VideoCapture(0).read()[1]",
     "frames": "import cv2; camera_ = cv2.VideoCapture(0); frames = [camera_.read()[1] for _ in range(3)]",
     "numbered_frames": "import cv2; numbered_frames = [(n, cv2.VideoCapture(0).read()[1]) for n in (7, 7, 12, 1)]",
-    "result": 'result = folo.Folo("folo-n").track("photo.jpg")',
-    "found": 'found = folo.Folo("folo-n")("photo.jpg").boxes',
-    "notes": 'notes = ["a note"] * 300',
-    "trk": "trk = folo.Tracker()",
-    "area": "area = [(0, 0), (640, 0), (640, 400), (0, 400)]",
-    "line_a": "line_a = [(0, 100), (640, 100)]",
-    "line_b": "line_b = [(0, 300), (640, 300)]",
-    "open_another_till": "def open_another_till(): pass",
+    "result": 'result = folo.Folo("folo-n").track("photo.jpg")', "found": 'found = folo.Folo("folo-n")("photo.jpg").boxes',
+    "notes": 'notes = ["a note"] * 300', "trk": "trk = folo.Tracker()", "area": "area = [(0, 0), (640, 0), (640, 400), (0, 400)]",
+    "line_a": "line_a = [(0, 100), (640, 100)]", "line_b": "line_b = [(0, 300), (640, 300)]", "open_another_till": "def open_another_till(): pass",
 }
 
 #: What is not run as written: the pattern, what takes its place, and why.
@@ -95,15 +87,11 @@ socket.socket.connect = socket.socket.connect_ex = refuse
 
 
 class Example(NamedTuple):
-    place: str  # the file and the line of its first line of code
-    code: str
-    needs: List[str]  # the names that it reads but does not define
-    unknown: List[str]  # those that no earlier example of the page defines either
+    place: str; code: str; needs: List[str]; unknown: List[str]  # place: file:line; needs/unknown: names read without definition
 
 
 class OwnScopes(ast.NodeTransformer):
     """Makes every comprehension a generator. Since Python 3.12 the variables of the others count as names of the code around."""
-
     def visit_ListComp(self, node: ast.ListComp) -> ast.AST: return self.generic_visit(ast.GeneratorExp(node.elt, node.generators))
     def visit_SetComp(self, node: ast.SetComp) -> ast.AST: return self.generic_visit(ast.GeneratorExp(node.elt, node.generators))
     def visit_DictComp(self, node: ast.DictComp) -> ast.AST: return self.generic_visit(ast.GeneratorExp(ast.Tuple([node.key, node.value], ast.Load()), node.generators))
@@ -111,8 +99,7 @@ class OwnScopes(ast.NodeTransformer):
 
 def names_of(code: str, place: str) -> Tuple[Set[str], Set[str]]:
     """The names that the code defines for what comes after it, and those that it needs from elsewhere."""
-    made, read = set(), set()
-    tables = [symtable.symtable(ast.unparse(OwnScopes().visit(ast.parse(code, place))), place, "exec")]
+    made, read, tables = set(), set(), [symtable.symtable(ast.unparse(OwnScopes().visit(ast.parse(code, place))), place, "exec")]
     for table in tables:  # The code itself, then what is inside its functions, classes and comprehensions.
         tables += table.get_children()
         for name in table.get_symbols():
@@ -132,8 +119,7 @@ def examples(text: str, name: str) -> Iterator[Example]:
         known |= made
 
 
-def all_examples() -> List[Example]:
-    return [e for name in DOCS for e in examples((_helpers.REPO_ROOT / name).read_text(encoding="utf-8"), name)]
+def all_examples() -> List[Example]: return [e for name in DOCS for e in examples((_helpers.REPO_ROOT / name).read_text(encoding="utf-8"), name)]
 
 
 def unexplained(example: Example) -> List[str]:
@@ -160,7 +146,6 @@ def isolated(computer: Mapping[str, str], home: Path) -> Dict[str, str]:
 def surroundings(home: Path, cli: str) -> Dict[str, str]:
     """The environment of an example. Each one runs in another folder, so the path of the library must not depend on this one."""
     from folo._ffi import resolve_library_path
-
     return {**isolated(os.environ, home), "FOLO_LIB": resolve_library_path()[0], "FOLO_CLI": cli, "FOLO_WEIGHTS_BASE_URL": "http://127.0.0.1:9"}
 
 

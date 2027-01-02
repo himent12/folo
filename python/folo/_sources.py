@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
-import os
-import threading
+import ctypes, os, threading
 from dataclasses import replace
 from itertools import count
 from pathlib import Path, PurePath
@@ -56,23 +54,18 @@ def _walk(root: Path, folder: Path, ancestors: Set[str]) -> Iterator[Item]:
 
 
 def _from_path(source: Any) -> List[Item]:
-    text = os.fsdecode(source)
-    path = Path(text)
+    text, path = os.fsdecode(source), Path(os.fsdecode(source))
     if "://" in text or (path.suffix.lower() in VIDEO_SUFFIXES and not path.is_dir()):
-        # The text is left out: a stream URL may hold a password.
-        raise _invalid_image("a video or stream cannot be mixed with images: pass it as the only source")
-    if not path.is_dir():
-        return [Item(text, text, PurePath(path.name))]
+        raise _invalid_image("a video or stream cannot be mixed with images: pass it as the only source")  # Text omitted: may hold a password.
+    if not path.is_dir(): return [Item(text, text, PurePath(path.name))]
     if not (found := list(_walk(path, path, {os.path.realpath(path)}))):
         raise _invalid_image(f"no images found in {text} (supported: {', '.join(sorted(IMAGE_SUFFIXES))})")
     return found
 
 
 def _expand(source: Any) -> Iterator[Item]:
-    if isinstance(source, (str, os.PathLike)):
-        yield from _from_path(source)
-    else:
-        yield Item(source)
+    if isinstance(source, (str, os.PathLike)): yield from _from_path(source)
+    else: yield Item(source)
 
 
 def _frame_count(source: Any) -> Optional[int]:
@@ -83,18 +76,12 @@ def _frame_count(source: Any) -> Optional[int]:
 
 def expand_sources(source: Any) -> Sources:
     """Splits ``source`` into images. Paths are looked up now, so a missing folder fails before anything runs."""
-    if isinstance(source, (str, os.PathLike)):
-        is_folder = Path(os.fsdecode(source)).is_dir()
-        return Sources(_from_path(source), single=not is_folder)
-    if (count := _frame_count(source)) is not None:
-        return Sources([Item(source[i]) for i in range(count)], single=False)
-    if (
-        isinstance(source, (ImageInput, bytes, bytearray, memoryview)) or _is_buffer_tuple(source)
-        or _is_pil_image(source) or hasattr(source, "__array_interface__")
-    ):
+    if isinstance(source, (str, os.PathLike)): return Sources(_from_path(source), single=not Path(os.fsdecode(source)).is_dir())
+    if (count := _frame_count(source)) is not None: return Sources([Item(source[i]) for i in range(count)], single=False)
+    if (isinstance(source, (ImageInput, bytes, bytearray, memoryview)) or _is_buffer_tuple(source)
+            or _is_pil_image(source) or hasattr(source, "__array_interface__")):
         return Sources([Item(source)], single=True)
-    if isinstance(source, (list, tuple)):
-        return Sources([item for one in source for item in _expand(one)], single=False)
+    if isinstance(source, (list, tuple)): return Sources([item for one in source for item in _expand(one)], single=False)
     if hasattr(source, "__iter__") and not isinstance(source, (dict, set, frozenset)):
         return Sources((item for one in source for item in _expand(one)), single=False, lazy=True)
     return Sources([Item(source)], single=True)  # The detector says what it accepts.

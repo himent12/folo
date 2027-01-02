@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
-import json
-import struct
+import ctypes, json, struct
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Type, TypeVar, Union
 
@@ -15,31 +13,19 @@ from .types import (
 )
 
 # Layouts of the structs in ``crates/folo-ffi/include/folo.h`` (``_ffi.py`` declares the same ones for ``ctypes``).
-PREDICTION = struct.Struct("@IIPN4dP")
-DETECTION = struct.Struct("@5fI")
-TRACK = struct.Struct("@QIII5f")
-SEGMENT_RESULT = struct.Struct("@IIPPNPNI4dP")
-MASK = struct.Struct("@4INQP")
-POSE_RESULT = struct.Struct("@IIPNPII4dP")
-CLASSIFY_RESULT = struct.Struct("@IIPNPN4dP")
-CLASS_SCORE = struct.Struct("@IfP")
-OBB_RESULT = PREDICTION
-OBB = struct.Struct("@14fI")
-SEMSEG_RESULT = struct.Struct("@IIPNPN4dP")
-CLASS_SHARE = struct.Struct("@IQdP")
-DEPTH_RESULT = struct.Struct("@IIPN3f4dP")
+PREDICTION = OBB_RESULT = struct.Struct("@IIPN4dP")
+DETECTION, TRACK, MASK, OBB = struct.Struct("@5fI"), struct.Struct("@QIII5f"), struct.Struct("@4INQP"), struct.Struct("@14fI")
+SEGMENT_RESULT, POSE_RESULT = struct.Struct("@IIPPNPNI4dP"), struct.Struct("@IIPNPII4dP")
+CLASSIFY_RESULT = SEMSEG_RESULT = struct.Struct("@IIPNPN4dP")
+CLASS_SCORE, CLASS_SHARE, DEPTH_RESULT = struct.Struct("@IfP"), struct.Struct("@IQdP"), struct.Struct("@IIPN3f4dP")
 
-_P = TypeVar("_P", bound=PredictionResult)
-_new = object.__new__
+_P, _new = TypeVar("_P", bound=PredictionResult), object.__new__
 
 
 class _Metadata(NamedTuple):
     """What a prediction's JSON says besides its boxes and timing: the same for every frame of a loop."""
 
-    device: str
-    precision: str
-    effective: EffectiveInference
-    iou_rank_blend: Optional[float]
+    device: str; precision: str; effective: EffectiveInference; iou_rank_blend: Optional[float]
 
 
 def _metadata(parsed: Dict[str, Any]) -> _Metadata:
@@ -51,8 +37,7 @@ def _metadata(parsed: Dict[str, Any]) -> _Metadata:
 
 
 @lru_cache(maxsize=32)
-def _metadata_of_tail(tail: bytes) -> _Metadata:
-    return _metadata(json.loads(b"{" + tail))
+def _metadata_of_tail(tail: bytes) -> _Metadata: return _metadata(json.loads(b"{" + tail))
 
 
 def prediction_metadata(raw: bytes) -> _Metadata:
@@ -61,28 +46,28 @@ def prediction_metadata(raw: bytes) -> _Metadata:
     A quote inside a JSON string is always escaped, so the unescaped ``,"timing":{`` can only be the top-level key after
     ``boxes``, whatever the class names hold.
     """
-    if (timing := raw.rfind(b',"timing":{')) >= 0:
-        end = raw.find(b"}", timing)
-        if end >= 0 and raw.startswith(b',"device":', end + 1):
-            return _metadata_of_tail(raw[end + 2 :])
+    if (timing := raw.rfind(b',"timing":{')) >= 0 and (end := raw.find(b"}", timing)) >= 0 and raw.startswith(b',"device":', end + 1):
+        return _metadata_of_tail(raw[end + 2 :])
     return _metadata(json.loads(raw))
 
 
+def _meta_fields(timing: Sequence[float], text: Any) -> Tuple[bytes, Dict[str, Any]]:
+    raw = ctypes.string_at(text) if text else b"{}"
+    meta = prediction_metadata(raw)
+    return raw, {"timing": Timing(*timing), "device": meta.device, "precision": meta.precision, "effective": meta.effective}
+
+
 def _boxes(address: int, count: int, classes: Tuple[str, ...], raw: bytes) -> Tuple[DetectionBox, ...]:
-    if not count:
-        return ()
+    if not count: return ()
     known, boxes, named = len(classes), [], None
     for x1, y1, x2, y2, score, class_id in DETECTION.iter_unpack(ctypes.string_at(address, count * DETECTION.size)):
         box = _new(DetectionBox)
         # What the frozen dataclass's own __init__ stores, without a call per field.
         fields = box.__dict__
-        fields["x1"], fields["y1"], fields["x2"], fields["y2"] = x1, y1, x2, y2
-        fields["conf"], fields["class_id"] = score, class_id
-        if class_id < known:
-            fields["class_name"] = classes[class_id]
+        fields["x1"], fields["y1"], fields["x2"], fields["y2"], fields["conf"], fields["class_id"] = x1, y1, x2, y2, score, class_id
+        if class_id < known: fields["class_name"] = classes[class_id]
         else:
-            if named is None:
-                named = _json_boxes(raw)
+            if named is None: named = _json_boxes(raw)
             fields["class_name"] = _json_name(named, len(boxes))
         fields["track_id"] = fields["age"] = fields["hits"] = None
         boxes.append(box)
@@ -90,8 +75,7 @@ def _boxes(address: int, count: int, classes: Tuple[str, ...], raw: bytes) -> Tu
 
 
 def _json_boxes(raw: bytes) -> List[Any]:
-    boxes = json.loads(raw).get("boxes")
-    return boxes if isinstance(boxes, list) else []
+    return boxes if isinstance(boxes := json.loads(raw).get("boxes"), list) else []
 
 
 def _json_name(boxes: List[Any], index: int) -> str:
@@ -126,13 +110,12 @@ def decode_segments(result: Tuple[Any, ...], classes: Tuple[str, ...], polygons:
     """
     width, height, detections, table, count, start, size, _, *timing, text = result
     pixels = ctypes.string_at(start, size) if size else b""
-    masks = []
-    for x, y, w, h, stride, area, data in MASK.iter_unpack(ctypes.string_at(table, count * MASK.size) if count else b""):
-        first = data - start if data else 0
-        masks.append(InstanceMask(x, y, w, h, area, pixels[first : first + stride * h]))
-    found = _with_more(decode_prediction((width, height, detections, count, *timing, text), classes), SegmentResult, masks=tuple(masks))
-    if not polygons:
-        found.__dict__["_polygons"] = None
+    masks = tuple(
+        InstanceMask(x, y, w, h, area, pixels[(first := data - start if data else 0) : first + stride * h])
+        for x, y, w, h, stride, area, data in MASK.iter_unpack(ctypes.string_at(table, count * MASK.size) if count else b"")
+    )
+    found = _with_more(decode_prediction((width, height, detections, count, *timing, text), classes), SegmentResult, masks=masks)
+    if not polygons: found.__dict__["_polygons"] = None
     return found
 
 
@@ -143,32 +126,23 @@ def decode_poses(result: Tuple[Any, ...], classes: Tuple[str, ...], kpt_shape: T
     values = struct.unpack(f"@{total}f", ctypes.string_at(start, total * 4)) if total else ()
     points = [values[i : i + 3] for i in range(0, total, stride)] if total else []
     keypoints = tuple(tuple(points[i * per_object : (i + 1) * per_object]) for i in range(count))
-    found = decode_prediction((width, height, detections, count, *timing, text), classes)
-    return _with_more(found, PoseResult, keypoints=keypoints, kpt_shape=kpt_shape)
+    return _with_more(decode_prediction((width, height, detections, count, *timing, text), classes), PoseResult, keypoints=keypoints, kpt_shape=kpt_shape)
 
 
 def decode_classes(result: Tuple[Any, ...], classes: Tuple[str, ...]) -> ClassifyResult:
     """Copies a ``FoloClassifyResult``, unpacked with :data:`CLASSIFY_RESULT`, out of native memory."""
     width, height, table, named, scores, count, *timing, text = result
-    raw = ctypes.string_at(text) if text else b"{}"
-    meta = prediction_metadata(raw)
-    top = [
-        ClassScore(class_id, score, classes[class_id])
-        for class_id, score, _ in CLASS_SCORE.iter_unpack(ctypes.string_at(table, named * CLASS_SCORE.size) if named else b"")
-    ]
+    raw, common = _meta_fields(timing, text)
+    top = tuple(ClassScore(cid, sc, classes[cid]) for cid, sc, _ in CLASS_SCORE.iter_unpack(ctypes.string_at(table, named * CLASS_SCORE.size) if named else b""))
     probs = struct.unpack(f"@{count}f", ctypes.string_at(scores, count * 4)) if count else ()
-    return ClassifyResult._with_json(
-        raw, width=width, height=height, top=tuple(top), probs=probs,
-        timing=Timing(*timing), device=meta.device, precision=meta.precision, effective=meta.effective, class_names=classes,
-    )
+    return ClassifyResult._with_json(raw, width=width, height=height, top=top, probs=probs, class_names=classes, **common)
 
 
 def decode_obb(result: Tuple[Any, ...], classes: Tuple[str, ...]) -> ObbResult:
     """Copies a ``FoloObbResult``, unpacked with :data:`OBB_RESULT`, out of native memory."""
     width, height, detections, count, *timing, text = result
     boxes: List[OrientedBox] = []
-    native = ctypes.string_at(detections, count * OBB.size) if count else b""
-    for cx, cy, w, h, angle, x0, y0, x1, y1, x2, y2, x3, y3, score, class_id in OBB.iter_unpack(native):
+    for cx, cy, w, h, angle, x0, y0, x1, y1, x2, y2, x3, y3, score, class_id in OBB.iter_unpack(ctypes.string_at(detections, count * OBB.size) if count else b""):
         box = _new(OrientedBox)
         box.__dict__.update(
             x1=min(x0, x1, x2, x3), y1=min(y0, y1, y2, y3), x2=max(x0, x1, x2, x3), y2=max(y0, y1, y2, y3), conf=score,
@@ -182,35 +156,23 @@ def decode_obb(result: Tuple[Any, ...], classes: Tuple[str, ...]) -> ObbResult:
 def decode_class_map(result: Tuple[Any, ...], classes: Tuple[str, ...], owner: Owner) -> SemsegResult:
     """Reads a ``FoloSemsegResult``, unpacked with :data:`SEMSEG_RESULT`. The map stays in the memory of ``owner``."""
     width, height, pixels, size, table, count, *timing, text = result
-    raw = ctypes.string_at(text) if text else b"{}"
-    meta = prediction_metadata(raw)
-    shares = [
-        ClassShare(class_id, covered, fraction, classes[class_id])
-        for class_id, covered, fraction, _ in CLASS_SHARE.iter_unpack(ctypes.string_at(table, count * CLASS_SHARE.size) if count else b"")
-    ]
-    return SemsegResult._with_json(
-        raw, width=width, height=height, class_map=ClassMap(width, height, NativeValues.of(owner, pixels, size)), shares=tuple(shares),
-        timing=Timing(*timing), device=meta.device, precision=meta.precision, effective=meta.effective, class_names=classes,
-    )
+    raw, common = _meta_fields(timing, text)
+    shares = tuple(ClassShare(cid, cov, frac, classes[cid]) for cid, cov, frac, _ in CLASS_SHARE.iter_unpack(ctypes.string_at(table, count * CLASS_SHARE.size) if count else b""))
+    return SemsegResult._with_json(raw, width=width, height=height, class_map=ClassMap(width, height, NativeValues.of(owner, pixels, size)), shares=shares, class_names=classes, **common)
 
 
 def decode_depth(result: Tuple[Any, ...], owner: Owner) -> DepthResult:
     """Reads a ``FoloDepthResult``, unpacked with :data:`DEPTH_RESULT`. The map stays in the memory of ``owner``."""
     width, height, depths, count, nearest, farthest, mean, *timing, text = result
-    raw = ctypes.string_at(text) if text else b"{}"
-    meta = prediction_metadata(raw)
-    return DepthResult._with_json(
-        raw, width=width, height=height, depth=DepthMap(width, height, NativeValues.of(owner, depths, count * 4), min=nearest, max=farthest, mean=mean),
-        timing=Timing(*timing), device=meta.device, precision=meta.precision, effective=meta.effective,
-    )
+    raw, common = _meta_fields(timing, text)
+    return DepthResult._with_json(raw, width=width, height=height, depth=DepthMap(width, height, NativeValues.of(owner, depths, count * 4), min=nearest, max=farthest, mean=mean), **common)
 
 
 def _track_counts(raw: bytes, active: int) -> Tuple[int, int]:
     # The counts come before the track array, whose entries hold only numbers.
     head, found, _ = raw.partition(b',"tracks":[')
     counts = json.loads(head + b"}") if found else {}
-    if "active_count" not in counts or "lost_count" not in counts:
-        counts = json.loads(raw)
+    if "active_count" not in counts or "lost_count" not in counts: counts = json.loads(raw)
     return int(counts.get("active_count", active)), int(counts.get("lost_count", 0))
 
 
@@ -222,10 +184,8 @@ def decode_tracks(
     active_count, lost_count = _track_counts(raw, count)
     tracks: List[DetectionBox] = []
     names: Dict[int, str] = {}
-    native = ctypes.string_at(address, count * TRACK.size) if count else b""
-    for track_id, age, hits, class_id, score, x1, y1, x2, y2 in TRACK.iter_unpack(native):
-        if (name := names.get(class_id)) is None:
-            name = names[class_id] = name_of(class_id)
+    for track_id, age, hits, class_id, score, x1, y1, x2, y2 in TRACK.iter_unpack(ctypes.string_at(address, count * TRACK.size) if count else b""):
+        if (name := names.get(class_id)) is None: name = names[class_id] = name_of(class_id)
         box = _new(DetectionBox)
         fields = box.__dict__
         fields["x1"], fields["y1"], fields["x2"], fields["y2"] = x1, y1, x2, y2

@@ -12,9 +12,7 @@ from ._common import Canvas, Classes, Point, Solution, Source, count, middle, nu
 
 class Distance(NamedTuple):
     """The distance between two objects in one frame."""
-
-    first: DetectionBox
-    second: DetectionBox
+    first: DetectionBox; second: DetectionBox
     #: Metres with ``pixels_per_meter``, else pixels.
     value: float
     #: Whether they are closer than ``min_distance``.
@@ -61,9 +59,8 @@ class DistanceCalculator(Solution):
 
     def reset(self) -> None:
         """Forgets who was close to whom."""
-        self._frame = 0
-        self._close: Dict[Tuple[int, int], int] = {}
-        self._last: List[Distance] = []
+        self._frame, self._close, self._last = 0, {}, []  # type: ignore[var-annotated]
+        self._close: Dict[Tuple[int, int], int]; self._last: List[Distance]
 
     def update(self, result: Source) -> List[Distance]:
         """Takes the objects of the next frame, and returns every pair of them, the closest first.

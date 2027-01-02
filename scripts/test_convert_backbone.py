@@ -2,25 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
-import json
-import os
-import re
-import sys
-import tempfile
-import unittest
+import contextlib, io, json, os, re, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
-try:
-    import numpy as np
-except ImportError as err:  # `wheels.yml` runs this folder without NumPy; the engine job of `ci.yml` has it
-    raise unittest.SkipTest("needs NumPy") from err
+try: import numpy as np
+except ImportError as err: raise unittest.SkipTest("needs NumPy") from err  # `wheels.yml` runs without NumPy
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+if str(_HERE) not in sys.path: sys.path.insert(0, str(_HERE))
 
 import convert_backbone as conv  # noqa: E402
 
@@ -30,25 +20,17 @@ DIMS, DEPTHS = (4, 8, 12, 16), (1, 2, 1, 1)
 
 def synthetic(fmt: str, dims=DIMS, depths=DEPTHS) -> dict[str, np.ndarray]:
     """A ConvNeXt checkpoint with the published names of `fmt`, written out independently of the converter."""
-    rng = np.random.default_rng(7)
-    state: dict[str, np.ndarray] = {}
+    rng, state, hf = np.random.default_rng(7), {}, fmt == "hf"
+    add = lambda name, *shape: state.__setitem__(name, rng.standard_normal(shape).astype("<f4"))
+    pair = lambda name, *shape: (add(f"{name}.weight", *shape), add(f"{name}.bias", shape[0]))
 
-    def add(name: str, *shape: int) -> None:
-        state[name] = rng.standard_normal(shape).astype("<f4")
-
-    def pair(name: str, *shape: int) -> None:
-        add(f"{name}.weight", *shape)
-        add(f"{name}.bias", shape[0])
-
-    hf = fmt == "hf"
     pair("convnext.embeddings.patch_embeddings" if hf else "stem.0", dims[0], 3, 4, 4)
     pair("convnext.embeddings.layernorm" if hf else "stem.1", dims[0])
     for k, (d, n) in enumerate(zip(dims, depths)):
         stage = f"convnext.encoder.stages.{k}" if hf else f"stages.{k}"
         if k > 0:
             down = f"{stage}.downsampling_layer" if hf else f"{stage}.downsample"
-            pair(f"{down}.0", dims[k - 1])
-            pair(f"{down}.1", d, dims[k - 1], 2, 2)
+            pair(f"{down}.0", dims[k - 1]); pair(f"{down}.1", d, dims[k - 1], 2, 2)
         for j in range(n):
             p = f"{stage}.layers.{j}" if hf else f"{stage}.blocks.{j}"
             pair(f"{p}.dwconv" if hf else f"{p}.conv_dw", d, 1, 7, 7)
@@ -65,8 +47,7 @@ def temp_dir() -> tempfile.TemporaryDirectory:
     return tempfile.TemporaryDirectory(prefix="folo-convert-test-", dir=os.environ.get("FOLO_TEST_TMP") or None)
 
 
-def convert(state, **kwargs):
-    return conv.convert_convnext_state_dict(state, dims=DIMS, depths=DEPTHS, **kwargs)
+def convert(state, **kwargs): return conv.convert_convnext_state_dict(state, dims=DIMS, depths=DEPTHS, **kwargs)
 
 
 class TestConvNeXt(unittest.TestCase):
@@ -220,19 +201,11 @@ class TestCommandLine(unittest.TestCase):
                     self.assertIn(conv.download("a/b")[1], ("Apache-2.0", "MIT"), tags)
                     self.assertEqual(hub.snapshot_download.call_args.kwargs["revision"], "0123abcd")
                 hub.snapshot_download.reset_mock()
-                for tags in (
-                    None,
-                    ["timm"],
-                    ["license:cc-by-nc-4.0"],
-                    ["license:mit", "license:cc-by-nc-4.0"],
-                    ["license:apache-2.0", "license:other"],
-                ):
+                for tags in (None, ["timm"], ["license:cc-by-nc-4.0"], ["license:mit", "license:cc-by-nc-4.0"], ["license:apache-2.0", "license:other"]):
                     info.tags = tags
-                    with self.assertRaisesRegex(ValueError, "licence"):
-                        conv.download("a/b")
+                    with self.assertRaisesRegex(ValueError, "licence"): conv.download("a/b")
                 info.tags, info.sha = ["license:mit"], None
-                with self.assertRaisesRegex(ValueError, "revision"):
-                    conv.download("a/b")
+                with self.assertRaisesRegex(ValueError, "revision"): conv.download("a/b")
                 hub.snapshot_download.assert_not_called()
 
     def test_a_pytorch_file_must_hold_a_dictionary(self):

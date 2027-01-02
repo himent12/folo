@@ -16,20 +16,14 @@ from folo.types import EffectiveInference, Timing
 
 class _Detector:
     """Stands in for the native detector: one box per image, moving right by a pixel per call."""
-
-    classes = ("cat", "dog")
-    score_rule = "dfl-loop"
-    score = 0.9
+    classes, score_rule, score = ("cat", "dog"), "dfl-loop", 0.9
 
     def __init__(self, *args: Any, **options: Any) -> None:
-        self.calls: List[Dict[str, Any]] = []
-        self.batches: List[int] = []
-        self.closed = False
+        self.calls: List[Dict[str, Any]] = []; self.batches: List[int] = []; self.closed = False
         self.info = mock.Mock(task="detect", classes=self.classes)
 
     def predict(self, source: Any, **options: Any) -> folo.PredictionResult:
-        self.calls.append({"source": source, **options})
-        x = float(len(self.calls))
+        self.calls.append({"source": source, **options}); x = float(len(self.calls))
         effective = EffectiveInference.from_dict({"score": self.score_rule, "head": "o2m"})
         return folo.PredictionResult(8, 6, (folo.DetectionBox(x, 1.0, x + 4, 5.0, self.score, 1, "dog"),), Timing(0, 0, 0, 1), "cpu", "f32", effective)
 
@@ -99,27 +93,18 @@ class TestFolo(unittest.TestCase):
 
     def test_streams_hold_one_batch_at_a_time(self) -> None:
         read = []
-
         def frames() -> Iterator[Any]:
-            for i in range(5):
-                read.append(i)
-                yield FRAME
-
+            for i in range(5): read.append(i); yield FRAME
         results = self.model(frames(), batch=2, stream=True)
         self.assertEqual(read, [])
         next(results)
-        self.assertEqual(read, [0, 1])
-        self.assertEqual((len(list(results)), self.native.batches), (4, [2, 2, 1]))
+        self.assertEqual((list(read), len(list(results)), self.native.batches), ([0, 1], 4, [2, 2, 1]))
 
     def test_a_reused_frame_of_an_iterator_is_kept_for_each_result(self) -> None:
         if (Image := _helpers.optional_import("PIL.Image")) is None: self.skipTest("Pillow not installed")
-
         def frames() -> Iterator[Any]:  # Like PIL.ImageSequence, which changes one image in place.
             image = Image.new("RGB", (8, 6))
-            for colour in ((255, 0, 0), (0, 255, 0), (0, 0, 255)):
-                image.paste(colour, (0, 0, 8, 6))
-                yield image
-
+            for colour in ((255, 0, 0), (0, 255, 0), (0, 0, 255)): image.paste(colour, (0, 0, 8, 6)); yield image
         for batch in (1, 2):
             with self.subTest(batch=batch):
                 self.assertEqual([r.orig_img.getpixel((0, 0)) for r in self.model(frames(), batch=batch)], [(255, 0, 0), (0, 255, 0), (0, 0, 255)])
@@ -127,25 +112,20 @@ class TestFolo(unittest.TestCase):
     def test_a_reused_buffer_of_an_iterator_is_read_before_it_changes(self) -> None:
         def raw() -> Iterator[Any]:
             buffer = bytearray(FRAME[0])
-            for value in (15, 72, 213):
-                buffer[:] = bytes([value]) * len(buffer)
-                yield wrap(buffer)
-
+            for value in (15, 72, 213): buffer[:] = bytes([value]) * len(buffer); yield wrap(buffer)
         first = lambda source: (source.data if isinstance(source, folo.ImageInput) else source[0])[0]
-        kinds = {"tuple": lambda b: (b, 8, 6), "view": lambda b: (memoryview(b), 8, 6), "ImageInput": lambda b: folo.ImageInput(b, 8, 6)}
         # Half of the bytes, so half as wide. Rows that are skipped take their stride with them.
-        kinds["stepped view"] = lambda b: (memoryview(b)[::2], 4, 6)
-        kinds["stepped ImageInput"] = lambda b: folo.ImageInput(memoryview(b)[::2], 4, 6)
-        kinds["skipped rows"] = lambda b: (memoryview(b).cast("B", (6, 24))[::2], 7, 3, 3, 48)
-        kinds["foreign array"] = lambda b: _ForeignArray(b)
-        if np := _helpers.optional_import("numpy"):
-            kinds["array"] = lambda b: np.frombuffer(b, dtype="uint8").reshape(6, 8, 3)
+        kinds = {
+            "tuple": lambda b: (b, 8, 6), "view": lambda b: (memoryview(b), 8, 6), "ImageInput": lambda b: folo.ImageInput(b, 8, 6),
+            "stepped view": lambda b: (memoryview(b)[::2], 4, 6), "stepped ImageInput": lambda b: folo.ImageInput(memoryview(b)[::2], 4, 6),
+            "skipped rows": lambda b: (memoryview(b).cast("B", (6, 24))[::2], 7, 3, 3, 48), "foreign array": lambda b: _ForeignArray(b),
+        }
+        if np := _helpers.optional_import("numpy"): kinds["array"] = lambda b: np.frombuffer(b, dtype="uint8").reshape(6, 8, 3)
         for kind, wrap in kinds.items():
             for options in ({"batch": 1}, {"batch": 2}, {"batch": 3, "stream": True}):
                 with self.subTest(kind, **options):
                     self.native.calls.clear()
-                    results = list(self.model(raw(), **options))
-                    values = [15, 72, 213]
+                    results, values = list(self.model(raw(), **options)), [15, 72, 213]
                     if kind == "array": self.assertEqual([int(r.orig_img[0, 0, 0]) for r in results], values)
                     else: self.assertEqual(([first(c["source"]) for c in self.native.calls], [first(r.orig_img) for r in results]), (values, values))
 

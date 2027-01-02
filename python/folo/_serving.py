@@ -37,15 +37,7 @@ def tensor_specs(onnx_json: Mapping[str, Any]) -> Tuple[Tuple[TensorSpec, ...], 
 
 def _quoted(text: str) -> str:
     """A protobuf text format string literal."""
-    out = []
-    for char in text:
-        if char in '"\\':
-            out.append("\\" + char)
-        elif char.isprintable():
-            out.append(char)
-        else:
-            out.extend(f"\\{byte:03o}" for byte in char.encode("utf-8"))
-    return '"' + "".join(out) + '"'
+    return '"' + "".join("\\" + c if c in '"\\' else c if c.isprintable() else "".join(f"\\{b:03o}" for b in c.encode("utf-8")) for c in text) + '"'
 
 
 def _triton_tensor(tensor: TensorSpec, *, batched: bool) -> str:
@@ -61,8 +53,7 @@ def _triton_tensor(tensor: TensorSpec, *, batched: bool) -> str:
     return f"  {{\n    name: {_quoted(tensor.name)}\n    data_type: {dtype}\n    dims: [ {dims} ]\n  }}"
 
 
-def _positive(name: str, value: Any, *, zero: bool = False) -> int:
-    return _require_int(value, name, least=0 if zero else 1)
+def _positive(name: str, value: Any, *, zero: bool = False) -> int: return _require_int(value, name, least=0 if zero else 1)
 
 
 def triton_config(
@@ -75,10 +66,8 @@ def triton_config(
     ``max_batch_size=0`` turns batching off. ``tensorrt=True`` makes ONNX Runtime run the graph through TensorRT,
     in FP16 with ``half=True``. Otherwise the precision is that of the exported file.
     """
-    if backend not in ("onnxruntime", "tensorrt"):
-        raise _invalid_config(f"Triton backend must be onnxruntime or tensorrt, got {backend!r}")
-    if cpu and (tensorrt or backend == "tensorrt" or gpus):
-        raise _invalid_config("a CPU instance group cannot use TensorRT or list GPUs")
+    if backend not in ("onnxruntime", "tensorrt"): raise _invalid_config(f"Triton backend must be onnxruntime or tensorrt, got {backend!r}")
+    if cpu and (tensorrt or backend == "tensorrt" or gpus): raise _invalid_config("a CPU instance group cannot use TensorRT or list GPUs")
     if tensorrt and backend == "tensorrt":
         raise _invalid_config("tensorrt=True is an option of the onnxruntime backend; the tensorrt backend always uses it")
     batched = _positive("max_batch_size", max_batch_size, zero=True) > 0
@@ -86,8 +75,7 @@ def triton_config(
     for label, tensors in (("input", inputs), ("output", outputs)):
         blocks.append(f"{label} [\n" + ",\n".join(_triton_tensor(t, batched=batched) for t in tensors) + "\n]")
     group = [f"    count: {_positive('instances', instances)}", f"    kind: {'KIND_CPU' if cpu else 'KIND_GPU'}"]
-    if gpus:
-        group.append(f"    gpus: [ {', '.join(str(_positive('gpus', g, zero=True)) for g in gpus)} ]")
+    if gpus: group.append(f"    gpus: [ {', '.join(str(_positive('gpus', g, zero=True)) for g in gpus)} ]")
     blocks.append("instance_group [\n  {\n" + "\n".join(group) + "\n  }\n]")
     if batched and max_batch_size > 1:
         sizes = preferred_batch_sizes if preferred_batch_sizes is not None else (max_batch_size,)
@@ -100,8 +88,7 @@ def triton_config(
     if tensorrt:
         blocks.append(
             "optimization {\n  execution_accelerators {\n    gpu_execution_accelerator: [\n      {\n"
-            '        name: "tensorrt"\n'
-            f'        parameters {{ key: "precision_mode" value: "{"FP16" if half else "FP32"}" }}\n'
+            f'        name: "tensorrt"\n        parameters {{ key: "precision_mode" value: "{"FP16" if half else "FP32"}" }}\n'
             "      }\n    ]\n  }\n}"
         )
     return "\n".join(blocks) + "\n"

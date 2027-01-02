@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import math
-import os
+import math, os
 from dataclasses import replace
 from inspect import signature
 from itertools import islice
@@ -80,16 +79,14 @@ class Folo:
         """
         for name, value in (("pretrained", pretrained), ("auto_download", auto_download), ("tensor_cores", tensor_cores)):
             _require_bool(value, name=name)
-        self.device, self.precision = device, precision
-        self._imgsz, self._tensor_cores, self._lib = imgsz, tensor_cores, lib
+        self.device, self.precision, self._imgsz, self._tensor_cores, self._lib = device, precision, imgsz, tensor_cores, lib
         self._cli = ProgramOf(lib) if cli is None and lib is not None else cli
-        self._lock = lock_of(self)
+        self._lock, self._closed = lock_of(self), False
         self._detector: Optional[AnyDetector] = None
         self._tracker: Optional[Tracker] = None
         self._tracker_options: Dict[str, Any] = {}
         self._track_floors: Dict[Any, float] = {}
         self._savers: Dict[Any, SaveNames] = {}
-        self._closed = False
         self._weights: Optional[Path] = None
         self._architecture: Optional[str] = None
         self._class_names, self._exported = names, exported_format(Path(os.fsdecode(weights))) if pretrained else None
@@ -97,16 +94,11 @@ class Folo:
             if precision != "f32" or tensor_cores:
                 raise _invalid_config("the precision of an exported model was fixed by its export: leave precision and tensor_cores out")
             self._weights = Path(os.fsdecode(weights))
-            if not self._weights.exists():
-                raise _status_error(FoloStatus.IO, f"{self._weights} does not exist")
-        elif names is not None:
-            raise _invalid_config("names only applies to an exported model: weights hold their class names")
-        elif pretrained:
-            self._weights = resolve_weights(weights, auto_download=auto_download, cli=self._cli)
-        elif is_architecture(str(weights)):
-            self._architecture = str(weights)
-        else:
-            raise _invalid_config(f"pretrained=False needs an architecture such as folo2-n, got {str(weights)!r}")
+            if not self._weights.exists(): raise _status_error(FoloStatus.IO, f"{self._weights} does not exist")
+        elif names is not None: raise _invalid_config("names only applies to an exported model: weights hold their class names")
+        elif pretrained: self._weights = resolve_weights(weights, auto_download=auto_download, cli=self._cli)
+        elif is_architecture(str(weights)): self._architecture = str(weights)
+        else: raise _invalid_config(f"pretrained=False needs an architecture such as folo2-n, got {str(weights)!r}")
 
     # --- State ------------------------------------------------------------------------------------------------------
 
@@ -160,19 +152,16 @@ class Folo:
         return self._closed
 
     def _require_open(self) -> None:
-        if self._closed:
-            raise _status_error(FoloStatus.INVALID_HANDLE, "Folo model has been closed")
+        if self._closed: raise _status_error(FoloStatus.INVALID_HANDLE, "Folo model has been closed")
 
     def _require_weights(self) -> Path:
-        if self._weights is None:
-            raise _invalid_config(f"{self._architecture} has no weights yet: call train() first")
+        if self._weights is None: raise _invalid_config(f"{self._architecture} has no weights yet: call train() first")
         return self._weights
 
     def _require_native(self, method: str) -> Path:
         """The ``.folo`` weights, for what an exported model cannot do."""
         self._require_open()
-        if self._exported is not None:
-            raise _invalid_config(f"{method}() needs the .folo weights that {self._weights} was exported from")
+        if self._exported is not None: raise _invalid_config(f"{method}() needs the .folo weights that {self._weights} was exported from")
         return self._require_weights()
 
     def _require_detector(self, method: str) -> Path:
@@ -184,10 +173,8 @@ class Folo:
 
     def _current_task(self) -> str:
         """What the model does, without loading it. The file is only asked before that: it may be gone or replaced since."""
-        if self._exported is not None:
-            return "detect"
-        with self._lock:
-            detector = self._detector
+        if self._exported is not None: return "detect"
+        with self._lock: detector = self._detector
         return _task_of(self._require_weights()) if detector is None else detector.info.task or "detect"
 
     def _program_task(self, method: str) -> str:
@@ -199,27 +186,18 @@ class Folo:
 
     def _unload(self) -> None:
         with self._lock:
-            detector, self._detector = self._detector, None
-            tracker, self._tracker = self._tracker, None
+            detector, self._detector, tracker, self._tracker = self._detector, None, self._tracker, None
             self._track_floors.clear()
         for handle in (detector, tracker):
-            if handle is not None:
-                handle.close()
+            if handle is not None: handle.close()
 
     def close(self) -> None:
         """Frees the native model and tracker. Safe to call twice."""
-        self._closed = True
-        self._unload()
+        self._closed = True; self._unload()
 
-    def __enter__(self) -> Folo:
-        self._require_open()
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.close()
-
-    def __repr__(self) -> str:
-        return f"Folo({str(self._weights or self._architecture)!r}, device={self.device!r}, precision={self.precision!r})"
+    def __enter__(self) -> Folo: self._require_open(); return self
+    def __exit__(self, *exc: Any) -> None: self.close()
+    def __repr__(self) -> str: return f"Folo({str(self._weights or self._architecture)!r}, device={self.device!r}, precision={self.precision!r})"
 
     # --- Prediction -------------------------------------------------------------------------------------------------
 
@@ -288,48 +266,34 @@ class Folo:
         """
         _require_bool(persist, name="persist")
         self._require_open()
-        own = _own_tracker(tracker)
-        task = self._current_task()
-        if task in _WITHOUT_BOXES:
-            raise _invalid_config(f"track() follows boxes, and {self._weights} is a `{task}` model")
+        own, task = _own_tracker(tracker), self._current_task()
+        if task in _WITHOUT_BOXES: raise _invalid_config(f"track() follows boxes, and {self._weights} is a `{task}` model")
         if is_video(source):
-            if own is not None:
-                raise _invalid_config("the `folo` program tracks videos, with a tracker of its own: decode the frames and pass them instead")
-            if persist:
-                raise _invalid_config("persist=True continues tracks between frames: a video is tracked in one call")
-            flags = {
-                **predict_flags({**options, "iou": iou, "preset": preset}), "conf": conf,
-                **track_flags(_tracker_settings(tracker), conf),
-            }
+            if own is not None: raise _invalid_config("the `folo` program tracks videos, with a tracker of its own: decode the frames and pass them instead")
+            if persist: raise _invalid_config("persist=True continues tracks between frames: a video is tracked in one call")
+            flags = {**predict_flags({**options, "iou": iou, "preset": preset}), "conf": conf, **track_flags(_tracker_settings(tracker), conf)}
             return self._video(source, flags, batch, stream, save, save_dir, "track")
         sources = self._sources(source, batch, stream, save)
         settings = {"low_thresh": own._low_thresh} if own is not None else _tracker_settings(tracker)
         # A preset may move scores after the detector's own cut, so that one is set lower and `over` decides.
         inclusive = _require_bool(options.get("conf_inclusive", task == "obb"), name="conf_inclusive")
         over = None if conf is None else score_floor(conf, inclusive)
-        predict = {**options, "iou": iou, "preset": preset}
-        if task != "obb":  # These models always include their conf, and have no option for it.
-            predict["conf_inclusive"] = True
+        predict = {**options, "iou": iou, "preset": preset, **({} if task == "obb" else {"conf_inclusive": True})}
         active, owned = self._tracker_for(settings, persist) if own is None else (own, False)
-        low = settings["low_thresh"] if conf is None else conf
-        results = self._run(sources, batch, bgr, predict, tracker=active, owned=owned, low_thresh=low, over=over)
+        results = self._run(sources, batch, bgr, predict, tracker=active, owned=owned, low_thresh=settings["low_thresh"] if conf is None else conf, over=over)
         return self._deliver(results, sources, stream, self._saver(save, save_dir, "track"))
 
     def reset_tracker(self) -> None:
         """Forgets the tracks that ``track(..., persist=True)`` continues."""
-        with self._lock:
-            tracker, self._tracker = self._tracker, None
-        if tracker is not None:
-            tracker.close()
+        with self._lock: tracker, self._tracker = self._tracker, None
+        if tracker is not None: tracker.close()
 
     def _tracker_for(self, settings: Dict[str, Any], persist: bool) -> Tuple[Tracker, bool]:
         """The tracker to use, and whether it belongs to this call alone."""
         with self._lock:
             self._require_open()
-            if not persist:
-                return Tracker(**settings, lib=self._lib), True
-            if self._tracker is None:
-                self._tracker, self._tracker_options = Tracker(**settings, lib=self._lib), settings
+            if not persist: return Tracker(**settings, lib=self._lib), True
+            if self._tracker is None: self._tracker, self._tracker_options = Tracker(**settings, lib=self._lib), settings
             elif settings != self._tracker_options:
                 raise _invalid_config("persist=True continues tracks made with other tracker options: call reset_tracker() first")
             return self._tracker, False
@@ -339,39 +303,28 @@ class Folo:
     ) -> ResultsOrList:
         self._check_call(batch, stream, save)
         if self._exported is not None:
-            raise _invalid_config(
-                "only .folo weights read videos and streams themselves: pass the frames of one to an exported model, as an "
-                "iterator or one by one"
-            )
+            raise _invalid_config("only .folo weights read videos and streams themselves: pass the frames of one to an exported model, as an iterator or one by one")
         if is_live(source) and not stream and flags.get("max_frames") is None:
             raise _invalid_config("a live stream has no end: pass stream=True, or max_frames= to stop after so many frames")
-        imgsz = flags.pop("imgsz", None)
-        weights = self._require_weights()
+        imgsz, weights = flags.pop("imgsz", None), self._require_weights()
         if (task := _task_of(weights)) in _TASK_MODELS:
             raise _invalid_config(f"videos are for detection models: decode the frames and pass them to this `{task}` model instead")
-        cli = find_cli(self._cli)
-        saver = self._saver(save, save_dir, kind)
+        cli, saver = find_cli(self._cli), self._saver(save, save_dir, kind)
         saved = video_target(source, saver) if saver is not None else None
         own = {
             "model": weights, "device": self.device, "precision": self.precision, "tensor_cores": self._tensor_cores or None,
             "batch": batch, "imgsz": imgsz if imgsz is not None else self._imgsz, "save_video": saved,
         }
-        args = video_command(source, _merge_flags("predict", own, flags, cli))
-        results = video_results(args, dict(enumerate(class_names(weights))), cli=cli, saved=saved)
+        results = video_results(video_command(source, _merge_flags("predict", own, flags, cli)), dict(enumerate(class_names(weights))), cli=cli, saved=saved)
         return results if stream else list(results)
 
     def _check_call(self, batch: int, stream: bool, save: bool) -> None:
-        self._require_open()
-        _require_bool(stream, name="stream")
-        _require_bool(save, name="save")
-        _require_int(batch, "batch")
+        self._require_open(); _require_bool(stream, name="stream"); _require_bool(save, name="save"); _require_int(batch, "batch")
 
     def _sources(self, source: Any, batch: int, stream: bool, save: bool) -> Sources:
         self._check_call(batch, stream, save)
         sources = expand_sources(source)
-        if sources.lazy and (batch > 1 or not stream):
-            sources = sources._replace(items=map(own_frame, sources.items))
-        return sources
+        return sources._replace(items=map(own_frame, sources.items)) if sources.lazy and (batch > 1 or not stream) else sources
 
     def _run(
         self, sources: Sources, batch: int, bgr: bool, options: Dict[str, Any], *, tracker: Optional[Tracker] = None,
@@ -521,79 +474,54 @@ class Folo:
         exception from either, or Ctrl+C, stops the run after its current batch, or by force when that takes over a minute.
         """
         self._require_open()
-        if self._exported is not None:
-            self._require_native("train")
+        if self._exported is not None: self._require_native("train")
         if (data is None) == (resume is None):
             raise _invalid_config("train() needs data=, or resume= with the folder of a run, and not both")
-        lora = {
-            "lora_rank": lora_rank, "lora_alpha": lora_alpha, "lora_target": lora_target, "lora_train_bn": lora_train_bn,
-            "lora_save_adapter": lora_save_adapter,
-        }
+        lora = {"lora_rank": lora_rank, "lora_alpha": lora_alpha, "lora_target": lora_target, "lora_train_bn": lora_train_bn, "lora_save_adapter": lora_save_adapter}
         trackers = {"csv": csv, "tensorboard": tensorboard, "jsonl": jsonl, "webhook": webhook}
         overrides = read_overrides(overrides)
         keys = training_keys(lora, trackers, overrides, resumed=resume is not None)
-        if device is None and resume is None:  # A resumed run goes on where it was.
-            device = self.device
-        shown = public_settings({
-            "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe, "device": device, **lora, **trackers, **options, **overrides,
-        })
+        if device is None and resume is None: device = self.device  # A resumed run goes on where it was.
+        shown = public_settings({"epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe, "device": device, **lora, **trackers, **options, **overrides})
         start: Dict[str, Any] = {}
         if resume is None:
             start = {"model": self._architecture} if self._weights is None else {"weights": self._weights}
-            if self._weights is not None and (task := self._program_task("train")) in _PROGRAM_TASKS:
-                options.setdefault("task", task)
-        if options.get("task") in _PROGRAM_TASKS:
-            shown["task"] = options["task"]
-        run = TrainRun(model=self._training_name(resume), name=name, settings=shown, resumed=resume is not None)
-        followers = _Followers(callbacks, run)
+            if self._weights is not None and (task := self._program_task("train")) in _PROGRAM_TASKS: options.setdefault("task", task)
+        if options.get("task") in _PROGRAM_TASKS: shown["task"] = options["task"]
+        followers = _Followers(callbacks, TrainRun(model=self._training_name(resume), name=name, settings=shown, resumed=resume is not None))
         cli = find_cli(self._cli)
-        flags = {
-            **start, "resume": resume, "data": data, "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe,
-            "device": device, "project": project, "name": name, "set": keys or None,
-        }
+        flags = {**start, "resume": resume, "data": data, "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe,
+                 "device": device, "project": project, "name": name, "set": keys or None}
         args = ["train", *_merge_flags("train", flags, options, cli)]
         self._unload()  # Training wants the GPU memory, and the weights change afterwards anyway.
         history: List[Record] = []
 
         def watch(record: Record) -> None:
-            if record.get("event") == "epoch":
-                history.append(record)
-            if on_event is not None:
-                on_event(record)
+            if record.get("event") == "epoch": history.append(record)
+            if on_event is not None: on_event(record)
             followers.handle(record)
 
         try:
-            # A long run writes a record per step: keep only the last one.
             records = run_cli(args, cli=cli, on_event=watch, verbose=verbose, keep=lambda r: r.get("event") == "done")
-            if not records:
-                raise _status_error(FoloStatus.INTERNAL, "`folo train` ended without a summary")
+            if not records: raise _status_error(FoloStatus.INTERNAL, "`folo train` ended without a summary")
             weights = records[-1].get("weights") or {}
-            trained = weights.get("best") or weights.get("last")
-            if trained:
-                with self._lock:
-                    self._weights = Path(os.path.abspath(trained))
+            if trained := weights.get("best") or weights.get("last"):
+                with self._lock: self._weights = Path(os.path.abspath(trained))
                 self._unload()
             names, adapter = (class_names(self._weights), self._weights.with_name("best.lora.folo")) if trained and self._weights else ((), None)
             result = TrainResult.from_dict(records[-1], tuple(history), names)
-            if adapter is not None and adapter.is_file():
-                result = replace(result, lora_adapter=str(adapter))
+            if adapter is not None and adapter.is_file(): result = replace(result, lora_adapter=str(adapter))
         except BaseException as exc:
-            followers.fail(exc)
-            raise
+            followers.fail(exc); raise
         followers.finish(result)
         return result
 
     def _training_name(self, resume: Optional[PathLike]) -> str:
         """The architecture that a run trains, for its callbacks, or nothing if its file does not say. The name of the file can be private."""
-        path = self._weights if resume is None else Path(os.fsdecode(resume))
-        if path is None:
-            return self._architecture or ""
-        if path.is_dir():  # The folder of a run, which the program takes too.
-            path = path / "weights" / "last.folo"
-        try:
-            return read_metadata(path).get("folo.arch", "")
-        except FoloError:  # For the program to refuse.
-            return ""
+        if (path := self._weights if resume is None else Path(os.fsdecode(resume))) is None: return self._architecture or ""
+        if path.is_dir(): path = path / "weights" / "last.folo"  # The folder of a run, which the program takes too.
+        try: return read_metadata(path).get("folo.arch", "")
+        except FoloError: return ""  # For the program to refuse.
 
     def profile(self, source: Optional[Any] = None, *, budget_ms: Optional[float] = None, **options: Any) -> ProfileReport:
         """Times the inference presets on this machine and recommends one. See :meth:`folo.Detector.profile`."""
@@ -653,8 +581,7 @@ class Folo:
 
 
 def _merge_flags(command: str, flags: Dict[str, Any], options: Mapping[str, Any], cli: str) -> List[str]:
-    if clash := sorted(set(flags) & set(options)):
-        raise _invalid_config(f"`{'`, `'.join(clash)}` is set by the model itself in {command}()")
+    if clash := sorted(set(flags) & set(options)): raise _invalid_config(f"`{'`, `'.join(clash)}` is set by the model itself in {command}()")
     return build_flags(command, {**flags, **options}, cli=cli)
 
 
@@ -665,45 +592,34 @@ def _task_of(weights: Path) -> str:
 
 def _options_for(detector: AnyDetector, options: Dict[str, Any]) -> Dict[str, Any]:
     """The options of a call as this kind of model takes them."""
-    if not isinstance(detector, _TaskModel):
-        return options
+    if not isinstance(detector, _TaskModel): return options
     # `balanced` is what the caller gets by not saying anything, and other models have nothing to balance.
     options = {name: value for name, value in options.items() if value is not None and (name, value) != ("preset", "balanced")}
     if unknown := sorted(set(options) - _TASK_OPTIONS[type(detector)]):
         raise _invalid_config(f"`{'`, `'.join(unknown)}` is not an option of `{detector.info.task}` models")
-    if "classes" in options:
-        options["classes"] = _wanted_classes(options["classes"])  # An iterator would be used up by the first image.
+    if "classes" in options: options["classes"] = _wanted_classes(options["classes"])  # An iterator would be used up by the first image.
     return {"polygons": True, **options} if isinstance(detector, Segmenter) else options
 
 
 def _own_tracker(tracker: Any) -> Optional[Tracker]:
     """``tracker`` if it is one that the caller made, and None for the name or the options of one."""
-    if tracker is None or isinstance(tracker, (str, Mapping)):
-        return None
+    if tracker is None or isinstance(tracker, (str, Mapping)): return None
     if not isinstance(tracker, Tracker):
         raise _invalid_config(f"tracker must be a name, a mapping of options or a folo.Tracker, got {type(tracker).__name__}")
-    if tracker.closed:
-        raise _status_error(FoloStatus.INVALID_HANDLE, "the tracker has been closed")
+    if tracker.closed: raise _status_error(FoloStatus.INVALID_HANDLE, "the tracker has been closed")
     return tracker
 
 
 def _tracker_settings(tracker: Any) -> Dict[str, Any]:
     """Tracker options with thresholds that fit together when only one is given, as ``folo predict --track`` does it."""
     options = {"kind": tracker} if isinstance(tracker, str) else tracker or {}
-    if not isinstance(options, Mapping):
-        raise _invalid_config(f"tracker must be a name or a mapping of options, got {type(tracker).__name__}")
-    if "lib" in options:
-        raise _invalid_config("the tracker uses the model's own library: pass lib= to Folo")
-    if unknown := sorted(set(map(str, options)) - _TRACKER_OPTIONS):
-        raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
+    if not isinstance(options, Mapping): raise _invalid_config(f"tracker must be a name or a mapping of options, got {type(tracker).__name__}")
+    if "lib" in options: raise _invalid_config("the tracker uses the model's own library: pass lib= to Folo")
+    if unknown := sorted(set(map(str, options)) - _TRACKER_OPTIONS): raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
     settings = {name: value for name, value in options.items() if value is not None}
-    settings["kind"] = tracker_kind(settings.get("kind", "bytetrack"))
-    high = settings.get("high_thresh", 0.5)
-    try:
-        settings.setdefault("low_thresh", min(0.1, high))
-        settings.setdefault("new_track_thresh", max(0.6, high))
-    except TypeError as exc:
-        raise _invalid_config(f"high_thresh must be a number, got {high!r}") from exc
+    settings["kind"], high = tracker_kind(settings.get("kind", "bytetrack")), settings.get("high_thresh", 0.5)
+    try: settings.setdefault("low_thresh", min(0.1, high)); settings.setdefault("new_track_thresh", max(0.6, high))
+    except TypeError as exc: raise _invalid_config(f"high_thresh must be a number, got {high!r}") from exc
     return settings
 
 

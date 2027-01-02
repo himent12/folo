@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import colorsys
-import math
-import os
+import colorsys, math, os
 from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
 
 from ._images import MemoryImageSource, _is_pil_image, normalize_source
@@ -39,10 +37,8 @@ _DRAWN_CONF = 0.5  # Keypoints that are less likely to be there are left out.
 
 
 def _pillow(purpose: str = "drawing") -> Tuple[Any, Any, Any, Any]:
-    try:
-        from PIL import Image, ImageDraw, ImageFont, ImageOps
-    except ImportError as exc:
-        raise FoloMissingToolError(f"{purpose} needs Pillow: pip install pillow") from exc
+    try: from PIL import Image, ImageDraw, ImageFont, ImageOps
+    except ImportError as exc: raise FoloMissingToolError(f"{purpose} needs Pillow: pip install pillow") from exc
     return Image, ImageDraw, ImageFont, ImageOps
 
 
@@ -50,19 +46,16 @@ def open_rgb(source: Any, *, bgr: bool = False, purpose: str = "drawing") -> Any
     """Any image that ``predict`` takes as a new RGB ``PIL.Image``, upright like the one the detector saw."""
     Image, _, _, ImageOps = _pillow(purpose)
     if isinstance(source, (str, os.PathLike)):
-        with Image.open(source) as file:
-            # FOLO turns JPEGs upright by their EXIF orientation, and no other format.
+        with Image.open(source) as file:  # FOLO turns JPEGs upright by EXIF orientation, and no other format.
             return to_rgb(ImageOps.exif_transpose(file) if file.format in ("JPEG", "MPO") else file)
-    if _is_pil_image(source) and not bgr:
-        return to_rgb(source) if source.mode != "RGB" else source.copy()
+    if _is_pil_image(source) and not bgr: return to_rgb(source) if source.mode != "RGB" else source.copy()
     pixels = normalize_source(source, bgr=bgr)
     assert isinstance(pixels, MemoryImageSource)
     data, width, height = pixels.to_tight_rgb_bytes()
     return Image.frombytes("RGB", (width, height), data)
 
 
-def _rgb(color: str) -> Tuple[int, int, int]:
-    return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+def _rgb(color: str) -> Tuple[int, int, int]: return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
 
 
 def _with_text(fill: str) -> Tuple[str, str]:
@@ -71,23 +64,18 @@ def _with_text(fill: str) -> Tuple[str, str]:
     return fill, "black" if 0.299 * r + 0.587 * g + 0.114 * b > 140 else "white"
 
 
-def _color(index: int) -> Tuple[str, str]:
-    """A box colour and the text colour that reads on it."""
-    return _with_text(_PALETTE[index % len(_PALETTE)])
+def _color(index: int) -> Tuple[str, str]: return _with_text(_PALETTE[index % len(_PALETTE)])
 
 
 def _map_color(class_id: int) -> str:
     """The colour of a class in a map: that of its boxes, but no two of the 256 classes that a map can hold share one."""
-    if class_id < len(_PALETTE):
-        return _PALETTE[class_id]
+    if class_id < len(_PALETTE): return _PALETTE[class_id]
     step = class_id - len(_PALETTE)  # Steps of the golden ratio keep the hues of following classes apart.
     rgb = colorsys.hsv_to_rgb(step * 0.618034 % 1.0, *((0.8, 0.95), (0.9, 0.6), (0.45, 1.0))[step % 3])
     return "#" + "".join(f"{round(v * 255):02x}" for v in rgb)
 
 
-def _box_color(box: DetectionBox) -> Tuple[str, str]:
-    """Tracked boxes are coloured by track, others by class."""
-    return _color(box.class_id if box.track_id is None else box.track_id)
+def _box_color(box: DetectionBox) -> Tuple[str, str]: return _color(box.class_id if box.track_id is None else box.track_id)
 
 
 def _line_width(image: Any, line_width: Optional[int]) -> int:
@@ -95,26 +83,21 @@ def _line_width(image: Any, line_width: Optional[int]) -> int:
 
 
 def _label(box: DetectionBox, conf: bool) -> str:
-    parts = [f"#{box.track_id}"] if box.track_id is not None else []
-    parts.append(box.class_name or str(box.class_id))
-    if conf:
-        parts.append(f"{box.conf:.2f}")
+    parts = [*([] if box.track_id is None else [f"#{box.track_id}"]), box.class_name or str(box.class_id)]
+    if conf: parts.append(f"{box.conf:.2f}")
     return " ".join(parts)
 
 
 def _font(ImageFont: Any, size: int) -> Any:
-    try:
-        return ImageFont.load_default(size)
-    except TypeError:  # Before Pillow 10.1 the built-in font has one size.
-        return ImageFont.load_default()
+    try: return ImageFont.load_default(size)
+    except TypeError: return ImageFont.load_default()  # Before Pillow 10.1 the built-in font has one size.
 
 
 def _write(
     draw: Any, font: Any, text: str, colors: Tuple[str, str], line: int, place: Callable[[float, float], Tuple[float, float]],
 ) -> float:
     """Writes ``text`` on a filled box, whose corner ``place`` picks by its size. Returns where the box ends below."""
-    try:
-        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    try: left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
     except UnicodeEncodeError:  # The old built-in font knows only Latin-1.
         text = text.encode("ascii", "replace").decode("ascii")
         left, top, right, bottom = draw.textbbox((0, 0), text, font=font)

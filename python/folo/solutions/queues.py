@@ -12,11 +12,9 @@ from .counting import Regions, Visit, Zones
 @dataclass(frozen=True)
 class QueueStatus:
     """One queue after an update."""
-
     name: str
     #: How many are waiting, and the most that were waiting at once.
-    length: int
-    peak: int
+    length: int; peak: int
     #: Seconds that each track has waited so far, by track id, from the first in the queue to the last.
     waiting: Mapping[int, float]
     #: Whether the queue is longer than ``max_length``, or somebody has waited for longer than ``max_wait``.
@@ -24,9 +22,7 @@ class QueueStatus:
     #: Those who lost their place in this update, because they were gone for longer than ``patience``.
     finished: Tuple[Visit, ...]
     #: How many lost their place so far, and how long they had waited.
-    visits: int
-    mean_wait: float
-    longest_wait: float
+    visits: int; mean_wait: float; longest_wait: float
 
 
 class QueueManager(Zones):
@@ -66,8 +62,7 @@ class QueueManager(Zones):
 
     def reset(self) -> None:
         """Forgets everybody, and starts the clock again."""
-        super().reset()
-        self._last = {}
+        super().reset(); self._last = {}
 
     def update(self, result: Source, *, timestamp: Optional[float] = None) -> Dict[str, QueueStatus]:
         """Takes the tracked objects of the next frame, and returns the state of every queue by name.
@@ -75,22 +70,19 @@ class QueueManager(Zones):
         ``timestamp`` is the time of the frame in seconds, for a camera whose frames do not come at a steady rate.
         """
         boxes, now = self._select(result, tracked=True), self._clock.tick(timestamp)
-        if now is None:
-            raise no_time("QueueManager")
+        if now is None: raise no_time("QueueManager")
         self._last = {}
         for queue in self._regions:
             here = [box for box in boxes if inside(self._where(box), queue.corners)]
             ids = {box.track_id for box in here}
             finished = queue.leave(now, self._patience, ids)
-            for box in here:
-                queue.stay(box, now)
+            for box in here: queue.stay(box, now)
             waiting = queue.stays({box.track_id for box in boxes if box.track_id is not None} - ids)
             queue.peak = max(queue.peak, len(waiting))
             too_long = self._max_length is not None and len(waiting) > self._max_length
             too_slow = self._max_wait is not None and any(wait > self._max_wait + SPARE for wait in waiting.values())
             self._last[queue.name] = QueueStatus(
-                queue.name, len(waiting), queue.peak, waiting, too_long or too_slow, tuple(finished), queue.visits, queue.mean,
-                queue.longest,
+                queue.name, len(waiting), queue.peak, waiting, too_long or too_slow, tuple(finished), queue.visits, queue.mean, queue.longest,
             )
         return dict(self._last)
 

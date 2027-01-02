@@ -65,32 +65,23 @@ class ObjectBlurrer(Solution):
         from .._draw import open_rgb
 
         boxes, size = self._select(result, tracked=self._hold > 0), frame_size(result)
-        if isinstance(result, Results) and image is None:
-            image, bgr = result._image(), result._bgr
-        if image is None:
-            raise _invalid_config("these boxes come without their image: pass it as the second argument")
+        if isinstance(result, Results) and image is None: image, bgr = result._image(), result._bgr
+        if image is None: raise _invalid_config("these boxes come without their image: pass it as the second argument")
         original = open_rgb(image, bgr=bgr)
         if size is not None and original.size != size:
-            raise _invalid_config(
-                f"the image is {original.width}x{original.height}, but the boxes are for {size[0]}x{size[1]}: they would cover "
-                "the wrong places"
-            )
-        others = self._not_followed(result)  # After the checks, so that a call that fails does not use up the one warning.
-        held = self._remembered(boxes)
+            raise _invalid_config(f"the image is {original.width}x{original.height}, but the boxes are for {size[0]}x{size[1]}: they would cover the wrong places")
+        others, held = self._not_followed(result), self._remembered(boxes)  # After checks so failed calls keep the warning.
         areas = {area for box in (*boxes, *(box for _, box in held.values()), *others) if (area := self._area(box, original.size))}
-        # A tracked object is among the detections too, with a slightly different box. So each area is made from the original,
-        # and the largest comes last: every pixel is covered once, by the strongest cover.
-        covered = original.copy()
+        covered = original.copy()  # Each area comes from the original, largest last so every pixel gets the strongest cover.
         for area in sorted(areas, key=lambda area: (max(area[2] - area[0], area[3] - area[1]), area)):
             covered.paste(self._cover(original.crop(area)), area)
-        self._frame, self._held = self._frame + 1, held  # Last, so that a call that fails uses up no frame of `hold`.
+        self._frame, self._held = self._frame + 1, held  # Last so failed calls use up no frame of `hold`.
         return covered
 
     def _not_followed(self, result: Source) -> List[DetectionBox]:
         """The detections of a tracked result. Those that never scored enough for the tracker are not among its boxes."""
         if isinstance(result, Results):
-            if result.tracks is None:
-                return []
+            if result.tracks is None: return []
             if (least := result._offered) is not None:
                 return self._select([box for box in result.prediction.boxes if box.conf >= least], tracked=False)
         if isinstance(result, (Results, TrackResult)) and not self._warned:
@@ -103,8 +94,7 @@ class ObjectBlurrer(Solution):
 
     def _remembered(self, boxes: List[DetectionBox]) -> Dict[int, Tuple[int, DetectionBox]]:
         """The last box of each track, and its frame: those of this frame, and of tracks that were lost a moment ago."""
-        if not self._hold:
-            return {}
+        if not self._hold: return {}
         frame = self._frame + 1
         held = {**self._held, **{box.track_id: (frame, box) for box in boxes if box.track_id is not None}}
         return {key: entry for key, entry in held.items() if frame - entry[0] <= self._hold}

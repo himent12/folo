@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import math
+import json, math
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import (
@@ -14,7 +13,7 @@ from typing import (
 from .errors import _require_extra
 from .maps import ClassMap, DepthMap
 
-_T = TypeVar("_T")
+_T, _R, _Item = TypeVar("_T"), TypeVar("_R", bound="_NativeReport"), TypeVar("_Item")
 #: A closed line through these points in image pixels.
 Outline = Tuple[Tuple[float, float], ...]
 
@@ -24,32 +23,21 @@ def _number(value: Any) -> float:
     return math.nan if value is None else float(value)
 
 
-def _opt_float(val: Any) -> Optional[float]:
-    return float(val) if val is not None else None
-
-
-def _opt_ints(val: Any) -> Optional[Tuple[int, ...]]:
-    return tuple(int(x) for x in val) if val is not None else None
-
-
-def _str_tuple(val: Any) -> Tuple[str, ...]:
-    return tuple(str(x) for x in (val or ()))
+def _opt_float(val: Any) -> Optional[float]: return float(val) if val is not None else None
+def _opt_ints(val: Any) -> Optional[Tuple[int, ...]]: return tuple(int(x) for x in val) if val is not None else None
+def _str_tuple(val: Any) -> Tuple[str, ...]: return tuple(str(x) for x in (val or ()))
 
 
 def _spec(*groups: Tuple[Optional[Callable[[Any], Any]], Any, str]) -> Dict[str, Tuple[Optional[Callable[[Any], Any]], Any]]:
     return {key: (conv, default) for conv, default, keys in groups for key in keys.split()}
 
 
-def _from_spec(
-    cls: Type[_T],
-    data: Dict[str, Any],
-    spec: Dict[str, Tuple[Optional[Callable[[Any], Any]], Any]],
-    **extra: Any,
-) -> _T:
-    kw: Dict[str, Any] = {}
-    for key, (conv, default) in spec.items():
-        raw = data[key] if default is ... else data.get(key, default)
-        kw[key] = conv(raw) if conv is not None else raw
+def _from_spec(cls: Type[_T], data: Dict[str, Any], spec: Dict[str, Tuple[Optional[Callable[[Any], Any]], Any]], **extra: Any) -> _T:
+    kw: Dict[str, Any] = {
+        key: conv(raw) if conv is not None else raw
+        for key, (conv, default) in spec.items()
+        for raw in (data[key] if default is ... else data.get(key, default),)
+    }
     kw.update(extra)
     return cls(**kw)
 
@@ -92,10 +80,6 @@ _EXPORT_RESULT_SPEC = _spec(
 )
 
 
-_R = TypeVar("_R", bound="_NativeReport")
-_Item = TypeVar("_Item")
-
-
 class _NativeReport:
     """A result whose ``raw_json`` is parsed from the native JSON text the first time it is read."""
 
@@ -115,8 +99,7 @@ class _NativeReport:
                     # setdefault: threads that race here all get the same dict.
                     state.setdefault("raw_json", json.loads(raw))
                     state.pop("_raw_json", None)
-                if "raw_json" in state:
-                    return state["raw_json"]
+                if "raw_json" in state: return state["raw_json"]
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
 
@@ -125,49 +108,28 @@ class _NativeResult(_NativeReport, Generic[_Item]):
 
     _items_attr: ClassVar[str]
 
-    def _items(self) -> Tuple[_Item, ...]:
-        return getattr(self, self._items_attr)
-
-    def __len__(self) -> int:
-        return len(self._items())
-
-    def __iter__(self) -> Iterator[_Item]:
-        return iter(self._items())
+    def _items(self) -> Tuple[_Item, ...]: return getattr(self, self._items_attr)
+    def __len__(self) -> int: return len(self._items())
+    def __iter__(self) -> Iterator[_Item]: return iter(self._items())
 
     @overload
     def __getitem__(self, index: int) -> _Item: ...
     @overload
     def __getitem__(self, index: slice) -> Tuple[_Item, ...]: ...
-    def __getitem__(self, index: Union[int, slice]) -> Union[_Item, Tuple[_Item, ...]]:
-        return self._items()[index]
+    def __getitem__(self, index: Union[int, slice]) -> Union[_Item, Tuple[_Item, ...]]: return self._items()[index]
 
 
 @dataclass(frozen=True)
 class ImageInput:
     """Raw HWC ``uint8`` image buffer passed directly to ``Detector.predict`` / ``predict_batch`` / ``profile``."""
-
-    data: Union[bytes, bytearray, memoryview]
-    width: int
-    height: int
-    channels: int = 3
-    stride_bytes: int = 0
-    bgr: bool = False
+    data: Union[bytes, bytearray, memoryview]; width: int; height: int; channels: int = 3; stride_bytes: int = 0; bgr: bool = False
 
 
 @dataclass(frozen=True)
 class DetectionBox:
     """One detected or tracked bounding box in original image pixel coordinates."""
-
-    x1: float
-    y1: float
-    x2: float
-    y2: float
-    conf: float
-    class_id: int
-    class_name: str = ""
-    track_id: Optional[int] = None
-    age: Optional[int] = None
-    hits: Optional[int] = None
+    x1: float; y1: float; x2: float; y2: float; conf: float; class_id: int
+    class_name: str = ""; track_id: Optional[int] = None; age: Optional[int] = None; hits: Optional[int] = None
 
     @property
     def score(self) -> float:
@@ -202,12 +164,9 @@ class OrientedBox(DetectionBox):
 
     That one can reach outside the image, like the rotated box itself.
     """
-
-    cx: float = 0.0
-    cy: float = 0.0
+    cx: float = 0.0; cy: float = 0.0
     #: The side along :attr:`angle`, and the one across it.
-    w: float = 0.0
-    h: float = 0.0
+    w: float = 0.0; h: float = 0.0
     #: In radians, from 0 to under π/2, clockwise on the screen.
     angle: float = 0.0
     #: The four corners ``(x, y)`` in the order that draws the box.
@@ -227,10 +186,7 @@ class OrientedBox(DetectionBox):
 @dataclass(frozen=True)
 class ClassScore:
     """One class that an image may belong to, and its probability."""
-
-    class_id: int
-    conf: float
-    class_name: str = ""
+    class_id: int; conf: float; class_name: str = ""
 
     @property
     def score(self) -> float:
@@ -241,22 +197,15 @@ class ClassScore:
 @dataclass(frozen=True)
 class ClassShare:
     """How much of an image one class covers."""
-
     class_id: int
     #: The number of pixels of the class, and their part of the image: over 0, and at most 1.
-    pixels: int
-    fraction: float
-    class_name: str = ""
+    pixels: int; fraction: float; class_name: str = ""
 
 
 @dataclass(frozen=True)
 class Timing:
     """Per-stage inference timing breakdown in milliseconds."""
-
-    preprocess_ms: float
-    inference_ms: float
-    postprocess_ms: float
-    total_ms: float
+    preprocess_ms: float; inference_ms: float; postprocess_ms: float; total_ms: float
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> Timing:
@@ -266,26 +215,10 @@ class Timing:
 @dataclass(frozen=True)
 class EffectiveInference:
     """Resolved inference settings actually executed for a prediction or profile entry."""
-
-    preset: Optional[str]
-    task: str
-    checkpoint_profile: str
-    imgsz: int
-    rect: bool
-    conf: float
-    iou: float
-    max_det: int
-    multi_label: bool
-    head: str
-    fusion: str
-    fusion_iou: float
-    score: str
-    nms_kind: str
-    nms_sigma: Optional[float]
-    iou_alpha: float
-    refine_edges: bool
-    overrides: Tuple[str, ...] = ()
-    notes: Tuple[str, ...] = ()
+    preset: Optional[str]; task: str; checkpoint_profile: str; imgsz: int; rect: bool; conf: float; iou: float
+    max_det: int; multi_label: bool; head: str; fusion: str; fusion_iou: float; score: str; nms_kind: str
+    nms_sigma: Optional[float]; iou_alpha: float; refine_edges: bool
+    overrides: Tuple[str, ...] = (); notes: Tuple[str, ...] = ()
     #: A pixel belongs to an object when its probability is over this. ``None`` for models without masks.
     mask_threshold: Optional[float] = None
     #: How many classes a classification model names. ``None`` for other models.
@@ -296,24 +229,15 @@ class EffectiveInference:
     agnostic_nms: bool = False
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> EffectiveInference:
-        return _from_spec(cls, data, _EFFECTIVE_SPEC)
+    def from_dict(cls, data: Dict[str, Any]) -> EffectiveInference: return _from_spec(cls, data, _EFFECTIVE_SPEC)
 
 
 @dataclass(frozen=True)
 class PredictionResult(_NativeResult[DetectionBox]):
     """Single-image detection result returned by :meth:`folo.Detector.predict`."""
-
     _items_attr = "boxes"
-    width: int
-    height: int
-    boxes: Tuple[DetectionBox, ...]
-    timing: Timing
-    device: str
-    precision: str
-    effective: EffectiveInference
-    iou_rank_blend: Optional[float] = None
-    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    width: int; height: int; boxes: Tuple[DetectionBox, ...]; timing: Timing; device: str; precision: str; effective: EffectiveInference
+    iou_rank_blend: Optional[float] = None; raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Every class that the model knows, by class id, or empty when that is not known.
     class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
 
@@ -325,14 +249,9 @@ class InstanceMask:
     ``bits`` holds one bit per pixel of the window, row after row. The leftmost pixel is in the highest bit of a byte, and
     every row is padded to whole bytes. An object without any pixel has a window of size 0.
     """
-
-    x: int
-    y: int
-    width: int
-    height: int
+    x: int; y: int; width: int; height: int
     #: The number of pixels that belong to the object.
-    area: int
-    bits: bytes = field(repr=False)
+    area: int; bits: bytes = field(repr=False)
 
     @property
     def stride_bytes(self) -> int:
@@ -347,14 +266,12 @@ class InstanceMask:
     def numpy(self) -> Any:
         """The window as a ``(height, width)`` array of ``bool``. Needs NumPy."""
         np = _require_extra("numpy", "NumPy", "InstanceMask.numpy()")
-        rows = np.frombuffer(self.bits, np.uint8).reshape(self.height, self.stride_bytes)
-        return np.unpackbits(rows, axis=1, count=self.width).view(np.bool_)
+        return np.unpackbits(np.frombuffer(self.bits, np.uint8).reshape(self.height, self.stride_bytes), axis=1, count=self.width).view(np.bool_)
 
 
 @dataclass(frozen=True)
 class SegmentResult(PredictionResult):
     """Boxes and masks of one image, returned by :meth:`folo.Segmenter.predict`."""
-
     #: One mask per box, in the same order.
     masks: Tuple[InstanceMask, ...] = ()
 
@@ -378,7 +295,6 @@ class SegmentResult(PredictionResult):
 @dataclass(frozen=True)
 class PoseResult(PredictionResult):
     """Boxes and keypoints of one image, returned by :meth:`folo.PoseEstimator.predict`."""
-
     #: The keypoints ``(x, y, conf)`` of each box, in image pixels and in the order of the model's dataset. ``conf`` is the
     #: probability that a keypoint is there, and 1 for a model that does not predict it.
     keypoints: Tuple[Tuple[Tuple[float, float, float], ...], ...] = ()
@@ -389,25 +305,19 @@ class PoseResult(PredictionResult):
 @dataclass(frozen=True)
 class ObbResult(PredictionResult):
     """Rotated boxes of one image, returned by :meth:`folo.ObbDetector.predict`."""
-
     boxes: Tuple[OrientedBox, ...]
 
 
 @dataclass(frozen=True)
 class ClassifyResult(_NativeResult[ClassScore]):
     """What an image shows as a whole, returned by :meth:`folo.Classifier.predict`. As a sequence it is :attr:`top`."""
-
     _items_attr = "top"
-    width: int
-    height: int
+    width: int; height: int
     #: The most likely classes, the best first: ``top_k`` of them, or all if the model has fewer.
     top: Tuple[ClassScore, ...]
     #: The probability of every class, by class id.
     probs: Tuple[float, ...] = field(repr=False)
-    timing: Timing
-    device: str
-    precision: str
-    effective: EffectiveInference
+    timing: Timing; device: str; precision: str; effective: EffectiveInference
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Every class that the model knows, by class id.
     class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
@@ -421,18 +331,13 @@ class ClassifyResult(_NativeResult[ClassScore]):
 @dataclass(frozen=True)
 class SemsegResult(_NativeResult[ClassShare]):
     """The class of every pixel of one image, returned by :meth:`folo.SemanticSegmenter.predict`. As a sequence it is :attr:`shares`."""
-
     _items_attr = "shares"
-    width: int
-    height: int
+    width: int; height: int
     #: The class of every pixel, at the size of the image.
     class_map: ClassMap
     #: The classes in the image, the largest first.
     shares: Tuple[ClassShare, ...]
-    timing: Timing
-    device: str
-    precision: str
-    effective: EffectiveInference
+    timing: Timing; device: str; precision: str; effective: EffectiveInference
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Every class that the model knows, by class id.
     class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
@@ -446,15 +351,10 @@ class SemsegResult(_NativeResult[ClassShare]):
 @dataclass(frozen=True)
 class DepthResult(_NativeReport):
     """How far away every pixel of one image is, returned by :meth:`folo.DepthEstimator.predict`."""
-
-    width: int
-    height: int
+    width: int; height: int
     #: The depth of every pixel, at the size of the image.
     depth: DepthMap
-    timing: Timing
-    device: str
-    precision: str
-    effective: EffectiveInference
+    timing: Timing; device: str; precision: str; effective: EffectiveInference
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -466,12 +366,8 @@ class DepthResult(_NativeReport):
 @dataclass(frozen=True)
 class TrackResult(_NativeResult[DetectionBox]):
     """Active tracked objects returned by :meth:`folo.Tracker.update`."""
-
     _items_attr = "tracks"
-    frame_id: int
-    active_count: int
-    lost_count: int
-    tracks: Tuple[DetectionBox, ...]
+    frame_id: int; active_count: int; lost_count: int; tracks: Tuple[DetectionBox, ...]
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Every class that the model knows, by class id, or empty when the tracker was not told.
     class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
@@ -547,67 +443,31 @@ _JSON = json.JSONDecoder()
 @dataclass(frozen=True)
 class DeviceInfo:
     """One compute device reported by :func:`folo.devices`."""
-
-    id: str
-    kind: str
-    name: str
-    backend: str
-    ordinal: Optional[int] = None
-    device_type: Optional[str] = None
-    memory_bytes: Optional[int] = None
-    shader_f16: bool = False
-    tensor_cores: bool = False
-    int8_kernel: Optional[str] = None
-    int8_fast: Optional[bool] = None
+    id: str; kind: str; name: str; backend: str
+    ordinal: Optional[int] = None; device_type: Optional[str] = None; memory_bytes: Optional[int] = None
+    shader_f16: bool = False; tensor_cores: bool = False; int8_kernel: Optional[str] = None; int8_fast: Optional[bool] = None
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> DeviceInfo:
-        return _from_spec(cls, data, _DEVICE_INFO_SPEC)
+    def from_dict(cls, data: Dict[str, Any]) -> DeviceInfo: return _from_spec(cls, data, _DEVICE_INFO_SPEC)
 
 
 @dataclass(frozen=True)
 class DevicesReport:
     """Compute device inventory returned by :func:`folo.devices`."""
-
-    default_device: str
-    devices: Tuple[DeviceInfo, ...]
-    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    default_device: str; devices: Tuple[DeviceInfo, ...]; raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DevicesReport:
-        return cls(
-            default_device=str(data.get("default_device", "cpu")),
-            devices=tuple(DeviceInfo.from_dict(d) for d in data.get("devices", ())),
-            raw_json=data,
-        )
+        return cls(str(data.get("default_device", "cpu")), tuple(DeviceInfo.from_dict(d) for d in data.get("devices", ())), data)
 
 
 @dataclass(frozen=True)
 class DetectorInfo:
     """Loaded checkpoint metadata returned by :attr:`folo.Detector.info`, and by ``info`` of the other models."""
-
-    arch: str
-    family: str
-    scale: str
-    task: str
-    device: str
-    adapter: Optional[str]
-    precision: str
-    precision_fallback: Optional[str]
-    tensor_cores: bool
-    tensor_cores_status: Optional[str]
-    imgsz: int
-    model_imgsz: int
-    in_channels: int
-    num_classes: int
-    classes: Tuple[str, ...]
-    head_mode: str
-    has_o2o: bool
-    has_iou_head: bool
-    coco_fit: bool
-    checkpoint_profile: str
-    is_int8: bool
-    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    arch: str; family: str; scale: str; task: str; device: str; adapter: Optional[str]; precision: str
+    precision_fallback: Optional[str]; tensor_cores: bool; tensor_cores_status: Optional[str]; imgsz: int; model_imgsz: int
+    in_channels: int; num_classes: int; classes: Tuple[str, ...]; head_mode: str; has_o2o: bool; has_iou_head: bool
+    coco_fit: bool; checkpoint_profile: str; is_int8: bool; raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: For segmentation models, how many prototypes a mask is mixed from.
     num_protos: Optional[int] = None
     #: For pose models, the keypoints per object and the values of each: 3 with a probability, else 2.
@@ -619,30 +479,18 @@ class DetectorInfo:
     #: For semantic segmentation models, the value of pixels without a class in the masks that they learned from.
     ignore_index: Optional[int] = None
     #: For depth models, the smallest and the largest depth that they can give.
-    min_depth: Optional[float] = None
-    max_depth: Optional[float] = None
+    min_depth: Optional[float] = None; max_depth: Optional[float] = None
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo:
-        return _from_spec(cls, data, _DETECTOR_INFO_SPEC, raw_json=data)
+    def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo: return _from_spec(cls, data, _DETECTOR_INFO_SPEC, raw_json=data)
 
 
 @dataclass(frozen=True)
 class PresetProfileEntry:
     """Measured latency summary for one inference preset in :class:`ProfileReport`."""
-
-    preset: str
-    median_ms: float
-    p90_ms: float
-    p95_ms: float
-    min_ms: float
-    max_ms: float
-    preprocess_ms: float
-    inference_ms: float
-    postprocess_ms: float
-    mean_detections: float
-    meets_budget: Optional[bool]
-    effective: EffectiveInference
+    preset: str; median_ms: float; p90_ms: float; p95_ms: float; min_ms: float; max_ms: float
+    preprocess_ms: float; inference_ms: float; postprocess_ms: float; mean_detections: float
+    meets_budget: Optional[bool]; effective: EffectiveInference
 
     @property
     def fps(self) -> float:
@@ -651,40 +499,20 @@ class PresetProfileEntry:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> PresetProfileEntry:
-        return _from_spec(
-            cls, data, _PRESET_PROFILE_SPEC,
-            effective=EffectiveInference.from_dict(data.get("effective") or {}),
-        )
+        return _from_spec(cls, data, _PRESET_PROFILE_SPEC, effective=EffectiveInference.from_dict(data.get("effective") or {}))
 
 
 @dataclass(frozen=True)
 class ProfileReport:
     """Hardware latency-budget preset profile returned by :meth:`folo.Detector.profile`."""
-
-    arch: str
-    model_id: Optional[str]
-    device: str
-    precision: str
-    task: str
-    checkpoint_profile: str
-    probe_source: str
-    probe_width: int
-    probe_height: int
-    warmup: int
-    repeats: int
-    recommended: str
-    selected: str
-    overridden: bool
-    meets_budget: Optional[bool]
-    budget_ms: Optional[float]
-    reason: str
-    presets: Tuple[PresetProfileEntry, ...]
-    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    arch: str; model_id: Optional[str]; device: str; precision: str; task: str; checkpoint_profile: str
+    probe_source: str; probe_width: int; probe_height: int; warmup: int; repeats: int; recommended: str
+    selected: str; overridden: bool; meets_budget: Optional[bool]; budget_ms: Optional[float]; reason: str
+    presets: Tuple[PresetProfileEntry, ...]; raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ProfileReport:
-        probe = data.get("probe_size") or {}
-        presets = tuple(PresetProfileEntry.from_dict(p) for p in data.get("presets", ()))
+        probe, presets = data.get("probe_size") or {}, tuple(PresetProfileEntry.from_dict(p) for p in data.get("presets", ()))
         cp = str(data.get("checkpoint_profile") or (presets[0].effective.checkpoint_profile if presets else ""))
         return _from_spec(
             cls, data, _PROFILE_REPORT_SPEC, checkpoint_profile=cp, probe_width=int(probe.get("width", 0)),
@@ -699,43 +527,22 @@ class ExportResult:
     ``files`` lists what a deployment format wrote; for the native formats it is empty and ``path`` is the file.
     ``validated`` is ``False`` for formats that FOLO's own tests do not run and compare.
     """
-
-    path: str
-    bytes: int
-    format: str
-    dtype: str
-    fused: bool
-    source: str
-    arch: str
-    classes: Tuple[str, ...]
-    coco_fit: bool
-    seconds: float
-    opset: Optional[int] = None
-    imgsz: Optional[int] = None
-    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
-    files: Tuple[str, ...] = ()
-    validated: bool = True
+    path: str; bytes: int; format: str; dtype: str; fused: bool; source: str; arch: str; classes: Tuple[str, ...]
+    coco_fit: bool; seconds: float; opset: Optional[int] = None; imgsz: Optional[int] = None
+    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False); files: Tuple[str, ...] = (); validated: bool = True
     #: What the model does: ``detect``, ``segment`` or ``pose``.
     task: str = "detect"
     #: The size of the graph's input. None for weights and for a graph that leaves it open. ``imgsz`` is the longer side.
-    height: Optional[int] = None
-    width: Optional[int] = None
+    height: Optional[int] = None; width: Optional[int] = None
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> ExportResult:
-        return _from_spec(cls, data, _EXPORT_RESULT_SPEC, raw_json=data)
+    def from_dict(cls, data: Dict[str, Any]) -> ExportResult: return _from_spec(cls, data, _EXPORT_RESULT_SPEC, raw_json=data)
 
 
 @dataclass(frozen=True)
 class ClassMetrics:
     """Validation metrics of one class."""
-
-    class_id: int
-    name: str
-    map50: float
-    map50_95: float
-    precision: float
-    recall: float
+    class_id: int; name: str; map50: float; map50_95: float; precision: float; recall: float
 
 
 @dataclass(frozen=True)
@@ -744,9 +551,7 @@ class TaskMetrics:
 
     Masks are compared by the IoU of their pixels, and keypoints by their OKS.
     """
-
-    map50: float
-    map50_95: float
+    map50: float; map50_95: float
     #: COCO's average recall: the mean over the thresholds from 0.50 to 0.95. That of the boxes is at one confidence.
     recall: float
     #: mAP at each of these thresholds, in steps of 0.05.
@@ -755,8 +560,7 @@ class TaskMetrics:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TaskMetrics:
         """Reads the ``masks`` or ``keypoints`` of a ``folo val --json`` record."""
-        map50, map50_95, recall = (_number(data.get(k)) for k in ("map50", "map50_95", "recall"))
-        return cls(map50, map50_95, recall, tuple(map(_number, data.get("map_per_iou") or ())))
+        return cls(*(_number(data.get(k)) for k in ("map50", "map50_95", "recall")), tuple(map(_number, data.get("map_per_iou") or ())))
 
 
 @dataclass(frozen=True)
@@ -765,15 +569,9 @@ class ValMetrics:
 
     The numbers of a segmentation or pose model are those of its boxes. ``masks`` or ``keypoints`` has those of its own task.
     """
-
-    map50: float
-    map50_95: float
-    precision: float
-    recall: float
-    per_class: Tuple[ClassMetrics, ...] = ()
+    map50: float; map50_95: float; precision: float; recall: float; per_class: Tuple[ClassMetrics, ...] = ()
     #: The confidence that ``precision`` and ``recall`` are taken at, when known.
-    best_f1_conf: Optional[float] = None
-    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+    best_f1_conf: Optional[float] = None; raw: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Accuracy of the masks, for a segmentation model.
     masks: Optional[TaskMetrics] = None
     #: Accuracy of the keypoints, for a pose model.
@@ -787,15 +585,13 @@ class ValMetrics:
     @classmethod
     def from_dict(cls, data: Dict[str, Any], names: Tuple[str, ...] = ()) -> ValMetrics:
         """Reads a ``folo val --json`` record. ``names`` are the class names, for a record that only has their numbers."""
-        rows = []
-        for row in data.get("per_class") or ():
-            index = int(row["class"])
-            name = row.get("name") or (names[index] if index < len(names) else str(index))
-            rows.append(ClassMetrics(index, str(name), *(_number(row[k]) for k in ("map50", "map50_95", "precision", "recall"))))
-        map50, map50_95, precision, recall = (_number(data[k]) for k in ("map50", "map50_95", "precision", "recall"))
+        keys = ("map50", "map50_95", "precision", "recall")
+        rows = tuple(
+            ClassMetrics(idx, str(row.get("name") or (names[idx] if idx < len(names) else idx)), *(_number(row[k]) for k in keys))
+            for row in data.get("per_class") or () for idx in (int(row["class"]),)
+        )
         return cls(
-            map50, map50_95, precision, recall,
-            per_class=tuple(rows), best_f1_conf=_opt_float(data.get("best_f1_conf")), raw=data,
+            *(_number(data[k]) for k in keys), per_class=rows, best_f1_conf=_opt_float(data.get("best_f1_conf")), raw=data,
             masks=TaskMetrics.from_dict(data["masks"]) if data.get("masks") else None,
             keypoints=TaskMetrics.from_dict(data["keypoints"]) if data.get("keypoints") else None,
         )
@@ -804,21 +600,13 @@ class ValMetrics:
 @dataclass(frozen=True)
 class TrainResult:
     """A finished training run, returned by :meth:`folo.Folo.train`. ``raw`` is the last ``folo train --json`` record."""
-
-    run_dir: str
-    best_weights: Optional[str]
-    last_weights: Optional[str]
+    run_dir: str; best_weights: Optional[str]; last_weights: Optional[str]
     #: Validation metrics of the best epoch.
     metrics: Optional[ValMetrics]
     #: ``"completed"``, or ``"stopped"`` when it was asked to end early.
-    status: str
-    epochs: int
-    epochs_completed: int
-    early_stopped: bool = False
-    best_epoch: Optional[int] = None
+    status: str; epochs: int; epochs_completed: int; early_stopped: bool = False; best_epoch: Optional[int] = None
     #: The ``epoch`` record of every epoch, with ``train_loss``, ``val`` and ``duration_s``.
-    history: Tuple[Dict[str, Any], ...] = field(default=(), repr=False)
-    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+    history: Tuple[Dict[str, Any], ...] = field(default=(), repr=False); raw: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: What a run with ``lora_rank`` trained, without the pretrained weights: ``best.lora.folo`` next to the best weights.
     lora_adapter: Optional[str] = None
 

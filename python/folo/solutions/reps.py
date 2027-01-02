@@ -15,7 +15,6 @@ from ._common import Canvas, Classes, Point, Solution, Tracks, number
 @dataclass(frozen=True)
 class RepStatus:
     """One person after an update."""
-
     #: Repetitions that are complete.
     count: int
     #: ``up``, ``down``, or None until the angle was at least ``up_angle`` or at most ``down_angle`` for the first time.
@@ -28,16 +27,10 @@ class RepStatus:
 
 class _Person:
     """The stage of one track, and how often it changed."""
-
     __slots__ = ("changes", "stage")
-
-    def __init__(self) -> None:
-        self.stage: Optional[str] = None
-        self.changes = 0
-
+    def __init__(self) -> None: self.stage: Optional[str] = None; self.changes = 0
     @property
-    def count(self) -> int:
-        return self.changes // 2  # There and back.
+    def count(self) -> int: return self.changes // 2  # There and back.
 
 
 class RepCounter(Solution):
@@ -144,9 +137,7 @@ class RepCounter(Solution):
 def _angle(start: Point, corner: Point, end: Point) -> Optional[float]:
     """The angle at ``corner`` in degrees, or None when one of the others is at the same place."""
     a, b = (start[0] - corner[0], start[1] - corner[1]), (end[0] - corner[0], end[1] - corner[1])
-    if a == (0, 0) or b == (0, 0):
-        return None
-    return math.degrees(math.atan2(abs(a[0] * b[1] - a[1] * b[0]), a[0] * b[0] + a[1] * b[1]))
+    return None if a == (0, 0) or b == (0, 0) else math.degrees(math.atan2(abs(a[0] * b[1] - a[1] * b[0]), a[0] * b[0] + a[1] * b[1]))
 
 
 __all__ = ("RepCounter", "RepStatus")

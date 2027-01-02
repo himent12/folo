@@ -7,8 +7,7 @@ an exported image. Their images are copied.
 
 from __future__ import annotations
 
-import ctypes
-import sys
+import ctypes, sys
 from typing import Any, NamedTuple, Optional
 
 _FIRST_SAFE_MAJOR = 13
@@ -36,9 +35,7 @@ _ArrowArray._fields_ = [
 
 class BorrowedPixels(NamedTuple):
     """Address of an image's packed 4-byte pixels. They stay valid while ``owner`` is referenced."""
-
-    ptr: int
-    owner: Any
+    ptr: int; owner: Any
 
 
 # A prototype of its own: ``ctypes.pythonapi`` is shared with every other library in the process, which may set other
@@ -59,24 +56,23 @@ def borrow_pixels(image: Any, width: int, height: int) -> Optional[BorrowedPixel
     Pillow stores both modes as four bytes per pixel (the fourth byte of ``RGB`` is padding). It refuses the export
     when the rows are not one packed block: images over its 16 MiB block size, flipped, strided or aligned rows.
     """
-    if _capsule_pointer is None or not _export_is_safe() or (export := getattr(image, "__arrow_c_array__", None)) is None:
-        return None
+    if _capsule_pointer is None or not _export_is_safe() or (export := getattr(image, "__arrow_c_array__", None)) is None: return None
     try:
         schema_capsule, array_capsule = export()
         schema = _ArrowSchema.from_address(_capsule_pointer(schema_capsule, b"arrow_schema"))
         array = _ArrowArray.from_address(_capsule_pointer(array_capsule, b"arrow_array"))
-        if schema.format != b"+w:4" or schema.n_children != 1 or schema.children[0].contents.format != b"C":
-            return None
-        if (array.length, array.offset, array.null_count, array.n_children) != (width * height, 0, 0, 1):
-            return None
+        if (
+            schema.format != b"+w:4" or schema.n_children != 1 or schema.children[0].contents.format != b"C"
+            or (array.length, array.offset, array.null_count, array.n_children) != (width * height, 0, 0, 1)
+        ): return None
         pixels = array.children[0].contents
-        if (pixels.length, pixels.offset, pixels.null_count, pixels.n_buffers) != (width * height * 4, 0, 0, 2) or not pixels.buffers[1]:
-            return None
-        if schema.dictionary or schema.children[0].contents.dictionary or array.dictionary or pixels.dictionary:
-            return None  # The buffer would hold indices, not pixels.
+        if (
+            (pixels.length, pixels.offset, pixels.null_count, pixels.n_buffers) != (width * height * 4, 0, 0, 2)
+            or not pixels.buffers[1]
+            or schema.dictionary or schema.children[0].contents.dictionary or array.dictionary or pixels.dictionary
+        ): return None  # Missing buffer, or buffer holds dictionary indices rather than pixels.
         return BorrowedPixels(pixels.buffers[1], (schema_capsule, array_capsule))
-    except Exception:  # A refusal: the caller serializes the image.
-        return None
+    except Exception: return None  # A refusal: the caller serializes the image.
 
 
 def to_rgb(image: Any) -> Any:

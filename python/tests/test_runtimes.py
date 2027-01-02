@@ -22,14 +22,12 @@ METADATA = {
 }
 
 
-def installed(name: str) -> bool:
-    return _converters._has_module(name)
+def installed(name: str) -> bool: return _converters._has_module(name)
 
 
 def fill(rows: Any, batch: Any) -> Any:
     """What a graph gives for ``batch`` when it finds only ``rows`` in every image: one row for each of its places."""
-    rows = np.asarray(rows, np.float32)
-    height, width = batch.shape[2:]
+    rows, (height, width) = np.asarray(rows, np.float32), batch.shape[2:]
     every = np.zeros((sum((height // s) * (width // s) for s in (8, 16, 32)), rows.shape[1]), np.float32)
     every[: len(rows)] = rows
     return np.repeat(every[None], len(batch), axis=0)
@@ -40,8 +38,7 @@ def fake_onnxruntime(
     answer: Any = fill, opens: Any = None, able: Sequence[str] = ("CPUExecutionProvider",),
 ) -> Any:
     """A module like onnxruntime whose graph gives ``answer(rows, batch)``. ``seen`` has the batches it got, ``given`` the options."""
-    seen: List[Any] = []
-    given: List[Any] = []
+    seen: List[Any] = []; given: List[Any] = []
 
     class Session:
         def __init__(self, path: str, options: Any, providers: Any) -> None: given.append(options)
@@ -49,9 +46,7 @@ def fake_onnxruntime(
         def get_modelmeta(self) -> Any: return SimpleNamespace(custom_metadata_map=metadata)
         def get_inputs(self) -> Any: return [SimpleNamespace(name="images", shape=list(shape), type="tensor(float)")] * inputs
         def get_outputs(self) -> Any: return [SimpleNamespace(name=name)]
-        def run(self, names: Any, feed: Dict[str, Any]) -> Any:
-            seen.append(feed["images"])
-            return [answer(rows, feed["images"])]
+        def run(self, names: Any, feed: Dict[str, Any]) -> Any: seen.append(feed["images"]); return [answer(rows, feed["images"])]
 
     def options() -> Any:
         if opens is not None: raise opens
@@ -67,7 +62,6 @@ def fake_tensorrt(answer: Any, dtype: str = "float32") -> Tuple[Dict[str, Any], 
     """Modules like TensorRT and polygraphy whose engines give ``answer(batch)``, and the class of their runners."""
     class Runner:
         active = 0
-
         def __init__(self, engine: bytes) -> None: self.engine = engine
         def activate(self) -> None: Runner.active += 1
         def deactivate(self) -> None: Runner.active -= 1
@@ -83,14 +77,10 @@ def fake_tensorrt(answer: Any, dtype: str = "float32") -> Tuple[Dict[str, Any], 
 
 class TestWithoutARuntime(unittest.TestCase):
     """What needs no optional package."""
-
-    def setUp(self) -> None:
-        self.tmp = _helpers.temp_dir(self, "runtimes")
+    def setUp(self) -> None: self.tmp = _helpers.temp_dir(self, "runtimes")
 
     def test_exported_models_are_told_apart_by_their_files(self) -> None:
-        (self.tmp / "ir").mkdir()
-        (self.tmp / "ir" / "model.xml").touch()
-        (self.tmp / "photos").mkdir()
+        (self.tmp / "ir").mkdir(); (self.tmp / "ir" / "model.xml").touch(); (self.tmp / "photos").mkdir()
         kinds = {name: exported_format(self.tmp / name) for name in ("a.onnx", "b.engine", "ir", "photos", "c.folo", "folo-n")}
         self.assertEqual(kinds, {"a.onnx": "onnx", "b.engine": "tensorrt", "ir": "openvino", "photos": None, "c.folo": None, "folo-n": None})
 
@@ -104,19 +94,16 @@ class TestWithoutARuntime(unittest.TestCase):
                 with self.assertRaisesRegex(folo.FoloInvalidConfigError, r"needs the \.folo weights"): call()
             with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass the frames"): model.predict("clip.mp4")
             with self.assertRaisesRegex(folo.FoloInvalidConfigError, "`coco` only applies to .folo weights"): model.val("data", coco=True)
-        weights = self.tmp / "m.folo"
-        _helpers.write_folo_header(weights)
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "names only applies"): folo.Folo(weights, names=["a"])
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "names only applies"): folo.Folo(_helpers.write_folo_header(self.tmp / "m.folo"), names=["a"])
 
     def test_a_missing_package_is_named_with_its_command(self) -> None:
-        path = self.tmp / "m.onnx"
-        path.touch()
+        path = self.tmp / "m.onnx"; path.touch()
         with mock.patch.dict(sys.modules, {"numpy": None}):
             sys.modules.pop("folo.runtimes", None)
             with self.assertRaisesRegex(folo.FoloMissingToolError, "pip install numpy"): folo.Folo(path)("x.png")
         if np is not None:
-            with mock.patch.dict(sys.modules, {"onnxruntime": None}):
-                with self.assertRaisesRegex(folo.FoloMissingToolError, "pip install onnxruntime"): folo.Folo(path)("x.png")
+            with mock.patch.dict(sys.modules, {"onnxruntime": None}), self.assertRaisesRegex(folo.FoloMissingToolError, "pip install onnxruntime"):
+                folo.Folo(path)("x.png")
 
     def test_a_package_loads_without_its_telemetry_unless_the_user_decided(self) -> None:
         variable = _converters._OPT_OUT["onnxruntime"]
@@ -607,31 +594,22 @@ class TestExportedDetector(unittest.TestCase):
         from folo.runtimes import ExportedDetector
 
         started, go, seen = threading.Event(), threading.Event(), []
-
         def answer(batch: Any) -> Any:
-            if batch.any():
-                started.set()
-                go.wait(10)
-                seen.append(runner.active)
+            if batch.any(): started.set(); go.wait(10); seen.append(runner.active)
             return {"detections": fill(self.ROWS, batch)}
-
         runner = self.engine(answer, card={})
         detector, boxes = ExportedDetector(self.path), []
         session = detector._open()
         predicting = threading.Thread(target=lambda: boxes.extend(detector.predict(np.full((64, 64, 3), 9, np.uint8)).boxes))
         closing = threading.Thread(target=detector.close)
-        predicting.start()
-        self.assertTrue(started.wait(10))
-        closing.start()
-        closing.join(0.05)
-        self.assertTrue(closing.is_alive())
+        predicting.start(); self.assertTrue(started.wait(10))
+        closing.start(); closing.join(0.05); self.assertTrue(closing.is_alive())
         go.set()
         for thread in (predicting, closing): thread.join(10)
         self.assertEqual((seen, len(boxes), runner.active), ([1], 2, 0))
         # A prediction that had the session before it was closed is told so, and a second close changes nothing.
         with self.assertRaises(folo.FoloInvalidHandleError): session.run(np.zeros((1, 3, 64, 64), np.float32))
-        session.close()
-        self.assertEqual(runner.active, 0)
+        session.close(); self.assertEqual(runner.active, 0)
 
 
 def picture(seed: int, width: int, height: int) -> Any:
