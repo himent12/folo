@@ -7,12 +7,13 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{
     LatentFlowWorldModel, OdeSolver, SampleConfig, VelocityOutput, WorldModel, WorldModelConfig,
-    WorldTrainConfig, WorldTrainer,
+    WorldTrainConfig,
 };
 
 use super::common::{
-    assert_close, assert_param_grads_close, bits, clone_flow_model, copy_module_tensors, flow_raw, gpu,
-    gpu_f16, perturb_layers, rollout_e, t_f32, tiny_cfg, tiny_train_cfg, tiny_vae,
+    assert_close, assert_param_grads_close, assert_trainer_smoke, bits, clone_flow_model,
+    copy_module_tensors, flow_raw, gpu, gpu_f16, perturb_layers, prep_gpu, rollout_e, t_f32, tiny_cfg,
+    tiny_train_cfg, tiny_vae,
 };
 use super::memory_fixture::{BpttBatch, assert_gpu_memory_rollout, delayed_cue_dataset};
 
@@ -72,8 +73,7 @@ fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
     let mut ge = rollout_e(gpu_m, SampleConfig::new(OdeSolver::Euler, 2), 777);
     assert_gpu_memory_rollout(&mut ce, &mut ge, init_ctx, 777, [1, 2, 3, 4]);
 
-    let mut mc1 = flow_raw(tiny_cfg(16, 1, 4).with_memory_channels(8), 55);
-    mc1.to_device(dev).unwrap();
+    let mc1 = prep_gpu(flow_raw(tiny_cfg(16, 1, 4).with_memory_channels(8), 55), dev, DType::F32, false);
     let mut ec1 = rollout_e(mc1, SampleConfig::new(OdeSolver::Euler, 1), 888);
     ec1.reset_tensor(Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng), Some(888)).unwrap();
     let _ = ec1.step(&Action::Discrete(1)).unwrap();
@@ -113,15 +113,7 @@ fn grad_checkpoint_amp_and_strict_memory_contracts() {
             device: dev,
             ..tiny_train_cfg(16, 2, 2, 1)
         };
-        assert!(
-            WorldTrainer::new(cfg, ds.clone(), None)
-                .unwrap()
-                .train()
-                .unwrap()
-                .final_train_loss
-                .total
-                .is_finite()
-        );
+        assert_trainer_smoke(cfg, ds.clone(), None);
     }
 
     // Stateless memory rejection + mismatched (memory_shape, memory_out) contracts.

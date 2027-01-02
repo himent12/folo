@@ -650,7 +650,6 @@ folo_nn::impl_module_children!(RewardDoneHead => fc1, reward_out, done_out);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use folo_core::no_grad;
 
     #[test]
     fn adagn_res_block_inplace_residual_bit_exact_and_non_mutating() -> Result<()> {
@@ -662,15 +661,8 @@ mod tests {
             let x_orig = x.to_vec::<f32>()?;
 
             let ref_out = blk.forward(&x, &cond)?;
-            let infer_out = {
-                let _ng = no_grad();
-                blk.forward(&x, &cond)?
-            };
-            let (g, w) = (infer_out.to_vec::<f32>()?, ref_out.to_vec::<f32>()?);
-            assert_eq!(g.len(), w.len());
-            for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "AdaGnResBlock({in_ch}->{out_ch})[{i}]: {a:?} vs {b:?}");
-            }
+            let infer_out = folo_core::with_no_grad(|| blk.forward(&x, &cond))?;
+            assert_eq!(crate::test_util::bits(&infer_out), crate::test_util::bits(&ref_out));
             assert_eq!(x.to_vec::<f32>()?, x_orig);
 
             let xl = x.detach().requires_grad_();

@@ -20,10 +20,6 @@ use folo_world::{
     evaluate_vae_domain_shift, evaluate_vae_domain_shift_async, load_world_vae,
 };
 
-fn rand_rgb(shape: [usize; 4], seed: u64) -> Tensor {
-    Tensor::randn(shape, 0.5, 0.2, &mut Rng::seed(seed)).clamp(0.0, 1.0).unwrap()
-}
-
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = pin!(fut);
     let mut cx = Context::from_waker(Waker::noop());
@@ -59,29 +55,21 @@ fn vae_augment_config_validation_serde_and_inactive_noop() {
     preset.validate().unwrap();
     assert_serde_roundtrip(&preset);
 
-    let bad_fns: [fn(&mut VaeAugmentConfig); 13] = [
-        |c| c.flip_lr_prob = -0.01,
-        |c| c.flip_lr_prob = 1.01,
-        |c| c.flip_lr_prob = f32::NAN,
-        |c| c.brightness_jitter = -0.1,
-        |c| c.brightness_jitter = 1.05,
-        |c| c.brightness_jitter = f32::INFINITY,
-        |c| c.contrast_jitter = -0.05,
-        |c| c.contrast_jitter = 0.91,
-        |c| c.color_temp_jitter = -0.05,
-        |c| c.color_temp_jitter = 0.51,
-        |c| c.noise_std = -0.01,
-        |c| c.noise_std = 0.51,
-        |c| c.noise_std = f32::NAN,
+    let bad_configs = [
+        VaeAugmentConfig { flip_lr_prob: -0.01, ..def.clone() },
+        VaeAugmentConfig { flip_lr_prob: 1.01, ..def.clone() },
+        VaeAugmentConfig { flip_lr_prob: f32::NAN, ..def.clone() },
+        VaeAugmentConfig { brightness_jitter: -0.1, ..def.clone() },
+        VaeAugmentConfig { brightness_jitter: 1.05, ..def.clone() },
+        VaeAugmentConfig { brightness_jitter: f32::INFINITY, ..def.clone() },
+        VaeAugmentConfig { contrast_jitter: -0.05, ..def.clone() },
+        VaeAugmentConfig { contrast_jitter: 0.91, ..def.clone() },
+        VaeAugmentConfig { color_temp_jitter: -0.05, ..def.clone() },
+        VaeAugmentConfig { color_temp_jitter: 0.51, ..def.clone() },
+        VaeAugmentConfig { noise_std: -0.01, ..def.clone() },
+        VaeAugmentConfig { noise_std: 0.51, ..def.clone() },
+        VaeAugmentConfig { noise_std: f32::NAN, ..def.clone() },
     ];
-    let bad_configs: Vec<_> = bad_fns
-        .into_iter()
-        .map(|f| {
-            let mut c = def.clone();
-            f(&mut c);
-            c
-        })
-        .collect();
     for bad in &bad_configs {
         assert!(
             bad.validate().is_err()
@@ -90,7 +78,7 @@ fn vae_augment_config_validation_serde_and_inactive_noop() {
         );
     }
 
-    let x = rand_rgb([2, 3, 8, 8], 11);
+    let x = rand_rgb([2, 3, 8, 8], 0.2, &mut Rng::seed(11));
     let (mut rng, state_before) = (Rng::seed(77), Rng::seed(77).state());
     let (inp, tgt) = augment_vae_pair(&x, &def, &mut rng).unwrap();
     let single = augment_vae_batch(&x, &def, &mut rng).unwrap();
@@ -166,11 +154,7 @@ fn vae_augment_isolated_photometric_and_mixed_flip_analytical_formulas() {
         }
     }
     let (_, got) = augment_vae_pair(&mixed_in, &full, &mut Rng::seed(808)).unwrap();
-    let actual = f32s(&got);
-    assert_eq!(actual.len(), expected.len());
-    for (&g, &w) in actual.iter().zip(&expected) {
-        assert_abs_lt(g, w, 1e-6, "mixed flip+affine");
-    }
+    assert_slice_close(&f32s(&got), &expected, 1e-6, 0.0, "mixed flip+affine");
 }
 
 #[test]
@@ -196,7 +180,7 @@ fn vae_augment_denoising_target_separation_clamping_and_determinism() {
         }
     }
 
-    let batch = rand_rgb([4, 3, 16, 16], 2026);
+    let batch = rand_rgb([4, 3, 16, 16], 0.2, &mut Rng::seed(2026));
     let preset = VaeAugmentConfig::domain_generalization();
     let aug = |cfg: &VaeAugmentConfig, seed| augment_vae_pair(&batch, cfg, &mut Rng::seed(seed)).unwrap();
     let ((in_a, tgt_a), (in_b, tgt_b)) = (aug(&preset, 42), aug(&preset, 42));
@@ -318,7 +302,7 @@ fn vae_trainer_domain_augmentation_smoke_and_default_bit_identity() {
 fn vae_domain_shift_eval_determinism_bounds_and_errors() {
     let vcfg = tiny_vae_cfg(4, 4);
     let vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(909)).unwrap();
-    let frames = rand_rgb([3, 3, 16, 16], 910);
+    let frames = rand_rgb([3, 3, 16, 16], 0.2, &mut Rng::seed(910));
 
     let m1 = evaluate_vae_domain_shift(&vae, &frames).unwrap();
     assert_eq!(m1, evaluate_vae_domain_shift(&vae, &frames).unwrap());
@@ -374,7 +358,7 @@ fn vae_domain_shift_eval_determinism_bounds_and_errors() {
 #[test]
 fn gpu_vae_augment_and_domain_shift_parity() {
     let Some(dev) = gpu() else { return };
-    let x_cpu = rand_rgb([4, 3, 16, 16], 4040);
+    let x_cpu = rand_rgb([4, 3, 16, 16], 0.2, &mut Rng::seed(4040));
     let (x_gpu, preset) = (x_cpu.to_device(dev).unwrap(), VaeAugmentConfig::domain_generalization());
     let ((in_c, tgt_c), (in_g, tgt_g)) = (
         augment_vae_pair(&x_cpu, &preset, &mut Rng::seed(55)).unwrap(),
@@ -386,8 +370,7 @@ fn gpu_vae_augment_and_domain_shift_parity() {
 
     let vcfg = tiny_vae_cfg(4, 4);
     let cpu_vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(66)).unwrap();
-    let mut gpu_vae = WorldVae::new(vcfg, &mut Rng::seed(66)).unwrap();
-    gpu_vae.to_device(dev).unwrap();
+    let gpu_vae = prep_gpu(WorldVae::new(vcfg, &mut Rng::seed(66)).unwrap(), dev, DType::F32, false);
     let (mc, mg) = (
         evaluate_vae_domain_shift(&cpu_vae, &x_cpu).unwrap(),
         evaluate_vae_domain_shift(&gpu_vae, &x_gpu).unwrap(),

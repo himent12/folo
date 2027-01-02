@@ -83,16 +83,9 @@ pub(crate) fn finish_window<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::test_devices as devices;
     use folo_core::{DType, Device};
     use folo_nn::optim::GradSource;
-
-    fn devices() -> Vec<Device> {
-        let gpu = folo_gpu::GpuContext::shared()
-            .ok()
-            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            .and_then(|_| folo_gpu::init().ok());
-        std::iter::once(Device::Cpu).chain(gpu).collect()
-    }
 
     fn on(values: &[f32], dev: Device) -> Tensor {
         Tensor::from_slice(values, [values.len()]).unwrap().to_device(dev).unwrap()

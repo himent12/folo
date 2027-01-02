@@ -1,8 +1,5 @@
 //! Compare native sampling to full, independent forwards over the same weights and inputs.
 
-#[path = "../common/full_forward.rs"]
-mod full_forward;
-
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Tensor, no_grad};
@@ -11,7 +8,6 @@ use folo_world::{
     SampleConfig, TimeSchedule, VelocityOutput, WorldActionConfig, WorldError, WorldModel, WorldModelConfig,
     WorldScale, sample_next_frame_from_noise, sample_next_frame_from_noise_with_memory,
 };
-use full_forward::FullForward;
 
 use crate::common::*;
 

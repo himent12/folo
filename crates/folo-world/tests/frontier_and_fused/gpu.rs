@@ -5,59 +5,13 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_nn::{Module, RoPE2d};
-use folo_world::model::{set_force_mha_qk_rope_override, set_fused_world_ops_override};
+use folo_world::model::set_fused_world_ops_override;
 use folo_world::{
     AdaGnResBlock, BottleneckAttnBlock, DiTBlock, OdeSolver, SampleConfig, WorldModel, WorldVae,
     WorldVaeConfig,
 };
 
 use crate::common::*;
-
-struct FusedGuard;
-impl Drop for FusedGuard {
-    fn drop(&mut self) {
-        set_fused_world_ops_override(None);
-        set_force_mha_qk_rope_override(false);
-    }
-}
-
-/// Runs `eval_fn` once unfused and once fused (optionally forcing MHA QK-RoPE) and asserts max diff `<= tol`.
-#[track_caller]
-fn assert_fused_vs_unfused(force_mha: bool, tol: f32, label: &str, mut eval_fn: impl FnMut() -> Tensor) {
-    let _ng = no_grad();
-    if force_mha {
-        set_force_mha_qk_rope_override(false);
-    }
-    set_fused_world_ops_override(Some(false));
-    let unfused = eval_fn();
-    set_fused_world_ops_override(Some(true));
-    if force_mha {
-        set_force_mha_qk_rope_override(true);
-    }
-    let fused = eval_fn();
-    if force_mha {
-        set_force_mha_qk_rope_override(false);
-    }
-    assert_max_diff_le(&fused, &unfused, tol, label);
-}
-
-fn gpu_vel_inputs(
-    dev: Device,
-    dt: DType,
-    x: &Tensor,
-    ctx: &Tensor,
-    t: &Tensor,
-    tau: &Tensor,
-    act: &Tensor,
-) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
-    (
-        to_gpu_dt(x, dev, dt, false),
-        to_gpu_dt(ctx, dev, dt, false),
-        to_gpu_dt(t, dev, dt, false),
-        to_gpu_dt(tau, dev, dt, false),
-        to_dev(act, dev),
-    )
-}
 
 #[test]
 fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
@@ -76,7 +30,7 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
 
     for &dt in gpu_dtypes(dev) {
         let model = prep_gpu(clone_flow_model(&base_cpu, Device::Cpu), dev, dt, true);
-        let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, dt, &x_c, &ctx_c, &t_c, &tau_c, &act_c);
+        let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, dt, &x_c, &ctx_c, &t_c, &tau_c, &act_c, false);
         {
             let _ng = no_grad();
             set_fused_world_ops_override(Some(false));
@@ -157,7 +111,7 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
 
     for &dt in gpu_dtypes(dev) {
         let (model_tol, block_tol) = if dt == DType::F16 { (2e-2, 3e-3) } else { (1e-4, 1e-4) };
-        let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, dt, &x_c, &ctx_c, &t_c, &tau_c, &act_c);
+        let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, dt, &x_c, &ctx_c, &t_c, &tau_c, &act_c, false);
 
         let dblk = DiTBlock::new_configured(64, 64, 4, 128, true, 0, 0, &mut Rng::seed(601)).unwrap();
         perturb_layers(&dblk, 602, 0.2, &["adaln.proj."]);
@@ -181,66 +135,34 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     }
 
     let (pctx, pdev) = private_gpu_ctx(9);
-    let trace_dit = clone_dit_model(&base_diff, pdev);
-    trace_dit.eval();
     let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
     let actp = to_dev(&t_u32(&[1, 2], [1, 2]), pdev);
-    let _ng = no_grad();
-    let run_trace = |fused: bool| {
+    let (_ng, has_8) = (no_grad(), pctx.caps().max_storage_buffers >= 8);
+    let trace_vel = |m: &folo_world::DiTWorldModel, mem: Option<&Tensor>, fused: bool| {
         set_fused_world_ops_override(Some(fused));
         pctx.trace_begin();
-        let _ = trace_dit.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap();
-        pctx.trace_end()
+        let out = m.predict_velocity_with_memory(&xp, &ctxp, &tp, &taup, &actp, mem).unwrap();
+        (out, pctx.trace_end())
     };
-    let (unfused_ops, fused_ops) = (run_trace(false), run_trace(true));
-    assert_eq!(fused_ops.iter().filter(|o| o.name == "qk_rmsnorm_rope2d").count(), 2 * cfg_diff.depth);
-    let has_8 = pctx.caps().max_storage_buffers >= 8;
-    let nr_diff = fused_ops.iter().filter(|o| o.name == "norm_res_fwd").count();
-    if has_8 {
-        assert_eq!(
-            nr_diff,
-            2 * cfg_diff.depth,
-            "expected pipelined norm_res_fwd for every DiT attn->norm2 and mlp->next_norm/final_norm boundary"
-        );
-        assert!(
-            fused_ops.len() + 6 * cfg_diff.depth <= unfused_ops.len()
-                && pctx.kernels_without_registry().is_empty(),
-            "unfused={} fused={}",
-            unfused_ops.len(),
-            fused_ops.len()
-        );
-    } else {
-        assert_eq!(nr_diff, 0);
+    for (base, depth, min_drop, expect_qk, plan_tag) in [
+        (&base_diff, cfg_diff.depth, 6 * cfg_diff.depth, true, "dit_qk_rope_plan"),
+        (&base_std, cfg_std.depth, 5 * cfg_std.depth, false, "dit_std_norm_res_plan"),
+    ] {
+        let tm = prep_gpu(clone_dit_model(base, Device::Cpu), pdev, DType::F32, true);
+        let ((_, u_ops), (_, f_ops)) = (trace_vel(&tm, None, false), trace_vel(&tm, None, true));
+        if expect_qk {
+            assert_eq!(f_ops.iter().filter(|o| o.name == "qk_rmsnorm_rope2d").count(), 2 * depth);
+        }
+        let nr = f_ops.iter().filter(|o| o.name == "norm_res_fwd").count();
+        if has_8 {
+            assert_eq!(nr, 2 * depth, "{plan_tag}: expected pipelined norm_res_fwd");
+            assert!(f_ops.len() + min_drop <= u_ops.len(), "{plan_tag}: u={} f={}", u_ops.len(), f_ops.len());
+        } else {
+            assert_eq!(nr, 0);
+        }
         assert!(pctx.kernels_without_registry().is_empty());
+        assert_velocity_plan_replay(&tm, [&xp, &ctxp, &tp, &taup, &actp], plan_tag);
     }
-    assert_velocity_plan_replay(&trace_dit, [&xp, &ctxp, &tp, &taup, &actp], "dit_qk_rope_plan");
-
-    // Standard (non-diff_attn) DiTWorldModel also collapses out_proj.bias + gate + residual + norm into
-    // `norm_res_fwd` and hits zero unregistered kernels.
-    let trace_std = clone_dit_model(&base_std, pdev);
-    trace_std.eval();
-    let run_std = |fused: bool| {
-        set_fused_world_ops_override(Some(fused));
-        pctx.trace_begin();
-        let _ = trace_std.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap();
-        pctx.trace_end()
-    };
-    let (std_unfused, std_fused) = (run_std(false), run_std(true));
-    let nr_std = std_fused.iter().filter(|o| o.name == "norm_res_fwd").count();
-    if has_8 {
-        assert_eq!(nr_std, 2 * cfg_std.depth);
-        assert!(
-            std_fused.len() + 5 * cfg_std.depth <= std_unfused.len()
-                && pctx.kernels_without_registry().is_empty(),
-            "std unfused={} fused={}",
-            std_unfused.len(),
-            std_fused.len()
-        );
-    } else {
-        assert_eq!(nr_std, 0);
-        assert!(pctx.kernels_without_registry().is_empty());
-    }
-    assert_velocity_plan_replay(&trace_std, [&xp, &ctxp, &tp, &taup, &actp], "dit_std_norm_res_plan");
 
     // Single-stream (`mhc_streams == 0`) looped DiT (`loop_steps = 2`) with and without midpoint
     // spatial memory exercises both `!is_last_loop` pipelined handoff branches and `gated_res_add`.
@@ -249,36 +171,26 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
         if mem_ch > 0 {
             lcfg = lcfg.with_memory_channels(mem_ch);
         }
-        let lbase = dit_raw(lcfg.clone(), 800 + mem_ch as u64);
+        let lbase = dit_raw(lcfg, 800 + mem_ch as u64);
         perturb_layers(
             &lbase,
             810 + mem_ch as u64,
             0.15,
             &["adaln.proj.", "final_film.proj.", "final_proj.", "loop_mod.proj.", "fuse_out."],
         );
-        let ltrace = clone_dit_model(&lbase, pdev);
-        ltrace.eval();
+        let ltrace = prep_gpu(clone_dit_model(&lbase, Device::Cpu), pdev, DType::F32, true);
         let lmem = (mem_ch > 0).then(|| to_dev(&Tensor::randn([1, mem_ch, 8, 8], 0.0, 0.3, &mut rng), pdev));
-        let run_loop = |fused: bool| {
-            set_fused_world_ops_override(Some(fused));
-            pctx.trace_begin();
-            let out =
-                ltrace.predict_velocity_with_memory(&xp, &ctxp, &tp, &taup, &actp, lmem.as_ref()).unwrap();
-            (out, pctx.trace_end())
-        };
-        let ((lu, _), (lf, lops)) = (run_loop(false), run_loop(true));
+        let ((lu, _), (lf, lops)) =
+            (trace_vel(&ltrace, lmem.as_ref(), false), trace_vel(&ltrace, lmem.as_ref(), true));
         assert_max_diff_le(&lf.velocity, &lu.velocity, 2e-4, &format!("loop2 mem={mem_ch} vel"));
         if let (Some(mf), Some(mu)) = (lf.memory_out.as_ref(), lu.memory_out.as_ref()) {
             assert_max_diff_le(mf, mu, 2e-4, &format!("loop2 mem={mem_ch} mem_out"));
         }
         if has_8 {
             assert!(
-                lops.iter().any(|o| o.name == "norm_res_fwd"),
-                "loop2 mem={mem_ch}: expected norm_res_fwd"
-            );
-            assert!(
-                lops.iter().any(|o| o.name == "gated_res_add"),
-                "loop2 mem={mem_ch}: expected gated_res_add at loop/memory boundary"
+                lops.iter().any(|o| o.name == "norm_res_fwd")
+                    && lops.iter().any(|o| o.name == "gated_res_add"),
+                "loop2 mem={mem_ch}: expected norm_res_fwd and gated_res_add"
             );
         }
         assert!(pctx.kernels_without_registry().is_empty());
@@ -319,7 +231,7 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
         DType::F32,
         true,
     );
-    let rgb = to_dev(&Tensor::randn([2, 3, 16, 16], 0.5, 0.2, &mut rng).clamp(0.0, 1.0).unwrap(), dev);
+    let rgb = to_dev(&rand_rgb([2, 3, 16, 16], 0.2, &mut rng), dev);
     let run_vae = |fused: bool| {
         set_fused_world_ops_override(Some(fused));
         let (mu, lv) = vae.encode_dist(&rgb).unwrap();
@@ -421,7 +333,7 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
         t_u32(&[1, 2], [1, 2]),
     );
     let yc = cpu_model.predict_velocity(&xc, &ctxc, &tc, &tauc, &actc).unwrap();
-    let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, DType::F32, &xc, &ctxc, &tc, &tauc, &actc);
+    let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, DType::F32, &xc, &ctxc, &tc, &tauc, &actc, false);
     let yg = gpu_inf.predict_velocity(&xg, &ctxg, &tg, &taug, &actg).unwrap();
     assert_close(&yg.velocity, &yc.velocity, 3e-3, 3e-3, "frontier DiT no_grad CPU vs GPU");
 
@@ -429,18 +341,17 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
     // verifies checkpointed forward (`with_no_grad`) and backward recomputation (`with_grad`) agree
     // on both outputs and parameter gradients.
     drop(_ng);
-    let ckpt_cfg = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4);
-    let ckpt_base = dit_raw(ckpt_cfg, 888);
+    let ckpt_base = dit_raw(tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4), 888);
     perturb_layers(&ckpt_base, 889, 0.2, &["adaln.proj.", "final_film.proj.", "final_proj."]);
-    let dtypes: &[DType] = if gpu_f16().is_some() { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    for &dt in dtypes {
+    for &dt in gpu_dtypes(dev) {
         let mut m_ref = prep_gpu(clone_dit_model(&ckpt_base, Device::Cpu), dev, dt, false);
         let mut m_ck = prep_gpu(clone_dit_model(&ckpt_base, Device::Cpu), dev, dt, false);
         m_ref.train();
         m_ck.train();
         m_ref.set_grad_checkpoint(false);
         m_ck.set_grad_checkpoint(true);
-        let (x_in, ctx_in, t_in, tau_in, act_in) = gpu_vel_inputs(dev, dt, &xc, &ctxc, &tc, &tauc, &actc);
+        let (x_in, ctx_in, t_in, tau_in, act_in) =
+            gpu_vel_inputs(dev, dt, &xc, &ctxc, &tc, &tauc, &actc, false);
         let x_ref = x_in.detach().requires_grad_();
         let x_ck = x_in.detach().requires_grad_();
         let y_ref = m_ref.predict_velocity(&x_ref, &ctx_in, &t_in, &tau_in, &act_in).unwrap();

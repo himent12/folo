@@ -16,7 +16,7 @@ use folo_test_support::TestDir;
 use folo_world::{
     BranchScoreContext, OdeSolver, PlannerConfig, SampleConfig, SymlogTwoHot, ValueBootstrappedScorer,
     ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainer, WorldModel, WorldPlanner, WorldValueHead,
-    WorldValueHeadConfig, compute_lambda_returns, inspect_world_value_head_meta, symexp_f32, symlog_f32,
+    compute_lambda_returns, inspect_world_value_head_meta, symexp_f32, symlog_f32,
 };
 
 // Reading a value-head output must fail on an unexpected dtype.
@@ -201,18 +201,11 @@ fn world_value_head_io_bytes_f16_and_gpu_parity() {
     );
 
     let Some(dev) = gpu() else { return };
-    let gcfg = WorldValueHeadConfig::new(8)
-        .with_channels(vec![16, 32])
-        .with_hidden_dim(32)
-        .with_groups(8)
-        .with_num_bins(65)
-        .with_max_symlog(15.0);
+    let gcfg = tiny_value_cfg(8, vec![16, 32], 32, 65, 15.0).with_groups(8);
     let cpu_h = WorldValueHead::new(gcfg, &mut Rng::seed(314)).unwrap();
     perturb_layers(&cpu_h, 271, 0.2, &["out."]);
     cpu_h.eval();
-    let mut gpu_h = cpu_h.clone_weights().unwrap();
-    gpu_h.to_device(dev).unwrap();
-    gpu_h.eval();
+    let mut gpu_h = prep_gpu(cpu_h.clone_weights().unwrap(), dev, DType::F32, true);
     let (xc, tc) = (
         Tensor::randn([4, 8, 16, 16], 0.0, 1.0, &mut Rng::seed(999)),
         t_f32(&[-50.0, -1.0, 0.0, 120.0], [4]),

@@ -5,11 +5,12 @@
 pub mod asserts;
 pub mod builders;
 pub mod datasets;
+pub mod full_forward;
 pub mod gpu;
 pub mod train;
 
 #[allow(unused_imports)]
-pub use {asserts::*, builders::*, datasets::*, gpu::*, train::*};
+pub use {asserts::*, builders::*, datasets::*, full_forward::FullForward, gpu::*, train::*};
 
 use std::sync::Mutex;
 

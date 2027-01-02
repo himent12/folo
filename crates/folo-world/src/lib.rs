@@ -171,3 +171,55 @@ pub use vae::{
     WorldVaeEpochEvent, WorldVaeTrainConfig, WorldVaeTrainSummary, WorldVaeTrainer, export_world_vae_f16,
     inspect_world_vae_meta, load_world_vae, save_world_vae,
 };
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use folo_core::Tensor;
+
+    use crate::codec::tensor_to_cpu_f32;
+    use crate::config::{WorldActionConfig, WorldModelConfig, WorldScale};
+
+    pub(crate) fn tiny_cfg(size: u32, l: usize, num_actions: usize) -> WorldModelConfig {
+        WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [size, size],
+            l,
+            WorldActionConfig::Discrete { num_actions },
+        )
+    }
+
+    pub(crate) fn bits(t: &Tensor) -> Vec<u32> {
+        tensor_to_cpu_f32(t).unwrap().into_iter().map(f32::to_bits).collect()
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        for (i, (a, b)) in
+            tensor_to_cpu_f32(got).unwrap().into_iter().zip(tensor_to_cpu_f32(want).unwrap()).enumerate()
+        {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= tol + tol * b.abs(),
+                "{label}[{i}]: {a} vs {b} (tol={tol})"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn test_gpu_device() -> Option<folo_core::Device> {
+        folo_gpu::GpuContext::shared()
+            .ok()
+            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
+            .and_then(|_| folo_gpu::init().ok())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn test_gpu_device() -> Option<folo_core::Device> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn test_devices() -> Vec<folo_core::Device> {
+        std::iter::once(folo_core::Device::Cpu).chain(test_gpu_device()).collect()
+    }
+}

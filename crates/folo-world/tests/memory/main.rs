@@ -9,13 +9,14 @@ pub(crate) mod common;
 mod memory_fixture;
 mod rollout_and_contracts;
 
-use memory_fixture::{assert_learns_recall, delayed_cue_dataset, eval_delayed_cue, train_delayed_cue};
+use memory_fixture::{
+    assert_cell_2step_bptt_fd, assert_learns_recall, delayed_cue_dataset, eval_delayed_cue, train_delayed_cue,
+};
 use std::sync::Mutex;
 
 use common::{
-    assert_all_grads_finite, assert_close, assert_finite_diff_1d, assert_serde_roundtrip, bits, f32s,
-    flow_raw, gpu_f16, perturb_layers, t_f32, t_u32, tiny_cfg, tiny_train_cfg, to_gpu_dt,
-    verify_bit_exact_resume, verify_world_io_and_f16,
+    assert_close, assert_serde_roundtrip, bits, flow_raw, gpu_f16, gpu_vel_inputs, perturb_layers, prep_gpu,
+    t_f32, t_u32, tiny_cfg, tiny_train_cfg, to_gpu_dt, verify_bit_exact_resume, verify_world_io_and_f16,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -58,48 +59,16 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
     assert_close(&fo, &feat, 1e-6, 1e-6, "zero-init");
     assert!(h1.dims() == [1, 4, 2, 2] && bits(&h1) != bits(&h0));
     perturb_layers(&cell, 18, 0.35, &["fuse_out."]);
-    let (f1, f2, h_in, wp, wh) = (
-        Tensor::randn([1, 8, 2, 2], 0.0, 0.4, &mut rng).requires_grad_(),
-        Tensor::randn([1, 8, 2, 2], 0.0, 0.4, &mut rng).requires_grad_(),
-        Tensor::randn([1, 4, 2, 2], 0.0, 0.4, &mut rng).requires_grad_(),
-        Tensor::randn([1, 8, 2, 2], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 4, 2, 2], 0.0, 0.5, &mut rng),
+    assert_cell_2step_bptt_fd(
+        &cell,
+        [1, 8, 2, 2],
+        0.4,
+        [1, 4, 2, 2],
+        "h_in",
+        "convgru cell",
+        &mut rng,
+        |a, h| cell.forward(a, h).unwrap(),
     );
-    let eval = |a: &Tensor, b: &Tensor, h: &Tensor| {
-        let (y1, h1s) = cell.forward(a, h).unwrap();
-        let (y2, h2s) = cell.forward(b, &h1s).unwrap();
-        y1.mul(&wp)
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .add(&y2.mul(&wp).unwrap().sum_all().unwrap())
-            .unwrap()
-            .add(&h2s.mul(&wh).unwrap().sum_all().unwrap())
-            .unwrap()
-    };
-    let grads = eval(&f1, &f2, &h_in).backward().unwrap();
-    assert_all_grads_finite(&cell, &grads, Some(1e-6), "convgru cell");
-    for (label, target, is_h) in [("h_in", &h_in, true), ("f1", &f1, false)] {
-        assert_finite_diff_1d(
-            &f32s(target),
-            &f32s(grads.get(target).unwrap()),
-            1e-3,
-            5e-3,
-            2e-2,
-            8,
-            label,
-            |vals| {
-                let t = Tensor::from_vec(vals, target.dims()).unwrap();
-                if is_h {
-                    eval(&f1.detach(), &f2.detach(), &t)
-                } else {
-                    eval(&t, &f2.detach(), &h_in.detach())
-                }
-                .item::<f32>()
-                .unwrap()
-            },
-        );
-    }
 
     // ODE substeps all read identical incoming h_{t-1} and emit final conditioned memory_out.
     struct Spy {
@@ -206,7 +175,7 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
         t_u32(&[1, 3], [1, 2]),
         Tensor::randn([1, 16, 2, 2], 0.0, 0.5, &mut rng),
     );
-    let (mut f16_m, want) = verify_world_io_and_f16(
+    let (f16_m, want) = verify_world_io_and_f16(
         dir.path(),
         "mem",
         &model,
@@ -220,15 +189,15 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
         2e-2,
     );
     if let Some(dev) = gpu_f16() {
-        f16_m.to_dtype(DType::F16).unwrap();
-        f16_m.to_device(dev).unwrap();
+        let f16_m = prep_gpu(f16_m, dev, DType::F16, false);
+        let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, DType::F16, &x, &ctx, &t, &tau, &act, false);
         let gf = f16_m
             .predict_velocity_with_memory(
-                &to_gpu_dt(&x, dev, DType::F16, false),
-                &to_gpu_dt(&ctx, dev, DType::F16, false),
-                &to_gpu_dt(&t, dev, DType::F16, false),
-                &to_gpu_dt(&tau, dev, DType::F16, false),
-                &act.to_device(dev).unwrap(),
+                &xg,
+                &ctxg,
+                &tg,
+                &taug,
+                &actg,
                 Some(&to_gpu_dt(&h_in, dev, DType::F16, false)),
             )
             .unwrap();

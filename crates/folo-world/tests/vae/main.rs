@@ -27,16 +27,27 @@ use folo_world::{
     save_world_weights, world_vae_task_kind, write_world_vae_to_bytes, write_world_weights_to_bytes,
 };
 
-pub(crate) fn rand_rgb(shape: [usize; 4], std: f32, rng: &mut Rng) -> Tensor {
-    Tensor::randn(shape, 0.5, std, rng).clamp(0.0, 1.0).unwrap()
-}
-
 pub(crate) fn train_vae(
     cfg: WorldVaeTrainConfig,
     train_ds: Arc<dyn folo_data::world::WorldDataset>,
     val_ds: Option<Arc<dyn folo_data::world::WorldDataset>>,
 ) -> folo_world::WorldVaeTrainSummary {
     WorldVaeTrainer::new(cfg, train_ds, val_ds).unwrap().train().unwrap()
+}
+
+#[track_caller]
+pub(crate) fn check_vae_gpu_amp_smoke(
+    cfg: WorldVaeTrainConfig,
+    ds: Arc<folo_data::world::InMemoryWorldDataset>,
+) -> folo_world::WorldVaeTrainSummary {
+    let sum = train_vae(cfg, ds.clone(), Some(ds));
+    assert!(
+        sum.steps_completed >= 1
+            && sum.final_train_loss.is_finite()
+            && sum.latent_scale.is_finite()
+            && sum.best_val_psnr.is_some_and(f32::is_finite)
+    );
+    sum
 }
 
 #[track_caller]
@@ -83,16 +94,11 @@ pub(crate) fn check_latent_gpu_plans(
     rng: &mut Rng,
 ) {
     let vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(12)).unwrap();
-    let mut p = LatentFlowWorldModel::new(flow_raw(fcfg.clone(), 13), vae).unwrap();
-    let mut e =
-        LatentFlowWorldModel::new(flow_raw(fcfg.clone(), 13), p.vae().clone_weights().unwrap()).unwrap();
-    for m in [&mut p, &mut e] {
-        if dt != DType::F32 {
-            m.to_dtype(dt).unwrap();
-        }
-        m.to_device(dev).unwrap();
-        m.eval();
-    }
+    let e_vae = vae.clone_weights().unwrap();
+    let (p, e) = (
+        prep_gpu(LatentFlowWorldModel::new(flow_raw(fcfg.clone(), 13), vae).unwrap(), dev, dt, true),
+        prep_gpu(LatentFlowWorldModel::new(flow_raw(fcfg.clone(), 13), e_vae).unwrap(), dev, dt, true),
+    );
     let mut scfg = SampleConfig::new(OdeSolver::Euler, 1);
     scfg.clamp_output = clamp;
     let (mut ep, mut ee) = (rollout_e(p, scfg, 1234), rollout_e(e, scfg, 1234));
@@ -413,18 +419,16 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
     perturb_layers(&cpu_flow, 2027, 0.1, &["out_conv.", "film.proj."]);
     let gpu_flow = clone_flow_model(&cpu_flow, dev);
     let init_ctx = Tensor::randn([1, 16, 8, 8], 0.0, 0.5, &mut rng);
-    let mut ce = RolloutEngine::new(
+    let mut ce = rollout_e(
         LatentFlowWorldModel::new(cpu_flow, cpu_vae).unwrap(),
         SampleConfig::new(OdeSolver::Euler, 2),
         900,
-    )
-    .unwrap();
-    let mut ge = RolloutEngine::new(
+    );
+    let mut ge = rollout_e(
         LatentFlowWorldModel::new(gpu_flow, gpu_vae).unwrap(),
         SampleConfig::new(OdeSolver::Euler, 2),
         900,
-    )
-    .unwrap();
+    );
     ce.reset_tensor(init_ctx.clone(), Some(900)).unwrap();
     ge.reset_tensor(init_ctx, Some(900)).unwrap();
     for a in disc_acts(&[1, 2, 3, 4]) {
@@ -434,8 +438,7 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
     }
     assert!(ge.plan_replays() >= 2, "refusal={:?}", ge.plan_refusal());
 
-    let f16_ok = folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16);
-    for &dt in if f16_ok { &[DType::F32, DType::F16][..] } else { &[DType::F32][..] } {
+    for &dt in gpu_dtypes(dev) {
         for (l, clamp) in [(4usize, true), (1, false)] {
             check_latent_gpu_plans(
                 WorldVaeConfig::new(8, 8).with_base_channels(16).with_groups(8),
@@ -450,9 +453,8 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
         }
     }
 
-    if f16_ok {
-        let ds = arena_ds(1, 3, 32, 51);
-        let sum = train_vae(
+    if gpu_f16().is_some() {
+        check_vae_gpu_amp_smoke(
             WorldVaeTrainConfig {
                 batch_size: 2,
                 lr0: 1e-3,
@@ -461,13 +463,7 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
                 device: dev,
                 ..tiny_vae_train_cfg(1)
             },
-            ds.clone(),
-            Some(ds),
-        );
-        assert!(
-            sum.steps_completed >= 1
-                && sum.final_train_loss.is_finite()
-                && sum.best_val_psnr.is_some_and(f32::is_finite)
+            arena_ds(1, 3, 32, 51),
         );
     }
 }

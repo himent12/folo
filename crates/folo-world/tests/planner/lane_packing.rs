@@ -220,7 +220,7 @@ fn check_models(dev: Device, dtype: DType, tolerance: f64) {
         randomize_zero_init_layers(&model, 7, 0.05);
         // Keep rewards far enough apart that rounding cannot change the best sequence.
         perturb_layers(&model, 8, 0.5, &["reward_out"]);
-        prep(model, dev, dtype)
+        prep_gpu(model, dev, dtype, true)
     };
     assert_packing_keeps_plans("unet cfg", || flow(&cfg), &space, euler.with_cfg_scale(1.5), tolerance);
     // One recurrent cell is enough for the GPU kernels.
@@ -236,7 +236,7 @@ fn check_models(dev: Device, dtype: DType, tolerance: f64) {
         randomize_zero_init_layers(&model, 7, 0.05);
         // Keep rewards far enough apart that rounding cannot change the best sequence.
         perturb_layers(&model, 8, 0.5, &["reward_out"]);
-        prep(model, dev, dtype)
+        prep_gpu(model, dev, dtype, true)
     };
     // On the GPU a single lane pairs its guided or opposite evaluations, which wider batches do not.
     for (label, sample) in [
@@ -246,14 +246,6 @@ fn check_models(dev: Device, dtype: DType, tolerance: f64) {
     ] {
         assert_packing_keeps_plans(label, dit, &space, sample, tolerance);
     }
-}
-
-fn prep<M: folo_nn::Module>(model: M, dev: Device, dtype: DType) -> M {
-    if dev.is_gpu() {
-        return prep_gpu(model, dev, dtype, true);
-    }
-    model.eval();
-    model
 }
 
 #[test]

@@ -2,13 +2,63 @@
 #![allow(dead_code)]
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
 use folo_data::world::Action;
+use folo_world::model::{set_force_mha_qk_rope_override, set_fused_world_ops_override};
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig, WorldModel};
 
-use super::asserts::{assert_abs_lt, assert_all_finite, assert_close, assert_param_grads_close};
-use super::builders::{disc_acts, flow_without_cfg_dropout, t_f32, t_u8};
+use super::asserts::{
+    assert_abs_lt, assert_all_finite, assert_close, assert_max_diff_le, assert_param_grads_close,
+};
+use super::builders::{disc_acts, flow_without_cfg_dropout, t_f32, t_u8, to_dev, to_gpu_dt};
+
+pub struct FusedGuard;
+impl Drop for FusedGuard {
+    fn drop(&mut self) {
+        set_fused_world_ops_override(None);
+        set_force_mha_qk_rope_override(false);
+    }
+}
+
+#[track_caller]
+pub fn assert_fused_vs_unfused(force_mha: bool, tol: f32, label: &str, mut eval_fn: impl FnMut() -> Tensor) {
+    let _ng = no_grad();
+    if force_mha {
+        set_force_mha_qk_rope_override(false);
+    }
+    set_fused_world_ops_override(Some(false));
+    let unfused = eval_fn();
+    set_fused_world_ops_override(Some(true));
+    if force_mha {
+        set_force_mha_qk_rope_override(true);
+    }
+    let fused = eval_fn();
+    if force_mha {
+        set_force_mha_qk_rope_override(false);
+    }
+    assert_max_diff_le(&fused, &unfused, tol, label);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_vel_inputs(
+    dev: Device,
+    dt: DType,
+    x: &Tensor,
+    ctx: &Tensor,
+    t: &Tensor,
+    tau: &Tensor,
+    act: &Tensor,
+    req_grad_x: bool,
+) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
+    (
+        to_gpu_dt(x, dev, dt, req_grad_x),
+        to_gpu_dt(ctx, dev, dt, false),
+        to_gpu_dt(t, dev, dt, false),
+        to_gpu_dt(tau, dev, dt, false),
+        to_dev(act, dev),
+    )
+}
 
 pub fn gpu() -> Option<Device> {
     let ctx = match folo_gpu::GpuContext::shared() {
@@ -37,7 +87,9 @@ pub fn prep_gpu<M: folo_nn::Module>(mut m: M, dev: Device, dt: DType, eval: bool
     if dt != DType::F32 {
         m.to_dtype(dt).unwrap();
     }
-    m.to_device(dev).unwrap();
+    if !dev.is_cpu() {
+        m.to_device(dev).unwrap();
+    }
     if eval {
         m.eval();
     }

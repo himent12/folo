@@ -643,11 +643,7 @@ mod tests {
 
     #[test]
     fn readback_queue_delivers_every_tensor_in_order_and_stops_at_a_sink_error() {
-        let gpu = folo_gpu::GpuContext::shared()
-            .ok()
-            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            .and_then(|_| folo_gpu::init().ok());
-        for dev in std::iter::once(Device::Cpu).chain(gpu) {
+        for dev in crate::test_util::test_devices() {
             let tensor = |i: usize| {
                 let t = Tensor::full([i + 1], i as f32).to_device(dev).unwrap();
                 if i.is_multiple_of(2) { t } else { t.to_dtype(DType::F16).unwrap() }

@@ -15,9 +15,9 @@ use folo_world::{
 };
 
 use common::{
-    assert_close, assert_tight_dense, batched_e, clone_flow_model, clone_latent_model, cont_acts, disc_acts,
-    flow_raw, make_singles, max_abs_diff, randomize_zero_init_layers, rollout_e, synth_image, t_f32,
-    tiny_cfg, tiny_cont_cfg, tiny_vae,
+    assert_batched_vs_singles, assert_close, assert_tight_dense, batched_e, clone_flow_model,
+    clone_latent_model, cont_acts, disc_acts, flow_raw, make_singles, max_abs_diff,
+    randomize_zero_init_layers, rollout_e, synth_image, t_f32, tiny_cfg, tiny_cont_cfg, tiny_vae,
 };
 
 pub(crate) struct SchemaFlipWorldModel {
@@ -147,19 +147,11 @@ fn batched_parity_discrete_continuous_and_memory() {
         let mut batched = batched_e(clone_flow_model(&base, Device::Cpu), sc, 3, 314);
         batched.reset_broadcast(&frames, &init_a, Some(314)).unwrap();
         let mut singles = make_singles(|| clone_flow_model(&base, Device::Cpu), 3, sc, &frames, &init_a, 314);
-        for raw in [
-            [&[0.0, 0.0, 0.0][..], &[1.0, -0.5, 0.25], &[-0.75, 0.5, -1.0]],
-            [&[0.3, -0.2, 0.8][..], &[-0.1, 0.9, -0.4], &[0.5, 0.5, 0.5]],
-        ] {
-            let acts = cont_acts(&raw);
-            let bs = batched.step_batch(&acts).unwrap();
-            let brew = bs.rewards().unwrap().unwrap();
-            for b in 0..3 {
-                let ss = singles[b].step(&acts[b]).unwrap();
-                assert_branch_matches(&bs, b, &ss, "cont");
-                assert!((brew[b] - ss.reward().unwrap().unwrap()).abs() < 1e-4);
-            }
-        }
+        let (a0, a1) = (
+            cont_acts(&[&[0.0, 0.0, 0.0], &[1.0, -0.5, 0.25], &[-0.75, 0.5, -1.0]]),
+            cont_acts(&[&[0.3, -0.2, 0.8], &[-0.1, 0.9, -0.4], &[0.5, 0.5, 0.5]]),
+        );
+        assert_batched_vs_singles(&mut batched, &mut singles, &[&a0, &a1], true, 1e-4, "cont");
     }
 }
 

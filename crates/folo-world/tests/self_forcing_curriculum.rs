@@ -6,8 +6,9 @@
 mod common;
 
 use common::{
-    assert_trainer_smoke, gpu_f16, state_bits, synth_cont_dataset, synth_disc_dataset, tiny_cfg,
-    tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume, verify_legacy_ckpt_compat,
+    assert_trainer_smoke, assert_warmup_gates_sf, gpu_f16, make_world_trainer, state_bits,
+    synth_cont_dataset, synth_disc_dataset, tiny_cfg, tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume,
+    verify_legacy_ckpt_compat,
 };
 use folo_test_support::TestDir;
 use folo_world::{WorldActionConfig, WorldModelConfig, WorldScale, WorldTrainConfig, WorldTrainer};
@@ -62,14 +63,7 @@ fn config_validation_warmup_gate_and_legacy_checkpoint_compat() {
     let w_on = WorldTrainConfig { self_forcing_prob: 1.0, ..w_off.clone() }
         .with_self_forcing_ramp_epochs(2)
         .with_self_forcing_steps(3);
-    let (mut t0, mut t1) = (
-        WorldTrainer::new(w_off, ds.clone(), None).unwrap(),
-        WorldTrainer::new(w_on, ds.clone(), None).unwrap(),
-    );
-    assert_eq!(
-        (t1.train().unwrap().final_train_loss.total.to_bits(), state_bits(t1.model())),
-        (t0.train().unwrap().final_train_loss.total.to_bits(), state_bits(t0.model()))
-    );
+    assert_warmup_gates_sf(w_off, w_on, ds.clone());
 
     let ref_cfg = WorldTrainConfig {
         epochs: 2,
@@ -96,16 +90,15 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
     let disc = synth_disc_dataset(16, &[3, 8, 7], true);
     let base_s1 = base_pixel_cfg(3, WorldActionConfig::Discrete { num_actions: 3 });
 
-    let train_bits = |cfg| {
-        let mut tr = WorldTrainer::new(cfg, disc.clone(), None).unwrap();
-        let s = tr.train().unwrap();
-        assert!(s.final_train_loss.total.is_finite());
+    let train_bits = |cfg, ds, vae| {
+        let mut tr = make_world_trainer(cfg, ds, vae);
+        assert!(tr.train().unwrap().final_train_loss.total.is_finite());
         state_bits(tr.model())
     };
     let (b_off, b_imm, b_ramp) = (
-        train_bits(WorldTrainConfig { self_forcing_prob: 0.0, ..base_s1.clone() }),
-        train_bits(base_s1.clone()),
-        train_bits(base_s1.clone().with_self_forcing_ramp_epochs(2)),
+        train_bits(WorldTrainConfig { self_forcing_prob: 0.0, ..base_s1.clone() }, disc.clone(), None),
+        train_bits(base_s1.clone(), disc.clone(), None),
+        train_bits(base_s1.clone().with_self_forcing_ramp_epochs(2), disc.clone(), None),
     );
     assert!(b_imm != b_off && b_ramp != b_off && b_ramp != b_imm);
 
@@ -118,23 +111,19 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
     );
     assert_ne!(s2_live, b_ramp);
     assert_ne!(
-        train_bits(base_s1.clone().with_self_forcing_ramp_epochs(1).with_self_forcing_steps(3)),
+        train_bits(
+            base_s1.clone().with_self_forcing_ramp_epochs(1).with_self_forcing_steps(3),
+            disc.clone(),
+            None
+        ),
         s2_live
     );
-    assert!(
-        WorldTrainer::new(
-            base_pixel_cfg(3, WorldActionConfig::Continuous { dim: 2 })
-                .with_self_forcing_ramp_epochs(1)
-                .with_self_forcing_steps(3),
-            synth_cont_dataset(16, 2),
-            None
-        )
-        .unwrap()
-        .train()
-        .unwrap()
-        .final_train_loss
-        .total
-        .is_finite()
+    let _ = train_bits(
+        base_pixel_cfg(3, WorldActionConfig::Continuous { dim: 2 })
+            .with_self_forcing_ramp_epochs(1)
+            .with_self_forcing_steps(3),
+        synth_cont_dataset(16, 2),
+        None,
     );
 
     let ext_base = WorldTrainConfig { epochs: 2, ..base_s1.clone() }
@@ -178,7 +167,7 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
         seed: 79,
         ..base_pixel_cfg(2, WorldActionConfig::Discrete { num_actions: 3 })
     };
-    let bptt_imm_bits = train_bits(bptt_imm.clone());
+    let bptt_imm_bits = train_bits(bptt_imm.clone(), disc.clone(), None);
     assert_ne!(
         verify_bit_exact_resume(
             &dir.join("bptt-r"),
@@ -198,29 +187,22 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
         seed: 61,
         ..base_pixel_cfg(3, WorldActionConfig::Discrete { num_actions: 3 })
     };
-    let mut tl1 = WorldTrainer::new_latent(
-        base_lat.clone().with_self_forcing_ramp_epochs(2),
-        vae.clone_weights().unwrap(),
-        ds32.clone(),
-        None,
-    )
-    .unwrap();
-    tl1.train().unwrap();
+    let lat_s1 = train_bits(base_lat.clone().with_self_forcing_ramp_epochs(2), ds32.clone(), Some(&vae));
     let (lat_s2, _) = verify_bit_exact_resume(
         &dir.join("lat-s2"),
         base_lat.clone().with_self_forcing_ramp_epochs(2).with_self_forcing_steps(2),
         ds32.clone(),
         Some(&vae),
     );
-    assert_ne!(lat_s2, state_bits(tl1.model()));
-    let mut tl3 = WorldTrainer::new_latent(
-        base_lat.with_self_forcing_ramp_epochs(1).with_self_forcing_steps(3),
-        vae.clone_weights().unwrap(),
-        ds32.clone(),
-        None,
-    )
-    .unwrap();
-    assert!(tl3.train().unwrap().final_train_loss.total.is_finite() && state_bits(tl3.model()) != lat_s2);
+    assert_ne!(lat_s2, lat_s1);
+    assert_ne!(
+        train_bits(
+            base_lat.with_self_forcing_ramp_epochs(1).with_self_forcing_steps(3),
+            ds32.clone(),
+            Some(&vae)
+        ),
+        lat_s2
+    );
 
     // GPU F16 AMP 2-step pixel & latent smoke.
     let Some(dev) = gpu_f16() else { return };

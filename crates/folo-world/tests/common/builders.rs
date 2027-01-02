@@ -283,6 +283,22 @@ pub fn make_singles<W: WorldModel>(
         .collect()
 }
 
+pub fn rand_rgb(shape: [usize; 4], std: f32, rng: &mut Rng) -> Tensor {
+    Tensor::randn(shape, 0.5, std, rng).clamp(0.0, 1.0).unwrap()
+}
+
+pub fn images_to_rgb01_tensor(frames: &[Image], flip: bool, dev: Device) -> Tensor {
+    let (h, w) = (frames[0].height as usize, frames[0].width as usize);
+    let mut rgb = Vec::with_capacity(frames.len() * 3 * h * w);
+    for frame in frames {
+        for (c, y, x) in (0..3).flat_map(|c| (0..h).flat_map(move |y| (0..w).map(move |x| (c, y, x)))) {
+            let sx = if flip { w - 1 - x } else { x };
+            rgb.push(f32::from(frame.data[(y * w + sx) * 3 + c]) * (1.0 / 255.0));
+        }
+    }
+    to_dev(&Tensor::from_vec(rgb, [frames.len(), 3, h, w]).unwrap(), dev)
+}
+
 pub fn step_world_velocity(
     x_t: &Tensor,
     [b, c, h, w]: [usize; 4],

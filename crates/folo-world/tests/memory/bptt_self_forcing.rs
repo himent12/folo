@@ -6,8 +6,9 @@ use folo_test_support::TestDir;
 use folo_world::{FlowObjectiveConfig, WorldTrainConfig, WorldTrainer};
 
 use super::common::{
-    assert_trainer_smoke, gpu_f16, make_world_trainer, rewrite_ckpt_train_json, state_bits, stop_after_epoch,
-    synth_disc_dataset, tiny_cfg, tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume,
+    assert_trainer_smoke, assert_warmup_gates_sf, gpu_f16, make_world_trainer, rewrite_ckpt_train_json,
+    state_bits, stop_after_epoch, synth_disc_dataset, tiny_cfg, tiny_train_cfg, tiny_vae_eval,
+    verify_bit_exact_resume,
 };
 
 #[test]
@@ -25,13 +26,10 @@ fn bptt_self_forcing_warmup_gate_pixel_and_latent_bit_exact_resume() {
         seed: 71,
         ..tiny_train_cfg(16, 2, 3, 1)
     };
-    let (mut tw0, mut tw1) = (
-        WorldTrainer::new(w_off.clone(), ds16.clone(), None).unwrap(),
-        WorldTrainer::new(WorldTrainConfig { self_forcing_prob: 0.75, ..w_off }, ds16.clone(), None).unwrap(),
-    );
-    assert_eq!(
-        (tw1.train().unwrap().final_train_loss.total.to_bits(), state_bits(tw1.model())),
-        (tw0.train().unwrap().final_train_loss.total.to_bits(), state_bits(tw0.model()))
+    assert_warmup_gates_sf(
+        w_off.clone(),
+        WorldTrainConfig { self_forcing_prob: 0.75, ..w_off },
+        ds16.clone(),
     );
 
     // 2. Pixel (F32 + AMP) & Latent BPTT Self-Forcing activation + bit-exact resume.

@@ -170,6 +170,36 @@ pub fn assert_finite_diff_1d(
     }
 }
 
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub fn assert_finite_diff_param(
+    param: &Tensor,
+    analytic: &[f32],
+    indices: &[usize],
+    eps: f32,
+    tol: f32,
+    label: &str,
+    mut eval_fn: impl FnMut() -> f32,
+) {
+    let orig = f32s(param);
+    for &idx in indices {
+        let mut at = |delta: f32| {
+            let mut v = orig.clone();
+            v[idx] += delta;
+            let _ng = folo_core::no_grad();
+            param.copy_from(&Tensor::from_vec(v, param.dims()).unwrap()).unwrap();
+            let out = eval_fn();
+            param.copy_from(&Tensor::from_vec(orig.clone(), param.dims()).unwrap()).unwrap();
+            out
+        };
+        let (fd, a) = ((at(eps) - at(-eps)) / (2.0 * eps), analytic[idx]);
+        assert!(
+            a.is_finite() && fd.is_finite() && (a - fd).abs() <= tol * (1.0 + fd.abs()),
+            "{label}[{idx}]: {a} vs {fd}"
+        );
+    }
+}
+
 pub fn zero_init_expected_velocity(x_t: &Tensor, ctx: &Tensor, t: &Tensor, tau: &Tensor) -> Tensor {
     let (b, c, _, _) = x_t.dims4().unwrap();
     let ctx_c = ctx.dims()[1];

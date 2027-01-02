@@ -341,24 +341,7 @@ mod tests {
 
     use super::{SpatialMemoryCell, match_dtype};
     use crate::codec::{copy_module_weights, move_module_to, tensor_to_cpu_f32 as to_f32};
-
-    #[track_caller]
-    fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
-        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-        for (i, (a, b)) in to_f32(got).unwrap().into_iter().zip(to_f32(want).unwrap()).enumerate() {
-            assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() <= tol + tol * b.abs(),
-                "{label}[{i}]: {a} vs {b} (tol={tol})"
-            );
-        }
-    }
-
-    fn test_gpu_device() -> Option<Device> {
-        folo_gpu::GpuContext::shared()
-            .ok()
-            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            .and_then(|_| folo_gpu::init().ok())
-    }
+    use crate::test_util::{assert_close, bits, test_gpu_device};
 
     fn randomize_fuse_out(cell: &SpatialMemoryCell, std: f32, rng: &mut Rng) {
         let _ng = no_grad();
@@ -430,7 +413,6 @@ mod tests {
         let cell_cpu = SpatialMemoryCell::new(16, 8, &mut rng).unwrap();
         randomize_fuse_out(&cell_cpu, 0.3, &mut rng);
 
-        let bits = |t: &Tensor| to_f32(t).unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
         for batch in [1usize, 2] {
             let (feat, h0) = (
                 Tensor::randn([batch, 16, 4, 4], 0.0, 0.5, &mut rng),
@@ -590,17 +572,11 @@ mod tests {
                 h_gat = cell_chrono.forward_gated(&blank, Some(&h_gat), Some(&gate_05)).unwrap().1;
             }
         }
+        let norm = |s: &[f32]| s.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
         let cosine = |a: &[f32], b: &[f32]| {
-            let (d, x, y) = a.iter().zip(b).fold((0.0f64, 0.0, 0.0), |(d, x, y), (&a, &b)| {
-                (
-                    d + f64::from(a) * f64::from(b),
-                    x + f64::from(a) * f64::from(a),
-                    y + f64::from(b) * f64::from(b),
-                )
-            });
-            (d / (x.sqrt() * y.sqrt())) as f32
+            let d: f64 = a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
+            (d / (norm(a) * norm(b))) as f32
         };
-        let norm = |s: &[f32]| s.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!(norm(&slow_slice(&h_leg)) / norm(&h0_slow) < 1e-5);
         assert!(cosine(&h0_slow, &slow_slice(&h_chr)) > 0.50 && cosine(&h0_slow, &slow_slice(&h_gat)) > 0.90);
 

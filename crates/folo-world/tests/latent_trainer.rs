@@ -7,34 +7,18 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    assert_slice_close, f32s, record_env_dataset, state_bits, stop_after_epoch, tiny_cfg, tiny_train_cfg,
-    tiny_vae_eval, verify_bit_exact_resume,
+    assert_slice_close, f32s, images_to_rgb01_tensor, record_env_dataset, seq_loader, state_bits,
+    stop_after_epoch, tiny_cfg, tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume,
 };
 use folo_api::WorldEvent;
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{Device, no_grad};
 use folo_data::Split;
-use folo_data::world::{
-    Action, FlipActionMap, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, WorldDataset,
-};
+use folo_data::world::{Action, FlipActionMap, SequenceAugmentConfig, WorldDataset};
 use folo_test_support::TestDir;
 use folo_world::{
     FlowObjectiveConfig, LatentEpisodeCache, OdeSolver, RolloutEngine, SampleConfig, SpatialCodec,
     WorldModel, WorldTrainConfig, WorldTrainer, load_world_weights,
 };
-
-fn image_to_rgb01(img: &folo_data::Image, flip_lr: bool) -> Tensor {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let (plane, mut buf) = (w * h, vec![0.0f32; 3 * w * h]);
-    for y in 0..h {
-        for x in 0..w {
-            let (src, dst) = ((y * w + x) * 3, y * w + if flip_lr { w - 1 - x } else { x });
-            for c in 0..3 {
-                buf[c * plane + dst] = img.data[src + c] as f32 / 255.0;
-            }
-        }
-    }
-    Tensor::from_vec(buf, [1, 3, h, w]).unwrap()
-}
 
 #[test]
 fn latent_training_rejects_color_feedback_even_with_three_channels() {
@@ -79,12 +63,12 @@ fn latent_episode_cache_matches_direct_encode_and_flipped_parity() {
     let _ng = no_grad();
     for ep in 0..ds.len() {
         for fi in 0..ds.episode_len(ep) {
-            let img = ds.get_frame(ep, fi).unwrap();
-            let direct = f32s(&vae.encode(&image_to_rgb01(&img, false)).unwrap());
+            let img = [ds.get_frame(ep, fi).unwrap()];
+            let direct = f32s(&vae.encode(&images_to_rgb01_tensor(&img, false, Device::Cpu)).unwrap());
             let cached = cache.frame_tensor(ep, fi, Device::Cpu).unwrap();
             assert_eq!(cached.dims(), [1, 4, 8, 8]);
             assert_slice_close(&cached.to_vec::<f32>().unwrap(), &direct, 1e-5, 1e-5, "cached");
-            let direct_f = f32s(&vae.encode(&image_to_rgb01(&img, true)).unwrap());
+            let direct_f = f32s(&vae.encode(&images_to_rgb01_tensor(&img, true, Device::Cpu)).unwrap());
             assert_slice_close(cache.flipped_frame_slice(ep, fi).unwrap(), &direct_f, 1e-5, 1e-5, "flipped");
         }
     }
@@ -369,21 +353,6 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
         .err()
         .expect("incompatible VAE and missing flipped latents");
     assert!(err.to_string().contains("fingerprint mismatch"), "{err}");
-    let rgb_batch = SequenceLoader::new(
-        ds,
-        SequenceLoaderConfig {
-            batch_size: 2,
-            context_len: 2,
-            rollout_len: 1,
-            size: [32, 32],
-            seed: 5,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .epoch(0)
-    .next()
-    .unwrap()
-    .unwrap();
+    let rgb_batch = seq_loader(ds, 2, 2, [32, 32]).epoch(0).next().unwrap().unwrap();
     assert!(t_lf.step_batch(&rgb_batch).is_err());
 }

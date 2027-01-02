@@ -7,11 +7,10 @@ use common::*;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
-use folo_nn::{AdaLNZero, Forward, Module, RoPE2d};
+use folo_nn::{AdaLNZero, Forward, RoPE2d};
 use folo_world::{
-    AdaGnResBlock, DiTBlock, FlowWorldModel, LatentEpisodeCache, OdeSolver, Result, SampleConfig,
-    SpatialCodec, VelocityOutput, WorldModel, WorldModelConfig, WorldTrainConfig, WorldTrainer, WorldVae,
-    WorldVaeConfig,
+    AdaGnResBlock, DiTBlock, LatentEpisodeCache, OdeSolver, SampleConfig, SpatialCodec, WorldModel,
+    WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig,
 };
 
 #[test]
@@ -178,55 +177,13 @@ fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
     assert!(sum.epochs_completed == 1 && sum.final_train_loss.total.is_finite() && sum.steps_completed >= 1);
 }
 
-/// A recurrent model that hides its native backbone, like a custom one.
-struct Custom(FlowWorldModel);
-
-impl Module for Custom {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("inner", &self.0);
-    }
-}
-
-impl WorldModel for Custom {
-    fn config(&self) -> &WorldModelConfig {
-        self.0.config()
-    }
-    fn supports_action_history(&self) -> bool {
-        self.0.supports_action_history()
-    }
-    fn memory_shape(&self, batch: usize, hw: [usize; 2]) -> Option<[usize; 4]> {
-        self.0.memory_shape(batch, hw)
-    }
-    fn predict_velocity(
-        &self,
-        x: &Tensor,
-        ctx: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        a: &Tensor,
-    ) -> Result<VelocityOutput> {
-        self.0.predict_velocity(x, ctx, t, tau, a)
-    }
-    fn predict_velocity_with_memory(
-        &self,
-        x: &Tensor,
-        ctx: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        a: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> Result<VelocityOutput> {
-        self.0.predict_velocity_with_memory(x, ctx, t, tau, a, memory)
-    }
-}
-
 #[test]
 fn gpu_plans_replay_guided_solves_of_a_custom_recurrent_model() {
     let Some(dev) = gpu() else { return };
     let cfg = tiny_cfg(32, 2, 5).with_memory_channels(8).with_reward_done(true);
     let sample = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5);
     let run = |planned: bool| {
-        let mut engine = rollout_e(Custom(make_flow(cfg.clone(), 61, dev)), sample, 7);
+        let mut engine = rollout_e(FullForward(make_flow(cfg.clone(), 61, dev)), sample, 7);
         engine.set_plans_enabled(planned);
         engine.reset_frames(&[synth_image(32, 32, 3), synth_image(32, 32, 4)], None).unwrap();
         let steps: Vec<_> = (0..6)
@@ -285,26 +242,12 @@ fn gpu_latent_cache_matches_encoding_one_batch_at_a_time() {
         assert_eq!(cached.latents.len(), frames * elems);
         for start in (0..frames).step_by(4) {
             let end = (start + 4).min(frames);
-            let encode = |flip: bool| {
-                let mut rgb = Vec::new();
-                for frame in &episode.frames[start..end] {
-                    for (c, y, x) in
-                        (0..3).flat_map(|c| (0..32).flat_map(move |y| (0..32).map(move |x| (c, y, x))))
-                    {
-                        let x = if flip { 31 - x } else { x };
-                        rgb.push(f32::from(frame.data[(y * 32 + x) * 3 + c]) * (1.0 / 255.0));
-                    }
-                }
-                let rgb = Tensor::from_vec(rgb, [end - start, 3, 32, 32]).unwrap();
-                f32s(&vae.encode(&rgb.to_device(dev).unwrap()).unwrap())
-            };
             for (flip, cached) in [(false, &cached.latents), (true, cached.latents_flipped.as_ref().unwrap())]
             {
-                assert_eq!(
-                    cached[start * elems..end * elems],
-                    encode(flip),
-                    "episode {ep} from {start}, flip {flip}"
+                let got = f32s(
+                    &vae.encode(&images_to_rgb01_tensor(&episode.frames[start..end], flip, dev)).unwrap(),
                 );
+                assert_eq!(cached[start * elems..end * elems], got, "episode {ep} from {start}, flip {flip}");
             }
         }
     }
@@ -481,13 +424,7 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
         &[(DType::F32, false)][..]
     } {
         let gdit = prep_gpu(clone_dit_model(&cpu_dit, Device::Cpu), dev, dt, false);
-        let (xg, ctxg, tg, taug, actg) = (
-            to_gpu_dt(&xc, dev, dt, true),
-            to_gpu_dt(&ctxc, dev, dt, false),
-            to_gpu_dt(&tc, dev, dt, false),
-            to_gpu_dt(&tauc, dev, dt, false),
-            to_dev(&actc, dev),
-        );
+        let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, dt, &xc, &ctxc, &tc, &tauc, &actc, true);
         let yg =
             folo_core::with_autocast(amp, || gdit.predict_velocity(&xg, &ctxg, &tg, &taug, &actg)).unwrap();
         let (atol, gatol) = if dt == DType::F16 || amp { (5e-2, 8e-2) } else { (3e-3, 4e-3) };
@@ -500,14 +437,7 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
 
     let (pctx, pdev) = private_gpu_ctx(7);
     let trace_dit = prep_gpu(dit_raw(dcfg, 97), pdev, DType::F32, true);
-    let _ng = no_grad();
-    struct FusedReset;
-    impl Drop for FusedReset {
-        fn drop(&mut self) {
-            folo_world::model::set_fused_world_ops_override(None);
-        }
-    }
-    let _fused_reset = FusedReset;
+    let (_ng, _fused_reset) = (no_grad(), FusedGuard);
     folo_world::model::set_fused_world_ops_override(Some(true));
     let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
     let actp = to_dev(&t_u32(&[2], [1]), pdev);

@@ -4,7 +4,6 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_autocast};
 use folo_data::world::Action;
-use folo_nn::Module;
 use folo_world::{OdeSolver, SampleConfig, WorldModel};
 
 use crate::common::*;
@@ -50,12 +49,10 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         .with_dims(64, 1, 4)
         .with_memory_channels(8)
         .with_reward_done(true);
-    let mut gf16 = dit_raw(cfg_d1.clone(), 81);
+    let gf16 = dit_raw(cfg_d1.clone(), 81);
     randomize_zero_init_layers(&gf16, 82, 0.08);
-    gf16.to_dtype(DType::F16).unwrap();
-    gf16.to_device(dev).unwrap();
     assert_rollout_plan_replays(
-        gf16,
+        prep_gpu(gf16, dev, DType::F16, false),
         SampleConfig::new(OdeSolver::Euler, 2),
         &synth_images(16, &[1, 2]),
         &[0, 1, 2],
@@ -66,7 +63,7 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
 
     let mut gamp = dit_raw(cfg_d1, 84);
     randomize_zero_init_layers(&gamp, 85, 0.08);
-    gamp.to_device(dev).unwrap();
+    gamp = prep_gpu(gamp, dev, DType::F32, false);
     let obj = flow_without_cfg_dropout(0.0);
     let (xa, ca, aa, ra, da, t_g, tau_g) = (
         to_dev(&Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng), dev),
