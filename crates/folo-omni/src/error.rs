@@ -51,58 +51,7 @@ macro_rules! ensure_omni {
     }};
 }
 
-/// Generate single-field `pub fn with_*` builder setters while preserving doc comments.
-macro_rules! builder_setters {
-    ($( $(#[$meta:meta])* $fn_name:ident($field:ident: $ty:ty); )*) => {
-        $(
-            $(#[$meta])*
-            pub fn $fn_name(mut self, $field: $ty) -> Self {
-                self.$field = $field;
-                self
-            }
-        )*
-    };
-}
-
-/// Generate trivial public getters, setters, and zero-arg field delegations while preserving docs.
-macro_rules! pub_accessors {
-    () => {};
-    ($(#[$meta:meta])* copy $fn_name:ident => $($path:ident).+ : $ty:ty; $($rest:tt)*) => {
-        $(#[$meta])*
-        pub fn $fn_name(&self) -> $ty { self.$($path).+ }
-        $crate::error::pub_accessors!($($rest)*);
-    };
-    ($(#[$meta:meta])* ref $fn_name:ident => $($path:ident).+ : $ty:ty; $($rest:tt)*) => {
-        $(#[$meta])*
-        pub fn $fn_name(&self) -> &$ty { &self.$($path).+ }
-        $crate::error::pub_accessors!($($rest)*);
-    };
-    ($(#[$meta:meta])* mut $fn_name:ident => $($path:ident).+ : $ty:ty; $($rest:tt)*) => {
-        $(#[$meta])*
-        pub fn $fn_name(&mut self) -> &mut $ty { &mut self.$($path).+ }
-        $crate::error::pub_accessors!($($rest)*);
-    };
-    ($(#[$meta:meta])* opt_ref $fn_name:ident => $($path:ident).+ : $ty:ty; $($rest:tt)*) => {
-        $(#[$meta])*
-        pub fn $fn_name(&self) -> Option<&$ty> { self.$($path).+.as_ref() }
-        $crate::error::pub_accessors!($($rest)*);
-    };
-    ($(#[$meta:meta])* set $fn_name:ident => $field:ident : $ty:ty; $($rest:tt)*) => {
-        $(#[$meta])*
-        pub fn $fn_name(&mut self, value: $ty) { self.$field = value; }
-        $crate::error::pub_accessors!($($rest)*);
-    };
-    ($(#[$meta:meta])* call $fn_name:ident => $field:ident . $method:ident() -> $ty:ty; $($rest:tt)*) => {
-        $(#[$meta])*
-        pub fn $fn_name(&self) -> $ty { self.$field.$method() }
-        $crate::error::pub_accessors!($($rest)*);
-    };
-    ($(#[$meta:meta])* const $fn_name:ident(&$self:ident) -> $ty:ty => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])*
-        pub const fn $fn_name(&$self) -> $ty { $body }
-        $crate::error::pub_accessors!($($rest)*);
-    };
-}
+pub(crate) use folo_data::{builder_setters, pub_accessors};
 
 /// Validate selected fields on `$self` via `check_*` helpers (`stringify!` for field names).
 macro_rules! check_fields {
@@ -161,7 +110,7 @@ macro_rules! check_fields {
     }};
 }
 
-pub(crate) use {bail_omni, builder_setters, check_fields, ensure_omni, pub_accessors};
+pub(crate) use {bail_omni, check_fields, ensure_omni};
 
 /// Convert a [`folo_world::WorldError`] into [`OmniError`], preserving [`OmniError::Invalid`].
 pub(crate) fn world_to_omni_err(err: folo_world::WorldError) -> OmniError {

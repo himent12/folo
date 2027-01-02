@@ -347,8 +347,7 @@ impl OmniPolicyHead {
     }
 
     pub_accessors! {
-        /// Action specification of this policy head.
-        ref action_config => action: WorldActionConfig;
+        ref action_config => action: WorldActionConfig = "Action specification of this policy head.";
     }
 }
 
@@ -433,10 +432,8 @@ macro_rules! critic_ensemble_common {
     ($ty:ty) => {
         impl $ty {
             pub_accessors! {
-                /// Number of critics in this ensemble.
-                call len => nets.len() -> usize;
-                /// True if empty.
-                call is_empty => nets.is_empty() -> bool;
+                call len => nets.len() -> usize = "Number of critics in this ensemble.";
+                call is_empty => nets.is_empty() -> bool = "True if empty.";
             }
 
             /// Floating weight dtype of this ensemble.
@@ -536,10 +533,8 @@ impl OmniQCriticEnsemble {
     }
 
     pub_accessors! {
-        /// Discrete action count `A`.
-        copy num_actions => num_actions: usize;
-        /// Two-hot distributional bin count `K`.
-        copy num_bins => num_bins: usize;
+        copy num_actions => num_actions: usize = "Discrete action count `A`.";
+        copy num_bins => num_bins: usize = "Two-hot distributional bin count `K`.";
     }
 
     /// Forward every Q-critic in the ensemble, returning `num_critics` `[B, A, num_bins]` tensors.

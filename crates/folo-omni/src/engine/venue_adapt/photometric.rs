@@ -170,14 +170,10 @@ impl VenueColorCalibrator {
     }
 
     pub_accessors! {
-        /// Per-channel linear gain applied in `[0.0, 1.0]` RGB space.
-        copy gain => gain : [f32; 3];
-        /// Per-channel additive bias applied in `[0.0, 1.0]` RGB space.
-        copy bias => bias : [f32; 3];
-        /// Source-venue photometric profile passed to [`Self::fit`].
-        copy source_profile => source : VenueColorProfile;
-        /// Measured target-venue photometric profile fitted from `target_frames`.
-        copy target_profile => target : VenueColorProfile;
+        copy gain => gain : [f32; 3] = "Per-channel linear gain applied in `[0.0, 1.0]` RGB space.";
+        copy bias => bias : [f32; 3] = "Per-channel additive bias applied in `[0.0, 1.0]` RGB space.";
+        copy source_profile => source : VenueColorProfile = "Source-venue photometric profile passed to [`Self::fit`].";
+        copy target_profile => target : VenueColorProfile = "Measured target-venue photometric profile fitted from `target_frames`.";
     }
 
     /// Apply the precomputed `3 × 256` `u8` LUT to a single RGB [`Image`].

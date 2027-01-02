@@ -12,12 +12,13 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
+use folo_core::{NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Forward, GroupNorm, MultiHeadAttention, RmsNorm, RoPE2d};
 use folo_world::AdaGnResBlock;
+use folo_world::model::{qk_rope2d_gpu_eligible, try_gpu_adagn_act_with_policy};
 
 use super::ops::match_dtype_into;
-use crate::error::Result;
+use crate::error::{Result, world_to_omni_err};
 
 static DEFAULT_FUSED_OMNI_OPS: OnceLock<bool> = OnceLock::new();
 
@@ -80,23 +81,6 @@ const fn should_defer_to_backend_split(
         && units > ADAGN_SINGLE_WG_MAX_UNITS_SMALL_NG
 }
 
-fn opt_param_dtype_ok(p: &Tensor, x_dt: DType, f16_ok: bool) -> bool {
-    match p.dtype() {
-        DType::F32 => true,
-        DType::F16 => x_dt == DType::F16 && f16_ok,
-        _ => false,
-    }
-}
-
-fn align_film_dtype(x_dt: DType, p: Option<&Tensor>) -> Result<Option<Tensor>> {
-    let Some(t) = p else { return Ok(None) };
-    if x_dt == DType::F32 && t.dtype() == DType::F16 {
-        Ok(Some(t.to_dtype(DType::F32)?))
-    } else {
-        Ok(Some(t.clone()))
-    }
-}
-
 /// Execute `GroupNorm + optional FiLM + optional GELU/SiLU`, dispatching PR #1215's single-dispatch
 /// [`folo_gpu::group_norm_film_act`] (`adagn_act`) on eligible GPU inference tensors and falling
 /// back cleanly to [`GroupNorm::forward_film_act`] / [`GroupNorm::forward`] on CPU, autograd,
@@ -138,85 +122,25 @@ fn try_fused_group_norm_film_act_with_subgroups(
     act: NormAct,
     subgroups_override: Option<bool>,
 ) -> Result<Option<Tensor>> {
-    let dev = x.device();
-    if dev.is_cpu() {
-        return Ok(None);
-    }
-    let inference_ok = !is_grad_enabled()
-        || (!x.requires_grad()
-            && norm.weight.as_ref().is_none_or(|t| !t.requires_grad())
-            && norm.bias.as_ref().is_none_or(|t| !t.requires_grad())
-            && film_scale.is_none_or(|t| !t.requires_grad())
-            && film_shift.is_none_or(|t| !t.requires_grad()));
-    if !inference_ok {
-        return Ok(None);
-    }
-    let Ok((batch, channels, height, width)) = x.dims4() else {
-        return Ok(None);
-    };
-    let num_groups = norm.num_groups();
-    if batch == 0
-        || channels == 0
-        || channels != norm.num_channels()
-        || num_groups == 0
-        || !channels.is_multiple_of(num_groups)
-        || height == 0
-        || width == 0
-    {
-        return Ok(None);
-    }
-    let Some(ctx) = folo_gpu::context_for(dev) else {
-        return Ok(None);
-    };
-    let caps = ctx.caps();
-    if caps.max_storage_buffers < 6 {
-        return Ok(None);
-    }
-    let x_dt = x.dtype();
-    let f16_ok = caps.shader_f16;
-    if !(x_dt == DType::F32 || (x_dt == DType::F16 && f16_ok)) {
-        return Ok(None);
-    }
-    // On subgroup-capable adapters with >= 8 (FiLM) / >= 6 (plain) storage buffers, huge
-    // low-occupancy groups (`B * G < 256` with very large per-group spatial work) can saturate
-    // more SMs via the backend's 2-pass spatial-split kernel, while small/medium groups and
-    // non-subgroup adapters (e.g. DX12 WARP / WebGPU) run single-dispatch zero-stats `adagn_act`,
-    // matching `folo_world::model::fused_ops::try_gpu_adagn_act` on `!caps.subgroups` adapters.
-    let has_film = film_scale.is_some() || film_shift.is_some();
-    let ng = batch.saturating_mul(num_groups);
-    let m = (channels / num_groups).saturating_mul(height).saturating_mul(width);
-    let units = if m.is_multiple_of(4) { m / 4 } else { m };
-    let subgroups = subgroups_override.unwrap_or(caps.subgroups);
-    if should_defer_to_backend_split(subgroups, caps.max_storage_buffers, has_film, ng, units) {
-        return Ok(None);
-    }
-
-    for p in [norm.weight.as_ref(), norm.bias.as_ref()].into_iter().flatten() {
-        if p.device() != dev || !opt_param_dtype_ok(p, x_dt, f16_ok) {
-            return Ok(None);
-        }
-    }
-    for f in [film_scale, film_shift].into_iter().flatten() {
-        let d = f.dims();
-        let dt_ok = opt_param_dtype_ok(f, x_dt, f16_ok) || (x_dt == DType::F32 && f.dtype() == DType::F16);
-        if f.device() != dev || !dt_ok || (d != [batch, channels] && d != [batch, channels, 1, 1]) {
-            return Ok(None);
-        }
-    }
-    let fs = align_film_dtype(x_dt, film_scale)?;
-    let fb = align_film_dtype(x_dt, film_shift)?;
-
-    let y = folo_gpu::group_norm_film_act(
+    try_gpu_adagn_act_with_policy(
+        norm,
         x,
-        num_groups,
-        norm.weight.as_ref(),
-        norm.bias.as_ref(),
-        fs.as_ref(),
-        fb.as_ref(),
-        norm.epsilon() as f32,
+        film_scale,
+        film_shift,
         act,
-    )?;
-    Ok(Some(y))
+        true,
+        false,
+        |caps, has_film, batch, num_groups, units| {
+            should_defer_to_backend_split(
+                subgroups_override.unwrap_or(caps.subgroups),
+                caps.max_storage_buffers,
+                has_film,
+                batch.saturating_mul(num_groups),
+                units,
+            )
+        },
+    )
+    .map_err(world_to_omni_err)
 }
 
 /// Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference
@@ -276,51 +200,6 @@ pub(crate) fn qk_rmsnorm_rope2d_infer(
         None => x.clone(),
     };
     Ok(rope2d.apply(&y, grid_h, grid_w)?)
-}
-
-/// Shared GPU/dtype/RoPE/RmsNorm-weight eligibility check for [`folo_gpu::qk_rmsnorm_rope2d`].
-fn qk_rope2d_gpu_eligible(
-    dev: folo_core::Device,
-    check_dts: &[DType],
-    norm_weights: &[Option<&Tensor>],
-    rope2d: &RoPE2d,
-    head_dim: usize,
-    grid_h: usize,
-    grid_w: usize,
-) -> bool {
-    if dev.is_cpu()
-        || grid_h == 0
-        || grid_w == 0
-        || head_dim < 4
-        || !head_dim.is_multiple_of(4)
-        || head_dim != rope2d.head_dim()
-        || grid_h > rope2d.max_h()
-        || grid_w > rope2d.max_w()
-    {
-        return false;
-    }
-    let Some(ctx) = folo_gpu::context_for(dev) else {
-        return false;
-    };
-    let caps = ctx.caps();
-    if caps.max_storage_buffers < 7 {
-        return false;
-    }
-    let f16_ok = caps.shader_f16;
-    let dt_ok = |dt: DType| dt == DType::F32 || (dt == DType::F16 && f16_ok);
-    if !check_dts.iter().all(|&dt| dt_ok(dt)) {
-        return false;
-    }
-    for w in norm_weights.iter().copied().flatten() {
-        if w.device() != dev || !dt_ok(w.dtype()) || w.dims() != [head_dim] {
-            return false;
-        }
-    }
-    let tab_dt = rope2d.cos_h.dtype();
-    dt_ok(tab_dt)
-        && [&rope2d.cos_h, &rope2d.sin_h, &rope2d.cos_w, &rope2d.sin_w]
-            .iter()
-            .all(|t| t.device() == dev && t.dtype() == tab_dt)
 }
 
 /// Pre-`qkv` eligibility check shared by `try_mha_2d_portable_fused` and

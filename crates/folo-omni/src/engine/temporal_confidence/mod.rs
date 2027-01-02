@@ -12,7 +12,6 @@
 use std::collections::VecDeque;
 
 use folo_vision::nms::Detection;
-use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, builder_setters, check_fields, ensure_omni};
 
@@ -25,128 +24,42 @@ pub const MAX_LOG_ODDS_CLAMP: f32 = 20.0;
 /// Probability clamping epsilon before computing `logit(p) = ln(p / (1 - p))`.
 const LOGIT_EPS: f64 = 1e-4;
 
-/// Configuration for [`TemporalConfidenceFilter`].
-///
-/// Disabled by default (`enabled: false`) so callers opting out incur zero mutation and preserve
-/// bit-identical outputs; use [`Self::recommended`] for tuned causal streaming defaults.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TemporalConfidenceConfig {
-    /// Enable causal temporal confidence accumulation (default `false`).
-    pub enabled: bool,
-    /// Prior log-odds carry factor on matched moving tracks in `[0.0, 1.0]` (default `0.30`).
-    pub prior_decay: f32,
-    /// Multiplicative weight on `logit(clamp(score, 1e-4, 1 - 1e-4))` (`> 0.0`, default `1.0`).
-    pub obs_weight: f32,
-    /// Additive log-odds continuity boost `gain * (1 - dist / gate)` on matched moving tracks
-    /// (`>= 0.0`, default `0.70`).
-    pub continuity_gain: f32,
-    /// Base kinematic association gate radius as a fraction of `max(W, H)` in `(0.0, 1.0]`
-    /// (default `0.06`).
-    pub base_radius_frac: f32,
-    /// Extra kinematic gate expansion per missed frame (`gap * gap_radius_frac * max(W, H)`) in
-    /// `[0.0, 1.0]` (default `0.035`).
-    pub gap_radius_frac: f32,
-    /// Minimum raw detection score in `[0.0, 1.0]` required to associate with an existing track
-    /// (default `0.05`). Prevents sub-threshold noise from hijacking active tracks.
-    pub min_assoc_conf: f32,
-    /// Score preference weight (`>= 0.0`, default `0.35`) subtracted from normalized distance
-    /// `dist / gate - weight * raw_score` during greedy association so higher-confidence detections
-    /// beat weak clutter inside the same kinematic gate.
-    pub assoc_cost_score_weight: f32,
-    /// Minimum raw detection score in `[0.0, 1.0]` required to spawn a new track (default `0.15`).
-    pub spawn_conf: f32,
-    /// Maximum consecutive missed frames a track coasts before retirement (default `4`).
-    pub max_coast_frames: u32,
-    /// Multiplicative log-odds decay applied to coasting tracks on missed frames in `[0.0, 1.0]`
-    /// (default `0.70`).
-    pub miss_decay: f32,
-    /// Additive log-odds penalty subtracted from coasting tracks on missed frames (`>= 0.0`,
-    /// default `0.50`).
-    pub miss_penalty: f32,
-    /// Velocity exponential moving average smoothing factor in `(0.0, 1.0]` (default `0.60`).
-    pub velocity_ema: f32,
-    /// Per-missed-frame multiplicative velocity damping factor in `[0.0, 1.0]` (default `0.85`).
-    pub velocity_damping: f32,
-    /// Minimum matched hits required to confirm a non-stationary track (`>= 1`, default `2`).
-    pub min_confirm_hits: u32,
-    /// Raw single-frame detection confidence in `[0.0, 1.0]` that immediately confirms a
-    /// non-stationary track (default `0.72`).
-    pub strong_confirm_score: f32,
-    /// Log-odds penalty subtracted when emitting the score of an unconfirmed or stationary
-    /// detection (`>= 0.0`, default `0.80`).
-    pub tentative_penalty: f32,
-    /// Stationary repeat radius as a fraction of `max(W, H)` in `[0.0, 0.5]` (default `0.006`,
-    /// ~23 px on 4K).
-    pub stationary_radius_frac: f32,
-    /// Rolling window of past frame snapshots checked for stationary repeats (`0..=1024`,
-    /// default `45`). Set `0` to disable stationary-distractor suppression.
-    pub stationary_window: usize,
-    /// Number of past-frame stationary repeats allowed without penalty (default `2`).
-    pub stationary_grace: usize,
-    /// Log-odds penalty applied per repeat beyond `stationary_grace` (`>= 0.0`, default `1.20`).
-    pub stationary_penalty_per_repeat: f32,
-    /// Upper bound on total stationary repeat log-odds penalty (`>= 0.0`, default `6.0`).
-    pub stationary_penalty_cap: f32,
-    /// Minimum raw detection score in `[0.0, 1.0]` required to record a point into stationary
-    /// history (default `0.10`).
-    pub stationary_record_conf: f32,
-    /// Require frame-to-frame displacement `> stationary_radius` on stationary-eligible small
-    /// objects before applying prior carry, continuity boost, or hit confirmation (default `true`).
-    /// Prevents zero-displacement stationary distractors from receiving peak continuity boosts
-    /// during `repeats <= stationary_grace`.
-    pub require_motion_for_boost: bool,
-    /// Optional area-fraction gate in `(0.0, 1.0]` (default `Some(0.0005)`): only detections whose
-    /// `box_area / (W * H) <= stationary_max_area_frac` accumulate or receive stationary penalties,
-    /// exempting normal/large stationary objects (e.g. standing players or parked vehicles) without
-    /// hardcoding class names.
-    pub stationary_max_area_frac: Option<f32>,
-    /// Optional filter-wide area-fraction gate in `(0.0, 1.0]` (default `None`). When `Some(f)`,
-    /// detections with `box_area / (W * H) > f` pass through completely untouched (no score update,
-    /// tracking, or stationary penalty).
-    pub max_area_frac: Option<f32>,
-    /// Optional allow-list of class indices scored by the filter (`None` = all classes).
-    /// Detections of non-target classes pass through untouched.
-    pub target_classes: Option<Vec<u32>>,
-    /// Symmetric clamp magnitude on internal track log-odds in `(0.0, 20.0]` (default `6.0`).
-    pub log_odds_clamp: f32,
-    /// Maximum number of concurrent active + coasting tracks (`>= 1`, default `64`).
-    pub max_tracks: usize,
-}
-
-impl Default for TemporalConfidenceConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            prior_decay: 0.30,
-            obs_weight: 1.0,
-            continuity_gain: 0.70,
-            base_radius_frac: 0.06,
-            gap_radius_frac: 0.035,
-            min_assoc_conf: 0.05,
-            assoc_cost_score_weight: 0.35,
-            spawn_conf: 0.15,
-            max_coast_frames: 4,
-            miss_decay: 0.70,
-            miss_penalty: 0.50,
-            velocity_ema: 0.60,
-            velocity_damping: 0.85,
-            min_confirm_hits: 2,
-            strong_confirm_score: 0.72,
-            tentative_penalty: 0.80,
-            stationary_radius_frac: 0.006,
-            stationary_window: 45,
-            stationary_grace: 2,
-            stationary_penalty_per_repeat: 1.20,
-            stationary_penalty_cap: 6.0,
-            stationary_record_conf: 0.10,
-            require_motion_for_boost: true,
-            stationary_max_area_frac: Some(0.0005),
-            max_area_frac: None,
-            target_classes: None,
-            log_odds_clamp: 6.0,
-            max_tracks: 64,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`TemporalConfidenceFilter`].
+    ///
+    /// Disabled by default (`enabled: false`) so callers opting out incur zero mutation and preserve
+    /// bit-identical outputs; use [`Self::recommended`] for tuned causal streaming defaults.
+    #[serde(default)]
+    @default TemporalConfidenceConfig {
+        pub enabled: bool = false => "Enable causal temporal confidence accumulation (default `false`).",
+        pub prior_decay: f32 = 0.30 => "Prior log-odds carry factor on matched moving tracks in `[0.0, 1.0]` (default `0.30`).",
+        pub obs_weight: f32 = 1.0 => "Multiplicative weight on `logit(clamp(score, 1e-4, 1 - 1e-4))` (`> 0.0`, default `1.0`).",
+        pub continuity_gain: f32 = 0.70 => "Additive log-odds continuity boost `gain * (1 - dist / gate)` on matched moving tracks (`>= 0.0`, default `0.70`).",
+        pub base_radius_frac: f32 = 0.06 => "Base kinematic association gate radius as a fraction of `max(W, H)` in `(0.0, 1.0]` (default `0.06`).",
+        pub gap_radius_frac: f32 = 0.035 => "Extra kinematic gate expansion per missed frame (`gap * gap_radius_frac * max(W, H)`) in `[0.0, 1.0]` (default `0.035`).",
+        pub min_assoc_conf: f32 = 0.05 => "Minimum raw detection score in `[0.0, 1.0]` required to associate with an existing track (default `0.05`). Prevents sub-threshold noise from hijacking active tracks.",
+        pub assoc_cost_score_weight: f32 = 0.35 => "Score preference weight (`>= 0.0`, default `0.35`) subtracted from normalized distance `dist / gate - weight * raw_score` during greedy association so higher-confidence detections beat weak clutter inside the same kinematic gate.",
+        pub spawn_conf: f32 = 0.15 => "Minimum raw detection score in `[0.0, 1.0]` required to spawn a new track (default `0.15`).",
+        pub max_coast_frames: u32 = 4 => "Maximum consecutive missed frames a track coasts before retirement (default `4`).",
+        pub miss_decay: f32 = 0.70 => "Multiplicative log-odds decay applied to coasting tracks on missed frames in `[0.0, 1.0]` (default `0.70`).",
+        pub miss_penalty: f32 = 0.50 => "Additive log-odds penalty subtracted from coasting tracks on missed frames (`>= 0.0`, default `0.50`).",
+        pub velocity_ema: f32 = 0.60 => "Velocity exponential moving average smoothing factor in `(0.0, 1.0]` (default `0.60`).",
+        pub velocity_damping: f32 = 0.85 => "Per-missed-frame multiplicative velocity damping factor in `[0.0, 1.0]` (default `0.85`).",
+        pub min_confirm_hits: u32 = 2 => "Minimum matched hits required to confirm a non-stationary track (`>= 1`, default `2`).",
+        pub strong_confirm_score: f32 = 0.72 => "Raw single-frame detection confidence in `[0.0, 1.0]` that immediately confirms a non-stationary track (default `0.72`).",
+        pub tentative_penalty: f32 = 0.80 => "Log-odds penalty subtracted when emitting the score of an unconfirmed or stationary detection (`>= 0.0`, default `0.80`).",
+        pub stationary_radius_frac: f32 = 0.006 => "Stationary repeat radius as a fraction of `max(W, H)` in `[0.0, 0.5]` (default `0.006`, ~23 px on 4K).",
+        pub stationary_window: usize = 45 => "Rolling window of past frame snapshots checked for stationary repeats (`0..=1024`, default `45`). Set `0` to disable stationary-distractor suppression.",
+        pub stationary_grace: usize = 2 => "Number of past-frame stationary repeats allowed without penalty (default `2`).",
+        pub stationary_penalty_per_repeat: f32 = 1.20 => "Log-odds penalty applied per repeat beyond `stationary_grace` (`>= 0.0`, default `1.20`).",
+        pub stationary_penalty_cap: f32 = 6.0 => "Upper bound on total stationary repeat log-odds penalty (`>= 0.0`, default `6.0`).",
+        pub stationary_record_conf: f32 = 0.10 => "Minimum raw detection score in `[0.0, 1.0]` required to record a point into stationary history (default `0.10`).",
+        pub require_motion_for_boost: bool = true => "Require frame-to-frame displacement `> stationary_radius` on stationary-eligible small objects before applying prior carry, continuity boost, or hit confirmation (default `true`). Prevents zero-displacement stationary distractors from receiving peak continuity boosts during `repeats <= stationary_grace`.",
+        pub stationary_max_area_frac: Option<f32> = Some(0.0005) => "Optional area-fraction gate in `(0.0, 1.0]` (default `Some(0.0005)`): only detections whose `box_area / (W * H) <= stationary_max_area_frac` accumulate or receive stationary penalties, exempting normal/large stationary objects (e.g. standing players or parked vehicles) without hardcoding class names.",
+        pub max_area_frac: Option<f32> = None => "Optional filter-wide area-fraction gate in `(0.0, 1.0]` (default `None`). When `Some(f)`, detections with `box_area / (W * H) > f` pass through completely untouched (no score update, tracking, or stationary penalty).",
+        pub target_classes: Option<Vec<u32>> = None => "Optional allow-list of class indices scored by the filter (`None` = all classes). Detections of non-target classes pass through untouched.",
+        pub log_odds_clamp: f32 = 6.0 => "Symmetric clamp magnitude on internal track log-odds in `(0.0, 20.0]` (default `6.0`).",
+        pub max_tracks: usize = 64 => "Maximum number of concurrent active + coasting tracks (`>= 1`, default `64`).",
     }
 }
 
@@ -157,64 +70,35 @@ impl TemporalConfidenceConfig {
     }
 
     builder_setters! {
-        /// Enable or disable causal temporal confidence accumulation.
-        with_enabled(enabled: bool);
-        /// Set the prior log-odds carry factor in `[0.0, 1.0]`.
-        with_prior_decay(prior_decay: f32);
-        /// Set the multiplicative weight on observation log-odds (`> 0.0`).
-        with_obs_weight(obs_weight: f32);
-        /// Set the additive continuity boost (`>= 0.0`) on matched non-stationary tracks.
-        with_continuity_gain(continuity_gain: f32);
-        /// Set the base kinematic gate fraction in `(0.0, 1.0]`.
-        with_base_radius_frac(base_radius_frac: f32);
-        /// Set the per-missed-frame kinematic gate expansion fraction in `[0.0, 1.0]`.
-        with_gap_radius_frac(gap_radius_frac: f32);
-        /// Set the minimum raw score in `[0.0, 1.0]` required to associate with an existing track.
-        with_min_assoc_conf(min_assoc_conf: f32);
-        /// Set the score preference weight (`>= 0.0`) subtracted from normalized distance in association.
-        with_assoc_cost_score_weight(assoc_cost_score_weight: f32);
-        /// Set the minimum raw score in `[0.0, 1.0]` required to spawn a new track.
-        with_spawn_conf(spawn_conf: f32);
-        /// Set the maximum consecutive missed frames a track coasts before retirement.
-        with_max_coast_frames(max_coast_frames: u32);
-        /// Set the coasting multiplicative log-odds decay in `[0.0, 1.0]`.
-        with_miss_decay(miss_decay: f32);
-        /// Set the coasting additive log-odds penalty (`>= 0.0`).
-        with_miss_penalty(miss_penalty: f32);
-        /// Set the velocity EMA smoothing factor in `(0.0, 1.0]`.
-        with_velocity_ema(velocity_ema: f32);
-        /// Set the per-missed-frame velocity damping factor in `[0.0, 1.0]`.
-        with_velocity_damping(velocity_damping: f32);
-        /// Set the minimum hit count (`>= 1`) required to confirm a non-stationary track.
-        with_min_confirm_hits(min_confirm_hits: u32);
-        /// Set the single-frame raw score threshold in `[0.0, 1.0]` for immediate confirmation.
-        with_strong_confirm_score(strong_confirm_score: f32);
-        /// Set the log-odds penalty (`>= 0.0`) subtracted on tentative/unconfirmed emissions.
-        with_tentative_penalty(tentative_penalty: f32);
-        /// Set the stationary repeat radius fraction of `max(W, H)` in `[0.0, 0.5]`.
-        with_stationary_radius_frac(stationary_radius_frac: f32);
-        /// Set the rolling stationary history length (`0..=1024`).
-        with_stationary_window(stationary_window: usize);
-        /// Set the stationary repeat grace count before penalties begin.
-        with_stationary_grace(stationary_grace: usize);
-        /// Set the stationary log-odds penalty per excess repeat (`>= 0.0`).
-        with_stationary_penalty_per_repeat(stationary_penalty_per_repeat: f32);
-        /// Set the maximum total stationary log-odds penalty (`>= 0.0`).
-        with_stationary_penalty_cap(stationary_penalty_cap: f32);
-        /// Set the minimum raw score in `[0.0, 1.0]` to record stationary history.
-        with_stationary_record_conf(stationary_record_conf: f32);
-        /// Require frame-to-frame motion (`d_pos > stationary_radius`) before boosting small objects.
-        with_require_motion_for_boost(require_motion_for_boost: bool);
-        /// Set the optional box area-fraction ceiling in `(0.0, 1.0]` for stationary suppression.
-        with_stationary_max_area_frac(stationary_max_area_frac: Option<f32>);
-        /// Set the optional filter-wide box area-fraction ceiling in `(0.0, 1.0]`.
-        with_max_area_frac(max_area_frac: Option<f32>);
-        /// Set the optional class-ID filter (`None` = score all classes).
-        with_target_classes(target_classes: Option<Vec<u32>>);
-        /// Set the symmetric internal log-odds clamp in `(0.0, 20.0]`.
-        with_log_odds_clamp(log_odds_clamp: f32);
-        /// Set the maximum number of concurrent tracks (`>= 1`).
-        with_max_tracks(max_tracks: usize);
+        with_enabled(enabled: bool) => "Enable or disable causal temporal confidence accumulation.";
+        with_prior_decay(prior_decay: f32) => "Set the prior log-odds carry factor in `[0.0, 1.0]`.";
+        with_obs_weight(obs_weight: f32) => "Set the multiplicative weight on observation log-odds (`> 0.0`).";
+        with_continuity_gain(continuity_gain: f32) => "Set the additive continuity boost (`>= 0.0`) on matched non-stationary tracks.";
+        with_base_radius_frac(base_radius_frac: f32) => "Set the base kinematic gate fraction in `(0.0, 1.0]`.";
+        with_gap_radius_frac(gap_radius_frac: f32) => "Set the per-missed-frame kinematic gate expansion fraction in `[0.0, 1.0]`.";
+        with_min_assoc_conf(min_assoc_conf: f32) => "Set the minimum raw score in `[0.0, 1.0]` required to associate with an existing track.";
+        with_assoc_cost_score_weight(assoc_cost_score_weight: f32) => "Set the score preference weight (`>= 0.0`) subtracted from normalized distance in association.";
+        with_spawn_conf(spawn_conf: f32) => "Set the minimum raw score in `[0.0, 1.0]` required to spawn a new track.";
+        with_max_coast_frames(max_coast_frames: u32) => "Set the maximum consecutive missed frames a track coasts before retirement.";
+        with_miss_decay(miss_decay: f32) => "Set the coasting multiplicative log-odds decay in `[0.0, 1.0]`.";
+        with_miss_penalty(miss_penalty: f32) => "Set the coasting additive log-odds penalty (`>= 0.0`).";
+        with_velocity_ema(velocity_ema: f32) => "Set the velocity EMA smoothing factor in `(0.0, 1.0]`.";
+        with_velocity_damping(velocity_damping: f32) => "Set the per-missed-frame velocity damping factor in `[0.0, 1.0]`.";
+        with_min_confirm_hits(min_confirm_hits: u32) => "Set the minimum hit count (`>= 1`) required to confirm a non-stationary track.";
+        with_strong_confirm_score(strong_confirm_score: f32) => "Set the single-frame raw score threshold in `[0.0, 1.0]` for immediate confirmation.";
+        with_tentative_penalty(tentative_penalty: f32) => "Set the log-odds penalty (`>= 0.0`) subtracted on tentative/unconfirmed emissions.";
+        with_stationary_radius_frac(stationary_radius_frac: f32) => "Set the stationary repeat radius fraction of `max(W, H)` in `[0.0, 0.5]`.";
+        with_stationary_window(stationary_window: usize) => "Set the rolling stationary history length (`0..=1024`).";
+        with_stationary_grace(stationary_grace: usize) => "Set the stationary repeat grace count before penalties begin.";
+        with_stationary_penalty_per_repeat(stationary_penalty_per_repeat: f32) => "Set the stationary log-odds penalty per excess repeat (`>= 0.0`).";
+        with_stationary_penalty_cap(stationary_penalty_cap: f32) => "Set the maximum total stationary log-odds penalty (`>= 0.0`).";
+        with_stationary_record_conf(stationary_record_conf: f32) => "Set the minimum raw score in `[0.0, 1.0]` to record stationary history.";
+        with_require_motion_for_boost(require_motion_for_boost: bool) => "Require frame-to-frame motion (`d_pos > stationary_radius`) before boosting small objects.";
+        with_stationary_max_area_frac(stationary_max_area_frac: Option<f32>) => "Set the optional box area-fraction ceiling in `(0.0, 1.0]` for stationary suppression.";
+        with_max_area_frac(max_area_frac: Option<f32>) => "Set the optional filter-wide box area-fraction ceiling in `(0.0, 1.0]`.";
+        with_target_classes(target_classes: Option<Vec<u32>>) => "Set the optional class-ID filter (`None` = score all classes).";
+        with_log_odds_clamp(log_odds_clamp: f32) => "Set the symmetric internal log-odds clamp in `(0.0, 20.0]`.";
+        with_max_tracks(max_tracks: usize) => "Set the maximum number of concurrent tracks (`>= 1`).";
     }
 
     /// Validate all configuration invariants (even when `enabled == false`).
@@ -253,44 +137,30 @@ impl TemporalConfidenceConfig {
     }
 }
 
-/// Per-frame telemetry returned by [`TemporalConfidenceFilter::update`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfidenceFilterStats {
-    /// Total frames processed since creation or the last reset / resolution change.
-    pub frames_seen: u64,
-    /// Total detections supplied on the current frame.
-    pub detections_in: usize,
-    /// Number of eligible detections whose scores were updated by the filter.
-    pub detections_scored: usize,
-    /// Number of tracks matched to an eligible detection on the current frame.
-    pub matched_tracks: usize,
-    /// Number of confirmed tracks alive at the end of the current frame.
-    pub confirmed_tracks: usize,
-    /// Number of eligible detections that incurred a positive stationary-repeat penalty.
-    pub stationary_penalized: usize,
-    /// Total active + coasting tracks alive at the end of the current frame.
-    pub active_tracks: usize,
-}
-
-/// Strictly causal 1-step-ahead center prediction for an active confirmed moving track.
-///
-/// Exposed by [`TemporalConfidenceFilter::active_predictions`] and
-/// [`super::TemporalDetectEngine::temporal_confidence_predictions`] so downstream consumers
-/// (such as adaptive motion-crop proposers) can place next-frame crops causally from state `<= t`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PredictedTrackHint {
-    /// Monotonic deterministic track identifier (`1, 2, ...`, reset on [`TemporalConfidenceFilter::reset`]).
-    pub track_id: u64,
-    /// Object class index matching [`Detection::class`].
-    pub class_id: u32,
-    /// Causal 1-step-ahead predicted center `[cx, cy]` in frame pixel coordinates.
-    pub predicted_center_px: [f32; 2],
-    /// Current filtered track confidence `sigmoid(log_odds)` in `[0.0, 1.0]`.
-    pub confidence: f32,
-    /// Whether this track has satisfied confirmation hysteresis.
-    pub confirmed: bool,
-    /// Consecutive missed frames (`0` when matched on the latest frame).
-    pub missed_frames: u32,
+folo_data::data_structs! {
+    /// Per-frame telemetry returned by [`TemporalConfidenceFilter::update`].
+    [Copy, Default, Eq] ConfidenceFilterStats {
+        pub frames_seen: u64 => "Total frames processed since creation or the last reset / resolution change.",
+        pub detections_in: usize => "Total detections supplied on the current frame.",
+        pub detections_scored: usize => "Number of eligible detections whose scores were updated by the filter.",
+        pub matched_tracks: usize => "Number of tracks matched to an eligible detection on the current frame.",
+        pub confirmed_tracks: usize => "Number of confirmed tracks alive at the end of the current frame.",
+        pub stationary_penalized: usize => "Number of eligible detections that incurred a positive stationary-repeat penalty.",
+        pub active_tracks: usize => "Total active + coasting tracks alive at the end of the current frame.",
+    }
+    /// Strictly causal 1-step-ahead center prediction for an active confirmed moving track.
+    ///
+    /// Exposed by [`TemporalConfidenceFilter::active_predictions`] and
+    /// [`super::TemporalDetectEngine::temporal_confidence_predictions`] so downstream consumers
+    /// (such as adaptive motion-crop proposers) can place next-frame crops causally from state `<= t`.
+    [Copy] PredictedTrackHint {
+        pub track_id: u64 => "Monotonic deterministic track identifier (`1, 2, ...`, reset on [`TemporalConfidenceFilter::reset`]).",
+        pub class_id: u32 => "Object class index matching [`Detection::class`].",
+        pub predicted_center_px: [f32; 2] => "Causal 1-step-ahead predicted center `[cx, cy]` in frame pixel coordinates.",
+        pub confidence: f32 => "Current filtered track confidence `sigmoid(log_odds)` in `[0.0, 1.0]`.",
+        pub confirmed: bool => "Whether this track has satisfied confirmation hysteresis.",
+        pub missed_frames: u32 => "Consecutive missed frames (`0` when matched on the latest frame).",
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -1,8 +1,6 @@
 //! Scale presets ([`DiTScale`]) and validated configuration ([`DiTWorldConfig`]) for
 //! [`super::DiTWorldModel`].
 
-use serde::{Deserialize, Serialize};
-
 use crate::config::{MemoryKind, WorldActionConfig, WorldModelConfig, WorldScale, is_false, is_zero_usize};
 use crate::error::{Result, WorldError, check_divisible_hw, check_half_open_f32, check_range_usize};
 
@@ -81,23 +79,14 @@ pub(crate) fn validate_attention_score_budget(batch: usize, num_heads: usize, n_
     }
 }
 
-/// Named capacity presets for [`super::DiTWorldModel`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DiTScale {
-    /// Compact deterministic scale for unit tests and fast CPU CI convergence checks
-    /// (`dim = 128, depth = 2, heads = 4, patch = 2`).
-    #[serde(rename = "folo-dit-tiny")]
-    TinyTest,
-    /// Nano interactive DiT world model (`dim = 256, depth = 6, heads = 4, patch = 2`).
-    #[default]
-    #[serde(rename = "folo-dit-n")]
-    Nano,
-    /// Small DiT world model (`dim = 384, depth = 8, heads = 6, patch = 2`).
-    #[serde(rename = "folo-dit-s")]
-    Small,
-    /// Medium DiT world model (`dim = 512, depth = 12, heads = 8, patch = 2`).
-    #[serde(rename = "folo-dit-m")]
-    Medium,
+folo_data::data_enums! {
+    /// Named capacity presets for [`super::DiTWorldModel`].
+    [Default, Hash] DiTScale {
+        #[serde(rename = "folo-dit-tiny")] TinyTest => "Compact deterministic scale for unit tests and fast CPU CI convergence checks (`dim = 128, depth = 2, heads = 4, patch = 2`).",
+        #[default] #[serde(rename = "folo-dit-n")] Nano => "Nano interactive DiT world model (`dim = 256, depth = 6, heads = 4, patch = 2`).",
+        #[serde(rename = "folo-dit-s")] Small => "Small DiT world model (`dim = 384, depth = 8, heads = 6, patch = 2`).",
+        #[serde(rename = "folo-dit-m")] Medium => "Medium DiT world model (`dim = 512, depth = 12, heads = 8, patch = 2`).",
+    }
 }
 
 impl DiTScale {
@@ -156,44 +145,26 @@ impl DiTScale {
 
 impl_display_from_str!(DiTScale);
 
-/// Complete serialisable configuration of [`super::DiTWorldModel`].
-///
-/// Wraps [`WorldModelConfig`] (`base`) so [`crate::WorldModel::config`] exposes all shared
-/// world-model contract fields (`context_len`, `image_size`, `action`, `predict_reward_done`,
-/// `max_context_noise`, `max_grid_hw`, `grad_checkpoint`, `latent_channels`, `latent_space`,
-/// `memory_channels`) alongside the DiT-specific transformer hyperparameters.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DiTWorldConfig {
-    /// Shared world-model contract configuration returned by [`crate::WorldModel::config`].
-    pub base: WorldModelConfig,
-    /// Named DiT preset used to initialize dimensions.
-    pub scale: DiTScale,
-    /// Spatial patch size `p >= 1` (must divide operating spatial height `H` and width `W`).
-    pub patch_size: usize,
-    /// Transformer token embedding width `D` (`> 0`, divisible by `num_heads`, with `D / num_heads`
-    /// divisible by 4 for 2-D RoPE).
-    pub embed_dim: usize,
-    /// Number of stacked [`super::DiTBlock`] layers (`>= 1`).
-    pub depth: usize,
-    /// Number of attention heads per block (`>= 1`).
-    pub num_heads: usize,
-    /// SwiGLU hidden expansion ratio relative to `embed_dim` (default [`DEFAULT_DIT_MLP_RATIO`] =
-    /// `8 / 3`, rounded to a multiple of 8).
-    pub mlp_ratio: f32,
-    /// Opt-in Differential Multi-Head Attention ([`folo_nn::DiffMultiHeadAttention`]) replacing
-    /// standard self-attention (default `false`; omitted on serialisation when `false`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub diff_attn: bool,
-    /// Opt-in Manifold-Constrained Hyper-Connections ([`folo_nn::ManifoldHyperConnect`]) stream
-    /// count (`0` disables mHC; valid values: `0` or `2..=8`; omitted on serialisation when `0`).
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub mhc_streams: usize,
-    /// Opt-in weight-shared recurrent loop depth over the DiT transformer stack modulated by
-    /// [`folo_nn::LoopedStepModulator`] (`1` disables looping with zero extra parameters; valid
-    /// values: `1..=8`; omitted on serialisation when `1`).
-    #[serde(default = "default_loop_steps", skip_serializing_if = "is_one_usize")]
-    pub loop_steps: usize,
+folo_data::data_structs! {
+    /// Complete serialisable configuration of [`super::DiTWorldModel`].
+    ///
+    /// Wraps [`WorldModelConfig`] (`base`) so [`crate::WorldModel::config`] exposes all shared
+    /// world-model contract fields (`context_len`, `image_size`, `action`, `predict_reward_done`,
+    /// `max_context_noise`, `max_grid_hw`, `grad_checkpoint`, `latent_channels`, `latent_space`,
+    /// `memory_channels`) alongside the DiT-specific transformer hyperparameters.
+    #[serde(default)]
+    DiTWorldConfig {
+        pub base: WorldModelConfig => "Shared world-model contract configuration returned by [`crate::WorldModel::config`].",
+        pub scale: DiTScale => "Named DiT preset used to initialize dimensions.",
+        pub patch_size: usize => "Spatial patch size `p >= 1` (must divide operating spatial height `H` and width `W`).",
+        pub embed_dim: usize => "Transformer token embedding width `D` (`> 0`, divisible by `num_heads`, with `D / num_heads` divisible by 4 for 2-D RoPE).",
+        pub depth: usize => "Number of stacked [`super::DiTBlock`] layers (`>= 1`).",
+        pub num_heads: usize => "Number of attention heads per block (`>= 1`).",
+        pub mlp_ratio: f32 => "SwiGLU hidden expansion ratio relative to `embed_dim` (default [`DEFAULT_DIT_MLP_RATIO`] = `8 / 3`, rounded to a multiple of 8).",
+        #[serde(default, skip_serializing_if = "is_false")] pub diff_attn: bool => "Opt-in Differential Multi-Head Attention ([`folo_nn::DiffMultiHeadAttention`]) replacing standard self-attention (default `false`; omitted on serialisation when `false`).",
+        #[serde(default, skip_serializing_if = "is_zero_usize")] pub mhc_streams: usize => "Opt-in Manifold-Constrained Hyper-Connections ([`folo_nn::ManifoldHyperConnect`]) stream count (`0` disables mHC; valid values: `0` or `2..=8`; omitted on serialisation when `0`).",
+        #[serde(default = "default_loop_steps", skip_serializing_if = "is_one_usize")] pub loop_steps: usize => "Opt-in weight-shared recurrent loop depth over the DiT transformer stack modulated by [`folo_nn::LoopedStepModulator`] (`1` disables looping with zero extra parameters; valid values: `1..=8`; omitted on serialisation when `1`).",
+    }
 }
 
 impl Default for DiTWorldConfig {
@@ -451,29 +422,15 @@ impl DiTWorldConfig {
 }
 
 impl_with_setters!(DiTWorldConfig {
-    /// Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.
-    with_latent_space(on: bool) => base.latent_space,
-    /// Enable or disable the auxiliary token-pooled symlog reward & done head.
-    with_reward_done(on: bool) => base.predict_reward_done,
-    /// Enable or disable activation checkpointing across [`super::DiTBlock`] layers during training.
-    with_grad_checkpoint(on: bool) => base.grad_checkpoint,
-    /// Set the recurrent spatial memory channel count on the patch grid (`0` disables memory).
-    with_memory_channels(channels: usize) => base.memory_channels,
-    /// Select the recurrent memory architecture ([`MemoryKind::ConvGru`] or [`MemoryKind::DeltaNet`]).
-    with_memory_kind(kind: MemoryKind) => base.memory_kind,
-    /// Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.
-    with_max_context_noise(tau_max: f32) => base.max_context_noise,
-    /// Set the precomputed 2-D RoPE maximum patch-grid side (must also satisfy
-    /// [`WorldModelConfig`]'s `>= max(W, H) / 8` invariant).
-    with_max_grid_hw(max_grid_hw: usize) => base.max_grid_hw,
-    /// Set the SwiGLU FFN expansion ratio relative to `embed_dim`.
-    with_mlp_ratio(mlp_ratio: f32) => mlp_ratio,
-    /// Enable or disable Differential Multi-Head Attention ([`folo_nn::DiffMultiHeadAttention`]).
-    with_diff_attn(on: bool) => diff_attn,
-    /// Set the number of Birkhoff-constrained [`folo_nn::ManifoldHyperConnect`] residual streams
-    /// (`0` disables mHC; valid values: `0` or `2..=8`).
-    with_mhc_streams(streams: usize) => mhc_streams,
-    /// Set the weight-shared recurrent loop depth over the DiT transformer stack (`1..=8`,
-    /// `1` disables looping and adds zero extra parameters).
-    with_loop_steps(steps: usize) => loop_steps,
+    with_latent_space(on: bool) => base.latent_space: "Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.",
+    with_reward_done(on: bool) => base.predict_reward_done: "Enable or disable the auxiliary token-pooled symlog reward & done head.",
+    with_grad_checkpoint(on: bool) => base.grad_checkpoint: "Enable or disable activation checkpointing across [`super::DiTBlock`] layers during training.",
+    with_memory_channels(channels: usize) => base.memory_channels: "Set the recurrent spatial memory channel count on the patch grid (`0` disables memory).",
+    with_memory_kind(kind: MemoryKind) => base.memory_kind: "Select the recurrent memory architecture ([`MemoryKind::ConvGru`] or [`MemoryKind::DeltaNet`]).",
+    with_max_context_noise(tau_max: f32) => base.max_context_noise: "Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.",
+    with_max_grid_hw(max_grid_hw: usize) => base.max_grid_hw: "Set the precomputed 2-D RoPE maximum patch-grid side (must also satisfy [`WorldModelConfig`]'s `>= max(W, H) / 8` invariant).",
+    with_mlp_ratio(mlp_ratio: f32) => mlp_ratio: "Set the SwiGLU FFN expansion ratio relative to `embed_dim`.",
+    with_diff_attn(on: bool) => diff_attn: "Enable or disable Differential Multi-Head Attention ([`folo_nn::DiffMultiHeadAttention`]).",
+    with_mhc_streams(streams: usize) => mhc_streams: "Set the number of Birkhoff-constrained [`folo_nn::ManifoldHyperConnect`] residual streams (`0` disables mHC; valid values: `0` or `2..=8`).",
+    with_loop_steps(steps: usize) => loop_steps: "Set the weight-shared recurrent loop depth over the DiT transformer stack (`1..=8`, `1` disables looping and adds zero extra parameters).",
 });

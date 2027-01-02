@@ -22,44 +22,28 @@ use crate::error::Result;
 use crate::model::{WorldModel, symexp_f32};
 use crate::sampler::SampleConfig;
 
-/// Snapshot of a [`RolloutEngine`]'s device-resident context buffer, action history ring, optional
-/// recurrent spatial memory state, step count, and Philox RNG stream.
-///
-/// Cloning a [`RolloutState`] is O(1) (shared immutable tensor storage + counters), making counterfactual
-/// action branching instantaneous and deterministic.
-#[derive(Debug, Clone)]
-pub struct RolloutState {
-    /// Device-resident context tensor `[1, C_z * L, H_z, W_z]` (`[-1.0, 1.0]` RGB for
-    /// [`crate::PixelIdentityCodec`], or scaled codec latent space for [`crate::LatentFlowWorldModel`]).
-    pub context: Tensor,
-    /// Device-resident rolling action history (`[1, L]` `U32` for discrete, `[1, L, dim + 1]` for continuous),
-    /// right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately preceding the next step.
-    pub action_history: Tensor,
-    /// Optional device-resident recurrent spatial memory state `[1, C_mem, H_b, W_b]` (`None` for
-    /// stateless Markov models where [`WorldModel::memory_shape`] returns `None`).
-    pub memory: Option<Tensor>,
-    /// Number of transitions stepped since the last reset.
-    pub step: u64,
-    /// Base Philox seed for sampling noise.
-    pub seed: u64,
-    /// Monotonic counter deriving each step's Philox noise stream.
-    pub rng_counter: u64,
-}
-
-/// Output of one autoregressive [`RolloutEngine::step`].
-#[derive(Debug, Clone)]
-pub struct RolloutStep {
-    /// Device-resident predicted frame `[1, 3, H, W]` in `[-1.0, 1.0]`.
-    pub frame: Tensor,
-    /// Pre-clamp sampled latent `[1, C_z, H_z, W_z]` directly from the ODE integrator so evaluators
-    /// can detect `NaN`/`±inf` before clamping or RGB conversion hides divergence.
-    pub raw_latent: Tensor,
-    /// Optional device-resident symlog reward `[1, 1]`.
-    pub reward_tensor: Option<Tensor>,
-    /// Optional device-resident 2-class done logits `[1, 2]` (`[running, done]`).
-    pub done_logits: Option<Tensor>,
-    /// 1-based step index after applying the action.
-    pub step: u64,
+folo_data::data_structs! {
+    /// Snapshot of a [`RolloutEngine`]'s device-resident context buffer, action history ring, optional
+    /// recurrent spatial memory state, step count, and Philox RNG stream.
+    ///
+    /// Cloning a [`RolloutState`] is O(1) (shared immutable tensor storage + counters), making counterfactual
+    /// action branching instantaneous and deterministic.
+    @plain Debug, Clone RolloutState {
+        pub context: Tensor => "Device-resident context tensor `[1, C_z * L, H_z, W_z]` (`[-1.0, 1.0]` RGB for [`crate::PixelIdentityCodec`], or scaled codec latent space for [`crate::LatentFlowWorldModel`]).",
+        pub action_history: Tensor => "Device-resident rolling action history (`[1, L]` `U32` for discrete, `[1, L, dim + 1]` for continuous), right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately preceding the next step.",
+        pub memory: Option<Tensor> => "Optional device-resident recurrent spatial memory state `[1, C_mem, H_b, W_b]` (`None` for stateless Markov models where [`WorldModel::memory_shape`] returns `None`).",
+        pub step: u64 => "Number of transitions stepped since the last reset.",
+        pub seed: u64 => "Base Philox seed for sampling noise.",
+        pub rng_counter: u64 => "Monotonic counter deriving each step's Philox noise stream.",
+    }
+    /// Output of one autoregressive [`RolloutEngine::step`].
+    @plain Debug, Clone RolloutStep {
+        pub frame: Tensor => "Device-resident predicted frame `[1, 3, H, W]` in `[-1.0, 1.0]`.",
+        pub raw_latent: Tensor => "Pre-clamp sampled latent `[1, C_z, H_z, W_z]` directly from the ODE integrator so evaluators can detect `NaN`/`±inf` before clamping or RGB conversion hides divergence.",
+        pub reward_tensor: Option<Tensor> => "Optional device-resident symlog reward `[1, 1]`.",
+        pub done_logits: Option<Tensor> => "Optional device-resident 2-class done logits `[1, 2]` (`[running, done]`).",
+        pub step: u64 => "1-based step index after applying the action.",
+    }
 }
 
 /// Decode raw `[running, done]` logits into `(P(terminated), P(running))` in `f64` with full
@@ -215,14 +199,12 @@ impl<W: WorldModel> RolloutEngine<W> {
         })
     }
 
-    /// Borrow the underlying world model.
-    pub fn model(&self) -> &W {
-        &self.model
-    }
-
-    /// Active sampling configuration.
-    pub fn sample_config(&self) -> &SampleConfig {
-        &self.sample_cfg
+    crate::error::pub_accessors! {
+        ref model => model: W = "Borrow the underlying world model.";
+        ref sample_config => sample_cfg: SampleConfig = "Active sampling configuration.";
+        ref state => state: RolloutState = "Current rollout state (context tensor, step count, Philox RNG state).";
+        call plan_replays => runner.plan_replays() -> u64 = "Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.";
+        call plan_refusal => runner.plan_refusal() -> Option<String> = "Reason the last GPU plan recording was declined, if any.";
     }
 
     /// Update the active sampling configuration.
@@ -230,11 +212,6 @@ impl<W: WorldModel> RolloutEngine<W> {
         cfg.validate_for_codec(self.model.codec())?;
         self.sample_cfg = cfg;
         Ok(())
-    }
-
-    /// Current rollout state (context tensor, step count, Philox RNG state).
-    pub fn state(&self) -> &RolloutState {
-        &self.state
     }
 
     /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).
@@ -245,16 +222,6 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     pub(crate) fn plans_enabled(&self) -> bool {
         self.plans_enabled.load(Ordering::Relaxed)
-    }
-
-    /// Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.
-    pub fn plan_replays(&self) -> u64 {
-        self.runner.plan_replays()
-    }
-
-    /// Reason the last GPU plan recording was declined, if any.
-    pub fn plan_refusal(&self) -> Option<String> {
-        self.runner.plan_refusal()
     }
 
     /// Reset the context window from RGB [`Image`]s (oldest to newest), encoding them through

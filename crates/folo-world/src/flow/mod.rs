@@ -22,25 +22,17 @@ use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, match_dtype, symlog};
 
-/// Differentiable total loss plus scalar component breakdowns returned by [`FlowObjective::compute_loss`].
-#[derive(Debug, Clone)]
-pub struct FlowLoss {
-    /// Scalar differentiable total loss
-    /// (`velocity + w_sc * shortcut + w_mf * meanflow + w_r * reward + w_d * done`).
-    pub total: Tensor,
-    /// Mean rectified-flow loss (scalar `f32`, including optional weighted Charbonnier L1 and
-    /// spatial-gradient edge MSE terms when non-zero).
-    pub velocity: f32,
-    /// Auxiliary symlog reward MSE (`0.0` when disabled or target absent).
-    pub reward: f32,
-    /// Auxiliary 2-class done cross-entropy (`0.0` when disabled or target absent).
-    pub done: f32,
-    /// Rectified-Flow Self-Consistency / Shortcut velocity MSE (`0.0` when disabled).
-    pub shortcut: f32,
-    /// Split-MeanFlow algebraic interval-splitting consistency MSE (`0.0` when disabled).
-    pub meanflow: f32,
-    /// Total weighted scalar loss value.
-    pub total_value: f32,
+folo_data::data_structs! {
+    /// Differentiable total loss plus scalar component breakdowns returned by [`FlowObjective::compute_loss`].
+    @plain Debug, Clone FlowLoss {
+        pub total: Tensor => "Scalar differentiable total loss (`velocity + w_sc * shortcut + w_mf * meanflow + w_r * reward + w_d * done`).",
+        pub velocity: f32 => "Mean rectified-flow loss (scalar `f32`, including optional weighted Charbonnier L1 and spatial-gradient edge MSE terms when non-zero).",
+        pub reward: f32 => "Auxiliary symlog reward MSE (`0.0` when disabled or target absent).",
+        pub done: f32 => "Auxiliary 2-class done cross-entropy (`0.0` when disabled or target absent).",
+        pub shortcut: f32 => "Rectified-Flow Self-Consistency / Shortcut velocity MSE (`0.0` when disabled).",
+        pub meanflow: f32 => "Split-MeanFlow algebraic interval-splitting consistency MSE (`0.0` when disabled).",
+        pub total_value: f32 => "Total weighted scalar loss value.",
+    }
 }
 
 /// On-device scalar loss tensors produced by

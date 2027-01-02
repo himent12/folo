@@ -35,23 +35,17 @@ fn pack_rgb(rgb: &[u8], plane: usize, dst: &mut [f32], to_neg_one: bool) {
     crate::engine::helpers::pack_rgb_lut(rgb, plane, dst, lut);
 }
 
-/// One pre-encoded episode in model operating space (`[-1, 1]` pixels or VAE latents).
-#[derive(Debug, Clone)]
-pub struct OmniRlEpisode {
-    /// Number of frames `N >= 2` in this episode.
-    pub num_frames: usize,
-    /// Per-frame shape `[C_z, H_op, W_op]`.
-    pub frame_shape: [usize; 3],
-    /// Contiguous `[N, C_z, H_op, W_op]` `f32` frames in model operating space.
-    pub frames: Vec<f32>,
-    /// Discrete actions (`N - 1` entries), empty when continuous.
-    pub actions_discrete: Vec<u32>,
-    /// Continuous actions (`(N - 1) * dim` entries), empty when discrete.
-    pub actions_continuous: Vec<f32>,
-    /// Optional per-transition scalar rewards (`N - 1` entries).
-    pub rewards: Option<Vec<f32>>,
-    /// Per-transition termination flags (`N - 1` entries).
-    pub dones: Vec<DoneFlag>,
+folo_data::data_structs! {
+    /// One pre-encoded episode in model operating space (`[-1, 1]` pixels or VAE latents).
+    @plain Debug, Clone OmniRlEpisode {
+        pub num_frames: usize => "Number of frames `N >= 2` in this episode.",
+        pub frame_shape: [usize; 3] => "Per-frame shape `[C_z, H_op, W_op]`.",
+        pub frames: Vec<f32> => "Contiguous `[N, C_z, H_op, W_op]` `f32` frames in model operating space.",
+        pub actions_discrete: Vec<u32> => "Discrete actions (`N - 1` entries), empty when continuous.",
+        pub actions_continuous: Vec<f32> => "Continuous actions (`(N - 1) * dim` entries), empty when discrete.",
+        pub rewards: Option<Vec<f32>> => "Optional per-transition scalar rewards (`N - 1` entries).",
+        pub dones: Vec<DoneFlag> => "Per-transition termination flags (`N - 1` entries).",
+    }
 }
 
 impl OmniRlEpisode {

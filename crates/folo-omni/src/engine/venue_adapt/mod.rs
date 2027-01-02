@@ -27,7 +27,6 @@ use folo_data::Image;
 use folo_nn::{GroupNorm, Module};
 use folo_vision::model::HeadMode;
 use folo_world::image_to_neg_one_tensor;
-use serde::{Deserialize, Serialize};
 
 pub use photometric::{VenueColorCalibrator, VenueColorProfile};
 
@@ -53,44 +52,18 @@ fn acc_add(acc: &mut Option<Tensor>, term: Tensor) -> Result<()> {
     Ok(())
 }
 
-/// Configuration for GroupNorm-affine unsupervised test-time adaptation
-/// ([`adapt_group_norm_affine`]).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VenueAdaptConfig {
-    /// Number of test-time adaptation gradient steps (default `3`, validated `1..=32`).
-    pub steps: usize,
-    /// Number of unlabeled frames processed per adaptation step (default `4`, validated `1..=32`).
-    pub batch_size: usize,
-    /// Learning rate for clipped SGD on targeted `GroupNorm` affine parameters (default `1e-3`).
-    pub lr: f32,
-    /// EATA-style L2 tether weight anchoring adapted `GroupNorm` affine parameters toward their
-    /// original source checkpoint values to prevent drift/collapse (default `0.05`, finite `>= 0.0`).
-    pub anchor_l2: f32,
-    /// Confidence margin in `[0.0, 0.5)` focusing entropy minimization on informative
-    /// foreground-like anchors while softly attenuating low-confidence background predictions
-    /// (default `0.05`).
-    pub min_conf_margin: f32,
-    /// Global L2 gradient-norm clip threshold for stable updates (default `1.0`, finite `> 0.0`).
-    pub max_grad_norm: f32,
-    /// When `false` (default), adapts perception `encoder.*` & `neck.*` `GroupNorm` affine
-    /// parameters only; when `true`, includes reachable `dynamics.*` encoder and bottleneck
-    /// `GroupNorm` affine parameters (`down.*`, `mid.*`) as well, excluding decoder layers
-    /// (`up.*`, `out_norm`) that are not exercised by `FuturePyramid` prediction.
-    pub adapt_dynamics: bool,
-}
-
-impl Default for VenueAdaptConfig {
-    fn default() -> Self {
-        Self {
-            steps: 3,
-            batch_size: 4,
-            lr: 1e-3,
-            anchor_l2: 0.05,
-            min_conf_margin: 0.05,
-            max_grad_norm: 1.0,
-            adapt_dynamics: false,
-        }
+folo_data::data_structs! {
+    /// Configuration for GroupNorm-affine unsupervised test-time adaptation
+    /// ([`adapt_group_norm_affine`]).
+    #[serde(default)]
+    @default VenueAdaptConfig {
+        pub steps: usize = 3 => "Number of test-time adaptation gradient steps (default `3`, validated `1..=32`).",
+        pub batch_size: usize = 4 => "Number of unlabeled frames processed per adaptation step (default `4`, validated `1..=32`).",
+        pub lr: f32 = 1e-3 => "Learning rate for clipped SGD on targeted `GroupNorm` affine parameters (default `1e-3`).",
+        pub anchor_l2: f32 = 0.05 => "EATA-style L2 tether weight anchoring adapted `GroupNorm` affine parameters toward their original source checkpoint values to prevent drift/collapse (default `0.05`, finite `>= 0.0`).",
+        pub min_conf_margin: f32 = 0.05 => "Confidence margin in `[0.0, 0.5)` focusing entropy minimization on informative foreground-like anchors while softly attenuating low-confidence background predictions (default `0.05`).",
+        pub max_grad_norm: f32 = 1.0 => "Global L2 gradient-norm clip threshold for stable updates (default `1.0`, finite `> 0.0`).",
+        pub adapt_dynamics: bool = false => "When `false` (default), adapts perception `encoder.*` & `neck.*` `GroupNorm` affine parameters only; when `true`, includes reachable `dynamics.*` encoder and bottleneck `GroupNorm` affine parameters (`down.*`, `mid.*`) as well, excluding decoder layers (`up.*`, `out_norm`) that are not exercised by `FuturePyramid` prediction.",
     }
 }
 
@@ -115,21 +88,13 @@ impl VenueAdaptConfig {
     }
 
     builder_setters! {
-        /// Set the number of adaptation gradient steps (`1..=32`).
-        with_steps(steps: usize);
-        /// Set the batch size per adaptation step (`1..=32`).
-        with_batch_size(batch_size: usize);
-        /// Set the learning rate (`> 0.0`).
-        with_lr(lr: f32);
-        /// Set the EATA anchor L2 regularization weight (`>= 0.0`).
-        with_anchor_l2(anchor_l2: f32);
-        /// Set the confidence focus margin in `[0.0, 0.5)`.
-        with_min_conf_margin(min_conf_margin: f32);
-        /// Set the global L2 gradient-norm clip threshold (`> 0.0`).
-        with_max_grad_norm(max_grad_norm: f32);
-        /// Toggle whether `dynamics.*` `GroupNorm` affine parameters are included alongside
-        /// perception `encoder.*` and `neck.*`.
-        with_adapt_dynamics(adapt_dynamics: bool);
+        with_steps(steps: usize) => "Set the number of adaptation gradient steps (`1..=32`).";
+        with_batch_size(batch_size: usize) => "Set the batch size per adaptation step (`1..=32`).";
+        with_lr(lr: f32) => "Set the learning rate (`> 0.0`).";
+        with_anchor_l2(anchor_l2: f32) => "Set the EATA anchor L2 regularization weight (`>= 0.0`).";
+        with_min_conf_margin(min_conf_margin: f32) => "Set the confidence focus margin in `[0.0, 0.5)`.";
+        with_max_grad_norm(max_grad_norm: f32) => "Set the global L2 gradient-norm clip threshold (`> 0.0`).";
+        with_adapt_dynamics(adapt_dynamics: bool) => "Toggle whether `dynamics.*` `GroupNorm` affine parameters are included alongside perception `encoder.*` and `neck.*`.";
     }
 }
 
@@ -231,28 +196,21 @@ impl NormAffineSnapshot {
     }
 
     pub_accessors! {
-        /// Number of captured `GroupNorm` affine parameter tensors.
-        call len => entries.len() -> usize;
-        /// True if no `GroupNorm` affine parameter tensors were captured.
-        call is_empty => entries.is_empty() -> bool;
+        call len => entries.len() -> usize = "Number of captured `GroupNorm` affine parameter tensors.";
+        call is_empty => entries.is_empty() -> bool = "True if no `GroupNorm` affine parameter tensors were captured.";
     }
 }
 
-/// Summary metrics returned by [`adapt_group_norm_affine`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VenueAdaptReport {
-    /// Number of `GroupNorm` affine parameter tensors adapted.
-    pub params_adapted: usize,
-    /// Number of unlabeled target frames provided for adaptation.
-    pub frames_used: usize,
-    /// Number of gradient steps completed.
-    pub steps_completed: usize,
-    /// Confidence-weighted mean binary Shannon entropy before adaptation.
-    pub initial_entropy: f32,
-    /// Confidence-weighted mean binary Shannon entropy after adaptation.
-    pub final_entropy: f32,
-    /// Mean per-tensor L2 parameter shift `mean_k ||theta_k - theta_k^0||_2` from the initial snapshot.
-    pub mean_param_shift_l2: f32,
+folo_data::data_structs! {
+    /// Summary metrics returned by [`adapt_group_norm_affine`].
+    VenueAdaptReport {
+        pub params_adapted: usize => "Number of `GroupNorm` affine parameter tensors adapted.",
+        pub frames_used: usize => "Number of unlabeled target frames provided for adaptation.",
+        pub steps_completed: usize => "Number of gradient steps completed.",
+        pub initial_entropy: f32 => "Confidence-weighted mean binary Shannon entropy before adaptation.",
+        pub final_entropy: f32 => "Confidence-weighted mean binary Shannon entropy after adaptation.",
+        pub mean_param_shift_l2: f32 => "Mean per-tensor L2 parameter shift `mean_k ||theta_k - theta_k^0||_2` from the initial snapshot.",
+    }
 }
 
 /// RAII transaction guard ensuring `GroupNorm` affine weights, all `requires_grad` flags, and

@@ -284,16 +284,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
     }
 
     pub_accessors! {
-        /// Borrow the active [`OmniRlTrainConfig`].
-        ref config => cfg: OmniRlTrainConfig;
-        /// Borrow the live [`OmniActorCritic`].
-        ref actor_critic => actor_critic: OmniActorCritic;
-        /// Mutably borrow the live [`OmniActorCritic`].
-        mut actor_critic_mut => actor_critic: OmniActorCritic;
-        /// Action space trained over.
-        ref action_space => action_space: ActionSpace;
-        /// Number of episodes currently in the trainer's replay pool.
-        call num_episodes => episodes.len() -> usize;
+        ref config => cfg: OmniRlTrainConfig = "Borrow the active [`OmniRlTrainConfig`].";
+        ref actor_critic => actor_critic: OmniActorCritic = "Borrow the live [`OmniActorCritic`].";
+        mut actor_critic_mut => actor_critic: OmniActorCritic = "Mutably borrow the live [`OmniActorCritic`].";
+        ref action_space => action_space: ActionSpace = "Action space trained over.";
+        call num_episodes => episodes.len() -> usize = "Number of episodes currently in the trainer's replay pool.";
     }
 
     /// Borrow the underlying frozen [`OmniModel`].

@@ -345,25 +345,12 @@ impl VfmStore {
         Ok(Self { banks, grid_h, grid_w, channels, record_bytes, total_count, exact_map, basename_map })
     }
 
-    /// Feature grid height.
-    pub fn grid_h(&self) -> usize {
-        self.grid_h
-    }
-    /// Feature grid width.
-    pub fn grid_w(&self) -> usize {
-        self.grid_w
-    }
-    /// Feature channels `C_vfm`.
-    pub fn channels(&self) -> usize {
-        self.channels
-    }
-    /// Bytes per record (`4 + grid_h * grid_w * channels`).
-    pub fn record_bytes(&self) -> usize {
-        self.record_bytes
-    }
-    /// Total records across all banks.
-    pub fn len(&self) -> usize {
-        self.total_count
+    crate::pub_accessors! {
+        copy grid_h => grid_h: usize = "Feature grid height.";
+        copy grid_w => grid_w: usize = "Feature grid width.";
+        copy channels => channels: usize = "Feature channels `C_vfm`.";
+        copy record_bytes => record_bytes: usize = "Bytes per record (`4 + grid_h * grid_w * channels`).";
+        copy len => total_count: usize = "Total records across all banks.";
     }
     /// Whether all banks together contain zero records.
     pub fn is_empty(&self) -> bool {

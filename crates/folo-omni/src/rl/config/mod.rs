@@ -9,7 +9,6 @@ mod train;
 pub use train::{OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
 
 use folo_world::{SymlogTwoHot, WorldActionConfig};
-use serde::{Deserialize, Serialize};
 
 use crate::config::{MAX_ACTION_SIZE, OmniModelConfig};
 use crate::error::{Result, builder_setters, check_fields, check_mul_usize, check_range_usize, ensure_omni};
@@ -54,102 +53,40 @@ pub const DEFAULT_RL_SOTA_TWOHOT_BINS: usize = 65;
 /// [`OmniRlFeatureMode::GeoSpatial`] and [`OmniRlFeatureMode::ObjectRelations`] (`0 <= i < j < min(num_classes, 12)`).
 pub const MAX_GEOSPATIAL_PAIRWISE_CLASSES: usize = 12;
 
-/// Spatial feature pooling layout extracted from [`crate::FoloOmniModel`]'s shared perception
-/// pyramid (`n3`, `s3`, `delta_n3`, `n5`, and optional recurrent spatial `memory`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OmniRlFeatureMode {
-    /// Legacy translation-invariant global average/max pooling (`v1` `.folo` default):
-    /// `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]`
-    /// plus `[GAP(memory), GMP(memory)]` when `memory_channels > 0`.
-    #[default]
-    LegacyPool,
-    /// Geometry-, velocity-, and relation-preserving spatial pooling:
-    /// all [`Self::LegacyPool`] features plus:
-    /// - mass-gated differentiable class spatial moments `(mu_x, mu_y, sigma_x, sigma_y)` on `s3`
-    ///   over normalized `[-1, 1]` `(u, v)` coordinate grids (`4 * num_classes`),
-    /// - signed spatial motion dipole moments `[GAP(delta_n3), mean(u * delta_n3), mean(v * delta_n3)]`
-    ///   (`3 * neck_c3`),
-    /// - 2×2 spatial quadrant pooling (`TL, TR, BL, BR`) on `s3` (`4 * num_classes`) and `n5`
-    ///   (`4 * neck_c5`), with single-cell broadcast on `1×1` grids,
-    /// - mass-gated pairwise relational geometry `(m_i * m_j * dx, m_i * m_j * dy, m_i * m_j * dist)`
-    ///   for every class pair `0 <= i < j < min(num_classes, 12)` (`3 * K * (K - 1) / 2`).
-    GeoSpatial,
-    /// Class positions, spread and quadrants across detector levels plus proximity-weighted
-    /// directions between classes. Omits pooled backbone channels and recurrent memory.
-    ObjectRelations,
+folo_data::data_enums! {
+    /// Spatial feature pooling layout extracted from [`crate::FoloOmniModel`]'s shared perception
+    /// pyramid (`n3`, `s3`, `delta_n3`, `n5`, and optional recurrent spatial `memory`).
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] OmniRlFeatureMode {
+        #[default] LegacyPool => "Legacy translation-invariant global average/max pooling (`v1` `.folo` default): `[GAP(n3), GMP(n3), GAP(s3), GMP(s3), GAP(|delta_n3|), GAP(n5), GMP(n5)]` plus `[GAP(memory), GMP(memory)]` when `memory_channels > 0`.",
+        GeoSpatial => "Geometry-, velocity-, and relation-preserving spatial pooling: all [`Self::LegacyPool`] features plus mass-gated differentiable class spatial moments `(mu_x, mu_y, sigma_x, sigma_y)` on `s3` over normalized `[-1, 1]` `(u, v)` coordinate grids (`4 * num_classes`), signed spatial motion dipole moments `[GAP(delta_n3), mean(u * delta_n3), mean(v * delta_n3)]` (`3 * neck_c3`), 2×2 spatial quadrant pooling (`TL, TR, BL, BR`) on `s3` (`4 * num_classes`) and `n5` (`4 * neck_c5`), with single-cell broadcast on `1×1` grids, and mass-gated pairwise relational geometry `(m_i * m_j * dx, m_i * m_j * dy, m_i * m_j * dist)` for every class pair `0 <= i < j < min(num_classes, 12)` (`3 * K * (K - 1) / 2`).",
+        ObjectRelations => "Class positions, spread and quadrants across detector levels plus proximity-weighted directions between classes. Omits pooled backbone channels and recurrent memory.",
+    }
+    /// Ensemble aggregation rule across distributional critic value estimates `V_k(s)` or `Q_k(s, a)`.
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] OmniCriticAgg {
+        #[default] Min => "Conservative elementwise minimum across critics (TD3 / TD-MPC2 lower bound).",
+        Mean => "Arithmetic mean across critics.",
+    }
 }
 
-/// Ensemble aggregation rule across distributional critic value estimates `V_k(s)` or `Q_k(s, a)`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OmniCriticAgg {
-    /// Conservative elementwise minimum across critics (TD3 / TD-MPC2 lower bound).
-    #[default]
-    Min,
-    /// Arithmetic mean across critics.
-    Mean,
-}
-
-/// Architecture and distribution configuration for [`super::OmniActorCritic`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniActorCriticConfig {
-    /// Compact object- and memory-aware state feature dimension (`>= 1`).
-    ///
-    /// Use [`Self::for_model`], [`Self::for_model_geospatial`], [`Self::sota_for_model`], or
-    /// [`Self::feature_dim_for_model_mode`] to derive the exact dimension matching a
-    /// [`crate::FoloOmniModel`].
-    pub feature_dim: usize,
-    /// Action conditioning interface (`Discrete { num_actions }` or `Continuous { dim }`).
-    pub action: WorldActionConfig,
-    /// Hidden width of the LayerNorm + SiLU Actor and Critic MLPs (default `256`).
-    pub hidden_dim: usize,
-    /// Number of LayerNorm + SiLU hidden MLP layers per network (`1..=8`, default `2`).
-    pub num_layers: usize,
-    /// Number of independent distributional critics in the ensemble (`1..=16`, default `2`).
-    pub num_critics: usize,
-    /// Ensemble value aggregation strategy (`Min` [default] or `Mean`).
-    pub critic_agg: OmniCriticAgg,
-    /// DreamerV3 symlog two-hot distributional codec for every critic (default 255 bins, `±20.0`).
-    pub twohot: SymlogTwoHot,
-    /// DreamerV3 uniform exploration floor in `[0.0, 1.0)` mixed into discrete softmax probabilities
-    /// (`(1 - unimix) * softmax(logits) + unimix / A`, default `0.01`).
-    pub unimix: f32,
-    /// Lower clamp on continuous policy `log_std` (default `-5.0`).
-    pub log_std_min: f32,
-    /// Upper clamp on continuous policy `log_std` (default `2.0`).
-    pub log_std_max: f32,
-    /// Feature pooling mode extracted from [`crate::FoloOmniModel`]'s shared perception pyramid
-    /// (default [`OmniRlFeatureMode::LegacyPool`] for v1 `.folo` compatibility).
-    pub feature_mode: OmniRlFeatureMode,
-    /// Optional TD-MPC2 SimNorm simplex group count applied to the penultimate hidden representation
-    /// of Actor and Critic MLPs (`0` = disabled for legacy compatibility; when `> 0`, must divide
-    /// `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).
-    pub simnorm_groups: usize,
-    /// When `true` (discrete actions only), use an ensemble of distributional action-value
-    /// `Q(s, a)` critics (`[B, A, num_bins]`) with exact discrete Expected-Q soft policy gradients
-    /// instead of state-value `V(s)` critics (default `false` for v1 `.folo` compatibility).
-    pub use_q_critic: bool,
-}
-
-impl Default for OmniActorCriticConfig {
-    fn default() -> Self {
-        Self {
-            feature_dim: 128,
-            action: WorldActionConfig::Discrete { num_actions: 9 },
-            hidden_dim: DEFAULT_RL_HIDDEN_DIM,
-            num_layers: DEFAULT_RL_NUM_LAYERS,
-            num_critics: DEFAULT_RL_NUM_CRITICS,
-            critic_agg: OmniCriticAgg::Min,
-            twohot: SymlogTwoHot::default(),
-            unimix: DEFAULT_RL_UNIMIX,
-            log_std_min: DEFAULT_RL_LOG_STD_MIN,
-            log_std_max: DEFAULT_RL_LOG_STD_MAX,
-            feature_mode: OmniRlFeatureMode::LegacyPool,
-            simnorm_groups: 0,
-            use_q_critic: false,
-        }
+folo_data::data_structs! {
+    /// Architecture and distribution configuration for [`super::OmniActorCritic`].
+    #[serde(default)]
+    @default OmniActorCriticConfig {
+        pub feature_dim: usize = 128 => "Compact object- and memory-aware state feature dimension (`>= 1`). Use [`Self::for_model`], [`Self::for_model_geospatial`], [`Self::sota_for_model`], or [`Self::feature_dim_for_model_mode`] to derive the exact dimension matching a [`crate::FoloOmniModel`].",
+        pub action: WorldActionConfig = WorldActionConfig::Discrete { num_actions: 9 } => "Action conditioning interface (`Discrete { num_actions }` or `Continuous { dim }`).",
+        pub hidden_dim: usize = DEFAULT_RL_HIDDEN_DIM => "Hidden width of the LayerNorm + SiLU Actor and Critic MLPs (default `256`).",
+        pub num_layers: usize = DEFAULT_RL_NUM_LAYERS => "Number of LayerNorm + SiLU hidden MLP layers per network (`1..=8`, default `2`).",
+        pub num_critics: usize = DEFAULT_RL_NUM_CRITICS => "Number of independent distributional critics in the ensemble (`1..=16`, default `2`).",
+        pub critic_agg: OmniCriticAgg = OmniCriticAgg::Min => "Ensemble value aggregation strategy (`Min` [default] or `Mean`).",
+        pub twohot: SymlogTwoHot = SymlogTwoHot::default() => "DreamerV3 symlog two-hot distributional codec for every critic (default 255 bins, `±20.0`).",
+        pub unimix: f32 = DEFAULT_RL_UNIMIX => "DreamerV3 uniform exploration floor in `[0.0, 1.0)` mixed into discrete softmax probabilities (`(1 - unimix) * softmax(logits) + unimix / A`, default `0.01`).",
+        pub log_std_min: f32 = DEFAULT_RL_LOG_STD_MIN => "Lower clamp on continuous policy `log_std` (default `-5.0`).",
+        pub log_std_max: f32 = DEFAULT_RL_LOG_STD_MAX => "Upper clamp on continuous policy `log_std` (default `2.0`).",
+        pub feature_mode: OmniRlFeatureMode = OmniRlFeatureMode::LegacyPool => "Feature pooling mode extracted from [`crate::FoloOmniModel`]'s shared perception pyramid (default [`OmniRlFeatureMode::LegacyPool`] for v1 `.folo` compatibility).",
+        pub simnorm_groups: usize = 0 => "Optional TD-MPC2 SimNorm simplex group count applied to the penultimate hidden representation of Actor and Critic MLPs (`0` = disabled for legacy compatibility; when `> 0`, must divide `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).",
+        pub use_q_critic: bool = false => "When `true` (discrete actions only), use an ensemble of distributional action-value `Q(s, a)` critics (`[B, A, num_bins]`) with exact discrete Expected-Q soft policy gradients instead of state-value `V(s)` critics (default `false` for v1 `.folo` compatibility).",
     }
 }
 
@@ -252,27 +189,16 @@ impl OmniActorCriticConfig {
     }
 
     builder_setters! {
-        /// Override the feature width directly (e.g. for standalone synthetic feature tests).
-        with_feature_dim(feature_dim: usize);
-        /// Override the [`OmniRlFeatureMode`] (`LegacyPool` or `GeoSpatial`).
-        with_feature_mode(feature_mode: OmniRlFeatureMode);
-        /// Override the MLP hidden dimension.
-        with_hidden_dim(hidden_dim: usize);
-        /// Override the number of hidden LayerNorm + SiLU MLP layers (`1..=8`).
-        with_num_layers(num_layers: usize);
-        /// Override the distributional critic ensemble size (`1..=16`).
-        with_num_critics(num_critics: usize);
-        /// Override the ensemble critic aggregation rule (`Min` or `Mean`).
-        with_critic_agg(critic_agg: OmniCriticAgg);
-        /// Override the [`SymlogTwoHot`] distributional codec.
-        with_twohot(twohot: SymlogTwoHot);
-        /// Override the discrete DreamerV3 uniform exploration floor in `[0.0, 1.0)`.
-        with_unimix(unimix: f32);
-        /// Override TD-MPC2 SimNorm simplex group count (`0` disables SimNorm; when `> 0`, must divide
-        /// `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).
-        with_simnorm_groups(simnorm_groups: usize);
-        /// Enable or disable the discrete action-value distributional `Q(s, a)` critic ensemble.
-        with_q_critic(use_q_critic: bool);
+        with_feature_dim(feature_dim: usize) => "Override the feature width directly (e.g. for standalone synthetic feature tests).";
+        with_feature_mode(feature_mode: OmniRlFeatureMode) => "Override the [`OmniRlFeatureMode`] (`LegacyPool` or `GeoSpatial`).";
+        with_hidden_dim(hidden_dim: usize) => "Override the MLP hidden dimension.";
+        with_num_layers(num_layers: usize) => "Override the number of hidden LayerNorm + SiLU MLP layers (`1..=8`).";
+        with_num_critics(num_critics: usize) => "Override the distributional critic ensemble size (`1..=16`).";
+        with_critic_agg(critic_agg: OmniCriticAgg) => "Override the ensemble critic aggregation rule (`Min` or `Mean`).";
+        with_twohot(twohot: SymlogTwoHot) => "Override the [`SymlogTwoHot`] distributional codec.";
+        with_unimix(unimix: f32) => "Override the discrete DreamerV3 uniform exploration floor in `[0.0, 1.0)`.";
+        with_simnorm_groups(simnorm_groups: usize) => "Override TD-MPC2 SimNorm simplex group count (`0` disables SimNorm; when `> 0`, must divide `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).";
+        with_q_critic(use_q_critic: bool) => "Enable or disable the discrete action-value distributional `Q(s, a)` critic ensemble.";
     }
 
     /// Override the continuous policy `[log_std_min, log_std_max]` clamp bounds.

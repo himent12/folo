@@ -159,27 +159,18 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     }
 
     pub_accessors! {
-        /// Number of parallel trajectories `B`.
-        copy batch_size => state.batch_size: usize;
-        /// Active noise sharing strategy (`Shared` CRN by default).
-        copy noise_mode => noise_mode: BatchedNoiseMode;
-        /// Switch between [`BatchedNoiseMode::Shared`] (CRN) and [`BatchedNoiseMode::Independent`].
-        set set_noise_mode => noise_mode: BatchedNoiseMode;
-        /// Active Vision → World prior extraction mode (`FullEncode` by default).
-        copy prior_mode => prior_mode: BatchedPriorMode;
-        /// Switch between [`BatchedPriorMode::FullEncode`] and [`BatchedPriorMode::FuturePyramidReuse`].
-        set set_prior_mode => prior_mode: BatchedPriorMode;
-        /// Number of GPU Stage-1 perception/prior passes answered from a cached [`ForwardPlans`] replay.
-        call perception_plan_replays => perception_plans.replays() -> u64;
-        /// Reason the last GPU Stage-1 perception/prior plan recording was declined, if any.
-        call perception_plan_refusal => perception_plans.refusal() -> Option<String>;
-        /// Number of GPU `decode_branch_detections` calls answered from a cached [`ForwardPlans`] replay.
-        call future_head_plan_replays => future_head_plans.replays() -> u64;
+        copy batch_size => state.batch_size: usize = "Number of parallel trajectories `B`.";
+        copy noise_mode => noise_mode: BatchedNoiseMode = "Active noise sharing strategy (`Shared` CRN by default).";
+        set set_noise_mode => noise_mode: BatchedNoiseMode = "Switch between [`BatchedNoiseMode::Shared`] (CRN) and [`BatchedNoiseMode::Independent`].";
+        copy prior_mode => prior_mode: BatchedPriorMode = "Active Vision → World prior extraction mode (`FullEncode` by default).";
+        set set_prior_mode => prior_mode: BatchedPriorMode = "Switch between [`BatchedPriorMode::FullEncode`] and [`BatchedPriorMode::FuturePyramidReuse`].";
+        call perception_plan_replays => perception_plans.replays() -> u64 = "Number of GPU Stage-1 perception/prior passes answered from a cached [`ForwardPlans`] replay.";
+        call perception_plan_refusal => perception_plans.refusal() -> Option<String> = "Reason the last GPU Stage-1 perception/prior plan recording was declined, if any.";
+        call future_head_plan_replays => future_head_plans.replays() -> u64 = "Number of GPU `decode_branch_detections` calls answered from a cached [`ForwardPlans`] replay.";
     }
 
     builder_setters! {
-        /// Builder-style setter for [`BatchedPriorMode`].
-        with_prior_mode(prior_mode: BatchedPriorMode);
+        with_prior_mode(prior_mode: BatchedPriorMode) => "Builder-style setter for [`BatchedPriorMode`].";
     }
 
     /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).

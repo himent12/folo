@@ -12,7 +12,6 @@ pub use endpoint::{OdeEndpoint, trajectory_midpoint};
 use folo_api::WorldOdeSolver;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
-use serde::{Deserialize, Serialize};
 
 use crate::batched_rollout::helpers::own_memory;
 use crate::config::WorldActionConfig;
@@ -23,25 +22,22 @@ use crate::model::{
     EvaluationCache, SolveCache, VelocityOutput, VelocityRequest, WorldModel, match_dtype_into,
 };
 
-/// Explicit ODE solver for integrating `dx/dt = v_theta(x, context, t, tau, action)` from `t = 0` to `1`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OdeSolver {
-    /// First-order explicit Euler (`1` NFE per step).
-    #[default]
-    Euler,
-    /// Second-order explicit midpoint (`2` NFE per step).
-    Midpoint,
-    /// Second-order Heun predictor-corrector (`2` NFE per step).
-    Heun,
-    /// Second-order variable-step Adams-Bashforth / UniPC-2 multi-step predictor (`1` NFE per step).
-    ///
-    /// Uses explicit Euler on step `0`, then reuses the previous velocity `v_{k-1}` on steps
-    /// `k >= 1` via `x_{k+1} = x_k + dt_k * (v_k + 0.5 * (dt_k / dt_{k-1}) * (v_k - v_{k-1}))`,
-    /// achieving `O(dt^2)` 2nd-order convergence on uniform and non-uniform schedules at half the
-    /// NFEs of [`Self::Midpoint`] and [`Self::Heun`].
-    #[serde(alias = "unipc", alias = "uni_pc2", alias = "ab2")]
-    UniPc2,
+folo_data::data_enums! {
+    /// Explicit ODE solver for integrating `dx/dt = v_theta(x, context, t, tau, action)` from `t = 0` to `1`.
+    #[serde(rename_all = "lowercase")]
+    [Default, Hash] OdeSolver {
+        #[default] Euler => "First-order explicit Euler (`1` NFE per step).",
+        Midpoint => "Second-order explicit midpoint (`2` NFE per step).",
+        Heun => "Second-order Heun predictor-corrector (`2` NFE per step).",
+        #[serde(alias = "unipc", alias = "uni_pc2", alias = "ab2")] UniPc2 => "Second-order variable-step Adams-Bashforth / UniPC-2 multi-step predictor (`1` NFE per step). Uses explicit Euler on step `0`, then reuses the previous velocity `v_{k-1}` on steps `k >= 1` via `x_{k+1} = x_k + dt_k * (v_k + 0.5 * (dt_k / dt_{k-1}) * (v_k - v_{k-1}))`, achieving `O(dt^2)` 2nd-order convergence on uniform and non-uniform schedules at half the NFEs of [`Self::Midpoint`] and [`Self::Heun`].",
+    }
+    /// Flow-time discretization schedule from `t = 0.0` to `t = 1.0`.
+    #[serde(rename_all = "lowercase")]
+    @data [Copy, Default] TimeSchedule {
+        #[default] Uniform => "Uniform linear steps `t_k = k / N`.",
+        Shifted(f32) => "SD3/Flux-style shifted time schedule `t(u) = s * u / ((1 - u) + s * u)` with finite `s > 0`. Values `s > 1` allocate finer steps near `t = 1` (high-frequency detail); values `0 < s < 1` allocate finer steps near `t = 0` (early structure); `s = 1` matches [`Self::Uniform`].",
+        Cosine => "Half-cosine schedule `t(u) = 0.5 * (1 - cos(pi * u))`, concentrating finer steps near both `t = 0` and `t = 1`.",
+    }
 }
 
 impl OdeSolver {
@@ -75,24 +71,6 @@ impl OdeSolver {
             Self::UniPc2 => WorldOdeSolver::UniPc2,
         }
     }
-}
-
-/// Flow-time discretization schedule from `t = 0.0` to `t = 1.0`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TimeSchedule {
-    /// Uniform linear steps `t_k = k / N`.
-    #[default]
-    Uniform,
-    /// SD3/Flux-style shifted time schedule `t(u) = s * u / ((1 - u) + s * u)` with finite `s > 0`.
-    ///
-    /// Values `s > 1` allocate finer steps near `t = 1` (high-frequency detail); values
-    /// `0 < s < 1` allocate finer steps near `t = 0` (early structure); `s = 1` matches
-    /// [`Self::Uniform`].
-    Shifted(f32),
-    /// Half-cosine schedule `t(u) = 0.5 * (1 - cos(pi * u))`, concentrating finer steps near both
-    /// `t = 0` and `t = 1`.
-    Cosine,
 }
 
 impl TimeSchedule {
@@ -174,70 +152,21 @@ pub fn validate_sampler_inputs<W: WorldModel + ?Sized>(
     Ok(b)
 }
 
-/// Configuration for [`sample_next_frame`] and [`sample_next_frame_from_noise`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SampleConfig {
-    /// ODE integrator.
-    pub solver: OdeSolver,
-    /// Number of integration steps (`>= 1`).
-    pub num_steps: usize,
-    /// Classifier-free guidance scale (`1.0` disables CFG; `> 1.0` amplifies action conditioning).
-    pub cfg_scale: f32,
-    /// Context noise conditioning scalar `tau` passed during inference (typically `0.0`).
-    pub context_noise_level: f32,
-    /// Clamp the integrated pixel-space frame to `[-1.0, 1.0]` after the final ODE step.
-    ///
-    /// Applied only when `model.codec().is_pixel_identity()` is `true`; skipped for non-pixel latent
-    /// codecs (such as [`crate::WorldVae`]) whose Gaussian latent codes naturally exceed `[-1.0, 1.0]`.
-    pub clamp_output: bool,
-    /// At each pixel, pull small RGB deviations toward the closest color in the
-    /// previous frame's 3×3 neighborhood. Feed the result back on the next step.
-    /// Inference only, for clamped RGB pixel models. Disabled by default.
-    #[serde(skip_serializing_if = "crate::config::is_false")]
-    pub color_feedback: bool,
-    /// Apply a learned correction from the predicted RGB patch and up to two
-    /// history frames before advancing context. Inference only, off by default.
-    /// Mutually exclusive with analytic color feedback.
-    #[serde(skip_serializing_if = "crate::config::is_false")]
-    pub motion_feedback: bool,
-    /// Flow-time discretization schedule from `t = 0.0` to `t = 1.0` (default [`TimeSchedule::Uniform`]).
-    pub schedule: TimeSchedule,
-    /// CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (Lin et al., 2024; `0.0` disables
-    /// rescaling). Active only when [`Self::uses_cfg`] is `true`.
-    pub cfg_rescale: f32,
-    /// When `true`, initialize the ODE at `z0 = 0` instead of Gaussian noise (`N(0, I)`), yielding
-    /// a seed-independent deterministic ODE trajectory (default `false`).
-    ///
-    /// Honored by [`sample_next_frame`], [`sample_next_frame_with_memory`] (which leave `rng`
-    /// untouched), [`crate::RolloutEngine`], and [`crate::BatchedRolloutEngine`] (whose per-step
-    /// `rng_counter` still advances monotonically). Caller-supplied-noise APIs
-    /// ([`sample_next_frame_from_noise*`]) always integrate from the caller's `z0`.
-    pub deterministic_init: bool,
-    /// Solve from `z0` and `-z0` with the same action, context and incoming memory.
-    /// Average both raw endpoints, conditioned heads and next memory **before**
-    /// clamping, optional RGB feedback or decoding. This costs two trajectories
-    /// per prediction and still consumes one noise draw. Off by default.
-    /// Mutually exclusive with [`Self::deterministic_init`].
-    #[serde(skip_serializing_if = "crate::config::is_false")]
-    pub antithetic_mean: bool,
-}
-
-impl Default for SampleConfig {
-    fn default() -> Self {
-        Self {
-            solver: OdeSolver::Euler,
-            num_steps: 4,
-            cfg_scale: 1.0,
-            context_noise_level: 0.0,
-            clamp_output: true,
-            color_feedback: false,
-            motion_feedback: false,
-            schedule: TimeSchedule::Uniform,
-            cfg_rescale: 0.0,
-            deterministic_init: false,
-            antithetic_mean: false,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`sample_next_frame`] and [`sample_next_frame_from_noise`].
+    #[serde(default)]
+    @default [Copy] SampleConfig {
+        pub solver: OdeSolver = OdeSolver::Euler => "ODE integrator.",
+        pub num_steps: usize = 4 => "Number of integration steps (`>= 1`).",
+        pub cfg_scale: f32 = 1.0 => "Classifier-free guidance scale (`1.0` disables CFG; `> 1.0` amplifies action conditioning).",
+        pub context_noise_level: f32 = 0.0 => "Context noise conditioning scalar `tau` passed during inference (typically `0.0`).",
+        pub clamp_output: bool = true => "Clamp the integrated pixel-space frame to `[-1.0, 1.0]` after the final ODE step. Applied only when `model.codec().is_pixel_identity()` is `true`; skipped for non-pixel latent codecs (such as [`crate::WorldVae`]) whose Gaussian latent codes naturally exceed `[-1.0, 1.0]`.",
+        #[serde(skip_serializing_if = "crate::config::is_false")] pub color_feedback: bool = false => "At each pixel, pull small RGB deviations toward the closest color in the previous frame's 3×3 neighborhood. Feed the result back on the next step. Inference only, for clamped RGB pixel models. Disabled by default.",
+        #[serde(skip_serializing_if = "crate::config::is_false")] pub motion_feedback: bool = false => "Apply a learned correction from the predicted RGB patch and up to two history frames before advancing context. Inference only, off by default. Mutually exclusive with analytic color feedback.",
+        pub schedule: TimeSchedule = TimeSchedule::Uniform => "Flow-time discretization schedule from `t = 0.0` to `t = 1.0` (default [`TimeSchedule::Uniform`]).",
+        pub cfg_rescale: f32 = 0.0 => "CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (Lin et al., 2024; `0.0` disables rescaling). Active only when [`Self::uses_cfg`] is `true`.",
+        pub deterministic_init: bool = false => "When `true`, initialize the ODE at `z0 = 0` instead of Gaussian noise (`N(0, I)`), yielding a seed-independent deterministic ODE trajectory (default `false`). Honored by [`sample_next_frame`], [`sample_next_frame_with_memory`] (which leave `rng` untouched), [`crate::RolloutEngine`], and [`crate::BatchedRolloutEngine`] (whose per-step `rng_counter` still advances monotonically). Caller-supplied-noise APIs ([`sample_next_frame_from_noise*`]) always integrate from the caller's `z0`.",
+        #[serde(skip_serializing_if = "crate::config::is_false")] pub antithetic_mean: bool = false => "Solve from `z0` and `-z0` with the same action, context and incoming memory. Average both raw endpoints, conditioned heads and next memory **before** clamping, optional RGB feedback or decoding. This costs two trajectories per prediction and still consumes one noise draw. Off by default. Mutually exclusive with [`Self::deterministic_init`].",
     }
 }
 
@@ -274,22 +203,14 @@ impl SampleConfig {
 }
 
 impl_with_setters!(SampleConfig {
-    /// Set the CFG scale (`1.0` disables CFG).
-    with_cfg_scale(cfg_scale: f32) => cfg_scale,
-    /// Set the inference context noise conditioning level `tau`.
-    with_context_noise_level(tau: f32) => context_noise_level,
-    /// Set the flow-time discretization [`TimeSchedule`].
-    with_schedule(schedule: TimeSchedule) => schedule,
-    /// Set the CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (`0.0` disables rescaling).
-    with_cfg_rescale(cfg_rescale: f32) => cfg_rescale,
-    /// Enable or disable deterministic zero-noise initialization (`z0 = 0` at `t = 0`).
-    with_deterministic_init(deterministic_init: bool) => deterministic_init,
-    /// Average opposite trajectories to make one point forecast per step.
-    with_antithetic_mean(enabled: bool) => antithetic_mean,
-    /// Enable or disable bounded local RGB color feedback after the last solver stage.
-    with_color_feedback(enabled: bool) => color_feedback,
-    /// Enable the local motion correction for clamped RGB pixel models.
-    with_motion_feedback(enabled: bool) => motion_feedback,
+    with_cfg_scale(cfg_scale: f32) => cfg_scale: "Set the CFG scale (`1.0` disables CFG).",
+    with_context_noise_level(tau: f32) => context_noise_level: "Set the inference context noise conditioning level `tau`.",
+    with_schedule(schedule: TimeSchedule) => schedule: "Set the flow-time discretization [`TimeSchedule`].",
+    with_cfg_rescale(cfg_rescale: f32) => cfg_rescale: "Set the CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (`0.0` disables rescaling).",
+    with_deterministic_init(deterministic_init: bool) => deterministic_init: "Enable or disable deterministic zero-noise initialization (`z0 = 0` at `t = 0`).",
+    with_antithetic_mean(enabled: bool) => antithetic_mean: "Average opposite trajectories to make one point forecast per step.",
+    with_color_feedback(enabled: bool) => color_feedback: "Enable or disable bounded local RGB color feedback after the last solver stage.",
+    with_motion_feedback(enabled: bool) => motion_feedback: "Enable the local motion correction for clamped RGB pixel models.",
 });
 
 /// Device-resident result for one environment step. With antithetic averaging,

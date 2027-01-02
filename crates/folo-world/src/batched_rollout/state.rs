@@ -15,32 +15,31 @@ use crate::model::symexp_f32;
 use crate::planner::decode_symlog_rewards;
 use crate::rollout::{RolloutState, decode_done_flag_checked, softmax_done_pair_f64};
 
-/// Snapshot of a [`crate::BatchedRolloutEngine`]'s device-resident batched context buffer, action
-/// history ring, optional recurrent spatial memory state, batch size, step count, and Philox RNG
-/// stream.
-///
-/// Cloning a [`BatchedRolloutState`] is O(1) (shared immutable tensor storage + counters), making
-/// counterfactual tree branching instantaneous and deterministic.
-#[derive(Debug, Clone)]
-pub struct BatchedRolloutState {
-    /// Device-resident context tensor `[B, C_z * L, H_z, W_z]` (`[-1.0, 1.0]` RGB for
-    /// [`crate::PixelIdentityCodec`], or scaled codec latent space for [`crate::LatentFlowWorldModel`]).
-    pub context: Tensor,
-    /// Device-resident rolling action history (`[B, L]` `U32` for discrete, `[B, L, dim + 1]` for
-    /// continuous), right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately
-    /// preceding the next step.
-    pub action_history: Tensor,
-    /// Optional device-resident recurrent spatial memory state `[B, C_mem, H_b, W_b]` (`None` for
-    /// stateless Markov models where [`crate::WorldModel::memory_shape`] returns `None`).
-    pub memory: Option<Tensor>,
-    /// Number of parallel trajectories (`B >= 1`).
-    pub batch_size: usize,
-    /// Number of transitions stepped since the last reset.
-    pub step: u64,
-    /// Base Philox seed for sampling noise.
-    pub seed: u64,
-    /// Monotonic counter deriving each step's Philox noise stream.
-    pub rng_counter: u64,
+folo_data::data_structs! {
+    /// Snapshot of a [`crate::BatchedRolloutEngine`]'s device-resident batched context buffer, action
+    /// history ring, optional recurrent spatial memory state, batch size, step count, and Philox RNG
+    /// stream.
+    ///
+    /// Cloning a [`BatchedRolloutState`] is O(1) (shared immutable tensor storage + counters), making
+    /// counterfactual tree branching instantaneous and deterministic.
+    @plain Debug, Clone BatchedRolloutState {
+        pub context: Tensor => "Device-resident context tensor `[B, C_z * L, H_z, W_z]` (`[-1.0, 1.0]` RGB for [`crate::PixelIdentityCodec`], or scaled codec latent space for [`crate::LatentFlowWorldModel`]).",
+        pub action_history: Tensor => "Device-resident rolling action history (`[B, L]` `U32` for discrete, `[B, L, dim + 1]` for continuous), right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately preceding the next step.",
+        pub memory: Option<Tensor> => "Optional device-resident recurrent spatial memory state `[B, C_mem, H_b, W_b]` (`None` for stateless Markov models where [`crate::WorldModel::memory_shape`] returns `None`).",
+        pub batch_size: usize => "Number of parallel trajectories (`B >= 1`).",
+        pub step: u64 => "Number of transitions stepped since the last reset.",
+        pub seed: u64 => "Base Philox seed for sampling noise.",
+        pub rng_counter: u64 => "Monotonic counter deriving each step's Philox noise stream.",
+    }
+    /// Output of one batched autoregressive transition ([`crate::BatchedRolloutEngine::step_batch`] or
+    /// [`crate::BatchedRolloutEngine::step_batch_latents`]).
+    @plain Debug, Clone BatchedRolloutStep {
+        pub frames: Option<Tensor> => "Device-resident predicted RGB frames `[B, 3, H, W]` in `[-1.0, 1.0]`, or `None` when pixel decoding was skipped via [`crate::BatchedRolloutEngine::step_batch_latents`].",
+        pub raw_latents: Tensor => "Pre-clamp sampled latents `[B, C_z, H_z, W_z]` directly from the ODE integrator so planners and evaluators can detect `NaN`/`±inf` before clamping or RGB decoding, or decode selected branches lazily with [`crate::BatchedRolloutEngine::decode_latents`].",
+        pub reward_tensor: Option<Tensor> => "Optional device-resident symlog rewards `[B, 1]`.",
+        pub done_logits: Option<Tensor> => "Optional device-resident 2-class done logits `[B, 2]` (`[running, terminated]`).",
+        pub step: u64 => "1-based step index after applying the action batch.",
+    }
 }
 
 impl BatchedRolloutState {
@@ -78,25 +77,6 @@ impl BatchedRolloutState {
             rng_counter: self.rng_counter,
         })
     }
-}
-
-/// Output of one batched autoregressive transition ([`crate::BatchedRolloutEngine::step_batch`] or
-/// [`crate::BatchedRolloutEngine::step_batch_latents`]).
-#[derive(Debug, Clone)]
-pub struct BatchedRolloutStep {
-    /// Device-resident predicted RGB frames `[B, 3, H, W]` in `[-1.0, 1.0]`, or `None` when pixel
-    /// decoding was skipped via [`crate::BatchedRolloutEngine::step_batch_latents`].
-    pub frames: Option<Tensor>,
-    /// Pre-clamp sampled latents `[B, C_z, H_z, W_z]` directly from the ODE integrator so planners
-    /// and evaluators can detect `NaN`/`±inf` before clamping or RGB decoding, or decode selected
-    /// branches lazily with [`crate::BatchedRolloutEngine::decode_latents`].
-    pub raw_latents: Tensor,
-    /// Optional device-resident symlog rewards `[B, 1]`.
-    pub reward_tensor: Option<Tensor>,
-    /// Optional device-resident 2-class done logits `[B, 2]` (`[running, terminated]`).
-    pub done_logits: Option<Tensor>,
-    /// 1-based step index after applying the action batch.
-    pub step: u64,
 }
 
 impl BatchedRolloutStep {

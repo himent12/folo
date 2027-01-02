@@ -32,21 +32,16 @@ use crate::io::{WORLD_FORMAT_SPEC, WorldWeightsMeta};
 use crate::model::{FlowWorldModel, LatentFlowWorldModel};
 use crate::vae::WorldVae;
 
-/// Summary returned when [`WorldTrainer::train`] finishes or is stopped cleanly.
-#[derive(Debug, Clone)]
-pub struct WorldTrainSummary {
-    /// Total epochs completed (including prior epochs when resumed).
-    pub epochs_completed: u32,
-    /// Total optimizer steps completed.
-    pub steps_completed: u64,
-    /// Mean training loss of the final completed epoch.
-    pub final_train_loss: WorldLoss,
-    /// Best 1-step validation PSNR observed, if validation ran.
-    pub best_val_psnr: Option<f32>,
-    /// 1-based epoch number achieving `best_val_psnr`.
-    pub best_epoch: Option<u32>,
-    /// True if training terminated early via the stop flag.
-    pub stopped: bool,
+folo_data::data_structs! {
+    /// Summary returned when [`WorldTrainer::train`] finishes or is stopped cleanly.
+    @plain Debug, Clone WorldTrainSummary {
+        pub epochs_completed: u32 => "Total epochs completed (including prior epochs when resumed).",
+        pub steps_completed: u64 => "Total optimizer steps completed.",
+        pub final_train_loss: WorldLoss => "Mean training loss of the final completed epoch.",
+        pub best_val_psnr: Option<f32> => "Best 1-step validation PSNR observed, if validation ran.",
+        pub best_epoch: Option<u32> => "1-based epoch number achieving `best_val_psnr`.",
+        pub stopped: bool => "True if training terminated early via the stop flag.",
+    }
 }
 
 type EventCallback = Box<dyn FnMut(WorldEvent) + Send>;

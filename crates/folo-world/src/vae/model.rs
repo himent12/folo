@@ -2,14 +2,14 @@
 //! [`crate::SpatialCodec`].
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, NormAct, Tensor, UnaryOp};
+use folo_core::{NormAct, Tensor, UnaryOp};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, Upsample};
 
 use super::augment::check_vae_spatial_divisible;
 use super::config::{VaeUpsample, WorldVaeConfig, validate_latent_scale};
-use crate::codec::{SpatialCodec, clone_module_structure, copy_module_weights};
+use crate::codec::SpatialCodec;
 use crate::error::{Result, WorldError};
-use crate::model::{fused_ops, match_dtype, match_dtype_into, residual_conv};
+use crate::model::{fused_ops, impl_world_module_common, match_dtype, match_dtype_into, residual_conv};
 
 /// Minimum log-variance clamp for numerical stability in `exp(0.5 * logvar)` and KL divergence.
 const LOGVAR_MIN: f32 = -20.0;
@@ -198,42 +198,11 @@ impl WorldVae {
         })
     }
 
-    /// Borrow the VAE configuration.
-    pub fn config(&self) -> &WorldVaeConfig {
-        &self.config
-    }
-
     /// Update the runtime latent normalization scale factor (`> 0.0`, invertible).
     pub fn set_latent_scale(&mut self, latent_scale: f32) -> Result<()> {
         validate_latent_scale(latent_scale, "WorldVae::set_latent_scale")?;
         self.config.latent_scale = latent_scale;
         Ok(())
-    }
-
-    /// Device on which the VAE parameters reside (`Device::Cpu` if parameterless).
-    pub fn device(&self) -> Device {
-        self.enc_stem.weight.device()
-    }
-
-    /// Floating dtype of the VAE parameters (`F32` or `F16`).
-    pub fn weight_dtype(&self) -> DType {
-        Module::dtype(self)
-    }
-
-    /// Create an independent [`WorldVae`] with the same config, device, and dtype (useful for EMA).
-    pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        clone_module_structure(
-            || Self::new(self.config.clone(), &mut Rng::seed(seed)),
-            self.weight_dtype(),
-            self.device(),
-        )
-    }
-
-    /// Create an independent [`WorldVae`] with identical weights, config, device, and dtype.
-    pub fn clone_weights(&self) -> Result<Self> {
-        let copy = self.clone_structure(0)?;
-        copy_module_weights(&copy, self)?;
-        Ok(copy)
     }
 
     fn validate_rgb_input(&self, rgb: &Tensor, op: &str) -> Result<()> {
@@ -403,3 +372,5 @@ impl SpatialCodec for WorldVae {
         self.decode_neg_one_unscaled(&z)
     }
 }
+
+impl_world_module_common!(WorldVae, WorldVaeConfig, device(self) => self.enc_stem.weight.device());

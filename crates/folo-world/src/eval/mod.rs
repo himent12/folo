@@ -8,7 +8,6 @@ mod env;
 
 use folo_api::WorldEvalReport;
 use folo_data::world::{EnvConfig, WorldDataset};
-use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, check_pos_usize};
 use crate::model::WorldModel;
@@ -25,45 +24,18 @@ fn default_eval_batch_size() -> usize {
     DEFAULT_EVAL_BATCH_SIZE
 }
 
-/// Configuration for [`WorldEvaluator`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldEvalConfig {
-    /// ODE sampling configuration used during rollouts.
-    pub sample: SampleConfig,
-    /// Autoregressive rollout horizon `H >= 1`.
-    pub horizon: usize,
-    /// Maximum episodes evaluated (`>= 1`).
-    pub max_episodes: usize,
-    /// Number of counterfactual action-sensitivity pairs (`0` skips ACS).
-    pub counterfactual_pairs: usize,
-    /// Rollout length per counterfactual branch (`>= 1` when `counterfactual_pairs > 0`).
-    pub counterfactual_horizon: usize,
-    /// Per-channel RGB tolerance for colour-signature entity tracking on built-in environments.
-    pub entity_color_tol: u8,
-    /// Deterministic evaluation seed.
-    pub seed: u64,
-    /// Number of episodes/windows evaluated in parallel via [`crate::BatchedRolloutEngine`] (`>= 1`).
-    ///
-    /// `1` runs the single-stream [`RolloutEngine`] reference path; values `> 1` batch multi-episode
-    /// rollouts, terminal-aligned probes, and counterfactual ACS pairs while preserving exact
-    /// per-episode and per-pair Philox noise parity.
-    #[serde(default = "default_eval_batch_size")]
-    pub eval_batch_size: usize,
-}
-
-impl Default for WorldEvalConfig {
-    fn default() -> Self {
-        Self {
-            sample: SampleConfig::default(),
-            horizon: 8,
-            max_episodes: 4,
-            counterfactual_pairs: 4,
-            counterfactual_horizon: 4,
-            entity_color_tol: 36,
-            seed: 42,
-            eval_batch_size: DEFAULT_EVAL_BATCH_SIZE,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`WorldEvaluator`].
+    #[serde(default)]
+    @default WorldEvalConfig {
+        pub sample: SampleConfig = SampleConfig::default() => "ODE sampling configuration used during rollouts.",
+        pub horizon: usize = 8 => "Autoregressive rollout horizon `H >= 1`.",
+        pub max_episodes: usize = 4 => "Maximum episodes evaluated (`>= 1`).",
+        pub counterfactual_pairs: usize = 4 => "Number of counterfactual action-sensitivity pairs (`0` skips ACS).",
+        pub counterfactual_horizon: usize = 4 => "Rollout length per counterfactual branch (`>= 1` when `counterfactual_pairs > 0`).",
+        pub entity_color_tol: u8 = 36 => "Per-channel RGB tolerance for colour-signature entity tracking on built-in environments.",
+        pub seed: u64 = 42 => "Deterministic evaluation seed.",
+        @def("default_eval_batch_size") pub eval_batch_size: usize = DEFAULT_EVAL_BATCH_SIZE => "Number of episodes/windows evaluated in parallel via [`crate::BatchedRolloutEngine`] (`>= 1`). `1` runs the single-stream [`RolloutEngine`] reference path; values `> 1` batch multi-episode rollouts, terminal-aligned probes, and counterfactual ACS pairs while preserving exact per-episode and per-pair Philox noise parity.",
     }
 }
 
@@ -87,19 +59,15 @@ impl WorldEvalConfig {
     }
 }
 
-/// Complete output of [`WorldEvaluator::evaluate_env`] or [`WorldEvaluator::evaluate_dataset`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct WorldEvalResult {
-    /// Wire-format [`WorldEvalReport`] (`folo-api`) ready for HTTP/CLI/Studio reporting.
-    pub report: WorldEvalReport,
-    /// Actual number of episodes scored (capped by dataset split length or `max_episodes`).
-    pub episodes_evaluated: usize,
-    /// Mean Euclidean entity centroid error in pixels (populated for built-in environments).
-    pub mean_centroid_err_px: Option<f32>,
-    /// Mean active entity visibility recall in `[0, 1]` (populated for built-in environments).
-    pub entity_presence_recall: Option<f32>,
-    /// Mean temporal motion-delta error across rollout steps.
-    pub mean_motion_delta_error: f32,
+folo_data::data_structs! {
+    /// Complete output of [`WorldEvaluator::evaluate_env`] or [`WorldEvaluator::evaluate_dataset`].
+    @plain Debug, Clone, PartialEq WorldEvalResult {
+        pub report: WorldEvalReport => "Wire-format [`WorldEvalReport`] (`folo-api`) ready for HTTP/CLI/Studio reporting.",
+        pub episodes_evaluated: usize => "Actual number of episodes scored (capped by dataset split length or `max_episodes`).",
+        pub mean_centroid_err_px: Option<f32> => "Mean Euclidean entity centroid error in pixels (populated for built-in environments).",
+        pub entity_presence_recall: Option<f32> => "Mean active entity visibility recall in `[0, 1]` (populated for built-in environments).",
+        pub mean_motion_delta_error: f32 => "Mean temporal motion-delta error across rollout steps.",
+    }
 }
 
 /// Stateless evaluator running autoregressive rollouts, counterfactual probes, entity tracking, and

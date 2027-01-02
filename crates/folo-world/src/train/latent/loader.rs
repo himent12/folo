@@ -18,23 +18,17 @@ struct WindowSpec {
     c_last: usize,
 }
 
-/// Sampling options for cached, stride-one latent sequences.
-#[derive(Clone)]
-pub struct LatentLoaderConfig {
-    /// Maximum number of windows per batch.
-    pub batch_size: usize,
-    /// Context frame count including any self-forcing prefix.
-    pub context_len: usize,
-    /// Number of supervised transitions.
-    pub rollout_len: usize,
-    /// Shuffle and horizontal flip seed.
-    pub seed: u64,
-    /// Flip probability and action remapping.
-    pub augment: SequenceAugmentConfig,
-    /// Multiplier for a window containing a terminal transition.
-    pub terminal_oversample: usize,
-    /// Upper bound on the multiplier for a window containing a rare class.
-    pub rare_class_oversample: usize,
+folo_data::data_structs! {
+    /// Sampling options for cached, stride-one latent sequences.
+    @plain Clone LatentLoaderConfig {
+        pub batch_size: usize => "Maximum number of windows per batch.",
+        pub context_len: usize => "Context frame count including any self-forcing prefix.",
+        pub rollout_len: usize => "Number of supervised transitions.",
+        pub seed: u64 => "Shuffle and horizontal flip seed.",
+        pub augment: SequenceAugmentConfig => "Flip probability and action remapping.",
+        pub terminal_oversample: usize => "Multiplier for a window containing a terminal transition.",
+        pub rare_class_oversample: usize => "Upper bound on the multiplier for a window containing a rare class.",
+    }
 }
 
 type EpisodeBoxes = Vec<Vec<Vec<FrameBox>>>;

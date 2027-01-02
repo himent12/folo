@@ -6,10 +6,13 @@
 //! before the timing starts, so they come from the memory of the operating system: the last column says what a drive
 //! has to deliver for the cache to be faster than decoding when they do not. `--work` is where the cache goes.
 
+mod common;
+
+use common::{arg_usize_strict, arg_val, generated_photo, median_f64, sorted_image_paths};
 use folo_data::disk_cache::{CachedDataset, DiskCacheOptions, DiskImageCache};
 use folo_data::{
-    AugmentConfig, DataLoader, Dataset, FileDataset, Image, ImageEntry, ImageFormat, LoaderConfig, Split,
-    is_image_path, read_image, write_image,
+    AugmentConfig, DataLoader, Dataset, FileDataset, ImageEntry, ImageFormat, LoaderConfig, Split,
+    read_image, write_image,
 };
 use folo_test_support::TestDir;
 use std::hint::black_box;
@@ -17,25 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-
-/// Soft shapes with a little noise, which compress about as well as a photo.
-fn generated(seed: usize, (w, h): (usize, usize)) -> Image {
-    let mut noise = seed as u32 + 1;
-    let data = (0..w * h * 3).map(|i| {
-        let (x, y, c) = ((i / 3 % w) as f32, (i / 3 / w) as f32, i % 3);
-        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let wave = (x * 0.02 + seed as f32).sin() * (y * 0.03 + c as f32).cos();
-        let edge =
-            if ((x / 60.0) as usize + (y / 45.0) as usize + seed).is_multiple_of(3) { 40.0 } else { 0.0 };
-        (110.0 + 60.0 * wave + edge + (noise >> 29) as f32) as u8
-    });
-    Image { width: w as u32, height: h as u32, data: data.collect() }
-}
-
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
 
 /// Seconds that `threads` threads take to load every path once, each as the data loader's workers do.
 fn pass(paths: &[PathBuf], threads: usize, load: &(dyn Fn(&Path) + Sync)) -> f64 {
@@ -57,32 +41,25 @@ fn pass(paths: &[PathBuf], threads: usize, load: &(dyn Fn(&Path) + Sync)) -> f64
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
-    let number = |name: &str, default: usize| value(name).map_or(default, |v| v.parse().expect(name));
-    let (count, rounds) = (number("--count", 200).max(1), number("--rounds", 9).max(1));
-    let threads: Vec<usize> = value("--threads")
-        .map_or("1,8", String::as_str)
+    let (count, rounds) =
+        (arg_usize_strict(&args, "--count", 200).max(1), arg_usize_strict(&args, "--rounds", 9).max(1));
+    let threads: Vec<usize> = arg_val(&args, "--threads")
+        .unwrap_or("1,8")
         .split(',')
         .map(|n| n.parse().expect("--threads"))
         .collect();
-    let work = match value("--work") {
+    let work = match arg_val(&args, "--work") {
         Some(dir) => TestDir::at(Path::new(dir).join("folo-bench-disk-cache")),
         None => TestDir::new("bench-disk-cache"),
     };
 
-    let sets: Vec<(String, Vec<PathBuf>)> = match value("--images") {
-        Some(dir) => {
-            let files = std::fs::read_dir(dir).expect(dir).map(|e| e.expect(dir).path());
-            let mut paths: Vec<_> = files.filter(|p| is_image_path(p)).collect();
-            paths.sort();
-            paths.truncate(count);
-            vec![("photos".into(), paths)]
-        }
+    let sets: Vec<(String, Vec<PathBuf>)> = match arg_val(&args, "--images") {
+        Some(dir) => vec![("photos".into(), sorted_image_paths(dir, count))],
         None => [(640, 480), (1280, 720), (1920, 1080)]
             .map(|(w, h)| {
                 let write = |i| {
                     let path = work.join(format!("{w}x{h}-{i}.jpg"));
-                    write_image(&generated(i, (w, h)), &path, ImageFormat::Jpeg(90)).unwrap();
+                    write_image(&generated_photo(i, (w, h)), &path, ImageFormat::Jpeg(90)).unwrap();
                     // The cache does not store files that have just changed.
                     let hour_ago = SystemTime::now() - Duration::from_secs(3600);
                     std::fs::File::options().write(true).open(&path).unwrap().set_modified(hour_ago).unwrap();
@@ -124,7 +101,7 @@ fn main() {
                         hit.push(b);
                     }
                 }
-                let (decode, hit) = (median(decode), median(hit));
+                let (decode, hit) = (median_f64(decode, false), median_f64(hit, false));
                 let per_image = |seconds: f64| seconds * 1e3 / paths.len() as f64;
                 println!(
                     "| {name} | {} | {threads} | {:.3} ms | {:.3} ms | {:.1}x | {:.0} KB, was {:.0} KB | {:.0} MB/s |",
@@ -172,7 +149,7 @@ fn main() {
                     }
                 }
             }
-            let [plain, disk] = rates.map(median);
+            let [plain, disk] = rates.map(|v| median_f64(v, false));
             println!(
                 "| {name} | {batches} | {plain:.0} images/s | {disk:.0} images/s | {:.2}x |",
                 disk / plain

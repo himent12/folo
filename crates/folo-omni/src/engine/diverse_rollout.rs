@@ -21,7 +21,6 @@ use folo_data::Image;
 use folo_data::world::Action;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::SampleConfig;
-use serde::{Deserialize, Serialize};
 
 use crate::error::{
     OmniError, Result, builder_setters, check_ge1, check_mul_usize, check_range_usize, ensure_omni,
@@ -42,70 +41,36 @@ const MAX_ORTHO_REDRAWS: usize = 8;
 /// Domain-separation salt mixed into per-step RNG seeds for [`sample_diverse_futures`].
 const DIVERSE_STEP_SEED_SALT: u64 = 0x4449_5645; // "DIVE"
 
-/// Variance-reduction noise ensemble strategy for multi-future Rectified Flow rollouts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiverseNoiseStrategy {
-    /// Standard i.i.d. `N(0, I)` Gaussian noise across all `K` branches.
-    #[default]
-    Independent,
-    /// Antithetic pairs `(z, -z)` across branches; if `K` is odd, the final branch is an
-    /// independent `N(0, I)` draw.
-    Antithetic,
-    /// Gram-Schmidt orthonormalized Gaussian rows across flattened `[C * H * W]` vectors in blocks
-    /// of up to `D = C * H * W`, each rescaled by its original finite i.i.d. Gaussian L2 norm
-    /// `||g_k||_2` so every branch preserves marginal `N(0, I)` radial statistics in exact arithmetic
-    /// (subject to float rounding and degenerate-direction fallbacks) while any two branches in the
-    /// same block satisfy `cos(z_i, z_j) == 0`.
-    Orthogonal,
-    /// Combines [`Self::Antithetic`] and [`Self::Orthogonal`]: generates `m = K.div_ceil(2)`
-    /// blockwise orthogonal Gaussian vectors via [`Self::Orthogonal`] and pairs each `v_i` with
-    /// `-v_i` to fill `K` slots — yielding exact zero sample mean for even `K` and orthogonality
-    /// across distinct pairs within each block of up to `D` base vectors.
-    AntitheticOrthogonal,
+folo_data::data_enums! {
+    /// Variance-reduction noise ensemble strategy for multi-future Rectified Flow rollouts.
+    #[serde(rename_all = "snake_case")]
+    [Default] DiverseNoiseStrategy {
+        #[default] Independent => "Standard i.i.d. `N(0, I)` Gaussian noise across all `K` branches.",
+        Antithetic => "Antithetic pairs `(z, -z)` across branches; if `K` is odd, the final branch is an independent `N(0, I)` draw.",
+        Orthogonal => "Gram-Schmidt orthonormalized Gaussian rows across flattened `[C * H * W]` vectors in blocks of up to `D = C * H * W`, each rescaled by its original finite i.i.d. Gaussian L2 norm `||g_k||_2` so every branch preserves marginal `N(0, I)` radial statistics in exact arithmetic (subject to float rounding and degenerate-direction fallbacks) while any two branches in the same block satisfy `cos(z_i, z_j) == 0`.",
+        AntitheticOrthogonal => "Combines [`Self::Antithetic`] and [`Self::Orthogonal`]: generates `m = K.div_ceil(2)` blockwise orthogonal Gaussian vectors via [`Self::Orthogonal`] and pairs each `v_i` with `-v_i` to fill `K` slots — yielding exact zero sample mean for even `K` and orthogonality across distinct pairs within each block of up to `D` base vectors.",
+    }
 }
 
-/// Configuration for [`sample_diverse_futures`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DiverseFutureConfig {
-    /// Number of parallel future trajectories `K` to roll out in a single batch (`1..=64`, default `4`).
-    pub num_futures: usize,
-    /// Autoregressive rollout horizon in environment steps (`1..=64`, default `1`).
-    pub horizon: usize,
-    /// Initial noise correlation strategy across the `K` branches (default
-    /// [`DiverseNoiseStrategy::AntitheticOrthogonal`]).
-    pub strategy: DiverseNoiseStrategy,
-    /// Base RNG seed for deterministic noise generation (default `0`).
-    pub seed: u64,
-    /// Whether to decode RGB frames via `model.codec()` in addition to detections (default `false`).
-    pub decode_frames: bool,
-}
-
-impl Default for DiverseFutureConfig {
-    fn default() -> Self {
-        Self {
-            num_futures: 4,
-            horizon: 1,
-            strategy: DiverseNoiseStrategy::AntitheticOrthogonal,
-            seed: 0,
-            decode_frames: false,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`sample_diverse_futures`].
+    #[serde(default)]
+    @default DiverseFutureConfig {
+        pub num_futures: usize = 4 => "Number of parallel future trajectories `K` to roll out in a single batch (`1..=64`, default `4`).",
+        pub horizon: usize = 1 => "Autoregressive rollout horizon in environment steps (`1..=64`, default `1`).",
+        pub strategy: DiverseNoiseStrategy = DiverseNoiseStrategy::AntitheticOrthogonal => "Initial noise correlation strategy across the `K` branches (default [`DiverseNoiseStrategy::AntitheticOrthogonal`]).",
+        pub seed: u64 = 0 => "Base RNG seed for deterministic noise generation (default `0`).",
+        pub decode_frames: bool = false => "Whether to decode RGB frames via `model.codec()` in addition to detections (default `false`).",
     }
 }
 
 impl DiverseFutureConfig {
     builder_setters! {
-        /// Set the number of parallel futures `K` (`1..=64`).
-        with_num_futures(num_futures: usize);
-        /// Set the autoregressive rollout horizon (`1..=64`).
-        with_horizon(horizon: usize);
-        /// Set the variance-reduction [`DiverseNoiseStrategy`].
-        with_strategy(strategy: DiverseNoiseStrategy);
-        /// Set the deterministic base RNG seed.
-        with_seed(seed: u64);
-        /// Toggle RGB frame decoding (`decode_frames`).
-        with_decode_frames(decode_frames: bool);
+        with_num_futures(num_futures: usize) => "Set the number of parallel futures `K` (`1..=64`).";
+        with_horizon(horizon: usize) => "Set the autoregressive rollout horizon (`1..=64`).";
+        with_strategy(strategy: DiverseNoiseStrategy) => "Set the variance-reduction [`DiverseNoiseStrategy`].";
+        with_seed(seed: u64) => "Set the deterministic base RNG seed.";
+        with_decode_frames(decode_frames: bool) => "Toggle RGB frame decoding (`decode_frames`).";
     }
 
     /// Validate that `num_futures` and `horizon` lie in `1..=64`.
@@ -116,44 +81,25 @@ impl DiverseFutureConfig {
     }
 }
 
-/// Dispersion and angular-diversity diagnostics measured across the `K` sampled futures.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DiverseFutureMetrics {
-    /// Mean pairwise L2 distance between the `K` final-step predicted state tensors in `F32`
-    /// (`0.0` when `K == 1`).
-    pub mean_pairwise_l2: f32,
-    /// Mean absolute cosine similarity across all unordered pairs `(i, j)` (`i < j`) of initial
-    /// step-0 noise draws (`0.0` when `K == 1`).
-    ///
-    /// For [`DiverseNoiseStrategy::Orthogonal`] (`K <= D`) this is `~0.0`; for
-    /// [`DiverseNoiseStrategy::AntitheticOrthogonal`] (`K.div_ceil(2) <= D`) cross-pair cosines
-    /// are `0.0` while the `K / 2` antithetic pairs have `cos = -1.0` (`|cos| = 1.0`), yielding
-    /// `(K / 2) / (K * (K - 1) / 2)`.
-    pub mean_noise_abs_cosine: f32,
-    /// Mean symmetric pairwise nearest-box centroid L2 distance (in pixel coordinates) across the
-    /// `K` branches' final-step detections (`0.0` when `K == 1` or when no pair has detections in
-    /// both branches).
-    pub box_centroid_dispersion: f32,
+folo_data::data_structs! {
+    /// Dispersion and angular-diversity diagnostics measured across the `K` sampled futures.
+    DiverseFutureMetrics {
+        pub mean_pairwise_l2: f32 => "Mean pairwise L2 distance between the `K` final-step predicted state tensors in `F32` (`0.0` when `K == 1`).",
+        pub mean_noise_abs_cosine: f32 => "Mean absolute cosine similarity across all unordered pairs `(i, j)` (`i < j`) of initial step-0 noise draws (`0.0` when `K == 1`). For [`DiverseNoiseStrategy::Orthogonal`] (`K <= D`) this is `~0.0`; for [`DiverseNoiseStrategy::AntitheticOrthogonal`] (`K.div_ceil(2) <= D`) cross-pair cosines are `0.0` while the `K / 2` antithetic pairs have `cos = -1.0` (`|cos| = 1.0`), yielding `(K / 2) / (K * (K - 1) / 2)`.",
+        pub box_centroid_dispersion: f32 => "Mean symmetric pairwise nearest-box centroid L2 distance (in pixel coordinates) across the `K` branches' final-step detections (`0.0` when `K == 1` or when no pair has detections in both branches).",
+    }
 }
 
-/// Result of a variance-reduced multi-future rollout from [`sample_diverse_futures`].
-#[derive(Debug, Clone)]
-pub struct DiverseFutureResult {
-    /// Variance-reduction noise strategy used to generate the ensemble.
-    pub strategy: DiverseNoiseStrategy,
-    /// Predicted object detections indexed as `[branch][horizon_step]` in pixel coordinates.
-    pub branch_detections: Vec<Vec<Vec<Detection>>>,
-    /// Optional predicted scalar rewards indexed as `[branch][horizon_step]` when the model has a
-    /// reward/done head.
-    pub branch_rewards: Option<Vec<Vec<f32>>>,
-    /// Optional predicted termination probabilities `P(terminated)` in `[0, 1]` indexed as
-    /// `[branch][horizon_step]` when the model has a reward/done head.
-    pub branch_done_probs: Option<Vec<Vec<f32>>>,
-    /// Optional decoded RGB frames indexed as `[branch][horizon_step]` when
-    /// [`DiverseFutureConfig::decode_frames`] is `true`.
-    pub branch_frames: Option<Vec<Vec<Image>>>,
-    /// Dispersion and angular-diversity diagnostics across the `K` futures.
-    pub metrics: DiverseFutureMetrics,
+folo_data::data_structs! {
+    /// Result of a variance-reduced multi-future rollout from [`sample_diverse_futures`].
+    @plain Debug, Clone DiverseFutureResult {
+        pub strategy: DiverseNoiseStrategy => "Variance-reduction noise strategy used to generate the ensemble.",
+        pub branch_detections: Vec<Vec<Vec<Detection>>> => "Predicted object detections indexed as `[branch][horizon_step]` in pixel coordinates.",
+        pub branch_rewards: Option<Vec<Vec<f32>>> => "Optional predicted scalar rewards indexed as `[branch][horizon_step]` when the model has a reward/done head.",
+        pub branch_done_probs: Option<Vec<Vec<f32>>> => "Optional predicted termination probabilities `P(terminated)` in `[0, 1]` indexed as `[branch][horizon_step]` when the model has a reward/done head.",
+        pub branch_frames: Option<Vec<Vec<Image>>> => "Optional decoded RGB frames indexed as `[branch][horizon_step]` when [`DiverseFutureConfig::decode_frames`] is `true`.",
+        pub metrics: DiverseFutureMetrics => "Dispersion and angular-diversity diagnostics across the `K` futures.",
+    }
 }
 
 #[inline]

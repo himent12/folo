@@ -70,27 +70,18 @@ fn select_future_pyramid_eval(cfg: &SampleConfig) -> (usize, EvalStage) {
     chosen
 }
 
-/// Device-resident output of one [`sample_next_frame_omni`] ODE integration pass.
-/// In antithetic mode the endpoint, heads, memory and future features
-/// are averaged across two trajectories before the frame is finalized.
-#[derive(Debug, Clone)]
-pub struct OmniSampleOutput {
-    /// Sampled next frame/latent `[B, C_z, H_op, W_op]` (clamped to `[-1.0, 1.0]` when
-    /// `cfg.clamp_output` is set and the model uses the pixel identity codec). Includes
-    /// the local RGB correction when `cfg.uses_rgb_feedback()` is true.
-    pub frame: Tensor,
-    /// Pre-clamp ODE output `[B, C_z, H_op, W_op]` preserving non-finites for divergence checks.
-    pub raw_frame: Tensor,
-    /// Optional symlog reward `[B, 1]` from the final conditioned evaluation.
-    pub reward: Option<Tensor>,
-    /// Optional 2-class done logits `[B, 2]` (`[running, done]`) from the final conditioned evaluation.
-    pub done_logits: Option<Tensor>,
-    /// Optional updated recurrent spatial memory `[B, C_mem, H_op/8, W_op/8]` from the final
-    /// conditioned evaluation (all ODE substeps read the same incoming `h_{t-1}`).
-    pub memory: Option<Tensor>,
-    /// Optional World → Vision [`FuturePyramid`] emitted on the last conditioned ODE evaluation
-    /// with `t <= 0.5` when `emit_future == true`.
-    pub future_pyramid: Option<FuturePyramid>,
+folo_data::data_structs! {
+    /// Device-resident output of one [`sample_next_frame_omni`] ODE integration pass.
+    /// In antithetic mode the endpoint, heads, memory and future features
+    /// are averaged across two trajectories before the frame is finalized.
+    @plain Debug, Clone OmniSampleOutput {
+        pub frame: Tensor => "Sampled next frame/latent `[B, C_z, H_op, W_op]` (clamped to `[-1.0, 1.0]` when `cfg.clamp_output` is set and the model uses the pixel identity codec). Includes the local RGB correction when `cfg.uses_rgb_feedback()` is true.",
+        pub raw_frame: Tensor => "Pre-clamp ODE output `[B, C_z, H_op, W_op]` preserving non-finites for divergence checks.",
+        pub reward: Option<Tensor> => "Optional symlog reward `[B, 1]` from the final conditioned evaluation.",
+        pub done_logits: Option<Tensor> => "Optional 2-class done logits `[B, 2]` (`[running, done]`) from the final conditioned evaluation.",
+        pub memory: Option<Tensor> => "Optional updated recurrent spatial memory `[B, C_mem, H_op/8, W_op/8]` from the final conditioned evaluation (all ODE substeps read the same incoming `h_{t-1}`).",
+        pub future_pyramid: Option<FuturePyramid> => "Optional World → Vision [`FuturePyramid`] emitted on the last conditioned ODE evaluation with `t <= 0.5` when `emit_future == true`.",
+    }
 }
 
 #[derive(Clone, Copy)]

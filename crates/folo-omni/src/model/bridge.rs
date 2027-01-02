@@ -15,28 +15,21 @@ use super::ops::{ConvGnSilu, match_dtype, safe_groups, spatial_max_safe};
 use crate::config::{MAX_BRIDGE_LOOPS, OmniModelConfig};
 use crate::error::{Result, ensure_omni};
 
-/// Perception summary extracted ONCE per environment step outside the ODE substep loop.
-///
-/// Consumed by [`ObjectPriorInjector`] (Vision → World conditioning) and [`super::dynamics::OmniRewardDoneHead`]
-/// (object-grounded reward/done estimation).
-#[derive(Debug, Clone)]
-pub struct OmniPerceptionContext {
-    /// Latest frame P3 neck features `[B, neck_c3, H/8, W/8]`.
-    pub n3: Tensor,
-    /// Latest frame P4 neck features `[B, neck_c4, H/16, W/16]`.
-    pub n4: Tensor,
-    /// Latest frame P5 neck features `[B, neck_c5, H/32, W/32]`.
-    pub n5: Tensor,
-    /// Latest frame P3 class saliency map `sigmoid(cls_logits_3)` `[B, num_classes, H/8, W/8]`.
-    pub s3: Tensor,
-    /// Latest frame P4 class saliency map `sigmoid(cls_logits_4)` `[B, num_classes, H/16, W/16]`.
-    pub s4: Tensor,
-    /// Latest frame P5 class saliency map `sigmoid(cls_logits_5)` `[B, num_classes, H/32, W/32]`.
-    pub s5: Tensor,
-    /// Temporal P3 feature motion `n3_last - n3_prev` (or zeros when `context_len == 1`) `[B, neck_c3, H/8, W/8]`.
-    pub delta_n3: Tensor,
-    /// Global P5 scene descriptor `cat[GAP(p5), GMP(p5)]` `[B, 2 * enc_c5]`.
-    pub scene_vec: Tensor,
+folo_data::data_structs! {
+    /// Perception summary extracted ONCE per environment step outside the ODE substep loop.
+    ///
+    /// Consumed by [`ObjectPriorInjector`] (Vision → World conditioning) and [`super::dynamics::OmniRewardDoneHead`]
+    /// (object-grounded reward/done estimation).
+    @plain Debug, Clone OmniPerceptionContext {
+        pub n3: Tensor => "Latest frame P3 neck features `[B, neck_c3, H/8, W/8]`.",
+        pub n4: Tensor => "Latest frame P4 neck features `[B, neck_c4, H/16, W/16]`.",
+        pub n5: Tensor => "Latest frame P5 neck features `[B, neck_c5, H/32, W/32]`.",
+        pub s3: Tensor => "Latest frame P3 class saliency map `sigmoid(cls_logits_3)` `[B, num_classes, H/8, W/8]`.",
+        pub s4: Tensor => "Latest frame P4 class saliency map `sigmoid(cls_logits_4)` `[B, num_classes, H/16, W/16]`.",
+        pub s5: Tensor => "Latest frame P5 class saliency map `sigmoid(cls_logits_5)` `[B, num_classes, H/32, W/32]`.",
+        pub delta_n3: Tensor => "Temporal P3 feature motion `n3_last - n3_prev` (or zeros when `context_len == 1`) `[B, neck_c3, H/8, W/8]`.",
+        pub scene_vec: Tensor => "Global P5 scene descriptor `cat[GAP(p5), GMP(p5)]` `[B, 2 * enc_c5]`.",
+    }
 }
 
 impl OmniPerceptionContext {

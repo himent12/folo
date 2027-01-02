@@ -10,7 +10,6 @@ use folo_data::Image;
 use folo_data::world::Action;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{BatchedNoiseMode, OdeSolver, SampleConfig};
-use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result, builder_setters, check_fields, ensure_omni, pub_accessors};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
@@ -25,77 +24,43 @@ pub use cluster::{
     cluster_trajectories, compute_horizon_consensus, compute_latent_spread, trajectory_distance,
 };
 
-/// Initial noise sampling strategy across the `K` parallel futures of [`MultiFutureForecaster`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FutureNoiseStrategy {
-    /// Independent standard normal draws `z0 ~ N(0, I)` for every branch `0..K`.
-    Independent,
-    /// Antithetic variate pairing `(z_i, -z_i)` for branch pairs `(2i, 2i + 1)` (with an
-    /// independent draw on the final branch when `K` is odd). Guarantees exact symmetry in initial
-    /// noise space, reducing Monte Carlo variance for monotone/odd functionals of `z0` (note: if
-    /// outcome selection depends only on `|z0|`, paired draws can enter the same basin and have
-    /// higher variance than independent draws).
-    #[default]
-    Antithetic,
+folo_data::data_enums! {
+    /// Initial noise sampling strategy across the `K` parallel futures of [`MultiFutureForecaster`].
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] FutureNoiseStrategy {
+        Independent => "Independent standard normal draws `z0 ~ N(0, I)` for every branch `0..K`.",
+        #[default] Antithetic => "Antithetic variate pairing `(z_i, -z_i)` for branch pairs `(2i, 2i + 1)` (with an independent draw on the final branch when `K` is odd). Guarantees exact symmetry in initial noise space, reducing Monte Carlo variance for monotone/odd functionals of `z0` (note: if outcome selection depends only on `|z0|`, paired draws can enter the same basin and have higher variance than independent draws).",
+    }
+    /// Source features decoded into per-branch future object detections by [`MultiFutureForecaster`].
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] FutureDecodeSource {
+        #[default] ResolvedFrame => "Extract each branch's committed ODE output `x_1` (`c_last`, `[K, C_z, H_op, W_op]`) and run ONE batched `FoloOmniModel::forward_vision_inner(&c_last, None, true)` pass — eliminating `t <= 0.5` half-commitment blur on multimodal branches while working identically for both pixel-space and latent-space models.",
+        FuturePyramid => "Decode detections directly from the dynamics `FuturePyramid` tapped at `t <= 0.5` via [`BatchedOmniRolloutEngine::decode_branch_detections`] (zero vision encoder re-encode).",
+    }
 }
 
-/// Source features decoded into per-branch future object detections by [`MultiFutureForecaster`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FutureDecodeSource {
-    /// Extract each branch's committed ODE output `x_1` (`c_last`, `[K, C_z, H_op, W_op]`) and run
-    /// ONE batched `FoloOmniModel::forward_vision_inner(&c_last, None, true)` pass — eliminating
-    /// `t <= 0.5` half-commitment blur on multimodal branches while working identically for both
-    /// pixel-space and latent-space models.
-    #[default]
-    ResolvedFrame,
-    /// Decode detections directly from the dynamics `FuturePyramid` tapped at `t <= 0.5` via
-    /// [`BatchedOmniRolloutEngine::decode_branch_detections`] (zero vision encoder re-encode).
-    FuturePyramid,
-}
-
-/// Configuration for [`MultiFutureForecaster`].
-#[derive(Debug, Clone)]
-pub struct MultiFutureConfig {
-    /// Number of parallel stochastic future trajectories `K >= 1` (default `8`).
-    pub num_futures: usize,
-    /// Rectified Flow ODE sampling config (default: 4-step Euler with `deterministic_init = false`).
-    pub sample: SampleConfig,
-    /// Noise pairing strategy across the `K` branches (default [`FutureNoiseStrategy::Antithetic`]).
-    pub noise_strategy: FutureNoiseStrategy,
-    /// Feature source used for per-branch future detection decoding (default [`FutureDecodeSource::ResolvedFrame`]).
-    pub decode_source: FutureDecodeSource,
-    /// Allow `sample.num_steps == 1` when `num_futures > 1` (default `false` to prevent silent
-    /// 1-step `t = 0` conditional-expectation mode collapse).
-    pub allow_one_step: bool,
-    /// Maximum average normalized trajectory distance for merging branches into the same
-    /// [`OutcomeMode`] (default `0.15`, finite and `>= 0.0`).
-    pub cluster_distance_threshold: f64,
-    /// NMS post-processing config for per-branch future detections.
-    pub nms: NmsConfig,
-    /// IoU quality score fusion exponent in `[0.0, 1.0]` (default `0.5`).
-    pub iou_alpha: f32,
-    /// When `true`, also decode RGB [`Image`]s for every branch and horizon step (default `false`).
-    pub decode_frames: bool,
-    /// Base Philox seed for stochastic noise draws (default `0`).
-    pub seed: u64,
-}
-
-impl Default for MultiFutureConfig {
-    fn default() -> Self {
-        Self {
-            num_futures: 8,
-            sample: SampleConfig::new(OdeSolver::Euler, 4).with_deterministic_init(false),
-            noise_strategy: FutureNoiseStrategy::Antithetic,
-            decode_source: FutureDecodeSource::ResolvedFrame,
-            allow_one_step: false,
-            cluster_distance_threshold: 0.15,
-            nms: NmsConfig::default(),
-            iou_alpha: 0.5,
-            decode_frames: false,
-            seed: 0,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`MultiFutureForecaster`].
+    @default @plain Debug, Clone MultiFutureConfig {
+        pub num_futures: usize = 8 => "Number of parallel stochastic future trajectories `K >= 1` (default `8`).",
+        pub sample: SampleConfig = SampleConfig::new(OdeSolver::Euler, 4).with_deterministic_init(false) => "Rectified Flow ODE sampling config (default: 4-step Euler with `deterministic_init = false`).",
+        pub noise_strategy: FutureNoiseStrategy = FutureNoiseStrategy::Antithetic => "Noise pairing strategy across the `K` branches (default [`FutureNoiseStrategy::Antithetic`]).",
+        pub decode_source: FutureDecodeSource = FutureDecodeSource::ResolvedFrame => "Feature source used for per-branch future detection decoding (default [`FutureDecodeSource::ResolvedFrame`]).",
+        pub allow_one_step: bool => "Allow `sample.num_steps == 1` when `num_futures > 1` (default `false` to prevent silent 1-step `t = 0` conditional-expectation mode collapse).",
+        pub cluster_distance_threshold: f64 = 0.15 => "Maximum average normalized trajectory distance for merging branches into the same [`OutcomeMode`] (default `0.15`, finite and `>= 0.0`).",
+        pub nms: NmsConfig => "NMS post-processing config for per-branch future detections.",
+        pub iou_alpha: f32 = 0.5 => "IoU quality score fusion exponent in `[0.0, 1.0]` (default `0.5`).",
+        pub decode_frames: bool => "When `true`, also decode RGB [`Image`]s for every branch and horizon step (default `false`).",
+        pub seed: u64 => "Base Philox seed for stochastic noise draws (default `0`).",
+    }
+    /// Complete multimodal forecast produced by [`MultiFutureForecaster::forecast`].
+    @plain Debug, Clone MultiFutureForecast {
+        pub num_futures: usize => "Number of sampled parallel futures `K`.",
+        pub horizon: usize => "Number of forecasted future steps `H`.",
+        pub resolution: [u32; 2] => "Pixel resolution `[width, height]` of decoded detections.",
+        pub branches: Vec<FutureBranch> => "All `K` sampled trajectory branches (`len == num_futures`).",
+        pub modes: Vec<OutcomeMode> => "Clustered plausible outcome modes sorted by descending probability.",
+        pub consensus: Vec<HorizonConsensus> => "Per-horizon ensemble consensus and uncertainty summaries (`len == horizon`).",
     }
 }
 
@@ -107,26 +72,16 @@ impl MultiFutureConfig {
     }
 
     builder_setters! {
-        /// Set the number of parallel future branches `K >= 1`.
-        with_num_futures(num_futures: usize);
-        /// Set the Rectified Flow ODE sampling config.
-        with_sample(sample: SampleConfig);
-        /// Set the initial noise strategy (`Independent` or `Antithetic`).
-        with_noise_strategy(noise_strategy: FutureNoiseStrategy);
-        /// Set the detection decode source (`ResolvedFrame` or `FuturePyramid`).
-        with_decode_source(decode_source: FutureDecodeSource);
-        /// Override the 1-step conditional-mean guard when `num_futures > 1`.
-        with_allow_one_step(allow_one_step: bool);
-        /// Set the normalized trajectory distance threshold for mode clustering.
-        with_cluster_distance_threshold(cluster_distance_threshold: f64);
-        /// Set the NMS config for per-branch detections.
-        with_nms(nms: NmsConfig);
-        /// Set the IoU score fusion exponent in `[0.0, 1.0]`.
-        with_iou_alpha(iou_alpha: f32);
-        /// Enable or disable RGB frame decoding for every branch step.
-        with_decode_frames(decode_frames: bool);
-        /// Set the base RNG seed for stochastic branch draws.
-        with_seed(seed: u64);
+        with_num_futures(num_futures: usize) => "Set the number of parallel future branches `K >= 1`.";
+        with_sample(sample: SampleConfig) => "Set the Rectified Flow ODE sampling config.";
+        with_noise_strategy(noise_strategy: FutureNoiseStrategy) => "Set the initial noise strategy (`Independent` or `Antithetic`).";
+        with_decode_source(decode_source: FutureDecodeSource) => "Set the detection decode source (`ResolvedFrame` or `FuturePyramid`).";
+        with_allow_one_step(allow_one_step: bool) => "Override the 1-step conditional-mean guard when `num_futures > 1`.";
+        with_cluster_distance_threshold(cluster_distance_threshold: f64) => "Set the normalized trajectory distance threshold for mode clustering.";
+        with_nms(nms: NmsConfig) => "Set the NMS config for per-branch detections.";
+        with_iou_alpha(iou_alpha: f32) => "Set the IoU score fusion exponent in `[0.0, 1.0]`.";
+        with_decode_frames(decode_frames: bool) => "Enable or disable RGB frame decoding for every branch step.";
+        with_seed(seed: u64) => "Set the base RNG seed for stochastic branch draws.";
     }
 
     /// Strictly validate every configuration invariant, rejecting deterministic collapse configs.
@@ -157,23 +112,6 @@ impl MultiFutureConfig {
         );
         Ok(())
     }
-}
-
-/// Complete multimodal forecast produced by [`MultiFutureForecaster::forecast`].
-#[derive(Debug, Clone)]
-pub struct MultiFutureForecast {
-    /// Number of sampled parallel futures `K`.
-    pub num_futures: usize,
-    /// Number of forecasted future steps `H`.
-    pub horizon: usize,
-    /// Pixel resolution `[width, height]` of decoded detections.
-    pub resolution: [u32; 2],
-    /// All `K` sampled trajectory branches (`len == num_futures`).
-    pub branches: Vec<FutureBranch>,
-    /// Clustered plausible outcome modes sorted by descending probability.
-    pub modes: Vec<OutcomeMode>,
-    /// Per-horizon ensemble consensus and uncertainty summaries (`len == horizon`).
-    pub consensus: Vec<HorizonConsensus>,
 }
 
 /// Deterministically sample a `[num_futures, c_z, h, w]` initial Gaussian noise tensor `z0`
@@ -313,20 +251,13 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
     }
 
     pub_accessors! {
-        /// Active multimodal forecasting configuration.
-        ref config => cfg: MultiFutureConfig;
-        /// Borrow the underlying [`BatchedOmniRolloutEngine`].
-        ref engine => engine: BatchedOmniRolloutEngine<M>;
-        /// Mutably borrow the underlying [`BatchedOmniRolloutEngine`].
-        mut engine_mut => engine: BatchedOmniRolloutEngine<M>;
-        /// Borrow the underlying [`OmniModel`].
-        call model => engine.model() -> &M;
-        /// Number of dynamics ODE steps answered from a cached GPU [`folo_gpu::ForwardPlans`] replay.
-        call plan_replays => engine.plan_replays() -> u64;
-        /// Number of Stage-1 perception/prior passes answered from a cached GPU plan replay.
-        call perception_plan_replays => engine.perception_plan_replays() -> u64;
-        /// Number of `FuturePyramid` detection head passes answered from a cached GPU plan replay.
-        call future_head_plan_replays => engine.future_head_plan_replays() -> u64;
+        ref config => cfg: MultiFutureConfig = "Active multimodal forecasting configuration.";
+        ref engine => engine: BatchedOmniRolloutEngine<M> = "Borrow the underlying [`BatchedOmniRolloutEngine`].";
+        mut engine_mut => engine: BatchedOmniRolloutEngine<M> = "Mutably borrow the underlying [`BatchedOmniRolloutEngine`].";
+        call model => engine.model() -> &M = "Borrow the underlying [`OmniModel`].";
+        call plan_replays => engine.plan_replays() -> u64 = "Number of dynamics ODE steps answered from a cached GPU [`folo_gpu::ForwardPlans`] replay.";
+        call perception_plan_replays => engine.perception_plan_replays() -> u64 = "Number of Stage-1 perception/prior passes answered from a cached GPU plan replay.";
+        call future_head_plan_replays => engine.future_head_plan_replays() -> u64 = "Number of `FuturePyramid` detection head passes answered from a cached GPU plan replay.";
     }
 
     /// Update the active configuration and propagate `cfg.seed` as the active engine seed (note:

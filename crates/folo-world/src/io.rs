@@ -8,7 +8,7 @@ use folo_core::rng::Rng;
 use folo_data::world::ActionSpace;
 use folo_nn::Module;
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, write_weights_any};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError, check_pos_usize};
@@ -32,24 +32,16 @@ pub const WORLD_FORMAT_SPEC_V2: u32 = 2;
 /// GAP+GMP `RewardDoneHead`, `[64, 96, 128, 192]` Nano widths).
 pub const WORLD_FORMAT_SPEC: u32 = 3;
 
-/// Metadata stored inside `folo.config` of a `folo.task = "world"` `.folo` file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorldWeightsMeta {
-    /// Always [`WORLD_FAMILY`] (`"folo-world"`).
-    pub family: String,
-    /// Schema revision ([`WORLD_FORMAT_SPEC`] = `3` for new files; `1` and `2` supported for legacy files).
-    pub spec: u32,
-    /// Complete [`FlowWorldModel`] architecture configuration.
-    pub model: WorldModelConfig,
-    /// Default ODE solver used for inference & evaluation.
-    #[serde(default)]
-    pub default_solver: OdeSolver,
-    /// Default ODE denoising steps per frame.
-    #[serde(default = "default_denoise_steps")]
-    pub default_denoise_steps: usize,
-    /// Optional human-readable action space (names / continuous bounds).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_space: Option<ActionSpace>,
+folo_data::data_structs! {
+    /// Metadata stored inside `folo.config` of a `folo.task = "world"` `.folo` file.
+    WorldWeightsMeta {
+        pub family: String => "Always [`WORLD_FAMILY`] (`\"folo-world\"`).",
+        pub spec: u32 => "Schema revision ([`WORLD_FORMAT_SPEC`] = `3` for new files; `1` and `2` supported for legacy files).",
+        pub model: WorldModelConfig => "Complete [`FlowWorldModel`] architecture configuration.",
+        @def pub default_solver: OdeSolver => "Default ODE solver used for inference & evaluation.",
+        @def("default_denoise_steps") pub default_denoise_steps: usize => "Default ODE denoising steps per frame.",
+        @opt pub action_space: Option<ActionSpace> => "Optional human-readable action space (names / continuous bounds).",
+    }
 }
 
 fn default_denoise_steps() -> usize {

@@ -18,7 +18,7 @@ pub mod config;
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, is_grad_enabled};
+use folo_core::{Tensor, is_grad_enabled};
 use folo_nn::{
     Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, LoopedStepModulator, ManifoldHyperConnect, RoPE2d,
 };
@@ -26,11 +26,10 @@ use folo_nn::{
 use super::blocks::CondEmbed;
 use super::{
     BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, checkpoint_block_rope, fused_ops,
-    impl_latent_world_model, match_dtype_into, step_bottleneck_memory, validate_latent_vae_pair,
-    validate_xt_and_context, zero_linear,
+    impl_latent_world_model, impl_native_world_model, match_dtype_into, step_bottleneck_memory,
+    validate_latent_vae_pair, validate_xt_and_context, zero_linear,
 };
 use crate::codec::clone_module_structure;
-use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
@@ -253,26 +252,15 @@ folo_nn::impl_module_children!(DiTWorldModel =>
     (opt spatial_memory), final_norm, final_film, final_proj, (opt reward_done_head),
 );
 
-impl WorldModel for DiTWorldModel {
-    fn config(&self) -> &WorldModelConfig {
-        &self.config.base
-    }
-
-    fn supports_action_history(&self) -> bool {
-        true
-    }
-
-    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+impl_native_world_model!(
+    DiTWorldModel,
+    Dit,
+    config(self) => &self.config.base,
+    supports_action_history(self) => true,
+    memory_shape(self, batch, latent_hw) => {
         let cell = self.spatial_memory.as_ref()?;
-        let p = self.config.patch_size;
-        let [h, w] = latent_hw;
-        if h < p
-            || w < p
-            || !h.is_multiple_of(p)
-            || !w.is_multiple_of(p)
-            || (h / p) > self.rope2d.max_h()
-            || (w / p) > self.rope2d.max_w()
-        {
+        let (p, [h, w]) = (self.config.patch_size, latent_hw);
+        if h < p || w < p || !h.is_multiple_of(p) || !w.is_multiple_of(p) || (h / p) > self.rope2d.max_h() || (w / p) > self.rope2d.max_w() {
             // Signal invalid operating grid with a zero spatial extent so `RolloutEngine` /
             // `BatchedRolloutEngine` reject mismatched resets early while distinguishing stateful
             // (`Some`) from stateless (`None`) models.
@@ -280,46 +268,7 @@ impl WorldModel for DiTWorldModel {
         }
         Some(cell.state_shape(batch, h / p, w / p))
     }
-
-    fn memory_dtype(&self, default_dtype: DType) -> DType {
-        self.spatial_memory.as_ref().map_or(default_dtype, |cell| cell.init_dtype(default_dtype))
-    }
-
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
-        self.predict_velocity_with_memory(x_t, context, t, tau, action, None)
-    }
-
-    fn predict_velocity_with_memory(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> Result<VelocityOutput> {
-        self.forward_velocity(VelocityRequest::single(x_t, context, t, tau, action, memory))
-    }
-
-    fn native_sampler(&self) -> Option<super::NativeSampler<'_>> {
-        Some(super::NativeSampler::Dit(self))
-    }
-
-    fn supports_deferred_scoring(&self) -> bool {
-        true
-    }
-
-    fn supports_variable_batch(&self) -> bool {
-        true
-    }
-}
+);
 
 impl DiTWorldModel {
     pub(super) fn forward_velocity(&self, mut req: VelocityRequest<'_>) -> Result<VelocityOutput> {

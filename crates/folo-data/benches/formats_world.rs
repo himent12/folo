@@ -8,6 +8,9 @@
 //! aside and alternate them over one work folder. `--coco PATH` also opens a real COCO dataset (labels and image
 //! headers).
 
+mod common;
+
+use common::{arg_usize, arg_val};
 use folo_data::convert::convert;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::world::{
@@ -68,15 +71,12 @@ struct Args {
 impl Args {
     fn parse() -> Self {
         let argv: Vec<String> = std::env::args().collect();
-        let val =
-            |n: &str| argv.iter().position(|a| a == n).and_then(|i| argv.get(i + 1)).map(String::as_str);
-        let num = |n: &str, d: usize| val(n).and_then(|v| v.parse().ok()).unwrap_or(d);
         Args {
-            only: val("--only").map(str::to_owned),
-            rounds: num("--rounds", 5).max(1),
-            images: num("--images", 20_000).max(16),
-            work: val("--work").map(PathBuf::from),
-            coco: val("--coco").map(PathBuf::from),
+            only: arg_val(&argv, "--only").map(str::to_owned),
+            rounds: arg_usize(&argv, "--rounds", 5).max(1),
+            images: arg_usize(&argv, "--images", 20_000).max(16),
+            work: arg_val(&argv, "--work").map(PathBuf::from),
+            coco: arg_val(&argv, "--coco").map(PathBuf::from),
         }
     }
 

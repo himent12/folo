@@ -22,48 +22,21 @@ use folo_vision::model::Detector;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::predict::{PredictConfig, Predictor};
-use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, check_fields, check_ge1, ensure_omni};
 use crate::model::FoloOmniModel;
 
-/// Configuration for [`pseudo_label_world_dataset`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PseudoLabelConfig {
-    /// Minimum detection confidence score in `[0.0, 1.0]` (default `0.35`).
-    pub conf_threshold: f32,
-    /// NMS IoU threshold in `[0.0, 1.0]` (default `0.55`).
-    pub iou_threshold: f32,
-    /// Maximum detections kept per frame (`>= 1`, default `64`).
-    pub max_boxes_per_frame: usize,
-    /// Minimum normalized box area `w * h` in `[0.0, 1.0]` (default `0.0`).
-    pub min_box_area_frac: f32,
-    /// Optional adjacent-frame same-class temporal IoU confirmation threshold in `[0.0, 1.0]`.
-    ///
-    /// When `> 0.0`, a box at frame `t` is retained only if at least one neighbor frame in
-    /// `[t - temporal_window, t + temporal_window]` (excluding `t`) contains a same-class box
-    /// with `IoU >= temporal_iou_confirm`. Single-frame false-positive flicker is dropped.
-    /// Default `0.0` (disabled).
-    pub temporal_iou_confirm: f32,
-    /// Half-window radius in frames (`>= 1`, default `1`) used when `temporal_iou_confirm > 0.0`.
-    pub temporal_window: usize,
-    /// Compute device on which the teacher runs inference (default `Device::Cpu`).
-    #[serde(skip)]
-    pub device: Device,
-}
-
-impl Default for PseudoLabelConfig {
-    fn default() -> Self {
-        Self {
-            conf_threshold: 0.35,
-            iou_threshold: 0.55,
-            max_boxes_per_frame: 64,
-            min_box_area_frac: 0.0,
-            temporal_iou_confirm: 0.0,
-            temporal_window: 1,
-            device: Device::Cpu,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`pseudo_label_world_dataset`].
+    #[serde(default)]
+    @default PseudoLabelConfig {
+        pub conf_threshold: f32 = 0.35 => "Minimum detection confidence score in `[0.0, 1.0]` (default `0.35`).",
+        pub iou_threshold: f32 = 0.55 => "NMS IoU threshold in `[0.0, 1.0]` (default `0.55`).",
+        pub max_boxes_per_frame: usize = 64 => "Maximum detections kept per frame (`>= 1`, default `64`).",
+        pub min_box_area_frac: f32 = 0.0 => "Minimum normalized box area `w * h` in `[0.0, 1.0]` (default `0.0`).",
+        pub temporal_iou_confirm: f32 = 0.0 => "Optional adjacent-frame same-class temporal IoU confirmation threshold in `[0.0, 1.0]`. When `> 0.0`, a box at frame `t` is retained only if at least one neighbor frame in `[t - temporal_window, t + temporal_window]` (excluding `t`) contains a same-class box with `IoU >= temporal_iou_confirm`. Single-frame false-positive flicker is dropped. Default `0.0` (disabled).",
+        pub temporal_window: usize = 1 => "Half-window radius in frames (`>= 1`, default `1`) used when `temporal_iou_confirm > 0.0`.",
+        #[serde(skip)] pub device: Device = Device::Cpu => "Compute device on which the teacher runs inference (default `Device::Cpu`).",
     }
 }
 
@@ -91,25 +64,18 @@ pub enum PseudoLabelTeacher {
     Omni(Box<FoloOmniModel>),
 }
 
-/// Summary returned by [`pseudo_label_world_dataset`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PseudoLabelReport {
-    /// Dataset root directory where `<split>_boxes.json` sidecars were written.
-    pub dataset_root: PathBuf,
-    /// Ordered class names written into each sidecar.
-    pub classes: Vec<String>,
-    /// Names of non-empty splits for which `<split>_boxes.json` was written (e.g. `["train", "val"]`).
-    pub splits_written: Vec<String>,
-    /// Total episodes processed across all written splits.
-    pub episodes_processed: usize,
-    /// Total frames run through the teacher model.
-    pub frames_processed: usize,
-    /// Total detections converted into normalized boxes before temporal consistency filtering.
-    pub raw_boxes: usize,
-    /// Total boxes retained and written after optional temporal consistency filtering.
-    pub kept_boxes: usize,
-    /// Total detections dropped by temporal IoU consistency filtering (`raw_boxes - kept_boxes`).
-    pub temporal_filtered_boxes: usize,
+folo_data::data_structs! {
+    /// Summary returned by [`pseudo_label_world_dataset`].
+    [Eq] PseudoLabelReport {
+        pub dataset_root: PathBuf => "Dataset root directory where `<split>_boxes.json` sidecars were written.",
+        pub classes: Vec<String> => "Ordered class names written into each sidecar.",
+        pub splits_written: Vec<String> => "Names of non-empty splits for which `<split>_boxes.json` was written (e.g. `[\"train\", \"val\"]`).",
+        pub episodes_processed: usize => "Total episodes processed across all written splits.",
+        pub frames_processed: usize => "Total frames run through the teacher model.",
+        pub raw_boxes: usize => "Total detections converted into normalized boxes before temporal consistency filtering.",
+        pub kept_boxes: usize => "Total boxes retained and written after optional temporal consistency filtering.",
+        pub temporal_filtered_boxes: usize => "Total detections dropped by temporal IoU consistency filtering (`raw_boxes - kept_boxes`).",
+    }
 }
 
 /// Axis-aligned Intersection-over-Union between two normalized [`FrameBox`]es in `[0.0, 1.0]`.

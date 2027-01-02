@@ -162,29 +162,71 @@ fn try_gpu_adagn_act(
     film_shift: Option<&Tensor>,
     act: NormAct,
 ) -> Result<Option<Tensor>> {
+    try_gpu_adagn_act_with_policy(
+        norm,
+        x,
+        film_scale,
+        film_shift,
+        act,
+        false,
+        true,
+        |caps, _, batch, ng, units| {
+            let need_portable = caps.max_storage_buffers < 7 || !caps.subgroups;
+            let fast_on_gpu = units <= 1024 || batch.saturating_mul(ng) >= 64;
+            !need_portable && !fast_on_gpu
+        },
+    )
+}
+
+/// Shared WebGPU-portable `GroupNorm + optional FiLM + optional activation` GPU inference fast path
+/// reused by both `folo-world` and `folo-omni`, parameterized by adapter deferral policy.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn try_gpu_adagn_act_with_policy(
+    norm: &GroupNorm,
+    x: &Tensor,
+    film_scale: Option<&Tensor>,
+    film_shift: Option<&Tensor>,
+    act: NormAct,
+    allow_frozen_autograd: bool,
+    swallow_not_supported: bool,
+    should_defer: impl FnOnce(&folo_gpu::Capabilities, bool, usize, usize, usize) -> bool,
+) -> Result<Option<Tensor>> {
     let dev = x.device();
+    if dev.is_cpu() {
+        return Ok(None);
+    }
+    if is_grad_enabled() {
+        let frozen = allow_frozen_autograd
+            && !x.requires_grad()
+            && [norm.weight.as_ref(), norm.bias.as_ref(), film_scale, film_shift]
+                .into_iter()
+                .flatten()
+                .all(|t| !t.requires_grad());
+        if !frozen {
+            return Ok(None);
+        }
+    }
     let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(None) };
     let caps = ctx.caps();
     let (has_f16, x_dt, num_groups) = (caps.shader_f16, x.dtype(), norm.num_groups());
     let Ok((batch, channels, height, width)) = x.dims4() else { return Ok(None) };
     if caps.max_storage_buffers < 6
         || !gpu_float_ok(x_dt, has_f16)
+        || batch == 0
+        || channels == 0
         || channels != norm.num_channels()
+        || num_groups == 0
+        || !channels.is_multiple_of(num_groups)
         || height == 0
         || width == 0
     {
         return Ok(None);
     }
-    // On subgroup-capable desktop GPUs with >= 7 storage slots, `gn_film_fwd`'s 2-pass spatial split
-    // distributes huge single-stream feature maps (`units > 1024`, `B * G < 64`) across all SMs,
-    // whereas single-workgroup `adagn_act` shines on register-cached layers (`units <= 1024`),
-    // high-occupancy batches (`B * G >= 64`), non-subgroup adapters, and 6-buffer WebGPU adapters
-    // (where 7-slot `gn_film_fwd` cannot run at all).
-    let m = (channels / num_groups).saturating_mul(height.saturating_mul(width));
+    let has_film = film_scale.is_some() || film_shift.is_some();
+    let m = (channels / num_groups).saturating_mul(height).saturating_mul(width);
     let units = if m.is_multiple_of(4) { m / 4 } else { m };
-    let need_portable = caps.max_storage_buffers < 7 || !caps.subgroups;
-    let fast_on_gpu = units <= 1024 || batch.saturating_mul(num_groups) >= 64;
-    if !need_portable && !fast_on_gpu {
+    if should_defer(caps, has_film, batch, num_groups, units) {
         return Ok(None);
     }
     let dt_ok = |dt: DType| dt == DType::F32 || (dt == DType::F16 && x_dt == DType::F16 && has_f16);
@@ -195,8 +237,6 @@ fn try_gpu_adagn_act(
     {
         return Ok(None);
     }
-    // Match `GroupNorm::forward_film_act`: promote F16 FiLM views when `x` is F32, else pass
-    // zero-copy strided `[B, 2*C]` `narrow` views straight into `folo_gpu::group_norm_film_act`.
     let align_film = |f: Option<&Tensor>| -> Result<Option<Option<Tensor>>> {
         let Some(t) = f else { return Ok(Some(None)) };
         let dims = t.dims();
@@ -218,7 +258,7 @@ fn try_gpu_adagn_act(
 
     match folo_gpu::group_norm_film_act(
         x,
-        norm.num_groups(),
+        num_groups,
         norm.weight.as_ref(),
         norm.bias.as_ref(),
         fs_ref,
@@ -227,7 +267,7 @@ fn try_gpu_adagn_act(
         act,
     ) {
         Ok(y) => Ok(Some(y)),
-        Err(folo_core::Error::NotSupported { .. }) => Ok(None),
+        Err(folo_core::Error::NotSupported { .. }) if swallow_not_supported => Ok(None),
         Err(e) => Err(WorldError::Core(e)),
     }
 }
@@ -647,6 +687,41 @@ pub(crate) fn dit_gated_residual_add(
         return Ok(y);
     }
     dit_gated_residual_fallback(x, delta, delta_bias, gate)
+}
+
+/// Shared GPU/dtype/RoPE/RmsNorm-weight eligibility check for [`folo_gpu::qk_rmsnorm_rope2d`].
+#[doc(hidden)]
+pub fn qk_rope2d_gpu_eligible(
+    dev: folo_core::Device,
+    check_dts: &[DType],
+    norm_weights: &[Option<&Tensor>],
+    rope2d: &RoPE2d,
+    head_dim: usize,
+    grid_h: usize,
+    grid_w: usize,
+) -> bool {
+    if dev.is_cpu()
+        || grid_h == 0
+        || grid_w == 0
+        || head_dim < 4
+        || !head_dim.is_multiple_of(4)
+        || head_dim != rope2d.head_dim()
+        || grid_h > rope2d.max_h()
+        || grid_w > rope2d.max_w()
+    {
+        return false;
+    }
+    let Some(ctx) = folo_gpu::context_for(dev) else { return false };
+    let caps = ctx.caps();
+    let has_f16 = caps.shader_f16;
+    caps.max_storage_buffers >= 7
+        && check_dts.iter().all(|&dt| gpu_float_ok(dt, has_f16))
+        && norm_weights
+            .iter()
+            .copied()
+            .flatten()
+            .all(|w| w.device() == dev && gpu_float_ok(w.dtype(), has_f16) && w.dims() == [head_dim])
+        && rope2d_tables_gpu_ok(rope2d, dev, has_f16)
 }
 
 fn opt_weight_gpu_ok(w: Option<&Tensor>, dev: folo_core::Device, has_f16: bool) -> bool {

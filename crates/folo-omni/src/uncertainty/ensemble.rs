@@ -15,35 +15,23 @@ use crate::model::{FuturePyramid, OmniPerceptionContext, PreparedObjectPrior};
 use super::PredictiveUncertainty;
 use super::calibration::binary_entropy_f64;
 
-/// Output of a K-member batched Rectified Flow ensemble pass from [`sample_next_frame_omni_ensemble`].
-#[derive(Debug, Clone)]
-pub struct OmniEnsembleOutput {
-    /// Batched sampled next frames/latents `[B * K, C_z, H_op, W_op]` (grouped by `[B, K]`).
-    pub frames: Tensor,
-    /// Mean predicted frame/latent `[B, C_z, H_op, W_op]` averaged across the `K` ensemble members.
-    pub mean_frame: Tensor,
-    /// Optional batched [`FuturePyramid`] across all `B * K` samples when `emit_future == true`.
-    pub future_pyramids: Option<FuturePyramid>,
-    /// Optional mean [`FuturePyramid`] averaged across the `K` ensemble members `[B, C_l, H_l, W_l]`.
-    pub mean_future_pyramid: Option<FuturePyramid>,
-    /// Optional updated recurrent spatial memory averaged across `K` members `[B, C_mem, H_op/8, W_op/8]`.
-    pub memory: Option<Tensor>,
-    /// Number of ensemble trajectories `K >= 1`.
-    pub num_samples: usize,
-    /// Mean per-element standard deviation of `frames` across the `K` ensemble members.
-    pub flow_dispersion: f32,
-    /// Optional mean per-element standard deviation across `FuturePyramid` levels (`{f3, f4, f5}`).
-    pub future_feat_dispersion: Option<f32>,
-    /// Optional mean predicted scalar reward (symexp space) across `K` members.
-    pub reward_mean: Option<f32>,
-    /// Optional standard deviation of predicted scalar rewards across `K` members.
-    pub reward_std: Option<f32>,
-    /// Optional mean predicted terminal probability `p_bar = (1/K) sum_k p^(k)` in `[0.0, 1.0]`.
-    pub done_prob_mean: Option<f32>,
-    /// Optional predictive Shannon entropy `H(p_bar)` in nats (`>= 0.0`).
-    pub done_entropy: Option<f32>,
-    /// Optional BALD mutual information `I = H(p_bar) - (1/K) sum_k H(p^(k)) >= 0.0` in nats.
-    pub done_bald_mi: Option<f32>,
+folo_data::data_structs! {
+    /// Output of a K-member batched Rectified Flow ensemble pass from [`sample_next_frame_omni_ensemble`].
+    @plain Debug, Clone OmniEnsembleOutput {
+        pub frames: Tensor => "Batched sampled next frames/latents `[B * K, C_z, H_op, W_op]` (grouped by `[B, K]`).",
+        pub mean_frame: Tensor => "Mean predicted frame/latent `[B, C_z, H_op, W_op]` averaged across the `K` ensemble members.",
+        pub future_pyramids: Option<FuturePyramid> => "Optional batched [`FuturePyramid`] across all `B * K` samples when `emit_future == true`.",
+        pub mean_future_pyramid: Option<FuturePyramid> => "Optional mean [`FuturePyramid`] averaged across the `K` ensemble members `[B, C_l, H_l, W_l]`.",
+        pub memory: Option<Tensor> => "Optional updated recurrent spatial memory averaged across `K` members `[B, C_mem, H_op/8, W_op/8]`.",
+        pub num_samples: usize => "Number of ensemble trajectories `K >= 1`.",
+        pub flow_dispersion: f32 => "Mean per-element standard deviation of `frames` across the `K` ensemble members.",
+        pub future_feat_dispersion: Option<f32> => "Optional mean per-element standard deviation across `FuturePyramid` levels (`{f3, f4, f5}`).",
+        pub reward_mean: Option<f32> => "Optional mean predicted scalar reward (symexp space) across `K` members.",
+        pub reward_std: Option<f32> => "Optional standard deviation of predicted scalar rewards across `K` members.",
+        pub done_prob_mean: Option<f32> => "Optional mean predicted terminal probability `p_bar = (1/K) sum_k p^(k)` in `[0.0, 1.0]`.",
+        pub done_entropy: Option<f32> => "Optional predictive Shannon entropy `H(p_bar)` in nats (`>= 0.0`).",
+        pub done_bald_mi: Option<f32> => "Optional BALD mutual information `I = H(p_bar) - (1/K) sum_k H(p^(k)) >= 0.0` in nats.",
+    }
 }
 
 impl OmniEnsembleOutput {

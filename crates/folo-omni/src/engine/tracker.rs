@@ -8,38 +8,18 @@
 use folo_vision::boxes::{IouKind, Xyxy, iou as box_iou};
 use folo_vision::nms::Detection;
 use folo_vision::track::{ByteTracker, CoastingTrack, TrackConfig, TrackPriorBox, TrackedDetection};
-use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, check_fields, pub_accessors};
 
-/// Configuration for [`OmniTracker`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniTrackConfig {
-    /// Underlying ByteTrack association thresholds and coasting buffer.
-    pub track: TrackConfig,
-    /// Blend weight in `[0.0, 1.0]` for world-model anticipated prior boxes. Default `0.75`.
-    pub world_prior_trust: f32,
-    /// Maximum normalized center distance (fraction of frame diagonal) for linking a track from
-    /// `t - 1` to its world-model anticipated box at `t`. Default `0.25`.
-    pub prior_match_radius_norm: f32,
-    /// Whether to include recently coasting (temporarily occluded) tracks in [`OmniTracker::update`]
-    /// output. Default `true`.
-    pub emit_coasting: bool,
-    /// Maximum consecutive missed frames a coasting track is emitted when `emit_coasting` is `true`.
-    /// Default `8`.
-    pub coast_max_age: u32,
-}
-
-impl Default for OmniTrackConfig {
-    fn default() -> Self {
-        Self {
-            track: TrackConfig::default(),
-            world_prior_trust: 0.75,
-            prior_match_radius_norm: 0.25,
-            emit_coasting: true,
-            coast_max_age: 8,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`OmniTracker`].
+    #[serde(default)]
+    @default OmniTrackConfig {
+        pub track: TrackConfig = TrackConfig::default() => "Underlying ByteTrack association thresholds and coasting buffer.",
+        pub world_prior_trust: f32 = 0.75 => "Blend weight in `[0.0, 1.0]` for world-model anticipated prior boxes. Default `0.75`.",
+        pub prior_match_radius_norm: f32 = 0.25 => "Maximum normalized center distance (fraction of frame diagonal) for linking a track from `t - 1` to its world-model anticipated box at `t`. Default `0.25`.",
+        pub emit_coasting: bool = true => "Whether to include recently coasting (temporarily occluded) tracks in [`OmniTracker::update`] output. Default `true`.",
+        pub coast_max_age: u32 = 8 => "Maximum consecutive missed frames a coasting track is emitted when `emit_coasting` is `true`. Default `8`.",
     }
 }
 
@@ -81,14 +61,10 @@ impl OmniTracker {
     }
 
     pub_accessors! {
-        /// Borrow this tracker's configuration.
-        ref config => cfg : OmniTrackConfig;
-        /// Borrow the underlying [`ByteTracker`].
-        ref byte_tracker => inner : ByteTracker;
-        /// Currently active confirmed tracks sorted by ascending `track_id`.
-        call active_tracks => inner.active_tracks() -> Vec<TrackedDetection>;
-        /// Currently coasting (unmatched/occluded) confirmed tracks sorted by ascending `track_id`.
-        call coasting_tracks => inner.coasting_tracks() -> Vec<CoastingTrack>;
+        ref config => cfg : OmniTrackConfig = "Borrow this tracker's configuration.";
+        ref byte_tracker => inner : ByteTracker = "Borrow the underlying [`ByteTracker`].";
+        call active_tracks => inner.active_tracks() -> Vec<TrackedDetection> = "Currently active confirmed tracks sorted by ascending `track_id`.";
+        call coasting_tracks => inner.coasting_tracks() -> Vec<CoastingTrack> = "Currently coasting (unmatched/occluded) confirmed tracks sorted by ascending `track_id`.";
     }
 
     /// Non-mutating `steps`-ahead linear Kalman forecast from the underlying tracker state.

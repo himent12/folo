@@ -20,7 +20,6 @@ use folo_vision::boxes::{IouKind, Xyxy, iou as box_iou};
 use folo_vision::fusion::{BoxFusion, fuse_boxes_sebf, fuse_boxes_w2};
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, merge_tiled_detections};
-use serde::{Deserialize, Serialize};
 
 use super::tiled::{
     ViewSpec, VisionExecSpec, cmp_det_desc, run_views_batched, target_dims_u32, validate_image_for,
@@ -54,49 +53,28 @@ impl Timer {
     }
 }
 
-/// Per-frame telemetry emitted by [`AdaptiveCropRunner::run_on_frame`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AdaptiveCropStats {
-    /// Total crops proposed for this frame (`<= cfg.max_crops`).
-    pub crops_proposed: usize,
-    /// Proposals originating from causal track priors.
-    pub track_crops: usize,
-    /// Proposals originating from inner-core motion salience.
-    pub motion_crops: usize,
-    /// Proposals originating from round-robin sweep fallback.
-    pub sweep_crops: usize,
-    /// Crops evaluated through the crop detector.
-    pub crops_executed: usize,
-    /// Total raw unmapped detections produced across executed crops before filtering.
-    pub crop_detections_raw: usize,
-    /// Crop detections retained after class allow-list and interior-edge filtering.
-    pub crop_detections_kept: usize,
-    /// Final merged detections returned for the frame.
-    pub merged_detections: usize,
-    /// Wall-clock milliseconds spent generating crop proposals (`0.0` on `wasm32`).
-    pub propose_ms: f64,
-    /// Wall-clock milliseconds spent packing, inferring, and unmapping crops (`0.0` on `wasm32`).
-    pub infer_ms: f64,
-    /// Wall-clock milliseconds spent filtering, deduplicating, and merging detections (`0.0` on `wasm32`).
-    pub merge_ms: f64,
-}
-
-/// Combined output of [`AdaptiveCropRunner::run_on_frame`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AdaptiveCropOutput {
-    /// Final merged detections in original-frame pixel coordinates `[0, width] x [0, height]`,
-    /// sorted deterministically by descending score.
-    pub detections: Vec<Detection>,
-    /// Per-detection provenance aligned 1-to-1 with [`Self::detections`]: `true` when the merged
-    /// cluster originated from a full-frame overview detection (even if refined via box fusion with
-    /// an overlapping crop detection or clipped during border sanitization), `false` when it
-    /// originated solely from crops.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detection_from_overview: Vec<bool>,
-    /// Proposed crops evaluated on this frame (`<= cfg.max_crops`).
-    pub proposals: Vec<AdaptiveCropProposal>,
-    /// Per-frame proposal, detection, and timing telemetry.
-    pub stats: AdaptiveCropStats,
+folo_data::data_structs! {
+    /// Per-frame telemetry emitted by [`AdaptiveCropRunner::run_on_frame`].
+    [Copy, Default] AdaptiveCropStats {
+        pub crops_proposed: usize => "Total crops proposed for this frame (`<= cfg.max_crops`).",
+        pub track_crops: usize => "Proposals originating from causal track priors.",
+        pub motion_crops: usize => "Proposals originating from inner-core motion salience.",
+        pub sweep_crops: usize => "Proposals originating from round-robin sweep fallback.",
+        pub crops_executed: usize => "Crops evaluated through the crop detector.",
+        pub crop_detections_raw: usize => "Total raw unmapped detections produced across executed crops before filtering.",
+        pub crop_detections_kept: usize => "Crop detections retained after class allow-list and interior-edge filtering.",
+        pub merged_detections: usize => "Final merged detections returned for the frame.",
+        pub propose_ms: f64 => "Wall-clock milliseconds spent generating crop proposals (`0.0` on `wasm32`).",
+        pub infer_ms: f64 => "Wall-clock milliseconds spent packing, inferring, and unmapping crops (`0.0` on `wasm32`).",
+        pub merge_ms: f64 => "Wall-clock milliseconds spent filtering, deduplicating, and merging detections (`0.0` on `wasm32`).",
+    }
+    /// Combined output of [`AdaptiveCropRunner::run_on_frame`].
+    AdaptiveCropOutput {
+        pub detections: Vec<Detection> => "Final merged detections in original-frame pixel coordinates `[0, width] x [0, height]`, sorted deterministically by descending score.",
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub detection_from_overview: Vec<bool> => "Per-detection provenance aligned 1-to-1 with [`Self::detections`]: `true` when the merged cluster originated from a full-frame overview detection (even if refined via box fusion with an overlapping crop detection or clipped during border sanitization), `false` when it originated solely from crops.",
+        pub proposals: Vec<AdaptiveCropProposal> => "Proposed crops evaluated on this frame (`<= cfg.max_crops`).",
+        pub stats: AdaptiveCropStats => "Per-frame proposal, detection, and timing telemetry.",
+    }
 }
 
 /// Stateful batched runner for motion-guided adaptive high-resolution cropping over any [`OmniModel`].
@@ -131,8 +109,7 @@ impl AdaptiveCropRunner {
     }
 
     pub_accessors! {
-        /// Replace or clear the active crop-model → primary-model class index remap table.
-        set set_class_remap => class_remap: Option<Vec<Option<u32>>>;
+        set set_class_remap => class_remap: Option<Vec<Option<u32>>> = "Replace or clear the active crop-model → primary-model class index remap table.";
         /// Borrow the active [`AdaptiveCropConfig`].
         #[inline]
         call config => proposer.config() -> &AdaptiveCropConfig;

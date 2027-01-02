@@ -20,7 +20,6 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::metrics::{MAX_PSNR_DB, capped_psnr};
-use serde::{Deserialize, Serialize};
 
 use super::model::WorldVae;
 use crate::codec::{SpatialCodec, to_device_if_needed};
@@ -44,45 +43,21 @@ const DOMAIN_SHIFT_PRESETS: [(f32, f32, f32); 4] = [
     (1.28, 0.10, 0.0),
 ];
 
-/// Deterministic photometric, horizontal-flip, and denoising sensor-noise augmentation settings for
-/// [`super::WorldVae`] training batches (`[B, 3, H, W]` RGB frames in `[0.0, 1.0]`).
-///
-/// All fields default to `0.0` (disabled) so legacy `WorldVaeTrainConfig` JSON (which omits
-/// `augment`) deserializes with augmentation disabled and default training runs remain bit-for-bit
-/// identical to un-augmented training. Use [`Self::domain_generalization`] for unseen-venue
-/// lighting, white-balance, orientation, and sensor-noise robustness.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VaeAugmentConfig {
-    /// Probability in `[0.0, 1.0]` of horizontally mirroring each training frame (default `0.0`).
-    pub flip_lr_prob: f32,
-    /// Maximum additive luminance shift in `[-b, +b]` on `[0.0, 1.0]` frames, validated in
-    /// `[0.0, 1.0]` (default `0.0`).
-    pub brightness_jitter: f32,
-    /// Maximum multiplicative contrast jitter around mid-gray (`0.5`), drawing a gain in
-    /// `[1 - c, 1 + c]`, validated in `[0.0, 0.9]` (default `0.0`).
-    pub contrast_jitter: f32,
-    /// Maximum inverse R/B white-balance shift `dt` in `[-t, +t]` scaling `(R, G, B)` by
-    /// `(1 + dt, 1.0, 1 - dt)` for warm/cool lighting invariance, validated in `[0.0, 0.5]`
-    /// (default `0.0`).
-    pub color_temp_jitter: f32,
-    /// Nominal pre-clamp standard deviation of zero-`libm` additive uniform sensor noise drawn on
-    /// the 24-bit half-open Philox grid over `[-sqrt(3) * noise_std, +sqrt(3) * noise_std)` and
-    /// applied to encoder inputs only while reconstruction targets remain noise-free, validated
-    /// finite in `[0.0, 0.5]` (default `0.0`). Clamping to `[0.0, 1.0]` shifts the realized moments
-    /// for pixels near `0.0` or `1.0`.
-    pub noise_std: f32,
-}
-
-impl Default for VaeAugmentConfig {
-    fn default() -> Self {
-        Self {
-            flip_lr_prob: 0.0,
-            brightness_jitter: 0.0,
-            contrast_jitter: 0.0,
-            color_temp_jitter: 0.0,
-            noise_std: 0.0,
-        }
+folo_data::data_structs! {
+    /// Deterministic photometric, horizontal-flip, and denoising sensor-noise augmentation settings for
+    /// [`super::WorldVae`] training batches (`[B, 3, H, W]` RGB frames in `[0.0, 1.0]`).
+    ///
+    /// All fields default to `0.0` (disabled) so legacy `WorldVaeTrainConfig` JSON (which omits
+    /// `augment`) deserializes with augmentation disabled and default training runs remain bit-for-bit
+    /// identical to un-augmented training. Use [`Self::domain_generalization`] for unseen-venue
+    /// lighting, white-balance, orientation, and sensor-noise robustness.
+    #[serde(default)]
+    @default VaeAugmentConfig {
+        pub flip_lr_prob: f32 = 0.0 => "Probability in `[0.0, 1.0]` of horizontally mirroring each training frame (default `0.0`).",
+        pub brightness_jitter: f32 = 0.0 => "Maximum additive luminance shift in `[-b, +b]` on `[0.0, 1.0]` frames, validated in `[0.0, 1.0]` (default `0.0`).",
+        pub contrast_jitter: f32 = 0.0 => "Maximum multiplicative contrast jitter around mid-gray (`0.5`), drawing a gain in `[1 - c, 1 + c]`, validated in `[0.0, 0.9]` (default `0.0`).",
+        pub color_temp_jitter: f32 = 0.0 => "Maximum inverse R/B white-balance shift `dt` in `[-t, +t]` scaling `(R, G, B)` by `(1 + dt, 1.0, 1 - dt)` for warm/cool lighting invariance, validated in `[0.0, 0.5]` (default `0.0`).",
+        pub noise_std: f32 = 0.0 => "Nominal pre-clamp standard deviation of zero-`libm` additive uniform sensor noise drawn on the 24-bit half-open Philox grid over `[-sqrt(3) * noise_std, +sqrt(3) * noise_std)` and applied to encoder inputs only while reconstruction targets remain noise-free, validated finite in `[0.0, 0.5]` (default `0.0`). Clamping to `[0.0, 1.0]` shifts the realized moments for pixels near `0.0` or `1.0`.",
     }
 }
 
@@ -128,22 +103,16 @@ impl VaeAugmentConfig {
     }
 }
 
-/// Clean vs deterministic unseen-venue domain-shift reconstruction quality metrics for a
-/// [`WorldVae`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct VaeDomainShiftMetrics {
-    /// Reconstruction PSNR (dB, in `[0.0, 100.0]`) on the unmodified clean frames.
-    pub clean_psnr: f32,
-    /// Mean reconstruction PSNR (dB, in `[0.0, 100.0]`) across the deterministic domain shifts
-    /// (warm, cool, low-contrast dim, high-contrast bright).
-    pub shifted_psnr: f32,
-    /// Ratio `shifted_psnr / clean_psnr` (strictly finite; falls back cleanly when
-    /// `clean_psnr <= 1e-6`).
-    pub psnr_retention: f32,
-    /// Mean absolute reconstruction error in `[0.0, 1.0]` on the clean frames.
-    pub clean_mae: f32,
-    /// Mean absolute reconstruction error in `[0.0, 1.0]` across the domain-shifted frames.
-    pub shifted_mae: f32,
+folo_data::data_structs! {
+    /// Clean vs deterministic unseen-venue domain-shift reconstruction quality metrics for a
+    /// [`WorldVae`].
+    [Copy] VaeDomainShiftMetrics {
+        pub clean_psnr: f32 => "Reconstruction PSNR (dB, in `[0.0, 100.0]`) on the unmodified clean frames.",
+        pub shifted_psnr: f32 => "Mean reconstruction PSNR (dB, in `[0.0, 100.0]`) across the deterministic domain shifts (warm, cool, low-contrast dim, high-contrast bright).",
+        pub psnr_retention: f32 => "Ratio `shifted_psnr / clean_psnr` (strictly finite; falls back cleanly when `clean_psnr <= 1e-6`).",
+        pub clean_mae: f32 => "Mean absolute reconstruction error in `[0.0, 1.0]` on the clean frames.",
+        pub shifted_mae: f32 => "Mean absolute reconstruction error in `[0.0, 1.0]` across the domain-shifted frames.",
+    }
 }
 
 /// Apply deterministic [`VaeAugmentConfig`] transforms to a finite `[B, 3, H, W]` RGB batch `x` in

@@ -8,41 +8,27 @@ use crate::error::{
     Result, WorldError, check_divisible_hw, check_pos_usize, check_range_usize, check_unit_f32,
 };
 
-/// Architecture hyperparameters for one [`WorldScale`] preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorldScaleSpec {
-    /// Channel widths across the 4 UNet levels (`H`, `H/2`, `H/4`, `H/8`).
-    pub channels: [usize; 4],
-    /// Residual blocks per UNet level (encoder and decoder).
-    pub blocks_per_level: usize,
-    /// Number of 2-D spatial self-attention blocks in the bottleneck (`H/8`).
-    pub attn_layers: usize,
-    /// Number of attention heads in bottleneck self-attention.
-    pub attn_heads: usize,
-    /// Sinusoidal embedding width for flow time `t` and context noise `tau`.
-    pub time_dim: usize,
-    /// Conditioning vector dimension passed to AdaGN (`FiLM`) and optional reward/done head.
-    pub cond_dim: usize,
-    /// Number of groups in [`folo_nn::GroupNorm`].
-    pub groups: usize,
+folo_data::data_structs! {
+    /// Architecture hyperparameters for one [`WorldScale`] preset.
+    @plain Debug, Clone, Copy, PartialEq, Eq WorldScaleSpec {
+        pub channels: [usize; 4] => "Channel widths across the 4 UNet levels (`H`, `H/2`, `H/4`, `H/8`).",
+        pub blocks_per_level: usize => "Residual blocks per UNet level (encoder and decoder).",
+        pub attn_layers: usize => "Number of 2-D spatial self-attention blocks in the bottleneck (`H/8`).",
+        pub attn_heads: usize => "Number of attention heads in bottleneck self-attention.",
+        pub time_dim: usize => "Sinusoidal embedding width for flow time `t` and context noise `tau`.",
+        pub cond_dim: usize => "Conditioning vector dimension passed to AdaGN (`FiLM`) and optional reward/done head.",
+        pub groups: usize => "Number of groups in [`folo_nn::GroupNorm`].",
+    }
 }
 
-/// Named capacity scales for [`crate::FlowWorldModel`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum WorldScale {
-    /// Compact deterministic scale for unit tests and fast CPU CI convergence checks.
-    #[serde(rename = "folo-world-tiny")]
-    TinyTest,
-    /// Nano interactive world model (`folo-world-n`).
-    #[default]
-    #[serde(rename = "folo-world-n")]
-    Nano,
-    /// Small world model (`folo-world-s`).
-    #[serde(rename = "folo-world-s")]
-    Small,
-    /// Medium world model (`folo-world-m`).
-    #[serde(rename = "folo-world-m")]
-    Medium,
+folo_data::data_enums! {
+    /// Named capacity scales for [`crate::FlowWorldModel`].
+    [Default, Hash] WorldScale {
+        #[serde(rename = "folo-world-tiny")] TinyTest => "Compact deterministic scale for unit tests and fast CPU CI convergence checks.",
+        #[default] #[serde(rename = "folo-world-n")] Nano => "Nano interactive world model (`folo-world-n`).",
+        #[serde(rename = "folo-world-s")] Small => "Small world model (`folo-world-s`).",
+        #[serde(rename = "folo-world-m")] Medium => "Medium world model (`folo-world-m`).",
+    }
 }
 
 impl WorldScale {
@@ -271,61 +257,22 @@ impl MemoryKind {
     }
 }
 
-/// Complete serialisable configuration of [`crate::FlowWorldModel`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldModelConfig {
-    /// Capacity preset (`TinyTest`, `Nano`, `Small`, `Medium`).
-    pub scale: WorldScale,
-    /// Number of past context frames `L >= 1` concatenated along channels.
-    pub context_len: usize,
-    /// Nominal frame `[width, height]` in pixels (each `>= 8` and divisible by 8).
-    pub image_size: [u32; 2],
-    /// Action conditioning specification.
-    pub action: WorldActionConfig,
-    /// Enable the auxiliary symlog reward and 2-class terminal (`done`) head on the bottleneck.
-    pub predict_reward_done: bool,
-    /// Maximum context noise level `tau_max` in `[0.0, 1.0]` used during training.
-    pub max_context_noise: f32,
-    /// Maximum spatial bottleneck grid size (`max(H/8, W/8)`) precomputed in [`folo_nn::RoPE2d`].
-    pub max_grid_hw: usize,
-    /// Enable activation checkpointing across UNet residual & bottleneck attention blocks during training.
-    pub grad_checkpoint: bool,
-    /// Channels per frame in the model's operating space (`3` for pixel-space RGB models; `C_z >= 1`
-    /// for latent-space models paired with a [`crate::SpatialCodec`]).
-    #[serde(default = "default_latent_channels", skip_serializing_if = "is_default_latent_channels")]
-    pub latent_channels: usize,
-    /// Explicit marker indicating this backbone operates in a [`crate::SpatialCodec`] latent space
-    /// rather than RGB pixel space (`false` for legacy / pixel-space models; must be `true` whenever
-    /// paired with [`crate::LatentFlowWorldModel`] or when `latent_channels != 3`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub latent_space: bool,
-    /// Recurrent spatial bottleneck memory channels (`0` = stateless Markov; e.g. `16`, `32`, or `64`
-    /// enables a recurrent bottleneck memory cell selected by [`Self::memory_kind`]).
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub memory_channels: usize,
-    /// Recurrent bottleneck memory architecture used when [`Self::memory_channels`] `> 0`
-    /// (`ConvGru` default; omitted on serialisation when default for full `.folo` compatibility).
-    #[serde(default, skip_serializing_if = "MemoryKind::is_default")]
-    pub memory_kind: MemoryKind,
-}
-
-impl Default for WorldModelConfig {
-    fn default() -> Self {
-        Self {
-            scale: WorldScale::Nano,
-            context_len: 4,
-            image_size: [64, 64],
-            action: WorldActionConfig::Discrete { num_actions: 9 },
-            predict_reward_done: false,
-            max_context_noise: 0.7,
-            max_grid_hw: 32,
-            grad_checkpoint: false,
-            latent_channels: default_latent_channels(),
-            latent_space: false,
-            memory_channels: 0,
-            memory_kind: MemoryKind::ConvGru,
-        }
+folo_data::data_structs! {
+    /// Complete serialisable configuration of [`crate::FlowWorldModel`].
+    #[serde(default)]
+    @default WorldModelConfig {
+        pub scale: WorldScale = WorldScale::Nano => "Capacity preset (`TinyTest`, `Nano`, `Small`, `Medium`).",
+        pub context_len: usize = 4 => "Number of past context frames `L >= 1` concatenated along channels.",
+        pub image_size: [u32; 2] = [64, 64] => "Nominal frame `[width, height]` in pixels (each `>= 8` and divisible by 8).",
+        pub action: WorldActionConfig = WorldActionConfig::Discrete { num_actions: 9 } => "Action conditioning specification.",
+        pub predict_reward_done: bool = false => "Enable the auxiliary symlog reward and 2-class terminal (`done`) head on the bottleneck.",
+        pub max_context_noise: f32 = 0.7 => "Maximum context noise level `tau_max` in `[0.0, 1.0]` used during training.",
+        pub max_grid_hw: usize = 32 => "Maximum spatial bottleneck grid size (`max(H/8, W/8)`) precomputed in [`folo_nn::RoPE2d`].",
+        pub grad_checkpoint: bool = false => "Enable activation checkpointing across UNet residual & bottleneck attention blocks during training.",
+        #[serde(default = "default_latent_channels", skip_serializing_if = "is_default_latent_channels")] pub latent_channels: usize = default_latent_channels() => "Channels per frame in the model's operating space (`3` for pixel-space RGB models; `C_z >= 1` for latent-space models paired with a [`crate::SpatialCodec`]).",
+        #[serde(default, skip_serializing_if = "is_false")] pub latent_space: bool = false => "Explicit marker indicating this backbone operates in a [`crate::SpatialCodec`] latent space rather than RGB pixel space (`false` for legacy / pixel-space models; must be `true` whenever paired with [`crate::LatentFlowWorldModel`] or when `latent_channels != 3`).",
+        #[serde(default, skip_serializing_if = "is_zero_usize")] pub memory_channels: usize = 0 => "Recurrent spatial bottleneck memory channels (`0` = stateless Markov; e.g. `16`, `32`, or `64` enables a recurrent bottleneck memory cell selected by [`Self::memory_kind`]).",
+        #[serde(default, skip_serializing_if = "MemoryKind::is_default")] pub memory_kind: MemoryKind = MemoryKind::ConvGru => "Recurrent bottleneck memory architecture used when [`Self::memory_channels`] `> 0` (`ConvGru` default; omitted on serialisation when default for full `.folo` compatibility).",
     }
 }
 
@@ -436,19 +383,11 @@ impl WorldModelConfig {
 }
 
 impl_with_setters!(WorldModelConfig {
-    /// Enable or disable the auxiliary symlog reward & done head.
-    with_reward_done(on: bool) => predict_reward_done,
-    /// Enable or disable activation checkpointing during training.
-    with_grad_checkpoint(on: bool) => grad_checkpoint,
-    /// Set the recurrent spatial bottleneck memory channel count (`0` disables recurrent memory).
-    with_memory_channels(channels: usize) => memory_channels,
-    /// Select the recurrent bottleneck memory architecture ([`MemoryKind::ConvGru`] or
-    /// [`MemoryKind::DeltaNet`]). Requires `memory_channels > 0` when non-default.
-    with_memory_kind(kind: MemoryKind) => memory_kind,
-    /// Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.
-    with_max_context_noise(tau_max: f32) => max_context_noise,
-    /// Set the precomputed 2-D RoPE maximum bottleneck grid side.
-    with_max_grid_hw(max_grid_hw: usize) => max_grid_hw,
-    /// Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.
-    with_latent_space(on: bool) => latent_space,
+    with_reward_done(on: bool) => predict_reward_done: "Enable or disable the auxiliary symlog reward & done head.",
+    with_grad_checkpoint(on: bool) => grad_checkpoint: "Enable or disable activation checkpointing during training.",
+    with_memory_channels(channels: usize) => memory_channels: "Set the recurrent spatial bottleneck memory channel count (`0` disables recurrent memory).",
+    with_memory_kind(kind: MemoryKind) => memory_kind: "Select the recurrent bottleneck memory architecture ([`MemoryKind::ConvGru`] or [`MemoryKind::DeltaNet`]). Requires `memory_channels > 0` when non-default.",
+    with_max_context_noise(tau_max: f32) => max_context_noise: "Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.",
+    with_max_grid_hw(max_grid_hw: usize) => max_grid_hw: "Set the precomputed 2-D RoPE maximum bottleneck grid side.",
+    with_latent_space(on: bool) => latent_space: "Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.",
 });

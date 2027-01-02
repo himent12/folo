@@ -9,7 +9,6 @@
 use std::hash::Hasher;
 
 use folo_data::Image;
-use serde::{Deserialize, Serialize};
 
 use super::helpers::{Fnv1a64, validate_rgb24_image};
 use crate::error::{Result, builder_setters, check_fields, pub_accessors};
@@ -23,42 +22,20 @@ const MEDIAN_WINDOW: usize = 8;
 /// Strong hard-cut L1 floor that bypasses the adaptive median multiplier even in high-motion shots.
 const HARD_CUT_L1_FLOOR: f32 = 0.55;
 
-/// Configuration for automatic streaming scene-cut detection and temporal state reset.
-///
-/// Disabled by default (`enabled: false`) so existing callers incur zero overhead and preserve
-/// bit-identical outputs unless they explicitly opt in via [`Self::recommended`] or
-/// `.with_enabled(true)`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SceneCutGuardConfig {
-    /// Enable automatic scene-cut detection and temporal reset (default `false`).
-    pub enabled: bool,
-    /// Minimum normalised RGB L1 frame delta in `(0.0, 1.0]` required to trigger a cut (default `0.35`).
-    pub l1_threshold: f32,
-    /// Minimum 3×16-bin RGB marginal histogram total-variation distance in `(0.0, 1.0]` required to
-    /// trigger a cut (default `0.45`).
-    pub hist_threshold: f32,
-    /// Required ratio `l1_delta / rolling_median_l1` (`>= 1.0`, default `2.5`) unless `l1_delta`
-    /// already exceeds `max(l1_threshold, 0.55)` or the baseline median is `0.0`.
-    pub adaptive_ratio: f32,
-    /// Minimum number of frames in the current shot (`>= 1`, default `4`) before another non-resolution
-    /// cut can trigger (cooldown against single-frame flashes and rapid double resets).
-    pub min_shot_len: usize,
-    /// When `true` (default), a change in consecutive frame `(width, height)` is treated as an
-    /// unconditional stream boundary and resets temporal state cleanly.
-    pub reset_on_resolution_change: bool,
-}
-
-impl Default for SceneCutGuardConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            l1_threshold: 0.35,
-            hist_threshold: 0.45,
-            adaptive_ratio: 2.5,
-            min_shot_len: 4,
-            reset_on_resolution_change: true,
-        }
+folo_data::data_structs! {
+    /// Configuration for automatic streaming scene-cut detection and temporal state reset.
+    ///
+    /// Disabled by default (`enabled: false`) so existing callers incur zero overhead and preserve
+    /// bit-identical outputs unless they explicitly opt in via [`Self::recommended`] or
+    /// `.with_enabled(true)`.
+    #[serde(default)]
+    @default SceneCutGuardConfig {
+        pub enabled: bool = false => "Enable automatic scene-cut detection and temporal reset (default `false`).",
+        pub l1_threshold: f32 = 0.35 => "Minimum normalised RGB L1 frame delta in `(0.0, 1.0]` required to trigger a cut (default `0.35`).",
+        pub hist_threshold: f32 = 0.45 => "Minimum 3×16-bin RGB marginal histogram total-variation distance in `(0.0, 1.0]` required to trigger a cut (default `0.45`).",
+        pub adaptive_ratio: f32 = 2.5 => "Required ratio `l1_delta / rolling_median_l1` (`>= 1.0`, default `2.5`) unless `l1_delta` already exceeds `max(l1_threshold, 0.55)` or the baseline median is `0.0`.",
+        pub min_shot_len: usize = 4 => "Minimum number of frames in the current shot (`>= 1`, default `4`) before another non-resolution cut can trigger (cooldown against single-frame flashes and rapid double resets).",
+        pub reset_on_resolution_change: bool = true => "When `true` (default), a change in consecutive frame `(width, height)` is treated as an unconditional stream boundary and resets temporal state cleanly.",
     }
 }
 
@@ -69,18 +46,12 @@ impl SceneCutGuardConfig {
     }
 
     builder_setters! {
-        /// Enable or disable the scene-cut guard.
-        with_enabled(enabled: bool);
-        /// Set the minimum normalised RGB L1 delta in `(0.0, 1.0]`.
-        with_l1_threshold(l1_threshold: f32);
-        /// Set the minimum RGB marginal histogram total-variation distance in `(0.0, 1.0]`.
-        with_hist_threshold(hist_threshold: f32);
-        /// Set the adaptive spike multiplier relative to the rolling median (`>= 1.0`).
-        with_adaptive_ratio(adaptive_ratio: f32);
-        /// Set the minimum shot length cooldown in frames (`>= 1`).
-        with_min_shot_len(min_shot_len: usize);
-        /// Toggle automatic reset when consecutive frame `(width, height)` changes.
-        with_reset_on_resolution_change(reset_on_resolution_change: bool);
+        with_enabled(enabled: bool) => "Enable or disable the scene-cut guard.";
+        with_l1_threshold(l1_threshold: f32) => "Set the minimum normalised RGB L1 delta in `(0.0, 1.0]`.";
+        with_hist_threshold(hist_threshold: f32) => "Set the minimum RGB marginal histogram total-variation distance in `(0.0, 1.0]`.";
+        with_adaptive_ratio(adaptive_ratio: f32) => "Set the adaptive spike multiplier relative to the rolling median (`>= 1.0`).";
+        with_min_shot_len(min_shot_len: usize) => "Set the minimum shot length cooldown in frames (`>= 1`).";
+        with_reset_on_resolution_change(reset_on_resolution_change: bool) => "Toggle automatic reset when consecutive frame `(width, height)` changes.";
     }
 
     /// Validate all threshold, ratio, and cooldown invariants (even when `enabled == false`).
@@ -96,17 +67,14 @@ impl SceneCutGuardConfig {
     }
 }
 
-/// Diagnostic event describing an automatic scene-cut reset triggered on a streaming frame.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SceneCutEvent {
-    /// 0-based frame index observed since engine creation or the last manual `reset()`.
-    pub frame_index: u64,
-    /// Normalised RGB L1 delta in `[0.0, 1.0]` (`1.0` on a resolution change).
-    pub l1_delta: f32,
-    /// 3×16-bin RGB marginal colour-histogram total-variation distance in `[0.0, 1.0]`.
-    pub hist_delta: f32,
-    /// `true` iff this reset was triggered by a change in input `(width, height)`.
-    pub resolution_changed: bool,
+folo_data::data_structs! {
+    /// Diagnostic event describing an automatic scene-cut reset triggered on a streaming frame.
+    [Copy] SceneCutEvent {
+        pub frame_index: u64 => "0-based frame index observed since engine creation or the last manual `reset()`.",
+        pub l1_delta: f32 => "Normalised RGB L1 delta in `[0.0, 1.0]` (`1.0` on a resolution change).",
+        pub hist_delta: f32 => "3×16-bin RGB marginal colour-histogram total-variation distance in `[0.0, 1.0]`.",
+        pub resolution_changed: bool => "`true` iff this reset was triggered by a change in input `(width, height)`.",
+    }
 }
 
 /// Non-mutating evaluation token returned by [`StreamCutGuard::evaluate`] and finalized via

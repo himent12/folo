@@ -67,12 +67,13 @@ macro_rules! impl_with_setters {
     ($ty:ty {
         $(
             $(#[$meta:meta])*
-            $fn_name:ident ( $arg:ident : $arg_ty:ty ) => $($field:ident).+
+            $fn_name:ident ( $arg:ident : $arg_ty:ty ) => $($field:ident).+ $(: $doc:literal)?
         ),* $(,)?
     }) => {
         impl $ty {
             $(
                 $(#[$meta])*
+                $(#[doc = $doc])?
                 pub fn $fn_name(mut self, $arg: $arg_ty) -> Self {
                     self.$($field).+ = $arg;
                     self

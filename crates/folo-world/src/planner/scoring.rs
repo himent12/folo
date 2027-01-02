@@ -46,21 +46,15 @@ pub struct BranchScoreContext<'a> {
     pub model_done_probs: &'a [f32],
 }
 
-/// Full-precision per-step scoring output returned by [`BranchScorer::score_step_f64`].
-#[derive(Debug, Clone)]
-pub struct StepScore {
-    /// Per-branch immediate step rewards in `f64` (`len == active_branches`).
-    pub rewards: Vec<f64>,
-    /// Per-branch termination probabilities in `[0.0, 1.0]` (`len == active_branches`).
-    pub done_probs: Vec<f64>,
-    /// Per-branch continuation probabilities `1 - done_prob` in `[0.0, 1.0]` (`len == active_branches`).
-    pub alive_probs: Vec<f64>,
-    /// Optional per-branch terminal contribution (`discount * value_weight * V(s_H)`) in `f64`,
-    /// accumulated at `gamma^rollout_step * S_{rollout_step + 1}`.
-    pub terminal_bonus_survival_weighted: Option<Vec<f64>>,
-    /// Optional per-branch unweighted terminal contribution (`discount * value_weight * V(s_H)`) in
-    /// `f64`, accumulated at `gamma^rollout_step`.
-    pub terminal_bonus_unweighted: Option<Vec<f64>>,
+folo_data::data_structs! {
+    /// Full-precision per-step scoring output returned by [`BranchScorer::score_step_f64`].
+    @plain Debug, Clone StepScore {
+        pub rewards: Vec<f64> => "Per-branch immediate step rewards in `f64` (`len == active_branches`).",
+        pub done_probs: Vec<f64> => "Per-branch termination probabilities in `[0.0, 1.0]` (`len == active_branches`).",
+        pub alive_probs: Vec<f64> => "Per-branch continuation probabilities `1 - done_prob` in `[0.0, 1.0]` (`len == active_branches`).",
+        pub terminal_bonus_survival_weighted: Option<Vec<f64>> => "Optional per-branch terminal contribution (`discount * value_weight * V(s_H)`) in `f64`, accumulated at `gamma^rollout_step * S_{rollout_step + 1}`.",
+        pub terminal_bonus_unweighted: Option<Vec<f64>> => "Optional per-branch unweighted terminal contribution (`discount * value_weight * V(s_H)`) in `f64`, accumulated at `gamma^rollout_step`.",
+    }
 }
 
 /// Optional custom per-step scoring hook for [`super::WorldPlanner`].

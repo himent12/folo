@@ -63,73 +63,37 @@ fn is_zero_u32(v: &u32) -> bool {
 /// The largest [`AugmentConfig::perspective`]: ten times what YOLO documents for 640 pixels, for images a tenth as wide.
 pub const MAX_PERSPECTIVE: f32 = 0.01;
 
-/// Augmentation parameters. The JSON shape matches `TrainConfig.augment` in `docs/API.md`; fields missing from the
-/// JSON take the defaults below (the YOLO defaults).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, remote = "Self")]
-pub struct AugmentConfig {
-    /// Probability of building a 4-image mosaic (default 1.0).
-    pub mosaic: f32,
-    /// Probability of mixing in a second (augmented) sample (default 0.0).
-    pub mixup: f32,
-    /// Probability of replacing a random rectangle, with the boxes in it, by that of a second (augmented) sample
-    /// (default 0.0; off during `close_mosaic` epochs).
-    pub cutmix: f32,
-    /// Probability of pasting box crops from a donor sample (default 0.0; disabled during `close_mosaic` epochs).
-    pub copy_paste: f32,
-    /// Minimum per-box soft confidence weight required for a donor box to be pasted by `copy_paste` (default `0.0`,
-    /// allowing all boxes). Boxes from unweighted samples (`weights: None`) have implicit weight `1.0` and always
-    /// qualify.
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
-    pub copy_paste_min_weight: f32,
-    /// Probability of applying a separable 3×3 box blur (default 0.0).
-    pub blur_prob: f32,
-    /// Probability of converting the image to luminance grayscale (default 0.0).
-    pub gray_prob: f32,
-    /// Probability of applying mild random erasing / cutout (default 0.0).
-    pub erasing_prob: f32,
-    /// Probability of swapping the red and the blue channel (default 0.0).
-    pub bgr_prob: f32,
-    /// HSV gains `[hue, saturation, value]` (default `[0.015, 0.7, 0.4]`). Hue is a fraction of a full turn.
-    pub hsv: [f32; 3],
-    /// Probability of a horizontal flip (default 0.5).
-    pub fliplr: f32,
-    /// Probability of a vertical flip (default 0.0).
-    pub flipud: f32,
-    /// Random scale range `1 ± scale` (default 0.5).
-    pub scale: f32,
-    /// Lower affine scale bound for large-scale jitter. Set both bounds to override `1 ± scale`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scale_min: Option<f32>,
-    /// Upper affine scale bound. The uniform range must satisfy `0.05 <= scale_min <= scale_max <= 4`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scale_max: Option<f32>,
-    /// Random translation as a fraction of the output size, `± translate` (default 0.1).
-    pub translate: f32,
-    /// Random rotation range in degrees, `± degrees` (default 0.0).
-    pub degrees: f32,
-    /// Random shear range in degrees, `± shear` (default 0.0).
-    pub shear: f32,
-    /// Random perspective, `± perspective` per pixel from the centre in each axis (default 0.0, at most
-    /// [`MAX_PERSPECTIVE`]). As in YOLO it is not relative to the image size: 0.0005 to 0.001 suit 640 pixels.
-    pub perspective: f32,
-    /// Turn mosaic (and mixup / CutMix / copy-paste) off for the last `close_mosaic` epochs (default 10), at most
-    /// half of the run ([`AugmentConfig::close_mosaic_epochs`]).
-    pub close_mosaic: u32,
-    /// Epochs before mosaic closes over which to taper mixing probabilities and scale jitter (0 disables).
-    #[serde(skip_serializing_if = "is_zero_u32")]
-    pub decay_epochs: u32,
-    /// Drop boxes narrower or shorter than this many output pixels (default 2.0).
-    pub min_box_px: f32,
-    /// Drop boxes that kept less than this fraction of their area after clipping (default 0.1).
-    pub min_area_ratio: f32,
-    /// Drop boxes with a larger aspect ratio than this (default 100).
-    pub max_aspect: f32,
-    /// The closing epochs to use instead of the capped `close_mosaic` (never serialised). The trainer sets it when
-    /// it resumes a run, so the run keeps the closing epochs it started with: a checkpoint from before the cap
-    /// closes mosaic for `min(close_mosaic, epochs)`.
-    #[serde(skip)]
-    pub close_mosaic_fixed: Option<u32>,
+crate::data_structs! {
+    /// Augmentation parameters. The JSON shape matches `TrainConfig.augment` in `docs/API.md`; fields missing from the
+    /// JSON take the defaults below (the YOLO defaults).
+    #[serde(default, remote = "Self")]
+    @default [Copy] AugmentConfig {
+        pub mosaic: f32 = 1.0 => "Probability of building a 4-image mosaic (default 1.0).",
+        pub mixup: f32 => "Probability of mixing in a second (augmented) sample (default 0.0).",
+        pub cutmix: f32 => "Probability of replacing a random rectangle, with the boxes in it, by that of a second (augmented) sample (default 0.0; off during `close_mosaic` epochs).",
+        pub copy_paste: f32 => "Probability of pasting box crops from a donor sample (default 0.0; disabled during `close_mosaic` epochs).",
+        #[serde(default, skip_serializing_if = "is_zero_f32")] pub copy_paste_min_weight: f32 => "Minimum per-box soft confidence weight required for a donor box to be pasted by `copy_paste` (default `0.0`, allowing all boxes). Boxes from unweighted samples (`weights: None`) have implicit weight `1.0` and always qualify.",
+        pub blur_prob: f32 => "Probability of applying a separable 3×3 box blur (default 0.0).",
+        pub gray_prob: f32 => "Probability of converting the image to luminance grayscale (default 0.0).",
+        pub erasing_prob: f32 => "Probability of applying mild random erasing / cutout (default 0.0).",
+        pub bgr_prob: f32 => "Probability of swapping the red and the blue channel (default 0.0).",
+        pub hsv: [f32; 3] = [0.015, 0.7, 0.4] => "HSV gains `[hue, saturation, value]` (default `[0.015, 0.7, 0.4]`). Hue is a fraction of a full turn.",
+        pub fliplr: f32 = 0.5 => "Probability of a horizontal flip (default 0.5).",
+        pub flipud: f32 => "Probability of a vertical flip (default 0.0).",
+        pub scale: f32 = 0.5 => "Random scale range `1 ± scale` (default 0.5).",
+        #[serde(skip_serializing_if = "Option::is_none")] pub scale_min: Option<f32> => "Lower affine scale bound for large-scale jitter. Set both bounds to override `1 ± scale`.",
+        #[serde(skip_serializing_if = "Option::is_none")] pub scale_max: Option<f32> => "Upper affine scale bound. The uniform range must satisfy `0.05 <= scale_min <= scale_max <= 4`.",
+        pub translate: f32 = 0.1 => "Random translation as a fraction of the output size, `± translate` (default 0.1).",
+        pub degrees: f32 => "Random rotation range in degrees, `± degrees` (default 0.0).",
+        pub shear: f32 => "Random shear range in degrees, `± shear` (default 0.0).",
+        pub perspective: f32 => "Random perspective, `± perspective` per pixel from the centre in each axis (default 0.0, at most [`MAX_PERSPECTIVE`]). As in YOLO it is not relative to the image size: 0.0005 to 0.001 suit 640 pixels.",
+        pub close_mosaic: u32 = 10 => "Turn mosaic (and mixup / CutMix / copy-paste) off for the last `close_mosaic` epochs (default 10), at most half of the run ([`AugmentConfig::close_mosaic_epochs`]).",
+        #[serde(skip_serializing_if = "is_zero_u32")] pub decay_epochs: u32 => "Epochs before mosaic closes over which to taper mixing probabilities and scale jitter (0 disables).",
+        pub min_box_px: f32 = 2.0 => "Drop boxes narrower or shorter than this many output pixels (default 2.0).",
+        pub min_area_ratio: f32 = 0.1 => "Drop boxes that kept less than this fraction of their area after clipping (default 0.1).",
+        pub max_aspect: f32 = 100.0 => "Drop boxes with a larger aspect ratio than this (default 100).",
+        #[serde(skip)] pub close_mosaic_fixed: Option<u32> => "The closing epochs to use instead of the capped `close_mosaic` (never serialised). The trainer sets it when it resumes a run, so the run keeps the closing epochs it started with: a checkpoint from before the cap closes mosaic for `min(close_mosaic, epochs)`.",
+    }
 }
 
 // Serde's remote derive keeps the field defaults and omissions in one place while
@@ -143,38 +107,6 @@ impl Serialize for AugmentConfig {
 impl<'de> Deserialize<'de> for AugmentConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::deserialize(deserializer)
-    }
-}
-
-impl Default for AugmentConfig {
-    fn default() -> Self {
-        AugmentConfig {
-            mosaic: 1.0,
-            mixup: 0.0,
-            cutmix: 0.0,
-            copy_paste: 0.0,
-            copy_paste_min_weight: 0.0,
-            blur_prob: 0.0,
-            gray_prob: 0.0,
-            erasing_prob: 0.0,
-            bgr_prob: 0.0,
-            hsv: [0.015, 0.7, 0.4],
-            fliplr: 0.5,
-            flipud: 0.0,
-            scale: 0.5,
-            scale_min: None,
-            scale_max: None,
-            translate: 0.1,
-            degrees: 0.0,
-            shear: 0.0,
-            perspective: 0.0,
-            close_mosaic: 10,
-            decay_epochs: 0,
-            min_box_px: 2.0,
-            min_area_ratio: 0.1,
-            max_aspect: 100.0,
-            close_mosaic_fixed: None,
-        }
     }
 }
 
